@@ -13,7 +13,7 @@
 import { getSwarmChildren, readQuotaSamples } from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
-import { hasEscapeHatch, isConversationInWindDown } from './helpers.mjs';
+import { getCustomSubagentTypes, hasEscapeHatch, isConversationInWindDown } from './helpers.mjs';
 
 export function handleStop(payload, ctx) {
   const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = ctx;
@@ -53,8 +53,9 @@ export function handleStop(payload, ctx) {
   const dedupeKey = `${conversationId}::stopReviewGate`;
   if (hasStateKey(dedupeKey, { dataDir, now })) return {};
 
-  // 查询本会话派出的 Swarm worker（已自动排除 research/browser/self/image-generator）
-  const children = getSwarmChildren(conversationId, { appDataDir });
+  // 查询本会话派出的 Swarm worker（已自动排除内置及运行期登记的自定义子代理）
+  const customSubagentNames = getCustomSubagentTypes([conversationId], { dataDir, now });
+  const children = getSwarmChildren(conversationId, { appDataDir, customSubagentNames });
   if (!children.hasNonMonitorWorker || children.hasReviewWorker) {
     return {};
   }

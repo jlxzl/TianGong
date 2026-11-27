@@ -1,5 +1,14 @@
 # 更新日志（Changelog）
 
+## v0.3.0（2026-11-28）
+
+### 新增与增强
+- **低配额门禁覆盖全链路多代理体系**：`hooks.json` 扩展 `PreToolUse` 匹配 `swarm|invoke_subagent|run_workflow`，低配额只收不发/强收尾区间统一拦截新增 Swarm worker、内置/自定义子代理与 `run_workflow` 批量工作流（逃生口 `#continue`）。
+- **主会话唯一汇总 + 子会话轻量刹车分层收尾**：新增 `getConversationHierarchy` 多层会话树回溯，精准区分顶层主会话、Swarm worker/helper 与内置/自定义子代理；顶层主会话负责统一分发收口通知、汇总写入 `.claude/execution-board.md` 并输出可复制新会话提示词；所有非顶层子会话仅触发轻量刹车（按写权限/只读沙箱区分行为）并回报父级，严禁抢写交接板或越权输出开场白。
+- **自定义子代理与 Swarm 精准解耦**：在 `PreToolUse(invoke_subagent)` 自动登记自定义子代理类型名，彻底避免 `define_subagent` 自定义子代理被误判触发 Swarm 未审查 `Stop` 门禁。
+- **收尾固定附标准新会话提醒**：更新 `rules/AGENTS.md`、`skills/handoff/SKILL.md` 及低配额强收尾注入模板，纳入 `manage_subagents` 与 `manage_task` 盘点，并在收尾可复制提示词末尾明确建议复制提示词开新会话而非回旧会话做上下文压缩，说明热缓存失效重读费用与精度原因。
+- **审计面板规则文案补全**：为新增子代理/工作流低配额拦截与子会话刹车规则补充中文展示标签。
+
 ## v0.2.0（2026-11-28）
 
 ### 新增功能

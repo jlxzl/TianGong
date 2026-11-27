@@ -12,7 +12,7 @@ import {
   normalizeModelId
 } from '../../core/models.mjs';
 import {
-  getSwarmChildren,
+  getConversationHierarchy,
   MONITOR_NAME_REGEX,
   readLatestGeneration,
   readQuotaSamples,
@@ -23,8 +23,10 @@ import {
   buildThirdPartyWindDownReason,
   formatRoleTableText,
   formatShortModelDisplay,
+  getCustomSubagentTypes,
   hasEscapeHatch,
-  inferRoleModelByName
+  inferRoleModelByName,
+  recordCustomSubagentType
 } from './helpers.mjs';
 
 function handleSwarmModelSwitch(payload, args, ctx) {
@@ -147,8 +149,78 @@ function handleSwarmModelSwitch(payload, args, ctx) {
   return {};
 }
 
-function handleSwarmAdd(payload, args, ctx) {
+/**
+ * 统一的低配额禁新派门禁（覆盖 swarm.add、invoke_subagent 与 run_workflow）
+ */
+function checkLowQuotaSpawnBlock(payload, ctx, { ruleName, actionDesc, targetLabel }) {
   const { settings, dataDir, appDataDir, quotaSamplesPath, now } = ctx;
+  const qg = settings.modules.quotaGuard;
+  const lastUserInput = String(payload.lastUserInput || '');
+  if (!qg.quota.enabled || hasEscapeHatch(lastUserInput, '#continue')) return null;
+
+  const quota = readQuotaSamples({
+    quotaSamplesPath,
+    appDataDir,
+    freshnessMinutes: qg.quota.freshnessMinutes,
+    now
+  });
+  if (!quota.fiveHour?.fresh && !quota.weekly?.fresh) return null;
+
+  const hierarchy = getConversationHierarchy(payload.conversationId, {
+    appDataDir,
+    resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
+  });
+  const useMultiAgentThresholds =
+    hierarchy.hasActiveMultiAgent || hierarchy.treeHasActiveSwarm || hierarchy.self.isChild;
+
+  const hit5hSoft = Boolean(
+    useMultiAgentThresholds &&
+    quota.fiveHour?.fresh &&
+    quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct
+  );
+  const hitWeeklyHard = Boolean(
+    quota.weekly?.fresh &&
+    quota.weekly.remainingPct <= qg.quota.weeklyWindDownPct
+  );
+  const hit5hHard = Boolean(
+    quota.fiveHour?.fresh &&
+    quota.fiveHour.remainingPct <= (useMultiAgentThresholds ? qg.quota.swarm5hHardWindDownPct : qg.quota.singleSession5hWindDownPct)
+  );
+
+  if (!hit5hSoft && !hit5hHard && !hitWeeklyHard) return null;
+
+  const reasons = [];
+  if (quota.fiveHour?.fresh && (hit5hSoft || hit5hHard)) {
+    reasons.push(`Gemini 5h 仅剩 ${quota.fiveHour.remainingPct}%`);
+  }
+  if (quota.weekly?.fresh && hitWeeklyHard) {
+    reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%`);
+  }
+
+  const nextStep = hierarchy.self.isChild
+    ? '当前为子会话：请立即停止派生下级，收口当前最小原子成果并回报顶层主会话，由主会话统一汇总交接（如用户明确要求继续，请在消息中加入 #continue）。'
+    : '请由主会话统一通知在途 worker/子代理完成当前最小原子步骤并回报，核对各工作区 git status 后安全收尾并生成新会话提示词（如用户明确要求继续，请在消息中加入 #continue）。';
+
+  const reason = [
+    `【天工低配额只收不发】当前已进入低配额保护区（${reasons.join('，')}），禁止调用 ${actionDesc}。`,
+    nextStep
+  ].join('\n');
+
+  appendEvent({
+    ts: now,
+    event: 'PreToolUse',
+    rule: ruleName,
+    action: 'deny',
+    conversationId: payload.conversationId,
+    target: targetLabel,
+    reason: `低配额禁新派：${reasons.join('，')}`
+  }, { dataDir });
+
+  return { decision: 'deny', reason };
+}
+
+function handleSwarmAdd(payload, args, ctx) {
+  const { settings, dataDir, now } = ctx;
   const qg = settings.modules.quotaGuard;
   const workerName = String(args.name || '').trim();
   const requestedModel = String(args.model || '').trim();
@@ -177,54 +249,13 @@ function handleSwarmAdd(payload, args, ctx) {
     return { decision: 'deny', reason };
   }
 
-  // 规则 5：Swarm 低配额只收不发（禁止新增 worker）
-  if (qg.quota.enabled && !hasEscapeHatch(lastUserInput, '#continue')) {
-    const quota = readQuotaSamples({
-      quotaSamplesPath,
-      appDataDir,
-      freshnessMinutes: qg.quota.freshnessMinutes,
-      now
-    });
-    const children = getSwarmChildren(payload.conversationId, { appDataDir });
-    const isActiveSwarm = children.activeWorkers.length > 0;
-    const hit5hSoft = Boolean(
-      isActiveSwarm &&
-      quota.fiveHour?.fresh &&
-      quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct
-    );
-    const hitWeeklyHard = Boolean(
-      quota.weekly?.fresh &&
-      quota.weekly.remainingPct <= qg.quota.weeklyWindDownPct
-    );
-    const hit5hHard = Boolean(
-      quota.fiveHour?.fresh &&
-      quota.fiveHour.remainingPct <= (isActiveSwarm ? qg.quota.swarm5hHardWindDownPct : qg.quota.singleSession5hWindDownPct)
-    );
-
-    if (hit5hSoft || hit5hHard || hitWeeklyHard) {
-      const reasons = [];
-      if (quota.fiveHour?.fresh && (hit5hSoft || hit5hHard)) {
-        reasons.push(`Gemini 5h 仅剩 ${quota.fiveHour.remainingPct}%`);
-      }
-      if (quota.weekly?.fresh && hitWeeklyHard) {
-        reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%`);
-      }
-      const reason = [
-        `【天工低配额只收不发】当前已进入低配额保护区（${reasons.join('，')}），禁止调用 swarm(action="add") 新增 worker "${workerName || 'unnamed'}"。`,
-        '请通知在途 worker 完成当前小步并提交，随后核对 git status 安全收尾（如用户明确要求继续，请在消息中加入 #continue）。'
-      ].join('\n');
-      appendEvent({
-        ts: now,
-        event: 'PreToolUse',
-        rule: 'quota_swarm_block_add',
-        action: 'deny',
-        conversationId: payload.conversationId,
-        target: `swarm.add(${workerName || 'unnamed'})`,
-        reason: `低配额禁新派工：${reasons.join('，')}`
-      }, { dataDir });
-      return { decision: 'deny', reason };
-    }
-  }
+  // 规则 5：低配额只收不发（禁止新增 worker）
+  const lowQuotaDeny = checkLowQuotaSpawnBlock(payload, ctx, {
+    ruleName: 'quota_swarm_block_add',
+    actionDesc: `swarm(action="add") 新增 worker "${workerName || 'unnamed'}"`,
+    targetLabel: `swarm.add(${workerName || 'unnamed'})`
+  });
+  if (lowQuotaDeny) return lowQuotaDeny;
 
   // 规则 6：monitor 看门狗强制锁定轻量模型
   if (qg.modelRouting.enforceMonitorModel && MONITOR_NAME_REGEX.test(workerName)) {
@@ -290,12 +321,26 @@ function handleSwarmAdd(payload, args, ctx) {
 function handleInvokeSubagent(payload, args, ctx) {
   const { settings, dataDir, now } = ctx;
   const qg = settings.modules.quotaGuard;
+  const typeName = String(args.TypeName ?? args.typeName ?? '').trim().toLowerCase();
+
+  // 低配额保护区内禁止派生新子代理（内置与自定义子智能体统一拦截）
+  const lowQuotaDeny = checkLowQuotaSpawnBlock(payload, ctx, {
+    ruleName: 'quota_subagent_block_invoke',
+    actionDesc: `invoke_subagent 派生子代理 "${typeName || 'unnamed'}"`,
+    targetLabel: `invoke_subagent(${typeName || 'unnamed'})`
+  });
+  if (lowQuotaDeny) return lowQuotaDeny;
+
+  // 登记自定义子代理类型名，供 Stop 审改门禁与 PreInvocation 会话树分类精准排除 Swarm 误判
+  if (typeName) {
+    recordCustomSubagentType(payload.conversationId, typeName, { dataDir, now });
+  }
+
   if (!qg.modelRouting.enforceResearchSubagentFlash) return {};
 
   const targetModel = qg.modelRouting.researchSubagentModel;
   if (!targetModel || targetModel === 'inherit') return {};
 
-  const typeName = String(args.TypeName ?? args.typeName ?? '').trim().toLowerCase();
   const allowedTypes = new Set(
     (qg.modelRouting.readOnlySubagentTypes || ['research']).map((t) => String(t).trim().toLowerCase())
   );
@@ -322,6 +367,17 @@ function handleInvokeSubagent(payload, args, ctx) {
   };
 }
 
+function handleRunWorkflow(payload, args, ctx) {
+  const desc = String(args.Description ?? args.description ?? '').trim().slice(0, 48);
+  const lowQuotaDeny = checkLowQuotaSpawnBlock(payload, ctx, {
+    ruleName: 'quota_workflow_block_run',
+    actionDesc: `run_workflow 启动批量工作流${desc ? ` "${desc}"` : ''}`,
+    targetLabel: `run_workflow(${desc || 'script'})`
+  });
+  if (lowQuotaDeny) return lowQuotaDeny;
+  return {};
+}
+
 export function handlePreToolUse(payload, ctx) {
   const { settings } = ctx;
   const qg = settings?.modules?.quotaGuard;
@@ -341,6 +397,10 @@ export function handlePreToolUse(payload, ctx) {
 
   if (toolName === 'invoke_subagent') {
     return handleInvokeSubagent(payload, args, ctx);
+  }
+
+  if (toolName === 'run_workflow') {
+    return handleRunWorkflow(payload, args, ctx);
   }
 
   return {};

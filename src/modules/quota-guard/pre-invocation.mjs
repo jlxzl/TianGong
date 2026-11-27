@@ -12,16 +12,18 @@ import {
   isDifferentNormalizedModel
 } from '../../core/models.mjs';
 import {
-  getSwarmChildren,
+  getConversationHierarchy,
   readLatestGeneration,
   readQuotaSamples
 } from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
 import {
+  buildChildBrakeMessage,
   buildHardWindDownMessage,
   buildSwarmSoftFreezeMessage,
   formatShortModelDisplay,
+  getCustomSubagentTypes,
   hasActiveHardWindDown,
   hasEscapeHatch
 } from './helpers.mjs';
@@ -111,9 +113,18 @@ export function handlePreInvocation(payload, ctx) {
     const hasFreshWeekly = Boolean(quota.weekly?.fresh);
     if (!hasFresh5h && !hasFreshWeekly) return {};
 
-    const children = getSwarmChildren(conversationId, { appDataDir });
-    const isSwarm = children.activeWorkers.length > 0;
-    const hard5hThreshold = isSwarm
+    const hierarchy = getConversationHierarchy(conversationId, {
+      appDataDir,
+      resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
+    });
+    const isChild = hierarchy.self.isChild;
+    const isSwarm = hierarchy.activeSwarmWorkers.length > 0;
+    const hasActiveSubagents = hierarchy.activeSubagents.length > 0;
+    const useMultiAgentThresholds = isChild
+      ? (hierarchy.self.kind === 'swarm_worker' || hierarchy.treeHasActiveSwarm || hierarchy.hasActiveMultiAgent)
+      : (isSwarm || hasActiveSubagents);
+
+    const hard5hThreshold = useMultiAgentThresholds
       ? qg.quota.swarm5hHardWindDownPct
       : qg.quota.singleSession5hWindDownPct;
 
@@ -135,17 +146,30 @@ export function handlePreInvocation(payload, ctx) {
         if (hit5hHard) reasons.push(`Gemini 5h 仅剩 ${quota.fiveHour.remainingPct}%（≤ ${hard5hThreshold}%）`);
         if (hitWeeklyHard) reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（≤ ${qg.quota.weeklyWindDownPct}%）`);
 
-        markStateKey(dedupeKey, { mode: 'hard', isSwarm, resetTimeMs }, { dataDir, now });
+        markStateKey(dedupeKey, { mode: 'hard', isSwarm, isChild, resetTimeMs }, { dataDir, now });
         markStateKey(`${conversationId}::windDownHard`, { mode: 'hard', resetTimeMs }, { dataDir, now });
 
-        const text = buildHardWindDownMessage({ isSwarm, reasons });
+        const text = isChild
+          ? buildChildBrakeMessage({
+              kind: hierarchy.self.kind,
+              isReadOnlyOrSandboxed: hierarchy.self.isReadOnlyOrSandboxed,
+              reasons,
+              isSoftFreeze: false
+            })
+          : buildHardWindDownMessage({ isSwarm, hasActiveSubagents, reasons });
+
+        const ruleName = isChild ? 'quota_child_brake' : 'quota_hard_wind_down';
+        const targetLabel = isChild
+          ? (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 紧急刹车' : '子代理紧急刹车')
+          : (isSwarm ? 'Swarm 强收尾' : (hasActiveSubagents ? '多子代理强收尾' : '单会话强收尾'));
+
         appendEvent({
           ts: now,
           event: 'PreInvocation',
-          rule: 'quota_hard_wind_down',
+          rule: ruleName,
           action: 'inject',
           conversationId,
-          target: isSwarm ? 'Swarm 强收尾' : '单会话强收尾',
+          target: targetLabel,
           reason: reasons.join('，')
         }, { dataDir });
 
@@ -160,30 +184,41 @@ export function handlePreInvocation(payload, ctx) {
       return {};
     }
 
-    const hitSwarmSoft = Boolean(
-      isSwarm &&
+    const hitSoftFreeze = Boolean(
+      useMultiAgentThresholds &&
       hasFresh5h &&
       quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct
     );
-    if (hitSwarmSoft) {
+    if (hitSoftFreeze) {
       const resetTimeMs = quota.fiveHour.resetTimeMs || 'unknown';
       const dedupeKey = `${conversationId}::${resetTimeMs}::soft`;
 
       if (!hasStateKey(dedupeKey, { dataDir, now })) {
-        markStateKey(dedupeKey, { mode: 'soft', isSwarm: true, resetTimeMs }, { dataDir, now });
+        markStateKey(dedupeKey, { mode: 'soft', isSwarm, isChild, resetTimeMs }, { dataDir, now });
         markStateKey(`${conversationId}::windDownSoft`, { mode: 'soft', resetTimeMs }, { dataDir, now });
-        const text = buildSwarmSoftFreezeMessage(
-          quota.fiveHour.remainingPct,
-          qg.quota.swarm5hSoftFreezePct
-        );
+        const reasons = [`Gemini 5h 仅剩 ${quota.fiveHour.remainingPct}%（≤ ${qg.quota.swarm5hSoftFreezePct}%）`];
+        const text = isChild
+          ? buildChildBrakeMessage({
+              kind: hierarchy.self.kind,
+              isReadOnlyOrSandboxed: hierarchy.self.isReadOnlyOrSandboxed,
+              reasons,
+              isSoftFreeze: true
+            })
+          : buildSwarmSoftFreezeMessage(
+              quota.fiveHour.remainingPct,
+              qg.quota.swarm5hSoftFreezePct,
+              { hasActiveSubagents }
+            );
         appendEvent({
           ts: now,
           event: 'PreInvocation',
-          rule: 'quota_swarm_soft_freeze',
+          rule: isChild ? 'quota_child_soft_brake' : 'quota_swarm_soft_freeze',
           action: 'inject',
           conversationId,
-          target: 'Swarm 只收不发',
-          reason: `Gemini 5h 仅剩 ${quota.fiveHour.remainingPct}%（≤ ${qg.quota.swarm5hSoftFreezePct}%）`
+          target: isChild
+            ? (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 预警刹车' : '子代理预警刹车')
+            : (isSwarm ? 'Swarm 只收不发' : '多子代理只收不发'),
+          reason: reasons[0]
         }, { dataDir });
 
         return {

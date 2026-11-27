@@ -37,10 +37,10 @@ function createFixtureEnv() {
     dataDir,
     appDataDir,
     quotaSamplesPath: join(appDataDir, 'plugin_data', 'agy-powertools', 'quota-samples.json'),
-    addChild(childId, agentName, parentId, killed = 0) {
+    addChild(childId, agentName, parentId, killed = 0, status = 'CASCADE_RUN_STATUS_IDLE') {
       const db = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
       db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)').run(
-        childId, agentName, parentId, killed, 'CASCADE_RUN_STATUS_IDLE', '2026-11-27 12:00:00'
+        childId, agentName, parentId, killed, status, '2026-11-27 12:00:00'
       );
       db.close();
     },
@@ -609,7 +609,124 @@ test('CLI dispatch & hooks.json 启动器 Fail-Open：无关 CWD 正确解析且
     });
     assert.equal(noPlugin.status, 0);
     assert.deepEqual(JSON.parse(noPlugin.stdout.trim()), { decision: 'allow' });
+
+    // 验证 hooks.json PreToolUse 匹配器覆盖 swarm、invoke_subagent 与 run_workflow
+    const matcherRe = new RegExp(hooksJson.tiangong.PreToolUse[0].matcher);
+    assert.equal(matcherRe.test('swarm'), true);
+    assert.equal(matcherRe.test('invoke_subagent'), true);
+    assert.equal(matcherRe.test('run_workflow'), true);
   } finally {
     rmSync(foreignCwd, { recursive: true, force: true });
+  }
+});
+
+test('全链路低配额收尾：子代理与工作流禁新派、主会话汇总含新会话提醒、子会话分级刹车与自定义子代理 Stop 解耦', () => {
+  const env = createFixtureEnv();
+  const now = 1_795_800_000_000;
+  try {
+    // 1. 配额充足时调用自定义子代理 db-migrator -> 放行并完成类型登记，不触发 Swarm 未审查 Stop 门禁
+    env.setQuota({ fiveHourPct: 60, weeklyPct: 80, now });
+    const allowCustomSub = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-root-custom',
+      lastUserInput: '跑自定义迁移分析',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'db-migrator', Role: 'DB Migrator', Prompt: 'check' } }
+    }, { ...env, now });
+    assert.deepEqual(allowCustomSub, { decision: 'allow' });
+
+    env.addChild('sub-custom-1', 'db-migrator', 'c-root-custom', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    const stopNotSwarm = dispatchHookEvent('Stop', {
+      conversationId: 'c-root-custom',
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '完成'
+    }, { ...env, now });
+    assert.deepEqual(stopNotSwarm, {}, '已登记的自定义子代理绝不能被误判为未审查 Swarm worker');
+
+    // 2. 活跃运行中子代理存在时，5h=4.6% 触发多代理只收不发：拦截新派 invoke_subagent 与 run_workflow，#continue 可放行
+    env.setQuota({ fiveHourPct: 4.6, weeklyPct: 50, fiveHourReset: now + 3600000, now });
+    const denySub = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-root-custom',
+      lastUserInput: '再派一个子代理',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Search', Prompt: 'scan' } }
+    }, { ...env, now });
+    assert.equal(denySub.decision, 'deny');
+    assert.match(denySub.reason, /低配额只收不发/);
+
+    const denyWf = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-root-custom',
+      lastUserInput: '跑个批量工作流',
+      toolCall: { name: 'run_workflow', args: { Description: '批量扫描文件', Script: 'log(1)' } }
+    }, { ...env, now });
+    assert.equal(denyWf.decision, 'deny');
+    assert.match(denyWf.reason, /run_workflow/);
+
+    const allowWfCont = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-root-custom',
+      lastUserInput: '强制跑完 #continue',
+      toolCall: { name: 'run_workflow', args: { Description: '批量扫描文件', Script: 'log(1)' } }
+    }, { ...env, now });
+    assert.deepEqual(allowWfCont, { decision: 'allow' });
+
+    // 3. 5h=2.5% 强收尾：主会话收到统一分发+交接板+可复制提示词+标准版新会话提醒
+    env.setQuota({ fiveHourPct: 2.5, weeklyPct: 50, fiveHourReset: now + 3600000, now });
+    const rootHard = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-root-custom',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now });
+    const rootMsg = rootHard.injectSteps[0].systemMessage.systemMessage;
+    assert.match(rootMsg, /由顶层主会话统一执行/);
+    assert.match(rootMsg, /execution-board\.md/);
+    assert.match(rootMsg, /直接新建会话并粘贴上方提示词续做/);
+    assert.match(rootMsg, /不要回到当前旧会话执行上下文压缩后再继续/);
+    assert.match(rootMsg, /20 倍/);
+
+    // 4. 可写自定义子代理（db-migrator）触线 -> 收到子会话刹车指令，严禁写交接板与不动 Git 暂存区
+    const customSubBrake = dispatchHookEvent('PreInvocation', {
+      conversationId: 'sub-custom-1',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now });
+    const customBrakeMsg = customSubBrake.injectSteps[0].systemMessage.systemMessage;
+    assert.match(customBrakeMsg, /低配额紧急刹车/);
+    assert.match(customBrakeMsg, /不动 Git 暂存区/);
+    assert.match(customBrakeMsg, /严禁子会话自行写入 \.claude\/execution-board\.md/);
+
+    // 5. 只读/沙箱子代理（research）触线 -> 收到只读刹车指令（不尝试写项目文件，严禁写交接板）
+    env.addChild('sub-res-1', 'research', 'c-root-custom', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    const resBrake = dispatchHookEvent('PreInvocation', {
+      conversationId: 'sub-res-1',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now });
+    const resBrakeMsg = resBrake.injectSteps[0].systemMessage.systemMessage;
+    assert.match(resBrakeMsg, /不要尝试写入项目文件/);
+    assert.match(resBrakeMsg, /严禁子会话自行写入 \.claude\/execution-board\.md/);
+
+    // 6. Swarm 二级 helper worker 在 5h=4.5% 即感知主 Swarm 活跃并触发预警刹车（且禁再派下级）
+    env.addChild('sw-w1', 's4-api', 'c-root-swarm', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    env.addChild('sw-helper', 's4-helper', 'sw-w1', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    env.setQuota({ fiveHourPct: 4.5, weeklyPct: 50, fiveHourReset: now + 7200000, now });
+
+    const helperSoft = dispatchHookEvent('PreInvocation', {
+      conversationId: 'sw-helper',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now });
+    const helperSoftMsg = helperSoft.injectSteps[0].systemMessage.systemMessage;
+    assert.match(helperSoftMsg, /Swarm worker/);
+    assert.match(helperSoftMsg, /向 Coordinator\/父级回报/);
+    assert.match(helperSoftMsg, /严禁子会话自行写入 \.claude\/execution-board\.md/);
+
+    const helperBlockAdd = dispatchHookEvent('PreToolUse', {
+      conversationId: 'sw-helper',
+      lastUserInput: '再招一个帮手',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'sub-helper', model: 'gemini-4-hydrogen-high' } }
+    }, { ...env, now });
+    assert.equal(helperBlockAdd.decision, 'deny');
+    assert.match(helperBlockAdd.reason, /当前为子会话/);
+  } finally {
+    env.cleanup();
   }
 });

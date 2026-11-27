@@ -1,6 +1,6 @@
 {
   "name": "tiangong",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "TianGong (天工) - Antigravity 2.0 可扩展多模块个人增强插件底座",

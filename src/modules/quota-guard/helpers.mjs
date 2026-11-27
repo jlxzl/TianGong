@@ -3,7 +3,51 @@
  */
 
 import { formatModelLabel } from '../../core/models.mjs';
-import { getStateKey } from '../../core/state.mjs';
+import { BUILTIN_SUBAGENT_NAMES } from '../../core/antigravity-db.mjs';
+import { getStateKey, markStateKey } from '../../core/state.mjs';
+
+/**
+ * 收尾回复末尾固定附带的标准提醒：建议复制提示词开新会话而非回旧会话压缩
+ */
+export const NEW_SESSION_HANDOFF_REMINDER =
+  '建议下次开工时直接新建会话并粘贴上方提示词续做，不要回到当前旧会话执行上下文压缩后再继续：隔一段时间后旧会话热缓存已失效，执行压缩前系统仍需以缓存未命中全价（约 20 倍热缓存读价）重读整段历史上下文，既会白白消耗刚恢复的新配额，自动摘要也容易漏掉精确分支与验收细节；开新会话从精炼提示词轻装起步更省额度、上下文也更干净。';
+
+/**
+ * 记录某会话通过 invoke_subagent 调用过的自定义子代理类型名，避免被误判为 Swarm worker
+ */
+export function recordCustomSubagentType(parentConversationId, typeName, { dataDir, now = Date.now() } = {}) {
+  const pid = String(parentConversationId || '').trim();
+  const lower = String(typeName || '').trim().toLowerCase();
+  if (!pid || !lower || BUILTIN_SUBAGENT_NAMES.has(lower)) return;
+  const key = `${pid}::customSubagents`;
+  const existing = getStateKey(key, { dataDir, now });
+  const list = Array.isArray(existing?.types) ? existing.types.slice() : [];
+  if (!list.includes(lower)) {
+    list.push(lower);
+    if (list.length > 50) list.splice(0, list.length - 50);
+    markStateKey(key, { types: list }, { dataDir, now });
+  }
+}
+
+/**
+ * 汇总指定会话 ID 列表下登记过的自定义子代理类型集合
+ */
+export function getCustomSubagentTypes(conversationIds, { dataDir, now = Date.now() } = {}) {
+  const out = new Set();
+  const ids = Array.isArray(conversationIds) ? conversationIds : [conversationIds];
+  for (const id of ids) {
+    const clean = String(id || '').trim();
+    if (!clean) continue;
+    const record = getStateKey(`${clean}::customSubagents`, { dataDir, now });
+    if (Array.isArray(record?.types)) {
+      for (const t of record.types) {
+        const lower = String(t || '').trim().toLowerCase();
+        if (lower) out.add(lower);
+      }
+    }
+  }
+  return out;
+}
 
 /**
  * 检测用户输入是否包含指定逃生口标签（如 #allow-3p / #force / #continue / #skip-review）
@@ -57,31 +101,75 @@ export function formatRoleTableText(settings) {
 export function buildThirdPartyWindDownReason(targetModel) {
   return [
     `【天工禁切 3P 防护】已拦截切换至第三方池模型 "${targetModel}"。`,
-    '严禁擅自切往 Claude / GPT 池救急；若当前 Gemini 配额见底，请立即转入安全自动收尾硬顺序：',
-    '1. 停止派发新 worker（禁止 swarm add）；',
-    '2. 通知在途 worker 立即把当前小步落盘并提交；',
-    '3. 逐个核对 git status 确认无未保存改动后再安全 kill（未合并或卡死分支保留并在 .claude/execution-board.md 标注）；',
-    '4. 写入进展/基线/剩余清单/验收命令至 .claude/execution-board.md，输出 5 行下轮冷启动开场白并停止。',
+    '严禁擅自切往 Claude / GPT 池救急；若当前 Gemini 配额见底，请由顶层主会话统一按安全自动收尾硬顺序执行：',
+    '1. 停止新派任何任务（禁止 swarm add / invoke_subagent / run_workflow）；',
+    '2. 向全部在途 Swarm worker（公告板）与在途子代理（send_message）分发收口通知，促其立刻落盘/整理已有成果并回报，同时核对后台工作流或非必要定时任务（manage_task）；',
+    '3. 逐个核对有写权限的工作区 git status，确认无未保存改动后再安全退役/清理（未合并或卡死分支保留并在交接板标注，闲置 browser 保持 idle）；',
+    '4. 仅由主会话统一汇总写入 .claude/execution-board.md，向用户输出一份可直接复制给新会话的纯文本接力提示词，并在结尾附上提醒：',
+    `「${NEW_SESSION_HANDOFF_REMINDER}」随后立即停止。`,
     '（如确需临时放行 3P 模型，请在用户消息中加入 #allow-3p。）'
   ].join('\n');
 }
 
-export function buildSwarmSoftFreezeMessage(fiveHourPct, thresholdPct) {
+export function buildSwarmSoftFreezeMessage(fiveHourPct, thresholdPct, { hasActiveSubagents = false } = {}) {
+  const scope = hasActiveSubagents ? 'Swarm worker / 子代理 / 工作流' : 'Swarm worker';
   return [
-    `【天工低配额预警·只收不发】当前 Gemini 5h 剩余约 ${fiveHourPct}%（已触达 Swarm 停新活阈值 ≤ ${thresholdPct}%）。`,
-    '请立即切换为「只收不发」模式：禁止再新增 worker 或开启新大阶段；通知在途 worker 完成当前最小原子步骤后立刻落盘提交并等待收尾（如用户希望本周期跳过限制，请在消息中加入 #continue）。'
+    `【天工低配额预警·只收不发】当前 Gemini 5h 剩余约 ${fiveHourPct}%（已触达多代理停新活阈值 ≤ ${thresholdPct}%）。`,
+    `请立即切换为「只收不发」模式：禁止再新增 ${scope}（禁止 swarm add / invoke_subagent / run_workflow）或开启新大阶段；`,
+    '请由主会话统一通知在途成员完成当前最小原子步骤后立刻落盘/整理成果并回报，准备由主会话统一汇总交接（如用户希望本周期跳过限制，请在消息中加入 #continue）。'
   ].join('\n');
 }
 
-export function buildHardWindDownMessage({ isSwarm, reasons }) {
-  const modeLabel = isSwarm ? '活跃 Swarm' : '单会话';
-  const steps = isSwarm
-    ? '1) 立即停止新派工；2) 通知在途 worker 立刻落盘并提交当前小步；3) 逐个核对 git status 确认安全后再 kill（未合并/卡死的保留分支并在交接板标注，严禁盲杀丢代码）；4) 写入 .claude/execution-board.md 并输出 5 行下轮开场白后停止。'
-    : '1) 立即收口当前最小原子改动并提交或暂存；2) 核对 git status；3) 将进展、基线 commit、剩余清单与验收命令写入 .claude/execution-board.md；4) 输出 5 行下轮冷启动开场白并立即停止。';
+export function buildHardWindDownMessage({ isSwarm = false, hasActiveSubagents = false, reasons = [] }) {
+  const isMultiAgent = Boolean(isSwarm || hasActiveSubagents);
+  const modeLabel = isSwarm
+    ? (hasActiveSubagents ? '活跃 Swarm + 子代理' : '活跃 Swarm')
+    : (hasActiveSubagents ? '活跃子代理' : '单会话');
+  const steps = isMultiAgent
+    ? [
+        '1) 立即停止新派任何任务（禁止 swarm add / invoke_subagent / run_workflow）；',
+        '2) 由主会话向全部在途 Swarm worker（公告板）与在途子代理（send_message）分发收口通知，要求立即停新活、落盘/整理已有成果并回报，同时核对后台工作流与定时任务（manage_task）；',
+        '3) 收回回报后逐个核对各工作区 git status，确认无未保存改动后再安全退役/清理（未合并或卡死的保留分支并在交接板标注，严禁盲杀丢代码；闲置 browser 保持 idle）；',
+        '4) 仅由主会话统一汇总，将进展、基线 commit、保留分支、剩余清单与验收命令写入 .claude/execution-board.md，向用户输出一份可直接复制给新会话的纯文本提示词；',
+        `5) 在回复结尾向用户附上如下提醒后立即停止：「${NEW_SESSION_HANDOFF_REMINDER}」`
+      ].join(' ')
+    : [
+        '1) 立即收口当前最小原子改动并提交或暂存；',
+        '2) 核对 git status；',
+        '3) 将进展、基线 commit、剩余清单与验收命令写入 .claude/execution-board.md，向用户输出一份可直接复制给新会话的纯文本提示词；',
+        `4) 在回复结尾向用户附上如下提醒后立即停止：「${NEW_SESSION_HANDOFF_REMINDER}」`
+      ].join(' ');
   return [
     `【天工低配额强收尾】（${modeLabel}）${reasons.join('，')}。`,
-    `严禁切往 3P 池，请立刻执行安全收尾硬顺序：${steps}`,
+    `严禁切往 3P 池，请由顶层主会话统一执行安全收尾硬顺序：${steps}`,
     '（如用户确认要在极低余额下继续，请在消息中加入 #continue。）'
+  ].join('\n');
+}
+
+/**
+ * 构建非顶层子会话（Swarm worker / helper / 内置或自定义子代理 / 工作流子智能体）专用轻量刹车指令
+ * 严禁子会话抢写交接板或面向用户输出开场白，全部汇总交回顶层主会话完成
+ */
+export function buildChildBrakeMessage({
+  kind = 'subagent',
+  isReadOnlyOrSandboxed = false,
+  reasons = [],
+  isSoftFreeze = false
+}) {
+  const roleLabel = kind === 'swarm_worker' ? 'Swarm worker' : '子代理/工作流子智能体';
+  const stageLabel = isSoftFreeze ? '低配额预警·轻量刹车' : '低配额紧急刹车';
+  let actionLine;
+  if (kind === 'swarm_worker') {
+    actionLine = '请立即停止扩张新任务（禁止再调用 swarm add / invoke_subagent / run_workflow），将当前最小原子改动落盘并提交/暂存到各自工作分支，在公告板向 Coordinator/父级回报改动文件、验证结果与未完成阻塞点后立即结束本轮。';
+  } else if (isReadOnlyOrSandboxed) {
+    actionLine = '请立即停止进一步检索或页面交互，直接将目前已获取的关键事实、文件路径或检查结果整理回报给父会话并立即结束本轮（不要尝试写入项目文件）。';
+  } else {
+    actionLine = '请立即停止扩张新任务（禁止再派生下级子代理或工作流），将当前最小原子改动落盘（不动 Git 暂存区、不擅自提交），把改动文件、验证结果与未完项清晰回报给父会话并立即结束本轮。';
+  }
+  return [
+    `【天工${stageLabel}】（${roleLabel}）${reasons.join('，')}。`,
+    actionLine,
+    '重要职责边界：严禁子会话自行写入 .claude/execution-board.md 或直接面向用户生成新会话提示词，所有全局汇总与交接统一由顶层主会话完成。'
   ].join('\n');
 }
 

@@ -24,6 +24,7 @@ import {
 import { appendEvent, clearEvents, MAX_EVENTS, readEvents } from '../src/core/events.mjs';
 import { getStateKey, getStatePath, hasStateKey, markStateKey } from '../src/core/state.mjs';
 import {
+  getConversationHierarchy,
   getSwarmChildren,
   MONITOR_NAME_REGEX,
   readLatestGeneration,
@@ -213,14 +214,39 @@ test('antigravity-db: SQLite + Protobuf 读取、排除内置子代理与配额�
     ins.run('child-monitor', 'monitor', 'parent-1', 0, 'IDLE', '2026-11-27 10:02:00');
     ins.run('child-worker', 's4-tasks', 'parent-1', 0, 'IDLE', '2026-11-27 10:03:00');
     ins.run('child-rev', 'code-reviewer', 'parent-1', 1, 'IDLE', '2026-11-27 10:04:00');
+    ins.run('child-helper', 's4-helper', 'child-worker', 0, 'CASCADE_RUN_STATUS_RUNNING', '2026-11-27 10:05:00');
+    ins.run('child-self-run', 'self', 'parent-1', 0, 'CASCADE_RUN_STATUS_RUNNING', '2026-11-27 10:06:00');
+    ins.run('child-custom', 'db-migrator', 'parent-1', 0, 'CASCADE_RUN_STATUS_RUNNING', '2026-11-27 10:07:00');
     sumDb.close();
 
-    const children = getSwarmChildren('parent-1', { appDataDir: appRoot });
-    // research & browser 被排除，只保留 3 个真正 Swarm 成员
+    const customSet = new Set(['db-migrator']);
+    const children = getSwarmChildren('parent-1', { appDataDir: appRoot, customSubagentNames: customSet });
+    // research / browser / self / 已登记的 db-migrator 均被排除，只保留 3 个真正 Swarm 成员
     assert.equal(children.allWorkers.length, 3);
     assert.equal(children.activeWorkers.length, 2);
     assert.equal(children.hasNonMonitorWorker, true);
     assert.equal(children.hasReviewWorker, true);
+
+    // 验证多层会话树识别：root -> worker -> helper 与子代理身份区分
+    const rootTree = getConversationHierarchy('parent-1', { appDataDir: appRoot, customSubagentNames: customSet });
+    assert.equal(rootTree.self.kind, 'root');
+    assert.equal(rootTree.self.isChild, false);
+    assert.equal(rootTree.activeSwarmWorkers.length, 3); // monitor + s4-tasks + s4-helper（二级 helper）
+    assert.equal(rootTree.activeSubagents.length, 2); // self(RUNNING) + db-migrator(RUNNING)，不含 IDLE 的 research/browser
+
+    const helperTree = getConversationHierarchy('child-helper', { appDataDir: appRoot, customSubagentNames: customSet });
+    assert.equal(helperTree.self.isChild, true);
+    assert.equal(helperTree.self.kind, 'swarm_worker');
+    assert.equal(helperTree.self.rootConversationId, 'parent-1');
+    assert.equal(helperTree.treeHasActiveSwarm, true);
+
+    const customSubTree = getConversationHierarchy('child-custom', { appDataDir: appRoot, customSubagentNames: customSet });
+    assert.equal(customSubTree.self.kind, 'subagent');
+    assert.equal(customSubTree.self.isReadOnlyOrSandboxed, false);
+
+    const researchTree = getConversationHierarchy('child-research', { appDataDir: appRoot, customSubagentNames: customSet });
+    assert.equal(researchTree.self.kind, 'subagent');
+    assert.equal(researchTree.self.isReadOnlyOrSandboxed, true);
     assert.equal(resolveSwarmTargetConversationId('parent-1', 's4-tasks', { appDataDir: appRoot }), 'child-worker');
     assert.equal(resolveSwarmTargetConversationId('parent-1', 'coordinator', { appDataDir: appRoot }), 'parent-1');
     // 已 killed 的旧同名 worker 不得被误查（Fail-Open 返回 null）

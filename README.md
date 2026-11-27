@@ -6,7 +6,7 @@
 
 - **3P 池严防与安全收尾**：默认彻底禁止 Swarm 自主切往 Claude / GPT 第三方池（逃生口 `#allow-3p`），触线自动转入安全收尾硬顺序。
 - **冷启动熔断与防二次清缓存**：首轮调用拦截高上下文缓存失效（逃生口 `#force`）；拦截重启滞后导致的同模型重复切换与大上下文原地切模型。
-- **双档低配额自动收尾**：只读 `agy-powertools/quota-samples.json`，区分单会话（5h ≤ 3%）与活跃 Swarm（5h ≤ 5% 只收不发、≤ 3% 强收尾；周 ≤ 2% 强收尾），逃生口 `#continue`。
+- **全链路低配额自动收尾**：只读 `agy-powertools/quota-samples.json`，区分单会话（5h ≤ 3%）与多代理会话（Swarm / 子代理 / 工作流在 5h ≤ 5% 只收不发、≤ 3% 强收尾；周 ≤ 2% 强收尾），逃生口 `#continue`；由顶层主会话统一分发收口与汇总，子会话仅轻量刹车回报，末尾生成可直接复制的新会话提示词。
 - **角色模型可配化与硬锁定**：`SessionStart` 动态同步 UI 最新模型配置表；`PreToolUse` 强制锁定 `monitor` 看门狗模型（默认 `gemini-4-hydrogen-low`）与 `research` 只读子代理降档（默认 `flash`）。
 - **Swarm 默认审改闭环与 `/handoff`**：内置常驻编排协议（含「审查出方案、修复只落地」决策完备规格与 Fixer 退回规则）、未审查 `Stop` 防偷懒门禁（逃生口 `#skip-review`）及 `/handoff` 一键安全收工技能。
 - **中文 MCP App 面板**：在左侧主栏（`global`）与右侧辅助栏（`aux_pane`）挂载「天工」设置与拦截日志面板，编辑即持久化至 `${PLUGIN_DATA}/settings.json`。

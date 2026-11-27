@@ -394,6 +394,11 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重�
 });
 
 test('release-notes: 从 CHANGELOG.md 精准提取对应版本完整更新正文（不附跳转链接）', () => {
+  const notes03 = buildReleaseNotes('0.3.0', { rootDir: process.cwd() });
+  assert.match(notes03, /全链路多代理体系/);
+  assert.match(notes03, /主会话唯一汇总/);
+  assert.equal(/Full Changelog/i.test(notes03), false);
+
   const notes = buildReleaseNotes('0.2.0', { rootDir: process.cwd() });
   assert.match(notes, /后台静默自动更新/);
   assert.match(notes, /关于/);
