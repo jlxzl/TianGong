@@ -71,7 +71,8 @@ const RULE_LABELS: Record<string, string> = {
   cold_start_breaker: '首轮冷启动熔断',
   quota_hard_wind_down: '低配额强收尾',
   quota_swarm_soft_freeze: 'Swarm 5% 只收不发',
-  stop_require_review_loop: '未审查防偷懒门禁'
+  stop_require_review_loop: '未审查防偷懒门禁',
+  auto_update: '后台自动更新'
 };
 
 const ACTION_LABELS: Record<string, string> = {
@@ -80,7 +81,10 @@ const ACTION_LABELS: Record<string, string> = {
   overwrite: '改写',
   terminate: '熔断',
   inject: '提示',
-  continue: '续跑'
+  continue: '续跑',
+  updated: '已热更新',
+  failed: '失败',
+  'rolled-back': '已回滚'
 };
 
 // 检测原生 HTML <input type="checkbox" switch> 支持情况，不支持时启用无障碍自定义样式与 role="switch"
@@ -110,6 +114,9 @@ let currentCatalog: {
   ]
 };
 let currentEvents: EventRecord[] = [];
+let currentUpdateState: any = null;
+let currentRepositoryUrl = 'https://github.com/jlxzl/TianGong';
+let isUpdatingNow = false;
 let saveTimer: number | null = null;
 let pendingSaveChain: Promise<void> = Promise.resolve();
 let stateEpoch = 0;
@@ -315,8 +322,63 @@ function renderSettings(settings: any) {
     ($('stop-gate') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.stopGateRequireReview);
     ($('max-review-rounds') as HTMLInputElement).value = String(qg.swarmWorkflow.maxReviewRounds);
     ($('escalation-limit') as HTMLInputElement).value = String(qg.swarmWorkflow.escalationRetryLimit);
+
+    const au = settings.autoUpdate || {};
+    ($('auto-check-start') as HTMLInputElement).checked = au.autoCheckOnStart !== false;
+    ($('auto-install-idle') as HTMLInputElement).checked = au.autoInstallOnIdle !== false;
+    const hours = Number(au.checkIntervalHours || 6);
+    $('auto-check-hint').textContent = `默认开启。每 ${hours} 小时检查一次 GitHub 新版本。`;
   } finally {
     isRendering = false;
+  }
+}
+
+function renderUpdateState(updateState: any, fallbackVersion = '') {
+  currentUpdateState = updateState || null;
+  const ver = updateState?.currentVersion || fallbackVersion || '0.2.0';
+  $('about-version').textContent = ver.startsWith('v') ? ver : `v${ver}`;
+
+  const btn = $('btn-update-action') as HTMLButtonElement;
+  btn.classList.remove('is-current', 'is-available', 'is-error');
+  btn.disabled = isUpdatingNow;
+
+  if (isUpdatingNow) {
+    btn.textContent = '正在处理…';
+    btn.title = '正在与 GitHub Releases 通信或校验安装包';
+    return;
+  }
+
+  const st = updateState?.status || 'idle';
+  if (st === 'available' && updateState?.canInstall) {
+    btn.textContent = `↓ 发现 v${updateState.latestVersion} · 立即热更新`;
+    btn.classList.add('is-available');
+    btn.title = '点击下载并校验 SHA256 后自动热更新';
+  } else if (st === 'available') {
+    btn.textContent = `发现 v${updateState.latestVersion}（前往查看）`;
+    btn.classList.add('is-available');
+    btn.title = '该版本未附带自动更新校验包，可前往 GitHub Release 查看';
+  } else if (st === 'current' || st === 'completed') {
+    btn.textContent = '✓ 已是最新';
+    btn.classList.add('is-current');
+    const checkedLabel = updateState?.lastCheckedAt
+      ? `上次检查：${formatTime(updateState.lastCheckedAt)}（点击重新检查）`
+      : '点击立即重新检查更新';
+    btn.title = checkedLabel;
+  } else if (st === 'no-release') {
+    btn.textContent = '✓ 已是最新';
+    btn.classList.add('is-current');
+    btn.title = 'GitHub 暂无更高版本 Release（点击重新检查）';
+  } else if (st === 'rate-limited') {
+    btn.textContent = '检查受限 · 稍后重试';
+    btn.classList.add('is-error');
+    btn.title = 'GitHub API 暂时限流，稍后点击重试';
+  } else if (st === 'failed' || st === 'rolled-back') {
+    btn.textContent = '检查/更新失败 · 重试';
+    btn.classList.add('is-error');
+    btn.title = updateState?.error || '点击重试检查更新';
+  } else {
+    btn.textContent = '检查更新';
+    btn.title = '点击立即检查 GitHub 新版本';
   }
 }
 
@@ -366,6 +428,10 @@ function collectPatchFromForm() {
 
   return {
     enabled: checked('global-enabled'),
+    autoUpdate: {
+      autoCheckOnStart: checked('auto-check-start'),
+      autoInstallOnIdle: checked('auto-install-idle')
+    },
     modules: {
       quotaGuard: {
         enabled: checked('qg-enabled'),
@@ -531,9 +597,15 @@ function renderEvents() {
 
 function hydrateState(sc: any) {
   if (!sc) return;
+  if (typeof sc.repositoryUrl === 'string' && sc.repositoryUrl) {
+    currentRepositoryUrl = sc.repositoryUrl;
+  }
   if (sc.catalog) currentCatalog = sc.catalog;
   if (sc.settings) renderSettings(sc.settings);
   if (sc.quota !== undefined) renderQuota(sc.quota);
+  if (sc.updateState || sc.version) {
+    renderUpdateState(sc.updateState, sc.version);
+  }
   if (Array.isArray(sc.events)) {
     currentEvents = sc.events;
     renderEvents();
@@ -692,6 +764,88 @@ $('btn-clear-events').addEventListener('click', async () => {
     setStatus('已清空拦截日志');
   } catch (err: any) {
     setStatus(`清空失败：${err?.message || '请重试'}`, true);
+  }
+});
+
+$('btn-open-repo').addEventListener('click', async () => {
+  const caps = app.getHostCapabilities();
+  if (caps?.openLinks) {
+    try {
+      await app.openLink({ url: currentRepositoryUrl });
+      return;
+    } catch {
+      // 忽略打开失败并降级提示
+    }
+  }
+  setStatus(`仓库地址：${currentRepositoryUrl}`);
+});
+
+$('btn-update-action').addEventListener('click', async () => {
+  if (isUpdatingNow) return;
+  if (currentUpdateState?.status === 'available' && !currentUpdateState?.canInstall && currentUpdateState?.releaseUrl) {
+    const caps = app.getHostCapabilities();
+    if (caps?.openLinks) {
+      try {
+        await app.openLink({ url: currentUpdateState.releaseUrl });
+        return;
+      } catch { /* fallback to recheck */ }
+    }
+  }
+  const isReadyToInstall = currentUpdateState?.status === 'available' && currentUpdateState?.canInstall;
+
+  if (isReadyToInstall) {
+    const targetVer = currentUpdateState.latestVersion;
+    const ok = await confirmAction(
+      `立即热更新至 v${targetVer}`,
+      `将从 GitHub Release 下载 v${targetVer} 安装包，完成 SHA256 完整性校验后覆盖插件目录并自动刷新 MCP 服务（已保存的设置与日志不受影响）。`
+    );
+    if (!ok) return;
+
+    isUpdatingNow = true;
+    renderUpdateState(currentUpdateState);
+    setStatus(`正在校验并热更新至 v${targetVer}…`);
+    try {
+      const res = await app.callServerTool({ name: 'tg_apply_update', arguments: {} });
+      const sc = res?.structuredContent as any;
+      isUpdatingNow = false;
+      if (sc?.updateState) renderUpdateState(sc.updateState, sc.toVersion);
+      if (sc?.updated) {
+        setStatus(`已热更新至 v${sc.toVersion}，MCP 服务正在自动刷新`);
+      } else {
+        setStatus(sc?.error || '当前已是最新版本', Boolean(sc?.error));
+      }
+    } catch (err: any) {
+      isUpdatingNow = false;
+      renderUpdateState(currentUpdateState);
+      setStatus(`热更新失败：${err?.message || '请稍后重试'}`, true);
+    }
+    return;
+  }
+
+  isUpdatingNow = true;
+  renderUpdateState(currentUpdateState);
+  setStatus('正在检查 GitHub 新版本…');
+  try {
+    const res = await app.callServerTool({ name: 'tg_check_update', arguments: {} });
+    const sc = res?.structuredContent as any;
+    isUpdatingNow = false;
+    if (sc?.updateState) renderUpdateState(sc.updateState);
+    const st = sc?.updateState?.status;
+    if (st === 'available') {
+      setStatus(`发现新版本 v${sc.updateState.latestVersion}`);
+    } else if (st === 'current' || st === 'no-release') {
+      setStatus('当前已是最新版本');
+    } else if (st === 'rate-limited') {
+      setStatus('GitHub API 暂时限流，请稍后再试', true);
+    } else if (sc?.updateState?.error) {
+      setStatus(`检查失败：${sc.updateState.error}`, true);
+    } else {
+      setStatus('检查完成');
+    }
+  } catch (err: any) {
+    isUpdatingNow = false;
+    renderUpdateState(currentUpdateState);
+    setStatus(`检查失败：${err?.message || '请稍后重试'}`, true);
   }
 });
 

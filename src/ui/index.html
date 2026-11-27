@@ -257,6 +257,41 @@
                   </div>
                 </fieldset>
               </div>
+
+              <!-- 关于与自动更新卡片（三行圆角分割列表样式，两项开关默认均开启） -->
+              <section class="about-section" aria-labelledby="about-heading">
+                <h2 id="about-heading" class="about-heading">关于</h2>
+                <div class="about-card">
+                  <div class="about-row about-row-head">
+                    <div class="about-identity">
+                      <span class="about-name">天工（TianGong）</span>
+                      <button type="button" id="btn-open-repo" class="repo-link-btn" aria-label="打开 GitHub 仓库主页" title="打开 GitHub 仓库主页">
+                        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+                          <path d="M6.5 3.5H3.5C2.95 3.5 2.5 3.95 2.5 4.5V12.5C2.5 13.05 2.95 13.5 3.5 13.5H11.5C12.05 13.5 12.5 13.05 12.5 12.5V9.5M9.5 2.5H13.5V6.5M13.5 2.5L7.5 8.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                      </button>
+                      <span id="about-version" class="version-pill">v0.2.0</span>
+                    </div>
+                    <button type="button" id="btn-update-action" class="update-pill" aria-live="polite">检查更新</button>
+                  </div>
+
+                  <div class="about-row">
+                    <div class="field-meta">
+                      <label for="auto-check-start">启动时自动检查更新</label>
+                      <span id="auto-check-hint" class="hint">默认开启。每 6 小时检查一次 GitHub 新版本。</span>
+                    </div>
+                    <input id="auto-check-start" name="autoUpdate.autoCheckOnStart" type="checkbox" switch aria-describedby="auto-check-hint">
+                  </div>
+
+                  <div class="about-row">
+                    <div class="field-meta">
+                      <label for="auto-install-idle">空闲时自动热更新</label>
+                      <span id="auto-install-hint" class="hint">默认开启。所有会话空闲时自动校验 SHA256 并热安装同大版本更新，无需重启客户端。</span>
+                    </div>
+                    <input id="auto-install-idle" name="autoUpdate.autoInstallOnIdle" type="checkbox" switch aria-describedby="auto-install-hint">
+                  </div>
+                </div>
+              </section>
             </form>
           </div>
         </section>
@@ -274,6 +309,7 @@
                     <option value="PreInvocation">PreInvocation</option>
                     <option value="Stop">Stop</option>
                     <option value="SessionStart">SessionStart</option>
+                    <option value="AutoUpdate">AutoUpdate</option>
                   </select>
                 </div>
                 <div class="filter-item">
@@ -286,6 +322,7 @@
                     <option value="terminate">熔断（terminate）</option>
                     <option value="inject">收尾提示（inject）</option>
                     <option value="continue">续跑提醒（continue）</option>
+                    <option value="updated">已热更新（updated）</option>
                   </select>
                 </div>
               </div>

@@ -1,8 +1,9 @@
 /**
  * 天工（TianGong）MCP App 服务端
  * - 仅暴露 1 个模型可见的极短打开入口工具 `open_tiangong`，同时声明 global + aux_pane 双入口
- * - 其余配置/配额/日志读写工具全部配置 visibility: ["app"]，对模型完全不可见
+ * - 其余配置/配额/日志/更新工具全部配置 visibility: ["app"]，对模型完全不可见
  * - UI 资源 ui://tiangong/app.html 采用严格默认 CSP（单文件自包含 HTML，零外部域名依赖）
+ * - 进程启动后挂载 .unref() 后台静默自动更新轮询器（仅在配置启用且全部会话空闲时自动热更）
  */
 
 import { existsSync, readFileSync } from 'node:fs';
@@ -29,25 +30,49 @@ import {
 } from '../core/settings.mjs';
 import { clearEvents, readEvents } from '../core/events.mjs';
 import { readQuotaSamples } from '../core/antigravity-db.mjs';
+import {
+  readInstalledVersion,
+  readUpdateState,
+  runUpdateCheck,
+  runUpdateInstall,
+  startBackgroundUpdater
+} from '../core/updater.mjs';
 
 export const APP_URI = 'ui://tiangong/app.html';
-export const PLUGIN_VERSION = '0.1.0';
+export const FALLBACK_VERSION = '0.2.0';
 
-function parseCliDataDir(argv = process.argv) {
-  const idx = argv.indexOf('--data-dir');
+function parseCliArg(flag, argv = process.argv) {
+  const idx = argv.indexOf(flag);
   if (idx >= 0 && argv[idx + 1]) return argv[idx + 1];
-  const eqArg = argv.find((a) => a.startsWith('--data-dir='));
-  if (eqArg) return eqArg.slice('--data-dir='.length);
+  const prefix = `${flag}=`;
+  const eqArg = argv.find((a) => a.startsWith(prefix));
+  if (eqArg) return eqArg.slice(prefix.length);
   return undefined;
 }
 
-function resolveDefaultHtmlPath() {
+function resolveDefaultPluginRoot() {
+  const cliRoot = parseCliArg('--plugin-root');
+  if (cliRoot) return resolve(cliRoot);
+  if (process.env.PLUGIN_ROOT) return resolve(process.env.PLUGIN_ROOT);
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, '..'),
+    resolve(here, '../..')
+  ];
+  for (const dir of candidates) {
+    if (existsSync(join(dir, 'plugin.json'))) return dir;
+  }
+  return candidates[0];
+}
+
+function resolveDefaultHtmlPath(pluginRoot) {
   if (process.env.TIANGONG_APP_HTML && existsSync(process.env.TIANGONG_APP_HTML)) {
     return process.env.TIANGONG_APP_HTML;
   }
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [
     join(here, 'app.html'),
+    join(pluginRoot, 'dist', 'app.html'),
     resolve(here, '../../dist/app.html')
   ];
   for (const p of candidates) {
@@ -56,8 +81,9 @@ function resolveDefaultHtmlPath() {
   return candidates[0];
 }
 
-function buildStatePayload({ dataDir, appDataDir, quotaSamplesPath, now = Date.now() }) {
+function buildStatePayload({ dataDir, pluginRoot, appDataDir, quotaSamplesPath, now = Date.now() }) {
   const settings = loadSettings({ dataDir });
+  const version = readInstalledVersion(pluginRoot, FALLBACK_VERSION);
   const freshness = settings.modules.quotaGuard.quota.freshnessMinutes;
   const quota = readQuotaSamples({
     quotaSamplesPath,
@@ -69,14 +95,18 @@ function buildStatePayload({ dataDir, appDataDir, quotaSamplesPath, now = Date.n
   const totalSavedUsd = Number(
     events.reduce((sum, item) => sum + (Number(item.estimatedSavedUsd) || 0), 0).toFixed(2)
   );
+  const repoSlug = settings.autoUpdate?.repository || 'jlxzl/TianGong';
+  const updateState = readUpdateState({ dataDir, currentVersion: version, now });
 
   return {
-    version: PLUGIN_VERSION,
+    version,
+    repositoryUrl: `https://github.com/${repoSlug}`,
     dataDir: getPluginDataDir(dataDir),
     settings,
     quota,
     events,
     totalSavedUsd,
+    updateState,
     catalog: {
       models: MODEL_CATALOG,
       effortLabels: EFFORT_LABELS,
@@ -89,14 +119,18 @@ function buildStatePayload({ dataDir, appDataDir, quotaSamplesPath, now = Date.n
  * 构建天工 MCP App Server 实例（导出供单元测试与 CLI 复用）
  */
 export function createTianGongMcpServer(options = {}) {
-  const dataDir = getPluginDataDir(options.dataDir || parseCliDataDir());
+  const dataDir = getPluginDataDir(options.dataDir || parseCliArg('--data-dir'));
+  const pluginRoot = options.pluginRoot || resolveDefaultPluginRoot();
   const appDataDir = options.appDataDir;
   const quotaSamplesPath = options.quotaSamplesPath;
-  const htmlPath = options.htmlPath || resolveDefaultHtmlPath();
+  const htmlPath = options.htmlPath || resolveDefaultHtmlPath(pluginRoot);
+  const fetcher = options.fetcher || globalThis.fetch;
+  const restartFn = options.restartFn;
+  const version = readInstalledVersion(pluginRoot, FALLBACK_VERSION);
 
   const server = new McpServer({
     name: 'tiangong',
-    version: PLUGIN_VERSION
+    version
   });
 
   // 唯一对模型可见的极短打开入口（同时挂载 global 主栏与 aux_pane 侧边栏）
@@ -120,7 +154,7 @@ export function createTianGongMcpServer(options = {}) {
       }
     },
     async (args = {}) => {
-      const state = buildStatePayload({ dataDir, appDataDir, quotaSamplesPath });
+      const state = buildStatePayload({ dataDir, pluginRoot, appDataDir, quotaSamplesPath });
       const initialTab = args?.tab === 'events' ? 'events' : 'quota-guard';
       return {
         content: [{ type: 'text', text: '已打开天工设置与额度守卫面板。' }],
@@ -138,14 +172,14 @@ export function createTianGongMcpServer(options = {}) {
     'tg_get_state',
     {
       title: '读取天工状态',
-      description: '读取天工配置、Gemini 实时配额采样、模型目录与拦截日志。',
+      description: '读取天工配置、Gemini 实时配额采样、模型目录、拦截日志与更新状态。',
       inputSchema: {},
       _meta: {
         ui: { visibility: ['app'] }
       }
     },
     async () => {
-      const state = buildStatePayload({ dataDir, appDataDir, quotaSamplesPath });
+      const state = buildStatePayload({ dataDir, pluginRoot, appDataDir, quotaSamplesPath });
       return {
         content: [{ type: 'text', text: 'OK' }],
         structuredContent: state
@@ -168,13 +202,14 @@ export function createTianGongMcpServer(options = {}) {
     },
     async (args) => {
       const saved = saveSettings(args?.patch || {}, { dataDir });
-      const state = buildStatePayload({ dataDir, appDataDir, quotaSamplesPath });
+      const state = buildStatePayload({ dataDir, pluginRoot, appDataDir, quotaSamplesPath });
       return {
         content: [{ type: 'text', text: 'SAVED' }],
         structuredContent: {
           savedAt: Date.now(),
           settings: saved,
-          quota: state.quota
+          quota: state.quota,
+          updateState: state.updateState
         }
       };
     }
@@ -193,13 +228,14 @@ export function createTianGongMcpServer(options = {}) {
     },
     async () => {
       const settings = resetSettings({ dataDir });
-      const state = buildStatePayload({ dataDir, appDataDir, quotaSamplesPath });
+      const state = buildStatePayload({ dataDir, pluginRoot, appDataDir, quotaSamplesPath });
       return {
         content: [{ type: 'text', text: 'RESET' }],
         structuredContent: {
           savedAt: Date.now(),
           settings,
-          quota: state.quota
+          quota: state.quota,
+          updateState: state.updateState
         }
       };
     }
@@ -210,7 +246,7 @@ export function createTianGongMcpServer(options = {}) {
     'tg_get_events',
     {
       title: '查询天工拦截日志',
-      description: '查询近期额度守卫拦截、改写、冷启动熔断与自动收尾记录。',
+      description: '查询近期额度守卫拦截、改写、冷启动熔断、自动收尾与自动更新记录。',
       inputSchema: {
         limit: z.number().int().min(1).max(200).optional(),
         event: z.string().optional(),
@@ -259,6 +295,78 @@ export function createTianGongMcpServer(options = {}) {
     }
   );
 
+  registerAppTool(
+    server,
+    'tg_check_update',
+    {
+      title: '检查天工更新',
+      description: '立即查询 GitHub Releases 检查是否存在天工新版本。',
+      inputSchema: {},
+      _meta: {
+        ui: { visibility: ['app'] }
+      }
+    },
+    async () => {
+      const currentVersion = readInstalledVersion(pluginRoot, FALLBACK_VERSION);
+      const { result, state } = await runUpdateCheck({
+        dataDir,
+        pluginRoot,
+        currentVersion,
+        fetcher
+      });
+      return {
+        content: [{ type: 'text', text: `UPDATE_CHECK:${state.status}` }],
+        structuredContent: { result, updateState: state }
+      };
+    }
+  );
+
+  registerAppTool(
+    server,
+    'tg_apply_update',
+    {
+      title: '执行天工热更新',
+      description: '下载并校验 GitHub Release SHA256 安装包，原子覆盖插件目录并热刷新 MCP 服务。',
+      inputSchema: {},
+      _meta: {
+        ui: { visibility: ['app'] }
+      }
+    },
+    async () => {
+      const currentVersion = readInstalledVersion(pluginRoot, FALLBACK_VERSION);
+      try {
+        const outcome = await runUpdateInstall({
+          dataDir,
+          pluginRoot,
+          currentVersion,
+          fetcher,
+          ...(restartFn ? { restartFn } : {}),
+          deferRestartMs: 350
+        });
+        return {
+          content: [{ type: 'text', text: outcome.updated ? `UPDATED:${outcome.toVersion}` : `NO_UPDATE:${outcome.status}` }],
+          structuredContent: {
+            updated: outcome.updated,
+            fromVersion: outcome.fromVersion || currentVersion,
+            toVersion: outcome.toVersion || currentVersion,
+            filesUpdated: outcome.filesUpdated || 0,
+            updateState: outcome.state
+          }
+        };
+      } catch (err) {
+        const updateState = readUpdateState({ dataDir, currentVersion });
+        return {
+          content: [{ type: 'text', text: `UPDATE_FAILED:${err?.message || 'unknown'}` }],
+          structuredContent: {
+            updated: false,
+            error: String(err?.message || '更新失败'),
+            updateState
+          }
+        };
+      }
+    }
+  );
+
   // 单文件自包含 HTML 资源（零外部 CSP 域名，strict default-src 'none'）
   registerAppResource(
     server,
@@ -297,7 +405,13 @@ const isDirectEntry = Boolean(
 );
 
 if (isDirectEntry) {
-  const server = createTianGongMcpServer();
+  const dataDir = getPluginDataDir(parseCliArg('--data-dir'));
+  const pluginRoot = resolveDefaultPluginRoot();
+  const server = createTianGongMcpServer({ dataDir, pluginRoot });
   const transport = new StdioServerTransport();
   await server.connect(transport);
+
+  if (process.env.TIANGONG_DISABLE_BG_UPDATER !== '1') {
+    startBackgroundUpdater({ dataDir, pluginRoot });
+  }
 }

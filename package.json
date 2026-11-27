@@ -1,11 +1,12 @@
 {
   "name": "tiangong",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "TianGong (天工) - Antigravity 2.0 可扩展多模块个人增强插件底座",
   "scripts": {
     "build": "node scripts/build.mjs",
+    "build:release": "node scripts/build-release.mjs",
     "test": "node --test test/*.test.mjs",
     "install:plugin": "pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/install.ps1"
   },

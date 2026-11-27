@@ -669,6 +669,140 @@ input[type="checkbox"][switch] {
   min-inline-size: 135px;
 }
 
+/* 关于与自动更新卡片（三行圆角列表风格） */
+.about-section {
+  margin-block-start: 1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.about-heading {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.about-card {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.about-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.85rem;
+  padding: 0.85rem 1rem;
+}
+
+.about-row + .about-row {
+  border-block-start: 1px solid var(--border-secondary);
+}
+
+.about-row-head {
+  flex-wrap: wrap;
+}
+
+.about-identity {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-inline-size: 0;
+}
+
+.about-name {
+  font-weight: 600;
+  font-size: 0.9375rem;
+}
+
+.repo-link-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 24px;
+  block-size: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.repo-link-btn:hover {
+  color: var(--accent);
+  background: var(--bg-tertiary);
+}
+
+.repo-link-btn:focus-visible,
+.update-pill:focus-visible {
+  outline: 3px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.version-pill {
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.14rem 0.55rem;
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+}
+
+.update-pill {
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  padding: 0.3rem 0.85rem;
+  min-block-size: 30px;
+  border-radius: 999px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.update-pill:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.update-pill:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.update-pill.is-current {
+  color: var(--success);
+  border-color: var(--border-secondary);
+}
+
+.update-pill.is-available {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.update-pill.is-error {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+.action-tag.act-updated {
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.action-tag.act-failed,
+.action-tag.act-rolled-back {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
 /* 拦截日志页签 */
 .events-toolbar {
   display: flex;

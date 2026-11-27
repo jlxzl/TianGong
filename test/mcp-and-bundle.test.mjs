@@ -19,9 +19,12 @@ const ALLOWED_PLUGIN_JSON_KEYS = new Set([
   'disabled'
 ]);
 
-function runMcpSession(args, requests) {
+function runMcpSession(args, requests, extraEnv = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, TIANGONG_DISABLE_BG_UPDATER: '1', ...extraEnv }
+    });
     let buf = '';
     let stderr = '';
     const byId = new Map();
@@ -132,23 +135,30 @@ test('MCP App bundle: visibility=["app"] 隔离、global+aux_pane 双入口、CS
     ]);
 
     const appOnly = tools.filter((t) => t.name !== 'open_tiangong');
-    assert.equal(appOnly.length, 5);
+    assert.equal(appOnly.length, 7);
+    const appOnlyNames = new Set(appOnly.map((t) => t.name));
+    assert.ok(appOnlyNames.has('tg_check_update'));
+    assert.ok(appOnlyNames.has('tg_apply_update'));
     for (const t of appOnly) {
       assert.deepEqual(t._meta?.ui?.visibility, ['app'], `${t.name} 必须严格设置 visibility: ["app"]`);
     }
 
-    // 验证单文件 HTML 资源与严格 CSP
+    // 验证单文件 HTML 资源与严格 CSP（含「关于」区块且无外链/内联事件）
     const contentItem = results[3].result.contents[0];
     assert.equal(contentItem.mimeType, 'text/html;profile=mcp-app');
     const html = contentItem.text;
     assert.ok(html.length > 5000 && Buffer.byteLength(html, 'utf8') < 1024 * 1024);
     assert.match(html, /<meta name="color-scheme" content="light dark">/);
+    assert.match(html, /启动时自动检查更新/);
+    assert.match(html, /空闲时自动热更新/);
     assert.equal(/<script[^>]+src=/i.test(html), false, '禁止外链脚本');
     assert.equal(/<link[^>]+href=["']https?:/i.test(html), false, '禁止外链样式表');
     assert.equal(/\sonclick=/i.test(html), false, '禁止内联 onclick 处理器');
 
-    // 验证读写与恢复默认闭环
+    // 验证读写与恢复默认闭环（含 autoUpdate 默认全部开启）
     assert.equal(results[4].result.structuredContent.initialTab, 'quota-guard');
+    assert.equal(results[4].result.structuredContent.settings.autoUpdate.autoCheckOnStart, true);
+    assert.equal(results[4].result.structuredContent.settings.autoUpdate.autoInstallOnIdle, true);
     assert.equal(results[5].result.structuredContent.settings.modules.quotaGuard.quota.singleSession5hWindDownPct, 4);
     assert.equal(results[6].result.structuredContent.settings.modules.quotaGuard.modelRouting.roles.monitor, 'gemini-3.8-flash-low');
     assert.deepEqual(results[7].result.structuredContent.settings.modules.quotaGuard.modelRouting.roles, {

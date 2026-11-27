@@ -14,6 +14,12 @@ export const SCHEMA_VERSION = 1;
 export const DEFAULT_SETTINGS = Object.freeze({
   schemaVersion: SCHEMA_VERSION,
   enabled: true,
+  autoUpdate: {
+    autoCheckOnStart: true,
+    autoInstallOnIdle: true,
+    checkIntervalHours: 6,
+    repository: 'jlxzl/TianGong'
+  },
   modules: {
     quotaGuard: {
       enabled: true,
@@ -64,6 +70,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
 
 const VALID_LARGE_CTX_ACTIONS = new Set(['deny', 'force_ask']);
 const VALID_RESEARCH_MODELS = new Set(['flash_lite', 'flash', 'pro', 'inherit']);
+const REPO_SLUG_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 export function getPluginDataDir(overrideDir) {
   if (overrideDir && typeof overrideDir === 'string') return overrideDir;
@@ -125,6 +132,10 @@ export function sanitizeSettings(raw) {
   const merged = deepMergeObjects(defaults, isPlainObject(raw) ? raw : {});
   const dqg = defaults.modules.quotaGuard;
   const qg = isPlainObject(merged.modules?.quotaGuard) ? merged.modules.quotaGuard : dqg;
+  const au = isPlainObject(merged.autoUpdate) ? merged.autoUpdate : defaults.autoUpdate;
+  const repoSlug = typeof au.repository === 'string' && REPO_SLUG_REGEX.test(au.repository.trim())
+    ? au.repository.trim()
+    : defaults.autoUpdate.repository;
 
   const q = isPlainObject(qg.quota) ? qg.quota : dqg.quota;
   const cp = isPlainObject(qg.cacheProtection) ? qg.cacheProtection : dqg.cacheProtection;
@@ -145,6 +156,12 @@ export function sanitizeSettings(raw) {
   return {
     schemaVersion: SCHEMA_VERSION,
     enabled: toBool(merged.enabled, defaults.enabled),
+    autoUpdate: {
+      autoCheckOnStart: toBool(au.autoCheckOnStart, defaults.autoUpdate.autoCheckOnStart),
+      autoInstallOnIdle: toBool(au.autoInstallOnIdle, defaults.autoUpdate.autoInstallOnIdle),
+      checkIntervalHours: clampNumber(au.checkIntervalHours, defaults.autoUpdate.checkIntervalHours, 1, 168, true),
+      repository: repoSlug
+    },
     modules: {
       quotaGuard: {
         enabled: toBool(qg.enabled, dqg.enabled),

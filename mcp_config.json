@@ -5,7 +5,9 @@
       "args": [
         "${PLUGIN_ROOT}/dist/mcp-server.mjs",
         "--data-dir",
-        "${PLUGIN_DATA}"
+        "${PLUGIN_DATA}",
+        "--plugin-root",
+        "${PLUGIN_ROOT}"
       ]
     }
   }

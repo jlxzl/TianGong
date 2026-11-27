@@ -1,0 +1,714 @@
+/**
+ * 天工（TianGong）后台静默自动更新引擎
+ * - 定时轮询 GitHub Releases（支持面板开关与轮询间隔动态配置）
+ * - 严格 HTTPS 域名校验 + SHA256 摘要校验 + 逐文件白名单原子覆盖与失败回滚
+ * - 更新落盘后自动调用 Antigravity Language Server `RefreshMcpServers` 热重启 MCP 服务
+ * - 全路径 Fail-Open，网络离线或 API 限流绝不影响插件核心功能
+ */
+
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { atomicWriteFileSync } from './atomic-fs.mjs';
+import { getPluginDataDir, loadSettings } from './settings.mjs';
+import { appendEvent } from './events.mjs';
+import { hasRunningConversations } from './antigravity-db.mjs';
+import {
+  applyBundleToPluginDir,
+  decodeReleaseBundle,
+  MAX_BUNDLE_RAW_BYTES,
+  releaseBundleFilename,
+  sha256Hex
+} from './release-package.mjs';
+
+const DEFAULT_REPO = 'jlxzl/TianGong';
+const REPO_SLUG_REGEX = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
+const SEMVER_PARSE_REGEX = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+const SHA256_REGEX = /^[a-f0-9]{64}$/;
+const MAX_RELEASE_JSON_BYTES = 1024 * 1024;
+const MAX_CHECKSUM_BYTES = 4096;
+const STALE_IN_PROGRESS_MS = 180 * 1000;
+const STARTUP_DELAY_MS = 45 * 1000;
+const POLL_TICK_MS = 5 * 60 * 1000;
+
+export function isSameMajorVersion(current, next) {
+  const a = String(current || '').trim().match(SEMVER_PARSE_REGEX)?.[1];
+  const b = String(next || '').trim().match(SEMVER_PARSE_REGEX)?.[1];
+  return Boolean(a !== undefined && b !== undefined && a === b);
+}
+
+/**
+ * 标准 SemVer 版本比较：a > b 返回 1，a < b 返回 -1，相等返回 0，任一格式非法返回 null
+ */
+export function compareVersions(a, b) {
+  const x = String(a || '').trim().match(SEMVER_PARSE_REGEX);
+  const y = String(b || '').trim().match(SEMVER_PARSE_REGEX);
+  if (!x || !y) return null;
+
+  for (let i = 1; i <= 3; i++) {
+    const left = BigInt(x[i]);
+    const right = BigInt(y[i]);
+    if (left !== right) return left > right ? 1 : -1;
+  }
+
+  if (!x[4] && !y[4]) return 0;
+  if (!x[4]) return 1;
+  if (!y[4]) return -1;
+
+  const leftParts = x[4].split('.');
+  const rightParts = y[4].split('.');
+  for (let i = 0; i < Math.max(leftParts.length, rightParts.length); i++) {
+    if (leftParts[i] === undefined) return -1;
+    if (rightParts[i] === undefined) return 1;
+    if (leftParts[i] === rightParts[i]) continue;
+    const lNum = /^\d+$/.test(leftParts[i]);
+    const rNum = /^\d+$/.test(rightParts[i]);
+    if (lNum && rNum) return BigInt(leftParts[i]) > BigInt(rightParts[i]) ? 1 : -1;
+    if (lNum !== rNum) return lNum ? -1 : 1;
+    return leftParts[i] > rightParts[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+export function parseRepositorySlug(repo) {
+  const match = String(repo || '').trim().match(REPO_SLUG_REGEX);
+  if (!match) return null;
+  return { owner: match[1], repo: match[2].replace(/\.git$/i, '') };
+}
+
+export function getUpdateStatePath(dataDir) {
+  return join(getPluginDataDir(dataDir), 'update-state.json');
+}
+
+function getUpdateLockPath(dataDir) {
+  return join(getPluginDataDir(dataDir), 'update.lock');
+}
+
+export function readInstalledVersion(pluginRoot, fallbackVersion = '0.0.0') {
+  try {
+    if (pluginRoot) {
+      const p = join(pluginRoot, 'plugin.json');
+      if (existsSync(p)) {
+        const parsed = JSON.parse(readFileSync(p, 'utf8'));
+        if (typeof parsed?.version === 'string' && parsed.version.trim()) {
+          return parsed.version.trim();
+        }
+      }
+    }
+  } catch {
+    // Fail-Open 回退默认版本
+  }
+  return fallbackVersion;
+}
+
+export function readUpdateState({ dataDir, currentVersion = '', now = Date.now() } = {}) {
+  const filePath = getUpdateStatePath(dataDir);
+  const empty = {
+    status: 'idle',
+    currentVersion,
+    latestVersion: '',
+    releaseUrl: '',
+    notes: '',
+    publishedAt: '',
+    canInstall: false,
+    lastCheckedAt: 0,
+    lastUpdatedAt: 0,
+    restarted: false,
+    error: ''
+  };
+  if (!existsSync(filePath)) return empty;
+
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+    const state = {
+      ...empty,
+      ...(parsed && typeof parsed === 'object' ? parsed : {}),
+      currentVersion: currentVersion || parsed?.currentVersion || ''
+    };
+    const inProgress = ['checking', 'downloading', 'verifying', 'installing'].includes(state.status);
+    if (inProgress && now - Number(state.at || 0) > STALE_IN_PROGRESS_MS) {
+      state.status = 'failed';
+      state.error = '上次更新超时，已自动释放状态';
+    }
+    if (
+      state.latestVersion &&
+      state.currentVersion &&
+      compareVersions(state.currentVersion, state.latestVersion) >= 0 &&
+      state.status === 'available'
+    ) {
+      state.status = 'current';
+      state.canInstall = false;
+    }
+    return state;
+  } catch {
+    return empty;
+  }
+}
+
+function writeUpdateState(dataDir, patch, now = Date.now()) {
+  try {
+    const filePath = getUpdateStatePath(dataDir);
+    const prev = readUpdateState({ dataDir, now });
+    const next = { ...prev, ...patch, at: now };
+    atomicWriteFileSync(filePath, JSON.stringify(next, null, 2) + '\n');
+    return next;
+  } catch {
+    return patch;
+  }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code !== 'ESRCH';
+  }
+}
+
+function acquireUpdateLock(dataDir, now = Date.now()) {
+  const dir = getPluginDataDir(dataDir);
+  mkdirSync(dir, { recursive: true });
+  const lockPath = getUpdateLockPath(dir);
+  const nonce = randomUUID();
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, nonce, at: now }), 'utf8');
+      } finally {
+        closeSync(fd);
+      }
+      return nonce;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      try {
+        const existing = JSON.parse(readFileSync(lockPath, 'utf8'));
+        const expired = now - Number(existing?.at || 0) > STALE_IN_PROGRESS_MS;
+        if (!expired && isPidAlive(Number(existing?.pid))) {
+          throw new Error('已有更新任务正在执行中');
+        }
+        unlinkSync(lockPath);
+      } catch (innerErr) {
+        if (innerErr?.message === '已有更新任务正在执行中') throw innerErr;
+        try { unlinkSync(lockPath); } catch { /* noop */ }
+      }
+    }
+  }
+  throw new Error('获取更新锁失败');
+}
+
+function releaseUpdateLock(dataDir, nonce) {
+  if (!nonce) return;
+  const lockPath = getUpdateLockPath(dataDir);
+  try {
+    if (!existsSync(lockPath)) return;
+    const existing = JSON.parse(readFileSync(lockPath, 'utf8'));
+    if (existing?.nonce === nonce) {
+      unlinkSync(lockPath);
+    }
+  } catch {
+    // 清理失败忽略
+  }
+}
+
+function assertAllowedDownloadUrl(rawUrl, allowRedirectHosts = false) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('更新下载地址格式无效');
+  }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) {
+    throw new Error('仅允许安全 HTTPS 更新地址');
+  }
+  const host = parsed.hostname.toLowerCase();
+  const allowed = allowRedirectHosts
+    ? (host === 'github.com' || host.endsWith('.githubusercontent.com'))
+    : host === 'github.com';
+  if (!allowed) {
+    throw new Error(`不允许的更新下载域名：${host}`);
+  }
+}
+
+async function readResponseBufferWithLimit(response, maxBytes) {
+  if (!response.body || typeof response.body[Symbol.asyncIterator] !== 'function') {
+    const ab = await response.arrayBuffer();
+    if (ab.byteLength > maxBytes) throw new Error('下载内容超出大小上限');
+    return Buffer.from(ab);
+  }
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of response.body) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) throw new Error('下载内容超出大小上限');
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
+async function fetchGitHubAssetBytes(url, { fetcher = globalThis.fetch, maxBytes, currentVersion = '0.1.0' }) {
+  assertAllowedDownloadUrl(url, false);
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetcher(url, {
+        headers: { 'User-Agent': `tiangong/${currentVersion}` },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(60000)
+      });
+      if (!response.ok) {
+        throw new Error(`下载更新文件失败（HTTP ${response.status}）`);
+      }
+      if (response.url) {
+        assertAllowedDownloadUrl(response.url, true);
+      }
+      return await readResponseBufferWithLimit(response, maxBytes);
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0 && !/HTTP 4\d\d|上限|域名|HTTPS/.test(String(err?.message || ''))) {
+        await new Promise((r) => setTimeout(r, 600));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * 查询 GitHub Releases 最新稳定版
+ */
+export async function checkForRelease({
+  currentVersion,
+  repository = DEFAULT_REPO,
+  fetcher = globalThis.fetch
+} = {}) {
+  const parsedRepo = parseRepositorySlug(repository);
+  if (!parsedRepo) {
+    return { status: 'invalid-config', currentVersion, error: '仓库标识格式无效' };
+  }
+
+  const apiUrl = `https://api.github.com/repos/${parsedRepo.owner}/${parsedRepo.repo}/releases/latest`;
+  const response = await fetcher(apiUrl, {
+    headers: {
+      Accept: 'application/vnd.github+json',
+      'User-Agent': `tiangong/${currentVersion || '0.1.0'}`
+    },
+    redirect: 'error',
+    signal: AbortSignal.timeout(15000)
+  });
+
+  if (response.status === 404) {
+    return { status: 'no-release', currentVersion, latestVersion: '', canInstall: false };
+  }
+  if (response.status === 403 || response.status === 429) {
+    return { status: 'rate-limited', currentVersion, latestVersion: '', canInstall: false };
+  }
+  if (!response.ok) {
+    throw new Error(`GitHub Releases 接口返回 HTTP ${response.status}`);
+  }
+
+  const rawText = (await readResponseBufferWithLimit(response, MAX_RELEASE_JSON_BYTES)).toString('utf8');
+  const release = JSON.parse(rawText);
+  if (release?.draft || release?.prerelease) {
+    return { status: 'unsupported-release', currentVersion, latestVersion: '', canInstall: false };
+  }
+
+  const tag = String(release?.tag_name || '').trim();
+  const cmp = compareVersions(tag, currentVersion);
+  if (cmp === null) {
+    return { status: 'unsupported-release', currentVersion, latestVersion: '', canInstall: false };
+  }
+
+  const latestVersion = tag.replace(/^v/i, '');
+  const expectedAssetName = releaseBundleFilename(latestVersion);
+  const expectedChecksumName = `${expectedAssetName}.sha256`;
+  const assets = Array.isArray(release.assets) ? release.assets : [];
+
+  const bundleAsset = assets.find((a) => a?.name === expectedAssetName && a?.state === 'uploaded');
+  const checksumAsset = assets.find((a) => a?.name === expectedChecksumName && a?.state === 'uploaded');
+  const apiDigest = String(bundleAsset?.digest || '').match(/^sha256:([a-f0-9]{64})$/i)?.[1]?.toLowerCase() || '';
+
+  const downloadBase = `https://github.com/${parsedRepo.owner}/${parsedRepo.repo}/releases/download/${encodeURIComponent(tag)}/`;
+  const asset = bundleAsset
+    ? {
+        name: expectedAssetName,
+        url: downloadBase + encodeURIComponent(expectedAssetName),
+        sha256: apiDigest || undefined,
+        checksumUrl: checksumAsset ? downloadBase + encodeURIComponent(expectedChecksumName) : undefined
+      }
+    : null;
+
+  return {
+    status: cmp > 0 ? 'available' : 'current',
+    currentVersion,
+    latestVersion,
+    releaseUrl: `https://github.com/${parsedRepo.owner}/${parsedRepo.repo}/releases/tag/${encodeURIComponent(tag)}`,
+    publishedAt: String(release?.published_at || ''),
+    notes: typeof release?.body === 'string' ? release.body.slice(0, 6000) : '',
+    canInstall: Boolean(asset && (asset.sha256 || asset.checksumUrl)),
+    asset
+  };
+}
+
+/**
+ * 触发 Antigravity Language Server 热刷新/重启天工 MCP 服务
+ */
+export async function triggerMcpRestart({
+  lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || 'localhost:5387',
+  csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '',
+  serverName = 'tiangong_tiangong',
+  fetcher = globalThis.fetch
+} = {}) {
+  if (!csrfToken) {
+    return { restarted: false, reason: 'missing_csrf_token' };
+  }
+  try {
+    const response = await fetcher(
+      `http://${lsAddress}/exa.language_server_pb.LanguageServerService/RefreshMcpServers`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-codeium-csrf-token': csrfToken
+        },
+        body: JSON.stringify({ serverName }),
+        signal: AbortSignal.timeout(5000)
+      }
+    );
+    return { restarted: Boolean(response.ok), status: response.status };
+  } catch (err) {
+    return { restarted: false, reason: String(err?.message || 'rpc_error') };
+  }
+}
+
+/**
+ * 执行一次检查更新并落盘状态（供面板「检查更新」与后台轮询共用）
+ */
+export async function runUpdateCheck({
+  dataDir,
+  pluginRoot,
+  currentVersion,
+  repository,
+  fetcher = globalThis.fetch,
+  now = Date.now()
+} = {}) {
+  const settings = loadSettings({ dataDir });
+  const version = currentVersion || readInstalledVersion(pluginRoot, '0.1.0');
+  const repo = repository || settings.autoUpdate?.repository || DEFAULT_REPO;
+
+  try {
+    const result = await checkForRelease({ currentVersion: version, repository: repo, fetcher });
+    const state = writeUpdateState(dataDir, {
+      status: result.status,
+      currentVersion: version,
+      latestVersion: result.latestVersion || '',
+      releaseUrl: result.releaseUrl || '',
+      notes: result.notes || '',
+      publishedAt: result.publishedAt || '',
+      canInstall: Boolean(result.canInstall),
+      lastCheckedAt: now,
+      error: result.error || ''
+    }, now);
+    return { result, state };
+  } catch (err) {
+    const error = String(err?.message || '检查更新失败').slice(0, 240);
+    const state = writeUpdateState(dataDir, {
+      status: 'failed',
+      currentVersion: version,
+      lastCheckedAt: now,
+      error
+    }, now);
+    return { result: { status: 'failed', currentVersion: version, error }, state };
+  }
+}
+
+/**
+ * 下载、SHA256 校验、原子覆盖插件目录并触发 MCP 重启
+ */
+export async function runUpdateInstall({
+  dataDir,
+  pluginRoot,
+  currentVersion,
+  repository,
+  fetcher = globalThis.fetch,
+  restartFn = triggerMcpRestart,
+  deferRestartMs = 0,
+  writeFileFn,
+  now = Date.now()
+} = {}) {
+  if (!pluginRoot) {
+    throw new Error('缺少插件安装目录（PLUGIN_ROOT），无法执行覆盖更新');
+  }
+  const settings = loadSettings({ dataDir });
+  const version = currentVersion || readInstalledVersion(pluginRoot, '0.1.0');
+  const repo = repository || settings.autoUpdate?.repository || DEFAULT_REPO;
+
+  const lockNonce = acquireUpdateLock(dataDir, now);
+  let targetVersion = '';
+  try {
+    writeUpdateState(dataDir, { status: 'checking', currentVersion: version, error: '' }, now);
+    const check = await checkForRelease({ currentVersion: version, repository: repo, fetcher });
+    if (check.status !== 'available') {
+      const state = writeUpdateState(dataDir, {
+        status: check.status,
+        currentVersion: version,
+        latestVersion: check.latestVersion || '',
+        releaseUrl: check.releaseUrl || '',
+        notes: check.notes || '',
+        canInstall: Boolean(check.canInstall),
+        lastCheckedAt: now,
+        error: ''
+      }, now);
+      return { updated: false, status: check.status, state };
+    }
+    if (!check.canInstall || !check.asset) {
+      throw new Error(`发现新版本 v${check.latestVersion}，但 Release 缺少可校验的安装包或 SHA256 文件`);
+    }
+
+    targetVersion = check.latestVersion;
+    writeUpdateState(dataDir, {
+      status: 'downloading',
+      currentVersion: version,
+      latestVersion: targetVersion,
+      releaseUrl: check.releaseUrl,
+      notes: check.notes,
+      lastCheckedAt: now,
+      error: ''
+    }, now);
+
+    // 1. 解析期望 SHA256（优先 GitHub API digest，其次下载 .sha256 sidecar 文件）
+    let expectedSha = check.asset.sha256 || '';
+    if (!expectedSha && check.asset.checksumUrl) {
+      const checksumText = (await fetchGitHubAssetBytes(check.asset.checksumUrl, {
+        fetcher,
+        maxBytes: MAX_CHECKSUM_BYTES,
+        currentVersion: version
+      })).toString('utf8').trim();
+      const match = checksumText.match(/^([a-f0-9]{64})\s+\*?([^\r\n]+)$/i);
+      if (!match || match[2].trim() !== check.asset.name) {
+        throw new Error('SHA256 校验文件格式或文件名不匹配');
+      }
+      expectedSha = match[1].toLowerCase();
+    }
+    if (!SHA256_REGEX.test(expectedSha)) {
+      throw new Error('缺少合法的 SHA256 摘要，已中止更新');
+    }
+
+    // 2. 下载安装包并执行全包 SHA256 + 逐文件完整性校验
+    const gzBytes = await fetchGitHubAssetBytes(check.asset.url, {
+      fetcher,
+      maxBytes: MAX_BUNDLE_RAW_BYTES,
+      currentVersion: version
+    });
+
+    writeUpdateState(dataDir, { status: 'verifying', latestVersion: targetVersion }, now);
+    const actualSha = sha256Hex(gzBytes);
+    if (actualSha !== expectedSha) {
+      throw new Error(`安装包 SHA256 校验失败（期望 ${expectedSha.slice(0, 12)}…，实际 ${actualSha.slice(0, 12)}…）`);
+    }
+
+    const bundle = decodeReleaseBundle(gzBytes, targetVersion);
+
+    // 3. 原子覆盖插件安装目录（失败自动回滚）
+    writeUpdateState(dataDir, { status: 'installing', latestVersion: targetVersion }, now);
+    const applied = applyBundleToPluginDir(bundle, pluginRoot, writeFileFn ? { writeFileFn } : undefined);
+
+    // 4. 先落盘完成状态与审计日志，再触发 MCP 热重启
+    let restartResult = { restarted: false, scheduled: false };
+    const finishState = writeUpdateState(dataDir, {
+      status: 'completed',
+      currentVersion: targetVersion,
+      latestVersion: targetVersion,
+      releaseUrl: check.releaseUrl,
+      notes: check.notes,
+      canInstall: false,
+      lastCheckedAt: now,
+      lastUpdatedAt: now,
+      restarted: deferRestartMs > 0,
+      error: ''
+    }, now);
+
+    appendEvent({
+      ts: now,
+      event: 'AutoUpdate',
+      rule: 'auto_update',
+      action: 'updated',
+      conversationId: '',
+      target: `v${version} -> v${targetVersion}`,
+      reason: `已通过 SHA256 校验并更新 ${applied.filesUpdated} 个插件文件`,
+      estimatedSavedUsd: 0
+    }, { dataDir });
+
+    if (typeof restartFn === 'function') {
+      if (deferRestartMs > 0) {
+        const timer = setTimeout(() => {
+          void Promise.resolve(restartFn()).catch(() => {});
+        }, deferRestartMs);
+        timer.unref?.();
+        restartResult = { restarted: false, scheduled: true };
+      } else {
+        restartResult = await restartFn();
+        writeUpdateState(dataDir, { restarted: Boolean(restartResult?.restarted) }, now);
+      }
+    }
+
+    return {
+      updated: true,
+      fromVersion: version,
+      toVersion: targetVersion,
+      filesUpdated: applied.filesUpdated,
+      restart: restartResult,
+      state: { ...finishState, restarted: Boolean(restartResult?.restarted || restartResult?.scheduled) }
+    };
+  } catch (err) {
+    const errorMsg = String(err?.message || '自动更新失败').slice(0, 240);
+    const status = err?.rolledBack ? 'rolled-back' : 'failed';
+    writeUpdateState(dataDir, {
+      status,
+      currentVersion: version,
+      latestVersion: targetVersion,
+      error: errorMsg
+    }, now);
+    appendEvent({
+      ts: now,
+      event: 'AutoUpdate',
+      rule: 'auto_update',
+      action: status,
+      conversationId: '',
+      target: targetVersion ? `v${version} -> v${targetVersion}` : `v${version}`,
+      reason: errorMsg,
+      estimatedSavedUsd: 0
+    }, { dataDir });
+    throw err;
+  } finally {
+    releaseUpdateLock(dataDir, lockNonce);
+  }
+}
+
+/**
+ * 单次后台静默轮询判定：
+ * 1. autoCheckOnStart 开启且距上次检查达到间隔 -> 静默查询 GitHub Releases
+ * 2. autoInstallOnIdle 开启且存在同大版本可安装更新且全部会话空闲 -> 自动 SHA256 校验覆盖并热刷新 MCP
+ */
+export async function runBackgroundPollOnce({
+  dataDir,
+  pluginRoot,
+  appDataDir,
+  currentVersion,
+  fetcher = globalThis.fetch,
+  restartFn = triggerMcpRestart,
+  isBusyFn = () => hasRunningConversations({ appDataDir }),
+  now = Date.now()
+} = {}) {
+  const settings = loadSettings({ dataDir });
+  if (!settings.enabled) {
+    return { skipped: true, reason: 'plugin_disabled' };
+  }
+
+  const au = settings.autoUpdate || {};
+  if (!au.autoCheckOnStart && !au.autoInstallOnIdle) {
+    return { skipped: true, reason: 'disabled' };
+  }
+
+  const version = currentVersion || readInstalledVersion(pluginRoot, '0.2.0');
+  const intervalMs = Math.max(1, Number(au.checkIntervalHours || 6)) * 3600 * 1000;
+  let state = readUpdateState({ dataDir, currentVersion: version, now });
+  let checkedNow = false;
+
+  if (au.autoCheckOnStart && (state.lastCheckedAt <= 0 || now - state.lastCheckedAt >= intervalMs)) {
+    const checkOut = await runUpdateCheck({
+      dataDir,
+      pluginRoot,
+      currentVersion: version,
+      repository: au.repository,
+      fetcher,
+      now
+    });
+    state = checkOut.state;
+    checkedNow = true;
+  }
+
+  if (
+    au.autoInstallOnIdle &&
+    pluginRoot &&
+    state.status === 'available' &&
+    state.canInstall &&
+    state.latestVersion &&
+    compareVersions(state.latestVersion, version) > 0
+  ) {
+    if (!isSameMajorVersion(version, state.latestVersion)) {
+      return { skipped: true, updated: false, checkedNow, reason: 'major_upgrade_manual_only', status: state.status };
+    }
+    if (isBusyFn()) {
+      return { skipped: true, updated: false, checkedNow, reason: 'sessions_busy', status: state.status };
+    }
+    try {
+      return await runUpdateInstall({
+        dataDir,
+        pluginRoot,
+        currentVersion: version,
+        repository: au.repository,
+        fetcher,
+        restartFn,
+        deferRestartMs: 0,
+        now
+      });
+    } catch (err) {
+      return { skipped: false, updated: false, checkedNow, status: 'failed', error: String(err?.message || err) };
+    }
+  }
+
+  return {
+    skipped: !checkedNow,
+    updated: false,
+    checkedNow,
+    reason: checkedNow ? '' : 'interval_not_elapsed',
+    status: state.status
+  };
+}
+
+/**
+ * 启动后台静默定时轮询器（全部定时器均调用 .unref()，绝不阻止进程正常退出）
+ */
+export function startBackgroundUpdater({
+  dataDir,
+  pluginRoot,
+  appDataDir,
+  fetcher = globalThis.fetch,
+  restartFn = triggerMcpRestart,
+  isBusyFn,
+  startupDelayMs = STARTUP_DELAY_MS,
+  tickIntervalMs = POLL_TICK_MS
+} = {}) {
+  let running = false;
+  const trigger = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await runBackgroundPollOnce({ dataDir, pluginRoot, appDataDir, fetcher, restartFn, isBusyFn });
+    } catch {
+      // Fail-Open 静默吞掉异常，绝不令 MCP Server 崩溃
+    } finally {
+      running = false;
+    }
+  };
+
+  const initialTimer = setTimeout(() => { void trigger(); }, startupDelayMs);
+  initialTimer.unref?.();
+
+  const periodicTimer = setInterval(() => { void trigger(); }, tickIntervalMs);
+  periodicTimer.unref?.();
+
+  return {
+    stop() {
+      clearTimeout(initialTimer);
+      clearInterval(periodicTimer);
+    },
+    triggerNow: trigger
+  };
+}

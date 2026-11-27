@@ -1,0 +1,372 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+
+import {
+  applyBundleToPluginDir,
+  buildZipFromBundle,
+  collectReleaseBundle,
+  decodeReleaseBundle,
+  encodeReleaseBundle,
+  isSafePackagePath,
+  releaseBundleFilename,
+  sha256Hex,
+  validateReleaseBundle
+} from '../src/core/release-package.mjs';
+import {
+  checkForRelease,
+  compareVersions,
+  isSameMajorVersion,
+  readUpdateState,
+  runBackgroundPollOnce,
+  runUpdateInstall,
+  triggerMcpRestart
+} from '../src/core/updater.mjs';
+import { hasRunningConversations } from '../src/core/antigravity-db.mjs';
+import { saveSettings } from '../src/core/settings.mjs';
+import { readEvents } from '../src/core/events.mjs';
+
+function makeSyntheticBundle(version) {
+  const realBundle = collectReleaseBundle(process.cwd());
+  const files = realBundle.files.map((item) => {
+    if (item.path !== 'plugin.json') return { ...item };
+    const meta = JSON.parse(Buffer.from(item.data, 'base64').toString('utf8'));
+    meta.version = version;
+    const buf = Buffer.from(JSON.stringify(meta, null, 2) + '\n', 'utf8');
+    return {
+      path: 'plugin.json',
+      sha256: sha256Hex(buf),
+      data: buf.toString('base64')
+    };
+  });
+  return validateReleaseBundle({ format: 1, id: 'tiangong', version, files });
+}
+
+function makeMockResponse({ status = 200, body = '', url = '' }) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8');
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    url,
+    body: (async function* () {
+      yield buf;
+    })(),
+    async arrayBuffer() {
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    }
+  };
+}
+
+test('updater semver: 版本比较与同大版本判定', () => {
+  assert.equal(compareVersions('0.2.0', '0.1.0'), 1);
+  assert.equal(compareVersions('v0.2.0', '0.2.0'), 0);
+  assert.equal(compareVersions('0.2.0-rc.1', '0.2.0'), -1);
+  assert.equal(compareVersions('0.10.0', '0.2.0'), 1);
+  assert.equal(compareVersions('not-a-ver', '0.1.0'), null);
+
+  assert.equal(isSameMajorVersion('0.1.0', '0.2.0'), true);
+  assert.equal(isSameMajorVersion('0.2.0', '1.0.0'), false);
+  assert.equal(isSameMajorVersion('1.2.3', '1.9.0'), true);
+  assert.equal(isSameMajorVersion('1.9.0', '2.0.0'), false);
+});
+
+test('release-package: 打包/解包校验、路径安全拦截、ZIP 生成与写入失败自动回滚', () => {
+  assert.equal(isSafePackagePath('dist/mcp-server.mjs'), true);
+  assert.equal(isSafePackagePath('../evil.mjs'), false);
+  assert.equal(isSafePackagePath('C:/Windows/win.ini'), false);
+  assert.equal(isSafePackagePath('dist/CON.txt'), false);
+  assert.equal(isSafePackagePath('unknown/file.txt'), false);
+
+  const bundle = makeSyntheticBundle('0.2.1');
+  const gz = encodeReleaseBundle(bundle);
+  const decoded = decodeReleaseBundle(gz, '0.2.1');
+  assert.equal(decoded.version, '0.2.1');
+  assert.equal(decoded.files.length, 10);
+
+  const zip = buildZipFromBundle(bundle);
+  assert.equal(zip.subarray(0, 4).toString('hex'), '504b0304');
+  assert.ok(zip.includes(Buffer.from('tiangong-v0.2.1/plugin.json', 'utf8')));
+
+  // 版本号不匹配拒绝
+  assert.throws(() => decodeReleaseBundle(gz, '0.2.2'), /版本不匹配/);
+
+  // 逐文件 SHA256 篡改拒绝
+  const tampered = structuredClone(bundle);
+  tampered.files[0].sha256 = '0'.repeat(64);
+  assert.throws(() => validateReleaseBundle(tampered), /校验失败/);
+
+  // 原子覆盖 + 中途写入失败自动回滚验证
+  const tempPluginDir = mkdtempSync(join(tmpdir(), 'tg-apply-'));
+  try {
+    const v1 = makeSyntheticBundle('0.1.0');
+    applyBundleToPluginDir(v1, tempPluginDir);
+    assert.equal(JSON.parse(readFileSync(join(tempPluginDir, 'plugin.json'), 'utf8')).version, '0.1.0');
+
+    // 模拟第 4 个文件写入失败，验证已写入的文件全部回滚至 0.1.0
+    let writes = 0;
+    assert.throws(() => {
+      applyBundleToPluginDir(bundle, tempPluginDir, {
+        writeFileFn(dest, content) {
+          writes += 1;
+          if (writes === 4) throw new Error('模拟磁盘写满');
+          writeFileSync(dest, content);
+        }
+      });
+    }, (err) => err.rolledBack === true);
+
+    assert.equal(JSON.parse(readFileSync(join(tempPluginDir, 'plugin.json'), 'utf8')).version, '0.1.0');
+  } finally {
+    rmSync(tempPluginDir, { recursive: true, force: true });
+  }
+});
+
+test('hasRunningConversations: 空闲/忙碌/已退役/损坏库判定', () => {
+  const appRoot = mkdtempSync(join(tmpdir(), 'tg-idle-'));
+  try {
+    // 缺失数据库视为空闲
+    assert.equal(hasRunningConversations({ appDataDir: appRoot }), false);
+
+    const dbPath = join(appRoot, 'conversation_summaries.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        killed numeric NOT NULL DEFAULT 0,
+        status text NOT NULL DEFAULT '',
+        not_fully_idle numeric NOT NULL DEFAULT 0
+      );
+    `);
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)').run('c1', 0, 'CASCADE_RUN_STATUS_IDLE', 0);
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)').run('c2', 1, 'CASCADE_RUN_STATUS_RUNNING', 1);
+    db.close();
+    assert.equal(hasRunningConversations({ appDataDir: appRoot }), false);
+
+    // 新增运行中会话 -> 返回 true
+    const db2 = new DatabaseSync(dbPath);
+    db2.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)').run('c3', 0, 'CASCADE_RUN_STATUS_RUNNING', 0);
+    db2.close();
+    assert.equal(hasRunningConversations({ appDataDir: appRoot }), true);
+
+    // 损坏数据库保守返回 true 暂缓热更
+    writeFileSync(dbPath, 'corrupt-db-bytes');
+    assert.equal(hasRunningConversations({ appDataDir: appRoot }), true);
+  } finally {
+    rmSync(appRoot, { recursive: true, force: true });
+  }
+});
+
+test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重启）、跨大版本拦截、篡改拒绝与开关控制', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tg-upd-e2e-'));
+  const pluginRoot = join(root, 'plugin');
+  const dataDir = join(root, 'data');
+  mkdirSync(pluginRoot, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+
+  try {
+    // 1. 初始安装 v0.1.0，并写入用户配置确保热更新绝不触碰 ${PLUGIN_DATA}
+    applyBundleToPluginDir(makeSyntheticBundle('0.1.0'), pluginRoot);
+    saveSettings({ modules: { quotaGuard: { quota: { singleSession5hWindDownPct: 4 } } } }, { dataDir });
+
+    const nextBundle = makeSyntheticBundle('0.2.0');
+    const nextGz = encodeReleaseBundle(nextBundle);
+    const nextSha = sha256Hex(nextGz);
+    const assetName = releaseBundleFilename('0.2.0');
+    const checksumName = `${assetName}.sha256`;
+
+    let apiHits = 0;
+    let restartCalled = false;
+
+    const mockFetcher = async (url) => {
+      if (url === 'https://api.github.com/repos/jlxzl/TianGong/releases/latest') {
+        apiHits += 1;
+        return makeMockResponse({
+          status: 200,
+          url,
+          body: {
+            tag_name: 'v0.2.0',
+            draft: false,
+            prerelease: false,
+            published_at: '2026-11-28T01:00:00Z',
+            body: 'Release notes for v0.2.0',
+            assets: [
+              { name: assetName, state: 'uploaded' },
+              { name: checksumName, state: 'uploaded' }
+            ]
+          }
+        });
+      }
+      if (url.endsWith(encodeURIComponent(checksumName))) {
+        return makeMockResponse({
+          status: 200,
+          url: 'https://objects.githubusercontent.com/checksum',
+          body: `${nextSha}  ${assetName}\n`
+        });
+      }
+      if (url.endsWith(encodeURIComponent(assetName))) {
+        return makeMockResponse({
+          status: 200,
+          url: 'https://objects.githubusercontent.com/bundle',
+          body: nextGz
+        });
+      }
+      return makeMockResponse({ status: 404, url, body: 'not found' });
+    };
+
+    const mockRestart = async () => {
+      restartCalled = true;
+      return { restarted: true, status: 200 };
+    };
+
+    const t0 = 1_800_000_000_000;
+
+    // 2. 场景 A：会话忙碌时检查到 v0.2.0，但暂缓热更
+    const busyRes = await runBackgroundPollOnce({
+      dataDir,
+      pluginRoot,
+      fetcher: mockFetcher,
+      restartFn: mockRestart,
+      isBusyFn: () => true,
+      now: t0
+    });
+    assert.equal(busyRes.reason, 'sessions_busy');
+    assert.equal(apiHits, 1);
+    assert.equal(restartCalled, false);
+    assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.1.0');
+
+    // 3. 场景 B：5 分钟后全部会话空闲 -> 不重复请求 GitHub 检查间隔，直接下载校验热更并重启 MCP
+    const idleRes = await runBackgroundPollOnce({
+      dataDir,
+      pluginRoot,
+      fetcher: mockFetcher,
+      restartFn: mockRestart,
+      isBusyFn: () => false,
+      now: t0 + 5 * 60 * 1000
+    });
+    assert.equal(idleRes.updated, true);
+    assert.equal(idleRes.fromVersion, '0.1.0');
+    assert.equal(idleRes.toVersion, '0.2.0');
+    assert.equal(restartCalled, true);
+    assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.2.0');
+    // 确认用户配置完整保留未丢失
+    assert.equal(JSON.parse(readFileSync(join(dataDir, 'settings.json'), 'utf8')).modules.quotaGuard.quota.singleSession5hWindDownPct, 4);
+    assert.equal(readUpdateState({ dataDir, currentVersion: '0.2.0', now: t0 + 6 * 60 * 1000 }).status, 'completed');
+    assert.ok(readEvents({ dataDir, event: 'AutoUpdate' }).some((e) => e.action === 'updated'));
+
+    // 4. 场景 C：跨大版本（0.2.0 -> 1.0.0）后台静默跳过，必须由用户手动确认升级
+    const v1Bundle = makeSyntheticBundle('1.0.0');
+    const v1Gz = encodeReleaseBundle(v1Bundle);
+    const v1Sha = sha256Hex(v1Gz);
+    const v1Asset = releaseBundleFilename('1.0.0');
+    const majorFetcher = async (url) => {
+      if (url.includes('/releases/latest')) {
+        return makeMockResponse({
+          status: 200,
+          url,
+          body: {
+            tag_name: 'v1.0.0',
+            assets: [{ name: v1Asset, state: 'uploaded', digest: `sha256:${v1Sha}` }]
+          }
+        });
+      }
+      if (url.endsWith(encodeURIComponent(v1Asset))) {
+        return makeMockResponse({ status: 200, url: 'https://objects.githubusercontent.com/v1', body: v1Gz });
+      }
+      return makeMockResponse({ status: 404, url });
+    };
+
+    const majorBg = await runBackgroundPollOnce({
+      dataDir,
+      pluginRoot,
+      fetcher: majorFetcher,
+      restartFn: mockRestart,
+      isBusyFn: () => false,
+      now: t0 + 7 * 3600 * 1000
+    });
+    assert.equal(majorBg.reason, 'major_upgrade_manual_only');
+    assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.2.0');
+
+    // 5. 场景 D：SHA256 被篡改时拒绝安装且插件目录纹丝不动
+    const badShaFetcher = async (url) => {
+      if (url.includes('/releases/latest')) {
+        return makeMockResponse({
+          status: 200,
+          url,
+          body: {
+            tag_name: 'v0.3.0',
+            assets: [{ name: releaseBundleFilename('0.3.0'), state: 'uploaded', digest: `sha256:${'a'.repeat(64)}` }]
+          }
+        });
+      }
+      return makeMockResponse({ status: 200, url: 'https://objects.githubusercontent.com/bad', body: Buffer.from('corrupted-data') });
+    };
+
+    await assert.rejects(
+      () => runUpdateInstall({ dataDir, pluginRoot, fetcher: badShaFetcher, restartFn: mockRestart, now: t0 + 8 * 3600 * 1000 }),
+      /SHA256 校验失败/
+    );
+    assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.2.0');
+
+    // 6. 场景 E：非法重定向域名拒绝
+    const evilRedirectFetcher = async (url) => {
+      if (url.includes('/releases/latest')) {
+        return makeMockResponse({
+          status: 200,
+          url,
+          body: {
+            tag_name: 'v0.3.0',
+            assets: [{ name: releaseBundleFilename('0.3.0'), state: 'uploaded', digest: `sha256:${v1Sha}` }]
+          }
+        });
+      }
+      return makeMockResponse({ status: 200, url: 'https://evil.example.com/payload.gz', body: v1Gz });
+    };
+    await assert.rejects(
+      () => runUpdateInstall({ dataDir, pluginRoot, fetcher: evilRedirectFetcher, restartFn: mockRestart, now: t0 + 9 * 3600 * 1000 }),
+      /不允许的更新下载域名/
+    );
+
+    // 7. 场景 F：两项开关全部关闭时零网络请求
+    saveSettings({ autoUpdate: { autoCheckOnStart: false, autoInstallOnIdle: false } }, { dataDir });
+    let offHits = 0;
+    const offRes = await runBackgroundPollOnce({
+      dataDir,
+      pluginRoot,
+      fetcher: async () => { offHits += 1; throw new Error('不应发起请求'); },
+      isBusyFn: () => false,
+      now: t0 + 20 * 3600 * 1000
+    });
+    assert.equal(offRes.skipped, true);
+    assert.equal(offHits, 0);
+
+    // 8. triggerMcpRestart 无 CSRF 时优雅降级；有 CSRF 时准确发送 RefreshMcpServers
+    const noCsrf = await triggerMcpRestart({ csrfToken: '' });
+    assert.equal(noCsrf.restarted, false);
+
+    let capturedRpc = null;
+    const okRpc = await triggerMcpRestart({
+      lsAddress: 'localhost:5387',
+      csrfToken: 'test-token',
+      fetcher: async (url, init) => {
+        capturedRpc = { url, body: init.body, token: init.headers['x-codeium-csrf-token'] };
+        return makeMockResponse({ status: 200, url });
+      }
+    });
+    assert.equal(okRpc.restarted, true);
+    assert.match(capturedRpc.url, /RefreshMcpServers$/);
+    assert.equal(capturedRpc.token, 'test-token');
+    assert.deepEqual(JSON.parse(capturedRpc.body), { serverName: 'tiangong_tiangong' });
+
+    // 9. 无 Release（404）返回 no-release 不抛错
+    const noRel = await checkForRelease({
+      currentVersion: '0.2.0',
+      fetcher: async (url) => makeMockResponse({ status: 404, url })
+    });
+    assert.equal(noRel.status, 'no-release');
+    assert.equal(existsSync(join(dataDir, 'update.lock')), false, '更新锁结束后必须释放');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

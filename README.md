@@ -8,8 +8,9 @@
 - **冷启动熔断与防二次清缓存**：首轮调用拦截高上下文缓存失效（逃生口 `#force`）；拦截重启滞后导致的同模型重复切换与大上下文原地切模型。
 - **双档低配额自动收尾**：只读 `agy-powertools/quota-samples.json`，区分单会话（5h ≤ 3%）与活跃 Swarm（5h ≤ 5% 只收不发、≤ 3% 强收尾；周 ≤ 2% 强收尾），逃生口 `#continue`。
 - **角色模型可配化与硬锁定**：`SessionStart` 动态同步 UI 最新模型配置表；`PreToolUse` 强制锁定 `monitor` 看门狗模型（默认 `gemini-4-hydrogen-low`）与 `research` 只读子代理降档（默认 `flash`）。
-- **Swarm 默认审改闭环与 `/handoff`**：内置常驻编排协议、未审查 `Stop` 防偷懒门禁（逃生口 `#skip-review`）及 `/handoff` 一键安全收工技能。
+- **Swarm 默认审改闭环与 `/handoff`**：内置常驻编排协议（含「审查出方案、修复只落地」决策完备规格与 Fixer 退回规则）、未审查 `Stop` 防偷懒门禁（逃生口 `#skip-review`）及 `/handoff` 一键安全收工技能。
 - **中文 MCP App 面板**：在左侧主栏（`global`）与右侧辅助栏（`aux_pane`）挂载「天工」设置与拦截日志面板，编辑即持久化至 `${PLUGIN_DATA}/settings.json`。
+- **后台静默自动更新**：默认开启「启动时自动检查更新」与「空闲时自动热更新」；配合 GitHub Releases 校验 `SHA256` 签名包，在全部会话空闲时自动原子覆盖同大版本并热刷新 MCP 服务（失败自动回滚，绝不触碰用户配置与日志）。
 
 ## 构建、测试与安装
 
@@ -17,4 +18,13 @@
 npm run build
 npm test
 npm run install:plugin
+```
+
+## 发布新版本（GitHub Actions）
+
+更新 `package.json` 与 `plugin.json` 中的 `version` 后推送对应标签即可自动构建、跑测并发布含 `.bundle.gz` + `.sha256` + `.zip` 的 GitHub Release：
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
 ```

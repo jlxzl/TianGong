@@ -1,9 +1,11 @@
 {
   "name": "tiangong",
   "displayName": "天工",
-  "version": "0.1.0",
-  "description": "天工（TianGong）：可扩展的 Antigravity 个人效率与守护底座，内置额度守卫、防误切 3P、冷启动熔断、低配额自动收尾与 Swarm 审改闭环编排。",
+  "version": "0.2.0",
+  "description": "天工（TianGong）：可扩展的 Antigravity 个人效率与守护底座，内置额度守卫、防误切 3P、冷启动熔断、低配额自动收尾、Swarm 审改闭环编排与空闲静默热更新。",
   "logo": "assets/logo.svg",
+  "homepage": "https://github.com/jlxzl/TianGong",
+  "repository": "https://github.com/jlxzl/TianGong",
   "suggestedPrompts": [
     "打开天工设置面板",
     "执行 /handoff 安全收工并生成下轮交接开场白",

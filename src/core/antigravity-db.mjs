@@ -275,6 +275,29 @@ function parseQuotaBucket(entries, suffix, freshnessMinutes, now) {
 }
 
 /**
+ * 检测本机当前是否存在仍在运行中的 Antigravity 会话（供空闲时自动热更新避让）
+ * - 库文件不存在时返回 false（视为空闲）
+ * - 读库异常或锁冲突时保守返回 true（暂缓本次热更新，避免打断活跃任务）
+ */
+export function hasRunningConversations({ appDataDir } = {}) {
+  const dbPath = join(getAntigravityRoot(appDataDir), 'conversation_summaries.db');
+  if (!existsSync(dbPath)) return false;
+  let db = null;
+  try {
+    db = openReadOnlyDb(dbPath);
+    if (!db) return false;
+    const row = db.prepare(
+      "SELECT count(*) AS busy FROM conversation_summaries WHERE killed = 0 AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1)"
+    ).get();
+    return Number(row?.busy || 0) > 0;
+  } catch {
+    return true;
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
  * 读取 agy-powertools 的 Gemini 5h 与周限额采样（Fail-Open，过期即标记 fresh: false）
  */
 export function readQuotaSamples({ quotaSamplesPath, appDataDir, freshnessMinutes = 10, now = Date.now() } = {}) {
