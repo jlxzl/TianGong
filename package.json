@@ -3,6 +3,7 @@
   "version": "0.3.0",
   "private": true,
   "type": "module",
+  "license": "GPL-3.0-only",
   "description": "TianGong (天工) - Antigravity 2.0 可扩展多模块个人增强插件底座",
   "scripts": {
     "build": "node scripts/build.mjs",
