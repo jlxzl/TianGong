@@ -1,9 +1,22 @@
 node_modules/
 dist/
 release/
+coverage/
 .tmp/
 *.log
 *.tmp
+*.tgz
 .DS_Store
 Thumbs.db
-.agents/rules/
+
+# 本地 Agent / IDE / 环境配置（不入库）
+.agents/
+.agent/
+.claude/
+.gemini/
+.cursor/
+.vscode/
+.idea/
+.env
+.env.*
+*.local.md
