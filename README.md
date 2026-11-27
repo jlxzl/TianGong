@@ -12,19 +12,20 @@
 - **中文 MCP App 面板**：在左侧主栏（`global`）与右侧辅助栏（`aux_pane`）挂载「天工」设置与拦截日志面板，编辑即持久化至 `${PLUGIN_DATA}/settings.json`。
 - **后台静默自动更新**：默认开启「启动时自动检查更新」与「空闲时自动热更新」；配合 GitHub Releases 校验 `SHA256` 签名包，在全部会话空闲时自动原子覆盖同大版本并热刷新 MCP 服务（失败自动回滚，绝不触碰用户配置与日志）。
 
-## 构建、测试与安装
+## 安装与使用
+
+### 从源码安装
 
 ```powershell
+npm install
 npm run build
-npm test
 npm run install:plugin
 ```
 
-## 发布新版本（GitHub Actions）
+安装完成后重启或刷新 Antigravity 插件列表，即可在左侧主栏或右侧辅助栏打开「天工」面板。
 
-更新 `package.json` 与 `plugin.json` 中的 `version` 后推送对应标签即可自动构建、跑测并发布含 `.bundle.gz` + `.sha256` + `.zip` 的 GitHub Release：
+### 常用方式
 
-```powershell
-git tag v0.2.0
-git push origin v0.2.0
-```
+- **设置与审计面板**：点击侧栏「天工」图标，或直接对话「打开天工设置面板」，可按需调整各角色推荐模型、低配额阈值、自动更新开关并查看拦截记录。
+- **一键安全收工**：输入 `/handoff` 停止新派工、核对工作区落盘并生成下轮冷启动交接开场白。
+- **临时放行逃生口**：在当轮消息中附带 `#allow-3p`（允许切 3P 池）、`#force`（跳过冷启动熔断）、`#continue`（低配额继续执行）或 `#skip-review`（跳过未审查拦截）可单次放行。

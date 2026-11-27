@@ -1,0 +1,66 @@
+/**
+ * 从 CHANGELOG.md 提取指定版本（如 0.2.0 或 v0.2.0）的完整中文更新正文，
+ * 供 GitHub Actions 发布 Release 时直接写入发布说明正文，避免仅附跳转链接。
+ * 若 CHANGELOG.md 中未找到对应版本段，则自动从近期 Git 提交记录汇总正文兜底。
+ */
+
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export function extractChangelogSection(markdown, version) {
+  const cleanVer = String(version || '').trim().replace(/^v/i, '');
+  if (!cleanVer || typeof markdown !== 'string') return '';
+
+  const escaped = cleanVer.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const headingRe = new RegExp(`^##\\s+v?${escaped}(?:\\b|[\\s（(]).*$`, 'm');
+  const match = markdown.match(headingRe);
+  if (!match || match.index === undefined) return '';
+
+  const start = match.index + match[0].length;
+  const rest = markdown.slice(start);
+  const nextHeading = rest.search(/^##\s+/m);
+  const section = (nextHeading >= 0 ? rest.slice(0, nextHeading) : rest).trim();
+  return section;
+}
+
+export function buildReleaseNotes(version, { rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..') } = {}) {
+  const cleanVer = String(version || '').trim().replace(/^v/i, '');
+  const changelogPath = join(rootDir, 'CHANGELOG.md');
+  if (existsSync(changelogPath)) {
+    const md = readFileSync(changelogPath, 'utf8');
+    const extracted = extractChangelogSection(md, cleanVer);
+    if (extracted) return extracted;
+  }
+
+  // 兜底：汇总当前版本相对上一标签（或最近 10 条）提交正文，确保发布说明始终内联详细内容
+  try {
+    const log = execFileSync(
+      'git',
+      ['-C', rootDir, 'log', '-n', '10', '--pretty=format:### %s%n%b'],
+      { encoding: 'utf8' }
+    ).trim();
+    if (log) return `## 更新内容（v${cleanVer}）\n\n${log}`;
+  } catch {
+    // 忽略 git 兜底失败
+  }
+
+  return `## 更新内容（v${cleanVer}）\n\n本次发布包含构建产物与 SHA256 校验包。`;
+}
+
+const isDirectEntry = Boolean(
+  process.argv[1] &&
+  resolve(fileURLToPath(import.meta.url)).toLowerCase() === resolve(process.argv[1]).toLowerCase()
+);
+
+if (isDirectEntry) {
+  const ver = process.argv[2] || '';
+  const outFile = process.argv[3] || '';
+  const notes = buildReleaseNotes(ver);
+  if (outFile) {
+    writeFileSync(outFile, notes + '\n', 'utf8');
+  } else {
+    process.stdout.write(notes + '\n');
+  }
+}

@@ -70,10 +70,13 @@ jobs:
           BUNDLE="release/tiangong-v${VER}.bundle.gz"
           SHA="${BUNDLE}.sha256"
           ZIP="release/tiangong-v${VER}.zip"
+          NOTES_FILE="release/release-notes-${VER}.md"
+          node scripts/extract-release-notes.mjs "${VER}" "${NOTES_FILE}"
           if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "天工 TianGong ${TAG}" --notes-file "${NOTES_FILE}"
             gh release upload "$TAG" "$BUNDLE" "$SHA" "$ZIP" --clobber
           else
             gh release create "$TAG" "$BUNDLE" "$SHA" "$ZIP" \
               --title "天工 TianGong ${TAG}" \
-              --generate-notes
+              --notes-file "${NOTES_FILE}"
           fi

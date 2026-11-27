@@ -28,6 +28,7 @@ import {
 import { hasRunningConversations } from '../src/core/antigravity-db.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
 import { readEvents } from '../src/core/events.mjs';
+import { buildReleaseNotes, extractChangelogSection } from '../scripts/extract-release-notes.mjs';
 
 function makeSyntheticBundle(version) {
   const realBundle = collectReleaseBundle(process.cwd());
@@ -390,4 +391,15 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重�
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('release-notes: 从 CHANGELOG.md 精准提取对应版本完整更新正文（不附跳转链接）', () => {
+  const notes = buildReleaseNotes('0.2.0', { rootDir: process.cwd() });
+  assert.match(notes, /后台静默自动更新/);
+  assert.match(notes, /关于/);
+  assert.equal(/Full Changelog/i.test(notes), false);
+
+  const v01 = extractChangelogSection(readFileSync('CHANGELOG.md', 'utf8'), 'v0.1.0');
+  assert.match(v01, /初始版本/);
+  assert.equal(v01.includes('后台静默自动更新'), false);
 });
