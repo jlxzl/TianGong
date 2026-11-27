@@ -1,0 +1,201 @@
+/**
+ * Quota Guard - PreInvocation 处理器（规则 8 冷启动熔断闸 + 规则 9 Gemini 双档低配额自动收尾）
+ *
+ * Phase 0 实测确认：
+ * - 首轮调用的 payload.invocationNum 为 0（0-based），后续工具循环中为 1, 2...
+ * - 注入 systemMessage 时严禁携带 metadata 字段，防止客户端异常
+ * - 明确不做上下文水位线提醒（遵循决议 D5）
+ */
+
+import {
+  estimateColdStartCostUsd,
+  isDifferentNormalizedModel
+} from '../../core/models.mjs';
+import {
+  getSwarmChildren,
+  readLatestGeneration,
+  readQuotaSamples
+} from '../../core/antigravity-db.mjs';
+import { appendEvent } from '../../core/events.mjs';
+import { hasStateKey, markStateKey } from '../../core/state.mjs';
+import {
+  buildHardWindDownMessage,
+  buildSwarmSoftFreezeMessage,
+  formatShortModelDisplay,
+  hasActiveHardWindDown,
+  hasEscapeHatch
+} from './helpers.mjs';
+
+export function handlePreInvocation(payload, ctx) {
+  const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = ctx;
+  const qg = settings?.modules?.quotaGuard;
+  if (!settings?.enabled || !qg?.enabled) return {};
+
+  const conversationId = String(payload.conversationId || '');
+  const lastUserInput = String(payload.lastUserInput || '');
+
+  // 规则 8：冷启动熔断闸（严格仅在 invocationNum === 0 触发；缺失该字段时 Fail-Open 不误拦）
+  if (
+    payload.invocationNum === 0 &&
+    qg.cacheProtection.coldStartBreakerEnabled &&
+    !hasEscapeHatch(lastUserInput, '#force') &&
+    conversationId
+  ) {
+    const latestGen = readLatestGeneration(conversationId, { appDataDir });
+    if (latestGen && latestGen.ctxTokens >= qg.cacheProtection.coldStartMinCtxTokens) {
+      const idleMinutes = latestGen.lastRequestMs
+        ? (now - latestGen.lastRequestMs) / 60000
+        : 0;
+      const isIdleExpired = idleMinutes > qg.cacheProtection.coldStartIdleMinutes;
+      const isModelChanged = isDifferentNormalizedModel(latestGen.modelName, payload.modelName);
+
+      if (isIdleExpired || isModelChanged) {
+        const cost = estimateColdStartCostUsd(
+          latestGen.ctxTokens,
+          payload.modelName || latestGen.modelName
+        );
+        const ctxK = Math.round(latestGen.ctxTokens / 1000);
+        const triggers = [];
+        if (isIdleExpired) {
+          triggers.push(`距上次请求已闲置 ${Math.round(idleMinutes)} 分钟（超过 ${qg.cacheProtection.coldStartIdleMinutes} 分钟缓存过期线）`);
+        }
+        if (isModelChanged) {
+          triggers.push(`模型变更（上次 ${formatShortModelDisplay(latestGen.modelName)} → 本次 ${formatShortModelDisplay(payload.modelName)}）`);
+        }
+
+        const userMessage = [
+          '【天工冷启动熔断】已拦截本次模型 API 调用，防止大上下文缓存失效触发 20 倍未命中输入计费：',
+          `- 当前上下文体积：约 ${ctxK}K tokens`,
+          `- 触发原因：${triggers.join('；')}`,
+          `- 预计本次冷启动输入费用：约 $${cost.uncachedUsd.toFixed(2)}（较热缓存单次多花约 $${cost.extraWasteUsd.toFixed(2)}）`,
+          '建议：开新会话并读取 .claude/execution-board.md 续做；如确认必须在当前会话强行继续，请在消息中添加 #force 重发。'
+        ].join('\n');
+
+        appendEvent({
+          ts: now,
+          event: 'PreInvocation',
+          rule: 'cold_start_breaker',
+          action: 'terminate',
+          conversationId,
+          target: `${ctxK}K ctx (${isModelChanged ? '模型变更' : `闲置 ${Math.round(idleMinutes)}m`})`,
+          reason: triggers.join('；'),
+          estimatedSavedUsd: cost.extraWasteUsd
+        }, { dataDir });
+
+        return {
+          terminationBehavior: 'terminate',
+          injectSteps: [
+            {
+              errorMessage: { userMessage }
+            }
+          ]
+        };
+      }
+    }
+  }
+
+  // 规则 9：Gemini 双档低配额自动收尾（严格单周期去重，无 metadata 纯 systemMessage 注入）
+  if (
+    qg.quota.enabled &&
+    !hasEscapeHatch(lastUserInput, '#continue') &&
+    conversationId
+  ) {
+    const quota = readQuotaSamples({
+      quotaSamplesPath,
+      appDataDir,
+      freshnessMinutes: qg.quota.freshnessMinutes,
+      now
+    });
+
+    const hasFresh5h = Boolean(quota.fiveHour?.fresh);
+    const hasFreshWeekly = Boolean(quota.weekly?.fresh);
+    if (!hasFresh5h && !hasFreshWeekly) return {};
+
+    const children = getSwarmChildren(conversationId, { appDataDir });
+    const isSwarm = children.activeWorkers.length > 0;
+    const hard5hThreshold = isSwarm
+      ? qg.quota.swarm5hHardWindDownPct
+      : qg.quota.singleSession5hWindDownPct;
+
+    const hit5hHard = Boolean(hasFresh5h && quota.fiveHour.remainingPct <= hard5hThreshold);
+    const hitWeeklyHard = Boolean(hasFreshWeekly && quota.weekly.remainingPct <= qg.quota.weeklyWindDownPct);
+
+    if (hit5hHard || hitWeeklyHard) {
+      const resetTimeMs = (hit5hHard ? quota.fiveHour.resetTimeMs : 0) ||
+        (hitWeeklyHard ? quota.weekly.resetTimeMs : 0) ||
+        'unknown';
+      const dedupeKey = `${conversationId}::${resetTimeMs}::hard`;
+
+      // 同时检查同周期内是否已由另一配额窗口（5h 或周限额）触发过强收尾，避免重复注入
+      if (
+        !hasStateKey(dedupeKey, { dataDir, now }) &&
+        !hasActiveHardWindDown(conversationId, quota, { dataDir, now })
+      ) {
+        const reasons = [];
+        if (hit5hHard) reasons.push(`Gemini 5h 仅剩 ${quota.fiveHour.remainingPct}%（≤ ${hard5hThreshold}%）`);
+        if (hitWeeklyHard) reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（≤ ${qg.quota.weeklyWindDownPct}%）`);
+
+        markStateKey(dedupeKey, { mode: 'hard', isSwarm, resetTimeMs }, { dataDir, now });
+        markStateKey(`${conversationId}::windDownHard`, { mode: 'hard', resetTimeMs }, { dataDir, now });
+
+        const text = buildHardWindDownMessage({ isSwarm, reasons });
+        appendEvent({
+          ts: now,
+          event: 'PreInvocation',
+          rule: 'quota_hard_wind_down',
+          action: 'inject',
+          conversationId,
+          target: isSwarm ? 'Swarm 强收尾' : '单会话强收尾',
+          reason: reasons.join('，')
+        }, { dataDir });
+
+        return {
+          injectSteps: [
+            {
+              systemMessage: { systemMessage: text }
+            }
+          ]
+        };
+      }
+      return {};
+    }
+
+    const hitSwarmSoft = Boolean(
+      isSwarm &&
+      hasFresh5h &&
+      quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct
+    );
+    if (hitSwarmSoft) {
+      const resetTimeMs = quota.fiveHour.resetTimeMs || 'unknown';
+      const dedupeKey = `${conversationId}::${resetTimeMs}::soft`;
+
+      if (!hasStateKey(dedupeKey, { dataDir, now })) {
+        markStateKey(dedupeKey, { mode: 'soft', isSwarm: true, resetTimeMs }, { dataDir, now });
+        markStateKey(`${conversationId}::windDownSoft`, { mode: 'soft', resetTimeMs }, { dataDir, now });
+        const text = buildSwarmSoftFreezeMessage(
+          quota.fiveHour.remainingPct,
+          qg.quota.swarm5hSoftFreezePct
+        );
+        appendEvent({
+          ts: now,
+          event: 'PreInvocation',
+          rule: 'quota_swarm_soft_freeze',
+          action: 'inject',
+          conversationId,
+          target: 'Swarm 只收不发',
+          reason: `Gemini 5h 仅剩 ${quota.fiveHour.remainingPct}%（≤ ${qg.quota.swarm5hSoftFreezePct}%）`
+        }, { dataDir });
+
+        return {
+          injectSteps: [
+            {
+              systemMessage: { systemMessage: text }
+            }
+          ]
+        };
+      }
+    }
+  }
+
+  return {};
+}

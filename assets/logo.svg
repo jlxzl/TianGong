@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="tg-ring" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="55%" stop-color="#0891B2"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <linearGradient id="tg-core" x1="48" y1="44" x2="80" y2="84" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+  </defs>
+  <!-- 外仪轨圆环（留足 10% 安全边距） -->
+  <circle cx="64" cy="64" r="46" stroke="url(#tg-ring)" stroke-width="7.5"/>
+  <!-- 四向精密刻度 -->
+  <path d="M64 14V24M64 104V114M14 64H24M104 64H114" stroke="#0891B2" stroke-width="6.5" stroke-linecap="round"/>
+  <!-- 浑天双倾角轨道 -->
+  <ellipse cx="64" cy="64" rx="44" ry="18" transform="rotate(-32 64 64)" stroke="#2563EB" stroke-width="5.5" stroke-opacity="0.92"/>
+  <ellipse cx="64" cy="64" rx="44" ry="18" transform="rotate(32 64 64)" stroke="#0D9488" stroke-width="5.5" stroke-opacity="0.92"/>
+  <!-- 中心天工菱形星核 -->
+  <path d="M64 42L84 64L64 86L44 64Z" fill="url(#tg-core)"/>
+  <circle cx="64" cy="64" r="7" fill="#FFFFFF"/>
+  <!-- 轨道校准星点 -->
+  <circle cx="96" cy="39" r="5" fill="#F59E0B"/>
+  <circle cx="32" cy="89" r="5" fill="#F59E0B"/>
+</svg>

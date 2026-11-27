@@ -1,0 +1,81 @@
+/**
+ * 天工（TianGong）统一构建脚本
+ * 产物目录：dist/
+ *   - dist/hook-dispatch.mjs（零外部依赖，供 hooks.json 高速调用）
+ *   - dist/mcp-server.mjs（打包 MCP SDK + ext-apps，供 mcp_config.json 启动）
+ *   - dist/app.html（单文件自包含 HTML，严格遵守默认 CSP）
+ */
+
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as esbuild from 'esbuild';
+
+const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const distDir = join(rootDir, 'dist');
+mkdirSync(distDir, { recursive: true });
+
+// 1. 打包钩子统一调度入口
+await esbuild.build({
+  entryPoints: [join(rootDir, 'src/hooks/dispatch.mjs')],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  packages: 'bundle',
+  external: ['node:*'],
+  outfile: join(distDir, 'hook-dispatch.mjs'),
+  minify: false
+});
+
+// 2. 打包 MCP App 服务端
+await esbuild.build({
+  entryPoints: [join(rootDir, 'src/mcp/server.mjs')],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  packages: 'bundle',
+  external: ['node:*'],
+  outfile: join(distDir, 'mcp-server.mjs'),
+  banner: {
+    js: 'import { createRequire as __tgCreateRequire } from "node:module"; const require = __tgCreateRequire(import.meta.url);'
+  },
+  minify: false
+});
+
+// 3. 打包单文件自包含 MCP App HTML
+const uiBuild = await esbuild.build({
+  entryPoints: [join(rootDir, 'src/ui/app.ts')],
+  bundle: true,
+  platform: 'browser',
+  format: 'iife',
+  target: 'es2022',
+  write: false,
+  minify: true
+});
+
+const bundledJs = uiBuild.outputFiles[0].text.replace(/<\/script>/gi, '<\\/script>');
+const cssText = readFileSync(join(rootDir, 'src/ui/styles.css'), 'utf8');
+const logoSvg = readFileSync(join(rootDir, 'assets/logo.svg'), 'utf8').trim();
+const templateHtml = readFileSync(join(rootDir, 'src/ui/index.html'), 'utf8');
+
+const finalHtml = templateHtml
+  .replace('/* __TIANGONG_CSS__ */', () => cssText)
+  .replace('<!-- __TIANGONG_LOGO_SVG__ -->', () => logoSvg)
+  .replace('/* __TIANGONG_JS__ */', () => bundledJs);
+
+writeFileSync(join(distDir, 'app.html'), finalHtml, 'utf8');
+
+// 4. 校验关键 JSON 文件无 UTF-8 BOM 且语法合法
+for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json']) {
+  const full = join(rootDir, rel);
+  const buf = readFileSync(full);
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    throw new Error(`配置文件 ${rel} 不应包含 UTF-8 BOM`);
+  }
+  JSON.parse(buf.toString('utf8'));
+}
+
+const htmlKb = (Buffer.byteLength(finalHtml, 'utf8') / 1024).toFixed(1);
+console.log(`TianGong 构建完成：dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/app.html (${htmlKb} KB)`);

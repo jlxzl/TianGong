@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>天工（TianGong）</title>
+  <style>/* __TIANGONG_CSS__ */</style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部栏：Logo、模块导航预留位、全局总开关、Gemini 配额只读摘要、恢复默认 -->
+    <header class="app-header">
+      <div class="header-main">
+        <div class="brand-group">
+          <div class="brand-logo" aria-hidden="true"><!-- __TIANGONG_LOGO_SVG__ --></div>
+          <div class="brand-text">
+            <h1>天工 <span class="brand-sub">TianGong</span></h1>
+            <nav class="module-nav" aria-label="功能模块">
+              <button type="button" class="module-pill is-active" aria-current="page">额度守卫</button>
+              <span class="module-slot" title="天工多模块底座预留扩展位">更多模块可扩展</span>
+            </nav>
+          </div>
+        </div>
+
+        <div class="header-controls">
+          <label class="master-toggle" for="global-enabled">
+            <span>全局总开关</span>
+            <input id="global-enabled" name="enabled" type="checkbox" switch>
+          </label>
+          <button type="button" id="btn-reset-defaults" class="btn btn-secondary">恢复默认</button>
+        </div>
+      </div>
+
+      <div class="quota-strip" aria-label="Gemini 实时额度采样">
+        <div class="quota-badges" id="quota-badges">
+          <span class="quota-chip quota-muted">正在读取额度采样…</span>
+        </div>
+        <div class="strip-actions">
+          <span id="save-status" class="save-status" role="status" aria-live="polite"></span>
+          <button type="button" id="btn-refresh" class="btn btn-ghost">刷新</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- 主页签栏（遵循 modern-web-guidance tabs 规范） -->
+    <main class="app-main">
+      <div class="tabs-root">
+        <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="天工工作区页签">
+          <button type="button" role="tab" id="tab-quota-guard" aria-selected="true" focusgroupstart>额度守卫</button>
+          <button type="button" role="tab" id="tab-events" aria-selected="false">拦截日志 <span id="events-count-badge" class="tab-badge">0</span></button>
+        </div>
+
+        <!-- 页签 1：额度守卫配置 -->
+        <section role="tabpanel" id="panel-quota-guard" aria-labelledby="tab-quota-guard">
+          <div class="panel-inner">
+            <div class="module-banner">
+              <div class="module-banner-text">
+                <strong>额度守卫与 Swarm 编排增强</strong>
+                <span class="hint">修改后自动即时保存至插件数据目录，下次钩子触发立即生效。</span>
+              </div>
+              <label class="switch-inline" for="qg-enabled">
+                <span>启用本模块</span>
+                <input id="qg-enabled" name="qgEnabled" type="checkbox" switch>
+              </label>
+            </div>
+
+            <form id="settings-form" aria-label="额度守卫设置" novalidate>
+              <div class="cards-grid">
+                <!-- 分组 1：低配额自动收尾与 3P 防护 -->
+                <fieldset class="card" id="fs-quota">
+                  <legend>低配额自动收尾与 3P 防护</legend>
+
+                  <div class="field-row switch-row">
+                    <div class="field-meta">
+                      <label for="quota-enabled">启用 Gemini 低配额自动收尾</label>
+                      <span id="quota-enabled-hint" class="hint">只读 agy-powertools 采样；采样过期自动放行，逃生口 <code>#continue</code></span>
+                    </div>
+                    <input id="quota-enabled" name="quota.enabled" type="checkbox" switch aria-describedby="quota-enabled-hint">
+                  </div>
+
+                  <div class="field-row switch-row">
+                    <div class="field-meta">
+                      <label for="block-3p">彻底禁止 Swarm 切往 3P 池（Claude / GPT）</label>
+                      <span id="block-3p-hint" class="hint">拦截 <code>swarm add/model</code> 指向 3P 并直接转安全收尾，逃生口 <code>#allow-3p</code></span>
+                    </div>
+                    <input id="block-3p" name="quota.blockThirdPartyPool" type="checkbox" switch aria-describedby="block-3p-hint">
+                  </div>
+
+                  <div class="numeric-grid">
+                    <div class="field-col">
+                      <label for="single-5h-pct">单会话 5h 强收尾 (%)</label>
+                      <input id="single-5h-pct" name="quota.singleSession5hWindDownPct" type="number" min="0" max="100" step="1" inputmode="numeric">
+                    </div>
+                    <div class="field-col">
+                      <label for="swarm-5h-soft-pct">Swarm 停新活 5h (%)</label>
+                      <input id="swarm-5h-soft-pct" name="quota.swarm5hSoftFreezePct" type="number" min="0" max="100" step="1" inputmode="numeric">
+                    </div>
+                    <div class="field-col">
+                      <label for="swarm-5h-hard-pct">Swarm 强收尾 5h (%)</label>
+                      <input id="swarm-5h-hard-pct" name="quota.swarm5hHardWindDownPct" type="number" min="0" max="100" step="1" inputmode="numeric">
+                    </div>
+                    <div class="field-col">
+                      <label for="weekly-pct">周限额强收尾 (%)</label>
+                      <input id="weekly-pct" name="quota.weeklyWindDownPct" type="number" min="0" max="100" step="1" inputmode="numeric">
+                    </div>
+                    <div class="field-col">
+                      <label for="freshness-min">采样新鲜度上限 (分钟)</label>
+                      <input id="freshness-min" name="quota.freshnessMinutes" type="number" min="1" max="1440" step="1" inputmode="numeric">
+                    </div>
+                  </div>
+                </fieldset>
+
+                <!-- 分组 2：冷启动熔断与切模型保护 -->
+                <fieldset class="card" id="fs-cache">
+                  <legend>冷启动熔断与切模型保护</legend>
+
+                  <div class="field-row switch-row">
+                    <div class="field-meta">
+                      <label for="cold-breaker">启用首轮冷启动熔断闸</label>
+                      <span id="cold-breaker-hint" class="hint">仅每轮首次调用检测；高上下文过期或换模型时在 API 调用前拦停，逃生口 <code>#force</code></span>
+                    </div>
+                    <input id="cold-breaker" name="cacheProtection.coldStartBreakerEnabled" type="checkbox" switch aria-describedby="cold-breaker-hint">
+                  </div>
+
+                  <div class="numeric-grid">
+                    <div class="field-col">
+                      <label for="cold-ctx-k">冷启动上下文阈值 (K tokens)</label>
+                      <input id="cold-ctx-k" name="cacheProtection.coldStartMinCtxTokensK" type="number" min="10" max="2000" step="10" inputmode="numeric">
+                    </div>
+                    <div class="field-col">
+                      <label for="cold-idle-min">闲置缓存过期线 (分钟)</label>
+                      <input id="cold-idle-min" name="cacheProtection.coldStartIdleMinutes" type="number" min="1" max="1440" step="5" inputmode="numeric">
+                    </div>
+                  </div>
+
+                  <div class="field-row switch-row">
+                    <div class="field-meta">
+                      <label for="block-dup-switch">禁止同模型重复切换（防二次清缓存）</label>
+                      <span id="block-dup-hint" class="hint">对照本地会话真实运行模型，防范重启后 <code>swarm status</code> 滞后误切</span>
+                    </div>
+                    <input id="block-dup-switch" name="cacheProtection.blockDuplicateSameModelSwitch" type="checkbox" switch aria-describedby="block-dup-hint">
+                  </div>
+
+                  <div class="field-row switch-row">
+                    <div class="field-meta">
+                      <label for="block-large-switch">禁止大上下文原地切换模型</label>
+                      <span id="block-large-hint" class="hint">引导改走「任务落盘提交 → kill → add 干净新 worker」</span>
+                    </div>
+                    <input id="block-large-switch" name="cacheProtection.blockLargeCtxModelSwitch" type="checkbox" switch aria-describedby="block-large-hint">
+                  </div>
+
+                  <div class="numeric-grid">
+                    <div class="field-col">
+                      <label for="large-ctx-k">原地切换阈值 (K tokens)</label>
+                      <input id="large-ctx-k" name="cacheProtection.largeCtxSwitchThresholdTokensK" type="number" min="10" max="2000" step="10" inputmode="numeric">
+                    </div>
+                    <div class="field-col">
+                      <label for="large-ctx-action">触发动作</label>
+                      <select id="large-ctx-action" name="cacheProtection.largeCtxSwitchAction">
+                        <option value="deny">直接拦截（deny）</option>
+                        <option value="force_ask">强制弹窗确认（force_ask）</option>
+                      </select>
+                    </div>
+                  </div>
+                </fieldset>
+
+                <!-- 分组 3：模型与思考强度分配 -->
+                <fieldset class="card card-wide" id="fs-routing">
+                  <legend>模型与思考强度分配</legend>
+                  <p class="card-desc">每个角色通过「模型 + 思考强度」双级联动配置，仅列出所选模型的合法强度，启动新会话自动同步至 <code>SessionStart</code>。</p>
+
+                  <div class="roles-list" id="roles-list">
+                    <!-- 由脚本按角色清单渲染 -->
+                  </div>
+
+                  <div class="divider"></div>
+
+                  <div class="routing-toggles">
+                    <div class="field-row switch-row">
+                      <div class="field-meta">
+                        <label for="req-explicit-model"><code>swarm add</code> 强制显式声明模型</label>
+                        <span class="hint">防止新 worker 默认继承主会话高价顶配模型</span>
+                      </div>
+                      <input id="req-explicit-model" name="modelRouting.requireExplicitSwarmModel" type="checkbox" switch>
+                    </div>
+
+                    <div class="field-row switch-row">
+                      <div class="field-meta">
+                        <label for="autofill-role-model">漏填模型时按角色名自动补填</label>
+                        <span class="hint">命中 <code>review*</code> / <code>visual*</code> / <code>fix*</code> / <code>gate*</code> 时自动 <code>overwrite</code>，否则 <code>deny</code> 并附最新表</span>
+                      </div>
+                      <input id="autofill-role-model" name="modelRouting.autoFillModelByRoleName" type="checkbox" switch>
+                    </div>
+
+                    <div class="field-row switch-row">
+                      <div class="field-meta">
+                        <label for="enforce-monitor">强制锁定 <code>monitor</code> 看门狗模型</label>
+                        <span class="hint">由 <code>PreToolUse</code> 硬改写为上方配置的看门狗模型</span>
+                      </div>
+                      <input id="enforce-monitor" name="modelRouting.enforceMonitorModel" type="checkbox" switch>
+                    </div>
+
+                    <div class="field-row switch-row">
+                      <div class="field-meta">
+                        <label for="enforce-research">只读子代理（<code>research</code>）自动降档</label>
+                        <span class="hint">缺省或 <code>inherit</code> 时自动覆写为所选轻量档位</span>
+                      </div>
+                      <div class="inline-pair">
+                        <label class="visually-hidden" for="research-model">research 子代理目标模型</label>
+                        <select id="research-model" name="modelRouting.researchSubagentModel"></select>
+                        <input id="enforce-research" name="modelRouting.enforceResearchSubagentFlash" type="checkbox" switch>
+                      </div>
+                    </div>
+                  </div>
+                </fieldset>
+
+                <!-- 分组 4：Swarm 自动审改 LOOP -->
+                <fieldset class="card card-wide" id="fs-workflow">
+                  <legend>Swarm 自动审改 LOOP</legend>
+
+                  <div class="workflow-grid">
+                    <div class="field-row switch-row">
+                      <div class="field-meta">
+                        <label for="auto-review-loop">使用 <code>/swarm</code> 默认启用独立审改闭环</label>
+                        <span class="hint">自动编排「前置契约冻结 → L2 实施 → 独立 Reviewer ⇄ Fixer 闭环」，逃生口 <code>#skip-review</code></span>
+                      </div>
+                      <input id="auto-review-loop" name="swarmWorkflow.autoReviewLoopEnabled" type="checkbox" switch>
+                    </div>
+
+                    <div class="field-row switch-row">
+                      <div class="field-meta">
+                        <label for="auto-monitor">默认启用 <code>monitor</code> 防死锁看门狗</label>
+                        <span class="hint">适合长时间挂机运行，防止成员漏 @ 导致 Swarm 死锁</span>
+                      </div>
+                      <input id="auto-monitor" name="swarmWorkflow.autoMonitorEnabled" type="checkbox" switch>
+                    </div>
+
+                    <div class="field-row switch-row">
+                      <div class="field-meta">
+                        <label for="stop-gate">启用 <code>Stop</code> 未审查防偷懒兜底门禁</label>
+                        <span class="hint">派出过实施 worker 却零审查员时仅提醒 1 次（纯调研/低配额收尾自动豁免）</span>
+                      </div>
+                      <input id="stop-gate" name="swarmWorkflow.stopGateRequireReview" type="checkbox" switch>
+                    </div>
+                  </div>
+
+                  <div class="numeric-grid">
+                    <div class="field-col">
+                      <label for="max-review-rounds">单阶段最大审改轮次</label>
+                      <input id="max-review-rounds" name="swarmWorkflow.maxReviewRounds" type="number" min="1" max="10" step="1" inputmode="numeric">
+                    </div>
+                    <div class="field-col">
+                      <label for="escalation-limit">L2 同一问题失败升级轮次</label>
+                      <input id="escalation-limit" name="swarmWorkflow.escalationRetryLimit" type="number" min="1" max="10" step="1" inputmode="numeric">
+                    </div>
+                  </div>
+                </fieldset>
+              </div>
+            </form>
+          </div>
+        </section>
+
+        <!-- 页签 2：拦截日志 -->
+        <section role="tabpanel" id="panel-events" aria-labelledby="tab-events" hidden="until-found">
+          <div class="panel-inner">
+            <search class="events-toolbar" aria-label="筛选拦截日志">
+              <div class="filter-group">
+                <div class="filter-item">
+                  <label for="filter-event">钩子事件</label>
+                  <select id="filter-event" name="eventFilter">
+                    <option value="">全部事件</option>
+                    <option value="PreToolUse">PreToolUse</option>
+                    <option value="PreInvocation">PreInvocation</option>
+                    <option value="Stop">Stop</option>
+                    <option value="SessionStart">SessionStart</option>
+                  </select>
+                </div>
+                <div class="filter-item">
+                  <label for="filter-action">处理动作</label>
+                  <select id="filter-action" name="actionFilter">
+                    <option value="">全部动作</option>
+                    <option value="deny">拦截（deny）</option>
+                    <option value="force_ask">确认（force_ask）</option>
+                    <option value="overwrite">改写（overwrite）</option>
+                    <option value="terminate">熔断（terminate）</option>
+                    <option value="inject">收尾提示（inject）</option>
+                    <option value="continue">续跑提醒（continue）</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="toolbar-right">
+                <span id="events-summary" class="events-summary">共 0 条 · 累计估算节省 $0.00</span>
+                <button type="button" id="btn-clear-events" class="btn btn-danger">清空日志</button>
+              </div>
+            </search>
+
+            <div tabindex="0" role="region" aria-labelledby="events-table-caption" class="table-wrapper">
+              <table id="events-table">
+                <caption id="events-table-caption" class="visually-hidden">天工额度守卫近期拦截、改写、冷启动熔断与自动收尾日志</caption>
+                <thead>
+                  <tr>
+                    <th scope="col">时间</th>
+                    <th scope="col">钩子</th>
+                    <th scope="col">规则 / 动作</th>
+                    <th scope="col">命中对象</th>
+                    <th scope="col">原因摘要</th>
+                    <th scope="col">估算节省</th>
+                  </tr>
+                </thead>
+                <tbody id="events-tbody">
+                  <tr class="empty-row"><td colspan="6">暂无拦截或守护记录</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <!-- 原生模态确认对话框（用于恢复默认 / 清空日志，零外部依赖） -->
+  <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title">
+    <h2 id="confirm-title">确认操作</h2>
+    <p id="confirm-message"></p>
+    <div class="dialog-actions">
+      <button type="button" id="confirm-cancel" class="btn btn-secondary">取消</button>
+      <button type="button" id="confirm-ok" class="btn btn-danger">确认</button>
+    </div>
+  </dialog>
+
+  <script type="module">/* __TIANGONG_JS__ */</script>
+</body>
+</html>

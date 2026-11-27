@@ -1,0 +1,313 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+
+import {
+  composeModelId,
+  estimateColdStartCostUsd,
+  isDifferentNormalizedModel,
+  isSameNormalizedModel,
+  isThirdPartyModel,
+  isValidCatalogModelId,
+  normalizeModelId
+} from '../src/core/models.mjs';
+import {
+  DEFAULT_SETTINGS,
+  loadSettings,
+  resetSettings,
+  sanitizeSettings,
+  saveSettings
+} from '../src/core/settings.mjs';
+import { appendEvent, clearEvents, MAX_EVENTS, readEvents } from '../src/core/events.mjs';
+import { getStateKey, getStatePath, hasStateKey, markStateKey } from '../src/core/state.mjs';
+import {
+  getSwarmChildren,
+  MONITOR_NAME_REGEX,
+  readLatestGeneration,
+  readQuotaSamples,
+  resolveSwarmTargetConversationId
+} from '../src/core/antigravity-db.mjs';
+import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
+
+test('models: 归一化、-tiered- 处理、3P 判定与思考强度校验', () => {
+  assert.equal(normalizeModelId('Gemini 4 Neon (XHigh)'), 'gemini-4-neon-xhigh');
+  assert.equal(normalizeModelId('gemini-4-neon-xhigh'), 'gemini-4-neon-xhigh');
+  assert.equal(normalizeModelId('Gemini 4 Neon (Extra High)'), 'gemini-4-neon-xhigh');
+  assert.equal(normalizeModelId('gemini-4-hydrogen-tiered-high'), 'gemini-4-hydrogen-high');
+  assert.equal(normalizeModelId('Gemini 4 Hydrogen (High)'), 'gemini-4-hydrogen-high');
+  assert.equal(normalizeModelId('Gemini 3.8 Flash (High)'), 'gemini-3.8-flash-high');
+  assert.equal(normalizeModelId('gemini-3-8-flash-low'), 'gemini-3.8-flash-low');
+  assert.equal(normalizeModelId('Claude Opus 5.5 (High)'), 'claude-opus-5-5-high');
+  assert.equal(normalizeModelId('gemini-4-neon-extrahigh'), 'gemini-4-neon-xhigh');
+  assert.equal(normalizeModelId('gemini-4-neon-max'), 'gemini-4-neon-xhigh');
+  assert.equal(normalizeModelId('gemini-4-hydrogen-minimal'), 'gemini-4-hydrogen-low');
+  assert.equal(normalizeModelId('gemini-4-hydrogen-min'), 'gemini-4-hydrogen-low');
+  assert.equal(normalizeModelId('auto'), '');
+  assert.equal(normalizeModelId('inherit'), '');
+
+  assert.equal(isSameNormalizedModel('Gemini 4 Hydrogen (High)', 'gemini-4-hydrogen-tiered-high'), true);
+  assert.equal(isDifferentNormalizedModel('Gemini 4 Neon (XHigh)', 'gemini-4-hydrogen-tiered-high'), true);
+  assert.equal(isDifferentNormalizedModel('Gemini 4 Neon (XHigh)', 'auto'), false);
+
+  assert.equal(isThirdPartyModel('claude-opus-5-5-high'), true);
+  assert.equal(isThirdPartyModel('GPT-5.2 (High)'), true);
+  assert.equal(isThirdPartyModel('3p-fallback'), true);
+  assert.equal(isThirdPartyModel('gemini-4-neon-xhigh'), false);
+
+  assert.equal(isValidCatalogModelId('gemini-4-neon-xhigh'), true);
+  assert.equal(isValidCatalogModelId('gemini-3.8-flash-high'), true);
+  assert.equal(isValidCatalogModelId('gemini-3.8-flash-xhigh'), false);
+  assert.equal(composeModelId('gemini-3.8-flash', 'xhigh'), 'gemini-3.8-flash-high');
+
+  const cost = estimateColdStartCostUsd(200000, 'Gemini 4 Neon (XHigh)');
+  assert.equal(cost.uncachedUsd, 0.6);
+  assert.equal(cost.cachedUsd, 0.03);
+  assert.equal(cost.extraWasteUsd, 0.57);
+});
+
+test('settings: 深度合并、边界消毒、坏 JSON 回退与无 BOM 原子保存', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-settings-'));
+  try {
+    // 缺失文件返回默认值，并核对全部 6 个默认角色推荐模型
+    const init = loadSettings({ dataDir: dir });
+    assert.deepEqual(init, DEFAULT_SETTINGS);
+    assert.deepEqual(init.modules.quotaGuard.modelRouting.roles, {
+      l1Core: 'gemini-4-neon-xhigh',
+      codeReviewer: 'gemini-4-neon-xhigh',
+      visualReviewer: 'gemini-4-neon-xhigh',
+      l2Worker: 'gemini-4-hydrogen-xhigh',
+      fixer: 'gemini-4-hydrogen-xhigh',
+      monitor: 'gemini-4-hydrogen-low'
+    });
+
+    // 增量 patch 不丢失兄弟键
+    const saved = saveSettings({
+      modules: {
+        quotaGuard: {
+          quota: { swarm5hSoftFreezePct: 7 },
+          modelRouting: { roles: { monitor: 'gemini-3.8-flash-low' } }
+        }
+      }
+    }, { dataDir: dir });
+    assert.equal(saved.modules.quotaGuard.quota.swarm5hSoftFreezePct, 7);
+    assert.equal(saved.modules.quotaGuard.quota.swarm5hHardWindDownPct, 3);
+    assert.equal(saved.modules.quotaGuard.modelRouting.roles.monitor, 'gemini-3.8-flash-low');
+    assert.equal(saved.modules.quotaGuard.modelRouting.roles.l1Core, 'gemini-4-neon-xhigh');
+
+    // 验证写入的 settings.json 无 BOM
+    const rawBuf = readFileSync(join(dir, 'settings.json'));
+    assert.notDeepEqual([...rawBuf.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
+
+    // 越界与非法值消毒
+    const sanitized = sanitizeSettings({
+      modules: {
+        quotaGuard: {
+          quota: { swarm5hSoftFreezePct: 1, swarm5hHardWindDownPct: 4, freshnessMinutes: -5 },
+          cacheProtection: { largeCtxSwitchAction: 'invalid_action', coldStartMinCtxTokens: 500 },
+          modelRouting: {
+            researchSubagentModel: 'bad_val',
+            roles: { monitor: 'claude-opus-5-5-high', codeReviewer: 'gemini-3.8-flash-xhigh' }
+          }
+        }
+      }
+    });
+    assert.equal(sanitized.modules.quotaGuard.quota.swarm5hSoftFreezePct, 4);
+    assert.equal(sanitized.modules.quotaGuard.quota.freshnessMinutes, 1);
+    assert.equal(sanitized.modules.quotaGuard.cacheProtection.largeCtxSwitchAction, 'deny');
+    assert.equal(sanitized.modules.quotaGuard.cacheProtection.coldStartMinCtxTokens, 10000);
+    assert.equal(sanitized.modules.quotaGuard.modelRouting.researchSubagentModel, 'flash');
+    assert.equal(sanitized.modules.quotaGuard.modelRouting.roles.monitor, 'gemini-4-hydrogen-low');
+    assert.equal(sanitized.modules.quotaGuard.modelRouting.roles.codeReviewer, 'gemini-4-neon-xhigh');
+
+    // 空串 / null / boolean 绝不能被 Number() 静默转成 0，原型污染键被忽略
+    const emptyNumSanitized = sanitizeSettings(JSON.parse('{"__proto__":{"polluted":true},"modules":{"quotaGuard":{"quota":{"singleSession5hWindDownPct":"","weeklyWindDownPct":null,"freshnessMinutes":false},"cacheProtection":{"coldStartMinCtxTokens":""}}}}'));
+    assert.equal(({}).polluted, undefined);
+    assert.equal(emptyNumSanitized.modules.quotaGuard.quota.singleSession5hWindDownPct, 3);
+    assert.equal(emptyNumSanitized.modules.quotaGuard.quota.weeklyWindDownPct, 2);
+    assert.equal(emptyNumSanitized.modules.quotaGuard.quota.freshnessMinutes, 10);
+    assert.equal(emptyNumSanitized.modules.quotaGuard.cacheProtection.coldStartMinCtxTokens, 150000);
+
+    // 坏 JSON Fail-Open 回退默认值
+    writeFileSync(join(dir, 'settings.json'), '{not-valid-json', 'utf8');
+    assert.deepEqual(loadSettings({ dataDir: dir }), DEFAULT_SETTINGS);
+
+    // 恢复默认
+    const reset = resetSettings({ dataDir: dir });
+    assert.deepEqual(reset, DEFAULT_SETTINGS);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('events & state: 滚动裁剪 200 条、坏行跳过、去重与 TTL 清理', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-events-'));
+  try {
+    for (let i = 0; i < MAX_EVENTS + 25; i++) {
+      appendEvent({
+        ts: 1000 + i,
+        event: i % 2 === 0 ? 'PreToolUse' : 'PreInvocation',
+        rule: 'test_rule',
+        action: i % 2 === 0 ? 'deny' : 'terminate',
+        reason: `msg-${i}`,
+        estimatedSavedUsd: 0.5
+      }, { dataDir: dir });
+    }
+    const all = readEvents({ dataDir: dir });
+    assert.equal(all.length, MAX_EVENTS);
+    assert.equal(all[0].reason, `msg-${MAX_EVENTS + 24}`);
+
+    const onlyDeny = readEvents({ dataDir: dir, action: 'deny' });
+    assert.ok(onlyDeny.every((e) => e.action === 'deny'));
+
+    // 写入损坏行不崩溃
+    writeFileSync(join(dir, 'events.jsonl'), '{"ts":10,"event":"Stop"}\nBROKEN_LINE\n', 'utf8');
+    assert.equal(readEvents({ dataDir: dir }).length, 1);
+
+    clearEvents({ dataDir: dir });
+    assert.equal(readEvents({ dataDir: dir }).length, 0);
+
+    // State 按会话隔离状态文件：多会话并发写入互不覆盖 + 过期清理 + 坏文件 Fail-Open
+    const now = 1_700_000_000_000;
+    markStateKey('conv-a::cycle::hard', { mode: 'hard' }, { dataDir: dir, now });
+    markStateKey('conv-b::cycle::soft', { mode: 'soft' }, { dataDir: dir, now });
+    assert.notEqual(getStatePath(dir, 'conv-a::cycle::hard'), getStatePath(dir, 'conv-b::cycle::soft'));
+    assert.equal(hasStateKey('conv-a::cycle::hard', { dataDir: dir, now: now + 1000 }), true);
+    assert.equal(hasStateKey('conv-b::cycle::soft', { dataDir: dir, now: now + 1000 }), true);
+    assert.equal(getStateKey('conv-a::cycle::hard', { dataDir: dir, now: now + 1000 }).mode, 'hard');
+    // 超过 7 天过期
+    assert.equal(hasStateKey('conv-a::cycle::hard', { dataDir: dir, now: now + 8 * 86400 * 1000 }), false);
+
+    // 坏 state JSON Fail-Open
+    writeFileSync(getStatePath(dir, 'conv-a::cycle::hard'), '<<<bad>>>', 'utf8');
+    assert.equal(hasStateKey('conv-a::cycle::hard', { dataDir: dir, now }), false);
+    assert.equal(hasStateKey('conv-b::cycle::soft', { dataDir: dir, now }), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('antigravity-db: SQLite + Protobuf 读取、排除内置子代理与配额新鲜度 Fail-Open', () => {
+  const appRoot = mkdtempSync(join(tmpdir(), 'tg-agy-'));
+  try {
+    mkdirSync(join(appRoot, 'conversations'), { recursive: true });
+    mkdirSync(join(appRoot, 'plugin_data', 'agy-powertools'), { recursive: true });
+
+    // 构建 conversation_summaries.db
+    const sumDb = new DatabaseSync(join(appRoot, 'conversation_summaries.db'));
+    sumDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        agent_name text NOT NULL DEFAULT '',
+        parent_conversation_id text NOT NULL DEFAULT '',
+        killed numeric NOT NULL DEFAULT 0,
+        status text NOT NULL DEFAULT '',
+        last_modified_time datetime NOT NULL DEFAULT ''
+      );
+    `);
+    const ins = sumDb.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)');
+    ins.run('child-research', 'research', 'parent-1', 0, 'IDLE', '2026-11-27 10:00:00');
+    ins.run('child-browser', 'browser', 'parent-1', 0, 'IDLE', '2026-11-27 10:01:00');
+    ins.run('child-monitor', 'monitor', 'parent-1', 0, 'IDLE', '2026-11-27 10:02:00');
+    ins.run('child-worker', 's4-tasks', 'parent-1', 0, 'IDLE', '2026-11-27 10:03:00');
+    ins.run('child-rev', 'code-reviewer', 'parent-1', 1, 'IDLE', '2026-11-27 10:04:00');
+    sumDb.close();
+
+    const children = getSwarmChildren('parent-1', { appDataDir: appRoot });
+    // research & browser 被排除，只保留 3 个真正 Swarm 成员
+    assert.equal(children.allWorkers.length, 3);
+    assert.equal(children.activeWorkers.length, 2);
+    assert.equal(children.hasNonMonitorWorker, true);
+    assert.equal(children.hasReviewWorker, true);
+    assert.equal(resolveSwarmTargetConversationId('parent-1', 's4-tasks', { appDataDir: appRoot }), 'child-worker');
+    assert.equal(resolveSwarmTargetConversationId('parent-1', 'coordinator', { appDataDir: appRoot }), 'parent-1');
+    // 已 killed 的旧同名 worker 不得被误查（Fail-Open 返回 null）
+    assert.equal(resolveSwarmTargetConversationId('parent-1', 'code-reviewer', { appDataDir: appRoot }), null);
+
+    // monitor 名称正则兼容 monitor / monitor-1 / monitor_1 / swarm_monitor
+    assert.equal(MONITOR_NAME_REGEX.test('monitor'), true);
+    assert.equal(MONITOR_NAME_REGEX.test('monitor_1'), true);
+    assert.equal(MONITOR_NAME_REGEX.test('swarm-monitor'), true);
+    assert.equal(MONITOR_NAME_REGEX.test('monitoring-tool'), false);
+
+    // 构建 conversations/parent-1.db
+    const now = 1_795_795_000_000;
+    const convDb = new DatabaseSync(join(appRoot, 'conversations', 'parent-1.db'));
+    convDb.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);');
+    convDb.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      1,
+      buildGenMetadataBlob({
+        modelName: 'Gemini 4 Neon (XHigh)',
+        inputTokens: 12000,
+        cacheReadTokens: 168000,
+        outputTokens: 500,
+        stepIndex: 9
+      })
+    );
+    convDb.prepare('INSERT INTO steps VALUES (?, ?)').run(9, buildStepMetadataBlob(now - 90 * 60000));
+    convDb.close();
+
+    const gen = readLatestGeneration('parent-1', { appDataDir: appRoot });
+    assert.equal(gen.normalizedModel, 'gemini-4-neon-xhigh');
+    assert.equal(gen.ctxTokens, 180000);
+    assert.equal(Math.round((now - gen.lastRequestMs) / 60000), 90);
+
+    // 配额样本测试（新鲜 vs 过期 vs 损坏）
+    const quotaPath = join(appRoot, 'plugin_data', 'agy-powertools', 'quota-samples.json');
+    writeFileSync(quotaPath, JSON.stringify([
+      {
+        id: 'user::gemini-5h',
+        active: true,
+        lastAt: now - 3 * 60000,
+        resetTimeMs: now + 3600000,
+        checkpoints: [{ atMs: now - 3 * 60000, fraction: 0.045 }]
+      },
+      {
+        id: 'user::gemini-weekly',
+        active: true,
+        lastAt: now - 25 * 60000,
+        resetTimeMs: now + 86400000,
+        checkpoints: [{ atMs: now - 25 * 60000, fraction: 0.015 }]
+      }
+    ]), 'utf8');
+
+    const q = readQuotaSamples({ appDataDir: appRoot, freshnessMinutes: 10, now });
+    assert.equal(q.available, true);
+    assert.equal(q.fiveHour.remainingPct, 4.5);
+    assert.equal(q.fiveHour.fresh, true);
+    assert.equal(q.weekly.remainingPct, 1.5);
+    assert.equal(q.weekly.fresh, false);
+
+    // fraction: null / "" 必须被拒绝而非转为 0%，且已过 resetTimeMs 的旧窗口必须判定为过期
+    writeFileSync(quotaPath, JSON.stringify([
+      {
+        id: 'user::gemini-5h',
+        active: true,
+        lastAt: now - 60000,
+        resetTimeMs: now - 1000,
+        checkpoints: [{ atMs: now - 60000, fraction: 0.01 }]
+      },
+      {
+        id: 'user::gemini-weekly',
+        active: true,
+        lastAt: now - 60000,
+        resetTimeMs: now + 3600000,
+        checkpoints: [{ atMs: now - 60000, fraction: null }]
+      }
+    ]), 'utf8');
+    const qEdge = readQuotaSamples({ appDataDir: appRoot, freshnessMinutes: 10, now });
+    assert.equal(qEdge.fiveHour.fresh, false, '窗口已重置（now >= resetTimeMs）必须视为过期');
+    assert.equal(qEdge.weekly, null, 'fraction: null 不得被转成 0%');
+
+    // 损坏 SQLite 与坏配额 JSON Fail-Open
+    writeFileSync(join(appRoot, 'conversations', 'corrupt.db'), 'not-a-sqlite-db');
+    assert.equal(readLatestGeneration('corrupt', { appDataDir: appRoot }), null);
+
+    writeFileSync(quotaPath, '{broken-json', 'utf8');
+    assert.equal(readQuotaSamples({ appDataDir: appRoot, now }).available, false);
+  } finally {
+    rmSync(appRoot, { recursive: true, force: true });
+  }
+});

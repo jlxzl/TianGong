@@ -1,0 +1,233 @@
+/**
+ * 天工（TianGong）配置存储与 Schema 校验模块
+ * 持久化路径：${PLUGIN_DATA}/settings.json（UTF-8 无 BOM，原子写入，损坏自动 Fail-Open 回退默认）
+ */
+
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { atomicWriteFileSync } from './atomic-fs.mjs';
+import { isValidCatalogModelId, normalizeModelId } from './models.mjs';
+
+export const SCHEMA_VERSION = 1;
+
+export const DEFAULT_SETTINGS = Object.freeze({
+  schemaVersion: SCHEMA_VERSION,
+  enabled: true,
+  modules: {
+    quotaGuard: {
+      enabled: true,
+      quota: {
+        enabled: true,
+        freshnessMinutes: 10,
+        singleSession5hWindDownPct: 3,
+        swarm5hSoftFreezePct: 5,
+        swarm5hHardWindDownPct: 3,
+        weeklyWindDownPct: 2,
+        blockThirdPartyPool: true
+      },
+      cacheProtection: {
+        coldStartBreakerEnabled: true,
+        coldStartMinCtxTokens: 150000,
+        coldStartIdleMinutes: 60,
+        blockDuplicateSameModelSwitch: true,
+        blockLargeCtxModelSwitch: true,
+        largeCtxSwitchThresholdTokens: 150000,
+        largeCtxSwitchAction: 'deny'
+      },
+      modelRouting: {
+        requireExplicitSwarmModel: true,
+        autoFillModelByRoleName: false,
+        enforceMonitorModel: true,
+        enforceResearchSubagentFlash: true,
+        researchSubagentModel: 'flash',
+        readOnlySubagentTypes: ['research'],
+        roles: {
+          l1Core: 'gemini-4-neon-xhigh',
+          codeReviewer: 'gemini-4-neon-xhigh',
+          visualReviewer: 'gemini-4-neon-xhigh',
+          l2Worker: 'gemini-4-hydrogen-xhigh',
+          fixer: 'gemini-4-hydrogen-xhigh',
+          monitor: 'gemini-4-hydrogen-low'
+        }
+      },
+      swarmWorkflow: {
+        autoReviewLoopEnabled: true,
+        autoMonitorEnabled: true,
+        stopGateRequireReview: true,
+        maxReviewRounds: 3,
+        escalationRetryLimit: 2
+      }
+    }
+  }
+});
+
+const VALID_LARGE_CTX_ACTIONS = new Set(['deny', 'force_ask']);
+const VALID_RESEARCH_MODELS = new Set(['flash_lite', 'flash', 'pro', 'inherit']);
+
+export function getPluginDataDir(overrideDir) {
+  if (overrideDir && typeof overrideDir === 'string') return overrideDir;
+  if (process.env.PLUGIN_DATA) return process.env.PLUGIN_DATA;
+  return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'tiangong');
+}
+
+export function getSettingsPath(dataDir) {
+  return join(getPluginDataDir(dataDir), 'settings.json');
+}
+
+export function cloneDefaults() {
+  return structuredClone(DEFAULT_SETTINGS);
+}
+
+function isPlainObject(v) {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+const FORBIDDEN_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function deepMergeObjects(base, patch) {
+  if (!isPlainObject(patch)) return base;
+  const out = { ...base };
+  for (const [k, v] of Object.entries(patch)) {
+    if (FORBIDDEN_MERGE_KEYS.has(k) || v === undefined) continue;
+    if (isPlainObject(base[k]) && isPlainObject(v)) {
+      out[k] = deepMergeObjects(base[k], v);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function clampNumber(val, fallback, min, max, integer = false) {
+  if (val === null || val === undefined || typeof val === 'boolean') return fallback;
+  if (typeof val === 'string' && val.trim() === '') return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.min(max, Math.max(min, n));
+  return integer ? Math.round(clamped) : clamped;
+}
+
+function toBool(val, fallback) {
+  return typeof val === 'boolean' ? val : fallback;
+}
+
+function sanitizeRoleModel(val, fallback) {
+  const normalized = normalizeModelId(String(val || ''));
+  return isValidCatalogModelId(normalized) ? normalized : fallback;
+}
+
+/**
+ * 将任意输入对象与默认值深度合并并做完整范围/合法性消毒
+ */
+export function sanitizeSettings(raw) {
+  const defaults = cloneDefaults();
+  const merged = deepMergeObjects(defaults, isPlainObject(raw) ? raw : {});
+  const dqg = defaults.modules.quotaGuard;
+  const qg = isPlainObject(merged.modules?.quotaGuard) ? merged.modules.quotaGuard : dqg;
+
+  const q = isPlainObject(qg.quota) ? qg.quota : dqg.quota;
+  const cp = isPlainObject(qg.cacheProtection) ? qg.cacheProtection : dqg.cacheProtection;
+  const mr = isPlainObject(qg.modelRouting) ? qg.modelRouting : dqg.modelRouting;
+  const roles = isPlainObject(mr.roles) ? mr.roles : dqg.modelRouting.roles;
+  const sw = isPlainObject(qg.swarmWorkflow) ? qg.swarmWorkflow : dqg.swarmWorkflow;
+
+  const readOnlyTypes = Array.isArray(mr.readOnlySubagentTypes)
+    ? [...new Set(mr.readOnlySubagentTypes.map((s) => String(s || '').trim()).filter(Boolean))]
+    : [...dqg.modelRouting.readOnlySubagentTypes];
+
+  const swarm5hHard = clampNumber(q.swarm5hHardWindDownPct, dqg.quota.swarm5hHardWindDownPct, 0, 100);
+  const swarm5hSoft = Math.max(
+    swarm5hHard,
+    clampNumber(q.swarm5hSoftFreezePct, dqg.quota.swarm5hSoftFreezePct, 0, 100)
+  );
+
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    enabled: toBool(merged.enabled, defaults.enabled),
+    modules: {
+      quotaGuard: {
+        enabled: toBool(qg.enabled, dqg.enabled),
+        quota: {
+          enabled: toBool(q.enabled, dqg.quota.enabled),
+          freshnessMinutes: clampNumber(q.freshnessMinutes, dqg.quota.freshnessMinutes, 1, 1440, true),
+          singleSession5hWindDownPct: clampNumber(q.singleSession5hWindDownPct, dqg.quota.singleSession5hWindDownPct, 0, 100),
+          swarm5hSoftFreezePct: swarm5hSoft,
+          swarm5hHardWindDownPct: swarm5hHard,
+          weeklyWindDownPct: clampNumber(q.weeklyWindDownPct, dqg.quota.weeklyWindDownPct, 0, 100),
+          blockThirdPartyPool: toBool(q.blockThirdPartyPool, dqg.quota.blockThirdPartyPool)
+        },
+        cacheProtection: {
+          coldStartBreakerEnabled: toBool(cp.coldStartBreakerEnabled, dqg.cacheProtection.coldStartBreakerEnabled),
+          coldStartMinCtxTokens: clampNumber(cp.coldStartMinCtxTokens, dqg.cacheProtection.coldStartMinCtxTokens, 10000, 2000000, true),
+          coldStartIdleMinutes: clampNumber(cp.coldStartIdleMinutes, dqg.cacheProtection.coldStartIdleMinutes, 1, 1440, true),
+          blockDuplicateSameModelSwitch: toBool(cp.blockDuplicateSameModelSwitch, dqg.cacheProtection.blockDuplicateSameModelSwitch),
+          blockLargeCtxModelSwitch: toBool(cp.blockLargeCtxModelSwitch, dqg.cacheProtection.blockLargeCtxModelSwitch),
+          largeCtxSwitchThresholdTokens: clampNumber(cp.largeCtxSwitchThresholdTokens, dqg.cacheProtection.largeCtxSwitchThresholdTokens, 10000, 2000000, true),
+          largeCtxSwitchAction: VALID_LARGE_CTX_ACTIONS.has(cp.largeCtxSwitchAction)
+            ? cp.largeCtxSwitchAction
+            : dqg.cacheProtection.largeCtxSwitchAction
+        },
+        modelRouting: {
+          requireExplicitSwarmModel: toBool(mr.requireExplicitSwarmModel, dqg.modelRouting.requireExplicitSwarmModel),
+          autoFillModelByRoleName: toBool(mr.autoFillModelByRoleName, dqg.modelRouting.autoFillModelByRoleName),
+          enforceMonitorModel: toBool(mr.enforceMonitorModel, dqg.modelRouting.enforceMonitorModel),
+          enforceResearchSubagentFlash: toBool(mr.enforceResearchSubagentFlash, dqg.modelRouting.enforceResearchSubagentFlash),
+          researchSubagentModel: VALID_RESEARCH_MODELS.has(mr.researchSubagentModel)
+            ? mr.researchSubagentModel
+            : dqg.modelRouting.researchSubagentModel,
+          readOnlySubagentTypes: readOnlyTypes.length > 0 ? readOnlyTypes : [...dqg.modelRouting.readOnlySubagentTypes],
+          roles: {
+            l1Core: sanitizeRoleModel(roles.l1Core, dqg.modelRouting.roles.l1Core),
+            codeReviewer: sanitizeRoleModel(roles.codeReviewer, dqg.modelRouting.roles.codeReviewer),
+            visualReviewer: sanitizeRoleModel(roles.visualReviewer, dqg.modelRouting.roles.visualReviewer),
+            l2Worker: sanitizeRoleModel(roles.l2Worker, dqg.modelRouting.roles.l2Worker),
+            fixer: sanitizeRoleModel(roles.fixer, dqg.modelRouting.roles.fixer),
+            monitor: sanitizeRoleModel(roles.monitor, dqg.modelRouting.roles.monitor)
+          }
+        },
+        swarmWorkflow: {
+          autoReviewLoopEnabled: toBool(sw.autoReviewLoopEnabled, dqg.swarmWorkflow.autoReviewLoopEnabled),
+          autoMonitorEnabled: toBool(sw.autoMonitorEnabled, dqg.swarmWorkflow.autoMonitorEnabled),
+          stopGateRequireReview: toBool(sw.stopGateRequireReview, dqg.swarmWorkflow.stopGateRequireReview),
+          maxReviewRounds: clampNumber(sw.maxReviewRounds, dqg.swarmWorkflow.maxReviewRounds, 1, 10, true),
+          escalationRetryLimit: clampNumber(sw.escalationRetryLimit, dqg.swarmWorkflow.escalationRetryLimit, 1, 10, true)
+        }
+      }
+    }
+  };
+}
+
+/**
+ * 读取配置（不存在或 JSON 损坏时 Fail-Open 返回完整默认值）
+ */
+export function loadSettings({ dataDir } = {}) {
+  const filePath = getSettingsPath(dataDir);
+  if (!existsSync(filePath)) return cloneDefaults();
+  try {
+    const text = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(text);
+    return sanitizeSettings(parsed);
+  } catch {
+    return cloneDefaults();
+  }
+}
+
+/**
+ * 原子保存配置（支持增量 patch 深度合并）
+ */
+export function saveSettings(patchOrFull, { dataDir, replace = false } = {}) {
+  const dir = getPluginDataDir(dataDir);
+  const base = replace ? cloneDefaults() : loadSettings({ dataDir: dir });
+  const next = sanitizeSettings(replace ? patchOrFull : deepMergeObjects(base, isPlainObject(patchOrFull) ? patchOrFull : {}));
+  const target = join(dir, 'settings.json');
+  atomicWriteFileSync(target, JSON.stringify(next, null, 2) + '\n');
+  return next;
+}
+
+/**
+ * 一键恢复默认配置
+ */
+export function resetSettings({ dataDir } = {}) {
+  return saveSettings(cloneDefaults(), { dataDir, replace: true });
+}

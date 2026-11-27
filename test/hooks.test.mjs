@@ -1,0 +1,615 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
+
+import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
+import { saveSettings } from '../src/core/settings.mjs';
+import { readEvents } from '../src/core/events.mjs';
+import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
+
+function createFixtureEnv() {
+  const root = mkdtempSync(join(tmpdir(), 'tg-hooks-'));
+  const dataDir = join(root, 'plugin_data');
+  const appDataDir = join(root, 'agy');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(join(appDataDir, 'conversations'), { recursive: true });
+  mkdirSync(join(appDataDir, 'plugin_data', 'agy-powertools'), { recursive: true });
+
+  const sumDb = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
+  sumDb.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id text PRIMARY KEY,
+      agent_name text NOT NULL DEFAULT '',
+      parent_conversation_id text NOT NULL DEFAULT '',
+      killed numeric NOT NULL DEFAULT 0,
+      status text NOT NULL DEFAULT '',
+      last_modified_time datetime NOT NULL DEFAULT ''
+    );
+  `);
+  sumDb.close();
+
+  return {
+    root,
+    dataDir,
+    appDataDir,
+    quotaSamplesPath: join(appDataDir, 'plugin_data', 'agy-powertools', 'quota-samples.json'),
+    addChild(childId, agentName, parentId, killed = 0) {
+      const db = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
+      db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)').run(
+        childId, agentName, parentId, killed, 'CASCADE_RUN_STATUS_IDLE', '2026-11-27 12:00:00'
+      );
+      db.close();
+    },
+    setConvGen(convId, { modelName, ctxTokens, lastRequestMs }) {
+      const db = new DatabaseSync(join(appDataDir, 'conversations', `${convId}.db`));
+      db.exec('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, metadata BLOB);');
+      db.exec('DELETE FROM gen_metadata; DELETE FROM steps;');
+      db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+        1,
+        buildGenMetadataBlob({ modelName, inputTokens: 10000, cacheReadTokens: Math.max(0, ctxTokens - 10000), stepIndex: 5 })
+      );
+      db.prepare('INSERT INTO steps VALUES (?, ?)').run(5, buildStepMetadataBlob(lastRequestMs));
+      db.close();
+    },
+    setQuota({ fiveHourPct = null, fiveHourAgeMin = 1, fiveHourReset = 1800000000000, weeklyPct = null, weeklyAgeMin = 1, weeklyReset = 1800500000000, now }) {
+      const items = [];
+      if (fiveHourPct !== null) {
+        items.push({
+          id: 'test::gemini-5h',
+          active: true,
+          lastAt: now - fiveHourAgeMin * 60000,
+          resetTimeMs: fiveHourReset,
+          checkpoints: [{ atMs: now - fiveHourAgeMin * 60000, fraction: fiveHourPct / 100 }]
+        });
+      }
+      if (weeklyPct !== null) {
+        items.push({
+          id: 'test::gemini-weekly',
+          active: true,
+          lastAt: now - weeklyAgeMin * 60000,
+          resetTimeMs: weeklyReset,
+          checkpoints: [{ atMs: now - weeklyAgeMin * 60000, fraction: weeklyPct / 100 }]
+        });
+      }
+      writeFileSync(join(appDataDir, 'plugin_data', 'agy-powertools', 'quota-samples.json'), JSON.stringify(items), 'utf8');
+    },
+    cleanup() {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+}
+
+test('SessionStart: 注入纯 systemMessage（严格无 metadata）且同步最新角色配置', () => {
+  const env = createFixtureEnv();
+  try {
+    saveSettings({
+      modules: { quotaGuard: { modelRouting: { roles: { l2Worker: 'gemini-3.8-flash-high' } } } }
+    }, { dataDir: env.dataDir });
+
+    const out = dispatchHookEvent('SessionStart', { conversationId: 'c-start' }, env);
+    assert.equal(out.injectSteps.length, 1);
+    const step = out.injectSteps[0];
+    assert.ok(step.systemMessage?.systemMessage.includes('gemini-3.8-flash-high'));
+    assert.equal('metadata' in step.systemMessage, false, 'systemMessage 严禁携带 metadata 字段');
+
+    // 总开关关闭时返回空对象
+    saveSettings({ enabled: false }, { dataDir: env.dataDir });
+    assert.deepEqual(dispatchHookEvent('SessionStart', { conversationId: 'c-start' }, env), {});
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('PreToolUse(swarm.model): 规则 1 禁 3P + #allow-3p、规则 2 同模型防二次清缓存、规则 3 大上下文保护', () => {
+  const env = createFixtureEnv();
+  const now = 1_795_800_000_000;
+  try {
+    // 规则 1：禁 3P
+    const deny3p = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-1',
+      lastUserInput: '继续跑',
+      toolCall: { name: 'swarm', args: { action: 'model', model: 'claude-opus-5-5-high' } }
+    }, { ...env, now });
+    assert.equal(deny3p.decision, 'deny');
+    assert.match(deny3p.reason, /安全自动收尾|execution-board/);
+
+    // #allow-3p 逃生口放行（PreToolUse 放行必须显式返回 decision: "allow"）
+    const allow3p = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-1',
+      lastUserInput: '本次允许用一下 #allow-3p',
+      toolCall: { name: 'swarm', args: { action: 'model', model: 'claude-opus-5-5-high' } }
+    }, { ...env, now });
+    assert.deepEqual(allow3p, { decision: 'allow' });
+
+    // #allow-3p 在大上下文（>=150K）会话中切换 3P 不应被规则 3 再次拦死；#force 亦可放行规则 3
+    env.setConvGen('c-1', { modelName: 'Gemini 4 Neon (XHigh)', ctxTokens: 200000, lastRequestMs: now - 60000 });
+    const allow3pLarge = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-1',
+      lastUserInput: '紧急切 3P #allow-3p',
+      toolCall: { name: 'swarm', args: { action: 'model', model: 'claude-opus-5-5-high' } }
+    }, { ...env, now });
+    assert.deepEqual(allow3pLarge, { decision: 'allow' });
+
+    const forceLarge = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-1',
+      lastUserInput: '确认强切 #force',
+      toolCall: { name: 'swarm', args: { action: 'model', model: 'gemini-4-hydrogen-high' } }
+    }, { ...env, now });
+    assert.deepEqual(forceLarge, { decision: 'allow' });
+
+    // monitor 锁定同样作用于 swarm.model（禁止将 monitor_1 切往高价模型）
+    const lockMonSwitch = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-1',
+      lastUserInput: '继续',
+      toolCall: { name: 'swarm', args: { action: 'model', name: 'monitor_1', model: 'gemini-4-neon-xhigh' } }
+    }, { ...env, now });
+    assert.equal(lockMonSwitch.decision, 'deny');
+    assert.match(lockMonSwitch.reason, /monitor 模型锁定/);
+
+    // 规则 2：同模型重复切换（含显示名 vs ID 以及 -tiered-）
+    env.setConvGen('c-dup', { modelName: 'Gemini 4 Neon (XHigh)', ctxTokens: 250000, lastRequestMs: now - 60000 });
+    const denyDup = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-dup',
+      lastUserInput: '继续',
+      toolCall: { name: 'swarm', args: { action: 'model', model: 'gemini-4-neon-xhigh' } }
+    }, { ...env, now });
+    assert.equal(denyDup.decision, 'deny');
+    assert.match(denyDup.reason, /二次清缓存/);
+
+    // 规则 3：大上下文 (>=150K) 原地切不同模型 -> deny / force_ask
+    env.addChild('w-large', 'worker-a', 'c-dup', 0);
+    env.setConvGen('w-large', { modelName: 'Gemini 4 Hydrogen (High)', ctxTokens: 180000, lastRequestMs: now - 60000 });
+    const denyLarge = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-dup',
+      lastUserInput: '继续',
+      toolCall: { name: 'swarm', args: { action: 'model', name: 'worker-a', model: 'gemini-4-neon-high' } }
+    }, { ...env, now });
+    assert.equal(denyLarge.decision, 'deny');
+
+    saveSettings({
+      modules: { quotaGuard: { cacheProtection: { largeCtxSwitchAction: 'force_ask' } } }
+    }, { dataDir: env.dataDir });
+    const askLarge = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-dup',
+      lastUserInput: '继续',
+      toolCall: { name: 'swarm', args: { action: 'model', name: 'worker-a', model: 'gemini-4-neon-high' } }
+    }, { ...env, now });
+    assert.equal(askLarge.decision, 'force_ask');
+
+    // 小上下文 (<150K) 切换不同模型放行
+    env.setConvGen('w-large', { modelName: 'Gemini 4 Hydrogen (High)', ctxTokens: 60000, lastRequestMs: now - 60000 });
+    const okSmall = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-dup',
+      lastUserInput: '继续',
+      toolCall: { name: 'swarm', args: { action: 'model', name: 'worker-a', model: 'gemini-4-neon-high' } }
+    }, { ...env, now });
+    assert.deepEqual(okSmall, { decision: 'allow' });
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('PreToolUse(swarm.add & invoke_subagent): 规则 4 禁 3P、规则 5 低配额只收不发、规则 6 monitor 锁定、规则 7 显式模型与 research 降档', () => {
+  const env = createFixtureEnv();
+  const now = 1_795_800_000_000;
+  try {
+    // 规则 4：禁 3P 建 worker
+    const r4 = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-add',
+      lastUserInput: '开始',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'w1', model: 'gpt-5-high' } }
+    }, { ...env, now });
+    assert.equal(r4.decision, 'deny');
+
+    // 规则 5：活跃 Swarm 5h=4.5% 禁止新派工；单会话（仅内置 research 子代理）在 4.5% 不阻断
+    env.setQuota({ fiveHourPct: 4.5, weeklyPct: 50, now });
+    env.addChild('sub-res', 'research', 'c-single', 0);
+    const singleAt45 = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-single',
+      lastUserInput: '干活',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'w1', model: 'gemini-4-hydrogen-high' } }
+    }, { ...env, now });
+    assert.deepEqual(singleAt45, { decision: 'allow' });
+
+    env.addChild('w-alive', 's4-api', 'c-swarm', 0);
+    const swarmAt45 = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      lastUserInput: '干活',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'w2', model: 'gemini-4-hydrogen-high' } }
+    }, { ...env, now });
+    assert.equal(swarmAt45.decision, 'deny');
+    assert.match(swarmAt45.reason, /只收不发/);
+
+    // #continue 放行
+    const swarmCont = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      lastUserInput: '硬着头皮跑完 #continue',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'w2', model: 'gemini-4-hydrogen-high' } }
+    }, { ...env, now });
+    assert.deepEqual(swarmCont, { decision: 'allow' });
+
+    // 采样过期时 Fail-Open 放行
+    env.setQuota({ fiveHourPct: 2.0, fiveHourAgeMin: 30, weeklyPct: 1.0, weeklyAgeMin: 30, now });
+    const stalePass = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      lastUserInput: '干活',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'w2', model: 'gemini-4-hydrogen-high' } }
+    }, { ...env, now });
+    assert.deepEqual(stalePass, { decision: 'allow' });
+
+    // 规则 6：monitor 自动 overwrite 为 gemini-4-hydrogen-low
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
+    const mon = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      lastUserInput: '开 monitor',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'monitor', model: 'gemini-4-neon-xhigh' } }
+    }, { ...env, now });
+    assert.equal(mon.decision, 'allow');
+    assert.deepEqual(mon.overwrite, { model: 'gemini-4-hydrogen-low' });
+
+    // 规则 7：未传 model 时默认 deny 并附配置表；开启 autoFillModelByRoleName 后按名补填
+    const noModel = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      lastUserInput: '开审查',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'review-core' } }
+    }, { ...env, now });
+    assert.equal(noModel.decision, 'deny');
+    assert.match(noModel.reason, /天工实时配置表/);
+
+    saveSettings({
+      modules: { quotaGuard: { modelRouting: { autoFillModelByRoleName: true } } }
+    }, { dataDir: env.dataDir });
+    const autoFilled = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      lastUserInput: '开审查',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'review-core' } }
+    }, { ...env, now });
+    assert.equal(autoFilled.decision, 'allow');
+    assert.deepEqual(autoFilled.overwrite, { model: 'gemini-4-neon-xhigh' });
+
+    // 规则 7：传 auto / inherit / default 均视作未显式声明模型，且 fixtures 不会被误判为 fixer
+    const inheritBypass = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      lastUserInput: '开夹具',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'fixtures', model: 'inherit' } }
+    }, { ...env, now });
+    assert.equal(inheritBypass.decision, 'deny');
+
+    const autoBypass = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      lastUserInput: '开普通切片',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'visualizer', model: 'auto' } }
+    }, { ...env, now });
+    assert.equal(autoBypass.decision, 'deny');
+
+    // invoke_subagent: research 自动降档 flash（使用大驼峰 Model）
+    const subRes = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Code Search', Prompt: 'find X' } }
+    }, { ...env, now });
+    assert.equal(subRes.decision, 'allow');
+    assert.deepEqual(subRes.overwrite, { Model: 'flash' });
+
+    const subExplicit = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Model: 'pro', Role: 'Deep', Prompt: 'find Y' } }
+    }, { ...env, now });
+    assert.deepEqual(subExplicit, { decision: 'allow' });
+
+    const subBrowser = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'browser', Role: 'UI Check', Prompt: 'open' } }
+    }, { ...env, now });
+    assert.deepEqual(subBrowser, { decision: 'allow' });
+
+    // 总开关关闭时 PreToolUse 必须返回 { decision: "allow" } 防止客户端按空 reason deny
+    saveSettings({ enabled: false }, { dataDir: env.dataDir });
+    const disabledAllow = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      toolCall: { name: 'swarm', args: { action: 'status' } }
+    }, { ...env, now });
+    assert.deepEqual(disabledAllow, { decision: 'allow' });
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('PreInvocation: 规则 8 首轮冷启动熔断 + #force 与规则 9 双档低配额自动收尾去重 + #continue', () => {
+  const env = createFixtureEnv();
+  const now = 1_795_800_000_000;
+  try {
+    // 规则 8：invocationNum === 0 + ctx>=150K + 闲置>60m -> terminate
+    env.setConvGen('c-cold', { modelName: 'Gemini 4 Neon (XHigh)', ctxTokens: 200000, lastRequestMs: now - 90 * 60000 });
+    const brokeIdle = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-cold',
+      invocationNum: 0,
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.equal(brokeIdle.terminationBehavior, 'terminate');
+    assert.match(brokeIdle.injectSteps[0].errorMessage.userMessage, /200K/);
+    assert.match(brokeIdle.injectSteps[0].errorMessage.userMessage, /#force/);
+
+    // 工具循环中途（invocationNum === 1）或缺失 invocationNum 时绝不触发熔断
+    const midLoop = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-cold',
+      invocationNum: 1,
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.deepEqual(midLoop, {});
+
+    const missingInvNum = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-cold',
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.deepEqual(missingInvNum, {});
+
+    // #force 放行
+    const forced = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-cold',
+      invocationNum: 0,
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '我就想继续#force'
+    }, { ...env, now });
+    assert.deepEqual(forced, {});
+
+    // 闲置短但模型变更触发熔断；同模型含 -tiered- 放行
+    env.setConvGen('c-cold', { modelName: 'Gemini 4 Hydrogen (High)', ctxTokens: 160000, lastRequestMs: now - 5 * 60000 });
+    const sameTiered = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-cold',
+      invocationNum: 0,
+      modelName: 'gemini-4-hydrogen-tiered-high',
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.deepEqual(sameTiered, {});
+
+    const diffModel = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-cold',
+      invocationNum: 0,
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.equal(diffModel.terminationBehavior, 'terminate');
+
+    // 规则 9：单会话 5h=4% 不触发；5h=3% 一次性强收尾（无 metadata），二次去重
+    env.setQuota({ fiveHourPct: 4.0, weeklyPct: 40, now });
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-q-single',
+      invocationNum: 0,
+      lastUserInput: '干活'
+    }, { ...env, now }), {});
+
+    env.setQuota({ fiveHourPct: 2.8, weeklyPct: 40, fiveHourReset: 1900000000000, now });
+    const singleHard = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-q-single',
+      invocationNum: 0,
+      lastUserInput: '干活'
+    }, { ...env, now });
+    assert.equal(singleHard.injectSteps.length, 1);
+    assert.equal('metadata' in singleHard.injectSteps[0].systemMessage, false);
+    assert.match(singleHard.injectSteps[0].systemMessage.systemMessage, /强收尾/);
+
+    // 同重置周期去重
+    const singleDup = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-q-single',
+      invocationNum: 1,
+      lastUserInput: '干活'
+    }, { ...env, now });
+    assert.deepEqual(singleDup, {});
+
+    // 活跃 Swarm：5h=4.9% 软冻结 -> 5h=2.5% 强收尾；带 #continue 跳过
+    env.addChild('w-s1', 's5-worker', 'c-q-swarm', 0);
+    env.setQuota({ fiveHourPct: 4.9, weeklyPct: 40, fiveHourReset: 1900000000000, now });
+    const skipCont = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-q-swarm',
+      invocationNum: 0,
+      lastUserInput: '跳过 #continue'
+    }, { ...env, now });
+    assert.deepEqual(skipCont, {});
+
+    const swarmSoft = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-q-swarm',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.match(swarmSoft.injectSteps[0].systemMessage.systemMessage, /只收不发/);
+    assert.equal('metadata' in swarmSoft.injectSteps[0].systemMessage, false);
+
+    // 降至 2.5% 升级强收尾
+    env.setQuota({ fiveHourPct: 2.5, weeklyPct: 40, fiveHourReset: 1900000000000, now });
+    const swarmHard = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-q-swarm',
+      invocationNum: 1,
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.match(swarmHard.injectSteps[0].systemMessage.systemMessage, /强收尾/);
+
+    // 跨窗口强收尾去重：先因周限额 <=2% 触发强收尾，几分钟后 5h 也跌破 3%（不同 resetTimeMs）不应重复注入
+    env.setQuota({ fiveHourPct: 10, weeklyPct: 1.5, fiveHourReset: now + 3600000, weeklyReset: now + 86400000, now });
+    const weeklyFirst = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-q-cross',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.equal(weeklyFirst.injectSteps.length, 1);
+
+    env.setQuota({ fiveHourPct: 2.0, weeklyPct: 1.5, fiveHourReset: now + 3600000, weeklyReset: now + 86400000, now: now + 120000 });
+    const fiveHourSecond = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-q-cross',
+      invocationNum: 1,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 120000 });
+    assert.deepEqual(fiveHourSecond, {});
+
+    // 确认事件日志已记录
+    assert.ok(readEvents({ dataDir: env.dataDir }).length >= 4);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Stop: 未审查防偷懒兜底、三重防死循环、内置子代理/低配额/#skip-review 豁免', () => {
+  const env = createFixtureEnv();
+  const now = 1_795_800_000_000;
+  try {
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
+
+    // 仅有内置 research 与 monitor -> 不拦截
+    env.addChild('r1', 'research', 'c-stop-clean', 0);
+    env.addChild('m1', 'monitor', 'c-stop-clean', 0);
+    assert.deepEqual(dispatchHookEvent('Stop', {
+      conversationId: 'c-stop-clean',
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '完成'
+    }, { ...env, now }), {});
+
+    // 派出过实施 worker 且无 review -> 首次提醒 continue
+    env.addChild('w1', 's4-impl', 'c-stop-miss', 1);
+    const first = dispatchHookEvent('Stop', {
+      conversationId: 'c-stop-miss',
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '完成'
+    }, { ...env, now });
+    assert.equal(first.decision, 'continue');
+    assert.match(first.reason, /审改闭环门禁/);
+
+    // 模拟 Antigravity 2.31 实测行为：continuationActive 仍为 false 但 executionNum=1 -> 绝不二次拦截
+    const secondByExec = dispatchHookEvent('Stop', {
+      conversationId: 'c-stop-miss',
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+      executionNum: 1,
+      lastUserInput: '完成'
+    }, { ...env, now });
+    assert.deepEqual(secondByExec, {});
+
+    // 即使 executionNum=0 再次触发，持久化去重键也绝不二次拦截
+    const secondByDedupe = dispatchHookEvent('Stop', {
+      conversationId: 'c-stop-miss',
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '完成'
+    }, { ...env, now });
+    assert.deepEqual(secondByDedupe, {});
+
+    // continuationActive: true -> 不拦截
+    env.addChild('w2', 's4-impl', 'c-stop-cont', 1);
+    assert.deepEqual(dispatchHookEvent('Stop', {
+      conversationId: 'c-stop-cont',
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: true,
+      executionNum: 0,
+      lastUserInput: '完成'
+    }, { ...env, now }), {});
+
+    // #skip-review -> 不拦截
+    assert.deepEqual(dispatchHookEvent('Stop', {
+      conversationId: 'c-stop-cont',
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '纯调研 #skip-review'
+    }, { ...env, now }), {});
+
+    // 已有 review 成员 -> 不拦截
+    env.addChild('w3', 's4-impl', 'c-stop-reviewed', 1);
+    env.addChild('rv1', 'code-reviewer', 'c-stop-reviewed', 1);
+    assert.deepEqual(dispatchHookEvent('Stop', {
+      conversationId: 'c-stop-reviewed',
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '完成'
+    }, { ...env, now }), {});
+
+    // 低配额强收尾态与 Swarm 5% 软冻结（只收不发）态下均应避让 Stop 门禁，避免与规则 5 矛盾
+    env.addChild('w4', 's4-impl', 'c-stop-lowq', 0);
+    env.setQuota({ fiveHourPct: 4.5, weeklyPct: 50, now });
+    assert.deepEqual(dispatchHookEvent('Stop', {
+      conversationId: 'c-stop-lowq',
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '收尾'
+    }, { ...env, now }), {});
+
+    // executionNum 为非法 NaN 时 Fail-Open 绝不循环
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
+    assert.deepEqual(dispatchHookEvent('Stop', {
+      conversationId: 'c-stop-lowq',
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+      executionNum: 'not-a-number',
+      lastUserInput: '完成'
+    }, { ...env, now }), {});
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('CLI dispatch & hooks.json 启动器 Fail-Open：无关 CWD 正确解析且坏 stdin 永不非零退出', () => {
+  const resPreInv = spawnSync(process.execPath, ['dist/hook-dispatch.mjs', 'PreInvocation'], {
+    input: '{invalid-json-payload',
+    encoding: 'utf8'
+  });
+  assert.equal(resPreInv.status, 0);
+  assert.equal(resPreInv.stdout.trim(), '{}');
+
+  // PreToolUse 坏 stdin 必须显式返回 {"decision":"allow"}，不能输出 {}
+  const resPreTool = spawnSync(process.execPath, ['dist/hook-dispatch.mjs', 'PreToolUse'], {
+    input: '{invalid-json-payload',
+    encoding: 'utf8'
+  });
+  assert.equal(resPreTool.status, 0);
+  assert.deepEqual(JSON.parse(resPreTool.stdout.trim()), { decision: 'allow' });
+
+  // 从与插件完全无关的临时目录执行 hooks.json 里的真实 PreToolUse 命令（带 PLUGIN_ROOT）
+  const hooksJson = JSON.parse(readFileSync('hooks.json', 'utf8'));
+  const preToolCmd = hooksJson.tiangong.PreToolUse[0].hooks[0].command;
+  const foreignCwd = mkdtempSync(join(tmpdir(), 'tg-foreign-cwd-'));
+  try {
+    const repoRoot = resolve('.');
+    const fromForeign = spawnSync(preToolCmd, {
+      cwd: foreignCwd,
+      shell: true,
+      env: { ...process.env, PLUGIN_ROOT: repoRoot },
+      input: JSON.stringify({
+        conversationId: 'c-foreign',
+        toolCall: { name: 'swarm', args: { action: 'add', name: 'w1', model: 'claude-opus-5-5-high' } }
+      }),
+      encoding: 'utf8'
+    });
+    assert.equal(fromForeign.status, 0);
+    assert.equal(JSON.parse(fromForeign.stdout.trim()).decision, 'deny');
+
+    // 当所有候选目录都不含插件时，PreToolUse 启动器必须 Fail-Open 输出 {"decision":"allow"}
+    const noPlugin = spawnSync(preToolCmd, {
+      cwd: foreignCwd,
+      shell: true,
+      env: {
+        PATH: process.env.PATH,
+        SYSTEMROOT: process.env.SYSTEMROOT,
+        USERPROFILE: foreignCwd,
+        HOME: foreignCwd,
+        PLUGIN_ROOT: join(foreignCwd, 'missing')
+      },
+      input: '{}',
+      encoding: 'utf8'
+    });
+    assert.equal(noPlugin.status, 0);
+    assert.deepEqual(JSON.parse(noPlugin.stdout.trim()), { decision: 'allow' });
+  } finally {
+    rmSync(foreignCwd, { recursive: true, force: true });
+  }
+});

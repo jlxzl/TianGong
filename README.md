@@ -1,0 +1,20 @@
+# 天工（TianGong）
+
+面向 Antigravity 2.0 的可扩展多模块个人效率与守护插件底座，首个核心模块为 **额度守卫与 Swarm 编排增强（Quota Guard）**。
+
+## 核心能力
+
+- **3P 池严防与安全收尾**：默认彻底禁止 Swarm 自主切往 Claude / GPT 第三方池（逃生口 `#allow-3p`），触线自动转入安全收尾硬顺序。
+- **冷启动熔断与防二次清缓存**：首轮调用拦截高上下文缓存失效（逃生口 `#force`）；拦截重启滞后导致的同模型重复切换与大上下文原地切模型。
+- **双档低配额自动收尾**：只读 `agy-powertools/quota-samples.json`，区分单会话（5h ≤ 3%）与活跃 Swarm（5h ≤ 5% 只收不发、≤ 3% 强收尾；周 ≤ 2% 强收尾），逃生口 `#continue`。
+- **角色模型可配化与硬锁定**：`SessionStart` 动态同步 UI 最新模型配置表；`PreToolUse` 强制锁定 `monitor` 看门狗模型（默认 `gemini-4-hydrogen-low`）与 `research` 只读子代理降档（默认 `flash`）。
+- **Swarm 默认审改闭环与 `/handoff`**：内置常驻编排协议、未审查 `Stop` 防偷懒门禁（逃生口 `#skip-review`）及 `/handoff` 一键安全收工技能。
+- **中文 MCP App 面板**：在左侧主栏（`global`）与右侧辅助栏（`aux_pane`）挂载「天工」设置与拦截日志面板，编辑即持久化至 `${PLUGIN_DATA}/settings.json`。
+
+## 构建、测试与安装
+
+```powershell
+npm run build
+npm test
+npm run install:plugin
+```

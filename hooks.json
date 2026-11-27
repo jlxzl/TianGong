@@ -1,0 +1,38 @@
+{
+  "tiangong": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0,fb='{}';try{h=o.homedir()}catch(x){}for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','tiangong'):'',h?p.join(h,'.gemini','config','plugins','tiangong'):'',p.join('.agents','plugins','tiangong'),'.']){if(d){var s=p.resolve(d,'dist','hook-dispatch.mjs'),m=p.resolve(d,'plugin.json');if(f.existsSync(s))if(f.existsSync(m)){var ok=0;try{ok=JSON.parse(f.readFileSync(m,'utf8')).name==='tiangong'}catch(x){}if(ok){hit=1;import(u.pathToFileURL(s).href).then(function(mod){return mod.runCli('SessionStart')}).catch(function(){process.stdout.write(fb)});break;}}}}if(hit===0)process.stdout.write(fb)\"",
+        "timeout": 8
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "swarm|invoke_subagent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0,fb='{\\\"decision\\\":\\\"allow\\\"}';try{h=o.homedir()}catch(x){}for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','tiangong'):'',h?p.join(h,'.gemini','config','plugins','tiangong'):'',p.join('.agents','plugins','tiangong'),'.']){if(d){var s=p.resolve(d,'dist','hook-dispatch.mjs'),m=p.resolve(d,'plugin.json');if(f.existsSync(s))if(f.existsSync(m)){var ok=0;try{ok=JSON.parse(f.readFileSync(m,'utf8')).name==='tiangong'}catch(x){}if(ok){hit=1;import(u.pathToFileURL(s).href).then(function(mod){return mod.runCli('PreToolUse')}).catch(function(){process.stdout.write(fb)});break;}}}}if(hit===0)process.stdout.write(fb)\"",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0,fb='{}';try{h=o.homedir()}catch(x){}for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','tiangong'):'',h?p.join(h,'.gemini','config','plugins','tiangong'):'',p.join('.agents','plugins','tiangong'),'.']){if(d){var s=p.resolve(d,'dist','hook-dispatch.mjs'),m=p.resolve(d,'plugin.json');if(f.existsSync(s))if(f.existsSync(m)){var ok=0;try{ok=JSON.parse(f.readFileSync(m,'utf8')).name==='tiangong'}catch(x){}if(ok){hit=1;import(u.pathToFileURL(s).href).then(function(mod){return mod.runCli('PreInvocation')}).catch(function(){process.stdout.write(fb)});break;}}}}if(hit===0)process.stdout.write(fb)\"",
+        "timeout": 8
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node -e \"var f=require('fs'),p=require('path'),o=require('os'),u=require('url'),e=process.env,h='',hit=0,fb='{}';try{h=o.homedir()}catch(x){}for(var d of[e.PLUGIN_ROOT,e.AGY_PLUGIN_ROOT,e.GEMINI_HOME?p.join(e.GEMINI_HOME,'config','plugins','tiangong'):'',h?p.join(h,'.gemini','config','plugins','tiangong'):'',p.join('.agents','plugins','tiangong'),'.']){if(d){var s=p.resolve(d,'dist','hook-dispatch.mjs'),m=p.resolve(d,'plugin.json');if(f.existsSync(s))if(f.existsSync(m)){var ok=0;try{ok=JSON.parse(f.readFileSync(m,'utf8')).name==='tiangong'}catch(x){}if(ok){hit=1;import(u.pathToFileURL(s).href).then(function(mod){return mod.runCli('Stop')}).catch(function(){process.stdout.write(fb)});break;}}}}if(hit===0)process.stdout.write(fb)\"",
+        "timeout": 8
+      }
+    ]
+  }
+}

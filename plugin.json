@@ -1,0 +1,12 @@
+{
+  "name": "tiangong",
+  "displayName": "天工",
+  "version": "0.1.0",
+  "description": "天工（TianGong）：可扩展的 Antigravity 个人效率与守护底座，内置额度守卫、防误切 3P、冷启动熔断、低配额自动收尾与 Swarm 审改闭环编排。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开天工设置面板",
+    "执行 /handoff 安全收工并生成下轮交接开场白",
+    "查看天工额度守卫近期的拦截与节省记录"
+  ]
+}
