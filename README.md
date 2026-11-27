@@ -14,7 +14,26 @@
 
 ## 安装与使用
 
-### 从源码安装
+> 环境要求：已安装 Antigravity 2.0，本机已安装 Node.js `>= 22.13`。
+
+### 方式一：发给 Agent 自动安装（推荐）
+
+将下面这段话直接发给 Antigravity 对话框即可自动完成安装（免编译、保留其他插件与现有配置）：
+
+```text
+请帮我安装 Antigravity 插件「天工（TianGong）」：https://github.com/jlxzl/TianGong/releases/latest
+从最新 Release 下载 tiangong-v*.zip，解压覆盖到 ~/.gemini/config/plugins/tiangong/ 目录（保留其他插件和已有配置），完成后刷新插件列表并告知安装结果。
+```
+
+### 方式二：下载 Release ZIP 免编译安装
+
+1. 前往 [Releases 最新版本](https://github.com/jlxzl/TianGong/releases/latest) 下载 `tiangong-v*.zip`（已内置预构建产物，无需 `npm install` 或编译）；
+2. 解压至 Antigravity 插件目录：
+   - Windows：`%USERPROFILE%\.gemini\config\plugins\tiangong\`
+   - macOS / Linux：`~/.gemini/config/plugins/tiangong/`
+3. 刷新或重启 Antigravity，侧栏出现「天工」图标即可使用（后续同大版本支持空闲静默自动热更新）。
+
+### 方式三：从源码安装
 
 ```powershell
 npm install
