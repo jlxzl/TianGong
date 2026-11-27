@@ -117,7 +117,11 @@ test('MCP App bundle: visibility=["app"] 隔离、global+aux_pane 双入口、CS
       ]
     );
 
-    assert.equal(stderr, '');
+    const nonWarningStderr = stderr
+      .split(/\r?\n/)
+      .filter((line) => line.trim() && !/ExperimentalWarning:\s*SQLite|--trace-warnings/.test(line))
+      .join('\n');
+    assert.equal(nonWarningStderr, '');
     assert.equal(results[1].result.serverInfo.name, 'tiangong');
 
     // 验证仅 1 个模型可见工具，其余全设 visibility: ["app"]

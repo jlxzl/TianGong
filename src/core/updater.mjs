@@ -279,8 +279,69 @@ async function fetchGitHubAssetBytes(url, { fetcher = globalThis.fetch, maxBytes
   throw lastErr;
 }
 
+async function checkReleaseViaWebRedirect({ currentVersion, owner, repo, fetcher }) {
+  const latestUrl = `https://github.com/${owner}/${repo}/releases/latest`;
+  const res = await fetcher(latestUrl, {
+    headers: { 'User-Agent': `tiangong/${currentVersion || '0.2.0'}` },
+    redirect: 'manual',
+    signal: AbortSignal.timeout(15000)
+  });
+  const location = res?.headers?.get?.('location') || '';
+  const tagMatch = location.match(/\/releases\/tag\/([^/?#]+)$/);
+  if (!tagMatch) {
+    if (res.status >= 300 && res.status < 400 && location.endsWith('/releases')) {
+      return { status: 'no-release', currentVersion, latestVersion: '', canInstall: false };
+    }
+    return null;
+  }
+
+  let tag;
+  try {
+    tag = decodeURIComponent(tagMatch[1]);
+  } catch {
+    tag = tagMatch[1];
+  }
+  const cmp = compareVersions(tag, currentVersion);
+  if (cmp === null) {
+    return { status: 'unsupported-release', currentVersion, latestVersion: '', canInstall: false };
+  }
+
+  const latestVersion = tag.replace(/^v/i, '');
+  const expectedAssetName = releaseBundleFilename(latestVersion);
+  const expectedChecksumName = `${expectedAssetName}.sha256`;
+  const downloadBase = `https://github.com/${owner}/${repo}/releases/download/${encodeURIComponent(tag)}/`;
+  const assetUrl = downloadBase + encodeURIComponent(expectedAssetName);
+  const checksumUrl = downloadBase + encodeURIComponent(expectedChecksumName);
+
+  let canInstall = false;
+  if (cmp > 0) {
+    try {
+      const probe = await fetcher(checksumUrl, {
+        method: 'HEAD',
+        headers: { 'User-Agent': `tiangong/${currentVersion || '0.2.0'}` },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(10000)
+      });
+      canInstall = Boolean(probe?.ok);
+    } catch {
+      canInstall = false;
+    }
+  }
+
+  return {
+    status: cmp > 0 ? 'available' : 'current',
+    currentVersion,
+    latestVersion,
+    releaseUrl: `https://github.com/${owner}/${repo}/releases/tag/${encodeURIComponent(tag)}`,
+    publishedAt: '',
+    notes: '',
+    canInstall,
+    asset: canInstall ? { name: expectedAssetName, url: assetUrl, checksumUrl } : null
+  };
+}
+
 /**
- * 查询 GitHub Releases 最新稳定版
+ * 查询 GitHub Releases 最新稳定版（遇 API 403/429 限流时自动降级走 github.com 免限流 302 探测）
  */
 export async function checkForRelease({
   currentVersion,
@@ -296,7 +357,7 @@ export async function checkForRelease({
   const response = await fetcher(apiUrl, {
     headers: {
       Accept: 'application/vnd.github+json',
-      'User-Agent': `tiangong/${currentVersion || '0.1.0'}`
+      'User-Agent': `tiangong/${currentVersion || '0.2.0'}`
     },
     redirect: 'error',
     signal: AbortSignal.timeout(15000)
@@ -306,6 +367,17 @@ export async function checkForRelease({
     return { status: 'no-release', currentVersion, latestVersion: '', canInstall: false };
   }
   if (response.status === 403 || response.status === 429) {
+    try {
+      const fallback = await checkReleaseViaWebRedirect({
+        currentVersion,
+        owner: parsedRepo.owner,
+        repo: parsedRepo.repo,
+        fetcher
+      });
+      if (fallback) return fallback;
+    } catch {
+      // 降级失败返回 rate-limited
+    }
     return { status: 'rate-limited', currentVersion, latestVersion: '', canInstall: false };
   }
   if (!response.ok) {

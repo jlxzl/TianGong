@@ -359,12 +359,33 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重�
     assert.equal(capturedRpc.token, 'test-token');
     assert.deepEqual(JSON.parse(capturedRpc.body), { serverName: 'tiangong_tiangong' });
 
-    // 9. 无 Release（404）返回 no-release 不抛错
+    // 9. 无 Release（404）返回 no-release 不抛错；API 403 限流时自动降级走 github.com/releases/latest 302
     const noRel = await checkForRelease({
       currentVersion: '0.2.0',
       fetcher: async (url) => makeMockResponse({ status: 404, url })
     });
     assert.equal(noRel.status, 'no-release');
+
+    const rateFallback = await checkForRelease({
+      currentVersion: '0.1.0',
+      fetcher: async (url, init) => {
+        if (url.startsWith('https://api.github.com/')) return makeMockResponse({ status: 403, url });
+        if (url === 'https://github.com/jlxzl/TianGong/releases/latest') {
+          return {
+            ok: false,
+            status: 302,
+            headers: new Headers({ location: 'https://github.com/jlxzl/TianGong/releases/tag/v0.2.0' })
+          };
+        }
+        if (init?.method === 'HEAD' && url.endsWith('.sha256')) {
+          return makeMockResponse({ status: 200, url });
+        }
+        return makeMockResponse({ status: 404, url });
+      }
+    });
+    assert.equal(rateFallback.status, 'available');
+    assert.equal(rateFallback.latestVersion, '0.2.0');
+    assert.equal(rateFallback.canInstall, true);
     assert.equal(existsSync(join(dataDir, 'update.lock')), false, '更新锁结束后必须释放');
   } finally {
     rmSync(root, { recursive: true, force: true });
