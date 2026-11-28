@@ -58,6 +58,9 @@ const ROLE_DEFS: RoleDef[] = [
   { key: 'monitor', title: '看门狗（monitor）', hint: '定时巡检防死锁（硬锁定）' }
 ];
 
+declare const __TIANGONG_VERSION__: string | undefined;
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.0';
+
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
   block_3p_swarm_add: '禁建 3P Worker',
@@ -72,7 +75,7 @@ const RULE_LABELS: Record<string, string> = {
   enforce_research_subagent_model: '只读子代理自动降档',
   cold_start_breaker: '首轮冷启动熔断',
   quota_hard_wind_down: '主会话低配额强收尾',
-  quota_swarm_soft_freeze: '多代理 5% 只收不发',
+  quota_swarm_soft_freeze: '多代理低配额只收不发',
   quota_child_brake: '子会话低配额紧急刹车',
   quota_child_soft_brake: '子会话低配额预警刹车',
   stop_require_review_loop: '未审查防偷懒门禁',
@@ -100,7 +103,28 @@ if (!supportsNativeSwitch) {
   });
 }
 
-const app = new App({ name: '天工', version: '0.1.0' }, {});
+const app = new App({ name: '天工', version: APP_VERSION }, {});
+
+/**
+ * 统一调用 app-only MCP 工具并校验 isError（MCP SDK 在工具抛错时会 resolve({ isError: true })）
+ */
+async function callAppTool(name: string, args: Record<string, unknown> = {}) {
+  const res = await app.callServerTool({ name, arguments: args });
+  if (res?.isError) {
+    const msg = Array.isArray(res.content)
+      ? res.content.map((c: any) => (typeof c?.text === 'string' ? c.text : '')).filter(Boolean).join(' ')
+      : '';
+    throw new Error(msg || `工具 ${name} 执行失败`);
+  }
+  return res;
+}
+
+function isNumericInputValid(el: HTMLInputElement): boolean {
+  const raw = el.value.trim();
+  if (raw === '') return false;
+  if (el.validity.badInput || el.validity.rangeUnderflow || el.validity.rangeOverflow) return false;
+  return Number.isFinite(Number(raw));
+}
 
 let currentSettings: any = null;
 let currentCatalog: {
@@ -261,11 +285,13 @@ function renderRolesList(roles: Record<string, string>) {
     populateEffortOptions(effortSelect, modelSelect.value, effort);
     effortWrap.append(effortLabel, effortSelect);
 
-    modelSelect.addEventListener('change', () => {
+    modelSelect.addEventListener('change', (ev) => {
+      ev.stopPropagation();
       populateEffortOptions(effortSelect, modelSelect.value, effortSelect.value);
       scheduleSave(0);
     });
-    effortSelect.addEventListener('change', () => {
+    effortSelect.addEventListener('change', (ev) => {
+      ev.stopPropagation();
       scheduleSave(0);
     });
 
@@ -339,7 +365,7 @@ function renderSettings(settings: any) {
 
 function renderUpdateState(updateState: any, fallbackVersion = '') {
   currentUpdateState = updateState || null;
-  const ver = updateState?.currentVersion || fallbackVersion || '0.2.0';
+  const ver = updateState?.currentVersion || fallbackVersion || APP_VERSION;
   $('about-version').textContent = ver.startsWith('v') ? ver : `v${ver}`;
 
   const btn = $('btn-update-action') as HTMLButtonElement;
@@ -500,21 +526,20 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
     pendingSaveChain = pendingSaveChain.then(async () => {
       if (capturedEpoch !== stateEpoch) return;
       try {
-        const res = await app.callServerTool({
-          name: 'tg_save_settings',
-          arguments: { patch }
-        });
+        const res = await callAppTool('tg_save_settings', { patch });
         if (capturedEpoch !== stateEpoch) return;
         const sc = res?.structuredContent as any;
-        if (sc?.settings) {
-          currentSettings = sc.settings;
-          $('settings-form').classList.toggle(
-            'is-disabled-area',
-            !sc.settings.enabled || !sc.settings.modules.quotaGuard.enabled
-          );
-          syncNumericFieldsFromSettings(sc.settings, forceSyncAfterSave);
-          if (sc.quota) renderQuota(sc.quota);
+        if (!sc?.settings) {
+          throw new Error('服务端未返回已保存的配置');
         }
+        currentSettings = sc.settings;
+        $('settings-form').classList.toggle(
+          'is-disabled-area',
+          !sc.settings.enabled || !sc.settings.modules.quotaGuard.enabled
+        );
+        syncNumericFieldsFromSettings(sc.settings, forceSyncAfterSave);
+        if (sc.quota) renderQuota(sc.quota);
+        if (sc.updateState) renderUpdateState(sc.updateState);
         const timeText = new Date().toLocaleTimeString('zh-CN', { hour12: false });
         setStatus(`已保存 ${timeText}`);
       } catch (err: any) {
@@ -624,7 +649,7 @@ async function refreshAll() {
   setStatus('正在刷新…');
   const next = pendingSaveChain.then(async () => {
     try {
-      const res = await app.callServerTool({ name: 'tg_get_state', arguments: {} });
+      const res = await callAppTool('tg_get_state', {});
       hydrateState(res?.structuredContent);
       setStatus('已同步最新状态');
     } catch (err: any) {
@@ -673,23 +698,34 @@ for (let i = 0; i < tabButtons.length; i++) {
   item.panel.addEventListener('beforematch', () => selectTab(item.id));
 }
 
-// 原生 <dialog> 确认弹窗
+// 原生 <dialog> 确认弹窗（带重入防护与 close 事件兜底）
 function confirmAction(title: string, message: string): Promise<boolean> {
   const dlg = $('confirm-dialog') as HTMLDialogElement;
+  if (dlg.open) dlg.close();
   $('confirm-title').textContent = title;
   $('confirm-message').textContent = message;
   return new Promise((resolve) => {
-    const onCancel = () => { cleanup(); dlg.close(); resolve(false); };
-    const onOk = () => { cleanup(); dlg.close(); resolve(true); };
-    const onClose = () => { cleanup(); resolve(false); };
+    let settled = false;
+    const finish = (val: boolean) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (dlg.open) dlg.close();
+      resolve(val);
+    };
+    const onCancel = () => finish(false);
+    const onOk = () => finish(true);
+    const onClose = () => finish(false);
     const cleanup = () => {
       $('confirm-cancel').removeEventListener('click', onCancel);
       $('confirm-ok').removeEventListener('click', onOk);
       dlg.removeEventListener('cancel', onClose);
+      dlg.removeEventListener('close', onClose);
     };
     $('confirm-cancel').addEventListener('click', onCancel);
     $('confirm-ok').addEventListener('click', onOk);
     dlg.addEventListener('cancel', onClose);
+    dlg.addEventListener('close', onClose);
     dlg.showModal();
   });
 }
@@ -701,7 +737,7 @@ $('settings-form').addEventListener('change', (e) => {
   const target = e.target as HTMLElement | null;
   if (!target) return;
   if (target instanceof HTMLInputElement && target.type === 'number') {
-    if (target.value.trim() === '') {
+    if (!isNumericInputValid(target)) {
       syncNumericFieldsFromSettings(currentSettings, true);
       return;
     }
@@ -714,15 +750,15 @@ $('settings-form').addEventListener('input', (e) => {
   const target = e.target as HTMLElement | null;
   if (!target) return;
   if (target instanceof HTMLInputElement && target.type === 'number') {
-    // 退格清空或中间非法输入态暂不自动落盘，避免空值破坏磁盘配置
-    if (target.value.trim() === '' || !target.validity.valid) return;
+    // 退格清空或越界非法输入态暂不自动落盘（忽略 stepMismatch，允许任意合法自定义整数/小数）
+    if (!isNumericInputValid(target)) return;
     scheduleSave(450, false);
   }
 });
 $('settings-form').addEventListener('focusout', (e) => {
   const target = e.target as HTMLElement | null;
   if (target instanceof HTMLInputElement && target.type === 'number') {
-    if (target.value.trim() === '' || !target.validity.valid) {
+    if (!isNumericInputValid(target)) {
       syncNumericFieldsFromSettings(currentSettings, true);
     }
   }
@@ -743,11 +779,13 @@ $('btn-reset-defaults').addEventListener('click', async () => {
   pendingSaveChain = pendingSaveChain.then(async () => {
     if (resetEpoch !== stateEpoch) return;
     try {
-      const res = await app.callServerTool({ name: 'tg_reset_settings', arguments: {} });
+      const res = await callAppTool('tg_reset_settings', {});
       if (resetEpoch !== stateEpoch) return;
       const sc = res?.structuredContent as any;
-      if (sc?.settings) renderSettings(sc.settings);
-      if (sc?.quota) renderQuota(sc.quota);
+      if (!sc?.settings) throw new Error('服务端未返回重置后的配置');
+      renderSettings(sc.settings);
+      if (sc.quota) renderQuota(sc.quota);
+      if (sc.updateState) renderUpdateState(sc.updateState);
       setStatus('已恢复默认配置');
     } catch (err: any) {
       if (resetEpoch === stateEpoch) {
@@ -761,9 +799,12 @@ $('btn-clear-events').addEventListener('click', async () => {
   const ok = await confirmAction('清空拦截日志', '确定清空全部历史拦截与守护记录吗？此操作不可撤销。');
   if (!ok) return;
   try {
-    const res = await app.callServerTool({ name: 'tg_clear_events', arguments: {} });
+    const res = await callAppTool('tg_clear_events', {});
     const sc = res?.structuredContent as any;
-    currentEvents = Array.isArray(sc?.events) ? sc.events : [];
+    if (sc?.cleared !== true) {
+      throw new Error('日志清空未成功');
+    }
+    currentEvents = Array.isArray(sc.events) ? sc.events : [];
     renderEvents();
     setStatus('已清空拦截日志');
   } catch (err: any) {
@@ -801,7 +842,7 @@ $('btn-update-action').addEventListener('click', async () => {
     const targetVer = currentUpdateState.latestVersion;
     const ok = await confirmAction(
       `立即热更新至 v${targetVer}`,
-      `将从 GitHub Release 下载 v${targetVer} 安装包，完成 SHA256 完整性校验后覆盖插件目录并自动刷新 MCP 服务（已保存的设置与日志不受影响）。`
+      `将从 GitHub Release 下载 v${targetVer} 安装包，完成 SHA256 完整性校验后覆盖插件目录（已保存的设置与日志不受影响；Hook 与面板即时生效，MCP 后端若未自动重载可在 MCP 设置页手动刷新）。`
     );
     if (!ok) return;
 
@@ -809,12 +850,16 @@ $('btn-update-action').addEventListener('click', async () => {
     renderUpdateState(currentUpdateState);
     setStatus(`正在校验并热更新至 v${targetVer}…`);
     try {
-      const res = await app.callServerTool({ name: 'tg_apply_update', arguments: {} });
+      const res = await callAppTool('tg_apply_update', {});
       const sc = res?.structuredContent as any;
       isUpdatingNow = false;
       if (sc?.updateState) renderUpdateState(sc.updateState, sc.toVersion);
       if (sc?.updated) {
-        setStatus(`已热更新至 v${sc.toVersion}，MCP 服务正在自动刷新`);
+        if (sc.restarted || sc.restartScheduled) {
+          setStatus(`已热更新至 v${sc.toVersion}，MCP 服务正在自动刷新`);
+        } else {
+          setStatus(`已更新至 v${sc.toVersion}（Hook 与面板已生效，请在 MCP 设置页刷新以重载后端）`);
+        }
       } else {
         setStatus(sc?.error || '当前已是最新版本', Boolean(sc?.error));
       }
@@ -830,7 +875,7 @@ $('btn-update-action').addEventListener('click', async () => {
   renderUpdateState(currentUpdateState);
   setStatus('正在检查 GitHub 新版本…');
   try {
-    const res = await app.callServerTool({ name: 'tg_check_update', arguments: {} });
+    const res = await callAppTool('tg_check_update', {});
     const sc = res?.structuredContent as any;
     isUpdatingNow = false;
     if (sc?.updateState) renderUpdateState(sc.updateState);

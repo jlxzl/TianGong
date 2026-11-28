@@ -15,6 +15,10 @@ const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const distDir = join(rootDir, 'dist');
 mkdirSync(distDir, { recursive: true });
 
+const pkgMeta = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8'));
+const pkgVersion = String(pkgMeta.version || '0.4.0').trim();
+const versionDefine = { __TIANGONG_VERSION__: JSON.stringify(pkgVersion) };
+
 // 1. 打包钩子统一调度入口
 await esbuild.build({
   entryPoints: [join(rootDir, 'src/hooks/dispatch.mjs')],
@@ -24,6 +28,7 @@ await esbuild.build({
   target: 'node22',
   packages: 'bundle',
   external: ['node:*'],
+  define: versionDefine,
   outfile: join(distDir, 'hook-dispatch.mjs'),
   minify: false
 });
@@ -37,6 +42,7 @@ await esbuild.build({
   target: 'node22',
   packages: 'bundle',
   external: ['node:*'],
+  define: versionDefine,
   outfile: join(distDir, 'mcp-server.mjs'),
   banner: {
     js: 'import { createRequire as __tgCreateRequire } from "node:module"; const require = __tgCreateRequire(import.meta.url);'
@@ -51,6 +57,7 @@ const uiBuild = await esbuild.build({
   platform: 'browser',
   format: 'iife',
   target: 'es2022',
+  define: versionDefine,
   write: false,
   minify: true
 });
@@ -61,6 +68,7 @@ const logoSvg = readFileSync(join(rootDir, 'assets/logo.svg'), 'utf8').trim();
 const templateHtml = readFileSync(join(rootDir, 'src/ui/index.html'), 'utf8');
 
 const finalHtml = templateHtml
+  .replace(/__TIANGONG_VERSION__/g, () => pkgVersion)
   .replace('/* __TIANGONG_CSS__ */', () => cssText)
   .replace('<!-- __TIANGONG_LOGO_SVG__ -->', () => logoSvg)
   .replace('/* __TIANGONG_JS__ */', () => bundledJs);

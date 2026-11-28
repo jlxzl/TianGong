@@ -1,13 +1,17 @@
 /**
  * 天工（TianGong）运行时去重状态存储
- * 采用「按会话独立状态小文件」（${PLUGIN_DATA}/state/<scope>.json）+ 原子写入，
- * 彻底避免多路 Swarm 并行钩子互相覆盖去重键；同时保留损坏/缺失 Fail-Open 与 TTL 过期清理。
+ * 采用「按会话独立状态小文件」（${PLUGIN_DATA}/state/<scope>.json）+ 短文件锁内原子 RMW，
+ * 避免跨会话与同会话多路并行钩子互相覆盖去重键或自定义子代理登记；保留损坏/缺失 Fail-Open 与 TTL 过期清理。
  */
 
-import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { atomicWriteFileSync } from './atomic-fs.mjs';
+import {
+  atomicWriteFileSync,
+  readFileSyncWithRetry,
+  withFileLockSync
+} from './atomic-fs.mjs';
 import { getPluginDataDir } from './settings.mjs';
 
 const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -32,11 +36,18 @@ function extractScope(key) {
   return `${safe || 'scope'}_${hash}`;
 }
 
-function readScopeState(filePath, now) {
-  if (!existsSync(filePath)) return { keys: {} };
+function readScopeState(filePath, now, { throwOnIoError = false } = {}) {
+  let raw;
   try {
-    const raw = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
+    raw = readFileSyncWithRetry(filePath);
+  } catch (err) {
+    if (throwOnIoError) throw err;
+    return { keys: {} };
+  }
+  if (raw === null) return { keys: {} };
+
+  try {
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
     const keys = parsed && typeof parsed.keys === 'object' && !Array.isArray(parsed.keys)
       ? parsed.keys
       : {};
@@ -49,6 +60,7 @@ function readScopeState(filePath, now) {
     }
     return { keys: fresh };
   } catch {
+    // 坏 JSON Fail-Open 回退空对象
     return { keys: {} };
   }
 }
@@ -97,23 +109,38 @@ export function getStateKey(key, { dataDir, now = Date.now() } = {}) {
   return state.keys[key] ?? null;
 }
 
-export function markStateKey(key, meta = {}, { dataDir, now = Date.now() } = {}) {
-  if (!key) return false;
+/**
+ * 在同作用域文件锁内原子读取并更新指定 key（彻底消除同会话并发 RMW 覆盖丢失）
+ * updater 返回 null/undefined 时跳过写入
+ */
+export function updateStateKey(key, updater, { dataDir, now = Date.now() } = {}) {
+  if (!key || typeof updater !== 'function') return false;
   try {
     const filePath = getStatePath(dataDir, key);
-    const state = readScopeState(filePath, now);
-    state.keys[key] = { ...meta, ts: now };
+    let written = false;
+    withFileLockSync(`${filePath}.lock`, () => {
+      const state = readScopeState(filePath, now, { throwOnIoError: true });
+      const prev = state.keys[key] ?? null;
+      const nextMeta = updater(prev);
+      if (nextMeta === null || nextMeta === undefined) return;
+      state.keys[key] = { ...nextMeta, ts: now };
 
-    const entries = Object.entries(state.keys);
-    if (entries.length > MAX_KEYS_PER_SCOPE) {
-      entries.sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0));
-      state.keys = Object.fromEntries(entries.slice(0, MAX_KEYS_PER_SCOPE));
-    }
+      const entries = Object.entries(state.keys);
+      if (entries.length > MAX_KEYS_PER_SCOPE) {
+        entries.sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0));
+        state.keys = Object.fromEntries(entries.slice(0, MAX_KEYS_PER_SCOPE));
+      }
 
-    atomicWriteFileSync(filePath, JSON.stringify(state, null, 2) + '\n');
-    pruneStaleStateFiles(getStateDir(dataDir), now);
-    return true;
+      atomicWriteFileSync(filePath, JSON.stringify(state, null, 2) + '\n');
+      written = true;
+    });
+    if (written) pruneStaleStateFiles(getStateDir(dataDir), now);
+    return written;
   } catch {
     return false;
   }
+}
+
+export function markStateKey(key, meta = {}, { dataDir, now = Date.now() } = {}) {
+  return updateStateKey(key, () => meta, { dataDir, now });
 }

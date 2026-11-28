@@ -14,7 +14,8 @@ export function extractChangelogSection(markdown, version) {
   if (!cleanVer || typeof markdown !== 'string') return '';
 
   const escaped = cleanVer.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const headingRe = new RegExp(`^##\\s+v?${escaped}(?:\\b|[\\s（(]).*$`, 'm');
+  // 严格以行尾、空白或中英文左括号作为版本结束边界，防止 0.3.0 误匹配 0.3.0-rc.1
+  const headingRe = new RegExp(`^##\\s+v?${escaped}(?:$|[\\s（(]).*$`, 'm');
   const match = markdown.match(headingRe);
   if (!match || match.index === undefined) return '';
 
@@ -25,13 +26,20 @@ export function extractChangelogSection(markdown, version) {
   return section;
 }
 
-export function buildReleaseNotes(version, { rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..') } = {}) {
+export function buildReleaseNotes(
+  version,
+  { rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..'), strict = false } = {}
+) {
   const cleanVer = String(version || '').trim().replace(/^v/i, '');
   const changelogPath = join(rootDir, 'CHANGELOG.md');
   if (existsSync(changelogPath)) {
     const md = readFileSync(changelogPath, 'utf8');
     const extracted = extractChangelogSection(md, cleanVer);
     if (extracted) return extracted;
+  }
+
+  if (strict) {
+    throw new Error(`CHANGELOG.md 中缺少 ## v${cleanVer} 对应更新日志章节，已终止发布`);
   }
 
   // 兜底：汇总当前版本相对上一标签（或最近 10 条）提交正文，确保发布说明始终内联详细内容
@@ -55,9 +63,12 @@ const isDirectEntry = Boolean(
 );
 
 if (isDirectEntry) {
-  const ver = process.argv[2] || '';
-  const outFile = process.argv[3] || '';
-  const notes = buildReleaseNotes(ver);
+  const rawArgs = process.argv.slice(2);
+  const strict = rawArgs.includes('--strict');
+  const positional = rawArgs.filter((a) => a !== '--strict');
+  const ver = positional[0] || '';
+  const outFile = positional[1] || '';
+  const notes = buildReleaseNotes(ver, { strict });
   if (outFile) {
     writeFileSync(outFile, notes + '\n', 'utf8');
   } else {

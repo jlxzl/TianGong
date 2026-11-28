@@ -3,10 +3,13 @@
  * 持久化路径：${PLUGIN_DATA}/settings.json（UTF-8 无 BOM，原子写入，损坏自动 Fail-Open 回退默认）
  */
 
-import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { atomicWriteFileSync } from './atomic-fs.mjs';
+import {
+  atomicWriteFileSync,
+  readFileSyncWithRetry,
+  withFileLockSync
+} from './atomic-fs.mjs';
 import { isValidCatalogModelId, normalizeModelId } from './models.mjs';
 
 export const SCHEMA_VERSION = 1;
@@ -216,14 +219,20 @@ export function sanitizeSettings(raw) {
 }
 
 /**
- * 读取配置（不存在或 JSON 损坏时 Fail-Open 返回完整默认值）
+ * 读取配置（不存在或 JSON 损坏时 Fail-Open 返回完整默认值；写路径可开启 throwOnIoError 避免瞬态锁重置配置）
  */
-export function loadSettings({ dataDir } = {}) {
+export function loadSettings({ dataDir, throwOnIoError = false } = {}) {
   const filePath = getSettingsPath(dataDir);
-  if (!existsSync(filePath)) return cloneDefaults();
+  let text;
   try {
-    const text = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(text);
+    text = readFileSyncWithRetry(filePath);
+  } catch (err) {
+    if (throwOnIoError) throw err;
+    return cloneDefaults();
+  }
+  if (text === null) return cloneDefaults();
+  try {
+    const parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
     return sanitizeSettings(parsed);
   } catch {
     return cloneDefaults();
@@ -231,15 +240,19 @@ export function loadSettings({ dataDir } = {}) {
 }
 
 /**
- * 原子保存配置（支持增量 patch 深度合并）
+ * 原子保存配置（锁内读改写，支持增量 patch 深度合并，避免并发读写或瞬态锁覆盖丢失配置）
  */
 export function saveSettings(patchOrFull, { dataDir, replace = false } = {}) {
   const dir = getPluginDataDir(dataDir);
-  const base = replace ? cloneDefaults() : loadSettings({ dataDir: dir });
-  const next = sanitizeSettings(replace ? patchOrFull : deepMergeObjects(base, isPlainObject(patchOrFull) ? patchOrFull : {}));
   const target = join(dir, 'settings.json');
-  atomicWriteFileSync(target, JSON.stringify(next, null, 2) + '\n');
-  return next;
+  return withFileLockSync(`${target}.lock`, () => {
+    const base = replace ? cloneDefaults() : loadSettings({ dataDir: dir, throwOnIoError: true });
+    const next = sanitizeSettings(
+      replace ? patchOrFull : deepMergeObjects(base, isPlainObject(patchOrFull) ? patchOrFull : {})
+    );
+    atomicWriteFileSync(target, JSON.stringify(next, null, 2) + '\n');
+    return next;
+  });
 }
 
 /**

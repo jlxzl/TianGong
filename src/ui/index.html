@@ -90,19 +90,19 @@
                   <div class="numeric-grid">
                     <div class="field-col">
                       <label for="single-5h-pct">单会话 5h 强收尾 (%)</label>
-                      <input id="single-5h-pct" name="quota.singleSession5hWindDownPct" type="number" min="0" max="100" step="1" inputmode="numeric">
+                      <input id="single-5h-pct" name="quota.singleSession5hWindDownPct" type="number" min="0" max="100" step="any" inputmode="decimal">
                     </div>
                     <div class="field-col">
                       <label for="swarm-5h-soft-pct">Swarm 停新活 5h (%)</label>
-                      <input id="swarm-5h-soft-pct" name="quota.swarm5hSoftFreezePct" type="number" min="0" max="100" step="1" inputmode="numeric">
+                      <input id="swarm-5h-soft-pct" name="quota.swarm5hSoftFreezePct" type="number" min="0" max="100" step="any" inputmode="decimal">
                     </div>
                     <div class="field-col">
                       <label for="swarm-5h-hard-pct">Swarm 强收尾 5h (%)</label>
-                      <input id="swarm-5h-hard-pct" name="quota.swarm5hHardWindDownPct" type="number" min="0" max="100" step="1" inputmode="numeric">
+                      <input id="swarm-5h-hard-pct" name="quota.swarm5hHardWindDownPct" type="number" min="0" max="100" step="any" inputmode="decimal">
                     </div>
                     <div class="field-col">
                       <label for="weekly-pct">周限额强收尾 (%)</label>
-                      <input id="weekly-pct" name="quota.weeklyWindDownPct" type="number" min="0" max="100" step="1" inputmode="numeric">
+                      <input id="weekly-pct" name="quota.weeklyWindDownPct" type="number" min="0" max="100" step="any" inputmode="decimal">
                     </div>
                     <div class="field-col">
                       <label for="freshness-min">采样新鲜度上限 (分钟)</label>
@@ -126,11 +126,11 @@
                   <div class="numeric-grid">
                     <div class="field-col">
                       <label for="cold-ctx-k">冷启动上下文阈值 (K tokens)</label>
-                      <input id="cold-ctx-k" name="cacheProtection.coldStartMinCtxTokensK" type="number" min="10" max="2000" step="10" inputmode="numeric">
+                      <input id="cold-ctx-k" name="cacheProtection.coldStartMinCtxTokensK" type="number" min="10" max="2000" step="1" inputmode="numeric">
                     </div>
                     <div class="field-col">
                       <label for="cold-idle-min">闲置缓存过期线 (分钟)</label>
-                      <input id="cold-idle-min" name="cacheProtection.coldStartIdleMinutes" type="number" min="1" max="1440" step="5" inputmode="numeric">
+                      <input id="cold-idle-min" name="cacheProtection.coldStartIdleMinutes" type="number" min="1" max="1440" step="1" inputmode="numeric">
                     </div>
                   </div>
 
@@ -153,7 +153,7 @@
                   <div class="numeric-grid">
                     <div class="field-col">
                       <label for="large-ctx-k">原地切换阈值 (K tokens)</label>
-                      <input id="large-ctx-k" name="cacheProtection.largeCtxSwitchThresholdTokensK" type="number" min="10" max="2000" step="10" inputmode="numeric">
+                      <input id="large-ctx-k" name="cacheProtection.largeCtxSwitchThresholdTokensK" type="number" min="10" max="2000" step="1" inputmode="numeric">
                     </div>
                     <div class="field-col">
                       <label for="large-ctx-action">触发动作</label>
@@ -270,7 +270,7 @@
                           <path d="M6.5 3.5H3.5C2.95 3.5 2.5 3.95 2.5 4.5V12.5C2.5 13.05 2.95 13.5 3.5 13.5H11.5C12.05 13.5 12.5 13.05 12.5 12.5V9.5M9.5 2.5H13.5V6.5M13.5 2.5L7.5 8.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
                         </svg>
                       </button>
-                      <span id="about-version" class="version-pill">v0.2.0</span>
+                      <span id="about-version" class="version-pill">v__TIANGONG_VERSION__</span>
                     </div>
                     <button type="button" id="btn-update-action" class="update-pill" aria-live="polite">检查更新</button>
                   </div>
@@ -286,7 +286,7 @@
                   <div class="about-row">
                     <div class="field-meta">
                       <label for="auto-install-idle">空闲时自动热更新</label>
-                      <span id="auto-install-hint" class="hint">默认开启。所有会话空闲时自动校验 SHA256 并热安装同大版本更新，无需重启客户端。</span>
+                      <span id="auto-install-hint" class="hint">默认开启。所有会话空闲时自动校验 SHA256 并热安装同大版本更新（Hook 与面板即时生效，MCP 后端刷新或重启后生效）。</span>
                     </div>
                     <input id="auto-install-idle" name="autoUpdate.autoInstallOnIdle" type="checkbox" switch aria-describedby="auto-install-hint">
                   </div>
@@ -323,6 +323,8 @@
                     <option value="inject">收尾提示（inject）</option>
                     <option value="continue">续跑提醒（continue）</option>
                     <option value="updated">已热更新（updated）</option>
+                    <option value="failed">失败（failed）</option>
+                    <option value="rolled-back">已回滚（rolled-back）</option>
                   </select>
                 </div>
               </div>

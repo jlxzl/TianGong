@@ -29,15 +29,39 @@ export const DEPLOY_FILES = Object.freeze([
   'dist/app.html'
 ]);
 
-const DEPLOY_FILE_SET = new Set(DEPLOY_FILES);
+const ALLOWED_ROOT_FILES = new Set([
+  'plugin.json',
+  'hooks.json',
+  'mcp_config.json',
+  'README.md',
+  'LICENSE',
+  'CHANGELOG.md'
+]);
+
+const ALLOWED_SUBDIRS = new Set([
+  'assets',
+  'dist',
+  'rules',
+  'skills'
+]);
+
+const ALLOWED_SUBDIR_EXTS = new Set([
+  '.mjs',
+  '.js',
+  '.json',
+  '.html',
+  '.css',
+  '.svg',
+  '.md',
+  '.txt',
+  '.png',
+  '.webp'
+]);
 
 const REQUIRED_CORE_FILES = Object.freeze([
   'plugin.json',
   'hooks.json',
   'mcp_config.json',
-  'assets/logo.svg',
-  'rules/AGENTS.md',
-  'skills/handoff/SKILL.md',
   'dist/hook-dispatch.mjs',
   'dist/mcp-server.mjs',
   'dist/app.html'
@@ -60,7 +84,8 @@ export function releaseZipFilename(version) {
 }
 
 /**
- * 校验包内相对路径是否安全且处于运行时白名单内
+ * 校验包内相对路径是否安全且处于允许的运行时目录与扩展名白名单内
+ * （与 DEPLOY_FILES 解耦，确保未来同大版本新增 skill / rule / asset 时存量客户端可平滑热更）
  */
 export function isSafePackagePath(relPath) {
   if (typeof relPath !== 'string' || !relPath || relPath.length >= 240) return false;
@@ -76,7 +101,14 @@ export function isSafePackagePath(relPath) {
       !/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(part)
   );
   if (!partsValid) return false;
-  return DEPLOY_FILE_SET.has(relPath);
+  if (parts.length === 1) {
+    return ALLOWED_ROOT_FILES.has(parts[0]);
+  }
+  if (!ALLOWED_SUBDIRS.has(parts[0])) return false;
+  const fileName = parts[parts.length - 1].toLowerCase();
+  const dotIdx = fileName.lastIndexOf('.');
+  if (dotIdx <= 0) return false;
+  return ALLOWED_SUBDIR_EXTS.has(fileName.slice(dotIdx));
 }
 
 /**
@@ -287,8 +319,19 @@ export function applyBundleToPluginDir(bundle, pluginDir, { writeFileFn = atomic
   mkdirSync(resolvedRoot, { recursive: true });
 
   // 1. 预先校验所有目标路径并快照旧文件内容（用于失败回滚）
+  // 写入顺序：先写资源/规则/产物，最后写 hooks.json / mcp_config.json 与 plugin.json（确保版本号文件最后落盘）
+  const writePriority = (p) => {
+    if (p === 'plugin.json') return 3;
+    if (p === 'hooks.json' || p === 'mcp_config.json') return 2;
+    return 1;
+  };
+  const orderedFiles = validated.files.slice().sort((a, b) => {
+    const diff = writePriority(a.path) - writePriority(b.path);
+    return diff !== 0 ? diff : a.path.localeCompare(b.path);
+  });
+
   const plan = [];
-  for (const item of validated.files) {
+  for (const item of orderedFiles) {
     const destPath = resolve(resolvedRoot, ...item.path.split('/'));
     const rel = relative(resolvedRoot, destPath);
     if (!rel || rel.startsWith('..') || isAbsolute(rel)) {

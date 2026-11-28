@@ -4,7 +4,7 @@
 
 import { formatModelLabel } from '../../core/models.mjs';
 import { BUILTIN_SUBAGENT_NAMES } from '../../core/antigravity-db.mjs';
-import { getStateKey, markStateKey } from '../../core/state.mjs';
+import { getStateKey, updateStateKey } from '../../core/state.mjs';
 
 /**
  * 收尾回复末尾固定附带的标准提醒：建议复制提示词开新会话而非回旧会话压缩
@@ -13,20 +13,32 @@ export const NEW_SESSION_HANDOFF_REMINDER =
   '建议下次开工时直接新建会话并粘贴上方提示词续做，不要回到当前旧会话执行上下文压缩后再继续：隔一段时间后旧会话热缓存已失效，执行压缩前系统仍需以缓存未命中全价（约 20 倍热缓存读价）重读整段历史上下文，既会白白消耗刚恢复的新配额，自动摘要也容易漏掉精确分支与验收细节；开新会话从精炼提示词轻装起步更省额度、上下文也更干净。';
 
 /**
- * 记录某会话通过 invoke_subagent 调用过的自定义子代理类型名，避免被误判为 Swarm worker
+ * 统一判定某会话是否应适用多代理低配额阈值（PreToolUse 与 PreInvocation 共享同一口径）
+ */
+export function shouldUseMultiAgentQuotaThresholds(hierarchy) {
+  if (!hierarchy) return false;
+  return Boolean(
+    hierarchy.hasActiveMultiAgent ||
+    hierarchy.treeHasActiveSwarm ||
+    hierarchy.self?.isChild
+  );
+}
+
+/**
+ * 在锁内原子记录某会话通过 invoke_subagent 调用过的自定义子代理类型名，避免并发丢失及被误判为 Swarm worker
  */
 export function recordCustomSubagentType(parentConversationId, typeName, { dataDir, now = Date.now() } = {}) {
   const pid = String(parentConversationId || '').trim();
   const lower = String(typeName || '').trim().toLowerCase();
   if (!pid || !lower || BUILTIN_SUBAGENT_NAMES.has(lower)) return;
   const key = `${pid}::customSubagents`;
-  const existing = getStateKey(key, { dataDir, now });
-  const list = Array.isArray(existing?.types) ? existing.types.slice() : [];
-  if (!list.includes(lower)) {
+  updateStateKey(key, (existing) => {
+    const list = Array.isArray(existing?.types) ? existing.types.slice() : [];
+    if (list.includes(lower)) return null;
     list.push(lower);
     if (list.length > 50) list.splice(0, list.length - 50);
-    markStateKey(key, { types: list }, { dataDir, now });
-  }
+    return { types: list };
+  }, { dataDir, now });
 }
 
 /**
@@ -51,29 +63,37 @@ export function getCustomSubagentTypes(conversationIds, { dataDir, now = Date.no
 
 /**
  * 检测用户输入是否包含指定逃生口标签（如 #allow-3p / #force / #continue / #skip-review）
- * 兼容中文紧邻（如 "请继续#force"），同时避免误匹配前缀子串（如 #forced）
+ * - 先剥离成对代码块与行内反引号，避免正文讨论/引用规则时误触发
+ * - 兼容中文紧邻（如 "请继续#force"），同时避免误匹配前缀子串（如 #forced）
  */
 export function hasEscapeHatch(lastUserInput, tag) {
   if (typeof lastUserInput !== 'string' || !lastUserInput) return false;
   const escaped = String(tag || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   if (!escaped) return false;
+  const stripped = lastUserInput
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\r\n]*`/g, ' ');
   const re = new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, 'i');
-  return re.test(lastUserInput);
+  return re.test(stripped);
 }
 
 /**
- * 根据 worker 命名规范推断角色模型（带严格分隔边界，避免误匹配 fixtures / visualizer）
+ * 根据 worker 命名规范推断角色模型（带严格分隔边界与前缀优先规则，避免误匹配 fixtures / visualizer / fix-visual）
  */
 export function inferRoleModelByName(workerName, roles) {
   const name = String(workerName || '').trim().toLowerCase();
   if (!name || !roles) return '';
-  if (/^visual(?:$|[-_\d])|[-_]visual(?:$|[-_\d])|visual[-_]?review/i.test(name)) {
+  // 显式 fix/fixer 前缀优先归 Fixer（避免 fix-visual / fix-review 被错配为昂贵审查员）
+  if (/^fix(?:er)?(?:$|[-_\d])/i.test(name)) {
+    return roles.fixer || '';
+  }
+  if (/^visual(?:$|[-_\d])|visual[-_]?review/i.test(name)) {
     return roles.visualReviewer || '';
   }
   if (/^review(?:er)?(?:$|[-_\d])|[-_]review(?:er)?(?:$|[-_\d])/i.test(name)) {
     return roles.codeReviewer || '';
   }
-  if (/^fix(?:er)?(?:$|[-_\d])|[-_]fix(?:er)?(?:$|[-_\d])/i.test(name)) {
+  if (/[-_]fix(?:er)?(?:$|[-_\d])/i.test(name)) {
     return roles.fixer || '';
   }
   if (/^gate(?:$|[-_\d])|[-_]gate(?:$|[-_\d])|^verify(?:$|[-_\d])|verifier$/i.test(name)) {
@@ -192,6 +212,7 @@ export function hasActiveHardWindDown(conversationId, _quotaSnapshot, { dataDir,
 
 /**
  * 判断 Swarm 会话当前是否处于本周期低配额收尾或只收不发态（供 Stop 门禁避让）
+ * - 优先信任实时新鲜采样：若对应窗口已有新鲜采样且明确恢复高于阈值，不被旧周期标记永久豁免
  */
 export function isConversationInWindDown(
   conversationId,
@@ -207,6 +228,9 @@ export function isConversationInWindDown(
     ? Math.max(qg.quota.swarm5hSoftFreezePct, qg.quota.swarm5hHardWindDownPct)
     : qg.quota.swarm5hHardWindDownPct;
 
+  const fiveHourHealthy = Boolean(fiveHour?.fresh && fiveHour.remainingPct > fiveHourThreshold);
+  const weeklyHealthy = Boolean(weekly?.fresh && weekly.remainingPct > qg.quota.weeklyWindDownPct);
+
   if (fiveHour?.fresh && fiveHour.remainingPct <= fiveHourThreshold) {
     return true;
   }
@@ -214,13 +238,22 @@ export function isConversationInWindDown(
     return true;
   }
 
-  // 2) 检查本周期已记录的强收尾 / 软冻结标记
-  if (hasActiveHardWindDown(conversationId, quotaSnapshot, { dataDir, now })) {
-    return true;
+  // 2) 检查本周期已记录的强收尾 / 软冻结标记（若实时新鲜采样已明确恢复，则不再延续旧标记）
+  const hardRecord = getStateKey(`${conversationId}::windDownHard`, { dataDir, now });
+  if (isStoredCycleStillActive(hardRecord, now)) {
+    const by5h = Boolean(hardRecord.trigger5h);
+    const byWeekly = Boolean(hardRecord.triggerWeekly);
+    const allFreshHealthy = (fiveHourHealthy && weeklyHealthy) ||
+      (by5h && !byWeekly && fiveHourHealthy) ||
+      (byWeekly && !by5h && weeklyHealthy);
+    if (!allFreshHealthy) {
+      return true;
+    }
   }
+
   if (includeSoftFreeze) {
     const softRecord = getStateKey(`${conversationId}::windDownSoft`, { dataDir, now });
-    if (isStoredCycleStillActive(softRecord, now)) {
+    if (isStoredCycleStillActive(softRecord, now) && !fiveHourHealthy) {
       return true;
     }
   }

@@ -1,5 +1,19 @@
 # 更新日志（Changelog）
 
+## v0.4.0（2026-11-28）
+
+### 稳定性与核心机制修复
+- **消除子会话冷启动死锁与工作流越权写交接板**：`PreInvocation` 冷启动熔断闸仅作用于顶层主会话，避免主会话 `#force`/`#allow-3p` 切模型或低配额收口唤醒大上下文 worker 时死锁；会话树判定识别无 `parent_conversation_id` 但 `agent_name` 非空的 `run_workflow` 子智能体为子会话，低配额时走轻量刹车不再抢写 `.claude/execution-board.md`。
+- **修复 `Stop` 审改门禁误伤与多阶段失效**：补充 `fullyIdle === false` 避让、排除非顶层子会话、存在运行中非 monitor worker 时不打断且不提前消费去重键，并按最新实施批次锚定去重键与审查判定，支持多阶段 Swarm 连续兜底。
+- **修复高并发持久化覆写丢失**：引入跨进程短排他文件锁与 Windows 读重试机制，`events.jsonl` 改为锁内单行追加并按体积滚动裁剪，`state/<scope>.json`、`recordCustomSubagentType` 与 `settings.json` 改为锁内原子读改写，区分 `ENOENT` 与瞬态 IO 锁冲突防止覆盖重置。
+- **放宽热更新演进安全路径白名单并修正重启反馈**：解包路径校验改为安全目录前缀与扩展名白名单，支持未来同大版本新增技能与资源文件平滑热更；写入顺序调整为 `plugin.json` 最后落盘，先释放更新锁再执行重启，无 `ANTIGRAVITY_CSRF_TOKEN` 时如实提示手动刷新 MCP 而不再假报自动重启；修复 `readUpdateState` 在非法版本号下 `null >= 0` 的隐式强转缺陷。
+
+### 规则精度、数据库与界面体验优化
+- **补齐 `swarm.model` 与多代理低配额边界**：支持 worker 切自身模型与 Coordinator 切二级 helper，堵死 `monitor` 省略 `name` 逃逸锁定；统一 `PreInvocation` 与 `PreToolUse` 的多代理 5% 阈值口径，低配额 5% 线拦截单会话 `run_workflow` 与批量 `swarm.add`；嵌套多层自定义子代理逐层动态识别。
+- **修正模型归一化与时间戳回退**：`normalizeModelId` 保留非 effort 括号标识（如 `Orchestrator (Argon)`），扩展 3P 检测覆盖 `opus`/`sonnet`/`haiku`/`o1`/`o3`/`o4`/`anthropic`/`openai`；`inferRoleModelByName` 优先匹配 `^fix` 前缀避免 `fix-visual` 错配；`readLatestGeneration` 在末条无 `stepIndices` 时向前追溯最近有效调用时间；`hasEscapeHatch` 忽略代码块/反引号引用；`getConversationHierarchy` 改为单次建树消除全表循环扫描，空闲检测豁免超过 24 小时未更新的僵尸会话。
+- **修复设置面板交互与异常态反馈**：所有 MCP 工具调用统一校验 `isError`，失败不再误报成功；取消数字输入框 `step="5"`/`step="10"` 限制并忽略 `stepMismatch`，解决合法阈值失焦被静默回滚；补齐事件日志 `failed`/`rolled-back` 筛选、`<dialog>` 重入防护与统一构建版本号注入。
+- **完善安装指引与发布门禁**：`README.md` 明确 ZIP 内 `tiangong-v*/` 子目录展开覆盖步骤；`hooks.json` 锚定 `PreToolUse` 工具匹配正则；`install:plugin` 兼容 `pwsh` 与 Windows PowerShell 5.1；`extract-release-notes.mjs` 修复预发布版本误匹配并在 CI 中启用 `--strict` 强制校验；修复 `hooks.test.mjs` 补传 `PLUGIN_DATA` 避免测试污染本机生产日志。
+
 ## v0.3.0（2026-11-28）
 
 ### 新增与增强

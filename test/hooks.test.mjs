@@ -37,10 +37,10 @@ function createFixtureEnv() {
     dataDir,
     appDataDir,
     quotaSamplesPath: join(appDataDir, 'plugin_data', 'agy-powertools', 'quota-samples.json'),
-    addChild(childId, agentName, parentId, killed = 0, status = 'CASCADE_RUN_STATUS_IDLE') {
+    addChild(childId, agentName, parentId, killed = 0, status = 'CASCADE_RUN_STATUS_IDLE', lastModified = '2026-11-27 12:00:00') {
       const db = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
       db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)').run(
-        childId, agentName, parentId, killed, status, '2026-11-27 12:00:00'
+        childId, agentName, parentId, killed, status, lastModified
       );
       db.close();
     },
@@ -583,7 +583,7 @@ test('CLI dispatch & hooks.json 启动器 Fail-Open：无关 CWD 正确解析且
     const fromForeign = spawnSync(preToolCmd, {
       cwd: foreignCwd,
       shell: true,
-      env: { ...process.env, PLUGIN_ROOT: repoRoot },
+      env: { ...process.env, PLUGIN_ROOT: repoRoot, PLUGIN_DATA: foreignCwd },
       input: JSON.stringify({
         conversationId: 'c-foreign',
         toolCall: { name: 'swarm', args: { action: 'add', name: 'w1', model: 'claude-opus-5-5-high' } }
@@ -602,7 +602,8 @@ test('CLI dispatch & hooks.json 启动器 Fail-Open：无关 CWD 正确解析且
         SYSTEMROOT: process.env.SYSTEMROOT,
         USERPROFILE: foreignCwd,
         HOME: foreignCwd,
-        PLUGIN_ROOT: join(foreignCwd, 'missing')
+        PLUGIN_ROOT: join(foreignCwd, 'missing'),
+        PLUGIN_DATA: foreignCwd
       },
       input: '{}',
       encoding: 'utf8'
@@ -610,11 +611,13 @@ test('CLI dispatch & hooks.json 启动器 Fail-Open：无关 CWD 正确解析且
     assert.equal(noPlugin.status, 0);
     assert.deepEqual(JSON.parse(noPlugin.stdout.trim()), { decision: 'allow' });
 
-    // 验证 hooks.json PreToolUse 匹配器覆盖 swarm、invoke_subagent 与 run_workflow
+    // 验证 hooks.json PreToolUse 匹配器精确锚定覆盖 swarm、invoke_subagent 与 run_workflow
     const matcherRe = new RegExp(hooksJson.tiangong.PreToolUse[0].matcher);
     assert.equal(matcherRe.test('swarm'), true);
     assert.equal(matcherRe.test('invoke_subagent'), true);
     assert.equal(matcherRe.test('run_workflow'), true);
+    assert.equal(matcherRe.test('my_swarm_status'), false);
+    assert.equal(matcherRe.test('run_workflow_helper'), false);
   } finally {
     rmSync(foreignCwd, { recursive: true, force: true });
   }
@@ -726,6 +729,201 @@ test('全链路低配额收尾：子代理与工作流禁新派、主会话汇�
     }, { ...env, now });
     assert.equal(helperBlockAdd.decision, 'deny');
     assert.match(helperBlockAdd.reason, /当前为子会话/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('全面复审回归：C1 子会话冷启动免死锁、C2 Stop 等待/子会话/多阶段、C4 工作流刹车、M4/M6/M7/m3/m5', () => {
+  const env = createFixtureEnv();
+  const now = 1_795_800_000_000;
+  try {
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
+
+    // C1：大上下文 worker 经主会话 #force 切模型后，自身 PreInvocation 不被规则 8 永久死锁；低配额时正常收到子会话刹车
+    env.addChild('w-switch', 'worker-switch', 'c-c1-root', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    env.setConvGen('w-switch', { modelName: 'Gemini 4 Hydrogen (High)', ctxTokens: 210000, lastRequestMs: now - 90 * 60000 });
+    const workerPreInv = dispatchHookEvent('PreInvocation', {
+      conversationId: 'w-switch',
+      invocationNum: 0,
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '模型已切换，继续收口'
+    }, { ...env, now });
+    assert.notEqual(workerPreInv.terminationBehavior, 'terminate', '子会话绝不应被规则 8 强熔断死锁');
+
+    // 主会话带 #allow-3p 切换 3P 模型时，PreInvocation 不因 modelChanged 误熔断
+    env.setConvGen('c-c1-root', { modelName: 'Gemini 4 Neon (XHigh)', ctxTokens: 200000, lastRequestMs: now - 5 * 60000 });
+    const root3pSwitch = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-c1-root',
+      invocationNum: 0,
+      modelName: 'claude-opus-5-5-high',
+      lastUserInput: '临时切一下 #allow-3p'
+    }, { ...env, now });
+    assert.deepEqual(root3pSwitch, {});
+
+    // m3：行内反引号中引用 `#force` / `#allow-3p` 不误触发逃生口
+    const quotedForce = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-c1-root',
+      invocationNum: 0,
+      modelName: 'gemini-4-hydrogen-high',
+      lastUserInput: '请帮我排查 `#force` 逃生口的逻辑'
+    }, { ...env, now });
+    assert.equal(quotedForce.terminationBehavior, 'terminate');
+
+    // C2-1：Stop 在 fullyIdle: false 或存在运行中实施 worker 时绝不误拦截且不烧毁去重键
+    env.addChild('w-run-1', 's1-impl', 'c-c2-wait', 0, 'CASCADE_RUN_STATUS_RUNNING', '2026-11-27 12:00:00');
+    assert.deepEqual(dispatchHookEvent('Stop', {
+      conversationId: 'c-c2-wait',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: false,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '开始'
+    }, { ...env, now }), {});
+    assert.deepEqual(dispatchHookEvent('Stop', {
+      conversationId: 'c-c2-wait',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '开始'
+    }, { ...env, now }), {});
+
+    // 当该 worker 结束（IDLE）后仍无审查员 -> 此时真正触发 Stop 门禁 1 次（证明去重键未被提前烧毁）
+    env.addChild('w-run-1', 's1-impl', 'c-c2-wait', 1, 'CASCADE_RUN_STATUS_IDLE', '2026-11-27 12:05:00');
+    const c2Fire1 = dispatchHookEvent('Stop', {
+      conversationId: 'c-c2-wait',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '结束'
+    }, { ...env, now });
+    assert.equal(c2Fire1.decision, 'continue');
+
+    // C2-2：多阶段 Swarm：第 1 阶段补审（12:08）后，第 2 阶段新派实施 worker（12:15）漏审，Stop 门禁重新介入
+    env.addChild('rv-p1', 'code-reviewer', 'c-c2-wait', 1, 'CASCADE_RUN_STATUS_IDLE', '2026-11-27 12:08:00');
+    assert.deepEqual(dispatchHookEvent('Stop', {
+      conversationId: 'c-c2-wait',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '阶段1完成'
+    }, { ...env, now }), {});
+
+    env.addChild('w-phase2', 's2-impl', 'c-c2-wait', 1, 'CASCADE_RUN_STATUS_IDLE', '2026-11-27 12:15:00');
+    const c2Phase2 = dispatchHookEvent('Stop', {
+      conversationId: 'c-c2-wait',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '阶段2完成'
+    }, { ...env, now });
+    assert.equal(c2Phase2.decision, 'continue', '第 2 阶段新一波实施未审查时门禁应重新触发');
+
+    // C2-3：L2 worker 自己派了 helper 后汇报结束（isChild），绝不触发审改门禁
+    env.addChild('w-l2-parent', 's3-api', 'c-c2-root', 0, 'CASCADE_RUN_STATUS_IDLE', '2026-11-27 12:00:00');
+    env.addChild('w-l2-helper', 's3-helper', 'w-l2-parent', 1, 'CASCADE_RUN_STATUS_IDLE', '2026-11-27 12:02:00');
+    assert.deepEqual(dispatchHookEvent('Stop', {
+      conversationId: 'w-l2-parent',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '完成汇报'
+    }, { ...env, now }), {});
+
+    // C4：run_workflow 子智能体（parent_conversation_id 为空但 agent_name='self'）在 2.5% 收到子会话刹车而非主会话强收尾
+    env.addChild('wf-sub-1', 'self', '', 0, 'CASCADE_RUN_STATUS_RUNNING', '2026-11-27 12:20:00');
+    env.setQuota({ fiveHourPct: 2.5, weeklyPct: 50, fiveHourReset: now + 3600000, now });
+    const wfBrake = dispatchHookEvent('PreInvocation', {
+      conversationId: 'wf-sub-1',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.match(wfBrake.injectSteps[0].systemMessage.systemMessage, /严禁子会话自行写入 \.claude\/execution-board\.md/);
+
+    // M4：worker 传自身名自切、Coordinator 切二级 helper、以及 monitor 省略 name 均受保护
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
+    env.addChild('m-mon', 'monitor', 'c-m4-root', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    const monSelfBypass = dispatchHookEvent('PreToolUse', {
+      conversationId: 'm-mon',
+      lastUserInput: '切换自己',
+      toolCall: { name: 'swarm', args: { action: 'model', model: 'gemini-4-neon-xhigh' } }
+    }, { ...env, now });
+    assert.equal(monSelfBypass.decision, 'deny');
+    assert.match(monSelfBypass.reason, /monitor 模型锁定/);
+
+    env.addChild('w-m4-p', 's4-parent', 'c-m4-root', 0, 'CASCADE_RUN_STATUS_IDLE');
+    env.addChild('w-m4-h', 's4-helper-sub', 'w-m4-p', 0, 'CASCADE_RUN_STATUS_IDLE');
+    env.setConvGen('w-m4-h', { modelName: 'Gemini 4 Hydrogen (High)', ctxTokens: 190000, lastRequestMs: now - 60000 });
+    const coordSwitchHelper = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-m4-root',
+      lastUserInput: '切二级 helper',
+      toolCall: { name: 'swarm', args: { action: 'model', name: 's4-helper-sub', model: 'gemini-4-neon-high' } }
+    }, { ...env, now });
+    assert.equal(coordSwitchHelper.decision, 'deny');
+    assert.match(coordSwitchHelper.reason, /大上下文切模型保护/);
+
+    const workerSelfSwitch = dispatchHookEvent('PreToolUse', {
+      conversationId: 'w-m4-h',
+      lastUserInput: '自切模型',
+      toolCall: { name: 'swarm', args: { action: 'model', name: 's4-helper-sub', model: 'gemini-4-hydrogen-high' } }
+    }, { ...env, now });
+    assert.equal(workerSelfSwitch.decision, 'deny');
+    assert.match(workerSelfSwitch.reason, /二次清缓存/);
+
+    // M6：非 Swarm 普通活跃子代理在 5h=4.5% 自身 PreInvocation 亦触发 5% 预警刹车；单会话 4.5% 拦截 run_workflow 与批量 swarm.add(n=3)
+    env.setQuota({ fiveHourPct: 4.5, weeklyPct: 50, fiveHourReset: now + 3600000, now });
+    env.addChild('sub-plain-self', 'self', 'c-plain-root', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    const plainSubSoft = dispatchHookEvent('PreInvocation', {
+      conversationId: 'sub-plain-self',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.match(plainSubSoft.injectSteps[0].systemMessage.systemMessage, /低配额预警·轻量刹车/);
+
+    const singleWfBlock = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-brand-new-single',
+      lastUserInput: '批量扫描',
+      toolCall: { name: 'run_workflow', args: { Description: 'fan-out', Script: 'log(1)' } }
+    }, { ...env, now });
+    assert.equal(singleWfBlock.decision, 'deny');
+
+    const singleBatchSwarmBlock = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-brand-new-single',
+      lastUserInput: '批量起 3 个 worker',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'slice', n: 3, model: 'gemini-4-hydrogen-high' } }
+    }, { ...env, now });
+    assert.equal(singleBatchSwarmBlock.decision, 'deny');
+
+    // M7：autoFillModelByRoleName 开启时，fix-visual 命中 fixer 而非 visualReviewer
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
+    saveSettings({ modules: { quotaGuard: { modelRouting: { autoFillModelByRoleName: true } } } }, { dataDir: env.dataDir });
+    const fixVisualFill = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-brand-new-single',
+      lastUserInput: '修视觉问题',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'fix-visual' } }
+    }, { ...env, now });
+    assert.equal(fixVisualFill.decision, 'allow');
+    assert.deepEqual(fixVisualFill.overwrite, { model: 'gemini-4-hydrogen-xhigh' });
+
+    // m5：曾触发低配额标记但实时新鲜采样恢复到 80% 时，Stop 门禁恢复正常工作
+    env.addChild('w-recover', 's9-impl', 'c-recover-stop', 1, 'CASCADE_RUN_STATUS_IDLE');
+    env.setQuota({ fiveHourPct: 2.0, weeklyPct: 50, fiveHourReset: now + 3600000, now });
+    dispatchHookEvent('PreInvocation', { conversationId: 'c-recover-stop', invocationNum: 0, lastUserInput: '干活' }, { ...env, now });
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, fiveHourReset: now + 7200000, now: now + 60000 });
+    const stopAfterRecover = dispatchHookEvent('Stop', {
+      conversationId: 'c-recover-stop',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '完成'
+    }, { ...env, now: now + 60000 });
+    assert.equal(stopAfterRecover.decision, 'continue', '实时新鲜配额恢复健康后 Stop 门禁不应再被旧周期标记永久跳过');
   } finally {
     env.cleanup();
   }

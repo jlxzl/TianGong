@@ -46,6 +46,31 @@ function openReadOnlyDb(dbPath) {
   return db;
 }
 
+function getSummaryColumns(db) {
+  const cols = new Set();
+  try {
+    const rows = db.prepare('PRAGMA table_info(conversation_summaries)').all();
+    for (const r of rows) {
+      if (r?.name) cols.add(String(r.name).toLowerCase());
+    }
+  } catch {
+    // ignore
+  }
+  return cols;
+}
+
+function parseModifiedTimeMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  const s = String(raw || '').trim();
+  if (!s) return 0;
+  // 兼容 "2026-11-28 14:14:40.730299+00:00" 与 "2026-11-27 12:00:00"
+  const normalized = s
+    .replace(' ', 'T')
+    .replace(/\.(\d{3})\d+/, '.$1');
+  const ms = Date.parse(normalized);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 /**
  * 解码单条 gen_metadata Protobuf 二进制数据
  */
@@ -125,19 +150,40 @@ export function readLatestGeneration(conversationId, { appDataDir } = {}) {
     db = openReadOnlyDb(dbPath);
     if (!db) return null;
 
-    const row = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 1').get();
+    // 向前最多取 5 条 gen_metadata：若末条因异常/取消缺失 stepIndices，向前找最近有效模型调用时间，避免误读刚入库的 USER_INPUT
+    const rows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 5').all();
+    const row = rows[0];
     if (!row || !row.data) return null;
 
     const gen = decodeGenerationMetadata(row.data);
     let lastRequestMs = null;
 
-    if (gen.stepIndices.length > 0) {
-      const targetStepIdx = Math.max(...gen.stepIndices);
+    const tryStepIndicesTs = (stepIndices) => {
+      if (!Array.isArray(stepIndices) || stepIndices.length === 0) return null;
+      const targetStepIdx = Math.max(...stepIndices);
       try {
         const stepRow = db.prepare('SELECT metadata FROM steps WHERE idx = ?').get(targetStepIdx);
-        lastRequestMs = decodeStepTimestampMs(stepRow?.metadata);
+        return decodeStepTimestampMs(stepRow?.metadata);
       } catch {
-        // 忽略单步读取失败，尝试 fallback
+        return null;
+      }
+    };
+
+    lastRequestMs = tryStepIndicesTs(gen.stepIndices);
+
+    if (!lastRequestMs && rows.length > 1) {
+      for (let i = 1; i < rows.length; i++) {
+        if (!rows[i]?.data) continue;
+        try {
+          const prevGen = decodeGenerationMetadata(rows[i].data);
+          const prevTs = tryStepIndicesTs(prevGen.stepIndices);
+          if (prevTs) {
+            lastRequestMs = prevTs;
+            break;
+          }
+        } catch {
+          // 跳过单条损坏历史记录
+        }
       }
     }
 
@@ -234,13 +280,20 @@ export function getConversationHierarchy(
     db = openReadOnlyDb(dbPath);
     if (!db) return fallback;
 
-    const byIdStmt = db.prepare(
-      'SELECT conversation_id, agent_name, parent_conversation_id, killed, status, last_modified_time FROM conversation_summaries WHERE conversation_id = ?'
-    );
-    const byParentStmt = db.prepare(
-      'SELECT conversation_id, agent_name, parent_conversation_id, killed, status, last_modified_time FROM conversation_summaries WHERE parent_conversation_id = ? ORDER BY last_modified_time DESC'
-    );
+    const cols = getSummaryColumns(db);
+    const hasNotFullyIdle = cols.has('not_fully_idle');
+    const hasLastModified = cols.has('last_modified_time');
+    const selectCols = [
+      'conversation_id',
+      'agent_name',
+      'parent_conversation_id',
+      'killed',
+      'status',
+      hasNotFullyIdle ? 'not_fully_idle' : '0 AS not_fully_idle',
+      hasLastModified ? 'last_modified_time' : "'' AS last_modified_time"
+    ].join(', ');
 
+    const byIdStmt = db.prepare(`SELECT ${selectCols} FROM conversation_summaries WHERE conversation_id = ?`);
     const selfRow = byIdStmt.get(conversationId);
     const selfAgentName = String(selfRow?.agent_name || '').trim();
     const immediateParentId = String(selfRow?.parent_conversation_id || '').trim();
@@ -267,23 +320,51 @@ export function getConversationHierarchy(
       ? ancestors[ancestors.length - 1].conversationId
       : conversationId;
 
-    // 合并自定义子代理名称集合（结合传入静态集合与按祖先/自身解析的动态集合）
+    // 合并自定义子代理名称集合，并在 BFS 向下展开时对中间子会话继续增量解析
     const mergedCustom = normalizeCustomNameSet(customSubagentNames) || new Set();
-    if (typeof resolveCustomSubagentNames === 'function') {
-      const lookupIds = [conversationId, ...ancestors.map((a) => a.conversationId)];
-      const dynamicSet = normalizeCustomNameSet(resolveCustomSubagentNames(lookupIds));
+    const resolvedCustomIds = new Set();
+    const loadCustomNamesForIds = (ids) => {
+      if (typeof resolveCustomSubagentNames !== 'function') return;
+      const pending = [];
+      for (const id of ids) {
+        const clean = String(id || '').trim();
+        if (clean && !resolvedCustomIds.has(clean)) {
+          resolvedCustomIds.add(clean);
+          pending.push(clean);
+        }
+      }
+      if (!pending.length) return;
+      const dynamicSet = normalizeCustomNameSet(resolveCustomSubagentNames(pending));
       if (dynamicSet) {
         for (const n of dynamicSet) mergedCustom.add(n);
       }
-    }
-    const customSet = mergedCustom.size > 0 ? mergedCustom : null;
+    };
 
-    const isChild = Boolean(immediateParentId);
+    loadCustomNamesForIds([conversationId, ...ancestors.map((a) => a.conversationId)]);
+    const getCustomSet = () => (mergedCustom.size > 0 ? mergedCustom : null);
+
+    // 实机验证：顶层用户会话 agent_name 恒为 ""；run_workflow 子智能体 parent_conversation_id 为 "" 但 agent_name 非空（如 "self"）
+    const isChild = Boolean(immediateParentId || selfAgentName);
     let selfKind = 'root';
     if (isChild) {
-      selfKind = isSwarmWorkerName(selfAgentName, customSet) ? 'swarm_worker' : 'subagent';
+      selfKind = immediateParentId && isSwarmWorkerName(selfAgentName, getCustomSet())
+        ? 'swarm_worker'
+        : 'subagent';
     }
     const isReadOnlyOrSandboxed = isChild && READ_ONLY_OR_SANDBOX_SUBAGENTS.has(selfAgentName.toLowerCase());
+
+    // 单次扫出全部子关系构建内存 parent -> children 映射，避免无 parent_conversation_id 索引时多次全表扫描
+    const orderClause = hasLastModified ? ' ORDER BY last_modified_time DESC' : '';
+    const allChildRows = db.prepare(
+      `SELECT ${selectCols} FROM conversation_summaries WHERE parent_conversation_id != ''${orderClause}`
+    ).all();
+    const childrenByParent = new Map();
+    for (const r of allChildRows) {
+      const pid = String(r.parent_conversation_id || '').trim();
+      if (!pid) continue;
+      if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
+      childrenByParent.get(pid).push(r);
+    }
 
     // 向下广度遍历收集全部直接与多层后代（涵盖 worker -> helper、子代理嵌套）
     const allSwarmWorkers = [];
@@ -291,9 +372,12 @@ export function getConversationHierarchy(
     const visitedDown = new Set([conversationId]);
     let frontier = [conversationId];
     for (let depth = 1; depth <= 4 && frontier.length > 0; depth++) {
+      // 解析本层所有父节点登记过的自定义子代理名称，防止嵌套自定义子代理被误判为 Swarm worker
+      loadCustomNamesForIds(frontier);
+      const currentCustomSet = getCustomSet();
       const nextFrontier = [];
       for (const pid of frontier) {
-        const rows = byParentStmt.all(pid);
+        const rows = childrenByParent.get(pid) || [];
         for (const r of rows) {
           const cid = String(r.conversation_id || '');
           if (!cid || visitedDown.has(cid)) continue;
@@ -303,7 +387,8 @@ export function getConversationHierarchy(
           const agentName = String(r.agent_name || '').trim();
           const killed = Boolean(r.killed);
           const status = String(r.status || '');
-          const isRunning = !killed && status === 'CASCADE_RUN_STATUS_RUNNING';
+          const notFullyIdle = Boolean(r.not_fully_idle);
+          const isRunning = !killed && (status === 'CASCADE_RUN_STATUS_RUNNING' || notFullyIdle);
           const entry = {
             conversationId: cid,
             agentName,
@@ -315,7 +400,7 @@ export function getConversationHierarchy(
             lastModifiedTime: String(r.last_modified_time || '')
           };
 
-          if (isSwarmWorkerName(agentName, customSet)) {
+          if (isSwarmWorkerName(agentName, currentCustomSet)) {
             allSwarmWorkers.push(entry);
           } else {
             allSubagents.push(entry);
@@ -329,13 +414,31 @@ export function getConversationHierarchy(
     const activeSubagents = allSubagents.filter((s) => s.isRunning);
     const hasActiveMultiAgent = activeSwarmWorkers.length > 0 || activeSubagents.length > 0;
 
-    // 判定当前会话所在的整棵会话树是否处于活跃 Swarm 状态
+    // 判定当前会话所在的整棵会话树是否处于活跃 Swarm 状态（支持多层后代遍历）
     let treeHasActiveSwarm = activeSwarmWorkers.length > 0 || selfKind === 'swarm_worker';
     if (!treeHasActiveSwarm && isChild && rootConversationId && rootConversationId !== conversationId) {
-      const rootChildren = byParentStmt.all(rootConversationId);
-      treeHasActiveSwarm = rootChildren.some(
-        (r) => !r.killed && isSwarmWorkerName(String(r.agent_name || '').trim(), customSet)
-      );
+      const seenTree = new Set([rootConversationId]);
+      let treeFrontier = [rootConversationId];
+      for (let d = 1; d <= 4 && treeFrontier.length > 0 && !treeHasActiveSwarm; d++) {
+        loadCustomNamesForIds(treeFrontier);
+        const currentCustomSet = getCustomSet();
+        const nextTree = [];
+        for (const pid of treeFrontier) {
+          const rows = childrenByParent.get(pid) || [];
+          for (const r of rows) {
+            const cid = String(r.conversation_id || '');
+            if (!cid || seenTree.has(cid)) continue;
+            seenTree.add(cid);
+            nextTree.push(cid);
+            if (!r.killed && isSwarmWorkerName(String(r.agent_name || '').trim(), currentCustomSet)) {
+              treeHasActiveSwarm = true;
+              break;
+            }
+          }
+          if (treeHasActiveSwarm) break;
+        }
+        treeFrontier = nextTree;
+      }
     }
 
     return {
@@ -370,8 +473,11 @@ export function getSwarmChildren(parentConversationId, { appDataDir, customSubag
   const empty = {
     allWorkers: [],
     activeWorkers: [],
+    runningNonMonitorWorkers: [],
     hasNonMonitorWorker: false,
-    hasReviewWorker: false
+    hasReviewWorker: false,
+    hasReviewForLatestBatch: false,
+    latestNonMonitorId: ''
   };
   if (!parentConversationId) return empty;
   const dbPath = join(getAntigravityRoot(appDataDir), 'conversation_summaries.db');
@@ -381,28 +487,74 @@ export function getSwarmChildren(parentConversationId, { appDataDir, customSubag
     db = openReadOnlyDb(dbPath);
     if (!db) return empty;
 
+    const cols = getSummaryColumns(db);
+    const hasNotFullyIdle = cols.has('not_fully_idle');
+    const hasLastModified = cols.has('last_modified_time');
+    const selectCols = [
+      'conversation_id',
+      'agent_name',
+      'killed',
+      'status',
+      hasNotFullyIdle ? 'not_fully_idle' : '0 AS not_fully_idle',
+      hasLastModified ? 'last_modified_time' : "'' AS last_modified_time"
+    ].join(', ');
+    const orderClause = hasLastModified ? ' ORDER BY last_modified_time DESC' : '';
+
     const rows = db.prepare(
-      'SELECT conversation_id, agent_name, killed, status, last_modified_time FROM conversation_summaries WHERE parent_conversation_id = ? ORDER BY last_modified_time DESC'
+      `SELECT ${selectCols} FROM conversation_summaries WHERE parent_conversation_id = ?${orderClause}`
     ).all(parentConversationId);
 
     const allWorkers = [];
     for (const r of rows) {
       const agentName = String(r.agent_name || '').trim();
       if (!isSwarmWorkerName(agentName, customSet)) continue;
+      const killed = Boolean(r.killed);
+      const status = String(r.status || '');
+      const notFullyIdle = Boolean(r.not_fully_idle);
+      const lastModifiedTime = String(r.last_modified_time || '');
       allWorkers.push({
         conversationId: String(r.conversation_id || ''),
         agentName,
-        killed: Boolean(r.killed),
-        status: String(r.status || ''),
-        lastModifiedTime: String(r.last_modified_time || '')
+        killed,
+        status,
+        isRunning: !killed && (status === 'CASCADE_RUN_STATUS_RUNNING' || notFullyIdle),
+        lastModifiedTime,
+        modifiedMs: parseModifiedTimeMs(lastModifiedTime)
       });
     }
 
     const activeWorkers = allWorkers.filter((w) => !w.killed);
-    const hasNonMonitorWorker = allWorkers.some((w) => !MONITOR_NAME_REGEX.test(w.agentName));
-    const hasReviewWorker = allWorkers.some((w) => /review/i.test(w.agentName));
+    const nonMonitorWorkers = allWorkers.filter((w) => !MONITOR_NAME_REGEX.test(w.agentName));
+    const runningNonMonitorWorkers = nonMonitorWorkers.filter((w) => w.isRunning);
+    const hasNonMonitorWorker = nonMonitorWorkers.length > 0;
+    const reviewWorkers = allWorkers.filter((w) => /review/i.test(w.agentName));
+    const hasReviewWorker = reviewWorkers.length > 0;
 
-    return { allWorkers, activeWorkers, hasNonMonitorWorker, hasReviewWorker };
+    // 区分非 monitor 且非 review 的实施 worker，以支持多阶段批次审查判定
+    const implWorkers = nonMonitorWorkers.filter((w) => !/review/i.test(w.agentName));
+    const latestImpl = implWorkers[0] || nonMonitorWorkers[0] || null;
+    const latestReview = reviewWorkers[0] || null;
+
+    let hasReviewForLatestBatch = false;
+    if (hasReviewWorker) {
+      if (!latestImpl) {
+        hasReviewForLatestBatch = true;
+      } else if (latestImpl.modifiedMs > 0 && latestReview.modifiedMs > 0) {
+        hasReviewForLatestBatch = latestReview.modifiedMs >= latestImpl.modifiedMs;
+      } else {
+        hasReviewForLatestBatch = true;
+      }
+    }
+
+    return {
+      allWorkers,
+      activeWorkers,
+      runningNonMonitorWorkers,
+      hasNonMonitorWorker,
+      hasReviewWorker,
+      hasReviewForLatestBatch,
+      latestNonMonitorId: latestImpl ? latestImpl.conversationId : ''
+    };
   } catch {
     return empty;
   } finally {
@@ -411,20 +563,53 @@ export function getSwarmChildren(parentConversationId, { appDataDir, customSubag
 }
 
 /**
- * 解析 `swarm(action: "model", name?)` 的目标会话 ID
- * - 未传 name 或 name === "coordinator" -> 返回当前 conversationId
- * - 否则在当前会话的活跃/历史子会话中按 agent_name 查找最新匹配项
+ * 解析 `swarm(action: "model", name?)` 的目标会话 ID 与真实 agentName
+ * - 未传 name 或 name === "coordinator" -> 返回当前调用方自身（含真实 agentName，防 monitor 省略 name 绕过）
+ * - worker 显式传入自身名字 -> 返回自身会话 ID
+ * - 否则在整棵存活 Swarm 后代树（含二级 helper）中按 agent_name 查找匹配项
+ */
+export function resolveSwarmTargetMember(
+  callerConversationId,
+  memberName,
+  { appDataDir, customSubagentNames = null, resolveCustomSubagentNames = null } = {}
+) {
+  const name = String(memberName || '').trim();
+  const lower = name.toLowerCase();
+  const hierarchy = getConversationHierarchy(callerConversationId, {
+    appDataDir,
+    customSubagentNames,
+    resolveCustomSubagentNames
+  });
+
+  if (!name || lower === 'coordinator') {
+    return {
+      conversationId: callerConversationId || null,
+      agentName: hierarchy.self.agentName || 'coordinator',
+      isSelf: true
+    };
+  }
+
+  if (hierarchy.self.agentName && hierarchy.self.agentName.toLowerCase() === lower) {
+    return {
+      conversationId: callerConversationId || null,
+      agentName: hierarchy.self.agentName,
+      isSelf: true
+    };
+  }
+
+  const aliveMatch = hierarchy.activeSwarmWorkers.find((w) => !w.killed && w.agentName.toLowerCase() === lower);
+  return {
+    conversationId: aliveMatch ? aliveMatch.conversationId : null,
+    agentName: aliveMatch ? aliveMatch.agentName : name,
+    isSelf: false
+  };
+}
+
+/**
+ * 解析 `swarm(action: "model", name?)` 的目标会话 ID（兼容旧导出签名）
  */
 export function resolveSwarmTargetConversationId(parentConversationId, memberName, { appDataDir } = {}) {
-  const name = String(memberName || '').trim();
-  if (!name || name.toLowerCase() === 'coordinator') {
-    return parentConversationId || null;
-  }
-  const { allWorkers } = getSwarmChildren(parentConversationId, { appDataDir });
-  const lower = name.toLowerCase();
-  // 仅匹配当前存活（!killed）的同名 worker，避免新 worker 未落库时误读已退役旧 worker 的上下文/模型
-  const aliveMatch = allWorkers.find((w) => !w.killed && w.agentName.toLowerCase() === lower);
-  return aliveMatch ? aliveMatch.conversationId : null;
+  return resolveSwarmTargetMember(parentConversationId, memberName, { appDataDir }).conversationId;
 }
 
 function parseQuotaBucket(entries, suffix, freshnessMinutes, now) {
@@ -468,18 +653,30 @@ function parseQuotaBucket(entries, suffix, freshnessMinutes, now) {
  * 检测本机当前是否存在仍在运行中的 Antigravity 会话（供空闲时自动热更新避让）
  * - 库文件不存在时返回 false（视为空闲）
  * - 读库异常或锁冲突时保守返回 true（暂缓本次热更新，避免打断活跃任务）
+ * - 超过 maxStaleHours（默认 24h）未更新的僵尸 RUNNING 记录自动豁免，防止崩溃残留永久阻塞热更
  */
-export function hasRunningConversations({ appDataDir } = {}) {
+export function hasRunningConversations({ appDataDir, now = Date.now(), maxStaleHours = 24 } = {}) {
   const dbPath = join(getAntigravityRoot(appDataDir), 'conversation_summaries.db');
   if (!existsSync(dbPath)) return false;
   let db = null;
   try {
     db = openReadOnlyDb(dbPath);
     if (!db) return false;
-    const row = db.prepare(
-      "SELECT count(*) AS busy FROM conversation_summaries WHERE killed = 0 AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1)"
-    ).get();
-    return Number(row?.busy || 0) > 0;
+    const cols = getSummaryColumns(db);
+    const hasLastModified = cols.has('last_modified_time');
+    const selectCols = hasLastModified ? 'conversation_id, last_modified_time' : 'conversation_id';
+    const rows = db.prepare(
+      `SELECT ${selectCols} FROM conversation_summaries WHERE killed = 0 AND (status = 'CASCADE_RUN_STATUS_RUNNING' OR not_fully_idle = 1)`
+    ).all();
+    if (!rows.length) return false;
+    if (!hasLastModified) return true;
+
+    const staleMs = Math.max(1, Number(maxStaleHours || 24)) * 3600 * 1000;
+    return rows.some((r) => {
+      const modMs = parseModifiedTimeMs(r.last_modified_time);
+      if (modMs <= 0) return true;
+      return now - modMs <= staleMs;
+    });
   } catch {
     return true;
   } finally {

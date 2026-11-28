@@ -9,7 +9,8 @@
 
 import {
   estimateColdStartCostUsd,
-  isDifferentNormalizedModel
+  isDifferentNormalizedModel,
+  isThirdPartyModel
 } from '../../core/models.mjs';
 import {
   getConversationHierarchy,
@@ -25,7 +26,8 @@ import {
   formatShortModelDisplay,
   getCustomSubagentTypes,
   hasActiveHardWindDown,
-  hasEscapeHatch
+  hasEscapeHatch,
+  shouldUseMultiAgentQuotaThresholds
 } from './helpers.mjs';
 
 export function handlePreInvocation(payload, ctx) {
@@ -36,7 +38,18 @@ export function handlePreInvocation(payload, ctx) {
   const conversationId = String(payload.conversationId || '');
   const lastUserInput = String(payload.lastUserInput || '');
 
-  // 规则 8：冷启动熔断闸（严格仅在 invocationNum === 0 触发；缺失该字段时 Fail-Open 不误拦）
+  let cachedHierarchy = null;
+  const getHierarchy = () => {
+    if (!cachedHierarchy) {
+      cachedHierarchy = getConversationHierarchy(conversationId, {
+        appDataDir,
+        resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
+      });
+    }
+    return cachedHierarchy;
+  };
+
+  // 规则 8：冷启动熔断闸（严格仅在 invocationNum === 0 且顶层主会话触发；子会话豁免防切模型/收口死锁）
   if (
     payload.invocationNum === 0 &&
     qg.cacheProtection.coldStartBreakerEnabled &&
@@ -49,49 +62,57 @@ export function handlePreInvocation(payload, ctx) {
         ? (now - latestGen.lastRequestMs) / 60000
         : 0;
       const isIdleExpired = idleMinutes > qg.cacheProtection.coldStartIdleMinutes;
-      const isModelChanged = isDifferentNormalizedModel(latestGen.modelName, payload.modelName);
+      const allow3pModelChange = isThirdPartyModel(String(payload.modelName || '')) &&
+        hasEscapeHatch(lastUserInput, '#allow-3p');
+      const isModelChanged = !allow3pModelChange &&
+        isDifferentNormalizedModel(latestGen.modelName, payload.modelName);
 
       if (isIdleExpired || isModelChanged) {
-        const cost = estimateColdStartCostUsd(
-          latestGen.ctxTokens,
-          payload.modelName || latestGen.modelName
-        );
-        const ctxK = Math.round(latestGen.ctxTokens / 1000);
-        const triggers = [];
-        if (isIdleExpired) {
-          triggers.push(`距上次请求已闲置 ${Math.round(idleMinutes)} 分钟（超过 ${qg.cacheProtection.coldStartIdleMinutes} 分钟缓存过期线）`);
+        const hierarchy = getHierarchy();
+        // 非顶层子会话（Swarm worker / 子代理 / 工作流子智能体）无法由用户输入 #force，
+        // 若在此硬 terminate 会造成主会话 #force 切 worker 模型或低配额收口唤醒时永久死锁
+        if (!hierarchy.self.isChild) {
+          const cost = estimateColdStartCostUsd(
+            latestGen.ctxTokens,
+            payload.modelName || latestGen.modelName
+          );
+          const ctxK = Math.round(latestGen.ctxTokens / 1000);
+          const triggers = [];
+          if (isIdleExpired) {
+            triggers.push(`距上次请求已闲置 ${Math.round(idleMinutes)} 分钟（超过 ${qg.cacheProtection.coldStartIdleMinutes} 分钟缓存过期线）`);
+          }
+          if (isModelChanged) {
+            triggers.push(`模型变更（上次 ${formatShortModelDisplay(latestGen.modelName)} → 本次 ${formatShortModelDisplay(payload.modelName)}）`);
+          }
+
+          const userMessage = [
+            '【天工冷启动熔断】已拦截本次模型 API 调用，防止大上下文缓存失效触发 20 倍未命中输入计费：',
+            `- 当前上下文体积：约 ${ctxK}K tokens`,
+            `- 触发原因：${triggers.join('；')}`,
+            `- 预计本次冷启动输入费用：约 $${cost.uncachedUsd.toFixed(2)}（较热缓存单次多花约 $${cost.extraWasteUsd.toFixed(2)}）`,
+            '建议：开新会话并读取 .claude/execution-board.md 续做；如确认必须在当前会话强行继续，请在消息中添加 #force 重发。'
+          ].join('\n');
+
+          appendEvent({
+            ts: now,
+            event: 'PreInvocation',
+            rule: 'cold_start_breaker',
+            action: 'terminate',
+            conversationId,
+            target: `${ctxK}K ctx (${isModelChanged ? '模型变更' : `闲置 ${Math.round(idleMinutes)}m`})`,
+            reason: triggers.join('；'),
+            estimatedSavedUsd: cost.extraWasteUsd
+          }, { dataDir });
+
+          return {
+            terminationBehavior: 'terminate',
+            injectSteps: [
+              {
+                errorMessage: { userMessage }
+              }
+            ]
+          };
         }
-        if (isModelChanged) {
-          triggers.push(`模型变更（上次 ${formatShortModelDisplay(latestGen.modelName)} → 本次 ${formatShortModelDisplay(payload.modelName)}）`);
-        }
-
-        const userMessage = [
-          '【天工冷启动熔断】已拦截本次模型 API 调用，防止大上下文缓存失效触发 20 倍未命中输入计费：',
-          `- 当前上下文体积：约 ${ctxK}K tokens`,
-          `- 触发原因：${triggers.join('；')}`,
-          `- 预计本次冷启动输入费用：约 $${cost.uncachedUsd.toFixed(2)}（较热缓存单次多花约 $${cost.extraWasteUsd.toFixed(2)}）`,
-          '建议：开新会话并读取 .claude/execution-board.md 续做；如确认必须在当前会话强行继续，请在消息中添加 #force 重发。'
-        ].join('\n');
-
-        appendEvent({
-          ts: now,
-          event: 'PreInvocation',
-          rule: 'cold_start_breaker',
-          action: 'terminate',
-          conversationId,
-          target: `${ctxK}K ctx (${isModelChanged ? '模型变更' : `闲置 ${Math.round(idleMinutes)}m`})`,
-          reason: triggers.join('；'),
-          estimatedSavedUsd: cost.extraWasteUsd
-        }, { dataDir });
-
-        return {
-          terminationBehavior: 'terminate',
-          injectSteps: [
-            {
-              errorMessage: { userMessage }
-            }
-          ]
-        };
       }
     }
   }
@@ -113,16 +134,11 @@ export function handlePreInvocation(payload, ctx) {
     const hasFreshWeekly = Boolean(quota.weekly?.fresh);
     if (!hasFresh5h && !hasFreshWeekly) return {};
 
-    const hierarchy = getConversationHierarchy(conversationId, {
-      appDataDir,
-      resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
-    });
+    const hierarchy = getHierarchy();
     const isChild = hierarchy.self.isChild;
     const isSwarm = hierarchy.activeSwarmWorkers.length > 0;
     const hasActiveSubagents = hierarchy.activeSubagents.length > 0;
-    const useMultiAgentThresholds = isChild
-      ? (hierarchy.self.kind === 'swarm_worker' || hierarchy.treeHasActiveSwarm || hierarchy.hasActiveMultiAgent)
-      : (isSwarm || hasActiveSubagents);
+    const useMultiAgentThresholds = shouldUseMultiAgentQuotaThresholds(hierarchy);
 
     const hard5hThreshold = useMultiAgentThresholds
       ? qg.quota.swarm5hHardWindDownPct
@@ -147,7 +163,12 @@ export function handlePreInvocation(payload, ctx) {
         if (hitWeeklyHard) reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（≤ ${qg.quota.weeklyWindDownPct}%）`);
 
         markStateKey(dedupeKey, { mode: 'hard', isSwarm, isChild, resetTimeMs }, { dataDir, now });
-        markStateKey(`${conversationId}::windDownHard`, { mode: 'hard', resetTimeMs }, { dataDir, now });
+        markStateKey(`${conversationId}::windDownHard`, {
+          mode: 'hard',
+          trigger5h: hit5hHard,
+          triggerWeekly: hitWeeklyHard,
+          resetTimeMs
+        }, { dataDir, now });
 
         const text = isChild
           ? buildChildBrakeMessage({

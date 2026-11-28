@@ -5,9 +5,11 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 
+import { spawn } from 'node:child_process';
 import {
   composeModelId,
   estimateColdStartCostUsd,
+  getModelPricing,
   isDifferentNormalizedModel,
   isSameNormalizedModel,
   isThirdPartyModel,
@@ -53,10 +55,19 @@ test('models: 归一化、-tiered- 处理、3P 判定与思考强度校验', () 
   assert.equal(isDifferentNormalizedModel('Gemini 4 Neon (XHigh)', 'gemini-4-hydrogen-tiered-high'), true);
   assert.equal(isDifferentNormalizedModel('Gemini 4 Neon (XHigh)', 'auto'), false);
 
+  assert.equal(normalizeModelId('Orchestrator (Argon)'), 'orchestrator-argon');
+  assert.equal(getModelPricing('Orchestrator (Argon)').input, 4.0);
+  assert.equal(isDifferentNormalizedModel('Orchestrator (Argon)', 'Orchestrator (Carbon)'), true);
+
   assert.equal(isThirdPartyModel('claude-opus-5-5-high'), true);
   assert.equal(isThirdPartyModel('GPT-5.2 (High)'), true);
   assert.equal(isThirdPartyModel('3p-fallback'), true);
+  assert.equal(isThirdPartyModel('Opus 5.5 (High)'), true);
+  assert.equal(isThirdPartyModel('o3-high'), true);
+  assert.equal(isThirdPartyModel('o4-mini'), true);
   assert.equal(isThirdPartyModel('gemini-4-neon-xhigh'), false);
+  assert.equal(isThirdPartyModel('gemini-4-argon-high'), false);
+  assert.equal(isThirdPartyModel('Orchestrator (Argon)'), false);
 
   assert.equal(isValidCatalogModelId('gemini-4-neon-xhigh'), true);
   assert.equal(isValidCatalogModelId('gemini-3.8-flash-high'), true);
@@ -333,7 +344,89 @@ test('antigravity-db: SQLite + Protobuf 读取、排除内置子代理与配额�
 
     writeFileSync(quotaPath, '{broken-json', 'utf8');
     assert.equal(readQuotaSamples({ appDataDir: appRoot, now }).available, false);
+
+    // 验证 C4（run_workflow 子智能体无父 ID 但 agent_name 非空 -> 判为 subagent）与 M6（嵌套自定义子代理识别）
+    const sumDb2 = new DatabaseSync(join(appRoot, 'conversation_summaries.db'));
+    sumDb2.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)').run(
+      'wf-agent-1', 'self', '', 0, 'CASCADE_RUN_STATUS_RUNNING', '2026-11-27 10:10:00'
+    );
+    sumDb2.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)').run(
+      'real-root-1', '', '', 0, 'CASCADE_RUN_STATUS_RUNNING', '2026-11-27 10:10:00'
+    );
+    sumDb2.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)').run(
+      'nested-custom-1', 'nested-analyzer', 'child-self-run', 0, 'CASCADE_RUN_STATUS_IDLE', '2026-11-27 10:11:00'
+    );
+    sumDb2.close();
+
+    const wfTree = getConversationHierarchy('wf-agent-1', { appDataDir: appRoot });
+    assert.equal(wfTree.self.isChild, true, 'run_workflow 子智能体应识别为非顶层子会话');
+    assert.equal(wfTree.self.kind, 'subagent');
+
+    const realRootTree = getConversationHierarchy('real-root-1', { appDataDir: appRoot });
+    assert.equal(realRootTree.self.isChild, false);
+    assert.equal(realRootTree.self.kind, 'root');
+
+    const nestedResolved = getConversationHierarchy('parent-1', {
+      appDataDir: appRoot,
+      resolveCustomSubagentNames: (ids) => {
+        const s = new Set();
+        if (ids.includes('parent-1')) s.add('db-migrator');
+        if (ids.includes('child-self-run')) s.add('nested-analyzer');
+        return s;
+      }
+    });
+    assert.equal(
+      nestedResolved.activeSwarmWorkers.some((w) => w.agentName === 'nested-analyzer'),
+      false,
+      '由子代理登记的嵌套自定义子代理绝不应被主会话误判为活跃 Swarm worker'
+    );
+
+    // 验证 M9：末条 gen_metadata 无 stepIndices（中止/报错）时，向前取上一条有效 gen 的时间戳，不被最新 USER_INPUT 覆盖
+    const convDb2 = new DatabaseSync(join(appRoot, 'conversations', 'parent-no-step.db'));
+    convDb2.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);');
+    convDb2.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      1,
+      buildGenMetadataBlob({ modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 10000, cacheReadTokens: 160000, stepIndex: 5 })
+    );
+    // 末条 gen 无 stepIndices（使用裸 chat 编码不含 field 2）
+    const noStepChat = buildGenMetadataBlob({ modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 10000, cacheReadTokens: 160000, stepIndex: 0 });
+    // 删掉末尾两个字节（field 2 varint: 0x10 0x00）模拟真实空 stepIndices
+    convDb2.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(2, noStepChat.subarray(0, noStepChat.length - 2));
+    convDb2.prepare('INSERT INTO steps VALUES (?, ?)').run(5, buildStepMetadataBlob(now - 90 * 60000));
+    convDb2.prepare('INSERT INTO steps VALUES (?, ?)').run(6, buildStepMetadataBlob(now - 1000)); // 刚入库的 USER_INPUT
+    convDb2.close();
+
+    const genNoStep = readLatestGeneration('parent-no-step', { appDataDir: appRoot });
+    assert.equal(Math.round((now - genNoStep.lastRequestMs) / 60000), 90, '应向前追溯到上次有效模型调用时间，而非最新 USER_INPUT');
   } finally {
     rmSync(appRoot, { recursive: true, force: true });
+  }
+});
+
+test('并发持久化压测：6 路子进程并发写 events.jsonl 与同会话 customSubagents 零丢失', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-race-'));
+  try {
+    const startAt = Date.now() + 250;
+    const workers = Array.from({ length: 6 }, (_, w) => new Promise((resolveDone, rejectDone) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', `
+        import { appendEvent } from './src/core/events.mjs';
+        import { recordCustomSubagentType } from './src/modules/quota-guard/helpers.mjs';
+        while (Date.now() < ${startAt}) {}
+        for (let i = 0; i < 15; i++) {
+          appendEvent({ event: 'PreToolUse', rule: 'race', action: 'deny', target: 'w${w}-' + i }, { dataDir: ${JSON.stringify(dir)} });
+          recordCustomSubagentType('same-conv', 'ct-${w}-' + i, { dataDir: ${JSON.stringify(dir)} });
+        }
+      `], { stdio: 'ignore' });
+      child.on('error', rejectDone);
+      child.on('close', (code) => (code === 0 ? resolveDone() : rejectDone(new Error(`worker exit ${code}`))));
+    }));
+    await Promise.all(workers);
+
+    const events = readEvents({ dataDir: dir });
+    assert.equal(events.length, 90, '6 路并发 90 条事件必须零丢失');
+    const rec = getStateKey('same-conv::customSubagents', { dataDir: dir });
+    assert.equal(rec?.types?.length, 50, '同会话并发登记自定义子代理应精确保留上限 50 条不丢写');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

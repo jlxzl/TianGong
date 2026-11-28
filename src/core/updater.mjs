@@ -9,7 +9,12 @@
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { atomicWriteFileSync } from './atomic-fs.mjs';
+import {
+  atomicWriteFileSync,
+  isPidAlive,
+  readFileSyncWithRetry,
+  withFileLockSync
+} from './atomic-fs.mjs';
 import { getPluginDataDir, loadSettings } from './settings.mjs';
 import { appendEvent } from './events.mjs';
 import { hasRunningConversations } from './antigravity-db.mjs';
@@ -22,6 +27,7 @@ import {
 } from './release-package.mjs';
 
 const DEFAULT_REPO = 'jlxzl/TianGong';
+const DEFAULT_FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.0';
 const REPO_SLUG_REGEX = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
 const SEMVER_PARSE_REGEX = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
@@ -114,12 +120,19 @@ export function readUpdateState({ dataDir, currentVersion = '', now = Date.now()
     lastCheckedAt: 0,
     lastUpdatedAt: 0,
     restarted: false,
+    needsManualRefresh: false,
     error: ''
   };
-  if (!existsSync(filePath)) return empty;
+  let raw;
+  try {
+    raw = readFileSyncWithRetry(filePath);
+  } catch {
+    return empty;
+  }
+  if (raw === null) return empty;
 
   try {
-    const parsed = JSON.parse(readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
     const state = {
       ...empty,
       ...(parsed && typeof parsed === 'object' ? parsed : {}),
@@ -130,12 +143,10 @@ export function readUpdateState({ dataDir, currentVersion = '', now = Date.now()
       state.status = 'failed';
       state.error = '上次更新超时，已自动释放状态';
     }
-    if (
-      state.latestVersion &&
-      state.currentVersion &&
-      compareVersions(state.currentVersion, state.latestVersion) >= 0 &&
-      state.status === 'available'
-    ) {
+    const verCmp = (state.latestVersion && state.currentVersion)
+      ? compareVersions(state.currentVersion, state.latestVersion)
+      : null;
+    if (verCmp !== null && verCmp >= 0 && state.status === 'available') {
       state.status = 'current';
       state.canInstall = false;
     }
@@ -148,22 +159,14 @@ export function readUpdateState({ dataDir, currentVersion = '', now = Date.now()
 function writeUpdateState(dataDir, patch, now = Date.now()) {
   try {
     const filePath = getUpdateStatePath(dataDir);
-    const prev = readUpdateState({ dataDir, now });
-    const next = { ...prev, ...patch, at: now };
-    atomicWriteFileSync(filePath, JSON.stringify(next, null, 2) + '\n');
-    return next;
+    return withFileLockSync(`${filePath}.lock`, () => {
+      const prev = readUpdateState({ dataDir, now });
+      const next = { ...prev, ...patch, at: now };
+      atomicWriteFileSync(filePath, JSON.stringify(next, null, 2) + '\n');
+      return next;
+    });
   } catch {
     return patch;
-  }
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code !== 'ESRCH';
   }
 }
 
@@ -250,7 +253,7 @@ async function readResponseBufferWithLimit(response, maxBytes) {
   return Buffer.concat(chunks);
 }
 
-async function fetchGitHubAssetBytes(url, { fetcher = globalThis.fetch, maxBytes, currentVersion = '0.1.0' }) {
+async function fetchGitHubAssetBytes(url, { fetcher = globalThis.fetch, maxBytes, currentVersion = DEFAULT_FALLBACK_VERSION }) {
   assertAllowedDownloadUrl(url, false);
   let lastErr;
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -282,7 +285,7 @@ async function fetchGitHubAssetBytes(url, { fetcher = globalThis.fetch, maxBytes
 async function checkReleaseViaWebRedirect({ currentVersion, owner, repo, fetcher }) {
   const latestUrl = `https://github.com/${owner}/${repo}/releases/latest`;
   const res = await fetcher(latestUrl, {
-    headers: { 'User-Agent': `tiangong/${currentVersion || '0.2.0'}` },
+    headers: { 'User-Agent': `tiangong/${currentVersion || DEFAULT_FALLBACK_VERSION}` },
     redirect: 'manual',
     signal: AbortSignal.timeout(15000)
   });
@@ -318,7 +321,7 @@ async function checkReleaseViaWebRedirect({ currentVersion, owner, repo, fetcher
     try {
       const probe = await fetcher(checksumUrl, {
         method: 'HEAD',
-        headers: { 'User-Agent': `tiangong/${currentVersion || '0.2.0'}` },
+        headers: { 'User-Agent': `tiangong/${currentVersion || DEFAULT_FALLBACK_VERSION}` },
         redirect: 'follow',
         signal: AbortSignal.timeout(10000)
       });
@@ -357,7 +360,7 @@ export async function checkForRelease({
   const response = await fetcher(apiUrl, {
     headers: {
       Accept: 'application/vnd.github+json',
-      'User-Agent': `tiangong/${currentVersion || '0.2.0'}`
+      'User-Agent': `tiangong/${currentVersion || DEFAULT_FALLBACK_VERSION}`
     },
     redirect: 'error',
     signal: AbortSignal.timeout(15000)
@@ -470,7 +473,7 @@ export async function runUpdateCheck({
   now = Date.now()
 } = {}) {
   const settings = loadSettings({ dataDir });
-  const version = currentVersion || readInstalledVersion(pluginRoot, '0.1.0');
+  const version = currentVersion || readInstalledVersion(pluginRoot, DEFAULT_FALLBACK_VERSION);
   const repo = repository || settings.autoUpdate?.repository || DEFAULT_REPO;
 
   try {
@@ -500,7 +503,7 @@ export async function runUpdateCheck({
 }
 
 /**
- * 下载、SHA256 校验、原子覆盖插件目录并触发 MCP 重启
+ * 下载、SHA256 校验、原子覆盖插件目录并在具备凭据时触发 MCP 重启
  */
 export async function runUpdateInstall({
   dataDir,
@@ -517,10 +520,10 @@ export async function runUpdateInstall({
     throw new Error('缺少插件安装目录（PLUGIN_ROOT），无法执行覆盖更新');
   }
   const settings = loadSettings({ dataDir });
-  const version = currentVersion || readInstalledVersion(pluginRoot, '0.1.0');
+  const version = currentVersion || readInstalledVersion(pluginRoot, DEFAULT_FALLBACK_VERSION);
   const repo = repository || settings.autoUpdate?.repository || DEFAULT_REPO;
 
-  const lockNonce = acquireUpdateLock(dataDir, now);
+  let lockNonce = acquireUpdateLock(dataDir, now);
   let targetVersion = '';
   try {
     writeUpdateState(dataDir, { status: 'checking', currentVersion: version, error: '' }, now);
@@ -590,8 +593,15 @@ export async function runUpdateInstall({
     writeUpdateState(dataDir, { status: 'installing', latestVersion: targetVersion }, now);
     const applied = applyBundleToPluginDir(bundle, pluginRoot, writeFileFn ? { writeFileFn } : undefined);
 
-    // 4. 先落盘完成状态与审计日志，再触发 MCP 热重启
-    let restartResult = { restarted: false, scheduled: false };
+    // 4. 先落盘完成状态、审计日志并释放更新锁，再决定是否触发 MCP 热重启（避免重启杀进程残留 update.lock）
+    const isDefaultRestart = restartFn === triggerMcpRestart;
+    const canAutoRestart = typeof restartFn === 'function' &&
+      (!isDefaultRestart || Boolean(process.env.ANTIGRAVITY_CSRF_TOKEN));
+
+    let restartResult = canAutoRestart
+      ? { restarted: false, scheduled: false, needsManualRefresh: false }
+      : { restarted: false, scheduled: false, reason: 'missing_csrf_token', needsManualRefresh: true };
+
     const finishState = writeUpdateState(dataDir, {
       status: 'completed',
       currentVersion: targetVersion,
@@ -601,7 +611,8 @@ export async function runUpdateInstall({
       canInstall: false,
       lastCheckedAt: now,
       lastUpdatedAt: now,
-      restarted: deferRestartMs > 0,
+      restarted: false,
+      needsManualRefresh: !canAutoRestart,
       error: ''
     }, now);
 
@@ -612,20 +623,35 @@ export async function runUpdateInstall({
       action: 'updated',
       conversationId: '',
       target: `v${version} -> v${targetVersion}`,
-      reason: `已通过 SHA256 校验并更新 ${applied.filesUpdated} 个插件文件`,
+      reason: canAutoRestart
+        ? `已通过 SHA256 校验并更新 ${applied.filesUpdated} 个插件文件`
+        : `已通过 SHA256 校验并更新 ${applied.filesUpdated} 个插件文件（Hook 与面板已生效，MCP 后端请刷新或重启客户端重载）`,
       estimatedSavedUsd: 0
     }, { dataDir });
 
-    if (typeof restartFn === 'function') {
+    // 磁盘覆盖已全部闭环，先释放更新锁再执行可能的自重启 RPC
+    releaseUpdateLock(dataDir, lockNonce);
+    lockNonce = '';
+
+    if (canAutoRestart) {
       if (deferRestartMs > 0) {
         const timer = setTimeout(() => {
-          void Promise.resolve(restartFn()).catch(() => {});
+          void Promise.resolve(restartFn())
+            .then((res) => {
+              const ok = Boolean(res?.restarted);
+              writeUpdateState(dataDir, { restarted: ok, needsManualRefresh: !ok }, Date.now());
+            })
+            .catch(() => {
+              writeUpdateState(dataDir, { restarted: false, needsManualRefresh: true }, Date.now());
+            });
         }, deferRestartMs);
         timer.unref?.();
-        restartResult = { restarted: false, scheduled: true };
+        restartResult = { restarted: false, scheduled: true, needsManualRefresh: false };
       } else {
-        restartResult = await restartFn();
-        writeUpdateState(dataDir, { restarted: Boolean(restartResult?.restarted) }, now);
+        const res = await restartFn();
+        const ok = Boolean(res?.restarted);
+        restartResult = { ...res, restarted: ok, scheduled: false, needsManualRefresh: !ok };
+        writeUpdateState(dataDir, { restarted: ok, needsManualRefresh: !ok }, now);
       }
     }
 
@@ -635,7 +661,11 @@ export async function runUpdateInstall({
       toVersion: targetVersion,
       filesUpdated: applied.filesUpdated,
       restart: restartResult,
-      state: { ...finishState, restarted: Boolean(restartResult?.restarted || restartResult?.scheduled) }
+      state: {
+        ...finishState,
+        restarted: Boolean(restartResult?.restarted),
+        needsManualRefresh: Boolean(restartResult?.needsManualRefresh)
+      }
     };
   } catch (err) {
     const errorMsg = String(err?.message || '自动更新失败').slice(0, 240);
@@ -658,14 +688,14 @@ export async function runUpdateInstall({
     }, { dataDir });
     throw err;
   } finally {
-    releaseUpdateLock(dataDir, lockNonce);
+    if (lockNonce) releaseUpdateLock(dataDir, lockNonce);
   }
 }
 
 /**
  * 单次后台静默轮询判定：
  * 1. autoCheckOnStart 开启且距上次检查达到间隔 -> 静默查询 GitHub Releases
- * 2. autoInstallOnIdle 开启且存在同大版本可安装更新且全部会话空闲 -> 自动 SHA256 校验覆盖并热刷新 MCP
+ * 2. autoInstallOnIdle 开启且存在同大版本可安装更新且全部会话空闲 -> 自动 SHA256 校验覆盖并在具备凭据时热刷新 MCP
  */
 export async function runBackgroundPollOnce({
   dataDir,
@@ -687,7 +717,7 @@ export async function runBackgroundPollOnce({
     return { skipped: true, reason: 'disabled' };
   }
 
-  const version = currentVersion || readInstalledVersion(pluginRoot, '0.2.0');
+  const version = currentVersion || readInstalledVersion(pluginRoot, DEFAULT_FALLBACK_VERSION);
   const intervalMs = Math.max(1, Number(au.checkIntervalHours || 6)) * 3600 * 1000;
   let state = readUpdateState({ dataDir, currentVersion: version, now });
   let checkedNow = false;

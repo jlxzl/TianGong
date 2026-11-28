@@ -10,7 +10,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "swarm|invoke_subagent|run_workflow",
+        "matcher": "^(swarm|invoke_subagent|run_workflow)$",
         "hooks": [
           {
             "type": "command",

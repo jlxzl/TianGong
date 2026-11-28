@@ -10,7 +10,7 @@
 - **角色模型可配化与硬锁定**：`SessionStart` 动态同步 UI 最新模型配置表；`PreToolUse` 强制锁定 `monitor` 看门狗模型（默认 `gemini-4-hydrogen-low`）与 `research` 只读子代理降档（默认 `flash`）。
 - **Swarm 默认审改闭环与 `/handoff`**：内置常驻编排协议（含「审查出方案、修复只落地」决策完备规格与 Fixer 退回规则）、未审查 `Stop` 防偷懒门禁（逃生口 `#skip-review`）及 `/handoff` 一键安全收工技能。
 - **中文 MCP App 面板**：在左侧主栏（`global`）与右侧辅助栏（`aux_pane`）挂载「天工」设置与拦截日志面板，编辑即持久化至 `${PLUGIN_DATA}/settings.json`。
-- **后台静默自动更新**：默认开启「启动时自动检查更新」与「空闲时自动热更新」；配合 GitHub Releases 校验 `SHA256` 签名包，在全部会话空闲时自动原子覆盖同大版本并热刷新 MCP 服务（失败自动回滚，绝不触碰用户配置与日志）。
+- **后台静默自动更新**：默认开启「启动时自动检查更新」与「空闲时自动热更新」；配合 GitHub Releases 校验 `SHA256` 签名包，在全部会话空闲时自动原子覆盖同大版本（失败自动回滚，绝不触碰用户配置与日志；Hook 与设置面板即时生效，MCP 后端刷新或重启客户端生效）。
 
 ## 安装与使用
 
@@ -22,13 +22,13 @@
 
 ```text
 请帮我安装 Antigravity 插件「天工（TianGong）」：https://github.com/jlxzl/TianGong/releases/latest
-从最新 Release 下载 tiangong-v*.zip，解压覆盖到 ~/.gemini/config/plugins/tiangong/ 目录（保留其他插件和已有配置），完成后刷新插件列表并告知安装结果。
+从最新 Release 下载 tiangong-v*.zip，将压缩包内 tiangong-v*/ 子目录中的全部文件（确保 plugin.json、hooks.json、dist/ 等直接位于目标根目录，不要多套一层版本号文件夹）覆盖到 ~/.gemini/config/plugins/tiangong/ 目录（保留其他插件和已有配置），完成后刷新插件列表并告知安装结果。
 ```
 
 ### 方式二：下载 Release ZIP 免编译安装
 
 1. 前往 [Releases 最新版本](https://github.com/jlxzl/TianGong/releases/latest) 下载 `tiangong-v*.zip`（已内置预构建产物，无需 `npm install` 或编译）；
-2. 解压至 Antigravity 插件目录：
+2. 解压压缩包后，将包内 `tiangong-v*/` 子目录中的全部文件覆盖至 Antigravity 插件目录（确保 `plugin.json` 直接位于 `tiangong/` 根目录，不要保留多余的版本号嵌套目录）：
    - Windows：`%USERPROFILE%\.gemini\config\plugins\tiangong\`
    - macOS / Linux：`~/.gemini/config/plugins/tiangong/`
 3. 刷新或重启 Antigravity，侧栏出现「天工」图标即可使用（后续同大版本支持空闲静默自动热更新）。

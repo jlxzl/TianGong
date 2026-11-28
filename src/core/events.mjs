@@ -1,37 +1,54 @@
 /**
  * 天工（TianGong）拦截与守护事件滚动日志
  * 存储位置：${PLUGIN_DATA}/events.jsonl（最多保留最近 200 条，全路径 Fail-Open）
+ * - 采用短文件锁 + 单行追加写 + 超阈值滚动裁剪，杜绝多路 Swarm 并发覆写丢日志
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { atomicWriteFileSync } from './atomic-fs.mjs';
+import {
+  appendFileSyncWithRetry,
+  atomicWriteFileSync,
+  readFileSyncWithRetry,
+  withFileLockSync
+} from './atomic-fs.mjs';
 import { getPluginDataDir } from './settings.mjs';
 
 export const MAX_EVENTS = 200;
+const COMPACT_TRIGGER_BYTES = 48 * 1024;
 
 export function getEventsPath(dataDir) {
   return join(getPluginDataDir(dataDir), 'events.jsonl');
 }
 
-function readRawEvents(filePath) {
-  if (!existsSync(filePath)) return [];
-  try {
-    const raw = readFileSync(filePath, 'utf8');
-    const items = [];
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (parsed && typeof parsed === 'object') items.push(parsed);
-      } catch {
-        // 跳过损坏行
-      }
+function getEventsLockPath(filePath) {
+  return `${filePath}.lock`;
+}
+
+function parseJsonlLines(raw) {
+  if (!raw) return [];
+  const items = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object') items.push(parsed);
+    } catch {
+      // 跳过损坏行
     }
-    return items;
-  } catch {
+  }
+  return items;
+}
+
+function readRawEvents(filePath, { throwOnIoError = false } = {}) {
+  try {
+    const raw = readFileSyncWithRetry(filePath);
+    if (raw === null) return [];
+    return parseJsonlLines(raw);
+  } catch (err) {
+    if (throwOnIoError) throw err;
     return [];
   }
 }
@@ -42,7 +59,7 @@ function atomicWriteLines(filePath, items) {
 }
 
 /**
- * 追加一条事件并滚动裁剪至最近 MAX_EVENTS 条
+ * 追加一条事件并在超阈值时滚动裁剪至最近 MAX_EVENTS 条
  */
 export function appendEvent(entry, { dataDir } = {}) {
   try {
@@ -64,10 +81,21 @@ export function appendEvent(entry, { dataDir } = {}) {
         : 0
     };
 
-    const existing = readRawEvents(filePath);
-    existing.push(record);
-    const trimmed = existing.length > MAX_EVENTS ? existing.slice(-MAX_EVENTS) : existing;
-    atomicWriteLines(filePath, trimmed);
+    withFileLockSync(getEventsLockPath(filePath), () => {
+      appendFileSyncWithRetry(filePath, JSON.stringify(record) + '\n');
+      let size = 0;
+      try {
+        size = statSync(filePath).size;
+      } catch {
+        size = 0;
+      }
+      if (size > COMPACT_TRIGGER_BYTES) {
+        const existing = readRawEvents(filePath, { throwOnIoError: true });
+        if (existing.length > MAX_EVENTS) {
+          atomicWriteLines(filePath, existing.slice(-MAX_EVENTS));
+        }
+      }
+    });
     return record;
   } catch {
     return null;
@@ -95,7 +123,9 @@ export function clearEvents({ dataDir } = {}) {
   try {
     const dir = getPluginDataDir(dataDir);
     const filePath = join(dir, 'events.jsonl');
-    atomicWriteLines(filePath, []);
+    withFileLockSync(getEventsLockPath(filePath), () => {
+      atomicWriteLines(filePath, []);
+    });
     return true;
   } catch {
     return false;

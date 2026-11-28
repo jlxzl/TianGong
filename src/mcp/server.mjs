@@ -39,7 +39,7 @@ import {
 } from '../core/updater.mjs';
 
 export const APP_URI = 'ui://tiangong/app.html';
-export const FALLBACK_VERSION = '0.2.0';
+export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.0';
 
 function parseCliArg(flag, argv = process.argv) {
   const idx = argv.indexOf(flag);
@@ -350,6 +350,9 @@ export function createTianGongMcpServer(options = {}) {
             fromVersion: outcome.fromVersion || currentVersion,
             toVersion: outcome.toVersion || currentVersion,
             filesUpdated: outcome.filesUpdated || 0,
+            restarted: Boolean(outcome.restart?.restarted),
+            restartScheduled: Boolean(outcome.restart?.scheduled),
+            needsManualRefresh: Boolean(outcome.restart?.needsManualRefresh),
             updateState: outcome.state
           }
         };

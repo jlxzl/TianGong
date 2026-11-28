@@ -74,11 +74,15 @@ test('updater semver: 版本比较与同大版本判定', () => {
   assert.equal(isSameMajorVersion('1.9.0', '2.0.0'), false);
 });
 
-test('release-package: 打包/解包校验、路径安全拦截、ZIP 生成与写入失败自动回滚', () => {
+test('release-package: 打包/解包校验、安全路径演进白名单、末写 plugin.json 与失败自动回滚', () => {
   assert.equal(isSafePackagePath('dist/mcp-server.mjs'), true);
+  assert.equal(isSafePackagePath('skills/new-skill/SKILL.md'), true, '同大版本未来新增安全 skill 路径应允许热更');
+  assert.equal(isSafePackagePath('LICENSE'), true);
+  assert.equal(isSafePackagePath('assets/badge.png'), true);
   assert.equal(isSafePackagePath('../evil.mjs'), false);
   assert.equal(isSafePackagePath('C:/Windows/win.ini'), false);
   assert.equal(isSafePackagePath('dist/CON.txt'), false);
+  assert.equal(isSafePackagePath('dist/evil.exe'), false);
   assert.equal(isSafePackagePath('unknown/file.txt'), false);
 
   const bundle = makeSyntheticBundle('0.2.1');
@@ -86,6 +90,17 @@ test('release-package: 打包/解包校验、路径安全拦截、ZIP 生成与�
   const decoded = decodeReleaseBundle(gz, '0.2.1');
   assert.equal(decoded.version, '0.2.1');
   assert.equal(decoded.files.length, 10);
+
+  // 验证含未来新增 skill 文件的合成包能够通过校验并完整安装
+  const extraBuf = Buffer.from('# New Skill\n', 'utf8');
+  const evolvedBundle = validateReleaseBundle({
+    ...bundle,
+    files: [
+      ...bundle.files,
+      { path: 'skills/extra-skill/SKILL.md', sha256: sha256Hex(extraBuf), data: extraBuf.toString('base64') }
+    ]
+  });
+  assert.equal(evolvedBundle.files.length, 11);
 
   const zip = buildZipFromBundle(bundle);
   assert.equal(zip.subarray(0, 4).toString('hex'), '504b0304');
@@ -99,9 +114,19 @@ test('release-package: 打包/解包校验、路径安全拦截、ZIP 生成与�
   tampered.files[0].sha256 = '0'.repeat(64);
   assert.throws(() => validateReleaseBundle(tampered), /校验失败/);
 
-  // 原子覆盖 + 中途写入失败自动回滚验证
+  // 原子覆盖 + 写入顺序校验（plugin.json 必须最后落盘）+ 中途写入失败自动回滚验证
   const tempPluginDir = mkdtempSync(join(tmpdir(), 'tg-apply-'));
   try {
+    const writtenOrder = [];
+    applyBundleToPluginDir(evolvedBundle, tempPluginDir, {
+      writeFileFn(dest, content) {
+        writtenOrder.push(dest.replace(/\\/g, '/'));
+        writeFileSync(dest, content);
+      }
+    });
+    assert.ok(writtenOrder[writtenOrder.length - 1].endsWith('/plugin.json'), 'plugin.json 必须作为最后一个文件落盘');
+    assert.equal(existsSync(join(tempPluginDir, 'skills', 'extra-skill', 'SKILL.md')), true);
+
     const v1 = makeSyntheticBundle('0.1.0');
     applyBundleToPluginDir(v1, tempPluginDir);
     assert.equal(JSON.parse(readFileSync(join(tempPluginDir, 'plugin.json'), 'utf8')).version, '0.1.0');
@@ -154,6 +179,32 @@ test('hasRunningConversations: 空闲/忙碌/已退役/损坏库判定', () => {
     // 损坏数据库保守返回 true 暂缓热更
     writeFileSync(dbPath, 'corrupt-db-bytes');
     assert.equal(hasRunningConversations({ appDataDir: appRoot }), true);
+
+    // 超过 24 小时未更新的陈旧僵尸 RUNNING 行应视为空闲（防崩溃残留永久卡死热更）
+    rmSync(dbPath, { force: true });
+    const db3 = new DatabaseSync(dbPath);
+    db3.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id text PRIMARY KEY,
+        killed numeric NOT NULL DEFAULT 0,
+        status text NOT NULL DEFAULT '',
+        not_fully_idle numeric NOT NULL DEFAULT 0,
+        last_modified_time datetime NOT NULL DEFAULT ''
+      );
+    `);
+    db3.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)').run(
+      'zombie-1', 0, 'CASCADE_RUN_STATUS_RUNNING', 1, '2026-11-20 00:00:00+00:00'
+    );
+    db3.close();
+    const nowMs = Date.parse('2026-11-28T12:00:00Z');
+    assert.equal(hasRunningConversations({ appDataDir: appRoot, now: nowMs }), false);
+
+    const db4 = new DatabaseSync(dbPath);
+    db4.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)').run(
+      'fresh-1', 0, 'CASCADE_RUN_STATUS_RUNNING', 1, '2026-11-28 11:30:00+00:00'
+    );
+    db4.close();
+    assert.equal(hasRunningConversations({ appDataDir: appRoot, now: nowMs }), true);
   } finally {
     rmSync(appRoot, { recursive: true, force: true });
   }
@@ -388,12 +439,50 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重�
     assert.equal(rateFallback.latestVersion, '0.2.0');
     assert.equal(rateFallback.canInstall, true);
     assert.equal(existsSync(join(dataDir, 'update.lock')), false, '更新锁结束后必须释放');
+
+    // 10. M5 + T1：默认 triggerMcpRestart 在无 ANTIGRAVITY_CSRF_TOKEN 时绝不假报 restarted: true，且锁已释放
+    const prevCsrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+    delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    try {
+      applyBundleToPluginDir(makeSyntheticBundle('0.1.0'), pluginRoot);
+      const noTokenInstall = await runUpdateInstall({
+        dataDir,
+        pluginRoot,
+        fetcher: mockFetcher,
+        deferRestartMs: 350,
+        now: t0 + 25 * 3600 * 1000
+      });
+      assert.equal(noTokenInstall.updated, true);
+      assert.equal(noTokenInstall.restart.restarted, false);
+      assert.equal(noTokenInstall.restart.scheduled, false);
+      assert.equal(noTokenInstall.restart.needsManualRefresh, true);
+      assert.equal(noTokenInstall.state.restarted, false);
+      assert.equal(noTokenInstall.state.needsManualRefresh, true);
+      assert.equal(existsSync(join(dataDir, 'update.lock')), false);
+    } finally {
+      if (prevCsrf !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = prevCsrf;
+    }
+
+    // 11. m2：update-state.json 中含非法版本号（compareVersions 返回 null）时不得被 null >= 0 误改为 current
+    writeFileSync(join(dataDir, 'update-state.json'), JSON.stringify({
+      status: 'available',
+      currentVersion: '0.2.0',
+      latestVersion: 'invalid-ver',
+      canInstall: true
+    }), 'utf8');
+    const badVerState = readUpdateState({ dataDir, currentVersion: '0.2.0', now: t0 + 26 * 3600 * 1000 });
+    assert.equal(badVerState.status, 'available');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });
 
-test('release-notes: 从 CHANGELOG.md 精准提取对应版本完整更新正文（不附跳转链接）', () => {
+test('release-notes: 从 CHANGELOG.md 精准提取对应版本完整更新正文（含预发布边界与 strict 拦截）', () => {
+  const notes04 = buildReleaseNotes('0.4.0', { rootDir: process.cwd(), strict: true });
+  assert.match(notes04, /消除子会话冷启动死锁/);
+  assert.match(notes04, /修复高并发持久化覆写丢失/);
+  assert.equal(/Full Changelog/i.test(notes04), false);
+
   const notes03 = buildReleaseNotes('0.3.0', { rootDir: process.cwd() });
   assert.match(notes03, /全链路多代理体系/);
   assert.match(notes03, /主会话唯一汇总/);
@@ -407,4 +496,9 @@ test('release-notes: 从 CHANGELOG.md 精准提取对应版本完整更新正文
   const v01 = extractChangelogSection(readFileSync('CHANGELOG.md', 'utf8'), 'v0.1.0');
   assert.match(v01, /初始版本/);
   assert.equal(v01.includes('后台静默自动更新'), false);
+
+  // m7：0.3.0 绝不可误匹配写在前面的 0.3.0-rc.1 章节；strict 模式缺失章节必须报错
+  const preMd = '## v0.3.0-rc.1\nRC内容\n\n## v0.3.0（2026-11-28）\n正式版内容\n';
+  assert.equal(extractChangelogSection(preMd, '0.3.0'), '正式版内容');
+  assert.throws(() => buildReleaseNotes('9.9.9', { rootDir: process.cwd(), strict: true }), /CHANGELOG\.md 中缺少/);
 });

@@ -49,7 +49,7 @@ export const RESEARCH_SUBAGENT_MODELS = Object.freeze([
   { id: 'inherit', label: 'inherit（继承主会话）' }
 ]);
 
-export const THIRD_PARTY_MODEL_REGEX = /claude|gpt|\b3p\b/i;
+export const THIRD_PARTY_MODEL_REGEX = /claude|gpt|\b3p\b|\b(?:opus|sonnet|haiku|o[134](?:-[a-z0-9]+)?|anthropic|openai)\b/i;
 
 const EFFORT_ALIASES = new Map([
   ['low', 'low'],
@@ -84,14 +84,15 @@ export function normalizeModelId(raw) {
   const lower = text.toLowerCase();
   if (lower === 'auto' || lower === 'inherit' || lower === 'default') return '';
 
-  // 提取括号内思考强度（若存在，如 "(XHigh)" / "(Extra High)"）
+  // 提取括号内思考强度（若存在，如 "(XHigh)" / "(Extra High)"）；非 effort 括号标识（如 "(Argon)"）保留为模型段
   let effort = '';
   text = lower.replace(/\(([^)]+)\)/g, (_, inner) => {
     const cleaned = String(inner || '').trim().replace(/\s+/g, ' ');
     if (EFFORT_ALIASES.has(cleaned)) {
       effort = EFFORT_ALIASES.get(cleaned);
+      return ' ';
     }
-    return ' ';
+    return ` ${cleaned} `;
   });
 
   // 去掉类似 [planner] / [execution] 角色后缀

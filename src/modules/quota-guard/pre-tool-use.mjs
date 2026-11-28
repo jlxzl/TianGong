@@ -16,7 +16,7 @@ import {
   MONITOR_NAME_REGEX,
   readLatestGeneration,
   readQuotaSamples,
-  resolveSwarmTargetConversationId
+  resolveSwarmTargetMember
 } from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import {
@@ -26,14 +26,15 @@ import {
   getCustomSubagentTypes,
   hasEscapeHatch,
   inferRoleModelByName,
-  recordCustomSubagentType
+  recordCustomSubagentType,
+  shouldUseMultiAgentQuotaThresholds
 } from './helpers.mjs';
 
 function handleSwarmModelSwitch(payload, args, ctx) {
   const { settings, dataDir, appDataDir, now } = ctx;
   const qg = settings.modules.quotaGuard;
   const targetModel = String(args.model || '').trim();
-  const targetMember = String(args.name || 'coordinator').trim() || 'coordinator';
+  const explicitName = String(args.name || '').trim();
   const lastUserInput = String(payload.lastUserInput || '');
 
   // 规则 1：禁 3P 池并引导安全自动收尾
@@ -43,6 +44,7 @@ function handleSwarmModelSwitch(payload, args, ctx) {
     isThirdPartyModel(targetModel) &&
     !hasEscapeHatch(lastUserInput, '#allow-3p')
   ) {
+    const targetLabel = explicitName || 'coordinator';
     const reason = buildThirdPartyWindDownReason(targetModel);
     appendEvent({
       ts: now,
@@ -50,17 +52,35 @@ function handleSwarmModelSwitch(payload, args, ctx) {
       rule: 'block_3p_model_switch',
       action: 'deny',
       conversationId: payload.conversationId,
-      target: `swarm.model(${targetMember} -> ${targetModel})`,
+      target: `swarm.model(${targetLabel} -> ${targetModel})`,
       reason: `拦截切换至 3P 模型 ${targetModel}，已引导安全收尾`
     }, { dataDir });
     return { decision: 'deny', reason };
   }
 
-  // monitor 看门狗锁定：禁止通过 swarm.model 将 monitor 切往非配置轻量模型
+  // 解析目标成员的真实会话 ID 与 agentName（支持 worker 切自身、切二级 helper、以及 monitor 省略 name 切自身）
+  const needMemberLookup = Boolean(targetModel) && (
+    qg.modelRouting.enforceMonitorModel ||
+    qg.cacheProtection.blockDuplicateSameModelSwitch ||
+    qg.cacheProtection.blockLargeCtxModelSwitch
+  );
+  if (!needMemberLookup) return {};
+
+  const targetInfo = resolveSwarmTargetMember(
+    payload.conversationId,
+    explicitName,
+    {
+      appDataDir,
+      resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
+    }
+  );
+  const targetMember = explicitName || targetInfo.agentName || 'coordinator';
+
+  // monitor 看门狗锁定：禁止通过 swarm.model 将 monitor 切往非配置轻量模型（覆盖 monitor 省略 name 切自己）
   if (
     qg.modelRouting.enforceMonitorModel &&
-    MONITOR_NAME_REGEX.test(targetMember) &&
-    targetModel
+    targetModel &&
+    (MONITOR_NAME_REGEX.test(targetMember) || MONITOR_NAME_REGEX.test(targetInfo.agentName))
   ) {
     const targetMonitorModel = qg.modelRouting.roles.monitor;
     if (targetMonitorModel && !isSameNormalizedModel(targetModel, targetMonitorModel)) {
@@ -85,11 +105,7 @@ function handleSwarmModelSwitch(payload, args, ctx) {
   );
   if (!needDbCheck) return {};
 
-  const targetConvId = resolveSwarmTargetConversationId(
-    payload.conversationId,
-    args.name,
-    { appDataDir }
-  );
+  const targetConvId = targetInfo.conversationId;
   const latestGen = targetConvId ? readLatestGeneration(targetConvId, { appDataDir }) : null;
   if (!latestGen) return {};
 
@@ -152,7 +168,11 @@ function handleSwarmModelSwitch(payload, args, ctx) {
 /**
  * 统一的低配额禁新派门禁（覆盖 swarm.add、invoke_subagent 与 run_workflow）
  */
-function checkLowQuotaSpawnBlock(payload, ctx, { ruleName, actionDesc, targetLabel }) {
+function checkLowQuotaSpawnBlock(
+  payload,
+  ctx,
+  { ruleName, actionDesc, targetLabel, forceMultiAgentThreshold = false }
+) {
   const { settings, dataDir, appDataDir, quotaSamplesPath, now } = ctx;
   const qg = settings.modules.quotaGuard;
   const lastUserInput = String(payload.lastUserInput || '');
@@ -170,8 +190,7 @@ function checkLowQuotaSpawnBlock(payload, ctx, { ruleName, actionDesc, targetLab
     appDataDir,
     resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
   });
-  const useMultiAgentThresholds =
-    hierarchy.hasActiveMultiAgent || hierarchy.treeHasActiveSwarm || hierarchy.self.isChild;
+  const useMultiAgentThresholds = forceMultiAgentThreshold || shouldUseMultiAgentQuotaThresholds(hierarchy);
 
   const hit5hSoft = Boolean(
     useMultiAgentThresholds &&
@@ -249,11 +268,13 @@ function handleSwarmAdd(payload, args, ctx) {
     return { decision: 'deny', reason };
   }
 
-  // 规则 5：低配额只收不发（禁止新增 worker）
+  // 规则 5：低配额只收不发（禁止新增 worker；单次批量拉起多个 worker 时直接适用多代理 5% 线）
+  const isBatchAdd = Number(args.n || 1) > 1 || (Array.isArray(args.tasks) && args.tasks.length > 1);
   const lowQuotaDeny = checkLowQuotaSpawnBlock(payload, ctx, {
     ruleName: 'quota_swarm_block_add',
     actionDesc: `swarm(action="add") 新增 worker "${workerName || 'unnamed'}"`,
-    targetLabel: `swarm.add(${workerName || 'unnamed'})`
+    targetLabel: `swarm.add(${workerName || 'unnamed'})`,
+    forceMultiAgentThreshold: isBatchAdd
   });
   if (lowQuotaDeny) return lowQuotaDeny;
 
@@ -369,10 +390,12 @@ function handleInvokeSubagent(payload, args, ctx) {
 
 function handleRunWorkflow(payload, args, ctx) {
   const desc = String(args.Description ?? args.description ?? '').trim().slice(0, 48);
+  // run_workflow 本身属于批量多代理编排，直接适用多代理 5% 只收不发阈值
   const lowQuotaDeny = checkLowQuotaSpawnBlock(payload, ctx, {
     ruleName: 'quota_workflow_block_run',
     actionDesc: `run_workflow 启动批量工作流${desc ? ` "${desc}"` : ''}`,
-    targetLabel: `run_workflow(${desc || 'script'})`
+    targetLabel: `run_workflow(${desc || 'script'})`,
+    forceMultiAgentThreshold: true
   });
   if (lowQuotaDeny) return lowQuotaDeny;
   return {};

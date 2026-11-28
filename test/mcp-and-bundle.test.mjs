@@ -151,10 +151,14 @@ test('MCP App bundle: visibility=["app"] 隔离、global+aux_pane 双入口、CS
     const contentItem = results[3].result.contents[0];
     assert.equal(contentItem.mimeType, 'text/html;profile=mcp-app');
     const html = contentItem.text;
+    const pkgVer = JSON.parse(readFileSync('package.json', 'utf8')).version;
     assert.ok(html.length > 5000 && Buffer.byteLength(html, 'utf8') < 1024 * 1024);
     assert.match(html, /<meta name="color-scheme" content="light dark">/);
     assert.match(html, /启动时自动检查更新/);
     assert.match(html, /空闲时自动热更新/);
+    assert.ok(html.includes(`>v${pkgVer}<`), '首帧 HTML 版本号必须由构建脚本与 package.json 同步注入');
+    assert.equal(/step="10"|step="5"/.test(html), false, '数字阈值输入框不得使用 step=5/10 导致合法值被 stepMismatch 回滚');
+    assert.ok(html.includes('value="rolled-back"') && html.includes('value="failed"'), '日志筛选应包含 failed 与 rolled-back');
     assert.equal(/<script[^>]+src=/i.test(html), false, '禁止外链脚本');
     assert.equal(/<link[^>]+href=["']https?:/i.test(html), false, '禁止外链样式表');
     assert.equal(/\sonclick=/i.test(html), false, '禁止内联 onclick 处理器');
@@ -201,6 +205,13 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.equal(pluginJson.name, 'tiangong');
   assert.equal(pluginJson.displayName, '天工');
   assert.equal(pluginJson.suggestedPrompts.length, 3);
+
+  // plugin.json 与 package.json 版本一致性，且 UI 模板使用 __TIANGONG_VERSION__ 占位符无过时版本号
+  const pkgJson = JSON.parse(readFileSync('package.json', 'utf8'));
+  assert.equal(pluginJson.version, pkgJson.version);
+  assert.ok(readFileSync('src/ui/index.html', 'utf8').includes('v__TIANGONG_VERSION__'));
+  assert.ok(readFileSync('src/ui/app.ts', 'utf8').includes('res?.isError'));
+  assert.match(readFileSync('README.md', 'utf8'), /tiangong-v\*\/ 子目录/);
 
   // rules/AGENTS.md 无 frontmatter、不硬编码具体模型 ID、包含决策完备审改分工与退回约束
   const agentsMd = readFileSync('rules/AGENTS.md', 'utf8');
