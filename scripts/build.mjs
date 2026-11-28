@@ -16,7 +16,7 @@ const distDir = join(rootDir, 'dist');
 mkdirSync(distDir, { recursive: true });
 
 const pkgMeta = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8'));
-const pkgVersion = String(pkgMeta.version || '0.4.0').trim();
+const pkgVersion = String(pkgMeta.version || '0.4.1').trim();
 const versionDefine = { __TIANGONG_VERSION__: JSON.stringify(pkgVersion) };
 
 // 1. 打包钩子统一调度入口

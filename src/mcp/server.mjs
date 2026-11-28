@@ -39,7 +39,7 @@ import {
 } from '../core/updater.mjs';
 
 export const APP_URI = 'ui://tiangong/app.html';
-export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.0';
+export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.1';
 
 function parseCliArg(flag, argv = process.argv) {
   const idx = argv.indexOf(flag);

@@ -59,7 +59,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.0';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.1';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -366,7 +366,10 @@ function renderSettings(settings: any) {
 function renderUpdateState(updateState: any, fallbackVersion = '') {
   currentUpdateState = updateState || null;
   const ver = updateState?.currentVersion || fallbackVersion || APP_VERSION;
-  $('about-version').textContent = ver.startsWith('v') ? ver : `v${ver}`;
+  const verLabel = ver.startsWith('v') ? ver : `v${ver}`;
+  $('about-version').textContent = verLabel;
+  const headerVer = document.getElementById('header-version');
+  if (headerVer) headerVer.textContent = verLabel;
 
   const btn = $('btn-update-action') as HTMLButtonElement;
   btn.classList.remove('is-current', 'is-available', 'is-error');

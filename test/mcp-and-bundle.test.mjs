@@ -156,7 +156,7 @@ test('MCP App bundle: visibility=["app"] 隔离、global+aux_pane 双入口、CS
     assert.match(html, /<meta name="color-scheme" content="light dark">/);
     assert.match(html, /启动时自动检查更新/);
     assert.match(html, /空闲时自动热更新/);
-    assert.ok(html.includes(`>v${pkgVer}<`), '首帧 HTML 版本号必须由构建脚本与 package.json 同步注入');
+    assert.ok(html.includes(`id="header-version"`) && html.includes(`>v${pkgVer}<`), '顶栏与首帧 HTML 版本号必须由构建脚本与 package.json 同步注入');
     assert.equal(/step="10"|step="5"/.test(html), false, '数字阈值输入框不得使用 step=5/10 导致合法值被 stepMismatch 回滚');
     assert.ok(html.includes('value="rolled-back"') && html.includes('value="failed"'), '日志筛选应包含 failed 与 rolled-back');
     assert.equal(/<script[^>]+src=/i.test(html), false, '禁止外链脚本');

@@ -478,6 +478,10 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重�
 });
 
 test('release-notes: 从 CHANGELOG.md 精准提取对应版本完整更新正文（含预发布边界与 strict 拦截）', () => {
+  const notes041 = buildReleaseNotes('0.4.1', { rootDir: process.cwd(), strict: true });
+  assert.match(notes041, /顶部标题栏展示当前版本号/);
+  assert.equal(/Full Changelog/i.test(notes041), false);
+
   const notes04 = buildReleaseNotes('0.4.0', { rootDir: process.cwd(), strict: true });
   assert.match(notes04, /消除子会话冷启动死锁/);
   assert.match(notes04, /修复高并发持久化覆写丢失/);
