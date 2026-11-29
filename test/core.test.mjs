@@ -23,6 +23,13 @@ import {
   sanitizeSettings,
   saveSettings
 } from '../src/core/settings.mjs';
+import {
+  getRuntimeDir,
+  listLiveRuntimeRecords,
+  pruneStaleRuntimeRecords,
+  requestSidecar,
+  stopSidecarInstances
+} from '../src/core/sidecar-client.mjs';
 import { appendEvent, clearEvents, MAX_EVENTS, readEvents } from '../src/core/events.mjs';
 import { getStateKey, getStatePath, hasStateKey, markStateKey } from '../src/core/state.mjs';
 import {
@@ -426,6 +433,274 @@ test('并发持久化压测：6 路子进程并发写 events.jsonl 与同会话 
     assert.equal(events.length, 90, '6 路并发 90 条事件必须零丢失');
     const rec = getStateKey('same-conv::customSubagents', { dataDir: dir });
     assert.equal(rec?.types?.length, 50, '同会话并发登记自定义子代理应精确保留上限 50 条不丢写');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('settings: devServers 默认值补齐与数值边界消毒', () => {
+  assert.equal(DEFAULT_SETTINGS.schemaVersion, 1);
+  assert.deepEqual(DEFAULT_SETTINGS.modules.devServers, {
+    enabled: true,
+    overviewPanelEnabled: true,
+    agentToolsEnabled: true,
+    autoEnableCdp: true,
+    autoDetectEnabled: true,
+    stopOnHostExit: true,
+    maxLogLines: 1000,
+    readyTimeoutSec: 30,
+    showOtherWorkspaces: true
+  });
+
+  const sanitized = sanitizeSettings({
+    modules: {
+      devServers: {
+        enabled: false,
+        maxLogLines: 999999,
+        readyTimeoutSec: 1,
+        autoEnableCdp: 'invalid'
+      }
+    }
+  });
+  assert.equal(sanitized.modules.devServers.enabled, false);
+  assert.equal(sanitized.modules.devServers.maxLogLines, 5000);
+  assert.equal(sanitized.modules.devServers.readyTimeoutSec, 5);
+  assert.equal(sanitized.modules.devServers.autoEnableCdp, true);
+  assert.equal(sanitized.modules.devServers.overviewPanelEnabled, true);
+  assert.equal(sanitized.modules.devServers.agentToolsEnabled, true);
+  assert.equal(sanitized.modules.devServers.autoDetectEnabled, true);
+  assert.equal(sanitized.modules.devServers.stopOnHostExit, true);
+  assert.equal(sanitized.modules.devServers.showOtherWorkspaces, true);
+
+  // 下界、上界、四舍五入取整与非法输入回退默认
+  const edge = sanitizeSettings({
+    modules: {
+      devServers: {
+        maxLogLines: 50,
+        readyTimeoutSec: 999,
+        showOtherWorkspaces: false
+      }
+    }
+  });
+  assert.equal(edge.modules.devServers.maxLogLines, 100);
+  assert.equal(edge.modules.devServers.readyTimeoutSec, 120);
+  assert.equal(edge.modules.devServers.showOtherWorkspaces, false);
+
+  const roundedAndBad = sanitizeSettings({
+    modules: {
+      devServers: {
+        maxLogLines: 1234.6,
+        readyTimeoutSec: ''
+      }
+    }
+  });
+  assert.equal(roundedAndBad.modules.devServers.maxLogLines, 1235);
+  assert.equal(roundedAndBad.modules.devServers.readyTimeoutSec, 30);
+
+  const nullBranch = sanitizeSettings({ modules: { devServers: null } });
+  assert.deepEqual(nullBranch.modules.devServers, DEFAULT_SETTINGS.modules.devServers);
+});
+
+test('sidecar-client: 过期 PID 自动清理、损坏 JSON 容错、记录校验与离线态 Fail-Open', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-sc-client-'));
+  try {
+    const rtDir = getRuntimeDir(dir);
+    assert.equal(rtDir, join(dir, 'runtime'));
+    mkdirSync(rtDir, { recursive: true });
+
+    // 1. 写入过期记录、当前进程记录、损坏 JSON 与各类非法结构记录
+    writeFileSync(
+      join(rtDir, '999999-dead.json'),
+      JSON.stringify({ id: 'tiangong-bridge', pid: 999999, version: '0.5.0', port: 45123, token: 'a'.repeat(48), startedAt: 100 }),
+      'utf8'
+    );
+    writeFileSync(
+      join(rtDir, '888888-self.json'),
+      JSON.stringify({ id: 'tiangong-bridge', pid: 888888, version: '0.5.0', port: 45124, token: 'b'.repeat(48), startedAt: 200 }),
+      'utf8'
+    );
+    writeFileSync(join(rtDir, 'corrupt.json'), '{broken-json', 'utf8');
+    writeFileSync(
+      join(rtDir, 'bad-token.json'),
+      JSON.stringify({ id: 'tiangong-bridge', pid: 777777, version: '0.5.0', port: 45125, token: 'TOO_SHORT', startedAt: 300 }),
+      'utf8'
+    );
+    writeFileSync(
+      join(rtDir, 'bad-port.json'),
+      JSON.stringify({ id: 'tiangong-bridge', pid: 777778, version: '0.5.0', port: 70000, token: 'c'.repeat(48), startedAt: 301 }),
+      'utf8'
+    );
+    writeFileSync(
+      join(rtDir, 'wrong-id.json'),
+      JSON.stringify({ id: 'other-sidecar', pid: 777779, version: '0.5.0', port: 45126, token: 'd'.repeat(48), startedAt: 302 }),
+      'utf8'
+    );
+
+    // pruneStaleRuntimeRecords 跳过 currentPid 与损坏 JSON，仅删除死 PID 记录
+    const removed = pruneStaleRuntimeRecords(rtDir, {
+      currentPid: 888888,
+      isAlive: (pid) => pid >= 777777 && pid <= 777779
+    });
+    assert.equal(removed.length, 1);
+    assert.ok(removed[0].endsWith('999999-dead.json'));
+
+    // 非法记录不会被 listLiveRuntimeRecords 采纳
+    assert.equal(listLiveRuntimeRecords(dir, { isAlive: (pid) => pid >= 777777 && pid <= 777779 }).length, 0);
+
+    // 全部离线时返回 SIDECAR_UNAVAILABLE
+    const emptyDir = mkdtempSync(join(tmpdir(), 'tg-sc-empty-'));
+    try {
+      const res = await requestSidecar('/health', { dataDir: emptyDir });
+      assert.equal(res.ok, false);
+      assert.equal(res.status, 0);
+      assert.equal(res.code, 'SIDECAR_UNAVAILABLE');
+      assert.equal(res.error, '天工 Sidecar 尚未运行，请重启 Antigravity 以激活服务器管理底座。');
+    } finally {
+      rmSync(emptyDir, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sidecar-client: 多实例按 startedAt 降序回退、Bearer 鉴权头与 stopSidecarInstances onlyIfIdle 语义', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-sc-multi-'));
+  try {
+    const rtDir = getRuntimeDir(dir);
+    mkdirSync(rtDir, { recursive: true });
+    const olderToken = 'a'.repeat(48);
+    const newerToken = 'f'.repeat(48);
+    const busyToken = 'e'.repeat(48);
+
+    writeFileSync(
+      join(rtDir, '1001-old.json'),
+      JSON.stringify({ id: 'tiangong-bridge', pid: 1001, version: '0.5.0', port: 45101, token: olderToken, startedAt: 1000 }),
+      'utf8'
+    );
+    writeFileSync(
+      join(rtDir, '1002-new.json'),
+      JSON.stringify({ id: 'tiangong-bridge', pid: 1002, version: '0.5.0', port: 45102, token: newerToken, startedAt: 2000 }),
+      'utf8'
+    );
+
+    const live = listLiveRuntimeRecords(dir, { isAlive: () => true });
+    assert.equal(live.length, 2);
+    assert.equal(live[0].pid, 1002);
+    assert.equal(live[1].pid, 1001);
+    assert.ok(live[0].file.endsWith('1002-new.json'));
+
+    // 新实例连接拒绝 -> 自动回退至旧实例并携带对应 Bearer Token 与 JSON Body
+    const attempts = [];
+    const fallbackRes = await requestSidecar('/servers/list', {
+      method: 'POST',
+      body: { workspaceRoot: '/demo/app' },
+      dataDir: dir,
+      isAlive: () => true,
+      fetcher: async (url, init) => {
+        attempts.push({ url, method: init.method, auth: init.headers.Authorization, body: init.body, hasSignal: Boolean(init.signal) });
+        if (url.includes(':45102')) {
+          const err = new Error('connect ECONNREFUSED 127.0.0.1:45102');
+          err.code = 'ECONNREFUSED';
+          throw err;
+        }
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({ servers: ['web'] });
+          }
+        };
+      }
+    });
+    assert.equal(fallbackRes.ok, true);
+    assert.equal(fallbackRes.status, 200);
+    assert.deepEqual(fallbackRes.data, { servers: ['web'] });
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[0].url, 'http://127.0.0.1:45102/servers/list');
+    assert.equal(attempts[0].auth, `Bearer ${newerToken}`);
+    assert.equal(attempts[0].hasSignal, true);
+    assert.equal(attempts[1].url, 'http://127.0.0.1:45101/servers/list');
+    assert.equal(attempts[1].auth, `Bearer ${olderToken}`);
+    assert.deepEqual(JSON.parse(attempts[1].body), { workspaceRoot: '/demo/app' });
+
+    // HTTP 非 2xx 响应直接透传状态、code 与 error
+    const errRes = await requestSidecar('/health', {
+      dataDir: dir,
+      isAlive: () => true,
+      fetcher: async () => ({
+        ok: false,
+        status: 401,
+        async text() {
+          return JSON.stringify({ code: 'UNAUTHORIZED', error: '令牌无效' });
+        }
+      })
+    });
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.status, 401);
+    assert.equal(errRes.code, 'UNAUTHORIZED');
+    assert.equal(errRes.error, '令牌无效');
+
+    // 全部不可达返回 SIDECAR_UNAVAILABLE
+    const allDeadRes = await requestSidecar('/health', {
+      dataDir: dir,
+      isAlive: () => true,
+      fetcher: async () => {
+        throw new Error('ECONNREFUSED');
+      }
+    });
+    assert.equal(allDeadRes.ok, false);
+    assert.equal(allDeadRes.status, 0);
+    assert.equal(allDeadRes.code, 'SIDECAR_UNAVAILABLE');
+
+    // stopSidecarInstances: onlyIfIdle=true 区分 stopped / skippedBusy，并对离线实例 Fail-Open
+    writeFileSync(
+      join(rtDir, '1003-busy.json'),
+      JSON.stringify({ id: 'tiangong-bridge', pid: 1003, version: '0.5.0', port: 45103, token: busyToken, startedAt: 3000 }),
+      'utf8'
+    );
+    const stopCalls = [];
+    const stopRes = await stopSidecarInstances(dir, {
+      onlyIfIdle: true,
+      isAlive: () => true,
+      fetcher: async (url, init) => {
+        stopCalls.push({ url, method: init.method, auth: init.headers.Authorization });
+        if (url.includes(':45103')) {
+          return {
+            ok: true,
+            status: 200,
+            async text() {
+              return JSON.stringify({ ok: true, skipped: 'busy', runningCount: 2 });
+            }
+          };
+        }
+        if (url.includes(':45102')) {
+          return {
+            ok: true,
+            status: 200,
+            async text() {
+              return JSON.stringify({ ok: true });
+            }
+          };
+        }
+        throw new Error('ECONNREFUSED');
+      }
+    });
+    assert.deepEqual(stopRes, { stopped: 1, skippedBusy: 1 });
+    assert.equal(stopCalls.length, 3);
+    assert.ok(stopCalls.every((c) => c.method === 'POST' && c.url.endsWith('/runtime/stop?onlyIfIdle=1')));
+    assert.equal(stopCalls[0].auth, `Bearer ${busyToken}`);
+
+    // onlyIfIdle=false 时不附加查询参数
+    const forceUrls = [];
+    await stopSidecarInstances(dir, {
+      onlyIfIdle: false,
+      isAlive: () => true,
+      fetcher: async (url) => {
+        forceUrls.push(url);
+        return { ok: true, status: 200, async text() { return '{"ok":true}'; } };
+      }
+    });
+    assert.ok(forceUrls.every((u) => u.endsWith('/runtime/stop')));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -84,6 +84,11 @@ test('release-package: 打包/解包校验、安全路径演进白名单、末�
   assert.equal(isSafePackagePath('dist/CON.txt'), false);
   assert.equal(isSafePackagePath('dist/evil.exe'), false);
   assert.equal(isSafePackagePath('unknown/file.txt'), false);
+  assert.equal(isSafePackagePath('sidecars/native-bridge/sidecar.json'), true);
+  assert.equal(isSafePackagePath('sidecars/native-bridge/main.mjs'), true);
+  assert.equal(isSafePackagePath('sidecars/native-bridge/relaunch-antigravity.cmd'), true);
+  assert.equal(isSafePackagePath('sidecars/native-bridge/evil.exe'), false);
+  assert.equal(isSafePackagePath('sidecars/../evil.cmd'), false);
 
   const bundle = makeSyntheticBundle('0.2.1');
   const gz = encodeReleaseBundle(bundle);

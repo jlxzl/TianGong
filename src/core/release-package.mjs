@@ -42,6 +42,7 @@ const ALLOWED_SUBDIRS = new Set([
   'assets',
   'dist',
   'rules',
+  'sidecars',
   'skills'
 ]);
 
@@ -55,7 +56,8 @@ const ALLOWED_SUBDIR_EXTS = new Set([
   '.md',
   '.txt',
   '.png',
-  '.webp'
+  '.webp',
+  '.cmd'
 ]);
 
 const REQUIRED_CORE_FILES = Object.freeze([

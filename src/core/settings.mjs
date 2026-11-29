@@ -67,6 +67,17 @@ export const DEFAULT_SETTINGS = Object.freeze({
         maxReviewRounds: 3,
         escalationRetryLimit: 2
       }
+    },
+    devServers: {
+      enabled: true,
+      overviewPanelEnabled: true,
+      agentToolsEnabled: true,
+      autoEnableCdp: true,
+      autoDetectEnabled: true,
+      stopOnHostExit: true,
+      maxLogLines: 1000,
+      readyTimeoutSec: 30,
+      showOtherWorkspaces: true
     }
   }
 });
@@ -135,6 +146,8 @@ export function sanitizeSettings(raw) {
   const merged = deepMergeObjects(defaults, isPlainObject(raw) ? raw : {});
   const dqg = defaults.modules.quotaGuard;
   const qg = isPlainObject(merged.modules?.quotaGuard) ? merged.modules.quotaGuard : dqg;
+  const dds = defaults.modules.devServers;
+  const ds = isPlainObject(merged.modules?.devServers) ? merged.modules.devServers : dds;
   const au = isPlainObject(merged.autoUpdate) ? merged.autoUpdate : defaults.autoUpdate;
   const repoSlug = typeof au.repository === 'string' && REPO_SLUG_REGEX.test(au.repository.trim())
     ? au.repository.trim()
@@ -213,6 +226,17 @@ export function sanitizeSettings(raw) {
           maxReviewRounds: clampNumber(sw.maxReviewRounds, dqg.swarmWorkflow.maxReviewRounds, 1, 10, true),
           escalationRetryLimit: clampNumber(sw.escalationRetryLimit, dqg.swarmWorkflow.escalationRetryLimit, 1, 10, true)
         }
+      },
+      devServers: {
+        enabled: toBool(ds.enabled, dds.enabled),
+        overviewPanelEnabled: toBool(ds.overviewPanelEnabled, dds.overviewPanelEnabled),
+        agentToolsEnabled: toBool(ds.agentToolsEnabled, dds.agentToolsEnabled),
+        autoEnableCdp: toBool(ds.autoEnableCdp, dds.autoEnableCdp),
+        autoDetectEnabled: toBool(ds.autoDetectEnabled, dds.autoDetectEnabled),
+        stopOnHostExit: toBool(ds.stopOnHostExit, dds.stopOnHostExit),
+        maxLogLines: clampNumber(ds.maxLogLines, dds.maxLogLines, 100, 5000, true),
+        readyTimeoutSec: clampNumber(ds.readyTimeoutSec, dds.readyTimeoutSec, 5, 120, true),
+        showOtherWorkspaces: toBool(ds.showOtherWorkspaces, dds.showOtherWorkspaces)
       }
     }
   };
