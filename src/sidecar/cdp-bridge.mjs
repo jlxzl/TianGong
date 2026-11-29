@@ -6,27 +6,71 @@
  * - 双向 RPC 路由至本地 supervisor 与配置引擎，并主动向所有已挂载窗口推送实时状态与日志事件
  */
 
-import { readFileSync } from 'node:fs';
-import { loadSettings } from '../core/settings.mjs';
+import { existsSync, readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readQuotaSamples } from '../core/antigravity-db.mjs';
+import { clearEvents, readEvents } from '../core/events.mjs';
+import {
+  EFFORT_LABELS,
+  MODEL_CATALOG,
+  RESEARCH_SUBAGENT_MODELS
+} from '../core/models.mjs';
+import { readRoutingStats, resetRoutingStats } from '../core/routing-stats.mjs';
+import {
+  getPluginDataDir,
+  loadSettings,
+  resetSettings,
+  saveSettings
+} from '../core/settings.mjs';
+import {
+  readInstalledVersion,
+  readUpdateState,
+  runUpdateCheck,
+  runUpdateInstall
+} from '../core/updater.mjs';
 import {
   deleteServerConfig,
   upsertServerConfig
 } from '../modules/dev-servers/config.mjs';
 import {
+  configureLaunchers,
+  getLauncherStatus,
+  manualLaunchCommand,
   maybeActivateCdpOnMissingPort,
-  recordDebugPortReady
+  recordDebugPortReady,
+  restoreLaunchers,
+  scheduleRelaunchWithDebugPort,
+  verifyRelaunchStarted
 } from './cdp-launcher.mjs';
-import { openConfigFile, openUrlInBrowser } from './control-server.mjs';
+import {
+  openConfigFile,
+  openExternalUrlInBrowser,
+  openUrlInBrowser
+} from './control-server.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.5.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 3500;
 const DEFAULT_CDP_CMD_TIMEOUT_MS = 5000;
 
-const HUB_PROBE_EXPRESSION = `(function(){try{if(typeof location==='undefined'||location.protocol!=='https:')return false;if(typeof globalThis.__tiangongNative!=='undefined')return true;if(typeof document!=='undefined'&&document.querySelector('[data-testid="overview-panel"]'))return true;var ua=typeof navigator!=='undefined'?String(navigator.userAgent||''):'';var title=typeof document!=='undefined'?String(document.title||''):'';return /Antigravity\\//i.test(ua)&&(/Antigravity/i.test(title)||/^\\/c\\/[a-zA-Z0-9]/.test(location.pathname||''));}catch(_e){return false;}})()`;
+const HUB_PROBE_EXPRESSION = `(function(){try{if(typeof location==='undefined'||location.protocol!=='https:')return false;if(typeof globalThis.__tiangongNative!=='undefined')return true;if(typeof document!=='undefined'&&(document.querySelector('[data-testid="overview-panel"]')||document.querySelector('a[href="/customizations"]')))return true;var ua=typeof navigator!=='undefined'?String(navigator.userAgent||''):'';var title=typeof document!=='undefined'?String(document.title||''):'';return /Antigravity\\//i.test(ua)&&(/Antigravity/i.test(title)||/^\\/(?:c\\/[a-zA-Z0-9]|customizations|tiangong)/.test(location.pathname||''));}catch(_e){return false;}})()`;
+
+function resolveDefaultPluginRoot() {
+  if (process.env.PLUGIN_ROOT) return resolve(process.env.PLUGIN_ROOT);
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, '..'),
+    resolve(here, '../..')
+  ];
+  for (const dir of candidates) {
+    if (existsSync(join(dir, 'plugin.json'))) return dir;
+  }
+  return candidates[0];
+}
 
 function serializeForJs(value) {
   return JSON.stringify(value)
@@ -45,14 +89,44 @@ export function loadOverviewClientSource() {
 }
 
 /**
- * 构造带版本注入的客户端可执行脚本
+ * 读取左侧栏原生入口与主面板客户端注入源码（优先构建期内联常量，未定义时按需回退读取构建产物）
  */
-export function buildInjectionScript(version = FALLBACK_VERSION, rawSource) {
-  const source = typeof rawSource === 'string' && rawSource
+export function loadSidebarPanelSource() {
+  if (typeof __TIANGONG_SIDEBAR_PANEL_SOURCE__ === 'string' && __TIANGONG_SIDEBAR_PANEL_SOURCE__) {
+    return __TIANGONG_SIDEBAR_PANEL_SOURCE__;
+  }
+  const candidates = [
+    new URL('../../dist/sidebar-panel.js', import.meta.url),
+    new URL('./sidebar-panel.js', import.meta.url)
+  ];
+  for (const url of candidates) {
+    try {
+      const path = fileURLToPath(url);
+      if (existsSync(path)) {
+        return readFileSync(path, 'utf8');
+      }
+    } catch {
+      // 忽略路径解析异常
+    }
+  }
+  return '';
+}
+
+/**
+ * 构造带版本注入的客户端可执行脚本（包含右侧概览卡片与左侧栏原生主面板）
+ */
+export function buildInjectionScript(version = FALLBACK_VERSION, rawSource, rawSidebarSource) {
+  const overviewSource = typeof rawSource === 'string' && rawSource
     ? rawSource
     : loadOverviewClientSource();
+  const sidebarSource = typeof rawSidebarSource === 'string'
+    ? rawSidebarSource
+    : loadSidebarPanelSource();
+  const combined = sidebarSource
+    ? `${overviewSource}\n${sidebarSource}`
+    : overviewSource;
   const safeVersionLiteral = JSON.stringify(String(version || FALLBACK_VERSION));
-  return source.replace(/'__TIANGONG_CLIENT_VERSION__'/g, () => safeVersionLiteral);
+  return combined.replace(/(['"])__TIANGONG_CLIENT_VERSION__\1/g, () => safeVersionLiteral);
 }
 
 /**
@@ -208,12 +282,31 @@ export function createCdpBridge(options = {}) {
   const openUrlFn = options.openUrlFn;
   const openFileFn = options.openFileFn;
   const rawClientSource = options.overviewClientSource;
+  const rawSidebarSource = options.sidebarPanelSource;
+  const pluginRoot = options.pluginRoot || resolveDefaultPluginRoot();
+  const appDataDir = options.appDataDir;
+  const quotaSamplesPath = options.quotaSamplesPath;
+  const updaterFetcher = typeof options.updaterFetcher === 'function' ? options.updaterFetcher : globalThis.fetch;
+  const updaterRestartFn = options.updaterRestartFn;
+  const onSettingsUpdated = typeof options.onSettingsUpdated === 'function'
+    ? options.onSettingsUpdated
+    : null;
+  const onRequestSelfRestart = typeof options.onRequestSelfRestart === 'function'
+    ? options.onRequestSelfRestart
+    : null;
+  const cdpActions = {
+    configureLaunchers: options.cdpActions?.configureLaunchers || configureLaunchers,
+    restoreLaunchers: options.cdpActions?.restoreLaunchers || restoreLaunchers,
+    manualLaunchCommand: options.cdpActions?.manualLaunchCommand || manualLaunchCommand,
+    scheduleRelaunchWithDebugPort: options.cdpActions?.scheduleRelaunchWithDebugPort || scheduleRelaunchWithDebugPort,
+    verifyRelaunchStarted: options.cdpActions?.verifyRelaunchStarted || verifyRelaunchStarted,
+    getLauncherStatus: options.cdpActions?.getLauncherStatus || getLauncherStatus
+  };
 
   const sessions = new Map();
   const nonHubTargets = new Map();
 
   let running = false;
-  let mountEnabled = Boolean(isOverviewEnabledFn());
   let pollTimer = null;
   let pollInFlight = false;
   let connected = false;
@@ -230,12 +323,75 @@ export function createCdpBridge(options = {}) {
     const s = getSettings();
     const ds = s?.modules?.devServers || {};
     return {
-      enabled: Boolean(s?.enabled && ds.enabled && ds.overviewPanelEnabled),
+      enabled: Boolean(isOverviewEnabledFn()),
+      globalEnabled: Boolean(s?.enabled),
       autoDetectEnabled: ds.autoDetectEnabled !== false,
       showOtherWorkspaces: ds.showOtherWorkspaces !== false,
       maxLogLines: Number.isInteger(ds.maxLogLines) ? ds.maxLogLines : 1000,
       readyTimeoutSec: Number.isInteger(ds.readyTimeoutSec) ? ds.readyTimeoutSec : 30
     };
+  }
+
+  function buildPanelStatePayload(now = Date.now()) {
+    const settings = loadSettings({ dataDir });
+    const installedVersion = readInstalledVersion(pluginRoot, version);
+    const freshness = settings.modules.quotaGuard.quota.freshnessMinutes;
+    const quota = readQuotaSamples({
+      quotaSamplesPath,
+      appDataDir,
+      freshnessMinutes: freshness,
+      now
+    });
+    const events = readEvents({ dataDir, limit: 200 });
+    const routingStats = readRoutingStats({ dataDir });
+    const totalSavedUsd = Number(
+      events.reduce((sum, item) => sum + (Number(item.estimatedSavedUsd) || 0), 0).toFixed(2)
+    );
+    const repoSlug = settings.autoUpdate?.repository || 'jlxzl/TianGong';
+    const updateState = readUpdateState({ dataDir, currentVersion: installedVersion, now });
+
+    return {
+      version: installedVersion,
+      repositoryUrl: `https://github.com/${repoSlug}`,
+      dataDir: getPluginDataDir(dataDir),
+      settings,
+      quota,
+      events,
+      totalSavedUsd,
+      routingStats,
+      updateState,
+      catalog: {
+        models: MODEL_CATALOG,
+        effortLabels: EFFORT_LABELS,
+        researchSubagentModels: RESEARCH_SUBAGENT_MODELS
+      }
+    };
+  }
+
+  function computeRunningCount() {
+    const runningList = typeof supervisor.listAllRunning === 'function'
+      ? supervisor.listAllRunning()
+      : [];
+    const active = runningList.filter(
+      (item) => item && (
+        item.status === 'running' ||
+        item.status === 'starting' ||
+        item.status === 'stopping' ||
+        item.status === 'attached'
+      )
+    ).length;
+    if (active === 0 && typeof supervisor.hasRunningServers === 'function' && supervisor.hasRunningServers()) {
+      return 1;
+    }
+    return active;
+  }
+
+  async function notifySettingsChanged() {
+    if (onSettingsUpdated) {
+      await Promise.resolve(onSettingsUpdated()).catch(() => {});
+    } else {
+      await broadcastEvent('settings-changed', getClientPublicSettings());
+    }
   }
 
   function getCandidateHosts() {
@@ -403,6 +559,252 @@ export function createCdpBridge(options = {}) {
           dataDir,
           openFileFn
         });
+
+      case 'panel.getState':
+        return buildPanelStatePayload();
+
+      case 'panel.saveSettings': {
+        const patch = params?.patch;
+        if (patch !== undefined && (!patch || typeof patch !== 'object' || Array.isArray(patch))) {
+          throw new Error('保存配置参数 patch 必须为对象。');
+        }
+        const saved = saveSettings(patch || {}, { dataDir });
+        await notifySettingsChanged();
+        const state = buildPanelStatePayload();
+        return {
+          savedAt: Date.now(),
+          settings: saved,
+          quota: state.quota,
+          updateState: state.updateState
+        };
+      }
+
+      case 'panel.resetSettings': {
+        const settings = resetSettings({ dataDir });
+        await notifySettingsChanged();
+        const state = buildPanelStatePayload();
+        return {
+          savedAt: Date.now(),
+          settings,
+          quota: state.quota,
+          updateState: state.updateState
+        };
+      }
+
+      case 'panel.getEvents': {
+        const rawLimit = Number(params?.limit);
+        const limit = Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 200 ? rawLimit : 200;
+        const events = readEvents({
+          dataDir,
+          limit,
+          event: typeof params?.event === 'string' ? params.event : '',
+          action: typeof params?.action === 'string' ? params.action : '',
+          rule: typeof params?.rule === 'string' ? params.rule : ''
+        });
+        const routingStats = readRoutingStats({ dataDir });
+        const totalSavedUsd = Number(
+          events.reduce((sum, item) => sum + (Number(item.estimatedSavedUsd) || 0), 0).toFixed(2)
+        );
+        return { events, totalSavedUsd, routingStats };
+      }
+
+      case 'panel.clearEvents': {
+        const clearedEvents = clearEvents({ dataDir });
+        let clearedStats = true;
+        let routingStats;
+        if (params?.resetRoutingStats === true) {
+          const resetRes = resetRoutingStats({ dataDir });
+          clearedStats = resetRes !== null;
+          routingStats = resetRes || readRoutingStats({ dataDir });
+        } else {
+          routingStats = readRoutingStats({ dataDir });
+        }
+        const cleared = clearedEvents && clearedStats;
+        const events = clearedEvents ? [] : readEvents({ dataDir, limit: 200 });
+        const totalSavedUsd = clearedEvents
+          ? 0
+          : Number(events.reduce((sum, item) => sum + (Number(item.estimatedSavedUsd) || 0), 0).toFixed(2));
+        return { cleared, events, totalSavedUsd, routingStats };
+      }
+
+      case 'panel.checkUpdate': {
+        const currentVersion = readInstalledVersion(pluginRoot, version);
+        const { result, state } = await runUpdateCheck({
+          dataDir,
+          pluginRoot,
+          currentVersion,
+          fetcher: updaterFetcher
+        });
+        return { result, updateState: state };
+      }
+
+      case 'panel.applyUpdate': {
+        const currentVersion = readInstalledVersion(pluginRoot, version);
+        try {
+          const outcome = await runUpdateInstall({
+            dataDir,
+            pluginRoot,
+            currentVersion,
+            fetcher: updaterFetcher,
+            ...(updaterRestartFn ? { restartFn: updaterRestartFn } : {}),
+            stopSidecarFn: async () => {
+              const busy = typeof supervisor.hasRunningServers === 'function'
+                ? supervisor.hasRunningServers()
+                : computeRunningCount() > 0;
+              if (busy) {
+                return { stopped: 0, skippedBusy: 1 };
+              }
+              if (onRequestSelfRestart) {
+                const timer = setTimeout(() => {
+                  void Promise.resolve(onRequestSelfRestart()).catch(() => {});
+                }, 450);
+                if (typeof timer.unref === 'function') timer.unref();
+              }
+              return { stopped: 1, skippedBusy: 0 };
+            },
+            deferRestartMs: 350
+          });
+          return {
+            updated: outcome.updated,
+            fromVersion: outcome.fromVersion || currentVersion,
+            toVersion: outcome.toVersion || currentVersion,
+            filesUpdated: outcome.filesUpdated || 0,
+            restarted: Boolean(outcome.restart?.restarted),
+            restartScheduled: Boolean(outcome.restart?.scheduled),
+            needsManualRefresh: Boolean(outcome.restart?.needsManualRefresh),
+            updateState: outcome.state
+          };
+        } catch (err) {
+          const updateState = readUpdateState({ dataDir, currentVersion });
+          return {
+            updated: false,
+            error: String(err?.message || '更新失败'),
+            updateState
+          };
+        }
+      }
+
+      case 'panel.devServersStatus': {
+        const cdp = getStatus();
+        const runningList = typeof supervisor.listAllRunning === 'function'
+          ? supervisor.listAllRunning()
+          : [];
+        return {
+          sidecarReady: true,
+          sidecarError: '',
+          health: {
+            id: 'tiangong-bridge',
+            version,
+            pid: process.pid,
+            cdp,
+            launcher: cdpActions.getLauncherStatus({ dataDir }),
+            runningCount: computeRunningCount(),
+            settingsEnabled: Boolean(isOverviewEnabledFn())
+          },
+          running: runningList,
+          manualCommand: cdpActions.manualLaunchCommand()
+        };
+      }
+
+      case 'panel.devServersAction': {
+        const action = typeof params?.action === 'string' ? params.action.trim() : '';
+        if (action === 'stopAll') {
+          const res = typeof params?.workspaceRoot === 'string' && params.workspaceRoot.trim()
+            ? await supervisor.stopWorkspaceAll(params.workspaceRoot)
+            : await supervisor.stopAll();
+          return { ...res, ok: true, action };
+        }
+        if (action === 'openUrl') {
+          if (typeof params?.url !== 'string' || !params.url.trim()) {
+            throw new Error('打开预览地址必须提供 url。');
+          }
+          const opened = await openUrlInBrowser(params.url, { openUrlFn });
+          return { ...opened, ok: true, action };
+        }
+        if (typeof params?.workspaceRoot !== 'string' || !params.workspaceRoot.trim() || typeof params?.name !== 'string' || !params.name.trim()) {
+          throw new Error(`执行 ${action || '未知'} 操作必须提供 workspaceRoot 与 name。`);
+        }
+        if (action === 'start' || action === 'restart') {
+          const started = await supervisor.startServer(params.workspaceRoot, params.name, {
+            restart: action === 'restart',
+            waitForReady: true
+          });
+          return { ...started, ok: true, action };
+        }
+        if (action === 'stop') {
+          const stopped = await supervisor.stopServer(params.workspaceRoot, params.name);
+          return { ...stopped, ok: true, action };
+        }
+        if (action === 'logs') {
+          const logs = supervisor.getLogs(params.workspaceRoot, params.name, {
+            tail: params.tail ?? 200,
+            sinceSeq: params.sinceSeq,
+            stream: params.stream,
+            grep: params.grep
+          });
+          return { ...logs, ok: true, action };
+        }
+        throw new Error(`不支持的服务器操作：${action}`);
+      }
+
+      case 'panel.devServersCdpAction': {
+        const action = typeof params?.action === 'string' ? params.action.trim() : '';
+        if (action === 'patchLaunchers') {
+          const resPatch = await cdpActions.configureLaunchers({ dataDir });
+          return {
+            ok: true,
+            action,
+            ...resPatch,
+            launcher: cdpActions.getLauncherStatus({ dataDir })
+          };
+        }
+        if (action === 'restoreLaunchers') {
+          const resRestore = await cdpActions.restoreLaunchers({ dataDir });
+          return {
+            ok: true,
+            action,
+            ...resRestore,
+            launcher: cdpActions.getLauncherStatus({ dataDir })
+          };
+        }
+        if (action === 'relaunchWithCdp') {
+          const scheduled = await cdpActions.scheduleRelaunchWithDebugPort({ dataDir });
+          let verified = null;
+          if (scheduled?.scheduled) {
+            verified = await cdpActions.verifyRelaunchStarted(scheduled, { dataDir });
+          }
+          const ok = Boolean(scheduled?.scheduled && (verified ? verified.ok : true));
+          const reason = verified?.reason || scheduled?.reason || '';
+          const error = ok
+            ? ''
+            : (verified?.blocked || (verified && verified.ok === false)
+              ? '重启器未能在预期时间内响应（可能被安全软件拦截，已暂时熔断），请改用手动启动命令。'
+              : `未能调度自动重启（${reason || '未知原因'}），请改用手动启动命令。`);
+          return {
+            ok,
+            action,
+            scheduled: Boolean(scheduled?.scheduled),
+            target: scheduled?.target || '',
+            launchMethod: scheduled?.launchMethod || '',
+            reason,
+            error,
+            verified,
+            manualCommand: cdpActions.manualLaunchCommand(),
+            launcher: cdpActions.getLauncherStatus({ dataDir })
+          };
+        }
+        if (action === 'getManualCommand') {
+          return {
+            ok: true,
+            action,
+            command: cdpActions.manualLaunchCommand()
+          };
+        }
+        throw new Error(`不支持的 CDP 操作：${action}`);
+      }
+
+      case 'panel.openExternalUrl':
+        return openExternalUrlInBrowser(params?.url, { openUrlFn });
 
       default: {
         const err = new Error(`不支持的桥接方法：${String(method)}`);
@@ -630,18 +1032,18 @@ export function createCdpBridge(options = {}) {
         }
       }
 
-      if (!mountEnabled || !running) {
+      if (!running) {
         session.close();
         return;
       }
 
       await session.send('Runtime.addBinding', { name: BINDING_NAME });
-      const injectionScript = buildInjectionScript(version, rawClientSource);
+      const injectionScript = buildInjectionScript(version, rawClientSource, rawSidebarSource);
       const added = await session.send('Page.addScriptToEvaluateOnNewDocument', {
         source: injectionScript
       });
       session.scriptIdentifier = typeof added?.identifier === 'string' ? added.identifier : '';
-      if (!mountEnabled || !running) {
+      if (!running) {
         if (session.scriptIdentifier) {
           await session.send('Page.removeScriptToEvaluateOnNewDocument', {
             identifier: session.scriptIdentifier
@@ -654,7 +1056,7 @@ export function createCdpBridge(options = {}) {
         expression: injectionScript,
         awaitPromise: false
       });
-      if (!mountEnabled || !running) {
+      if (!running) {
         await session.send('Runtime.evaluate', {
           expression: 'globalThis.__tiangongNative?.dispose?.()',
           awaitPromise: false
@@ -739,7 +1141,7 @@ export function createCdpBridge(options = {}) {
     missingPortPolls += 1;
     if (missingPortPolls < 2 || autoActivateAttempted || autoActivateInFlight) return;
     if (Date.now() < nextAutoActivateAt) return;
-    if (!mountEnabled) return;
+    if (!running) return;
 
     const settings = getSettings();
     if (settings?.modules?.devServers?.autoEnableCdp === false) return;
@@ -767,13 +1169,6 @@ export function createCdpBridge(options = {}) {
     pollInFlight = true;
     try {
       lastPortFile = resolvePortFile();
-      if (!mountEnabled) {
-        if (sessions.size > 0) {
-          await unmountAllSessions();
-        }
-        return;
-      }
-
       const port = readDebugPortFromFile(lastPortFile);
       if (!port) {
         await maybeHandleMissingPort('未检测到 DevToolsActivePort 调试端口文件');
@@ -811,7 +1206,7 @@ export function createCdpBridge(options = {}) {
       }
 
       for (const target of candidates) {
-        if (!mountEnabled || !running) break;
+        if (!running) break;
         await attachToTarget(target, fetched.host);
       }
     } finally {
@@ -834,24 +1229,17 @@ export function createCdpBridge(options = {}) {
     return Promise.allSettled(jobs);
   }
 
-  async function syncMountState(nextEnabled) {
-    const enabled = Boolean(nextEnabled);
-    mountEnabled = enabled;
-    if (!enabled) {
-      await unmountAllSessions();
-      return false;
-    }
+  async function syncSettings() {
     await broadcastEvent('settings-changed', getClientPublicSettings());
     if (running) {
       void pollOnce();
     }
-    return true;
+    return Boolean(isOverviewEnabledFn());
   }
 
   function start() {
     if (running) return;
     running = true;
-    mountEnabled = Boolean(isOverviewEnabledFn());
     void pollOnce();
     pollTimer = setInterval(() => {
       void pollOnce();
@@ -889,7 +1277,7 @@ export function createCdpBridge(options = {}) {
     start,
     stop,
     pollOnce,
-    syncMountState,
+    syncSettings,
     broadcastEvent,
     getStatus
   };

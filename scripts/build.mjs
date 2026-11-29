@@ -2,13 +2,13 @@
  * 天工（TianGong）统一构建脚本
  * 产物目录：dist/
  *   - dist/hook-dispatch.mjs（零外部依赖，供 hooks.json 高速调用）
- *   - dist/mcp-server.mjs（打包 MCP SDK + ext-apps，供 mcp_config.json 启动）
- *   - dist/app.html（单文件自包含 HTML，严格遵守默认 CSP）
- *   - dist/sidecar.mjs（零外部依赖，供 sidecars/native-bridge/main.mjs 启动）
+ *   - dist/mcp-server.mjs（打包 MCP SDK，供 mcp_config.json 启动 5 个 dev_server_* 工具与后台热更新）
+ *   - dist/sidebar-panel.js（左侧栏原生入口 + Shadow DOM 主面板前端 IIFE，供本地调试与单测验证，同时内联进 dist/sidecar.mjs）
+ *   - dist/sidecar.mjs（零外部依赖，内联概览卡片与左侧栏主面板注入脚本，供 sidecars/native-bridge/main.mjs 启动）
  *   - dist/relaunch-worker.mjs（零外部依赖纯 Node 静态重启执行器）
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
@@ -18,8 +18,180 @@ const distDir = join(rootDir, 'dist');
 mkdirSync(distDir, { recursive: true });
 
 const pkgMeta = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8'));
-const pkgVersion = String(pkgMeta.version || '0.4.1').trim();
+const pkgVersion = String(pkgMeta.version || '0.5.0').trim();
 const versionDefine = { __TIANGONG_VERSION__: JSON.stringify(pkgVersion) };
+
+const VOID_HTML_TAGS = new Set([
+  'area',
+  'base',
+  'br',
+  'col',
+  'embed',
+  'hr',
+  'img',
+  'input',
+  'link',
+  'meta',
+  'param',
+  'source',
+  'track',
+  'wbr'
+]);
+
+const FORBIDDEN_TAGS = new Set(['script', 'link', 'iframe', 'object', 'embed']);
+
+function decodeHtmlEntities(raw) {
+  return String(raw || '').replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos|nbsp);/g, (_m, ent) => {
+    if (ent === 'amp') return '&';
+    if (ent === 'lt') return '<';
+    if (ent === 'gt') return '>';
+    if (ent === 'quot') return '"';
+    if (ent === 'apos') return "'";
+    if (ent === 'nbsp') return '\u00a0';
+    if (ent.startsWith('#x') || ent.startsWith('#X')) {
+      const code = Number.parseInt(ent.slice(2), 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _m;
+    }
+    if (ent.startsWith('#')) {
+      const code = Number.parseInt(ent.slice(1), 10);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : _m;
+    }
+    return _m;
+  });
+}
+
+function parseAttributes(attrText) {
+  const attrs = {};
+  let hasAny = false;
+  const regex = /([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let match;
+  while ((match = regex.exec(attrText)) !== null) {
+    const name = match[1];
+    const lowerName = name.toLowerCase();
+    if (lowerName.startsWith('on')) {
+      throw new Error(`静态模板严禁包含内联事件属性：${name}`);
+    }
+    const rawVal = match[2] !== undefined
+      ? match[2]
+      : (match[3] !== undefined ? match[3] : (match[4] !== undefined ? match[4] : ''));
+    attrs[name] = decodeHtmlEntities(rawVal);
+    hasAny = true;
+  }
+  return hasAny ? attrs : null;
+}
+
+/**
+ * 将静态 HTML/SVG 片段编译为紧凑 JSON DOM AST（[tag, attrs, children] | string），
+ * 运行时仅使用 createElement / createElementNS / createTextNode 构建，彻底消除 innerHTML。
+ */
+function parseStaticHtmlToAst(fragment) {
+  const rootChildren = [];
+  const stack = [{ tag: '#root', lowerTag: '#root', children: rootChildren }];
+  const len = fragment.length;
+  let pos = 0;
+
+  while (pos < len) {
+    const lt = fragment.indexOf('<', pos);
+    if (lt === -1) {
+      const tail = fragment.slice(pos);
+      if (tail && !/^\s+$/.test(tail)) {
+        stack[stack.length - 1].children.push(decodeHtmlEntities(tail.replace(/\s+/g, ' ')));
+      }
+      break;
+    }
+
+    if (lt > pos) {
+      const textChunk = fragment.slice(pos, lt);
+      if (textChunk && !/^\s+$/.test(textChunk)) {
+        stack[stack.length - 1].children.push(decodeHtmlEntities(textChunk.replace(/\s+/g, ' ')));
+      }
+    }
+
+    if (fragment.startsWith('<!--', lt)) {
+      const endComment = fragment.indexOf('-->', lt + 4);
+      if (endComment === -1) {
+        throw new Error('静态模板包含未闭合的 HTML 注释');
+      }
+      pos = endComment + 3;
+      continue;
+    }
+
+    // 扫描标签结束位置（跳过引号内的 '>'）
+    let gt = lt + 1;
+    let quote = '';
+    while (gt < len) {
+      const ch = fragment[gt];
+      if (quote) {
+        if (ch === quote) quote = '';
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        break;
+      }
+      gt += 1;
+    }
+    if (gt >= len) {
+      throw new Error(`静态模板标签未闭合：${fragment.slice(lt, lt + 60)}`);
+    }
+
+    const inner = fragment.slice(lt + 1, gt).trim();
+    pos = gt + 1;
+    if (!inner) continue;
+
+    if (inner.startsWith('/')) {
+      const closeName = inner.slice(1).trim().toLowerCase();
+      const top = stack[stack.length - 1];
+      if (stack.length <= 1 || top.lowerTag !== closeName) {
+        throw new Error(`静态模板闭合标签不匹配：期望 </${top.tag}>，实际 </${closeName}>`);
+      }
+      stack.pop();
+      continue;
+    }
+
+    const selfClosing = inner.endsWith('/');
+    const cleanInner = selfClosing ? inner.slice(0, -1).trim() : inner;
+    const tagMatch = cleanInner.match(/^([A-Za-z][A-Za-z0-9:_-]*)([\s\S]*)$/);
+    if (!tagMatch) {
+      throw new Error(`静态模板标签语法无效：<${inner.slice(0, 60)}>`);
+    }
+
+    const tagName = tagMatch[1];
+    const lowerTag = tagName.toLowerCase();
+    if (FORBIDDEN_TAGS.has(lowerTag)) {
+      throw new Error(`静态模板严禁包含标签 <${tagName}>`);
+    }
+    const attrs = parseAttributes(tagMatch[2]);
+    const children = [];
+    const node = children.length > 0 ? [tagName, attrs, children] : [tagName, attrs];
+    stack[stack.length - 1].children.push(node);
+
+    if (!selfClosing && !VOID_HTML_TAGS.has(lowerTag)) {
+      node[2] = children;
+      stack.push({ tag: tagName, lowerTag, children, node });
+    }
+  }
+
+  if (stack.length !== 1) {
+    throw new Error(`静态模板存在未闭合标签：<${stack[stack.length - 1].tag}>`);
+  }
+
+  // 裁剪空 children 数组保持 AST 紧凑
+  function compact(nodes) {
+    return nodes.map((n) => {
+      if (typeof n === 'string') return n;
+      const [t, a, c] = n;
+      if (Array.isArray(c) && c.length > 0) {
+        return [t, a, compact(c)];
+      }
+      return a ? [t, a] : [t, null];
+    });
+  }
+
+  return compact(rootChildren);
+}
+
+// 清理旧版已废弃的 MCP App HTML 产物
+rmSync(join(distDir, 'app.html'), { force: true });
 
 // 1. 打包钩子统一调度入口
 await esbuild.build({
@@ -35,7 +207,7 @@ await esbuild.build({
   minify: false
 });
 
-// 2. 打包 MCP App 服务端
+// 2. 打包 MCP 服务端（5 个 dev_server_* 协同工具与后台静默更新轮询器）
 await esbuild.build({
   entryPoints: [join(rootDir, 'src/mcp/server.mjs')],
   bundle: true,
@@ -52,32 +224,57 @@ await esbuild.build({
   minify: false
 });
 
-// 3. 打包单文件自包含 MCP App HTML
-const uiBuild = await esbuild.build({
-  entryPoints: [join(rootDir, 'src/ui/app.ts')],
+// 3. 编译静态 UI 模板与 SVG Logo AST，打包左侧栏原生入口 + Shadow DOM 主面板客户端 IIFE
+const cssText = readFileSync(join(rootDir, 'src/ui/styles.css'), 'utf8');
+const logoSvg = readFileSync(join(rootDir, 'assets/logo.svg'), 'utf8').trim();
+const navLogoSvg = logoSvg
+  .replace(/id="tg-ring"/g, 'id="tg-nav-ring"')
+  .replace(/url\(#tg-ring\)/g, 'url(#tg-nav-ring)')
+  .replace(/id="tg-core"/g, 'id="tg-nav-core"')
+  .replace(/url\(#tg-core\)/g, 'url(#tg-nav-core)');
+
+const templateHtml = readFileSync(join(rootDir, 'src/ui/index.html'), 'utf8');
+const bodyMatch = templateHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+if (!bodyMatch) {
+  throw new Error('src/ui/index.html 缺少 <body> 节点');
+}
+const bodyMarkup = bodyMatch[1]
+  .replace(/__TIANGONG_VERSION__/g, () => pkgVersion)
+  .replace('<!-- __TIANGONG_LOGO_SVG__ -->', () => logoSvg);
+
+const panelTemplateAst = parseStaticHtmlToAst(bodyMarkup);
+const navLogoAstList = parseStaticHtmlToAst(navLogoSvg);
+const navLogoAst = navLogoAstList[0] || null;
+
+const sidebarPanelBuild = await esbuild.build({
+  entryPoints: [join(rootDir, 'src/sidecar/sidebar-panel.js')],
   bundle: true,
   platform: 'browser',
   format: 'iife',
   target: 'es2022',
-  define: versionDefine,
+  define: {
+    ...versionDefine,
+    __TIANGONG_PANEL_TEMPLATE_AST__: JSON.stringify(panelTemplateAst),
+    __TIANGONG_PANEL_STYLES_CSS__: JSON.stringify(cssText),
+    __TIANGONG_LOGO_AST__: JSON.stringify(navLogoAst)
+  },
   write: false,
   minify: true
 });
 
-const bundledJs = uiBuild.outputFiles[0].text.replace(/<\/script>/gi, '<\\/script>');
-const cssText = readFileSync(join(rootDir, 'src/ui/styles.css'), 'utf8');
-const logoSvg = readFileSync(join(rootDir, 'assets/logo.svg'), 'utf8').trim();
-const templateHtml = readFileSync(join(rootDir, 'src/ui/index.html'), 'utf8');
+const sidebarPanelSource = sidebarPanelBuild.outputFiles[0].text;
+if (/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(sidebarPanelSource)) {
+  throw new Error('构建门禁失败：sidebar-panel 产物包含禁止的 innerHTML/outerHTML/insertAdjacentHTML');
+}
+if (sidebarPanelSource.includes('agy-powertools')) {
+  throw new Error('构建门禁失败：sidebar-panel 产物包含禁止的 agy-powertools 符号');
+}
+if (sidebarPanelSource.includes('/main.js')) {
+  throw new Error('构建门禁失败：sidebar-panel 产物包含禁止的 /main.js 抓取逻辑');
+}
+writeFileSync(join(distDir, 'sidebar-panel.js'), sidebarPanelSource, 'utf8');
 
-const finalHtml = templateHtml
-  .replace(/__TIANGONG_VERSION__/g, () => pkgVersion)
-  .replace('/* __TIANGONG_CSS__ */', () => cssText)
-  .replace('<!-- __TIANGONG_LOGO_SVG__ -->', () => logoSvg)
-  .replace('/* __TIANGONG_JS__ */', () => bundledJs);
-
-writeFileSync(join(distDir, 'app.html'), finalHtml, 'utf8');
-
-// 4. 打包 Native Bridge Sidecar 主入口（内联概览客户端注入脚本源码与版本号）
+// 4. 打包 Native Bridge Sidecar 主入口（内联概览客户端 + 左侧栏主面板客户端源码与版本号）
 const overviewClientSource = readFileSync(join(rootDir, 'src/sidecar/overview-client.js'), 'utf8');
 await esbuild.build({
   entryPoints: [join(rootDir, 'src/sidecar/main.mjs')],
@@ -89,7 +286,8 @@ await esbuild.build({
   external: ['node:*'],
   define: {
     ...versionDefine,
-    __TIANGONG_OVERVIEW_CLIENT_SOURCE__: JSON.stringify(overviewClientSource)
+    __TIANGONG_OVERVIEW_CLIENT_SOURCE__: JSON.stringify(overviewClientSource),
+    __TIANGONG_SIDEBAR_PANEL_SOURCE__: JSON.stringify(sidebarPanelSource)
   },
   outfile: join(distDir, 'sidecar.mjs'),
   minify: false
@@ -119,5 +317,4 @@ for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/nat
   JSON.parse(buf.toString('utf8'));
 }
 
-const htmlKb = (Buffer.byteLength(finalHtml, 'utf8') / 1024).toFixed(1);
-console.log(`TianGong 构建完成：dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidecar.mjs, dist/relaunch-worker.mjs, dist/app.html (${htmlKb} KB)`);
+console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidecar.mjs, dist/relaunch-worker.mjs）`);

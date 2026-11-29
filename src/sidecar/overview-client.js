@@ -1111,6 +1111,7 @@
     showDetected: false,
     clientSettings: {
       enabled: true,
+      globalEnabled: true,
       autoDetectEnabled: true,
       showOtherWorkspaces: true,
       maxLogLines: 1000,
@@ -1135,6 +1136,10 @@
 
   let rpcSeq = 0;
   const pendingRpcs = new Map();
+  const eventListeners = new Set();
+  const cleanupListeners = new Set();
+  const ownNodeGetters = new Set();
+  const syncListeners = new Set();
   let rootSection = null;
   let modalBackdrop = null;
   let styleEl = null;
@@ -1314,12 +1319,23 @@
       } else if (msg.event === 'server-logs') {
         handleServerLogsEvent(msg.payload);
       } else if (msg.event === 'settings-changed' && msg.payload) {
-        if (msg.payload.enabled === false) {
-          dispose();
-          return;
-        }
+        const prevEnabled = state.clientSettings.enabled !== false;
         state.clientSettings = Object.assign({}, state.clientSettings, msg.payload);
-        renderPanel();
+        const nextEnabled = state.clientSettings.enabled !== false;
+        if (!nextEnabled) {
+          unmountOverviewSection();
+        } else if (!prevEnabled) {
+          syncContextAndRefresh(true);
+        } else {
+          renderPanel();
+        }
+      }
+      for (const listener of eventListeners) {
+        try {
+          listener(msg.event, msg.payload);
+        } catch {
+          // 忽略子模块事件监听异常
+        }
       }
     }
   }
@@ -2253,7 +2269,9 @@
       : null;
     if (existing) {
       styleEl = existing;
-      styleEl.textContent = STYLE_CSS;
+      if (styleEl.textContent !== STYLE_CSS) {
+        styleEl.textContent = STYLE_CSS;
+      }
       return;
     }
     const targetParent = document.head || document.documentElement || document.body;
@@ -2264,15 +2282,83 @@
     targetParent.appendChild(styleEl);
   }
 
+  function isDescendantOrSelf(ancestor, node) {
+    if (!ancestor || !node) return false;
+    if (ancestor === node) return true;
+    if (typeof ancestor.contains === 'function') {
+      try {
+        return ancestor.contains(node);
+      } catch {
+        // 忽略宿主异常并回退 parentNode 遍历
+      }
+    }
+    let cur = node;
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = cur.parentNode || null;
+    }
+    return false;
+  }
+
+  function isOwnMutation(record) {
+    if (!record || !record.target) return false;
+    if (
+      isDescendantOrSelf(rootSection, record.target) ||
+      isDescendantOrSelf(modalBackdrop, record.target) ||
+      isDescendantOrSelf(styleEl, record.target)
+    ) {
+      return true;
+    }
+    for (const getter of ownNodeGetters) {
+      try {
+        const node = typeof getter === 'function' ? getter() : null;
+        if (node && isDescendantOrSelf(node, record.target)) {
+          return true;
+        }
+      } catch {
+        // 忽略子模块节点读取异常
+      }
+    }
+    return false;
+  }
+
+  function unmountOverviewSection() {
+    closeModal();
+    if (rootSection && typeof rootSection.remove === 'function') {
+      rootSection.remove();
+    }
+    rootSection = null;
+    if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+      for (const node of document.querySelectorAll('[' + ROOT_ATTR + '="' + ROOT_VALUE + '"], [' + ROOT_ATTR + '="' + MODAL_VALUE + '"]')) {
+        if (node && typeof node.remove === 'function') node.remove();
+      }
+    }
+  }
+
+  function runSyncListeners() {
+    for (const listener of syncListeners) {
+      try {
+        listener();
+      } catch {
+        // 忽略子模块同步回调异常
+      }
+    }
+  }
+
   function ensureMounted() {
     if (!state.active || typeof document === 'undefined' || typeof document.querySelector !== 'function') {
-      return false;
+      return { mounted: false, needsRender: false };
+    }
+    if (state.clientSettings.enabled === false) {
+      unmountOverviewSection();
+      return { mounted: false, needsRender: false };
     }
     const overview = document.querySelector(OVERVIEW_SELECTOR);
-    if (!overview) return false;
+    if (!overview) return { mounted: false, needsRender: false };
 
     ensureStyleInjected();
 
+    let needsRender = false;
     if (!rootSection) {
       const existing = typeof overview.querySelector === 'function'
         ? overview.querySelector('[' + ROOT_ATTR + '="' + ROOT_VALUE + '"]')
@@ -2285,15 +2371,26 @@
         rootSection.setAttribute('data-testid', PANEL_TESTID);
         overview.appendChild(rootSection);
       }
+      needsRender = true;
     } else if (rootSection.parentNode !== overview) {
       overview.appendChild(rootSection);
+      needsRender = true;
+    } else if (!rootSection.firstChild) {
+      needsRender = true;
     }
-    renderPanel();
-    return true;
+
+    return { mounted: true, needsRender };
   }
 
   function syncContextAndRefresh(force) {
     if (!state.active) return;
+    runSyncListeners();
+
+    if (state.clientSettings.enabled === false) {
+      unmountOverviewSection();
+      return;
+    }
+
     const ctx = resolveWorkspaceContext();
     const changed =
       ctx.conversationId !== state.conversationId ||
@@ -2312,10 +2409,12 @@
       state.detected = [];
     }
 
-    const mounted = ensureMounted();
-    if (mounted && !state.isSshRemote && state.workspaceRoot && (changed || force)) {
+    const { mounted, needsRender } = ensureMounted();
+    if (!mounted) return;
+
+    if (!state.isSshRemote && state.workspaceRoot && (changed || force)) {
       void refreshWorkspace();
-    } else if (mounted && changed) {
+    } else if (changed || needsRender) {
       renderPanel();
     }
   }
@@ -2396,17 +2495,25 @@
     }
     restoreHistory();
 
+    for (const cleanup of cleanupListeners) {
+      try {
+        cleanup();
+      } catch {
+        // 忽略子模块清理异常
+      }
+    }
+    cleanupListeners.clear();
+    eventListeners.clear();
+    ownNodeGetters.clear();
+    syncListeners.clear();
+
     for (const entry of pendingRpcs.values()) {
       clearTimeout(entry.timer);
-      entry.reject(new Error('天工概览面板客户端已卸载'));
+      entry.reject(new Error('天工原生客户端已卸载'));
     }
     pendingRpcs.clear();
 
-    closeModal();
-    if (rootSection && typeof rootSection.remove === 'function') {
-      rootSection.remove();
-    }
-    rootSection = null;
+    unmountOverviewSection();
 
     if (styleEl && typeof styleEl.remove === 'function') {
       styleEl.remove();
@@ -2433,6 +2540,24 @@
     active: true,
     dispose,
     refresh: () => syncContextAndRefresh(true),
+    callHost,
+    onEvent: (listener) => {
+      if (typeof listener === 'function') eventListeners.add(listener);
+      return () => eventListeners.delete(listener);
+    },
+    registerCleanup: (fn) => {
+      if (typeof fn === 'function') cleanupListeners.add(fn);
+      return () => cleanupListeners.delete(fn);
+    },
+    registerOwnNode: (getter) => {
+      if (typeof getter === 'function') ownNodeGetters.add(getter);
+      return () => ownNodeGetters.delete(getter);
+    },
+    registerSync: (listener) => {
+      if (typeof listener === 'function') syncListeners.add(listener);
+      return () => syncListeners.delete(listener);
+    },
+    getClientSettings: () => Object.assign({}, state.clientSettings),
     getState: () => ({
       version: VERSION,
       active: state.active,
@@ -2440,7 +2565,8 @@
       workspaceRoot: state.workspaceRoot,
       isSshRemote: state.isSshRemote,
       serversCount: state.servers.length,
-      otherRunningCount: state.otherRunning.length
+      otherRunningCount: state.otherRunning.length,
+      overviewEnabled: state.clientSettings.enabled !== false
     })
   };
 
@@ -2460,7 +2586,10 @@
   if (typeof MutationObserver === 'function' && typeof document !== 'undefined') {
     const target = document.body || document.documentElement;
     if (target) {
-      observer = new MutationObserver(() => {
+      observer = new MutationObserver((mutations) => {
+        if (Array.isArray(mutations) && mutations.length > 0 && mutations.every(isOwnMutation)) {
+          return;
+        }
         scheduleSync();
       });
       observer.observe(target, { childList: true, subtree: true });
@@ -2469,6 +2598,8 @@
 
   contextTimer = setInterval(() => {
     if (!state.active) return;
+    runSyncListeners();
+    if (state.clientSettings.enabled === false) return;
     const needWorkspace = !state.workspaceRoot && !state.isSshRemote;
     const detached = !rootSection || !rootSection.parentNode;
     if (needWorkspace || detached) {
@@ -2483,7 +2614,11 @@
   void callHost('servers.ping', {}).then((res) => {
     if (res && res.settings && state.active) {
       state.clientSettings = Object.assign({}, state.clientSettings, res.settings);
-      renderPanel();
+      if (state.clientSettings.enabled === false) {
+        unmountOverviewSection();
+      } else {
+        renderPanel();
+      }
     }
   }).catch(() => {});
 })();

@@ -1,5 +1,28 @@
 # 更新日志（Changelog）
 
+## v0.5.0（2026-11-29）
+
+### 本地开发服务器管理与 Native Bridge Sidecar
+- **本地开发服务器托管引擎**：新增 Native Bridge Sidecar 与开发服务器守护底座，支持双源配置（项目共享 `.claude/launch.json` 无损读写与本机私密覆盖）、Node/前端、.NET、Python、Docker Compose 四类生态自动探测、端口冲突自动顺延、空闲 `PORT` 环境变量默认注入及环形实时日志缓冲。
+- **会话概览「服务器」区块与 5 个协同 MCP 工具**：在 Antigravity 会话右侧概览面板挂载可折叠「服务器」区块，支持按工作区切换、一键启停/重启、浏览器预览与复制 URL、就地与宽浮窗实时日志及增删改配置；同步提供 `dev_server_list`、`dev_server_configure`、`dev_server_start`、`dev_server_stop`、`dev_server_logs` 协同工具。
+- **跨平台 CDP 自助启用与防撞车让权**：支持自动检测调试端口、Windows PowerShell 5.1 多快捷方式 COM 修补与无损还原、安全重启器及手动启动命令兜底，并与同类插件保持命名空间隔离与和平共存。
+
+### 左侧栏原生中文主面板与滚动修复
+- **左侧栏原生挂载与零公网沙箱延迟**：移除旧版 MCP App HTML 产物、`@modelcontextprotocol/ext-apps` 依赖及私有 `tg_*` 面板工具，改为通过本地 Sidecar 在 Antigravity 左侧栏「自定义」下方常驻挂载原生中文面板（解耦全局总开关）；优先注册原生 `/tiangong` 路由并在宿主路由变更时自动降级纯 DOM 覆层，内容封装于 Shadow DOM 且经编译期 AST 零 `innerHTML` 构建。
+- **修复主面板无法向下滚动**：将唯一滚动容器迁移至 Shadow DOM 内的 `.tg-panel-surface`（避免再被宿主层 `overflow: hidden` 覆盖），补齐原生路由宿主容器的 flex 列布局与视口 `maxHeight` 兜底，并按标准 `scrollbar-color` / `scrollbar-width` 与回退规则渲染滚动条。
+
+### Google Flow 独立配额生图与编辑
+- **纯原生零外挂 `flow-image` 技能与极简路由**：新增按需加载技能 `skills/flow-image/SKILL.md` 及 `rules/AGENTS.md` 生图路由节，默认将图片生成、编辑与 2K/4K 放大路由至 `https://flow.google.com/` 独立订阅配额，避免消耗 Antigravity 主配额。
+- **未登录自动暂停、沙箱垫图与零缓存损耗直显**：由固定 `Model: "flash"` 的 `browser` 子代理单标签页串行执行，精准区分内置浏览器未登录及 `accounts.google.com` 受保护认证域拦截并引导人工登录后用 `send_message` 无缝续跑；支持 `browser_sandbox/uploads/` 单层裸文件名垫图中转、宿主 `BROWSER_HOST_FACTS` 核验、自动归档与会话内零缓存损耗直显预览，任务结束后保持子代理 `idle`。
+
+### 额度守卫与 Swarm 编排增强
+- **周限额软冻结与轻量分流正反馈**：新增多代理周限额软冻结线（`weeklySoftFreezePct`）并明确区分 5h 窗口与周限额文案；清理冗余 `monitor` 开关并收紧看门狗识别与蜂巢图边界；合规放行轻量模型时在独立存储累计分流次数与估算节省额，并在拦截日志页签顶部直观呈现。
+- **Swarm 清零审改闭环与双工作区规范**：取消满轮数带病放行上限，升级为不限硬轮次清零退出、R2+ 扩展复审与测试反证以及大波次干净 L1 终审；补齐 Wave 0 共享文件冻结、`inherit` / `share` 双工作区纪律与防误唤醒约束。
+- **热更新 Sidecar 联动**：空闲热更新时自动优雅退出空闲 Sidecar，存在运行中开发服务时自动避让保留现有进程不中断调试。
+
+### 升级提示
+- 因 `v0.4.1` 热更新白名单尚未包含 `sidecars` 目录，仍停留在旧版 `v0.4.x`（未安装 Sidecar）的用户升级至 `v0.5.0` 时，请先执行一次覆盖安装（`npm run install:plugin` 或解压 Release `tiangong-v0.5.0.zip` 覆盖至插件目录）并重启 Antigravity 以激活 Sidecar；已激活 Sidecar 的实例与后续同大版本均支持包含 Sidecar 与新增技能在内的后台静默热更新。
+
 ## v0.4.1（2026-11-28）
 
 ### 界面优化

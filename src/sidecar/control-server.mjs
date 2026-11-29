@@ -29,7 +29,7 @@ const SIDECAR_ID = 'tiangong-bridge';
 const MAX_BODY_BYTES = 512 * 1024;
 const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.5.0';
 
 function createCodedError(message, code, status = 400, extra = {}) {
   const err = new Error(message);
@@ -140,6 +140,58 @@ function defaultOpenFile(filePath, platform = process.platform) {
  */
 export async function openUrlInBrowser(rawUrl, options = {}) {
   const { url, href } = validateOpenUrl(rawUrl);
+  if (typeof options.openUrlFn === 'function') {
+    await options.openUrlFn(url, href);
+  } else {
+    defaultOpenUrl(href, options.platform || process.platform);
+  }
+  return { opened: true, url };
+}
+
+/**
+ * 严格校验外部链接：仅放行安全 https（或本机环回 http）且禁止控制字符、空白、凭据与引号
+ */
+export function validateExternalUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') {
+    throw createCodedError('外部链接 url 必须是字符串。', 'INVALID_URL', 400);
+  }
+  if (CONTROL_CHAR_REGEX.test(rawUrl) || /["'`]/.test(rawUrl)) {
+    throw createCodedError('外部链接 url 包含非法字符。', 'INVALID_URL', 400);
+  }
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /\s/.test(trimmed)) {
+    throw createCodedError('外部链接 url 不能为空或包含空白字符。', 'INVALID_URL', 400);
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw createCodedError(`外部链接 url 格式无效：${trimmed}`, 'INVALID_URL', 400);
+  }
+
+  if (parsed.username || parsed.password) {
+    throw createCodedError('外部链接 url 不允许包含用户名或密码凭据。', 'INVALID_URL', 400);
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  const isHttps = parsed.protocol === 'https:';
+  const isLoopbackHttp = parsed.protocol === 'http:' && ALLOWED_LOOPBACK_HOSTS.has(host);
+  if (!isHttps && !isLoopbackHttp) {
+    throw createCodedError(`外部链接仅允许 https 协议或本机环回 http：${parsed.protocol}`, 'INVALID_URL', 400);
+  }
+
+  return {
+    url: trimmed,
+    href: parsed.href
+  };
+}
+
+/**
+ * 校验并调用系统默认浏览器打开安全外部链接（用于仓库、Release 页等，严格 shell: false）
+ */
+export async function openExternalUrlInBrowser(rawUrl, options = {}) {
+  const { url, href } = validateExternalUrl(rawUrl);
   if (typeof options.openUrlFn === 'function') {
     await options.openUrlFn(url, href);
   } else {

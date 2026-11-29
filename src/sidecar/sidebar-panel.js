@@ -1,0 +1,757 @@
+/**
+ * 天工（TianGong）左侧栏原生入口与主面板挂载器
+ * - 复用 overview-client.js 建立的 __tiangongNative 共享桥接通道（零重复绑定与监听）
+ * - 锚定左侧栏 a[href="/customizations"] 下方插入独立「天工」入口（常驻不随总开关隐藏）
+ * - 主工作区优先通过宿主 TanStack Router 注册原生 /tiangong 路由（零 /main.js 解析与混淆依赖）
+ * - 若宿主路由结构变化，自动降级为贴合主工作区的纯 DOM 覆层，保证面板始终可用
+ * - 完整主面板封装在 ShadowRoot 内部，通过编译期 AST 零 innerHTML 构建，样式与宿主完全隔离
+ */
+
+import { mountTianGongPanel } from '../ui/app.ts';
+
+(function () {
+  'use strict';
+
+  const native = globalThis.__tiangongNative;
+  if (!native || !native.active || typeof native.callHost !== 'function') {
+    return;
+  }
+
+  const VERSION = '__TIANGONG_CLIENT_VERSION__';
+  const ROUTE_PATH = '/tiangong';
+  const PARENT_ROUTE_ID = '/manager-layout/manager-landing-layout';
+  const ROUTE_ID = '/manager-layout/manager-landing-layout/tiangong';
+  const ROOT_ATTR = 'data-tiangong-root';
+  const STYLE_ATTR = 'data-tiangong-style';
+  const NAV_ROOT_VALUE = 'sidebar-nav';
+  const OVERLAY_ROOT_VALUE = 'panel-overlay';
+  const PAGE_ROOT_VALUE = 'panel-page';
+  const NAV_TESTID = 'tiangong-sidebar-trigger';
+  const CUSTOMIZATIONS_SELECTOR = 'a[href="/customizations"]';
+  const NAV_CONTAINER_SELECTOR = '[data-testid="sidebar-navigation-items"]';
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  const TEMPLATE_AST = typeof __TIANGONG_PANEL_TEMPLATE_AST__ !== 'undefined'
+    ? __TIANGONG_PANEL_TEMPLATE_AST__
+    : [];
+  const STYLES_CSS = typeof __TIANGONG_PANEL_STYLES_CSS__ === 'string'
+    ? __TIANGONG_PANEL_STYLES_CSS__
+    : '';
+  const LOGO_AST = typeof __TIANGONG_LOGO_AST__ !== 'undefined'
+    ? __TIANGONG_LOGO_AST__
+    : null;
+
+  const NAV_STYLE_CSS = `
+.tg-nav-link {
+  text-decoration: none;
+  cursor: pointer;
+  user-select: none;
+}
+.tg-nav-icon {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.tg-nav-icon svg {
+  width: 16px;
+  height: 16px;
+  display: block;
+}
+.tg-nav-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tg-nav-update-pill {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 6px;
+  border-radius: 9999px;
+  font-size: 10px;
+  line-height: 1;
+  font-weight: 600;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--primary, #2563eb) 16%, transparent);
+  color: var(--primary, #2563eb);
+  border: 1px solid color-mix(in srgb, var(--primary, #2563eb) 32%, transparent);
+}
+.tg-nav-overlay {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 260px;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  background: var(--background, #ffffff);
+  color: var(--foreground, #1f2328);
+  overflow: hidden;
+}
+`;
+
+  let disposed = false;
+  let navStyleEl = null;
+  let navLinkEl = null;
+  let navUpdatePillEl = null;
+  let overlayHostEl = null;
+  let routePageEl = null;
+  let mountedPanel = null;
+  let routeInstalled = false;
+  let fallbackOpen = false;
+  let lastPath = typeof location !== 'undefined' ? String(location.pathname || '') : '';
+  let themeObserver = null;
+  let mediaQueryList = null;
+  let mediaQueryListener = null;
+  let updateBadgeTimer = null;
+  let hasAvailableUpdate = false;
+  let latestUpdateVersion = '';
+
+  function appendAstNode(parent, node, doc, inSvg) {
+    if (typeof node === 'string') {
+      parent.appendChild(doc.createTextNode(node));
+      return;
+    }
+    if (!Array.isArray(node) || typeof node[0] !== 'string') return;
+    const tag = node[0];
+    const attrs = node[1];
+    const children = node[2];
+    const nextSvg = Boolean(inSvg) || tag.toLowerCase() === 'svg';
+    const el = nextSvg
+      ? doc.createElementNS(SVG_NS, tag)
+      : doc.createElement(tag);
+    if (attrs && typeof attrs === 'object') {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v !== undefined && v !== null) {
+          el.setAttribute(k, String(v));
+        }
+      }
+    }
+    if (Array.isArray(children)) {
+      for (const child of children) {
+        appendAstNode(el, child, doc, nextSvg);
+      }
+    }
+    parent.appendChild(el);
+  }
+
+  function detectHostTheme() {
+    if (typeof document !== 'undefined') {
+      const rootEl = document.documentElement;
+      if (rootEl) {
+        if (rootEl.classList && rootEl.classList.contains('dark')) return 'dark';
+        if (rootEl.classList && rootEl.classList.contains('light')) return 'light';
+        const attrTheme = String(rootEl.getAttribute('data-theme') || '').toLowerCase();
+        if (attrTheme === 'dark') return 'dark';
+        if (attrTheme === 'light') return 'light';
+        if (typeof getComputedStyle === 'function') {
+          try {
+            const scheme = String(getComputedStyle(rootEl).colorScheme || '').toLowerCase();
+            if (scheme === 'dark') return 'dark';
+            if (scheme === 'light') return 'light';
+          } catch {
+            // 忽略样式计算异常
+          }
+        }
+      }
+      if (document.body && document.body.classList) {
+        if (document.body.classList.contains('dark')) return 'dark';
+        if (document.body.classList.contains('light')) return 'light';
+      }
+    }
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      try {
+        if (window.matchMedia('(prefers-color-scheme: dark)').matches) return 'dark';
+      } catch {
+        // 忽略匹配异常
+      }
+    }
+    return 'light';
+  }
+
+  function syncMountedTheme() {
+    if (!mountedPanel) return;
+    mountedPanel.setTheme(detectHostTheme());
+  }
+
+  function ensureNavStyleInjected() {
+    if (typeof document === 'undefined') return;
+    if (navStyleEl && navStyleEl.isConnected) return;
+    const existing = typeof document.querySelector === 'function'
+      ? document.querySelector('style[' + STYLE_ATTR + '="sidebar-nav"]')
+      : null;
+    if (existing) {
+      navStyleEl = existing;
+      if (navStyleEl.textContent !== NAV_STYLE_CSS) {
+        navStyleEl.textContent = NAV_STYLE_CSS;
+      }
+      return;
+    }
+    const targetParent = document.head || document.documentElement || document.body;
+    if (!targetParent) return;
+    navStyleEl = document.createElement('style');
+    navStyleEl.setAttribute(STYLE_ATTR, 'sidebar-nav');
+    navStyleEl.textContent = NAV_STYLE_CSS;
+    targetParent.appendChild(navStyleEl);
+  }
+
+  function getReactFiber(el) {
+    if (!el || typeof el !== 'object') return null;
+    try {
+      const keys = Object.keys(el);
+      for (let i = 0; i < keys.length; i++) {
+        if (keys[i].startsWith('__reactFiber$')) {
+          return el[keys[i]];
+        }
+      }
+    } catch {
+      // 忽略属性读取异常
+    }
+    return null;
+  }
+
+  function findHostRouter() {
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return null;
+    const anchor =
+      document.querySelector(CUSTOMIZATIONS_SELECTOR) ||
+      document.querySelector(NAV_CONTAINER_SELECTOR) ||
+      (document.querySelector('#root') && document.querySelector('#root').firstElementChild) ||
+      (document.body && document.body.firstElementChild);
+    if (!anchor) return null;
+    let node = getReactFiber(anchor);
+    let steps = 0;
+    while (node && steps < 256) {
+      steps += 1;
+      if (node.tag === 10) {
+        const val = node.memoizedProps && node.memoizedProps.value;
+        if (val && typeof val.navigate === 'function' && typeof val.buildRouteTree === 'function') {
+          return val;
+        }
+      }
+      node = node.return;
+    }
+    return null;
+  }
+
+  function updateSidebarBadge(updateState) {
+    const avail = Boolean(updateState && updateState.status === 'available' && updateState.latestVersion);
+    hasAvailableUpdate = avail;
+    latestUpdateVersion = avail ? String(updateState.latestVersion) : '';
+    if (!navUpdatePillEl) return;
+    if (hasAvailableUpdate) {
+      navUpdatePillEl.textContent = '新版';
+      navUpdatePillEl.title = '发现天工新版本 v' + latestUpdateVersion;
+      navUpdatePillEl.removeAttribute('hidden');
+    } else {
+      navUpdatePillEl.setAttribute('hidden', '');
+    }
+  }
+
+  function mountPanelInto(hostEl) {
+    const instance = mountTianGongPanel(hostEl, {
+      callHost: (method, params, timeoutMs) => native.callHost(method, params, timeoutMs),
+      templateAst: TEMPLATE_AST,
+      stylesCss: STYLES_CSS,
+      version: VERSION,
+      initialTheme: detectHostTheme(),
+      onUpdateStateChange: updateSidebarBadge
+    });
+    mountedPanel = instance;
+    return instance;
+  }
+
+  function updateRoutePageBounds() {
+    if (!routePageEl || !routePageEl.style || typeof window === 'undefined') return;
+    const winH = Number(window.innerHeight || 0);
+    if (!Number.isFinite(winH) || winH <= 0) return;
+    try {
+      if (typeof routePageEl.getBoundingClientRect === 'function') {
+        const rect = routePageEl.getBoundingClientRect();
+        const top = Number.isFinite(rect.top) && rect.top >= 0 && rect.top < winH - 120 ? rect.top : 0;
+        routePageEl.style.maxHeight = Math.max(240, Math.floor(winH - top)) + 'px';
+        return;
+      }
+    } catch {
+      // 忽略测量异常
+    }
+    routePageEl.style.maxHeight = Math.max(240, Math.floor(winH)) + 'px';
+  }
+
+  function TianGongRoutePage() {
+    const React = globalThis.React;
+    const hostRef = React.useRef(null);
+    React.useEffect(() => {
+      const el = hostRef.current;
+      if (!el || disposed) return undefined;
+      routePageEl = el;
+      updateRoutePageBounds();
+      let rafId = null;
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          if (!disposed && routePageEl === el) {
+            updateRoutePageBounds();
+          }
+        });
+      }
+      const instance = mountPanelInto(el);
+      syncNavActiveClass();
+      return () => {
+        if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(rafId);
+        }
+        if (mountedPanel === instance) {
+          mountedPanel = null;
+        }
+        if (routePageEl === el) {
+          routePageEl = null;
+        }
+        try {
+          instance.unmount();
+        } catch {
+          // 忽略卸载异常
+        }
+        syncNavActiveClass();
+      };
+    }, []);
+    return React.createElement('div', {
+      ref: hostRef,
+      [ROOT_ATTR]: PAGE_ROOT_VALUE,
+      style: {
+        display: 'flex',
+        flexDirection: 'column',
+        flex: '1 1 auto',
+        width: '100%',
+        height: '100%',
+        minWidth: 0,
+        minHeight: 0,
+        overflow: 'hidden'
+      }
+    });
+  }
+
+  function tryInstallNativeRoute() {
+    if (routeInstalled) return true;
+    if (
+      typeof globalThis.createFileRoute !== 'function' ||
+      !globalThis.React ||
+      typeof globalThis.React.createElement !== 'function' ||
+      typeof globalThis.React.useEffect !== 'function' ||
+      typeof globalThis.React.useRef !== 'function'
+    ) {
+      return false;
+    }
+    const router = findHostRouter();
+    if (!router || !router.routesById) return false;
+
+    try {
+      const existing = router.routesById[ROUTE_ID];
+      if (existing && typeof existing.update === 'function') {
+        existing.update({ component: TianGongRoutePage });
+        routeInstalled = true;
+        if (typeof location !== 'undefined' && location.pathname === ROUTE_PATH) {
+          void Promise.resolve(router.navigate({ to: '/customizations', replace: true }))
+            .then(() => router.navigate({ to: ROUTE_PATH, replace: true }))
+            .catch(() => {});
+        }
+        return true;
+      }
+
+      const parent = router.routesById[PARENT_ROUTE_ID];
+      if (!parent || !Array.isArray(parent.children) || typeof parent.addChildren !== 'function') {
+        return false;
+      }
+
+      const pending = parent.children.find((r) => r && r.options && r.options.path === ROUTE_PATH);
+      if (pending && typeof pending.update === 'function') {
+        pending.update({ component: TianGongRoutePage });
+      } else {
+        const routeFactory = globalThis.createFileRoute(ROUTE_PATH);
+        if (typeof routeFactory !== 'function') return false;
+        const newRoute = routeFactory({
+          getParentRoute: () => parent,
+          path: ROUTE_PATH,
+          component: TianGongRoutePage
+        });
+        parent.addChildren([...parent.children, newRoute]);
+      }
+
+      router.routeTree = null;
+      if (typeof router.update === 'function' && router.options && router.options.routeTree) {
+        router.update({ routeTree: router.options.routeTree });
+      }
+      routeInstalled = true;
+      if (typeof location !== 'undefined' && location.pathname === ROUTE_PATH && typeof router.load === 'function') {
+        void Promise.resolve(router.load()).catch(() => {});
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function computeSidebarRightPx() {
+    if (typeof window === 'undefined' || !navLinkEl) return 260;
+    try {
+      let cur = navLinkEl.parentElement;
+      const winH = window.innerHeight || 800;
+      let best = 0;
+      while (cur && cur !== document.body && cur !== document.documentElement) {
+        if (typeof cur.getBoundingClientRect === 'function') {
+          const rect = cur.getBoundingClientRect();
+          if (rect.left <= 8 && rect.width >= 160 && rect.width <= 440 && rect.height >= winH * 0.5) {
+            best = Math.round(rect.right);
+            break;
+          }
+        }
+        cur = cur.parentElement;
+      }
+      if (best > 0) return best;
+      if (typeof navLinkEl.getBoundingClientRect === 'function') {
+        const r = navLinkEl.getBoundingClientRect();
+        if (r.right >= 140 && r.right <= 440) return Math.round(r.right + 12);
+      }
+    } catch {
+      // 忽略测量异常
+    }
+    return 260;
+  }
+
+  function updateOverlayBounds() {
+    if (!overlayHostEl || !overlayHostEl.style) return;
+    overlayHostEl.style.left = computeSidebarRightPx() + 'px';
+  }
+
+  function closeFallbackOverlay() {
+    if (!fallbackOpen && !overlayHostEl) return;
+    fallbackOpen = false;
+    if (mountedPanel && overlayHostEl) {
+      const inst = mountedPanel;
+      mountedPanel = null;
+      try {
+        inst.unmount();
+      } catch {
+        // 忽略卸载异常
+      }
+    }
+    if (overlayHostEl && typeof overlayHostEl.remove === 'function') {
+      overlayHostEl.remove();
+    }
+    overlayHostEl = null;
+    syncNavActiveClass();
+  }
+
+  function openFallbackOverlay() {
+    if (disposed || typeof document === 'undefined' || !document.body) return;
+    if (fallbackOpen && overlayHostEl && overlayHostEl.isConnected) {
+      updateOverlayBounds();
+      syncNavActiveClass();
+      return;
+    }
+    closeFallbackOverlay();
+    ensureNavStyleInjected();
+    overlayHostEl = document.createElement('div');
+    overlayHostEl.className = 'tg-nav-overlay';
+    overlayHostEl.setAttribute(ROOT_ATTR, OVERLAY_ROOT_VALUE);
+    overlayHostEl.setAttribute('data-testid', 'tiangong-fallback-overlay');
+    updateOverlayBounds();
+    document.body.appendChild(overlayHostEl);
+    fallbackOpen = true;
+    mountPanelInto(overlayHostEl);
+    syncNavActiveClass();
+  }
+
+  function isPanelActive() {
+    if (fallbackOpen && overlayHostEl && overlayHostEl.isConnected) return true;
+    return typeof location !== 'undefined' && location.pathname === ROUTE_PATH;
+  }
+
+  function syncNavActiveClass() {
+    if (!navLinkEl) return;
+    const active = isPanelActive();
+    navLinkEl.className =
+      'tg-nav-link flex w-full items-center justify-start h-8 min-w-0 gap-1.5 px-2 py-1 rounded-lg text-secondary-foreground hover:bg-sidebar-muted transition-colors duration-150' +
+      (active ? ' bg-sidebar-muted text-foreground font-medium' : '');
+    if (active) {
+      navLinkEl.setAttribute('aria-current', 'page');
+    } else {
+      navLinkEl.removeAttribute('aria-current');
+    }
+  }
+
+  function openPanel() {
+    if (disposed) return;
+    if (!routeInstalled) {
+      tryInstallNativeRoute();
+    }
+    const router = routeInstalled ? findHostRouter() : null;
+    if (routeInstalled && router && typeof router.navigate === 'function') {
+      closeFallbackOverlay();
+      void Promise.resolve(router.navigate({ to: ROUTE_PATH }))
+        .then(() => {
+          syncNavActiveClass();
+        })
+        .catch(() => {
+          openFallbackOverlay();
+        });
+      return;
+    }
+    openFallbackOverlay();
+  }
+
+  function buildSidebarLink() {
+    const link = document.createElement('a');
+    link.setAttribute('href', ROUTE_PATH);
+    link.setAttribute(ROOT_ATTR, NAV_ROOT_VALUE);
+    link.setAttribute('data-testid', NAV_TESTID);
+
+    const iconWrap = document.createElement('span');
+    iconWrap.className = 'tg-nav-icon';
+    iconWrap.setAttribute('aria-hidden', 'true');
+    if (LOGO_AST) {
+      appendAstNode(iconWrap, LOGO_AST, document, true);
+    }
+    link.appendChild(iconWrap);
+
+    const label = document.createElement('span');
+    label.className = 'tg-nav-label truncate';
+    label.textContent = '天工';
+    link.appendChild(label);
+
+    const pill = document.createElement('span');
+    pill.className = 'tg-nav-update-pill';
+    pill.setAttribute('data-testid', 'tiangong-sidebar-update-badge');
+    pill.setAttribute('hidden', '');
+    link.appendChild(pill);
+    navUpdatePillEl = pill;
+
+    link.addEventListener('click', (event) => {
+      if (!event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey && event.button === 0) {
+        event.preventDefault();
+        openPanel();
+      }
+    });
+
+    navLinkEl = link;
+    if (hasAvailableUpdate) {
+      updateSidebarBadge({ status: 'available', latestVersion: latestUpdateVersion });
+    }
+    syncNavActiveClass();
+    return link;
+  }
+
+  function syncSidebarAndRoute() {
+    if (disposed || typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
+
+    const currentPath = typeof location !== 'undefined' ? String(location.pathname || '') : '';
+    if (currentPath !== lastPath) {
+      lastPath = currentPath;
+      if (fallbackOpen && currentPath !== ROUTE_PATH) {
+        closeFallbackOverlay();
+      }
+    }
+
+    ensureNavStyleInjected();
+    if (!routeInstalled) {
+      tryInstallNativeRoute();
+    }
+
+    const customizations = document.querySelector(CUSTOMIZATIONS_SELECTOR);
+    const navContainer = customizations ? null : document.querySelector(NAV_CONTAINER_SELECTOR);
+    const targetParent = (customizations && customizations.parentElement) || navContainer;
+    if (!targetParent) return;
+
+    if (!navLinkEl) {
+      const existing = document.querySelector('[' + ROOT_ATTR + '="' + NAV_ROOT_VALUE + '"]');
+      if (existing && typeof existing.remove === 'function') {
+        existing.remove();
+      }
+      buildSidebarLink();
+    }
+
+    // 仅当尚未挂载到目标容器时插入，绝不与同容器内其他插件反复抢占 nextSibling
+    if (navLinkEl.parentNode !== targetParent) {
+      if (customizations && customizations.parentElement === targetParent) {
+        targetParent.insertBefore(navLinkEl, customizations.nextSibling || null);
+      } else {
+        targetParent.appendChild(navLinkEl);
+      }
+    }
+
+    syncNavActiveClass();
+    if (fallbackOpen) {
+      updateOverlayBounds();
+    }
+  }
+
+  function onWindowKeyDown(event) {
+    if (disposed || !fallbackOpen || !event || event.key !== 'Escape') return;
+    if (mountedPanel && typeof mountedPanel.hasOpenDialog === 'function' && mountedPanel.hasOpenDialog()) {
+      return;
+    }
+    closeFallbackOverlay();
+  }
+
+  function onDocumentClickCapture(event) {
+    if (disposed || !fallbackOpen || !event || !event.target) return;
+    const target = event.target;
+    if (overlayHostEl && typeof overlayHostEl.contains === 'function' && overlayHostEl.contains(target)) {
+      return;
+    }
+    if (navLinkEl && typeof navLinkEl.contains === 'function' && navLinkEl.contains(target)) {
+      return;
+    }
+    const anchor = typeof target.closest === 'function' ? target.closest('a[href]') : null;
+    if (anchor) {
+      closeFallbackOverlay();
+    }
+  }
+
+  function onWindowResize() {
+    if (fallbackOpen) {
+      updateOverlayBounds();
+    }
+    if (routePageEl) {
+      updateRoutePageBounds();
+    }
+  }
+
+  function disposeSidebarPanel() {
+    if (disposed) return;
+    disposed = true;
+
+    if (updateBadgeTimer) {
+      clearTimeout(updateBadgeTimer);
+      updateBadgeTimer = null;
+    }
+    if (themeObserver && typeof themeObserver.disconnect === 'function') {
+      try {
+        themeObserver.disconnect();
+      } catch {
+        // 忽略断开异常
+      }
+      themeObserver = null;
+    }
+    if (mediaQueryList && mediaQueryListener && typeof mediaQueryList.removeEventListener === 'function') {
+      try {
+        mediaQueryList.removeEventListener('change', mediaQueryListener);
+      } catch {
+        // 忽略移除异常
+      }
+    }
+    mediaQueryList = null;
+    mediaQueryListener = null;
+
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('keydown', onWindowKeyDown);
+      window.removeEventListener('resize', onWindowResize);
+    }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('click', onDocumentClickCapture, true);
+    }
+
+    closeFallbackOverlay();
+
+    if (mountedPanel) {
+      const inst = mountedPanel;
+      mountedPanel = null;
+      try {
+        inst.unmount();
+      } catch {
+        // 忽略卸载异常
+      }
+    }
+
+    if (navLinkEl && typeof navLinkEl.remove === 'function') {
+      navLinkEl.remove();
+    }
+    navLinkEl = null;
+    navUpdatePillEl = null;
+
+    if (navStyleEl && typeof navStyleEl.remove === 'function') {
+      navStyleEl.remove();
+    }
+    navStyleEl = null;
+
+    if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+      for (const node of document.querySelectorAll(
+        '[' + ROOT_ATTR + '="' + NAV_ROOT_VALUE + '"], [' + ROOT_ATTR + '="' + OVERLAY_ROOT_VALUE + '"], style[' + STYLE_ATTR + '="sidebar-nav"]'
+      )) {
+        if (node && typeof node.remove === 'function') node.remove();
+      }
+    }
+
+    if (native.panel && native.panel.version === VERSION) {
+      delete native.panel;
+    }
+  }
+
+  native.registerCleanup(disposeSidebarPanel);
+  native.registerOwnNode(() => navLinkEl);
+  native.registerOwnNode(() => navStyleEl);
+  native.registerOwnNode(() => overlayHostEl);
+  native.registerOwnNode(() => routePageEl);
+  native.registerSync(syncSidebarAndRoute);
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('keydown', onWindowKeyDown);
+    window.addEventListener('resize', onWindowResize);
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('click', onDocumentClickCapture, true);
+  }
+
+  if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.documentElement) {
+    themeObserver = new MutationObserver(() => {
+      syncMountedTheme();
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'style', 'data-theme']
+    });
+  }
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    try {
+      mediaQueryList = window.matchMedia('(prefers-color-scheme: dark)');
+      mediaQueryListener = () => syncMountedTheme();
+      if (typeof mediaQueryList.addEventListener === 'function') {
+        mediaQueryList.addEventListener('change', mediaQueryListener);
+      }
+    } catch {
+      // 忽略媒体查询异常
+    }
+  }
+
+  native.panel = {
+    version: VERSION,
+    open: openPanel,
+    close: closeFallbackOverlay,
+    isOpen: isPanelActive,
+    getMode: () => (routeInstalled ? 'native-route' : 'fallback-overlay'),
+    syncSidebar: syncSidebarAndRoute
+  };
+
+  syncSidebarAndRoute();
+
+  // 延迟读取本地缓存更新状态（零公网请求），如有待装新版则在侧栏展示「新版」徽章
+  updateBadgeTimer = setTimeout(() => {
+    updateBadgeTimer = null;
+    if (disposed) return;
+    void native.callHost('panel.getState', {}).then((res) => {
+      if (!disposed && res && res.updateState) {
+        updateSidebarBadge(res.updateState);
+      }
+    }).catch(() => {});
+  }, 1500);
+  if (updateBadgeTimer && typeof updateBadgeTimer.unref === 'function') {
+    updateBadgeTimer.unref();
+  }
+})();

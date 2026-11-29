@@ -75,7 +75,7 @@
                   <div class="field-row switch-row">
                     <div class="field-meta">
                       <label for="quota-enabled">启用 Gemini 低配额自动收尾</label>
-                      <span id="quota-enabled-hint" class="hint">只读 agy-powertools 采样；采样过期自动放行，逃生口 <code>#continue</code></span>
+                      <span id="quota-enabled-hint" class="hint">只读 Powertools 额度采样；采样过期自动放行，逃生口 <code>#continue</code></span>
                     </div>
                     <input id="quota-enabled" name="quota.enabled" type="checkbox" switch aria-describedby="quota-enabled-hint">
                   </div>
@@ -347,7 +347,7 @@
                   <div class="field-row switch-row">
                     <div class="field-meta">
                       <label for="ds-auto-cdp">未检测到调试端口时自动修补并引导重启</label>
-                      <span id="ds-auto-cdp-hint" class="hint">若检测到 agy-powertools 近期已处理将自动让权防撞车</span>
+                      <span id="ds-auto-cdp-hint" class="hint">若检测到 Powertools 近期已处理将自动让权防撞车</span>
                     </div>
                     <input id="ds-auto-cdp" name="devServers.autoEnableCdp" type="checkbox" switch aria-describedby="ds-auto-cdp-hint">
                   </div>
@@ -559,7 +559,5 @@
     <div id="logs-status-msg" class="logs-status-msg" role="status" aria-live="polite"></div>
     <div id="logs-viewer" class="logs-viewer" role="log" tabindex="0"></div>
   </dialog>
-
-  <script type="module">/* __TIANGONG_JS__ */</script>
 </body>
 </html>

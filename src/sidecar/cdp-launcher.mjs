@@ -32,7 +32,7 @@ const RELAUNCH_JOB_FILENAME = 'relaunch-job.json';
 const RELAUNCH_ACK_FILENAME = 'relaunch-ack.json';
 
 const POWERTOOLS_YIELD_WINDOW_MS = 120 * 1000;
-const DEFAULT_INSTALL_GRACE_MS = 5 * 60 * 1000;
+const DEFAULT_INSTALL_GRACE_MS = 0;
 const DEFAULT_PROMPT_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_AUTO_RELAUNCH_COOLDOWN_MS = 120 * 1000;
 const DEFAULT_MAX_AUTO_RELAUNCH_ATTEMPTS = 2;
@@ -41,7 +41,7 @@ const JOB_TTL_MS = 60 * 1000;
 
 const CONFIRM_PROMPT_TITLE = '天工 - 启用调试端口';
 const CONFIRM_PROMPT_MESSAGE =
-  '天工需要启用调试端口以在概览面板显示服务器管理，是否现在重启 Antigravity？（当前对话记录会自动保留）';
+  '天工需要启用调试端口以挂载左侧栏天工面板与概览服务器管理，是否现在重启 Antigravity？（当前对话记录会自动保留）';
 
 const PS_PATCH_SHORTCUTS_SCRIPT = [
   "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",

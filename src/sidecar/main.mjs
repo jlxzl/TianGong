@@ -7,8 +7,8 @@
  */
 
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmodSync, mkdirSync, statSync, unlinkSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { getPluginDataDir, getSettingsPath, loadSettings } from '../core/settings.mjs';
@@ -18,7 +18,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.5.0';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 
 function readFileFingerprint(filePath) {
@@ -47,11 +47,25 @@ function writeRuntimeRecord(runtimeFile, payload) {
   }
 }
 
+function resolveDefaultPluginRoot() {
+  if (process.env.PLUGIN_ROOT) return resolve(process.env.PLUGIN_ROOT);
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, '..'),
+    resolve(here, '../..')
+  ];
+  for (const dir of candidates) {
+    if (existsSync(join(dir, 'plugin.json'))) return dir;
+  }
+  return candidates[0];
+}
+
 /**
  * 启动天工 Native Bridge Sidecar（可供测试直接导入编程式启停）
  */
 export async function startSidecar(options = {}) {
   const dataDir = getPluginDataDir(options.dataDir);
+  const pluginRoot = options.pluginRoot || resolveDefaultPluginRoot();
   const version = typeof options.version === 'string' && options.version
     ? options.version
     : FALLBACK_VERSION;
@@ -89,10 +103,13 @@ export async function startSidecar(options = {}) {
 
   cdpBridge = createCdpBridge({
     dataDir,
+    pluginRoot,
     version,
     supervisor,
     getSettings: () => currentSettings,
     isOverviewEnabled: () => isOverviewPanelEnabled(currentSettings),
+    onSettingsUpdated: () => reloadSettings(),
+    onRequestSelfRestart: () => shutdown('self-update'),
     ...(options.cdpBridgeOptions || {})
   });
 
@@ -101,9 +118,7 @@ export async function startSidecar(options = {}) {
     const run = reloadChain.then(async () => {
       currentSettings = loadSettings({ dataDir });
       lastSettingsFingerprint = readFileFingerprint(settingsPath);
-      const enabled = isOverviewPanelEnabled(currentSettings);
-      await cdpBridge.syncMountState(enabled);
-      return enabled;
+      return cdpBridge.syncSettings();
     });
     reloadChain = run.catch(() => {});
     return run;

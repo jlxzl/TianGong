@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -14,6 +15,8 @@ import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
+import { appendEvent } from '../src/core/events.mjs';
+import { readRoutingStats, recordLightweightRoute } from '../src/core/routing-stats.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
 import { requestSidecar } from '../src/core/sidecar-client.mjs';
 import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
@@ -244,7 +247,7 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
   class MockNode {
     constructor(tagName) {
       this.tagName = String(tagName || '').toUpperCase();
-      this.nodeType = 1;
+      this.nodeType = this.tagName === '#TEXT' ? 3 : 1;
       this.attributes = new Map();
       this.children = [];
       this.parentNode = null;
@@ -256,10 +259,66 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
       this.type = '';
       this.placeholder = '';
       this.title = '';
+      this.open = false;
       this.scrollHeight = 100;
       this.scrollTop = 100;
       this.clientHeight = 100;
       this._textContent = '';
+      this.shadowRoot = null;
+      this.validity = { badInput: false, rangeUnderflow: false, rangeOverflow: false };
+      this.dataset = new Proxy({}, {
+        get: (_t, prop) => {
+          const key = `data-${String(prop).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
+          return this.attributes.get(key);
+        },
+        set: (_t, prop, val) => {
+          const key = `data-${String(prop).replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
+          this.attributes.set(key, String(val));
+          return true;
+        }
+      });
+      this.classList = {
+        add: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) if (n) set.add(n);
+          this.className = [...set].join(' ');
+        },
+        remove: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          this.className = [...set].join(' ');
+        },
+        contains: (n) => this.className.split(/\s+/).filter(Boolean).includes(n),
+        toggle: (n, force) => {
+          const has = this.classList.contains(n);
+          const next = force === undefined ? !has : Boolean(force);
+          if (next) this.classList.add(n);
+          else this.classList.remove(n);
+          return next;
+        }
+      };
+    }
+    get id() {
+      return this.attributes.get('id') || '';
+    }
+    set id(v) {
+      this.attributes.set('id', String(v || ''));
+    }
+    get parentElement() {
+      return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 ? (this.parentNode.children[idx + 1] || null) : null;
+    }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === documentElement) return true;
+        cur = cur.parentNode || cur.host || null;
+      }
+      return false;
     }
     get className() {
       return this.attributes.get('class') || '';
@@ -279,13 +338,68 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
       return this.children[0] || null;
     }
     get firstElementChild() {
-      return this.children[0] || null;
+      return this.children.find((c) => c.nodeType === 1) || null;
     }
     setAttribute(k, v) {
       this.attributes.set(k, String(v));
+      if (k === 'type') this.type = String(v);
+      if (k === 'value') this.value = String(v);
+      if (k === 'placeholder') this.placeholder = String(v);
+      if (k === 'disabled') this.disabled = true;
+    }
+    removeAttribute(k) {
+      this.attributes.delete(k);
+      if (k === 'disabled') this.disabled = false;
+    }
+    hasAttribute(k) {
+      return this.attributes.has(k);
+    }
+    toggleAttribute(k, force) {
+      const has = this.attributes.has(k);
+      const next = force === undefined ? !has : Boolean(force);
+      if (next) this.setAttribute(k, '');
+      else this.removeAttribute(k);
+      return next;
     }
     getAttribute(k) {
       return this.attributes.has(k) ? this.attributes.get(k) : null;
+    }
+    attachShadow() {
+      const sr = new MockNode('#SHADOW');
+      sr.host = this;
+      sr.activeElement = null;
+      sr.getElementById = (id) => sr.querySelector(`#${id}`);
+      this.shadowRoot = sr;
+      return sr;
+    }
+    showModal() {
+      this.open = true;
+    }
+    close() {
+      this.open = false;
+      for (const fn of this.listeners.get('close') || []) fn({ target: this });
+    }
+    focus() {}
+    select() {}
+    scrollIntoView() {}
+    getBoundingClientRect() {
+      return this._rect || { left: 0, top: 0, right: 240, bottom: 32, width: 240, height: 32 };
+    }
+    contains(target) {
+      let cur = target;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode || null;
+      }
+      return false;
+    }
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (cur.nodeType === 1 && cur.matchesSelector(sel)) return cur;
+        cur = cur.parentNode || null;
+      }
+      return null;
     }
     appendChild(child) {
       if (child.tagName === '#FRAGMENT') {
@@ -297,6 +411,15 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
       if (child.parentNode) child.remove();
       child.parentNode = this;
       this.children.push(child);
+      return child;
+    }
+    insertBefore(child, refNode) {
+      if (!refNode) return this.appendChild(child);
+      if (child.parentNode) child.remove();
+      const idx = this.children.indexOf(refNode);
+      if (idx < 0) return this.appendChild(child);
+      child.parentNode = this;
+      this.children.splice(idx, 0, child);
       return child;
     }
     removeChild(child) {
@@ -325,21 +448,38 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
       this.listeners.get(type)?.delete(fn);
     }
     matchesSelector(sel) {
+      if (this.nodeType !== 1) return false;
       const s = sel.trim();
-      const tagAttr = s.match(/^([a-zA-Z0-9_-]*)\[([a-zA-Z0-9_-]+)="([^"]+)"\]$/);
-      if (tagAttr) {
-        const [, tag, attr, val] = tagAttr;
-        if (tag && this.tagName !== tag.toUpperCase()) return false;
-        return this.getAttribute(attr) === val;
+      if (s.startsWith('#')) {
+        return this.getAttribute('id') === s.slice(1);
       }
-      return false;
+      const tagMatch = s.match(/^([a-zA-Z0-9_-]*)/);
+      const tag = tagMatch ? tagMatch[1] : '';
+      if (tag && this.tagName !== tag.toUpperCase()) return false;
+      const rest = s.slice(tag.length);
+      if (!rest) return Boolean(tag);
+      const attrRegex = /\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g;
+      let matchedAny = false;
+      let consumed = '';
+      let m;
+      while ((m = attrRegex.exec(rest)) !== null) {
+        matchedAny = true;
+        consumed += m[0];
+        const [, attr, val] = m;
+        if (val === undefined) {
+          if (!this.hasAttribute(attr)) return false;
+        } else if (this.getAttribute(attr) !== val) {
+          return false;
+        }
+      }
+      return matchedAny && consumed === rest;
     }
     querySelectorAll(selector) {
       const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
       const found = [];
       const walk = (node) => {
         for (const c of node.children) {
-          if (parts.some((p) => c.matchesSelector(p))) {
+          if (c.nodeType === 1 && parts.some((p) => c.matchesSelector(p))) {
             found.push(c);
           }
           walk(c);
@@ -361,6 +501,20 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
 
   const rootEl = new MockNode('div');
   rootEl.setAttribute('id', 'root');
+
+  const sidebarNav = new MockNode('nav');
+  sidebarNav.setAttribute('data-testid', 'sidebar-navigation-items');
+  sidebarNav._rect = { left: 0, top: 0, right: 248, bottom: 800, width: 248, height: 800 };
+  const customizationsLink = new MockNode('a');
+  customizationsLink.setAttribute('href', '/customizations');
+  customizationsLink.textContent = '自定义';
+  const otherNavLink = new MockNode('a');
+  otherNavLink.setAttribute('href', '/c/conv-other');
+  otherNavLink.textContent = '其他会话';
+  sidebarNav.appendChild(customizationsLink);
+  sidebarNav.appendChild(otherNavLink);
+  rootEl.appendChild(sidebarNav);
+
   const overviewPanel = new MockNode('div');
   overviewPanel.setAttribute('data-testid', 'overview-panel');
   const otherPluginSection = new MockNode('section');
@@ -395,19 +549,34 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
 
   const storage = new Map();
   const winListeners = new Map();
+  const docListeners = new Map();
   const origPushState = () => 'orig-push';
   const origReplaceState = () => 'orig-replace';
 
   const documentObj = {
     title,
+    hidden: false,
     head,
     body,
     documentElement,
     createElement: (tag) => new MockNode(tag),
+    createElementNS: (_ns, tag) => new MockNode(tag),
+    createTextNode: (text) => {
+      const n = new MockNode('#TEXT');
+      n._textContent = String(text ?? '');
+      return n;
+    },
     createDocumentFragment: () => new MockNode('#FRAGMENT'),
-    getElementById: (id) => (id === 'root' ? rootEl : null),
+    getElementById: (id) => documentElement.querySelector(`#${id}`),
     querySelector: (sel) => documentElement.querySelector(sel),
-    querySelectorAll: (sel) => documentElement.querySelectorAll(sel)
+    querySelectorAll: (sel) => documentElement.querySelectorAll(sel),
+    addEventListener: (type, fn) => {
+      if (!docListeners.has(type)) docListeners.set(type, new Set());
+      docListeners.get(type).add(fn);
+    },
+    removeEventListener: (type, fn) => {
+      docListeners.get(type)?.delete(fn);
+    }
   };
 
   const historyObj = {
@@ -416,6 +585,11 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
   };
 
   const windowObj = {
+    innerHeight: 800,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
     addEventListener: (type, fn) => {
       if (!winListeners.has(type)) winListeners.set(type, new Set());
       winListeners.get(type).add(fn);
@@ -425,10 +599,12 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
     }
   };
 
+  const observers = [];
   class MockMutationObserver {
     constructor(cb) {
       this.cb = cb;
       this.disconnected = false;
+      observers.push(this);
     }
     observe() {}
     disconnect() {
@@ -442,17 +618,28 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
     historyObj,
     origPushState,
     origReplaceState,
+    rootEl,
+    sidebarNav,
+    customizationsLink,
+    otherNavLink,
     overviewPanel,
     otherPluginSection,
     head,
     body,
     storage,
+    winListeners,
+    docListeners,
     locationObj: { pathname },
     localStorageObj: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => { storage.set(k, String(v)); }
     },
     MutationObserver: MockMutationObserver,
+    triggerMutations: (records) => {
+      for (const obs of observers) {
+        if (!obs.disconnected) obs.cb(records);
+      }
+    },
     sshRemote
   };
 }
@@ -949,18 +1136,30 @@ test('cdp-bridge: 模拟 CDP 服务发现 Hub 页面、绑定 __tiangongHost、�
     ));
     assert.ok(pushedEvent);
 
-    // 关闭挂载开关后应移除新文档脚本并调用 dispose()
-    await bridge.syncMountState(false);
+    // 关闭 overviewPanelEnabled 并调用 syncSettings() 后：CDP 会话继续常驻（不断开），仅广播 settings-changed
+    saveSettings({ modules: { devServers: { overviewPanelEnabled: false } } }, { dataDir });
+    const overviewEnabledAfter = await bridge.syncSettings();
+    assert.equal(overviewEnabledAfter, false);
+    assert.equal(bridge.getStatus().attachedWindows, 1, '关闭概览面板开关不得断开 CDP 常驻连接');
+    const settingsChangedEvent = await waitFor(() => mockCdp.receivedCommands.find(
+      (c) => c.method === 'Runtime.evaluate' &&
+        String(c.params?.expression || '').includes('"event":"settings-changed"') &&
+        String(c.params?.expression || '').includes('"enabled":false')
+    ));
+    assert.ok(settingsChangedEvent, '应广播 enabled:false 让前端仅卸载右侧概览区块');
+
+    // 停机 stop() 时才移除新文档脚本并调用 dispose()
+    await bridge.stop();
     assert.equal(bridge.getStatus().attachedWindows, 0);
     assert.ok(
       mockCdp.receivedCommands.some((c) => c.method === 'Page.removeScriptToEvaluateOnNewDocument'),
-      '卸载时应移除 addScriptToEvaluateOnNewDocument'
+      '停机卸载时应移除 addScriptToEvaluateOnNewDocument'
     );
     assert.ok(
       mockCdp.receivedCommands.some(
         (c) => c.method === 'Runtime.evaluate' && String(c.params?.expression || '').includes('__tiangongNative?.dispose?.()')
       ),
-      '卸载时应调用 __tiangongNative.dispose()'
+      '停机卸载时应调用 __tiangongNative.dispose()'
     );
   } finally {
     await bridge.stop();
@@ -968,6 +1167,148 @@ test('cdp-bridge: 模拟 CDP 服务发现 Hub 页面、绑定 __tiangongHost、�
     await mockCdp.close();
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(wsDir, { recursive: true, force: true });
+  }
+});
+
+test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎报、服务器状态与安全外部链接校验', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-cdp-panel-rpc-'));
+  const portFile = join(dataDir, 'DevToolsActivePort');
+  const mockCdp = createMockCdpServer();
+  const cdpPort = await mockCdp.start();
+  writeFileSync(portFile, `${cdpPort}\n/devtools/browser/mock\n`, 'utf8');
+
+  appendEvent({
+    ts: 1795800001000,
+    event: 'PreToolUse',
+    rule: 'block_3p_model_switch',
+    action: 'deny',
+    conversationId: 'c-panel',
+    target: 'swarm.model',
+    reason: 'test-panel-event',
+    estimatedSavedUsd: 1.25
+  }, { dataDir });
+  recordLightweightRoute({
+    family: 'hydrogen',
+    tool: 'swarmAdd',
+    count: 2,
+    estimatedSavedUsd: 0.27,
+    now: 1795800002000
+  }, { dataDir });
+
+  const openedExternal = [];
+  let settingsSyncCalls = 0;
+  const supervisor = createServerSupervisor({ dataDir });
+  const bridge = createCdpBridge({
+    dataDir,
+    version: '0.5.0-panel',
+    supervisor,
+    portFile,
+    pollIntervalMs: 100,
+    openUrlFn: async (u) => { openedExternal.push(u); },
+    onSettingsUpdated: () => { settingsSyncCalls += 1; },
+    cdpActions: {
+      configureLaunchers: async () => ({ updated: ['a.lnk'], patchedCount: 1 }),
+      restoreLaunchers: async () => ({ restored: ['a.lnk'] }),
+      manualLaunchCommand: () => '"Antigravity.exe" --remote-debugging-port=0',
+      scheduleRelaunchWithDebugPort: async () => ({ scheduled: true, target: 'Antigravity.exe' }),
+      verifyRelaunchStarted: async () => ({ ok: false, blocked: true, reason: 'ack-timeout-blocked-24h' }),
+      getLauncherStatus: () => ({ patchedLaunchers: ['a.lnk'], blockedUntil: 0, autoRelaunchAttempts: 0 })
+    },
+    recordDebugPortReadyFn: () => {},
+    maybeActivateCdpFn: async () => ({ action: 'skipped', patched: [] })
+  });
+
+  async function invokeRpc(id, method, params = {}) {
+    mockCdp.emitBindingCall('__tiangongHost', { id, method, params });
+    const evalCmd = await waitFor(() => mockCdp.receivedCommands.find(
+      (c) => c.method === 'Runtime.evaluate' && String(c.params?.expression || '').includes(`"id":"${id}"`)
+    ));
+    const match = evalCmd.params.expression.match(/globalThis\.__tiangongReceive\?\.\((.*)\)$/);
+    assert.ok(match, `应返回合法的 __tiangongReceive 调用：${id}`);
+    return JSON.parse(match[1]);
+  }
+
+  try {
+    bridge.start();
+    await waitFor(() => bridge.getStatus().attachedWindows === 1);
+
+    const stateMsg = await invokeRpc('p-state-1', 'panel.getState', {});
+    assert.equal(stateMsg.ok, true);
+    assert.equal(stateMsg.result.settings.autoUpdate.autoCheckOnStart, true);
+    assert.equal(stateMsg.result.routingStats.lightweightRoutes, 2);
+    assert.equal(stateMsg.result.events.length, 1);
+
+    const saveMsg = await invokeRpc('p-save-1', 'panel.saveSettings', {
+      patch: {
+        modules: {
+          quotaGuard: {
+            quota: { singleSession5hWindDownPct: 4 },
+            modelRouting: { roles: { monitor: 'gemini-3.8-flash-low' } }
+          }
+        }
+      }
+    });
+    assert.equal(saveMsg.ok, true);
+    assert.equal(saveMsg.result.settings.modules.quotaGuard.quota.singleSession5hWindDownPct, 4);
+    assert.equal(saveMsg.result.settings.modules.quotaGuard.modelRouting.roles.monitor, 'gemini-3.8-flash-low');
+    assert.equal(settingsSyncCalls, 1);
+
+    const resetMsg = await invokeRpc('p-reset-1', 'panel.resetSettings', {});
+    assert.equal(resetMsg.ok, true);
+    assert.equal(resetMsg.result.settings.modules.quotaGuard.modelRouting.roles.monitor, 'gemini-4-hydrogen-low');
+    assert.equal(settingsSyncCalls, 2);
+
+    const eventsMsg = await invokeRpc('p-events-1', 'panel.getEvents', { event: 'PreToolUse', action: 'deny' });
+    assert.equal(eventsMsg.ok, true);
+    assert.equal(eventsMsg.result.events.length, 1);
+    assert.equal(eventsMsg.result.totalSavedUsd, 1.25);
+
+    const clearDefault = await invokeRpc('p-clear-1', 'panel.clearEvents', {});
+    assert.equal(clearDefault.ok, true);
+    assert.equal(clearDefault.result.cleared, true);
+    assert.equal(clearDefault.result.routingStats.lightweightRoutes, 2, '默认清空日志应保留合规轻量分流统计');
+
+    const clearAll = await invokeRpc('p-clear-2', 'panel.clearEvents', { resetRoutingStats: true });
+    assert.equal(clearAll.ok, true);
+    assert.equal(clearAll.result.cleared, true);
+    assert.equal(clearAll.result.routingStats.lightweightRoutes, 0);
+    assert.equal(readRoutingStats({ dataDir }).lightweightRoutes, 0);
+
+    // 制造同名目录占用 routing-stats.json，验证 panel.clearEvents 不得谎报成功
+    rmSync(join(dataDir, 'routing-stats.json'), { force: true });
+    mkdirSync(join(dataDir, 'routing-stats.json'), { recursive: true });
+    const clearFail = await invokeRpc('p-clear-fail', 'panel.clearEvents', { resetRoutingStats: true });
+    assert.equal(clearFail.ok, true);
+    assert.equal(clearFail.result.cleared, false);
+    rmSync(join(dataDir, 'routing-stats.json'), { recursive: true, force: true });
+
+    const statusMsg = await invokeRpc('p-ds-status', 'panel.devServersStatus', {});
+    assert.equal(statusMsg.ok, true);
+    assert.equal(statusMsg.result.sidecarReady, true);
+    assert.equal(statusMsg.result.health.cdp.attachedWindows, 1);
+    assert.match(statusMsg.result.manualCommand, /--remote-debugging-port=0/);
+
+    const cdpPatch = await invokeRpc('p-cdp-patch', 'panel.devServersCdpAction', { action: 'patchLaunchers' });
+    assert.equal(cdpPatch.ok, true);
+    assert.equal(cdpPatch.result.patchedCount, 1);
+
+    const cdpBlocked = await invokeRpc('p-cdp-relaunch', 'panel.devServersCdpAction', { action: 'relaunchWithCdp' });
+    assert.equal(cdpBlocked.ok, true);
+    assert.equal(cdpBlocked.result.ok, false);
+    assert.equal(cdpBlocked.result.verified?.blocked, true);
+
+    const openOk = await invokeRpc('p-open-ext-ok', 'panel.openExternalUrl', { url: 'https://github.com/jlxzl/TianGong' });
+    assert.equal(openOk.ok, true);
+    assert.deepEqual(openedExternal, ['https://github.com/jlxzl/TianGong']);
+
+    const openBad = await invokeRpc('p-open-ext-bad', 'panel.openExternalUrl', { url: 'javascript:alert(1)' });
+    assert.equal(openBad.ok, false);
+    assert.equal(openBad.code, 'INVALID_URL');
+  } finally {
+    await bridge.stop();
+    await supervisor.stopAll();
+    await mockCdp.close();
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });
 
@@ -1098,7 +1439,33 @@ test('overview-client.js: 语法、零 innerHTML、全 .tg-srv- 类名隔离门�
 
   const logToggleBtn = await waitFor(() => mountedSec.querySelector('[data-tg-action="toggle-log"]'));
   assert.ok(logToggleBtn, '应渲染服务行日志展开入口');
-  for (const fn of logToggleBtn.listeners.get('click') || []) fn();
+
+  // 回归：自身子树与外部无关 DOM 变动触发 MutationObserver 时，不得重建服务行节点（避免悬停阴影闪烁）
+  const listCallsBeforeMutation = hostCalls.filter((c) => c.method === 'servers.list').length;
+  dom.triggerMutations([{ target: mountedSec }]);
+  dom.triggerMutations([{ target: dom.otherPluginSection }]);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(
+    mountedSec.querySelector('[data-tg-action="toggle-log"]'),
+    logToggleBtn,
+    '无关 DOM 变动不得重建服务行节点导致悬停闪烁'
+  );
+  assert.equal(
+    hostCalls.filter((c) => c.method === 'servers.list').length,
+    listCallsBeforeMutation,
+    '无关 DOM 变动不得重复触发 servers.list'
+  );
+
+  // 回归：当宿主意外卸载 rootSection 时，外部 DOM 变动仍应自动重新挂回 overview-panel
+  mountedSec.remove();
+  assert.equal(dom.overviewPanel.children.length, 1);
+  dom.triggerMutations([{ target: dom.overviewPanel }]);
+  await waitFor(() => dom.overviewPanel.children.length === 2);
+  assert.equal(dom.overviewPanel.children[1], mountedSec);
+
+  const activeToggleBtn = mountedSec.querySelector('[data-tg-action="toggle-log"]');
+  assert.ok(activeToggleBtn, '重挂后应保留服务行日志展开入口');
+  for (const fn of activeToggleBtn.listeners.get('click') || []) fn();
 
   const logsCall = await waitFor(() => hostCalls.find((c) => c.method === 'servers.logs'));
   sandbox.__tiangongReceive({
@@ -1199,6 +1566,167 @@ test('overview-client.js: 语法、零 innerHTML、全 .tg-srv- 类名隔离门�
   assert.equal(sshCalls.some((c) => c.method === 'servers.list'), false, 'SSH 远端窗口不应触发本机 servers.list');
   assert.ok(sshDom.overviewPanel.children[1].textContent.includes('SSH'));
   sshSandbox.__tiangongNative.dispose();
+});
+
+test('sidebar-panel: 左侧栏常驻入口（解耦总开关）、首选原生路由与纯 DOM 覆层自动降级沙箱 E2E', async () => {
+  // 场景 1：具备宿主 TanStack Router 与 createFileRoute 时启用 native-route，并验证关闭概览仅卸载右侧卡片而保留左侧栏入口
+  const domNative = createMinimalMockDom({
+    pathname: '/c/conv-1',
+    title: 'Antigravity',
+    workspaceUri: 'file:///D:/Demo'
+  });
+  const navigated = [];
+  const parentRoute = {
+    children: [],
+    addChildren(next) {
+      this.children = next;
+    }
+  };
+  const mockRouter = {
+    routesById: {
+      '/manager-layout/manager-landing-layout': parentRoute
+    },
+    options: { routeTree: {} },
+    routeTree: {},
+    buildRouteTree() {},
+    update() {},
+    load() {},
+    navigate(opts) {
+      navigated.push(opts);
+      domNative.locationObj.pathname = opts.to;
+      return Promise.resolve();
+    }
+  };
+  domNative.customizationsLink.__reactFiber$router = {
+    tag: 10,
+    memoizedProps: { value: mockRouter },
+    return: null
+  };
+
+  const nativeHostCalls = [];
+  const nativeSandbox = {
+    document: domNative.documentObj,
+    window: domNative.windowObj,
+    location: domNative.locationObj,
+    history: domNative.historyObj,
+    localStorage: domNative.localStorageObj,
+    MutationObserver: domNative.MutationObserver,
+    navigator: {},
+    React: {
+      createElement: (type, props) => ({ type, props }),
+      useRef: (init) => ({ current: init }),
+      useEffect: () => {}
+    },
+    createFileRoute: (path) => (opts) => ({ options: { path, ...opts }, update(p) { Object.assign(this.options, p); } }),
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console,
+    __tiangongHost: (raw) => { nativeHostCalls.push(JSON.parse(raw)); }
+  };
+  nativeSandbox.globalThis = nativeSandbox;
+  vm.createContext(nativeSandbox);
+  vm.runInContext(buildInjectionScript('0.5.0-route'), nativeSandbox);
+
+  // 验证左侧栏紧跟 a[href="/customizations"] 挂载天工入口，且注册了 /tiangong 原生路由
+  const navBtn = domNative.sidebarNav.querySelector('[data-testid="tiangong-sidebar-trigger"]');
+  assert.ok(navBtn, '应在左侧栏自定义下方挂载天工入口');
+  assert.equal(domNative.sidebarNav.children[0], domNative.customizationsLink);
+  assert.equal(domNative.sidebarNav.children[1], navBtn);
+  assert.equal(navBtn.getAttribute('href'), '/tiangong');
+  assert.ok(navBtn.textContent.includes('天工'));
+  assert.equal(nativeSandbox.__tiangongNative.panel.getMode(), 'native-route');
+  const tgRoute = parentRoute.children.find((r) => r.options.path === '/tiangong');
+  assert.ok(tgRoute, '应注册 /tiangong 原生路由');
+  const renderedRouteNode = tgRoute.options.component();
+  assert.equal(renderedRouteNode.props.style.display, 'flex', '原生路由宿主容器应为 flex 列容器以支撑内部 .tg-panel-surface 独立滚动');
+  assert.equal(renderedRouteNode.props.style.flexDirection, 'column');
+  assert.equal(renderedRouteNode.props.style.minHeight, 0);
+  assert.equal(renderedRouteNode.props.style.overflow, 'hidden');
+
+  // 点击左侧栏入口应走 router.navigate({ to: '/tiangong' })
+  for (const fn of navBtn.listeners.get('click') || []) {
+    fn({ button: 0, preventDefault() {} });
+  }
+  await waitFor(() => navigated.length === 1);
+  assert.equal(navigated[0].to, '/tiangong');
+
+  // 收到 settings-changed(enabled: false) 仅卸载右侧概览区块，左侧栏天工入口必须常驻
+  assert.equal(domNative.overviewPanel.children.length, 2);
+  nativeSandbox.__tiangongReceive({
+    type: 'event',
+    event: 'settings-changed',
+    payload: { enabled: false, globalEnabled: false }
+  });
+  assert.equal(domNative.overviewPanel.children.length, 1, '关闭概览开关应仅移除右侧概览区块');
+  assert.equal(nativeSandbox.__tiangongNative.active, true, 'CDP 客户端必须保持常驻');
+  assert.ok(domNative.sidebarNav.querySelector('[data-testid="tiangong-sidebar-trigger"]'), '左侧栏天工入口必须继续常驻');
+
+  // 重新开启 overviewPanelEnabled 后右侧概览区块应自动恢复挂载
+  nativeSandbox.__tiangongReceive({
+    type: 'event',
+    event: 'settings-changed',
+    payload: { enabled: true, globalEnabled: true }
+  });
+  assert.equal(domNative.overviewPanel.children.length, 2, '重新开启开关后右侧概览区块应自动恢复');
+  nativeSandbox.__tiangongNative.dispose();
+  assert.equal(domNative.sidebarNav.querySelector('[data-testid="tiangong-sidebar-trigger"]'), null);
+
+  // 场景 2：宿主不提供 createFileRoute 时自动降级为纯 DOM 覆层 + ShadowRoot 完整 UI 渲染
+  const domFallback = createMinimalMockDom({
+    pathname: '/c/conv-2',
+    title: 'Antigravity',
+    workspaceUri: 'file:///D:/Fallback'
+  });
+  const fbCalls = [];
+  const fbSandbox = {
+    document: domFallback.documentObj,
+    window: domFallback.windowObj,
+    location: domFallback.locationObj,
+    history: domFallback.historyObj,
+    localStorage: domFallback.localStorageObj,
+    MutationObserver: domFallback.MutationObserver,
+    navigator: {},
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console,
+    __tiangongHost: (raw) => { fbCalls.push(JSON.parse(raw)); }
+  };
+  fbSandbox.globalThis = fbSandbox;
+  vm.createContext(fbSandbox);
+  vm.runInContext(buildInjectionScript('0.5.0-fallback'), fbSandbox);
+
+  try {
+    assert.equal(fbSandbox.__tiangongNative.panel.getMode(), 'fallback-overlay');
+    const fbNavBtn = domFallback.sidebarNav.querySelector('[data-testid="tiangong-sidebar-trigger"]');
+    assert.ok(fbNavBtn);
+
+    for (const fn of fbNavBtn.listeners.get('click') || []) {
+      fn({ button: 0, preventDefault() {} });
+    }
+    const overlay = domFallback.body.querySelector('[data-tiangong-root="panel-overlay"]');
+    assert.ok(overlay, '降级模式下点击侧栏应挂载纯 DOM 覆层');
+    assert.ok(overlay.shadowRoot, '主面板应封装在 ShadowRoot 内部');
+    assert.ok(overlay.shadowRoot.getElementById('global-enabled'), 'ShadowRoot 内应渲染全局总开关');
+    assert.ok(overlay.shadowRoot.getElementById('weekly-soft-pct'), 'ShadowRoot 内应渲染周限额软冻结线输入框');
+    assert.ok(overlay.shadowRoot.getElementById('btn-update-action'), 'ShadowRoot 内应渲染更新操作按钮');
+    assert.equal(fbNavBtn.getAttribute('aria-current'), 'page');
+    await waitFor(() => fbCalls.some((c) => c.method === 'panel.getState'));
+
+    // 按 Escape 关闭降级覆层
+    for (const fn of domFallback.winListeners.get('keydown') || []) {
+      fn({ key: 'Escape' });
+    }
+    assert.equal(domFallback.body.querySelector('[data-tiangong-root="panel-overlay"]'), null, '按 Escape 应关闭降级覆层');
+    assert.equal(fbNavBtn.getAttribute('aria-current'), null);
+  } finally {
+    fbSandbox.__tiangongNative.dispose();
+  }
+  assert.equal(domFallback.sidebarNav.querySelector('[data-testid="tiangong-sidebar-trigger"]'), null);
+  assert.equal(domFallback.head.querySelectorAll('style[data-tiangong-style="sidebar-nav"]').length, 0);
 });
 
 test('sidecars/native-bridge 清单合规与 main.mjs 编程式启停、runtime 登记及 settings 重载联动', async () => {

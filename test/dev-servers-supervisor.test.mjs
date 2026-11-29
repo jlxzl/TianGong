@@ -723,3 +723,88 @@ test('回归: supervisor 运行中防 URL 劫持、autoPort 模板端口替换�
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('回归: 空闲端口默认注入 PORT 环境变量，且显式指定 PORT/port 时不被覆盖', async () => {
+  const { root, ws, dataDir } = createTempWorkspace();
+  const supervisor = createServerSupervisor({ dataDir, logThrottleMs: 20 });
+  const hadHostPort = Object.prototype.hasOwnProperty.call(process.env, 'PORT');
+  const prevHostPort = process.env.PORT;
+
+  try {
+    const port1 = await findFreePort(43800, 100);
+    const port2 = await findFreePort((port1 || 43800) + 1, 100);
+    const port3 = await findFreePort((port2 || 43810) + 1, 100);
+    const explicitUpperPort = await findFreePort((port3 || 43820) + 1, 100);
+    const explicitLowerPort = await findFreePort((explicitUpperPort || 43830) + 1, 100);
+    assert.ok(port1 && port2 && port3 && explicitUpperPort && explicitLowerPort);
+
+    writeFileSync(
+      join(ws, 'free-port-env.mjs'),
+      [
+        "import http from 'node:http';",
+        "const portKeys = Object.keys(process.env).filter((k) => k.toLowerCase() === 'port');",
+        "const envVal = process.env.PORT ?? process.env.port ?? '';",
+        "const listenPort = Number(envVal || 0);",
+        "const srv = http.createServer((req, res) => res.end('ok'));",
+        "srv.listen(listenPort, '127.0.0.1', () => {",
+        "  console.log(`PORT_KEYS=${portKeys.join(',')} ENV_VAL=${envVal} ACTUAL=${srv.address().port}`);",
+        "  console.log('Listening http://localhost:' + srv.address().port);",
+        '});'
+      ].join('\n'),
+      'utf8'
+    );
+
+    writeLaunchJson(ws, [
+      {
+        name: 'free-inject',
+        runtimeExecutable: process.execPath,
+        runtimeArgs: ['free-port-env.mjs'],
+        port: port1,
+        autoPort: true
+      },
+      {
+        name: 'explicit-upper',
+        runtimeExecutable: process.execPath,
+        runtimeArgs: ['free-port-env.mjs'],
+        port: port2,
+        autoPort: true,
+        env: { PORT: String(explicitUpperPort) }
+      },
+      {
+        name: 'explicit-lower',
+        runtimeExecutable: process.execPath,
+        runtimeArgs: ['free-port-env.mjs'],
+        port: port3,
+        autoPort: true,
+        env: { port: String(explicitLowerPort) }
+      }
+    ]);
+
+    // 模拟宿主进程已存在干扰 PORT，验证空闲端口注入与显式 env.port 均不受污染
+    process.env.PORT = '59991';
+
+    const res1 = await supervisor.startServer(ws, 'free-inject', { waitForReady: true, timeoutSec: 10 });
+    assert.equal(res1.ready, true);
+    assert.equal(res1.server.actualPort, port1);
+    const logs1 = res1.recentLogs.map((l) => l.text).join('\n');
+    assert.match(logs1, new RegExp(`PORT_KEYS=PORT ENV_VAL=${port1} ACTUAL=${port1}`));
+
+    const res2 = await supervisor.startServer(ws, 'explicit-upper', { waitForReady: true, timeoutSec: 10 });
+    assert.equal(res2.ready, true);
+    const logs2 = res2.recentLogs.map((l) => l.text).join('\n');
+    assert.match(logs2, new RegExp(`PORT_KEYS=PORT ENV_VAL=${explicitUpperPort} ACTUAL=${explicitUpperPort}`));
+
+    const res3 = await supervisor.startServer(ws, 'explicit-lower', { waitForReady: true, timeoutSec: 10 });
+    assert.equal(res3.ready, true);
+    const logs3 = res3.recentLogs.map((l) => l.text).join('\n');
+    assert.match(logs3, new RegExp(`PORT_KEYS=port ENV_VAL=${explicitLowerPort} ACTUAL=${explicitLowerPort}`));
+  } finally {
+    if (hadHostPort) {
+      process.env.PORT = prevHostPort;
+    } else {
+      delete process.env.PORT;
+    }
+    await supervisor.stopAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

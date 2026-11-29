@@ -827,33 +827,50 @@ export function createServerSupervisor(options = {}) {
         spawnEnv.ComSpec = process.env.ComSpec;
       }
 
+      const setSpawnPort = (portValue) => {
+        for (const key of Object.keys(spawnEnv)) {
+          if (key.toLowerCase() === 'port') {
+            delete spawnEnv[key];
+          }
+        }
+        spawnEnv.PORT = String(portValue);
+      };
+
       if (configuredPort !== null) {
         const free = await isPortFree(configuredPort);
-        if (!free) {
-          if (config.autoPort !== false) {
-            const candidate = await findFreePort(configuredPort + 1, 50);
-            if (!candidate) {
-              inst.status = 'stopped';
-              inst.error = `端口 ${configuredPort} 及后续 50 个端口均已被占用`;
-              emitState(inst);
-              throw createCodedError(inst.error, 'PORT_IN_USE', { port: configuredPort });
-            }
-            actualPort = candidate;
+        if (free) {
+          const configEnv = config.env || {};
+          const explicitPortKeys = Object.keys(configEnv).filter(
+            (key) => key.toLowerCase() === 'port' && configEnv[key] !== undefined
+          );
+          if (explicitPortKeys.length === 0) {
+            setSpawnPort(configuredPort);
+          } else {
+            const explicitSet = new Set(explicitPortKeys);
             for (const key of Object.keys(spawnEnv)) {
-              if (key.toLowerCase() === 'port') {
+              if (key.toLowerCase() === 'port' && !explicitSet.has(key)) {
                 delete spawnEnv[key];
               }
             }
-            spawnEnv.PORT = String(actualPort);
-            spawnArgs = rewritePortInArgs(spawnArgs, configuredPort, actualPort);
-          } else {
-            inst.status = 'stopped';
-            inst.error = `端口 ${configuredPort} 已被占用`;
-            emitState(inst);
-            throw createCodedError(`端口 ${configuredPort} 已被占用，且未开启自动顺延端口`, 'PORT_IN_USE', {
-              port: configuredPort
-            });
           }
+        } else if (config.autoPort !== false) {
+          const candidate = await findFreePort(configuredPort + 1, 50);
+          if (!candidate) {
+            inst.status = 'stopped';
+            inst.error = `端口 ${configuredPort} 及后续 50 个端口均已被占用`;
+            emitState(inst);
+            throw createCodedError(inst.error, 'PORT_IN_USE', { port: configuredPort });
+          }
+          actualPort = candidate;
+          setSpawnPort(actualPort);
+          spawnArgs = rewritePortInArgs(spawnArgs, configuredPort, actualPort);
+        } else {
+          inst.status = 'stopped';
+          inst.error = `端口 ${configuredPort} 已被占用`;
+          emitState(inst);
+          throw createCodedError(`端口 ${configuredPort} 已被占用，且未开启自动顺延端口`, 'PORT_IN_USE', {
+            port: configuredPort
+          });
         }
       }
 

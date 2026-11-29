@@ -11,6 +11,7 @@ import { appendEvent, readEvents } from '../src/core/events.mjs';
 import { readRoutingStats, recordLightweightRoute } from '../src/core/routing-stats.mjs';
 import {
   collectReleaseBundle,
+  DEPLOY_FILES,
   encodeReleaseBundle,
   releaseBundleFilename,
   sha256Hex,
@@ -83,58 +84,17 @@ function runMcpSession(args, requests, extraEnv = {}) {
   });
 }
 
-test('MCP App bundle: visibility=["app"] 隔离、global+aux_pane 双入口、CSP 自包含 HTML 与持久化闭环', async () => {
+import { saveSettings, resetSettings } from '../src/core/settings.mjs';
+
+test('MCP Server bundle & 左侧栏原生面板产物门禁：仅暴露 5 个 dev_server_* 工具、无旧 MCP App 残留且前端构建合规', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-mcp-'));
   try {
-    appendEvent({
-      ts: 1795800001000,
-      event: 'PreToolUse',
-      rule: 'block_3p_model_switch',
-      action: 'deny',
-      conversationId: 'c-mcp',
-      target: 'swarm.model',
-      reason: 'test-event',
-      estimatedSavedUsd: 1.25
-    }, { dataDir });
-    recordLightweightRoute({
-      family: 'hydrogen',
-      tool: 'swarmAdd',
-      count: 2,
-      estimatedSavedUsd: 0.27,
-      now: 1795800002000
-    }, { dataDir });
-
     const { results, stderr } = await runMcpSession(
       ['dist/mcp-server.mjs', '--data-dir', dataDir],
       [
         { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } },
         { jsonrpc: '2.0', method: 'notifications/initialized', params: {} },
-        { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
-        { jsonrpc: '2.0', id: 3, method: 'resources/read', params: { uri: 'ui://tiangong/app.html' } },
-        { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'open_tiangong', arguments: {} } },
-        {
-          jsonrpc: '2.0',
-          id: 5,
-          method: 'tools/call',
-          params: {
-            name: 'tg_save_settings',
-            arguments: {
-              patch: {
-                modules: {
-                  quotaGuard: {
-                    quota: { singleSession5hWindDownPct: 4 },
-                    modelRouting: { roles: { monitor: 'gemini-3.8-flash-low' } }
-                  }
-                }
-              }
-            }
-          }
-        },
-        { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'tg_get_state', arguments: {} } },
-        { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'tg_reset_settings', arguments: {} } },
-        { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'tg_get_events', arguments: { event: 'PreToolUse', action: 'deny' } } },
-        { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'tg_clear_events', arguments: {} } },
-        { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'tg_clear_events', arguments: { resetRoutingStats: true } } }
+        { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }
       ]
     );
 
@@ -145,106 +105,44 @@ test('MCP App bundle: visibility=["app"] 隔离、global+aux_pane 双入口、CS
     assert.equal(nonWarningStderr, '');
     assert.equal(results[1].result.serverInfo.name, 'tiangong');
 
-    // 验证 6 个模型可见工具与 10 个 App 私有工具（全部严格设 visibility: ["app"]）
+    // 验证仅暴露 5 个 dev_server_* 模型协同工具，旧 open_tiangong / tg_* 与 dist/app.html 均已彻底清理
     const tools = results[2].result.tools;
     const expectedModelTools = new Set([
-      'open_tiangong',
       'dev_server_list',
       'dev_server_configure',
       'dev_server_start',
       'dev_server_stop',
       'dev_server_logs'
     ]);
-    const modelVisible = tools.filter((t) => {
-      const vis = t._meta?.ui?.visibility;
-      return !Array.isArray(vis) || vis.includes('model');
-    });
-    assert.equal(modelVisible.length, 6);
-    assert.deepEqual(new Set(modelVisible.map((t) => t.name)), expectedModelTools);
+    assert.equal(tools.length, 5);
+    assert.deepEqual(new Set(tools.map((t) => t.name)), expectedModelTools);
+    assert.equal(existsSync('dist/app.html'), false, '不应再生成已废弃的 dist/app.html');
 
-    const openTool = modelVisible.find((t) => t.name === 'open_tiangong');
-    assert.ok(openTool);
-    assert.equal(openTool._meta.ui.resourceUri, 'ui://tiangong/app.html');
-    assert.deepEqual(openTool._meta['com.google.antigravity/ui'].entrypoints, [
-      { type: 'aux_pane', title: '天工' },
-      { type: 'global', title: '天工' }
-    ]);
-
-    const appOnly = tools.filter((t) => !expectedModelTools.has(t.name));
-    assert.equal(appOnly.length, 10);
-    const appOnlyNames = new Set(appOnly.map((t) => t.name));
-    assert.ok(appOnlyNames.has('tg_check_update'));
-    assert.ok(appOnlyNames.has('tg_apply_update'));
-    assert.ok(appOnlyNames.has('tg_dev_servers_status'));
-    assert.ok(appOnlyNames.has('tg_dev_servers_action'));
-    assert.ok(appOnlyNames.has('tg_dev_servers_cdp_action'));
-    for (const t of appOnly) {
-      assert.deepEqual(t._meta?.ui?.visibility, ['app'], `${t.name} 必须严格设置 visibility: ["app"]`);
-    }
-
-    // 验证单文件 HTML 资源与严格 CSP（含「关于」区块且无外链/内联事件）
-    const contentItem = results[3].result.contents[0];
-    assert.equal(contentItem.mimeType, 'text/html;profile=mcp-app');
-    const html = contentItem.text;
+    // 验证左侧栏原生主面板编译产物与模板门禁（零 innerHTML、零外链、零内联事件、版本号同步）
+    assert.equal(existsSync('dist/sidebar-panel.js'), true, '构建后应生成 dist/sidebar-panel.js');
+    const sidebarBundle = readFileSync('dist/sidebar-panel.js', 'utf8');
+    const templateHtml = readFileSync('src/ui/index.html', 'utf8');
     const pkgVer = JSON.parse(readFileSync('package.json', 'utf8')).version;
-    assert.ok(html.length > 5000 && Buffer.byteLength(html, 'utf8') < 1024 * 1024);
-    assert.match(html, /<meta name="color-scheme" content="light dark">/);
-    assert.match(html, /启动时自动检查更新/);
-    assert.match(html, /空闲时自动热更新/);
-    assert.ok(html.includes(`id="header-version"`) && html.includes(`>v${pkgVer}<`), '顶栏与首帧 HTML 版本号必须由构建脚本与 package.json 同步注入');
-    assert.equal(/step="10"|step="5"/.test(html), false, '数字阈值输入框不得使用 step=5/10 导致合法值被 stepMismatch 回滚');
-    assert.ok(html.includes('value="rolled-back"') && html.includes('value="failed"'), '日志筛选应包含 failed 与 rolled-back');
-    assert.ok(html.includes('id="weekly-soft-pct"'), '设置面板应包含周限额软冻结线输入框');
-    assert.equal(html.includes('id="max-review-rounds"'), false, '设置面板不应再保留带病放行的最大审改轮次输入框');
-    assert.ok(html.includes('events-stats-bar') && html.includes('id="stat-lightweight-count"') && html.includes('id="stat-blocked-count"') && html.includes('id="stat-total-saved"'), '拦截日志页签顶部应包含正反馈统计条');
-    assert.equal(/<script[^>]+src=/i.test(html), false, '禁止外链脚本');
-    assert.equal(/<link[^>]+href=["']https?:/i.test(html), false, '禁止外链样式表');
-    assert.equal(/\sonclick=/i.test(html), false, '禁止内联 onclick 处理器');
 
-    // 验证读写与恢复默认闭环（含 autoUpdate 默认全部开启）
-    assert.equal(results[4].result.structuredContent.initialTab, 'quota-guard');
-    assert.equal(results[4].result.structuredContent.settings.autoUpdate.autoCheckOnStart, true);
-    assert.equal(results[4].result.structuredContent.settings.autoUpdate.autoInstallOnIdle, true);
-    assert.equal(results[5].result.structuredContent.settings.modules.quotaGuard.quota.singleSession5hWindDownPct, 4);
-    assert.equal(results[6].result.structuredContent.settings.modules.quotaGuard.modelRouting.roles.monitor, 'gemini-3.8-flash-low');
-    assert.deepEqual(results[7].result.structuredContent.settings.modules.quotaGuard.modelRouting.roles, {
-      l1Core: 'gemini-4-neon-xhigh',
-      codeReviewer: 'gemini-4-neon-xhigh',
-      visualReviewer: 'gemini-4-neon-xhigh',
-      l2Worker: 'gemini-4-hydrogen-xhigh',
-      fixer: 'gemini-4-hydrogen-xhigh',
-      monitor: 'gemini-4-hydrogen-low'
-    });
-    assert.equal(results[6].result.structuredContent.routingStats.lightweightRoutes, 2);
-    assert.equal(results[6].result.structuredContent.routingStats.estimatedSavedUsd, 0.27);
-    assert.equal(results[8].result.structuredContent.events.length, 1);
-    assert.equal(results[8].result.structuredContent.totalSavedUsd, 1.25);
-    assert.equal(results[8].result.structuredContent.routingStats.lightweightRoutes, 2);
-    assert.equal(results[9].result.structuredContent.cleared, true);
-    assert.equal(results[9].result.structuredContent.routingStats.lightweightRoutes, 2, '默认清空拦截日志应保留合规轻量分流统计');
-    assert.equal(results[10].result.structuredContent.cleared, true);
-    assert.equal(results[10].result.structuredContent.routingStats.lightweightRoutes, 0, '显式 resetRoutingStats=true 必须清零统计');
-    assert.equal(results[10].result.structuredContent.routingStats.estimatedSavedUsd, 0);
-    assert.equal(readRoutingStats({ dataDir }).lightweightRoutes, 0, '磁盘 routing-stats.json 必须真实清零');
+    assert.ok(sidebarBundle.length > 5000 && Buffer.byteLength(sidebarBundle, 'utf8') < 1024 * 1024);
+    assert.ok(sidebarBundle.includes(`v${pkgVer}`), '侧栏主面板产物版本号必须由构建脚本与 package.json 同步注入');
+    assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(sidebarBundle), false, '侧栏主面板产物禁止 innerHTML');
+    assert.equal(sidebarBundle.includes('agy-powertools'), false, '侧栏主面板产物严禁包含 agy-powertools 符号');
+    assert.equal(sidebarBundle.includes('/main.js'), false, '侧栏主面板产物严禁包含 /main.js 抓取逻辑');
+    const stylesCss = readFileSync('src/ui/styles.css', 'utf8');
+    assert.match(stylesCss, /\.tg-panel-surface\s*\{[\s\S]*?overflow-y:\s*auto;/, '滚动容器必须位于 ShadowRoot 内的 .tg-panel-surface，避免被宿主层 overflow:hidden 覆盖');
+    assert.match(stylesCss, /\.tg-panel-surface\s*\{[\s\S]*?scrollbar-color:/, '标准 scrollbar-color 必须直接作用于可滚动容器 .tg-panel-surface');
+    assert.match(templateHtml, /启动时自动检查更新/);
+    assert.match(templateHtml, /空闲时自动热更新/);
+    assert.equal(/step="10"|step="5"/.test(templateHtml), false, '数字阈值输入框不得使用 step=5/10 导致合法值被 stepMismatch 回滚');
+    assert.ok(templateHtml.includes('value="rolled-back"') && templateHtml.includes('value="failed"'), '日志筛选应包含 failed 与 rolled-back');
+    assert.ok(templateHtml.includes('id="weekly-soft-pct"'), '设置面板应包含周限额软冻结线输入框');
+    assert.equal(templateHtml.includes('id="max-review-rounds"'), false, '设置面板不应再保留带病放行的最大审改轮次输入框');
+    assert.ok(templateHtml.includes('events-stats-bar') && templateHtml.includes('id="stat-lightweight-count"') && templateHtml.includes('id="stat-blocked-count"') && templateHtml.includes('id="stat-total-saved"'), '拦截日志页签顶部应包含正反馈统计条');
+    assert.equal(/<script\b/i.test(templateHtml), false, '静态模板禁止包含 script 标签');
+    assert.equal(/<link[^>]+href=["']https?:/i.test(templateHtml), false, '静态模板禁止外链样式表');
+    assert.equal(/\sonclick=/i.test(templateHtml), false, '静态模板禁止内联 onclick 处理器');
   } finally {
-    rmSync(dataDir, { recursive: true, force: true });
-  }
-});
-
-test('tg_clear_events: resetRoutingStats 失败时不得谎报成功', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'tg-mcp-clear-fail-'));
-  // 构造同名目录占用 routing-stats.json，使 atomicWriteFileSync 重命名替换稳定失败
-  mkdirSync(join(dataDir, 'routing-stats.json'), { recursive: true });
-  const conn = await connectInMemoryMcp({ dataDir });
-  try {
-    const res = await conn.client.callTool({
-      name: 'tg_clear_events',
-      arguments: { resetRoutingStats: true }
-    });
-    assert.equal(res.content[0].text, 'FAILED');
-    assert.equal(res.structuredContent.cleared, false);
-  } finally {
-    await conn.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
@@ -278,7 +176,8 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   const pkgJson = JSON.parse(readFileSync('package.json', 'utf8'));
   assert.equal(pluginJson.version, pkgJson.version);
   assert.ok(readFileSync('src/ui/index.html', 'utf8').includes('v__TIANGONG_VERSION__'));
-  assert.ok(readFileSync('src/ui/app.ts', 'utf8').includes('res?.isError'));
+  assert.ok(readFileSync('src/ui/app.ts', 'utf8').includes('export function mountTianGongPanel'));
+  assert.equal(readFileSync('src/ui/app.ts', 'utf8').includes('@modelcontextprotocol/ext-apps'), false, '前端主面板不应再依赖 @modelcontextprotocol/ext-apps');
   assert.match(readFileSync('README.md', 'utf8'), /tiangong-v\*\/ 子目录/);
 
   // rules/AGENTS.md 无 frontmatter、不硬编码具体模型 ID、包含完整审改 LOOP、拆审阈值、防误唤醒、Wave 0 与双工作区指引
@@ -303,6 +202,10 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.match(agentsMd, /Wave 0/);
   assert.match(agentsMd, /workspace: "inherit"/);
   assert.match(agentsMd, /workspace: "share"/);
+  assert.match(agentsMd, /flow-image/);
+  assert.match(agentsMd, /image-generator/);
+  assert.match(agentsMd, /accounts\.google\.com/);
+  assert.match(agentsMd, /send_message/);
   assert.equal(agentsMd.includes('最大审改轮次'), false, 'rules/AGENTS.md 不应再包含满轮数带病放行条款');
 
   // skills/handoff/SKILL.md 包含 inherit 与 share 双工作区收口与清理指引
@@ -310,6 +213,23 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.match(handoffSkill, /workspace: "inherit"/);
   assert.match(handoffSkill, /workspace: "share"/);
   assert.match(handoffSkill, /严禁触碰 Git 暂存区/);
+
+  // skills/flow-image/SKILL.md 编码、frontmatter、核心安全/登录/预览约定及打包部署一致性门禁
+  const flowSkillBuf = readFileSync('skills/flow-image/SKILL.md');
+  assert.notDeepEqual([...flowSkillBuf.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'skills/flow-image/SKILL.md 不能带 UTF-8 BOM');
+  const flowSkill = flowSkillBuf.toString('utf8');
+  assert.match(flowSkill, /^---\r?\nname:\s*flow-image\r?\ndescription:/);
+  assert.match(flowSkill, /Model:\s*"flash"/);
+  assert.match(flowSkill, /https:\/\/flow\.google\.com\//);
+  assert.match(flowSkill, /browser_sandbox\/uploads\//);
+  assert.match(flowSkill, /BROWSER_HOST_FACTS/);
+  assert.match(flowSkill, /accounts\.google\.com/);
+  assert.match(flowSkill, /send_message/);
+  assert.match(flowSkill, /flow-previews\//);
+  assert.match(flowSkill, /image-generator/);
+  assert.equal(/[A-Za-z]:\\Users\\|\/Users\/|\/home\//i.test(flowSkill), false, '技能文档严禁包含本机绝对路径');
+  assert.ok(DEPLOY_FILES.includes('skills/flow-image/SKILL.md'), 'DEPLOY_FILES 必须包含 skills/flow-image/SKILL.md');
+  assert.match(ps1.toString('utf8'), /skills\\flow-image\\SKILL\.md/, 'scripts/install.ps1 必须部署 skills\\flow-image\\SKILL.md');
 });
 
 async function connectInMemoryMcp(options = {}) {
@@ -365,19 +285,13 @@ test('MCP Server dev_server 门控、热更新联动与离线兜底行为', asyn
   const session = await connectInMemoryMcp({ dataDir, sidecarRequestFn: mockSidecarRequest });
   try {
     const listed = await session.client.listTools();
-    const modelTools = listed.tools.filter((t) => {
-      const vis = t._meta?.ui?.visibility;
-      return !Array.isArray(vis) || vis.includes('model');
-    });
-    const appTools = listed.tools.filter((t) => !modelTools.some((m) => m.name === t.name));
-    assert.equal(modelTools.length, 6);
-    assert.equal(appTools.length, 10);
+    assert.equal(listed.tools.length, 5);
+    assert.deepEqual(
+      new Set(listed.tools.map((t) => t.name)),
+      new Set(['dev_server_list', 'dev_server_configure', 'dev_server_start', 'dev_server_stop', 'dev_server_logs'])
+    );
 
-    // 1. open_tiangong 支持 dev-servers 页签
-    const opened = await session.client.callTool({ name: 'open_tiangong', arguments: { tab: 'dev-servers' } });
-    assert.equal(opened.structuredContent.initialTab, 'dev-servers');
-
-    // 2. dev_server_start client timeoutMs 须覆盖 (timeoutSec + 10) * 1000
+    // 1. dev_server_start client timeoutMs 须覆盖 (timeoutSec + 10) * 1000
     await session.client.callTool({
       name: 'dev_server_start',
       arguments: { workspaceRoot: process.cwd(), name: 'web', timeoutSec: 45 }
@@ -387,14 +301,9 @@ test('MCP Server dev_server 门控、热更新联动与离线兜底行为', asyn
     assert.equal(startCall.opts.body.waitForReady, true);
     assert.ok(startCall.opts.timeoutMs >= 55000);
 
-    // 3. 保存配置异步触发 /settings/reload，关闭 agentToolsEnabled 后门控 5 个模型工具返回 AGENT_TOOLS_DISABLED
+    // 2. 关闭 agentToolsEnabled 后门控 5 个模型工具返回 AGENT_TOOLS_DISABLED，且不得继续请求 Sidecar
     calls.length = 0;
-    await session.client.callTool({
-      name: 'tg_save_settings',
-      arguments: { patch: { modules: { devServers: { agentToolsEnabled: false } } } }
-    });
-    await new Promise((r) => setTimeout(r, 20));
-    assert.ok(calls.some((c) => c.path === '/settings/reload'));
+    saveSettings({ modules: { devServers: { agentToolsEnabled: false } } }, { dataDir });
 
     const gatedCalls = [
       ['dev_server_list', { workspaceRoot: process.cwd() }],
@@ -411,9 +320,8 @@ test('MCP Server dev_server 门控、热更新联动与离线兜底行为', asyn
     }
     assert.equal(calls.length, callCountBeforeGate, '被门控拦截时不得继续请求 Sidecar');
 
-    // 4. 恢复默认重新开启并验证 Sidecar 离线兜底
-    await session.client.callTool({ name: 'tg_reset_settings', arguments: {} });
-    await new Promise((r) => setTimeout(r, 20));
+    // 3. 恢复默认重新开启并验证 Sidecar 离线兜底
+    resetSettings({ dataDir });
     forceOffline = true;
 
     const offlineList = await session.client.callTool({
@@ -422,14 +330,6 @@ test('MCP Server dev_server 门控、热更新联动与离线兜底行为', asyn
     });
     assert.equal(offlineList.structuredContent.sidecarReady, false);
     assert.deepEqual(offlineList.structuredContent.servers, []);
-
-    const offlineManual = await session.client.callTool({
-      name: 'tg_dev_servers_cdp_action',
-      arguments: { action: 'getManualCommand' }
-    });
-    assert.equal(offlineManual.isError, undefined);
-    assert.equal(offlineManual.structuredContent.ok, true);
-    assert.match(offlineManual.structuredContent.command, /--remote-debugging-port=0/);
   } finally {
     await session.close();
     rmSync(dataDir, { recursive: true, force: true });
@@ -605,62 +505,6 @@ test('MCP Server Mock Sidecar 控制面端到端转发：runtime 鉴权与全部
       arguments: { workspaceRoot: ws, name: 'web' }
     });
     assert.deepEqual(stopRes.structuredContent.stopped, ['web']);
-
-    const statusRes = await session.client.callTool({
-      name: 'tg_dev_servers_status',
-      arguments: {}
-    });
-    assert.equal(statusRes.structuredContent.sidecarReady, true);
-    assert.equal(statusRes.structuredContent.health.cdp.attachedWindows, 1);
-    assert.equal(statusRes.structuredContent.running.length, 1);
-    assert.match(statusRes.structuredContent.manualCommand, /--remote-debugging-port=0/);
-
-    const restartAct = await session.client.callTool({
-      name: 'tg_dev_servers_action',
-      arguments: { action: 'restart', workspaceRoot: ws, name: 'web' }
-    });
-    assert.equal(restartAct.structuredContent.ok, true);
-    assert.equal(restartAct.structuredContent.action, 'restart');
-    const restartReq = requestsSeen.filter((r) => r.url === '/servers/start').pop();
-    assert.equal(restartReq.body.restart, true);
-
-    const stopAllAct = await session.client.callTool({
-      name: 'tg_dev_servers_action',
-      arguments: { action: 'stopAll' }
-    });
-    assert.equal(stopAllAct.structuredContent.ok, true);
-    const stopAllReq = requestsSeen.filter((r) => r.url === '/servers/stop').pop();
-    assert.equal(stopAllReq.body.all, true);
-
-    const openUrlAct = await session.client.callTool({
-      name: 'tg_dev_servers_action',
-      arguments: { action: 'openUrl', url: 'http://localhost:5173' }
-    });
-    assert.equal(openUrlAct.structuredContent.ok, true);
-
-    const failAct = await session.client.callTool({
-      name: 'tg_dev_servers_action',
-      arguments: { action: 'start', workspaceRoot: ws, name: 'port-conflict' }
-    });
-    assert.equal(failAct.isError, true);
-    assert.equal(failAct.structuredContent.ok, false);
-    assert.equal(failAct.structuredContent.code, 'PORT_IN_USE');
-
-    const cdpAct = await session.client.callTool({
-      name: 'tg_dev_servers_cdp_action',
-      arguments: { action: 'patchLaunchers' }
-    });
-    assert.equal(cdpAct.structuredContent.ok, true);
-    assert.equal(cdpAct.structuredContent.patchedCount, 1);
-
-    const relaunchAct = await session.client.callTool({
-      name: 'tg_dev_servers_cdp_action',
-      arguments: { action: 'relaunchWithCdp' }
-    });
-    assert.equal(relaunchAct.isError, undefined);
-    assert.equal(relaunchAct.structuredContent.ok, false);
-    assert.equal(relaunchAct.structuredContent.verified?.blocked, true);
-    assert.equal(relaunchAct.structuredContent.manualCommand, '"Antigravity.exe" --remote-debugging-port=0');
   } finally {
     if (session) await session.close();
     await new Promise((resolve) => mockServer.close(resolve));

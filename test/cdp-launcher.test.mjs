@@ -545,7 +545,21 @@ test('maybeActivateCdpOnMissingPort & verifyRelaunchStarted: 同会话去重、m
     assert.equal(w2.action, 'cooldown');
     assert.equal(promptCalls, 1);
 
-    // 5 分钟安装宽限期检查
+    // 首次全新安装默认无宽限期延迟，立即可用；显式传入正数 installGraceMs 时仍支持按需延迟
+    const immediateDir = join(dir, 'immediate-data');
+    const g0 = await maybeActivateCdpOnMissingPort({
+      platform: 'win32',
+      dataDir: immediateDir,
+      home: dir,
+      env: {},
+      now: baseNow,
+      installedAt: baseNow - 10_000,
+      configureFn: () => ({ updated: ['fake.lnk'], patchedCount: 1 }),
+      promptFn: async () => true,
+      relaunchFn: async () => ({ scheduled: true, target: 'Antigravity.exe' })
+    });
+    assert.equal(g0.action, 'prompted', '默认首次安装应立即可用，不应进入宽限期冷却');
+
     const graceDir = join(dir, 'grace-data');
     const g1 = await maybeActivateCdpOnMissingPort({
       platform: 'win32',
@@ -554,6 +568,7 @@ test('maybeActivateCdpOnMissingPort & verifyRelaunchStarted: 同会话去重、m
       env: {},
       now: baseNow,
       installedAt: baseNow - 60_000,
+      installGraceMs: 5 * 60 * 1000,
       configureFn: () => ({ updated: [], patchedCount: 0 }),
       promptFn: async () => true
     });

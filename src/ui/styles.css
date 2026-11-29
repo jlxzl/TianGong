@@ -1,11 +1,18 @@
-/* 天工（TianGong）MCP App 样式表
+/* 天工（TianGong）原生面板样式表（封装于 ShadowRoot 内部，不污染宿主样式）
  * 严格遵循 modern-web-guidance: dark-mode, switch, brand-consistent-forms, forms, tabs, responsive-table
  */
 
-:root {
+:host {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
   color-scheme: light dark;
 
-  /* 浅色/深色回退令牌（宿主通过 applyHostStyleVariables 注入 --color-* 时自动优先使用宿主色） */
+  /* 浅色/深色回退令牌 */
   --tg-bg-light: #f8fafc;
   --tg-bg-dark: #14161a;
   --tg-surface-light: #ffffff;
@@ -74,50 +81,77 @@
     --tg-scroll-thumb: light-dark(var(--tg-scroll-thumb-light), var(--tg-scroll-thumb-dark));
   }
 
-  /* 绑定 Antigravity 宿主标准 CSS 变量（带可靠回退） */
-  --bg-primary: var(--color-background-primary, var(--tg-bg));
-  --bg-secondary: var(--color-background-secondary, var(--tg-surface));
-  --bg-tertiary: var(--color-background-tertiary, var(--tg-surface-2));
-  --text-primary: var(--color-text-primary, var(--tg-text));
-  --text-secondary: var(--color-text-secondary, var(--tg-muted));
-  --border-primary: var(--color-border-primary, var(--tg-border));
-  --border-secondary: var(--color-border-secondary, var(--tg-border));
-  --accent: var(--color-text-info, var(--tg-accent));
-  --danger: var(--color-text-danger, var(--tg-danger));
-  --success: var(--color-text-success, var(--tg-success));
-  --warning: var(--color-text-warning, var(--tg-warn));
-  --ring: var(--color-ring-primary, var(--accent));
+  /* 映射 Antigravity 宿主 CSS 变量（经由不同名中转变量避免同名自引用循环） */
+  --bg-primary: var(--background, var(--tg-bg));
+  --bg-secondary: var(--card, var(--tg-surface));
+  --bg-tertiary: var(--secondary, var(--tg-surface-2));
+  --text-primary: var(--foreground, var(--tg-text));
+  --text-secondary: var(--muted-foreground, var(--tg-muted));
+  --border-primary: var(--border, var(--tg-border));
+  --border-secondary: var(--border, var(--tg-border));
+  --accent: var(--primary, var(--tg-accent));
+  --danger: var(--error, var(--tg-danger));
+  --tg-host-success: var(--success, var(--tg-success));
+  --tg-host-warning: var(--warning, var(--tg-warn));
+  --tg-host-ring: var(--ring, var(--accent));
 
   accent-color: var(--accent);
-  scrollbar-color: var(--tg-scroll-thumb) var(--tg-scroll-track);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: var(--font-sans, "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif);
+  font-size: 14px;
+  line-height: 1.5;
 }
 
-/* iframe 内显式同步宿主浅/深色主题（修复 Safari/嵌入式 WebView 忽略父帧主题的问题） */
-:root[data-theme="light"] {
+/* 显式同步宿主浅/深色主题 */
+:host([data-theme="light"]) {
   color-scheme: light;
 }
 
-:root[data-theme="dark"] {
+:host([data-theme="dark"]) {
   color-scheme: dark;
+}
+
+.tg-panel-surface {
+  --success: var(--tg-host-success);
+  --warning: var(--tg-host-warning);
+  --ring: var(--tg-host-ring);
+  margin: 0;
+  padding: 0;
+  flex: 1 1 auto;
+  inline-size: 100%;
+  block-size: 100%;
+  min-block-size: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--tg-scroll-thumb) var(--tg-scroll-track);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: var(--font-sans, "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif);
+  font-size: 14px;
+  line-height: 1.5;
 }
 
 @supports not (scrollbar-color: auto) {
   .table-wrapper,
-  body {
+  .tg-panel-surface {
     scrollbar-width: auto;
   }
   .table-wrapper::-webkit-scrollbar,
-  body::-webkit-scrollbar {
+  .tg-panel-surface::-webkit-scrollbar {
     width: 10px;
     height: 10px;
   }
   .table-wrapper::-webkit-scrollbar-thumb,
-  body::-webkit-scrollbar-thumb {
+  .tg-panel-surface::-webkit-scrollbar-thumb {
     background: var(--tg-scroll-thumb);
     border-radius: 5px;
   }
   .table-wrapper::-webkit-scrollbar-track,
-  body::-webkit-scrollbar-track {
+  .tg-panel-surface::-webkit-scrollbar-track {
     background: var(--tg-scroll-track);
   }
 }
@@ -126,18 +160,6 @@
 *::before,
 *::after {
   box-sizing: border-box;
-}
-
-html,
-body {
-  margin: 0;
-  padding: 0;
-  min-block-size: 100%;
-  background: var(--bg-primary);
-  color: var(--text-primary);
-  font-family: var(--font-sans, "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif);
-  font-size: 14px;
-  line-height: 1.5;
 }
 
 code {
@@ -163,7 +185,7 @@ code {
 .app-shell {
   max-inline-size: 1120px;
   margin-inline: auto;
-  padding: 0.875rem 1rem 1.75rem;
+  padding: 0.875rem 1rem 2.25rem;
   display: flex;
   flex-direction: column;
   gap: 0.875rem;
@@ -598,7 +620,7 @@ input[type="checkbox"][switch] {
   cursor: pointer;
 }
 
-:root.no-native-switch input[type="checkbox"][switch] {
+.tg-panel-surface.no-native-switch input[type="checkbox"][switch] {
   appearance: none;
   -webkit-appearance: none;
   inline-size: 40px;
@@ -610,7 +632,7 @@ input[type="checkbox"][switch] {
   transition: background-color 0.16s ease, border-color 0.16s ease;
 }
 
-:root.no-native-switch input[type="checkbox"][switch]::before {
+.tg-panel-surface.no-native-switch input[type="checkbox"][switch]::before {
   content: "";
   position: absolute;
   inset-block-start: 2px;
@@ -622,19 +644,19 @@ input[type="checkbox"][switch] {
   transition: transform 0.16s ease, background-color 0.16s ease;
 }
 
-:root.no-native-switch input[type="checkbox"][switch]:checked {
+.tg-panel-surface.no-native-switch input[type="checkbox"][switch]:checked {
   background: var(--accent);
   border-color: var(--accent);
 }
 
-:root.no-native-switch input[type="checkbox"][switch]:checked::before {
+.tg-panel-surface.no-native-switch input[type="checkbox"][switch]:checked::before {
   transform: translateX(18px);
   background: #ffffff;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  :root.no-native-switch input[type="checkbox"][switch],
-  :root.no-native-switch input[type="checkbox"][switch]::before {
+  .tg-panel-surface.no-native-switch input[type="checkbox"][switch],
+  .tg-panel-surface.no-native-switch input[type="checkbox"][switch]::before {
     transition: none;
   }
 }

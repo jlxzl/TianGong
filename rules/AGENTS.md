@@ -51,3 +51,10 @@
 
 - 需要启动、重启或查看本地开发服务器日志以验证改动时，优先使用天工 `dev_server_list`、`dev_server_configure`、`dev_server_start`、`dev_server_logs` 与 `dev_server_stop` 工具，避免通过后台终端另起无托管野进程。
 - 若工作区尚无服务配置，先调用 `dev_server_list`（传 `includeDetected: true`）查看自动探测候选，或经用户确认后用 `dev_server_configure` 写入配置再调 `dev_server_start`，使运行状态与实时日志同步呈现于会话概览面板；仅当服务器工具被关闭或 Sidecar 尚未就绪时再按需回退终端方案。
+
+## 6. 图片生成与编辑路由约定
+
+- **默认走 Google Flow 独立配额**：需要生成、编辑或放大图片时，默认加载并执行 `flow-image` 技能，由主会话构造英文 Prompt 并通过单标签页串行的 `browser` 子代理（`Model: "flash"`）在 `https://flow.google.com/` 完成生图与下载，主会话仅做事实核验、归档搬运与零缓存损耗预览展示，严禁在主会话调用 `read_file` 读取生成大图。
+- **未登录与验证人工接管**：首次使用或遇未登录、跳转受保护认证域（如 `accounts.google.com`）、人机验证时立即暂停并引导用户在内置浏览器窗格手动完成，随后通过 `send_message` 复用原 `browser` 子代理续跑；完成后保持子代理 `idle` 不 `kill`，严禁多子代理并发刷量或任何绕过验证行为。
+- **回退内置生图的唯一条件**：仅当用户明确要求使用内置生图/快速草图，或 Flow 访问确实受阻（非单纯未登录）且经用户明确同意回退时，才调用内置 `image-generator`。
+- **配额守卫联动**：触发低配额只收不发、强收尾或 `/handoff` 时停止派发新生图，仅待当前单张下载归档后收口，严禁切 3P 池。

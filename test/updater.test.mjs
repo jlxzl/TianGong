@@ -573,6 +573,13 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重�
 });
 
 test('release-notes: 从 CHANGELOG.md 精准提取对应版本完整更新正文（含预发布边界与 strict 拦截）', () => {
+  const notes050 = buildReleaseNotes('0.5.0', { rootDir: process.cwd(), strict: true });
+  assert.match(notes050, /本地开发服务器托管引擎/);
+  assert.match(notes050, /左侧栏原生挂载与零公网沙箱延迟/);
+  assert.match(notes050, /flow-image/);
+  assert.match(notes050, /修复主面板无法向下滚动/);
+  assert.equal(/Full Changelog/i.test(notes050), false);
+
   const notes041 = buildReleaseNotes('0.4.1', { rootDir: process.cwd(), strict: true });
   assert.match(notes041, /顶部标题栏展示当前版本号/);
   assert.equal(/Full Changelog/i.test(notes041), false);

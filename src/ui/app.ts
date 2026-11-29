@@ -1,36 +1,30 @@
 /**
- * 天工（TianGong）MCP App 前端逻辑
- * - 使用 @modelcontextprotocol/ext-apps SDK 与宿主通信
- * - 编辑即通过 app-only 工具原子持久化（不依赖 ui/resource-teardown）
- * - 严格遵守 CSP：无内联脚本事件、全部 DOM 文本通过 textContent 写入防 XSS
+ * 天工（TianGong）原生面板前端逻辑
+ * - 挂载于 Antigravity 宿主页面 ShadowRoot 内部，彻底脱离公网沙箱、零延迟打开
+ * - 经由 __tiangongNative.callHost 与本地 Sidecar 单跳通信，编辑即原子持久化
+ * - 严格安全门禁：零 innerHTML、全部 DOM 经由 AST/createElement 与 textContent 构建
  */
 
-import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables
-} from '@modelcontextprotocol/ext-apps';
+export type AstNode =
+  | string
+  | [string, Record<string, string> | null, AstNode[]?];
 
-// [TEMP-PERF-DIAG] 临时首开白屏耗时诊断采集，定位完成后删除
-const PERF_DIAG: Record<string, any> = {
-  tScriptStart: Date.now(),
-  perfTimeOrigin: Math.round(typeof performance !== 'undefined' && performance.timeOrigin ? performance.timeOrigin : 0),
-  perfNowAtScriptStart: Math.round(typeof performance !== 'undefined' ? performance.now() : 0),
-  origin: typeof window !== 'undefined' ? String(window.origin) : '',
-  href: typeof window !== 'undefined' ? String(window.location?.href || '').slice(0, 200) : '',
-  referrer: typeof document !== 'undefined' ? String(document.referrer || '').slice(0, 200) : '',
-  readyStateAtScriptStart: typeof document !== 'undefined' ? document.readyState : '',
-  tFirstRaf: 0,
-  tConnectStart: 0,
-  tConnectDone: 0,
-  tFirstToolResult: 0,
-  tFirstHydrated: 0,
-  refreshTriggeredInBoot: false
-};
-if (typeof requestAnimationFrame === 'function') {
-  requestAnimationFrame(() => {
-    if (!PERF_DIAG.tFirstRaf) PERF_DIAG.tFirstRaf = Date.now();
-  });
+export interface MountTianGongPanelOptions {
+  callHost: (method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<any>;
+  templateAst: AstNode[];
+  stylesCss: string;
+  version?: string;
+  initialTab?: string;
+  initialTheme?: 'light' | 'dark';
+  onUpdateStateChange?: (updateState: any) => void;
+}
+
+export interface MountedTianGongPanel {
+  unmount: () => void;
+  setTheme: (theme: 'light' | 'dark') => void;
+  selectTab: (tabId: string) => void;
+  refresh: () => Promise<void>;
+  hasOpenDialog: () => boolean;
 }
 
 interface ModelCatalogItem {
@@ -154,7 +148,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.1';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.5.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -189,29 +183,46 @@ const ACTION_LABELS: Record<string, string> = {
   'rolled-back': '已回滚'
 };
 
-// 检测原生 HTML <input type="checkbox" switch> 支持情况，不支持时启用无障碍自定义样式与 role="switch"
-const supportsNativeSwitch = typeof HTMLInputElement !== 'undefined' && 'switch' in HTMLInputElement.prototype;
-if (!supportsNativeSwitch) {
-  document.documentElement.classList.add('no-native-switch');
-  document.querySelectorAll('input[type="checkbox"][switch]').forEach((el) => {
-    el.setAttribute('role', 'switch');
-  });
-}
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const TOOL_TO_RPC: Record<string, string> = {
+  tg_get_state: 'panel.getState',
+  tg_save_settings: 'panel.saveSettings',
+  tg_reset_settings: 'panel.resetSettings',
+  tg_get_events: 'panel.getEvents',
+  tg_clear_events: 'panel.clearEvents',
+  tg_check_update: 'panel.checkUpdate',
+  tg_apply_update: 'panel.applyUpdate',
+  tg_dev_servers_status: 'panel.devServersStatus',
+  tg_dev_servers_action: 'panel.devServersAction',
+  tg_dev_servers_cdp_action: 'panel.devServersCdpAction'
+};
 
-const app = new App({ name: '天工', version: APP_VERSION }, {});
-
-/**
- * 统一调用 app-only MCP 工具并校验 isError（MCP SDK 在工具抛错时会 resolve({ isError: true })）
- */
-async function callAppTool(name: string, args: Record<string, unknown> = {}) {
-  const res = await app.callServerTool({ name, arguments: args });
-  if (res?.isError) {
-    const msg = Array.isArray(res.content)
-      ? res.content.map((c: any) => (typeof c?.text === 'string' ? c.text : '')).filter(Boolean).join(' ')
-      : '';
-    throw new Error(msg || `工具 ${name} 执行失败`);
+function appendAstNode(parent: Node, node: AstNode, doc: Document, inSvg = false): void {
+  if (typeof node === 'string') {
+    parent.appendChild(doc.createTextNode(node));
+    return;
   }
-  return res;
+  if (!Array.isArray(node) || typeof node[0] !== 'string') return;
+  const tag = node[0];
+  const attrs = node[1];
+  const children = node[2];
+  const nextSvg = inSvg || tag.toLowerCase() === 'svg';
+  const el = nextSvg
+    ? doc.createElementNS(SVG_NS, tag)
+    : doc.createElement(tag);
+  if (attrs && typeof attrs === 'object') {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v !== undefined && v !== null) {
+        el.setAttribute(k, String(v));
+      }
+    }
+  }
+  if (Array.isArray(children)) {
+    for (const child of children) {
+      appendAstNode(el, child, doc, nextSvg);
+    }
+  }
+  parent.appendChild(el);
 }
 
 function isNumericInputValid(el: HTMLInputElement): boolean {
@@ -220,6 +231,55 @@ function isNumericInputValid(el: HTMLInputElement): boolean {
   if (el.validity.badInput || el.validity.rangeUnderflow || el.validity.rangeOverflow) return false;
   return Number.isFinite(Number(raw));
 }
+
+export function mountTianGongPanel(
+  hostEl: HTMLElement,
+  options: MountTianGongPanelOptions
+): MountedTianGongPanel {
+  const panelVersion = options.version || APP_VERSION;
+  const shadowRoot = hostEl.shadowRoot || hostEl.attachShadow({ mode: 'open' });
+  while (shadowRoot.firstChild) {
+    shadowRoot.removeChild(shadowRoot.firstChild);
+  }
+
+  const styleEl = document.createElement('style');
+  styleEl.textContent = options.stylesCss || '';
+  shadowRoot.appendChild(styleEl);
+
+  const surface = document.createElement('div');
+  surface.className = 'tg-panel-surface';
+  for (const node of options.templateAst || []) {
+    appendAstNode(surface, node, document, false);
+  }
+  shadowRoot.appendChild(surface);
+
+  // 检测原生 HTML <input type="checkbox" switch> 支持情况，不支持时启用无障碍自定义样式与 role="switch"
+  const supportsNativeSwitch = typeof HTMLInputElement !== 'undefined' && 'switch' in HTMLInputElement.prototype;
+  if (!supportsNativeSwitch) {
+    surface.classList.add('no-native-switch');
+    shadowRoot.querySelectorAll('input[type="checkbox"][switch]').forEach((el) => {
+      el.setAttribute('role', 'switch');
+    });
+  }
+
+  let disposed = false;
+
+  async function callAppTool(name: string, args: Record<string, unknown> = {}) {
+    const method = TOOL_TO_RPC[name];
+    if (!method) {
+      throw new Error(`未知面板调用：${name}`);
+    }
+    let timeoutMs: number | undefined;
+    if (name === 'tg_check_update' || name === 'tg_apply_update') {
+      timeoutMs = 60_000;
+    } else if (name === 'tg_dev_servers_cdp_action') {
+      timeoutMs = 20_000;
+    } else if (name === 'tg_dev_servers_action' && (args.action === 'start' || args.action === 'restart')) {
+      timeoutMs = 60_000;
+    }
+    const structuredContent = await options.callHost(method, args, timeoutMs);
+    return { structuredContent };
+  }
 
 let currentSettings: any = null;
 let currentCatalog: {
@@ -282,24 +342,20 @@ function isSafeLoopbackUrl(raw: string): boolean {
 }
 
 function $(id: string): HTMLElement {
-  return document.getElementById(id)!;
+  return shadowRoot.getElementById(id)!;
 }
 
 function setStatus(text: string, isError = false) {
+  if (disposed) return;
   const el = $('save-status');
   el.textContent = text;
   el.classList.toggle('is-error', isError);
 }
 
-function applyThemeContext(ctx: any) {
-  if (!ctx) return;
-  if (ctx.theme) {
-    applyDocumentTheme(ctx.theme);
-    document.documentElement.dataset.theme = ctx.theme === 'dark' ? 'dark' : 'light';
-  }
-  if (ctx.styles?.variables) {
-    applyHostStyleVariables(ctx.styles.variables);
-  }
+function applyTheme(theme: 'light' | 'dark') {
+  const normalized = theme === 'dark' ? 'dark' : 'light';
+  hostEl.dataset.theme = normalized;
+  surface.dataset.theme = normalized;
 }
 
 function splitModelId(fullId: string): { baseId: string; effort: string } {
@@ -315,7 +371,7 @@ function renderQuota(quota: QuotaSnapshot | null) {
   if (!quota || !quota.available) {
     const chip = document.createElement('span');
     chip.className = 'quota-chip quota-muted';
-    chip.textContent = 'Gemini 额度：未检测到采样（需 agy-powertools 写入 quota-samples.json）';
+    chip.textContent = 'Gemini 额度：未检测到采样（需 Powertools 写入 quota-samples.json）';
     container.appendChild(chip);
     return;
   }
@@ -518,10 +574,17 @@ function renderSettings(settings: any) {
 
 function renderUpdateState(updateState: any, fallbackVersion = '') {
   currentUpdateState = updateState || null;
-  const ver = updateState?.currentVersion || fallbackVersion || APP_VERSION;
+  if (typeof options.onUpdateStateChange === 'function') {
+    try {
+      options.onUpdateStateChange(currentUpdateState);
+    } catch {
+      // 忽略外部状态回调异常
+    }
+  }
+  const ver = updateState?.currentVersion || fallbackVersion || panelVersion;
   const verLabel = ver.startsWith('v') ? ver : `v${ver}`;
   $('about-version').textContent = verLabel;
-  const headerVer = document.getElementById('header-version');
+  const headerVer = shadowRoot.getElementById('header-version');
   if (headerVer) headerVer.textContent = verLabel;
 
   const btn = $('btn-update-action') as HTMLButtonElement;
@@ -596,9 +659,9 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
     );
   }
   for (const [id, expected] of pairs) {
-    const el = document.getElementById(id) as HTMLInputElement | null;
+    const el = shadowRoot.getElementById(id) as HTMLInputElement | null;
     if (!el) continue;
-    if (forceAll || document.activeElement !== el) {
+    if (forceAll || shadowRoot.activeElement !== el) {
       const text = String(expected);
       if (el.value !== text) el.value = text;
     }
@@ -620,8 +683,8 @@ function collectPatchFromForm() {
 
   const roles: Record<string, string> = {};
   for (const def of ROLE_DEFS) {
-    const m = (document.getElementById(`role-model-${def.key}`) as HTMLSelectElement | null)?.value;
-    const e = (document.getElementById(`role-effort-${def.key}`) as HTMLSelectElement | null)?.value;
+    const m = (shadowRoot.getElementById(`role-model-${def.key}`) as HTMLSelectElement | null)?.value;
+    const e = (shadowRoot.getElementById(`role-effort-${def.key}`) as HTMLSelectElement | null)?.value;
     if (m && e) roles[def.key] = `${m}-${e}`;
   }
 
@@ -694,19 +757,19 @@ function cancelPendingSaveTimer() {
 }
 
 function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
-  if (isRendering || !currentSettings) return;
+  if (disposed || isRendering || !currentSettings) return;
   cancelPendingSaveTimer();
   const capturedEpoch = stateEpoch;
   setStatus('正在保存…');
   saveTimer = window.setTimeout(() => {
     saveTimer = null;
-    if (capturedEpoch !== stateEpoch) return;
+    if (disposed || capturedEpoch !== stateEpoch) return;
     const patch = collectPatchFromForm();
     pendingSaveChain = pendingSaveChain.then(async () => {
-      if (capturedEpoch !== stateEpoch) return;
+      if (disposed || capturedEpoch !== stateEpoch) return;
       try {
         const res = await callAppTool('tg_save_settings', { patch });
-        if (capturedEpoch !== stateEpoch) return;
+        if (disposed || capturedEpoch !== stateEpoch) return;
         const sc = res?.structuredContent as any;
         if (!sc?.settings) {
           throw new Error('服务端未返回已保存的配置');
@@ -726,7 +789,7 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
         const timeText = new Date().toLocaleTimeString('zh-CN', { hour12: false });
         setStatus(`已保存 ${timeText}`);
       } catch (err: any) {
-        if (capturedEpoch === stateEpoch) {
+        if (!disposed && capturedEpoch === stateEpoch) {
           setStatus(`保存失败：${err?.message || '请重试'}`, true);
         }
       }
@@ -776,11 +839,11 @@ function renderEventStats() {
 }
 
 async function refreshEventsQuietly() {
-  if (!isAppConnected) return;
+  if (disposed || !isAppConnected) return;
   const reqSeq = ++eventsRefreshSeq;
   try {
     const res = await callAppTool('tg_get_events', { limit: 200 });
-    if (reqSeq !== eventsRefreshSeq) return;
+    if (disposed || reqSeq !== eventsRefreshSeq) return;
     const sc = res?.structuredContent as any;
     if (Array.isArray(sc?.events)) {
       currentEvents = sc.events;
@@ -890,25 +953,25 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
   if (typeof sc.initialTab === 'string' && VALID_TABS.has(sc.initialTab)) {
     selectTab(sc.initialTab, { skipEventsRefresh: hasEventsPayload });
   }
-  if (!PERF_DIAG.tFirstHydrated && sc.settings) {
-    PERF_DIAG.tFirstHydrated = Date.now();
-  }
 }
 
 async function refreshAll() {
+  if (disposed) return;
   cancelPendingSaveTimer();
   setStatus('正在刷新…');
   const next = pendingSaveChain.then(async () => {
+    if (disposed) return;
     const capturedEventsSeq = ++eventsRefreshSeq;
     try {
       const res = await callAppTool('tg_get_state', {});
+      if (disposed) return;
       hydrateState(res?.structuredContent, { expectedEventsSeq: capturedEventsSeq });
-      if (currentActiveTab === 'dev-servers' && isAppConnected) {
+      if (currentActiveTab === 'dev-servers' && isAppConnected && !disposed) {
         await refreshDevServersStatus({ silent: true });
       }
-      setStatus('已同步最新状态');
+      if (!disposed) setStatus('已同步最新状态');
     } catch (err: any) {
-      setStatus(`刷新失败：${err?.message || '连接异常'}`, true);
+      if (!disposed) setStatus(`刷新失败：${err?.message || '连接异常'}`, true);
     }
   });
   pendingSaveChain = next;
@@ -1008,22 +1071,26 @@ for (let i = 0; i < tabButtons.length; i++) {
 $('nav-quota-guard').addEventListener('click', () => selectTab('quota-guard'));
 $('nav-dev-servers').addEventListener('click', () => selectTab('dev-servers'));
 
-document.addEventListener('visibilitychange', () => {
+const onVisibilityChange = () => {
+  if (disposed) return;
   if (document.hidden) {
     stopDevServersPolling();
   } else if (currentActiveTab === 'dev-servers' && isAppConnected) {
     void refreshDevServersStatus({ silent: true });
     startDevServersPolling();
   }
-});
+};
 
-window.addEventListener('pagehide', () => {
+const onPageHide = () => {
   stopDevServersPolling();
   if (logsGrepTimer !== null) {
     window.clearTimeout(logsGrepTimer);
     logsGrepTimer = null;
   }
-});
+};
+
+document.addEventListener('visibilitychange', onVisibilityChange);
+window.addEventListener('pagehide', onPageHide);
 
 // 原生 <dialog> 确认弹窗（带重入防护与 close 事件兜底）
 function confirmAction(title: string, message: string): Promise<boolean> {
@@ -1352,7 +1419,7 @@ function renderDevServersStatus(st: DevServersStatusPayload) {
 }
 
 async function refreshDevServersStatus(options: { silent?: boolean } = {}) {
-  if (!isAppConnected) return;
+  if (disposed || !isAppConnected) return;
   if (options.silent && devServersPollInFlight) return;
 
   const reqSeq = ++devServersStatusSeq;
@@ -1361,14 +1428,14 @@ async function refreshDevServersStatus(options: { silent?: boolean } = {}) {
 
   try {
     const res = await callAppTool('tg_dev_servers_status', {});
-    if (reqSeq !== devServersStatusSeq) return;
+    if (disposed || reqSeq !== devServersStatusSeq) return;
     const sc = res?.structuredContent as DevServersStatusPayload | undefined;
     if (!sc) throw new Error('服务端未返回服务器状态');
     lastDevServersStatus = sc;
     renderDevServersStatus(sc);
     if (!options.silent) setStatus('已刷新服务器状态');
   } catch (err: any) {
-    if (reqSeq !== devServersStatusSeq) return;
+    if (disposed || reqSeq !== devServersStatusSeq) return;
     const msg = err?.message || '状态获取失败';
     $('ds-sidecar-badge').className = 'status-pill is-danger';
     $('ds-sidecar-badge').textContent = '状态异常';
@@ -1401,18 +1468,11 @@ async function runDevServerRowAction(
   }
   try {
     if (action === 'openUrl') {
-      try {
-        await callAppTool('tg_dev_servers_action', { action: 'openUrl', url: item.url });
-        setStatus(`已在浏览器打开 ${item.url}`);
-      } catch (err: any) {
-        const caps = app.getHostCapabilities();
-        if (caps?.openLinks && isSafeLoopbackUrl(item.url)) {
-          await app.openLink({ url: item.url });
-          setStatus(`已打开 ${item.url}`);
-        } else {
-          throw err;
-        }
+      if (!isSafeLoopbackUrl(item.url)) {
+        throw new Error('预览地址仅允许本机环回地址');
       }
+      await callAppTool('tg_dev_servers_action', { action: 'openUrl', url: item.url });
+      setStatus(`已在浏览器打开 ${item.url}`);
       return;
     }
 
@@ -1571,7 +1631,7 @@ function renderLogsViewer(lines: ServerLogLine[]) {
 }
 
 async function loadServerLogs() {
-  if (!activeLogsTarget) return;
+  if (disposed || !activeLogsTarget) return;
   const reqId = ++logsRequestSeq;
   const stream = ($('logs-stream-filter') as HTMLSelectElement).value || 'all';
   const grep = ($('logs-grep-input') as HTMLInputElement).value.trim();
@@ -1588,7 +1648,7 @@ async function loadServerLogs() {
       stream,
       ...(grep ? { grep } : {})
     });
-    if (reqId !== logsRequestSeq || !activeLogsTarget) return;
+    if (disposed || reqId !== logsRequestSeq || !activeLogsTarget) return;
     const sc = (res?.structuredContent || {}) as any;
     const lines = Array.isArray(sc.lines) ? (sc.lines as ServerLogLine[]) : [];
     currentLogLines = lines;
@@ -1599,7 +1659,7 @@ async function loadServerLogs() {
     statusEl.textContent = `最近更新 ${formatLogTime(Date.now())}`;
     renderLogsViewer(lines);
   } catch (err: any) {
-    if (reqId !== logsRequestSeq) return;
+    if (disposed || reqId !== logsRequestSeq) return;
     statusEl.classList.add('is-error');
     statusEl.textContent = `读取日志失败：${err?.message || '请重试'}`;
   }
@@ -1783,14 +1843,11 @@ $('btn-clear-events').addEventListener('click', async () => {
 });
 
 $('btn-open-repo').addEventListener('click', async () => {
-  const caps = app.getHostCapabilities();
-  if (caps?.openLinks) {
-    try {
-      await app.openLink({ url: currentRepositoryUrl });
-      return;
-    } catch {
-      // 忽略打开失败并降级提示
-    }
+  try {
+    await options.callHost('panel.openExternalUrl', { url: currentRepositoryUrl });
+    return;
+  } catch {
+    // 忽略打开失败并降级提示
   }
   setStatus(`仓库地址：${currentRepositoryUrl}`);
 });
@@ -1798,13 +1855,10 @@ $('btn-open-repo').addEventListener('click', async () => {
 $('btn-update-action').addEventListener('click', async () => {
   if (isUpdatingNow) return;
   if (currentUpdateState?.status === 'available' && !currentUpdateState?.canInstall && currentUpdateState?.releaseUrl) {
-    const caps = app.getHostCapabilities();
-    if (caps?.openLinks) {
-      try {
-        await app.openLink({ url: currentUpdateState.releaseUrl });
-        return;
-      } catch { /* fallback to recheck */ }
-    }
+    try {
+      await options.callHost('panel.openExternalUrl', { url: currentUpdateState.releaseUrl });
+      return;
+    } catch { /* fallback to recheck */ }
   }
   const isReadyToInstall = currentUpdateState?.status === 'available' && currentUpdateState?.canInstall;
 
@@ -1812,7 +1866,7 @@ $('btn-update-action').addEventListener('click', async () => {
     const targetVer = currentUpdateState.latestVersion;
     const ok = await confirmAction(
       `立即热更新至 v${targetVer}`,
-      `将从 GitHub Release 下载 v${targetVer} 安装包，完成 SHA256 完整性校验后覆盖插件目录（已保存的设置与日志不受影响；Hook 与面板即时生效，MCP 后端若未自动重载可在 MCP 设置页手动刷新）。`
+      `将从 GitHub Release 下载 v${targetVer} 安装包，完成 SHA256 完整性校验后覆盖插件目录（已保存的设置与日志不受影响；Hook 与 Sidecar 将自动重载生效）。`
     );
     if (!ok) return;
 
@@ -1821,20 +1875,22 @@ $('btn-update-action').addEventListener('click', async () => {
     setStatus(`正在校验并热更新至 v${targetVer}…`);
     try {
       const res = await callAppTool('tg_apply_update', {});
+      if (disposed) return;
       const sc = res?.structuredContent as any;
       isUpdatingNow = false;
       if (sc?.updateState) renderUpdateState(sc.updateState, sc.toVersion);
       if (sc?.updated) {
         const noticeSuffix = sc.updateState?.sidecarNotice ? `；${sc.updateState.sidecarNotice}` : '';
         if (sc.restarted || sc.restartScheduled) {
-          setStatus(`已热更新至 v${sc.toVersion}，MCP 服务正在自动刷新${noticeSuffix}`);
+          setStatus(`已热更新至 v${sc.toVersion}，服务正在自动刷新${noticeSuffix}`);
         } else {
-          setStatus(`已更新至 v${sc.toVersion}（Hook 与面板已生效，请在 MCP 设置页刷新以重载后端）${noticeSuffix}`);
+          setStatus(`已热更新至 v${sc.toVersion}（Hook 与面板已自动重载）${noticeSuffix}`);
         }
       } else {
         setStatus(sc?.error || '当前已是最新版本', Boolean(sc?.error));
       }
     } catch (err: any) {
+      if (disposed) return;
       isUpdatingNow = false;
       renderUpdateState(currentUpdateState);
       setStatus(`热更新失败：${err?.message || '请稍后重试'}`, true);
@@ -1847,6 +1903,7 @@ $('btn-update-action').addEventListener('click', async () => {
   setStatus('正在检查 GitHub 新版本…');
   try {
     const res = await callAppTool('tg_check_update', {});
+    if (disposed) return;
     const sc = res?.structuredContent as any;
     isUpdatingNow = false;
     if (sc?.updateState) renderUpdateState(sc.updateState);
@@ -1863,104 +1920,81 @@ $('btn-update-action').addEventListener('click', async () => {
       setStatus('检查完成');
     }
   } catch (err: any) {
+    if (disposed) return;
     isUpdatingNow = false;
     renderUpdateState(currentUpdateState);
     setStatus(`检查失败：${err?.message || '请稍后重试'}`, true);
   }
 });
 
-function collectNavSummary() {
-  try {
-    const entries = performance.getEntriesByType?.('navigation') || [];
-    const nav = entries[0] as PerformanceNavigationTiming | undefined;
-    if (!nav) return null;
-    return {
-      type: nav.type,
-      dnsMs: Math.round(nav.domainLookupEnd - nav.domainLookupStart),
-      tcpMs: Math.round(nav.connectEnd - nav.connectStart),
-      tlsMs: nav.secureConnectionStart > 0 ? Math.round(nav.connectEnd - nav.secureConnectionStart) : 0,
-      ttfbMs: Math.round(nav.responseStart - nav.requestStart),
-      responseMs: Math.round(nav.responseEnd - nav.responseStart),
-      domInteractiveMs: Math.round(nav.domInteractive),
-      domContentLoadedMs: Math.round(nav.domContentLoadedEventEnd),
-      loadEventEndMs: Math.round(nav.loadEventEnd),
-      durationMs: Math.round(nav.duration),
-      resourceCount: (performance.getEntriesByType?.('resource') || []).length
-    };
-  } catch {
-    return null;
-  }
+if (options.initialTheme) {
+  applyTheme(options.initialTheme);
 }
-
-function sendPerfDiagBeacon(stage: string) {
-  try {
-    const ctx = app.getHostContext?.() as any;
-    const payload = {
-      ...PERF_DIAG,
-      beaconOnly: true,
-      stage,
-      tBeaconSent: Date.now(),
-      connectDurationMs: PERF_DIAG.tConnectDone && PERF_DIAG.tConnectStart
-        ? PERF_DIAG.tConnectDone - PERF_DIAG.tConnectStart
-        : null,
-      hostInfo: app.getHostVersion?.() || null,
-      hostContextSummary: ctx
-        ? {
-            theme: ctx.theme || null,
-            displayMode: ctx.displayMode || null,
-            platform: ctx.platform || null,
-            containerDimensions: ctx.containerDimensions || null
-          }
-        : null,
-      nav: collectNavSummary()
-    };
-    void callAppTool('tg_get_state', { diag: payload }).catch(() => {});
-  } catch {
-    // 诊断上报失败静默忽略
-  }
+if (typeof options.initialTab === 'string' && VALID_TABS.has(options.initialTab)) {
+  selectTab(options.initialTab, { skipEventsRefresh: true });
 }
-
-// 先注册 SDK 回调再 connect（避免漏接初始化通知）
-app.ontoolinput = (params) => {
-  const tab = (params as any)?.arguments?.tab;
-  if (typeof tab === 'string' && VALID_TABS.has(tab)) {
-    selectTab(tab);
-  }
-};
-
-app.ontoolresult = (result) => {
-  if (!PERF_DIAG.tFirstToolResult) PERF_DIAG.tFirstToolResult = Date.now();
-  hydrateState(result?.structuredContent);
-};
-
-app.onhostcontextchanged = (ctx) => {
-  applyThemeContext(ctx);
-};
 
 async function boot() {
   try {
-    PERF_DIAG.tConnectStart = Date.now();
-    await app.connect();
     isAppConnected = true;
-    PERF_DIAG.tConnectDone = Date.now();
-    applyThemeContext(app.getHostContext());
-    sendPerfDiagBeacon('connected');
-
-    // 若通过 sidebar/aux_pane 入口尚未收到 ontoolresult，主动拉取一次完整状态
-    if (!currentSettings) {
-      PERF_DIAG.refreshTriggeredInBoot = true;
-      await refreshAll();
-    }
+    await refreshAll();
+    if (disposed) return;
     if (currentActiveTab === 'dev-servers') {
       if (!lastDevServersStatus) {
         void refreshDevServersStatus({ silent: true });
       }
       startDevServersPolling();
     }
-    window.setTimeout(() => sendPerfDiagBeacon('settled'), 600);
   } catch (err: any) {
-    setStatus(`初始化连接失败：${err?.message || '未知错误'}`, true);
+    if (!disposed) {
+      setStatus(`初始化连接失败：${err?.message || '未知错误'}`, true);
+    }
   }
 }
 
 void boot();
+
+function unmount() {
+  if (disposed) return;
+  if (saveTimer !== null && currentSettings) {
+    window.clearTimeout(saveTimer);
+    saveTimer = null;
+    try {
+      const pendingPatch = collectPatchFromForm();
+      void options.callHost('panel.saveSettings', { patch: pendingPatch }).catch(() => {});
+    } catch {
+      // 卸载时兜底 flush 失败忽略
+    }
+  }
+  disposed = true;
+  isAppConnected = false;
+  stopDevServersPolling();
+  if (logsGrepTimer !== null) {
+    window.clearTimeout(logsGrepTimer);
+    logsGrepTimer = null;
+  }
+  document.removeEventListener('visibilitychange', onVisibilityChange);
+  window.removeEventListener('pagehide', onPageHide);
+  const confirmDlg = shadowRoot.getElementById('confirm-dialog') as HTMLDialogElement | null;
+  if (confirmDlg?.open) confirmDlg.close();
+  const logsDlg = shadowRoot.getElementById('server-logs-dialog') as HTMLDialogElement | null;
+  if (logsDlg?.open) logsDlg.close();
+  while (shadowRoot.firstChild) {
+    shadowRoot.removeChild(shadowRoot.firstChild);
+  }
+}
+
+function hasOpenDialog(): boolean {
+  const confirmDlg = shadowRoot.getElementById('confirm-dialog') as HTMLDialogElement | null;
+  const logsDlg = shadowRoot.getElementById('server-logs-dialog') as HTMLDialogElement | null;
+  return Boolean(confirmDlg?.open || logsDlg?.open);
+}
+
+return {
+  unmount,
+  setTheme: applyTheme,
+  selectTab: (tabId: string) => selectTab(tabId),
+  refresh: () => refreshAll(),
+  hasOpenDialog
+};
+}
