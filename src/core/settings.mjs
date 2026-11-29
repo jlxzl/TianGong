@@ -62,7 +62,6 @@ export const DEFAULT_SETTINGS = Object.freeze({
       },
       swarmWorkflow: {
         autoReviewLoopEnabled: true,
-        autoMonitorEnabled: true,
         stopGateRequireReview: true,
         maxReviewRounds: 3,
         escalationRetryLimit: 2
@@ -221,7 +220,6 @@ export function sanitizeSettings(raw) {
         },
         swarmWorkflow: {
           autoReviewLoopEnabled: toBool(sw.autoReviewLoopEnabled, dqg.swarmWorkflow.autoReviewLoopEnabled),
-          autoMonitorEnabled: toBool(sw.autoMonitorEnabled, dqg.swarmWorkflow.autoMonitorEnabled),
           stopGateRequireReview: toBool(sw.stopGateRequireReview, dqg.swarmWorkflow.stopGateRequireReview),
           maxReviewRounds: clampNumber(sw.maxReviewRounds, dqg.swarmWorkflow.maxReviewRounds, 1, 10, true),
           escalationRetryLimit: clampNumber(sw.escalationRetryLimit, dqg.swarmWorkflow.escalationRetryLimit, 1, 10, true)

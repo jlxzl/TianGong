@@ -38,7 +38,8 @@ import {
   MONITOR_NAME_REGEX,
   readLatestGeneration,
   readQuotaSamples,
-  resolveSwarmTargetConversationId
+  resolveSwarmTargetConversationId,
+  resolveSwarmTargetMember
 } from '../src/core/antigravity-db.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
 
@@ -703,5 +704,63 @@ test('sidecar-client: 多实例按 startedAt 降序回退、Bearer 鉴权头与 
     assert.ok(forceUrls.every((u) => u.endsWith('/runtime/stop')));
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('monitor 清理与会话树口径: settings 不含 autoMonitorEnabled 且孤立 monitor 不计入活跃多代理', () => {
+  const sanitized = sanitizeSettings({
+    modules: {
+      quotaGuard: {
+        swarmWorkflow: {
+          autoMonitorEnabled: false,
+          autoReviewLoopEnabled: true
+        }
+      }
+    }
+  });
+  assert.equal('autoMonitorEnabled' in sanitized.modules.quotaGuard.swarmWorkflow, false);
+
+  const root = mkdtempSync(join(tmpdir(), 'tg-monitor-tree-'));
+  try {
+    const dbPath = join(root, 'conversation_summaries.db');
+    const db = new DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        agent_name TEXT,
+        parent_conversation_id TEXT,
+        killed INTEGER DEFAULT 0,
+        status TEXT
+      )
+    `);
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)').run('c-root', '', '', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)').run('c-impl', 'l2-worker', 'c-root', 1, 'CASCADE_RUN_STATUS_IDLE');
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)').run('c-mon', 'monitor', 'c-root', 0, 'CASCADE_RUN_STATUS_IDLE');
+    db.close();
+
+    const rootHierarchy = getConversationHierarchy('c-root', { appDataDir: root });
+    assert.equal(rootHierarchy.self.isMonitor, false);
+    assert.equal(rootHierarchy.activeSwarmWorkers.length, 1);
+    assert.equal(rootHierarchy.activeSwarmWorkers[0].agentName, 'monitor');
+    assert.deepEqual(rootHierarchy.activeNonMonitorSwarmWorkers, []);
+    assert.equal(rootHierarchy.hasActiveMultiAgent, false);
+    assert.equal(rootHierarchy.treeHasActiveSwarm, false);
+
+    const monHierarchy = getConversationHierarchy('c-mon', { appDataDir: root });
+    assert.equal(monHierarchy.self.isMonitor, true);
+    assert.equal(monHierarchy.hasActiveMultiAgent, false);
+    assert.equal(monHierarchy.treeHasActiveSwarm, false);
+
+    const target = resolveSwarmTargetMember('c-root', 'monitor', { appDataDir: root });
+    assert.equal(target?.conversationId, 'c-mon');
+
+    for (const valid of ['monitor', 'monitor_1', 'monitor-2', 'swarm-monitor', 'swarm_monitor']) {
+      assert.equal(MONITOR_NAME_REGEX.test(valid), true, `expected ${valid} to match MONITOR_NAME_REGEX`);
+    }
+    for (const invalid of ['monitoring-tool', 'monitor-cleanup', 'monitor-reviewer']) {
+      assert.equal(MONITOR_NAME_REGEX.test(invalid), false, `expected ${invalid} not to match MONITOR_NAME_REGEX`);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

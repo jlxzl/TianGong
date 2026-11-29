@@ -928,3 +928,102 @@ test('全面复审回归：C1 子会话冷启动免死锁、C2 Stop 等待/子�
     env.cleanup();
   }
 });
+
+test('monitor 清理与低配额口径: 配置表、孤立 monitor 阈值与 monitor 自身静默保护', () => {
+  const env = createFixtureEnv();
+  const now = 1_760_000_000_000;
+  try {
+    // a) SessionStart 注入的配置表不再包含 自动monitor: 且仍包含 monitor: gemini-4-hydrogen-low
+    const ss = dispatchHookEvent('SessionStart', { conversationId: 'c-ss-mon' }, { ...env, now });
+    const ssMsg = ss.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.equal(ssMsg.includes('自动monitor:'), false);
+    assert.ok(ssMsg.includes('monitor: gemini-4-hydrogen-low'));
+
+    // b) 根会话仅剩未 kill 的 monitor、5h 剩余 4%（低于 Swarm 5% 线但高于单会话 3% 线）
+    env.addChild('w-done-impl', 'l2-worker', 'c-root-only-mon', 1, 'CASCADE_RUN_STATUS_IDLE');
+    env.addChild('w-alive-mon', 'monitor', 'c-root-only-mon', 0, 'CASCADE_RUN_STATUS_IDLE');
+    env.setQuota({ fiveHourPct: 4.0, weeklyPct: 50, fiveHourReset: now + 3600000, now });
+
+    const preInvRoot = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-root-only-mon',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.deepEqual(preInvRoot, {});
+
+    const preToolSwarmAdd = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-root-only-mon',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'w-next', model: 'gemini-4-hydrogen-xhigh' } }
+    }, { ...env, now });
+    assert.equal(preToolSwarmAdd.decision, 'allow');
+
+    const preToolSubagent = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-root-only-mon',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Model: 'flash', Prompt: '验证' } }
+    }, { ...env, now });
+    assert.equal(preToolSubagent.decision, 'allow');
+
+    // c1) monitor 自身在低配额（2%）被唤醒且树内无其他活跃业务 worker 时直接返回 {} 且不记误报事件
+    const eventsBeforeMonIdle = readEvents({ dataDir: env.dataDir }).length;
+    env.setQuota({ fiveHourPct: 2.0, weeklyPct: 50, fiveHourReset: now + 3600000, now: now + 1000 });
+    const monIdle = dispatchHookEvent('PreInvocation', {
+      conversationId: 'w-alive-mon',
+      invocationNum: 0,
+      lastUserInput: '检查状态'
+    }, { ...env, now: now + 1000 });
+    assert.deepEqual(monIdle, {});
+    assert.equal(readEvents({ dataDir: env.dataDir }).length, eventsBeforeMonIdle);
+
+    // b2) 根会话仅剩孤立 monitor、5h 降至 2.0%（<= 单会话 3% 线）时按单会话强收尾，而非活跃 Swarm
+    const rootSingleHard = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-root-only-mon',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 1500 });
+    const rootHardMsg = rootSingleHard.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.ok(rootHardMsg.includes('（单会话）'));
+    assert.equal(rootHardMsg.includes('（活跃 Swarm）'), false);
+    const eventsAfterRootHard = readEvents({ dataDir: env.dataDir });
+    assert.equal(eventsAfterRootHard[0]?.target, '单会话强收尾');
+
+    // c2) 树内仍有活跃业务 worker 时（保持同一周期 fiveHourReset = now + 3600000）
+    env.addChild('w-active-impl', 'l2-worker', 'c-root-only-mon', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    env.setQuota({ fiveHourPct: 4.0, weeklyPct: 50, fiveHourReset: now + 3600000, now: now + 2000 });
+
+    // 反向对照：存在活跃业务 worker 时，4.0% 触发 5% 多代理只收不发拦截
+    const preToolSwarmBlocked = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-root-only-mon',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'w-next2', model: 'gemini-4-hydrogen-xhigh' } }
+    }, { ...env, now: now + 2000 });
+    assert.equal(preToolSwarmBlocked.decision, 'deny');
+
+    // monitor 软刹车（4.0%）仅提示只读静默，不含分支提交指令
+    const monSoft = dispatchHookEvent('PreInvocation', {
+      conversationId: 'w-alive-mon',
+      invocationNum: 0,
+      lastUserInput: '检查状态'
+    }, { ...env, now: now + 2100 });
+    const monSoftMsg = monSoft.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.ok(monSoftMsg.includes('monitor 看门狗'));
+    assert.equal(monSoftMsg.includes('提交/暂存到各自工作分支'), false);
+    const eventsAfterMonSoft = readEvents({ dataDir: env.dataDir });
+    assert.equal(eventsAfterMonSoft[0]?.rule, 'quota_child_soft_brake');
+    assert.equal(eventsAfterMonSoft[0]?.target, 'monitor 预警静默');
+
+    // monitor 硬刹车（2.0%，同周期）：证明 c1 未污染同周期去重键且走 monitor 静默保护
+    env.setQuota({ fiveHourPct: 2.0, weeklyPct: 50, fiveHourReset: now + 3600000, now: now + 3000 });
+    const monHard = dispatchHookEvent('PreInvocation', {
+      conversationId: 'w-alive-mon',
+      invocationNum: 0,
+      lastUserInput: '检查状态'
+    }, { ...env, now: now + 3000 });
+    const monHardMsg = monHard.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.ok(monHardMsg.includes('monitor 看门狗'));
+    assert.equal(monHardMsg.includes('提交/暂存到各自工作分支'), false);
+    const eventsAfterMonHard = readEvents({ dataDir: env.dataDir });
+    assert.equal(eventsAfterMonHard[0]?.rule, 'quota_child_brake');
+    assert.equal(eventsAfterMonHard[0]?.target, 'monitor 静默保护');
+  } finally {
+    env.cleanup();
+  }
+});

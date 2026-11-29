@@ -17,6 +17,9 @@ export const NEW_SESSION_HANDOFF_REMINDER =
  */
 export function shouldUseMultiAgentQuotaThresholds(hierarchy) {
   if (!hierarchy) return false;
+  if (hierarchy.self?.isMonitor) {
+    return Boolean(hierarchy.hasActiveMultiAgent || hierarchy.treeHasActiveSwarm);
+  }
   return Boolean(
     hierarchy.hasActiveMultiAgent ||
     hierarchy.treeHasActiveSwarm ||
@@ -113,7 +116,7 @@ export function formatRoleTableText(settings) {
     '【天工实时配置表】Swarm 各角色模型与编排策略（以本表为准，勿硬编码）：',
     `- L1攻坚: ${r.l1Core} | 代码审查员: ${r.codeReviewer} | 视觉审查员: ${r.visualReviewer}`,
     `- L2实施: ${r.l2Worker} | Fixer: ${r.fixer} | monitor: ${r.monitor}`,
-    `- 自动审改LOOP: ${sw.autoReviewLoopEnabled ? '开启' : '关闭'} | 自动monitor: ${sw.autoMonitorEnabled ? '开启' : '关闭'} | 最大审改轮次: ${sw.maxReviewRounds} | L2升级上限: ${sw.escalationRetryLimit} 轮`
+    `- 自动审改LOOP: ${sw.autoReviewLoopEnabled ? '开启' : '关闭'} | 最大审改轮次: ${sw.maxReviewRounds} | L2升级上限: ${sw.escalationRetryLimit} 轮`
   ];
   return lines.join('\n');
 }
@@ -173,13 +176,18 @@ export function buildHardWindDownMessage({ isSwarm = false, hasActiveSubagents =
 export function buildChildBrakeMessage({
   kind = 'subagent',
   isReadOnlyOrSandboxed = false,
+  isMonitor = false,
   reasons = [],
   isSoftFreeze = false
 }) {
-  const roleLabel = kind === 'swarm_worker' ? 'Swarm worker' : '子代理/工作流子智能体';
+  const roleLabel = isMonitor
+    ? 'monitor 看门狗'
+    : (kind === 'swarm_worker' ? 'Swarm worker' : '子代理/工作流子智能体');
   const stageLabel = isSoftFreeze ? '低配额预警·轻量刹车' : '低配额紧急刹车';
   let actionLine;
-  if (kind === 'swarm_worker') {
+  if (isMonitor) {
+    actionLine = '当前已进入低配额保护区：仅保持只读观察与静默休眠，严禁发起新派工、修改代码或输出业务汇报/分支提交指令；若其余业务成员已收口请保持静默等待主会话结项。';
+  } else if (kind === 'swarm_worker') {
     actionLine = '请立即停止扩张新任务（禁止再调用 swarm add / invoke_subagent / run_workflow），将当前最小原子改动落盘并提交/暂存到各自工作分支，在公告板向 Coordinator/父级回报改动文件、验证结果与未完成阻塞点后立即结束本轮。';
   } else if (isReadOnlyOrSandboxed) {
     actionLine = '请立即停止进一步检索或页面交互，直接将目前已获取的关键事实、文件路径或检查结果整理回报给父会话并立即结束本轮（不要尝试写入项目文件）。';

@@ -455,7 +455,6 @@ function renderSettings(settings: any) {
     researchSel.value = qg.modelRouting.researchSubagentModel;
 
     ($('auto-review-loop') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.autoReviewLoopEnabled);
-    ($('auto-monitor') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.autoMonitorEnabled);
     ($('stop-gate') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.stopGateRequireReview);
     ($('max-review-rounds') as HTMLInputElement).value = String(qg.swarmWorkflow.maxReviewRounds);
     ($('escalation-limit') as HTMLInputElement).value = String(qg.swarmWorkflow.escalationRetryLimit);
@@ -633,7 +632,6 @@ function collectPatchFromForm() {
         },
         swarmWorkflow: {
           autoReviewLoopEnabled: checked('auto-review-loop'),
-          autoMonitorEnabled: checked('auto-monitor'),
           stopGateRequireReview: checked('stop-gate'),
           maxReviewRounds: num('max-review-rounds', curQg?.swarmWorkflow?.maxReviewRounds ?? 3),
           escalationRetryLimit: num('escalation-limit', curQg?.swarmWorkflow?.escalationRetryLimit ?? 2)

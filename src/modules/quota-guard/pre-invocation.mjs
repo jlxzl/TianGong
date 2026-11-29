@@ -136,7 +136,11 @@ export function handlePreInvocation(payload, ctx) {
 
     const hierarchy = getHierarchy();
     const isChild = hierarchy.self.isChild;
-    const isSwarm = hierarchy.activeSwarmWorkers.length > 0;
+    const isMonitor = Boolean(hierarchy.self.isMonitor);
+    if (isMonitor && !hierarchy.treeHasActiveSwarm && !hierarchy.hasActiveMultiAgent) {
+      return {};
+    }
+    const isSwarm = (hierarchy.activeNonMonitorSwarmWorkers || []).length > 0;
     const hasActiveSubagents = hierarchy.activeSubagents.length > 0;
     const useMultiAgentThresholds = shouldUseMultiAgentQuotaThresholds(hierarchy);
 
@@ -174,6 +178,7 @@ export function handlePreInvocation(payload, ctx) {
           ? buildChildBrakeMessage({
               kind: hierarchy.self.kind,
               isReadOnlyOrSandboxed: hierarchy.self.isReadOnlyOrSandboxed,
+              isMonitor,
               reasons,
               isSoftFreeze: false
             })
@@ -181,7 +186,9 @@ export function handlePreInvocation(payload, ctx) {
 
         const ruleName = isChild ? 'quota_child_brake' : 'quota_hard_wind_down';
         const targetLabel = isChild
-          ? (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 紧急刹车' : '子代理紧急刹车')
+          ? (isMonitor
+              ? 'monitor 静默保护'
+              : (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 紧急刹车' : '子代理紧急刹车'))
           : (isSwarm ? 'Swarm 强收尾' : (hasActiveSubagents ? '多子代理强收尾' : '单会话强收尾'));
 
         appendEvent({
@@ -222,6 +229,7 @@ export function handlePreInvocation(payload, ctx) {
           ? buildChildBrakeMessage({
               kind: hierarchy.self.kind,
               isReadOnlyOrSandboxed: hierarchy.self.isReadOnlyOrSandboxed,
+              isMonitor,
               reasons,
               isSoftFreeze: true
             })
@@ -237,7 +245,9 @@ export function handlePreInvocation(payload, ctx) {
           action: 'inject',
           conversationId,
           target: isChild
-            ? (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 预警刹车' : '子代理预警刹车')
+            ? (isMonitor
+                ? 'monitor 预警静默'
+                : (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 预警刹车' : '子代理预警刹车'))
             : (isSwarm ? 'Swarm 只收不发' : '多子代理只收不发'),
           reason: reasons[0]
         }, { dataDir });

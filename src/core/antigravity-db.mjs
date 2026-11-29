@@ -28,7 +28,7 @@ export const READ_ONLY_OR_SANDBOX_SUBAGENTS = Object.freeze(new Set([
   'image-generator'
 ]));
 
-export const MONITOR_NAME_REGEX = /^(?:monitor)(?:$|[-_\d])|(?:^|[-_])monitor$/i;
+export const MONITOR_NAME_REGEX = /^(?:swarm[-_])?monitor(?:[-_]?\d+)?$/i;
 
 export function getAntigravityRoot(overrideRoot) {
   if (overrideRoot && typeof overrideRoot === 'string') return overrideRoot;
@@ -262,11 +262,13 @@ export function getConversationHierarchy(
       rootConversationId: String(conversationId || ''),
       isChild: false,
       kind: 'root',
+      isMonitor: false,
       isReadOnlyOrSandboxed: false
     },
     ancestors: [],
     allSwarmWorkers: [],
     activeSwarmWorkers: [],
+    activeNonMonitorSwarmWorkers: [],
     allSubagents: [],
     activeSubagents: [],
     hasActiveMultiAgent: false,
@@ -411,11 +413,13 @@ export function getConversationHierarchy(
     }
 
     const activeSwarmWorkers = allSwarmWorkers.filter((w) => !w.killed);
+    const activeNonMonitorSwarmWorkers = activeSwarmWorkers.filter((w) => !MONITOR_NAME_REGEX.test(w.agentName));
     const activeSubagents = allSubagents.filter((s) => s.isRunning);
-    const hasActiveMultiAgent = activeSwarmWorkers.length > 0 || activeSubagents.length > 0;
+    const hasActiveMultiAgent = activeNonMonitorSwarmWorkers.length > 0 || activeSubagents.length > 0;
+    const isMonitor = Boolean(isChild && MONITOR_NAME_REGEX.test(selfAgentName));
 
     // 判定当前会话所在的整棵会话树是否处于活跃 Swarm 状态（支持多层后代遍历）
-    let treeHasActiveSwarm = activeSwarmWorkers.length > 0 || selfKind === 'swarm_worker';
+    let treeHasActiveSwarm = activeNonMonitorSwarmWorkers.length > 0 || (selfKind === 'swarm_worker' && !isMonitor);
     if (!treeHasActiveSwarm && isChild && rootConversationId && rootConversationId !== conversationId) {
       const seenTree = new Set([rootConversationId]);
       let treeFrontier = [rootConversationId];
@@ -430,7 +434,8 @@ export function getConversationHierarchy(
             if (!cid || seenTree.has(cid)) continue;
             seenTree.add(cid);
             nextTree.push(cid);
-            if (!r.killed && isSwarmWorkerName(String(r.agent_name || '').trim(), currentCustomSet)) {
+            const childAgentName = String(r.agent_name || '').trim();
+            if (!r.killed && isSwarmWorkerName(childAgentName, currentCustomSet) && !MONITOR_NAME_REGEX.test(childAgentName)) {
               treeHasActiveSwarm = true;
               break;
             }
@@ -449,11 +454,13 @@ export function getConversationHierarchy(
         rootConversationId,
         isChild,
         kind: selfKind,
+        isMonitor,
         isReadOnlyOrSandboxed
       },
       ancestors,
       allSwarmWorkers,
       activeSwarmWorkers,
+      activeNonMonitorSwarmWorkers,
       allSubagents,
       activeSubagents,
       hasActiveMultiAgent,
