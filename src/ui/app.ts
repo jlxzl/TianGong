@@ -11,6 +11,28 @@ import {
   applyHostStyleVariables
 } from '@modelcontextprotocol/ext-apps';
 
+// [TEMP-PERF-DIAG] 临时首开白屏耗时诊断采集，定位完成后删除
+const PERF_DIAG: Record<string, any> = {
+  tScriptStart: Date.now(),
+  perfTimeOrigin: Math.round(typeof performance !== 'undefined' && performance.timeOrigin ? performance.timeOrigin : 0),
+  perfNowAtScriptStart: Math.round(typeof performance !== 'undefined' ? performance.now() : 0),
+  origin: typeof window !== 'undefined' ? String(window.origin) : '',
+  href: typeof window !== 'undefined' ? String(window.location?.href || '').slice(0, 200) : '',
+  referrer: typeof document !== 'undefined' ? String(document.referrer || '').slice(0, 200) : '',
+  readyStateAtScriptStart: typeof document !== 'undefined' ? document.readyState : '',
+  tFirstRaf: 0,
+  tConnectStart: 0,
+  tConnectDone: 0,
+  tFirstToolResult: 0,
+  tFirstHydrated: 0,
+  refreshTriggeredInBoot: false
+};
+if (typeof requestAnimationFrame === 'function') {
+  requestAnimationFrame(() => {
+    if (!PERF_DIAG.tFirstRaf) PERF_DIAG.tFirstRaf = Date.now();
+  });
+}
+
 interface ModelCatalogItem {
   id: string;
   label: string;
@@ -645,6 +667,9 @@ function hydrateState(sc: any) {
   if (sc.initialTab === 'events') {
     selectTab('events');
   }
+  if (!PERF_DIAG.tFirstHydrated && sc.settings) {
+    PERF_DIAG.tFirstHydrated = Date.now();
+  }
 }
 
 async function refreshAll() {
@@ -901,8 +926,60 @@ $('btn-update-action').addEventListener('click', async () => {
   }
 });
 
+function collectNavSummary() {
+  try {
+    const entries = performance.getEntriesByType?.('navigation') || [];
+    const nav = entries[0] as PerformanceNavigationTiming | undefined;
+    if (!nav) return null;
+    return {
+      type: nav.type,
+      dnsMs: Math.round(nav.domainLookupEnd - nav.domainLookupStart),
+      tcpMs: Math.round(nav.connectEnd - nav.connectStart),
+      tlsMs: nav.secureConnectionStart > 0 ? Math.round(nav.connectEnd - nav.secureConnectionStart) : 0,
+      ttfbMs: Math.round(nav.responseStart - nav.requestStart),
+      responseMs: Math.round(nav.responseEnd - nav.responseStart),
+      domInteractiveMs: Math.round(nav.domInteractive),
+      domContentLoadedMs: Math.round(nav.domContentLoadedEventEnd),
+      loadEventEndMs: Math.round(nav.loadEventEnd),
+      durationMs: Math.round(nav.duration),
+      resourceCount: (performance.getEntriesByType?.('resource') || []).length
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sendPerfDiagBeacon(stage: string) {
+  try {
+    const ctx = app.getHostContext?.() as any;
+    const payload = {
+      ...PERF_DIAG,
+      beaconOnly: true,
+      stage,
+      tBeaconSent: Date.now(),
+      connectDurationMs: PERF_DIAG.tConnectDone && PERF_DIAG.tConnectStart
+        ? PERF_DIAG.tConnectDone - PERF_DIAG.tConnectStart
+        : null,
+      hostInfo: app.getHostVersion?.() || null,
+      hostContextSummary: ctx
+        ? {
+            theme: ctx.theme || null,
+            displayMode: ctx.displayMode || null,
+            platform: ctx.platform || null,
+            containerDimensions: ctx.containerDimensions || null
+          }
+        : null,
+      nav: collectNavSummary()
+    };
+    void callAppTool('tg_get_state', { diag: payload }).catch(() => {});
+  } catch {
+    // 诊断上报失败静默忽略
+  }
+}
+
 // 先注册 SDK 回调再 connect（避免漏接初始化通知）
 app.ontoolresult = (result) => {
+  if (!PERF_DIAG.tFirstToolResult) PERF_DIAG.tFirstToolResult = Date.now();
   hydrateState(result?.structuredContent);
 };
 
@@ -912,13 +989,18 @@ app.onhostcontextchanged = (ctx) => {
 
 async function boot() {
   try {
+    PERF_DIAG.tConnectStart = Date.now();
     await app.connect();
+    PERF_DIAG.tConnectDone = Date.now();
     applyThemeContext(app.getHostContext());
+    sendPerfDiagBeacon('connected');
 
     // 若通过 sidebar/aux_pane 入口尚未收到 ontoolresult，主动拉取一次完整状态
     if (!currentSettings) {
+      PERF_DIAG.refreshTriggeredInBoot = true;
       await refreshAll();
     }
+    window.setTimeout(() => sendPerfDiagBeacon('settled'), 600);
   } catch (err: any) {
     setStatus(`初始化连接失败：${err?.message || '未知错误'}`, true);
   }

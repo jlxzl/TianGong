@@ -6,7 +6,7 @@
  * - 进程启动后挂载 .unref() 后台静默自动更新轮询器（仅在配置启用且全部会话空闲时自动热更）
  */
 
-import { existsSync, readFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -40,6 +40,26 @@ import {
 
 export const APP_URI = 'ui://tiangong/app.html';
 export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.1';
+
+// [TEMP-PERF-DIAG] 临时首开白屏耗时诊断日志，定位完成后删除
+function appendPerfDiag(dataDir, eventName, payload = {}) {
+  try {
+    const dir = getPluginDataDir(dataDir);
+    mkdirSync(dir, { recursive: true });
+    const now = Date.now();
+    const record = {
+      ts: now,
+      iso: new Date(now).toISOString(),
+      pid: process.pid,
+      uptimeMs: Math.round(process.uptime() * 1000),
+      event: eventName,
+      ...payload
+    };
+    appendFileSync(join(dir, 'perf-diag.jsonl'), JSON.stringify(record) + '\n', 'utf8');
+  } catch {
+    // 诊断日志异常静默忽略
+  }
+}
 
 function parseCliArg(flag, argv = process.argv) {
   const idx = argv.indexOf(flag);
@@ -154,8 +174,14 @@ export function createTianGongMcpServer(options = {}) {
       }
     },
     async (args = {}) => {
+      const t0 = performance.now();
       const state = buildStatePayload({ dataDir, pluginRoot, appDataDir, quotaSamplesPath });
       const initialTab = args?.tab === 'events' ? 'events' : 'quota-guard';
+      appendPerfDiag(dataDir, 'open_tiangong', {
+        durationMs: Number((performance.now() - t0).toFixed(2)),
+        initialTab,
+        argKeys: Object.keys(args || {})
+      });
       return {
         content: [{ type: 'text', text: '已打开天工设置与额度守卫面板。' }],
         structuredContent: {
@@ -173,13 +199,28 @@ export function createTianGongMcpServer(options = {}) {
     {
       title: '读取天工状态',
       description: '读取天工配置、Gemini 实时配额采样、模型目录、拦截日志与更新状态。',
-      inputSchema: {},
+      inputSchema: {
+        diag: z.record(z.unknown()).optional()
+      },
       _meta: {
         ui: { visibility: ['app'] }
       }
     },
-    async () => {
+    async (args = {}) => {
+      if (args?.diag && typeof args.diag === 'object') {
+        appendPerfDiag(dataDir, 'ui_diag', { diag: args.diag });
+        if (args.diag.beaconOnly === true) {
+          return {
+            content: [{ type: 'text', text: 'DIAG_OK' }],
+            structuredContent: {}
+          };
+        }
+      }
+      const t0 = performance.now();
       const state = buildStatePayload({ dataDir, pluginRoot, appDataDir, quotaSamplesPath });
+      appendPerfDiag(dataDir, 'tg_get_state', {
+        durationMs: Number((performance.now() - t0).toFixed(2))
+      });
       return {
         content: [{ type: 'text', text: 'OK' }],
         structuredContent: state
@@ -384,9 +425,14 @@ export function createTianGongMcpServer(options = {}) {
       }
     },
     async () => {
+      const t0 = performance.now();
       const html = existsSync(htmlPath)
         ? readFileSync(htmlPath, 'utf8')
         : '<!doctype html><html lang="zh-CN"><body><p>天工界面资源尚未构建，请运行 npm run build。</p></body></html>';
+      appendPerfDiag(dataDir, 'resource_read', {
+        durationMs: Number((performance.now() - t0).toFixed(2)),
+        bytes: Buffer.byteLength(html, 'utf8')
+      });
       return {
         contents: [
           {
@@ -413,6 +459,7 @@ if (isDirectEntry) {
   const server = createTianGongMcpServer({ dataDir, pluginRoot });
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  appendPerfDiag(dataDir, 'server_connected', { pluginRoot });
 
   if (process.env.TIANGONG_DISABLE_BG_UPDATER !== '1') {
     startBackgroundUpdater({ dataDir, pluginRoot });
