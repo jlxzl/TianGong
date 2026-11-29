@@ -1,0 +1,1 @@
+import '../../dist/sidecar.mjs';

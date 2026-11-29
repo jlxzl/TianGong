@@ -1,0 +1,14 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always",
+  "display_name": "天工原生桥接",
+  "description": "天工会话概览服务器管理与本地开发服务器守护进程",
+  "has_web_ui": false,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  }
+}

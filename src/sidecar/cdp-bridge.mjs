@@ -1,0 +1,896 @@
+/**
+ * 天工（TianGong）CDP 桥接器（零第三方依赖）
+ * - 仅依赖 Node.js >= 22.13 内置模块与全局 WebSocket / fetch
+ * - 轮询 DevToolsActivePort，发现 Antigravity Hub 页面并建立独立命名空间绑定（__tiangongHost / __tiangongReceive）
+ * - 零外部插件符号依赖，绝不抓取宿主 /main.js
+ * - 双向 RPC 路由至本地 supervisor 与配置引擎，并主动向所有已挂载窗口推送实时状态与日志事件
+ */
+
+import { readFileSync } from 'node:fs';
+import { loadSettings } from '../core/settings.mjs';
+import {
+  deleteServerConfig,
+  upsertServerConfig
+} from '../modules/dev-servers/config.mjs';
+import {
+  maybeActivateCdpOnMissingPort,
+  recordDebugPortReady
+} from './cdp-launcher.mjs';
+import { openConfigFile, openUrlInBrowser } from './control-server.mjs';
+import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
+
+const BINDING_NAME = '__tiangongHost';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.1';
+const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+const NON_HUB_CACHE_TTL_MS = 30_000;
+const DEFAULT_POLL_INTERVAL_MS = 3500;
+const DEFAULT_CDP_CMD_TIMEOUT_MS = 5000;
+
+const HUB_PROBE_EXPRESSION = `(function(){try{if(typeof location==='undefined'||location.protocol!=='https:')return false;if(typeof globalThis.__tiangongNative!=='undefined')return true;if(typeof document!=='undefined'&&document.querySelector('[data-testid="overview-panel"]'))return true;var ua=typeof navigator!=='undefined'?String(navigator.userAgent||''):'';var title=typeof document!=='undefined'?String(document.title||''):'';return /Antigravity\\//i.test(ua)&&(/Antigravity/i.test(title)||/^\\/c\\/[a-zA-Z0-9]/.test(location.pathname||''));}catch(_e){return false;}})()`;
+
+function serializeForJs(value) {
+  return JSON.stringify(value)
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
+}
+
+/**
+ * 读取概览面板客户端注入源码（优先构建期内联常量，未定义时回退读取同目录源文件）
+ */
+export function loadOverviewClientSource() {
+  if (typeof __TIANGONG_OVERVIEW_CLIENT_SOURCE__ === 'string' && __TIANGONG_OVERVIEW_CLIENT_SOURCE__) {
+    return __TIANGONG_OVERVIEW_CLIENT_SOURCE__;
+  }
+  return readFileSync(new URL('./overview-client.js', import.meta.url), 'utf8');
+}
+
+/**
+ * 构造带版本注入的客户端可执行脚本
+ */
+export function buildInjectionScript(version = FALLBACK_VERSION, rawSource) {
+  const source = typeof rawSource === 'string' && rawSource
+    ? rawSource
+    : loadOverviewClientSource();
+  const safeVersionLiteral = JSON.stringify(String(version || FALLBACK_VERSION));
+  return source.replace(/'__TIANGONG_CLIENT_VERSION__'/g, () => safeVersionLiteral);
+}
+
+/**
+ * 解析 DevToolsActivePort 文件中的监听端口号
+ */
+export function readDebugPortFromFile(filePath) {
+  if (!filePath || typeof filePath !== 'string') return null;
+  let text;
+  try {
+    text = readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+  if (!text) return null;
+  const firstLine = text.replace(/^\uFEFF/, '').split(/\r?\n/)[0]?.trim() || '';
+  if (!/^\d{1,5}$/.test(firstLine)) return null;
+  const port = Number.parseInt(firstLine, 10);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return port;
+}
+
+function detectWslHostGatewayIp() {
+  try {
+    const raw = readFileSync('/proc/net/route', 'utf8');
+    const lines = raw.split(/\r?\n/).slice(1);
+    for (const line of lines) {
+      const cols = line.trim().split(/\s+/);
+      if (cols.length >= 3 && cols[1] === '00000000' && /^[0-9a-fA-F]{8}$/.test(cols[2])) {
+        const hex = cols[2];
+        const octets = [
+          parseInt(hex.slice(6, 8), 16),
+          parseInt(hex.slice(4, 6), 16),
+          parseInt(hex.slice(2, 4), 16),
+          parseInt(hex.slice(0, 2), 16)
+        ];
+        return octets.join('.');
+      }
+    }
+  } catch {
+    // 非 Linux 或无权限读取时忽略
+  }
+  return '';
+}
+
+function isCandidatePageTarget(target) {
+  if (!target || target.type !== 'page') return false;
+  if (typeof target.webSocketDebuggerUrl !== 'string' || !/^wss?:\/\//i.test(target.webSocketDebuggerUrl)) {
+    return false;
+  }
+  const urlStr = typeof target.url === 'string' ? target.url.trim() : '';
+  if (!urlStr || /^(?:devtools|chrome|chrome-extension|about|edge):/i.test(urlStr)) {
+    return false;
+  }
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== 'https:') return false;
+    if (!ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+    return isLikelyHubTarget(target);
+  } catch {
+    return false;
+  }
+}
+
+function isLikelyHubTarget(target) {
+  const title = typeof target?.title === 'string' ? target.title : '';
+  if (/Antigravity/i.test(title)) return true;
+  try {
+    const parsed = new URL(String(target?.url || ''));
+    if (/^\/c\/[a-zA-Z0-9]/.test(parsed.pathname)) return true;
+  } catch {
+    // 忽略解析异常
+  }
+  return false;
+}
+
+function rewriteWsHostIfNeeded(wsUrl, activeHost) {
+  if (!activeHost || activeHost === '127.0.0.1' || activeHost === 'localhost') {
+    return wsUrl;
+  }
+  try {
+    const parsed = new URL(wsUrl);
+    if (ALLOWED_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+      parsed.hostname = activeHost;
+      return parsed.toString();
+    }
+  } catch {
+    // 忽略重写失败
+  }
+  return wsUrl;
+}
+
+function decodeWsMessageData(data) {
+  if (typeof data === 'string') return data;
+  if (Buffer.isBuffer(data)) return data.toString('utf8');
+  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8');
+  if (ArrayBuffer.isView(data)) {
+    return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8');
+  }
+  return String(data || '');
+}
+
+/**
+ * 创建天工 CDP 桥接器实例
+ */
+export function createCdpBridge(options = {}) {
+  const dataDir = options.dataDir;
+  const version = typeof options.version === 'string' && options.version
+    ? options.version
+    : FALLBACK_VERSION;
+  const supervisor = options.supervisor;
+  if (!supervisor) {
+    throw new Error('createCdpBridge 缺少 supervisor 实例。');
+  }
+
+  const getSettings = typeof options.getSettings === 'function'
+    ? options.getSettings
+    : () => loadSettings({ dataDir });
+
+  const isOverviewEnabledFn = typeof options.isOverviewEnabled === 'function'
+    ? options.isOverviewEnabled
+    : () => {
+      const s = getSettings();
+      return Boolean(s?.enabled && s?.modules?.devServers?.enabled && s?.modules?.devServers?.overviewPanelEnabled);
+    };
+
+  const resolvePortFile = typeof options.portFile === 'string' && options.portFile
+    ? () => options.portFile
+    : () => devToolsPortFile({
+      platform: options.platform,
+      env: options.env,
+      home: options.home
+    });
+
+  const pollIntervalMs = Number.isFinite(Number(options.pollIntervalMs)) && Number(options.pollIntervalMs) >= 50
+    ? Number(options.pollIntervalMs)
+    : DEFAULT_POLL_INTERVAL_MS;
+  const cdpTimeoutMs = Number.isFinite(Number(options.cdpTimeoutMs)) && Number(options.cdpTimeoutMs) >= 200
+    ? Number(options.cdpTimeoutMs)
+    : DEFAULT_CDP_CMD_TIMEOUT_MS;
+  const activateRetryDelayMs = Number.isFinite(Number(options.activateRetryDelayMs)) && Number(options.activateRetryDelayMs) >= 0
+    ? Number(options.activateRetryDelayMs)
+    : 60_000;
+  const skipHubProbe = Boolean(options.skipHubProbe);
+
+  const fetchFn = typeof options.fetchFn === 'function' ? options.fetchFn : globalThis.fetch;
+  const WebSocketCtor = options.WebSocketClass || globalThis.WebSocket;
+  const maybeActivateCdpFn = typeof options.maybeActivateCdpFn === 'function'
+    ? options.maybeActivateCdpFn
+    : maybeActivateCdpOnMissingPort;
+  const recordDebugPortReadyFn = typeof options.recordDebugPortReadyFn === 'function'
+    ? options.recordDebugPortReadyFn
+    : recordDebugPortReady;
+  const openUrlFn = options.openUrlFn;
+  const openFileFn = options.openFileFn;
+  const rawClientSource = options.overviewClientSource;
+
+  const sessions = new Map();
+  const nonHubTargets = new Map();
+
+  let running = false;
+  let mountEnabled = Boolean(isOverviewEnabledFn());
+  let pollTimer = null;
+  let pollInFlight = false;
+  let connected = false;
+  let everConnected = false;
+  let lastError = '';
+  let lastPortFile = resolvePortFile();
+  let missingPortPolls = 0;
+  let autoActivateAttempted = false;
+  let nextAutoActivateAt = 0;
+  let autoActivateInFlight = false;
+  let recordedReadyOnce = false;
+
+  function getClientPublicSettings() {
+    const s = getSettings();
+    const ds = s?.modules?.devServers || {};
+    return {
+      enabled: Boolean(s?.enabled && ds.enabled && ds.overviewPanelEnabled),
+      autoDetectEnabled: ds.autoDetectEnabled !== false,
+      showOtherWorkspaces: ds.showOtherWorkspaces !== false,
+      maxLogLines: Number.isInteger(ds.maxLogLines) ? ds.maxLogLines : 1000,
+      readyTimeoutSec: Number.isInteger(ds.readyTimeoutSec) ? ds.readyTimeoutSec : 30
+    };
+  }
+
+  function getCandidateHosts() {
+    if (Array.isArray(options.cdpHosts) && options.cdpHosts.length > 0) {
+      return options.cdpHosts;
+    }
+    const hosts = ['127.0.0.1'];
+    const envHost = String(options.env?.ANTIGRAVITY_CDP_HOST || process.env.ANTIGRAVITY_CDP_HOST || '').trim();
+    if (envHost && !hosts.includes(envHost)) {
+      hosts.push(envHost);
+    }
+    if (isWslEnvironment({ platform: options.platform, env: options.env })) {
+      const gw = detectWslHostGatewayIp();
+      if (gw && !hosts.includes(gw)) {
+        hosts.push(gw);
+      }
+    }
+    return hosts;
+  }
+
+  async function dispatchRpc(method, params = {}) {
+    switch (method) {
+      case 'servers.ping':
+        return {
+          ok: true,
+          version,
+          pid: process.pid,
+          settings: getClientPublicSettings()
+        };
+
+      case 'servers.list': {
+        if (typeof params?.workspaceRoot !== 'string' || !params.workspaceRoot.trim()) {
+          throw new Error('缺少工作区路径 workspaceRoot。');
+        }
+        const pubSettings = getClientPublicSettings();
+        const includeDetected = typeof params.includeDetected === 'boolean'
+          ? params.includeDetected
+          : pubSettings.autoDetectEnabled;
+        const listed = await supervisor.listWorkspace(params.workspaceRoot, { includeDetected });
+        return {
+          ...listed,
+          settings: pubSettings
+        };
+      }
+
+      case 'servers.configure': {
+        if (typeof params?.workspaceRoot !== 'string' || !params.workspaceRoot.trim()) {
+          throw new Error('缺少工作区路径 workspaceRoot。');
+        }
+        const action = params.action || 'upsert';
+        if (action === 'delete') {
+          const rawName = typeof params.name === 'string' && params.name.trim()
+            ? params.name.trim()
+            : (typeof params.config?.name === 'string' ? params.config.name.trim() : '');
+          if (!rawName) {
+            throw new Error('待删除的服务名称不能为空。');
+          }
+          await supervisor.stopServer(params.workspaceRoot, rawName);
+          const delRes = deleteServerConfig(params.workspaceRoot, rawName, {
+            target: params.target || 'auto',
+            dataDir
+          });
+          const listed = await supervisor.listWorkspace(params.workspaceRoot);
+          void broadcastEvent('server-state', { workspaceRoot: listed.workspaceRoot, refresh: true });
+          return {
+            saved: true,
+            deleted: delRes.deleted,
+            source: delRes.source,
+            servers: listed.servers
+          };
+        }
+        if (action === 'upsert') {
+          if (!params.config || typeof params.config !== 'object' || Array.isArray(params.config)) {
+            throw new Error('缺少合法的服务配置对象 config。');
+          }
+          const upRes = upsertServerConfig(params.workspaceRoot, params.config, {
+            target: params.target || 'launch.json',
+            dataDir
+          });
+          const listed = await supervisor.listWorkspace(params.workspaceRoot);
+          void broadcastEvent('server-state', { workspaceRoot: listed.workspaceRoot, refresh: true });
+          return {
+            saved: true,
+            targetPath: upRes.targetPath,
+            source: upRes.source,
+            config: upRes.config,
+            servers: listed.servers
+          };
+        }
+        throw new Error(`不支持的配置操作：${String(action)}`);
+      }
+
+      case 'servers.start': {
+        if (typeof params?.workspaceRoot !== 'string' || !params.workspaceRoot.trim()) {
+          throw new Error('缺少工作区路径 workspaceRoot。');
+        }
+        if (typeof params?.name !== 'string' || !params.name.trim()) {
+          throw new Error('缺少服务名称 name。');
+        }
+        return supervisor.startServer(params.workspaceRoot, params.name, {
+          restart: Boolean(params.restart),
+          waitForReady: params.waitForReady !== false,
+          timeoutSec: params.timeoutSec
+        });
+      }
+
+      case 'servers.stop': {
+        if (typeof params?.workspaceRoot !== 'string' || !params.workspaceRoot.trim()) {
+          throw new Error('缺少工作区路径 workspaceRoot。');
+        }
+        if (typeof params?.name !== 'string' || !params.name.trim()) {
+          throw new Error('缺少服务名称 name。');
+        }
+        const trimmedName = params.name.trim();
+        const res = await supervisor.stopServer(params.workspaceRoot, trimmedName);
+        const listed = await supervisor.listWorkspace(params.workspaceRoot);
+        return {
+          stopped: res.stopped ? [trimmedName] : [],
+          server: res.server,
+          servers: listed.servers
+        };
+      }
+
+      case 'servers.stopAll': {
+        if (typeof params?.workspaceRoot === 'string' && params.workspaceRoot.trim()) {
+          return supervisor.stopWorkspaceAll(params.workspaceRoot);
+        }
+        const resAll = await supervisor.stopAll();
+        return {
+          stopped: resAll.stopped,
+          servers: []
+        };
+      }
+
+      case 'servers.logs': {
+        if (typeof params?.workspaceRoot !== 'string' || !params.workspaceRoot.trim()) {
+          throw new Error('缺少工作区路径 workspaceRoot。');
+        }
+        if (typeof params?.name !== 'string' || !params.name.trim()) {
+          throw new Error('缺少服务名称 name。');
+        }
+        return supervisor.getLogs(params.workspaceRoot, params.name, {
+          sinceSeq: params.sinceSeq,
+          tail: params.tail,
+          stream: params.stream,
+          grep: params.grep
+        });
+      }
+
+      case 'servers.clearLogs': {
+        if (typeof params?.workspaceRoot !== 'string' || !params.workspaceRoot.trim()) {
+          throw new Error('缺少工作区路径 workspaceRoot。');
+        }
+        if (typeof params?.name !== 'string' || !params.name.trim()) {
+          throw new Error('缺少服务名称 name。');
+        }
+        return supervisor.clearLogs(params.workspaceRoot, params.name);
+      }
+
+      case 'servers.openUrl':
+        return openUrlInBrowser(params?.url, { openUrlFn });
+
+      case 'servers.openConfig':
+        return openConfigFile(params?.workspaceRoot, params?.source, {
+          dataDir,
+          openFileFn
+        });
+
+      default: {
+        const err = new Error(`不支持的桥接方法：${String(method)}`);
+        err.code = 'UNKNOWN_METHOD';
+        throw err;
+      }
+    }
+  }
+
+  function createCdpSession(targetId, wsUrl) {
+    let nextCmdId = 1;
+    const pending = new Map();
+    let closed = false;
+    const ws = new WebSocketCtor(wsUrl);
+
+    const session = {
+      targetId,
+      wsUrl,
+      ws,
+      attached: false,
+      scriptIdentifier: '',
+      send,
+      pushToClient,
+      close
+    };
+
+    function rejectAllPending(reason) {
+      for (const item of pending.values()) {
+        clearTimeout(item.timer);
+        item.reject(new Error(reason));
+      }
+      pending.clear();
+    }
+
+    function send(method, params = {}) {
+      if (closed || ws.readyState !== 1) {
+        return Promise.reject(new Error('CDP WebSocket 连接未打开'));
+      }
+      const id = nextCmdId++;
+      return new Promise((resolvePromise, rejectPromise) => {
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          rejectPromise(new Error(`CDP 调用超时：${method}`));
+        }, cdpTimeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+
+        pending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer });
+        try {
+          ws.send(JSON.stringify({ id, method, params }));
+        } catch (err) {
+          clearTimeout(timer);
+          pending.delete(id);
+          rejectPromise(err);
+        }
+      });
+    }
+
+    function pushToClient(messageObj) {
+      if (closed || ws.readyState !== 1) return Promise.resolve();
+      const expr = `globalThis.__tiangongReceive?.(${serializeForJs(messageObj)})`;
+      return send('Runtime.evaluate', {
+        expression: expr,
+        awaitPromise: false
+      }).catch(() => {
+        // 推送时页面刷新或断开忽略
+      });
+    }
+
+    function handleBindingPayload(rawPayload) {
+      if (typeof rawPayload !== 'string' || Buffer.byteLength(rawPayload, 'utf8') > 512 * 1024) {
+        return;
+      }
+      let reqMsg;
+      try {
+        reqMsg = JSON.parse(rawPayload);
+      } catch {
+        return;
+      }
+      if (
+        !reqMsg ||
+        typeof reqMsg !== 'object' ||
+        Array.isArray(reqMsg) ||
+        typeof reqMsg.id !== 'string' ||
+        reqMsg.id.length === 0 ||
+        reqMsg.id.length > 128 ||
+        typeof reqMsg.method !== 'string'
+      ) {
+        return;
+      }
+      if (
+        reqMsg.params !== undefined &&
+        (!reqMsg.params || typeof reqMsg.params !== 'object' || Array.isArray(reqMsg.params))
+      ) {
+        void pushToClient({
+          type: 'response',
+          id: reqMsg.id,
+          ok: false,
+          error: '参数 params 必须为对象',
+          code: 'INVALID_PARAMS'
+        });
+        return;
+      }
+      dispatchRpc(reqMsg.method, reqMsg.params || {})
+        .then((result) => pushToClient({
+          type: 'response',
+          id: reqMsg.id,
+          ok: true,
+          result
+        }))
+        .catch((err) => pushToClient({
+          type: 'response',
+          id: reqMsg.id,
+          ok: false,
+          error: err?.message || '桥接调用失败',
+          code: typeof err?.code === 'string' && err.code ? err.code : 'RPC_ERROR'
+        }));
+    }
+
+    function close() {
+      if (closed) return;
+      closed = true;
+      session.attached = false;
+      rejectAllPending('CDP 会话已关闭');
+      if (sessions.get(targetId) === session) {
+        sessions.delete(targetId);
+      }
+      try {
+        if (ws.readyState === 0 || ws.readyState === 1) {
+          ws.close();
+        }
+      } catch {
+        // 忽略关闭异常
+      }
+    }
+
+    ws.addEventListener('message', (event) => {
+      let msg;
+      try {
+        msg = JSON.parse(decodeWsMessageData(event.data));
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== 'object') return;
+      if (typeof msg.id === 'number') {
+        const entry = pending.get(msg.id);
+        if (!entry) return;
+        pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.error) {
+          entry.reject(new Error(msg.error.message || 'CDP 命令执行失败'));
+        } else {
+          entry.resolve(msg.result || {});
+        }
+        return;
+      }
+      if (msg.method === 'Runtime.bindingCalled' && msg.params?.name === BINDING_NAME) {
+        handleBindingPayload(msg.params.payload);
+      }
+    });
+
+    ws.addEventListener('close', () => {
+      close();
+    });
+
+    ws.addEventListener('error', () => {
+      close();
+    });
+
+    const openPromise = new Promise((resolvePromise, rejectPromise) => {
+      const openTimer = setTimeout(() => {
+        close();
+        rejectPromise(new Error('CDP WebSocket 连接超时'));
+      }, cdpTimeoutMs);
+      if (typeof openTimer.unref === 'function') openTimer.unref();
+
+      ws.addEventListener('open', () => {
+        clearTimeout(openTimer);
+        resolvePromise(session);
+      }, { once: true });
+
+      ws.addEventListener('error', () => {
+        clearTimeout(openTimer);
+        rejectPromise(new Error('CDP WebSocket 连接失败'));
+      }, { once: true });
+    });
+
+    return openPromise;
+  }
+
+  async function attachToTarget(target, activeHost) {
+    const targetId = String(target.id || target.webSocketDebuggerUrl);
+    if (sessions.has(targetId)) return;
+
+    const cachedNonHubAt = nonHubTargets.get(targetId);
+    if (cachedNonHubAt && Date.now() - cachedNonHubAt < NON_HUB_CACHE_TTL_MS) {
+      return;
+    }
+
+    const wsUrl = rewriteWsHostIfNeeded(target.webSocketDebuggerUrl, activeHost);
+    let session;
+    try {
+      session = await createCdpSession(targetId, wsUrl);
+    } catch {
+      return;
+    }
+
+    sessions.set(targetId, session);
+
+    try {
+      await session.send('Runtime.enable');
+      await session.send('Page.enable');
+
+      if (!skipHubProbe) {
+        const probeRes = await session.send('Runtime.evaluate', {
+          expression: HUB_PROBE_EXPRESSION,
+          returnByValue: true
+        });
+        const isHub = probeRes?.result?.type === 'boolean'
+          ? Boolean(probeRes.result.value)
+          : isLikelyHubTarget(target);
+        if (!isHub) {
+          nonHubTargets.set(targetId, Date.now());
+          session.close();
+          return;
+        }
+      }
+
+      if (!mountEnabled || !running) {
+        session.close();
+        return;
+      }
+
+      await session.send('Runtime.addBinding', { name: BINDING_NAME });
+      const injectionScript = buildInjectionScript(version, rawClientSource);
+      const added = await session.send('Page.addScriptToEvaluateOnNewDocument', {
+        source: injectionScript
+      });
+      session.scriptIdentifier = typeof added?.identifier === 'string' ? added.identifier : '';
+      if (!mountEnabled || !running) {
+        if (session.scriptIdentifier) {
+          await session.send('Page.removeScriptToEvaluateOnNewDocument', {
+            identifier: session.scriptIdentifier
+          }).catch(() => {});
+        }
+        session.close();
+        return;
+      }
+      await session.send('Runtime.evaluate', {
+        expression: injectionScript,
+        awaitPromise: false
+      });
+      if (!mountEnabled || !running) {
+        await session.send('Runtime.evaluate', {
+          expression: 'globalThis.__tiangongNative?.dispose?.()',
+          awaitPromise: false
+        }).catch(() => {});
+        if (session.scriptIdentifier) {
+          await session.send('Page.removeScriptToEvaluateOnNewDocument', {
+            identifier: session.scriptIdentifier
+          }).catch(() => {});
+        }
+        session.close();
+        return;
+      }
+
+      session.attached = true;
+      await session.pushToClient({
+        type: 'event',
+        event: 'settings-changed',
+        payload: getClientPublicSettings()
+      });
+    } catch {
+      session.close();
+    }
+  }
+
+  async function unmountAllSessions() {
+    const activeSessions = [...sessions.values()];
+    await Promise.allSettled(
+      activeSessions.map(async (session) => {
+        try {
+          if (session.scriptIdentifier) {
+            await session.send('Page.removeScriptToEvaluateOnNewDocument', {
+              identifier: session.scriptIdentifier
+            });
+          }
+        } catch {
+          // 忽略移除文档脚本异常
+        }
+        try {
+          await session.send('Runtime.evaluate', {
+            expression: 'globalThis.__tiangongNative?.dispose?.()',
+            awaitPromise: false
+          });
+        } catch {
+          // 忽略页面卸载异常
+        }
+        session.close();
+      })
+    );
+    sessions.clear();
+  }
+
+  async function fetchTargetList(port) {
+    const hosts = getCandidateHosts();
+    let lastErrMsg = '';
+    for (const host of hosts) {
+      try {
+        const res = await fetchFn(`http://${host}:${port}/json/list`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(3000)
+        });
+        if (!res?.ok) {
+          lastErrMsg = `CDP /json/list 返回 HTTP ${res?.status || 0}`;
+          continue;
+        }
+        const list = await res.json();
+        if (Array.isArray(list)) {
+          return { targets: list, host };
+        }
+      } catch (err) {
+        lastErrMsg = err?.message || 'CDP 端口不可达';
+      }
+    }
+    throw new Error(lastErrMsg || '无法连接 CDP 调试端口');
+  }
+
+  async function maybeHandleMissingPort(reason) {
+    connected = false;
+    lastError = reason;
+    if (everConnected) return;
+
+    missingPortPolls += 1;
+    if (missingPortPolls < 2 || autoActivateAttempted || autoActivateInFlight) return;
+    if (Date.now() < nextAutoActivateAt) return;
+    if (!mountEnabled) return;
+
+    const settings = getSettings();
+    if (settings?.modules?.devServers?.autoEnableCdp === false) return;
+
+    autoActivateInFlight = true;
+    try {
+      const res = await maybeActivateCdpFn({
+        dataDir,
+        autoEnableCdp: true
+      });
+      if (res?.action === 'yielded' || (res?.action === 'cooldown' && res?.reason === 'install-grace-period')) {
+        nextAutoActivateAt = Date.now() + activateRetryDelayMs;
+      } else {
+        autoActivateAttempted = true;
+      }
+    } catch {
+      autoActivateAttempted = true;
+    } finally {
+      autoActivateInFlight = false;
+    }
+  }
+
+  async function pollOnce() {
+    if (!running || pollInFlight) return;
+    pollInFlight = true;
+    try {
+      lastPortFile = resolvePortFile();
+      if (!mountEnabled) {
+        if (sessions.size > 0) {
+          await unmountAllSessions();
+        }
+        return;
+      }
+
+      const port = readDebugPortFromFile(lastPortFile);
+      if (!port) {
+        await maybeHandleMissingPort('未检测到 DevToolsActivePort 调试端口文件');
+        return;
+      }
+
+      let fetched;
+      try {
+        fetched = await fetchTargetList(port);
+      } catch (err) {
+        await maybeHandleMissingPort(err?.message || '无法连接 CDP 调试端口');
+        return;
+      }
+
+      connected = true;
+      everConnected = true;
+      missingPortPolls = 0;
+      lastError = '';
+      if (!recordedReadyOnce) {
+        recordedReadyOnce = true;
+        try {
+          recordDebugPortReadyFn({ dataDir });
+        } catch {
+          // 忽略状态记录异常
+        }
+      }
+
+      const candidates = fetched.targets.filter(isCandidatePageTarget);
+      const liveIds = new Set(candidates.map((t) => String(t.id || t.webSocketDebuggerUrl)));
+
+      for (const [id, session] of sessions.entries()) {
+        if (!liveIds.has(id)) {
+          session.close();
+        }
+      }
+
+      for (const target of candidates) {
+        if (!mountEnabled || !running) break;
+        await attachToTarget(target, fetched.host);
+      }
+    } finally {
+      pollInFlight = false;
+    }
+  }
+
+  function broadcastEvent(eventName, payload) {
+    const message = {
+      type: 'event',
+      event: eventName,
+      payload
+    };
+    const jobs = [];
+    for (const session of sessions.values()) {
+      if (session.attached) {
+        jobs.push(session.pushToClient(message));
+      }
+    }
+    return Promise.allSettled(jobs);
+  }
+
+  async function syncMountState(nextEnabled) {
+    const enabled = Boolean(nextEnabled);
+    mountEnabled = enabled;
+    if (!enabled) {
+      await unmountAllSessions();
+      return false;
+    }
+    await broadcastEvent('settings-changed', getClientPublicSettings());
+    if (running) {
+      void pollOnce();
+    }
+    return true;
+  }
+
+  function start() {
+    if (running) return;
+    running = true;
+    mountEnabled = Boolean(isOverviewEnabledFn());
+    void pollOnce();
+    pollTimer = setInterval(() => {
+      void pollOnce();
+    }, pollIntervalMs);
+    if (typeof pollTimer.unref === 'function') {
+      pollTimer.unref();
+    }
+  }
+
+  async function stop() {
+    running = false;
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    await unmountAllSessions();
+    connected = false;
+  }
+
+  function getStatus() {
+    let attachedWindows = 0;
+    for (const session of sessions.values()) {
+      if (session.attached) attachedWindows += 1;
+    }
+    return {
+      connected,
+      attachedWindows,
+      everConnected,
+      lastError,
+      portFile: lastPortFile
+    };
+  }
+
+  return {
+    start,
+    stop,
+    pollOnce,
+    syncMountState,
+    broadcastEvent,
+    getStatus
+  };
+}

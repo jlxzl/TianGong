@@ -65,6 +65,64 @@ interface EventRecord {
   estimatedSavedUsd: number;
 }
 
+interface ServerRuntimeState {
+  instanceKey: string;
+  workspaceRoot: string;
+  workspaceName: string;
+  name: string;
+  source: string;
+  status: 'stopped' | 'starting' | 'running' | 'stopping' | 'crashed' | 'attached';
+  pid: number | null;
+  configuredPort: number | null;
+  actualPort: number | null;
+  url: string;
+  startedAt: number | null;
+  stoppedAt: number | null;
+  exitCode: number | null;
+  exitSignal: string | null;
+  error: string;
+  logSeq: number;
+  stderrCount: number;
+}
+
+interface DevServersHealth {
+  id: string;
+  version: string;
+  pid: number;
+  cdp: {
+    connected: boolean;
+    attachedWindows: number;
+    everConnected: boolean;
+    lastError: string;
+    portFile: string;
+  };
+  launcher: {
+    patchedLaunchers: unknown;
+    blockedUntil: number | null;
+    autoRelaunchAttempts: number;
+    lastPromptAt: number | null;
+    lastRelaunchAt: number | null;
+    lastReadyAt: number | null;
+  };
+  runningCount: number;
+  settingsEnabled: boolean;
+}
+
+interface DevServersStatusPayload {
+  sidecarReady: boolean;
+  sidecarError: string;
+  health: DevServersHealth | null;
+  running: ServerRuntimeState[];
+  manualCommand: string;
+}
+
+interface ServerLogLine {
+  seq: number;
+  ts: number;
+  stream: string;
+  text: string;
+}
+
 interface RoleDef {
   key: 'l1Core' | 'codeReviewer' | 'visualReviewer' | 'l2Worker' | 'fixer' | 'monitor';
   title: string;
@@ -171,6 +229,33 @@ let saveTimer: number | null = null;
 let pendingSaveChain: Promise<void> = Promise.resolve();
 let stateEpoch = 0;
 let isRendering = false;
+
+const VALID_TABS = new Set(['quota-guard', 'dev-servers', 'events']);
+let isAppConnected = false;
+let currentActiveTab = 'quota-guard';
+let devServersPollTimer: number | null = null;
+let devServersPollInFlight = false;
+let devServersStatusSeq = 0;
+let lastDevServersStatus: DevServersStatusPayload | null = null;
+let activeLogsTarget: { workspaceRoot: string; name: string } | null = null;
+let currentLogLines: ServerLogLine[] = [];
+let logsGrepTimer: number | null = null;
+let logsRequestSeq = 0;
+const busyServerKeys = new Set<string>();
+let isStoppingAllServers = false;
+
+function isSafeLoopbackUrl(raw: string): boolean {
+  if (typeof raw !== 'string' || !raw || /[\x00-\x1f\x7f\s]/.test(raw)) return false;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '[::1]' || host === '::1';
+  } catch {
+    return false;
+  }
+}
 
 function $(id: string): HTMLElement {
   return document.getElementById(id)!;
@@ -380,6 +465,19 @@ function renderSettings(settings: any) {
     ($('auto-install-idle') as HTMLInputElement).checked = au.autoInstallOnIdle !== false;
     const hours = Number(au.checkIntervalHours || 6);
     $('auto-check-hint').textContent = `默认开启。每 ${hours} 小时检查一次 GitHub 新版本。`;
+
+    const ds = settings.modules?.devServers || {};
+    const dsEnabled = ds.enabled !== false;
+    ($('ds-enabled') as HTMLInputElement).checked = dsEnabled;
+    $('dev-servers-form').classList.toggle('is-disabled-area', !settings.enabled || !dsEnabled);
+    ($('ds-overview-enabled') as HTMLInputElement).checked = ds.overviewPanelEnabled !== false;
+    ($('ds-auto-cdp') as HTMLInputElement).checked = ds.autoEnableCdp !== false;
+    ($('ds-show-other-ws') as HTMLInputElement).checked = ds.showOtherWorkspaces !== false;
+    ($('ds-agent-tools') as HTMLInputElement).checked = ds.agentToolsEnabled !== false;
+    ($('ds-auto-detect') as HTMLInputElement).checked = ds.autoDetectEnabled !== false;
+    ($('ds-stop-on-exit') as HTMLInputElement).checked = ds.stopOnHostExit !== false;
+    ($('ds-max-log-lines') as HTMLInputElement).value = String(ds.maxLogLines ?? 1000);
+    ($('ds-ready-timeout-sec') as HTMLInputElement).value = String(ds.readyTimeoutSec ?? 30);
   } finally {
     isRendering = false;
   }
@@ -418,7 +516,10 @@ function renderUpdateState(updateState: any, fallbackVersion = '') {
     const checkedLabel = updateState?.lastCheckedAt
       ? `上次检查：${formatTime(updateState.lastCheckedAt)}（点击重新检查）`
       : '点击立即重新检查更新';
-    btn.title = checkedLabel;
+    const noticeSuffix = st === 'completed' && updateState?.sidecarNotice
+      ? `；${updateState.sidecarNotice}`
+      : '';
+    btn.title = `${checkedLabel}${noticeSuffix}`;
   } else if (st === 'no-release') {
     btn.textContent = '✓ 已是最新';
     btn.classList.add('is-current');
@@ -439,19 +540,28 @@ function renderUpdateState(updateState: any, fallbackVersion = '') {
 
 function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
   const qg = settings?.modules?.quotaGuard;
-  if (!qg) return;
-  const pairs: Array<[string, number]> = [
-    ['single-5h-pct', qg.quota.singleSession5hWindDownPct],
-    ['swarm-5h-soft-pct', qg.quota.swarm5hSoftFreezePct],
-    ['swarm-5h-hard-pct', qg.quota.swarm5hHardWindDownPct],
-    ['weekly-pct', qg.quota.weeklyWindDownPct],
-    ['freshness-min', qg.quota.freshnessMinutes],
-    ['cold-ctx-k', Math.round(qg.cacheProtection.coldStartMinCtxTokens / 1000)],
-    ['cold-idle-min', qg.cacheProtection.coldStartIdleMinutes],
-    ['large-ctx-k', Math.round(qg.cacheProtection.largeCtxSwitchThresholdTokens / 1000)],
-    ['max-review-rounds', qg.swarmWorkflow.maxReviewRounds],
-    ['escalation-limit', qg.swarmWorkflow.escalationRetryLimit]
-  ];
+  const ds = settings?.modules?.devServers;
+  const pairs: Array<[string, number]> = [];
+  if (qg) {
+    pairs.push(
+      ['single-5h-pct', qg.quota.singleSession5hWindDownPct],
+      ['swarm-5h-soft-pct', qg.quota.swarm5hSoftFreezePct],
+      ['swarm-5h-hard-pct', qg.quota.swarm5hHardWindDownPct],
+      ['weekly-pct', qg.quota.weeklyWindDownPct],
+      ['freshness-min', qg.quota.freshnessMinutes],
+      ['cold-ctx-k', Math.round(qg.cacheProtection.coldStartMinCtxTokens / 1000)],
+      ['cold-idle-min', qg.cacheProtection.coldStartIdleMinutes],
+      ['large-ctx-k', Math.round(qg.cacheProtection.largeCtxSwitchThresholdTokens / 1000)],
+      ['max-review-rounds', qg.swarmWorkflow.maxReviewRounds],
+      ['escalation-limit', qg.swarmWorkflow.escalationRetryLimit]
+    );
+  }
+  if (ds) {
+    pairs.push(
+      ['ds-max-log-lines', ds.maxLogLines ?? 1000],
+      ['ds-ready-timeout-sec', ds.readyTimeoutSec ?? 30]
+    );
+  }
   for (const [id, expected] of pairs) {
     const el = document.getElementById(id) as HTMLInputElement | null;
     if (!el) continue;
@@ -464,6 +574,7 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
 
 function collectPatchFromForm() {
   const curQg = currentSettings?.modules?.quotaGuard;
+  const curDs = currentSettings?.modules?.devServers;
   const num = (id: string, fallback: number) => {
     const el = $(id) as HTMLInputElement;
     const raw = el.value.trim();
@@ -527,6 +638,17 @@ function collectPatchFromForm() {
           maxReviewRounds: num('max-review-rounds', curQg?.swarmWorkflow?.maxReviewRounds ?? 3),
           escalationRetryLimit: num('escalation-limit', curQg?.swarmWorkflow?.escalationRetryLimit ?? 2)
         }
+      },
+      devServers: {
+        enabled: checked('ds-enabled'),
+        overviewPanelEnabled: checked('ds-overview-enabled'),
+        agentToolsEnabled: checked('ds-agent-tools'),
+        autoEnableCdp: checked('ds-auto-cdp'),
+        autoDetectEnabled: checked('ds-auto-detect'),
+        stopOnHostExit: checked('ds-stop-on-exit'),
+        maxLogLines: num('ds-max-log-lines', curDs?.maxLogLines ?? 1000),
+        readyTimeoutSec: num('ds-ready-timeout-sec', curDs?.readyTimeoutSec ?? 30),
+        showOtherWorkspaces: checked('ds-show-other-ws')
       }
     }
   };
@@ -561,6 +683,10 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
         $('settings-form').classList.toggle(
           'is-disabled-area',
           !sc.settings.enabled || !sc.settings.modules.quotaGuard.enabled
+        );
+        $('dev-servers-form').classList.toggle(
+          'is-disabled-area',
+          !sc.settings.enabled || sc.settings.modules?.devServers?.enabled === false
         );
         syncNumericFieldsFromSettings(sc.settings, forceSyncAfterSave);
         if (sc.quota) renderQuota(sc.quota);
@@ -664,8 +790,8 @@ function hydrateState(sc: any) {
     currentEvents = sc.events;
     renderEvents();
   }
-  if (sc.initialTab === 'events') {
-    selectTab('events');
+  if (typeof sc.initialTab === 'string' && VALID_TABS.has(sc.initialTab)) {
+    selectTab(sc.initialTab);
   }
   if (!PERF_DIAG.tFirstHydrated && sc.settings) {
     PERF_DIAG.tFirstHydrated = Date.now();
@@ -679,6 +805,9 @@ async function refreshAll() {
     try {
       const res = await callAppTool('tg_get_state', {});
       hydrateState(res?.structuredContent);
+      if (currentActiveTab === 'dev-servers' && isAppConnected) {
+        await refreshDevServersStatus({ silent: true });
+      }
       setStatus('已同步最新状态');
     } catch (err: any) {
       setStatus(`刷新失败：${err?.message || '连接异常'}`, true);
@@ -691,10 +820,47 @@ async function refreshAll() {
 // 页签切换（同步 aria-selected、focusgroupstart、hidden="until-found" 与 beforematch）
 const tabButtons = [
   { id: 'quota-guard', btn: $('tab-quota-guard'), panel: $('panel-quota-guard') },
+  { id: 'dev-servers', btn: $('tab-dev-servers'), panel: $('panel-dev-servers') },
   { id: 'events', btn: $('tab-events'), panel: $('panel-events') }
 ];
 
+function stopDevServersPolling() {
+  if (devServersPollTimer !== null) {
+    window.clearInterval(devServersPollTimer);
+    devServersPollTimer = null;
+  }
+}
+
+function startDevServersPolling() {
+  stopDevServersPolling();
+  if (currentActiveTab !== 'dev-servers' || document.hidden || !isAppConnected) return;
+  devServersPollTimer = window.setInterval(() => {
+    if (currentActiveTab !== 'dev-servers' || document.hidden || !isAppConnected) {
+      stopDevServersPolling();
+      return;
+    }
+    void refreshDevServersStatus({ silent: true });
+  }, 4000);
+}
+
+function syncModuleNavState(targetId: string) {
+  const navQuota = $('nav-quota-guard');
+  const navServers = $('nav-dev-servers');
+  const isQuota = targetId === 'quota-guard';
+  const isServers = targetId === 'dev-servers';
+  navQuota.classList.toggle('is-active', isQuota);
+  navServers.classList.toggle('is-active', isServers);
+  if (isQuota) navQuota.setAttribute('aria-current', 'page');
+  else navQuota.removeAttribute('aria-current');
+  if (isServers) navServers.setAttribute('aria-current', 'page');
+  else navServers.removeAttribute('aria-current');
+}
+
 function selectTab(targetId: string) {
+  if (!VALID_TABS.has(targetId)) return;
+  const wasDevServers = currentActiveTab === 'dev-servers';
+  currentActiveTab = targetId;
+
   for (const t of tabButtons) {
     const active = t.id === targetId;
     t.btn.setAttribute('aria-selected', String(active));
@@ -705,6 +871,18 @@ function selectTab(targetId: string) {
     } else {
       t.panel.setAttribute('hidden', 'until-found');
     }
+  }
+  syncModuleNavState(targetId);
+
+  if (targetId === 'dev-servers') {
+    if (isAppConnected) {
+      if (!wasDevServers) {
+        void refreshDevServersStatus({ silent: true });
+      }
+      startDevServersPolling();
+    }
+  } else {
+    stopDevServersPolling();
   }
 }
 
@@ -725,6 +903,26 @@ for (let i = 0; i < tabButtons.length; i++) {
   });
   item.panel.addEventListener('beforematch', () => selectTab(item.id));
 }
+
+$('nav-quota-guard').addEventListener('click', () => selectTab('quota-guard'));
+$('nav-dev-servers').addEventListener('click', () => selectTab('dev-servers'));
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stopDevServersPolling();
+  } else if (currentActiveTab === 'dev-servers' && isAppConnected) {
+    void refreshDevServersStatus({ silent: true });
+    startDevServersPolling();
+  }
+});
+
+window.addEventListener('pagehide', () => {
+  stopDevServersPolling();
+  if (logsGrepTimer !== null) {
+    window.clearTimeout(logsGrepTimer);
+    logsGrepTimer = null;
+  }
+});
 
 // 原生 <dialog> 确认弹窗（带重入防护与 close 事件兜底）
 function confirmAction(title: string, message: string): Promise<boolean> {
@@ -758,38 +956,671 @@ function confirmAction(title: string, message: string): Promise<boolean> {
   });
 }
 
+function bindSettingsFormEvents(formEl: HTMLElement) {
+  formEl.addEventListener('change', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (target instanceof HTMLInputElement && target.type === 'number') {
+      if (!isNumericInputValid(target)) {
+        syncNumericFieldsFromSettings(currentSettings, true);
+        return;
+      }
+      scheduleSave(0, true);
+    } else {
+      scheduleSave(0);
+    }
+  });
+  formEl.addEventListener('input', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (target instanceof HTMLInputElement && target.type === 'number') {
+      // 退格清空或越界非法输入态暂不自动落盘（忽略 stepMismatch，允许任意合法自定义整数/小数）
+      if (!isNumericInputValid(target)) return;
+      scheduleSave(450, false);
+    }
+  });
+  formEl.addEventListener('focusout', (e) => {
+    const target = e.target as HTMLElement | null;
+    if (target instanceof HTMLInputElement && target.type === 'number') {
+      if (!isNumericInputValid(target)) {
+        syncNumericFieldsFromSettings(currentSettings, true);
+      }
+    }
+  });
+}
+
 // 绑定表单与工具栏事件
 $('global-enabled').addEventListener('change', () => scheduleSave(0));
 $('qg-enabled').addEventListener('change', () => scheduleSave(0));
-$('settings-form').addEventListener('change', (e) => {
-  const target = e.target as HTMLElement | null;
-  if (!target) return;
-  if (target instanceof HTMLInputElement && target.type === 'number') {
-    if (!isNumericInputValid(target)) {
-      syncNumericFieldsFromSettings(currentSettings, true);
+$('ds-enabled').addEventListener('change', () => scheduleSave(0));
+bindSettingsFormEvents($('settings-form'));
+bindSettingsFormEvents($('dev-servers-form'));
+
+const SERVER_STATUS_META: Record<string, { label: string; tone: string }> = {
+  running: { label: '运行中', tone: 'is-ok' },
+  attached: { label: '外部附着', tone: 'is-ok' },
+  starting: { label: '启动中', tone: 'is-warn' },
+  stopping: { label: '停止中', tone: 'is-warn' },
+  crashed: { label: '已崩溃', tone: 'is-danger' },
+  stopped: { label: '已停止', tone: 'is-muted' }
+};
+
+const ACTIVE_SERVER_STATUSES = new Set(['running', 'starting', 'stopping', 'attached']);
+
+function formatLogTime(ts: number): string {
+  if (!ts) return '--:--:--';
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mi}:${ss}`;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // 沙盒 iframe 可能限制 Clipboard API，回退选区复制
+  }
+  try {
+    const area = document.createElement('textarea');
+    area.value = text;
+    area.setAttribute('readonly', 'true');
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    area.style.pointerEvents = 'none';
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand('copy');
+    area.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
+  }
+}
+
+function getPatchedLauncherCount(launcher: DevServersHealth['launcher'] | undefined): number {
+  if (!launcher) return 0;
+  if (Array.isArray(launcher.patchedLaunchers)) return launcher.patchedLaunchers.length;
+  const n = Number(launcher.patchedLaunchers);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function renderDevServersTableRows(list: ServerRuntimeState[], sidecarReady: boolean, errorText = '') {
+  const tbody = $('dev-servers-tbody');
+  tbody.textContent = '';
+
+  if (errorText) {
+    const tr = document.createElement('tr');
+    tr.className = 'empty-row';
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = errorText;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
+  if (!sidecarReady) {
+    const tr = document.createElement('tr');
+    tr.className = 'empty-row';
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = 'Sidecar 尚未就绪，暂无托管中的开发服务器';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
+  if (list.length === 0) {
+    const tr = document.createElement('tr');
+    tr.className = 'empty-row';
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = '当前所有工作区均无运行中或异常退出的开发服务器';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
+  for (const item of list) {
+    const tr = document.createElement('tr');
+
+    const thWs = document.createElement('th');
+    thWs.scope = 'row';
+    thWs.textContent = item.workspaceName || item.workspaceRoot || '-';
+    if (item.workspaceRoot) thWs.title = item.workspaceRoot;
+
+    const tdName = document.createElement('td');
+    const nameWrap = document.createElement('span');
+    nameWrap.className = 'srv-name-wrap';
+    const nameEl = document.createElement('span');
+    nameEl.className = 'srv-name';
+    nameEl.textContent = item.name || '-';
+    const sourceEl = document.createElement('span');
+    sourceEl.className = 'srv-source-tag';
+    sourceEl.textContent = item.source === 'private' ? '私密' : 'launch.json';
+    nameWrap.append(nameEl, sourceEl);
+    tdName.appendChild(nameWrap);
+
+    const tdStatus = document.createElement('td');
+    const meta = SERVER_STATUS_META[item.status] || { label: item.status || '未知', tone: 'is-muted' };
+    const badge = document.createElement('span');
+    badge.className = `srv-status-badge ${meta.tone}`;
+    const dot = document.createElement('span');
+    dot.className = 'srv-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    const statusText = document.createTextNode(meta.label);
+    badge.append(dot, statusText);
+    tdStatus.appendChild(badge);
+
+    const tdPort = document.createElement('td');
+    tdPort.className = 'srv-port-cell';
+    if (item.actualPort) {
+      tdPort.textContent = `:${item.actualPort}`;
+    } else if (item.configuredPort) {
+      tdPort.textContent = `:${item.configuredPort} (配置)`;
+    } else {
+      tdPort.textContent = '-';
+    }
+    if (item.url) tdPort.title = item.url;
+
+    const tdSummary = document.createElement('td');
+    tdSummary.className = 'srv-error-cell';
+    if (item.error) {
+      tdSummary.classList.add('is-error');
+      tdSummary.textContent = item.error;
+      tdSummary.title = item.error;
+    } else if (item.pid) {
+      tdSummary.textContent = `PID ${item.pid}`;
+    } else {
+      tdSummary.textContent = '-';
+    }
+
+    const tdActions = document.createElement('td');
+    const actionsWrap = document.createElement('div');
+    actionsWrap.className = 'srv-row-actions';
+
+    const btnOpen = document.createElement('button');
+    btnOpen.type = 'button';
+    btnOpen.className = 'btn btn-sm';
+    btnOpen.textContent = '打开预览';
+    btnOpen.disabled = !item.url;
+    if (!item.url) btnOpen.title = '暂无可用的本机预览地址';
+    btnOpen.addEventListener('click', () => {
+      void runDevServerRowAction('openUrl', item, btnOpen);
+    });
+
+    const btnLogs = document.createElement('button');
+    btnLogs.type = 'button';
+    btnLogs.className = 'btn btn-sm';
+    btnLogs.textContent = '查看日志';
+    btnLogs.addEventListener('click', () => {
+      openServerLogsDialog(item);
+    });
+
+    const rowBusy = isStoppingAllServers || busyServerKeys.has(item.instanceKey);
+
+    const btnRestart = document.createElement('button');
+    btnRestart.type = 'button';
+    btnRestart.className = 'btn btn-sm';
+    btnRestart.textContent = '重启';
+    btnRestart.disabled = rowBusy;
+    btnRestart.addEventListener('click', () => {
+      void runDevServerRowAction('restart', item, btnRestart);
+    });
+
+    const btnStop = document.createElement('button');
+    btnStop.type = 'button';
+    btnStop.className = 'btn btn-sm btn-danger';
+    btnStop.textContent = '停止';
+    btnStop.disabled = rowBusy || item.status === 'stopped' || item.status === 'crashed' || item.status === 'stopping';
+    btnStop.addEventListener('click', () => {
+      void runDevServerRowAction('stop', item, btnStop);
+    });
+
+    actionsWrap.append(btnOpen, btnLogs, btnRestart, btnStop);
+    tdActions.appendChild(actionsWrap);
+
+    tr.append(thWs, tdName, tdStatus, tdPort, tdSummary, tdActions);
+    tbody.appendChild(tr);
+  }
+}
+
+function renderDevServersStatus(st: DevServersStatusPayload) {
+  const sidecarBadge = $('ds-sidecar-badge');
+  const cdpBadge = $('ds-cdp-badge');
+  const noteEl = $('ds-cdp-note');
+  const list = Array.isArray(st.running) ? st.running : [];
+  const activeCount = list.filter((item) => ACTIVE_SERVER_STATUSES.has(item.status)).length;
+  const badgeCount = typeof st.health?.runningCount === 'number' ? st.health.runningCount : activeCount;
+
+  $('servers-count-badge').textContent = String(badgeCount);
+
+  if (st.sidecarReady && st.health) {
+    sidecarBadge.className = 'status-pill is-ok';
+    sidecarBadge.textContent = `运行中 · PID ${st.health.pid} · v${st.health.version}`;
+  } else {
+    sidecarBadge.className = 'status-pill is-warn';
+    sidecarBadge.textContent = '未启动';
+  }
+
+  const cdp = st.health?.cdp;
+  const launcher = st.health?.launcher;
+  const patchedCount = getPatchedLauncherCount(launcher);
+
+  if (!st.sidecarReady || !st.health) {
+    cdpBadge.className = 'status-pill is-muted';
+    cdpBadge.textContent = '未检测到调试端口';
+    noteEl.textContent = st.sidecarError || '天工 Sidecar 尚未运行，请重启 Antigravity 以激活服务器管理底座。';
+  } else if (cdp?.connected) {
+    const winCount = Number(cdp.attachedWindows || 0);
+    cdpBadge.className = 'status-pill is-ok';
+    cdpBadge.textContent = `已连接 ${winCount} 个窗口`;
+    noteEl.textContent = `已挂载至会话概览面板（已修补启动入口 ${patchedCount} 处）。`;
+  } else {
+    cdpBadge.className = 'status-pill is-warn';
+    cdpBadge.textContent = '未检测到调试端口';
+    if (launcher?.blockedUntil && launcher.blockedUntil > Date.now()) {
+      noteEl.textContent = `自动重启已被安全策略暂时拦截（至 ${formatTime(launcher.blockedUntil)}），请复制下方手动启动命令执行。`;
+    } else if (cdp?.lastError) {
+      noteEl.textContent = `未检测到调试端口：${cdp.lastError}`;
+    } else if (patchedCount > 0) {
+      noteEl.textContent = `已修补 ${patchedCount} 处启动快捷方式，重启 Antigravity 后自动生效。`;
+    } else {
+      noteEl.textContent = '未检测到调试端口；可点击上方按钮修补并重启，或直接使用下方跨工作区兜底管理表。';
+    }
+  }
+
+  if (st.manualCommand) {
+    ($('ds-manual-cmd-input') as HTMLInputElement).value = st.manualCommand;
+    if (launcher?.blockedUntil && launcher.blockedUntil > Date.now()) {
+      $('ds-manual-cmd-wrap').removeAttribute('hidden');
+    }
+  }
+
+  $('ds-running-summary').textContent = st.sidecarReady
+    ? `共 ${list.length} 项 · ${activeCount} 项活跃`
+    : 'Sidecar 未就绪';
+  ($('btn-ds-stop-all') as HTMLButtonElement).disabled = isStoppingAllServers || !st.sidecarReady || activeCount === 0;
+  renderDevServersTableRows(list, Boolean(st.sidecarReady));
+}
+
+async function refreshDevServersStatus(options: { silent?: boolean } = {}) {
+  if (!isAppConnected) return;
+  if (options.silent && devServersPollInFlight) return;
+
+  const reqSeq = ++devServersStatusSeq;
+  devServersPollInFlight = true;
+  if (!options.silent) setStatus('正在刷新服务器状态…');
+
+  try {
+    const res = await callAppTool('tg_dev_servers_status', {});
+    if (reqSeq !== devServersStatusSeq) return;
+    const sc = res?.structuredContent as DevServersStatusPayload | undefined;
+    if (!sc) throw new Error('服务端未返回服务器状态');
+    lastDevServersStatus = sc;
+    renderDevServersStatus(sc);
+    if (!options.silent) setStatus('已刷新服务器状态');
+  } catch (err: any) {
+    if (reqSeq !== devServersStatusSeq) return;
+    const msg = err?.message || '状态获取失败';
+    $('ds-sidecar-badge').className = 'status-pill is-danger';
+    $('ds-sidecar-badge').textContent = '状态异常';
+    $('ds-cdp-badge').className = 'status-pill is-muted';
+    $('ds-cdp-badge').textContent = '未知';
+    $('ds-cdp-note').textContent = `读取 Sidecar 状态失败：${msg}`;
+    $('ds-running-summary').textContent = '读取失败';
+    ($('btn-ds-stop-all') as HTMLButtonElement).disabled = true;
+    renderDevServersTableRows([], false, `读取服务列表失败：${msg}`);
+    if (!options.silent) setStatus(`刷新服务器状态失败：${msg}`, true);
+  } finally {
+    if (reqSeq === devServersStatusSeq) {
+      devServersPollInFlight = false;
+    }
+  }
+}
+
+async function runDevServerRowAction(
+  action: 'restart' | 'stop' | 'openUrl',
+  item: ServerRuntimeState,
+  triggerBtn: HTMLButtonElement
+) {
+  const prevDisabled = triggerBtn.disabled;
+  triggerBtn.disabled = true;
+  if (action !== 'openUrl') {
+    busyServerKeys.add(item.instanceKey);
+    if (lastDevServersStatus) {
+      renderDevServersStatus(lastDevServersStatus);
+    }
+  }
+  try {
+    if (action === 'openUrl') {
+      try {
+        await callAppTool('tg_dev_servers_action', { action: 'openUrl', url: item.url });
+        setStatus(`已在浏览器打开 ${item.url}`);
+      } catch (err: any) {
+        const caps = app.getHostCapabilities();
+        if (caps?.openLinks && isSafeLoopbackUrl(item.url)) {
+          await app.openLink({ url: item.url });
+          setStatus(`已打开 ${item.url}`);
+        } else {
+          throw err;
+        }
+      }
       return;
     }
-    scheduleSave(0, true);
-  } else {
-    scheduleSave(0);
-  }
-});
-$('settings-form').addEventListener('input', (e) => {
-  const target = e.target as HTMLElement | null;
-  if (!target) return;
-  if (target instanceof HTMLInputElement && target.type === 'number') {
-    // 退格清空或越界非法输入态暂不自动落盘（忽略 stepMismatch，允许任意合法自定义整数/小数）
-    if (!isNumericInputValid(target)) return;
-    scheduleSave(450, false);
-  }
-});
-$('settings-form').addEventListener('focusout', (e) => {
-  const target = e.target as HTMLElement | null;
-  if (target instanceof HTMLInputElement && target.type === 'number') {
-    if (!isNumericInputValid(target)) {
-      syncNumericFieldsFromSettings(currentSettings, true);
+
+    const actionLabel = action === 'restart' ? '重启' : '停止';
+    setStatus(`正在${actionLabel} ${item.name}…`);
+    await callAppTool('tg_dev_servers_action', {
+      action,
+      workspaceRoot: item.workspaceRoot,
+      name: item.name
+    });
+    setStatus(`已${actionLabel} ${item.name}`);
+    await refreshDevServersStatus({ silent: true });
+  } catch (err: any) {
+    setStatus(`操作失败：${err?.message || '请重试'}`, true);
+  } finally {
+    if (action !== 'openUrl') {
+      busyServerKeys.delete(item.instanceKey);
+      if (lastDevServersStatus) {
+        renderDevServersStatus(lastDevServersStatus);
+      } else {
+        triggerBtn.disabled = prevDisabled;
+      }
+    } else {
+      triggerBtn.disabled = prevDisabled;
     }
   }
+}
+
+async function runCdpAction(
+  action: 'patchLaunchers' | 'restoreLaunchers' | 'relaunchWithCdp' | 'getManualCommand',
+  triggerBtn: HTMLButtonElement
+) {
+  triggerBtn.disabled = true;
+  try {
+    if (action === 'relaunchWithCdp') {
+      const ok = await confirmAction(
+        '立即带调试端口重启',
+        '将使用调试端口参数重启 Antigravity（当前对话记录会自动保留，托管中的开发服务将在退出前回收）。确定立即重启吗？'
+      );
+      if (!ok) return;
+      setStatus('正在调度带调试端口重启…');
+    } else if (action === 'patchLaunchers') {
+      setStatus('正在扫描并修补启动快捷方式…');
+    } else if (action === 'restoreLaunchers') {
+      setStatus('正在还原启动快捷方式…');
+    }
+
+    const res = await callAppTool('tg_dev_servers_cdp_action', { action });
+    const sc = (res?.structuredContent || {}) as any;
+
+    if (action === 'getManualCommand') {
+      const cmd = String(sc.command || lastDevServersStatus?.manualCommand || '').trim();
+      if (!cmd) {
+        throw new Error(sc.error || '未能生成手动启动命令');
+      }
+      const wrap = $('ds-manual-cmd-wrap');
+      const input = $('ds-manual-cmd-input') as HTMLInputElement;
+      input.value = cmd;
+      wrap.removeAttribute('hidden');
+      const copied = await copyTextToClipboard(cmd);
+      if (copied) {
+        setStatus('已复制手动启动命令到剪贴板');
+      } else {
+        input.focus();
+        input.select();
+        setStatus('当前环境限制自动剪贴板写入，请在下方输入框手动复制命令');
+      }
+      return;
+    }
+
+    if (action === 'relaunchWithCdp') {
+      const verifiedFailed = sc.verified === false || Boolean(sc.verified && typeof sc.verified === 'object' && sc.verified.ok === false);
+      if (!sc.scheduled || verifiedFailed) {
+        const manualCmd = String(sc.manualCommand || lastDevServersStatus?.manualCommand || '').trim();
+        if (manualCmd) {
+          ($('ds-manual-cmd-input') as HTMLInputElement).value = manualCmd;
+          $('ds-manual-cmd-wrap').removeAttribute('hidden');
+        }
+        setStatus(
+          sc.error || '重启器未能在预期时间内响应（可能被安全软件拦截），请改用手动启动命令',
+          true
+        );
+      } else {
+        setStatus('已调度带调试端口重启，Antigravity 即将重新启动…');
+      }
+    } else {
+      if (sc.ok === false) {
+        throw new Error(sc.error || 'CDP 操作未成功');
+      }
+
+      if (action === 'patchLaunchers') {
+        const count = Number.isFinite(Number(sc.patchedCount))
+          ? Number(sc.patchedCount)
+          : (Array.isArray(sc.updated) ? sc.updated.length : 0);
+        setStatus(
+          count > 0
+            ? `已修补 ${count} 处启动入口，重启 Antigravity 后生效`
+            : '未发现需要新增调试参数的启动入口'
+        );
+      } else if (action === 'restoreLaunchers') {
+        const count = Array.isArray(sc.restored) ? sc.restored.length : (Number(sc.restored) || 0);
+        setStatus(count > 0 ? `已还原 ${count} 处启动入口` : '没有需要还原的修补记录');
+      }
+    }
+
+    await refreshDevServersStatus({ silent: true });
+  } catch (err: any) {
+    if (action === 'getManualCommand' && lastDevServersStatus?.manualCommand) {
+      const cmd = lastDevServersStatus.manualCommand;
+      $('ds-manual-cmd-wrap').removeAttribute('hidden');
+      const input = $('ds-manual-cmd-input') as HTMLInputElement;
+      input.value = cmd;
+      const copied = await copyTextToClipboard(cmd);
+      setStatus(copied ? '已复制手动启动命令到剪贴板' : '请在下方输入框手动复制启动命令');
+      return;
+    }
+    setStatus(`操作失败：${err?.message || '请重试'}`, true);
+  } finally {
+    triggerBtn.disabled = false;
+  }
+}
+
+function renderLogsViewer(lines: ServerLogLine[]) {
+  const viewer = $('logs-viewer');
+  viewer.textContent = '';
+  if (lines.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'log-empty';
+    empty.textContent = '暂无匹配的日志输出';
+    viewer.appendChild(empty);
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const line of lines) {
+    const row = document.createElement('div');
+    const streamClass = line.stream === 'stderr' ? 'is-stderr' : (line.stream === 'system' ? 'is-system' : '');
+    row.className = streamClass ? `log-line ${streamClass}` : 'log-line';
+
+    const tsEl = document.createElement('span');
+    tsEl.className = 'log-ts';
+    tsEl.textContent = formatLogTime(line.ts);
+
+    const streamEl = document.createElement('span');
+    streamEl.className = 'log-stream';
+    streamEl.textContent = line.stream === 'stderr' ? 'ERR' : (line.stream === 'system' ? 'SYS' : 'OUT');
+
+    const textEl = document.createElement('span');
+    textEl.className = 'log-text';
+    textEl.textContent = line.text || '';
+
+    row.append(tsEl, streamEl, textEl);
+    frag.appendChild(row);
+  }
+  viewer.appendChild(frag);
+  viewer.scrollTop = viewer.scrollHeight;
+}
+
+async function loadServerLogs() {
+  if (!activeLogsTarget) return;
+  const reqId = ++logsRequestSeq;
+  const stream = ($('logs-stream-filter') as HTMLSelectElement).value || 'all';
+  const grep = ($('logs-grep-input') as HTMLInputElement).value.trim();
+  const statusEl = $('logs-status-msg');
+  statusEl.classList.remove('is-error');
+  statusEl.textContent = '正在读取日志…';
+
+  try {
+    const res = await callAppTool('tg_dev_servers_action', {
+      action: 'logs',
+      workspaceRoot: activeLogsTarget.workspaceRoot,
+      name: activeLogsTarget.name,
+      tail: 300,
+      stream,
+      ...(grep ? { grep } : {})
+    });
+    if (reqId !== logsRequestSeq || !activeLogsTarget) return;
+    const sc = (res?.structuredContent || {}) as any;
+    const lines = Array.isArray(sc.lines) ? (sc.lines as ServerLogLine[]) : [];
+    currentLogLines = lines;
+    const statusLabel = SERVER_STATUS_META[sc.status]?.label || sc.status || '-';
+    const portLabel = sc.actualPort ? `:${sc.actualPort}` : '';
+    const total = Number(sc.totalBuffered ?? lines.length);
+    $('logs-dialog-meta').textContent = `${statusLabel}${portLabel ? ` · ${portLabel}` : ''} · 缓冲 ${total} 行 / 显示 ${lines.length} 行`;
+    statusEl.textContent = `最近更新 ${formatLogTime(Date.now())}`;
+    renderLogsViewer(lines);
+  } catch (err: any) {
+    if (reqId !== logsRequestSeq) return;
+    statusEl.classList.add('is-error');
+    statusEl.textContent = `读取日志失败：${err?.message || '请重试'}`;
+  }
+}
+
+function openServerLogsDialog(item: ServerRuntimeState) {
+  const dlg = $('server-logs-dialog') as HTMLDialogElement;
+  activeLogsTarget = { workspaceRoot: item.workspaceRoot, name: item.name };
+  currentLogLines = [];
+  ($('logs-stream-filter') as HTMLSelectElement).value = 'all';
+  ($('logs-grep-input') as HTMLInputElement).value = '';
+  $('logs-dialog-title').textContent = `服务日志 · ${item.name}`;
+  $('logs-dialog-meta').textContent = item.workspaceName || item.workspaceRoot || '';
+  $('logs-status-msg').textContent = '';
+  $('logs-viewer').textContent = '';
+  if (!dlg.open) {
+    dlg.showModal();
+  }
+  void loadServerLogs();
+}
+
+function closeServerLogsDialog() {
+  if (logsGrepTimer !== null) {
+    window.clearTimeout(logsGrepTimer);
+    logsGrepTimer = null;
+  }
+  activeLogsTarget = null;
+  currentLogLines = [];
+  const dlg = $('server-logs-dialog') as HTMLDialogElement;
+  if (dlg.open) dlg.close();
+}
+
+$('btn-cdp-patch').addEventListener('click', () => {
+  void runCdpAction('patchLaunchers', $('btn-cdp-patch') as HTMLButtonElement);
+});
+$('btn-cdp-relaunch').addEventListener('click', () => {
+  void runCdpAction('relaunchWithCdp', $('btn-cdp-relaunch') as HTMLButtonElement);
+});
+$('btn-cdp-copy-cmd').addEventListener('click', () => {
+  void runCdpAction('getManualCommand', $('btn-cdp-copy-cmd') as HTMLButtonElement);
+});
+$('btn-cdp-restore').addEventListener('click', () => {
+  void runCdpAction('restoreLaunchers', $('btn-cdp-restore') as HTMLButtonElement);
+});
+
+$('btn-ds-refresh').addEventListener('click', () => {
+  void refreshDevServersStatus({ silent: false });
+});
+$('btn-ds-stop-all').addEventListener('click', async () => {
+  const ok = await confirmAction('停止全部托管服务', '确定停止所有工作区中由天工启动或托管的开发服务器吗？');
+  if (!ok) return;
+  const btn = $('btn-ds-stop-all') as HTMLButtonElement;
+  isStoppingAllServers = true;
+  btn.disabled = true;
+  if (lastDevServersStatus) {
+    renderDevServersStatus(lastDevServersStatus);
+  }
+  setStatus('正在停止全部开发服务器…');
+  try {
+    await callAppTool('tg_dev_servers_action', { action: 'stopAll' });
+    setStatus('已停止全部托管开发服务器');
+  } catch (err: any) {
+    setStatus(`全部停止失败：${err?.message || '请重试'}`, true);
+  } finally {
+    isStoppingAllServers = false;
+    if (lastDevServersStatus) {
+      renderDevServersStatus(lastDevServersStatus);
+    }
+    await refreshDevServersStatus({ silent: true });
+  }
+});
+
+$('logs-stream-filter').addEventListener('change', () => {
+  void loadServerLogs();
+});
+$('logs-grep-input').addEventListener('input', () => {
+  if (logsGrepTimer !== null) window.clearTimeout(logsGrepTimer);
+  logsGrepTimer = window.setTimeout(() => {
+    logsGrepTimer = null;
+    void loadServerLogs();
+  }, 250);
+});
+$('logs-grep-input').addEventListener('keydown', (e: KeyboardEvent) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    if (logsGrepTimer !== null) {
+      window.clearTimeout(logsGrepTimer);
+      logsGrepTimer = null;
+    }
+    void loadServerLogs();
+  }
+});
+$('btn-logs-refresh').addEventListener('click', () => {
+  void loadServerLogs();
+});
+$('btn-logs-copy').addEventListener('click', async () => {
+  const statusEl = $('logs-status-msg');
+  statusEl.classList.remove('is-error');
+  if (currentLogLines.length === 0) {
+    statusEl.textContent = '当前没有可复制的日志内容';
+    return;
+  }
+  const plain = currentLogLines
+    .map((line) => `${formatLogTime(line.ts)} [${line.stream}] ${line.text}`)
+    .join('\n');
+  const copied = await copyTextToClipboard(plain);
+  if (copied) {
+    statusEl.textContent = `已复制 ${currentLogLines.length} 行纯文本日志`;
+  } else {
+    statusEl.classList.add('is-error');
+    statusEl.textContent = '当前环境限制剪贴板写入，请在日志区手动选中复制';
+  }
+});
+$('btn-logs-close').addEventListener('click', closeServerLogsDialog);
+$('logs-close-top').addEventListener('click', closeServerLogsDialog);
+$('server-logs-dialog').addEventListener('close', () => {
+  if (logsGrepTimer !== null) {
+    window.clearTimeout(logsGrepTimer);
+    logsGrepTimer = null;
+  }
+  activeLogsTarget = null;
+  currentLogLines = [];
 });
 
 $('filter-event').addEventListener('change', renderEvents);
@@ -797,7 +1628,7 @@ $('filter-action').addEventListener('change', renderEvents);
 $('btn-refresh').addEventListener('click', () => { void refreshAll(); });
 
 $('btn-reset-defaults').addEventListener('click', async () => {
-  const ok = await confirmAction('恢复默认配置', '确定将天工全部额度守卫阈值、角色模型与审改开关恢复为推荐默认值吗？');
+  const ok = await confirmAction('恢复默认配置', '确定将天工全部额度守卫与服务器管理配置恢复为推荐默认值吗？');
   if (!ok) return;
   // 取消未触发防抖并递增代次，串联至保存队列末尾彻底消除竞态覆盖
   cancelPendingSaveTimer();
@@ -815,6 +1646,9 @@ $('btn-reset-defaults').addEventListener('click', async () => {
       if (sc.quota) renderQuota(sc.quota);
       if (sc.updateState) renderUpdateState(sc.updateState);
       setStatus('已恢复默认配置');
+      if (currentActiveTab === 'dev-servers') {
+        void refreshDevServersStatus({ silent: true });
+      }
     } catch (err: any) {
       if (resetEpoch === stateEpoch) {
         setStatus(`恢复失败：${err?.message || '请重试'}`, true);
@@ -883,10 +1717,11 @@ $('btn-update-action').addEventListener('click', async () => {
       isUpdatingNow = false;
       if (sc?.updateState) renderUpdateState(sc.updateState, sc.toVersion);
       if (sc?.updated) {
+        const noticeSuffix = sc.updateState?.sidecarNotice ? `；${sc.updateState.sidecarNotice}` : '';
         if (sc.restarted || sc.restartScheduled) {
-          setStatus(`已热更新至 v${sc.toVersion}，MCP 服务正在自动刷新`);
+          setStatus(`已热更新至 v${sc.toVersion}，MCP 服务正在自动刷新${noticeSuffix}`);
         } else {
-          setStatus(`已更新至 v${sc.toVersion}（Hook 与面板已生效，请在 MCP 设置页刷新以重载后端）`);
+          setStatus(`已更新至 v${sc.toVersion}（Hook 与面板已生效，请在 MCP 设置页刷新以重载后端）${noticeSuffix}`);
         }
       } else {
         setStatus(sc?.error || '当前已是最新版本', Boolean(sc?.error));
@@ -978,6 +1813,13 @@ function sendPerfDiagBeacon(stage: string) {
 }
 
 // 先注册 SDK 回调再 connect（避免漏接初始化通知）
+app.ontoolinput = (params) => {
+  const tab = (params as any)?.arguments?.tab;
+  if (typeof tab === 'string' && VALID_TABS.has(tab)) {
+    selectTab(tab);
+  }
+};
+
 app.ontoolresult = (result) => {
   if (!PERF_DIAG.tFirstToolResult) PERF_DIAG.tFirstToolResult = Date.now();
   hydrateState(result?.structuredContent);
@@ -991,6 +1833,7 @@ async function boot() {
   try {
     PERF_DIAG.tConnectStart = Date.now();
     await app.connect();
+    isAppConnected = true;
     PERF_DIAG.tConnectDone = Date.now();
     applyThemeContext(app.getHostContext());
     sendPerfDiagBeacon('connected');
@@ -999,6 +1842,12 @@ async function boot() {
     if (!currentSettings) {
       PERF_DIAG.refreshTriggeredInBoot = true;
       await refreshAll();
+    }
+    if (currentActiveTab === 'dev-servers') {
+      if (!lastDevServersStatus) {
+        void refreshDevServersStatus({ silent: true });
+      }
+      startDevServersPolling();
     }
     window.setTimeout(() => sendPerfDiagBeacon('settled'), 600);
   } catch (err: any) {

@@ -25,6 +25,7 @@ import {
   releaseBundleFilename,
   sha256Hex
 } from './release-package.mjs';
+import { stopSidecarInstances } from './sidecar-client.mjs';
 
 const DEFAULT_REPO = 'jlxzl/TianGong';
 const DEFAULT_FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.4.1';
@@ -121,6 +122,7 @@ export function readUpdateState({ dataDir, currentVersion = '', now = Date.now()
     lastUpdatedAt: 0,
     restarted: false,
     needsManualRefresh: false,
+    sidecarNotice: '',
     error: ''
   };
   let raw;
@@ -512,6 +514,7 @@ export async function runUpdateInstall({
   repository,
   fetcher = globalThis.fetch,
   restartFn = triggerMcpRestart,
+  stopSidecarFn = stopSidecarInstances,
   deferRestartMs = 0,
   writeFileFn,
   now = Date.now()
@@ -593,7 +596,16 @@ export async function runUpdateInstall({
     writeUpdateState(dataDir, { status: 'installing', latestVersion: targetVersion }, now);
     const applied = applyBundleToPluginDir(bundle, pluginRoot, writeFileFn ? { writeFileFn } : undefined);
 
-    // 4. 先落盘完成状态、审计日志并释放更新锁，再决定是否触发 MCP 热重启（避免重启杀进程残留 update.lock）
+    // 4. 先尝试安全停止空闲 Sidecar（存在运行中开发服务时绝不误杀，改为记录状态说明）
+    const sidecarStopOutcome = typeof stopSidecarFn === 'function'
+      ? await Promise.resolve().then(() => stopSidecarFn(dataDir, { onlyIfIdle: true })).catch(() => ({ stopped: 0, skippedBusy: 0 }))
+      : { stopped: 0, skippedBusy: 0 };
+    const sidecarSkippedBusy = Number(sidecarStopOutcome?.skippedBusy || 0);
+    const sidecarNotice = sidecarSkippedBusy > 0
+      ? '存在运行中的开发服务，Sidecar 将在服务停止或重启客户端后生效'
+      : '';
+
+    // 5. 先落盘完成状态、审计日志并释放更新锁，再决定是否触发 MCP 热重启（避免重启杀进程残留 update.lock）
     const isDefaultRestart = restartFn === triggerMcpRestart;
     const canAutoRestart = typeof restartFn === 'function' &&
       (!isDefaultRestart || Boolean(process.env.ANTIGRAVITY_CSRF_TOKEN));
@@ -613,8 +625,13 @@ export async function runUpdateInstall({
       lastUpdatedAt: now,
       restarted: false,
       needsManualRefresh: !canAutoRestart,
+      sidecarNotice,
       error: ''
     }, now);
+
+    const baseReason = canAutoRestart
+      ? `已通过 SHA256 校验并更新 ${applied.filesUpdated} 个插件文件`
+      : `已通过 SHA256 校验并更新 ${applied.filesUpdated} 个插件文件（Hook 与面板已生效，MCP 后端请刷新或重启客户端重载）`;
 
     appendEvent({
       ts: now,
@@ -623,9 +640,7 @@ export async function runUpdateInstall({
       action: 'updated',
       conversationId: '',
       target: `v${version} -> v${targetVersion}`,
-      reason: canAutoRestart
-        ? `已通过 SHA256 校验并更新 ${applied.filesUpdated} 个插件文件`
-        : `已通过 SHA256 校验并更新 ${applied.filesUpdated} 个插件文件（Hook 与面板已生效，MCP 后端请刷新或重启客户端重载）`,
+      reason: sidecarNotice ? `${baseReason}；${sidecarNotice}` : baseReason,
       estimatedSavedUsd: 0
     }, { dataDir });
 
@@ -661,6 +676,11 @@ export async function runUpdateInstall({
       toVersion: targetVersion,
       filesUpdated: applied.filesUpdated,
       restart: restartResult,
+      sidecar: {
+        stopped: Number(sidecarStopOutcome?.stopped || 0),
+        skippedBusy: sidecarSkippedBusy,
+        notice: sidecarNotice
+      },
       state: {
         ...finishState,
         restarted: Boolean(restartResult?.restarted),
@@ -704,6 +724,7 @@ export async function runBackgroundPollOnce({
   currentVersion,
   fetcher = globalThis.fetch,
   restartFn = triggerMcpRestart,
+  stopSidecarFn = stopSidecarInstances,
   isBusyFn = () => hasRunningConversations({ appDataDir }),
   now = Date.now()
 } = {}) {
@@ -757,6 +778,7 @@ export async function runBackgroundPollOnce({
         repository: au.repository,
         fetcher,
         restartFn,
+        stopSidecarFn,
         deferRestartMs: 0,
         now
       });

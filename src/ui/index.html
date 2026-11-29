@@ -17,8 +17,8 @@
           <div class="brand-text">
             <h1>天工 <span class="brand-sub">TianGong</span> <span id="header-version" class="version-pill header-version-pill">v__TIANGONG_VERSION__</span></h1>
             <nav class="module-nav" aria-label="功能模块">
-              <button type="button" class="module-pill is-active" aria-current="page">额度守卫</button>
-              <span class="module-slot" title="天工多模块底座预留扩展位">更多模块可扩展</span>
+              <button type="button" id="nav-quota-guard" class="module-pill is-active" aria-current="page">额度守卫</button>
+              <button type="button" id="nav-dev-servers" class="module-pill">服务器管理</button>
             </nav>
           </div>
         </div>
@@ -48,6 +48,7 @@
       <div class="tabs-root">
         <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="天工工作区页签">
           <button type="button" role="tab" id="tab-quota-guard" aria-selected="true" focusgroupstart>额度守卫</button>
+          <button type="button" role="tab" id="tab-dev-servers" aria-selected="false">服务器管理 <span id="servers-count-badge" class="tab-badge">0</span></button>
           <button type="button" role="tab" id="tab-events" aria-selected="false">拦截日志 <span id="events-count-badge" class="tab-badge">0</span></button>
         </div>
 
@@ -296,7 +297,155 @@
           </div>
         </section>
 
-        <!-- 页签 2：拦截日志 -->
+        <!-- 页签 2：服务器管理 -->
+        <section role="tabpanel" id="panel-dev-servers" aria-labelledby="tab-dev-servers" hidden="until-found">
+          <div class="panel-inner">
+            <div class="module-banner">
+              <div class="module-banner-text">
+                <strong>本地开发服务器管理与概览面板</strong>
+                <span class="hint">统一托管本机开发服务器与实时日志，自动桥接会话概览面板并提供无调试端口兜底控制。</span>
+              </div>
+              <label class="switch-inline" for="ds-enabled">
+                <span>启用本模块</span>
+                <input id="ds-enabled" name="devServers.enabled" type="checkbox" switch>
+              </label>
+            </div>
+
+            <form id="dev-servers-form" aria-label="服务器管理设置" novalidate>
+              <div class="cards-grid">
+                <!-- 卡片 1：概览面板与 CDP 连接状态 -->
+                <fieldset class="card" id="fs-ds-cdp">
+                  <legend>概览面板与 CDP 连接状态</legend>
+
+                  <div class="status-grid" aria-live="polite">
+                    <div class="status-box">
+                      <span class="status-label">Sidecar 底座</span>
+                      <span id="ds-sidecar-badge" class="status-pill is-muted">正在检查…</span>
+                    </div>
+                    <div class="status-box">
+                      <span class="status-label">CDP 挂载状态</span>
+                      <span id="ds-cdp-badge" class="status-pill is-muted">正在检查…</span>
+                    </div>
+                  </div>
+                  <p id="ds-cdp-note" class="hint ds-cdp-note">正在读取 Sidecar 与调试端口状态…</p>
+
+                  <div class="cdp-actions">
+                    <button type="button" id="btn-cdp-patch" class="btn">修补启动快捷方式</button>
+                    <button type="button" id="btn-cdp-relaunch" class="btn btn-accent">立即带调试端口重启</button>
+                    <button type="button" id="btn-cdp-copy-cmd" class="btn">复制手动启动命令</button>
+                    <button type="button" id="btn-cdp-restore" class="btn btn-ghost">还原快捷方式</button>
+                  </div>
+
+                  <div id="ds-manual-cmd-wrap" class="manual-cmd-wrap" hidden>
+                    <label for="ds-manual-cmd-input">手动带调试端口启动命令</label>
+                    <input id="ds-manual-cmd-input" type="text" readonly>
+                  </div>
+
+                  <div class="divider"></div>
+
+                  <div class="field-row switch-row">
+                    <div class="field-meta">
+                      <label for="ds-overview-enabled">在会话概览面板挂载「服务器」区块</label>
+                      <span id="ds-overview-hint" class="hint">连接调试端口后自动注入原生风格服务列表与内嵌日志</span>
+                    </div>
+                    <input id="ds-overview-enabled" name="devServers.overviewPanelEnabled" type="checkbox" switch aria-describedby="ds-overview-hint">
+                  </div>
+
+                  <div class="field-row switch-row">
+                    <div class="field-meta">
+                      <label for="ds-auto-cdp">未检测到调试端口时自动修补并引导重启</label>
+                      <span id="ds-auto-cdp-hint" class="hint">若检测到 agy-powertools 近期已处理将自动让权防撞车</span>
+                    </div>
+                    <input id="ds-auto-cdp" name="devServers.autoEnableCdp" type="checkbox" switch aria-describedby="ds-auto-cdp-hint">
+                  </div>
+
+                  <div class="field-row switch-row">
+                    <div class="field-meta">
+                      <label for="ds-show-other-ws">概览面板显示其他工作区运行中服务</label>
+                      <span id="ds-show-other-ws-hint" class="hint">跨项目切换时在概览底部提醒并一键关闭遗留服务</span>
+                    </div>
+                    <input id="ds-show-other-ws" name="devServers.showOtherWorkspaces" type="checkbox" switch aria-describedby="ds-show-other-ws-hint">
+                  </div>
+                </fieldset>
+
+                <!-- 卡片 2：运行与 Agent 协同策略 -->
+                <fieldset class="card" id="fs-ds-policy">
+                  <legend>运行与 Agent 协同策略</legend>
+
+                  <div class="field-row switch-row">
+                    <div class="field-meta">
+                      <label for="ds-agent-tools">允许 Agent 调用 <code>dev_server_*</code> 工具</label>
+                      <span id="ds-agent-tools-hint" class="hint">使对话中 Agent 与概览面板共享同一进程树与日志；关闭后工具将拒绝调用</span>
+                    </div>
+                    <input id="ds-agent-tools" name="devServers.agentToolsEnabled" type="checkbox" switch aria-describedby="ds-agent-tools-hint">
+                  </div>
+
+                  <div class="field-row switch-row">
+                    <div class="field-meta">
+                      <label for="ds-auto-detect">无配置时自动探测工作区候选服务</label>
+                      <span id="ds-auto-detect-hint" class="hint">只读识别 Node / .NET / Python / Docker Compose 项目供一键导入</span>
+                    </div>
+                    <input id="ds-auto-detect" name="devServers.autoDetectEnabled" type="checkbox" switch aria-describedby="ds-auto-detect-hint">
+                  </div>
+
+                  <div class="field-row switch-row">
+                    <div class="field-meta">
+                      <label for="ds-stop-on-exit">Antigravity 退出时自动清理托管服务</label>
+                      <span id="ds-stop-on-exit-hint" class="hint">关闭客户端时回收全部由天工拉起的子进程树，防止端口残留</span>
+                    </div>
+                    <input id="ds-stop-on-exit" name="devServers.stopOnHostExit" type="checkbox" switch aria-describedby="ds-stop-on-exit-hint">
+                  </div>
+
+                  <div class="numeric-grid">
+                    <div class="field-col">
+                      <label for="ds-max-log-lines">单服务日志缓冲上限 (行)</label>
+                      <input id="ds-max-log-lines" name="devServers.maxLogLines" type="number" min="100" max="5000" step="1" inputmode="numeric">
+                    </div>
+                    <div class="field-col">
+                      <label for="ds-ready-timeout-sec">等待就绪超时 (秒)</label>
+                      <input id="ds-ready-timeout-sec" name="devServers.readyTimeoutSec" type="number" min="5" max="120" step="1" inputmode="numeric">
+                    </div>
+                  </div>
+                </fieldset>
+              </div>
+            </form>
+
+            <!-- 卡片 3：跨工作区运行中服务总览（兜底管理表） -->
+            <section class="card card-wide" id="fs-ds-running" aria-labelledby="ds-running-heading">
+              <div class="card-head-bar">
+                <div class="card-head-title">
+                  <h2 id="ds-running-heading" class="card-heading">跨工作区运行中服务总览</h2>
+                  <span id="ds-running-summary" class="events-summary">共 0 项</span>
+                </div>
+                <div class="toolbar-right">
+                  <button type="button" id="btn-ds-refresh" class="btn">刷新</button>
+                  <button type="button" id="btn-ds-stop-all" class="btn btn-danger" disabled>全部停止</button>
+                </div>
+              </div>
+
+              <div tabindex="0" role="region" aria-labelledby="dev-servers-table-caption" class="table-wrapper">
+                <table id="dev-servers-table">
+                  <caption id="dev-servers-table-caption" class="visually-hidden">跨工作区运行中或异常退出的开发服务器兜底管理列表</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">工作区</th>
+                      <th scope="col">服务名</th>
+                      <th scope="col">状态</th>
+                      <th scope="col">端口</th>
+                      <th scope="col">摘要 / 错误</th>
+                      <th scope="col">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="dev-servers-tbody">
+                    <tr class="empty-row"><td colspan="6">正在读取运行中服务…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        </section>
+
+        <!-- 页签 3：拦截日志 -->
         <section role="tabpanel" id="panel-events" aria-labelledby="tab-events" hidden="until-found">
           <div class="panel-inner">
             <search class="events-toolbar" aria-label="筛选拦截日志">
@@ -359,7 +508,7 @@
     </main>
   </div>
 
-  <!-- 原生模态确认对话框（用于恢复默认 / 清空日志，零外部依赖） -->
+  <!-- 原生模态确认对话框（用于恢复默认 / 清空日志 / 调试重启 / 全部停止，零外部依赖） -->
   <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title">
     <h2 id="confirm-title">确认操作</h2>
     <p id="confirm-message"></p>
@@ -367,6 +516,37 @@
       <button type="button" id="confirm-cancel" class="btn btn-secondary">取消</button>
       <button type="button" id="confirm-ok" class="btn btn-danger">确认</button>
     </div>
+  </dialog>
+
+  <!-- 原生开发服务器实时日志浮层（零外部依赖） -->
+  <dialog id="server-logs-dialog" class="logs-dialog" aria-labelledby="logs-dialog-title">
+    <div class="logs-dialog-head">
+      <div class="logs-dialog-title-wrap">
+        <h2 id="logs-dialog-title">服务日志</h2>
+        <span id="logs-dialog-meta" class="hint"></span>
+      </div>
+      <button type="button" id="logs-close-top" class="btn btn-ghost btn-sm" aria-label="关闭日志浮层">关闭</button>
+    </div>
+
+    <div class="logs-dialog-toolbar">
+      <div class="logs-filter-group">
+        <label class="visually-hidden" for="logs-stream-filter">日志流筛选</label>
+        <select id="logs-stream-filter" name="logsStreamFilter">
+          <option value="all">全部</option>
+          <option value="stderr">仅错误</option>
+        </select>
+        <label class="visually-hidden" for="logs-grep-input">关键词过滤</label>
+        <input id="logs-grep-input" type="search" placeholder="关键词过滤…">
+      </div>
+      <div class="logs-toolbar-actions">
+        <button type="button" id="btn-logs-refresh" class="btn btn-sm">刷新</button>
+        <button type="button" id="btn-logs-copy" class="btn btn-sm">复制纯文本</button>
+        <button type="button" id="btn-logs-close" class="btn btn-sm btn-ghost">关闭</button>
+      </div>
+    </div>
+
+    <div id="logs-status-msg" class="logs-status-msg" role="status" aria-live="polite"></div>
+    <div id="logs-viewer" class="logs-viewer" role="log" tabindex="0"></div>
   </dialog>
 
   <script type="module">/* __TIANGONG_JS__ */</script>

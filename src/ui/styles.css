@@ -249,20 +249,29 @@ code {
   font: inherit;
   font-size: 0.75rem;
   font-weight: 600;
-  padding: 0.15rem 0.55rem;
+  padding: 0.15rem 0.6rem;
   border-radius: 999px;
-  border: 1px solid var(--accent);
-  background: var(--bg-tertiary);
-  color: var(--accent);
-  cursor: default;
+  border: 1px solid var(--border-primary);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
 }
 
-.module-slot {
-  font-size: 0.75rem;
-  color: var(--text-secondary);
-  padding: 0.12rem 0.5rem;
-  border-radius: 999px;
-  border: 1px dashed var(--border-primary);
+.module-pill:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.module-pill.is-active {
+  border-color: var(--accent);
+  background: var(--bg-tertiary);
+  color: var(--accent);
+}
+
+.module-pill:focus-visible {
+  outline: 3px solid var(--ring);
+  outline-offset: 2px;
 }
 
 .header-controls {
@@ -375,6 +384,19 @@ code {
   background: transparent;
 }
 
+.btn-accent {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: transparent;
+}
+
+.btn-sm {
+  font-size: 0.75rem;
+  padding: 0.25rem 0.56rem;
+  min-block-size: 26px;
+  border-radius: 6px;
+}
+
 .btn:focus-visible,
 input:focus-visible,
 select:focus-visible,
@@ -475,7 +497,8 @@ select:focus-visible,
   gap: 0.875rem;
 }
 
-fieldset.card {
+fieldset.card,
+section.card {
   margin: 0;
   padding: 0.9rem 1rem 1rem;
   background: var(--bg-secondary);
@@ -487,7 +510,8 @@ fieldset.card {
   min-inline-size: 0;
 }
 
-fieldset.card.card-wide {
+fieldset.card.card-wide,
+section.card.card-wide {
   grid-column: 1 / -1;
 }
 
@@ -548,6 +572,8 @@ fieldset.card > legend {
 }
 
 input[type="number"],
+input[type="text"],
+input[type="search"],
 select {
   font: inherit;
   min-block-size: 36px;
@@ -866,11 +892,15 @@ input[type="checkbox"][switch] {
   background: var(--bg-secondary);
 }
 
-#events-table {
+#events-table,
+#dev-servers-table {
   inline-size: 100%;
   border-collapse: separate;
   border-spacing: 0;
   font-size: 0.8125rem;
+}
+
+#events-table {
   --label-1: "时间";
   --label-2: "钩子";
   --label-3: "规则 / 动作";
@@ -879,28 +909,42 @@ input[type="checkbox"][switch] {
   --label-6: "估算节省";
 }
 
-#events-table thead {
+#dev-servers-table {
+  --label-1: "工作区";
+  --label-2: "服务名";
+  --label-3: "状态";
+  --label-4: "端口";
+  --label-5: "摘要 / 错误";
+  --label-6: "操作";
+}
+
+#events-table thead,
+#dev-servers-table thead {
   position: sticky;
   inset-block-start: 0;
   z-index: 2;
 }
 
 #events-table th,
-#events-table td {
+#events-table td,
+#dev-servers-table th,
+#dev-servers-table td {
   padding: 0.55rem 0.7rem;
   text-align: start;
   border-block-end: 1px solid var(--border-secondary);
   vertical-align: top;
 }
 
-#events-table thead th {
+#events-table thead th,
+#dev-servers-table thead th {
   background: var(--bg-tertiary);
   color: var(--text-secondary);
   font-weight: 700;
   white-space: nowrap;
 }
 
-#events-table tbody th {
+#events-table tbody th,
+#dev-servers-table tbody th {
   position: sticky;
   inset-inline-start: 0;
   z-index: 1;
@@ -950,15 +994,23 @@ input[type="checkbox"][switch] {
   #events-table tbody,
   #events-table tr,
   #events-table th,
-  #events-table td {
+  #events-table td,
+  #dev-servers-table,
+  #dev-servers-table thead,
+  #dev-servers-table tbody,
+  #dev-servers-table tr,
+  #dev-servers-table th,
+  #dev-servers-table td {
     display: block;
   }
 
-  #events-table thead {
+  #events-table thead,
+  #dev-servers-table thead {
     display: none;
   }
 
-  #events-table tr {
+  #events-table tr,
+  #dev-servers-table tr {
     margin: 0.65rem;
     border: 1px solid var(--border-primary);
     border-radius: 10px;
@@ -966,11 +1018,13 @@ input[type="checkbox"][switch] {
     overflow: hidden;
   }
 
-  #events-table tr.empty-row {
+  #events-table tr.empty-row,
+  #dev-servers-table tr.empty-row {
     border-style: dashed;
   }
 
-  #events-table tbody th {
+  #events-table tbody th,
+  #dev-servers-table tbody th {
     position: sticky;
     inset-block-start: 0;
     z-index: 2;
@@ -978,19 +1032,26 @@ input[type="checkbox"][switch] {
     border-block-end: 1px solid var(--border-secondary);
   }
 
-  #events-table td {
+  #events-table td,
+  #dev-servers-table td {
     border-block-end: 1px solid var(--border-secondary);
   }
 
-  #events-table td:last-child {
+  #events-table td:last-child,
+  #dev-servers-table td:last-child {
     border-block-end: 0;
   }
 
-  #events-table tr:not(.empty-row) td:nth-child(2)::before { content: var(--label-2) "："; font-weight: 600; color: var(--text-secondary); }
-  #events-table tr:not(.empty-row) td:nth-child(3)::before { content: var(--label-3) "："; font-weight: 600; color: var(--text-secondary); }
-  #events-table tr:not(.empty-row) td:nth-child(4)::before { content: var(--label-4) "："; font-weight: 600; color: var(--text-secondary); }
-  #events-table tr:not(.empty-row) td:nth-child(5)::before { content: var(--label-5) "："; font-weight: 600; color: var(--text-secondary); }
-  #events-table tr:not(.empty-row) td:nth-child(6)::before { content: var(--label-6) "："; font-weight: 600; color: var(--text-secondary); }
+  #events-table tr:not(.empty-row) td:nth-child(2)::before,
+  #dev-servers-table tr:not(.empty-row) td:nth-child(2)::before { content: var(--label-2) "："; font-weight: 600; color: var(--text-secondary); }
+  #events-table tr:not(.empty-row) td:nth-child(3)::before,
+  #dev-servers-table tr:not(.empty-row) td:nth-child(3)::before { content: var(--label-3) "："; font-weight: 600; color: var(--text-secondary); }
+  #events-table tr:not(.empty-row) td:nth-child(4)::before,
+  #dev-servers-table tr:not(.empty-row) td:nth-child(4)::before { content: var(--label-4) "："; font-weight: 600; color: var(--text-secondary); }
+  #events-table tr:not(.empty-row) td:nth-child(5)::before,
+  #dev-servers-table tr:not(.empty-row) td:nth-child(5)::before { content: var(--label-5) "："; font-weight: 600; color: var(--text-secondary); }
+  #events-table tr:not(.empty-row) td:nth-child(6)::before,
+  #dev-servers-table tr:not(.empty-row) td:nth-child(6)::before { content: var(--label-6) "："; font-weight: 600; color: var(--text-secondary); }
 }
 
 /* 原生模态确认框 */
@@ -1022,4 +1083,312 @@ input[type="checkbox"][switch] {
   display: flex;
   justify-content: flex-end;
   gap: 0.5rem;
+}
+
+/* 服务器管理页签 */
+.status-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.55rem;
+}
+
+.status-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 10px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+}
+
+.status-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.status-pill,
+.srv-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  align-self: flex-start;
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.16rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+}
+
+.status-pill.is-ok,
+.srv-status-badge.is-ok {
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.status-pill.is-warn,
+.srv-status-badge.is-warn {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.status-pill.is-danger,
+.srv-status-badge.is-danger {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.status-pill.is-muted,
+.srv-status-badge.is-muted {
+  color: var(--text-secondary);
+}
+
+.srv-dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.ds-cdp-note {
+  margin: 0;
+  word-break: break-word;
+}
+
+.cdp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.manual-cmd-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.manual-cmd-wrap label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.manual-cmd-wrap input {
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  font-size: 0.78rem;
+}
+
+.card-head-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.card-head-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.6rem;
+}
+
+.card-heading {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.srv-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.srv-name {
+  font-weight: 600;
+}
+
+.srv-source-tag {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.06rem 0.38rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+}
+
+.srv-port-cell {
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  white-space: nowrap;
+}
+
+.srv-error-cell {
+  max-inline-size: 280px;
+  word-break: break-word;
+  color: var(--text-secondary);
+}
+
+.srv-error-cell.is-error {
+  color: var(--danger);
+}
+
+.srv-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+/* 原生日志查看浮层 */
+.logs-dialog {
+  inline-size: min(94vw, 860px);
+  max-inline-size: 94vw;
+  max-block-size: min(86vh, 720px);
+  border: 1px solid var(--border-primary);
+  border-radius: 12px;
+  padding: 1rem 1.1rem;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  display: none;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.logs-dialog[open] {
+  display: flex;
+}
+
+.logs-dialog::backdrop {
+  background: rgb(0 0 0 / 0.52);
+}
+
+.logs-dialog-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.logs-dialog-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-inline-size: 0;
+}
+
+.logs-dialog-head h2 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.logs-dialog-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+}
+
+.logs-filter-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  flex: 1 1 260px;
+}
+
+.logs-filter-group select {
+  inline-size: auto;
+  min-inline-size: 108px;
+}
+
+.logs-filter-group input[type="search"] {
+  flex: 1 1 180px;
+  min-inline-size: 140px;
+}
+
+.logs-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.logs-status-msg {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  min-block-size: 1.2em;
+}
+
+.logs-status-msg.is-error {
+  color: var(--danger);
+}
+
+.logs-viewer {
+  flex: 1 1 auto;
+  min-block-size: 240px;
+  max-block-size: 56vh;
+  overflow: auto;
+  padding: 0.6rem 0.75rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  font-size: 0.78rem;
+  line-height: 1.48;
+}
+
+.log-line {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  padding-block: 0.08rem;
+  word-break: break-word;
+}
+
+.log-line.is-stderr {
+  color: var(--danger);
+}
+
+.log-line.is-system {
+  color: var(--accent);
+}
+
+.log-ts {
+  flex: none;
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.log-stream {
+  flex: none;
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0 0.28rem;
+  border-radius: 4px;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  user-select: none;
+}
+
+.log-line.is-stderr .log-stream {
+  color: var(--danger);
+}
+
+.log-text {
+  white-space: pre-wrap;
+  min-inline-size: 0;
+}
+
+.log-empty {
+  color: var(--text-secondary);
+  text-align: center;
+  padding: 2rem 0.5rem;
 }
