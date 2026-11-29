@@ -29,6 +29,7 @@ import {
   saveSettings
 } from '../core/settings.mjs';
 import { clearEvents, readEvents } from '../core/events.mjs';
+import { readRoutingStats, resetRoutingStats } from '../core/routing-stats.mjs';
 import { readQuotaSamples } from '../core/antigravity-db.mjs';
 import {
   readInstalledVersion,
@@ -116,6 +117,7 @@ function buildStatePayload({ dataDir, pluginRoot, appDataDir, quotaSamplesPath, 
     now
   });
   const events = readEvents({ dataDir, limit: 200 });
+  const routingStats = readRoutingStats({ dataDir });
   const totalSavedUsd = Number(
     events.reduce((sum, item) => sum + (Number(item.estimatedSavedUsd) || 0), 0).toFixed(2)
   );
@@ -130,6 +132,7 @@ function buildStatePayload({ dataDir, pluginRoot, appDataDir, quotaSamplesPath, 
     quota,
     events,
     totalSavedUsd,
+    routingStats,
     updateState,
     catalog: {
       models: MODEL_CATALOG,
@@ -786,12 +789,13 @@ export function createTianGongMcpServer(options = {}) {
         action: args.action || '',
         rule: args.rule || ''
       });
+      const routingStats = readRoutingStats({ dataDir });
       const totalSavedUsd = Number(
         events.reduce((sum, item) => sum + (Number(item.estimatedSavedUsd) || 0), 0).toFixed(2)
       );
       return {
         content: [{ type: 'text', text: `EVENTS:${events.length}` }],
-        structuredContent: { events, totalSavedUsd }
+        structuredContent: { events, totalSavedUsd, routingStats }
       };
     }
   );
@@ -801,17 +805,33 @@ export function createTianGongMcpServer(options = {}) {
     'tg_clear_events',
     {
       title: '清空天工拦截日志',
-      description: '清空 ${PLUGIN_DATA}/events.jsonl 中的历史拦截记录。',
-      inputSchema: {},
+      description: '清空 ${PLUGIN_DATA}/events.jsonl 中的历史拦截记录（可选同时重置轻量分流统计）。',
+      inputSchema: {
+        resetRoutingStats: z.boolean().optional()
+      },
       _meta: {
         ui: { visibility: ['app'] }
       }
     },
-    async () => {
-      const cleared = clearEvents({ dataDir });
+    async (args = {}) => {
+      const clearedEvents = clearEvents({ dataDir });
+      let clearedStats = true;
+      let routingStats;
+      if (args?.resetRoutingStats === true) {
+        const resetRes = resetRoutingStats({ dataDir });
+        clearedStats = resetRes !== null;
+        routingStats = resetRes || readRoutingStats({ dataDir });
+      } else {
+        routingStats = readRoutingStats({ dataDir });
+      }
+      const cleared = clearedEvents && clearedStats;
+      const events = clearedEvents ? [] : readEvents({ dataDir, limit: 200 });
+      const totalSavedUsd = clearedEvents
+        ? 0
+        : Number(events.reduce((sum, item) => sum + (Number(item.estimatedSavedUsd) || 0), 0).toFixed(2));
       return {
         content: [{ type: 'text', text: cleared ? 'CLEARED' : 'FAILED' }],
-        structuredContent: { cleared, events: [], totalSavedUsd: 0 }
+        structuredContent: { cleared, events, totalSavedUsd, routingStats }
       };
     }
   );

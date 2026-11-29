@@ -94,12 +94,16 @@
                       <input id="single-5h-pct" name="quota.singleSession5hWindDownPct" type="number" min="0" max="100" step="any" inputmode="decimal">
                     </div>
                     <div class="field-col">
-                      <label for="swarm-5h-soft-pct">Swarm 停新活 5h (%)</label>
+                      <label for="swarm-5h-soft-pct">多代理 5h 软冻结 (%)</label>
                       <input id="swarm-5h-soft-pct" name="quota.swarm5hSoftFreezePct" type="number" min="0" max="100" step="any" inputmode="decimal">
                     </div>
                     <div class="field-col">
-                      <label for="swarm-5h-hard-pct">Swarm 强收尾 5h (%)</label>
+                      <label for="swarm-5h-hard-pct">多代理 5h 强收尾 (%)</label>
                       <input id="swarm-5h-hard-pct" name="quota.swarm5hHardWindDownPct" type="number" min="0" max="100" step="any" inputmode="decimal">
+                    </div>
+                    <div class="field-col">
+                      <label for="weekly-soft-pct">多代理周限额软冻结 (%，1–30)</label>
+                      <input id="weekly-soft-pct" name="quota.weeklySoftFreezePct" type="number" min="1" max="30" step="1" inputmode="numeric">
                     </div>
                     <div class="field-col">
                       <label for="weekly-pct">周限额强收尾 (%)</label>
@@ -224,7 +228,7 @@
                     <div class="field-row switch-row">
                       <div class="field-meta">
                         <label for="auto-review-loop">使用 <code>/swarm</code> 默认启用独立审改闭环</label>
-                        <span class="hint">自动编排「前置契约冻结 → L2 实施 → 独立 Reviewer ⇄ Fixer 闭环」，逃生口 <code>#skip-review</code></span>
+                        <span class="hint">不设硬轮次上限，须 <code>0 Critical / 0 Major / 0 Minor</code> 清零退出（大波次或 ≥2 轮修复后追加干净 L1 终审），逃生口 <code>#skip-review</code></span>
                       </div>
                       <input id="auto-review-loop" name="swarmWorkflow.autoReviewLoopEnabled" type="checkbox" switch>
                     </div>
@@ -240,12 +244,9 @@
 
                   <div class="numeric-grid">
                     <div class="field-col">
-                      <label for="max-review-rounds">单阶段最大审改轮次</label>
-                      <input id="max-review-rounds" name="swarmWorkflow.maxReviewRounds" type="number" min="1" max="10" step="1" inputmode="numeric">
-                    </div>
-                    <div class="field-col">
-                      <label for="escalation-limit">L2 同一问题失败升级轮次</label>
-                      <input id="escalation-limit" name="swarmWorkflow.escalationRetryLimit" type="number" min="1" max="10" step="1" inputmode="numeric">
+                      <label for="escalation-limit">同根因不收敛升级 L1 上限 (轮，1–10)</label>
+                      <input id="escalation-limit" name="swarmWorkflow.escalationRetryLimit" type="number" min="1" max="10" step="1" inputmode="numeric" aria-describedby="escalation-limit-hint">
+                      <span id="escalation-limit-hint" class="hint">同一问题连续达到该轮次未收敛即升级 L1 根治；R2+ 仅接收确定性客观缺陷，禁主观风格翻案</span>
                     </div>
                   </div>
                 </fieldset>
@@ -440,6 +441,24 @@
         <!-- 页签 3：拦截日志 -->
         <section role="tabpanel" id="panel-events" aria-labelledby="tab-events" hidden="until-found">
           <div class="panel-inner">
+            <section class="events-stats-bar" aria-label="合规分流与拦截正反馈统计">
+              <div class="stat-tile">
+                <span class="stat-label">轻量角色分流</span>
+                <strong id="stat-lightweight-count" class="stat-value">0 次</strong>
+                <span id="stat-lightweight-breakdown" class="stat-meta">Hydrogen 0 / Flash 0</span>
+              </div>
+              <div class="stat-tile">
+                <span class="stat-label">拦截 / 熔断</span>
+                <strong id="stat-blocked-count" class="stat-value">0 次</strong>
+                <span id="stat-blocked-breakdown" class="stat-meta">改写 0 / 提醒 0</span>
+              </div>
+              <div class="stat-tile stat-tile-accent">
+                <span class="stat-label">估算累计节省</span>
+                <strong id="stat-total-saved" class="stat-value">$0.00</strong>
+                <span id="stat-saved-breakdown" class="stat-meta">轻量分流 $0.00 + 缓存防护 $0.00</span>
+              </div>
+            </section>
+
             <search class="events-toolbar" aria-label="筛选拦截日志">
               <div class="filter-group">
                 <div class="filter-item">
@@ -471,7 +490,7 @@
               </div>
 
               <div class="toolbar-right">
-                <span id="events-summary" class="events-summary">共 0 条 · 累计估算节省 $0.00</span>
+                <span id="events-summary" class="events-summary">当前筛选 0 条 | 缓存防护节省 $0.00</span>
                 <button type="button" id="btn-clear-events" class="btn btn-danger">清空日志</button>
               </div>
             </search>

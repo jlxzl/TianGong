@@ -9,6 +9,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
 import { readEvents } from '../src/core/events.mjs';
+import { readRoutingStats } from '../src/core/routing-stats.mjs';
+import { markStateKey } from '../src/core/state.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
 
 function createFixtureEnv() {
@@ -1023,6 +1025,384 @@ test('monitor 清理与低配额口径: 配置表、孤立 monitor 阈值与 mon
     const eventsAfterMonHard = readEvents({ dataDir: env.dataDir });
     assert.equal(eventsAfterMonHard[0]?.rule, 'quota_child_brake');
     assert.equal(eventsAfterMonHard[0]?.target, 'monitor 静默保护');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('周限额软冻结线 weeklySoftFreezePct 与 5h 窗口/周限额文案明确区分', () => {
+  const env = createFixtureEnv();
+  const now = 1_796_000_000_000;
+  try {
+    // 调整周限额软冻结线为 6%，强收尾线维持 2%
+    saveSettings({
+      modules: { quotaGuard: { quota: { weeklySoftFreezePct: 6, weeklyWindDownPct: 2 } } }
+    }, { dataDir: env.dataDir });
+
+    // 1) 单会话在 weekly=5%（>2% 且 <=6%）不触发周限额软冻结
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 5.0, fiveHourReset: now + 3600000, weeklyReset: now + 86400000, now });
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-wsoft-single',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now }), {});
+    assert.deepEqual(dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-wsoft-single',
+      lastUserInput: '干活',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'w1', model: 'gemini-4-hydrogen-xhigh' } }
+    }, { ...env, now }), { decision: 'allow' });
+
+    // 2) 活跃 Swarm 在 weekly=5%（5h=80%）触发周限额软冻结，PreToolUse 与 PreInvocation 均明确注明「周限额」而非「5h 窗口」
+    env.addChild('w-ws-1', 's1-impl', 'c-wsoft-swarm', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    const preToolWeeklySoft = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-wsoft-swarm',
+      lastUserInput: '再加一个 worker',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'w2', model: 'gemini-4-hydrogen-xhigh' } }
+    }, { ...env, now });
+    assert.equal(preToolWeeklySoft.decision, 'deny');
+    assert.match(preToolWeeklySoft.reason, /低配额只收不发/);
+    assert.match(preToolWeeklySoft.reason, /周限额仅剩 5%/);
+    assert.match(preToolWeeklySoft.reason, /≤ 6%/);
+    assert.equal(preToolWeeklySoft.reason.includes('5h 窗口'), false);
+
+    const preInvWeeklySoft = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-wsoft-swarm',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now });
+    const softMsg = preInvWeeklySoft.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(softMsg, /只收不发/);
+    assert.match(softMsg, /周限额仅剩 5%/);
+    assert.match(softMsg, /≤ 6%/);
+    assert.equal(softMsg.includes('5h 窗口'), false);
+
+    // 同周期内重复调用去重；即使 5h 也触软冻结线也不重复注入第二次软冻结
+    env.setQuota({ fiveHourPct: 4.5, weeklyPct: 5.0, fiveHourReset: now + 3600000, weeklyReset: now + 86400000, now: now + 1000 });
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-wsoft-swarm',
+      invocationNum: 1,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 1000 }), {});
+
+    // Stop 门禁在周限额软冻结态下（weekly=5% <= 6%）自动避让
+    env.addChild('w-ws-1', 's1-impl', 'c-wsoft-swarm', 1, 'CASCADE_RUN_STATUS_IDLE');
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 5.0, fiveHourReset: now + 3600000, weeklyReset: now + 86400000, now: now + 2000 });
+    assert.deepEqual(dispatchHookEvent('Stop', {
+      conversationId: 'c-wsoft-swarm',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '收尾'
+    }, { ...env, now: now + 2000 }), {});
+
+    // 周限额恢复健康（50%）后，Stop 门禁恢复介入
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 50, fiveHourReset: now + 3600000, weeklyReset: now + 86400000, now: now + 3000 });
+    const stopAfterWeeklyRecover = dispatchHookEvent('Stop', {
+      conversationId: 'c-wsoft-swarm',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '收尾'
+    }, { ...env, now: now + 3000 });
+    assert.equal(stopAfterWeeklyRecover.decision, 'continue');
+
+    // 3) 周限额跌至 1.5%（<=2%）升级强收尾：PreToolUse 标题区分强收尾，PreInvocation 升级为强收尾且明确标注周限额
+    env.addChild('w-ws-2', 's2-impl', 'c-wsoft-swarm', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 1.5, fiveHourReset: now + 3600000, weeklyReset: now + 86400000, now: now + 4000 });
+    const preToolWeeklyHard = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-wsoft-swarm',
+      lastUserInput: '继续派工',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'w3', model: 'gemini-4-hydrogen-xhigh' } }
+    }, { ...env, now: now + 4000 });
+    assert.equal(preToolWeeklyHard.decision, 'deny');
+    assert.match(preToolWeeklyHard.reason, /低配额强收尾·禁新派/);
+    assert.match(preToolWeeklyHard.reason, /周限额仅剩 1\.5%/);
+    assert.match(preToolWeeklyHard.reason, /强收尾线 ≤ 2%/);
+
+    const preInvWeeklyHard = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-wsoft-swarm',
+      invocationNum: 2,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 4000 });
+    const hardMsg = preInvWeeklyHard.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(hardMsg, /低配额强收尾/);
+    assert.match(hardMsg, /周限额仅剩 1\.5%/);
+    assert.equal(hardMsg.includes('5h 窗口'), false);
+
+    // 4) 5h 窗口与周限额同时触线时并列展示两个窗口，且 5h 周期结束后周限额长周期仍保持有效（不被短周期截断）
+    env.addChild('w-both', 's1', 'c-wsoft-both', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    const tBoth = now + 5000;
+    env.setQuota({ fiveHourPct: 4.2, weeklyPct: 5.5, fiveHourReset: tBoth + 3600000, weeklyReset: tBoth + 86400000, now: tBoth });
+    const preInvBoth = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-wsoft-both',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now: tBoth });
+    const bothMsg = preInvBoth.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(bothMsg, /5h 窗口仅剩 4\.2%/);
+    assert.match(bothMsg, /周限额仅剩 5\.5%/);
+
+    // 5h 窗口重置后（tAfter5h = tBoth + 3660000）：若 5h 已恢复 100% 但周限额采样过期，Stop 门禁仍须避让
+    env.addChild('w-both', 's1', 'c-wsoft-both', 1, 'CASCADE_RUN_STATUS_IDLE');
+    const tAfter5h = tBoth + 3660000;
+    env.setQuota({
+      fiveHourPct: 100,
+      fiveHourAgeMin: 1,
+      weeklyPct: 5.5,
+      weeklyAgeMin: 30,
+      fiveHourReset: tAfter5h + 18000000,
+      weeklyReset: tBoth + 86400000,
+      now: tAfter5h
+    });
+    assert.deepEqual(dispatchHookEvent('Stop', {
+      conversationId: 'c-wsoft-both',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '收尾'
+    }, { ...env, now: tAfter5h }), {}, '5h 过期后周限额长周期未结束且周采样过期时，Stop 仍须避让');
+
+    // 同一周限额周期内若周限额仍新鲜为 5.5%，PreInvocation 不重复刷屏
+    env.addChild('w-both-2', 's2', 'c-wsoft-both', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    env.setQuota({
+      fiveHourPct: 100,
+      fiveHourAgeMin: 1,
+      weeklyPct: 5.5,
+      weeklyAgeMin: 1,
+      fiveHourReset: tAfter5h + 18000000,
+      weeklyReset: tBoth + 86400000,
+      now: tAfter5h + 1000
+    });
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-wsoft-both',
+      invocationNum: 1,
+      lastUserInput: '继续'
+    }, { ...env, now: tAfter5h + 1000 }), {}, '5h 重置后同一周限额周期内不应重复注入软冻结');
+
+    // 周限额新鲜恢复 50% 后，Stop 门禁恢复正常介入
+    env.addChild('w-both-2', 's2', 'c-wsoft-both', 1, 'CASCADE_RUN_STATUS_IDLE');
+    env.setQuota({
+      fiveHourPct: 100,
+      fiveHourAgeMin: 1,
+      weeklyPct: 50,
+      weeklyAgeMin: 1,
+      fiveHourReset: tAfter5h + 18000000,
+      weeklyReset: tBoth + 86400000,
+      now: tAfter5h + 2000
+    });
+    const stopAfterBothWeeklyRecover = dispatchHookEvent('Stop', {
+      conversationId: 'c-wsoft-both',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '收尾'
+    }, { ...env, now: tAfter5h + 2000 });
+    assert.equal(stopAfterBothWeeklyRecover.decision, 'continue');
+
+    // 5) 周限额先软冻结后新鲜恢复，紧接着新 5h 窗口跌破软冻结线时不得被旧周限额记录吞噬
+    env.addChild('w-rec', 's1', 'c-wsoft-recover-5h', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    const tRec0 = now + 10000;
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 5.0, fiveHourReset: tRec0 + 3600000, weeklyReset: tRec0 + 86400000, now: tRec0 });
+    const firstWeeklySoft = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-wsoft-recover-5h',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now: tRec0 });
+    assert.match(firstWeeklySoft.injectSteps?.[0]?.systemMessage?.systemMessage || '', /周限额仅剩 5%/);
+
+    const tRec1 = tRec0 + 60000;
+    env.setQuota({ fiveHourPct: 4.5, weeklyPct: 50, fiveHourReset: tRec0 + 3600000, weeklyReset: tRec0 + 86400000, now: tRec1 });
+    const next5hSoft = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-wsoft-recover-5h',
+      invocationNum: 1,
+      lastUserInput: '继续'
+    }, { ...env, now: tRec1 });
+    const next5hMsg = next5hSoft.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(next5hMsg, /5h 窗口仅剩 4\.5%/, '周限额已恢复健康后，新 5h 软冻结绝不能被旧周限额周期吞掉');
+    assert.equal(next5hMsg.includes('周限额'), false);
+
+    // 6) 单会话在 weekly=5%（<=6%）下调用批量 swarm.add(n=3) 与 run_workflow 均触发周限额软冻结拦截
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 5.0, fiveHourReset: tRec1 + 3600000, weeklyReset: tRec1 + 86400000, now: tRec1 });
+    const singleBatchWeeklyDeny = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-single-weekly-batch',
+      lastUserInput: '批量派工',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'slice', n: 3, model: 'gemini-4-hydrogen-xhigh' } }
+    }, { ...env, now: tRec1 });
+    assert.equal(singleBatchWeeklyDeny.decision, 'deny');
+    assert.match(singleBatchWeeklyDeny.reason, /周限额仅剩 5%/);
+
+    const singleWfWeeklyDeny = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-single-weekly-batch',
+      lastUserInput: '启动批量工作流',
+      toolCall: { name: 'run_workflow', args: { Description: 'scan', Script: 'log(1)' } }
+    }, { ...env, now: tRec1 });
+    assert.equal(singleWfWeeklyDeny.decision, 'deny');
+    assert.match(singleWfWeeklyDeny.reason, /周限额仅剩 5%/);
+
+    // 7) 组合边界：weeklyWindDownPct (5) > weeklySoftFreezePct (2) 且 weekly=4% 时优先命中强收尾而非软冻结
+    saveSettings({
+      modules: { quotaGuard: { quota: { weeklyWindDownPct: 5, weeklySoftFreezePct: 2 } } }
+    }, { dataDir: env.dataDir });
+    env.addChild('w-inv', 's1', 'c-weekly-hard-gt-soft', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 4.0, fiveHourReset: tRec1 + 3600000, weeklyReset: tRec1 + 86400000, now: tRec1 + 1000 });
+    const hardOverSoftTool = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-weekly-hard-gt-soft',
+      lastUserInput: '派工',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'w2', model: 'gemini-4-hydrogen-xhigh' } }
+    }, { ...env, now: tRec1 + 1000 });
+    assert.equal(hardOverSoftTool.decision, 'deny');
+    assert.match(hardOverSoftTool.reason, /低配额强收尾·禁新派/);
+    assert.match(hardOverSoftTool.reason, /强收尾线 ≤ 5%/);
+
+    // 8) 向后兼容：旧版磁盘遗留 windDownHard 记录（无 trigger5h/triggerWeekly）在仅单窗口新鲜健康时保持保守避让，双窗口均新鲜健康后正常释放
+    const tLegacy = tRec1 + 5000;
+    env.addChild('w-legacy', 's1', 'c-legacy-hard', 1, 'CASCADE_RUN_STATUS_IDLE');
+    markStateKey('c-legacy-hard::windDownHard', { mode: 'hard', resetTimeMs: tLegacy + 3600000 }, { dataDir: env.dataDir, now: tLegacy });
+    env.setQuota({ fiveHourPct: 80, fiveHourAgeMin: 1, weeklyPct: 80, weeklyAgeMin: 30, fiveHourReset: tLegacy + 3600000, weeklyReset: tLegacy + 86400000, now: tLegacy });
+    assert.deepEqual(dispatchHookEvent('Stop', {
+      conversationId: 'c-legacy-hard',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '收尾'
+    }, { ...env, now: tLegacy }), {}, '旧版未知触发源记录仅单窗口新鲜健康时仍须保守避让');
+
+    env.setQuota({ fiveHourPct: 80, fiveHourAgeMin: 1, weeklyPct: 80, weeklyAgeMin: 1, fiveHourReset: tLegacy + 3600000, weeklyReset: tLegacy + 86400000, now: tLegacy + 1000 });
+    const stopAfterLegacyBothHealthy = dispatchHookEvent('Stop', {
+      conversationId: 'c-legacy-hard',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '收尾'
+    }, { ...env, now: tLegacy + 1000 });
+    assert.equal(stopAfterLegacyBothHealthy.decision, 'continue', '旧版 windDownHard 记录在双窗口均新鲜恢复健康后应释放 Stop 门禁');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('审改配置表、PreToolUse overwrite 清晰化与合规轻量分流正反馈统计（零污染拦截明细）', () => {
+  const env = createFixtureEnv();
+  const now = 1_796_100_000_000;
+  try {
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
+
+    // 1) SessionStart 配置表体现不限轮数清零退出，不含旧版「最大审改轮次」
+    const ss = dispatchHookEvent('SessionStart', { conversationId: 'c-pos' }, { ...env, now });
+    const ssText = ss.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(ssText, /清零退出·不限轮数/);
+    assert.match(ssText, /同根因升级L1上限: 2 轮/);
+    assert.equal(ssText.includes('最大审改轮次'), false);
+
+    // 2) 合规显式放行轻量模型（swarm.add Hydrogen/Flash 与 invoke_subagent flash/flash_lite）不污染 events.jsonl，准确累计 routing-stats.json
+    const evBefore = readEvents({ dataDir: env.dataDir }).length;
+    assert.equal(evBefore, 0);
+
+    const okHydrogen = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-pos',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'w-api', model: 'gemini-4-hydrogen-xhigh' } }
+    }, { ...env, now });
+    assert.deepEqual(okHydrogen, { decision: 'allow' });
+
+    const okBatchFlash = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-pos',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'slice', n: 3, model: 'gemini-3.8-flash-high' } }
+    }, { ...env, now });
+    assert.deepEqual(okBatchFlash, { decision: 'allow' });
+
+    // 高价 Neon 与 3P 拦截不计入轻量分流
+    dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-pos',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'rev', model: 'gemini-4-neon-xhigh' } }
+    }, { ...env, now });
+    dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-pos',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'bad-3p', model: 'claude-opus-5-5-high' } }
+    }, { ...env, now });
+
+    // invoke_subagent 显式传 flash / flash_lite 累计分流且不写拦截明细
+    const okBrowserFlash = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-pos',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'browser', Model: 'flash', Prompt: 'open' } }
+    }, { ...env, now });
+    assert.deepEqual(okBrowserFlash, { decision: 'allow' });
+
+    const okSubFlashLite = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-pos',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Model: 'flash_lite', Prompt: 'scan' } }
+    }, { ...env, now });
+    assert.deepEqual(okSubFlashLite, { decision: 'allow' });
+
+    // 验证只有那 1 条 3P deny 进入了 events.jsonl，4 次正常轻量放行零污染
+    const eventsAfterNormal = readEvents({ dataDir: env.dataDir });
+    assert.equal(eventsAfterNormal.length, 1);
+    assert.equal(eventsAfterNormal[0].rule, 'block_3p_swarm_add');
+
+    const statsAfterNormal = readRoutingStats({ dataDir: env.dataDir });
+    assert.equal(statsAfterNormal.lightweightRoutes, 6); // 1 hydrogen + 3 flash + 1 browser flash + 1 research flash_lite
+    assert.equal(statsAfterNormal.byFamily.hydrogen, 1);
+    assert.equal(statsAfterNormal.byFamily.flash, 5);
+    assert.equal(statsAfterNormal.byTool.swarmAdd, 4);
+    assert.equal(statsAfterNormal.byTool.invokeSubagent, 2);
+    assert.ok(statsAfterNormal.estimatedSavedUsd > 0.8);
+
+    // 3) 规则 6 / 规则 7 / research 自动降档 overwrite：提示与日志均清晰可读，且同步计入轻量分流（events.estimatedSavedUsd 保持 0 避免重复计算）
+    saveSettings({ modules: { quotaGuard: { modelRouting: { autoFillModelByRoleName: true } } } }, { dataDir: env.dataDir });
+
+    const monOverwrite = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-pos',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'monitor', model: 'gemini-4-neon-xhigh' } }
+    }, { ...env, now: now + 100 });
+    assert.equal(monOverwrite.decision, 'allow');
+    assert.deepEqual(monOverwrite.overwrite, { model: 'gemini-4-hydrogen-low' });
+    assert.match(monOverwrite.reason, /规则 6/);
+    assert.match(monOverwrite.reason, /gemini-4-neon-xhigh/);
+    assert.match(monOverwrite.reason, /gemini-4-hydrogen-low/);
+
+    const fixerAutofill = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-pos',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'fixer-1' } }
+    }, { ...env, now: now + 200 });
+    assert.equal(fixerAutofill.decision, 'allow');
+    assert.deepEqual(fixerAutofill.overwrite, { model: 'gemini-4-hydrogen-xhigh' });
+    assert.match(fixerAutofill.reason, /规则 7/);
+    assert.match(fixerAutofill.reason, /修复员/);
+
+    // 严格边界：nonvisualreview 与 myverifier 不会被误补填
+    const nonVisual = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-pos',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'nonvisualreview' } }
+    }, { ...env, now: now + 250 });
+    assert.equal(nonVisual.decision, 'deny');
+    const myVerifier = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-pos',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'myverifier' } }
+    }, { ...env, now: now + 260 });
+    assert.equal(myVerifier.decision, 'deny');
+
+    const resDowngrade = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-pos',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Model: 'inherit', Prompt: 'search' } }
+    }, { ...env, now: now + 300 });
+    assert.equal(resDowngrade.decision, 'allow');
+    assert.deepEqual(resDowngrade.overwrite, { Model: 'flash' });
+    assert.match(resDowngrade.reason, /只读子代理降档/);
+    assert.match(resDowngrade.reason, /research/);
+
+    const overwriteEvents = readEvents({ dataDir: env.dataDir, action: 'overwrite' });
+    assert.equal(overwriteEvents.length, 3);
+    assert.ok(overwriteEvents.every((e) => e.estimatedSavedUsd === 0), 'overwrite 事件不重复计入缓存节省，统一计入独立分流统计');
+
+    const statsAfterOverwrites = readRoutingStats({ dataDir: env.dataDir });
+    assert.equal(statsAfterOverwrites.lightweightRoutes, 9); // +1 monitor hydrogen +1 fixer hydrogen +1 research flash
+    assert.equal(statsAfterOverwrites.byFamily.hydrogen, 3);
+    assert.equal(statsAfterOverwrites.byFamily.flash, 6);
   } finally {
     env.cleanup();
   }

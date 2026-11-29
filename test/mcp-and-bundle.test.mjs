@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { appendEvent, readEvents } from '../src/core/events.mjs';
+import { readRoutingStats, recordLightweightRoute } from '../src/core/routing-stats.mjs';
 import {
   collectReleaseBundle,
   encodeReleaseBundle,
@@ -95,6 +96,13 @@ test('MCP App bundle: visibility=["app"] 隔离、global+aux_pane 双入口、CS
       reason: 'test-event',
       estimatedSavedUsd: 1.25
     }, { dataDir });
+    recordLightweightRoute({
+      family: 'hydrogen',
+      tool: 'swarmAdd',
+      count: 2,
+      estimatedSavedUsd: 0.27,
+      now: 1795800002000
+    }, { dataDir });
 
     const { results, stderr } = await runMcpSession(
       ['dist/mcp-server.mjs', '--data-dir', dataDir],
@@ -125,7 +133,8 @@ test('MCP App bundle: visibility=["app"] 隔离、global+aux_pane 双入口、CS
         { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'tg_get_state', arguments: {} } },
         { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'tg_reset_settings', arguments: {} } },
         { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'tg_get_events', arguments: { event: 'PreToolUse', action: 'deny' } } },
-        { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'tg_clear_events', arguments: {} } }
+        { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'tg_clear_events', arguments: {} } },
+        { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'tg_clear_events', arguments: { resetRoutingStats: true } } }
       ]
     );
 
@@ -185,6 +194,9 @@ test('MCP App bundle: visibility=["app"] 隔离、global+aux_pane 双入口、CS
     assert.ok(html.includes(`id="header-version"`) && html.includes(`>v${pkgVer}<`), '顶栏与首帧 HTML 版本号必须由构建脚本与 package.json 同步注入');
     assert.equal(/step="10"|step="5"/.test(html), false, '数字阈值输入框不得使用 step=5/10 导致合法值被 stepMismatch 回滚');
     assert.ok(html.includes('value="rolled-back"') && html.includes('value="failed"'), '日志筛选应包含 failed 与 rolled-back');
+    assert.ok(html.includes('id="weekly-soft-pct"'), '设置面板应包含周限额软冻结线输入框');
+    assert.equal(html.includes('id="max-review-rounds"'), false, '设置面板不应再保留带病放行的最大审改轮次输入框');
+    assert.ok(html.includes('events-stats-bar') && html.includes('id="stat-lightweight-count"') && html.includes('id="stat-blocked-count"') && html.includes('id="stat-total-saved"'), '拦截日志页签顶部应包含正反馈统计条');
     assert.equal(/<script[^>]+src=/i.test(html), false, '禁止外链脚本');
     assert.equal(/<link[^>]+href=["']https?:/i.test(html), false, '禁止外链样式表');
     assert.equal(/\sonclick=/i.test(html), false, '禁止内联 onclick 处理器');
@@ -203,10 +215,36 @@ test('MCP App bundle: visibility=["app"] 隔离、global+aux_pane 双入口、CS
       fixer: 'gemini-4-hydrogen-xhigh',
       monitor: 'gemini-4-hydrogen-low'
     });
+    assert.equal(results[6].result.structuredContent.routingStats.lightweightRoutes, 2);
+    assert.equal(results[6].result.structuredContent.routingStats.estimatedSavedUsd, 0.27);
     assert.equal(results[8].result.structuredContent.events.length, 1);
     assert.equal(results[8].result.structuredContent.totalSavedUsd, 1.25);
+    assert.equal(results[8].result.structuredContent.routingStats.lightweightRoutes, 2);
     assert.equal(results[9].result.structuredContent.cleared, true);
+    assert.equal(results[9].result.structuredContent.routingStats.lightweightRoutes, 2, '默认清空拦截日志应保留合规轻量分流统计');
+    assert.equal(results[10].result.structuredContent.cleared, true);
+    assert.equal(results[10].result.structuredContent.routingStats.lightweightRoutes, 0, '显式 resetRoutingStats=true 必须清零统计');
+    assert.equal(results[10].result.structuredContent.routingStats.estimatedSavedUsd, 0);
+    assert.equal(readRoutingStats({ dataDir }).lightweightRoutes, 0, '磁盘 routing-stats.json 必须真实清零');
   } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('tg_clear_events: resetRoutingStats 失败时不得谎报成功', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-mcp-clear-fail-'));
+  // 构造同名目录占用 routing-stats.json，使 atomicWriteFileSync 重命名替换稳定失败
+  mkdirSync(join(dataDir, 'routing-stats.json'), { recursive: true });
+  const conn = await connectInMemoryMcp({ dataDir });
+  try {
+    const res = await conn.client.callTool({
+      name: 'tg_clear_events',
+      arguments: { resetRoutingStats: true }
+    });
+    assert.equal(res.content[0].text, 'FAILED');
+    assert.equal(res.structuredContent.cleared, false);
+  } finally {
+    await conn.close();
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
@@ -243,7 +281,7 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.ok(readFileSync('src/ui/app.ts', 'utf8').includes('res?.isError'));
   assert.match(readFileSync('README.md', 'utf8'), /tiangong-v\*\/ 子目录/);
 
-  // rules/AGENTS.md 无 frontmatter、不硬编码具体模型 ID、包含决策完备审改分工与 dev_server_start 协同约定
+  // rules/AGENTS.md 无 frontmatter、不硬编码具体模型 ID、包含完整审改 LOOP、拆审阈值、防误唤醒、Wave 0 与双工作区指引
   const agentsMd = readFileSync('rules/AGENTS.md', 'utf8');
   assert.equal(agentsMd.startsWith('---'), false, '插件内 rules/AGENTS.md 不应包含 YAML frontmatter');
   assert.equal(/gemini-4-(?:neon|hydrogen|carbon|argon)|gemini-3\.8-flash|(?:gemini|claude|gpt)-[a-z0-9]/i.test(agentsMd), false, '静态规则不应写死具体模型 ID');
@@ -254,6 +292,24 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.match(agentsMd, /精确现象、报错原文与期望标准/);
   assert.match(agentsMd, /同款决策完备修复规格/);
   assert.match(agentsMd, /dev_server_start/);
+  assert.match(agentsMd, /不设硬轮次上限/);
+  assert.match(agentsMd, /0 Critical \/ 0 Major \/ 0 Minor/);
+  assert.match(agentsMd, /扩展复审/);
+  assert.match(agentsMd, /反证检查/);
+  assert.match(agentsMd, /干净 L1 终审/);
+  assert.match(agentsMd, />500 行/);
+  assert.match(agentsMd, /3,500/);
+  assert.match(agentsMd, /@coordinator/);
+  assert.match(agentsMd, /Wave 0/);
+  assert.match(agentsMd, /workspace: "inherit"/);
+  assert.match(agentsMd, /workspace: "share"/);
+  assert.equal(agentsMd.includes('最大审改轮次'), false, 'rules/AGENTS.md 不应再包含满轮数带病放行条款');
+
+  // skills/handoff/SKILL.md 包含 inherit 与 share 双工作区收口与清理指引
+  const handoffSkill = readFileSync('skills/handoff/SKILL.md', 'utf8');
+  assert.match(handoffSkill, /workspace: "inherit"/);
+  assert.match(handoffSkill, /workspace: "share"/);
+  assert.match(handoffSkill, /严禁触碰 Git 暂存区/);
 });
 
 async function connectInMemoryMcp(options = {}) {

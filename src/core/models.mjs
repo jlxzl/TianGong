@@ -224,6 +224,68 @@ export function estimateColdStartCostUsd(ctxTokens, modelRaw) {
 }
 
 /**
+ * 识别放行目标模型是否属于合规轻量档位（Hydrogen / Flash），用于正反馈分流统计
+ */
+export function classifyLightweightModel(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed === 'auto' || trimmed === 'inherit' || trimmed === 'default' || trimmed === 'pro') {
+    return null;
+  }
+  if (isThirdPartyModel(trimmed)) return null;
+  if (trimmed === 'flash' || trimmed === 'flash_lite' || trimmed === 'flash-lite') {
+    return 'flash';
+  }
+  const { baseId } = splitModelId(trimmed);
+  if (!baseId) return null;
+  if (baseId === 'gemini-4-hydrogen' || baseId.includes('hydrogen')) return 'hydrogen';
+  if (baseId === 'gemini-3.8-flash' || baseId.includes('flash')) return 'flash';
+  return null;
+}
+
+const LIGHTWEIGHT_BASELINE_PROFILES = Object.freeze({
+  swarm_add: Object.freeze({ input: 40_000, cache: 200_000, output: 8_000 }),
+  swarm_monitor: Object.freeze({ input: 15_000, cache: 80_000, output: 3_000 }),
+  invoke_subagent: Object.freeze({ input: 25_000, cache: 100_000, output: 4_000 })
+});
+
+/**
+ * 基于 MODEL_CATALOG 单价估算单次（或批量）轻量角色分流相对 Gemini 4 Neon 的保守节省额（美元）
+ */
+export function estimateLightweightRouteSavedUsd(
+  family,
+  { source = 'swarm_add', count = 1, isMonitor = false } = {}
+) {
+  const targetId = family === 'hydrogen'
+    ? 'gemini-4-hydrogen'
+    : (family === 'flash' ? 'gemini-3.8-flash' : '');
+  if (!targetId) return 0;
+
+  const neonPricing = CATALOG_BY_ID.get('gemini-4-neon')?.pricing;
+  const targetPricing = CATALOG_BY_ID.get(targetId)?.pricing;
+  if (!neonPricing || !targetPricing) return 0;
+
+  const profileKey = source === 'invoke_subagent'
+    ? 'invoke_subagent'
+    : (isMonitor ? 'swarm_monitor' : 'swarm_add');
+  const profile = LIGHTWEIGHT_BASELINE_PROFILES[profileKey];
+  const rawCount = (
+    (typeof count !== 'number' && typeof count !== 'string') ||
+    (typeof count === 'string' && count.trim() === '')
+  ) ? NaN : Number(count);
+  if (!Number.isFinite(rawCount) || Math.floor(rawCount) <= 0) return 0;
+  const safeCount = Math.min(50, Math.floor(rawCount));
+
+  const calcCost = (p) =>
+    (profile.input / 1e6) * p.input +
+    (profile.cache / 1e6) * p.cache +
+    (profile.output / 1e6) * p.output;
+
+  const perRouteSaved = Math.max(0, calcCost(neonPricing) - calcCost(targetPricing));
+  return Number((perRouteSaved * safeCount).toFixed(4));
+}
+
+/**
  * 将 canonical model ID 格式化为人类可读标签（如 "Gemini 4 Hydrogen (Low)"）
  */
 export function formatModelLabel(raw) {

@@ -81,28 +81,35 @@ export function hasEscapeHatch(lastUserInput, tag) {
 }
 
 /**
- * 根据 worker 命名规范推断角色模型（带严格分隔边界与前缀优先规则，避免误匹配 fixtures / visualizer / fix-visual）
+ * 根据 worker 命名规范推断匹配的角色与推荐模型（带严格分隔边界与前缀优先规则，避免误匹配 fixtures / visualizer / fix-visual）
  */
-export function inferRoleModelByName(workerName, roles) {
+export function inferRoleMatchByName(workerName, roles) {
   const name = String(workerName || '').trim().toLowerCase();
-  if (!name || !roles) return '';
+  if (!name || !roles) return null;
   // 显式 fix/fixer 前缀优先归 Fixer（避免 fix-visual / fix-review 被错配为昂贵审查员）
   if (/^fix(?:er)?(?:$|[-_\d])/i.test(name)) {
-    return roles.fixer || '';
+    return roles.fixer ? { roleKey: 'fixer', roleLabel: '修复员（Fixer）', model: roles.fixer } : null;
   }
-  if (/^visual(?:$|[-_\d])|visual[-_]?review/i.test(name)) {
-    return roles.visualReviewer || '';
+  if (/^visual(?:$|[-_\d])|(?:^|[-_])visual[-_]?review(?:er)?(?:$|[-_\d])/i.test(name)) {
+    return roles.visualReviewer ? { roleKey: 'visualReviewer', roleLabel: '视觉审查员', model: roles.visualReviewer } : null;
   }
   if (/^review(?:er)?(?:$|[-_\d])|[-_]review(?:er)?(?:$|[-_\d])/i.test(name)) {
-    return roles.codeReviewer || '';
+    return roles.codeReviewer ? { roleKey: 'codeReviewer', roleLabel: '代码审查员', model: roles.codeReviewer } : null;
   }
   if (/[-_]fix(?:er)?(?:$|[-_\d])/i.test(name)) {
-    return roles.fixer || '';
+    return roles.fixer ? { roleKey: 'fixer', roleLabel: '修复员（Fixer）', model: roles.fixer } : null;
   }
-  if (/^gate(?:$|[-_\d])|[-_]gate(?:$|[-_\d])|^verify(?:$|[-_\d])|verifier$/i.test(name)) {
-    return roles.l2Worker || '';
+  if (/^gate(?:$|[-_\d])|[-_]gate(?:$|[-_\d])|^verify(?:$|[-_\d])|(?:^|[-_])verifier(?:$|[-_\d])/i.test(name)) {
+    return roles.l2Worker ? { roleKey: 'l2Worker', roleLabel: 'L2 实施', model: roles.l2Worker } : null;
   }
-  return '';
+  return null;
+}
+
+/**
+ * 根据 worker 命名规范推断角色模型（兼容返回模型字符串）
+ */
+export function inferRoleModelByName(workerName, roles) {
+  return inferRoleMatchByName(workerName, roles)?.model || '';
 }
 
 /**
@@ -116,7 +123,7 @@ export function formatRoleTableText(settings) {
     '【天工实时配置表】Swarm 各角色模型与编排策略（以本表为准，勿硬编码）：',
     `- L1攻坚: ${r.l1Core} | 代码审查员: ${r.codeReviewer} | 视觉审查员: ${r.visualReviewer}`,
     `- L2实施: ${r.l2Worker} | Fixer: ${r.fixer} | monitor: ${r.monitor}`,
-    `- 自动审改LOOP: ${sw.autoReviewLoopEnabled ? '开启' : '关闭'} | 最大审改轮次: ${sw.maxReviewRounds} | L2升级上限: ${sw.escalationRetryLimit} 轮`
+    `- 自动审改LOOP: ${sw.autoReviewLoopEnabled ? '开启（清零退出·不限轮数）' : '关闭'} | 同根因升级L1上限: ${sw.escalationRetryLimit} 轮`
   ];
   return lines.join('\n');
 }
@@ -134,10 +141,20 @@ export function buildThirdPartyWindDownReason(targetModel) {
   ].join('\n');
 }
 
-export function buildSwarmSoftFreezeMessage(fiveHourPct, thresholdPct, { hasActiveSubagents = false } = {}) {
+export function buildSwarmSoftFreezeMessage(arg1, arg2, arg3) {
+  let reasons = [];
+  let hasActiveSubagents = false;
+  if (arg1 && typeof arg1 === 'object' && !Array.isArray(arg1)) {
+    reasons = Array.isArray(arg1.reasons) ? arg1.reasons.filter(Boolean) : [];
+    hasActiveSubagents = Boolean(arg1.hasActiveSubagents);
+  } else if (arg1 !== undefined && arg2 !== undefined) {
+    reasons = [`Gemini 5h 窗口剩余约 ${arg1}%（已触达多代理只收不发软冻结线 ≤ ${arg2}%）`];
+    hasActiveSubagents = Boolean(arg3?.hasActiveSubagents);
+  }
   const scope = hasActiveSubagents ? 'Swarm worker / 子代理 / 工作流' : 'Swarm worker';
+  const summary = reasons.length > 0 ? reasons.join('，') : 'Gemini 配额已触达多代理只收不发软冻结线';
   return [
-    `【天工低配额预警·只收不发】当前 Gemini 5h 剩余约 ${fiveHourPct}%（已触达多代理停新活阈值 ≤ ${thresholdPct}%）。`,
+    `【天工低配额预警·只收不发】${summary}。`,
     `请立即切换为「只收不发」模式：禁止再新增 ${scope}（禁止 swarm add / invoke_subagent / run_workflow）或开启新大阶段；`,
     '请由主会话统一通知在途成员完成当前最小原子步骤后立刻落盘/整理成果并回报，准备由主会话统一汇总交接（如用户希望本周期跳过限制，请在消息中加入 #continue）。'
   ].join('\n');
@@ -188,7 +205,7 @@ export function buildChildBrakeMessage({
   if (isMonitor) {
     actionLine = '当前已进入低配额保护区：仅保持只读观察与静默休眠，严禁发起新派工、修改代码或输出业务汇报/分支提交指令；若其余业务成员已收口请保持静默等待主会话结项。';
   } else if (kind === 'swarm_worker') {
-    actionLine = '请立即停止扩张新任务（禁止再调用 swarm add / invoke_subagent / run_workflow），将当前最小原子改动落盘并提交/暂存到各自工作分支，在公告板向 Coordinator/父级回报改动文件、验证结果与未完成阻塞点后立即结束本轮。';
+    actionLine = '请立即停止扩张新任务（禁止再调用 swarm add / invoke_subagent / run_workflow），将当前最小原子改动落盘（若处于 share/branch 独立工作区则提交/暂存到各自工作分支；若处于 inherit 共享工作区则仅落盘、严禁触碰 Git 暂存区或提交），在公告板向 Coordinator/父级回报改动文件、验证结果与未完成阻塞点后立即结束本轮。';
   } else if (isReadOnlyOrSandboxed) {
     actionLine = '请立即停止进一步检索或页面交互，直接将目前已获取的关键事实、文件路径或检查结果整理回报给父会话并立即结束本轮（不要尝试写入项目文件）。';
   } else {
@@ -210,12 +227,93 @@ function isStoredCycleStillActive(record, now) {
   return now - Number(record.ts || 0) <= 6 * 60 * 60 * 1000;
 }
 
+function isCycleWindowStillActive(windowResetMs, fallbackRecord, now) {
+  const reset = Number(windowResetMs || 0);
+  if (reset > 0) return now < reset;
+  return isStoredCycleStillActive(fallbackRecord, now);
+}
+
 /**
- * 检查当前会话是否已在未过期的同周期内触发过强收尾（避免 5h 与周限额先后触线重复注入）
+ * 统一判定已存储的强收尾 / 软冻结记录在当前时刻与实时配额采样下是否仍处于有效活跃期
+ * - 分别校验 5h 窗口与周限额各自的周期 resetTimeMs 与实时新鲜恢复态
+ * - 兼容磁盘遗留旧版未写 trigger* / *ResetTimeMs 的记录
  */
-export function hasActiveHardWindDown(conversationId, _quotaSnapshot, { dataDir, now = Date.now() } = {}) {
+function isWindDownRecordActive(
+  record,
+  quotaSnapshot,
+  { fiveHourThreshold = null, weeklyThreshold = null, defaultTrigger5h = false, now = Date.now() } = {}
+) {
+  if (!record) return false;
+  const by5h = Boolean(record.trigger5h);
+  const byWeekly = Boolean(record.triggerWeekly);
+  const effective5h = by5h || (defaultTrigger5h && !by5h && !byWeekly);
+  const effectiveWeekly = byWeekly;
+  const fiveHour = quotaSnapshot?.fiveHour;
+  const weekly = quotaSnapshot?.weekly;
+  const fiveHourHealthy = Boolean(
+    fiveHourThreshold !== null && fiveHour?.fresh && fiveHour.remainingPct > fiveHourThreshold
+  );
+  const weeklyHealthy = Boolean(
+    weeklyThreshold !== null && weekly?.fresh && weekly.remainingPct > weeklyThreshold
+  );
+  if (!effective5h && !effectiveWeekly) {
+    return isStoredCycleStillActive(record, now) && !(fiveHourHealthy && weeklyHealthy);
+  }
+  const active5h = effective5h &&
+    isCycleWindowStillActive(record.fiveHourResetTimeMs, record, now) &&
+    !fiveHourHealthy;
+  const activeWeekly = effectiveWeekly &&
+    isCycleWindowStillActive(record.weeklyResetTimeMs, record, now) &&
+    !weeklyHealthy;
+  return active5h || activeWeekly;
+}
+
+/**
+ * 检查当前会话是否已在未过期的同周期内触发过强收尾（避免 5h 窗口与周限额先后触线重复注入）
+ * - 若调用方传入阈值且实时新鲜采样显示原触发窗口已恢复健康，则不再阻断新一轮触线
+ */
+export function hasActiveHardWindDown(
+  conversationId,
+  quotaSnapshot,
+  { dataDir, now = Date.now(), qg = null, fiveHourThreshold = null, weeklyThreshold = null } = {}
+) {
   const record = getStateKey(`${conversationId}::windDownHard`, { dataDir, now });
-  return isStoredCycleStillActive(record, now);
+  const eff5h = fiveHourThreshold !== null
+    ? fiveHourThreshold
+    : (qg?.quota ? qg.quota.swarm5hHardWindDownPct : null);
+  const effWeekly = weeklyThreshold !== null
+    ? weeklyThreshold
+    : (qg?.quota ? qg.quota.weeklyWindDownPct : null);
+  return isWindDownRecordActive(record, quotaSnapshot, {
+    fiveHourThreshold: eff5h,
+    weeklyThreshold: effWeekly,
+    defaultTrigger5h: false,
+    now
+  });
+}
+
+/**
+ * 检查当前会话是否已在未过期的同周期内触发过软冻结（避免 5h 窗口与周限额先后触软冻结线重复注入）
+ * - 若调用方传入阈值且实时新鲜采样显示原触发窗口已恢复健康，则不再吞噬另一窗口的新软冻结提醒
+ */
+export function hasActiveSoftFreeze(
+  conversationId,
+  quotaSnapshot,
+  { dataDir, now = Date.now(), qg = null, fiveHourThreshold = null, weeklyThreshold = null } = {}
+) {
+  const record = getStateKey(`${conversationId}::windDownSoft`, { dataDir, now });
+  const eff5h = fiveHourThreshold !== null
+    ? fiveHourThreshold
+    : (qg?.quota ? qg.quota.swarm5hSoftFreezePct : null);
+  const effWeekly = weeklyThreshold !== null
+    ? weeklyThreshold
+    : (qg?.quota ? qg.quota.weeklySoftFreezePct : null);
+  return isWindDownRecordActive(record, quotaSnapshot, {
+    fiveHourThreshold: eff5h,
+    weeklyThreshold: effWeekly,
+    defaultTrigger5h: true,
+    now
+  });
 }
 
 /**
@@ -231,37 +329,40 @@ export function isConversationInWindDown(
   const fiveHour = quotaSnapshot?.fiveHour;
   const weekly = quotaSnapshot?.weekly;
 
-  // 1) 实时新鲜采样检查：Swarm Stop 门禁纳入 5% 软冻结线，避免与规则 5 禁新派工矛盾
+  // 1) 实时新鲜采样检查：Swarm Stop 门禁纳入 5h 与周限额软冻结线，避免与规则 5 禁新派工矛盾
   const fiveHourThreshold = includeSoftFreeze
     ? Math.max(qg.quota.swarm5hSoftFreezePct, qg.quota.swarm5hHardWindDownPct)
     : qg.quota.swarm5hHardWindDownPct;
-
-  const fiveHourHealthy = Boolean(fiveHour?.fresh && fiveHour.remainingPct > fiveHourThreshold);
-  const weeklyHealthy = Boolean(weekly?.fresh && weekly.remainingPct > qg.quota.weeklyWindDownPct);
+  const weeklyThreshold = includeSoftFreeze
+    ? Math.max(qg.quota.weeklySoftFreezePct, qg.quota.weeklyWindDownPct)
+    : qg.quota.weeklyWindDownPct;
 
   if (fiveHour?.fresh && fiveHour.remainingPct <= fiveHourThreshold) {
     return true;
   }
-  if (weekly?.fresh && weekly.remainingPct <= qg.quota.weeklyWindDownPct) {
+  if (weekly?.fresh && weekly.remainingPct <= weeklyThreshold) {
     return true;
   }
 
-  // 2) 检查本周期已记录的强收尾 / 软冻结标记（若实时新鲜采样已明确恢复，则不再延续旧标记）
+  // 2) 检查本周期已记录的强收尾 / 软冻结标记（复用统一窗口周期与实时恢复判定）
   const hardRecord = getStateKey(`${conversationId}::windDownHard`, { dataDir, now });
-  if (isStoredCycleStillActive(hardRecord, now)) {
-    const by5h = Boolean(hardRecord.trigger5h);
-    const byWeekly = Boolean(hardRecord.triggerWeekly);
-    const allFreshHealthy = (fiveHourHealthy && weeklyHealthy) ||
-      (by5h && !byWeekly && fiveHourHealthy) ||
-      (byWeekly && !by5h && weeklyHealthy);
-    if (!allFreshHealthy) {
-      return true;
-    }
+  if (isWindDownRecordActive(hardRecord, quotaSnapshot, {
+    fiveHourThreshold,
+    weeklyThreshold,
+    defaultTrigger5h: false,
+    now
+  })) {
+    return true;
   }
 
   if (includeSoftFreeze) {
     const softRecord = getStateKey(`${conversationId}::windDownSoft`, { dataDir, now });
-    if (isStoredCycleStillActive(softRecord, now) && !fiveHourHealthy) {
+    if (isWindDownRecordActive(softRecord, quotaSnapshot, {
+      fiveHourThreshold,
+      weeklyThreshold,
+      defaultTrigger5h: true,
+      now
+    })) {
       return true;
     }
   }

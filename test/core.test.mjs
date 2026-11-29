@@ -7,8 +7,10 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { spawn } from 'node:child_process';
 import {
+  classifyLightweightModel,
   composeModelId,
   estimateColdStartCostUsd,
+  estimateLightweightRouteSavedUsd,
   getModelPricing,
   isDifferentNormalizedModel,
   isSameNormalizedModel,
@@ -31,6 +33,13 @@ import {
   stopSidecarInstances
 } from '../src/core/sidecar-client.mjs';
 import { appendEvent, clearEvents, MAX_EVENTS, readEvents } from '../src/core/events.mjs';
+import {
+  getRoutingStatsPath,
+  readRoutingStats,
+  recordLightweightRoute,
+  resetRoutingStats,
+  sanitizeRoutingStats
+} from '../src/core/routing-stats.mjs';
 import { getStateKey, getStatePath, hasStateKey, markStateKey } from '../src/core/state.mjs';
 import {
   getConversationHierarchy,
@@ -86,6 +95,38 @@ test('models: 归一化、-tiered- 处理、3P 判定与思考强度校验', () 
   assert.equal(cost.uncachedUsd, 0.6);
   assert.equal(cost.cachedUsd, 0.03);
   assert.equal(cost.extraWasteUsd, 0.57);
+
+  // 轻量角色分流分类与相对 Neon 节省额估算
+  assert.equal(classifyLightweightModel('gemini-4-hydrogen-xhigh'), 'hydrogen');
+  assert.equal(classifyLightweightModel('Gemini 4 Hydrogen (Low)'), 'hydrogen');
+  assert.equal(classifyLightweightModel('gemini-3.8-flash-high'), 'flash');
+  assert.equal(classifyLightweightModel('flash'), 'flash');
+  assert.equal(classifyLightweightModel('flash_lite'), 'flash');
+  assert.equal(classifyLightweightModel('flash-lite'), 'flash');
+  assert.equal(classifyLightweightModel('gemini-4-neon-xhigh'), null);
+  assert.equal(classifyLightweightModel('claude-sonnet-5-5-high'), null);
+  assert.equal(classifyLightweightModel('pro'), null);
+  assert.equal(classifyLightweightModel('inherit'), null);
+  assert.equal(classifyLightweightModel('auto'), null);
+  assert.equal(classifyLightweightModel(''), null);
+
+  const savedHydrogen = estimateLightweightRouteSavedUsd('hydrogen', { source: 'swarm_add' });
+  const savedFlash = estimateLightweightRouteSavedUsd('flash', { source: 'swarm_add' });
+  const savedSubagent = estimateLightweightRouteSavedUsd('flash', { source: 'invoke_subagent' });
+  const savedMonitor = estimateLightweightRouteSavedUsd('hydrogen', { source: 'swarm_add', isMonitor: true });
+  const savedBatch3 = estimateLightweightRouteSavedUsd('hydrogen', { source: 'swarm_add', count: 3 });
+  assert.ok(savedHydrogen > 0 && savedFlash > savedHydrogen);
+  assert.ok(savedSubagent > 0 && savedMonitor > 0 && savedMonitor < savedHydrogen);
+  assert.equal(savedBatch3, Number((savedHydrogen * 3).toFixed(4)));
+  assert.equal(estimateLightweightRouteSavedUsd('neon'), 0);
+  assert.equal(estimateLightweightRouteSavedUsd('hydrogen', { count: 0 }), 0);
+  assert.equal(estimateLightweightRouteSavedUsd('hydrogen', { count: -2 }), 0);
+  assert.equal(estimateLightweightRouteSavedUsd('hydrogen', { count: NaN }), 0);
+  assert.equal(estimateLightweightRouteSavedUsd('hydrogen', { count: Infinity }), 0);
+  assert.equal(estimateLightweightRouteSavedUsd('hydrogen', { count: false }), 0);
+  assert.equal(estimateLightweightRouteSavedUsd('hydrogen', { count: null }), 0);
+  assert.equal(estimateLightweightRouteSavedUsd('hydrogen', { count: [3] }), 0);
+  assert.equal(estimateLightweightRouteSavedUsd('hydrogen', { count: Symbol('bad') }), 0);
 });
 
 test('settings: 深度合并、边界消毒、坏 JSON 回退与无 BOM 原子保存', () => {
@@ -149,6 +190,35 @@ test('settings: 深度合并、边界消毒、坏 JSON 回退与无 BOM 原子�
     assert.equal(emptyNumSanitized.modules.quotaGuard.quota.weeklyWindDownPct, 2);
     assert.equal(emptyNumSanitized.modules.quotaGuard.quota.freshnessMinutes, 10);
     assert.equal(emptyNumSanitized.modules.quotaGuard.cacheProtection.coldStartMinCtxTokens, 150000);
+
+    // 验证 weeklySoftFreezePct 默认值、1..30 整数消毒与旧版 maxReviewRounds 自动清洗
+    assert.equal(init.modules.quotaGuard.quota.weeklySoftFreezePct, 2);
+    assert.equal('maxReviewRounds' in init.modules.quotaGuard.swarmWorkflow, false);
+
+    const weeklyAndLegacy = sanitizeSettings({
+      modules: {
+        quotaGuard: {
+          quota: { weeklySoftFreezePct: 0 },
+          swarmWorkflow: { maxReviewRounds: 5, escalationRetryLimit: 3 }
+        }
+      }
+    });
+    assert.equal(weeklyAndLegacy.modules.quotaGuard.quota.weeklySoftFreezePct, 1);
+    assert.equal('maxReviewRounds' in weeklyAndLegacy.modules.quotaGuard.swarmWorkflow, false);
+    assert.equal(weeklyAndLegacy.modules.quotaGuard.swarmWorkflow.escalationRetryLimit, 3);
+
+    assert.equal(
+      sanitizeSettings({ modules: { quotaGuard: { quota: { weeklySoftFreezePct: 45 } } } }).modules.quotaGuard.quota.weeklySoftFreezePct,
+      30
+    );
+    assert.equal(
+      sanitizeSettings({ modules: { quotaGuard: { quota: { weeklySoftFreezePct: 4.6 } } } }).modules.quotaGuard.quota.weeklySoftFreezePct,
+      5
+    );
+    assert.equal(
+      sanitizeSettings({ modules: { quotaGuard: { quota: { weeklySoftFreezePct: '' } } } }).modules.quotaGuard.quota.weeklySoftFreezePct,
+      2
+    );
 
     // 坏 JSON Fail-Open 回退默认值
     writeFileSync(join(dir, 'settings.json'), '{not-valid-json', 'utf8');
@@ -434,6 +504,94 @@ test('并发持久化压测：6 路子进程并发写 events.jsonl 与同会话 
     assert.equal(events.length, 90, '6 路并发 90 条事件必须零丢失');
     const rec = getStateKey('same-conv::customSubagents', { dataDir: dir });
     assert.equal(rec?.types?.length, 50, '同会话并发登记自定义子代理应精确保留上限 50 条不丢写');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('routing-stats: 原子累计、坏 JSON Fail-Open、重置与 6 路并发零丢失', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-rstats-'));
+  try {
+    const empty = readRoutingStats({ dataDir: dir });
+    assert.equal(empty.lightweightRoutes, 0);
+    assert.equal(empty.estimatedSavedUsd, 0);
+
+    recordLightweightRoute({ family: 'hydrogen', tool: 'swarmAdd', count: 2, estimatedSavedUsd: 0.27, now: 1000 }, { dataDir: dir });
+    recordLightweightRoute({ family: 'flash', tool: 'invokeSubagent', count: 1, estimatedSavedUsd: 0.1105, now: 2000 }, { dataDir: dir });
+    // 非法家族、工具与非法 count（0 / 负数 / NaN / Infinity / boolean / null / 数组 / 对象 / Symbol）均严格拒绝且不抛错不污染计数
+    assert.equal(recordLightweightRoute({ family: 'neon', tool: 'swarmAdd', count: 1, estimatedSavedUsd: 1 }, { dataDir: dir }), null);
+    for (const badCount of [0, -3, NaN, Infinity, false, null, '', [3], { valueOf: () => 2 }, Symbol('bad')]) {
+      assert.equal(
+        recordLightweightRoute({ family: 'hydrogen', tool: 'swarmAdd', count: badCount, estimatedSavedUsd: 0.5 }, { dataDir: dir }),
+        null,
+        `非法 count (${String(badCount)}) 必须被安全拒绝`
+      );
+    }
+
+    const afterBasic = readRoutingStats({ dataDir: dir });
+    assert.equal(afterBasic.lightweightRoutes, 3);
+    assert.equal(afterBasic.byFamily.hydrogen, 2);
+    assert.equal(afterBasic.byFamily.flash, 1);
+    assert.equal(afterBasic.byTool.swarmAdd, 2);
+    assert.equal(afterBasic.byTool.invokeSubagent, 1);
+    assert.equal(afterBasic.estimatedSavedUsd, 0.3805);
+
+    // 消毒拒绝 boolean、单元素数组与非对象强转
+    const badSanitized = sanitizeRoutingStats({
+      lightweightRoutes: [5],
+      byFamily: { hydrogen: [2], flash: true },
+      byTool: [],
+      estimatedSavedUsd: [1.5],
+      updatedAt: true
+    });
+    assert.equal(badSanitized.lightweightRoutes, 0);
+    assert.equal(badSanitized.byFamily.hydrogen, 0);
+    assert.equal(badSanitized.byFamily.flash, 0);
+    assert.equal(badSanitized.byTool.swarmAdd, 0);
+    assert.equal(badSanitized.estimatedSavedUsd, 0);
+    assert.equal(badSanitized.updatedAt, 0);
+
+    // 无 BOM 验证
+    const rawBuf = readFileSync(getRoutingStatsPath(dir));
+    assert.notDeepEqual([...rawBuf.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
+
+    // 在非零状态下真实验证 resetRoutingStats 返回值与磁盘清零（防假阳性）
+    const resetRes = resetRoutingStats({ dataDir: dir });
+    assert.ok(resetRes !== null);
+    assert.equal(resetRes.lightweightRoutes, 0);
+    assert.equal(resetRes.estimatedSavedUsd, 0);
+    const parsedAfterReset = JSON.parse(readFileSync(getRoutingStatsPath(dir), 'utf8'));
+    assert.equal(parsedAfterReset.lightweightRoutes, 0);
+    assert.equal(readRoutingStats({ dataDir: dir }).lightweightRoutes, 0);
+
+    // 坏 JSON Fail-Open
+    writeFileSync(getRoutingStatsPath(dir), '{broken', 'utf8');
+    assert.equal(readRoutingStats({ dataDir: dir }).lightweightRoutes, 0);
+
+    // 6 路子进程并发写入压测（每路 10 次 = 60 次零丢计数）
+    const startAt = Date.now() + 200;
+    const workers = Array.from({ length: 6 }, (_, w) => new Promise((resolveDone, rejectDone) => {
+      const fam = w % 2 === 0 ? 'hydrogen' : 'flash';
+      const tool = w % 2 === 0 ? 'swarmAdd' : 'invokeSubagent';
+      const child = spawn(process.execPath, ['--input-type=module', '-e', `
+        import { recordLightweightRoute } from './src/core/routing-stats.mjs';
+        while (Date.now() < ${startAt}) {}
+        for (let i = 0; i < 10; i++) {
+          recordLightweightRoute({ family: ${JSON.stringify(fam)}, tool: ${JSON.stringify(tool)}, count: 1, estimatedSavedUsd: 0.1 }, { dataDir: ${JSON.stringify(dir)} });
+        }
+      `], { stdio: 'ignore' });
+      child.on('error', rejectDone);
+      child.on('close', (code) => (code === 0 ? resolveDone() : rejectDone(new Error(`worker exit ${code}`))));
+    }));
+    await Promise.all(workers);
+
+    const raced = readRoutingStats({ dataDir: dir });
+    assert.equal(raced.lightweightRoutes, 60);
+    assert.equal(raced.byFamily.hydrogen, 30);
+    assert.equal(raced.byFamily.flash, 30);
+    assert.equal(raced.byTool.swarmAdd, 30);
+    assert.equal(raced.byTool.invokeSubagent, 30);
+    assert.equal(raced.estimatedSavedUsd, 6);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

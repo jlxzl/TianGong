@@ -26,6 +26,7 @@ import {
   formatShortModelDisplay,
   getCustomSubagentTypes,
   hasActiveHardWindDown,
+  hasActiveSoftFreeze,
   hasEscapeHatch,
   shouldUseMultiAgentQuotaThresholds
 } from './helpers.mjs';
@@ -152,25 +153,41 @@ export function handlePreInvocation(payload, ctx) {
     const hitWeeklyHard = Boolean(hasFreshWeekly && quota.weekly.remainingPct <= qg.quota.weeklyWindDownPct);
 
     if (hit5hHard || hitWeeklyHard) {
-      const resetTimeMs = (hit5hHard ? quota.fiveHour.resetTimeMs : 0) ||
-        (hitWeeklyHard ? quota.weekly.resetTimeMs : 0) ||
-        'unknown';
+      const fiveHourResetTimeMs = hit5hHard ? Number(quota.fiveHour?.resetTimeMs || 0) : 0;
+      const weeklyResetTimeMs = hitWeeklyHard ? Number(quota.weekly?.resetTimeMs || 0) : 0;
+      const resetTimeMs = Math.max(fiveHourResetTimeMs, weeklyResetTimeMs) || 'unknown';
       const dedupeKey = `${conversationId}::${resetTimeMs}::hard`;
 
-      // 同时检查同周期内是否已由另一配额窗口（5h 或周限额）触发过强收尾，避免重复注入
+      // 同时检查同周期内是否已由另一配额窗口（5h 或周限额）触发过且尚未恢复的强收尾，避免重复注入
       if (
         !hasStateKey(dedupeKey, { dataDir, now }) &&
-        !hasActiveHardWindDown(conversationId, quota, { dataDir, now })
+        !hasActiveHardWindDown(conversationId, quota, {
+          dataDir,
+          now,
+          fiveHourThreshold: hard5hThreshold,
+          weeklyThreshold: qg.quota.weeklyWindDownPct
+        })
       ) {
         const reasons = [];
-        if (hit5hHard) reasons.push(`Gemini 5h 仅剩 ${quota.fiveHour.remainingPct}%（≤ ${hard5hThreshold}%）`);
-        if (hitWeeklyHard) reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（≤ ${qg.quota.weeklyWindDownPct}%）`);
+        if (hit5hHard) reasons.push(`Gemini 5h 窗口仅剩 ${quota.fiveHour.remainingPct}%（已触达强收尾线 ≤ ${hard5hThreshold}%）`);
+        if (hitWeeklyHard) reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（已触达强收尾线 ≤ ${qg.quota.weeklyWindDownPct}%）`);
 
-        markStateKey(dedupeKey, { mode: 'hard', isSwarm, isChild, resetTimeMs }, { dataDir, now });
+        markStateKey(dedupeKey, {
+          mode: 'hard',
+          isSwarm,
+          isChild,
+          trigger5h: hit5hHard,
+          triggerWeekly: hitWeeklyHard,
+          fiveHourResetTimeMs,
+          weeklyResetTimeMs,
+          resetTimeMs
+        }, { dataDir, now });
         markStateKey(`${conversationId}::windDownHard`, {
           mode: 'hard',
           trigger5h: hit5hHard,
           triggerWeekly: hitWeeklyHard,
+          fiveHourResetTimeMs,
+          weeklyResetTimeMs,
           resetTimeMs
         }, { dataDir, now });
 
@@ -212,19 +229,62 @@ export function handlePreInvocation(payload, ctx) {
       return {};
     }
 
-    const hitSoftFreeze = Boolean(
+    const hit5hSoft = Boolean(
       useMultiAgentThresholds &&
       hasFresh5h &&
       quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct
     );
-    if (hitSoftFreeze) {
-      const resetTimeMs = quota.fiveHour.resetTimeMs || 'unknown';
+    const hitWeeklySoft = Boolean(
+      useMultiAgentThresholds &&
+      hasFreshWeekly &&
+      quota.weekly.remainingPct <= qg.quota.weeklySoftFreezePct
+    );
+    if (hit5hSoft || hitWeeklySoft) {
+      const fiveHourResetTimeMs = hit5hSoft ? Number(quota.fiveHour?.resetTimeMs || 0) : 0;
+      const weeklyResetTimeMs = hitWeeklySoft ? Number(quota.weekly?.resetTimeMs || 0) : 0;
+      const resetTimeMs = Math.max(fiveHourResetTimeMs, weeklyResetTimeMs) || 'unknown';
       const dedupeKey = `${conversationId}::${resetTimeMs}::soft`;
 
-      if (!hasStateKey(dedupeKey, { dataDir, now })) {
-        markStateKey(dedupeKey, { mode: 'soft', isSwarm, isChild, resetTimeMs }, { dataDir, now });
-        markStateKey(`${conversationId}::windDownSoft`, { mode: 'soft', resetTimeMs }, { dataDir, now });
-        const reasons = [`Gemini 5h 仅剩 ${quota.fiveHour.remainingPct}%（≤ ${qg.quota.swarm5hSoftFreezePct}%）`];
+      if (
+        !hasStateKey(dedupeKey, { dataDir, now }) &&
+        !hasActiveSoftFreeze(conversationId, quota, {
+          dataDir,
+          now,
+          fiveHourThreshold: qg.quota.swarm5hSoftFreezePct,
+          weeklyThreshold: qg.quota.weeklySoftFreezePct
+        }) &&
+        !hasActiveHardWindDown(conversationId, quota, {
+          dataDir,
+          now,
+          fiveHourThreshold: hard5hThreshold,
+          weeklyThreshold: qg.quota.weeklyWindDownPct
+        })
+      ) {
+        markStateKey(dedupeKey, {
+          mode: 'soft',
+          isSwarm,
+          isChild,
+          trigger5h: hit5hSoft,
+          triggerWeekly: hitWeeklySoft,
+          fiveHourResetTimeMs,
+          weeklyResetTimeMs,
+          resetTimeMs
+        }, { dataDir, now });
+        markStateKey(`${conversationId}::windDownSoft`, {
+          mode: 'soft',
+          trigger5h: hit5hSoft,
+          triggerWeekly: hitWeeklySoft,
+          fiveHourResetTimeMs,
+          weeklyResetTimeMs,
+          resetTimeMs
+        }, { dataDir, now });
+        const reasons = [];
+        if (hit5hSoft) {
+          reasons.push(`Gemini 5h 窗口仅剩 ${quota.fiveHour.remainingPct}%（已触达多代理只收不发软冻结线 ≤ ${qg.quota.swarm5hSoftFreezePct}%）`);
+        }
+        if (hitWeeklySoft) {
+          reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（已触达多代理只收不发软冻结线 ≤ ${qg.quota.weeklySoftFreezePct}%）`);
+        }
         const text = isChild
           ? buildChildBrakeMessage({
               kind: hierarchy.self.kind,
@@ -233,11 +293,7 @@ export function handlePreInvocation(payload, ctx) {
               reasons,
               isSoftFreeze: true
             })
-          : buildSwarmSoftFreezeMessage(
-              quota.fiveHour.remainingPct,
-              qg.quota.swarm5hSoftFreezePct,
-              { hasActiveSubagents }
-            );
+          : buildSwarmSoftFreezeMessage({ reasons, hasActiveSubagents });
         appendEvent({
           ts: now,
           event: 'PreInvocation',
@@ -249,7 +305,7 @@ export function handlePreInvocation(payload, ctx) {
                 ? 'monitor 预警静默'
                 : (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 预警刹车' : '子代理预警刹车'))
             : (isSwarm ? 'Swarm 只收不发' : '多子代理只收不发'),
-          reason: reasons[0]
+          reason: reasons.join('，')
         }, { dataDir });
 
         return {

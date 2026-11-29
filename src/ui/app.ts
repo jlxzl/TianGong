@@ -65,6 +65,21 @@ interface EventRecord {
   estimatedSavedUsd: number;
 }
 
+interface RoutingStats {
+  version: number;
+  lightweightRoutes: number;
+  byFamily: {
+    hydrogen: number;
+    flash: number;
+  };
+  byTool: {
+    swarmAdd: number;
+    invokeSubagent: number;
+  };
+  estimatedSavedUsd: number;
+  updatedAt: number;
+}
+
 interface ServerRuntimeState {
   instanceKey: string;
   workspaceRoot: string;
@@ -222,6 +237,15 @@ let currentCatalog: {
   ]
 };
 let currentEvents: EventRecord[] = [];
+let currentRoutingStats: RoutingStats = {
+  version: 1,
+  lightweightRoutes: 0,
+  byFamily: { hydrogen: 0, flash: 0 },
+  byTool: { swarmAdd: 0, invokeSubagent: 0 },
+  estimatedSavedUsd: 0,
+  updatedAt: 0
+};
+let eventsRefreshSeq = 0;
 let currentUpdateState: any = null;
 let currentRepositoryUrl = 'https://github.com/jlxzl/TianGong';
 let isUpdatingNow = false;
@@ -317,8 +341,18 @@ function renderQuota(quota: QuotaSnapshot | null) {
   };
 
   const q = currentSettings?.modules?.quotaGuard?.quota;
-  addBucketChip('5h 窗口', quota.fiveHour, q?.swarm5hSoftFreezePct ?? 5, q?.singleSession5hWindDownPct ?? 3);
-  addBucketChip('周限额', quota.weekly, (q?.weeklyWindDownPct ?? 2) * 2, q?.weeklyWindDownPct ?? 2);
+  addBucketChip(
+    '5h 窗口',
+    quota.fiveHour,
+    Math.max(q?.swarm5hSoftFreezePct ?? 5, q?.singleSession5hWindDownPct ?? 3),
+    q?.singleSession5hWindDownPct ?? 3
+  );
+  addBucketChip(
+    '周限额',
+    quota.weekly,
+    Math.max(q?.weeklySoftFreezePct ?? 2, q?.weeklyWindDownPct ?? 2),
+    q?.weeklyWindDownPct ?? 2
+  );
 }
 
 function populateEffortOptions(effortSelect: HTMLSelectElement, baseId: string, selectedEffort: string) {
@@ -426,6 +460,7 @@ function renderSettings(settings: any) {
     ($('single-5h-pct') as HTMLInputElement).value = String(qg.quota.singleSession5hWindDownPct);
     ($('swarm-5h-soft-pct') as HTMLInputElement).value = String(qg.quota.swarm5hSoftFreezePct);
     ($('swarm-5h-hard-pct') as HTMLInputElement).value = String(qg.quota.swarm5hHardWindDownPct);
+    ($('weekly-soft-pct') as HTMLInputElement).value = String(qg.quota.weeklySoftFreezePct ?? 2);
     ($('weekly-pct') as HTMLInputElement).value = String(qg.quota.weeklyWindDownPct);
     ($('freshness-min') as HTMLInputElement).value = String(qg.quota.freshnessMinutes);
 
@@ -456,7 +491,6 @@ function renderSettings(settings: any) {
 
     ($('auto-review-loop') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.autoReviewLoopEnabled);
     ($('stop-gate') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.stopGateRequireReview);
-    ($('max-review-rounds') as HTMLInputElement).value = String(qg.swarmWorkflow.maxReviewRounds);
     ($('escalation-limit') as HTMLInputElement).value = String(qg.swarmWorkflow.escalationRetryLimit);
 
     const au = settings.autoUpdate || {};
@@ -546,12 +580,12 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
       ['single-5h-pct', qg.quota.singleSession5hWindDownPct],
       ['swarm-5h-soft-pct', qg.quota.swarm5hSoftFreezePct],
       ['swarm-5h-hard-pct', qg.quota.swarm5hHardWindDownPct],
+      ['weekly-soft-pct', qg.quota.weeklySoftFreezePct ?? 2],
       ['weekly-pct', qg.quota.weeklyWindDownPct],
       ['freshness-min', qg.quota.freshnessMinutes],
       ['cold-ctx-k', Math.round(qg.cacheProtection.coldStartMinCtxTokens / 1000)],
       ['cold-idle-min', qg.cacheProtection.coldStartIdleMinutes],
       ['large-ctx-k', Math.round(qg.cacheProtection.largeCtxSwitchThresholdTokens / 1000)],
-      ['max-review-rounds', qg.swarmWorkflow.maxReviewRounds],
       ['escalation-limit', qg.swarmWorkflow.escalationRetryLimit]
     );
   }
@@ -606,6 +640,7 @@ function collectPatchFromForm() {
           singleSession5hWindDownPct: num('single-5h-pct', curQg?.quota?.singleSession5hWindDownPct ?? 3),
           swarm5hSoftFreezePct: num('swarm-5h-soft-pct', curQg?.quota?.swarm5hSoftFreezePct ?? 5),
           swarm5hHardWindDownPct: num('swarm-5h-hard-pct', curQg?.quota?.swarm5hHardWindDownPct ?? 3),
+          weeklySoftFreezePct: num('weekly-soft-pct', curQg?.quota?.weeklySoftFreezePct ?? 2),
           weeklyWindDownPct: num('weekly-pct', curQg?.quota?.weeklyWindDownPct ?? 2),
           freshnessMinutes: num('freshness-min', curQg?.quota?.freshnessMinutes ?? 10)
         },
@@ -633,7 +668,6 @@ function collectPatchFromForm() {
         swarmWorkflow: {
           autoReviewLoopEnabled: checked('auto-review-loop'),
           stopGateRequireReview: checked('stop-gate'),
-          maxReviewRounds: num('max-review-rounds', curQg?.swarmWorkflow?.maxReviewRounds ?? 3),
           escalationRetryLimit: num('escalation-limit', curQg?.swarmWorkflow?.escalationRetryLimit ?? 2)
         }
       },
@@ -711,7 +745,58 @@ function formatTime(ts: number): string {
   return `${mm}-${dd} ${hh}:${mi}:${ss}`;
 }
 
+function renderEventStats() {
+  const routes = Number(currentRoutingStats?.lightweightRoutes) || 0;
+  const hydrogenCount = Number(currentRoutingStats?.byFamily?.hydrogen) || 0;
+  const flashCount = Number(currentRoutingStats?.byFamily?.flash) || 0;
+  const routeSavedUsd = Number(currentRoutingStats?.estimatedSavedUsd) || 0;
+
+  let blockedCount = 0;
+  let overwriteCount = 0;
+  let noticeCount = 0;
+  let guardSavedUsd = 0;
+  for (const item of currentEvents) {
+    if (item.action === 'deny' || item.action === 'terminate' || item.action === 'force_ask') {
+      blockedCount += 1;
+    } else if (item.action === 'overwrite') {
+      overwriteCount += 1;
+    } else if (item.action === 'inject' || item.action === 'continue') {
+      noticeCount += 1;
+    }
+    guardSavedUsd += Number(item.estimatedSavedUsd) || 0;
+  }
+
+  const totalSavedUsd = routeSavedUsd + guardSavedUsd;
+  $('stat-lightweight-count').textContent = `${routes} 次`;
+  $('stat-lightweight-breakdown').textContent = `Hydrogen ${hydrogenCount} / Flash ${flashCount}`;
+  $('stat-blocked-count').textContent = `${blockedCount} 次`;
+  $('stat-blocked-breakdown').textContent = `改写 ${overwriteCount} / 提醒 ${noticeCount}`;
+  $('stat-total-saved').textContent = `$${totalSavedUsd.toFixed(2)}`;
+  $('stat-saved-breakdown').textContent = `轻量分流 $${routeSavedUsd.toFixed(2)} + 缓存防护 $${guardSavedUsd.toFixed(2)}`;
+}
+
+async function refreshEventsQuietly() {
+  if (!isAppConnected) return;
+  const reqSeq = ++eventsRefreshSeq;
+  try {
+    const res = await callAppTool('tg_get_events', { limit: 200 });
+    if (reqSeq !== eventsRefreshSeq) return;
+    const sc = res?.structuredContent as any;
+    if (Array.isArray(sc?.events)) {
+      currentEvents = sc.events;
+    }
+    if (sc?.routingStats && typeof sc.routingStats === 'object') {
+      currentRoutingStats = sc.routingStats;
+    }
+    renderEvents();
+  } catch {
+    // 切换页签静默刷新失败不打断用户浏览
+  }
+}
+
 function renderEvents() {
+  renderEventStats();
+
   const eventFilter = ($('filter-event') as HTMLSelectElement).value;
   const actionFilter = ($('filter-action') as HTMLSelectElement).value;
 
@@ -723,7 +808,7 @@ function renderEvents() {
 
   $('events-count-badge').textContent = String(currentEvents.length);
   const savedSum = filtered.reduce((acc, item) => acc + (Number(item.estimatedSavedUsd) || 0), 0);
-  $('events-summary').textContent = `共 ${filtered.length} 条 · 估算节省 $${savedSum.toFixed(2)}`;
+  $('events-summary').textContent = `当前筛选 ${filtered.length} 条 | 缓存防护节省 $${savedSum.toFixed(2)}`;
 
   const tbody = $('events-tbody');
   tbody.textContent = '';
@@ -773,7 +858,7 @@ function renderEvents() {
   }
 }
 
-function hydrateState(sc: any) {
+function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
   if (!sc) return;
   if (typeof sc.repositoryUrl === 'string' && sc.repositoryUrl) {
     currentRepositoryUrl = sc.repositoryUrl;
@@ -784,12 +869,26 @@ function hydrateState(sc: any) {
   if (sc.updateState || sc.version) {
     renderUpdateState(sc.updateState, sc.version);
   }
-  if (Array.isArray(sc.events)) {
-    currentEvents = sc.events;
-    renderEvents();
+  const hasEventsPayload = Array.isArray(sc.events) || Boolean(sc.routingStats && typeof sc.routingStats === 'object');
+  if (hasEventsPayload) {
+    const canApplyEvents = opts.expectedEventsSeq !== undefined
+      ? opts.expectedEventsSeq === eventsRefreshSeq
+      : true;
+    if (canApplyEvents) {
+      if (opts.expectedEventsSeq === undefined) {
+        eventsRefreshSeq += 1;
+      }
+      if (sc.routingStats && typeof sc.routingStats === 'object') {
+        currentRoutingStats = sc.routingStats;
+      }
+      if (Array.isArray(sc.events)) {
+        currentEvents = sc.events;
+      }
+      renderEvents();
+    }
   }
   if (typeof sc.initialTab === 'string' && VALID_TABS.has(sc.initialTab)) {
-    selectTab(sc.initialTab);
+    selectTab(sc.initialTab, { skipEventsRefresh: hasEventsPayload });
   }
   if (!PERF_DIAG.tFirstHydrated && sc.settings) {
     PERF_DIAG.tFirstHydrated = Date.now();
@@ -800,9 +899,10 @@ async function refreshAll() {
   cancelPendingSaveTimer();
   setStatus('正在刷新…');
   const next = pendingSaveChain.then(async () => {
+    const capturedEventsSeq = ++eventsRefreshSeq;
     try {
       const res = await callAppTool('tg_get_state', {});
-      hydrateState(res?.structuredContent);
+      hydrateState(res?.structuredContent, { expectedEventsSeq: capturedEventsSeq });
       if (currentActiveTab === 'dev-servers' && isAppConnected) {
         await refreshDevServersStatus({ silent: true });
       }
@@ -854,7 +954,7 @@ function syncModuleNavState(targetId: string) {
   else navServers.removeAttribute('aria-current');
 }
 
-function selectTab(targetId: string) {
+function selectTab(targetId: string, options: { skipEventsRefresh?: boolean } = {}) {
   if (!VALID_TABS.has(targetId)) return;
   const wasDevServers = currentActiveTab === 'dev-servers';
   currentActiveTab = targetId;
@@ -881,6 +981,9 @@ function selectTab(targetId: string) {
     }
   } else {
     stopDevServersPolling();
+    if (targetId === 'events' && isAppConnected && !options.skipEventsRefresh) {
+      void refreshEventsQuietly();
+    }
   }
 }
 
@@ -1656,19 +1759,26 @@ $('btn-reset-defaults').addEventListener('click', async () => {
 });
 
 $('btn-clear-events').addEventListener('click', async () => {
-  const ok = await confirmAction('清空拦截日志', '确定清空全部历史拦截与守护记录吗？此操作不可撤销。');
+  const ok = await confirmAction('清空拦截日志', '确定清空全部历史拦截与守护记录吗？此操作仅清除拦截明细，保留轻量角色分流累计统计，且不可撤销。');
   if (!ok) return;
+  const clearSeq = ++eventsRefreshSeq;
   try {
     const res = await callAppTool('tg_clear_events', {});
+    if (clearSeq !== eventsRefreshSeq) return;
     const sc = res?.structuredContent as any;
     if (sc?.cleared !== true) {
       throw new Error('日志清空未成功');
     }
     currentEvents = Array.isArray(sc.events) ? sc.events : [];
+    if (sc?.routingStats && typeof sc.routingStats === 'object') {
+      currentRoutingStats = sc.routingStats;
+    }
     renderEvents();
     setStatus('已清空拦截日志');
   } catch (err: any) {
-    setStatus(`清空失败：${err?.message || '请重试'}`, true);
+    if (clearSeq === eventsRefreshSeq) {
+      setStatus(`清空失败：${err?.message || '请重试'}`, true);
+    }
   }
 });
 

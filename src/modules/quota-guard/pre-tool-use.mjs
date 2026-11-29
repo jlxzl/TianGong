@@ -6,7 +6,9 @@
  */
 
 import {
+  classifyLightweightModel,
   estimateColdStartCostUsd,
+  estimateLightweightRouteSavedUsd,
   isSameNormalizedModel,
   isThirdPartyModel,
   normalizeModelId
@@ -19,16 +21,48 @@ import {
   resolveSwarmTargetMember
 } from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
+import { recordLightweightRoute } from '../../core/routing-stats.mjs';
 import {
   buildThirdPartyWindDownReason,
   formatRoleTableText,
   formatShortModelDisplay,
   getCustomSubagentTypes,
   hasEscapeHatch,
-  inferRoleModelByName,
+  inferRoleMatchByName,
   recordCustomSubagentType,
   shouldUseMultiAgentQuotaThresholds
 } from './helpers.mjs';
+
+function resolveSwarmAddCount(args) {
+  if (Array.isArray(args?.tasks) && args.tasks.length > 0) {
+    return Math.min(50, args.tasks.length);
+  }
+  const n = Number(args?.n);
+  if (Number.isFinite(n) && n >= 1) {
+    return Math.min(50, Math.floor(n));
+  }
+  return 1;
+}
+
+/**
+ * 放行轻量模型（Hydrogen / Flash）时独立累计正反馈分流统计（绝不写入 events.jsonl 污染拦截明细）
+ */
+function trackLightweightPass(effectiveModel, { tool, count = 1, isMonitor = false }, { dataDir, now }) {
+  const family = classifyLightweightModel(effectiveModel);
+  if (!family) return;
+  const estimatedSavedUsd = estimateLightweightRouteSavedUsd(family, {
+    source: tool === 'swarmAdd' ? 'swarm_add' : 'invoke_subagent',
+    count,
+    isMonitor
+  });
+  recordLightweightRoute({
+    family,
+    tool,
+    count,
+    estimatedSavedUsd,
+    now
+  }, { dataDir });
+}
 
 function handleSwarmModelSwitch(payload, args, ctx) {
   const { settings, dataDir, appDataDir, now } = ctx;
@@ -192,38 +226,56 @@ function checkLowQuotaSpawnBlock(
   });
   const useMultiAgentThresholds = forceMultiAgentThreshold || shouldUseMultiAgentQuotaThresholds(hierarchy);
 
-  const hit5hSoft = Boolean(
-    useMultiAgentThresholds &&
+  const hard5hThreshold = useMultiAgentThresholds
+    ? qg.quota.swarm5hHardWindDownPct
+    : qg.quota.singleSession5hWindDownPct;
+
+  const hit5hHard = Boolean(
     quota.fiveHour?.fresh &&
-    quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct
+    quota.fiveHour.remainingPct <= hard5hThreshold
   );
   const hitWeeklyHard = Boolean(
     quota.weekly?.fresh &&
     quota.weekly.remainingPct <= qg.quota.weeklyWindDownPct
   );
-  const hit5hHard = Boolean(
+  const hit5hSoft = Boolean(
+    useMultiAgentThresholds &&
+    !hit5hHard &&
     quota.fiveHour?.fresh &&
-    quota.fiveHour.remainingPct <= (useMultiAgentThresholds ? qg.quota.swarm5hHardWindDownPct : qg.quota.singleSession5hWindDownPct)
+    quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct
+  );
+  const hitWeeklySoft = Boolean(
+    useMultiAgentThresholds &&
+    !hitWeeklyHard &&
+    quota.weekly?.fresh &&
+    quota.weekly.remainingPct <= qg.quota.weeklySoftFreezePct
   );
 
-  if (!hit5hSoft && !hit5hHard && !hitWeeklyHard) return null;
+  if (!hit5hHard && !hitWeeklyHard && !hit5hSoft && !hitWeeklySoft) return null;
 
   const reasons = [];
-  if (quota.fiveHour?.fresh && (hit5hSoft || hit5hHard)) {
-    reasons.push(`Gemini 5h 仅剩 ${quota.fiveHour.remainingPct}%`);
+  if (hit5hHard) {
+    reasons.push(`Gemini 5h 窗口仅剩 ${quota.fiveHour.remainingPct}%（强收尾线 ≤ ${hard5hThreshold}%）`);
+  } else if (hit5hSoft) {
+    reasons.push(`Gemini 5h 窗口仅剩 ${quota.fiveHour.remainingPct}%（只收不发软冻结线 ≤ ${qg.quota.swarm5hSoftFreezePct}%）`);
   }
-  if (quota.weekly?.fresh && hitWeeklyHard) {
-    reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%`);
+  if (hitWeeklyHard) {
+    reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（强收尾线 ≤ ${qg.quota.weeklyWindDownPct}%）`);
+  } else if (hitWeeklySoft) {
+    reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（只收不发软冻结线 ≤ ${qg.quota.weeklySoftFreezePct}%）`);
   }
+
+  const isHard = hit5hHard || hitWeeklyHard;
+  const stageTag = isHard ? '强收尾' : '只收不发';
+  const headline = isHard
+    ? `【天工低配额强收尾·禁新派】当前已触达低配额强收尾线（${reasons.join('，')}），禁止调用 ${actionDesc}。`
+    : `【天工低配额只收不发】当前已进入低配额软冻结保护区（${reasons.join('，')}），禁止调用 ${actionDesc}。`;
 
   const nextStep = hierarchy.self.isChild
     ? '当前为子会话：请立即停止派生下级，收口当前最小原子成果并回报顶层主会话，由主会话统一汇总交接（如用户明确要求继续，请在消息中加入 #continue）。'
     : '请由主会话统一通知在途 worker/子代理完成当前最小原子步骤并回报，核对各工作区 git status 后安全收尾并生成新会话提示词（如用户明确要求继续，请在消息中加入 #continue）。';
 
-  const reason = [
-    `【天工低配额只收不发】当前已进入低配额保护区（${reasons.join('，')}），禁止调用 ${actionDesc}。`,
-    nextStep
-  ].join('\n');
+  const reason = [headline, nextStep].join('\n');
 
   appendEvent({
     ts: now,
@@ -232,7 +284,7 @@ function checkLowQuotaSpawnBlock(
     action: 'deny',
     conversationId: payload.conversationId,
     target: targetLabel,
-    reason: `低配额禁新派：${reasons.join('，')}`
+    reason: `低配额禁新派（${stageTag}）：${reasons.join('，')}`
   }, { dataDir });
 
   return { decision: 'deny', reason };
@@ -268,8 +320,9 @@ function handleSwarmAdd(payload, args, ctx) {
     return { decision: 'deny', reason };
   }
 
-  // 规则 5：低配额只收不发（禁止新增 worker；单次批量拉起多个 worker 时直接适用多代理 5% 线）
-  const isBatchAdd = Number(args.n || 1) > 1 || (Array.isArray(args.tasks) && args.tasks.length > 1);
+  // 规则 5：低配额只收不发（禁止新增 worker；单次批量拉起多个 worker 时直接适用多代理软冻结线）
+  const workerCount = resolveSwarmAddCount(args);
+  const isBatchAdd = workerCount > 1;
   const lowQuotaDeny = checkLowQuotaSpawnBlock(payload, ctx, {
     ruleName: 'quota_swarm_block_add',
     actionDesc: `swarm(action="add") 新增 worker "${workerName || 'unnamed'}"`,
@@ -278,44 +331,54 @@ function handleSwarmAdd(payload, args, ctx) {
   });
   if (lowQuotaDeny) return lowQuotaDeny;
 
-  // 规则 6：monitor 看门狗强制锁定轻量模型
-  if (qg.modelRouting.enforceMonitorModel && MONITOR_NAME_REGEX.test(workerName)) {
+  // 规则 6：monitor 看门狗强制锁定轻量模型（严格匹配 MONITOR_NAME_REGEX）
+  const isMonitorWorker = MONITOR_NAME_REGEX.test(workerName);
+  if (qg.modelRouting.enforceMonitorModel && isMonitorWorker) {
     const targetMonitorModel = qg.modelRouting.roles.monitor;
     if (targetMonitorModel && !isSameNormalizedModel(requestedModel, targetMonitorModel)) {
+      const origLabel = requestedModel || '未指定';
+      const overwriteReason = `【天工模型改写·规则 6】看门狗 "${workerName}" 命中 monitor 命名锁定，已将 model 从 ${origLabel} 改写为 ${targetMonitorModel}（可在天工设置面板调整）。`;
       appendEvent({
         ts: now,
         event: 'PreToolUse',
         rule: 'enforce_monitor_model',
         action: 'overwrite',
         conversationId: payload.conversationId,
-        target: `${workerName} (${requestedModel || '未指定'} -> ${targetMonitorModel})`,
-        reason: `已将 monitor 模型自动锁定为 ${targetMonitorModel}`
+        target: `swarm.add(${workerName}: ${origLabel} -> ${targetMonitorModel})`,
+        reason: `规则 6 命中看门狗 "${workerName}"：model 由 ${origLabel} 改写为 ${targetMonitorModel}`
       }, { dataDir });
+      trackLightweightPass(targetMonitorModel, { tool: 'swarmAdd', count: workerCount, isMonitor: true }, { dataDir, now });
       return {
         decision: 'allow',
-        overwrite: { model: targetMonitorModel }
+        overwrite: { model: targetMonitorModel },
+        reason: overwriteReason
       };
     }
+    trackLightweightPass(requestedModel || targetMonitorModel, { tool: 'swarmAdd', count: workerCount, isMonitor: true }, { dataDir, now });
     return {};
   }
 
   // 规则 7：显式声明模型（空值以及 auto/inherit/default 均视作未显式指定具体模型）
   if (qg.modelRouting.requireExplicitSwarmModel && !normalizeModelId(requestedModel)) {
     if (qg.modelRouting.autoFillModelByRoleName) {
-      const inferred = inferRoleModelByName(workerName, qg.modelRouting.roles);
-      if (inferred) {
+      const match = inferRoleMatchByName(workerName, qg.modelRouting.roles);
+      if (match?.model) {
+        const origLabel = requestedModel || '未指定';
+        const overwriteReason = `【天工模型改写·规则 7】worker "${workerName}" 未显式指定具体模型（原值：${origLabel}），命中角色「${match.roleLabel}」自动补填为 ${match.model}。`;
         appendEvent({
           ts: now,
           event: 'PreToolUse',
           rule: 'autofill_swarm_model',
           action: 'overwrite',
           conversationId: payload.conversationId,
-          target: `${workerName} (空 -> ${inferred})`,
-          reason: `按角色命名规范自动补填模型 ${inferred}`
+          target: `swarm.add(${workerName}: ${origLabel} -> ${match.model})`,
+          reason: `规则 7 命中「${match.roleLabel}」命名：model 由 ${origLabel} 自动补填为 ${match.model}`
         }, { dataDir });
+        trackLightweightPass(match.model, { tool: 'swarmAdd', count: workerCount, isMonitor: false }, { dataDir, now });
         return {
           decision: 'allow',
-          overwrite: { model: inferred }
+          overwrite: { model: match.model },
+          reason: overwriteReason
         };
       }
     }
@@ -336,6 +399,8 @@ function handleSwarmAdd(payload, args, ctx) {
     return { decision: 'deny', reason };
   }
 
+  // 合规放行轻量模型（Hydrogen / Flash）时累计独立正反馈分流统计（不污染拦截日志明细表）
+  trackLightweightPass(requestedModel, { tool: 'swarmAdd', count: workerCount, isMonitor: isMonitorWorker }, { dataDir, now });
   return {};
 }
 
@@ -357,35 +422,48 @@ function handleInvokeSubagent(payload, args, ctx) {
     recordCustomSubagentType(payload.conversationId, typeName, { dataDir, now });
   }
 
-  if (!qg.modelRouting.enforceResearchSubagentFlash) return {};
-
+  const currentModel = String(args.Model ?? args.model ?? '').trim().toLowerCase();
   const targetModel = qg.modelRouting.researchSubagentModel;
-  if (!targetModel || targetModel === 'inherit') return {};
-
   const allowedTypes = new Set(
     (qg.modelRouting.readOnlySubagentTypes || ['research']).map((t) => String(t).trim().toLowerCase())
   );
-  if (!typeName || !allowedTypes.has(typeName)) return {};
 
-  const currentModel = String(args.Model ?? args.model ?? '').trim().toLowerCase();
-  if (currentModel && currentModel !== 'inherit') return {};
+  // 严格精确白名单匹配 + 仅在未显式指定具体模型（空值或 inherit）时降档，绝不隐蔽覆盖显式指定的 pro/flash 等模型
+  const shouldDowngrade = Boolean(
+    qg.modelRouting.enforceResearchSubagentFlash &&
+    targetModel &&
+    targetModel !== 'inherit' &&
+    typeName &&
+    allowedTypes.has(typeName) &&
+    (!currentModel || currentModel === 'inherit')
+  );
 
-  // Phase 0 实测确认：invoke_subagent 原生参数为大驼峰 Model
-  const modelKey = 'Model' in args ? 'Model' : ('model' in args ? 'model' : 'Model');
-  appendEvent({
-    ts: now,
-    event: 'PreToolUse',
-    rule: 'enforce_research_subagent_model',
-    action: 'overwrite',
-    conversationId: payload.conversationId,
-    target: `subagent(${typeName}: ${currentModel || '未指定'} -> ${targetModel})`,
-    reason: `只读子代理 ${typeName} 自动降档为 ${targetModel}`
-  }, { dataDir });
+  if (shouldDowngrade) {
+    // Phase 0 实测确认：invoke_subagent 原生参数为大驼峰 Model
+    const modelKey = 'Model' in args ? 'Model' : ('model' in args ? 'model' : 'Model');
+    const origLabel = currentModel || '未指定(默认 inherit)';
+    const overwriteReason = `【天工模型改写·只读子代理降档】只读子代理 "${typeName}" 命中白名单且未指定具体模型（原值：${origLabel}），已自动降档为 ${targetModel}（显式指定 pro/flash 等具体模型时不会被覆盖）。`;
+    appendEvent({
+      ts: now,
+      event: 'PreToolUse',
+      rule: 'enforce_research_subagent_model',
+      action: 'overwrite',
+      conversationId: payload.conversationId,
+      target: `invoke_subagent(${typeName}: ${currentModel || '未指定'} -> ${targetModel})`,
+      reason: `命中只读子代理白名单 "${typeName}"：Model 由 ${origLabel} 自动降档为 ${targetModel}`
+    }, { dataDir });
 
-  return {
-    decision: 'allow',
-    overwrite: { [modelKey]: targetModel }
-  };
+    trackLightweightPass(targetModel, { tool: 'invokeSubagent', count: 1 }, { dataDir, now });
+    return {
+      decision: 'allow',
+      overwrite: { [modelKey]: targetModel },
+      reason: overwriteReason
+    };
+  }
+
+  // 合规显式传入轻量档位（flash / flash_lite）放行时累计独立正反馈分流统计（不污染拦截日志明细表）
+  trackLightweightPass(currentModel, { tool: 'invokeSubagent', count: 1 }, { dataDir, now });
+  return {};
 }
 
 function handleRunWorkflow(payload, args, ctx) {

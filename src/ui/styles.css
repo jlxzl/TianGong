@@ -838,6 +838,52 @@ input[type="checkbox"][switch] {
 }
 
 /* 拦截日志页签 */
+.events-stats-bar {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 0.65rem;
+}
+
+.stat-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: 10px;
+  padding: 0.65rem 0.85rem;
+  min-inline-size: 0;
+}
+
+.stat-tile-accent {
+  border-color: color-mix(in srgb, var(--success) 45%, var(--border-primary));
+}
+
+.stat-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.stat-value {
+  font-size: 1.15rem;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-tile-accent .stat-value {
+  color: var(--success);
+}
+
+.stat-meta {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
 .events-toolbar {
   display: flex;
   flex-wrap: wrap;

@@ -32,6 +32,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
         singleSession5hWindDownPct: 3,
         swarm5hSoftFreezePct: 5,
         swarm5hHardWindDownPct: 3,
+        weeklySoftFreezePct: 2,
         weeklyWindDownPct: 2,
         blockThirdPartyPool: true
       },
@@ -63,7 +64,6 @@ export const DEFAULT_SETTINGS = Object.freeze({
       swarmWorkflow: {
         autoReviewLoopEnabled: true,
         stopGateRequireReview: true,
-        maxReviewRounds: 3,
         escalationRetryLimit: 2
       }
     },
@@ -186,6 +186,7 @@ export function sanitizeSettings(raw) {
           singleSession5hWindDownPct: clampNumber(q.singleSession5hWindDownPct, dqg.quota.singleSession5hWindDownPct, 0, 100),
           swarm5hSoftFreezePct: swarm5hSoft,
           swarm5hHardWindDownPct: swarm5hHard,
+          weeklySoftFreezePct: clampNumber(q.weeklySoftFreezePct, dqg.quota.weeklySoftFreezePct, 1, 30, true),
           weeklyWindDownPct: clampNumber(q.weeklyWindDownPct, dqg.quota.weeklyWindDownPct, 0, 100),
           blockThirdPartyPool: toBool(q.blockThirdPartyPool, dqg.quota.blockThirdPartyPool)
         },
@@ -221,7 +222,6 @@ export function sanitizeSettings(raw) {
         swarmWorkflow: {
           autoReviewLoopEnabled: toBool(sw.autoReviewLoopEnabled, dqg.swarmWorkflow.autoReviewLoopEnabled),
           stopGateRequireReview: toBool(sw.stopGateRequireReview, dqg.swarmWorkflow.stopGateRequireReview),
-          maxReviewRounds: clampNumber(sw.maxReviewRounds, dqg.swarmWorkflow.maxReviewRounds, 1, 10, true),
           escalationRetryLimit: clampNumber(sw.escalationRetryLimit, dqg.swarmWorkflow.escalationRetryLimit, 1, 10, true)
         }
       },
