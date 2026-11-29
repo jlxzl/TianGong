@@ -345,6 +345,87 @@ test('configureLaunchers & restoreLaunchers: Linux .desktop 修补与无损还�
   }
 });
 
+test('configureLaunchers & restoreLaunchers: Windows PowerShell 5.1 多快捷方式真实 COM 修补与无损还原回归', { skip: process.platform !== 'win32' }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tg-win-lnk-real-'));
+  try {
+    const lnkDir = join(dir, 'shortcuts');
+    const dataDir = join(dir, 'data');
+    mkdirSync(lnkDir, { recursive: true });
+    mkdirSync(dataDir, { recursive: true });
+
+    const fakeExe = join(dir, 'Antigravity.exe');
+    writeFileSync(fakeExe, 'placeholder', 'utf8');
+    const lnkPlain = join(lnkDir, 'Antigravity.lnk');
+    const lnkCustom = join(lnkDir, 'Antigravity Custom.lnk');
+    const lnkExisting = join(lnkDir, 'Antigravity Existing.lnk');
+
+    const createCmd = [
+      '$ws = New-Object -ComObject WScript.Shell',
+      '$items = $env:TG_TEST_LNK_SPEC | ConvertFrom-Json',
+      'foreach ($it in $items) { $sc = $ws.CreateShortcut([string]$it.path); $sc.TargetPath = [string]$it.target; $sc.Arguments = [string]$it.args; $sc.Save() }'
+    ].join('\n');
+    const createRes = spawnSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', createCmd],
+      {
+        encoding: 'utf8',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          TG_TEST_LNK_SPEC: JSON.stringify([
+            { path: lnkPlain, target: fakeExe, args: '' },
+            { path: lnkCustom, target: fakeExe, args: '--user-flag=1' },
+            { path: lnkExisting, target: fakeExe, args: '--remote-debugging-port=9222' }
+          ])
+        }
+      }
+    );
+    assert.equal(createRes.status, 0, `创建测试快捷方式失败：${createRes.stderr}`);
+
+    const readShortcutArgs = (filePath) => {
+      const r = spawnSync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-ExecutionPolicy',
+          'Bypass',
+          '-Command',
+          '$ws = New-Object -ComObject WScript.Shell; Write-Output ([string]$ws.CreateShortcut($env:TG_TEST_LNK_PATH).Arguments)'
+        ],
+        {
+          encoding: 'utf8',
+          windowsHide: true,
+          env: { ...process.env, TG_TEST_LNK_PATH: filePath }
+        }
+      );
+      assert.equal(r.status, 0);
+      return (r.stdout || '').trim();
+    };
+
+    // 多快捷方式真实修补：必须同时修补 plain 与 custom，并跳过已有调试参数的 existing
+    const patch1 = configureLaunchers({ platform: 'win32', shortcutDirs: [lnkDir], dataDir });
+    assert.equal(patch1.patchedCount, 2);
+    assert.equal(readShortcutArgs(lnkPlain), '--remote-debugging-port=0');
+    assert.equal(readShortcutArgs(lnkCustom), '--user-flag=1 --remote-debugging-port=0');
+    assert.equal(readShortcutArgs(lnkExisting), '--remote-debugging-port=9222');
+
+    // 二次调用幂等
+    const patch2 = configureLaunchers({ platform: 'win32', shortcutDirs: [lnkDir], dataDir });
+    assert.equal(patch2.patchedCount, 0);
+
+    // 真实无损还原：精准恢复原始参数且不触碰 existing
+    const rst = restoreLaunchers({ platform: 'win32', dataDir });
+    assert.equal(rst.restored.length, 2);
+    assert.equal(readShortcutArgs(lnkPlain), '');
+    assert.equal(readShortcutArgs(lnkCustom), '--user-flag=1');
+    assert.equal(readShortcutArgs(lnkExisting), '--remote-debugging-port=9222');
+    assert.deepEqual(getLauncherStatus({ dataDir }).patchedLaunchers, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('relaunch-worker: validateRelaunchJob 安全拦截与 runRelaunchJob 完整模拟流', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tg-relaunch-worker-'));
   try {

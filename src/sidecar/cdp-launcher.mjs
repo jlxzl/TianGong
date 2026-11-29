@@ -45,34 +45,37 @@ const CONFIRM_PROMPT_MESSAGE =
 
 const PS_PATCH_SHORTCUTS_SCRIPT = [
   "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
-  "$targets = @($env:TG_LNK_TARGETS_JSON | ConvertFrom-Json)",
+  "$raw = $env:TG_LNK_TARGETS_JSON | ConvertFrom-Json",
+  "$targets = if ($null -eq $raw) { @() } elseif ($raw -is [System.Array]) { $raw } else { @($raw) }",
   "$ws = New-Object -ComObject WScript.Shell",
   "$results = @()",
   "foreach ($p in $targets) {",
   "  try {",
-  "    if (-not (Test-Path -LiteralPath $p)) { continue }",
-  "    $sc = $ws.CreateShortcut($p)",
+  "    $pathStr = [string]$p",
+  "    if ([string]::IsNullOrWhiteSpace($pathStr) -or -not (Test-Path -LiteralPath $pathStr)) { continue }",
+  "    $sc = $ws.CreateShortcut($pathStr)",
   "    if ($sc.TargetPath -notmatch 'Antigravity\\.exe$') { continue }",
   "    $oldArgs = [string]$sc.Arguments",
   "    if ($oldArgs -notmatch '--remote-debugging-port') {",
   "      $sc.Arguments = if ([string]::IsNullOrWhiteSpace($oldArgs)) { '--remote-debugging-port=0' } else { ($oldArgs.Trim() + ' --remote-debugging-port=0') }",
   "      $sc.Save()",
-  "      $results += [PSCustomObject]@{ path = $p; oldArgs = $oldArgs; updated = $true }",
+  "      $results += [PSCustomObject]@{ path = $pathStr; oldArgs = $oldArgs; updated = $true }",
   "    }",
   "  } catch {}",
   "}",
   "ConvertTo-Json -InputObject @($results) -Compress"
-].join('; ');
+].join('\n');
 
 const PS_RESTORE_SHORTCUTS_SCRIPT = [
   "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
-  "$items = @($env:TG_LNK_RESTORE_JSON | ConvertFrom-Json)",
+  "$raw = $env:TG_LNK_RESTORE_JSON | ConvertFrom-Json",
+  "$items = if ($null -eq $raw) { @() } elseif ($raw -is [System.Array]) { $raw } else { @($raw) }",
   "$ws = New-Object -ComObject WScript.Shell",
   "$results = @()",
   "foreach ($item in $items) {",
   "  try {",
   "    $p = [string]$item.path",
-  "    if (-not (Test-Path -LiteralPath $p)) { continue }",
+  "    if ([string]::IsNullOrWhiteSpace($p) -or -not (Test-Path -LiteralPath $p)) { continue }",
   "    $sc = $ws.CreateShortcut($p)",
   "    if ($null -ne $item.originalArgs) {",
   "      $sc.Arguments = [string]$item.originalArgs",
@@ -85,7 +88,7 @@ const PS_RESTORE_SHORTCUTS_SCRIPT = [
   "  } catch {}",
   "}",
   "ConvertTo-Json -InputObject @($results) -Compress"
-].join('; ');
+].join('\n');
 
 const PS_WIN_CONFIRM_SCRIPT = [
   "Add-Type -AssemblyName PresentationFramework",

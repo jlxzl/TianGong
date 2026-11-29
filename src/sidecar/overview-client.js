@@ -40,12 +40,11 @@
   const STYLE_CSS = `
 [data-tiangong-root="dev-servers"] {
   box-sizing: border-box;
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.22));
+  padding: 4px;
+  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.2));
   color: var(--foreground, #1f2328);
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.4;
 }
 [data-tiangong-root="dev-servers"] *,
 [data-tiangong-root="dev-servers-modal"] * {
@@ -54,205 +53,418 @@
 .tg-srv-sec {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+}
+.tg-srv-head-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  width: 100%;
+  border-radius: 8px;
 }
 .tg-srv-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  padding: 4px 2px;
-  border: none;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 6px 4px 8px;
+  border: 0;
+  border-radius: 8px;
   background: transparent;
-  color: inherit;
+  color: var(--foreground, #1f2328);
   cursor: pointer;
   text-align: left;
   font: inherit;
+  outline: none;
 }
-.tg-srv-head-left {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
+.tg-srv-head:focus-visible {
+  box-shadow: 0 0 0 1px var(--ring, var(--primary, #2563eb));
 }
 .tg-srv-title {
   font-size: 12px;
-  font-weight: 600;
+  line-height: 16px;
+  font-weight: var(--agy-fw-medium, 500);
   color: var(--foreground, #1f2328);
+  opacity: 0.5;
+  user-select: none;
+  transition: opacity 150ms ease;
 }
 .tg-srv-badge {
   display: inline-flex;
   align-items: center;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 500;
-  background: var(--secondary, rgba(127, 127, 127, 0.14));
-  color: var(--muted-foreground, #656d76);
+  padding: 2px 6px;
+  border-radius: 9999px;
+  font-size: 10px;
+  line-height: 1;
+  font-weight: var(--agy-fw-medium, 500);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  background: var(--border, rgba(127, 127, 127, 0.22));
+  color: var(--foreground, #1f2328);
+  opacity: 0.5;
+  transition: opacity 150ms ease;
 }
 .tg-srv-badge-running {
   background: color-mix(in srgb, var(--primary, #2563eb) 16%, transparent);
   color: var(--primary, #2563eb);
+  opacity: 0.9;
 }
 .tg-srv-badge-error {
   background: color-mix(in srgb, var(--error, #dc2626) 16%, transparent);
   color: var(--error, #dc2626);
+  opacity: 0.95;
 }
 .tg-srv-chevron {
-  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--muted-foreground, #656d76);
-  user-select: none;
+  opacity: 0;
+  transform: rotate(0deg);
+  transition: color 150ms ease, opacity 150ms ease, transform 150ms ease;
+  flex-shrink: 0;
+}
+.tg-srv-head[aria-expanded="true"] .tg-srv-chevron,
+.tg-srv-sub-head[aria-expanded="true"] .tg-srv-chevron {
+  transform: rotate(90deg);
+}
+.tg-srv-head[aria-expanded="false"] .tg-srv-chevron,
+.tg-srv-sub-head .tg-srv-chevron {
+  opacity: 0.55;
+}
+.tg-srv-head-bar:hover .tg-srv-title,
+.tg-srv-head:focus-visible .tg-srv-title,
+.tg-srv-head-bar:hover .tg-srv-badge,
+.tg-srv-head:focus-visible .tg-srv-badge {
+  opacity: 1;
+}
+.tg-srv-head-bar:hover .tg-srv-chevron,
+.tg-srv-head:focus-visible .tg-srv-chevron,
+.tg-srv-sub-head:hover .tg-srv-chevron {
+  opacity: 1;
+  color: var(--secondary-foreground, var(--foreground, #1f2328));
+}
+.tg-srv-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 4px;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+[data-tiangong-root="dev-servers"]:hover .tg-srv-head-actions,
+[data-tiangong-root="dev-servers"]:focus-within .tg-srv-head-actions {
+  opacity: 1;
+}
+@media (hover: none) {
+  .tg-srv-chevron,
+  .tg-srv-head-actions {
+    opacity: 0.7;
+  }
+}
+.tg-srv-icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted-foreground, #656d76);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+.tg-srv-icon-btn:hover:not(:disabled) {
+  background: var(--secondary, rgba(127, 127, 127, 0.14));
+  color: var(--foreground, #1f2328);
+}
+.tg-srv-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.tg-srv-icon-btn-active {
+  background: color-mix(in srgb, var(--primary, #2563eb) 14%, transparent);
+  color: var(--primary, #2563eb);
+}
+.tg-srv-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--foreground, #1f2328);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 120ms ease, opacity 120ms ease, color 120ms ease;
+}
+.tg-srv-toggle-btn:hover:not(:disabled) {
+  background: var(--secondary, rgba(127, 127, 127, 0.14));
+}
+.tg-srv-toggle-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.tg-srv-toggle-btn-play {
+  opacity: 0.62;
+}
+.tg-srv-toggle-btn-play:hover:not(:disabled) {
+  opacity: 1;
+}
+.tg-srv-toggle-btn-stop {
+  opacity: 0.88;
+}
+.tg-srv-toggle-btn-stop:hover:not(:disabled) {
+  opacity: 1;
+}
+.tg-srv-icon-dot {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--primary, #2563eb);
 }
 .tg-srv-body {
+  padding: 2px 8px 6px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-}
-.tg-srv-toolbar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px;
+  gap: 2px;
 }
 .tg-srv-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 4px;
-  padding: 3px 7px;
-  border-radius: 5px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
-  background: var(--secondary, rgba(127, 127, 127, 0.08));
-  color: var(--foreground, #1f2328);
-  font-size: 11px;
-  line-height: 1.3;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.24));
+  background: transparent;
+  color: var(--secondary-foreground, var(--foreground, #1f2328));
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: var(--agy-fw-medium, 500);
+  line-height: 1;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 .tg-srv-btn:hover:not(:disabled) {
-  border-color: var(--primary, #2563eb);
+  background: var(--secondary, rgba(127, 127, 127, 0.12));
+  color: var(--foreground, #1f2328);
 }
 .tg-srv-btn:disabled {
-  opacity: 0.48;
+  opacity: 0.45;
   cursor: not-allowed;
 }
 .tg-srv-btn-primary {
-  border-color: var(--primary, #2563eb);
+  border-color: transparent;
   background: var(--primary, #2563eb);
-  color: #ffffff;
+  color: var(--primary-foreground, #ffffff);
+}
+.tg-srv-btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary, #2563eb) 88%, #000000);
+  color: var(--primary-foreground, #ffffff);
 }
 .tg-srv-btn-danger {
+  border-color: transparent;
+  background: transparent;
   color: var(--error, #dc2626);
-  border-color: color-mix(in srgb, var(--error, #dc2626) 45%, var(--border, rgba(127, 127, 127, 0.25)));
+}
+.tg-srv-btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--error, #dc2626) 12%, transparent);
+  color: var(--error, #dc2626);
 }
 .tg-srv-btn-ghost {
-  padding: 2px 5px;
+  height: 20px;
+  padding: 0 5px;
   border-color: transparent;
   background: transparent;
   color: var(--muted-foreground, #656d76);
+  font-size: 11px;
 }
 .tg-srv-btn-ghost:hover:not(:disabled) {
   background: var(--secondary, rgba(127, 127, 127, 0.14));
   border-color: transparent;
   color: var(--foreground, #1f2328);
 }
-.tg-srv-btn-active {
-  border-color: var(--primary, #2563eb);
-  color: var(--primary, #2563eb);
+.tg-srv-empty-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 0;
+  min-height: 24px;
+}
+.tg-srv-empty-text {
+  font-size: 12px;
+  color: var(--muted-foreground, #656d76);
+  opacity: 0.72;
+}
+.tg-srv-empty-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
 }
 .tg-srv-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 1px;
 }
 .tg-srv-card {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.22));
-  background: var(--secondary, rgba(127, 127, 127, 0.05));
+  gap: 4px;
+  margin: 0 -8px;
+  padding: 3px 6px 3px 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.tg-srv-card:hover {
+  background: color-mix(in srgb, var(--secondary, rgba(127, 127, 127, 0.12)) 65%, transparent);
+}
+.tg-srv-card-expanded {
+  padding-bottom: 6px;
+  background: color-mix(in srgb, var(--secondary, rgba(127, 127, 127, 0.08)) 50%, transparent);
+  border-color: color-mix(in srgb, var(--border, rgba(127, 127, 127, 0.22)) 75%, transparent);
 }
 .tg-srv-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-height: 26px;
   min-width: 0;
+}
+.tg-srv-row-trigger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 .tg-srv-row-main {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
   flex: 1 1 auto;
 }
-.tg-srv-row-actions {
+.tg-srv-row-right {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 3px;
+  gap: 4px;
   flex-shrink: 0;
 }
-.tg-srv-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
+.tg-srv-srv-ico {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--muted-foreground, #656d76);
   flex-shrink: 0;
-  background: var(--muted-foreground, #8b949e);
 }
-.tg-srv-dot-running,
-.tg-srv-dot-attached {
-  background: var(--success, #16a34a);
+.tg-srv-srv-ico-running,
+.tg-srv-srv-ico-attached {
+  color: var(--secondary-foreground, var(--foreground, #1f2328));
 }
-.tg-srv-dot-starting,
-.tg-srv-dot-stopping {
-  background: var(--warning, #d97706);
+.tg-srv-srv-ico-crashed {
+  color: var(--error, #dc2626);
+}
+.tg-srv-srv-ico-starting,
+.tg-srv-srv-ico-stopping {
   animation: tg-srv-pulse 1.2s ease-in-out infinite;
 }
-.tg-srv-dot-crashed {
-  background: var(--error, #dc2626);
+.tg-srv-ico-status {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  border: 1.5px solid var(--background, #ffffff);
+  background: var(--success, #16a34a);
 }
-.tg-srv-dot-stopped {
-  background: var(--muted-foreground, #8b949e);
+.tg-srv-ico-status-error {
+  background: var(--error, #dc2626);
 }
 @keyframes tg-srv-pulse {
   0%, 100% { opacity: 1; }
-  50% { opacity: 0.35; }
+  50% { opacity: 0.4; }
 }
 .tg-srv-name {
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: var(--agy-fw-normal, 400);
+  color: var(--foreground, #1f2328);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.tg-srv-tag {
-  font-size: 10px;
-  padding: 1px 4px;
-  border-radius: 4px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+.tg-srv-status-txt {
+  font-size: 12px;
   color: var(--muted-foreground, #656d76);
+  white-space: nowrap;
   flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.tg-srv-status-crashed {
+  color: var(--error, #dc2626);
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+  padding: 0 2px;
+  font: inherit;
+  font-size: 12px;
 }
 .tg-srv-port-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 4px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted-foreground, #656d76);
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
-  font-size: 11px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  border: 1px solid color-mix(in srgb, var(--primary, #2563eb) 35%, transparent);
-  background: color-mix(in srgb, var(--primary, #2563eb) 10%, transparent);
-  color: var(--primary, #2563eb);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
   flex-shrink: 0;
+  transition: background 120ms ease, color 120ms ease;
 }
-.tg-srv-err-dot {
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--error, #dc2626);
-  margin-left: 2px;
+.tg-srv-port-link:hover {
+  background: var(--secondary, rgba(127, 127, 127, 0.14));
+  color: var(--foreground, #1f2328);
+}
+.tg-srv-port-muted {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground, #656d76);
+  opacity: 0.6;
+  padding: 0 4px;
+  flex-shrink: 0;
 }
 .tg-srv-err-line {
   display: flex;
@@ -261,9 +473,9 @@
   gap: 6px;
   font-size: 11px;
   color: var(--error, #dc2626);
-  padding: 3px 6px;
-  border-radius: 4px;
-  background: color-mix(in srgb, var(--error, #dc2626) 10%, transparent);
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--error, #dc2626) 9%, transparent);
 }
 .tg-srv-err-text {
   overflow: hidden;
@@ -272,22 +484,10 @@
   flex: 1 1 auto;
 }
 .tg-srv-notice {
-  padding: 8px;
-  border-radius: 6px;
-  border: 1px dashed var(--border, rgba(127, 127, 127, 0.3));
+  padding: 4px 0;
   color: var(--muted-foreground, #656d76);
-  font-size: 11px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.tg-srv-meta {
-  font-size: 11px;
-  color: var(--muted-foreground, #656d76);
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: 11.5px;
+  line-height: 1.45;
 }
 .tg-srv-log-drawer {
   display: flex;
@@ -295,7 +495,7 @@
   gap: 5px;
   margin-top: 2px;
   padding-top: 6px;
-  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  border-top: 1px solid color-mix(in srgb, var(--border, rgba(127, 127, 127, 0.22)) 70%, transparent);
 }
 .tg-srv-log-bar {
   display: flex;
@@ -303,29 +503,67 @@
   align-items: center;
   gap: 4px;
 }
-.tg-srv-input {
-  padding: 3px 6px;
-  border-radius: 4px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.3));
-  background: var(--background, #ffffff);
-  color: var(--foreground, #1f2328);
+.tg-srv-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--foreground, #1f2328) 5%, transparent);
+}
+.tg-srv-seg-btn {
+  height: 20px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted-foreground, #656d76);
+  font: inherit;
   font-size: 11px;
+  font-weight: var(--agy-fw-medium, 500);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tg-srv-seg-btn-active {
+  background: var(--card, var(--background, #ffffff));
+  color: var(--foreground, #1f2328);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+.tg-srv-input {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--border, rgba(127, 127, 127, 0.28)) 80%, transparent);
+  background: color-mix(in srgb, var(--secondary, rgba(127, 127, 127, 0.08)) 60%, var(--background, #ffffff));
+  color: var(--foreground, #1f2328);
+  font-size: 11.5px;
   font-family: inherit;
   min-width: 0;
+  outline: none;
+  transition: border-color 120ms ease;
+}
+.tg-srv-input:focus {
+  border-color: var(--primary, #2563eb);
+}
+.tg-srv-input-sm {
+  height: 24px;
+  padding: 0 7px;
+  font-size: 11px;
 }
 .tg-srv-input-grow {
   flex: 1 1 80px;
 }
 .tg-srv-log-box {
-  max-height: 220px;
+  max-height: 210px;
   overflow-y: auto;
-  padding: 6px;
-  border-radius: 5px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.22));
-  background: var(--background, #0d1117);
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--border, rgba(127, 127, 127, 0.22)) 70%, transparent);
+  background: color-mix(in srgb, var(--foreground, #1f2328) 3.5%, var(--background, #ffffff));
+  color: var(--foreground, #1f2328);
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
   font-size: 11px;
-  line-height: 1.4;
+  line-height: 1.45;
   white-space: pre-wrap;
   word-break: break-all;
 }
@@ -349,50 +587,54 @@
 .tg-srv-sub-sec {
   margin-top: 4px;
   padding-top: 6px;
-  border-top: 1px dashed var(--border, rgba(127, 127, 127, 0.22));
+  border-top: 1px solid color-mix(in srgb, var(--border, rgba(127, 127, 127, 0.2)) 70%, transparent);
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 2px;
 }
 .tg-srv-sub-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border: none;
+  border: 0;
   background: transparent;
   padding: 2px 0;
   color: var(--muted-foreground, #656d76);
+  font: inherit;
   font-size: 11px;
-  font-weight: 600;
+  font-weight: var(--agy-fw-medium, 500);
   cursor: pointer;
 }
 .tg-srv-modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 2147483000;
-  background: rgba(0, 0, 0, 0.52);
+  background: rgba(0, 0, 0, 0.38);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 16px;
 }
 .tg-srv-modal {
-  width: min(560px, 94vw);
+  width: min(540px, 94vw);
   max-height: 86vh;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  padding: 14px;
-  border-radius: 10px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.3));
-  background: var(--background, #ffffff);
+  gap: 12px;
+  padding: 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.28));
+  background: var(--card, var(--background, #ffffff));
   color: var(--foreground, #1f2328);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
   font-size: 12px;
   overflow: hidden;
 }
 .tg-srv-modal-wide {
-  width: min(900px, 94vw);
-  height: min(78vh, 680px);
+  width: min(880px, 94vw);
+  height: min(76vh, 660px);
 }
 .tg-srv-modal-head {
   display: flex;
@@ -401,13 +643,13 @@
   gap: 8px;
 }
 .tg-srv-modal-title {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 13.5px;
+  font-weight: var(--agy-fw-semibold, 600);
 }
 .tg-srv-form {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
   min-height: 0;
   flex: 1 1 auto;
   overflow: hidden;
@@ -415,7 +657,7 @@
 .tg-srv-form-fields {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 9px;
   overflow-y: auto;
   padding-right: 2px;
   flex: 1 1 auto;
@@ -434,7 +676,7 @@
 }
 .tg-srv-label {
   font-size: 11px;
-  font-weight: 600;
+  font-weight: var(--agy-fw-medium, 500);
   color: var(--muted-foreground, #656d76);
 }
 .tg-srv-check {
@@ -442,10 +684,13 @@
   align-items: center;
   gap: 6px;
   font-size: 12px;
+  color: var(--secondary-foreground, var(--foreground, #1f2328));
   cursor: pointer;
 }
 .tg-srv-textarea {
+  height: auto;
   min-height: 68px;
+  padding: 6px 8px;
   resize: vertical;
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
 }
@@ -454,8 +699,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in srgb, var(--border, rgba(127, 127, 127, 0.2)) 75%, transparent);
 }
 .tg-srv-foot-right {
   display: flex;
@@ -767,6 +1012,90 @@
     return el;
   }
 
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const ICON_PATHS = {
+    chevron: ['M6 3.5L10.5 8L6 12.5'],
+    plus: ['M8 3.5V12.5', 'M3.5 8H12.5'],
+    detect: ['M12.5 8A4.5 4.5 0 1 1 11 4.6', 'M12.5 3.2V6H9.7'],
+    server: [
+      'M3 3.5A1.5 1.5 0 0 1 4.5 2H11.5A1.5 1.5 0 0 1 13 3.5V6.5A1.5 1.5 0 0 1 11.5 8H4.5A1.5 1.5 0 0 1 3 6.5Z',
+      'M3 9.5A1.5 1.5 0 0 1 4.5 8H11.5A1.5 1.5 0 0 1 13 9.5V12.5A1.5 1.5 0 0 1 11.5 14H4.5A1.5 1.5 0 0 1 3 12.5Z',
+      'M5.5 5H5.51',
+      'M5.5 11H5.51'
+    ],
+    play: ['M5 3.5L12.2 8L5 12.5Z'],
+    close: ['M4.5 4.5L11.5 11.5', 'M11.5 4.5L4.5 11.5']
+  };
+
+  function makeSvgIcon(name, size) {
+    const px = size || 14;
+    const createSvgNode = typeof document.createElementNS === 'function'
+      ? (tag) => document.createElementNS(SVG_NS, tag)
+      : (tag) => document.createElement(tag);
+    const svg = createSvgNode('svg');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('width', String(px));
+    svg.setAttribute('height', String(px));
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', name === 'server' ? '1.35' : '1.5');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    if (name === 'stop') {
+      const rect = createSvgNode('rect');
+      rect.setAttribute('x', '3.5');
+      rect.setAttribute('y', '3.5');
+      rect.setAttribute('width', '9');
+      rect.setAttribute('height', '9');
+      rect.setAttribute('rx', '2.2');
+      rect.setAttribute('fill', 'currentColor');
+      rect.setAttribute('stroke', 'none');
+      svg.appendChild(rect);
+      return svg;
+    }
+    const paths = ICON_PATHS[name] || [];
+    for (const d of paths) {
+      const p = createSvgNode('path');
+      p.setAttribute('d', d);
+      if (name === 'play') {
+        p.setAttribute('fill', 'currentColor');
+        p.setAttribute('stroke', 'none');
+      }
+      svg.appendChild(p);
+    }
+    return svg;
+  }
+
+  function makeIconBtn(iconName, title, className, onClick) {
+    const btn = makeEl('button', className || 'tg-srv-icon-btn');
+    btn.type = 'button';
+    btn.title = title;
+    btn.setAttribute('aria-label', title);
+    btn.appendChild(makeSvgIcon(iconName, 13));
+    if (typeof onClick === 'function') {
+      btn.addEventListener('click', onClick);
+    }
+    return btn;
+  }
+
+  function formatStatusLabel(status) {
+    switch (status) {
+      case 'running':
+        return '运行中';
+      case 'attached':
+        return '已附着';
+      case 'starting':
+        return '正在启动...';
+      case 'stopping':
+        return '正在停止...';
+      case 'crashed':
+        return '已崩溃';
+      default:
+        return '已停止';
+    }
+  }
+
   const state = {
     active: true,
     open: readBoolStorage(LS_OPEN_KEY, true),
@@ -788,7 +1117,6 @@
       readyTimeoutSec: 30
     },
     busyNames: {},
-    copiedKey: '',
     openLogName: '',
     logData: {
       name: '',
@@ -1107,35 +1435,6 @@
     });
   }
 
-  async function handleStartAll() {
-    const targetWs = state.workspaceRoot;
-    if (!targetWs) return;
-    const targets = state.servers.filter(
-      (s) => s.status === 'stopped' || s.status === 'crashed'
-    );
-    if (targets.length === 0) return;
-    state.error = '';
-    for (const s of targets) {
-      if (!state.active || state.workspaceRoot !== targetWs) break;
-      await handleStartServer(s.name, false, targetWs);
-    }
-  }
-
-  async function handleStopAllWorkspace() {
-    const targetWs = state.workspaceRoot;
-    if (!targetWs) return;
-    state.error = '';
-    try {
-      await callHost('servers.stopAll', { workspaceRoot: targetWs });
-      if (!state.active || state.workspaceRoot !== targetWs) return;
-      await refreshWorkspace();
-    } catch (err) {
-      if (!state.active || state.workspaceRoot !== targetWs) return;
-      state.error = err && err.message ? err.message : '停止全部服务失败';
-      renderPanel();
-    }
-  }
-
   async function handleImportDetected(candidate, autoStart) {
     const config = {
       name: candidate.name,
@@ -1227,12 +1526,13 @@
     }
   }
 
-  function buildLogControls(isWide) {
+  function buildLogControls(isWide, srv) {
     const bar = makeEl('div', 'tg-srv-log-bar');
 
+    const seg = makeEl('div', 'tg-srv-seg');
     const allBtn = makeEl(
       'button',
-      'tg-srv-btn' + (state.logStreamFilter === 'all' ? ' tg-srv-btn-active' : ''),
+      'tg-srv-seg-btn' + (state.logStreamFilter === 'all' ? ' tg-srv-seg-btn-active' : ''),
       '全部'
     );
     allBtn.type = 'button';
@@ -1244,7 +1544,7 @@
 
     const errBtn = makeEl(
       'button',
-      'tg-srv-btn' + (state.logStreamFilter === 'stderr' ? ' tg-srv-btn-active' : ''),
+      'tg-srv-seg-btn' + (state.logStreamFilter === 'stderr' ? ' tg-srv-seg-btn-active' : ''),
       '仅错误'
     );
     errBtn.type = 'button';
@@ -1254,22 +1554,24 @@
       if (state.wideLogOpen) renderModal();
     });
 
-    const grepInput = makeEl('input', 'tg-srv-input tg-srv-input-grow');
+    seg.appendChild(allBtn);
+    seg.appendChild(errBtn);
+    bar.appendChild(seg);
+
+    const grepInput = makeEl('input', 'tg-srv-input tg-srv-input-sm tg-srv-input-grow');
     grepInput.type = 'text';
-    grepInput.placeholder = '按关键词过滤...';
+    grepInput.placeholder = '过滤日志...';
     grepInput.value = state.logGrep;
     grepInput.addEventListener('input', (ev) => {
       state.logGrep = ev.target.value || '';
       updateLiveLogBoxes();
     });
-
-    bar.appendChild(allBtn);
-    bar.appendChild(errBtn);
     bar.appendChild(grepInput);
 
     if (!isWide) {
-      const expandBtn = makeEl('button', 'tg-srv-btn', '放大浮窗');
+      const expandBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '浮窗');
       expandBtn.type = 'button';
+      expandBtn.title = '在宽屏浮窗查看完整日志';
       expandBtn.addEventListener('click', () => {
         state.formState = null;
         state.wideLogOpen = true;
@@ -1278,7 +1580,7 @@
       bar.appendChild(expandBtn);
     }
 
-    const clearBtn = makeEl('button', 'tg-srv-btn', '清空');
+    const clearBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '清空');
     clearBtn.type = 'button';
     clearBtn.addEventListener('click', () => {
       void callHost('servers.clearLogs', {
@@ -1290,7 +1592,7 @@
       }).catch(() => {});
     });
 
-    const copyBtn = makeEl('button', 'tg-srv-btn', '复制日志');
+    const copyBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '复制');
     copyBtn.type = 'button';
     copyBtn.addEventListener('click', () => {
       const text = getFilteredLogLines().map((l) => l.text || '').join('\n');
@@ -1298,7 +1600,7 @@
         if (ok) {
           copyBtn.textContent = '已复制';
           setTimeout(() => {
-            copyBtn.textContent = '复制日志';
+            copyBtn.textContent = '复制';
           }, 1200);
         }
       });
@@ -1306,75 +1608,98 @@
 
     bar.appendChild(clearBtn);
     bar.appendChild(copyBtn);
+
+    if (!isWide && srv) {
+      const editBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '编辑');
+      editBtn.type = 'button';
+      editBtn.addEventListener('click', () => openEditForm(srv));
+      bar.appendChild(editBtn);
+    }
+
     return bar;
   }
 
   function renderServerRow(srv) {
-    const card = makeEl('div', 'tg-srv-card');
+    const isLogOpen = state.openLogName === srv.name;
+    const status = srv.status || 'stopped';
+    const isActive = status === 'running' || status === 'starting' || status === 'attached';
+    const isTransitional = status === 'starting' || status === 'stopping';
+    const isCrashed = status === 'crashed';
+    const isStartBusy = Boolean(state.busyNames[srv.name]);
+    const isStopBusy = Boolean(state.busyNames[state.workspaceRoot + '::' + srv.name]);
+
+    const card = makeEl('div', 'tg-srv-card' + (isLogOpen ? ' tg-srv-card-expanded' : ''));
     const row = makeEl('div', 'tg-srv-row');
 
-    const main = makeEl('div', 'tg-srv-row-main');
-    const dot = makeEl('span', 'tg-srv-dot tg-srv-dot-' + (srv.status || 'stopped'));
-    dot.title = '状态：' + (srv.status || 'stopped');
-    main.appendChild(dot);
+    const toggleLog = () => {
+      if (isLogOpen) {
+        state.openLogName = '';
+        renderPanel();
+      } else {
+        openLogDrawer(srv);
+      }
+    };
+
+    // 左侧：服务器图标 + 服务名（点击按需展开/收起日志抽屉）
+    const trigger = makeEl('button', 'tg-srv-row-trigger');
+    trigger.type = 'button';
+    trigger.setAttribute('data-tg-action', 'toggle-log');
+    trigger.setAttribute('data-tg-server', srv.name);
+    trigger.title = srv.name + '（' + formatStatusLabel(status) + '，点击查看日志）';
+    trigger.addEventListener('click', toggleLog);
+
+    const icoWrap = makeEl('span', 'tg-srv-srv-ico tg-srv-srv-ico-' + status);
+    icoWrap.appendChild(makeSvgIcon('server', 15));
+    if (status === 'running' || status === 'attached') {
+      icoWrap.appendChild(makeEl('span', 'tg-srv-ico-status'));
+    } else if (isCrashed) {
+      icoWrap.appendChild(makeEl('span', 'tg-srv-ico-status tg-srv-ico-status-error'));
+    }
+    trigger.appendChild(icoWrap);
 
     const nameEl = makeEl('span', 'tg-srv-name', srv.name);
-    nameEl.title = srv.name;
-    main.appendChild(nameEl);
+    trigger.appendChild(nameEl);
 
-    const srcLabel = srv.source === 'private' ? '私密' : 'launch.json';
-    main.appendChild(makeEl('span', 'tg-srv-tag', srcLabel));
-
+    // 右侧：真实状态或端口号 + 人工启停按钮
+    const right = makeEl('div', 'tg-srv-row-right');
     const previewUrl = srv.url || (srv.actualPort ? 'http://localhost:' + srv.actualPort : '');
     const displayPort = srv.actualPort || srv.configuredPort;
-    if (previewUrl) {
-      const portBtn = makeEl('button', 'tg-srv-port-link', displayPort ? ':' + displayPort : '打开');
+
+    if (isTransitional) {
+      right.appendChild(makeEl('span', 'tg-srv-status-txt', formatStatusLabel(status)));
+    } else if (isCrashed) {
+      const crashBtn = makeEl('button', 'tg-srv-status-crashed', '已崩溃');
+      crashBtn.type = 'button';
+      crashBtn.title = srv.error || '查看崩溃日志';
+      crashBtn.addEventListener('click', toggleLog);
+      right.appendChild(crashBtn);
+    } else if ((status === 'running' || status === 'attached') && previewUrl) {
+      const portBtn = makeEl('button', 'tg-srv-port-link', displayPort ? ':' + displayPort : '运行中');
       portBtn.type = 'button';
-      portBtn.title = '在系统浏览器打开 ' + previewUrl;
+      portBtn.title = '打开 ' + previewUrl;
       portBtn.addEventListener('click', () => {
         void callHost('servers.openUrl', { url: previewUrl }).catch((err) => {
           state.error = err && err.message ? err.message : '打开浏览器失败';
           renderPanel();
         });
       });
-      main.appendChild(portBtn);
+      right.appendChild(portBtn);
     } else if (displayPort) {
-      main.appendChild(makeEl('span', 'tg-srv-tag', ':' + displayPort));
-    }
-
-    const actions = makeEl('div', 'tg-srv-row-actions');
-    const isBusy = Boolean(state.busyNames[srv.name] || state.busyNames[state.workspaceRoot + '::' + srv.name]);
-    const isActive = srv.status === 'running' || srv.status === 'starting' || srv.status === 'attached';
-
-    if (previewUrl) {
-      const copyKey = 'url:' + srv.name;
-      const copyUrlBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', state.copiedKey === copyKey ? '已复制' : '复制');
-      copyUrlBtn.type = 'button';
-      copyUrlBtn.title = '复制预览地址 ' + previewUrl;
-      copyUrlBtn.addEventListener('click', () => {
-        void copyPlainText(previewUrl).then((ok) => {
-          if (ok) {
-            state.copiedKey = copyKey;
-            renderPanel();
-            setTimeout(() => {
-              if (state.copiedKey === copyKey) {
-                state.copiedKey = '';
-                renderPanel();
-              }
-            }, 1200);
-          }
-        });
-      });
-      actions.appendChild(copyUrlBtn);
+      right.appendChild(makeEl('span', 'tg-srv-port-muted', ':' + displayPort));
+    } else {
+      right.appendChild(makeEl('span', 'tg-srv-status-txt', formatStatusLabel(status)));
     }
 
     const toggleBtn = makeEl(
       'button',
-      isActive ? 'tg-srv-btn tg-srv-btn-danger' : 'tg-srv-btn tg-srv-btn-primary',
-      isActive ? '停止' : '启动'
+      'tg-srv-toggle-btn ' + (isActive ? 'tg-srv-toggle-btn-stop' : 'tg-srv-toggle-btn-play')
     );
     toggleBtn.type = 'button';
-    toggleBtn.disabled = isBusy || srv.status === 'stopping';
+    toggleBtn.title = isActive ? '停止 ' + srv.name : '启动 ' + srv.name;
+    toggleBtn.setAttribute('aria-label', toggleBtn.title);
+    toggleBtn.setAttribute('data-tg-action', isActive ? 'stop' : 'start');
+    toggleBtn.disabled = isActive ? (isStopBusy || status === 'stopping') : isStartBusy;
+    toggleBtn.appendChild(makeSvgIcon(isActive ? 'stop' : 'play', 14));
     toggleBtn.addEventListener('click', () => {
       if (isActive) {
         void handleStopServer(state.workspaceRoot, srv.name);
@@ -1382,65 +1707,27 @@
         void handleStartServer(srv.name, false);
       }
     });
-    actions.appendChild(toggleBtn);
+    right.appendChild(toggleBtn);
 
-    if (isActive) {
-      const restartBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '重启');
-      restartBtn.type = 'button';
-      restartBtn.disabled = isBusy;
-      restartBtn.addEventListener('click', () => {
-        void handleStartServer(srv.name, true);
-      });
-      actions.appendChild(restartBtn);
-    }
-
-    const logBtn = makeEl(
-      'button',
-      'tg-srv-btn tg-srv-btn-ghost' + (state.openLogName === srv.name ? ' tg-srv-btn-active' : ''),
-      '日志'
-    );
-    logBtn.type = 'button';
-    if (srv.stderrCount > 0) {
-      logBtn.appendChild(makeEl('span', 'tg-srv-err-dot'));
-    }
-    logBtn.addEventListener('click', () => {
-      if (state.openLogName === srv.name) {
-        state.openLogName = '';
-        renderPanel();
-      } else {
-        openLogDrawer(srv);
-      }
-    });
-    actions.appendChild(logBtn);
-
-    const editBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '编辑');
-    editBtn.type = 'button';
-    editBtn.addEventListener('click', () => openEditForm(srv));
-    actions.appendChild(editBtn);
-
-    row.appendChild(main);
-    row.appendChild(actions);
+    row.appendChild(trigger);
+    row.appendChild(right);
     card.appendChild(row);
 
-    if (srv.error) {
+    if (isCrashed && srv.error && !isLogOpen) {
       const errBar = makeEl('div', 'tg-srv-err-line');
       const errTxt = makeEl('span', 'tg-srv-err-text', srv.error);
       errTxt.title = srv.error;
       errBar.appendChild(errTxt);
-      if (state.openLogName !== srv.name) {
-        const viewErrLog = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '看日志');
-        viewErrLog.type = 'button';
-        viewErrLog.addEventListener('click', () => {
-          openLogDrawer(srv);
-        });
-        errBar.appendChild(viewErrLog);
-      }
+      const viewErrLog = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '日志');
+      viewErrLog.type = 'button';
+      viewErrLog.addEventListener('click', toggleLog);
+      errBar.appendChild(viewErrLog);
       card.appendChild(errBar);
     }
 
-    if (state.openLogName === srv.name) {
+    if (isLogOpen) {
       const drawer = makeEl('div', 'tg-srv-log-drawer');
-      drawer.appendChild(buildLogControls(false));
+      drawer.appendChild(buildLogControls(false, srv));
       const box = makeEl('div', 'tg-srv-log-box');
       box.setAttribute('data-tg-log-viewport', 'inline');
       renderLogLinesInto(box);
@@ -1455,49 +1742,41 @@
     const wrap = makeEl('div', 'tg-srv-list');
     for (const cand of state.detected) {
       const card = makeEl('div', 'tg-srv-card');
-      const top = makeEl('div', 'tg-srv-row');
-      const left = makeEl('div', 'tg-srv-row-main');
-      left.appendChild(makeEl('span', 'tg-srv-name', cand.name));
-      if (cand.framework) {
-        left.appendChild(makeEl('span', 'tg-srv-tag', cand.framework));
-      }
+      const row = makeEl('div', 'tg-srv-row');
+      const main = makeEl('div', 'tg-srv-row-main');
+      const icoWrap = makeEl('span', 'tg-srv-srv-ico');
+      icoWrap.appendChild(makeSvgIcon('server', 15));
+      main.appendChild(icoWrap);
+      main.appendChild(makeEl('span', 'tg-srv-name', cand.name));
+
+      const right = makeEl('div', 'tg-srv-row-right');
       if (Number.isInteger(cand.port)) {
-        left.appendChild(makeEl('span', 'tg-srv-tag', ':' + cand.port));
+        right.appendChild(makeEl('span', 'tg-srv-port-muted', ':' + cand.port));
       }
-
-      const right = makeEl('div', 'tg-srv-row-actions');
       const busy = Boolean(state.busyNames['detect:' + cand.name]);
-
-      const importStartBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-primary', '导入并启动');
-      importStartBtn.type = 'button';
-      importStartBtn.disabled = busy;
-      importStartBtn.addEventListener('click', () => {
-        void handleImportDetected(cand, true);
-      });
-
-      const importOnlyBtn = makeEl('button', 'tg-srv-btn', '仅导入');
-      importOnlyBtn.type = 'button';
-      importOnlyBtn.disabled = busy;
-      importOnlyBtn.addEventListener('click', () => {
+      const importBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '添加');
+      importBtn.type = 'button';
+      importBtn.title = '导入到 .claude/launch.json';
+      importBtn.disabled = busy;
+      importBtn.addEventListener('click', () => {
         void handleImportDetected(cand, false);
       });
+      right.appendChild(importBtn);
 
-      right.appendChild(importStartBtn);
-      right.appendChild(importOnlyBtn);
-      top.appendChild(left);
-      top.appendChild(right);
-      card.appendChild(top);
+      const startBtn = makeEl('button', 'tg-srv-toggle-btn tg-srv-toggle-btn-play');
+      startBtn.type = 'button';
+      startBtn.title = '导入并启动 ' + cand.name;
+      startBtn.setAttribute('aria-label', startBtn.title);
+      startBtn.disabled = busy;
+      startBtn.appendChild(makeSvgIcon('play', 14));
+      startBtn.addEventListener('click', () => {
+        void handleImportDetected(cand, true);
+      });
+      right.appendChild(startBtn);
 
-      const cmdDesc = [cand.runtimeExecutable || '']
-        .concat(Array.isArray(cand.runtimeArgs) ? cand.runtimeArgs : [])
-        .filter(Boolean)
-        .join(' ');
-      const metaText = cand.cwd ? cmdDesc + ' (' + cand.cwd + ')' : cmdDesc;
-      if (metaText) {
-        const meta = makeEl('div', 'tg-srv-meta', metaText);
-        meta.title = metaText;
-        card.appendChild(meta);
-      }
+      row.appendChild(main);
+      row.appendChild(right);
+      card.appendChild(row);
       wrap.appendChild(card);
     }
     return wrap;
@@ -1510,8 +1789,11 @@
     const sec = makeEl('div', 'tg-srv-sub-sec');
     const head = makeEl('button', 'tg-srv-sub-head');
     head.type = 'button';
-    head.appendChild(makeEl('span', '', '其他工作区运行中服务 (' + state.otherRunning.length + ')'));
-    head.appendChild(makeEl('span', 'tg-srv-chevron', state.otherOpen ? 'v' : '>'));
+    head.setAttribute('aria-expanded', state.otherOpen ? 'true' : 'false');
+    head.appendChild(makeEl('span', '', '其他工作区运行中 (' + state.otherRunning.length + ')'));
+    const chevWrap = makeEl('span', 'tg-srv-chevron');
+    chevWrap.appendChild(makeSvgIcon('chevron', 11));
+    head.appendChild(chevWrap);
     head.addEventListener('click', () => {
       state.otherOpen = !state.otherOpen;
       writeBoolStorage(LS_OTHER_OPEN_KEY, state.otherOpen);
@@ -1525,32 +1807,38 @@
         const card = makeEl('div', 'tg-srv-card');
         const row = makeEl('div', 'tg-srv-row');
         const main = makeEl('div', 'tg-srv-row-main');
-        main.appendChild(makeEl('span', 'tg-srv-dot tg-srv-dot-' + (srv.status || 'running')));
-        main.appendChild(makeEl('span', 'tg-srv-tag', srv.workspaceName || '其他'));
+        const icoWrap = makeEl('span', 'tg-srv-srv-ico tg-srv-srv-ico-running');
+        icoWrap.appendChild(makeSvgIcon('server', 15));
+        icoWrap.appendChild(makeEl('span', 'tg-srv-ico-status'));
+        main.appendChild(icoWrap);
         main.appendChild(makeEl('span', 'tg-srv-name', srv.name));
-        if (srv.actualPort) {
-          main.appendChild(makeEl('span', 'tg-srv-tag', ':' + srv.actualPort));
-        }
 
-        const actions = makeEl('div', 'tg-srv-row-actions');
-        if (srv.url) {
-          const openBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '打开');
-          openBtn.type = 'button';
-          openBtn.addEventListener('click', () => {
+        const right = makeEl('div', 'tg-srv-row-right');
+        if (srv.url && srv.actualPort) {
+          const portBtn = makeEl('button', 'tg-srv-port-link', ':' + srv.actualPort);
+          portBtn.type = 'button';
+          portBtn.title = (srv.workspaceName ? srv.workspaceName + ' - ' : '') + srv.url;
+          portBtn.addEventListener('click', () => {
             void callHost('servers.openUrl', { url: srv.url }).catch(() => {});
           });
-          actions.appendChild(openBtn);
+          right.appendChild(portBtn);
+        } else if (srv.actualPort) {
+          right.appendChild(makeEl('span', 'tg-srv-port-muted', ':' + srv.actualPort));
         }
-        const stopBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-danger', '停止');
+
+        const stopBtn = makeEl('button', 'tg-srv-toggle-btn tg-srv-toggle-btn-stop');
         stopBtn.type = 'button';
+        stopBtn.title = '停止 ' + srv.name;
+        stopBtn.setAttribute('aria-label', stopBtn.title);
         stopBtn.disabled = Boolean(state.busyNames[srv.workspaceRoot + '::' + srv.name]);
+        stopBtn.appendChild(makeSvgIcon('stop', 14));
         stopBtn.addEventListener('click', () => {
           void handleStopServer(srv.workspaceRoot, srv.name);
         });
-        actions.appendChild(stopBtn);
+        right.appendChild(stopBtn);
 
         row.appendChild(main);
-        row.appendChild(actions);
+        row.appendChild(right);
         card.appendChild(row);
         list.appendChild(card);
       }
@@ -1570,26 +1858,59 @@
     const hasCrashed = state.servers.some((s) => s.status === 'crashed');
     const totalCount = state.servers.length;
 
+    const headBar = makeEl('div', 'tg-srv-head-bar');
     const headBtn = makeEl('button', 'tg-srv-head');
     headBtn.type = 'button';
     headBtn.setAttribute('aria-expanded', state.open ? 'true' : 'false');
 
-    const headLeft = makeEl('span', 'tg-srv-head-left');
-    headLeft.appendChild(makeEl('span', 'tg-srv-title', '服务器'));
-    const badgeClass = hasCrashed
-      ? 'tg-srv-badge tg-srv-badge-error'
-      : (runningCount > 0 ? 'tg-srv-badge tg-srv-badge-running' : 'tg-srv-badge');
-    const badgeText = totalCount > 0 ? runningCount + '/' + totalCount : '0';
-    headLeft.appendChild(makeEl('span', badgeClass, badgeText));
+    headBtn.appendChild(makeEl('span', 'tg-srv-title', '服务器'));
+    if (totalCount > 0) {
+      const badgeClass = hasCrashed
+        ? 'tg-srv-badge tg-srv-badge-error'
+        : (runningCount > 0 ? 'tg-srv-badge tg-srv-badge-running' : 'tg-srv-badge');
+      headBtn.appendChild(makeEl('span', badgeClass, String(totalCount)));
+    }
 
-    headBtn.appendChild(headLeft);
-    headBtn.appendChild(makeEl('span', 'tg-srv-chevron', state.open ? 'v' : '>'));
+    const chevWrap = makeEl('span', 'tg-srv-chevron');
+    chevWrap.appendChild(makeSvgIcon('chevron', 12));
+    headBtn.appendChild(chevWrap);
+
     headBtn.addEventListener('click', () => {
       state.open = !state.open;
       writeBoolStorage(LS_OPEN_KEY, state.open);
       renderPanel();
     });
-    rootSection.appendChild(headBtn);
+    headBar.appendChild(headBtn);
+
+    if (!state.isSshRemote && state.workspaceRoot) {
+      const headActions = makeEl('div', 'tg-srv-head-actions');
+      const detectBtn = makeIconBtn(
+        'detect',
+        state.detected.length > 0 ? '探测候选服务（已发现 ' + state.detected.length + ' 项）' : '探测开发服务器',
+        'tg-srv-icon-btn' + (state.showDetected ? ' tg-srv-icon-btn-active' : ''),
+        () => {
+          state.showDetected = !state.showDetected;
+          if (state.showDetected) {
+            state.open = true;
+            void refreshWorkspace(true);
+          } else {
+            renderPanel();
+          }
+        }
+      );
+      if (state.detected.length > 0 && totalCount > 0) {
+        detectBtn.appendChild(makeEl('span', 'tg-srv-icon-dot'));
+      }
+      headActions.appendChild(detectBtn);
+
+      const addIconBtn = makeIconBtn('plus', '添加开发服务器', 'tg-srv-icon-btn', () => openCreateForm());
+      addIconBtn.setAttribute('data-tg-action', 'add');
+      headActions.appendChild(addIconBtn);
+
+      headBar.appendChild(headActions);
+    }
+
+    rootSection.appendChild(headBar);
 
     if (!state.open) return;
 
@@ -1597,7 +1918,7 @@
 
     if (state.isSshRemote) {
       body.appendChild(
-        makeEl('div', 'tg-srv-notice', '当前为 SSH 远端会话，天工服务器管理仅支持本机工作区（只读提示态）。')
+        makeEl('div', 'tg-srv-notice', '当前为 SSH 远端会话，服务器管理仅支持本机工作区。')
       );
       const otherSec = renderOtherWorkspaces();
       if (otherSec) body.appendChild(otherSec);
@@ -1606,9 +1927,9 @@
     }
 
     if (!state.workspaceRoot) {
-      const notice = makeEl('div', 'tg-srv-notice');
-      notice.appendChild(makeEl('div', '', '未识别到当前会话对应的本机工作区。'));
-      const retryBtn = makeEl('button', 'tg-srv-btn', '重新识别');
+      const notice = makeEl('div', 'tg-srv-empty-row');
+      notice.appendChild(makeEl('span', 'tg-srv-empty-text', '未识别到本机工作区'));
+      const retryBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '重试');
       retryBtn.type = 'button';
       retryBtn.addEventListener('click', () => syncContextAndRefresh(true));
       notice.appendChild(retryBtn);
@@ -1618,64 +1939,6 @@
       rootSection.appendChild(body);
       return;
     }
-
-    // 顶部快捷工具条
-    const toolbar = makeEl('div', 'tg-srv-toolbar');
-    const hasStopped = state.servers.some((s) => s.status === 'stopped' || s.status === 'crashed');
-    const hasActive = runningCount > 0;
-
-    const startAllBtn = makeEl('button', 'tg-srv-btn', '全部启动');
-    startAllBtn.type = 'button';
-    startAllBtn.disabled = !hasStopped;
-    startAllBtn.addEventListener('click', () => {
-      void handleStartAll();
-    });
-
-    const stopAllBtn = makeEl('button', 'tg-srv-btn', '全部停止');
-    stopAllBtn.type = 'button';
-    stopAllBtn.disabled = !hasActive;
-    stopAllBtn.addEventListener('click', () => {
-      void handleStopAllWorkspace();
-    });
-
-    const addBtn = makeEl('button', 'tg-srv-btn', '+ 添加');
-    addBtn.type = 'button';
-    addBtn.addEventListener('click', () => openCreateForm());
-
-    const detectLabel = state.detected.length > 0 ? '探测 (' + state.detected.length + ')' : '探测';
-    const detectBtn = makeEl(
-      'button',
-      'tg-srv-btn' + (state.showDetected ? ' tg-srv-btn-active' : ''),
-      detectLabel
-    );
-    detectBtn.type = 'button';
-    detectBtn.addEventListener('click', () => {
-      state.showDetected = !state.showDetected;
-      if (state.showDetected) {
-        void refreshWorkspace(true);
-      } else {
-        renderPanel();
-      }
-    });
-
-    const openCfgBtn = makeEl('button', 'tg-srv-btn', '打开配置');
-    openCfgBtn.type = 'button';
-    openCfgBtn.addEventListener('click', () => {
-      void callHost('servers.openConfig', {
-        workspaceRoot: state.workspaceRoot,
-        source: 'launch.json'
-      }).catch((err) => {
-        state.error = err && err.message ? err.message : '打开配置文件失败';
-        renderPanel();
-      });
-    });
-
-    toolbar.appendChild(startAllBtn);
-    toolbar.appendChild(stopAllBtn);
-    toolbar.appendChild(addBtn);
-    toolbar.appendChild(detectBtn);
-    toolbar.appendChild(openCfgBtn);
-    body.appendChild(toolbar);
 
     if (state.error) {
       const errNotice = makeEl('div', 'tg-srv-err-line');
@@ -1692,32 +1955,26 @@
       }
       body.appendChild(list);
     } else if (state.detected.length > 0) {
-      body.appendChild(makeEl('div', 'tg-srv-label', '探测到以下候选开发服务：'));
       body.appendChild(renderDetectedCards());
     } else if (!state.loading) {
-      const empty = makeEl('div', 'tg-srv-notice');
-      empty.appendChild(makeEl('div', '', '当前工作区尚未配置开发服务器。'));
-      const actionsRow = makeEl('div', 'tg-srv-toolbar');
-      const addEmptyBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-primary', '+ 添加服务');
+      const emptyRow = makeEl('div', 'tg-srv-empty-row');
+      emptyRow.appendChild(makeEl('span', 'tg-srv-empty-text', '暂无服务'));
+      const actionsWrap = makeEl('div', 'tg-srv-empty-actions');
+      const addEmptyBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '+ 添加');
       addEmptyBtn.type = 'button';
+      addEmptyBtn.setAttribute('data-tg-action', 'add-empty');
       addEmptyBtn.addEventListener('click', () => openCreateForm());
-      const redetectBtn = makeEl('button', 'tg-srv-btn', '重新探测');
-      redetectBtn.type = 'button';
-      redetectBtn.addEventListener('click', () => {
-        void refreshWorkspace(true);
-      });
-      actionsRow.appendChild(addEmptyBtn);
-      actionsRow.appendChild(redetectBtn);
-      empty.appendChild(actionsRow);
-      body.appendChild(empty);
+      actionsWrap.appendChild(addEmptyBtn);
+      emptyRow.appendChild(actionsWrap);
+      body.appendChild(emptyRow);
     }
 
     if (state.showDetected && state.servers.length > 0) {
       if (state.detected.length > 0) {
-        body.appendChild(makeEl('div', 'tg-srv-label', '未导入的候选服务：'));
+        body.appendChild(makeEl('div', 'tg-srv-label', '发现以下候选服务'));
         body.appendChild(renderDetectedCards());
       } else {
-        body.appendChild(makeEl('div', 'tg-srv-notice', '未发现更多可导入的候选服务。'));
+        body.appendChild(makeEl('div', 'tg-srv-empty-text', '未发现更多候选服务'));
       }
     }
 
@@ -1732,10 +1989,7 @@
     const head = makeEl('div', 'tg-srv-modal-head');
     const titleText = '实时日志 - ' + (state.openLogName || '');
     head.appendChild(makeEl('div', 'tg-srv-modal-title', titleText));
-    const closeBtn = makeEl('button', 'tg-srv-btn', '关闭');
-    closeBtn.type = 'button';
-    closeBtn.addEventListener('click', closeModal);
-    head.appendChild(closeBtn);
+    head.appendChild(makeIconBtn('close', '关闭', 'tg-srv-icon-btn', closeModal));
 
     modal.appendChild(head);
     modal.appendChild(buildLogControls(true));
@@ -1753,10 +2007,7 @@
 
     const head = makeEl('div', 'tg-srv-modal-head');
     head.appendChild(makeEl('div', 'tg-srv-modal-title', fs.mode === 'edit' ? '编辑开发服务器' : '添加开发服务器'));
-    const closeBtn = makeEl('button', 'tg-srv-btn', '关闭');
-    closeBtn.type = 'button';
-    closeBtn.addEventListener('click', closeModal);
-    head.appendChild(closeBtn);
+    head.appendChild(makeIconBtn('close', '关闭', 'tg-srv-icon-btn', closeModal));
     modal.appendChild(head);
 
     const form = makeEl('form', 'tg-srv-form');

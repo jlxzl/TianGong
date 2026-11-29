@@ -1096,21 +1096,9 @@ test('overview-client.js: 语法、零 innerHTML、全 .tg-srv- 类名隔离门�
     }
   });
 
-  const findButtonsByText = (root, text) => {
-    const res = [];
-    const walk = (n) => {
-      if (n.tagName === 'BUTTON' && n.textContent === text) res.push(n);
-      for (const c of n.children || []) walk(c);
-    };
-    walk(root);
-    return res;
-  };
-  const logButtons = await waitFor(() => {
-    const btns = findButtonsByText(mountedSec, '日志');
-    return btns.length === 1 ? btns : null;
-  });
-  assert.equal(logButtons.length, 1);
-  for (const fn of logButtons[0].listeners.get('click') || []) fn();
+  const logToggleBtn = await waitFor(() => mountedSec.querySelector('[data-tg-action="toggle-log"]'));
+  assert.ok(logToggleBtn, '应渲染服务行日志展开入口');
+  for (const fn of logToggleBtn.listeners.get('click') || []) fn();
 
   const logsCall = await waitFor(() => hostCalls.find((c) => c.method === 'servers.logs'));
   sandbox.__tiangongReceive({
@@ -1162,9 +1150,9 @@ test('overview-client.js: 语法、零 innerHTML、全 .tg-srv- 类名隔离门�
   );
 
   // 打开编辑/添加弹窗后切换会话路由触发 syncContextAndRefresh，验证旧弹窗节点被彻底清理移除
-  const addButtons = findButtonsByText(mountedSec, '+ 添加');
-  assert.equal(addButtons.length, 1);
-  for (const fn of addButtons[0].listeners.get('click') || []) fn();
+  const addBtn = mountedSec.querySelector('[data-tg-action="add"]');
+  assert.ok(addBtn, '应渲染标题栏添加服务按钮');
+  for (const fn of addBtn.listeners.get('click') || []) fn();
   assert.equal(dom.body.querySelectorAll('[data-tiangong-root="dev-servers-modal"]').length, 1);
 
   dom.locationObj.pathname = '/c/conv-other';
