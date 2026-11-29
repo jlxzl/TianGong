@@ -26,7 +26,12 @@ export const DEPLOY_FILES = Object.freeze([
   'skills/handoff/SKILL.md',
   'dist/hook-dispatch.mjs',
   'dist/mcp-server.mjs',
-  'dist/app.html'
+  'dist/app.html',
+  'dist/sidecar.mjs',
+  'dist/relaunch-worker.mjs',
+  'sidecars/native-bridge/sidecar.json',
+  'sidecars/native-bridge/main.mjs',
+  'sidecars/native-bridge/relaunch-antigravity.cmd'
 ]);
 
 const ALLOWED_ROOT_FILES = new Set([
@@ -60,13 +65,18 @@ const ALLOWED_SUBDIR_EXTS = new Set([
   '.cmd'
 ]);
 
-const REQUIRED_CORE_FILES = Object.freeze([
+export const REQUIRED_CORE_FILES = Object.freeze([
   'plugin.json',
   'hooks.json',
   'mcp_config.json',
   'dist/hook-dispatch.mjs',
   'dist/mcp-server.mjs',
-  'dist/app.html'
+  'dist/app.html',
+  'dist/sidecar.mjs',
+  'dist/relaunch-worker.mjs',
+  'sidecars/native-bridge/sidecar.json',
+  'sidecars/native-bridge/main.mjs',
+  'sidecars/native-bridge/relaunch-antigravity.cmd'
 ]);
 
 const SEMVER_REGEX = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/;
@@ -173,7 +183,7 @@ export function validateReleaseBundle(bundle, expectedVersion = '') {
   }
 
   // 校验核心 JSON 配置无 BOM 且合法
-  for (const jsonName of ['plugin.json', 'hooks.json', 'mcp_config.json']) {
+  for (const jsonName of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/native-bridge/sidecar.json']) {
     const buf = decodedMap.get(jsonName);
     if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
       throw new Error(`安装包配置 ${jsonName} 含非法 UTF-8 BOM`);
@@ -321,10 +331,10 @@ export function applyBundleToPluginDir(bundle, pluginDir, { writeFileFn = atomic
   mkdirSync(resolvedRoot, { recursive: true });
 
   // 1. 预先校验所有目标路径并快照旧文件内容（用于失败回滚）
-  // 写入顺序：先写资源/规则/产物，最后写 hooks.json / mcp_config.json 与 plugin.json（确保版本号文件最后落盘）
+  // 写入顺序：先写资源/规则/产物，最后写 hooks.json / mcp_config.json / sidecar.json 与 plugin.json（确保版本号文件最后落盘）
   const writePriority = (p) => {
     if (p === 'plugin.json') return 3;
-    if (p === 'hooks.json' || p === 'mcp_config.json') return 2;
+    if (p === 'hooks.json' || p === 'mcp_config.json' || p === 'sidecars/native-bridge/sidecar.json') return 2;
     return 1;
   };
   const orderedFiles = validated.files.slice().sort((a, b) => {

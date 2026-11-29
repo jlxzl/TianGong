@@ -10,9 +10,11 @@ import {
   buildZipFromBundle,
   collectReleaseBundle,
   decodeReleaseBundle,
+  DEPLOY_FILES,
   encodeReleaseBundle,
   isSafePackagePath,
   releaseBundleFilename,
+  REQUIRED_CORE_FILES,
   sha256Hex,
   validateReleaseBundle
 } from '../src/core/release-package.mjs';
@@ -30,6 +32,14 @@ import { saveSettings } from '../src/core/settings.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import { buildReleaseNotes, extractChangelogSection } from '../scripts/extract-release-notes.mjs';
 
+const SIDECAR_CORE_FILES = [
+  'dist/sidecar.mjs',
+  'dist/relaunch-worker.mjs',
+  'sidecars/native-bridge/sidecar.json',
+  'sidecars/native-bridge/main.mjs',
+  'sidecars/native-bridge/relaunch-antigravity.cmd'
+];
+
 function makeSyntheticBundle(version) {
   const realBundle = collectReleaseBundle(process.cwd());
   const files = realBundle.files.map((item) => {
@@ -43,6 +53,10 @@ function makeSyntheticBundle(version) {
       data: buf.toString('base64')
     };
   });
+  const present = new Set(files.map((f) => f.path));
+  for (const rel of SIDECAR_CORE_FILES) {
+    assert.ok(present.has(rel), `合成安装包缺少 Sidecar 核心文件：${rel}`);
+  }
   return validateReleaseBundle({ format: 1, id: 'tiangong', version, files });
 }
 
@@ -90,11 +104,38 @@ test('release-package: 打包/解包校验、安全路径演进白名单、末�
   assert.equal(isSafePackagePath('sidecars/native-bridge/evil.exe'), false);
   assert.equal(isSafePackagePath('sidecars/../evil.cmd'), false);
 
+  const realBundle = collectReleaseBundle(process.cwd());
+  const realPaths = new Set(realBundle.files.map((f) => f.path));
+  assert.equal(realBundle.files.length, DEPLOY_FILES.length);
+  for (const rel of SIDECAR_CORE_FILES) {
+    assert.ok(realPaths.has(rel), `collectReleaseBundle 必须包含 ${rel}`);
+  }
+
   const bundle = makeSyntheticBundle('0.2.1');
   const gz = encodeReleaseBundle(bundle);
   const decoded = decodeReleaseBundle(gz, '0.2.1');
   assert.equal(decoded.version, '0.2.1');
-  assert.equal(decoded.files.length, 10);
+  assert.equal(decoded.files.length, DEPLOY_FILES.length);
+
+  // 验证缺失任一 REQUIRED_CORE_FILES 均会被 validateReleaseBundle 拦截
+  for (const reqPath of REQUIRED_CORE_FILES) {
+    assert.throws(
+      () => validateReleaseBundle({
+        ...bundle,
+        files: bundle.files.filter((f) => f.path !== reqPath)
+      }),
+      /缺少必要文件/,
+      `缺失必要核心文件 ${reqPath} 时必须被拦截`
+    );
+  }
+
+  // 验证 sidecar.json 含 UTF-8 BOM 时会被拦截
+  const bomSidecarFiles = bundle.files.map((f) => {
+    if (f.path !== 'sidecars/native-bridge/sidecar.json') return f;
+    const bomBuf = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(f.data, 'base64')]);
+    return { path: f.path, sha256: sha256Hex(bomBuf), data: bomBuf.toString('base64') };
+  });
+  assert.throws(() => validateReleaseBundle({ ...bundle, files: bomSidecarFiles }), /非法 UTF-8 BOM/);
 
   // 验证含未来新增 skill 文件的合成包能够通过校验并完整安装
   const extraBuf = Buffer.from('# New Skill\n', 'utf8');
@@ -105,11 +146,14 @@ test('release-package: 打包/解包校验、安全路径演进白名单、末�
       { path: 'skills/extra-skill/SKILL.md', sha256: sha256Hex(extraBuf), data: extraBuf.toString('base64') }
     ]
   });
-  assert.equal(evolvedBundle.files.length, 11);
+  assert.equal(evolvedBundle.files.length, DEPLOY_FILES.length + 1);
 
   const zip = buildZipFromBundle(bundle);
   assert.equal(zip.subarray(0, 4).toString('hex'), '504b0304');
   assert.ok(zip.includes(Buffer.from('tiangong-v0.2.1/plugin.json', 'utf8')));
+  for (const rel of SIDECAR_CORE_FILES) {
+    assert.ok(zip.includes(Buffer.from(`tiangong-v0.2.1/${rel}`, 'utf8')), `ZIP 归档必须包含 ${rel}`);
+  }
 
   // 版本号不匹配拒绝
   assert.throws(() => decodeReleaseBundle(gz, '0.2.2'), /版本不匹配/);
@@ -130,6 +174,24 @@ test('release-package: 打包/解包校验、安全路径演进白名单、末�
       }
     });
     assert.ok(writtenOrder[writtenOrder.length - 1].endsWith('/plugin.json'), 'plugin.json 必须作为最后一个文件落盘');
+    const idxOf = (rel) => writtenOrder.findIndex((p) => p.endsWith(`/${rel}`));
+    const sidecarJsonIdx = idxOf('sidecars/native-bridge/sidecar.json');
+    const pluginJsonIdx = idxOf('plugin.json');
+    assert.ok(sidecarJsonIdx >= 0, 'sidecars/native-bridge/sidecar.json 必须被写入');
+    for (const preRel of [
+      'dist/sidecar.mjs',
+      'dist/relaunch-worker.mjs',
+      'sidecars/native-bridge/main.mjs',
+      'sidecars/native-bridge/relaunch-antigravity.cmd'
+    ]) {
+      const preIdx = idxOf(preRel);
+      assert.ok(preIdx >= 0, `${preRel} 必须被写入`);
+      assert.ok(
+        sidecarJsonIdx > preIdx,
+        `sidecars/native-bridge/sidecar.json 写入顺序必须晚于 ${preRel}`
+      );
+    }
+    assert.ok(sidecarJsonIdx < pluginJsonIdx, 'sidecars/native-bridge/sidecar.json 写入顺序必须早于 plugin.json');
     assert.equal(existsSync(join(tempPluginDir, 'skills', 'extra-skill', 'SKILL.md')), true);
 
     const v1 = makeSyntheticBundle('0.1.0');
@@ -149,6 +211,34 @@ test('release-package: 打包/解包校验、安全路径演进白名单、末�
     }, (err) => err.rolledBack === true);
 
     assert.equal(JSON.parse(readFileSync(join(tempPluginDir, 'plugin.json'), 'utf8')).version, '0.1.0');
+
+    // 模拟旧版目录布局（无 sidecar 相关产物与目录）升级至 0.2.1 时在 sidecar.json 失败，验证完整回滚与新建文件清理
+    rmSync(join(tempPluginDir, 'dist', 'sidecar.mjs'), { force: true });
+    rmSync(join(tempPluginDir, 'dist', 'relaunch-worker.mjs'), { force: true });
+    rmSync(join(tempPluginDir, 'sidecars'), { recursive: true, force: true });
+    writeFileSync(join(tempPluginDir, 'README.md'), Buffer.from('legacy-readme-v0.1.0\n', 'utf8'));
+    const oldReadmeBytes = readFileSync(join(tempPluginDir, 'README.md'));
+
+    assert.throws(() => {
+      applyBundleToPluginDir(bundle, tempPluginDir, {
+        writeFileFn(dest, content) {
+          if (dest.replace(/\\/g, '/').endsWith('/sidecars/native-bridge/sidecar.json')) {
+            throw new Error('模拟 sidecar.json 写入失败');
+          }
+          writeFileSync(dest, content);
+        }
+      });
+    }, (err) => err.rolledBack === true);
+
+    assert.equal(JSON.parse(readFileSync(join(tempPluginDir, 'plugin.json'), 'utf8')).version, '0.1.0');
+    assert.deepEqual(readFileSync(join(tempPluginDir, 'README.md')), oldReadmeBytes);
+    for (const rel of SIDECAR_CORE_FILES) {
+      assert.equal(
+        existsSync(join(tempPluginDir, ...rel.split('/'))),
+        false,
+        `回滚后不应残留中途新建的 ${rel}`
+      );
+    }
   } finally {
     rmSync(tempPluginDir, { recursive: true, force: true });
   }

@@ -4,6 +4,8 @@
  *   - dist/hook-dispatch.mjs（零外部依赖，供 hooks.json 高速调用）
  *   - dist/mcp-server.mjs（打包 MCP SDK + ext-apps，供 mcp_config.json 启动）
  *   - dist/app.html（单文件自包含 HTML，严格遵守默认 CSP）
+ *   - dist/sidecar.mjs（零外部依赖，供 sidecars/native-bridge/main.mjs 启动）
+ *   - dist/relaunch-worker.mjs（零外部依赖纯 Node 静态重启执行器）
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -75,8 +77,40 @@ const finalHtml = templateHtml
 
 writeFileSync(join(distDir, 'app.html'), finalHtml, 'utf8');
 
-// 4. 校验关键 JSON 文件无 UTF-8 BOM 且语法合法
-for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json']) {
+// 4. 打包 Native Bridge Sidecar 主入口（内联概览客户端注入脚本源码与版本号）
+const overviewClientSource = readFileSync(join(rootDir, 'src/sidecar/overview-client.js'), 'utf8');
+await esbuild.build({
+  entryPoints: [join(rootDir, 'src/sidecar/main.mjs')],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  packages: 'bundle',
+  external: ['node:*'],
+  define: {
+    ...versionDefine,
+    __TIANGONG_OVERVIEW_CLIENT_SOURCE__: JSON.stringify(overviewClientSource)
+  },
+  outfile: join(distDir, 'sidecar.mjs'),
+  minify: false
+});
+
+// 5. 打包静态独立 Antigravity 重启执行器
+await esbuild.build({
+  entryPoints: [join(rootDir, 'src/sidecar/relaunch-worker.mjs')],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  packages: 'bundle',
+  external: ['node:*'],
+  define: versionDefine,
+  outfile: join(distDir, 'relaunch-worker.mjs'),
+  minify: false
+});
+
+// 6. 校验关键 JSON 文件无 UTF-8 BOM 且语法合法
+for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/native-bridge/sidecar.json']) {
   const full = join(rootDir, rel);
   const buf = readFileSync(full);
   if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
@@ -86,4 +120,4 @@ for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json']) {
 }
 
 const htmlKb = (Buffer.byteLength(finalHtml, 'utf8') / 1024).toFixed(1);
-console.log(`TianGong 构建完成：dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/app.html (${htmlKb} KB)`);
+console.log(`TianGong 构建完成：dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidecar.mjs, dist/relaunch-worker.mjs, dist/app.html (${htmlKb} KB)`);
