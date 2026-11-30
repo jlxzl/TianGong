@@ -214,6 +214,7 @@ function checkLowQuotaSpawnBlock(
 
   const quota = readQuotaSamples({
     quotaSamplesPath,
+    dataDir,
     appDataDir,
     freshnessMinutes: qg.quota.freshnessMinutes,
     now

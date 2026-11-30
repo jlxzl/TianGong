@@ -1197,15 +1197,29 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
 
   const openedExternal = [];
   let settingsSyncCalls = 0;
+  const quotaRefreshCalls = [];
   const supervisor = createServerSupervisor({ dataDir });
   const bridge = createCdpBridge({
     dataDir,
-    version: '0.5.0-panel',
+    version: '0.6.0-panel',
     supervisor,
     portFile,
     pollIntervalMs: 100,
     openUrlFn: async (u) => { openedExternal.push(u); },
     onSettingsUpdated: () => { settingsSyncCalls += 1; },
+    onRefreshQuota: async (opts) => {
+      quotaRefreshCalls.push(Boolean(opts?.force));
+      const now = Date.now();
+      writeFileSync(join(dataDir, 'quota-samples.json'), JSON.stringify([
+        {
+          id: 'tiangong::gemini-5h',
+          active: true,
+          lastAt: now,
+          resetTimeMs: now + 3600_000,
+          checkpoints: [{ atMs: now, fraction: opts?.force ? 0.41 : 0.62 }]
+        }
+      ]), 'utf8');
+    },
     cdpActions: {
       configureLaunchers: async () => ({ updated: ['a.lnk'], patchedCount: 1 }),
       restoreLaunchers: async () => ({ restored: ['a.lnk'] }),
@@ -1237,6 +1251,15 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
     assert.equal(stateMsg.result.settings.autoUpdate.autoCheckOnStart, true);
     assert.equal(stateMsg.result.routingStats.lightweightRoutes, 2);
     assert.equal(stateMsg.result.events.length, 1);
+    assert.equal(stateMsg.result.quota.available, true);
+    assert.equal(stateMsg.result.quota.fiveHour.remainingPct, 62);
+    assert.deepEqual(quotaRefreshCalls, [false]);
+
+    // 显式 refreshQuota: true 应触发强制采样并立即返回最新百分比
+    const refreshedStateMsg = await invokeRpc('p-state-refresh', 'panel.getState', { refreshQuota: true });
+    assert.equal(refreshedStateMsg.ok, true);
+    assert.equal(refreshedStateMsg.result.quota.fiveHour.remainingPct, 41);
+    assert.deepEqual(quotaRefreshCalls, [false, true]);
 
     const saveMsg = await invokeRpc('p-save-1', 'panel.saveSettings', {
       patch: {

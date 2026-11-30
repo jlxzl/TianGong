@@ -24,6 +24,7 @@ export interface MountedTianGongPanel {
   setTheme: (theme: 'light' | 'dark') => void;
   selectTab: (tabId: string) => void;
   refresh: () => Promise<void>;
+  updateQuota: (quota: QuotaSnapshot | null) => void;
   hasOpenDialog: () => boolean;
 }
 
@@ -371,7 +372,7 @@ function renderQuota(quota: QuotaSnapshot | null) {
   if (!quota || !quota.available) {
     const chip = document.createElement('span');
     chip.className = 'quota-chip quota-muted';
-    chip.textContent = 'Gemini 额度：未检测到采样（需 Powertools 写入 quota-samples.json）';
+    chip.textContent = 'Gemini 额度：暂未采到实时余额（点击刷新重试）';
     container.appendChild(chip);
     return;
   }
@@ -955,7 +956,7 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
   }
 }
 
-async function refreshAll() {
+async function refreshAll({ forceQuota = false } = {}) {
   if (disposed) return;
   cancelPendingSaveTimer();
   setStatus('正在刷新…');
@@ -963,7 +964,7 @@ async function refreshAll() {
     if (disposed) return;
     const capturedEventsSeq = ++eventsRefreshSeq;
     try {
-      const res = await callAppTool('tg_get_state', {});
+      const res = await callAppTool('tg_get_state', forceQuota ? { refreshQuota: true } : {});
       if (disposed) return;
       hydrateState(res?.structuredContent, { expectedEventsSeq: capturedEventsSeq });
       if (currentActiveTab === 'dev-servers' && isAppConnected && !disposed) {
@@ -1786,7 +1787,7 @@ $('server-logs-dialog').addEventListener('close', () => {
 
 $('filter-event').addEventListener('change', renderEvents);
 $('filter-action').addEventListener('change', renderEvents);
-$('btn-refresh').addEventListener('click', () => { void refreshAll(); });
+$('btn-refresh').addEventListener('click', () => { void refreshAll({ forceQuota: true }); });
 
 $('btn-reset-defaults').addEventListener('click', async () => {
   const ok = await confirmAction('恢复默认配置', '确定将天工全部额度守卫与服务器管理配置恢复为推荐默认值吗？');
@@ -1995,6 +1996,9 @@ return {
   setTheme: applyTheme,
   selectTab: (tabId: string) => selectTab(tabId),
   refresh: () => refreshAll(),
+  updateQuota: (quota: QuotaSnapshot | null) => {
+    if (!disposed) renderQuota(quota);
+  },
   hasOpenDialog
 };
 }

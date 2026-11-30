@@ -48,6 +48,7 @@ export function handleStop(payload, ctx) {
   if (qg.quota.enabled) {
     const quota = readQuotaSamples({
       quotaSamplesPath,
+      dataDir,
       appDataDir,
       freshnessMinutes: qg.quota.freshnessMinutes,
       now

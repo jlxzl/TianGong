@@ -13,12 +13,13 @@ import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { getPluginDataDir, getSettingsPath, loadSettings } from '../core/settings.mjs';
 import { getRuntimeDir, pruneStaleRuntimeRecords } from '../core/sidecar-client.mjs';
+import { startQuotaSampler } from '../core/quota-sampler.mjs';
 import { createServerSupervisor } from '../modules/dev-servers/supervisor.mjs';
 import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.5.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.6.0';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 
 function readFileFingerprint(filePath) {
@@ -88,6 +89,7 @@ export async function startSidecar(options = {}) {
   let currentSettings = loadSettings({ dataDir });
   let lastSettingsFingerprint = readFileFingerprint(settingsPath);
   let cdpBridge = null;
+  let quotaSampler = null;
 
   const supervisor = createServerSupervisor({
     dataDir,
@@ -109,9 +111,23 @@ export async function startSidecar(options = {}) {
     getSettings: () => currentSettings,
     isOverviewEnabled: () => isOverviewPanelEnabled(currentSettings),
     onSettingsUpdated: () => reloadSettings(),
+    onRefreshQuota: (opts) => (quotaSampler ? quotaSampler.sampleNow(opts) : null),
     onRequestSelfRestart: () => shutdown('self-update'),
     ...(options.cdpBridgeOptions || {})
   });
+
+  if (!options.disableQuotaSampler && process.env.TIANGONG_DISABLE_QUOTA_SAMPLER !== '1') {
+    quotaSampler = startQuotaSampler({
+      dataDir,
+      getSettings: () => currentSettings,
+      onSampled: (quota) => {
+        if (cdpBridge && quota) {
+          void cdpBridge.broadcastEvent('quota-updated', quota);
+        }
+      },
+      ...(options.quotaSamplerOptions || {})
+    });
+  }
 
   let reloadChain = Promise.resolve();
   function reloadSettings() {
@@ -184,6 +200,15 @@ export async function startSidecar(options = {}) {
         settingsTimer = null;
       }
 
+      if (quotaSampler) {
+        try {
+          quotaSampler.stop();
+        } catch {
+          // 忽略额度采集器停机异常
+        }
+        quotaSampler = null;
+      }
+
       if (signalHandlers) {
         process.off('SIGINT', signalHandlers.onSigInt);
         process.off('SIGTERM', signalHandlers.onSigTerm);
@@ -249,6 +274,7 @@ export async function startSidecar(options = {}) {
     supervisor,
     cdpBridge,
     controlServer,
+    quotaSampler,
     reloadSettings,
     shutdown
   };

@@ -283,7 +283,7 @@ test('antigravity-db: SQLite + Protobuf 读取、排除内置子代理与配额�
   const appRoot = mkdtempSync(join(tmpdir(), 'tg-agy-'));
   try {
     mkdirSync(join(appRoot, 'conversations'), { recursive: true });
-    mkdirSync(join(appRoot, 'plugin_data', 'agy-powertools'), { recursive: true });
+    mkdirSync(join(appRoot, 'plugin_data', 'tiangong'), { recursive: true });
 
     // 构建 conversation_summaries.db
     const sumDb = new DatabaseSync(join(appRoot, 'conversation_summaries.db'));
@@ -370,7 +370,7 @@ test('antigravity-db: SQLite + Protobuf 读取、排除内置子代理与配额�
     assert.equal(Math.round((now - gen.lastRequestMs) / 60000), 90);
 
     // 配额样本测试（新鲜 vs 过期 vs 损坏）
-    const quotaPath = join(appRoot, 'plugin_data', 'agy-powertools', 'quota-samples.json');
+    const quotaPath = join(appRoot, 'plugin_data', 'tiangong', 'quota-samples.json');
     writeFileSync(quotaPath, JSON.stringify([
       {
         id: 'user::gemini-5h',

@@ -16,9 +16,14 @@ import {
   readInstalledVersion,
   startBackgroundUpdater
 } from '../core/updater.mjs';
+import {
+  MCP_FALLBACK_MIN_INTERVAL_MS,
+  MCP_FALLBACK_POLL_INTERVAL_MS,
+  startQuotaSampler
+} from '../core/quota-sampler.mjs';
 import { requestSidecar } from '../core/sidecar-client.mjs';
 
-export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.5.0';
+export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.6.0';
 const AGENT_TOOLS_DISABLED_MESSAGE = '天工服务器管理 Agent 协同工具当前未开启，请在左侧栏天工面板中启用。';
 
 function parseCliArg(flag, argv = process.argv) {
@@ -479,5 +484,14 @@ if (isDirectEntry) {
 
   if (process.env.TIANGONG_DISABLE_BG_UPDATER !== '1') {
     startBackgroundUpdater({ dataDir, pluginRoot });
+  }
+  if (process.env.TIANGONG_DISABLE_QUOTA_SAMPLER !== '1') {
+    startQuotaSampler({
+      dataDir,
+      getSettings: () => loadSettings({ dataDir }),
+      pollIntervalMs: MCP_FALLBACK_POLL_INTERVAL_MS,
+      minIntervalMs: MCP_FALLBACK_MIN_INTERVAL_MS,
+      initialDelayMs: 5000
+    });
   }
 }

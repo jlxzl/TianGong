@@ -291,6 +291,9 @@ export function createCdpBridge(options = {}) {
   const onSettingsUpdated = typeof options.onSettingsUpdated === 'function'
     ? options.onSettingsUpdated
     : null;
+  const onRefreshQuota = typeof options.onRefreshQuota === 'function'
+    ? options.onRefreshQuota
+    : null;
   const onRequestSelfRestart = typeof options.onRequestSelfRestart === 'function'
     ? options.onRequestSelfRestart
     : null;
@@ -338,6 +341,7 @@ export function createCdpBridge(options = {}) {
     const freshness = settings.modules.quotaGuard.quota.freshnessMinutes;
     const quota = readQuotaSamples({
       quotaSamplesPath,
+      dataDir,
       appDataDir,
       freshnessMinutes: freshness,
       now
@@ -560,8 +564,21 @@ export function createCdpBridge(options = {}) {
           openFileFn
         });
 
-      case 'panel.getState':
+      case 'panel.getState': {
+        if (onRefreshQuota) {
+          if (params?.refreshQuota === true) {
+            await Promise.resolve(onRefreshQuota({ force: true })).catch(() => {});
+          } else {
+            const initial = buildPanelStatePayload();
+            if (!initial.quota?.available) {
+              await Promise.resolve(onRefreshQuota({ force: false })).catch(() => {});
+              return buildPanelStatePayload();
+            }
+            return initial;
+          }
+        }
         return buildPanelStatePayload();
+      }
 
       case 'panel.saveSettings': {
         const patch = params?.patch;

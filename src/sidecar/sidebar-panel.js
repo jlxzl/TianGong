@@ -112,6 +112,7 @@ import { mountTianGongPanel } from '../ui/app.ts';
   let mediaQueryList = null;
   let mediaQueryListener = null;
   let updateBadgeTimer = null;
+  let unsubHostEvents = null;
   let hasAvailableUpdate = false;
   let latestUpdateVersion = '';
 
@@ -660,6 +661,15 @@ import { mountTianGongPanel } from '../ui/app.ts';
 
     closeFallbackOverlay();
 
+    if (typeof unsubHostEvents === 'function') {
+      try {
+        unsubHostEvents();
+      } catch {
+        // 忽略退订异常
+      }
+      unsubHostEvents = null;
+    }
+
     if (mountedPanel) {
       const inst = mountedPanel;
       mountedPanel = null;
@@ -700,6 +710,14 @@ import { mountTianGongPanel } from '../ui/app.ts';
   native.registerOwnNode(() => overlayHostEl);
   native.registerOwnNode(() => routePageEl);
   native.registerSync(syncSidebarAndRoute);
+  if (typeof native.onEvent === 'function') {
+    unsubHostEvents = native.onEvent((evt) => {
+      if (disposed || !evt || evt.event !== 'quota-updated') return;
+      if (mountedPanel && typeof mountedPanel.updateQuota === 'function') {
+        mountedPanel.updateQuota(evt.payload || null);
+      }
+    });
+  }
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('keydown', onWindowKeyDown);

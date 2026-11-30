@@ -126,6 +126,7 @@ export function handlePreInvocation(payload, ctx) {
   ) {
     const quota = readQuotaSamples({
       quotaSamplesPath,
+      dataDir,
       appDataDir,
       freshnessMinutes: qg.quota.freshnessMinutes,
       now

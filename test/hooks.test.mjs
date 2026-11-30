@@ -19,7 +19,7 @@ function createFixtureEnv() {
   const appDataDir = join(root, 'agy');
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(join(appDataDir, 'conversations'), { recursive: true });
-  mkdirSync(join(appDataDir, 'plugin_data', 'agy-powertools'), { recursive: true });
+  mkdirSync(join(appDataDir, 'plugin_data', 'tiangong'), { recursive: true });
 
   const sumDb = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
   sumDb.exec(`
@@ -38,7 +38,7 @@ function createFixtureEnv() {
     root,
     dataDir,
     appDataDir,
-    quotaSamplesPath: join(appDataDir, 'plugin_data', 'agy-powertools', 'quota-samples.json'),
+    quotaSamplesPath: join(dataDir, 'quota-samples.json'),
     addChild(childId, agentName, parentId, killed = 0, status = 'CASCADE_RUN_STATUS_IDLE', lastModified = '2026-11-27 12:00:00') {
       const db = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
       db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)').run(
@@ -77,7 +77,7 @@ function createFixtureEnv() {
           checkpoints: [{ atMs: now - weeklyAgeMin * 60000, fraction: weeklyPct / 100 }]
         });
       }
-      writeFileSync(join(appDataDir, 'plugin_data', 'agy-powertools', 'quota-samples.json'), JSON.stringify(items), 'utf8');
+      writeFileSync(join(dataDir, 'quota-samples.json'), JSON.stringify(items), 'utf8');
     },
     cleanup() {
       rmSync(root, { recursive: true, force: true });

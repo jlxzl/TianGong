@@ -1,5 +1,12 @@
 # 更新日志（Changelog）
 
+## v0.6.0（2026-11-30）
+
+### 内置独立额度采集引擎（零第三方依赖）
+- **原生 Antigravity 额度直采**：新增独立额度采样引擎 `src/core/quota-sampler.mjs`，直接调用本机 Antigravity Language Server 标准只读端点 `RetrieveUserQuotaSummary` 实时获取 Gemini 5h 窗口与周限额余额及重置时间（低版本自动降级 `GetUserStatus`），并完整兼容 Protobuf3 零值省略（耗尽至 `0%` 时不误判为空数据）。
+- **彻底解耦第三方采样文件**：采样数据经跨进程文件锁原子落盘至天工自有目录 `${PLUGIN_DATA}/quota-samples.json`（支持同周期滚动记录与跨周期自动重置），`PreInvocation` / `PreToolUse` / `Stop` 低配额守卫与面板状态条全部切换为读取天工自有采样源，不再依赖 `agy-powertools`。
+- **Sidecar 主采 + MCP 兜底与面板实时同步**：Native Bridge Sidecar 每 60 秒后台采集并通过 `quota-updated` 事件实时推送至已打开的天工左侧栏面板，点击顶部「刷新」支持立即强刷；MCP 服务端同步内置低频缓存感知兜底采集（仅在本地采样陈旧时补采，零重复请求）。
+
 ## v0.5.0（2026-11-29）
 
 ### 本地开发服务器管理与 Native Bridge Sidecar

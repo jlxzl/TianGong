@@ -3,15 +3,16 @@
  * 读取：
  * 1. conversation_summaries.db（活跃 Swarm worker 与审查员检查）
  * 2. conversations/<id>.db（末条 gen_metadata 模型名、上下文 token、末次请求时间）
- * 3. plugin_data/agy-powertools/quota-samples.json（5h 与周限额实时采样）
+ * 3. ${PLUGIN_DATA}/quota-samples.json（天工内置采集的 5h 与周限额实时采样）
  *
  * 所有读取严格遵循 Fail-Open：PRAGMA query_only=ON; PRAGMA busy_timeout=500; 任何异常返回 null/降级值。
  */
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
+import { readFileSyncWithRetry } from './atomic-fs.mjs';
 import { decodeFields, firstField, nestedFields, stringField, timestampMs } from './protobuf.mjs';
 import { normalizeModelId } from './models.mjs';
 
@@ -35,8 +36,21 @@ export function getAntigravityRoot(overrideRoot) {
   return join(homedir(), '.gemini', 'antigravity');
 }
 
-export function getDefaultQuotaSamplesPath(appDataDir) {
-  return join(getAntigravityRoot(appDataDir), 'plugin_data', 'agy-powertools', 'quota-samples.json');
+export function getDefaultQuotaSamplesPath(optionsOrAppDataDir) {
+  if (typeof optionsOrAppDataDir === 'string' && optionsOrAppDataDir) {
+    return join(getAntigravityRoot(optionsOrAppDataDir), 'plugin_data', 'tiangong', 'quota-samples.json');
+  }
+  const opts = optionsOrAppDataDir && typeof optionsOrAppDataDir === 'object' ? optionsOrAppDataDir : {};
+  if (typeof opts.dataDir === 'string' && opts.dataDir) {
+    return join(opts.dataDir, 'quota-samples.json');
+  }
+  if (typeof opts.appDataDir === 'string' && opts.appDataDir) {
+    return join(getAntigravityRoot(opts.appDataDir), 'plugin_data', 'tiangong', 'quota-samples.json');
+  }
+  if (process.env.PLUGIN_DATA) {
+    return join(process.env.PLUGIN_DATA, 'quota-samples.json');
+  }
+  return join(getAntigravityRoot(), 'plugin_data', 'tiangong', 'quota-samples.json');
 }
 
 function openReadOnlyDb(dbPath) {
@@ -692,15 +706,19 @@ export function hasRunningConversations({ appDataDir, now = Date.now(), maxStale
 }
 
 /**
- * 读取 agy-powertools 的 Gemini 5h 与周限额采样（Fail-Open，过期即标记 fresh: false）
+ * 读取天工自有 Gemini 5h 与周限额采样（Fail-Open，过期即标记 fresh: false）
  */
-export function readQuotaSamples({ quotaSamplesPath, appDataDir, freshnessMinutes = 10, now = Date.now() } = {}) {
-  const filePath = quotaSamplesPath || getDefaultQuotaSamplesPath(appDataDir);
+export function readQuotaSamples({ quotaSamplesPath, dataDir, appDataDir, freshnessMinutes = 10, now = Date.now() } = {}) {
+  const filePath = quotaSamplesPath || getDefaultQuotaSamplesPath({ dataDir, appDataDir });
   if (!filePath || !existsSync(filePath)) {
     return { available: false, path: filePath, fiveHour: null, weekly: null };
   }
   try {
-    const raw = readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    const rawText = readFileSyncWithRetry(filePath);
+    if (rawText === null) {
+      return { available: false, path: filePath, fiveHour: null, weekly: null };
+    }
+    const raw = rawText.replace(/^\uFEFF/, '');
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) {
       return { available: false, path: filePath, fiveHour: null, weekly: null };
