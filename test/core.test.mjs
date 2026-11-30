@@ -87,9 +87,15 @@ test('models: 归一化、-tiered- 处理、3P 判定与思考强度校验', () 
   assert.equal(isThirdPartyModel('Orchestrator (Argon)'), false);
 
   assert.equal(isValidCatalogModelId('gemini-4-neon-xhigh'), true);
-  assert.equal(isValidCatalogModelId('gemini-3.8-flash-high'), true);
+  assert.equal(isValidCatalogModelId('gemini-4-carbon-high'), true);
+  assert.equal(isValidCatalogModelId('gemini-3.8-flash-high'), false, '已下线模型 gemini-3.8-flash 不应再存在于现役目录');
+  assert.equal(isValidCatalogModelId('gemini-4-argon-high'), false, '已下线模型 gemini-4-argon 不应再存在于现役目录');
   assert.equal(isValidCatalogModelId('gemini-3.8-flash-xhigh'), false);
-  assert.equal(composeModelId('gemini-3.8-flash', 'xhigh'), 'gemini-3.8-flash-high');
+  assert.equal(composeModelId('gemini-3.8-flash', 'xhigh'), '');
+  assert.equal(composeModelId('gemini-4-carbon', 'xhigh'), 'gemini-4-carbon-high');
+  assert.equal(getModelPricing('gemini-3.8-flash-high').input, 0.5);
+  assert.equal(getModelPricing('gemini-4-argon-high').input, 4.0);
+  assert.equal(getModelPricing('flash').input, 0.5);
 
   const cost = estimateColdStartCostUsd(200000, 'Gemini 4 Neon (XHigh)');
   assert.equal(cost.uncachedUsd, 0.6);
@@ -149,20 +155,20 @@ test('settings: 深度合并、边界消毒、坏 JSON 回退与无 BOM 原子�
       modules: {
         quotaGuard: {
           quota: { swarm5hSoftFreezePct: 7 },
-          modelRouting: { roles: { monitor: 'gemini-3.8-flash-low' } }
+          modelRouting: { roles: { monitor: 'gemini-4-hydrogen-medium' } }
         }
       }
     }, { dataDir: dir });
     assert.equal(saved.modules.quotaGuard.quota.swarm5hSoftFreezePct, 7);
     assert.equal(saved.modules.quotaGuard.quota.swarm5hHardWindDownPct, 3);
-    assert.equal(saved.modules.quotaGuard.modelRouting.roles.monitor, 'gemini-3.8-flash-low');
+    assert.equal(saved.modules.quotaGuard.modelRouting.roles.monitor, 'gemini-4-hydrogen-medium');
     assert.equal(saved.modules.quotaGuard.modelRouting.roles.l1Core, 'gemini-4-neon-xhigh');
 
     // 验证写入的 settings.json 无 BOM
     const rawBuf = readFileSync(join(dir, 'settings.json'));
     assert.notDeepEqual([...rawBuf.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
 
-    // 越界与非法值消毒
+    // 越界、非法值与已下线历史模型消毒（自动回落至该角色合法默认）
     const sanitized = sanitizeSettings({
       modules: {
         quotaGuard: {
@@ -170,7 +176,11 @@ test('settings: 深度合并、边界消毒、坏 JSON 回退与无 BOM 原子�
           cacheProtection: { largeCtxSwitchAction: 'invalid_action', coldStartMinCtxTokens: 500 },
           modelRouting: {
             researchSubagentModel: 'bad_val',
-            roles: { monitor: 'claude-opus-5-5-high', codeReviewer: 'gemini-3.8-flash-xhigh' }
+            roles: {
+              monitor: 'claude-opus-5-5-high',
+              codeReviewer: 'gemini-3.8-flash-low',
+              l1Core: 'gemini-4-argon-high'
+            }
           }
         }
       }
@@ -182,6 +192,7 @@ test('settings: 深度合并、边界消毒、坏 JSON 回退与无 BOM 原子�
     assert.equal(sanitized.modules.quotaGuard.modelRouting.researchSubagentModel, 'flash');
     assert.equal(sanitized.modules.quotaGuard.modelRouting.roles.monitor, 'gemini-4-hydrogen-low');
     assert.equal(sanitized.modules.quotaGuard.modelRouting.roles.codeReviewer, 'gemini-4-neon-xhigh');
+    assert.equal(sanitized.modules.quotaGuard.modelRouting.roles.l1Core, 'gemini-4-neon-xhigh');
 
     // 空串 / null / boolean 绝不能被 Number() 静默转成 0，原型污染键被忽略
     const emptyNumSanitized = sanitizeSettings(JSON.parse('{"__proto__":{"polluted":true},"modules":{"quotaGuard":{"quota":{"singleSession5hWindDownPct":"","weeklyWindDownPct":null,"freshnessMinutes":false},"cacheProtection":{"coldStartMinCtxTokens":""}}}}'));

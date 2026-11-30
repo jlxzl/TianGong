@@ -14,12 +14,13 @@ import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { getPluginDataDir, getSettingsPath, loadSettings } from '../core/settings.mjs';
 import { getRuntimeDir, pruneStaleRuntimeRecords } from '../core/sidecar-client.mjs';
 import { startQuotaSampler } from '../core/quota-sampler.mjs';
+import { startCacheMonitor } from '../core/cache-monitor.mjs';
 import { createServerSupervisor } from '../modules/dev-servers/supervisor.mjs';
 import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.6.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.7.0';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 
 function readFileFingerprint(filePath) {
@@ -90,6 +91,7 @@ export async function startSidecar(options = {}) {
   let lastSettingsFingerprint = readFileFingerprint(settingsPath);
   let cdpBridge = null;
   let quotaSampler = null;
+  let cacheMonitor = null;
 
   const supervisor = createServerSupervisor({
     dataDir,
@@ -112,6 +114,7 @@ export async function startSidecar(options = {}) {
     isOverviewEnabled: () => isOverviewPanelEnabled(currentSettings),
     onSettingsUpdated: () => reloadSettings(),
     onRefreshQuota: (opts) => (quotaSampler ? quotaSampler.sampleNow(opts) : null),
+    onRefreshCacheStats: () => (cacheMonitor ? cacheMonitor.scanNow({ force: true }) : null),
     onRequestSelfRestart: () => shutdown('self-update'),
     ...(options.cdpBridgeOptions || {})
   });
@@ -126,6 +129,19 @@ export async function startSidecar(options = {}) {
         }
       },
       ...(options.quotaSamplerOptions || {})
+    });
+  }
+
+  if (!options.disableCacheMonitor && process.env.TIANGONG_DISABLE_CACHE_MONITOR !== '1') {
+    cacheMonitor = startCacheMonitor({
+      dataDir,
+      getSettings: () => currentSettings,
+      onUpdated: (stats) => {
+        if (cdpBridge && stats) {
+          void cdpBridge.broadcastEvent('cache-stats-updated', stats);
+        }
+      },
+      ...(options.cacheMonitorOptions || {})
     });
   }
 
@@ -209,6 +225,15 @@ export async function startSidecar(options = {}) {
         quotaSampler = null;
       }
 
+      if (cacheMonitor) {
+        try {
+          cacheMonitor.stop();
+        } catch {
+          // 忽略缓存监测器停机异常
+        }
+        cacheMonitor = null;
+      }
+
       if (signalHandlers) {
         process.off('SIGINT', signalHandlers.onSigInt);
         process.off('SIGTERM', signalHandlers.onSigTerm);
@@ -275,6 +300,7 @@ export async function startSidecar(options = {}) {
     cdpBridge,
     controlServer,
     quotaSampler,
+    cacheMonitor,
     reloadSettings,
     shutdown
   };

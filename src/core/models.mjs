@@ -16,20 +16,8 @@ export const MODEL_CATALOG = Object.freeze([
     pricing: { input: 1.5, cache: 0.075, output: 7.5 }
   },
   {
-    id: 'gemini-3.8-flash',
-    label: 'Gemini 3.8 Flash',
-    efforts: ['low', 'medium', 'high'],
-    pricing: { input: 0.5, cache: 0.15, output: 3.0 }
-  },
-  {
     id: 'gemini-4-carbon',
     label: 'Gemini 4 Carbon',
-    efforts: ['low', 'medium', 'high'],
-    pricing: { input: 4.0, cache: 0.2, output: 20.0 }
-  },
-  {
-    id: 'gemini-4-argon',
-    label: 'Gemini 4 Argon',
     efforts: ['low', 'medium', 'high'],
     pricing: { input: 4.0, cache: 0.2, output: 20.0 }
   }
@@ -67,6 +55,11 @@ const EFFORT_ALIASES = new Map([
 ]);
 
 const CATALOG_BY_ID = new Map(MODEL_CATALOG.map((m) => [m.id, m]));
+
+const LEGACY_PRICING = new Map([
+  ['gemini-3.8-flash', { input: 0.5, cache: 0.15, output: 3.0 }],
+  ['gemini-4-argon', { input: 4.0, cache: 0.2, output: 20.0 }]
+]);
 
 const PARTNER_PRICING = new Map([
   ['claude-opus-5-5', { input: 4.0, cache: 0.2, output: 20.0 }],
@@ -193,14 +186,15 @@ export function getModelPricing(raw) {
   const { baseId } = splitModelId(raw);
   if (!baseId) return null;
   if (CATALOG_BY_ID.has(baseId)) return CATALOG_BY_ID.get(baseId).pricing;
+  if (LEGACY_PRICING.has(baseId)) return LEGACY_PRICING.get(baseId);
   for (const [prefix, pricing] of PARTNER_PRICING.entries()) {
     if (baseId === prefix || baseId.startsWith(`${prefix}-`)) return pricing;
   }
   if (baseId.includes('neon')) return CATALOG_BY_ID.get('gemini-4-neon').pricing;
   if (baseId.includes('hydrogen')) return CATALOG_BY_ID.get('gemini-4-hydrogen').pricing;
-  if (baseId.includes('flash')) return CATALOG_BY_ID.get('gemini-3.8-flash').pricing;
+  if (baseId.includes('flash')) return LEGACY_PRICING.get('gemini-3.8-flash');
   if (baseId.includes('carbon')) return CATALOG_BY_ID.get('gemini-4-carbon').pricing;
-  if (baseId.includes('argon')) return CATALOG_BY_ID.get('gemini-4-argon').pricing;
+  if (baseId.includes('argon')) return LEGACY_PRICING.get('gemini-4-argon');
   return { input: 3.0, cache: 0.15, output: 15.0 };
 }
 
@@ -262,7 +256,7 @@ export function estimateLightweightRouteSavedUsd(
   if (!targetId) return 0;
 
   const neonPricing = CATALOG_BY_ID.get('gemini-4-neon')?.pricing;
-  const targetPricing = CATALOG_BY_ID.get(targetId)?.pricing;
+  const targetPricing = CATALOG_BY_ID.get(targetId)?.pricing || LEGACY_PRICING.get(targetId);
   if (!neonPricing || !targetPricing) return 0;
 
   const profileKey = source === 'invoke_subagent'

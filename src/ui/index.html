@@ -457,6 +457,11 @@
                 <strong id="stat-total-saved" class="stat-value">$0.00</strong>
                 <span id="stat-saved-breakdown" class="stat-meta">轻量分流 $0.00 + 缓存防护 $0.00</span>
               </div>
+              <div class="stat-tile" id="stat-cache-tile">
+                <span class="stat-label">24h 缓存命中</span>
+                <strong id="stat-cache-hit-rate" class="stat-value">-</strong>
+                <span id="stat-cache-breakdown" class="stat-meta">24h 暂无采样 · 7d -</span>
+              </div>
             </section>
 
             <search class="events-toolbar" aria-label="筛选拦截日志">
@@ -469,6 +474,7 @@
                     <option value="PreInvocation">PreInvocation</option>
                     <option value="Stop">Stop</option>
                     <option value="SessionStart">SessionStart</option>
+                    <option value="CacheMonitor">CacheMonitor</option>
                     <option value="AutoUpdate">AutoUpdate</option>
                   </select>
                 </div>
@@ -482,6 +488,7 @@
                     <option value="terminate">熔断（terminate）</option>
                     <option value="inject">收尾提示（inject）</option>
                     <option value="continue">续跑提醒（continue）</option>
+                    <option value="anomaly">缓存异常（anomaly）</option>
                     <option value="updated">已热更新（updated）</option>
                     <option value="failed">失败（failed）</option>
                     <option value="rolled-back">已回滚（rolled-back）</option>

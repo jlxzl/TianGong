@@ -57,6 +57,29 @@ function createFixtureEnv() {
       db.prepare('INSERT INTO steps VALUES (?, ?)').run(5, buildStepMetadataBlob(lastRequestMs));
       db.close();
     },
+    setConvHistory(convId, items) {
+      const db = new DatabaseSync(join(appDataDir, 'conversations', `${convId}.db`));
+      db.exec('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, metadata BLOB);');
+      db.exec('DELETE FROM gen_metadata; DELETE FROM steps;');
+      for (const item of items) {
+        db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+          item.idx,
+          buildGenMetadataBlob({
+            modelName: item.modelName,
+            inputTokens: item.inputTokens ?? 10000,
+            cacheReadTokens: item.cacheReadTokens ?? Math.max(0, (item.ctxTokens || 0) - 10000),
+            stepIndex: item.stepIndex
+          })
+        );
+        if (item.stepIndex !== undefined && item.requestMs !== undefined) {
+          db.prepare('INSERT OR REPLACE INTO steps VALUES (?, ?)').run(
+            item.stepIndex,
+            buildStepMetadataBlob(item.requestMs)
+          );
+        }
+      }
+      db.close();
+    },
     setQuota({ fiveHourPct = null, fiveHourAgeMin = 1, fiveHourReset = 1800000000000, weeklyPct = null, weeklyAgeMin = 1, weeklyReset = 1800500000000, now }) {
       const items = [];
       if (fiveHourPct !== null) {
@@ -89,13 +112,13 @@ test('SessionStart: 注入纯 systemMessage（严格无 metadata）且同步最�
   const env = createFixtureEnv();
   try {
     saveSettings({
-      modules: { quotaGuard: { modelRouting: { roles: { l2Worker: 'gemini-3.8-flash-high' } } } }
+      modules: { quotaGuard: { modelRouting: { roles: { l2Worker: 'gemini-4-carbon-high' } } } }
     }, { dataDir: env.dataDir });
 
     const out = dispatchHookEvent('SessionStart', { conversationId: 'c-start' }, env);
     assert.equal(out.injectSteps.length, 1);
     const step = out.injectSteps[0];
-    assert.ok(step.systemMessage?.systemMessage.includes('gemini-3.8-flash-high'));
+    assert.ok(step.systemMessage?.systemMessage.includes('gemini-4-carbon-high'));
     assert.equal('metadata' in step.systemMessage, false, 'systemMessage 严禁携带 metadata 字段');
 
     // 总开关关闭时返回空对象
@@ -378,6 +401,35 @@ test('PreInvocation: 规则 8 首轮冷启动熔断 + #force 与规则 9 双档�
       lastUserInput: '继续'
     }, { ...env, now });
     assert.equal(diffModel.terminationBehavior, 'terminate');
+    assert.match(diffModel.injectSteps[0].errorMessage.userMessage, /首次切入/);
+
+    // Orchestrator ≥150K 双模型正常交替（历史中已有目标模型且未超时）-> 放行
+    env.setConvHistory('c-orch-ok', [
+      { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', ctxTokens: 170000, stepIndex: 10, requestMs: now - 5 * 60000 },
+      { idx: 2, modelName: 'Gemini 4 Hydrogen (XHigh)', ctxTokens: 185000, stepIndex: 14, requestMs: now - 1 * 60000 }
+    ]);
+    const orchBackToNeon = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-orch-ok',
+      invocationNum: 0,
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.deepEqual(orchBackToNeon, {}, 'Orchestrator 双模型未超时交替回切应放行');
+
+    // Orchestrator 单边跑超 coldStartIdleMinutes 后回切另一侧 -> 精准熔断
+    env.setConvHistory('c-orch-ttl', [
+      { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', ctxTokens: 165000, stepIndex: 10, requestMs: now - 75 * 60000 },
+      { idx: 2, modelName: 'Gemini 4 Hydrogen (XHigh)', ctxTokens: 195000, stepIndex: 20, requestMs: now - 2 * 60000 }
+    ]);
+    const orchExpired = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-orch-ttl',
+      invocationNum: 0,
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.equal(orchExpired.terminationBehavior, 'terminate');
+    assert.match(orchExpired.injectSteps[0].errorMessage.userMessage, /目标模型/);
+    assert.match(orchExpired.injectSteps[0].errorMessage.userMessage, /75 分钟/);
 
     // 规则 9：单会话 5h=4% 不触发；5h=3% 一次性强收尾（无 metadata），二次去重
     env.setQuota({ fiveHourPct: 4.0, weeklyPct: 40, now });

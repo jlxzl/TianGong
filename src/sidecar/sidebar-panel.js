@@ -711,10 +711,26 @@ import { mountTianGongPanel } from '../ui/app.ts';
   native.registerOwnNode(() => routePageEl);
   native.registerSync(syncSidebarAndRoute);
   if (typeof native.onEvent === 'function') {
-    unsubHostEvents = native.onEvent((evt) => {
-      if (disposed || !evt || evt.event !== 'quota-updated') return;
-      if (mountedPanel && typeof mountedPanel.updateQuota === 'function') {
-        mountedPanel.updateQuota(evt.payload || null);
+    unsubHostEvents = native.onEvent((eventName, payload) => {
+      if (disposed) return;
+      const name =
+        typeof eventName === 'string'
+          ? eventName
+          : (eventName && typeof eventName === 'object' ? eventName.event : '');
+      const data =
+        typeof eventName === 'string'
+          ? payload
+          : (eventName && typeof eventName === 'object' ? eventName.payload : null);
+      if (name === 'quota-updated') {
+        if (mountedPanel && typeof mountedPanel.updateQuota === 'function') {
+          mountedPanel.updateQuota(data || null);
+        }
+        return;
+      }
+      if (name === 'cache-stats-updated') {
+        if (mountedPanel && typeof mountedPanel.updateCacheStats === 'function') {
+          mountedPanel.updateCacheStats(data || null);
+        }
       }
     });
   }

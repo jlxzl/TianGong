@@ -155,17 +155,26 @@ export function decodeStepTimestampMs(metadataBytes) {
 
 /**
  * 读取指定会话的末条 generation 指标（上下文体积、真实运行模型、末次请求时间戳）
+ * 当传入有效 targetModel 时，额外沿历史记录查找该目标模型在本会话最近一次预热时间戳与上下文体积
  */
-export function readLatestGeneration(conversationId, { appDataDir } = {}) {
+export function readLatestGeneration(
+  conversationId,
+  { appDataDir, targetModel = '', historyLimit = 128 } = {}
+) {
   if (!conversationId) return null;
   const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
+  const targetNormalized = targetModel ? normalizeModelId(targetModel) : '';
+  const queryLimit = targetNormalized
+    ? Math.max(5, Math.min(500, Number(historyLimit) || 128))
+    : 5;
+
   let db = null;
   try {
     db = openReadOnlyDb(dbPath);
     if (!db) return null;
 
-    // 向前最多取 5 条 gen_metadata：若末条因异常/取消缺失 stepIndices，向前找最近有效模型调用时间，避免误读刚入库的 USER_INPUT
-    const rows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 5').all();
+    // 向前最多取 5 条（或指定上限）gen_metadata：若末条因异常/取消缺失 stepIndices，向前找最近有效模型调用时间，避免误读刚入库的 USER_INPUT
+    const rows = db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT ?').all(queryLimit);
     const row = rows[0];
     if (!row || !row.data) return null;
 
@@ -186,7 +195,8 @@ export function readLatestGeneration(conversationId, { appDataDir } = {}) {
     lastRequestMs = tryStepIndicesTs(gen.stepIndices);
 
     if (!lastRequestMs && rows.length > 1) {
-      for (let i = 1; i < rows.length; i++) {
+      const tsFallbackEnd = Math.min(rows.length, 5);
+      for (let i = 1; i < tsFallbackEnd; i++) {
         if (!rows[i]?.data) continue;
         try {
           const prevGen = decodeGenerationMetadata(rows[i].data);
@@ -218,11 +228,65 @@ export function readLatestGeneration(conversationId, { appDataDir } = {}) {
       }
     }
 
-    return {
+    const baseResult = {
       conversationId,
       generationIdx: row.idx,
       ...gen,
       lastRequestMs
+    };
+
+    if (!targetNormalized) {
+      return baseResult;
+    }
+
+    let targetModelSeen = false;
+    let targetModelLastRequestMs = null;
+    let targetModelLastCtxTokens = 0;
+
+    if (gen.normalizedModel === targetNormalized) {
+      targetModelSeen = true;
+      targetModelLastRequestMs = lastRequestMs;
+      targetModelLastCtxTokens = gen.ctxTokens;
+    } else {
+      for (let i = 1; i < rows.length; i++) {
+        if (!rows[i]?.data) continue;
+        let prevGen;
+        try {
+          prevGen = decodeGenerationMetadata(rows[i].data);
+        } catch {
+          continue;
+        }
+        if (prevGen.normalizedModel !== targetNormalized) continue;
+
+        targetModelSeen = true;
+        targetModelLastCtxTokens = prevGen.ctxTokens;
+        let matchedTs = tryStepIndicesTs(prevGen.stepIndices);
+        if (!matchedTs) {
+          const fallbackEnd = Math.min(rows.length, i + 6);
+          for (let j = i + 1; j < fallbackEnd; j++) {
+            if (!rows[j]?.data) continue;
+            try {
+              const olderGen = decodeGenerationMetadata(rows[j].data);
+              const olderTs = tryStepIndicesTs(olderGen.stepIndices);
+              if (olderTs) {
+                matchedTs = olderTs;
+                break;
+              }
+            } catch {
+              // 跳过损坏行
+            }
+          }
+        }
+        targetModelLastRequestMs = matchedTs;
+        break;
+      }
+    }
+
+    return {
+      ...baseResult,
+      targetModelSeen,
+      targetModelLastRequestMs,
+      targetModelLastCtxTokens
     };
   } catch {
     return null;

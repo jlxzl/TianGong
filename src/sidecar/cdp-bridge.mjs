@@ -10,6 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readQuotaSamples } from '../core/antigravity-db.mjs';
+import { readCacheStats } from '../core/cache-monitor.mjs';
 import { clearEvents, readEvents } from '../core/events.mjs';
 import {
   EFFORT_LABELS,
@@ -294,6 +295,9 @@ export function createCdpBridge(options = {}) {
   const onRefreshQuota = typeof options.onRefreshQuota === 'function'
     ? options.onRefreshQuota
     : null;
+  const onRefreshCacheStats = typeof options.onRefreshCacheStats === 'function'
+    ? options.onRefreshCacheStats
+    : null;
   const onRequestSelfRestart = typeof options.onRequestSelfRestart === 'function'
     ? options.onRequestSelfRestart
     : null;
@@ -348,6 +352,7 @@ export function createCdpBridge(options = {}) {
     });
     const events = readEvents({ dataDir, limit: 200 });
     const routingStats = readRoutingStats({ dataDir });
+    const cacheStats = readCacheStats({ dataDir, now });
     const totalSavedUsd = Number(
       events.reduce((sum, item) => sum + (Number(item.estimatedSavedUsd) || 0), 0).toFixed(2)
     );
@@ -363,6 +368,7 @@ export function createCdpBridge(options = {}) {
       events,
       totalSavedUsd,
       routingStats,
+      cacheStats,
       updateState,
       catalog: {
         models: MODEL_CATALOG,
@@ -565,17 +571,26 @@ export function createCdpBridge(options = {}) {
         });
 
       case 'panel.getState': {
-        if (onRefreshQuota) {
-          if (params?.refreshQuota === true) {
-            await Promise.resolve(onRefreshQuota({ force: true })).catch(() => {});
-          } else {
-            const initial = buildPanelStatePayload();
-            if (!initial.quota?.available) {
-              await Promise.resolve(onRefreshQuota({ force: false })).catch(() => {});
-              return buildPanelStatePayload();
-            }
-            return initial;
+        if (params?.refreshQuota === true) {
+          const tasks = [];
+          if (onRefreshQuota) {
+            tasks.push(Promise.resolve(onRefreshQuota({ force: true })).catch(() => {}));
           }
+          if (onRefreshCacheStats) {
+            tasks.push(Promise.resolve(onRefreshCacheStats()).catch(() => {}));
+          }
+          if (tasks.length > 0) {
+            await Promise.all(tasks);
+          }
+          return buildPanelStatePayload();
+        }
+        if (onRefreshQuota) {
+          const initial = buildPanelStatePayload();
+          if (!initial.quota?.available) {
+            await Promise.resolve(onRefreshQuota({ force: false })).catch(() => {});
+            return buildPanelStatePayload();
+          }
+          return initial;
         }
         return buildPanelStatePayload();
       }
@@ -619,10 +634,11 @@ export function createCdpBridge(options = {}) {
           rule: typeof params?.rule === 'string' ? params.rule : ''
         });
         const routingStats = readRoutingStats({ dataDir });
+        const cacheStats = readCacheStats({ dataDir });
         const totalSavedUsd = Number(
           events.reduce((sum, item) => sum + (Number(item.estimatedSavedUsd) || 0), 0).toFixed(2)
         );
-        return { events, totalSavedUsd, routingStats };
+        return { events, totalSavedUsd, routingStats, cacheStats };
       }
 
       case 'panel.clearEvents': {
@@ -636,12 +652,13 @@ export function createCdpBridge(options = {}) {
         } else {
           routingStats = readRoutingStats({ dataDir });
         }
+        const cacheStats = readCacheStats({ dataDir });
         const cleared = clearedEvents && clearedStats;
         const events = clearedEvents ? [] : readEvents({ dataDir, limit: 200 });
         const totalSavedUsd = clearedEvents
           ? 0
           : Number(events.reduce((sum, item) => sum + (Number(item.estimatedSavedUsd) || 0), 0).toFixed(2));
-        return { cleared, events, totalSavedUsd, routingStats };
+        return { cleared, events, totalSavedUsd, routingStats, cacheStats };
       }
 
       case 'panel.checkUpdate': {

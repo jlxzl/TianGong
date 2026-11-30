@@ -881,6 +881,10 @@ input[type="checkbox"][switch] {
   border-color: color-mix(in srgb, var(--success) 45%, var(--border-primary));
 }
 
+.stat-tile-warn {
+  border-color: color-mix(in srgb, var(--danger) 48%, var(--border-primary));
+}
+
 .stat-label {
   font-size: 0.75rem;
   font-weight: 600;
@@ -897,6 +901,10 @@ input[type="checkbox"][switch] {
 
 .stat-tile-accent .stat-value {
   color: var(--success);
+}
+
+.stat-tile-warn .stat-value {
+  color: var(--danger);
 }
 
 .stat-meta {
@@ -1033,7 +1041,8 @@ input[type="checkbox"][switch] {
 }
 
 .action-tag.act-deny,
-.action-tag.act-terminate {
+.action-tag.act-terminate,
+.action-tag.act-anomaly {
   border-color: var(--danger);
   color: var(--danger);
 }

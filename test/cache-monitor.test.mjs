@@ -1,0 +1,249 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+
+import {
+  getCacheStatsPath,
+  readCacheStats,
+  scanCacheTelemetryOnce,
+  startCacheMonitor
+} from '../src/core/cache-monitor.mjs';
+import { readEvents } from '../src/core/events.mjs';
+import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
+
+function createMonitorEnv() {
+  const root = mkdtempSync(join(tmpdir(), 'tg-cache-mon-'));
+  const dataDir = join(root, 'plugin_data');
+  const appDataDir = join(root, 'agy');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(join(appDataDir, 'conversations'), { recursive: true });
+  mkdirSync(join(appDataDir, 'brain'), { recursive: true });
+
+  return {
+    root,
+    dataDir,
+    appDataDir,
+    writeConvDb(convId, rows) {
+      const dbPath = join(appDataDir, 'conversations', `${convId}.db`);
+      const db = new DatabaseSync(dbPath);
+      db.exec(
+        'CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); ' +
+        'CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, metadata BLOB);'
+      );
+      for (const r of rows) {
+        db.prepare('INSERT OR REPLACE INTO gen_metadata VALUES (?, ?)').run(
+          r.idx,
+          buildGenMetadataBlob({
+            modelName: r.modelName,
+            inputTokens: r.inputTokens,
+            cacheReadTokens: r.cacheReadTokens,
+            outputTokens: r.outputTokens ?? 200,
+            stepIndex: r.stepIndex
+          })
+        );
+        if (r.stepIndex !== undefined && r.ts !== undefined) {
+          db.prepare('INSERT OR REPLACE INTO steps VALUES (?, ?)').run(
+            r.stepIndex,
+            buildStepMetadataBlob(r.ts)
+          );
+        }
+      }
+      db.close();
+    },
+    writeTranscript(convId, lines) {
+      const dir = join(appDataDir, 'brain', convId, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      const content = lines.map((l) => JSON.stringify(l)).join('\n') + '\n';
+      writeFileSync(join(dir, 'transcript.jsonl'), content, 'utf8');
+    },
+    cleanup() {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+}
+
+test('cache-monitor: 首轮豁免、24h/7d 加权命中率、切模型冷启动、大工具输出不误报与增量幂等', () => {
+  const env = createMonitorEnv();
+  const now = Date.now();
+  const min = 60 * 1000;
+  const hour = 60 * min;
+
+  try {
+    // 1. 历史会话（3 天前）：idx=0 首轮不计入分母，idx=1 计入 7d（80K/100K = 80%）
+    const ts3d = now - 3 * 24 * hour;
+    env.writeConvDb('conv-old-7d', [
+      { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 40000, cacheReadTokens: 0, stepIndex: 2, ts: ts3d },
+      { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 20000, cacheReadTokens: 80000, stepIndex: 4, ts: ts3d + min }
+    ]);
+
+    // 2. 当天 Orchestrator + 大工具输出会话：
+    // - idx=0 首轮 Neon (35K, cache=0)：不计入命中率且不报异常
+    // - idx=1 Neon 热命中 (10K in + 90K cache = 100K)
+    // - idx=2 首次切入 Hydrogen (80K in + 0 cache = 80K)：记 firstSwitchColdStarts，不报异常
+    // - idx=3 Hydrogen 正常大工具输出 (100K in + 100K cache = 200K, cache >= 80K*0.7)：不误报异常
+    const tsRecent = now - 20 * min;
+    env.writeConvDb('conv-orch-24h', [
+      { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 35000, cacheReadTokens: 0, stepIndex: 2, ts: tsRecent },
+      { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 10000, cacheReadTokens: 90000, stepIndex: 5, ts: tsRecent + min },
+      { idx: 2, modelName: 'Gemini 4 Hydrogen (High)', inputTokens: 80000, cacheReadTokens: 0, stepIndex: 8, ts: tsRecent + 2 * min },
+      { idx: 3, modelName: 'Gemini 4 Hydrogen (High)', inputTokens: 100000, cacheReadTokens: 100000, stepIndex: 10, ts: tsRecent + 3 * min }
+    ]);
+
+    const firstScan = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(firstScan.ok, true);
+    assert.equal(firstScan.newRecords, 6);
+    assert.equal(firstScan.newUnexpectedDrops, 0);
+
+    // 验证 24h 与 7d 加权命中率：
+    // 24h: (90K + 0 + 100K) / (100K + 80K + 200K) = 190 / 380 = 50.0%
+    // 7d:  (80K + 190K) / (100K + 380K) = 270 / 480 = 56.3% (56.25 -> 56.3)
+    const stats1 = firstScan.stats;
+    assert.equal(stats1.summary24h.calls, 3);
+    assert.equal(stats1.summary24h.totalInputTokens, 380000);
+    assert.equal(stats1.summary24h.cacheReadTokens, 190000);
+    assert.equal(stats1.summary24h.hitRatePct, 50.0);
+    assert.equal(stats1.summary24h.firstSwitchColdStarts, 1);
+    assert.equal(stats1.summary24h.unexpectedDrops, 0);
+
+    assert.equal(stats1.summary7d.calls, 4);
+    assert.equal(stats1.summary7d.totalInputTokens, 480000);
+    assert.equal(stats1.summary7d.cacheReadTokens, 270000);
+    assert.equal(stats1.summary7d.hitRatePct, 56.3);
+    assert.equal(readEvents({ dataDir: env.dataDir }).length, 0);
+
+    // 3. 幂等二次扫描：不重复计数
+    const secondScan = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 1000 });
+    assert.equal(secondScan.ok, true);
+    assert.equal(secondScan.newRecords, 0);
+    assert.equal(secondScan.stats.summary24h.calls, 3);
+    assert.equal(secondScan.stats.summary7d.calls, 4);
+
+    // 4. 增量追加 idx=4（Hydrogen 热缓存续跑 200K cache / 205K total）：仅增量统计第 4 条
+    env.writeConvDb('conv-orch-24h', [
+      { idx: 4, modelName: 'Gemini 4 Hydrogen (High)', inputTokens: 5000, cacheReadTokens: 200000, stepIndex: 12, ts: tsRecent + 4 * min }
+    ]);
+    const thirdScan = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 2000 });
+    assert.equal(thirdScan.newRecords, 1);
+    assert.equal(thirdScan.stats.summary24h.calls, 4);
+    assert.equal(thirdScan.stats.summary24h.totalInputTokens, 585000);
+    assert.equal(thirdScan.stats.summary24h.cacheReadTokens, 390000);
+    assert.equal(thirdScan.stats.summary24h.hitRatePct, 66.7);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('cache-monitor: 精准区分长闲置/重启/压缩失效 与 同模型短间隔突发掉 0 异常', () => {
+  const env = createMonitorEnv();
+  const now = Date.now();
+  const min = 60 * 1000;
+
+  try {
+    // 1. 长闲置（20 分钟 >= 15 分钟）掉 0 -> idleOrRestartDrops，不写异常
+    env.writeConvDb('conv-idle-drop', [
+      { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 60000, cacheReadTokens: 0, stepIndex: 2, ts: now - 30 * min },
+      { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 65000, cacheReadTokens: 0, stepIndex: 5, ts: now - 10 * min }
+    ]);
+
+    // 2. 短间隔（2 分钟）但 transcript 含 server restart -> idleOrRestartDrops，不写异常
+    env.writeConvDb('conv-restart-drop', [
+      { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 60000, cacheReadTokens: 0, stepIndex: 2, ts: now - 8 * min },
+      { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 62000, cacheReadTokens: 0, stepIndex: 6, ts: now - 6 * min }
+    ]);
+    env.writeTranscript('conv-restart-drop', [
+      { step_index: 2, type: 'PLANNER_RESPONSE', content: 'ok' },
+      { step_index: 4, type: 'SYSTEM_MESSAGE', content: '[Notice] All your subagents and background tasks have been stopped due to server restart.' },
+      { step_index: 6, type: 'PLANNER_RESPONSE', content: 'restarted' }
+    ]);
+
+    // 3. 短间隔（1 分钟）但 transcript 含 CHECKPOINT 压缩标记 -> idleOrRestartDrops，不写异常
+    env.writeConvDb('conv-compact-drop', [
+      { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 80000, cacheReadTokens: 0, stepIndex: 2, ts: now - 7 * min },
+      { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 55000, cacheReadTokens: 0, stepIndex: 5, ts: now - 6 * min }
+    ]);
+    env.writeTranscript('conv-compact-drop', [
+      { step_index: 2, type: 'PLANNER_RESPONSE', content: 'working' },
+      { step_index: 4, type: 'CHECKPOINT', content: '# Resuming from a compaction' },
+      { step_index: 5, type: 'PLANNER_RESPONSE', content: 'resumed' }
+    ]);
+
+    // 4. 真实突发掉 0：同模型、间隔 2.5 分钟、无重启/压缩、91K cache_read=0
+    env.writeConvDb('conv-unexpected-drop', [
+      { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 85000, cacheReadTokens: 0, stepIndex: 2, ts: now - 5 * min },
+      { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 3000, cacheReadTokens: 85000, stepIndex: 4, ts: now - 4 * min },
+      { idx: 2, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 91000, cacheReadTokens: 0, stepIndex: 7, ts: now - 1.5 * min }
+    ]);
+    env.writeTranscript('conv-unexpected-drop', [
+      { step_index: 2, type: 'PLANNER_RESPONSE', content: 'step 2' },
+      { step_index: 4, type: 'PLANNER_RESPONSE', content: 'step 4' },
+      { step_index: 5, type: 'USER_INPUT', content: '<USER_REQUEST>继续分析</USER_REQUEST>' },
+      { step_index: 7, type: 'PLANNER_RESPONSE', content: 'step 7' }
+    ]);
+
+    const res = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(res.ok, true);
+    assert.equal(res.newUnexpectedDrops, 1);
+    assert.equal(res.stats.summary24h.idleOrRestartDrops, 3);
+    assert.equal(res.stats.summary24h.unexpectedDrops, 1);
+    assert.ok(res.stats.summary24h.unexpectedWasteUsd > 0.2);
+
+    const events = readEvents({ dataDir: env.dataDir });
+    assert.equal(events.length, 1);
+    assert.equal(events[0].id, 'cache-drop-conv-une-2');
+    assert.equal(events[0].event, 'CacheMonitor');
+    assert.equal(events[0].rule, 'cache_unexpected_drop');
+    assert.equal(events[0].action, 'anomaly');
+    assert.equal(events[0].estimatedSavedUsd, 0, '缓存掉0损耗绝不能计入节省额');
+    assert.match(events[0].target, /Gemini 4 Neon \(XHigh\).*91K ctx/);
+    assert.match(events[0].reason, /2\.5 分钟/);
+
+    // 再次扫描不得重复写事件或重复累计
+    const resAgain = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 500 });
+    assert.equal(resAgain.newUnexpectedDrops, 0);
+    assert.equal(resAgain.stats.summary24h.unexpectedDrops, 1);
+    assert.equal(readEvents({ dataDir: env.dataDir }).length, 1);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('cache-monitor: 坏 JSON Fail-Open 与 startCacheMonitor 定时回调及停机清理', async () => {
+  const env = createMonitorEnv();
+  const now = Date.now();
+
+  try {
+    writeFileSync(getCacheStatsPath(env.dataDir), '{broken-cache-json', 'utf8');
+    const fallback = readCacheStats({ dataDir: env.dataDir, now });
+    assert.equal(fallback.version, 1);
+    assert.equal(fallback.summary24h.calls, 0);
+    assert.equal(fallback.summary24h.hitRatePct, null);
+
+    env.writeConvDb('conv-live', [
+      { idx: 0, modelName: 'Gemini 4 Hydrogen (High)', inputTokens: 30000, cacheReadTokens: 0, stepIndex: 1, ts: now - 120000 },
+      { idx: 1, modelName: 'Gemini 4 Hydrogen (High)', inputTokens: 4000, cacheReadTokens: 30000, stepIndex: 3, ts: now - 60000 }
+    ]);
+
+    const updates = [];
+    const monitor = startCacheMonitor({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      getSettings: () => ({ enabled: true, modules: { quotaGuard: { enabled: true } } }),
+      pollIntervalMs: 60_000,
+      initialDelayMs: 0,
+      onUpdated: (stats) => updates.push(stats)
+    });
+
+    const scanRes = await monitor.scanNow({ force: true, now });
+    monitor.stop();
+
+    assert.equal(scanRes.ok, true);
+    assert.ok(updates.length >= 1);
+    assert.equal(updates[updates.length - 1].summary24h.calls, 1);
+    assert.equal(updates[updates.length - 1].summary24h.hitRatePct, 88.2);
+  } finally {
+    env.cleanup();
+  }
+});

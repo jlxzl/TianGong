@@ -1,5 +1,18 @@
 # 更新日志（Changelog）
 
+## v0.7.0（2026-11-30）
+
+### Orchestrator 多模型切换兼容与已退役模型清理
+- **冷启动熔断改为按目标模型追踪最近预热时间**：`readLatestGeneration` 支持按 `targetModel` 回溯目标模型最近一次成功调用时间，`PreInvocation` 规则 8 不再因上一轮是另一模型而误判冷启动，消除单会话 Orchestrator 在上下文 `>=150K` 时的双模型切换误熔断，同时继续拦截大上下文首次切入未预热模型与单模型空闲过期。
+- **清理官方已退役模型目录**：从 `MODEL_CATALOG` 移除官方已退役的 `gemini-3.8-flash` 与 `gemini-4-argon`，并在 `LEGACY_PRICING` 中保留历史单价回退，确保既有历史事件与子代理轻量分流节省额估算不受影响。
+
+### Sidecar 增量缓存命中率与异常掉 0 监控
+- **低开销增量扫描与精准归因**：新增 `src/core/cache-monitor.mjs` 并接入 Native Bridge Sidecar，按最近修改时间增量扫描 `conversations/<id>.db` 计算 24h / 7d 滚动缓存命中率（统计持久化至 `${PLUGIN_DATA}/cache-stats.json`）；仅在同模型短间隔大上下文（`>=50K`）疑似缓存掉 0 时读取 `transcript.jsonl` 尾部 `128 KB` 排除服务端重启、上下文压缩与设置变更，仅将真实异常掉 0 写入 `events.jsonl`（`rule: "cache_unexpected_drop"`，`action: "anomaly"`，不计入节省额）。
+- **左侧栏主面板统计与实时推送修复**：在左侧栏天工面板「拦截日志」页签新增 24h 缓存命中率、7d 均值及异常掉 0 次数/浪费估算统计卡，并补齐 `CacheMonitor` / `anomaly` 筛选与中文标签；同步修复 `sidebar-panel.js` 订阅 `native.onEvent` 的双参回调签名缺陷，使 `quota-updated` 与 `cache-stats-updated` 实时事件正确驱动面板刷新。
+
+### 文档定位补充
+- 在 `rules/AGENTS.md` 与 `README.md` 补充单会话推荐官方 Orchestrator、多线协同 `/swarm` 主/子会话走天工单模型分层配表的简洁分工说明。
+
 ## v0.6.0（2026-11-30）
 
 ### 内置独立额度采集引擎（零第三方依赖）

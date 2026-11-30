@@ -138,7 +138,8 @@ test('MCP Server bundle & 左侧栏原生面板产物门禁：仅暴露 5 个 de
     assert.ok(templateHtml.includes('value="rolled-back"') && templateHtml.includes('value="failed"'), '日志筛选应包含 failed 与 rolled-back');
     assert.ok(templateHtml.includes('id="weekly-soft-pct"'), '设置面板应包含周限额软冻结线输入框');
     assert.equal(templateHtml.includes('id="max-review-rounds"'), false, '设置面板不应再保留带病放行的最大审改轮次输入框');
-    assert.ok(templateHtml.includes('events-stats-bar') && templateHtml.includes('id="stat-lightweight-count"') && templateHtml.includes('id="stat-blocked-count"') && templateHtml.includes('id="stat-total-saved"'), '拦截日志页签顶部应包含正反馈统计条');
+    assert.ok(templateHtml.includes('events-stats-bar') && templateHtml.includes('id="stat-lightweight-count"') && templateHtml.includes('id="stat-blocked-count"') && templateHtml.includes('id="stat-total-saved"') && templateHtml.includes('id="stat-cache-hit-rate"'), '拦截日志页签顶部应包含正反馈与缓存健康统计条');
+    assert.ok(templateHtml.includes('value="CacheMonitor"') && templateHtml.includes('value="anomaly"'), '日志筛选应包含 CacheMonitor 与 anomaly');
     assert.equal(/<script\b/i.test(templateHtml), false, '静态模板禁止包含 script 标签');
     assert.equal(/<link[^>]+href=["']https?:/i.test(templateHtml), false, '静态模板禁止外链样式表');
     assert.equal(/\sonclick=/i.test(templateHtml), false, '静态模板禁止内联 onclick 处理器');
@@ -199,6 +200,7 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.match(agentsMd, />500 行/);
   assert.match(agentsMd, /3,500/);
   assert.match(agentsMd, /@coordinator/);
+  assert.match(agentsMd, /Orchestrator/);
   assert.match(agentsMd, /Wave 0/);
   assert.match(agentsMd, /workspace: "inherit"/);
   assert.match(agentsMd, /workspace: "share"/);

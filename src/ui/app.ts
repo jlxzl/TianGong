@@ -25,6 +25,7 @@ export interface MountedTianGongPanel {
   selectTab: (tabId: string) => void;
   refresh: () => Promise<void>;
   updateQuota: (quota: QuotaSnapshot | null) => void;
+  updateCacheStats: (stats: CacheStatsSnapshot | null) => void;
   hasOpenDialog: () => boolean;
 }
 
@@ -73,6 +74,24 @@ interface RoutingStats {
   };
   estimatedSavedUsd: number;
   updatedAt: number;
+}
+
+interface CacheSummary {
+  calls: number;
+  totalInputTokens: number;
+  cacheReadTokens: number;
+  hitRatePct: number | null;
+  unexpectedDrops: number;
+  unexpectedWasteUsd: number;
+  idleOrRestartDrops: number;
+  firstSwitchColdStarts: number;
+}
+
+interface CacheStatsSnapshot {
+  version: number;
+  updatedAt: number;
+  summary24h: CacheSummary;
+  summary7d: CacheSummary;
 }
 
 interface ServerRuntimeState {
@@ -169,6 +188,7 @@ const RULE_LABELS: Record<string, string> = {
   quota_child_brake: '子会话低配额紧急刹车',
   quota_child_soft_brake: '子会话低配额预警刹车',
   stop_require_review_loop: '未审查防偷懒门禁',
+  cache_unexpected_drop: '同模型缓存突发掉 0',
   auto_update: '后台自动更新'
 };
 
@@ -179,6 +199,7 @@ const ACTION_LABELS: Record<string, string> = {
   terminate: '熔断',
   inject: '提示',
   continue: '续跑',
+  anomaly: '异常',
   updated: '已热更新',
   failed: '失败',
   'rolled-back': '已回滚'
@@ -306,6 +327,7 @@ let currentRoutingStats: RoutingStats = {
   estimatedSavedUsd: 0,
   updatedAt: 0
 };
+let currentCacheStats: CacheStatsSnapshot | null = null;
 let eventsRefreshSeq = 0;
 let currentUpdateState: any = null;
 let currentRepositoryUrl = 'https://github.com/jlxzl/TianGong';
@@ -809,6 +831,34 @@ function formatTime(ts: number): string {
   return `${mm}-${dd} ${hh}:${mi}:${ss}`;
 }
 
+function renderCacheStatsTile() {
+  const tile = shadowRoot.getElementById('stat-cache-tile');
+  const valueEl = shadowRoot.getElementById('stat-cache-hit-rate');
+  const metaEl = shadowRoot.getElementById('stat-cache-breakdown');
+  if (!tile || !valueEl || !metaEl) return;
+
+  const s24 = currentCacheStats?.summary24h;
+  const s7d = currentCacheStats?.summary7d;
+  const calls24 = Number(s24?.calls) || 0;
+  const hit24 = typeof s24?.hitRatePct === 'number' ? s24.hitRatePct : null;
+  const hit7d = typeof s7d?.hitRatePct === 'number' ? s7d.hitRatePct : null;
+  const drops24 = Number(s24?.unexpectedDrops) || 0;
+  const waste24 = Number(s24?.unexpectedWasteUsd) || 0;
+
+  if (calls24 === 0 || hit24 === null) {
+    valueEl.textContent = '-';
+    metaEl.textContent = hit7d !== null ? `24h 暂无调用 · 7d ${hit7d.toFixed(1)}%` : '24h 暂无采样 · 7d -';
+    tile.classList.remove('stat-tile-warn');
+    return;
+  }
+
+  valueEl.textContent = `${hit24.toFixed(1)}%`;
+  const dropText = drops24 > 0 ? `掉0 ${drops24}次 ($${waste24.toFixed(2)})` : '掉0 0次';
+  const sevenDayText = hit7d !== null ? `7d ${hit7d.toFixed(1)}%` : '7d -';
+  metaEl.textContent = `${dropText} · ${sevenDayText}`;
+  tile.classList.toggle('stat-tile-warn', drops24 > 0 || hit24 < 70);
+}
+
 function renderEventStats() {
   const routes = Number(currentRoutingStats?.lightweightRoutes) || 0;
   const hydrogenCount = Number(currentRoutingStats?.byFamily?.hydrogen) || 0;
@@ -827,7 +877,9 @@ function renderEventStats() {
     } else if (item.action === 'inject' || item.action === 'continue') {
       noticeCount += 1;
     }
-    guardSavedUsd += Number(item.estimatedSavedUsd) || 0;
+    if (item.action !== 'anomaly') {
+      guardSavedUsd += Number(item.estimatedSavedUsd) || 0;
+    }
   }
 
   const totalSavedUsd = routeSavedUsd + guardSavedUsd;
@@ -837,6 +889,7 @@ function renderEventStats() {
   $('stat-blocked-breakdown').textContent = `改写 ${overwriteCount} / 提醒 ${noticeCount}`;
   $('stat-total-saved').textContent = `$${totalSavedUsd.toFixed(2)}`;
   $('stat-saved-breakdown').textContent = `轻量分流 $${routeSavedUsd.toFixed(2)} + 缓存防护 $${guardSavedUsd.toFixed(2)}`;
+  renderCacheStatsTile();
 }
 
 async function refreshEventsQuietly() {
@@ -851,6 +904,9 @@ async function refreshEventsQuietly() {
     }
     if (sc?.routingStats && typeof sc.routingStats === 'object') {
       currentRoutingStats = sc.routingStats;
+    }
+    if (sc?.cacheStats && typeof sc.cacheStats === 'object') {
+      currentCacheStats = sc.cacheStats;
     }
     renderEvents();
   } catch {
@@ -871,7 +927,10 @@ function renderEvents() {
   });
 
   $('events-count-badge').textContent = String(currentEvents.length);
-  const savedSum = filtered.reduce((acc, item) => acc + (Number(item.estimatedSavedUsd) || 0), 0);
+  const savedSum = filtered.reduce(
+    (acc, item) => acc + (item.action !== 'anomaly' ? (Number(item.estimatedSavedUsd) || 0) : 0),
+    0
+  );
   $('events-summary').textContent = `当前筛选 ${filtered.length} 条 | 缓存防护节省 $${savedSum.toFixed(2)}`;
 
   const tbody = $('events-tbody');
@@ -915,7 +974,9 @@ function renderEvents() {
     tdReason.textContent = item.reason || '-';
 
     const tdSaved = document.createElement('td');
-    tdSaved.textContent = item.estimatedSavedUsd > 0 ? `$${item.estimatedSavedUsd.toFixed(2)}` : '-';
+    tdSaved.textContent = item.action !== 'anomaly' && item.estimatedSavedUsd > 0
+      ? `$${item.estimatedSavedUsd.toFixed(2)}`
+      : '-';
 
     tr.append(thTime, tdEvent, tdRule, tdTarget, tdReason, tdSaved);
     tbody.appendChild(tr);
@@ -933,7 +994,9 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
   if (sc.updateState || sc.version) {
     renderUpdateState(sc.updateState, sc.version);
   }
-  const hasEventsPayload = Array.isArray(sc.events) || Boolean(sc.routingStats && typeof sc.routingStats === 'object');
+  const hasEventsPayload = Array.isArray(sc.events) ||
+    Boolean(sc.routingStats && typeof sc.routingStats === 'object') ||
+    Boolean(sc.cacheStats && typeof sc.cacheStats === 'object');
   if (hasEventsPayload) {
     const canApplyEvents = opts.expectedEventsSeq !== undefined
       ? opts.expectedEventsSeq === eventsRefreshSeq
@@ -944,6 +1007,9 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
       }
       if (sc.routingStats && typeof sc.routingStats === 'object') {
         currentRoutingStats = sc.routingStats;
+      }
+      if (sc.cacheStats && typeof sc.cacheStats === 'object') {
+        currentCacheStats = sc.cacheStats;
       }
       if (Array.isArray(sc.events)) {
         currentEvents = sc.events;
@@ -1820,7 +1886,7 @@ $('btn-reset-defaults').addEventListener('click', async () => {
 });
 
 $('btn-clear-events').addEventListener('click', async () => {
-  const ok = await confirmAction('清空拦截日志', '确定清空全部历史拦截与守护记录吗？此操作仅清除拦截明细，保留轻量角色分流累计统计，且不可撤销。');
+  const ok = await confirmAction('清空拦截日志', '确定清空全部历史拦截与守护记录吗？此操作仅清除拦截明细，保留轻量分流与缓存命中累计统计，且不可撤销。');
   if (!ok) return;
   const clearSeq = ++eventsRefreshSeq;
   try {
@@ -1833,6 +1899,9 @@ $('btn-clear-events').addEventListener('click', async () => {
     currentEvents = Array.isArray(sc.events) ? sc.events : [];
     if (sc?.routingStats && typeof sc.routingStats === 'object') {
       currentRoutingStats = sc.routingStats;
+    }
+    if (sc?.cacheStats && typeof sc.cacheStats === 'object') {
+      currentCacheStats = sc.cacheStats;
     }
     renderEvents();
     setStatus('已清空拦截日志');
@@ -1998,6 +2067,12 @@ return {
   refresh: () => refreshAll(),
   updateQuota: (quota: QuotaSnapshot | null) => {
     if (!disposed) renderQuota(quota);
+  },
+  updateCacheStats: (stats: CacheStatsSnapshot | null) => {
+    if (!disposed) {
+      currentCacheStats = stats;
+      renderCacheStatsTile();
+    }
   },
   hasOpenDialog
 };

@@ -57,18 +57,50 @@ export function handlePreInvocation(payload, ctx) {
     !hasEscapeHatch(lastUserInput, '#force') &&
     conversationId
   ) {
-    const latestGen = readLatestGeneration(conversationId, { appDataDir });
+    const latestGen = readLatestGeneration(conversationId, {
+      appDataDir,
+      targetModel: payload.modelName
+    });
     if (latestGen && latestGen.ctxTokens >= qg.cacheProtection.coldStartMinCtxTokens) {
       const idleMinutes = latestGen.lastRequestMs
         ? (now - latestGen.lastRequestMs) / 60000
         : 0;
-      const isIdleExpired = idleMinutes > qg.cacheProtection.coldStartIdleMinutes;
+      const isGlobalIdleExpired = idleMinutes > qg.cacheProtection.coldStartIdleMinutes;
       const allow3pModelChange = isThirdPartyModel(String(payload.modelName || '')) &&
         hasEscapeHatch(lastUserInput, '#allow-3p');
-      const isModelChanged = !allow3pModelChange &&
+      const isDiffFromLatest = !allow3pModelChange &&
         isDifferentNormalizedModel(latestGen.modelName, payload.modelName);
 
-      if (isIdleExpired || isModelChanged) {
+      const triggers = [];
+      let eventTag = '';
+
+      if (!isDiffFromLatest) {
+        if (isGlobalIdleExpired) {
+          triggers.push(`距上次请求已闲置 ${Math.round(idleMinutes)} 分钟（超过 ${qg.cacheProtection.coldStartIdleMinutes} 分钟缓存过期线）`);
+          eventTag = `闲置 ${Math.round(idleMinutes)}m`;
+        }
+      } else if (latestGen.targetModelSeen === true) {
+        const targetIdleMinutes = latestGen.targetModelLastRequestMs
+          ? (now - latestGen.targetModelLastRequestMs) / 60000
+          : Infinity;
+        if (targetIdleMinutes > qg.cacheProtection.coldStartIdleMinutes) {
+          const idleDesc = Number.isFinite(targetIdleMinutes)
+            ? `已闲置 ${Math.round(targetIdleMinutes)} 分钟（超过 ${qg.cacheProtection.coldStartIdleMinutes} 分钟缓存过期线）`
+            : '上次预热时间未知（保守按缓存过期拦截）';
+          triggers.push(`目标模型 ${formatShortModelDisplay(payload.modelName)} 距上次在本会话预热${idleDesc}`);
+          eventTag = Number.isFinite(targetIdleMinutes)
+            ? `目标模型闲置 ${Math.round(targetIdleMinutes)}m`
+            : '目标模型过期';
+        }
+      } else {
+        if (isGlobalIdleExpired) {
+          triggers.push(`距上次请求已闲置 ${Math.round(idleMinutes)} 分钟（超过 ${qg.cacheProtection.coldStartIdleMinutes} 分钟缓存过期线）`);
+        }
+        triggers.push(`模型变更（上次 ${formatShortModelDisplay(latestGen.modelName)} → 首次切入 ${formatShortModelDisplay(payload.modelName)}，将触发全量冷启动）`);
+        eventTag = '模型变更';
+      }
+
+      if (triggers.length > 0) {
         const hierarchy = getHierarchy();
         // 非顶层子会话（Swarm worker / 子代理 / 工作流子智能体）无法由用户输入 #force，
         // 若在此硬 terminate 会造成主会话 #force 切 worker 模型或低配额收口唤醒时永久死锁
@@ -78,13 +110,6 @@ export function handlePreInvocation(payload, ctx) {
             payload.modelName || latestGen.modelName
           );
           const ctxK = Math.round(latestGen.ctxTokens / 1000);
-          const triggers = [];
-          if (isIdleExpired) {
-            triggers.push(`距上次请求已闲置 ${Math.round(idleMinutes)} 分钟（超过 ${qg.cacheProtection.coldStartIdleMinutes} 分钟缓存过期线）`);
-          }
-          if (isModelChanged) {
-            triggers.push(`模型变更（上次 ${formatShortModelDisplay(latestGen.modelName)} → 本次 ${formatShortModelDisplay(payload.modelName)}）`);
-          }
 
           const userMessage = [
             '【天工冷启动熔断】已拦截本次模型 API 调用，防止大上下文缓存失效触发 20 倍未命中输入计费：',
@@ -100,7 +125,7 @@ export function handlePreInvocation(payload, ctx) {
             rule: 'cold_start_breaker',
             action: 'terminate',
             conversationId,
-            target: `${ctxK}K ctx (${isModelChanged ? '模型变更' : `闲置 ${Math.round(idleMinutes)}m`})`,
+            target: `${ctxK}K ctx (${eventTag})`,
             reason: triggers.join('；'),
             estimatedSavedUsd: cost.extraWasteUsd
           }, { dataDir });

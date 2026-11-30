@@ -1198,6 +1198,7 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
   const openedExternal = [];
   let settingsSyncCalls = 0;
   const quotaRefreshCalls = [];
+  const cacheRefreshCalls = [];
   const supervisor = createServerSupervisor({ dataDir });
   const bridge = createCdpBridge({
     dataDir,
@@ -1207,6 +1208,9 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
     pollIntervalMs: 100,
     openUrlFn: async (u) => { openedExternal.push(u); },
     onSettingsUpdated: () => { settingsSyncCalls += 1; },
+    onRefreshCacheStats: async () => {
+      cacheRefreshCalls.push(true);
+    },
     onRefreshQuota: async (opts) => {
       quotaRefreshCalls.push(Boolean(opts?.force));
       const now = Date.now();
@@ -1250,30 +1254,34 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
     assert.equal(stateMsg.ok, true);
     assert.equal(stateMsg.result.settings.autoUpdate.autoCheckOnStart, true);
     assert.equal(stateMsg.result.routingStats.lightweightRoutes, 2);
+    assert.equal(stateMsg.result.cacheStats.version, 1);
+    assert.equal(stateMsg.result.cacheStats.summary24h.calls, 0);
     assert.equal(stateMsg.result.events.length, 1);
     assert.equal(stateMsg.result.quota.available, true);
     assert.equal(stateMsg.result.quota.fiveHour.remainingPct, 62);
     assert.deepEqual(quotaRefreshCalls, [false]);
+    assert.deepEqual(cacheRefreshCalls, []);
 
-    // 显式 refreshQuota: true 应触发强制采样并立即返回最新百分比
+    // 显式 refreshQuota: true 应触发强制采样与缓存监测刷新并立即返回最新百分比
     const refreshedStateMsg = await invokeRpc('p-state-refresh', 'panel.getState', { refreshQuota: true });
     assert.equal(refreshedStateMsg.ok, true);
     assert.equal(refreshedStateMsg.result.quota.fiveHour.remainingPct, 41);
     assert.deepEqual(quotaRefreshCalls, [false, true]);
+    assert.deepEqual(cacheRefreshCalls, [true]);
 
     const saveMsg = await invokeRpc('p-save-1', 'panel.saveSettings', {
       patch: {
         modules: {
           quotaGuard: {
             quota: { singleSession5hWindDownPct: 4 },
-            modelRouting: { roles: { monitor: 'gemini-3.8-flash-low' } }
+            modelRouting: { roles: { monitor: 'gemini-4-hydrogen-medium' } }
           }
         }
       }
     });
     assert.equal(saveMsg.ok, true);
     assert.equal(saveMsg.result.settings.modules.quotaGuard.quota.singleSession5hWindDownPct, 4);
-    assert.equal(saveMsg.result.settings.modules.quotaGuard.modelRouting.roles.monitor, 'gemini-3.8-flash-low');
+    assert.equal(saveMsg.result.settings.modules.quotaGuard.modelRouting.roles.monitor, 'gemini-4-hydrogen-medium');
     assert.equal(settingsSyncCalls, 1);
 
     const resetMsg = await invokeRpc('p-reset-1', 'panel.resetSettings', {});
@@ -1285,11 +1293,24 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
     assert.equal(eventsMsg.ok, true);
     assert.equal(eventsMsg.result.events.length, 1);
     assert.equal(eventsMsg.result.totalSavedUsd, 1.25);
+    assert.equal(eventsMsg.result.cacheStats.version, 1);
 
     const clearDefault = await invokeRpc('p-clear-1', 'panel.clearEvents', {});
     assert.equal(clearDefault.ok, true);
     assert.equal(clearDefault.result.cleared, true);
     assert.equal(clearDefault.result.routingStats.lightweightRoutes, 2, '默认清空日志应保留合规轻量分流统计');
+    assert.equal(clearDefault.result.cacheStats.version, 1);
+
+    await bridge.broadcastEvent('cache-stats-updated', {
+      version: 1,
+      updatedAt: Date.now(),
+      summary24h: { calls: 4, totalInputTokens: 200000, cacheReadTokens: 184000, hitRatePct: 92.0, unexpectedDrops: 0, unexpectedWasteUsd: 0, idleOrRestartDrops: 0, firstSwitchColdStarts: 0 },
+      summary7d: { calls: 4, totalInputTokens: 200000, cacheReadTokens: 184000, hitRatePct: 92.0, unexpectedDrops: 0, unexpectedWasteUsd: 0, idleOrRestartDrops: 0, firstSwitchColdStarts: 0 }
+    });
+    const pushCacheEvt = await waitFor(() => mockCdp.receivedCommands.find(
+      (c) => c.method === 'Runtime.evaluate' && String(c.params?.expression || '').includes('cache-stats-updated')
+    ));
+    assert.ok(pushCacheEvt);
 
     const clearAll = await invokeRpc('p-clear-2', 'panel.clearEvents', { resetRoutingStats: true });
     assert.equal(clearAll.ok, true);
@@ -1735,9 +1756,25 @@ test('sidebar-panel: 左侧栏常驻入口（解耦总开关）、首选原生�
     assert.ok(overlay.shadowRoot, '主面板应封装在 ShadowRoot 内部');
     assert.ok(overlay.shadowRoot.getElementById('global-enabled'), 'ShadowRoot 内应渲染全局总开关');
     assert.ok(overlay.shadowRoot.getElementById('weekly-soft-pct'), 'ShadowRoot 内应渲染周限额软冻结线输入框');
+    assert.ok(overlay.shadowRoot.getElementById('stat-cache-hit-rate'), 'ShadowRoot 内应渲染 24h 缓存命中率统计卡');
     assert.ok(overlay.shadowRoot.getElementById('btn-update-action'), 'ShadowRoot 内应渲染更新操作按钮');
     assert.equal(fbNavBtn.getAttribute('aria-current'), 'page');
     await waitFor(() => fbCalls.some((c) => c.method === 'panel.getState'));
+
+    // 推送 cache-stats-updated 事件应实时更新 ShadowRoot 缓存统计卡
+    fbSandbox.__tiangongReceive({
+      type: 'event',
+      event: 'cache-stats-updated',
+      payload: {
+        version: 1,
+        updatedAt: Date.now(),
+        summary24h: { calls: 10, totalInputTokens: 500000, cacheReadTokens: 465000, hitRatePct: 93.0, unexpectedDrops: 1, unexpectedWasteUsd: 0.25, idleOrRestartDrops: 0, firstSwitchColdStarts: 0 },
+        summary7d: { calls: 20, totalInputTokens: 1000000, cacheReadTokens: 915000, hitRatePct: 91.5, unexpectedDrops: 1, unexpectedWasteUsd: 0.25, idleOrRestartDrops: 0, firstSwitchColdStarts: 0 }
+      }
+    });
+    assert.equal(overlay.shadowRoot.getElementById('stat-cache-hit-rate').textContent, '93.0%');
+    assert.match(overlay.shadowRoot.getElementById('stat-cache-breakdown').textContent, /掉0 1次.*7d 91\.5%/);
+    assert.equal(overlay.shadowRoot.getElementById('stat-cache-tile').classList.contains('stat-tile-warn'), true);
 
     // 按 Escape 关闭降级覆层
     for (const fn of domFallback.winListeners.get('keydown') || []) {
