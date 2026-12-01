@@ -1,5 +1,22 @@
 # 更新日志（Changelog）
 
+## v0.8.0（2026-12-02）
+
+### 全链路上下文洞察与缓存重建文件级归因
+- **跨会话全局「上下文洞察」首屏总览**：整合进左侧栏唯一「天工」面板（`/tiangong` 首个默认页签），聚合展示 `1d / 7d / 30d` 与单日维度的 KPI 统计（计费 Token、预估成本、缓存命中率、异常掉缓存浪费、活跃时长）、每日用量与费用成对柱状图、8 周 56 天活动热力图（点击某天联动筛选）、技能加载 / 工具调用 / 命令执行排行、纯 SVG 上下文组成环形图、模型分布、工作区筛选与会话卡片（支持通过宿主 Router 一键跳转 `/c/<id>`）。
+- **跨会话增量账本与 SQLite WAL 组合水位**：新增 `src/core/context-ledger.mjs`，沿用低开销增量水位扫描（结合 `.db` 与 `.db-wal` 组合水位并兼容 0 字节占位）与按字节偏移的 `transcript.jsonl` 增量提取，持久化最近 400 天日桶与 300 条会话精简头摘要至 `${PLUGIN_DATA}/context-ledger.json`，不缓存大文本正文。
+- **缓存重建 11 类精确文件级归因**：新增 `src/core/prefix-fingerprint.mjs` 并联动 `cache-monitor.mjs` 与单会话剖析，追踪全局/插件/工作区规则、`SKILL.md` frontmatter、`config.json` 与 `mcp_config.json` 的轻量 SHA256 指纹时间线（保留 7 天 / 500 条），在同模型短间隔缓存骤降或掉 0 时精准定位触发变更的具体文件，并与模型/模式切换、上下文压缩、闲置超 TTL、服务端重启、长会话图片附件及上游缓存驱逐明确区分。
+
+### 会话级三 Tab（对话 / 上下文 / 编队）、CDP 实时订阅与停靠预览
+- **零破坏会话顶部三 Tab**：新增 `src/sidecar/session-tabs.js`，在会话页顶栏挂载极简原生分段胶囊 `对话 | 上下文 | 编队`（缺失顶栏锚点时自动 Fail-Open 降级至右侧 Overview 面板顶部），切入「上下文」或「编队」时仅通过独立 Shadow DOM 绝对定位覆层展示，绝不卸载、移动或修改 React 原生聊天节点，切回「对话」100% 保留流式回复、草稿与滚动位置；同步支持 `ResizeObserver` 边界跟随、切会话自动复位及设置项微调。
+- **单会话「上下文」深度剖析视图**：新增 `src/core/session-detail.mjs` 与 `src/ui/session-context-view.ts`，按需读取指定会话数据库与日志（内置 16 会话 LRU 缓存），提供 Stats 三卡（含精确 `thinkingTokens[9]` / `answerTokens[10]` 与 TTFT/流式耗时拆分）、服务端权威上下文构成条（诚实拆分「本机规则与插件前缀」与「宿主内置底座」）、Step/Turn + Total/Delta 双向时间线与缩放/事件旗标/3 行步骤摘要、上下文浏览器（分类折叠、DNA 倒排平铺、`+/-` 轮次 diff、按需流式扫描 `transcript_full.jsonl` 还原完整全文与安全纯 DOM Raw/Markdown 切换）、文件活动（显式工具读写与增删行数估算）及命令执行程序分布。
+- **多 Agent「编队」家族视图与 CDP Redux 实时联动**：新增 `src/core/fleet-view.mjs` 与 `src/ui/session-fleet-view.ts`，聚合祖先、当前会话与多层 Swarm Worker / 子代理家族树，提供 Agent 网络拓扑与 SVG 谱系连线、跨 Agent 协作泳道（排序、搜索与收起安静泳道）、Swarm 任务板（`.system_generated/swarm/plan.json` 与 `swarm/plan.json`）依赖高亮与事件检查；前端通过 React Fiber 订阅宿主 Redux Store（320ms 节流）实时驱动 Tab 成员角标、运行脉冲与卡片步数更新。
+- **安全只读停靠预览抽屉**：经由 `insights.previewFile` RPC 在覆层右侧停靠抽屉（窄屏自动切浮层）直接预览工作区代码（带行号）、Markdown、会话图片附件或并排查看子 Agent 实时摘要并一键跳转；严格执行会话绑定工作区校验、`isSafeConversationId` 合法性校验、`realpathSync` 符号链接/目录穿越阻断、`brain/<id>` 直接子目录纵深防御、远端 URI 拦截与 8MB 出站响应保护。
+
+### 极简线框本体图标与零缓存影响保障
+- **天工本体图标焕新**：重做 `assets/logo.svg` 为极简单色圆角线框浑天仪图形，外置文件内置 `@media (prefers-color-scheme: dark)` 浅深双主题自适应描边，内联侧栏/面板/Tab 入口由构建期派生纯净 `currentColor` 1.5px 线框 AST，对齐 Antigravity 原生 Lucide 视觉美学。
+- **零 Prompt Cache 影响**：本次未改动 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter、`mcp_config.json` 与 MCP 对外工具清单，对现存活跃会话前缀缓存零影响，同大版本支持空闲静默热更新。
+
 ## v0.7.1（2026-12-01）
 
 ### 概览面板服务器列表稳定性修复
