@@ -256,6 +256,34 @@ import { mountTianGongPanel } from '../ui/app.ts';
     }
   }
 
+  function navigateToConversation(conversationId) {
+    if (disposed) return;
+    const cleanId = String(conversationId || '').trim();
+    if (!cleanId) return;
+    const nextPath = '/c/' + cleanId;
+    if (fallbackOpen) {
+      closeFallbackOverlay();
+    }
+    const router = findHostRouter();
+    if (router && typeof router.navigate === 'function') {
+      void Promise.resolve(router.navigate({ to: nextPath }))
+        .then(() => {
+          syncNavActiveClass();
+        })
+        .catch(() => {
+          if (typeof location !== 'undefined') {
+            location.pathname = nextPath;
+          }
+          syncNavActiveClass();
+        });
+      return;
+    }
+    if (typeof location !== 'undefined') {
+      location.pathname = nextPath;
+    }
+    syncNavActiveClass();
+  }
+
   function mountPanelInto(hostEl) {
     const instance = mountTianGongPanel(hostEl, {
       callHost: (method, params, timeoutMs) => native.callHost(method, params, timeoutMs),
@@ -263,7 +291,8 @@ import { mountTianGongPanel } from '../ui/app.ts';
       stylesCss: STYLES_CSS,
       version: VERSION,
       initialTheme: detectHostTheme(),
-      onUpdateStateChange: updateSidebarBadge
+      onUpdateStateChange: updateSidebarBadge,
+      onNavigateConversation: navigateToConversation
     });
     mountedPanel = instance;
     return instance;
@@ -730,6 +759,12 @@ import { mountTianGongPanel } from '../ui/app.ts';
       if (name === 'cache-stats-updated') {
         if (mountedPanel && typeof mountedPanel.updateCacheStats === 'function') {
           mountedPanel.updateCacheStats(data || null);
+        }
+        return;
+      }
+      if (name === 'insights-updated') {
+        if (mountedPanel && typeof mountedPanel.notifyInsightsUpdated === 'function') {
+          mountedPanel.notifyInsightsUpdated();
         }
       }
     });

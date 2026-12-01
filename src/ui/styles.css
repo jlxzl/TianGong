@@ -1469,3 +1469,1241 @@ input[type="checkbox"][switch] {
   text-align: center;
   padding: 2rem 0.5rem;
 }
+
+/* ============================================================================
+ * 跨会话「上下文洞察」总览视图 (.tg-ov-*)
+ * ============================================================================ */
+
+.tg-ov-mount {
+  min-inline-size: 0;
+}
+
+.tg-ov-root {
+  --tg-ov-tone-indigo: #4f46e5;
+  --tg-ov-tone-slate: #64748b;
+  --tg-ov-tone-blue: #2563eb;
+  --tg-ov-tone-amber: #d97706;
+  --tg-ov-tone-violet: #7c3aed;
+  --tg-ov-tone-purple: #9333ea;
+  --tg-ov-tone-emerald: #059669;
+  --tg-ov-tone-cyan: #0891b2;
+  --tg-ov-tone-rose: #e11d48;
+  --tg-ov-tone-muted: #cbd5e1;
+
+  --tg-ov-heat-0: var(--bg-tertiary);
+  --tg-ov-heat-1: #bfdbfe;
+  --tg-ov-heat-2: #60a5fa;
+  --tg-ov-heat-3: #2563eb;
+  --tg-ov-heat-4: #1e40af;
+
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+  min-inline-size: 0;
+}
+
+@media (prefers-color-scheme: dark) {
+  .tg-ov-root {
+    --tg-ov-tone-indigo: #818cf8;
+    --tg-ov-tone-slate: #94a3b8;
+    --tg-ov-tone-blue: #60a5fa;
+    --tg-ov-tone-amber: #fbbf24;
+    --tg-ov-tone-violet: #a78bfa;
+    --tg-ov-tone-purple: #c084fc;
+    --tg-ov-tone-emerald: #34d399;
+    --tg-ov-tone-cyan: #22d3ee;
+    --tg-ov-tone-rose: #fb7185;
+    --tg-ov-tone-muted: #334155;
+
+    --tg-ov-heat-1: #1e3a5f;
+    --tg-ov-heat-2: #1d4ed8;
+    --tg-ov-heat-3: #3b82f6;
+    --tg-ov-heat-4: #93c5fd;
+  }
+}
+
+.tg-panel-surface[data-theme="light"] .tg-ov-root {
+  --tg-ov-tone-indigo: #4f46e5;
+  --tg-ov-tone-slate: #64748b;
+  --tg-ov-tone-blue: #2563eb;
+  --tg-ov-tone-amber: #d97706;
+  --tg-ov-tone-violet: #7c3aed;
+  --tg-ov-tone-purple: #9333ea;
+  --tg-ov-tone-emerald: #059669;
+  --tg-ov-tone-cyan: #0891b2;
+  --tg-ov-tone-rose: #e11d48;
+  --tg-ov-tone-muted: #cbd5e1;
+
+  --tg-ov-heat-1: #bfdbfe;
+  --tg-ov-heat-2: #60a5fa;
+  --tg-ov-heat-3: #2563eb;
+  --tg-ov-heat-4: #1e40af;
+}
+
+.tg-panel-surface[data-theme="dark"] .tg-ov-root {
+  --tg-ov-tone-indigo: #818cf8;
+  --tg-ov-tone-slate: #94a3b8;
+  --tg-ov-tone-blue: #60a5fa;
+  --tg-ov-tone-amber: #fbbf24;
+  --tg-ov-tone-violet: #a78bfa;
+  --tg-ov-tone-purple: #c084fc;
+  --tg-ov-tone-emerald: #34d399;
+  --tg-ov-tone-cyan: #22d3ee;
+  --tg-ov-tone-rose: #fb7185;
+  --tg-ov-tone-muted: #334155;
+
+  --tg-ov-heat-1: #1e3a5f;
+  --tg-ov-heat-2: #1d4ed8;
+  --tg-ov-heat-3: #3b82f6;
+  --tg-ov-heat-4: #93c5fd;
+}
+
+.tg-ov-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 14px;
+  block-size: 14px;
+  flex: none;
+}
+
+.tg-ov-icon svg {
+  inline-size: 14px;
+  block-size: 14px;
+  display: block;
+}
+
+@keyframes tg-ov-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.tg-ov-btn.is-spinning .tg-ov-icon svg {
+  animation: tg-ov-spin 0.9s linear infinite;
+}
+
+@keyframes tg-ov-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.82);
+  }
+}
+
+/* 工具栏 */
+.tg-ov-toolbar {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: 12px;
+  padding: 0.75rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.tg-ov-toolbar-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.tg-ov-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+.tg-ov-title {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.tg-ov-updated {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-date-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.14rem 0.45rem 0.14rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-size: 0.76rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-date-chip[hidden] {
+  display: none;
+}
+
+.tg-ov-chip-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 18px;
+  block-size: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.tg-ov-chip-clear:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.tg-ov-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.tg-ov-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+  gap: 2px;
+}
+
+.tg-ov-seg-btn {
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.24rem 0.62rem;
+  min-block-size: 26px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tg-ov-seg-btn:hover {
+  color: var(--text-primary);
+}
+
+.tg-ov-seg-btn.is-active {
+  background: var(--bg-secondary);
+  color: var(--accent);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+}
+
+.tg-ov-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  padding: 0.35rem 0.72rem;
+  min-block-size: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.tg-ov-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.tg-ov-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.tg-ov-btn-sm {
+  font-size: 0.75rem;
+  padding: 0.24rem 0.56rem;
+  min-block-size: 28px;
+  border-radius: 7px;
+}
+
+.tg-ov-btn-ghost {
+  background: transparent;
+}
+
+.tg-ov-btn.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
+  color: var(--accent);
+}
+
+.tg-ov-toolbar-filters {
+  display: grid;
+  grid-template-columns: minmax(150px, 0.9fr) minmax(200px, 1.8fr) minmax(130px, 0.7fr);
+  gap: 0.55rem;
+  align-items: center;
+}
+
+@media (max-width: 720px) {
+  .tg-ov-toolbar-filters {
+    grid-template-columns: 1fr;
+  }
+}
+
+.tg-ov-select,
+.tg-ov-input {
+  font: inherit;
+  font-size: 0.8125rem;
+  min-block-size: 32px;
+  padding: 0.28rem 0.58rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+
+.tg-ov-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  min-inline-size: 0;
+}
+
+.tg-ov-search-wrap > .tg-ov-icon {
+  position: absolute;
+  inset-inline-start: 0.58rem;
+  color: var(--text-secondary);
+  pointer-events: none;
+}
+
+.tg-ov-search-wrap > .tg-ov-input {
+  padding-inline-start: 1.95rem;
+  padding-inline-end: 1.95rem;
+}
+
+.tg-ov-search-clear {
+  position: absolute;
+  inset-inline-end: 0.35rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 22px;
+  block-size: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.tg-ov-search-clear[hidden] {
+  display: none;
+}
+
+.tg-ov-search-clear:hover {
+  color: var(--text-primary);
+  background: var(--bg-tertiary);
+}
+
+.tg-ov-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+  min-inline-size: 0;
+}
+
+.tg-ov-error-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+  padding: 0.65rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--danger) 55%, var(--border-primary));
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg-secondary));
+  color: var(--danger);
+  font-size: 0.8125rem;
+}
+
+.tg-ov-error-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.tg-ov-loading-card {
+  align-items: center;
+  justify-content: center;
+  padding: 2rem 1rem;
+  color: var(--text-secondary);
+}
+
+/* KPI 概览栏 */
+.tg-ov-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 0.65rem;
+}
+
+.tg-ov-kpi-card {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: 10px;
+  padding: 0.7rem 0.85rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  min-inline-size: 0;
+}
+
+.tg-ov-kpi-card.is-accent {
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-primary));
+}
+
+.tg-ov-kpi-card.is-ok {
+  border-color: color-mix(in srgb, var(--success) 42%, var(--border-primary));
+}
+
+.tg-ov-kpi-card.is-warn {
+  border-color: color-mix(in srgb, var(--warning) 48%, var(--border-primary));
+}
+
+.tg-ov-kpi-card.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 52%, var(--border-primary));
+}
+
+.tg-ov-kpi-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.tg-ov-kpi-value {
+  font-size: 1.2rem;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-kpi-card.is-ok .tg-ov-kpi-value {
+  color: var(--success);
+}
+
+.tg-ov-kpi-card.is-warn .tg-ov-kpi-value {
+  color: var(--warning);
+}
+
+.tg-ov-kpi-card.is-danger .tg-ov-kpi-value {
+  color: var(--danger);
+}
+
+.tg-ov-kpi-sub {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+/* 通用卡片容器 */
+.tg-ov-card {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: 12px;
+  padding: 0.85rem 0.95rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-inline-size: 0;
+}
+
+.tg-ov-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+}
+
+.tg-ov-card-title {
+  margin: 0;
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.tg-ov-pill-count {
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 0.1rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-empty {
+  padding: 1.35rem 0.75rem;
+  text-align: center;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  border-radius: 8px;
+  border: 1px dashed var(--border-secondary);
+}
+
+/* 柱状图与 8 周热力图双栏 */
+.tg-ov-charts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 0.875rem;
+}
+
+.tg-ov-chart-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.65rem;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.tg-ov-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+}
+
+.tg-ov-legend-dot {
+  inline-size: 8px;
+  block-size: 8px;
+  border-radius: 2px;
+}
+
+.tg-ov-legend-dot.is-token {
+  background: var(--accent);
+}
+
+.tg-ov-legend-dot.is-cost {
+  background: var(--tg-ov-tone-emerald);
+}
+
+.tg-ov-chart-detail {
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  padding: 0.3rem 0.55rem;
+  border-radius: 7px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-ov-bar-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.32rem;
+  block-size: 146px;
+  padding: 0.4rem 0.25rem 0.1rem;
+  border-radius: 8px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-secondary);
+  overflow-x: auto;
+}
+
+.tg-ov-bar-chart.is-dense {
+  gap: 2px;
+}
+
+.tg-ov-bar-col {
+  flex: 1 1 0;
+  min-inline-size: 12px;
+  block-size: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.28rem;
+  padding: 0.2rem 2px 0.15rem;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+}
+
+.tg-ov-bar-col:hover {
+  background: var(--bg-tertiary);
+}
+
+.tg-ov-bar-col.is-selected {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+
+.tg-ov-bar-pair {
+  flex: 1 1 auto;
+  inline-size: 100%;
+  max-inline-size: 26px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 2px;
+  min-block-size: 0;
+}
+
+.tg-ov-bar-track {
+  flex: 1 1 0;
+  block-size: 100%;
+  display: flex;
+  align-items: flex-end;
+  background: color-mix(in srgb, var(--border-secondary) 45%, transparent);
+  border-radius: 3px 3px 0 0;
+  overflow: hidden;
+}
+
+.tg-ov-bar-fill {
+  inline-size: 100%;
+  border-radius: 3px 3px 0 0;
+  transition: height 0.18s ease;
+}
+
+.tg-ov-bar-fill.is-token {
+  background: var(--accent);
+}
+
+.tg-ov-bar-fill.is-cost {
+  background: var(--tg-ov-tone-emerald);
+}
+
+.tg-ov-bar-label {
+  font-size: 0.66rem;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tg-ov-bar-label.is-hidden-dense {
+  visibility: hidden;
+}
+
+/* 8 周活动热力图 */
+.tg-ov-heat-scale {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.tg-ov-heat-scale-txt {
+  font-size: 0.7rem;
+  color: var(--text-secondary);
+}
+
+.tg-ov-heat-dot {
+  inline-size: 10px;
+  block-size: 10px;
+  border-radius: 2px;
+  border: 1px solid color-mix(in srgb, var(--border-primary) 55%, transparent);
+}
+
+.tg-ov-heat-grid {
+  display: grid;
+  grid-template-rows: repeat(7, 1fr);
+  grid-auto-flow: column;
+  gap: 4px;
+  padding: 0.55rem;
+  border-radius: 8px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-secondary);
+  overflow-x: auto;
+}
+
+.tg-ov-heat-cell {
+  inline-size: 100%;
+  min-inline-size: 13px;
+  block-size: 15px;
+  padding: 0;
+  border-radius: 3px;
+  border: 1px solid color-mix(in srgb, var(--border-primary) 45%, transparent);
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.tg-ov-heat-cell:hover {
+  transform: scale(1.1);
+  border-color: var(--accent);
+}
+
+.tg-ov-heat-cell.is-selected {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.tg-ov-heat-lv-0 { background: var(--tg-ov-heat-0); }
+.tg-ov-heat-lv-1 { background: var(--tg-ov-heat-1); }
+.tg-ov-heat-lv-2 { background: var(--tg-ov-heat-2); }
+.tg-ov-heat-lv-3 { background: var(--tg-ov-heat-3); }
+.tg-ov-heat-lv-4 { background: var(--tg-ov-heat-4); }
+
+/* 三列排行卡 */
+.tg-ov-rank-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  gap: 0.875rem;
+}
+
+.tg-ov-rank-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.tg-ov-rank-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  padding: 0.45rem 0.55rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  text-align: start;
+  cursor: pointer;
+  font: inherit;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.tg-ov-rank-item:hover {
+  border-color: var(--accent);
+}
+
+.tg-ov-rank-item.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg-primary));
+}
+
+.tg-ov-rank-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  min-inline-size: 0;
+}
+
+.tg-ov-rank-name-wrap {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.35rem;
+  min-inline-size: 0;
+  flex: 1 1 auto;
+}
+
+.tg-ov-rank-idx {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-rank-name {
+  font-size: 0.8rem;
+  font-weight: 600;
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-ov-rank-stat {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-rank-extra {
+  font-size: 0.7rem;
+  color: var(--text-secondary);
+}
+
+.tg-ov-rank-bar-track {
+  block-size: 4px;
+  inline-size: 100%;
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+  overflow: hidden;
+}
+
+.tg-ov-rank-bar-fill {
+  display: block;
+  block-size: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+/* 模型分布与上下文组成环形图 */
+.tg-ov-analytics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 0.875rem;
+}
+
+.tg-ov-donut-layout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1rem;
+}
+
+.tg-ov-donut-box {
+  position: relative;
+  inline-size: 148px;
+  block-size: 148px;
+  flex: none;
+  margin-inline: auto;
+}
+
+.tg-ov-donut-svg {
+  inline-size: 100%;
+  block-size: 100%;
+  display: block;
+}
+
+.tg-ov-donut-track {
+  fill: none;
+  stroke: var(--bg-tertiary);
+  stroke-width: 18;
+}
+
+.tg-ov-donut-arc {
+  fill: none;
+  stroke-width: 18;
+  stroke-linecap: butt;
+}
+
+.tg-ov-tone-indigo { --tg-ov-slice-color: var(--tg-ov-tone-indigo); }
+.tg-ov-tone-slate { --tg-ov-slice-color: var(--tg-ov-tone-slate); }
+.tg-ov-tone-blue { --tg-ov-slice-color: var(--tg-ov-tone-blue); }
+.tg-ov-tone-amber { --tg-ov-slice-color: var(--tg-ov-tone-amber); }
+.tg-ov-tone-violet { --tg-ov-slice-color: var(--tg-ov-tone-violet); }
+.tg-ov-tone-purple { --tg-ov-slice-color: var(--tg-ov-tone-purple); }
+.tg-ov-tone-emerald { --tg-ov-slice-color: var(--tg-ov-tone-emerald); }
+.tg-ov-tone-cyan { --tg-ov-slice-color: var(--tg-ov-tone-cyan); }
+.tg-ov-tone-rose { --tg-ov-slice-color: var(--tg-ov-tone-rose); }
+.tg-ov-tone-muted { --tg-ov-slice-color: var(--tg-ov-tone-muted); }
+
+.tg-ov-donut-arc {
+  stroke: var(--tg-ov-slice-color, var(--accent));
+}
+
+.tg-ov-tone-dot {
+  inline-size: 9px;
+  block-size: 9px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--tg-ov-slice-color, var(--accent));
+}
+
+.tg-ov-donut-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  text-align: center;
+}
+
+.tg-ov-donut-total {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-donut-sub {
+  font-size: 0.7rem;
+  color: var(--text-secondary);
+}
+
+.tg-ov-donut-legend {
+  flex: 1 1 180px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  min-inline-size: 0;
+}
+
+.tg-ov-donut-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  font-size: 0.76rem;
+}
+
+.tg-ov-donut-row.is-zero {
+  opacity: 0.52;
+}
+
+.tg-ov-donut-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.38rem;
+  min-inline-size: 0;
+}
+
+.tg-ov-donut-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-ov-donut-val {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tg-ov-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+}
+
+.tg-ov-model-row {
+  padding: 0.5rem 0.65rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.tg-ov-model-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.tg-ov-model-name {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.tg-ov-model-cost {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-model-meta {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.tg-ov-model-bar-track {
+  block-size: 4px;
+  inline-size: 100%;
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+  overflow: hidden;
+}
+
+.tg-ov-model-bar-fill {
+  block-size: 100%;
+  border-radius: 999px;
+  background: var(--tg-ov-tone-emerald);
+}
+
+/* 工作区胶囊与会话卡片网格 */
+.tg-ov-ws-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.tg-ov-ws-pill {
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.2rem 0.62rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-ws-pill:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.tg-ov-ws-pill.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  color: var(--accent);
+}
+
+.tg-ov-session-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+  gap: 0.7rem;
+}
+
+.tg-ov-session-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.75rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  text-align: start;
+  font: inherit;
+  cursor: pointer;
+  min-inline-size: 0;
+  transition: border-color 0.15s ease, transform 0.12s ease, background-color 0.15s ease;
+}
+
+.tg-ov-session-card:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-primary));
+}
+
+.tg-ov-session-card:focus-visible,
+.tg-ov-bar-col:focus-visible,
+.tg-ov-heat-cell:focus-visible,
+.tg-ov-rank-item:focus-visible,
+.tg-ov-ws-pill:focus-visible,
+.tg-ov-seg-btn:focus-visible,
+.tg-ov-btn:focus-visible,
+.tg-ov-select:focus-visible,
+.tg-ov-input:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.tg-ov-session-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+
+.tg-ov-session-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-inline-size: 0;
+  flex: 1 1 auto;
+}
+
+.tg-ov-live-dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: var(--success);
+  flex: none;
+  animation: tg-ov-pulse 1.5s ease-in-out infinite;
+}
+
+.tg-ov-session-title {
+  font-size: 0.84rem;
+  font-weight: 700;
+  line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-ov-session-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.32rem;
+  inline-size: 100%;
+}
+
+.tg-ov-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.08rem 0.45rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-badge.is-model {
+  flex: none;
+  color: var(--text-primary);
+}
+
+.tg-ov-badge.is-ok {
+  border-color: color-mix(in srgb, var(--success) 48%, var(--border-secondary));
+  color: var(--success);
+}
+
+.tg-ov-badge.is-primary {
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--border-secondary));
+  color: var(--accent);
+}
+
+.tg-ov-badge.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 52%, var(--border-secondary));
+  color: var(--danger);
+}
+
+.tg-ov-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  inline-size: 100%;
+}
+
+.tg-ov-meter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-meter-track {
+  block-size: 6px;
+  inline-size: 100%;
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+  overflow: hidden;
+}
+
+.tg-ov-meter-fill {
+  display: block;
+  block-size: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.tg-ov-meter-fill.is-warn {
+  background: var(--warning);
+}
+
+.tg-ov-meter-fill.is-danger {
+  background: var(--danger);
+}
+
+.tg-ov-session-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.65rem;
+  inline-size: 100%;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-session-jump {
+  margin-inline-start: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.tg-ov-empty-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 1.5rem 1rem;
+  border-radius: 8px;
+  border: 1px dashed var(--border-secondary);
+}
+
+.tg-ov-empty-text {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+
+/* 分页控件 */
+.tg-ov-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding-block-start: 0.35rem;
+  border-block-start: 1px solid var(--border-secondary);
+}
+
+.tg-ov-page-info {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-page-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.tg-ov-page-num {
+  min-inline-size: 28px;
+  padding-inline: 0.45rem;
+}

@@ -17,7 +17,8 @@
           <div class="brand-text">
             <h1>天工 <span class="brand-sub">TianGong</span> <span id="header-version" class="version-pill header-version-pill">v__TIANGONG_VERSION__</span></h1>
             <nav class="module-nav" aria-label="功能模块">
-              <button type="button" id="nav-quota-guard" class="module-pill is-active" aria-current="page">额度守卫</button>
+              <button type="button" id="nav-insights" class="module-pill is-active" aria-current="page">上下文洞察</button>
+              <button type="button" id="nav-quota-guard" class="module-pill">额度守卫</button>
               <button type="button" id="nav-dev-servers" class="module-pill">服务器管理</button>
             </nav>
           </div>
@@ -47,13 +48,21 @@
     <main class="app-main">
       <div class="tabs-root">
         <div class="tablist" role="tablist" focusgroup="tablist nomemory" aria-label="天工工作区页签">
-          <button type="button" role="tab" id="tab-quota-guard" aria-selected="true" focusgroupstart>额度守卫</button>
+          <button type="button" role="tab" id="tab-insights" aria-selected="true" focusgroupstart>上下文洞察</button>
+          <button type="button" role="tab" id="tab-quota-guard" aria-selected="false">额度守卫</button>
           <button type="button" role="tab" id="tab-dev-servers" aria-selected="false">服务器管理 <span id="servers-count-badge" class="tab-badge">0</span></button>
           <button type="button" role="tab" id="tab-events" aria-selected="false">拦截日志 <span id="events-count-badge" class="tab-badge">0</span></button>
         </div>
 
-        <!-- 页签 1：额度守卫配置 -->
-        <section role="tabpanel" id="panel-quota-guard" aria-labelledby="tab-quota-guard">
+        <!-- 页签 1：跨会话上下文洞察总览（默认激活） -->
+        <section role="tabpanel" id="panel-insights" aria-labelledby="tab-insights">
+          <div class="panel-inner">
+            <div id="insights-overview-mount" class="tg-ov-mount"></div>
+          </div>
+        </section>
+
+        <!-- 页签 2：额度守卫配置 -->
+        <section role="tabpanel" id="panel-quota-guard" aria-labelledby="tab-quota-guard" hidden="until-found">
           <div class="panel-inner">
             <div class="module-banner">
               <div class="module-banner-text">
@@ -247,6 +256,70 @@
                       <label for="escalation-limit">同根因不收敛升级 L1 上限 (轮，1–10)</label>
                       <input id="escalation-limit" name="swarmWorkflow.escalationRetryLimit" type="number" min="1" max="10" step="1" inputmode="numeric" aria-describedby="escalation-limit-hint">
                       <span id="escalation-limit-hint" class="hint">同一问题连续达到该轮次未收敛即升级 L1 根治；R2+ 仅接收确定性客观缺陷，禁主观风格翻案</span>
+                    </div>
+                  </div>
+                </fieldset>
+
+                <!-- 分组 5：上下文洞察与会话三 Tab -->
+                <fieldset class="card card-wide" id="fs-insights">
+                  <legend>上下文洞察与会话三 Tab</legend>
+
+                  <div class="workflow-grid">
+                    <div class="field-row switch-row">
+                      <div class="field-meta">
+                        <label for="insights-enabled">启用跨会话上下文账本与洞察索引</label>
+                        <span id="insights-enabled-hint" class="hint">后台每 60 秒增量扫描本地会话数据库与日志；关闭后停止自动扫描，已索引历史仍可查看</span>
+                      </div>
+                      <input id="insights-enabled" name="insights.enabled" type="checkbox" switch aria-describedby="insights-enabled-hint">
+                    </div>
+
+                    <div class="field-row switch-row">
+                      <div class="field-meta">
+                        <label for="insights-session-tabs">在会话标题栏挂载「对话 / 上下文 / 编队」三 Tab</label>
+                        <span id="insights-session-tabs-hint" class="hint">需连接 CDP 调试端口；关闭后仅隐藏单会话顶栏切换条，不影响全局洞察总览</span>
+                      </div>
+                      <input id="insights-session-tabs" name="insights.sessionTabsEnabled" type="checkbox" switch aria-describedby="insights-session-tabs-hint">
+                    </div>
+
+                    <div class="field-row switch-row">
+                      <div class="field-meta">
+                        <label for="insights-reset-tab">切换会话时自动重置为「对话」Tab</label>
+                        <span id="insights-reset-tab-hint" class="hint">开启后每次从侧栏切入另一条会话都会回到原生对话视图</span>
+                      </div>
+                      <input id="insights-reset-tab" name="insights.resetTabOnConversationChange" type="checkbox" switch aria-describedby="insights-reset-tab-hint">
+                    </div>
+                  </div>
+
+                  <div class="numeric-grid">
+                    <div class="field-col">
+                      <label for="insights-fleet-visibility">会话「编队」Tab 可见性</label>
+                      <select id="insights-fleet-visibility" name="insights.fleetTabVisibility">
+                        <option value="always">始终显示（always）</option>
+                        <option value="when-children">存在子代理或 Swarm 时显示</option>
+                        <option value="hidden">隐藏「编队」Tab</option>
+                      </select>
+                    </div>
+                    <div class="field-col">
+                      <label for="insights-default-range">总览默认时间范围</label>
+                      <select id="insights-default-range" name="insights.defaultOverviewRange">
+                        <option value="1d">今天（1d）</option>
+                        <option value="7d">近 7 天（7d）</option>
+                        <option value="30d">近 30 天（30d）</option>
+                      </select>
+                    </div>
+                    <div class="field-col">
+                      <label for="insights-timeline-granularity">时间线默认粒度</label>
+                      <select id="insights-timeline-granularity" name="insights.defaultTimelineGranularity">
+                        <option value="turn">按轮次（turn）</option>
+                        <option value="step">按步骤（step）</option>
+                      </select>
+                    </div>
+                    <div class="field-col">
+                      <label for="insights-timeline-mode">时间线默认视图模式</label>
+                      <select id="insights-timeline-mode" name="insights.defaultTimelineMode">
+                        <option value="total">累计总量（total）</option>
+                        <option value="delta">单步增量（delta）</option>
+                      </select>
                     </div>
                   </div>
                 </fieldset>

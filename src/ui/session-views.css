@@ -2207,7 +2207,7 @@
 }
 
 /* ============================================================================
- * 4. 多 Agent「编队」视图基础样式 (.tg-fleet-*)
+ * 4. 多 Agent「编队」视图样式 (.tg-fleet-*)
  * ============================================================================ */
 
 .tg-fleet-shell {
@@ -2222,33 +2222,205 @@
   container-type: inline-size;
 }
 
+.tg-fleet-slot-header,
+.tg-fleet-slot-warn,
+.tg-fleet-slot-state,
+.tg-fleet-slot-network,
+.tg-fleet-slot-single,
+.tg-fleet-slot-swimlanes,
+.tg-fleet-slot-tasks,
+.tg-fleet-slot-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-inline-size: 0;
+}
+
+.tg-fleet-slot-header:empty,
+.tg-fleet-slot-warn:empty,
+.tg-fleet-slot-state:empty,
+.tg-fleet-slot-network:empty,
+.tg-fleet-slot-single:empty,
+.tg-fleet-slot-swimlanes:empty,
+.tg-fleet-slot-tasks:empty,
+.tg-fleet-slot-inspector:empty {
+  display: none;
+}
+
+.tg-fleet-mono {
+  font-family: var(--tg-v-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-fleet-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 14px;
+  block-size: 14px;
+  flex: none;
+}
+
+.tg-fleet-icon svg {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+}
+
+.tg-fleet-spinning svg {
+  animation: tg-ctx-spin 0.9s linear infinite;
+}
+
 .tg-fleet-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 10px 14px;
   padding: 12px 14px;
   border-radius: 10px;
   border: 1px solid var(--tg-v-border);
   background: var(--tg-v-card);
+  min-inline-size: 0;
+}
+
+.tg-fleet-title-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-inline-size: 0;
+  flex: 1 1 240px;
+}
+
+.tg-fleet-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+.tg-fleet-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--tg-v-fg);
+  line-height: 1.3;
+}
+
+.tg-fleet-subtitle {
+  font-size: 11px;
+  color: var(--tg-v-muted);
+  overflow-wrap: anywhere;
+}
+
+.tg-fleet-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+.tg-fleet-focus-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px 3px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--tg-v-primary) 55%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-v-primary) 12%, var(--tg-v-secondary));
+  color: var(--tg-v-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  max-inline-size: 100%;
+}
+
+.tg-fleet-focus-clear {
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--tg-v-primary) 45%, var(--tg-v-border));
+  background: var(--tg-v-card);
+  color: var(--tg-v-fg);
+  cursor: pointer;
+}
+
+.tg-fleet-focus-clear:hover {
+  border-color: var(--tg-v-primary);
+  color: var(--tg-v-primary);
+}
+
+.tg-fleet-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  min-block-size: 28px;
+  padding: 4px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--tg-v-border);
+  background: var(--tg-v-secondary);
+  color: var(--tg-v-fg);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
+}
+
+.tg-fleet-btn:hover:not(:disabled) {
+  border-color: var(--tg-v-primary);
+  color: var(--tg-v-primary);
+}
+
+.tg-fleet-btn:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.tg-fleet-btn-sm {
+  font-size: 11px;
+  min-block-size: 24px;
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+
+.tg-fleet-btn-primary {
+  border-color: color-mix(in srgb, var(--tg-v-primary) 55%, var(--tg-v-border));
+  color: var(--tg-v-primary);
+}
+
+.tg-fleet-btn:focus-visible,
+.tg-fleet-pill:focus-visible,
+.tg-fleet-input:focus-visible,
+.tg-fleet-seg-btn:focus-visible,
+.tg-fleet-card:focus-visible,
+.tg-fleet-msg-item:focus-visible,
+.tg-fleet-lane-dot:focus-visible {
+  outline: 2px solid var(--tg-v-ring);
+  outline-offset: 1px;
 }
 
 .tg-fleet-kpis {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
 }
 
 .tg-fleet-kpi {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 10px 12px;
+  padding: 9px 12px;
   border-radius: 10px;
   border: 1px solid var(--tg-v-border);
   background: var(--tg-v-card);
   font-variant-numeric: tabular-nums;
+  min-inline-size: 0;
 }
 
 .tg-fleet-kpi-label {
@@ -2258,27 +2430,272 @@
 }
 
 .tg-fleet-kpi-val {
-  font-size: 18px;
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--tg-v-fg);
+  line-height: 1.2;
+}
+
+.tg-fleet-kpi-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tg-fleet-kpi-inline.is-running {
+  color: var(--tg-v-success);
+}
+
+.tg-fleet-warn-banner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--tg-v-warning) 50%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-v-warning) 10%, var(--tg-v-card));
+  color: var(--tg-v-warning);
+  font-size: 11.5px;
+}
+
+.tg-fleet-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--tg-v-border);
+  background: var(--tg-v-card);
+  min-inline-size: 0;
+}
+
+.tg-fleet-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-inline-size: 0;
+}
+
+.tg-fleet-section-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--tg-v-fg);
+  min-inline-size: 0;
+}
+
+.tg-fleet-section-title {
+  margin: 0;
+  font-size: 13px;
   font-weight: 700;
   color: var(--tg-v-fg);
 }
 
-.tg-fleet-grid {
+.tg-fleet-section-sub {
+  font-size: 11px;
+  color: var(--tg-v-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-fleet-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+.tg-fleet-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--tg-v-border);
+  background: var(--tg-v-bg);
+  gap: 2px;
+}
+
+.tg-fleet-seg-btn {
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  min-block-size: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tg-v-muted);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tg-fleet-seg-btn:hover {
+  color: var(--tg-v-fg);
+}
+
+.tg-fleet-seg-btn.is-active {
+  background: var(--tg-v-card);
+  color: var(--tg-v-fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.tg-fleet-pill-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.tg-fleet-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 9px;
+  min-block-size: 24px;
+  border-radius: 999px;
+  border: 1px solid var(--tg-v-border);
+  background: transparent;
+  color: var(--tg-v-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-fleet-pill:hover {
+  border-color: var(--tg-v-primary);
+  color: var(--tg-v-fg);
+}
+
+.tg-fleet-pill.is-active {
+  border-color: var(--tg-v-primary);
+  background: color-mix(in srgb, var(--tg-v-primary) 12%, transparent);
+  color: var(--tg-v-primary);
+}
+
+.tg-fleet-search-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 8px;
+  min-block-size: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--tg-v-border);
+  background: var(--tg-v-bg);
+  color: var(--tg-v-muted);
+  min-inline-size: 160px;
+  max-inline-size: 100%;
+}
+
+.tg-fleet-input {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  border: 0;
+  background: transparent;
+  color: var(--tg-v-fg);
+  font: inherit;
+  font-size: 11.5px;
+  padding: 3px 0;
+  outline: none;
+}
+
+/* 区块 1：Agent 网络、层级拓扑与 SVG 谱系连线 */
+.tg-fleet-tree {
+  position: relative;
+  padding: 10px;
+  border-radius: 9px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-bg);
+  overflow: hidden;
+  min-inline-size: 0;
+}
+
+.tg-fleet-edge-svg {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  pointer-events: none;
+  z-index: 0;
+  overflow: visible;
+}
+
+.tg-fleet-edge {
+  fill: none;
+  stroke: var(--tg-v-border);
+  stroke-width: 1.5;
+  opacity: 0.72;
+  transition: stroke 0.14s ease, opacity 0.14s ease, stroke-width 0.14s ease;
+}
+
+.tg-fleet-edge.is-message {
+  stroke: var(--tg-tone-cyan);
+  stroke-dasharray: 4 3;
+  opacity: 0.55;
+}
+
+.tg-fleet-edge.is-active {
+  stroke: var(--tg-v-primary);
+  stroke-width: 2.2;
+  opacity: 1;
+}
+
+.tg-fleet-edge.is-dimmed {
+  opacity: 0.18;
+}
+
+.tg-fleet-tiers {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-inline-size: 0;
+}
+
+.tg-fleet-tier {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+.tg-fleet-tier-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tg-fleet-tier-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--tg-v-muted);
+}
+
+.tg-fleet-grid,
+.tg-fleet-tier-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 258px), 1fr));
   gap: 10px;
+  min-inline-size: 0;
 }
 
 .tg-fleet-card {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 11px 13px;
+  padding: 11px 12px;
   border-radius: 10px;
   border: 1px solid var(--tg-v-border);
   background: var(--tg-v-card);
   min-inline-size: 0;
-  transition: border-color 0.14s ease;
+  cursor: pointer;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
 }
 
 .tg-fleet-card:hover {
@@ -2286,7 +2703,7 @@
 }
 
 .tg-fleet-card.is-self {
-  border-color: color-mix(in srgb, var(--tg-v-primary) 65%, var(--tg-v-border));
+  border-color: color-mix(in srgb, var(--tg-v-primary) 58%, var(--tg-v-border));
 }
 
 .tg-fleet-card.is-running {
@@ -2294,31 +2711,122 @@
 }
 
 .tg-fleet-card.is-killed {
-  opacity: 0.68;
+  opacity: 0.72;
+}
+
+.tg-fleet-card.is-lineage {
+  border-color: color-mix(in srgb, var(--tg-v-primary) 70%, var(--tg-v-border));
+}
+
+.tg-fleet-card.is-focused {
+  border-color: var(--tg-v-primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--tg-v-primary) 24%, transparent);
+}
+
+.tg-fleet-card.is-dimmed {
+  opacity: 0.45;
 }
 
 .tg-fleet-card-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+  min-inline-size: 0;
+}
+
+.tg-fleet-card-name-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-inline-size: 0;
+  flex: 1 1 auto;
+}
+
+.tg-fleet-card-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--tg-v-fg);
+  overflow-wrap: anywhere;
 }
 
 .tg-fleet-card-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--tg-v-muted);
+}
+
+.tg-fleet-model-chip {
+  font-family: var(--tg-v-mono);
+  font-size: 11px;
+  color: var(--tg-v-muted);
+  overflow-wrap: anywhere;
+}
+
+.tg-fleet-ctx-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tg-fleet-ctx-meter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 6px;
   font-size: 11px;
   color: var(--tg-v-muted);
 }
 
+.tg-fleet-ctx-bar {
+  block-size: 6px;
+  inline-size: 100%;
+  border-radius: 999px;
+  background: var(--tg-v-secondary);
+  overflow: hidden;
+}
+
+.tg-fleet-ctx-fill {
+  block-size: 100%;
+  border-radius: 999px;
+  background: var(--tg-v-primary);
+  transition: width 0.16s ease;
+}
+
+.tg-fleet-ctx-fill.is-warn {
+  background: var(--tg-v-warning);
+}
+
+.tg-fleet-ctx-fill.is-danger {
+  background: var(--tg-v-error);
+}
+
 .tg-fleet-card-stats {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
-  font-size: 11.5px;
+  gap: 5px 8px;
+  font-size: 11px;
+  color: var(--tg-v-muted);
   font-variant-numeric: tabular-nums;
+}
+
+.tg-fleet-stat-cell {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-fleet-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding-block-start: 4px;
+  border-block-start: 1px solid var(--tg-v-border-soft);
 }
 
 .tg-fleet-badge {
@@ -2356,18 +2864,49 @@
   border-color: color-mix(in srgb, var(--tg-tone-amber) 45%, var(--tg-v-border));
 }
 
-.tg-fleet-badge.is-running {
+.tg-fleet-badge.is-self {
+  color: var(--tg-v-primary);
+  border-color: color-mix(in srgb, var(--tg-v-primary) 50%, var(--tg-v-border));
+}
+
+.tg-fleet-badge.is-running,
+.tg-fleet-badge.is-done {
   color: var(--tg-v-success);
   border-color: color-mix(in srgb, var(--tg-v-success) 50%, var(--tg-v-border));
 }
 
-.tg-fleet-badge.is-idle {
+.tg-fleet-badge.is-idle,
+.tg-fleet-badge.is-pending,
+.tg-fleet-badge.is-plan-none {
   color: var(--tg-v-muted);
 }
 
 .tg-fleet-badge.is-killed {
   color: var(--tg-v-error);
   border-color: color-mix(in srgb, var(--tg-v-error) 45%, var(--tg-v-border));
+}
+
+.tg-fleet-badge.is-drop,
+.tg-fleet-badge.is-warn {
+  color: var(--tg-v-warning);
+  border-color: color-mix(in srgb, var(--tg-v-warning) 55%, var(--tg-v-border));
+}
+
+.tg-fleet-badge.is-primary,
+.tg-fleet-badge.is-plan-ready,
+.tg-fleet-badge.is-dep {
+  color: var(--tg-v-primary);
+  border-color: color-mix(in srgb, var(--tg-v-primary) 50%, var(--tg-v-border));
+}
+
+.tg-fleet-badge.is-message {
+  color: var(--tg-tone-cyan);
+  border-color: color-mix(in srgb, var(--tg-tone-cyan) 48%, var(--tg-v-border));
+}
+
+.tg-fleet-badge.is-status {
+  color: var(--tg-tone-amber);
+  border-color: color-mix(in srgb, var(--tg-tone-amber) 48%, var(--tg-v-border));
 }
 
 .tg-fleet-pulse {
@@ -2379,85 +2918,333 @@
   animation: tg-ctx-pulse 1.5s ease-in-out infinite;
 }
 
-/* 编队拓扑树与 SVG 连线 */
-.tg-fleet-tree {
-  position: relative;
-  padding: 12px;
+.tg-fleet-single-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
   border-radius: 10px;
-  border: 1px solid var(--tg-v-border);
+  border: 1px dashed var(--tg-v-border);
   background: var(--tg-v-card);
-  overflow-x: auto;
+  color: var(--tg-v-muted);
+  font-size: 12px;
 }
 
-.tg-fleet-edge-svg {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-
-.tg-fleet-edge {
-  fill: none;
-  stroke: var(--tg-v-border);
-  stroke-width: 1.5;
-}
-
-.tg-fleet-edge.is-message {
-  stroke: var(--tg-v-primary);
-  stroke-dasharray: 4 3;
-}
-
-/* 编队泳道时间线 */
+/* 区块 2：编队泳道时间线 */
 .tg-fleet-swimlanes {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 12px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--tg-v-border);
-  background: var(--tg-v-card);
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-bg);
+  min-inline-size: 0;
+}
+
+.tg-fleet-lane-axis {
+  display: grid;
+  grid-template-columns: minmax(130px, 210px) minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding-block-end: 4px;
+  border-block-end: 1px solid var(--tg-v-border-soft);
+  font-size: 11px;
+  color: var(--tg-v-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-fleet-lane-axis-ticks {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
 }
 
 .tg-fleet-lane-row {
   display: grid;
-  grid-template-columns: minmax(110px, 160px) minmax(0, 1fr);
+  grid-template-columns: minmax(130px, 210px) minmax(0, 1fr);
   align-items: center;
   gap: 10px;
+  padding: 5px 6px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  cursor: pointer;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+.tg-fleet-lane-row:hover {
+  background: color-mix(in srgb, var(--tg-v-primary) 5%, transparent);
+}
+
+.tg-fleet-lane-row.is-focused {
+  border-color: color-mix(in srgb, var(--tg-v-primary) 55%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-v-primary) 8%, transparent);
+}
+
+.tg-fleet-lane-name-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-inline-size: 0;
+}
+
+.tg-fleet-lane-name-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--tg-v-fg);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: start;
+  cursor: pointer;
+  min-inline-size: 0;
+}
+
+.tg-fleet-lane-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-fleet-lane-msg-count {
+  font-size: 10.5px;
+  color: var(--tg-v-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .tg-fleet-lane-track {
   position: relative;
-  block-size: 16px;
-  border-radius: 4px;
-  background: var(--tg-v-bg);
+  block-size: 20px;
+  border-radius: 5px;
+  background: var(--tg-v-card);
   border: 1px solid var(--tg-v-border-soft);
-  overflow: hidden;
+  overflow: visible;
 }
 
 .tg-fleet-lane-bar {
   position: absolute;
-  inset-block: 2px;
-  border-radius: 3px;
+  inset-block: 4px;
+  border-radius: 4px;
   background: var(--tg-v-primary);
   min-inline-size: 4px;
+  opacity: 0.78;
 }
 
 .tg-fleet-lane-bar.is-running {
   background: var(--tg-v-success);
+  animation: tg-fleet-breathe 1.6s ease-in-out infinite;
 }
 
 .tg-fleet-lane-bar.is-killed {
   background: var(--tg-v-muted);
+  opacity: 0.42;
 }
 
-/* 编队任务与消息流 */
-.tg-fleet-tasks,
+@keyframes tg-fleet-breathe {
+  0%, 100% { opacity: 0.92; }
+  50% { opacity: 0.48; }
+}
+
+.tg-fleet-lane-dot {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  inline-size: 10px;
+  block-size: 10px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--tg-v-card);
+  background: var(--tg-v-primary);
+  cursor: pointer;
+  z-index: 2;
+  transition: transform 0.12s ease;
+}
+
+.tg-fleet-lane-dot:hover,
+.tg-fleet-lane-dot.is-active {
+  transform: translate(-50%, -50%) scale(1.3);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--tg-v-primary) 35%, transparent);
+}
+
+.tg-fleet-lane-dot.is-kind-swarm_add {
+  background: var(--tg-tone-blue);
+}
+
+.tg-fleet-lane-dot.is-kind-invoke_subagent {
+  background: var(--tg-tone-violet);
+}
+
+.tg-fleet-lane-dot.is-kind-send_message {
+  background: var(--tg-tone-cyan);
+}
+
+.tg-fleet-lane-dot.is-kind-status {
+  background: var(--tg-tone-amber);
+}
+
+/* 区块 3：协作任务分组与依赖链高亮 */
+.tg-fleet-tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tg-fleet-task-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tg-fleet-task-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tg-fleet-task-group-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tg-v-fg);
+}
+
+.tg-fleet-task-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-bg);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.tg-fleet-task-item:hover {
+  border-color: var(--tg-v-primary);
+}
+
+.tg-fleet-task-item.is-selected {
+  border-color: var(--tg-v-primary);
+  background: color-mix(in srgb, var(--tg-v-primary) 7%, var(--tg-v-bg));
+}
+
+.tg-fleet-task-item.is-dep-upstream {
+  border-color: var(--tg-tone-amber);
+  background: color-mix(in srgb, var(--tg-tone-amber) 10%, var(--tg-v-bg));
+}
+
+.tg-fleet-task-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tg-fleet-task-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+.tg-fleet-task-title {
+  font-weight: 600;
+  color: var(--tg-v-fg);
+  overflow-wrap: anywhere;
+}
+
+.tg-fleet-task-id {
+  font-size: 11px;
+  color: var(--tg-v-muted);
+}
+
+.tg-fleet-task-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--tg-v-muted);
+}
+
+.tg-fleet-owner-btn {
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--tg-v-primary) 45%, var(--tg-v-border));
+  background: var(--tg-v-card);
+  color: var(--tg-v-primary);
+  cursor: pointer;
+}
+
+.tg-fleet-owner-btn:hover {
+  background: color-mix(in srgb, var(--tg-v-primary) 12%, var(--tg-v-card));
+}
+
+.tg-fleet-task-deps {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.tg-fleet-dep-chip {
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--tg-v-border);
+  background: var(--tg-v-card);
+  color: var(--tg-v-fg);
+  font-size: 10.5px;
+}
+
+.tg-fleet-task-detail {
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-card);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11.5px;
+}
+
+.tg-fleet-task-detail-body {
+  color: var(--tg-v-fg);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tg-fleet-task-chain {
+  color: var(--tg-tone-amber);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+/* 区块 4：事件检查与明细卡片 */
+.tg-fleet-inspector-layout {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .tg-fleet-messages {
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
-.tg-fleet-task-item,
 .tg-fleet-msg-item {
   display: flex;
   flex-direction: column;
@@ -2467,12 +3254,164 @@
   border: 1px solid var(--tg-v-border-soft);
   background: var(--tg-v-bg);
   font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.tg-fleet-msg-item:hover {
+  border-color: var(--tg-v-primary);
+}
+
+.tg-fleet-msg-item.is-selected {
+  border-color: var(--tg-v-primary);
+  background: color-mix(in srgb, var(--tg-v-primary) 8%, var(--tg-v-bg));
+}
+
+.tg-fleet-msg-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.tg-fleet-msg-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+.tg-fleet-msg-time {
+  font-size: 11px;
+  color: var(--tg-v-muted);
+}
+
+.tg-fleet-msg-route {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tg-v-fg);
+}
+
+.tg-fleet-msg-summary {
+  color: var(--tg-v-muted);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.tg-fleet-inspector-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--tg-v-primary) 45%, var(--tg-v-border));
+  background: var(--tg-v-bg);
+}
+
+.tg-fleet-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tg-fleet-detail-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--tg-v-fg);
+}
+
+.tg-fleet-detail-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+
+.tg-fleet-detail-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-card);
+  min-inline-size: 0;
+}
+
+.tg-fleet-detail-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--tg-v-muted);
+}
+
+.tg-fleet-detail-val {
+  font-size: 11.5px;
+  color: var(--tg-v-fg);
+  overflow-wrap: anywhere;
+}
+
+.tg-fleet-detail-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-card);
+}
+
+.tg-fleet-detail-text {
+  font-size: 12px;
+  color: var(--tg-v-fg);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.tg-fleet-detail-participants {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tg-fleet-detail-participant {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-card);
+}
+
+.tg-fleet-detail-part-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tg-v-fg);
+}
+
+.tg-fleet-inline-empty {
+  padding: 16px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--tg-v-muted);
+  border: 1px dashed var(--tg-v-border-soft);
+  border-radius: 8px;
 }
 
 .tg-fleet-empty,
 .tg-fleet-loading,
 .tg-fleet-error {
-  padding: 20px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 16px;
   border-radius: 10px;
   border: 1px dashed var(--tg-v-border);
   background: var(--tg-v-card);
@@ -2481,16 +3420,50 @@
   color: var(--tg-v-muted);
 }
 
+.tg-fleet-state-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--tg-v-fg);
+}
+
+.tg-fleet-state-desc {
+  font-size: 12px;
+  color: var(--tg-v-muted);
+  max-inline-size: 460px;
+}
+
 .tg-fleet-error {
   border-style: solid;
   border-color: color-mix(in srgb, var(--tg-v-error) 50%, var(--tg-v-border));
   color: var(--tg-v-error);
 }
 
+@container (width < 640px) {
+  .tg-fleet-lane-axis,
+  .tg-fleet-lane-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+  }
+
+  .tg-fleet-card-stats {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 640px) {
+  .tg-fleet-lane-axis,
+  .tg-fleet-lane-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tg-ctx-spinning svg,
   .tg-ctx-live-dot,
-  .tg-fleet-pulse {
+  .tg-fleet-pulse,
+  .tg-fleet-spinning svg,
+  .tg-fleet-lane-bar.is-running {
     animation: none;
   }
 }

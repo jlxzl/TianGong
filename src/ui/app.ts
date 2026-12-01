@@ -5,6 +5,9 @@
  * - 严格安全门禁：零 innerHTML、全部 DOM 经由 AST/createElement 与 textContent 构建
  */
 
+import type { InsightsRange } from './insights-types';
+import { mountInsightsOverview, type InsightsOverviewViewHandle } from './insights-overview';
+
 export type AstNode =
   | string
   | [string, Record<string, string> | null, AstNode[]?];
@@ -17,6 +20,7 @@ export interface MountTianGongPanelOptions {
   initialTab?: string;
   initialTheme?: 'light' | 'dark';
   onUpdateStateChange?: (updateState: any) => void;
+  onNavigateConversation?: (conversationId: string) => void;
 }
 
 export interface MountedTianGongPanel {
@@ -26,6 +30,7 @@ export interface MountedTianGongPanel {
   refresh: () => Promise<void>;
   updateQuota: (quota: QuotaSnapshot | null) => void;
   updateCacheStats: (stats: CacheStatsSnapshot | null) => void;
+  notifyInsightsUpdated: () => void;
   hasOpenDialog: () => boolean;
 }
 
@@ -337,9 +342,12 @@ let pendingSaveChain: Promise<void> = Promise.resolve();
 let stateEpoch = 0;
 let isRendering = false;
 
-const VALID_TABS = new Set(['quota-guard', 'dev-servers', 'events']);
+const VALID_TABS = new Set(['insights', 'quota-guard', 'dev-servers', 'events']);
 let isAppConnected = false;
-let currentActiveTab = 'quota-guard';
+let currentActiveTab = 'insights';
+let insightsView: InsightsOverviewViewHandle | null = null;
+let lastSyncedOverviewRange: InsightsRange | null = null;
+let insightsPendingRefresh = false;
 let devServersPollTimer: number | null = null;
 let devServersPollInFlight = false;
 let devServersStatusSeq = 0;
@@ -521,6 +529,43 @@ function renderRolesList(roles: Record<string, string>) {
   }
 }
 
+function sanitizeOverviewRange(raw: unknown): InsightsRange {
+  return raw === '1d' || raw === '30d' ? raw : '7d';
+}
+
+function openInsightsSettingsSection() {
+  selectTab('quota-guard');
+  const fsEl = shadowRoot.getElementById('fs-insights');
+  if (fsEl && typeof fsEl.scrollIntoView === 'function') {
+    try {
+      fsEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    } catch {
+      fsEl.scrollIntoView();
+    }
+  }
+}
+
+function ensureInsightsMounted() {
+  if (disposed || insightsView) return;
+  const mountEl = shadowRoot.getElementById('insights-overview-mount');
+  if (!mountEl) return;
+  insightsView = mountInsightsOverview(mountEl, {
+    callHost: options.callHost,
+    defaultRange: lastSyncedOverviewRange || '7d',
+    onNavigateConversation: options.onNavigateConversation,
+    onOpenSettings: openInsightsSettingsSection
+  });
+}
+
+function syncInsightsRangeFromSettings(settings: any) {
+  const nextRange = sanitizeOverviewRange(settings?.modules?.insights?.defaultOverviewRange);
+  const prevRange = lastSyncedOverviewRange;
+  lastSyncedOverviewRange = nextRange;
+  if (insightsView && prevRange !== nextRange && !(prevRange === null && nextRange === '7d')) {
+    insightsView.setDefaultRange(nextRange);
+  }
+}
+
 function renderSettings(settings: any) {
   if (!settings) return;
   isRendering = true;
@@ -590,6 +635,21 @@ function renderSettings(settings: any) {
     ($('ds-stop-on-exit') as HTMLInputElement).checked = ds.stopOnHostExit !== false;
     ($('ds-max-log-lines') as HTMLInputElement).value = String(ds.maxLogLines ?? 1000);
     ($('ds-ready-timeout-sec') as HTMLInputElement).value = String(ds.readyTimeoutSec ?? 30);
+
+    const ins = settings.modules?.insights || {};
+    ($('insights-enabled') as HTMLInputElement).checked = ins.enabled !== false;
+    ($('insights-session-tabs') as HTMLInputElement).checked = ins.sessionTabsEnabled !== false;
+    ($('insights-reset-tab') as HTMLInputElement).checked = ins.resetTabOnConversationChange !== false;
+    ($('insights-fleet-visibility') as HTMLSelectElement).value =
+      ins.fleetTabVisibility === 'when-children' || ins.fleetTabVisibility === 'hidden'
+        ? ins.fleetTabVisibility
+        : 'always';
+    ($('insights-default-range') as HTMLSelectElement).value = sanitizeOverviewRange(ins.defaultOverviewRange);
+    ($('insights-timeline-granularity') as HTMLSelectElement).value =
+      ins.defaultTimelineGranularity === 'step' ? 'step' : 'turn';
+    ($('insights-timeline-mode') as HTMLSelectElement).value =
+      ins.defaultTimelineMode === 'delta' ? 'delta' : 'total';
+    syncInsightsRangeFromSettings(settings);
   } finally {
     isRendering = false;
   }
@@ -767,6 +827,15 @@ function collectPatchFromForm() {
         maxLogLines: num('ds-max-log-lines', curDs?.maxLogLines ?? 1000),
         readyTimeoutSec: num('ds-ready-timeout-sec', curDs?.readyTimeoutSec ?? 30),
         showOtherWorkspaces: checked('ds-show-other-ws')
+      },
+      insights: {
+        enabled: checked('insights-enabled'),
+        sessionTabsEnabled: checked('insights-session-tabs'),
+        resetTabOnConversationChange: checked('insights-reset-tab'),
+        fleetTabVisibility: val('insights-fleet-visibility'),
+        defaultOverviewRange: val('insights-default-range'),
+        defaultTimelineGranularity: val('insights-timeline-granularity'),
+        defaultTimelineMode: val('insights-timeline-mode')
       }
     }
   };
@@ -807,6 +876,7 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
           !sc.settings.enabled || sc.settings.modules?.devServers?.enabled === false
         );
         syncNumericFieldsFromSettings(sc.settings, forceSyncAfterSave);
+        syncInsightsRangeFromSettings(sc.settings);
         if (sc.quota) renderQuota(sc.quota);
         if (sc.updateState) renderUpdateState(sc.updateState);
         const timeText = new Date().toLocaleTimeString('zh-CN', { hour12: false });
@@ -1022,21 +1092,39 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
   }
 }
 
-async function refreshAll({ forceQuota = false } = {}) {
+async function refreshAll({ forceQuota = false, refreshInsights = false } = {}) {
   if (disposed) return;
   cancelPendingSaveTimer();
   setStatus('正在刷新…');
   const next = pendingSaveChain.then(async () => {
     if (disposed) return;
     const capturedEventsSeq = ++eventsRefreshSeq;
+    let stateError: any = null;
     try {
       const res = await callAppTool('tg_get_state', forceQuota ? { refreshQuota: true } : {});
       if (disposed) return;
       hydrateState(res?.structuredContent, { expectedEventsSeq: capturedEventsSeq });
-      if (currentActiveTab === 'dev-servers' && isAppConnected && !disposed) {
+    } catch (err: any) {
+      stateError = err;
+    }
+    if (disposed) return;
+    try {
+      if (!stateError && currentActiveTab === 'dev-servers' && isAppConnected) {
         await refreshDevServersStatus({ silent: true });
+      } else if (currentActiveTab === 'insights' && isAppConnected) {
+        ensureInsightsMounted();
+        if (insightsView && (forceQuota || refreshInsights)) {
+          insightsPendingRefresh = false;
+          await insightsView.refresh({ forceRefresh: Boolean(forceQuota) });
+        }
       }
-      if (!disposed) setStatus('已同步最新状态');
+      if (!disposed) {
+        if (stateError) {
+          setStatus(`刷新失败：${stateError?.message || '连接异常'}`, true);
+        } else {
+          setStatus('已同步最新状态');
+        }
+      }
     } catch (err: any) {
       if (!disposed) setStatus(`刷新失败：${err?.message || '连接异常'}`, true);
     }
@@ -1047,6 +1135,7 @@ async function refreshAll({ forceQuota = false } = {}) {
 
 // 页签切换（同步 aria-selected、focusgroupstart、hidden="until-found" 与 beforematch）
 const tabButtons = [
+  { id: 'insights', btn: $('tab-insights'), panel: $('panel-insights') },
   { id: 'quota-guard', btn: $('tab-quota-guard'), panel: $('panel-quota-guard') },
   { id: 'dev-servers', btn: $('tab-dev-servers'), panel: $('panel-dev-servers') },
   { id: 'events', btn: $('tab-events'), panel: $('panel-events') }
@@ -1072,19 +1161,24 @@ function startDevServersPolling() {
 }
 
 function syncModuleNavState(targetId: string) {
+  const navInsights = $('nav-insights');
   const navQuota = $('nav-quota-guard');
   const navServers = $('nav-dev-servers');
+  const isInsights = targetId === 'insights';
   const isQuota = targetId === 'quota-guard';
   const isServers = targetId === 'dev-servers';
+  navInsights.classList.toggle('is-active', isInsights);
   navQuota.classList.toggle('is-active', isQuota);
   navServers.classList.toggle('is-active', isServers);
+  if (isInsights) navInsights.setAttribute('aria-current', 'page');
+  else navInsights.removeAttribute('aria-current');
   if (isQuota) navQuota.setAttribute('aria-current', 'page');
   else navQuota.removeAttribute('aria-current');
   if (isServers) navServers.setAttribute('aria-current', 'page');
   else navServers.removeAttribute('aria-current');
 }
 
-function selectTab(targetId: string, options: { skipEventsRefresh?: boolean } = {}) {
+function selectTab(targetId: string, tabOpts: { skipEventsRefresh?: boolean } = {}) {
   if (!VALID_TABS.has(targetId)) return;
   const wasDevServers = currentActiveTab === 'dev-servers';
   currentActiveTab = targetId;
@@ -1111,7 +1205,13 @@ function selectTab(targetId: string, options: { skipEventsRefresh?: boolean } = 
     }
   } else {
     stopDevServersPolling();
-    if (targetId === 'events' && isAppConnected && !options.skipEventsRefresh) {
+    if (targetId === 'insights') {
+      ensureInsightsMounted();
+      if (insightsPendingRefresh && insightsView && isAppConnected) {
+        insightsPendingRefresh = false;
+        void insightsView.refresh({ forceRefresh: false });
+      }
+    } else if (targetId === 'events' && isAppConnected && !tabOpts.skipEventsRefresh) {
       void refreshEventsQuietly();
     }
   }
@@ -1135,6 +1235,7 @@ for (let i = 0; i < tabButtons.length; i++) {
   item.panel.addEventListener('beforematch', () => selectTab(item.id));
 }
 
+$('nav-insights').addEventListener('click', () => selectTab('insights'));
 $('nav-quota-guard').addEventListener('click', () => selectTab('quota-guard'));
 $('nav-dev-servers').addEventListener('click', () => selectTab('dev-servers'));
 
@@ -1856,7 +1957,7 @@ $('filter-action').addEventListener('change', renderEvents);
 $('btn-refresh').addEventListener('click', () => { void refreshAll({ forceQuota: true }); });
 
 $('btn-reset-defaults').addEventListener('click', async () => {
-  const ok = await confirmAction('恢复默认配置', '确定将天工全部额度守卫与服务器管理配置恢复为推荐默认值吗？');
+  const ok = await confirmAction('恢复默认配置', '确定将天工全部额度守卫、上下文洞察与服务器管理配置恢复为推荐默认值吗？');
   if (!ok) return;
   // 取消未触发防抖并递增代次，串联至保存队列末尾彻底消除竞态覆盖
   cancelPendingSaveTimer();
@@ -2002,6 +2103,8 @@ if (options.initialTheme) {
 }
 if (typeof options.initialTab === 'string' && VALID_TABS.has(options.initialTab)) {
   selectTab(options.initialTab, { skipEventsRefresh: true });
+} else {
+  selectTab('insights', { skipEventsRefresh: true });
 }
 
 async function boot() {
@@ -2024,6 +2127,18 @@ async function boot() {
 
 void boot();
 
+function notifyInsightsUpdated() {
+  if (disposed) return;
+  if (currentActiveTab === 'insights' && isAppConnected) {
+    ensureInsightsMounted();
+    if (insightsView) {
+      void insightsView.refresh({ forceRefresh: false });
+    }
+  } else {
+    insightsPendingRefresh = true;
+  }
+}
+
 function unmount() {
   if (disposed) return;
   if (saveTimer !== null && currentSettings) {
@@ -2039,6 +2154,14 @@ function unmount() {
   disposed = true;
   isAppConnected = false;
   stopDevServersPolling();
+  if (insightsView) {
+    try {
+      insightsView.unmount();
+    } catch {
+      // 忽略洞察视图卸载异常
+    }
+    insightsView = null;
+  }
   if (logsGrepTimer !== null) {
     window.clearTimeout(logsGrepTimer);
     logsGrepTimer = null;
@@ -2064,7 +2187,7 @@ return {
   unmount,
   setTheme: applyTheme,
   selectTab: (tabId: string) => selectTab(tabId),
-  refresh: () => refreshAll(),
+  refresh: () => refreshAll({ refreshInsights: true }),
   updateQuota: (quota: QuotaSnapshot | null) => {
     if (!disposed) renderQuota(quota);
   },
@@ -2074,6 +2197,7 @@ return {
       renderCacheStatsTile();
     }
   },
+  notifyInsightsUpdated,
   hasOpenDialog
 };
 }
