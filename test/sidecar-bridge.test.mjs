@@ -1612,6 +1612,186 @@ test('overview-client.js: 语法、零 innerHTML、全 .tg-srv- 类名隔离门�
   sshSandbox.__tiangongNative.dispose();
 });
 
+test('overview-client.js: 回归覆盖延迟挂载、跨工作区/同工作区切会话与首拉失败重试，杜绝卡在暂无服务', async () => {
+  const dom = createMinimalMockDom({
+    pathname: '/c/conv-a1',
+    title: 'Antigravity',
+    workspaceUri: 'file:///D:/WsA'
+  });
+
+  // 扩展 mockStore 支持多会话动态工作区映射
+  const summariesMap = {
+    'conv-a1': {
+      trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/WsA' }] }
+    },
+    'conv-a2': {
+      trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/WsA' }] }
+    },
+    'conv-b1': {
+      trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/WsB' }] }
+    }
+  };
+  dom.rootEl.__reactFiber$test = {
+    memoizedProps: {
+      store: {
+        getState: () => ({ trajectorySummaries: { summaries: summariesMap } })
+      }
+    },
+    child: null,
+    sibling: null,
+    return: null
+  };
+
+  // 场景 1：注入瞬间 overview-panel 尚未挂载（路由与 Redux 已先就绪），随后才渲染到 DOM
+  dom.overviewPanel.remove();
+
+  const hostCalls = [];
+  const sandbox = {
+    document: dom.documentObj,
+    window: dom.windowObj,
+    location: dom.locationObj,
+    history: dom.historyObj,
+    localStorage: dom.localStorageObj,
+    MutationObserver: dom.MutationObserver,
+    navigator: {},
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console,
+    __tiangongHost: (raw) => {
+      hostCalls.push(JSON.parse(raw));
+    }
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(buildInjectionScript('0.7.1-regression'), sandbox);
+
+  try {
+    // 面板尚未挂载时不应发起 servers.list，且 state 已记录工作区但尚未加载完成
+    assert.equal(hostCalls.filter((c) => c.method === 'servers.list').length, 0);
+    assert.equal(sandbox.__tiangongNative.getState().workspaceRoot, 'D:/WsA');
+    assert.equal(sandbox.__tiangongNative.getState().loadedWorkspaceKey, '');
+
+    // 模拟宿主延迟挂出 overview-panel 并触发 DOM 变更
+    dom.rootEl.appendChild(dom.overviewPanel);
+    dom.triggerMutations([{ target: dom.rootEl }]);
+
+    const firstList = await waitFor(() => hostCalls.find((c) => c.method === 'servers.list'));
+    assert.equal(firstList.params.workspaceRoot, 'D:/WsA', '延迟挂载后必须补发 servers.list，不能吞掉刷新');
+
+    const mountedSec = dom.overviewPanel.children[1];
+    assert.ok(mountedSec, '应已挂载服务器区块');
+    assert.equal(mountedSec.textContent.includes('暂无服务'), false, '首次加载中绝不能误显暂无服务');
+    assert.equal(mountedSec.textContent.includes('正在加载服务'), true, '首次加载中应展示加载提示');
+
+    // 返回 WsA 服务列表
+    sandbox.__tiangongReceive({
+      type: 'response',
+      id: firstList.id,
+      ok: true,
+      result: {
+        workspaceRoot: 'D:/WsA',
+        servers: [
+          {
+            name: 'agv-demo',
+            source: 'launch.json',
+            status: 'stopped',
+            configuredPort: 5180,
+            actualPort: null,
+            url: '',
+            config: { name: 'agv-demo', runtimeExecutable: 'npm', runtimeArgs: ['run', 'dev'], port: 5180 }
+          }
+        ],
+        detected: [],
+        otherRunning: []
+      }
+    });
+    await waitFor(() => mountedSec.textContent.includes('agv-demo'));
+    assert.equal(sandbox.__tiangongNative.getState().loadedWorkspaceKey, 'd:/wsa');
+
+    // 场景 2：同工作区切换会话（conv-a1 -> conv-a2），列表不得闪空，且后台静默刷新
+    dom.locationObj.pathname = '/c/conv-a2';
+    dom.historyObj.pushState({}, '', '/c/conv-a2');
+    const sameWsList = await waitFor(() => hostCalls.filter((c) => c.method === 'servers.list')[1]);
+    assert.equal(sameWsList.params.workspaceRoot, 'D:/WsA');
+    assert.equal(mountedSec.textContent.includes('agv-demo'), true, '同工作区切会话请求返回前应保留现有服务列表不闪空');
+    assert.equal(mountedSec.textContent.includes('暂无服务'), false);
+
+    // 场景 3：切到新工作区 WsB 时先卸载 overview-panel（路由变更窗口），再重新挂回
+    dom.overviewPanel.remove();
+    dom.locationObj.pathname = '/c/conv-b1';
+    dom.historyObj.pushState({}, '', '/c/conv-b1');
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(sandbox.__tiangongNative.getState().workspaceRoot, 'D:/WsB');
+    assert.equal(hostCalls.filter((c) => c.method === 'servers.list' && c.params.workspaceRoot === 'D:/WsB').length, 0);
+
+    // 模拟前一个工作区 WsA 迟到的响应到达：绝不能覆盖新工作区 WsB 的状态
+    sandbox.__tiangongReceive({
+      type: 'response',
+      id: sameWsList.id,
+      ok: true,
+      result: {
+        workspaceRoot: 'D:/WsA',
+        servers: [{ name: 'stale-ws-a', status: 'running', config: { name: 'stale-ws-a' } }],
+        detected: [],
+        otherRunning: []
+      }
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(sandbox.__tiangongNative.getState().serversCount, 0, '迟到的旧工作区响应不得污染新工作区');
+    assert.equal(sandbox.__tiangongNative.getState().loadedWorkspaceKey, '');
+
+    // 宿主把 overview-panel 挂回，自动为 WsB 发起 servers.list
+    dom.rootEl.appendChild(dom.overviewPanel);
+    dom.triggerMutations([{ target: dom.rootEl }]);
+    const wsBList1 = await waitFor(() =>
+      hostCalls.find((c) => c.method === 'servers.list' && c.params.workspaceRoot === 'D:/WsB')
+    );
+
+    // 场景 4：WsB 首次拉取失败时不误显暂无服务，点击重试后正常恢复
+    sandbox.__tiangongReceive({
+      type: 'response',
+      id: wsBList1.id,
+      ok: false,
+      error: '瞬态桥接断开'
+    });
+    const retryBtn = await waitFor(() => mountedSec.querySelector('[data-tg-action="retry-load"]'));
+    assert.equal(mountedSec.textContent.includes('暂无服务'), false, '首次加载失败不应误显暂无服务');
+    assert.equal(mountedSec.textContent.includes('瞬态桥接断开'), true);
+    assert.ok(retryBtn, '加载失败应提供重试按钮');
+
+    for (const fn of retryBtn.listeners.get('click') || []) fn();
+    const wsBList2 = await waitFor(() =>
+      hostCalls.filter((c) => c.method === 'servers.list' && c.params.workspaceRoot === 'D:/WsB')[1]
+    );
+    sandbox.__tiangongReceive({
+      type: 'response',
+      id: wsBList2.id,
+      ok: true,
+      result: {
+        workspaceRoot: 'D:/WsB',
+        servers: [
+          {
+            name: 'wsb-api',
+            source: 'launch.json',
+            status: 'running',
+            actualPort: 8080,
+            url: 'http://localhost:8080',
+            config: { name: 'wsb-api', runtimeExecutable: 'dotnet', runtimeArgs: ['run'] }
+          }
+        ],
+        detected: [],
+        otherRunning: []
+      }
+    });
+    await waitFor(() => mountedSec.textContent.includes('wsb-api'));
+    assert.equal(sandbox.__tiangongNative.getState().loadedWorkspaceKey, 'd:/wsb');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
 test('sidebar-panel: 左侧栏常驻入口（解耦总开关）、首选原生路由与纯 DOM 覆层自动降级沙箱 E2E', async () => {
   // 场景 1：具备宿主 TanStack Router 与 createFileRoute 时启用 native-route，并验证关闭概览仅卸载右侧卡片而保留左侧栏入口
   const domNative = createMinimalMockDom({

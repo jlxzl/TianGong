@@ -1104,6 +1104,11 @@
     workspaceRoot: '',
     isSshRemote: false,
     loading: false,
+    loadedWorkspaceKey: '',
+    loadingWorkspaceKey: '',
+    needsRefresh: false,
+    lastErrorAt: 0,
+    autoRetryCount: 0,
     error: '',
     servers: [],
     detected: [],
@@ -1232,7 +1237,11 @@
       state.workspaceRoot &&
       normalizePathKey(payload.workspaceRoot) === normalizePathKey(state.workspaceRoot)
     ) {
-      void refreshWorkspace();
+      if (rootSection && rootSection.parentNode) {
+        void refreshWorkspace();
+      } else {
+        state.needsRefresh = true;
+      }
       return;
     }
     if (!payload.server) return;
@@ -1320,11 +1329,13 @@
         handleServerLogsEvent(msg.payload);
       } else if (msg.event === 'settings-changed' && msg.payload) {
         const prevEnabled = state.clientSettings.enabled !== false;
+        const prevAutoDetect = state.clientSettings.autoDetectEnabled !== false;
         state.clientSettings = Object.assign({}, state.clientSettings, msg.payload);
         const nextEnabled = state.clientSettings.enabled !== false;
+        const nextAutoDetect = state.clientSettings.autoDetectEnabled !== false;
         if (!nextEnabled) {
           unmountOverviewSection();
-        } else if (!prevEnabled) {
+        } else if (!prevEnabled || prevAutoDetect !== nextAutoDetect) {
           syncContextAndRefresh(true);
         } else {
           renderPanel();
@@ -1342,27 +1353,54 @@
 
   async function refreshWorkspace(forceDetect) {
     if (!state.active || state.isSshRemote || !state.workspaceRoot) return;
+    const targetWorkspace = state.workspaceRoot;
+    const targetWsKey = normalizePathKey(targetWorkspace);
     const ticket = ++refreshTicket;
+    const hasExistingList =
+      state.loadedWorkspaceKey === targetWsKey &&
+      (state.servers.length > 0 || state.detected.length > 0);
     state.loading = true;
+    state.loadingWorkspaceKey = targetWsKey;
+    state.needsRefresh = false;
     state.error = '';
-    renderPanel();
+    if (!hasExistingList) {
+      renderPanel();
+    }
     try {
       const res = await callHost('servers.list', {
-        workspaceRoot: state.workspaceRoot,
+        workspaceRoot: targetWorkspace,
         includeDetected: forceDetect ? true : state.clientSettings.autoDetectEnabled
       });
-      if (!state.active || ticket !== refreshTicket) return;
+      if (
+        !state.active ||
+        ticket !== refreshTicket ||
+        normalizePathKey(state.workspaceRoot) !== targetWsKey
+      ) {
+        return;
+      }
       state.servers = Array.isArray(res && res.servers) ? res.servers : [];
       state.detected = Array.isArray(res && res.detected) ? res.detected : [];
       state.otherRunning = Array.isArray(res && res.otherRunning) ? res.otherRunning : [];
       if (res && res.settings) {
         state.clientSettings = Object.assign({}, state.clientSettings, res.settings);
       }
+      state.loadedWorkspaceKey = targetWsKey;
+      state.loadingWorkspaceKey = '';
       state.loading = false;
+      state.lastErrorAt = 0;
+      state.autoRetryCount = 0;
       renderPanel();
     } catch (err) {
-      if (!state.active || ticket !== refreshTicket) return;
+      if (
+        !state.active ||
+        ticket !== refreshTicket ||
+        normalizePathKey(state.workspaceRoot) !== targetWsKey
+      ) {
+        return;
+      }
+      state.loadingWorkspaceKey = '';
       state.loading = false;
+      state.lastErrorAt = Date.now();
       state.error = err && err.message ? err.message : '加载服务器列表失败';
       renderPanel();
     }
@@ -1964,6 +2002,9 @@
       body.appendChild(errNotice);
     }
 
+    const currentWsKey = normalizePathKey(state.workspaceRoot);
+    const isLoaded = Boolean(currentWsKey && state.loadedWorkspaceKey === currentWsKey);
+
     if (state.servers.length > 0) {
       const list = makeEl('div', 'tg-srv-list');
       for (const srv of state.servers) {
@@ -1972,7 +2013,31 @@
       body.appendChild(list);
     } else if (state.detected.length > 0) {
       body.appendChild(renderDetectedCards());
-    } else if (!state.loading) {
+    } else if (state.loading || (!isLoaded && !state.error)) {
+      const loadingRow = makeEl('div', 'tg-srv-empty-row');
+      loadingRow.appendChild(makeEl('span', 'tg-srv-empty-text', '正在加载服务...'));
+      body.appendChild(loadingRow);
+    } else if (!isLoaded && state.error) {
+      const retryRow = makeEl('div', 'tg-srv-empty-row');
+      retryRow.appendChild(makeEl('span', 'tg-srv-empty-text', '服务列表加载失败'));
+      const actionsWrap = makeEl('div', 'tg-srv-empty-actions');
+      const retryBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '重试');
+      retryBtn.type = 'button';
+      retryBtn.setAttribute('data-tg-action', 'retry-load');
+      retryBtn.addEventListener('click', () => {
+        state.autoRetryCount = 0;
+        state.lastErrorAt = 0;
+        syncContextAndRefresh(true);
+      });
+      actionsWrap.appendChild(retryBtn);
+      const addErrBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '+ 添加');
+      addErrBtn.type = 'button';
+      addErrBtn.setAttribute('data-tg-action', 'add-empty');
+      addErrBtn.addEventListener('click', () => openCreateForm());
+      actionsWrap.appendChild(addErrBtn);
+      retryRow.appendChild(actionsWrap);
+      body.appendChild(retryRow);
+    } else {
       const emptyRow = makeEl('div', 'tg-srv-empty-row');
       emptyRow.appendChild(makeEl('span', 'tg-srv-empty-text', '暂无服务'));
       const actionsWrap = makeEl('div', 'tg-srv-empty-actions');
@@ -2391,30 +2456,60 @@
       return;
     }
 
-    const ctx = resolveWorkspaceContext();
-    const changed =
-      ctx.conversationId !== state.conversationId ||
-      ctx.workspaceRoot !== state.workspaceRoot ||
-      ctx.isSshRemote !== state.isSshRemote;
+    if (force) {
+      state.needsRefresh = true;
+    }
 
-    if (changed) {
+    const ctx = resolveWorkspaceContext();
+    const prevWsKey = normalizePathKey(state.workspaceRoot);
+    const nextWsKey = normalizePathKey(ctx.workspaceRoot);
+    const wsChanged = nextWsKey !== prevWsKey || ctx.isSshRemote !== state.isSshRemote;
+    const convChanged = ctx.conversationId !== state.conversationId;
+
+    if (convChanged || wsChanged) {
       closeModal();
       state.conversationId = ctx.conversationId;
-      state.workspaceRoot = ctx.workspaceRoot;
-      state.isSshRemote = ctx.isSshRemote;
       state.openLogName = '';
       state.showDetected = false;
+    }
+
+    if (wsChanged) {
+      refreshTicket += 1;
+      state.workspaceRoot = ctx.workspaceRoot;
+      state.isSshRemote = ctx.isSshRemote;
       state.error = '';
+      state.lastErrorAt = 0;
+      state.autoRetryCount = 0;
+      state.loading = false;
+      state.loadingWorkspaceKey = '';
+      state.loadedWorkspaceKey = '';
       state.servers = [];
       state.detected = [];
+      state.needsRefresh = Boolean(!ctx.isSshRemote && ctx.workspaceRoot);
+    } else if (ctx.workspaceRoot && ctx.workspaceRoot !== state.workspaceRoot) {
+      state.workspaceRoot = ctx.workspaceRoot;
+    }
+
+    if (convChanged && !wsChanged && !state.isSshRemote && state.workspaceRoot) {
+      state.needsRefresh = true;
     }
 
     const { mounted, needsRender } = ensureMounted();
     if (!mounted) return;
 
-    if (!state.isSshRemote && state.workspaceRoot && (changed || force)) {
+    const currentWsKey = normalizePathKey(state.workspaceRoot);
+    const canLoad = Boolean(!state.isSshRemote && currentWsKey);
+    const isUnloaded = canLoad && state.loadedWorkspaceKey !== currentWsKey;
+    const isLoadingCurrent = state.loading && state.loadingWorkspaceKey === currentWsKey;
+    const shouldRefresh = canLoad && (
+      Boolean(force) ||
+      state.needsRefresh ||
+      (isUnloaded && !isLoadingCurrent && !state.lastErrorAt)
+    );
+
+    if (shouldRefresh) {
       void refreshWorkspace();
-    } else if (changed || needsRender) {
+    } else if (wsChanged || convChanged || needsRender) {
       renderPanel();
     }
   }
@@ -2563,6 +2658,8 @@
       active: state.active,
       conversationId: state.conversationId,
       workspaceRoot: state.workspaceRoot,
+      loadedWorkspaceKey: state.loadedWorkspaceKey,
+      loading: state.loading,
       isSshRemote: state.isSshRemote,
       serversCount: state.servers.length,
       otherRunningCount: state.otherRunning.length,
@@ -2600,9 +2697,31 @@
     if (!state.active) return;
     runSyncListeners();
     if (state.clientSettings.enabled === false) return;
+    const ctx = resolveWorkspaceContext();
+    const currentWsKey = normalizePathKey(state.workspaceRoot);
+    const ctxWsKey = normalizePathKey(ctx.workspaceRoot);
+    const contextDrifted =
+      ctx.conversationId !== state.conversationId ||
+      ctxWsKey !== currentWsKey ||
+      ctx.isSshRemote !== state.isSshRemote;
     const needWorkspace = !state.workspaceRoot && !state.isSshRemote;
     const detached = !rootSection || !rootSection.parentNode;
-    if (needWorkspace || detached) {
+    const canLoad = Boolean(!state.isSshRemote && currentWsKey);
+    const isLoadingCurrent = state.loading && state.loadingWorkspaceKey === currentWsKey;
+    const needInitialLoad = canLoad && !isLoadingCurrent && (
+      state.needsRefresh ||
+      (state.loadedWorkspaceKey !== currentWsKey && !state.lastErrorAt)
+    );
+    const canAutoRetry = canLoad && !isLoadingCurrent &&
+      state.loadedWorkspaceKey !== currentWsKey &&
+      state.lastErrorAt > 0 &&
+      state.autoRetryCount < 5 &&
+      (Date.now() - state.lastErrorAt >= 3000);
+
+    if (canAutoRetry) {
+      state.autoRetryCount += 1;
+      syncContextAndRefresh(true);
+    } else if (contextDrifted || needWorkspace || detached || needInitialLoad) {
       syncContextAndRefresh(false);
     }
   }, 2000);
@@ -2613,10 +2732,26 @@
   syncContextAndRefresh(true);
   void callHost('servers.ping', {}).then((res) => {
     if (res && res.settings && state.active) {
+      const prevEnabled = state.clientSettings.enabled !== false;
+      const prevAutoDetect = state.clientSettings.autoDetectEnabled !== false;
+      const prevShowOther = state.clientSettings.showOtherWorkspaces !== false;
       state.clientSettings = Object.assign({}, state.clientSettings, res.settings);
-      if (state.clientSettings.enabled === false) {
+      const nextEnabled = state.clientSettings.enabled !== false;
+      const nextAutoDetect = state.clientSettings.autoDetectEnabled !== false;
+      const nextShowOther = state.clientSettings.showOtherWorkspaces !== false;
+      const currentWsKey = normalizePathKey(state.workspaceRoot);
+      if (!nextEnabled) {
         unmountOverviewSection();
-      } else {
+      } else if (!prevEnabled || prevAutoDetect !== nextAutoDetect) {
+        syncContextAndRefresh(true);
+      } else if (
+        currentWsKey &&
+        !state.isSshRemote &&
+        state.loadedWorkspaceKey !== currentWsKey &&
+        !state.loading
+      ) {
+        syncContextAndRefresh(true);
+      } else if (prevShowOther !== nextShowOther) {
         renderPanel();
       }
     }
