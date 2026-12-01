@@ -11,6 +11,7 @@ import {
   composeModelId,
   estimateColdStartCostUsd,
   estimateLightweightRouteSavedUsd,
+  estimateUsageCostUsd,
   getModelPricing,
   isDifferentNormalizedModel,
   isSameNormalizedModel,
@@ -25,6 +26,28 @@ import {
   sanitizeSettings,
   saveSettings
 } from '../src/core/settings.mjs';
+import {
+  CACHE_DROP_CAUSES,
+  CACHE_DROP_LABELS,
+  clampInt,
+  CONTEXT_CATEGORY_META,
+  CONTEXT_LEDGER_VERSION,
+  estimateTextTokens,
+  formatLocalDateKey,
+  INSIGHTS_EVENT_LABELS,
+  INSIGHTS_EVENT_TYPES,
+  INSIGHTS_RANGES,
+  INSIGHTS_RPC_METHODS,
+  INSIGHTS_SCHEMA_VERSION,
+  INSIGHTS_SORTS,
+  MAX_PREVIEW_FILE_BYTES,
+  MAX_PREVIEW_IMAGE_BYTES,
+  parseWorkspaceUri,
+  PREFIX_FINGERPRINT_VERSION,
+  sanitizeInsightsRange,
+  sanitizeInsightsSort
+} from '../src/core/insights-contract.mjs';
+import { durationMs } from '../src/core/protobuf.mjs';
 import {
   getRuntimeDir,
   listLiveRuntimeRecords,
@@ -42,9 +65,14 @@ import {
 } from '../src/core/routing-stats.mjs';
 import { getStateKey, getStatePath, hasStateKey, markStateKey } from '../src/core/state.mjs';
 import {
+  decodeGenerationMetadata,
+  decodeStepTimings,
   getConversationHierarchy,
   getSwarmChildren,
   MONITOR_NAME_REGEX,
+  readConversationGenerations,
+  readConversationSteps,
+  readConversationSummaries,
   readLatestGeneration,
   readQuotaSamples,
   resolveSwarmTargetConversationId,
@@ -931,5 +959,483 @@ test('monitor 清理与会话树口径: settings 不含 autoMonitorEnabled 且�
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('insights-contract: 常量冻结、文本 Token 估算、工作区 URI 归一化与纯工具函数', () => {
+  assert.equal(INSIGHTS_SCHEMA_VERSION, 1);
+  assert.equal(PREFIX_FINGERPRINT_VERSION, 1);
+  assert.equal(CONTEXT_LEDGER_VERSION, 1);
+  assert.equal(MAX_PREVIEW_FILE_BYTES, 512 * 1024);
+  assert.equal(MAX_PREVIEW_IMAGE_BYTES, 4 * 1024 * 1024);
+  assert.deepEqual(INSIGHTS_RANGES, ['1d', '7d', '30d']);
+  assert.deepEqual(INSIGHTS_SORTS, ['recent', 'tokens', 'context', 'drops', 'cost']);
+  assert.deepEqual(INSIGHTS_RPC_METHODS, {
+    overview: 'insights.overview',
+    session: 'insights.session',
+    stepDetail: 'insights.stepDetail',
+    fleet: 'insights.fleet',
+    previewFile: 'insights.previewFile'
+  });
+
+  // 全部 11 类缓存掉 0 诱因均有非空中文标签
+  assert.equal(CACHE_DROP_CAUSES.length, 11);
+  for (const cause of CACHE_DROP_CAUSES) {
+    assert.equal(typeof CACHE_DROP_LABELS[cause], 'string');
+    assert.ok(CACHE_DROP_LABELS[cause].length > 0, `缺少缓存重建标签：${cause}`);
+  }
+
+  // 全部 10 类上下文构成元数据顺序与键名一致
+  assert.deepEqual(
+    CONTEXT_CATEGORY_META.map((c) => c.key),
+    ['prefixLocal', 'prefixHost', 'user', 'system', 'skills', 'thinking', 'answer', 'tools', 'media', 'free']
+  );
+  assert.ok(CONTEXT_CATEGORY_META.every((c) => Boolean(c.label && c.tone)));
+
+  // 全部 7 类洞察事件类型均有标签
+  assert.deepEqual(INSIGHTS_EVENT_TYPES, [
+    'cache_drop',
+    'compaction',
+    'model_switch',
+    'skill_load',
+    'subagent_spawn',
+    'prefix_change',
+    'settings_change'
+  ]);
+  for (const evType of INSIGHTS_EVENT_TYPES) {
+    assert.ok(typeof INSIGHTS_EVENT_LABELS[evType] === 'string' && INSIGHTS_EVENT_LABELS[evType].length > 0);
+  }
+
+  // estimateTextTokens: CJK * 1.15 + other / 3.8 向上取整
+  assert.equal(estimateTextTokens(''), 0);
+  assert.equal(estimateTextTokens(null), 0);
+  assert.equal(estimateTextTokens(undefined), 0);
+  assert.equal(estimateTextTokens('hello'), Math.ceil(5 / 3.8));
+  assert.equal(estimateTextTokens('天工'), Math.ceil(2 * 1.15));
+  assert.equal(estimateTextTokens('天工 demo'), Math.ceil(2 * 1.15 + 5 / 3.8));
+
+  // parseWorkspaceUri: file:///、file://localhost/、vscode-remote:// 与普通本地路径
+  assert.deepEqual(parseWorkspaceUri('file:///d%3A/demo/my-app'), { name: 'my-app', path: 'D:/demo/my-app' });
+  assert.deepEqual(parseWorkspaceUri('file:///D:/demo/my%20app/'), { name: 'my app', path: 'D:/demo/my app' });
+  assert.deepEqual(parseWorkspaceUri('file://localhost/c%3A/work/proj'), { name: 'proj', path: 'C:/work/proj' });
+  assert.deepEqual(parseWorkspaceUri('file:///Users/dev/project'), { name: 'project', path: '/Users/dev/project' });
+  assert.deepEqual(parseWorkspaceUri('vscode-remote://wsl%2Bubuntu/home/dev/repo/'), { name: 'repo', path: '/home/dev/repo' });
+  assert.deepEqual(parseWorkspaceUri('vscode-remote://ssh-remote%2Bprod/srv/web'), { name: 'web', path: '/srv/web' });
+  assert.deepEqual(parseWorkspaceUri('D:\\work\\sample\\'), { name: 'sample', path: 'D:/work/sample' });
+  assert.deepEqual(parseWorkspaceUri('file:///'), { name: '/', path: '/' });
+  assert.deepEqual(parseWorkspaceUri(''), { name: '', path: '' });
+  assert.deepEqual(parseWorkspaceUri(null), { name: '', path: '' });
+
+  // sanitizeInsightsRange / sanitizeInsightsSort / clampInt
+  assert.equal(sanitizeInsightsRange('1d'), '1d');
+  assert.equal(sanitizeInsightsRange(' 30D '), '30d');
+  assert.equal(sanitizeInsightsRange('90d'), '7d');
+  assert.equal(sanitizeInsightsRange(null, '1d'), '1d');
+
+  assert.equal(sanitizeInsightsSort('cost'), 'cost');
+  assert.equal(sanitizeInsightsSort(' DROPS '), 'drops');
+  assert.equal(sanitizeInsightsSort('invalid'), 'recent');
+  assert.equal(sanitizeInsightsSort(undefined, 'tokens'), 'tokens');
+
+  assert.equal(clampInt(42, 10, 1, 100), 42);
+  assert.equal(clampInt(12.6, 10, 1, 100), 13);
+  assert.equal(clampInt(-5, 10, 1, 100), 1);
+  assert.equal(clampInt(999, 10, 1, 100), 100);
+  for (const bad of [null, undefined, false, true, '', '   ', NaN, Infinity, [5], {}, Symbol('x')]) {
+    assert.equal(clampInt(bad, 10, 1, 100), 10);
+  }
+
+  // formatLocalDateKey: 按本地时区输出 YYYY-MM-DD（验证凌晨跨 UTC 日界不漂移）
+  const localMidnight = new Date(2026, 11, 1, 0, 15, 0).getTime();
+  assert.equal(formatLocalDateKey(localMidnight), '2026-12-01');
+  assert.equal(formatLocalDateKey(new Date(2026, 0, 5, 23, 59, 0)), '2026-01-05');
+  assert.equal(formatLocalDateKey(NaN), '');
+  assert.equal(formatLocalDateKey(null), '');
+  assert.equal(formatLocalDateKey(''), '');
+});
+
+test('models: estimateUsageCostUsd 费用拆分精度与边界安全', () => {
+  const neon = estimateUsageCostUsd({
+    inputTokens: 100_000,
+    cacheReadTokens: 200_000,
+    outputTokens: 10_000,
+    model: 'Gemini 4 Neon (XHigh)'
+  });
+  assert.deepEqual(neon, {
+    inputUsd: 0.3,
+    cacheUsd: 0.03,
+    outputUsd: 0.15,
+    totalUsd: 0.48
+  });
+
+  const hydrogen = estimateUsageCostUsd({
+    inputTokens: 1_000,
+    cacheReadTokens: 10_000,
+    outputTokens: 500,
+    model: 'gemini-4-hydrogen-high'
+  });
+  assert.deepEqual(hydrogen, {
+    inputUsd: 0.0015,
+    cacheUsd: 0.00075,
+    outputUsd: 0.00375,
+    totalUsd: 0.006
+  });
+
+  const flash = estimateUsageCostUsd({
+    inputTokens: 200_000,
+    cacheReadTokens: 0,
+    outputTokens: 100_000,
+    model: 'gemini-3.8-flash-high'
+  });
+  assert.deepEqual(flash, {
+    inputUsd: 0.1,
+    cacheUsd: 0,
+    outputUsd: 0.3,
+    totalUsd: 0.4
+  });
+
+  // 零值与非法输入安全回退 0
+  assert.deepEqual(estimateUsageCostUsd(), { inputUsd: 0, cacheUsd: 0, outputUsd: 0, totalUsd: 0 });
+  assert.deepEqual(
+    estimateUsageCostUsd({ inputTokens: -100, cacheReadTokens: '', outputTokens: null, model: '' }),
+    { inputUsd: 0, cacheUsd: 0, outputUsd: 0, totalUsd: 0 }
+  );
+});
+
+test('settings: modules.insights 默认配置、白名单消毒与增量保存', () => {
+  assert.deepEqual(DEFAULT_SETTINGS.modules.insights, {
+    enabled: true,
+    sessionTabsEnabled: true,
+    resetTabOnConversationChange: true,
+    fleetTabVisibility: 'always',
+    defaultOverviewRange: '7d',
+    defaultTimelineGranularity: 'turn',
+    defaultTimelineMode: 'total'
+  });
+
+  const valid = sanitizeSettings({
+    modules: {
+      insights: {
+        enabled: false,
+        sessionTabsEnabled: false,
+        resetTabOnConversationChange: false,
+        fleetTabVisibility: 'when-children',
+        defaultOverviewRange: '30d',
+        defaultTimelineGranularity: 'step',
+        defaultTimelineMode: 'delta'
+      }
+    }
+  });
+  assert.deepEqual(valid.modules.insights, {
+    enabled: false,
+    sessionTabsEnabled: false,
+    resetTabOnConversationChange: false,
+    fleetTabVisibility: 'when-children',
+    defaultOverviewRange: '30d',
+    defaultTimelineGranularity: 'step',
+    defaultTimelineMode: 'delta'
+  });
+
+  const hiddenFleet = sanitizeSettings({
+    modules: { insights: { fleetTabVisibility: 'hidden', defaultOverviewRange: '1d' } }
+  });
+  assert.equal(hiddenFleet.modules.insights.fleetTabVisibility, 'hidden');
+  assert.equal(hiddenFleet.modules.insights.defaultOverviewRange, '1d');
+
+  // 非法值与类型错误自动回退默认值
+  const bad = sanitizeSettings({
+    modules: {
+      insights: {
+        enabled: 'yes',
+        sessionTabsEnabled: 1,
+        resetTabOnConversationChange: null,
+        fleetTabVisibility: 'never',
+        defaultOverviewRange: '90d',
+        defaultTimelineGranularity: 'epoch',
+        defaultTimelineMode: 'cumulative'
+      }
+    }
+  });
+  assert.deepEqual(bad.modules.insights, DEFAULT_SETTINGS.modules.insights);
+  assert.deepEqual(sanitizeSettings({ modules: { insights: null } }).modules.insights, DEFAULT_SETTINGS.modules.insights);
+
+  const dir = mkdtempSync(join(tmpdir(), 'tg-insights-settings-'));
+  try {
+    const saved = saveSettings({
+      modules: { insights: { defaultOverviewRange: '30d', defaultTimelineMode: 'delta' } }
+    }, { dataDir: dir });
+    assert.equal(saved.modules.insights.defaultOverviewRange, '30d');
+    assert.equal(saved.modules.insights.defaultTimelineMode, 'delta');
+    assert.equal(saved.modules.insights.fleetTabVisibility, 'always');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('antigravity-db & protobuf: thinking/answer/context/ttft/streaming 解码与新只读查询 API', () => {
+  // durationMs 边界校验
+  assert.equal(durationMs(null), null);
+  assert.equal(durationMs(Buffer.alloc(0)), null);
+  assert.equal(durationMs(Buffer.from([0x08, 0x02])), 2000);
+  assert.equal(durationMs(Buffer.from([0x08, 0x01, 0x10, 0x80, 0xc2, 0xd7, 0x2f])), 1100);
+
+  // decodeGenerationMetadata 完整字段解码（含 thinking[9]、answer[10]、contextCategories[3]、ttft[11]、streaming[12]、retries[14]、modelEnum[3]）
+  const fullBlob = buildGenMetadataBlob({
+    modelName: 'Gemini 4 Neon (XHigh)',
+    modelEnum: 42,
+    inputTokens: 15000,
+    outputTokens: 3200,
+    cacheReadTokens: 120000,
+    thinkingTokens: 2100,
+    answerTokens: 1100,
+    contextUsedTokens: 138000,
+    contextMaxTokens: 1000000,
+    contextCategories: [
+      {
+        label: 'System Prompt',
+        tokens: 24000,
+        children: [
+          { label: 'Rules', tokens: 8000 },
+          { label: 'Tools Schema', tokens: 16000 }
+        ]
+      },
+      {
+        label: 'Conversation',
+        tokens: 114000,
+        children: []
+      }
+    ],
+    ttftMs: 1450,
+    streamingMs: 6320,
+    retries: 2,
+    stepIndices: [3, 4]
+  });
+  const decoded = decodeGenerationMetadata(fullBlob);
+  assert.equal(decoded.modelName, 'Gemini 4 Neon (XHigh)');
+  assert.equal(decoded.normalizedModel, 'gemini-4-neon-xhigh');
+  assert.equal(decoded.modelEnum, 42);
+  assert.equal(decoded.inputTokens, 15000);
+  assert.equal(decoded.outputTokens, 3200);
+  assert.equal(decoded.cacheReadTokens, 120000);
+  assert.equal(decoded.thinkingTokens, 2100);
+  assert.equal(decoded.answerTokens, 1100);
+  assert.equal(decoded.providerInputTokens, 135000);
+  assert.equal(decoded.contextUsedTokens, 138000);
+  assert.equal(decoded.contextMaxTokens, 1000000);
+  assert.equal(decoded.ctxTokens, 135000);
+  assert.equal(decoded.ttftMs, 1450);
+  assert.equal(decoded.streamingMs, 6320);
+  assert.equal(decoded.retries, 2);
+  assert.deepEqual(decoded.stepIndices, [3, 4]);
+  assert.deepEqual(decoded.contextCategories, [
+    {
+      label: 'System Prompt',
+      tokens: 24000,
+      children: [
+        { label: 'Rules', tokens: 8000 },
+        { label: 'Tools Schema', tokens: 16000 }
+      ]
+    },
+    {
+      label: 'Conversation',
+      tokens: 114000,
+      children: []
+    }
+  ]);
+
+  // 最小旧夹具保持完全向后兼容
+  const minimalDecoded = decodeGenerationMetadata(buildGenMetadataBlob({
+    modelName: 'Gemini 4 Hydrogen (Low)',
+    inputTokens: 500,
+    cacheReadTokens: 1000,
+    outputTokens: 200,
+    stepIndex: 1
+  }));
+  assert.equal(minimalDecoded.thinkingTokens, 0);
+  assert.equal(minimalDecoded.answerTokens, 0);
+  assert.equal(minimalDecoded.ttftMs, null);
+  assert.equal(minimalDecoded.streamingMs, null);
+  assert.equal(minimalDecoded.retries, 0);
+  assert.equal(minimalDecoded.modelEnum, null);
+  assert.deepEqual(minimalDecoded.contextCategories, []);
+
+  // decodeStepTimings 全量四时间戳、仅 created 与损坏输入 Fail-Open
+  const baseTs = 1_795_800_000_000;
+  const fullTimings = decodeStepTimings(buildStepMetadataBlob({
+    createdMs: baseTs,
+    viewableMs: baseTs + 400,
+    finishedMs: baseTs + 2200,
+    completedMs: baseTs + 2500
+  }));
+  assert.equal(fullTimings.createdMs, baseTs);
+  assert.equal(fullTimings.viewableMs, baseTs + 400);
+  assert.equal(fullTimings.finishedMs, baseTs + 2200);
+  assert.equal(fullTimings.completedMs, baseTs + 2500);
+  assert.equal(fullTimings.startMs, baseTs);
+  assert.equal(fullTimings.endMs, baseTs + 2500);
+  assert.equal(fullTimings.durationMs, 2500);
+
+  const createdOnly = decodeStepTimings(buildStepMetadataBlob(baseTs));
+  assert.equal(createdOnly.createdMs, baseTs);
+  assert.equal(createdOnly.startMs, baseTs);
+  assert.equal(createdOnly.endMs, null);
+  assert.equal(createdOnly.durationMs, null);
+
+  assert.equal(decodeStepTimings(Buffer.from([0xff, 0xff])).durationMs, null);
+  assert.equal(decodeStepTimings(null).startMs, null);
+
+  // readConversationSummaries / readConversationGenerations / readConversationSteps 完整端到端只读测试
+  const appRoot = mkdtempSync(join(tmpdir(), 'tg-agy-ext-'));
+  try {
+    mkdirSync(join(appRoot, 'conversations'), { recursive: true });
+
+    const sumDb = new DatabaseSync(join(appRoot, 'conversation_summaries.db'));
+    sumDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        source TEXT,
+        project_id TEXT,
+        agent_name TEXT,
+        parent_conversation_id TEXT,
+        nesting_depth INTEGER,
+        not_fully_idle INTEGER,
+        killed INTEGER,
+        last_user_input_time TEXT,
+        last_user_input_step_index INTEGER,
+        group_id TEXT
+      );
+    `);
+    const insSum = sumDb.prepare(`
+      INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    insSum.run(
+      'conv-1', '测试会话 A', '首条消息', 12, '2026-12-01 10:00:00+00:00',
+      '["file:///d%3A/demo/alpha"]', 'CASCADE_RUN_STATUS_RUNNING', 'hub', 'proj-1',
+      '', '', 0, 1, 0, '2026-12-01 09:59:00+00:00', 10, 'grp-1'
+    );
+    insSum.run(
+      'conv-2', '子代理 B', '子任务', 4, '2026-12-01 10:05:00+00:00',
+      'vscode-remote://wsl%2Bubuntu/home/dev/beta', 'CASCADE_RUN_STATUS_IDLE', 'swarm', 'proj-1',
+      'worker-1', 'conv-1', 1, 0, 0, '', null, 'grp-1'
+    );
+    sumDb.close();
+
+    const allSummaries = readConversationSummaries({ appDataDir: appRoot });
+    assert.equal(allSummaries.length, 2);
+    // 按 last_modified_time DESC 排序，conv-2 在前
+    assert.equal(allSummaries[0].conversationId, 'conv-2');
+    assert.equal(allSummaries[0].agentName, 'worker-1');
+    assert.equal(allSummaries[0].parentConversationId, 'conv-1');
+    assert.equal(allSummaries[0].nestingDepth, 1);
+    assert.equal(allSummaries[0].isRunning, false);
+    assert.deepEqual(allSummaries[0].workspaces, [{ name: 'beta', path: '/home/dev/beta' }]);
+
+    assert.equal(allSummaries[1].conversationId, 'conv-1');
+    assert.equal(allSummaries[1].title, '测试会话 A');
+    assert.equal(allSummaries[1].stepCount, 12);
+    assert.equal(allSummaries[1].isRunning, true);
+    assert.equal(allSummaries[1].lastUserInputStepIndex, 10);
+    assert.deepEqual(allSummaries[1].workspaces, [{ name: 'alpha', path: 'D:/demo/alpha' }]);
+
+    const limited = readConversationSummaries({ appDataDir: appRoot, limit: 1 });
+    assert.equal(limited.length, 1);
+    assert.equal(limited[0].conversationId, 'conv-2');
+
+    // 单会话 gen_metadata + steps 只读查询
+    const convDb = new DatabaseSync(join(appRoot, 'conversations', 'conv-1.db'));
+    convDb.exec(`
+      CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+      CREATE TABLE steps (
+        idx INTEGER PRIMARY KEY,
+        step_type TEXT,
+        status TEXT,
+        has_subtrajectory INTEGER,
+        metadata BLOB,
+        error_details BLOB,
+        step_payload BLOB,
+        step_format TEXT
+      );
+    `);
+    convDb.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      1,
+      buildGenMetadataBlob({
+        modelName: 'Gemini 4 Neon (XHigh)',
+        inputTokens: 10000,
+        cacheReadTokens: 0,
+        outputTokens: 800,
+        thinkingTokens: 500,
+        answerTokens: 300,
+        ttftMs: 900,
+        streamingMs: 2100,
+        stepIndex: 1
+      })
+    );
+    // 夹杂一条损坏记录验证单行跳过不崩溃
+    convDb.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(2, Buffer.from([0xff, 0xff, 0xff]));
+    convDb.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      3,
+      buildGenMetadataBlob({
+        modelName: 'Gemini 4 Neon (XHigh)',
+        inputTokens: 2000,
+        cacheReadTokens: 11000,
+        outputTokens: 600,
+        thinkingTokens: 350,
+        answerTokens: 250,
+        stepIndex: 3
+      })
+    );
+
+    const insStep = convDb.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    insStep.run(
+      0, 'CORTEX_STEP_TYPE_USER_INPUT', 'CORTEX_STEP_STATUS_DONE', 0,
+      buildStepMetadataBlob({ createdMs: baseTs, completedMs: baseTs + 50 }),
+      null, Buffer.from('user-payload'), 'json'
+    );
+    insStep.run(
+      1, 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', 'CORTEX_STEP_STATUS_DONE', 1,
+      buildStepMetadataBlob({ createdMs: baseTs + 100, finishedMs: baseTs + 3100 }),
+      Buffer.from('warn'), Buffer.from('planner-payload'), 'proto'
+    );
+    convDb.close();
+
+    const gens = readConversationGenerations('conv-1', { appDataDir: appRoot });
+    assert.equal(gens.length, 2);
+    assert.equal(gens[0].idx, 1);
+    assert.equal(gens[0].thinkingTokens, 500);
+    assert.equal(gens[0].ttftMs, 900);
+    assert.equal(gens[1].idx, 3);
+    assert.equal(gens[1].answerTokens, 250);
+
+    const gensAfter = readConversationGenerations('conv-1', { appDataDir: appRoot, afterIdx: 1 });
+    assert.equal(gensAfter.length, 1);
+    assert.equal(gensAfter[0].idx, 3);
+
+    const stepsNoPayload = readConversationSteps('conv-1', { appDataDir: appRoot });
+    assert.equal(stepsNoPayload.length, 2);
+    assert.equal(stepsNoPayload[0].idx, 0);
+    assert.equal(stepsNoPayload[0].stepType, 'CORTEX_STEP_TYPE_USER_INPUT');
+    assert.equal(stepsNoPayload[0].timings.durationMs, 50);
+    assert.equal(stepsNoPayload[0].hasError, false);
+    assert.equal('stepPayload' in stepsNoPayload[0], false);
+    assert.equal(stepsNoPayload[1].hasSubtrajectory, true);
+    assert.equal(stepsNoPayload[1].hasError, true);
+    assert.equal(stepsNoPayload[1].timings.durationMs, 3000);
+
+    const stepsWithPayload = readConversationSteps('conv-1', { appDataDir: appRoot, includePayload: true });
+    assert.equal(Buffer.from(stepsWithPayload[0].stepPayload).toString('utf8'), 'user-payload');
+    assert.equal(Buffer.from(stepsWithPayload[1].stepPayload).toString('utf8'), 'planner-payload');
+
+    // 不存在的会话与损坏库 Fail-Open 返回空数组
+    assert.deepEqual(readConversationGenerations('missing-conv', { appDataDir: appRoot }), []);
+    assert.deepEqual(readConversationSteps('missing-conv', { appDataDir: appRoot }), []);
+    assert.deepEqual(readConversationSummaries({ appDataDir: join(appRoot, 'missing-dir') }), []);
+  } finally {
+    rmSync(appRoot, { recursive: true, force: true });
   }
 });

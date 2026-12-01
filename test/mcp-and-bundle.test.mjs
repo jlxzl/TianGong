@@ -86,6 +86,28 @@ function runMcpSession(args, requests, extraEnv = {}) {
 
 import { saveSettings, resetSettings } from '../src/core/settings.mjs';
 
+function decodeJsUnicodeEscapes(text) {
+  return String(text || '')
+    .replace(/\\u\{([0-9a-fA-F]+)\}/g, (match, hex) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    })
+    .replace(/\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})/g, (_m, hi, lo) => {
+      const code = ((Number.parseInt(hi, 16) - 0xd800) << 10) + (Number.parseInt(lo, 16) - 0xdc00) + 0x10000;
+      return String.fromCodePoint(code);
+    })
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_m, hex) => String.fromCodePoint(Number.parseInt(hex, 16)));
+}
+
+function assertSafeClientBundle(name, bundleText) {
+  assert.ok(bundleText.includes('currentColor'), `${name} 内联 SVG 必须使用 currentColor`);
+  assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(bundleText), false, `${name} 禁止 innerHTML`);
+  assert.equal(bundleText.includes('agy-powertools'), false, `${name} 严禁包含 agy-powertools 符号`);
+  assert.equal(bundleText.includes('/main.js'), false, `${name} 严禁包含 /main.js 抓取逻辑`);
+  assert.equal(/\p{Extended_Pictographic}/u.test(bundleText), false, `${name} 严禁包含 emoji`);
+  assert.equal(/\p{Extended_Pictographic}/u.test(decodeJsUnicodeEscapes(bundleText)), false, `${name} 严禁包含转义 emoji`);
+}
+
 test('MCP Server bundle & 左侧栏原生面板产物门禁：仅暴露 5 个 dev_server_* 工具、无旧 MCP App 残留且前端构建合规', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-mcp-'));
   try {
@@ -118,7 +140,7 @@ test('MCP Server bundle & 左侧栏原生面板产物门禁：仅暴露 5 个 de
     assert.deepEqual(new Set(tools.map((t) => t.name)), expectedModelTools);
     assert.equal(existsSync('dist/app.html'), false, '不应再生成已废弃的 dist/app.html');
 
-    // 验证左侧栏原生主面板编译产物与模板门禁（零 innerHTML、零外链、零内联事件、版本号同步）
+    // 验证左侧栏原生主面板与会话三 Tab 编译产物及模板门禁（零 innerHTML、零外链、零内联事件、currentColor、版本号同步）
     assert.equal(existsSync('dist/sidebar-panel.js'), true, '构建后应生成 dist/sidebar-panel.js');
     const sidebarBundle = readFileSync('dist/sidebar-panel.js', 'utf8');
     const templateHtml = readFileSync('src/ui/index.html', 'utf8');
@@ -126,9 +148,12 @@ test('MCP Server bundle & 左侧栏原生面板产物门禁：仅暴露 5 个 de
 
     assert.ok(sidebarBundle.length > 5000 && Buffer.byteLength(sidebarBundle, 'utf8') < 1024 * 1024);
     assert.ok(sidebarBundle.includes(`v${pkgVer}`), '侧栏主面板产物版本号必须由构建脚本与 package.json 同步注入');
-    assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(sidebarBundle), false, '侧栏主面板产物禁止 innerHTML');
-    assert.equal(sidebarBundle.includes('agy-powertools'), false, '侧栏主面板产物严禁包含 agy-powertools 符号');
-    assert.equal(sidebarBundle.includes('/main.js'), false, '侧栏主面板产物严禁包含 /main.js 抓取逻辑');
+    assertSafeClientBundle('dist/sidebar-panel.js', sidebarBundle);
+
+    assert.equal(existsSync('dist/session-tabs.js'), true, '构建后应生成 dist/session-tabs.js');
+    const sessionTabsBundle = readFileSync('dist/session-tabs.js', 'utf8');
+    assert.ok(sessionTabsBundle.length > 50 && Buffer.byteLength(sessionTabsBundle, 'utf8') < 1024 * 1024);
+    assertSafeClientBundle('dist/session-tabs.js', sessionTabsBundle);
     const stylesCss = readFileSync('src/ui/styles.css', 'utf8');
     assert.match(stylesCss, /\.tg-panel-surface\s*\{[\s\S]*?overflow-y:\s*auto;/, '滚动容器必须位于 ShadowRoot 内的 .tg-panel-surface，避免被宿主层 overflow:hidden 覆盖');
     assert.match(stylesCss, /\.tg-panel-surface\s*\{[\s\S]*?scrollbar-color:/, '标准 scrollbar-color 必须直接作用于可滚动容器 .tg-panel-surface');
@@ -180,6 +205,28 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.ok(readFileSync('src/ui/app.ts', 'utf8').includes('export function mountTianGongPanel'));
   assert.equal(readFileSync('src/ui/app.ts', 'utf8').includes('@modelcontextprotocol/ext-apps'), false, '前端主面板不应再依赖 @modelcontextprotocol/ext-apps');
   assert.match(readFileSync('README.md', 'utf8'), /tiangong-v\*\/ 子目录/);
+
+  // assets/logo.svg 极简单色线框与双主题自适应门禁
+  const logoBuf = readFileSync('assets/logo.svg');
+  assert.notDeepEqual([...logoBuf.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'assets/logo.svg 不能带 UTF-8 BOM');
+  const logoSvg = logoBuf.toString('utf8');
+  assert.ok(logoSvg.includes('viewBox="0 0 128 128"'), 'assets/logo.svg 必须使用 viewBox="0 0 128 128"');
+  assert.ok(logoSvg.includes('fill="none"'), 'assets/logo.svg 必须使用 fill="none" 透明线框');
+  assert.ok(logoSvg.includes('prefers-color-scheme: dark'), 'assets/logo.svg 必须内置深浅色主题媒体查询');
+  assert.ok(logoSvg.includes('tg-logo-stroke'), 'assets/logo.svg 必须统一使用 tg-logo-stroke 描边类');
+  assert.ok(logoSvg.includes('stroke-linecap="round"') && logoSvg.includes('stroke-linejoin="round"'), 'assets/logo.svg 必须使用圆角描边');
+  assert.equal(/<linearGradient|<radialGradient/i.test(logoSvg), false, 'assets/logo.svg 禁止包含渐变定义');
+  assert.equal(/#2563EB|#0891B2|#0D9488|#FBBF24|#EA580C|#F59E0B/i.test(logoSvg), false, 'assets/logo.svg 禁止残留旧版渐变色值');
+  assert.equal(/\p{Extended_Pictographic}/u.test(logoSvg), false, 'assets/logo.svg 禁止包含 emoji');
+
+  // src/sidecar/session-tabs.js 源码编码与安全门禁
+  const sessionTabsSrcBuf = readFileSync('src/sidecar/session-tabs.js');
+  assert.notDeepEqual([...sessionTabsSrcBuf.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'src/sidecar/session-tabs.js 不能带 UTF-8 BOM');
+  const sessionTabsSrc = sessionTabsSrcBuf.toString('utf8');
+  assert.equal(/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(sessionTabsSrc), false, 'src/sidecar/session-tabs.js 禁止 innerHTML');
+  assert.equal(sessionTabsSrc.includes('agy-powertools'), false, 'src/sidecar/session-tabs.js 严禁包含 agy-powertools 符号');
+  assert.equal(sessionTabsSrc.includes('/main.js'), false, 'src/sidecar/session-tabs.js 严禁包含 /main.js');
+  assert.equal(/\p{Extended_Pictographic}/u.test(sessionTabsSrc), false, 'src/sidecar/session-tabs.js 禁止包含 emoji');
 
   // rules/AGENTS.md 无 frontmatter、不硬编码具体模型 ID、包含完整审改 LOOP、拆审阈值、防误唤醒、Wave 0 与双工作区指引
   const agentsMd = readFileSync('rules/AGENTS.md', 'utf8');

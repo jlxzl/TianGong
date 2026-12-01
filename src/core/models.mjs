@@ -217,6 +217,49 @@ export function estimateColdStartCostUsd(ctxTokens, modelRaw) {
   };
 }
 
+function toSafeTokenCount(raw) {
+  if (
+    raw === null ||
+    raw === undefined ||
+    typeof raw === 'boolean' ||
+    typeof raw === 'symbol' ||
+    typeof raw === 'object' ||
+    (typeof raw === 'string' && raw.trim() === '')
+  ) {
+    return 0;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * 按模型单价估算一次或累计调用的美元开销拆分（保留 6 位小数精度，复用 getModelPricing）
+ */
+export function estimateUsageCostUsd({
+  inputTokens = 0,
+  cacheReadTokens = 0,
+  outputTokens = 0,
+  model = ''
+} = {}) {
+  const safeInput = toSafeTokenCount(inputTokens);
+  const safeCache = toSafeTokenCount(cacheReadTokens);
+  const safeOutput = toSafeTokenCount(outputTokens);
+  if (!safeInput && !safeCache && !safeOutput) {
+    return { inputUsd: 0, cacheUsd: 0, outputUsd: 0, totalUsd: 0 };
+  }
+  const pricing = getModelPricing(model) || { input: 3.0, cache: 0.15, output: 15.0 };
+  const rawInputUsd = (safeInput / 1e6) * pricing.input;
+  const rawCacheUsd = (safeCache / 1e6) * pricing.cache;
+  const rawOutputUsd = (safeOutput / 1e6) * pricing.output;
+  const rawTotalUsd = rawInputUsd + rawCacheUsd + rawOutputUsd;
+  return {
+    inputUsd: Number(rawInputUsd.toFixed(6)),
+    cacheUsd: Number(rawCacheUsd.toFixed(6)),
+    outputUsd: Number(rawOutputUsd.toFixed(6)),
+    totalUsd: Number(rawTotalUsd.toFixed(6))
+  };
+}
+
 /**
  * 识别放行目标模型是否属于合规轻量档位（Hydrogen / Flash），用于正反馈分流统计
  */

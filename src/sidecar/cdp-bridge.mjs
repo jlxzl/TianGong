@@ -89,20 +89,10 @@ export function loadOverviewClientSource() {
   return readFileSync(new URL('./overview-client.js', import.meta.url), 'utf8');
 }
 
-/**
- * 读取左侧栏原生入口与主面板客户端注入源码（优先构建期内联常量，未定义时按需回退读取构建产物）
- */
-export function loadSidebarPanelSource() {
-  if (typeof __TIANGONG_SIDEBAR_PANEL_SOURCE__ === 'string' && __TIANGONG_SIDEBAR_PANEL_SOURCE__) {
-    return __TIANGONG_SIDEBAR_PANEL_SOURCE__;
-  }
-  const candidates = [
-    new URL('../../dist/sidebar-panel.js', import.meta.url),
-    new URL('./sidebar-panel.js', import.meta.url)
-  ];
-  for (const url of candidates) {
+function readFirstExistingSource(relativePaths) {
+  for (const rel of relativePaths) {
     try {
-      const path = fileURLToPath(url);
+      const path = fileURLToPath(new URL(rel, import.meta.url));
       if (existsSync(path)) {
         return readFileSync(path, 'utf8');
       }
@@ -114,18 +104,51 @@ export function loadSidebarPanelSource() {
 }
 
 /**
- * 构造带版本注入的客户端可执行脚本（包含右侧概览卡片与左侧栏原生主面板）
+ * 读取左侧栏原生入口与主面板客户端注入源码（优先构建期内联常量，未定义时按需回退读取构建产物）
  */
-export function buildInjectionScript(version = FALLBACK_VERSION, rawSource, rawSidebarSource) {
+export function loadSidebarPanelSource() {
+  if (typeof __TIANGONG_SIDEBAR_PANEL_SOURCE__ === 'string' && __TIANGONG_SIDEBAR_PANEL_SOURCE__) {
+    return __TIANGONG_SIDEBAR_PANEL_SOURCE__;
+  }
+  return readFirstExistingSource(['../../dist/sidebar-panel.js', './sidebar-panel.js']);
+}
+
+/**
+ * 读取会话顶部三 Tab 客户端注入源码（优先构建期内联常量，未定义时按需回退读取构建产物）
+ */
+export function loadSessionTabsSource() {
+  if (typeof __TIANGONG_SESSION_TABS_SOURCE__ === 'string' && __TIANGONG_SESSION_TABS_SOURCE__) {
+    return __TIANGONG_SESSION_TABS_SOURCE__;
+  }
+  return readFirstExistingSource(['../../dist/session-tabs.js', './session-tabs.js']);
+}
+
+/**
+ * 构造带版本注入的客户端可执行脚本（包含右侧概览卡片、左侧栏原生主面板与会话三 Tab）
+ */
+export function buildInjectionScript(
+  version = FALLBACK_VERSION,
+  rawSource,
+  rawSidebarSource,
+  rawSessionTabsSource
+) {
   const overviewSource = typeof rawSource === 'string' && rawSource
     ? rawSource
     : loadOverviewClientSource();
   const sidebarSource = typeof rawSidebarSource === 'string'
     ? rawSidebarSource
     : loadSidebarPanelSource();
-  const combined = sidebarSource
-    ? `${overviewSource}\n${sidebarSource}`
-    : overviewSource;
+  const sessionTabsSource = typeof rawSessionTabsSource === 'string'
+    ? rawSessionTabsSource
+    : loadSessionTabsSource();
+  const chunks = [overviewSource];
+  if (sidebarSource) {
+    chunks.push(sidebarSource);
+  }
+  if (sessionTabsSource) {
+    chunks.push(sessionTabsSource);
+  }
+  const combined = chunks.join('\n');
   const safeVersionLiteral = JSON.stringify(String(version || FALLBACK_VERSION));
   return combined.replace(/(['"])__TIANGONG_CLIENT_VERSION__\1/g, () => safeVersionLiteral);
 }
@@ -284,6 +307,7 @@ export function createCdpBridge(options = {}) {
   const openFileFn = options.openFileFn;
   const rawClientSource = options.overviewClientSource;
   const rawSidebarSource = options.sidebarPanelSource;
+  const rawSessionTabsSource = options.sessionTabsSource;
   const pluginRoot = options.pluginRoot || resolveDefaultPluginRoot();
   const appDataDir = options.appDataDir;
   const quotaSamplesPath = options.quotaSamplesPath;
@@ -1072,7 +1096,12 @@ export function createCdpBridge(options = {}) {
       }
 
       await session.send('Runtime.addBinding', { name: BINDING_NAME });
-      const injectionScript = buildInjectionScript(version, rawClientSource, rawSidebarSource);
+      const injectionScript = buildInjectionScript(
+        version,
+        rawClientSource,
+        rawSidebarSource,
+        rawSessionTabsSource
+      );
       const added = await session.send('Page.addScriptToEvaluateOnNewDocument', {
         source: injectionScript
       });

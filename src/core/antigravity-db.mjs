@@ -13,8 +13,17 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSyncWithRetry } from './atomic-fs.mjs';
-import { decodeFields, firstField, nestedFields, stringField, timestampMs } from './protobuf.mjs';
+import {
+  decodeFields,
+  durationMs,
+  firstField,
+  nestedFields,
+  repeatedNestedFields,
+  stringField,
+  timestampMs
+} from './protobuf.mjs';
 import { normalizeModelId } from './models.mjs';
+import { parseWorkspaceUri } from './insights-contract.mjs';
 
 export const BUILTIN_SUBAGENT_NAMES = Object.freeze(new Set([
   'research',
@@ -60,10 +69,10 @@ function openReadOnlyDb(dbPath) {
   return db;
 }
 
-function getSummaryColumns(db) {
+function getTableColumns(db, tableName) {
   const cols = new Set();
   try {
-    const rows = db.prepare('PRAGMA table_info(conversation_summaries)').all();
+    const rows = db.prepare(`PRAGMA table_info(${tableName})`).all();
     for (const r of rows) {
       if (r?.name) cols.add(String(r.name).toLowerCase());
     }
@@ -71,6 +80,63 @@ function getSummaryColumns(db) {
     // ignore
   }
   return cols;
+}
+
+function getSummaryColumns(db) {
+  return getTableColumns(db, 'conversation_summaries');
+}
+
+function parseWorkspaceUrisField(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((u) => String(u || '').trim()).filter(Boolean);
+  }
+  const s = String(raw || '').trim();
+  if (!s) return [];
+  if (s.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(s);
+      if (Array.isArray(parsed)) {
+        return parsed.map((u) => String(u || '').trim()).filter(Boolean);
+      }
+    } catch {
+      // 回落为纯文本解析
+    }
+  }
+  if (s.includes('\n')) {
+    return s.split(/\r?\n/).map((u) => u.trim()).filter(Boolean);
+  }
+  if (/,(?=(?:file|vscode-remote|ssh):\/\/)/i.test(s)) {
+    return s.split(/,(?=(?:file|vscode-remote|ssh):\/\/)/i).map((u) => u.trim()).filter(Boolean);
+  }
+  return [s];
+}
+
+function decodeContextCategories(contextMap) {
+  const categories = [];
+  try {
+    const breakdowns = repeatedNestedFields(contextMap, 3);
+    for (const bd of breakdowns) {
+      const groups = repeatedNestedFields(bd, 1);
+      for (const grp of groups) {
+        const label = stringField(grp, 1);
+        const tokens = Math.max(0, Number(firstField(grp, 4, 0)) || 0);
+        const children = [];
+        for (const child of repeatedNestedFields(grp, 5)) {
+          const childLabel = stringField(child, 1);
+          const childTokens = Math.max(0, Number(firstField(child, 3, 0)) || 0);
+          if (childLabel || childTokens > 0) {
+            children.push({ label: childLabel, tokens: childTokens });
+          }
+        }
+        if (label || tokens > 0 || children.length > 0) {
+          categories.push({ label, tokens, children });
+        }
+      }
+    }
+  } catch {
+    // 子字段异常时 Fail-Open 返回已解码部分
+  }
+  return categories;
 }
 
 function parseModifiedTimeMs(raw) {
@@ -114,42 +180,287 @@ export function decodeGenerationMetadata(bytes) {
   });
 
   const modelName = stringField(chat, 21) || stringField(chat, 19);
+  const rawModelEnum = firstField(chat, 3, null);
+  const modelEnum = typeof rawModelEnum === 'number' && Number.isFinite(rawModelEnum) ? rawModelEnum : null;
   const inputTokens = firstField(usage, 2, 0) || 0;
   const outputTokens = firstField(usage, 3, 0) || 0;
   const cacheReadTokens = firstField(usage, 5, 0) || 0;
+  const thinkingTokens = Math.max(0, Number(firstField(usage, 9, 0)) || 0);
+  const answerTokens = Math.max(0, Number(firstField(usage, 10, 0)) || 0);
   const hasUsage = usage.has(2) || usage.has(5);
   const providerInputTokens = hasUsage ? inputTokens + cacheReadTokens : null;
   const contextUsedTokens = firstField(context, 1, 0) || 0;
   const contextMaxTokens = firstField(context, 4, 0) || 0;
   const ctxTokens = providerInputTokens !== null ? providerInputTokens : contextUsedTokens;
+  const ttftMs = durationMs(firstField(chat, 11));
+  const streamingMs = durationMs(firstField(chat, 12));
+  const retries = Math.max(0, Number(firstField(chat, 14, 0)) || 0);
+  const contextCategories = decodeContextCategories(context);
 
   return {
     modelName,
     normalizedModel: normalizeModelId(modelName),
+    modelEnum,
     stepIndices,
     inputTokens,
     outputTokens,
     cacheReadTokens,
+    thinkingTokens,
+    answerTokens,
     providerInputTokens,
     contextUsedTokens,
     contextMaxTokens,
-    ctxTokens
+    ctxTokens,
+    ttftMs,
+    streamingMs,
+    retries,
+    contextCategories
   };
+}
+
+/**
+ * 解码 steps.metadata 全量时间戳（created[1] / viewable[6] / finished[7] / completed[8]）及起止耗时
+ */
+export function decodeStepTimings(metadataBytes) {
+  const empty = {
+    createdMs: null,
+    viewableMs: null,
+    finishedMs: null,
+    completedMs: null,
+    startMs: null,
+    endMs: null,
+    durationMs: null
+  };
+  if (!metadataBytes) return empty;
+  try {
+    const f = decodeFields(metadataBytes);
+    const createdMs = timestampMs(firstField(f, 1));
+    const viewableMs = timestampMs(firstField(f, 6));
+    const finishedMs = timestampMs(firstField(f, 7));
+    const completedMs = timestampMs(firstField(f, 8));
+    const startMs = createdMs ?? viewableMs ?? null;
+    const endMs = completedMs ?? finishedMs ?? (createdMs !== null ? viewableMs : null) ?? null;
+    const durationMsVal = (startMs !== null && endMs !== null)
+      ? Math.max(0, Math.round((endMs - startMs) * 1000) / 1000)
+      : null;
+    return {
+      createdMs,
+      viewableMs,
+      finishedMs,
+      completedMs,
+      startMs,
+      endMs,
+      durationMs: durationMsVal
+    };
+  } catch {
+    return empty;
+  }
 }
 
 /**
  * 解码 steps.metadata 时间戳（优先 completedMs / finishedMs / createdMs）
  */
 export function decodeStepTimestampMs(metadataBytes) {
-  if (!metadataBytes) return null;
+  const t = decodeStepTimings(metadataBytes);
+  return t.completedMs || t.finishedMs || t.createdMs || null;
+}
+
+/**
+ * 只读读取全局会话摘要列表（按 last_modified_time 降序，自动兼容缺列历史表结构与 Fail-Open）
+ */
+export function readConversationSummaries({ appDataDir, limit } = {}) {
+  const dbPath = join(getAntigravityRoot(appDataDir), 'conversation_summaries.db');
+  let db = null;
   try {
-    const f = decodeFields(metadataBytes);
-    const createdMs = timestampMs(firstField(f, 1));
-    const finishedMs = timestampMs(firstField(f, 7));
-    const completedMs = timestampMs(firstField(f, 8));
-    return completedMs || finishedMs || createdMs || null;
+    db = openReadOnlyDb(dbPath);
+    if (!db) return [];
+
+    const cols = getSummaryColumns(db);
+    if (!cols.has('conversation_id')) return [];
+
+    const colExpr = (name, fallbackSql) => (cols.has(name) ? name : `${fallbackSql} AS ${name}`);
+    const selectSql = [
+      'conversation_id',
+      colExpr('title', "''"),
+      colExpr('preview', "''"),
+      colExpr('step_count', '0'),
+      colExpr('last_modified_time', "''"),
+      colExpr('workspace_uris', "''"),
+      colExpr('status', "''"),
+      colExpr('source', "''"),
+      colExpr('project_id', "''"),
+      colExpr('agent_name', "''"),
+      colExpr('parent_conversation_id', "''"),
+      colExpr('nesting_depth', '0'),
+      colExpr('not_fully_idle', '0'),
+      colExpr('killed', '0'),
+      colExpr('last_user_input_time', "''"),
+      colExpr('last_user_input_step_index', 'NULL'),
+      colExpr('group_id', "''")
+    ].join(', ');
+
+    const orderClause = cols.has('last_modified_time') ? ' ORDER BY last_modified_time DESC' : '';
+    const numLimit = (
+      limit !== null &&
+      limit !== undefined &&
+      typeof limit !== 'boolean' &&
+      !(typeof limit === 'string' && limit.trim() === '')
+    ) ? Number(limit) : NaN;
+    const safeLimit = Number.isFinite(numLimit) && numLimit > 0
+      ? Math.min(10000, Math.floor(numLimit))
+      : 0;
+
+    const rows = safeLimit > 0
+      ? db.prepare(`SELECT ${selectSql} FROM conversation_summaries${orderClause} LIMIT ?`).all(safeLimit)
+      : db.prepare(`SELECT ${selectSql} FROM conversation_summaries${orderClause}`).all();
+
+    const out = [];
+    for (const r of rows) {
+      const conversationId = String(r.conversation_id || '').trim();
+      if (!conversationId) continue;
+      const lastModifiedTime = String(r.last_modified_time || '');
+      const lastUserInputTime = String(r.last_user_input_time || '');
+      const workspaceUris = parseWorkspaceUrisField(r.workspace_uris);
+      const workspaces = workspaceUris
+        .map((u) => parseWorkspaceUri(u))
+        .filter((w) => w.path || w.name);
+      const status = String(r.status || '');
+      const notFullyIdle = Boolean(r.not_fully_idle);
+      const killed = Boolean(r.killed);
+      const rawStepIdx = r.last_user_input_step_index;
+      const lastUserInputStepIndex = (
+        rawStepIdx !== null &&
+        rawStepIdx !== undefined &&
+        rawStepIdx !== '' &&
+        Number.isFinite(Number(rawStepIdx))
+      ) ? Math.trunc(Number(rawStepIdx)) : null;
+
+      out.push({
+        conversationId,
+        title: String(r.title || '').trim(),
+        preview: String(r.preview || '').trim(),
+        stepCount: Math.max(0, Number(r.step_count) || 0),
+        lastModifiedTime,
+        lastModifiedMs: parseModifiedTimeMs(lastModifiedTime),
+        workspaceUris,
+        workspaces,
+        status,
+        source: String(r.source || ''),
+        projectId: String(r.project_id || ''),
+        agentName: String(r.agent_name || '').trim(),
+        parentConversationId: String(r.parent_conversation_id || '').trim(),
+        nestingDepth: Math.max(0, Number(r.nesting_depth) || 0),
+        notFullyIdle,
+        killed,
+        isRunning: !killed && (status === 'CASCADE_RUN_STATUS_RUNNING' || notFullyIdle),
+        lastUserInputTime,
+        lastUserInputMs: parseModifiedTimeMs(lastUserInputTime),
+        lastUserInputStepIndex,
+        groupId: String(r.group_id || '')
+      });
+    }
+    return out;
   } catch {
-    return null;
+    return [];
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 只读读取指定会话的全部 gen_metadata 记录（按 idx 升序，跳过损坏单行，全链路 Fail-Open）
+ */
+export function readConversationGenerations(conversationId, { appDataDir, afterIdx = null } = {}) {
+  if (!conversationId) return [];
+  const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
+  let db = null;
+  try {
+    db = openReadOnlyDb(dbPath);
+    if (!db) return [];
+
+    const rows = Number.isInteger(afterIdx)
+      ? db.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC').all(afterIdx)
+      : db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
+
+    const out = [];
+    for (const row of rows) {
+      if (!row || !row.data) continue;
+      try {
+        const gen = decodeGenerationMetadata(row.data);
+        out.push({
+          idx: Number(row.idx),
+          ...gen
+        });
+      } catch {
+        // 跳过单条损坏 Protobuf 记录，保持其余轮次可读
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 只读读取指定会话的全部 steps 记录（按 idx 升序，含 stepType/status/timings，按需包含 stepPayload）
+ */
+export function readConversationSteps(conversationId, { appDataDir, includePayload = false, afterIdx = null } = {}) {
+  if (!conversationId) return [];
+  const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
+  let db = null;
+  try {
+    db = openReadOnlyDb(dbPath);
+    if (!db) return [];
+
+    const cols = getTableColumns(db, 'steps');
+    if (!cols.has('idx')) return [];
+
+    const colExpr = (name, fallbackSql) => (cols.has(name) ? name : `${fallbackSql} AS ${name}`);
+    const selectCols = [
+      'idx',
+      colExpr('step_type', "''"),
+      colExpr('status', "''"),
+      colExpr('has_subtrajectory', '0'),
+      colExpr('metadata', 'NULL'),
+      colExpr('error_details', 'NULL'),
+      colExpr('step_format', "''")
+    ];
+    if (includePayload) {
+      selectCols.push(colExpr('step_payload', 'NULL'));
+    }
+
+    const selectSql = selectCols.join(', ');
+    const rows = Number.isInteger(afterIdx)
+      ? db.prepare(`SELECT ${selectSql} FROM steps WHERE idx > ? ORDER BY idx ASC`).all(afterIdx)
+      : db.prepare(`SELECT ${selectSql} FROM steps ORDER BY idx ASC`).all();
+
+    return rows.map((r) => {
+      const timings = decodeStepTimings(r.metadata);
+      const errRaw = r.error_details;
+      const hasError = Boolean(
+        errRaw && (typeof errRaw === 'string' ? errRaw.length > 0 : errRaw.byteLength > 0)
+      );
+      const item = {
+        idx: Number(r.idx),
+        stepType: String(r.step_type || ''),
+        status: String(r.status || ''),
+        hasSubtrajectory: Boolean(r.has_subtrajectory),
+        hasError,
+        stepFormat: String(r.step_format || ''),
+        timings,
+        timestampMs: timings.completedMs || timings.finishedMs || timings.createdMs || null
+      };
+      if (includePayload) {
+        item.stepPayload = r.step_payload ?? null;
+      }
+      return item;
+    });
+  } catch {
+    return [];
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
   }
 }
 

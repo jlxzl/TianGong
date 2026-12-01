@@ -54,6 +54,21 @@ export function nestedFields(map, number) {
   return decodeFields(raw);
 }
 
+export function repeatedNestedFields(map, number) {
+  const rawList = map.get(number);
+  if (!Array.isArray(rawList) || rawList.length === 0) return [];
+  const out = [];
+  for (const raw of rawList) {
+    if (!raw || typeof raw === 'number') continue;
+    try {
+      out.push(decodeFields(raw));
+    } catch {
+      // 跳过单条损坏子消息，保持只读 Fail-Open
+    }
+  }
+  return out;
+}
+
 export function stringField(map, number) {
   const raw = firstField(map, number);
   if (!raw || typeof raw === 'number') return '';
@@ -67,4 +82,21 @@ export function timestampMs(bytes) {
   const nanos = firstField(map, 2, 0);
   if (!seconds && !nanos) return null;
   return seconds * 1000 + nanos / 1e6;
+}
+
+/**
+ * 解码 google.protobuf.Duration（seconds[1] + nanos[2]）为毫秒数；空消息或非法字节返回 null
+ */
+export function durationMs(bytes) {
+  if (!bytes || typeof bytes === 'number') return null;
+  try {
+    const map = decodeFields(bytes);
+    if (!map.has(1) && !map.has(2)) return null;
+    const seconds = Number(firstField(map, 1, 0) || 0);
+    const nanos = Number(firstField(map, 2, 0) || 0);
+    const ms = seconds * 1000 + nanos / 1e6;
+    return Number.isFinite(ms) ? Math.round(ms * 1000) / 1000 : null;
+  } catch {
+    return null;
+  }
 }

@@ -4,7 +4,8 @@
  *   - dist/hook-dispatch.mjs（零外部依赖，供 hooks.json 高速调用）
  *   - dist/mcp-server.mjs（打包 MCP SDK，供 mcp_config.json 启动 5 个 dev_server_* 工具与后台热更新）
  *   - dist/sidebar-panel.js（左侧栏原生入口 + Shadow DOM 主面板前端 IIFE，供本地调试与单测验证，同时内联进 dist/sidecar.mjs）
- *   - dist/sidecar.mjs（零外部依赖，内联概览卡片与左侧栏主面板注入脚本，供 sidecars/native-bridge/main.mjs 启动）
+ *   - dist/session-tabs.js（会话顶部三 Tab 注入前端 IIFE，供本地调试与单测验证，同时内联进 dist/sidecar.mjs）
+ *   - dist/sidecar.mjs（零外部依赖，内联概览卡片、左侧栏主面板与会话三 Tab 注入脚本，供 sidecars/native-bridge/main.mjs 启动）
  *   - dist/relaunch-worker.mjs（零外部依赖纯 Node 静态重启执行器）
  */
 
@@ -224,14 +225,64 @@ await esbuild.build({
   minify: false
 });
 
-// 3. 编译静态 UI 模板与 SVG Logo AST，打包左侧栏原生入口 + Shadow DOM 主面板客户端 IIFE
+/**
+ * 从双主题外置 assets/logo.svg 派生纯净内联 currentColor SVG（移除 <style>、tg-logo-stroke 与硬编码描边色）
+ */
+function deriveInlineLogoSvg(rawSvg, strokeWidth) {
+  let svg = String(rawSvg || '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/\s+class\s*=\s*(?:"[^"]*"|'[^']*')/gi, (full) => (
+      full.includes('tg-logo-stroke') ? '' : full
+    ))
+    .replace(/\s+stroke\s*=\s*(?:"[^"]*"|'[^']*')/gi, '')
+    .replace(/\s+stroke-width\s*=\s*(?:"[^"]*"|'[^']*')/gi, ` stroke-width="${strokeWidth}"`);
+
+  if (!/\sstroke-width\s*=/i.test(svg)) {
+    svg = svg.replace(/<svg\b([^>]*)>/i, (_m, attrs) => `<svg${attrs} stroke-width="${strokeWidth}">`);
+  }
+  svg = svg.replace(/<svg\b([^>]*)>/i, (_m, attrs) => `<svg${attrs} stroke="currentColor">`);
+  return svg.replace(/\r?\n\s*\r?\n/g, '\n').trim();
+}
+
+function decodeJsUnicodeEscapes(text) {
+  return String(text || '')
+    .replace(/\\u\{([0-9a-fA-F]+)\}/g, (match, hex) => {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    })
+    .replace(/\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})/g, (_m, hi, lo) => {
+      const code = ((Number.parseInt(hi, 16) - 0xd800) << 10) + (Number.parseInt(lo, 16) - 0xdc00) + 0x10000;
+      return String.fromCodePoint(code);
+    })
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_m, hex) => String.fromCodePoint(Number.parseInt(hex, 16)));
+}
+
+function assertClientBundleSafe(name, code, rawSource = '') {
+  if (/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(code)) {
+    throw new Error(`构建门禁失败：${name} 产物包含禁止的 innerHTML/outerHTML/insertAdjacentHTML`);
+  }
+  if (code.includes('agy-powertools')) {
+    throw new Error(`构建门禁失败：${name} 产物包含禁止的 agy-powertools 符号`);
+  }
+  if (code.includes('/main.js')) {
+    throw new Error(`构建门禁失败：${name} 产物包含禁止的 /main.js 抓取逻辑`);
+  }
+  const decoded = decodeJsUnicodeEscapes(code);
+  if (
+    /\p{Extended_Pictographic}/u.test(code) ||
+    /\p{Extended_Pictographic}/u.test(decoded) ||
+    (rawSource && /\p{Extended_Pictographic}/u.test(rawSource))
+  ) {
+    throw new Error(`构建门禁失败：${name} 产物包含禁止的 emoji 字符`);
+  }
+}
+
+// 3. 编译静态 UI 模板与纯净 currentColor SVG Logo AST，打包左侧栏原生入口与会话三 Tab 客户端 IIFE
 const cssText = readFileSync(join(rootDir, 'src/ui/styles.css'), 'utf8');
-const logoSvg = readFileSync(join(rootDir, 'assets/logo.svg'), 'utf8').trim();
-const navLogoSvg = logoSvg
-  .replace(/id="tg-ring"/g, 'id="tg-nav-ring"')
-  .replace(/url\(#tg-ring\)/g, 'url(#tg-nav-ring)')
-  .replace(/id="tg-core"/g, 'id="tg-nav-core"')
-  .replace(/url\(#tg-core\)/g, 'url(#tg-nav-core)');
+const rawLogoSvg = readFileSync(join(rootDir, 'assets/logo.svg'), 'utf8').trim();
+const panelLogoSvg = deriveInlineLogoSvg(rawLogoSvg, 8);
+const navLogoSvg = deriveInlineLogoSvg(rawLogoSvg, 12);
 
 const templateHtml = readFileSync(join(rootDir, 'src/ui/index.html'), 'utf8');
 const bodyMatch = templateHtml.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
@@ -240,14 +291,16 @@ if (!bodyMatch) {
 }
 const bodyMarkup = bodyMatch[1]
   .replace(/__TIANGONG_VERSION__/g, () => pkgVersion)
-  .replace('<!-- __TIANGONG_LOGO_SVG__ -->', () => logoSvg);
+  .replace('<!-- __TIANGONG_LOGO_SVG__ -->', () => panelLogoSvg);
 
 const panelTemplateAst = parseStaticHtmlToAst(bodyMarkup);
 const navLogoAstList = parseStaticHtmlToAst(navLogoSvg);
 const navLogoAst = navLogoAstList[0] || null;
 
+const sidebarPanelEntryPath = join(rootDir, 'src/sidecar/sidebar-panel.js');
+const sidebarPanelRaw = readFileSync(sidebarPanelEntryPath, 'utf8');
 const sidebarPanelBuild = await esbuild.build({
-  entryPoints: [join(rootDir, 'src/sidecar/sidebar-panel.js')],
+  entryPoints: [sidebarPanelEntryPath],
   bundle: true,
   platform: 'browser',
   format: 'iife',
@@ -263,18 +316,30 @@ const sidebarPanelBuild = await esbuild.build({
 });
 
 const sidebarPanelSource = sidebarPanelBuild.outputFiles[0].text;
-if (/\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/.test(sidebarPanelSource)) {
-  throw new Error('构建门禁失败：sidebar-panel 产物包含禁止的 innerHTML/outerHTML/insertAdjacentHTML');
-}
-if (sidebarPanelSource.includes('agy-powertools')) {
-  throw new Error('构建门禁失败：sidebar-panel 产物包含禁止的 agy-powertools 符号');
-}
-if (sidebarPanelSource.includes('/main.js')) {
-  throw new Error('构建门禁失败：sidebar-panel 产物包含禁止的 /main.js 抓取逻辑');
-}
+assertClientBundleSafe('sidebar-panel', sidebarPanelSource, sidebarPanelRaw);
 writeFileSync(join(distDir, 'sidebar-panel.js'), sidebarPanelSource, 'utf8');
 
-// 4. 打包 Native Bridge Sidecar 主入口（内联概览客户端 + 左侧栏主面板客户端源码与版本号）
+const sessionTabsEntryPath = join(rootDir, 'src/sidecar/session-tabs.js');
+const sessionTabsRaw = readFileSync(sessionTabsEntryPath, 'utf8');
+const sessionTabsBuild = await esbuild.build({
+  entryPoints: [sessionTabsEntryPath],
+  bundle: true,
+  platform: 'browser',
+  format: 'iife',
+  target: 'es2022',
+  define: {
+    ...versionDefine,
+    __TIANGONG_LOGO_AST__: JSON.stringify(navLogoAst)
+  },
+  write: false,
+  minify: true
+});
+
+const sessionTabsSource = sessionTabsBuild.outputFiles[0].text;
+assertClientBundleSafe('session-tabs', sessionTabsSource, sessionTabsRaw);
+writeFileSync(join(distDir, 'session-tabs.js'), sessionTabsSource, 'utf8');
+
+// 4. 打包 Native Bridge Sidecar 主入口（内联概览客户端、左侧栏主面板与会话三 Tab 客户端源码与版本号）
 const overviewClientSource = readFileSync(join(rootDir, 'src/sidecar/overview-client.js'), 'utf8');
 await esbuild.build({
   entryPoints: [join(rootDir, 'src/sidecar/main.mjs')],
@@ -287,7 +352,8 @@ await esbuild.build({
   define: {
     ...versionDefine,
     __TIANGONG_OVERVIEW_CLIENT_SOURCE__: JSON.stringify(overviewClientSource),
-    __TIANGONG_SIDEBAR_PANEL_SOURCE__: JSON.stringify(sidebarPanelSource)
+    __TIANGONG_SIDEBAR_PANEL_SOURCE__: JSON.stringify(sidebarPanelSource),
+    __TIANGONG_SESSION_TABS_SOURCE__: JSON.stringify(sessionTabsSource)
   },
   outfile: join(distDir, 'sidecar.mjs'),
   minify: false
@@ -317,4 +383,4 @@ for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/nat
   JSON.parse(buf.toString('utf8'));
 }
 
-console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidecar.mjs, dist/relaunch-worker.mjs）`);
+console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidebar-panel.js, dist/session-tabs.js, dist/sidecar.mjs, dist/relaunch-worker.mjs）`);

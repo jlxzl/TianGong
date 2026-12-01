@@ -11,6 +11,7 @@ import {
   withFileLockSync
 } from './atomic-fs.mjs';
 import { isValidCatalogModelId, normalizeModelId } from './models.mjs';
+import { INSIGHTS_RANGES } from './insights-contract.mjs';
 
 export const SCHEMA_VERSION = 1;
 
@@ -77,12 +78,25 @@ export const DEFAULT_SETTINGS = Object.freeze({
       maxLogLines: 1000,
       readyTimeoutSec: 30,
       showOtherWorkspaces: true
+    },
+    insights: {
+      enabled: true,
+      sessionTabsEnabled: true,
+      resetTabOnConversationChange: true,
+      fleetTabVisibility: 'always',
+      defaultOverviewRange: '7d',
+      defaultTimelineGranularity: 'turn',
+      defaultTimelineMode: 'total'
     }
   }
 });
 
 const VALID_LARGE_CTX_ACTIONS = new Set(['deny', 'force_ask']);
 const VALID_RESEARCH_MODELS = new Set(['flash_lite', 'flash', 'pro', 'inherit']);
+const VALID_FLEET_TAB_VISIBILITY = new Set(['always', 'when-children', 'hidden']);
+const VALID_INSIGHTS_RANGES = new Set(INSIGHTS_RANGES);
+const VALID_TIMELINE_GRANULARITIES = new Set(['step', 'turn']);
+const VALID_TIMELINE_MODES = new Set(['total', 'delta']);
 const REPO_SLUG_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 export function getPluginDataDir(overrideDir) {
@@ -147,6 +161,8 @@ export function sanitizeSettings(raw) {
   const qg = isPlainObject(merged.modules?.quotaGuard) ? merged.modules.quotaGuard : dqg;
   const dds = defaults.modules.devServers;
   const ds = isPlainObject(merged.modules?.devServers) ? merged.modules.devServers : dds;
+  const dins = defaults.modules.insights;
+  const ins = isPlainObject(merged.modules?.insights) ? merged.modules.insights : dins;
   const au = isPlainObject(merged.autoUpdate) ? merged.autoUpdate : defaults.autoUpdate;
   const repoSlug = typeof au.repository === 'string' && REPO_SLUG_REGEX.test(au.repository.trim())
     ? au.repository.trim()
@@ -235,6 +251,23 @@ export function sanitizeSettings(raw) {
         maxLogLines: clampNumber(ds.maxLogLines, dds.maxLogLines, 100, 5000, true),
         readyTimeoutSec: clampNumber(ds.readyTimeoutSec, dds.readyTimeoutSec, 5, 120, true),
         showOtherWorkspaces: toBool(ds.showOtherWorkspaces, dds.showOtherWorkspaces)
+      },
+      insights: {
+        enabled: toBool(ins.enabled, dins.enabled),
+        sessionTabsEnabled: toBool(ins.sessionTabsEnabled, dins.sessionTabsEnabled),
+        resetTabOnConversationChange: toBool(ins.resetTabOnConversationChange, dins.resetTabOnConversationChange),
+        fleetTabVisibility: VALID_FLEET_TAB_VISIBILITY.has(ins.fleetTabVisibility)
+          ? ins.fleetTabVisibility
+          : dins.fleetTabVisibility,
+        defaultOverviewRange: VALID_INSIGHTS_RANGES.has(ins.defaultOverviewRange)
+          ? ins.defaultOverviewRange
+          : dins.defaultOverviewRange,
+        defaultTimelineGranularity: VALID_TIMELINE_GRANULARITIES.has(ins.defaultTimelineGranularity)
+          ? ins.defaultTimelineGranularity
+          : dins.defaultTimelineGranularity,
+        defaultTimelineMode: VALID_TIMELINE_MODES.has(ins.defaultTimelineMode)
+          ? ins.defaultTimelineMode
+          : dins.defaultTimelineMode
       }
     }
   };
