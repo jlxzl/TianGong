@@ -1,0 +1,918 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync
+} from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+
+import {
+  getContextLedgerPath,
+  queryInsightsOverview,
+  scanContextLedgerOnce,
+  startContextLedgerMonitor
+} from '../src/core/context-ledger.mjs';
+import {
+  CONTEXT_CATEGORY_META,
+  INSIGHTS_SCHEMA_VERSION,
+  formatLocalDateKey
+} from '../src/core/insights-contract.mjs';
+import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
+
+const DAY_MS = 24 * 3600 * 1000;
+
+function createLedgerEnv() {
+  const root = mkdtempSync(join(tmpdir(), 'tg-ctx-ledger-'));
+  const dataDir = join(root, 'plugin_data');
+  const appDataDir = join(root, 'agy');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(join(appDataDir, 'conversations'), { recursive: true });
+  mkdirSync(join(appDataDir, 'brain'), { recursive: true });
+
+  return {
+    root,
+    dataDir,
+    appDataDir,
+    writeSummaries(items) {
+      const dbPath = join(appDataDir, 'conversation_summaries.db');
+      const db = new DatabaseSync(dbPath);
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS conversation_summaries (
+          conversation_id TEXT PRIMARY KEY,
+          title TEXT,
+          preview TEXT,
+          step_count INTEGER,
+          last_modified_time TEXT,
+          workspace_uris TEXT,
+          status TEXT,
+          source TEXT,
+          project_id TEXT,
+          agent_name TEXT,
+          parent_conversation_id TEXT,
+          nesting_depth INTEGER,
+          not_fully_idle INTEGER,
+          killed INTEGER,
+          last_user_input_time TEXT,
+          last_user_input_step_index INTEGER,
+          group_id TEXT
+        );
+      `);
+      const ins = db.prepare(`
+        INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
+      for (const s of items) {
+        ins.run(
+          s.conversationId,
+          s.title ?? '',
+          s.preview ?? '',
+          s.stepCount ?? 0,
+          s.lastModifiedTime ?? '',
+          JSON.stringify(s.workspaceUris ?? []),
+          s.status ?? 'CASCADE_RUN_STATUS_IDLE',
+          s.source ?? 'hub',
+          s.projectId ?? '',
+          s.agentName ?? '',
+          s.parentConversationId ?? '',
+          s.nestingDepth ?? 0,
+          s.notFullyIdle ? 1 : 0,
+          s.killed ? 1 : 0,
+          s.lastUserInputTime ?? '',
+          s.lastUserInputStepIndex ?? null,
+          s.groupId ?? ''
+        );
+      }
+      db.close();
+    },
+    writeConvDb(convId, { gens = [], steps = [], mtimeMs = null } = {}) {
+      const dbPath = join(appDataDir, 'conversations', `${convId}.db`);
+      const db = new DatabaseSync(dbPath);
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+        CREATE TABLE IF NOT EXISTS steps (
+          idx INTEGER PRIMARY KEY,
+          step_type TEXT,
+          status TEXT,
+          has_subtrajectory INTEGER,
+          metadata BLOB,
+          error_details BLOB,
+          step_payload BLOB,
+          step_format TEXT
+        );
+      `);
+      for (const g of gens) {
+        db.prepare('INSERT OR REPLACE INTO gen_metadata VALUES (?, ?)').run(
+          g.idx,
+          buildGenMetadataBlob({
+            modelName: g.modelName,
+            inputTokens: g.inputTokens ?? 0,
+            cacheReadTokens: g.cacheReadTokens ?? 0,
+            outputTokens: g.outputTokens ?? 0,
+            thinkingTokens: g.thinkingTokens,
+            answerTokens: g.answerTokens,
+            contextUsedTokens: g.contextUsedTokens,
+            contextMaxTokens: g.contextMaxTokens,
+            contextCategories: g.contextCategories,
+            ttftMs: g.ttftMs,
+            streamingMs: g.streamingMs,
+            stepIndex: g.stepIndex,
+            stepIndices: g.stepIndices
+          })
+        );
+        if (g.stepIndex !== undefined && g.ts !== undefined && steps.length === 0) {
+          db.prepare('INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+            g.stepIndex,
+            'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+            'CORTEX_STEP_STATUS_DONE',
+            0,
+            buildStepMetadataBlob(g.ts),
+            null,
+            null,
+            'proto'
+          );
+        }
+      }
+      for (const st of steps) {
+        db.prepare('INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+          st.idx,
+          st.stepType ?? '15',
+          st.status ?? 'DONE',
+          st.hasSubtrajectory ? 1 : 0,
+          buildStepMetadataBlob(st.timings ?? st.ts),
+          null,
+          null,
+          'proto'
+        );
+      }
+      db.close();
+      if (typeof mtimeMs === 'number' && Number.isFinite(mtimeMs)) {
+        const sec = mtimeMs / 1000;
+        utimesSync(dbPath, sec, sec);
+      }
+      return dbPath;
+    },
+    writeTranscript(convId, entries) {
+      const dir = join(appDataDir, 'brain', convId, '.system_generated', 'logs');
+      mkdirSync(dir, { recursive: true });
+      const filePath = join(dir, 'transcript.jsonl');
+      const content = entries.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n';
+      writeFileSync(filePath, content, 'utf8');
+      return filePath;
+    },
+    appendTranscript(convId, entries) {
+      const filePath = join(appDataDir, 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+      const content = entries.map((e) => (typeof e === 'string' ? e : JSON.stringify(e))).join('\n') + '\n';
+      appendFileSync(filePath, content, 'utf8');
+    },
+    cleanup() {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+}
+
+test('context-ledger: 增量水位扫描幂等性、新 generation 增量更新与掉缓存归因', () => {
+  const env = createLedgerEnv();
+  const now = new Date(2026, 11, 1, 14, 0, 0, 0).getTime();
+  const min = 60 * 1000;
+
+  try {
+    env.writeSummaries([
+      {
+        conversationId: 'conv-main',
+        title: '核心洞察模块开发',
+        stepCount: 8,
+        lastModifiedTime: new Date(now - min).toISOString(),
+        workspaceUris: ['file:///d%3A/demo/project-alpha'],
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        notFullyIdle: true
+      },
+      {
+        conversationId: 'conv-child',
+        title: '子任务',
+        stepCount: 2,
+        lastModifiedTime: new Date(now - 2 * min).toISOString(),
+        workspaceUris: ['file:///d%3A/demo/project-alpha'],
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        agentName: 'worker-1',
+        parentConversationId: 'conv-main'
+      }
+    ]);
+
+    env.writeConvDb('conv-main', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Neon (XHigh)',
+          inputTokens: 60000,
+          cacheReadTokens: 0,
+          outputTokens: 1000,
+          thinkingTokens: 600,
+          answerTokens: 400,
+          contextUsedTokens: 60000,
+          contextMaxTokens: 1000000,
+          stepIndex: 1
+        },
+        {
+          idx: 1,
+          modelName: 'Gemini 4 Neon (XHigh)',
+          inputTokens: 5000,
+          cacheReadTokens: 60000,
+          outputTokens: 800,
+          thinkingTokens: 500,
+          answerTokens: 300,
+          contextUsedTokens: 65000,
+          contextMaxTokens: 1000000,
+          stepIndex: 3
+        }
+      ],
+      steps: [
+        { idx: 0, timings: { createdMs: now - 10 * min, completedMs: now - 10 * min + 200 } },
+        { idx: 1, timings: { createdMs: now - 9 * min, completedMs: now - 9 * min + 1800 } },
+        // 仅有 createdMs 时 durationMs 为 null，必须安全跳过不污染总时长
+        { idx: 2, timings: { createdMs: now - 8 * min } },
+        { idx: 3, timings: { createdMs: now - 7 * min, completedMs: now - 7 * min + 2200 } }
+      ]
+    });
+
+    const scan1 = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(scan1.ok, true);
+    assert.equal(scan1.newRecords, 2);
+    assert.equal(scan1.changed, true);
+
+    const overview1 = queryInsightsOverview({ range: '7d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(overview1.schemaVersion, INSIGHTS_SCHEMA_VERSION);
+    assert.equal(overview1.kpi.sessionsCount, 1);
+    assert.equal(overview1.kpi.uncachedInputTokens, 65000);
+    assert.equal(overview1.kpi.cacheReadTokens, 60000);
+    assert.equal(overview1.kpi.totalInputTokens, 125000);
+    assert.equal(overview1.kpi.outputTokens, 1800);
+    assert.equal(overview1.kpi.thinkingTokens, 1100);
+    assert.equal(overview1.kpi.answerTokens, 700);
+    assert.equal(overview1.kpi.totalTokens, 126800);
+    assert.equal(overview1.kpi.cacheHitRatePct, 48.0);
+    assert.equal(overview1.kpi.activeDurationMs, 4200);
+    assert.equal(overview1.kpi.unexpectedDrops, 0);
+
+    assert.equal(overview1.sessions.length, 1);
+    assert.equal(overview1.sessions[0].title, '核心洞察模块开发');
+    assert.equal(overview1.sessions[0].workspaceName, 'project-alpha');
+    assert.equal(overview1.sessions[0].workspacePath, 'D:/demo/project-alpha');
+    assert.equal(overview1.sessions[0].isRunning, true);
+    assert.equal(overview1.sessions[0].childCount, 1);
+    assert.equal(overview1.sessions[0].stepsCount, 8);
+    assert.equal(overview1.sessions[0].latestCtxTokens, 65000);
+    assert.equal(overview1.sessions[0].contextMaxTokens, 1000000);
+    assert.equal(overview1.sessions[0].contextFillPct, 6.5);
+
+    // 二次扫描完全幂等，不重复累加
+    const scan2 = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 1000 });
+    assert.equal(scan2.ok, true);
+    assert.equal(scan2.newRecords, 0);
+    assert.equal(scan2.changed, false);
+
+    // 追加第 3 条 generation（同模型短间隔突发掉 0，ctx=90000），验证仅增量统计新记录与异常掉缓存归因
+    env.writeConvDb('conv-main', {
+      gens: [
+        {
+          idx: 2,
+          modelName: 'Gemini 4 Neon (XHigh)',
+          inputTokens: 90000,
+          cacheReadTokens: 0,
+          outputTokens: 400,
+          thinkingTokens: 250,
+          answerTokens: 150,
+          contextUsedTokens: 90000,
+          contextMaxTokens: 1000000,
+          stepIndex: 5
+        }
+      ],
+      steps: [
+        { idx: 5, timings: { createdMs: now - 5 * min, completedMs: now - 5 * min + 1500 } }
+      ]
+    });
+
+    const scan3 = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 2000 });
+    assert.equal(scan3.ok, true);
+    assert.equal(scan3.newRecords, 1);
+    assert.equal(scan3.changed, true);
+
+    const overview2 = queryInsightsOverview({ range: '7d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 2000 });
+    assert.equal(overview2.kpi.uncachedInputTokens, 155000);
+    assert.equal(overview2.kpi.cacheReadTokens, 60000);
+    assert.equal(overview2.kpi.outputTokens, 2200);
+    assert.equal(overview2.kpi.activeDurationMs, 5700);
+    assert.equal(overview2.kpi.unexpectedDrops, 1);
+    assert.ok(overview2.kpi.unexpectedWasteUsd > 0.2);
+    assert.equal(overview2.sessions[0].lastDropCause, 'upstream_eviction');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('context-ledger: transcript.jsonl 按字节偏移增量提取技能、工具、命令程序与轮次', () => {
+  const env = createLedgerEnv();
+  const now = new Date(2026, 11, 1, 15, 0, 0, 0).getTime();
+
+  try {
+    env.writeConvDb('conv-tr', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Hydrogen (High)',
+          inputTokens: 10000,
+          cacheReadTokens: 0,
+          outputTokens: 500,
+          stepIndex: 2,
+          ts: now - 60_000
+        }
+      ]
+    });
+
+    env.writeTranscript('conv-tr', [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: new Date(now - 120_000).toISOString(),
+        content: '<USER_REQUEST>\n/brainstorming \n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n<SKILL>The user requested you read and use the "brainstorming" skill.</SKILL>\n</ADDITIONAL_METADATA>'
+      },
+      {
+        step_index: 1,
+        type: 'USER_INPUT',
+        created_at: new Date(now - 90_000).toISOString(),
+        content: '<USER_REQUEST>\n/compact \n</USER_REQUEST>'
+      },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 60_000).toISOString(),
+        tool_calls: [
+          {
+            name: 'read_file',
+            args: { Path: '"D:\\\\repo\\\\skills\\\\systematic-debugging\\\\SKILL.md"' }
+          },
+          {
+            name: 'run_command',
+            args: { CommandLine: 'PYTHONIOENCODING=utf-8 /usr/bin/python -m unittest' }
+          },
+          {
+            name: 'run_command',
+            args: { CommandLine: 'cd D:/demo && C:\\Program Files\\nodejs\\node.exe --check a.mjs' }
+          }
+        ]
+      }
+    ]);
+
+    const s1 = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(s1.ok, true);
+
+    const ledgerAfter1 = JSON.parse(readFileSync(getContextLedgerPath(env.dataDir), 'utf8'));
+    const savedOffset1 = ledgerAfter1.conversations['conv-tr'].lastTranscriptOffset;
+    assert.ok(savedOffset1 > 0);
+
+    const res1 = queryInsightsOverview({ range: '1d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(res1.kpi.turnsCount, 2);
+    // brainstorming 仅计 1 次（USER_INPUT 中 /skill 与 <SKILL> 去重），compact 不计入技能，read_file 提取 systematic-debugging
+    assert.deepEqual(
+      res1.topSkills.map((x) => [x.name, x.count]),
+      [['brainstorming', 1], ['systematic-debugging', 1]]
+    );
+    assert.deepEqual(
+      res1.topTools.map((x) => [x.name, x.count]),
+      [['run_command', 2], ['read_file', 1]]
+    );
+    assert.deepEqual(
+      res1.topCommands.map((x) => [x.name, x.count]),
+      [['node', 1], ['python', 1]]
+    );
+
+    // 仅追加 transcript.jsonl（不改 DB），验证按字节偏移增量追加与 mcp_*run_checks、PowerShell 前缀剥离
+    env.appendTranscript('conv-tr', [
+      {
+        step_index: 3,
+        type: 'USER_INPUT',
+        created_at: new Date(now - 30_000).toISOString(),
+        content: '/tdd 再补一行测试用例'
+      },
+      {
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 20_000).toISOString(),
+        tool_calls: [
+          {
+            name: 'run_command',
+            args: { CommandLine: "$env:ASPNETCORE_ENVIRONMENT='Test'; & 'C:\\Tools\\dotnet.exe' test" }
+          },
+          {
+            name: 'mcp_agy-fast_fast_run_checks',
+            args: {
+              commands: JSON.stringify([
+                { command: 'git status --short' },
+                { command: 'npm run build' }
+              ])
+            }
+          }
+        ]
+      }
+    ]);
+
+    const s2 = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 500 });
+    assert.equal(s2.ok, true);
+    assert.equal(s2.changed, true);
+
+    const ledgerAfter2 = JSON.parse(readFileSync(getContextLedgerPath(env.dataDir), 'utf8'));
+    assert.ok(ledgerAfter2.conversations['conv-tr'].lastTranscriptOffset > savedOffset1);
+
+    const res2 = queryInsightsOverview({ range: '1d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 500 });
+    assert.equal(res2.kpi.turnsCount, 3);
+    assert.equal(res2.topSkills.find((x) => x.name === 'tdd')?.count, 1);
+    assert.equal(res2.topSkills.find((x) => x.name === 'brainstorming')?.count, 1);
+    assert.equal(res2.topTools.find((x) => x.name === 'run_command')?.count, 3);
+    assert.equal(res2.topTools.find((x) => x.name === 'mcp_agy-fast_fast_run_checks')?.count, 1);
+    assert.equal(res2.topCommands.find((x) => x.name === 'dotnet')?.count, 1);
+    assert.equal(res2.topCommands.find((x) => x.name === 'git')?.count, 1);
+    assert.equal(res2.topCommands.find((x) => x.name === 'npm')?.count, 1);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('context-ledger: 400 天日桶裁剪与 300 会话头裁剪及二次扫描不重算', () => {
+  const env = createLedgerEnv();
+  const now = new Date(2026, 11, 1, 12, 0, 0, 0).getTime();
+
+  try {
+    // 1. 预置 410 天前与 10 天前的日桶，验证加载与扫描后超出 400 天的旧日桶被裁掉
+    const old410Key = formatLocalDateKey(now - 410 * DAY_MS);
+    const keep10Key = formatLocalDateKey(now - 10 * DAY_MS);
+    writeFileSync(
+      getContextLedgerPath(env.dataDir),
+      JSON.stringify({
+        version: 1,
+        updatedAt: now - DAY_MS,
+        dailyBuckets: {
+          [old410Key]: {
+            date: old410Key,
+            sessions: ['conv-ancient'],
+            calls: 5,
+            inputTokens: 1000,
+            cacheReadTokens: 0,
+            outputTokens: 100
+          },
+          [keep10Key]: {
+            date: keep10Key,
+            sessions: ['conv-keep'],
+            calls: 3,
+            inputTokens: 2000,
+            cacheReadTokens: 0,
+            outputTokens: 200
+          }
+        },
+        conversations: {}
+      }),
+      'utf8'
+    );
+
+    // 2. 生成 305 条会话 DB，分布在最近几天内
+    const todayKey = formatLocalDateKey(now);
+    for (let i = 0; i < 305; i++) {
+      const id = `conv-${String(i).padStart(3, '0')}`;
+      const ts = now - (304 - i) * 60_000;
+      env.writeConvDb(id, {
+        gens: [
+          {
+            idx: 0,
+            modelName: 'Gemini 4 Hydrogen (Medium)',
+            inputTokens: 1000,
+            cacheReadTokens: 0,
+            outputTokens: 100,
+            stepIndex: 1,
+            ts
+          }
+        ],
+        mtimeMs: ts
+      });
+    }
+
+    const scan1 = scanContextLedgerOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now,
+      maxScanFiles: 400
+    });
+    assert.equal(scan1.ok, true);
+    assert.equal(scan1.newRecords, 305);
+
+    const ledger1 = JSON.parse(readFileSync(getContextLedgerPath(env.dataDir), 'utf8'));
+    assert.equal(ledger1.dailyBuckets[old410Key], undefined, '超出 400 天的旧日桶必须被裁剪');
+    assert.ok(ledger1.dailyBuckets[keep10Key], '400 天内的日桶必须保留');
+    assert.equal(Object.keys(ledger1.conversations).length, 300, '会话头摘要必须裁剪至最多 300 条');
+    assert.equal(ledger1.conversations['conv-000'], undefined, '最旧会话应被裁出 conversations');
+    assert.ok(ledger1.conversations['conv-304'], '最新会话必须保留');
+    assert.equal(Object.keys(ledger1.watermarks).length, 5, '被裁剪的 5 条历史会话应保留轻量水位防重扫');
+    assert.equal(ledger1.dailyBuckets[todayKey].calls, 305);
+    assert.equal(ledger1.dailyBuckets[todayKey].sessions.length, 305);
+
+    // 二次扫描即使面对 305 个文件也绝不能把已被裁出 300 列表的 5 条历史会话重新计入日桶
+    const scan2 = scanContextLedgerOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: now + 1000,
+      maxScanFiles: 400
+    });
+    assert.equal(scan2.ok, true);
+    assert.equal(scan2.newRecords, 0);
+    const ledger2 = JSON.parse(readFileSync(getContextLedgerPath(env.dataDir), 'utf8'));
+    assert.equal(ledger2.dailyBuckets[todayKey].calls, 305);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('context-ledger: queryInsightsOverview 筛选/排序/分页/构成/56天热力图与坏JSON兜底', async () => {
+  const env = createLedgerEnv();
+  const now = new Date(2026, 11, 1, 16, 0, 0, 0).getTime();
+  const d0 = formatLocalDateKey(now);
+  const d2 = formatLocalDateKey(now - 2 * DAY_MS);
+  const d15 = formatLocalDateKey(now - 15 * DAY_MS);
+  const d25 = formatLocalDateKey(now - 25 * DAY_MS);
+
+  try {
+    env.writeSummaries([
+      {
+        conversationId: 'c-today-a',
+        title: 'Alpha 热缓存任务',
+        workspaceUris: ['file:///d%3A/ws/alpha'],
+        lastModifiedTime: new Date(now - 1000).toISOString()
+      },
+      {
+        conversationId: 'c-2d-b',
+        title: 'Beta 昂贵模型任务',
+        workspaceUris: ['file:///d%3A/ws/beta'],
+        lastModifiedTime: new Date(now - 2 * DAY_MS).toISOString()
+      },
+      {
+        conversationId: 'c-15d-c',
+        title: 'Alpha 掉缓存回归',
+        workspaceUris: ['file:///d%3A/ws/alpha'],
+        lastModifiedTime: new Date(now - 15 * DAY_MS).toISOString()
+      },
+      {
+        conversationId: 'c-25d-d',
+        title: 'Gamma 远期任务',
+        workspaceUris: ['file:///d%3A/ws/gamma'],
+        lastModifiedTime: new Date(now - 25 * DAY_MS).toISOString()
+      }
+    ]);
+
+    env.writeConvDb('c-today-a', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Hydrogen (High)',
+          inputTokens: 10000,
+          cacheReadTokens: 0,
+          outputTokens: 500,
+          thinkingTokens: 300,
+          answerTokens: 200,
+          contextMaxTokens: 1000000,
+          contextCategories: [
+            { label: 'System Prompt', tokens: 6000 },
+            { label: 'Rules', tokens: 2000 },
+            { label: 'Chat Messages', tokens: 2000, children: [{ label: '0: USER_INPUT', tokens: 2000 }] }
+          ],
+          stepIndex: 1,
+          ts: now - 1000
+        }
+      ],
+      mtimeMs: now - 1000
+    });
+
+    env.writeConvDb('c-2d-b', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Carbon (High)',
+          inputTokens: 50000,
+          cacheReadTokens: 150000,
+          outputTokens: 5000,
+          thinkingTokens: 3000,
+          answerTokens: 2000,
+          contextMaxTokens: 1000000,
+          stepIndex: 1,
+          ts: now - 2 * DAY_MS
+        }
+      ],
+      mtimeMs: now - 2 * DAY_MS
+    });
+
+    env.writeConvDb('c-15d-c', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Neon (XHigh)',
+          inputTokens: 60000,
+          cacheReadTokens: 0,
+          outputTokens: 400,
+          contextMaxTokens: 1000000,
+          stepIndex: 1,
+          ts: now - 15 * DAY_MS - 120_000
+        },
+        {
+          idx: 1,
+          modelName: 'Gemini 4 Neon (XHigh)',
+          inputTokens: 70000,
+          cacheReadTokens: 0,
+          outputTokens: 400,
+          contextMaxTokens: 1000000,
+          stepIndex: 2,
+          ts: now - 15 * DAY_MS
+        }
+      ],
+      mtimeMs: now - 15 * DAY_MS
+    });
+
+    env.writeConvDb('c-25d-d', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Hydrogen (Low)',
+          inputTokens: 5000,
+          cacheReadTokens: 0,
+          outputTokens: 200,
+          contextMaxTokens: 1000000,
+          stepIndex: 1,
+          ts: now - 25 * DAY_MS
+        }
+      ],
+      mtimeMs: now - 25 * DAY_MS
+    });
+
+    // 1. 首屏账本尚未建立时自动扫描填充
+    const res7d = queryInsightsOverview({ range: '7d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(res7d.range, '7d');
+    assert.equal(res7d.dailySeries.length, 7);
+    assert.equal(res7d.totalSessions, 2);
+    assert.equal(res7d.heatmapDays.length, 56);
+    assert.equal(res7d.heatmapDays[55].date, d0);
+
+    // 验证 56 天热力图四分位分级：4 个活跃日（10500 < 5200 < 130800 < 205000）应产出 1..4 级，空日为 0
+    const hmByDate = new Map(res7d.heatmapDays.map((h) => [h.date, h]));
+    assert.equal(hmByDate.get(d25).level, 1);
+    assert.equal(hmByDate.get(d0).level, 2);
+    assert.equal(hmByDate.get(d15).level, 3);
+    assert.equal(hmByDate.get(d2).level, 4);
+    const emptyDay = res7d.heatmapDays.find((h) => ![d0, d2, d15, d25].includes(h.date));
+    assert.equal(emptyDay.level, 0);
+
+    // 验证 composition 严格对应 CONTEXT_CATEGORY_META
+    const metaByKey = new Map(CONTEXT_CATEGORY_META.map((m) => [m.key, m]));
+    assert.ok(res7d.composition.length > 0);
+    for (const slice of res7d.composition) {
+      const meta = metaByKey.get(slice.key);
+      assert.ok(meta);
+      assert.equal(slice.label, meta.label);
+      assert.equal(slice.tone, meta.tone);
+      assert.notEqual(slice.key, 'free');
+    }
+
+    // 2. 1d vs 30d vs 单日 date 覆盖 range
+    const res1d = queryInsightsOverview({ range: '1d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(res1d.dailySeries.length, 1);
+    assert.equal(res1d.totalSessions, 1);
+
+    const res30d = queryInsightsOverview({ range: '30d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(res30d.dailySeries.length, 30);
+    assert.equal(res30d.totalSessions, 4);
+    assert.equal(res30d.workspaces.length, 3);
+
+    const resSingleDate = queryInsightsOverview(
+      { range: '30d', date: d15 },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.equal(resSingleDate.selectedDate, d15);
+    assert.equal(resSingleDate.dailySeries.length, 1);
+    assert.equal(resSingleDate.totalSessions, 1);
+    assert.equal(resSingleDate.sessions[0].conversationId, 'c-15d-c');
+    assert.equal(resSingleDate.heatmapDays.length, 56);
+
+    // 3. 工作区筛选与保留可用工作区汇总
+    const resWs = queryInsightsOverview(
+      { range: '30d', workspace: 'file:///d%3A/ws/alpha' },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.equal(resWs.selectedWorkspace, 'D:/ws/alpha');
+    assert.equal(resWs.totalSessions, 2);
+    assert.equal(resWs.workspaces.length, 3);
+
+    // 4. 模糊搜索（匹配模型 / 标题）
+    const resQuery = queryInsightsOverview(
+      { range: '30d', query: 'Carbon' },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.equal(resQuery.totalSessions, 1);
+    assert.equal(resQuery.sessions[0].conversationId, 'c-2d-b');
+
+    // 5. 五种排序 + 分页
+    const byRecent = queryInsightsOverview({ range: '30d', sort: 'recent' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(byRecent.sessions[0].conversationId, 'c-today-a');
+
+    const byTokens = queryInsightsOverview({ range: '30d', sort: 'tokens' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(byTokens.sessions[0].conversationId, 'c-2d-b');
+
+    const byContext = queryInsightsOverview({ range: '30d', sort: 'context' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(byContext.sessions[0].conversationId, 'c-2d-b');
+
+    const byDrops = queryInsightsOverview({ range: '30d', sort: 'drops' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(byDrops.sessions[0].conversationId, 'c-15d-c');
+
+    const byCost = queryInsightsOverview({ range: '30d', sort: 'cost' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(byCost.sessions[0].conversationId, 'c-15d-c');
+
+    const paged = queryInsightsOverview(
+      { range: '30d', sort: 'recent', page: 2, pageSize: 2 },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.equal(paged.totalSessions, 4);
+    assert.equal(paged.page, 2);
+    assert.equal(paged.pageSize, 2);
+    assert.equal(paged.sessions.length, 2);
+    assert.equal(paged.sessions[0].conversationId, 'c-15d-c');
+
+    // 6. 损坏账本 JSON Fail-Open 与 startContextLedgerMonitor 启停
+    writeFileSync(getContextLedgerPath(env.dataDir), '{broken-ledger-json', 'utf8');
+    const brokenFallback = queryInsightsOverview({ range: '7d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(brokenFallback.schemaVersion, INSIGHTS_SCHEMA_VERSION);
+    assert.equal(brokenFallback.kpi.totalTokens, 0);
+    assert.equal(brokenFallback.kpi.cacheHitRatePct, null);
+    assert.equal(brokenFallback.dailySeries.length, 7);
+    assert.equal(brokenFallback.heatmapDays.length, 56);
+
+    const disabledMonitor = startContextLedgerMonitor({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      getSettings: () => ({ enabled: true, modules: { insights: { enabled: false } } }),
+      initialDelayMs: 60_000,
+      intervalMs: 60_000
+    });
+    const skippedRes = await disabledMonitor.triggerNow({ force: false, now });
+    disabledMonitor.stop();
+    assert.equal(skippedRes.skipped, true);
+    assert.equal(skippedRes.reason, 'disabled');
+
+    const updates = [];
+    const liveMonitor = startContextLedgerMonitor({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      getSettings: () => ({ enabled: true, modules: { insights: { enabled: true } } }),
+      initialDelayMs: 60_000,
+      intervalMs: 60_000,
+      onUpdate: (info) => updates.push(info)
+    });
+    const trigRes = await liveMonitor.triggerNow({ force: true, now });
+    liveMonitor.stop();
+    const afterStopRes = await liveMonitor.triggerNow({ force: true, now });
+
+    assert.equal(trigRes.ok, true);
+    assert.equal(updates.length, 1);
+    assert.equal(afterStopRes.skipped, true);
+    assert.equal(afterStopRes.reason, 'stopped');
+  } finally {
+    env.cleanup();
+  }
+});
+
+
+test('context-ledger: 超 1MB transcript 分块与半行容错、Top12 截断与多类掉缓存归因', () => {
+  const env = createLedgerEnv();
+  const now = new Date(2026, 11, 1, 18, 0, 0, 0).getTime();
+  const min = 60 * 1000;
+
+  try {
+    // 1. 构造 > 1MB transcript.jsonl + 15 种工具调用，验证分块偏移与半行等待
+    env.writeConvDb('conv-chunk', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Neon (High)',
+          inputTokens: 12000,
+          cacheReadTokens: 0,
+          outputTokens: 300,
+          stepIndex: 1,
+          ts: now - 5 * min
+        }
+      ]
+    });
+
+    const bigFiller = 'x'.repeat(2400);
+    const bigLines = [];
+    for (let i = 0; i < 500; i++) {
+      const toolIdx = i % 15;
+      bigLines.push(JSON.stringify({
+        step_index: i,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 4 * min).toISOString(),
+        content: bigFiller,
+        tool_calls: [{ name: `tool_${String(toolIdx).padStart(2, '0')}`, args: {} }]
+      }));
+    }
+    const trPath = join(env.appDataDir, 'brain', 'conv-chunk', '.system_generated', 'logs', 'transcript.jsonl');
+    mkdirSync(join(env.appDataDir, 'brain', 'conv-chunk', '.system_generated', 'logs'), { recursive: true });
+    writeFileSync(trPath, bigLines.join('\n') + '\n', 'utf8');
+    // 尾部追加一条未写完的半行 JSON（无换行符），首轮扫描不得丢行也不得提前推进越过它
+    const partialHead = '{"step_index":500,"type":"USER_INPUT","created_at":"';
+    appendFileSync(trPath, partialHead, 'utf8');
+
+    const scanPart1 = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(scanPart1.ok, true);
+    const ledgerPart1 = JSON.parse(readFileSync(getContextLedgerPath(env.dataDir), 'utf8'));
+    const offsetPart1 = ledgerPart1.conversations['conv-chunk'].lastTranscriptOffset;
+    assert.ok(offsetPart1 > 0 && offsetPart1 <= 1024 * 1024, '单次扫描不得超过 1MB 分块上限');
+
+    // 补全半行结尾后二次扫描，直到读完全部文件
+    appendFileSync(trPath, `${new Date(now - min).toISOString()}","content":"tail ok"}\n`, 'utf8');
+    const scanPart2 = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 500 });
+    assert.equal(scanPart2.ok, true);
+    const resChunk = queryInsightsOverview({ range: '1d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 500 });
+    assert.equal(resChunk.topTools.length, 12, 'topTools 必须截断为 Top 12');
+    assert.equal(resChunk.kpi.turnsCount, 1, '补全后的半行 USER_INPUT 必须被完整统计');
+
+    // 2. 多种掉缓存归因：idle_ttl / compaction / prefix_rule_changed / image_attachment
+    // 2.1 长闲置 -> idle_ttl，不计入 unexpectedDrops
+    env.writeConvDb('conv-drop-idle', {
+      gens: [
+        { idx: 0, modelName: 'Gemini 4 Neon (High)', inputTokens: 60000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 1, ts: now - 30 * min },
+        { idx: 1, modelName: 'Gemini 4 Neon (High)', inputTokens: 62000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 2, ts: now - 5 * min }
+      ]
+    });
+
+    // 2.2 CHECKPOINT 压缩 -> compaction，不计入 unexpectedDrops
+    env.writeConvDb('conv-drop-compact', {
+      gens: [
+        { idx: 0, modelName: 'Gemini 4 Neon (High)', inputTokens: 70000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 1, ts: now - 8 * min },
+        { idx: 1, modelName: 'Gemini 4 Neon (High)', inputTokens: 55000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 3, ts: now - 6 * min }
+      ]
+    });
+    env.writeTranscript('conv-drop-compact', [
+      { step_index: 2, type: 'CHECKPOINT', content: 'context compacted' }
+    ]);
+
+    // 2.3 图片附件 -> image_attachment，计入 unexpectedDrops
+    env.writeConvDb('conv-drop-image', {
+      gens: [
+        { idx: 0, modelName: 'Gemini 4 Neon (High)', inputTokens: 70000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 1, ts: now - 8 * min },
+        { idx: 1, modelName: 'Gemini 4 Neon (High)', inputTokens: 75000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 3, ts: now - 6 * min }
+      ]
+    });
+    env.writeTranscript('conv-drop-image', [
+      { step_index: 2, type: 'USER_INPUT', content: 'see screenshot', media: [{ mimeType: 'image/png' }] }
+    ]);
+
+    // 2.4 规则文件变更指纹 -> prefix_rule_changed，计入 unexpectedDrops（放在独立时间窗避免覆盖前面会话）
+    writeFileSync(
+      join(env.dataDir, 'prefix-fingerprints.json'),
+      JSON.stringify({
+        version: 1,
+        changes: [
+          {
+            kind: 'rule',
+            displayPath: '~/.gemini/config/AGENTS.md',
+            detectedAtMs: now - 2 * min
+          }
+        ]
+      }),
+      'utf8'
+    );
+    env.writeConvDb('conv-drop-rule', {
+      gens: [
+        { idx: 0, modelName: 'Gemini 4 Neon (High)', inputTokens: 80000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 1, ts: now - 3 * min },
+        { idx: 1, modelName: 'Gemini 4 Neon (High)', inputTokens: 82000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 3, ts: now - min }
+      ]
+    });
+
+    const scanDrops = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(scanDrops.ok, true);
+    const resDrops = queryInsightsOverview({ range: '1d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    const byId = new Map(resDrops.sessions.map((s) => [s.conversationId, s]));
+
+    assert.equal(byId.get('conv-drop-idle').lastDropCause, 'idle_ttl');
+    assert.equal(byId.get('conv-drop-idle').unexpectedDrops, 0);
+
+    assert.equal(byId.get('conv-drop-compact').lastDropCause, 'compaction');
+    assert.equal(byId.get('conv-drop-compact').unexpectedDrops, 0);
+
+    assert.equal(byId.get('conv-drop-image').lastDropCause, 'image_attachment');
+    assert.equal(byId.get('conv-drop-image').unexpectedDrops, 1);
+
+    assert.equal(byId.get('conv-drop-rule').lastDropCause, 'prefix_rule_changed');
+    assert.equal(byId.get('conv-drop-rule').unexpectedDrops, 1);
+    assert.equal(resDrops.kpi.unexpectedDrops, 2);
+  } finally {
+    env.cleanup();
+  }
+});

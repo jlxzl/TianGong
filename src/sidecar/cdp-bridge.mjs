@@ -11,13 +11,21 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readQuotaSamples } from '../core/antigravity-db.mjs';
 import { readCacheStats } from '../core/cache-monitor.mjs';
+import { queryInsightsOverview, scanContextLedgerOnce } from '../core/context-ledger.mjs';
 import { clearEvents, readEvents } from '../core/events.mjs';
+import { readSessionFleet } from '../core/fleet-view.mjs';
 import {
   EFFORT_LABELS,
   MODEL_CATALOG,
   RESEARCH_SUBAGENT_MODELS
 } from '../core/models.mjs';
+import { scanPrefixFingerprintsOnce } from '../core/prefix-fingerprint.mjs';
 import { readRoutingStats, resetRoutingStats } from '../core/routing-stats.mjs';
+import {
+  previewSessionFile,
+  readSessionDetail,
+  readSessionStepDetail
+} from '../core/session-detail.mjs';
 import {
   getPluginDataDir,
   loadSettings,
@@ -252,6 +260,12 @@ function decodeWsMessageData(data) {
   return String(data || '');
 }
 
+function createInvalidParamsError(message) {
+  const err = new Error(message);
+  err.code = 'INVALID_PARAMS';
+  return err;
+}
+
 /**
  * 创建天工 CDP 桥接器实例
  */
@@ -353,13 +367,31 @@ export function createCdpBridge(options = {}) {
   function getClientPublicSettings() {
     const s = getSettings();
     const ds = s?.modules?.devServers || {};
+    const ins = s?.modules?.insights || {};
     return {
       enabled: Boolean(isOverviewEnabledFn()),
       globalEnabled: Boolean(s?.enabled),
       autoDetectEnabled: ds.autoDetectEnabled !== false,
       showOtherWorkspaces: ds.showOtherWorkspaces !== false,
       maxLogLines: Number.isInteger(ds.maxLogLines) ? ds.maxLogLines : 1000,
-      readyTimeoutSec: Number.isInteger(ds.readyTimeoutSec) ? ds.readyTimeoutSec : 30
+      readyTimeoutSec: Number.isInteger(ds.readyTimeoutSec) ? ds.readyTimeoutSec : 30,
+      insights: {
+        enabled: ins.enabled !== false,
+        sessionTabsEnabled: ins.sessionTabsEnabled !== false,
+        resetTabOnConversationChange: ins.resetTabOnConversationChange !== false,
+        fleetTabVisibility: typeof ins.fleetTabVisibility === 'string' && ins.fleetTabVisibility
+          ? ins.fleetTabVisibility
+          : 'always',
+        defaultOverviewRange: typeof ins.defaultOverviewRange === 'string' && ins.defaultOverviewRange
+          ? ins.defaultOverviewRange
+          : '7d',
+        defaultTimelineGranularity: typeof ins.defaultTimelineGranularity === 'string' && ins.defaultTimelineGranularity
+          ? ins.defaultTimelineGranularity
+          : 'turn',
+        defaultTimelineMode: typeof ins.defaultTimelineMode === 'string' && ins.defaultTimelineMode
+          ? ins.defaultTimelineMode
+          : 'total'
+      }
     };
   }
 
@@ -863,6 +895,76 @@ export function createCdpBridge(options = {}) {
 
       case 'panel.openExternalUrl':
         return openExternalUrlInBrowser(params?.url, { openUrlFn });
+
+      case 'insights.overview': {
+        if (params?.forceRefresh === true) {
+          try {
+            scanPrefixFingerprintsOnce({ dataDir, appDataDir });
+          } catch {
+            // Fail-Open：忽略前缀指纹刷新异常
+          }
+          try {
+            scanContextLedgerOnce({ dataDir, appDataDir });
+          } catch {
+            // Fail-Open：忽略账本刷新异常
+          }
+        }
+        return queryInsightsOverview(
+          params?.forceRefresh === true ? { ...params, forceRefresh: false } : params,
+          { dataDir, appDataDir }
+        );
+      }
+
+      case 'insights.session': {
+        if (typeof params?.conversationId !== 'string' || !params.conversationId.trim()) {
+          throw createInvalidParamsError('缺少会话 ID conversationId。');
+        }
+        return readSessionDetail(params.conversationId.trim(), {
+          dataDir,
+          appDataDir,
+          granularity: params?.granularity,
+          forceRefresh: Boolean(params?.forceRefresh)
+        });
+      }
+
+      case 'insights.stepDetail': {
+        if (typeof params?.conversationId !== 'string' || !params.conversationId.trim()) {
+          throw createInvalidParamsError('缺少会话 ID conversationId。');
+        }
+        if (!Number.isInteger(params?.stepIndex) || params.stepIndex < 0) {
+          throw createInvalidParamsError('步骤索引 stepIndex 必须为非负整数。');
+        }
+        return readSessionStepDetail(params.conversationId.trim(), params.stepIndex, {
+          appDataDir,
+          includeFull: Boolean(params?.includeFull)
+        });
+      }
+
+      case 'insights.fleet': {
+        if (typeof params?.conversationId !== 'string' || !params.conversationId.trim()) {
+          throw createInvalidParamsError('缺少会话 ID conversationId。');
+        }
+        return readSessionFleet(params.conversationId.trim(), {
+          dataDir,
+          appDataDir,
+          forceRefresh: Boolean(params?.forceRefresh)
+        });
+      }
+
+      case 'insights.previewFile': {
+        if (typeof params?.conversationId !== 'string' || !params.conversationId.trim()) {
+          throw createInvalidParamsError('缺少会话 ID conversationId。');
+        }
+        if (typeof params?.filePath !== 'string' || !params.filePath.trim()) {
+          throw createInvalidParamsError('缺少预览文件路径 filePath。');
+        }
+        return previewSessionFile({
+          conversationId: params.conversationId.trim(),
+          filePath: params.filePath,
+          workspaceRoot: params?.workspaceRoot,
+          appDataDir
+        });
+      }
 
       default: {
         const err = new Error(`不支持的桥接方法：${String(method)}`);

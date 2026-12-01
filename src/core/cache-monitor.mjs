@@ -33,6 +33,7 @@ import {
   formatModelLabel,
   normalizeModelId
 } from './models.mjs';
+import { classifyCacheDrop, findPrefixChangeBetween } from './prefix-fingerprint.mjs';
 import { getPluginDataDir } from './settings.mjs';
 
 export const CACHE_STATS_VERSION = 1;
@@ -250,12 +251,19 @@ export function readCacheStats({ dataDir, now = Date.now() } = {}) {
 }
 
 /**
- * 仅在疑似同模型突发掉缓存时，按需读取 transcript.jsonl 尾部 128 KB 归因（重启 / 压缩 / 设置变更）
+ * 仅在疑似同模型突发掉缓存时，按需读取 transcript.jsonl 尾部 128 KB 归因（重启 / 压缩 / 设置变更 / 图片附件）
  */
-function inspectTranscriptTailForResetReason(
+function inspectTranscriptTailSignals(
   convId,
   { appDataDir, prevStepIdx = null, curStepIdx = null } = {}
 ) {
+  const empty = {
+    reason: '',
+    serverRestart: false,
+    compaction: false,
+    settingsChange: false,
+    hasNewImage: false
+  };
   const transcriptPath = join(
     getAntigravityRoot(appDataDir),
     'brain',
@@ -264,14 +272,14 @@ function inspectTranscriptTailForResetReason(
     'logs',
     'transcript.jsonl'
   );
-  if (!existsSync(transcriptPath)) return '';
+  if (!existsSync(transcriptPath)) return empty;
 
   let fd = null;
   let text = '';
   try {
     fd = openSync(transcriptPath, 'r');
     const st = fstatSync(fd);
-    if (!st.size) return '';
+    if (!st.size) return empty;
     const readBytes = Math.min(st.size, TRANSCRIPT_TAIL_BYTES);
     const offset = st.size - readBytes;
     const buf = Buffer.allocUnsafe(readBytes);
@@ -282,18 +290,23 @@ function inspectTranscriptTailForResetReason(
       text = firstNl >= 0 ? text.slice(firstNl + 1) : '';
     }
   } catch {
-    return '';
+    return empty;
   } finally {
     if (fd !== null) {
       try { closeSync(fd); } catch { /* noop */ }
     }
   }
 
-  if (!text) return '';
+  if (!text) return empty;
   const lines = text.split(/\r?\n/).filter((ln) => ln.trim());
   const tailLines = lines.slice(-60);
   const minStep = Number.isInteger(prevStepIdx) ? prevStepIdx : -1;
   const maxStep = Number.isInteger(curStepIdx) ? curStepIdx : Infinity;
+
+  let serverRestart = false;
+  let compaction = false;
+  let settingsChange = false;
+  let hasNewImage = false;
 
   for (const line of tailLines) {
     let entry;
@@ -304,7 +317,7 @@ function inspectTranscriptTailForResetReason(
     }
     if (!entry || typeof entry !== 'object') continue;
 
-    if (Number.isInteger(entry.step_index) && Number.isInteger(curStepIdx)) {
+    if (Number.isInteger(entry.step_index)) {
       if (entry.step_index <= minStep || entry.step_index > maxStep) {
         continue;
       }
@@ -312,9 +325,14 @@ function inspectTranscriptTailForResetReason(
 
     const typeUpper = String(entry.type || '').toUpperCase();
     if (typeUpper === 'CHECKPOINT' || typeUpper === 'COMPACTION' || typeUpper === 'SUMMARY') {
-      return 'compaction';
+      compaction = true;
+      continue;
     }
     if (typeUpper === 'PLANNER_RESPONSE') continue;
+
+    if (Array.isArray(entry.media) && entry.media.length > 0) {
+      hasNewImage = true;
+    }
 
     const bodyText = [entry.content, entry.text, entry.user_input, entry.message]
       .filter((v) => typeof v === 'string' && v)
@@ -322,17 +340,79 @@ function inspectTranscriptTailForResetReason(
     if (!bodyText) continue;
 
     if (/server restart|stopped due to server restart/i.test(bodyText)) {
-      return 'server_restart';
+      serverRestart = true;
     }
     if (/\/compact\b|resuming from a compaction|context compacted|conversation summary/i.test(bodyText)) {
-      return 'compaction';
+      compaction = true;
     }
     if (/<USER_SETTINGS_CHANGE>/i.test(bodyText)) {
-      return 'settings_change';
+      settingsChange = true;
     }
   }
 
-  return '';
+  const reason = serverRestart
+    ? 'server_restart'
+    : (compaction ? 'compaction' : (settingsChange ? 'settings_change' : ''));
+  return {
+    reason,
+    serverRestart,
+    compaction,
+    settingsChange,
+    hasNewImage
+  };
+}
+
+function buildUnexpectedDropReason({
+  dataDir,
+  prevModelState,
+  gen,
+  rowTs,
+  idleMinutes,
+  idleLabel,
+  transcriptSignals,
+  minDropCtxTokens,
+  unexpectedDropMaxIdleMinutes,
+  hitPct,
+  uncachedK,
+  extraWasteUsd
+}) {
+  const wasteText = extraWasteUsd.toFixed(2);
+  try {
+    const prefixChanges = findPrefixChangeBetween(prevModelState.lastRequestMs, rowTs, { dataDir });
+    const attribution = classifyCacheDrop({
+      prevGen: prevModelState,
+      currGen: gen,
+      prevTsMs: prevModelState.lastRequestMs,
+      currTsMs: rowTs,
+      idleMinutes,
+      transcriptSignals,
+      prefixChanges,
+      minDropCtxTokens,
+      unexpectedDropMaxIdleMinutes
+    });
+
+    if (attribution.changedFiles && attribution.changedFiles.length > 0) {
+      const files = [];
+      const seen = new Set();
+      for (const f of attribution.changedFiles) {
+        if (f?.displayPath && !seen.has(f.displayPath)) {
+          seen.add(f.displayPath);
+          files.push(f.displayPath);
+        }
+      }
+      const shown = files.slice(0, 3).join('、');
+      const more = files.length > 3 ? ` 等 ${files.length} 个文件` : '';
+      return `同模型间隔 ${idleLabel}，疑似「${attribution.label}」（${shown}${more}）导致缓存命中率骤降至 ${hitPct}%（未命中 ${uncachedK}K tokens，估算多花 $${wasteText}）`;
+    }
+
+    if (attribution.cause === 'image_attachment') {
+      return `同模型间隔 ${idleLabel}，疑似「${attribution.label}」导致缓存命中率骤降至 ${hitPct}%（未命中 ${uncachedK}K tokens，估算多花 $${wasteText}）`;
+    }
+
+    return `同模型间隔 ${idleLabel}（无重启/压缩，归因：${attribution.label}）缓存命中率骤降至 ${hitPct}%（未命中 ${uncachedK}K tokens，估算多花 $${wasteText}）`;
+  } catch {
+    return `同模型间隔 ${idleLabel}（无重启/压缩）缓存命中率骤降至 ${hitPct}%（未命中 ${uncachedK}K tokens，估算多花 $${wasteText}）`;
+  }
 }
 
 function resolveRowStepMeta(db, gen, fallbackTs) {
@@ -544,13 +624,13 @@ export function scanCacheTelemetryOnce({
                     const idleMinutes = prevModelState.lastRequestMs
                       ? Math.max(0, (rowTs - prevModelState.lastRequestMs) / 60000)
                       : Infinity;
-                    const transcriptReason = inspectTranscriptTailForResetReason(item.convId, {
+                    const transcriptSignals = inspectTranscriptTailSignals(item.convId, {
                       appDataDir,
                       prevStepIdx: prevModelState.lastStepIdx,
                       curStepIdx: stepIdx
                     });
 
-                    if (transcriptReason || idleMinutes >= unexpectedDropMaxIdleMinutes) {
+                    if (transcriptSignals.reason || idleMinutes >= unexpectedDropMaxIdleMinutes) {
                       bucket.idleOrRestartDrops += 1;
                     } else {
                       bucket.unexpectedDrops += 1;
@@ -567,6 +647,20 @@ export function scanCacheTelemetryOnce({
                         const ctxK = Math.round(totalIn / 1000);
                         const uncachedK = Math.round(uncachedTokens / 1000);
                         const modelDisplay = formatModelLabel(gen.modelName || modelKey) || modelKey;
+                        const reasonText = buildUnexpectedDropReason({
+                          dataDir,
+                          prevModelState,
+                          gen,
+                          rowTs,
+                          idleMinutes,
+                          idleLabel,
+                          transcriptSignals,
+                          minDropCtxTokens,
+                          unexpectedDropMaxIdleMinutes,
+                          hitPct,
+                          uncachedK,
+                          extraWasteUsd: cost.extraWasteUsd
+                        });
                         pendingEvents.push({
                           id: `cache-drop-${item.convId.slice(0, 8)}-${row.idx}`,
                           ts: rowTs,
@@ -575,7 +669,7 @@ export function scanCacheTelemetryOnce({
                           action: 'anomaly',
                           conversationId: item.convId,
                           target: `${modelDisplay} (${ctxK}K ctx)`,
-                          reason: `同模型间隔 ${idleLabel}（无重启/压缩）缓存命中率骤降至 ${hitPct}%（未命中 ${uncachedK}K tokens，估算多花 $${cost.extraWasteUsd.toFixed(2)}）`,
+                          reason: reasonText,
                           estimatedSavedUsd: 0
                         });
                       }

@@ -15,6 +15,8 @@ import { getPluginDataDir, getSettingsPath, loadSettings } from '../core/setting
 import { getRuntimeDir, pruneStaleRuntimeRecords } from '../core/sidecar-client.mjs';
 import { startQuotaSampler } from '../core/quota-sampler.mjs';
 import { startCacheMonitor } from '../core/cache-monitor.mjs';
+import { startContextLedgerMonitor } from '../core/context-ledger.mjs';
+import { scanPrefixFingerprintsOnce } from '../core/prefix-fingerprint.mjs';
 import { createServerSupervisor } from '../modules/dev-servers/supervisor.mjs';
 import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
@@ -92,6 +94,7 @@ export async function startSidecar(options = {}) {
   let cdpBridge = null;
   let quotaSampler = null;
   let cacheMonitor = null;
+  let contextLedgerMonitor = null;
 
   const supervisor = createServerSupervisor({
     dataDir,
@@ -107,6 +110,7 @@ export async function startSidecar(options = {}) {
 
   cdpBridge = createCdpBridge({
     dataDir,
+    appDataDir: options.appDataDir,
     pluginRoot,
     version,
     supervisor,
@@ -142,6 +146,25 @@ export async function startSidecar(options = {}) {
         }
       },
       ...(options.cacheMonitorOptions || {})
+    });
+  }
+
+  if (!options.disableContextLedger && process.env.TIANGONG_DISABLE_CONTEXT_LEDGER !== '1') {
+    contextLedgerMonitor = startContextLedgerMonitor({
+      dataDir,
+      appDataDir: options.appDataDir,
+      getSettings: () => currentSettings,
+      onUpdate: (info) => {
+        try {
+          scanPrefixFingerprintsOnce({ dataDir, appDataDir: options.appDataDir });
+        } catch {
+          // Fail-Open：忽略前缀指纹定时刷新异常
+        }
+        if (cdpBridge) {
+          void cdpBridge.broadcastEvent('insights-updated', info ?? {});
+        }
+      },
+      ...(options.contextLedgerOptions || {})
     });
   }
 
@@ -234,6 +257,15 @@ export async function startSidecar(options = {}) {
         cacheMonitor = null;
       }
 
+      if (contextLedgerMonitor) {
+        try {
+          contextLedgerMonitor.stop();
+        } catch {
+          // 忽略上下文账本监测器停机异常
+        }
+        contextLedgerMonitor = null;
+      }
+
       if (signalHandlers) {
         process.off('SIGINT', signalHandlers.onSigInt);
         process.off('SIGTERM', signalHandlers.onSigTerm);
@@ -301,6 +333,7 @@ export async function startSidecar(options = {}) {
     controlServer,
     quotaSampler,
     cacheMonitor,
+    contextLedgerMonitor,
     reloadSettings,
     shutdown
   };

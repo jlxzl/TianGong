@@ -1,0 +1,2478 @@
+/**
+ * 天工（TianGong）跨会话增量上下文账本模块
+ * - 沿用 conversations/<id>.db（gen_metadata + steps）增量水位扫描机制，零全量重扫
+ * - 按字节偏移（lastTranscriptOffset）增量解析 brain/<id>/.system_generated/logs/transcript.jsonl，不缓存大文本正文
+ * - 持久化精简聚合账本至 ${PLUGIN_DATA}/context-ledger.json（保留最近 400 天日桶与最近 300 条会话精简头摘要）
+ * - 为洞察总览 RPC（insights.overview）提供 1d/7d/30d、单日、工作区、搜索、排序与分页查询能力
+ * - 全链路 Fail-Open、零第三方依赖、UTF-8 无 BOM
+ */
+
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  statSync
+} from 'node:fs';
+import { join } from 'node:path';
+import {
+  atomicWriteFileSync,
+  readFileSyncWithRetry,
+  withFileLockSync
+} from './atomic-fs.mjs';
+import {
+  getAntigravityRoot,
+  readConversationGenerations,
+  readConversationSteps,
+  readConversationSummaries
+} from './antigravity-db.mjs';
+import {
+  CACHE_DROP_CAUSES,
+  CONTEXT_CATEGORY_META,
+  CONTEXT_LEDGER_VERSION,
+  INSIGHTS_SCHEMA_VERSION,
+  clampInt,
+  formatLocalDateKey,
+  parseWorkspaceUri,
+  sanitizeInsightsRange,
+  sanitizeInsightsSort
+} from './insights-contract.mjs';
+import {
+  estimateColdStartCostUsd,
+  estimateUsageCostUsd,
+  formatModelLabel,
+  normalizeModelId
+} from './models.mjs';
+import { getPluginDataDir } from './settings.mjs';
+
+export const DEFAULT_LEDGER_POLL_INTERVAL_MS = 60 * 1000;
+export const DEFAULT_LEDGER_INITIAL_DELAY_MS = 5 * 1000;
+
+const DAY_MS = 24 * 3600 * 1000;
+const MAX_DAILY_BUCKET_DAYS = 400;
+const MAX_STORED_CONVERSATIONS = 300;
+const HEATMAP_DAYS_COUNT = 56;
+const TOP_RANK_LIMIT = 12;
+const DEFAULT_MAX_SCAN_FILES = 150;
+const DEFAULT_ACTIVE_WINDOW_MS = MAX_DAILY_BUCKET_DAYS * DAY_MS;
+const MAX_TRANSCRIPT_CHUNK_BYTES = 1024 * 1024;
+const TRANSCRIPT_TAIL_BYTES = 128 * 1024;
+const RECENT_WRITE_GRACE_MS = 5000;
+const DEFAULT_MIN_DROP_CTX_TOKENS = 50000;
+const DEFAULT_IDLE_DROP_MINUTES = 15;
+const MAX_DAILY_SESSION_IDS = 1000;
+const MAX_TALLY_KEYS = 200;
+
+const BILLED_CATEGORIES = CONTEXT_CATEGORY_META.filter((m) => m.key !== 'free');
+const BILLED_CATEGORY_KEYS = BILLED_CATEGORIES.map((m) => m.key);
+const CACHE_DROP_CAUSE_SET = new Set(CACHE_DROP_CAUSES);
+const EXPECTED_DROP_CAUSES = new Set(['first_switch', 'server_restart', 'compaction', 'settings_change', 'idle_ttl']);
+const IGNORED_SLASH_COMMANDS = new Set([
+  'compact',
+  'clear',
+  'help',
+  'exit',
+  'quit',
+  'status',
+  'reset',
+  'model'
+]);
+const SHELL_COMMAND_WRAPPERS = new Set([
+  'env',
+  'sudo',
+  'doas',
+  'command',
+  'exec',
+  'time',
+  'nohup',
+  'nice',
+  'stdbuf',
+  'timeout'
+]);
+const WRAPPER_VALUE_FLAGS = new Set(['-u', '-g', '-C', '-S', '-n', '-s', '-k', '-f', '-o', '-i', '-e']);
+
+/**
+ * 获取跨会话账本持久化路径（${PLUGIN_DATA}/context-ledger.json）
+ */
+export function getContextLedgerPath(dataDir) {
+  return join(getPluginDataDir(dataDir), 'context-ledger.json');
+}
+
+function toNonNegInt(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function toNonNegFloat(val, digits = 6) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Number(n.toFixed(digits)) : 0;
+}
+
+function calcHitRatePct(cacheReadTokens, totalInputTokens) {
+  if (!totalInputTokens || totalInputTokens <= 0) return null;
+  const pct = Math.min(100, Math.max(0, (cacheReadTokens / totalInputTokens) * 100));
+  return Number(pct.toFixed(1));
+}
+
+function parseLocalDateKey(dateKey) {
+  if (typeof dateKey !== 'string') return null;
+  const trimmed = dateKey.trim();
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  // 使用本地中午 12 点避免夏令时切换导致跨日偏移
+  const d = new Date(year, month - 1, day, 12, 0, 0, 0);
+  if (
+    Number.isNaN(d.getTime()) ||
+    d.getFullYear() !== year ||
+    d.getMonth() !== month - 1 ||
+    d.getDate() !== day
+  ) {
+    return null;
+  }
+  return d;
+}
+
+function shiftLocalDateKey(dateKey, deltaDays) {
+  const d = parseLocalDateKey(dateKey);
+  if (!d) return '';
+  d.setDate(d.getDate() + deltaDays);
+  return formatLocalDateKey(d.getTime());
+}
+
+function buildDateRangeKeys(endDateKey, count) {
+  const keys = [];
+  for (let i = count - 1; i >= 0; i--) {
+    const k = shiftLocalDateKey(endDateKey, -i);
+    if (k) keys.push(k);
+  }
+  return keys;
+}
+
+function resolveCutoffDateKey(now) {
+  const todayKey = formatLocalDateKey(now) || formatLocalDateKey(Date.now());
+  return shiftLocalDateKey(todayKey, -(MAX_DAILY_BUCKET_DAYS - 1));
+}
+
+function createEmptyCategoryMap() {
+  const out = {};
+  for (const key of BILLED_CATEGORY_KEYS) {
+    out[key] = 0;
+  }
+  return out;
+}
+
+function sanitizeCountMap(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    const cleanKey = String(k || '').trim();
+    const n = toNonNegInt(v);
+    if (!cleanKey || n <= 0) continue;
+    out[cleanKey] = n;
+    count += 1;
+    if (count >= MAX_TALLY_KEYS) break;
+  }
+  return out;
+}
+
+function mergeCountMap(target, source) {
+  if (!source || typeof source !== 'object') return;
+  for (const [k, v] of Object.entries(source)) {
+    const n = toNonNegInt(v);
+    if (!k || n <= 0) continue;
+    if (Object.prototype.hasOwnProperty.call(target, k) || Object.keys(target).length < MAX_TALLY_KEYS) {
+      target[k] = (target[k] || 0) + n;
+    }
+  }
+}
+
+function incrementCountMap(target, key, delta = 1) {
+  if (!key || delta <= 0) return;
+  if (Object.prototype.hasOwnProperty.call(target, key) || Object.keys(target).length < MAX_TALLY_KEYS) {
+    target[key] = (target[key] || 0) + delta;
+  }
+}
+
+function sanitizeByModelMap(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [modelKey, val] of Object.entries(raw)) {
+    if (!modelKey || !val || typeof val !== 'object' || Array.isArray(val)) continue;
+    out[modelKey] = {
+      label: typeof val.label === 'string' && val.label ? val.label : (formatModelLabel(modelKey) || modelKey),
+      calls: toNonNegInt(val.calls),
+      inputTokens: toNonNegInt(val.inputTokens),
+      cacheReadTokens: toNonNegInt(val.cacheReadTokens),
+      outputTokens: toNonNegInt(val.outputTokens),
+      estimatedCostUsd: toNonNegFloat(val.estimatedCostUsd, 6)
+    };
+  }
+  return out;
+}
+
+function mergeByModelMap(target, source) {
+  if (!source || typeof source !== 'object') return;
+  for (const [modelKey, val] of Object.entries(source)) {
+    if (!modelKey || !val) continue;
+    if (!target[modelKey]) {
+      target[modelKey] = {
+        label: val.label || formatModelLabel(modelKey) || modelKey,
+        calls: 0,
+        inputTokens: 0,
+        cacheReadTokens: 0,
+        outputTokens: 0,
+        estimatedCostUsd: 0
+      };
+    }
+    const item = target[modelKey];
+    item.calls += toNonNegInt(val.calls);
+    item.inputTokens += toNonNegInt(val.inputTokens);
+    item.cacheReadTokens += toNonNegInt(val.cacheReadTokens);
+    item.outputTokens += toNonNegInt(val.outputTokens);
+    item.estimatedCostUsd = toNonNegFloat(item.estimatedCostUsd + (Number(val.estimatedCostUsd) || 0), 6);
+  }
+}
+
+function createEmptyDailySlice() {
+  return {
+    calls: 0,
+    turnsCount: 0,
+    stepsCount: 0,
+    inputTokens: 0,
+    cacheReadTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    answerTokens: 0,
+    estimatedCostUsd: 0,
+    unexpectedDrops: 0,
+    unexpectedWasteUsd: 0,
+    activeDurationMs: 0,
+    byModel: {},
+    byCategory: createEmptyCategoryMap(),
+    skills: {},
+    tools: {},
+    commands: {}
+  };
+}
+
+function sanitizeDailySlice(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const catOut = createEmptyCategoryMap();
+  if (raw.byCategory && typeof raw.byCategory === 'object') {
+    for (const key of BILLED_CATEGORY_KEYS) {
+      catOut[key] = toNonNegInt(raw.byCategory[key]);
+    }
+  }
+  return {
+    calls: toNonNegInt(raw.calls),
+    turnsCount: toNonNegInt(raw.turnsCount),
+    stepsCount: toNonNegInt(raw.stepsCount),
+    inputTokens: toNonNegInt(raw.inputTokens),
+    cacheReadTokens: toNonNegInt(raw.cacheReadTokens),
+    outputTokens: toNonNegInt(raw.outputTokens),
+    thinkingTokens: toNonNegInt(raw.thinkingTokens),
+    answerTokens: toNonNegInt(raw.answerTokens),
+    estimatedCostUsd: toNonNegFloat(raw.estimatedCostUsd, 6),
+    unexpectedDrops: toNonNegInt(raw.unexpectedDrops),
+    unexpectedWasteUsd: toNonNegFloat(raw.unexpectedWasteUsd, 4),
+    activeDurationMs: toNonNegFloat(raw.activeDurationMs, 3),
+    byModel: sanitizeByModelMap(raw.byModel),
+    byCategory: catOut,
+    skills: sanitizeCountMap(raw.skills),
+    tools: sanitizeCountMap(raw.tools),
+    commands: sanitizeCountMap(raw.commands)
+  };
+}
+
+function createEmptyDailyBucket(dateKey) {
+  return {
+    date: dateKey,
+    sessions: [],
+    extraSessionsCount: 0,
+    ...createEmptyDailySlice()
+  };
+}
+
+function sanitizeDailyBucket(dateKey, raw) {
+  if (!parseLocalDateKey(dateKey)) return null;
+  const slice = sanitizeDailySlice(raw);
+  if (!slice) return null;
+  const seen = new Set();
+  const sessions = [];
+  if (Array.isArray(raw.sessions)) {
+    for (const s of raw.sessions) {
+      const id = String(s || '').trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      if (sessions.length < MAX_DAILY_SESSION_IDS) {
+        sessions.push(id);
+      }
+    }
+  }
+  const extraFromOverflow = Math.max(0, seen.size - sessions.length);
+  return {
+    date: dateKey,
+    sessions,
+    extraSessionsCount: toNonNegInt(raw.extraSessionsCount) + extraFromOverflow,
+    ...slice
+  };
+}
+
+function sanitizeModelsState(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [k, v] of Object.entries(raw)) {
+    if (!k || !v || typeof v !== 'object' || Array.isArray(v)) continue;
+    out[k] = {
+      lastRequestMs: toNonNegInt(v.lastRequestMs),
+      lastCtxTokens: toNonNegInt(v.lastCtxTokens),
+      lastStepIdx: Number.isInteger(v.lastStepIdx) ? v.lastStepIdx : null
+    };
+  }
+  return out;
+}
+
+function sanitizeConversationRecord(convId, raw, cutoffDateKey) {
+  if (!convId || !raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const dailySlices = {};
+  if (raw.dailySlices && typeof raw.dailySlices === 'object' && !Array.isArray(raw.dailySlices)) {
+    const sliceKeys = Object.keys(raw.dailySlices)
+      .filter((k) => parseLocalDateKey(k) && (!cutoffDateKey || k >= cutoffDateKey))
+      .sort()
+      .slice(-MAX_DAILY_BUCKET_DAYS);
+    for (const dk of sliceKeys) {
+      const cleanSlice = sanitizeDailySlice(raw.dailySlices[dk]);
+      if (cleanSlice) dailySlices[dk] = cleanSlice;
+    }
+  }
+
+  const lastDropCause = typeof raw.lastDropCause === 'string' && CACHE_DROP_CAUSE_SET.has(raw.lastDropCause)
+    ? raw.lastDropCause
+    : null;
+
+  return {
+    conversationId: convId,
+    title: typeof raw.title === 'string' ? raw.title : '',
+    workspaceName: typeof raw.workspaceName === 'string' ? raw.workspaceName : '',
+    workspacePath: typeof raw.workspacePath === 'string' ? raw.workspacePath : '',
+    model: typeof raw.model === 'string' ? raw.model : '',
+    modelLabel: typeof raw.modelLabel === 'string' ? raw.modelLabel : '',
+    status: typeof raw.status === 'string' ? raw.status : '',
+    isRunning: Boolean(raw.isRunning),
+    isChild: Boolean(raw.isChild),
+    agentName: typeof raw.agentName === 'string' ? raw.agentName : '',
+    parentConversationId: typeof raw.parentConversationId === 'string' ? raw.parentConversationId : '',
+    childCount: toNonNegInt(raw.childCount),
+    lastGenIdx: Number.isInteger(raw.lastGenIdx) ? raw.lastGenIdx : -1,
+    lastStepIdx: Number.isInteger(raw.lastStepIdx) ? raw.lastStepIdx : -1,
+    lastMtimeMs: toNonNegInt(raw.lastMtimeMs),
+    lastTranscriptSize: toNonNegInt(raw.lastTranscriptSize),
+    lastTranscriptOffset: toNonNegInt(raw.lastTranscriptOffset),
+    stepsCount: toNonNegInt(raw.stepsCount),
+    dbStepsCount: toNonNegInt(raw.dbStepsCount),
+    turnsCount: toNonNegInt(raw.turnsCount),
+    latestCtxTokens: toNonNegInt(raw.latestCtxTokens),
+    contextMaxTokens: toNonNegInt(raw.contextMaxTokens),
+    totalInputTokens: toNonNegInt(raw.totalInputTokens),
+    uncachedInputTokens: toNonNegInt(raw.uncachedInputTokens),
+    cacheReadTokens: toNonNegInt(raw.cacheReadTokens),
+    outputTokens: toNonNegInt(raw.outputTokens),
+    thinkingTokens: toNonNegInt(raw.thinkingTokens),
+    answerTokens: toNonNegInt(raw.answerTokens),
+    estimatedCostUsd: toNonNegFloat(raw.estimatedCostUsd, 6),
+    unexpectedDrops: toNonNegInt(raw.unexpectedDrops),
+    unexpectedWasteUsd: toNonNegFloat(raw.unexpectedWasteUsd, 4),
+    activeDurationMs: toNonNegFloat(raw.activeDurationMs, 3),
+    lastActiveMs: toNonNegInt(raw.lastActiveMs),
+    lastDropCause,
+    modelsState: sanitizeModelsState(raw.modelsState),
+    byModel: sanitizeByModelMap(raw.byModel),
+    skills: sanitizeCountMap(raw.skills),
+    tools: sanitizeCountMap(raw.tools),
+    commands: sanitizeCountMap(raw.commands),
+    dailySlices
+  };
+}
+
+function pruneDailyBuckets(rawBuckets, cutoffDateKey) {
+  if (!rawBuckets || typeof rawBuckets !== 'object' || Array.isArray(rawBuckets)) return {};
+  const validKeys = Object.keys(rawBuckets)
+    .filter((k) => parseLocalDateKey(k) && (!cutoffDateKey || k >= cutoffDateKey))
+    .sort();
+  const keptKeys = validKeys.length > MAX_DAILY_BUCKET_DAYS
+    ? validKeys.slice(-MAX_DAILY_BUCKET_DAYS)
+    : validKeys;
+  const out = {};
+  for (const k of keptKeys) {
+    const clean = sanitizeDailyBucket(k, rawBuckets[k]);
+    if (clean) out[k] = clean;
+  }
+  return out;
+}
+
+function createEmptyLedgerState() {
+  return {
+    version: CONTEXT_LEDGER_VERSION,
+    updatedAt: 0,
+    dailyBuckets: {},
+    conversations: {},
+    watermarks: {}
+  };
+}
+
+function sanitizeWatermarksMap(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const entries = Object.entries(raw);
+  const start = Math.max(0, entries.length - 2000);
+  for (let i = start; i < entries.length; i++) {
+    const [convId, w] = entries[i];
+    if (!convId || !w || typeof w !== 'object' || Array.isArray(w)) continue;
+    out[convId] = {
+      m: toNonNegInt(w.m),
+      g: Number.isInteger(w.g) ? w.g : -1,
+      s: Number.isInteger(w.s) ? w.s : -1,
+      t: toNonNegInt(w.t)
+    };
+  }
+  return out;
+}
+
+function pruneConversationsWithWatermarks(rawConvs, rawWatermarks, cutoffDateKey) {
+  const watermarks = sanitizeWatermarksMap(rawWatermarks);
+  if (!rawConvs || typeof rawConvs !== 'object' || Array.isArray(rawConvs)) {
+    return { conversations: {}, watermarks };
+  }
+  const kept = [];
+  for (const [convId, raw] of Object.entries(rawConvs)) {
+    const clean = sanitizeConversationRecord(convId, raw, cutoffDateKey);
+    if (!clean) continue;
+    const touchMs = Math.max(clean.lastActiveMs, clean.lastMtimeMs);
+    kept.push([convId, clean, touchMs]);
+  }
+  if (kept.length > MAX_STORED_CONVERSATIONS) {
+    kept.sort((a, b) => b[2] - a[2] || a[0].localeCompare(b[0]));
+    for (let i = MAX_STORED_CONVERSATIONS; i < kept.length; i++) {
+      const [evictedId, evictedConv] = kept[i];
+      watermarks[evictedId] = {
+        m: evictedConv.lastMtimeMs,
+        g: evictedConv.lastGenIdx,
+        s: evictedConv.lastStepIdx,
+        t: evictedConv.lastTranscriptOffset
+      };
+    }
+    kept.length = MAX_STORED_CONVERSATIONS;
+  }
+  const conversations = {};
+  for (const [convId, clean] of kept) {
+    delete watermarks[convId];
+    conversations[convId] = clean;
+  }
+  return { conversations, watermarks: sanitizeWatermarksMap(watermarks) };
+}
+
+function readLedgerState(filePath, now, { throwOnIoError = false } = {}) {
+  let raw;
+  try {
+    raw = readFileSyncWithRetry(filePath);
+  } catch (err) {
+    if (throwOnIoError) throw err;
+    return { state: createEmptyLedgerState(), exists: false, corrupt: false };
+  }
+  if (raw === null) {
+    return { state: createEmptyLedgerState(), exists: false, corrupt: false };
+  }
+  try {
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('invalid');
+    }
+    const cutoffDateKey = resolveCutoffDateKey(now);
+    const { conversations, watermarks } = pruneConversationsWithWatermarks(
+      parsed.conversations,
+      parsed.watermarks,
+      cutoffDateKey
+    );
+    return {
+      exists: true,
+      corrupt: false,
+      state: {
+        version: CONTEXT_LEDGER_VERSION,
+        updatedAt: toNonNegInt(parsed.updatedAt),
+        dailyBuckets: pruneDailyBuckets(parsed.dailyBuckets, cutoffDateKey),
+        conversations,
+        watermarks
+      }
+    };
+  } catch {
+    return { state: createEmptyLedgerState(), exists: true, corrupt: true };
+  }
+}
+
+function getOrCreateBucket(bucketMap, dateKey) {
+  let bucket = bucketMap[dateKey];
+  if (!bucket) {
+    bucket = createEmptyDailyBucket(dateKey);
+    bucketMap[dateKey] = bucket;
+  }
+  return bucket;
+}
+
+function getOrCreateSlice(convState, dateKey) {
+  let slice = convState.dailySlices[dateKey];
+  if (!slice) {
+    slice = createEmptyDailySlice();
+    convState.dailySlices[dateKey] = slice;
+  }
+  return slice;
+}
+
+function recordBucketSession(bucket, convId) {
+  if (!convId) return;
+  if (bucket.sessions.includes(convId)) return;
+  if (bucket.sessions.length < MAX_DAILY_SESSION_IDS) {
+    bucket.sessions.push(convId);
+  } else {
+    bucket.extraSessionsCount += 1;
+  }
+}
+
+function unwrapJsonString(val) {
+  if (typeof val !== 'string') return val;
+  const trimmed = val.trim();
+  if (!trimmed) return '';
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+    (trimmed.startsWith('{') && trimmed.endsWith('}'))
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return val;
+    }
+  }
+  return val;
+}
+
+function parseToolArgsObject(raw) {
+  const unwrapped = unwrapJsonString(raw);
+  if (unwrapped && typeof unwrapped === 'object' && !Array.isArray(unwrapped)) {
+    return unwrapped;
+  }
+  return {};
+}
+
+function extractSkillFromPath(rawPath) {
+  const unwrapped = unwrapJsonString(rawPath);
+  if (typeof unwrapped !== 'string' || !unwrapped) return '';
+  const clean = unwrapped.trim();
+  const match = /(?:^|[/\\])([^/\\]+)[/\\]SKILL\.md$/i.exec(clean);
+  if (!match) return '';
+  const candidate = match[1].trim();
+  if (!candidate || candidate.toLowerCase() === 'skills') return '';
+  return candidate;
+}
+
+function extractSkillsFromUserInput(text) {
+  if (typeof text !== 'string' || !text) return [];
+  const found = new Set();
+
+  // 1. 优先识别宿主展开后的 <SKILL>...</SKILL> 元数据块
+  const skillTagRegex = /<SKILL>([\s\S]*?)(?:<\/SKILL>|$)/gi;
+  let tagMatch;
+  while ((tagMatch = skillTagRegex.exec(text)) !== null) {
+    const inner = tagMatch[1] || '';
+    const quotedMatch = /(?:read and use|use|load)\s+the\s+["']([^"'\r\n]+)["']\s+skill/i.exec(inner);
+    if (quotedMatch && quotedMatch[1]) {
+      found.add(quotedMatch[1].trim());
+      continue;
+    }
+    const bareMatch = /^\s*([A-Za-z0-9_.-]{1,64})\s*$/m.exec(inner);
+    if (bareMatch && bareMatch[1]) {
+      found.add(bareMatch[1].trim());
+    }
+  }
+
+  // 2. 识别用户消息行首或 <USER_REQUEST> 内的 /skill 触发（排除常见内建界面命令与路径）
+  const reqMatch = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(text);
+  const scopeText = reqMatch ? reqMatch[1] : text;
+  const slashRegex = /(?:^|\r?\n)\s*\/([A-Za-z][A-Za-z0-9_-]{1,63})(?=\s|$)/g;
+  let slashMatch;
+  while ((slashMatch = slashRegex.exec(scopeText)) !== null) {
+    const name = slashMatch[1].trim();
+    if (!name || IGNORED_SLASH_COMMANDS.has(name.toLowerCase())) continue;
+    found.add(name);
+  }
+
+  return Array.from(found);
+}
+
+function normalizeProgramName(token) {
+  if (!token || typeof token !== 'string') return '';
+  let clean = token.trim().replace(/^['"]|['"]$/g, '');
+  if (!clean) return '';
+  const sepIdx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
+  if (sepIdx >= 0) clean = clean.slice(sepIdx + 1);
+  clean = clean.replace(/\.(?:exe|cmd|bat|ps1|sh)$/i, '');
+  clean = clean.replace(/[;,]+$/, '').trim().toLowerCase();
+  if (!clean || /^[;|&<>()]+$/.test(clean)) return '';
+  return clean;
+}
+
+function stripLeadingControlSegments(cmd) {
+  let rest = cmd.trimStart();
+  for (let i = 0; i < 8; i++) {
+    // 剥离 PowerShell 调用前缀 &
+    if (rest.startsWith('&') && !rest.startsWith('&&')) {
+      rest = rest.slice(1).trimStart();
+      continue;
+    }
+    // 剥离 PowerShell 变量赋值 $env:KEY=...; 或 $var=...;
+    const pwshAssign = /^\$(?:env:)?[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z0-9_]+)?\s*=\s*(?:"[^"]*"|'[^']*'|[^\s;]+)\s*;\s*/i.exec(rest);
+    if (pwshAssign) {
+      rest = rest.slice(pwshAssign[0].length).trimStart();
+      continue;
+    }
+    // 剥离前导 cd / Set-Location 目录切换段（后接 && 或 ;）
+    const cdMatch = /^(?:cd|Set-Location|sl)\s+(?:-Path\s+|-LiteralPath\s+|-[PL]\s+)?(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:&&|;)\s*/i.exec(rest);
+    if (cdMatch) {
+      rest = rest.slice(cdMatch[0].length).trimStart();
+      continue;
+    }
+    // 剥离 Unix 风格前导环境变量 FOO=bar BAZ="x y"
+    const envAssign = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)\s+/.exec(rest);
+    if (envAssign) {
+      rest = rest.slice(envAssign[0].length).trimStart();
+      continue;
+    }
+    break;
+  }
+  return rest;
+}
+
+function readNextCommandToken(text) {
+  const trimmed = text.trimStart();
+  if (!trimmed) return null;
+  const first = trimmed[0];
+  if (first === '"' || first === "'") {
+    const closeIdx = trimmed.indexOf(first, 1);
+    if (closeIdx > 0) {
+      return {
+        token: trimmed.slice(1, closeIdx),
+        rest: trimmed.slice(closeIdx + 1)
+      };
+    }
+  }
+  // 兼容 Windows 未加引号的含空格可执行路径（如 C:\Program Files\nodejs\node.exe）
+  const winExeMatch = /^([A-Za-z]:[\\/][^;|&]*?\.(?:exe|cmd|bat|ps1))(?=\s|[;|&]|$)/i.exec(trimmed);
+  if (winExeMatch) {
+    return {
+      token: winExeMatch[1],
+      rest: trimmed.slice(winExeMatch[0].length)
+    };
+  }
+  const match = /^([^\s;|&]+)/.exec(trimmed);
+  if (!match) return null;
+  return {
+    token: match[1],
+    rest: trimmed.slice(match[0].length)
+  };
+}
+
+/**
+ * 从命令行文本中提取规范化命令程序名（剥离环境变量、cd 前缀、包装器与路径前缀）
+ */
+function extractCommandProgram(rawCommand) {
+  const unwrapped = unwrapJsonString(rawCommand);
+  if (typeof unwrapped !== 'string') return '';
+  let rest = stripLeadingControlSegments(unwrapped);
+  if (!rest) return '';
+
+  for (let guard = 0; guard < 12; guard++) {
+    rest = stripLeadingControlSegments(rest);
+    const parsed = readNextCommandToken(rest);
+    if (!parsed) return '';
+    const prog = normalizeProgramName(parsed.token);
+    if (!prog) return '';
+
+    if (SHELL_COMMAND_WRAPPERS.has(prog)) {
+      let inner = parsed.rest.trimStart();
+      // 跳过包装器自身参数及环境变量
+      for (let argGuard = 0; argGuard < 10; argGuard++) {
+        inner = stripLeadingControlSegments(inner);
+        const flagToken = readNextCommandToken(inner);
+        if (!flagToken) break;
+        if (flagToken.token === '--') {
+          inner = flagToken.rest.trimStart();
+          continue;
+        }
+        if (flagToken.token.startsWith('-')) {
+          inner = flagToken.rest.trimStart();
+          if (!flagToken.token.includes('=') && WRAPPER_VALUE_FLAGS.has(flagToken.token)) {
+            const valToken = readNextCommandToken(inner);
+            if (valToken) inner = valToken.rest.trimStart();
+          }
+          continue;
+        }
+        if (prog === 'timeout' && /^\d+[smhd]?$/i.test(flagToken.token)) {
+          inner = flagToken.rest.trimStart();
+          continue;
+        }
+        break;
+      }
+      if (inner) {
+        rest = inner;
+        continue;
+      }
+    }
+    return prog;
+  }
+  return '';
+}
+
+function extractProgramsFromToolCall(toolName, args) {
+  const lowerTool = toolName.toLowerCase();
+  const programs = [];
+
+  if (
+    lowerTool === 'run_command' ||
+    lowerTool === 'bash' ||
+    lowerTool === 'pwsh' ||
+    lowerTool === 'execute_command' ||
+    lowerTool === 'shell'
+  ) {
+    const rawCmd = args.CommandLine ?? args.commandLine ?? args.command ?? args.cmd ?? args.script ?? '';
+    const prog = extractCommandProgram(rawCmd);
+    if (prog) programs.push(prog);
+    return programs;
+  }
+
+  if (lowerTool.endsWith('run_checks')) {
+    const rawList = unwrapJsonString(args.commands);
+    if (Array.isArray(rawList)) {
+      for (const item of rawList) {
+        const cmdStr = typeof item === 'string' ? item : item?.command;
+        const prog = extractCommandProgram(cmdStr);
+        if (prog) programs.push(prog);
+      }
+    } else if (typeof rawList === 'string') {
+      const prog = extractCommandProgram(rawList);
+      if (prog) programs.push(prog);
+    }
+  }
+
+  return programs;
+}
+
+/**
+ * 估算单次 generation 的 9 类计费 Token 构成，确保严格对齐 CONTEXT_CATEGORY_META
+ */
+function estimateGenCategoryBreakdown(gen, convSignals) {
+  const out = createEmptyCategoryMap();
+  const totalIn = toNonNegInt(gen.providerInputTokens);
+  const rawOut = toNonNegInt(gen.outputTokens);
+  const rawThinking = toNonNegInt(gen.thinkingTokens);
+  const rawAnswer = toNonNegInt(gen.answerTokens);
+
+  let thinking = 0;
+  let answer = 0;
+  if (rawOut > 0) {
+    thinking = Math.min(rawOut, rawThinking);
+    const remainOut = Math.max(0, rawOut - thinking);
+    answer = rawAnswer > 0 ? Math.min(remainOut, rawAnswer) : remainOut;
+    const leftover = remainOut - answer;
+    if (leftover > 0) answer += leftover;
+  } else {
+    thinking = rawThinking;
+    answer = rawAnswer;
+  }
+  out.thinking = thinking;
+  out.answer = answer;
+
+  if (totalIn <= 0) return out;
+
+  const inputWeights = createEmptyCategoryMap();
+  const nativeCats = Array.isArray(gen.contextCategories) ? gen.contextCategories : [];
+  let hasNative = false;
+
+  for (const grp of nativeCats) {
+    if (!grp || typeof grp !== 'object') continue;
+    const labelLower = String(grp.label || '').toLowerCase();
+    const grpTokens = toNonNegInt(grp.tokens);
+    const children = Array.isArray(grp.children) ? grp.children : [];
+
+    if (labelLower.includes('chat') && children.length > 0) {
+      let childAssigned = 0;
+      for (const child of children) {
+        const cl = String(child?.label || '').toUpperCase();
+        const ct = toNonNegInt(child?.tokens);
+        if (ct <= 0) continue;
+        hasNative = true;
+        childAssigned += ct;
+        if (cl.includes('SYSTEM')) inputWeights.system += ct;
+        else if (cl.includes('USER')) inputWeights.user += ct;
+        else if (cl.includes('PLANNER') || cl.includes('ASSISTANT')) inputWeights.answer += ct;
+        else if (cl.includes('MEDIA') || cl.includes('IMAGE')) inputWeights.media += ct;
+        else inputWeights.tools += ct;
+      }
+      if (grpTokens > childAssigned) {
+        hasNative = true;
+        inputWeights.tools += grpTokens - childAssigned;
+      }
+      continue;
+    }
+
+    if (grpTokens <= 0) continue;
+    hasNative = true;
+    if (labelLower.includes('rule') || labelLower.includes('plugin') || labelLower.includes('subagent')) {
+      inputWeights.prefixLocal += grpTokens;
+    } else if (labelLower.includes('system')) {
+      inputWeights.prefixHost += grpTokens;
+    } else if (labelLower.includes('skill')) {
+      inputWeights.skills += grpTokens;
+    } else if (labelLower.includes('tool')) {
+      inputWeights.tools += grpTokens;
+    } else if (labelLower.includes('media') || labelLower.includes('image')) {
+      inputWeights.media += grpTokens;
+    } else if (labelLower.includes('user')) {
+      inputWeights.user += grpTokens;
+    } else {
+      inputWeights.prefixHost += grpTokens;
+    }
+  }
+
+  if (!hasNative) {
+    // 历史记录缺少 context[3] 拆解时，根据会话已观测信号构造轻量确定性估算
+    const prefixHostBase = Math.min(totalIn, Math.max(Math.round(totalIn * 0.25), Math.min(totalIn, 12000)));
+    const remaining = Math.max(0, totalIn - prefixHostBase);
+    inputWeights.prefixHost = prefixHostBase;
+    inputWeights.prefixLocal = Math.round(remaining * 0.15);
+    inputWeights.system = Math.round(remaining * 0.15);
+    inputWeights.user = Math.round(remaining * 0.25);
+    inputWeights.skills = convSignals.skillCount > 0 ? Math.round(remaining * 0.15) : 0;
+    inputWeights.tools = Math.max(0, remaining - inputWeights.prefixLocal - inputWeights.system - inputWeights.user - inputWeights.skills);
+  }
+
+  let weightSum = 0;
+  for (const key of BILLED_CATEGORY_KEYS) {
+    weightSum += inputWeights[key];
+  }
+  if (weightSum <= 0) {
+    out.prefixHost += totalIn;
+    return out;
+  }
+
+  // 将输入权重按比例锚定到权威 providerInputTokens
+  let assigned = 0;
+  let largestKey = 'prefixHost';
+  let largestVal = -1;
+  const scaled = {};
+  for (const key of BILLED_CATEGORY_KEYS) {
+    const val = Math.floor((inputWeights[key] / weightSum) * totalIn);
+    scaled[key] = val;
+    assigned += val;
+    if (inputWeights[key] > largestVal) {
+      largestVal = inputWeights[key];
+      largestKey = key;
+    }
+  }
+  const diff = totalIn - assigned;
+  if (diff !== 0) {
+    scaled[largestKey] = Math.max(0, (scaled[largestKey] || 0) + diff);
+  }
+  for (const key of BILLED_CATEGORY_KEYS) {
+    out[key] += scaled[key] || 0;
+  }
+  return out;
+}
+
+function readPrefixFingerprintChanges(dataDir) {
+  try {
+    const fpPath = join(getPluginDataDir(dataDir), 'prefix-fingerprints.json');
+    if (!existsSync(fpPath)) return [];
+    const raw = readFileSyncWithRetry(fpPath);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    return Array.isArray(parsed?.changes) ? parsed.changes : [];
+  } catch {
+    return [];
+  }
+}
+
+function matchPrefixDropCause(prefixChanges, startMs, endMs, workspacePath) {
+  if (!Array.isArray(prefixChanges) || prefixChanges.length === 0) return null;
+  const lo = Math.max(0, (Number(startMs) || 0) - 5000);
+  const hi = (Number(endMs) || 0) + 5000;
+  const normWs = workspacePath ? workspacePath.toLowerCase() : '';
+  for (const ch of prefixChanges) {
+    if (!ch || typeof ch !== 'object') continue;
+    const at = Number(ch.detectedAtMs || 0);
+    if (!Number.isFinite(at) || at < lo || at > hi) continue;
+    const displayPath = String(ch.displayPath || ch.path || '').toLowerCase();
+    // 若变更发生在明确其他工作区且未命中当前工作区，过滤跳过
+    if (normWs && displayPath.includes('<workspace>') && ch.workspacePath) {
+      if (String(ch.workspacePath).toLowerCase() !== normWs) continue;
+    }
+    if (ch.kind === 'rule') return 'prefix_rule_changed';
+    if (ch.kind === 'skill') return 'prefix_skill_changed';
+    if (ch.kind === 'plugin') return 'prefix_plugin_changed';
+    if (ch.kind === 'mcp') return 'prefix_mcp_changed';
+  }
+  return null;
+}
+
+function inspectTranscriptTailForSignals(convId, { appDataDir, prevStepIdx = null, curStepIdx = null } = {}) {
+  const transcriptPath = join(
+    getAntigravityRoot(appDataDir),
+    'brain',
+    convId,
+    '.system_generated',
+    'logs',
+    'transcript.jsonl'
+  );
+  if (!existsSync(transcriptPath)) {
+    return { reason: '', hasNewImage: false };
+  }
+
+  let fd = null;
+  let text = '';
+  try {
+    fd = openSync(transcriptPath, 'r');
+    const st = fstatSync(fd);
+    if (!st.size) return { reason: '', hasNewImage: false };
+    const readBytes = Math.min(st.size, TRANSCRIPT_TAIL_BYTES);
+    const offset = st.size - readBytes;
+    const buf = Buffer.allocUnsafe(readBytes);
+    const actual = readSync(fd, buf, 0, readBytes, offset);
+    text = buf.subarray(0, actual).toString('utf8');
+    if (offset > 0) {
+      const firstNl = text.indexOf('\n');
+      text = firstNl >= 0 ? text.slice(firstNl + 1) : '';
+    }
+  } catch {
+    return { reason: '', hasNewImage: false };
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* noop */ }
+    }
+  }
+
+  if (!text) return { reason: '', hasNewImage: false };
+  const lines = text.split(/\r?\n/).filter((ln) => ln.trim());
+  const tailLines = lines.slice(-60);
+  const minStep = Number.isInteger(prevStepIdx) ? prevStepIdx : -1;
+  const maxStep = Number.isInteger(curStepIdx) ? curStepIdx : Infinity;
+
+  let reason = '';
+  let hasNewImage = false;
+
+  for (const line of tailLines) {
+    let entry;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!entry || typeof entry !== 'object') continue;
+
+    if (Number.isInteger(entry.step_index) && Number.isInteger(curStepIdx)) {
+      if (entry.step_index <= minStep || entry.step_index > maxStep) {
+        continue;
+      }
+    }
+
+    if (Array.isArray(entry.media) && entry.media.length > 0) {
+      hasNewImage = true;
+    }
+
+    const typeUpper = String(entry.type || '').toUpperCase();
+    if (typeUpper === 'CHECKPOINT' || typeUpper === 'COMPACTION' || typeUpper === 'SUMMARY') {
+      reason = 'compaction';
+      break;
+    }
+    if (typeUpper === 'PLANNER_RESPONSE') continue;
+
+    const bodyText = [entry.content, entry.text, entry.user_input, entry.message]
+      .filter((v) => typeof v === 'string' && v)
+      .join('\n');
+    if (!bodyText) continue;
+
+    if (/server restart|stopped due to server restart/i.test(bodyText)) {
+      reason = 'server_restart';
+      break;
+    }
+    if (/\/compact\b|resuming from a compaction|context compacted|conversation summary/i.test(bodyText)) {
+      reason = 'compaction';
+      break;
+    }
+    if (/<USER_SETTINGS_CHANGE>/i.test(bodyText)) {
+      reason = 'settings_change';
+      break;
+    }
+  }
+
+  return { reason, hasNewImage };
+}
+
+function parseEntryTimestampMs(entry, stepTimestampMap, fallbackTs) {
+  if (typeof entry.ts === 'number' && Number.isFinite(entry.ts) && entry.ts > 0) {
+    return toNonNegInt(entry.ts);
+  }
+  const rawDate = entry.created_at || entry.timestamp;
+  if (typeof rawDate === 'string' && rawDate.trim()) {
+    const parsed = Date.parse(rawDate);
+    if (Number.isFinite(parsed) && parsed > 0) return toNonNegInt(parsed);
+  }
+  if (Number.isInteger(entry.step_index) && stepTimestampMap.has(entry.step_index)) {
+    return toNonNegInt(stepTimestampMap.get(entry.step_index)) || toNonNegInt(fallbackTs);
+  }
+  return toNonNegInt(fallbackTs);
+}
+
+/**
+ * 按字节偏移增量读取 transcript.jsonl，提取技能加载、工具调用、命令程序与 USER_INPUT 轮次
+ */
+function scanTranscriptIncremental(
+  convId,
+  convState,
+  { appDataDir, bucketMap, stepTimestampMap, fallbackTs, cutoffDateKey }
+) {
+  const transcriptPath = join(
+    getAntigravityRoot(appDataDir),
+    'brain',
+    convId,
+    '.system_generated',
+    'logs',
+    'transcript.jsonl'
+  );
+  if (!existsSync(transcriptPath)) {
+    return { changed: false, records: 0 };
+  }
+
+  let st;
+  try {
+    st = statSync(transcriptPath);
+  } catch {
+    return { changed: false, records: 0 };
+  }
+
+  const fileSize = toNonNegInt(st.size);
+  let offset = toNonNegInt(convState.lastTranscriptOffset);
+  let changed = false;
+
+  if (offset > fileSize) {
+    // 日志被截断或重建时重置偏移
+    offset = 0;
+    convState.lastTranscriptOffset = 0;
+    changed = true;
+  }
+  if (convState.lastTranscriptSize !== fileSize) {
+    convState.lastTranscriptSize = fileSize;
+    changed = true;
+  }
+  if (fileSize <= offset) {
+    return { changed, records: 0 };
+  }
+
+  let fd = null;
+  let buf;
+  let actual = 0;
+  try {
+    fd = openSync(transcriptPath, 'r');
+    const toRead = Math.min(fileSize - offset, MAX_TRANSCRIPT_CHUNK_BYTES);
+    buf = Buffer.allocUnsafe(toRead);
+    actual = readSync(fd, buf, 0, toRead, offset);
+  } catch {
+    return { changed, records: 0 };
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* noop */ }
+    }
+  }
+
+  if (actual <= 0) {
+    return { changed, records: 0 };
+  }
+
+  const slice = buf.subarray(0, actual);
+  const lastNlIdx = slice.lastIndexOf(0x0a);
+  let parseText = '';
+  let nextOffset = offset;
+
+  if (lastNlIdx >= 0) {
+    parseText = slice.subarray(0, lastNlIdx + 1).toString('utf8');
+    nextOffset = offset + lastNlIdx + 1;
+    if (offset + actual === fileSize && slice.subarray(lastNlIdx + 1).toString('utf8').trim() === '') {
+      nextOffset = offset + actual;
+    }
+  } else if (offset + actual === fileSize && actual < MAX_TRANSCRIPT_CHUNK_BYTES) {
+    const candidate = slice.toString('utf8').trim();
+    if (candidate) {
+      try {
+        JSON.parse(candidate);
+        parseText = candidate;
+        nextOffset = offset + actual;
+      } catch {
+        // 半行尚未写完，等待下次扫描
+        return { changed, records: 0 };
+      }
+    } else {
+      nextOffset = offset + actual;
+    }
+  } else {
+    // 单行超过 1MB 上限，跳过至下一换行符避免阻塞水位
+    nextOffset = offset + actual;
+    convState.lastTranscriptOffset = nextOffset;
+    return { changed: true, records: 0 };
+  }
+
+  if (nextOffset !== convState.lastTranscriptOffset) {
+    convState.lastTranscriptOffset = nextOffset;
+    changed = true;
+  }
+
+  if (!parseText) {
+    return { changed, records: 0 };
+  }
+
+  let records = 0;
+  const lines = parseText.split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let entry;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!entry || typeof entry !== 'object') continue;
+
+    records += 1;
+    changed = true;
+    const entryTs = parseEntryTimestampMs(entry, stepTimestampMap, fallbackTs);
+    if (entryTs > convState.lastActiveMs) {
+      convState.lastActiveMs = entryTs;
+    }
+    const dateKey = formatLocalDateKey(entryTs) || formatLocalDateKey(fallbackTs);
+    const keepDaily = Boolean(dateKey && (!cutoffDateKey || dateKey >= cutoffDateKey));
+    const bucket = keepDaily ? getOrCreateBucket(bucketMap, dateKey) : null;
+    const sliceEntry = keepDaily ? getOrCreateSlice(convState, dateKey) : null;
+    if (bucket) recordBucketSession(bucket, convId);
+
+    const typeUpper = String(entry.type || '').toUpperCase();
+    if (typeUpper === 'USER_INPUT') {
+      convState.turnsCount += 1;
+      if (bucket) bucket.turnsCount += 1;
+      if (sliceEntry) sliceEntry.turnsCount += 1;
+
+      const userText = [entry.content, entry.user_input, entry.text]
+        .filter((v) => typeof v === 'string' && v)
+        .join('\n');
+      const skills = extractSkillsFromUserInput(userText);
+      for (const skillName of skills) {
+        incrementCountMap(convState.skills, skillName, 1);
+        if (bucket) incrementCountMap(bucket.skills, skillName, 1);
+        if (sliceEntry) incrementCountMap(sliceEntry.skills, skillName, 1);
+      }
+      continue;
+    }
+
+    if (typeUpper === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls)) {
+      for (const tc of entry.tool_calls) {
+        if (!tc || typeof tc !== 'object') continue;
+        const toolName = String(tc.name || '').trim();
+        if (!toolName) continue;
+
+        incrementCountMap(convState.tools, toolName, 1);
+        if (bucket) incrementCountMap(bucket.tools, toolName, 1);
+        if (sliceEntry) incrementCountMap(sliceEntry.tools, toolName, 1);
+
+        const args = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
+        const lowerTool = toolName.toLowerCase();
+        if (lowerTool === 'read_file' || lowerTool === 'view_file') {
+          const rawPath = args.Path ?? args.path ?? args.AbsolutePath ?? args.filePath ?? args.TargetFile ?? args.file_path ?? '';
+          const skillName = extractSkillFromPath(rawPath);
+          if (skillName) {
+            incrementCountMap(convState.skills, skillName, 1);
+            if (bucket) incrementCountMap(bucket.skills, skillName, 1);
+            if (sliceEntry) incrementCountMap(sliceEntry.skills, skillName, 1);
+          }
+        }
+
+        const programs = extractProgramsFromToolCall(toolName, args);
+        for (const prog of programs) {
+          incrementCountMap(convState.commands, prog, 1);
+          if (bucket) incrementCountMap(bucket.commands, prog, 1);
+          if (sliceEntry) incrementCountMap(sliceEntry.commands, prog, 1);
+        }
+      }
+    }
+  }
+
+  return { changed, records };
+}
+
+function syncSummaryIntoConv(convState, summary, childCount) {
+  if (!summary) return false;
+  let changed = false;
+  const nextTitle = summary.title || summary.preview || convState.title;
+  if (nextTitle !== convState.title) {
+    convState.title = nextTitle;
+    changed = true;
+  }
+  const firstWs = Array.isArray(summary.workspaces) && summary.workspaces.length > 0
+    ? summary.workspaces[0]
+    : null;
+  if (firstWs) {
+    if (firstWs.name && firstWs.name !== convState.workspaceName) {
+      convState.workspaceName = firstWs.name;
+      changed = true;
+    }
+    if (firstWs.path && firstWs.path !== convState.workspacePath) {
+      convState.workspacePath = firstWs.path;
+      changed = true;
+    }
+  }
+  if (summary.status !== convState.status) {
+    convState.status = summary.status;
+    changed = true;
+  }
+  if (Boolean(summary.isRunning) !== convState.isRunning) {
+    convState.isRunning = Boolean(summary.isRunning);
+    changed = true;
+  }
+  const isChild = Boolean(summary.parentConversationId || summary.agentName);
+  if (isChild !== convState.isChild) {
+    convState.isChild = isChild;
+    changed = true;
+  }
+  if (summary.agentName !== convState.agentName) {
+    convState.agentName = summary.agentName;
+    changed = true;
+  }
+  if (summary.parentConversationId !== convState.parentConversationId) {
+    convState.parentConversationId = summary.parentConversationId;
+    changed = true;
+  }
+  if (childCount !== convState.childCount) {
+    convState.childCount = childCount;
+    changed = true;
+  }
+  const nextSteps = Math.max(convState.dbStepsCount || 0, toNonNegInt(summary.stepCount));
+  if (nextSteps !== convState.stepsCount) {
+    convState.stepsCount = nextSteps;
+    changed = true;
+  }
+  const summaryModifiedMs = toNonNegInt(summary.lastModifiedMs);
+  if (summaryModifiedMs > convState.lastActiveMs) {
+    convState.lastActiveMs = summaryModifiedMs;
+    changed = true;
+  }
+  return changed;
+}
+
+function createEmptyConvState(convId) {
+  return {
+    conversationId: convId,
+    title: '',
+    workspaceName: '',
+    workspacePath: '',
+    model: '',
+    modelLabel: '',
+    status: '',
+    isRunning: false,
+    isChild: false,
+    agentName: '',
+    parentConversationId: '',
+    childCount: 0,
+    lastGenIdx: -1,
+    lastStepIdx: -1,
+    lastMtimeMs: 0,
+    lastTranscriptSize: 0,
+    lastTranscriptOffset: 0,
+    stepsCount: 0,
+    dbStepsCount: 0,
+    turnsCount: 0,
+    latestCtxTokens: 0,
+    contextMaxTokens: 0,
+    totalInputTokens: 0,
+    uncachedInputTokens: 0,
+    cacheReadTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    answerTokens: 0,
+    estimatedCostUsd: 0,
+    unexpectedDrops: 0,
+    unexpectedWasteUsd: 0,
+    activeDurationMs: 0,
+    lastActiveMs: 0,
+    lastDropCause: null,
+    modelsState: {},
+    byModel: {},
+    skills: {},
+    tools: {},
+    commands: {},
+    dailySlices: {}
+  };
+}
+
+/**
+ * 增量扫描近期活跃会话的 conversations/<id>.db 与 transcript.jsonl 并持久化账本
+ */
+export function scanContextLedgerOnce({
+  dataDir,
+  appDataDir,
+  now = Date.now(),
+  maxScanFiles = DEFAULT_MAX_SCAN_FILES,
+  activeWindowMs = DEFAULT_ACTIVE_WINDOW_MS,
+  minDropCtxTokens = DEFAULT_MIN_DROP_CTX_TOKENS,
+  unexpectedDropMaxIdleMinutes = DEFAULT_IDLE_DROP_MINUTES
+} = {}) {
+  const ledgerPath = getContextLedgerPath(dataDir);
+  const rootDir = getAntigravityRoot(appDataDir);
+  const convDir = join(rootDir, 'conversations');
+
+  if (!existsSync(convDir)) {
+    const existing = readLedgerState(ledgerPath, now).state;
+    return {
+      ok: true,
+      scannedFiles: 0,
+      newRecords: 0,
+      changed: false,
+      updatedAt: existing.updatedAt || 0
+    };
+  }
+
+  const realNow = Date.now();
+  let scannedFiles = 0;
+  let newRecords = 0;
+  let stateChanged = false;
+  let finalUpdatedAt = 0;
+
+  try {
+    const rawFiles = readdirSync(convDir).filter((name) => name.endsWith('.db'));
+    const safeWindow = Number.isFinite(Number(activeWindowMs)) && Number(activeWindowMs) > 0
+      ? Number(activeWindowMs)
+      : DEFAULT_ACTIVE_WINDOW_MS;
+    const activeCutoff = now - safeWindow;
+    const candidates = [];
+
+    for (const fileName of rawFiles) {
+      const fullPath = join(convDir, fileName);
+      try {
+        const st = statSync(fullPath);
+        const mtimeMs = Math.floor(st.mtimeMs);
+        if (mtimeMs < activeCutoff) continue;
+        candidates.push({
+          convId: fileName.slice(0, -3),
+          fullPath,
+          mtimeMs
+        });
+      } catch {
+        // 忽略瞬态不可访问文件
+      }
+    }
+
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const limit = clampInt(maxScanFiles, DEFAULT_MAX_SCAN_FILES, 1, 1000);
+
+    // 预读取全局会话摘要与子会话计数
+    const summaries = readConversationSummaries({ appDataDir });
+    const summaryById = new Map();
+    const childCountByParent = new Map();
+    for (const s of summaries) {
+      summaryById.set(s.conversationId, s);
+      if (s.parentConversationId) {
+        childCountByParent.set(
+          s.parentConversationId,
+          (childCountByParent.get(s.parentConversationId) || 0) + 1
+        );
+      }
+    }
+
+    const prefixChanges = readPrefixFingerprintChanges(dataDir);
+    const cutoffDateKey = resolveCutoffDateKey(now);
+
+    withFileLockSync(`${ledgerPath}.lock`, () => {
+      const { state, exists } = readLedgerState(ledgerPath, now, { throwOnIoError: true });
+      const bucketMap = state.dailyBuckets;
+
+      for (const item of candidates) {
+        if (scannedFiles >= limit) break;
+        const existingConv = state.conversations[item.convId];
+        const prevWatermark = !existingConv ? state.watermarks[item.convId] : null;
+        const prevMtimeMs = existingConv ? existingConv.lastMtimeMs : (prevWatermark ? prevWatermark.m : 0);
+        const hasHistory = Boolean(existingConv || prevWatermark);
+        const isJustWritten = Math.abs(realNow - item.mtimeMs) <= RECENT_WRITE_GRACE_MS;
+        const dbDirty = !hasHistory || item.mtimeMs > prevMtimeMs || isJustWritten;
+
+        const transcriptPath = join(rootDir, 'brain', item.convId, '.system_generated', 'logs', 'transcript.jsonl');
+        let transcriptSize = 0;
+        try {
+          if (existsSync(transcriptPath)) {
+            transcriptSize = toNonNegInt(statSync(transcriptPath).size);
+          }
+        } catch {
+          transcriptSize = 0;
+        }
+        const prevOffset = existingConv ? existingConv.lastTranscriptOffset : (prevWatermark ? prevWatermark.t : 0);
+        const transcriptDirty = transcriptSize !== prevOffset;
+
+        if (!dbDirty && !transcriptDirty) {
+          continue;
+        }
+
+        scannedFiles += 1;
+        let convState = existingConv;
+        if (!convState) {
+          convState = createEmptyConvState(item.convId);
+          if (prevWatermark) {
+            convState.lastMtimeMs = prevWatermark.m;
+            convState.lastGenIdx = prevWatermark.g;
+            convState.lastStepIdx = prevWatermark.s;
+            convState.lastTranscriptOffset = prevWatermark.t;
+            delete state.watermarks[item.convId];
+          }
+        }
+        state.conversations[item.convId] = convState;
+
+        const summary = summaryById.get(item.convId) || null;
+        if (syncSummaryIntoConv(convState, summary, childCountByParent.get(item.convId) || 0)) {
+          stateChanged = true;
+        }
+
+        const stepTimestampMap = new Map();
+        const stepDurationMap = new Map();
+
+        if (dbDirty) {
+          const newSteps = readConversationSteps(item.convId, {
+            appDataDir,
+            afterIdx: convState.lastStepIdx
+          });
+          for (const st of newSteps) {
+            if (Number.isInteger(st.idx) && st.idx > convState.lastStepIdx) {
+              convState.lastStepIdx = st.idx;
+              convState.dbStepsCount += 1;
+              stateChanged = true;
+            }
+            const stepTs = toNonNegInt(st.timestampMs) || item.mtimeMs || now;
+            if (Number.isInteger(st.idx)) {
+              stepTimestampMap.set(st.idx, stepTs);
+              if (typeof st.timings?.durationMs === 'number' && Number.isFinite(st.timings.durationMs)) {
+                stepDurationMap.set(st.idx, st.timings.durationMs);
+              }
+            }
+
+            const stepDateKey = formatLocalDateKey(stepTs);
+            const keepStepDay = Boolean(stepDateKey && (!cutoffDateKey || stepDateKey >= cutoffDateKey));
+            if (keepStepDay) {
+              const bucket = getOrCreateBucket(bucketMap, stepDateKey);
+              const slice = getOrCreateSlice(convState, stepDateKey);
+              recordBucketSession(bucket, item.convId);
+              bucket.stepsCount += 1;
+              slice.stepsCount += 1;
+
+              if (typeof st.timings?.durationMs === 'number' && Number.isFinite(st.timings.durationMs) && st.timings.durationMs > 0) {
+                convState.activeDurationMs = toNonNegFloat(convState.activeDurationMs + st.timings.durationMs, 3);
+                bucket.activeDurationMs = toNonNegFloat(bucket.activeDurationMs + st.timings.durationMs, 3);
+                slice.activeDurationMs = toNonNegFloat(slice.activeDurationMs + st.timings.durationMs, 3);
+              }
+            }
+          }
+
+          convState.stepsCount = Math.max(convState.dbStepsCount, toNonNegInt(summary?.stepCount));
+          if (item.mtimeMs > convState.lastMtimeMs) {
+            convState.lastMtimeMs = item.mtimeMs;
+            stateChanged = true;
+          }
+        }
+
+        // 先增量解析 transcript，为后续 gen 类别估算与最新信号提供行为特征
+        const transcriptRes = scanTranscriptIncremental(item.convId, convState, {
+          appDataDir,
+          bucketMap,
+          stepTimestampMap,
+          fallbackTs: convState.lastActiveMs || item.mtimeMs || now,
+          cutoffDateKey
+        });
+        if (transcriptRes.changed) {
+          stateChanged = true;
+        }
+        newRecords += transcriptRes.records;
+
+        if (dbDirty) {
+          const newGens = readConversationGenerations(item.convId, {
+            appDataDir,
+            afterIdx: convState.lastGenIdx
+          });
+
+          for (const gen of newGens) {
+            if (!Number.isInteger(gen.idx)) continue;
+            if (gen.idx > convState.lastGenIdx) {
+              convState.lastGenIdx = gen.idx;
+              stateChanged = true;
+            }
+
+            const totalIn = toNonNegInt(gen.providerInputTokens);
+            const uncachedIn = toNonNegInt(gen.inputTokens);
+            const cacheRead = toNonNegInt(gen.cacheReadTokens);
+            const outputTok = toNonNegInt(gen.outputTokens);
+            const thinkingTok = toNonNegInt(gen.thinkingTokens);
+            const answerTok = toNonNegInt(gen.answerTokens);
+            const hasAnyTokens = totalIn > 0 || outputTok > 0 || thinkingTok > 0 || answerTok > 0;
+            if (!hasAnyTokens) continue;
+
+            newRecords += 1;
+            stateChanged = true;
+
+            const stepIndices = Array.isArray(gen.stepIndices) ? gen.stepIndices : [];
+            let stepIdx = null;
+            let rowTs = null;
+            let hasStepDur = false;
+
+            if (stepIndices.length > 0) {
+              stepIdx = Math.max(...stepIndices);
+              for (const si of stepIndices) {
+                if (stepDurationMap.has(si)) hasStepDur = true;
+              }
+              if (stepTimestampMap.has(stepIdx)) {
+                rowTs = stepTimestampMap.get(stepIdx);
+              } else {
+                // 若 step 在 earlier 扫描已被记过，回查该 step 时间戳
+                const singleStep = readConversationSteps(item.convId, {
+                  appDataDir,
+                  afterIdx: stepIdx - 1
+                }).find((s) => s.idx === stepIdx);
+                if (singleStep?.timestampMs) {
+                  rowTs = singleStep.timestampMs;
+                }
+              }
+            }
+            rowTs = toNonNegInt(rowTs) || convState.lastActiveMs || item.mtimeMs || now;
+
+            const modelKey =
+              gen.normalizedModel ||
+              normalizeModelId(gen.modelName) ||
+              String(gen.modelName || 'unknown').trim().toLowerCase() ||
+              'unknown';
+            const modelDisplay = formatModelLabel(gen.modelName || modelKey) || gen.modelName || modelKey;
+            const cost = estimateUsageCostUsd({
+              inputTokens: uncachedIn,
+              cacheReadTokens: cacheRead,
+              outputTokens: outputTok,
+              model: gen.modelName || modelKey
+            });
+
+            // 异常掉缓存检测
+            const isConversationFirstCall = gen.idx === 0 && Object.keys(convState.modelsState).length === 0;
+            const prevModelState = convState.modelsState[modelKey] || null;
+            let isUnexpectedDrop = false;
+            let dropWasteUsd = 0;
+
+            if (!isConversationFirstCall && totalIn >= minDropCtxTokens) {
+              const isFullDrop = cacheRead === 0;
+              const isSharpDrop = Boolean(
+                prevModelState &&
+                prevModelState.lastCtxTokens >= minDropCtxTokens &&
+                cacheRead < prevModelState.lastCtxTokens * 0.7 &&
+                cacheRead / totalIn < 0.25
+              );
+
+              if (isFullDrop || isSharpDrop) {
+                const uncachedForDrop = Math.max(0, totalIn - cacheRead);
+                const dropCost = estimateColdStartCostUsd(uncachedForDrop, gen.modelName || modelKey);
+
+                if (!prevModelState) {
+                  convState.lastDropCause = 'first_switch';
+                } else {
+                  const idleMinutes = prevModelState.lastRequestMs
+                    ? Math.max(0, (rowTs - prevModelState.lastRequestMs) / 60000)
+                    : Infinity;
+                  const signals = inspectTranscriptTailForSignals(item.convId, {
+                    appDataDir,
+                    prevStepIdx: prevModelState.lastStepIdx,
+                    curStepIdx: stepIdx
+                  });
+                  const prefixCause = matchPrefixDropCause(
+                    prefixChanges,
+                    prevModelState.lastRequestMs,
+                    rowTs,
+                    convState.workspacePath
+                  );
+
+                  let cause = 'upstream_eviction';
+                  if (signals.reason) {
+                    cause = signals.reason;
+                  } else if (prefixCause) {
+                    cause = prefixCause;
+                  } else if (idleMinutes >= unexpectedDropMaxIdleMinutes) {
+                    cause = 'idle_ttl';
+                  } else if (signals.hasNewImage) {
+                    cause = 'image_attachment';
+                  }
+
+                  convState.lastDropCause = cause;
+                  if (!EXPECTED_DROP_CAUSES.has(cause)) {
+                    isUnexpectedDrop = true;
+                    dropWasteUsd = dropCost.extraWasteUsd;
+                  }
+                }
+              }
+            }
+
+            // 回落活跃时长：仅当关联 step 无有效 timings.durationMs 时使用 ttftMs + streamingMs
+            let fallbackDurMs = 0;
+            if (!hasStepDur) {
+              const ttft = typeof gen.ttftMs === 'number' && Number.isFinite(gen.ttftMs) ? Math.max(0, gen.ttftMs) : 0;
+              const stream = typeof gen.streamingMs === 'number' && Number.isFinite(gen.streamingMs) ? Math.max(0, gen.streamingMs) : 0;
+              fallbackDurMs = ttft + stream;
+            }
+
+            // 更新会话累积统计与最新水位
+            convState.model = modelKey;
+            convState.modelLabel = modelDisplay;
+            convState.latestCtxTokens = totalIn || toNonNegInt(gen.contextUsedTokens);
+            if (toNonNegInt(gen.contextMaxTokens) > 0) {
+              convState.contextMaxTokens = toNonNegInt(gen.contextMaxTokens);
+            }
+            convState.totalInputTokens += totalIn;
+            convState.uncachedInputTokens += uncachedIn;
+            convState.cacheReadTokens += cacheRead;
+            convState.outputTokens += outputTok;
+            convState.thinkingTokens += thinkingTok;
+            convState.answerTokens += answerTok;
+            convState.estimatedCostUsd = toNonNegFloat(convState.estimatedCostUsd + cost.totalUsd, 6);
+            if (isUnexpectedDrop) {
+              convState.unexpectedDrops += 1;
+              convState.unexpectedWasteUsd = toNonNegFloat(convState.unexpectedWasteUsd + dropWasteUsd, 4);
+            }
+            if (fallbackDurMs > 0) {
+              convState.activeDurationMs = toNonNegFloat(convState.activeDurationMs + fallbackDurMs, 3);
+            }
+            convState.lastActiveMs = Math.max(convState.lastActiveMs, rowTs);
+
+            const modelEntryDelta = {
+              [modelKey]: {
+                label: modelDisplay,
+                calls: 1,
+                inputTokens: uncachedIn,
+                cacheReadTokens: cacheRead,
+                outputTokens: outputTok,
+                estimatedCostUsd: cost.totalUsd
+              }
+            };
+            mergeByModelMap(convState.byModel, modelEntryDelta);
+
+            convState.modelsState[modelKey] = {
+              lastRequestMs: rowTs,
+              lastCtxTokens: totalIn,
+              lastStepIdx: stepIdx
+            };
+
+            // 归因到日期桶与会话日切片
+            const dateKey = formatLocalDateKey(rowTs);
+            if (dateKey && (!cutoffDateKey || dateKey >= cutoffDateKey)) {
+              const bucket = getOrCreateBucket(bucketMap, dateKey);
+              const slice = getOrCreateSlice(convState, dateKey);
+              recordBucketSession(bucket, item.convId);
+
+              const catDelta = estimateGenCategoryBreakdown(gen, {
+                skillCount: Object.keys(convState.skills).length
+              });
+
+              for (const target of [bucket, slice]) {
+                target.calls += 1;
+                target.inputTokens += uncachedIn;
+                target.cacheReadTokens += cacheRead;
+                target.outputTokens += outputTok;
+                target.thinkingTokens += thinkingTok;
+                target.answerTokens += answerTok;
+                target.estimatedCostUsd = toNonNegFloat(target.estimatedCostUsd + cost.totalUsd, 6);
+                if (isUnexpectedDrop) {
+                  target.unexpectedDrops += 1;
+                  target.unexpectedWasteUsd = toNonNegFloat(target.unexpectedWasteUsd + dropWasteUsd, 4);
+                }
+                if (fallbackDurMs > 0) {
+                  target.activeDurationMs = toNonNegFloat(target.activeDurationMs + fallbackDurMs, 3);
+                }
+                mergeByModelMap(target.byModel, modelEntryDelta);
+                for (const catKey of BILLED_CATEGORY_KEYS) {
+                  target.byCategory[catKey] = (target.byCategory[catKey] || 0) + (catDelta[catKey] || 0);
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // 为已存档会话同步摘要变动（即使 DB mtime 未变动）
+      for (const [convId, convState] of Object.entries(state.conversations)) {
+        const summary = summaryById.get(convId);
+        if (summary && syncSummaryIntoConv(convState, summary, childCountByParent.get(convId) || 0)) {
+          stateChanged = true;
+        }
+      }
+
+      const nextUpdatedAt = stateChanged || !exists ? now : (state.updatedAt || now);
+      finalUpdatedAt = nextUpdatedAt;
+
+      if (stateChanged || !exists) {
+        const prunedConvs = pruneConversationsWithWatermarks(
+          state.conversations,
+          state.watermarks,
+          cutoffDateKey
+        );
+        const nextState = {
+          version: CONTEXT_LEDGER_VERSION,
+          updatedAt: nextUpdatedAt,
+          dailyBuckets: pruneDailyBuckets(state.dailyBuckets, cutoffDateKey),
+          conversations: prunedConvs.conversations,
+          watermarks: prunedConvs.watermarks
+        };
+        atomicWriteFileSync(ledgerPath, JSON.stringify(nextState, null, 2) + '\n');
+      }
+    });
+
+    return {
+      ok: true,
+      scannedFiles,
+      newRecords,
+      changed: stateChanged,
+      updatedAt: finalUpdatedAt
+    };
+  } catch {
+    const fallbackState = readLedgerState(ledgerPath, now).state;
+    return {
+      ok: false,
+      scannedFiles,
+      newRecords,
+      changed: false,
+      updatedAt: fallbackState.updatedAt || 0
+    };
+  }
+}
+
+function buildHeatmapDays(dailySourceMap, todayKey) {
+  const keys = buildDateRangeKeys(todayKey, HEATMAP_DAYS_COUNT);
+  const rawCells = keys.map((date) => {
+    const entry = dailySourceMap[date];
+    const calls = entry ? toNonNegInt(entry.calls) : 0;
+    const totalTokens = entry
+      ? toNonNegInt(entry.inputTokens) + toNonNegInt(entry.cacheReadTokens) + toNonNegInt(entry.outputTokens)
+      : 0;
+    const estimatedCostUsd = entry ? toNonNegFloat(entry.estimatedCostUsd, 6) : 0;
+    const sessionsCount = entry ? toNonNegInt(entry.sessionsCount) : 0;
+    return { date, calls, totalTokens, estimatedCostUsd, sessionsCount };
+  });
+
+  const nonZeroVals = rawCells
+    .map((c) => (c.totalTokens > 0 ? c.totalTokens : c.calls))
+    .filter((v) => v > 0)
+    .sort((a, b) => a - b);
+
+  if (nonZeroVals.length === 0) {
+    return rawCells.map((c) => ({ ...c, level: 0 }));
+  }
+
+  const quantile = (sorted, p) => {
+    if (sorted.length === 1) return sorted[0];
+    const idx = (sorted.length - 1) * p;
+    const lo = Math.floor(idx);
+    const hi = Math.ceil(idx);
+    if (lo === hi) return sorted[lo];
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+  };
+
+  const minVal = nonZeroVals[0];
+  const maxVal = nonZeroVals[nonZeroVals.length - 1];
+  const q25 = quantile(nonZeroVals, 0.25);
+  const q50 = quantile(nonZeroVals, 0.5);
+  const q75 = quantile(nonZeroVals, 0.75);
+
+  return rawCells.map((c) => {
+    const val = c.totalTokens > 0 ? c.totalTokens : c.calls;
+    let level = 0;
+    if (val > 0) {
+      if (minVal === maxVal) {
+        level = 4;
+      } else if (val <= q25) {
+        level = 1;
+      } else if (val <= q50) {
+        level = 2;
+      } else if (val <= q75) {
+        level = 3;
+      } else {
+        level = 4;
+      }
+    }
+    return { ...c, level };
+  });
+}
+
+function toRankedUsageList(countMap, sessionCountMap) {
+  const entries = Object.entries(countMap).filter(([, count]) => count > 0);
+  const total = entries.reduce((acc, [, c]) => acc + c, 0);
+  entries.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  return entries.slice(0, TOP_RANK_LIMIT).map(([name, count]) => {
+    const sessCount = sessionCountMap ? (sessionCountMap.get(name)?.size || 0) : 0;
+    const item = {
+      name,
+      count,
+      sharePct: total > 0 ? Number(((count / total) * 100).toFixed(1)) : 0
+    };
+    if (sessCount > 0) {
+      item.extra = `${sessCount} 个会话`;
+    }
+    return item;
+  });
+}
+
+function buildCompositionSlices(categoryTotals) {
+  let sumTokens = 0;
+  for (const meta of BILLED_CATEGORIES) {
+    sumTokens += toNonNegInt(categoryTotals[meta.key]);
+  }
+  return BILLED_CATEGORIES.map((meta) => {
+    const tokens = toNonNegInt(categoryTotals[meta.key]);
+    return {
+      key: meta.key,
+      label: meta.label,
+      tone: meta.tone,
+      tokens,
+      sharePct: sumTokens > 0 ? Number(((tokens / sumTokens) * 100).toFixed(1)) : 0
+    };
+  });
+}
+
+function normalizeWorkspaceFilter(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/[\\/:]/.test(trimmed)) {
+    return parseWorkspaceUri(trimmed).path || trimmed;
+  }
+  return trimmed;
+}
+
+function sessionMatchesWorkspace(conv, selectedWorkspace) {
+  if (!selectedWorkspace) return true;
+  const target = selectedWorkspace.toLowerCase();
+  if (conv.workspacePath && conv.workspacePath.toLowerCase() === target) return true;
+  if (!/[\\/]/.test(selectedWorkspace) && conv.workspaceName && conv.workspaceName.toLowerCase() === target) {
+    return true;
+  }
+  return false;
+}
+
+function sessionMatchesQuery(conv, queryLower, targetDateKeys) {
+  if (!queryLower) return true;
+  if (conv.title.toLowerCase().includes(queryLower)) return true;
+  if (conv.conversationId.toLowerCase().includes(queryLower)) return true;
+  if (conv.workspaceName.toLowerCase().includes(queryLower)) return true;
+  if (conv.workspacePath.toLowerCase().includes(queryLower)) return true;
+  if (conv.model.toLowerCase().includes(queryLower)) return true;
+  if (conv.modelLabel.toLowerCase().includes(queryLower)) return true;
+  if (conv.agentName.toLowerCase().includes(queryLower)) return true;
+
+  for (const map of [conv.skills, conv.tools, conv.commands]) {
+    for (const k of Object.keys(map || {})) {
+      if (k.toLowerCase().includes(queryLower)) return true;
+    }
+  }
+  if (targetDateKeys) {
+    for (const dk of targetDateKeys) {
+      const slice = conv.dailySlices?.[dk];
+      if (!slice) continue;
+      for (const map of [slice.skills, slice.tools, slice.commands, slice.byModel]) {
+        for (const k of Object.keys(map || {})) {
+          if (k.toLowerCase().includes(queryLower)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function summarizeConvInWindow(conv, targetDateKeySet) {
+  const out = createEmptyDailySlice();
+  let matchedAnySlice = false;
+  for (const dk of targetDateKeySet) {
+    const sl = conv.dailySlices?.[dk];
+    if (!sl) continue;
+    matchedAnySlice = true;
+    out.calls += sl.calls;
+    out.turnsCount += sl.turnsCount;
+    out.stepsCount += sl.stepsCount;
+    out.inputTokens += sl.inputTokens;
+    out.cacheReadTokens += sl.cacheReadTokens;
+    out.outputTokens += sl.outputTokens;
+    out.thinkingTokens += sl.thinkingTokens;
+    out.answerTokens += sl.answerTokens;
+    out.estimatedCostUsd = toNonNegFloat(out.estimatedCostUsd + sl.estimatedCostUsd, 6);
+    out.unexpectedDrops += sl.unexpectedDrops;
+    out.unexpectedWasteUsd = toNonNegFloat(out.unexpectedWasteUsd + sl.unexpectedWasteUsd, 4);
+    out.activeDurationMs = toNonNegFloat(out.activeDurationMs + sl.activeDurationMs, 3);
+    mergeByModelMap(out.byModel, sl.byModel);
+    for (const catKey of BILLED_CATEGORY_KEYS) {
+      out.byCategory[catKey] += sl.byCategory?.[catKey] || 0;
+    }
+    mergeCountMap(out.skills, sl.skills);
+    mergeCountMap(out.tools, sl.tools);
+    mergeCountMap(out.commands, sl.commands);
+  }
+  return { matchedAnySlice, slice: out };
+}
+
+function buildDailyBucketFromSlice(dateKey, slice, sessionsCount) {
+  const totalTokens = slice.inputTokens + slice.cacheReadTokens + slice.outputTokens;
+  const totalInput = slice.inputTokens + slice.cacheReadTokens;
+  return {
+    date: dateKey,
+    sessionsCount,
+    calls: slice.calls,
+    turnsCount: slice.turnsCount,
+    inputTokens: slice.inputTokens,
+    cacheReadTokens: slice.cacheReadTokens,
+    outputTokens: slice.outputTokens,
+    thinkingTokens: slice.thinkingTokens,
+    answerTokens: slice.answerTokens,
+    totalTokens,
+    cacheHitRatePct: calcHitRatePct(slice.cacheReadTokens, totalInput),
+    estimatedCostUsd: toNonNegFloat(slice.estimatedCostUsd, 6),
+    unexpectedDrops: slice.unexpectedDrops,
+    unexpectedWasteUsd: toNonNegFloat(slice.unexpectedWasteUsd, 4),
+    activeDurationMs: toNonNegFloat(slice.activeDurationMs, 3)
+  };
+}
+
+function sortSessionCards(cards, sort) {
+  const copy = [...cards];
+  if (sort === 'tokens') {
+    copy.sort((a, b) =>
+      (b.totalInputTokens + b.outputTokens) - (a.totalInputTokens + a.outputTokens) ||
+      b.lastActiveMs - a.lastActiveMs ||
+      a.conversationId.localeCompare(b.conversationId)
+    );
+  } else if (sort === 'context') {
+    copy.sort((a, b) =>
+      b.latestCtxTokens - a.latestCtxTokens ||
+      b.lastActiveMs - a.lastActiveMs ||
+      a.conversationId.localeCompare(b.conversationId)
+    );
+  } else if (sort === 'drops') {
+    copy.sort((a, b) =>
+      b.unexpectedDrops - a.unexpectedDrops ||
+      b.unexpectedWasteUsd - a.unexpectedWasteUsd ||
+      b.lastActiveMs - a.lastActiveMs ||
+      a.conversationId.localeCompare(b.conversationId)
+    );
+  } else if (sort === 'cost') {
+    copy.sort((a, b) =>
+      b.estimatedCostUsd - a.estimatedCostUsd ||
+      b.lastActiveMs - a.lastActiveMs ||
+      a.conversationId.localeCompare(b.conversationId)
+    );
+  } else {
+    copy.sort((a, b) =>
+      b.lastActiveMs - a.lastActiveMs ||
+      a.conversationId.localeCompare(b.conversationId)
+    );
+  }
+  return copy;
+}
+
+/**
+ * 查询跨会话洞察总览（支持 1d/7d/30d、单日筛选、工作区、模糊搜索、5 种排序与分页）
+ */
+export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = Date.now() } = {}) {
+  const safeParams = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
+  const range = sanitizeInsightsRange(safeParams.range, '7d');
+  const parsedDate = parseLocalDateKey(safeParams.date);
+  const selectedDate = parsedDate ? formatLocalDateKey(parsedDate.getTime()) : '';
+  const selectedWorkspace = normalizeWorkspaceFilter(safeParams.workspace);
+  const query = typeof safeParams.query === 'string' ? safeParams.query.trim() : '';
+  const queryLower = query.toLowerCase();
+  const sort = sanitizeInsightsSort(safeParams.sort, 'recent');
+  const page = clampInt(safeParams.page, 1, 1, 100000);
+  const pageSize = clampInt(safeParams.pageSize, 24, 1, 100);
+  const forceRefresh = Boolean(safeParams.forceRefresh);
+
+  const ledgerPath = getContextLedgerPath(dataDir);
+
+  if (forceRefresh) {
+    scanContextLedgerOnce({ dataDir, appDataDir, now });
+  }
+
+  let loaded = readLedgerState(ledgerPath, now);
+  const isLedgerEmpty =
+    !loaded.exists ||
+    (!loaded.corrupt &&
+      loaded.state.updatedAt === 0 &&
+      Object.keys(loaded.state.conversations).length === 0 &&
+      Object.keys(loaded.state.dailyBuckets).length === 0);
+  if (
+    !forceRefresh &&
+    isLedgerEmpty &&
+    existsSync(join(getAntigravityRoot(appDataDir), 'conversations'))
+  ) {
+    // 首屏账本尚空且存在会话库时自动执行轻量增量扫描
+    scanContextLedgerOnce({ dataDir, appDataDir, now });
+    loaded = readLedgerState(ledgerPath, now);
+  }
+
+  const state = loaded.state;
+  const todayKey = formatLocalDateKey(now) || formatLocalDateKey(Date.now());
+  const rangeDays = range === '1d' ? 1 : (range === '30d' ? 30 : 7);
+  const seriesDateKeys = selectedDate ? [selectedDate] : buildDateRangeKeys(todayKey, rangeDays);
+  const targetDateKeySet = new Set(seriesDateKeys);
+  const isDefaultUnfiltered = !selectedWorkspace && !queryLower;
+
+  const allConversations = Object.values(state.conversations);
+  const scopedConversations = [];
+  const filteredConversations = [];
+
+  for (const conv of allConversations) {
+    const winRes = summarizeConvInWindow(conv, targetDateKeySet);
+    const activeDateKey = formatLocalDateKey(conv.lastActiveMs || conv.lastMtimeMs);
+    const activeInWindow = winRes.matchedAnySlice || (activeDateKey && targetDateKeySet.has(activeDateKey));
+    if (!activeInWindow) continue;
+    if (!sessionMatchesQuery(conv, queryLower, seriesDateKeys)) continue;
+
+    scopedConversations.push({ conv, winRes });
+    if (sessionMatchesWorkspace(conv, selectedWorkspace)) {
+      filteredConversations.push({ conv, winRes });
+    }
+  }
+
+  // 工作区分组统计（保留范围内可用工作区以支持 UI 切换）
+  const workspaceGroupsMap = new Map();
+  for (const { conv, winRes } of scopedConversations) {
+    if (!conv.workspacePath) continue;
+    const key = conv.workspacePath;
+    let wg = workspaceGroupsMap.get(key);
+    if (!wg) {
+      wg = {
+        name: conv.workspaceName || parseWorkspaceUri(key).name || key,
+        path: key,
+        sessionsCount: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        lastActiveMs: 0
+      };
+      workspaceGroupsMap.set(key, wg);
+    }
+    const sl = winRes.slice;
+    wg.sessionsCount += 1;
+    wg.totalTokens += sl.inputTokens + sl.cacheReadTokens + sl.outputTokens;
+    wg.estimatedCostUsd = toNonNegFloat(wg.estimatedCostUsd + sl.estimatedCostUsd, 6);
+    wg.lastActiveMs = Math.max(wg.lastActiveMs, conv.lastActiveMs || conv.lastMtimeMs);
+  }
+  const workspaces = Array.from(workspaceGroupsMap.values()).sort(
+    (a, b) => b.totalTokens - a.totalTokens || b.lastActiveMs - a.lastActiveMs || a.path.localeCompare(b.path)
+  );
+
+  // 构建范围内日聚合、KPI、排行、模型与构成
+  const kpiAcc = {
+    sessionsSet: new Set(),
+    extraSessions: 0,
+    turnsCount: 0,
+    stepsCount: 0,
+    uncachedInputTokens: 0,
+    cacheReadTokens: 0,
+    outputTokens: 0,
+    thinkingTokens: 0,
+    answerTokens: 0,
+    estimatedCostUsd: 0,
+    unexpectedDrops: 0,
+    unexpectedWasteUsd: 0,
+    activeDurationMs: 0
+  };
+  const aggByModel = {};
+  const aggByCategory = createEmptyCategoryMap();
+  const aggSkills = {};
+  const aggTools = {};
+  const aggCommands = {};
+  const skillSessions = new Map();
+  const toolSessions = new Map();
+  const commandSessions = new Map();
+
+  const recordSessionUsageMap = (targetMap, countsObj, convId) => {
+    for (const [name, cnt] of Object.entries(countsObj || {})) {
+      if (cnt <= 0) continue;
+      if (!targetMap.has(name)) targetMap.set(name, new Set());
+      targetMap.get(name).add(convId);
+    }
+  };
+
+  for (const { conv, winRes } of filteredConversations) {
+    recordSessionUsageMap(skillSessions, winRes.slice.skills, conv.conversationId);
+    recordSessionUsageMap(toolSessions, winRes.slice.tools, conv.conversationId);
+    recordSessionUsageMap(commandSessions, winRes.slice.commands, conv.conversationId);
+  }
+
+  const dailySeries = [];
+  if (isDefaultUnfiltered) {
+    for (const dk of seriesDateKeys) {
+      const bucket = state.dailyBuckets[dk];
+      if (!bucket) {
+        dailySeries.push(buildDailyBucketFromSlice(dk, createEmptyDailySlice(), 0));
+        continue;
+      }
+      const sessCount = bucket.sessions.length + toNonNegInt(bucket.extraSessionsCount);
+      for (const sid of bucket.sessions) kpiAcc.sessionsSet.add(sid);
+      kpiAcc.extraSessions += toNonNegInt(bucket.extraSessionsCount);
+      kpiAcc.turnsCount += bucket.turnsCount;
+      kpiAcc.stepsCount += bucket.stepsCount;
+      kpiAcc.uncachedInputTokens += bucket.inputTokens;
+      kpiAcc.cacheReadTokens += bucket.cacheReadTokens;
+      kpiAcc.outputTokens += bucket.outputTokens;
+      kpiAcc.thinkingTokens += bucket.thinkingTokens;
+      kpiAcc.answerTokens += bucket.answerTokens;
+      kpiAcc.estimatedCostUsd = toNonNegFloat(kpiAcc.estimatedCostUsd + bucket.estimatedCostUsd, 6);
+      kpiAcc.unexpectedDrops += bucket.unexpectedDrops;
+      kpiAcc.unexpectedWasteUsd = toNonNegFloat(kpiAcc.unexpectedWasteUsd + bucket.unexpectedWasteUsd, 4);
+      kpiAcc.activeDurationMs = toNonNegFloat(kpiAcc.activeDurationMs + bucket.activeDurationMs, 3);
+
+      mergeByModelMap(aggByModel, bucket.byModel);
+      for (const catKey of BILLED_CATEGORY_KEYS) {
+        aggByCategory[catKey] += bucket.byCategory?.[catKey] || 0;
+      }
+      mergeCountMap(aggSkills, bucket.skills);
+      mergeCountMap(aggTools, bucket.tools);
+      mergeCountMap(aggCommands, bucket.commands);
+
+      dailySeries.push(buildDailyBucketFromSlice(dk, bucket, sessCount));
+    }
+    // 补充仅有 summary 无日桶记录的会话计数与步骤兜底
+    for (const { conv, winRes } of filteredConversations) {
+      kpiAcc.sessionsSet.add(conv.conversationId);
+      if (winRes.slice.stepsCount === 0 && conv.stepsCount > 0) {
+        kpiAcc.stepsCount += conv.stepsCount;
+      }
+    }
+  } else {
+    const sliceByDay = {};
+    const sessionsByDay = {};
+    for (const dk of seriesDateKeys) {
+      sliceByDay[dk] = createEmptyDailySlice();
+      sessionsByDay[dk] = new Set();
+    }
+
+    for (const { conv, winRes } of filteredConversations) {
+      kpiAcc.sessionsSet.add(conv.conversationId);
+      const sl = winRes.slice;
+      kpiAcc.turnsCount += sl.turnsCount;
+      kpiAcc.stepsCount += sl.stepsCount > 0 ? sl.stepsCount : conv.stepsCount;
+      kpiAcc.uncachedInputTokens += sl.inputTokens;
+      kpiAcc.cacheReadTokens += sl.cacheReadTokens;
+      kpiAcc.outputTokens += sl.outputTokens;
+      kpiAcc.thinkingTokens += sl.thinkingTokens;
+      kpiAcc.answerTokens += sl.answerTokens;
+      kpiAcc.estimatedCostUsd = toNonNegFloat(kpiAcc.estimatedCostUsd + sl.estimatedCostUsd, 6);
+      kpiAcc.unexpectedDrops += sl.unexpectedDrops;
+      kpiAcc.unexpectedWasteUsd = toNonNegFloat(kpiAcc.unexpectedWasteUsd + sl.unexpectedWasteUsd, 4);
+      kpiAcc.activeDurationMs = toNonNegFloat(kpiAcc.activeDurationMs + sl.activeDurationMs, 3);
+
+      mergeByModelMap(aggByModel, sl.byModel);
+      for (const catKey of BILLED_CATEGORY_KEYS) {
+        aggByCategory[catKey] += sl.byCategory?.[catKey] || 0;
+      }
+      mergeCountMap(aggSkills, sl.skills);
+      mergeCountMap(aggTools, sl.tools);
+      mergeCountMap(aggCommands, sl.commands);
+
+      for (const dk of seriesDateKeys) {
+        const daySl = conv.dailySlices?.[dk];
+        if (!daySl) continue;
+        sessionsByDay[dk].add(conv.conversationId);
+        const dayAcc = sliceByDay[dk];
+        dayAcc.calls += daySl.calls;
+        dayAcc.turnsCount += daySl.turnsCount;
+        dayAcc.stepsCount += daySl.stepsCount;
+        dayAcc.inputTokens += daySl.inputTokens;
+        dayAcc.cacheReadTokens += daySl.cacheReadTokens;
+        dayAcc.outputTokens += daySl.outputTokens;
+        dayAcc.thinkingTokens += daySl.thinkingTokens;
+        dayAcc.answerTokens += daySl.answerTokens;
+        dayAcc.estimatedCostUsd = toNonNegFloat(dayAcc.estimatedCostUsd + daySl.estimatedCostUsd, 6);
+        dayAcc.unexpectedDrops += daySl.unexpectedDrops;
+        dayAcc.unexpectedWasteUsd = toNonNegFloat(dayAcc.unexpectedWasteUsd + daySl.unexpectedWasteUsd, 4);
+        dayAcc.activeDurationMs = toNonNegFloat(dayAcc.activeDurationMs + daySl.activeDurationMs, 3);
+      }
+    }
+
+    for (const dk of seriesDateKeys) {
+      dailySeries.push(buildDailyBucketFromSlice(dk, sliceByDay[dk], sessionsByDay[dk].size));
+    }
+  }
+
+  // 构建 8 周（56 天）热力图
+  const heatmapSourceMap = {};
+  if (isDefaultUnfiltered) {
+    for (const [dk, bucket] of Object.entries(state.dailyBuckets)) {
+      heatmapSourceMap[dk] = {
+        calls: bucket.calls,
+        inputTokens: bucket.inputTokens,
+        cacheReadTokens: bucket.cacheReadTokens,
+        outputTokens: bucket.outputTokens,
+        estimatedCostUsd: bucket.estimatedCostUsd,
+        sessionsCount: bucket.sessions.length + toNonNegInt(bucket.extraSessionsCount)
+      };
+    }
+  } else {
+    const heatSessions = {};
+    for (const conv of allConversations) {
+      if (!sessionMatchesWorkspace(conv, selectedWorkspace)) continue;
+      if (!sessionMatchesQuery(conv, queryLower, null)) continue;
+      for (const [dk, sl] of Object.entries(conv.dailySlices || {})) {
+        if (!heatmapSourceMap[dk]) {
+          heatmapSourceMap[dk] = {
+            calls: 0,
+            inputTokens: 0,
+            cacheReadTokens: 0,
+            outputTokens: 0,
+            estimatedCostUsd: 0,
+            sessionsCount: 0
+          };
+          heatSessions[dk] = new Set();
+        }
+        const h = heatmapSourceMap[dk];
+        h.calls += sl.calls;
+        h.inputTokens += sl.inputTokens;
+        h.cacheReadTokens += sl.cacheReadTokens;
+        h.outputTokens += sl.outputTokens;
+        h.estimatedCostUsd = toNonNegFloat(h.estimatedCostUsd + sl.estimatedCostUsd, 6);
+        heatSessions[dk].add(conv.conversationId);
+        h.sessionsCount = heatSessions[dk].size;
+      }
+    }
+  }
+  const heatmapDays = buildHeatmapDays(heatmapSourceMap, todayKey);
+
+  // 组装 KPI
+  const totalInputTokens = kpiAcc.uncachedInputTokens + kpiAcc.cacheReadTokens;
+  const totalTokens = totalInputTokens + kpiAcc.outputTokens;
+  const kpi = {
+    sessionsCount: kpiAcc.sessionsSet.size + kpiAcc.extraSessions,
+    turnsCount: kpiAcc.turnsCount,
+    stepsCount: kpiAcc.stepsCount,
+    totalInputTokens,
+    uncachedInputTokens: kpiAcc.uncachedInputTokens,
+    cacheReadTokens: kpiAcc.cacheReadTokens,
+    outputTokens: kpiAcc.outputTokens,
+    thinkingTokens: kpiAcc.thinkingTokens,
+    answerTokens: kpiAcc.answerTokens,
+    totalTokens,
+    cacheHitRatePct: calcHitRatePct(kpiAcc.cacheReadTokens, totalInputTokens),
+    estimatedCostUsd: toNonNegFloat(kpiAcc.estimatedCostUsd, 6),
+    unexpectedDrops: kpiAcc.unexpectedDrops,
+    unexpectedWasteUsd: toNonNegFloat(kpiAcc.unexpectedWasteUsd, 4),
+    activeDurationMs: toNonNegFloat(kpiAcc.activeDurationMs, 3)
+  };
+
+  // 模型分解
+  const models = Object.entries(aggByModel)
+    .map(([model, m]) => {
+      const mTotalIn = m.inputTokens + m.cacheReadTokens;
+      return {
+        model,
+        label: m.label || formatModelLabel(model) || model,
+        calls: m.calls,
+        inputTokens: m.inputTokens,
+        cacheReadTokens: m.cacheReadTokens,
+        outputTokens: m.outputTokens,
+        estimatedCostUsd: toNonNegFloat(m.estimatedCostUsd, 6),
+        cacheHitRatePct: calcHitRatePct(m.cacheReadTokens, mTotalIn)
+      };
+    })
+    .sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd || b.calls - a.calls || a.model.localeCompare(b.model));
+
+  // 会话卡片映射、排序与分页
+  const sessionCards = filteredConversations.map(({ conv, winRes }) => {
+    const sl = winRes.slice;
+    const cardTotalIn = sl.inputTokens + sl.cacheReadTokens;
+    const ctxMax = conv.contextMaxTokens;
+    const latestCtx = conv.latestCtxTokens;
+    const fillPct = ctxMax > 0 ? Number(Math.min(100, Math.max(0, (latestCtx / ctxMax) * 100)).toFixed(1)) : null;
+    const sliceKeys = Object.keys(conv.dailySlices || {});
+    const allSlicesInWindow = sliceKeys.length === 0 || sliceKeys.every((dk) => targetDateKeySet.has(dk));
+    const cardStepsCount = allSlicesInWindow
+      ? Math.max(sl.stepsCount, conv.stepsCount)
+      : (sl.stepsCount > 0 ? sl.stepsCount : conv.stepsCount);
+
+    return {
+      conversationId: conv.conversationId,
+      title: conv.title || conv.conversationId,
+      workspaceName: conv.workspaceName,
+      workspacePath: conv.workspacePath,
+      model: conv.model,
+      modelLabel: conv.modelLabel || formatModelLabel(conv.model) || conv.model,
+      status: conv.status,
+      isRunning: conv.isRunning,
+      isChild: conv.isChild,
+      agentName: conv.agentName,
+      parentConversationId: conv.parentConversationId,
+      childCount: conv.childCount,
+      turnsCount: sl.turnsCount,
+      stepsCount: cardStepsCount,
+      latestCtxTokens: latestCtx,
+      contextMaxTokens: ctxMax,
+      contextFillPct: fillPct,
+      totalInputTokens: cardTotalIn,
+      cacheReadTokens: sl.cacheReadTokens,
+      outputTokens: sl.outputTokens,
+      thinkingTokens: sl.thinkingTokens,
+      answerTokens: sl.answerTokens,
+      cacheHitRatePct: calcHitRatePct(sl.cacheReadTokens, cardTotalIn),
+      estimatedCostUsd: toNonNegFloat(sl.estimatedCostUsd, 6),
+      unexpectedDrops: sl.unexpectedDrops,
+      unexpectedWasteUsd: toNonNegFloat(sl.unexpectedWasteUsd, 4),
+      activeDurationMs: toNonNegFloat(sl.activeDurationMs, 3),
+      lastActiveMs: conv.lastActiveMs || conv.lastMtimeMs,
+      lastDropCause: conv.lastDropCause
+    };
+  });
+
+  const sortedCards = sortSessionCards(sessionCards, sort);
+  const totalSessions = sortedCards.length;
+  const startIdx = (page - 1) * pageSize;
+  const pagedSessions = sortedCards.slice(startIdx, startIdx + pageSize);
+
+  return {
+    schemaVersion: INSIGHTS_SCHEMA_VERSION,
+    updatedAt: state.updatedAt,
+    range,
+    selectedDate,
+    selectedWorkspace,
+    query,
+    sort,
+    kpi,
+    dailySeries,
+    heatmapDays,
+    topSkills: toRankedUsageList(aggSkills, skillSessions),
+    topTools: toRankedUsageList(aggTools, toolSessions),
+    topCommands: toRankedUsageList(aggCommands, commandSessions),
+    models,
+    composition: buildCompositionSlices(aggByCategory),
+    workspaces,
+    sessions: pagedSessions,
+    totalSessions,
+    page,
+    pageSize
+  };
+}
+
+/**
+ * 启动跨会话增量账本后台定时扫描器（默认每 60 秒扫描一次，使用 unref() 不阻塞进程退出）
+ */
+export function startContextLedgerMonitor({
+  dataDir,
+  appDataDir,
+  getSettings,
+  intervalMs = DEFAULT_LEDGER_POLL_INTERVAL_MS,
+  initialDelayMs = DEFAULT_LEDGER_INITIAL_DELAY_MS,
+  onUpdate
+} = {}) {
+  let stopped = false;
+  let inFlight = null;
+  let pendingForce = false;
+  let initialTimer = null;
+  let pollTimer = null;
+
+  function isMonitorEnabled() {
+    if (typeof getSettings !== 'function') return true;
+    try {
+      const s = getSettings();
+      if (!s) return true;
+      if (s.enabled === false) return false;
+      if (s.modules?.insights?.enabled === false) return false;
+      return true;
+    } catch {
+      return true;
+    }
+  }
+
+  function triggerNow({ force = false, now = Date.now() } = {}) {
+    if (stopped) {
+      return Promise.resolve({ ok: false, skipped: true, reason: 'stopped' });
+    }
+    if (!force && !isMonitorEnabled()) {
+      return Promise.resolve({ ok: false, skipped: true, reason: 'disabled' });
+    }
+    if (inFlight) {
+      if (force) pendingForce = true;
+      return inFlight;
+    }
+
+    pendingForce = Boolean(force);
+    inFlight = Promise.resolve()
+      .then(() => scanContextLedgerOnce({ dataDir, appDataDir, now }))
+      .then((res) => {
+        const shouldNotify = Boolean(!stopped && res?.ok && (res.changed || pendingForce));
+        pendingForce = false;
+        if (shouldNotify && typeof onUpdate === 'function') {
+          try {
+            onUpdate(res);
+          } catch {
+            // 忽略上层回调异常，维持 Fail-Open
+          }
+        }
+        return res;
+      })
+      .catch(() => {
+        pendingForce = false;
+        return { ok: false, scannedFiles: 0, newRecords: 0, changed: false, updatedAt: 0 };
+      })
+      .finally(() => {
+        inFlight = null;
+      });
+    return inFlight;
+  }
+
+  const safeInterval = Math.max(1000, Number(intervalMs) || DEFAULT_LEDGER_POLL_INTERVAL_MS);
+  const startPolling = () => {
+    if (stopped) return;
+    void triggerNow({ force: false });
+    pollTimer = setInterval(() => {
+      if (stopped) return;
+      void triggerNow({ force: false });
+    }, safeInterval);
+    if (typeof pollTimer.unref === 'function') pollTimer.unref();
+  };
+
+  if (initialDelayMs > 0) {
+    initialTimer = setTimeout(() => {
+      initialTimer = null;
+      startPolling();
+    }, initialDelayMs);
+    if (typeof initialTimer.unref === 'function') initialTimer.unref();
+  } else {
+    startPolling();
+  }
+
+  function stop() {
+    stopped = true;
+    pendingForce = false;
+    if (initialTimer) {
+      clearTimeout(initialTimer);
+      initialTimer = null;
+    }
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  return {
+    stop,
+    triggerNow
+  };
+}

@@ -1,0 +1,1125 @@
+/**
+ * 天工（TianGong）缓存重建文件级归因指纹引擎（零第三方依赖、全链路 Fail-Open）
+ *
+ * 职责：
+ * 1. 扫描本机三类前缀配置源（全局 configRoot、已启用插件、工作区规则与用户技能）
+ *    - 仅提取 SKILL.md YAML frontmatter（name/description），正文编辑不触发前缀指纹变动
+ *    - 单文件读取上限 512KB，符号链接与无权限文件静默跳过，展示路径统一脱敏
+ * 2. 将指纹快照与最近 7 天（上限 500 条）变更时间线原子持久化至 ${PLUGIN_DATA}/prefix-fingerprints.json
+ *    - 首次冷扫描建立基线，不误报全量 added 变更
+ * 3. 提供时间窗口变更检索（支持按 workspaceRoot 隔离无关工作区）与 11 类缓存重建精确归因
+ */
+
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readSync
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { createHash } from 'node:crypto';
+import {
+  atomicWriteFileSync,
+  readFileSyncWithRetry,
+  withFileLockSync
+} from './atomic-fs.mjs';
+import { readConversationSummaries } from './antigravity-db.mjs';
+import {
+  CACHE_DROP_CAUSES,
+  CACHE_DROP_LABELS,
+  PREFIX_FINGERPRINT_VERSION,
+  estimateTextTokens,
+  parseWorkspaceUri
+} from './insights-contract.mjs';
+import { estimateColdStartCostUsd } from './models.mjs';
+import { getPluginDataDir } from './settings.mjs';
+
+export const MAX_PREFIX_FILE_BYTES = 512 * 1024;
+const DAY_MS = 24 * 3600 * 1000;
+const RETENTION_7D_MS = 7 * DAY_MS;
+const MAX_STORED_CHANGES = 500;
+const CHANGE_WINDOW_PADDING_MS = 5000;
+const DEFAULT_MIN_DROP_CTX_TOKENS = 50000;
+const DEFAULT_MAX_IDLE_MINUTES = 15;
+const VALID_KINDS = new Set(['rule', 'skill', 'plugin', 'mcp']);
+const VALID_CAUSE_SET = new Set(CACHE_DROP_CAUSES);
+const IS_WIN32 = process.platform === 'win32';
+
+const KIND_TO_CAUSE = Object.freeze({
+  rule: 'prefix_rule_changed',
+  skill: 'prefix_skill_changed',
+  plugin: 'prefix_plugin_changed',
+  mcp: 'prefix_mcp_changed'
+});
+
+/**
+ * 返回前缀指纹账本路径：${PLUGIN_DATA}/prefix-fingerprints.json
+ */
+export function getPrefixFingerprintPath(dataDir) {
+  return join(getPluginDataDir(dataDir), 'prefix-fingerprints.json');
+}
+
+function sha256Hex(input) {
+  return createHash('sha256').update(input).digest('hex');
+}
+
+function toNonNegInt(val) {
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+
+function normalizeLocalPath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return '';
+  let normalized = resolve(rawPath.trim()).replace(/\\/g, '/');
+  const drive = normalized.match(/^([A-Za-z]):(\/.*|$)/);
+  if (drive) {
+    normalized = `${drive[1].toUpperCase()}:${drive[2] || '/'}`;
+  }
+  if (normalized.length > 1 && !/^[A-Za-z]:\/$/.test(normalized)) {
+    normalized = normalized.replace(/\/+$/, '');
+  }
+  return normalized;
+}
+
+function isRemoteUri(raw) {
+  return typeof raw === 'string' && /^(?:vscode-remote|ssh):\/\//i.test(raw.trim());
+}
+
+function resolveLocalWorkspacePath(rawWorkspace) {
+  if (typeof rawWorkspace !== 'string') return '';
+  const trimmed = rawWorkspace.trim();
+  if (!trimmed || isRemoteUri(trimmed)) return '';
+  const parsed = /^file:\/\//i.test(trimmed) ? parseWorkspaceUri(trimmed).path : trimmed;
+  if (!parsed) return '';
+  return normalizeLocalPath(parsed);
+}
+
+function isPathInsideRoot(filePath, rootPath) {
+  if (!filePath || !rootPath) return false;
+  const f = IS_WIN32 ? filePath.toLowerCase() : filePath;
+  const r = IS_WIN32 ? rootPath.toLowerCase() : rootPath;
+  if (f === r) return true;
+  const prefix = r.endsWith('/') ? r : `${r}/`;
+  return f.startsWith(prefix);
+}
+
+function resolveScanRoots({ appDataDir, configRoot } = {}) {
+  const hasCustomAppData = typeof appDataDir === 'string' && appDataDir.trim().length > 0;
+  const hasCustomConfig = typeof configRoot === 'string' && configRoot.trim().length > 0;
+
+  let resolvedConfigRoot;
+  if (hasCustomConfig) {
+    resolvedConfigRoot = resolve(configRoot.trim());
+  } else if (hasCustomAppData) {
+    // 传入独立 appDataDir 时取其同级 config 目录，杜绝污染或读取宿主机真实目录
+    resolvedConfigRoot = join(dirname(resolve(appDataDir.trim())), 'config');
+  } else {
+    resolvedConfigRoot = join(homedir(), '.gemini', 'config');
+  }
+
+  return {
+    configRoot: resolvedConfigRoot,
+    includeUserAgentsSkills: !hasCustomAppData && !hasCustomConfig
+  };
+}
+
+/**
+ * 安全读取单个常规文件（跳过符号链接/非常规文件/无权限，单文件上限 512KB）
+ */
+function safeReadBoundedFile(filePath) {
+  let lst;
+  try {
+    lst = lstatSync(filePath);
+  } catch {
+    return null;
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) return null;
+
+  let fd = null;
+  try {
+    fd = openSync(filePath, 'r');
+    const st = fstatSync(fd);
+    if (!st.isFile()) return null;
+    const targetLen = Math.min(st.size, MAX_PREFIX_FILE_BYTES);
+    const buf = Buffer.allocUnsafe(targetLen);
+    let offset = 0;
+    while (offset < targetLen) {
+      const n = readSync(fd, buf, offset, targetLen - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const slice = offset === targetLen ? buf : buf.subarray(0, offset);
+    return {
+      buffer: slice,
+      mtimeMs: Number.isFinite(st.mtimeMs) ? Math.round(st.mtimeMs) : 0
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* noop */ }
+    }
+  }
+}
+
+function safeParseJsonBuffer(buf) {
+  if (!buf || buf.length === 0) return null;
+  try {
+    const text = buf.toString('utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 仅提取 SKILL.md 顶部 YAML frontmatter 中的 name 与 description 摘要，
+ * 确保仅修改技能正文不会改变 frontmatter 指纹与目录 token 估算
+ */
+function extractSkillFrontmatterSummary(rawText) {
+  const clean = String(rawText || '').replace(/^\uFEFF/, '');
+  const match = clean.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---(?=[ \t]*(?:\r?\n|$))/);
+  if (!match) return '';
+
+  const fmBody = match[1];
+  const lines = fmBody.split(/\r?\n/);
+  let name = '';
+  let description = '';
+
+  for (let i = 0; i < lines.length; i++) {
+    const kv = lines[i].match(/^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$/);
+    if (!kv) continue;
+    const key = kv[1].toLowerCase();
+    if (key !== 'name' && key !== 'description') continue;
+
+    let val = kv[2].trim();
+    if (/^[>|][+-]?$/.test(val)) {
+      const style = val[0];
+      const blockLines = [];
+      let baseIndent = -1;
+      for (let j = i + 1; j < lines.length; j++) {
+        const nextLine = lines[j];
+        if (!nextLine.trim()) {
+          blockLines.push('');
+          i = j;
+          continue;
+        }
+        const indentMatch = nextLine.match(/^([ \t]+)(.*)$/);
+        if (!indentMatch) break;
+        const indentLen = indentMatch[1].length;
+        if (baseIndent < 0) baseIndent = indentLen;
+        if (indentLen < baseIndent) break;
+        blockLines.push(nextLine.slice(baseIndent));
+        i = j;
+      }
+      val = style === '>'
+        ? blockLines.map((s) => s.trim()).filter(Boolean).join(' ')
+        : blockLines.join('\n').trim();
+    } else {
+      const isQuoted =
+        (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+        (val.startsWith("'") && val.endsWith("'") && val.length >= 2);
+      if (!isQuoted) {
+        const cont = val ? [val] : [];
+        for (let j = i + 1; j < lines.length; j++) {
+          const nextLine = lines[j];
+          if (!nextLine.trim()) break;
+          if (!/^[ \t]+\S/.test(nextLine)) break;
+          cont.push(nextLine.trim());
+          i = j;
+        }
+        val = cont.join(' ').trim();
+      }
+      if (
+        (val.startsWith('"') && val.endsWith('"') && val.length >= 2) ||
+        (val.startsWith("'") && val.endsWith("'") && val.length >= 2)
+      ) {
+        val = val.slice(1, -1);
+      }
+    }
+
+    if (key === 'name') name = val.trim();
+    if (key === 'description') description = val.trim();
+  }
+
+  if (name || description) {
+    const parts = [];
+    if (name) parts.push(`name: ${name}`);
+    if (description) parts.push(`description: ${description}`);
+    return parts.join('\n');
+  }
+  return fmBody.trim();
+}
+
+function buildPrefixFileRecord(absPath, displayPath, kind, readRes, { skillFrontmatterOnly = false } = {}) {
+  const normPath = normalizeLocalPath(absPath);
+  if (!normPath || !readRes) return null;
+
+  if (skillFrontmatterOnly) {
+    const summary = extractSkillFrontmatterSummary(readRes.buffer.toString('utf8'));
+    const summaryBuf = Buffer.from(summary, 'utf8');
+    return {
+      path: normPath,
+      displayPath,
+      kind,
+      bytes: summaryBuf.length,
+      estimatedTokens: estimateTextTokens(summary),
+      mtimeMs: readRes.mtimeMs,
+      sha256: sha256Hex(summaryBuf)
+    };
+  }
+
+  const text = readRes.buffer.toString('utf8').replace(/^\uFEFF/, '');
+  return {
+    path: normPath,
+    displayPath,
+    kind,
+    bytes: readRes.buffer.length,
+    estimatedTokens: estimateTextTokens(text),
+    mtimeMs: readRes.mtimeMs,
+    sha256: sha256Hex(readRes.buffer)
+  };
+}
+
+function safeListDirEntries(dirPath) {
+  try {
+    const st = lstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) return [];
+    return readdirSync(dirPath, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    return [];
+  }
+}
+
+function isPluginEnabled(pluginDirName, configPlugins, disabledPluginsSet, pluginMeta) {
+  if (configPlugins && typeof configPlugins === 'object' && !Array.isArray(configPlugins)) {
+    const entry = configPlugins[pluginDirName];
+    if (entry && typeof entry === 'object' && typeof entry.enabled === 'boolean') {
+      return entry.enabled;
+    }
+    if (typeof entry === 'boolean') {
+      return entry;
+    }
+  }
+  if (disabledPluginsSet && disabledPluginsSet.has(pluginDirName)) {
+    return false;
+  }
+  if (pluginMeta && typeof pluginMeta === 'object') {
+    if (pluginMeta.disabled === true || pluginMeta.enabled === false) return false;
+  }
+  return true;
+}
+
+function collectMarkdownRulesFromDir(dirPath, displayPrefix, pushRecord) {
+  for (const entry of safeListDirEntries(dirPath)) {
+    if (entry.isSymbolicLink() || !entry.isFile()) continue;
+    if (!/\.md$/i.test(entry.name)) continue;
+    const fullPath = join(dirPath, entry.name);
+    const readRes = safeReadBoundedFile(fullPath);
+    if (readRes) {
+      pushRecord(fullPath, `${displayPrefix}/${entry.name}`, 'rule', readRes);
+    }
+  }
+}
+
+function collectSkillsFromDir(skillsDir, displayPrefix, pushRecord) {
+  for (const entry of safeListDirEntries(skillsDir)) {
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+    const skillMdPath = join(skillsDir, entry.name, 'SKILL.md');
+    const readRes = safeReadBoundedFile(skillMdPath);
+    if (readRes) {
+      pushRecord(
+        skillMdPath,
+        `${displayPrefix}/${entry.name}/SKILL.md`,
+        'skill',
+        readRes,
+        { skillFrontmatterOnly: true }
+      );
+    }
+  }
+}
+
+function collectWorkspacePrefixFiles(wsRoot, pushRecord) {
+  const normWs = resolveLocalWorkspacePath(wsRoot);
+  if (!normWs) return;
+  try {
+    const st = lstatSync(normWs);
+    if (st.isSymbolicLink() || !st.isDirectory()) return;
+  } catch {
+    return;
+  }
+
+  for (const rootDoc of ['AGENTS.md', 'GEMINI.md']) {
+    const docPath = join(normWs, rootDoc);
+    const readRes = safeReadBoundedFile(docPath);
+    if (readRes) {
+      pushRecord(docPath, `<workspace>/${rootDoc}`, 'rule', readRes);
+    }
+  }
+
+  collectMarkdownRulesFromDir(join(normWs, '.agents', 'rules'), '<workspace>/.agents/rules', pushRecord);
+  collectMarkdownRulesFromDir(join(normWs, 'rules'), '<workspace>/rules', pushRecord);
+  collectSkillsFromDir(join(normWs, '.agents', 'skills'), '<workspace>/.agents/skills', pushRecord);
+}
+
+function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] } = {}) {
+  const { configRoot: resolvedConfigRoot, includeUserAgentsSkills } = resolveScanRoots({
+    appDataDir,
+    configRoot
+  });
+
+  const seenPaths = new Set();
+  const files = [];
+
+  const pushRecord = (absPath, displayPath, kind, readRes, opts) => {
+    const rec = buildPrefixFileRecord(absPath, displayPath, kind, readRes, opts);
+    if (!rec) return;
+    const dedupKey = IS_WIN32 ? rec.path.toLowerCase() : rec.path;
+    if (seenPaths.has(dedupKey)) return;
+    seenPaths.add(dedupKey);
+    files.push(rec);
+  };
+
+  // 1. 全局配置与插件启停解析
+  let configPlugins = null;
+  let disabledPluginsSet = null;
+  const configJsonPath = join(resolvedConfigRoot, 'config.json');
+  const configJsonRes = safeReadBoundedFile(configJsonPath);
+  if (configJsonRes) {
+    pushRecord(configJsonPath, '~/.gemini/config/config.json', 'plugin', configJsonRes);
+    const parsedConfig = safeParseJsonBuffer(configJsonRes.buffer);
+    if (parsedConfig) {
+      if (parsedConfig.plugins && typeof parsedConfig.plugins === 'object') {
+        configPlugins = parsedConfig.plugins;
+      }
+      if (Array.isArray(parsedConfig.disabledPlugins)) {
+        disabledPluginsSet = new Set(parsedConfig.disabledPlugins.map((s) => String(s || '').trim()).filter(Boolean));
+      }
+    }
+  }
+
+  // 2. 全局 AGENTS.md 与全局 mcp_config.json / skills
+  const globalAgentsPath = join(resolvedConfigRoot, 'AGENTS.md');
+  const globalAgentsRes = safeReadBoundedFile(globalAgentsPath);
+  if (globalAgentsRes) {
+    pushRecord(globalAgentsPath, '~/.gemini/config/AGENTS.md', 'rule', globalAgentsRes);
+  }
+
+  const globalMcpPath = join(resolvedConfigRoot, 'mcp_config.json');
+  const globalMcpRes = safeReadBoundedFile(globalMcpPath);
+  if (globalMcpRes) {
+    pushRecord(globalMcpPath, '~/.gemini/config/mcp_config.json', 'mcp', globalMcpRes);
+  }
+
+  collectSkillsFromDir(join(resolvedConfigRoot, 'skills'), '~/.gemini/config/skills', pushRecord);
+
+  // 3. 插件目录：plugin.json 始终计入 plugin 维度；rules / skills / mcp_config.json 仅计入已启用插件
+  const pluginsRoot = join(resolvedConfigRoot, 'plugins');
+  for (const entry of safeListDirEntries(pluginsRoot)) {
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+    const pluginName = entry.name;
+    const pluginDir = join(pluginsRoot, pluginName);
+    const pluginJsonPath = join(pluginDir, 'plugin.json');
+    const pluginJsonRes = safeReadBoundedFile(pluginJsonPath);
+    let pluginMeta = null;
+    if (pluginJsonRes) {
+      pushRecord(
+        pluginJsonPath,
+        `~/.gemini/config/plugins/${pluginName}/plugin.json`,
+        'plugin',
+        pluginJsonRes
+      );
+      pluginMeta = safeParseJsonBuffer(pluginJsonRes.buffer);
+    }
+
+    if (!isPluginEnabled(pluginName, configPlugins, disabledPluginsSet, pluginMeta)) {
+      continue;
+    }
+
+    collectMarkdownRulesFromDir(
+      join(pluginDir, 'rules'),
+      `~/.gemini/config/plugins/${pluginName}/rules`,
+      pushRecord
+    );
+    collectSkillsFromDir(
+      join(pluginDir, 'skills'),
+      `~/.gemini/config/plugins/${pluginName}/skills`,
+      pushRecord
+    );
+    const pluginMcpPath = join(pluginDir, 'mcp_config.json');
+    const pluginMcpRes = safeReadBoundedFile(pluginMcpPath);
+    if (pluginMcpRes) {
+      pushRecord(
+        pluginMcpPath,
+        `~/.gemini/config/plugins/${pluginName}/mcp_config.json`,
+        'mcp',
+        pluginMcpRes
+      );
+    }
+  }
+
+  // 4. 宿主机用户级 ~/.agents/skills/*/SKILL.md（仅在未传自定义 appDataDir / configRoot 时扫描）
+  if (includeUserAgentsSkills) {
+    collectSkillsFromDir(join(homedir(), '.agents', 'skills'), '~/.agents/skills', pushRecord);
+  }
+
+  // 5. 工作区前缀文件（AGENTS.md / GEMINI.md / .agents/rules/*.md / rules/*.md）
+  const normalizedWorkspaces = [];
+  const seenWs = new Set();
+  for (const rawWs of workspaceRoots) {
+    const normWs = resolveLocalWorkspacePath(rawWs);
+    if (!normWs) continue;
+    const wsKey = IS_WIN32 ? normWs.toLowerCase() : normWs;
+    if (seenWs.has(wsKey)) continue;
+    seenWs.add(wsKey);
+    normalizedWorkspaces.push(normWs);
+    collectWorkspacePrefixFiles(normWs, pushRecord);
+  }
+
+  const byKind = {
+    rule: { tokens: 0, bytes: 0, count: 0 },
+    skill: { tokens: 0, bytes: 0, count: 0 },
+    plugin: { tokens: 0, bytes: 0, count: 0 },
+    mcp: { tokens: 0, bytes: 0, count: 0 }
+  };
+
+  let totalTokens = 0;
+  let totalBytes = 0;
+  for (const rec of files) {
+    const bucket = byKind[rec.kind];
+    if (bucket) {
+      bucket.tokens += rec.estimatedTokens;
+      bucket.bytes += rec.bytes;
+      bucket.count += 1;
+    }
+    totalTokens += rec.estimatedTokens;
+    totalBytes += rec.bytes;
+  }
+
+  return {
+    breakdown: {
+      totalTokens,
+      totalBytes,
+      byKind,
+      files
+    },
+    scannedWorkspaces: normalizedWorkspaces
+  };
+}
+
+/**
+ * 估算本机规则、技能目录、插件与 MCP 前缀构成及逐文件指纹
+ */
+export function estimateLocalPrefixBreakdown({ appDataDir, configRoot, workspaceRoot } = {}) {
+  try {
+    const roots = typeof workspaceRoot === 'string' && workspaceRoot.trim()
+      ? [workspaceRoot]
+      : [];
+    return scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots: roots }).breakdown;
+  } catch {
+    return {
+      totalTokens: 0,
+      totalBytes: 0,
+      byKind: {
+        rule: { tokens: 0, bytes: 0, count: 0 },
+        skill: { tokens: 0, bytes: 0, count: 0 },
+        plugin: { tokens: 0, bytes: 0, count: 0 },
+        mcp: { tokens: 0, bytes: 0, count: 0 }
+      },
+      files: []
+    };
+  }
+}
+
+function sanitizeStoredFileRecord(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const path = typeof raw.path === 'string' ? raw.path.trim() : '';
+  const displayPath = typeof raw.displayPath === 'string' ? raw.displayPath.trim() : '';
+  const kind = VALID_KINDS.has(raw.kind) ? raw.kind : '';
+  const sha256 = typeof raw.sha256 === 'string' ? raw.sha256.trim() : '';
+  if (!path || !displayPath || !kind || !sha256) return null;
+  return {
+    path,
+    displayPath,
+    kind,
+    bytes: toNonNegInt(raw.bytes),
+    estimatedTokens: toNonNegInt(raw.estimatedTokens),
+    mtimeMs: toNonNegInt(raw.mtimeMs),
+    sha256
+  };
+}
+
+function sanitizeStoredChangeItem(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const path = typeof raw.path === 'string' ? raw.path.trim() : '';
+  const displayPath = typeof raw.displayPath === 'string' ? raw.displayPath.trim() : '';
+  const kind = VALID_KINDS.has(raw.kind) ? raw.kind : '';
+  const changeType = raw.changeType === 'added' || raw.changeType === 'modified' || raw.changeType === 'removed'
+    ? raw.changeType
+    : '';
+  const detectedAtMs = Number(raw.detectedAtMs);
+  if (!path || !displayPath || !kind || !changeType || !Number.isFinite(detectedAtMs) || detectedAtMs <= 0) {
+    return null;
+  }
+  const deltaBytes = Number(raw.deltaBytes);
+  const deltaTokens = Number(raw.deltaTokens);
+  return {
+    path,
+    displayPath,
+    kind,
+    changeType,
+    prevSha256: typeof raw.prevSha256 === 'string' ? raw.prevSha256 : '',
+    nextSha256: typeof raw.nextSha256 === 'string' ? raw.nextSha256 : '',
+    deltaBytes: Number.isFinite(deltaBytes) ? Math.trunc(deltaBytes) : 0,
+    deltaTokens: Number.isFinite(deltaTokens) ? Math.trunc(deltaTokens) : 0,
+    detectedAtMs: Math.floor(detectedAtMs)
+  };
+}
+
+function pruneChangesTimeline(changes, nowTs) {
+  const cutoff7d = nowTs - RETENTION_7D_MS;
+  const kept = [];
+  for (const item of changes) {
+    const clean = sanitizeStoredChangeItem(item);
+    if (!clean) continue;
+    if (clean.detectedAtMs < cutoff7d) continue;
+    kept.push(clean);
+  }
+  kept.sort((a, b) => a.detectedAtMs - b.detectedAtMs);
+  if (kept.length > MAX_STORED_CHANGES) {
+    return kept.slice(-MAX_STORED_CHANGES);
+  }
+  return kept;
+}
+
+function readRawPrefixState(filePath, nowTs, { throwOnIoError = false } = {}) {
+  let raw;
+  try {
+    raw = readFileSyncWithRetry(filePath);
+  } catch (err) {
+    if (throwOnIoError) throw err;
+    return {
+      version: PREFIX_FINGERPRINT_VERSION,
+      updatedAt: 0,
+      initialized: false,
+      files: {},
+      changes: []
+    };
+  }
+  if (raw === null) {
+    return {
+      version: PREFIX_FINGERPRINT_VERSION,
+      updatedAt: 0,
+      initialized: false,
+      files: {},
+      changes: []
+    };
+  }
+
+  try {
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('invalid');
+    }
+    const cleanFiles = {};
+    if (parsed.files && typeof parsed.files === 'object' && !Array.isArray(parsed.files)) {
+      for (const item of Object.values(parsed.files)) {
+        const clean = sanitizeStoredFileRecord(item);
+        if (clean) cleanFiles[clean.path] = clean;
+      }
+    }
+    const rawChanges = Array.isArray(parsed.changes) ? parsed.changes : [];
+    const cleanChanges = pruneChangesTimeline(rawChanges, nowTs);
+    const initialized = parsed.initialized === true || Object.keys(cleanFiles).length > 0 || cleanChanges.length > 0;
+    return {
+      version: PREFIX_FINGERPRINT_VERSION,
+      updatedAt: toNonNegInt(parsed.updatedAt),
+      initialized,
+      files: cleanFiles,
+      changes: cleanChanges
+    };
+  } catch {
+    return {
+      version: PREFIX_FINGERPRINT_VERSION,
+      updatedAt: 0,
+      initialized: false,
+      files: {},
+      changes: []
+    };
+  }
+}
+
+function resolveAutoWorkspaceRoots(appDataDir) {
+  try {
+    const summaries = readConversationSummaries({ appDataDir, limit: 30 });
+    const roots = [];
+    const seen = new Set();
+    for (const item of summaries) {
+      const workspaces = Array.isArray(item?.workspaces) ? item.workspaces : [];
+      for (const ws of workspaces) {
+        const norm = resolveLocalWorkspacePath(ws?.path || '');
+        if (!norm) continue;
+        const key = IS_WIN32 ? norm.toLowerCase() : norm;
+        if (seen.has(key)) continue;
+        if (!existsSync(norm)) continue;
+        seen.add(key);
+        roots.push(norm);
+        if (roots.length >= 15) return roots;
+      }
+    }
+    return roots;
+  } catch {
+    return [];
+  }
+}
+
+function isWorkspaceRecord(rec) {
+  return typeof rec?.displayPath === 'string' && rec.displayPath.startsWith('<workspace>/');
+}
+
+function isPathCoveredByWorkspaces(filePath, scannedWorkspaces) {
+  const normFile = normalizeLocalPath(filePath);
+  for (const ws of scannedWorkspaces) {
+    if (isPathInsideRoot(normFile, ws)) return true;
+  }
+  return false;
+}
+
+/**
+ * 扫描并比对本机前缀指纹快照，增量记录 added/modified/removed 变更（首次冷扫仅建基线不误报）
+ */
+export function scanPrefixFingerprintsOnce({
+  dataDir,
+  appDataDir,
+  configRoot,
+  workspaceRoots,
+  workspaceRoot,
+  now = Date.now()
+} = {}) {
+  const nowTs = Number.isFinite(Number(now)) && Number(now) > 0 ? Math.floor(Number(now)) : Date.now();
+  const filePath = getPrefixFingerprintPath(dataDir);
+
+  let effectiveWorkspaceRoots;
+  if (Array.isArray(workspaceRoots)) {
+    effectiveWorkspaceRoots = workspaceRoots;
+  } else if (typeof workspaceRoot === 'string' && workspaceRoot.trim()) {
+    effectiveWorkspaceRoots = [workspaceRoot];
+  } else {
+    effectiveWorkspaceRoots = resolveAutoWorkspaceRoots(appDataDir);
+  }
+
+  let scanResult;
+  try {
+    scanResult = scanPrefixFilesInternal({
+      appDataDir,
+      configRoot,
+      workspaceRoots: effectiveWorkspaceRoots
+    });
+  } catch {
+    const emptyBreakdown = estimateLocalPrefixBreakdown({ appDataDir, configRoot });
+    return {
+      ok: false,
+      changed: false,
+      newChanges: [],
+      snapshot: { version: PREFIX_FINGERPRINT_VERSION, updatedAt: 0, initialized: false, files: {}, changes: [] },
+      breakdown: emptyBreakdown
+    };
+  }
+
+  const { breakdown, scannedWorkspaces } = scanResult;
+
+  try {
+    return withFileLockSync(`${filePath}.lock`, () => {
+      const prevState = readRawPrefixState(filePath, nowTs, { throwOnIoError: true });
+      const prevMap = new Map();
+      for (const rec of Object.values(prevState.files)) {
+        const key = IS_WIN32 ? rec.path.toLowerCase() : rec.path;
+        prevMap.set(key, rec);
+      }
+
+      const curMap = new Map();
+      for (const rec of breakdown.files) {
+        const key = IS_WIN32 ? rec.path.toLowerCase() : rec.path;
+        curMap.set(key, rec);
+      }
+
+      const newChanges = [];
+      const nextFiles = {};
+      const isColdBaseline = !prevState.initialized;
+
+      // 1. 当前扫描范围内的文件：检测 added / modified
+      for (const [key, curRec] of curMap.entries()) {
+        nextFiles[curRec.path] = curRec;
+        if (isColdBaseline) continue;
+
+        const prevRec = prevMap.get(key);
+        if (!prevRec) {
+          newChanges.push({
+            path: curRec.path,
+            displayPath: curRec.displayPath,
+            kind: curRec.kind,
+            changeType: 'added',
+            prevSha256: '',
+            nextSha256: curRec.sha256,
+            deltaBytes: curRec.bytes,
+            deltaTokens: curRec.estimatedTokens,
+            detectedAtMs: nowTs
+          });
+        } else if (prevRec.sha256 !== curRec.sha256) {
+          newChanges.push({
+            path: curRec.path,
+            displayPath: curRec.displayPath,
+            kind: curRec.kind,
+            changeType: 'modified',
+            prevSha256: prevRec.sha256,
+            nextSha256: curRec.sha256,
+            deltaBytes: curRec.bytes - prevRec.bytes,
+            deltaTokens: curRec.estimatedTokens - prevRec.estimatedTokens,
+            detectedAtMs: nowTs
+          });
+        }
+      }
+
+      // 2. 既有快照中缺失的文件：在本次扫描域内则记录 removed；若属于未纳入本次扫描的其他工作区则保留原快照
+      for (const [key, prevRec] of prevMap.entries()) {
+        if (curMap.has(key)) continue;
+        if (isWorkspaceRecord(prevRec) && !isPathCoveredByWorkspaces(prevRec.path, scannedWorkspaces)) {
+          nextFiles[prevRec.path] = prevRec;
+          continue;
+        }
+        if (isColdBaseline) continue;
+        newChanges.push({
+          path: prevRec.path,
+          displayPath: prevRec.displayPath,
+          kind: prevRec.kind,
+          changeType: 'removed',
+          prevSha256: prevRec.sha256,
+          nextSha256: '',
+          deltaBytes: -prevRec.bytes,
+          deltaTokens: -prevRec.estimatedTokens,
+          detectedAtMs: nowTs
+        });
+      }
+
+      const combinedChanges = pruneChangesTimeline([...prevState.changes, ...newChanges], nowTs);
+      const changed = newChanges.length > 0;
+      const diskNeedsWrite =
+        isColdBaseline ||
+        changed ||
+        combinedChanges.length !== prevState.changes.length ||
+        Object.keys(nextFiles).length !== Object.keys(prevState.files).length ||
+        !existsSync(filePath);
+
+      const nextState = {
+        version: PREFIX_FINGERPRINT_VERSION,
+        updatedAt: (isColdBaseline || changed) ? nowTs : (prevState.updatedAt || nowTs),
+        initialized: true,
+        files: nextFiles,
+        changes: combinedChanges
+      };
+
+      if (diskNeedsWrite) {
+        atomicWriteFileSync(filePath, JSON.stringify(nextState, null, 2) + '\n');
+      }
+
+      return {
+        ok: true,
+        changed,
+        newChanges,
+        snapshot: nextState,
+        breakdown
+      };
+    });
+  } catch {
+    return {
+      ok: false,
+      changed: false,
+      newChanges: [],
+      snapshot: { version: PREFIX_FINGERPRINT_VERSION, updatedAt: 0, initialized: false, files: {}, changes: [] },
+      breakdown
+    };
+  }
+}
+
+/**
+ * 查询 [startMs - 5000, endMs + 5000] 时间窗口内发生的前缀变更（支持按 workspaceRoot 过滤无关工作区）
+ */
+export function findPrefixChangeBetween(startMs, endMs, { dataDir, workspaceRoot } = {}) {
+  try {
+    const startNum = Number(startMs);
+    const endNum = Number(endMs);
+    const hasStart = Number.isFinite(startNum) && startNum > 0;
+    const hasEnd = Number.isFinite(endNum) && endNum > 0;
+    if (!hasStart && !hasEnd) return [];
+
+    const a = hasStart ? startNum : endNum;
+    const b = hasEnd ? endNum : startNum;
+    const lo = Math.min(a, b) - CHANGE_WINDOW_PADDING_MS;
+    const hi = Math.max(a, b) + CHANGE_WINDOW_PADDING_MS;
+
+    const filePath = getPrefixFingerprintPath(dataDir);
+    const state = readRawPrefixState(filePath, Date.now());
+    if (!state.changes.length) return [];
+
+    const hasWorkspaceFilter = typeof workspaceRoot === 'string' && workspaceRoot.trim().length > 0;
+    const filterIsRemote = hasWorkspaceFilter && isRemoteUri(workspaceRoot);
+    const filterWsNorm = hasWorkspaceFilter && !filterIsRemote
+      ? resolveLocalWorkspacePath(workspaceRoot)
+      : '';
+
+    const matched = [];
+    for (const item of state.changes) {
+      if (item.detectedAtMs < lo || item.detectedAtMs > hi) continue;
+      if (hasWorkspaceFilter && isWorkspaceRecord(item)) {
+        if (filterIsRemote || !filterWsNorm) continue;
+        if (!isPathInsideRoot(normalizeLocalPath(item.path), filterWsNorm)) continue;
+      }
+      matched.push(item);
+    }
+
+    matched.sort((x, y) => x.detectedAtMs - y.detectedAtMs);
+    return matched;
+  } catch {
+    return [];
+  }
+}
+
+function extractGenCtxTokens(gen) {
+  if (!gen || typeof gen !== 'object') return 0;
+  for (const key of ['providerInputTokens', 'ctxTokens', 'lastCtxTokens', 'totalInputTokens']) {
+    const v = Number(gen[key]);
+    if (Number.isFinite(v) && v >= 0) return Math.floor(v);
+  }
+  const used = Number(gen.contextUsedTokens);
+  if (Number.isFinite(used) && used > 0) return Math.floor(used);
+  return toNonNegInt(gen.inputTokens) + toNonNegInt(gen.cacheReadTokens);
+}
+
+function selectPrimaryPrefixChangeKind(changes) {
+  if (!Array.isArray(changes) || changes.length === 0) return 'rule';
+
+  const hasPluginChange = changes.some((c) => c?.kind === 'plugin');
+  const hasPluginSubChange = changes.some(
+    (c) => typeof c?.displayPath === 'string' && c.displayPath.startsWith('~/.gemini/config/plugins/')
+  );
+  if (hasPluginChange && hasPluginSubChange) {
+    return 'plugin';
+  }
+
+  // 若同时出现多种类型变更，优先取 token 变化量绝对值最大的类别；相同则保留最早/首个有效类别
+  let bestKind = VALID_KINDS.has(changes[0]?.kind) ? changes[0].kind : 'rule';
+  let bestImpact = -1;
+  const impactByKind = new Map();
+  for (const item of changes) {
+    if (!VALID_KINDS.has(item?.kind)) continue;
+    const prev = impactByKind.get(item.kind) || 0;
+    impactByKind.set(item.kind, prev + Math.abs(Number(item.deltaTokens) || 0));
+  }
+  for (const [kind, impact] of impactByKind.entries()) {
+    if (impact > bestImpact) {
+      bestImpact = impact;
+      bestKind = kind;
+    }
+  }
+  return bestKind;
+}
+
+function buildAttributionResult({
+  cause,
+  confidence,
+  detail,
+  changedFiles = [],
+  prevCtxTokens = 0,
+  currCtxTokens = 0,
+  estimatedWasteUsd = 0
+}) {
+  const safeCause = VALID_CAUSE_SET.has(cause) ? cause : 'upstream_eviction';
+  return {
+    cause: safeCause,
+    label: CACHE_DROP_LABELS[safeCause] || safeCause,
+    confidence,
+    detail,
+    changedFiles,
+    prevCtxTokens,
+    currCtxTokens,
+    estimatedWasteUsd
+  };
+}
+
+/**
+ * 综合会话生成指标、transcript 信号与时间窗口前缀文件变更，归因缓存重建诱因
+ */
+export function classifyCacheDrop({
+  prevGen,
+  currGen,
+  prevTsMs,
+  currTsMs,
+  idleMinutes,
+  transcriptSignals,
+  prefixChanges,
+  minDropCtxTokens = DEFAULT_MIN_DROP_CTX_TOKENS,
+  unexpectedDropMaxIdleMinutes = DEFAULT_MAX_IDLE_MINUTES
+} = {}) {
+  const prevCtxTokens = extractGenCtxTokens(prevGen);
+  const currCtxTokens = extractGenCtxTokens(currGen);
+  const currCacheRead = toNonNegInt(currGen?.cacheReadTokens);
+  const uncachedTokens = Math.max(0, currCtxTokens - currCacheRead);
+  const modelRaw =
+    currGen?.modelName ||
+    currGen?.normalizedModel ||
+    currGen?.model ||
+    prevGen?.modelName ||
+    prevGen?.normalizedModel ||
+    prevGen?.model ||
+    '';
+  const estimatedWasteUsd = estimateColdStartCostUsd(uncachedTokens, modelRaw).extraWasteUsd;
+
+  const cleanChanges = Array.isArray(prefixChanges)
+    ? prefixChanges.map((item) => sanitizeStoredChangeItem(item)).filter(Boolean)
+    : [];
+
+  let computedIdle = null;
+  if (typeof idleMinutes === 'number' && !Number.isNaN(idleMinutes)) {
+    computedIdle = idleMinutes;
+  } else {
+    const pTs = Number(prevTsMs);
+    const cTs = Number(currTsMs);
+    if (Number.isFinite(pTs) && pTs > 0 && Number.isFinite(cTs) && cTs >= pTs) {
+      computedIdle = (cTs - pTs) / 60000;
+    }
+  }
+
+  const maxIdle = Number.isFinite(Number(unexpectedDropMaxIdleMinutes)) && Number(unexpectedDropMaxIdleMinutes) > 0
+    ? Number(unexpectedDropMaxIdleMinutes)
+    : DEFAULT_MAX_IDLE_MINUTES;
+  const ctxThreshold = Number.isFinite(Number(minDropCtxTokens)) && Number(minDropCtxTokens) >= 0
+    ? Number(minDropCtxTokens)
+    : DEFAULT_MIN_DROP_CTX_TOKENS;
+
+  // 1. 首次切模型冷启动
+  if (!prevGen) {
+    return buildAttributionResult({
+      cause: 'first_switch',
+      confidence: 'high',
+      detail: '该模型在本会话首次调用，需从零构建 Prompt Cache 前缀',
+      changedFiles: cleanChanges,
+      prevCtxTokens,
+      currCtxTokens,
+      estimatedWasteUsd
+    });
+  }
+
+  // 2. 服务端重启
+  if (transcriptSignals?.serverRestart) {
+    return buildAttributionResult({
+      cause: 'server_restart',
+      confidence: 'high',
+      detail: '会话日志记录期间发生服务端重启，原有服务端 KV 缓存已释放',
+      changedFiles: cleanChanges,
+      prevCtxTokens,
+      currCtxTokens,
+      estimatedWasteUsd
+    });
+  }
+
+  // 3. 上下文压缩
+  if (transcriptSignals?.compaction) {
+    return buildAttributionResult({
+      cause: 'compaction',
+      confidence: 'high',
+      detail: '会话执行了上下文压缩（CHECKPOINT/COMPACTION），历史前缀序列已重排',
+      changedFiles: cleanChanges,
+      prevCtxTokens,
+      currCtxTokens,
+      estimatedWasteUsd
+    });
+  }
+
+  // 4. 会话设置变更
+  if (transcriptSignals?.settingsChange) {
+    return buildAttributionResult({
+      cause: 'settings_change',
+      confidence: 'high',
+      detail: '会话运行期间检测到用户设置变更（USER_SETTINGS_CHANGE），系统提示词前缀已变化',
+      changedFiles: cleanChanges,
+      prevCtxTokens,
+      currCtxTokens,
+      estimatedWasteUsd
+    });
+  }
+
+  // 5. 本地规则 / 技能 / 插件 / MCP 配置文件变更
+  if (cleanChanges.length > 0) {
+    const primaryKind = selectPrimaryPrefixChangeKind(cleanChanges);
+    const cause = KIND_TO_CAUSE[primaryKind] || 'prefix_rule_changed';
+    const displayNames = [];
+    const seenNames = new Set();
+    for (const item of cleanChanges) {
+      if (!seenNames.has(item.displayPath)) {
+        seenNames.add(item.displayPath);
+        displayNames.push(item.displayPath);
+      }
+    }
+    const shown = displayNames.slice(0, 5);
+    const suffix = displayNames.length > 5 ? ` 等 ${displayNames.length} 个文件` : '';
+    return buildAttributionResult({
+      cause,
+      confidence: 'high',
+      detail: `检测到本地前缀文件变更：${shown.join('、')}${suffix}`,
+      changedFiles: cleanChanges,
+      prevCtxTokens,
+      currCtxTokens,
+      estimatedWasteUsd
+    });
+  }
+
+  // 6. 长间隔闲置超缓存 TTL
+  if (computedIdle !== null && computedIdle >= maxIdle) {
+    const idleText = Number.isFinite(computedIdle) ? `${computedIdle.toFixed(1)} 分钟` : '未知长间隔';
+    return buildAttributionResult({
+      cause: 'idle_ttl',
+      confidence: 'high',
+      detail: `同模型请求间隔 ${idleText}（达到 ${maxIdle} 分钟阈值），服务端热缓存已过期淘汰`,
+      changedFiles: [],
+      prevCtxTokens,
+      currCtxTokens,
+      estimatedWasteUsd
+    });
+  }
+
+  // 7. 新增图片附件导致上下文或序列化前缀重排
+  if (transcriptSignals?.hasNewImage && currCtxTokens >= ctxThreshold) {
+    return buildAttributionResult({
+      cause: 'image_attachment',
+      confidence: 'medium',
+      detail: '本轮新增多模态图片附件，可能触发上下文序列化重排或缓存失效',
+      changedFiles: [],
+      prevCtxTokens,
+      currCtxTokens,
+      estimatedWasteUsd
+    });
+  }
+
+  // 8. 排除上述全部本机因素 -> 上游服务端驱逐或重试
+  const confidence = (computedIdle !== null && Number.isFinite(computedIdle) && computedIdle <= 5 && currCtxTokens >= ctxThreshold)
+    ? 'medium'
+    : 'low';
+  const idleDesc = computedIdle !== null && Number.isFinite(computedIdle)
+    ? `请求间隔仅 ${computedIdle.toFixed(1)} 分钟且无`
+    : '未检测到';
+  return buildAttributionResult({
+    cause: 'upstream_eviction',
+    confidence,
+    detail: `${idleDesc}重启、压缩或本地前缀文件改动，推测为上游服务节点缓存驱逐或路由重算`,
+    changedFiles: [],
+    prevCtxTokens,
+    currCtxTokens,
+    estimatedWasteUsd
+  });
+}
