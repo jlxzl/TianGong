@@ -319,6 +319,7 @@ const sidebarPanelSource = sidebarPanelBuild.outputFiles[0].text;
 assertClientBundleSafe('sidebar-panel', sidebarPanelSource, sidebarPanelRaw);
 writeFileSync(join(distDir, 'sidebar-panel.js'), sidebarPanelSource, 'utf8');
 
+const sessionViewsCssText = readFileSync(join(rootDir, 'src/ui/session-views.css'), 'utf8');
 const sessionTabsEntryPath = join(rootDir, 'src/sidecar/session-tabs.js');
 const sessionTabsRaw = readFileSync(sessionTabsEntryPath, 'utf8');
 const sessionTabsBuild = await esbuild.build({
@@ -329,7 +330,8 @@ const sessionTabsBuild = await esbuild.build({
   target: 'es2022',
   define: {
     ...versionDefine,
-    __TIANGONG_LOGO_AST__: JSON.stringify(navLogoAst)
+    __TIANGONG_LOGO_AST__: JSON.stringify(navLogoAst),
+    __TIANGONG_SESSION_VIEWS_CSS__: JSON.stringify(sessionViewsCssText)
   },
   write: false,
   minify: true

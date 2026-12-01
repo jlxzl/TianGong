@@ -515,6 +515,14 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
   sidebarNav.appendChild(otherNavLink);
   rootEl.appendChild(sidebarNav);
 
+  const titlebarActions = new MockNode('div');
+  titlebarActions.setAttribute('data-testid', 'titlebar-actions');
+  const titlebarMoreActions = new MockNode('button');
+  titlebarMoreActions.setAttribute('data-testid', 'titlebar-more-actions');
+  titlebarMoreActions.textContent = '更多';
+  titlebarActions.appendChild(titlebarMoreActions);
+  rootEl.appendChild(titlebarActions);
+
   const overviewPanel = new MockNode('div');
   overviewPanel.setAttribute('data-testid', 'overview-panel');
   const otherPluginSection = new MockNode('section');
@@ -622,6 +630,8 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
     sidebarNav,
     customizationsLink,
     otherNavLink,
+    titlebarActions,
+    titlebarMoreActions,
     overviewPanel,
     otherPluginSection,
     head,

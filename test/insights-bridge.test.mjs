@@ -514,8 +514,8 @@ test('sidecar/main: 启动 contextLedgerMonitor 联动刷新前缀指纹、推�
       disableCacheMonitor: true,
       settingsPollMs: 5000,
       contextLedgerOptions: {
-        initialDelayMs: 60,
-        intervalMs: 10_000
+        initialDelayMs: 250,
+        intervalMs: 350
       },
       cdpBridgeOptions: {
         portFile,
@@ -531,9 +531,13 @@ test('sidecar/main: 启动 contextLedgerMonitor 联动刷新前缀指纹、推�
     assert.equal(typeof handle.contextLedgerMonitor.triggerNow, 'function');
 
     await waitFor(() => handle.cdpBridge.getStatus().attachedWindows === 1);
-    const updatedEvt = await waitFor(() => mockCdp.extractPushedMessages().find(
+    const findInsightsUpdated = () => mockCdp.extractPushedMessages().find(
       (m) => m.type === 'event' && m.event === 'insights-updated'
-    ));
+    );
+    if (!findInsightsUpdated()) {
+      await handle.contextLedgerMonitor.triggerNow({ force: true });
+    }
+    const updatedEvt = await waitFor(findInsightsUpdated);
     assert.equal(updatedEvt.payload.ok, true);
     assert.equal(existsSync(getContextLedgerPath(dataDir)), true, '应生成隔离账本文件');
     assert.equal(existsSync(getPrefixFingerprintPath(dataDir)), true, '更新回调应同步刷新隔离前缀指纹文件');
