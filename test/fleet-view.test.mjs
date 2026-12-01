@@ -724,6 +724,11 @@ test('fleet-view R1 回归: m1 边过滤与循环父链 root 防反向 spawn 边
     // [m6] arguments / input 解包后正确识别 custom-auditor 为 subagent（而非 swarm_worker）
     const subNode = fleet.members.find((m) => m.conversationId === 'c-sub');
     assert.equal(subNode.kind, 'subagent');
+
+    // [终审 Critical-1] conversationId='.' 不得把 brain/ 当作锚点目录伪造返回 found=true
+    const dotFleet = readSessionFleet('.', { dataDir, appDataDir: appRoot, now });
+    assert.equal(dotFleet.found, false);
+    assert.deepEqual(dotFleet.members, []);
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(appRoot, { recursive: true, force: true });

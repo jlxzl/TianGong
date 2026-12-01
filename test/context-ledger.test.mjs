@@ -1067,3 +1067,35 @@ test('context-ledger R1 回归: M1 WAL 增量水位、旧账本免全量重扫�
     env.cleanup();
   }
 });
+
+test('context-ledger 终审回归: Major-1 越界 page 钳位到末页 totalPages 与空集合归 1', () => {
+  const env = createLedgerEnv();
+  const now = Date.now();
+  const min = 60 * 1000;
+
+  try {
+    // 0 条会话时返回 page === 1, sessions === []
+    const emptyRes = queryInsightsOverview({ range: '30d', page: 99, pageSize: 2 }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(emptyRes.totalSessions, 0);
+    assert.equal(emptyRes.page, 1);
+    assert.equal(emptyRes.sessions.length, 0);
+
+    // 写入 4 条会话（每页 2 条共 2 页）
+    for (let i = 0; i < 4; i++) {
+      env.writeConvDb(`conv-page-${i}`, {
+        gens: [
+          { idx: 0, modelName: 'Gemini 4 Neon (High)', inputTokens: 1000 + i * 100, cacheReadTokens: 0, outputTokens: 100, stepIndex: 1, ts: now - (i + 1) * min }
+        ]
+      });
+    }
+    const scanRes = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(scanRes.ok, true);
+
+    const overflowPage = queryInsightsOverview({ range: '30d', page: 99, pageSize: 2 }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(overflowPage.totalSessions, 4);
+    assert.equal(overflowPage.page, 2);
+    assert.equal(overflowPage.sessions.length, 2);
+  } finally {
+    env.cleanup();
+  }
+});

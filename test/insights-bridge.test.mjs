@@ -527,6 +527,15 @@ test('insights-bridge: 5 个 insights.* RPC 全链路闭环、settings 透传与
       assert.equal(validMissingRes.ok, true);
       assert.equal(validMissingRes.result.ok, false);
       assert.equal(validMissingRes.result.code, 'NOT_FOUND');
+
+      // [终审 Critical-1] conversationId='.' 绝不得越权读取整个 brain/ 目录
+      const dotConvRes = await invokeRpc('rpc-preview-dot-conv', 'insights.previewFile', {
+        conversationId: '.',
+        filePath: 'conv-root/.user_uploaded/shot.png'
+      });
+      assert.equal(dotConvRes.ok, true);
+      assert.equal(dotConvRes.result.ok, false);
+      assert.equal(dotConvRes.result.code, 'INVALID_PATH');
     } finally {
       rmSync(outsideDir, { recursive: true, force: true });
     }

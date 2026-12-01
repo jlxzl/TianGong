@@ -2086,6 +2086,12 @@ test('sidebar-panel: 同版本二次注入幂等跳过，切换新版本自动 d
   );
 
   const dom = createMinimalMockDom({ pathname: '/c/conv-m4' });
+  const unsubRecords = [];
+  const makeSpyReg = (name) => () => {
+    const rec = { name, called: false };
+    unsubRecords.push(rec);
+    return () => { rec.called = true; };
+  };
   const sandbox = {
     document: dom.documentObj,
     window: dom.windowObj,
@@ -2101,9 +2107,9 @@ test('sidebar-panel: 同版本二次注入幂等跳过，切换新版本自动 d
     console,
     __tiangongNative: {
       active: true,
-      registerCleanup() {},
-      registerOwnNode() {},
-      registerSync() {},
+      registerCleanup: makeSpyReg('registerCleanup'),
+      registerOwnNode: makeSpyReg('registerOwnNode'),
+      registerSync: makeSpyReg('registerSync'),
       onEvent() { return () => {}; },
       callHost: async () => ({})
     }
@@ -2118,6 +2124,8 @@ test('sidebar-panel: 同版本二次注入幂等跳过，切换新版本自动 d
     assert.equal(dom.observers.length, 1);
     assert.equal(dom.observers[0].disconnected, false);
     assert.equal(sandbox.__tiangongNative.panel?.active, true);
+    assert.equal(unsubRecords.length, 6);
+    assert.equal(unsubRecords.every((r) => r.called === false), true);
 
     // 同版本号二次执行应幂等返回，不得重复注册监听或观察器
     vm.runInContext(withVersion('0.8.0-m4-a'), sandbox);
@@ -2125,9 +2133,12 @@ test('sidebar-panel: 同版本二次注入幂等跳过，切换新版本自动 d
     assert.equal(dom.winListeners.get('resize')?.size, 1);
     assert.equal(dom.observers.length, 1);
     assert.equal(dom.observers[0].disconnected, false);
+    assert.equal(unsubRecords.length, 6);
 
-    // 切换新版本号二次注入应先 dispose 旧实例再注册新实例
+    // 切换新版本号二次注入应先 dispose 旧实例（并反注册全部 6 个宿主回调）再注册新实例
     vm.runInContext(withVersion('0.8.0-m4-b'), sandbox);
+    assert.equal(unsubRecords.slice(0, 6).every((r) => r.called === true), true);
+    assert.equal(unsubRecords.length, 12);
     assert.equal(dom.observers[0].disconnected, true);
     assert.equal(dom.observers.length, 2);
     assert.equal(dom.observers[1].disconnected, false);
@@ -2135,6 +2146,9 @@ test('sidebar-panel: 同版本二次注入幂等跳过，切换新版本自动 d
     assert.equal(dom.winListeners.get('resize')?.size, 1);
     assert.equal(sandbox.__tiangongNative.panel?.version, '0.8.0-m4-b');
     assert.equal(sandbox.__tiangongNative.panel?.active, true);
+
+    sandbox.__tiangongNative.panel.dispose();
+    assert.equal(unsubRecords.slice(6, 12).every((r) => r.called === true), true);
   } finally {
     sandbox.__tiangongNative.panel?.dispose?.();
   }

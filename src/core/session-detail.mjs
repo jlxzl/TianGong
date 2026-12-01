@@ -43,6 +43,7 @@ import {
   MAX_PREVIEW_IMAGE_BYTES,
   estimateTextTokens,
   extractCommandProgram,
+  isSafeConversationId,
   parseWorkspaceUri
 } from './insights-contract.mjs';
 import {
@@ -151,15 +152,6 @@ const CODE_LANG_BY_EXT = new Map([
 const MARKDOWN_EXTS = new Set(['.md', '.mdx', '.markdown']);
 
 const SESSION_LRU_CACHE = new Map();
-
-function isSafeConversationId(conversationId) {
-  if (typeof conversationId !== 'string') return false;
-  const trimmed = conversationId.trim();
-  if (!trimmed || trimmed.length > 200) return false;
-  if (CONTROL_CHAR_REGEX.test(trimmed)) return false;
-  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) return false;
-  return true;
-}
 
 function safeStat(targetPath) {
   try {
@@ -2814,9 +2806,16 @@ function collectAllowedLocalRoots({
   const explicitWorkspaceRejected = hasExplicitWs && !roots.some((r) => r.kind === 'workspace');
 
   const appRootDir = getAntigravityRoot(appDataDir);
+  const brainRootParent = resolveExistingRealDir(join(appRootDir, 'brain'));
   const brainDir = join(appRootDir, 'brain', conversationId);
   const resolvedBrain = resolveExistingRealDir(brainDir);
-  if (resolvedBrain) {
+  const normEq = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+  if (
+    resolvedBrain &&
+    brainRootParent &&
+    !normEq(resolvedBrain.dir, brainRootParent.dir) &&
+    normEq(dirname(resolvedBrain.dir), brainRootParent.dir)
+  ) {
     pushUniqueRoot(roots, seen, 'brain', resolvedBrain);
   }
 

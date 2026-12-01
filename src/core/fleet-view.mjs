@@ -18,7 +18,7 @@ import {
   readConversationSteps,
   readConversationSummaries
 } from './antigravity-db.mjs';
-import { INSIGHTS_SCHEMA_VERSION } from './insights-contract.mjs';
+import { INSIGHTS_SCHEMA_VERSION, isSafeConversationId } from './insights-contract.mjs';
 import {
   estimateUsageCostUsd,
   formatModelLabel,
@@ -34,13 +34,6 @@ const TRANSCRIPT_SLICE_BYTES = 256 * 1024;
 const MAX_FLEET_MESSAGES = 300;
 const MIN_DROP_CTX_TOKENS = 50_000;
 const UNEXPECTED_DROP_MAX_IDLE_MINUTES = 15;
-
-function isSafeConversationId(id) {
-  if (typeof id !== 'string') return false;
-  const trimmed = id.trim();
-  if (!trimmed || trimmed.length > 160) return false;
-  return !(/[\\/\0]/.test(trimmed) || trimmed.includes('..'));
-}
 
 function createEmptyFleetResponse(anchorConversationId = '', rootConversationId = '') {
   return {
@@ -1034,10 +1027,11 @@ export function readSessionFleet(
   { dataDir, appDataDir, forceRefresh = false, now = Date.now() } = {}
 ) {
   void forceRefresh;
-  const anchorId = typeof conversationId === 'string' ? conversationId.trim() : '';
-  if (!isSafeConversationId(anchorId)) {
-    return createEmptyFleetResponse(anchorId, anchorId);
+  if (!isSafeConversationId(conversationId)) {
+    const rawId = typeof conversationId === 'string' ? conversationId.trim() : '';
+    return createEmptyFleetResponse(rawId, rawId);
   }
+  const anchorId = conversationId;
 
   try {
     const summaries = readConversationSummaries({ appDataDir });

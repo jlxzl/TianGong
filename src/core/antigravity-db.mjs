@@ -23,7 +23,7 @@ import {
   timestampMs
 } from './protobuf.mjs';
 import { normalizeModelId } from './models.mjs';
-import { parseWorkspaceUri } from './insights-contract.mjs';
+import { isSafeConversationId, parseWorkspaceUri } from './insights-contract.mjs';
 
 export const BUILTIN_SUBAGENT_NAMES = Object.freeze(new Set([
   'research',
@@ -39,16 +39,6 @@ export const READ_ONLY_OR_SANDBOX_SUBAGENTS = Object.freeze(new Set([
 ]));
 
 export const MONITOR_NAME_REGEX = /^(?:swarm[-_])?monitor(?:[-_]?\d+)?$/i;
-const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
-
-function isSafeConversationId(conversationId) {
-  if (typeof conversationId !== 'string') return false;
-  if (CONTROL_CHAR_REGEX.test(conversationId)) return false;
-  const trimmed = conversationId.trim();
-  if (!trimmed || trimmed.length > 200) return false;
-  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) return false;
-  return true;
-}
 
 /**
  * 统计 SQLite 主库与伴生 WAL 日志的组合水位（mtimeMs 取最大值，fingerprint 同时编码主库与 WAL 尺寸）

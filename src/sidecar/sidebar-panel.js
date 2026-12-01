@@ -738,18 +738,40 @@ import { mountTianGongPanel } from '../ui/app.ts';
       }
     }
 
+    while (nativeUnsubs.length > 0) {
+      const unsub = nativeUnsubs.pop();
+      if (typeof unsub === 'function') {
+        try {
+          unsub();
+        } catch {
+          // 忽略宿主通道反注册异常
+        }
+      }
+    }
+
     if (native.panel && native.panel.version === VERSION) {
       native.panel.active = false;
       delete native.panel;
     }
   }
 
-  native.registerCleanup(disposeSidebarPanel);
-  native.registerOwnNode(() => navLinkEl);
-  native.registerOwnNode(() => navStyleEl);
-  native.registerOwnNode(() => overlayHostEl);
-  native.registerOwnNode(() => routePageEl);
-  native.registerSync(syncSidebarAndRoute);
+  const nativeUnsubs = [];
+  function trackNativeUnsub(unsub) {
+    if (typeof unsub === 'function') nativeUnsubs.push(unsub);
+  }
+
+  if (typeof native.registerCleanup === 'function') {
+    trackNativeUnsub(native.registerCleanup(disposeSidebarPanel));
+  }
+  if (typeof native.registerOwnNode === 'function') {
+    trackNativeUnsub(native.registerOwnNode(() => navLinkEl));
+    trackNativeUnsub(native.registerOwnNode(() => navStyleEl));
+    trackNativeUnsub(native.registerOwnNode(() => overlayHostEl));
+    trackNativeUnsub(native.registerOwnNode(() => routePageEl));
+  }
+  if (typeof native.registerSync === 'function') {
+    trackNativeUnsub(native.registerSync(syncSidebarAndRoute));
+  }
   if (typeof native.onEvent === 'function') {
     unsubHostEvents = native.onEvent((eventName, payload) => {
       if (disposed) return;

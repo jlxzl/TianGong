@@ -2274,7 +2274,9 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
 
   const sortedCards = sortSessionCards(sessionCards, sort);
   const totalSessions = sortedCards.length;
-  const startIdx = (page - 1) * pageSize;
+  const totalPages = totalSessions > 0 ? Math.ceil(totalSessions / pageSize) : 1;
+  const effectivePage = Math.min(page, totalPages);
+  const startIdx = (effectivePage - 1) * pageSize;
   const pagedSessions = sortedCards.slice(startIdx, startIdx + pageSize);
 
   return {
@@ -2296,7 +2298,7 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
     workspaces,
     sessions: pagedSessions,
     totalSessions,
-    page,
+    page: effectivePage,
     pageSize
   };
 }

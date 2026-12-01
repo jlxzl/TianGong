@@ -2097,6 +2097,12 @@ export function mountSessionContextView(
     bar.appendChild(actionsRight);
     box.appendChild(bar);
 
+    if (errMsg) {
+      const errWrap = createEl(doc, 'div', 'tg-ctx-detail-bar');
+      errWrap.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-danger', errMsg));
+      box.appendChild(errWrap);
+    }
+
     // 思考内容
     if (detail.thinking) {
       const sec = createEl(doc, 'div', 'tg-ctx-detail-section');
@@ -3095,8 +3101,18 @@ export function mountSessionContextView(
     if (unmounted) return;
     const nextId = String(conversationId || '').trim();
     const nextWs = String(workspaceRoot || '').trim();
-    if (nextId === currentConversationId && nextWs === currentWorkspaceRoot && sessionData) {
-      return;
+    if (nextId === currentConversationId) {
+      const wsChanged = nextWs !== currentWorkspaceRoot;
+      currentWorkspaceRoot = nextWs;
+      if (sessionData || isLoading) {
+        if (wsChanged && !sessionData?.meta?.workspacePath) {
+          renderHeader();
+        }
+        return;
+      }
+      if (!wsChanged && sessionData) {
+        return;
+      }
     }
     conversationEpoch += 1;
     currentConversationId = nextId;

@@ -43,6 +43,7 @@ import {
   MAX_PREVIEW_FILE_BYTES,
   MAX_PREVIEW_IMAGE_BYTES,
   extractCommandProgram,
+  isSafeConversationId,
   parseWorkspaceUri,
   PREFIX_FINGERPRINT_VERSION,
   sanitizeInsightsRange,
@@ -1455,8 +1456,15 @@ test('antigravity-db & insights-contract R1 回归: WAL 水位、损坏 DB 句�
     assert.equal(readLatestGeneration('corrupt', { appDataDir: appRoot }), null);
     rmSync(corruptPath);
 
-    // [m3] 路径穿越与控制字符校验
-    for (const badId of ['../secret', 'sub/conv', 'sub\\conv', 'bad\x00id', '   ', null]) {
+    // [m3] 路径穿越与非法会话标识校验（含终审 Critical-1 "."/尾部点空格/保留设备名/控制字符）
+    assert.equal(isSafeConversationId('conv-1'), true);
+    assert.equal(isSafeConversationId('87505700-35c3-47bd-9905-21350aae6f81'), true);
+    assert.equal(isSafeConversationId('v1.2_session'), true);
+    for (const badId of [
+      '../secret', 'sub/conv', 'sub\\conv', 'bad\x00id', '   ', null,
+      '.', '..', '. ', ' . ', 'conv.', 'conv ', ' conv', 'con', 'CON.txt', 'a:b', 'a*b', 'x'.repeat(161)
+    ]) {
+      assert.equal(isSafeConversationId(badId), false, `expected invalid id: ${String(badId)}`);
       assert.deepEqual(readConversationGenerations(badId, { appDataDir: appRoot }), []);
       assert.deepEqual(readConversationSteps(badId, { appDataDir: appRoot }), []);
       assert.equal(readLatestGeneration(badId, { appDataDir: appRoot }), null);

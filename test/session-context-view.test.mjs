@@ -976,3 +976,127 @@ test('文件活动筛选与预览回调、命令筛选、跨会话 stepDetail �
   handle.unmount();
   assert.equal(container.children.length, 0);
 });
+
+test('Minor-1: 已有摘要缓存时加载完整全文失败必须保留摘要并展示错误条', async () => {
+  const { mountSessionContextView } = await loadCompiledContextModule();
+  const { container } = createMockDom();
+
+  const handle = mountSessionContextView(container, {
+    conversationId: 'conv-minor-1',
+    callHost: async (method, params) => {
+      if (method === 'insights.session') {
+        return buildContextSessionFixture(params.conversationId, 'turn');
+      }
+      if (method === 'insights.stepDetail') {
+        if (params.includeFull) {
+          throw new Error('RESPONSE_TOO_LARGE: 响应体积超过 8MB 限制');
+        }
+        return {
+          schemaVersion: 1,
+          found: true,
+          conversationId: params.conversationId,
+          stepIndex: params.stepIndex,
+          stepType: 'PLANNER_RESPONSE',
+          category: 'answer',
+          role: 'assistant',
+          status: 'DONE',
+          tsMs: null,
+          durationMs: 120,
+          model: 'gemini-4-neon',
+          text: '摘要正文保留内容',
+          thinking: '',
+          toolCalls: [],
+          toolOutput: '',
+          media: [],
+          truncated: true,
+          source: 'transcript',
+          tokens: { inputTokens: 100, cacheReadTokens: 0, outputTokens: 20, thinkingTokens: 0, answerTokens: 20, estimatedTokens: 120 }
+        };
+      }
+      return {};
+    }
+  });
+
+  await waitFor(() => container.querySelector('.tg-ctx-cat-group'));
+  const step1Row = container.querySelectorAll('.tg-ctx-step-row').find((r) => r.querySelector('.tg-ctx-step-idx')?.textContent === '#1');
+  step1Row.querySelector('.tg-ctx-step-head').click();
+
+  await waitFor(() => container.textContent.includes('摘要正文保留内容'));
+  const fullBtn = container.querySelectorAll('button').find((b) => b.textContent === '加载完整全文');
+  assert.ok(fullBtn);
+  fullBtn.click();
+
+  await waitFor(() => container.querySelector('.tg-ctx-step-detail')?.querySelector('.tg-ctx-badge.is-danger')?.textContent.includes('RESPONSE_TOO_LARGE'));
+  const errBadges = container.querySelector('.tg-ctx-step-detail').querySelectorAll('.tg-ctx-badge.is-danger').filter((el) => el.textContent.includes('RESPONSE_TOO_LARGE'));
+  assert.equal(errBadges.length, 1);
+  assert.ok(container.textContent.includes('摘要正文保留内容'), '加载完整全文失败时不得清空已缓存摘要正文');
+  assert.equal(container.querySelectorAll('button').find((b) => b.textContent === '加载完整全文').disabled, false);
+
+  handle.unmount();
+});
+
+test('Minor-2: 同会话补齐 workspaceRoot 仅轻量刷新头栏、不增发 RPC 且保留展开步骤与筛选态', async () => {
+  const { mountSessionContextView } = await loadCompiledContextModule();
+  const { container } = createMockDom();
+  let sessionCallCount = 0;
+
+  const handle = mountSessionContextView(container, {
+    conversationId: 'conv-minor-2',
+    callHost: async (method, params) => {
+      if (method === 'insights.session') {
+        sessionCallCount += 1;
+        const fx = buildContextSessionFixture(params.conversationId, 'turn');
+        fx.meta.workspaceName = '';
+        fx.meta.workspacePath = '';
+        return fx;
+      }
+      if (method === 'insights.stepDetail') {
+        return {
+          schemaVersion: 1,
+          found: true,
+          conversationId: params.conversationId,
+          stepIndex: params.stepIndex,
+          stepType: 'PLANNER_RESPONSE',
+          category: 'answer',
+          role: 'assistant',
+          status: 'DONE',
+          tsMs: null,
+          durationMs: 120,
+          model: 'gemini-4-neon',
+          text: '已展开步骤正文',
+          thinking: '',
+          toolCalls: [],
+          toolOutput: '',
+          media: [],
+          truncated: false,
+          source: 'transcript',
+          tokens: { inputTokens: 100, cacheReadTokens: 0, outputTokens: 20, thinkingTokens: 0, answerTokens: 20, estimatedTokens: 120 }
+        };
+      }
+      return {};
+    }
+  });
+
+  await waitFor(() => sessionCallCount === 1 && container.querySelector('.tg-ctx-cat-group'));
+
+  // 展开步骤 #1 并切到 Thinking 筛选态
+  const step1Row = container.querySelectorAll('.tg-ctx-step-row').find((r) => r.querySelector('.tg-ctx-step-idx')?.textContent === '#1');
+  step1Row.querySelector('.tg-ctx-step-head').click();
+  await waitFor(() => container.textContent.includes('已展开步骤正文'));
+
+  const thinkingPill = container.querySelectorAll('.tg-ctx-pill').find((b) => b.textContent === 'Thinking');
+  thinkingPill.click();
+  assert.equal(container.querySelector('.tg-ctx-browser-toolbar').querySelector('.tg-ctx-pill.is-active')?.textContent, 'Thinking');
+  assert.equal(container.textContent.includes('D:/Late/Workspace'), false);
+
+  // 延迟解析出同会话 workspaceRoot
+  handle.setConversation('conv-minor-2', 'D:/Late/Workspace');
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(sessionCallCount, 1, '同会话补齐 workspaceRoot 不得重发 insights.session RPC');
+  assert.ok(container.querySelector('.tg-ctx-header')?.textContent.includes('D:/Late/Workspace'));
+  assert.ok(container.textContent.includes('已展开步骤正文'), '已展开步骤必须原样保留');
+  assert.equal(container.querySelector('.tg-ctx-browser-toolbar').querySelector('.tg-ctx-pill.is-active')?.textContent, 'Thinking', '当前筛选态必须保留');
+
+  handle.unmount();
+});

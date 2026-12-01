@@ -466,3 +466,22 @@ export function extractCommandProgram(rawCommand) {
   }
   return '';
 }
+
+const CONV_CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
+const CONV_FORBIDDEN_CHARS_REGEX = /[<>:"/\\|?*]/;
+const CONV_WIN_RESERVED_REGEX = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+/**
+ * 校验会话标识安全性（拦截控制字符、首尾空白、路径穿越、Windows 非法字符/尾部点空格及保留设备名）
+ */
+export function isSafeConversationId(conversationId) {
+  if (typeof conversationId !== 'string') return false;
+  if (CONV_CONTROL_CHAR_REGEX.test(conversationId)) return false;
+  const trimmed = conversationId.trim();
+  if (!trimmed || trimmed !== conversationId || trimmed.length > 160) return false;
+  if (trimmed === '.' || trimmed === '..' || trimmed.includes('..')) return false;
+  if (CONV_FORBIDDEN_CHARS_REGEX.test(trimmed)) return false;
+  if (/[ .]$/.test(trimmed)) return false;
+  if (CONV_WIN_RESERVED_REGEX.test(trimmed)) return false;
+  return true;
+}

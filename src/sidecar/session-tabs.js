@@ -1620,7 +1620,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
             // Fail-Open：忽略视图实时更新异常
           }
         }
-      } else if (contextMountedConvId !== currentConversationId || contextMountedWsRoot !== currentWorkspaceRoot) {
+      } else if (contextMountedConvId !== currentConversationId) {
         contextMountedConvId = currentConversationId;
         contextMountedWsRoot = currentWorkspaceRoot;
         contextPendingRefresh = false;
@@ -1632,16 +1632,22 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
             // Fail-Open：忽略视图实时更新异常
           }
         }
-      } else if (contextPendingRefresh) {
-        contextPendingRefresh = false;
-        if (typeof contextHandle.refresh === 'function') {
-          void contextHandle.refresh({ forceRefresh: false });
+      } else {
+        if (contextMountedWsRoot !== currentWorkspaceRoot) {
+          contextMountedWsRoot = currentWorkspaceRoot;
+          contextHandle.setConversation(currentConversationId, currentWorkspaceRoot || undefined);
         }
-        if (selfLive && typeof contextHandle.notifyLiveUpdate === 'function') {
-          try {
-            contextHandle.notifyLiveUpdate(selfLive);
-          } catch {
-            // Fail-Open：忽略视图实时更新异常
+        if (contextPendingRefresh) {
+          contextPendingRefresh = false;
+          if (typeof contextHandle.refresh === 'function') {
+            void contextHandle.refresh({ forceRefresh: false });
+          }
+          if (selfLive && typeof contextHandle.notifyLiveUpdate === 'function') {
+            try {
+              contextHandle.notifyLiveUpdate(selfLive);
+            } catch {
+              // Fail-Open：忽略视图实时更新异常
+            }
           }
         }
       }
@@ -2375,6 +2381,11 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     updateOverlayPlacement();
   }
 
+  const nativeUnsubs = [];
+  function trackNativeUnsub(unsub) {
+    if (typeof unsub === 'function') nativeUnsubs.push(unsub);
+  }
+
   function disposeSessionTabs() {
     if (disposed) return;
     disposed = true;
@@ -2442,6 +2453,17 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       }
     }
 
+    while (nativeUnsubs.length > 0) {
+      const unsub = nativeUnsubs.pop();
+      if (typeof unsub === 'function') {
+        try {
+          unsub();
+        } catch {
+          // 忽略宿主通道反注册异常
+        }
+      }
+    }
+
     liveMap.clear();
     if (native.sessionTabs && native.sessionTabs.version === VERSION) {
       native.sessionTabs.active = false;
@@ -2449,12 +2471,18 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     }
   }
 
-  native.registerCleanup(disposeSessionTabs);
-  native.registerOwnNode(() => tabbarEl);
-  native.registerOwnNode(() => fallbackBarEl);
-  native.registerOwnNode(() => overlayEl);
-  native.registerOwnNode(() => styleEl);
-  native.registerSync(syncSessionTabs);
+  if (typeof native.registerCleanup === 'function') {
+    trackNativeUnsub(native.registerCleanup(disposeSessionTabs));
+  }
+  if (typeof native.registerOwnNode === 'function') {
+    trackNativeUnsub(native.registerOwnNode(() => tabbarEl));
+    trackNativeUnsub(native.registerOwnNode(() => fallbackBarEl));
+    trackNativeUnsub(native.registerOwnNode(() => overlayEl));
+    trackNativeUnsub(native.registerOwnNode(() => styleEl));
+  }
+  if (typeof native.registerSync === 'function') {
+    trackNativeUnsub(native.registerSync(syncSessionTabs));
+  }
 
   if (typeof native.onEvent === 'function') {
     unsubHostEvents = native.onEvent((eventName, payload) => {

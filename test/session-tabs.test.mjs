@@ -1650,3 +1650,111 @@ test('R2-m1: 隐藏上下文视图期间 stepCount 更新并收到 insights-upda
     sandbox.__tiangongNative.dispose();
   }
 });
+
+test('Minor-2 & Minor-3: 同会话更新 workspaceRoot 不吞 contextPendingRefresh，且单独 dispose() 反注册全部 6 个宿主回调', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({
+    pathname: '/c/conv-m3',
+    workspaceUri: '',
+    withTitlebarAnchor: true,
+    withOverviewHost: true
+  });
+  let sessionCallCount = 0;
+
+  const hostCalls = [];
+  const sandbox = {
+    document: dom.documentObj,
+    window: dom.windowObj,
+    location: dom.locationObj,
+    history: dom.historyObj,
+    localStorage: dom.localStorageObj,
+    MutationObserver: dom.MutationObserver,
+    navigator: dom.navigatorObj,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console,
+    __tiangongHost: (raw) => {
+      const msg = JSON.parse(raw);
+      hostCalls.push(msg);
+      let result;
+      if (msg.method === 'servers.ping') result = { ok: true, settings: { enabled: true, globalEnabled: true } };
+      else if (msg.method === 'servers.list') result = { workspaceRoot: '', servers: [], detected: [], otherRunning: [] };
+      else if (msg.method === 'insights.session') {
+        sessionCallCount += 1;
+        const fx = createMockSessionResponse(msg.params.conversationId);
+        fx.meta.workspaceName = '';
+        fx.meta.workspacePath = '';
+        fx.stats.stepsCount = sessionCallCount === 1 ? 4 : 9;
+        result = fx;
+      }
+      if (result !== undefined) {
+        sandbox.__tiangongReceive?.({ type: 'response', id: msg.id, ok: true, result });
+      }
+    }
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+
+  // 1. 先加载 overview-client，包裹 registerCleanup / registerOwnNode / registerSync 记录退订回调
+  vm.runInContext(buildInjectionScript('0.8.0-m3', undefined, '', ''), sandbox);
+  const unsubRecords = [];
+  for (const method of ['registerCleanup', 'registerOwnNode', 'registerSync']) {
+    const orig = sandbox.__tiangongNative[method];
+    sandbox.__tiangongNative[method] = (fn) => {
+      const realUnsub = orig(fn);
+      const rec = { method, called: false };
+      unsubRecords.push(rec);
+      return () => {
+        rec.called = true;
+        return realUnsub();
+      };
+    };
+  }
+
+  // 2. 注入 session-tabs，校验注册了 6 个回调
+  vm.runInContext(
+    bundled.replace(/(['"])__TIANGONG_CLIENT_VERSION__\1/g, () => JSON.stringify('0.8.0-m3')),
+    sandbox
+  );
+  assert.equal(unsubRecords.length, 6);
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+    ctrl.setActiveTab('context');
+    await waitFor(() => sessionCallCount === 1);
+
+    // 切到 chat 期间同时更新 workspaceUri（触发 contextMountedWsRoot 变化）并推送 insights-updated（置 contextPendingRefresh）
+    ctrl.setActiveTab('chat');
+    dom.setSummaries({
+      'conv-m3': {
+        title: '测试主会话',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        isRunning: true,
+        stepCount: 9,
+        trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/Late/Ws' }] }
+      }
+    });
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'insights-updated',
+      payload: { changed: true }
+    });
+    await new Promise((r) => setTimeout(r, 380));
+    assert.equal(sessionCallCount, 1);
+
+    // 切回 context：不得吞掉 contextPendingRefresh，且头栏显示补齐后的工作区
+    ctrl.setActiveTab('context');
+    await waitFor(() => sessionCallCount === 2);
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    await waitFor(() => overlay.shadowRoot.querySelector('.tg-ctx-header')?.textContent.includes('D:/Late/Ws'));
+
+    // 3. 单独调用 sessionTabs.dispose()，必须触发全部 6 个退订回调
+    assert.equal(unsubRecords.some((r) => r.called), false);
+    ctrl.dispose();
+    assert.equal(unsubRecords.every((r) => r.called), true, '单独调用 native.sessionTabs.dispose() 必须反注册全部 6 个宿主回调');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});

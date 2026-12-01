@@ -1207,3 +1207,38 @@ test('session-detail R2 回归: R2-M1 JSON 文件读写编辑行数统计与 R2-
     env.cleanup();
   }
 });
+
+test('session-detail 终审回归: Critical-1 拦截 "."/尾部点空格/保留设备名及指向 brain 外部的符号链接', () => {
+  const env = createSessionTestEnv();
+  try {
+    const otherImgDir = join(env.appDataDir, 'brain', 'other-conv', '.user_uploaded');
+    mkdirSync(otherImgDir, { recursive: true });
+    writeFileSync(join(otherImgDir, 'pic.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    for (const badConvId of ['.', '. ', ' . ', 'con', 'a:b']) {
+      const res = previewSessionFile({
+        conversationId: badConvId,
+        filePath: 'other-conv/.user_uploaded/pic.png',
+        appDataDir: env.appDataDir
+      });
+      assert.equal(res.ok, false, `conversationId=${JSON.stringify(badConvId)} 应被拦截`);
+      assert.equal(res.code, 'INVALID_PATH');
+    }
+
+    // brain/<convId> 为指向 brain/ 外部的符号链接/Junction 时，必须返回 OUT_OF_BOUNDS
+    writeFileSync(join(env.outsideRoot, 'brain-escape.txt'), 'ESCAPED_BRAIN', 'utf8');
+    const escapeBrainDir = join(env.appDataDir, 'brain', 'conv-brain-escape');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    symlinkSync(env.outsideRoot, escapeBrainDir, linkType);
+
+    const escapeRes = previewSessionFile({
+      conversationId: 'conv-brain-escape',
+      filePath: 'brain-escape.txt',
+      appDataDir: env.appDataDir
+    });
+    assert.equal(escapeRes.ok, false);
+    assert.equal(escapeRes.code, 'OUT_OF_BOUNDS');
+  } finally {
+    env.cleanup();
+  }
+});
