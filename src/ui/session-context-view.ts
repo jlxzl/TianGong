@@ -650,6 +650,7 @@ export function mountSessionContextView(
   let currentMode: TimelineMode = options.initialMode === 'delta' ? 'delta' : 'total';
 
   let requestSeq = 0;
+  let conversationEpoch = 0;
   let isLoading = false;
   let isRefreshing = false;
   let lastError = '';
@@ -871,7 +872,7 @@ export function mountSessionContextView(
 
     if (sessionData && sessionData.found) {
       const av = sessionData.available;
-      if (!av.hasDb || !av.hasTranscript) {
+      if (av && (!av.hasDb || !av.hasTranscript)) {
         const tags: string[] = [];
         if (!av.hasDb) tags.push('无会话库');
         if (!av.hasTranscript) tags.push('无对话日志');
@@ -955,9 +956,9 @@ export function mountSessionContextView(
       return s;
     };
     c1Kv.appendChild(mkKv('请求', `${stats.generationsCount} 次`));
-    c1Kv.appendChild(mkKv('Input', formatUsd(stats.costBreakdown.inputUsd)));
-    c1Kv.appendChild(mkKv('Cache', formatUsd(stats.costBreakdown.cacheUsd)));
-    c1Kv.appendChild(mkKv('Output', formatUsd(stats.costBreakdown.outputUsd)));
+    c1Kv.appendChild(mkKv('Input', formatUsd(stats.costBreakdown?.inputUsd)));
+    c1Kv.appendChild(mkKv('Cache', formatUsd(stats.costBreakdown?.cacheUsd)));
+    c1Kv.appendChild(mkKv('Output', formatUsd(stats.costBreakdown?.outputUsd)));
     c1.appendChild(c1Kv);
 
     const c1Foot = createEl(doc, 'div', 'tg-ctx-stat-foot');
@@ -1505,14 +1506,16 @@ export function mountSessionContextView(
       if (pt.deltaCtxTokens > maxPosDelta) maxPosDelta = pt.deltaCtxTokens;
       if (pt.deltaCtxTokens < 0) maxNegDelta = Math.max(maxNegDelta, Math.abs(pt.deltaCtxTokens));
     }
-    if (currentMode === 'total' && comp?.contextMaxTokens && comp.contextMaxTokens > maxTotal) {
-      // 保留合理可视化上限：如果窗口远大于实际占用，取 max(实际最大值*1.15, 实际最大值) 保证柱体不扁平
-      maxTotal = Math.max(maxTotal, Math.round(maxTotal * 1.1));
-    }
+    const peakTotal = maxTotal;
+    const scaleMaxTotal =
+      currentMode === 'total' && comp?.contextMaxTokens && comp.contextMaxTokens > maxTotal
+        // 保留合理可视化上限：如果窗口远大于实际占用，取 max(实际最大值*1.1, 实际最大值) 保证柱体不扁平
+        ? Math.max(maxTotal, Math.round(maxTotal * 1.1))
+        : maxTotal;
 
     const axisRow = createEl(doc, 'div', 'tg-ctx-tl-axis-row');
     if (currentMode === 'total') {
-      axisRow.appendChild(createEl(doc, 'span', '', `峰值 ${formatTokens(maxTotal)} tok`));
+      axisRow.appendChild(createEl(doc, 'span', '', `峰值 ${formatTokens(peakTotal)} tok`));
       axisRow.appendChild(
         createEl(
           doc,
@@ -1619,7 +1622,7 @@ export function mountSessionContextView(
       }
 
       if (currentMode === 'total') {
-        const heightPct = Math.max(2, Math.min(100, (pt.totalCtxTokens / maxTotal) * 100));
+        const heightPct = Math.max(2, Math.min(100, (pt.totalCtxTokens / scaleMaxTotal) * 100));
         const stack = createEl(doc, 'div', 'tg-ctx-tl-stack');
         stack.style.height = `${heightPct.toFixed(2)}%`;
 
@@ -1719,8 +1722,10 @@ export function mountSessionContextView(
     canvas.appendChild(barsWrap);
     canvas.appendChild(labelsRow);
     viewport.appendChild(canvas);
-    viewport.appendChild(tooltip);
-    card.appendChild(viewport);
+    const viewportWrap = createEl(doc, 'div', 'tg-ctx-tl-wrap');
+    viewportWrap.appendChild(viewport);
+    viewportWrap.appendChild(tooltip);
+    card.appendChild(viewportWrap);
 
     // 固定详情卡
     if (pinnedPointIndex !== null && points[pinnedPointIndex]) {
@@ -1960,13 +1965,11 @@ export function mountSessionContextView(
       return;
     }
 
-    const seqAtCall = requestSeq;
+    const targetLoadingSet = includeFull ? stepFullLoadingSet : stepLoadingSet;
+    if (targetLoadingSet.has(stepIndex)) return;
+    const epochAtCall = conversationEpoch;
     const convAtCall = currentConversationId;
-    if (includeFull) {
-      stepFullLoadingSet.add(stepIndex);
-    } else {
-      stepLoadingSet.add(stepIndex);
-    }
+    targetLoadingSet.add(stepIndex);
     stepErrorMap.delete(stepIndex);
     renderBrowser();
 
@@ -1977,7 +1980,7 @@ export function mountSessionContextView(
         includeFull
       }) as InsightsStepDetailResponse;
 
-      if (unmounted || seqAtCall !== requestSeq || convAtCall !== currentConversationId) {
+      if (unmounted || epochAtCall !== conversationEpoch || convAtCall !== currentConversationId) {
         return;
       }
 
@@ -1990,14 +1993,15 @@ export function mountSessionContextView(
         stepErrorMap.set(stepIndex, '未能读取该步骤的详细正文');
       }
     } catch (err) {
-      if (unmounted || seqAtCall !== requestSeq || convAtCall !== currentConversationId) {
+      if (unmounted || epochAtCall !== conversationEpoch || convAtCall !== currentConversationId) {
         return;
       }
       stepErrorMap.set(stepIndex, err instanceof Error ? err.message : '加载步骤详情失败');
     } finally {
-      stepLoadingSet.delete(stepIndex);
-      stepFullLoadingSet.delete(stepIndex);
-      if (!unmounted && seqAtCall === requestSeq && convAtCall === currentConversationId) {
+      if (epochAtCall === conversationEpoch && convAtCall === currentConversationId) {
+        targetLoadingSet.delete(stepIndex);
+      }
+      if (!unmounted && epochAtCall === conversationEpoch && convAtCall === currentConversationId) {
         renderBrowser();
       }
     }
@@ -2052,7 +2056,7 @@ export function mountSessionContextView(
         doc,
         'span',
         'tg-ctx-card-sub',
-        `输入 ${formatTokens(detail.tokens.inputTokens)} · 缓存 ${formatTokens(detail.tokens.cacheReadTokens)} · 思考 ${formatTokens(detail.tokens.thinkingTokens)} · 回答 ${formatTokens(detail.tokens.answerTokens)}`
+        `输入 ${formatTokens(detail.tokens?.inputTokens)} · 缓存 ${formatTokens(detail.tokens?.cacheReadTokens)} · 思考 ${formatTokens(detail.tokens?.thinkingTokens)} · 回答 ${formatTokens(detail.tokens?.answerTokens)}`
       )
     );
     bar.appendChild(infoLeft);
@@ -2101,7 +2105,7 @@ export function mountSessionContextView(
           doc,
           'div',
           'tg-ctx-detail-label',
-          `思考推理 (${formatExactInt(detail.tokens.thinkingTokens)} tok / ${detail.thinking.length} 字符)`
+          `思考推理 (${formatExactInt(detail.tokens?.thinkingTokens)} tok / ${detail.thinking.length} 字符)`
         )
       );
       sec.appendChild(createEl(doc, 'pre', 'tg-ctx-code-pre tg-ctx-thinking-pre', detail.thinking));
@@ -2126,11 +2130,14 @@ export function mountSessionContextView(
       box.appendChild(sec);
     }
 
+    const toolCalls = Array.isArray(detail.toolCalls) ? detail.toolCalls : [];
+    const media = Array.isArray(detail.media) ? detail.media : [];
+
     // 工具调用列表
-    if (detail.toolCalls && detail.toolCalls.length > 0) {
+    if (toolCalls.length > 0) {
       const sec = createEl(doc, 'div', 'tg-ctx-detail-section');
-      sec.appendChild(createEl(doc, 'div', 'tg-ctx-detail-label', `工具调用 (${detail.toolCalls.length})`));
-      for (const tc of detail.toolCalls) {
+      sec.appendChild(createEl(doc, 'div', 'tg-ctx-detail-label', `工具调用 (${toolCalls.length})`));
+      for (const tc of toolCalls) {
         const tcCard = createEl(doc, 'div', 'tg-ctx-tool-card');
         const tcHead = createEl(doc, 'div', 'tg-ctx-detail-bar');
         const tcLeft = createEl(doc, 'div', 'tg-ctx-pill-group');
@@ -2159,7 +2166,7 @@ export function mountSessionContextView(
     }
 
     // 独立工具输出
-    if (detail.toolOutput && (!detail.toolCalls || detail.toolCalls.length === 0)) {
+    if (detail.toolOutput && toolCalls.length === 0) {
       const sec = createEl(doc, 'div', 'tg-ctx-detail-section');
       sec.appendChild(createEl(doc, 'div', 'tg-ctx-detail-label', '工具输出'));
       sec.appendChild(createEl(doc, 'pre', 'tg-ctx-code-pre', detail.toolOutput));
@@ -2167,11 +2174,11 @@ export function mountSessionContextView(
     }
 
     // 图片附件卡片
-    if (detail.media && detail.media.length > 0) {
+    if (media.length > 0) {
       const sec = createEl(doc, 'div', 'tg-ctx-detail-section');
-      sec.appendChild(createEl(doc, 'div', 'tg-ctx-detail-label', `图片附件 (${detail.media.length})`));
+      sec.appendChild(createEl(doc, 'div', 'tg-ctx-detail-label', `图片附件 (${media.length})`));
       const grid = createEl(doc, 'div', 'tg-ctx-media-grid');
-      for (const m of detail.media) {
+      for (const m of media) {
         const cardBtn = createEl(doc, 'button', 'tg-ctx-media-card');
         cardBtn.type = 'button';
         cardBtn.disabled = !m.previewable;
@@ -2206,7 +2213,7 @@ export function mountSessionContextView(
       box.appendChild(sec);
     }
 
-    if (!detail.thinking && !detail.text && detail.toolCalls.length === 0 && !detail.toolOutput && detail.media.length === 0) {
+    if (!detail.thinking && !detail.text && toolCalls.length === 0 && !detail.toolOutput && media.length === 0) {
       box.appendChild(createEl(doc, 'div', 'tg-ctx-card-sub', '该步骤无附加文本正文（仅有数据库索引元信息）'));
     }
 
@@ -2259,15 +2266,14 @@ export function mountSessionContextView(
 
     const right = createEl(doc, 'div', 'tg-ctx-step-right');
     const turnDiff = turnDiffMap.get(step.turnIndex);
-    const diffVal = step.deltaTokens !== 0 ? step.deltaTokens : (turnDiff ?? 0);
-    if (diffVal !== 0) {
-      const diffCls = diffVal < 0 ? 'is-neg' : 'is-pos';
-      const diffSign = diffVal > 0 ? '+' : '';
-      const diffBadge = createEl(doc, 'span', `tg-ctx-diff ${diffCls}`, `${diffSign}${formatTokens(diffVal)}`);
+    if (step.deltaTokens !== 0) {
+      const diffCls = step.deltaTokens < 0 ? 'is-neg' : 'is-pos';
+      const diffSign = step.deltaTokens > 0 ? '+' : '';
+      const diffBadge = createEl(doc, 'span', `tg-ctx-diff ${diffCls}`, `${diffSign}${formatTokens(step.deltaTokens)}`);
       const turnHint = turnDiff !== undefined
         ? `；所在轮次 T${step.turnIndex} 较上一轮 ${turnDiff >= 0 ? '+' : ''}${formatExactInt(turnDiff)} tok`
         : '';
-      diffBadge.setAttribute('title', `本步变化 ${diffSign}${formatExactInt(diffVal)} tok${turnHint}`);
+      diffBadge.setAttribute('title', `本步变化 ${diffSign}${formatExactInt(step.deltaTokens)} tok${turnHint}`);
       right.appendChild(diffBadge);
     } else if (turnDiff !== undefined && turnDiff !== 0) {
       const tCls = turnDiff < 0 ? 'is-neg' : 'is-pos';
@@ -2304,7 +2310,7 @@ export function mountSessionContextView(
       return step.thinkingTokens > 0 || step.category === 'thinking';
     }
     if (assistantFilter === 'tools') {
-      return (step.toolNames && step.toolNames.length > 0) || step.role === 'tool' || step.category === 'tools';
+      return Boolean(step.toolName) || (step.toolNames && step.toolNames.length > 0) || step.role === 'tool' || step.category === 'tools';
     }
     if (assistantFilter === 'answer') {
       return step.answerTokens > 0 || step.category === 'answer';
@@ -2319,6 +2325,7 @@ export function mountSessionContextView(
       step.title,
       step.preview,
       step.stepType,
+      step.toolName || '',
       ...(step.toolNames || [])
     ]
       .join(' ')
@@ -3091,6 +3098,7 @@ export function mountSessionContextView(
     if (nextId === currentConversationId && nextWs === currentWorkspaceRoot && sessionData) {
       return;
     }
+    conversationEpoch += 1;
     currentConversationId = nextId;
     currentWorkspaceRoot = nextWs;
     sessionData = null;
@@ -3099,6 +3107,10 @@ export function mountSessionContextView(
     if (liveRefreshTimer) {
       clearTimeout(liveRefreshTimer);
       liveRefreshTimer = null;
+    }
+    if (highlightTimer) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
     }
     resetSessionViewState();
     void refresh();
@@ -3139,6 +3151,7 @@ export function mountSessionContextView(
     if (unmounted) return;
     unmounted = true;
     requestSeq += 1;
+    conversationEpoch += 1;
     if (liveRefreshTimer) {
       clearTimeout(liveRefreshTimer);
       liveRefreshTimer = null;

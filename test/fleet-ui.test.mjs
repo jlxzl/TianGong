@@ -982,3 +982,204 @@ test('单会话优雅降级、慢回包竞态丢弃、强制刷新与 unmount �
   handle.setConversation('conv-after-unmount');
   assert.equal(container.children.length, 0);
 });
+
+test('实时更新后事件检查交互不回退泳道状态、hide-quiet 唤醒与空成员字段防护', async () => {
+  const { mountSessionFleetView } = await loadCompiledFleetModule();
+  const { container } = createMockDom();
+  const fixture = buildThreeTierFleetFixture();
+  fixture.members[2].agentName = null;
+  fixture.members[2].displayName = undefined;
+  fixture.tasks.push({
+    id: 't-null-owner',
+    title: '空成员名称回归验证',
+    status: 'pending',
+    owner: 'unknown-owner',
+    group: '前端视图',
+    dependencies: [],
+    detail: ''
+  });
+
+  const handle = mountSessionFleetView(container, {
+    conversationId: 'conv-root',
+    callHost: async () => fixture
+  });
+
+  await waitFor(() => container.querySelectorAll('.tg-fleet-card').length === 5);
+
+  // 将 conv-root 置为运行中
+  handle.notifyLiveUpdate({
+    conversationId: 'conv-root',
+    title: '主协调会话',
+    status: 'CASCADE_RUN_STATUS_RUNNING',
+    isRunning: true,
+    notFullyIdle: true,
+    killed: false,
+    stepCount: 22,
+    agentName: '',
+    parentConversationId: '',
+    workspaceUris: [],
+    lastModifiedMs: Date.now(),
+    unread: false
+  });
+
+  // 点击事件行 m5 不得把 conv-root 泳道回退为 T0 旧快照
+  const msgM5 = container.querySelector('.tg-fleet-msg-item[data-msg-id="m5"]');
+  assert.ok(msgM5);
+  msgM5.click();
+  const rootLane = container.querySelector('.tg-fleet-lane-row[data-lane-member-id="conv-root"]');
+  assert.ok(rootLane);
+  assert.equal(rootLane.querySelector('.tg-fleet-lane-bar').classList.contains('is-running'), true);
+  assert.ok(rootLane.textContent.includes('运行中'));
+
+  // 聚焦含 null/undefined 名称字段的成员不应抛 TypeError
+  container.querySelector('[data-member-id="conv-mon"]').click();
+  assert.ok(container.querySelector('[data-tg-fleet-focus-pill="conv-mon"]'));
+  container.querySelector('[data-tg-fleet-action="clear-focus"]').click();
+
+  // 开启收起安静泳道后 conv-mon 隐藏；转为 running 时应立即显现
+  container.querySelector('[data-tg-fleet-control="hide-quiet"]').click();
+  assert.equal(container.querySelector('.tg-fleet-lane-row[data-lane-member-id="conv-mon"]'), null);
+
+  handle.notifyLiveUpdate(new Map([
+    ['conv-root', {
+      conversationId: 'conv-root',
+      title: '主协调会话',
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+      isRunning: true,
+      notFullyIdle: true,
+      killed: false,
+      stepCount: 23,
+      agentName: '',
+      parentConversationId: '',
+      workspaceUris: [],
+      lastModifiedMs: Date.now(),
+      unread: false
+    }],
+    ['conv-mon', {
+      conversationId: 'conv-mon',
+      title: 'monitor',
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+      isRunning: true,
+      notFullyIdle: true,
+      killed: false,
+      stepCount: 4,
+      agentName: 'monitor',
+      parentConversationId: '',
+      workspaceUris: [],
+      lastModifiedMs: Date.now(),
+      unread: false
+    }]
+  ]));
+
+  const monLane = container.querySelector('.tg-fleet-lane-row[data-lane-member-id="conv-mon"]');
+  assert.ok(monLane, '安静泳道转为运行中后应立即重建显现');
+  assert.equal(monLane.querySelector('.tg-fleet-lane-bar').classList.contains('is-running'), true);
+
+  // R2-M1: hideQuietLanes=true 下存在有消息的 idle 泳道与 running 泳道，仅步数变化时必须原地刷新零重建
+  handle.notifyLiveUpdate(new Map([
+    ['conv-root', {
+      conversationId: 'conv-root',
+      title: '主协调会话',
+      status: 'IDLE',
+      isRunning: false,
+      notFullyIdle: false,
+      killed: false,
+      stepCount: 24,
+      agentName: '',
+      parentConversationId: '',
+      workspaceUris: [],
+      lastModifiedMs: Date.now(),
+      unread: false
+    }],
+    ['conv-mon', {
+      conversationId: 'conv-mon',
+      title: 'monitor',
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+      isRunning: true,
+      notFullyIdle: true,
+      killed: false,
+      stepCount: 5,
+      agentName: 'monitor',
+      parentConversationId: '',
+      workspaceUris: [],
+      lastModifiedMs: Date.now(),
+      unread: false
+    }]
+  ]));
+  const rootLaneRef = container.querySelector('.tg-fleet-lane-row[data-lane-member-id="conv-root"]');
+  const monLaneRef = container.querySelector('.tg-fleet-lane-row[data-lane-member-id="conv-mon"]');
+  assert.ok(rootLaneRef && monLaneRef);
+
+  handle.notifyLiveUpdate(new Map([
+    ['conv-root', {
+      conversationId: 'conv-root',
+      title: '主协调会话',
+      status: 'IDLE',
+      isRunning: false,
+      notFullyIdle: false,
+      killed: false,
+      stepCount: 25,
+      agentName: '',
+      parentConversationId: '',
+      workspaceUris: [],
+      lastModifiedMs: Date.now(),
+      unread: false
+    }],
+    ['conv-mon', {
+      conversationId: 'conv-mon',
+      title: 'monitor',
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+      isRunning: true,
+      notFullyIdle: true,
+      killed: false,
+      stepCount: 6,
+      agentName: 'monitor',
+      parentConversationId: '',
+      workspaceUris: [],
+      lastModifiedMs: Date.now(),
+      unread: false
+    }]
+  ]));
+
+  assert.equal(container.querySelector('.tg-fleet-lane-row[data-lane-member-id="conv-root"]'), rootLaneRef, '有消息的 idle 泳道不应被误重建');
+  assert.equal(container.querySelector('.tg-fleet-lane-row[data-lane-member-id="conv-mon"]'), monLaneRef, 'visible running 泳道不应被误重建');
+  assert.ok(container.querySelector('[data-member-id="conv-mon"]').textContent.includes('步数：6'));
+
+  // 聚焦某成员隐藏另一 running 成员时，同样不应触发无意义泳道重建
+  container.querySelector('[data-member-id="conv-root"]').click();
+  const focusedRootLaneRef = container.querySelector('.tg-fleet-lane-row[data-lane-member-id="conv-root"]');
+  assert.equal(container.querySelector('.tg-fleet-lane-row[data-lane-member-id="conv-mon"]'), null);
+  handle.notifyLiveUpdate(new Map([
+    ['conv-root', {
+      conversationId: 'conv-root',
+      title: '主协调会话',
+      status: 'IDLE',
+      isRunning: false,
+      notFullyIdle: false,
+      killed: false,
+      stepCount: 26,
+      agentName: '',
+      parentConversationId: '',
+      workspaceUris: [],
+      lastModifiedMs: Date.now(),
+      unread: false
+    }],
+    ['conv-mon', {
+      conversationId: 'conv-mon',
+      title: 'monitor',
+      status: 'CASCADE_RUN_STATUS_RUNNING',
+      isRunning: true,
+      notFullyIdle: true,
+      killed: false,
+      stepCount: 7,
+      agentName: 'monitor',
+      parentConversationId: '',
+      workspaceUris: [],
+      lastModifiedMs: Date.now(),
+      unread: false
+    }]
+  ]));
+  assert.equal(container.querySelector('.tg-fleet-lane-row[data-lane-member-id="conv-root"]'), focusedRootLaneRef, '被聚焦过滤隐藏的 running 成员不应导致反复重建');
+
+  handle.unmount();
+});

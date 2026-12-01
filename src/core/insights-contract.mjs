@@ -308,3 +308,161 @@ export function formatLocalDateKey(tsMs) {
   const dd = String(d.getDate()).padStart(2, '0');
   return `${yyyy}-${mm}-${dd}`;
 }
+
+const SHELL_COMMAND_WRAPPERS = new Set([
+  'env',
+  'sudo',
+  'doas',
+  'command',
+  'exec',
+  'time',
+  'nohup',
+  'nice',
+  'stdbuf',
+  'timeout'
+]);
+const WRAPPER_VALUE_FLAGS = new Set(['-u', '-g', '-C', '-S', '-n', '-s', '-k', '-f', '-o', '-i', '-e']);
+
+/**
+ * 解包被 JSON 字符串化或双层引号包裹的标量/对象字符串
+ */
+export function unwrapJsonString(val) {
+  if (typeof val !== 'string') return val;
+  const trimmed = val.trim();
+  if (!trimmed) return '';
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
+    (trimmed.startsWith('{') && trimmed.endsWith('}'))
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return val;
+    }
+  }
+  return val;
+}
+
+function normalizeProgramName(token) {
+  if (!token || typeof token !== 'string') return '';
+  let clean = token.trim().replace(/^['"]|['"]$/g, '');
+  if (!clean) return '';
+  const sepIdx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
+  if (sepIdx >= 0) clean = clean.slice(sepIdx + 1);
+  clean = clean.replace(/\.(?:exe|cmd|bat|ps1|sh)$/i, '');
+  clean = clean.replace(/[;,]+$/, '').trim().toLowerCase();
+  if (!clean || /^[;|&<>()]+$/.test(clean)) return '';
+  return clean;
+}
+
+function stripLeadingControlSegments(cmd) {
+  let rest = cmd.trimStart();
+  for (let i = 0; i < 8; i++) {
+    // 剥离 PowerShell 调用前缀 &
+    if (rest.startsWith('&') && !rest.startsWith('&&')) {
+      rest = rest.slice(1).trimStart();
+      continue;
+    }
+    // 剥离 PowerShell 变量赋值 $env:KEY=...; 或 $var=...;
+    const pwshAssign = /^\$(?:env:)?[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z0-9_]+)?\s*=\s*(?:"[^"]*"|'[^']*'|[^\s;]+)\s*;\s*/i.exec(rest);
+    if (pwshAssign) {
+      rest = rest.slice(pwshAssign[0].length).trimStart();
+      continue;
+    }
+    // 剥离前导 cd / Set-Location 目录切换段（后接 && 或 ;）
+    const cdMatch = /^(?:cd|Set-Location|sl)\s+(?:-Path\s+|-LiteralPath\s+|-[PL]\s+)?(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:&&|;)\s*/i.exec(rest);
+    if (cdMatch) {
+      rest = rest.slice(cdMatch[0].length).trimStart();
+      continue;
+    }
+    // 剥离 Unix 风格前导环境变量 FOO=bar BAZ="x y"
+    const envAssign = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)\s+/.exec(rest);
+    if (envAssign) {
+      rest = rest.slice(envAssign[0].length).trimStart();
+      continue;
+    }
+    break;
+  }
+  return rest;
+}
+
+function readNextCommandToken(text) {
+  const trimmed = text.trimStart();
+  if (!trimmed) return null;
+  const first = trimmed[0];
+  if (first === '"' || first === "'") {
+    const closeIdx = trimmed.indexOf(first, 1);
+    if (closeIdx > 0) {
+      return {
+        token: trimmed.slice(1, closeIdx),
+        rest: trimmed.slice(closeIdx + 1)
+      };
+    }
+  }
+  // 兼容 Windows 未加引号的含空格可执行路径（如 C:\Program Files\nodejs\node.exe）
+  const winExeMatch = /^([A-Za-z]:[\\/][^;|&]*?\.(?:exe|cmd|bat|ps1))(?=\s|[;|&]|$)/i.exec(trimmed);
+  if (winExeMatch) {
+    return {
+      token: winExeMatch[1],
+      rest: trimmed.slice(winExeMatch[0].length)
+    };
+  }
+  const match = /^([^\s;|&]+)/.exec(trimmed);
+  if (!match) return null;
+  return {
+    token: match[1],
+    rest: trimmed.slice(match[0].length)
+  };
+}
+
+/**
+ * 从命令行文本中提取规范化命令程序名（剥离环境变量、cd 前缀、包装器与路径前缀）
+ */
+export function extractCommandProgram(rawCommand) {
+  const unwrapped = unwrapJsonString(rawCommand);
+  if (typeof unwrapped !== 'string') return '';
+  let rest = stripLeadingControlSegments(unwrapped);
+  if (!rest) return '';
+
+  for (let guard = 0; guard < 12; guard++) {
+    rest = stripLeadingControlSegments(rest);
+    const parsed = readNextCommandToken(rest);
+    if (!parsed) return '';
+    const prog = normalizeProgramName(parsed.token);
+    if (!prog) return '';
+
+    if (SHELL_COMMAND_WRAPPERS.has(prog)) {
+      let inner = parsed.rest.trimStart();
+      // 跳过包装器自身参数及环境变量
+      for (let argGuard = 0; argGuard < 10; argGuard++) {
+        inner = stripLeadingControlSegments(inner);
+        const flagToken = readNextCommandToken(inner);
+        if (!flagToken) break;
+        if (flagToken.token === '--') {
+          inner = flagToken.rest.trimStart();
+          continue;
+        }
+        if (flagToken.token.startsWith('-')) {
+          inner = flagToken.rest.trimStart();
+          if (!flagToken.token.includes('=') && WRAPPER_VALUE_FLAGS.has(flagToken.token)) {
+            const valToken = readNextCommandToken(inner);
+            if (valToken) inner = valToken.rest.trimStart();
+          }
+          continue;
+        }
+        if (prog === 'timeout' && /^\d+[smhd]?$/i.test(flagToken.token)) {
+          inner = flagToken.rest.trimStart();
+          continue;
+        }
+        break;
+      }
+      if (inner) {
+        rest = inner;
+        continue;
+      }
+    }
+    return prog;
+  }
+  return '';
+}

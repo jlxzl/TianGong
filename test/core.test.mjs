@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -42,6 +42,7 @@ import {
   INSIGHTS_SORTS,
   MAX_PREVIEW_FILE_BYTES,
   MAX_PREVIEW_IMAGE_BYTES,
+  extractCommandProgram,
   parseWorkspaceUri,
   PREFIX_FINGERPRINT_VERSION,
   sanitizeInsightsRange,
@@ -76,7 +77,8 @@ import {
   readLatestGeneration,
   readQuotaSamples,
   resolveSwarmTargetConversationId,
-  resolveSwarmTargetMember
+  resolveSwarmTargetMember,
+  statSqliteWatermark
 } from '../src/core/antigravity-db.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
 
@@ -1435,6 +1437,138 @@ test('antigravity-db & protobuf: thinking/answer/context/ttft/streaming 解码�
     assert.deepEqual(readConversationGenerations('missing-conv', { appDataDir: appRoot }), []);
     assert.deepEqual(readConversationSteps('missing-conv', { appDataDir: appRoot }), []);
     assert.deepEqual(readConversationSummaries({ appDataDir: join(appRoot, 'missing-dir') }), []);
+  } finally {
+    rmSync(appRoot, { recursive: true, force: true });
+  }
+});
+
+test('antigravity-db & insights-contract R1 回归: WAL 水位、损坏 DB 句柄释放、路径穿越/负 token 钳位与 extractCommandProgram', () => {
+  const appRoot = mkdtempSync(join(tmpdir(), 'tg-r1-core-'));
+  try {
+    mkdirSync(join(appRoot, 'conversations'), { recursive: true });
+
+    // [M10] 损坏 DB 不泄漏文件句柄（Windows 下可立即 rmSync 删除）
+    const corruptPath = join(appRoot, 'conversations', 'corrupt.db');
+    writeFileSync(corruptPath, 'not a valid sqlite file payload', 'utf8');
+    assert.deepEqual(readConversationGenerations('corrupt', { appDataDir: appRoot }), []);
+    assert.deepEqual(readConversationSteps('corrupt', { appDataDir: appRoot }), []);
+    assert.equal(readLatestGeneration('corrupt', { appDataDir: appRoot }), null);
+    rmSync(corruptPath);
+
+    // [m3] 路径穿越与控制字符校验
+    for (const badId of ['../secret', 'sub/conv', 'sub\\conv', 'bad\x00id', '   ', null]) {
+      assert.deepEqual(readConversationGenerations(badId, { appDataDir: appRoot }), []);
+      assert.deepEqual(readConversationSteps(badId, { appDataDir: appRoot }), []);
+      assert.equal(readLatestGeneration(badId, { appDataDir: appRoot }), null);
+    }
+
+    // [m3] decodeGenerationMetadata 对负值/非法 wireType 的 5 个基础 token 字段非负钳位
+    // 构造非法 varint（如 0xffffffffffffffff -> 负有符号解读或超大值）及 wireType=2 长度定界字节塞进 usage[2]/[3]/[5]
+    const makeVarint = (num) => {
+      let v = BigInt.asUintN(64, BigInt(num));
+      const out = [];
+      while (v >= 0x80n) {
+        out.push(Number((v & 0x7fn) | 0x80n));
+        v >>= 7n;
+      }
+      out.push(Number(v));
+      return Buffer.from(out);
+    };
+    const makeTagField = (fieldNum, wireType, payload) => {
+      const tag = makeVarint((fieldNum << 3) | wireType);
+      if (wireType === 0) return Buffer.concat([tag, makeVarint(payload)]);
+      return Buffer.concat([tag, makeVarint(payload.length), payload]);
+    };
+    const weirdUsage = Buffer.concat([
+      makeTagField(2, 2, Buffer.from('bad')),
+      makeTagField(3, 2, Buffer.from('bad')),
+      makeTagField(5, 2, Buffer.from('bad'))
+    ]);
+    const weirdContext = Buffer.concat([
+      makeTagField(1, 2, Buffer.from('bad')),
+      makeTagField(4, 2, Buffer.from('bad'))
+    ]);
+    const weirdStart = makeTagField(10, 2, weirdContext);
+    const weirdChat = Buffer.concat([
+      makeTagField(4, 2, weirdUsage),
+      makeTagField(9, 2, weirdStart),
+      makeTagField(21, 2, Buffer.from('Gemini 4 Neon (XHigh)'))
+    ]);
+    const weirdGen = makeTagField(1, 2, weirdChat);
+    const clamped = decodeGenerationMetadata(weirdGen);
+    assert.equal(clamped.inputTokens, 0);
+    assert.equal(clamped.outputTokens, 0);
+    assert.equal(clamped.cacheReadTokens, 0);
+    assert.equal(clamped.contextUsedTokens, 0);
+    assert.equal(clamped.contextMaxTokens, 0);
+    assert.equal(clamped.providerInputTokens, 0);
+
+    // 补充 wireType=0 负 varint (-100n) 夹具，确认 5 个基础 token 字段均非负钳位为 0
+    const negUsage = Buffer.concat([
+      makeTagField(2, 0, -100n),
+      makeTagField(3, 0, -100n),
+      makeTagField(5, 0, -100n)
+    ]);
+    const negContext = Buffer.concat([
+      makeTagField(1, 0, -100n),
+      makeTagField(4, 0, -100n)
+    ]);
+    const negStart = makeTagField(10, 2, negContext);
+    const negChat = Buffer.concat([
+      makeTagField(4, 2, negUsage),
+      makeTagField(9, 2, negStart),
+      makeTagField(21, 2, Buffer.from('Gemini 4 Neon (XHigh)'))
+    ]);
+    const negGen = makeTagField(1, 2, negChat);
+    const negDecoded = decodeGenerationMetadata(negGen);
+    assert.equal(negDecoded.inputTokens, 0);
+    assert.equal(negDecoded.outputTokens, 0);
+    assert.equal(negDecoded.cacheReadTokens, 0);
+    assert.equal(negDecoded.contextUsedTokens, 0);
+    assert.equal(negDecoded.contextMaxTokens, 0);
+    assert.equal(negDecoded.providerInputTokens, 0);
+
+    // [M1] statSqliteWatermark & readLatestGeneration WAL 组合水位
+    const walDbPath = join(appRoot, 'conversations', 'conv-wal.db');
+    const walDb = new DatabaseSync(walDbPath);
+    walDb.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);');
+    walDb.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      0,
+      buildGenMetadataBlob({ modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 1000, cacheReadTokens: 0, outputTokens: 100 })
+    );
+    walDb.close();
+
+    const oldTimeSec = (Date.now() - 120_000) / 1000;
+    utimesSync(walDbPath, oldTimeSec, oldTimeSec);
+    const wm1 = statSqliteWatermark(walDbPath);
+    assert.ok(wm1);
+
+    // 只读打开 WAL 库即使产生 0 字节 -wal 占位文件，也不得污染水位 mtimeMs/fingerprint
+    assert.equal(readConversationGenerations('conv-wal', { appDataDir: appRoot }).length, 1);
+    const wmAfterRo = statSqliteWatermark(walDbPath);
+    assert.deepEqual(wmAfterRo, wm1);
+
+    const liveWalConn = new DatabaseSync(walDbPath);
+    liveWalConn.exec('PRAGMA wal_autocheckpoint=0;');
+    liveWalConn.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      1,
+      buildGenMetadataBlob({ modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 2500, cacheReadTokens: 1000, outputTokens: 200 })
+    );
+    const wm2 = statSqliteWatermark(walDbPath);
+    assert.ok(wm2.walSize > 0);
+    assert.notEqual(wm2.fingerprint, wm1.fingerprint);
+    assert.ok(wm2.mtimeMs >= wm1.mtimeMs);
+    const latest = readLatestGeneration('conv-wal', { appDataDir: appRoot });
+    assert.equal(latest.generationIdx, 1);
+    assert.equal(latest.lastRequestMs, wm2.mtimeMs);
+    liveWalConn.close();
+
+    // [m4] extractCommandProgram 统一命令程序提取口径
+    assert.equal(extractCommandProgram('"& \\"C:\\\\Program Files\\\\nodejs\\\\node.exe\\" -v"'), 'node');
+    assert.equal(extractCommandProgram("$env:NODE_ENV='test'; Set-Location D:/app; & 'C:\\Tools\\dotnet.exe' test"), 'dotnet');
+    assert.equal(extractCommandProgram('sudo -u root timeout 30s env FOO=1 /usr/bin/python3 script.py'), 'python3');
+    assert.equal(extractCommandProgram('cd /repo && C:\\Program Files\\Git\\cmd\\git.exe status'), 'git');
+    assert.equal(extractCommandProgram('   '), '');
   } finally {
     rmSync(appRoot, { recursive: true, force: true });
   }

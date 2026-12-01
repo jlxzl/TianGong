@@ -2,7 +2,7 @@
  * 天工（TianGong）原生面板前端逻辑
  * - 挂载于 Antigravity 宿主页面 ShadowRoot 内部，彻底脱离公网沙箱、零延迟打开
  * - 经由 __tiangongNative.callHost 与本地 Sidecar 单跳通信，编辑即原子持久化
- * - 严格安全门禁：零 innerHTML、全部 DOM 经由 AST/createElement 与 textContent 构建
+ * - 严格安全门禁：零动态 HTML 字符串注入、全部 DOM 经由 AST/createElement 与 textContent 构建
  */
 
 import type { InsightsRange } from './insights-types';
@@ -1640,6 +1640,7 @@ async function runDevServerRowAction(
         throw new Error('预览地址仅允许本机环回地址');
       }
       await callAppTool('tg_dev_servers_action', { action: 'openUrl', url: item.url });
+      if (disposed) return;
       setStatus(`已在浏览器打开 ${item.url}`);
       return;
     }
@@ -1651,13 +1652,18 @@ async function runDevServerRowAction(
       workspaceRoot: item.workspaceRoot,
       name: item.name
     });
+    if (disposed) return;
     setStatus(`已${actionLabel} ${item.name}`);
     await refreshDevServersStatus({ silent: true });
   } catch (err: any) {
+    if (disposed) return;
     setStatus(`操作失败：${err?.message || '请重试'}`, true);
   } finally {
     if (action !== 'openUrl') {
       busyServerKeys.delete(item.instanceKey);
+    }
+    if (disposed) return;
+    if (action !== 'openUrl') {
       if (lastDevServersStatus) {
         renderDevServersStatus(lastDevServersStatus);
       } else {
@@ -1680,7 +1686,7 @@ async function runCdpAction(
         '立即带调试端口重启',
         '将使用调试端口参数重启 Antigravity（当前对话记录会自动保留，托管中的开发服务将在退出前回收）。确定立即重启吗？'
       );
-      if (!ok) return;
+      if (disposed || !ok) return;
       setStatus('正在调度带调试端口重启…');
     } else if (action === 'patchLaunchers') {
       setStatus('正在扫描并修补启动快捷方式…');
@@ -1689,6 +1695,7 @@ async function runCdpAction(
     }
 
     const res = await callAppTool('tg_dev_servers_cdp_action', { action });
+    if (disposed) return;
     const sc = (res?.structuredContent || {}) as any;
 
     if (action === 'getManualCommand') {
@@ -1701,6 +1708,7 @@ async function runCdpAction(
       input.value = cmd;
       wrap.removeAttribute('hidden');
       const copied = await copyTextToClipboard(cmd);
+      if (disposed) return;
       if (copied) {
         setStatus('已复制手动启动命令到剪贴板');
       } else {
@@ -1747,18 +1755,22 @@ async function runCdpAction(
     }
 
     await refreshDevServersStatus({ silent: true });
+    if (disposed) return;
   } catch (err: any) {
+    if (disposed) return;
     if (action === 'getManualCommand' && lastDevServersStatus?.manualCommand) {
       const cmd = lastDevServersStatus.manualCommand;
       $('ds-manual-cmd-wrap').removeAttribute('hidden');
       const input = $('ds-manual-cmd-input') as HTMLInputElement;
       input.value = cmd;
       const copied = await copyTextToClipboard(cmd);
+      if (disposed) return;
       setStatus(copied ? '已复制手动启动命令到剪贴板' : '请在下方输入框手动复制启动命令');
       return;
     }
     setStatus(`操作失败：${err?.message || '请重试'}`, true);
   } finally {
+    if (disposed) return;
     triggerBtn.disabled = false;
   }
 }
@@ -1878,7 +1890,7 @@ $('btn-ds-refresh').addEventListener('click', () => {
 });
 $('btn-ds-stop-all').addEventListener('click', async () => {
   const ok = await confirmAction('停止全部托管服务', '确定停止所有工作区中由天工启动或托管的开发服务器吗？');
-  if (!ok) return;
+  if (disposed || !ok) return;
   const btn = $('btn-ds-stop-all') as HTMLButtonElement;
   isStoppingAllServers = true;
   btn.disabled = true;
@@ -1888,11 +1900,14 @@ $('btn-ds-stop-all').addEventListener('click', async () => {
   setStatus('正在停止全部开发服务器…');
   try {
     await callAppTool('tg_dev_servers_action', { action: 'stopAll' });
+    if (disposed) return;
     setStatus('已停止全部托管开发服务器');
   } catch (err: any) {
+    if (disposed) return;
     setStatus(`全部停止失败：${err?.message || '请重试'}`, true);
   } finally {
     isStoppingAllServers = false;
+    if (disposed) return;
     if (lastDevServersStatus) {
       renderDevServersStatus(lastDevServersStatus);
     }
@@ -1958,17 +1973,17 @@ $('btn-refresh').addEventListener('click', () => { void refreshAll({ forceQuota:
 
 $('btn-reset-defaults').addEventListener('click', async () => {
   const ok = await confirmAction('恢复默认配置', '确定将天工全部额度守卫、上下文洞察与服务器管理配置恢复为推荐默认值吗？');
-  if (!ok) return;
+  if (disposed || !ok) return;
   // 取消未触发防抖并递增代次，串联至保存队列末尾彻底消除竞态覆盖
   cancelPendingSaveTimer();
   stateEpoch += 1;
   const resetEpoch = stateEpoch;
   setStatus('正在恢复默认…');
   pendingSaveChain = pendingSaveChain.then(async () => {
-    if (resetEpoch !== stateEpoch) return;
+    if (disposed || resetEpoch !== stateEpoch) return;
     try {
       const res = await callAppTool('tg_reset_settings', {});
-      if (resetEpoch !== stateEpoch) return;
+      if (disposed || resetEpoch !== stateEpoch) return;
       const sc = res?.structuredContent as any;
       if (!sc?.settings) throw new Error('服务端未返回重置后的配置');
       renderSettings(sc.settings);
@@ -1979,7 +1994,7 @@ $('btn-reset-defaults').addEventListener('click', async () => {
         void refreshDevServersStatus({ silent: true });
       }
     } catch (err: any) {
-      if (resetEpoch === stateEpoch) {
+      if (!disposed && resetEpoch === stateEpoch) {
         setStatus(`恢复失败：${err?.message || '请重试'}`, true);
       }
     }
@@ -1988,11 +2003,11 @@ $('btn-reset-defaults').addEventListener('click', async () => {
 
 $('btn-clear-events').addEventListener('click', async () => {
   const ok = await confirmAction('清空拦截日志', '确定清空全部历史拦截与守护记录吗？此操作仅清除拦截明细，保留轻量分流与缓存命中累计统计，且不可撤销。');
-  if (!ok) return;
+  if (disposed || !ok) return;
   const clearSeq = ++eventsRefreshSeq;
   try {
     const res = await callAppTool('tg_clear_events', {});
-    if (clearSeq !== eventsRefreshSeq) return;
+    if (disposed || clearSeq !== eventsRefreshSeq) return;
     const sc = res?.structuredContent as any;
     if (sc?.cleared !== true) {
       throw new Error('日志清空未成功');
@@ -2007,7 +2022,7 @@ $('btn-clear-events').addEventListener('click', async () => {
     renderEvents();
     setStatus('已清空拦截日志');
   } catch (err: any) {
-    if (clearSeq === eventsRefreshSeq) {
+    if (!disposed && clearSeq === eventsRefreshSeq) {
       setStatus(`清空失败：${err?.message || '请重试'}`, true);
     }
   }
@@ -2030,6 +2045,7 @@ $('btn-update-action').addEventListener('click', async () => {
       await options.callHost('panel.openExternalUrl', { url: currentUpdateState.releaseUrl });
       return;
     } catch { /* fallback to recheck */ }
+    if (disposed) return;
   }
   const isReadyToInstall = currentUpdateState?.status === 'available' && currentUpdateState?.canInstall;
 
@@ -2039,7 +2055,7 @@ $('btn-update-action').addEventListener('click', async () => {
       `立即热更新至 v${targetVer}`,
       `将从 GitHub Release 下载 v${targetVer} 安装包，完成 SHA256 完整性校验后覆盖插件目录（已保存的设置与日志不受影响；Hook 与 Sidecar 将自动重载生效）。`
     );
-    if (!ok) return;
+    if (disposed || !ok) return;
 
     isUpdatingNow = true;
     renderUpdateState(currentUpdateState);

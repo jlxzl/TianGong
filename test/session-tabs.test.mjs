@@ -763,7 +763,7 @@ function createMockSessionResponse(conversationId) {
   };
 }
 
-function runSandbox(dom, bundle, rpcHandler) {
+function runSandbox(dom, bundle, rpcHandler, extraSandbox = {}) {
   const hostCalls = [];
   const sandbox = {
     document: dom.documentObj,
@@ -778,6 +778,7 @@ function runSandbox(dom, bundle, rpcHandler) {
     setInterval,
     clearInterval,
     console,
+    ...extraSandbox,
     __tiangongHost: (raw) => {
       const msg = JSON.parse(raw);
       hostCalls.push(msg);
@@ -808,8 +809,13 @@ function runSandbox(dom, bundle, rpcHandler) {
   return { sandbox, hostCalls };
 }
 
-test('静态安全门禁：session-tabs.js / session-fleet-view.ts 无 BOM、零禁用 API、零 emoji 且类名以 .tg-ctx- 开头', async () => {
-  for (const rel of ['../src/sidecar/session-tabs.js', '../src/ui/session-fleet-view.ts']) {
+test('静态安全门禁：session-tabs.js / session-context-view.ts / session-fleet-view.ts / session-views.css 无 BOM、零禁用 API、零 emoji 且类名以 .tg-ctx- 开头', async () => {
+  for (const rel of [
+    '../src/sidecar/session-tabs.js',
+    '../src/ui/session-context-view.ts',
+    '../src/ui/session-fleet-view.ts',
+    '../src/ui/session-views.css'
+  ]) {
     const rawBuf = readFileSync(new URL(rel, import.meta.url));
     assert.equal(rawBuf[0] === 0xef && rawBuf[1] === 0xbb && rawBuf[2] === 0xbf, false, `${rel} 不得含 UTF-8 BOM`);
     const src = rawBuf.toString('utf8');
@@ -1087,7 +1093,7 @@ test('缺失顶栏锚点与宿主容器时 Fail-Open 降级挂载至 overview-pa
     withTitlebarAnchor: false,
     withOverviewHost: false
   });
-  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+  const { sandbox, hostCalls } = runSandbox(dom, bundled, (msg) => {
     if (msg.method === 'insights.session') return createMockSessionResponse(msg.params.conversationId);
     return undefined;
   });
@@ -1176,7 +1182,7 @@ test('Redux store.subscribe 实时驱动编队角标与运行脉冲，且 dispos
 test('停靠预览抽屉：代码行号、Markdown、图片尺寸、越界拦截、子 Agent 跳转与 Escape 关闭', async () => {
   const bundled = await buildSessionTabsBundleInMemory();
   const dom = createSessionTabsMockDom({ pathname: '/c/conv-a' });
-  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+  const { sandbox, hostCalls } = runSandbox(dom, bundled, (msg) => {
     if (msg.method === 'insights.session') {
       const targetId = msg.params.conversationId;
       return {
@@ -1333,6 +1339,313 @@ test('停靠预览抽屉：代码行号、Markdown、图片尺寸、越界拦截
     for (const fn of dom.winListeners.get('keydown') || []) fn({ key: 'Escape' });
     assert.equal(drawer.classList.contains('is-open'), false);
     assert.equal(drawer.hidden, true);
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('C1: HTMLCollection children 识别挂载进聊天主区，ResizeObserver 同步重算 fixedBounds 并正确断开', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({
+    pathname: '/c/conv-c1',
+    withTitlebarAnchor: true,
+    withOverviewHost: true,
+    overviewInsideHost: true
+  });
+
+  // 将 overviewPanelHost.children 伪装成真实 Chromium 的非数组 HTMLCollection
+  const rawHostChildren = [...dom.overviewPanelHost.children];
+  const htmlCollection = {
+    0: rawHostChildren[0],
+    1: rawHostChildren[1],
+    length: rawHostChildren.length,
+    item(i) {
+      return rawHostChildren[i] || null;
+    },
+    [Symbol.iterator]: () => rawHostChildren[Symbol.iterator]()
+  };
+  Object.defineProperty(dom.overviewPanelHost, 'children', {
+    configurable: true,
+    get: () => htmlCollection
+  });
+  assert.equal(Array.isArray(dom.overviewPanelHost.children), false);
+
+  const resizeObservers = [];
+  class MockResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.observed = [];
+      this.disconnected = false;
+      resizeObservers.push(this);
+    }
+    observe(node) {
+      this.observed.push(node);
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+  }
+
+  const { sandbox, hostCalls } = runSandbox(
+    dom,
+    bundled,
+    (msg) => {
+      if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+      if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+      if (msg.method === 'insights.session') return createMockSessionResponse(msg.params.conversationId);
+      return undefined;
+    },
+    {
+      ResizeObserver: MockResizeObserver,
+      getComputedStyle: () => ({ position: 'static' })
+    }
+  );
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+    ctrl.setActiveTab('context');
+    await waitFor(() => hostCalls.some((c) => c.method === 'insights.session'));
+
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    assert.ok(overlay, 'HTMLCollection 下覆层必须正确挂载进 chatPane');
+    assert.equal(dom.overviewPanel.contains(overlay), false, '覆层不得挂载在 overviewPanel 内部');
+    assert.equal(overlay.style.left, '248px');
+    assert.equal(overlay.style.right, '320px');
+
+    assert.ok(resizeObservers.length >= 1);
+    const activeObserver = resizeObservers.at(-1);
+    assert.equal(activeObserver.disconnected, false);
+
+    // 模拟宿主拖拽侧栏或概览面板改变 chatPane 尺寸并触发 ResizeObserver 回调
+    dom.chatPane._rect = { left: 180, top: 40, right: 920, bottom: 800, width: 740, height: 760 };
+    activeObserver.cb([]);
+    assert.equal(overlay.style.left, '180px');
+    assert.equal(overlay.style.right, '360px');
+
+    sandbox.__tiangongNative.dispose();
+    assert.equal(resizeObservers.every((o) => o.disconnected === true), true, 'dispose 后所有 ResizeObserver 必须断开');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('C2 & M6: 编队接收全量 liveMap 实时刷新、隐藏态脏标记切回刷新、以及抽屉内联样式与图片错误态修复', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-c2', withTitlebarAnchor: true, withOverviewHost: true });
+  let fleetCallCount = 0;
+
+  const { sandbox, hostCalls } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.session') return createMockSessionResponse(msg.params.conversationId);
+    if (msg.method === 'insights.fleet') {
+      fleetCallCount += 1;
+      return {
+        schemaVersion: 1,
+        found: true,
+        anchorConversationId: msg.params.conversationId,
+        rootConversationId: msg.params.conversationId,
+        hasSwarmPlan: false,
+        swarmPlanPath: '',
+        summary: { totalMembers: 2, runningCount: 1, idleCount: 1, killedCount: 0, totalTokens: 12000, totalCostUsd: 0.05, avgCacheHitRatePct: 80 },
+        members: [
+          { conversationId: 'conv-c2', parentConversationId: '', agentName: '', displayName: '主会话', title: '主会话', kind: 'root', depth: 0, isSelf: true, isRoot: true, status: 'IDLE', isRunning: false, killed: false, model: 'm', modelLabel: 'Neon', stepsCount: 4, turnsCount: 2, ctxTokens: 42000, contextMaxTokens: 100000, contextFillPct: 42, cacheHitRatePct: 80, estimatedCostUsd: 0.04, unexpectedDrops: 0, startedAtMs: null, lastActiveMs: null, activeDurationMs: 0 },
+          { conversationId: 'conv-child-1', parentConversationId: 'conv-c2', agentName: 'worker-1', displayName: 'worker-1', title: 'worker-1', kind: 'swarm_worker', depth: 1, isSelf: false, isRoot: false, status: 'RUNNING', isRunning: true, killed: false, model: 'm', modelLabel: 'Hydrogen', stepsCount: 2, turnsCount: 1, ctxTokens: 8000, contextMaxTokens: 100000, contextFillPct: 8, cacheHitRatePct: 75, estimatedCostUsd: 0.01, unexpectedDrops: 0, startedAtMs: null, lastActiveMs: null, activeDurationMs: 0 }
+        ],
+        edges: [{ fromId: 'conv-c2', toId: 'conv-child-1', kind: 'spawn', label: 'swarm', count: 1 }],
+        tasks: [],
+        swimlanes: [
+          { conversationId: 'conv-c2', agentName: '主会话', startMs: 1000, endMs: 2000, status: 'idle', label: '主会话' },
+          { conversationId: 'conv-child-1', agentName: 'worker-1', startMs: 1200, endMs: 2000, status: 'running', label: 'worker-1' }
+        ],
+        messages: []
+      };
+    }
+    if (msg.method === 'insights.previewFile') {
+      const fp = msg.params.filePath;
+      if (fp === 'bad.png') {
+        return {
+          schemaVersion: 1,
+          ok: true,
+          path: 'D:/Demo Workspace/bad.png',
+          displayPath: 'bad.png',
+          name: 'bad.png',
+          kind: 'image',
+          language: '',
+          mimeType: 'image/png',
+          bytes: 120,
+          dataUrl: '',
+          truncated: false
+        };
+      }
+      if (fp === 'corrupt.png') {
+        return {
+          schemaVersion: 1,
+          ok: true,
+          path: 'D:/Demo Workspace/corrupt.png',
+          displayPath: 'corrupt.png',
+          name: 'corrupt.png',
+          kind: 'image',
+          language: '',
+          mimeType: 'image/png',
+          bytes: 64,
+          dataUrl: 'data:image/png;base64,AAAA',
+          truncated: false
+        };
+      }
+    }
+    return undefined;
+  });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+
+    // 1. C2: 切入编队视图并验证全量 liveMap 实时推送
+    ctrl.setActiveTab('fleet');
+    await waitFor(() => fleetCallCount === 1);
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const fleetPane = overlay.shadowRoot.querySelector('[data-tg-pane="fleet"]');
+    await waitFor(() => fleetPane.querySelector('[data-member-id="conv-child-1"]')?.textContent.includes('步数：2'));
+
+    dom.setSummaries({
+      'conv-c2': {
+        title: '主会话',
+        status: 1,
+        stepCount: 4,
+        trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/Demo%20Workspace' }] }
+      },
+      'conv-child-1': {
+        title: 'worker-1',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        isRunning: true,
+        stepCount: 9,
+        trajectoryMetadata: { parentConversationId: 'conv-c2', agentName: 'worker-1' }
+      },
+      'conv-child-2': {
+        title: 'worker-2',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        isRunning: true,
+        stepCount: 3,
+        trajectoryMetadata: { parentConversationId: 'conv-c2', agentName: 'worker-2' }
+      }
+    });
+
+    await waitFor(() => fleetPane.querySelector('[data-member-id="conv-child-2"]') !== null);
+    assert.ok(fleetPane.querySelector('[data-member-id="conv-child-1"]').textContent.includes('步数：9'));
+
+    // 切回对话期间收到 insights-updated，再切回编队应触发一次刷新
+    ctrl.setActiveTab('chat');
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'insights-updated',
+      payload: { changed: true }
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fleetCallCount, 1);
+
+    ctrl.setActiveTab('fleet');
+    await waitFor(() => fleetCallCount === 2);
+
+    // 2. M6: 预览抽屉与视图容器不写入内联 display；无效 dataUrl 与解码失败均有错误提示
+    ctrl.openPreviewDrawer({ kind: 'file', title: 'bad.png', conversationId: 'conv-c2', filePath: 'bad.png' });
+    const backdrop = overlay.shadowRoot.querySelector('.tg-drawer-backdrop');
+    const contextPane = overlay.shadowRoot.querySelector('[data-tg-pane="context"]');
+    const drawer = overlay.shadowRoot.querySelector('.tg-drawer');
+    assert.equal(backdrop.style.display, '');
+    assert.equal(fleetPane.style.display, '');
+    assert.equal(drawer.style.display, '');
+
+    await waitFor(() => drawer.querySelector('.tg-drawer-error'));
+    assert.equal(drawer.querySelector('.tg-drawer-code-table'), null);
+
+    ctrl.setActiveTab('context');
+    await waitFor(() => hostCalls.some((c) => c.method === 'insights.session'));
+    assert.equal(contextPane.style.display, '');
+
+    ctrl.openPreviewDrawer({ kind: 'file', title: 'corrupt.png', conversationId: 'conv-c2', filePath: 'corrupt.png' });
+    const img = await waitFor(() => drawer.querySelector('.tg-drawer-image'));
+    for (const fn of img.listeners.get('error') || []) fn();
+    await waitFor(() => drawer.querySelector('.tg-drawer-error')?.textContent.includes('图片解码失败'));
+    assert.equal(backdrop.style.display, '');
+    assert.equal(contextPane.style.display, '');
+
+    // 3. m1: resetTabOnConversationChange=false 且 fleetTabVisibility=when-children 切入单会话时同步复位 activeTab
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: {
+        enabled: true,
+        globalEnabled: true,
+        insights: {
+          enabled: true,
+          sessionTabsEnabled: true,
+          resetTabOnConversationChange: false,
+          fleetTabVisibility: 'when-children'
+        }
+      }
+    });
+    ctrl.setActiveTab('fleet');
+    assert.equal(ctrl.getActiveTab(), 'fleet');
+    dom.setSummaries({
+      'conv-solo-m1': { title: '单会话', status: 1, stepCount: 1 }
+    });
+    dom.historyObj.pushState({}, '', '/c/conv-solo-m1');
+    await waitFor(() => ctrl.getCurrentConversationId() === 'conv-solo-m1');
+    assert.equal(ctrl.getActiveTab(), 'chat');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('R2-m1: 隐藏上下文视图期间 stepCount 更新并收到 insights-updated，切回时仅触发 1 次 insights.session RPC', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-r2m1', withTitlebarAnchor: true, withOverviewHost: true });
+  let sessionCallCount = 0;
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.session') {
+      sessionCallCount += 1;
+      const resp = createMockSessionResponse(msg.params.conversationId);
+      resp.stats.stepsCount = sessionCallCount === 1 ? 4 : 12;
+      return resp;
+    }
+    return undefined;
+  });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+    ctrl.setActiveTab('context');
+    await waitFor(() => sessionCallCount === 1);
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const contextPane = overlay.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => contextPane.textContent.includes('4 步'));
+
+    // 切回 chat 后更新 Redux stepCount 并推送 insights-updated
+    ctrl.setActiveTab('chat');
+    dom.setSummaries({
+      'conv-r2m1': {
+        title: '测试主会话',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        isRunning: true,
+        stepCount: 12,
+        trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/Demo%20Workspace' }] }
+      }
+    });
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'insights-updated',
+      payload: { changed: true }
+    });
+    await new Promise((r) => setTimeout(r, 380));
+    assert.equal(sessionCallCount, 1);
+
+    // 切回 context 应只追加 1 次 insights.session RPC（不可重复发 2 次）
+    ctrl.setActiveTab('context');
+    await waitFor(() => sessionCallCount === 2);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(sessionCallCount, 2);
   } finally {
     sandbox.__tiangongNative.dispose();
   }

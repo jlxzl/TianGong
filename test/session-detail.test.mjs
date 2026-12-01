@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync
 } from 'node:fs';
 import { join } from 'node:path';
@@ -791,6 +792,417 @@ test('session-detail: 损坏 JSONL 行与缺失/损坏 DB 的 Fail-Open 降级',
 
     const missing = readSessionDetail('nonexistent-conv', { dataDir: env.dataDir, appDataDir: env.appDataDir });
     assert.equal(missing.found, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('session-detail R1 回归: C1/M8 预览边界与软链工作区、M1 WAL LRU 刷新、M4 远端隔离、M7/m4 解包与命令提取、m2 子项缩放、m5 缺省 step_index', () => {
+  const env = createSessionTestEnv();
+  const now = Date.now();
+  const min = 60 * 1000;
+  let liveDb = null;
+
+  try {
+    // 准备文件、符号链接工作区别名与逃逸链接
+    mkdirSync(join(env.workspaceRoot, 'src'), { recursive: true });
+    writeFileSync(join(env.workspaceRoot, 'src', 'index.ts'), 'export const x = 1;\n', 'utf8');
+    writeFileSync(join(env.outsideRoot, 'secret.txt'), 'OUTSIDE_SECRET', 'utf8');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    symlinkSync(env.outsideRoot, join(env.workspaceRoot, 'escape-link'), linkType);
+    const wsAlias = join(env.root, 'ws-alias');
+    symlinkSync(env.workspaceRoot, wsAlias, linkType);
+
+    // [C1] 已入库会话绑定 env.workspaceRoot；子会话继承祖先工作区
+    env.upsertSummary({
+      conversationId: 'conv-bound',
+      workspaceUris: [toFileUri(env.workspaceRoot)]
+    });
+    env.upsertSummary({
+      conversationId: 'conv-bound-child',
+      parentConversationId: 'conv-bound',
+      workspaceUris: []
+    });
+
+    assert.equal(
+      previewSessionFile({
+        conversationId: 'conv-bound',
+        filePath: 'secret.txt',
+        workspaceRoot: env.outsideRoot,
+        appDataDir: env.appDataDir
+      }).code,
+      'OUT_OF_BOUNDS'
+    );
+    assert.equal(
+      previewSessionFile({
+        conversationId: 'conv-bound',
+        filePath: join(env.outsideRoot, 'secret.txt'),
+        workspaceRoot: env.outsideRoot,
+        appDataDir: env.appDataDir
+      }).code,
+      'OUT_OF_BOUNDS'
+    );
+    assert.equal(
+      previewSessionFile({
+        conversationId: 'conv-bound-child',
+        filePath: 'secret.txt',
+        workspaceRoot: env.outsideRoot,
+        appDataDir: env.appDataDir
+      }).code,
+      'OUT_OF_BOUNDS'
+    );
+    assert.equal(
+      previewSessionFile({
+        conversationId: 'conv-bound-child',
+        filePath: 'src/index.ts',
+        appDataDir: env.appDataDir
+      }).ok,
+      true
+    );
+    assert.equal(
+      previewSessionFile({
+        conversationId: 'conv-bound',
+        filePath: 'src/missing-in-valid-ws.ts',
+        workspaceRoot: env.workspaceRoot,
+        appDataDir: env.appDataDir
+      }).code,
+      'NOT_FOUND'
+    );
+
+    // 省略 workspaceRoot 与远端会话传绝对 brain 路径时，brain/<id> 附件预览保持可用；远端传相对路径阻断
+    const boundBrainDir = join(env.appDataDir, 'brain', 'conv-bound', '.user_uploaded');
+    mkdirSync(boundBrainDir, { recursive: true });
+    const boundImgPath = join(boundBrainDir, 'attach.png');
+    writeFileSync(boundImgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    assert.equal(
+      previewSessionFile({
+        conversationId: 'conv-bound',
+        filePath: '.user_uploaded/attach.png',
+        appDataDir: env.appDataDir
+      }).ok,
+      true
+    );
+    assert.equal(
+      previewSessionFile({
+        conversationId: 'conv-bound',
+        filePath: boundImgPath,
+        workspaceRoot: 'vscode-remote://ssh-remote+box/srv/app',
+        appDataDir: env.appDataDir
+      }).ok,
+      true
+    );
+    assert.equal(
+      previewSessionFile({
+        conversationId: 'conv-bound',
+        filePath: '.user_uploaded/attach.png',
+        workspaceRoot: 'vscode-remote://ssh-remote+box/srv/app',
+        appDataDir: env.appDataDir
+      }).code,
+      'OUT_OF_BOUNDS'
+    );
+
+    assert.equal(
+      previewSessionFile({
+        conversationId: 'unregistered-conv',
+        filePath: 'secret.txt',
+        workspaceRoot: env.outsideRoot,
+        appDataDir: env.appDataDir,
+        allowUnboundWorkspaceRoot: false
+      }).code,
+      'OUT_OF_BOUNDS'
+    );
+    assert.equal(
+      previewSessionFile({
+        conversationId: 'unregistered-conv',
+        filePath: join(env.outsideRoot, 'secret.txt'),
+        workspaceRoot: env.outsideRoot,
+        appDataDir: env.appDataDir,
+        allowUnboundWorkspaceRoot: false
+      }).code,
+      'OUT_OF_BOUNDS'
+    );
+
+    // [M8] 工作区目录本身经 Junction/符号链接别名访问：合法文件放行，逃逸子链仍阻断
+    const aliasOk = previewSessionFile({
+      conversationId: 'conv-alias',
+      filePath: join(wsAlias, 'src', 'index.ts'),
+      workspaceRoot: wsAlias,
+      appDataDir: env.appDataDir
+    });
+    assert.equal(aliasOk.ok, true);
+    const aliasEscape = previewSessionFile({
+      conversationId: 'conv-alias',
+      filePath: join(wsAlias, 'escape-link', 'secret.txt'),
+      workspaceRoot: wsAlias,
+      appDataDir: env.appDataDir
+    });
+    assert.equal(aliasEscape.code, 'OUT_OF_BOUNDS');
+
+    // [M1] WAL 模式 DB + readSessionDetail LRU 不命中旧缓存
+    const walDbPath = join(env.appDataDir, 'conversations', 'conv-wal-detail.db');
+    const walInit = new DatabaseSync(walDbPath);
+    walInit.exec(
+      'PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; ' +
+      'CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); ' +
+      'CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, has_subtrajectory INTEGER DEFAULT 0, metadata BLOB, error_details BLOB, step_format TEXT DEFAULT \'\');'
+    );
+    walInit.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      0,
+      buildGenMetadataBlob({ modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 1000, cacheReadTokens: 0, stepIndex: 0 })
+    );
+    walInit.prepare('INSERT INTO steps VALUES (?, ?, ?, 0, ?, NULL, \'\')').run(
+      0, 15, 3, buildStepMetadataBlob({ createdMs: now - 120_000, completedMs: now - 119_000 })
+    );
+    walInit.close();
+    utimesSync(walDbPath, (now - 60_000) / 1000, (now - 60_000) / 1000);
+
+    const detail1 = readSessionDetail('conv-wal-detail', { dataDir: env.dataDir, appDataDir: env.appDataDir, forceRefresh: false });
+    assert.equal(detail1.stats.generationsCount, 1);
+
+    liveDb = new DatabaseSync(walDbPath);
+    liveDb.exec('PRAGMA wal_autocheckpoint=0;');
+    liveDb.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      1,
+      buildGenMetadataBlob({ modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 200, cacheReadTokens: 1000, stepIndex: 1 })
+    );
+    liveDb.prepare('INSERT INTO steps VALUES (?, ?, ?, 0, ?, NULL, \'\')').run(
+      1, 15, 3, buildStepMetadataBlob({ createdMs: now - 30_000, completedMs: now - 29_000 })
+    );
+    utimesSync(`${walDbPath}-wal`, (now - 30_000) / 1000, (now - 30_000) / 1000);
+
+    const detail2 = readSessionDetail('conv-wal-detail', { dataDir: env.dataDir, appDataDir: env.appDataDir, forceRefresh: false });
+    assert.equal(detail2.stats.generationsCount, 2, 'WAL 写入后 readSessionDetail(forceRefresh: false) 不得命中陈旧 LRU');
+    liveDb.close();
+    liveDb = null;
+
+    // [M4] 远端工作区会话不受本机 <workspace>/AGENTS.md 变更误归因
+    writeFileSync(join(env.workspaceRoot, 'AGENTS.md'), '# Local v1', 'utf8');
+    scanPrefixFingerprintsOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, workspaceRoots: [env.workspaceRoot], now: now - 10 * min });
+    writeFileSync(join(env.workspaceRoot, 'AGENTS.md'), '# Local v2 modified', 'utf8');
+    scanPrefixFingerprintsOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, workspaceRoots: [env.workspaceRoot], now: now - 2 * min });
+
+    env.upsertSummary({
+      conversationId: 'conv-remote-detail',
+      workspaceUris: ['vscode-remote://ssh-remote+host/srv/app']
+    });
+    env.writeConvDb('conv-remote-detail', {
+      generations: [
+        { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 70_000, cacheReadTokens: 0, stepIndices: [0] },
+        { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 72_000, cacheReadTokens: 0, stepIndices: [1] }
+      ],
+      steps: [
+        { idx: 0, stepType: 15, status: 3, timings: { createdMs: now - 3 * min, completedMs: now - 3 * min + 500 } },
+        { idx: 1, stepType: 15, status: 3, timings: { createdMs: now - min, completedMs: now - min + 500 } }
+      ]
+    });
+    const remoteDetail = readSessionDetail('conv-remote-detail', { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    const remoteDrop = remoteDetail.events.find((e) => e.type === 'cache_drop');
+    assert.ok(remoteDrop);
+    assert.equal(remoteDrop.cause, 'upstream_eviction');
+
+    // [M7] + [m4] + [m5]: 字符串化/双引号 args 解包、统一命令提取、以及缺省 step_index 顺序步号还原
+    writeFileSync(join(env.configRoot, 'AGENTS.md'), '# Global rules\n' + 'Rule line.\n'.repeat(20), 'utf8');
+    writeFileSync(join(env.configRoot, 'mcp_config.json'), JSON.stringify({ mcpServers: { demo: { command: 'node', args: ['a.js'] } } }), 'utf8');
+    mkdirSync(join(env.configRoot, 'skills', 's1'), { recursive: true });
+    const skillPath = join(env.configRoot, 'skills', 's1', 'SKILL.md');
+    writeFileSync(skillPath, '---\nname: s1\ndescription: s1 desc\n---\n', 'utf8');
+
+    env.upsertSummary({
+      conversationId: 'conv-m7-m5',
+      workspaceUris: [toFileUri(env.workspaceRoot)]
+    });
+    env.writeConvDb('conv-m7-m5', {
+      generations: [
+        { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 20, cacheReadTokens: 0, stepIndices: [1] }
+      ],
+      steps: [
+        { idx: 0, stepType: 14, status: 3, timings: { createdMs: now - 20_000, completedMs: now - 19_000 } },
+        { idx: 1, stepType: 15, status: 3, timings: { createdMs: now - 18_000, completedMs: now - 17_000 } }
+      ]
+    });
+    env.writeTranscript('conv-m7-m5', [
+      // 省略 step_index 验证顺序号 0、1 与 readSessionStepDetail 一致
+      { type: 'USER_INPUT', content: 'hi' },
+      {
+        type: 'PLANNER_RESPONSE',
+        content: 'running',
+        tool_calls: [
+          { name: 'read_file', args: JSON.stringify({ Path: skillPath }) },
+          { name: 'run_command', args: { CommandLine: '"git status"' } },
+          { name: 'run_command', arguments: { CommandLine: "$env:FOO='bar'; & 'C:\\Program Files\\nodejs\\node.exe' -v" } }
+        ]
+      }
+    ]);
+    const detailM7 = readSessionDetail('conv-m7-m5', { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.ok(detailM7.events.some((e) => e.type === 'skill_load' && e.meta?.skillName === 's1'));
+    assert.equal(detailM7.commandActivity.executions[0].program, 'git');
+    assert.equal(detailM7.commandActivity.executions[1].program, 'node');
+
+    // [m2] effectiveLocalPrefix 裁剪时，segments[0].children 之和严格等于 effectiveLocalPrefix
+    const segLocalClipped = detailM7.composition.segments.find((s) => s.key === 'prefixLocal');
+    assert.ok(segLocalClipped);
+    assert.ok(detailM7.composition.localPrefixTokens > 0 && detailM7.composition.localPrefixTokens <= 20);
+    const childrenSum = (segLocalClipped.children || []).reduce((acc, c) => acc + c.tokens, 0);
+    assert.equal(childrenSum, detailM7.composition.localPrefixTokens);
+
+    // effectiveLocalPrefix === 0 时不挂载 children
+    env.writeConvDb('conv-m2-zero', {
+      generations: [
+        { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 10, cacheReadTokens: 0, stepIndices: [1] }
+      ],
+      steps: [
+        { idx: 0, stepType: 14, status: 3, timings: { createdMs: now - 10_000, completedMs: now - 9_000 } },
+        { idx: 1, stepType: 15, status: 3, timings: { createdMs: now - 8_000, completedMs: now - 7_000 } }
+      ]
+    });
+    env.writeTranscript('conv-m2-zero', [
+      { step_index: 0, type: 'USER_INPUT', content: 'A'.repeat(200) },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'B'.repeat(200) }
+    ]);
+    const detailM2Zero = readSessionDetail('conv-m2-zero', { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    const segLocalZero = detailM2Zero.composition.segments.find((s) => s.key === 'prefixLocal');
+    assert.equal(detailM2Zero.composition.localPrefixTokens, 0);
+    assert.equal(segLocalZero.children, undefined);
+
+    // [m5] readSessionStepDetail 能定位无 step_index 字段的行
+    const stepNoIdx = readSessionStepDetail('conv-m7-m5', 1, { appDataDir: env.appDataDir });
+    assert.equal(stepNoIdx.found, true);
+    assert.equal(stepNoIdx.source, 'transcript');
+    assert.equal(stepNoIdx.text, 'running');
+  } finally {
+    try { liveDb?.close(); } catch { /* noop */ }
+    env.cleanup();
+  }
+});
+
+test('session-detail R2 回归: R2-M1 JSON 文件读写编辑行数统计与 R2-M2 屏蔽 PLANNER_RESPONSE 信号', () => {
+  const env = createSessionTestEnv();
+  const now = Date.now();
+  const min = 60 * 1000;
+
+  try {
+    // [R2-M1] write_file / edit_file 操作合法 JSON 内容时不可误解析成对象导致行数归零，同时兼容双引号 JSON 字符串 edits
+    const pkgPath = join(env.workspaceRoot, 'package.json');
+    writeFileSync(pkgPath, '{"a": 1}\n', 'utf8');
+    env.upsertSummary({
+      conversationId: 'conv-r2-m1',
+      workspaceUris: [toFileUri(env.workspaceRoot)]
+    });
+    env.writeConvDb('conv-r2-m1', {
+      generations: [
+        { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 1000, cacheReadTokens: 0, stepIndices: [1] }
+      ],
+      steps: [
+        { idx: 0, stepType: 14, status: 3, timings: { createdMs: now - 10_000, completedMs: now - 9000 } },
+        { idx: 1, stepType: 15, status: 3, timings: { createdMs: now - 8000, completedMs: now - 7000 } }
+      ]
+    });
+    env.writeTranscript('conv-r2-m1', [
+      { step_index: 0, type: 'USER_INPUT', content: 'update json' },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        content: 'updated',
+        tool_calls: [
+          {
+            name: 'write_file',
+            args: {
+              Path: 'package.json',
+              Content: '{\n  "name": "app",\n  "version": "1.0.0"\n}'
+            }
+          },
+          {
+            name: 'edit_file',
+            args: {
+              Path: 'package.json',
+              Target: '{"a": 1}',
+              Replacement: '{\n  "a": 1,\n  "b": 2\n}'
+            }
+          },
+          {
+            name: 'mcp_agy-fast_fast_apply_edits',
+            args: {
+              edits: '"[{\\"path\\":\\"src/a.js\\",\\"hunks\\":[{\\"target\\":\\"a\\",\\"replacement\\":\\"a\\\\nb\\"}]}]"'
+            }
+          }
+        ]
+      }
+    ]);
+
+    const d1 = readSessionDetail('conv-r2-m1', { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    const pkgActivity = d1.fileActivity.find((f) => f.displayPath === 'package.json');
+    assert.ok(pkgActivity);
+    assert.equal(pkgActivity.writes, 1);
+    assert.equal(pkgActivity.edits, 1);
+    assert.equal(pkgActivity.linesAdded, 8, 'write_file(4行) + edit_file(4行) 应累计为 8 行');
+    assert.equal(pkgActivity.linesRemoved, 1, 'edit_file 替换 1 行应累计删除 1 行');
+
+    const fastEditActivity = d1.fileActivity.find((f) => f.displayPath === 'src/a.js');
+    assert.ok(fastEditActivity);
+    assert.equal(fastEditActivity.edits, 1);
+    assert.equal(fastEditActivity.linesAdded, 1);
+    assert.equal(fastEditActivity.linesRemoved, 0);
+
+    // [R2-M2] 会话 A：PLANNER_RESPONSE 正文包含 <USER_SETTINGS_CHANGE> 时不发 settings_change 事件且不屏蔽 unexpectedDrops
+    env.upsertSummary({
+      conversationId: 'conv-r2-m2-settings',
+      workspaceUris: [toFileUri(env.workspaceRoot)]
+    });
+    env.writeConvDb('conv-r2-m2-settings', {
+      generations: [
+        { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 80_000, cacheReadTokens: 0, stepIndices: [0] },
+        { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 85_000, cacheReadTokens: 0, stepIndices: [2] }
+      ],
+      steps: [
+        { idx: 0, stepType: 15, status: 3, timings: { createdMs: now - 3 * min, completedMs: now - 3 * min + 500 } },
+        { idx: 1, stepType: 15, status: 3, timings: { createdMs: now - 2 * min, completedMs: now - 2 * min + 500 } },
+        { idx: 2, stepType: 15, status: 3, timings: { createdMs: now - min, completedMs: now - min + 500 } }
+      ]
+    });
+    env.writeTranscript('conv-r2-m2-settings', [
+      { step_index: 0, type: 'PLANNER_RESPONSE', content: 'gen 0' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: '这里引用了 <USER_SETTINGS_CHANGE> 文本示例' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', content: 'gen 1' }
+    ]);
+
+    const resSettings = readSessionDetail('conv-r2-m2-settings', { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(resSettings.events.some((e) => e.type === 'settings_change'), false);
+    const dropA = resSettings.events.find((e) => e.type === 'cache_drop');
+    assert.ok(dropA);
+    assert.equal(dropA.cause, 'upstream_eviction');
+    assert.equal(resSettings.stats.unexpectedDrops, 1);
+
+    // [R2-M2] 会话 B：两代之间仅含带 media 的 PLANNER_RESPONSE 时不得归因 image_attachment
+    const imgDir = join(env.appDataDir, 'brain', 'conv-r2-m2-media', '.user_uploaded');
+    mkdirSync(imgDir, { recursive: true });
+    const imgPath = join(imgDir, 'generated.png');
+    writeFileSync(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+    env.upsertSummary({
+      conversationId: 'conv-r2-m2-media',
+      workspaceUris: [toFileUri(env.workspaceRoot)]
+    });
+    env.writeConvDb('conv-r2-m2-media', {
+      generations: [
+        { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 80_000, cacheReadTokens: 0, stepIndices: [0] },
+        { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 85_000, cacheReadTokens: 0, stepIndices: [2] }
+      ],
+      steps: [
+        { idx: 0, stepType: 15, status: 3, timings: { createdMs: now - 3 * min, completedMs: now - 3 * min + 500 } },
+        { idx: 1, stepType: 15, status: 3, timings: { createdMs: now - 2 * min, completedMs: now - 2 * min + 500 } },
+        { idx: 2, stepType: 15, status: 3, timings: { createdMs: now - min, completedMs: now - min + 500 } }
+      ]
+    });
+    env.writeTranscript('conv-r2-m2-media', [
+      { step_index: 0, type: 'PLANNER_RESPONSE', content: 'gen 0' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'generated image', media: [{ path: imgPath, mimeType: 'image/png' }] },
+      { step_index: 2, type: 'PLANNER_RESPONSE', content: 'gen 1' }
+    ]);
+
+    const resMedia = readSessionDetail('conv-r2-m2-media', { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    const dropB = resMedia.events.find((e) => e.type === 'cache_drop');
+    assert.ok(dropB);
+    assert.equal(dropB.cause, 'upstream_eviction');
   } finally {
     env.cleanup();
   }

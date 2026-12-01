@@ -12,8 +12,7 @@ import {
   fstatSync,
   openSync,
   readdirSync,
-  readSync,
-  statSync
+  readSync
 } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -25,7 +24,9 @@ import {
 import {
   decodeGenerationMetadata,
   decodeStepTimestampMs,
-  getAntigravityRoot
+  getAntigravityRoot,
+  readConversationSummaries,
+  statSqliteWatermark
 } from './antigravity-db.mjs';
 import { appendEvent, readEvents } from './events.mjs';
 import {
@@ -125,6 +126,7 @@ function sanitizeConversationsMap(rawConvs, now) {
       {
         lastIdx: Number.isInteger(item.lastIdx) ? item.lastIdx : -1,
         lastMtimeMs,
+        lastDbFingerprint: typeof item.lastDbFingerprint === 'string' ? item.lastDbFingerprint : '',
         lastModel: typeof item.lastModel === 'string' ? item.lastModel : '',
         lastCtxTokens: toNonNegInt(item.lastCtxTokens),
         lastRequestMs,
@@ -364,6 +366,7 @@ function inspectTranscriptTailSignals(
 
 function buildUnexpectedDropReason({
   dataDir,
+  workspaceRoot,
   prevModelState,
   gen,
   rowTs,
@@ -378,7 +381,10 @@ function buildUnexpectedDropReason({
 }) {
   const wasteText = extraWasteUsd.toFixed(2);
   try {
-    const prefixChanges = findPrefixChangeBetween(prevModelState.lastRequestMs, rowTs, { dataDir });
+    const prefixChanges = findPrefixChangeBetween(prevModelState.lastRequestMs, rowTs, {
+      dataDir,
+      workspaceRoot
+    });
     const attribution = classifyCacheDrop({
       prevGen: prevModelState,
       currGen: gen,
@@ -493,21 +499,27 @@ export function scanCacheTelemetryOnce({
     const activeCutoff = now - activeWindowMs;
     for (const fileName of rawFiles) {
       const fullPath = join(convDir, fileName);
-      try {
-        const st = statSync(fullPath);
-        if (st.mtimeMs < activeCutoff) continue;
-        candidates.push({
-          convId: fileName.slice(0, -3),
-          fullPath,
-          mtimeMs: st.mtimeMs
-        });
-      } catch {
-        // 忽略瞬态不可访问文件
-      }
+      const wm = statSqliteWatermark(fullPath);
+      if (!wm || wm.mtimeMs < activeCutoff) continue;
+      candidates.push({
+        convId: fileName.slice(0, -3),
+        fullPath,
+        mtimeMs: wm.mtimeMs,
+        fingerprint: wm.fingerprint,
+        walSize: wm.walSize
+      });
     }
 
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const limit = Math.max(1, Math.min(200, Number(maxScanFiles) || 40));
+
+    const workspaceUriByConvId = new Map();
+    for (const s of readConversationSummaries({ appDataDir })) {
+      const firstUri = Array.isArray(s?.workspaceUris) && s.workspaceUris.length > 0 ? s.workspaceUris[0] : '';
+      if (s?.conversationId && firstUri) {
+        workspaceUriByConvId.set(s.conversationId, firstUri);
+      }
+    }
 
     withFileLockSync(`${statsPath}.lock`, () => {
       const state = readRawCacheState(statsPath, now, { throwOnIoError: true });
@@ -520,7 +532,12 @@ export function scanCacheTelemetryOnce({
         if (scannedFiles >= limit) break;
         const existingConv = state.conversations[item.convId];
         const isJustWritten = Math.abs(realNow - item.mtimeMs) <= RECENT_WRITE_GRACE_MS;
-        if (existingConv && item.mtimeMs <= existingConv.lastMtimeMs && !isJustWritten) {
+        if (
+          existingConv &&
+          item.mtimeMs <= existingConv.lastMtimeMs &&
+          (existingConv.lastDbFingerprint ? item.fingerprint === existingConv.lastDbFingerprint : item.walSize === 0) &&
+          !isJustWritten
+        ) {
           continue;
         }
 
@@ -538,8 +555,9 @@ export function scanCacheTelemetryOnce({
             .all(afterIdx);
 
           if (rows.length === 0) {
-            if (existingConv && item.mtimeMs > existingConv.lastMtimeMs) {
-              existingConv.lastMtimeMs = item.mtimeMs;
+            if (existingConv && (item.mtimeMs > existingConv.lastMtimeMs || item.fingerprint !== existingConv.lastDbFingerprint)) {
+              existingConv.lastMtimeMs = Math.max(existingConv.lastMtimeMs || 0, item.mtimeMs);
+              existingConv.lastDbFingerprint = item.fingerprint;
               stateChanged = true;
             }
             continue;
@@ -553,6 +571,7 @@ export function scanCacheTelemetryOnce({
             : {
                 lastIdx: -1,
                 lastMtimeMs: item.mtimeMs,
+                lastDbFingerprint: item.fingerprint,
                 lastModel: '',
                 lastCtxTokens: 0,
                 lastRequestMs: 0,
@@ -649,6 +668,7 @@ export function scanCacheTelemetryOnce({
                         const modelDisplay = formatModelLabel(gen.modelName || modelKey) || modelKey;
                         const reasonText = buildUnexpectedDropReason({
                           dataDir,
+                          workspaceRoot: workspaceUriByConvId.get(item.convId) || undefined,
                           prevModelState,
                           gen,
                           rowTs,
@@ -691,6 +711,7 @@ export function scanCacheTelemetryOnce({
           }
 
           convState.lastMtimeMs = Math.max(convState.lastMtimeMs || 0, item.mtimeMs);
+          convState.lastDbFingerprint = item.fingerprint;
           state.conversations[item.convId] = convState;
         } catch {
           // 单个会话库损坏或被占锁时 Fail-Open 跳过，不影响其他会话

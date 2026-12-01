@@ -1293,6 +1293,12 @@
   gap: 6px;
 }
 
+.tg-ctx-tl-wrap {
+  position: relative;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
 .tg-ctx-tl-viewport {
   position: relative;
   border: 1px solid var(--tg-v-border-soft);
@@ -1306,6 +1312,16 @@
 
 .tg-ctx-tl-viewport.is-fit {
   overflow-x: hidden;
+}
+
+.tg-ctx-tl-viewport.is-fit .tg-ctx-tl-bars,
+.tg-ctx-tl-viewport.is-fit .tg-ctx-tl-labels {
+  gap: 1px;
+}
+
+.tg-ctx-tl-viewport.is-fit .tg-ctx-tl-col,
+.tg-ctx-tl-viewport.is-fit .tg-ctx-tl-lbl {
+  min-inline-size: 0;
 }
 
 .tg-ctx-tl-canvas {

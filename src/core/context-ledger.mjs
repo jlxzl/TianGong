@@ -16,7 +16,7 @@ import {
   readSync,
   statSync
 } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   atomicWriteFileSync,
   readFileSyncWithRetry,
@@ -26,7 +26,8 @@ import {
   getAntigravityRoot,
   readConversationGenerations,
   readConversationSteps,
-  readConversationSummaries
+  readConversationSummaries,
+  statSqliteWatermark
 } from './antigravity-db.mjs';
 import {
   CACHE_DROP_CAUSES,
@@ -34,10 +35,12 @@ import {
   CONTEXT_LEDGER_VERSION,
   INSIGHTS_SCHEMA_VERSION,
   clampInt,
+  extractCommandProgram,
   formatLocalDateKey,
   parseWorkspaceUri,
   sanitizeInsightsRange,
-  sanitizeInsightsSort
+  sanitizeInsightsSort,
+  unwrapJsonString
 } from './insights-contract.mjs';
 import {
   estimateColdStartCostUsd,
@@ -45,6 +48,7 @@ import {
   formatModelLabel,
   normalizeModelId
 } from './models.mjs';
+import { classifyCacheDrop } from './prefix-fingerprint.mjs';
 import { getPluginDataDir } from './settings.mjs';
 
 export const DEFAULT_LEDGER_POLL_INTERVAL_MS = 60 * 1000;
@@ -79,19 +83,6 @@ const IGNORED_SLASH_COMMANDS = new Set([
   'reset',
   'model'
 ]);
-const SHELL_COMMAND_WRAPPERS = new Set([
-  'env',
-  'sudo',
-  'doas',
-  'command',
-  'exec',
-  'time',
-  'nohup',
-  'nice',
-  'stdbuf',
-  'timeout'
-]);
-const WRAPPER_VALUE_FLAGS = new Set(['-u', '-g', '-C', '-S', '-n', '-s', '-k', '-f', '-o', '-i', '-e']);
 
 /**
  * 获取跨会话账本持久化路径（${PLUGIN_DATA}/context-ledger.json）
@@ -361,6 +352,7 @@ function sanitizeConversationRecord(convId, raw, cutoffDateKey) {
     title: typeof raw.title === 'string' ? raw.title : '',
     workspaceName: typeof raw.workspaceName === 'string' ? raw.workspaceName : '',
     workspacePath: typeof raw.workspacePath === 'string' ? raw.workspacePath : '',
+    workspaceUri: typeof raw.workspaceUri === 'string' ? raw.workspaceUri : '',
     model: typeof raw.model === 'string' ? raw.model : '',
     modelLabel: typeof raw.modelLabel === 'string' ? raw.modelLabel : '',
     status: typeof raw.status === 'string' ? raw.status : '',
@@ -372,6 +364,7 @@ function sanitizeConversationRecord(convId, raw, cutoffDateKey) {
     lastGenIdx: Number.isInteger(raw.lastGenIdx) ? raw.lastGenIdx : -1,
     lastStepIdx: Number.isInteger(raw.lastStepIdx) ? raw.lastStepIdx : -1,
     lastMtimeMs: toNonNegInt(raw.lastMtimeMs),
+    lastDbFingerprint: typeof raw.lastDbFingerprint === 'string' ? raw.lastDbFingerprint : '',
     lastTranscriptSize: toNonNegInt(raw.lastTranscriptSize),
     lastTranscriptOffset: toNonNegInt(raw.lastTranscriptOffset),
     stepsCount: toNonNegInt(raw.stepsCount),
@@ -438,7 +431,8 @@ function sanitizeWatermarksMap(raw) {
       m: toNonNegInt(w.m),
       g: Number.isInteger(w.g) ? w.g : -1,
       s: Number.isInteger(w.s) ? w.s : -1,
-      t: toNonNegInt(w.t)
+      t: toNonNegInt(w.t),
+      f: typeof w.f === 'string' ? w.f : ''
     };
   }
   return out;
@@ -464,7 +458,8 @@ function pruneConversationsWithWatermarks(rawConvs, rawWatermarks, cutoffDateKey
         m: evictedConv.lastMtimeMs,
         g: evictedConv.lastGenIdx,
         s: evictedConv.lastStepIdx,
-        t: evictedConv.lastTranscriptOffset
+        t: evictedConv.lastTranscriptOffset,
+        f: evictedConv.lastDbFingerprint || ''
       };
     }
     kept.length = MAX_STORED_CONVERSATIONS;
@@ -543,24 +538,6 @@ function recordBucketSession(bucket, convId) {
   }
 }
 
-function unwrapJsonString(val) {
-  if (typeof val !== 'string') return val;
-  const trimmed = val.trim();
-  if (!trimmed) return '';
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith('[') && trimmed.endsWith(']')) ||
-    (trimmed.startsWith('{') && trimmed.endsWith('}'))
-  ) {
-    try {
-      return JSON.parse(trimmed);
-    } catch {
-      return val;
-    }
-  }
-  return val;
-}
-
 function parseToolArgsObject(raw) {
   const unwrapped = unwrapJsonString(raw);
   if (unwrapped && typeof unwrapped === 'object' && !Array.isArray(unwrapped)) {
@@ -612,129 +589,6 @@ function extractSkillsFromUserInput(text) {
   }
 
   return Array.from(found);
-}
-
-function normalizeProgramName(token) {
-  if (!token || typeof token !== 'string') return '';
-  let clean = token.trim().replace(/^['"]|['"]$/g, '');
-  if (!clean) return '';
-  const sepIdx = Math.max(clean.lastIndexOf('/'), clean.lastIndexOf('\\'));
-  if (sepIdx >= 0) clean = clean.slice(sepIdx + 1);
-  clean = clean.replace(/\.(?:exe|cmd|bat|ps1|sh)$/i, '');
-  clean = clean.replace(/[;,]+$/, '').trim().toLowerCase();
-  if (!clean || /^[;|&<>()]+$/.test(clean)) return '';
-  return clean;
-}
-
-function stripLeadingControlSegments(cmd) {
-  let rest = cmd.trimStart();
-  for (let i = 0; i < 8; i++) {
-    // 剥离 PowerShell 调用前缀 &
-    if (rest.startsWith('&') && !rest.startsWith('&&')) {
-      rest = rest.slice(1).trimStart();
-      continue;
-    }
-    // 剥离 PowerShell 变量赋值 $env:KEY=...; 或 $var=...;
-    const pwshAssign = /^\$(?:env:)?[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z0-9_]+)?\s*=\s*(?:"[^"]*"|'[^']*'|[^\s;]+)\s*;\s*/i.exec(rest);
-    if (pwshAssign) {
-      rest = rest.slice(pwshAssign[0].length).trimStart();
-      continue;
-    }
-    // 剥离前导 cd / Set-Location 目录切换段（后接 && 或 ;）
-    const cdMatch = /^(?:cd|Set-Location|sl)\s+(?:-Path\s+|-LiteralPath\s+|-[PL]\s+)?(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s*(?:&&|;)\s*/i.exec(rest);
-    if (cdMatch) {
-      rest = rest.slice(cdMatch[0].length).trimStart();
-      continue;
-    }
-    // 剥离 Unix 风格前导环境变量 FOO=bar BAZ="x y"
-    const envAssign = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)\s+/.exec(rest);
-    if (envAssign) {
-      rest = rest.slice(envAssign[0].length).trimStart();
-      continue;
-    }
-    break;
-  }
-  return rest;
-}
-
-function readNextCommandToken(text) {
-  const trimmed = text.trimStart();
-  if (!trimmed) return null;
-  const first = trimmed[0];
-  if (first === '"' || first === "'") {
-    const closeIdx = trimmed.indexOf(first, 1);
-    if (closeIdx > 0) {
-      return {
-        token: trimmed.slice(1, closeIdx),
-        rest: trimmed.slice(closeIdx + 1)
-      };
-    }
-  }
-  // 兼容 Windows 未加引号的含空格可执行路径（如 C:\Program Files\nodejs\node.exe）
-  const winExeMatch = /^([A-Za-z]:[\\/][^;|&]*?\.(?:exe|cmd|bat|ps1))(?=\s|[;|&]|$)/i.exec(trimmed);
-  if (winExeMatch) {
-    return {
-      token: winExeMatch[1],
-      rest: trimmed.slice(winExeMatch[0].length)
-    };
-  }
-  const match = /^([^\s;|&]+)/.exec(trimmed);
-  if (!match) return null;
-  return {
-    token: match[1],
-    rest: trimmed.slice(match[0].length)
-  };
-}
-
-/**
- * 从命令行文本中提取规范化命令程序名（剥离环境变量、cd 前缀、包装器与路径前缀）
- */
-function extractCommandProgram(rawCommand) {
-  const unwrapped = unwrapJsonString(rawCommand);
-  if (typeof unwrapped !== 'string') return '';
-  let rest = stripLeadingControlSegments(unwrapped);
-  if (!rest) return '';
-
-  for (let guard = 0; guard < 12; guard++) {
-    rest = stripLeadingControlSegments(rest);
-    const parsed = readNextCommandToken(rest);
-    if (!parsed) return '';
-    const prog = normalizeProgramName(parsed.token);
-    if (!prog) return '';
-
-    if (SHELL_COMMAND_WRAPPERS.has(prog)) {
-      let inner = parsed.rest.trimStart();
-      // 跳过包装器自身参数及环境变量
-      for (let argGuard = 0; argGuard < 10; argGuard++) {
-        inner = stripLeadingControlSegments(inner);
-        const flagToken = readNextCommandToken(inner);
-        if (!flagToken) break;
-        if (flagToken.token === '--') {
-          inner = flagToken.rest.trimStart();
-          continue;
-        }
-        if (flagToken.token.startsWith('-')) {
-          inner = flagToken.rest.trimStart();
-          if (!flagToken.token.includes('=') && WRAPPER_VALUE_FLAGS.has(flagToken.token)) {
-            const valToken = readNextCommandToken(inner);
-            if (valToken) inner = valToken.rest.trimStart();
-          }
-          continue;
-        }
-        if (prog === 'timeout' && /^\d+[smhd]?$/i.test(flagToken.token)) {
-          inner = flagToken.rest.trimStart();
-          continue;
-        }
-        break;
-      }
-      if (inner) {
-        rest = inner;
-        continue;
-      }
-    }
-    return prog;
-  }
-  return '';
 }
 
 function extractProgramsFromToolCall(toolName, args) {
@@ -906,29 +760,89 @@ function readPrefixFingerprintChanges(dataDir) {
   }
 }
 
-function matchPrefixDropCause(prefixChanges, startMs, endMs, workspacePath) {
-  if (!Array.isArray(prefixChanges) || prefixChanges.length === 0) return null;
-  const lo = Math.max(0, (Number(startMs) || 0) - 5000);
-  const hi = (Number(endMs) || 0) + 5000;
-  const normWs = workspacePath ? workspacePath.toLowerCase() : '';
+function normalizeLocalFilePath(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return '';
+  let normalized = resolve(rawPath.trim()).replace(/\\/g, '/');
+  const drive = normalized.match(/^([A-Za-z]):(\/.*|$)/);
+  if (drive) {
+    normalized = `${drive[1].toUpperCase()}:${drive[2] || '/'}`;
+  }
+  if (normalized.length > 1 && !/^[A-Za-z]:\/$/.test(normalized)) {
+    normalized = normalized.replace(/\/+$/, '');
+  }
+  return normalized;
+}
+
+function isPathInsideLocalRoot(filePath, rootPath) {
+  if (!filePath || !rootPath) return false;
+  const isWin = process.platform === 'win32';
+  const f = isWin ? filePath.toLowerCase() : filePath;
+  const r = isWin ? rootPath.toLowerCase() : rootPath;
+  if (f === r) return true;
+  const prefix = r.endsWith('/') ? r : `${r}/`;
+  return f.startsWith(prefix);
+}
+
+function resolveLocalWorkspaceFilter(workspaceFilter) {
+  if (typeof workspaceFilter !== 'string') return '';
+  const trimmed = workspaceFilter.trim();
+  if (!trimmed || /^(?:vscode-remote|ssh):\/\//i.test(trimmed)) return '';
+  const decoded = /^file:\/\//i.test(trimmed) ? parseWorkspaceUri(trimmed).path : trimmed;
+  if (!decoded) return '';
+  return normalizeLocalFilePath(decoded);
+}
+
+function filterPrefixChangesForWindow(prefixChanges, startMs, endMs, workspaceFilter) {
+  if (!Array.isArray(prefixChanges) || prefixChanges.length === 0) return [];
+  const startNum = Number(startMs);
+  const endNum = Number(endMs);
+  const hasStart = Number.isFinite(startNum) && startNum > 0;
+  const hasEnd = Number.isFinite(endNum) && endNum > 0;
+  if (!hasStart && !hasEnd) return [];
+
+  const a = hasStart ? startNum : endNum;
+  const b = hasEnd ? endNum : startNum;
+  const lo = Math.min(a, b) - 5000;
+  const hi = Math.max(a, b) + 5000;
+
+  const hasWorkspaceFilter = typeof workspaceFilter === 'string' && workspaceFilter.trim().length > 0;
+  const isRemote = hasWorkspaceFilter && /^(?:vscode-remote|ssh):\/\//i.test(workspaceFilter.trim());
+  const wsNorm = hasWorkspaceFilter && !isRemote ? resolveLocalWorkspaceFilter(workspaceFilter) : '';
+
+  const matched = [];
   for (const ch of prefixChanges) {
     if (!ch || typeof ch !== 'object') continue;
     const at = Number(ch.detectedAtMs || 0);
     if (!Number.isFinite(at) || at < lo || at > hi) continue;
-    const displayPath = String(ch.displayPath || ch.path || '').toLowerCase();
-    // 若变更发生在明确其他工作区且未命中当前工作区，过滤跳过
-    if (normWs && displayPath.includes('<workspace>') && ch.workspacePath) {
-      if (String(ch.workspacePath).toLowerCase() !== normWs) continue;
+
+    const displayPath = typeof ch.displayPath === 'string' ? ch.displayPath.trim() : '';
+    const isWorkspaceItem = displayPath.startsWith('<workspace>/');
+    if (isWorkspaceItem) {
+      if (hasWorkspaceFilter) {
+        if (isRemote || !wsNorm || typeof ch.path !== 'string' || !ch.path.trim()) continue;
+        if (!isPathInsideLocalRoot(normalizeLocalFilePath(ch.path), wsNorm)) continue;
+      }
+      matched.push(ch);
+      continue;
     }
-    if (ch.kind === 'rule') return 'prefix_rule_changed';
-    if (ch.kind === 'skill') return 'prefix_skill_changed';
-    if (ch.kind === 'plugin') return 'prefix_plugin_changed';
-    if (ch.kind === 'mcp') return 'prefix_mcp_changed';
+
+    // 仅对非 <workspace>/ 项兼容缺省 path/changeType 的最小测试夹具
+    matched.push({
+      ...ch,
+      path: ch.path || ch.displayPath,
+      changeType: ch.changeType || 'modified'
+    });
   }
-  return null;
+  return matched;
 }
 
 function inspectTranscriptTailForSignals(convId, { appDataDir, prevStepIdx = null, curStepIdx = null } = {}) {
+  const empty = {
+    serverRestart: false,
+    compaction: false,
+    settingsChange: false,
+    hasNewImage: false
+  };
   const transcriptPath = join(
     getAntigravityRoot(appDataDir),
     'brain',
@@ -938,7 +852,7 @@ function inspectTranscriptTailForSignals(convId, { appDataDir, prevStepIdx = nul
     'transcript.jsonl'
   );
   if (!existsSync(transcriptPath)) {
-    return { reason: '', hasNewImage: false };
+    return empty;
   }
 
   let fd = null;
@@ -946,7 +860,7 @@ function inspectTranscriptTailForSignals(convId, { appDataDir, prevStepIdx = nul
   try {
     fd = openSync(transcriptPath, 'r');
     const st = fstatSync(fd);
-    if (!st.size) return { reason: '', hasNewImage: false };
+    if (!st.size) return empty;
     const readBytes = Math.min(st.size, TRANSCRIPT_TAIL_BYTES);
     const offset = st.size - readBytes;
     const buf = Buffer.allocUnsafe(readBytes);
@@ -957,20 +871,22 @@ function inspectTranscriptTailForSignals(convId, { appDataDir, prevStepIdx = nul
       text = firstNl >= 0 ? text.slice(firstNl + 1) : '';
     }
   } catch {
-    return { reason: '', hasNewImage: false };
+    return empty;
   } finally {
     if (fd !== null) {
       try { closeSync(fd); } catch { /* noop */ }
     }
   }
 
-  if (!text) return { reason: '', hasNewImage: false };
+  if (!text) return empty;
   const lines = text.split(/\r?\n/).filter((ln) => ln.trim());
   const tailLines = lines.slice(-60);
   const minStep = Number.isInteger(prevStepIdx) ? prevStepIdx : -1;
   const maxStep = Number.isInteger(curStepIdx) ? curStepIdx : Infinity;
 
-  let reason = '';
+  let serverRestart = false;
+  let compaction = false;
+  let settingsChange = false;
   let hasNewImage = false;
 
   for (const line of tailLines) {
@@ -982,22 +898,22 @@ function inspectTranscriptTailForSignals(convId, { appDataDir, prevStepIdx = nul
     }
     if (!entry || typeof entry !== 'object') continue;
 
-    if (Number.isInteger(entry.step_index) && Number.isInteger(curStepIdx)) {
+    if (Number.isInteger(entry.step_index)) {
       if (entry.step_index <= minStep || entry.step_index > maxStep) {
         continue;
       }
     }
 
+    const typeUpper = String(entry.type || '').toUpperCase();
+    if (typeUpper === 'CHECKPOINT' || typeUpper === 'COMPACTION' || typeUpper === 'SUMMARY') {
+      compaction = true;
+      continue;
+    }
+    if (typeUpper === 'PLANNER_RESPONSE') continue;
+
     if (Array.isArray(entry.media) && entry.media.length > 0) {
       hasNewImage = true;
     }
-
-    const typeUpper = String(entry.type || '').toUpperCase();
-    if (typeUpper === 'CHECKPOINT' || typeUpper === 'COMPACTION' || typeUpper === 'SUMMARY') {
-      reason = 'compaction';
-      break;
-    }
-    if (typeUpper === 'PLANNER_RESPONSE') continue;
 
     const bodyText = [entry.content, entry.text, entry.user_input, entry.message]
       .filter((v) => typeof v === 'string' && v)
@@ -1005,20 +921,17 @@ function inspectTranscriptTailForSignals(convId, { appDataDir, prevStepIdx = nul
     if (!bodyText) continue;
 
     if (/server restart|stopped due to server restart/i.test(bodyText)) {
-      reason = 'server_restart';
-      break;
+      serverRestart = true;
     }
     if (/\/compact\b|resuming from a compaction|context compacted|conversation summary/i.test(bodyText)) {
-      reason = 'compaction';
-      break;
+      compaction = true;
     }
     if (/<USER_SETTINGS_CHANGE>/i.test(bodyText)) {
-      reason = 'settings_change';
-      break;
+      settingsChange = true;
     }
   }
 
-  return { reason, hasNewImage };
+  return { serverRestart, compaction, settingsChange, hasNewImage };
 }
 
 function parseEntryTimestampMs(entry, stepTimestampMap, fallbackTs) {
@@ -1241,6 +1154,13 @@ function syncSummaryIntoConv(convState, summary, childCount) {
       changed = true;
     }
   }
+  const firstUri = Array.isArray(summary.workspaceUris) && summary.workspaceUris.length > 0
+    ? String(summary.workspaceUris[0] || '').trim()
+    : '';
+  if (firstUri && firstUri !== convState.workspaceUri) {
+    convState.workspaceUri = firstUri;
+    changed = true;
+  }
   if (summary.status !== convState.status) {
     convState.status = summary.status;
     changed = true;
@@ -1285,6 +1205,7 @@ function createEmptyConvState(convId) {
     title: '',
     workspaceName: '',
     workspacePath: '',
+    workspaceUri: '',
     model: '',
     modelLabel: '',
     status: '',
@@ -1296,6 +1217,7 @@ function createEmptyConvState(convId) {
     lastGenIdx: -1,
     lastStepIdx: -1,
     lastMtimeMs: 0,
+    lastDbFingerprint: '',
     lastTranscriptSize: 0,
     lastTranscriptOffset: 0,
     stepsCount: 0,
@@ -1367,18 +1289,15 @@ export function scanContextLedgerOnce({
 
     for (const fileName of rawFiles) {
       const fullPath = join(convDir, fileName);
-      try {
-        const st = statSync(fullPath);
-        const mtimeMs = Math.floor(st.mtimeMs);
-        if (mtimeMs < activeCutoff) continue;
-        candidates.push({
-          convId: fileName.slice(0, -3),
-          fullPath,
-          mtimeMs
-        });
-      } catch {
-        // 忽略瞬态不可访问文件
-      }
+      const wm = statSqliteWatermark(fullPath);
+      if (!wm || wm.mtimeMs < activeCutoff) continue;
+      candidates.push({
+        convId: fileName.slice(0, -3),
+        fullPath,
+        mtimeMs: wm.mtimeMs,
+        fingerprint: wm.fingerprint,
+        walSize: wm.walSize
+      });
     }
 
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
@@ -1410,9 +1329,14 @@ export function scanContextLedgerOnce({
         const existingConv = state.conversations[item.convId];
         const prevWatermark = !existingConv ? state.watermarks[item.convId] : null;
         const prevMtimeMs = existingConv ? existingConv.lastMtimeMs : (prevWatermark ? prevWatermark.m : 0);
+        const prevFp = existingConv ? existingConv.lastDbFingerprint : (prevWatermark ? prevWatermark.f : '');
         const hasHistory = Boolean(existingConv || prevWatermark);
         const isJustWritten = Math.abs(realNow - item.mtimeMs) <= RECENT_WRITE_GRACE_MS;
-        const dbDirty = !hasHistory || item.mtimeMs > prevMtimeMs || isJustWritten;
+        const dbDirty =
+          !hasHistory ||
+          item.mtimeMs > prevMtimeMs ||
+          (prevFp ? item.fingerprint !== prevFp : item.walSize > 0) ||
+          isJustWritten;
 
         const transcriptPath = join(rootDir, 'brain', item.convId, '.system_generated', 'logs', 'transcript.jsonl');
         let transcriptSize = 0;
@@ -1439,6 +1363,7 @@ export function scanContextLedgerOnce({
             convState.lastGenIdx = prevWatermark.g;
             convState.lastStepIdx = prevWatermark.s;
             convState.lastTranscriptOffset = prevWatermark.t;
+            convState.lastDbFingerprint = prevWatermark.f || '';
             delete state.watermarks[item.convId];
           }
         }
@@ -1489,8 +1414,13 @@ export function scanContextLedgerOnce({
           }
 
           convState.stepsCount = Math.max(convState.dbStepsCount, toNonNegInt(summary?.stepCount));
-          if (item.mtimeMs > convState.lastMtimeMs) {
-            convState.lastMtimeMs = item.mtimeMs;
+          const nextMtimeMs = Math.max(convState.lastMtimeMs, item.mtimeMs);
+          if (nextMtimeMs !== convState.lastMtimeMs) {
+            convState.lastMtimeMs = nextMtimeMs;
+            stateChanged = true;
+          }
+          if (item.fingerprint !== convState.lastDbFingerprint) {
+            convState.lastDbFingerprint = item.fingerprint;
             stateChanged = true;
           }
         }
@@ -1601,23 +1531,24 @@ export function scanContextLedgerOnce({
                     prevStepIdx: prevModelState.lastStepIdx,
                     curStepIdx: stepIdx
                   });
-                  const prefixCause = matchPrefixDropCause(
+                  const matchedChanges = filterPrefixChangesForWindow(
                     prefixChanges,
                     prevModelState.lastRequestMs,
                     rowTs,
-                    convState.workspacePath
+                    convState.workspaceUri || convState.workspacePath
                   );
-
-                  let cause = 'upstream_eviction';
-                  if (signals.reason) {
-                    cause = signals.reason;
-                  } else if (prefixCause) {
-                    cause = prefixCause;
-                  } else if (idleMinutes >= unexpectedDropMaxIdleMinutes) {
-                    cause = 'idle_ttl';
-                  } else if (signals.hasNewImage) {
-                    cause = 'image_attachment';
-                  }
+                  const attribution = classifyCacheDrop({
+                    prevGen: prevModelState,
+                    currGen: gen,
+                    prevTsMs: prevModelState.lastRequestMs,
+                    currTsMs: rowTs,
+                    idleMinutes,
+                    transcriptSignals: signals,
+                    prefixChanges: matchedChanges,
+                    minDropCtxTokens,
+                    unexpectedDropMaxIdleMinutes
+                  });
+                  const cause = attribution.cause;
 
                   convState.lastDropCause = cause;
                   if (!EXPECTED_DROP_CAUSES.has(cause)) {
@@ -2379,6 +2310,7 @@ export function startContextLedgerMonitor({
   getSettings,
   intervalMs = DEFAULT_LEDGER_POLL_INTERVAL_MS,
   initialDelayMs = DEFAULT_LEDGER_INITIAL_DELAY_MS,
+  beforeScan,
   onUpdate
 } = {}) {
   let stopped = false;
@@ -2414,7 +2346,16 @@ export function startContextLedgerMonitor({
 
     pendingForce = Boolean(force);
     inFlight = Promise.resolve()
-      .then(() => scanContextLedgerOnce({ dataDir, appDataDir, now }))
+      .then(() => {
+        if (typeof beforeScan === 'function') {
+          try {
+            beforeScan({ now });
+          } catch {
+            // Fail-Open：忽略扫描前回调异常
+          }
+        }
+        return scanContextLedgerOnce({ dataDir, appDataDir, now });
+      })
       .then((res) => {
         const shouldNotify = Boolean(!stopped && res?.ok && (res.changed || pendingForce));
         pendingForce = false;

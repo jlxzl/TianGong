@@ -152,6 +152,10 @@ function toSafeNum(val: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function fmtPct(val: unknown): string {
+  return typeof val === 'number' && Number.isFinite(val) ? `${val.toFixed(1)}%` : '--';
+}
+
 function sanitizeRange(raw: unknown): InsightsRange {
   return raw === '1d' || raw === '30d' ? raw : '7d';
 }
@@ -561,6 +565,9 @@ export function mountInsightsOverview(
       if (!val) continue;
       if (val === selectedWorkspace || ws.name === selectedWorkspace) {
         matchedSelected = true;
+        if (ws.name === selectedWorkspace && val !== selectedWorkspace) {
+          selectedWorkspace = val;
+        }
       }
       const opt = createEl(
         doc,
@@ -657,11 +664,11 @@ export function mountInsightsOverview(
       'accent'
     );
 
-    const hitText = kpi.cacheHitRatePct !== null ? `${kpi.cacheHitRatePct.toFixed(1)}%` : '--';
+    const hitText = fmtPct(kpi.cacheHitRatePct);
     const hasDrops = kpi.unexpectedDrops > 0;
     const cacheTone = hasDrops
       ? 'danger'
-      : (kpi.cacheHitRatePct !== null
+      : (typeof kpi.cacheHitRatePct === 'number' && Number.isFinite(kpi.cacheHitRatePct)
           ? (kpi.cacheHitRatePct < 70 ? 'warn' : 'ok')
           : undefined);
     const dropSummary = hasDrops
@@ -891,7 +898,7 @@ export function mountInsightsOverview(
       btn.setAttribute('data-rank-name', item.name);
       btn.setAttribute('aria-pressed', String(isSelected));
       btn.classList.toggle('is-active', isSelected);
-      btn.title = `${item.name}：${formatExactInt(item.count)} 次（占比 ${item.sharePct.toFixed(1)}%）${item.extra ? ` · ${item.extra}` : ''}，点击筛选关联会话`;
+      btn.title = `${item.name}：${formatExactInt(item.count)} 次（占比 ${toSafeNum(item.sharePct, 0).toFixed(1)}%）${item.extra ? ` · ${item.extra}` : ''}，点击筛选关联会话`;
 
       const rowTop = createEl(doc, 'span', 'tg-ov-rank-top');
       const nameWrap = createEl(doc, 'span', 'tg-ov-rank-name-wrap');
@@ -899,7 +906,7 @@ export function mountInsightsOverview(
       nameWrap.appendChild(createEl(doc, 'span', 'tg-ov-rank-name', item.name));
 
       const statWrap = createEl(doc, 'span', 'tg-ov-rank-stat');
-      statWrap.textContent = `${formatExactInt(item.count)} 次 · ${item.sharePct.toFixed(1)}%`;
+      statWrap.textContent = `${formatExactInt(item.count)} 次 · ${toSafeNum(item.sharePct, 0).toFixed(1)}%`;
 
       rowTop.appendChild(nameWrap);
       rowTop.appendChild(statWrap);
@@ -911,7 +918,8 @@ export function mountInsightsOverview(
 
       const barTrack = createEl(doc, 'span', 'tg-ov-rank-bar-track');
       const barFill = createEl(doc, 'span', 'tg-ov-rank-bar-fill');
-      const widthPct = item.sharePct > 0 ? Math.min(100, Math.max(4, item.sharePct)) : 0;
+      const safeShare = toSafeNum(item.sharePct, 0);
+      const widthPct = safeShare > 0 ? Math.min(100, Math.max(4, safeShare)) : 0;
       barFill.style.width = `${widthPct}%`;
       barTrack.appendChild(barFill);
       btn.appendChild(barTrack);
@@ -996,7 +1004,7 @@ export function mountInsightsOverview(
         doc,
         'span',
         'tg-ov-donut-val',
-        `${formatTokens(slice.tokens)} (${slice.sharePct.toFixed(1)}%)`
+        `${formatTokens(slice.tokens)} (${toSafeNum(slice.sharePct, 0).toFixed(1)}%)`
       );
       row.appendChild(left);
       row.appendChild(right);
@@ -1037,7 +1045,7 @@ export function mountInsightsOverview(
       top.appendChild(createEl(doc, 'span', 'tg-ov-model-cost', formatUsd(m.estimatedCostUsd)));
       row.appendChild(top);
 
-      const hitStr = m.cacheHitRatePct !== null ? `${m.cacheHitRatePct.toFixed(1)}%` : '--';
+      const hitStr = fmtPct(m.cacheHitRatePct);
       const meta = createEl(
         doc,
         'div',
@@ -1153,10 +1161,8 @@ export function mountInsightsOverview(
 
     // 第 4 行：轮次 / Token / 缓存命中 / 费用 / 最近活跃 / 跳转指示
     const metrics = createEl(doc, 'span', 'tg-ov-session-metrics');
-    const hitRateStr = cardData.cacheHitRatePct !== null
-      ? `${cardData.cacheHitRatePct.toFixed(1)}%`
-      : '--';
-    const billedTotal = cardData.totalInputTokens + cardData.outputTokens;
+    const hitRateStr = fmtPct(cardData.cacheHitRatePct);
+    const billedTotal = toSafeNum(cardData.totalInputTokens, 0) + toSafeNum(cardData.outputTokens, 0);
 
     metrics.appendChild(
       createEl(doc, 'span', 'tg-ov-metric', `${formatExactInt(cardData.turnsCount)} 轮 · ${formatExactInt(cardData.stepsCount)} 步`)
@@ -1356,7 +1362,7 @@ export function mountInsightsOverview(
     syncWorkspaceSelect(data.workspaces || []);
 
     // 1. KPI 概览栏
-    bodyWrap.appendChild(renderKpiSection(data.kpi));
+    bodyWrap.appendChild(renderKpiSection(data.kpi || buildEmptyOverview(currentRange, sort).kpi));
 
     // 2. 7 天用量柱状图 + 8 周活跃热力图
     const chartsGrid = createEl(doc, 'div', 'tg-ov-charts-grid');

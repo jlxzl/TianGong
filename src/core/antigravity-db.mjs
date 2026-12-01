@@ -39,6 +39,46 @@ export const READ_ONLY_OR_SANDBOX_SUBAGENTS = Object.freeze(new Set([
 ]));
 
 export const MONITOR_NAME_REGEX = /^(?:swarm[-_])?monitor(?:[-_]?\d+)?$/i;
+const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
+
+function isSafeConversationId(conversationId) {
+  if (typeof conversationId !== 'string') return false;
+  if (CONTROL_CHAR_REGEX.test(conversationId)) return false;
+  const trimmed = conversationId.trim();
+  if (!trimmed || trimmed.length > 200) return false;
+  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..')) return false;
+  return true;
+}
+
+/**
+ * 统计 SQLite 主库与伴生 WAL 日志的组合水位（mtimeMs 取最大值，fingerprint 同时编码主库与 WAL 尺寸）
+ */
+export function statSqliteWatermark(dbPath) {
+  if (!dbPath || typeof dbPath !== 'string') return null;
+  let dbSt = null;
+  try {
+    dbSt = statSync(dbPath);
+  } catch {
+    return null;
+  }
+  let walSt = null;
+  try {
+    walSt = statSync(`${dbPath}-wal`);
+  } catch {
+    // 无伴生 WAL 文件属正常情况
+  }
+  const dbMtimeMs = Math.floor(dbSt.mtimeMs || 0);
+  const dbSize = Math.max(0, Math.floor(dbSt.size || 0));
+  const walSize = walSt ? Math.max(0, Math.floor(walSt.size || 0)) : 0;
+  // 只读打开 WAL 库时 SQLite 可能生成 0 字节 -wal 占位文件，仅在 walSize > 0 时计入 WAL 时间戳
+  const walMtimeMs = walSt && walSize > 0 ? Math.floor(walSt.mtimeMs || 0) : 0;
+  return {
+    mtimeMs: Math.max(dbMtimeMs, walMtimeMs),
+    dbSize,
+    walSize,
+    fingerprint: `${dbMtimeMs}:${dbSize}|${walMtimeMs}:${walSize}`
+  };
+}
 
 export function getAntigravityRoot(overrideRoot) {
   if (overrideRoot && typeof overrideRoot === 'string') return overrideRoot;
@@ -65,8 +105,13 @@ export function getDefaultQuotaSamplesPath(optionsOrAppDataDir) {
 function openReadOnlyDb(dbPath) {
   if (!dbPath || !existsSync(dbPath)) return null;
   const db = new DatabaseSync(dbPath, { readOnly: true });
-  db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=500;');
-  return db;
+  try {
+    db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=500;');
+    return db;
+  } catch (err) {
+    try { db.close(); } catch { /* noop */ }
+    throw err;
+  }
 }
 
 function getTableColumns(db, tableName) {
@@ -182,15 +227,15 @@ export function decodeGenerationMetadata(bytes) {
   const modelName = stringField(chat, 21) || stringField(chat, 19);
   const rawModelEnum = firstField(chat, 3, null);
   const modelEnum = typeof rawModelEnum === 'number' && Number.isFinite(rawModelEnum) ? rawModelEnum : null;
-  const inputTokens = firstField(usage, 2, 0) || 0;
-  const outputTokens = firstField(usage, 3, 0) || 0;
-  const cacheReadTokens = firstField(usage, 5, 0) || 0;
+  const inputTokens = Math.max(0, Number(firstField(usage, 2, 0)) || 0);
+  const outputTokens = Math.max(0, Number(firstField(usage, 3, 0)) || 0);
+  const cacheReadTokens = Math.max(0, Number(firstField(usage, 5, 0)) || 0);
   const thinkingTokens = Math.max(0, Number(firstField(usage, 9, 0)) || 0);
   const answerTokens = Math.max(0, Number(firstField(usage, 10, 0)) || 0);
   const hasUsage = usage.has(2) || usage.has(5);
   const providerInputTokens = hasUsage ? inputTokens + cacheReadTokens : null;
-  const contextUsedTokens = firstField(context, 1, 0) || 0;
-  const contextMaxTokens = firstField(context, 4, 0) || 0;
+  const contextUsedTokens = Math.max(0, Number(firstField(context, 1, 0)) || 0);
+  const contextMaxTokens = Math.max(0, Number(firstField(context, 4, 0)) || 0);
   const ctxTokens = providerInputTokens !== null ? providerInputTokens : contextUsedTokens;
   const ttftMs = durationMs(firstField(chat, 11));
   const streamingMs = durationMs(firstField(chat, 12));
@@ -371,7 +416,7 @@ export function readConversationSummaries({ appDataDir, limit } = {}) {
  * 只读读取指定会话的全部 gen_metadata 记录（按 idx 升序，跳过损坏单行，全链路 Fail-Open）
  */
 export function readConversationGenerations(conversationId, { appDataDir, afterIdx = null } = {}) {
-  if (!conversationId) return [];
+  if (!isSafeConversationId(conversationId)) return [];
   const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
   let db = null;
   try {
@@ -407,7 +452,7 @@ export function readConversationGenerations(conversationId, { appDataDir, afterI
  * 只读读取指定会话的全部 steps 记录（按 idx 升序，含 stepType/status/timings，按需包含 stepPayload）
  */
 export function readConversationSteps(conversationId, { appDataDir, includePayload = false, afterIdx = null } = {}) {
-  if (!conversationId) return [];
+  if (!isSafeConversationId(conversationId)) return [];
   const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
   let db = null;
   try {
@@ -472,7 +517,7 @@ export function readLatestGeneration(
   conversationId,
   { appDataDir, targetModel = '', historyLimit = 128 } = {}
 ) {
-  if (!conversationId) return null;
+  if (!isSafeConversationId(conversationId)) return null;
   const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
   const targetNormalized = targetModel ? normalizeModelId(targetModel) : '';
   const queryLimit = targetNormalized
@@ -532,11 +577,7 @@ export function readLatestGeneration(
     }
 
     if (!lastRequestMs) {
-      try {
-        lastRequestMs = statSync(dbPath).mtimeMs;
-      } catch {
-        lastRequestMs = null;
-      }
+      lastRequestMs = statSqliteWatermark(dbPath)?.mtimeMs ?? null;
     }
 
     const baseResult = {

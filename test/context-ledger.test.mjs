@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   utimesSync,
   writeFileSync
 } from 'node:fs';
@@ -24,6 +25,7 @@ import {
   INSIGHTS_SCHEMA_VERSION,
   formatLocalDateKey
 } from '../src/core/insights-contract.mjs';
+import { scanPrefixFingerprintsOnce } from '../src/core/prefix-fingerprint.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
 
 const DAY_MS = 24 * 3600 * 1000;
@@ -913,6 +915,155 @@ test('context-ledger: 超 1MB transcript 分块与半行容错、Top12 截断与
     assert.equal(byId.get('conv-drop-rule').unexpectedDrops, 1);
     assert.equal(resDrops.kpi.unexpectedDrops, 2);
   } finally {
+    env.cleanup();
+  }
+});
+
+test('context-ledger R1 回归: M1 WAL 增量水位、旧账本免全量重扫与 M4 跨工作区隔离及信号优先级', () => {
+  const env = createLedgerEnv();
+  const now = Date.now();
+  const min = 60 * 1000;
+  let liveDb = null;
+
+  try {
+    // [M1] WAL 模式 DB：主库回拨到 now - 60_000，首次扫描后去掉 lastDbFingerprint 验证幂等，再仅写 .db-wal
+    const walDbPath = join(env.appDataDir, 'conversations', 'conv-wal-ledger.db');
+    const initDb = new DatabaseSync(walDbPath);
+    initDb.exec(
+      'PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; ' +
+      'CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); ' +
+      'CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type TEXT, status TEXT, has_subtrajectory INTEGER, metadata BLOB, error_details BLOB, step_payload BLOB, step_format TEXT);'
+    );
+    initDb.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      0,
+      buildGenMetadataBlob({
+        modelName: 'Gemini 4 Neon (XHigh)',
+        inputTokens: 50000,
+        cacheReadTokens: 0,
+        outputTokens: 200,
+        stepIndex: 1
+      })
+    );
+    initDb.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+      1, 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', 'CORTEX_STEP_STATUS_DONE', 0,
+      buildStepMetadataBlob(now - 90_000), null, null, 'proto'
+    );
+    initDb.close();
+
+    const oldDbSec = (now - 60_000) / 1000;
+    utimesSync(walDbPath, oldDbSec, oldDbSec);
+    const dbMtimeBefore = Math.floor(statSync(walDbPath).mtimeMs);
+
+    const s1 = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(s1.ok, true);
+    assert.equal(s1.newRecords, 1);
+
+    // 模拟旧版无 lastDbFingerprint 字段的 context-ledger.json
+    const ledgerPath = getContextLedgerPath(env.dataDir);
+    const legacy = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    delete legacy.conversations['conv-wal-ledger'].lastDbFingerprint;
+    writeFileSync(ledgerPath, JSON.stringify(legacy, null, 2), 'utf8');
+    const sLegacy = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 500 });
+    assert.equal(sLegacy.scannedFiles, 0);
+    assert.equal(sLegacy.newRecords, 0);
+
+    // 保持连接打开写入第 2 条记录（仅更新 .db-wal）
+    liveDb = new DatabaseSync(walDbPath);
+    liveDb.exec('PRAGMA wal_autocheckpoint=0;');
+    liveDb.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      1,
+      buildGenMetadataBlob({
+        modelName: 'Gemini 4 Neon (XHigh)',
+        inputTokens: 3000,
+        cacheReadTokens: 50000,
+        outputTokens: 150,
+        stepIndex: 2
+      })
+    );
+    liveDb.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+      2, 'CORTEX_STEP_TYPE_PLANNER_RESPONSE', 'CORTEX_STEP_STATUS_DONE', 0,
+      buildStepMetadataBlob(now - 45_000), null, null, 'proto'
+    );
+    const walSec = (now - 30_000) / 1000;
+    utimesSync(`${walDbPath}-wal`, walSec, walSec);
+    assert.equal(Math.floor(statSync(walDbPath).mtimeMs), dbMtimeBefore, '主 .db mtime 不应变化');
+
+    const sWal = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 1000 });
+    assert.equal(sWal.ok, true);
+    assert.equal(sWal.newRecords, 1, 'WAL 写入后应检测到新 generation');
+    liveDb.close();
+    liveDb = null;
+
+    // [M4] 跨工作区掉缓存归因隔离 + 信号优先级（server_restart > compaction > settings_change）+ PLANNER_RESPONSE 不误判图片
+    const wsA = join(env.root, 'ws-a');
+    const wsB = join(env.root, 'ws-b');
+    mkdirSync(wsA, { recursive: true });
+    mkdirSync(wsB, { recursive: true });
+    const ruleA = join(wsA, 'AGENTS.md');
+    writeFileSync(ruleA, '# wsA v1', 'utf8');
+    scanPrefixFingerprintsOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, workspaceRoots: [wsA, wsB], now: now - 10 * min });
+    writeFileSync(ruleA, '# wsA v2 modified', 'utf8');
+    scanPrefixFingerprintsOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, workspaceRoots: [wsA, wsB], now: now - 2 * min });
+
+    env.writeSummaries([
+      {
+        conversationId: 'conv-ledger-wsa',
+        workspaceUris: [`file:///${wsA.replace(/\\/g, '/')}`],
+        lastModifiedTime: new Date(now - min).toISOString()
+      },
+      {
+        conversationId: 'conv-ledger-wsb',
+        workspaceUris: [`file:///${wsB.replace(/\\/g, '/')}`],
+        lastModifiedTime: new Date(now - min).toISOString()
+      },
+      {
+        conversationId: 'conv-ledger-remote',
+        workspaceUris: ['vscode-remote://ssh-remote+host/srv/app'],
+        lastModifiedTime: new Date(now - min).toISOString()
+      },
+      {
+        conversationId: 'conv-ledger-prio',
+        workspaceUris: [`file:///${wsB.replace(/\\/g, '/')}`],
+        lastModifiedTime: new Date(now - min).toISOString()
+      },
+      {
+        conversationId: 'conv-ledger-planner-media',
+        workspaceUris: [`file:///${wsB.replace(/\\/g, '/')}`],
+        lastModifiedTime: new Date(now - min).toISOString()
+      }
+    ]);
+
+    for (const cid of ['conv-ledger-wsa', 'conv-ledger-wsb', 'conv-ledger-remote', 'conv-ledger-prio', 'conv-ledger-planner-media']) {
+      env.writeConvDb(cid, {
+        gens: [
+          { idx: 0, modelName: 'Gemini 4 Neon (High)', inputTokens: 80000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 1, ts: now - 3 * min },
+          { idx: 1, modelName: 'Gemini 4 Neon (High)', inputTokens: 85000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 5, ts: now - min }
+        ]
+      });
+    }
+
+    // settings_change 在前、server_restart 在后：不得提前 break 导致误判 settings_change
+    env.writeTranscript('conv-ledger-prio', [
+      { step_index: 2, type: 'SYSTEM_MESSAGE', content: '<USER_SETTINGS_CHANGE>changed</USER_SETTINGS_CHANGE>' },
+      { step_index: 3, type: 'SYSTEM_MESSAGE', content: 'Stopped due to server restart' }
+    ]);
+    // PLANNER_RESPONSE 带 media 不应触发 image_attachment
+    env.writeTranscript('conv-ledger-planner-media', [
+      { step_index: 3, type: 'PLANNER_RESPONSE', content: 'generated', media: [{ mimeType: 'image/png' }] }
+    ]);
+
+    const sDrops = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(sDrops.ok, true);
+    const ov = queryInsightsOverview({ range: '1d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    const byId = new Map(ov.sessions.map((s) => [s.conversationId, s]));
+
+    assert.equal(byId.get('conv-ledger-wsa').lastDropCause, 'prefix_rule_changed');
+    assert.equal(byId.get('conv-ledger-wsb').lastDropCause, 'upstream_eviction');
+    assert.equal(byId.get('conv-ledger-remote').lastDropCause, 'upstream_eviction');
+    assert.equal(byId.get('conv-ledger-prio').lastDropCause, 'server_restart');
+    assert.equal(byId.get('conv-ledger-planner-media').lastDropCause, 'upstream_eviction');
+  } finally {
+    try { liveDb?.close(); } catch { /* noop */ }
     env.cleanup();
   }
 });

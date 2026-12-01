@@ -655,3 +655,77 @@ test('fleet-view: 无子代理单会话降级、40 成员 IO 上限保护、超�
     rmSync(appRoot, { recursive: true, force: true });
   }
 });
+
+test('fleet-view R1 回归: m1 边过滤与循环父链 root 防反向 spawn 边、m6 兼容 arguments/input 键', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-fleet-r1-data-'));
+  const appRoot = mkdtempSync(join(tmpdir(), 'tg-fleet-r1-app-'));
+  const now = Date.UTC(2026, 11, 1, 17, 0, 0);
+
+  try {
+    // 构造循环父链：node-a.parent = node-b, node-b.parent = node-a（从 node-a 锚定或 rootConversationId=node-a）
+    // 先验证正常 root-cyc（有 agent_name='' 且被子会话反指为 parent_conversation_id? 不，用两层互指：anchor=c-root, c-child.parent=c-root, c-root.parent=c-child）
+    createSummaryDb(appRoot, [
+      {
+        conversation_id: 'c-root',
+        title: '根会话',
+        parent_conversation_id: 'c-child',
+        last_modified_time: '2026-12-01T17:00:00Z'
+      },
+      {
+        conversation_id: 'c-child',
+        agent_name: 'worker-x',
+        parent_conversation_id: 'c-root',
+        last_modified_time: '2026-12-01T17:00:00Z'
+      },
+      {
+        conversation_id: 'c-sub',
+        agent_name: 'custom-auditor',
+        parent_conversation_id: 'c-root',
+        last_modified_time: '2026-12-01T17:00:00Z'
+      }
+    ]);
+
+    writeTranscript(appRoot, 'c-root', [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-01T17:00:01Z',
+        tool_calls: [
+          {
+            name: 'invoke_subagent',
+            arguments: JSON.stringify({ TypeName: 'custom-auditor', Role: '审计' })
+          },
+          {
+            name: 'swarm',
+            input: { action: 'model', name: 'worker-x', model: 'gemini-4-neon-xhigh' }
+          },
+          {
+            name: 'post_message',
+            arguments: { text: '@worker-x 请核对接口' }
+          }
+        ]
+      }
+    ]);
+
+    const fleet = readSessionFleet('c-child', { dataDir, appDataDir: appRoot, now });
+    assert.equal(fleet.found, true);
+    // c-child -> c-root 停止在 c-root（seen 环保护后 rootConversationId === 'c-child' 或 'c-root'，对真实 root 不发反向 spawn 边）
+    const rootNode = fleet.members.find((m) => m.isRoot);
+    assert.ok(rootNode);
+    const spawnIntoRoot = fleet.edges.filter((e) => e.kind === 'spawn' && e.toId === rootNode.conversationId);
+    assert.equal(spawnIntoRoot.length, 0, 'isRoot 节点不得存在入向 spawn 边');
+
+    // [m1] message 边仅计入 swarm_post / send_message，不得把 invoke_subagent 或 status 计入 message 边
+    const msgEdges = fleet.edges.filter((e) => e.kind === 'message');
+    assert.equal(msgEdges.length, 1);
+    assert.equal(msgEdges[0].toId, 'c-child');
+    assert.equal(msgEdges[0].count, 1);
+
+    // [m6] arguments / input 解包后正确识别 custom-auditor 为 subagent（而非 swarm_worker）
+    const subNode = fleet.members.find((m) => m.conversationId === 'c-sub');
+    assert.equal(subNode.kind, 'subagent');
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(appRoot, { recursive: true, force: true });
+  }
+});

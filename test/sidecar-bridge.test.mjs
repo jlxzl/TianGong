@@ -15,6 +15,7 @@ import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
+import * as esbuild from 'esbuild';
 import { appendEvent } from '../src/core/events.mjs';
 import { readRoutingStats, recordLightweightRoute } from '../src/core/routing-stats.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
@@ -645,6 +646,7 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
       setItem: (k, v) => { storage.set(k, String(v)); }
     },
     MutationObserver: MockMutationObserver,
+    observers,
     triggerMutations: (records) => {
       for (const obs of observers) {
         if (!obs.disconnected) obs.cb(records);
@@ -2056,5 +2058,84 @@ test('sidecars/native-bridge 清单合规与 main.mjs 编程式启停、runtime 
       await handle.shutdown('finally');
     }
     rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('sidebar-panel: 同版本二次注入幂等跳过，切换新版本自动 dispose 旧实例且全局监听与观察器零泄漏', async () => {
+  const pkgMeta = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const pkgVersion = String(pkgMeta.version || '0.8.0').trim();
+  const built = await esbuild.build({
+    entryPoints: [new URL('../src/sidecar/sidebar-panel.js', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')],
+    bundle: true,
+    platform: 'browser',
+    format: 'iife',
+    target: 'es2022',
+    define: {
+      __TIANGONG_VERSION__: JSON.stringify(pkgVersion),
+      __TIANGONG_PANEL_TEMPLATE_AST__: '[]',
+      __TIANGONG_PANEL_STYLES_CSS__: '""',
+      __TIANGONG_LOGO_AST__: 'null'
+    },
+    write: false,
+    minify: true
+  });
+  const baseSidebarCode = built.outputFiles[0].text;
+  const withVersion = (ver) => baseSidebarCode.replace(
+    /(['"])__TIANGONG_CLIENT_VERSION__\1/g,
+    () => JSON.stringify(ver)
+  );
+
+  const dom = createMinimalMockDom({ pathname: '/c/conv-m4' });
+  const sandbox = {
+    document: dom.documentObj,
+    window: dom.windowObj,
+    location: dom.locationObj,
+    history: dom.historyObj,
+    localStorage: dom.localStorageObj,
+    MutationObserver: dom.MutationObserver,
+    navigator: {},
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console,
+    __tiangongNative: {
+      active: true,
+      registerCleanup() {},
+      registerOwnNode() {},
+      registerSync() {},
+      onEvent() { return () => {}; },
+      callHost: async () => ({})
+    }
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+
+  try {
+    vm.runInContext(withVersion('0.8.0-m4-a'), sandbox);
+    assert.equal(dom.winListeners.get('keydown')?.size, 1);
+    assert.equal(dom.winListeners.get('resize')?.size, 1);
+    assert.equal(dom.observers.length, 1);
+    assert.equal(dom.observers[0].disconnected, false);
+    assert.equal(sandbox.__tiangongNative.panel?.active, true);
+
+    // 同版本号二次执行应幂等返回，不得重复注册监听或观察器
+    vm.runInContext(withVersion('0.8.0-m4-a'), sandbox);
+    assert.equal(dom.winListeners.get('keydown')?.size, 1);
+    assert.equal(dom.winListeners.get('resize')?.size, 1);
+    assert.equal(dom.observers.length, 1);
+    assert.equal(dom.observers[0].disconnected, false);
+
+    // 切换新版本号二次注入应先 dispose 旧实例再注册新实例
+    vm.runInContext(withVersion('0.8.0-m4-b'), sandbox);
+    assert.equal(dom.observers[0].disconnected, true);
+    assert.equal(dom.observers.length, 2);
+    assert.equal(dom.observers[1].disconnected, false);
+    assert.equal(dom.winListeners.get('keydown')?.size, 1);
+    assert.equal(dom.winListeners.get('resize')?.size, 1);
+    assert.equal(sandbox.__tiangongNative.panel?.version, '0.8.0-m4-b');
+    assert.equal(sandbox.__tiangongNative.panel?.active, true);
+  } finally {
+    sandbox.__tiangongNative.panel?.dispose?.();
   }
 });

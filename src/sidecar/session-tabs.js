@@ -361,8 +361,10 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   let contextHandle = null;
   let contextMountedConvId = '';
   let contextMountedWsRoot = '';
+  let contextPendingRefresh = false;
   let fleetHandle = null;
   let fleetMountedConvId = '';
+  let fleetPendingRefresh = false;
 
   let drawerOpen = false;
   let drawerReqSeq = 0;
@@ -376,6 +378,8 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
 
   let unsubHostEvents = null;
   let themeObserver = null;
+  let placementResizeObserver = null;
+  let observedPlacementNodes = new Set();
   let mediaQueryList = null;
   let mediaQueryListener = null;
 
@@ -1008,13 +1012,17 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
         } catch {
           // Fail-Open：忽略视图实时更新异常
         }
+      } else if (contextHandle && contextMountedConvId === currentConversationId) {
+        contextPendingRefresh = true;
       }
       if (activeTab === 'fleet' && fleetHandle && typeof fleetHandle.notifyLiveUpdate === 'function') {
         try {
-          fleetHandle.notifyLiveUpdate(selfLive);
+          fleetHandle.notifyLiveUpdate(new Map(liveMap));
         } catch {
           // Fail-Open：忽略视图实时更新异常
         }
+      } else if (fleetHandle && fleetMountedConvId === currentConversationId) {
+        fleetPendingRefresh = true;
       }
     }
   }
@@ -1353,6 +1361,47 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     return 0;
   }
 
+  function detachPlacementResizeObserver() {
+    if (placementResizeObserver && typeof placementResizeObserver.disconnect === 'function') {
+      try {
+        placementResizeObserver.disconnect();
+      } catch {
+        // 忽略断开异常
+      }
+    }
+    placementResizeObserver = null;
+    observedPlacementNodes.clear();
+  }
+
+  function syncPlacementResizeObserver(targetParent) {
+    if (typeof ResizeObserver !== 'function' || disposed || activeTab === 'chat') {
+      detachPlacementResizeObserver();
+      return;
+    }
+    const doc = getDoc();
+    const candidates = Array.from(new Set([
+      targetParent,
+      doc && doc.querySelector ? doc.querySelector('[data-testid="overview-panel"]') : null,
+      doc && doc.querySelector ? doc.querySelector('[data-testid="sidebar-navigation-items"]') : null
+    ].filter(Boolean)));
+    const same = candidates.length === observedPlacementNodes.size &&
+      candidates.every((n) => observedPlacementNodes.has(n));
+    if (same && placementResizeObserver) return;
+    detachPlacementResizeObserver();
+    if (candidates.length === 0) return;
+    placementResizeObserver = new ResizeObserver(() => {
+      if (!disposed && activeTab !== 'chat' && overlayEl) updateOverlayPlacement();
+    });
+    for (const node of candidates) {
+      try {
+        placementResizeObserver.observe(node);
+        observedPlacementNodes.add(node);
+      } catch {
+        // Fail-Open：忽略观察器异常
+      }
+    }
+  }
+
   function resolveOverlayTarget() {
     const doc = getDoc();
     if (!doc || typeof doc.querySelector !== 'function') {
@@ -1366,7 +1415,9 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       let rightReservePx = 0;
 
       if (overviewEl && isDescendantOrSelf(hostEl, overviewEl)) {
-        const directChildren = Array.isArray(hostEl.children) ? hostEl.children : [];
+        const directChildren = hostEl.children && typeof hostEl.children.length === 'number'
+          ? Array.from(hostEl.children)
+          : [];
         const nonOverview = directChildren.filter((c) => (
           c &&
           c.nodeType === 1 &&
@@ -1475,6 +1526,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     const placement = resolveOverlayTarget();
     if (!placement.parent) {
       overlayMode = 'none';
+      detachPlacementResizeObserver();
       return;
     }
     overlayMode = placement.mode;
@@ -1493,6 +1545,9 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       overlayEl.style.left = '0';
       overlayEl.style.bottom = '0';
       overlayEl.style.right = placement.rightReservePx > 0 ? placement.rightReservePx + 'px' : '0';
+    }
+    if (activeTab !== 'chat') {
+      syncPlacementResizeObserver(placement.parent);
     }
   }
 
@@ -1516,7 +1571,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   function navigateToConversation(targetId) {
     const cleanId = String(targetId || '').trim();
     if (!cleanId) return;
-    const nextPath = '/c/' + cleanId;
+    const nextPath = '/c/' + encodeURIComponent(cleanId);
     const router = findHostRouter();
     if (router && typeof router.navigate === 'function') {
       const navPromise = Promise.resolve(router.navigate({ to: nextPath }));
@@ -1541,11 +1596,13 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     if (!overlayEl || !currentConversationId) return;
 
     if (activeTab === 'context') {
-      setElementVisible(contextPaneEl, true, 'block');
+      setElementVisible(contextPaneEl, true);
       setElementVisible(fleetPaneEl, false);
+      const selfLive = currentConversationId ? (liveMap.get(currentConversationId) || null) : null;
       if (!contextHandle) {
         contextMountedConvId = currentConversationId;
         contextMountedWsRoot = currentWorkspaceRoot;
+        contextPendingRefresh = false;
         contextHandle = mountSessionContextView(contextPaneEl, {
           callHost: (method, params, timeoutMs) => native.callHost(method, params, timeoutMs),
           conversationId: currentConversationId,
@@ -1556,19 +1613,47 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
           onSwitchTab: (tab) => setActiveTab(tab),
           onBadgeUpdate: handleBadgeUpdate
         });
+        if (selfLive && typeof contextHandle.notifyLiveUpdate === 'function') {
+          try {
+            contextHandle.notifyLiveUpdate(selfLive);
+          } catch {
+            // Fail-Open：忽略视图实时更新异常
+          }
+        }
       } else if (contextMountedConvId !== currentConversationId || contextMountedWsRoot !== currentWorkspaceRoot) {
         contextMountedConvId = currentConversationId;
         contextMountedWsRoot = currentWorkspaceRoot;
+        contextPendingRefresh = false;
         contextHandle.setConversation(currentConversationId, currentWorkspaceRoot || undefined);
+        if (selfLive && typeof contextHandle.notifyLiveUpdate === 'function') {
+          try {
+            contextHandle.notifyLiveUpdate(selfLive);
+          } catch {
+            // Fail-Open：忽略视图实时更新异常
+          }
+        }
+      } else if (contextPendingRefresh) {
+        contextPendingRefresh = false;
+        if (typeof contextHandle.refresh === 'function') {
+          void contextHandle.refresh({ forceRefresh: false });
+        }
+        if (selfLive && typeof contextHandle.notifyLiveUpdate === 'function') {
+          try {
+            contextHandle.notifyLiveUpdate(selfLive);
+          } catch {
+            // Fail-Open：忽略视图实时更新异常
+          }
+        }
       }
       return;
     }
 
     if (activeTab === 'fleet') {
       setElementVisible(contextPaneEl, false);
-      setElementVisible(fleetPaneEl, true, 'block');
+      setElementVisible(fleetPaneEl, true);
       if (!fleetHandle) {
         fleetMountedConvId = currentConversationId;
+        fleetPendingRefresh = false;
         fleetHandle = mountSessionFleetView(fleetPaneEl, {
           callHost: (method, params, timeoutMs) => native.callHost(method, params, timeoutMs),
           conversationId: currentConversationId,
@@ -1576,14 +1661,43 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
           onNavigateConversation: navigateToConversation,
           onBadgeUpdate: handleBadgeUpdate
         });
+        if (liveMap.size > 0 && typeof fleetHandle.notifyLiveUpdate === 'function') {
+          try {
+            fleetHandle.notifyLiveUpdate(new Map(liveMap));
+          } catch {
+            // Fail-Open：忽略视图实时更新异常
+          }
+        }
       } else if (fleetMountedConvId !== currentConversationId) {
         fleetMountedConvId = currentConversationId;
+        fleetPendingRefresh = false;
         fleetHandle.setConversation(currentConversationId);
+        if (liveMap.size > 0 && typeof fleetHandle.notifyLiveUpdate === 'function') {
+          try {
+            fleetHandle.notifyLiveUpdate(new Map(liveMap));
+          } catch {
+            // Fail-Open：忽略视图实时更新异常
+          }
+        }
+      } else if (fleetPendingRefresh) {
+        fleetPendingRefresh = false;
+        if (typeof fleetHandle.notifyLiveUpdate === 'function') {
+          try {
+            fleetHandle.notifyLiveUpdate(new Map(liveMap));
+          } catch {
+            // Fail-Open：忽略视图实时更新异常
+          }
+        }
+        if (typeof fleetHandle.refresh === 'function') {
+          void fleetHandle.refresh({ forceRefresh: false });
+        }
       }
     }
   }
 
   function unmountActiveSubviews() {
+    contextPendingRefresh = false;
+    fleetPendingRefresh = false;
     if (contextHandle) {
       const h = contextHandle;
       contextHandle = null;
@@ -1608,6 +1722,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   }
 
   function unmountOverlay() {
+    detachPlacementResizeObserver();
     closePreviewDrawer();
     unmountActiveSubviews();
     if (overlayEl && typeof overlayEl.remove === 'function') {
@@ -1910,26 +2025,35 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       body.appendChild(makeEl('div', 'tg-drawer-notice', '文件内容较长，已按预览上限截断展示。'));
     }
 
-    if (res.kind === 'image' && typeof res.dataUrl === 'string' && res.dataUrl.startsWith('data:image/')) {
-      const wrap = makeEl('div', 'tg-drawer-image-wrap');
-      const img = makeEl('img', 'tg-drawer-image');
-      img.setAttribute('alt', res.name || req.title || '图片预览');
-      img.setAttribute('src', res.dataUrl);
-      const info = makeEl(
-        'div',
-        'tg-drawer-image-info',
-        (res.mimeType || 'image') + ' · ' + formatBytes(res.bytes)
-      );
-      img.addEventListener('load', () => {
-        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-          info.textContent =
-            img.naturalWidth + ' x ' + img.naturalHeight + ' px · ' +
-            (res.mimeType || 'image') + ' · ' + formatBytes(res.bytes);
-        }
-      });
-      wrap.appendChild(img);
-      wrap.appendChild(info);
-      body.appendChild(wrap);
+    if (res.kind === 'image') {
+      if (typeof res.dataUrl !== 'string' || !res.dataUrl.startsWith('data:image/')) {
+        body.appendChild(makeEl('div', 'tg-drawer-error', '图片数据无效或已损坏，无法预览。'));
+      } else {
+        const wrap = makeEl('div', 'tg-drawer-image-wrap');
+        const img = makeEl('img', 'tg-drawer-image');
+        img.setAttribute('alt', res.name || req.title || '图片预览');
+        img.setAttribute('src', res.dataUrl);
+        const info = makeEl(
+          'div',
+          'tg-drawer-image-info',
+          (res.mimeType || 'image') + ' · ' + formatBytes(res.bytes)
+        );
+        img.addEventListener('load', () => {
+          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+            info.textContent =
+              img.naturalWidth + ' x ' + img.naturalHeight + ' px · ' +
+              (res.mimeType || 'image') + ' · ' + formatBytes(res.bytes);
+          }
+        });
+        img.addEventListener('error', () => {
+          if (!drawerOpen) return;
+          clearChildren(wrap);
+          wrap.appendChild(makeEl('div', 'tg-drawer-error', '图片解码失败，请在编辑器中直接查看。'));
+        });
+        wrap.appendChild(img);
+        wrap.appendChild(info);
+        body.appendChild(wrap);
+      }
     } else if (res.kind === 'markdown') {
       const mdBox = makeEl('div', 'tg-drawer-markdown');
       renderSafeMarkdown(mdBox, res.content || '');
@@ -1976,7 +2100,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     if (meta && (meta.modelLabel || meta.model)) {
       statusBar.appendChild(makeEl('span', 'tg-drawer-badge', meta.modelLabel || meta.model));
     }
-    if (typeof comp.fillPct === 'number') {
+    if (typeof comp.fillPct === 'number' && Number.isFinite(comp.fillPct)) {
       statusBar.appendChild(makeEl('span', 'tg-drawer-badge', '水位 ' + comp.fillPct.toFixed(1) + '%'));
     }
     card.appendChild(statusBar);
@@ -1985,8 +2109,8 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     const pairs = [
       ['上下文体积', Number(comp.authoritativeUsedTokens || 0).toLocaleString('en-US')],
       ['轮次 / 步骤', String(stats.turnsCount || 0) + ' / ' + String(stats.stepsCount || 0)],
-      ['缓存命中率', typeof stats.cacheHitRatePct === 'number' ? stats.cacheHitRatePct.toFixed(1) + '%' : '-'],
-      ['估算费用', typeof stats.estimatedCostUsd === 'number' ? '$' + stats.estimatedCostUsd.toFixed(4) : '-']
+      ['缓存命中率', typeof stats.cacheHitRatePct === 'number' && Number.isFinite(stats.cacheHitRatePct) ? stats.cacheHitRatePct.toFixed(1) + '%' : '-'],
+      ['估算费用', typeof stats.estimatedCostUsd === 'number' && Number.isFinite(stats.estimatedCostUsd) ? '$' + stats.estimatedCostUsd.toFixed(4) : '-']
     ];
     for (const [k, v] of pairs) {
       const item = makeEl('div', 'tg-drawer-agent-stat');
@@ -2042,6 +2166,10 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
 
   function openPreviewDrawer(req) {
     if (disposed || !req || typeof req !== 'object') return;
+    if (copyFeedbackTimer) {
+      clearTimeout(copyFeedbackTimer);
+      copyFeedbackTimer = null;
+    }
     if (activeTab === 'chat') {
       setActiveTab('context');
     } else {
@@ -2055,8 +2183,8 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     const seq = ++drawerReqSeq;
     drawerEl.className = 'tg-drawer is-open';
     drawerBackdropEl.className = 'tg-drawer-backdrop is-open';
-    setElementVisible(drawerEl, true, 'flex');
-    setElementVisible(drawerBackdropEl, true, 'block');
+    setElementVisible(drawerEl, true);
+    setElementVisible(drawerBackdropEl, true);
 
     if (req.kind === 'file') {
       const convId = String(req.conversationId || currentConversationId || '').trim();
@@ -2147,6 +2275,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     renderTabbarState();
 
     if (activeTab === 'chat') {
+      detachPlacementResizeObserver();
       if (overlayEl) {
         overlayEl.style.display = 'none';
       }
@@ -2171,6 +2300,8 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       liveRunningCount: 0
     };
     lastFamilySignature = '';
+    contextPendingRefresh = false;
+    fleetPendingRefresh = false;
   }
 
   function syncSessionTabs(rawSettingsOverride) {
@@ -2210,6 +2341,9 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
         badgeState.liveRunningCount = stats.runningCount;
         lastFamilySignature = stats.signature;
       }
+      if (!shouldShowFleetTab() && activeTab === 'fleet') {
+        activeTab = 'chat';
+      }
     } else {
       const ws = resolveLiveWorkspaceRoot(currentConversationId);
       if (ws) currentWorkspaceRoot = ws;
@@ -2218,6 +2352,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     ensureTabbarMounted();
 
     if (activeTab === 'chat') {
+      detachPlacementResizeObserver();
       if (overlayEl) {
         overlayEl.style.display = 'none';
       }
@@ -2244,6 +2379,9 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     if (disposed) return;
     disposed = true;
 
+    detachPlacementResizeObserver();
+    contextPendingRefresh = false;
+    fleetPendingRefresh = false;
     detachReduxSubscription();
     if (copyFeedbackTimer) {
       clearTimeout(copyFeedbackTimer);
@@ -2338,8 +2476,13 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       if (name === 'insights-updated') {
         if (activeTab === 'context' && contextHandle && typeof contextHandle.refresh === 'function') {
           void contextHandle.refresh();
-        } else if (activeTab === 'fleet' && fleetHandle && typeof fleetHandle.refresh === 'function') {
+        } else if (contextHandle && contextMountedConvId === currentConversationId) {
+          contextPendingRefresh = true;
+        }
+        if (activeTab === 'fleet' && fleetHandle && typeof fleetHandle.refresh === 'function') {
           void fleetHandle.refresh();
+        } else if (fleetHandle && fleetMountedConvId === currentConversationId) {
+          fleetPendingRefresh = true;
         }
       }
     });

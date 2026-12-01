@@ -31,7 +31,8 @@ import {
   getAntigravityRoot,
   readConversationGenerations,
   readConversationSteps,
-  readConversationSummaries
+  readConversationSummaries,
+  statSqliteWatermark
 } from './antigravity-db.mjs';
 import {
   CACHE_DROP_LABELS,
@@ -41,6 +42,7 @@ import {
   MAX_PREVIEW_FILE_BYTES,
   MAX_PREVIEW_IMAGE_BYTES,
   estimateTextTokens,
+  extractCommandProgram,
   parseWorkspaceUri
 } from './insights-contract.mjs';
 import {
@@ -238,8 +240,9 @@ function hasTruncatedMarker(entry) {
   }
   if (Array.isArray(entry.tool_calls)) {
     for (const tc of entry.tool_calls) {
-      if (tc && tc.args !== undefined) {
-        const s = typeof tc.args === 'string' ? tc.args : '';
+      const tcRawArgs = tc?.args ?? tc?.arguments ?? tc?.input;
+      if (tcRawArgs !== undefined) {
+        const s = typeof tcRawArgs === 'string' ? tcRawArgs : '';
         if (s.includes('<truncated')) return true;
       }
     }
@@ -565,40 +568,7 @@ function stripLineRangeSuffix(rawSpec) {
 }
 
 function extractProgramName(commandLine) {
-  if (typeof commandLine !== 'string') return 'unknown';
-  let rest = commandLine.trim();
-  if (!rest) return 'unknown';
-
-  // 剥离常见前置环境变量赋值或 PowerShell 变量设置
-  for (let i = 0; i < 6; i++) {
-    const envAssign = rest.match(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)(.+)$/);
-    if (envAssign) {
-      rest = envAssign[1].trim();
-      continue;
-    }
-    const psEnv = rest.match(/^\$env:[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:"[^"]*"|'[^']*'|\S+)\s*;\s*(.+)$/i);
-    if (psEnv) {
-      rest = psEnv[1].trim();
-      continue;
-    }
-    break;
-  }
-
-  let token = '';
-  if (rest.startsWith('"')) {
-    const end = rest.indexOf('"', 1);
-    token = end > 1 ? rest.slice(1, end) : rest.slice(1);
-  } else if (rest.startsWith("'")) {
-    const end = rest.indexOf("'", 1);
-    token = end > 1 ? rest.slice(1, end) : rest.slice(1);
-  } else {
-    token = rest.split(/\s+/)[0] || '';
-  }
-
-  if (!token) return 'unknown';
-  const base = token.replace(/\\/g, '/').split('/').filter(Boolean).pop() || token;
-  const cleaned = base.replace(/\.(?:exe|cmd|bat|ps1)$/i, '').toLowerCase();
-  return cleaned || 'unknown';
+  return extractCommandProgram(commandLine) || 'unknown';
 }
 
 function parseMediaEntries(entry, localWorkspacePath, appRootDir, conversationId) {
@@ -690,9 +660,34 @@ function isPathPreviewCandidate(rawPath, { conversationId, localWorkspacePath, a
   }
 }
 
+function unwrapQuotedJsonString(val) {
+  if (typeof val !== 'string') return val;
+  const t = val.trim();
+  if (t.startsWith('"') && t.endsWith('"')) {
+    try {
+      const decoded = JSON.parse(t);
+      if (typeof decoded === 'string') return decoded;
+    } catch {
+      return val;
+    }
+  }
+  return val;
+}
+
+function unwrapToolArgsObject(raw) {
+  const first = unwrapQuotedJsonString(raw);
+  const parsed = parseMaybeJsonValue(first);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  const out = {};
+  for (const [k, v] of Object.entries(parsed)) {
+    out[k] = unwrapQuotedJsonString(v);
+  }
+  return out;
+}
+
 function extractToolEffects(tc, { localWorkspacePath }) {
   const name = String(tc?.name || '').trim();
-  const args = tc?.args && typeof tc.args === 'object' ? tc.args : {};
+  const args = unwrapToolArgsObject(tc?.args ?? tc?.arguments ?? tc?.input);
   const cwd = typeof args.cwd === 'string' && args.cwd.trim()
     ? args.cwd.trim()
     : (typeof args.Cwd === 'string' ? args.Cwd.trim() : localWorkspacePath);
@@ -890,7 +885,7 @@ function readTranscriptLightweight(transcriptPath, { localWorkspacePath, appRoot
           isRunningCmd: false,
           isServerRestart: !isPlanner && /server restart|stopped due to server restart/i.test(contentStr),
           isCompaction: isCheckpoint || (!isPlanner && /\/compact\b|resuming from a compaction|context compacted|conversation summary/i.test(contentStr)),
-          isSettingsChange: /<USER_SETTINGS_CHANGE>/i.test(contentStr),
+          isSettingsChange: !isPlanner && /<USER_SETTINGS_CHANGE>/i.test(contentStr),
           genericTsStartMs: null,
           genericTsEndMs: null
         };
@@ -909,7 +904,7 @@ function readTranscriptLightweight(transcriptPath, { localWorkspacePath, appRoot
         if (!tc || typeof tc !== 'object') continue;
         const effects = extractToolEffects(tc, { localWorkspacePath });
         for (const sk of effects.skillLoads) skillLoads.push(sk);
-        const argsStr = serializeToolArgs(tc.args);
+        const argsStr = serializeToolArgs(tc.args ?? tc.arguments ?? tc.input);
         toolCallsEstTokens += estimateTextTokens(effects.name) + estimateTextTokens(argsStr);
         toolCallsLight.push(effects);
       }
@@ -1279,7 +1274,7 @@ function collectSignalsBetweenSteps(mergedSteps, afterStepIdx, upToStepIdx) {
     if (tr.isServerRestart) signals.serverRestart = true;
     if (tr.isCompaction) signals.compaction = true;
     if (tr.isSettingsChange) signals.settingsChange = true;
-    if (tr.media.length > 0) signals.hasNewImage = true;
+    if (st.stepType !== 'PLANNER_RESPONSE' && tr.media.length > 0) signals.hasNewImage = true;
   }
   return signals;
 }
@@ -1388,7 +1383,7 @@ export function readSessionDetail(
   }
 
   const cacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}`;
-  const cacheStamp = `${makeCacheStamp([dbPath, transcriptPath, summariesPath, prefixFpPath])}|${hasFullTranscript ? 1 : 0}`;
+  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}`;
   if (!forceRefresh) {
     const cached = getLruEntry(cacheKey, cacheStamp);
     if (cached) return cached;
@@ -1772,7 +1767,7 @@ export function readSessionDetail(
         genTsMs = stepByIdx.get(primaryStepIdx)?.tsMs ?? null;
       }
       if (!genTsMs) {
-        genTsMs = prevAnyTsMs || safeStat(dbPath)?.mtimeMs || now;
+        genTsMs = prevAnyTsMs || statSqliteWatermark(dbPath)?.mtimeMs || now;
       }
 
       const modelKey = gen.normalizedModel || normalizeModelId(gen.modelName) || String(gen.modelName || 'unknown').toLowerCase();
@@ -1888,7 +1883,7 @@ export function readSessionDetail(
         if (tr.isServerRestart) spanSignals.serverRestart = true;
         if (tr.isCompaction) spanSignals.compaction = true;
         if (tr.isSettingsChange) spanSignals.settingsChange = true;
-        if (tr.media.length > 0) spanSignals.hasNewImage = true;
+        if (st.stepType !== 'PLANNER_RESPONSE' && tr.media.length > 0) spanSignals.hasNewImage = true;
         if (st.stepType === 'USER_INPUT' && !spanUserSummary && tr.summaryLine) {
           spanUserSummary = tr.summaryLine;
         }
@@ -1953,7 +1948,7 @@ export function readSessionDetail(
             const prefixChanges = safeFindPrefixChanges(
               prevModelState.lastRequestMs || genTsMs - 60000,
               genTsMs,
-              { dataDir, workspaceRoot: wsInfo.localPath }
+              { dataDir, workspaceRoot: wsInfo.localPath || summary?.workspaceUris?.[0] || '' }
             );
             const attr = safeClassifyCacheDrop({
               prevGen: prevModelState.lastGen,
@@ -2265,10 +2260,40 @@ export function readSessionDetail(
       plugin: '插件配置清单',
       mcp: 'MCP 服务配置'
     };
-    for (const [kKind, label] of Object.entries(kindLabels)) {
-      const kTok = toSafeNonNegInt(localPrefix.byKind?.[kKind]?.tokens);
-      if (kTok > 0) {
-        localKindChildren.push({ label, tokens: kTok });
+    const rawTotalLocalPrefix = toSafeNonNegInt(localPrefix.totalTokens);
+    if (effectiveLocalPrefix > 0 && rawTotalLocalPrefix > 0) {
+      if (effectiveLocalPrefix < rawTotalLocalPrefix) {
+        const scaledItems = [];
+        let assigned = 0;
+        let maxIdx = -1;
+        let maxTok = -1;
+        for (const [kKind, label] of Object.entries(kindLabels)) {
+          const kTok = toSafeNonNegInt(localPrefix.byKind?.[kKind]?.tokens);
+          if (kTok <= 0) continue;
+          const scaled = Math.floor((kTok / rawTotalLocalPrefix) * effectiveLocalPrefix);
+          assigned += scaled;
+          scaledItems.push({ label, tokens: scaled, rawTokens: kTok });
+          if (kTok > maxTok) {
+            maxTok = kTok;
+            maxIdx = scaledItems.length - 1;
+          }
+        }
+        const remainder = effectiveLocalPrefix - assigned;
+        if (remainder > 0 && maxIdx >= 0) {
+          scaledItems[maxIdx].tokens += remainder;
+        }
+        for (const item of scaledItems) {
+          if (item.tokens > 0) {
+            localKindChildren.push({ label: item.label, tokens: item.tokens });
+          }
+        }
+      } else {
+        for (const [kKind, label] of Object.entries(kindLabels)) {
+          const kTok = toSafeNonNegInt(localPrefix.byKind?.[kKind]?.tokens);
+          if (kTok > 0) {
+            localKindChildren.push({ label, tokens: kTok });
+          }
+        }
       }
     }
 
@@ -2390,10 +2415,11 @@ function scanTargetStepsInJsonl(filePath, targetStepIndex, { maxRelatedGenerics 
   let targetEntry = null;
   const relatedGenerics = [];
   let collectingRelated = false;
+  let seqFallback = 0;
 
   scanJsonlLines(filePath, (entry) => {
-    const idx = entry.step_index;
-    if (!Number.isInteger(idx)) return true;
+    const idx = Number.isInteger(entry.step_index) ? entry.step_index : seqFallback;
+    seqFallback = Math.max(seqFallback + 1, idx + 1);
 
     if (idx === targetStepIndex) {
       targetEntry = entry;
@@ -2532,7 +2558,8 @@ export function readSessionStepDetail(
       const tc = rawToolCalls[i];
       if (!tc || typeof tc !== 'object') continue;
       const matchedGeneric = relatedGenerics[i] || null;
-      const argsText = takeBudget(serializeToolArgs(tc.args));
+      const tcRawArgs = tc.args ?? tc.arguments ?? tc.input;
+      const argsText = takeBudget(serializeToolArgs(tcRawArgs));
       const rawRes = matchedGeneric ? String(matchedGeneric.content || '') : '';
       const resultText = matchedGeneric ? takeBudget(rawRes) : undefined;
       if (resultText) outputSnippets.push(resultText);
@@ -2541,7 +2568,7 @@ export function readSessionStepDetail(
         String(matchedGeneric?.status || '').toUpperCase() === 'ERROR'
       );
       const tcTruncated = (matchedGeneric && hasTruncatedMarker(matchedGeneric)) ||
-        (typeof tc.args === 'string' && tc.args.includes('<truncated'));
+        (typeof tcRawArgs === 'string' && tcRawArgs.includes('<truncated'));
 
       const item = {
         name: String(tc.name || 'tool'),
@@ -2565,7 +2592,11 @@ export function readSessionStepDetail(
     const hasSkillLoad = Boolean(
       targetEntry && (
         extractSkillLoadsFromText(rawText).length > 0 ||
-        rawToolCalls.some((tc) => tc?.name === 'read_file' && extractSkillNameFromPath(tc?.args?.Path || tc?.args?.path))
+        rawToolCalls.some((tc) => {
+          if (tc?.name !== 'read_file') return false;
+          const a = unwrapToolArgsObject(tc?.args ?? tc?.arguments ?? tc?.input);
+          return Boolean(extractSkillNameFromPath(a.Path || a.path));
+        })
       )
     );
 
@@ -2684,63 +2715,124 @@ function resolveRealPathWithAncestor(candidatePath) {
   }
 }
 
-function collectAllowedLocalRoots({ conversationId, workspaceRoot, appDataDir }) {
+function resolveExistingRealDir(rawDir) {
+  if (typeof rawDir !== 'string' || !rawDir.trim()) return null;
+  const trimmed = rawDir.trim();
+  if (isRemoteWorkspaceUri(trimmed)) return null;
+  const decoded = /^file:\/\//i.test(trimmed) ? parseWorkspaceUri(trimmed).path : trimmed;
+  if (!decoded || CONTROL_CHAR_REGEX.test(decoded)) return null;
+  const st = safeStat(decoded);
+  if (!st || !st.isDirectory()) return null;
+  try {
+    return {
+      dir: realpathSync(decoded),
+      rawDir: resolve(decoded)
+    };
+  } catch {
+    return null;
+  }
+}
+
+function pushUniqueRoot(roots, seen, kind, resolvedObj) {
+  if (!resolvedObj || !resolvedObj.dir) return;
+  const rawPart = resolvedObj.rawDir || resolvedObj.dir;
+  const key = process.platform === 'win32'
+    ? `${kind}:${resolvedObj.dir.toLowerCase()}:${rawPart.toLowerCase()}`
+    : `${kind}:${resolvedObj.dir}:${rawPart}`;
+  if (!seen.has(key)) {
+    seen.add(key);
+    roots.push({ kind, dir: resolvedObj.dir, rawDir: rawPart });
+  }
+}
+
+function collectAllowedLocalRoots({
+  conversationId,
+  workspaceRoot,
+  appDataDir,
+  allowUnboundWorkspaceRoot = true
+}) {
   const roots = [];
   const seen = new Set();
 
-  const addLocalDir = (rawDir) => {
-    if (typeof rawDir !== 'string' || !rawDir.trim()) return;
-    const trimmed = rawDir.trim();
-    if (isRemoteWorkspaceUri(trimmed)) return;
-    const decoded = /^file:\/\//i.test(trimmed) ? parseWorkspaceUri(trimmed).path : trimmed;
-    if (!decoded || CONTROL_CHAR_REGEX.test(decoded)) return;
-    const st = safeStat(decoded);
-    if (!st || !st.isDirectory()) return;
-    try {
-      const realDir = realpathSync(decoded);
-      const key = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
-      if (!seen.has(key)) {
-        seen.add(key);
-        roots.push({ kind: 'workspace', dir: realDir });
-      }
-    } catch {
-      // 忽略无效工作区
-    }
-  };
+  const summaries = readConversationSummaries({ appDataDir });
+  const summaryById = new Map();
+  for (const s of summaries) {
+    if (s?.conversationId) summaryById.set(s.conversationId, s);
+  }
+  const summary = summaryById.get(conversationId) || null;
+  const summaryFound = Boolean(summary);
 
-  if (workspaceRoot !== undefined && workspaceRoot !== null && String(workspaceRoot).trim() !== '') {
-    addLocalDir(String(workspaceRoot));
-  } else {
-    const summaries = readConversationSummaries({ appDataDir });
-    const summary = summaries.find((s) => s.conversationId === conversationId);
-    for (const uri of summary?.workspaceUris || []) {
-      addLocalDir(uri);
+  let candidateUris = Array.isArray(summary?.workspaceUris)
+    ? summary.workspaceUris.filter((u) => typeof u === 'string' && u.trim())
+    : [];
+  if (summary && candidateUris.length === 0) {
+    const visitedIds = new Set([conversationId]);
+    let cursorId = String(summary.parentConversationId || '').trim();
+    for (let hop = 0; hop < 8 && cursorId && !visitedIds.has(cursorId); hop++) {
+      visitedIds.add(cursorId);
+      const ancestor = summaryById.get(cursorId);
+      if (!ancestor) break;
+      const ancestorUris = Array.isArray(ancestor.workspaceUris)
+        ? ancestor.workspaceUris.filter((u) => typeof u === 'string' && u.trim())
+        : [];
+      if (ancestorUris.length > 0) {
+        candidateUris = ancestorUris;
+        break;
+      }
+      cursorId = String(ancestor.parentConversationId || '').trim();
     }
   }
+
+  const summaryLocalRoots = [];
+  for (const uri of candidateUris) {
+    const resolvedDir = resolveExistingRealDir(uri);
+    if (resolvedDir) summaryLocalRoots.push(resolvedDir);
+  }
+
+  const hasExplicitWs = typeof workspaceRoot === 'string' && workspaceRoot.trim().length > 0;
+  if (summaryFound || !allowUnboundWorkspaceRoot) {
+    if (hasExplicitWs) {
+      if (!isRemoteWorkspaceUri(workspaceRoot)) {
+        const explicit = resolveExistingRealDir(workspaceRoot);
+        if (explicit && summaryLocalRoots.some((sr) => isPathInsideDirectory(sr.dir, explicit.dir))) {
+          pushUniqueRoot(roots, seen, 'workspace', explicit);
+        }
+      }
+      // 未命中 summaryLocalRoots 时不添加任何 workspace root，也不回退其他工作区
+    } else {
+      for (const sr of summaryLocalRoots) {
+        pushUniqueRoot(roots, seen, 'workspace', sr);
+      }
+    }
+  } else if (hasExplicitWs) {
+    const explicit = resolveExistingRealDir(workspaceRoot);
+    if (explicit) {
+      pushUniqueRoot(roots, seen, 'workspace', explicit);
+    }
+  }
+
+  const explicitWorkspaceRejected = hasExplicitWs && !roots.some((r) => r.kind === 'workspace');
 
   const appRootDir = getAntigravityRoot(appDataDir);
   const brainDir = join(appRootDir, 'brain', conversationId);
-  const brainStat = safeStat(brainDir);
-  if (brainStat && brainStat.isDirectory()) {
-    try {
-      const realBrain = realpathSync(brainDir);
-      const key = process.platform === 'win32' ? realBrain.toLowerCase() : realBrain;
-      if (!seen.has(key)) {
-        seen.add(key);
-        roots.push({ kind: 'brain', dir: realBrain });
-      }
-    } catch {
-      // 忽略无效目录
-    }
+  const resolvedBrain = resolveExistingRealDir(brainDir);
+  if (resolvedBrain) {
+    pushUniqueRoot(roots, seen, 'brain', resolvedBrain);
   }
 
-  return { roots, appRootDir };
+  return { roots, appRootDir, explicitWorkspaceRejected };
 }
 
 /**
  * 安全只读预览工作区代码/Markdown 或会话图片附件（严格隔离目录穿越、远端路径与符号链接逃逸）
  */
-export function previewSessionFile({ conversationId, filePath, workspaceRoot, appDataDir } = {}) {
+export function previewSessionFile({
+  conversationId,
+  filePath,
+  workspaceRoot,
+  appDataDir,
+  allowUnboundWorkspaceRoot = true
+} = {}) {
   if (!isSafeConversationId(conversationId)) {
     return makePreviewError('INVALID_PATH', '会话标识无效。', filePath);
   }
@@ -2765,10 +2857,11 @@ export function previewSessionFile({ conversationId, filePath, workspaceRoot, ap
     return makePreviewError('INVALID_PATH', '不支持盘符相对路径，请传入完整绝对路径或工作区相对路径。', normalizedInput);
   }
 
-  const { roots, appRootDir } = collectAllowedLocalRoots({
+  const { roots, appRootDir, explicitWorkspaceRejected } = collectAllowedLocalRoots({
     conversationId,
     workspaceRoot,
-    appDataDir
+    appDataDir,
+    allowUnboundWorkspaceRoot
   });
 
   if (roots.length === 0) {
@@ -2781,13 +2874,18 @@ export function previewSessionFile({ conversationId, filePath, workspaceRoot, ap
 
   if (isAbsInput) {
     const absCandidate = resolve(normalizedInput);
-    const lexicalRoot = roots.find((r) => isPathInsideDirectory(r.dir, absCandidate));
+    const lexicalRoot = roots.find(
+      (r) => isPathInsideDirectory(r.dir, absCandidate) || isPathInsideDirectory(r.rawDir, absCandidate)
+    );
     if (!lexicalRoot) {
       return makePreviewError('OUT_OF_BOUNDS', '文件路径超出工作区及会话附件白名单边界。', absCandidate);
     }
     matchedCandidate = absCandidate;
     matchedRoot = lexicalRoot;
   } else {
+    if (explicitWorkspaceRejected) {
+      return makePreviewError('OUT_OF_BOUNDS', '工作区路径不在当前会话允许的本地边界内。', normalizedInput);
+    }
     // 相对路径优先在工作区根内尝试，未命中时再试会话附件目录（若词法阶段即穿越出当前根则立即拒绝）
     const wsRoots = roots.filter((r) => r.kind === 'workspace');
     const brainRoots = roots.filter((r) => r.kind === 'brain');

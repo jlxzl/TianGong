@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -12,6 +12,7 @@ import {
   startCacheMonitor
 } from '../src/core/cache-monitor.mjs';
 import { readEvents } from '../src/core/events.mjs';
+import { scanPrefixFingerprintsOnce } from '../src/core/prefix-fingerprint.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
 
 function createMonitorEnv() {
@@ -244,6 +245,126 @@ test('cache-monitor: 坏 JSON Fail-Open 与 startCacheMonitor 定时回调及停
     assert.equal(updates[updates.length - 1].summary24h.calls, 1);
     assert.equal(updates[updates.length - 1].summary24h.hitRatePct, 88.2);
   } finally {
+    env.cleanup();
+  }
+});
+
+test('cache-monitor R1 回归: M1 WAL 增量水位不漏扫、旧状态不误重扫、M4 跨工作区归因隔离', () => {
+  const env = createMonitorEnv();
+  const now = Date.now();
+  const min = 60 * 1000;
+  let liveDb = null;
+
+  try {
+    // [M1] 1. WAL 模式 DB：插入首条记录后关闭并回拨主库 mtime 到 now - 60_000
+    const walDbPath = join(env.appDataDir, 'conversations', 'conv-wal-mon.db');
+    const initDb = new DatabaseSync(walDbPath);
+    initDb.exec(
+      'PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; ' +
+      'CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); ' +
+      'CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);'
+    );
+    initDb.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      0,
+      buildGenMetadataBlob({
+        modelName: 'Gemini 4 Neon (XHigh)',
+        inputTokens: 60000,
+        cacheReadTokens: 0,
+        outputTokens: 200,
+        stepIndex: 1
+      })
+    );
+    initDb.prepare('INSERT INTO steps VALUES (?, ?)').run(1, buildStepMetadataBlob(now - 90_000));
+    initDb.close();
+
+    const oldDbSec = (now - 60_000) / 1000;
+    utimesSync(walDbPath, oldDbSec, oldDbSec);
+    const dbMtimeBefore = Math.floor(statSync(walDbPath).mtimeMs);
+
+    const firstScan = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(firstScan.ok, true);
+    assert.equal(firstScan.newRecords, 1);
+
+    // 验证去掉 lastDbFingerprint 的旧版 cache-stats.json 在无 .db-wal 时不触发全量重扫
+    const statsFile = getCacheStatsPath(env.dataDir);
+    const legacyJson = JSON.parse(readFileSync(statsFile, 'utf8'));
+    delete legacyJson.conversations['conv-wal-mon'].lastDbFingerprint;
+    writeFileSync(statsFile, JSON.stringify(legacyJson, null, 2), 'utf8');
+    const legacyIdempotent = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 1000 });
+    assert.equal(legacyIdempotent.scannedFiles, 0);
+    assert.equal(legacyIdempotent.newRecords, 0);
+
+    // 保持连接打开并插入第 2 条记录（仅写 .db-wal，主 .db mtimeMs 不变），并把 wal mtime 回拨出 5s 宽限期
+    liveDb = new DatabaseSync(walDbPath);
+    liveDb.exec('PRAGMA wal_autocheckpoint=0;');
+    liveDb.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      1,
+      buildGenMetadataBlob({
+        modelName: 'Gemini 4 Neon (XHigh)',
+        inputTokens: 5000,
+        cacheReadTokens: 60000,
+        outputTokens: 200,
+        stepIndex: 2
+      })
+    );
+    liveDb.prepare('INSERT INTO steps VALUES (?, ?)').run(2, buildStepMetadataBlob(now - 45_000));
+    const walPath = `${walDbPath}-wal`;
+    const walSec = (now - 30_000) / 1000;
+    utimesSync(walPath, walSec, walSec);
+    assert.equal(Math.floor(statSync(walDbPath).mtimeMs), dbMtimeBefore, '主 .db mtime 不应变化');
+
+    const walScan = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 2000 });
+    assert.equal(walScan.ok, true);
+    assert.equal(walScan.newRecords, 1, '仅写 .db-wal 时应检测到新记录');
+    liveDb.close();
+    liveDb = null;
+
+    // [M4] 跨工作区掉缓存归因隔离：只修改 wsA/AGENTS.md，wsB 与远端会话事件不得含 <workspace>/AGENTS.md
+    const wsA = join(env.root, 'ws-a');
+    const wsB = join(env.root, 'ws-b');
+    mkdirSync(wsA, { recursive: true });
+    mkdirSync(wsB, { recursive: true });
+    const ruleA = join(wsA, 'AGENTS.md');
+    writeFileSync(ruleA, '# WS-A v1', 'utf8');
+    scanPrefixFingerprintsOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, workspaceRoots: [wsA, wsB], now: now - 10 * min });
+    writeFileSync(ruleA, '# WS-A v2 modified', 'utf8');
+    scanPrefixFingerprintsOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, workspaceRoots: [wsA, wsB], now: now - 2 * min });
+
+    const sumDb = new DatabaseSync(join(env.appDataDir, 'conversation_summaries.db'));
+    sumDb.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT);');
+    sumDb.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?)').run(
+      'conv-wsb-drop',
+      JSON.stringify([`file:///${wsB.replace(/\\/g, '/')}`])
+    );
+    sumDb.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?)').run(
+      'conv-remote-drop',
+      JSON.stringify(['vscode-remote://ssh-remote+host/srv/app'])
+    );
+    sumDb.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?)').run(
+      'conv-wsa-drop',
+      JSON.stringify([`file:///${wsA.replace(/\\/g, '/')}`])
+    );
+    sumDb.close();
+
+    for (const cid of ['conv-wsb-drop', 'conv-remote-drop', 'conv-wsa-drop']) {
+      env.writeConvDb(cid, [
+        { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 80000, cacheReadTokens: 0, stepIndex: 1, ts: now - 4 * min },
+        { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 85000, cacheReadTokens: 0, stepIndex: 3, ts: now - min }
+      ]);
+    }
+
+    const dropScan = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(dropScan.ok, true);
+    const events = readEvents({ dataDir: env.dataDir, event: 'CacheMonitor' });
+    const evWsB = events.find((e) => e.conversationId === 'conv-wsb-drop');
+    const evRemote = events.find((e) => e.conversationId === 'conv-remote-drop');
+    const evWsA = events.find((e) => e.conversationId === 'conv-wsa-drop');
+    assert.ok(evWsB && evRemote && evWsA);
+    assert.doesNotMatch(evWsB.reason, /<workspace>\/AGENTS\.md/);
+    assert.doesNotMatch(evRemote.reason, /<workspace>\/AGENTS\.md/);
+    assert.match(evWsA.reason, /<workspace>\/AGENTS\.md/);
+  } finally {
+    try { liveDb?.close(); } catch { /* noop */ }
     env.cleanup();
   }
 });

@@ -139,6 +139,7 @@ export async function startSidecar(options = {}) {
   if (!options.disableCacheMonitor && process.env.TIANGONG_DISABLE_CACHE_MONITOR !== '1') {
     cacheMonitor = startCacheMonitor({
       dataDir,
+      appDataDir: options.appDataDir,
       getSettings: () => currentSettings,
       onUpdated: (stats) => {
         if (cdpBridge && stats) {
@@ -154,12 +155,10 @@ export async function startSidecar(options = {}) {
       dataDir,
       appDataDir: options.appDataDir,
       getSettings: () => currentSettings,
+      beforeScan: ({ now } = {}) => {
+        scanPrefixFingerprintsOnce({ dataDir, appDataDir: options.appDataDir, now });
+      },
       onUpdate: (info) => {
-        try {
-          scanPrefixFingerprintsOnce({ dataDir, appDataDir: options.appDataDir });
-        } catch {
-          // Fail-Open：忽略前缀指纹定时刷新异常
-        }
         if (cdpBridge) {
           void cdpBridge.broadcastEvent('insights-updated', info ?? {});
         }

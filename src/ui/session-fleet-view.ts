@@ -493,8 +493,8 @@ function doesTaskMatchMember(
   const ownerLower = String(task.owner || '').trim().toLowerCase();
   if (!ownerLower) return false;
   return (
-    focusedMember.agentName.toLowerCase() === ownerLower ||
-    focusedMember.displayName.toLowerCase() === ownerLower ||
+    String(focusedMember.agentName || '').trim().toLowerCase() === ownerLower ||
+    String(focusedMember.displayName || '').trim().toLowerCase() === ownerLower ||
     (focusedMember.isRoot && ownerLower === 'coordinator')
   );
 }
@@ -1666,12 +1666,7 @@ export function mountSessionFleetView(
     syncSwimlaneToolbarState();
   }
 
-  function renderSwimlanesBody(model: EffectiveModel): void {
-    if (!swimlaneBodyEl) return;
-    clearNode(swimlaneBodyEl);
-    laneRefs.clear();
-
-    // 为每条泳道映射相关消息事件
+  function buildMsgsByMember(model: EffectiveModel): Map<string, FleetMessageEvent[]> {
     const msgsByMember = new Map<string, FleetMessageEvent[]>();
     for (const m of model.members) {
       msgsByMember.set(m.conversationId, []);
@@ -1683,6 +1678,46 @@ export function mountSessionFleetView(
         }
       }
     }
+    return msgsByMember;
+  }
+
+  function isSwimlaneVisible(
+    lane: FleetSwimlaneSpan,
+    model: EffectiveModel,
+    msgsByMember: Map<string, FleetMessageEvent[]>
+  ): boolean {
+    if (focusedMemberId && lane.conversationId !== focusedMemberId) {
+      return false;
+    }
+    const member = model.memberMap.get(lane.conversationId);
+    const laneMsgs = msgsByMember.get(lane.conversationId) || [];
+    if (hideQuietLanes && lane.status !== 'running' && laneMsgs.length === 0) {
+      return false;
+    }
+    const q = laneSearchQuery.trim().toLowerCase();
+    if (q) {
+      const hay = [
+        lane.agentName,
+        lane.label,
+        lane.conversationId,
+        member?.agentName || '',
+        member?.displayName || '',
+        member?.modelLabel || '',
+        member?.model || '',
+        member?.title || ''
+      ].join(' ').toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }
+
+  function renderSwimlanesBody(model: EffectiveModel): void {
+    if (!swimlaneBodyEl) return;
+    clearNode(swimlaneBodyEl);
+    laneRefs.clear();
+
+    // 为每条泳道映射相关消息事件
+    const msgsByMember = buildMsgsByMember(model);
 
     // 计算统一时间轴范围
     let minMs = Infinity;
@@ -1706,31 +1741,7 @@ export function mountSessionFleetView(
     const spanMs = maxMs - minMs;
 
     // 过滤与排序泳道
-    const q = laneSearchQuery.trim().toLowerCase();
-    const visibleLanes = model.swimlanes.filter((lane) => {
-      if (focusedMemberId && lane.conversationId !== focusedMemberId) {
-        return false;
-      }
-      const member = model.memberMap.get(lane.conversationId);
-      const laneMsgs = msgsByMember.get(lane.conversationId) || [];
-      if (hideQuietLanes && lane.status !== 'running' && laneMsgs.length === 0) {
-        return false;
-      }
-      if (q) {
-        const hay = [
-          lane.agentName,
-          lane.label,
-          lane.conversationId,
-          member?.agentName || '',
-          member?.displayName || '',
-          member?.modelLabel || '',
-          member?.model || '',
-          member?.title || ''
-        ].join(' ').toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    const visibleLanes = model.swimlanes.filter((lane) => isSwimlaneVisible(lane, model, msgsByMember));
 
     visibleLanes.sort((a, b) => {
       if (laneSortOrder === 'asc') {
@@ -1912,9 +1923,11 @@ export function mountSessionFleetView(
       btn.type = 'button';
       btn.setAttribute('data-tg-task-status', def.key);
       btn.addEventListener('click', () => {
+        const latest = computeEffectiveModel();
+        if (!latest) return;
         taskStatusFilter = def.key;
-        renderTasksToolbar(model);
-        renderTasksBody(model);
+        renderTasksToolbar(latest);
+        renderTasksBody(latest);
       });
       statusGroup.appendChild(btn);
     }
@@ -1931,9 +1944,11 @@ export function mountSessionFleetView(
       allGroupBtn.type = 'button';
       allGroupBtn.setAttribute('data-tg-task-group', 'all');
       allGroupBtn.addEventListener('click', () => {
+        const latest = computeEffectiveModel();
+        if (!latest) return;
         taskGroupFilter = 'all';
-        renderTasksToolbar(model);
-        renderTasksBody(model);
+        renderTasksToolbar(latest);
+        renderTasksBody(latest);
       });
       groupPills.appendChild(allGroupBtn);
 
@@ -1947,9 +1962,11 @@ export function mountSessionFleetView(
         gBtn.type = 'button';
         gBtn.setAttribute('data-tg-task-group', g);
         gBtn.addEventListener('click', () => {
+          const latest = computeEffectiveModel();
+          if (!latest) return;
           taskGroupFilter = taskGroupFilter === g ? 'all' : g;
-          renderTasksToolbar(model);
-          renderTasksBody(model);
+          renderTasksToolbar(latest);
+          renderTasksBody(latest);
         });
         groupPills.appendChild(gBtn);
       }
@@ -2094,8 +2111,10 @@ export function mountSessionFleetView(
         card.addEventListener('click', (e) => {
           const tgt = e.target as HTMLElement | null;
           if (tgt && typeof tgt.closest === 'function' && tgt.closest('button')) return;
+          const latest = computeEffectiveModel();
+          if (!latest) return;
           selectedTaskId = selectedTaskId === task.id ? '' : task.id;
-          renderTasksBody(model);
+          renderTasksBody(latest);
         });
 
         groupBox.appendChild(card);
@@ -2204,9 +2223,11 @@ export function mountSessionFleetView(
       btn.type = 'button';
       btn.setAttribute('data-tg-msg-kind', def.key);
       btn.addEventListener('click', () => {
+        const latest = computeEffectiveModel();
+        if (!latest) return;
         msgTypeFilter = def.key;
-        renderInspectorPills(model);
-        renderInspectorBody(model);
+        renderInspectorPills(latest);
+        renderInspectorBody(latest);
       });
       inspectorPillsEl.appendChild(btn);
     }
@@ -2357,16 +2378,20 @@ export function mountSessionFleetView(
       row.appendChild(makeEl(doc, 'div', 'tg-fleet-msg-summary', msg.summary || ''));
 
       row.addEventListener('click', () => {
+        const latest = computeEffectiveModel();
+        if (!latest) return;
         selectedMessageId = selectedMessageId === msg.id ? '' : msg.id;
-        renderSwimlanesBody(model);
-        renderInspectorBody(model);
+        renderSwimlanesBody(latest);
+        renderInspectorBody(latest);
       });
       row.addEventListener('keydown', (e: KeyboardEvent) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
+          const latest = computeEffectiveModel();
+          if (!latest) return;
           selectedMessageId = selectedMessageId === msg.id ? '' : msg.id;
-          renderSwimlanesBody(model);
-          renderInspectorBody(model);
+          renderSwimlanesBody(latest);
+          renderInspectorBody(latest);
         }
       });
 
@@ -2387,9 +2412,11 @@ export function mountSessionFleetView(
       closeBtn.setAttribute('aria-label', '收起事件明细');
       closeBtn.appendChild(makeIconSpan(doc, 'close', 12));
       closeBtn.addEventListener('click', () => {
+        const latest = computeEffectiveModel();
+        if (!latest) return;
         selectedMessageId = '';
-        renderSwimlanesBody(model);
-        renderInspectorBody(model);
+        renderSwimlanesBody(latest);
+        renderInspectorBody(latest);
       });
       dHead.appendChild(closeBtn);
       detail.appendChild(dHead);
@@ -2547,6 +2574,23 @@ export function mountSessionFleetView(
     }
 
     // 3. 原地刷新泳道状态条与状态徽标
+    if (hideQuietLanes && swimlaneBodyEl) {
+      const msgsByMember = buildMsgsByMember(model);
+      const expectedIds = new Set<string>();
+      for (const lane of model.swimlanes) {
+        if (isSwimlaneVisible(lane, model, msgsByMember)) {
+          expectedIds.add(lane.conversationId);
+        }
+      }
+      const needRebuild =
+        expectedIds.size !== laneRefs.size ||
+        Array.from(expectedIds).some((id) => !laneRefs.has(id));
+      if (needRebuild) {
+        renderSwimlanesBody(model);
+        return;
+      }
+    }
+
     for (const lane of model.swimlanes) {
       const lRef = laneRefs.get(lane.conversationId);
       if (!lRef) continue;

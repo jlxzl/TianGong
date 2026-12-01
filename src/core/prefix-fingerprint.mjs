@@ -598,7 +598,7 @@ function pruneChangesTimeline(changes, nowTs) {
   return kept;
 }
 
-function readRawPrefixState(filePath, nowTs, { throwOnIoError = false } = {}) {
+function readRawPrefixState(filePath, nowTs, { throwOnIoError = false, skipPrune = false } = {}) {
   let raw;
   try {
     raw = readFileSyncWithRetry(filePath);
@@ -635,7 +635,17 @@ function readRawPrefixState(filePath, nowTs, { throwOnIoError = false } = {}) {
       }
     }
     const rawChanges = Array.isArray(parsed.changes) ? parsed.changes : [];
-    const cleanChanges = pruneChangesTimeline(rawChanges, nowTs);
+    let cleanChanges;
+    if (skipPrune) {
+      cleanChanges = [];
+      for (const item of rawChanges) {
+        const clean = sanitizeStoredChangeItem(item);
+        if (clean) cleanChanges.push(clean);
+      }
+      cleanChanges.sort((a, b) => a.detectedAtMs - b.detectedAtMs);
+    } else {
+      cleanChanges = pruneChangesTimeline(rawChanges, nowTs);
+    }
     const initialized = parsed.initialized === true || Object.keys(cleanFiles).length > 0 || cleanChanges.length > 0;
     return {
       version: PREFIX_FINGERPRINT_VERSION,
@@ -661,9 +671,9 @@ function resolveAutoWorkspaceRoots(appDataDir) {
     const roots = [];
     const seen = new Set();
     for (const item of summaries) {
-      const workspaces = Array.isArray(item?.workspaces) ? item.workspaces : [];
-      for (const ws of workspaces) {
-        const norm = resolveLocalWorkspacePath(ws?.path || '');
+      const uris = Array.isArray(item?.workspaceUris) ? item.workspaceUris : [];
+      for (const uri of uris) {
+        const norm = resolveLocalWorkspacePath(uri);
         if (!norm) continue;
         const key = IS_WIN32 ? norm.toLowerCase() : norm;
         if (seen.has(key)) continue;
@@ -864,7 +874,7 @@ export function findPrefixChangeBetween(startMs, endMs, { dataDir, workspaceRoot
     const hi = Math.max(a, b) + CHANGE_WINDOW_PADDING_MS;
 
     const filePath = getPrefixFingerprintPath(dataDir);
-    const state = readRawPrefixState(filePath, Date.now());
+    const state = readRawPrefixState(filePath, 0, { skipPrune: true });
     if (!state.changes.length) return [];
 
     const hasWorkspaceFilter = typeof workspaceRoot === 'string' && workspaceRoot.trim().length > 0;
@@ -890,14 +900,29 @@ export function findPrefixChangeBetween(startMs, endMs, { dataDir, workspaceRoot
   }
 }
 
+function toNonNegIntOrNull(raw) {
+  if (
+    raw === null ||
+    raw === undefined ||
+    typeof raw === 'boolean' ||
+    typeof raw === 'symbol' ||
+    typeof raw === 'object' ||
+    (typeof raw === 'string' && raw.trim() === '')
+  ) {
+    return null;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+}
+
 function extractGenCtxTokens(gen) {
   if (!gen || typeof gen !== 'object') return 0;
   for (const key of ['providerInputTokens', 'ctxTokens', 'lastCtxTokens', 'totalInputTokens']) {
-    const v = Number(gen[key]);
-    if (Number.isFinite(v) && v >= 0) return Math.floor(v);
+    const v = toNonNegIntOrNull(gen[key]);
+    if (v !== null) return v;
   }
-  const used = Number(gen.contextUsedTokens);
-  if (Number.isFinite(used) && used > 0) return Math.floor(used);
+  const used = toNonNegIntOrNull(gen.contextUsedTokens);
+  if (used !== null && used > 0) return used;
   return toNonNegInt(gen.inputTokens) + toNonNegInt(gen.cacheReadTokens);
 }
 

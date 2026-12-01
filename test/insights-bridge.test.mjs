@@ -5,6 +5,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync
 } from 'node:fs';
@@ -12,7 +13,8 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { getContextLedgerPath } from '../src/core/context-ledger.mjs';
+import { getCacheStatsPath } from '../src/core/cache-monitor.mjs';
+import { getContextLedgerPath, queryInsightsOverview } from '../src/core/context-ledger.mjs';
 import { getPrefixFingerprintPath } from '../src/core/prefix-fingerprint.mjs';
 import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
 import { createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
@@ -464,6 +466,71 @@ test('insights-bridge: 5 个 insights.* RPC 全链路闭环、settings 透传与
     assert.equal(previewEscape.result.ok, false);
     assert.equal(previewEscape.result.code, 'OUT_OF_BOUNDS');
 
+    // [C1] CDP 侧绝不可信任外部传入的未绑定/越界 workspaceRoot
+    const outsideDir = mkdtempSync(join(tmpdir(), 'tg-ins-outside-'));
+    try {
+      const outsideSecret = join(outsideDir, 'secret.txt');
+      writeFileSync(outsideSecret, 'TOP_SECRET', 'utf8');
+      const rootAttachDir = join(appRoot, 'brain', 'conv-root', '.user_uploaded');
+      mkdirSync(rootAttachDir, { recursive: true });
+      writeFileSync(join(rootAttachDir, 'shot.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+      const forgedBoundRes = await invokeRpc('rpc-preview-forged-bound', 'insights.previewFile', {
+        conversationId: 'conv-root',
+        filePath: 'secret.txt',
+        workspaceRoot: outsideDir
+      });
+      assert.equal(forgedBoundRes.ok, true);
+      assert.equal(forgedBoundRes.result.ok, false);
+      assert.equal(forgedBoundRes.result.code, 'OUT_OF_BOUNDS');
+
+      const forgedBoundAbsRes = await invokeRpc('rpc-preview-forged-bound-abs', 'insights.previewFile', {
+        conversationId: 'conv-root',
+        filePath: outsideSecret,
+        workspaceRoot: outsideDir
+      });
+      assert.equal(forgedBoundAbsRes.ok, true);
+      assert.equal(forgedBoundAbsRes.result.ok, false);
+      assert.equal(forgedBoundAbsRes.result.code, 'OUT_OF_BOUNDS');
+
+      const forgedUnregRes = await invokeRpc('rpc-preview-forged-unreg', 'insights.previewFile', {
+        conversationId: 'unregistered-conv',
+        filePath: 'secret.txt',
+        workspaceRoot: outsideDir
+      });
+      assert.equal(forgedUnregRes.ok, true);
+      assert.equal(forgedUnregRes.result.ok, false);
+      assert.equal(forgedUnregRes.result.code, 'OUT_OF_BOUNDS');
+
+      const forgedUnregAbsRes = await invokeRpc('rpc-preview-forged-unreg-abs', 'insights.previewFile', {
+        conversationId: 'unregistered-conv',
+        filePath: outsideSecret,
+        workspaceRoot: outsideDir
+      });
+      assert.equal(forgedUnregAbsRes.ok, true);
+      assert.equal(forgedUnregAbsRes.result.ok, false);
+      assert.equal(forgedUnregAbsRes.result.code, 'OUT_OF_BOUNDS');
+
+      const omittedWsBrainRes = await invokeRpc('rpc-preview-brain-omit-ws', 'insights.previewFile', {
+        conversationId: 'conv-root',
+        filePath: '.user_uploaded/shot.png'
+      });
+      assert.equal(omittedWsBrainRes.ok, true);
+      assert.equal(omittedWsBrainRes.result.ok, true);
+      assert.equal(omittedWsBrainRes.result.kind, 'image');
+
+      const validMissingRes = await invokeRpc('rpc-preview-valid-missing', 'insights.previewFile', {
+        conversationId: 'conv-root',
+        filePath: 'src/nonexistent.mjs',
+        workspaceRoot: wsDir
+      });
+      assert.equal(validMissingRes.ok, true);
+      assert.equal(validMissingRes.result.ok, false);
+      assert.equal(validMissingRes.result.code, 'NOT_FOUND');
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+
     // 7. 严格参数校验（均应返回 INVALID_PARAMS）
     const badCalls = [
       ['bad-sess', 'insights.session', { conversationId: '   ' }],
@@ -471,7 +538,8 @@ test('insights-bridge: 5 个 insights.* RPC 全链路闭环、settings 透传与
       ['bad-step-idx-neg', 'insights.stepDetail', { conversationId: 'conv-root', stepIndex: -1 }],
       ['bad-step-idx-str', 'insights.stepDetail', { conversationId: 'conv-root', stepIndex: '1' }],
       ['bad-fleet', 'insights.fleet', {}],
-      ['bad-preview-path', 'insights.previewFile', { conversationId: 'conv-root', filePath: '' }]
+      ['bad-preview-path', 'insights.previewFile', { conversationId: 'conv-root', filePath: '' }],
+      ['bad-preview-ws-obj', 'insights.previewFile', { conversationId: 'conv-root', filePath: 'src/demo.mjs', workspaceRoot: {} }]
     ];
     for (const [id, method, params] of badCalls) {
       const badRes = await invokeRpc(id, method, params);
@@ -573,5 +641,146 @@ test('sidecar/main: 启动 contextLedgerMonitor 联动刷新前缀指纹、推�
     rmSync(appRoot, { recursive: true, force: true });
     rmSync(wsDir, { recursive: true, force: true });
     rmSync(disabledDir, { recursive: true, force: true });
+  }
+});
+
+test('insights-bridge & sidecar/main R1 回归: M9 超大响应降级 RESPONSE_TOO_LARGE、M6 先指纹后账本归因与 CacheMonitor 隔离', async () => {
+  // [M9] 超出 maxRpcResponseBytes 阈值时下发 RESPONSE_TOO_LARGE 降级响应而非静默吞错
+  const m9DataDir = mkdtempSync(join(tmpdir(), 'tg-ins-m9-data-'));
+  const m9AppRoot = mkdtempSync(join(tmpdir(), 'tg-ins-m9-app-'));
+  const m9WsDir = mkdtempSync(join(tmpdir(), 'tg-ins-m9-ws-'));
+  const m9PortFile = join(m9DataDir, 'DevToolsActivePort');
+  const m9MockCdp = createMockCdpServer();
+  const m9Port = await m9MockCdp.start();
+  writeFileSync(m9PortFile, `${m9Port}\n/devtools/browser/mock\n`, 'utf8');
+  seedInsightsFixture(m9AppRoot, m9WsDir);
+
+  const m9Supervisor = createServerSupervisor({ dataDir: m9DataDir });
+  const m9Bridge = createCdpBridge({
+    dataDir: m9DataDir,
+    appDataDir: m9AppRoot,
+    version: '0.8.0-m9',
+    supervisor: m9Supervisor,
+    portFile: m9PortFile,
+    pollIntervalMs: 80,
+    skipHubProbe: true,
+    maxRpcResponseBytes: 1024,
+    recordDebugPortReadyFn: () => {},
+    maybeActivateCdpFn: async () => ({ action: 'skipped', patched: [] })
+  });
+
+  try {
+    m9Bridge.start();
+    await waitFor(() => m9Bridge.getStatus().attachedWindows === 1);
+    m9MockCdp.emitBindingCall('__tiangongHost', {
+      id: 'rpc-oversize',
+      method: 'insights.session',
+      params: { conversationId: 'conv-root' }
+    });
+    const oversizeRes = await waitFor(() =>
+      m9MockCdp.extractPushedMessages().find((m) => m.type === 'response' && m.id === 'rpc-oversize')
+    );
+    assert.equal(oversizeRes.ok, false);
+    assert.equal(oversizeRes.code, 'RESPONSE_TOO_LARGE');
+  } finally {
+    await m9Bridge.stop();
+    await m9Supervisor.stopAll();
+    await m9MockCdp.close();
+    rmSync(m9DataDir, { recursive: true, force: true });
+    rmSync(m9AppRoot, { recursive: true, force: true });
+    rmSync(m9WsDir, { recursive: true, force: true });
+  }
+
+  // [M6] sidecar/main: beforeScan 先扫描前缀指纹再做账本归因，且 startCacheMonitor 传入隔离 appDataDir
+  const m6Root = mkdtempSync(join(tmpdir(), 'tg-ins-m6-'));
+  const m6DataDir = join(m6Root, 'plugin_data');
+  const m6AppRoot = join(m6Root, 'agy');
+  const m6ConfigRoot = join(m6Root, 'config');
+  const m6WsDir = join(m6Root, 'ws');
+  mkdirSync(m6DataDir, { recursive: true });
+  mkdirSync(m6ConfigRoot, { recursive: true });
+  writeFileSync(join(m6ConfigRoot, 'AGENTS.md'), '# Baseline rules v1\n', 'utf8');
+  seedInsightsFixture(m6AppRoot, m6WsDir);
+
+  const m6PortFile = join(m6DataDir, 'DevToolsActivePort');
+  const m6MockCdp = createMockCdpServer();
+  const m6Port = await m6MockCdp.start();
+  writeFileSync(m6PortFile, `${m6Port}\n/devtools/browser/mock\n`, 'utf8');
+
+  let m6Handle = null;
+  try {
+    m6Handle = await startSidecar({
+      dataDir: m6DataDir,
+      appDataDir: m6AppRoot,
+      version: '0.8.0-m6',
+      registerSignals: false,
+      exitProcess: false,
+      disableQuotaSampler: true,
+      disableCacheMonitor: false,
+      settingsPollMs: 5000,
+      cacheMonitorOptions: {
+        initialDelayMs: 60_000,
+        pollIntervalMs: 60_000
+      },
+      contextLedgerOptions: {
+        initialDelayMs: 60_000,
+        intervalMs: 60_000
+      },
+      cdpBridgeOptions: {
+        portFile: m6PortFile,
+        pollIntervalMs: 80,
+        skipHubProbe: true,
+        recordDebugPortReadyFn: () => {},
+        maybeActivateCdpFn: async () => ({ action: 'skipped', patched: [] })
+      }
+    });
+
+    await m6Handle.contextLedgerMonitor.triggerNow({ force: true });
+    await m6Handle.cacheMonitor.scanNow({ force: true });
+
+    // 修改 configRoot/AGENTS.md 并向 conv-root.db 追加短间隔掉缓存 generation
+    writeFileSync(join(m6ConfigRoot, 'AGENTS.md'), '# Modified rules v2 causing cache drop\n', 'utf8');
+    const nowTs = Date.now();
+    const convDb = new DatabaseSync(join(m6AppRoot, 'conversations', 'conv-root.db'));
+    convDb.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+      1,
+      buildGenMetadataBlob({
+        modelName: 'Gemini 4 Neon (XHigh)',
+        inputTokens: 90000,
+        cacheReadTokens: 0,
+        outputTokens: 500,
+        contextUsedTokens: 90000,
+        contextMaxTokens: 1000000,
+        stepIndex: 2
+      })
+    );
+    convDb.prepare('INSERT INTO steps VALUES (?, ?, ?, ?, ?)').run(
+      2, 15, 3, 0, buildStepMetadataBlob({ createdMs: nowTs - 100, completedMs: nowTs })
+    );
+    convDb.close();
+
+    await m6Handle.contextLedgerMonitor.triggerNow({ force: true });
+
+    const ov = queryInsightsOverview({ range: '7d' }, { dataDir: m6DataDir, appDataDir: m6AppRoot, now: nowTs + 1000 });
+    const rootSession = ov.sessions.find((s) => s.conversationId === 'conv-root');
+    assert.ok(rootSession);
+    assert.equal(rootSession.lastDropCause, 'prefix_rule_changed', '应先扫描前缀指纹再账本归因，不得滞后误记 upstream_eviction');
+
+    const cacheStatsRaw = JSON.parse(readFileSync(getCacheStatsPath(m6DataDir), 'utf8'));
+    const recordedConvIds = Object.keys(cacheStatsRaw.conversations || {});
+    assert.ok(recordedConvIds.includes('conv-root'), 'CacheMonitor 应实际扫描并记录隔离目录内的 conv-root');
+    assert.ok(recordedConvIds.every((id) => id === 'conv-root' || id === 'conv-worker'), 'CacheMonitor 必须严格隔离在测试 appDataDir 内');
+
+    // [R2-m1] beforeScan 应透传 triggerNow 注入的 { now } 给 scanPrefixFingerprintsOnce
+    const customTriggerNow = nowTs + 12_345;
+    writeFileSync(join(m6ConfigRoot, 'AGENTS.md'), '# Modified rules v3 for custom now check\n', 'utf8');
+    await m6Handle.contextLedgerMonitor.triggerNow({ force: true, now: customTriggerNow });
+    const fpState = JSON.parse(readFileSync(getPrefixFingerprintPath(m6DataDir), 'utf8'));
+    const latestChange = fpState.changes[fpState.changes.length - 1];
+    assert.equal(latestChange.detectedAtMs, customTriggerNow, 'beforeScan 必须把 triggerNow 传入的 now 透传给前缀指纹扫描');
+  } finally {
+    if (m6Handle) await m6Handle.shutdown('m6-finally');
+    await m6MockCdp.close();
+    rmSync(m6Root, { recursive: true, force: true });
   }
 });

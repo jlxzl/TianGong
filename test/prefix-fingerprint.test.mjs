@@ -614,3 +614,95 @@ test('prefix-fingerprint + cache-monitor: 联动在 CacheMonitor 审计事件输
     env.cleanup();
   }
 });
+
+test('prefix-fingerprint R1 回归: M2 历史时间窗不随墙钟裁剪、M3 null 回退 ctxTokens、M5 跳过远端工作区 URI', () => {
+  const env = createFingerprintEnv();
+  try {
+    // [M2] 历史固定时间（远早于当前墙钟 7 天），findPrefixChangeBetween 仍可命中历史记录
+    const oldNow = Date.UTC(2025, 0, 1, 12, 0, 0);
+    env.writeFile(join(env.configRoot, 'AGENTS.md'), '# historical v1');
+    const base = scanPrefixFingerprintsOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: oldNow
+    });
+    assert.equal(base.ok, true);
+
+    env.writeFile(join(env.configRoot, 'AGENTS.md'), '# historical v2 changed');
+    const changed = scanPrefixFingerprintsOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: oldNow + 60_000
+    });
+    assert.equal(changed.ok, true);
+    assert.equal(changed.newChanges.length, 1);
+
+    const histHits = findPrefixChangeBetween(oldNow + 50_000, oldNow + 70_000, { dataDir: env.dataDir });
+    assert.ok(histHits.length >= 1, 'findPrefixChangeBetween 不应以 Date.now() 裁剪 7 天前历史变更');
+    assert.equal(histHits[0].displayPath, '~/.gemini/config/AGENTS.md');
+
+    // [M3] providerInputTokens: null 不得短路为 0，应回退到 ctxTokens / contextUsedTokens
+    const nullFallbackAttr = classifyCacheDrop({
+      prevGen: { providerInputTokens: null, ctxTokens: 90000 },
+      currGen: {
+        modelName: 'Gemini 4 Neon (XHigh)',
+        providerInputTokens: null,
+        ctxTokens: 100000,
+        cacheReadTokens: 0
+      },
+      idleMinutes: 1,
+      transcriptSignals: { hasNewImage: true }
+    });
+    assert.equal(nullFallbackAttr.cause, 'image_attachment');
+    assert.equal(nullFallbackAttr.prevCtxTokens, 90000);
+    assert.equal(nullFallbackAttr.currCtxTokens, 100000);
+    assert.ok(nullFallbackAttr.estimatedWasteUsd > 0.25);
+
+    // 显式数字 0 仍保留为 0（不可被当作缺失）
+    const explicitZeroAttr = classifyCacheDrop({
+      prevGen: { providerInputTokens: 0, ctxTokens: 90000 },
+      currGen: {
+        modelName: 'Gemini 4 Neon (XHigh)',
+        providerInputTokens: 0,
+        ctxTokens: 100000,
+        cacheReadTokens: 0
+      },
+      idleMinutes: 1,
+      transcriptSignals: { hasNewImage: true }
+    });
+    assert.equal(explicitZeroAttr.prevCtxTokens, 0);
+    assert.equal(explicitZeroAttr.currCtxTokens, 0);
+    assert.equal(explicitZeroAttr.cause, 'upstream_eviction');
+
+    // [M5] resolveAutoWorkspaceRoots 应读取原始 workspaceUris 并跳过 vscode-remote:// 即使本机存在同名路径
+    env.writeFile(join(env.wsA, 'AGENTS.md'), '# Local WS A rule');
+    const sumDb = new DatabaseSync(join(env.appDataDir, 'conversation_summaries.db'));
+    sumDb.exec(`
+      CREATE TABLE IF NOT EXISTS conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        workspace_uris TEXT,
+        last_modified_time TEXT
+      );
+    `);
+    sumDb.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)').run(
+      'conv-remote-ws',
+      JSON.stringify([`vscode-remote://ssh-remote+box/${env.wsA.replace(/\\/g, '/')}`]),
+      new Date().toISOString()
+    );
+    sumDb.close();
+
+    const remoteScan = scanPrefixFingerprintsOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: Date.now()
+    });
+    assert.equal(remoteScan.ok, true);
+    assert.equal(
+      remoteScan.breakdown.files.some((f) => f.displayPath.startsWith('<workspace>/')),
+      false,
+      '远端 vscode-remote:// URI 不得被误当作本机工作区扫描'
+    );
+  } finally {
+    env.cleanup();
+  }
+});

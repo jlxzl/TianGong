@@ -159,6 +159,17 @@ function parseTranscriptLines(rawText, dropFirstLine, dropLastLine) {
   return entries;
 }
 
+function readExactAt(fd, length, position) {
+  const buf = Buffer.allocUnsafe(length);
+  let totalRead = 0;
+  while (totalRead < length) {
+    const n = readSync(fd, buf, totalRead, length - totalRead, position + totalRead);
+    if (n <= 0) break;
+    totalRead += n;
+  }
+  return buf.subarray(0, totalRead);
+}
+
 /**
  * 带字节限额地读取会话 transcript.jsonl（超限文件仅取首尾片段防止卡顿）
  */
@@ -181,24 +192,21 @@ function readBoundedTranscriptEntries(conversationId, appDataDir) {
     if (!st.size) return [];
 
     if (st.size <= MAX_TRANSCRIPT_BYTES) {
-      const buf = Buffer.allocUnsafe(st.size);
-      const bytesRead = readSync(fd, buf, 0, st.size, 0);
-      return parseTranscriptLines(buf.subarray(0, bytesRead).toString('utf8'), false, false);
+      const chunk = readExactAt(fd, st.size, 0);
+      return parseTranscriptLines(chunk.toString('utf8'), false, false);
     }
 
-    const headBuf = Buffer.allocUnsafe(TRANSCRIPT_SLICE_BYTES);
-    const headBytes = readSync(fd, headBuf, 0, TRANSCRIPT_SLICE_BYTES, 0);
+    const headChunk = readExactAt(fd, TRANSCRIPT_SLICE_BYTES, 0);
     const headEntries = parseTranscriptLines(
-      headBuf.subarray(0, headBytes).toString('utf8'),
+      headChunk.toString('utf8'),
       false,
       true
     );
 
     const tailOffset = Math.max(0, st.size - TRANSCRIPT_SLICE_BYTES);
-    const tailBuf = Buffer.allocUnsafe(TRANSCRIPT_SLICE_BYTES);
-    const tailBytes = readSync(fd, tailBuf, 0, TRANSCRIPT_SLICE_BYTES, tailOffset);
+    const tailChunk = readExactAt(fd, TRANSCRIPT_SLICE_BYTES, tailOffset);
     const tailEntries = parseTranscriptLines(
-      tailBuf.subarray(0, tailBytes).toString('utf8'),
+      tailChunk.toString('utf8'),
       tailOffset > 0,
       false
     );
@@ -567,7 +575,7 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
         const call = calls[cIdx];
         if (!call || typeof call !== 'object') continue;
         const toolName = String(call.name || '').trim().toLowerCase();
-        const args = unwrapArgsObject(call.args);
+        const args = unwrapArgsObject(call.args ?? call.arguments ?? call.input);
         const msgId = `${fromId.slice(0, 8)}-${stepIndex ?? eIdx}-${cIdx}`;
 
         if (toolName === 'swarm') {
@@ -772,6 +780,7 @@ function buildFleetEdges(members, messages) {
   const edges = [];
 
   for (const m of members) {
+    if (m.isRoot) continue;
     if (!m.parentConversationId || m.conversationId === m.parentConversationId) continue;
     if (!memberIds.has(m.parentConversationId)) continue;
     let label = 'subagent';
@@ -788,7 +797,7 @@ function buildFleetEdges(members, messages) {
 
   const msgCounts = new Map();
   for (const msg of messages) {
-    if (msg.kind === 'swarm_add') continue;
+    if (msg.kind !== 'swarm_post' && msg.kind !== 'send_message') continue;
     if (!msg.fromId || !msg.toId || msg.fromId === msg.toId) continue;
     if (!memberIds.has(msg.fromId) || !memberIds.has(msg.toId)) continue;
     const pairKey = `${msg.fromId}=>${msg.toId}`;
@@ -1145,7 +1154,7 @@ export function readSessionFleet(
           : (Array.isArray(entry.toolCalls) ? entry.toolCalls : []);
         for (const call of calls) {
           if (String(call?.name || '').trim().toLowerCase() !== 'invoke_subagent') continue;
-          const args = unwrapArgsObject(call.args);
+          const args = unwrapArgsObject(call.args ?? call.arguments ?? call.input);
           const typeName = String(args.TypeName ?? args.typeName ?? '').trim().toLowerCase();
           if (typeName && !BUILTIN_SUBAGENT_NAMES.has(typeName)) {
             customSubagentNames.add(typeName);

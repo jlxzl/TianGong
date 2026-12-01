@@ -65,6 +65,7 @@ const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1'
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 3500;
 const DEFAULT_CDP_CMD_TIMEOUT_MS = 5000;
+const MAX_RPC_RESPONSE_BYTES = 8 * 1024 * 1024;
 
 const HUB_PROBE_EXPRESSION = `(function(){try{if(typeof location==='undefined'||location.protocol!=='https:')return false;if(typeof globalThis.__tiangongNative!=='undefined')return true;if(typeof document!=='undefined'&&(document.querySelector('[data-testid="overview-panel"]')||document.querySelector('a[href="/customizations"]')))return true;var ua=typeof navigator!=='undefined'?String(navigator.userAgent||''):'';var title=typeof document!=='undefined'?String(document.title||''):'';return /Antigravity\\//i.test(ua)&&(/Antigravity/i.test(title)||/^\\/(?:c\\/[a-zA-Z0-9]|customizations|tiangong)/.test(location.pathname||''));}catch(_e){return false;}})()`;
 
@@ -304,6 +305,9 @@ export function createCdpBridge(options = {}) {
   const cdpTimeoutMs = Number.isFinite(Number(options.cdpTimeoutMs)) && Number(options.cdpTimeoutMs) >= 200
     ? Number(options.cdpTimeoutMs)
     : DEFAULT_CDP_CMD_TIMEOUT_MS;
+  const maxRpcResponseBytes = Number.isFinite(Number(options.maxRpcResponseBytes)) && Number(options.maxRpcResponseBytes) > 0
+    ? Math.floor(Number(options.maxRpcResponseBytes))
+    : MAX_RPC_RESPONSE_BYTES;
   const activateRetryDelayMs = Number.isFinite(Number(options.activateRetryDelayMs)) && Number(options.activateRetryDelayMs) >= 0
     ? Number(options.activateRetryDelayMs)
     : 60_000;
@@ -958,11 +962,15 @@ export function createCdpBridge(options = {}) {
         if (typeof params?.filePath !== 'string' || !params.filePath.trim()) {
           throw createInvalidParamsError('缺少预览文件路径 filePath。');
         }
+        if (params?.workspaceRoot !== undefined && typeof params.workspaceRoot !== 'string') {
+          throw createInvalidParamsError('工作区路径 workspaceRoot 必须为字符串。');
+        }
         return previewSessionFile({
           conversationId: params.conversationId.trim(),
           filePath: params.filePath,
           workspaceRoot: params?.workspaceRoot,
-          appDataDir
+          appDataDir,
+          allowUnboundWorkspaceRoot: false
         });
       }
 
@@ -1024,12 +1032,55 @@ export function createCdpBridge(options = {}) {
 
     function pushToClient(messageObj) {
       if (closed || ws.readyState !== 1) return Promise.resolve();
-      const expr = `globalThis.__tiangongReceive?.(${serializeForJs(messageObj)})`;
+      const sendOverflowFallback = () => {
+        if (closed || ws.readyState !== 1) return Promise.resolve();
+        if (messageObj?.type !== 'response' || typeof messageObj?.id !== 'string') {
+          return Promise.resolve();
+        }
+        const fallbackExpr = `globalThis.__tiangongReceive?.(${serializeForJs({
+          type: 'response',
+          id: messageObj.id,
+          ok: false,
+          code: 'RESPONSE_TOO_LARGE',
+          error: '响应体积超过 8MB 安全上限，请缩小查询范围或分页查看。'
+        })})`;
+        return send('Runtime.evaluate', {
+          expression: fallbackExpr,
+          awaitPromise: false
+        }).catch(() => {
+          // 推送时页面刷新或断开忽略
+        });
+      };
+
+      let expr = '';
+      try {
+        expr = `globalThis.__tiangongReceive?.(${serializeForJs(messageObj)})`;
+      } catch {
+        return sendOverflowFallback();
+      }
+      if (messageObj?.type === 'response' && Buffer.byteLength(expr, 'utf8') > maxRpcResponseBytes) {
+        return sendOverflowFallback();
+      }
       return send('Runtime.evaluate', {
         expression: expr,
         awaitPromise: false
-      }).catch(() => {
-        // 推送时页面刷新或断开忽略
+      }).catch((err) => {
+        if (!closed && ws.readyState === 1 && messageObj?.type === 'response' && typeof messageObj?.id === 'string') {
+          const errExpr = `globalThis.__tiangongReceive?.(${serializeForJs({
+            type: 'response',
+            id: messageObj.id,
+            ok: false,
+            code: 'RPC_ERROR',
+            error: String(err?.message || '响应下发失败')
+          })})`;
+          return send('Runtime.evaluate', {
+            expression: errExpr,
+            awaitPromise: false
+          }).catch(() => {
+            // 页面断开或二次发送失败忽略
+          });
+        }
+        return undefined;
       });
     }
 

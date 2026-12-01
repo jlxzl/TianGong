@@ -901,8 +901,7 @@ test('insights-overview 静态编码、打包体积与模板门禁校验', async
   for (const rel of checkedFiles) {
     const buf = readFileSync(join(ROOT_DIR, rel));
     assert.notDeepEqual([...buf.subarray(0, 3)], [0xef, 0xbb, 0xbf], `${rel} 不得带 UTF-8 BOM`);
-    const isNewOrHtml = rel === 'src/ui/insights-overview.ts' || rel === 'src/ui/index.html';
-    assertSafeText(rel, buf.toString('utf8'), { checkBundleRules: isNewOrHtml });
+    assertSafeText(rel, buf.toString('utf8'), { checkBundleRules: true });
   }
 
   const templateHtml = readFileSync(join(ROOT_DIR, 'src/ui/index.html'), 'utf8');
@@ -1377,4 +1376,158 @@ test('insights-overview 覆层降级模式下跳转会话自动关闭覆层与�
   // unmount 后彻底清理且不再响应迟到更新
   handle.unmount();
   assert.equal(hostEl.children.length, 0);
+});
+
+test('app.ts 异步重置动作在面板卸载后回包不抛出 TypeError 且保持空 ShadowRoot', async () => {
+  const bundleCode = await buildSidebarPanelBundleInMemory();
+  const dom = createMockDomSandbox();
+  const locationObj = { pathname: '/c/conv-m7' };
+  const currentSettings = makeDefaultSettings();
+  let resolveReset = null;
+
+  const parentRoute = {
+    children: [],
+    addChildren(next) {
+      this.children = next;
+    }
+  };
+  const mockRouter = {
+    routesById: {
+      '/manager-layout/manager-landing-layout': parentRoute
+    },
+    options: { routeTree: {} },
+    routeTree: {},
+    buildRouteTree() {},
+    update() {},
+    load() {},
+    navigate(opts) {
+      locationObj.pathname = opts.to;
+      return Promise.resolve();
+    }
+  };
+  dom.customizationsLink.__reactFiber$router = {
+    tag: 10,
+    memoizedProps: { value: mockRouter },
+    return: null
+  };
+
+  let routeCleanup = null;
+  let routeHostEl = null;
+  let unmountedAt = false;
+  let postUnmountRpcCalls = 0;
+  let postUnmountDomReads = 0;
+
+  const sandbox = {
+    document: dom.documentObj,
+    window: dom.windowObj,
+    location: locationObj,
+    MutationObserver: class {
+      observe() {}
+      disconnect() {}
+    },
+    navigator: {},
+    HTMLInputElement: class {},
+    HTMLSelectElement: class {},
+    React: {
+      createElement(type, props) {
+        return { type, props };
+      },
+      useRef(init) {
+        return { current: init };
+      },
+      useEffect(fn) {
+        routeHostEl = new dom.MockNode('div');
+        dom.body.appendChild(routeHostEl);
+        const refContainer = sandbox.React._lastRef;
+        if (refContainer) refContainer.current = routeHostEl;
+        routeCleanup = fn();
+      }
+    },
+    createFileRoute: (path) => (opts) => ({
+      options: { path, ...opts },
+      update(p) { Object.assign(this.options, p); }
+    }),
+    __tiangongNative: {
+      active: true,
+      registerCleanup() {},
+      registerOwnNode() {},
+      registerSync() {},
+      onEvent() { return () => {}; },
+      callHost(method, params) {
+        if (unmountedAt) {
+          postUnmountRpcCalls += 1;
+        }
+        if (method === 'panel.getState') {
+          return Promise.resolve({
+            version: '0.8.0',
+            settings: structuredClone(currentSettings),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.8.0' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          });
+        }
+        if (method === 'insights.overview') {
+          return Promise.resolve(makeMockOverviewResponse(params));
+        }
+        if (method === 'panel.resetSettings') {
+          return new Promise((resolve) => {
+            resolveReset = resolve;
+          });
+        }
+        return Promise.resolve({});
+      }
+    },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console
+  };
+  const origUseRef = sandbox.React.useRef;
+  sandbox.React.useRef = (init) => {
+    const r = origUseRef(init);
+    sandbox.React._lastRef = r;
+    return r;
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(bundleCode, sandbox);
+
+  const tgRoute = parentRoute.children.find((r) => r.options.path === '/tiangong');
+  assert.ok(tgRoute);
+  tgRoute.options.component();
+  const sr = routeHostEl.shadowRoot;
+  await waitFor(() => sr.getElementById('btn-reset-defaults') && sr.querySelectorAll('.tg-ov-session-card').length === 2);
+
+  sr.getElementById('btn-reset-defaults').click();
+  await waitFor(() => sr.getElementById('confirm-dialog').open === true);
+  sr.getElementById('confirm-ok').click();
+  await waitFor(() => typeof resolveReset === 'function');
+
+  // 卸载面板并清空 ShadowRoot 后，再 resolve 挂起的重置请求
+  routeCleanup();
+  assert.equal(sr.children.length, 0);
+  unmountedAt = true;
+  const origGetElementById = sr.getElementById.bind(sr);
+  sr.getElementById = (id) => {
+    postUnmountDomReads += 1;
+    return origGetElementById(id);
+  };
+
+  resolveReset({
+    settings: makeDefaultSettings(),
+    quota: { available: false, fiveHour: null, weekly: null },
+    updateState: { status: 'current', currentVersion: '0.8.0' }
+  });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(sr.children.length, 0);
+  assert.equal(postUnmountDomReads, 0, '卸载后回包不得再访问已清空的 ShadowRoot DOM');
+  assert.equal(postUnmountRpcCalls, 0, '卸载后回包不得触发后续 RPC');
 });

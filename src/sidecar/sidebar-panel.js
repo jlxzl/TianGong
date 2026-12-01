@@ -2,9 +2,9 @@
  * 天工（TianGong）左侧栏原生入口与主面板挂载器
  * - 复用 overview-client.js 建立的 __tiangongNative 共享桥接通道（零重复绑定与监听）
  * - 锚定左侧栏 a[href="/customizations"] 下方插入独立「天工」入口（常驻不随总开关隐藏）
- * - 主工作区优先通过宿主 TanStack Router 注册原生 /tiangong 路由（零 /main.js 解析与混淆依赖）
+ * - 主工作区优先通过宿主 TanStack Router 注册原生 /tiangong 路由（零宿主脚本解析与混淆依赖）
  * - 若宿主路由结构变化，自动降级为贴合主工作区的纯 DOM 覆层，保证面板始终可用
- * - 完整主面板封装在 ShadowRoot 内部，通过编译期 AST 零 innerHTML 构建，样式与宿主完全隔离
+ * - 完整主面板封装在 ShadowRoot 内部，通过编译期 AST 纯 DOM 节点构建，样式与宿主完全隔离
  */
 
 import { mountTianGongPanel } from '../ui/app.ts';
@@ -18,6 +18,16 @@ import { mountTianGongPanel } from '../ui/app.ts';
   }
 
   const VERSION = '__TIANGONG_CLIENT_VERSION__';
+  if (native.panel && native.panel.version === VERSION && native.panel.active) {
+    return;
+  }
+  if (native.panel && typeof native.panel.dispose === 'function') {
+    try {
+      native.panel.dispose();
+    } catch {
+      // 忽略旧实例清理异常
+    }
+  }
   const ROUTE_PATH = '/tiangong';
   const PARENT_ROUTE_ID = '/manager-layout/manager-landing-layout';
   const ROUTE_ID = '/manager-layout/manager-landing-layout/tiangong';
@@ -260,7 +270,7 @@ import { mountTianGongPanel } from '../ui/app.ts';
     if (disposed) return;
     const cleanId = String(conversationId || '').trim();
     if (!cleanId) return;
-    const nextPath = '/c/' + cleanId;
+    const nextPath = '/c/' + encodeURIComponent(cleanId);
     if (fallbackOpen) {
       closeFallbackOverlay();
     }
@@ -729,6 +739,7 @@ import { mountTianGongPanel } from '../ui/app.ts';
     }
 
     if (native.panel && native.panel.version === VERSION) {
+      native.panel.active = false;
       delete native.panel;
     }
   }
@@ -801,11 +812,13 @@ import { mountTianGongPanel } from '../ui/app.ts';
 
   native.panel = {
     version: VERSION,
+    active: true,
     open: openPanel,
     close: closeFallbackOverlay,
     isOpen: isPanelActive,
     getMode: () => (routeInstalled ? 'native-route' : 'fallback-overlay'),
-    syncSidebar: syncSidebarAndRoute
+    syncSidebar: syncSidebarAndRoute,
+    dispose: disposeSidebarPanel
   };
 
   syncSidebarAndRoute();
