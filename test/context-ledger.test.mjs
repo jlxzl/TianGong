@@ -25,6 +25,7 @@ import {
   INSIGHTS_SCHEMA_VERSION,
   formatLocalDateKey
 } from '../src/core/insights-contract.mjs';
+import { setRuntimePricingRates } from '../src/core/models.mjs';
 import { scanPrefixFingerprintsOnce } from '../src/core/prefix-fingerprint.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
 
@@ -900,7 +901,7 @@ test('context-ledger: 超 1MB transcript 分块与半行容错、Top12 截断与
       { step_index: 2, type: 'CHECKPOINT', content: 'context compacted' }
     ]);
 
-    // 2.3 图片附件 -> image_attachment，计入 unexpectedDrops
+    // 2.3 图片附件 -> image_attachment，统一口径下不计入 unexpectedDrops
     env.writeConvDb('conv-drop-image', {
       gens: [
         { idx: 0, modelName: 'Gemini 4 Neon (High)', inputTokens: 70000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 1, ts: now - 8 * min },
@@ -911,7 +912,7 @@ test('context-ledger: 超 1MB transcript 分块与半行容错、Top12 截断与
       { step_index: 2, type: 'USER_INPUT', content: 'see screenshot', media: [{ mimeType: 'image/png' }] }
     ]);
 
-    // 2.4 规则文件变更指纹 -> prefix_rule_changed，计入 unexpectedDrops（放在独立时间窗避免覆盖前面会话）
+    // 2.4 规则文件变更指纹 -> prefix_rule_changed，统一口径下不计入 unexpectedDrops
     writeFileSync(
       join(env.dataDir, 'prefix-fingerprints.json'),
       JSON.stringify({
@@ -933,6 +934,14 @@ test('context-ledger: 超 1MB transcript 分块与半行容错、Top12 截断与
       ]
     });
 
+    // 2.5 真实上游驱逐（短间隔、无本地归因）-> upstream_eviction 计入 unexpectedDrops
+    env.writeConvDb('conv-drop-upstream', {
+      gens: [
+        { idx: 0, modelName: 'Gemini 4 Neon (High)', inputTokens: 80000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 1, ts: now - 15 * min },
+        { idx: 1, modelName: 'Gemini 4 Neon (High)', inputTokens: 83000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 3, ts: now - 13 * min }
+      ]
+    });
+
     const scanDrops = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
     assert.equal(scanDrops.ok, true);
     const resDrops = queryInsightsOverview({ range: '1d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
@@ -945,11 +954,14 @@ test('context-ledger: 超 1MB transcript 分块与半行容错、Top12 截断与
     assert.equal(byId.get('conv-drop-compact').unexpectedDrops, 0);
 
     assert.equal(byId.get('conv-drop-image').lastDropCause, 'image_attachment');
-    assert.equal(byId.get('conv-drop-image').unexpectedDrops, 1);
+    assert.equal(byId.get('conv-drop-image').unexpectedDrops, 0);
 
     assert.equal(byId.get('conv-drop-rule').lastDropCause, 'prefix_rule_changed');
-    assert.equal(byId.get('conv-drop-rule').unexpectedDrops, 1);
-    assert.equal(resDrops.kpi.unexpectedDrops, 2);
+    assert.equal(byId.get('conv-drop-rule').unexpectedDrops, 0);
+
+    assert.equal(byId.get('conv-drop-upstream').lastDropCause, 'upstream_eviction');
+    assert.equal(byId.get('conv-drop-upstream').unexpectedDrops, 1);
+    assert.equal(resDrops.kpi.unexpectedDrops, 1);
   } finally {
     env.cleanup();
   }
@@ -1290,6 +1302,554 @@ test('context-ledger R1 回归: Major-5 定向子会话计数不被旧数据清�
     } finally {
       envWm.cleanup();
     }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('context-ledger: fast_read_slices 技能识别与 lastUserMessage 160 字符精简摘要', () => {
+  const env = createLedgerEnv();
+  const now = new Date(2026, 11, 2, 12, 0, 0, 0).getTime();
+
+  try {
+    env.writeConvDb('conv-slices-msg', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Hydrogen (High)',
+          inputTokens: 12000,
+          cacheReadTokens: 0,
+          outputTokens: 300,
+          stepIndex: 3,
+          ts: now - 30_000
+        }
+      ]
+    });
+
+    const longPrompt = '请协助重构模块：' + 'X'.repeat(220);
+    env.writeTranscript('conv-slices-msg', [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: new Date(now - 90_000).toISOString(),
+        content: '<USER_REQUEST>\n早期问题\n</USER_REQUEST>'
+      },
+      {
+        step_index: 1,
+        type: 'USER_INPUT',
+        created_at: new Date(now - 60_000).toISOString(),
+        content: `<USER_REQUEST>\n${longPrompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>extra metadata</ADDITIONAL_METADATA>`
+      },
+      {
+        step_index: 2,
+        type: 'USER_INPUT',
+        created_at: new Date(now - 45_000).toISOString(),
+        content: '<USER_REQUEST>\n   \n</USER_REQUEST>'
+      },
+      {
+        step_index: 3,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 30_000).toISOString(),
+        tool_calls: [
+          {
+            name: 'fast_read_slices',
+            args: {
+              lineRanges: [
+                'D:\\repo\\skills\\writing-plans\\SKILL.md:1-60',
+                'D:\\repo\\skills\\writing-plans\\SKILL.md:61-120'
+              ]
+            }
+          },
+          {
+            name: 'mcp_agy-fast_fast_read_slices',
+            args: {
+              lineRanges: JSON.stringify([
+                'C:\\Users\\demo\\.agents\\skills\\verification-before-completion\\SKILL.md:1-150'
+              ])
+            }
+          }
+        ]
+      }
+    ]);
+
+    const scan = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(scan.ok, true);
+
+    const ov = queryInsightsOverview({ range: '1d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.deepEqual(
+      ov.topSkills.map((s) => [s.name, s.count]),
+      [
+        ['verification-before-completion', 1],
+        ['writing-plans', 1]
+      ]
+    );
+    assert.equal(ov.sessions.length, 1);
+    assert.equal(ov.sessions[0].lastUserMessage.length, 160);
+    assert.equal(ov.sessions[0].lastUserMessage, longPrompt.slice(0, 160));
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('context-ledger: 未定价模型 strictUnpriced 不误按 Neon 计费并统计 pricingSummary 与按日期调价', () => {
+  const env = createLedgerEnv();
+  const min = 60 * 1000;
+  // 2027-01-19 与 2027-01-20 跨调价日期
+  const tsPromo = new Date(2027, 0, 19, 12, 0, 0, 0).getTime();
+  const tsStd = new Date(2027, 0, 20, 12, 0, 0, 0).getTime();
+  const now = tsStd + 10 * min;
+
+  try {
+    setRuntimePricingRates([
+      {
+        model: 'gemini-4-carbon',
+        input: 2.0,
+        cache: 0.1,
+        output: 10.0,
+        until: '2027-01-20',
+        next: { input: 6.0, cache: 0.3, output: 30.0 }
+      }
+    ]);
+
+    env.writeSummaries([
+      {
+        conversationId: 'conv-unpriced',
+        title: '未知新模型会话',
+        workspaceUris: ['file:///d%3A/ws/unpriced'],
+        lastModifiedTime: new Date(tsStd).toISOString()
+      },
+      {
+        conversationId: 'conv-scheduled',
+        title: '跨调价日会话',
+        workspaceUris: ['file:///d%3A/ws/priced'],
+        lastModifiedTime: new Date(tsStd + min).toISOString()
+      }
+    ]);
+
+    env.writeConvDb('conv-unpriced', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Mystery Experimental V9',
+          inputTokens: 1_000_000,
+          cacheReadTokens: 0,
+          outputTokens: 500_000,
+          stepIndex: 1,
+          ts: tsStd
+        },
+        {
+          idx: 1,
+          modelName: 'Mystery Experimental V9',
+          inputTokens: 500_000,
+          cacheReadTokens: 500_000,
+          outputTokens: 200_000,
+          stepIndex: 2,
+          ts: tsStd + 10_000
+        }
+      ],
+      mtimeMs: tsStd + 10_000
+    });
+
+    env.writeConvDb('conv-scheduled', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Carbon (High)',
+          inputTokens: 1_000_000,
+          cacheReadTokens: 0,
+          outputTokens: 0,
+          stepIndex: 1,
+          ts: tsPromo
+        },
+        {
+          idx: 1,
+          modelName: 'Gemini 4 Carbon (High)',
+          inputTokens: 1_000_000,
+          cacheReadTokens: 0,
+          outputTokens: 0,
+          stepIndex: 2,
+          ts: tsStd + min
+        }
+      ],
+      mtimeMs: tsStd + min
+    });
+
+    const scan = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(scan.ok, true);
+
+    const ovAll = queryInsightsOverview({ range: '7d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    const cardUnpriced = ovAll.sessions.find((s) => s.conversationId === 'conv-unpriced');
+    const cardScheduled = ovAll.sessions.find((s) => s.conversationId === 'conv-scheduled');
+    assert.ok(cardUnpriced && cardScheduled);
+
+    // 未知模型不回退 Neon 价格（$3/$15），费用必须为 0 且准确计数 unpricedCalls
+    assert.equal(cardUnpriced.estimatedCostUsd, 0);
+    assert.equal(cardUnpriced.unpricedCalls, 2);
+
+    // 已知调价模型按请求日期分别以 $2 与 $6 计费 -> 合计 $8
+    assert.equal(cardScheduled.estimatedCostUsd, 8);
+    assert.equal(cardScheduled.unpricedCalls, 0);
+
+    assert.equal(ovAll.kpi.estimatedCostUsd, 8);
+    assert.deepEqual(ovAll.pricingSummary, {
+      unpricedModels: ['mystery-experimental-v9'],
+      unpricedCalls: 2
+    });
+
+    // 过滤到 priced 工作区时，pricingSummary 应随窗口筛选集合清零
+    const ovPricedOnly = queryInsightsOverview(
+      { range: '7d', workspace: 'D:/ws/priced' },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.deepEqual(ovPricedOnly.pricingSummary, {
+      unpricedModels: [],
+      unpricedCalls: 0
+    });
+  } finally {
+    setRuntimePricingRates(null);
+    env.cleanup();
+  }
+});
+
+test('context-ledger: 自定义日期范围、coverage、pick 精确筛选、miniComposition、家族汇总与 backfill 进度', () => {
+  const env = createLedgerEnv();
+  const now = new Date(2026, 11, 10, 15, 0, 0, 0).getTime();
+  const d0 = formatLocalDateKey(now);
+  const d3 = formatLocalDateKey(now - 3 * DAY_MS);
+  const d6 = formatLocalDateKey(now - 6 * DAY_MS);
+  const d20 = formatLocalDateKey(now - 20 * DAY_MS);
+
+  try {
+    env.writeSummaries([
+      {
+        conversationId: 'conv-parent',
+        title: '主协调会话',
+        workspaceUris: ['file:///d%3A/ws/team'],
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        notFullyIdle: true,
+        lastModifiedTime: new Date(now - 1000).toISOString()
+      },
+      {
+        conversationId: 'conv-child-1',
+        title: '子代理 Alpha',
+        workspaceUris: ['file:///d%3A/ws/team'],
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        agentName: 'worker-alpha',
+        parentConversationId: 'conv-parent',
+        lastModifiedTime: new Date(now - 3 * DAY_MS).toISOString()
+      },
+      {
+        conversationId: 'conv-explicit-archived',
+        title: '显式归档会话',
+        workspaceUris: ['file:///d%3A/ws/solo'],
+        status: 'CASCADE_RUN_STATUS_ARCHIVED',
+        lastModifiedTime: new Date(now - 6 * DAY_MS).toISOString()
+      },
+      {
+        conversationId: 'conv-old-inactive',
+        title: '超过14天未活跃归档',
+        workspaceUris: ['file:///d%3A/ws/solo'],
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        lastModifiedTime: new Date(now - 20 * DAY_MS).toISOString()
+      },
+      {
+        conversationId: 'conv-solo-active',
+        title: '独立活跃会话',
+        workspaceUris: ['file:///d%3A/ws/solo'],
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        lastModifiedTime: new Date(now - 2000).toISOString()
+      }
+    ]);
+
+    env.writeConvDb('conv-parent', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Neon (XHigh)',
+          inputTokens: 100_000,
+          cacheReadTokens: 0,
+          outputTokens: 10_000,
+          contextCategories: [
+            { label: 'Rules', tokens: 20_000 },
+            { label: 'System Prompt', tokens: 80_000 }
+          ],
+          stepIndex: 1,
+          ts: now - 1000
+        }
+      ],
+      mtimeMs: now - 1000
+    });
+    env.writeTranscript('conv-parent', [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: new Date(now - 5000).toISOString(),
+        content: '/brainstorming 设计方案'
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 1000).toISOString(),
+        tool_calls: [
+          { name: 'read_file', args: { Path: 'D:/repo/a.ts' } },
+          { name: 'run_command', args: { CommandLine: 'git status' } }
+        ]
+      }
+    ]);
+
+    env.writeConvDb('conv-child-1', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Hydrogen (High)',
+          inputTokens: 200_000,
+          cacheReadTokens: 0,
+          outputTokens: 20_000,
+          stepIndex: 1,
+          ts: now - 3 * DAY_MS
+        }
+      ],
+      mtimeMs: now - 3 * DAY_MS
+    });
+
+    env.writeConvDb('conv-explicit-archived', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Hydrogen (Medium)',
+          inputTokens: 50_000,
+          cacheReadTokens: 0,
+          outputTokens: 5_000,
+          stepIndex: 1,
+          ts: now - 6 * DAY_MS
+        }
+      ],
+      mtimeMs: now - 6 * DAY_MS
+    });
+    env.writeTranscript('conv-explicit-archived', [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 6 * DAY_MS).toISOString(),
+        tool_calls: [
+          { name: 'read_file_extra', args: {} },
+          { name: 'run_command', args: { CommandLine: 'git-lfs pull' } }
+        ]
+      }
+    ]);
+
+    env.writeConvDb('conv-old-inactive', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Carbon (High)',
+          inputTokens: 40_000,
+          cacheReadTokens: 0,
+          outputTokens: 4_000,
+          stepIndex: 1,
+          ts: now - 20 * DAY_MS
+        }
+      ],
+      mtimeMs: now - 20 * DAY_MS
+    });
+
+    env.writeConvDb('conv-solo-active', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Neon (Low)',
+          inputTokens: 30_000,
+          cacheReadTokens: 0,
+          outputTokens: 2_000,
+          stepIndex: 1,
+          ts: now - 2000
+        }
+      ],
+      mtimeMs: now - 2000
+    });
+
+    // 1. 先限量扫描 2 个文件 -> backfill 应准确报告部分就绪（2/5 = 40%）
+    const partialScan = scanContextLedgerOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now,
+      maxScanFiles: 2
+    });
+    assert.equal(partialScan.ok, true);
+    const ovPartial = queryInsightsOverview({ range: '30d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.deepEqual(ovPartial.backfill, {
+      totalFiles: 5,
+      scannedFiles: 2,
+      ready: false,
+      percent: 40
+    });
+
+    // 2. 扫完剩余文件 -> backfill ready: true, percent: 100
+    const fullScan = scanContextLedgerOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now,
+      maxScanFiles: 20
+    });
+    assert.equal(fullScan.ok, true);
+
+    const ovAll30d = queryInsightsOverview({ range: '30d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.deepEqual(ovAll30d.backfill, {
+      totalFiles: 5,
+      scannedFiles: 5,
+      ready: true,
+      percent: 100
+    });
+    assert.equal(ovAll30d.coverage, 'all');
+    assert.equal(ovAll30d.pick, null);
+    assert.equal(ovAll30d.startDate, '');
+    assert.equal(ovAll30d.endDate, '');
+    assert.equal(ovAll30d.totalSessions, 5);
+
+    // 验证卡片扩展字段：miniComposition / archived / teamCostUsd / teamTokens
+    const parentCard = ovAll30d.sessions.find((s) => s.conversationId === 'conv-parent');
+    const soloCard = ovAll30d.sessions.find((s) => s.conversationId === 'conv-solo-active');
+    const expArchCard = ovAll30d.sessions.find((s) => s.conversationId === 'conv-explicit-archived');
+    const oldArchCard = ovAll30d.sessions.find((s) => s.conversationId === 'conv-old-inactive');
+    assert.ok(parentCard && soloCard && expArchCard && oldArchCard);
+
+    assert.equal(parentCard.archived, false);
+    assert.equal(soloCard.archived, false);
+    assert.equal(expArchCard.archived, true);
+    assert.equal(oldArchCard.archived, true);
+    assert.ok(Array.isArray(parentCard.miniComposition) && parentCard.miniComposition.length > 0);
+    assert.ok(parentCard.miniComposition.find((x) => x.key === 'prefixLocal')?.tokens > 0);
+
+    // conv-parent (110K tokens, 0.1*3 + 0.01*15 = $0.45) + conv-child-1 (220K tokens, 0.2*1.5 + 0.02*7.5 = $0.45)
+    assert.equal(parentCard.teamTokens, 330_000);
+    assert.equal(parentCard.teamCostUsd, 0.9);
+    assert.equal(soloCard.teamCostUsd, undefined);
+    assert.equal(soloCard.teamTokens, undefined);
+
+    // 3. 自定义日期范围 startDate / endDate（含倒序自动交换）覆盖 range，且单日 date 最高优先
+    const ovRangeCustom = queryInsightsOverview(
+      { range: '1d', startDate: d3, endDate: d6 },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.equal(ovRangeCustom.startDate, d6);
+    assert.equal(ovRangeCustom.endDate, d3);
+    assert.equal(ovRangeCustom.dailySeries.length, 4);
+    assert.deepEqual(
+      ovRangeCustom.sessions.map((s) => s.conversationId).sort(),
+      ['conv-child-1', 'conv-explicit-archived']
+    );
+
+    const ovSingleWins = queryInsightsOverview(
+      { range: '30d', startDate: d6, endDate: d0, date: d20 },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.equal(ovSingleWins.selectedDate, d20);
+    assert.equal(ovSingleWins.dailySeries.length, 1);
+    assert.deepEqual(ovSingleWins.sessions.map((s) => s.conversationId), ['conv-old-inactive']);
+
+    // 4. coverage 筛选（active / archived / 非法回退 all）
+    const ovActive = queryInsightsOverview(
+      { range: '30d', coverage: 'active' },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.equal(ovActive.coverage, 'active');
+    assert.deepEqual(
+      ovActive.sessions.map((s) => s.conversationId).sort(),
+      ['conv-child-1', 'conv-parent', 'conv-solo-active']
+    );
+
+    const ovArchived = queryInsightsOverview(
+      { range: '30d', coverage: 'archived' },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.equal(ovArchived.coverage, 'archived');
+    assert.deepEqual(
+      ovArchived.sessions.map((s) => s.conversationId).sort(),
+      ['conv-explicit-archived', 'conv-old-inactive']
+    );
+
+    const ovBadCov = queryInsightsOverview(
+      { range: '30d', coverage: 'bogus' },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.equal(ovBadCov.coverage, 'all');
+    assert.equal(ovBadCov.totalSessions, 5);
+
+    // 5. pick 精确反查（5 个维度精确匹配不误命中前缀子串）及与 query 正交叠加
+    const pickTool = queryInsightsOverview(
+      { range: '30d', pick: { field: 'tool', value: 'read_file' } },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.deepEqual(pickTool.pick, { field: 'tool', value: 'read_file' });
+    assert.deepEqual(pickTool.sessions.map((s) => s.conversationId), ['conv-parent'], 'read_file 不得误命中 read_file_extra');
+
+    const pickCommand = queryInsightsOverview(
+      { range: '30d', pick: { field: 'command', value: 'git' } },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.deepEqual(pickCommand.sessions.map((s) => s.conversationId), ['conv-parent'], 'git 不得误命中 git-lfs');
+
+    const pickSkill = queryInsightsOverview(
+      { range: '30d', pick: { field: 'skill', value: 'brainstorming' } },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.deepEqual(pickSkill.sessions.map((s) => s.conversationId), ['conv-parent']);
+
+    const pickModel = queryInsightsOverview(
+      { range: '30d', pick: { field: 'model', value: 'gemini-4-neon-xhigh' } },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.deepEqual(pickModel.sessions.map((s) => s.conversationId), ['conv-parent'], 'neon-xhigh 不得误命中 neon-low');
+
+    const pickCategory = queryInsightsOverview(
+      { range: '30d', pick: { field: 'category', value: 'prefixLocal' } },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.ok(pickCategory.sessions.some((s) => s.conversationId === 'conv-parent'));
+
+    // pick 与 query 正交叠加：pick 命中 conv-parent，但 query 不匹配时应返回空集
+    const pickPlusQueryMiss = queryInsightsOverview(
+      { range: '30d', pick: { field: 'tool', value: 'read_file' }, query: '独立活跃会话' },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.equal(pickPlusQueryMiss.totalSessions, 0);
+
+    // 6. [R1 Minor-1] 自定义日期范围超过 400 天裁剪后，startDate / endDate 同步对齐实际 series 首尾日期
+    const overSpanStart = formatLocalDateKey(now - 500 * DAY_MS);
+    const ovOverSpan = queryInsightsOverview(
+      { startDate: overSpanStart, endDate: d0 },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.equal(ovOverSpan.dailySeries.length, 400);
+    assert.equal(ovOverSpan.startDate, ovOverSpan.dailySeries[0].date);
+    assert.equal(ovOverSpan.endDate, ovOverSpan.dailySeries[ovOverSpan.dailySeries.length - 1].date);
+
+    // 7. [R1 Minor-2] 账本内残留粘性 archived: true 但最近 14 天内重新活跃且状态为 IDLE 时，应归入 active
+    const ledgerPath = getContextLedgerPath(env.dataDir);
+    const rawLedger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    rawLedger.conversations['conv-solo-active'].archived = true;
+    rawLedger.conversations['conv-solo-active'].status = 'IDLE';
+    rawLedger.conversations['conv-solo-active'].isRunning = false;
+    rawLedger.conversations['conv-solo-active'].lastActiveMs = now - 2000;
+    writeFileSync(ledgerPath, JSON.stringify(rawLedger), 'utf8');
+
+    const ovReactivated = queryInsightsOverview(
+      { range: '30d', coverage: 'active' },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    const reactivatedCard = ovReactivated.sessions.find((s) => s.conversationId === 'conv-solo-active');
+    assert.ok(reactivatedCard, '14 天内重新活跃的会话不得因粘性 archived: true 被 active 筛选过滤');
+    assert.equal(reactivatedCard.archived, false);
+
+    const ovArchivedAfterReactivate = queryInsightsOverview(
+      { range: '30d', coverage: 'archived' },
+      { dataDir: env.dataDir, appDataDir: env.appDataDir, now }
+    );
+    assert.equal(
+      ovArchivedAfterReactivate.sessions.some((s) => s.conversationId === 'conv-solo-active'),
+      false,
+      '重新活跃会话不得出现在 archived 视图'
+    );
   } finally {
     env.cleanup();
   }

@@ -38,9 +38,13 @@ import {
   clampInt,
   extractCommandProgram,
   formatLocalDateKey,
+  isExpectedCacheDropCause,
   parseWorkspaceUri,
+  sanitizeDateKey,
+  sanitizeInsightsCoverage,
   sanitizeInsightsRange,
   sanitizeInsightsSort,
+  sanitizeOverviewPick,
   unwrapJsonString
 } from './insights-contract.mjs';
 import {
@@ -56,6 +60,7 @@ export const DEFAULT_LEDGER_POLL_INTERVAL_MS = 60 * 1000;
 export const DEFAULT_LEDGER_INITIAL_DELAY_MS = 5 * 1000;
 
 const DAY_MS = 24 * 3600 * 1000;
+const ARCHIVED_INACTIVE_MS = 14 * DAY_MS;
 const MAX_DAILY_BUCKET_DAYS = 400;
 const DEFAULT_MAX_STORED_CONVERSATIONS = 1200;
 const MAX_STORED_WATERMARKS = 12000;
@@ -70,11 +75,12 @@ const DEFAULT_MIN_DROP_CTX_TOKENS = 50000;
 const DEFAULT_IDLE_DROP_MINUTES = 15;
 const MAX_DAILY_SESSION_IDS = 1000;
 const MAX_TALLY_KEYS = 200;
+const MAX_USER_MESSAGE_PREVIEW = 160;
+const MAX_UNPRICED_MODELS = 50;
 
 const BILLED_CATEGORIES = CONTEXT_CATEGORY_META.filter((m) => m.key !== 'free');
 const BILLED_CATEGORY_KEYS = BILLED_CATEGORIES.map((m) => m.key);
 const CACHE_DROP_CAUSE_SET = new Set(CACHE_DROP_CAUSES);
-const EXPECTED_DROP_CAUSES = new Set(['first_switch', 'server_restart', 'compaction', 'settings_change', 'idle_ttl']);
 const IGNORED_SLASH_COMMANDS = new Set([
   'compact',
   'clear',
@@ -144,6 +150,44 @@ function buildDateRangeKeys(endDateKey, count) {
     if (k) keys.push(k);
   }
   return keys;
+}
+
+function buildDateRangeKeysBetween(startKey, endKey, maxDays = MAX_DAILY_BUCKET_DAYS) {
+  const sDate = parseLocalDateKey(startKey);
+  const eDate = parseLocalDateKey(endKey);
+  if (!sDate || !eDate) return [];
+  const loMs = Math.min(sDate.getTime(), eDate.getTime());
+  const hiMs = Math.max(sDate.getTime(), eDate.getTime());
+  const totalDays = Math.max(1, Math.round((hiMs - loMs) / DAY_MS) + 1);
+  const count = Math.min(maxDays, totalDays);
+  const hiKey = formatLocalDateKey(hiMs);
+  return buildDateRangeKeys(hiKey, count);
+}
+
+function sanitizeStringArray(raw, maxLen = MAX_UNPRICED_MODELS) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const clean = String(item || '').trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= maxLen) break;
+  }
+  return out;
+}
+
+function mergeStringArrayUnique(targetArr, sourceArr, maxLen = MAX_UNPRICED_MODELS) {
+  if (!Array.isArray(targetArr) || !Array.isArray(sourceArr) || sourceArr.length === 0) return;
+  const seen = new Set(targetArr);
+  for (const item of sourceArr) {
+    if (targetArr.length >= maxLen) break;
+    const clean = String(item || '').trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    targetArr.push(clean);
+  }
 }
 
 function resolveCutoffDateKey(now) {
@@ -245,6 +289,8 @@ function createEmptyDailySlice() {
     estimatedCostUsd: 0,
     unexpectedDrops: 0,
     unexpectedWasteUsd: 0,
+    unpricedCalls: 0,
+    unpricedModels: [],
     activeDurationMs: 0,
     byModel: {},
     byCategory: createEmptyCategoryMap(),
@@ -274,6 +320,8 @@ function sanitizeDailySlice(raw) {
     estimatedCostUsd: toNonNegFloat(raw.estimatedCostUsd, 6),
     unexpectedDrops: toNonNegInt(raw.unexpectedDrops),
     unexpectedWasteUsd: toNonNegFloat(raw.unexpectedWasteUsd, 4),
+    unpricedCalls: toNonNegInt(raw.unpricedCalls),
+    unpricedModels: sanitizeStringArray(raw.unpricedModels),
     activeDurationMs: toNonNegFloat(raw.activeDurationMs, 3),
     byModel: sanitizeByModelMap(raw.byModel),
     byCategory: catOut,
@@ -383,6 +431,12 @@ function sanitizeConversationRecord(convId, raw, cutoffDateKey) {
     estimatedCostUsd: toNonNegFloat(raw.estimatedCostUsd, 6),
     unexpectedDrops: toNonNegInt(raw.unexpectedDrops),
     unexpectedWasteUsd: toNonNegFloat(raw.unexpectedWasteUsd, 4),
+    unpricedCalls: toNonNegInt(raw.unpricedCalls),
+    unpricedModels: sanitizeStringArray(raw.unpricedModels),
+    lastUserMessage: typeof raw.lastUserMessage === 'string'
+      ? raw.lastUserMessage.replace(/\s+/g, ' ').trim().slice(0, MAX_USER_MESSAGE_PREVIEW)
+      : '',
+    archived: Boolean(raw.archived),
     activeDurationMs: toNonNegFloat(raw.activeDurationMs, 3),
     lastActiveMs: toNonNegInt(raw.lastActiveMs),
     lastDropCause,
@@ -584,15 +638,102 @@ function parseToolArgsObject(raw) {
   return {};
 }
 
+function stripLineRangeSuffix(rawSpec) {
+  if (typeof rawSpec !== 'string') return '';
+  const trimmed = rawSpec.trim();
+  const match = trimmed.match(/^(.*):(\d+)(?:-(\d+))?$/);
+  return match ? match[1] : trimmed;
+}
+
 function extractSkillFromPath(rawPath) {
   const unwrapped = unwrapJsonString(rawPath);
   if (typeof unwrapped !== 'string' || !unwrapped) return '';
-  const clean = unwrapped.trim();
+  const clean = stripLineRangeSuffix(unwrapped);
   const match = /(?:^|[/\\])([^/\\]+)[/\\]SKILL\.md$/i.exec(clean);
   if (!match) return '';
   const candidate = match[1].trim();
   if (!candidate || candidate.toLowerCase() === 'skills') return '';
   return candidate;
+}
+
+function extractSkillsFromToolCall(toolName, args) {
+  const lowerTool = toolName.toLowerCase();
+  const found = new Set();
+
+  if (lowerTool === 'read_file' || lowerTool === 'view_file') {
+    const rawPath = args.Path ?? args.path ?? args.AbsolutePath ?? args.filePath ?? args.TargetFile ?? args.file_path ?? '';
+    const skillName = extractSkillFromPath(rawPath);
+    if (skillName) found.add(skillName);
+    return Array.from(found);
+  }
+
+  if (
+    lowerTool === 'fast_read_slices' ||
+    lowerTool === 'mcp_agy-fast_fast_read_slices' ||
+    lowerTool === 'mcp__agy-fast__fast_read_slices'
+  ) {
+    const rawList = unwrapJsonString(args.lineRanges ?? args.ranges ?? args.paths ?? args.files);
+    const items = Array.isArray(rawList)
+      ? rawList
+      : (typeof rawList === 'string' && rawList.trim() ? [rawList] : []);
+    for (const item of items) {
+      const rawSpec = typeof item === 'string'
+        ? item
+        : (item && typeof item === 'object' ? (item.path ?? item.filePath ?? item.Path ?? '') : '');
+      const skillName = extractSkillFromPath(rawSpec);
+      if (skillName) found.add(skillName);
+    }
+  }
+
+  return Array.from(found);
+}
+
+function extractLastUserMessagePreview(entry) {
+  if (!entry || typeof entry !== 'object') return '';
+  const raw = [entry.content, entry.user_input, entry.text]
+    .filter((v) => typeof v === 'string' && v.trim())
+    .join('\n');
+  if (!raw) return '';
+
+  const reqMatch = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i.exec(raw);
+  if (reqMatch) {
+    const inner = reqMatch[1].replace(/\s+/g, ' ').trim();
+    if (inner) return inner.slice(0, MAX_USER_MESSAGE_PREVIEW);
+    const stripped = raw
+      .replace(/<USER_REQUEST>[\s\S]*?<\/USER_REQUEST>/gi, '')
+      .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return stripped ? stripped.slice(0, MAX_USER_MESSAGE_PREVIEW) : '';
+  }
+
+  const compact = raw
+    .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return compact ? compact.slice(0, MAX_USER_MESSAGE_PREVIEW) : '';
+}
+
+function computeArchivedFlag(conv, nowMs) {
+  if (!conv || typeof conv !== 'object') return false;
+  if (/archived/i.test(String(conv.status || ''))) return true;
+  if (conv.isRunning) return false;
+  const lastActive = toNonNegInt(conv.lastActiveMs) || toNonNegInt(conv.lastMtimeMs);
+  if (lastActive > 0 && Number.isFinite(nowMs) && nowMs - lastActive > ARCHIVED_INACTIVE_MS) {
+    return true;
+  }
+  return false;
+}
+
+function isConversationArchived(conv, nowMs) {
+  if (!conv || typeof conv !== 'object') return false;
+  if (/archived/i.test(String(conv.status || ''))) return true;
+  if (conv.isRunning) return false;
+  const lastActive = toNonNegInt(conv.lastActiveMs) || toNonNegInt(conv.lastMtimeMs);
+  if (lastActive > 0 && Number.isFinite(nowMs)) {
+    return nowMs - lastActive > ARCHIVED_INACTIVE_MS;
+  }
+  return Boolean(conv.archived);
 }
 
 function extractSkillsFromUserInput(text) {
@@ -1127,6 +1268,10 @@ function scanTranscriptIncremental(
       const userText = [entry.content, entry.user_input, entry.text]
         .filter((v) => typeof v === 'string' && v)
         .join('\n');
+      const msgPreview = extractLastUserMessagePreview(entry);
+      if (msgPreview) {
+        convState.lastUserMessage = msgPreview;
+      }
       const skills = extractSkillsFromUserInput(userText);
       for (const skillName of skills) {
         incrementCountMap(convState.skills, skillName, 1);
@@ -1147,15 +1292,11 @@ function scanTranscriptIncremental(
         if (sliceEntry) incrementCountMap(sliceEntry.tools, toolName, 1);
 
         const args = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
-        const lowerTool = toolName.toLowerCase();
-        if (lowerTool === 'read_file' || lowerTool === 'view_file') {
-          const rawPath = args.Path ?? args.path ?? args.AbsolutePath ?? args.filePath ?? args.TargetFile ?? args.file_path ?? '';
-          const skillName = extractSkillFromPath(rawPath);
-          if (skillName) {
-            incrementCountMap(convState.skills, skillName, 1);
-            if (bucket) incrementCountMap(bucket.skills, skillName, 1);
-            if (sliceEntry) incrementCountMap(sliceEntry.skills, skillName, 1);
-          }
+        const skillsFromCall = extractSkillsFromToolCall(toolName, args);
+        for (const skillName of skillsFromCall) {
+          incrementCountMap(convState.skills, skillName, 1);
+          if (bucket) incrementCountMap(bucket.skills, skillName, 1);
+          if (sliceEntry) incrementCountMap(sliceEntry.skills, skillName, 1);
         }
 
         const programs = extractProgramsFromToolCall(toolName, args);
@@ -1272,6 +1413,10 @@ function createEmptyConvState(convId) {
     estimatedCostUsd: 0,
     unexpectedDrops: 0,
     unexpectedWasteUsd: 0,
+    unpricedCalls: 0,
+    unpricedModels: [],
+    lastUserMessage: '',
+    archived: false,
     activeDurationMs: 0,
     lastActiveMs: 0,
     lastDropCause: null,
@@ -1544,12 +1689,16 @@ export function scanContextLedgerOnce({
               String(gen.modelName || 'unknown').trim().toLowerCase() ||
               'unknown';
             const modelDisplay = formatModelLabel(gen.modelName || modelKey) || gen.modelName || modelKey;
+            const dateKey = formatLocalDateKey(rowTs);
             const cost = estimateUsageCostUsd({
               inputTokens: uncachedIn,
               cacheReadTokens: cacheRead,
               outputTokens: outputTok,
-              model: gen.modelName || modelKey
+              model: gen.modelName || modelKey,
+              date: dateKey,
+              strictUnpriced: true
             });
+            const isUnpriced = Boolean(cost?.unpriced);
 
             // 异常掉缓存检测
             const isConversationFirstCall = gen.idx === 0 && Object.keys(convState.modelsState).length === 0;
@@ -1568,7 +1717,9 @@ export function scanContextLedgerOnce({
 
               if (isFullDrop || isSharpDrop) {
                 const uncachedForDrop = Math.max(0, totalIn - cacheRead);
-                const dropCost = estimateColdStartCostUsd(uncachedForDrop, gen.modelName || modelKey);
+                const dropCost = estimateColdStartCostUsd(uncachedForDrop, gen.modelName || modelKey, {
+                  date: dateKey
+                });
 
                 if (!prevModelState) {
                   convState.lastDropCause = 'first_switch';
@@ -1601,7 +1752,7 @@ export function scanContextLedgerOnce({
                   const cause = attribution.cause;
 
                   convState.lastDropCause = cause;
-                  if (!EXPECTED_DROP_CAUSES.has(cause)) {
+                  if (!isExpectedCacheDropCause(cause)) {
                     isUnexpectedDrop = true;
                     dropWasteUsd = dropCost.extraWasteUsd;
                   }
@@ -1631,6 +1782,10 @@ export function scanContextLedgerOnce({
             convState.thinkingTokens += thinkingTok;
             convState.answerTokens += answerTok;
             convState.estimatedCostUsd = toNonNegFloat(convState.estimatedCostUsd + cost.totalUsd, 6);
+            if (isUnpriced) {
+              convState.unpricedCalls += 1;
+              mergeStringArrayUnique(convState.unpricedModels, [modelKey]);
+            }
             if (isUnexpectedDrop) {
               convState.unexpectedDrops += 1;
               convState.unexpectedWasteUsd = toNonNegFloat(convState.unexpectedWasteUsd + dropWasteUsd, 4);
@@ -1659,7 +1814,6 @@ export function scanContextLedgerOnce({
             };
 
             // 归因到日期桶与会话日切片
-            const dateKey = formatLocalDateKey(rowTs);
             if (dateKey && (!cutoffDateKey || dateKey >= cutoffDateKey)) {
               const bucket = getOrCreateBucket(bucketMap, dateKey);
               const slice = getOrCreateSlice(convState, dateKey);
@@ -1677,6 +1831,10 @@ export function scanContextLedgerOnce({
                 target.thinkingTokens += thinkingTok;
                 target.answerTokens += answerTok;
                 target.estimatedCostUsd = toNonNegFloat(target.estimatedCostUsd + cost.totalUsd, 6);
+                if (isUnpriced) {
+                  target.unpricedCalls += 1;
+                  mergeStringArrayUnique(target.unpricedModels, [modelKey]);
+                }
                 if (isUnexpectedDrop) {
                   target.unexpectedDrops += 1;
                   target.unexpectedWasteUsd = toNonNegFloat(target.unexpectedWasteUsd + dropWasteUsd, 4);
@@ -1694,10 +1852,15 @@ export function scanContextLedgerOnce({
         }
       }
 
-      // 为已存档会话同步摘要变动（即使 DB mtime 未变动）
+      // 为已存档会话同步摘要变动（即使 DB mtime 未变动）与归档标记
       for (const [convId, convState] of Object.entries(state.conversations)) {
         const summary = summaryById.get(convId);
         if (summary && syncSummaryIntoConv(convState, summary, childCountByParent.get(convId) || 0)) {
+          stateChanged = true;
+        }
+        const nextArchived = computeArchivedFlag(convState, now);
+        if (nextArchived !== convState.archived) {
+          convState.archived = nextArchived;
           stateChanged = true;
         }
       }
@@ -1868,6 +2031,7 @@ function sessionMatchesQuery(conv, queryLower, targetDateKeys) {
   if (conv.model.toLowerCase().includes(queryLower)) return true;
   if (conv.modelLabel.toLowerCase().includes(queryLower)) return true;
   if (conv.agentName.toLowerCase().includes(queryLower)) return true;
+  if (conv.lastUserMessage && conv.lastUserMessage.toLowerCase().includes(queryLower)) return true;
 
   for (const map of [conv.skills, conv.tools, conv.commands]) {
     for (const k of Object.keys(map || {})) {
@@ -1888,6 +2052,102 @@ function sessionMatchesQuery(conv, queryLower, targetDateKeys) {
   return false;
 }
 
+function resolveCategoryKeyFromValue(rawVal) {
+  const target = String(rawVal || '').trim().toLowerCase();
+  if (!target) return '';
+  for (const meta of BILLED_CATEGORIES) {
+    if (meta.key.toLowerCase() === target || meta.label.toLowerCase() === target) {
+      return meta.key;
+    }
+  }
+  return '';
+}
+
+function hasExactMapKey(mapObj, targetValue) {
+  if (!mapObj || typeof mapObj !== 'object') return false;
+  if (Object.prototype.hasOwnProperty.call(mapObj, targetValue) && mapObj[targetValue] > 0) {
+    return true;
+  }
+  const lower = targetValue.toLowerCase();
+  for (const [k, cnt] of Object.entries(mapObj)) {
+    if (cnt > 0 && k.toLowerCase() === lower) return true;
+  }
+  return false;
+}
+
+function matchModelExact(byModel, conv, targetValue) {
+  const lower = targetValue.toLowerCase();
+  const norm = normalizeModelId(targetValue);
+  const entries = Object.entries(byModel || {});
+  if (entries.length > 0) {
+    for (const [mKey, mVal] of entries) {
+      if (!mVal || (mVal.calls || 0) <= 0) continue;
+      if (mKey === targetValue || mKey.toLowerCase() === lower) return true;
+      if (norm && mKey === norm) return true;
+      if (mVal.label && mVal.label.toLowerCase() === lower) return true;
+    }
+    return false;
+  }
+  if (conv.model) {
+    if (conv.model === targetValue || conv.model.toLowerCase() === lower) return true;
+    if (norm && conv.model === norm) return true;
+  }
+  if (conv.modelLabel && conv.modelLabel.toLowerCase() === lower) return true;
+  return false;
+}
+
+function sessionMatchesPick(conv, slice, pick) {
+  if (!pick) return true;
+  const { field, value } = pick;
+  const source = slice || conv;
+  if (field === 'skill') return hasExactMapKey(source.skills, value);
+  if (field === 'tool') return hasExactMapKey(source.tools, value);
+  if (field === 'command') return hasExactMapKey(source.commands, value);
+  if (field === 'model') return matchModelExact(slice ? slice.byModel : conv.byModel, conv, value);
+  if (field === 'category') {
+    const catKey = resolveCategoryKeyFromValue(value);
+    if (!catKey) return false;
+    if (slice) {
+      return toNonNegInt(slice.byCategory?.[catKey]) > 0;
+    }
+    for (const sl of Object.values(conv.dailySlices || {})) {
+      if (toNonNegInt(sl?.byCategory?.[catKey]) > 0) return true;
+    }
+    return false;
+  }
+  return true;
+}
+
+function computeBackfillProgress(state, appDataDir, now) {
+  const convDir = join(getAntigravityRoot(appDataDir), 'conversations');
+  if (!existsSync(convDir)) {
+    return { totalFiles: 0, scannedFiles: 0, ready: true, percent: 100 };
+  }
+  try {
+    const rawFiles = readdirSync(convDir).filter((name) => name.endsWith('.db'));
+    const activeCutoff = now - DEFAULT_ACTIVE_WINDOW_MS;
+    let totalFiles = 0;
+    let scannedFiles = 0;
+    for (const fileName of rawFiles) {
+      const wm = statSqliteWatermark(join(convDir, fileName));
+      if (!wm || wm.mtimeMs < activeCutoff) continue;
+      totalFiles += 1;
+      const convId = fileName.slice(0, -3);
+      if (
+        Object.prototype.hasOwnProperty.call(state.conversations, convId) ||
+        Object.prototype.hasOwnProperty.call(state.watermarks, convId)
+      ) {
+        scannedFiles += 1;
+      }
+    }
+    const ready = totalFiles === 0 || scannedFiles >= totalFiles;
+    const percent = totalFiles === 0 ? 100 : Math.min(100, Math.round((scannedFiles / totalFiles) * 100));
+    return { totalFiles, scannedFiles, ready, percent };
+  } catch {
+    return { totalFiles: 0, scannedFiles: 0, ready: true, percent: 100 };
+  }
+}
+
 function summarizeConvInWindow(conv, targetDateKeySet) {
   const out = createEmptyDailySlice();
   let matchedAnySlice = false;
@@ -1906,6 +2166,8 @@ function summarizeConvInWindow(conv, targetDateKeySet) {
     out.estimatedCostUsd = toNonNegFloat(out.estimatedCostUsd + sl.estimatedCostUsd, 6);
     out.unexpectedDrops += sl.unexpectedDrops;
     out.unexpectedWasteUsd = toNonNegFloat(out.unexpectedWasteUsd + sl.unexpectedWasteUsd, 4);
+    out.unpricedCalls += toNonNegInt(sl.unpricedCalls);
+    mergeStringArrayUnique(out.unpricedModels, sl.unpricedModels);
     out.activeDurationMs = toNonNegFloat(out.activeDurationMs + sl.activeDurationMs, 3);
     mergeByModelMap(out.byModel, sl.byModel);
     for (const catKey of BILLED_CATEGORY_KEYS) {
@@ -1977,13 +2239,16 @@ function sortSessionCards(cards, sort) {
 }
 
 /**
- * 查询跨会话洞察总览（支持 1d/7d/30d、单日筛选、工作区、模糊搜索、5 种排序与分页）
+ * 查询跨会话洞察总览（支持 1d/7d/30d、单日/自定义日期范围、归档覆盖、精确反查 pick、工作区、搜索、排序与分页）
  */
 export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = Date.now() } = {}) {
   const safeParams = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
   const range = sanitizeInsightsRange(safeParams.range, '7d');
-  const parsedDate = parseLocalDateKey(safeParams.date);
-  const selectedDate = parsedDate ? formatLocalDateKey(parsedDate.getTime()) : '';
+  const selectedDate = sanitizeDateKey(safeParams.date);
+  let startDate = sanitizeDateKey(safeParams.startDate);
+  let endDate = sanitizeDateKey(safeParams.endDate);
+  const coverage = sanitizeInsightsCoverage(safeParams.coverage, 'all');
+  const pick = sanitizeOverviewPick(safeParams.pick);
   const selectedWorkspace = normalizeWorkspaceFilter(safeParams.workspace);
   const query = typeof safeParams.query === 'string' ? safeParams.query.trim() : '';
   const queryLower = query.toLowerCase();
@@ -2018,24 +2283,53 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
   const state = loaded.state;
   const todayKey = formatLocalDateKey(now) || formatLocalDateKey(Date.now());
   const rangeDays = range === '1d' ? 1 : (range === '30d' ? 30 : 7);
-  const seriesDateKeys = selectedDate ? [selectedDate] : buildDateRangeKeys(todayKey, rangeDays);
+
+  let seriesDateKeys;
+  if (selectedDate) {
+    seriesDateKeys = [selectedDate];
+    startDate = '';
+    endDate = '';
+  } else if (startDate || endDate) {
+    if (!startDate) {
+      startDate = shiftLocalDateKey(endDate, -(rangeDays - 1));
+    }
+    if (!endDate) {
+      endDate = todayKey >= startDate ? todayKey : startDate;
+    }
+    if (startDate > endDate) {
+      [startDate, endDate] = [endDate, startDate];
+    }
+    seriesDateKeys = buildDateRangeKeysBetween(startDate, endDate, MAX_DAILY_BUCKET_DAYS);
+    if (seriesDateKeys.length > 0) {
+      startDate = seriesDateKeys[0];
+      endDate = seriesDateKeys[seriesDateKeys.length - 1];
+    }
+  } else {
+    seriesDateKeys = buildDateRangeKeys(todayKey, rangeDays);
+  }
+
   const targetDateKeySet = new Set(seriesDateKeys);
-  const isDefaultUnfiltered = !selectedWorkspace && !queryLower;
+  const isDefaultUnfiltered = !selectedWorkspace && !queryLower && !pick && coverage === 'all';
 
   const allConversations = Object.values(state.conversations);
   const scopedConversations = [];
   const filteredConversations = [];
 
   for (const conv of allConversations) {
+    const archived = isConversationArchived(conv, now);
+    if (coverage === 'active' && archived) continue;
+    if (coverage === 'archived' && !archived) continue;
+
     const winRes = summarizeConvInWindow(conv, targetDateKeySet);
     const activeDateKey = formatLocalDateKey(conv.lastActiveMs || conv.lastMtimeMs);
     const activeInWindow = winRes.matchedAnySlice || (activeDateKey && targetDateKeySet.has(activeDateKey));
     if (!activeInWindow) continue;
     if (!sessionMatchesQuery(conv, queryLower, seriesDateKeys)) continue;
+    if (!sessionMatchesPick(conv, winRes.slice, pick)) continue;
 
-    scopedConversations.push({ conv, winRes });
+    scopedConversations.push({ conv, winRes, archived });
     if (sessionMatchesWorkspace(conv, selectedWorkspace)) {
-      filteredConversations.push({ conv, winRes });
+      filteredConversations.push({ conv, winRes, archived });
     }
   }
 
@@ -2080,8 +2374,10 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
     estimatedCostUsd: 0,
     unexpectedDrops: 0,
     unexpectedWasteUsd: 0,
+    unpricedCalls: 0,
     activeDurationMs: 0
   };
+  const unpricedModelsSet = new Set();
   const aggByModel = {};
   const aggByCategory = createEmptyCategoryMap();
   const aggSkills = {};
@@ -2126,6 +2422,8 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
       kpiAcc.estimatedCostUsd = toNonNegFloat(kpiAcc.estimatedCostUsd + bucket.estimatedCostUsd, 6);
       kpiAcc.unexpectedDrops += bucket.unexpectedDrops;
       kpiAcc.unexpectedWasteUsd = toNonNegFloat(kpiAcc.unexpectedWasteUsd + bucket.unexpectedWasteUsd, 4);
+      kpiAcc.unpricedCalls += toNonNegInt(bucket.unpricedCalls);
+      for (const um of bucket.unpricedModels || []) unpricedModelsSet.add(um);
       kpiAcc.activeDurationMs = toNonNegFloat(kpiAcc.activeDurationMs + bucket.activeDurationMs, 3);
 
       mergeByModelMap(aggByModel, bucket.byModel);
@@ -2166,6 +2464,8 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
       kpiAcc.estimatedCostUsd = toNonNegFloat(kpiAcc.estimatedCostUsd + sl.estimatedCostUsd, 6);
       kpiAcc.unexpectedDrops += sl.unexpectedDrops;
       kpiAcc.unexpectedWasteUsd = toNonNegFloat(kpiAcc.unexpectedWasteUsd + sl.unexpectedWasteUsd, 4);
+      kpiAcc.unpricedCalls += toNonNegInt(sl.unpricedCalls);
+      for (const um of sl.unpricedModels || []) unpricedModelsSet.add(um);
       kpiAcc.activeDurationMs = toNonNegFloat(kpiAcc.activeDurationMs + sl.activeDurationMs, 3);
 
       mergeByModelMap(aggByModel, sl.byModel);
@@ -2217,8 +2517,12 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
   } else {
     const heatSessions = {};
     for (const conv of allConversations) {
+      const archived = isConversationArchived(conv, now);
+      if (coverage === 'active' && archived) continue;
+      if (coverage === 'archived' && !archived) continue;
       if (!sessionMatchesWorkspace(conv, selectedWorkspace)) continue;
       if (!sessionMatchesQuery(conv, queryLower, null)) continue;
+      if (!sessionMatchesPick(conv, null, pick)) continue;
       for (const [dk, sl] of Object.entries(conv.dailySlices || {})) {
         if (!heatmapSourceMap[dk]) {
           heatmapSourceMap[dk] = {
@@ -2282,8 +2586,67 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
     })
     .sort((a, b) => b.estimatedCostUsd - a.estimatedCostUsd || b.calls - a.calls || a.model.localeCompare(b.model));
 
+  // 构建家族父子索引以填充存在子会话卡片的 teamCostUsd / teamTokens
+  const convById = new Map();
+  const childrenByParent = new Map();
+  for (const c of allConversations) {
+    convById.set(c.conversationId, c);
+    if (c.parentConversationId && c.parentConversationId !== c.conversationId) {
+      let list = childrenByParent.get(c.parentConversationId);
+      if (!list) {
+        list = [];
+        childrenByParent.set(c.parentConversationId, list);
+      }
+      list.push(c.conversationId);
+    }
+  }
+
+  const computeFamilyTotals = (conv) => {
+    const directChildren = childrenByParent.get(conv.conversationId);
+    const hasChildren = conv.childCount > 0 || (Array.isArray(directChildren) && directChildren.length > 0);
+    if (!hasChildren) return null;
+
+    let rootId = conv.conversationId;
+    const seenUp = new Set([rootId]);
+    let cursor = conv.parentConversationId;
+    let hops = 0;
+    while (cursor && hops < 16 && !seenUp.has(cursor) && convById.has(cursor)) {
+      seenUp.add(cursor);
+      rootId = cursor;
+      cursor = convById.get(cursor)?.parentConversationId || '';
+      hops += 1;
+    }
+
+    let teamCostUsd = 0;
+    let teamTokens = 0;
+    const visited = new Set([rootId]);
+    const queue = [rootId];
+    while (queue.length > 0) {
+      const cid = queue.shift();
+      const member = convById.get(cid);
+      if (member) {
+        teamCostUsd += member.estimatedCostUsd || 0;
+        teamTokens += (member.totalInputTokens || 0) + (member.outputTokens || 0);
+      }
+      const kids = childrenByParent.get(cid);
+      if (kids) {
+        for (const kidId of kids) {
+          if (!visited.has(kidId)) {
+            visited.add(kidId);
+            queue.push(kidId);
+          }
+        }
+      }
+    }
+
+    return {
+      teamCostUsd: toNonNegFloat(teamCostUsd, 6),
+      teamTokens: toNonNegInt(teamTokens)
+    };
+  };
+
   // 会话卡片映射、排序与分页
-  const sessionCards = filteredConversations.map(({ conv, winRes }) => {
+  const sessionCards = filteredConversations.map(({ conv, winRes, archived }) => {
     const sl = winRes.slice;
     const cardTotalIn = sl.inputTokens + sl.cacheReadTokens;
     const ctxMax = conv.contextMaxTokens;
@@ -2294,6 +2657,7 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
     const cardStepsCount = allSlicesInWindow
       ? Math.max(sl.stepsCount, conv.stepsCount)
       : (sl.stepsCount > 0 ? sl.stepsCount : conv.stepsCount);
+    const familyTotals = computeFamilyTotals(conv);
 
     return {
       conversationId: conv.conversationId,
@@ -2324,7 +2688,12 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
       unexpectedWasteUsd: toNonNegFloat(sl.unexpectedWasteUsd, 4),
       activeDurationMs: toNonNegFloat(sl.activeDurationMs, 3),
       lastActiveMs: conv.lastActiveMs || conv.lastMtimeMs,
-      lastDropCause: conv.lastDropCause
+      lastDropCause: conv.lastDropCause,
+      miniComposition: buildCompositionSlices(sl.byCategory),
+      lastUserMessage: conv.lastUserMessage || '',
+      ...(familyTotals || {}),
+      archived,
+      unpricedCalls: toNonNegInt(sl.unpricedCalls)
     };
   });
 
@@ -2335,11 +2704,21 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
   const startIdx = (effectivePage - 1) * pageSize;
   const pagedSessions = sortedCards.slice(startIdx, startIdx + pageSize);
 
+  const backfill = computeBackfillProgress(state, appDataDir, now);
+  const pricingSummary = {
+    unpricedModels: Array.from(unpricedModelsSet).sort(),
+    unpricedCalls: toNonNegInt(kpiAcc.unpricedCalls)
+  };
+
   return {
     schemaVersion: INSIGHTS_SCHEMA_VERSION,
     updatedAt: state.updatedAt,
     range,
     selectedDate,
+    startDate,
+    endDate,
+    coverage,
+    pick,
     selectedWorkspace,
     query,
     sort,
@@ -2355,7 +2734,9 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
     sessions: pagedSessions,
     totalSessions,
     page: effectivePage,
-    pageSize
+    pageSize,
+    backfill,
+    pricingSummary
   };
 }
 

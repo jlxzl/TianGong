@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { readSessionFleet } from '../src/core/fleet-view.mjs';
+import { setRuntimePricingRates } from '../src/core/models.mjs';
+import { parseModelsDevCatalog } from '../src/core/pricing-store.mjs';
 import { markStateKey } from '../src/core/state.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
 
@@ -407,6 +409,7 @@ test('fleet-view: 三层家族树从任意节点锚定、plan.json 与跨 Agent 
     assert.equal(rootNode.contextMaxTokens, 1000000);
     assert.equal(rootNode.contextFillPct, 5);
     assert.equal(rootNode.cacheHitRatePct, 50);
+    assert.equal(rootNode.unpricedCalls, 0);
     assert.ok(rootNode.estimatedCostUsd > 0);
     assert.ok(rootNode.activeDurationMs > 0);
 
@@ -414,6 +417,7 @@ test('fleet-view: 三层家族树从任意节点锚定、plan.json 与跨 Agent 
     assert.equal(workerNode.unexpectedDrops, 1);
     assert.equal(workerNode.isRunning, true);
     assert.equal(workerNode.turnsCount, 2);
+    assert.equal(workerNode.unpricedCalls, 0);
 
     // 校验汇总 metrics
     assert.equal(fleet.summary.totalMembers, 6);
@@ -428,9 +432,16 @@ test('fleet-view: 三层家族树从任意节点锚定、plan.json 与跨 Agent 
     const taskById = new Map(fleet.tasks.map((t) => [t.id, t]));
     assert.equal(taskById.get('wave1-fleet').group, 'Wave 1 编队引擎');
     assert.equal(taskById.get('wave1-fleet').status, 'running');
+    assert.equal(taskById.get('wave1-fleet').source, 'swarm_plan');
     assert.equal(taskById.get('parser-helper').status, 'done', '发送过 [done] 的退役成员任务状态应收口为 done');
+    assert.equal(taskById.get('parser-helper').source, 'swarm_plan');
     assert.equal(taskById.get('subagent-research-conv').title, '检索现有文件结构');
+    assert.equal(taskById.get('subagent-research-conv').source, 'delegation');
+    assert.equal(taskById.get('subagent-research-conv').status, 'completed');
+    assert.equal(taskById.get('subagent-research-conv').stepIndex, 1);
     assert.equal(taskById.get('subagent-custom-sub-conv').title, 'Schema Check');
+    assert.equal(taskById.get('subagent-custom-sub-conv').source, 'delegation');
+    assert.equal(taskById.get('subagent-custom-sub-conv').status, 'completed');
 
     // 校验跨 Agent 消息时间线按升序排列，且包含各协作事件类型
     assert.ok(fleet.messages.length >= 7);
@@ -531,6 +542,7 @@ test('fleet-view: 兼容备用 brain/<root>/swarm/plan.json 数组格式与工�
     const t1 = fleet.tasks.find((t) => t.id === 't-1');
     assert.ok(t1);
     assert.equal(t1.status, 'in_progress');
+    assert.equal(t1.source, 'swarm_plan');
     assert.equal(t1.group, '构建组');
     assert.deepEqual(t1.dependencies, ['t-0']);
     assert.equal(t1.detail, '执行增量打包');
@@ -538,13 +550,16 @@ test('fleet-view: 兼容备用 brain/<root>/swarm/plan.json 数组格式与工�
     const wfTask = fleet.tasks.find((t) => t.group === '工作流编排');
     assert.ok(wfTask);
     assert.equal(wfTask.title, '批量静态校验');
+    assert.equal(wfTask.source, 'delegation');
+    assert.equal(wfTask.status, 'pending');
+    assert.equal(wfTask.stepIndex, 0);
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(appRoot, { recursive: true, force: true });
   }
 });
 
-test('fleet-view: 无子代理单会话降级、40 成员 IO 上限保护、超大日志与异常输入 Fail-Open', () => {
+test('fleet-view: 无子代理单会话降级、46 成员突破旧 40 上限、超大日志全量扫描不丢中段消息', () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-fleet-single-data-'));
   const appRoot = mkdtempSync(join(tmpdir(), 'tg-fleet-single-app-'));
   const now = Date.UTC(2026, 11, 1, 16, 0, 0);
@@ -603,7 +618,7 @@ test('fleet-view: 无子代理单会话降级、40 成员 IO 上限保护、超�
     assert.equal(solo.summary.totalMembers, 1);
     assert.equal(solo.summary.avgCacheHitRatePct, 80);
 
-    // 3. 大家族（45 个成员）与超大 transcript（>600KB）首尾截断读取 + 300 条消息上限
+    // 3. 46 个成员突破旧 40 限制且 >600KB transcript 中段消息完整保留
     const bulkRows = [
       {
         conversation_id: 'bulk-root',
@@ -647,8 +662,11 @@ test('fleet-view: 无子代理单会话降级、40 成员 IO 上限保护、超�
     const bulkFleet = readSessionFleet('bulk-root', { dataDir, appDataDir: appRoot, now });
     assert.equal(bulkFleet.found, true);
     assert.equal(bulkFleet.members.length, 46);
-    assert.ok(bulkFleet.messages.length <= 300, '消息时间线应裁剪至最多 300 条');
+    assert.equal(bulkFleet.dataTruncated, false);
+    assert.ok(bulkFleet.members.every((m) => m.dataTruncated === false), '46 成员均在 200 IO 上限内不应截断');
+    assert.equal(bulkFleet.messages.length, 342, '流式全量扫描应完整捕获 342 条协作消息不丢中段');
     assert.ok(bulkFleet.messages.some((m) => m.kind === 'swarm_add'), '大文件应保留头部 spawn 记录');
+    assert.ok(bulkFleet.messages.some((m) => m.summary.includes('ping-150')), '大文件应保留中段消息记录');
     assert.ok(bulkFleet.messages.some((m) => m.summary.includes('tail-check')), '大文件应保留尾部消息记录');
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
@@ -662,8 +680,6 @@ test('fleet-view R1 回归: m1 边过滤与循环父链 root 防反向 spawn 边
   const now = Date.UTC(2026, 11, 1, 17, 0, 0);
 
   try {
-    // 构造循环父链：node-a.parent = node-b, node-b.parent = node-a（从 node-a 锚定或 rootConversationId=node-a）
-    // 先验证正常 root-cyc（有 agent_name='' 且被子会话反指为 parent_conversation_id? 不，用两层互指：anchor=c-root, c-child.parent=c-root, c-root.parent=c-child）
     createSummaryDb(appRoot, [
       {
         conversation_id: 'c-root',
@@ -709,28 +725,23 @@ test('fleet-view R1 回归: m1 边过滤与循环父链 root 防反向 spawn 边
 
     const fleet = readSessionFleet('c-child', { dataDir, appDataDir: appRoot, now });
     assert.equal(fleet.found, true);
-    // c-child -> c-root 停止在 c-root（seen 环保护后 rootConversationId === 'c-child' 或 'c-root'，对真实 root 不发反向 spawn 边）
     const rootNode = fleet.members.find((m) => m.isRoot);
     assert.ok(rootNode);
     const spawnIntoRoot = fleet.edges.filter((e) => e.kind === 'spawn' && e.toId === rootNode.conversationId);
     assert.equal(spawnIntoRoot.length, 0, 'isRoot 节点不得存在入向 spawn 边');
 
-    // [m1] message 边仅计入 swarm_post / send_message，不得把 invoke_subagent 或 status 计入 message 边
     const msgEdges = fleet.edges.filter((e) => e.kind === 'message');
     assert.equal(msgEdges.length, 1);
     assert.equal(msgEdges[0].toId, 'c-child');
     assert.equal(msgEdges[0].count, 1);
 
-    // [m6] arguments / input 解包后正确识别 custom-auditor 为 subagent（而非 swarm_worker）
     const subNode = fleet.members.find((m) => m.conversationId === 'c-sub');
     assert.equal(subNode.kind, 'subagent');
 
-    // [终审 Critical-1] conversationId='.' 不得把 brain/ 当作锚点目录伪造返回 found=true
     const dotFleet = readSessionFleet('.', { dataDir, appDataDir: appRoot, now });
     assert.equal(dotFleet.found, false);
     assert.deepEqual(dotFleet.members, []);
 
-    // v2.37.0 兼容：narrator 系统角色应归类为 narrator 而非普通 swarm_worker
     createSummaryDb(appRoot, [
       {
         conversation_id: 'nar-root',
@@ -754,6 +765,685 @@ test('fleet-view R1 回归: m1 边过滤与循环父链 root 防反向 spawn 边
       'narrator 派生边 label 必须为 narrator'
     );
   } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(appRoot, { recursive: true, force: true });
+  }
+});
+
+test('fleet-view Phase 1: >600KB 中段捕获、>4MB 单行跳过、首尾预览提取与 400/2000 消息裁剪', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-fleet-stream-data-'));
+  const appRoot = mkdtempSync(join(tmpdir(), 'tg-fleet-stream-app-'));
+  const now = Date.UTC(2026, 11, 2, 10, 0, 0);
+
+  try {
+    createSummaryDb(appRoot, [
+      {
+        conversation_id: 'stream-root',
+        title: '流式扫描测试',
+        step_count: 5,
+        last_modified_time: '2026-12-02T10:00:00Z'
+      },
+      {
+        conversation_id: 'stream-w1',
+        agent_name: 'worker-mid',
+        parent_conversation_id: 'stream-root',
+        step_count: 2,
+        last_modified_time: '2026-12-02T10:01:00Z'
+      }
+    ]);
+
+    const hugeFillerBefore = Array.from({ length: 18 }, (_, i) => ({
+      step_index: i + 1,
+      type: 'GENERIC',
+      created_at: `2026-12-02T10:00:${String(i + 1).padStart(2, '0')}Z`,
+      content: 'P'.repeat(22_000)
+    }));
+    const hugeFillerAfter = Array.from({ length: 18 }, (_, i) => ({
+      step_index: i + 25,
+      type: 'GENERIC',
+      created_at: `2026-12-02T10:02:${String(i + 1).padStart(2, '0')}Z`,
+      content: 'Q'.repeat(22_000)
+    }));
+    const oversizedLine = JSON.stringify({
+      step_index: 49,
+      type: 'GENERIC',
+      created_at: '2026-12-02T10:03:00Z',
+      content: 'Z'.repeat(4 * 1024 * 1024 + 2048)
+    });
+
+    writeTranscript(appRoot, 'stream-root', [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-12-02T10:00:00Z',
+        content: `<SYSTEM_MESSAGE>ctx</SYSTEM_MESSAGE><USER_REQUEST>${'首条提示词'.repeat(70)}</USER_REQUEST>`
+      },
+      ...hugeFillerBefore,
+      {
+        step_index: 20,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-02T10:01:30Z',
+        content: '正在调度中段协作',
+        tool_calls: [
+          { name: 'swarm', args: { action: 'add', name: 'worker-mid', brief: 'Handle mid task' } },
+          { name: 'post_message', args: { text: '@worker-mid 中段精确捕获信号-ALPHA' } }
+        ]
+      },
+      ...hugeFillerAfter,
+      oversizedLine,
+      {
+        step_index: 50,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-02T10:04:00Z',
+        content: '末条助手最终总结回复-'.repeat(30)
+      }
+    ]);
+
+    const fleet = readSessionFleet('stream-root', { dataDir, appDataDir: appRoot, now });
+    assert.equal(fleet.found, true);
+    const rootMember = fleet.members.find((m) => m.conversationId === 'stream-root');
+    assert.ok(rootMember.initialPromptPreview.startsWith('首条提示词'));
+    assert.ok(rootMember.initialPromptPreview.length <= 240);
+    assert.ok(rootMember.lastReplyPreview.startsWith('末条助手最终总结回复-'));
+    assert.ok(rootMember.lastReplyPreview.length <= 240);
+    assert.equal(rootMember.dataTruncated, true, '跳过超 4MB 单行应标记 dataTruncated=true');
+    assert.ok(fleet.messages.some((m) => m.summary.includes('中段精确捕获信号-ALPHA')), '必须捕获 >600KB 中段消息');
+
+    // 验证默认 400 条尾部窗口与 maxMessages=2000 扩展能力
+    createSummaryDb(appRoot, [
+      {
+        conversation_id: 'many-msg-root',
+        title: '高频消息会话',
+        step_count: 1,
+        last_modified_time: '2026-12-02T10:10:00Z'
+      },
+      {
+        conversation_id: 'many-msg-w1',
+        agent_name: 'worker-1',
+        parent_conversation_id: 'many-msg-root',
+        step_count: 1,
+        last_modified_time: '2026-12-02T10:10:00Z'
+      }
+    ]);
+    const msgLines = Array.from({ length: 425 }, (_, i) => ({
+      step_index: i + 1,
+      type: 'PLANNER_RESPONSE',
+      created_at: new Date(now + i * 1000).toISOString(),
+      tool_calls: [{ name: 'post_message', args: { text: `@worker-1 seq-${i}` } }]
+    }));
+    writeTranscript(appRoot, 'many-msg-root', msgLines);
+
+    const defaultWindowFleet = readSessionFleet('many-msg-root', { dataDir, appDataDir: appRoot, now });
+    assert.equal(defaultWindowFleet.messages.length, 400, '默认首屏返回最新 400 条协作消息');
+    assert.equal(defaultWindowFleet.dataTruncated, true);
+    assert.equal(defaultWindowFleet.summary.dataTruncated, true);
+    assert.equal(defaultWindowFleet.members.find((m) => m.conversationId === 'many-msg-root').dataTruncated, true);
+    assert.ok(!defaultWindowFleet.messages.some((m) => m.summary.includes('seq-0\b') || m.summary === '@worker-1 seq-0'));
+    assert.ok(defaultWindowFleet.messages.some((m) => m.summary.includes('seq-424')));
+
+    const expandedFleet = readSessionFleet('many-msg-root', {
+      dataDir,
+      appDataDir: appRoot,
+      now,
+      maxMessages: 2000,
+      forceRefresh: true
+    });
+    assert.equal(expandedFleet.messages.length, 425);
+    assert.equal(expandedFleet.dataTruncated, false);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(appRoot, { recursive: true, force: true });
+  }
+});
+
+test('fleet-view Phase 1: 205 成员 IO 边界标记 dataTruncated、15s TTL 缓存与 forceRefresh 失效', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-fleet-cache-data-'));
+  const appRoot = mkdtempSync(join(tmpdir(), 'tg-fleet-cache-app-'));
+  const now = Date.UTC(2026, 11, 2, 11, 0, 0);
+
+  try {
+    // 1. 205 成员超过 200 详细读取上限时给剩余 5 名标 dataTruncated=true
+    const rows = [
+      {
+        conversation_id: 'big-root',
+        title: '205 成员测试',
+        step_count: 1,
+        last_modified_time: '2026-12-02T11:00:00Z'
+      }
+    ];
+    for (let i = 1; i <= 204; i++) {
+      rows.push({
+        conversation_id: `big-w-${i}`,
+        agent_name: `w-${i}`,
+        parent_conversation_id: 'big-root',
+        step_count: 1,
+        last_modified_time: new Date(now - i * 1000).toISOString()
+      });
+    }
+    createSummaryDb(appRoot, rows);
+
+    const bigFleet = readSessionFleet('big-root', { dataDir, appDataDir: appRoot, now });
+    assert.equal(bigFleet.members.length, 205);
+    const truncatedMembers = bigFleet.members.filter((m) => m.dataTruncated);
+    assert.equal(truncatedMembers.length, 5, '超过 200 成员上限的 5 名成员应标记 dataTruncated=true');
+    assert.equal(bigFleet.dataTruncated, true);
+
+    // 2. 15s TTL 缓存命中、forceRefresh 绕过缓存、以及 15s 后 TTL 自动失效
+    const planDir = join(appRoot, 'brain', 'cache-root', '.system_generated', 'swarm');
+    mkdirSync(planDir, { recursive: true });
+    createSummaryDb(appRoot, [
+      {
+        conversation_id: 'cache-root',
+        title: '缓存校验根',
+        step_count: 1,
+        last_modified_time: '2026-12-02T11:00:00Z'
+      }
+    ]);
+    writeFileSync(
+      join(planDir, 'plan.json'),
+      JSON.stringify({ tasks: { t1: '初始任务 1' } }),
+      'utf8'
+    );
+
+    const first = readSessionFleet('cache-root', { dataDir, appDataDir: appRoot, now });
+    assert.equal(first.tasks.length, 1);
+
+    // 磁盘更新为 2 个任务，但仍在 15s TTL 内且未传 forceRefresh -> 应命中缓存
+    writeFileSync(
+      join(planDir, 'plan.json'),
+      JSON.stringify({ tasks: { t1: '初始任务 1', t2: '新增任务 2' } }),
+      'utf8'
+    );
+    const cachedHit = readSessionFleet('cache-root', { dataDir, appDataDir: appRoot, now: now + 5000 });
+    assert.equal(cachedHit.tasks.length, 1, '15s TTL 内不传 forceRefresh 应返回缓存快照');
+
+    // 传入 forceRefresh: true -> 立即绕过缓存并刷新
+    const forced = readSessionFleet('cache-root', {
+      dataDir,
+      appDataDir: appRoot,
+      forceRefresh: true,
+      now: now + 5000
+    });
+    assert.equal(forced.tasks.length, 2, 'forceRefresh=true 必须跳过缓存重新扫描');
+
+    // 再次更新磁盘并推进超过 15s TTL -> 自动失效重扫
+    writeFileSync(
+      join(planDir, 'plan.json'),
+      JSON.stringify({ tasks: { t1: '初始任务 1', t2: '新增任务 2', t3: '过期后任务 3' } }),
+      'utf8'
+    );
+    const expired = readSessionFleet('cache-root', { dataDir, appDataDir: appRoot, now: now + 21_000 });
+    assert.equal(expired.tasks.length, 3, '超过 15s TTL 后缓存应自动失效');
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(appRoot, { recursive: true, force: true });
+  }
+});
+
+test('fleet-view Phase 1: 非静态委派状态映射、writeScopes 解析与未定价模型 unpricedCalls', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-fleet-tasks-data-'));
+  const appRoot = mkdtempSync(join(tmpdir(), 'tg-fleet-tasks-app-'));
+  const now = Date.UTC(2026, 11, 2, 12, 0, 0);
+
+  try {
+    createSummaryDb(appRoot, [
+      {
+        conversation_id: 'task-root',
+        title: '任务与定价根会话',
+        step_count: 3,
+        last_modified_time: '2026-12-02T12:00:00Z'
+      },
+      {
+        conversation_id: 'sub-run',
+        agent_name: 'runner-agent',
+        parent_conversation_id: 'task-root',
+        status: 'CASCADE_RUN_STATUS_RUNNING',
+        not_fully_idle: 1,
+        step_count: 1
+      },
+      {
+        conversation_id: 'sub-kill',
+        agent_name: 'killed-agent',
+        parent_conversation_id: 'task-root',
+        killed: 1,
+        step_count: 1
+      },
+      {
+        conversation_id: 'sub-done',
+        agent_name: 'done-agent',
+        parent_conversation_id: 'task-root',
+        step_count: 2
+      },
+      {
+        conversation_id: 'sub-pend',
+        agent_name: 'pending-agent',
+        parent_conversation_id: 'task-root',
+        step_count: 1
+      },
+      {
+        conversation_id: 'w-brief',
+        agent_name: 'worker-brief',
+        parent_conversation_id: 'task-root',
+        step_count: 1
+      }
+    ]);
+
+    createMemberDb(appRoot, 'sub-done', {
+      steps: [{ idx: 0, stepType: 15, status: 3, timings: { createdMs: now - 2000, completedMs: now - 1000 } }]
+    });
+    createMemberDb(appRoot, 'sub-pend', {
+      steps: [{ idx: 0, stepType: 14, status: 1, timings: { createdMs: now - 1000 } }]
+    });
+    createMemberDb(appRoot, 'task-root', {
+      generations: [
+        {
+          idx: 0,
+          modelName: 'acme-mystery-unknown-v9',
+          inputTokens: 10000,
+          cacheReadTokens: 0,
+          outputTokens: 500,
+          contextUsedTokens: 10000,
+          contextMaxTokens: 200000,
+          stepIndex: 0
+        }
+      ],
+      steps: [{ idx: 0, stepType: 15, status: 3, timings: { createdMs: now - 5000, completedMs: now - 4000 } }]
+    });
+
+    const planDir = join(appRoot, 'brain', 'task-root', '.system_generated', 'swarm');
+    mkdirSync(planDir, { recursive: true });
+    writeFileSync(
+      join(planDir, 'plan.json'),
+      JSON.stringify({
+        tasks: [
+          { id: 'plan-explicit', title: '显式字段', writeScopes: ['src/core/fleet-view.mjs'] },
+          { id: 'plan-files', title: 'files 字段', files: ['test\\fleet-view.test.mjs'] },
+          {
+            id: 'plan-brief',
+            title: '文本提取',
+            brief: '修改 src/sidecar/cdp-bridge.mjs 与 package.json；严禁修改 src/core/session-detail.mjs'
+          },
+          { id: 'worker-brief', title: '继承 spawn brief' }
+        ]
+      }),
+      'utf8'
+    );
+
+    writeTranscript(appRoot, 'task-root', [
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-02T12:00:10Z',
+        tool_calls: [
+          { name: 'swarm', args: { action: 'add', name: 'worker-brief', brief: '仅负责 test/insights-bridge.test.mjs' } },
+          { name: 'invoke_subagent', args: { TypeName: 'runner-agent', Role: '运行中子代理' } },
+          { name: 'invoke_subagent', args: { TypeName: 'killed-agent', Role: '已终止子代理' } },
+          { name: 'invoke_subagent', args: { TypeName: 'done-agent', Role: '已完成子代理' } },
+          { name: 'invoke_subagent', args: { TypeName: 'pending-agent', Role: '待处理子代理' } }
+        ]
+      },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-02T12:00:20Z',
+        tool_calls: [
+          { name: 'invoke_subagent', args: { TypeName: 'unmatched-sub', Role: '未落地委派' } },
+          { name: 'run_workflow', args: { Description: '未启动工作流' } }
+        ]
+      }
+    ]);
+
+    const fleet = readSessionFleet('task-root', { dataDir, appDataDir: appRoot, now });
+    assert.equal(fleet.found, true);
+
+    const rootNode = fleet.members.find((m) => m.conversationId === 'task-root');
+    assert.equal(rootNode.unpricedCalls, 1, '未知模型不得静默按 Neon 计费，应计入 unpricedCalls');
+    assert.equal(rootNode.estimatedCostUsd, 0);
+
+    const taskById = new Map(fleet.tasks.map((t) => [t.id, t]));
+    assert.equal(taskById.get('subagent-sub-run').status, 'in_progress');
+    assert.equal(taskById.get('subagent-sub-run').source, 'delegation');
+    assert.equal(taskById.get('subagent-sub-run').stepIndex, 1);
+
+    assert.equal(taskById.get('subagent-sub-kill').status, 'completed');
+    assert.equal(taskById.get('subagent-sub-done').status, 'completed');
+    assert.equal(taskById.get('subagent-sub-pend').status, 'pending');
+
+    const unmatchedSub = fleet.tasks.find((t) => t.title === '未落地委派');
+    assert.equal(unmatchedSub.status, 'pending');
+    assert.equal(unmatchedSub.source, 'delegation');
+    assert.equal(unmatchedSub.stepIndex, 2);
+
+    const wfTask = fleet.tasks.find((t) => t.title === '未启动工作流');
+    assert.equal(wfTask.status, 'pending');
+    assert.equal(wfTask.source, 'delegation');
+    assert.equal(wfTask.stepIndex, 2);
+
+    assert.equal(taskById.get('plan-explicit').source, 'swarm_plan');
+    assert.deepEqual(taskById.get('plan-explicit').writeScopes, ['src/core/fleet-view.mjs']);
+    assert.deepEqual(taskById.get('plan-files').writeScopes, ['test/fleet-view.test.mjs']);
+    assert.deepEqual(taskById.get('plan-brief').writeScopes, ['src/sidecar/cdp-bridge.mjs', 'package.json']);
+    assert.deepEqual(taskById.get('worker-brief').writeScopes, ['test/insights-bridge.test.mjs']);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(appRoot, { recursive: true, force: true });
+  }
+});
+
+test('fleet-view 线上回归: 185 成员高密度编队文本截断与响应体积预算守卫 <= 4MB', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-fleet-budget-data-'));
+  const appRoot = mkdtempSync(join(tmpdir(), 'tg-fleet-budget-app-'));
+  const now = Date.UTC(2026, 11, 2, 13, 0, 0);
+
+  try {
+    const rows = [
+      {
+        conversation_id: 'mega-root',
+        title: '185 成员超大编队',
+        step_count: 10,
+        last_modified_time: '2026-12-02T13:00:00Z'
+      }
+    ];
+    for (let i = 1; i <= 184; i++) {
+      rows.push({
+        conversation_id: `mega-w-${i}`,
+        agent_name: `mega-worker-${i}`,
+        parent_conversation_id: 'mega-root',
+        step_count: 2,
+        last_modified_time: new Date(now - i * 500).toISOString()
+      });
+    }
+    createSummaryDb(appRoot, rows);
+
+    const planTasks = {};
+    for (let i = 1; i <= 184; i++) {
+      planTasks[`mega-worker-${i}`] = {
+        title: `任务 ${i}`,
+        detail: `超长详情-${i}-`.repeat(120)
+      };
+    }
+    const planDir = join(appRoot, 'brain', 'mega-root', '.system_generated', 'swarm');
+    mkdirSync(planDir, { recursive: true });
+    writeFileSync(join(planDir, 'plan.json'), JSON.stringify({ tasks: planTasks }), 'utf8');
+
+    const rootTranscript = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        created_at: '2026-12-02T12:55:00Z',
+        content: 'U'.repeat(500)
+      }
+    ];
+    for (let i = 1; i <= 450; i++) {
+      rootTranscript.push({
+        step_index: i,
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now + i * 100).toISOString(),
+        content: 'R'.repeat(500),
+        tool_calls: [{ name: 'post_message', args: { text: `@mega-worker-${(i % 184) + 1} ${'M'.repeat(400)}` } }]
+      });
+    }
+    writeTranscript(appRoot, 'mega-root', rootTranscript);
+
+    for (let i = 1; i <= 100; i++) {
+      writeTranscript(appRoot, `mega-w-${i}`, [
+        { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-02T12:56:00Z', content: 'W'.repeat(400) },
+        { step_index: 1, type: 'PLANNER_RESPONSE', created_at: '2026-12-02T12:57:00Z', content: 'A'.repeat(400) }
+      ]);
+    }
+
+    const fleet = readSessionFleet('mega-root', { dataDir, appDataDir: appRoot, now });
+    assert.equal(fleet.found, true);
+    assert.equal(fleet.members.length, 185);
+    assert.equal(fleet.messages.length, 400);
+    assert.equal(fleet.dataTruncated, true);
+
+    for (const m of fleet.members) {
+      assert.ok((m.initialPromptPreview || '').length <= 240);
+      assert.ok((m.lastReplyPreview || '').length <= 240);
+    }
+    for (const t of fleet.tasks) {
+      assert.ok((t.detail || '').length <= 600);
+    }
+    for (const msg of fleet.messages) {
+      assert.ok((msg.summary || '').length <= 300);
+    }
+    const defaultBytes = Buffer.byteLength(JSON.stringify(fleet), 'utf8');
+    assert.ok(defaultBytes <= 4 * 1024 * 1024, `默认响应体积应 <= 4MB，实际 ${defaultBytes}`);
+
+    // 紧缩预算验证渐进降级收敛（触发消息收窄、任务 detail 截断与非关键成员预览清空）
+    const tightBudget = 220 * 1024;
+    assert.ok(defaultBytes > tightBudget, `未裁剪基线体积(${defaultBytes})应高于紧缩预算(${tightBudget})`);
+    const trimmed = readSessionFleet('mega-root', {
+      dataDir,
+      appDataDir: appRoot,
+      now,
+      forceRefresh: true,
+      maxResponseBytes: tightBudget
+    });
+    const trimmedBytes = Buffer.byteLength(JSON.stringify(trimmed), 'utf8');
+    assert.ok(trimmedBytes <= tightBudget, `预算裁剪后应 <= ${tightBudget} 字节，实际 ${trimmedBytes}`);
+    assert.equal(trimmed.dataTruncated, true);
+    assert.ok(trimmed.messages.length < fleet.messages.length);
+    const nonCriticalMember = trimmed.members.find((m) => !m.isRoot && !m.isSelf && !m.isRunning && m.conversationId === 'mega-w-5');
+    assert.equal(nonCriticalMember.lastReplyPreview, '');
+    assert.equal(nonCriticalMember.initialPromptPreview, '');
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+    rmSync(appRoot, { recursive: true, force: true });
+  }
+});
+
+test('fleet-view R1 回归: Major-2 高密边终态收敛 / Major-3 异常掉缓存口径统一 / Minor-3 中文 UTF-8 跨 64KB 边界', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-fleet-r1-fix-data-'));
+  const appRoot = mkdtempSync(join(tmpdir(), 'tg-fleet-r1-fix-app-'));
+  const now = Date.UTC(2026, 11, 2, 14, 0, 0);
+  const min = 60 * 1000;
+
+  try {
+    // 1. [Major-2] 60 成员两两互发形成 1500+ 条 message 边 + spawn 边，紧缩预算下 Step 5-8 终态收敛且优先保 spawn
+    const edgeRows = [
+      {
+        conversation_id: 'edge-root',
+        title: '高密边测试根',
+        step_count: 1,
+        last_modified_time: '2026-12-02T14:00:00Z'
+      }
+    ];
+    for (let i = 1; i <= 59; i++) {
+      edgeRows.push({
+        conversation_id: `edge-w-${i}`,
+        agent_name: `ew-${i}`,
+        parent_conversation_id: 'edge-root',
+        step_count: 1,
+        last_modified_time: new Date(now - i * 1000).toISOString()
+      });
+    }
+    createSummaryDb(appRoot, edgeRows);
+
+    const rootSpawns = [];
+    for (let i = 1; i <= 59; i++) {
+      rootSpawns.push({ name: 'swarm', args: { action: 'add', name: `ew-${i}`, brief: `task ${i}` } });
+    }
+    writeTranscript(appRoot, 'edge-root', [
+      {
+        step_index: 0,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-02T13:55:00Z',
+        tool_calls: rootSpawns
+      }
+    ]);
+    for (let i = 1; i <= 59; i++) {
+      const calls = [];
+      for (let k = 1; k <= 28; k++) {
+        const targetIdx = ((i + k - 1) % 59) + 1;
+        calls.push({ name: 'post_message', args: { text: `@ew-${targetIdx} msg` } });
+      }
+      writeTranscript(appRoot, `edge-w-${i}`, [
+        {
+          step_index: 0,
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(now - i * 500).toISOString(),
+          tool_calls: calls
+        }
+      ]);
+    }
+
+    const baseEdgeFleet = readSessionFleet('edge-root', { dataDir, appDataDir: appRoot, now });
+    const totalSpawnEdges = baseEdgeFleet.edges.filter((e) => e.kind === 'spawn').length;
+    const totalMsgEdges = baseEdgeFleet.edges.filter((e) => e.kind === 'message').length;
+    assert.ok(totalSpawnEdges >= 59);
+    assert.ok(totalMsgEdges >= 1500, `应生成 >=1500 条 message 边，实际 ${totalMsgEdges}`);
+
+    const midTightBudget = 55 * 1024;
+    const midTrimmed = readSessionFleet('edge-root', {
+      dataDir,
+      appDataDir: appRoot,
+      now,
+      forceRefresh: true,
+      maxResponseBytes: midTightBudget
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(midTrimmed), 'utf8') <= midTightBudget);
+    assert.equal(midTrimmed.dataTruncated, true);
+    assert.equal(midTrimmed.summary.totalMembers, 60);
+    assert.equal(midTrimmed.edges.filter((e) => e.kind === 'spawn').length, totalSpawnEdges, 'spawn 边应优先于 message 边保留');
+    assert.ok(midTrimmed.edges.filter((e) => e.kind === 'message').length < totalMsgEdges);
+
+    const extremeBudget = 12 * 1024;
+    const extremeTrimmed = readSessionFleet('edge-root', {
+      dataDir,
+      appDataDir: appRoot,
+      now,
+      forceRefresh: true,
+      maxResponseBytes: extremeBudget
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(extremeTrimmed), 'utf8') <= extremeBudget);
+    assert.equal(extremeTrimmed.summary.totalMembers, 60, '极限裁剪后 summary.totalMembers 仍须为全家族精确值');
+
+    // 2. [Major-3] 统一异常掉缓存口径：规则变更 / 用户贴图不计入 unexpectedDrops，无归因短间隔计入 1
+    writeFileSync(
+      join(dataDir, 'prefix-fingerprints.json'),
+      JSON.stringify({
+        version: 1,
+        changes: [
+          {
+            kind: 'rule',
+            changeType: 'modified',
+            path: join(appRoot, '..', 'config', 'AGENTS.md'),
+            displayPath: '~/.gemini/config/AGENTS.md',
+            detectedAtMs: now - 2 * min
+          }
+        ]
+      }),
+      'utf8'
+    );
+    createSummaryDb(appRoot, [
+      { conversation_id: 'drop-root', title: '掉缓存口径验证', step_count: 2, last_modified_time: new Date(now).toISOString() },
+      { conversation_id: 'drop-w-rule', agent_name: 'w-rule', parent_conversation_id: 'drop-root', step_count: 2 },
+      { conversation_id: 'drop-w-img', agent_name: 'w-img', parent_conversation_id: 'drop-root', step_count: 3 },
+      { conversation_id: 'drop-w-evict', agent_name: 'w-evict', parent_conversation_id: 'drop-root', step_count: 2 }
+    ]);
+
+    createMemberDb(appRoot, 'drop-w-rule', {
+      generations: [
+        { idx: 0, modelName: 'Gemini 4 Neon (High)', inputTokens: 80_000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 0 },
+        { idx: 1, modelName: 'Gemini 4 Neon (High)', inputTokens: 82_000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 1 }
+      ],
+      steps: [
+        { idx: 0, stepType: 15, status: 3, timings: { createdMs: now - 3 * min, completedMs: now - 3 * min + 500 } },
+        { idx: 1, stepType: 15, status: 3, timings: { createdMs: now - 2 * min, completedMs: now - 2 * min + 500 } }
+      ]
+    });
+    createMemberDb(appRoot, 'drop-w-img', {
+      generations: [
+        { idx: 0, modelName: 'Gemini 4 Neon (High)', inputTokens: 70_000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 0 },
+        { idx: 1, modelName: 'Gemini 4 Neon (High)', inputTokens: 74_000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 2 }
+      ],
+      steps: [
+        { idx: 0, stepType: 15, status: 3, timings: { createdMs: now - 10 * min, completedMs: now - 10 * min + 500 } },
+        { idx: 1, stepType: 14, status: 3, timings: { createdMs: now - 9 * min, completedMs: now - 9 * min + 100 } },
+        { idx: 2, stepType: 15, status: 3, timings: { createdMs: now - 8 * min, completedMs: now - 8 * min + 500 } }
+      ]
+    });
+    writeTranscript(appRoot, 'drop-w-img', [
+      { step_index: 0, type: 'PLANNER_RESPONSE', created_at: new Date(now - 10 * min).toISOString(), content: 'g0' },
+      { step_index: 1, type: 'USER_INPUT', created_at: new Date(now - 9 * min).toISOString(), content: 'see pic', media: [{ uri: 'file:///pic.png', mime_type: 'image/png' }] },
+      { step_index: 2, type: 'PLANNER_RESPONSE', created_at: new Date(now - 8 * min).toISOString(), content: 'g1' }
+    ]);
+    createMemberDb(appRoot, 'drop-w-evict', {
+      generations: [
+        { idx: 0, modelName: 'Gemini 4 Neon (High)', inputTokens: 80_000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 0 },
+        { idx: 1, modelName: 'Gemini 4 Neon (High)', inputTokens: 83_000, cacheReadTokens: 0, outputTokens: 200, stepIndex: 1 }
+      ],
+      steps: [
+        { idx: 0, stepType: 15, status: 3, timings: { createdMs: now - 25 * min, completedMs: now - 25 * min + 500 } },
+        { idx: 1, stepType: 15, status: 3, timings: { createdMs: now - 23 * min, completedMs: now - 23 * min + 500 } }
+      ]
+    });
+
+    const dropFleet = readSessionFleet('drop-root', { dataDir, appDataDir: appRoot, now, forceRefresh: true });
+    assert.equal(dropFleet.members.find((m) => m.conversationId === 'drop-w-rule').unexpectedDrops, 0);
+    assert.equal(dropFleet.members.find((m) => m.conversationId === 'drop-w-img').unexpectedDrops, 0);
+    assert.equal(dropFleet.members.find((m) => m.conversationId === 'drop-w-evict').unexpectedDrops, 1);
+
+    // 3. [Minor-3] 中文 UTF-8 3 字节字符精确跨越 64KB (65536 字节) chunk 边界无乱码
+    createSummaryDb(appRoot, [
+      { conversation_id: 'utf8-root', title: 'UTF8跨块测试', step_count: 2 },
+      { conversation_id: 'utf8-w1', agent_name: 'worker-utf8', parent_conversation_id: 'utf8-root', step_count: 1 }
+    ]);
+    const line0Base = JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '' });
+    const line1Prefix = '{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-02T14:00:00Z","tool_calls":[{"name":"post_message","args":{"text":"@worker-utf8 ';
+    const padLen = 65535 - Buffer.byteLength(`${line0Base}\n${line1Prefix}`, 'utf8');
+    assert.ok(padLen > 0);
+    const line0 = JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: 'A'.repeat(padLen) });
+    const expectedChinese = '跨块中文边界校验-ALPHA';
+    assert.equal(Buffer.byteLength(`${line0}\n${line1Prefix}`, 'utf8'), 65535);
+    const logDir = join(appRoot, 'brain', 'utf8-root', '.system_generated', 'logs');
+    mkdirSync(logDir, { recursive: true });
+    writeFileSync(
+      join(logDir, 'transcript.jsonl'),
+      `${line0}\n${line1Prefix}${expectedChinese}"}}]}\n`,
+      'utf8'
+    );
+
+    const utf8Fleet = readSessionFleet('utf8-root', { dataDir, appDataDir: appRoot, now, forceRefresh: true });
+    assert.equal(utf8Fleet.messages.length, 1);
+    assert.ok(utf8Fleet.messages[0].summary.includes(expectedChinese));
+    assert.equal(utf8Fleet.messages[0].summary.includes('\uFFFD'), false);
+
+    // 4. [终审 Major-5] setRuntimePricingRates 更新后，15s TTL 缓存立即失效，无需 forceRefresh
+    setRuntimePricingRates(null);
+    createSummaryDb(appRoot, [
+      { conversation_id: 'price-cache-root', title: '定价缓存失效验证', step_count: 1, last_modified_time: new Date(now).toISOString() }
+    ]);
+    createMemberDb(appRoot, 'price-cache-root', {
+      generations: [
+        { idx: 0, modelName: 'r1-fleet-dynamic-model', inputTokens: 1_000_000, cacheReadTokens: 0, outputTokens: 0, stepIndex: 0 }
+      ],
+      steps: [
+        { idx: 0, stepType: 15, status: 3, timings: { createdMs: now - 1000, completedMs: now - 500 } }
+      ]
+    });
+
+    const cachedUnpriced = readSessionFleet('price-cache-root', { dataDir, appDataDir: appRoot, now });
+    assert.equal(cachedUnpriced.members[0].unpricedCalls, 1);
+    assert.equal(cachedUnpriced.members[0].estimatedCostUsd, 0);
+    assert.equal(cachedUnpriced.summary.totalCostUsd, 0);
+
+    setRuntimePricingRates(parseModelsDevCatalog({
+      openai: {
+        models: {
+          'r1-fleet-dynamic-model': { cost: { input: 2.5, cache_read: 0.25, output: 10.0 } }
+        }
+      }
+    }, '2026-12-02'));
+
+    const refreshedWithoutForce = readSessionFleet('price-cache-root', { dataDir, appDataDir: appRoot, now: now + 1000 });
+    assert.equal(refreshedWithoutForce.members[0].unpricedCalls, 0);
+    assert.equal(refreshedWithoutForce.members[0].estimatedCostUsd, 2.5);
+    assert.equal(refreshedWithoutForce.summary.totalCostUsd, 2.5);
+  } finally {
+    setRuntimePricingRates(null);
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(appRoot, { recursive: true, force: true });
   }

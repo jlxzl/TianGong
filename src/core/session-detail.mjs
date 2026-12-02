@@ -1,18 +1,15 @@
 /**
  * 天工（TianGong）单会话按需明细解析与安全文件预览器（零第三方依赖、全链路 Fail-Open）
- * - readSessionDetail：按需解析单会话 SQLite + transcript.jsonl，产出 Meta / Stats / Composition / Timeline / Events / Steps / FileActivity / CommandActivity，内置有界 LRU 缓存
+ * - readSessionDetail：按需解析单会话 SQLite + transcript.jsonl，产出 Meta / Stats / Composition / Timeline / Events / Steps / FileActivity / CommandActivity，内置有界 LRU 缓存、首屏尾部窗口与 4MB 响应体积守卫
  * - readSessionStepDetail：按 stepIndex 定位并在 includeFull 时流式逐行扫描 transcript_full.jsonl 还原截断字段
+ * - readSessionDelta / readSessionHistory / readSessionOverviewCard：任意步快照对比、全量游标分页回溯与轻量右侧概览卡
  * - previewSessionFile：严格校验工作区与会话附件边界（realpathSync 防符号链接逃逸与目录穿越）的安全只读文件预览
  */
 
 import {
-  closeSync,
   existsSync,
-  fstatSync,
   lstatSync,
-  openSync,
   readFileSync,
-  readSync,
   realpathSync,
   statSync
 } from 'node:fs';
@@ -38,45 +35,71 @@ import {
 import {
   CACHE_DROP_LABELS,
   CONTEXT_CATEGORY_META,
+  DEFAULT_IMAGE_FALLBACK_TOKENS,
+  DELTA_BASE_MODES,
   INSIGHTS_EVENT_LABELS,
   INSIGHTS_SCHEMA_VERSION,
   MAX_PREVIEW_FILE_BYTES,
   MAX_PREVIEW_IMAGE_BYTES,
+  SESSION_HISTORY_PARTS,
+  clampInt,
+  estimateImageTokensByDimensions,
   estimateTextTokens,
   extractCommandProgram,
+  formatLocalDateKey,
+  isExpectedCacheDropCause,
   isSafeConversationId,
-  parseWorkspaceUri
+  parseWorkspaceUri,
+  resolveToolSourceLabel
 } from './insights-contract.mjs';
+import * as modelsMod from './models.mjs';
+import * as prefixFingerprintMod from './prefix-fingerprint.mjs';
+import { getPluginDataDir } from './settings.mjs';
 import {
+  createColdReadGate,
+  foldLargeTranscriptIfNeeded,
+  foldTranscriptSync,
+  readImageDimensionsFromFile,
+  scanJsonlLines
+} from './session-fold-worker.mjs';
+
+const {
   estimateColdStartCostUsd,
   estimateUsageCostUsd,
   formatModelLabel,
   normalizeModelId
-} from './models.mjs';
-import {
+} = modelsMod;
+
+const {
   classifyCacheDrop,
   estimateLocalPrefixBreakdown,
   findPrefixChangeBetween
-} from './prefix-fingerprint.mjs';
-import { getPluginDataDir } from './settings.mjs';
+} = prefixFingerprintMod;
 
 const MAX_SESSION_LRU_ENTRIES = 16;
-const JSONL_CHUNK_BYTES = 64 * 1024;
 const MAX_JSONL_LINE_BYTES = 8 * 1024 * 1024;
 const MAX_STEP_DETAIL_CHARS = 256 * 1024;
 const PREVIEW_TEXT_LIMIT = 180;
+const STEP_WINDOW_PREVIEW_LIMIT = 240;
 const SUMMARY_LINE_LIMIT = 96;
-const MEDIA_FALLBACK_TOKENS = 1200;
+const MEDIA_FALLBACK_TOKENS = DEFAULT_IMAGE_FALLBACK_TOKENS;
 const DEFAULT_MIN_DROP_CTX_TOKENS = 50000;
 const DEFAULT_UNEXPECTED_DROP_IDLE_MIN = 15;
+const IDLE_GAP_MIN_MS = 120_000;
+const TPS_PLAUSIBLE_MAX = 1000;
+const MAX_TIMING_SPANS = 600;
+const MAX_OPERATIONS_PER_FILE_FULL = 200;
+const MAX_ATTENTION_COMMANDS = 12;
+const SLOW_COMMAND_MIN_MS = 10_000;
+const DEFAULT_MAX_STEPS_WINDOW = 400;
+const DEFAULT_MAX_EVENTS_WINDOW = 300;
+const DEFAULT_MAX_COMMANDS_WINDOW = 300;
+const DEFAULT_MAX_OPS_PER_FILE_WINDOW = 30;
+const DEFAULT_COMMAND_OUTPUT_WINDOW_CHARS = 512;
+const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MIN_BUDGET_STEPS_FLOOR = 80;
 const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
-const EXPECTED_DROP_CAUSES = new Set([
-  'first_switch',
-  'idle_ttl',
-  'server_restart',
-  'compaction',
-  'settings_change'
-]);
+const DEFAULT_COLD_READ_GATE = createColdReadGate();
 
 const DB_STEP_TYPE_MAP = new Map([
   [14, 'USER_INPUT'],
@@ -152,6 +175,7 @@ const CODE_LANG_BY_EXT = new Map([
 
 const MARKDOWN_EXTS = new Set(['.md', '.mdx', '.markdown']);
 
+const FULL_SESSION_LRU_CACHE = new Map();
 const SESSION_LRU_CACHE = new Map();
 
 function safeStat(targetPath) {
@@ -243,95 +267,55 @@ function hasTruncatedMarker(entry) {
   return false;
 }
 
+function extractToolCallId(obj) {
+  if (!obj || typeof obj !== 'object') return '';
+  for (const key of ['tool_call_id', 'call_id', 'toolCallId', 'id']) {
+    const val = obj[key];
+    if (typeof val === 'string' && val.trim()) return val.trim();
+    if (typeof val === 'number' && Number.isFinite(val)) return String(val);
+  }
+  return '';
+}
+
 /**
- * 以固定 64KB 分块缓冲流式逐行扫描 JSONL 文件，绝不一次性 readFileSync 整读大文件
- * 若 onEntry 返回 false，立即提前终止扫描
+ * 将同轮 tool_calls 与后续 GENERIC 步骤配对：优先按 tool_call_id / call_id / id 精确匹配，缺失时按顺序回退
  */
-function scanJsonlLines(filePath, onEntry, { maxLineBytes = MAX_JSONL_LINE_BYTES } = {}) {
-  if (!filePath || !existsSync(filePath)) return;
-  let fd = null;
-  try {
-    fd = openSync(filePath, 'r');
-    const st = fstatSync(fd);
-    if (!st.size) return;
+function pairToolCallsWithGenerics(tCalls, genericQueue, getGenericId = (g) => g?.tr?.toolCallId || '') {
+  const paired = new Array(tCalls.length).fill(null);
+  const usedGenIdx = new Set();
+  const genIdxById = new Map();
 
-    const readBuf = Buffer.allocUnsafe(JSONL_CHUNK_BYTES);
-    let pendingChunks = [];
-    let pendingBytes = 0;
-    let droppingOversizedLine = false;
-    let offset = 0;
-    let stopRequested = false;
-
-    const flushLineBuffer = (lineBuf) => {
-      const text = lineBuf.toString('utf8').trim();
-      if (!text) return true;
-      let parsed;
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        return true;
-      }
-      if (!parsed || typeof parsed !== 'object') return true;
-      return onEntry(parsed) !== false;
-    };
-
-    while (!stopRequested) {
-      const bytesRead = readSync(fd, readBuf, 0, JSONL_CHUNK_BYTES, offset);
-      if (bytesRead <= 0) break;
-      offset += bytesRead;
-
-      let sliceStart = 0;
-      for (let i = 0; i < bytesRead; i++) {
-        if (readBuf[i] === 0x0a) {
-          const part = readBuf.subarray(sliceStart, i);
-          sliceStart = i + 1;
-          if (droppingOversizedLine) {
-            droppingOversizedLine = false;
-            pendingChunks = [];
-            pendingBytes = 0;
-            continue;
-          }
-          let lineBuf;
-          if (pendingChunks.length === 0) {
-            lineBuf = part;
-          } else {
-            pendingChunks.push(Buffer.from(part));
-            lineBuf = Buffer.concat(pendingChunks);
-            pendingChunks = [];
-            pendingBytes = 0;
-          }
-          if (!flushLineBuffer(lineBuf)) {
-            stopRequested = true;
-            break;
-          }
-        }
-      }
-
-      if (!stopRequested && sliceStart < bytesRead) {
-        const tail = readBuf.subarray(sliceStart, bytesRead);
-        if (!droppingOversizedLine) {
-          if (pendingBytes + tail.length > maxLineBytes) {
-            droppingOversizedLine = true;
-            pendingChunks = [];
-            pendingBytes = 0;
-          } else {
-            pendingChunks.push(Buffer.from(tail));
-            pendingBytes += tail.length;
-          }
-        }
-      }
-    }
-
-    if (!stopRequested && !droppingOversizedLine && pendingChunks.length > 0) {
-      flushLineBuffer(Buffer.concat(pendingChunks));
-    }
-  } catch {
-    // Fail-Open：文件损坏或瞬态锁冲突时保留已扫描部分
-  } finally {
-    if (fd !== null) {
-      try { closeSync(fd); } catch { /* noop */ }
+  for (let gi = 0; gi < genericQueue.length; gi++) {
+    const gid = getGenericId(genericQueue[gi]);
+    if (gid && !genIdxById.has(gid)) {
+      genIdxById.set(gid, gi);
     }
   }
+
+  for (let k = 0; k < tCalls.length; k++) {
+    const tcId = String(tCalls[k]?.id || '').trim();
+    if (!tcId) continue;
+    const gi = genIdxById.get(tcId);
+    if (gi !== undefined && !usedGenIdx.has(gi)) {
+      paired[k] = genericQueue[gi];
+      usedGenIdx.add(gi);
+    }
+  }
+
+  let cursor = 0;
+  for (let k = 0; k < tCalls.length; k++) {
+    if (paired[k] !== null) continue;
+    while (cursor < genericQueue.length && usedGenIdx.has(cursor)) {
+      cursor += 1;
+    }
+    if (cursor < genericQueue.length) {
+      paired[k] = genericQueue[cursor];
+      usedGenIdx.add(cursor);
+      cursor += 1;
+    }
+  }
+
+  return paired;
 }
 
 function isRemoteWorkspaceUri(rawUri) {
@@ -564,6 +548,24 @@ function extractProgramName(commandLine) {
   return extractCommandProgram(commandLine) || 'unknown';
 }
 
+function resolveMediaTokenEstimate(resolvedPath) {
+  if (!resolvedPath || isRemoteWorkspaceUri(resolvedPath)) {
+    return MEDIA_FALLBACK_TOKENS;
+  }
+  const dims = readImageDimensionsFromFile(resolvedPath);
+  if (!dims) return MEDIA_FALLBACK_TOKENS;
+  return estimateImageTokensByDimensions(dims.width, dims.height, MEDIA_FALLBACK_TOKENS);
+}
+
+function sumMediaTokens(mediaList) {
+  if (!Array.isArray(mediaList) || mediaList.length === 0) return 0;
+  let total = 0;
+  for (const m of mediaList) {
+    total += toSafeNonNegInt(m?.estimatedTokens) || MEDIA_FALLBACK_TOKENS;
+  }
+  return total;
+}
+
 function parseMediaEntries(entry, localWorkspacePath, appRootDir, conversationId) {
   const rawList = [];
   if (Array.isArray(entry?.media)) rawList.push(...entry.media);
@@ -574,7 +576,7 @@ function parseMediaEntries(entry, localWorkspacePath, appRootDir, conversationId
   const seen = new Set();
   for (const item of rawList) {
     if (!item || typeof item !== 'object') continue;
-    const rawPath = String(item.uri || item.path || item.filePath || '').trim();
+    const rawPath = String(item.uri || item.path || item.filePath || item.rawPath || '').trim();
     if (!rawPath) continue;
     const resolved = /^file:\/\//i.test(rawPath)
       ? (parseWorkspaceUri(rawPath).path || rawPath)
@@ -587,20 +589,23 @@ function parseMediaEntries(entry, localWorkspacePath, appRootDir, conversationId
     const mimeType = String(item.mime_type || item.mimeType || IMAGE_MIME_BY_EXT.get(ext) || 'application/octet-stream');
     const st = safeStat(resolved);
     const bytes = st && st.isFile() ? st.size : toSafeNonNegInt(item.bytes);
+    const isImage = IMAGE_MIME_BY_EXT.has(ext) || mimeType.startsWith('image/');
     const previewable = isPathPreviewCandidate(resolved, {
       conversationId,
       localWorkspacePath,
       appRootDir,
       bytes,
-      isImage: IMAGE_MIME_BY_EXT.has(ext) || mimeType.startsWith('image/')
+      isImage
     });
+    const estimatedTokens = resolveMediaTokenEstimate(resolved);
 
     out.push({
       name: basename(resolved) || resolved,
       mimeType,
       path: resolved.replace(/\\/g, '/'),
       bytes,
-      previewable
+      previewable,
+      estimatedTokens
     });
   }
   return out;
@@ -680,7 +685,9 @@ function unwrapToolArgsObject(raw) {
 
 function extractToolEffects(tc, { localWorkspacePath }) {
   const name = String(tc?.name || '').trim();
+  const id = String(tc?.id || extractToolCallId(tc) || '').trim();
   const args = unwrapToolArgsObject(tc?.args ?? tc?.arguments ?? tc?.input);
+  const argKeys = Object.keys(args).filter((k) => !k.startsWith('__'));
   const cwd = typeof args.cwd === 'string' && args.cwd.trim()
     ? args.cwd.trim()
     : (typeof args.Cwd === 'string' ? args.Cwd.trim() : localWorkspacePath);
@@ -690,27 +697,70 @@ function extractToolEffects(tc, { localWorkspacePath }) {
   const skillLoads = [];
   let subagentSpawn = null;
 
-  if (name === 'read_file') {
-    const p = resolveToolFilePath(args.Path || args.path || args.filePath, cwd, localWorkspacePath);
+  if (name === 'read_file' || name === 'view_file') {
+    const rawPath = args.AbsolutePath || args.absolute_path || args.TargetFile || args.Path || args.path || args.filePath || args.file_path;
+    const p = resolveToolFilePath(rawPath, cwd, localWorkspacePath);
     if (p) {
       const isImg = IMAGE_MIME_BY_EXT.has(extname(p).toLowerCase());
-      fileOps.push({ path: p, reads: 1, images: isImg ? 1 : 0 });
+      const detail = (args.StartLine !== undefined || args.EndLine !== undefined)
+        ? `L${args.StartLine ?? 1}-${args.EndLine ?? ''}`
+        : '';
+      fileOps.push({
+        path: p,
+        reads: 1,
+        images: isImg ? 1 : 0,
+        op: isImg ? 'image' : 'read',
+        toolName: name,
+        detail
+      });
       const sk = extractSkillNameFromPath(p);
       if (sk) skillLoads.push({ skillName: sk, path: p });
     }
   } else if (name === 'write_file') {
-    const p = resolveToolFilePath(args.Path || args.path || args.filePath, cwd, localWorkspacePath);
+    const rawPath = args.TargetFile || args.Path || args.path || args.filePath || args.file_path;
+    const p = resolveToolFilePath(rawPath, cwd, localWorkspacePath);
     if (p) {
-      const content = typeof args.Content === 'string'
-        ? args.Content
-        : (typeof args.content === 'string' ? args.content : '');
-      fileOps.push({ path: p, writes: 1, linesAdded: countLines(content) });
+      let linesAdded = 0;
+      if (typeof args.__Content_lineCount === 'number') {
+        linesAdded = args.__Content_lineCount;
+      } else if (typeof args.__content_lineCount === 'number') {
+        linesAdded = args.__content_lineCount;
+      } else if (typeof args.__CodeContent_lineCount === 'number') {
+        linesAdded = args.__CodeContent_lineCount;
+      } else {
+        const content = typeof args.Content === 'string'
+          ? args.Content
+          : (typeof args.content === 'string'
+            ? args.content
+            : (typeof args.CodeContent === 'string' ? args.CodeContent : ''));
+        linesAdded = countLines(content);
+      }
+      fileOps.push({
+        path: p,
+        writes: 1,
+        linesAdded,
+        op: 'write',
+        toolName: name,
+        detail: args.Overwrite === true ? 'overwrite' : ''
+      });
     }
   } else if (name === 'edit_file') {
-    const p = resolveToolFilePath(args.Path || args.path || args.filePath, cwd, localWorkspacePath);
+    const rawPath = args.TargetFile || args.Path || args.path || args.filePath || args.file_path;
+    const p = resolveToolFilePath(rawPath, cwd, localWorkspacePath);
     if (p) {
-      const diff = estimateLineDiff(args.Target ?? args.target, args.Replacement ?? args.replacement);
-      fileOps.push({ path: p, edits: 1, linesAdded: diff.added, linesRemoved: diff.removed });
+      const diff = estimateLineDiff(
+        args.Target ?? args.target ?? args.TargetContent,
+        args.Replacement ?? args.replacement ?? args.ReplacementContent
+      );
+      fileOps.push({
+        path: p,
+        edits: 1,
+        linesAdded: diff.added,
+        linesRemoved: diff.removed,
+        op: 'edit',
+        toolName: name,
+        detail: ''
+      });
     }
   } else if (name === 'mcp_agy-fast_fast_apply_edits' || name === 'fast_apply_edits') {
     const edits = parseMaybeArray(args.edits);
@@ -719,6 +769,45 @@ function extractToolEffects(tc, { localWorkspacePath }) {
       const p = resolveToolFilePath(item.path, cwd, localWorkspacePath);
       if (!p) continue;
       const hunks = Array.isArray(item.hunks) ? item.hunks : [];
+      const hasCreate = item.create !== undefined && item.create !== false && item.create !== null;
+      if (hasCreate) {
+        let added = 0;
+        const precomputedCount = [
+          item.__create_lineCount,
+          item.__content_lineCount,
+          item.__text_lineCount,
+          item.__Content_lineCount
+        ].find((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+        if (precomputedCount !== undefined) {
+          added = Math.trunc(precomputedCount);
+        } else if (typeof item.create === 'string') {
+          added = countLines(item.create);
+        } else {
+          const fallbackText = typeof item.content === 'string'
+            ? item.content
+            : (typeof item.text === 'string'
+              ? item.text
+              : (typeof item.Content === 'string' ? item.Content : ''));
+          if (fallbackText) {
+            added = countLines(fallbackText);
+          } else {
+            for (const h of hunks) {
+              if (h && typeof h.replacement === 'string') added += countLines(h.replacement);
+            }
+          }
+        }
+        fileOps.push({
+          path: p,
+          writes: 1,
+          linesAdded: added,
+          linesRemoved: 0,
+          op: 'write',
+          toolName: name,
+          detail: 'create'
+        });
+        continue;
+      }
+
       let added = 0;
       let removed = 0;
       for (const h of hunks) {
@@ -727,7 +816,15 @@ function extractToolEffects(tc, { localWorkspacePath }) {
         added += diff.added;
         removed += diff.removed;
       }
-      fileOps.push({ path: p, edits: 1, linesAdded: added, linesRemoved: removed });
+      fileOps.push({
+        path: p,
+        edits: 1,
+        linesAdded: added,
+        linesRemoved: removed,
+        op: 'edit',
+        toolName: name,
+        detail: hunks.length > 0 ? `${hunks.length} hunk(s)` : ''
+      });
     }
   } else if (name === 'mcp_agy-fast_fast_read_slices' || name === 'fast_read_slices') {
     const ranges = parseMaybeArray(args.lineRanges);
@@ -736,7 +833,7 @@ function extractToolEffects(tc, { localWorkspacePath }) {
       const rawFile = stripLineRangeSuffix(spec);
       const p = resolveToolFilePath(rawFile, cwd, localWorkspacePath);
       if (p) {
-        fileOps.push({ path: p, reads: 1 });
+        fileOps.push({ path: p, reads: 1, op: 'read', toolName: name, detail: spec.slice(0, 120) });
         const sk = extractSkillNameFromPath(p);
         if (sk) skillLoads.push({ skillName: sk, path: p });
       }
@@ -746,7 +843,7 @@ function extractToolEffects(tc, { localWorkspacePath }) {
     for (const rawP of paths) {
       if (typeof rawP !== 'string') continue;
       const p = resolveToolFilePath(rawP, cwd, localWorkspacePath);
-      if (p) fileOps.push({ path: p, reads: 1 });
+      if (p) fileOps.push({ path: p, reads: 1, op: 'read', toolName: name, detail: 'outline' });
     }
   } else if (name === 'mcp_agy-fast_fast_batch_search' || name === 'fast_batch_search') {
     const queries = parseMaybeArray(args.queries);
@@ -755,27 +852,48 @@ function extractToolEffects(tc, { localWorkspacePath }) {
       const qPaths = Array.isArray(q.paths)
         ? q.paths
         : (typeof q.paths === 'string' ? [q.paths] : []);
+      const qDetail = typeof q.pattern === 'string'
+        ? q.pattern.slice(0, 80)
+        : (typeof q.query === 'string' ? q.query.slice(0, 80) : '');
       if (qPaths.length > 0) {
         for (const qp of qPaths) {
           const p = resolveToolFilePath(qp, cwd, localWorkspacePath);
-          if (p) fileOps.push({ path: p, searches: 1 });
+          if (p) fileOps.push({ path: p, searches: 1, op: 'search', toolName: name, detail: qDetail });
         }
       } else if (cwd) {
         const p = resolveToolFilePath('.', cwd, localWorkspacePath);
-        if (p) fileOps.push({ path: p, searches: 1 });
+        if (p) fileOps.push({ path: p, searches: 1, op: 'search', toolName: name, detail: qDetail });
       }
     }
   } else if (name === 'grep_search' || name === 'find_by_name' || name === 'list_dir') {
     const target = args.SearchPath || args.SearchDirectory || args.DirectoryPath || cwd;
     const p = resolveToolFilePath(target, cwd, localWorkspacePath);
-    if (p) fileOps.push({ path: p, searches: 1 });
+    const sDetail = String(args.Query || args.Pattern || '').slice(0, 80);
+    if (p) fileOps.push({ path: p, searches: 1, op: 'search', toolName: name, detail: sDetail });
   } else if (name === 'run_command' || name === 'execute_command') {
     const cmdLine = String(args.CommandLine || args.command || args.Command || '').trim();
     if (cmdLine) {
+      const rawWait = args.WaitMsBeforeAsync ?? args.waitMsBeforeAsync ?? args.wait_ms_before_async;
+      const hasWait = (
+        rawWait !== undefined &&
+        rawWait !== null &&
+        typeof rawWait !== 'boolean' &&
+        String(rawWait).trim() !== '' &&
+        Number.isFinite(Number(rawWait))
+      );
+      const isBackgroundArg = Boolean(
+        args.IsDaemon === true ||
+        args.isDaemon === true ||
+        args.is_daemon === true ||
+        args.background === true ||
+        args.Background === true ||
+        (hasWait && Number(rawWait) <= 500)
+      );
       commandOps.push({
         program: extractProgramName(cmdLine),
         command: cmdLine,
-        cwd: String(cwd || '')
+        cwd: String(cwd || ''),
+        isBackgroundArg
       });
     }
   } else if (name === 'mcp_agy-fast_fast_run_checks' || name === 'fast_run_checks') {
@@ -788,7 +906,8 @@ function extractToolEffects(tc, { localWorkspacePath }) {
         commandOps.push({
           program: extractProgramName(cmdStr),
           command: cmdStr,
-          cwd: String(cwd || '')
+          cwd: String(cwd || ''),
+          isBackgroundArg: false
         });
       }
     }
@@ -814,140 +933,86 @@ function extractToolEffects(tc, { localWorkspacePath }) {
     };
   }
 
-  return { name, fileOps, commandOps, skillLoads, subagentSpawn };
+  return {
+    id,
+    name,
+    argKeys,
+    callEstTokens: toSafeNonNegInt(tc?.estTokens),
+    fileOps,
+    commandOps,
+    skillLoads,
+    subagentSpawn
+  };
 }
 
-function summarizeGenericOutput(content) {
-  if (typeof content !== 'string' || !content) {
-    return { exitCode: null, isRunningCmd: false, isServerRestart: false, isCompaction: false, isSettingsChange: false, genericTsStartMs: null, genericTsEndMs: null };
+function hydrateFoldedTranscriptEntries(rawEntries, { localWorkspacePath, appRootDir, conversationId }) {
+  const entries = [];
+  const byStepIndex = new Map();
+
+  for (const raw of rawEntries) {
+    const media = parseMediaEntries(
+      { media: raw.mediaRaw },
+      localWorkspacePath,
+      appRootDir,
+      conversationId
+    );
+    const skillLoads = [];
+    for (const sName of raw.skillLoadsFromText || []) {
+      skillLoads.push({ skillName: sName, path: '' });
+    }
+    const toolCallsLight = [];
+    for (const tc of raw.toolCallsRaw || []) {
+      const effects = extractToolEffects(tc, { localWorkspacePath });
+      for (const sk of effects.skillLoads) skillLoads.push(sk);
+      toolCallsLight.push(effects);
+    }
+
+    const record = {
+      stepIndex: raw.stepIndex,
+      type: raw.type,
+      status: raw.status,
+      tsMs: raw.tsMs,
+      model: raw.model,
+      inputTokens: raw.inputTokens,
+      cacheReadTokens: raw.cacheReadTokens,
+      outputTokens: raw.outputTokens,
+      contentEstTokens: raw.contentEstTokens,
+      thinkingEstTokens: raw.thinkingEstTokens,
+      toolCallsEstTokens: raw.toolCallsEstTokens,
+      hasText: raw.hasText,
+      hasThinking: raw.hasThinking,
+      preview: raw.preview,
+      summaryLine: raw.summaryLine,
+      outputPreview: raw.outputPreview || '',
+      hasOutput: Boolean(raw.hasOutput),
+      media,
+      toolCallId: raw.toolCallId || '',
+      toolCalls: toolCallsLight,
+      skillLoads,
+      isCompaction: raw.isCompaction,
+      isServerRestart: raw.isServerRestart,
+      isSettingsChange: raw.isSettingsChange,
+      exitCode: raw.exitCode,
+      isRunningCmd: raw.isRunningCmd,
+      isBackgroundHint: Boolean(raw.isBackgroundHint),
+      genericDurationMs: raw.genericDurationMs,
+      hasError: raw.hasError,
+      hasTruncatedContent: raw.hasTruncatedContent
+    };
+
+    entries.push(record);
+    byStepIndex.set(record.stepIndex, record);
   }
-  const exitMatch = content.match(/Command exited with code\s+(-?\d+)/i);
-  const exitCode = exitMatch ? Number.parseInt(exitMatch[1], 10) : null;
-  const isRunningCmd = /command still running|running in background|started in background/i.test(content);
-  const isServerRestart = /server restart|stopped due to server restart/i.test(content);
-  const isCompaction = /\/compact\b|resuming from a compaction|context compacted|conversation summary/i.test(content);
-  const isSettingsChange = /<USER_SETTINGS_CHANGE>/i.test(content);
 
-  let genericTsStartMs = null;
-  let genericTsEndMs = null;
-  const createdMatch = content.match(/Created At:\s*([^\r\n]+)/);
-  const completedMatch = content.match(/Completed At:\s*([^\r\n]+)/);
-  if (createdMatch) genericTsStartMs = parseIsoTimestampMs(createdMatch[1]);
-  if (completedMatch) genericTsEndMs = parseIsoTimestampMs(completedMatch[1]);
-
-  return {
-    exitCode: Number.isInteger(exitCode) ? exitCode : null,
-    isRunningCmd,
-    isServerRestart,
-    isCompaction,
-    isSettingsChange,
-    genericTsStartMs,
-    genericTsEndMs
-  };
+  return { entries, byStepIndex };
 }
 
 /**
  * 流式扫描 transcript.jsonl 提取轻量步骤索引，绝不在内存中滞留大文本正文
  */
 function readTranscriptLightweight(transcriptPath, { localWorkspacePath, appRootDir, conversationId }) {
-  const entries = [];
-  const byStepIndex = new Map();
-  let seqFallback = 0;
-
-  scanJsonlLines(transcriptPath, (raw) => {
-    const stepIndex = Number.isInteger(raw.step_index) ? raw.step_index : seqFallback;
-    seqFallback = Math.max(seqFallback + 1, stepIndex + 1);
-
-    const type = String(raw.type || 'UNKNOWN').trim().toUpperCase();
-    const status = String(raw.status || 'UNKNOWN').trim().toUpperCase();
-    const tsMs = parseIsoTimestampMs(raw.created_at);
-    const model = String(raw.model || '').trim();
-    const contentStr = typeof raw.content === 'string' ? raw.content : '';
-    const thinkingStr = typeof raw.thinking === 'string' ? raw.thinking : '';
-
-    const contentEstTokens = estimateTextTokens(contentStr);
-    const thinkingEstTokens = estimateTextTokens(thinkingStr);
-    const media = parseMediaEntries(raw, localWorkspacePath, appRootDir, conversationId);
-
-    const isPlanner = type === 'PLANNER_RESPONSE';
-    const isCheckpoint = type === 'CHECKPOINT' || type === 'COMPACTION' || type === 'SUMMARY';
-    const genericSig = type === 'GENERIC'
-      ? summarizeGenericOutput(contentStr)
-      : {
-          exitCode: null,
-          isRunningCmd: false,
-          isServerRestart: !isPlanner && /server restart|stopped due to server restart/i.test(contentStr),
-          isCompaction: isCheckpoint || (!isPlanner && /\/compact\b|resuming from a compaction|context compacted|conversation summary/i.test(contentStr)),
-          isSettingsChange: !isPlanner && /<USER_SETTINGS_CHANGE>/i.test(contentStr),
-          genericTsStartMs: null,
-          genericTsEndMs: null
-        };
-
-    const skillLoads = [];
-    if (type === 'USER_INPUT' || type === 'SYSTEM_MESSAGE') {
-      for (const sName of extractSkillLoadsFromText(contentStr)) {
-        skillLoads.push({ skillName: sName, path: '' });
-      }
-    }
-
-    const toolCallsLight = [];
-    let toolCallsEstTokens = 0;
-    if (Array.isArray(raw.tool_calls)) {
-      for (const tc of raw.tool_calls) {
-        if (!tc || typeof tc !== 'object') continue;
-        const effects = extractToolEffects(tc, { localWorkspacePath });
-        for (const sk of effects.skillLoads) skillLoads.push(sk);
-        const argsStr = serializeToolArgs(tc.args ?? tc.arguments ?? tc.input);
-        toolCallsEstTokens += estimateTextTokens(effects.name) + estimateTextTokens(argsStr);
-        toolCallsLight.push(effects);
-      }
-    }
-
-    const preview = truncateInlineText(contentStr || thinkingStr, PREVIEW_TEXT_LIMIT);
-    const summaryLine = truncateInlineText(contentStr || thinkingStr, SUMMARY_LINE_LIMIT);
-    const hasError = Boolean(
-      raw.error ||
-      status === 'ERROR' ||
-      status === 'FAILED' ||
-      type === 'ERROR_MESSAGE'
-    );
-
-    const record = {
-      stepIndex,
-      type,
-      status,
-      tsMs,
-      model,
-      inputTokens: toSafeNonNegInt(raw.input_tokens),
-      cacheReadTokens: toSafeNonNegInt(raw.cache_read_tokens),
-      outputTokens: toSafeNonNegInt(raw.output_tokens),
-      contentEstTokens,
-      thinkingEstTokens,
-      toolCallsEstTokens,
-      hasText: contentStr.trim().length > 0,
-      hasThinking: thinkingStr.trim().length > 0,
-      preview,
-      summaryLine,
-      media,
-      toolCalls: toolCallsLight,
-      skillLoads,
-      isCompaction: genericSig.isCompaction,
-      isServerRestart: genericSig.isServerRestart,
-      isSettingsChange: genericSig.isSettingsChange,
-      exitCode: genericSig.exitCode,
-      isRunningCmd: genericSig.isRunningCmd,
-      genericDurationMs: (genericSig.genericTsStartMs !== null && genericSig.genericTsEndMs !== null)
-        ? Math.max(0, genericSig.genericTsEndMs - genericSig.genericTsStartMs)
-        : null,
-      hasError,
-      hasTruncatedContent: hasTruncatedMarker(raw)
-    };
-
-    entries.push(record);
-    byStepIndex.set(stepIndex, record);
-  });
-
-  return { entries, byStepIndex };
+  const folded = foldTranscriptSync(transcriptPath, { maxLineBytes: MAX_JSONL_LINE_BYTES });
+  return hydrateFoldedTranscriptEntries(folded, { localWorkspacePath, appRootDir, conversationId });
 }
 
 function buildSynthesizedGenerations(transcriptEntries) {
@@ -1021,7 +1086,29 @@ function formatCompactCount(num) {
   return String(Math.round(n));
 }
 
-function safeEstimateLocalPrefix({ appDataDir, localWorkspacePath }) {
+function safeFindHistoricalLocalPrefix(targetTsMs, { dataDir, appDataDir, localWorkspacePath }) {
+  try {
+    if (typeof prefixFingerprintMod.findHistoricalPrefixBreakdown === 'function') {
+      const res = prefixFingerprintMod.findHistoricalPrefixBreakdown(targetTsMs, {
+        dataDir,
+        appDataDir,
+        workspaceRoot: localWorkspacePath || undefined
+      });
+      if (res && typeof res === 'object') {
+        const bd = res.breakdown && typeof res.breakdown === 'object' ? res.breakdown : res;
+        return {
+          totalTokens: toSafeNonNegInt(bd.totalTokens),
+          totalBytes: toSafeNonNegInt(bd.totalBytes),
+          byKind: bd.byKind && typeof bd.byKind === 'object' ? bd.byKind : {},
+          files: Array.isArray(bd.files) ? bd.files : [],
+          source: res.source === 'historical' ? 'historical' : 'current'
+        };
+      }
+    }
+  } catch {
+    // Fail-Open：回落当前扫描估算
+  }
+
   try {
     const res = estimateLocalPrefixBreakdown({
       appDataDir,
@@ -1032,13 +1119,35 @@ function safeEstimateLocalPrefix({ appDataDir, localWorkspacePath }) {
         totalTokens: toSafeNonNegInt(res.totalTokens),
         totalBytes: toSafeNonNegInt(res.totalBytes),
         byKind: res.byKind && typeof res.byKind === 'object' ? res.byKind : {},
-        files: Array.isArray(res.files) ? res.files : []
+        files: Array.isArray(res.files) ? res.files : [],
+        source: 'current'
       };
     }
   } catch {
     // Fail-Open：指纹模块尚未就绪或扫描失败时降级为 0
   }
-  return { totalTokens: 0, totalBytes: 0, byKind: {}, files: [] };
+  return { totalTokens: 0, totalBytes: 0, byKind: {}, files: [], source: 'current' };
+}
+
+function safeDiscoverLocalToolSources({ appDataDir } = {}) {
+  try {
+    if (typeof prefixFingerprintMod.discoverLocalToolSources === 'function') {
+      const res = prefixFingerprintMod.discoverLocalToolSources({ appDataDir });
+      if (res && typeof res === 'object') {
+        const mcpServers = Array.isArray(res.mcpServers) ? res.mcpServers : [];
+        let pluginMcpMap = new Map();
+        if (res.pluginMcpMap instanceof Map) {
+          pluginMcpMap = res.pluginMcpMap;
+        } else if (res.pluginMcpMap && typeof res.pluginMcpMap === 'object') {
+          pluginMcpMap = new Map(Object.entries(res.pluginMcpMap));
+        }
+        return { mcpServers, pluginMcpMap };
+      }
+    }
+  } catch {
+    // Fail-Open：回退空工具源映射
+  }
+  return { mcpServers: [], pluginMcpMap: new Map() };
 }
 
 function safeFindPrefixChanges(startMs, endMs, { dataDir, workspaceRoot }) {
@@ -1066,7 +1175,12 @@ function safeClassifyCacheDrop(params) {
   const prevCtx = toSafeNonNegInt(params.prevGen?.ctxTokens || params.prevGen?.providerInputTokens);
   const currCtx = toSafeNonNegInt(params.currGen?.ctxTokens || params.currGen?.providerInputTokens);
   const uncached = Math.max(0, currCtx - toSafeNonNegInt(params.currGen?.cacheReadTokens));
-  const waste = estimateColdStartCostUsd(uncached, params.currGen?.modelName || params.currGen?.normalizedModel);
+  const dateKey = params.currTsMs ? formatLocalDateKey(params.currTsMs) : '';
+  const waste = estimateColdStartCostUsd(
+    uncached,
+    params.currGen?.modelName || params.currGen?.normalizedModel,
+    dateKey ? { date: dateKey } : undefined
+  );
   let cause = 'upstream_eviction';
   let confidence = 'low';
   if (!params.prevGen) {
@@ -1120,10 +1234,25 @@ function buildEmptySessionResponse(available = { hasDb: false, hasTranscript: fa
     commandActivity: {
       totalCommands: 0,
       errorCount: 0,
+      slowCount: 0,
+      backgroundCount: 0,
+      attention: [],
       programs: [],
       executions: []
     },
-    available
+    available,
+    pagination: {
+      stepsTotal: 0,
+      stepsTruncated: false,
+      stepsNextBefore: null,
+      eventsTotal: 0,
+      eventsTruncated: false,
+      commandsTotal: 0,
+      commandsTruncated: false,
+      filesTotal: 0,
+      payloadTrimmed: false,
+      responseBytesEstimate: 0
+    }
   };
 }
 
@@ -1136,24 +1265,24 @@ function makeCacheStamp(paths) {
   return parts.join('|');
 }
 
-function getLruEntry(cacheKey, stamp) {
-  const hit = SESSION_LRU_CACHE.get(cacheKey);
+function getLruEntryFromMap(cacheMap, cacheKey, stamp) {
+  const hit = cacheMap.get(cacheKey);
   if (!hit || hit.stamp !== stamp) return null;
-  SESSION_LRU_CACHE.delete(cacheKey);
-  SESSION_LRU_CACHE.set(cacheKey, hit);
+  cacheMap.delete(cacheKey);
+  cacheMap.set(cacheKey, hit);
   return hit.value;
 }
 
-function setLruEntry(cacheKey, stamp, value) {
-  if (SESSION_LRU_CACHE.has(cacheKey)) {
-    SESSION_LRU_CACHE.delete(cacheKey);
-  } else if (SESSION_LRU_CACHE.size >= MAX_SESSION_LRU_ENTRIES) {
-    const oldestKey = SESSION_LRU_CACHE.keys().next().value;
+function setLruEntryInMap(cacheMap, cacheKey, stamp, value) {
+  if (cacheMap.has(cacheKey)) {
+    cacheMap.delete(cacheKey);
+  } else if (cacheMap.size >= MAX_SESSION_LRU_ENTRIES) {
+    const oldestKey = cacheMap.keys().next().value;
     if (oldestKey !== undefined) {
-      SESSION_LRU_CACHE.delete(oldestKey);
+      cacheMap.delete(oldestKey);
     }
   }
-  SESSION_LRU_CACHE.set(cacheKey, { stamp, value });
+  cacheMap.set(cacheKey, { stamp, value });
 }
 
 function accumulateStepCategories(runningCat, st, deltaCat = null) {
@@ -1174,7 +1303,7 @@ function accumulateStepCategories(runningCat, st, deltaCat = null) {
   }
 
   if (st.stepType === 'USER_INPUT') {
-    const mTok = tr.media.length * MEDIA_FALLBACK_TOKENS;
+    const mTok = sumMediaTokens(tr.media);
     runningCat.user += tr.contentEstTokens;
     runningCat.media += mTok;
     if (deltaCat) {
@@ -1272,6 +1401,129 @@ function collectSignalsBetweenSteps(mergedSteps, afterStepIdx, upToStepIdx) {
   return signals;
 }
 
+function plausibleTpsOf(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  if (value <= 0 || value > TPS_PLAUSIBLE_MAX) return null;
+  return Number(value.toFixed(1));
+}
+
+function attachTimelineMilestones(timeline) {
+  if (!Array.isArray(timeline) || timeline.length === 0) return timeline;
+
+  let longestIdx = -1;
+  let longestDur = 0;
+  let growthIdx = -1;
+  let maxGrowth = 0;
+
+  for (let i = 0; i < timeline.length; i++) {
+    const pt = timeline[i];
+    if (typeof pt.durationMs === 'number' && pt.durationMs > longestDur) {
+      longestDur = pt.durationMs;
+      longestIdx = i;
+    }
+    if (i > 0) {
+      const growth = pt.totalCtxTokens - timeline[i - 1].totalCtxTokens;
+      if (growth > maxGrowth) {
+        maxGrowth = growth;
+        growthIdx = i;
+      }
+    }
+  }
+
+  for (let i = 0; i < timeline.length; i++) {
+    const pt = timeline[i];
+    const milestones = [];
+    const seenKinds = new Set();
+    const pushMs = (kind, label, severity = 'info') => {
+      if (seenKinds.has(kind)) return;
+      seenKinds.add(kind);
+      milestones.push({ kind, label, severity });
+    };
+
+    for (const ev of pt.events || []) {
+      if (ev.type === 'compaction') {
+        pushMs('compaction', '上下文压缩', 'warn');
+      } else if (ev.type === 'model_switch') {
+        pushMs('model_switch', ev.summary || '模型切换', 'info');
+      } else if (ev.type === 'cache_drop') {
+        pushMs('cache_drop', ev.attribution?.label || '缓存重建', ev.severity || 'warn');
+      } else if (ev.type === 'prefix_change') {
+        pushMs('prefix_change', '前缀配置变更', 'warn');
+      } else if (ev.type === 'skill_load') {
+        pushMs('skill_load', ev.summary || '技能加载', 'info');
+      } else if (ev.type === 'subagent_spawn') {
+        pushMs('subagent_spawn', ev.summary || '子代理派生', 'info');
+      }
+    }
+
+    if (i === longestIdx && longestDur > 0) {
+      pushMs('longest', `耗时最长 (${Math.round(longestDur)}ms)`, 'warn');
+    }
+    if (i === growthIdx && maxGrowth > 0) {
+      pushMs('largest_growth', `净增长最多 (+${formatCompactCount(maxGrowth)})`, 'info');
+    }
+
+    pt.milestones = milestones;
+  }
+
+  return timeline;
+}
+
+function mergeAndCapTimingSpans(rawSpans, maxSpans = MAX_TIMING_SPANS) {
+  if (!Array.isArray(rawSpans) || rawSpans.length === 0) return [];
+  const sorted = rawSpans
+    .filter((s) => s && typeof s.startMs === 'number' && typeof s.endMs === 'number' && s.endMs >= s.startMs)
+    .map((s) => ({
+      kind: s.kind,
+      startMs: s.startMs,
+      endMs: s.endMs,
+      durationMs: Math.max(0, Math.round(s.endMs - s.startMs)),
+      stepIndex: s.stepIndex ?? null,
+      ...(s.label ? { label: s.label } : {})
+    }))
+    .sort((a, b) => (a.startMs - b.startMs) || (a.endMs - b.endMs));
+
+  if (sorted.length === 0) return [];
+
+  const mergeWithGap = (list, gapTolMs) => {
+    const out = [];
+    for (const span of list) {
+      const prev = out[out.length - 1];
+      if (prev && prev.kind === span.kind && span.startMs <= prev.endMs + gapTolMs) {
+        prev.endMs = Math.max(prev.endMs, span.endMs);
+        prev.durationMs = Math.max(0, Math.round(prev.endMs - prev.startMs));
+      } else {
+        out.push({ ...span });
+      }
+    }
+    return out;
+  };
+
+  let merged = mergeWithGap(sorted, 500);
+  for (const tol of [2000, 10_000, 60_000]) {
+    if (merged.length <= maxSpans) break;
+    merged = mergeWithGap(merged, tol);
+  }
+
+  if (merged.length > maxSpans) {
+    // 优先保留 idle 与最长关键时段，压缩其余相邻非空闲短片段至上限以内
+    const idleSpans = merged.filter((s) => s.kind === 'idle');
+    const activeSpans = merged.filter((s) => s.kind !== 'idle');
+    const activeBudget = Math.max(0, maxSpans - idleSpans.length);
+    const trimmedActive = activeSpans.length > activeBudget
+      ? activeSpans
+          .slice()
+          .sort((a, b) => b.durationMs - a.durationMs)
+          .slice(0, activeBudget)
+      : activeSpans;
+    merged = [...idleSpans, ...trimmedActive]
+      .sort((a, b) => (a.startMs - b.startMs) || (a.endMs - b.endMs))
+      .slice(0, maxSpans);
+  }
+
+  return merged;
+}
+
 function buildTurnTimelinePoints(genTimelinePoints, unattachedEvents) {
   const turnGroups = new Map();
   for (const pt of genTimelinePoints) {
@@ -1294,6 +1546,23 @@ function buildTurnTimelinePoints(genTimelinePoints, unattachedEvents) {
     const sumRetries = pts.reduce((acc, p) => acc + p.retries, 0);
     const ttftVals = pts.map((p) => p.ttftMs).filter((v) => typeof v === 'number');
     const streamVals = pts.map((p) => p.streamingMs).filter((v) => typeof v === 'number');
+    const durVals = pts.map((p) => p.durationMs).filter((v) => typeof v === 'number');
+    const sumIdle = pts.reduce((acc, p) => acc + (p.idleWaitMs || 0), 0);
+
+    let turnSpeedTokens = 0;
+    let turnSpeedMs = 0;
+    for (const p of pts) {
+      if (typeof p.tps === 'number' && p.tps > 0 && typeof p.streamingMs === 'number' && p.streamingMs > 0) {
+        turnSpeedTokens += p.outputTokens;
+        turnSpeedMs += p.streamingMs;
+      } else if (typeof p.tps === 'number' && p.tps > 0 && typeof p.durationMs === 'number' && p.durationMs > 0) {
+        turnSpeedTokens += p.outputTokens;
+        turnSpeedMs += p.durationMs;
+      }
+    }
+    const turnTps = turnSpeedMs > 0
+      ? plausibleTpsOf(turnSpeedTokens / (turnSpeedMs / 1000))
+      : null;
 
     const mergedDeltaCat = {};
     for (const p of pts) {
@@ -1330,6 +1599,9 @@ function buildTurnTimelinePoints(genTimelinePoints, unattachedEvents) {
       estimatedCostUsd: sumCost,
       ttftMs: ttftVals.length > 0 ? Math.round(ttftVals.reduce((a, b) => a + b, 0) / ttftVals.length) : null,
       streamingMs: streamVals.length > 0 ? Math.round(streamVals.reduce((a, b) => a + b, 0)) : null,
+      durationMs: durVals.length > 0 ? Math.round(durVals.reduce((a, b) => a + b, 0)) : null,
+      tps: turnTps,
+      idleWaitMs: Math.round(sumIdle),
       retries: sumRetries,
       byCategory: last.byCategory,
       deltaByCategory: mergedDeltaCat,
@@ -1338,19 +1610,1331 @@ function buildTurnTimelinePoints(genTimelinePoints, unattachedEvents) {
         `In: ${formatCompactCount(last.totalCtxTokens)} (cache ${turnHitPct ?? 0}%, ${turnDeltaCtx >= 0 ? '+' : ''}${formatCompactCount(turnDeltaCtx)})`,
         last.summaryLines[2]
       ],
-      events: mergedEvents
+      events: mergedEvents,
+      milestones: []
     });
   }
   if (unattachedEvents.length > 0 && timeline.length > 0) {
     timeline[0].events = [...unattachedEvents, ...timeline[0].events];
   }
-  return timeline;
+  return attachTimelineMilestones(timeline);
 }
 
-/**
- * 读取并解析单会话完整明细（含 Stats / Composition / Timeline / Events / Steps / FileActivity / CommandActivity）
- */
-export function readSessionDetail(
+function buildSessionDetailFromTranscript({
+  conversationId,
+  appRootDir,
+  dbPath,
+  dataDir,
+  appDataDir,
+  safeGranularity,
+  available,
+  summary,
+  childCount,
+  wsInfo,
+  dbSteps,
+  initialGenerations,
+  transcript,
+  hasTranscript,
+  hasFullTranscript,
+  now
+}) {
+  let generations = initialGenerations;
+  if (generations.length === 0 && transcript.entries.length > 0) {
+    generations = buildSynthesizedGenerations(transcript.entries);
+  }
+
+  // 合并 DB steps 与 transcript steps 为有序时间步清单
+  const dbStepMap = new Map(dbSteps.map((s) => [s.idx, s]));
+  const stepIndicesSet = new Set([
+    ...dbSteps.map((s) => s.idx),
+    ...transcript.entries.map((t) => t.stepIndex)
+  ]);
+  const sortedStepIndices = [...stepIndicesSet].sort((a, b) => a - b);
+
+  const stepToGenIdx = new Map();
+  for (const g of generations) {
+    for (const sIdx of g.stepIndices || []) {
+      stepToGenIdx.set(sIdx, g.idx);
+    }
+  }
+
+  const toolSources = safeDiscoverLocalToolSources({ appDataDir });
+  const toolSummaryMap = new Map();
+  const genericLinkedTool = new Map();
+  const genericLinkedCmdInfo = new Map();
+  const fileActivityMap = new Map();
+  const commandExecutions = [];
+  const stepEvents = [];
+
+  const recordToolSummary = (tc, matchedGeneric) => {
+    const toolName = String(tc?.name || '').trim();
+    if (!toolName) return;
+    let entry = toolSummaryMap.get(toolName);
+    if (!entry) {
+      entry = {
+        name: toolName,
+        source: resolveToolSourceLabel(toolName, toolSources),
+        count: 0,
+        errorCount: 0,
+        estimatedTokens: 0,
+        argKeysSet: new Set()
+      };
+      toolSummaryMap.set(toolName, entry);
+    }
+    entry.count += 1;
+    const genTr = matchedGeneric?.tr || null;
+    const isErr = Boolean(
+      matchedGeneric?.dbStep?.hasError ||
+      genTr?.hasError ||
+      matchedGeneric?.status === 'ERROR' ||
+      (typeof genTr?.exitCode === 'number' && genTr.exitCode !== 0)
+    );
+    if (isErr) entry.errorCount += 1;
+    entry.estimatedTokens += toSafeNonNegInt(tc.callEstTokens) + toSafeNonNegInt(genTr?.contentEstTokens);
+    for (const key of tc.argKeys || []) {
+      if (entry.argKeysSet.size >= 10) break;
+      entry.argKeysSet.add(key);
+    }
+  };
+
+  const recordFileActivity = (op, stepIndex, tsMs) => {
+    const key = canonicalFileKey(op.path);
+    if (!key) return;
+    let item = fileActivityMap.get(key);
+    if (!item) {
+      const displayPath = formatDisplayPath(op.path, wsInfo.localPath, appRootDir, conversationId);
+      item = {
+        path: op.path.replace(/\\/g, '/'),
+        displayPath,
+        name: basename(op.path) || op.path,
+        reads: 0,
+        writes: 0,
+        edits: 0,
+        searches: 0,
+        images: 0,
+        totalOps: 0,
+        linesAdded: 0,
+        linesRemoved: 0,
+        lastStepIndex: stepIndex,
+        lastTsMs: tsMs,
+        previewable: false,
+        operations: []
+      };
+      fileActivityMap.set(key, item);
+    }
+    item.reads += op.reads || 0;
+    item.writes += op.writes || 0;
+    item.edits += op.edits || 0;
+    item.searches += op.searches || 0;
+    item.images += op.images || 0;
+    item.linesAdded += op.linesAdded || 0;
+    item.linesRemoved += op.linesRemoved || 0;
+    item.totalOps = item.reads + item.writes + item.edits + item.searches + item.images;
+    if (stepIndex >= item.lastStepIndex) {
+      item.lastStepIndex = stepIndex;
+      if (tsMs !== null) item.lastTsMs = tsMs;
+    }
+    if (item.operations.length < MAX_OPERATIONS_PER_FILE_FULL) {
+      let inferredOp = op.op;
+      if (!inferredOp) {
+        if (op.images) inferredOp = 'image';
+        else if (op.writes) inferredOp = 'write';
+        else if (op.edits) inferredOp = 'edit';
+        else if (op.searches) inferredOp = 'search';
+        else inferredOp = 'read';
+      }
+      const opRecord = {
+        stepIndex,
+        tsMs: tsMs ?? null,
+        op: inferredOp,
+        toolName: String(op.toolName || ''),
+        linesAdded: toSafeNonNegInt(op.linesAdded),
+        linesRemoved: toSafeNonNegInt(op.linesRemoved)
+      };
+      if (op.detail) opRecord.detail = String(op.detail);
+      item.operations.push(opRecord);
+    }
+  };
+
+  // 预构造基础步骤对象以便计算轮次与工具配对
+  const mergedSteps = [];
+  let currentTurn = 0;
+  let sawUserInput = false;
+  let sawPlannerAfterUserOrSys = false;
+
+  for (const sIdx of sortedStepIndices) {
+    const dbStep = dbStepMap.get(sIdx) || null;
+    const tr = transcript.byStepIndex.get(sIdx) || null;
+    const stepType = tr?.type || normalizeDbStepType(dbStep?.stepType);
+    const status = tr?.status && tr.status !== 'UNKNOWN'
+      ? tr.status
+      : normalizeDbStatus(dbStep?.status);
+    const tsMs = dbStep?.timestampMs ?? tr?.tsMs ?? null;
+    const durationMs = typeof dbStep?.timings?.durationMs === 'number'
+      ? dbStep.timings.durationMs
+      : (typeof tr?.genericDurationMs === 'number' ? tr.genericDurationMs : null);
+
+    if (stepType === 'USER_INPUT') {
+      sawUserInput = true;
+      currentTurn += 1;
+      sawPlannerAfterUserOrSys = false;
+    } else if (!sawUserInput && stepType === 'SYSTEM_MESSAGE' && sawPlannerAfterUserOrSys) {
+      currentTurn += 1;
+      sawPlannerAfterUserOrSys = false;
+    }
+    if (stepType === 'PLANNER_RESPONSE') {
+      sawPlannerAfterUserOrSys = true;
+    }
+    const turnIndex = currentTurn > 0 ? currentTurn : (stepType === 'PLANNER_RESPONSE' || stepType === 'USER_INPUT' ? 1 : 0);
+    if (turnIndex > currentTurn) currentTurn = turnIndex;
+
+    mergedSteps.push({
+      stepIndex: sIdx,
+      turnIndex,
+      generationIdx: stepToGenIdx.has(sIdx) ? stepToGenIdx.get(sIdx) : null,
+      stepType,
+      status,
+      tsMs,
+      durationMs,
+      dbStep,
+      tr
+    });
+  }
+
+  // 将工具调用与后续 GENERIC 步骤配对（优先 tool_call_id / call_id / id，缺失回退顺序），抽取文件活动、命令执行与工具摘要
+  let activePlannerGenIdx = null;
+  for (let i = 0; i < mergedSteps.length; i++) {
+    const st = mergedSteps[i];
+    if (st.stepType === 'PLANNER_RESPONSE') {
+      activePlannerGenIdx = st.generationIdx;
+      const tCalls = st.tr?.toolCalls || [];
+      const genericQueue = [];
+      for (let j = i + 1; j < mergedSteps.length && genericQueue.length < tCalls.length; j++) {
+        const nxt = mergedSteps[j];
+        if (nxt.stepType === 'PLANNER_RESPONSE' || nxt.stepType === 'USER_INPUT') break;
+        if (nxt.stepType === 'GENERIC') {
+          if (nxt.generationIdx === null && activePlannerGenIdx !== null) {
+            nxt.generationIdx = activePlannerGenIdx;
+          }
+          genericQueue.push(nxt);
+        }
+      }
+
+      const pairedGenerics = pairToolCallsWithGenerics(tCalls, genericQueue);
+      for (let k = 0; k < tCalls.length; k++) {
+        const tc = tCalls[k];
+        const matchedGeneric = pairedGenerics[k];
+        if (matchedGeneric) {
+          genericLinkedTool.set(matchedGeneric.stepIndex, tc.name);
+        }
+
+        recordToolSummary(tc, matchedGeneric);
+
+        for (const fop of tc.fileOps) {
+          recordFileActivity(fop, st.stepIndex, st.tsMs);
+        }
+
+        if (tc.commandOps.length > 0) {
+          const genTr = matchedGeneric?.tr || null;
+          const exitCode = genTr ? genTr.exitCode : null;
+          let cmdStatus = 'unknown';
+          if (exitCode === 0) {
+            cmdStatus = 'ok';
+          } else if ((typeof exitCode === 'number' && exitCode !== 0) || matchedGeneric?.dbStep?.hasError || genTr?.hasError || matchedGeneric?.status === 'ERROR') {
+            cmdStatus = 'error';
+          } else if (matchedGeneric?.status === 'RUNNING' || genTr?.isRunningCmd) {
+            cmdStatus = 'running';
+          } else if (matchedGeneric?.status === 'DONE') {
+            cmdStatus = 'ok';
+          }
+
+          const cmdDuration = typeof matchedGeneric?.durationMs === 'number'
+            ? matchedGeneric.durationMs
+            : null;
+          const isSlow = typeof cmdDuration === 'number' && cmdDuration >= SLOW_COMMAND_MIN_MS;
+          const rawOutputPreview = genTr?.outputPreview || '';
+          const hasOutput = Boolean(genTr?.hasOutput || rawOutputPreview.trim().length > 0);
+
+          for (const cop of tc.commandOps) {
+            const isBackground = Boolean(cop.isBackgroundArg || genTr?.isBackgroundHint);
+            const execItem = {
+              stepIndex: matchedGeneric ? matchedGeneric.stepIndex : st.stepIndex,
+              tsMs: matchedGeneric?.tsMs ?? st.tsMs ?? null,
+              program: cop.program,
+              command: cop.command,
+              cwd: cop.cwd,
+              durationMs: cmdDuration,
+              exitCode,
+              status: cmdStatus,
+              outputPreview: rawOutputPreview,
+              hasOutput,
+              isSlow,
+              isBackground
+            };
+            commandExecutions.push(execItem);
+            if (matchedGeneric) {
+              genericLinkedCmdInfo.set(matchedGeneric.stepIndex, cop.program);
+            }
+          }
+        }
+
+        if (tc.subagentSpawn) {
+          stepEvents.push({
+            id: `subagent-${st.stepIndex}-${stepEvents.length}`,
+            type: 'subagent_spawn',
+            label: INSIGHTS_EVENT_LABELS.subagent_spawn,
+            tsMs: st.tsMs || now,
+            stepIndex: st.stepIndex,
+            generationIdx: st.generationIdx,
+            turnIndex: st.turnIndex,
+            severity: 'info',
+            summary: `派生子代理 ${tc.subagentSpawn.target}${tc.subagentSpawn.model ? ` (${tc.subagentSpawn.model})` : ''}`,
+            meta: {
+              tool: tc.subagentSpawn.tool,
+              target: tc.subagentSpawn.target,
+              model: tc.subagentSpawn.model || null
+            }
+          });
+        }
+      }
+    }
+
+    // 技能加载事件
+    if (st.tr?.skillLoads?.length > 0) {
+      for (const sk of st.tr.skillLoads) {
+        stepEvents.push({
+          id: `skill-${st.stepIndex}-${sk.skillName}`,
+          type: 'skill_load',
+          label: INSIGHTS_EVENT_LABELS.skill_load,
+          tsMs: st.tsMs || now,
+          stepIndex: st.stepIndex,
+          generationIdx: st.generationIdx,
+          turnIndex: st.turnIndex,
+          severity: 'info',
+          summary: `加载技能 ${sk.skillName}`,
+          meta: {
+            skillName: sk.skillName,
+            path: sk.path || null
+          }
+        });
+      }
+    }
+
+    // 压缩检查点事件
+    if (st.tr?.isCompaction || st.stepType === 'CHECKPOINT' || st.stepType === 'COMPACTION' || st.stepType === 'SUMMARY') {
+      stepEvents.push({
+        id: `compaction-${st.stepIndex}`,
+        type: 'compaction',
+        label: INSIGHTS_EVENT_LABELS.compaction,
+        tsMs: st.tsMs || now,
+        stepIndex: st.stepIndex,
+        generationIdx: st.generationIdx,
+        turnIndex: st.turnIndex,
+        severity: 'warn',
+        summary: st.tr?.summaryLine || '触发上下文压缩或检查点恢复'
+      });
+    }
+
+    // 会话设置变更事件
+    if (st.tr?.isSettingsChange) {
+      stepEvents.push({
+        id: `settings-${st.stepIndex}`,
+        type: 'settings_change',
+        label: INSIGHTS_EVENT_LABELS.settings_change,
+        tsMs: st.tsMs || now,
+        stepIndex: st.stepIndex,
+        generationIdx: st.generationIdx,
+        turnIndex: st.turnIndex,
+        severity: 'info',
+        summary: '会话运行设置或模型挡位发生变更'
+      });
+    }
+
+    // 用户图片附件同时计入 FileActivity
+    if (st.tr?.media?.length > 0) {
+      for (const m of st.tr.media) {
+        recordFileActivity(
+          { path: m.path, images: 1, op: 'image', toolName: 'user_attachment', detail: m.name },
+          st.stepIndex,
+          st.tsMs
+        );
+      }
+    }
+  }
+
+  // 乱序 tool_call_id 配对后统一按 stepIndex 升序对齐，与 readSessionHistory('commands') 游标一致
+  commandExecutions.sort((a, b) => (a.stepIndex - b.stepIndex) || ((a.tsMs ?? 0) - (b.tsMs ?? 0)));
+
+  const hasExplicitUserInputs = mergedSteps.some((s) => s.stepType === 'USER_INPUT');
+  const stepByIdx = new Map(mergedSteps.map((s) => [s.stepIndex, s]));
+
+  // 构造 toolSummary（按估计 Token 降序 -> 次数降序）
+  const toolSummary = [...toolSummaryMap.values()]
+    .map((t) => ({
+      name: t.name,
+      source: t.source,
+      count: t.count,
+      errorCount: t.errorCount,
+      estimatedTokens: t.estimatedTokens,
+      sampleArgKeys: [...t.argKeysSet].slice(0, 8)
+    }))
+    .sort((a, b) => (b.estimatedTokens - a.estimatedTokens) || (b.count - a.count) || a.name.localeCompare(b.name));
+
+  // 补全文件活动 previewable 标记
+  const fileActivity = [...fileActivityMap.values()].map((item) => ({
+    ...item,
+    previewable: isPathPreviewCandidate(item.path, {
+      conversationId,
+      localWorkspacePath: wsInfo.localPath,
+      appRootDir,
+      bytes: safeStat(item.path)?.size || 0,
+      isImage: IMAGE_MIME_BY_EXT.has(extname(item.path).toLowerCase())
+    })
+  }));
+  fileActivity.sort((a, b) => (b.lastStepIndex - a.lastStepIndex) || (b.totalOps - a.totalOps));
+
+  // 汇总命令活动（含慢命令、后台命令与优先关注列表）
+  const programMap = new Map();
+  let commandErrorCount = 0;
+  let commandSlowCount = 0;
+  let commandBackgroundCount = 0;
+  for (const exec of commandExecutions) {
+    if (exec.status === 'error') commandErrorCount += 1;
+    if (exec.isSlow) commandSlowCount += 1;
+    if (exec.isBackground) commandBackgroundCount += 1;
+    let prog = programMap.get(exec.program);
+    if (!prog) {
+      prog = {
+        program: exec.program,
+        count: 0,
+        errorCount: 0,
+        totalDurationMs: 0
+      };
+      programMap.set(exec.program, prog);
+    }
+    prog.count += 1;
+    if (exec.status === 'error') prog.errorCount += 1;
+    if (typeof exec.durationMs === 'number') {
+      prog.totalDurationMs += exec.durationMs;
+    }
+  }
+  const programs = [...programMap.values()]
+    .map((p) => ({ ...p, totalDurationMs: Math.round(p.totalDurationMs) }))
+    .sort((a, b) => (b.count - a.count) || (b.totalDurationMs - a.totalDurationMs));
+
+  const commandAttention = commandExecutions
+    .filter((e) => e.status === 'error' || e.isSlow)
+    .slice()
+    .sort((a, b) => {
+      const rankA = (a.status === 'error' ? 2 : 0) + (a.isSlow ? 1 : 0);
+      const rankB = (b.status === 'error' ? 2 : 0) + (b.isSlow ? 1 : 0);
+      if (rankB !== rankA) return rankB - rankA;
+      const durDiff = (b.durationMs ?? 0) - (a.durationMs ?? 0);
+      if (durDiff !== 0) return durDiff;
+      return b.stepIndex - a.stepIndex;
+    })
+    .slice(0, MAX_ATTENTION_COMMANDS);
+
+  // 计算会话时间锚点与 Idle Carve / 执行时间带（剥离 >= 120s 人工等待）
+  const firstStepTs = mergedSteps.find((s) => s.tsMs !== null)?.tsMs ?? null;
+  const lastStepTs = [...mergedSteps].reverse().find((s) => s.tsMs !== null)?.tsMs ?? null;
+  const dbWatermarkTs = statSqliteWatermark(dbPath)?.mtimeMs || null;
+  const sessionAnchorTsMs = lastStepTs || summary?.lastModifiedMs || firstStepTs || dbWatermarkTs || now;
+
+  const localPrefix = safeFindHistoricalLocalPrefix(sessionAnchorTsMs, {
+    dataDir,
+    appDataDir,
+    localWorkspacePath: wsInfo.localPath
+  });
+
+  // 预先为每个 generation 建立时长映射，用于时间带与每步耗时估算
+  const genDurationByPrimaryStep = new Map();
+  for (const gen of generations) {
+    const stepIndices = Array.isArray(gen.stepIndices) ? gen.stepIndices : [];
+    const plannerStep = stepIndices.find((sIdx) => stepByIdx.get(sIdx)?.stepType === 'PLANNER_RESPONSE');
+    const primaryStepIdx = plannerStep !== undefined
+      ? plannerStep
+      : (stepIndices.length > 0 ? Math.min(...stepIndices) : null);
+    if (primaryStepIdx === null) continue;
+    const hasGenTiming = typeof gen.ttftMs === 'number' || typeof gen.streamingMs === 'number';
+    const dur = hasGenTiming
+      ? (typeof gen.ttftMs === 'number' ? gen.ttftMs : 0) + (typeof gen.streamingMs === 'number' ? gen.streamingMs : 0)
+      : (typeof stepByIdx.get(primaryStepIdx)?.durationMs === 'number' ? stepByIdx.get(primaryStepIdx).durationMs : 0);
+    if (dur > 0) genDurationByPrimaryStep.set(primaryStepIdx, dur);
+  }
+
+  const rawTimingSpans = [];
+  const genIdleWaitByStepIdx = new Map();
+  let idleWaitMs = 0;
+  let pendingIdleBeforeGen = 0;
+  let cursorEndMs = null;
+
+  for (const st of mergedSteps) {
+    let startMs = null;
+    let endMs = null;
+    const timings = st.dbStep?.timings;
+    if (typeof timings?.startMs === 'number' && typeof timings?.endMs === 'number' && timings.endMs >= timings.startMs) {
+      startMs = timings.startMs;
+      endMs = timings.endMs;
+    } else if (typeof st.tsMs === 'number' && st.tsMs > 0) {
+      const fallbackDur = typeof st.durationMs === 'number' && st.durationMs > 0
+        ? st.durationMs
+        : (genDurationByPrimaryStep.get(st.stepIndex) || 0);
+      endMs = st.tsMs;
+      startMs = Math.max(0, st.tsMs - fallbackDur);
+    }
+    if (startMs === null || endMs === null) continue;
+
+    if (cursorEndMs !== null && startMs - cursorEndMs >= IDLE_GAP_MIN_MS) {
+      const gap = startMs - cursorEndMs;
+      idleWaitMs += gap;
+      pendingIdleBeforeGen += gap;
+      rawTimingSpans.push({
+        kind: 'idle',
+        startMs: cursorEndMs,
+        endMs: startMs,
+        stepIndex: st.stepIndex,
+        label: '人工等待'
+      });
+    }
+
+    const spanDur = endMs - startMs;
+    if (st.stepType === 'USER_INPUT' && spanDur >= IDLE_GAP_MIN_MS) {
+      idleWaitMs += spanDur;
+      pendingIdleBeforeGen += spanDur;
+      rawTimingSpans.push({
+        kind: 'idle',
+        startMs,
+        endMs,
+        stepIndex: st.stepIndex,
+        label: '用户输入等待'
+      });
+    } else if (st.stepType === 'PLANNER_RESPONSE') {
+      rawTimingSpans.push({
+        kind: 'model',
+        startMs,
+        endMs,
+        stepIndex: st.stepIndex,
+        label: formatModelLabel(st.tr?.model) || '模型生成'
+      });
+      if (pendingIdleBeforeGen > 0) {
+        genIdleWaitByStepIdx.set(st.stepIndex, pendingIdleBeforeGen);
+        pendingIdleBeforeGen = 0;
+      }
+    } else if (st.stepType === 'GENERIC') {
+      rawTimingSpans.push({
+        kind: 'tool',
+        startMs,
+        endMs,
+        stepIndex: st.stepIndex,
+        label: genericLinkedTool.get(st.stepIndex) || '工具执行'
+      });
+    }
+
+    cursorEndMs = cursorEndMs === null ? endMs : Math.max(cursorEndMs, endMs);
+  }
+
+  const timingSpans = mergeAndCapTimingSpans(rawTimingSpans, MAX_TIMING_SPANS);
+
+  // 统计模型切换、掉缓存归因、历史日期定价与生成时间线步点
+  const genTimelinePoints = [];
+  const genEvents = [];
+  const modelsSeen = new Map();
+  let prevAnyModelKey = '';
+  let prevAnyModelLabel = '';
+  let prevAnyTsMs = null;
+  let prevStepCursorIdx = 0;
+  let prevGenTotalCtx = 0;
+  let prevGenTurnIdx = 0;
+
+  let totalUncachedInput = 0;
+  let totalCacheRead = 0;
+  let totalOutput = 0;
+  let totalThinking = 0;
+  let totalAnswer = 0;
+  let costInputUsd = 0;
+  let costCacheUsd = 0;
+  let costOutputUsd = 0;
+  let costTotalUsd = 0;
+  let unpricedCalls = 0;
+  const unpricedModelsSet = new Set();
+  let unexpectedDrops = 0;
+  let unexpectedWasteUsd = 0;
+
+  let modelDurationMs = 0;
+  let ttftSum = 0;
+  let ttftCount = 0;
+  let streamingSum = 0;
+  let streamingCount = 0;
+  let tpsTokensSum = 0;
+  let tpsMsSum = 0;
+
+  const runningCat = {
+    user: 0,
+    system: 0,
+    skills: 0,
+    thinking: 0,
+    answer: 0,
+    tools: 0,
+    media: 0
+  };
+
+  for (let gPos = 0; gPos < generations.length; gPos++) {
+    const gen = generations[gPos];
+    const stepIndices = Array.isArray(gen.stepIndices) ? gen.stepIndices : [];
+    const endStepIdx = stepIndices.length > 0 ? Math.max(...stepIndices) : null;
+    const plannerStepFromGen = stepIndices.find((sIdx) => stepByIdx.get(sIdx)?.stepType === 'PLANNER_RESPONSE');
+    const primaryStepIdx = plannerStepFromGen !== undefined
+      ? plannerStepFromGen
+      : (stepIndices.length > 0 ? Math.min(...stepIndices) : null);
+
+    let genTsMs = null;
+    for (const sIdx of stepIndices) {
+      const st = stepByIdx.get(sIdx);
+      if (st?.tsMs) genTsMs = Math.max(genTsMs || 0, st.tsMs);
+    }
+    if (!genTsMs && primaryStepIdx !== null) {
+      genTsMs = stepByIdx.get(primaryStepIdx)?.tsMs ?? null;
+    }
+    if (!genTsMs) {
+      genTsMs = prevAnyTsMs || dbWatermarkTs || now;
+    }
+
+    const modelKey = gen.normalizedModel || normalizeModelId(gen.modelName) || String(gen.modelName || 'unknown').toLowerCase();
+    const modelLabel = formatModelLabel(gen.modelName || modelKey) || gen.modelName || modelKey || '未知模型';
+
+    let genTurnIndex = 1;
+    if (primaryStepIdx !== null && stepByIdx.has(primaryStepIdx)) {
+      const mappedTurn = stepByIdx.get(primaryStepIdx).turnIndex;
+      if (mappedTurn > 0) {
+        genTurnIndex = mappedTurn;
+      } else if (!hasExplicitUserInputs && !hasTranscript) {
+        genTurnIndex = gPos + 1;
+      } else {
+        genTurnIndex = Math.max(1, prevGenTurnIdx || 1);
+      }
+    } else if (!hasExplicitUserInputs && !hasTranscript) {
+      genTurnIndex = gPos + 1;
+    } else {
+      genTurnIndex = Math.max(1, prevGenTurnIdx || 1);
+    }
+    prevGenTurnIdx = genTurnIndex;
+
+    totalUncachedInput += toSafeNonNegInt(gen.inputTokens);
+    totalCacheRead += toSafeNonNegInt(gen.cacheReadTokens);
+    totalOutput += toSafeNonNegInt(gen.outputTokens);
+    totalThinking += toSafeNonNegInt(gen.thinkingTokens);
+    totalAnswer += toSafeNonNegInt(gen.answerTokens);
+
+    const genDateKey = formatLocalDateKey(genTsMs);
+    const genCost = estimateUsageCostUsd({
+      inputTokens: gen.inputTokens,
+      cacheReadTokens: gen.cacheReadTokens,
+      outputTokens: gen.outputTokens,
+      model: gen.modelName || modelKey,
+      date: genDateKey,
+      strictUnpriced: true
+    });
+    let isUnpriced = Boolean(genCost?.unpriced);
+    if (!isUnpriced && typeof modelsMod.resolveModelPricingInfo === 'function') {
+      const rawModelStr = String(gen.modelName || modelKey || '').trim();
+      if (rawModelStr) {
+        try {
+          isUnpriced = !modelsMod.resolveModelPricingInfo(rawModelStr, { date: genDateKey }).known;
+        } catch {
+          // Fail-Open
+        }
+      }
+    }
+    if (isUnpriced) {
+      unpricedCalls += 1;
+      const labelOrKey = String(gen.modelName || modelKey || 'unknown').trim();
+      if (labelOrKey) unpricedModelsSet.add(labelOrKey);
+    }
+
+    costInputUsd += genCost.inputUsd;
+    costCacheUsd += genCost.cacheUsd;
+    costOutputUsd += genCost.outputUsd;
+    costTotalUsd += genCost.totalUsd;
+
+    if (typeof gen.ttftMs === 'number' && Number.isFinite(gen.ttftMs)) {
+      ttftSum += gen.ttftMs;
+      ttftCount += 1;
+    }
+    if (typeof gen.streamingMs === 'number' && Number.isFinite(gen.streamingMs)) {
+      streamingSum += gen.streamingMs;
+      streamingCount += 1;
+    }
+
+    let genDurationMs = null;
+    if (typeof gen.ttftMs === 'number' || typeof gen.streamingMs === 'number') {
+      genDurationMs = Math.round(
+        (typeof gen.ttftMs === 'number' ? gen.ttftMs : 0) +
+        (typeof gen.streamingMs === 'number' ? gen.streamingMs : 0)
+      );
+      modelDurationMs += genDurationMs;
+    } else if (primaryStepIdx !== null) {
+      const pStep = stepByIdx.get(primaryStepIdx);
+      if (typeof pStep?.durationMs === 'number') {
+        genDurationMs = Math.round(pStep.durationMs);
+        modelDurationMs += pStep.durationMs;
+      }
+    }
+
+    // 计算单步 TPS（过滤 > 1000 异常峰值）
+    const speedMs = (typeof gen.streamingMs === 'number' && gen.streamingMs > 0)
+      ? gen.streamingMs
+      : (typeof genDurationMs === 'number' && genDurationMs > 0 ? genDurationMs : 0);
+    const outTokForTps = toSafeNonNegInt(gen.outputTokens) ||
+      (toSafeNonNegInt(gen.thinkingTokens) + toSafeNonNegInt(gen.answerTokens));
+    const stepTps = speedMs > 0 && outTokForTps > 0
+      ? plausibleTpsOf(outTokForTps / (speedMs / 1000))
+      : null;
+    if (stepTps !== null) {
+      tpsTokensSum += outTokForTps;
+      tpsMsSum += speedMs;
+    }
+
+    // 检测模型切换事件
+    if (prevAnyModelKey && modelKey && modelKey !== prevAnyModelKey) {
+      genEvents.push({
+        id: `model-switch-${gen.idx}`,
+        type: 'model_switch',
+        label: INSIGHTS_EVENT_LABELS.model_switch,
+        tsMs: genTsMs,
+        stepIndex: primaryStepIdx,
+        generationIdx: gen.idx,
+        turnIndex: genTurnIndex,
+        severity: 'info',
+        summary: `切换模型：${prevAnyModelLabel} -> ${modelLabel}`,
+        meta: {
+          fromModel: prevAnyModelKey,
+          toModel: modelKey
+        }
+      });
+    }
+
+    // 计算与上一次请求之间新并入上下文的各类别增量（区间 [prevStepCursorIdx, primaryStepIdx)）
+    const spanLimitIdx = primaryStepIdx !== null ? primaryStepIdx : Number.MAX_SAFE_INTEGER;
+    const deltaCat = {
+      user: 0,
+      system: 0,
+      skills: 0,
+      thinking: 0,
+      answer: 0,
+      tools: 0,
+      media: 0
+    };
+    const spanSignals = {
+      serverRestart: false,
+      compaction: false,
+      settingsChange: false,
+      hasNewImage: false
+    };
+    let spanUserSummary = '';
+    let spanPlannerTools = [];
+    let spanPlannerPreview = '';
+
+    if (primaryStepIdx !== null && stepByIdx.has(primaryStepIdx)) {
+      const plannerTr = stepByIdx.get(primaryStepIdx).tr;
+      if (plannerTr) {
+        spanPlannerTools = plannerTr.toolCalls.map((tc) => tc.name).filter(Boolean);
+        spanPlannerPreview = plannerTr.summaryLine;
+      }
+    }
+
+    for (const st of mergedSteps) {
+      if (st.stepIndex < prevStepCursorIdx || st.stepIndex >= spanLimitIdx) continue;
+      const tr = st.tr;
+      if (!tr) continue;
+      if (tr.isServerRestart) spanSignals.serverRestart = true;
+      if (tr.isCompaction) spanSignals.compaction = true;
+      if (tr.isSettingsChange) spanSignals.settingsChange = true;
+      if (st.stepType !== 'PLANNER_RESPONSE' && tr.media.length > 0) spanSignals.hasNewImage = true;
+      if (st.stepType === 'USER_INPUT' && !spanUserSummary && tr.summaryLine) {
+        spanUserSummary = tr.summaryLine;
+      }
+      accumulateStepCategories(runningCat, st, deltaCat);
+    }
+
+    if (primaryStepIdx !== null) {
+      prevStepCursorIdx = Math.max(prevStepCursorIdx, primaryStepIdx);
+    }
+
+    const totalCtxTokens = gen.providerInputTokens !== null
+      ? gen.providerInputTokens
+      : (gen.contextUsedTokens || (gen.inputTokens + gen.cacheReadTokens));
+    const deltaCtxTokens = gPos === 0 ? totalCtxTokens : (totalCtxTokens - prevGenTotalCtx);
+    prevGenTotalCtx = totalCtxTokens;
+
+    // 掉缓存检测与统一口径归因（仅 upstream_eviction 计入异常）
+    const isConversationFirstCall = gPos === 0 && modelsSeen.size === 0;
+    const prevModelState = modelsSeen.get(modelKey) || null;
+    const hitRatePct = totalCtxTokens > 0
+      ? Number(Math.min(100, Math.max(0, (gen.cacheReadTokens / totalCtxTokens) * 100)).toFixed(1))
+      : null;
+
+    if (!isConversationFirstCall && totalCtxTokens >= DEFAULT_MIN_DROP_CTX_TOKENS) {
+      const isFullDrop = gen.cacheReadTokens === 0;
+      const isSharpDrop = Boolean(
+        prevModelState &&
+        prevModelState.lastCtxTokens >= DEFAULT_MIN_DROP_CTX_TOKENS &&
+        gen.cacheReadTokens < prevModelState.lastCtxTokens * 0.7 &&
+        (gen.cacheReadTokens / totalCtxTokens) < 0.25
+      );
+
+      if (isFullDrop || isSharpDrop) {
+        if (!prevModelState) {
+          const attr = safeClassifyCacheDrop({
+            prevGen: null,
+            currGen: gen,
+            prevTsMs: prevAnyTsMs,
+            currTsMs: genTsMs,
+            minDropCtxTokens: DEFAULT_MIN_DROP_CTX_TOKENS
+          });
+          genEvents.push({
+            id: `cache-drop-${gen.idx}`,
+            type: 'cache_drop',
+            label: INSIGHTS_EVENT_LABELS.cache_drop,
+            tsMs: genTsMs,
+            stepIndex: primaryStepIdx,
+            generationIdx: gen.idx,
+            turnIndex: genTurnIndex,
+            severity: 'info',
+            summary: attr.detail || `${modelLabel} ${attr.label}`,
+            cause: attr.cause,
+            attribution: attr
+          });
+        } else {
+          const idleMinutes = prevModelState.lastRequestMs
+            ? Math.max(0, (genTsMs - prevModelState.lastRequestMs) / 60000)
+            : Infinity;
+          const modelSpanSignals = prevModelState.lastStepIdx !== null && prevModelState.lastStepIdx !== prevStepCursorIdx
+            ? collectSignalsBetweenSteps(mergedSteps, prevModelState.lastStepIdx, endStepIdx ?? primaryStepIdx)
+            : spanSignals;
+          const prefixChanges = safeFindPrefixChanges(
+            prevModelState.lastRequestMs || genTsMs - 60000,
+            genTsMs,
+            { dataDir, workspaceRoot: wsInfo.localPath || summary?.workspaceUris?.[0] || '' }
+          );
+          const attr = safeClassifyCacheDrop({
+            prevGen: prevModelState.lastGen,
+            currGen: gen,
+            prevTsMs: prevModelState.lastRequestMs,
+            currTsMs: genTsMs,
+            idleMinutes,
+            transcriptSignals: modelSpanSignals,
+            prefixChanges,
+            minDropCtxTokens: DEFAULT_MIN_DROP_CTX_TOKENS,
+            unexpectedDropMaxIdleMinutes: DEFAULT_UNEXPECTED_DROP_IDLE_MIN
+          });
+          const isExpected = isExpectedCacheDropCause(attr.cause);
+          if (!isExpected) {
+            unexpectedDrops += 1;
+            unexpectedWasteUsd = Number((unexpectedWasteUsd + (Number(attr.estimatedWasteUsd) || 0)).toFixed(4));
+          }
+          genEvents.push({
+            id: `cache-drop-${gen.idx}`,
+            type: 'cache_drop',
+            label: INSIGHTS_EVENT_LABELS.cache_drop,
+            tsMs: genTsMs,
+            stepIndex: primaryStepIdx,
+            generationIdx: gen.idx,
+            turnIndex: genTurnIndex,
+            severity: isExpected ? 'warn' : 'danger',
+            summary: attr.detail || `${attr.label}（命中率 ${hitRatePct ?? 0}%）`,
+            cause: attr.cause,
+            attribution: attr
+          });
+        }
+      }
+    }
+
+    const { byCategory } = normalizeCategorySnapshot(runningCat, totalCtxTokens, localPrefix.totalTokens);
+
+    const userSummaryText = spanUserSummary || (gPos === 0 ? '系统初始化或首轮上下文' : '继续工具执行与推理');
+    const responseSummaryText = spanPlannerTools.length > 0
+      ? `工具 ${spanPlannerTools.slice(0, 3).join(', ')}`
+      : (spanPlannerPreview || `输出 ${formatCompactCount(gen.outputTokens)} tok`);
+    const summaryLines = [
+      `User: ${truncateInlineText(userSummaryText, SUMMARY_LINE_LIMIT)}`,
+      `In: ${formatCompactCount(totalCtxTokens)} (cache ${hitRatePct ?? 0}%, ${deltaCtxTokens >= 0 ? '+' : ''}${formatCompactCount(deltaCtxTokens)})`,
+      `Response: ${truncateInlineText(responseSummaryText, SUMMARY_LINE_LIMIT)}`
+    ];
+
+    const stepIdleWaitMs = primaryStepIdx !== null
+      ? Math.round(genIdleWaitByStepIdx.get(primaryStepIdx) || 0)
+      : 0;
+
+    genTimelinePoints.push({
+      index: gPos,
+      turnIndex: genTurnIndex,
+      generationIdx: gen.idx,
+      stepIndex: primaryStepIdx,
+      stepIndices: [...stepIndices],
+      tsMs: genTsMs,
+      model: modelKey,
+      modelLabel,
+      totalCtxTokens,
+      deltaCtxTokens,
+      inputTokens: toSafeNonNegInt(gen.inputTokens),
+      cacheReadTokens: toSafeNonNegInt(gen.cacheReadTokens),
+      outputTokens: toSafeNonNegInt(gen.outputTokens),
+      thinkingTokens: toSafeNonNegInt(gen.thinkingTokens),
+      answerTokens: toSafeNonNegInt(gen.answerTokens),
+      cacheHitRatePct: hitRatePct,
+      estimatedCostUsd: genCost.totalUsd,
+      ttftMs: typeof gen.ttftMs === 'number' ? gen.ttftMs : null,
+      streamingMs: typeof gen.streamingMs === 'number' ? gen.streamingMs : null,
+      durationMs: genDurationMs,
+      tps: stepTps,
+      idleWaitMs: stepIdleWaitMs,
+      retries: toSafeNonNegInt(gen.retries),
+      byCategory,
+      deltaByCategory: deltaCat,
+      summaryLines,
+      events: [],
+      milestones: []
+    });
+
+    prevAnyModelKey = modelKey;
+    prevAnyModelLabel = modelLabel;
+    prevAnyTsMs = genTsMs;
+    modelsSeen.set(modelKey, {
+      lastGen: gen,
+      lastRequestMs: genTsMs,
+      lastCtxTokens: totalCtxTokens,
+      lastStepIdx: endStepIdx ?? primaryStepIdx
+    });
+  }
+
+  for (const st of mergedSteps) {
+    if (st.stepIndex < prevStepCursorIdx) continue;
+    accumulateStepCategories(runningCat, st, null);
+  }
+
+  // 生成独立的 prefix_change 事件项，恢复前端 prefix_change 筛选器
+  const firstGenTs = genTimelinePoints[0]?.tsMs ?? null;
+  const lastGenTs = genTimelinePoints.length > 0 ? genTimelinePoints[genTimelinePoints.length - 1].tsMs : null;
+  const sessionStartMs = (firstStepTs !== null && firstGenTs !== null)
+    ? Math.min(firstStepTs, firstGenTs)
+    : (firstStepTs ?? firstGenTs ?? summary?.lastModifiedMs ?? dbWatermarkTs ?? null);
+  const sessionEndMs = Math.max(lastStepTs || 0, lastGenTs || 0, summary?.lastModifiedMs || 0, sessionStartMs || 0) || null;
+
+  const prefixChangeEvents = [];
+  if (sessionStartMs && sessionEndMs) {
+    const sessionPrefixChanges = safeFindPrefixChanges(sessionStartMs, sessionEndMs, {
+      dataDir,
+      workspaceRoot: wsInfo.localPath || summary?.workspaceUris?.[0] || ''
+    });
+    if (sessionPrefixChanges.length > 0) {
+      const groupedByTs = new Map();
+      for (const ch of sessionPrefixChanges) {
+        const key = Number(ch.detectedAtMs) || sessionStartMs;
+        if (!groupedByTs.has(key)) groupedByTs.set(key, []);
+        groupedByTs.get(key).push(ch);
+      }
+      let batchIdx = 0;
+      for (const [batchTsMs, batchFiles] of groupedByTs.entries()) {
+        const totalDeltaTokens = batchFiles.reduce((acc, f) => acc + (Number(f.deltaTokens) || 0), 0);
+        const shownNames = [...new Set(batchFiles.map((f) => f.displayPath).filter(Boolean))];
+        const kinds = [...new Set(batchFiles.map((f) => f.kind).filter(Boolean))];
+        const targetGen = genTimelinePoints.find((pt) => pt.tsMs >= batchTsMs - 5000) ||
+          genTimelinePoints[genTimelinePoints.length - 1] || null;
+        const targetStep = mergedSteps.find((s) => s.tsMs !== null && s.tsMs >= batchTsMs - 5000) ||
+          mergedSteps[mergedSteps.length - 1] || null;
+        const deltaStr = totalDeltaTokens >= 0 ? `+${totalDeltaTokens}` : `${totalDeltaTokens}`;
+        const extraSuffix = shownNames.length > 3 ? ` 等 ${shownNames.length} 项` : '';
+        prefixChangeEvents.push({
+          id: `prefix-change-${batchIdx++}-${batchTsMs}`,
+          type: 'prefix_change',
+          label: INSIGHTS_EVENT_LABELS.prefix_change,
+          tsMs: batchTsMs,
+          stepIndex: targetGen?.stepIndex ?? targetStep?.stepIndex ?? null,
+          generationIdx: targetGen ? targetGen.generationIdx : null,
+          turnIndex: targetGen?.turnIndex ?? targetStep?.turnIndex ?? null,
+          severity: 'warn',
+          summary: `前缀配置变更：${shownNames.slice(0, 3).join('、')}${extraSuffix}（${deltaStr} tok）`,
+          changedFiles: batchFiles,
+          deltaTokens: totalDeltaTokens,
+          meta: {
+            deltaTokens: totalDeltaTokens,
+            changedCount: batchFiles.length,
+            files: shownNames.join(', '),
+            kinds: kinds.join(',')
+          }
+        });
+      }
+    }
+  }
+
+  // 合并所有事件并按 (stepIndex, tsMs) 排序，与 readSessionHistory('events') 保持严格一致
+  const allEvents = [...genEvents, ...stepEvents, ...prefixChangeEvents].sort((a, b) => (
+    ((typeof a.stepIndex === 'number' ? a.stepIndex : -1) - (typeof b.stepIndex === 'number' ? b.stepIndex : -1)) ||
+    ((a.tsMs ?? 0) - (b.tsMs ?? 0))
+  ));
+
+  const eventsByGenIdx = new Map();
+  const unattachedEvents = [];
+  for (const ev of allEvents) {
+    let targetGen = ev.generationIdx;
+    if (targetGen === null && ev.stepIndex !== null && stepToGenIdx.has(ev.stepIndex)) {
+      targetGen = stepToGenIdx.get(ev.stepIndex);
+    }
+    if (targetGen === null && ev.stepIndex !== null && genTimelinePoints.length > 0) {
+      const nextPt = genTimelinePoints.find((pt) => pt.stepIndex !== null && pt.stepIndex >= ev.stepIndex);
+      targetGen = nextPt
+        ? nextPt.generationIdx
+        : genTimelinePoints[genTimelinePoints.length - 1].generationIdx;
+    }
+    if (targetGen !== null) {
+      if (!eventsByGenIdx.has(targetGen)) eventsByGenIdx.set(targetGen, []);
+      eventsByGenIdx.get(targetGen).push(ev);
+    } else {
+      unattachedEvents.push(ev);
+    }
+  }
+  for (const pt of genTimelinePoints) {
+    pt.events = eventsByGenIdx.get(pt.generationIdx) || [];
+  }
+
+  let timeline;
+  if (safeGranularity === 'step') {
+    timeline = genTimelinePoints.map((pt) => ({ ...pt }));
+    if (unattachedEvents.length > 0 && timeline.length > 0) {
+      timeline[0].events = [...unattachedEvents, ...timeline[0].events];
+    }
+    attachTimelineMilestones(timeline);
+  } else {
+    timeline = buildTurnTimelinePoints(genTimelinePoints, unattachedEvents);
+  }
+
+  // 构造 ContextBrowserStepSummary 列表
+  const stepsSummary = mergedSteps.map((st) => {
+    const tr = st.tr;
+    const toolNames = st.stepType === 'PLANNER_RESPONSE'
+      ? (tr?.toolCalls || []).map((tc) => tc.name).filter(Boolean)
+      : (genericLinkedTool.has(st.stepIndex) ? [genericLinkedTool.get(st.stepIndex)] : []);
+    const mediaCount = tr?.media?.length || 0;
+    const hasMedia = mediaCount > 0;
+    const skillLoads = tr?.skillLoads || [];
+    const gen = st.generationIdx !== null ? generations.find((g) => g.idx === st.generationIdx) : null;
+
+    const thinkingTok = st.stepType === 'PLANNER_RESPONSE'
+      ? (gen?.thinkingTokens || tr?.thinkingEstTokens || 0)
+      : 0;
+    const answerTok = st.stepType === 'PLANNER_RESPONSE'
+      ? (gen?.answerTokens || tr?.contentEstTokens || 0)
+      : 0;
+    const estTokens = tr
+      ? (tr.contentEstTokens + tr.thinkingEstTokens + tr.toolCallsEstTokens + sumMediaTokens(tr.media))
+      : (st.stepType === 'PLANNER_RESPONSE' && gen ? toSafeNonNegInt(gen.outputTokens) : 0);
+
+    const category = mapStepCategory(st.stepType, {
+      hasMedia,
+      hasText: Boolean(tr?.hasText),
+      hasSkillLoad: skillLoads.length > 0,
+      thinkingTokens: thinkingTok,
+      answerTokens: answerTok,
+      hasToolCalls: toolNames.length > 0
+    });
+
+    const title = buildStepTitle(st.stepType, toolNames, hasMedia, skillLoads);
+    const preview = tr?.preview || (
+      genericLinkedCmdInfo.has(st.stepIndex)
+        ? `命令：${genericLinkedCmdInfo.get(st.stepIndex)}`
+        : title
+    );
+    const isCheckpointStep = st.stepType === 'CHECKPOINT' || st.stepType === 'COMPACTION' || st.stepType === 'SUMMARY';
+    const deltaTokens = isCheckpointStep ? -Math.max(0, estTokens) : estTokens;
+
+    const item = {
+      stepIndex: st.stepIndex,
+      turnIndex: st.turnIndex,
+      generationIdx: st.generationIdx,
+      stepType: st.stepType,
+      category,
+      status: st.status,
+      tsMs: st.tsMs,
+      durationMs: st.durationMs,
+      role: mapStepRole(st.stepType),
+      title,
+      preview,
+      estimatedTokens: estTokens,
+      deltaTokens,
+      thinkingTokens: thinkingTok,
+      answerTokens: answerTok,
+      hasMedia,
+      mediaCount,
+      hasError: Boolean(st.dbStep?.hasError || tr?.hasError || st.status === 'ERROR'),
+      hasTruncatedContent: Boolean(tr?.hasTruncatedContent),
+      hasFullDetail: Boolean(tr && (!tr.hasTruncatedContent || hasFullTranscript))
+    };
+    if (toolNames.length > 0) {
+      item.toolName = toolNames[0];
+      item.toolNames = toolNames;
+    }
+    return item;
+  });
+
+  // 汇总耗时与活跃时长（剥离 >= 120s 人工等待）
+  let toolDurationMs = 0;
+  let totalStepDurationMs = 0;
+  let activeStepDurationMs = 0;
+  for (const st of mergedSteps) {
+    if (typeof st.durationMs === 'number' && Number.isFinite(st.durationMs)) {
+      const isUserWait = st.stepType === 'USER_INPUT' && st.durationMs >= IDLE_GAP_MIN_MS;
+      if (!isUserWait) {
+        activeStepDurationMs += st.durationMs;
+      }
+      totalStepDurationMs += st.durationMs;
+      if (st.stepType === 'GENERIC') {
+        toolDurationMs += st.durationMs;
+      }
+    }
+  }
+  const totalDurationMs = Math.round(Math.max(totalStepDurationMs, modelDurationMs + toolDurationMs));
+  const activeSpanMs = rawTimingSpans
+    .filter((s) => s && s.kind !== 'idle' && typeof s.startMs === 'number' && typeof s.endMs === 'number' && s.endMs >= s.startMs)
+    .reduce((acc, s) => acc + Math.max(0, s.endMs - s.startMs), 0);
+  const activeDurationMs = Math.round(Math.max(activeStepDurationMs, modelDurationMs + toolDurationMs, activeSpanMs));
+
+  const firstTs = firstStepTs ?? firstGenTs;
+  const lastActiveMs = Math.max(lastStepTs || 0, lastGenTs || 0, summary?.lastModifiedMs || 0) || null;
+
+  const latestGen = [...generations].reverse().find((g) => (g.providerInputTokens ?? 0) > 0 || (g.contextUsedTokens ?? 0) > 0) ||
+    generations[generations.length - 1] || null;
+  const latestModel = latestGen?.normalizedModel || normalizeModelId(latestGen?.modelName || '') || latestGen?.modelName || '';
+  const latestModelLabel = formatModelLabel(latestGen?.modelName || latestModel) || latestGen?.modelName || latestModel || '';
+
+  const meta = {
+    conversationId,
+    title: summary?.title || mergedSteps.find((s) => s.stepType === 'USER_INPUT')?.tr?.summaryLine || conversationId,
+    workspaceName: wsInfo.name,
+    workspacePath: wsInfo.path,
+    workspaceUris: summary?.workspaceUris || [],
+    model: latestModel,
+    modelLabel: latestModelLabel,
+    status: summary?.status || (mergedSteps[mergedSteps.length - 1]?.status || 'IDLE'),
+    isRunning: Boolean(summary?.isRunning),
+    isChild: Boolean(summary && (summary.parentConversationId || summary.agentName)),
+    agentName: summary?.agentName || '',
+    parentConversationId: summary?.parentConversationId || '',
+    createdAtMs: firstTs,
+    lastActiveMs,
+    childCount
+  };
+
+  const totalInputTokens = totalUncachedInput + totalCacheRead;
+  const turnsFromSteps = mergedSteps.reduce((maxT, s) => Math.max(maxT, s.turnIndex), 0);
+  const turnsCount = Math.max(
+    turnsFromSteps,
+    (!hasExplicitUserInputs && !hasTranscript) ? generations.length : (generations.length > 0 || mergedSteps.length > 0 ? 1 : 0)
+  );
+  const avgTps = tpsMsSum > 0 ? plausibleTpsOf(tpsTokensSum / (tpsMsSum / 1000)) : null;
+  const unpricedModels = [...unpricedModelsSet];
+  const pricingNote = unpricedCalls > 0
+    ? `存在 ${unpricedCalls} 次调用使用未定价模型（${unpricedModels.join(', ')}），未按默认单价兜底估算`
+    : '';
+
+  const stats = {
+    turnsCount,
+    generationsCount: generations.length,
+    stepsCount: mergedSteps.length || summary?.stepCount || 0,
+    estimatedCostUsd: Number(costTotalUsd.toFixed(6)),
+    costBreakdown: {
+      inputUsd: Number(costInputUsd.toFixed(6)),
+      cacheUsd: Number(costCacheUsd.toFixed(6)),
+      outputUsd: Number(costOutputUsd.toFixed(6)),
+      totalUsd: Number(costTotalUsd.toFixed(6))
+    },
+    totalInputTokens,
+    uncachedInputTokens: totalUncachedInput,
+    cacheReadTokens: totalCacheRead,
+    outputTokens: totalOutput,
+    thinkingTokens: totalThinking,
+    answerTokens: totalAnswer,
+    cacheHitRatePct: totalInputTokens > 0
+      ? Number(Math.min(100, Math.max(0, (totalCacheRead / totalInputTokens) * 100)).toFixed(1))
+      : null,
+    unexpectedDrops,
+    unexpectedWasteUsd,
+    totalDurationMs,
+    modelDurationMs: Math.round(modelDurationMs),
+    toolDurationMs: Math.round(toolDurationMs),
+    avgTtftMs: ttftCount > 0 ? Math.round(ttftSum / ttftCount) : null,
+    avgStreamingMs: streamingCount > 0 ? Math.round(streamingSum / streamingCount) : null,
+    avgTps,
+    idleWaitMs: Math.round(idleWaitMs),
+    activeDurationMs,
+    unpricedCalls,
+    unpricedModels,
+    pricingNote,
+    timingSpans,
+    toolSummary
+  };
+
+  let contextMaxTokens = 0;
+  for (let i = generations.length - 1; i >= 0; i--) {
+    if (generations[i].contextMaxTokens > 0) {
+      contextMaxTokens = generations[i].contextMaxTokens;
+      break;
+    }
+  }
+  const authoritativeRaw = latestGen
+    ? (latestGen.providerInputTokens !== null && latestGen.providerInputTokens > 0
+        ? latestGen.providerInputTokens
+        : toSafeNonNegInt(latestGen.contextUsedTokens))
+    : 0;
+
+  const rawHistorySum = Object.values(runningCat).reduce((a, b) => a + b, 0);
+  const authoritativeUsedTokens = authoritativeRaw > 0 ? authoritativeRaw : rawHistorySum;
+  const {
+    scaled: scaledHistory,
+    staticPrefixTotalTokens,
+    localPrefixTokens,
+    hostPrefixTokens
+  } = normalizeCategorySnapshot(runningCat, authoritativeUsedTokens, localPrefix.totalTokens);
+  const effectiveStaticPrefixTotal = authoritativeRaw > 0 ? staticPrefixTotalTokens : 0;
+  const effectiveLocalPrefix = authoritativeRaw > 0 ? localPrefixTokens : 0;
+  const effectiveHostPrefix = authoritativeRaw > 0 ? hostPrefixTokens : 0;
+  const freeTokens = contextMaxTokens > 0 ? Math.max(0, contextMaxTokens - authoritativeUsedTokens) : 0;
+  const shareDenom = contextMaxTokens > 0
+    ? Math.max(contextMaxTokens, authoritativeUsedTokens)
+    : Math.max(1, authoritativeUsedTokens);
+
+  const localKindChildren = [];
+  const kindLabels = {
+    rule: '规则文件',
+    skill: '技能目录摘要',
+    plugin: '插件配置清单',
+    mcp: 'MCP 服务配置'
+  };
+  const rawTotalLocalPrefix = toSafeNonNegInt(localPrefix.totalTokens);
+  if (effectiveLocalPrefix > 0 && rawTotalLocalPrefix > 0) {
+    if (effectiveLocalPrefix < rawTotalLocalPrefix) {
+      const scaledItems = [];
+      let assigned = 0;
+      let maxIdx = -1;
+      let maxTok = -1;
+      for (const [kKind, label] of Object.entries(kindLabels)) {
+        const kTok = toSafeNonNegInt(localPrefix.byKind?.[kKind]?.tokens);
+        if (kTok <= 0) continue;
+        const scaled = Math.floor((kTok / rawTotalLocalPrefix) * effectiveLocalPrefix);
+        assigned += scaled;
+        scaledItems.push({ label, tokens: scaled, rawTokens: kTok });
+        if (kTok > maxTok) {
+          maxTok = kTok;
+          maxIdx = scaledItems.length - 1;
+        }
+      }
+      const remainder = effectiveLocalPrefix - assigned;
+      if (remainder > 0 && maxIdx >= 0) {
+        scaledItems[maxIdx].tokens += remainder;
+      }
+      for (const item of scaledItems) {
+        if (item.tokens > 0) {
+          localKindChildren.push({ label: item.label, tokens: item.tokens });
+        }
+      }
+    } else {
+      for (const [kKind, label] of Object.entries(kindLabels)) {
+        const kTok = toSafeNonNegInt(localPrefix.byKind?.[kKind]?.tokens);
+        if (kTok > 0) {
+          localKindChildren.push({ label, tokens: kTok });
+        }
+      }
+    }
+  }
+
+  const tokenBySegmentKey = {
+    prefixLocal: effectiveLocalPrefix,
+    prefixHost: effectiveHostPrefix,
+    user: scaledHistory.user,
+    system: scaledHistory.system,
+    skills: scaledHistory.skills,
+    thinking: scaledHistory.thinking,
+    answer: scaledHistory.answer,
+    tools: scaledHistory.tools,
+    media: scaledHistory.media,
+    free: freeTokens
+  };
+
+  const segments = CONTEXT_CATEGORY_META.map((catMeta) => {
+    const tokens = toSafeNonNegInt(tokenBySegmentKey[catMeta.key]);
+    const seg = {
+      key: catMeta.key,
+      label: catMeta.label,
+      tone: catMeta.tone,
+      tokens,
+      sharePct: shareDenom > 0 ? Number(((tokens / shareDenom) * 100).toFixed(1)) : 0,
+      estimated: catMeta.key !== 'free'
+    };
+    if (catMeta.key === 'prefixLocal') {
+      seg.detail = '本机规则、技能目录与插件/MCP 静态前缀（磁盘估算）';
+      if (localKindChildren.length > 0) seg.children = localKindChildren;
+    } else if (catMeta.key === 'prefixHost') {
+      seg.detail = '宿主内置底座（服务端权威总量减去历史与本机前缀后的余量，不估算不可见原文）';
+    }
+    return seg;
+  });
+
+  let nativeBreakdown = [];
+  for (let i = generations.length - 1; i >= 0; i--) {
+    if (Array.isArray(generations[i].contextCategories) && generations[i].contextCategories.length > 0) {
+      nativeBreakdown = generations[i].contextCategories;
+      break;
+    }
+  }
+
+  const compactThresholdTokens = contextMaxTokens > 0 ? Math.round(contextMaxTokens * 0.8) : 0;
+  const reservedOutputTokens = contextMaxTokens > 0 ? Math.min(65536, Math.round(contextMaxTokens * 0.1)) : 0;
+  const headroomTokens = contextMaxTokens > 0
+    ? Math.max(0, compactThresholdTokens - authoritativeUsedTokens)
+    : 0;
+
+  const composition = {
+    authoritativeUsedTokens,
+    contextMaxTokens,
+    fillPct: contextMaxTokens > 0
+      ? Number(Math.min(100, Math.max(0, (authoritativeUsedTokens / contextMaxTokens) * 100)).toFixed(1))
+      : null,
+    staticPrefixTotalTokens: effectiveStaticPrefixTotal,
+    localPrefixTokens: effectiveLocalPrefix,
+    hostPrefixTokens: effectiveHostPrefix,
+    compactThresholdTokens,
+    reservedOutputTokens,
+    headroomTokens,
+    prefixSnapshotSource: localPrefix.source,
+    segments,
+    localPrefixFiles: localPrefix.files,
+    nativeBreakdown
+  };
+
+  return {
+    schemaVersion: INSIGHTS_SCHEMA_VERSION,
+    found: true,
+    meta,
+    stats,
+    composition,
+    timeline,
+    events: allEvents,
+    steps: stepsSummary,
+    fileActivity,
+    commandActivity: {
+      totalCommands: commandExecutions.length,
+      errorCount: commandErrorCount,
+      slowCount: commandSlowCount,
+      backgroundCount: commandBackgroundCount,
+      attention: commandAttention,
+      programs,
+      executions: commandExecutions
+    },
+    available
+  };
+}
+
+function readFullSessionDetail(
   conversationId,
   { dataDir, appDataDir, granularity = 'turn', forceRefresh = false, now = Date.now() } = {}
 ) {
@@ -1375,11 +2959,11 @@ export function readSessionDetail(
     return buildEmptySessionResponse(available);
   }
 
-  const cacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}`;
-  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}`;
+  const fullCacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}`;
+  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}`;
   if (!forceRefresh) {
-    const cached = getLruEntry(cacheKey, cacheStamp);
-    if (cached) return cached;
+    const cached = getLruEntryFromMap(FULL_SESSION_LRU_CACHE, fullCacheKey, cacheStamp);
+    if (cached) return { full: cached, cacheStamp, fullCacheKey, available };
   }
 
   try {
@@ -1388,7 +2972,7 @@ export function readSessionDetail(
     const wsInfo = selectPreferredWorkspace(summary);
 
     const dbSteps = hasDb ? readConversationSteps(conversationId, { appDataDir, includePayload: false }) : [];
-    let generations = hasDb ? readConversationGenerations(conversationId, { appDataDir }) : [];
+    const initialGenerations = hasDb ? readConversationGenerations(conversationId, { appDataDir }) : [];
 
     const transcript = hasTranscript
       ? readTranscriptLightweight(transcriptPath, {
@@ -1398,971 +2982,527 @@ export function readSessionDetail(
         })
       : { entries: [], byStepIndex: new Map() };
 
-    if (generations.length === 0 && transcript.entries.length > 0) {
-      generations = buildSynthesizedGenerations(transcript.entries);
-    }
-
-    // 合并 DB steps 与 transcript steps 为有序时间步清单
-    const dbStepMap = new Map(dbSteps.map((s) => [s.idx, s]));
-    const stepIndicesSet = new Set([
-      ...dbSteps.map((s) => s.idx),
-      ...transcript.entries.map((t) => t.stepIndex)
-    ]);
-    const sortedStepIndices = [...stepIndicesSet].sort((a, b) => a - b);
-
-    // 映射 generation -> stepIndices，并关联相邻 GENERIC 工具返回到对应 tool_call
-    const stepToGenIdx = new Map();
-    for (const g of generations) {
-      for (const sIdx of g.stepIndices || []) {
-        stepToGenIdx.set(sIdx, g.idx);
-      }
-    }
-
-    // 预处理：将 PLANNER_RESPONSE 的工具名关联到后续 GENERIC 步骤，并构造活动记录
-    const genericLinkedTool = new Map();
-    const genericLinkedCmdInfo = new Map();
-    const fileActivityMap = new Map();
-    const commandExecutions = [];
-    const stepEvents = [];
-
-    const recordFileActivity = (op, stepIndex, tsMs) => {
-      const key = canonicalFileKey(op.path);
-      if (!key) return;
-      let item = fileActivityMap.get(key);
-      if (!item) {
-        const displayPath = formatDisplayPath(op.path, wsInfo.localPath, appRootDir, conversationId);
-        item = {
-          path: op.path.replace(/\\/g, '/'),
-          displayPath,
-          name: basename(op.path) || op.path,
-          reads: 0,
-          writes: 0,
-          edits: 0,
-          searches: 0,
-          images: 0,
-          totalOps: 0,
-          linesAdded: 0,
-          linesRemoved: 0,
-          lastStepIndex: stepIndex,
-          lastTsMs: tsMs,
-          previewable: false
-        };
-        fileActivityMap.set(key, item);
-      }
-      item.reads += op.reads || 0;
-      item.writes += op.writes || 0;
-      item.edits += op.edits || 0;
-      item.searches += op.searches || 0;
-      item.images += op.images || 0;
-      item.linesAdded += op.linesAdded || 0;
-      item.linesRemoved += op.linesRemoved || 0;
-      item.totalOps = item.reads + item.writes + item.edits + item.searches + item.images;
-      if (stepIndex >= item.lastStepIndex) {
-        item.lastStepIndex = stepIndex;
-        if (tsMs !== null) item.lastTsMs = tsMs;
-      }
-    };
-
-    // 预构造基础步骤对象以便计算轮次与工具配对
-    const mergedSteps = [];
-    let currentTurn = 0;
-    let sawUserInput = false;
-    let sawPlannerAfterUserOrSys = false;
-
-    for (const sIdx of sortedStepIndices) {
-      const dbStep = dbStepMap.get(sIdx) || null;
-      const tr = transcript.byStepIndex.get(sIdx) || null;
-      const stepType = tr?.type || normalizeDbStepType(dbStep?.stepType);
-      const status = tr?.status && tr.status !== 'UNKNOWN'
-        ? tr.status
-        : normalizeDbStatus(dbStep?.status);
-      const tsMs = dbStep?.timestampMs ?? tr?.tsMs ?? null;
-      const durationMs = typeof dbStep?.timings?.durationMs === 'number'
-        ? dbStep.timings.durationMs
-        : (typeof tr?.genericDurationMs === 'number' ? tr.genericDurationMs : null);
-
-      if (stepType === 'USER_INPUT') {
-        sawUserInput = true;
-        currentTurn += 1;
-        sawPlannerAfterUserOrSys = false;
-      } else if (!sawUserInput && stepType === 'SYSTEM_MESSAGE' && sawPlannerAfterUserOrSys) {
-        currentTurn += 1;
-        sawPlannerAfterUserOrSys = false;
-      }
-      if (stepType === 'PLANNER_RESPONSE') {
-        sawPlannerAfterUserOrSys = true;
-      }
-      const turnIndex = currentTurn > 0 ? currentTurn : (stepType === 'PLANNER_RESPONSE' || stepType === 'USER_INPUT' ? 1 : 0);
-      if (turnIndex > currentTurn) currentTurn = turnIndex;
-
-      mergedSteps.push({
-        stepIndex: sIdx,
-        turnIndex,
-        generationIdx: stepToGenIdx.has(sIdx) ? stepToGenIdx.get(sIdx) : null,
-        stepType,
-        status,
-        tsMs,
-        durationMs,
-        dbStep,
-        tr
-      });
-    }
-
-    // 将工具调用与后续 GENERIC 步骤配对，抽取文件活动、命令执行与技能/子代理事件
-    let activePlannerGenIdx = null;
-    for (let i = 0; i < mergedSteps.length; i++) {
-      const st = mergedSteps[i];
-      if (st.stepType === 'PLANNER_RESPONSE') {
-        activePlannerGenIdx = st.generationIdx;
-        const tCalls = st.tr?.toolCalls || [];
-        // 向后收集紧随的 GENERIC 输出
-        const genericQueue = [];
-        for (let j = i + 1; j < mergedSteps.length && genericQueue.length < tCalls.length; j++) {
-          const nxt = mergedSteps[j];
-          if (nxt.stepType === 'PLANNER_RESPONSE' || nxt.stepType === 'USER_INPUT') break;
-          if (nxt.stepType === 'GENERIC') {
-            if (nxt.generationIdx === null && activePlannerGenIdx !== null) {
-              nxt.generationIdx = activePlannerGenIdx;
-            }
-            genericQueue.push(nxt);
-          }
-        }
-
-        for (let k = 0; k < tCalls.length; k++) {
-          const tc = tCalls[k];
-          const matchedGeneric = genericQueue[k] || null;
-          if (matchedGeneric) {
-            genericLinkedTool.set(matchedGeneric.stepIndex, tc.name);
-          }
-
-          for (const fop of tc.fileOps) {
-            recordFileActivity(fop, st.stepIndex, st.tsMs);
-          }
-
-          if (tc.commandOps.length > 0) {
-            const genTr = matchedGeneric?.tr || null;
-            const exitCode = genTr ? genTr.exitCode : null;
-            let cmdStatus = 'unknown';
-            if (exitCode === 0) {
-              cmdStatus = 'ok';
-            } else if ((typeof exitCode === 'number' && exitCode !== 0) || matchedGeneric?.dbStep?.hasError || genTr?.hasError || matchedGeneric?.status === 'ERROR') {
-              cmdStatus = 'error';
-            } else if (matchedGeneric?.status === 'RUNNING' || genTr?.isRunningCmd) {
-              cmdStatus = 'running';
-            } else if (matchedGeneric?.status === 'DONE') {
-              cmdStatus = 'ok';
-            }
-
-            const cmdDuration = typeof matchedGeneric?.durationMs === 'number'
-              ? matchedGeneric.durationMs
-              : null;
-
-            for (const cop of tc.commandOps) {
-              const execItem = {
-                stepIndex: matchedGeneric ? matchedGeneric.stepIndex : st.stepIndex,
-                tsMs: matchedGeneric?.tsMs ?? st.tsMs ?? null,
-                program: cop.program,
-                command: cop.command,
-                cwd: cop.cwd,
-                durationMs: cmdDuration,
-                exitCode,
-                status: cmdStatus
-              };
-              commandExecutions.push(execItem);
-              if (matchedGeneric) {
-                genericLinkedCmdInfo.set(matchedGeneric.stepIndex, cop.program);
-              }
-            }
-          }
-
-          if (tc.subagentSpawn) {
-            stepEvents.push({
-              id: `subagent-${st.stepIndex}-${stepEvents.length}`,
-              type: 'subagent_spawn',
-              label: INSIGHTS_EVENT_LABELS.subagent_spawn,
-              tsMs: st.tsMs || now,
-              stepIndex: st.stepIndex,
-              generationIdx: st.generationIdx,
-              turnIndex: st.turnIndex,
-              severity: 'info',
-              summary: `派生子代理 ${tc.subagentSpawn.target}${tc.subagentSpawn.model ? ` (${tc.subagentSpawn.model})` : ''}`,
-              meta: {
-                tool: tc.subagentSpawn.tool,
-                target: tc.subagentSpawn.target,
-                model: tc.subagentSpawn.model || null
-              }
-            });
-          }
-        }
-      }
-
-      // 技能加载事件
-      if (st.tr?.skillLoads?.length > 0) {
-        for (const sk of st.tr.skillLoads) {
-          stepEvents.push({
-            id: `skill-${st.stepIndex}-${sk.skillName}`,
-            type: 'skill_load',
-            label: INSIGHTS_EVENT_LABELS.skill_load,
-            tsMs: st.tsMs || now,
-            stepIndex: st.stepIndex,
-            generationIdx: st.generationIdx,
-            turnIndex: st.turnIndex,
-            severity: 'info',
-            summary: `加载技能 ${sk.skillName}`,
-            meta: {
-              skillName: sk.skillName,
-              path: sk.path || null
-            }
-          });
-        }
-      }
-
-      // 压缩检查点事件
-      if (st.tr?.isCompaction || st.stepType === 'CHECKPOINT' || st.stepType === 'COMPACTION' || st.stepType === 'SUMMARY') {
-        stepEvents.push({
-          id: `compaction-${st.stepIndex}`,
-          type: 'compaction',
-          label: INSIGHTS_EVENT_LABELS.compaction,
-          tsMs: st.tsMs || now,
-          stepIndex: st.stepIndex,
-          generationIdx: st.generationIdx,
-          turnIndex: st.turnIndex,
-          severity: 'warn',
-          summary: st.tr?.summaryLine || '触发上下文压缩或检查点恢复'
-        });
-      }
-
-      // 会话设置变更事件
-      if (st.tr?.isSettingsChange) {
-        stepEvents.push({
-          id: `settings-${st.stepIndex}`,
-          type: 'settings_change',
-          label: INSIGHTS_EVENT_LABELS.settings_change,
-          tsMs: st.tsMs || now,
-          stepIndex: st.stepIndex,
-          generationIdx: st.generationIdx,
-          turnIndex: st.turnIndex,
-          severity: 'info',
-          summary: '会话运行设置或模型挡位发生变更'
-        });
-      }
-
-      // 用户图片附件同时计入 FileActivity
-      if (st.tr?.media?.length > 0) {
-        for (const m of st.tr.media) {
-          recordFileActivity({ path: m.path, images: 1 }, st.stepIndex, st.tsMs);
-        }
-      }
-    }
-
-    // 若无 USER_INPUT 且有多个 generation 且没有 transcript，为 DB-only 场景合理补齐 turnIndex
-    const hasExplicitUserInputs = mergedSteps.some((s) => s.stepType === 'USER_INPUT');
-    const stepByIdx = new Map(mergedSteps.map((s) => [s.stepIndex, s]));
-
-    // 补全文件活动 previewable 标记
-    const fileActivity = [...fileActivityMap.values()].map((item) => ({
-      ...item,
-      previewable: isPathPreviewCandidate(item.path, {
-        conversationId,
-        localWorkspacePath: wsInfo.localPath,
-        appRootDir,
-        bytes: safeStat(item.path)?.size || 0,
-        isImage: IMAGE_MIME_BY_EXT.has(extname(item.path).toLowerCase())
-      })
-    }));
-    fileActivity.sort((a, b) => (b.lastStepIndex - a.lastStepIndex) || (b.totalOps - a.totalOps));
-
-    // 汇总命令活动
-    const programMap = new Map();
-    let commandErrorCount = 0;
-    for (const exec of commandExecutions) {
-      if (exec.status === 'error') commandErrorCount += 1;
-      let prog = programMap.get(exec.program);
-      if (!prog) {
-        prog = {
-          program: exec.program,
-          count: 0,
-          errorCount: 0,
-          totalDurationMs: 0
-        };
-        programMap.set(exec.program, prog);
-      }
-      prog.count += 1;
-      if (exec.status === 'error') prog.errorCount += 1;
-      if (typeof exec.durationMs === 'number') {
-        prog.totalDurationMs += exec.durationMs;
-      }
-    }
-    const programs = [...programMap.values()]
-      .map((p) => ({ ...p, totalDurationMs: Math.round(p.totalDurationMs) }))
-      .sort((a, b) => (b.count - a.count) || (b.totalDurationMs - a.totalDurationMs));
-
-    // 统计模型切换、掉缓存归因及生成时间线步点
-    const genTimelinePoints = [];
-    const genEvents = [];
-    const modelsSeen = new Map();
-    let prevAnyModelKey = '';
-    let prevAnyModelLabel = '';
-    let prevAnyTsMs = null;
-    let prevStepCursorIdx = 0;
-    let prevGenTotalCtx = 0;
-    let prevGenTurnIdx = 0;
-
-    let totalUncachedInput = 0;
-    let totalCacheRead = 0;
-    let totalOutput = 0;
-    let totalThinking = 0;
-    let totalAnswer = 0;
-    let costInputUsd = 0;
-    let costCacheUsd = 0;
-    let costOutputUsd = 0;
-    let costTotalUsd = 0;
-    let unexpectedDrops = 0;
-    let unexpectedWasteUsd = 0;
-
-    let modelDurationMs = 0;
-    let ttftSum = 0;
-    let ttftCount = 0;
-    let streamingSum = 0;
-    let streamingCount = 0;
-
-    const runningCat = {
-      user: 0,
-      system: 0,
-      skills: 0,
-      thinking: 0,
-      answer: 0,
-      tools: 0,
-      media: 0
-    };
-
-    const localPrefix = safeEstimateLocalPrefix({
-      appDataDir,
-      localWorkspacePath: wsInfo.localPath
-    });
-
-    for (let gPos = 0; gPos < generations.length; gPos++) {
-      const gen = generations[gPos];
-      const stepIndices = Array.isArray(gen.stepIndices) ? gen.stepIndices : [];
-      const endStepIdx = stepIndices.length > 0 ? Math.max(...stepIndices) : null;
-      const plannerStepFromGen = stepIndices.find((sIdx) => stepByIdx.get(sIdx)?.stepType === 'PLANNER_RESPONSE');
-      const primaryStepIdx = plannerStepFromGen !== undefined
-        ? plannerStepFromGen
-        : (stepIndices.length > 0 ? Math.min(...stepIndices) : null);
-
-      let genTsMs = null;
-      for (const sIdx of stepIndices) {
-        const st = stepByIdx.get(sIdx);
-        if (st?.tsMs) genTsMs = Math.max(genTsMs || 0, st.tsMs);
-      }
-      if (!genTsMs && primaryStepIdx !== null) {
-        genTsMs = stepByIdx.get(primaryStepIdx)?.tsMs ?? null;
-      }
-      if (!genTsMs) {
-        genTsMs = prevAnyTsMs || statSqliteWatermark(dbPath)?.mtimeMs || now;
-      }
-
-      const modelKey = gen.normalizedModel || normalizeModelId(gen.modelName) || String(gen.modelName || 'unknown').toLowerCase();
-      const modelLabel = formatModelLabel(gen.modelName || modelKey) || gen.modelName || modelKey || '未知模型';
-
-      // 计算此 generation 对应的轮次号
-      let genTurnIndex = 1;
-      if (primaryStepIdx !== null && stepByIdx.has(primaryStepIdx)) {
-        const mappedTurn = stepByIdx.get(primaryStepIdx).turnIndex;
-        if (mappedTurn > 0) {
-          genTurnIndex = mappedTurn;
-        } else if (!hasExplicitUserInputs && !hasTranscript) {
-          genTurnIndex = gPos + 1;
-        } else {
-          genTurnIndex = Math.max(1, prevGenTurnIdx || 1);
-        }
-      } else if (!hasExplicitUserInputs && !hasTranscript) {
-        genTurnIndex = gPos + 1;
-      } else {
-        genTurnIndex = Math.max(1, prevGenTurnIdx || 1);
-      }
-      prevGenTurnIdx = genTurnIndex;
-
-      // 累加 token 与成本
-      totalUncachedInput += toSafeNonNegInt(gen.inputTokens);
-      totalCacheRead += toSafeNonNegInt(gen.cacheReadTokens);
-      totalOutput += toSafeNonNegInt(gen.outputTokens);
-      totalThinking += toSafeNonNegInt(gen.thinkingTokens);
-      totalAnswer += toSafeNonNegInt(gen.answerTokens);
-
-      const genCost = estimateUsageCostUsd({
-        inputTokens: gen.inputTokens,
-        cacheReadTokens: gen.cacheReadTokens,
-        outputTokens: gen.outputTokens,
-        model: gen.modelName || modelKey
-      });
-      costInputUsd += genCost.inputUsd;
-      costCacheUsd += genCost.cacheUsd;
-      costOutputUsd += genCost.outputUsd;
-      costTotalUsd += genCost.totalUsd;
-
-      // 累加模型耗时
-      if (typeof gen.ttftMs === 'number' && Number.isFinite(gen.ttftMs)) {
-        ttftSum += gen.ttftMs;
-        ttftCount += 1;
-      }
-      if (typeof gen.streamingMs === 'number' && Number.isFinite(gen.streamingMs)) {
-        streamingSum += gen.streamingMs;
-        streamingCount += 1;
-      }
-      if (typeof gen.ttftMs === 'number' || typeof gen.streamingMs === 'number') {
-        modelDurationMs += (typeof gen.ttftMs === 'number' ? gen.ttftMs : 0) +
-          (typeof gen.streamingMs === 'number' ? gen.streamingMs : 0);
-      } else if (primaryStepIdx !== null) {
-        const pStep = stepByIdx.get(primaryStepIdx);
-        if (typeof pStep?.durationMs === 'number') {
-          modelDurationMs += pStep.durationMs;
-        }
-      }
-
-      // 检测模型切换事件
-      if (prevAnyModelKey && modelKey && modelKey !== prevAnyModelKey) {
-        genEvents.push({
-          id: `model-switch-${gen.idx}`,
-          type: 'model_switch',
-          label: INSIGHTS_EVENT_LABELS.model_switch,
-          tsMs: genTsMs,
-          stepIndex: primaryStepIdx,
-          generationIdx: gen.idx,
-          turnIndex: genTurnIndex,
-          severity: 'info',
-          summary: `切换模型：${prevAnyModelLabel} -> ${modelLabel}`,
-          meta: {
-            fromModel: prevAnyModelKey,
-            toModel: modelKey
-          }
-        });
-      }
-
-      // 计算与上一次请求之间新并入上下文的各类别增量（区间 [prevStepCursorIdx, primaryStepIdx)）
-      const spanLimitIdx = primaryStepIdx !== null ? primaryStepIdx : Number.MAX_SAFE_INTEGER;
-      const deltaCat = {
-        user: 0,
-        system: 0,
-        skills: 0,
-        thinking: 0,
-        answer: 0,
-        tools: 0,
-        media: 0
-      };
-      const spanSignals = {
-        serverRestart: false,
-        compaction: false,
-        settingsChange: false,
-        hasNewImage: false
-      };
-      let spanUserSummary = '';
-      let spanPlannerTools = [];
-      let spanPlannerPreview = '';
-
-      if (primaryStepIdx !== null && stepByIdx.has(primaryStepIdx)) {
-        const plannerTr = stepByIdx.get(primaryStepIdx).tr;
-        if (plannerTr) {
-          spanPlannerTools = plannerTr.toolCalls.map((tc) => tc.name).filter(Boolean);
-          spanPlannerPreview = plannerTr.summaryLine;
-        }
-      }
-
-      for (const st of mergedSteps) {
-        if (st.stepIndex < prevStepCursorIdx || st.stepIndex >= spanLimitIdx) continue;
-        const tr = st.tr;
-        if (!tr) continue;
-        if (tr.isServerRestart) spanSignals.serverRestart = true;
-        if (tr.isCompaction) spanSignals.compaction = true;
-        if (tr.isSettingsChange) spanSignals.settingsChange = true;
-        if (st.stepType !== 'PLANNER_RESPONSE' && tr.media.length > 0) spanSignals.hasNewImage = true;
-        if (st.stepType === 'USER_INPUT' && !spanUserSummary && tr.summaryLine) {
-          spanUserSummary = tr.summaryLine;
-        }
-        accumulateStepCategories(runningCat, st, deltaCat);
-      }
-
-      if (primaryStepIdx !== null) {
-        prevStepCursorIdx = Math.max(prevStepCursorIdx, primaryStepIdx);
-      }
-
-      const totalCtxTokens = gen.providerInputTokens !== null
-        ? gen.providerInputTokens
-        : (gen.contextUsedTokens || (gen.inputTokens + gen.cacheReadTokens));
-      const deltaCtxTokens = gPos === 0 ? totalCtxTokens : (totalCtxTokens - prevGenTotalCtx);
-      prevGenTotalCtx = totalCtxTokens;
-
-      // 计算掉缓存检测与文件级归因
-      const isConversationFirstCall = gPos === 0 && modelsSeen.size === 0;
-      const prevModelState = modelsSeen.get(modelKey) || null;
-      const hitRatePct = totalCtxTokens > 0
-        ? Number(Math.min(100, Math.max(0, (gen.cacheReadTokens / totalCtxTokens) * 100)).toFixed(1))
-        : null;
-
-      if (!isConversationFirstCall && totalCtxTokens >= DEFAULT_MIN_DROP_CTX_TOKENS) {
-        const isFullDrop = gen.cacheReadTokens === 0;
-        const isSharpDrop = Boolean(
-          prevModelState &&
-          prevModelState.lastCtxTokens >= DEFAULT_MIN_DROP_CTX_TOKENS &&
-          gen.cacheReadTokens < prevModelState.lastCtxTokens * 0.7 &&
-          (gen.cacheReadTokens / totalCtxTokens) < 0.25
-        );
-
-        if (isFullDrop || isSharpDrop) {
-          if (!prevModelState) {
-            const attr = safeClassifyCacheDrop({
-              prevGen: null,
-              currGen: gen,
-              prevTsMs: prevAnyTsMs,
-              currTsMs: genTsMs,
-              minDropCtxTokens: DEFAULT_MIN_DROP_CTX_TOKENS
-            });
-            genEvents.push({
-              id: `cache-drop-${gen.idx}`,
-              type: 'cache_drop',
-              label: INSIGHTS_EVENT_LABELS.cache_drop,
-              tsMs: genTsMs,
-              stepIndex: primaryStepIdx,
-              generationIdx: gen.idx,
-              turnIndex: genTurnIndex,
-              severity: 'info',
-              summary: attr.detail || `${modelLabel} ${attr.label}`,
-              cause: attr.cause,
-              attribution: attr
-            });
-          } else {
-            const idleMinutes = prevModelState.lastRequestMs
-              ? Math.max(0, (genTsMs - prevModelState.lastRequestMs) / 60000)
-              : Infinity;
-            const modelSpanSignals = prevModelState.lastStepIdx !== null && prevModelState.lastStepIdx !== prevStepCursorIdx
-              ? collectSignalsBetweenSteps(mergedSteps, prevModelState.lastStepIdx, endStepIdx ?? primaryStepIdx)
-              : spanSignals;
-            const prefixChanges = safeFindPrefixChanges(
-              prevModelState.lastRequestMs || genTsMs - 60000,
-              genTsMs,
-              { dataDir, workspaceRoot: wsInfo.localPath || summary?.workspaceUris?.[0] || '' }
-            );
-            const attr = safeClassifyCacheDrop({
-              prevGen: prevModelState.lastGen,
-              currGen: gen,
-              prevTsMs: prevModelState.lastRequestMs,
-              currTsMs: genTsMs,
-              idleMinutes,
-              transcriptSignals: modelSpanSignals,
-              prefixChanges,
-              minDropCtxTokens: DEFAULT_MIN_DROP_CTX_TOKENS,
-              unexpectedDropMaxIdleMinutes: DEFAULT_UNEXPECTED_DROP_IDLE_MIN
-            });
-            const isExpected = EXPECTED_DROP_CAUSES.has(attr.cause);
-            if (!isExpected) {
-              unexpectedDrops += 1;
-              unexpectedWasteUsd = Number((unexpectedWasteUsd + (Number(attr.estimatedWasteUsd) || 0)).toFixed(4));
-            }
-            genEvents.push({
-              id: `cache-drop-${gen.idx}`,
-              type: 'cache_drop',
-              label: INSIGHTS_EVENT_LABELS.cache_drop,
-              tsMs: genTsMs,
-              stepIndex: primaryStepIdx,
-              generationIdx: gen.idx,
-              turnIndex: genTurnIndex,
-              severity: isExpected ? 'warn' : 'danger',
-              summary: attr.detail || `${attr.label}（命中率 ${hitRatePct ?? 0}%）`,
-              cause: attr.cause,
-              attribution: attr
-            });
-          }
-        }
-      }
-
-      // 构建当前步点的类别分布
-      const { byCategory } = normalizeCategorySnapshot(runningCat, totalCtxTokens, localPrefix.totalTokens);
-
-      const userSummaryText = spanUserSummary || (gPos === 0 ? '系统初始化或首轮上下文' : '继续工具执行与推理');
-      const responseSummaryText = spanPlannerTools.length > 0
-        ? `工具 ${spanPlannerTools.slice(0, 3).join(', ')}`
-        : (spanPlannerPreview || `输出 ${formatCompactCount(gen.outputTokens)} tok`);
-      const summaryLines = [
-        `User: ${truncateInlineText(userSummaryText, SUMMARY_LINE_LIMIT)}`,
-        `In: ${formatCompactCount(totalCtxTokens)} (cache ${hitRatePct ?? 0}%, ${deltaCtxTokens >= 0 ? '+' : ''}${formatCompactCount(deltaCtxTokens)})`,
-        `Response: ${truncateInlineText(responseSummaryText, SUMMARY_LINE_LIMIT)}`
-      ];
-
-      genTimelinePoints.push({
-        index: gPos,
-        turnIndex: genTurnIndex,
-        generationIdx: gen.idx,
-        stepIndex: primaryStepIdx,
-        stepIndices: [...stepIndices],
-        tsMs: genTsMs,
-        model: modelKey,
-        modelLabel,
-        totalCtxTokens,
-        deltaCtxTokens,
-        inputTokens: toSafeNonNegInt(gen.inputTokens),
-        cacheReadTokens: toSafeNonNegInt(gen.cacheReadTokens),
-        outputTokens: toSafeNonNegInt(gen.outputTokens),
-        thinkingTokens: toSafeNonNegInt(gen.thinkingTokens),
-        answerTokens: toSafeNonNegInt(gen.answerTokens),
-        cacheHitRatePct: hitRatePct,
-        estimatedCostUsd: genCost.totalUsd,
-        ttftMs: typeof gen.ttftMs === 'number' ? gen.ttftMs : null,
-        streamingMs: typeof gen.streamingMs === 'number' ? gen.streamingMs : null,
-        retries: toSafeNonNegInt(gen.retries),
-        byCategory,
-        deltaByCategory: deltaCat,
-        summaryLines,
-        events: []
-      });
-
-      // 末尾剩余步骤统一在循环外并入最终 composition 估算
-      prevAnyModelKey = modelKey;
-      prevAnyModelLabel = modelLabel;
-      prevAnyTsMs = genTsMs;
-      modelsSeen.set(modelKey, {
-        lastGen: gen,
-        lastRequestMs: genTsMs,
-        lastCtxTokens: totalCtxTokens,
-        lastStepIdx: endStepIdx ?? primaryStepIdx
-      });
-    }
-
-    // 处理最后一代起（>= prevStepCursorIdx）尚未纳入历史估算的步骤
-    for (const st of mergedSteps) {
-      if (st.stepIndex < prevStepCursorIdx) continue;
-      accumulateStepCategories(runningCat, st, null);
-    }
-
-    // 合并所有事件并排序，然后挂接到对应的 step timeline point
-    const allEvents = [...genEvents, ...stepEvents].sort((a, b) => {
-      if (a.tsMs !== b.tsMs) return a.tsMs - b.tsMs;
-      return (a.stepIndex ?? -1) - (b.stepIndex ?? -1);
-    });
-
-    const eventsByGenIdx = new Map();
-    const unattachedEvents = [];
-    for (const ev of allEvents) {
-      let targetGen = ev.generationIdx;
-      if (targetGen === null && ev.stepIndex !== null && stepToGenIdx.has(ev.stepIndex)) {
-        targetGen = stepToGenIdx.get(ev.stepIndex);
-      }
-      if (targetGen !== null) {
-        if (!eventsByGenIdx.has(targetGen)) eventsByGenIdx.set(targetGen, []);
-        eventsByGenIdx.get(targetGen).push(ev);
-      } else {
-        unattachedEvents.push(ev);
-      }
-    }
-    for (const pt of genTimelinePoints) {
-      pt.events = eventsByGenIdx.get(pt.generationIdx) || [];
-    }
-
-    // 根据粒度生成最终 timeline
-    let timeline;
-    if (safeGranularity === 'step') {
-      timeline = genTimelinePoints;
-      if (unattachedEvents.length > 0 && timeline.length > 0) {
-        timeline[0].events = [...unattachedEvents, ...timeline[0].events];
-      }
-    } else {
-      timeline = buildTurnTimelinePoints(genTimelinePoints, unattachedEvents);
-    }
-
-    // 构造 ContextBrowserStepSummary 列表
-    const stepsSummary = mergedSteps.map((st) => {
-      const tr = st.tr;
-      const toolNames = st.stepType === 'PLANNER_RESPONSE'
-        ? (tr?.toolCalls || []).map((tc) => tc.name).filter(Boolean)
-        : (genericLinkedTool.has(st.stepIndex) ? [genericLinkedTool.get(st.stepIndex)] : []);
-      const mediaCount = tr?.media?.length || 0;
-      const hasMedia = mediaCount > 0;
-      const skillLoads = tr?.skillLoads || [];
-      const gen = st.generationIdx !== null ? generations.find((g) => g.idx === st.generationIdx) : null;
-
-      const thinkingTok = st.stepType === 'PLANNER_RESPONSE'
-        ? (gen?.thinkingTokens || tr?.thinkingEstTokens || 0)
-        : 0;
-      const answerTok = st.stepType === 'PLANNER_RESPONSE'
-        ? (gen?.answerTokens || tr?.contentEstTokens || 0)
-        : 0;
-      const estTokens = tr
-        ? (tr.contentEstTokens + tr.thinkingEstTokens + tr.toolCallsEstTokens + mediaCount * MEDIA_FALLBACK_TOKENS)
-        : (st.stepType === 'PLANNER_RESPONSE' && gen ? toSafeNonNegInt(gen.outputTokens) : 0);
-
-      const category = mapStepCategory(st.stepType, {
-        hasMedia,
-        hasText: Boolean(tr?.hasText),
-        hasSkillLoad: skillLoads.length > 0,
-        thinkingTokens: thinkingTok,
-        answerTokens: answerTok,
-        hasToolCalls: toolNames.length > 0
-      });
-
-      const title = buildStepTitle(st.stepType, toolNames, hasMedia, skillLoads);
-      const preview = tr?.preview || (
-        genericLinkedCmdInfo.has(st.stepIndex)
-          ? `命令：${genericLinkedCmdInfo.get(st.stepIndex)}`
-          : title
-      );
-      const isCheckpointStep = st.stepType === 'CHECKPOINT' || st.stepType === 'COMPACTION' || st.stepType === 'SUMMARY';
-      const deltaTokens = isCheckpointStep ? -Math.max(0, estTokens) : estTokens;
-
-      const item = {
-        stepIndex: st.stepIndex,
-        turnIndex: st.turnIndex,
-        generationIdx: st.generationIdx,
-        stepType: st.stepType,
-        category,
-        status: st.status,
-        tsMs: st.tsMs,
-        durationMs: st.durationMs,
-        role: mapStepRole(st.stepType),
-        title,
-        preview,
-        estimatedTokens: estTokens,
-        deltaTokens,
-        thinkingTokens: thinkingTok,
-        answerTokens: answerTok,
-        hasMedia,
-        mediaCount,
-        hasError: Boolean(st.dbStep?.hasError || tr?.hasError || st.status === 'ERROR'),
-        hasTruncatedContent: Boolean(tr?.hasTruncatedContent),
-        hasFullDetail: Boolean(tr && (!tr.hasTruncatedContent || hasFullTranscript))
-      };
-      if (toolNames.length > 0) {
-        item.toolName = toolNames[0];
-        item.toolNames = toolNames;
-      }
-      return item;
-    });
-
-    // 汇总耗时（严格先判 typeof durationMs === 'number'）
-    let toolDurationMs = 0;
-    let totalStepDurationMs = 0;
-    for (const st of mergedSteps) {
-      if (typeof st.durationMs === 'number' && Number.isFinite(st.durationMs)) {
-        totalStepDurationMs += st.durationMs;
-        if (st.stepType === 'GENERIC') {
-          toolDurationMs += st.durationMs;
-        }
-      }
-    }
-    const totalDurationMs = Math.round(Math.max(totalStepDurationMs, modelDurationMs + toolDurationMs));
-
-    // 计算 Meta
-    const firstTs = mergedSteps.find((s) => s.tsMs !== null)?.tsMs ?? (genTimelinePoints[0]?.tsMs ?? null);
-    const lastStepTs = [...mergedSteps].reverse().find((s) => s.tsMs !== null)?.tsMs ?? null;
-    const lastGenTs = genTimelinePoints.length > 0 ? genTimelinePoints[genTimelinePoints.length - 1].tsMs : null;
-    const lastActiveMs = Math.max(lastStepTs || 0, lastGenTs || 0, summary?.lastModifiedMs || 0) || null;
-
-    const latestGen = [...generations].reverse().find((g) => (g.providerInputTokens ?? 0) > 0 || (g.contextUsedTokens ?? 0) > 0) ||
-      generations[generations.length - 1] || null;
-    const latestModel = latestGen?.normalizedModel || normalizeModelId(latestGen?.modelName || '') || latestGen?.modelName || '';
-    const latestModelLabel = formatModelLabel(latestGen?.modelName || latestModel) || latestGen?.modelName || latestModel || '';
-
-    const meta = {
+    const fullDetail = buildSessionDetailFromTranscript({
       conversationId,
-      title: summary?.title || mergedSteps.find((s) => s.stepType === 'USER_INPUT')?.tr?.summaryLine || conversationId,
-      workspaceName: wsInfo.name,
-      workspacePath: wsInfo.path,
-      workspaceUris: summary?.workspaceUris || [],
-      model: latestModel,
-      modelLabel: latestModelLabel,
-      status: summary?.status || (mergedSteps[mergedSteps.length - 1]?.status || 'IDLE'),
-      isRunning: Boolean(summary?.isRunning),
-      isChild: Boolean(summary && (summary.parentConversationId || summary.agentName)),
-      agentName: summary?.agentName || '',
-      parentConversationId: summary?.parentConversationId || '',
-      createdAtMs: firstTs,
-      lastActiveMs,
-      childCount
-    };
-
-    // 计算 Stats
-    const totalInputTokens = totalUncachedInput + totalCacheRead;
-    const turnsFromSteps = mergedSteps.reduce((maxT, s) => Math.max(maxT, s.turnIndex), 0);
-    const turnsCount = Math.max(
-      turnsFromSteps,
-      (!hasExplicitUserInputs && !hasTranscript) ? generations.length : (generations.length > 0 || mergedSteps.length > 0 ? 1 : 0)
-    );
-    const stats = {
-      turnsCount,
-      generationsCount: generations.length,
-      stepsCount: mergedSteps.length || summary?.stepCount || 0,
-      estimatedCostUsd: Number(costTotalUsd.toFixed(6)),
-      costBreakdown: {
-        inputUsd: Number(costInputUsd.toFixed(6)),
-        cacheUsd: Number(costCacheUsd.toFixed(6)),
-        outputUsd: Number(costOutputUsd.toFixed(6)),
-        totalUsd: Number(costTotalUsd.toFixed(6))
-      },
-      totalInputTokens,
-      uncachedInputTokens: totalUncachedInput,
-      cacheReadTokens: totalCacheRead,
-      outputTokens: totalOutput,
-      thinkingTokens: totalThinking,
-      answerTokens: totalAnswer,
-      cacheHitRatePct: totalInputTokens > 0
-        ? Number(Math.min(100, Math.max(0, (totalCacheRead / totalInputTokens) * 100)).toFixed(1))
-        : null,
-      unexpectedDrops,
-      unexpectedWasteUsd,
-      totalDurationMs,
-      modelDurationMs: Math.round(modelDurationMs),
-      toolDurationMs: Math.round(toolDurationMs),
-      avgTtftMs: ttftCount > 0 ? Math.round(ttftSum / ttftCount) : null,
-      avgStreamingMs: streamingCount > 0 ? Math.round(streamingSum / streamingCount) : null
-    };
-
-    // 计算 Composition（服务端权威总量 + 静态前缀拆本机规则与宿主底座）
-    let contextMaxTokens = 0;
-    for (let i = generations.length - 1; i >= 0; i--) {
-      if (generations[i].contextMaxTokens > 0) {
-        contextMaxTokens = generations[i].contextMaxTokens;
-        break;
-      }
-    }
-    const authoritativeRaw = latestGen
-      ? (latestGen.providerInputTokens !== null && latestGen.providerInputTokens > 0
-          ? latestGen.providerInputTokens
-          : toSafeNonNegInt(latestGen.contextUsedTokens))
-      : 0;
-
-    // 复制并按需缩放历史估算，确保历史分布之和不超过权威总量
-    const rawHistorySum = Object.values(runningCat).reduce((a, b) => a + b, 0);
-    const authoritativeUsedTokens = authoritativeRaw > 0 ? authoritativeRaw : rawHistorySum;
-    const {
-      scaled: scaledHistory,
-      staticPrefixTotalTokens,
-      localPrefixTokens,
-      hostPrefixTokens
-    } = normalizeCategorySnapshot(runningCat, authoritativeUsedTokens, localPrefix.totalTokens);
-    const effectiveStaticPrefixTotal = authoritativeRaw > 0 ? staticPrefixTotalTokens : 0;
-    const effectiveLocalPrefix = authoritativeRaw > 0 ? localPrefixTokens : 0;
-    const effectiveHostPrefix = authoritativeRaw > 0 ? hostPrefixTokens : 0;
-    const freeTokens = contextMaxTokens > 0 ? Math.max(0, contextMaxTokens - authoritativeUsedTokens) : 0;
-    const shareDenom = contextMaxTokens > 0
-      ? Math.max(contextMaxTokens, authoritativeUsedTokens)
-      : Math.max(1, authoritativeUsedTokens);
-
-    const localKindChildren = [];
-    const kindLabels = {
-      rule: '规则文件',
-      skill: '技能目录摘要',
-      plugin: '插件配置清单',
-      mcp: 'MCP 服务配置'
-    };
-    const rawTotalLocalPrefix = toSafeNonNegInt(localPrefix.totalTokens);
-    if (effectiveLocalPrefix > 0 && rawTotalLocalPrefix > 0) {
-      if (effectiveLocalPrefix < rawTotalLocalPrefix) {
-        const scaledItems = [];
-        let assigned = 0;
-        let maxIdx = -1;
-        let maxTok = -1;
-        for (const [kKind, label] of Object.entries(kindLabels)) {
-          const kTok = toSafeNonNegInt(localPrefix.byKind?.[kKind]?.tokens);
-          if (kTok <= 0) continue;
-          const scaled = Math.floor((kTok / rawTotalLocalPrefix) * effectiveLocalPrefix);
-          assigned += scaled;
-          scaledItems.push({ label, tokens: scaled, rawTokens: kTok });
-          if (kTok > maxTok) {
-            maxTok = kTok;
-            maxIdx = scaledItems.length - 1;
-          }
-        }
-        const remainder = effectiveLocalPrefix - assigned;
-        if (remainder > 0 && maxIdx >= 0) {
-          scaledItems[maxIdx].tokens += remainder;
-        }
-        for (const item of scaledItems) {
-          if (item.tokens > 0) {
-            localKindChildren.push({ label: item.label, tokens: item.tokens });
-          }
-        }
-      } else {
-        for (const [kKind, label] of Object.entries(kindLabels)) {
-          const kTok = toSafeNonNegInt(localPrefix.byKind?.[kKind]?.tokens);
-          if (kTok > 0) {
-            localKindChildren.push({ label, tokens: kTok });
-          }
-        }
-      }
-    }
-
-    const tokenBySegmentKey = {
-      prefixLocal: effectiveLocalPrefix,
-      prefixHost: effectiveHostPrefix,
-      user: scaledHistory.user,
-      system: scaledHistory.system,
-      skills: scaledHistory.skills,
-      thinking: scaledHistory.thinking,
-      answer: scaledHistory.answer,
-      tools: scaledHistory.tools,
-      media: scaledHistory.media,
-      free: freeTokens
-    };
-
-    const segments = CONTEXT_CATEGORY_META.map((catMeta) => {
-      const tokens = toSafeNonNegInt(tokenBySegmentKey[catMeta.key]);
-      const seg = {
-        key: catMeta.key,
-        label: catMeta.label,
-        tone: catMeta.tone,
-        tokens,
-        sharePct: shareDenom > 0 ? Number(((tokens / shareDenom) * 100).toFixed(1)) : 0,
-        estimated: catMeta.key !== 'free'
-      };
-      if (catMeta.key === 'prefixLocal') {
-        seg.detail = '本机规则、技能目录与插件/MCP 静态前缀（磁盘估算）';
-        if (localKindChildren.length > 0) seg.children = localKindChildren;
-      } else if (catMeta.key === 'prefixHost') {
-        seg.detail = '宿主内置底座（服务端权威总量减去历史与本机前缀后的余量，不估算不可见原文）';
-      }
-      return seg;
+      appRootDir,
+      dbPath,
+      dataDir,
+      appDataDir,
+      safeGranularity,
+      available,
+      summary,
+      childCount,
+      wsInfo,
+      dbSteps,
+      initialGenerations,
+      transcript,
+      hasTranscript,
+      hasFullTranscript,
+      now
     });
 
-    let nativeBreakdown = [];
-    for (let i = generations.length - 1; i >= 0; i--) {
-      if (Array.isArray(generations[i].contextCategories) && generations[i].contextCategories.length > 0) {
-        nativeBreakdown = generations[i].contextCategories;
-        break;
-      }
+    setLruEntryInMap(FULL_SESSION_LRU_CACHE, fullCacheKey, cacheStamp, fullDetail);
+    return { full: fullDetail, cacheStamp, fullCacheKey, available };
+  } catch {
+    return buildEmptySessionResponse(available);
+  }
+}
+
+function sliceTailAlignedToGroup(arr, cap, getKey) {
+  if (!Array.isArray(arr) || arr.length === 0 || cap <= 0) return [];
+  let idx = Math.max(0, arr.length - cap);
+  if (idx > 0 && getKey(arr[idx - 1]) === getKey(arr[idx])) {
+    const splitKey = getKey(arr[idx]);
+    while (idx < arr.length && getKey(arr[idx]) === splitKey) {
+      idx += 1;
     }
+  }
+  return idx < arr.length ? arr.slice(idx) : [];
+}
 
-    const composition = {
-      authoritativeUsedTokens,
-      contextMaxTokens,
-      fillPct: contextMaxTokens > 0
-        ? Number(Math.min(100, Math.max(0, (authoritativeUsedTokens / contextMaxTokens) * 100)).toFixed(1))
-        : null,
-      staticPrefixTotalTokens: effectiveStaticPrefixTotal,
-      localPrefixTokens: effectiveLocalPrefix,
-      hostPrefixTokens: effectiveHostPrefix,
-      segments,
-      localPrefixFiles: localPrefix.files,
-      nativeBreakdown
-    };
+/**
+ * 对全量会话明细执行首屏尾部窗口投影与 4MB 强制体积守卫，绝不修改原全量缓存对象
+ */
+function projectWindowedSessionResponse(
+  fullDetail,
+  {
+    maxSteps = DEFAULT_MAX_STEPS_WINDOW,
+    maxEvents = DEFAULT_MAX_EVENTS_WINDOW,
+    maxCommands = DEFAULT_MAX_COMMANDS_WINDOW,
+    maxOpsPerFile = DEFAULT_MAX_OPS_PER_FILE_WINDOW,
+    maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES
+  } = {}
+) {
+  if (!fullDetail || !fullDetail.found) {
+    return fullDetail || buildEmptySessionResponse();
+  }
 
-    const response = {
-      schemaVersion: INSIGHTS_SCHEMA_VERSION,
+  const safeMaxSteps = clampInt(maxSteps, DEFAULT_MAX_STEPS_WINDOW, 1, 50_000);
+  const safeMaxEvents = clampInt(maxEvents, DEFAULT_MAX_EVENTS_WINDOW, 1, 50_000);
+  const safeMaxCommands = clampInt(maxCommands, DEFAULT_MAX_COMMANDS_WINDOW, 0, 50_000);
+  const safeMaxOpsPerFile = clampInt(maxOpsPerFile, DEFAULT_MAX_OPS_PER_FILE_WINDOW, 0, 200);
+  const rawMaxBytes = Number(maxResponseBytes);
+  const safeMaxBytes = Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1024
+    ? Math.floor(rawMaxBytes)
+    : DEFAULT_MAX_RESPONSE_BYTES;
+
+  const fullSteps = Array.isArray(fullDetail.steps) ? fullDetail.steps : [];
+  const fullEvents = Array.isArray(fullDetail.events) ? fullDetail.events : [];
+  const fullCommands = Array.isArray(fullDetail.commandActivity?.executions) ? fullDetail.commandActivity.executions : [];
+  const fullFiles = Array.isArray(fullDetail.fileActivity) ? fullDetail.fileActivity : [];
+
+  let steps = fullSteps.slice(-safeMaxSteps).map((s) => (
+    typeof s.preview === 'string' && s.preview.length > STEP_WINDOW_PREVIEW_LIMIT
+      ? { ...s, preview: truncateInlineText(s.preview, STEP_WINDOW_PREVIEW_LIMIT) }
+      : { ...s }
+  ));
+  const evCursor = (e) => (typeof e?.stepIndex === 'number' ? e.stepIndex : -1);
+  const cmdCursor = (c) => c.stepIndex;
+
+  let events = [];
+  if (safeMaxEvents > 0 && fullEvents.length > 0) {
+    let evStart = Math.max(0, fullEvents.length - safeMaxEvents);
+    while (evStart > 0 && evCursor(fullEvents[evStart - 1]) === evCursor(fullEvents[evStart])) {
+      evStart -= 1;
+    }
+    events = fullEvents.slice(evStart).map((ev) => ({ ...ev }));
+  }
+  let executions = [];
+  if (safeMaxCommands > 0 && fullCommands.length > 0) {
+    let cmdStart = Math.max(0, fullCommands.length - safeMaxCommands);
+    while (cmdStart > 0 && cmdCursor(fullCommands[cmdStart - 1]) === cmdCursor(fullCommands[cmdStart])) {
+      cmdStart -= 1;
+    }
+    executions = fullCommands.slice(cmdStart).map((c) => (
+      typeof c.outputPreview === 'string' && c.outputPreview.length > DEFAULT_COMMAND_OUTPUT_WINDOW_CHARS
+        ? { ...c, outputPreview: c.outputPreview.slice(0, DEFAULT_COMMAND_OUTPUT_WINDOW_CHARS) }
+        : { ...c }
+    ));
+  }
+  let attention = (fullDetail.commandActivity?.attention || []).map((c) => (
+    typeof c.outputPreview === 'string' && c.outputPreview.length > DEFAULT_COMMAND_OUTPUT_WINDOW_CHARS
+      ? { ...c, outputPreview: c.outputPreview.slice(0, DEFAULT_COMMAND_OUTPUT_WINDOW_CHARS) }
+      : { ...c }
+  ));
+  let fileActivity = fullFiles.map((f) => ({
+    ...f,
+    operations: safeMaxOpsPerFile > 0 && Array.isArray(f.operations)
+      ? f.operations.slice(-safeMaxOpsPerFile)
+      : []
+  }));
+  let timeline = (fullDetail.timeline || []).map((pt) => ({
+    ...pt,
+    summaryLines: Array.isArray(pt.summaryLines) ? [...pt.summaryLines] : [],
+    events: Array.isArray(pt.events) ? [...pt.events] : [],
+    milestones: Array.isArray(pt.milestones) ? [...pt.milestones] : [],
+    stepIndices: Array.isArray(pt.stepIndices) ? [...pt.stepIndices] : [],
+    deltaByCategory: pt.deltaByCategory && typeof pt.deltaByCategory === 'object' ? { ...pt.deltaByCategory } : {}
+  }));
+  const stats = {
+    ...fullDetail.stats,
+    toolSummary: Array.isArray(fullDetail.stats?.toolSummary) ? [...fullDetail.stats.toolSummary] : [],
+    timingSpans: Array.isArray(fullDetail.stats?.timingSpans) ? [...fullDetail.stats.timingSpans] : []
+  };
+  const composition = { ...fullDetail.composition };
+  let programs = Array.isArray(fullDetail.commandActivity?.programs) ? [...fullDetail.commandActivity.programs] : [];
+
+  const assemblePayload = (payloadTrimmed, bytesEstimate = 0) => {
+    const stepsTruncated = steps.length < fullSteps.length;
+    const stepsNextBefore = stepsTruncated && steps.length > 0 ? steps[0].stepIndex : null;
+    const eventsTruncated = events.length < fullEvents.length;
+    const commandsTruncated = executions.length < fullCommands.length;
+    return {
+      schemaVersion: fullDetail.schemaVersion,
       found: true,
-      meta,
+      meta: fullDetail.meta,
       stats,
       composition,
       timeline,
-      events: allEvents,
-      steps: stepsSummary,
+      events,
+      steps,
       fileActivity,
       commandActivity: {
-        totalCommands: commandExecutions.length,
-        errorCount: commandErrorCount,
+        totalCommands: fullDetail.commandActivity.totalCommands,
+        errorCount: fullDetail.commandActivity.errorCount,
+        slowCount: fullDetail.commandActivity.slowCount,
+        backgroundCount: fullDetail.commandActivity.backgroundCount,
+        attention,
         programs,
-        executions: commandExecutions
+        executions
       },
-      available
+      available: fullDetail.available,
+      pagination: {
+        stepsTotal: fullSteps.length,
+        stepsTruncated,
+        stepsNextBefore,
+        eventsTotal: fullEvents.length,
+        eventsTruncated,
+        commandsTotal: fullCommands.length,
+        commandsTruncated,
+        filesTotal: fullFiles.length,
+        payloadTrimmed,
+        responseBytesEstimate: bytesEstimate
+      }
+    };
+  };
+
+  const effectiveLimit = Math.max(512, safeMaxBytes - 16);
+  const estimatePlaceholder = Math.max(99_999_999, safeMaxBytes);
+  let payload = assemblePayload(false, estimatePlaceholder);
+  let bytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+  let budgetTrimmed = false;
+
+  if (bytes > effectiveLimit) {
+    budgetTrimmed = true;
+    const measure = () => {
+      payload = assemblePayload(true, estimatePlaceholder);
+      bytes = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+      return bytes;
     };
 
-    setLruEntry(cacheKey, cacheStamp, response);
+    // 阶段 1：清空命令 outputPreview 并逐步收缩 commandActivity.executions
+    for (const c of executions) c.outputPreview = '';
+    for (const c of attention) c.outputPreview = '';
+    if (measure() > effectiveLimit && executions.length > 0) {
+      for (const cap of [Math.floor(executions.length / 2), 60, 20, 0]) {
+        if (executions.length > cap) {
+          executions = sliceTailAlignedToGroup(executions, cap, cmdCursor);
+          if (measure() <= effectiveLimit || executions.length === 0) break;
+        }
+      }
+    }
+    if (bytes > effectiveLimit && attention.length > 0) {
+      attention = attention.slice(0, 4);
+      if (measure() > effectiveLimit) {
+        attention = [];
+        measure();
+      }
+    }
+
+    // 阶段 2：裁剪 fileActivity[i].operations
+    if (bytes > effectiveLimit) {
+      for (const f of fileActivity) {
+        if (f.operations.length > 5) f.operations = f.operations.slice(-5);
+      }
+      if (measure() > effectiveLimit) {
+        for (const f of fileActivity) f.operations = [];
+        if (measure() > effectiveLimit && fileActivity.length > 100) {
+          fileActivity = fileActivity.slice(0, 100);
+          measure();
+        }
+      }
+    }
+
+    // 阶段 3：收窄 steps 尾部数量（常规最低保底 80 条；若极小测试预算仍超限再缩减 preview）
+    if (bytes > effectiveLimit) {
+      const floorCount = Math.min(steps.length, MIN_BUDGET_STEPS_FLOOR);
+      while (steps.length > floorCount && bytes > effectiveLimit) {
+        const nextLen = Math.max(floorCount, Math.floor(steps.length / 2));
+        if (nextLen >= steps.length) break;
+        steps = steps.slice(-nextLen);
+        measure();
+      }
+      if (bytes > effectiveLimit) {
+        steps = steps.map((s) => ({
+          ...s,
+          preview: truncateInlineText(s.preview, 64)
+        }));
+        measure();
+      }
+    }
+
+    // 阶段 4：精简 timeline[].summaryLines / timeline[].events 与 events 尾部数量
+    if (bytes > effectiveLimit) {
+      for (const pt of timeline) {
+        pt.summaryLines = [];
+        pt.events = [];
+      }
+      events = events.map((ev) => {
+        const slim = { ...ev };
+        if (slim.attribution && Array.isArray(slim.attribution.changedFiles) && slim.attribution.changedFiles.length > 0) {
+          slim.attribution = { ...slim.attribution, changedFiles: [] };
+        }
+        if (Array.isArray(slim.changedFiles)) {
+          delete slim.changedFiles;
+        }
+        return slim;
+      });
+      if (measure() > effectiveLimit && events.length > 0) {
+        for (const cap of [Math.floor(events.length / 2), 50, 20, 0]) {
+          if (events.length > cap) {
+            events = sliceTailAlignedToGroup(events, cap, evCursor);
+            if (measure() <= effectiveLimit || events.length === 0) break;
+          }
+        }
+      }
+    }
+
+    // 阶段 5：精简 stats.timingSpans 与大体积前缀文件明细分片
+    if (bytes > effectiveLimit) {
+      if (Array.isArray(stats.timingSpans) && stats.timingSpans.length > 80) {
+        stats.timingSpans = stats.timingSpans.slice(-80);
+        measure();
+      }
+      if (bytes > effectiveLimit) {
+        stats.timingSpans = [];
+        composition.localPrefixFiles = [];
+        composition.nativeBreakdown = [];
+        measure();
+      }
+      // 极端极小预算兜底：在阶段 5 仍超限时才继续压低 steps 保底线
+      while (bytes > effectiveLimit && steps.length > 10) {
+        steps = steps.slice(-Math.max(10, Math.floor(steps.length / 2)));
+        measure();
+      }
+    }
+
+    // 阶段 6：高密 timeline / fileActivity / steps / toolSummary / programs 终态收敛（不改 stats 全量统计值与 composition 权威数值）
+    if (bytes > effectiveLimit) {
+      for (const pt of timeline) {
+        pt.milestones = [];
+        pt.deltaByCategory = {};
+        pt.stepIndices = pt.stepIndex !== null ? [pt.stepIndex] : [];
+      }
+      measure();
+
+      while (bytes > effectiveLimit && timeline.length > 0) {
+        const nextLen = timeline.length <= 1 ? 0 : Math.floor(timeline.length / 2);
+        timeline = nextLen > 0 ? timeline.slice(-nextLen) : [];
+        measure();
+      }
+      while (bytes > effectiveLimit && fileActivity.length > 0) {
+        const nextLen = fileActivity.length <= 1 ? 0 : Math.floor(fileActivity.length / 2);
+        fileActivity = nextLen > 0 ? fileActivity.slice(0, nextLen) : [];
+        measure();
+      }
+      while (bytes > effectiveLimit && steps.length > 0) {
+        const nextLen = steps.length <= 1 ? 0 : Math.floor(steps.length / 2);
+        steps = nextLen > 0 ? steps.slice(-nextLen) : [];
+        measure();
+      }
+      while (bytes > effectiveLimit && stats.toolSummary.length > 0) {
+        const nextLen = stats.toolSummary.length <= 1 ? 0 : Math.floor(stats.toolSummary.length / 2);
+        stats.toolSummary = nextLen > 0 ? stats.toolSummary.slice(0, nextLen) : [];
+        measure();
+      }
+      while (bytes > effectiveLimit && programs.length > 0) {
+        const nextLen = programs.length <= 1 ? 0 : Math.floor(programs.length / 2);
+        programs = nextLen > 0 ? programs.slice(0, nextLen) : [];
+        measure();
+      }
+    }
+  }
+
+  payload = assemblePayload(budgetTrimmed, estimatePlaceholder);
+  payload.pagination.responseBytesEstimate = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+  payload.pagination.responseBytesEstimate = Buffer.byteLength(JSON.stringify(payload), 'utf8');
+  return payload;
+}
+
+/**
+ * 读取并解析单会话完整明细（含 Stats / Composition / Timeline / Events / Steps / FileActivity / CommandActivity）
+ * 默认对首屏明细数组执行安全尾部窗口与 4MB 体积守卫，全量统计精准不变
+ */
+export function readSessionDetail(
+  conversationId,
+  {
+    dataDir,
+    appDataDir,
+    granularity = 'turn',
+    forceRefresh = false,
+    now = Date.now(),
+    maxSteps = DEFAULT_MAX_STEPS_WINDOW,
+    maxEvents = DEFAULT_MAX_EVENTS_WINDOW,
+    maxCommands = DEFAULT_MAX_COMMANDS_WINDOW,
+    maxOpsPerFile = DEFAULT_MAX_OPS_PER_FILE_WINDOW,
+    maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES
+  } = {}
+) {
+  const safeGranularity = granularity === 'step' ? 'step' : 'turn';
+  if (!isSafeConversationId(conversationId)) {
+    return buildEmptySessionResponse();
+  }
+
+  const appRootDir = getAntigravityRoot(appDataDir);
+  const dbPath = join(appRootDir, 'conversations', `${conversationId}.db`);
+  const transcriptPath = join(appRootDir, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+  const fullTranscriptPath = join(appRootDir, 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
+  const summariesPath = join(appRootDir, 'conversation_summaries.db');
+  const prefixFpPath = join(getPluginDataDir(dataDir), 'prefix-fingerprints.json');
+
+  const hasDb = existsSync(dbPath);
+  const hasTranscript = existsSync(transcriptPath);
+  const hasFullTranscript = existsSync(fullTranscriptPath);
+  const available = { hasDb, hasTranscript, hasFullTranscript };
+
+  if (!hasDb && !hasTranscript) {
+    return buildEmptySessionResponse(available);
+  }
+
+  const windowTag = `${maxSteps}:${maxEvents}:${maxCommands}:${maxOpsPerFile}:${maxResponseBytes}`;
+  const cacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}::${windowTag}`;
+  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}`;
+  if (!forceRefresh) {
+    const cached = getLruEntryFromMap(SESSION_LRU_CACHE, cacheKey, cacheStamp);
+    if (cached) return cached;
+  }
+
+  const fullRes = readFullSessionDetail(conversationId, {
+    dataDir,
+    appDataDir,
+    granularity: safeGranularity,
+    forceRefresh,
+    now
+  });
+  if (!fullRes || !fullRes.full || !fullRes.full.found) {
+    return fullRes && fullRes.found === false ? fullRes : buildEmptySessionResponse(available);
+  }
+
+  const response = projectWindowedSessionResponse(fullRes.full, {
+    maxSteps,
+    maxEvents,
+    maxCommands,
+    maxOpsPerFile,
+    maxResponseBytes
+  });
+
+  setLruEntryInMap(SESSION_LRU_CACHE, cacheKey, fullRes.cacheStamp || cacheStamp, response);
+  return response;
+}
+
+/**
+ * 异步读取单会话明细：大转录本（> 4MB）自动经由冷读内存门禁与后台 Worker 线程折叠，异常时 Fail-Open 回退主线程
+ */
+export async function readSessionDetailAsync(
+  conversationId,
+  {
+    dataDir,
+    appDataDir,
+    granularity = 'turn',
+    forceRefresh = false,
+    now = Date.now(),
+    maxSteps = DEFAULT_MAX_STEPS_WINDOW,
+    maxEvents = DEFAULT_MAX_EVENTS_WINDOW,
+    maxCommands = DEFAULT_MAX_COMMANDS_WINDOW,
+    maxOpsPerFile = DEFAULT_MAX_OPS_PER_FILE_WINDOW,
+    maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES,
+    thresholdBytes,
+    gate = DEFAULT_COLD_READ_GATE,
+    priority = 'foreground'
+  } = {}
+) {
+  const safeGranularity = granularity === 'step' ? 'step' : 'turn';
+  if (!isSafeConversationId(conversationId)) {
+    return buildEmptySessionResponse();
+  }
+
+  const appRootDir = getAntigravityRoot(appDataDir);
+  const dbPath = join(appRootDir, 'conversations', `${conversationId}.db`);
+  const transcriptPath = join(appRootDir, 'brain', conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+  const fullTranscriptPath = join(appRootDir, 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
+  const summariesPath = join(appRootDir, 'conversation_summaries.db');
+  const prefixFpPath = join(getPluginDataDir(dataDir), 'prefix-fingerprints.json');
+
+  const hasDb = existsSync(dbPath);
+  const hasTranscript = existsSync(transcriptPath);
+  const hasFullTranscript = existsSync(fullTranscriptPath);
+  const available = { hasDb, hasTranscript, hasFullTranscript };
+
+  if (!hasDb && !hasTranscript) {
+    return buildEmptySessionResponse(available);
+  }
+
+  const windowTag = `${maxSteps}:${maxEvents}:${maxCommands}:${maxOpsPerFile}:${maxResponseBytes}`;
+  const cacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}::${windowTag}`;
+  const fullCacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}`;
+  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}`;
+
+  if (!forceRefresh) {
+    const cached = getLruEntryFromMap(SESSION_LRU_CACHE, cacheKey, cacheStamp);
+    if (cached) return cached;
+    const fullCached = getLruEntryFromMap(FULL_SESSION_LRU_CACHE, fullCacheKey, cacheStamp);
+    if (fullCached && fullCached.found) {
+      const response = projectWindowedSessionResponse(fullCached, {
+        maxSteps,
+        maxEvents,
+        maxCommands,
+        maxOpsPerFile,
+        maxResponseBytes
+      });
+      setLruEntryInMap(SESSION_LRU_CACHE, cacheKey, cacheStamp, response);
+      return response;
+    }
+  }
+
+  try {
+    const summary = readConversationSummaries({ appDataDir, conversationIds: [conversationId] })[0] || null;
+    const childCount = readConversationChildCounts([conversationId], { appDataDir }).get(conversationId) || 0;
+    const wsInfo = selectPreferredWorkspace(summary);
+
+    const dbSteps = hasDb ? readConversationSteps(conversationId, { appDataDir, includePayload: false }) : [];
+    const initialGenerations = hasDb ? readConversationGenerations(conversationId, { appDataDir }) : [];
+
+    let transcript = { entries: [], byStepIndex: new Map() };
+    let transcriptGated = false;
+    if (hasTranscript) {
+      const foldedRes = await foldLargeTranscriptIfNeeded(transcriptPath, {
+        thresholdBytes,
+        maxLineBytes: MAX_JSONL_LINE_BYTES,
+        gate,
+        priority
+      });
+      if (foldedRes.ok) {
+        transcript = hydrateFoldedTranscriptEntries(foldedRes.entries, {
+          localWorkspacePath: wsInfo.localPath,
+          appRootDir,
+          conversationId
+        });
+      } else if (foldedRes.fallbackReason === 'cold_read_gated') {
+        transcriptGated = true;
+        if (!hasDb) {
+          return buildEmptySessionResponse(available);
+        }
+      } else {
+        transcript = readTranscriptLightweight(transcriptPath, {
+          localWorkspacePath: wsInfo.localPath,
+          appRootDir,
+          conversationId
+        });
+      }
+    }
+
+    const fullDetail = buildSessionDetailFromTranscript({
+      conversationId,
+      appRootDir,
+      dbPath,
+      dataDir,
+      appDataDir,
+      safeGranularity,
+      available,
+      summary,
+      childCount,
+      wsInfo,
+      dbSteps,
+      initialGenerations,
+      transcript,
+      hasTranscript: hasTranscript && !transcriptGated,
+      hasFullTranscript,
+      now
+    });
+
+    if (!transcriptGated) {
+      setLruEntryInMap(FULL_SESSION_LRU_CACHE, fullCacheKey, cacheStamp, fullDetail);
+    }
+    const response = projectWindowedSessionResponse(fullDetail, {
+      maxSteps,
+      maxEvents,
+      maxCommands,
+      maxOpsPerFile,
+      maxResponseBytes
+    });
+    if (!transcriptGated) {
+      setLruEntryInMap(SESSION_LRU_CACHE, cacheKey, cacheStamp, response);
+    }
     return response;
   } catch {
     return buildEmptySessionResponse(available);
@@ -2545,11 +3685,18 @@ export function readSessionStepDetail(
 
     const toolCalls = [];
     const rawToolCalls = Array.isArray(targetEntry?.tool_calls) ? targetEntry.tool_calls : [];
+    const wrappedCalls = rawToolCalls
+      .filter((tc) => tc && typeof tc === 'object')
+      .map((tc) => ({ tc, id: extractToolCallId(tc) }));
+    const pairedGenerics = pairToolCallsWithGenerics(
+      wrappedCalls,
+      relatedGenerics,
+      (g) => extractToolCallId(g)
+    );
     const outputSnippets = [];
-    for (let i = 0; i < rawToolCalls.length; i++) {
-      const tc = rawToolCalls[i];
-      if (!tc || typeof tc !== 'object') continue;
-      const matchedGeneric = relatedGenerics[i] || null;
+    for (let i = 0; i < wrappedCalls.length; i++) {
+      const { tc, id: tcId } = wrappedCalls[i];
+      const matchedGeneric = pairedGenerics[i];
       const tcRawArgs = tc.args ?? tc.arguments ?? tc.input;
       const argsText = takeBudget(serializeToolArgs(tcRawArgs));
       const rawRes = matchedGeneric ? String(matchedGeneric.content || '') : '';
@@ -2566,7 +3713,7 @@ export function readSessionStepDetail(
         name: String(tc.name || 'tool'),
         argsText
       };
-      if (tc.id !== undefined) item.id = String(tc.id);
+      if (tcId) item.id = tcId;
       if (resultText !== undefined) item.resultText = resultText;
       if (isErr) item.isError = true;
       if (tcTruncated) item.truncated = true;
@@ -2577,17 +3724,27 @@ export function readSessionStepDetail(
       ? takeBudget(rawToolOutput)
       : outputSnippets.join('\n---\n');
 
-    const media = targetEntry
+    const rawMedia = targetEntry
       ? parseMediaEntries(targetEntry, wsInfo.localPath, appRootDir, conversationId)
       : [];
+    const mediaEstTokens = sumMediaTokens(rawMedia);
+    const media = rawMedia.map(({ estimatedTokens: _est, ...rest }) => rest);
 
     const hasSkillLoad = Boolean(
       targetEntry && (
         extractSkillLoadsFromText(rawText).length > 0 ||
         rawToolCalls.some((tc) => {
-          if (tc?.name !== 'read_file') return false;
-          const a = unwrapToolArgsObject(tc?.args ?? tc?.arguments ?? tc?.input);
-          return Boolean(extractSkillNameFromPath(a.Path || a.path));
+          const tcName = String(tc?.name || '');
+          if (tcName === 'read_file' || tcName === 'view_file') {
+            const a = unwrapToolArgsObject(tc?.args ?? tc?.arguments ?? tc?.input);
+            return Boolean(extractSkillNameFromPath(a.AbsolutePath || a.Path || a.path));
+          }
+          if (tcName === 'mcp_agy-fast_fast_read_slices' || tcName === 'fast_read_slices') {
+            const a = unwrapToolArgsObject(tc?.args ?? tc?.arguments ?? tc?.input);
+            const ranges = parseMaybeArray(a.lineRanges);
+            return ranges.some((r) => Boolean(extractSkillNameFromPath(stripLineRangeSuffix(typeof r === 'string' ? r : r?.path))));
+          }
+          return false;
         })
       )
     );
@@ -2615,7 +3772,7 @@ export function readSessionStepDetail(
       estimateTextTokens(rawThinking) +
       estimateTextTokens(toolCalls.map((c) => `${c.name}\n${c.argsText}`).join('\n')) +
       estimateTextTokens(rawToolOutput || outputSnippets.join('\n')) +
-      media.length * MEDIA_FALLBACK_TOKENS;
+      mediaEstTokens;
 
     const entryStillTruncated = Boolean(
       overBudget ||
@@ -3058,5 +4215,532 @@ export function previewSessionFile({
     truncated: false,
     content,
     lineCount
+  };
+}
+
+function buildEmptySessionDeltaResponse(conversationId = '') {
+  return {
+    schemaVersion: INSIGHTS_SCHEMA_VERSION,
+    found: false,
+    conversationId: String(conversationId || ''),
+    seq: null,
+    baseSeq: null,
+    approximate: false,
+    totalTokens: 0,
+    baseTotalTokens: 0,
+    tokenUp: 0,
+    tokenDown: 0,
+    netDeltaTokens: 0,
+    snapshotSteps: [],
+    addedSteps: [],
+    removedSteps: [],
+    categoryDiffs: []
+  };
+}
+
+/**
+ * 基于步骤序列与压缩边界还原任意 seq 时刻的窗口快照，并与推导或指定的 baseSeq 对比增量与分类差异
+ */
+export function readSessionDelta(
+  conversationId,
+  { seq = null, baseSeq = null, baseMode = 'turn', maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES, dataDir, appDataDir } = {}
+) {
+  if (!isSafeConversationId(conversationId)) {
+    return buildEmptySessionDeltaResponse(conversationId);
+  }
+
+  const rawMaxBytes = Number(maxResponseBytes);
+  const safeMaxBytes = Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1024
+    ? Math.floor(rawMaxBytes)
+    : DEFAULT_MAX_RESPONSE_BYTES;
+  const safeBaseMode = DELTA_BASE_MODES.includes(baseMode) ? baseMode : 'turn';
+  const fullRes = readFullSessionDetail(conversationId, {
+    dataDir,
+    appDataDir,
+    granularity: 'step'
+  });
+  if (!fullRes || !fullRes.full || !fullRes.full.found) {
+    return buildEmptySessionDeltaResponse(conversationId);
+  }
+
+  const full = fullRes.full;
+  const allSteps = Array.isArray(full.steps) ? full.steps : [];
+  const stepTimeline = Array.isArray(full.timeline) ? full.timeline : [];
+  const compactionSteps = new Set();
+  for (const s of allSteps) {
+    if (s.stepType === 'CHECKPOINT' || s.stepType === 'COMPACTION' || s.stepType === 'SUMMARY') {
+      compactionSteps.add(s.stepIndex);
+    }
+  }
+  for (const ev of full.events || []) {
+    if (ev.type === 'compaction' && Number.isInteger(ev.stepIndex)) {
+      compactionSteps.add(ev.stepIndex);
+    }
+  }
+
+  let targetSeq = null;
+  if (seq !== null && seq !== undefined && typeof seq === 'number' && Number.isFinite(seq) && seq >= 0) {
+    targetSeq = Math.trunc(seq);
+  } else if (allSteps.length > 0) {
+    targetSeq = allSteps[allSteps.length - 1].stepIndex;
+  }
+
+  let resolvedBaseSeq = null;
+  if (baseSeq !== null && baseSeq !== undefined && typeof baseSeq === 'number' && Number.isFinite(baseSeq) && baseSeq >= 0) {
+    resolvedBaseSeq = Math.trunc(baseSeq);
+  } else if (targetSeq !== null && allSteps.length > 0) {
+    if (safeBaseMode === 'step') {
+      const requestSeqSet = new Set();
+      for (const pt of stepTimeline) {
+        if (Number.isInteger(pt.stepIndex) && pt.stepIndex < targetSeq) {
+          requestSeqSet.add(pt.stepIndex);
+        }
+      }
+      for (const s of allSteps) {
+        if (s.stepType === 'PLANNER_RESPONSE' && s.stepIndex < targetSeq) {
+          requestSeqSet.add(s.stepIndex);
+        }
+      }
+      if (requestSeqSet.size > 0) {
+        const sortedReqs = [...requestSeqSet].sort((a, b) => a - b);
+        resolvedBaseSeq = sortedReqs[sortedReqs.length - 1];
+      } else {
+        const prevSteps = allSteps.filter((s) => s.stepIndex < targetSeq);
+        resolvedBaseSeq = prevSteps.length > 0 ? prevSteps[prevSteps.length - 1].stepIndex : null;
+      }
+    } else {
+      let targetStep = null;
+      for (const s of allSteps) {
+        if (s.stepIndex <= targetSeq) targetStep = s;
+        else break;
+      }
+      const targetTurn = targetStep ? targetStep.turnIndex : 0;
+      const prevTurnSteps = allSteps.filter((s) => s.stepIndex < targetSeq && s.turnIndex < targetTurn);
+      if (prevTurnSteps.length > 0) {
+        resolvedBaseSeq = prevTurnSteps[prevTurnSteps.length - 1].stepIndex;
+      } else {
+        const curTurnSteps = allSteps.filter((s) => s.turnIndex === targetTurn && s.stepIndex <= targetSeq);
+        if (curTurnSteps.length > 1 && targetSeq > curTurnSteps[0].stepIndex) {
+          resolvedBaseSeq = curTurnSteps[0].stepIndex;
+        }
+      }
+    }
+  }
+
+  const assembleSnapshotAt = (seqBound) => {
+    if (seqBound === null || seqBound === undefined) return [];
+    const eligible = allSteps.filter((s) => s.stepIndex <= seqBound);
+    let lastCompactionPos = -1;
+    for (let i = eligible.length - 1; i >= 0; i--) {
+      if (compactionSteps.has(eligible[i].stepIndex)) {
+        lastCompactionPos = i;
+        break;
+      }
+    }
+    return lastCompactionPos >= 0 ? eligible.slice(lastCompactionPos) : eligible;
+  };
+
+  const snapshotSteps = assembleSnapshotAt(targetSeq);
+  const baseSnapshotSteps = assembleSnapshotAt(resolvedBaseSeq);
+
+  const baseIdxSet = new Set(baseSnapshotSteps.map((s) => s.stepIndex));
+  const targetIdxSet = new Set(snapshotSteps.map((s) => s.stepIndex));
+  const addedSteps = snapshotSteps.filter((s) => !baseIdxSet.has(s.stepIndex));
+  const removedSteps = baseSnapshotSteps.filter((s) => !targetIdxSet.has(s.stepIndex));
+
+  const contentCategories = CONTEXT_CATEGORY_META.filter((m) => m.key !== 'free');
+  const validCatKeys = new Set(contentCategories.map((m) => m.key));
+  const resolveStepCat = (step) => (validCatKeys.has(step.category) ? step.category : 'system');
+
+  const tokensByCat = {};
+  const baseTokensByCat = {};
+  const addedCountByCat = {};
+  const removedCountByCat = {};
+
+  let totalTokens = 0;
+  let baseTotalTokens = 0;
+  let tokenUp = 0;
+  let tokenDown = 0;
+
+  for (const s of snapshotSteps) {
+    const k = resolveStepCat(s);
+    const tok = toSafeNonNegInt(s.estimatedTokens);
+    tokensByCat[k] = (tokensByCat[k] || 0) + tok;
+    totalTokens += tok;
+  }
+  for (const s of baseSnapshotSteps) {
+    const k = resolveStepCat(s);
+    const tok = toSafeNonNegInt(s.estimatedTokens);
+    baseTokensByCat[k] = (baseTokensByCat[k] || 0) + tok;
+    baseTotalTokens += tok;
+  }
+  for (const s of addedSteps) {
+    const k = resolveStepCat(s);
+    const tok = toSafeNonNegInt(s.estimatedTokens);
+    addedCountByCat[k] = (addedCountByCat[k] || 0) + 1;
+    tokenUp += tok;
+  }
+  for (const s of removedSteps) {
+    const k = resolveStepCat(s);
+    const tok = toSafeNonNegInt(s.estimatedTokens);
+    removedCountByCat[k] = (removedCountByCat[k] || 0) + 1;
+    tokenDown += tok;
+  }
+
+  const categoryDiffs = contentCategories.map((m) => {
+    const tokens = tokensByCat[m.key] || 0;
+    const baseTokens = baseTokensByCat[m.key] || 0;
+    return {
+      key: m.key,
+      label: m.label,
+      tokens,
+      baseTokens,
+      deltaTokens: tokens - baseTokens,
+      addedCount: addedCountByCat[m.key] || 0,
+      removedCount: removedCountByCat[m.key] || 0
+    };
+  });
+
+  const approximate = Boolean(
+    !full.available?.hasTranscript ||
+    snapshotSteps.some((s) => s.hasTruncatedContent) ||
+    baseSnapshotSteps.some((s) => s.hasTruncatedContent)
+  );
+
+  const result = {
+    schemaVersion: INSIGHTS_SCHEMA_VERSION,
+    found: true,
+    conversationId,
+    seq: targetSeq,
+    baseSeq: resolvedBaseSeq,
+    approximate,
+    totalTokens,
+    baseTotalTokens,
+    tokenUp,
+    tokenDown,
+    netDeltaTokens: tokenUp - tokenDown,
+    snapshotSteps,
+    addedSteps,
+    removedSteps,
+    categoryDiffs
+  };
+
+  const measureDelta = () => Buffer.byteLength(JSON.stringify(result), 'utf8');
+  if (measureDelta() > safeMaxBytes) {
+    result.approximate = true;
+    const slimStepPreview = (s) => (
+      typeof s.preview === 'string' && s.preview.length > 64
+        ? { ...s, preview: truncateInlineText(s.preview, 64) }
+        : { ...s }
+    );
+    result.snapshotSteps = result.snapshotSteps.map(slimStepPreview);
+    result.addedSteps = result.addedSteps.map(slimStepPreview);
+    result.removedSteps = result.removedSteps.map(slimStepPreview);
+
+    while (result.snapshotSteps.length > 0 && measureDelta() > safeMaxBytes) {
+      const nextLen = result.snapshotSteps.length <= 1 ? 0 : Math.floor(result.snapshotSteps.length / 2);
+      result.snapshotSteps = nextLen > 0 ? result.snapshotSteps.slice(-nextLen) : [];
+    }
+    while ((result.addedSteps.length > 0 || result.removedSteps.length > 0) && measureDelta() > safeMaxBytes) {
+      if (result.addedSteps.length >= result.removedSteps.length && result.addedSteps.length > 0) {
+        const nextLen = result.addedSteps.length <= 1 ? 0 : Math.floor(result.addedSteps.length / 2);
+        result.addedSteps = nextLen > 0 ? result.addedSteps.slice(-nextLen) : [];
+      } else if (result.removedSteps.length > 0) {
+        const nextLen = result.removedSteps.length <= 1 ? 0 : Math.floor(result.removedSteps.length / 2);
+        result.removedSteps = nextLen > 0 ? result.removedSteps.slice(-nextLen) : [];
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * 基于全量会话缓存按 beforeStepIndex 游标向更早历史分页读取 steps / events / files / commands
+ */
+export function readSessionHistory(
+  conversationId,
+  { part = 'steps', beforeStepIndex = null, limit = 200, maxResponseBytes = DEFAULT_MAX_RESPONSE_BYTES, dataDir, appDataDir } = {}
+) {
+  const safePart = SESSION_HISTORY_PARTS.includes(part) ? part : 'steps';
+  const safeLimit = clampInt(limit, 200, 1, 1000);
+  const rawMaxBytes = Number(maxResponseBytes);
+  const safeMaxBytes = Number.isFinite(rawMaxBytes) && rawMaxBytes >= 1024
+    ? Math.floor(rawMaxBytes)
+    : DEFAULT_MAX_RESPONSE_BYTES;
+  const hasCursor = (
+    beforeStepIndex !== null &&
+    beforeStepIndex !== undefined &&
+    typeof beforeStepIndex !== 'boolean' &&
+    String(beforeStepIndex).trim() !== '' &&
+    Number.isFinite(Number(beforeStepIndex))
+  );
+  const cursorBound = hasCursor ? Math.trunc(Number(beforeStepIndex)) : null;
+
+  const empty = {
+    schemaVersion: INSIGHTS_SCHEMA_VERSION,
+    found: false,
+    conversationId: String(conversationId || ''),
+    part: safePart,
+    total: 0,
+    hasMore: false,
+    nextBeforeStepIndex: null,
+    items: []
+  };
+
+  if (!isSafeConversationId(conversationId)) {
+    return empty;
+  }
+
+  const fullRes = readFullSessionDetail(conversationId, {
+    dataDir,
+    appDataDir,
+    granularity: 'step'
+  });
+  if (!fullRes || !fullRes.full || !fullRes.full.found) {
+    return empty;
+  }
+
+  const full = fullRes.full;
+  let rows = [];
+  let cursorOf = (item) => item?.stepIndex ?? -1;
+
+  if (safePart === 'steps') {
+    rows = Array.isArray(full.steps) ? full.steps : [];
+    cursorOf = (item) => item.stepIndex;
+  } else if (safePart === 'events') {
+    rows = [...(full.events || [])].sort((a, b) => (
+      ((typeof a.stepIndex === 'number' ? a.stepIndex : -1) - (typeof b.stepIndex === 'number' ? b.stepIndex : -1)) ||
+      ((a.tsMs ?? 0) - (b.tsMs ?? 0))
+    ));
+    cursorOf = (item) => (typeof item.stepIndex === 'number' ? item.stepIndex : -1);
+  } else if (safePart === 'files') {
+    rows = [...(full.fileActivity || [])].sort((a, b) => (
+      (a.lastStepIndex - b.lastStepIndex) ||
+      String(a.displayPath || '').localeCompare(String(b.displayPath || ''))
+    ));
+    cursorOf = (item) => item.lastStepIndex;
+  } else if (safePart === 'commands') {
+    rows = [...(full.commandActivity?.executions || [])].sort((a, b) => (
+      (a.stepIndex - b.stepIndex) ||
+      ((a.tsMs ?? 0) - (b.tsMs ?? 0))
+    ));
+    cursorOf = (item) => item.stepIndex;
+  }
+
+  let end = rows.length;
+  if (cursorBound !== null) {
+    let lo = 0;
+    let hi = rows.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cursorOf(rows[mid]) < cursorBound) lo = mid + 1;
+      else hi = mid;
+    }
+    end = lo;
+  }
+
+  let start = Math.max(0, end - safeLimit);
+  while (start > 0 && cursorOf(rows[start - 1]) === cursorOf(rows[start])) {
+    start -= 1;
+  }
+
+  const buildHistoryPayload = (curStart, curItems) => {
+    const hasMore = curStart > 0;
+    const nextBeforeStepIndex = hasMore && curItems.length > 0 ? cursorOf(curItems[0]) : null;
+    return {
+      schemaVersion: INSIGHTS_SCHEMA_VERSION,
+      found: true,
+      conversationId,
+      part: safePart,
+      total: rows.length,
+      hasMore,
+      nextBeforeStepIndex,
+      items: curItems
+    };
+  };
+
+  const measureHistoryBytes = (obj) => Buffer.byteLength(JSON.stringify(obj), 'utf8');
+
+  let items = rows.slice(start, end);
+  let payload = buildHistoryPayload(start, items);
+
+  if (measureHistoryBytes(payload) > safeMaxBytes && items.length > 0) {
+    // 1. 若窗口包含多个游标分组，按 groupStarts 边界前推 start 缩窄当前页（绝不破坏游标边界且不返回空集）
+    const groupStarts = [start];
+    for (let idx = start + 1; idx < end; idx++) {
+      if (cursorOf(rows[idx]) !== cursorOf(rows[idx - 1])) {
+        groupStarts.push(idx);
+      }
+    }
+    if (groupStarts.length > 1) {
+      let lo = 0;
+      let hi = groupStarts.length - 1;
+      let chosen = hi;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const candidateStart = groupStarts[mid];
+        const candidatePayload = buildHistoryPayload(candidateStart, rows.slice(candidateStart, end));
+        if (measureHistoryBytes(candidatePayload) <= safeMaxBytes) {
+          chosen = mid;
+          hi = mid - 1;
+        } else {
+          lo = mid + 1;
+        }
+      }
+      start = groupStarts[chosen];
+      items = rows.slice(start, end);
+      payload = buildHistoryPayload(start, items);
+    }
+
+    // 2. 单组或单条仍超限时，在克隆副本上渐进精简大字段（严禁原地修改缓存对象）
+    if (measureHistoryBytes(payload) > safeMaxBytes) {
+      items = items.map((item) => ({ ...item }));
+      payload = buildHistoryPayload(start, items);
+
+      if (safePart === 'files') {
+        for (const f of items) {
+          if (Array.isArray(f.operations) && f.operations.length > 5) {
+            f.operations = f.operations.slice(-5);
+          }
+        }
+        if (measureHistoryBytes(payload) > safeMaxBytes) {
+          for (const f of items) {
+            if (Array.isArray(f.operations) && f.operations.length > 0) f.operations = [];
+          }
+        }
+      } else if (safePart === 'commands') {
+        for (const c of items) {
+          if (typeof c.outputPreview === 'string' && c.outputPreview.length > 128) {
+            c.outputPreview = c.outputPreview.slice(0, 128);
+          }
+        }
+        if (measureHistoryBytes(payload) > safeMaxBytes) {
+          for (const c of items) c.outputPreview = '';
+        }
+        if (measureHistoryBytes(payload) > safeMaxBytes) {
+          for (const c of items) {
+            if (typeof c.command === 'string' && c.command.length > 256) {
+              c.command = c.command.slice(0, 256);
+            }
+          }
+        }
+        if (measureHistoryBytes(payload) > safeMaxBytes) {
+          for (const c of items) {
+            if (typeof c.command === 'string' && c.command.length > 64) {
+              c.command = c.command.slice(0, 64);
+            }
+          }
+        }
+        if (measureHistoryBytes(payload) > safeMaxBytes) {
+          for (const c of items) c.command = '';
+        }
+      } else if (safePart === 'steps') {
+        for (const s of items) {
+          if (typeof s.preview === 'string' && s.preview.length > 64) {
+            s.preview = truncateInlineText(s.preview, 64);
+          }
+        }
+        if (measureHistoryBytes(payload) > safeMaxBytes) {
+          for (const s of items) s.preview = '';
+        }
+      } else if (safePart === 'events') {
+        for (const ev of items) {
+          if (ev.attribution && Array.isArray(ev.attribution.changedFiles) && ev.attribution.changedFiles.length > 0) {
+            ev.attribution = { ...ev.attribution, changedFiles: [] };
+          }
+          if (Array.isArray(ev.changedFiles)) {
+            delete ev.changedFiles;
+          }
+        }
+        if (measureHistoryBytes(payload) > safeMaxBytes) {
+          for (const ev of items) {
+            if (typeof ev.summary === 'string' && ev.summary.length > 64) {
+              ev.summary = truncateInlineText(ev.summary, 64);
+            }
+          }
+        }
+        if (measureHistoryBytes(payload) > safeMaxBytes) {
+          for (const ev of items) ev.summary = '';
+        }
+      }
+    }
+  }
+
+  return payload;
+}
+
+/**
+ * 返回供侧边栏/概览注入使用的轻量右侧单会话概览卡片（含最近 10 步微柱）
+ */
+export function readSessionOverviewCard(
+  conversationId,
+  { dataDir, appDataDir } = {}
+) {
+  const empty = {
+    schemaVersion: INSIGHTS_SCHEMA_VERSION,
+    found: false,
+    conversationId: String(conversationId || ''),
+    usedTokens: 0,
+    maxTokens: 0,
+    fillPct: null,
+    cacheHitRatePct: null,
+    estimatedCostUsd: 0,
+    unexpectedDrops: 0,
+    counts: {
+      tools: 0,
+      commands: 0,
+      skills: 0,
+      subagents: 0
+    },
+    recentBars: []
+  };
+
+  if (!isSafeConversationId(conversationId)) {
+    return empty;
+  }
+
+  const fullRes = readFullSessionDetail(conversationId, {
+    dataDir,
+    appDataDir,
+    granularity: 'step'
+  });
+  if (!fullRes || !fullRes.full || !fullRes.full.found) {
+    return empty;
+  }
+
+  const full = fullRes.full;
+  const toolsCount = (full.stats?.toolSummary || []).reduce((acc, item) => acc + toSafeNonNegInt(item.count), 0);
+  const commandsCount = toSafeNonNegInt(full.commandActivity?.totalCommands);
+  const skillsCount = (full.events || []).filter((e) => e.type === 'skill_load').length;
+  const subagentEventCount = (full.events || []).filter((e) => e.type === 'subagent_spawn').length;
+  const subagentsCount = Math.max(toSafeNonNegInt(full.meta?.childCount), subagentEventCount);
+
+  const recentBars = (full.timeline || []).slice(-10).map((pt) => ({
+    turnIndex: pt.turnIndex,
+    stepIndex: pt.stepIndex ?? null,
+    totalTokens: toSafeNonNegInt(pt.totalCtxTokens),
+    deltaTokens: Number(pt.deltaCtxTokens) || 0,
+    hasDrop: Array.isArray(pt.events) && pt.events.some((e) => e.type === 'cache_drop'),
+    hasCompaction: Array.isArray(pt.events) && pt.events.some((e) => e.type === 'compaction')
+  }));
+
+  return {
+    schemaVersion: INSIGHTS_SCHEMA_VERSION,
+    found: true,
+    conversationId,
+    usedTokens: toSafeNonNegInt(full.composition?.authoritativeUsedTokens),
+    maxTokens: toSafeNonNegInt(full.composition?.contextMaxTokens),
+    fillPct: full.composition?.fillPct ?? null,
+    cacheHitRatePct: full.stats?.cacheHitRatePct ?? null,
+    estimatedCostUsd: Number(full.stats?.estimatedCostUsd) || 0,
+    unexpectedDrops: toSafeNonNegInt(full.stats?.unexpectedDrops),
+    counts: {
+      tools: toolsCount,
+      commands: commandsCount,
+      skills: skillsCount,
+      subagents: subagentsCount
+    },
+    recentBars
   };
 }

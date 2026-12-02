@@ -24,8 +24,16 @@ import { readPricingCache, refreshPricingCache } from '../core/pricing-store.mjs
 import { readRoutingStats, resetRoutingStats } from '../core/routing-stats.mjs';
 import { buildCapabilitiesSnapshot, buildServicesSnapshot } from '../core/runtime-overview.mjs';
 import {
+  DELTA_BASE_MODES,
+  INSIGHTS_RPC_METHODS,
+  SESSION_HISTORY_PARTS
+} from '../core/insights-contract.mjs';
+import {
   previewSessionFile,
-  readSessionDetail,
+  readSessionDelta,
+  readSessionDetailAsync,
+  readSessionHistory,
+  readSessionOverviewCard,
   readSessionStepDetail
 } from '../core/session-detail.mjs';
 import {
@@ -1048,7 +1056,7 @@ export function createCdpBridge(options = {}) {
       case 'panel.openExternalUrl':
         return openExternalUrlInBrowser(params?.url, { openUrlFn });
 
-      case 'insights.overview': {
+      case INSIGHTS_RPC_METHODS.overview: {
         if (params?.forceRefresh === true) {
           try {
             scanPrefixFingerprintsOnce({ dataDir, appDataDir });
@@ -1061,17 +1069,22 @@ export function createCdpBridge(options = {}) {
             // Fail-Open：忽略账本刷新异常
           }
         }
-        return queryInsightsOverview(
-          params?.forceRefresh === true ? { ...params, forceRefresh: false } : params,
-          { dataDir, appDataDir }
-        );
+        const overviewParams = {
+          ...(params && typeof params === 'object' ? params : {}),
+          ...(params?.startDate !== undefined ? { startDate: params.startDate } : {}),
+          ...(params?.endDate !== undefined ? { endDate: params.endDate } : {}),
+          ...(params?.coverage !== undefined ? { coverage: params.coverage } : {}),
+          ...(params?.pick !== undefined ? { pick: params.pick } : {}),
+          ...(params?.forceRefresh === true ? { forceRefresh: false } : {})
+        };
+        return await queryInsightsOverview(overviewParams, { dataDir, appDataDir });
       }
 
-      case 'insights.session': {
+      case INSIGHTS_RPC_METHODS.session: {
         if (typeof params?.conversationId !== 'string' || !params.conversationId.trim()) {
           throw createInvalidParamsError('缺少会话 ID conversationId。');
         }
-        return readSessionDetail(params.conversationId.trim(), {
+        return await readSessionDetailAsync(params.conversationId.trim(), {
           dataDir,
           appDataDir,
           granularity: params?.granularity,
@@ -1079,31 +1092,31 @@ export function createCdpBridge(options = {}) {
         });
       }
 
-      case 'insights.stepDetail': {
+      case INSIGHTS_RPC_METHODS.stepDetail: {
         if (typeof params?.conversationId !== 'string' || !params.conversationId.trim()) {
           throw createInvalidParamsError('缺少会话 ID conversationId。');
         }
         if (!Number.isInteger(params?.stepIndex) || params.stepIndex < 0) {
           throw createInvalidParamsError('步骤索引 stepIndex 必须为非负整数。');
         }
-        return readSessionStepDetail(params.conversationId.trim(), params.stepIndex, {
+        return await readSessionStepDetail(params.conversationId.trim(), params.stepIndex, {
           appDataDir,
           includeFull: Boolean(params?.includeFull)
         });
       }
 
-      case 'insights.fleet': {
+      case INSIGHTS_RPC_METHODS.fleet: {
         if (typeof params?.conversationId !== 'string' || !params.conversationId.trim()) {
           throw createInvalidParamsError('缺少会话 ID conversationId。');
         }
-        return readSessionFleet(params.conversationId.trim(), {
+        return await readSessionFleet(params.conversationId.trim(), {
           dataDir,
           appDataDir,
           forceRefresh: Boolean(params?.forceRefresh)
         });
       }
 
-      case 'insights.previewFile': {
+      case INSIGHTS_RPC_METHODS.previewFile: {
         if (typeof params?.conversationId !== 'string' || !params.conversationId.trim()) {
           throw createInvalidParamsError('缺少会话 ID conversationId。');
         }
@@ -1113,12 +1126,85 @@ export function createCdpBridge(options = {}) {
         if (params?.workspaceRoot !== undefined && typeof params.workspaceRoot !== 'string') {
           throw createInvalidParamsError('工作区路径 workspaceRoot 必须为字符串。');
         }
-        return previewSessionFile({
+        return await previewSessionFile({
           conversationId: params.conversationId.trim(),
           filePath: params.filePath,
           workspaceRoot: params?.workspaceRoot,
           appDataDir,
           allowUnboundWorkspaceRoot: false
+        });
+      }
+
+      case INSIGHTS_RPC_METHODS.sessionDelta: {
+        if (typeof params?.conversationId !== 'string' || !params.conversationId.trim()) {
+          throw createInvalidParamsError('缺少会话 ID conversationId。');
+        }
+        if (
+          params?.seq !== undefined &&
+          params.seq !== null &&
+          (!Number.isInteger(params.seq) || params.seq < 0)
+        ) {
+          throw createInvalidParamsError('步骤序号 seq 必须为非负整数或 null。');
+        }
+        if (
+          params?.baseSeq !== undefined &&
+          params.baseSeq !== null &&
+          (!Number.isInteger(params.baseSeq) || params.baseSeq < 0)
+        ) {
+          throw createInvalidParamsError('基准步骤序号 baseSeq 必须为非负整数或 null。');
+        }
+        if (
+          params?.baseMode !== undefined &&
+          (typeof params.baseMode !== 'string' || !DELTA_BASE_MODES.includes(params.baseMode))
+        ) {
+          throw createInvalidParamsError('对比基线模式 baseMode 必须为 step 或 turn。');
+        }
+        return await readSessionDelta(params.conversationId.trim(), {
+          seq: params?.seq ?? null,
+          baseSeq: params?.baseSeq ?? null,
+          baseMode: params?.baseMode ?? 'turn',
+          dataDir,
+          appDataDir
+        });
+      }
+
+      case INSIGHTS_RPC_METHODS.sessionHistory: {
+        if (typeof params?.conversationId !== 'string' || !params.conversationId.trim()) {
+          throw createInvalidParamsError('缺少会话 ID conversationId。');
+        }
+        const part = params?.part === undefined ? 'steps' : params.part;
+        if (typeof part !== 'string' || !SESSION_HISTORY_PARTS.includes(part)) {
+          throw createInvalidParamsError('历史分区 part 必须为 steps / events / files / commands 之一。');
+        }
+        if (
+          params?.beforeStepIndex !== undefined &&
+          params.beforeStepIndex !== null &&
+          (!Number.isInteger(params.beforeStepIndex) || params.beforeStepIndex < 0)
+        ) {
+          throw createInvalidParamsError('分页游标 beforeStepIndex 必须为非负整数或 null。');
+        }
+        if (
+          params?.limit !== undefined &&
+          (!Number.isInteger(params.limit) || params.limit < 1)
+        ) {
+          throw createInvalidParamsError('分页条数 limit 必须为正整数。');
+        }
+        return await readSessionHistory(params.conversationId.trim(), {
+          part,
+          beforeStepIndex: params?.beforeStepIndex ?? null,
+          ...(params?.limit !== undefined ? { limit: params.limit } : {}),
+          dataDir,
+          appDataDir
+        });
+      }
+
+      case INSIGHTS_RPC_METHODS.sessionOverviewCard: {
+        if (typeof params?.conversationId !== 'string' || !params.conversationId.trim()) {
+          throw createInvalidParamsError('缺少会话 ID conversationId。');
+        }
+        return await readSessionOverviewCard(params.conversationId.trim(), {
+          dataDir,
+          appDataDir
         });
       }
 
@@ -1178,19 +1264,24 @@ export function createCdpBridge(options = {}) {
       });
     }
 
-    function pushToClient(messageObj) {
+    function pushToClient(messageObj, rpcMethod = '') {
       if (closed || ws.readyState !== 1) return Promise.resolve();
-      const sendOverflowFallback = () => {
+      const sendOverflowFallback = (estimatedBytes = 0) => {
         if (closed || ws.readyState !== 1) return Promise.resolve();
         if (messageObj?.type !== 'response' || typeof messageObj?.id !== 'string') {
           return Promise.resolve();
         }
+        const methodTag = rpcMethod ? `[${rpcMethod}] ` : '';
+        const limitMb = Number((maxRpcResponseBytes / (1024 * 1024)).toFixed(2));
+        const sizeDesc = estimatedBytes > 0
+          ? `约 ${(estimatedBytes / (1024 * 1024)).toFixed(2)}MB `
+          : '';
         const fallbackExpr = `globalThis.__tiangongReceive?.(${serializeForJs({
           type: 'response',
           id: messageObj.id,
           ok: false,
           code: 'RESPONSE_TOO_LARGE',
-          error: '响应体积超过 8MB 安全上限，请缩小查询范围或分页查看。'
+          error: `${methodTag}响应体积${sizeDesc}超过 ${limitMb}MB 安全上限（红线 8MB），请缩小查询范围或分页查看。`
         })})`;
         return send('Runtime.evaluate', {
           expression: fallbackExpr,
@@ -1204,10 +1295,11 @@ export function createCdpBridge(options = {}) {
       try {
         expr = `globalThis.__tiangongReceive?.(${serializeForJs(messageObj)})`;
       } catch {
-        return sendOverflowFallback();
+        return sendOverflowFallback(0);
       }
-      if (messageObj?.type === 'response' && Buffer.byteLength(expr, 'utf8') > maxRpcResponseBytes) {
-        return sendOverflowFallback();
+      const exprBytes = Buffer.byteLength(expr, 'utf8');
+      if (messageObj?.type === 'response' && exprBytes > maxRpcResponseBytes) {
+        return sendOverflowFallback(exprBytes);
       }
       return send('Runtime.evaluate', {
         expression: expr,
@@ -1263,7 +1355,7 @@ export function createCdpBridge(options = {}) {
           ok: false,
           error: '参数 params 必须为对象',
           code: 'INVALID_PARAMS'
-        });
+        }, reqMsg.method);
         return;
       }
       dispatchRpc(reqMsg.method, reqMsg.params || {})
@@ -1272,14 +1364,14 @@ export function createCdpBridge(options = {}) {
           id: reqMsg.id,
           ok: true,
           result
-        }))
+        }, reqMsg.method))
         .catch((err) => pushToClient({
           type: 'response',
           id: reqMsg.id,
           ok: false,
           error: err?.message || '桥接调用失败',
           code: typeof err?.code === 'string' && err.code ? err.code : 'RPC_ERROR'
-        }));
+        }, reqMsg.method));
     }
 
     function close() {

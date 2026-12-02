@@ -11,7 +11,14 @@ import {
   withFileLockSync
 } from './atomic-fs.mjs';
 import { isValidCatalogModelId, normalizeModelId } from './models.mjs';
-import { INSIGHTS_RANGES } from './insights-contract.mjs';
+import {
+  AUTO_OVERVIEW_STEPS_OPTIONS,
+  CONTEXT_PLACEMENT_MODES,
+  DELTA_BASE_MODES,
+  FILE_SORT_MODES,
+  INSIGHTS_RANGES,
+  TOOL_SORT_MODES
+} from './insights-contract.mjs';
 
 export const SCHEMA_VERSION = 1;
 
@@ -86,7 +93,14 @@ export const DEFAULT_SETTINGS = Object.freeze({
       fleetTabVisibility: 'always',
       defaultOverviewRange: '7d',
       defaultTimelineGranularity: 'turn',
-      defaultTimelineMode: 'total'
+      defaultTimelineMode: 'total',
+      contextPlacement: 'all',
+      overviewAutoSteps: 200,
+      defaultDeltaBase: 'turn',
+      defaultToolSort: 'size',
+      defaultFileSort: 'count',
+      contextJumpEnabled: true,
+      contextModalShortcut: 'Ctrl+Shift+K'
     }
   }
 });
@@ -97,6 +111,12 @@ const VALID_FLEET_TAB_VISIBILITY = new Set(['always', 'when-children', 'hidden']
 const VALID_INSIGHTS_RANGES = new Set(INSIGHTS_RANGES);
 const VALID_TIMELINE_GRANULARITIES = new Set(['step', 'turn']);
 const VALID_TIMELINE_MODES = new Set(['total', 'delta']);
+const VALID_CONTEXT_PLACEMENTS = new Set(CONTEXT_PLACEMENT_MODES);
+const VALID_AUTO_OVERVIEW_STEPS = new Set(AUTO_OVERVIEW_STEPS_OPTIONS);
+const VALID_DELTA_BASES = new Set(DELTA_BASE_MODES);
+const VALID_TOOL_SORTS = new Set(TOOL_SORT_MODES);
+const VALID_FILE_SORTS = new Set(FILE_SORT_MODES);
+const MODAL_SHORTCUT_REGEX = /^(?:(?:Ctrl|Alt|Shift|Meta)\+){1,3}[A-Za-z0-9]$/;
 const REPO_SLUG_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 export function getPluginDataDir(overrideDir) {
@@ -140,6 +160,21 @@ function clampNumber(val, fallback, min, max, integer = false) {
   if (!Number.isFinite(n)) return fallback;
   const clamped = Math.min(max, Math.max(min, n));
   return integer ? Math.round(clamped) : clamped;
+}
+
+function sanitizeAutoOverviewSteps(val, fallback) {
+  if (
+    val === null ||
+    val === undefined ||
+    typeof val === 'boolean' ||
+    typeof val === 'object' ||
+    typeof val === 'symbol'
+  ) {
+    return fallback;
+  }
+  if (typeof val === 'string' && val.trim() === '') return fallback;
+  const n = Number(val);
+  return VALID_AUTO_OVERVIEW_STEPS.has(n) ? n : fallback;
 }
 
 function toBool(val, fallback) {
@@ -267,7 +302,24 @@ export function sanitizeSettings(raw) {
           : dins.defaultTimelineGranularity,
         defaultTimelineMode: VALID_TIMELINE_MODES.has(ins.defaultTimelineMode)
           ? ins.defaultTimelineMode
-          : dins.defaultTimelineMode
+          : dins.defaultTimelineMode,
+        contextPlacement: VALID_CONTEXT_PLACEMENTS.has(ins.contextPlacement)
+          ? ins.contextPlacement
+          : dins.contextPlacement,
+        overviewAutoSteps: sanitizeAutoOverviewSteps(ins.overviewAutoSteps, dins.overviewAutoSteps),
+        defaultDeltaBase: VALID_DELTA_BASES.has(ins.defaultDeltaBase)
+          ? ins.defaultDeltaBase
+          : dins.defaultDeltaBase,
+        defaultToolSort: VALID_TOOL_SORTS.has(ins.defaultToolSort)
+          ? ins.defaultToolSort
+          : dins.defaultToolSort,
+        defaultFileSort: VALID_FILE_SORTS.has(ins.defaultFileSort)
+          ? ins.defaultFileSort
+          : dins.defaultFileSort,
+        contextJumpEnabled: toBool(ins.contextJumpEnabled, dins.contextJumpEnabled),
+        contextModalShortcut: typeof ins.contextModalShortcut === 'string' && MODAL_SHORTCUT_REGEX.test(ins.contextModalShortcut.trim())
+          ? ins.contextModalShortcut.trim()
+          : dins.contextModalShortcut
       }
     }
   };

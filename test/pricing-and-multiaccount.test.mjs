@@ -6,10 +6,15 @@ import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 
 import {
+  DEFAULT_PRICING_RATES,
   DEFAULT_PRICING_TTL_MS,
+  MODELS_DEV_PRICING_SOURCE,
+  OFFICIAL_PRICING_SOURCE,
+  PARTNER_PRICING_SOURCE,
   getPricingCachePath,
   hydrateRuntimePricing,
   lookupRateInList,
+  parseModelsDevCatalog,
   parseOfficialPricingMarkdown,
   parsePartnerPricingHtml,
   readPricingCache,
@@ -18,9 +23,11 @@ import {
   startPricingSync
 } from '../src/core/pricing-store.mjs';
 import {
+  estimateColdStartCostUsd,
   estimateUsageCostUsd,
   getModelPricing,
   hasKnownModelPricing,
+  resolveModelPricingInfo,
   setRuntimePricingRates
 } from '../src/core/models.mjs';
 import {
@@ -168,6 +175,22 @@ test('pricing-store + models: 24h 缓存持久化、TTL 跳过、离线 Fail-Ope
           ].join('\n')
         };
       }
+      if (String(url).includes('models.dev')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            openai: {
+              models: {
+                'gpt-5.2': {
+                  canonical_model_id: 'openai/gpt-5.2',
+                  cost: { input: 1.75, cache_read: 0.175, output: 14.0 }
+                }
+              }
+            }
+          })
+        };
+      }
       return {
         ok: true,
         status: 200,
@@ -179,11 +202,12 @@ test('pricing-store + models: 24h 缓存持久化、TTL 跳过、离线 Fail-Ope
     assert.equal(res1.ok, true);
     assert.equal(res1.skipped, false);
     assert.equal(res1.cache.status, 'live');
-    assert.equal(fetchCalls, 2);
+    assert.equal(fetchCalls, 3);
 
     const saved = JSON.parse(readFileSync(getPricingCachePath(dataDir), 'utf8'));
     assert.equal(saved.status, 'live');
     assert.equal(hasKnownModelPricing('Gemini 5 Nova (High)'), true);
+    assert.equal(hasKnownModelPricing('GPT-5.2 (High)'), true);
     assert.deepEqual(getModelPricing('Gemini 5 Nova (High)'), { input: 5, cache: 0.5, output: 25 });
     assert.equal(
       estimateUsageCostUsd({
@@ -204,7 +228,7 @@ test('pricing-store + models: 24h 缓存持久化、TTL 跳过、离线 Fail-Ope
     assert.equal(res2.ok, true);
     assert.equal(res2.skipped, true);
     assert.equal(res2.reason, 'fresh_cache');
-    assert.equal(fetchCalls, 2);
+    assert.equal(fetchCalls, 3);
 
     // 4) 强制刷新但上游离线时 Fail-Open 保留旧缓存，不抛错也不破坏落盘数据
     const resFail = await refreshPricingCache({
@@ -510,4 +534,550 @@ test('多账号完整切换 E2E: A -> B 严禁串号与旧桶泄漏，B -> A 切
     rmSync(appRoot, { recursive: true, force: true });
     rmSync(dataDir, { recursive: true, force: true });
   }
+});
+
+test('pricing-store: models.dev 解析、订阅制 $0 套餐过滤与主流模型提取', () => {
+  const sampleCatalog = {
+    'zhipuai-coding-plan': {
+      models: {
+        'glm-5.3': { cost: { input: 0, output: 0 } }
+      }
+    },
+    'kimi-code-plan-global': {
+      models: {
+        'kimi-k3': { cost: { input: 0, output: 0 } }
+      }
+    },
+    'xiaomi-token-plan-cn': {
+      models: {
+        'mimo-v2.5': { cost: { input: 0, output: 0 } }
+      }
+    },
+    'my-coding-plan': {
+      models: {
+        'gpt-5.2': { cost: { input: 0, output: 0 } }
+      }
+    },
+    openai: {
+      models: {
+        'gpt-5.2': { canonical_model_id: 'openai/gpt-5.2', cost: { input: 1.75, cache_read: 0.175, output: 14.0 } },
+        'gpt-4o': { cost: { input: 2.5, cache_read: 1.25, output: 10.0 } },
+        o3: { cost: { input: 2.0, output: 8.0 } },
+        'broken-null': { cost: { input: null, output: 10.0 } }
+      }
+    },
+    anthropic: {
+      models: {
+        'claude-sonnet-4-5-20250929': { canonical_model_id: 'anthropic/claude-sonnet-4-5', cost: { input: 3.0, cache_read: 0.3, output: 15.0 } }
+      }
+    },
+    google: {
+      models: {
+        'gemini-2.5-pro': { canonical_model_id: 'google/gemini-2.5-pro', cost: { input: 1.25, cache_read: 0.3125, output: 10.0 } },
+        'gemini-2.5-flash': { canonical_model_id: 'google/gemini-2.5-flash', cost: { input: 0.15, cache_read: 0.0375, output: 0.6 } }
+      }
+    },
+    deepseek: {
+      models: {
+        'deepseek-chat': { cost: { input: 0.27, cache_read: 0.07, output: 1.1 } },
+        'deepseek-v3.2': { cost: { input: 0.28, cache_read: 0.028, output: 0.42 } }
+      }
+    },
+    alibaba: {
+      models: {
+        'qwen3-max': { cost: { input: 1.2, cache_read: 0.24, output: 6.0 } }
+      }
+    },
+    moonshotai: {
+      models: {
+        'kimi-k3': { canonical_model_id: 'moonshotai/kimi-k3', cost: { input: 0.6, cache_read: 0.15, output: 2.5 } }
+      }
+    },
+    zhipuai: {
+      models: {
+        'glm-4.5': { cost: { input: 0.55, cache_read: 0.11, output: 2.0 } }
+      }
+    }
+  };
+
+  const parsed = parseModelsDevCatalog(sampleCatalog, '2026-12-02');
+  assert.equal(parsed.some((r) => String(r.provider).includes('-plan')), false, '所有订阅制套餐分支必须被跳过');
+  assert.equal(parsed.some((r) => r.model === 'broken-null'), false, '无效 null 单价条目必须被跳过');
+
+  const o3 = parsed.find((r) => r.provider === 'openai' && r.model === 'o3');
+  assert.deepEqual(
+    { input: o3.input, cache: o3.cache, output: o3.output, source: o3.source },
+    { input: 2.0, cache: 2.0, output: 8.0, source: MODELS_DEV_PRICING_SOURCE }
+  );
+
+  // 支持传入 JSON 字符串并在畸形输入下 Fail-Open
+  assert.equal(parseModelsDevCatalog(JSON.stringify(sampleCatalog), '2026-12-02').length, parsed.length);
+  assert.deepEqual(parseModelsDevCatalog('{invalid-json'), []);
+  assert.deepEqual(parseModelsDevCatalog(null), []);
+  assert.deepEqual(parseModelsDevCatalog([]), []);
+});
+
+test('pricing-store: lookupRateInList 8 级回退匹配与 Google/Partner 官方优先覆盖', () => {
+  const modelsDevRates = parseModelsDevCatalog({
+    openai: {
+      models: {
+        'gpt-5.2': { canonical_model_id: 'openai/gpt-5.2', cost: { input: 1.75, cache_read: 0.175, output: 14.0 } },
+        'gpt-4o': { cost: { input: 2.5, cache_read: 1.25, output: 10.0 } }
+      }
+    },
+    anthropic: {
+      models: {
+        'claude-sonnet-4-5-20250929': { canonical_model_id: 'anthropic/claude-sonnet-4-5', cost: { input: 3.0, cache_read: 0.3, output: 15.0 } },
+        'claude-opus-5-5': { cost: { input: 99.0, cache_read: 9.0, output: 199.0 } }
+      }
+    },
+    google: {
+      models: {
+        'gemini-4-neon': { cost: { input: 88.0, cache_read: 8.8, output: 188.0 } },
+        'gemini-2.5-pro': { cost: { input: 1.25, cache_read: 0.3125, output: 10.0 } },
+        'gemini-2.5-flash': { cost: { input: 0.15, cache_read: 0.0375, output: 0.6 } }
+      }
+    },
+    'google-vertex': {
+      models: {
+        'gemini-2.5-flash': { cost: { input: 0.18, cache_read: 0.045, output: 0.72 } }
+      }
+    },
+    'cloudflare-ai-gateway': {
+      models: {
+        'anthropic/claude-fable-5': { cost: { input: 5.0, cache_read: 0.5, output: 25.0 } }
+      }
+    },
+    deepseek: {
+      models: {
+        'deepseek-v3.2': { cost: { input: 0.28, cache_read: 0.028, output: 0.42 } }
+      }
+    },
+    alibaba: {
+      models: {
+        'qwen3-max': { cost: { input: 1.2, cache_read: 0.24, output: 6.0 } }
+      }
+    },
+    moonshotai: {
+      models: {
+        'kimi-k3': { canonical_model_id: 'moonshotai/kimi-k3', cost: { input: 0.6, cache_read: 0.15, output: 2.5 } }
+      }
+    },
+    openrouter: {
+      models: {
+        'moonshotai/kimi-k3': { canonical_model_id: 'moonshotai/kimi-k3', cost: { input: 0.75, cache_read: 0.2, output: 3.0 } },
+        'partner-a/consensus-model': { cost: { input: 1.0, cache_read: 0.1, output: 2.0 } },
+        'partner-a/conflict-model': { cost: { input: 1.0, cache_read: 0.1, output: 2.0 } }
+      }
+    },
+    azure: {
+      models: {
+        'consensus-model': { cost: { input: 1.0, cache_read: 0.1, output: 2.0 } },
+        'conflict-model': { cost: { input: 1.5, cache_read: 0.15, output: 3.0 } }
+      }
+    },
+    zhipuai: {
+      models: {
+        'glm-4.5': { cost: { input: 0.55, cache_read: 0.11, output: 2.0 } }
+      }
+    }
+  }, '2026-12-02');
+
+  const combined = [...DEFAULT_PRICING_RATES, ...modelsDevRates];
+
+  // 0) Google 官方与 Vertex Partner 始终优先覆盖 models.dev 冲突条目
+  assert.deepEqual(lookupRateInList('Gemini 4 Neon (XHigh)', combined), { input: 3.0, cache: 0.15, output: 15.0 });
+  assert.deepEqual(lookupRateInList('google-vertex/gemini-4-neon', combined), { input: 3.0, cache: 0.15, output: 15.0 });
+  assert.deepEqual(lookupRateInList('claude-opus-5-5-high', combined), { input: 4.0, cache: 0.2, output: 20.0 });
+
+  // 1) direct
+  assert.deepEqual(lookupRateInList('gpt-5.2', combined, { provider: 'openai' }), { input: 1.75, cache: 0.175, output: 14.0 });
+
+  // 2) branch-suffix（网关分支后缀）
+  assert.deepEqual(
+    lookupRateInList('claude-fable-5', combined, { provider: 'cloudflare-ai-gateway' }),
+    { input: 5.0, cache: 0.5, output: 25.0 }
+  );
+
+  // 3) branch-normalized（区域前缀、版本后缀、日期后缀、点号与思考强度规范化）
+  assert.deepEqual(
+    lookupRateInList('us.anthropic.claude-sonnet-4-5-20250929-v1:0', combined),
+    { input: 3.0, cache: 0.3, output: 15.0 }
+  );
+  assert.deepEqual(
+    lookupRateInList('Claude Sonnet 4.5 (XHigh)', combined),
+    { input: 3.0, cache: 0.3, output: 15.0 }
+  );
+  assert.deepEqual(
+    lookupRateInList('openai/gpt-4o-2024-11-20', combined),
+    { input: 2.5, cache: 1.25, output: 10.0 }
+  );
+  assert.deepEqual(
+    lookupRateInList('accounts/fireworks/models/deepseek-v3.2@20250324', combined),
+    { input: 0.28, cache: 0.028, output: 0.42 }
+  );
+
+  // 4) provider-alias（codex -> openai, google-vertex -> google, kimi-coding -> moonshotai）
+  assert.deepEqual(lookupRateInList('codex/gpt-5.2', combined), { input: 1.75, cache: 0.175, output: 14.0 });
+  assert.deepEqual(lookupRateInList('gpt-5.2', combined, { provider: 'codex' }), { input: 1.75, cache: 0.175, output: 14.0 });
+  assert.deepEqual(lookupRateInList('google-vertex/gemini-2.5-pro', combined), { input: 1.25, cache: 0.3125, output: 10.0 });
+  assert.deepEqual(lookupRateInList('kimi-k3', combined, { provider: 'kimi-coding' }), { input: 0.6, cache: 0.15, output: 2.5 });
+
+  // 5) org-branch（自带直连分店优先于别名）
+  assert.deepEqual(lookupRateInList('google-vertex/gemini-2.5-flash', combined), { input: 0.18, cache: 0.045, output: 0.72 });
+
+  // 6) canonical-maker（网关挂牌通过 canonical_model_id 回溯原厂定价）
+  assert.deepEqual(lookupRateInList('kimi-k3', combined), { input: 0.6, cache: 0.15, output: 2.5 });
+
+  // 7) family 前缀匹配（qwen3-max 不误切 -max、glm-4.5、deepseek-v3-2、gemini-2.5-pro）
+  assert.deepEqual(lookupRateInList('Qwen3 Max (High)', combined), { input: 1.2, cache: 0.24, output: 6.0 });
+  assert.deepEqual(lookupRateInList('glm-4.5', combined), { input: 0.55, cache: 0.11, output: 2.0 });
+  assert.deepEqual(lookupRateInList('deepseek-v3-2', combined), { input: 0.28, cache: 0.028, output: 0.42 });
+  assert.deepEqual(lookupRateInList('gemini-2.5-pro', combined), { input: 1.25, cache: 0.3125, output: 10.0 });
+
+  // 8) index 一致性兜底与歧义/未知拒绝
+  assert.deepEqual(lookupRateInList('consensus-model', combined), { input: 1.0, cache: 0.1, output: 2.0 });
+  assert.equal(lookupRateInList('conflict-model', combined), null, '多承运方价格分歧时不得盲猜');
+  assert.equal(lookupRateInList('claude-sonnet-4-5', combined, { provider: 'openai' }), null, '单厂商分支不得借用友商价格');
+  assert.equal(lookupRateInList('acme-private-model-2099', combined), null);
+  assert.equal(lookupRateInList('glm-5.3-highspeed', combined), null);
+});
+
+test('pricing-store: models.dev 在线同步落盘、离线保留与两源隔离 Fail-Open', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-modelsdev-sync-'));
+  try {
+    setRuntimePricingRates(null);
+    const t0 = Date.parse('2026-12-02T03:00:00Z');
+    let devOnline = true;
+
+    const fetcher = async (url) => {
+      const s = String(url);
+      if (s.includes('aistudio.google.com')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => [
+            '## Gemini 4 Neon {#id="gemini-4-neon"}',
+            '{% tab title="Standard" %}',
+            '* Input price\n  $3.00',
+            '---',
+            '* Output price\n  $15.00',
+            '---',
+            '* Context caching price\n  $0.15',
+            '{% /tab %}'
+          ].join('\n')
+        };
+      }
+      if (s.includes('cloud.google.com')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '<h3>Claude Opus 5.5</h3> Input $4.00 Output $20.00 Cache Hit $0.20'
+        };
+      }
+      if (!devOnline) {
+        throw new Error('models.dev unreachable');
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          deepseek: {
+            models: {
+              'deepseek-chat': { cost: { input: 0.27, cache_read: 0.07, output: 1.1 } }
+            }
+          },
+          google: {
+            models: {
+              'gemini-4-neon': { cost: { input: 99.0, cache_read: 9.9, output: 99.0 } }
+            }
+          }
+        })
+      };
+    };
+
+    const okRes = await refreshPricingCache({ dataDir, fetcher, now: t0 });
+    assert.equal(okRes.ok, true);
+    assert.equal(hasKnownModelPricing('deepseek-chat'), true);
+    assert.deepEqual(getModelPricing('deepseek-chat'), { input: 0.27, cache: 0.07, output: 1.1 });
+    assert.deepEqual(getModelPricing('Gemini 4 Neon (High)'), { input: 3.0, cache: 0.15, output: 15.0 }, '官方定价优先于 models.dev');
+
+    // models.dev 后续宕机时，前两源刷新仍成功且已缓存的 models.dev 条目不丢失
+    devOnline = false;
+    const partialRes = await refreshPricingCache({
+      dataDir,
+      fetcher,
+      force: true,
+      now: t0 + DEFAULT_PRICING_TTL_MS + 1000
+    });
+    assert.equal(partialRes.ok, true);
+    assert.equal(hasKnownModelPricing('deepseek-chat'), true);
+
+    // 新建空目录且首次即遇 models.dev 故障时，前两源依然正常落盘生效
+    const freshDir = mkdtempSync(join(tmpdir(), 'tg-modelsdev-failopen-'));
+    try {
+      const failDevRes = await refreshPricingCache({ dataDir: freshDir, fetcher, now: t0 });
+      assert.equal(failDevRes.ok, true);
+      assert.equal(failDevRes.cache.status, 'live');
+      assert.equal(hasKnownModelPricing('Gemini 4 Neon (High)'), true);
+    } finally {
+      rmSync(freshDir, { recursive: true, force: true });
+    }
+  } finally {
+    setRuntimePricingRates(null);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('models: resolveModelPricingInfo、strictUnpriced 与跨 until 日期自动切换 next 费率', () => {
+  setRuntimePricingRates(null);
+
+  // 1) 内置目录 / 历史目录 / Partner / 家族关键词 vs 未知模型
+  const neonInfo = resolveModelPricingInfo('Gemini 4 Neon (XHigh)');
+  assert.deepEqual(neonInfo, {
+    pricing: { input: 3.0, cache: 0.15, output: 15.0 },
+    known: true,
+    source: 'catalog',
+    isFallback: false
+  });
+
+  const argonInfo = resolveModelPricingInfo('Orchestrator (Argon)');
+  assert.equal(argonInfo.known, true);
+  assert.equal(argonInfo.isFallback, false);
+  assert.equal(argonInfo.source, 'gemini_family');
+  assert.equal(argonInfo.pricing.input, 4.0);
+
+  const partnerInfo = resolveModelPricingInfo('claude-sonnet-5-5-high');
+  assert.equal(partnerInfo.known, true);
+  assert.equal(partnerInfo.isFallback, false);
+  assert.equal(partnerInfo.source, 'partner');
+
+  for (const unknownModel of ['acme-private-model-2099', 'deepseek-flash', '', 'auto']) {
+    const info = resolveModelPricingInfo(unknownModel);
+    assert.deepEqual(info, {
+      pricing: null,
+      known: false,
+      source: 'unknown',
+      isFallback: true
+    });
+  }
+
+  // 2) strictUnpriced = true 未知模型返回 unpriced: true 且费用为 0；false 时保持回落 Neon 兼容行为
+  assert.deepEqual(
+    estimateUsageCostUsd({
+      inputTokens: 1_000_000,
+      cacheReadTokens: 500_000,
+      outputTokens: 200_000,
+      model: 'acme-private-model-2099',
+      strictUnpriced: true
+    }),
+    { inputUsd: 0, cacheUsd: 0, outputUsd: 0, totalUsd: 0, unpriced: true }
+  );
+  assert.deepEqual(
+    estimateUsageCostUsd({
+      inputTokens: 0,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      model: 'acme-private-model-2099',
+      strictUnpriced: true
+    }),
+    { inputUsd: 0, cacheUsd: 0, outputUsd: 0, totalUsd: 0, unpriced: true }
+  );
+  assert.deepEqual(
+    estimateUsageCostUsd({
+      inputTokens: 1_000_000,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      model: 'acme-private-model-2099'
+    }),
+    { inputUsd: 3, cacheUsd: 0, outputUsd: 0, totalUsd: 3 }
+  );
+
+  // 3) 跨 until 日期自动切换 next 计划调价（覆盖 getModelPricing / estimateUsageCostUsd / estimateColdStartCostUsd）
+  const scheduledRates = [
+    {
+      model: 'gemini-4-carbon',
+      input: 2.0,
+      cache: 0.1,
+      output: 10.0,
+      until: '2026-12-01',
+      next: { input: 4.0, cache: 0.2, output: 20.0 },
+      source: OFFICIAL_PRICING_SOURCE,
+      verifiedAt: '2026-11-15'
+    }
+  ];
+
+  assert.deepEqual(
+    getModelPricing('Gemini 4 Carbon (High)', { rates: scheduledRates, date: '2026-11-30', pricingMode: 'promo' }),
+    { input: 2.0, cache: 0.1, output: 10.0 }
+  );
+  assert.deepEqual(
+    getModelPricing('Gemini 4 Carbon (High)', { rates: scheduledRates, date: '2026-12-01', pricingMode: 'promo' }),
+    { input: 4.0, cache: 0.2, output: 20.0 }
+  );
+  assert.deepEqual(
+    getModelPricing('Gemini 4 Carbon (High)', { rates: scheduledRates, date: '2026-11-30', pricingMode: 'standard' }),
+    { input: 4.0, cache: 0.2, output: 20.0 }
+  );
+
+  assert.equal(
+    estimateUsageCostUsd({
+      inputTokens: 1_000_000,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      model: 'Gemini 4 Carbon (High)',
+      rates: scheduledRates,
+      date: '2026-11-30',
+      strictUnpriced: true
+    }).totalUsd,
+    2
+  );
+  assert.equal(
+    estimateUsageCostUsd({
+      inputTokens: 1_000_000,
+      cacheReadTokens: 0,
+      outputTokens: 0,
+      model: 'Gemini 4 Carbon (High)',
+      rates: scheduledRates,
+      date: '2026-12-01',
+      strictUnpriced: true
+    }).totalUsd,
+    4
+  );
+
+  assert.deepEqual(
+    estimateColdStartCostUsd(1_000_000, 'Gemini 4 Carbon (High)', { rates: scheduledRates, date: '2026-11-30' }),
+    { uncachedUsd: 2, cachedUsd: 0.1, extraWasteUsd: 1.9 }
+  );
+  assert.deepEqual(
+    estimateColdStartCostUsd(1_000_000, 'Gemini 4 Carbon (High)', { rates: scheduledRates, date: '2026-12-01' }),
+    { uncachedUsd: 4, cachedUsd: 0.2, extraWasteUsd: 3.8 }
+  );
+});
+
+test('pricing-store R1 回归: Major-8 同分支同时含模型与带供应商前缀别名时按 normModel 优先精确命中', () => {
+  const gatewayRates = parseModelsDevCatalog({
+    openrouter: {
+      models: {
+        'gpt-5.2': { cost: { input: 1.75, cache_read: 0.175, output: 14.0 } },
+        'azure/gpt-5.2': { cost: { input: 2.2, cache_read: 0.22, output: 16.0 } }
+      }
+    },
+    openai: {
+      models: {
+        'gpt-5.2': { cost: { input: 1.75, cache_read: 0.175, output: 14.0 } },
+        'azure/gpt-5.2': { cost: { input: 2.2, cache_read: 0.22, output: 16.0 } }
+      }
+    }
+  }, '2026-12-02');
+
+  assert.deepEqual(
+    lookupRateInList('gpt-5.2-2025-12-11', gatewayRates, { provider: 'openrouter' }),
+    { input: 1.75, cache: 0.175, output: 14.0 }
+  );
+  assert.deepEqual(
+    lookupRateInList('gpt-5.2-2025-12-11', gatewayRates),
+    { input: 1.75, cache: 0.175, output: 14.0 }
+  );
+});
+
+test('pricing-store & models 终审回归: Major-1 org+effort / Major-2 双区单厂商隔离 / Major-3 3P防误归Gemini与原型键防护', () => {
+  setRuntimePricingRates(null);
+  const devRates = parseModelsDevCatalog({
+    openai: {
+      models: {
+        'gpt-5.2': { cost: { input: 1.75, cache_read: 0.175, output: 14.0 } }
+      }
+    },
+    anthropic: {
+      models: {
+        'claude-sonnet-4-5': { cost: { input: 3.0, cache_read: 0.3, output: 15.0 } }
+      }
+    },
+    deepseek: {
+      models: {
+        'deepseek-v3.2': { cost: { input: 0.28, cache_read: 0.028, output: 0.42 } }
+      }
+    },
+    alibaba: {
+      models: {
+        'qwen3-max': { cost: { input: 1.2, cache_read: 0.24, output: 6.0 } },
+        qwen3: { cost: { input: 0.4, cache_read: 0.08, output: 1.6 } }
+      }
+    },
+    zhipuai: {
+      models: {
+        'glm-4.5': { cost: { input: 0.55, cache_read: 0.11, output: 2.0 } }
+      }
+    },
+    moonshotai: {
+      models: {
+        'kimi-k3': { cost: { input: 0.6, cache_read: 0.15, output: 2.5 } }
+      }
+    },
+    minimax: {
+      models: {
+        'minimax-m2': { cost: { input: 0.3, cache_read: 0.03, output: 1.2 } }
+      }
+    },
+    openrouter: {
+      models: {
+        'openai/gpt-5.2': { canonical_model_id: 'openai/gpt-5.2', cost: { input: 1.75, cache_read: 0.175, output: 14.0 } },
+        'anthropic/claude-sonnet-4-5': { canonical_model_id: 'anthropic/claude-sonnet-4-5', cost: { input: 3.0, cache_read: 0.3, output: 15.0 } }
+      }
+    }
+  }, '2026-12-02');
+
+  // Major-1: 带 effort 后缀的 org 前缀单厂商模型命中，且 rawForm 严格优先于 strippedForm，跨厂仍拒绝
+  assert.deepEqual(lookupRateInList('openai/gpt-5.2-high', devRates), { input: 1.75, cache: 0.175, output: 14.0 });
+  assert.deepEqual(lookupRateInList('deepseek/deepseek-v3.2-xhigh', devRates), { input: 0.28, cache: 0.028, output: 0.42 });
+  assert.deepEqual(lookupRateInList('us.anthropic.claude-sonnet-4-5-20250929-high', devRates), { input: 3.0, cache: 0.3, output: 15.0 });
+  assert.deepEqual(lookupRateInList('alibaba/qwen3-max', devRates), { input: 1.2, cache: 0.24, output: 6.0 });
+  assert.equal(lookupRateInList('openai/claude-sonnet-4-5-high', devRates), null);
+
+  // Major-2: 双区单厂商（zhipuai/alibaba/moonshotai/minimax）及 openai 不得借用友商定价
+  for (const prov of ['zhipuai', 'alibaba', 'moonshotai', 'minimax', 'openai']) {
+    assert.equal(
+      lookupRateInList('claude-sonnet-4-5', devRates, { provider: prov }),
+      null,
+      `单厂商 ${prov} 不得跨厂命中 Anthropic 定价`
+    );
+  }
+  assert.deepEqual(
+    lookupRateInList('claude-sonnet-4-5', devRates, { provider: 'openrouter' }),
+    { input: 3.0, cache: 0.3, output: 15.0 }
+  );
+
+  // Major-3: 非 Google org/provider 不得误落 Gemini；无 org/无 provider 内部代号保留；原型敏感键拒绝
+  for (const [m, opts] of [
+    ['stepfun/step-1-flash', undefined],
+    ['bytedance/doubao-1.5-flash', undefined],
+    ['doubao-flash', { provider: 'bytedance' }]
+  ]) {
+    assert.deepEqual(
+      resolveModelPricingInfo(m, opts),
+      { pricing: null, known: false, source: 'unknown', isFallback: true }
+    );
+  }
+  const argonInfo = resolveModelPricingInfo('Orchestrator (Argon)');
+  assert.equal(argonInfo.known, true);
+  assert.equal(argonInfo.source, 'gemini_family');
+
+  assert.equal(lookupRateInList('unknown-proto-model', devRates, { provider: 'constructor' }), null);
+  assert.equal(lookupRateInList('unknown-proto-model', devRates, { provider: 'toString' }), null);
+  assert.equal(lookupRateInList('constructor/unknown-proto-model', devRates), null);
+
+  assert.deepEqual(
+    parseModelsDevCatalog({
+      ' __proto__ ': { models: { 'bad-m': { cost: { input: 1, output: 2 } } } },
+      Constructor: { models: { 'bad-m2': { cost: { input: 1, output: 2 } } } },
+      openai: {
+        models: {
+          ' __proto__ ': { cost: { input: 1, output: 2 } },
+          Prototype: { cost: { input: 1, output: 2 } }
+        }
+      }
+    }, '2026-12-02'),
+    []
+  );
 });

@@ -12,6 +12,7 @@ import {
   startCacheMonitor
 } from '../src/core/cache-monitor.mjs';
 import { readEvents } from '../src/core/events.mjs';
+import { setRuntimePricingRates } from '../src/core/models.mjs';
 import { scanPrefixFingerprintsOnce } from '../src/core/prefix-fingerprint.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
 
@@ -355,16 +356,97 @@ test('cache-monitor R1 回归: M1 WAL 增量水位不漏扫、旧状态不误重
 
     const dropScan = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
     assert.equal(dropScan.ok, true);
+    assert.equal(dropScan.newUnexpectedDrops, 2);
+    assert.equal(dropScan.stats.summary24h.idleOrRestartDrops, 1);
     const events = readEvents({ dataDir: env.dataDir, event: 'CacheMonitor' });
     const evWsB = events.find((e) => e.conversationId === 'conv-wsb-drop');
     const evRemote = events.find((e) => e.conversationId === 'conv-remote-drop');
     const evWsA = events.find((e) => e.conversationId === 'conv-wsa-drop');
-    assert.ok(evWsB && evRemote && evWsA);
+    assert.ok(evWsB && evRemote);
+    assert.equal(evWsA, undefined, 'conv-wsa-drop 归因为 prefix_rule_changed，不得再发 cache_unexpected_drop 异常');
     assert.doesNotMatch(evWsB.reason, /<workspace>\/AGENTS\.md/);
     assert.doesNotMatch(evRemote.reason, /<workspace>\/AGENTS\.md/);
-    assert.match(evWsA.reason, /<workspace>\/AGENTS\.md/);
   } finally {
     try { liveDb?.close(); } catch { /* noop */ }
+    env.cleanup();
+  }
+});
+
+test('cache-monitor: 统一口径豁免前缀与图片归因，并按 rowTs 本地日期切换计划调价估算冷启动损耗', () => {
+  const env = createMonitorEnv();
+  const min = 60 * 1000;
+  // 选用 2027-01-20 作为当前基准，使 2027-01-19 与 2027-01-20 处于 7 天窗口内，分别落在 until='2027-01-20' 前后
+  const tsPromo = new Date(2027, 0, 19, 12, 0, 0, 0).getTime();
+  const tsStd = new Date(2027, 0, 20, 12, 0, 0, 0).getTime();
+  const now = tsStd + 5 * min;
+
+  try {
+    setRuntimePricingRates([
+      {
+        model: 'gemini-4-carbon',
+        input: 2.0,
+        cache: 0.1,
+        output: 10.0,
+        until: '2027-01-20',
+        next: { input: 6.0, cache: 0.3, output: 30.0 }
+      }
+    ]);
+
+    // 1. 构造 MCP 变更与图片附件掉 0 -> 均应计入 idleOrRestartDrops，不计入 unexpectedDrops
+    const cfgDir = join(env.root, 'config');
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(join(cfgDir, 'mcp_config.json'), '{"mcpServers":{"a":{}}}', 'utf8');
+    scanPrefixFingerprintsOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: tsStd - 30 * min });
+    writeFileSync(join(cfgDir, 'mcp_config.json'), '{"mcpServers":{"a":{},"b":{}}}', 'utf8');
+    scanPrefixFingerprintsOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: tsStd - 23 * min });
+
+    env.writeConvDb('conv-mcp-drop', [
+      { idx: 0, modelName: 'Gemini 4 Carbon (High)', inputTokens: 80000, cacheReadTokens: 0, stepIndex: 1, ts: tsStd - 25 * min },
+      { idx: 1, modelName: 'Gemini 4 Carbon (High)', inputTokens: 90000, cacheReadTokens: 0, stepIndex: 3, ts: tsStd - 22 * min }
+    ]);
+
+    env.writeConvDb('conv-img-only', [
+      { idx: 0, modelName: 'Gemini 4 Carbon (High)', inputTokens: 80000, cacheReadTokens: 0, stepIndex: 1, ts: tsStd - 9 * min },
+      { idx: 1, modelName: 'Gemini 4 Carbon (High)', inputTokens: 85000, cacheReadTokens: 0, stepIndex: 3, ts: tsStd - 7 * min }
+    ]);
+    env.writeTranscript('conv-img-only', [
+      { step_index: 2, type: 'USER_INPUT', content: 'image attached', media: [{ mime_type: 'image/png' }] }
+    ]);
+
+    // 2. 分别在调价前（2027-01-19，promo: input=2, cache=0.1 -> 100K extraWaste = $0.19）与调价后（2027-01-20，standard: input=6, cache=0.3 -> 100K extraWaste = $0.57）发生 upstream_eviction
+    env.writeConvDb('conv-promo-day', [
+      { idx: 0, modelName: 'Gemini 4 Carbon (High)', inputTokens: 80000, cacheReadTokens: 0, stepIndex: 1, ts: tsPromo - 3 * min },
+      { idx: 1, modelName: 'Gemini 4 Carbon (High)', inputTokens: 100000, cacheReadTokens: 0, stepIndex: 3, ts: tsPromo }
+    ]);
+    env.writeConvDb('conv-std-day', [
+      { idx: 0, modelName: 'Gemini 4 Carbon (High)', inputTokens: 80000, cacheReadTokens: 0, stepIndex: 1, ts: tsStd - 3 * min },
+      { idx: 1, modelName: 'Gemini 4 Carbon (High)', inputTokens: 100000, cacheReadTokens: 0, stepIndex: 3, ts: tsStd }
+    ]);
+
+    const res = scanCacheTelemetryOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now,
+      activeWindowMs: 90 * 24 * 3600 * 1000
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.newUnexpectedDrops, 2);
+    assert.equal(res.stats.summary7d.idleOrRestartDrops, 2);
+    assert.equal(res.stats.summary7d.unexpectedDrops, 2);
+
+    const promoHour = Math.floor(tsPromo / (3600 * 1000)) * 3600 * 1000;
+    const stdHour = Math.floor(tsStd / (3600 * 1000)) * 3600 * 1000;
+    const promoBucket = res.stats.hourlyBuckets.find((b) => b.hourStartMs === promoHour);
+    const stdBucket = res.stats.hourlyBuckets.find((b) => b.hourStartMs === stdHour);
+    assert.ok(promoBucket && stdBucket);
+    assert.equal(promoBucket.unexpectedWasteUsd, 0.19);
+    assert.equal(stdBucket.unexpectedWasteUsd, 0.57);
+
+    const events = readEvents({ dataDir: env.dataDir, event: 'CacheMonitor' });
+    assert.equal(events.length, 1, '24h 内仅 conv-std-day 写入异常事件');
+    assert.equal(events[0].conversationId, 'conv-std-day');
+  } finally {
+    setRuntimePricingRates(null);
     env.cleanup();
   }
 });

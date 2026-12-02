@@ -29,6 +29,7 @@ import {
   statSqliteWatermark
 } from './antigravity-db.mjs';
 import { appendEvent, readEvents } from './events.mjs';
+import { formatLocalDateKey, isExpectedCacheDropCause } from './insights-contract.mjs';
 import {
   estimateColdStartCostUsd,
   formatModelLabel,
@@ -364,61 +365,10 @@ function inspectTranscriptTailSignals(
   };
 }
 
-function buildUnexpectedDropReason({
-  dataDir,
-  workspaceRoot,
-  prevModelState,
-  gen,
-  rowTs,
-  idleMinutes,
-  idleLabel,
-  transcriptSignals,
-  minDropCtxTokens,
-  unexpectedDropMaxIdleMinutes,
-  hitPct,
-  uncachedK,
-  extraWasteUsd
-}) {
+function formatUnexpectedDropReason(attribution, { idleLabel, hitPct, uncachedK, extraWasteUsd }) {
   const wasteText = extraWasteUsd.toFixed(2);
-  try {
-    const prefixChanges = findPrefixChangeBetween(prevModelState.lastRequestMs, rowTs, {
-      dataDir,
-      workspaceRoot
-    });
-    const attribution = classifyCacheDrop({
-      prevGen: prevModelState,
-      currGen: gen,
-      prevTsMs: prevModelState.lastRequestMs,
-      currTsMs: rowTs,
-      idleMinutes,
-      transcriptSignals,
-      prefixChanges,
-      minDropCtxTokens,
-      unexpectedDropMaxIdleMinutes
-    });
-
-    if (attribution.changedFiles && attribution.changedFiles.length > 0) {
-      const files = [];
-      const seen = new Set();
-      for (const f of attribution.changedFiles) {
-        if (f?.displayPath && !seen.has(f.displayPath)) {
-          seen.add(f.displayPath);
-          files.push(f.displayPath);
-        }
-      }
-      const shown = files.slice(0, 3).join('、');
-      const more = files.length > 3 ? ` 等 ${files.length} 个文件` : '';
-      return `同模型间隔 ${idleLabel}，疑似「${attribution.label}」（${shown}${more}）导致缓存命中率骤降至 ${hitPct}%（未命中 ${uncachedK}K tokens，估算多花 $${wasteText}）`;
-    }
-
-    if (attribution.cause === 'image_attachment') {
-      return `同模型间隔 ${idleLabel}，疑似「${attribution.label}」导致缓存命中率骤降至 ${hitPct}%（未命中 ${uncachedK}K tokens，估算多花 $${wasteText}）`;
-    }
-
-    return `同模型间隔 ${idleLabel}（无重启/压缩，归因：${attribution.label}）缓存命中率骤降至 ${hitPct}%（未命中 ${uncachedK}K tokens，估算多花 $${wasteText}）`;
-  } catch {
-    return `同模型间隔 ${idleLabel}（无重启/压缩）缓存命中率骤降至 ${hitPct}%（未命中 ${uncachedK}K tokens，估算多花 $${wasteText}）`;
-  }
+  const label = attribution?.label || '上游驱逐或重试';
+  return `同模型间隔 ${idleLabel}（无重启/压缩，归因：${label}）缓存命中率骤降至 ${hitPct}%（未命中 ${uncachedK}K tokens，估算多花 $${wasteText}）`;
 }
 
 function resolveRowStepMeta(db, gen, fallbackTs) {
@@ -641,7 +591,9 @@ export function scanCacheTelemetryOnce({
 
                 if (isFullDrop || isSharpDrop) {
                   const uncachedTokens = Math.max(0, totalIn - gen.cacheReadTokens);
-                  const cost = estimateColdStartCostUsd(uncachedTokens, gen.modelName || modelKey);
+                  const cost = estimateColdStartCostUsd(uncachedTokens, gen.modelName || modelKey, {
+                    date: formatLocalDateKey(rowTs)
+                  });
 
                   if (!prevModelState) {
                     bucket.firstSwitchColdStarts += 1;
@@ -658,7 +610,33 @@ export function scanCacheTelemetryOnce({
                       curStepIdx: stepIdx
                     });
 
-                    if (transcriptSignals.reason || idleMinutes >= unexpectedDropMaxIdleMinutes) {
+                    let attribution;
+                    try {
+                      const prefixChanges = findPrefixChangeBetween(prevModelState.lastRequestMs, rowTs, {
+                        dataDir,
+                        workspaceRoot: workspaceUriByConvId.get(item.convId) || undefined
+                      });
+                      attribution = classifyCacheDrop({
+                        prevGen: prevModelState,
+                        currGen: gen,
+                        prevTsMs: prevModelState.lastRequestMs,
+                        currTsMs: rowTs,
+                        idleMinutes,
+                        transcriptSignals,
+                        prefixChanges,
+                        minDropCtxTokens,
+                        unexpectedDropMaxIdleMinutes
+                      });
+                    } catch {
+                      attribution = {
+                        cause: (transcriptSignals.reason || idleMinutes >= unexpectedDropMaxIdleMinutes)
+                          ? 'idle_ttl'
+                          : 'upstream_eviction',
+                        label: '上游驱逐或重试'
+                      };
+                    }
+
+                    if (isExpectedCacheDropCause(attribution.cause)) {
                       bucket.idleOrRestartDrops += 1;
                     } else {
                       bucket.unexpectedDrops += 1;
@@ -675,17 +653,8 @@ export function scanCacheTelemetryOnce({
                         const ctxK = Math.round(totalIn / 1000);
                         const uncachedK = Math.round(uncachedTokens / 1000);
                         const modelDisplay = formatModelLabel(gen.modelName || modelKey) || modelKey;
-                        const reasonText = buildUnexpectedDropReason({
-                          dataDir,
-                          workspaceRoot: workspaceUriByConvId.get(item.convId) || undefined,
-                          prevModelState,
-                          gen,
-                          rowTs,
-                          idleMinutes,
+                        const reasonText = formatUnexpectedDropReason(attribution, {
                           idleLabel,
-                          transcriptSignals,
-                          minDropCtxTokens,
-                          unexpectedDropMaxIdleMinutes,
                           hitPct,
                           uncachedK,
                           extraWasteUsd: cost.extraWasteUsd

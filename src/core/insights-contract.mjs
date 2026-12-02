@@ -63,14 +63,27 @@ export const INSIGHTS_RPC_METHODS = Object.freeze({
   session: 'insights.session',
   stepDetail: 'insights.stepDetail',
   fleet: 'insights.fleet',
-  previewFile: 'insights.previewFile'
+  previewFile: 'insights.previewFile',
+  sessionDelta: 'insights.sessionDelta',
+  sessionHistory: 'insights.sessionHistory',
+  sessionOverviewCard: 'insights.sessionOverviewCard'
 });
 
 export const INSIGHTS_RANGES = Object.freeze(['1d', '7d', '30d']);
 export const INSIGHTS_SORTS = Object.freeze(['recent', 'tokens', 'context', 'drops', 'cost']);
+export const INSIGHTS_COVERAGE_MODES = Object.freeze(['all', 'active', 'archived']);
+export const OVERVIEW_PICK_FIELDS = Object.freeze(['skill', 'tool', 'command', 'model', 'category']);
+export const TIMELINE_OVERLAY_METRICS = Object.freeze(['none', 'duration', 'tps', 'cache']);
+export const DELTA_BASE_MODES = Object.freeze(['step', 'turn']);
+export const TOOL_SORT_MODES = Object.freeze(['size', 'count', 'name']);
+export const FILE_SORT_MODES = Object.freeze(['count', 'lines', 'latest', 'path', 'name']);
+export const CONTEXT_PLACEMENT_MODES = Object.freeze(['all', 'tab', 'sidebar', 'hide']);
+export const AUTO_OVERVIEW_STEPS_OPTIONS = Object.freeze([0, 100, 200, 300]);
+export const SESSION_HISTORY_PARTS = Object.freeze(['steps', 'events', 'files', 'commands']);
 
 export const MAX_PREVIEW_FILE_BYTES = 512 * 1024;
 export const MAX_PREVIEW_IMAGE_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_IMAGE_FALLBACK_TOKENS = 1200;
 
 export const CACHE_DROP_CAUSES = Object.freeze([
   'prefix_rule_changed',
@@ -85,6 +98,29 @@ export const CACHE_DROP_CAUSES = Object.freeze([
   'upstream_eviction',
   'first_switch'
 ]);
+
+/**
+ * 统一权威集合：已明确归因/可解释的缓存重建诱因（不计入“异常掉缓存”）
+ * 仅排除本机全部可解释因素后的 `upstream_eviction` 属于异常掉缓存。
+ */
+export const EXPECTED_CACHE_DROP_CAUSES = Object.freeze([
+  'first_switch',
+  'server_restart',
+  'compaction',
+  'settings_change',
+  'idle_ttl',
+  'prefix_rule_changed',
+  'prefix_skill_changed',
+  'prefix_plugin_changed',
+  'prefix_mcp_changed',
+  'image_attachment'
+]);
+
+const EXPECTED_DROP_CAUSE_SET = new Set(EXPECTED_CACHE_DROP_CAUSES);
+
+export function isExpectedCacheDropCause(cause) {
+  return typeof cause === 'string' && EXPECTED_DROP_CAUSE_SET.has(cause);
+}
 
 export const CACHE_DROP_LABELS = Object.freeze({
   prefix_rule_changed: '规则文件变更',
@@ -484,4 +520,192 @@ export function isSafeConversationId(conversationId) {
   if (/[ .]$/.test(trimmed)) return false;
   if (CONV_WIN_RESERVED_REGEX.test(trimmed)) return false;
   return true;
+}
+
+const COVERAGE_SET = new Set(INSIGHTS_COVERAGE_MODES);
+const PICK_FIELD_SET = new Set(OVERVIEW_PICK_FIELDS);
+const DATE_KEY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * 校验 YYYY-MM-DD 日期键，非法返回空串
+ */
+export function sanitizeDateKey(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!DATE_KEY_REGEX.test(trimmed)) return '';
+  const [y, m, d] = trimmed.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) return '';
+  return trimmed;
+}
+
+/**
+ * 校验并归一化会话覆盖模式（all / active / archived）
+ */
+export function sanitizeInsightsCoverage(v, fallback = 'all') {
+  const safeFallback = COVERAGE_SET.has(fallback) ? fallback : 'all';
+  if (typeof v !== 'string') return safeFallback;
+  const key = v.trim().toLowerCase();
+  return COVERAGE_SET.has(key) ? key : safeFallback;
+}
+
+/**
+ * 校验并归一化 Overview 精确反查 pick（skill / tool / command / model / category）
+ */
+export function sanitizeOverviewPick(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const field = typeof raw.field === 'string' ? raw.field.trim().toLowerCase() : '';
+  const value = typeof raw.value === 'string' ? raw.value.trim() : '';
+  if (!PICK_FIELD_SET.has(field) || !value) return null;
+  return { field, value };
+}
+
+/**
+ * 从二进制头部字节解析 PNG / JPEG / GIF / WEBP 像素尺寸（零外部依赖、纯字节读取）
+ */
+export function parseImageDimensionsFromBuffer(buf) {
+  if (!buf || typeof buf.length !== 'number' || buf.length < 12) return null;
+  const u8 = buf instanceof Uint8Array ? buf : new Uint8Array(buf);
+  const len = u8.length;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR 宽高位于偏移 16..23 (大端)
+  if (
+    len >= 24 &&
+    u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47 &&
+    u8[4] === 0x0d && u8[5] === 0x0a && u8[6] === 0x1a && u8[7] === 0x0a
+  ) {
+    const width = ((u8[16] << 24) | (u8[17] << 16) | (u8[18] << 8) | u8[19]) >>> 0;
+    const height = ((u8[20] << 24) | (u8[21] << 16) | (u8[22] << 8) | u8[23]) >>> 0;
+    return width > 0 && height > 0 ? { width, height, format: 'png' } : null;
+  }
+
+  // GIF: GIF87a / GIF89a, 宽高位于偏移 6..9 (小端)
+  if (len >= 10 && u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38) {
+    const width = u8[6] | (u8[7] << 8);
+    const height = u8[8] | (u8[9] << 8);
+    return width > 0 && height > 0 ? { width, height, format: 'gif' } : null;
+  }
+
+  // WEBP: RIFF....WEBP
+  if (
+    len >= 30 &&
+    u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 &&
+    u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50
+  ) {
+    const chunk = String.fromCharCode(u8[12], u8[13], u8[14], u8[15]);
+    if (chunk === 'VP8X' && len >= 30) {
+      const width = 1 + (u8[24] | (u8[25] << 8) | (u8[26] << 16));
+      const height = 1 + (u8[27] | (u8[28] << 8) | (u8[29] << 16));
+      return width > 0 && height > 0 ? { width, height, format: 'webp' } : null;
+    }
+    if (chunk === 'VP8 ' && len >= 30 && u8[23] === 0x9d && u8[24] === 0x01 && u8[25] === 0x2a) {
+      const width = (u8[26] | (u8[27] << 8)) & 0x3fff;
+      const height = (u8[28] | (u8[29] << 8)) & 0x3fff;
+      return width > 0 && height > 0 ? { width, height, format: 'webp' } : null;
+    }
+    if (chunk === 'VP8L' && len >= 25 && u8[20] === 0x2f) {
+      const b0 = u8[21];
+      const b1 = u8[22];
+      const b2 = u8[23];
+      const b3 = u8[24];
+      const width = 1 + (b0 | ((b1 & 0x3f) << 8));
+      const height = 1 + (((b1 & 0xc0) >> 6) | (b2 << 2) | ((b3 & 0x0f) << 10));
+      return width > 0 && height > 0 ? { width, height, format: 'webp' } : null;
+    }
+  }
+
+  // JPEG: FF D8，扫描 SOF0..SOF3 / SOF5..SOF7 / SOF9..SOF11 / SOF13..SOF15
+  if (len >= 4 && u8[0] === 0xff && u8[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 4 < len) {
+      if (u8[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      while (offset < len && u8[offset] === 0xff) offset += 1;
+      if (offset >= len) break;
+      const marker = u8[offset];
+      offset += 1;
+      if (marker === 0xd9 || marker === 0xda) break; // EOI / SOS
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+      if (offset + 2 > len) break;
+      const segLen = (u8[offset] << 8) | u8[offset + 1];
+      if (segLen < 2 || offset + segLen > len) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segLen >= 7 && offset + 7 <= len) {
+        const height = (u8[offset + 3] << 8) | u8[offset + 4];
+        const width = (u8[offset + 5] << 8) | u8[offset + 6];
+        return width > 0 && height > 0 ? { width, height, format: 'jpeg' } : null;
+      }
+      offset += segLen;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 按视觉网格像素尺寸估算图片 Token 占用（参考现代多模态 768px/258-token 瓦片与 patch 缩放规则；缺省宽高回退 1200）
+ */
+export function estimateImageTokensByDimensions(width, height, fallback = DEFAULT_IMAGE_FALLBACK_TOKENS) {
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    return fallback;
+  }
+  if (w <= 384 && h <= 384) return 258;
+  const maxEdge = Math.max(w, h);
+  let scaledW = w;
+  let scaledH = h;
+  if (maxEdge > 3072) {
+    const scale = 3072 / maxEdge;
+    scaledW = Math.max(1, Math.round(w * scale));
+    scaledH = Math.max(1, Math.round(h * scale));
+  }
+  const tilesX = Math.max(1, Math.ceil(scaledW / 768));
+  const tilesY = Math.max(1, Math.ceil(scaledH / 768));
+  return Math.min(4128, Math.max(258, tilesX * tilesY * 258));
+}
+
+/**
+ * 推导工具来源标签（内置工具 / MCP:<server> / 插件:<plugin>）
+ */
+export function resolveToolSourceLabel(toolName, { mcpServers = null, pluginMcpMap = null } = {}) {
+  const raw = typeof toolName === 'string' ? toolName.trim() : '';
+  if (!raw) return '内置';
+  const lower = raw.toLowerCase();
+
+  if (lower.startsWith('mcp__')) {
+    const rest = raw.slice(5);
+    const sep = rest.indexOf('__');
+    const server = sep > 0 ? rest.slice(0, sep) : rest;
+    const pluginName = pluginMcpMap && typeof pluginMcpMap.get === 'function' ? pluginMcpMap.get(server) : '';
+    return pluginName ? `插件:${pluginName} (MCP:${server})` : `MCP:${server}`;
+  }
+  if (lower.startsWith('mcp_')) {
+    const rest = raw.slice(4);
+    if (mcpServers && typeof mcpServers[Symbol.iterator] === 'function') {
+      const sorted = [...mcpServers].filter(Boolean).sort((a, b) => b.length - a.length);
+      for (const srv of sorted) {
+        const prefix = `${srv}_`;
+        if (rest.toLowerCase().startsWith(prefix.toLowerCase())) {
+          const pluginName = pluginMcpMap && typeof pluginMcpMap.get === 'function' ? pluginMcpMap.get(srv) : '';
+          return pluginName ? `插件:${pluginName} (MCP:${srv})` : `MCP:${srv}`;
+        }
+      }
+    }
+    const idx = rest.indexOf('_');
+    const server = idx > 0 ? rest.slice(0, idx) : rest;
+    const pluginName = pluginMcpMap && typeof pluginMcpMap.get === 'function' ? pluginMcpMap.get(server) : '';
+    return pluginName ? `插件:${pluginName} (MCP:${server})` : `MCP:${server}`;
+  }
+
+  if (lower === 'call_mcp_tool' || lower === 'list_resources' || lower === 'read_resource') {
+    return '内置 (MCP 桥接)';
+  }
+  return '内置';
 }

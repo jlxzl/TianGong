@@ -8,11 +8,35 @@ export type InsightsRpcMethod =
   | 'insights.session'
   | 'insights.stepDetail'
   | 'insights.fleet'
-  | 'insights.previewFile';
+  | 'insights.previewFile'
+  | 'insights.sessionDelta'
+  | 'insights.sessionHistory'
+  | 'insights.sessionOverviewCard';
 
 export type InsightsRange = '1d' | '7d' | '30d';
 
 export type InsightsSort = 'recent' | 'tokens' | 'context' | 'drops' | 'cost';
+
+export type InsightsCoverage = 'all' | 'active' | 'archived';
+
+export type OverviewPickField = 'skill' | 'tool' | 'command' | 'model' | 'category';
+
+export interface OverviewPickFilter {
+  field: OverviewPickField;
+  value: string;
+}
+
+export type TimelineOverlayMetric = 'none' | 'duration' | 'tps' | 'cache';
+
+export type DeltaBaseMode = 'step' | 'turn';
+
+export type ToolSortMode = 'size' | 'count' | 'name';
+
+export type FileSortMode = 'count' | 'lines' | 'latest' | 'path' | 'name';
+
+export type ContextPlacementMode = 'all' | 'tab' | 'sidebar' | 'hide';
+
+export type SessionHistoryPart = 'steps' | 'events' | 'files' | 'commands';
 
 export type SessionTabId = 'chat' | 'context' | 'fleet';
 
@@ -87,6 +111,13 @@ export interface InsightsSettings {
   defaultOverviewRange: InsightsRange;
   defaultTimelineGranularity: TimelineGranularity;
   defaultTimelineMode: TimelineMode;
+  contextPlacement?: ContextPlacementMode;
+  overviewAutoSteps?: number;
+  defaultDeltaBase?: DeltaBaseMode;
+  defaultToolSort?: ToolSortMode;
+  defaultFileSort?: FileSortMode;
+  contextJumpEnabled?: boolean;
+  contextModalShortcut?: string;
 }
 
 export interface UsageCostBreakdown {
@@ -155,6 +186,10 @@ export interface CacheDropAttribution {
 export interface InsightsOverviewRequest {
   range?: InsightsRange;
   date?: string;
+  startDate?: string;
+  endDate?: string;
+  coverage?: InsightsCoverage;
+  pick?: OverviewPickFilter | null;
   workspace?: string;
   query?: string;
   sort?: InsightsSort;
@@ -273,6 +308,24 @@ export interface OverviewSessionCard {
   activeDurationMs: number;
   lastActiveMs: number;
   lastDropCause: CacheDropCause | null;
+  miniComposition?: CompositionSlice[];
+  lastUserMessage?: string;
+  teamCostUsd?: number;
+  teamTokens?: number;
+  archived?: boolean;
+  unpricedCalls?: number;
+}
+
+export interface OverviewBackfillProgress {
+  totalFiles: number;
+  scannedFiles: number;
+  ready: boolean;
+  percent: number;
+}
+
+export interface OverviewPricingSummary {
+  unpricedModels: string[];
+  unpricedCalls: number;
 }
 
 export interface InsightsOverviewResponse {
@@ -280,6 +333,10 @@ export interface InsightsOverviewResponse {
   updatedAt: number;
   range: InsightsRange;
   selectedDate: string;
+  startDate?: string;
+  endDate?: string;
+  coverage?: InsightsCoverage;
+  pick?: OverviewPickFilter | null;
   selectedWorkspace: string;
   query: string;
   sort: InsightsSort;
@@ -296,6 +353,8 @@ export interface InsightsOverviewResponse {
   totalSessions: number;
   page: number;
   pageSize: number;
+  backfill?: OverviewBackfillProgress;
+  pricingSummary?: OverviewPricingSummary;
 }
 
 /* ============================================================================
@@ -326,6 +385,24 @@ export interface SessionHeaderMeta {
   childCount: number;
 }
 
+export interface SessionTimingSpan {
+  kind: 'model' | 'tool' | 'idle';
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+  stepIndex: number | null;
+  label?: string;
+}
+
+export interface SessionToolSummaryItem {
+  name: string;
+  source: string;
+  count: number;
+  errorCount: number;
+  estimatedTokens: number;
+  sampleArgKeys: string[];
+}
+
 export interface SessionStats {
   turnsCount: number;
   generationsCount: number;
@@ -346,6 +423,14 @@ export interface SessionStats {
   toolDurationMs: number;
   avgTtftMs: number | null;
   avgStreamingMs: number | null;
+  avgTps?: number | null;
+  idleWaitMs?: number;
+  activeDurationMs?: number;
+  unpricedCalls?: number;
+  unpricedModels?: string[];
+  pricingNote?: string;
+  timingSpans?: SessionTimingSpan[];
+  toolSummary?: SessionToolSummaryItem[];
 }
 
 export interface ContextCompositionChild {
@@ -380,6 +465,10 @@ export interface SessionComposition {
   segments: ContextCompositionSegment[];
   localPrefixFiles: PrefixFileRecord[];
   nativeBreakdown: NativeContextCategoryGroup[];
+  compactThresholdTokens?: number;
+  reservedOutputTokens?: number;
+  headroomTokens?: number;
+  prefixSnapshotSource?: 'historical' | 'current';
 }
 
 export interface SessionEventFlag {
@@ -394,6 +483,8 @@ export interface SessionEventFlag {
   summary: string;
   cause?: CacheDropCause;
   attribution?: CacheDropAttribution | null;
+  changedFiles?: PrefixChangeItem[];
+  deltaTokens?: number;
   meta?: Record<string, string | number | boolean | null>;
 }
 
@@ -418,10 +509,14 @@ export interface SessionTimelinePoint {
   ttftMs: number | null;
   streamingMs: number | null;
   retries: number;
+  durationMs?: number | null;
+  tps?: number | null;
+  idleWaitMs?: number;
   byCategory: Partial<Record<ContextCategoryKey, number>>;
   deltaByCategory: Partial<Record<ContextCategoryKey, number>>;
   summaryLines: string[];
   events: SessionEventFlag[];
+  milestones?: Array<{ kind: string; label: string; severity?: 'info' | 'warn' | 'danger' }>;
 }
 
 export type ContextStepRole = 'user' | 'system' | 'assistant' | 'tool' | 'checkpoint';
@@ -451,6 +546,16 @@ export interface ContextBrowserStepSummary {
   hasFullDetail: boolean;
 }
 
+export interface FileActivityOperation {
+  stepIndex: number;
+  tsMs: number | null;
+  op: 'read' | 'write' | 'edit' | 'search' | 'image';
+  toolName: string;
+  linesAdded: number;
+  linesRemoved: number;
+  detail?: string;
+}
+
 export interface FileActivityItem {
   path: string;
   displayPath: string;
@@ -466,6 +571,7 @@ export interface FileActivityItem {
   lastStepIndex: number;
   lastTsMs: number | null;
   previewable: boolean;
+  operations?: FileActivityOperation[];
 }
 
 export interface CommandExecutionItem {
@@ -477,6 +583,10 @@ export interface CommandExecutionItem {
   durationMs: number | null;
   exitCode: number | null;
   status: 'ok' | 'error' | 'running' | 'unknown';
+  outputPreview?: string;
+  hasOutput?: boolean;
+  isSlow?: boolean;
+  isBackground?: boolean;
 }
 
 export interface CommandProgramSummary {
@@ -489,6 +599,9 @@ export interface CommandProgramSummary {
 export interface SessionCommandActivity {
   totalCommands: number;
   errorCount: number;
+  slowCount?: number;
+  backgroundCount?: number;
+  attention?: CommandExecutionItem[];
   programs: CommandProgramSummary[];
   executions: CommandExecutionItem[];
 }
@@ -497,6 +610,19 @@ export interface InsightsSessionAvailability {
   hasDb: boolean;
   hasTranscript: boolean;
   hasFullTranscript: boolean;
+}
+
+export interface InsightsSessionPagination {
+  stepsTotal: number;
+  stepsTruncated: boolean;
+  stepsNextBefore?: number | null;
+  eventsTotal: number;
+  eventsTruncated: boolean;
+  commandsTotal: number;
+  commandsTruncated: boolean;
+  filesTotal: number;
+  payloadTrimmed?: boolean;
+  responseBytesEstimate?: number;
 }
 
 export interface InsightsSessionResponse {
@@ -511,6 +637,7 @@ export interface InsightsSessionResponse {
   fileActivity: FileActivityItem[];
   commandActivity: SessionCommandActivity;
   available: InsightsSessionAvailability;
+  pagination?: InsightsSessionPagination;
 }
 
 /* ============================================================================
@@ -608,6 +735,10 @@ export interface FleetMemberNode {
   startedAtMs: number | null;
   lastActiveMs: number | null;
   activeDurationMs: number;
+  lastReplyPreview?: string;
+  initialPromptPreview?: string;
+  unpricedCalls?: number;
+  dataTruncated?: boolean;
 }
 
 export interface FleetEdge {
@@ -626,6 +757,9 @@ export interface FleetTaskItem {
   group: string;
   dependencies: string[];
   detail?: string;
+  writeScopes?: string[];
+  source?: 'swarm_plan' | 'delegation';
+  stepIndex?: number | null;
 }
 
 export interface FleetSwimlaneSpan {
@@ -657,6 +791,7 @@ export interface FleetSummaryMetrics {
   totalTokens: number;
   totalCostUsd: number;
   avgCacheHitRatePct: number | null;
+  dataTruncated?: boolean;
 }
 
 export interface InsightsFleetResponse {
@@ -666,6 +801,7 @@ export interface InsightsFleetResponse {
   rootConversationId: string;
   hasSwarmPlan: boolean;
   swarmPlanPath: string;
+  dataTruncated?: boolean;
   summary: FleetSummaryMetrics;
   members: FleetMemberNode[];
   edges: FleetEdge[];
@@ -746,6 +882,93 @@ export interface PreviewDrawerRequest {
   targetConversationId?: string;
 }
 
+/* ============================================================================
+ * RPC 6-8: 历史快照对比、游标分页与右侧轻量概览卡
+ * ============================================================================ */
+
+export interface InsightsSessionDeltaRequest {
+  conversationId: string;
+  seq: number | null;
+  baseSeq?: number | null;
+  baseMode?: DeltaBaseMode;
+}
+
+export interface SessionDeltaCategoryDiff {
+  key: ContextCategoryKey;
+  label: string;
+  tokens: number;
+  baseTokens: number;
+  deltaTokens: number;
+  addedCount: number;
+  removedCount: number;
+}
+
+export interface InsightsSessionDeltaResponse {
+  schemaVersion: number;
+  found: boolean;
+  conversationId: string;
+  seq: number | null;
+  baseSeq: number | null;
+  approximate: boolean;
+  totalTokens: number;
+  baseTotalTokens: number;
+  tokenUp: number;
+  tokenDown: number;
+  netDeltaTokens: number;
+  snapshotSteps: ContextBrowserStepSummary[];
+  addedSteps: ContextBrowserStepSummary[];
+  removedSteps: ContextBrowserStepSummary[];
+  categoryDiffs: SessionDeltaCategoryDiff[];
+}
+
+export interface InsightsSessionHistoryRequest {
+  conversationId: string;
+  part: SessionHistoryPart;
+  beforeStepIndex?: number | null;
+  limit?: number;
+}
+
+export interface InsightsSessionHistoryResponse {
+  schemaVersion: number;
+  found: boolean;
+  conversationId: string;
+  part: SessionHistoryPart;
+  total: number;
+  hasMore: boolean;
+  nextBeforeStepIndex: number | null;
+  items: unknown[];
+}
+
+export interface InsightsSessionOverviewCardRequest {
+  conversationId: string;
+}
+
+export interface InsightsSessionOverviewCardResponse {
+  schemaVersion: number;
+  found: boolean;
+  conversationId: string;
+  usedTokens: number;
+  maxTokens: number;
+  fillPct: number | null;
+  cacheHitRatePct: number | null;
+  estimatedCostUsd: number;
+  unexpectedDrops: number;
+  counts: {
+    tools: number;
+    commands: number;
+    skills: number;
+    subagents: number;
+  };
+  recentBars: Array<{
+    turnIndex: number;
+    stepIndex: number | null;
+    totalTokens: number;
+    deltaTokens: number;
+    hasDrop: boolean;
+    hasCompaction: boolean;
+  }>;
+}
+
 export interface SessionTabsController {
   version: string;
   active: boolean;
@@ -754,6 +977,9 @@ export interface SessionTabsController {
   getCurrentConversationId?: () => string;
   openPreviewDrawer?: (req: PreviewDrawerRequest) => void;
   closePreviewDrawer?: () => void;
+  focusStepInContext?: (stepIndex: number, section?: 'browser' | 'files' | 'commands' | 'events') => void;
+  openContextModal?: () => void;
+  closeContextModal?: () => void;
 }
 
 export type InsightsHostCaller = (

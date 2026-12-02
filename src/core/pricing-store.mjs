@@ -1,6 +1,6 @@
 /**
  * 天工（TianGong）官方模型定价同步与本地缓存模块（零第三方依赖）
- * - 支持定时同步 Google AI Studio 官方定价 Markdown 与 Vertex Partner 合作模型定价页
+ * - 支持定时同步 Google AI Studio 官方定价 Markdown、Vertex Partner 合作模型定价页与 models.dev 通用目录
  * - 支持定时调价字段（until / next）与 promo / standard 费率解析
  * - 持久化至 ${PLUGIN_DATA}/pricing-cache.json（24h TTL，跨进程原子落盘）
  * - 全链路 Fail-Open：离线、超时或页面结构变更时无缝回落内置快照定价，绝不阻断核心功能
@@ -14,14 +14,46 @@ import {
   withFileLockSync
 } from './atomic-fs.mjs';
 import { getPluginDataDir } from './settings.mjs';
-import { setRuntimePricingRates, splitModelId } from './models.mjs';
+import {
+  MODELS_DEV_PRICING_SOURCE,
+  isSubscriptionPlanProvider,
+  lookupRateDetailInList,
+  resolveEffectiveRate,
+  setRuntimePricingRates,
+  toValidRateNumber
+} from './models.mjs';
 
 export const OFFICIAL_PRICING_SOURCE = 'https://aistudio.google.com/docs/pricing';
 export const PARTNER_PRICING_SOURCE = 'https://cloud.google.com/model-garden/partner-models/pricing';
+export { MODELS_DEV_PRICING_SOURCE, resolveEffectiveRate };
 export const DEFAULT_PRICING_TTL_MS = 24 * 3600 * 1000;
 const SNAPSHOT_VERIFIED_AT = '2026-12-01';
 const OFFICIAL_FETCH_TIMEOUT_MS = 10_000;
 const PARTNER_FETCH_TIMEOUT_MS = 8_000;
+const MODELS_DEV_FETCH_TIMEOUT_MS = 8_000;
+
+const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+const PRIMARY_MAKER_PRIORITY = new Map([
+  ['openai', 1],
+  ['anthropic', 2],
+  ['google', 3],
+  ['deepseek', 4],
+  ['alibaba', 5],
+  ['alibaba-cn', 6],
+  ['moonshotai', 7],
+  ['moonshotai-cn', 8],
+  ['zhipuai', 9],
+  ['zai', 10],
+  ['xai', 11],
+  ['mistral', 12],
+  ['meta', 13],
+  ['minimax', 14],
+  ['minimax-cn', 15],
+  ['xiaomi', 16],
+  ['cohere', 17],
+  ['nvidia', 18]
+]);
 
 export const DEFAULT_PRICING_RATES = Object.freeze([
   Object.freeze({ model: 'gemini-4-neon', input: 3.0, cache: 0.15, output: 15.0, source: OFFICIAL_PRICING_SOURCE, verifiedAt: SNAPSHOT_VERIFIED_AT }),
@@ -38,17 +70,17 @@ export function getPricingCachePath(dataDir) {
 }
 
 function isPositiveRateNumber(v) {
-  return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1000;
+  return toValidRateNumber(v) !== null;
 }
 
 function sanitizeRateEntry(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const model = typeof raw.model === 'string' ? raw.model.trim().toLowerCase() : '';
-  if (!model) return null;
-  const input = Number(raw.input);
-  const cache = Number(raw.cache);
-  const output = Number(raw.output);
-  if (!isPositiveRateNumber(input) || !isPositiveRateNumber(cache) || !isPositiveRateNumber(output)) {
+  if (!model || UNSAFE_OBJECT_KEYS.has(model)) return null;
+  const input = toValidRateNumber(raw.input);
+  const cache = toValidRateNumber(raw.cache);
+  const output = toValidRateNumber(raw.output);
+  if (input === null || cache === null || output === null) {
     return null;
   }
   const out = {
@@ -59,11 +91,21 @@ function sanitizeRateEntry(raw) {
     source: typeof raw.source === 'string' && raw.source ? raw.source : OFFICIAL_PRICING_SOURCE,
     verifiedAt: typeof raw.verifiedAt === 'string' && raw.verifiedAt ? raw.verifiedAt : SNAPSHOT_VERIFIED_AT
   };
+  if (typeof raw.provider === 'string' && raw.provider.trim()) {
+    const provider = raw.provider.trim().toLowerCase();
+    if (UNSAFE_OBJECT_KEYS.has(provider) || isSubscriptionPlanProvider(provider) || isSubscriptionPlanProvider(model)) {
+      return null;
+    }
+    out.provider = provider;
+  }
+  if (typeof raw.canonical === 'string' && raw.canonical.trim()) {
+    out.canonical = raw.canonical.trim().toLowerCase();
+  }
   if (typeof raw.until === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw.until) && raw.next && typeof raw.next === 'object') {
-    const ni = Number(raw.next.input);
-    const nc = Number(raw.next.cache);
-    const no = Number(raw.next.output);
-    if (isPositiveRateNumber(ni) && isPositiveRateNumber(nc) && isPositiveRateNumber(no)) {
+    const ni = toValidRateNumber(raw.next.input);
+    const nc = toValidRateNumber(raw.next.cache);
+    const no = toValidRateNumber(raw.next.output);
+    if (ni !== null && nc !== null && no !== null) {
       out.until = raw.until;
       out.next = { input: ni, cache: nc, output: no };
     }
@@ -160,50 +202,109 @@ export function parsePartnerPricingHtml(html, date = new Date().toISOString().sl
 }
 
 /**
- * 按日期与计费模式（promo / standard）解析单条模型费率
+ * 解析 models.dev/api.json 通用模型定价目录作为第三源兜底（跳过订阅制 $0 套餐分支）
  */
-export function resolveEffectiveRate(rate, { pricingMode = 'promo', date } = {}) {
-  if (!rate || typeof rate !== 'object') return null;
-  const day = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)
-    ? date
-    : new Date().toISOString().slice(0, 10);
-  const hasScheduled = Boolean(rate.until && rate.next);
-  const useNext = hasScheduled && (pricingMode === 'standard' || day >= rate.until);
-  const active = useNext ? rate.next : rate;
-  return {
-    input: Number(active.input),
-    cache: Number(active.cache),
-    output: Number(active.output)
-  };
+export function parseModelsDevCatalog(jsonData, date = new Date().toISOString().slice(0, 10)) {
+  let root = jsonData;
+  if (typeof root === 'string') {
+    try {
+      root = JSON.parse(root.replace(/^\uFEFF/, ''));
+    } catch {
+      return [];
+    }
+  }
+  if (!root || typeof root !== 'object' || Array.isArray(root)) return [];
+
+  const rates = [];
+  for (const rawPid of Object.keys(root)) {
+    const pid = rawPid.trim().toLowerCase();
+    if (!pid || UNSAFE_OBJECT_KEYS.has(pid) || isSubscriptionPlanProvider(pid)) continue;
+    const providerRecord = root[rawPid];
+    if (!providerRecord || typeof providerRecord !== 'object' || Array.isArray(providerRecord)) continue;
+    const modelsObj = providerRecord.models;
+    if (!modelsObj || typeof modelsObj !== 'object' || Array.isArray(modelsObj)) continue;
+
+    for (const rawMid of Object.keys(modelsObj)) {
+      const mid = rawMid.trim().toLowerCase();
+      if (!mid || UNSAFE_OBJECT_KEYS.has(mid) || isSubscriptionPlanProvider(mid)) continue;
+      const modelRecord = modelsObj[rawMid];
+      if (!modelRecord || typeof modelRecord !== 'object' || Array.isArray(modelRecord)) continue;
+      const cost = modelRecord.cost;
+      if (!cost || typeof cost !== 'object' || Array.isArray(cost)) continue;
+
+      const input = toValidRateNumber(cost.input);
+      const output = toValidRateNumber(cost.output);
+      if (input === null || output === null) continue;
+      const cache = toValidRateNumber(cost.cache_read) ?? input;
+
+      const canonicalRaw = modelRecord.canonical_model_id;
+      const canonical = typeof canonicalRaw === 'string' && canonicalRaw.trim()
+        ? canonicalRaw.trim().toLowerCase()
+        : '';
+
+      const entry = {
+        model: mid,
+        provider: pid,
+        ...(canonical ? { canonical } : {}),
+        input,
+        cache,
+        output,
+        source: MODELS_DEV_PRICING_SOURCE,
+        verifiedAt: date
+      };
+      rates.push(entry);
+    }
+  }
+
+  // 原厂供应商优先排序，保证同类条目确定性落盘
+  rates.sort((a, b) => {
+    const pa = PRIMARY_MAKER_PRIORITY.get(a.provider) ?? 999;
+    const pb = PRIMARY_MAKER_PRIORITY.get(b.provider) ?? 999;
+    if (pa !== pb) return pa - pb;
+    if (a.provider !== b.provider) return a.provider.localeCompare(b.provider);
+    return a.model.localeCompare(b.model);
+  });
+
+  return rates;
 }
 
 /**
- * 从价目列表中查找指定模型的生效单价（查不到返回 null）
+ * 从价目列表中查找指定模型的生效单价（优先权威官方源，未命中再走 models.dev 8 级回退匹配）
  */
-export function lookupRateInList(modelRaw, rates, { pricingMode = 'promo', date } = {}) {
-  if (!Array.isArray(rates) || rates.length === 0) return null;
-  const { baseId } = splitModelId(modelRaw);
-  if (!baseId) return null;
-  const matched = rates.find((r) => r && (baseId === r.model || baseId.startsWith(`${r.model}-`)));
-  return matched ? resolveEffectiveRate(matched, { pricingMode, date }) : null;
+export function lookupRateInList(modelRaw, rates, { provider = '', pricingMode = 'promo', date } = {}) {
+  const detail = lookupRateDetailInList(modelRaw, rates, { provider, pricingMode, date });
+  return detail ? detail.rate : null;
 }
 
 function mergeWithDefaults(parsedRates) {
-  const clean = [];
-  const seen = new Set();
+  const authoritative = [];
+  const modelsDev = [];
+  const seenAuth = new Set();
+  const seenDev = new Set();
+
   for (const r of parsedRates) {
     const safe = sanitizeRateEntry(r);
-    if (!safe || seen.has(safe.model)) continue;
-    seen.add(safe.model);
-    clean.push(safe);
-  }
-  for (const def of DEFAULT_PRICING_RATES) {
-    if (!seen.has(def.model)) {
-      seen.add(def.model);
-      clean.push({ ...def, ...(def.next ? { next: { ...def.next } } : {}) });
+    if (!safe) continue;
+    if (safe.source === MODELS_DEV_PRICING_SOURCE || safe.provider) {
+      const devKey = `${safe.provider || ''}\u0000${safe.model}`;
+      if (seenDev.has(devKey)) continue;
+      seenDev.add(devKey);
+      modelsDev.push(safe);
+    } else {
+      if (seenAuth.has(safe.model)) continue;
+      seenAuth.add(safe.model);
+      authoritative.push(safe);
     }
   }
-  return clean;
+
+  for (const def of DEFAULT_PRICING_RATES) {
+    if (!seenAuth.has(def.model)) {
+      seenAuth.add(def.model);
+      authoritative.push({ ...def, ...(def.next ? { next: { ...def.next } } : {}) });
+    }
+  }
+
+  return [...authoritative, ...modelsDev];
 }
 
 /**
@@ -273,14 +374,18 @@ export async function refreshPricingCache({
 
   const today = new Date(now).toISOString().slice(0, 10);
   try {
-    const [mainRes, partnerRes] = await Promise.allSettled([
-      fetcher(OFFICIAL_PRICING_SOURCE, {
+    const [mainRes, partnerRes, modelsDevRes] = await Promise.allSettled([
+      Promise.resolve().then(() => fetcher(OFFICIAL_PRICING_SOURCE, {
         headers: { Accept: 'text/markdown' },
         signal: AbortSignal.timeout(OFFICIAL_FETCH_TIMEOUT_MS)
-      }),
-      fetcher(PARTNER_PRICING_SOURCE, {
+      })),
+      Promise.resolve().then(() => fetcher(PARTNER_PRICING_SOURCE, {
         signal: AbortSignal.timeout(PARTNER_FETCH_TIMEOUT_MS)
-      })
+      })),
+      Promise.resolve().then(() => fetcher(MODELS_DEV_PRICING_SOURCE, {
+        headers: { Accept: 'application/json' },
+        signal: AbortSignal.timeout(MODELS_DEV_FETCH_TIMEOUT_MS)
+      }))
     ]);
 
     if (mainRes.status !== 'fulfilled' || !mainRes.value?.ok) {
@@ -309,10 +414,30 @@ export async function refreshPricingCache({
       partnerRates = [];
     }
 
+    let modelsDevRates = [];
+    try {
+      if (modelsDevRes.status === 'fulfilled' && modelsDevRes.value?.ok) {
+        let jsonData = null;
+        if (typeof modelsDevRes.value.json === 'function') {
+          jsonData = await modelsDevRes.value.json();
+        } else if (typeof modelsDevRes.value.text === 'function') {
+          jsonData = JSON.parse(await modelsDevRes.value.text());
+        }
+        modelsDevRates = parseModelsDevCatalog(jsonData, today);
+      }
+    } catch {
+      modelsDevRates = [];
+    }
+
     const prevPartner = partnerRates.length > 0
       ? partnerRates
-      : current.rates.filter((r) => r.model.startsWith('claude-'));
-    const mergedRates = mergeWithDefaults([...officialRates, ...prevPartner]);
+      : current.rates.filter(
+        (r) => r.source !== MODELS_DEV_PRICING_SOURCE && !r.provider && r.model.startsWith('claude-')
+      );
+    const prevModelsDev = modelsDevRates.length > 0
+      ? modelsDevRates
+      : current.rates.filter((r) => r.source === MODELS_DEV_PRICING_SOURCE || Boolean(r.provider));
+    const mergedRates = mergeWithDefaults([...officialRates, ...prevPartner, ...prevModelsDev]);
     const payload = {
       status: 'live',
       checkedAt: new Date(now).toISOString(),

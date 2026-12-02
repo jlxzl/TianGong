@@ -32,7 +32,9 @@ import {
   clampInt,
   CONTEXT_CATEGORY_META,
   CONTEXT_LEDGER_VERSION,
+  estimateImageTokensByDimensions,
   estimateTextTokens,
+  EXPECTED_CACHE_DROP_CAUSES,
   formatLocalDateKey,
   INSIGHTS_EVENT_LABELS,
   INSIGHTS_EVENT_TYPES,
@@ -40,14 +42,20 @@ import {
   INSIGHTS_RPC_METHODS,
   INSIGHTS_SCHEMA_VERSION,
   INSIGHTS_SORTS,
+  isExpectedCacheDropCause,
   MAX_PREVIEW_FILE_BYTES,
   MAX_PREVIEW_IMAGE_BYTES,
   extractCommandProgram,
   isSafeConversationId,
+  parseImageDimensionsFromBuffer,
   parseWorkspaceUri,
   PREFIX_FINGERPRINT_VERSION,
+  resolveToolSourceLabel,
+  sanitizeDateKey,
+  sanitizeInsightsCoverage,
   sanitizeInsightsRange,
-  sanitizeInsightsSort
+  sanitizeInsightsSort,
+  sanitizeOverviewPick
 } from '../src/core/insights-contract.mjs';
 import { durationMs } from '../src/core/protobuf.mjs';
 import {
@@ -982,8 +990,36 @@ test('insights-contract: 常量冻结、文本 Token 估算、工作区 URI 归�
     session: 'insights.session',
     stepDetail: 'insights.stepDetail',
     fleet: 'insights.fleet',
-    previewFile: 'insights.previewFile'
+    previewFile: 'insights.previewFile',
+    sessionDelta: 'insights.sessionDelta',
+    sessionHistory: 'insights.sessionHistory',
+    sessionOverviewCard: 'insights.sessionOverviewCard'
   });
+
+  // 预期/已归因缓存重建诱因 vs 未明异常
+  assert.equal(EXPECTED_CACHE_DROP_CAUSES.length, 10);
+  assert.equal(isExpectedCacheDropCause('prefix_rule_changed'), true);
+  assert.equal(isExpectedCacheDropCause('image_attachment'), true);
+  assert.equal(isExpectedCacheDropCause('upstream_eviction'), false);
+
+  // 新增日期/覆盖/pick/图片尺寸与工具来源纯函数校验
+  assert.equal(sanitizeDateKey('2026-12-01'), '2026-12-01');
+  assert.equal(sanitizeDateKey('2026-02-31'), '');
+  assert.equal(sanitizeInsightsCoverage('ACTIVE'), 'active');
+  assert.equal(sanitizeInsightsCoverage('bad', 'all'), 'all');
+  assert.deepEqual(sanitizeOverviewPick({ field: 'Tool', value: 'read_file' }), { field: 'tool', value: 'read_file' });
+  assert.equal(sanitizeOverviewPick({ field: 'unknown', value: 'x' }), null);
+
+  const pngHeader = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(pngHeader, 0);
+  pngHeader.writeUInt32BE(1536, 16);
+  pngHeader.writeUInt32BE(768, 20);
+  assert.deepEqual(parseImageDimensionsFromBuffer(pngHeader), { width: 1536, height: 768, format: 'png' });
+  assert.equal(estimateImageTokensByDimensions(300, 200), 258);
+  assert.equal(estimateImageTokensByDimensions(1536, 768), 516);
+  assert.equal(estimateImageTokensByDimensions(0, 0), 1200);
+  assert.equal(resolveToolSourceLabel('read_file'), '内置');
+  assert.equal(resolveToolSourceLabel('mcp_agy-fast_fast_batch_search', { mcpServers: ['agy-fast_fast'] }), 'MCP:agy-fast_fast');
 
   // 全部 11 类缓存掉 0 诱因均有非空中文标签
   assert.equal(CACHE_DROP_CAUSES.length, 11);
@@ -1117,7 +1153,14 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
     fleetTabVisibility: 'always',
     defaultOverviewRange: '7d',
     defaultTimelineGranularity: 'turn',
-    defaultTimelineMode: 'total'
+    defaultTimelineMode: 'total',
+    contextPlacement: 'all',
+    overviewAutoSteps: 200,
+    defaultDeltaBase: 'turn',
+    defaultToolSort: 'size',
+    defaultFileSort: 'count',
+    contextJumpEnabled: true,
+    contextModalShortcut: 'Ctrl+Shift+K'
   });
 
   const valid = sanitizeSettings({
@@ -1129,7 +1172,14 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         fleetTabVisibility: 'when-children',
         defaultOverviewRange: '30d',
         defaultTimelineGranularity: 'step',
-        defaultTimelineMode: 'delta'
+        defaultTimelineMode: 'delta',
+        contextPlacement: 'sidebar',
+        overviewAutoSteps: 100,
+        defaultDeltaBase: 'step',
+        defaultToolSort: 'count',
+        defaultFileSort: 'lines',
+        contextJumpEnabled: false,
+        contextModalShortcut: 'Alt+Shift+C'
       }
     }
   });
@@ -1140,7 +1190,14 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
     fleetTabVisibility: 'when-children',
     defaultOverviewRange: '30d',
     defaultTimelineGranularity: 'step',
-    defaultTimelineMode: 'delta'
+    defaultTimelineMode: 'delta',
+    contextPlacement: 'sidebar',
+    overviewAutoSteps: 100,
+    defaultDeltaBase: 'step',
+    defaultToolSort: 'count',
+    defaultFileSort: 'lines',
+    contextJumpEnabled: false,
+    contextModalShortcut: 'Alt+Shift+C'
   });
 
   const hiddenFleet = sanitizeSettings({
@@ -1850,5 +1907,33 @@ test('antigravity-db R1 回归: narrator 识别、summaries 分块与混排/负�
     assert.equal(textAffRes[0].lastModifiedMs, newestNumMs);
   } finally {
     rmSync(appTextAffinity, { recursive: true, force: true });
+  }
+});
+
+test('settings 终审回归: Minor-2 overviewAutoSteps 严禁将 null/空串/false/[] 强转为 0', () => {
+  for (const badVal of [null, '', '  ', false, [], 150]) {
+    const res = sanitizeSettings({
+      modules: {
+        insights: {
+          overviewAutoSteps: badVal
+        }
+      }
+    });
+    assert.equal(
+      res.modules.insights.overviewAutoSteps,
+      200,
+      `overviewAutoSteps=${JSON.stringify(badVal)} 应回退 200`
+    );
+  }
+
+  for (const validVal of [0, 300]) {
+    const res = sanitizeSettings({
+      modules: {
+        insights: {
+          overviewAutoSteps: validVal
+        }
+      }
+    });
+    assert.equal(res.modules.insights.overviewAutoSteps, validVal);
   }
 });

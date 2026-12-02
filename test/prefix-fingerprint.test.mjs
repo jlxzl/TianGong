@@ -16,7 +16,9 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   MAX_PREFIX_FILE_BYTES,
   classifyCacheDrop,
+  discoverLocalToolSources,
   estimateLocalPrefixBreakdown,
+  findHistoricalPrefixBreakdown,
   findPrefixChangeBetween,
   getPrefixFingerprintPath,
   scanPrefixFingerprintsOnce
@@ -552,7 +554,7 @@ test('prefix-fingerprint: classifyCacheDrop 覆盖全量 11 类诱因与优先�
   assert.ok(cUpstream.confidence === 'low' || cUpstream.confidence === 'medium');
 });
 
-test('prefix-fingerprint + cache-monitor: 联动在 CacheMonitor 审计事件输出文件级与图片归因', () => {
+test('prefix-fingerprint + cache-monitor: 统一口径下规则/图片归因计入可解释掉缓存，仅 upstream_eviction 写异常事件', () => {
   const env = createFingerprintEnv();
   const now = Date.now();
   const min = 60 * 1000;
@@ -591,25 +593,28 @@ test('prefix-fingerprint + cache-monitor: 联动在 CacheMonitor 审计事件输
       { step_index: 5, type: 'PLANNER_RESPONSE', content: 'analyzed' }
     ]);
 
+    // 3. 会话 3：无前缀变更、无图片、短间隔突发掉 0 -> upstream_eviction 才触发异常事件
+    env.writeConvDb('conv-upstream-drop', [
+      { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 75000, cacheReadTokens: 0, stepIndex: 1, ts: now - 15 * min },
+      { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 3000, cacheReadTokens: 75000, stepIndex: 3, ts: now - 14 * min },
+      { idx: 2, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 84000, cacheReadTokens: 0, stepIndex: 5, ts: now - 12 * min }
+    ]);
+
     const scanRes = scanCacheTelemetryOnce({
       dataDir: env.dataDir,
       appDataDir: env.appDataDir,
       now
     });
     assert.equal(scanRes.ok, true);
-    assert.equal(scanRes.newUnexpectedDrops, 2);
+    assert.equal(scanRes.newUnexpectedDrops, 1);
+    assert.equal(scanRes.stats.summary24h.idleOrRestartDrops, 2);
+    assert.equal(scanRes.stats.summary24h.unexpectedDrops, 1);
 
     const events = readEvents({ dataDir: env.dataDir, event: 'CacheMonitor' });
-    assert.equal(events.length, 2);
-
-    const ruleEv = events.find((e) => e.conversationId === 'conv-rule-drop');
-    assert.ok(ruleEv);
-    assert.match(ruleEv.reason, /规则文件变更/);
-    assert.match(ruleEv.reason, /~\/\.gemini\/config\/AGENTS\.md/);
-
-    const imgEv = events.find((e) => e.conversationId === 'conv-img-drop');
-    assert.ok(imgEv);
-    assert.match(imgEv.reason, /新增图片附件/);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].conversationId, 'conv-upstream-drop');
+    assert.equal(events[0].rule, 'cache_unexpected_drop');
+    assert.match(events[0].reason, /上游驱逐或重试/);
   } finally {
     env.cleanup();
   }
@@ -702,6 +707,210 @@ test('prefix-fingerprint R1 回归: M2 历史时间窗不随墙钟裁剪、M3 nu
       false,
       '远端 vscode-remote:// URI 不得被误当作本机工作区扫描'
     );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('prefix-fingerprint: 历史快照持久化、6h 节流与 60 条裁剪及 findHistoricalPrefixBreakdown 工作区回溯', () => {
+  const env = createFingerprintEnv();
+  const hour = 3600 * 1000;
+  const day = 24 * hour;
+  const t0 = Date.UTC(2026, 10, 20, 8, 0, 0);
+
+  try {
+    env.writeFile(join(env.configRoot, 'AGENTS.md'), '# 全局规则 v1');
+    env.writeFile(join(env.wsA, 'AGENTS.md'), '# 项目 A 规则 v1');
+    env.writeFile(join(env.wsB, 'AGENTS.md'), '# 项目 B 规则 v1');
+
+    // 1. 首次冷扫写入基线快照
+    const s1 = scanPrefixFingerprintsOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      workspaceRoots: [env.wsA, env.wsB],
+      now: t0
+    });
+    assert.equal(s1.ok, true);
+    assert.equal(s1.snapshot.snapshots.length, 1);
+    const snap1Tokens = s1.snapshot.snapshots[0].totalTokens;
+
+    // 2. 间隔 < 6 小时且无指纹变化 -> 不追加冗余快照
+    const s2 = scanPrefixFingerprintsOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      workspaceRoots: [env.wsA, env.wsB],
+      now: t0 + 2 * hour
+    });
+    assert.equal(s2.snapshot.snapshots.length, 1);
+
+    // 3. 间隔 >= 6 小时 -> 追加周期快照
+    const t6h = t0 + 6 * hour;
+    const s3 = scanPrefixFingerprintsOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      workspaceRoots: [env.wsA, env.wsB],
+      now: t6h
+    });
+    assert.equal(s3.snapshot.snapshots.length, 2);
+
+    // 4. 修改 wsA 规则触发变更 -> 即使 < 6 小时也立即追加新快照
+    const tChanged = t6h + 60_000;
+    env.writeFile(join(env.wsA, 'AGENTS.md'), '# 项目 A 规则大幅扩写 v2\n' + '详细规范条目。\n'.repeat(80));
+    const s4 = scanPrefixFingerprintsOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      workspaceRoots: [env.wsA, env.wsB],
+      now: tChanged
+    });
+    assert.equal(s4.changed, true);
+    assert.equal(s4.snapshot.snapshots.length, 3);
+    assert.ok(s4.snapshot.snapshots[2].totalTokens > snap1Tokens);
+
+    // 5. findHistoricalPrefixBreakdown 按 targetTsMs 精确回溯并按 workspaceRoot 隔离
+    const histBeforeChange = findHistoricalPrefixBreakdown(t0 + 30_000, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      workspaceRoot: env.wsA
+    });
+    assert.equal(histBeforeChange.source, 'historical');
+    assert.equal(histBeforeChange.breakdown.byKind.rule.count, 2); // global + wsA
+    assert.ok(histBeforeChange.breakdown.files.every((f) => !f.path.replace(/\\/g, '/').includes('proj-b')));
+
+    const histAfterChange = findHistoricalPrefixBreakdown(tChanged + 10_000, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      workspaceRoot: env.wsA
+    });
+    assert.equal(histAfterChange.source, 'historical');
+    assert.ok(histAfterChange.breakdown.totalTokens > histBeforeChange.breakdown.totalTokens);
+    assert.equal(histAfterChange.breakdown.byKind.rule.count, 2);
+
+    // 无 workspaceRoot 或远端 URI 时仅包含全局/插件文件，不含任何 <workspace>/
+    const histGlobalOnly = findHistoricalPrefixBreakdown(tChanged + 10_000, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir
+    });
+    assert.equal(histGlobalOnly.source, 'historical');
+    assert.equal(histGlobalOnly.breakdown.byKind.rule.count, 1);
+
+    const histRemote = findHistoricalPrefixBreakdown(tChanged + 10_000, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      workspaceRoot: 'vscode-remote://ssh-remote+dev/srv/app'
+    });
+    assert.equal(histRemote.source, 'historical');
+    assert.equal(histRemote.breakdown.byKind.rule.count, 1);
+
+    // 目标时间早于最早快照 -> 回退当前实时扫描并标记 source: 'current'
+    const tooEarly = findHistoricalPrefixBreakdown(t0 - 10_000, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      workspaceRoot: env.wsA
+    });
+    assert.equal(tooEarly.source, 'current');
+    assert.equal(tooEarly.breakdown.totalTokens, histAfterChange.breakdown.totalTokens);
+
+    // 6. 验证 7 天与 60 条快照上限裁剪
+    const fpPath = getPrefixFingerprintPath(env.dataDir);
+    const saved = JSON.parse(readFileSync(fpPath, 'utf8'));
+    const manySnapshots = [];
+    for (let i = 0; i < 65; i++) {
+      manySnapshots.push({
+        tsMs: tChanged + i * 1000,
+        files: saved.snapshots[0].files
+      });
+    }
+    // 加 2 条超过 7 天的旧快照
+    manySnapshots.unshift({ tsMs: tChanged - 8 * day, files: saved.snapshots[0].files });
+    saved.snapshots = manySnapshots;
+    writeFileSync(fpPath, JSON.stringify(saved), 'utf8');
+
+    const prunedRes = scanPrefixFingerprintsOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      workspaceRoots: [env.wsA, env.wsB],
+      now: tChanged + 70_000
+    });
+    assert.equal(prunedRes.snapshot.snapshots.length, 60);
+    assert.ok(prunedRes.snapshot.snapshots.every((sp) => sp.tsMs >= tChanged + 70_000 - 7 * day));
+    assert.ok(prunedRes.snapshot.snapshots.every((sp, idx) => idx === 0 || sp.tsMs >= prunedRes.snapshot.snapshots[idx - 1].tsMs));
+
+    // 7. 坏 JSON Fail-Open 回退 current
+    writeFileSync(fpPath, '{broken-json', 'utf8');
+    const brokenFallback = findHistoricalPrefixBreakdown(tChanged, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      workspaceRoot: env.wsA
+    });
+    assert.equal(brokenFallback.source, 'current');
+    assert.ok(brokenFallback.breakdown.totalTokens > 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('prefix-fingerprint: discoverLocalToolSources 只读探测全局与已启用插件 MCP 映射及 Fail-Open', () => {
+  const env = createFingerprintEnv();
+  try {
+    env.writeFile(
+      join(env.configRoot, 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { filesystem: { command: 'node' }, gitmcp: { command: 'npx' } } })
+    );
+    env.writeFile(
+      join(env.configRoot, 'config.json'),
+      JSON.stringify({
+        plugins: {
+          'agy-fast': { enabled: true },
+          'disabled-plug': { enabled: false }
+        }
+      })
+    );
+    env.writeFile(
+      join(env.configRoot, 'plugins', 'agy-fast', 'plugin.json'),
+      JSON.stringify({ name: 'agy-fast-plugin' })
+    );
+    env.writeFile(
+      join(env.configRoot, 'plugins', 'agy-fast', 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { 'agy-fast': { command: 'node' } } })
+    );
+    env.writeFile(
+      join(env.configRoot, 'plugins', 'default-on', 'plugin.json'),
+      JSON.stringify({ name: 'tiangong' })
+    );
+    env.writeFile(
+      join(env.configRoot, 'plugins', 'default-on', 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { tiangong: { command: 'node' } } })
+    );
+    env.writeFile(
+      join(env.configRoot, 'plugins', 'disabled-plug', 'plugin.json'),
+      JSON.stringify({ name: 'disabled-plug' })
+    );
+    env.writeFile(
+      join(env.configRoot, 'plugins', 'disabled-plug', 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { 'blocked-srv': { command: 'node' } } })
+    );
+    env.writeFile(
+      join(env.configRoot, 'plugins', 'meta-off', 'plugin.json'),
+      JSON.stringify({ name: 'meta-off', disabled: true })
+    );
+    env.writeFile(
+      join(env.configRoot, 'plugins', 'meta-off', 'mcp_config.json'),
+      JSON.stringify({ mcpServers: { 'meta-off-srv': { command: 'node' } } })
+    );
+
+    const sources = discoverLocalToolSources({ appDataDir: env.appDataDir });
+    assert.deepEqual(sources.mcpServers, ['agy-fast', 'filesystem', 'gitmcp', 'tiangong']);
+    assert.equal(sources.pluginMcpMap.get('agy-fast'), 'agy-fast-plugin');
+    assert.equal(sources.pluginMcpMap.get('tiangong'), 'tiangong');
+    assert.equal(sources.pluginMcpMap.has('filesystem'), false);
+    assert.equal(sources.pluginMcpMap.has('blocked-srv'), false);
+    assert.equal(sources.pluginMcpMap.has('meta-off-srv'), false);
+
+    // 显式 configRoot 且目录不存在/坏 JSON 时 Fail-Open 返回空结果
+    env.writeFile(join(env.configRoot, 'mcp_config.json'), '{bad-json');
+    const badRes = discoverLocalToolSources({ configRoot: join(env.root, 'nonexistent-config') });
+    assert.deepEqual(badRes.mcpServers, []);
+    assert.equal(badRes.pluginMcpMap.size, 0);
   } finally {
     env.cleanup();
   }

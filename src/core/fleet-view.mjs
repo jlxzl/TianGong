@@ -19,22 +19,84 @@ import {
   readConversationGenerations,
   readConversationSteps
 } from './antigravity-db.mjs';
-import { INSIGHTS_SCHEMA_VERSION, isSafeConversationId } from './insights-contract.mjs';
+import {
+  INSIGHTS_SCHEMA_VERSION,
+  formatLocalDateKey,
+  isExpectedCacheDropCause,
+  isSafeConversationId
+} from './insights-contract.mjs';
 import {
   estimateUsageCostUsd,
   formatModelLabel,
+  getRuntimePricingVersion,
   normalizeModelId
 } from './models.mjs';
+import {
+  classifyCacheDrop,
+  findPrefixChangeBetween
+} from './prefix-fingerprint.mjs';
 import { getStateKey } from './state.mjs';
 
 const MAX_ANCESTOR_HOPS = 8;
 const MAX_DESCENDANT_DEPTH = 6;
-const MAX_MEMBER_DB_READS = 40;
-const MAX_TRANSCRIPT_BYTES = 512 * 1024;
-const TRANSCRIPT_SLICE_BYTES = 256 * 1024;
-const MAX_FLEET_MESSAGES = 300;
+const MAX_MEMBER_DB_READS = 200;
+const JSONL_CHUNK_BYTES = 64 * 1024;
+const MAX_JSONL_LINE_BYTES = 4 * 1024 * 1024;
+const DEFAULT_FLEET_MESSAGES = 400;
+const HARD_MAX_FLEET_MESSAGES = 2000;
+const DEFAULT_MAX_FLEET_RESPONSE_BYTES = 4 * 1024 * 1024;
+const FLEET_CACHE_TTL_MS = 15_000;
+const FLEET_CACHE_MAX_ENTRIES = 16;
 const MIN_DROP_CTX_TOKENS = 50_000;
 const UNEXPECTED_DROP_MAX_IDLE_MINUTES = 15;
+
+const COLLAB_TOOL_NAMES = new Set([
+  'swarm',
+  'post_message',
+  'invoke_subagent',
+  'send_message',
+  'run_workflow'
+]);
+
+const DONE_STEP_STATUS_SET = new Set([
+  '3',
+  'DONE',
+  'CORTEX_STEP_STATUS_DONE',
+  'COMPLETED'
+]);
+
+const FLEET_LRU_CACHE = new Map();
+
+function buildFleetCacheKey(anchorId, { dataDir, appDataDir, maxMessages, maxResponseBytes } = {}) {
+  const resolvedApp = getAntigravityRoot(appDataDir);
+  const resolvedData = typeof dataDir === 'string' && dataDir ? dataDir : '';
+  return `${resolvedData}\0${resolvedApp}\0${anchorId}\0${maxMessages}\0${maxResponseBytes}\0p${getRuntimePricingVersion()}`;
+}
+
+function getFleetCacheEntry(cacheKey, now) {
+  const hit = FLEET_LRU_CACHE.get(cacheKey);
+  if (!hit) return null;
+  const age = now - hit.cachedAtMs;
+  if (!Number.isFinite(age) || age < 0 || age >= FLEET_CACHE_TTL_MS) {
+    FLEET_LRU_CACHE.delete(cacheKey);
+    return null;
+  }
+  FLEET_LRU_CACHE.delete(cacheKey);
+  FLEET_LRU_CACHE.set(cacheKey, hit);
+  return hit.value;
+}
+
+function setFleetCacheEntry(cacheKey, value, now) {
+  if (FLEET_LRU_CACHE.has(cacheKey)) {
+    FLEET_LRU_CACHE.delete(cacheKey);
+  } else if (FLEET_LRU_CACHE.size >= FLEET_CACHE_MAX_ENTRIES) {
+    const oldestKey = FLEET_LRU_CACHE.keys().next().value;
+    if (oldestKey !== undefined) {
+      FLEET_LRU_CACHE.delete(oldestKey);
+    }
+  }
+  FLEET_LRU_CACHE.set(cacheKey, { cachedAtMs: now, value });
+}
 
 function createEmptyFleetResponse(anchorConversationId = '', rootConversationId = '') {
   return {
@@ -44,6 +106,7 @@ function createEmptyFleetResponse(anchorConversationId = '', rootConversationId 
     rootConversationId,
     hasSwarmPlan: false,
     swarmPlanPath: '',
+    dataTruncated: false,
     summary: {
       totalMembers: 0,
       runningCount: 0,
@@ -51,7 +114,8 @@ function createEmptyFleetResponse(anchorConversationId = '', rootConversationId 
       killedCount: 0,
       totalTokens: 0,
       totalCostUsd: 0,
-      avgCacheHitRatePct: null
+      avgCacheHitRatePct: null,
+      dataTruncated: false
     },
     members: [],
     edges: [],
@@ -63,9 +127,10 @@ function createEmptyFleetResponse(anchorConversationId = '', rootConversationId 
 
 function truncateText(text, maxLen = 180) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
-  if (!clean) return '';
+  if (!clean || maxLen <= 0) return '';
   if (clean.length <= maxLen) return clean;
-  return `${clean.slice(0, Math.max(0, maxLen - 1))}...`;
+  if (maxLen <= 3) return clean.slice(0, maxLen);
+  return `${clean.slice(0, maxLen - 3)}...`;
 }
 
 function unwrapToolArg(val) {
@@ -121,54 +186,63 @@ function parseTimestampMs(raw) {
   return null;
 }
 
-function parseTranscriptLines(rawText, dropFirstLine, dropLastLine) {
-  if (!rawText) return [];
-  let text = rawText.replace(/^\uFEFF/, '');
-  if (dropFirstLine) {
-    const firstNl = text.indexOf('\n');
-    text = firstNl >= 0 ? text.slice(firstNl + 1) : '';
-  }
-  if (dropLastLine) {
-    const lastNl = text.lastIndexOf('\n');
-    if (lastNl >= 0) {
-      text = text.slice(0, lastNl);
-    } else {
-      text = '';
-    }
-  }
-  if (!text) return [];
-  const entries = [];
-  for (const line of text.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        entries.push(parsed);
-      }
-    } catch {
-      // 单行损坏静默跳过
-    }
-  }
-  return entries;
+function extractPromptPreview(entry) {
+  const candidates = [entry.content, entry.user_input, entry.text, entry.message];
+  const raw = candidates.find((v) => typeof v === 'string' && v.trim());
+  if (!raw) return '';
+  const reqMatch = raw.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
+  const picked = reqMatch && reqMatch[1].trim() ? reqMatch[1] : raw;
+  return truncateText(picked, 240);
 }
 
-function readExactAt(fd, length, position) {
-  const buf = Buffer.allocUnsafe(length);
-  let totalRead = 0;
-  while (totalRead < length) {
-    const n = readSync(fd, buf, totalRead, length - totalRead, position + totalRead);
-    if (n <= 0) break;
-    totalRead += n;
+function extractReplyPreview(entry) {
+  const candidates = [entry.content, entry.text, entry.message];
+  const raw = candidates.find((v) => typeof v === 'string' && v.trim());
+  if (!raw) return '';
+  return truncateText(raw, 240);
+}
+
+function extractResetSignal(entry, stepIndex) {
+  const typeUpper = String(entry.type || '').trim().toUpperCase();
+  if (typeUpper === 'CHECKPOINT' || typeUpper === 'COMPACTION' || typeUpper === 'SUMMARY') {
+    return { stepIndex, reason: 'compaction' };
   }
-  return buf.subarray(0, totalRead);
+  if (typeUpper === 'PLANNER_RESPONSE' || typeUpper === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') return null;
+  const bodyText = [entry.content, entry.text, entry.user_input, entry.message]
+    .filter((v) => typeof v === 'string' && v)
+    .join('\n');
+  if (!bodyText) return null;
+  if (/server restart|stopped due to server restart/i.test(bodyText)) {
+    return { stepIndex, reason: 'server_restart' };
+  }
+  if (/\/compact\b|resuming from a compaction|context compacted|conversation summary/i.test(bodyText)) {
+    return { stepIndex, reason: 'compaction' };
+  }
+  if (/<USER_SETTINGS_CHANGE>/i.test(bodyText)) {
+    return { stepIndex, reason: 'settings_change' };
+  }
+  return null;
+}
+
+function createEmptyTranscriptSummary() {
+  return {
+    transcriptMinTs: null,
+    transcriptMaxTs: null,
+    initialPromptPreview: '',
+    lastReplyPreview: '',
+    resetSignals: [],
+    collabEntries: [],
+    customSubagentNames: new Set(),
+    hadOversizedLine: false
+  };
 }
 
 /**
- * 带字节限额地读取会话 transcript.jsonl（超限文件仅取首尾片段防止卡顿）
+ * 以 64KB 缓冲流式逐行扫描成员 transcript.jsonl（跳过超 4MB 单行，绝不截断中段协作消息）
  */
-function readBoundedTranscriptEntries(conversationId, appDataDir) {
-  if (!isSafeConversationId(conversationId)) return [];
+function scanMemberTranscript(conversationId, appDataDir) {
+  const summary = createEmptyTranscriptSummary();
+  if (!isSafeConversationId(conversationId)) return summary;
   const transcriptPath = join(
     getAntigravityRoot(appDataDir),
     'brain',
@@ -177,47 +251,171 @@ function readBoundedTranscriptEntries(conversationId, appDataDir) {
     'logs',
     'transcript.jsonl'
   );
-  if (!existsSync(transcriptPath)) return [];
+  if (!existsSync(transcriptPath)) return summary;
 
   let fd = null;
   try {
     fd = openSync(transcriptPath, 'r');
     const st = fstatSync(fd);
-    if (!st.size) return [];
+    if (!st.size) return summary;
 
-    if (st.size <= MAX_TRANSCRIPT_BYTES) {
-      const chunk = readExactAt(fd, st.size, 0);
-      return parseTranscriptLines(chunk.toString('utf8'), false, false);
+    const readBuf = Buffer.allocUnsafe(JSONL_CHUNK_BYTES);
+    let pendingChunks = [];
+    let pendingBytes = 0;
+    let droppingOversizedLine = false;
+    let offset = 0;
+
+    const processLineBuffer = (lineBuf) => {
+      const text = lineBuf.toString('utf8').replace(/^\uFEFF/, '').trim();
+      if (!text) return;
+      let entry;
+      try {
+        entry = JSON.parse(text);
+      } catch {
+        // 单行损坏静默跳过
+        return;
+      }
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
+
+      const ts = parseTimestampMs(
+        entry.tsMs ?? entry.ts ?? entry.timestamp ?? entry.created_at ?? entry.createdAt
+      );
+      if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+        if (summary.transcriptMinTs === null || ts < summary.transcriptMinTs) {
+          summary.transcriptMinTs = ts;
+        }
+        if (summary.transcriptMaxTs === null || ts > summary.transcriptMaxTs) {
+          summary.transcriptMaxTs = ts;
+        }
+      }
+
+      const stepIndex = Number.isInteger(entry.step_index) ? entry.step_index : null;
+      const typeUpper = String(entry.type || '').trim().toUpperCase();
+      const roleLower = String(entry.role || '').trim().toLowerCase();
+
+      if (!summary.initialPromptPreview && (
+        typeUpper === 'USER_INPUT' ||
+        typeUpper === 'CORTEX_STEP_TYPE_USER_INPUT' ||
+        roleLower === 'user'
+      )) {
+        const promptPreview = extractPromptPreview(entry);
+        if (promptPreview) {
+          summary.initialPromptPreview = promptPreview;
+        }
+      }
+
+      if (
+        typeUpper === 'PLANNER_RESPONSE' ||
+        typeUpper === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' ||
+        roleLower === 'assistant'
+      ) {
+        const replyPreview = extractReplyPreview(entry);
+        if (replyPreview) {
+          summary.lastReplyPreview = replyPreview;
+        }
+      }
+
+      const resetSig = extractResetSignal(entry, stepIndex);
+      if (resetSig) {
+        summary.resetSignals.push(resetSig);
+      }
+      const isPlannerStep =
+        typeUpper === 'PLANNER_RESPONSE' ||
+        typeUpper === 'CORTEX_STEP_TYPE_PLANNER_RESPONSE' ||
+        roleLower === 'assistant';
+      if (!isPlannerStep && (
+        (Array.isArray(entry.media) && entry.media.length > 0) ||
+        (Array.isArray(entry.attachments) && entry.attachments.length > 0) ||
+        (Array.isArray(entry.images) && entry.images.length > 0)
+      )) {
+        summary.resetSignals.push({ stepIndex, reason: 'image_attachment' });
+      }
+
+      const calls = Array.isArray(entry.tool_calls)
+        ? entry.tool_calls
+        : (Array.isArray(entry.toolCalls) ? entry.toolCalls : []);
+      if (calls.length > 0) {
+        const collabCalls = [];
+        for (const call of calls) {
+          if (!call || typeof call !== 'object') continue;
+          const toolName = String(call.name || '').trim().toLowerCase();
+          if (!COLLAB_TOOL_NAMES.has(toolName)) continue;
+          const args = unwrapArgsObject(call.args ?? call.arguments ?? call.input);
+          if (toolName === 'invoke_subagent') {
+            const typeName = String(args.TypeName ?? args.typeName ?? '').trim().toLowerCase();
+            if (typeName && !BUILTIN_SUBAGENT_NAMES.has(typeName)) {
+              summary.customSubagentNames.add(typeName);
+            }
+          }
+          collabCalls.push({ toolName, args });
+        }
+        if (collabCalls.length > 0) {
+          summary.collabEntries.push({
+            stepIndex,
+            tsMs: ts,
+            toolCalls: collabCalls
+          });
+        }
+      }
+    };
+
+    while (offset < st.size) {
+      const bytesRead = readSync(fd, readBuf, 0, JSONL_CHUNK_BYTES, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+
+      let sliceStart = 0;
+      for (let i = 0; i < bytesRead; i++) {
+        if (readBuf[i] === 0x0a) {
+          const part = readBuf.subarray(sliceStart, i);
+          sliceStart = i + 1;
+          if (droppingOversizedLine) {
+            droppingOversizedLine = false;
+            pendingChunks = [];
+            pendingBytes = 0;
+            continue;
+          }
+          if (pendingBytes + part.length > MAX_JSONL_LINE_BYTES) {
+            summary.hadOversizedLine = true;
+            pendingChunks = [];
+            pendingBytes = 0;
+            continue;
+          }
+          let lineBuf;
+          if (pendingChunks.length === 0) {
+            lineBuf = part;
+          } else {
+            pendingChunks.push(Buffer.from(part));
+            lineBuf = Buffer.concat(pendingChunks);
+            pendingChunks = [];
+            pendingBytes = 0;
+          }
+          processLineBuffer(lineBuf);
+        }
+      }
+
+      if (sliceStart < bytesRead) {
+        const tail = readBuf.subarray(sliceStart, bytesRead);
+        if (!droppingOversizedLine) {
+          if (pendingBytes + tail.length > MAX_JSONL_LINE_BYTES) {
+            summary.hadOversizedLine = true;
+            droppingOversizedLine = true;
+            pendingChunks = [];
+            pendingBytes = 0;
+          } else {
+            pendingChunks.push(Buffer.from(tail));
+            pendingBytes += tail.length;
+          }
+        }
+      }
     }
 
-    const headChunk = readExactAt(fd, TRANSCRIPT_SLICE_BYTES, 0);
-    const headEntries = parseTranscriptLines(
-      headChunk.toString('utf8'),
-      false,
-      true
-    );
-
-    const tailOffset = Math.max(0, st.size - TRANSCRIPT_SLICE_BYTES);
-    const tailChunk = readExactAt(fd, TRANSCRIPT_SLICE_BYTES, tailOffset);
-    const tailEntries = parseTranscriptLines(
-      tailChunk.toString('utf8'),
-      tailOffset > 0,
-      false
-    );
-
-    const seen = new Set();
-    const merged = [];
-    for (const entry of [...headEntries, ...tailEntries]) {
-      const key = Number.isInteger(entry.step_index)
-        ? `${entry.step_index}:${String(entry.type || '')}`
-        : JSON.stringify([entry.type, entry.created_at, entry.tool_calls?.length || 0]);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      merged.push(entry);
+    if (!droppingOversizedLine && pendingChunks.length > 0) {
+      processLineBuffer(Buffer.concat(pendingChunks));
     }
-    return merged;
+    return summary;
   } catch {
-    return [];
+    return summary;
   } finally {
     if (fd !== null) {
       try { closeSync(fd); } catch { /* noop */ }
@@ -280,33 +478,29 @@ function isUserInputStep(stepType) {
   return s === '14' || /USER_INPUT/i.test(s);
 }
 
-function detectResetSignalForStepRange(transcriptEntries, prevStepIdx, curStepIdx) {
-  if (!Array.isArray(transcriptEntries) || transcriptEntries.length === 0) return '';
+function collectTranscriptSignalsForStepRange(resetSignals, prevStepIdx, curStepIdx) {
+  const signals = {
+    serverRestart: false,
+    compaction: false,
+    settingsChange: false,
+    hasNewImage: false
+  };
+  if (!Array.isArray(resetSignals) || resetSignals.length === 0) return signals;
   const minStep = Number.isInteger(prevStepIdx) ? prevStepIdx : -1;
   const maxStep = Number.isInteger(curStepIdx) ? curStepIdx : Infinity;
-  for (const entry of transcriptEntries) {
-    if (Number.isInteger(entry.step_index) && Number.isInteger(curStepIdx)) {
-      if (entry.step_index <= minStep || entry.step_index > maxStep) continue;
+  for (const sig of resetSignals) {
+    if (Number.isInteger(sig.stepIndex) && Number.isInteger(curStepIdx)) {
+      if (sig.stepIndex <= minStep || sig.stepIndex > maxStep) continue;
     }
-    const typeUpper = String(entry.type || '').toUpperCase();
-    if (typeUpper === 'CHECKPOINT' || typeUpper === 'COMPACTION' || typeUpper === 'SUMMARY') {
-      return 'compaction';
-    }
-    if (typeUpper === 'PLANNER_RESPONSE') continue;
-    const bodyText = [entry.content, entry.text, entry.user_input, entry.message]
-      .filter((v) => typeof v === 'string' && v)
-      .join('\n');
-    if (!bodyText) continue;
-    if (/server restart|stopped due to server restart/i.test(bodyText)) return 'server_restart';
-    if (/\/compact\b|resuming from a compaction|context compacted|conversation summary/i.test(bodyText)) {
-      return 'compaction';
-    }
-    if (/<USER_SETTINGS_CHANGE>/i.test(bodyText)) return 'settings_change';
+    if (sig.reason === 'server_restart') signals.serverRestart = true;
+    else if (sig.reason === 'compaction') signals.compaction = true;
+    else if (sig.reason === 'settings_change') signals.settingsChange = true;
+    else if (sig.reason === 'image_attachment') signals.hasNewImage = true;
   }
-  return '';
+  return signals;
 }
 
-function computeMemberDbMetrics(rawNode, { appDataDir, transcriptEntries, readDb }) {
+function computeMemberDbMetrics(rawNode, { dataDir, appDataDir, transcriptSummary, readDb }) {
   const convId = rawNode.conversationId;
   const summarySteps = Math.max(0, Number(rawNode.stepCount) || 0);
   const summaryLastMs = rawNode.lastModifiedMs > 0 ? rawNode.lastModifiedMs : null;
@@ -322,6 +516,7 @@ function computeMemberDbMetrics(rawNode, { appDataDir, transcriptEntries, readDb
   let userInputCount = 0;
   let stepDurationSum = 0;
   let hasStepDuration = false;
+  let hasCompletedStep = false;
   let minTs = null;
   let maxTs = null;
 
@@ -334,6 +529,10 @@ function computeMemberDbMetrics(rawNode, { appDataDir, transcriptEntries, readDb
 
   for (const step of steps) {
     if (isUserInputStep(step.stepType)) userInputCount += 1;
+    const stStr = String(step.status || '').trim().toUpperCase();
+    if (DONE_STEP_STATUS_SET.has(stStr)) {
+      hasCompletedStep = true;
+    }
     const t = step.timings || {};
     trackTs(t.createdMs);
     trackTs(t.viewableMs);
@@ -349,10 +548,12 @@ function computeMemberDbMetrics(rawNode, { appDataDir, transcriptEntries, readDb
     }
   }
 
-  for (const entry of transcriptEntries) {
-    const ts = parseTimestampMs(entry.tsMs ?? entry.ts ?? entry.timestamp ?? entry.created_at ?? entry.createdAt);
-    trackTs(ts);
+  if (steps.length === 0 && !rawNode.isRunning && !rawNode.killed && summarySteps > 0) {
+    hasCompletedStep = true;
   }
+
+  trackTs(transcriptSummary?.transcriptMinTs);
+  trackTs(transcriptSummary?.transcriptMaxTs);
 
   let latestModelRaw = '';
   let latestNormalizedModel = '';
@@ -361,6 +562,7 @@ function computeMemberDbMetrics(rawNode, { appDataDir, transcriptEntries, readDb
   let sumCacheRead = 0;
   let sumOutput = 0;
   let sumCostUsd = 0;
+  let unpricedCalls = 0;
   let genDurationSum = 0;
   let unexpectedDrops = 0;
   const seenModels = new Map();
@@ -386,14 +588,30 @@ function computeMemberDbMetrics(rawNode, { appDataDir, transcriptEntries, readDb
     sumCacheRead += cacheRead;
     sumOutput += output;
 
+    const stepIndices = Array.isArray(gen.stepIndices) ? gen.stepIndices : [];
+    const maxStepIdx = stepIndices.length > 0 ? Math.max(...stepIndices) : null;
+    const rowTs =
+      (maxStepIdx !== null ? stepTsMap.get(maxStepIdx) : null) ||
+      lastRequestMs ||
+      summaryLastMs ||
+      transcriptSummary?.transcriptMaxTs ||
+      transcriptSummary?.transcriptMinTs ||
+      0;
+
     if (uncached > 0 || cacheRead > 0 || output > 0) {
+      const dateKey = rowTs > 0 ? formatLocalDateKey(rowTs) : '';
       const cost = estimateUsageCostUsd({
         inputTokens: uncached,
         cacheReadTokens: cacheRead,
         outputTokens: output,
-        model: gen.modelName || gen.normalizedModel || ''
+        model: gen.modelName || gen.normalizedModel || '',
+        date: dateKey,
+        strictUnpriced: true
       });
       sumCostUsd += cost.totalUsd;
+      if (cost.unpriced === true) {
+        unpricedCalls += 1;
+      }
     }
 
     if (typeof gen.ttftMs === 'number' && Number.isFinite(gen.ttftMs) && gen.ttftMs > 0) {
@@ -404,9 +622,6 @@ function computeMemberDbMetrics(rawNode, { appDataDir, transcriptEntries, readDb
     }
 
     // 与 cache-monitor 同口径识别同模型短间隔突发掉缓存
-    const stepIndices = Array.isArray(gen.stepIndices) ? gen.stepIndices : [];
-    const maxStepIdx = stepIndices.length > 0 ? Math.max(...stepIndices) : null;
-    const rowTs = (maxStepIdx !== null ? stepTsMap.get(maxStepIdx) : null) || lastRequestMs || summaryLastMs || 0;
     if (providerIn > 0) {
       const modelKey = gen.normalizedModel || normalizeModelId(gen.modelName) || String(gen.modelName || 'unknown').toLowerCase();
       const isFirstCall = gen.idx === 0 && seenModels.size === 0;
@@ -420,13 +635,45 @@ function computeMemberDbMetrics(rawNode, { appDataDir, transcriptEntries, readDb
           const idleMinutes = prevModel.lastRequestMs && rowTs > 0
             ? Math.max(0, (rowTs - prevModel.lastRequestMs) / 60000)
             : Infinity;
-          const resetReason = detectResetSignalForStepRange(
-            transcriptEntries,
+          const transcriptSignals = collectTranscriptSignalsForStepRange(
+            transcriptSummary?.resetSignals,
             prevModel.lastStepIdx,
             maxStepIdx
           );
-          if (!resetReason && idleMinutes < UNEXPECTED_DROP_MAX_IDLE_MINUTES) {
-            unexpectedDrops += 1;
+          const hasLocalReset = Boolean(
+            transcriptSignals.serverRestart ||
+            transcriptSignals.compaction ||
+            transcriptSignals.settingsChange ||
+            transcriptSignals.hasNewImage
+          );
+          try {
+            const prefixChanges = (prevModel.lastRequestMs > 0 || rowTs > 0)
+              ? findPrefixChangeBetween(prevModel.lastRequestMs, rowTs, {
+                  dataDir,
+                  workspaceRoot: rawNode.workspaceUris?.[0] || undefined
+                })
+              : [];
+            const attribution = classifyCacheDrop({
+              prevGen: {
+                ctxTokens: prevModel.lastCtxTokens,
+                modelName: gen.modelName
+              },
+              currGen: gen,
+              prevTsMs: prevModel.lastRequestMs,
+              currTsMs: rowTs,
+              idleMinutes,
+              transcriptSignals,
+              prefixChanges,
+              minDropCtxTokens: MIN_DROP_CTX_TOKENS,
+              unexpectedDropMaxIdleMinutes: UNEXPECTED_DROP_MAX_IDLE_MINUTES
+            });
+            if (!isExpectedCacheDropCause(attribution.cause)) {
+              unexpectedDrops += 1;
+            }
+          } catch {
+            if (!hasLocalReset && idleMinutes < UNEXPECTED_DROP_MAX_IDLE_MINUTES) {
+              unexpectedDrops += 1;
+            }
           }
         }
       }
@@ -471,10 +718,12 @@ function computeMemberDbMetrics(rawNode, { appDataDir, transcriptEntries, readDb
     contextFillPct,
     cacheHitRatePct,
     estimatedCostUsd: Number(sumCostUsd.toFixed(6)),
+    unpricedCalls,
     unexpectedDrops,
     startedAtMs,
     lastActiveMs,
     activeDurationMs,
+    hasCompletedStep,
     totalTokens: sumProviderInput + sumOutput,
     sumProviderInput,
     sumCacheRead,
@@ -535,7 +784,17 @@ function resolveMemberTarget(rawName, fromId, members, membersByName, rootId) {
   return { toId: '', toName: clean };
 }
 
-function extractCollaborationFromTranscripts(members, memberMetaById, rootId, now) {
+function appendMapList(map, key, val) {
+  if (!key || !val) return;
+  let arr = map.get(key);
+  if (!arr) {
+    arr = [];
+    map.set(key, arr);
+  }
+  arr.push(val);
+}
+
+function extractCollaborationFromTranscripts(members, memberMetaById, rootId, now, maxMessages) {
   const membersByName = new Map();
   for (const m of members) {
     const key = String(m.agentName || '').trim().toLowerCase();
@@ -547,11 +806,12 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
   const messages = [];
   const delegations = [];
   const doneSenders = new Set();
+  const swarmAddBriefsByName = new Map();
 
   for (let mIdx = 0; mIdx < members.length; mIdx++) {
     const member = members[mIdx];
     const meta = memberMetaById.get(member.conversationId);
-    const entries = meta?.transcriptEntries || [];
+    const entries = meta?.collabEntries || [];
     const stepTsMap = meta?.stepTsMap || new Map();
     const fromId = member.conversationId;
     const fromName = member.isRoot && !member.agentName ? 'coordinator' : member.displayName;
@@ -559,20 +819,17 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
 
     for (let eIdx = 0; eIdx < entries.length; eIdx++) {
       const entry = entries[eIdx];
-      const stepIndex = Number.isInteger(entry.step_index) ? entry.step_index : null;
+      const stepIndex = Number.isInteger(entry.stepIndex) ? entry.stepIndex : null;
       const entryTs =
-        parseTimestampMs(entry.tsMs ?? entry.ts ?? entry.timestamp ?? entry.created_at ?? entry.createdAt) ||
+        entry.tsMs ||
         (stepIndex !== null ? stepTsMap.get(stepIndex) : null) ||
         fallbackTs;
-      const calls = Array.isArray(entry.tool_calls)
-        ? entry.tool_calls
-        : (Array.isArray(entry.toolCalls) ? entry.toolCalls : []);
+      const calls = Array.isArray(entry.toolCalls) ? entry.toolCalls : [];
 
       for (let cIdx = 0; cIdx < calls.length; cIdx++) {
         const call = calls[cIdx];
-        if (!call || typeof call !== 'object') continue;
-        const toolName = String(call.name || '').trim().toLowerCase();
-        const args = unwrapArgsObject(call.args ?? call.arguments ?? call.input);
+        const toolName = call?.toolName || '';
+        const args = call?.args || {};
         const msgId = `${fromId.slice(0, 8)}-${stepIndex ?? eIdx}-${cIdx}`;
 
         if (toolName === 'swarm') {
@@ -592,6 +849,18 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
               ? `${rawTargetName || 'worker'} (x${batchCount})`
               : (resolved.toName || rawTargetName || 'worker');
             const toId = batchCount === 1 ? resolved.toId : '';
+            if (brief && rawTargetName) {
+              const baseLower = rawTargetName.toLowerCase();
+              appendMapList(swarmAddBriefsByName, baseLower, brief);
+              if (batchCount > 1) {
+                for (let bi = 1; bi <= batchCount; bi++) {
+                  const shardText = Array.isArray(tasksArr) && typeof tasksArr[bi - 1] === 'string'
+                    ? `${brief}\n${tasksArr[bi - 1]}`
+                    : brief;
+                  appendMapList(swarmAddBriefsByName, `${baseLower}-${bi}`, shardText);
+                }
+              }
+            }
             messages.push({
               id: msgId,
               tsMs: entryTs,
@@ -600,7 +869,10 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
               toId,
               toName,
               kind: 'swarm_add',
-              summary: `派生 ${toName}${model ? ` [${model}]` : ''}${brief ? `：${truncateText(brief, 100)}` : ''}`,
+              summary: truncateText(
+                `派生 ${toName}${model ? ` [${model}]` : ''}${brief ? `：${truncateText(brief, 120)}` : ''}`,
+                300
+              ),
               stepIndex
             });
           } else if (action === 'kill') {
@@ -613,7 +885,7 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
               toId: resolved.toId,
               toName: resolved.toName || rawTargetName || 'worker',
               kind: 'status',
-              summary: `退役成员 ${resolved.toName || rawTargetName || 'worker'}`,
+              summary: truncateText(`退役成员 ${resolved.toName || rawTargetName || 'worker'}`, 300),
               stepIndex
             });
           } else if (action === 'model') {
@@ -628,7 +900,7 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
               toId: resolved.toId,
               toName: resolved.toName || rawTargetName || fromName,
               kind: 'status',
-              summary: `切换 ${resolved.toName || fromName} 模型为 ${model || '默认'}`,
+              summary: truncateText(`切换 ${resolved.toName || fromName} 模型为 ${model || '默认'}`, 300),
               stepIndex
             });
           }
@@ -664,7 +936,7 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
             toId: targetInfo.toId,
             toName: targetInfo.toName || 'board',
             kind: 'swarm_post',
-            summary: truncateText(text, 180) || '发送公告板消息',
+            summary: truncateText(text, 300) || '发送公告板消息',
             stepIndex
           });
           continue;
@@ -685,7 +957,10 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
             toId: resolved.toId,
             toName,
             kind: 'invoke_subagent',
-            summary: `委派 ${toName}${role && role !== toName ? ` (${role})` : ''}${model ? ` [${model}]` : ''}${prompt ? `：${truncateText(prompt, 100)}` : ''}`,
+            summary: truncateText(
+              `委派 ${toName}${role && role !== toName ? ` (${role})` : ''}${model ? ` [${model}]` : ''}${prompt ? `：${truncateText(prompt, 120)}` : ''}`,
+              300
+            ),
             stepIndex
           });
           delegations.push({
@@ -697,6 +972,7 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
             role,
             prompt,
             matchedId: resolved.toId,
+            stepIndex,
             used: false
           });
           continue;
@@ -718,7 +994,7 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
             toId: resolved.toId,
             toName: resolved.toName || rawTarget || 'subagent',
             kind: 'send_message',
-            summary: truncateText(text, 180) || `向 ${resolved.toName || rawTarget || 'subagent'} 发送消息`,
+            summary: truncateText(text, 300) || truncateText(`向 ${resolved.toName || rawTarget || 'subagent'} 发送消息`, 300),
             stepIndex
           });
           continue;
@@ -734,7 +1010,7 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
             toId: '',
             toName: desc || 'workflow',
             kind: 'invoke_subagent',
-            summary: `启动工作流${desc ? `：${truncateText(desc, 120)}` : ''}`,
+            summary: truncateText(`启动工作流${desc ? `：${truncateText(desc, 120)}` : ''}`, 300),
             stepIndex
           });
           delegations.push({
@@ -746,6 +1022,7 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
             role: desc || '批量工作流',
             prompt: desc,
             matchedId: '',
+            stepIndex,
             used: false
           });
         }
@@ -761,14 +1038,25 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
     return a.id.localeCompare(b.id);
   });
 
-  const cappedMessages = messages.length > MAX_FLEET_MESSAGES
-    ? messages.slice(-MAX_FLEET_MESSAGES)
+  let messagesTruncated = false;
+  let droppedFromIds = new Set();
+  const cappedMessages = messages.length > maxMessages
+    ? (() => {
+        messagesTruncated = true;
+        const cut = messages.length - maxMessages;
+        droppedFromIds = new Set(messages.slice(0, cut).map((m) => m.fromId).filter(Boolean));
+        return messages.slice(cut);
+      })()
     : messages;
 
   return {
+    allMessages: messages,
     messages: cappedMessages,
+    messagesTruncated,
+    droppedFromIds,
     delegations,
-    doneSenders
+    doneSenders,
+    swarmAddBriefsByName
   };
 }
 
@@ -857,7 +1145,127 @@ function inferSwarmTaskStatus(explicitStatus, owner, id, membersByName, doneSend
   return 'idle';
 }
 
-function buildFleetTasks(plan, members, delegations, doneSenders) {
+const URL_REGEX = /(?:https?|file|vscode-remote|ssh):\/\/[^\s"'`<>()[\]]+/gi;
+const FORBIDDEN_SECTION_HEADER_REGEX = /^[\s#*\-【[]*(?:严禁事项|禁止修改|不得修改|禁止触碰|forbidden|do\s+not\s+touch)/i;
+const SECTION_HEADER_REGEX = /^\s*【[^】]+】/;
+const NEGATIVE_PATH_CLAUSE_REGEX = /(?:(?:严禁|禁止|不得|不要|切勿|绝不|勿).{0,8}(?:修改|改动|编辑|触碰|动)|do\s+not\s+(?:modify|edit|touch|change)|must\s+not\s+(?:modify|edit|touch|change)|never\s+(?:modify|edit|touch|change))/i;
+const WRITE_SCOPE_PATH_REGEX = /(?<=^|[\s`"'(,:;[（【\-、，；：])((?:\.{1,2}[\\/])?(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.*-]+\.[A-Za-z0-9]{1,10}|(?:\.{1,2}[\\/])?(?:[A-Za-z0-9_.-]+[\\/])+(?:[A-Za-z0-9_.*-]*\*[A-Za-z0-9_.*-]*)?|[A-Za-z0-9_.-]+\.(?:mjs|cjs|js|jsx|ts|tsx|json|jsonc|md|mdx|css|scss|html|htm|ps1|psm1|sh|py|cs|yml|yaml|toml|sql))(?=$|[\s`"'),;:.\]}）】，、；。])/g;
+
+function normalizeWriteScopeItem(raw) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw
+    .trim()
+    .replace(/^[`"']+|[`"']+$/g, '')
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '');
+  if (!cleaned || /^(?:https?|file|vscode-remote|ssh):\/\//i.test(cleaned)) return '';
+  return cleaned;
+}
+
+function extractWriteScopesFromText(rawText) {
+  if (typeof rawText !== 'string' || !rawText.trim()) return [];
+  const found = [];
+  const seen = new Set();
+  const lines = rawText.split(/\r?\n/);
+  let inForbiddenSection = false;
+
+  for (const line of lines) {
+    if (FORBIDDEN_SECTION_HEADER_REGEX.test(line)) {
+      inForbiddenSection = true;
+      continue;
+    }
+    if (SECTION_HEADER_REGEX.test(line)) {
+      inForbiddenSection = false;
+    }
+    if (inForbiddenSection) continue;
+
+    for (const clause of line.split(/[。;；]/)) {
+      if (!clause || NEGATIVE_PATH_CLAUSE_REGEX.test(clause)) continue;
+      const sanitized = clause.replace(URL_REGEX, ' ');
+      WRITE_SCOPE_PATH_REGEX.lastIndex = 0;
+      let match;
+      while ((match = WRITE_SCOPE_PATH_REGEX.exec(sanitized)) !== null) {
+        const norm = normalizeWriteScopeItem(match[1]);
+        if (!norm || !/[A-Za-z]/.test(norm) || seen.has(norm)) continue;
+        seen.add(norm);
+        found.push(norm);
+      }
+    }
+  }
+  return found;
+}
+
+function collectTaskWriteScopes(rawTask, swarmBriefs = []) {
+  const scopeSet = new Set();
+  const addScope = (item) => {
+    const norm = normalizeWriteScopeItem(item);
+    if (norm) scopeSet.add(norm);
+  };
+
+  if (rawTask && typeof rawTask === 'object') {
+    for (const rawField of [
+      rawTask.writeScopes,
+      rawTask.write_scopes,
+      rawTask.files,
+      rawTask.ownedFiles,
+      rawTask.paths
+    ]) {
+      if (Array.isArray(rawField)) {
+        for (const item of rawField) addScope(item);
+      } else if (typeof rawField === 'string' && rawField.trim()) {
+        for (const p of extractWriteScopesFromText(rawField)) addScope(p);
+      }
+    }
+  }
+
+  const textSources = typeof rawTask === 'string'
+    ? [rawTask, ...swarmBriefs]
+    : [
+        rawTask?.brief,
+        rawTask?.detail,
+        rawTask?.description,
+        rawTask?.goal,
+        rawTask?.title,
+        ...swarmBriefs
+      ];
+  for (const txt of textSources) {
+    if (typeof txt !== 'string' || !txt.trim()) continue;
+    for (const p of extractWriteScopesFromText(txt)) {
+      addScope(p);
+    }
+  }
+  return Array.from(scopeSet);
+}
+
+function resolveDelegationTaskStatus(member, meta) {
+  if (!member) return 'pending';
+  if (member.isRunning) return 'in_progress';
+  if (member.killed) return 'completed';
+  if (meta?.hasCompletedStep) return 'completed';
+  return 'pending';
+}
+
+function findMatchingWorkflowMember(delegation, members, matchedMemberIds) {
+  if (!delegation || delegation.tool !== 'run_workflow') return null;
+  const roleLower = String(delegation.role || '').trim().toLowerCase();
+  const promptLower = String(delegation.prompt || '').trim().toLowerCase();
+  for (const m of members) {
+    if (matchedMemberIds.has(m.conversationId)) continue;
+    if (m.parentConversationId !== delegation.parentId) continue;
+    const nameLower = String(m.agentName || '').trim().toLowerCase();
+    const titleLower = String(m.title || '').trim().toLowerCase();
+    if (
+      nameLower === 'workflow' ||
+      (roleLower && titleLower && titleLower === roleLower) ||
+      (promptLower && titleLower && titleLower === promptLower)
+    ) {
+      return m;
+    }
+  }
+  return null;
+}
+
+function buildFleetTasks(plan, members, memberMetaById, delegations, doneSenders, swarmAddBriefsByName) {
   const tasks = [];
   const membersById = new Map(members.map((m) => [m.conversationId, m]));
   const membersByName = new Map();
@@ -891,7 +1299,12 @@ function buildFleetTasks(plan, members, delegations, doneSenders) {
       if (typeof val === 'string') {
         const owner = id;
         const group = taskToGroup.get(id) || String(plan.goal?.title || 'Swarm 任务');
-        const detail = taskToGoal.get(id);
+        const detail = truncateText(taskToGoal.get(id), 600);
+        const briefs = [
+          ...(swarmAddBriefsByName?.get(owner.toLowerCase()) || []),
+          ...(owner.toLowerCase() !== id.toLowerCase() ? (swarmAddBriefsByName?.get(id.toLowerCase()) || []) : [])
+        ];
+        const writeScopes = collectTaskWriteScopes(val, briefs);
         tasks.push({
           id,
           title: val.trim() || id,
@@ -899,7 +1312,9 @@ function buildFleetTasks(plan, members, delegations, doneSenders) {
           owner,
           group,
           dependencies: [],
-          ...(detail ? { detail } : {})
+          source: 'swarm_plan',
+          ...(detail ? { detail } : {}),
+          ...(writeScopes.length > 0 ? { writeScopes } : {})
         });
       } else if (val && typeof val === 'object') {
         const owner = String(val.owner || val.agent || val.assignee || id).trim();
@@ -909,7 +1324,15 @@ function buildFleetTasks(plan, members, delegations, doneSenders) {
           ? val.dependencies
           : (Array.isArray(val.dependsOn) ? val.dependsOn : []);
         const dependencies = rawDeps.map((d) => String(d || '').trim()).filter(Boolean);
-        const detail = String(val.detail || val.goal || (val.title && val.description ? val.description : '') || taskToGoal.get(id) || '').trim();
+        const rawDetail = String(
+          val.detail || val.goal || (val.title && val.description ? val.description : '') || taskToGoal.get(id) || ''
+        ).trim();
+        const detail = truncateText(rawDetail, 600);
+        const briefs = [
+          ...(swarmAddBriefsByName?.get(owner.toLowerCase()) || []),
+          ...(owner.toLowerCase() !== id.toLowerCase() ? (swarmAddBriefsByName?.get(id.toLowerCase()) || []) : [])
+        ];
+        const writeScopes = collectTaskWriteScopes(val, briefs);
         tasks.push({
           id,
           title,
@@ -917,13 +1340,16 @@ function buildFleetTasks(plan, members, delegations, doneSenders) {
           owner,
           group,
           dependencies,
-          ...(detail ? { detail } : {})
+          source: 'swarm_plan',
+          ...(detail ? { detail } : {}),
+          ...(writeScopes.length > 0 ? { writeScopes } : {})
         });
       }
     }
   }
 
-  // 将非 Swarm 子代理成员与工作流委派整理为统一任务项
+  // 将非 Swarm 子代理成员与工作流委派整理为统一任务项（映射实时状态，不硬编码 done）
+  const matchedMemberIds = new Set();
   for (const m of members) {
     if (m.kind !== 'subagent') continue;
     const lowerName = String(m.agentName || '').trim().toLowerCase();
@@ -933,34 +1359,46 @@ function buildFleetTasks(plan, members, delegations, doneSenders) {
       (d.matchedId === m.conversationId || (lowerName && d.typeName.toLowerCase() === lowerName))
     );
     if (matchedDelegation) matchedDelegation.used = true;
+    matchedMemberIds.add(m.conversationId);
 
     const parent = membersById.get(m.parentConversationId);
     const parentLabel = parent && !parent.isRoot ? parent.displayName : '';
     const group = parentLabel ? `${parentLabel} · 子代理` : '子代理委派';
     const title = matchedDelegation?.role || m.title || matchedDelegation?.typeName || m.displayName;
-    const detail = matchedDelegation?.prompt ? truncateText(matchedDelegation.prompt, 160) : '';
+    const detail = matchedDelegation?.prompt ? truncateText(matchedDelegation.prompt, 600) : '';
+    const meta = memberMetaById.get(m.conversationId);
     tasks.push({
       id: `subagent-${m.conversationId}`,
       title,
-      status: m.killed ? 'killed' : (m.isRunning ? 'running' : 'done'),
+      status: resolveDelegationTaskStatus(m, meta),
       owner: m.displayName,
       group,
       dependencies: [],
+      source: 'delegation',
+      stepIndex: matchedDelegation ? matchedDelegation.stepIndex : null,
       ...(detail ? { detail } : {})
     });
   }
 
   for (const d of delegations) {
     if (d.used) continue;
+    let matchedMember = d.matchedId ? (membersById.get(d.matchedId) || null) : null;
+    if (!matchedMember && d.tool === 'run_workflow') {
+      matchedMember = findMatchingWorkflowMember(d, members, matchedMemberIds);
+      if (matchedMember) matchedMemberIds.add(matchedMember.conversationId);
+    }
+    const meta = matchedMember ? memberMetaById.get(matchedMember.conversationId) : null;
     const title = d.role || d.typeName || '子代理委派';
-    const detail = d.prompt ? truncateText(d.prompt, 160) : '';
+    const detail = d.prompt ? truncateText(d.prompt, 600) : '';
     tasks.push({
       id: d.id,
       title,
-      status: 'done',
-      owner: d.typeName || 'subagent',
+      status: resolveDelegationTaskStatus(matchedMember, meta),
+      owner: matchedMember?.displayName || d.typeName || 'subagent',
       group: d.tool === 'run_workflow' ? '工作流编排' : '子代理委派',
       dependencies: [],
+      source: 'delegation',
+      stepIndex: d.stepIndex ?? null,
       ...(detail ? { detail } : {})
     });
   }
@@ -988,7 +1426,7 @@ function buildFleetSwimlanes(members, now) {
   });
 }
 
-function buildFleetSummary(members, memberMetaById) {
+function buildFleetSummary(members, memberMetaById, dataTruncated = false) {
   let runningCount = 0;
   let idleCount = 0;
   let killedCount = 0;
@@ -1020,23 +1458,225 @@ function buildFleetSummary(members, memberMetaById) {
     killedCount,
     totalTokens,
     totalCostUsd: Number(totalCostUsd.toFixed(6)),
-    avgCacheHitRatePct
+    avgCacheHitRatePct,
+    dataTruncated: Boolean(dataTruncated)
   };
 }
 
+function markDroppedMessageMembers(members, droppedMessages) {
+  if (!Array.isArray(droppedMessages) || droppedMessages.length === 0) return;
+  const droppedIds = new Set(droppedMessages.map((m) => m?.fromId).filter(Boolean));
+  if (droppedIds.size === 0) return;
+  for (const m of members) {
+    if (droppedIds.has(m.conversationId)) {
+      m.dataTruncated = true;
+    }
+  }
+}
+
+function measurePayloadBytes(payload) {
+  return Buffer.byteLength(JSON.stringify(payload), 'utf8');
+}
+
+function enforceFleetResponseBudget(payload, maxResponseBytes) {
+  if (!payload || !payload.found) return payload;
+  if (measurePayloadBytes(payload) <= maxResponseBytes) {
+    return payload;
+  }
+
+  payload.dataTruncated = true;
+  if (payload.summary) {
+    payload.summary.dataTruncated = true;
+  }
+
+  // 1. 渐进收窄协作消息列表（按时间保留最新尾部）
+  while (payload.messages.length > 0 && measurePayloadBytes(payload) > maxResponseBytes) {
+    const prevLen = payload.messages.length;
+    const nextLen = prevLen <= 10 ? 0 : Math.floor(prevLen / 2);
+    const cut = prevLen - nextLen;
+    markDroppedMessageMembers(payload.members, payload.messages.slice(0, cut));
+    payload.messages = nextLen > 0 ? payload.messages.slice(cut) : [];
+  }
+  if (measurePayloadBytes(payload) <= maxResponseBytes) {
+    return payload;
+  }
+
+  // 2. 渐进截断任务 detail（先收窄至 120 字符，仍超限再清空）
+  let touchedTasks = false;
+  for (const t of payload.tasks) {
+    if (typeof t.detail === 'string' && t.detail.length > 120) {
+      t.detail = truncateText(t.detail, 120);
+      touchedTasks = true;
+    }
+  }
+  if (touchedTasks && measurePayloadBytes(payload) <= maxResponseBytes) {
+    return payload;
+  }
+  for (const t of payload.tasks) {
+    if (t.detail !== undefined) {
+      delete t.detail;
+    }
+  }
+  if (measurePayloadBytes(payload) <= maxResponseBytes) {
+    return payload;
+  }
+
+  // 3. 清空非关键成员（非 root、非 self、非运行中）的预览文本
+  for (const m of payload.members) {
+    if (m.isRoot || m.isSelf || m.isRunning) continue;
+    if (m.lastReplyPreview || m.initialPromptPreview) {
+      m.lastReplyPreview = '';
+      m.initialPromptPreview = '';
+      m.dataTruncated = true;
+    }
+  }
+  if (measurePayloadBytes(payload) <= maxResponseBytes) {
+    return payload;
+  }
+
+  // 4. 极端预算兜底：清空其余成员预览文本与任务受管路径
+  for (const m of payload.members) {
+    if (m.lastReplyPreview || m.initialPromptPreview) {
+      m.lastReplyPreview = '';
+      m.initialPromptPreview = '';
+      m.dataTruncated = true;
+    }
+  }
+  if (measurePayloadBytes(payload) <= maxResponseBytes) {
+    return payload;
+  }
+  for (const t of payload.tasks) {
+    if (t.writeScopes) delete t.writeScopes;
+  }
+  if (measurePayloadBytes(payload) <= maxResponseBytes) {
+    return payload;
+  }
+
+  // 5. 保留全部 spawn 边，按消息次数降序折半裁剪 message 边直至 0
+  if (Array.isArray(payload.edges) && payload.edges.some((e) => e?.kind !== 'spawn')) {
+    const spawnEdges = payload.edges.filter((e) => e?.kind === 'spawn');
+    let msgEdges = payload.edges
+      .filter((e) => e?.kind !== 'spawn')
+      .sort((a, b) => (Number(b?.count) || 0) - (Number(a?.count) || 0));
+    while (msgEdges.length > 0 && measurePayloadBytes(payload) > maxResponseBytes) {
+      const nextLen = msgEdges.length <= 1 ? 0 : Math.floor(msgEdges.length / 2);
+      msgEdges = nextLen > 0 ? msgEdges.slice(0, nextLen) : [];
+      payload.edges = [...spawnEdges, ...msgEdges];
+    }
+  }
+  if (measurePayloadBytes(payload) <= maxResponseBytes) {
+    return payload;
+  }
+
+  // 6. 优先保留进行中任务并折半裁剪 tasks 至 0
+  if (Array.isArray(payload.tasks) && payload.tasks.length > 0) {
+    const activeTasks = payload.tasks.filter((t) => t?.status === 'in_progress' || t?.status === 'running');
+    const otherTasks = payload.tasks.filter((t) => t?.status !== 'in_progress' && t?.status !== 'running');
+    let orderedTasks = [...activeTasks, ...otherTasks];
+    while (orderedTasks.length > 0 && measurePayloadBytes(payload) > maxResponseBytes) {
+      const nextLen = orderedTasks.length <= 1 ? 0 : Math.floor(orderedTasks.length / 2);
+      orderedTasks = nextLen > 0 ? orderedTasks.slice(0, nextLen) : [];
+      payload.tasks = orderedTasks;
+    }
+  }
+  if (measurePayloadBytes(payload) <= maxResponseBytes) {
+    return payload;
+  }
+
+  // 7. 清空泳道 label，仍超限时折半裁剪 swimlanes 至 0
+  if (Array.isArray(payload.swimlanes) && payload.swimlanes.length > 0) {
+    for (const lane of payload.swimlanes) {
+      if (lane && lane.label) lane.label = '';
+    }
+    if (measurePayloadBytes(payload) <= maxResponseBytes) {
+      return payload;
+    }
+    while (payload.swimlanes.length > 0 && measurePayloadBytes(payload) > maxResponseBytes) {
+      const nextLen = payload.swimlanes.length <= 1 ? 0 : Math.floor(payload.swimlanes.length / 2);
+      payload.swimlanes = nextLen > 0 ? payload.swimlanes.slice(0, nextLen) : [];
+    }
+  }
+  if (measurePayloadBytes(payload) <= maxResponseBytes) {
+    return payload;
+  }
+
+  // 8. 保留 root/self/running 成员优先，折半裁剪非活跃尾部成员并同步过滤失效边
+  if (Array.isArray(payload.members) && payload.members.length > 0) {
+    const protectedIds = new Set(
+      payload.members
+        .filter((m) => m?.isRoot || m?.isSelf || m?.isRunning)
+        .map((m) => m.conversationId)
+    );
+    let removable = payload.members.filter((m) => !protectedIds.has(m.conversationId));
+    while (removable.length > 0 && measurePayloadBytes(payload) > maxResponseBytes) {
+      const nextLen = removable.length <= 1 ? 0 : Math.floor(removable.length / 2);
+      removable = nextLen > 0 ? removable.slice(0, nextLen) : [];
+      const keptSet = new Set([...protectedIds, ...removable.map((m) => m.conversationId)]);
+      payload.members = payload.members.filter((m) => keptSet.has(m.conversationId));
+      payload.edges = payload.edges.filter((e) => keptSet.has(e?.fromId) && keptSet.has(e?.toId));
+    }
+    if (measurePayloadBytes(payload) > maxResponseBytes) {
+      const coreIds = new Set(
+        payload.members
+          .filter((m) => m?.isRoot || m?.isSelf)
+          .map((m) => m.conversationId)
+      );
+      let runningExtra = payload.members.filter((m) => !coreIds.has(m.conversationId));
+      while (runningExtra.length > 0 && measurePayloadBytes(payload) > maxResponseBytes) {
+        const nextLen = runningExtra.length <= 1 ? 0 : Math.floor(runningExtra.length / 2);
+        runningExtra = nextLen > 0 ? runningExtra.slice(0, nextLen) : [];
+        const keptSet = new Set([...coreIds, ...runningExtra.map((m) => m.conversationId)]);
+        payload.members = payload.members.filter((m) => keptSet.has(m.conversationId));
+        payload.edges = payload.edges.filter((e) => keptSet.has(e?.fromId) && keptSet.has(e?.toId));
+      }
+      while (payload.members.length > 0 && measurePayloadBytes(payload) > maxResponseBytes) {
+        const nextLen = payload.members.length <= 1 ? 0 : Math.floor(payload.members.length / 2);
+        payload.members = nextLen > 0 ? payload.members.slice(0, nextLen) : [];
+        const keptSet = new Set(payload.members.map((m) => m.conversationId));
+        payload.edges = payload.edges.filter((e) => keptSet.has(e?.fromId) && keptSet.has(e?.toId));
+      }
+    }
+  }
+  return payload;
+}
+
 /**
- * 读取指定会话的完整多 Agent 家族视图（支持从家族树任意节点锚定，全链路 Fail-Open）
+ * 读取指定会话的完整多 Agent 家族视图（支持从家族树任意节点锚定、15s TTL 缓存与 4MB 响应守卫，全链路 Fail-Open）
  */
 export function readSessionFleet(
   conversationId,
-  { dataDir, appDataDir, forceRefresh = false, now = Date.now() } = {}
+  {
+    dataDir,
+    appDataDir,
+    forceRefresh = false,
+    now = Date.now(),
+    maxMessages,
+    maxResponseBytes
+  } = {}
 ) {
-  void forceRefresh;
   if (!isSafeConversationId(conversationId)) {
     const rawId = typeof conversationId === 'string' ? conversationId.trim() : '';
     return createEmptyFleetResponse(rawId, rawId);
   }
   const anchorId = conversationId;
+  const safeNow = Number.isFinite(Number(now)) && Number(now) > 0 ? Number(now) : Date.now();
+  const effectiveMaxMessages = Number.isInteger(maxMessages) && maxMessages > 0
+    ? Math.min(HARD_MAX_FLEET_MESSAGES, maxMessages)
+    : DEFAULT_FLEET_MESSAGES;
+  const effectiveMaxBytes = Number.isFinite(Number(maxResponseBytes)) && Number(maxResponseBytes) >= 1024
+    ? Math.floor(Number(maxResponseBytes))
+    : DEFAULT_MAX_FLEET_RESPONSE_BYTES;
+
+  const cacheKey = buildFleetCacheKey(anchorId, {
+    dataDir,
+    appDataDir,
+    maxMessages: effectiveMaxMessages,
+    maxResponseBytes: effectiveMaxBytes
+  });
+  if (!forceRefresh) {
+    const cached = getFleetCacheEntry(cacheKey, safeNow);
+    if (cached) return cached;
+  }
 
   try {
     const summaries = readConversationFamilySummaries(anchorId, {
@@ -1126,7 +1766,7 @@ export function readSessionFleet(
       treeEntries.push({ row: anchorRow, depth: hops });
     }
 
-    // 3. 选取最多 40 个成员读取 DB 与 transcript（优先 root、anchor 与运行中成员）
+    // 3. 选取最多 200 个成员读取 DB 与 transcript（优先 root、anchor 与运行中成员）
     const prioritizedForIo = [...treeEntries].sort((a, b) => {
       const aPri = (a.row.conversationId === rootId ? 4 : 0) +
         (a.row.conversationId === anchorId ? 3 : 0) +
@@ -1143,36 +1783,32 @@ export function readSessionFleet(
     );
 
     const allTreeIds = treeEntries.map((item) => item.row.conversationId);
-    const customSubagentNames = loadStateCustomSubagentNames(allTreeIds, { dataDir, now });
+    const customSubagentNames = loadStateCustomSubagentNames(allTreeIds, { dataDir, now: safeNow });
     const memberMetaById = new Map();
 
     for (const { row } of treeEntries) {
       const cid = row.conversationId;
       const allowIo = allowedIoIds.has(cid);
-      const transcriptEntries = allowIo ? readBoundedTranscriptEntries(cid, appDataDir) : [];
+      const transcriptSummary = allowIo
+        ? scanMemberTranscript(cid, appDataDir)
+        : createEmptyTranscriptSummary();
 
-      for (const entry of transcriptEntries) {
-        const calls = Array.isArray(entry.tool_calls)
-          ? entry.tool_calls
-          : (Array.isArray(entry.toolCalls) ? entry.toolCalls : []);
-        for (const call of calls) {
-          if (String(call?.name || '').trim().toLowerCase() !== 'invoke_subagent') continue;
-          const args = unwrapArgsObject(call.args ?? call.arguments ?? call.input);
-          const typeName = String(args.TypeName ?? args.typeName ?? '').trim().toLowerCase();
-          if (typeName && !BUILTIN_SUBAGENT_NAMES.has(typeName)) {
-            customSubagentNames.add(typeName);
-          }
-        }
+      for (const customName of transcriptSummary.customSubagentNames) {
+        customSubagentNames.add(customName);
       }
 
       const metrics = computeMemberDbMetrics(row, {
+        dataDir,
         appDataDir,
-        transcriptEntries,
+        transcriptSummary,
         readDb: allowIo
       });
       memberMetaById.set(cid, {
         ...metrics,
-        transcriptEntries
+        collabEntries: transcriptSummary.collabEntries,
+        initialPromptPreview: truncateText(transcriptSummary.initialPromptPreview, 240),
+        lastReplyPreview: truncateText(transcriptSummary.lastReplyPreview, 240),
+        dataTruncated: Boolean(!allowIo || transcriptSummary.hadOversizedLine)
       });
     }
 
@@ -1210,10 +1846,14 @@ export function readSessionFleet(
         contextFillPct: meta.contextFillPct,
         cacheHitRatePct: meta.cacheHitRatePct,
         estimatedCostUsd: meta.estimatedCostUsd,
+        unpricedCalls: meta.unpricedCalls,
         unexpectedDrops: meta.unexpectedDrops,
         startedAtMs: meta.startedAtMs,
         lastActiveMs: meta.lastActiveMs,
-        activeDurationMs: meta.activeDurationMs
+        activeDurationMs: meta.activeDurationMs,
+        initialPromptPreview: meta.initialPromptPreview,
+        lastReplyPreview: meta.lastReplyPreview,
+        dataTruncated: meta.dataTruncated
       };
     });
 
@@ -1229,24 +1869,51 @@ export function readSessionFleet(
 
     // 5. 提取跨 Agent 消息、边、任务板与泳道
     const { hasSwarmPlan, swarmPlanPath, plan } = readSwarmPlan(rootId, appDataDir);
-    const { messages, delegations, doneSenders } = extractCollaborationFromTranscripts(
+    const {
+      allMessages,
+      messages,
+      messagesTruncated,
+      droppedFromIds,
+      delegations,
+      doneSenders,
+      swarmAddBriefsByName
+    } = extractCollaborationFromTranscripts(
       members,
       memberMetaById,
       rootId,
-      now
+      safeNow,
+      effectiveMaxMessages
     );
-    const edges = buildFleetEdges(members, messages);
-    const tasks = buildFleetTasks(plan, members, delegations, doneSenders);
-    const swimlanes = buildFleetSwimlanes(members, now);
-    const summary = buildFleetSummary(members, memberMetaById);
 
-    return {
+    if (droppedFromIds.size > 0) {
+      for (const m of members) {
+        if (droppedFromIds.has(m.conversationId)) {
+          m.dataTruncated = true;
+        }
+      }
+    }
+
+    const edges = buildFleetEdges(members, allMessages);
+    const tasks = buildFleetTasks(
+      plan,
+      members,
+      memberMetaById,
+      delegations,
+      doneSenders,
+      swarmAddBriefsByName
+    );
+    const swimlanes = buildFleetSwimlanes(members, safeNow);
+    const anyDataTruncated = Boolean(messagesTruncated || members.some((m) => m.dataTruncated));
+    const summary = buildFleetSummary(members, memberMetaById, anyDataTruncated);
+
+    const payload = {
       schemaVersion: INSIGHTS_SCHEMA_VERSION,
       found: true,
       anchorConversationId: anchorId,
       rootConversationId: rootId,
       hasSwarmPlan,
       swarmPlanPath,
+      dataTruncated: anyDataTruncated,
       summary,
       members,
       edges,
@@ -1254,6 +1921,10 @@ export function readSessionFleet(
       swimlanes,
       messages
     };
+
+    enforceFleetResponseBudget(payload, effectiveMaxBytes);
+    setFleetCacheEntry(cacheKey, payload, safeNow);
+    return payload;
   } catch {
     return createEmptyFleetResponse(anchorId, anchorId);
   }

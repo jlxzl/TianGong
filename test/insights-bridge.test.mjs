@@ -343,7 +343,7 @@ function seedInsightsFixture(appRoot, wsDir) {
   );
 }
 
-test('insights-bridge: 5 个 insights.* RPC 全链路闭环、settings 透传与参数校验', async () => {
+test('insights-bridge: 8 个 insights.* RPC 全链路闭环、settings 透传与参数校验', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-ins-bridge-data-'));
   const appRoot = mkdtempSync(join(tmpdir(), 'tg-ins-bridge-app-'));
   const wsDir = mkdtempSync(join(tmpdir(), 'tg-ins-bridge-ws-'));
@@ -405,7 +405,7 @@ test('insights-bridge: 5 个 insights.* RPC 全链路闭环、settings 透传与
     ));
     assert.equal(settingsEvt.payload.insights.defaultOverviewRange, '30d');
 
-    // 2. insights.overview（含 forceRefresh 触发前缀指纹与账本增量刷新）
+    // 2. insights.overview（含 forceRefresh 触发前缀指纹与账本增量刷新，以及 startDate/endDate/coverage/pick 透传）
     const ovRes = await invokeRpc('rpc-overview', 'insights.overview', {
       range: '7d',
       forceRefresh: true
@@ -414,6 +414,21 @@ test('insights-bridge: 5 个 insights.* RPC 全链路闭环、settings 透传与
     assert.equal(ovRes.result.schemaVersion, 1);
     assert.ok(ovRes.result.kpi.sessionsCount >= 1);
     assert.ok(Array.isArray(ovRes.result.sessions));
+
+    const nowDt = new Date();
+    const localDayKey = `${nowDt.getFullYear()}-${String(nowDt.getMonth() + 1).padStart(2, '0')}-${String(nowDt.getDate()).padStart(2, '0')}`;
+    const ovFilteredRes = await invokeRpc('rpc-overview-filtered', 'insights.overview', {
+      startDate: localDayKey,
+      endDate: localDayKey,
+      coverage: 'active',
+      pick: { field: 'model', value: 'gemini-4-neon-xhigh' }
+    });
+    assert.equal(ovFilteredRes.ok, true);
+    assert.equal(ovFilteredRes.result.startDate, localDayKey);
+    assert.equal(ovFilteredRes.result.endDate, localDayKey);
+    assert.equal(ovFilteredRes.result.coverage, 'active');
+    assert.deepEqual(ovFilteredRes.result.pick, { field: 'model', value: 'gemini-4-neon-xhigh' });
+    assert.ok(ovFilteredRes.result.sessions.some((s) => s.conversationId === 'conv-root'));
 
     // 3. insights.session
     const sessRes = await invokeRpc('rpc-session', 'insights.session', {
@@ -445,6 +460,46 @@ test('insights-bridge: 5 个 insights.* RPC 全链路闭环、settings 透传与
     assert.equal(fleetRes.result.rootConversationId, 'conv-root');
     assert.equal(fleetRes.result.hasSwarmPlan, true);
     assert.equal(fleetRes.result.members.length, 2);
+
+    // 5.5 insights.sessionDelta / insights.sessionHistory / insights.sessionOverviewCard
+    const deltaRes = await invokeRpc('rpc-session-delta', 'insights.sessionDelta', {
+      conversationId: 'conv-root',
+      seq: 1,
+      baseMode: 'turn'
+    });
+    assert.equal(deltaRes.ok, true);
+    assert.equal(deltaRes.result.found, true);
+    assert.equal(deltaRes.result.conversationId, 'conv-root');
+    assert.ok(Array.isArray(deltaRes.result.categoryDiffs));
+
+    const historyDefaultRes = await invokeRpc('rpc-session-history-default', 'insights.sessionHistory', {
+      conversationId: 'conv-root'
+    });
+    assert.equal(historyDefaultRes.ok, true);
+    assert.equal(historyDefaultRes.result.found, true);
+    assert.equal(historyDefaultRes.result.part, 'steps');
+    assert.ok(Array.isArray(historyDefaultRes.result.items));
+
+    for (const part of ['steps', 'events', 'files', 'commands']) {
+      const histPartRes = await invokeRpc(`rpc-session-history-${part}`, 'insights.sessionHistory', {
+        conversationId: 'conv-root',
+        part,
+        limit: 10
+      });
+      assert.equal(histPartRes.ok, true);
+      assert.equal(histPartRes.result.found, true);
+      assert.equal(histPartRes.result.part, part);
+      assert.ok(Array.isArray(histPartRes.result.items));
+    }
+
+    const overviewCardRes = await invokeRpc('rpc-session-overview-card', 'insights.sessionOverviewCard', {
+      conversationId: 'conv-root'
+    });
+    assert.equal(overviewCardRes.ok, true);
+    assert.equal(overviewCardRes.result.found, true);
+    assert.equal(overviewCardRes.result.conversationId, 'conv-root');
+    assert.ok(overviewCardRes.result.counts && typeof overviewCardRes.result.counts.tools === 'number');
+    assert.ok(Array.isArray(overviewCardRes.result.recentBars));
 
     // 6. insights.previewFile（正常读取与越界拦截）
     const previewOk = await invokeRpc('rpc-preview-ok', 'insights.previewFile', {
@@ -548,7 +603,23 @@ test('insights-bridge: 5 个 insights.* RPC 全链路闭环、settings 透传与
       ['bad-step-idx-str', 'insights.stepDetail', { conversationId: 'conv-root', stepIndex: '1' }],
       ['bad-fleet', 'insights.fleet', {}],
       ['bad-preview-path', 'insights.previewFile', { conversationId: 'conv-root', filePath: '' }],
-      ['bad-preview-ws-obj', 'insights.previewFile', { conversationId: 'conv-root', filePath: 'src/demo.mjs', workspaceRoot: {} }]
+      ['bad-preview-ws-obj', 'insights.previewFile', { conversationId: 'conv-root', filePath: 'src/demo.mjs', workspaceRoot: {} }],
+      ['bad-delta-id', 'insights.sessionDelta', { conversationId: '  ' }],
+      ['bad-delta-seq-neg', 'insights.sessionDelta', { conversationId: 'conv-root', seq: -1 }],
+      ['bad-delta-seq-str', 'insights.sessionDelta', { conversationId: 'conv-root', seq: '1' }],
+      ['bad-delta-seq-float', 'insights.sessionDelta', { conversationId: 'conv-root', seq: 1.5 }],
+      ['bad-delta-baseSeq-neg', 'insights.sessionDelta', { conversationId: 'conv-root', baseSeq: -1 }],
+      ['bad-delta-baseSeq-str', 'insights.sessionDelta', { conversationId: 'conv-root', baseSeq: '0' }],
+      ['bad-delta-baseMode', 'insights.sessionDelta', { conversationId: 'conv-root', baseMode: 'invalid' }],
+      ['bad-history-id', 'insights.sessionHistory', {}],
+      ['bad-history-part', 'insights.sessionHistory', { conversationId: 'conv-root', part: 'invalid' }],
+      ['bad-history-part-num', 'insights.sessionHistory', { conversationId: 'conv-root', part: 123 }],
+      ['bad-history-cursor-neg', 'insights.sessionHistory', { conversationId: 'conv-root', part: 'steps', beforeStepIndex: -1 }],
+      ['bad-history-cursor-str', 'insights.sessionHistory', { conversationId: 'conv-root', part: 'steps', beforeStepIndex: '1' }],
+      ['bad-history-limit-zero', 'insights.sessionHistory', { conversationId: 'conv-root', part: 'steps', limit: 0 }],
+      ['bad-history-limit-null', 'insights.sessionHistory', { conversationId: 'conv-root', part: 'steps', limit: null }],
+      ['bad-history-limit-str', 'insights.sessionHistory', { conversationId: 'conv-root', part: 'steps', limit: '10' }],
+      ['bad-card-id', 'insights.sessionOverviewCard', { conversationId: '' }]
     ];
     for (const [id, method, params] of badCalls) {
       const badRes = await invokeRpc(id, method, params);
@@ -691,6 +762,8 @@ test('insights-bridge & sidecar/main R1 回归: M9 超大响应降级 RESPONSE_T
     );
     assert.equal(oversizeRes.ok, false);
     assert.equal(oversizeRes.code, 'RESPONSE_TOO_LARGE');
+    assert.match(oversizeRes.error, /insights\.session/);
+    assert.match(oversizeRes.error, /MB/);
   } finally {
     await m9Bridge.stop();
     await m9Supervisor.stopAll();

@@ -33,6 +33,7 @@ import {
   CACHE_DROP_LABELS,
   PREFIX_FINGERPRINT_VERSION,
   estimateTextTokens,
+  formatLocalDateKey,
   parseWorkspaceUri
 } from './insights-contract.mjs';
 import { estimateColdStartCostUsd } from './models.mjs';
@@ -42,6 +43,8 @@ export const MAX_PREFIX_FILE_BYTES = 512 * 1024;
 const DAY_MS = 24 * 3600 * 1000;
 const RETENTION_7D_MS = 7 * DAY_MS;
 const MAX_STORED_CHANGES = 500;
+const MAX_STORED_SNAPSHOTS = 60;
+const SNAPSHOT_INTERVAL_MS = 6 * 3600 * 1000;
 const CHANGE_WINDOW_PADDING_MS = 5000;
 const DEFAULT_MIN_DROP_CTX_TOKENS = 50000;
 const DEFAULT_MAX_IDLE_MINUTES = 15;
@@ -368,6 +371,120 @@ function collectWorkspacePrefixFiles(wsRoot, pushRecord) {
   collectSkillsFromDir(join(normWs, '.agents', 'skills'), '<workspace>/.agents/skills', pushRecord);
 }
 
+function readPluginConfigState(resolvedConfigRoot, pushRecord = null) {
+  let configPlugins = null;
+  let disabledPluginsSet = null;
+  const configJsonPath = join(resolvedConfigRoot, 'config.json');
+  const configJsonRes = safeReadBoundedFile(configJsonPath);
+  if (configJsonRes) {
+    if (typeof pushRecord === 'function') {
+      pushRecord(configJsonPath, '~/.gemini/config/config.json', 'plugin', configJsonRes);
+    }
+    const parsedConfig = safeParseJsonBuffer(configJsonRes.buffer);
+    if (parsedConfig) {
+      if (parsedConfig.plugins && typeof parsedConfig.plugins === 'object') {
+        configPlugins = parsedConfig.plugins;
+      }
+      if (Array.isArray(parsedConfig.disabledPlugins)) {
+        disabledPluginsSet = new Set(parsedConfig.disabledPlugins.map((s) => String(s || '').trim()).filter(Boolean));
+      }
+    }
+  }
+  return { configPlugins, disabledPluginsSet };
+}
+
+function buildBreakdownFromFiles(fileRecords) {
+  const byKind = {
+    rule: { tokens: 0, bytes: 0, count: 0 },
+    skill: { tokens: 0, bytes: 0, count: 0 },
+    plugin: { tokens: 0, bytes: 0, count: 0 },
+    mcp: { tokens: 0, bytes: 0, count: 0 }
+  };
+
+  let totalTokens = 0;
+  let totalBytes = 0;
+  const files = [];
+  for (const rec of fileRecords || []) {
+    if (!rec) continue;
+    const bucket = byKind[rec.kind];
+    if (bucket) {
+      bucket.tokens += rec.estimatedTokens;
+      bucket.bytes += rec.bytes;
+      bucket.count += 1;
+    }
+    totalTokens += rec.estimatedTokens;
+    totalBytes += rec.bytes;
+    files.push({ ...rec });
+  }
+
+  return {
+    totalTokens,
+    totalBytes,
+    byKind,
+    files
+  };
+}
+
+function extractMcpServerNamesFromFile(mcpPath) {
+  const res = safeReadBoundedFile(mcpPath);
+  if (!res) return [];
+  const parsed = safeParseJsonBuffer(res.buffer);
+  if (!parsed?.mcpServers || typeof parsed.mcpServers !== 'object' || Array.isArray(parsed.mcpServers)) {
+    return [];
+  }
+  return Object.keys(parsed.mcpServers)
+    .map((k) => String(k || '').trim())
+    .filter(Boolean);
+}
+
+/**
+ * 只读扫描全局 configRoot/mcp_config.json 与已启用插件的 mcp_config.json，
+ * 返回已注册 MCP server 列表与 server -> plugin 归属映射（全链路 Fail-Open）
+ */
+export function discoverLocalToolSources({ appDataDir, configRoot } = {}) {
+  const mcpServersSet = new Set();
+  const pluginMcpMap = new Map();
+  try {
+    const { configRoot: resolvedConfigRoot } = resolveScanRoots({ appDataDir, configRoot });
+    const { configPlugins, disabledPluginsSet } = readPluginConfigState(resolvedConfigRoot);
+
+    for (const srvName of extractMcpServerNamesFromFile(join(resolvedConfigRoot, 'mcp_config.json'))) {
+      mcpServersSet.add(srvName);
+    }
+
+    const pluginsRoot = join(resolvedConfigRoot, 'plugins');
+    for (const entry of safeListDirEntries(pluginsRoot)) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      const pluginDirName = entry.name;
+      const pluginDir = join(pluginsRoot, pluginDirName);
+      const pluginJsonRes = safeReadBoundedFile(join(pluginDir, 'plugin.json'));
+      const pluginMeta = pluginJsonRes ? safeParseJsonBuffer(pluginJsonRes.buffer) : null;
+      if (!isPluginEnabled(pluginDirName, configPlugins, disabledPluginsSet, pluginMeta)) {
+        continue;
+      }
+      const pluginName = (typeof pluginMeta?.name === 'string' && pluginMeta.name.trim())
+        ? pluginMeta.name.trim()
+        : pluginDirName;
+      for (const srvName of extractMcpServerNamesFromFile(join(pluginDir, 'mcp_config.json'))) {
+        mcpServersSet.add(srvName);
+        if (!pluginMcpMap.has(srvName)) {
+          pluginMcpMap.set(srvName, pluginName);
+        }
+      }
+    }
+
+    return {
+      mcpServers: Array.from(mcpServersSet).sort(),
+      pluginMcpMap
+    };
+  } catch {
+    return {
+      mcpServers: [],
+      pluginMcpMap: new Map()
+    };
+  }
+}
+
 function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] } = {}) {
   const { configRoot: resolvedConfigRoot, includeUserAgentsSkills } = resolveScanRoots({
     appDataDir,
@@ -387,22 +504,7 @@ function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] }
   };
 
   // 1. 全局配置与插件启停解析
-  let configPlugins = null;
-  let disabledPluginsSet = null;
-  const configJsonPath = join(resolvedConfigRoot, 'config.json');
-  const configJsonRes = safeReadBoundedFile(configJsonPath);
-  if (configJsonRes) {
-    pushRecord(configJsonPath, '~/.gemini/config/config.json', 'plugin', configJsonRes);
-    const parsedConfig = safeParseJsonBuffer(configJsonRes.buffer);
-    if (parsedConfig) {
-      if (parsedConfig.plugins && typeof parsedConfig.plugins === 'object') {
-        configPlugins = parsedConfig.plugins;
-      }
-      if (Array.isArray(parsedConfig.disabledPlugins)) {
-        disabledPluginsSet = new Set(parsedConfig.disabledPlugins.map((s) => String(s || '').trim()).filter(Boolean));
-      }
-    }
-  }
+  const { configPlugins, disabledPluginsSet } = readPluginConfigState(resolvedConfigRoot, pushRecord);
 
   // 2. 全局 AGENTS.md 与全局 mcp_config.json / skills
   const globalAgentsPath = join(resolvedConfigRoot, 'AGENTS.md');
@@ -482,33 +584,8 @@ function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] }
     collectWorkspacePrefixFiles(normWs, pushRecord);
   }
 
-  const byKind = {
-    rule: { tokens: 0, bytes: 0, count: 0 },
-    skill: { tokens: 0, bytes: 0, count: 0 },
-    plugin: { tokens: 0, bytes: 0, count: 0 },
-    mcp: { tokens: 0, bytes: 0, count: 0 }
-  };
-
-  let totalTokens = 0;
-  let totalBytes = 0;
-  for (const rec of files) {
-    const bucket = byKind[rec.kind];
-    if (bucket) {
-      bucket.tokens += rec.estimatedTokens;
-      bucket.bytes += rec.bytes;
-      bucket.count += 1;
-    }
-    totalTokens += rec.estimatedTokens;
-    totalBytes += rec.bytes;
-  }
-
   return {
-    breakdown: {
-      totalTokens,
-      totalBytes,
-      byKind,
-      files
-    },
+    breakdown: buildBreakdownFromFiles(files),
     scannedWorkspaces: normalizedWorkspaces
   };
 }
@@ -598,28 +675,63 @@ function pruneChangesTimeline(changes, nowTs) {
   return kept;
 }
 
+function sanitizeStoredSnapshot(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const tsMs = Number(raw.tsMs);
+  if (!Number.isFinite(tsMs) || tsMs <= 0) return null;
+  const rawFiles = Array.isArray(raw.files) ? raw.files : [];
+  const files = [];
+  for (const item of rawFiles) {
+    const clean = sanitizeStoredFileRecord(item);
+    if (clean) files.push(clean);
+  }
+  const breakdown = buildBreakdownFromFiles(files);
+  return {
+    tsMs: Math.floor(tsMs),
+    totalTokens: breakdown.totalTokens,
+    totalBytes: breakdown.totalBytes,
+    byKind: breakdown.byKind,
+    files: breakdown.files
+  };
+}
+
+function pruneSnapshotsTimeline(snapshots, nowTs) {
+  const cutoff7d = nowTs - RETENTION_7D_MS;
+  const kept = [];
+  for (const item of snapshots) {
+    const clean = sanitizeStoredSnapshot(item);
+    if (!clean) continue;
+    if (clean.tsMs < cutoff7d) continue;
+    kept.push(clean);
+  }
+  kept.sort((a, b) => a.tsMs - b.tsMs);
+  if (kept.length > MAX_STORED_SNAPSHOTS) {
+    return kept.slice(-MAX_STORED_SNAPSHOTS);
+  }
+  return kept;
+}
+
+function createEmptyPrefixState() {
+  return {
+    version: PREFIX_FINGERPRINT_VERSION,
+    updatedAt: 0,
+    initialized: false,
+    files: {},
+    changes: [],
+    snapshots: []
+  };
+}
+
 function readRawPrefixState(filePath, nowTs, { throwOnIoError = false, skipPrune = false } = {}) {
   let raw;
   try {
     raw = readFileSyncWithRetry(filePath);
   } catch (err) {
     if (throwOnIoError) throw err;
-    return {
-      version: PREFIX_FINGERPRINT_VERSION,
-      updatedAt: 0,
-      initialized: false,
-      files: {},
-      changes: []
-    };
+    return createEmptyPrefixState();
   }
   if (raw === null) {
-    return {
-      version: PREFIX_FINGERPRINT_VERSION,
-      updatedAt: 0,
-      initialized: false,
-      files: {},
-      changes: []
-    };
+    return createEmptyPrefixState();
   }
 
   try {
@@ -635,7 +747,9 @@ function readRawPrefixState(filePath, nowTs, { throwOnIoError = false, skipPrune
       }
     }
     const rawChanges = Array.isArray(parsed.changes) ? parsed.changes : [];
+    const rawSnapshots = Array.isArray(parsed.snapshots) ? parsed.snapshots : [];
     let cleanChanges;
+    let cleanSnapshots;
     if (skipPrune) {
       cleanChanges = [];
       for (const item of rawChanges) {
@@ -643,25 +757,32 @@ function readRawPrefixState(filePath, nowTs, { throwOnIoError = false, skipPrune
         if (clean) cleanChanges.push(clean);
       }
       cleanChanges.sort((a, b) => a.detectedAtMs - b.detectedAtMs);
+
+      cleanSnapshots = [];
+      for (const item of rawSnapshots) {
+        const clean = sanitizeStoredSnapshot(item);
+        if (clean) cleanSnapshots.push(clean);
+      }
+      cleanSnapshots.sort((a, b) => a.tsMs - b.tsMs);
     } else {
       cleanChanges = pruneChangesTimeline(rawChanges, nowTs);
+      cleanSnapshots = pruneSnapshotsTimeline(rawSnapshots, nowTs);
     }
-    const initialized = parsed.initialized === true || Object.keys(cleanFiles).length > 0 || cleanChanges.length > 0;
+    const initialized =
+      parsed.initialized === true ||
+      Object.keys(cleanFiles).length > 0 ||
+      cleanChanges.length > 0 ||
+      cleanSnapshots.length > 0;
     return {
       version: PREFIX_FINGERPRINT_VERSION,
       updatedAt: toNonNegInt(parsed.updatedAt),
       initialized,
       files: cleanFiles,
-      changes: cleanChanges
+      changes: cleanChanges,
+      snapshots: cleanSnapshots
     };
   } catch {
-    return {
-      version: PREFIX_FINGERPRINT_VERSION,
-      updatedAt: 0,
-      initialized: false,
-      files: {},
-      changes: []
-    };
+    return createEmptyPrefixState();
   }
 }
 
@@ -737,7 +858,7 @@ export function scanPrefixFingerprintsOnce({
       ok: false,
       changed: false,
       newChanges: [],
-      snapshot: { version: PREFIX_FINGERPRINT_VERSION, updatedAt: 0, initialized: false, files: {}, changes: [] },
+      snapshot: createEmptyPrefixState(),
       breakdown: emptyBreakdown
     };
   }
@@ -819,10 +940,37 @@ export function scanPrefixFingerprintsOnce({
 
       const combinedChanges = pruneChangesTimeline([...prevState.changes, ...newChanges], nowTs);
       const changed = newChanges.length > 0;
+
+      const prevSnapshots = prevState.snapshots || [];
+      const lastSnapshot = prevSnapshots.length > 0 ? prevSnapshots[prevSnapshots.length - 1] : null;
+      const shouldAppendSnapshot =
+        isColdBaseline ||
+        changed ||
+        !lastSnapshot ||
+        (nowTs - lastSnapshot.tsMs >= SNAPSHOT_INTERVAL_MS);
+
+      let candidateSnapshots = prevSnapshots;
+      if (shouldAppendSnapshot) {
+        const snapFiles = Object.values(nextFiles).sort((a, b) => a.path.localeCompare(b.path));
+        const snapBreakdown = buildBreakdownFromFiles(snapFiles);
+        const nextSnap = {
+          tsMs: nowTs,
+          totalTokens: snapBreakdown.totalTokens,
+          totalBytes: snapBreakdown.totalBytes,
+          byKind: snapBreakdown.byKind,
+          files: snapBreakdown.files
+        };
+        candidateSnapshots = prevSnapshots.filter((s) => s.tsMs !== nowTs);
+        candidateSnapshots.push(nextSnap);
+      }
+      const nextSnapshots = pruneSnapshotsTimeline(candidateSnapshots, nowTs);
+
       const diskNeedsWrite =
         isColdBaseline ||
         changed ||
+        shouldAppendSnapshot ||
         combinedChanges.length !== prevState.changes.length ||
+        nextSnapshots.length !== prevSnapshots.length ||
         Object.keys(nextFiles).length !== Object.keys(prevState.files).length ||
         !existsSync(filePath);
 
@@ -831,7 +979,8 @@ export function scanPrefixFingerprintsOnce({
         updatedAt: (isColdBaseline || changed) ? nowTs : (prevState.updatedAt || nowTs),
         initialized: true,
         files: nextFiles,
-        changes: combinedChanges
+        changes: combinedChanges,
+        snapshots: nextSnapshots
       };
 
       if (diskNeedsWrite) {
@@ -851,10 +1000,61 @@ export function scanPrefixFingerprintsOnce({
       ok: false,
       changed: false,
       newChanges: [],
-      snapshot: { version: PREFIX_FINGERPRINT_VERSION, updatedAt: 0, initialized: false, files: {}, changes: [] },
+      snapshot: createEmptyPrefixState(),
       breakdown
     };
   }
+}
+
+/**
+ * 按目标时间戳回溯最接近的 <= targetTsMs 的历史前缀快照（按 workspaceRoot 过滤无关工作区并重算 byKind/totalTokens）；
+ * 无命中时自动回退当前本机扫描结果并标注 source: 'current'（全链路 Fail-Open）
+ */
+export function findHistoricalPrefixBreakdown(
+  targetTsMs,
+  { dataDir, appDataDir, configRoot, workspaceRoot } = {}
+) {
+  try {
+    const targetNum = Number(targetTsMs);
+    if (Number.isFinite(targetNum) && targetNum > 0) {
+      const filePath = getPrefixFingerprintPath(dataDir);
+      const state = readRawPrefixState(filePath, 0, { skipPrune: true });
+      let matchedSnap = null;
+      for (let i = state.snapshots.length - 1; i >= 0; i--) {
+        if (state.snapshots[i].tsMs <= targetNum) {
+          matchedSnap = state.snapshots[i];
+          break;
+        }
+      }
+      if (matchedSnap) {
+        const hasWorkspaceFilter = typeof workspaceRoot === 'string' && workspaceRoot.trim().length > 0;
+        const filterIsRemote = hasWorkspaceFilter && isRemoteUri(workspaceRoot);
+        const filterWsNorm = hasWorkspaceFilter && !filterIsRemote
+          ? resolveLocalWorkspacePath(workspaceRoot)
+          : '';
+
+        const filteredFiles = [];
+        for (const item of matchedSnap.files) {
+          if (isWorkspaceRecord(item)) {
+            if (!hasWorkspaceFilter || filterIsRemote || !filterWsNorm) continue;
+            if (!isPathInsideRoot(normalizeLocalPath(item.path), filterWsNorm)) continue;
+          }
+          filteredFiles.push(item);
+        }
+        return {
+          breakdown: buildBreakdownFromFiles(filteredFiles),
+          source: 'historical'
+        };
+      }
+    }
+  } catch {
+    // Fail-Open：历史快照检索失败时回退实时估算
+  }
+
+  return {
+    breakdown: estimateLocalPrefixBreakdown({ appDataDir, configRoot, workspaceRoot }),
+    source: 'current'
+  };
 }
 
 /**
@@ -1003,7 +1203,8 @@ export function classifyCacheDrop({
     prevGen?.normalizedModel ||
     prevGen?.model ||
     '';
-  const estimatedWasteUsd = estimateColdStartCostUsd(uncachedTokens, modelRaw).extraWasteUsd;
+  const currDateKey = formatLocalDateKey(currTsMs);
+  const estimatedWasteUsd = estimateColdStartCostUsd(uncachedTokens, modelRaw, { date: currDateKey }).extraWasteUsd;
 
   const cleanChanges = Array.isArray(prefixChanges)
     ? prefixChanges.map((item) => sanitizeStoredChangeItem(item)).filter(Boolean)
