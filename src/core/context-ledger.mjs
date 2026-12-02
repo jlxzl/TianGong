@@ -2376,6 +2376,10 @@ export function startContextLedgerMonitor({
   let pendingForce = false;
   let initialTimer = null;
   let pollTimer = null;
+  let lastRunAt = 0;
+  let lastOkAt = 0;
+  let lastError = '';
+  let lastSummary = '等待首次扫描';
 
   function isMonitorEnabled() {
     if (typeof getSettings !== 'function') return true;
@@ -2415,6 +2419,20 @@ export function startContextLedgerMonitor({
         return scanContextLedgerOnce({ dataDir, appDataDir, now });
       })
       .then((res) => {
+        const finishedAt = Date.now();
+        lastRunAt = finishedAt;
+        if (res?.ok) {
+          lastOkAt = finishedAt;
+          lastError = '';
+          const files = Number(res.scannedFiles) || 0;
+          const added = Number(res.newRecords) || 0;
+          lastSummary = added > 0
+            ? `扫描 ${files} 个会话文件，新增 ${added} 条记录`
+            : `已扫描 ${files} 个会话文件，无新增变动`;
+        } else {
+          lastError = String(res?.reason || '扫描失败');
+          lastSummary = `扫描未完成：${lastError}`;
+        }
         const shouldNotify = Boolean(!stopped && res?.ok && (res.changed || pendingForce));
         pendingForce = false;
         if (shouldNotify && typeof onUpdate === 'function') {
@@ -2426,9 +2444,12 @@ export function startContextLedgerMonitor({
         }
         return res;
       })
-      .catch(() => {
+      .catch((err) => {
+        lastRunAt = Date.now();
+        lastError = String(err?.message || '扫描异常');
+        lastSummary = `扫描异常：${lastError}`;
         pendingForce = false;
-        return { ok: false, scannedFiles: 0, newRecords: 0, changed: false, updatedAt: 0 };
+        return { ok: false, reason: lastError, scannedFiles: 0, newRecords: 0, changed: false, updatedAt: 0 };
       })
       .finally(() => {
         inFlight = null;
@@ -2470,8 +2491,23 @@ export function startContextLedgerMonitor({
     }
   }
 
+  function getStatus() {
+    return {
+      id: 'contextLedger',
+      enabled: isMonitorEnabled(),
+      running: Boolean(inFlight),
+      stopped,
+      intervalMs: safeInterval,
+      lastRunAt,
+      lastOkAt,
+      lastError,
+      lastSummary
+    };
+  }
+
   return {
     stop,
+    getStatus,
     triggerNow
   };
 }

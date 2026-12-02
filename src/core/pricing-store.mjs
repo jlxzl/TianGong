@@ -361,6 +361,11 @@ export function startPricingSync({
   let initialTimer = null;
   let pollTimer = null;
   let inFlight = null;
+  let lastRunAt = 0;
+  let lastOkAt = 0;
+  let lastError = '';
+  let lastSummary = '已加载内置快照';
+  const safeInterval = Math.max(60_000, Number(pollIntervalMs) || DEFAULT_PRICING_TTL_MS);
 
   hydrateRuntimePricing({ dataDir });
 
@@ -369,6 +374,19 @@ export function startPricingSync({
     if (inFlight) return inFlight;
     inFlight = refreshPricingCache({ dataDir, fetcher, ttlMs, force, now })
       .then((res) => {
+        const finishedAt = Date.now();
+        lastRunAt = finishedAt;
+        const rateCount = Array.isArray(res?.cache?.rates) ? res.cache.rates.length : 0;
+        if (res?.ok) {
+          lastOkAt = finishedAt;
+          lastError = '';
+          lastSummary = res.skipped
+            ? `本地缓存有效（${rateCount} 项费率）`
+            : `实时同步 ${rateCount} 项官方费率`;
+        } else {
+          lastError = String(res?.reason || '同步失败');
+          lastSummary = `回退内置快照（${lastError}）`;
+        }
         if (!stopped && res?.ok && !res.skipped && typeof onUpdated === 'function') {
           try {
             onUpdated(res.cache);
@@ -378,7 +396,12 @@ export function startPricingSync({
         }
         return res;
       })
-      .catch(() => ({ ok: false, skipped: false, reason: 'unexpected_error' }))
+      .catch((err) => {
+        lastRunAt = Date.now();
+        lastError = String(err?.message || 'unexpected_error');
+        lastSummary = `同步异常：${lastError}`;
+        return { ok: false, skipped: false, reason: 'unexpected_error' };
+      })
       .finally(() => {
         inFlight = null;
       });
@@ -388,7 +411,6 @@ export function startPricingSync({
   const startLoop = () => {
     if (stopped) return;
     void syncNow({ force: false });
-    const safeInterval = Math.max(60_000, Number(pollIntervalMs) || DEFAULT_PRICING_TTL_MS);
     pollTimer = setInterval(() => {
       if (stopped) return;
       void syncNow({ force: false });
@@ -418,5 +440,19 @@ export function startPricingSync({
     }
   }
 
-  return { syncNow, stop };
+  function getStatus() {
+    return {
+      id: 'pricingSync',
+      enabled: true,
+      running: Boolean(inFlight),
+      stopped,
+      intervalMs: safeInterval,
+      lastRunAt,
+      lastOkAt,
+      lastError,
+      lastSummary
+    };
+  }
+
+  return { syncNow, getStatus, stop };
 }

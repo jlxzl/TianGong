@@ -1568,6 +1568,10 @@ export function startQuotaSampler({
   let initialTimer = null;
   let pollTimer = null;
   let lastResolvedEmail = normalizeAccountEmail(accountEmail);
+  let lastRunAt = 0;
+  let lastOkAt = 0;
+  let lastError = '';
+  let lastSummary = '等待首次采样';
   const sharedUsageObserver = !observeUsage && (enableUsageObservation || Boolean(appDataDir))
     ? createLocalUsageObserver({ appDataDir })
     : null;
@@ -1624,8 +1628,25 @@ export function startQuotaSampler({
       now
     })
       .then((res) => {
+        const finishedAt = Date.now();
+        lastRunAt = finishedAt;
         if (res?.accountEmail) {
           lastResolvedEmail = normalizeAccountEmail(res.accountEmail) || lastResolvedEmail;
+        }
+        if (res?.ok) {
+          lastOkAt = finishedAt;
+          lastError = '';
+          const fivePct = res?.quota?.fiveHour?.remainingPct;
+          const weekPct = res?.quota?.weekly?.remainingPct;
+          const parts = [];
+          if (typeof fivePct === 'number' && Number.isFinite(fivePct)) parts.push(`5h ${fivePct.toFixed(1)}%`);
+          if (typeof weekPct === 'number' && Number.isFinite(weekPct)) parts.push(`周 ${weekPct.toFixed(1)}%`);
+          lastSummary = parts.length > 0 ? parts.join(' / ') : (res.skipped ? '沿用近期采样' : '采样完成');
+        } else if (res?.skipped) {
+          lastSummary = res.reason === 'min_interval' ? '距上次采样过近，已跳过' : `已跳过（${res.reason || 'disabled'}）`;
+        } else {
+          lastError = String(res?.reason || '未获取到实时余额');
+          lastSummary = `采样未命中：${lastError}`;
         }
         if (!stopped && res?.ok && !res.skipped && typeof onSampled === 'function') {
           try {
@@ -1636,7 +1657,12 @@ export function startQuotaSampler({
         }
         return res;
       })
-      .catch(() => ({ ok: false, skipped: false, reason: 'unexpected_error', quota: null }))
+      .catch((err) => {
+        lastRunAt = Date.now();
+        lastError = String(err?.message || 'unexpected_error');
+        lastSummary = `采样异常：${lastError}`;
+        return { ok: false, skipped: false, reason: 'unexpected_error', quota: null };
+      })
       .finally(() => {
         inFlight = null;
       });
@@ -1676,8 +1702,23 @@ export function startQuotaSampler({
     }
   }
 
+  function getStatus() {
+    return {
+      id: 'quotaSampler',
+      enabled: isPollingEnabled(),
+      running: Boolean(inFlight),
+      stopped,
+      intervalMs: safeInterval,
+      lastRunAt,
+      lastOkAt,
+      lastError,
+      lastSummary
+    };
+  }
+
   return {
     sampleNow,
+    getStatus,
     stop
   };
 }

@@ -190,6 +190,90 @@ interface ServerLogLine {
   text: string;
 }
 
+interface ServiceTaskItem {
+  id: 'quotaSampler' | 'cacheMonitor' | 'contextLedger' | 'pricingSync' | 'autoUpdate';
+  name: string;
+  description: string;
+  status: 'ok' | 'running' | 'idle' | 'disabled' | 'error' | 'stopped';
+  enabled: boolean;
+  intervalMs: number;
+  lastRunAt: number;
+  lastOkAt: number;
+  summary: string;
+  error: string;
+  canTrigger: boolean;
+}
+
+interface RuntimeHealthPayload {
+  checkedAt: number;
+  overallStatus: 'ok' | 'degraded' | 'warn';
+  sidecar: {
+    id: string;
+    version: string;
+    pid: number;
+    startedAt: number;
+    uptimeMs: number;
+    dataDir: string;
+    runningServersCount: number;
+  };
+  cdp: DevServersHealth['cdp'];
+  launcher: DevServersHealth['launcher'] | null;
+  tasks: ServiceTaskItem[];
+  manualCommand?: string;
+}
+
+interface CapabilityDocItem {
+  id: string;
+  title?: string;
+  name?: string;
+  description?: string;
+  relativePath: string;
+  exists?: boolean;
+  bytes: number;
+  updatedAt?: number;
+  headings?: string[];
+  truncated?: boolean;
+  content: string;
+}
+
+interface CapabilitiesSnapshot {
+  generatedAt: number;
+  injectedPromptPreview: string;
+  roles: Array<{ key: string; label: string; modelId: string; modelLabel: string }>;
+  guardSummary: {
+    globalEnabled: boolean;
+    quotaGuardEnabled: boolean;
+    quotaEnabled: boolean;
+    blockThirdPartyPool: boolean;
+    coldStartBreakerEnabled: boolean;
+    coldStartMinCtxK: number;
+    coldStartIdleMinutes: number;
+    autoReviewLoopEnabled: boolean;
+    stopGateRequireReview: boolean;
+    escalationRetryLimit: number;
+    singleSession5hPct: number;
+    swarm5hSoftPct: number;
+    swarm5hHardPct: number;
+    weeklySoftPct: number;
+    weeklyHardPct: number;
+  };
+  hooks: Array<{
+    event: string;
+    configured: boolean;
+    active: boolean;
+    matcher: string;
+    description: string;
+  }>;
+  mcp: {
+    serverName: string;
+    configured: boolean;
+    active: boolean;
+    tools: Array<{ name: string; summary: string; enabled: boolean }>;
+  };
+  rules: CapabilityDocItem;
+  skills: CapabilityDocItem[];
+}
+
 interface RoleDef {
   key: 'l1Core' | 'codeReviewer' | 'visualReviewer' | 'l2Worker' | 'fixer' | 'monitor';
   title: string;
@@ -206,7 +290,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.8.3';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.9.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -254,7 +338,10 @@ const TOOL_TO_RPC: Record<string, string> = {
   tg_apply_update: 'panel.applyUpdate',
   tg_dev_servers_status: 'panel.devServersStatus',
   tg_dev_servers_action: 'panel.devServersAction',
-  tg_dev_servers_cdp_action: 'panel.devServersCdpAction'
+  tg_dev_servers_cdp_action: 'panel.devServersCdpAction',
+  tg_get_runtime_health: 'panel.getRuntimeHealth',
+  tg_run_service_task: 'panel.runServiceTask',
+  tg_get_capabilities: 'panel.getCapabilities'
 };
 
 function appendAstNode(parent: Node, node: AstNode, doc: Document, inSvg = false): void {
@@ -332,6 +419,8 @@ export function mountTianGongPanel(
     let timeoutMs: number | undefined;
     if (name === 'tg_check_update' || name === 'tg_apply_update') {
       timeoutMs = 60_000;
+    } else if (name === 'tg_run_service_task') {
+      timeoutMs = 45_000;
     } else if (name === 'tg_dev_servers_cdp_action') {
       timeoutMs = 20_000;
     } else if (name === 'tg_dev_servers_action' && (args.action === 'start' || args.action === 'restart')) {
@@ -378,9 +467,13 @@ let pendingSaveChain: Promise<void> = Promise.resolve();
 let stateEpoch = 0;
 let isRendering = false;
 
-const VALID_TABS = new Set(['insights', 'quota-guard', 'dev-servers', 'events']);
+const VALID_TABS = new Set(['insights', 'dev-servers', 'guard', 'services', 'settings']);
+const VALID_SETTINGS_SECTIONS = new Set(['ui', 'services', 'agent', 'about']);
 let isAppConnected = false;
 let currentActiveTab = 'insights';
+let currentInsightsSubtab: 'overview' | 'quota' = 'overview';
+let currentGuardSubtab: 'audit' | 'capabilities' = 'audit';
+let currentSettingsSection: 'ui' | 'services' | 'agent' | 'about' = 'ui';
 let insightsView: InsightsOverviewViewHandle | null = null;
 let lastSyncedOverviewRange: InsightsRange | null = null;
 let insightsPendingRefresh = false;
@@ -388,6 +481,14 @@ let devServersPollTimer: number | null = null;
 let devServersPollInFlight = false;
 let devServersStatusSeq = 0;
 let lastDevServersStatus: DevServersStatusPayload | null = null;
+let runtimeHealthSeq = 0;
+let runtimeHealthInFlightCount = 0;
+let lastRuntimeHealth: RuntimeHealthPayload | null = null;
+const busyServiceTasks = new Set<string>();
+let capabilitiesSeq = 0;
+let lastCapabilities: CapabilitiesSnapshot | null = null;
+let capabilitiesDirty = true;
+let activeDocPreviewContent = '';
 let activeLogsTarget: { workspaceRoot: string; name: string } | null = null;
 let currentLogLines: ServerLogLine[] = [];
 let logsGrepTimer: number | null = null;
@@ -859,8 +960,13 @@ function sanitizeOverviewRange(raw: unknown): InsightsRange {
   return raw === '1d' || raw === '30d' ? raw : '7d';
 }
 
+function openSettingsSection(section: 'ui' | 'services' | 'agent' | 'about') {
+  selectTab('settings');
+  selectSettingsSection(section);
+}
+
 function openInsightsSettingsSection() {
-  selectTab('quota-guard');
+  openSettingsSection('ui');
   const fsEl = shadowRoot.getElementById('fs-insights');
   if (fsEl && typeof fsEl.scrollIntoView === 'function') {
     try {
@@ -902,8 +1008,11 @@ function renderSettings(settings: any) {
     ($('global-enabled') as HTMLInputElement).checked = Boolean(settings.enabled);
     ($('qg-enabled') as HTMLInputElement).checked = Boolean(qg.enabled);
 
-    // 视觉上反馈模块启用态（不禁用交互以便随时切换）
-    $('settings-form').classList.toggle('is-disabled-area', !settings.enabled || !qg.enabled);
+    // 视觉上反馈各模块启用态（不禁用交互以便随时切换）
+    shadowRoot.getElementById('quota-guard-fields-area')?.classList.toggle(
+      'is-disabled-area',
+      !settings.enabled || !qg.enabled
+    );
 
     ($('quota-enabled') as HTMLInputElement).checked = Boolean(qg.quota.enabled);
     ($('block-3p') as HTMLInputElement).checked = Boolean(qg.quota.blockThirdPartyPool);
@@ -952,7 +1061,10 @@ function renderSettings(settings: any) {
     const ds = settings.modules?.devServers || {};
     const dsEnabled = ds.enabled !== false;
     ($('ds-enabled') as HTMLInputElement).checked = dsEnabled;
-    $('dev-servers-form').classList.toggle('is-disabled-area', !settings.enabled || !dsEnabled);
+    shadowRoot.getElementById('dev-servers-policy-area')?.classList.toggle(
+      'is-disabled-area',
+      !settings.enabled || !dsEnabled
+    );
     ($('ds-overview-enabled') as HTMLInputElement).checked = ds.overviewPanelEnabled !== false;
     ($('ds-auto-cdp') as HTMLInputElement).checked = ds.autoEnableCdp !== false;
     ($('ds-show-other-ws') as HTMLInputElement).checked = ds.showOtherWorkspaces !== false;
@@ -994,7 +1106,14 @@ function renderUpdateState(updateState: any, fallbackVersion = '') {
   const verLabel = ver.startsWith('v') ? ver : `v${ver}`;
   $('about-version').textContent = verLabel;
   const headerVer = shadowRoot.getElementById('header-version');
-  if (headerVer) headerVer.textContent = verLabel;
+  if (headerVer) {
+    const hasUpdate = updateState?.status === 'available' && Boolean(updateState?.latestVersion);
+    headerVer.textContent = hasUpdate ? `${verLabel} · 新版本 v${updateState.latestVersion}` : verLabel;
+    headerVer.classList.toggle('is-update-available', hasUpdate);
+    headerVer.title = hasUpdate
+      ? `发现新版本 v${updateState.latestVersion}，点击前往「设置 › 系统与关于」更新`
+      : '点击查看版本与自动更新状态';
+  }
 
   const btn = $('btn-update-action') as HTMLButtonElement;
   btn.classList.remove('is-current', 'is-available', 'is-error');
@@ -1193,14 +1312,20 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
           throw new Error('服务端未返回已保存的配置');
         }
         currentSettings = sc.settings;
-        $('settings-form').classList.toggle(
+        shadowRoot.getElementById('quota-guard-fields-area')?.classList.toggle(
           'is-disabled-area',
           !sc.settings.enabled || !sc.settings.modules.quotaGuard.enabled
         );
-        $('dev-servers-form').classList.toggle(
+        shadowRoot.getElementById('dev-servers-policy-area')?.classList.toggle(
           'is-disabled-area',
           !sc.settings.enabled || sc.settings.modules?.devServers?.enabled === false
         );
+        capabilitiesDirty = true;
+        if (currentActiveTab === 'guard' && currentGuardSubtab === 'capabilities') {
+          void refreshCapabilities({ silent: true });
+        } else if (currentActiveTab === 'services') {
+          void refreshRuntimeHealth({ silent: true });
+        }
         syncNumericFieldsFromSettings(sc.settings, forceSyncAfterSave);
         syncInsightsRangeFromSettings(sc.settings);
         if (sc.quota) renderQuota(sc.quota);
@@ -1241,10 +1366,16 @@ function renderCacheStatsTile() {
   const drops24 = Number(s24?.unexpectedDrops) || 0;
   const waste24 = Number(s24?.unexpectedWasteUsd) || 0;
 
+  const insightCacheChip = shadowRoot.getElementById('insights-cache-hit-chip');
+
   if (calls24 === 0 || hit24 === null) {
     valueEl.textContent = '-';
     metaEl.textContent = hit7d !== null ? `24h 暂无调用 · 7d ${hit7d.toFixed(1)}%` : '24h 暂无采样 · 7d -';
     tile.classList.remove('stat-tile-warn');
+    if (insightCacheChip) {
+      insightCacheChip.textContent = hit7d !== null ? `7d 缓存命中 ${hit7d.toFixed(1)}%` : '24h 缓存命中 -';
+      insightCacheChip.classList.remove('is-positive', 'is-warn');
+    }
     return;
   }
 
@@ -1252,7 +1383,13 @@ function renderCacheStatsTile() {
   const dropText = drops24 > 0 ? `掉0 ${drops24}次 ($${waste24.toFixed(2)})` : '掉0 0次';
   const sevenDayText = hit7d !== null ? `7d ${hit7d.toFixed(1)}%` : '7d -';
   metaEl.textContent = `${dropText} · ${sevenDayText}`;
-  tile.classList.toggle('stat-tile-warn', drops24 > 0 || hit24 < 70);
+  const isWarn = drops24 > 0 || hit24 < 70;
+  tile.classList.toggle('stat-tile-warn', isWarn);
+  if (insightCacheChip) {
+    insightCacheChip.textContent = `24h 缓存命中 ${hit24.toFixed(1)}%`;
+    insightCacheChip.classList.toggle('is-warn', isWarn);
+    insightCacheChip.classList.toggle('is-positive', !isWarn && hit24 >= 80);
+  }
 }
 
 function renderEventStats() {
@@ -1285,6 +1422,11 @@ function renderEventStats() {
   $('stat-blocked-breakdown').textContent = `改写 ${overwriteCount} / 提醒 ${noticeCount}`;
   $('stat-total-saved').textContent = `$${totalSavedUsd.toFixed(2)}`;
   $('stat-saved-breakdown').textContent = `轻量分流 $${routeSavedUsd.toFixed(2)} + 缓存防护 $${guardSavedUsd.toFixed(2)}`;
+  const insightSavedChip = shadowRoot.getElementById('insights-guard-saved-chip');
+  if (insightSavedChip) {
+    insightSavedChip.textContent = `守卫估算节省 $${totalSavedUsd.toFixed(2)}`;
+    insightSavedChip.classList.toggle('is-positive', totalSavedUsd > 0);
+  }
   renderCacheStatsTile();
 }
 
@@ -1384,6 +1526,10 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
   if (typeof sc.repositoryUrl === 'string' && sc.repositoryUrl) {
     currentRepositoryUrl = sc.repositoryUrl;
   }
+  if (typeof sc.dataDir === 'string' && sc.dataDir) {
+    const dataDirEl = shadowRoot.getElementById('about-data-dir');
+    if (dataDirEl) dataDirEl.textContent = sc.dataDir;
+  }
   if (sc.catalog) currentCatalog = sc.catalog;
   if (sc.settings) renderSettings(sc.settings);
   if (sc.quota !== undefined) renderQuota(sc.quota);
@@ -1421,7 +1567,7 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
       renderEvents();
     }
   }
-  if (typeof sc.initialTab === 'string' && VALID_TABS.has(sc.initialTab)) {
+  if (typeof sc.initialTab === 'string') {
     selectTab(sc.initialTab, { skipEventsRefresh: hasEventsPayload });
   }
 }
@@ -1445,6 +1591,12 @@ async function refreshAll({ forceQuota = false, refreshInsights = false } = {}) 
     try {
       if (!stateError && currentActiveTab === 'dev-servers' && isAppConnected) {
         await refreshDevServersStatus({ silent: true });
+      } else if (!stateError && currentActiveTab === 'services' && isAppConnected) {
+        await refreshRuntimeHealth({ silent: true });
+      } else if (!stateError && currentActiveTab === 'guard' && isAppConnected) {
+        if (currentGuardSubtab === 'capabilities') {
+          await refreshCapabilities({ silent: true });
+        }
       } else if (currentActiveTab === 'insights' && isAppConnected) {
         ensureInsightsMounted();
         if (insightsView && (forceQuota || refreshInsights)) {
@@ -1467,13 +1619,85 @@ async function refreshAll({ forceQuota = false, refreshInsights = false } = {}) 
   await next;
 }
 
-// 页签切换（同步 aria-selected、focusgroupstart、hidden="until-found" 与 beforematch）
+// 主分域页签切换（同步 aria-selected、focusgroupstart、hidden="until-found" 与 beforematch）
 const tabButtons = [
   { id: 'insights', btn: $('tab-insights'), panel: $('panel-insights') },
-  { id: 'quota-guard', btn: $('tab-quota-guard'), panel: $('panel-quota-guard') },
   { id: 'dev-servers', btn: $('tab-dev-servers'), panel: $('panel-dev-servers') },
-  { id: 'events', btn: $('tab-events'), panel: $('panel-events') }
+  { id: 'guard', btn: $('tab-guard'), panel: $('panel-guard') },
+  { id: 'services', btn: $('tab-services'), panel: $('panel-services') },
+  { id: 'settings', btn: $('tab-settings'), panel: $('panel-settings') }
 ];
+
+const insightsSubtabs = [
+  { id: 'overview' as const, btn: $('subtab-insights-overview'), panel: $('subpanel-insights-overview') },
+  { id: 'quota' as const, btn: $('subtab-insights-quota'), panel: $('subpanel-insights-quota') }
+];
+
+const guardSubtabs = [
+  { id: 'audit' as const, btn: $('subtab-guard-audit'), panel: $('subpanel-guard-audit') },
+  { id: 'capabilities' as const, btn: $('subtab-guard-capabilities'), panel: $('subpanel-guard-capabilities') }
+];
+
+const settingsSections = [
+  { id: 'ui' as const, btn: $('snav-ui'), panel: $('sec-settings-ui') },
+  { id: 'services' as const, btn: $('snav-services'), panel: $('sec-settings-services') },
+  { id: 'agent' as const, btn: $('snav-agent'), panel: $('sec-settings-agent') },
+  { id: 'about' as const, btn: $('snav-about'), panel: $('sec-settings-about') }
+];
+
+function selectInsightsSubtab(target: 'overview' | 'quota') {
+  currentInsightsSubtab = target;
+  for (const item of insightsSubtabs) {
+    const active = item.id === target;
+    item.btn.setAttribute('aria-selected', String(active));
+    item.btn.setAttribute('tabindex', active ? '0' : '-1');
+    if (active) {
+      item.panel.removeAttribute('hidden');
+    } else {
+      item.panel.setAttribute('hidden', 'until-found');
+    }
+  }
+  if (target === 'overview') {
+    ensureInsightsMounted();
+    if (insightsPendingRefresh && insightsView && isAppConnected) {
+      insightsPendingRefresh = false;
+      void insightsView.refresh({ forceRefresh: false });
+    }
+  }
+}
+
+function selectGuardSubtab(target: 'audit' | 'capabilities', opts: { skipRefresh?: boolean } = {}) {
+  currentGuardSubtab = target;
+  for (const item of guardSubtabs) {
+    const active = item.id === target;
+    item.btn.setAttribute('aria-selected', String(active));
+    item.btn.setAttribute('tabindex', active ? '0' : '-1');
+    if (active) {
+      item.panel.removeAttribute('hidden');
+    } else {
+      item.panel.setAttribute('hidden', 'until-found');
+    }
+  }
+  if (target === 'capabilities' && isAppConnected && !opts.skipRefresh && (capabilitiesDirty || !lastCapabilities)) {
+    void refreshCapabilities({ silent: true });
+  }
+}
+
+function selectSettingsSection(target: 'ui' | 'services' | 'agent' | 'about') {
+  if (!VALID_SETTINGS_SECTIONS.has(target)) return;
+  currentSettingsSection = target;
+  for (const item of settingsSections) {
+    const active = item.id === target;
+    item.btn.classList.toggle('is-active', active);
+    if (active) {
+      item.btn.setAttribute('aria-current', 'true');
+      item.panel.removeAttribute('hidden');
+    } else {
+      item.btn.removeAttribute('aria-current');
+      item.panel.setAttribute('hidden', '');
+    }
+  }
+}
 
 function stopDevServersPolling() {
   if (devServersPollTimer !== null) {
@@ -1482,71 +1706,89 @@ function stopDevServersPolling() {
   }
 }
 
-function startDevServersPolling() {
+function startActiveRuntimePolling() {
   stopDevServersPolling();
-  if (currentActiveTab !== 'dev-servers' || document.hidden || !isAppConnected) return;
+  if ((currentActiveTab !== 'dev-servers' && currentActiveTab !== 'services') || document.hidden || !isAppConnected) return;
   devServersPollTimer = window.setInterval(() => {
-    if (currentActiveTab !== 'dev-servers' || document.hidden || !isAppConnected) {
+    if ((currentActiveTab !== 'dev-servers' && currentActiveTab !== 'services') || document.hidden || !isAppConnected) {
       stopDevServersPolling();
       return;
     }
-    void refreshDevServersStatus({ silent: true });
+    if (currentActiveTab === 'dev-servers') {
+      void refreshDevServersStatus({ silent: true });
+    } else if (currentActiveTab === 'services') {
+      void refreshRuntimeHealth({ silent: true });
+    }
   }, 4000);
 }
 
-function syncModuleNavState(targetId: string) {
-  const navInsights = $('nav-insights');
-  const navQuota = $('nav-quota-guard');
-  const navServers = $('nav-dev-servers');
-  const isInsights = targetId === 'insights';
-  const isQuota = targetId === 'quota-guard';
-  const isServers = targetId === 'dev-servers';
-  navInsights.classList.toggle('is-active', isInsights);
-  navQuota.classList.toggle('is-active', isQuota);
-  navServers.classList.toggle('is-active', isServers);
-  if (isInsights) navInsights.setAttribute('aria-current', 'page');
-  else navInsights.removeAttribute('aria-current');
-  if (isQuota) navQuota.setAttribute('aria-current', 'page');
-  else navQuota.removeAttribute('aria-current');
-  if (isServers) navServers.setAttribute('aria-current', 'page');
-  else navServers.removeAttribute('aria-current');
+function normalizeLegacyTabId(raw: string): { tabId: string; settingsSection?: 'agent'; guardSubtab?: 'audit' } | null {
+  if (VALID_TABS.has(raw)) return { tabId: raw };
+  if (raw === 'quota-guard') return { tabId: 'settings', settingsSection: 'agent' };
+  if (raw === 'events') return { tabId: 'guard', guardSubtab: 'audit' };
+  return null;
 }
 
-function selectTab(targetId: string, tabOpts: { skipEventsRefresh?: boolean } = {}) {
-  if (!VALID_TABS.has(targetId)) return;
-  const wasDevServers = currentActiveTab === 'dev-servers';
+function selectTab(rawTargetId: string, tabOpts: { skipEventsRefresh?: boolean } = {}) {
+  const mapped = normalizeLegacyTabId(rawTargetId);
+  if (!mapped) return;
+  const targetId = mapped.tabId;
+  const prevTab = currentActiveTab;
   currentActiveTab = targetId;
 
   for (const t of tabButtons) {
     const active = t.id === targetId;
     t.btn.setAttribute('aria-selected', String(active));
+    t.btn.setAttribute('tabindex', active ? '0' : '-1');
     t.btn.toggleAttribute('focusgroupstart', active);
     if (active) {
       t.panel.removeAttribute('hidden');
-      t.btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      if (typeof t.btn.scrollIntoView === 'function') {
+        t.btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
     } else {
       t.panel.setAttribute('hidden', 'until-found');
     }
   }
-  syncModuleNavState(targetId);
+
+  if (mapped.settingsSection) {
+    selectSettingsSection(mapped.settingsSection);
+  }
+  if (mapped.guardSubtab) {
+    selectGuardSubtab(mapped.guardSubtab, { skipRefresh: true });
+  }
 
   if (targetId === 'dev-servers') {
     if (isAppConnected) {
-      if (!wasDevServers) {
+      if (prevTab !== 'dev-servers') {
         void refreshDevServersStatus({ silent: true });
       }
-      startDevServersPolling();
+      startActiveRuntimePolling();
+    }
+  } else if (targetId === 'services') {
+    if (isAppConnected) {
+      if (prevTab !== 'services') {
+        void refreshRuntimeHealth({ silent: true });
+      }
+      startActiveRuntimePolling();
     }
   } else {
     stopDevServersPolling();
     if (targetId === 'insights') {
-      ensureInsightsMounted();
-      if (insightsPendingRefresh && insightsView && isAppConnected) {
-        insightsPendingRefresh = false;
-        void insightsView.refresh({ forceRefresh: false });
+      if (currentInsightsSubtab === 'overview') {
+        ensureInsightsMounted();
+        if (insightsPendingRefresh && insightsView && isAppConnected) {
+          insightsPendingRefresh = false;
+          void insightsView.refresh({ forceRefresh: false });
+        }
       }
-    } else if (targetId === 'events' && isAppConnected && !tabOpts.skipEventsRefresh) {
-      void refreshEventsQuietly();
+    } else if (targetId === 'guard' && isAppConnected) {
+      if (!tabOpts.skipEventsRefresh) {
+        void refreshEventsQuietly();
+      }
+      if (currentGuardSubtab === 'capabilities' && (capabilitiesDirty || !lastCapabilities)) {
+        void refreshCapabilities({ silent: true });
+      }
     }
   }
 }
@@ -1569,9 +1811,51 @@ for (let i = 0; i < tabButtons.length; i++) {
   item.panel.addEventListener('beforematch', () => selectTab(item.id));
 }
 
-$('nav-insights').addEventListener('click', () => selectTab('insights'));
-$('nav-quota-guard').addEventListener('click', () => selectTab('quota-guard'));
-$('nav-dev-servers').addEventListener('click', () => selectTab('dev-servers'));
+for (let i = 0; i < insightsSubtabs.length; i++) {
+  const item = insightsSubtabs[i];
+  item.btn.addEventListener('click', () => selectInsightsSubtab(item.id));
+  item.btn.addEventListener('keydown', (e: KeyboardEvent) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      let nextIdx = i;
+      if (e.key === 'ArrowRight') nextIdx = (i + 1) % insightsSubtabs.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (i - 1 + insightsSubtabs.length) % insightsSubtabs.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = insightsSubtabs.length - 1;
+      selectInsightsSubtab(insightsSubtabs[nextIdx].id);
+      insightsSubtabs[nextIdx].btn.focus();
+    }
+  });
+  item.panel.addEventListener('beforematch', () => {
+    selectTab('insights');
+    selectInsightsSubtab(item.id);
+  });
+}
+
+for (let i = 0; i < guardSubtabs.length; i++) {
+  const item = guardSubtabs[i];
+  item.btn.addEventListener('click', () => selectGuardSubtab(item.id));
+  item.btn.addEventListener('keydown', (e: KeyboardEvent) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      let nextIdx = i;
+      if (e.key === 'ArrowRight') nextIdx = (i + 1) % guardSubtabs.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (i - 1 + guardSubtabs.length) % guardSubtabs.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = guardSubtabs.length - 1;
+      selectGuardSubtab(guardSubtabs[nextIdx].id);
+      guardSubtabs[nextIdx].btn.focus();
+    }
+  });
+  item.panel.addEventListener('beforematch', () => {
+    selectTab('guard');
+    selectGuardSubtab(item.id);
+  });
+}
+
+for (const item of settingsSections) {
+  item.btn.addEventListener('click', () => selectSettingsSection(item.id));
+}
 
 const onVisibilityChange = () => {
   if (disposed) return;
@@ -1579,7 +1863,10 @@ const onVisibilityChange = () => {
     stopDevServersPolling();
   } else if (currentActiveTab === 'dev-servers' && isAppConnected) {
     void refreshDevServersStatus({ silent: true });
-    startDevServersPolling();
+    startActiveRuntimePolling();
+  } else if (currentActiveTab === 'services' && isAppConnected) {
+    void refreshRuntimeHealth({ silent: true });
+    startActiveRuntimePolling();
   }
 };
 
@@ -1661,10 +1948,7 @@ function bindSettingsFormEvents(formEl: HTMLElement) {
 
 // 绑定表单与工具栏事件
 $('global-enabled').addEventListener('change', () => scheduleSave(0));
-$('qg-enabled').addEventListener('change', () => scheduleSave(0));
-$('ds-enabled').addEventListener('change', () => scheduleSave(0));
 bindSettingsFormEvents($('settings-form'));
-bindSettingsFormEvents($('dev-servers-form'));
 
 const SERVER_STATUS_META: Record<string, { label: string; tone: string }> = {
   running: { label: '运行中', tone: 'is-ok' },
@@ -1861,6 +2145,18 @@ function renderDevServersTableRows(list: ServerRuntimeState[], sidecarReady: boo
   }
 }
 
+function updateCdpAlertBanner(sidecarReady: boolean, cdp: DevServersHealth['cdp'] | undefined, noteText: string) {
+  const alertEl = shadowRoot.getElementById('ds-cdp-alert');
+  const descEl = shadowRoot.getElementById('ds-cdp-alert-desc');
+  if (!alertEl || !descEl) return;
+  if (sidecarReady && cdp?.connected) {
+    alertEl.setAttribute('hidden', '');
+    return;
+  }
+  alertEl.removeAttribute('hidden');
+  descEl.textContent = noteText || '右侧会话概览面板暂未挂载；仍可在此直接管理跨工作区开发服务。';
+}
+
 function renderDevServersStatus(st: DevServersStatusPayload) {
   const sidecarBadge = $('ds-sidecar-badge');
   const cdpBadge = $('ds-cdp-badge');
@@ -1870,6 +2166,11 @@ function renderDevServersStatus(st: DevServersStatusPayload) {
   const badgeCount = typeof st.health?.runningCount === 'number' ? st.health.runningCount : activeCount;
 
   $('servers-count-badge').textContent = String(badgeCount);
+  const devCountBadge = shadowRoot.getElementById('services-dev-count-badge');
+  if (devCountBadge) {
+    devCountBadge.className = activeCount > 0 ? 'status-pill is-ok' : 'status-pill is-muted';
+    devCountBadge.textContent = `${activeCount} 项活跃`;
+  }
 
   if (st.sidecarReady && st.health) {
     sidecarBadge.className = 'status-pill is-ok';
@@ -1883,28 +2184,31 @@ function renderDevServersStatus(st: DevServersStatusPayload) {
   const launcher = st.health?.launcher;
   const patchedCount = getPatchedLauncherCount(launcher);
 
+  let cdpNote = '';
   if (!st.sidecarReady || !st.health) {
     cdpBadge.className = 'status-pill is-muted';
     cdpBadge.textContent = '未检测到调试端口';
-    noteEl.textContent = st.sidecarError || '天工 Sidecar 尚未运行，请重启 Antigravity 以激活服务器管理底座。';
+    cdpNote = st.sidecarError || '天工 Sidecar 尚未运行，请重启 Antigravity 以激活服务器管理底座。';
   } else if (cdp?.connected) {
     const winCount = Number(cdp.attachedWindows || 0);
     cdpBadge.className = 'status-pill is-ok';
     cdpBadge.textContent = `已连接 ${winCount} 个窗口`;
-    noteEl.textContent = `已挂载至会话概览面板（已修补启动入口 ${patchedCount} 处）。`;
+    cdpNote = `已挂载至会话概览与三 Tab 视图（已修补启动入口 ${patchedCount} 处）。`;
   } else {
     cdpBadge.className = 'status-pill is-warn';
     cdpBadge.textContent = '未检测到调试端口';
     if (launcher?.blockedUntil && launcher.blockedUntil > Date.now()) {
-      noteEl.textContent = `自动重启已被安全策略暂时拦截（至 ${formatTime(launcher.blockedUntil)}），请复制下方手动启动命令执行。`;
+      cdpNote = `自动重启已被安全策略暂时拦截（至 ${formatTime(launcher.blockedUntil)}），请复制下方手动启动命令执行。`;
     } else if (cdp?.lastError) {
-      noteEl.textContent = `未检测到调试端口：${cdp.lastError}`;
+      cdpNote = `未检测到调试端口：${cdp.lastError}`;
     } else if (patchedCount > 0) {
-      noteEl.textContent = `已修补 ${patchedCount} 处启动快捷方式，重启 Antigravity 后自动生效。`;
+      cdpNote = `已修补 ${patchedCount} 处启动快捷方式，重启 Antigravity 后自动生效。`;
     } else {
-      noteEl.textContent = '未检测到调试端口；可点击上方按钮修补并重启，或直接使用下方跨工作区兜底管理表。';
+      cdpNote = '未检测到调试端口；可在「后台服务」页修补启动入口并重启，或直接在开发服务器页管理服务。';
     }
   }
+  noteEl.textContent = cdpNote;
+  updateCdpAlertBanner(Boolean(st.sidecarReady), cdp, cdpNote);
 
   if (st.manualCommand) {
     ($('ds-manual-cmd-input') as HTMLInputElement).value = st.manualCommand;
@@ -1918,6 +2222,548 @@ function renderDevServersStatus(st: DevServersStatusPayload) {
     : 'Sidecar 未就绪';
   ($('btn-ds-stop-all') as HTMLButtonElement).disabled = isStoppingAllServers || !st.sidecarReady || activeCount === 0;
   renderDevServersTableRows(list, Boolean(st.sidecarReady));
+}
+
+function formatIntervalLabel(intervalMs: number): string {
+  const sec = Math.round((Number(intervalMs) || 0) / 1000);
+  if (sec <= 0) return '-';
+  if (sec < 60) return `每 ${sec} 秒`;
+  const min = Math.round(sec / 60);
+  if (min < 60) return `每 ${min} 分钟`;
+  const hr = Math.round(min / 60);
+  return `每 ${hr} 小时`;
+}
+
+function formatUptimeLabel(uptimeMs: number): string {
+  const sec = Math.floor((Number(uptimeMs) || 0) / 1000);
+  if (sec <= 0) return '刚启动';
+  const days = Math.floor(sec / 86400);
+  const hours = Math.floor((sec % 86400) / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  if (days > 0) return `已运行 ${days} 天 ${hours} 小时`;
+  if (hours > 0) return `已运行 ${hours} 小时 ${mins} 分钟`;
+  if (mins > 0) return `已运行 ${mins} 分钟`;
+  return `已运行 ${sec} 秒`;
+}
+
+function formatBytesLabel(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KB`;
+}
+
+const TASK_STATUS_META: Record<string, { label: string; tone: string }> = {
+  ok: { label: '正常', tone: 'is-ok' },
+  running: { label: '执行中', tone: 'is-warn' },
+  idle: { label: '待命', tone: 'is-muted' },
+  disabled: { label: '已停用', tone: 'is-muted' },
+  stopped: { label: '已停止', tone: 'is-muted' },
+  error: { label: '异常', tone: 'is-danger' }
+};
+
+function renderRuntimeHealth(health: RuntimeHealthPayload) {
+  lastRuntimeHealth = health;
+  const dotEl = shadowRoot.getElementById('services-health-dot');
+  if (dotEl) {
+    dotEl.className = health.overallStatus === 'ok'
+      ? 'nav-health-dot is-ok'
+      : (health.overallStatus === 'warn' ? 'nav-health-dot is-danger' : 'nav-health-dot is-warn');
+  }
+
+  const uptimeEl = shadowRoot.getElementById('services-uptime-meta');
+  if (uptimeEl) {
+    uptimeEl.textContent = `${formatUptimeLabel(health.sidecar?.uptimeMs || 0)} · 检查于 ${formatTime(health.checkedAt)}`;
+  }
+
+  const sidecarBadge = shadowRoot.getElementById('ds-sidecar-badge');
+  if (sidecarBadge && health.sidecar) {
+    sidecarBadge.className = 'status-pill is-ok';
+    sidecarBadge.textContent = `运行中 · PID ${health.sidecar.pid} · v${health.sidecar.version}`;
+  }
+
+  const devCountBadge = shadowRoot.getElementById('services-dev-count-badge');
+  if (devCountBadge && health.sidecar) {
+    const runningN = Number(health.sidecar.runningServersCount || 0);
+    devCountBadge.className = runningN > 0 ? 'status-pill is-ok' : 'status-pill is-muted';
+    devCountBadge.textContent = `${runningN} 项活跃`;
+    $('servers-count-badge').textContent = String(runningN);
+  }
+
+  const cdpBadge = shadowRoot.getElementById('ds-cdp-badge');
+  const noteEl = shadowRoot.getElementById('ds-cdp-note');
+  const cdp = health.cdp;
+  const launcher = health.launcher || undefined;
+  const patchedCount = getPatchedLauncherCount(launcher);
+  let cdpNote = '';
+  if (cdp?.connected) {
+    if (cdpBadge) {
+      cdpBadge.className = 'status-pill is-ok';
+      cdpBadge.textContent = `已连接 ${Number(cdp.attachedWindows || 0)} 个窗口`;
+    }
+    cdpNote = `已挂载至会话概览与三 Tab 视图（已修补启动入口 ${patchedCount} 处）。`;
+  } else {
+    if (cdpBadge) {
+      cdpBadge.className = 'status-pill is-warn';
+      cdpBadge.textContent = '未检测到调试端口';
+    }
+    if (launcher?.blockedUntil && launcher.blockedUntil > Date.now()) {
+      cdpNote = `自动重启已被安全策略暂时拦截（至 ${formatTime(launcher.blockedUntil)}），请复制下方手动启动命令执行。`;
+    } else if (cdp?.lastError) {
+      cdpNote = `未检测到调试端口：${cdp.lastError}`;
+    } else if (patchedCount > 0) {
+      cdpNote = `已修补 ${patchedCount} 处启动快捷方式，重启 Antigravity 后自动生效。`;
+    } else {
+      cdpNote = '未检测到调试端口；可点击上方按钮修补并重启，或在开发服务器页直接管理本地服务。';
+    }
+  }
+  if (noteEl) noteEl.textContent = cdpNote;
+  updateCdpAlertBanner(true, cdp, cdpNote);
+
+  if (health.manualCommand) {
+    ($('ds-manual-cmd-input') as HTMLInputElement).value = health.manualCommand;
+    if (launcher?.blockedUntil && launcher.blockedUntil > Date.now()) {
+      $('ds-manual-cmd-wrap').removeAttribute('hidden');
+    }
+  }
+
+  const tasks = Array.isArray(health.tasks) ? health.tasks : [];
+  const okCount = tasks.filter((t) => t.status === 'ok' || t.status === 'idle' || t.status === 'running').length;
+  const errCount = tasks.filter((t) => t.status === 'error').length;
+  const summaryEl = shadowRoot.getElementById('services-tasks-summary');
+  if (summaryEl) {
+    summaryEl.textContent = errCount > 0
+      ? `共 ${tasks.length} 项 · ${errCount} 项异常`
+      : `共 ${tasks.length} 项 · ${okCount} 项就绪`;
+  }
+
+  const tbody = shadowRoot.getElementById('services-tasks-tbody');
+  if (!tbody) return;
+  tbody.textContent = '';
+
+  if (tasks.length === 0) {
+    const tr = document.createElement('tr');
+    tr.className = 'empty-row';
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = '暂无后台自动任务信息';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
+  for (const task of tasks) {
+    const tr = document.createElement('tr');
+
+    const thName = document.createElement('th');
+    thName.scope = 'row';
+    const nameMain = document.createElement('div');
+    nameMain.className = 'qh-cell-main';
+    nameMain.textContent = task.name;
+    const nameSub = document.createElement('div');
+    nameSub.className = 'qh-cell-sub';
+    nameSub.textContent = task.description;
+    thName.append(nameMain, nameSub);
+
+    const tdStatus = document.createElement('td');
+    const meta = TASK_STATUS_META[task.status] || { label: task.status, tone: 'is-muted' };
+    const badge = document.createElement('span');
+    badge.className = `srv-status-badge ${meta.tone}`;
+    const dot = document.createElement('span');
+    dot.className = 'srv-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    badge.append(dot, document.createTextNode(meta.label));
+    tdStatus.appendChild(badge);
+
+    const tdInterval = document.createElement('td');
+    tdInterval.textContent = formatIntervalLabel(task.intervalMs);
+
+    const tdLast = document.createElement('td');
+    tdLast.textContent = task.lastRunAt > 0 ? formatTime(task.lastRunAt) : '尚未执行';
+
+    const tdSummary = document.createElement('td');
+    tdSummary.className = task.error ? 'srv-error-cell is-error' : 'srv-error-cell';
+    tdSummary.textContent = task.error || task.summary || '-';
+    if (task.error || task.summary) {
+      tdSummary.title = task.error || task.summary;
+    }
+
+    const tdAction = document.createElement('td');
+    const isBusy = busyServiceTasks.has(task.id);
+    const runBtn = document.createElement('button');
+    runBtn.type = 'button';
+    runBtn.className = 'btn btn-sm';
+    runBtn.setAttribute('data-service-task', task.id);
+    runBtn.textContent = isBusy ? '执行中…' : '立即执行';
+    runBtn.disabled = isBusy || !task.canTrigger;
+    runBtn.addEventListener('click', () => {
+      void runServiceTask(task.id, task.name);
+    });
+    tdAction.appendChild(runBtn);
+
+    tr.append(thName, tdStatus, tdInterval, tdLast, tdSummary, tdAction);
+    tbody.appendChild(tr);
+  }
+}
+
+function renderRuntimeHealthErrorFallback(msg: string) {
+  const uptimeEl = shadowRoot.getElementById('services-uptime-meta');
+  if (uptimeEl) uptimeEl.textContent = '读取失败';
+  const sidecarBadge = shadowRoot.getElementById('ds-sidecar-badge');
+  if (sidecarBadge) {
+    sidecarBadge.className = 'status-pill is-danger';
+    sidecarBadge.textContent = '状态异常';
+  }
+  const cdpBadge = shadowRoot.getElementById('ds-cdp-badge');
+  if (cdpBadge) {
+    cdpBadge.className = 'status-pill is-muted';
+    cdpBadge.textContent = '未知';
+  }
+  const noteEl = shadowRoot.getElementById('ds-cdp-note');
+  if (noteEl) noteEl.textContent = `读取后台服务状态失败：${msg}`;
+  const summaryEl = shadowRoot.getElementById('services-tasks-summary');
+  if (summaryEl) summaryEl.textContent = '读取失败';
+  const tbody = shadowRoot.getElementById('services-tasks-tbody');
+  if (tbody) {
+    tbody.textContent = '';
+    const tr = document.createElement('tr');
+    tr.className = 'empty-row';
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = `读取后台常驻任务状态失败：${msg}（请点击右上角「刷新状态」重试）`;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
+}
+
+async function refreshRuntimeHealth(opts: { silent?: boolean } = {}) {
+  if (disposed || !isAppConnected) return;
+  if (opts.silent && runtimeHealthInFlightCount > 0) return;
+  const reqSeq = ++runtimeHealthSeq;
+  runtimeHealthInFlightCount += 1;
+  if (!opts.silent) setStatus('正在刷新后台服务状态…');
+  try {
+    const res = await callAppTool('tg_get_runtime_health', {});
+    if (disposed || reqSeq !== runtimeHealthSeq) return;
+    const sc = res?.structuredContent as RuntimeHealthPayload | undefined;
+    if (!sc || !Array.isArray(sc.tasks)) {
+      const msg = '未获取到后台任务健康快照';
+      const dotEl = shadowRoot.getElementById('services-health-dot');
+      if (dotEl) dotEl.className = 'nav-health-dot is-danger';
+      if (!lastRuntimeHealth) {
+        renderRuntimeHealthErrorFallback(msg);
+      }
+      if (!opts.silent) setStatus(msg, true);
+      return;
+    }
+    renderRuntimeHealth(sc);
+    if (!opts.silent) setStatus('已刷新后台服务状态');
+  } catch (err: any) {
+    if (disposed || reqSeq !== runtimeHealthSeq) return;
+    const msg = err?.message || '连接异常';
+    const dotEl = shadowRoot.getElementById('services-health-dot');
+    if (dotEl) dotEl.className = 'nav-health-dot is-danger';
+    if (!lastRuntimeHealth) {
+      renderRuntimeHealthErrorFallback(msg);
+    }
+    if (!opts.silent) setStatus(`读取后台服务状态失败：${msg}`, true);
+  } finally {
+    runtimeHealthInFlightCount = Math.max(0, runtimeHealthInFlightCount - 1);
+  }
+}
+
+async function runServiceTask(taskId: ServiceTaskItem['id'], taskName: string) {
+  if (disposed || busyServiceTasks.has(taskId)) return;
+  busyServiceTasks.add(taskId);
+  if (lastRuntimeHealth) {
+    renderRuntimeHealth(lastRuntimeHealth);
+  }
+  setStatus(`正在执行「${taskName}」…`);
+  try {
+    const res = await callAppTool('tg_run_service_task', { taskId });
+    if (disposed) return;
+    const sc = (res?.structuredContent || {}) as any;
+    if (sc.runtimeHealth && Array.isArray(sc.runtimeHealth.tasks)) {
+      runtimeHealthSeq += 1;
+      lastRuntimeHealth = sc.runtimeHealth;
+    }
+    const slice = sc.panelStateSlice || {};
+    if (slice.quota !== undefined) renderQuota(slice.quota);
+    if (slice.quotaHistory && typeof slice.quotaHistory === 'object') {
+      currentQuotaHistory = slice.quotaHistory;
+      renderQuotaHistory();
+    }
+    if (slice.pricingInfo && typeof slice.pricingInfo === 'object') {
+      currentPricingInfo = slice.pricingInfo;
+      renderPricingStatus();
+    }
+    if (slice.cacheStats && typeof slice.cacheStats === 'object') {
+      currentCacheStats = slice.cacheStats;
+      renderCacheStatsTile();
+    }
+    if (slice.updateState) {
+      renderUpdateState(slice.updateState);
+    }
+    if (taskId === 'contextLedger') {
+      notifyInsightsUpdated();
+    }
+    if (sc.ok === false) {
+      const reasonText = sc.detail?.reason ? `（${sc.detail.reason}）` : '';
+      setStatus(`「${taskName}」未命中或执行受限${reasonText}`, true);
+    } else {
+      setStatus(`已完成「${taskName}」`);
+    }
+  } catch (err: any) {
+    if (!disposed) {
+      setStatus(`执行「${taskName}」失败：${err?.message || '请重试'}`, true);
+    }
+  } finally {
+    busyServiceTasks.delete(taskId);
+    if (!disposed && lastRuntimeHealth) {
+      renderRuntimeHealth(lastRuntimeHealth);
+    }
+  }
+}
+
+function openDocPreviewDialog(title: string, meta: string, content: string) {
+  const dlg = $('doc-preview-dialog') as HTMLDialogElement;
+  const bodyEl = $('doc-preview-body');
+  activeDocPreviewContent = content || '';
+  $('doc-preview-title').textContent = title;
+  $('doc-preview-meta').textContent = meta;
+  $('doc-preview-status').textContent = '';
+  $('doc-preview-status').classList.remove('is-error');
+  bodyEl.textContent = content || '（文件为空或暂不可读取）';
+  bodyEl.scrollTop = 0;
+  if (!dlg.open) {
+    dlg.showModal();
+  }
+}
+
+function closeDocPreviewDialog() {
+  const dlg = $('doc-preview-dialog') as HTMLDialogElement;
+  if (dlg.open) dlg.close();
+}
+
+function renderCapabilities(cap: CapabilitiesSnapshot) {
+  lastCapabilities = cap;
+  capabilitiesDirty = false;
+
+  const flagsEl = shadowRoot.getElementById('cap-guard-flags');
+  if (flagsEl && cap.guardSummary) {
+    const g = cap.guardSummary;
+    if (!g.globalEnabled) {
+      flagsEl.textContent = '全局总开关已关闭（所有钩子与配表注入当前放行）';
+    } else if (!g.quotaGuardEnabled) {
+      flagsEl.textContent = '额度守卫模块已关闭';
+    } else {
+      const parts = [
+        g.quotaEnabled ? `5h 强收尾 ${g.singleSession5hPct}% / 软冻结 ${g.swarm5hSoftPct}%` : '低配额收尾关闭',
+        g.blockThirdPartyPool ? '禁切 3P' : '允许 3P',
+        g.coldStartBreakerEnabled ? `冷启动闸 ${g.coldStartMinCtxK}K/${g.coldStartIdleMinutes}m` : '冷启动闸关闭',
+        g.autoReviewLoopEnabled ? `审改 LOOP 开启（升级线 ${g.escalationRetryLimit} 轮）` : '审改 LOOP 关闭'
+      ];
+      flagsEl.textContent = parts.join(' · ');
+    }
+  }
+
+  const rolesGrid = shadowRoot.getElementById('cap-roles-grid');
+  if (rolesGrid) {
+    rolesGrid.textContent = '';
+    for (const role of cap.roles || []) {
+      const chip = document.createElement('div');
+      chip.className = 'cap-role-chip';
+      const label = document.createElement('span');
+      label.className = 'cap-role-label';
+      label.textContent = role.label;
+      const model = document.createElement('span');
+      model.className = 'cap-role-model';
+      model.textContent = role.modelLabel || role.modelId || '-';
+      if (role.modelId) model.title = role.modelId;
+      chip.append(label, model);
+      rolesGrid.appendChild(chip);
+    }
+  }
+
+  const promptPre = shadowRoot.getElementById('cap-prompt-preview');
+  if (promptPre) {
+    promptPre.textContent = cap.injectedPromptPreview || '暂无注入配置表';
+  }
+
+  const hooksList = shadowRoot.getElementById('cap-hooks-list');
+  const hooksSummary = shadowRoot.getElementById('cap-hooks-summary');
+  const hooks = Array.isArray(cap.hooks) ? cap.hooks : [];
+  const activeHooksCount = hooks.filter((h) => h.active).length;
+  if (hooksSummary) hooksSummary.textContent = `${activeHooksCount} / ${hooks.length} 生效`;
+  if (hooksList) {
+    hooksList.textContent = '';
+    for (const h of hooks) {
+      const li = document.createElement('li');
+      li.className = 'cap-item-row';
+      const main = document.createElement('div');
+      main.className = 'cap-item-main';
+      const name = document.createElement('span');
+      name.className = 'cap-item-name';
+      name.textContent = h.matcher && h.matcher !== '*' ? `${h.event} (${h.matcher})` : h.event;
+      const desc = document.createElement('span');
+      desc.className = 'cap-item-desc';
+      desc.textContent = h.description || '-';
+      main.append(name, desc);
+
+      const badge = document.createElement('span');
+      badge.className = h.active ? 'status-pill is-ok' : 'status-pill is-muted';
+      badge.textContent = h.active ? '生效中' : (h.configured ? '已暂停' : '未配置');
+
+      li.append(main, badge);
+      hooksList.appendChild(li);
+    }
+  }
+
+  const mcpList = shadowRoot.getElementById('cap-mcp-list');
+  const mcpSummary = shadowRoot.getElementById('cap-mcp-summary');
+  const mcpTools = Array.isArray(cap.mcp?.tools) ? cap.mcp.tools : [];
+  if (mcpSummary) {
+    mcpSummary.textContent = cap.mcp?.active ? `${mcpTools.length} 个工具已授权` : '工具调用已禁用';
+  }
+  if (mcpList) {
+    mcpList.textContent = '';
+    for (const tool of mcpTools) {
+      const li = document.createElement('li');
+      li.className = 'cap-item-row';
+      const main = document.createElement('div');
+      main.className = 'cap-item-main';
+      const name = document.createElement('span');
+      name.className = 'cap-item-name';
+      name.textContent = tool.name;
+      const desc = document.createElement('span');
+      desc.className = 'cap-item-desc';
+      desc.textContent = tool.summary;
+      main.append(name, desc);
+
+      const badge = document.createElement('span');
+      badge.className = tool.enabled ? 'status-pill is-ok' : 'status-pill is-muted';
+      badge.textContent = tool.enabled ? '已授权' : '已禁用';
+
+      li.append(main, badge);
+      mcpList.appendChild(li);
+    }
+  }
+
+  const docsList = shadowRoot.getElementById('cap-docs-list');
+  if (docsList) {
+    docsList.textContent = '';
+    const cards: Array<{ kind: string; title: string; path: string; desc: string; bytes: number; content: string; exists: boolean }> = [];
+    if (cap.rules) {
+      const headingsText = Array.isArray(cap.rules.headings) && cap.rules.headings.length > 1
+        ? `包含章节：${cap.rules.headings.slice(1, 5).join(' · ')}`
+        : '天工随插件分发的常驻编排与配额守卫规则文档。';
+      cards.push({
+        kind: '常驻规则',
+        title: cap.rules.title || 'rules/AGENTS.md',
+        path: cap.rules.relativePath,
+        desc: headingsText,
+        bytes: cap.rules.bytes || 0,
+        content: cap.rules.content || '',
+        exists: cap.rules.exists !== false
+      });
+    }
+    for (const sk of cap.skills || []) {
+      cards.push({
+        kind: '技能 Skill',
+        title: `/${sk.name || sk.id}`,
+        path: sk.relativePath,
+        desc: sk.description || '天工内置技能',
+        bytes: sk.bytes || 0,
+        content: sk.content || '',
+        exists: true
+      });
+    }
+
+    if (cards.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'hint';
+      empty.textContent = '暂未检测到规则或技能文档。';
+      docsList.appendChild(empty);
+      return;
+    }
+
+    for (const card of cards) {
+      const el = document.createElement('article');
+      el.className = 'cap-doc-card';
+
+      const head = document.createElement('div');
+      head.className = 'cap-doc-head';
+      const title = document.createElement('span');
+      title.className = 'cap-doc-title';
+      title.textContent = card.title;
+      const kind = document.createElement('span');
+      kind.className = 'cap-doc-kind';
+      kind.textContent = card.kind;
+      head.append(title, kind);
+
+      const desc = document.createElement('p');
+      desc.className = 'cap-doc-desc';
+      desc.textContent = card.desc;
+
+      const foot = document.createElement('div');
+      foot.className = 'cap-doc-foot';
+      const meta = document.createElement('span');
+      meta.className = 'hint mono-path';
+      meta.textContent = `${card.path} · ${formatBytesLabel(card.bytes)}`;
+      const previewBtn = document.createElement('button');
+      previewBtn.type = 'button';
+      previewBtn.className = 'btn btn-sm';
+      previewBtn.setAttribute('data-preview-doc', card.path);
+      previewBtn.textContent = '查看原文';
+      previewBtn.disabled = !card.exists || !card.content;
+      previewBtn.addEventListener('click', () => {
+        openDocPreviewDialog(
+          `${card.kind} · ${card.title}`,
+          `${card.path} · ${formatBytesLabel(card.bytes)}（只读预览）`,
+          card.content
+        );
+      });
+      foot.append(meta, previewBtn);
+
+      el.append(head, desc, foot);
+      docsList.appendChild(el);
+    }
+  }
+}
+
+function renderCapabilitiesErrorFallback(msg: string) {
+  const flagsEl = shadowRoot.getElementById('cap-guard-flags');
+  if (flagsEl) flagsEl.textContent = '读取失败';
+  const promptPre = shadowRoot.getElementById('cap-prompt-preview');
+  if (promptPre) promptPre.textContent = `加载生效能力与配表失败：${msg}`;
+}
+
+async function refreshCapabilities(opts: { silent?: boolean } = {}) {
+  if (disposed || !isAppConnected) return;
+  const reqSeq = ++capabilitiesSeq;
+  if (!opts.silent) setStatus('正在刷新生效能力清单…');
+  try {
+    const res = await callAppTool('tg_get_capabilities', {});
+    if (disposed || reqSeq !== capabilitiesSeq) return;
+    const sc = res?.structuredContent as CapabilitiesSnapshot | undefined;
+    if (!sc || typeof sc !== 'object' || !Array.isArray(sc.hooks)) {
+      capabilitiesDirty = true;
+      if (!lastCapabilities) {
+        renderCapabilitiesErrorFallback('服务端未返回有效能力清单，请点击「刷新清单」重试');
+      }
+      if (!opts.silent) setStatus('加载能力清单失败：响应为空', true);
+      return;
+    }
+    renderCapabilities(sc);
+    if (!opts.silent) setStatus('已同步生效能力与配表');
+  } catch (err: any) {
+    if (disposed || reqSeq !== capabilitiesSeq) return;
+    capabilitiesDirty = true;
+    const msg = err?.message || '请点击「刷新清单」重试';
+    if (!lastCapabilities) {
+      renderCapabilitiesErrorFallback(msg);
+    }
+    if (!opts.silent) setStatus(`加载能力清单失败：${msg}`, true);
+  }
 }
 
 async function refreshDevServersStatus(options: { silent?: boolean } = {}) {
@@ -2014,6 +2860,9 @@ async function runCdpAction(
   triggerBtn: HTMLButtonElement
 ) {
   triggerBtn.disabled = true;
+  const cachedManualCmd = String(
+    lastRuntimeHealth?.manualCommand || lastDevServersStatus?.manualCommand || ''
+  ).trim();
   try {
     if (action === 'relaunchWithCdp') {
       const ok = await confirmAction(
@@ -2033,7 +2882,7 @@ async function runCdpAction(
     const sc = (res?.structuredContent || {}) as any;
 
     if (action === 'getManualCommand') {
-      const cmd = String(sc.command || lastDevServersStatus?.manualCommand || '').trim();
+      const cmd = String(sc.command || cachedManualCmd).trim();
       if (!cmd) {
         throw new Error(sc.error || '未能生成手动启动命令');
       }
@@ -2056,7 +2905,7 @@ async function runCdpAction(
     if (action === 'relaunchWithCdp') {
       const verifiedFailed = sc.verified === false || Boolean(sc.verified && typeof sc.verified === 'object' && sc.verified.ok === false);
       if (!sc.scheduled || verifiedFailed) {
-        const manualCmd = String(sc.manualCommand || lastDevServersStatus?.manualCommand || '').trim();
+        const manualCmd = String(sc.manualCommand || cachedManualCmd).trim();
         if (manualCmd) {
           ($('ds-manual-cmd-input') as HTMLInputElement).value = manualCmd;
           $('ds-manual-cmd-wrap').removeAttribute('hidden');
@@ -2089,15 +2938,17 @@ async function runCdpAction(
     }
 
     await refreshDevServersStatus({ silent: true });
+    if (currentActiveTab === 'services') {
+      await refreshRuntimeHealth({ silent: true });
+    }
     if (disposed) return;
   } catch (err: any) {
     if (disposed) return;
-    if (action === 'getManualCommand' && lastDevServersStatus?.manualCommand) {
-      const cmd = lastDevServersStatus.manualCommand;
+    if (action === 'getManualCommand' && cachedManualCmd) {
       $('ds-manual-cmd-wrap').removeAttribute('hidden');
       const input = $('ds-manual-cmd-input') as HTMLInputElement;
-      input.value = cmd;
-      const copied = await copyTextToClipboard(cmd);
+      input.value = cachedManualCmd;
+      const copied = await copyTextToClipboard(cachedManualCmd);
       if (disposed) return;
       setStatus(copied ? '已复制手动启动命令到剪贴板' : '请在下方输入框手动复制启动命令');
       return;
@@ -2204,6 +3055,76 @@ function closeServerLogsDialog() {
   currentLogLines = [];
   const dlg = $('server-logs-dialog') as HTMLDialogElement;
   if (dlg.open) dlg.close();
+}
+
+$('header-version').addEventListener('click', () => {
+  openSettingsSection('about');
+});
+$('btn-ds-goto-services').addEventListener('click', () => {
+  selectTab('services');
+});
+$('btn-ds-goto-settings').addEventListener('click', () => {
+  openSettingsSection('services');
+});
+$('btn-guard-goto-settings').addEventListener('click', () => {
+  openSettingsSection('agent');
+});
+$('btn-services-goto-settings').addEventListener('click', () => {
+  openSettingsSection('services');
+});
+$('btn-services-refresh').addEventListener('click', () => {
+  void refreshRuntimeHealth({ silent: false });
+});
+$('btn-cap-refresh').addEventListener('click', () => {
+  void refreshCapabilities({ silent: false });
+});
+$('btn-doc-close').addEventListener('click', closeDocPreviewDialog);
+$('doc-preview-dialog').addEventListener('close', () => {
+  activeDocPreviewContent = '';
+  $('doc-preview-body').textContent = '';
+  $('doc-preview-status').textContent = '';
+  $('doc-preview-status').classList.remove('is-error');
+});
+$('btn-doc-copy').addEventListener('click', async () => {
+  const statusEl = $('doc-preview-status');
+  statusEl.classList.remove('is-error');
+  if (!activeDocPreviewContent) {
+    statusEl.textContent = '当前没有可复制的内容';
+    return;
+  }
+  const copied = await copyTextToClipboard(activeDocPreviewContent);
+  if (copied) {
+    statusEl.textContent = '已复制全文到剪贴板';
+  } else {
+    statusEl.classList.add('is-error');
+    statusEl.textContent = '当前环境限制剪贴板写入，请在正文区手动选中复制';
+  }
+});
+
+// closedby="any" 优雅降级（遵循 Modern Web Guidance dialog 规范：左键且按放均位于 dialog 外部 backdrop）
+if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
+  const isOutsideDialog = (e: PointerEvent, dialog: HTMLDialogElement) => {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  for (const dialog of Array.from(shadowRoot.querySelectorAll('dialog[closedby="any"]')) as HTMLDialogElement[]) {
+    let pressedOutside = false;
+    dialog.addEventListener('pointerdown', (e) => {
+      const pe = e as PointerEvent;
+      if (pe.button !== 0 || pe.target !== dialog) {
+        pressedOutside = false;
+        return;
+      }
+      pressedOutside = isOutsideDialog(pe, dialog);
+    });
+    dialog.addEventListener('pointerup', (e) => {
+      const pe = e as PointerEvent;
+      if (pressedOutside && pe.target === dialog && isOutsideDialog(pe, dialog)) {
+        dialog.close();
+      }
+      pressedOutside = false;
+    });
+  }
 }
 
 $('btn-cdp-patch').addEventListener('click', () => {
@@ -2323,11 +3244,14 @@ $('btn-reset-defaults').addEventListener('click', async () => {
       const sc = res?.structuredContent as any;
       if (!sc?.settings) throw new Error('服务端未返回重置后的配置');
       renderSettings(sc.settings);
+      capabilitiesDirty = true;
       if (sc.quota) renderQuota(sc.quota);
       if (sc.updateState) renderUpdateState(sc.updateState);
       setStatus('已恢复默认配置');
       if (currentActiveTab === 'dev-servers') {
         void refreshDevServersStatus({ silent: true });
+      } else if (currentActiveTab === 'services') {
+        void refreshRuntimeHealth({ silent: true });
       }
     } catch (err: any) {
       if (!disposed && resetEpoch === stateEpoch) {
@@ -2453,7 +3377,7 @@ $('btn-update-action').addEventListener('click', async () => {
 if (options.initialTheme) {
   applyTheme(options.initialTheme);
 }
-if (typeof options.initialTab === 'string' && VALID_TABS.has(options.initialTab)) {
+if (typeof options.initialTab === 'string' && normalizeLegacyTabId(options.initialTab)) {
   selectTab(options.initialTab, { skipEventsRefresh: true });
 } else {
   selectTab('insights', { skipEventsRefresh: true });
@@ -2464,11 +3388,19 @@ async function boot() {
     isAppConnected = true;
     await refreshAll();
     if (disposed) return;
+    // 后台静默同步服务计数与健康灯（若 refreshAll 已拉取过则跳过重复请求）
+    if (!lastRuntimeHealth) {
+      void refreshRuntimeHealth({ silent: true });
+    }
     if (currentActiveTab === 'dev-servers') {
       if (!lastDevServersStatus) {
         void refreshDevServersStatus({ silent: true });
       }
-      startDevServersPolling();
+      startActiveRuntimePolling();
+    } else if (currentActiveTab === 'services') {
+      startActiveRuntimePolling();
+    } else if (currentActiveTab === 'guard' && currentGuardSubtab === 'capabilities') {
+      void refreshCapabilities({ silent: true });
     }
   } catch (err: any) {
     if (!disposed) {
@@ -2481,7 +3413,7 @@ void boot();
 
 function notifyInsightsUpdated() {
   if (disposed) return;
-  if (currentActiveTab === 'insights' && isAppConnected) {
+  if (currentActiveTab === 'insights' && currentInsightsSubtab === 'overview' && isAppConnected) {
     ensureInsightsMounted();
     if (insightsView) {
       void insightsView.refresh({ forceRefresh: false });
@@ -2524,6 +3456,8 @@ function unmount() {
   if (confirmDlg?.open) confirmDlg.close();
   const logsDlg = shadowRoot.getElementById('server-logs-dialog') as HTMLDialogElement | null;
   if (logsDlg?.open) logsDlg.close();
+  const docDlg = shadowRoot.getElementById('doc-preview-dialog') as HTMLDialogElement | null;
+  if (docDlg?.open) docDlg.close();
   while (shadowRoot.firstChild) {
     shadowRoot.removeChild(shadowRoot.firstChild);
   }
@@ -2532,7 +3466,8 @@ function unmount() {
 function hasOpenDialog(): boolean {
   const confirmDlg = shadowRoot.getElementById('confirm-dialog') as HTMLDialogElement | null;
   const logsDlg = shadowRoot.getElementById('server-logs-dialog') as HTMLDialogElement | null;
-  return Boolean(confirmDlg?.open || logsDlg?.open);
+  const docDlg = shadowRoot.getElementById('doc-preview-dialog') as HTMLDialogElement | null;
+  return Boolean(confirmDlg?.open || logsDlg?.open || docDlg?.open);
 }
 
 return {

@@ -1212,6 +1212,10 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
   const quotaRefreshCalls = [];
   const cacheRefreshCalls = [];
   const supervisor = createServerSupervisor({ dataDir });
+  let mockUpdaterStatus = 200;
+  let mockUpdaterTag = 'v0.6.0-panel';
+  let mockNullCallbacks = false;
+
   const bridge = createCdpBridge({
     dataDir,
     version: '0.6.0-panel',
@@ -1221,9 +1225,20 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
     openUrlFn: async (u) => { openedExternal.push(u); },
     onSettingsUpdated: () => { settingsSyncCalls += 1; },
     onRefreshCacheStats: async () => {
+      if (mockNullCallbacks) return null;
       cacheRefreshCalls.push(true);
+      return { ok: true, skipped: false, reason: '' };
+    },
+    onRefreshContextLedger: async () => {
+      if (mockNullCallbacks) return null;
+      return { ok: true, skipped: false, reason: '' };
+    },
+    onRefreshPricing: async () => {
+      if (mockNullCallbacks) return null;
+      return { ok: true, skipped: false, reason: '' };
     },
     onRefreshQuota: async (opts) => {
+      if (mockNullCallbacks) return null;
       quotaRefreshCalls.push(Boolean(opts?.force));
       const now = Date.now();
       writeFileSync(join(dataDir, 'quota-samples.json'), JSON.stringify([
@@ -1235,6 +1250,25 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
           checkpoints: [{ atMs: now, fraction: opts?.force ? 0.41 : 0.62 }]
         }
       ]), 'utf8');
+      return { ok: true, skipped: false, reason: '' };
+    },
+    updaterFetcher: async () => {
+      if (mockUpdaterStatus === 429) {
+        return new Response('rate limit', {
+          status: 429,
+          headers: { 'x-ratelimit-remaining': '0' }
+        });
+      }
+      if (mockUpdaterStatus >= 500) {
+        return new Response('server error', { status: mockUpdaterStatus });
+      }
+      return new Response(JSON.stringify({
+        tag_name: mockUpdaterTag,
+        html_url: 'https://github.com/jlxzl/TianGong/releases/tag/' + mockUpdaterTag,
+        body: 'release notes',
+        published_at: '2026-12-01T00:00:00Z',
+        assets: []
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
     },
     cdpActions: {
       configureLaunchers: async () => ({ updated: ['a.lnk'], patchedCount: 1 }),
@@ -1363,6 +1397,84 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
 
     const openBad = await invokeRpc('p-open-ext-bad', 'panel.openExternalUrl', { url: 'javascript:alert(1)' });
     assert.equal(openBad.ok, false);
+    assert.equal(openBad.code, 'INVALID_URL');
+
+    // 校验新增后台服务健康快照、Agent 能力只读清单与单任务触发 RPC
+    const healthMsg = await invokeRpc('p-rt-health', 'panel.getRuntimeHealth', {});
+    assert.equal(healthMsg.ok, true);
+    assert.equal(healthMsg.result.sidecar.id, 'tiangong-bridge');
+    assert.equal(healthMsg.result.tasks.length, 5);
+    assert.deepEqual(
+      healthMsg.result.tasks.map((t) => t.id),
+      ['quotaSampler', 'cacheMonitor', 'contextLedger', 'pricingSync', 'autoUpdate']
+    );
+    assert.match(healthMsg.result.manualCommand, /--remote-debugging-port=0/);
+
+    const capMsg = await invokeRpc('p-caps', 'panel.getCapabilities', {});
+    assert.equal(capMsg.ok, true);
+    assert.ok(capMsg.result.injectedPromptPreview.includes('天工实时配置表'));
+    assert.equal(capMsg.result.hooks.length, 4);
+    assert.equal(capMsg.result.mcp.tools.length, 5);
+
+    const runQuotaTask = await invokeRpc('p-run-quota', 'panel.runServiceTask', { taskId: 'quotaSampler' });
+    assert.equal(runQuotaTask.ok, true);
+    assert.equal(runQuotaTask.result.ok, true);
+    assert.equal(runQuotaTask.result.detail.ok, true);
+    assert.equal(runQuotaTask.result.taskId, 'quotaSampler');
+    assert.equal(runQuotaTask.result.runtimeHealth.tasks.length, 5);
+    assert.ok(runQuotaTask.result.panelStateSlice.quota);
+
+    const runCacheTask = await invokeRpc('p-run-cache', 'panel.runServiceTask', { taskId: 'cacheMonitor' });
+    assert.equal(runCacheTask.ok, true);
+    assert.equal(runCacheTask.result.ok, true);
+
+    const runLedgerTask = await invokeRpc('p-run-ledger', 'panel.runServiceTask', { taskId: 'contextLedger' });
+    assert.equal(runLedgerTask.ok, true);
+    assert.equal(runLedgerTask.result.ok, true);
+
+    const runPricingTask = await invokeRpc('p-run-pricing', 'panel.runServiceTask', { taskId: 'pricingSync' });
+    assert.equal(runPricingTask.ok, true);
+    assert.equal(runPricingTask.result.ok, true);
+
+    // autoUpdate：限流(429)与服务端异常(500)必须返回 result.ok === false 且携带非空 reason；正常检测返回 ok === true
+    mockUpdaterStatus = 429;
+    const runUpdLimit = await invokeRpc('p-run-upd-429', 'panel.runServiceTask', { taskId: 'autoUpdate' });
+    assert.equal(runUpdLimit.ok, true);
+    assert.equal(runUpdLimit.result.ok, false);
+    assert.ok(runUpdLimit.result.detail.reason.length > 0);
+
+    mockUpdaterStatus = 500;
+    const runUpdFail = await invokeRpc('p-run-upd-500', 'panel.runServiceTask', { taskId: 'autoUpdate' });
+    assert.equal(runUpdFail.ok, true);
+    assert.equal(runUpdFail.result.ok, false);
+    assert.ok(runUpdFail.result.detail.reason.length > 0);
+
+    mockUpdaterStatus = 200;
+    mockUpdaterTag = 'v99.0.0';
+    const runUpdOk = await invokeRpc('p-run-upd-ok', 'panel.runServiceTask', { taskId: 'autoUpdate' });
+    assert.equal(runUpdOk.ok, true);
+    assert.equal(runUpdOk.result.ok, true);
+    assert.equal(runUpdOk.result.detail.reason, '');
+
+    // worker 回调返回 null 时应走正确兜底分支（quotaSampler -> sampler_unavailable；cacheMonitor/contextLedger -> 单次扫描）
+    mockNullCallbacks = true;
+    const runQuotaNull = await invokeRpc('p-run-quota-null', 'panel.runServiceTask', { taskId: 'quotaSampler' });
+    assert.equal(runQuotaNull.ok, true);
+    assert.equal(runQuotaNull.result.ok, false);
+    assert.equal(runQuotaNull.result.detail.reason, 'sampler_unavailable');
+
+    const runCacheNull = await invokeRpc('p-run-cache-null', 'panel.runServiceTask', { taskId: 'cacheMonitor' });
+    assert.equal(runCacheNull.ok, true);
+    assert.equal(runCacheNull.result.ok, true);
+
+    const runLedgerNull = await invokeRpc('p-run-ledger-null', 'panel.runServiceTask', { taskId: 'contextLedger' });
+    assert.equal(runLedgerNull.ok, true);
+    assert.equal(runLedgerNull.result.ok, true);
+    mockNullCallbacks = false;
+
+    const runBadTask = await invokeRpc('p-run-bad', 'panel.runServiceTask', { taskId: 'unknownTask' });
+    assert.equal(runBadTask.ok, false);
+    assert.equal(runBadTask.code, 'INVALID_PARAMS');
     assert.equal(openBad.code, 'INVALID_URL');
   } finally {
     await bridge.stop();

@@ -794,6 +794,10 @@ export function startCacheMonitor({
   let inFlight = null;
   let initialTimer = null;
   let pollTimer = null;
+  let lastRunAt = 0;
+  let lastOkAt = 0;
+  let lastError = '';
+  let lastSummary = '等待首次扫描';
 
   function isMonitorEnabled() {
     if (typeof getSettings !== 'function') return true;
@@ -820,6 +824,19 @@ export function startCacheMonitor({
     inFlight = Promise.resolve()
       .then(() => scanCacheTelemetryOnce({ dataDir, appDataDir, now }))
       .then((res) => {
+        const finishedAt = Date.now();
+        lastRunAt = finishedAt;
+        if (res?.ok) {
+          lastOkAt = finishedAt;
+          lastError = '';
+          const s24 = res?.stats?.summary24h;
+          const calls = Number(s24?.calls) || 0;
+          const hit = typeof s24?.hitRatePct === 'number' ? `${s24.hitRatePct.toFixed(1)}%` : '-';
+          lastSummary = calls > 0 ? `24h 命中 ${hit}（${calls} 次调用）` : '24h 暂无调用记录';
+        } else {
+          lastError = String(res?.reason || '扫描失败');
+          lastSummary = `扫描未完成：${lastError}`;
+        }
         if (!stopped && res?.ok && (res.changed || force) && typeof onUpdated === 'function') {
           try {
             onUpdated(res.stats, res);
@@ -829,7 +846,12 @@ export function startCacheMonitor({
         }
         return res;
       })
-      .catch(() => ({ ok: false, skipped: false, stats: null }))
+      .catch((err) => {
+        lastRunAt = Date.now();
+        lastError = String(err?.message || '扫描异常');
+        lastSummary = `扫描异常：${lastError}`;
+        return { ok: false, skipped: false, reason: lastError, stats: null };
+      })
       .finally(() => {
         inFlight = null;
       });
@@ -869,8 +891,23 @@ export function startCacheMonitor({
     }
   }
 
+  function getStatus() {
+    return {
+      id: 'cacheMonitor',
+      enabled: isMonitorEnabled(),
+      running: Boolean(inFlight),
+      stopped,
+      intervalMs: safeInterval,
+      lastRunAt,
+      lastOkAt,
+      lastError,
+      lastSummary
+    };
+  }
+
   return {
     scanNow,
+    getStatus,
     stop
   };
 }

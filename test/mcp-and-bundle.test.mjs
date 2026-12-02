@@ -168,7 +168,12 @@ test('MCP Server bundle & 左侧栏原生面板产物门禁：仅暴露 5 个 de
     assert.ok(templateHtml.includes('value="rolled-back"') && templateHtml.includes('value="failed"'), '日志筛选应包含 failed 与 rolled-back');
     assert.ok(templateHtml.includes('id="weekly-soft-pct"'), '设置面板应包含周限额软冻结线输入框');
     assert.equal(templateHtml.includes('id="max-review-rounds"'), false, '设置面板不应再保留带病放行的最大审改轮次输入框');
-    assert.ok(templateHtml.includes('events-stats-bar') && templateHtml.includes('id="stat-lightweight-count"') && templateHtml.includes('id="stat-blocked-count"') && templateHtml.includes('id="stat-total-saved"') && templateHtml.includes('id="stat-cache-hit-rate"'), '拦截日志页签顶部应包含正反馈与缓存健康统计条');
+    assert.ok(templateHtml.includes('events-stats-bar') && templateHtml.includes('id="stat-lightweight-count"') && templateHtml.includes('id="stat-blocked-count"') && templateHtml.includes('id="stat-total-saved"') && templateHtml.includes('id="stat-cache-hit-rate"'), '守护与能力页签顶部应包含正反馈与缓存健康统计条');
+    assert.ok(templateHtml.includes('id="tab-guard"') && templateHtml.includes('id="tab-services"') && templateHtml.includes('id="tab-settings"'), '主导航应包含守护与能力、后台服务与独立设置中心页签');
+    assert.ok(templateHtml.includes('id="doc-preview-dialog"') && templateHtml.includes('id="services-tasks-table"'), '模板应包含只读原文预览弹窗与后台任务健康表');
+    assert.equal(templateHtml.includes('class="module-nav"'), false, '重构后不应残留旧顶部重复胶囊导航 .module-nav');
+    assert.match(stylesCss, /dialog:modal\s*\{[\s\S]*?overscroll-behavior:\s*contain;/, '模态弹窗必须阻止滚动穿透');
+    assert.match(stylesCss, /\.manual-cmd-wrap\[hidden\]\s*\{[\s\S]*?display:\s*none;/, '手动启动命令框在 hidden 时必须被隐藏，避免被 flex 覆盖');
     assert.ok(templateHtml.includes('value="CacheMonitor"') && templateHtml.includes('value="anomaly"'), '日志筛选应包含 CacheMonitor 与 anomaly');
     assert.equal(/<script\b/i.test(templateHtml), false, '静态模板禁止包含 script 标签');
     assert.equal(/<link[^>]+href=["']https?:/i.test(templateHtml), false, '静态模板禁止外链样式表');

@@ -1050,6 +1050,106 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
         if (method === 'insights.overview') {
           return Promise.resolve(makeMockOverviewResponse(params));
         }
+        if (method === 'panel.getRuntimeHealth') {
+          return Promise.resolve({
+            checkedAt: Date.now(),
+            overallStatus: 'ok',
+            sidecar: {
+              id: 'tiangong-bridge',
+              version: '0.8.3',
+              pid: 4321,
+              startedAt: Date.now() - 120_000,
+              uptimeMs: 120_000,
+              dataDir: '/tmp/tiangong',
+              runningServersCount: 1
+            },
+            cdp: { connected: true, attachedWindows: 1, everConnected: true, lastError: '', portFile: '' },
+            launcher: { patchedLaunchers: [], blockedUntil: null, autoRelaunchAttempts: 0, lastPromptAt: null, lastRelaunchAt: null, lastReadyAt: null },
+            tasks: [
+              { id: 'quotaSampler', name: '额度周期采样器', description: '采集余额', status: 'ok', enabled: true, intervalMs: 60_000, lastRunAt: Date.now(), lastOkAt: Date.now(), summary: '5h 82.0% / 周 91.0%', error: '', canTrigger: true },
+              { id: 'cacheMonitor', name: '缓存命中监测', description: '统计缓存', status: 'ok', enabled: true, intervalMs: 45_000, lastRunAt: Date.now(), lastOkAt: Date.now(), summary: '24h 命中 88.0%', error: '', canTrigger: true },
+              { id: 'contextLedger', name: '上下文账本与指纹扫描', description: '增量索引', status: 'ok', enabled: true, intervalMs: 60_000, lastRunAt: Date.now(), lastOkAt: Date.now(), summary: '扫描 3 个文件', error: '', canTrigger: true },
+              { id: 'pricingSync', name: '官方定价在线同步', description: '同步官方费率', status: 'ok', enabled: true, intervalMs: 86_400_000, lastRunAt: Date.now(), lastOkAt: Date.now(), summary: '实时同步 10 项', error: '', canTrigger: true },
+              { id: 'autoUpdate', name: '自动更新检查器', description: '检查更新', status: 'ok', enabled: true, intervalMs: 21_600_000, lastRunAt: Date.now(), lastOkAt: Date.now(), summary: '已是最新', error: '', canTrigger: true }
+            ]
+          });
+        }
+        if (method === 'panel.runServiceTask') {
+          return Promise.resolve({
+            ok: true,
+            taskId: params?.taskId,
+            detail: { ok: true },
+            runtimeHealth: {
+              checkedAt: Date.now(),
+              overallStatus: 'ok',
+              sidecar: { id: 'tiangong-bridge', version: '0.8.3', pid: 4321, startedAt: Date.now() - 125_000, uptimeMs: 125_000, dataDir: '/tmp/tiangong', runningServersCount: 1 },
+              cdp: { connected: true, attachedWindows: 1, everConnected: true, lastError: '', portFile: '' },
+              launcher: null,
+              tasks: [
+                { id: 'quotaSampler', name: '额度周期采样器', description: '采集余额', status: 'ok', enabled: true, intervalMs: 60_000, lastRunAt: Date.now(), lastOkAt: Date.now(), summary: '5h 80.0% / 周 90.0%', error: '', canTrigger: true }
+              ]
+            },
+            panelStateSlice: {
+              quota: { available: false, fiveHour: null, weekly: null }
+            }
+          });
+        }
+        if (method === 'panel.getCapabilities') {
+          return Promise.resolve({
+            generatedAt: Date.now(),
+            injectedPromptPreview: '【天工实时配置表】\n- L1攻坚: gemini-4-neon-xhigh',
+            roles: [
+              { key: 'l1Core', label: 'L1 攻坚', modelId: 'gemini-4-neon-xhigh', modelLabel: 'Gemini 4 Neon (XHigh)' }
+            ],
+            guardSummary: {
+              globalEnabled: true,
+              quotaGuardEnabled: true,
+              quotaEnabled: true,
+              blockThirdPartyPool: true,
+              coldStartBreakerEnabled: true,
+              coldStartMinCtxK: 150,
+              coldStartIdleMinutes: 60,
+              autoReviewLoopEnabled: true,
+              stopGateRequireReview: true,
+              escalationRetryLimit: 2,
+              singleSession5hPct: 3,
+              swarm5hSoftPct: 5,
+              swarm5hHardPct: 3,
+              weeklySoftPct: 2,
+              weeklyHardPct: 2
+            },
+            hooks: [
+              { event: 'SessionStart', configured: true, active: true, matcher: '*', description: '注入配表' }
+            ],
+            mcp: {
+              serverName: 'tiangong',
+              configured: true,
+              active: true,
+              tools: [
+                { name: 'dev_server_list', summary: '列出开发服务器', enabled: true }
+              ]
+            },
+            rules: {
+              id: 'rules/AGENTS.md',
+              title: '天工编排协议',
+              relativePath: 'rules/AGENTS.md',
+              exists: true,
+              bytes: 120,
+              headings: ['天工编排协议', '1. Swarm 编排'],
+              content: '# 天工编排协议\n测试正文'
+            },
+            skills: [
+              {
+                id: 'handoff',
+                name: 'handoff',
+                description: '执行安全收工交接',
+                relativePath: 'skills/handoff/SKILL.md',
+                bytes: 80,
+                content: '---\nname: handoff\n---\n收工交接流程'
+              }
+            ]
+          });
+        }
         return Promise.resolve({});
       }
     },
@@ -1080,12 +1180,17 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
   const sr = routeHostEl.shadowRoot;
   assert.ok(sr, '主面板应挂载在 ShadowRoot 内部');
 
-  // 验证顶层 4 个页签顺序及默认选中「上下文洞察」
-  const tabEls = sr.querySelectorAll('[role="tab"]');
-  assert.deepEqual(tabEls.map((el) => el.id), ['tab-insights', 'tab-quota-guard', 'tab-dev-servers', 'tab-events']);
+  // 验证顶层 5 个分域主导航顺序（4 个查看/运控页 + 独立设置中心）及默认选中「用量洞察」
+  const primaryTabEls = sr.querySelector('.primary-tablist').querySelectorAll('[role="tab"]');
+  assert.deepEqual(
+    primaryTabEls.map((el) => el.id),
+    ['tab-insights', 'tab-dev-servers', 'tab-guard', 'tab-services', 'tab-settings']
+  );
   assert.equal(sr.getElementById('tab-insights').getAttribute('aria-selected'), 'true');
   assert.equal(sr.getElementById('panel-insights').hasAttribute('hidden'), false);
-  assert.equal(sr.getElementById('panel-quota-guard').hasAttribute('hidden'), true);
+  assert.equal(sr.getElementById('panel-settings').hasAttribute('hidden'), true);
+  assert.equal(sr.getElementById('subtab-insights-overview').getAttribute('aria-selected'), 'true');
+  assert.equal(sr.getElementById('subpanel-insights-quota').hasAttribute('hidden'), true);
 
   await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').length >= 1);
   await waitFor(() => sr.querySelectorAll('.tg-ov-session-card').length === 2);
@@ -1192,9 +1297,20 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
   await waitFor(() => navigated.some((n) => n.to === '/c/conv-target-1'));
   assert.equal(locationObj.pathname, '/c/conv-target-1');
 
-  // 点击「偏好设置」跳转至额度守卫设置页签并完整修改保存 modules.insights.*
+  // 切换用量洞察二级视图：会话与上下文 <-> 额度周期与校准
+  sr.getElementById('subtab-insights-quota').click();
+  assert.equal(sr.getElementById('subtab-insights-quota').getAttribute('aria-selected'), 'true');
+  assert.equal(sr.getElementById('subpanel-insights-quota').hasAttribute('hidden'), false);
+  assert.equal(sr.getElementById('subpanel-insights-overview').hasAttribute('hidden'), true);
+  sr.getElementById('subtab-insights-overview').click();
+  assert.equal(sr.getElementById('subpanel-insights-overview').hasAttribute('hidden'), false);
+
+  // 点击「偏好设置」精准跳转至「设置 › 界面与视图」并完整修改保存 modules.insights.*
   sr.querySelector('[data-action="open-settings"]').click();
-  assert.equal(sr.getElementById('tab-quota-guard').getAttribute('aria-selected'), 'true');
+  assert.equal(sr.getElementById('tab-settings').getAttribute('aria-selected'), 'true');
+  assert.equal(sr.getElementById('snav-ui').classList.contains('is-active'), true);
+  assert.equal(sr.getElementById('sec-settings-ui').hasAttribute('hidden'), false);
+  assert.equal(sr.getElementById('sec-settings-agent').hasAttribute('hidden'), true);
   const fsInsights = sr.getElementById('fs-insights');
   assert.ok(fsInsights);
 
@@ -1236,16 +1352,44 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
   // defaultOverviewRange 改成 30d 后自动同步到洞察视图
   await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.range === '30d');
 
-  // 非当前页签收到 insights-updated 后，通过顶部模块导航 nav-insights 切回时触发静默刷新
-  const countWhileInSettings = rpcCalls.filter((c) => c.method === 'insights.overview').length;
+  // 切至「守护与能力 › 生效能力与配表」，验证只读清单与原文预览弹窗
+  sr.getElementById('tab-guard').click();
+  sr.getElementById('subtab-guard-capabilities').click();
+  await waitFor(() => rpcCalls.some((c) => c.method === 'panel.getCapabilities'));
+  await waitFor(() => sr.getElementById('cap-prompt-preview').textContent.includes('天工实时配置表'));
+  const previewBtn = sr.querySelector('[data-preview-doc="rules/AGENTS.md"]');
+  assert.ok(previewBtn, '应渲染 rules/AGENTS.md 只读预览按钮');
+  previewBtn.click();
+  assert.equal(sr.getElementById('doc-preview-dialog').open, true);
+  assert.ok(sr.getElementById('doc-preview-body').textContent.includes('测试正文'));
+  sr.getElementById('btn-doc-close').click();
+  sr.getElementById('doc-preview-dialog').dispatch('close');
+  assert.equal(sr.getElementById('doc-preview-dialog').open, false);
+  assert.equal(sr.getElementById('doc-preview-body').textContent, '');
+
+  // 验证漫游 tabindex 随切换同步
+  assert.equal(sr.getElementById('tab-guard').getAttribute('tabindex'), '0');
+  assert.equal(sr.getElementById('tab-insights').getAttribute('tabindex'), '-1');
+  assert.equal(sr.getElementById('subtab-guard-capabilities').getAttribute('tabindex'), '0');
+  assert.equal(sr.getElementById('subtab-guard-audit').getAttribute('tabindex'), '-1');
+
+  // 切至「后台服务」，验证 5 项任务渲染与单任务手动触发
+  sr.getElementById('tab-services').click();
+  await waitFor(() => sr.querySelector('[data-service-task="quotaSampler"]'));
+  sr.querySelector('[data-service-task="quotaSampler"]').click();
+  await waitFor(() => rpcCalls.some((c) => c.method === 'panel.runServiceTask' && c.params.taskId === 'quotaSampler'));
+  await waitFor(() => sr.getElementById('services-tasks-tbody').textContent.includes('5h 80.0%'));
+
+  // 非当前页签收到 insights-updated 后，切回「用量洞察」时触发静默刷新
+  const countWhileAway = rpcCalls.filter((c) => c.method === 'insights.overview').length;
   for (const listener of eventListeners) {
     listener('insights-updated', { changed: true });
   }
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(rpcCalls.filter((c) => c.method === 'insights.overview').length, countWhileInSettings);
-  sr.getElementById('nav-insights').click();
+  assert.equal(rpcCalls.filter((c) => c.method === 'insights.overview').length, countWhileAway);
+  sr.getElementById('tab-insights').click();
   assert.equal(sr.getElementById('tab-insights').getAttribute('aria-selected'), 'true');
-  await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').length > countWhileInSettings);
+  await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').length > countWhileAway);
 
   if (typeof routeCleanup === 'function') routeCleanup();
 });
@@ -1530,4 +1674,206 @@ test('app.ts 异步重置动作在面板卸载后回包不抛出 TypeError 且�
   assert.equal(sr.children.length, 0);
   assert.equal(postUnmountDomReads, 0, '卸载后回包不得再访问已清空的 ShadowRoot DOM');
   assert.equal(postUnmountRpcCalls, 0, '卸载后回包不得触发后续 RPC');
+});
+
+test('R1 回归(Major-3 & Major-4): 首拉静默失败脱困、runServiceTask 防旧轮询回退与 manualCommand 缓存回退', async () => {
+  const bundleCode = await buildSidebarPanelBundleInMemory();
+  const dom = createMockDomSandbox();
+  const locationObj = { pathname: '/tiangong' };
+  const currentSettings = makeDefaultSettings();
+  const parentRoute = {
+    children: [],
+    addChildren(next) {
+      this.children = next;
+    }
+  };
+  const mockRouter = {
+    routesById: {
+      '/manager-layout/manager-landing-layout': parentRoute
+    },
+    options: { routeTree: {} },
+    routeTree: {},
+    buildRouteTree() {},
+    update() {},
+    load() {},
+    navigate(opts) {
+      locationObj.pathname = opts.to;
+      return Promise.resolve();
+    }
+  };
+  dom.customizationsLink.__reactFiber$router = {
+    tag: 10,
+    memoizedProps: { value: mockRouter },
+    return: null
+  };
+  let routeHostEl = null;
+  let routeCleanup = null;
+
+  let failFirstHealth = true;
+  let failFirstCaps = true;
+  let holdSlowHealthResolve = null;
+  let nextHealthSummary = '初始摘要 5h 90.0%';
+
+  const makeHealth = (summary, manualCommand = '"Antigravity.exe" --remote-debugging-port=0') => ({
+    checkedAt: Date.now(),
+    overallStatus: 'ok',
+    sidecar: { id: 'tiangong-bridge', version: '0.8.3', pid: 1234, startedAt: Date.now() - 60_000, uptimeMs: 60_000, dataDir: '/tmp/tg', runningServersCount: 0 },
+    cdp: { connected: false, attachedWindows: 0, everConnected: false, lastError: '', portFile: '' },
+    launcher: null,
+    manualCommand,
+    tasks: [
+      { id: 'quotaSampler', name: '额度周期采样器', description: '采集余额', status: 'ok', enabled: true, intervalMs: 60_000, lastRunAt: Date.now(), lastOkAt: Date.now(), summary, error: '', canTrigger: true }
+    ]
+  });
+
+  const sandbox = {
+    document: dom.documentObj,
+    window: dom.windowObj,
+    location: locationObj,
+    MutationObserver: class { observe() {} disconnect() {} },
+    navigator: {},
+    HTMLInputElement: class {},
+    HTMLSelectElement: class {},
+    React: {
+      createElement(type, props) { return { type, props }; },
+      useRef(init) { return { current: init }; },
+      useEffect(fn) {
+        routeHostEl = new dom.MockNode('div');
+        dom.body.appendChild(routeHostEl);
+        const refContainer = sandbox.React._lastRef;
+        if (refContainer) refContainer.current = routeHostEl;
+        routeCleanup = fn();
+      }
+    },
+    createFileRoute: (path) => (opts) => ({ options: { path, ...opts }, update(p) { Object.assign(this.options, p); } }),
+    __tiangongNative: {
+      active: true,
+      registerCleanup() {},
+      registerOwnNode() {},
+      registerSync() {},
+      onEvent() { return () => {}; },
+      callHost(method, params) {
+        if (method === 'panel.getState') {
+          return Promise.resolve({
+            version: '0.8.3',
+            settings: structuredClone(currentSettings),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.8.3' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          });
+        }
+        if (method === 'insights.overview') {
+          return Promise.resolve(makeMockOverviewResponse(params));
+        }
+        if (method === 'panel.getRuntimeHealth') {
+          if (failFirstHealth) {
+            return Promise.reject(new Error('sidecar_timeout'));
+          }
+          if (holdSlowHealthResolve === 'arm') {
+            return new Promise((resolve) => {
+              holdSlowHealthResolve = resolve;
+            });
+          }
+          return Promise.resolve(makeHealth(nextHealthSummary));
+        }
+        if (method === 'panel.getCapabilities') {
+          if (failFirstCaps) {
+            return Promise.reject(new Error('caps_io_error'));
+          }
+          return Promise.resolve({
+            generatedAt: Date.now(),
+            injectedPromptPreview: 'ok',
+            roles: [],
+            guardSummary: { globalEnabled: true, quotaGuardEnabled: true, quotaEnabled: true, blockThirdPartyPool: true, coldStartBreakerEnabled: true, coldStartMinCtxK: 150, coldStartIdleMinutes: 60, autoReviewLoopEnabled: true, stopGateRequireReview: true, escalationRetryLimit: 2, singleSession5hPct: 3, swarm5hSoftPct: 5, swarm5hHardPct: 3, weeklySoftPct: 2, weeklyHardPct: 2 },
+            hooks: [],
+            mcp: { serverName: 'tiangong', configured: true, active: true, tools: [] },
+            rules: { id: 'rules/AGENTS.md', title: 'rules', relativePath: 'rules/AGENTS.md', exists: true, bytes: 10, headings: [], content: 'x' },
+            skills: []
+          });
+        }
+        if (method === 'panel.runServiceTask') {
+          return Promise.resolve({
+            ok: true,
+            taskId: params?.taskId,
+            detail: { ok: true, skipped: false, reason: '' },
+            runtimeHealth: makeHealth('最新任务结果 5h 77.0%'),
+            panelStateSlice: {}
+          });
+        }
+        if (method === 'panel.devServersCdpAction' && params?.action === 'getManualCommand') {
+          return Promise.reject(new Error('cdp_action_unavailable'));
+        }
+        return Promise.resolve({});
+      }
+    },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console
+  };
+  const origUseRef = sandbox.React.useRef;
+  sandbox.React.useRef = (init) => {
+    const r = origUseRef(init);
+    sandbox.React._lastRef = r;
+    return r;
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(bundleCode, sandbox);
+
+  const tgRoute = parentRoute.children.find((r) => r.options.path === '/tiangong');
+  tgRoute.options.component();
+  const sr = routeHostEl.shadowRoot;
+
+  // 1. 首拉失败：后台服务页与能力页都不应卡在「正在读取/正在加载」
+  await waitFor(() => sr.getElementById('services-tasks-tbody').textContent.includes('sidecar_timeout'));
+  assert.equal(sr.getElementById('services-uptime-meta').textContent, '读取失败');
+  assert.equal(sr.getElementById('ds-sidecar-badge').textContent, '状态异常');
+
+  sr.getElementById('tab-guard').click();
+  sr.getElementById('subtab-guard-capabilities').click();
+  await waitFor(() => sr.getElementById('cap-prompt-preview').textContent.includes('caps_io_error'));
+  assert.equal(sr.getElementById('cap-guard-flags').textContent, '读取失败');
+
+  // 2. 恢复正常后切去后台服务，验证在途慢轮询不会覆写 runServiceTask 的新快照
+  failFirstHealth = false;
+  sr.getElementById('tab-services').click();
+  await waitFor(() => sr.getElementById('services-tasks-tbody').textContent.includes('初始摘要 5h 90.0%'));
+
+  holdSlowHealthResolve = 'arm';
+  sr.getElementById('btn-services-refresh').click();
+  await waitFor(() => typeof holdSlowHealthResolve === 'function');
+
+  sr.querySelector('[data-service-task="quotaSampler"]').click();
+  await waitFor(() => sr.getElementById('services-tasks-tbody').textContent.includes('最新任务结果 5h 77.0%'));
+
+  // 此时让更早发出的慢 health 请求晚一步回包旧摘要，断言不会把最新结果回退
+  holdSlowHealthResolve(makeHealth('过期旧轮询摘要 5h 99.0%'));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(
+    sr.getElementById('services-tasks-tbody').textContent.includes('最新任务结果 5h 77.0%'),
+    '过期慢轮询回包不得覆写 runServiceTask 产出的最新快照'
+  );
+
+  // Major-R2-1 回归：慢请求晚于 runServiceTask 结束后，静默轮询不得被 runtimeHealthInFlight 永久死锁
+  holdSlowHealthResolve = null;
+  nextHealthSummary = '恢复后静默轮询摘要 5h 76.0%';
+  sr.getElementById('tab-insights').click();
+  sr.getElementById('tab-services').click();
+  await waitFor(() => sr.getElementById('services-tasks-tbody').textContent.includes('恢复后静默轮询摘要 5h 76.0%'));
+
+  // 3. Major-4：从未访问开发服务器页签时，getManualCommand RPC 失败仍应回退 lastRuntimeHealth.manualCommand
+  sr.getElementById('btn-cdp-copy-cmd').click();
+  await waitFor(() => sr.getElementById('ds-manual-cmd-wrap').hasAttribute('hidden') === false);
+  assert.match(sr.getElementById('ds-manual-cmd-input').value, /--remote-debugging-port=0/);
+
+  if (typeof routeCleanup === 'function') routeCleanup();
 });

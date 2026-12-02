@@ -254,44 +254,30 @@ code {
 }
 
 .header-version-pill {
-  font-size: 0.72rem;
-  line-height: 1.2;
-  padding: 0.1rem 0.48rem;
-  border: 1px solid var(--border);
-}
-
-.module-nav {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.375rem;
-}
-
-.module-pill {
   font: inherit;
-  font-size: 0.75rem;
+  font-size: 0.72rem;
   font-weight: 600;
-  padding: 0.15rem 0.6rem;
+  line-height: 1.2;
+  padding: 0.14rem 0.52rem;
   border-radius: 999px;
   border: 1px solid var(--border-primary);
-  background: transparent;
+  background: var(--bg-tertiary);
   color: var(--text-secondary);
   cursor: pointer;
-  transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+  transition: border-color 0.15s ease, color 0.15s ease;
 }
 
-.module-pill:hover {
+.header-version-pill:hover {
   border-color: var(--accent);
   color: var(--text-primary);
 }
 
-.module-pill.is-active {
+.header-version-pill.is-update-available {
   border-color: var(--accent);
-  background: var(--bg-tertiary);
   color: var(--accent);
 }
 
-.module-pill:focus-visible {
+.header-version-pill:focus-visible {
   outline: 3px solid var(--ring);
   outline-offset: 2px;
 }
@@ -508,7 +494,7 @@ select:focus-visible,
   outline-offset: 2px;
 }
 
-/* 页签（严格遵守 tabs 规范：不改尺寸、用 ::after border-block-end 指示选中、panel 无边框内边距） */
+/* 主分域页签栏（严格遵守 tabs 规范：不改尺寸、用 ::after border-block-end 指示选中、panel 无边框内边距） */
 .tabs-root {
   display: flex;
   flex-direction: column;
@@ -516,35 +502,75 @@ select:focus-visible,
 
 .tablist {
   display: flex;
+  align-items: stretch;
   overflow-x: auto;
   border-block-end: 1px solid var(--border-primary);
-  gap: 0.25rem;
+  gap: 0.2rem;
 }
 
-[role="tab"] {
+.primary-tablist {
+  min-block-size: 42px;
+}
+
+.tablist-spacer {
+  flex: 1 1 auto;
+  min-inline-size: 0.75rem;
+}
+
+.primary-tablist > [role="tab"] {
   position: relative;
   flex: none;
   font: inherit;
   font-weight: 600;
-  padding: 0.6rem 1rem;
+  padding: 0.6rem 0.95rem;
   border: 0;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 0.4rem;
+  gap: 0.42rem;
+  white-space: nowrap;
 }
 
-[role="tab"][aria-selected="true"] {
+.primary-tablist > [role="tab"]:hover {
+  color: var(--text-primary);
+}
+
+.primary-tablist > [role="tab"][aria-selected="true"] {
   color: var(--accent);
 }
 
-[role="tab"][aria-selected="true"]::after {
+.primary-tablist > [role="tab"][aria-selected="true"]::after {
   content: "";
   position: absolute;
   inset: auto 0 0;
   border-block-end: 3px solid var(--accent);
+}
+
+.tab-settings-trigger {
+  border-inline-start: 1px solid var(--border-secondary);
+  padding-inline-start: 1rem;
+}
+
+.nav-health-dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: var(--text-secondary);
+  flex: none;
+}
+
+.nav-health-dot.is-ok {
+  background: var(--success);
+}
+
+.nav-health-dot.is-warn {
+  background: var(--warning);
+}
+
+.nav-health-dot.is-danger {
+  background: var(--danger);
 }
 
 .tab-badge {
@@ -554,6 +580,105 @@ select:focus-visible,
   border-radius: 999px;
   background: var(--bg-tertiary);
   color: var(--text-secondary);
+}
+
+/* 二级视图切换栏 */
+.view-subbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.subtab-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  padding: 0.2rem;
+  border-radius: 10px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-secondary);
+}
+
+.subtab-btn {
+  position: relative;
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  padding: 0.34rem 0.82rem;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.subtab-btn:hover {
+  color: var(--text-primary);
+}
+
+.subtab-btn[aria-selected="true"] {
+  background: var(--bg-tertiary);
+  color: var(--accent);
+}
+
+.subtab-btn[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0.55rem 0.12rem;
+  border-block-end: 2px solid var(--accent);
+}
+
+.view-subbar-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.inline-metric-chip {
+  font-size: 0.78rem;
+  font-weight: 600;
+  padding: 0.22rem 0.62rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.inline-metric-chip.is-positive {
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 42%, var(--border-primary));
+}
+
+.inline-metric-chip.is-warn {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border-primary));
+}
+
+.inline-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.7rem 0.95rem;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--warning) 55%, var(--border-primary));
+  background: var(--bg-secondary);
+}
+
+.inline-alert[hidden] {
+  display: none;
+}
+
+.inline-alert-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
 }
 
 /* panel 本身不加 padding/margin/border（兼容 hidden="until-found"） */
@@ -807,10 +932,21 @@ input[type="checkbox"][switch] {
 
 /* 关于与自动更新卡片（三行圆角列表风格） */
 .about-section {
-  margin-block-start: 1rem;
+  margin-block-start: 0;
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
+}
+
+.about-row-label {
+  font-weight: 600;
+  font-size: 0.875rem;
+  color: var(--text-primary);
+}
+
+.mono-path {
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  word-break: break-all;
 }
 
 .about-heading {
@@ -1050,7 +1186,8 @@ input[type="checkbox"][switch] {
 
 #events-table,
 #dev-servers-table,
-#quota-history-table {
+#quota-history-table,
+#services-tasks-table {
   inline-size: 100%;
   border-collapse: separate;
   border-spacing: 0;
@@ -1084,9 +1221,19 @@ input[type="checkbox"][switch] {
   --label-6: "满池 / 剩余估算";
 }
 
+#services-tasks-table {
+  --label-1: "后台任务";
+  --label-2: "运行状态";
+  --label-3: "轮询周期";
+  --label-4: "上次执行";
+  --label-5: "最近结果 / 异常";
+  --label-6: "操作";
+}
+
 #events-table thead,
 #dev-servers-table thead,
-#quota-history-table thead {
+#quota-history-table thead,
+#services-tasks-table thead {
   position: sticky;
   inset-block-start: 0;
   z-index: 2;
@@ -1097,7 +1244,9 @@ input[type="checkbox"][switch] {
 #dev-servers-table th,
 #dev-servers-table td,
 #quota-history-table th,
-#quota-history-table td {
+#quota-history-table td,
+#services-tasks-table th,
+#services-tasks-table td {
   padding: 0.55rem 0.7rem;
   text-align: start;
   border-block-end: 1px solid var(--border-secondary);
@@ -1106,7 +1255,8 @@ input[type="checkbox"][switch] {
 
 #events-table thead th,
 #dev-servers-table thead th,
-#quota-history-table thead th {
+#quota-history-table thead th,
+#services-tasks-table thead th {
   background: var(--bg-tertiary);
   color: var(--text-secondary);
   font-weight: 700;
@@ -1115,7 +1265,8 @@ input[type="checkbox"][switch] {
 
 #events-table tbody th,
 #dev-servers-table tbody th,
-#quota-history-table tbody th {
+#quota-history-table tbody th,
+#services-tasks-table tbody th {
   position: sticky;
   inset-inline-start: 0;
   z-index: 1;
@@ -1178,19 +1329,27 @@ input[type="checkbox"][switch] {
   #quota-history-table tbody,
   #quota-history-table tr,
   #quota-history-table th,
-  #quota-history-table td {
+  #quota-history-table td,
+  #services-tasks-table,
+  #services-tasks-table thead,
+  #services-tasks-table tbody,
+  #services-tasks-table tr,
+  #services-tasks-table th,
+  #services-tasks-table td {
     display: block;
   }
 
   #events-table thead,
   #dev-servers-table thead,
-  #quota-history-table thead {
+  #quota-history-table thead,
+  #services-tasks-table thead {
     display: none;
   }
 
   #events-table tr,
   #dev-servers-table tr,
-  #quota-history-table tr {
+  #quota-history-table tr,
+  #services-tasks-table tr {
     margin: 0.65rem;
     border: 1px solid var(--border-primary);
     border-radius: 10px;
@@ -1200,13 +1359,15 @@ input[type="checkbox"][switch] {
 
   #events-table tr.empty-row,
   #dev-servers-table tr.empty-row,
-  #quota-history-table tr.empty-row {
+  #quota-history-table tr.empty-row,
+  #services-tasks-table tr.empty-row {
     border-style: dashed;
   }
 
   #events-table tbody th,
   #dev-servers-table tbody th,
-  #quota-history-table tbody th {
+  #quota-history-table tbody th,
+  #services-tasks-table tbody th {
     position: sticky;
     inset-block-start: 0;
     z-index: 2;
@@ -1216,31 +1377,48 @@ input[type="checkbox"][switch] {
 
   #events-table td,
   #dev-servers-table td,
-  #quota-history-table td {
+  #quota-history-table td,
+  #services-tasks-table td {
     border-block-end: 1px solid var(--border-secondary);
   }
 
   #events-table td:last-child,
   #dev-servers-table td:last-child,
-  #quota-history-table td:last-child {
+  #quota-history-table td:last-child,
+  #services-tasks-table td:last-child {
     border-block-end: 0;
   }
 
   #events-table tr:not(.empty-row) td:nth-child(2)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(2)::before,
-  #quota-history-table tr:not(.empty-row) td:nth-child(2)::before { content: var(--label-2) "："; font-weight: 600; color: var(--text-secondary); }
+  #quota-history-table tr:not(.empty-row) td:nth-child(2)::before,
+  #services-tasks-table tr:not(.empty-row) td:nth-child(2)::before { content: var(--label-2) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(3)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(3)::before,
-  #quota-history-table tr:not(.empty-row) td:nth-child(3)::before { content: var(--label-3) "："; font-weight: 600; color: var(--text-secondary); }
+  #quota-history-table tr:not(.empty-row) td:nth-child(3)::before,
+  #services-tasks-table tr:not(.empty-row) td:nth-child(3)::before { content: var(--label-3) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(4)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(4)::before,
-  #quota-history-table tr:not(.empty-row) td:nth-child(4)::before { content: var(--label-4) "："; font-weight: 600; color: var(--text-secondary); }
+  #quota-history-table tr:not(.empty-row) td:nth-child(4)::before,
+  #services-tasks-table tr:not(.empty-row) td:nth-child(4)::before { content: var(--label-4) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(5)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(5)::before,
-  #quota-history-table tr:not(.empty-row) td:nth-child(5)::before { content: var(--label-5) "："; font-weight: 600; color: var(--text-secondary); }
+  #quota-history-table tr:not(.empty-row) td:nth-child(5)::before,
+  #services-tasks-table tr:not(.empty-row) td:nth-child(5)::before { content: var(--label-5) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(6)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(6)::before,
-  #quota-history-table tr:not(.empty-row) td:nth-child(6)::before { content: var(--label-6) "："; font-weight: 600; color: var(--text-secondary); }
+  #quota-history-table tr:not(.empty-row) td:nth-child(6)::before,
+  #services-tasks-table tr:not(.empty-row) td:nth-child(6)::before { content: var(--label-6) "："; font-weight: 600; color: var(--text-secondary); }
+}
+
+/* 遵循 dialog 规范：禁止模态框与背景层滚动穿透 */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 /* 原生模态确认框 */
@@ -1360,6 +1538,10 @@ input[type="checkbox"][switch] {
   gap: 0.3rem;
 }
 
+.manual-cmd-wrap[hidden] {
+  display: none;
+}
+
 .manual-cmd-wrap label {
   font-size: 0.78rem;
   font-weight: 600;
@@ -1435,7 +1617,294 @@ input[type="checkbox"][switch] {
   gap: 0.35rem;
 }
 
-/* 原生日志查看浮层 */
+/* 守护与能力总览（只读配表、Hooks、MCP 与 Rules/Skills） */
+.cap-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+}
+
+.cap-roles-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 0.5rem;
+}
+
+.cap-role-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 0.16rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: 9px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+}
+
+.cap-role-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.cap-role-model {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  word-break: break-word;
+}
+
+.code-preview-box {
+  margin: 0;
+  padding: 0.7rem 0.85rem;
+  border-radius: 9px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+}
+
+.cap-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 0.875rem;
+}
+
+.cap-item-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.cap-item-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 9px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+}
+
+.cap-item-main {
+  display: flex;
+  flex-direction: column;
+  gap: 0.18rem;
+  min-inline-size: 0;
+}
+
+.cap-item-name {
+  font-weight: 600;
+  font-size: 0.84rem;
+  color: var(--text-primary);
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+}
+
+.cap-item-desc {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.cap-docs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  gap: 0.7rem;
+}
+
+.cap-doc-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.75rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+}
+
+.cap-doc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.cap-doc-title {
+  font-weight: 700;
+  font-size: 0.875rem;
+  color: var(--text-primary);
+}
+
+.cap-doc-kind {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.08rem 0.42rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.cap-doc-desc {
+  margin: 0;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.cap-doc-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-block-start: 0.45rem;
+  border-block-start: 1px solid var(--border-secondary);
+}
+
+/* 设置中心（左窄分组菜单 + 右表单内容区） */
+.settings-layout {
+  display: grid;
+  grid-template-columns: 204px minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+.settings-nav {
+  position: sticky;
+  inset-block-start: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.45rem;
+  border-radius: 12px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-secondary);
+}
+
+.settings-nav-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.14rem;
+  inline-size: 100%;
+  text-align: start;
+  font: inherit;
+  padding: 0.58rem 0.72rem;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.settings-nav-btn:hover {
+  background: var(--bg-tertiary);
+}
+
+.settings-nav-btn.is-active {
+  background: var(--bg-tertiary);
+  border-color: var(--accent);
+}
+
+.settings-nav-btn:focus-visible {
+  outline: 3px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.snav-title {
+  font-size: 0.85rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.settings-nav-btn.is-active .snav-title {
+  color: var(--accent);
+}
+
+.snav-desc {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.settings-content {
+  min-inline-size: 0;
+}
+
+.settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.875rem;
+}
+
+.settings-group[hidden] {
+  display: none;
+}
+
+.settings-group-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.settings-group-head h2 {
+  margin: 0;
+  font-size: 1.02rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.settings-group-head p {
+  margin: 0;
+}
+
+.compact-banner {
+  padding: 0.6rem 0.8rem;
+}
+
+.sub-fields-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+@media (max-width: 780px) {
+  .settings-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .settings-nav {
+    position: static;
+    flex-direction: row;
+    overflow-x: auto;
+  }
+
+  .settings-nav-btn {
+    inline-size: auto;
+    flex: none;
+  }
+
+  .snav-desc {
+    display: none;
+  }
+}
+
+/* 原生日志查看浮层与文档原文预览浮层 */
 .logs-dialog {
   inline-size: min(94vw, 860px);
   max-inline-size: 94vw;
@@ -1452,6 +1921,24 @@ input[type="checkbox"][switch] {
 
 .logs-dialog[open] {
   display: flex;
+}
+
+.doc-preview-body {
+  margin: 0;
+  flex: 1 1 auto;
+  min-block-size: 260px;
+  max-block-size: 62vh;
+  overflow: auto;
+  padding: 0.85rem 1rem;
+  border-radius: 9px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  font-size: 0.8rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .logs-dialog::backdrop {

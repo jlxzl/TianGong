@@ -12,7 +12,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { readQuotaHistory } from '../core/antigravity-db.mjs';
-import { hydrateRuntimePricing, startPricingSync } from '../core/pricing-store.mjs';
+import { hydrateRuntimePricing, refreshPricingCache, startPricingSync } from '../core/pricing-store.mjs';
 import { getPluginDataDir, getSettingsPath, loadSettings } from '../core/settings.mjs';
 import { getRuntimeDir, pruneStaleRuntimeRecords } from '../core/sidecar-client.mjs';
 import { startQuotaSampler } from '../core/quota-sampler.mjs';
@@ -24,7 +24,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.8.3';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.9.0';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 
 function readFileFingerprint(filePath) {
@@ -93,6 +93,7 @@ export async function startSidecar(options = {}) {
 
   let currentSettings = loadSettings({ dataDir });
   let lastSettingsFingerprint = readFileFingerprint(settingsPath);
+  const startedAt = Date.now();
   let cdpBridge = null;
   let pricingSync = null;
   let quotaSampler = null;
@@ -116,12 +117,25 @@ export async function startSidecar(options = {}) {
     appDataDir: options.appDataDir,
     pluginRoot,
     version,
+    startedAt,
     supervisor,
     getSettings: () => currentSettings,
     isOverviewEnabled: () => isOverviewPanelEnabled(currentSettings),
+    getServiceWorkers: () => ({
+      quotaSampler,
+      cacheMonitor,
+      contextLedgerMonitor,
+      pricingSync
+    }),
     onSettingsUpdated: () => reloadSettings(),
     onRefreshQuota: (opts) => (quotaSampler ? quotaSampler.sampleNow(opts) : null),
-    onRefreshCacheStats: () => (cacheMonitor ? cacheMonitor.scanNow({ force: true }) : null),
+    onRefreshCacheStats: (opts) => (cacheMonitor ? cacheMonitor.scanNow({ force: true, ...(opts || {}) }) : null),
+    onRefreshContextLedger: (opts) => (contextLedgerMonitor ? contextLedgerMonitor.triggerNow({ force: true, ...(opts || {}) }) : null),
+    onRefreshPricing: (opts) => (
+      pricingSync
+        ? pricingSync.syncNow({ force: true, ...(opts || {}) })
+        : refreshPricingCache({ dataDir, force: true })
+    ),
     onRequestSelfRestart: () => shutdown('self-update'),
     ...(options.cdpBridgeOptions || {})
   });

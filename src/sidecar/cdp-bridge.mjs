@@ -10,7 +10,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readQuotaHistory, readQuotaSamples } from '../core/antigravity-db.mjs';
-import { readCacheStats } from '../core/cache-monitor.mjs';
+import { readCacheStats, scanCacheTelemetryOnce } from '../core/cache-monitor.mjs';
 import { queryInsightsOverview, scanContextLedgerOnce } from '../core/context-ledger.mjs';
 import { clearEvents, readEvents } from '../core/events.mjs';
 import { readSessionFleet } from '../core/fleet-view.mjs';
@@ -20,8 +20,9 @@ import {
   RESEARCH_SUBAGENT_MODELS
 } from '../core/models.mjs';
 import { scanPrefixFingerprintsOnce } from '../core/prefix-fingerprint.mjs';
-import { readPricingCache } from '../core/pricing-store.mjs';
+import { readPricingCache, refreshPricingCache } from '../core/pricing-store.mjs';
 import { readRoutingStats, resetRoutingStats } from '../core/routing-stats.mjs';
+import { buildCapabilitiesSnapshot, buildServicesSnapshot } from '../core/runtime-overview.mjs';
 import {
   previewSessionFile,
   readSessionDetail,
@@ -61,7 +62,7 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.8.3';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.9.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 3500;
@@ -341,6 +342,18 @@ export function createCdpBridge(options = {}) {
   const onRefreshCacheStats = typeof options.onRefreshCacheStats === 'function'
     ? options.onRefreshCacheStats
     : null;
+  const onRefreshContextLedger = typeof options.onRefreshContextLedger === 'function'
+    ? options.onRefreshContextLedger
+    : null;
+  const onRefreshPricing = typeof options.onRefreshPricing === 'function'
+    ? options.onRefreshPricing
+    : null;
+  const getServiceWorkers = typeof options.getServiceWorkers === 'function'
+    ? options.getServiceWorkers
+    : () => ({});
+  const sidecarStartedAt = Number.isFinite(Number(options.startedAt)) && Number(options.startedAt) > 0
+    ? Number(options.startedAt)
+    : Date.now();
   const onRequestSelfRestart = typeof options.onRequestSelfRestart === 'function'
     ? options.onRequestSelfRestart
     : null;
@@ -453,6 +466,33 @@ export function createCdpBridge(options = {}) {
         effortLabels: EFFORT_LABELS,
         researchSubagentModels: RESEARCH_SUBAGENT_MODELS
       }
+    };
+  }
+
+  function buildRuntimeHealthPayload(now = Date.now()) {
+    const settings = loadSettings({ dataDir });
+    const installedVersion = readInstalledVersion(pluginRoot, version);
+    const updateState = readUpdateState({ dataDir, currentVersion: installedVersion, now });
+    const cdp = getStatus();
+    const launcher = cdpActions.getLauncherStatus({ dataDir });
+    const snapshot = buildServicesSnapshot({
+      startedAt: sidecarStartedAt,
+      pid: process.pid,
+      version: installedVersion,
+      dataDir: getPluginDataDir(dataDir),
+      appDataDir,
+      quotaSamplesPath,
+      settings,
+      cdpStatus: cdp,
+      launcherStatus: launcher,
+      runningCount: computeRunningCount(),
+      updateState,
+      workers: getServiceWorkers() || {},
+      now
+    });
+    return {
+      ...snapshot,
+      manualCommand: cdpActions.manualLaunchCommand()
     };
   }
 
@@ -913,6 +953,96 @@ export function createCdpBridge(options = {}) {
           };
         }
         throw new Error(`不支持的 CDP 操作：${action}`);
+      }
+
+      case 'panel.getRuntimeHealth': {
+        return buildRuntimeHealthPayload();
+      }
+
+      case 'panel.getCapabilities': {
+        const settings = loadSettings({ dataDir });
+        return buildCapabilitiesSnapshot({ pluginRoot, settings });
+      }
+
+      case 'panel.runServiceTask': {
+        const taskId = typeof params?.taskId === 'string' ? params.taskId.trim() : '';
+        const allowedTasks = new Set(['quotaSampler', 'cacheMonitor', 'contextLedger', 'pricingSync', 'autoUpdate']);
+        if (!allowedTasks.has(taskId)) {
+          throw createInvalidParamsError(`不支持的后台任务标识：${taskId || '空'}`);
+        }
+
+        const now = Date.now();
+        let normalizedDetail = { ok: false, skipped: false, reason: '' };
+        if (taskId === 'quotaSampler') {
+          const raw = onRefreshQuota ? await Promise.resolve(onRefreshQuota({ force: true })) : null;
+          const d = raw && typeof raw === 'object' ? raw : { ok: false, skipped: false, reason: 'sampler_unavailable' };
+          normalizedDetail = {
+            ok: Boolean(d.ok),
+            skipped: Boolean(d.skipped),
+            reason: typeof d.reason === 'string' ? d.reason : ''
+          };
+        } else if (taskId === 'cacheMonitor') {
+          const raw = onRefreshCacheStats ? await Promise.resolve(onRefreshCacheStats({ force: true })) : null;
+          const d = raw && typeof raw === 'object' ? raw : scanCacheTelemetryOnce({ dataDir, appDataDir, now });
+          normalizedDetail = {
+            ok: Boolean(d?.ok),
+            skipped: Boolean(d?.skipped),
+            reason: typeof d?.reason === 'string' ? d.reason : ''
+          };
+        } else if (taskId === 'contextLedger') {
+          let raw = onRefreshContextLedger ? await Promise.resolve(onRefreshContextLedger({ force: true })) : null;
+          if (!raw || typeof raw !== 'object') {
+            try {
+              scanPrefixFingerprintsOnce({ dataDir, appDataDir, now });
+            } catch {
+              // Fail-Open
+            }
+            raw = scanContextLedgerOnce({ dataDir, appDataDir, now });
+          }
+          normalizedDetail = {
+            ok: Boolean(raw?.ok),
+            skipped: Boolean(raw?.skipped),
+            reason: typeof raw?.reason === 'string' ? raw.reason : ''
+          };
+        } else if (taskId === 'pricingSync') {
+          const raw = onRefreshPricing ? await Promise.resolve(onRefreshPricing({ force: true })) : null;
+          const d = raw && typeof raw === 'object'
+            ? raw
+            : await refreshPricingCache({ dataDir, fetcher: updaterFetcher, force: true, now });
+          normalizedDetail = {
+            ok: Boolean(d?.ok),
+            skipped: Boolean(d?.skipped),
+            reason: typeof d?.reason === 'string' ? d.reason : ''
+          };
+        } else if (taskId === 'autoUpdate') {
+          const currentVersion = readInstalledVersion(pluginRoot, version);
+          const outcome = await runUpdateCheck({
+            dataDir,
+            pluginRoot,
+            currentVersion,
+            fetcher: updaterFetcher
+          });
+          const st = String(outcome?.result?.status || outcome?.state?.status || 'failed');
+          const isOk = st === 'available' || st === 'current' || st === 'no-release';
+          const reason = isOk ? '' : String(outcome?.result?.error || outcome?.state?.error || st);
+          normalizedDetail = { ok: isOk, skipped: false, reason };
+        }
+
+        const ok = normalizedDetail.ok;
+        const state = buildPanelStatePayload();
+        return {
+          ok,
+          taskId,
+          detail: normalizedDetail,
+          runtimeHealth: buildRuntimeHealthPayload(),
+          panelStateSlice: {
+            quota: state.quota,
+            quotaHistory: state.quotaHistory,
+            pricingInfo: state.pricingInfo,
+            cacheStats: state.cacheStats,
+            updateState: state.updateState
+          }
+        };
       }
 
       case 'panel.openExternalUrl':
