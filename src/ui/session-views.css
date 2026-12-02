@@ -4403,3 +4403,623 @@ mark.tg-ctx-find-mark.is-current {
     animation: none;
   }
 }
+
+/* ============================================================================
+ * 5. 编队成员检视器（AgentInspector）与编队任务范围增强样式 (.tg-ctx-*)
+ * ============================================================================ */
+
+.tg-ctx-badge-ok {
+  border-color: color-mix(in srgb, var(--tg-v-success) 48%, var(--tg-v-border));
+  color: var(--tg-v-success);
+}
+
+.tg-ctx-badge-warn {
+  border-color: color-mix(in srgb, var(--tg-v-warning) 54%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-v-warning) 10%, var(--tg-v-secondary));
+  color: var(--tg-v-warning);
+}
+
+.tg-ctx-badge-danger {
+  border-color: color-mix(in srgb, var(--tg-v-error) 54%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-v-error) 10%, var(--tg-v-secondary));
+  color: var(--tg-v-error);
+}
+
+.tg-ctx-badge-primary {
+  border-color: color-mix(in srgb, var(--tg-v-primary) 52%, var(--tg-v-border));
+  color: var(--tg-v-primary);
+}
+
+.tg-ctx-badge-muted {
+  color: var(--tg-v-muted);
+}
+
+.tg-ctx-badge-violet {
+  color: var(--tg-tone-violet);
+  border-color: color-mix(in srgb, var(--tg-tone-violet) 46%, var(--tg-v-border));
+}
+
+.tg-ctx-badge-cyan {
+  color: var(--tg-tone-cyan);
+  border-color: color-mix(in srgb, var(--tg-tone-cyan) 48%, var(--tg-v-border));
+}
+
+/* 全局大编队裁剪提示条与任务聚焦胶囊 */
+.tg-ctx-fleet-truncation-banner {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--tg-v-warning) 44%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-v-warning) 8%, var(--tg-v-card));
+  color: var(--tg-v-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+  min-inline-size: 0;
+}
+
+.tg-ctx-fleet-truncation-text {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.tg-ctx-member-flag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+}
+
+.tg-ctx-task-focus-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px 3px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--tg-tone-cyan) 54%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-tone-cyan) 12%, var(--tg-v-secondary));
+  color: var(--tg-tone-cyan);
+  font-size: 11.5px;
+  font-weight: 600;
+  max-inline-size: 100%;
+}
+
+.tg-ctx-task-focus-clear {
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--tg-tone-cyan) 45%, var(--tg-v-border));
+  background: var(--tg-v-card);
+  color: var(--tg-v-fg);
+  cursor: pointer;
+}
+
+.tg-ctx-task-focus-clear:hover {
+  border-color: var(--tg-tone-cyan);
+  color: var(--tg-tone-cyan);
+}
+
+/* 成员网格下方内嵌检视容器 */
+.tg-ctx-fleet-inline-slot {
+  min-inline-size: 0;
+}
+
+.tg-ctx-fleet-inline-slot:empty {
+  display: none;
+}
+
+.tg-ctx-fleet-inline-collapsed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 11px;
+  border-radius: 8px;
+  border: 1px dashed color-mix(in srgb, var(--tg-v-primary) 42%, var(--tg-v-border));
+  background: var(--tg-v-bg);
+}
+
+.tg-ctx-fleet-inline-inspector {
+  display: flex;
+  flex-direction: column;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--tg-v-primary) 48%, var(--tg-v-border));
+  background: var(--tg-v-bg);
+  overflow: hidden;
+  min-inline-size: 0;
+}
+
+.tg-ctx-fleet-inline-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-block-end: 1px solid var(--tg-v-border-soft);
+  background: color-mix(in srgb, var(--tg-v-primary) 7%, var(--tg-v-card));
+}
+
+.tg-ctx-fleet-inline-bar-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+  color: var(--tg-v-fg);
+}
+
+.tg-ctx-fleet-inline-bar-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--tg-v-fg);
+  overflow-wrap: anywhere;
+}
+
+.tg-ctx-fleet-inline-body {
+  padding: 10px 12px;
+  min-inline-size: 0;
+}
+
+/* 独立可复用 AgentInspector 组件 */
+.tg-ctx-agent-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 9px;
+  border: 1px solid var(--tg-v-border);
+  background: var(--tg-v-card);
+  color: var(--tg-v-fg);
+  min-inline-size: 0;
+}
+
+.tg-ctx-agent-inspector.tg-ctx-is-compact {
+  padding: 10px;
+  gap: 8px;
+  border-color: var(--tg-v-border-soft);
+}
+
+.tg-ctx-agent-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-inline-size: 0;
+}
+
+.tg-ctx-agent-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-inline-size: 0;
+  flex: 1 1 220px;
+}
+
+.tg-ctx-agent-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+.tg-ctx-agent-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--tg-v-fg);
+  overflow-wrap: anywhere;
+}
+
+.tg-ctx-agent-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--tg-v-muted);
+  min-inline-size: 0;
+}
+
+.tg-ctx-agent-model,
+.tg-ctx-agent-cid {
+  font-size: 11px;
+  color: var(--tg-v-muted);
+  overflow-wrap: anywhere;
+}
+
+.tg-ctx-agent-flag {
+  font-size: 10.5px;
+  padding: 1px 6px;
+}
+
+.tg-ctx-agent-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.tg-ctx-agent-role-root {
+  color: var(--tg-tone-indigo);
+  border-color: color-mix(in srgb, var(--tg-tone-indigo) 45%, var(--tg-v-border));
+}
+
+.tg-ctx-agent-role-worker {
+  color: var(--tg-tone-blue);
+  border-color: color-mix(in srgb, var(--tg-tone-blue) 45%, var(--tg-v-border));
+}
+
+.tg-ctx-agent-role-subagent {
+  color: var(--tg-tone-violet);
+  border-color: color-mix(in srgb, var(--tg-tone-violet) 45%, var(--tg-v-border));
+}
+
+.tg-ctx-agent-role-monitor {
+  color: var(--tg-tone-amber);
+  border-color: color-mix(in srgb, var(--tg-tone-amber) 45%, var(--tg-v-border));
+}
+
+.tg-ctx-agent-role-narrator {
+  color: var(--tg-tone-cyan);
+  border-color: color-mix(in srgb, var(--tg-tone-cyan) 45%, var(--tg-v-border));
+}
+
+.tg-ctx-agent-status-running {
+  color: var(--tg-v-success);
+  border-color: color-mix(in srgb, var(--tg-v-success) 50%, var(--tg-v-border));
+}
+
+.tg-ctx-agent-status-idle {
+  color: var(--tg-v-muted);
+}
+
+.tg-ctx-agent-status-killed {
+  color: var(--tg-v-error);
+  border-color: color-mix(in srgb, var(--tg-v-error) 46%, var(--tg-v-border));
+}
+
+.tg-ctx-agent-pulse {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: var(--tg-v-success);
+  flex: none;
+  animation: tg-ctx-pulse 1.5s ease-in-out infinite;
+}
+
+.tg-ctx-agent-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(136px, 1fr));
+  gap: 7px;
+  min-inline-size: 0;
+}
+
+.tg-ctx-agent-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-bg);
+  min-inline-size: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ctx-agent-metric.tg-ctx-is-warn {
+  border-color: color-mix(in srgb, var(--tg-v-warning) 50%, var(--tg-v-border));
+}
+
+.tg-ctx-agent-metric-wide {
+  grid-column: 1 / -1;
+}
+
+.tg-ctx-agent-metric-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.tg-ctx-agent-metric-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--tg-v-muted);
+}
+
+.tg-ctx-agent-metric-val {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--tg-v-fg);
+}
+
+.tg-ctx-agent-metric-sub {
+  font-size: 10.5px;
+  color: var(--tg-v-warning);
+}
+
+.tg-ctx-agent-ctx-track {
+  inline-size: 100%;
+  block-size: 6px;
+  border-radius: 999px;
+  background: var(--tg-v-secondary);
+  overflow: hidden;
+}
+
+.tg-ctx-agent-ctx-fill {
+  block-size: 100%;
+  border-radius: 999px;
+  background: var(--tg-v-primary);
+  transition: width 0.16s ease;
+}
+
+.tg-ctx-agent-ctx-fill.tg-ctx-is-warn {
+  background: var(--tg-v-warning);
+}
+
+.tg-ctx-agent-ctx-fill.tg-ctx-is-danger {
+  background: var(--tg-v-error);
+}
+
+.tg-ctx-agent-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-inline-size: 0;
+}
+
+.tg-ctx-agent-section-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+.tg-ctx-agent-chevron {
+  transition: transform 0.14s ease;
+  color: var(--tg-v-muted);
+}
+
+.tg-ctx-agent-section.tg-ctx-is-collapsed .tg-ctx-agent-chevron {
+  transform: rotate(-90deg);
+}
+
+.tg-ctx-agent-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tg-v-fg);
+}
+
+.tg-ctx-agent-section-badge {
+  font-size: 10.5px;
+  padding: 1px 6px;
+}
+
+.tg-ctx-agent-section-body[hidden] {
+  display: none;
+}
+
+.tg-ctx-agent-preview-text {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--tg-v-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-card);
+  max-block-size: 240px;
+  overflow-y: auto;
+}
+
+.tg-ctx-agent-empty {
+  font-size: 11.5px;
+  color: var(--tg-v-muted);
+  padding: 4px 2px;
+}
+
+.tg-ctx-agent-task-list,
+.tg-ctx-agent-msg-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tg-ctx-agent-task-item,
+.tg-ctx-agent-msg-item,
+.tg-ctx-agent-event-row,
+.tg-ctx-agent-step-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 9px;
+  border-radius: 7px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-card);
+  min-inline-size: 0;
+}
+
+.tg-ctx-agent-task-head,
+.tg-ctx-agent-msg-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.tg-ctx-agent-task-title-wrap,
+.tg-ctx-agent-msg-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-inline-size: 0;
+}
+
+.tg-ctx-agent-task-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tg-v-fg);
+  overflow-wrap: anywhere;
+}
+
+.tg-ctx-agent-task-detail,
+.tg-ctx-agent-msg-summary {
+  font-size: 11.5px;
+  color: var(--tg-v-muted);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-block-size: 160px;
+  overflow-y: auto;
+}
+
+.tg-ctx-agent-msg-time {
+  font-size: 10.5px;
+  color: var(--tg-v-muted);
+}
+
+.tg-ctx-agent-msg-route {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--tg-v-fg);
+  overflow-wrap: anywhere;
+}
+
+.tg-ctx-agent-dir-out {
+  color: var(--tg-tone-blue);
+  border-color: color-mix(in srgb, var(--tg-tone-blue) 45%, var(--tg-v-border));
+}
+
+.tg-ctx-agent-dir-in {
+  color: var(--tg-tone-emerald);
+  border-color: color-mix(in srgb, var(--tg-tone-emerald) 45%, var(--tg-v-border));
+}
+
+.tg-ctx-agent-dir-both {
+  color: var(--tg-tone-slate);
+}
+
+.tg-ctx-agent-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tg-ctx-agent-subblock-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--tg-v-muted);
+}
+
+/* 协作任务增强：来源徽标、写入范围胶囊、冲突预警、任务泳道聚焦 */
+.tg-ctx-task-source-swarm {
+  color: var(--tg-tone-blue);
+  border-color: color-mix(in srgb, var(--tg-tone-blue) 42%, var(--tg-v-border));
+}
+
+.tg-ctx-task-source-delegation {
+  color: var(--tg-tone-violet);
+  border-color: color-mix(in srgb, var(--tg-tone-violet) 42%, var(--tg-v-border));
+}
+
+.tg-ctx-task-step {
+  color: var(--tg-v-muted);
+}
+
+.tg-ctx-task-conflict {
+  display: inline-block;
+  vertical-align: middle;
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-ctx-task-has-conflict {
+  border-color: color-mix(in srgb, var(--tg-v-warning) 58%, var(--tg-v-border));
+}
+
+.tg-ctx-is-task-focused {
+  border-color: var(--tg-tone-cyan);
+  background: color-mix(in srgb, var(--tg-tone-cyan) 8%, var(--tg-v-bg));
+}
+
+.tg-ctx-task-focus-btn {
+  margin-inline-start: auto;
+}
+
+.tg-ctx-task-focus-btn.tg-ctx-is-active {
+  border-color: var(--tg-tone-cyan);
+  background: color-mix(in srgb, var(--tg-tone-cyan) 14%, var(--tg-v-card));
+  color: var(--tg-tone-cyan);
+}
+
+.tg-ctx-task-scopes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-inline-size: 0;
+}
+
+.tg-ctx-task-scopes-label {
+  font-size: 10.5px;
+  color: var(--tg-v-muted);
+}
+
+.tg-ctx-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10.5px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--tg-v-border);
+  background: var(--tg-v-card);
+  color: var(--tg-v-fg);
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+}
+
+.tg-ctx-scope-pill.tg-ctx-is-conflict {
+  border-color: color-mix(in srgb, var(--tg-v-warning) 62%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-v-warning) 12%, var(--tg-v-card));
+  color: var(--tg-v-warning);
+  font-weight: 600;
+}
+
+.tg-ctx-is-task-lane {
+  border-color: color-mix(in srgb, var(--tg-tone-cyan) 36%, transparent);
+}
+
+.tg-ctx-is-task-owner {
+  border-color: color-mix(in srgb, var(--tg-tone-cyan) 65%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-tone-cyan) 8%, transparent);
+}
+
+[data-member-id].tg-ctx-is-task-owner:not([aria-pressed="true"]) {
+  border-color: color-mix(in srgb, var(--tg-tone-cyan) 65%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-tone-cyan) 8%, var(--tg-v-card));
+}
+
+@container (width < 640px) {
+  .tg-ctx-agent-metrics {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .tg-ctx-task-focus-btn {
+    margin-inline-start: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tg-ctx-agent-pulse {
+    animation: none;
+  }
+}

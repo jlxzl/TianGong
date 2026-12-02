@@ -6,6 +6,7 @@
  */
 
 import type {
+  ContextBrowserStepSummary,
   FleetEdge,
   FleetMemberKind,
   FleetMemberNode,
@@ -17,6 +18,7 @@ import type {
   InsightsHostCaller,
   LiveConversationSummary,
   PreviewDrawerRequest,
+  SessionEventFlag,
   SessionTabBadgeState
 } from './insights-types';
 
@@ -31,7 +33,18 @@ export interface SessionFleetViewOptions {
   conversationId: string;
   onOpenPreview?: (req: PreviewDrawerRequest) => void;
   onNavigateConversation?: (conversationId: string) => void;
+  onOpenContextTab?: (conversationId: string) => void;
   onBadgeUpdate?: (badge: Partial<SessionTabBadgeState>) => void;
+}
+
+export interface AgentInspectorOptions {
+  member: FleetMemberNode;
+  tasks?: FleetTaskItem[];
+  messages?: FleetMessageEvent[];
+  recentSteps?: ContextBrowserStepSummary[];
+  recentEvents?: SessionEventFlag[];
+  onJumpSession?: (conversationId: string) => void;
+  onOpenContextTab?: (conversationId: string) => void;
 }
 
 export interface SessionFleetViewHandle {
@@ -57,7 +70,9 @@ type SvgIconName =
   | 'jump'
   | 'close'
   | 'plan'
-  | 'info';
+  | 'info'
+  | 'chevronDown'
+  | 'context';
 
 interface EffectiveModel {
   members: FleetMemberNode[];
@@ -69,6 +84,19 @@ interface EffectiveModel {
   messages: FleetMessageEvent[];
   childrenById: Map<string, string[]>;
   parentById: Map<string, string>;
+}
+
+interface TaskScopeConflictInfo {
+  paths: string[];
+  matchedScopes: Set<string>;
+  peerTaskIds: string[];
+}
+
+interface TaskFocusScope {
+  task: FleetTaskItem;
+  ownerMemberId: string;
+  memberIds: Set<string>;
+  messageIds: Set<string>;
 }
 
 interface MemberCardDomRef {
@@ -163,6 +191,14 @@ const SVG_ICON_SHAPES: Record<SvgIconName, Array<{ tag: string; attrs: Record<st
     { tag: 'circle', attrs: { cx: '8', cy: '8', r: '6' } },
     { tag: 'line', attrs: { x1: '8', y1: '7.2', x2: '8', y2: '11.2' } },
     { tag: 'line', attrs: { x1: '8', y1: '4.8', x2: '8.01', y2: '4.8' } }
+  ],
+  chevronDown: [
+    { tag: 'polyline', attrs: { points: '4 6 8 10 12 6' } }
+  ],
+  context: [
+    { tag: 'rect', attrs: { x: '2.5', y: '3', width: '11', height: '10', rx: '1.5' } },
+    { tag: 'line', attrs: { x1: '5', y1: '6.5', x2: '11', y2: '6.5' } },
+    { tag: 'line', attrs: { x1: '5', y1: '9.5', x2: '9.5', y2: '9.5' } }
   ]
 };
 
@@ -216,8 +252,13 @@ function createSvgEl(
   return el;
 }
 
-function makeIconSpan(doc: Document, name: SvgIconName, size = 14): HTMLSpanElement {
-  const wrap = makeEl(doc, 'span', 'tg-fleet-icon');
+function makeIconWithClass(
+  doc: Document,
+  name: SvgIconName,
+  size: number,
+  wrapClass: string
+): HTMLSpanElement {
+  const wrap = makeEl(doc, 'span', wrapClass);
   wrap.setAttribute('aria-hidden', 'true');
   const svg = createSvgEl(doc, 'svg', {
     viewBox: '0 0 16 16',
@@ -235,6 +276,14 @@ function makeIconSpan(doc: Document, name: SvgIconName, size = 14): HTMLSpanElem
   }
   wrap.appendChild(svg);
   return wrap;
+}
+
+function makeIconSpan(doc: Document, name: SvgIconName, size = 14): HTMLSpanElement {
+  return makeIconWithClass(doc, name, size, 'tg-fleet-icon');
+}
+
+function makeCtxIconSpan(doc: Document, name: SvgIconName, size = 14): HTMLSpanElement {
+  return makeIconWithClass(doc, name, size, 'tg-ctx-icon');
 }
 
 function toSafeNum(val: unknown, fallback = 0): number {
@@ -544,6 +593,858 @@ function collectPredecessorChain(
   return ordered;
 }
 
+function resolveTaskSourceKind(task: FleetTaskItem): 'swarm_plan' | 'delegation' {
+  if (task.source === 'delegation') return 'delegation';
+  if (task.source === 'swarm_plan') return 'swarm_plan';
+  const id = String(task.id || '').trim();
+  if (id.startsWith('subagent-') || id.startsWith('workflow-')) return 'delegation';
+  return 'swarm_plan';
+}
+
+function taskSourceLabel(sourceKind: 'swarm_plan' | 'delegation'): string {
+  return sourceKind === 'delegation' ? '子代理委派' : 'Swarm 计划';
+}
+
+const TERMINAL_TASK_STATUSES = new Set([
+  'done',
+  'completed',
+  'complete',
+  'finished',
+  'killed',
+  'cancelled',
+  'canceled',
+  'failed',
+  'skipped',
+  '已完成',
+  '已取消',
+  '已退役'
+]);
+
+function isTaskActiveForScopeCheck(rawStatus: string): boolean {
+  const s = String(rawStatus || '').trim().toLowerCase();
+  if (!s) return true;
+  return !TERMINAL_TASK_STATUSES.has(s);
+}
+
+interface ParsedWriteScope {
+  raw: string;
+  display: string;
+  cmp: string;
+  segs: string[];
+  hasGlob: boolean;
+  isWildcardAll: boolean;
+  isDirCandidate: boolean;
+}
+
+function parseWriteScopeEntry(raw: string): ParsedWriteScope | null {
+  const trimmed = String(raw || '').trim().replace(/^[`"']+|[`"']+$/g, '').trim();
+  if (!trimmed) return null;
+  const slashNorm = trimmed.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
+  const hadTrailingSlash = /\/$/.test(slashNorm);
+  const norm = slashNorm
+    .replace(/^(?:\.\/|\/)+/, '')
+    .replace(/\/\.(?=\/|$)/g, '')
+    .replace(/\/+$/, '');
+
+  if (
+    (!norm && (slashNorm === '/' || slashNorm === './' || /^(?:\.\/|\/)+$/.test(slashNorm))) ||
+    norm === '*' ||
+    norm === '**' ||
+    norm === '**/*'
+  ) {
+    return {
+      raw: trimmed,
+      display: norm || '**',
+      cmp: '**',
+      segs: ['**'],
+      hasGlob: true,
+      isWildcardAll: true,
+      isDirCandidate: true
+    };
+  }
+  if (!norm) return null;
+
+  const display = norm;
+  const cmp = norm.toLowerCase();
+  const segs = cmp.split('/');
+  const hasGlob = segs.some((seg) => seg.includes('*') || seg.includes('?'));
+  const isDirCandidate =
+    hadTrailingSlash || (!hasGlob && !/\.[a-z0-9]{1,10}$/i.test(segs[segs.length - 1]));
+
+  return {
+    raw: trimmed,
+    display,
+    cmp,
+    segs,
+    hasGlob,
+    isWildcardAll: false,
+    isDirCandidate
+  };
+}
+
+function doSingleSegmentOverlap(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (!a.includes('*') && !a.includes('?') && !b.includes('*') && !b.includes('?')) {
+    return a === b;
+  }
+  const m = a.length;
+  const n = b.length;
+  const stride = n + 1;
+  const dp = new Uint8Array((m + 1) * stride);
+  dp[0] = 1;
+  for (let i = 1; i <= m; i++) {
+    if (a[i - 1] === '*') dp[i * stride] = dp[(i - 1) * stride];
+  }
+  for (let j = 1; j <= n; j++) {
+    if (b[j - 1] === '*') dp[j] = dp[j - 1];
+  }
+  for (let i = 1; i <= m; i++) {
+    const ca = a[i - 1];
+    const row = i * stride;
+    const prevRow = (i - 1) * stride;
+    for (let j = 1; j <= n; j++) {
+      const cb = b[j - 1];
+      if (ca === '*' || cb === '*') {
+        dp[row + j] = dp[prevRow + j] || dp[row + j - 1];
+      } else if (ca === '?' || cb === '?' || ca === cb) {
+        dp[row + j] = dp[prevRow + j - 1];
+      }
+    }
+  }
+  return dp[m * stride + n] === 1;
+}
+
+function doGlobSegmentsOverlap(segsA: string[], segsB: string[]): boolean {
+  const m = segsA.length;
+  const n = segsB.length;
+  const stride = n + 1;
+  const dp = new Uint8Array((m + 1) * stride);
+  const segMemo = new Map<string, boolean>();
+  const matchSeg = (sa: string, sb: string): boolean => {
+    const key = `${sa}\0${sb}`;
+    const cached = segMemo.get(key);
+    if (cached !== undefined) return cached;
+    const res = doSingleSegmentOverlap(sa, sb);
+    segMemo.set(key, res);
+    return res;
+  };
+
+  dp[0] = 1;
+  for (let i = 1; i <= m; i++) {
+    if (segsA[i - 1] === '**') dp[i * stride] = dp[(i - 1) * stride];
+  }
+  for (let j = 1; j <= n; j++) {
+    if (segsB[j - 1] === '**') dp[j] = dp[j - 1];
+  }
+  for (let i = 1; i <= m; i++) {
+    const sa = segsA[i - 1];
+    const row = i * stride;
+    const prevRow = (i - 1) * stride;
+    for (let j = 1; j <= n; j++) {
+      const sb = segsB[j - 1];
+      if (sa === '**' || sb === '**') {
+        dp[row + j] = dp[prevRow + j] || dp[row + j - 1];
+      } else if (dp[prevRow + j - 1] && matchSeg(sa, sb)) {
+        dp[row + j] = 1;
+      }
+    }
+  }
+  return dp[m * stride + n] === 1;
+}
+
+function hasSegmentPrefix(segs: string[], prefix: string[]): boolean {
+  return prefix.length <= segs.length && prefix.every((p, idx) => segs[idx] === p);
+}
+
+function computeWriteScopeOverlap(rawA: string, rawB: string): string | null {
+  const a = parseWriteScopeEntry(rawA);
+  const b = parseWriteScopeEntry(rawB);
+  if (!a || !b) return null;
+
+  if (a.isWildcardAll) return b.display;
+  if (b.isWildcardAll) return a.display;
+  if (a.cmp === b.cmp) return a.display;
+  if (!a.hasGlob && hasSegmentPrefix(b.segs, a.segs)) return b.display;
+  if (!b.hasGlob && hasSegmentPrefix(a.segs, b.segs)) return a.display;
+  if (
+    a.hasGlob &&
+    !b.hasGlob &&
+    (doGlobSegmentsOverlap(a.segs, b.segs) ||
+      (b.isDirCandidate && doGlobSegmentsOverlap(a.segs, [...b.segs, '**'])))
+  ) {
+    return b.display;
+  }
+  if (
+    b.hasGlob &&
+    !a.hasGlob &&
+    (doGlobSegmentsOverlap(b.segs, a.segs) ||
+      (a.isDirCandidate && doGlobSegmentsOverlap(b.segs, [...a.segs, '**'])))
+  ) {
+    return a.display;
+  }
+  if (a.hasGlob && b.hasGlob && doGlobSegmentsOverlap(a.segs, b.segs)) {
+    return a.segs.length >= b.segs.length ? a.display : b.display;
+  }
+  return null;
+}
+
+function detectWriteScopeConflicts(tasks: FleetTaskItem[]): Map<string, TaskScopeConflictInfo> {
+  const activeWithScopes = tasks.filter(
+    (t) =>
+      t &&
+      t.id &&
+      isTaskActiveForScopeCheck(t.status) &&
+      Array.isArray(t.writeScopes) &&
+      t.writeScopes.length > 0
+  );
+
+  const accMap = new Map<
+    string,
+    { paths: Set<string>; matchedScopes: Set<string>; peerTaskIds: Set<string> }
+  >();
+  const ensureAcc = (taskId: string) => {
+    let entry = accMap.get(taskId);
+    if (!entry) {
+      entry = { paths: new Set(), matchedScopes: new Set(), peerTaskIds: new Set() };
+      accMap.set(taskId, entry);
+    }
+    return entry;
+  };
+
+  for (let i = 0; i < activeWithScopes.length; i++) {
+    const taskA = activeWithScopes[i];
+    const scopesA = (taskA.writeScopes || []).map((s) => String(s || '').trim()).filter(Boolean);
+    for (let j = i + 1; j < activeWithScopes.length; j++) {
+      const taskB = activeWithScopes[j];
+      if (taskA.id === taskB.id) continue;
+      const scopesB = (taskB.writeScopes || []).map((s) => String(s || '').trim()).filter(Boolean);
+
+      for (const sA of scopesA) {
+        for (const sB of scopesB) {
+          const overlapPath = computeWriteScopeOverlap(sA, sB);
+          if (!overlapPath) continue;
+          const accA = ensureAcc(taskA.id);
+          accA.paths.add(overlapPath);
+          accA.matchedScopes.add(sA);
+          accA.peerTaskIds.add(taskB.id);
+
+          const accB = ensureAcc(taskB.id);
+          accB.paths.add(overlapPath);
+          accB.matchedScopes.add(sB);
+          accB.peerTaskIds.add(taskA.id);
+        }
+      }
+    }
+  }
+
+  const out = new Map<string, TaskScopeConflictInfo>();
+  for (const [taskId, entry] of accMap.entries()) {
+    out.set(taskId, {
+      paths: [...entry.paths],
+      matchedScopes: entry.matchedScopes,
+      peerTaskIds: [...entry.peerTaskIds]
+    });
+  }
+  return out;
+}
+
+function parseStepIndex(val: unknown): number | null {
+  return typeof val === 'number' && Number.isFinite(val) ? val : null;
+}
+
+function resolveMemberMatchForMessageEnd(
+  rawId: string,
+  rawName: string,
+  members: FleetMemberNode[]
+): FleetMemberNode | null {
+  const cid = String(rawId || '').trim();
+  if (cid) {
+    const direct = members.find((m) => m.conversationId === cid);
+    if (direct) return direct;
+  }
+  return findMemberByOwnerOrId(rawName, members);
+}
+
+function resolveTaskFocusScope(
+  task: FleetTaskItem,
+  model: EffectiveModel,
+  rootConversationId = ''
+): TaskFocusScope {
+  const memberIds = new Set<string>();
+  const messageIds = new Set<string>();
+
+  let ownerMember = findMemberByOwnerOrId(task.owner, model.members);
+  if (!ownerMember) {
+    ownerMember = model.members.find((m) => task.id === `subagent-${m.conversationId}`) || null;
+  }
+  if (ownerMember) {
+    memberIds.add(ownerMember.conversationId);
+  }
+
+  const taskIdClean = String(task.id || '').trim();
+  const taskStep = parseStepIndex(task.stepIndex);
+
+  for (const msg of model.messages) {
+    let matched = false;
+    if (ownerMember && doesMessageMatchMember(msg, ownerMember)) {
+      matched = true;
+    } else if (
+      ownerMember &&
+      taskStep !== null &&
+      msg.stepIndex === taskStep &&
+      ownerMember.parentConversationId &&
+      msg.fromId === ownerMember.parentConversationId
+    ) {
+      const targetEnd = resolveMemberMatchForMessageEnd(msg.toId, msg.toName, model.members);
+      if (
+        (!msg.toId || msg.toId === ownerMember.conversationId) &&
+        (!targetEnd || targetEnd.conversationId === ownerMember.conversationId)
+      ) {
+        matched = true;
+      }
+    } else if (
+      !ownerMember &&
+      taskStep !== null &&
+      msg.stepIndex === taskStep &&
+      (msg.kind === 'invoke_subagent' || (rootConversationId && msg.fromId === rootConversationId))
+    ) {
+      matched = true;
+    } else if (!ownerMember && taskIdClean && msg.summary && msg.summary.includes(taskIdClean)) {
+      matched = true;
+    }
+    if (!matched) continue;
+
+    messageIds.add(msg.id);
+    const fromMember = resolveMemberMatchForMessageEnd(msg.fromId, msg.fromName, model.members);
+    const toMember = resolveMemberMatchForMessageEnd(msg.toId, msg.toName, model.members);
+    if (fromMember) memberIds.add(fromMember.conversationId);
+    if (toMember) memberIds.add(toMember.conversationId);
+  }
+
+  return {
+    task,
+    ownerMemberId: ownerMember ? ownerMember.conversationId : '',
+    memberIds,
+    messageIds
+  };
+}
+
+function resolveMessageDirection(
+  msg: FleetMessageEvent,
+  member: FleetMemberNode
+): { kind: 'out' | 'in' | 'both'; label: string; routeText: string; cls: string } {
+  const cid = member.conversationId;
+  const agentLower = String(member.agentName || '').trim().toLowerCase();
+  const dispLower = String(member.displayName || '').trim().toLowerCase();
+  const fromLower = String(msg.fromName || '').trim().toLowerCase();
+  const toLower = String(msg.toName || '').trim().toLowerCase();
+
+  const matchesEnd = (endId: string, endLower: string): boolean => {
+    if (endId && endId === cid) return true;
+    if (agentLower && endLower === agentLower) return true;
+    if (!endId && dispLower && endLower === dispLower) return true;
+    if (member.isRoot && endLower === 'coordinator') return true;
+    return false;
+  };
+
+  const isFrom = matchesEnd(msg.fromId, fromLower);
+  const isTo = matchesEnd(msg.toId, toLower);
+  const fromLabel = msg.fromName || msg.fromId || '--';
+  const toLabel = msg.toName || msg.toId || 'board';
+
+  if (isFrom && !isTo) {
+    return {
+      kind: 'out',
+      label: '发出',
+      routeText: `-> ${toLabel}`,
+      cls: 'tg-ctx-agent-dir-out'
+    };
+  }
+  if (isTo && !isFrom) {
+    return {
+      kind: 'in',
+      label: '收到',
+      routeText: `<- ${fromLabel}`,
+      cls: 'tg-ctx-agent-dir-in'
+    };
+  }
+  return {
+    kind: 'both',
+    label: '流转',
+    routeText: `${fromLabel} -> ${toLabel}`,
+    cls: 'tg-ctx-agent-dir-both'
+  };
+}
+
+function createAgentCollapsibleSection(
+  doc: Document,
+  key: string,
+  title: string,
+  badgeText: string,
+  defaultOpen: boolean
+): { section: HTMLElement; body: HTMLElement } {
+  const section = makeEl(
+    doc,
+    'div',
+    `tg-ctx-details tg-ctx-agent-section ${defaultOpen ? '' : 'tg-ctx-is-collapsed'}`.trim()
+  );
+  section.setAttribute('data-tg-agent-section', key);
+
+  const toggleBtn = makeEl(doc, 'button', 'tg-ctx-details-toggle tg-ctx-agent-section-toggle') as HTMLButtonElement;
+  toggleBtn.type = 'button';
+  toggleBtn.setAttribute('aria-expanded', defaultOpen ? 'true' : 'false');
+
+  const left = makeEl(doc, 'span', 'tg-ctx-agent-section-head-left');
+  const chevron = makeCtxIconSpan(doc, 'chevronDown', 13);
+  chevron.classList.add('tg-ctx-agent-chevron');
+  left.appendChild(chevron);
+  left.appendChild(makeEl(doc, 'span', 'tg-ctx-agent-section-title', title));
+  toggleBtn.appendChild(left);
+
+  if (badgeText) {
+    toggleBtn.appendChild(makeEl(doc, 'span', 'tg-ctx-badge tg-ctx-agent-section-badge', badgeText));
+  }
+
+  const body = makeEl(doc, 'div', 'tg-ctx-details-body tg-ctx-agent-section-body');
+  body.hidden = !defaultOpen;
+
+  toggleBtn.addEventListener('click', () => {
+    const nextExpanded = body.hidden;
+    body.hidden = !nextExpanded;
+    toggleBtn.setAttribute('aria-expanded', nextExpanded ? 'true' : 'false');
+    section.classList.toggle('tg-ctx-is-collapsed', !nextExpanded);
+  });
+
+  section.appendChild(toggleBtn);
+  section.appendChild(body);
+  return { section, body };
+}
+
+function inspectorRoleCls(kind: FleetMemberKind): string {
+  if (kind === 'root') return 'tg-ctx-agent-role-root';
+  if (kind === 'swarm_worker') return 'tg-ctx-agent-role-worker';
+  if (kind === 'monitor') return 'tg-ctx-agent-role-monitor';
+  if (kind === 'narrator') return 'tg-ctx-agent-role-narrator';
+  return 'tg-ctx-agent-role-subagent';
+}
+
+function inspectorStatusCls(key: 'running' | 'idle' | 'killed'): string {
+  if (key === 'running') return 'tg-ctx-agent-status-running';
+  if (key === 'killed') return 'tg-ctx-agent-status-killed';
+  return 'tg-ctx-agent-status-idle';
+}
+
+function inspectorMsgKindCls(kind: FleetMessageEvent['kind']): string {
+  if (kind === 'swarm_add') return 'tg-ctx-badge-primary';
+  if (kind === 'swarm_post') return 'tg-ctx-badge-ok';
+  if (kind === 'invoke_subagent') return 'tg-ctx-badge-violet';
+  if (kind === 'send_message') return 'tg-ctx-badge-cyan';
+  return 'tg-ctx-badge-warn';
+}
+
+/**
+ * 渲染完整可复用的单成员检视面板（纯 DOM 构建，供编队内嵌展开与右侧停靠抽屉共用）
+ */
+export function renderAgentInspector(doc: Document, opts: AgentInspectorOptions): HTMLElement {
+  const member = opts.member;
+  const tasks = Array.isArray(opts.tasks) ? opts.tasks : [];
+  const messages = Array.isArray(opts.messages) ? opts.messages : [];
+  const recentSteps = Array.isArray(opts.recentSteps) ? opts.recentSteps : [];
+  const recentEvents = Array.isArray(opts.recentEvents) ? opts.recentEvents : [];
+
+  const displayName = memberDisplayName(member);
+  const role = roleInfo(member.kind);
+  const st = memberStatusInfo(member);
+  const unpricedCalls = Math.max(0, Math.round(toSafeNum(member.unpricedCalls, 0)));
+  const isTruncated = Boolean(member.dataTruncated);
+
+  const root = makeEl(doc, 'div', 'tg-ctx-agent-inspector');
+  root.setAttribute('data-member-id', member.conversationId);
+
+  // 1. 头部：身份信息、徽标与跨视图跳转按钮
+  const head = makeEl(doc, 'div', 'tg-ctx-agent-head');
+  const identity = makeEl(doc, 'div', 'tg-ctx-agent-identity');
+
+  const titleRow = makeEl(doc, 'div', 'tg-ctx-agent-title-row');
+  titleRow.appendChild(makeEl(doc, 'div', 'tg-ctx-agent-name', displayName));
+  if (member.isSelf) {
+    titleRow.appendChild(makeEl(doc, 'span', 'tg-ctx-badge tg-ctx-badge-primary', '当前会话'));
+  }
+  titleRow.appendChild(makeEl(doc, 'span', `tg-ctx-badge ${inspectorRoleCls(member.kind)}`, role.label));
+
+  const statusBadge = makeEl(doc, 'span', `tg-ctx-badge ${inspectorStatusCls(st.key)}`);
+  if (st.key === 'running') {
+    statusBadge.appendChild(makeEl(doc, 'span', 'tg-ctx-agent-pulse'));
+  }
+  statusBadge.appendChild(makeEl(doc, 'span', '', st.label));
+  titleRow.appendChild(statusBadge);
+  identity.appendChild(titleRow);
+
+  const metaRow = makeEl(doc, 'div', 'tg-ctx-agent-meta-row');
+  metaRow.appendChild(
+    makeEl(doc, 'span', 'tg-ctx-agent-model tg-ctx-mono', member.modelLabel || member.model || '未知模型')
+  );
+  metaRow.appendChild(makeEl(doc, 'span', 'tg-ctx-agent-cid tg-ctx-mono', member.conversationId));
+  if (unpricedCalls > 0) {
+    const unpricedBadge = makeEl(
+      doc,
+      'span',
+      'tg-ctx-badge tg-ctx-badge-warn tg-ctx-agent-flag',
+      `未定价 · ${unpricedCalls} 次`
+    );
+    unpricedBadge.setAttribute('data-tg-agent-badge', 'unpriced');
+    unpricedBadge.title = `存在 ${unpricedCalls} 次调用使用未定价模型，成本仅统计已定价部分`;
+    metaRow.appendChild(unpricedBadge);
+  }
+  if (isTruncated) {
+    const truncBadge = makeEl(
+      doc,
+      'span',
+      'tg-ctx-badge tg-ctx-badge-warn tg-ctx-agent-flag',
+      '数据已裁剪'
+    );
+    truncBadge.setAttribute('data-tg-agent-badge', 'truncated');
+    truncBadge.title = '受安全预算或单行大小上限限制，部分预览或早期消息已裁剪';
+    metaRow.appendChild(truncBadge);
+  }
+  identity.appendChild(metaRow);
+
+  const actions = makeEl(doc, 'div', 'tg-ctx-agent-actions');
+  const contextBtn = makeEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm') as HTMLButtonElement;
+  contextBtn.type = 'button';
+  contextBtn.setAttribute('data-tg-ctx-agent-action', 'open-context');
+  const hasContextCallback = typeof opts.onOpenContextTab === 'function';
+  contextBtn.disabled = !hasContextCallback;
+  if (!hasContextCallback) {
+    contextBtn.title = '当前入口未提供上下文页签切换回调';
+  }
+  contextBtn.appendChild(makeCtxIconSpan(doc, 'context', 12));
+  contextBtn.appendChild(makeEl(doc, 'span', '', '查看上下文'));
+  contextBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    opts.onOpenContextTab?.(member.conversationId);
+  });
+
+  const jumpBtn = makeEl(
+    doc,
+    'button',
+    'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-primary'
+  ) as HTMLButtonElement;
+  jumpBtn.type = 'button';
+  jumpBtn.setAttribute('data-tg-ctx-agent-action', 'jump-session');
+  const hasJumpCallback = typeof opts.onJumpSession === 'function';
+  jumpBtn.disabled = Boolean(member.isSelf) || !hasJumpCallback;
+  if (member.isSelf) {
+    jumpBtn.title = '当前已在目标会话中';
+  } else if (!hasJumpCallback) {
+    jumpBtn.title = '当前入口未提供会话跳转回调';
+  }
+  jumpBtn.appendChild(makeCtxIconSpan(doc, 'jump', 12));
+  jumpBtn.appendChild(makeEl(doc, 'span', '', '跳转会话'));
+  jumpBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (member.isSelf) return;
+    opts.onJumpSession?.(member.conversationId);
+  });
+
+  actions.appendChild(contextBtn);
+  actions.appendChild(jumpBtn);
+  head.appendChild(identity);
+  head.appendChild(actions);
+  root.appendChild(head);
+
+  // 2. 关键指标网格
+  const metricsGrid = makeEl(doc, 'div', 'tg-ctx-agent-metrics');
+
+  const rawFillPct = member.contextFillPct !== null && member.contextFillPct !== undefined
+    ? Number(member.contextFillPct)
+    : NaN;
+  const fillPct = Number.isFinite(rawFillPct)
+    ? Math.min(100, Math.max(0, rawFillPct))
+    : null;
+  const ctxCell = makeEl(doc, 'div', 'tg-ctx-agent-metric tg-ctx-agent-metric-wide');
+  const ctxHead = makeEl(doc, 'div', 'tg-ctx-agent-metric-head');
+  ctxHead.appendChild(makeEl(doc, 'span', 'tg-ctx-agent-metric-label', '上下文水位'));
+  const ctxMax = Math.max(0, toSafeNum(member.contextMaxTokens, 0));
+  const ctxText = fillPct !== null
+    ? `${fillPct.toFixed(1)}%` + (ctxMax > 0
+      ? ` (${formatTokens(member.ctxTokens)}/${formatTokens(ctxMax)})`
+      : '')
+    : '--';
+  ctxHead.appendChild(makeEl(doc, 'span', 'tg-ctx-agent-metric-val tg-ctx-mono', ctxText));
+  const ctxTrack = makeEl(doc, 'div', 'tg-ctx-agent-ctx-track');
+  const ctxFillCls = fillPct !== null && fillPct >= 88
+    ? 'tg-ctx-is-danger'
+    : (fillPct !== null && fillPct >= 72 ? 'tg-ctx-is-warn' : '');
+  const ctxFill = makeEl(doc, 'div', `tg-ctx-agent-ctx-fill ${ctxFillCls}`.trim());
+  ctxFill.style.width = fillPct !== null ? `${fillPct.toFixed(1)}%` : '0%';
+  ctxTrack.appendChild(ctxFill);
+  ctxCell.appendChild(ctxHead);
+  ctxCell.appendChild(ctxTrack);
+  metricsGrid.appendChild(ctxCell);
+
+  const stepsCount = Math.max(0, Math.round(toSafeNum(member.stepsCount, 0)));
+  const turnsCount = Math.max(0, Math.round(toSafeNum(member.turnsCount, 0)));
+  const unexpectedDrops = Math.max(0, Math.round(toSafeNum(member.unexpectedDrops, 0)));
+
+  const metricPairs: Array<{ label: string; value: string; sub?: string; toneCls?: string }> = [
+    { label: '缓存命中率', value: formatPct(member.cacheHitRatePct) },
+    {
+      label: '估算成本',
+      value: formatUsd(member.estimatedCostUsd),
+      sub: unpricedCalls > 0 ? `含 ${unpricedCalls} 次未定价调用` : undefined
+    },
+    { label: '步数 / 轮次', value: `${stepsCount} / ${turnsCount}` },
+    { label: '活跃时长', value: formatDuration(member.activeDurationMs) },
+    {
+      label: '异常掉缓存',
+      value: `${unexpectedDrops} 次`,
+      toneCls: unexpectedDrops > 0 ? 'tg-ctx-is-warn' : ''
+    }
+  ];
+
+  for (const item of metricPairs) {
+    const cell = makeEl(doc, 'div', `tg-ctx-agent-metric ${item.toneCls || ''}`.trim());
+    cell.appendChild(makeEl(doc, 'div', 'tg-ctx-agent-metric-label', item.label));
+    cell.appendChild(makeEl(doc, 'div', 'tg-ctx-agent-metric-val tg-ctx-num', item.value));
+    if (item.sub) {
+      cell.appendChild(makeEl(doc, 'div', 'tg-ctx-agent-metric-sub', item.sub));
+    }
+    metricsGrid.appendChild(cell);
+  }
+  root.appendChild(metricsGrid);
+
+  // 3. 可折叠区块
+  const sectionsWrap = makeEl(doc, 'div', 'tg-ctx-agent-sections');
+
+  // 3.1 初始任务提示
+  const promptText = String(member.initialPromptPreview || '').trim();
+  const promptSec = createAgentCollapsibleSection(
+    doc,
+    'initial-prompt',
+    '初始任务提示',
+    promptText ? `${promptText.length} 字` : (isTruncated ? '已裁剪' : '暂无'),
+    Boolean(promptText)
+  );
+  if (promptText) {
+    promptSec.body.appendChild(makeEl(doc, 'div', 'tg-ctx-agent-preview-text', promptText));
+  } else {
+    promptSec.body.appendChild(
+      makeEl(
+        doc,
+        'div',
+        'tg-ctx-agent-empty',
+        isTruncated ? '受安全预算限制，初始任务提示已裁剪，可跳转目标会话查看完整记录。' : '暂无初始任务提示记录。'
+      )
+    );
+  }
+  sectionsWrap.appendChild(promptSec.section);
+
+  // 3.2 最新回复摘要
+  const replyText = String(member.lastReplyPreview || '').trim();
+  const replySec = createAgentCollapsibleSection(
+    doc,
+    'last-reply',
+    '最新回复摘要',
+    replyText ? `${replyText.length} 字` : (isTruncated ? '已裁剪' : '暂无'),
+    Boolean(replyText)
+  );
+  if (replyText) {
+    replySec.body.appendChild(makeEl(doc, 'div', 'tg-ctx-agent-preview-text', replyText));
+  } else {
+    replySec.body.appendChild(
+      makeEl(
+        doc,
+        'div',
+        'tg-ctx-agent-empty',
+        isTruncated ? '受安全预算限制，最新回复摘要已裁剪，可跳转目标会话查看完整记录。' : '暂无最新回复摘要记录。'
+      )
+    );
+  }
+  sectionsWrap.appendChild(replySec.section);
+
+  // 3.3 归属任务（含 writeScopes 与状态）
+  const tasksSec = createAgentCollapsibleSection(
+    doc,
+    'tasks',
+    '归属任务',
+    `${tasks.length} 项`,
+    tasks.length > 0
+  );
+  if (tasks.length === 0) {
+    tasksSec.body.appendChild(makeEl(doc, 'div', 'tg-ctx-agent-empty', '当前成员暂无关联任务记录。'));
+  } else {
+    const taskList = makeEl(doc, 'div', 'tg-ctx-agent-task-list');
+    for (const task of tasks) {
+      const tst = taskStatusInfo(task.status);
+      const srcKind = resolveTaskSourceKind(task);
+      const tRow = makeEl(doc, 'div', 'tg-ctx-agent-task-item');
+      tRow.setAttribute('data-tg-agent-task-id', task.id);
+
+      const tHead = makeEl(doc, 'div', 'tg-ctx-agent-task-head');
+      const tTitleWrap = makeEl(doc, 'div', 'tg-ctx-agent-task-title-wrap');
+      tTitleWrap.appendChild(makeEl(doc, 'span', 'tg-ctx-agent-task-title', task.title || task.id));
+      tTitleWrap.appendChild(makeEl(doc, 'span', 'tg-ctx-badge tg-ctx-mono', task.id));
+      tTitleWrap.appendChild(
+        makeEl(
+          doc,
+          'span',
+          `tg-ctx-badge ${srcKind === 'delegation' ? 'tg-ctx-task-source-delegation' : 'tg-ctx-task-source-swarm'}`,
+          taskSourceLabel(srcKind)
+        )
+      );
+      const taskStep = parseStepIndex(task.stepIndex);
+      if (taskStep !== null) {
+        tTitleWrap.appendChild(makeEl(doc, 'span', 'tg-ctx-badge tg-ctx-mono', `#${taskStep}`));
+      }
+      tHead.appendChild(tTitleWrap);
+
+      const tStatusCls = tst.filterKey === 'done'
+        ? 'tg-ctx-badge-ok'
+        : (tst.filterKey === 'in_progress' ? 'tg-ctx-badge-primary' : 'tg-ctx-badge-muted');
+      tHead.appendChild(makeEl(doc, 'span', `tg-ctx-badge ${tStatusCls}`, tst.label));
+      tRow.appendChild(tHead);
+
+      const scopes = Array.isArray(task.writeScopes)
+        ? task.writeScopes.map((s) => String(s || '').trim()).filter(Boolean)
+        : [];
+      if (scopes.length > 0) {
+        const scopeWrap = makeEl(doc, 'div', 'tg-ctx-task-scopes');
+        scopeWrap.appendChild(makeEl(doc, 'span', 'tg-ctx-task-scopes-label', '写入范围：'));
+        for (const sc of scopes) {
+          scopeWrap.appendChild(makeEl(doc, 'span', 'tg-ctx-scope-pill tg-ctx-mono', sc));
+        }
+        tRow.appendChild(scopeWrap);
+      }
+
+      if (task.detail) {
+        tRow.appendChild(makeEl(doc, 'div', 'tg-ctx-agent-task-detail', task.detail));
+      }
+      taskList.appendChild(tRow);
+    }
+    tasksSec.body.appendChild(taskList);
+  }
+  sectionsWrap.appendChild(tasksSec.section);
+
+  // 3.4 最近跨 Agent 通信（最新 8 条）
+  const sortedMsgs = [...messages].sort((a, b) => (b.tsMs || 0) - (a.tsMs || 0));
+  const latestMsgs = sortedMsgs.slice(0, 8);
+  const msgBadge = sortedMsgs.length > 8
+    ? `最新 ${latestMsgs.length} / 共 ${sortedMsgs.length} 条`
+    : `${latestMsgs.length} 条`;
+  const msgsSec = createAgentCollapsibleSection(
+    doc,
+    'messages',
+    '最近跨 Agent 通信',
+    msgBadge,
+    latestMsgs.length > 0
+  );
+  if (latestMsgs.length === 0) {
+    msgsSec.body.appendChild(makeEl(doc, 'div', 'tg-ctx-agent-empty', '暂无与该成员相关的跨 Agent 通信记录。'));
+  } else {
+    const msgList = makeEl(doc, 'div', 'tg-ctx-agent-msg-list');
+    for (const msg of latestMsgs) {
+      const dir = resolveMessageDirection(msg, member);
+      const kindInfo = messageKindInfo(msg.kind);
+      const mItem = makeEl(doc, 'div', 'tg-ctx-agent-msg-item');
+      mItem.setAttribute('data-tg-agent-msg-id', msg.id);
+      mItem.setAttribute('data-tg-agent-msg-dir', dir.kind);
+
+      const mHead = makeEl(doc, 'div', 'tg-ctx-agent-msg-head');
+      const mLeft = makeEl(doc, 'div', 'tg-ctx-agent-msg-meta');
+      mLeft.appendChild(makeEl(doc, 'span', 'tg-ctx-mono tg-ctx-agent-msg-time', formatTime(msg.tsMs)));
+      mLeft.appendChild(makeEl(doc, 'span', `tg-ctx-badge ${dir.cls}`, dir.label));
+      mLeft.appendChild(makeEl(doc, 'span', `tg-ctx-badge ${inspectorMsgKindCls(msg.kind)}`, kindInfo.label));
+      mLeft.appendChild(makeEl(doc, 'span', 'tg-ctx-agent-msg-route', dir.routeText));
+      mHead.appendChild(mLeft);
+
+      if (msg.stepIndex !== null && msg.stepIndex !== undefined) {
+        mHead.appendChild(makeEl(doc, 'span', 'tg-ctx-badge tg-ctx-mono', `#${msg.stepIndex}`));
+      }
+      mItem.appendChild(mHead);
+      mItem.appendChild(makeEl(doc, 'div', 'tg-ctx-agent-msg-summary', msg.summary || '--'));
+      msgList.appendChild(mItem);
+    }
+    msgsSec.body.appendChild(msgList);
+  }
+  sectionsWrap.appendChild(msgsSec.section);
+
+  // 3.5 可选：最近步骤与事件（供停靠侧栏抽屉传入单会话明细时复用）
+  if (recentSteps.length > 0 || recentEvents.length > 0) {
+    const totalCount = recentSteps.length + recentEvents.length;
+    const seSec = createAgentCollapsibleSection(
+      doc,
+      'steps-events',
+      '最近步骤与事件',
+      `${totalCount} 条`,
+      true
+    );
+
+    if (recentEvents.length > 0) {
+      const evtGroup = makeEl(doc, 'div', 'tg-ctx-agent-subblock');
+      evtGroup.appendChild(makeEl(doc, 'div', 'tg-ctx-agent-subblock-title', `上下文事件 (${recentEvents.length})`));
+      const evtList = makeEl(doc, 'div', 'tg-ctx-agent-msg-list');
+      const shownEvents = recentEvents.slice(-8).reverse();
+      for (const evt of shownEvents) {
+        const sevCls = evt.severity === 'danger'
+          ? 'tg-ctx-badge-danger'
+          : (evt.severity === 'warn' ? 'tg-ctx-badge-warn' : 'tg-ctx-badge-muted');
+        const eRow = makeEl(doc, 'div', 'tg-ctx-agent-event-row');
+        const eHead = makeEl(doc, 'div', 'tg-ctx-agent-msg-head');
+        const eLeft = makeEl(doc, 'div', 'tg-ctx-agent-msg-meta');
+        eLeft.appendChild(makeEl(doc, 'span', `tg-ctx-badge ${sevCls}`, evt.label || evt.type));
+        if (evt.tsMs > 0) {
+          eLeft.appendChild(makeEl(doc, 'span', 'tg-ctx-mono tg-ctx-agent-msg-time', formatTime(evt.tsMs)));
+        }
+        eHead.appendChild(eLeft);
+        if (evt.stepIndex !== null && evt.stepIndex !== undefined) {
+          eHead.appendChild(makeEl(doc, 'span', 'tg-ctx-badge tg-ctx-mono', `#${evt.stepIndex}`));
+        }
+        eRow.appendChild(eHead);
+        eRow.appendChild(makeEl(doc, 'div', 'tg-ctx-agent-msg-summary', evt.summary || '--'));
+        evtList.appendChild(eRow);
+      }
+      evtGroup.appendChild(evtList);
+      seSec.body.appendChild(evtGroup);
+    }
+
+    if (recentSteps.length > 0) {
+      const stepGroup = makeEl(doc, 'div', 'tg-ctx-agent-subblock');
+      stepGroup.appendChild(makeEl(doc, 'div', 'tg-ctx-agent-subblock-title', `最近步骤 (${recentSteps.length})`));
+      const stepList = makeEl(doc, 'div', 'tg-ctx-agent-msg-list');
+      const shownSteps = recentSteps.slice(-10).reverse();
+      for (const step of shownSteps) {
+        const sRow = makeEl(doc, 'div', 'tg-ctx-agent-step-row');
+        const sHead = makeEl(doc, 'div', 'tg-ctx-agent-msg-head');
+        const sLeft = makeEl(doc, 'div', 'tg-ctx-agent-msg-meta');
+        sLeft.appendChild(makeEl(doc, 'span', 'tg-ctx-badge tg-ctx-mono', `#${step.stepIndex}`));
+        sLeft.appendChild(makeEl(doc, 'span', 'tg-ctx-badge tg-ctx-badge-muted', step.role || step.category));
+        if (step.hasError) {
+          sLeft.appendChild(makeEl(doc, 'span', 'tg-ctx-badge tg-ctx-badge-danger', '错误'));
+        }
+        sHead.appendChild(sLeft);
+        if (step.estimatedTokens > 0) {
+          sHead.appendChild(
+            makeEl(doc, 'span', 'tg-ctx-mono tg-ctx-agent-msg-time', `${formatTokens(step.estimatedTokens)} tok`)
+          );
+        }
+        sRow.appendChild(sHead);
+        sRow.appendChild(
+          makeEl(doc, 'div', 'tg-ctx-agent-msg-summary', step.title || step.preview || step.stepType || '--')
+        );
+        stepList.appendChild(sRow);
+      }
+      stepGroup.appendChild(stepList);
+      seSec.body.appendChild(stepGroup);
+    }
+
+    sectionsWrap.appendChild(seSec.section);
+  }
+
+  root.appendChild(sectionsWrap);
+  return root;
+}
+
 export function mountSessionFleetView(
   container: HTMLElement,
   options: SessionFleetViewOptions
@@ -561,6 +1462,10 @@ export function mountSessionFleetView(
   // 实时推送与交互状态
   let liveById = new Map<string, LiveConversationSummary>();
   let focusedMemberId = '';
+  let inlineInspectorCollapsed = false;
+  let lastInlineInspectorMemberId = '';
+  const inlineSectionStates = new Map<string, boolean>();
+  let focusedTaskId = '';
   let hoveredMemberId = '';
   let laneSortOrder: LaneSortOrder = 'asc';
   let laneSearchQuery = '';
@@ -579,11 +1484,13 @@ export function mountSessionFleetView(
   let summaryRefs: SummaryDomRef | null = null;
   let activeTreeEl: HTMLElement | null = null;
   let activeEdgeSvg: Element | null = null;
+  let inlineInspectorSlot: HTMLElement | null = null;
   let activeMemberMap = new Map<string, FleetMemberNode>();
   let activeChildrenById = new Map<string, string[]>();
   let activeParentById = new Map<string, string>();
   let activeEdges: FleetEdge[] = [];
   let activeTiers: Array<{ depth: number; members: FleetMemberNode[] }> = [];
+  let activeTaskScope: TaskFocusScope | null = null;
   let pendingRafId: number | null = null;
   let resizeObserver: ResizeObserver | null = null;
   let winResizeBound = false;
@@ -728,7 +1635,8 @@ export function mountSessionFleetView(
       totalTokens: toSafeNum(data.summary?.totalTokens, 0),
       totalCostUsd: toSafeNum(data.summary?.totalCostUsd, 0),
       avgCacheHitRatePct:
-        data.summary?.avgCacheHitRatePct !== undefined ? data.summary.avgCacheHitRatePct : null
+        data.summary?.avgCacheHitRatePct !== undefined ? data.summary.avgCacheHitRatePct : null,
+      dataTruncated: Boolean(data.dataTruncated || data.summary?.dataTruncated)
     };
 
     // 父子图关系
@@ -882,17 +1790,36 @@ export function mountSessionFleetView(
     });
   }
 
+  function computeActiveTaskScope(model: EffectiveModel | null): TaskFocusScope | null {
+    if (!model || !focusedTaskId) return null;
+    const task = model.tasks.find((t) => t.id === focusedTaskId);
+    if (!task) return null;
+    const rootId = String(
+      data?.rootConversationId ||
+      model.members.find((m) => m.isRoot)?.conversationId ||
+      ''
+    ).trim();
+    return resolveTaskFocusScope(task, model, rootId);
+  }
+
   function applyNetworkHighlights(): void {
     const highlightTarget = hoveredMemberId || focusedMemberId;
     const lineage = highlightTarget ? getLineageIds(highlightTarget) : null;
+    const taskMembers = !lineage && activeTaskScope ? activeTaskScope.memberIds : null;
 
     for (const [cid, ref] of cardRefs.entries()) {
       const isFocused = focusedMemberId === cid;
-      const isLineage = Boolean(lineage && lineage.has(cid));
-      const isDimmed = Boolean(lineage && !lineage.has(cid));
+      const isTaskOwner = Boolean(activeTaskScope && activeTaskScope.ownerMemberId === cid);
+      const isLineage = Boolean(
+        (lineage && lineage.has(cid)) || (taskMembers && taskMembers.has(cid))
+      );
+      const isDimmed = Boolean(
+        (lineage && !lineage.has(cid)) || (taskMembers && !taskMembers.has(cid))
+      );
       ref.cardEl.classList.toggle('is-focused', isFocused);
       ref.cardEl.classList.toggle('is-lineage', isLineage);
       ref.cardEl.classList.toggle('is-dimmed', isDimmed);
+      ref.cardEl.classList.toggle('tg-ctx-is-task-owner', isTaskOwner);
       ref.cardEl.setAttribute('aria-pressed', isFocused ? 'true' : 'false');
     }
 
@@ -900,9 +1827,13 @@ export function mountSessionFleetView(
       const inLineage = Boolean(
         lineage && lineage.has(edgeRef.fromId) && lineage.has(edgeRef.toId)
       );
-      const isDimmed = Boolean(lineage && !inLineage);
+      const inTask = Boolean(
+        taskMembers && taskMembers.has(edgeRef.fromId) && taskMembers.has(edgeRef.toId)
+      );
+      const isActive = inLineage || inTask;
+      const isDimmed = Boolean((lineage && !inLineage) || (taskMembers && !inTask));
       const classes = ['tg-fleet-edge', edgeRef.kind === 'message' ? 'is-message' : 'is-spawn'];
-      if (inLineage) classes.push('is-active');
+      if (isActive) classes.push('is-active');
       if (isDimmed) classes.push('is-dimmed');
       edgeRef.el.setAttribute('class', classes.join(' '));
     }
@@ -1085,13 +2016,11 @@ export function mountSessionFleetView(
     }
   }
 
-  function setFocusedMember(memberId: string): void {
-    const clean = String(memberId || '').trim();
-    focusedMemberId = focusedMemberId === clean ? '' : clean;
-    const model = computeEffectiveModel();
-    if (!model) return;
+  function syncFocusedViews(model: EffectiveModel): void {
+    activeTaskScope = computeActiveTaskScope(model);
     renderHeader(model);
     applyNetworkHighlights();
+    renderInlineInspector(model);
     renderSwimlanesBody(model);
     renderTasksToolbar(model);
     renderTasksBody(model);
@@ -1099,18 +2028,43 @@ export function mountSessionFleetView(
     renderInspectorBody(model);
   }
 
+  function setFocusedMember(memberId: string): void {
+    const clean = String(memberId || '').trim();
+    const nextFocused = focusedMemberId === clean ? '' : clean;
+    if (nextFocused !== lastInlineInspectorMemberId) {
+      inlineSectionStates.clear();
+    }
+    focusedMemberId = nextFocused;
+    inlineInspectorCollapsed = false;
+    const model = computeEffectiveModel();
+    if (!model) return;
+    syncFocusedViews(model);
+  }
+
   function clearFocus(): void {
     if (!focusedMemberId) return;
     focusedMemberId = '';
+    inlineInspectorCollapsed = false;
+    inlineSectionStates.clear();
     const model = computeEffectiveModel();
     if (!model) return;
-    renderHeader(model);
-    applyNetworkHighlights();
-    renderSwimlanesBody(model);
-    renderTasksToolbar(model);
-    renderTasksBody(model);
-    renderInspectorPills(model);
-    renderInspectorBody(model);
+    syncFocusedViews(model);
+  }
+
+  function setFocusedTask(taskId: string): void {
+    const clean = String(taskId || '').trim();
+    focusedTaskId = focusedTaskId === clean ? '' : clean;
+    const model = computeEffectiveModel();
+    if (!model) return;
+    syncFocusedViews(model);
+  }
+
+  function clearTaskFocus(): void {
+    if (!focusedTaskId) return;
+    focusedTaskId = '';
+    const model = computeEffectiveModel();
+    if (!model) return;
+    syncFocusedViews(model);
   }
 
   /* --------------------------------------------------------------------------
@@ -1174,6 +2128,21 @@ export function mountSessionFleetView(
       clearBtn.addEventListener('click', () => clearFocus());
       focusPill.appendChild(clearBtn);
       actions.appendChild(focusPill);
+    }
+
+    if (model && focusedTaskId) {
+      const focusedTask = model.tasks.find((t) => t.id === focusedTaskId);
+      if (focusedTask) {
+        const taskPill = makeEl(doc, 'div', 'tg-ctx-task-focus-pill');
+        taskPill.setAttribute('data-tg-fleet-task-pill', focusedTask.id);
+        taskPill.appendChild(makeEl(doc, 'span', '', `聚焦任务：${focusedTask.title || focusedTask.id}`));
+        const clearTaskBtn = makeEl(doc, 'button', 'tg-ctx-task-focus-clear', '清除任务聚焦') as HTMLButtonElement;
+        clearTaskBtn.type = 'button';
+        clearTaskBtn.setAttribute('data-tg-fleet-action', 'clear-task-focus');
+        clearTaskBtn.addEventListener('click', () => clearTaskFocus());
+        taskPill.appendChild(clearTaskBtn);
+        actions.appendChild(taskPill);
+      }
     }
 
     const refreshBtn = makeEl(doc, 'button', 'tg-fleet-btn tg-fleet-btn-sm') as HTMLButtonElement;
@@ -1262,6 +2231,24 @@ export function mountSessionFleetView(
       runningValEl,
       idleKilledEl
     };
+
+    const isDataTruncated = Boolean(
+      data?.dataTruncated || data?.summary?.dataTruncated || model.summary.dataTruncated
+    );
+    if (isDataTruncated) {
+      const truncBanner = makeEl(doc, 'div', 'tg-ctx-fleet-truncation-banner');
+      truncBanner.setAttribute('data-tg-fleet-truncated', 'true');
+      truncBanner.appendChild(makeCtxIconSpan(doc, 'info', 13));
+      truncBanner.appendChild(
+        makeEl(
+          doc,
+          'span',
+          'tg-ctx-fleet-truncation-text',
+          '超大编队已按 4MB 安全预算窗口化展示最新协作记录，统计汇总仍覆盖已扫描成员'
+        )
+      );
+      headerSlot.appendChild(truncBanner);
+    }
   }
 
   function renderWarnBanner(): void {
@@ -1359,18 +2346,45 @@ export function mountSessionFleetView(
         makeEl(doc, 'span', 'tg-fleet-badge is-drop', `异常掉缓存 x${member.unexpectedDrops}`)
       );
     }
+    const unpricedCalls = Math.max(0, Math.round(toSafeNum(member.unpricedCalls, 0)));
+    if (unpricedCalls > 0) {
+      const unpricedBadge = makeEl(
+        doc,
+        'span',
+        'tg-ctx-badge tg-ctx-badge-warn tg-ctx-member-flag',
+        `未定价 x${unpricedCalls}`
+      );
+      unpricedBadge.setAttribute('data-tg-member-flag', 'unpriced');
+      unpricedBadge.title = `存在 ${unpricedCalls} 次调用使用未定价模型`;
+      metaRow.appendChild(unpricedBadge);
+    }
+    if (member.dataTruncated) {
+      const truncBadge = makeEl(
+        doc,
+        'span',
+        'tg-ctx-badge tg-ctx-badge-muted tg-ctx-member-flag',
+        '数据已裁剪'
+      );
+      truncBadge.setAttribute('data-tg-member-flag', 'truncated');
+      truncBadge.title = '受安全预算或单行大小上限限制，部分预览或早期消息已裁剪';
+      metaRow.appendChild(truncBadge);
+    }
     card.appendChild(metaRow);
 
     // 上下文水位条与百分比
-    const fillPct = member.contextFillPct !== null && member.contextFillPct !== undefined
-      ? Math.min(100, Math.max(0, Number(member.contextFillPct)))
+    const rawFillPct = member.contextFillPct !== null && member.contextFillPct !== undefined
+      ? Number(member.contextFillPct)
+      : NaN;
+    const fillPct = Number.isFinite(rawFillPct)
+      ? Math.min(100, Math.max(0, rawFillPct))
       : null;
     const meterWrap = makeEl(doc, 'div', 'tg-fleet-ctx-meter');
     const meterHead = makeEl(doc, 'div', 'tg-fleet-ctx-meter-head');
     meterHead.appendChild(makeEl(doc, 'span', '', '上下文水位'));
+    const ctxMax = Math.max(0, toSafeNum(member.contextMaxTokens, 0));
     const pctText = fillPct !== null
-      ? `${fillPct.toFixed(1)}%` + (member.contextMaxTokens > 0
-        ? ` (${formatTokens(member.ctxTokens)}/${formatTokens(member.contextMaxTokens)})`
+      ? `${fillPct.toFixed(1)}%` + (ctxMax > 0
+        ? ` (${formatTokens(member.ctxTokens)}/${formatTokens(ctxMax)})`
         : '')
       : '--';
     meterHead.appendChild(makeEl(doc, 'span', 'tg-fleet-mono', pctText));
@@ -1480,12 +2494,172 @@ export function mountSessionFleetView(
     return card;
   }
 
+  function applyInlineSectionStates(containerEl: HTMLElement, states: Map<string, boolean>): void {
+    if (states.size === 0) return;
+    const secs = containerEl.querySelectorAll('[data-tg-agent-section]');
+    for (const sec of secs) {
+      const key = sec.getAttribute('data-tg-agent-section');
+      if (!key || !states.has(key)) continue;
+      const expanded = Boolean(states.get(key));
+      const toggle = sec.querySelector('.tg-ctx-agent-section-toggle');
+      const body = sec.querySelector('.tg-ctx-agent-section-body') as HTMLElement | null;
+      if (toggle) toggle.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+      if (body) body.hidden = !expanded;
+      sec.classList.toggle('tg-ctx-is-collapsed', !expanded);
+    }
+  }
+
+  function renderInlineInspector(model: EffectiveModel): void {
+    if (!inlineInspectorSlot) return;
+    clearNode(inlineInspectorSlot);
+
+    if (!focusedMemberId) {
+      lastInlineInspectorMemberId = '';
+      return;
+    }
+    const member = model.memberMap.get(focusedMemberId);
+    if (!member) {
+      lastInlineInspectorMemberId = '';
+      return;
+    }
+
+    const displayName = memberDisplayName(member);
+    const isCurrent = Boolean(member.isSelf || member.conversationId === currentConvId);
+
+    if (inlineInspectorCollapsed) {
+      const collapsedBar = makeEl(doc, 'div', 'tg-ctx-fleet-inline-collapsed');
+      collapsedBar.setAttribute('data-tg-fleet-inline-collapsed', member.conversationId);
+      collapsedBar.appendChild(
+        makeEl(doc, 'span', 'tg-ctx-fleet-inline-bar-title', `已收起成员检视：${displayName}`)
+      );
+
+      const collapsedActions = makeEl(doc, 'div', 'tg-ctx-agent-actions');
+      const expandBtn = makeEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm', '展开检视') as HTMLButtonElement;
+      expandBtn.type = 'button';
+      expandBtn.setAttribute('data-tg-fleet-action', 'inline-expand');
+      expandBtn.addEventListener('click', () => {
+        inlineInspectorCollapsed = false;
+        const latest = computeEffectiveModel();
+        if (latest) renderInlineInspector(latest);
+      });
+
+      const dockBtn = makeEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm') as HTMLButtonElement;
+      dockBtn.type = 'button';
+      dockBtn.setAttribute('data-tg-fleet-action', 'inline-dock');
+      dockBtn.disabled = typeof options.onOpenPreview !== 'function';
+      dockBtn.appendChild(makeCtxIconSpan(doc, 'preview', 12));
+      dockBtn.appendChild(makeEl(doc, 'span', '', '停靠侧栏查看'));
+      dockBtn.addEventListener('click', () => {
+        options.onOpenPreview?.({
+          kind: 'agent',
+          title: displayName,
+          conversationId: currentConvId,
+          targetConversationId: member.conversationId
+        });
+      });
+
+      collapsedActions.appendChild(expandBtn);
+      collapsedActions.appendChild(dockBtn);
+      collapsedBar.appendChild(collapsedActions);
+      inlineInspectorSlot.appendChild(collapsedBar);
+      lastInlineInspectorMemberId = member.conversationId;
+      return;
+    }
+
+    const wrap = makeEl(doc, 'div', 'tg-ctx-fleet-inline-inspector');
+    wrap.setAttribute('data-tg-fleet-inline-inspector', member.conversationId);
+
+    const bar = makeEl(doc, 'div', 'tg-ctx-fleet-inline-bar');
+    const titleBox = makeEl(doc, 'div', 'tg-ctx-fleet-inline-bar-head');
+    titleBox.appendChild(makeCtxIconSpan(doc, 'inspector', 13));
+    titleBox.appendChild(makeEl(doc, 'span', 'tg-ctx-fleet-inline-bar-title', `成员详情检视 · ${displayName}`));
+    bar.appendChild(titleBox);
+
+    const barActions = makeEl(doc, 'div', 'tg-ctx-agent-actions');
+
+    const dockBtn = makeEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm') as HTMLButtonElement;
+    dockBtn.type = 'button';
+    dockBtn.setAttribute('data-tg-fleet-action', 'inline-dock');
+    dockBtn.disabled = typeof options.onOpenPreview !== 'function';
+    dockBtn.appendChild(makeCtxIconSpan(doc, 'preview', 12));
+    dockBtn.appendChild(makeEl(doc, 'span', '', '停靠侧栏查看'));
+    dockBtn.addEventListener('click', () => {
+      options.onOpenPreview?.({
+        kind: 'agent',
+        title: displayName,
+        conversationId: currentConvId,
+        targetConversationId: member.conversationId
+      });
+    });
+
+    const jumpBtn = makeEl(
+      doc,
+      'button',
+      'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-primary'
+    ) as HTMLButtonElement;
+    jumpBtn.type = 'button';
+    jumpBtn.setAttribute('data-tg-fleet-action', 'inline-jump');
+    jumpBtn.disabled = isCurrent || typeof options.onNavigateConversation !== 'function';
+    jumpBtn.appendChild(makeCtxIconSpan(doc, 'jump', 12));
+    jumpBtn.appendChild(makeEl(doc, 'span', '', isCurrent ? '当前会话' : '跳转会话'));
+    jumpBtn.addEventListener('click', () => {
+      if (isCurrent) return;
+      options.onNavigateConversation?.(member.conversationId);
+    });
+
+    const collapseBtn = makeEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm') as HTMLButtonElement;
+    collapseBtn.type = 'button';
+    collapseBtn.setAttribute('data-tg-fleet-action', 'inline-collapse');
+    collapseBtn.appendChild(makeCtxIconSpan(doc, 'close', 12));
+    collapseBtn.appendChild(makeEl(doc, 'span', '', '一键收起'));
+    collapseBtn.addEventListener('click', () => {
+      inlineInspectorCollapsed = true;
+      const latest = computeEffectiveModel();
+      if (latest) renderInlineInspector(latest);
+    });
+
+    barActions.appendChild(dockBtn);
+    barActions.appendChild(jumpBtn);
+    barActions.appendChild(collapseBtn);
+    bar.appendChild(barActions);
+    wrap.appendChild(bar);
+
+    const memberTasks = model.tasks.filter((t) => doesTaskMatchMember(t, member, model.members));
+    const memberMessages = model.messages.filter((msg) => doesMessageMatchMember(msg, member));
+
+    const inspectorEl = renderAgentInspector(doc, {
+      member: isCurrent && !member.isSelf ? { ...member, isSelf: true } : member,
+      tasks: memberTasks,
+      messages: memberMessages,
+      onJumpSession: options.onNavigateConversation,
+      onOpenContextTab: options.onOpenContextTab
+    });
+    inspectorEl.classList.add('tg-ctx-is-compact');
+    applyInlineSectionStates(inspectorEl, inlineSectionStates);
+    for (const sec of inspectorEl.querySelectorAll('[data-tg-agent-section]')) {
+      const key = sec.getAttribute('data-tg-agent-section');
+      const toggle = sec.querySelector('.tg-ctx-agent-section-toggle');
+      if (key && toggle) {
+        toggle.addEventListener('click', () => {
+          inlineSectionStates.set(key, toggle.getAttribute('aria-expanded') === 'true');
+        });
+      }
+    }
+
+    const bodyWrap = makeEl(doc, 'div', 'tg-ctx-fleet-inline-body');
+    bodyWrap.appendChild(inspectorEl);
+    wrap.appendChild(bodyWrap);
+    inlineInspectorSlot.appendChild(wrap);
+    lastInlineInspectorMemberId = member.conversationId;
+  }
+
   function renderNetworkSection(model: EffectiveModel): void {
     clearNode(networkSlot);
     cardRefs.clear();
     edgeRefs.length = 0;
     activeTreeEl = null;
     activeEdgeSvg = null;
+    inlineInspectorSlot = null;
     activeTiers = [];
 
     const section = makeEl(doc, 'section', 'tg-fleet-section');
@@ -1566,11 +2740,14 @@ export function mountSessionFleetView(
 
     treeEl.appendChild(tiersContainer);
     section.appendChild(treeEl);
+    inlineInspectorSlot = makeEl(doc, 'div', 'tg-ctx-fleet-inline-slot');
+    section.appendChild(inlineInspectorSlot);
     networkSlot.appendChild(section);
 
     activeTreeEl = treeEl;
     activeEdgeSvg = edgeSvg;
     renderSvgPedigreeEdges(true);
+    renderInlineInspector(model);
     attachGeometryObservers(treeEl);
     scheduleEdgeGeometrySync();
   }
@@ -1698,13 +2875,20 @@ export function mountSessionFleetView(
   function isSwimlaneVisible(
     lane: FleetSwimlaneSpan,
     model: EffectiveModel,
-    msgsByMember: Map<string, FleetMessageEvent[]>
+    msgsByMember: Map<string, FleetMessageEvent[]>,
+    taskScope: TaskFocusScope | null = activeTaskScope
   ): boolean {
     if (focusedMemberId && lane.conversationId !== focusedMemberId) {
       return false;
     }
+    if (taskScope && !taskScope.memberIds.has(lane.conversationId)) {
+      return false;
+    }
     const member = model.memberMap.get(lane.conversationId);
-    const laneMsgs = msgsByMember.get(lane.conversationId) || [];
+    const rawLaneMsgs = msgsByMember.get(lane.conversationId) || [];
+    const laneMsgs = taskScope
+      ? rawLaneMsgs.filter((m) => taskScope.messageIds.has(m.id))
+      : rawLaneMsgs;
     if (hideQuietLanes && lane.status !== 'running' && laneMsgs.length === 0) {
       return false;
     }
@@ -1729,6 +2913,9 @@ export function mountSessionFleetView(
     if (!swimlaneBodyEl) return;
     clearNode(swimlaneBodyEl);
     laneRefs.clear();
+
+    const taskScope = computeActiveTaskScope(model);
+    activeTaskScope = taskScope;
 
     // 为每条泳道映射相关消息事件
     const msgsByMember = buildMsgsByMember(model);
@@ -1755,7 +2942,9 @@ export function mountSessionFleetView(
     const spanMs = maxMs - minMs;
 
     // 过滤与排序泳道
-    const visibleLanes = model.swimlanes.filter((lane) => isSwimlaneVisible(lane, model, msgsByMember));
+    const visibleLanes = model.swimlanes.filter((lane) =>
+      isSwimlaneVisible(lane, model, msgsByMember, taskScope)
+    );
 
     visibleLanes.sort((a, b) => {
       if (laneSortOrder === 'asc') {
@@ -1770,7 +2959,10 @@ export function mountSessionFleetView(
 
     // 顶部时间刻度尺
     const axisRow = makeEl(doc, 'div', 'tg-fleet-lane-axis');
-    axisRow.appendChild(makeEl(doc, 'span', 'tg-fleet-lane-axis-label', `成员 (${visibleLanes.length})`));
+    const axisLabelText = taskScope
+      ? `成员 (${visibleLanes.length}) · 已按任务聚焦`
+      : `成员 (${visibleLanes.length})`;
+    axisRow.appendChild(makeEl(doc, 'span', 'tg-fleet-lane-axis-label', axisLabelText));
     const axisTicks = makeEl(doc, 'div', 'tg-fleet-lane-axis-ticks');
     axisTicks.appendChild(makeEl(doc, 'span', '', formatTime(minMs)));
     axisTicks.appendChild(makeEl(doc, 'span', '', `总跨度 ${formatDuration(spanMs)}`));
@@ -1787,12 +2979,16 @@ export function mountSessionFleetView(
 
     for (const lane of visibleLanes) {
       const member = model.memberMap.get(lane.conversationId);
-      const laneMsgs = msgsByMember.get(lane.conversationId) || [];
-      const row = makeEl(
-        doc,
-        'div',
-        `tg-fleet-lane-row ${focusedMemberId === lane.conversationId ? 'is-focused' : ''}`.trim()
-      );
+      const rawLaneMsgs = msgsByMember.get(lane.conversationId) || [];
+      const laneMsgs = taskScope
+        ? rawLaneMsgs.filter((m) => taskScope.messageIds.has(m.id))
+        : rawLaneMsgs;
+      const isTaskOwnerLane = Boolean(taskScope && taskScope.ownerMemberId === lane.conversationId);
+      const rowClasses = ['tg-fleet-lane-row'];
+      if (focusedMemberId === lane.conversationId) rowClasses.push('is-focused');
+      if (taskScope) rowClasses.push('tg-ctx-is-task-lane');
+      if (isTaskOwnerLane) rowClasses.push('tg-ctx-is-task-owner');
+      const row = makeEl(doc, 'div', rowClasses.join(' '));
       row.setAttribute('data-lane-member-id', lane.conversationId);
 
       const nameCol = makeEl(doc, 'div', 'tg-fleet-lane-name-col');
@@ -1802,6 +2998,9 @@ export function mountSessionFleetView(
       nameBtn.appendChild(
         makeEl(doc, 'span', 'tg-fleet-lane-name', member ? memberDisplayName(member) : lane.agentName)
       );
+      if (isTaskOwnerLane) {
+        nameBtn.appendChild(makeEl(doc, 'span', 'tg-ctx-badge tg-ctx-badge-primary', '任务归属'));
+      }
       const laneStatus = makeEl(doc, 'span', 'tg-fleet-badge');
       fillStatusBadgeDom(laneStatus, {
         isRunning: lane.status === 'running',
@@ -1994,6 +3193,7 @@ export function mountSessionFleetView(
 
     const focusedMember = focusedMemberId ? (model.memberMap.get(focusedMemberId) || null) : null;
     const taskById = new Map<string, FleetTaskItem>(model.tasks.map((t) => [t.id, t]));
+    const scopeConflicts = detectWriteScopeConflicts(model.tasks);
     const predecessorSet = selectedTaskId
       ? new Set<string>(collectPredecessorChain(selectedTaskId, taskById))
       : new Set<string>();
@@ -2050,11 +3250,16 @@ export function mountSessionFleetView(
 
       for (const task of items) {
         const st = taskStatusInfo(task.status);
+        const srcKind = resolveTaskSourceKind(task);
+        const conflict = scopeConflicts.get(task.id) || null;
         const isSelected = selectedTaskId === task.id;
         const isDepUpstream = predecessorSet.has(task.id);
+        const isTaskFocused = focusedTaskId === task.id;
         const itemClasses = ['tg-fleet-task-item'];
         if (isSelected) itemClasses.push('is-selected');
         if (isDepUpstream) itemClasses.push('is-dep-upstream');
+        if (isTaskFocused) itemClasses.push('tg-ctx-is-task-focused');
+        if (conflict) itemClasses.push('tg-ctx-task-has-conflict');
 
         const card = makeEl(doc, 'div', itemClasses.join(' '));
         card.setAttribute('data-task-id', task.id);
@@ -2063,8 +3268,42 @@ export function mountSessionFleetView(
         const titleGroup = makeEl(doc, 'div', 'tg-fleet-task-title-wrap');
         titleGroup.appendChild(makeEl(doc, 'span', 'tg-fleet-task-title', task.title || task.id));
         titleGroup.appendChild(makeEl(doc, 'span', 'tg-fleet-mono tg-fleet-task-id', task.id));
+        const srcBadge = makeEl(
+          doc,
+          'span',
+          `tg-ctx-badge ${srcKind === 'delegation' ? 'tg-ctx-task-source-delegation' : 'tg-ctx-task-source-swarm'}`,
+          taskSourceLabel(srcKind)
+        );
+        srcBadge.setAttribute('data-tg-task-source', srcKind);
+        titleGroup.appendChild(srcBadge);
+
+        const taskStep = parseStepIndex(task.stepIndex);
+        if (taskStep !== null) {
+          const stepBadge = makeEl(
+            doc,
+            'span',
+            'tg-ctx-badge tg-ctx-mono tg-ctx-task-step',
+            `#${taskStep}`
+          );
+          stepBadge.setAttribute('data-tg-task-step', String(taskStep));
+          titleGroup.appendChild(stepBadge);
+        }
+
         if (isDepUpstream) {
           titleGroup.appendChild(makeEl(doc, 'span', 'tg-fleet-badge is-dep', '前置依赖'));
+        }
+        if (conflict) {
+          const previewPaths = conflict.paths.slice(0, 2).join(', ');
+          const suffix = conflict.paths.length > 2 ? ` 等 ${conflict.paths.length} 项` : '';
+          const conflictBadge = makeEl(
+            doc,
+            'span',
+            'tg-ctx-badge tg-ctx-badge-warn tg-ctx-task-conflict',
+            `写入范围重叠: ${previewPaths}${suffix}`
+          );
+          conflictBadge.setAttribute('data-tg-task-conflict', 'true');
+          conflictBadge.title = `与任务 ${conflict.peerTaskIds.join(', ')} 存在写入范围重叠：${conflict.paths.join(', ')}`;
+          titleGroup.appendChild(conflictBadge);
         }
         topRow.appendChild(titleGroup);
         topRow.appendChild(makeEl(doc, 'span', `tg-fleet-badge ${st.badgeCls}`, st.label));
@@ -2103,7 +3342,44 @@ export function mountSessionFleetView(
           }
           metaRow.appendChild(depsWrap);
         }
+
+        const focusTaskBtn = makeEl(
+          doc,
+          'button',
+          `tg-ctx-btn tg-ctx-btn-sm tg-ctx-task-focus-btn ${isTaskFocused ? 'tg-ctx-is-active' : ''}`.trim(),
+          isTaskFocused ? '取消聚焦泳道' : '按此任务聚焦泳道'
+        ) as HTMLButtonElement;
+        focusTaskBtn.type = 'button';
+        focusTaskBtn.setAttribute('data-tg-fleet-action', 'focus-task');
+        focusTaskBtn.setAttribute('data-task-id', task.id);
+        focusTaskBtn.setAttribute('aria-pressed', isTaskFocused ? 'true' : 'false');
+        focusTaskBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          setFocusedTask(task.id);
+        });
+        metaRow.appendChild(focusTaskBtn);
         card.appendChild(metaRow);
+
+        const scopes = Array.isArray(task.writeScopes)
+          ? task.writeScopes.map((s) => String(s || '').trim()).filter(Boolean)
+          : [];
+        if (scopes.length > 0) {
+          const scopesRow = makeEl(doc, 'div', 'tg-ctx-task-scopes');
+          scopesRow.setAttribute('data-tg-task-scopes', task.id);
+          scopesRow.appendChild(makeEl(doc, 'span', 'tg-ctx-task-scopes-label', '写入范围：'));
+          for (const sc of scopes) {
+            const isHit = Boolean(conflict && conflict.matchedScopes.has(sc));
+            const pill = makeEl(
+              doc,
+              'span',
+              `tg-ctx-scope-pill tg-ctx-mono ${isHit ? 'tg-ctx-is-conflict' : ''}`.trim(),
+              sc
+            );
+            pill.setAttribute('data-tg-scope-path', sc);
+            scopesRow.appendChild(pill);
+          }
+          card.appendChild(scopesRow);
+        }
 
         if (isSelected) {
           const detailBox = makeEl(doc, 'div', 'tg-fleet-task-detail');
@@ -2501,11 +3777,13 @@ export function mountSessionFleetView(
     edgeRefs.length = 0;
     activeTreeEl = null;
     activeEdgeSvg = null;
+    inlineInspectorSlot = null;
     activeMemberMap.clear();
     activeChildrenById.clear();
     activeParentById.clear();
     activeEdges = [];
     activeTiers = [];
+    activeTaskScope = null;
     swimlaneBodyEl = null;
     laneAscBtn = null;
     laneDescBtn = null;
@@ -2521,6 +3799,35 @@ export function mountSessionFleetView(
   function renderFull(): void {
     if (unmounted) return;
     const model = computeEffectiveModel();
+
+    if (!model || model.members.length === 0) {
+      focusedMemberId = '';
+      inlineInspectorCollapsed = false;
+      lastInlineInspectorMemberId = '';
+      inlineSectionStates.clear();
+      focusedTaskId = '';
+      selectedTaskId = '';
+      selectedMessageId = '';
+      activeTaskScope = null;
+    } else {
+      if (focusedMemberId && !model.memberMap.has(focusedMemberId)) {
+        focusedMemberId = '';
+        inlineInspectorCollapsed = false;
+        lastInlineInspectorMemberId = '';
+        inlineSectionStates.clear();
+      }
+      if (focusedTaskId && !model.tasks.some((t) => t.id === focusedTaskId)) {
+        focusedTaskId = '';
+      }
+      if (selectedTaskId && !model.tasks.some((t) => t.id === selectedTaskId)) {
+        selectedTaskId = '';
+      }
+      if (selectedMessageId && !model.messages.some((m) => m.id === selectedMessageId)) {
+        selectedMessageId = '';
+      }
+      activeTaskScope = computeActiveTaskScope(model);
+    }
+
     renderHeader(model);
     renderWarnBanner();
 
@@ -2549,10 +3856,6 @@ export function mountSessionFleetView(
     }
 
     clearNode(stateSlot);
-    if (focusedMemberId && !model.memberMap.has(focusedMemberId)) {
-      focusedMemberId = '';
-      renderHeader(model);
-    }
 
     activeMemberMap = model.memberMap;
     activeChildrenById = model.childrenById;
@@ -2587,12 +3890,18 @@ export function mountSessionFleetView(
       ref.stepsEl.textContent = `步数：${String(member.stepsCount || 0)}`;
     }
 
+    if (focusedMemberId && !inlineInspectorCollapsed) {
+      renderInlineInspector(model);
+    }
+
     // 3. 原地刷新泳道状态条与状态徽标
+    const taskScope = computeActiveTaskScope(model);
+    activeTaskScope = taskScope;
     if (hideQuietLanes && swimlaneBodyEl) {
       const msgsByMember = buildMsgsByMember(model);
       const expectedIds = new Set<string>();
       for (const lane of model.swimlanes) {
-        if (isSwimlaneVisible(lane, model, msgsByMember)) {
+        if (isSwimlaneVisible(lane, model, msgsByMember, taskScope)) {
           expectedIds.add(lane.conversationId);
         }
       }
@@ -2686,13 +3995,20 @@ export function mountSessionFleetView(
     errorText = '';
     warnText = '';
     focusedMemberId = '';
+    inlineInspectorCollapsed = false;
+    lastInlineInspectorMemberId = '';
+    inlineSectionStates.clear();
+    focusedTaskId = '';
     hoveredMemberId = '';
     selectedTaskId = '';
     selectedMessageId = '';
+    activeTaskScope = null;
     taskGroupFilter = 'all';
     taskStatusFilter = 'all';
     msgTypeFilter = 'all';
+    laneSortOrder = 'asc';
     laneSearchQuery = '';
+    hideQuietLanes = false;
     msgSearchQuery = '';
     liveById.clear();
     void refresh();
@@ -2733,9 +4049,12 @@ export function mountSessionFleetView(
     laneRefs.clear();
     edgeRefs.length = 0;
     liveById.clear();
+    inlineSectionStates.clear();
     summaryRefs = null;
     activeTreeEl = null;
     activeEdgeSvg = null;
+    inlineInspectorSlot = null;
+    activeTaskScope = null;
     activeMemberMap.clear();
     activeChildrenById.clear();
     activeParentById.clear();

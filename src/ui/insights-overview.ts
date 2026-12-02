@@ -8,15 +8,21 @@
 import type {
   CacheDropCause,
   CompositionSlice,
+  ContextCategoryKey,
   ContextCategoryTone,
   DailyLedgerBucket,
   HeatmapDayCell,
+  InsightsCoverage,
   InsightsHostCaller,
   InsightsOverviewKpi,
   InsightsOverviewResponse,
   InsightsRange,
   InsightsSort,
   ModelUsageBreakdown,
+  OverviewBackfillProgress,
+  OverviewPickField,
+  OverviewPickFilter,
+  OverviewPricingSummary,
   OverviewSessionCard,
   RankedUsageItem,
   WorkspaceGroupSummary
@@ -35,14 +41,51 @@ export interface InsightsOverviewViewHandle {
   unmount: () => void;
 }
 
+type HeatmapMetric = 'tokens' | 'sessions';
+
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const DEFAULT_PAGE_SIZE = 24;
+const DATE_KEY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_CUSTOM_DATE_DAYS = 400;
+const DEFAULT_CUSTOM_DATE_HINT = '选择起止日期后点击应用（闭区间，最多 400 天）';
 
 const RANGE_OPTIONS: ReadonlyArray<{ value: InsightsRange; label: string }> = [
   { value: '1d', label: '今天 1d' },
   { value: '7d', label: '近 7 天 7d' },
   { value: '30d', label: '近 30 天 30d' }
 ];
+
+const COVERAGE_OPTIONS: ReadonlyArray<{ value: InsightsCoverage; label: string; title: string }> = [
+  { value: 'all', label: '全部', title: '显示全部会话（含活跃与已归档）' },
+  { value: 'active', label: '活跃', title: '仅显示活跃会话' },
+  { value: 'archived', label: '已归档', title: '仅显示已归档会话' }
+];
+
+const HEATMAP_METRIC_OPTIONS: ReadonlyArray<{ value: HeatmapMetric; label: string; title: string }> = [
+  { value: 'tokens', label: 'Token', title: '按每日计费 Token 总量着色' },
+  { value: 'sessions', label: '会话数', title: '按每日活跃会话数着色' }
+];
+
+const PICK_FIELD_LABELS: Record<OverviewPickField, string> = {
+  skill: '技能',
+  tool: '工具',
+  command: '命令',
+  model: '模型',
+  category: '组成'
+};
+
+const CATEGORY_LABELS: Record<ContextCategoryKey, string> = {
+  prefixLocal: '本机规则与插件前缀',
+  prefixHost: '宿主内置底座',
+  user: '用户消息',
+  system: '系统指令',
+  skills: '技能定义',
+  thinking: '思考推理',
+  answer: '助手回答',
+  tools: '工具调用与返回',
+  media: '图片媒体',
+  free: '空闲余量'
+};
 
 const SORT_OPTIONS: ReadonlyArray<{ value: InsightsSort; label: string }> = [
   { value: 'recent', label: '最近活跃' },
@@ -160,6 +203,128 @@ function sanitizeRange(raw: unknown): InsightsRange {
   return raw === '1d' || raw === '30d' ? raw : '7d';
 }
 
+function isValidDateKey(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!DATE_KEY_REGEX.test(trimmed)) return false;
+  const [y, m, d] = trimmed.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+}
+
+function calcInclusiveDateSpanDays(startKey: string, endKey: string): number {
+  const [sy, sm, sd] = startKey.split('-').map(Number);
+  const [ey, em, ed] = endKey.split('-').map(Number);
+  const startUtc = Date.UTC(sy, sm - 1, sd);
+  const endUtc = Date.UTC(ey, em - 1, ed);
+  return Math.floor((endUtc - startUtc) / 86_400_000) + 1;
+}
+
+function truncateByCodePoints(text: string, maxChars: number): string {
+  if (!text || maxChars <= 0) return '';
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  return `${chars.slice(0, maxChars).join('')}...`;
+}
+
+function allocateDonutArcLengths(
+  tokensList: number[],
+  circumference: number,
+  minVisibleLen: number
+): number[] {
+  const lengths = tokensList.map(() => 0);
+  if (!Number.isFinite(circumference) || circumference <= 0) return lengths;
+  const safeTokens = tokensList.map((t) => Math.max(0, toSafeNum(t, 0)));
+  const positiveIndices: number[] = [];
+  let total = 0;
+  for (let i = 0; i < safeTokens.length; i++) {
+    if (safeTokens[i] > 0) {
+      positiveIndices.push(i);
+      total += safeTokens[i];
+    }
+  }
+  if (positiveIndices.length === 0 || total <= 0) return lengths;
+
+  for (const idx of positiveIndices) {
+    lengths[idx] = (safeTokens[idx] / total) * circumference;
+  }
+
+  if (minVisibleLen > 0 && circumference >= positiveIndices.length * minVisibleLen) {
+    let deficit = 0;
+    let excessTotal = 0;
+    const largeIndices: number[] = [];
+    for (const idx of positiveIndices) {
+      if (lengths[idx] < minVisibleLen) {
+        deficit += minVisibleLen - lengths[idx];
+        lengths[idx] = minVisibleLen;
+      } else if (lengths[idx] > minVisibleLen) {
+        excessTotal += lengths[idx] - minVisibleLen;
+        largeIndices.push(idx);
+      }
+    }
+    if (deficit > 0 && excessTotal > 0) {
+      for (const idx of largeIndices) {
+        const excess = lengths[idx] - minVisibleLen;
+        lengths[idx] = Math.max(minVisibleLen, lengths[idx] - deficit * (excess / excessTotal));
+      }
+    }
+  }
+
+  let sumPrev = 0;
+  const lastIdx = positiveIndices[positiveIndices.length - 1];
+  for (let k = 0; k < positiveIndices.length - 1; k++) {
+    sumPrev += lengths[positiveIndices[k]];
+  }
+  lengths[lastIdx] = Math.max(0, circumference - sumPrev);
+  return lengths;
+}
+
+function computeHeatmapLevels(
+  cells: HeatmapDayCell[],
+  metric: HeatmapMetric
+): Array<0 | 1 | 2 | 3 | 4> {
+  const levels: Array<0 | 1 | 2 | 3 | 4> = new Array(cells.length).fill(0);
+  const rawVals = cells.map((cell) => {
+    if (metric === 'sessions') return Math.max(0, toSafeNum(cell.sessionsCount, 0));
+    const tok = Math.max(0, toSafeNum(cell.totalTokens, 0));
+    return tok > 0 ? tok : Math.max(0, toSafeNum(cell.calls, 0));
+  });
+  const nonZero = rawVals.filter((v) => v > 0).sort((a, b) => a - b);
+  if (nonZero.length === 0) {
+    return levels;
+  }
+
+  const quantile = (sorted: number[], p: number): number => {
+    if (sorted.length === 1) return sorted[0];
+    const idx = (sorted.length - 1) * p;
+    const lo = Math.floor(idx);
+    const hi = Math.ceil(idx);
+    if (lo === hi) return sorted[lo];
+    return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+  };
+
+  const minVal = nonZero[0];
+  const maxVal = nonZero[nonZero.length - 1];
+  const q25 = quantile(nonZero, 0.25);
+  const q50 = quantile(nonZero, 0.5);
+  const q75 = quantile(nonZero, 0.75);
+
+  for (let i = 0; i < cells.length; i++) {
+    const val = rawVals[i];
+    let level: 0 | 1 | 2 | 3 | 4 = 0;
+    if (val > 0) {
+      if (minVal === maxVal) level = 4;
+      else if (val >= maxVal && q75 >= maxVal) level = 4;
+      else if (val <= q25) level = 1;
+      else if (val <= q50) level = 2;
+      else if (val <= q75) level = 3;
+      else level = 4;
+    }
+    levels[i] = level;
+  }
+  return levels;
+}
+
 function formatTokens(raw: unknown): string {
   const n = Math.round(toSafeNum(raw, 0));
   const abs = Math.abs(n);
@@ -237,21 +402,32 @@ function getDropLabel(cause: CacheDropCause | null | undefined): string {
   return CACHE_DROP_LABELS[cause] || cause;
 }
 
-function formatDayDetail(day: {
-  date: string;
-  totalTokens: number;
-  estimatedCostUsd: number;
-  sessionsCount: number;
-  calls: number;
-  cacheReadTokens?: number;
-  unexpectedDrops?: number;
-}): string {
-  const parts = [
-    day.date,
-    `${formatExactInt(day.sessionsCount)} 会话`,
-    `${formatExactInt(day.calls)} 次调用`,
-    `计费 ${formatTokens(day.totalTokens)}`
-  ];
+function formatDayDetail(
+  day: {
+    date: string;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    sessionsCount: number;
+    calls: number;
+    cacheReadTokens?: number;
+    unexpectedDrops?: number;
+  },
+  metric: HeatmapMetric = 'tokens'
+): string {
+  const parts =
+    metric === 'sessions'
+      ? [
+          day.date,
+          `${formatExactInt(day.sessionsCount)} 会话`,
+          `${formatExactInt(day.calls)} 次调用`,
+          `计费 ${formatTokens(day.totalTokens)}`
+        ]
+      : [
+          day.date,
+          `计费 ${formatTokens(day.totalTokens)}`,
+          `${formatExactInt(day.sessionsCount)} 会话`,
+          `${formatExactInt(day.calls)} 次调用`
+        ];
   if (typeof day.cacheReadTokens === 'number') {
     parts.push(`缓存命中 ${formatTokens(day.cacheReadTokens)}`);
   }
@@ -268,6 +444,10 @@ function buildEmptyOverview(range: InsightsRange, sort: InsightsSort): InsightsO
     updatedAt: 0,
     range,
     selectedDate: '',
+    startDate: '',
+    endDate: '',
+    coverage: 'all',
+    pick: null,
     selectedWorkspace: '',
     query: '',
     sort,
@@ -313,6 +493,12 @@ export function mountInsightsOverview(
   let defaultRange: InsightsRange = sanitizeRange(options.defaultRange);
   let currentRange: InsightsRange = defaultRange;
   let selectedDate = '';
+  let startDate = '';
+  let endDate = '';
+  let customDateOpen = false;
+  let coverage: InsightsCoverage = 'all';
+  let pick: OverviewPickFilter | null = null;
+  let heatmapMetric: HeatmapMetric = 'tokens';
   let selectedWorkspace = '';
   let query = '';
   let sort: InsightsSort = 'recent';
@@ -362,13 +548,149 @@ export function mountInsightsOverview(
   rangeSeg.setAttribute('role', 'group');
   rangeSeg.setAttribute('aria-label', '统计时间范围');
   const rangeBtnMap = new Map<InsightsRange, HTMLButtonElement>();
+
+  // 自定义起止日期展开开关与输入框引用
+  const customDateToggleBtn = createEl(doc, 'button', 'tg-ov-btn tg-ov-btn-sm tg-ov-btn-ghost', '自定义日期') as HTMLButtonElement;
+  customDateToggleBtn.type = 'button';
+  customDateToggleBtn.setAttribute('data-action', 'toggle-custom-date');
+  customDateToggleBtn.setAttribute('aria-expanded', 'false');
+  customDateToggleBtn.setAttribute('aria-pressed', 'false');
+
+  const customDateBar = createEl(doc, 'div', 'tg-ov-custom-date-bar');
+  customDateBar.setAttribute('data-role', 'custom-date-bar');
+  customDateBar.hidden = true;
+
+  const customDateFields = createEl(doc, 'div', 'tg-ov-custom-date-fields');
+  customDateFields.appendChild(createEl(doc, 'span', 'tg-ov-custom-date-label', '起止日期'));
+
+  const startDateInput = createEl(doc, 'input', 'tg-ov-input tg-ov-date-input') as HTMLInputElement;
+  startDateInput.type = 'date';
+  startDateInput.setAttribute('data-role', 'custom-start-date');
+  startDateInput.setAttribute('aria-label', '开始日期');
+
+  const dateSepEl = createEl(doc, 'span', 'tg-ov-custom-date-sep', '至');
+
+  const endDateInput = createEl(doc, 'input', 'tg-ov-input tg-ov-date-input') as HTMLInputElement;
+  endDateInput.type = 'date';
+  endDateInput.setAttribute('data-role', 'custom-end-date');
+  endDateInput.setAttribute('aria-label', '结束日期');
+
+  const applyCustomDateBtn = createEl(doc, 'button', 'tg-ov-btn tg-ov-btn-sm is-active', '应用') as HTMLButtonElement;
+  applyCustomDateBtn.type = 'button';
+  applyCustomDateBtn.setAttribute('data-action', 'apply-custom-date');
+
+  const clearCustomDateBtn = createEl(doc, 'button', 'tg-ov-btn tg-ov-btn-sm tg-ov-btn-ghost', '清除') as HTMLButtonElement;
+  clearCustomDateBtn.type = 'button';
+  clearCustomDateBtn.setAttribute('data-action', 'clear-custom-date');
+
+  const customDateHint = createEl(doc, 'span', 'tg-ov-custom-date-hint', DEFAULT_CUSTOM_DATE_HINT);
+  customDateHint.setAttribute('data-role', 'custom-date-hint');
+
+  function setCustomDateHint(msg: string, isErr = false): void {
+    customDateHint.textContent = msg;
+    customDateHint.classList.toggle('is-error', isErr);
+  }
+
+  function applyCustomDateRange(): void {
+    if (disposed) return;
+    const rawStart = String(startDateInput.value || '').trim();
+    const rawEnd = String(endDateInput.value || '').trim();
+    if (!isValidDateKey(rawStart) || !isValidDateKey(rawEnd)) {
+      setCustomDateHint('请填写有效的开始与结束日期（YYYY-MM-DD）', true);
+      return;
+    }
+    if (rawStart > rawEnd) {
+      setCustomDateHint('开始日期不能晚于结束日期', true);
+      return;
+    }
+    if (calcInclusiveDateSpanDays(rawStart, rawEnd) > MAX_CUSTOM_DATE_DAYS) {
+      setCustomDateHint('自定义日期范围最多支持 400 天（闭区间），请缩小起止跨度', true);
+      return;
+    }
+    startDate = rawStart;
+    endDate = rawEnd;
+    selectedDate = '';
+    setCustomDateHint(DEFAULT_CUSTOM_DATE_HINT, false);
+    page = 1;
+    syncToolbarControls();
+    void fetchOverview({ forceRefresh: false });
+  }
+
+  function clearCustomDateRange(shouldClose = true): void {
+    if (disposed) return;
+    const hadCustom = Boolean(startDate || endDate);
+    startDate = '';
+    endDate = '';
+    startDateInput.value = '';
+    endDateInput.value = '';
+    setCustomDateHint(DEFAULT_CUSTOM_DATE_HINT, false);
+    if (shouldClose) customDateOpen = false;
+    syncToolbarControls();
+    if (hadCustom) {
+      page = 1;
+      void fetchOverview({ forceRefresh: false });
+    }
+  }
+
+  customDateToggleBtn.addEventListener('click', () => {
+    if (disposed) return;
+    customDateOpen = !customDateOpen;
+    if (customDateOpen) {
+      if (!startDateInput.value && startDate) startDateInput.value = startDate;
+      if (!endDateInput.value && endDate) endDateInput.value = endDate;
+      setCustomDateHint(DEFAULT_CUSTOM_DATE_HINT, false);
+    }
+    syncToolbarControls();
+  });
+
+  applyCustomDateBtn.addEventListener('click', applyCustomDateRange);
+  clearCustomDateBtn.addEventListener('click', () => clearCustomDateRange(true));
+
+  for (const inputEl of [startDateInput, endDateInput]) {
+    inputEl.addEventListener('input', () => {
+      if (customDateHint.classList.contains('is-error')) {
+        setCustomDateHint(DEFAULT_CUSTOM_DATE_HINT, false);
+      }
+    });
+    inputEl.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (disposed || ev.key !== 'Enter') return;
+      ev.preventDefault();
+      applyCustomDateRange();
+    });
+  }
+
+  customDateFields.appendChild(startDateInput);
+  customDateFields.appendChild(dateSepEl);
+  customDateFields.appendChild(endDateInput);
+  customDateFields.appendChild(applyCustomDateBtn);
+  customDateFields.appendChild(clearCustomDateBtn);
+  customDateBar.appendChild(customDateFields);
+  customDateBar.appendChild(customDateHint);
+
   for (const item of RANGE_OPTIONS) {
     const btn = createEl(doc, 'button', 'tg-ov-seg-btn', item.label) as HTMLButtonElement;
     btn.type = 'button';
     btn.setAttribute('data-range', item.value);
     btn.addEventListener('click', () => {
-      if (disposed || currentRange === item.value) return;
+      if (disposed) return;
+      const hadCustom = Boolean(startDate || endDate);
+      const hadSingleDate = Boolean(selectedDate);
+      if (currentRange === item.value && !hadCustom && !hadSingleDate) {
+        if (customDateOpen) {
+          customDateOpen = false;
+          setCustomDateHint(DEFAULT_CUSTOM_DATE_HINT, false);
+          syncToolbarControls();
+        }
+        return;
+      }
       currentRange = item.value;
+      selectedDate = '';
+      startDate = '';
+      endDate = '';
+      startDateInput.value = '';
+      endDateInput.value = '';
+      customDateOpen = false;
+      setCustomDateHint(DEFAULT_CUSTOM_DATE_HINT, false);
       page = 1;
       syncToolbarControls();
       void fetchOverview({ forceRefresh: false });
@@ -398,6 +720,7 @@ export function mountInsightsOverview(
   });
 
   actionsWrap.appendChild(rangeSeg);
+  actionsWrap.appendChild(customDateToggleBtn);
   actionsWrap.appendChild(forceRefreshBtn);
   actionsWrap.appendChild(openSettingsBtn);
 
@@ -495,6 +818,71 @@ export function mountInsightsOverview(
     void fetchOverview({ forceRefresh: false });
   });
 
+  // 会话覆盖范围切换胶囊（全部 / 活跃 / 已归档）
+  const coverageSeg = createEl(doc, 'div', 'tg-ov-seg tg-ov-coverage-seg');
+  coverageSeg.setAttribute('role', 'group');
+  coverageSeg.setAttribute('data-role', 'coverage-seg');
+  coverageSeg.setAttribute('aria-label', '会话归档覆盖范围');
+  const coverageBtnMap = new Map<InsightsCoverage, HTMLButtonElement>();
+  for (const item of COVERAGE_OPTIONS) {
+    const btn = createEl(doc, 'button', 'tg-ov-seg-btn', item.label) as HTMLButtonElement;
+    btn.type = 'button';
+    btn.setAttribute('data-coverage', item.value);
+    btn.title = item.title;
+    btn.addEventListener('click', () => {
+      if (disposed || coverage === item.value) return;
+      coverage = item.value;
+      page = 1;
+      syncToolbarControls();
+      void fetchOverview({ forceRefresh: false });
+    });
+    coverageBtnMap.set(item.value, btn);
+    coverageSeg.appendChild(btn);
+  }
+
+  // 生效的精确筛选 pick 与自定义日期范围胶囊栏
+  const activeChipsBar = createEl(doc, 'div', 'tg-ov-active-chips');
+  activeChipsBar.setAttribute('data-role', 'active-filters-bar');
+  activeChipsBar.hidden = true;
+
+  const customDateChip = createEl(doc, 'div', 'tg-ov-date-chip tg-ov-filter-chip');
+  customDateChip.setAttribute('data-role', 'custom-date-chip');
+  customDateChip.hidden = true;
+  const customDateChipLabel = createEl(doc, 'span', 'tg-ov-date-chip-text');
+  const clearCustomDateChipBtn = createEl(doc, 'button', 'tg-ov-chip-clear') as HTMLButtonElement;
+  clearCustomDateChipBtn.type = 'button';
+  clearCustomDateChipBtn.setAttribute('data-action', 'clear-custom-date-chip');
+  clearCustomDateChipBtn.setAttribute('aria-label', '清除自定义日期范围');
+  clearCustomDateChipBtn.title = '清除自定义日期范围';
+  clearCustomDateChipBtn.appendChild(createIconSpan(doc, 'close'));
+  clearCustomDateChipBtn.addEventListener('click', () => clearCustomDateRange(true));
+  customDateChip.appendChild(customDateChipLabel);
+  customDateChip.appendChild(clearCustomDateChipBtn);
+
+  const pickChip = createEl(doc, 'div', 'tg-ov-pick-chip tg-ov-filter-chip');
+  pickChip.setAttribute('data-role', 'pick-chip');
+  pickChip.hidden = true;
+  const pickChipLabel = createEl(doc, 'span', 'tg-ov-pick-chip-text');
+  pickChipLabel.setAttribute('data-role', 'pick-chip-text');
+  const clearPickBtn = createEl(doc, 'button', 'tg-ov-chip-clear') as HTMLButtonElement;
+  clearPickBtn.type = 'button';
+  clearPickBtn.setAttribute('data-action', 'clear-pick');
+  clearPickBtn.setAttribute('aria-label', '清除精确筛选');
+  clearPickBtn.title = '清除精确筛选';
+  clearPickBtn.appendChild(createIconSpan(doc, 'close'));
+  clearPickBtn.addEventListener('click', () => {
+    if (disposed || !pick) return;
+    pick = null;
+    page = 1;
+    syncToolbarControls();
+    void fetchOverview({ forceRefresh: false });
+  });
+  pickChip.appendChild(pickChipLabel);
+  pickChip.appendChild(clearPickBtn);
+
+  activeChipsBar.appendChild(customDateChip);
+  activeChipsBar.appendChild(pickChip);
+
   clearDateBtn.addEventListener('click', () => {
     if (disposed || !selectedDate) return;
     selectedDate = '';
@@ -506,17 +894,50 @@ export function mountInsightsOverview(
   toolbarFilters.appendChild(wsSelect);
   toolbarFilters.appendChild(searchWrap);
   toolbarFilters.appendChild(sortSelect);
+  toolbarFilters.appendChild(coverageSeg);
 
   toolbar.appendChild(toolbarTop);
+  toolbar.appendChild(customDateBar);
   toolbar.appendChild(toolbarFilters);
+  toolbar.appendChild(activeChipsBar);
   root.appendChild(toolbar);
 
   const bodyWrap = createEl(doc, 'div', 'tg-ov-body');
   root.appendChild(bodyWrap);
 
+  function resolvePickValueLabel(currentPick: OverviewPickFilter): string {
+    if (currentPick.field === 'category') {
+      const fromData = overviewData?.composition?.find((s) => s.key === currentPick.value)?.label;
+      return fromData || CATEGORY_LABELS[currentPick.value as ContextCategoryKey] || currentPick.value;
+    }
+    if (currentPick.field === 'model') {
+      const fromData = overviewData?.models?.find((m) => m.model === currentPick.value)?.label;
+      return fromData || currentPick.value;
+    }
+    return currentPick.value;
+  }
+
+  function isPickActive(field: OverviewPickField, value: string): boolean {
+    if (!pick || pick.field !== field) return false;
+    return pick.value === value || pick.value.toLowerCase() === value.toLowerCase();
+  }
+
   function syncToolbarControls(): void {
+    const hasCustomRange = Boolean(startDate && endDate);
+
     for (const [key, btn] of rangeBtnMap.entries()) {
-      const active = key === currentRange;
+      const active = !hasCustomRange && !selectedDate && key === currentRange;
+      btn.classList.toggle('is-active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    }
+
+    customDateToggleBtn.classList.toggle('is-active', customDateOpen || hasCustomRange);
+    customDateToggleBtn.setAttribute('aria-expanded', String(customDateOpen));
+    customDateToggleBtn.setAttribute('aria-pressed', String(hasCustomRange));
+    customDateBar.hidden = !customDateOpen;
+
+    for (const [covKey, btn] of coverageBtnMap.entries()) {
+      const active = covKey === coverage;
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-pressed', String(active));
     }
@@ -528,6 +949,32 @@ export function mountInsightsOverview(
       selectedDateChip.hidden = true;
     }
 
+    if (hasCustomRange) {
+      customDateChipLabel.textContent = `日期范围：${startDate} 至 ${endDate}`;
+      customDateChip.hidden = false;
+    } else {
+      customDateChip.hidden = true;
+    }
+
+    if (pick) {
+      const fieldLabel = PICK_FIELD_LABELS[pick.field] || pick.field;
+      const valueLabel = resolvePickValueLabel(pick);
+      pickChipLabel.textContent = `精确筛选 · ${fieldLabel}: ${valueLabel}`;
+      pickChip.setAttribute('data-pick-field', pick.field);
+      pickChip.setAttribute('data-pick-value', pick.value);
+      pickChip.title = `${fieldLabel}: ${pick.value}`;
+      pickChip.hidden = false;
+    } else {
+      pickChip.removeAttribute('data-pick-field');
+      pickChip.removeAttribute('data-pick-value');
+      pickChip.hidden = true;
+    }
+
+    activeChipsBar.hidden = !hasCustomRange && !pick;
+
+    if (wsSelect.value !== selectedWorkspace) {
+      wsSelect.value = selectedWorkspace;
+    }
     if (searchInput.value !== query && searchTimer === null) {
       searchInput.value = query;
     }
@@ -536,6 +983,10 @@ export function mountInsightsOverview(
 
     forceRefreshBtn.disabled = isLoading || isRefreshing;
     forceRefreshBtn.classList.toggle('is-spinning', isLoading || isRefreshing);
+    const backfillRefreshBtn = bodyWrap.querySelector<HTMLButtonElement>('[data-action="refresh-backfill"]');
+    if (backfillRefreshBtn) {
+      backfillRefreshBtn.disabled = isLoading || isRefreshing;
+    }
 
     if (isLoading && !overviewData) {
       statusEl.textContent = '正在扫描并聚合会话账本…';
@@ -590,25 +1041,28 @@ export function mountInsightsOverview(
   function toggleDateFilter(dateKey: string): void {
     if (disposed || !dateKey) return;
     selectedDate = selectedDate === dateKey ? '' : dateKey;
+    if (selectedDate && (startDate || endDate)) {
+      startDate = '';
+      endDate = '';
+      startDateInput.value = '';
+      endDateInput.value = '';
+      customDateOpen = false;
+      setCustomDateHint(DEFAULT_CUSTOM_DATE_HINT, false);
+    }
     page = 1;
     syncToolbarControls();
     void fetchOverview({ forceRefresh: false });
   }
 
-  function toggleQueryFilter(term: string): void {
+  function togglePickFilter(field: OverviewPickField, rawValue: string): void {
     if (disposed) return;
-    const clean = String(term || '').trim();
+    const clean = String(rawValue || '').trim();
     if (!clean) return;
-    if (searchTimer !== null) {
-      clearTimeout(searchTimer);
-      searchTimer = null;
-    }
-    if (query.trim().toLowerCase() === clean.toLowerCase()) {
-      query = '';
+    if (isPickActive(field, clean)) {
+      pick = null;
     } else {
-      query = clean;
+      pick = { field, value: clean };
     }
-    searchInput.value = query;
     page = 1;
     syncToolbarControls();
     void fetchOverview({ forceRefresh: false });
@@ -621,6 +1075,14 @@ export function mountInsightsOverview(
       searchTimer = null;
     }
     selectedDate = '';
+    startDate = '';
+    endDate = '';
+    customDateOpen = false;
+    startDateInput.value = '';
+    endDateInput.value = '';
+    setCustomDateHint(DEFAULT_CUSTOM_DATE_HINT, false);
+    coverage = 'all';
+    pick = null;
     selectedWorkspace = '';
     query = '';
     searchInput.value = '';
@@ -629,7 +1091,57 @@ export function mountInsightsOverview(
     void fetchOverview({ forceRefresh: false });
   }
 
-  function renderKpiSection(kpi: InsightsOverviewKpi): HTMLElement {
+  function renderBackfillBanner(backfill: OverviewBackfillProgress | undefined): HTMLElement | null {
+    if (!backfill || backfill.ready) return null;
+    const total = Math.max(0, Math.round(toSafeNum(backfill.totalFiles, 0)));
+    const rawScanned = Math.max(0, Math.round(toSafeNum(backfill.scannedFiles, 0)));
+    const scanned = total > 0 ? Math.min(rawScanned, total) : rawScanned;
+    const rawPct = typeof backfill.percent === 'number' && Number.isFinite(backfill.percent)
+      ? backfill.percent
+      : (total > 0 ? (scanned / total) * 100 : 0);
+    const pct = Math.min(100, Math.max(0, Math.round(rawPct)));
+
+    const banner = createEl(doc, 'div', 'tg-ov-backfill-banner');
+    banner.setAttribute('data-role', 'backfill-banner');
+    banner.setAttribute('role', 'status');
+
+    const info = createEl(doc, 'div', 'tg-ov-backfill-info');
+    info.appendChild(
+      createEl(
+        doc,
+        'span',
+        'tg-ov-backfill-text',
+        `已索引 ${formatExactInt(scanned)} / ${formatExactInt(total)} 个会话 (${pct}%)`
+      )
+    );
+    const track = createEl(doc, 'div', 'tg-ov-backfill-track');
+    track.setAttribute('role', 'progressbar');
+    track.setAttribute('aria-valuemin', '0');
+    track.setAttribute('aria-valuemax', '100');
+    track.setAttribute('aria-valuenow', String(pct));
+    const fill = createEl(doc, 'div', 'tg-ov-backfill-fill');
+    fill.style.width = `${pct}%`;
+    track.appendChild(fill);
+    info.appendChild(track);
+
+    const refreshBtn = createEl(doc, 'button', 'tg-ov-btn tg-ov-btn-sm', '刷新索引') as HTMLButtonElement;
+    refreshBtn.type = 'button';
+    refreshBtn.setAttribute('data-action', 'refresh-backfill');
+    refreshBtn.disabled = isLoading || isRefreshing;
+    refreshBtn.addEventListener('click', () => {
+      if (disposed) return;
+      void fetchOverview({ forceRefresh: true });
+    });
+
+    banner.appendChild(info);
+    banner.appendChild(refreshBtn);
+    return banner;
+  }
+
+  function renderKpiSection(
+    kpi: InsightsOverviewKpi,
+    pricingSummary?: OverviewPricingSummary
+  ): HTMLElement {
     const grid = createEl(doc, 'section', 'tg-ov-kpi-grid');
     grid.setAttribute('aria-label', '上下文洞察关键指标');
 
@@ -638,7 +1150,8 @@ export function mountInsightsOverview(
       label: string,
       value: string,
       sub: string,
-      tone?: 'warn' | 'danger' | 'ok' | 'accent'
+      tone?: 'warn' | 'danger' | 'ok' | 'accent',
+      extraBadge?: HTMLElement | null
     ) => {
       const card = createEl(doc, 'div', 'tg-ov-kpi-card');
       card.setAttribute('data-kpi', key);
@@ -646,6 +1159,7 @@ export function mountInsightsOverview(
       card.appendChild(createEl(doc, 'span', 'tg-ov-kpi-label', label));
       card.appendChild(createEl(doc, 'strong', 'tg-ov-kpi-value', value));
       card.appendChild(createEl(doc, 'span', 'tg-ov-kpi-sub', sub));
+      if (extraBadge) card.appendChild(extraBadge);
       grid.appendChild(card);
     };
 
@@ -676,11 +1190,31 @@ export function mountInsightsOverview(
       : '异常掉缓存 0 次';
     addKpiCard('cache', '缓存命中率', hitText, dropSummary, cacheTone);
 
+    let costExtraBadge: HTMLElement | null = null;
+    const unpricedTotal = toSafeNum(pricingSummary?.unpricedCalls, 0);
+    if (unpricedTotal > 0) {
+      costExtraBadge = createEl(
+        doc,
+        'span',
+        'tg-ov-kpi-badge is-warn',
+        `含 ${formatExactInt(unpricedTotal)} 次未定价调用`
+      );
+      costExtraBadge.setAttribute('data-role', 'unpriced-summary-badge');
+      const unpricedModels = Array.isArray(pricingSummary?.unpricedModels)
+        ? pricingSummary.unpricedModels.filter(Boolean)
+        : [];
+      costExtraBadge.title = unpricedModels.length > 0
+        ? `以下模型暂无官方费率（未计入费用）：${unpricedModels.join('、')}`
+        : '部分模型调用暂无官方费率，未计入估算费用';
+    }
+
     addKpiCard(
       'cost',
       '估算总成本',
       formatUsd(kpi.estimatedCostUsd),
-      `总输入 ${formatTokens(kpi.totalInputTokens)} · 输出 ${formatTokens(kpi.outputTokens)}`
+      `总输入 ${formatTokens(kpi.totalInputTokens)} · 输出 ${formatTokens(kpi.outputTokens)}`,
+      undefined,
+      costExtraBadge
     );
 
     addKpiCard(
@@ -702,7 +1236,9 @@ export function mountInsightsOverview(
     const head = createEl(doc, 'div', 'tg-ov-card-head');
     const titleText = dailySeries.length === 1
       ? '单日用量与费用'
-      : `近 ${dailySeries.length} 天用量与费用`;
+      : (!selectedDate && startDate && endDate
+          ? `自定义区间用量与费用（${dailySeries.length} 天）`
+          : `近 ${dailySeries.length} 天用量与费用`);
     head.appendChild(createEl(doc, 'h3', 'tg-ov-card-title', titleText));
 
     const legend = createEl(doc, 'div', 'tg-ov-chart-legend');
@@ -745,7 +1281,7 @@ export function mountInsightsOverview(
 
     for (let i = 0; i < dailySeries.length; i++) {
       const bucket = dailySeries[i];
-      const detailText = formatDayDetail(bucket);
+      const detailText = formatDayDetail(bucket, 'tokens');
       const colBtn = createEl(doc, 'button', 'tg-ov-bar-col') as HTMLButtonElement;
       colBtn.type = 'button';
       colBtn.setAttribute('data-date', bucket.date);
@@ -802,9 +1338,33 @@ export function mountInsightsOverview(
   function renderHeatmapCard(heatmapDays: HeatmapDayCell[]): HTMLElement {
     const card = createEl(doc, 'section', 'tg-ov-card tg-ov-heatmap-card');
     card.setAttribute('aria-label', '近 8 周活动热力图');
+    card.setAttribute('data-heat-metric', heatmapMetric);
 
     const head = createEl(doc, 'div', 'tg-ov-card-head');
     head.appendChild(createEl(doc, 'h3', 'tg-ov-card-title', '近 8 周活跃热力图（56 天）'));
+
+    const heatControls = createEl(doc, 'div', 'tg-ov-heat-controls');
+
+    const metricSeg = createEl(doc, 'div', 'tg-ov-seg tg-ov-seg-sm');
+    metricSeg.setAttribute('role', 'group');
+    metricSeg.setAttribute('data-role', 'heatmap-metric-seg');
+    metricSeg.setAttribute('aria-label', '热力图着色维度');
+    for (const opt of HEATMAP_METRIC_OPTIONS) {
+      const mBtn = createEl(doc, 'button', 'tg-ov-seg-btn', opt.label) as HTMLButtonElement;
+      mBtn.type = 'button';
+      mBtn.setAttribute('data-heat-metric', opt.value);
+      mBtn.title = opt.title;
+      const active = heatmapMetric === opt.value;
+      mBtn.classList.toggle('is-active', active);
+      mBtn.setAttribute('aria-pressed', String(active));
+      mBtn.addEventListener('click', () => {
+        if (disposed || heatmapMetric === opt.value) return;
+        heatmapMetric = opt.value;
+        renderBody();
+      });
+      metricSeg.appendChild(mBtn);
+    }
+    heatControls.appendChild(metricSeg);
 
     const scale = createEl(doc, 'div', 'tg-ov-heat-scale');
     scale.appendChild(createEl(doc, 'span', 'tg-ov-heat-scale-txt', '少'));
@@ -812,17 +1372,19 @@ export function mountInsightsOverview(
       scale.appendChild(createEl(doc, 'span', `tg-ov-heat-dot tg-ov-heat-lv-${lv}`));
     }
     scale.appendChild(createEl(doc, 'span', 'tg-ov-heat-scale-txt', '多'));
-    head.appendChild(scale);
+    heatControls.appendChild(scale);
+    head.appendChild(heatControls);
     card.appendChild(head);
 
     const activeCell = selectedDate ? heatmapDays.find((c) => c.date === selectedDate) : null;
+    const defaultHint = heatmapMetric === 'sessions'
+      ? '悬停方格查看当日会话数与调用次数，点击切换单日筛选'
+      : '悬停方格查看当日 Token 与费用，点击切换单日筛选';
     const readout = createEl(
       doc,
       'div',
       'tg-ov-chart-detail',
-      activeCell
-        ? `已选日期：${formatDayDetail(activeCell)}`
-        : '悬停方格查看当日 Token 与费用，点击切换单日筛选'
+      activeCell ? `已选日期：${formatDayDetail(activeCell, heatmapMetric)}` : defaultHint
     );
     readout.setAttribute('data-role', 'heatmap-detail-readout');
     card.appendChild(readout);
@@ -832,20 +1394,24 @@ export function mountInsightsOverview(
       return card;
     }
 
+    const levels = computeHeatmapLevels(heatmapDays, heatmapMetric);
     const grid = createEl(doc, 'div', 'tg-ov-heat-grid');
     grid.setAttribute('role', 'grid');
     grid.setAttribute('aria-label', '56 天活跃日历');
 
-    for (const cell of heatmapDays) {
-      const cellDetail = formatDayDetail(cell);
+    for (let i = 0; i < heatmapDays.length; i++) {
+      const cell = heatmapDays[i];
+      const lv = levels[i] ?? 0;
+      const cellDetail = formatDayDetail(cell, heatmapMetric);
       const cellBtn = createEl(
         doc,
         'button',
-        `tg-ov-heat-cell tg-ov-heat-lv-${cell.level}`
+        `tg-ov-heat-cell tg-ov-heat-lv-${lv}`
       ) as HTMLButtonElement;
       cellBtn.type = 'button';
       cellBtn.setAttribute('data-date', cell.date);
-      cellBtn.setAttribute('data-level', String(cell.level));
+      cellBtn.setAttribute('data-level', String(lv));
+      cellBtn.setAttribute('data-metric', heatmapMetric);
       cellBtn.setAttribute('aria-label', cellDetail);
       cellBtn.title = cellDetail;
 
@@ -887,18 +1453,19 @@ export function mountInsightsOverview(
     }
 
     const list = createEl(doc, 'div', 'tg-ov-rank-list');
-    const activeQueryLower = query.trim().toLowerCase();
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
-      const isSelected = Boolean(activeQueryLower && activeQueryLower === item.name.toLowerCase());
+      const isSelected = isPickActive(kind, item.name);
       const btn = createEl(doc, 'button', 'tg-ov-rank-item') as HTMLButtonElement;
       btn.type = 'button';
       btn.setAttribute('data-rank-kind', kind);
       btn.setAttribute('data-rank-name', item.name);
+      btn.setAttribute('data-pick-field', kind);
+      btn.setAttribute('data-pick-value', item.name);
       btn.setAttribute('aria-pressed', String(isSelected));
       btn.classList.toggle('is-active', isSelected);
-      btn.title = `${item.name}：${formatExactInt(item.count)} 次（占比 ${toSafeNum(item.sharePct, 0).toFixed(1)}%）${item.extra ? ` · ${item.extra}` : ''}，点击筛选关联会话`;
+      btn.title = `${item.name}：${formatExactInt(item.count)} 次（占比 ${toSafeNum(item.sharePct, 0).toFixed(1)}%）${item.extra ? ` · ${item.extra}` : ''}，点击精确筛选关联会话`;
 
       const rowTop = createEl(doc, 'span', 'tg-ov-rank-top');
       const nameWrap = createEl(doc, 'span', 'tg-ov-rank-name-wrap');
@@ -924,7 +1491,7 @@ export function mountInsightsOverview(
       barTrack.appendChild(barFill);
       btn.appendChild(barTrack);
 
-      btn.addEventListener('click', () => toggleQueryFilter(item.name));
+      btn.addEventListener('click', () => togglePickFilter(kind, item.name));
       list.appendChild(btn);
     }
 
@@ -938,7 +1505,8 @@ export function mountInsightsOverview(
 
     const head = createEl(doc, 'div', 'tg-ov-card-head');
     head.appendChild(createEl(doc, 'h3', 'tg-ov-card-title', '上下文计费组成'));
-    const totalCompTokens = composition.reduce((sum, s) => sum + Math.max(0, s.tokens), 0);
+    const safeTokensList = composition.map((s) => Math.max(0, toSafeNum(s.tokens, 0)));
+    const totalCompTokens = safeTokensList.reduce((sum, tok) => sum + tok, 0);
     head.appendChild(createEl(doc, 'span', 'tg-ov-pill-count', formatTokens(totalCompTokens)));
     card.appendChild(head);
 
@@ -953,10 +1521,12 @@ export function mountInsightsOverview(
     const svg = createSvgNode(doc, 'svg');
     svg.setAttribute('class', 'tg-ov-donut-svg');
     svg.setAttribute('viewBox', '0 0 160 160');
-    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('role', 'group');
+    svg.setAttribute('aria-label', '上下文计费组成占比，点击切片精确筛选');
 
     const radius = 56;
     const circumference = 2 * Math.PI * radius;
+    const arcLengths = allocateDonutArcLengths(safeTokensList, circumference, 1.2);
 
     const track = createSvgNode(doc, 'circle');
     track.setAttribute('class', 'tg-ov-donut-track');
@@ -965,13 +1535,22 @@ export function mountInsightsOverview(
     track.setAttribute('r', String(radius));
     svg.appendChild(track);
 
+    const hasCategoryPick = pick?.field === 'category';
     let cumulativeOffset = 0;
-    for (const slice of composition) {
-      if (slice.tokens <= 0) continue;
-      const frac = slice.tokens / totalCompTokens;
-      const segLen = frac * circumference;
+    for (let i = 0; i < composition.length; i++) {
+      const slice = composition[i];
+      const safeTokens = safeTokensList[i];
+      const segLen = arcLengths[i] || 0;
+      if (safeTokens <= 0 || segLen <= 0) continue;
+      const pct = typeof slice.sharePct === 'number' && Number.isFinite(slice.sharePct)
+        ? slice.sharePct
+        : (safeTokens / totalCompTokens) * 100;
+      const isSelected = isPickActive('category', slice.key);
       const arc = createSvgNode(doc, 'circle');
-      arc.setAttribute('class', `tg-ov-donut-arc ${toneClass(slice.tone)}`);
+      const arcClasses = ['tg-ov-donut-arc', toneClass(slice.tone)];
+      if (isSelected) arcClasses.push('is-selected');
+      else if (hasCategoryPick) arcClasses.push('is-dimmed');
+      arc.setAttribute('class', arcClasses.join(' '));
       arc.setAttribute('cx', '80');
       arc.setAttribute('cy', '80');
       arc.setAttribute('r', String(radius));
@@ -979,6 +1558,25 @@ export function mountInsightsOverview(
       arc.setAttribute('stroke-dashoffset', `${(-cumulativeOffset).toFixed(2)}`);
       arc.setAttribute('transform', 'rotate(-90 80 80)');
       arc.setAttribute('data-slice', slice.key);
+      arc.setAttribute('data-pick-field', 'category');
+      arc.setAttribute('data-pick-value', slice.key);
+      arc.setAttribute('role', 'button');
+      arc.setAttribute('tabindex', '0');
+      arc.setAttribute('aria-pressed', String(isSelected));
+      const arcLabel = `${slice.label}：${formatTokens(safeTokens)} (${pct.toFixed(1)}%)，点击精确筛选`;
+      arc.setAttribute('aria-label', arcLabel);
+      const arcTitle = createSvgNode(doc, 'title');
+      arcTitle.textContent = arcLabel;
+      arc.appendChild(arcTitle);
+      arc.addEventListener('click', () => togglePickFilter('category', slice.key));
+      arc.addEventListener('keydown', (ev: Event) => {
+        const kev = ev as KeyboardEvent;
+        if (kev.repeat) return;
+        if (kev.key === 'Enter' || kev.key === ' ') {
+          kev.preventDefault();
+          togglePickFilter('category', slice.key);
+        }
+      });
       svg.appendChild(arc);
       cumulativeOffset += segLen;
     }
@@ -992,9 +1590,22 @@ export function mountInsightsOverview(
     layout.appendChild(donutBox);
 
     const legend = createEl(doc, 'div', 'tg-ov-donut-legend');
-    for (const slice of composition) {
-      const row = createEl(doc, 'div', 'tg-ov-donut-row');
-      if (slice.tokens <= 0) row.classList.add('is-zero');
+    for (let i = 0; i < composition.length; i++) {
+      const slice = composition[i];
+      const safeTokens = safeTokensList[i];
+      const pct = typeof slice.sharePct === 'number' && Number.isFinite(slice.sharePct)
+        ? slice.sharePct
+        : (safeTokens / totalCompTokens) * 100;
+      const isSelected = isPickActive('category', slice.key);
+      const row = createEl(doc, 'button', 'tg-ov-donut-row') as HTMLButtonElement;
+      row.type = 'button';
+      row.setAttribute('data-slice', slice.key);
+      row.setAttribute('data-pick-field', 'category');
+      row.setAttribute('data-pick-value', slice.key);
+      row.setAttribute('aria-pressed', String(isSelected));
+      row.classList.toggle('is-active', isSelected);
+      if (safeTokens <= 0) row.classList.add('is-zero');
+      row.title = `${slice.label}：${formatTokens(safeTokens)} (${pct.toFixed(1)}%)，点击精确筛选关联会话`;
 
       const left = createEl(doc, 'span', 'tg-ov-donut-key');
       left.appendChild(createEl(doc, 'span', `tg-ov-tone-dot ${toneClass(slice.tone)}`));
@@ -1004,10 +1615,11 @@ export function mountInsightsOverview(
         doc,
         'span',
         'tg-ov-donut-val',
-        `${formatTokens(slice.tokens)} (${toSafeNum(slice.sharePct, 0).toFixed(1)}%)`
+        `${formatTokens(safeTokens)} (${pct.toFixed(1)}%)`
       );
       row.appendChild(left);
       row.appendChild(right);
+      row.addEventListener('click', () => togglePickFilter('category', slice.key));
       legend.appendChild(row);
     }
 
@@ -1039,8 +1651,17 @@ export function mountInsightsOverview(
 
     const list = createEl(doc, 'div', 'tg-ov-model-list');
     for (const m of models) {
-      const row = createEl(doc, 'div', 'tg-ov-model-row');
-      const top = createEl(doc, 'div', 'tg-ov-model-top');
+      const isSelected = isPickActive('model', m.model);
+      const row = createEl(doc, 'button', 'tg-ov-model-row') as HTMLButtonElement;
+      row.type = 'button';
+      row.setAttribute('data-model', m.model);
+      row.setAttribute('data-pick-field', 'model');
+      row.setAttribute('data-pick-value', m.model);
+      row.setAttribute('aria-pressed', String(isSelected));
+      row.classList.toggle('is-active', isSelected);
+      row.title = `按模型 ${m.label || m.model} 精确筛选关联会话（再次点击取消）`;
+
+      const top = createEl(doc, 'span', 'tg-ov-model-top');
       top.appendChild(createEl(doc, 'strong', 'tg-ov-model-name', m.label || m.model));
       top.appendChild(createEl(doc, 'span', 'tg-ov-model-cost', formatUsd(m.estimatedCostUsd)));
       row.appendChild(top);
@@ -1048,14 +1669,14 @@ export function mountInsightsOverview(
       const hitStr = fmtPct(m.cacheHitRatePct);
       const meta = createEl(
         doc,
-        'div',
+        'span',
         'tg-ov-model-meta',
         `${formatExactInt(m.calls)} 次调用 · 缓存命中 ${hitStr} · 未命中 ${formatTokens(m.inputTokens)} · 缓存读 ${formatTokens(m.cacheReadTokens)} · 输出 ${formatTokens(m.outputTokens)}`
       );
       row.appendChild(meta);
 
-      const barTrack = createEl(doc, 'div', 'tg-ov-model-bar-track');
-      const barFill = createEl(doc, 'div', 'tg-ov-model-bar-fill');
+      const barTrack = createEl(doc, 'span', 'tg-ov-model-bar-track');
+      const barFill = createEl(doc, 'span', 'tg-ov-model-bar-fill');
       const ratio = maxCost > 0
         ? (m.estimatedCostUsd / maxCost) * 100
         : (maxCalls > 0 ? (m.calls / maxCalls) * 100 : 0);
@@ -1063,6 +1684,7 @@ export function mountInsightsOverview(
       barTrack.appendChild(barFill);
       row.appendChild(barTrack);
 
+      row.addEventListener('click', () => togglePickFilter('model', m.model));
       list.appendChild(row);
     }
 
@@ -1070,14 +1692,86 @@ export function mountInsightsOverview(
     return card;
   }
 
+  function renderMiniCompositionDonut(slices: CompositionSlice[] | undefined): HTMLElement {
+    const wrap = createEl(doc, 'span', 'tg-ov-mini-donut-wrap');
+    const safeSlices = Array.isArray(slices) ? slices : [];
+    const safeTokensList = safeSlices.map((s) => Math.max(0, toSafeNum(s.tokens, 0)));
+    const total = safeTokensList.reduce((sum, tok) => sum + tok, 0);
+
+    const svg = createSvgNode(doc, 'svg');
+    svg.setAttribute('class', total > 0 ? 'tg-ov-mini-donut' : 'tg-ov-mini-donut is-empty');
+    svg.setAttribute('viewBox', '0 0 32 32');
+    svg.setAttribute('width', '32');
+    svg.setAttribute('height', '32');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('data-role', 'mini-composition');
+    svg.setAttribute('data-state', total > 0 ? 'ready' : 'empty');
+
+    const radius = 11;
+    const circumference = 2 * Math.PI * radius;
+
+    const track = createSvgNode(doc, 'circle');
+    track.setAttribute('class', 'tg-ov-mini-donut-track');
+    track.setAttribute('cx', '16');
+    track.setAttribute('cy', '16');
+    track.setAttribute('r', String(radius));
+    svg.appendChild(track);
+
+    if (total > 0) {
+      let offset = 0;
+      const topSummary: string[] = [];
+      const sortedNonZero = safeSlices
+        .map((s, idx) => ({ slice: s, tokens: safeTokensList[idx] }))
+        .filter((item) => item.tokens > 0)
+        .sort((a, b) => b.tokens - a.tokens);
+      for (const item of sortedNonZero.slice(0, 3)) {
+        const s = item.slice;
+        const pct = typeof s.sharePct === 'number' && Number.isFinite(s.sharePct)
+          ? s.sharePct
+          : (item.tokens / total) * 100;
+        topSummary.push(`${s.label} ${pct.toFixed(0)}%`);
+      }
+
+      const arcLengths = allocateDonutArcLengths(safeTokensList, circumference, 0.6);
+      for (let i = 0; i < safeSlices.length; i++) {
+        const slice = safeSlices[i];
+        const tokens = safeTokensList[i];
+        const segLen = arcLengths[i] || 0;
+        if (tokens <= 0 || segLen <= 0) continue;
+        const arc = createSvgNode(doc, 'circle');
+        arc.setAttribute('class', `tg-ov-mini-donut-arc ${toneClass(slice.tone)}`);
+        arc.setAttribute('cx', '16');
+        arc.setAttribute('cy', '16');
+        arc.setAttribute('r', String(radius));
+        arc.setAttribute('stroke-dasharray', `${segLen.toFixed(2)} ${circumference.toFixed(2)}`);
+        arc.setAttribute('stroke-dashoffset', `${(-offset).toFixed(2)}`);
+        arc.setAttribute('transform', 'rotate(-90 16 16)');
+        arc.setAttribute('data-slice', slice.key);
+        svg.appendChild(arc);
+        offset += segLen;
+      }
+      wrap.title = `上下文组成（${formatTokens(total)}）：${topSummary.join(' · ')}`;
+    } else {
+      wrap.title = '暂无上下文组成采样';
+    }
+
+    wrap.appendChild(svg);
+    return wrap;
+  }
+
   function renderSessionCard(cardData: OverviewSessionCard): HTMLButtonElement {
     const cardBtn = createEl(doc, 'button', 'tg-ov-session-card') as HTMLButtonElement;
     cardBtn.type = 'button';
     cardBtn.setAttribute('data-conversation-id', cardData.conversationId);
+    if (cardData.archived === true) {
+      cardBtn.classList.add('is-archived');
+    }
     cardBtn.title = `点击打开会话：${cardData.title || cardData.conversationId}`;
 
-    // 第 1 行：运行态指示 + 标题 + 模型徽标
+    // 第 1 行：迷你组成环图 + 运行态指示 + 标题 + 模型徽标
     const head = createEl(doc, 'span', 'tg-ov-session-head');
+    head.appendChild(renderMiniCompositionDonut(cardData.miniComposition));
+
     const titleWrapEl = createEl(doc, 'span', 'tg-ov-session-title-wrap');
     if (cardData.isRunning) {
       const dot = createEl(doc, 'span', 'tg-ov-live-dot');
@@ -1098,7 +1792,18 @@ export function mountInsightsOverview(
     head.appendChild(modelBadge);
     cardBtn.appendChild(head);
 
-    // 第 2 行：工作区、子代理/派生数、掉缓存告警标
+    // 可选预览行：最后一条用户消息预览（单行省略）
+    const lastMsg = typeof cardData.lastUserMessage === 'string'
+      ? cardData.lastUserMessage.replace(/\s+/g, ' ').trim()
+      : '';
+    if (lastMsg) {
+      const msgEl = createEl(doc, 'span', 'tg-ov-session-msg', truncateByCodePoints(lastMsg, 240));
+      msgEl.setAttribute('data-role', 'last-user-message');
+      msgEl.title = truncateByCodePoints(lastMsg, 500);
+      cardBtn.appendChild(msgEl);
+    }
+
+    // 第 2 行：工作区、运行态、子代理/家族合计、已归档/未定价提示、掉缓存告警标
     const tags = createEl(doc, 'span', 'tg-ov-session-tags');
     tags.appendChild(
       createEl(doc, 'span', 'tg-ov-badge', cardData.workspaceName || '未绑定工作区')
@@ -1108,15 +1813,55 @@ export function mountInsightsOverview(
       tags.appendChild(createEl(doc, 'span', 'tg-ov-badge is-ok', '运行中'));
     }
 
+    if (cardData.archived === true) {
+      const archivedBadge = createEl(doc, 'span', 'tg-ov-badge is-muted', '已归档');
+      archivedBadge.setAttribute('data-role', 'archived-badge');
+      archivedBadge.title = '该会话已归档';
+      tags.appendChild(archivedBadge);
+    }
+
     if (cardData.isChild) {
       const childText = cardData.agentName ? `子代理 · ${cardData.agentName}` : '子代理会话';
       tags.appendChild(createEl(doc, 'span', 'tg-ov-badge is-primary', childText));
     }
 
-    if (cardData.childCount > 0) {
+    const childCount = Math.max(0, Math.round(toSafeNum(cardData.childCount, 0)));
+    if (childCount > 0) {
       tags.appendChild(
-        createEl(doc, 'span', 'tg-ov-badge is-primary', `${formatExactInt(cardData.childCount)} 个子代理`)
+        createEl(doc, 'span', 'tg-ov-badge is-primary', `${formatExactInt(childCount)} 个子代理`)
       );
+    }
+
+    const hasTeamTok =
+      typeof cardData.teamTokens === 'number' &&
+      Number.isFinite(cardData.teamTokens) &&
+      cardData.teamTokens >= 0;
+    const hasTeamCost =
+      typeof cardData.teamCostUsd === 'number' &&
+      Number.isFinite(cardData.teamCostUsd) &&
+      cardData.teamCostUsd >= 0;
+    if (
+      (hasTeamTok || hasTeamCost) &&
+      (childCount > 0 || (hasTeamTok && cardData.teamTokens! > 0) || (hasTeamCost && cardData.teamCostUsd! > 0))
+    ) {
+      const teamTokStr = hasTeamTok ? formatTokens(cardData.teamTokens) : '--';
+      const teamCostStr = hasTeamCost ? formatUsd(cardData.teamCostUsd) : '--';
+      const familyBadge = createEl(
+        doc,
+        'span',
+        'tg-ov-badge is-family',
+        `家族 ${teamTokStr} tok · ${teamCostStr}`
+      );
+      familyBadge.setAttribute('data-role', 'family-totals');
+      familyBadge.title = '包含当前会话与全部子会话的家族合计用量与预估费用';
+      tags.appendChild(familyBadge);
+    }
+
+    if (typeof cardData.unpricedCalls === 'number' && cardData.unpricedCalls > 0) {
+      const unpricedBadge = createEl(doc, 'span', 'tg-ov-badge is-warn', '含未定价');
+      unpricedBadge.setAttribute('data-role', 'unpriced-badge');
+      unpricedBadge.title = `含 ${formatExactInt(cardData.unpricedCalls)} 次未定价模型调用`;
+      tags.appendChild(unpricedBadge);
     }
 
     if (cardData.unexpectedDrops > 0) {
@@ -1245,6 +1990,9 @@ export function mountInsightsOverview(
     section.appendChild(wsPills);
 
     // 会话卡片网格
+    const hasActiveFilters = Boolean(
+      selectedDate || startDate || endDate || selectedWorkspace || query || pick || coverage !== 'all'
+    );
     if (data.sessions.length === 0) {
       const emptyBox = createEl(doc, 'div', 'tg-ov-empty-box');
       emptyBox.appendChild(
@@ -1252,12 +2000,12 @@ export function mountInsightsOverview(
           doc,
           'p',
           'tg-ov-empty-text',
-          selectedDate || selectedWorkspace || query
+          hasActiveFilters
             ? '当前筛选条件下暂无匹配的会话记录'
             : '所选时间范围内暂无本地会话记录'
         )
       );
-      if (selectedDate || selectedWorkspace || query) {
+      if (hasActiveFilters) {
         const resetBtn = createEl(doc, 'button', 'tg-ov-btn tg-ov-btn-sm', '清除筛选条件') as HTMLButtonElement;
         resetBtn.type = 'button';
         resetBtn.setAttribute('data-action', 'reset-filters');
@@ -1361,8 +2109,16 @@ export function mountInsightsOverview(
     const data = overviewData || buildEmptyOverview(currentRange, sort);
     syncWorkspaceSelect(data.workspaces || []);
 
+    // 0. 历史账本增量扫描进度条（仅当未就绪时展示）
+    const backfillBanner = renderBackfillBanner(data.backfill);
+    if (backfillBanner) {
+      bodyWrap.appendChild(backfillBanner);
+    }
+
     // 1. KPI 概览栏
-    bodyWrap.appendChild(renderKpiSection(data.kpi || buildEmptyOverview(currentRange, sort).kpi));
+    bodyWrap.appendChild(
+      renderKpiSection(data.kpi || buildEmptyOverview(currentRange, sort).kpi, data.pricingSummary)
+    );
 
     // 2. 7 天用量柱状图 + 8 周活跃热力图
     const chartsGrid = createEl(doc, 'div', 'tg-ov-charts-grid');
@@ -1409,6 +2165,10 @@ export function mountInsightsOverview(
       const res = (await options.callHost('insights.overview', {
         range: currentRange,
         date: selectedDate || undefined,
+        startDate: !selectedDate && startDate ? startDate : undefined,
+        endDate: !selectedDate && endDate ? endDate : undefined,
+        coverage,
+        pick: pick ? { field: pick.field, value: pick.value } : undefined,
         workspace: selectedWorkspace || undefined,
         query: query || undefined,
         sort,
@@ -1423,6 +2183,20 @@ export function mountInsightsOverview(
       }
 
       overviewData = res;
+      if (
+        !selectedDate &&
+        startDate &&
+        endDate &&
+        isValidDateKey(res.startDate) &&
+        isValidDateKey(res.endDate)
+      ) {
+        startDate = res.startDate.trim();
+        endDate = res.endDate.trim();
+        if (!customDateHint.classList.contains('is-error')) {
+          startDateInput.value = startDate;
+          endDateInput.value = endDate;
+        }
+      }
       if (typeof res.page === 'number' && res.page >= 1) {
         page = res.page;
       }
@@ -1453,9 +2227,11 @@ export function mountInsightsOverview(
       defaultRange = next;
       if (currentRange !== next) {
         currentRange = next;
-        page = 1;
-        syncToolbarControls();
-        void fetchOverview({ forceRefresh: false });
+        if (!startDate && !endDate && !selectedDate) {
+          page = 1;
+          syncToolbarControls();
+          void fetchOverview({ forceRefresh: false });
+        }
       }
     },
     unmount() {

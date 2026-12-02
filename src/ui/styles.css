@@ -2359,15 +2359,110 @@ dialog::backdrop {
 
 .tg-ov-toolbar-filters {
   display: grid;
-  grid-template-columns: minmax(150px, 0.9fr) minmax(200px, 1.8fr) minmax(130px, 0.7fr);
+  grid-template-columns: minmax(135px, 0.9fr) minmax(180px, 1.7fr) minmax(120px, 0.7fr) auto;
   gap: 0.55rem;
   align-items: center;
 }
 
-@media (max-width: 720px) {
+@media (max-width: 860px) {
+  .tg-ov-toolbar-filters {
+    grid-template-columns: 1fr 1fr;
+  }
+  .tg-ov-search-wrap {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 520px) {
   .tg-ov-toolbar-filters {
     grid-template-columns: 1fr;
   }
+}
+
+.tg-ov-custom-date-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.5rem 0.65rem;
+  border-radius: 9px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+}
+
+.tg-ov-custom-date-bar[hidden] {
+  display: none;
+}
+
+.tg-ov-custom-date-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  min-inline-size: 0;
+}
+
+.tg-ov-custom-date-label {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.tg-ov-custom-date-sep {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}
+
+.tg-ov-custom-date-hint {
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.tg-ov-custom-date-hint.is-error {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.tg-ov-coverage-seg {
+  justify-self: start;
+}
+
+.tg-ov-active-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.tg-ov-active-chips[hidden] {
+  display: none;
+}
+
+.tg-ov-pick-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.14rem 0.45rem 0.14rem 0.6rem;
+  border-radius: 999px;
+  border: 1px solid var(--tg-ov-tone-indigo);
+  background: color-mix(in srgb, var(--tg-ov-tone-indigo) 12%, transparent);
+  color: var(--tg-ov-tone-indigo);
+  font-size: 0.76rem;
+  font-weight: 600;
+  max-inline-size: 100%;
+}
+
+.tg-ov-pick-chip[hidden] {
+  display: none;
+}
+
+.tg-ov-pick-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tg-ov-select,
@@ -2382,6 +2477,13 @@ dialog::backdrop {
   color: var(--text-primary);
   inline-size: 100%;
   min-inline-size: 0;
+}
+
+.tg-ov-input.tg-ov-date-input {
+  inline-size: auto;
+  min-inline-size: 130px;
+  max-inline-size: 100%;
+  font-variant-numeric: tabular-nums;
 }
 
 .tg-ov-search-wrap {
@@ -2462,6 +2564,48 @@ dialog::backdrop {
   color: var(--text-secondary);
 }
 
+.tg-ov-backfill-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  padding: 0.55rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border-primary));
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-secondary));
+}
+
+.tg-ov-backfill-info {
+  flex: 1 1 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  min-inline-size: 0;
+}
+
+.tg-ov-backfill-text {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-backfill-track {
+  inline-size: 100%;
+  block-size: 5px;
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+  overflow: hidden;
+}
+
+.tg-ov-backfill-fill {
+  block-size: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.2s ease;
+}
+
 /* KPI 概览栏 */
 .tg-ov-kpi-grid {
   display: grid;
@@ -2528,6 +2672,27 @@ dialog::backdrop {
   font-variant-numeric: tabular-nums;
   line-height: 1.35;
   overflow-wrap: anywhere;
+}
+
+.tg-ov-kpi-badge {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  margin-block-start: 0.15rem;
+  padding: 0.1rem 0.48rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+}
+
+.tg-ov-kpi-badge.is-warn {
+  border-color: color-mix(in srgb, var(--warning) 52%, var(--border-secondary));
+  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  color: var(--warning);
 }
 
 /* 通用卡片容器 */
@@ -2716,6 +2881,19 @@ dialog::backdrop {
 }
 
 /* 8 周活动热力图 */
+.tg-ov-heat-controls {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.tg-ov-seg-sm .tg-ov-seg-btn {
+  font-size: 0.7rem;
+  padding: 0.16rem 0.48rem;
+  min-block-size: 22px;
+}
+
 .tg-ov-heat-scale {
   display: inline-flex;
   align-items: center;
@@ -2908,6 +3086,20 @@ dialog::backdrop {
   fill: none;
   stroke-width: 18;
   stroke-linecap: butt;
+  cursor: pointer;
+  transition: opacity 0.14s ease, stroke-width 0.14s ease;
+}
+
+.tg-ov-donut-arc:hover {
+  stroke-width: 20;
+}
+
+.tg-ov-donut-arc.is-selected {
+  stroke-width: 21;
+}
+
+.tg-ov-donut-arc.is-dimmed {
+  opacity: 0.35;
 }
 
 .tg-ov-tone-indigo { --tg-ov-slice-color: var(--tg-ov-tone-indigo); }
@@ -2969,7 +3161,27 @@ dialog::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
+  font: inherit;
   font-size: 0.76rem;
+  inline-size: 100%;
+  padding: 0.22rem 0.42rem;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: start;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.tg-ov-donut-row:hover {
+  border-color: var(--border-primary);
+  background: var(--bg-primary);
+}
+
+.tg-ov-donut-row.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg-primary));
 }
 
 .tg-ov-donut-row.is-zero {
@@ -3006,9 +3218,24 @@ dialog::backdrop {
   border-radius: 8px;
   border: 1px solid var(--border-secondary);
   background: var(--bg-primary);
+  color: var(--text-primary);
+  font: inherit;
+  text-align: start;
+  inline-size: 100%;
+  cursor: pointer;
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.tg-ov-model-row:hover {
+  border-color: var(--accent);
+}
+
+.tg-ov-model-row.is-active {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 11%, var(--bg-primary));
 }
 
 .tg-ov-model-top {
@@ -3016,6 +3243,7 @@ dialog::backdrop {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
+  inline-size: 100%;
 }
 
 .tg-ov-model-name {
@@ -3039,6 +3267,7 @@ dialog::backdrop {
 }
 
 .tg-ov-model-bar-track {
+  display: block;
   block-size: 4px;
   inline-size: 100%;
   border-radius: 999px;
@@ -3047,6 +3276,7 @@ dialog::backdrop {
 }
 
 .tg-ov-model-bar-fill {
+  display: block;
   block-size: 100%;
   border-radius: 999px;
   background: var(--tg-ov-tone-emerald);
@@ -3112,10 +3342,19 @@ dialog::backdrop {
   background: color-mix(in srgb, var(--accent) 5%, var(--bg-primary));
 }
 
+.tg-ov-session-card.is-archived {
+  border-style: dashed;
+  background: color-mix(in srgb, var(--bg-tertiary) 35%, var(--bg-primary));
+}
+
 .tg-ov-session-card:focus-visible,
 .tg-ov-bar-col:focus-visible,
 .tg-ov-heat-cell:focus-visible,
 .tg-ov-rank-item:focus-visible,
+.tg-ov-donut-arc:focus-visible,
+.tg-ov-donut-row:focus-visible,
+.tg-ov-model-row:focus-visible,
+.tg-ov-chip-clear:focus-visible,
 .tg-ov-ws-pill:focus-visible,
 .tg-ov-seg-btn:focus-visible,
 .tg-ov-btn:focus-visible,
@@ -3127,11 +3366,39 @@ dialog::backdrop {
 
 .tg-ov-session-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
   inline-size: 100%;
   min-inline-size: 0;
+}
+
+.tg-ov-mini-donut-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 32px;
+  block-size: 32px;
+  flex: none;
+}
+
+.tg-ov-mini-donut {
+  display: block;
+  inline-size: 32px;
+  block-size: 32px;
+}
+
+.tg-ov-mini-donut-track {
+  fill: none;
+  stroke: var(--bg-tertiary);
+  stroke-width: 5;
+}
+
+.tg-ov-mini-donut-arc {
+  fill: none;
+  stroke-width: 5;
+  stroke-linecap: butt;
+  stroke: var(--tg-ov-slice-color, var(--accent));
 }
 
 .tg-ov-session-title-wrap {
@@ -3155,6 +3422,17 @@ dialog::backdrop {
   font-size: 0.84rem;
   font-weight: 700;
   line-height: 1.3;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-ov-session-msg {
+  display: block;
+  inline-size: 100%;
+  font-size: 0.74rem;
+  color: var(--text-secondary);
+  line-height: 1.35;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3195,6 +3473,25 @@ dialog::backdrop {
 .tg-ov-badge.is-primary {
   border-color: color-mix(in srgb, var(--accent) 48%, var(--border-secondary));
   color: var(--accent);
+}
+
+.tg-ov-badge.is-family {
+  border-color: color-mix(in srgb, var(--tg-ov-tone-indigo) 48%, var(--border-secondary));
+  background: color-mix(in srgb, var(--tg-ov-tone-indigo) 10%, var(--bg-tertiary));
+  color: var(--tg-ov-tone-indigo);
+}
+
+.tg-ov-badge.is-warn {
+  border-color: color-mix(in srgb, var(--warning) 48%, var(--border-secondary));
+  background: color-mix(in srgb, var(--warning) 10%, var(--bg-tertiary));
+  color: var(--warning);
+}
+
+.tg-ov-badge.is-muted {
+  border-color: var(--border-secondary);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  opacity: 0.85;
 }
 
 .tg-ov-badge.is-danger {

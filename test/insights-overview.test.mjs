@@ -662,6 +662,10 @@ function makeDefaultSettings() {
 function makeMockOverviewResponse(params = {}) {
   const range = params.range || '7d';
   const selectedDate = params.date || '';
+  const startDate = params.startDate || '';
+  const endDate = params.endDate || '';
+  const coverage = params.coverage || 'all';
+  const pick = params.pick || null;
   const selectedWorkspace = params.workspace || '';
   const query = params.query || '';
   const sort = params.sort || 'recent';
@@ -749,7 +753,16 @@ function makeMockOverviewResponse(params = {}) {
       unexpectedWasteUsd: 0.24,
       activeDurationMs: 185000,
       lastActiveMs: Date.UTC(2026, 11, 1, 14, 20, 0),
-      lastDropCause: 'prefix_rule_changed'
+      lastDropCause: 'prefix_rule_changed',
+      miniComposition: [
+        { key: 'tools', label: '工具调用与返回', tone: 'cyan', tokens: 60000, sharePct: 60.0 },
+        { key: 'user', label: '用户消息', tone: 'blue', tokens: 40000, sharePct: 40.0 }
+      ],
+      lastUserMessage: '请帮我排查热力图与会话卡片的上下文组成渲染',
+      teamCostUsd: 3.03,
+      teamTokens: 770000,
+      archived: false,
+      unpricedCalls: 2
     },
     {
       conversationId: 'conv-target-2',
@@ -780,12 +793,20 @@ function makeMockOverviewResponse(params = {}) {
       unexpectedWasteUsd: 0,
       activeDurationMs: 65000,
       lastActiveMs: Date.UTC(2026, 11, 1, 13, 10, 0),
-      lastDropCause: null
+      lastDropCause: null,
+      lastUserMessage: '',
+      archived: true,
+      unpricedCalls: 0
     }
   ];
 
   const filtered = allSessions.filter((s) => {
+    if (coverage === 'active' && s.archived) return false;
+    if (coverage === 'archived' && !s.archived) return false;
     if (selectedWorkspace && s.workspacePath !== selectedWorkspace && s.workspaceName !== selectedWorkspace) {
+      return false;
+    }
+    if (pick && pick.field === 'model' && s.model !== pick.value) {
       return false;
     }
     if (query) {
@@ -800,6 +821,10 @@ function makeMockOverviewResponse(params = {}) {
     updatedAt: Date.UTC(2026, 11, 1, 14, 30, 0),
     range,
     selectedDate,
+    startDate,
+    endDate,
+    coverage,
+    pick,
     selectedWorkspace,
     query,
     sort,
@@ -885,7 +910,9 @@ function makeMockOverviewResponse(params = {}) {
     sessions: filtered,
     totalSessions: 48,
     page,
-    pageSize
+    pageSize,
+    backfill: params.backfill ?? { totalFiles: 10, scannedFiles: 10, ready: true, percent: 100 },
+    pricingSummary: params.pricingSummary ?? { unpricedModels: [], unpricedCalls: 0 }
   };
 }
 
@@ -1235,21 +1262,35 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
   await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.date === undefined);
   assert.equal(sr.querySelector('[data-role="selected-date-chip"]').hidden, true);
 
-  // 点击技能 / 工具 / 命令排行筛选，再次点击清除
+  // 点击技能 / 工具 / 命令排行改为精确 pick 筛选（不污染自由文本搜索框 query），再次点击清除
   const skillBtn = sr.querySelector('[data-rank-kind="skill"][data-rank-name="writing-plans"]');
   assert.ok(skillBtn);
   skillBtn.click();
-  await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.query === 'writing-plans');
-  assert.equal(sr.querySelector('[data-role="search-input"]').value, 'writing-plans');
+  await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.pick?.value === 'writing-plans');
+  assert.deepEqual(rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.pick, {
+    field: 'skill',
+    value: 'writing-plans'
+  });
+  assert.equal(sr.querySelector('[data-role="search-input"]').value, '');
+  assert.equal(sr.querySelector('[data-role="pick-chip"]').hidden, false);
 
   sr.querySelector('[data-rank-kind="tool"][data-rank-name="read_file"]').click();
-  await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.query === 'read_file');
+  await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.pick?.value === 'read_file');
+  assert.deepEqual(rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.pick, {
+    field: 'tool',
+    value: 'read_file'
+  });
 
   sr.querySelector('[data-rank-kind="command"][data-rank-name="git"]').click();
-  await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.query === 'git');
+  await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.pick?.value === 'git');
+  assert.deepEqual(rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.pick, {
+    field: 'command',
+    value: 'git'
+  });
 
   sr.querySelector('[data-rank-kind="command"][data-rank-name="git"]').click();
-  await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.query === undefined);
+  await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.pick === undefined);
+  assert.equal(sr.querySelector('[data-role="pick-chip"]').hidden, true);
 
   // 点击工作区胶囊筛选与取消
   const wsPill = sr.querySelector('.tg-ov-ws-pill[data-workspace="D:/Demo/TianGong"]');
@@ -1876,4 +1917,558 @@ test('R1 回归(Major-3 & Major-4): 首拉静默失败脱困、runServiceTask �
   assert.match(sr.getElementById('ds-manual-cmd-input').value, /--remote-debugging-port=0/);
 
   if (typeof routeCleanup === 'function') routeCleanup();
+});
+
+test('Phase 3: 自定义日期、精确 pick 与 query 正交叠加、热力图切换、coverage、backfill 与会话卡升级', async () => {
+  const ovCode = await buildOverviewModuleInMemory();
+  assertSafeText('insights-overview bundle', ovCode, { checkBundleRules: true });
+
+  // 验证 insights-overview.ts 中全部类名均遵循 tg-ov- 或状态前缀 is-
+  const ovSource = readFileSync(join(ROOT_DIR, 'src/ui/insights-overview.ts'), 'utf8');
+  assertSafeText('insights-overview source', ovSource, { checkBundleRules: true });
+
+  const ovDom = createMockDomSandbox();
+  const ovSandbox = {
+    document: ovDom.documentObj,
+    window: ovDom.windowObj,
+    setTimeout,
+    clearTimeout,
+    console
+  };
+  ovSandbox.globalThis = ovSandbox;
+  vm.createContext(ovSandbox);
+  vm.runInContext(ovCode, ovSandbox);
+
+  const calls = [];
+  let mockBackfill = { totalFiles: 20, scannedFiles: 12, ready: false, percent: 60 };
+  let mockPricingSummary = { unpricedModels: ['experimental-x', 'beta-y'], unpricedCalls: 3 };
+
+  const hostEl = ovDom.documentObj.createElement('div');
+  ovDom.body.appendChild(hostEl);
+
+  const handle = ovSandbox.TianGongOverviewMod.mountInsightsOverview(hostEl, {
+    callHost: (method, params) => {
+      calls.push({ method, params: params ? structuredClone(params) : {} });
+      return Promise.resolve(
+        makeMockOverviewResponse({
+          ...params,
+          backfill: mockBackfill,
+          pricingSummary: mockPricingSummary
+        })
+      );
+    }
+  });
+
+  await waitFor(() => calls.length === 1 && hostEl.querySelectorAll('.tg-ov-session-card').length === 2);
+
+  // 1. 顶部 backfill 进度条与未定价调用徽章
+  const bfBanner = hostEl.querySelector('[data-role="backfill-banner"]');
+  assert.ok(bfBanner, 'backfill 未就绪时应显示进度条');
+  assert.ok(bfBanner.textContent.includes('已索引 12 / 20 个会话 (60%)'));
+  const bfBar = bfBanner.querySelector('[role="progressbar"]');
+  assert.equal(bfBar.getAttribute('aria-valuenow'), '60');
+
+  const unpricedSummary = hostEl.querySelector('[data-role="unpriced-summary-badge"]');
+  assert.ok(unpricedSummary, '存在未定价调用时应展示 KPI 提示徽章');
+  assert.equal(unpricedSummary.textContent, '含 3 次未定价调用');
+  assert.ok(unpricedSummary.title.includes('experimental-x'));
+  assert.ok(unpricedSummary.title.includes('beta-y'));
+
+  // 点击 backfill 刷新后当 ready=true 进度条自动消失
+  mockBackfill = { totalFiles: 20, scannedFiles: 20, ready: true, percent: 100 };
+  hostEl.querySelector('[data-action="refresh-backfill"]').click();
+  await waitFor(() => calls.length === 2 && hostEl.querySelector('[data-role="backfill-banner"]') === null);
+  assert.equal(calls.at(-1).params.forceRefresh, true);
+
+  // 2. 会话卡片升级：32x32 迷你环图 / 末条用户消息 / 家族合计 / 已归档 / 未定价与空数据优雅降级
+  const card1 = hostEl.querySelector('[data-conversation-id="conv-target-1"]');
+  assert.ok(card1);
+  const miniReady = card1.querySelector('[data-role="mini-composition"]');
+  assert.ok(miniReady);
+  assert.equal(miniReady.getAttribute('viewBox'), '0 0 32 32');
+  assert.equal(miniReady.getAttribute('data-state'), 'ready');
+  assert.equal(miniReady.querySelectorAll('.tg-ov-mini-donut-arc').length, 2);
+
+  const msgEl = card1.querySelector('[data-role="last-user-message"]');
+  assert.ok(msgEl);
+  assert.equal(msgEl.textContent, '请帮我排查热力图与会话卡片的上下文组成渲染');
+  assert.equal(msgEl.title, '请帮我排查热力图与会话卡片的上下文组成渲染');
+
+  const familyBadge = card1.querySelector('[data-role="family-totals"]');
+  assert.ok(familyBadge);
+  assert.equal(familyBadge.textContent, '家族 770k tok · $3.03');
+
+  const card1Unpriced = card1.querySelector('[data-role="unpriced-badge"]');
+  assert.ok(card1Unpriced);
+  assert.equal(card1Unpriced.textContent, '含未定价');
+
+  const card2 = hostEl.querySelector('[data-conversation-id="conv-target-2"]');
+  assert.ok(card2);
+  const miniEmpty = card2.querySelector('[data-role="mini-composition"]');
+  assert.ok(miniEmpty);
+  assert.equal(miniEmpty.getAttribute('data-state'), 'empty');
+  assert.equal(miniEmpty.querySelectorAll('.tg-ov-mini-donut-arc').length, 0);
+  assert.equal(card2.querySelector('[data-role="last-user-message"]'), null);
+  assert.equal(card2.querySelector('[data-role="archived-badge"]').textContent, '已归档');
+  assert.equal(card2.classList.contains('is-archived'), true);
+
+  // 3. 自定义日期范围：非法日期拦截 -> 合法日期应用 -> 清除单日 -> 点热力图清除自定义 -> 切回预设 7d 清除自定义
+  const customToggleBtn = hostEl.querySelector('[data-action="toggle-custom-date"]');
+  customToggleBtn.click();
+  const customBar = hostEl.querySelector('[data-role="custom-date-bar"]');
+  assert.equal(customBar.hidden, false);
+
+  const startInput = hostEl.querySelector('[data-role="custom-start-date"]');
+  const endInput = hostEl.querySelector('[data-role="custom-end-date"]');
+  const applyBtn = hostEl.querySelector('[data-action="apply-custom-date"]');
+
+  // 起止倒挂校验
+  startInput.value = '2026-11-25';
+  endInput.value = '2026-11-10';
+  const callsBeforeInvalid = calls.length;
+  applyBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls.length, callsBeforeInvalid, '非法起止日期不得触发 RPC');
+  assert.ok(hostEl.querySelector('[data-role="custom-date-hint"]').textContent.includes('不能晚于'));
+
+  // 合法范围应用
+  startInput.value = '2026-11-10';
+  endInput.value = '2026-11-20';
+  applyBtn.click();
+  await waitFor(() => calls.length === callsBeforeInvalid + 1);
+  assert.equal(calls.at(-1).params.startDate, '2026-11-10');
+  assert.equal(calls.at(-1).params.endDate, '2026-11-20');
+  assert.equal(calls.at(-1).params.date, undefined);
+  assert.equal(hostEl.querySelector('[data-range="7d"]').classList.contains('is-active'), false);
+  assert.equal(hostEl.querySelector('[data-role="custom-date-chip"]').hidden, false);
+
+  // 点击热力图单日时自动清除自定义起止日期
+  const heatCell = hostEl.querySelectorAll('.tg-ov-heat-cell')[8];
+  const singleDate = heatCell.getAttribute('data-date');
+  heatCell.click();
+  await waitFor(() => calls.at(-1).params.date === singleDate);
+  assert.equal(calls.at(-1).params.startDate, undefined);
+  assert.equal(calls.at(-1).params.endDate, undefined);
+  assert.equal(hostEl.querySelector('[data-role="custom-date-chip"]').hidden, true);
+  assert.equal(hostEl.querySelector('[data-role="selected-date-chip"]').hidden, false);
+
+  // 再次应用自定义日期范围时自动清除单日 selectedDate
+  customToggleBtn.click();
+  startInput.value = '2026-11-05';
+  endInput.value = '2026-11-15';
+  applyBtn.click();
+  await waitFor(() => calls.at(-1).params.startDate === '2026-11-05');
+  assert.equal(calls.at(-1).params.date, undefined);
+  assert.equal(hostEl.querySelector('[data-role="selected-date-chip"]').hidden, true);
+
+  // 切回预设 7d（同之前默认 range）时必须生效并清除自定义起止日期
+  hostEl.querySelector('[data-range="7d"]').click();
+  await waitFor(() => calls.at(-1).params.startDate === undefined && calls.at(-1).params.range === '7d');
+  assert.equal(calls.at(-1).params.endDate, undefined);
+  assert.equal(hostEl.querySelector('[data-range="7d"]').classList.contains('is-active'), true);
+
+  // 4. 精确 pick（分类环图切片/图例行、模型行）与自由文本 query 正交叠加
+  const donutArc = hostEl.querySelector('.tg-ov-donut-arc[data-slice="tools"]');
+  assert.ok(donutArc);
+  donutArc.click();
+  await waitFor(() => calls.at(-1).params.pick?.field === 'category' && calls.at(-1).params.pick?.value === 'tools');
+  assert.ok(hostEl.querySelector('[data-role="pick-chip-text"]').textContent.includes('组成: 工具调用与返回'));
+
+  // 点击图例行切换分类 pick
+  const legendUser = hostEl.querySelector('.tg-ov-donut-row[data-slice="user"]');
+  assert.ok(legendUser);
+  legendUser.click();
+  await waitFor(() => calls.at(-1).params.pick?.value === 'user');
+
+  // 点击模型分布行下钻（只保留一条主会话）
+  const modelRow = hostEl.querySelector('.tg-ov-model-row[data-model="gemini-4-neon-xhigh"]');
+  assert.ok(modelRow);
+  modelRow.click();
+  await waitFor(() =>
+    calls.at(-1).params.pick?.field === 'model' &&
+    calls.at(-1).params.pick?.value === 'gemini-4-neon-xhigh' &&
+    hostEl.querySelectorAll('.tg-ov-session-card').length === 1
+  );
+
+  // 在 pick 生效的同时输入 query，两者必须同时透传且互不覆盖
+  const searchEl = hostEl.querySelector('[data-role="search-input"]');
+  searchEl.value = '主会话';
+  searchEl.dispatch('input');
+  await waitFor(() => calls.at(-1).params.query === '主会话');
+  assert.deepEqual(calls.at(-1).params.pick, { field: 'model', value: 'gemini-4-neon-xhigh' });
+
+  // 一键清除 pick 胶囊后保留 query（仅命中含"主会话"的 1 条记录）
+  hostEl.querySelector('[data-action="clear-pick"]').click();
+  await waitFor(() =>
+    calls.at(-1).params.pick === undefined &&
+    hostEl.querySelector('[data-role="pick-chip"]').hidden === true &&
+    hostEl.querySelectorAll('.tg-ov-session-card').length === 1
+  );
+  assert.equal(calls.at(-1).params.query, '主会话');
+  hostEl.querySelector('[data-action="clear-query"]').click();
+  await waitFor(() =>
+    calls.at(-1).params.query === undefined &&
+    hostEl.querySelectorAll('.tg-ov-session-card').length === 2
+  );
+
+  // 5. 热力图 Token / 会话数 维度动态切换（本地重算 0..4 阶梯，不发额外 RPC）
+  const callsBeforeHeatSwitch = calls.length;
+  const sessionsMetricBtn = hostEl.querySelector('[data-heat-metric="sessions"]');
+  assert.ok(sessionsMetricBtn);
+  sessionsMetricBtn.click();
+  assert.equal(calls.length, callsBeforeHeatSwitch, '热力图维度切换应纯本地重算不触发多余 RPC');
+  const switchedCells = hostEl.querySelectorAll('.tg-ov-heat-cell');
+  assert.equal(switchedCells[0].getAttribute('data-metric'), 'sessions');
+  assert.equal(switchedCells[1].getAttribute('data-level'), '2');
+  assert.equal(switchedCells[2].getAttribute('data-level'), '3');
+  assert.equal(switchedCells[3].getAttribute('data-level'), '4');
+  assert.equal(switchedCells[4].getAttribute('data-level'), '1');
+  switchedCells[2].dispatch('mouseenter');
+  assert.ok(hostEl.querySelector('[data-role="heatmap-detail-readout"]').textContent.includes('会话'));
+
+  // 6. 会话覆盖模式 coverage 切换：all -> active -> archived -> all
+  hostEl.querySelector('[data-coverage="active"]').click();
+  await waitFor(() =>
+    calls.at(-1).params.coverage === 'active' &&
+    hostEl.querySelectorAll('.tg-ov-session-card').length === 1 &&
+    Boolean(hostEl.querySelector('[data-conversation-id="conv-target-1"]'))
+  );
+
+  hostEl.querySelector('[data-coverage="archived"]').click();
+  await waitFor(() =>
+    calls.at(-1).params.coverage === 'archived' &&
+    hostEl.querySelectorAll('.tg-ov-session-card').length === 1 &&
+    Boolean(hostEl.querySelector('[data-conversation-id="conv-target-2"]'))
+  );
+
+  hostEl.querySelector('[data-coverage="all"]').click();
+  await waitFor(() =>
+    calls.at(-1).params.coverage === 'all' &&
+    hostEl.querySelectorAll('.tg-ov-session-card').length === 2
+  );
+
+  handle.unmount();
+  assert.equal(hostEl.children.length, 0);
+});
+
+test('Phase 3 R1 回归(Major-2/3/6 & Minor-1/2/3): 自定义 400 天上限与回写、单日与预设范围互斥、偏态热力图、环图精度与空/异常防护', async () => {
+  const ovCode = await buildOverviewModuleInMemory();
+  const ovDom = createMockDomSandbox();
+  const ovSandbox = {
+    document: ovDom.documentObj,
+    window: ovDom.windowObj,
+    setTimeout,
+    clearTimeout,
+    console
+  };
+  ovSandbox.globalThis = ovSandbox;
+  vm.createContext(ovSandbox);
+  vm.runInContext(ovCode, ovSandbox);
+
+  const calls = [];
+  let customRespHandler = null;
+  let pendingManualPromise = null;
+
+  const hostEl = ovDom.documentObj.createElement('div');
+  ovDom.body.appendChild(hostEl);
+
+  const handle = ovSandbox.TianGongOverviewMod.mountInsightsOverview(hostEl, {
+    callHost: (method, params) => {
+      calls.push({ method, params: params ? structuredClone(params) : {} });
+      if (pendingManualPromise) {
+        const p = pendingManualPromise;
+        pendingManualPromise = null;
+        return p;
+      }
+      if (typeof customRespHandler === 'function') {
+        return Promise.resolve(customRespHandler(params));
+      }
+      return Promise.resolve(makeMockOverviewResponse(params));
+    }
+  });
+
+  await waitFor(() => calls.length === 1 && hostEl.querySelectorAll('.tg-ov-session-card').length === 2);
+
+  // 1. Major-2: 提交 >400 天拦截 + 恰好 400 天放行 + 后端截断回写与自定义区间标题
+  hostEl.querySelector('[data-action="toggle-custom-date"]').click();
+  const startInput = hostEl.querySelector('[data-role="custom-start-date"]');
+  const endInput = hostEl.querySelector('[data-role="custom-end-date"]');
+  const applyBtn = hostEl.querySelector('[data-action="apply-custom-date"]');
+  const customHint = hostEl.querySelector('[data-role="custom-date-hint"]');
+
+  startInput.value = '2024-01-01';
+  endInput.value = '2026-11-20';
+  const callsBefore400Fail = calls.length;
+  applyBtn.click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls.length, callsBefore400Fail, '超过 400 天的自定义范围不得触发 RPC');
+  assert.ok(customHint.textContent.includes('400 天'));
+  assert.equal(customHint.classList.contains('is-error'), true);
+  assert.equal(startInput.value, '2024-01-01', '拦截时不得清空用户开始日期输入');
+  assert.equal(endInput.value, '2026-11-20', '拦截时不得清空用户结束日期输入');
+
+  // 恰好 400 天（2025-01-01 至 2026-02-04 = 365 + 31 + 4 = 400 天）允许提交，且回写服务端截断范围
+  customRespHandler = (params) => {
+    const res = makeMockOverviewResponse(params);
+    res.startDate = '2025-02-01';
+    res.endDate = '2026-02-04';
+    return res;
+  };
+  startInput.value = '2025-01-01';
+  endInput.value = '2026-02-04';
+  applyBtn.click();
+  await waitFor(() =>
+    calls.length === callsBefore400Fail + 1 &&
+    hostEl.querySelector('[data-role="custom-date-chip"]').textContent.includes('2025-02-01 至 2026-02-04')
+  );
+  assert.equal(calls.at(-1).params.startDate, '2025-01-01');
+  assert.equal(calls.at(-1).params.endDate, '2026-02-04');
+  assert.ok(
+    hostEl.querySelector('[data-role="custom-date-chip"]').textContent.includes('2025-02-01 至 2026-02-04'),
+    '顶部胶囊应回写服务端返回的有效区间'
+  );
+  assert.equal(startInput.value, '2025-02-01');
+  assert.equal(endInput.value, '2026-02-04');
+  assert.ok(
+    hostEl.querySelector('.tg-ov-daily-card').querySelector('.tg-ov-card-title').textContent.startsWith('自定义区间用量与费用（'),
+    '自定义区间下多日柱状图标题应体现自定义区间语义'
+  );
+  customRespHandler = null;
+
+  // 切回 7d 恢复默认态
+  hostEl.querySelector('[data-range="7d"]').click();
+  await waitFor(() =>
+    calls.at(-1).params.range === '7d' &&
+    calls.at(-1).params.startDate === undefined &&
+    hostEl.querySelector('[data-action="force-refresh"]').disabled === false
+  );
+
+  // 2. Major-3: 预设范围 1d/7d/30d 与单日筛选 selectedDate 严格互斥
+  const heatCell = hostEl.querySelectorAll('.tg-ov-heat-cell')[8];
+  const singleDay = heatCell.getAttribute('data-date');
+  heatCell.click();
+  await waitFor(() =>
+    calls.at(-1).params.date === singleDay &&
+    hostEl.querySelector('[data-action="force-refresh"]').disabled === false
+  );
+  assert.equal(hostEl.querySelector('[data-range="7d"]').classList.contains('is-active'), false, '单日态下预设 7d 不得高亮');
+  assert.equal(hostEl.querySelector('[data-role="selected-date-chip"]').hidden, false);
+
+  // 点击同一预设范围 7d 必须清掉 selectedDate 并发 RPC
+  hostEl.querySelector('[data-range="7d"]').click();
+  await waitFor(() =>
+    calls.at(-1).params.date === undefined &&
+    calls.at(-1).params.range === '7d' &&
+    hostEl.querySelector('[data-action="force-refresh"]').disabled === false
+  );
+  assert.equal(hostEl.querySelector('[data-role="selected-date-chip"]').hidden, true);
+  assert.equal(hostEl.querySelector('[data-range="7d"]').classList.contains('is-active'), true);
+
+  // 再次选单日后，验证 setDefaultRange 不在单日态抢发，再点 30d 清除 selectedDate
+  hostEl.querySelectorAll('.tg-ov-heat-cell')[9].click();
+  await waitFor(() =>
+    Boolean(calls.at(-1).params.date) &&
+    hostEl.querySelector('[data-action="force-refresh"]').disabled === false
+  );
+  const callsBeforeDefaultRange = calls.length;
+  handle.setDefaultRange('1d');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls.length, callsBeforeDefaultRange, '单日态下 setDefaultRange 不得误覆盖拉取');
+
+  hostEl.querySelector('[data-range="30d"]').click();
+  await waitFor(() =>
+    calls.at(-1).params.range === '30d' &&
+    calls.at(-1).params.date === undefined &&
+    hostEl.querySelector('[data-action="force-refresh"]').disabled === false
+  );
+  assert.equal(hostEl.querySelector('[data-role="selected-date-chip"]').hidden, true);
+
+  // 3. Major-6(1): 热力图全 0、单日非 0 与偏态分布 [1, 2, 2, 2, 2]
+  const buildHeatScenario = (sessionsArr) =>
+    sessionsArr.map((sc, idx) => ({
+      date: `2026-11-${String(idx + 1).padStart(2, '0')}`,
+      calls: sc > 0 ? sc * 2 : 0,
+      totalTokens: sc > 0 ? sc * 1000 : 0,
+      estimatedCostUsd: sc > 0 ? sc * 0.1 : 0,
+      sessionsCount: sc,
+      level: 0
+    }));
+
+  // 全 0
+  customRespHandler = (params) => {
+    const res = makeMockOverviewResponse(params);
+    res.heatmapDays = buildHeatScenario([0, 0, 0, 0, 0]);
+    return res;
+  };
+  await handle.refresh();
+  hostEl.querySelector('[data-heat-metric="sessions"]').click();
+  assert.deepEqual(
+    hostEl.querySelectorAll('.tg-ov-heat-cell').map((c) => c.getAttribute('data-level')),
+    ['0', '0', '0', '0', '0']
+  );
+
+  // 单日非 0 -> 唯一非 0 格为 level 4
+  customRespHandler = (params) => {
+    const res = makeMockOverviewResponse(params);
+    res.heatmapDays = buildHeatScenario([0, 0, 3, 0, 0]);
+    return res;
+  };
+  await handle.refresh();
+  assert.deepEqual(
+    hostEl.querySelectorAll('.tg-ov-heat-cell').map((c) => c.getAttribute('data-level')),
+    ['0', '0', '4', '0', '0']
+  );
+
+  // 偏态分布 [1, 2, 2, 2, 2] -> 最大值 2 不得塌缩为 1，应为 4
+  customRespHandler = (params) => {
+    const res = makeMockOverviewResponse(params);
+    res.heatmapDays = buildHeatScenario([1, 2, 2, 2, 2]);
+    return res;
+  };
+  await handle.refresh();
+  assert.deepEqual(
+    hostEl.querySelectorAll('.tg-ov-heat-cell').map((c) => c.getAttribute('data-level')),
+    ['1', '4', '4', '4', '4']
+  );
+
+  // 4. Major-6(2)(3) + Minor-1/2/3: 极小/NaN 环图精度、repeat 键盘防护、backfill 0% 与超长代理对截断、workspace 下拉实时同步
+  const extChar = String.fromCodePoint(0x20000);
+  const longMessage = extChar.repeat(260);
+  customRespHandler = (params) => {
+    const res = makeMockOverviewResponse(params);
+    res.backfill = { totalFiles: 0, scannedFiles: 0, ready: false };
+    res.composition = [
+      { key: 'tools', label: '工具调用与返回', tone: 'cyan', tokens: 1 },
+      { key: 'user', label: '用户消息', tone: 'blue', tokens: 100000 },
+      { key: 'media', label: '图片媒体', tone: 'rose', tokens: Number.NaN }
+    ];
+    res.sessions = [
+      {
+        ...res.sessions[0],
+        conversationId: 'conv-edge-1',
+        childCount: 0,
+        teamTokens: 50000,
+        teamCostUsd: 0.25,
+        lastUserMessage: longMessage,
+        miniComposition: [
+          { key: 'tools', label: '工具调用与返回', tone: 'cyan', tokens: 1 },
+          { key: 'user', label: '用户消息', tone: 'blue', tokens: 100000 },
+          { key: 'media', label: '图片媒体', tone: 'rose', tokens: Number.NaN }
+        ]
+      }
+    ];
+    return res;
+  };
+  await handle.refresh();
+
+  // Minor-1: total=0 且缺 percent 时默认 0%
+  const bfBanner = hostEl.querySelector('[data-role="backfill-banner"]');
+  assert.ok(bfBanner);
+  assert.ok(bfBanner.textContent.includes('已索引 0 / 0 个会话 (0%)'));
+
+  // Major-6(2): 迷你环图与主环图无 NaN、极小弧段 >= 0.6 / 1.2、弧长之和精确闭合、title 非 0%
+  const edgeCard = hostEl.querySelector('[data-conversation-id="conv-edge-1"]');
+  const miniWrap = edgeCard.querySelector('.tg-ov-mini-donut-wrap');
+  assert.equal(miniWrap.title.includes('NaN'), false);
+  assert.ok(miniWrap.title.includes('用户消息 100%'), `迷你环图 title 不应把大切片显示为 0%，实际：${miniWrap.title}`);
+  const miniArcs = miniWrap.querySelectorAll('.tg-ov-mini-donut-arc');
+  assert.equal(miniArcs.length, 2);
+  let miniSum = 0;
+  for (const arc of miniArcs) {
+    const dash = arc.getAttribute('stroke-dasharray');
+    assert.equal(dash.includes('NaN'), false);
+    const seg = Number.parseFloat(dash.split(' ')[0]);
+    assert.ok(seg >= 0.6, `迷你环图正切片弧长应 >= 0.6，实际 ${seg}`);
+    miniSum += seg;
+  }
+  assert.ok(Math.abs(miniSum - 2 * Math.PI * 11) < 0.05, `迷你环图弧长之和应约等于圆周长，实际 ${miniSum}`);
+
+  const mainArcs = hostEl.querySelectorAll('.tg-ov-donut-arc');
+  assert.equal(mainArcs.length, 2);
+  let mainSum = 0;
+  for (const arc of mainArcs) {
+    const dash = arc.getAttribute('stroke-dasharray');
+    assert.equal(dash.includes('NaN'), false);
+    const seg = Number.parseFloat(dash.split(' ')[0]);
+    assert.ok(seg >= 1.2, `主环图正切片弧长应 >= 1.2，实际 ${seg}`);
+    mainSum += seg;
+  }
+  assert.ok(Math.abs(mainSum - 2 * Math.PI * 56) < 0.05);
+  assert.equal(hostEl.querySelector('.tg-ov-composition-card').textContent.includes('NaN'), false);
+
+  // Major-6(3): SVG 切片 keydown repeat=true 不触发 RPC
+  const callsBeforeRepeatKey = calls.length;
+  mainArcs[0].dispatch('keydown', { key: 'Enter', repeat: true });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(calls.length, callsBeforeRepeatKey, 'repeat: true 键盘事件不得触发 RPC');
+
+  // Minor-2: 按码点截断不破坏 UTF-16 代理对，且 childCount=0 时有正向 teamTokens 仍渲染家族合计
+  const msgNode = edgeCard.querySelector('[data-role="last-user-message"]');
+  assert.equal(Array.from(msgNode.textContent).length, 243);
+  assert.ok(msgNode.textContent.endsWith('...'));
+  assert.equal(Array.from(msgNode.title).length, 260);
+  const brokenSurrogates = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+  assert.equal(brokenSurrogates.test(msgNode.textContent), false, '截断不得撕裂 UTF-16 代理对');
+  assert.ok(edgeCard.querySelector('[data-role="family-totals"]').textContent.includes('家族 50.0k tok · $0.25'));
+
+  // Minor-1 scannedFiles > totalFiles 钳制 + Minor-3 工作区下拉同步 + refresh-backfill 在途禁用
+  customRespHandler = (params) => {
+    const res = makeMockOverviewResponse(params);
+    res.backfill = { totalFiles: 10, scannedFiles: 15, ready: false };
+    return res;
+  };
+  await handle.refresh();
+  assert.ok(hostEl.querySelector('[data-role="backfill-banner"]').textContent.includes('已索引 10 / 10 个会话 (100%)'));
+
+  let resolvePending = null;
+  pendingManualPromise = new Promise((r) => {
+    resolvePending = r;
+  });
+  hostEl.querySelector('.tg-ov-ws-pill[data-workspace="D:/Demo/TianGong"]').click();
+  assert.equal(
+    hostEl.querySelector('[data-role="workspace-select"]').value,
+    'D:/Demo/TianGong',
+    '点击工作区胶囊应在 RPC 回包前立即同步工作区下拉框'
+  );
+  assert.equal(
+    hostEl.querySelector('[data-action="refresh-backfill"]').disabled,
+    true,
+    '在途刷新时应禁用 backfill 刷新按钮'
+  );
+  resolvePending(makeMockOverviewResponse({ workspace: 'D:/Demo/TianGong' }));
+  await waitFor(() => hostEl.querySelector('[data-action="force-refresh"]').disabled === false);
+
+  handle.unmount();
+});
+
+test('Phase 3 Final 回归(Major-1 & Major-2): 日期输入框特异度防换行与模型进度条块级显示', () => {
+  const rawCss = readFileSync(join(ROOT_DIR, 'src/ui/styles.css'), 'utf8');
+  const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, '');
+
+  // Major-1: .tg-ov-input.tg-ov-date-input 声明 inline-size: auto 与 min-inline-size: 130px，且后文无覆写 inline-size 的同级 .tg-ov-input
+  const dateInputRule = css.match(/\.tg-ov-input\.tg-ov-date-input\s*\{([^}]*)\}/);
+  assert.ok(dateInputRule, 'styles.css 必须定义高特异度选择器 .tg-ov-input.tg-ov-date-input');
+  assert.match(dateInputRule[1], /inline-size\s*:\s*auto\s*;/);
+  assert.match(dateInputRule[1], /min-inline-size\s*:\s*130px\s*;/);
+
+  const afterDateRule = css.slice(dateInputRule.index + dateInputRule[0].length);
+  const laterBlocks = [...afterDateRule.matchAll(/([^{}]+)\{([^}]*)\}/g)];
+  for (const [, selector, body] of laterBlocks) {
+    const parts = selector.split(',').map((s) => s.trim());
+    if (parts.includes('.tg-ov-input')) {
+      assert.equal(
+        /\binline-size\s*:/.test(body),
+        false,
+        `在 .tg-ov-input.tg-ov-date-input 之后不得再出现覆写 inline-size 的同级 .tg-ov-input 规则：${selector}`
+      );
+    }
+  }
+
+  // Major-2: .tg-ov-model-bar-track 与 .tg-ov-model-bar-fill 必须显式包含 display: block;
+  const trackRule = css.match(/\.tg-ov-model-bar-track\s*\{([^}]*)\}/);
+  const fillRule = css.match(/\.tg-ov-model-bar-fill\s*\{([^}]*)\}/);
+  assert.ok(trackRule, 'styles.css 必须包含 .tg-ov-model-bar-track');
+  assert.ok(fillRule, 'styles.css 必须包含 .tg-ov-model-bar-fill');
+  assert.match(trackRule[1], /display\s*:\s*block\s*;/);
+  assert.match(fillRule[1], /display\s*:\s*block\s*;/);
 });
