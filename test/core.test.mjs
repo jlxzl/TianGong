@@ -280,6 +280,38 @@ test('settings: 深度合并、边界消毒、坏 JSON 回退与无 BOM 原子�
       2
     );
 
+    // 验证 sessionRelay 质量优先默认值及上下界/联动消毒
+    assert.equal(init.modules.quotaGuard.sessionRelay.enabled, true);
+    assert.equal(init.modules.quotaGuard.sessionRelay.ctxThresholdTokens, 200000);
+    assert.equal(init.modules.quotaGuard.sessionRelay.finalItemMaxCtxTokens, 280000);
+    assert.equal(init.modules.quotaGuard.sessionRelay.maxCompactions, 1);
+    assert.equal(init.modules.quotaGuard.sessionRelay.maxWorkers, 20);
+    assert.equal(init.modules.quotaGuard.sessionRelay.maxHops, 10);
+    assert.equal(init.modules.quotaGuard.sessionRelay.confirmRunningTimeoutSec, 15);
+
+    const relaySanitized = sanitizeSettings({
+      modules: {
+        quotaGuard: {
+          sessionRelay: {
+            enabled: false,
+            ctxThresholdTokens: 320000,
+            finalItemMaxCtxTokens: 200000,
+            maxCompactions: 99,
+            maxWorkers: -5,
+            maxHops: 0,
+            confirmRunningTimeoutSec: 1
+          }
+        }
+      }
+    });
+    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.enabled, false);
+    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.ctxThresholdTokens, 320000);
+    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.finalItemMaxCtxTokens, 320000);
+    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.maxCompactions, 5);
+    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.maxWorkers, 0);
+    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.maxHops, 1);
+    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.confirmRunningTimeoutSec, 3);
+
     assert.equal(
       sanitizeSettings({ modules: { quotaGuard: { quota: { weeklySoftFreezePct: 45 } } } }).modules.quotaGuard.quota.weeklySoftFreezePct,
       30

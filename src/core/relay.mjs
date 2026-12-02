@@ -1,0 +1,1048 @@
+/**
+ * 天工（TianGong）多阶段大任务自动接力核心引擎
+ *
+ * 职责边界：
+ * 1. 状态与绑定：维护工作区 .claude/relay-state.json 与会话绑定指针（零依赖、原子锁写入）
+ * 2. 客观水位评估：直接读取 Antigravity 本地 SQLite（ctxTokens/idle）、transcript.jsonl（增量 CHECKPOINT 计数）
+ *    与 members.json（业务 worker 计数），按质量优先的可配置阈值输出精确决策
+ * 3. 确定性拉起执行：校验单调防重锁、配额、工作树、在途 worker 后调用 ConversationService/CreateConversation，
+ *    回查 GetConversation 确认 RUN_STATE_RUNNING 后落盘交棒并自动绑定下一棒会话
+ */
+
+import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { execFileSync } from 'node:child_process';
+import {
+  atomicWriteFileSync,
+  readFileSyncWithRetry,
+  withFileLockSync
+} from './atomic-fs.mjs';
+import {
+  getAntigravityRoot,
+  isSwarmSystemRoleName,
+  readLatestGeneration,
+  readQuotaSamples
+} from './antigravity-db.mjs';
+import { isSafeConversationId } from './insights-contract.mjs';
+import { appendEvent } from './events.mjs';
+import { loadSettings } from './settings.mjs';
+import { getStateKey, markStateKey } from './state.mjs';
+
+export const RELAY_STATE_VERSION = 1;
+export const RELAY_STATE_REL_PATH = '.claude/relay-state.json';
+export const DEFAULT_BOARD_REL_PATH = '.claude/execution-board.md';
+
+const IGNORED_DIRTY_PREFIXES = Object.freeze([
+  '.claude/relay-state.json',
+  '.claude/execution-board.md',
+  '.claude/pause-checkpoint.md'
+]);
+
+const CHECKPOINT_LINE_RE = /"type"\s*:\s*"CHECKPOINT"/;
+
+function normalizeSlashPath(p) {
+  return String(p || '').replace(/\\/g, '/');
+}
+
+export function getWorkspaceRelayStatePath(workspaceRoot) {
+  const root = String(workspaceRoot || '').trim();
+  if (!root) return '';
+  return join(resolve(root), '.claude', 'relay-state.json');
+}
+
+export function bindRelayConversation(conversationId, workspaceRoot, { statePath = '', dataDir, now = Date.now() } = {}) {
+  if (!isSafeConversationId(conversationId)) return false;
+  const resolvedStatePath = statePath
+    ? resolve(statePath)
+    : getWorkspaceRelayStatePath(workspaceRoot);
+  if (!resolvedStatePath) return false;
+  const resolvedWorkspace = workspaceRoot
+    ? resolve(workspaceRoot)
+    : dirname(dirname(resolvedStatePath));
+  return markStateKey(`${conversationId}::relayBinding`, {
+    workspaceRoot: resolvedWorkspace,
+    statePath: resolvedStatePath
+  }, { dataDir, now });
+}
+
+export function clearRelayBinding(conversationId, { dataDir, now = Date.now() } = {}) {
+  if (!isSafeConversationId(conversationId)) return false;
+  return markStateKey(`${conversationId}::relayBinding`, {
+    workspaceRoot: '',
+    statePath: '',
+    cleared: true
+  }, { dataDir, now });
+}
+
+export function getRelayBinding(conversationId, { dataDir, now = Date.now() } = {}) {
+  if (!isSafeConversationId(conversationId)) return null;
+  const rec = getStateKey(`${conversationId}::relayBinding`, { dataDir, now });
+  if (!rec || rec.cleared || !rec.statePath) return null;
+  return {
+    workspaceRoot: String(rec.workspaceRoot || ''),
+    statePath: String(rec.statePath || '')
+  };
+}
+
+export function resolveRelayStatePath(conversationId, { workspaceRoot = '', statePath = '', dataDir, now = Date.now() } = {}) {
+  if (statePath && typeof statePath === 'string') return resolve(statePath);
+  if (workspaceRoot && typeof workspaceRoot === 'string') {
+    const candidate = getWorkspaceRelayStatePath(workspaceRoot);
+    if (existsSync(candidate)) return candidate;
+  }
+  const binding = getRelayBinding(conversationId, { dataDir, now });
+  if (binding?.statePath) return binding.statePath;
+  if (workspaceRoot && typeof workspaceRoot === 'string') {
+    return getWorkspaceRelayStatePath(workspaceRoot);
+  }
+  return '';
+}
+
+function normalizeStageItem(raw, idx) {
+  if (typeof raw === 'string') {
+    const text = raw.trim();
+    if (!text) return null;
+    const colonIdx = text.indexOf(':');
+    const id = (colonIdx > 0 ? text.slice(0, colonIdx) : text).trim();
+    const title = (colonIdx > 0 ? text.slice(colonIdx + 1) : text).trim() || id;
+    return {
+      id,
+      title,
+      status: 'pending',
+      baselineCommit: '',
+      summary: '',
+      conversationId: ''
+    };
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  const id = String(raw.id || `stage-${idx + 1}`).trim();
+  const title = String(raw.title || id).trim();
+  const statusRaw = String(raw.status || 'pending').trim().toLowerCase();
+  const status = ['pending', 'in_progress', 'completed', 'skipped'].includes(statusRaw)
+    ? statusRaw
+    : 'pending';
+  return {
+    id,
+    title,
+    status,
+    baselineCommit: String(raw.baselineCommit || '').trim(),
+    summary: String(raw.summary || '').trim(),
+    conversationId: String(raw.conversationId || '').trim(),
+    completedAt: Number(raw.completedAt || 0) || 0
+  };
+}
+
+export function sanitizeRelayState(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const stages = Array.isArray(raw.stages)
+    ? raw.stages.map(normalizeStageItem).filter(Boolean)
+    : [];
+  const charterFiles = Array.isArray(raw.charterFiles)
+    ? [...new Set(raw.charterFiles.map((s) => String(s || '').trim()).filter(Boolean))]
+    : [];
+  const tags = Array.isArray(raw.tags)
+    ? [...new Set(raw.tags.map((s) => String(s || '').trim()).filter(Boolean))]
+    : ['tiangong-relay'];
+  const hops = Array.isArray(raw.hops)
+    ? raw.hops
+      .filter((h) => h && typeof h === 'object')
+      .map((h) => ({
+        hopIndex: Number(h.hopIndex || 0) || 0,
+        fromConversationId: String(h.fromConversationId || '').trim(),
+        toConversationId: String(h.toConversationId || '').trim(),
+        stageId: String(h.stageId || '').trim(),
+        baselineCommit: String(h.baselineCommit || '').trim(),
+        model: String(h.model || '').trim(),
+        spawnedAt: Number(h.spawnedAt || 0) || 0
+      }))
+    : [];
+  const mode = String(raw.mode || 'swarm').trim().toLowerCase() === 'single' ? 'single' : 'swarm';
+
+  return {
+    version: RELAY_STATE_VERSION,
+    enabled: raw.enabled !== false,
+    projectTitle: String(raw.projectTitle || '').trim(),
+    workspaceRoot: String(raw.workspaceRoot || '').trim(),
+    charterFiles,
+    boardFile: String(raw.boardFile || DEFAULT_BOARD_REL_PATH).trim() || DEFAULT_BOARD_REL_PATH,
+    mode,
+    tags: tags.length > 0 ? tags : ['tiangong-relay'],
+    conversationGroupId: String(raw.conversationGroupId || '').trim(),
+    model: String(raw.model || '').trim(),
+    stages,
+    activeConversationId: String(raw.activeConversationId || '').trim(),
+    rootConversationId: String(raw.rootConversationId || '').trim(),
+    hopCount: Math.max(0, Math.floor(Number(raw.hopCount ?? hops.length) || 0)),
+    hops,
+    hardStopped: Boolean(raw.hardStopped),
+    hardStopReason: String(raw.hardStopReason || '').trim(),
+    updatedAt: Number(raw.updatedAt || 0) || 0
+  };
+}
+
+export function readRelayState(statePath) {
+  if (!statePath || !existsSync(statePath)) return null;
+  try {
+    const raw = readFileSyncWithRetry(statePath);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    return sanitizeRelayState(parsed);
+  } catch {
+    return null;
+  }
+}
+
+export function writeRelayState(statePath, state) {
+  const sanitized = sanitizeRelayState(state);
+  if (!sanitized) throw new Error('无效的接力状态对象');
+  withFileLockSync(`${statePath}.lock`, () => {
+    atomicWriteFileSync(statePath, JSON.stringify(sanitized, null, 2) + '\n');
+  });
+  return sanitized;
+}
+
+export function updateRelayState(statePath, updater) {
+  let result = null;
+  withFileLockSync(`${statePath}.lock`, () => {
+    const current = readRelayState(statePath);
+    const next = updater(current);
+    if (!next) return;
+    const sanitized = sanitizeRelayState(next);
+    if (!sanitized) return;
+    atomicWriteFileSync(statePath, JSON.stringify(sanitized, null, 2) + '\n');
+    result = sanitized;
+  });
+  return result;
+}
+
+/**
+ * 初始化接力状态文件并绑定当前会话（若首项为 pending 自动标记为 in_progress）
+ */
+export function initRelayState({
+  workspaceRoot,
+  statePath = '',
+  projectTitle = '',
+  charterFiles = [],
+  boardFile = DEFAULT_BOARD_REL_PATH,
+  stages = [],
+  mode = 'swarm',
+  tags = [],
+  conversationGroupId = '',
+  model = '',
+  conversationId = '',
+  dataDir,
+  now = Date.now()
+}) {
+  const resolvedWorkspace = resolve(workspaceRoot || process.cwd());
+  const targetStatePath = statePath ? resolve(statePath) : getWorkspaceRelayStatePath(resolvedWorkspace);
+  const normalizedStages = stages.map(normalizeStageItem).filter(Boolean);
+  if (normalizedStages.length === 0) {
+    throw new Error('初始化接力计划至少需要 1 个阶段（--stages）');
+  }
+  if (!normalizedStages.some((s) => s.status === 'in_progress')) {
+    const firstPending = normalizedStages.find((s) => s.status === 'pending');
+    if (firstPending) {
+      firstPending.status = 'in_progress';
+      if (conversationId) firstPending.conversationId = conversationId;
+    }
+  }
+
+  const finalTags = ['tiangong-relay', ...(Array.isArray(tags) ? tags : [])]
+    .map((t) => String(t || '').trim())
+    .filter(Boolean);
+
+  const state = writeRelayState(targetStatePath, {
+    version: RELAY_STATE_VERSION,
+    enabled: true,
+    projectTitle: String(projectTitle || '').trim() || resolvedWorkspace.split(/[\\/]/).filter(Boolean).pop() || '多阶段接力任务',
+    workspaceRoot: resolvedWorkspace,
+    charterFiles,
+    boardFile,
+    mode,
+    tags: [...new Set(finalTags)],
+    conversationGroupId,
+    model,
+    stages: normalizedStages,
+    activeConversationId: conversationId || '',
+    rootConversationId: conversationId || '',
+    hopCount: 0,
+    hops: [],
+    hardStopped: false,
+    hardStopReason: '',
+    updatedAt: now
+  });
+
+  if (conversationId) {
+    bindRelayConversation(conversationId, resolvedWorkspace, {
+      statePath: targetStatePath,
+      dataDir,
+      now
+    });
+  }
+
+  return { statePath: targetStatePath, state };
+}
+
+/**
+ * 标记指定阶段（或当前 in_progress 阶段）已完成，记录基线提交号
+ */
+export function markRelayStageCompleted({
+  workspaceRoot = '',
+  statePath = '',
+  stageId = '',
+  baselineCommit = '',
+  summary = '',
+  conversationId = '',
+  dataDir,
+  now = Date.now()
+}) {
+  const resolvedPath = resolveRelayStatePath(conversationId, { workspaceRoot, statePath, dataDir, now });
+  if (!resolvedPath || !existsSync(resolvedPath)) {
+    throw new Error('未找到接力状态文件 .claude/relay-state.json');
+  }
+
+  let completedStage = null;
+  const nextState = updateRelayState(resolvedPath, (cur) => {
+    if (!cur) return null;
+    const target = stageId
+      ? cur.stages.find((s) => s.id === stageId)
+      : (cur.stages.find((s) => s.status === 'in_progress') || cur.stages.find((s) => s.status === 'pending'));
+    if (!target) {
+      throw new Error(stageId ? `未找到阶段 "${stageId}"` : '没有可标记完成的进行中或待办阶段');
+    }
+    target.status = 'completed';
+    if (baselineCommit) target.baselineCommit = String(baselineCommit).trim();
+    if (summary) target.summary = String(summary).trim();
+    target.completedAt = now;
+    completedStage = { ...target };
+    cur.updatedAt = now;
+    return cur;
+  });
+
+  return { statePath: resolvedPath, state: nextState, completedStage };
+}
+
+/**
+ * 增量统计 transcript.jsonl 中的 CHECKPOINT（被动/主动压缩）次数（零整文件爆内存，带偏移缓存）
+ */
+export function countTranscriptCompactions(conversationId, { appDataDir, dataDir, now = Date.now() } = {}) {
+  if (!isSafeConversationId(conversationId)) return 0;
+  const transcriptPath = join(
+    getAntigravityRoot(appDataDir),
+    'brain',
+    conversationId,
+    '.system_generated',
+    'logs',
+    'transcript.jsonl'
+  );
+  if (!existsSync(transcriptPath)) return 0;
+
+  let st;
+  try {
+    st = statSync(transcriptPath);
+  } catch {
+    return 0;
+  }
+  const size = Number(st.size || 0);
+  const mtimeMs = Math.floor(Number(st.mtimeMs || 0));
+  if (size <= 0) return 0;
+
+  const cacheKey = `${conversationId}::relayCompactionCache`;
+  const cached = getStateKey(cacheKey, { dataDir, now });
+  if (cached && cached.size === size && cached.mtimeMs === mtimeMs && Number.isFinite(Number(cached.count))) {
+    return Number(cached.count);
+  }
+
+  let offset = 0;
+  let count = 0;
+  if (cached && Number(cached.offset) > 0 && Number(cached.offset) <= size) {
+    offset = Number(cached.offset);
+    count = Number(cached.count || 0);
+  }
+
+  let fd = -1;
+  try {
+    fd = openSync(transcriptPath, 'r');
+    const chunkSize = 256 * 1024;
+    const buf = Buffer.allocUnsafe(chunkSize);
+    let pos = offset;
+    let carry = '';
+    let lastCommittedOffset = offset;
+
+    while (pos < size) {
+      const toRead = Math.min(chunkSize, size - pos);
+      const bytesRead = readSync(fd, buf, 0, toRead, pos);
+      if (bytesRead <= 0) break;
+      const chunkText = buf.subarray(0, bytesRead).toString('utf8');
+      const combined = carry + chunkText;
+      const lastNl = combined.lastIndexOf('\n');
+      if (lastNl === -1) {
+        carry = combined;
+      } else {
+        const completeBlock = combined.slice(0, lastNl);
+        const remainder = combined.slice(lastNl + 1);
+        const lines = completeBlock.split('\n');
+        for (const line of lines) {
+          if (line.includes('CHECKPOINT') && CHECKPOINT_LINE_RE.test(line)) {
+            count += 1;
+          }
+        }
+        carry = remainder;
+        lastCommittedOffset = pos + bytesRead - Buffer.byteLength(remainder, 'utf8');
+      }
+      pos += bytesRead;
+    }
+
+    // 处理末尾无换行符的完整 JSON 行（不前推 offset，防止半行写完前漏计）
+    let tailCount = 0;
+    if (carry.trim().endsWith('}') && carry.includes('CHECKPOINT') && CHECKPOINT_LINE_RE.test(carry)) {
+      tailCount = 1;
+    }
+
+    markStateKey(cacheKey, {
+      offset: lastCommittedOffset,
+      count,
+      size,
+      mtimeMs
+    }, { dataDir, now });
+
+    return count + tailCount;
+  } catch {
+    return count;
+  } finally {
+    if (fd >= 0) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * 读取当前 Swarm 会话的业务 worker 统计（自动排除 coordinator 与 monitor/narrator）
+ */
+export function inspectSwarmBusinessWorkers(conversationId, { appDataDir } = {}) {
+  if (!isSafeConversationId(conversationId)) {
+    return { hasSwarm: false, totalWorkers: 0, activeWorkers: [] };
+  }
+  const membersPath = join(
+    getAntigravityRoot(appDataDir),
+    'brain',
+    conversationId,
+    '.system_generated',
+    'swarm',
+    'members.json'
+  );
+  if (!existsSync(membersPath)) {
+    return { hasSwarm: false, totalWorkers: 0, activeWorkers: [] };
+  }
+  try {
+    const raw = readFileSyncWithRetry(membersPath);
+    if (raw === null) return { hasSwarm: true, totalWorkers: 0, activeWorkers: [] };
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    const membersObj = parsed?.members && typeof parsed.members === 'object' && !Array.isArray(parsed.members)
+      ? parsed.members
+      : {};
+    let totalWorkers = 0;
+    const activeWorkers = [];
+    for (const [name, info] of Object.entries(membersObj)) {
+      const cleanName = String(name || '').trim();
+      if (!cleanName) continue;
+      const role = String(info?.role || '').trim().toLowerCase();
+      if (cleanName.toLowerCase() === 'coordinator' || role === 'coordinator') continue;
+      if (isSwarmSystemRoleName(cleanName)) continue;
+      totalWorkers += 1;
+      if (!info?.killed) {
+        activeWorkers.push(cleanName);
+      }
+    }
+    return { hasSwarm: true, totalWorkers, activeWorkers };
+  } catch {
+    return { hasSwarm: true, totalWorkers: 0, activeWorkers: [] };
+  }
+}
+
+function getIncompleteStages(state) {
+  return (state?.stages || []).filter((s) => s.status !== 'completed' && s.status !== 'skipped');
+}
+
+export function getTargetNextStage(state) {
+  const incomplete = getIncompleteStages(state);
+  if (incomplete.length === 0) return null;
+  const inProgress = incomplete.find((s) => s.status === 'in_progress');
+  return inProgress || incomplete[0];
+}
+
+function checkQuotaBlockedForRelay(settings, { quotaSamplesPath, dataDir, appDataDir, now }) {
+  const qg = settings?.modules?.quotaGuard;
+  if (!qg?.quota?.enabled) return { blocked: false, reason: '' };
+  const quota = readQuotaSamples({
+    quotaSamplesPath,
+    dataDir,
+    appDataDir,
+    freshnessMinutes: qg.quota.freshnessMinutes,
+    now
+  });
+  const reasons = [];
+  if (quota.fiveHour?.fresh && quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct) {
+    reasons.push(`Gemini 5h 窗口仅剩 ${quota.fiveHour.remainingPct}%（≤ 软冻结线 ${qg.quota.swarm5hSoftFreezePct}%）`);
+  }
+  if (quota.weekly?.fresh && quota.weekly.remainingPct <= qg.quota.weeklySoftFreezePct) {
+    reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（≤ 软冻结线 ${qg.quota.weeklySoftFreezePct}%）`);
+  }
+  return {
+    blocked: reasons.length > 0,
+    reason: reasons.join('，')
+  };
+}
+
+/**
+ * 客观评估当前会话是否已触达换棒红线（4 维联合判定，绝不误伤未登记接力的交互会话）
+ */
+export function evaluateRelayReadiness(conversationId, {
+  settings,
+  dataDir,
+  appDataDir,
+  quotaSamplesPath,
+  workspaceRoot = '',
+  statePath = '',
+  now = Date.now(),
+  includeQuotaCheck = true
+} = {}) {
+  const resolvedSettings = settings || loadSettings({ dataDir });
+  const qg = resolvedSettings?.modules?.quotaGuard;
+  const sr = qg?.sessionRelay;
+  if (!resolvedSettings?.enabled || !qg?.enabled || !sr?.enabled) {
+    return { active: false, shouldRelay: false, blockedBy: 'disabled' };
+  }
+
+  const resolvedPath = resolveRelayStatePath(conversationId, { workspaceRoot, statePath, dataDir, now });
+  if (!resolvedPath) return { active: false, shouldRelay: false, blockedBy: 'not_bound' };
+
+  const state = readRelayState(resolvedPath);
+  if (!state || !state.enabled || state.hardStopped) {
+    return { active: false, shouldRelay: false, blockedBy: state?.hardStopped ? 'hard_stopped' : 'inactive' };
+  }
+
+  // 严格只对当前执棒的主会话生效（已交棒的旧会话、子会话或无关会话一律不触发）
+  if (conversationId && state.activeConversationId && state.activeConversationId !== conversationId) {
+    return { active: false, shouldRelay: false, blockedBy: 'not_active_conversation', statePath: resolvedPath, state };
+  }
+
+  const incompleteStages = getIncompleteStages(state);
+  const targetStage = getTargetNextStage(state);
+  const completedStages = state.stages.filter((s) => s.status === 'completed');
+  const lastCompletedStage = completedStages.length > 0 ? completedStages[completedStages.length - 1] : null;
+  const remainingCount = incompleteStages.length;
+
+  const latestGen = conversationId ? readLatestGeneration(conversationId, { appDataDir }) : null;
+  const ctxTokens = Number(latestGen?.ctxTokens || 0);
+  const idleMinutes = latestGen?.lastRequestMs ? Math.max(0, (now - latestGen.lastRequestMs) / 60000) : 0;
+  const compactionCount = conversationId ? countTranscriptCompactions(conversationId, { appDataDir, dataDir, now }) : 0;
+  const workersInfo = conversationId
+    ? inspectSwarmBusinessWorkers(conversationId, { appDataDir })
+    : { hasSwarm: false, totalWorkers: 0, activeWorkers: [] };
+
+  const metrics = {
+    ctxTokens,
+    ctxK: Math.round(ctxTokens / 1000),
+    idleMinutes: Math.round(idleMinutes),
+    compactionCount,
+    businessWorkerCount: workersInfo.totalWorkers,
+    activeBusinessWorkers: workersInfo.activeWorkers,
+    remainingCount,
+    hopCount: state.hopCount,
+    latestModel: latestGen?.normalizedModel || latestGen?.modelName || ''
+  };
+
+  if (remainingCount === 0) {
+    return {
+      active: true,
+      shouldRelay: false,
+      blockedBy: 'no_remaining_stages',
+      reasons: [],
+      isFinalItem: false,
+      statePath: resolvedPath,
+      state,
+      targetStage: null,
+      lastCompletedStage,
+      metrics
+    };
+  }
+
+  if (state.hopCount >= sr.maxHops) {
+    return {
+      active: true,
+      shouldRelay: false,
+      blockedBy: 'max_hops_reached',
+      reasons: [],
+      isFinalItem: remainingCount === 1,
+      statePath: resolvedPath,
+      state,
+      targetStage,
+      lastCompletedStage,
+      metrics
+    };
+  }
+
+  if (includeQuotaCheck) {
+    const quotaGate = checkQuotaBlockedForRelay(resolvedSettings, { quotaSamplesPath, dataDir, appDataDir, now });
+    if (quotaGate.blocked) {
+      return {
+        active: true,
+        shouldRelay: false,
+        blockedBy: 'low_quota',
+        quotaReason: quotaGate.reason,
+        reasons: [],
+        isFinalItem: remainingCount === 1,
+        statePath: resolvedPath,
+        state,
+        targetStage,
+        lastCompletedStage,
+        metrics
+      };
+    }
+  }
+
+  const cp = qg.cacheProtection || {};
+  const coldMinCtx = Number(cp.coldStartMinCtxTokens || 150000);
+  const coldIdleMin = Number(cp.coldStartIdleMinutes || 60);
+
+  const isFinalItem = remainingCount === 1;
+  const ctxLimit = isFinalItem ? sr.finalItemMaxCtxTokens : sr.ctxThresholdTokens;
+  const reasons = [];
+
+  if (compactionCount >= sr.maxCompactions) {
+    reasons.push(`已触发 ${compactionCount} 次上下文压缩（质量红线 ≥ ${sr.maxCompactions} 次）`);
+  }
+  if (ctxTokens >= ctxLimit) {
+    const label = isFinalItem ? '末项质量保护上限' : '预防换棒水位';
+    reasons.push(`当前上下文约 ${Math.round(ctxTokens / 1000)}K tokens（已达${label} ≥ ${Math.round(ctxLimit / 1000)}K）`);
+  }
+  if (!isFinalItem && sr.maxWorkers > 0 && workersInfo.totalWorkers >= sr.maxWorkers) {
+    reasons.push(`当前会话累计业务 worker ${workersInfo.totalWorkers} 个（已达蜂群规模上限 ≥ ${sr.maxWorkers} 个）`);
+  }
+  if (idleMinutes > coldIdleMin && ctxTokens >= coldMinCtx) {
+    reasons.push(`缓存已闲置 ${Math.round(idleMinutes)} 分钟且上下文约 ${Math.round(ctxTokens / 1000)}K（冷启动重读不如新会话省钱）`);
+  }
+
+  return {
+    active: true,
+    shouldRelay: reasons.length > 0,
+    blockedBy: '',
+    reasons,
+    isFinalItem,
+    ctxLimit,
+    statePath: resolvedPath,
+    state,
+    targetStage,
+    lastCompletedStage,
+    metrics
+  };
+}
+
+function inspectGitWorkspace(workspaceRoot) {
+  const result = { isGitRepo: false, branch: '', headShort: '', dirtyFiles: [] };
+  if (!workspaceRoot || !existsSync(workspaceRoot)) return result;
+  try {
+    const branch = execFileSync('git', ['-C', workspaceRoot, 'branch', '--show-current'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000
+    }).trim();
+    const headShort = execFileSync('git', ['-C', workspaceRoot, 'rev-parse', '--short', 'HEAD'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000
+    }).trim();
+    const statusRaw = execFileSync('git', ['-C', workspaceRoot, 'status', '--porcelain'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000
+    });
+    const dirtyFiles = statusRaw
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter(Boolean)
+      .map((line) => {
+        const pathPart = line.slice(3).trim().replace(/^"(.*)"$/, '$1');
+        return normalizeSlashPath(pathPart);
+      })
+      .filter((rel) => !IGNORED_DIRTY_PREFIXES.some((ign) => rel === ign || rel.startsWith(`${ign}/`)));
+
+    return { isGitRepo: true, branch, headShort, dirtyFiles };
+  } catch {
+    return result;
+  }
+}
+
+/**
+ * 按固定模板组装确定性接力首条 Prompt（绝不依赖旧会话临时口述总结）
+ */
+export function buildRelayPrompt(state, {
+  targetStage,
+  branch = '',
+  baselineCommit = '',
+  cliPath = ''
+} = {}) {
+  const ws = normalizeSlashPath(state.workspaceRoot);
+  const hopNext = Number(state.hopCount || 0) + 1;
+  const completedIds = state.stages.filter((s) => s.status === 'completed').map((s) => s.id);
+  const remainingList = getIncompleteStages(state).map((s) => `${s.id}（${s.title}）`);
+  const cliCmd = cliPath
+    ? `node "${normalizeSlashPath(cliPath)}"`
+    : 'node "<天工插件目录>/dist/relay-cli.mjs"';
+
+  const lines = [];
+  const prefix = state.mode === 'swarm' ? '/swarm ' : '';
+  lines.push(`${prefix}你是「${state.projectTitle}」的第 ${hopNext} 棒接力主协调者，负责从全新干净上下文接续推进剩余阶段。`);
+  lines.push('');
+  lines.push('【工作位置与最新基线】');
+  lines.push(`- 仓库路径：${ws}`);
+  if (branch) lines.push(`- 当前分支：${branch}`);
+  if (baselineCommit) lines.push(`- 最新基线提交：${baselineCommit}`);
+  lines.push(`- 已完成阶段：${completedIds.length > 0 ? completedIds.join('、') : '无'}`);
+  lines.push(`- 本棒首要目标：${targetStage ? `${targetStage.id}（${targetStage.title}）` : '按交接板推进剩余阶段'}`);
+  lines.push(`- 全部剩余阶段：${remainingList.join(' -> ')}`);
+  lines.push('');
+  lines.push('【开局必读（严格按顺序读完再动手，不可跳过）】');
+  if (state.charterFiles.length > 0) {
+    for (const cf of state.charterFiles) {
+      lines.push(`- 宪章/规范文件：${normalizeSlashPath(cf)}`);
+    }
+  }
+  lines.push(`- 当前交接板：${normalizeSlashPath(state.boardFile)}`);
+  lines.push(`- 接力状态文件：${RELAY_STATE_REL_PATH}`);
+  lines.push('');
+  lines.push('【执行与下一棒交接纪律】');
+  if (state.mode === 'swarm') {
+    lines.push('- 启动蜂群后按天工与项目规范拆片派工与验收；plan.json 按 1–6 个大阶段归组，勿写入 monitor/narrator。');
+  }
+  lines.push('- 每完成一个阶段并通过门禁提交基线后，先更新交接板，再运行：');
+  lines.push(`  ${cliCmd} complete-stage --workspace "${ws}" --stage "<已完成阶段ID>"`);
+  lines.push('- 若收到天工换棒提醒（或上述命令提示应换棒），在当前阶段/任务卡提交干净且全部 worker 退役后，运行：');
+  lines.push(`  ${cliCmd} handoff --workspace "${ws}"`);
+  lines.push('- 全部阶段彻底完成后运行 `stop` 结束接力链；若触发低配额强收尾或项目硬停止，立即按 /handoff 安全停机，不要拉起新会话。');
+  lines.push('- 读完上述必读文档后直接推进，无需复述，无需等待确认。');
+
+  return lines.join('\n');
+}
+
+async function callConversationApi(lsAddress, csrfToken, method, body, fetchImpl = globalThis.fetch) {
+  const res = await fetchImpl(`http://${lsAddress}/product.v1.ConversationService/${method}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Connect-Protocol-Version': '1',
+      'x-antigravity-csrf-token': csrfToken
+    },
+    body: JSON.stringify(body)
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    // 保留原文便于排错
+  }
+  return { ok: res.ok, status: res.status, text, json };
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+/**
+ * 确定性拉起下一棒新会话并核验进入 RUN_STATE_RUNNING（单调防重锁 + 安全门全检）
+ */
+export async function executeRelayHandoff({
+  workspaceRoot = '',
+  statePath = '',
+  conversationId = process.env.ANTIGRAVITY_CONVERSATION_ID || '',
+  projectId = process.env.ANTIGRAVITY_PROJECT_ID || '',
+  lsAddress = process.env.ANTIGRAVITY_LS_ADDRESS || '',
+  csrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN || '',
+  modelOverride = '',
+  titleOverride = '',
+  cliPath = '',
+  allowDirty = false,
+  forceQuota = false,
+  forceSpawn = false,
+  settings,
+  dataDir,
+  appDataDir,
+  quotaSamplesPath,
+  now = Date.now(),
+  fetchImpl = globalThis.fetch,
+  sleepImpl = sleep,
+  gitInspector = inspectGitWorkspace
+} = {}) {
+  const resolvedSettings = settings || loadSettings({ dataDir });
+  const sr = resolvedSettings.modules.quotaGuard.sessionRelay;
+  const resolvedPath = resolveRelayStatePath(conversationId, { workspaceRoot, statePath, dataDir, now });
+  if (!resolvedPath || !existsSync(resolvedPath)) {
+    return { ok: false, code: 'STATE_NOT_FOUND', message: '未找到接力状态文件 .claude/relay-state.json，请先执行 init。' };
+  }
+
+  const state = readRelayState(resolvedPath);
+  if (!state) {
+    return { ok: false, code: 'STATE_CORRUPTED', message: '接力状态文件 .claude/relay-state.json 解析失败。' };
+  }
+  if (!state.enabled || state.hardStopped) {
+    return {
+      ok: false,
+      code: 'RELAY_STOPPED',
+      message: state.hardStopped ? `接力链已硬停止：${state.hardStopReason || '未说明原因'}` : '接力链已关闭。'
+    };
+  }
+
+  // 1) 单调防重幂等锁：同一源会话只允许拉起 1 个后继会话
+  if (!forceSpawn && conversationId) {
+    const existingHop = state.hops.find((h) => h.fromConversationId === conversationId && h.toConversationId);
+    if (existingHop) {
+      return {
+        ok: true,
+        alreadySpawned: true,
+        conversationId: existingHop.toConversationId,
+        hopIndex: existingHop.hopIndex,
+        stageId: existingHop.stageId,
+        message: `当前会话已拉起过第 ${existingHop.hopIndex} 棒接力会话 ${existingHop.toConversationId}，幂等返回。`
+      };
+    }
+  }
+
+  // 2) 最大接力棒数上限防死循环
+  if (state.hopCount >= sr.maxHops) {
+    return {
+      ok: false,
+      code: 'MAX_HOPS_REACHED',
+      message: `已达连续自动接力上限（${state.hopCount}/${sr.maxHops} 棒），为防异常循环已停止自动拉起，请改走人工 /handoff 复核。`
+    };
+  }
+
+  // 3) 剩余阶段检查
+  const targetStage = getTargetNextStage(state);
+  if (!targetStage) {
+    return {
+      ok: false,
+      code: 'NO_REMAINING_STAGES',
+      message: '接力计划中全部阶段均已完成，无需拉起新会话。'
+    };
+  }
+
+  // 4) 配额硬门禁
+  if (!forceQuota) {
+    const quotaGate = checkQuotaBlockedForRelay(resolvedSettings, { quotaSamplesPath, dataDir, appDataDir, now });
+    if (quotaGate.blocked) {
+      return {
+        ok: false,
+        code: 'LOW_QUOTA',
+        fallback: 'handoff',
+        message: `当前处于低配额保护区（${quotaGate.reason}），禁止拉起新会话，请直接执行 /handoff 安全停机。`
+      };
+    }
+  }
+
+  // 5) 在途业务 worker 检查（严禁旧会话仍有 worker 写文件时新会话同时启动）
+  if (conversationId) {
+    const workersInfo = inspectSwarmBusinessWorkers(conversationId, { appDataDir });
+    if (workersInfo.activeWorkers.length > 0) {
+      return {
+        ok: false,
+        code: 'ACTIVE_WORKERS',
+        activeWorkers: workersInfo.activeWorkers,
+        message: `仍有活跃业务 worker 未退役（${workersInfo.activeWorkers.join('、')}），请先收回回报并 kill 退役后再拉起下一棒。`
+      };
+    }
+  }
+
+  // 6) 工作树干净检查
+  const gitInfo = gitInspector(state.workspaceRoot);
+  if (!allowDirty && gitInfo.isGitRepo && gitInfo.dirtyFiles.length > 0) {
+    return {
+      ok: false,
+      code: 'DIRTY_WORKTREE',
+      dirtyFiles: gitInfo.dirtyFiles.slice(0, 15),
+      message: `工作区存在未提交改动（${gitInfo.dirtyFiles.slice(0, 8).join('、')}${gitInfo.dirtyFiles.length > 8 ? ` 等 ${gitInfo.dirtyFiles.length} 个` : ''}），请先验收提交基线 commit 后再交棒（或显式传 --allow-dirty）。`
+    };
+  }
+
+  // 7) 校验本地 ConversationService 环境变量
+  if (!lsAddress || !csrfToken) {
+    return {
+      ok: false,
+      code: 'MISSING_LS_ENV',
+      fallback: 'handoff',
+      message: '缺少 ANTIGRAVITY_LS_ADDRESS 或 ANTIGRAVITY_CSRF_TOKEN，无法调用本地 ConversationService，请回落 /handoff 手动交接。'
+    };
+  }
+
+  // 8) 推断目标模型与标题
+  const latestGen = conversationId ? readLatestGeneration(conversationId, { appDataDir }) : null;
+  const targetModel = String(
+    modelOverride ||
+    state.model ||
+    latestGen?.normalizedModel ||
+    latestGen?.modelName ||
+    resolvedSettings.modules.quotaGuard.modelRouting.roles.l1Core ||
+    'gemini-4-neon-xhigh'
+  ).trim();
+
+  const hopIndex = state.hopCount + 1;
+  const title = String(titleOverride || '').trim() || `[${state.projectTitle}] ${targetStage.id} ${targetStage.title} (棒${hopIndex})`;
+  const baselineCommit = gitInfo.headShort || state.stages.filter((s) => s.status === 'completed').slice(-1)[0]?.baselineCommit || '';
+  const promptText = buildRelayPrompt(state, {
+    targetStage,
+    branch: gitInfo.branch,
+    baselineCommit,
+    cliPath
+  });
+
+  const createPayload = {
+    title,
+    model: targetModel,
+    tags: state.tags,
+    prompt: [{ text: promptText }]
+  };
+  if (projectId) createPayload.projectId = projectId;
+
+  // 9) 调用 CreateConversation（网络瞬断自动重试 1 次）
+  let createRes = null;
+  let lastError = '';
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      createRes = await callConversationApi(lsAddress, csrfToken, 'CreateConversation', createPayload, fetchImpl);
+      if (createRes.ok) break;
+      lastError = `HTTP ${createRes.status}: ${createRes.text.slice(0, 200)}`;
+    } catch (err) {
+      lastError = err?.message || String(err);
+    }
+    if (attempt < 2) await sleepImpl(500);
+  }
+
+  const newConvId = createRes?.ok
+    ? String(createRes.json?.conversation?.id || createRes.json?.id || '').trim()
+    : '';
+  if (!newConvId) {
+    return {
+      ok: false,
+      code: 'CREATE_FAILED',
+      fallback: 'handoff',
+      message: `CreateConversation 调用失败（${lastError || '未返回新会话 ID'}），请改走 /handoff 手动交接。`
+    };
+  }
+
+  // 可选：归组到同一 conversationGroupId（若已配置）
+  if (state.conversationGroupId) {
+    try {
+      await callConversationApi(lsAddress, csrfToken, 'UpdateConversation', {
+        conversationId: newConvId,
+        annotations: { conversationGroupId: state.conversationGroupId }
+      }, fetchImpl);
+    } catch {
+      // 分组失败不影响主接力
+    }
+  }
+
+  // 10) 回查 GetConversation 确认真正进入运行态（或已平稳执行完首轮）
+  let confirmedRunState = String(createRes.json?.conversation?.state?.runState || '');
+  const timeoutSec = Math.max(3, Math.min(60, Number(sr.confirmRunningTimeoutSec || 15)));
+  const maxPolls = Math.max(1, Math.ceil(timeoutSec));
+  if (confirmedRunState !== 'RUN_STATE_RUNNING') {
+    for (let i = 0; i < maxPolls; i += 1) {
+      await sleepImpl(1000);
+      try {
+        const getRes = await callConversationApi(lsAddress, csrfToken, 'GetConversation', {
+          conversationId: newConvId
+        }, fetchImpl);
+        const rs = String(getRes.json?.state?.runState || getRes.json?.conversation?.state?.runState || '');
+        if (rs) confirmedRunState = rs;
+        if (rs === 'RUN_STATE_RUNNING' || rs === 'RUN_STATE_IDLE') break;
+      } catch {
+        // 继续轮询至超时
+      }
+    }
+  }
+
+  // 11) 原子写回状态锁 + 绑定新会话 + 审计事件
+  updateRelayState(resolvedPath, (cur) => {
+    if (!cur) return null;
+    cur.activeConversationId = newConvId;
+    cur.hopCount = Number(cur.hopCount || 0) + 1;
+    cur.hops.push({
+      hopIndex: cur.hopCount,
+      fromConversationId: conversationId || '',
+      toConversationId: newConvId,
+      stageId: targetStage.id,
+      baselineCommit,
+      model: targetModel,
+      spawnedAt: now
+    });
+    const stg = cur.stages.find((s) => s.id === targetStage.id);
+    if (stg) {
+      stg.status = 'in_progress';
+      stg.conversationId = newConvId;
+    }
+    cur.updatedAt = now;
+    return cur;
+  });
+
+  bindRelayConversation(newConvId, state.workspaceRoot, {
+    statePath: resolvedPath,
+    dataDir,
+    now
+  });
+
+  appendEvent({
+    ts: now,
+    event: 'Relay',
+    rule: 'relay_session_spawned',
+    action: 'spawn',
+    conversationId: conversationId || newConvId,
+    target: `${targetStage.id} -> ${newConvId.slice(0, 8)} (${targetModel})`,
+    reason: `第 ${hopIndex} 棒接力会话已拉起并确认状态 ${confirmedRunState || 'UNKNOWN'}`
+  }, { dataDir });
+
+  return {
+    ok: true,
+    alreadySpawned: false,
+    conversationId: newConvId,
+    runState: confirmedRunState || 'UNKNOWN',
+    title,
+    model: targetModel,
+    stageId: targetStage.id,
+    stageTitle: targetStage.title,
+    hopIndex,
+    baselineCommit,
+    statePath: resolvedPath
+  };
+}
+
+/**
+ * 停止或硬终止接力链（收官或命中项目硬停止时调用）
+ */
+export function stopRelayChain({
+  workspaceRoot = '',
+  statePath = '',
+  conversationId = '',
+  hardStop = false,
+  reason = '',
+  dataDir,
+  now = Date.now()
+}) {
+  const resolvedPath = resolveRelayStatePath(conversationId, { workspaceRoot, statePath, dataDir, now });
+  if (!resolvedPath || !existsSync(resolvedPath)) {
+    if (conversationId) clearRelayBinding(conversationId, { dataDir, now });
+    return { ok: true, statePath: resolvedPath, state: null };
+  }
+  const nextState = updateRelayState(resolvedPath, (cur) => {
+    if (!cur) return null;
+    cur.enabled = false;
+    if (hardStop) {
+      cur.hardStopped = true;
+      cur.hardStopReason = String(reason || '').trim();
+    }
+    cur.updatedAt = now;
+    return cur;
+  });
+  if (conversationId) clearRelayBinding(conversationId, { dataDir, now });
+  return { ok: true, statePath: resolvedPath, state: nextState };
+}

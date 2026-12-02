@@ -18,8 +18,8 @@ const MAX_DOC_PREVIEW_CHARS = 48_000;
 const HOOK_DESCRIPTIONS = Object.freeze({
   SessionStart: '新会话启动时注入实时角色模型配表与编排策略',
   PreToolUse: '拦截 swarm / invoke_subagent / run_workflow 误切 3P、低配额新派与未声明模型',
-  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额自动收尾与 Swarm 计划漂移提醒',
-  Stop: '检查 Swarm 实施波次是否遗漏独立审查员，必要时提醒补审'
+  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、Swarm 计划漂移与阶段接力提醒',
+  Stop: '检查 Swarm 实施波次是否遗漏独立审查员，以及阶段接力会话是否遗漏拉起下一棒'
 });
 
 const MCP_DEV_SERVER_TOOLS = Object.freeze([
@@ -405,6 +405,7 @@ export function buildCapabilitiesSnapshot({ pluginRoot = '', settings } = {}) {
     coldStartIdleMinutes: safeNum(qg.cacheProtection?.coldStartIdleMinutes, 60),
     autoReviewLoopEnabled: Boolean(qgEnabled && qg.swarmWorkflow?.autoReviewLoopEnabled !== false),
     stopGateRequireReview: Boolean(qgEnabled && qg.swarmWorkflow?.stopGateRequireReview !== false),
+    sessionRelayEnabled: Boolean(qgEnabled && qg.sessionRelay?.enabled !== false),
     escalationRetryLimit: safeNum(qg.swarmWorkflow?.escalationRetryLimit, 2),
     singleSession5hPct: safeNum(qg.quota?.singleSession5hWindDownPct, 3),
     swarm5hSoftPct: safeNum(qg.quota?.swarm5hSoftFreezePct, 5),
@@ -433,7 +434,7 @@ export function buildCapabilitiesSnapshot({ pluginRoot = '', settings } = {}) {
     const entries = Array.isArray(tgHooks[eventName]) ? tgHooks[eventName] : [];
     const matcher = entries.map((e) => e?.matcher).filter(Boolean).join(' | ');
     const hookEffective = eventName === 'Stop'
-      ? Boolean(qgEnabled && guardSummary.autoReviewLoopEnabled && guardSummary.stopGateRequireReview)
+      ? Boolean(qgEnabled && ((guardSummary.autoReviewLoopEnabled && guardSummary.stopGateRequireReview) || guardSummary.sessionRelayEnabled))
       : qgEnabled;
     hooks.push({
       event: eventName,

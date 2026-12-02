@@ -265,6 +265,10 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.match(agentsMd, /image-generator/);
   assert.match(agentsMd, /accounts\.google\.com/);
   assert.match(agentsMd, /send_message/);
+  assert.match(agentsMd, /独立只读子代理盲审 diff/);
+  assert.match(agentsMd, /反假完工红线/);
+  assert.match(agentsMd, /BLOCKED.*PARTIAL/);
+  assert.match(agentsMd, /\.system_generated\/swarm\/plan\.json/);
   assert.equal(agentsMd.includes('最大审改轮次'), false, 'rules/AGENTS.md 不应再包含满轮数带病放行条款');
 
   // skills/handoff/SKILL.md 包含 inherit 与 share 双工作区收口与清理指引
@@ -289,6 +293,20 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.equal(/[A-Za-z]:\\Users\\|\/Users\/|\/home\//i.test(flowSkill), false, '技能文档严禁包含本机绝对路径');
   assert.ok(DEPLOY_FILES.includes('skills/flow-image/SKILL.md'), 'DEPLOY_FILES 必须包含 skills/flow-image/SKILL.md');
   assert.match(ps1.toString('utf8'), /skills\\flow-image\\SKILL\.md/, 'scripts/install.ps1 必须部署 skills\\flow-image\\SKILL.md');
+
+  // pause / resume / relay 三技能及 dist/relay-cli.mjs 编码、脱敏、打包与安装脚本一致性门禁
+  for (const skillName of ['pause', 'resume', 'relay']) {
+    const relPath = `skills/${skillName}/SKILL.md`;
+    const buf = readFileSync(relPath);
+    assert.notDeepEqual([...buf.subarray(0, 3)], [0xef, 0xbb, 0xbf], `${relPath} 不能带 UTF-8 BOM`);
+    const text = buf.toString('utf8');
+    assert.match(text, new RegExp(`^---\\r?\\nname:\\s*${skillName}\\r?\\ndescription:`));
+    assert.equal(/[A-Za-z]:\\Users\\|\/Users\/|\/home\//i.test(text), false, `${relPath} 严禁包含本机绝对路径`);
+    assert.ok(DEPLOY_FILES.includes(relPath), `DEPLOY_FILES 必须包含 ${relPath}`);
+    assert.ok(ps1.toString('utf8').includes(`skills\\${skillName}\\SKILL.md`), `scripts/install.ps1 必须部署 skills\\${skillName}\\SKILL.md`);
+  }
+  assert.ok(DEPLOY_FILES.includes('dist/relay-cli.mjs'), 'DEPLOY_FILES 必须包含 dist/relay-cli.mjs');
+  assert.match(ps1.toString('utf8'), /dist\\relay-cli\.mjs/, 'scripts/install.ps1 必须部署 dist\\relay-cli.mjs');
 });
 
 async function connectInMemoryMcp(options = {}) {

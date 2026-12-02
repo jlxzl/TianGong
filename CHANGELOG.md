@@ -1,5 +1,21 @@
 # 更新日志（Changelog）
 
+## v0.11.0（2026-12-02）
+
+### 长任务多阶段自动接力（`/relay`）与质量优先换棒护卫
+- **接力核心引擎与零依赖确定性 CLI**：新增 `src/core/relay.mjs` 与独立分发产物 `dist/relay-cli.mjs`（提供 `init / status / complete-stage / handoff / stop` 五个子命令），通过工作区 `.claude/relay-state.json` 与会话绑定指针管理多阶段任务链，内置增量字节偏移 `CHECKPOINT` 扫描、本地 SQLite 上下文与闲置水位读取及 Swarm 业务 Worker 统计。
+- **先质量再省钱的 4 维可配置换棒判据**：仅对通过 `/relay` 显式绑定接力的顶层主会话生效（未绑定的普通交互或高耦合探索会话 O(1) 静默放行，绝不误拆窗口）；支持在设置中心自定义预防换棒水位（默认 `200K`）、末项质量保护上限（默认 `280K`，仅剩最后 1 项且 0 压缩时低于此线直接收官）、被动压缩换棒阈值（默认 `1` 次，杜绝套娃摘要）、单会话业务 Worker 上限（默认 `20` 个）与最大连续接力棒数防死循环锁（默认 `10` 棒）。
+- **原生 `CreateConversation` 确定性交棒与 Hook 双重兜底**：`handoff` 执行单调防重幂等锁、在途业务 Worker 退役校验、工作树干净校验与低配额硬门禁（低配额自动回落 `/handoff`），调用 Antigravity 原生 `ConversationService/CreateConversation` 继承同项目与当前主会话实际模型、按固定宪章与交接板模板投递首条消息（自动激活 `/swarm` 蜂群），并轮询 `GetConversation` 确认进入 `RUN_STATE_RUNNING` 后落锁交棒；同步在 `PreInvocation` 规则 11（去重换棒提醒）与 `Stop`（防忘拉兜底，逃生口 `#skip-relay`）接入确定性看门护卫。
+
+### Swarm `plan.json` 漂移检测与路径召回 Hook
+- **根治长会话压缩丢路径导致蜂群大量成员掉入 `Other`**：新增 `src/modules/quota-guard/swarm-plan-drift.mjs` 并接入 `PreInvocation` 规则 10，只读比对 `.system_generated/swarm/members.json` 与 `plan.json`（自动排除 `coordinator / monitor / narrator`，绝不代写原生文件防竞态），精准识别未创建、漏录、仅写顶层 `tasks` 漏入 `threads[*].tasks` 与 JSON 损坏四类异常，自动注入准确绝对路径、活跃优先缺失预览及 1–6 大阶段归组提醒。
+- **防误打扰与防刷屏状态机**：内置工具循环 1 步宽限期（不打断刚 `swarm.add` 准备写 `plan.json` 的协调者）、增量去重与补齐后自动清零重置，自动豁免子会话与低配额收尾态，支持在设置中心调节开关与漏录阈值（默认 `2` 个，逃生口 `#skip-plan-drift`）。
+
+### 原地暂停/续跑双技能与常驻规则增强
+- **新增 `/pause` 与 `/resume` 不变会话双技能**：将「临时合盖/防强行截断、后续仍留本会话续跑」从重型 `/handoff` 中彻底解耦——`/pause` 立即停新派工、将当前最小原子步落盘并通过最小验证后用 5 行以内写清停在哪、工作区状态与下一步起点并停手；`/resume` 跳过全仓盘点与历史复述直接从下一步推进并按需拉起休眠断开的本地开发服务器；配套更新 `/handoff` 与新增 `/relay` 明确三类场景边界。
+- **常驻规则 `rules/AGENTS.md` 同步升级**：补充非 `/swarm` 高风险/多文件/子代理代写实现收尾前的主会话 `git diff` 核验与按需单只读子代理盲审约定、实施 worker 与子代理「反假完工红线」（遇缺环境/凭证/外部阻塞严禁静默 Mock、写死假数据或留空壳/TODO 后报完工，必须显式回报 `BLOCKED` / `PARTIAL` 并列明未闭环清单），以及 `plan.json` 完整路径模板与 1–6 大阶段归组约定。
+- **缓存影响与更新说明**：本次更新触及 `rules/AGENTS.md` 与新增 3 个技能（`/pause`、`/resume`、`/relay`），属于 Prompt Cache 敏感分发项；更新至本地插件目录后，现存热缓存老会话在下一轮将重算前缀缓存。版本保持 `0.x` 同主版本号，支持存量客户端在全部会话空闲时自动静默热更新（或随时通过面板手动更新）。
+
 ## v0.10.0（2026-12-02）
 
 ### 全链路上下文洞察深度对标与超长会话 8MB 上限根治

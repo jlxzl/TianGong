@@ -165,10 +165,21 @@ test('runtime-overview: buildCapabilitiesSnapshot 读取真实插件规则、技
   assert.ok(cap.rules.headings.length >= 2);
   assert.ok(cap.skills.some((s) => s.id === 'handoff' && s.description.length > 10));
   assert.ok(cap.skills.some((s) => s.id === 'flow-image' && s.description.length > 10));
+  assert.ok(cap.skills.some((s) => s.id === 'pause' && s.description.length > 10));
+  assert.ok(cap.skills.some((s) => s.id === 'resume' && s.description.length > 10));
+  assert.ok(cap.skills.some((s) => s.id === 'relay' && s.description.length > 10));
 
-  // Minor-4 回归：关闭 stopGateRequireReview 时，仅 Stop Hook 为非生效态，其余 3 个钩子保持生效
+  // Minor-4 回归：仅关 stopGateRequireReview 时 Stop 因阶段接力仍生效；同时关掉两者后仅 Stop Hook 为非生效态
+  const reviewOnlyOff = cloneDefaults();
+  reviewOnlyOff.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
+  assert.equal(
+    buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: reviewOnlyOff }).hooks.find((h) => h.event === 'Stop').active,
+    true
+  );
+
   const stopOffSettings = cloneDefaults();
   stopOffSettings.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
+  stopOffSettings.modules.quotaGuard.sessionRelay.enabled = false;
   const stopOffCap = buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: stopOffSettings });
   const stopHook = stopOffCap.hooks.find((h) => h.event === 'Stop');
   assert.equal(stopHook.active, false);

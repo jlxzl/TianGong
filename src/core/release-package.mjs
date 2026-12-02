@@ -25,10 +25,14 @@ export const DEPLOY_FILES = Object.freeze([
   'rules/AGENTS.md',
   'skills/handoff/SKILL.md',
   'skills/flow-image/SKILL.md',
+  'skills/pause/SKILL.md',
+  'skills/resume/SKILL.md',
+  'skills/relay/SKILL.md',
   'dist/hook-dispatch.mjs',
   'dist/mcp-server.mjs',
   'dist/sidecar.mjs',
   'dist/relaunch-worker.mjs',
+  'dist/relay-cli.mjs',
   'sidecars/native-bridge/sidecar.json',
   'sidecars/native-bridge/main.mjs',
   'sidecars/native-bridge/relaunch-antigravity.cmd'
@@ -73,6 +77,7 @@ export const REQUIRED_CORE_FILES = Object.freeze([
   'dist/mcp-server.mjs',
   'dist/sidecar.mjs',
   'dist/relaunch-worker.mjs',
+  'dist/relay-cli.mjs',
   'sidecars/native-bridge/sidecar.json',
   'sidecars/native-bridge/main.mjs',
   'sidecars/native-bridge/relaunch-antigravity.cmd'

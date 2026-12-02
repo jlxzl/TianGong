@@ -1,5 +1,5 @@
 /**
- * Quota Guard - PreInvocation 处理器（规则 8 冷启动熔断闸 + 规则 9 Gemini 双档低配额自动收尾 + 规则 10 Swarm plan.json 漂移提醒）
+ * Quota Guard - PreInvocation 处理器（规则 8 冷启动熔断闸 + 规则 9 Gemini 双档低配额自动收尾 + 规则 10 Swarm plan.json 漂移提醒 + 规则 11 长任务阶段接力换棒提醒）
  *
  * Phase 0 实测确认：
  * - 首轮调用的 payload.invocationNum 为 0（0-based），后续工具循环中为 1, 2...
@@ -31,6 +31,7 @@ import {
   shouldUseMultiAgentQuotaThresholds
 } from './helpers.mjs';
 import { evaluateSwarmPlanDriftReminder } from './swarm-plan-drift.mjs';
+import { evaluateRelayPreInvocation } from './relay-guard.mjs';
 
 export function handlePreInvocation(payload, ctx) {
   const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = ctx;
@@ -356,10 +357,13 @@ export function handlePreInvocation(payload, ctx) {
     }
   }
 
-  // 规则 10：Swarm plan.json 漂移检测与路径召回（仅在非低配额收尾态执行）
+  // 规则 10 与规则 11：仅在非低配额收尾态执行，避免干扰低配额刹车
   if (!inQuotaWindDown) {
     const driftResult = evaluateSwarmPlanDriftReminder(payload, ctx, { getHierarchy });
     if (driftResult) return driftResult;
+
+    const relayResult = evaluateRelayPreInvocation(payload, ctx, { getHierarchy });
+    if (relayResult) return relayResult;
   }
 
   return {};

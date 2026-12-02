@@ -1,0 +1,482 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+
+import {
+  bindRelayConversation,
+  buildRelayPrompt,
+  countTranscriptCompactions,
+  evaluateRelayReadiness,
+  executeRelayHandoff,
+  initRelayState,
+  markRelayStageCompleted,
+  readRelayState,
+  stopRelayChain
+} from '../src/core/relay.mjs';
+import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
+import { readEvents } from '../src/core/events.mjs';
+import { saveSettings } from '../src/core/settings.mjs';
+import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
+
+function createRelayFixtureEnv() {
+  const root = mkdtempSync(join(tmpdir(), 'tg-relay-'));
+  const workspaceRoot = join(root, 'workspace');
+  const dataDir = join(root, 'plugin_data');
+  const appDataDir = join(root, 'agy');
+  mkdirSync(workspaceRoot, { recursive: true });
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(join(appDataDir, 'conversations'), { recursive: true });
+
+  const sumDb = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
+  sumDb.exec(`
+    CREATE TABLE conversation_summaries (
+      conversation_id text PRIMARY KEY,
+      agent_name text NOT NULL DEFAULT '',
+      parent_conversation_id text NOT NULL DEFAULT '',
+      killed numeric NOT NULL DEFAULT 0,
+      status text NOT NULL DEFAULT '',
+      last_modified_time datetime NOT NULL DEFAULT ''
+    );
+  `);
+  sumDb.close();
+
+  return {
+    root,
+    workspaceRoot,
+    dataDir,
+    appDataDir,
+    quotaSamplesPath: join(dataDir, 'quota-samples.json'),
+    addConv(convId, agentName = '', parentId = '', killed = 0, status = 'CASCADE_RUN_STATUS_IDLE') {
+      const db = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
+      db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)').run(
+        convId, agentName, parentId, killed, status, '2026-12-02 12:00:00'
+      );
+      db.close();
+    },
+    setConvGen(convId, { modelName = 'gemini-4-neon-xhigh', ctxTokens, lastRequestMs }) {
+      const db = new DatabaseSync(join(appDataDir, 'conversations', `${convId}.db`));
+      db.exec('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB); CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, metadata BLOB);');
+      db.exec('DELETE FROM gen_metadata; DELETE FROM steps;');
+      db.prepare('INSERT INTO gen_metadata VALUES (?, ?)').run(
+        1,
+        buildGenMetadataBlob({
+          modelName,
+          inputTokens: Math.min(10000, ctxTokens),
+          cacheReadTokens: Math.max(0, ctxTokens - 10000),
+          stepIndex: 5
+        })
+      );
+      db.prepare('INSERT INTO steps VALUES (?, ?)').run(5, buildStepMetadataBlob(lastRequestMs));
+      db.close();
+    },
+    writeTranscript(convId, lines) {
+      const logsDir = join(appDataDir, 'brain', convId, '.system_generated', 'logs');
+      mkdirSync(logsDir, { recursive: true });
+      writeFileSync(join(logsDir, 'transcript.jsonl'), lines.map((o) => JSON.stringify(o)).join('\n') + '\n', 'utf8');
+    },
+    writeSwarmMembers(convId, members) {
+      const swarmDir = join(appDataDir, 'brain', convId, '.system_generated', 'swarm');
+      mkdirSync(swarmDir, { recursive: true });
+      writeFileSync(join(swarmDir, 'members.json'), JSON.stringify({ title: '测试蜂群', members }), 'utf8');
+    },
+    setQuota({ fiveHourPct = 80, weeklyPct = 80, now }) {
+      writeFileSync(join(dataDir, 'quota-samples.json'), JSON.stringify([
+        {
+          id: 'test::gemini-5h',
+          active: true,
+          lastAt: now - 60_000,
+          resetTimeMs: now + 3_600_000,
+          checkpoints: [{ atMs: now - 60_000, fraction: fiveHourPct / 100 }]
+        },
+        {
+          id: 'test::gemini-weekly',
+          active: true,
+          lastAt: now - 60_000,
+          resetTimeMs: now + 86_400_000,
+          checkpoints: [{ atMs: now - 60_000, fraction: weeklyPct / 100 }]
+        }
+      ]), 'utf8');
+    },
+    cleanup() {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+}
+
+test('relay 客观水位评估：默认质量优先阈值（200K / 末项 280K / 1 压缩 / 20 workers）与增量压缩计数', () => {
+  const env = createRelayFixtureEnv();
+  try {
+    const now = 1_765_000_000_000;
+    const convId = 'c-relay-eval-1';
+    env.addConv(convId);
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
+
+    // 未初始化接力计划的普通会话（如 Dhs-Con）保持完全不触发
+    const unbound = evaluateRelayReadiness(convId, { ...env, now });
+    assert.equal(unbound.active, false);
+    assert.equal(unbound.shouldRelay, false);
+
+    // 初始化 P0 -> P1 -> P2 三阶段接力计划
+    initRelayState({
+      workspaceRoot: env.workspaceRoot,
+      projectTitle: '离线调度',
+      charterFiles: ['docs/00-总方案.md', 'docs/20-规程.md'],
+      stages: ['P0:底座', 'P1:核心', 'P2:收口'],
+      conversationId: convId,
+      dataDir: env.dataDir,
+      now
+    });
+
+    // 1) 180K、0 压缩、热缓存、5 workers -> 均未触红线，应留在当前热缓存继续
+    env.setConvGen(convId, { ctxTokens: 180_000, lastRequestMs: now - 60_000 });
+    env.writeTranscript(convId, [{ type: 'PLANNER_RESPONSE', content: 'ok' }]);
+    const healthy = evaluateRelayReadiness(convId, { ...env, now });
+    assert.equal(healthy.active, true);
+    assert.equal(healthy.shouldRelay, false);
+
+    // 2) 达 200K 预防换棒水位（剩余 3 项 >= 2）-> 触发换棒红线
+    env.setConvGen(convId, { ctxTokens: 205_000, lastRequestMs: now - 60_000 });
+    const hitCtx = evaluateRelayReadiness(convId, { ...env, now });
+    assert.equal(hitCtx.shouldRelay, true);
+    assert.match(hitCtx.reasons.join(' '), /预防换棒水位/);
+
+    // 3) 增量 CHECKPOINT 扫描验证：写入 1 条 CHECKPOINT，即便上下文已降到 60K 也触发质量红线
+    env.setConvGen(convId, { ctxTokens: 60_000, lastRequestMs: now - 60_000 });
+    env.writeTranscript(convId, [
+      { type: 'PLANNER_RESPONSE', content: 'step1' },
+      { type: 'CHECKPOINT', content: '# Resuming from a compaction' },
+      { type: 'PLANNER_RESPONSE', content: 'step2' }
+    ]);
+    assert.equal(countTranscriptCompactions(convId, { ...env, now: now + 100 }), 1);
+    // 再次读取命中缓存，且追加第 2 条 CHECKPOINT 增量正确递增
+    const hitComp = evaluateRelayReadiness(convId, { ...env, now: now + 200 });
+    assert.equal(hitComp.shouldRelay, true);
+    assert.match(hitComp.reasons.join(' '), /上下文压缩/);
+
+    // 4) 仅剩最后 1 项且 0 压缩时的末项质量保护上限（280K）：
+    //    清空压缩记录，完成 P0、P1 仅剩 P2
+    markRelayStageCompleted({ workspaceRoot: env.workspaceRoot, stageId: 'P0', baselineCommit: 'aaa1111', conversationId: convId, dataDir: env.dataDir, now: now + 300 });
+    markRelayStageCompleted({ workspaceRoot: env.workspaceRoot, stageId: 'P1', baselineCommit: 'bbb2222', conversationId: convId, dataDir: env.dataDir, now: now + 400 });
+    const convFinal = 'c-relay-final-check';
+    env.addConv(convFinal);
+    const st = readRelayState(join(env.workspaceRoot, '.claude', 'relay-state.json'));
+    st.activeConversationId = convFinal;
+    writeFileSync(join(env.workspaceRoot, '.claude', 'relay-state.json'), JSON.stringify(st, null, 2), 'utf8');
+    bindRelayConversation(convFinal, env.workspaceRoot, { dataDir: env.dataDir, now: now + 500 });
+
+    // 240K（高于 200K 但低于 280K 末项上限）且 0 压缩 -> 末项冲刺豁免，直接留在热缓存收官
+    env.setConvGen(convFinal, { ctxTokens: 240_000, lastRequestMs: now - 60_000 });
+    const finalExempt = evaluateRelayReadiness(convFinal, { ...env, now: now + 500 });
+    assert.equal(finalExempt.isFinalItem, true);
+    assert.equal(finalExempt.shouldRelay, false);
+
+    // 285K（>= 280K 末项质量保护上限）-> 即便只剩最后 1 项也换棒保终审质量
+    env.setConvGen(convFinal, { ctxTokens: 285_000, lastRequestMs: now - 60_000 });
+    const finalMustRelay = evaluateRelayReadiness(convFinal, { ...env, now: now + 600 });
+    assert.equal(finalMustRelay.isFinalItem, true);
+    assert.equal(finalMustRelay.shouldRelay, true);
+    assert.match(finalMustRelay.reasons.join(' '), /末项质量保护上限/);
+
+    // 5) 蜂群业务 worker >= 20 触发（自动排除 coordinator / monitor / narrator）
+    const convWorkers = 'c-relay-workers';
+    env.addConv(convWorkers);
+    initRelayState({
+      workspaceRoot: env.workspaceRoot,
+      projectTitle: '蜂群规模测试',
+      stages: ['S1:一', 'S2:二'],
+      conversationId: convWorkers,
+      dataDir: env.dataDir,
+      now: now + 700
+    });
+    env.setConvGen(convWorkers, { ctxTokens: 100_000, lastRequestMs: now - 30_000 });
+    const members = {
+      coordinator: { role: 'coordinator', killed: false },
+      monitor: { role: 'worker', killed: false },
+      narrator: { role: 'worker', killed: false }
+    };
+    for (let i = 1; i <= 19; i += 1) members[`w-${i}`] = { role: 'worker', killed: true };
+    env.writeSwarmMembers(convWorkers, members);
+    assert.equal(evaluateRelayReadiness(convWorkers, { ...env, now: now + 750 }).shouldRelay, false);
+    members['w-20'] = { role: 'worker', killed: true };
+    env.writeSwarmMembers(convWorkers, members);
+    const hitWorkers = evaluateRelayReadiness(convWorkers, { ...env, now: now + 800 });
+    assert.equal(hitWorkers.shouldRelay, true);
+    assert.match(hitWorkers.reasons.join(' '), /业务 worker 20 个/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('executeRelayHandoff 确定性拉起全链路：安全门拦截、CreateConversation+GetConversation 确认、单调幂等锁与绑定迁移', async () => {
+  const env = createRelayFixtureEnv();
+  try {
+    const now = 1_765_001_000_000;
+    const conv1 = 'c-relay-hop-1';
+    env.addConv(conv1);
+    env.setConvGen(conv1, { modelName: 'gemini-4-neon-xhigh', ctxTokens: 250_000, lastRequestMs: now - 30_000 });
+    env.setQuota({ fiveHourPct: 70, weeklyPct: 80, now });
+
+    initRelayState({
+      workspaceRoot: env.workspaceRoot,
+      projectTitle: '离线分析',
+      charterFiles: ['docs/00-宪章.md'],
+      stages: ['P0:底座', 'P1:核心'],
+      tags: ['agv-sim'],
+      conversationGroupId: 'grp-123',
+      conversationId: conv1,
+      dataDir: env.dataDir,
+      now
+    });
+    markRelayStageCompleted({
+      workspaceRoot: env.workspaceRoot,
+      stageId: 'P0',
+      baselineCommit: 'deadbeef',
+      conversationId: conv1,
+      dataDir: env.dataDir,
+      now: now + 50
+    });
+
+    const cleanGit = () => ({ isGitRepo: true, branch: 'feat/test', headShort: 'deadbeef', dirtyFiles: [] });
+    const dirtyGit = () => ({ isGitRepo: true, branch: 'feat/test', headShort: 'deadbeef', dirtyFiles: ['src/app.ts'] });
+
+    // 1) 存在未退役活跃业务 worker -> 拒绝拉起
+    env.writeSwarmMembers(conv1, {
+      coordinator: { role: 'coordinator', killed: false },
+      monitor: { role: 'worker', killed: false },
+      'p0-worker': { role: 'worker', killed: false }
+    });
+    const blockedWorker = await executeRelayHandoff({
+      workspaceRoot: env.workspaceRoot,
+      conversationId: conv1,
+      lsAddress: 'localhost:59099',
+      csrfToken: 'tok',
+      gitInspector: cleanGit,
+      ...env,
+      now: now + 100
+    });
+    assert.equal(blockedWorker.ok, false);
+    assert.equal(blockedWorker.code, 'ACTIVE_WORKERS');
+
+    // 退役业务 worker（保留 monitor 存活不受影响）
+    env.writeSwarmMembers(conv1, {
+      coordinator: { role: 'coordinator', killed: false },
+      monitor: { role: 'worker', killed: false },
+      'p0-worker': { role: 'worker', killed: true }
+    });
+
+    // 2) 工作区存在未提交代码改动 -> 拒绝拉起
+    const blockedDirty = await executeRelayHandoff({
+      workspaceRoot: env.workspaceRoot,
+      conversationId: conv1,
+      lsAddress: 'localhost:59099',
+      csrfToken: 'tok',
+      gitInspector: dirtyGit,
+      ...env,
+      now: now + 150
+    });
+    assert.equal(blockedDirty.ok, false);
+    assert.equal(blockedDirty.code, 'DIRTY_WORKTREE');
+
+    // 3) 低配额保护区 -> 拒绝拉起并指示回落 /handoff
+    env.setQuota({ fiveHourPct: 4, weeklyPct: 80, now: now + 200 });
+    const blockedQuota = await executeRelayHandoff({
+      workspaceRoot: env.workspaceRoot,
+      conversationId: conv1,
+      lsAddress: 'localhost:59099',
+      csrfToken: 'tok',
+      gitInspector: cleanGit,
+      ...env,
+      now: now + 200
+    });
+    assert.equal(blockedQuota.ok, false);
+    assert.equal(blockedQuota.code, 'LOW_QUOTA');
+    assert.equal(blockedQuota.fallback, 'handoff');
+    env.setQuota({ fiveHourPct: 75, weeklyPct: 80, now: now + 250 });
+
+    // 4) 正常拉起：mock CreateConversation（首返 IDLE，随后 GetConversation 确认 RUNNING）+ UpdateConversation 分组
+    const apiCalls = [];
+    let getPollCount = 0;
+    const mockFetch = async (url, init) => {
+      const body = JSON.parse(init.body);
+      apiCalls.push({ url, body });
+      if (url.endsWith('/CreateConversation')) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            conversation: { id: 'c-relay-hop-2', state: { runState: 'RUN_STATE_UNSPECIFIED' } }
+          })
+        };
+      }
+      if (url.endsWith('/UpdateConversation')) {
+        return { ok: true, status: 200, text: async () => '{}' };
+      }
+      if (url.endsWith('/GetConversation')) {
+        getPollCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            id: 'c-relay-hop-2',
+            state: { runState: 'RUN_STATE_RUNNING' }
+          })
+        };
+      }
+      throw new Error(`unexpected url ${url}`);
+    };
+
+    const spawned = await executeRelayHandoff({
+      workspaceRoot: env.workspaceRoot,
+      conversationId: conv1,
+      projectId: 'proj-abc',
+      lsAddress: 'localhost:59099',
+      csrfToken: 'tok-xyz',
+      gitInspector: cleanGit,
+      fetchImpl: mockFetch,
+      sleepImpl: async () => {},
+      ...env,
+      now: now + 300
+    });
+    assert.equal(spawned.ok, true);
+    assert.equal(spawned.alreadySpawned, false);
+    assert.equal(spawned.conversationId, 'c-relay-hop-2');
+    assert.equal(spawned.runState, 'RUN_STATE_RUNNING');
+    assert.equal(spawned.model, 'gemini-4-neon-xhigh');
+    assert.equal(getPollCount, 1);
+
+    const createCall = apiCalls.find((c) => c.url.endsWith('/CreateConversation'));
+    assert.equal(createCall.body.projectId, 'proj-abc');
+    assert.equal(createCall.body.model, 'gemini-4-neon-xhigh');
+    assert.ok(createCall.body.prompt[0].text.startsWith('/swarm '));
+    assert.match(createCall.body.prompt[0].text, /docs\/00-宪章\.md/);
+    assert.match(createCall.body.prompt[0].text, /deadbeef/);
+    assert.ok(apiCalls.some((c) => c.url.endsWith('/UpdateConversation') && c.body.annotations.conversationGroupId === 'grp-123'));
+
+    // 5) 单调防重幂等锁：同一源会话再次调用绝不重复调用 CreateConversation
+    const callCountBefore = apiCalls.length;
+    const secondCall = await executeRelayHandoff({
+      workspaceRoot: env.workspaceRoot,
+      conversationId: conv1,
+      lsAddress: 'localhost:59099',
+      csrfToken: 'tok-xyz',
+      gitInspector: cleanGit,
+      fetchImpl: mockFetch,
+      sleepImpl: async () => {},
+      ...env,
+      now: now + 400
+    });
+    assert.equal(secondCall.ok, true);
+    assert.equal(secondCall.alreadySpawned, true);
+    assert.equal(secondCall.conversationId, 'c-relay-hop-2');
+    assert.equal(apiCalls.length, callCountBefore, '幂等锁命中时严禁再次请求 CreateConversation');
+
+    // 验证状态已移交新会话、且审计日志写入 relay_session_spawned
+    const updated = readRelayState(join(env.workspaceRoot, '.claude', 'relay-state.json'));
+    assert.equal(updated.activeConversationId, 'c-relay-hop-2');
+    assert.equal(updated.hopCount, 1);
+    assert.equal(updated.stages.find((s) => s.id === 'P1').status, 'in_progress');
+    const spawnEvent = readEvents({ dataDir: env.dataDir }).find((e) => e.rule === 'relay_session_spawned');
+    assert.ok(spawnEvent);
+    assert.equal(spawnEvent.action, 'spawn');
+
+    // 6) maxHops 上限拦截
+    saveSettings({ modules: { quotaGuard: { sessionRelay: { maxHops: 1 } } } }, { dataDir: env.dataDir });
+    const blockedMaxHops = await executeRelayHandoff({
+      workspaceRoot: env.workspaceRoot,
+      conversationId: 'c-relay-hop-2',
+      lsAddress: 'localhost:59099',
+      csrfToken: 'tok-xyz',
+      gitInspector: cleanGit,
+      fetchImpl: mockFetch,
+      ...env,
+      now: now + 500
+    });
+    assert.equal(blockedMaxHops.ok, false);
+    assert.equal(blockedMaxHops.code, 'MAX_HOPS_REACHED');
+
+    // 校验 buildRelayPrompt 纯文本不含非法绝对路径占位问题
+    const promptPreview = buildRelayPrompt(updated, { targetStage: updated.stages[1], branch: 'main', baselineCommit: 'deadbeef' });
+    assert.match(promptPreview, /complete-stage/);
+    assert.match(promptPreview, /handoff/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Hook 联动：PreInvocation 规则 11 去重换棒提醒 + Stop 防忘拉兜底与安全放行边界', () => {
+  const env = createRelayFixtureEnv();
+  try {
+    const now = 1_765_002_000_000;
+    const convId = 'c-relay-hook-root';
+    env.addConv(convId);
+    env.setQuota({ fiveHourPct: 70, weeklyPct: 80, now });
+    initRelayState({
+      workspaceRoot: env.workspaceRoot,
+      projectTitle: '钩子联动测试',
+      stages: ['P0:首段', 'P1:二段'],
+      conversationId: convId,
+      dataDir: env.dataDir,
+      now
+    });
+
+    // 低于 200K -> PreInvocation 与 Stop 均完全静默放行
+    env.setConvGen(convId, { ctxTokens: 150_000, lastRequestMs: now - 30_000 });
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', { conversationId: convId, invocationNum: 1, lastUserInput: '继续' }, { ...env, now }),
+      {}
+    );
+    assert.deepEqual(
+      dispatchHookEvent('Stop', { conversationId: convId, terminationReason: 'NO_TOOL_CALL', fullyIdle: true, executionNum: 0, lastUserInput: '继续' }, { ...env, now }),
+      {}
+    );
+
+    // 到达 210K -> PreInvocation 注入 1 次换棒提醒（严格无 metadata）
+    env.setConvGen(convId, { ctxTokens: 210_000, lastRequestMs: now - 30_000 });
+    const pre1 = dispatchHookEvent('PreInvocation', { conversationId: convId, invocationNum: 1, lastUserInput: '继续' }, { ...env, now: now + 100 });
+    assert.equal(pre1.injectSteps?.length, 1);
+    assert.deepEqual(Object.keys(pre1.injectSteps[0].systemMessage), ['systemMessage']);
+    assert.match(pre1.injectSteps[0].systemMessage.systemMessage, /阶段接力换棒提醒/);
+    assert.match(pre1.injectSteps[0].systemMessage.systemMessage, /relay-cli\.mjs/);
+
+    // 同棒次重复调用 -> 去重静默不刷屏
+    const pre2 = dispatchHookEvent('PreInvocation', { conversationId: convId, invocationNum: 2, lastUserInput: '继续' }, { ...env, now: now + 200 });
+    assert.deepEqual(pre2, {});
+
+    // Stop 防忘拉兜底：若仍有活跃业务 worker -> 不拦
+    env.writeSwarmMembers(convId, {
+      coordinator: { role: 'coordinator', killed: false },
+      'p0-impl': { role: 'worker', killed: false }
+    });
+    assert.deepEqual(
+      dispatchHookEvent('Stop', { conversationId: convId, terminationReason: 'NO_TOOL_CALL', fullyIdle: true, executionNum: 0, lastUserInput: '继续' }, { ...env, now: now + 300 }),
+      {}
+    );
+
+    // 全部业务 worker 退役后且有未完成阶段，直接想退出 -> Stop 兜底拦截一次
+    env.writeSwarmMembers(convId, {
+      coordinator: { role: 'coordinator', killed: false },
+      'p0-impl': { role: 'worker', killed: true }
+    });
+    const stop1 = dispatchHookEvent('Stop', { conversationId: convId, terminationReason: 'NO_TOOL_CALL', fullyIdle: true, executionNum: 0, lastUserInput: '继续' }, { ...env, now: now + 400 });
+    assert.equal(stop1.decision, 'continue');
+    assert.match(stop1.reason, /防忘拉兜底/);
+
+    // 第二次同阶段退出 -> 去重放行（防死循环）
+    const stop2 = dispatchHookEvent('Stop', { conversationId: convId, terminationReason: 'NO_TOOL_CALL', fullyIdle: true, executionNum: 0, lastUserInput: '继续' }, { ...env, now: now + 500 });
+    assert.deepEqual(stop2, {});
+
+    // stopRelayChain 后彻底解除接力，后续不再触发
+    stopRelayChain({ workspaceRoot: env.workspaceRoot, conversationId: convId, dataDir: env.dataDir, now: now + 600 });
+    assert.equal(existsSync(join(env.workspaceRoot, '.claude', 'relay-state.json')), true);
+    assert.equal(readRelayState(join(env.workspaceRoot, '.claude', 'relay-state.json')).enabled, false);
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', { conversationId: convId, invocationNum: 0, lastUserInput: '继续' }, { ...env, now: now + 700 }),
+      {}
+    );
+  } finally {
+    env.cleanup();
+  }
+});

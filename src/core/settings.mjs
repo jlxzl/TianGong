@@ -75,6 +75,15 @@ export const DEFAULT_SETTINGS = Object.freeze({
         escalationRetryLimit: 2,
         planDriftReminderEnabled: true,
         planDriftMinMissingWorkers: 2
+      },
+      sessionRelay: {
+        enabled: true,
+        ctxThresholdTokens: 200000,
+        finalItemMaxCtxTokens: 280000,
+        maxCompactions: 1,
+        maxWorkers: 20,
+        maxHops: 10,
+        confirmRunningTimeoutSec: 15
       }
     },
     devServers: {
@@ -238,6 +247,7 @@ export function sanitizeSettings(raw) {
   const mr = isPlainObject(qg.modelRouting) ? qg.modelRouting : dqg.modelRouting;
   const roles = isPlainObject(mr.roles) ? mr.roles : dqg.modelRouting.roles;
   const sw = isPlainObject(qg.swarmWorkflow) ? qg.swarmWorkflow : dqg.swarmWorkflow;
+  const sr = isPlainObject(qg.sessionRelay) ? qg.sessionRelay : dqg.sessionRelay;
 
   const readOnlyTypes = Array.isArray(mr.readOnlySubagentTypes)
     ? [...new Set(mr.readOnlySubagentTypes.map((s) => String(s || '').trim()).filter(Boolean))]
@@ -247,6 +257,11 @@ export function sanitizeSettings(raw) {
   const swarm5hSoft = Math.max(
     swarm5hHard,
     clampNumber(q.swarm5hSoftFreezePct, dqg.quota.swarm5hSoftFreezePct, 0, 100)
+  );
+  const relayCtxThreshold = clampNumber(sr.ctxThresholdTokens, dqg.sessionRelay.ctxThresholdTokens, 120000, 450000, true);
+  const relayFinalCtx = Math.max(
+    relayCtxThreshold,
+    clampNumber(sr.finalItemMaxCtxTokens, dqg.sessionRelay.finalItemMaxCtxTokens, 150000, 450000, true)
   );
 
   return {
@@ -306,6 +321,15 @@ export function sanitizeSettings(raw) {
           escalationRetryLimit: clampNumber(sw.escalationRetryLimit, dqg.swarmWorkflow.escalationRetryLimit, 1, 10, true),
           planDriftReminderEnabled: toBool(sw.planDriftReminderEnabled, dqg.swarmWorkflow.planDriftReminderEnabled),
           planDriftMinMissingWorkers: clampNumber(sw.planDriftMinMissingWorkers, dqg.swarmWorkflow.planDriftMinMissingWorkers, 1, 20, true)
+        },
+        sessionRelay: {
+          enabled: toBool(sr.enabled, dqg.sessionRelay.enabled),
+          ctxThresholdTokens: relayCtxThreshold,
+          finalItemMaxCtxTokens: relayFinalCtx,
+          maxCompactions: clampNumber(sr.maxCompactions, dqg.sessionRelay.maxCompactions, 1, 5, true),
+          maxWorkers: clampNumber(sr.maxWorkers, dqg.sessionRelay.maxWorkers, 0, 200, true),
+          maxHops: clampNumber(sr.maxHops, dqg.sessionRelay.maxHops, 1, 50, true),
+          confirmRunningTimeoutSec: clampNumber(sr.confirmRunningTimeoutSec, dqg.sessionRelay.confirmRunningTimeoutSec, 3, 60, true)
         }
       },
       devServers: {

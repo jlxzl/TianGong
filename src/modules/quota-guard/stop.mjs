@@ -12,12 +12,16 @@ import { getConversationHierarchy, getSwarmChildren, readQuotaSamples } from '..
 import { appendEvent } from '../../core/events.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
 import { getCustomSubagentTypes, hasEscapeHatch, isConversationInWindDown } from './helpers.mjs';
+import { evaluateRelayStopGate } from './relay-guard.mjs';
 
 export function handleStop(payload, ctx) {
   const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = ctx;
   const qg = settings?.modules?.quotaGuard;
   if (!settings?.enabled || !qg?.enabled) return {};
-  if (!qg.swarmWorkflow.autoReviewLoopEnabled || !qg.swarmWorkflow.stopGateRequireReview) {
+
+  const reviewGateEnabled = Boolean(qg.swarmWorkflow?.autoReviewLoopEnabled && qg.swarmWorkflow?.stopGateRequireReview);
+  const relayGateEnabled = Boolean(qg.sessionRelay?.enabled);
+  if (!reviewGateEnabled && !relayGateEnabled) {
     return {};
   }
 
@@ -35,16 +39,21 @@ export function handleStop(payload, ctx) {
   if (Number(payload.executionNum ?? 0) !== 0) return {};
 
   const lastUserInput = String(payload.lastUserInput || '');
-  if (hasEscapeHatch(lastUserInput, '#skip-review')) return {};
 
-  // 排除一切非顶层子会话（例如 L2 worker 自行派生 helper 后汇报结束，严禁强迫 worker 自己开审改 LOOP）
-  const hierarchy = getConversationHierarchy(conversationId, {
-    appDataDir,
-    resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
-  });
-  if (hierarchy.self.isChild) return {};
+  // 排除一切非顶层子会话（例如 L2 worker 自行派生 helper 后汇报结束，严禁强迫 worker 自己开审改 LOOP 或接力）
+  let cachedHierarchy = null;
+  const getHierarchy = () => {
+    if (!cachedHierarchy) {
+      cachedHierarchy = getConversationHierarchy(conversationId, {
+        appDataDir,
+        resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
+      });
+    }
+    return cachedHierarchy;
+  };
+  if (getHierarchy().self.isChild) return {};
 
-  // 低配额收尾或 Swarm 5% 只收不发态下不再强行续跑审改，避免与规则 5 禁新派工冲突
+  // 低配额收尾或 Swarm 5% 只收不发态下不再强行续跑审改或接力，避免与禁新派工冲突
   if (qg.quota.enabled) {
     const quota = readQuotaSamples({
       quotaSamplesPath,
@@ -58,46 +67,49 @@ export function handleStop(payload, ctx) {
     }
   }
 
-  // 查询本会话派出的 Swarm worker（已自动排除内置及运行期登记的自定义子代理）
-  const customSubagentNames = getCustomSubagentTypes([conversationId], { dataDir, now });
-  const children = getSwarmChildren(conversationId, { appDataDir, customSubagentNames });
-  if (!children.hasNonMonitorWorker) {
-    return {};
+  // 门禁 1：Swarm 未审查防偷懒兜底
+  if (reviewGateEnabled && !hasEscapeHatch(lastUserInput, '#skip-review')) {
+    // 查询本会话派出的 Swarm worker（已自动排除内置及运行期登记的自定义子代理）
+    const customSubagentNames = getCustomSubagentTypes([conversationId], { dataDir, now });
+    const children = getSwarmChildren(conversationId, { appDataDir, customSubagentNames });
+    if (
+      children.hasNonMonitorWorker &&
+      children.runningNonMonitorWorkers.length === 0 &&
+      !children.hasReviewForLatestBatch
+    ) {
+      // 三重防死循环护栏（第 3 重：按最新非审查实施 worker 批次锚定去重键，同一波只提醒 1 次，下阶段新派工可重新介入）
+      const batchId = children.latestNonMonitorId || 'default';
+      const dedupeKey = `${conversationId}::stopReviewGate::${batchId}`;
+      if (!hasStateKey(dedupeKey, { dataDir, now })) {
+        markStateKey(dedupeKey, { workers: children.allWorkers.length, batchId }, { dataDir, now });
+        const reason = [
+          '【天工审改闭环门禁】检测到本 Swarm 会话已派出实施 worker，但尚未派出独立代码审查员（名称含 review）。',
+          '请按天工编排协议补充 1 名独立只读代码审查员 + Fixer 完成审改 LOOP；若本次确属纯调研或零代码改动，请向用户简要说明原因后即可正常结束（或在消息中附带 #skip-review）。'
+        ].join('\n');
+
+        appendEvent({
+          ts: now,
+          event: 'Stop',
+          rule: 'stop_require_review_loop',
+          action: 'continue',
+          conversationId,
+          target: `Swarm (${children.allWorkers.length} workers, 0 reviewers)`,
+          reason: '检测到实施 worker 未经独立审查即拟收尾，已触发一次提醒'
+        }, { dataDir });
+
+        return {
+          decision: 'continue',
+          reason
+        };
+      }
+    }
   }
 
-  // 若仍有实施 worker 处于运行态（未 killed 且 RUNNING/not_fully_idle），说明 Coordinator 仅在等待回报，直接放行
-  if (children.runningNonMonitorWorkers.length > 0) {
-    return {};
+  // 门禁 2：长任务阶段接力防忘拉兜底（仅对显式绑定接力的会话生效）
+  if (relayGateEnabled) {
+    const relayStop = evaluateRelayStopGate(payload, ctx, { getHierarchy });
+    if (relayStop) return relayStop;
   }
 
-  // 若当前最新实施批次已有审查员，放行
-  if (children.hasReviewForLatestBatch) {
-    return {};
-  }
-
-  // 三重防死循环护栏（第 3 重：按最新非审查实施 worker 批次锚定去重键，同一波只提醒 1 次，下阶段新派工可重新介入）
-  const batchId = children.latestNonMonitorId || 'default';
-  const dedupeKey = `${conversationId}::stopReviewGate::${batchId}`;
-  if (hasStateKey(dedupeKey, { dataDir, now })) return {};
-
-  markStateKey(dedupeKey, { workers: children.allWorkers.length, batchId }, { dataDir, now });
-  const reason = [
-    '【天工审改闭环门禁】检测到本 Swarm 会话已派出实施 worker，但尚未派出独立代码审查员（名称含 review）。',
-    '请按天工编排协议补充 1 名独立只读代码审查员 + Fixer 完成审改 LOOP；若本次确属纯调研或零代码改动，请向用户简要说明原因后即可正常结束（或在消息中附带 #skip-review）。'
-  ].join('\n');
-
-  appendEvent({
-    ts: now,
-    event: 'Stop',
-    rule: 'stop_require_review_loop',
-    action: 'continue',
-    conversationId,
-    target: `Swarm (${children.allWorkers.length} workers, 0 reviewers)`,
-    reason: '检测到实施 worker 未经独立审查即拟收尾，已触发一次提醒'
-  }, { dataDir });
-
-  return {
-    decision: 'continue',
-    reason
-  };
+  return {};
 }

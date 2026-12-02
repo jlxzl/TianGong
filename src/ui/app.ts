@@ -296,7 +296,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.10.0';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.11.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -317,6 +317,9 @@ const RULE_LABELS: Record<string, string> = {
   quota_child_soft_brake: '子会话低配额预警刹车',
   stop_require_review_loop: '未审查防偷懒门禁',
   swarm_plan_drift_remind: 'Swarm 蜂巢计划漂移提醒',
+  relay_should_handoff: '阶段接力换棒提醒',
+  relay_stop_require_handoff: '阶段接力防忘拉兜底',
+  relay_session_spawned: '阶段接力拉起新会话',
   cache_unexpected_drop: '同模型缓存突发掉 0',
   auto_update: '后台自动更新'
 };
@@ -328,6 +331,7 @@ const ACTION_LABELS: Record<string, string> = {
   terminate: '熔断',
   inject: '提示',
   continue: '续跑',
+  spawn: '拉起',
   anomaly: '异常',
   updated: '已热更新',
   failed: '失败',
@@ -1163,6 +1167,14 @@ function renderSettings(settings: any) {
     ($('escalation-limit') as HTMLInputElement).value = String(qg.swarmWorkflow.escalationRetryLimit);
     ($('plan-drift-min') as HTMLInputElement).value = String(qg.swarmWorkflow.planDriftMinMissingWorkers ?? 2);
 
+    const sr = qg.sessionRelay || {};
+    ($('relay-enabled') as HTMLInputElement).checked = sr.enabled !== false;
+    ($('relay-ctx-k') as HTMLInputElement).value = String(Math.round((sr.ctxThresholdTokens ?? 200000) / 1000));
+    ($('relay-final-ctx-k') as HTMLInputElement).value = String(Math.round((sr.finalItemMaxCtxTokens ?? 280000) / 1000));
+    ($('relay-max-compactions') as HTMLInputElement).value = String(sr.maxCompactions ?? 1);
+    ($('relay-max-workers') as HTMLInputElement).value = String(sr.maxWorkers ?? 20);
+    ($('relay-max-hops') as HTMLInputElement).value = String(sr.maxHops ?? 10);
+
     const au = settings.autoUpdate || {};
     ($('auto-check-start') as HTMLInputElement).checked = au.autoCheckOnStart !== false;
     ($('auto-install-idle') as HTMLInputElement).checked = au.autoInstallOnIdle !== false;
@@ -1298,7 +1310,12 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
       ['cold-idle-min', qg.cacheProtection.coldStartIdleMinutes],
       ['large-ctx-k', Math.round(qg.cacheProtection.largeCtxSwitchThresholdTokens / 1000)],
       ['escalation-limit', qg.swarmWorkflow.escalationRetryLimit],
-      ['plan-drift-min', qg.swarmWorkflow.planDriftMinMissingWorkers ?? 2]
+      ['plan-drift-min', qg.swarmWorkflow.planDriftMinMissingWorkers ?? 2],
+      ['relay-ctx-k', Math.round((qg.sessionRelay?.ctxThresholdTokens ?? 200000) / 1000)],
+      ['relay-final-ctx-k', Math.round((qg.sessionRelay?.finalItemMaxCtxTokens ?? 280000) / 1000)],
+      ['relay-max-compactions', qg.sessionRelay?.maxCompactions ?? 1],
+      ['relay-max-workers', qg.sessionRelay?.maxWorkers ?? 20],
+      ['relay-max-hops', qg.sessionRelay?.maxHops ?? 10]
     );
   }
   if (ds) {
@@ -1393,6 +1410,19 @@ function collectPatchFromForm() {
           escalationRetryLimit: num('escalation-limit', curQg?.swarmWorkflow?.escalationRetryLimit ?? 2),
           planDriftReminderEnabled: checked('plan-drift-remind'),
           planDriftMinMissingWorkers: num('plan-drift-min', curQg?.swarmWorkflow?.planDriftMinMissingWorkers ?? 2)
+        },
+        sessionRelay: {
+          enabled: checked('relay-enabled'),
+          ctxThresholdTokens: Math.round(
+            num('relay-ctx-k', Math.round((curQg?.sessionRelay?.ctxThresholdTokens ?? 200000) / 1000)) * 1000
+          ),
+          finalItemMaxCtxTokens: Math.round(
+            num('relay-final-ctx-k', Math.round((curQg?.sessionRelay?.finalItemMaxCtxTokens ?? 280000) / 1000)) * 1000
+          ),
+          maxCompactions: num('relay-max-compactions', curQg?.sessionRelay?.maxCompactions ?? 1),
+          maxWorkers: num('relay-max-workers', curQg?.sessionRelay?.maxWorkers ?? 20),
+          maxHops: num('relay-max-hops', curQg?.sessionRelay?.maxHops ?? 10),
+          confirmRunningTimeoutSec: curQg?.sessionRelay?.confirmRunningTimeoutSec ?? 15
         }
       },
       devServers: {

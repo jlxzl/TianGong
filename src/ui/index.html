@@ -865,6 +865,49 @@
                           </div>
                         </div>
                       </fieldset>
+
+                      <!-- 长任务阶段自动接力 -->
+                      <fieldset class="card card-wide" id="fs-session-relay">
+                        <legend>长任务阶段自动接力（质量优先）</legend>
+
+                        <div class="workflow-grid">
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="relay-enabled">启用长任务阶段自动接力护卫</label>
+                              <span class="hint">仅对显式通过 <code>/relay</code> 绑定 <code>.claude/relay-state.json</code> 的多阶段会话生效，绝不误拆日常交互会话；逃生口 <code>#skip-relay</code></span>
+                            </div>
+                            <input id="relay-enabled" name="sessionRelay.enabled" type="checkbox" switch>
+                          </div>
+                        </div>
+
+                        <div class="numeric-grid">
+                          <div class="field-col">
+                            <label for="relay-ctx-k">预防换棒水位 (K tokens，120–450)</label>
+                            <input id="relay-ctx-k" name="sessionRelay.ctxThresholdTokens" type="number" min="120" max="450" step="1" inputmode="numeric" aria-describedby="relay-ctx-k-hint">
+                            <span id="relay-ctx-k-hint" class="hint">默认 200K：保核心决策在高精度区，当前卡提交闭环后换棒</span>
+                          </div>
+                          <div class="field-col">
+                            <label for="relay-final-ctx-k">末项质量保护上限 (K tokens，150–450)</label>
+                            <input id="relay-final-ctx-k" name="sessionRelay.finalItemMaxCtxTokens" type="number" min="150" max="450" step="1" inputmode="numeric" aria-describedby="relay-final-ctx-k-hint">
+                            <span id="relay-final-ctx-k-hint" class="hint">默认 280K：仅剩最后 1 项且 0 压缩时低于此线直接收官，高于此线仍换棒保终审质量</span>
+                          </div>
+                          <div class="field-col">
+                            <label for="relay-max-compactions">被动压缩换棒阈值 (次，1–5)</label>
+                            <input id="relay-max-compactions" name="sessionRelay.maxCompactions" type="number" min="1" max="5" step="1" inputmode="numeric" aria-describedby="relay-max-compactions-hint">
+                            <span id="relay-max-compactions-hint" class="hint">默认 1 次：触发被动压缩后在当前卡提交边界立即换棒，杜绝套娃摘要</span>
+                          </div>
+                          <div class="field-col">
+                            <label for="relay-max-workers">单会话业务 Worker 上限 (个，0 关闭)</label>
+                            <input id="relay-max-workers" name="sessionRelay.maxWorkers" type="number" min="0" max="200" step="1" inputmode="numeric" aria-describedby="relay-max-workers-hint">
+                            <span id="relay-max-workers-hint" class="hint">默认 20 个：保持蜂巢图与主协调者注意力清爽</span>
+                          </div>
+                          <div class="field-col">
+                            <label for="relay-max-hops">最大连续自动接力棒数 (棒，1–50)</label>
+                            <input id="relay-max-hops" name="sessionRelay.maxHops" type="number" min="1" max="50" step="1" inputmode="numeric" aria-describedby="relay-max-hops-hint">
+                            <span id="relay-max-hops-hint" class="hint">默认 10 棒：配合单调阶段锁防异常死循环</span>
+                          </div>
+                        </div>
+                      </fieldset>
                     </div>
 
                     <!-- MCP 工具授权（独立于额度守卫启停） -->

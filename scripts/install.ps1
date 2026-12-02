@@ -25,10 +25,14 @@ $files = @(
     @('rules\AGENTS.md', 'rules\AGENTS.md'),
     @('skills\handoff\SKILL.md', 'skills\handoff\SKILL.md'),
     @('skills\flow-image\SKILL.md', 'skills\flow-image\SKILL.md'),
+    @('skills\pause\SKILL.md', 'skills\pause\SKILL.md'),
+    @('skills\resume\SKILL.md', 'skills\resume\SKILL.md'),
+    @('skills\relay\SKILL.md', 'skills\relay\SKILL.md'),
     @('dist\hook-dispatch.mjs', 'dist\hook-dispatch.mjs'),
     @('dist\mcp-server.mjs', 'dist\mcp-server.mjs'),
     @('dist\sidecar.mjs', 'dist\sidecar.mjs'),
     @('dist\relaunch-worker.mjs', 'dist\relaunch-worker.mjs'),
+    @('dist\relay-cli.mjs', 'dist\relay-cli.mjs'),
     @('sidecars\native-bridge\main.mjs', 'sidecars\native-bridge\main.mjs'),
     @('sidecars\native-bridge\relaunch-antigravity.cmd', 'sidecars\native-bridge\relaunch-antigravity.cmd'),
     @('hooks.json', 'hooks.json'),
@@ -52,6 +56,9 @@ New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'dist') | Out-Nu
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'rules') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\handoff') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\flow-image') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\pause') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\resume') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\relay') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'sidecars\native-bridge') | Out-Null
 
 # 清理遗留探针与已移除的旧版 MCP App HTML 产物（若存在）
