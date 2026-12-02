@@ -1557,6 +1557,59 @@ export function resolveSwarmTargetConversationId(parentConversationId, memberNam
   return resolveSwarmTargetMember(parentConversationId, memberName, { appDataDir }).conversationId;
 }
 
+function toFiniteOrNull(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function formatQuotaCycleEntry(item, freshnessMinutes, now) {
+  const checkpoints = Array.isArray(item.checkpoints) ? item.checkpoints : [];
+  const lastCp = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
+  const rawFraction = lastCp?.fraction;
+  if (typeof rawFraction !== 'number' || !Number.isFinite(rawFraction) || rawFraction < 0 || rawFraction > 1.0001) {
+    return null;
+  }
+  const fraction = Math.max(0, Math.min(1, rawFraction));
+  const lastAt = Number(item.lastAt || lastCp?.atMs || 0);
+  const resetTimeMs = Number(item.resetTimeMs || 0);
+  const cycleStartMs = toFiniteOrNull(item.cycleStartMs);
+  const ageMinutes = lastAt > 0 ? (now - lastAt) / 60000 : Infinity;
+  const isWindowReset = resetTimeMs > 0 && now >= resetTimeMs;
+  const fresh = item.active === true && !isWindowReset && Number.isFinite(ageMinutes) && ageMinutes >= -5 && ageMinutes <= freshnessMinutes;
+  const confidence = item.confidence === 'medium' || item.confidence === 'low' ? item.confidence : 'unknown';
+
+  return {
+    id: item.id,
+    bucketId: typeof item.bucketId === 'string' && item.bucketId
+      ? item.bucketId
+      : (item.id.includes('::') ? item.id.slice(item.id.lastIndexOf('::') + 2) : item.id),
+    window: typeof item.window === 'string' && item.window
+      ? item.window
+      : (item.id.endsWith('-weekly') ? 'weekly' : '5h'),
+    active: item.active === true,
+    fraction,
+    remainingPct: Number((fraction * 100).toFixed(2)),
+    usedPct: Number(((1 - fraction) * 100).toFixed(2)),
+    cycleStartMs: cycleStartMs && cycleStartMs > 0 ? cycleStartMs : null,
+    lastAt,
+    resetTimeMs,
+    ageMinutes: Number.isFinite(ageMinutes) ? Number(ageMinutes.toFixed(1)) : null,
+    fresh,
+    checkpointCount: checkpoints.length,
+    hasRemoteGap: Boolean(item.hasRemoteGap),
+    observedCostUsd: toFiniteOrNull(item.observedCostUsd),
+    observedTokens: toFiniteOrNull(item.observedTokens),
+    observedRequests: toFiniteOrNull(item.observedRequests),
+    estimateUsd: toFiniteOrNull(item.estimateUsd),
+    usdPerPct: toFiniteOrNull(item.usdPerPct),
+    remainingUsd: toFiniteOrNull(item.remainingUsd),
+    estimateTokens: toFiniteOrNull(item.estimateTokens),
+    remainingTokens: toFiniteOrNull(item.remainingTokens),
+    confidence
+  };
+}
+
 function parseQuotaBucket(entries, suffix, freshnessMinutes, now) {
   let latest = null;
   for (const item of entries) {
@@ -1569,29 +1622,7 @@ function parseQuotaBucket(entries, suffix, freshnessMinutes, now) {
   }
   if (!latest) return null;
 
-  const checkpoints = Array.isArray(latest.checkpoints) ? latest.checkpoints : [];
-  const lastCp = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
-  const rawFraction = lastCp?.fraction;
-  if (typeof rawFraction !== 'number' || !Number.isFinite(rawFraction) || rawFraction < 0 || rawFraction > 1.0001) {
-    return null;
-  }
-  const fraction = rawFraction;
-
-  const lastAt = Number(latest.lastAt || lastCp?.atMs || 0);
-  const resetTimeMs = Number(latest.resetTimeMs || 0);
-  const ageMinutes = lastAt > 0 ? (now - lastAt) / 60000 : Infinity;
-  const isWindowReset = resetTimeMs > 0 && now >= resetTimeMs;
-  const fresh = !isWindowReset && Number.isFinite(ageMinutes) && ageMinutes >= -5 && ageMinutes <= freshnessMinutes;
-
-  return {
-    id: latest.id,
-    fraction: Math.max(0, Math.min(1, fraction)),
-    remainingPct: Number((Math.max(0, Math.min(1, fraction)) * 100).toFixed(2)),
-    lastAt,
-    resetTimeMs,
-    ageMinutes: Number.isFinite(ageMinutes) ? Number(ageMinutes.toFixed(1)) : null,
-    fresh
-  };
+  return formatQuotaCycleEntry(latest, freshnessMinutes, now);
 }
 
 /**
@@ -1657,5 +1688,57 @@ export function readQuotaSamples({ quotaSamplesPath, dataDir, appDataDir, freshn
     };
   } catch {
     return { available: false, path: filePath, fiveHour: null, weekly: null };
+  }
+}
+
+/**
+ * 读取天工自有额度多周期留档历史（含当前活跃周期与过去 14 天内归档周期，供跨周期系数对比与排障）
+ */
+export function readQuotaHistory({
+  quotaSamplesPath,
+  dataDir,
+  appDataDir,
+  bucketId = '',
+  includeCheckpoints = true,
+  limit = 128,
+  freshnessMinutes = 10,
+  now = Date.now()
+} = {}) {
+  const filePath = quotaSamplesPath || getDefaultQuotaSamplesPath({ dataDir, appDataDir });
+  if (!filePath || !existsSync(filePath)) {
+    return { available: false, path: filePath, cycles: [] };
+  }
+  try {
+    const rawText = readFileSyncWithRetry(filePath);
+    if (rawText === null) {
+      return { available: false, path: filePath, cycles: [] };
+    }
+    const parsed = JSON.parse(rawText.replace(/^\uFEFF/, ''));
+    if (!Array.isArray(parsed)) {
+      return { available: false, path: filePath, cycles: [] };
+    }
+    const filterBucket = String(bucketId || '').trim().toLowerCase();
+    const safeLimit = Math.max(1, Math.min(256, Number(limit) || 128));
+    const cycles = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object' || typeof item.id !== 'string') continue;
+      const formatted = formatQuotaCycleEntry(item, freshnessMinutes, now);
+      if (!formatted) continue;
+      if (filterBucket && formatted.bucketId.toLowerCase() !== filterBucket) continue;
+      cycles.push(
+        includeCheckpoints
+          ? { ...formatted, checkpoints: Array.isArray(item.checkpoints) ? item.checkpoints : [] }
+          : formatted
+      );
+    }
+    cycles.sort((a, b) => Number(b.lastAt || 0) - Number(a.lastAt || 0));
+    const sliced = cycles.slice(0, safeLimit);
+    return {
+      available: sliced.length > 0,
+      path: filePath,
+      cycles: sliced
+    };
+  } catch {
+    return { available: false, path: filePath, cycles: [] };
   }
 }

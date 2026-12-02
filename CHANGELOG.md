@@ -1,5 +1,14 @@
 # 更新日志（Changelog）
 
+## v0.8.2（2026-12-02）
+
+### 额度采样多周期留档、变化记点与分段校准对齐
+- **按重置周期独立留档（14 天 / 128 周期）**：`src/core/quota-sampler.mjs` 改为按 `(账号/桶, resetTimeMs)` 唯一标识 5h 与周限额周期；换周期重置时不再覆盖旧周期记录，而是将已完结周期标为 `active: false` 保留最近 14 天历史，并新增 `readQuotaHistory` 只读接口支持跨周期回溯与排障对比。
+- **余额变化才记点与旧心跳自动折叠**：同周期仅在 `remainingFraction` 发生有效变动（`>= 0.05%`）时追加 checkpoint（5h 最多 64 点、周限额最多 128 点，裁剪时始终保留周期首点锚点）；余额无变动时仅更新 `lastAt` 保持新鲜度，避免挂机 40 分钟挤爆采样点，并自动折叠旧版冗余平直心跳点。
+- **同期可见消费锚点与增量 SQLite 观察器**：新增 `createLocalUsageObserver`，基于 `conversations/*.db` 组合水位指纹按毫秒区间低开销增量统计各周期 `observedCost` / `observedTokens` / `observedRequests`（按 Gemini 与 3P 池严格隔离），并与每个变化点同步锚定；支持历史点延迟写入回算补齐与未知新模型暂停美元外推保护。
+- **分段回归校准与跨设备/暗扣缺口识别**：新增 `analyzeQuotaCycle`（完整对齐分段增量外推与 `hasRemoteGap` 缺口检测），自动剔除多设备共用或未归因后台扣费时段，输出每 `1%` 额度对应可见消费（`usdPerPct`）、满池估算（`estimateUsd`）、剩余估算（`remainingUsd`）与置信度；左侧栏天工面板顶部额度胶囊同步展示每 `1%` 折算及悬停完整校准明细。
+- **零 Prompt Cache 影响**：本次未改动 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter、`mcp_config.json` 与 MCP 对外工具清单，对现存活跃会话前缀缓存零影响，同大版本支持空闲静默热更新。
+
 ## v0.8.1（2026-12-02）
 
 ### Antigravity v2.37.0 兼容性加固与 Split View 适配

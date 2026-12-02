@@ -42,9 +42,20 @@ interface ModelCatalogItem {
 
 interface QuotaBucket {
   remainingPct: number;
+  usedPct?: number;
+  cycleStartMs?: number | null;
   resetTimeMs: number;
   ageMinutes: number | null;
   fresh: boolean;
+  checkpointCount?: number;
+  hasRemoteGap?: boolean;
+  observedCostUsd?: number | null;
+  observedTokens?: number | null;
+  observedRequests?: number | null;
+  estimateUsd?: number | null;
+  usdPerPct?: number | null;
+  remainingUsd?: number | null;
+  confidence?: 'medium' | 'low' | 'unknown';
 }
 
 interface QuotaSnapshot {
@@ -173,7 +184,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.8.1';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.8.2';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -423,7 +434,34 @@ function renderQuota(quota: QuotaSnapshot | null) {
     const freshText = bucket.fresh
       ? `（${bucket.ageMinutes ?? 0}分钟前）`
       : `（已过期 · ${bucket.ageMinutes ?? '?'}分钟前）`;
-    chip.textContent = `${label} 剩余 ${bucket.remainingPct.toFixed(1)}% ${freshText}`;
+    const hasCal = typeof bucket.usdPerPct === 'number' && Number.isFinite(bucket.usdPerPct) && bucket.confidence !== 'unknown';
+    const calInline = hasCal ? ` · 约 $${bucket.usdPerPct!.toFixed(2)}/1%` : '';
+    chip.textContent = `${label} 剩余 ${bucket.remainingPct.toFixed(1)}%${calInline} ${freshText}`;
+
+    const tipParts: string[] = [];
+    if (bucket.resetTimeMs > 0) {
+      const resetStr = new Date(bucket.resetTimeMs).toLocaleString('zh-CN', { hour12: false });
+      tipParts.push(`重置时间：${resetStr}`);
+    }
+    if (typeof bucket.observedCostUsd === 'number' && Number.isFinite(bucket.observedCostUsd)) {
+      const reqStr = typeof bucket.observedRequests === 'number' ? ` / ${bucket.observedRequests} 次调用` : '';
+      tipParts.push(`本周期可见消费：$${bucket.observedCostUsd.toFixed(2)}${reqStr}`);
+    }
+    if (hasCal) {
+      const confLabel = bucket.confidence === 'medium' ? '中' : '低';
+      const estStr = typeof bucket.estimateUsd === 'number' ? ` · 满池估算 $${bucket.estimateUsd.toFixed(0)}` : '';
+      const remStr = typeof bucket.remainingUsd === 'number' ? ` · 剩余约 $${bucket.remainingUsd.toFixed(0)}` : '';
+      tipParts.push(`分段校准：每 1% 约 $${bucket.usdPerPct!.toFixed(2)}${estStr}${remStr}（置信度：${confLabel}）`);
+    }
+    if (typeof bucket.checkpointCount === 'number' && bucket.checkpointCount > 0) {
+      tipParts.push(`本周期已记录 ${bucket.checkpointCount} 个有效变化点`);
+    }
+    if (bucket.hasRemoteGap) {
+      tipParts.push('检测到跨设备或未归因扣费缺口，已自动按本机有效分段校准');
+    }
+    if (tipParts.length > 0) {
+      chip.title = tipParts.join('\n');
+    }
     container.appendChild(chip);
   };
 
