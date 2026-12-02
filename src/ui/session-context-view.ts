@@ -12,21 +12,38 @@ import type {
   ContextCategoryKey,
   ContextCategoryMeta,
   ContextCategoryTone,
+  DeltaBaseMode,
   FileActivityItem,
+  FileSortMode,
   InsightsEventType,
   InsightsHostCaller,
+  InsightsSessionDeltaResponse,
+  InsightsSessionHistoryResponse,
   InsightsSessionResponse,
+  InsightsSettings,
   InsightsStepDetailResponse,
   LiveConversationSummary,
   PrefixSourceKind,
   PreviewDrawerRequest,
   SessionEventFlag,
+  SessionHistoryPart,
   SessionTabBadgeState,
   SessionTabId,
   SessionTimelinePoint,
+  SessionToolSummaryItem,
   TimelineGranularity,
-  TimelineMode
+  TimelineMode,
+  TimelineOverlayMetric,
+  ToolSortMode
 } from './insights-types';
+import { renderContextTreemap } from './context-treemap';
+import { createRichTextViewer, renderHighlightedCode } from './context-rich-text';
+import {
+  computeReservedZone,
+  renderMetricCurveOverlay,
+  renderTimelineRibbon,
+  renderTimingStrip
+} from './context-timeline-viz';
 
 export interface SessionContextViewOptions {
   callHost: InsightsHostCaller;
@@ -34,23 +51,33 @@ export interface SessionContextViewOptions {
   workspaceRoot?: string;
   initialGranularity?: TimelineGranularity;
   initialMode?: TimelineMode;
+  overviewAutoSteps?: number;
+  defaultDeltaBase?: DeltaBaseMode;
+  defaultToolSort?: ToolSortMode;
+  defaultFileSort?: FileSortMode;
   onOpenPreview?: (req: PreviewDrawerRequest) => void;
   onSwitchTab?: (tab: SessionTabId) => void;
   onBadgeUpdate?: (badge: Partial<SessionTabBadgeState>) => void;
 }
 
+export type ContextFocusSection = 'browser' | 'files' | 'commands' | 'events';
+
 export interface SessionContextViewHandle {
   refresh: (opts?: { forceRefresh?: boolean }) => Promise<void>;
   setConversation: (conversationId: string, workspaceRoot?: string) => void;
   notifyLiveUpdate?: (live: LiveConversationSummary | null) => void;
+  focusStep?: (stepIndex: number, section?: ContextFocusSection) => void;
+  applySettings?: (settings: Partial<InsightsSettings>) => void;
   unmount: () => void;
 }
 
 type EventFilterKey = 'all' | InsightsEventType;
-type BrowserViewMode = 'category' | 'dna';
+type BrowserViewMode = 'category' | 'dna' | 'treemap';
+type TimelineViewMode = 'bars' | 'ribbon';
 type AssistantFilterKey = 'all' | 'thinking' | 'tools' | 'answer';
 type FileFilterKey = 'all' | 'read' | 'written' | 'searched' | 'images';
-type CommandStatusFilterKey = 'all' | 'ok' | 'error';
+type CommandStatusFilterKey = 'all' | 'ok' | 'error' | 'slow' | 'background';
+type CommandSortMode = 'latest' | 'slowest';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -347,6 +374,49 @@ function toneClass(tone: ContextCategoryTone | undefined): string {
 
 function getCategoryMeta(key: string): ContextCategoryMeta {
   return CATEGORY_META_MAP[key as ContextCategoryKey] || CATEGORY_META_MAP.system;
+}
+
+function normalizeOverviewAutoSteps(val: unknown): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 200;
+  return val <= 0 ? 0 : Math.floor(val);
+}
+
+function normalizeDeltaBaseMode(val: unknown): DeltaBaseMode {
+  return val === 'step' ? 'step' : 'turn';
+}
+
+function normalizeToolSortMode(val: unknown): ToolSortMode {
+  return val === 'count' || val === 'name' ? val : 'size';
+}
+
+function normalizeFileSortMode(val: unknown): FileSortMode {
+  return val === 'lines' || val === 'latest' || val === 'path' || val === 'name' ? val : 'count';
+}
+
+function getToolSourceClass(source: string): string {
+  const s = String(source || '');
+  if (s.startsWith('插件:')) return 'tg-ctx-tool-src-plugin';
+  if (s.startsWith('MCP:')) return 'tg-ctx-tool-src-mcp';
+  return 'tg-ctx-tool-src-builtin';
+}
+
+function renderMarkdownForViewer(doc: Document, sourceText: string): HTMLElement {
+  const mdBox = createEl(doc, 'div', 'tg-ctx-md');
+  renderSafeMarkdown(doc, mdBox, sourceText);
+  return mdBox;
+}
+
+function safeScrollTarget(el: HTMLElement | null | undefined): void {
+  if (!el || typeof el.scrollIntoView !== 'function') return;
+  try {
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  } catch {
+    try {
+      el.scrollIntoView();
+    } catch {
+      // 忽略受限容器异常
+    }
+  }
 }
 
 function copyTextSilently(text: string, btn?: HTMLButtonElement): void {
@@ -648,9 +718,14 @@ export function mountSessionContextView(
   let currentWorkspaceRoot = String(options.workspaceRoot || '').trim();
   let currentGranularity: TimelineGranularity = options.initialGranularity === 'step' ? 'step' : 'turn';
   let currentMode: TimelineMode = options.initialMode === 'delta' ? 'delta' : 'total';
+  let overviewAutoSteps = normalizeOverviewAutoSteps(options.overviewAutoSteps);
+  let deltaBaseMode: DeltaBaseMode = normalizeDeltaBaseMode(options.defaultDeltaBase);
+  let toolSortMode: ToolSortMode = normalizeToolSortMode(options.defaultToolSort);
+  let fileSortMode: FileSortMode = normalizeFileSortMode(options.defaultFileSort);
 
   let requestSeq = 0;
   let conversationEpoch = 0;
+  let historyEpoch = 0;
   let isLoading = false;
   let isRefreshing = false;
   let lastError = '';
@@ -659,17 +734,25 @@ export function mountSessionContextView(
   let liveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let lastLiveRefreshAt = 0;
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingFocus: { stepIndex: number; section?: ContextFocusSection } | null = null;
 
   // 时间线交互状态
   let zoomFit = true;
   let zoomLevel = 1;
   let pinnedPointIndex: number | null = null;
+  let timelineViewMode: TimelineViewMode = 'bars';
+  let ribbonUserOverridden = false;
+  let overlayMetric: TimelineOverlayMetric = 'none';
+  let timelineRestoreFocusOnCol = false;
+  let timelineRestoreFocusOnRibbon = false;
 
-  // 事件筛选状态
+  // 事件筛选与高亮状态
   let eventFilter: EventFilterKey = 'all';
+  let highlightedEventStepIndex: number | null = null;
 
   // 上下文浏览器交互状态
   let browserMode: BrowserViewMode = 'category';
+  let activeTreemapCategory: ContextCategoryKey | null = null;
   let assistantFilter: AssistantFilterKey = 'all';
   let browserSearchQuery = '';
   let browserVisibleLimit = 200;
@@ -679,9 +762,24 @@ export function mountSessionContextView(
   let stepLoadingSet = new Set<number>();
   let stepFullLoadingSet = new Set<number>();
   let stepErrorMap = new Map<number, string>();
-  let stepOutputRawMode = new Set<number>();
   let highlightedStepIndex: number | null = null;
   let stepRowElements = new Map<number, HTMLElement>();
+  let browserHoverPreviewBar: HTMLElement | null = null;
+
+  // 历史步快照与基准 Delta Diff 状态
+  let snapshotSeq: number | null = null;
+  let customBaseSeq: number | null = null;
+  let deltaData: InsightsSessionDeltaResponse | null = null;
+  let deltaLoading = false;
+  let deltaError = '';
+  let deltaReqSeq = 0;
+
+  // 游标分页状态（对接 4MB 预算守卫）
+  let loadingHistoryParts = new Set<SessionHistoryPart>();
+  let historyErrorMap = new Map<SessionHistoryPart, string>();
+  let historyExhaustedParts = new Set<SessionHistoryPart>();
+  let historyNextBeforeMap = new Map<SessionHistoryPart, number | null>();
+  let focusNoticeMap = new Map<ContextFocusSection, { stepIndex: number; inEarlierPage: boolean }>();
 
   // 构成条折叠状态
   let prefixFilesExpanded = false;
@@ -690,11 +788,18 @@ export function mountSessionContextView(
   // 文件活动交互状态
   let fileFilter: FileFilterKey = 'all';
   let fileSearchQuery = '';
+  let expandedFilePaths = new Set<string>();
+  let highlightedFilePath: string | null = null;
+  let fileRowElements = new Map<string, HTMLElement>();
 
   // 命令执行交互状态
   let selectedProgram: string | null = null;
   let commandStatusFilter: CommandStatusFilterKey = 'all';
+  let commandSortMode: CommandSortMode = 'latest';
   let commandSearchQuery = '';
+  let expandedCommands = new Set<string>();
+  let highlightedCommandKey: string | null = null;
+  let commandRowElements = new Map<string, HTMLElement>();
 
   // 根 DOM 槽位
   clearElement(container);
@@ -722,32 +827,107 @@ export function mountSessionContextView(
   root.appendChild(headerSlot);
   root.appendChild(bodySlot);
 
+  interface SearchFocusSnapshot {
+    searchKey: string;
+    selStart: number | null;
+    selEnd: number | null;
+  }
+
+  function getActiveElement(): Element | null {
+    try {
+      const rootNode = typeof root.getRootNode === 'function'
+        ? (root.getRootNode() as { activeElement?: Element | null } | null)
+        : null;
+      if (rootNode && 'activeElement' in rootNode && rootNode.activeElement !== undefined) {
+        return rootNode.activeElement;
+      }
+    } catch {
+      // 忽略受限环境异常
+    }
+    return (doc as unknown as { activeElement?: Element | null })?.activeElement ?? null;
+  }
+
+  function isNodeInside(parent: Node, target: Node | null): boolean {
+    if (!target) return false;
+    if (target === parent) return true;
+    if (typeof (parent as HTMLElement).contains === 'function') {
+      try {
+        return (parent as HTMLElement).contains(target);
+      } catch {
+        // 忽略异常回退父链检查
+      }
+    }
+    let cur: Node | null = target;
+    while (cur) {
+      if (cur === parent) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  function captureSlotSearchFocus(slot: HTMLElement): SearchFocusSnapshot | null {
+    const active = getActiveElement() as HTMLInputElement | null;
+    if (!active || !isNodeInside(slot, active as unknown as Node)) return null;
+    const searchKey = typeof active.getAttribute === 'function' ? active.getAttribute('data-tg-search-key') : null;
+    if (!searchKey) return null;
+    return {
+      searchKey,
+      selStart: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+      selEnd: typeof active.selectionEnd === 'number' ? active.selectionEnd : null
+    };
+  }
+
+  function restoreSlotSearchFocus(slot: HTMLElement, snap: SearchFocusSnapshot | null): void {
+    if (!snap || typeof slot.querySelector !== 'function') return;
+    const nextInput = (slot.querySelector(`input[data-tg-search-key="${snap.searchKey}"]`) ||
+      slot.querySelector('input[type="search"]')) as HTMLInputElement | null;
+    if (!nextInput || typeof nextInput.focus !== 'function') return;
+    try {
+      nextInput.focus();
+      const len = nextInput.value.length;
+      const start = snap.selStart !== null ? Math.max(0, Math.min(snap.selStart, len)) : len;
+      const end = snap.selEnd !== null ? Math.max(start, Math.min(snap.selEnd, len)) : start;
+      if (typeof nextInput.setSelectionRange === 'function') {
+        nextInput.setSelectionRange(start, end);
+      }
+    } catch {
+      // 忽略非文本选区环境异常
+    }
+  }
+
   function createSearchInput(
     slot: HTMLElement,
     placeholder: string,
     widthPx: number,
     value: string,
-    onApply: (nextVal: string) => void
+    onApply: (nextVal: string) => void,
+    searchKey = 'default'
   ): HTMLInputElement {
     const input = createEl(doc, 'input', 'tg-ctx-input');
     input.setAttribute('type', 'search');
     input.type = 'search';
+    input.setAttribute('data-tg-search-key', searchKey);
     input.setAttribute('placeholder', placeholder);
     input.placeholder = placeholder;
     input.value = value;
     input.style.width = `${widthPx}px`;
     let composing = false;
     const applyAndKeepFocus = () => {
+      const selStart = typeof input.selectionStart === 'number' ? input.selectionStart : null;
+      const selEnd = typeof input.selectionEnd === 'number' ? input.selectionEnd : null;
       onApply(input.value);
       const nextInput = typeof slot.querySelector === 'function'
-        ? (slot.querySelector('input[type="search"]') as HTMLInputElement | null)
+        ? ((slot.querySelector(`input[data-tg-search-key="${searchKey}"]`) ||
+            slot.querySelector('input[type="search"]')) as HTMLInputElement | null)
         : null;
       if (nextInput && typeof nextInput.focus === 'function') {
         nextInput.focus();
         const len = nextInput.value.length;
+        const start = selStart !== null ? Math.max(0, Math.min(selStart, len)) : len;
+        const end = selEnd !== null ? Math.max(start, Math.min(selEnd, len)) : start;
         try {
           if (typeof nextInput.setSelectionRange === 'function') {
-            nextInput.setSelectionRange(len, len);
+            nextInput.setSelectionRange(start, end);
           }
         } catch {
           // 忽略非文本选区环境异常
@@ -769,8 +949,15 @@ export function mountSessionContextView(
   }
 
   function resetSessionViewState(): void {
+    historyEpoch += 1;
     pinnedPointIndex = null;
+    timelineViewMode = 'bars';
+    ribbonUserOverridden = false;
+    timelineRestoreFocusOnCol = false;
+    timelineRestoreFocusOnRibbon = false;
     eventFilter = 'all';
+    highlightedEventStepIndex = null;
+    activeTreemapCategory = null;
     assistantFilter = 'all';
     browserSearchQuery = '';
     browserVisibleLimit = 200;
@@ -780,16 +967,33 @@ export function mountSessionContextView(
     stepLoadingSet = new Set<number>();
     stepFullLoadingSet = new Set<number>();
     stepErrorMap = new Map<number, string>();
-    stepOutputRawMode = new Set<number>();
     highlightedStepIndex = null;
     stepRowElements = new Map<number, HTMLElement>();
+    browserHoverPreviewBar = null;
+    snapshotSeq = null;
+    customBaseSeq = null;
+    deltaData = null;
+    deltaLoading = false;
+    deltaError = '';
+    deltaReqSeq += 1;
+    loadingHistoryParts.clear();
+    historyErrorMap = new Map<SessionHistoryPart, string>();
+    historyExhaustedParts = new Set<SessionHistoryPart>();
+    historyNextBeforeMap = new Map<SessionHistoryPart, number | null>();
+    focusNoticeMap.clear();
     prefixFilesExpanded = false;
     nativeBreakdownExpanded = false;
     fileFilter = 'all';
     fileSearchQuery = '';
+    expandedFilePaths = new Set<string>();
+    highlightedFilePath = null;
+    fileRowElements = new Map<string, HTMLElement>();
     selectedProgram = null;
     commandStatusFilter = 'all';
     commandSearchQuery = '';
+    expandedCommands = new Set<string>();
+    highlightedCommandKey = null;
+    commandRowElements = new Map<string, HTMLElement>();
   }
 
   function getResolvedWorkspaceRoot(): string {
@@ -925,6 +1129,18 @@ export function mountSessionContextView(
   /* --------------------------------------------------------------------------
    * 3.2 Stats 三卡渲染
    * -------------------------------------------------------------------------- */
+  function sortToolSummaryItems(items: readonly SessionToolSummaryItem[]): SessionToolSummaryItem[] {
+    const list = [...items];
+    if (toolSortMode === 'count') {
+      list.sort((a, b) => (b.count - a.count) || (b.estimatedTokens - a.estimatedTokens) || a.name.localeCompare(b.name));
+    } else if (toolSortMode === 'name') {
+      list.sort((a, b) => a.name.localeCompare(b.name) || (b.estimatedTokens - a.estimatedTokens));
+    } else {
+      list.sort((a, b) => (b.estimatedTokens - a.estimatedTokens) || (b.count - a.count) || a.name.localeCompare(b.name));
+    }
+    return list;
+  }
+
   function renderStats(): void {
     clearElement(statsSlot);
     if (!sessionData || !sessionData.stats) return;
@@ -932,7 +1148,7 @@ export function mountSessionContextView(
     const meta = sessionData.meta;
     const grid = createEl(doc, 'section', 'tg-ctx-stats-grid');
 
-    // 卡片 1：会话概览
+    // 卡片 1：会话概览与成本
     const c1 = createEl(doc, 'article', 'tg-ctx-stat-card');
     const c1Top = createEl(doc, 'div', 'tg-ctx-stat-top');
     c1Top.appendChild(createEl(doc, 'span', 'tg-ctx-stat-label', '会话概览与成本'));
@@ -946,7 +1162,31 @@ export function mountSessionContextView(
     );
     c1.appendChild(c1Top);
 
-    c1.appendChild(createEl(doc, 'div', 'tg-ctx-stat-main', formatUsd(stats.estimatedCostUsd)));
+    const c1MainRow = createEl(doc, 'div', 'tg-ctx-stat-main-row');
+    c1MainRow.appendChild(createEl(doc, 'div', 'tg-ctx-stat-main', formatUsd(stats.estimatedCostUsd)));
+    const unpricedCalls = Math.max(0, toSafeNum(stats.unpricedCalls, 0));
+    const unpricedModels = Array.isArray(stats.unpricedModels) ? stats.unpricedModels.filter(Boolean) : [];
+    const pricingNote = typeof stats.pricingNote === 'string' ? stats.pricingNote.trim() : '';
+    if (unpricedCalls > 0 || unpricedModels.length > 0) {
+      const modelHint = unpricedModels.length > 0 ? ` (${unpricedModels.slice(0, 2).join(', ')})` : '';
+      const unpricedBadge = createEl(
+        doc,
+        'span',
+        'tg-ctx-badge is-warn tg-ctx-unpriced-badge',
+        `不含未定价模型 · ${unpricedCalls} 次`
+      );
+      unpricedBadge.setAttribute(
+        'title',
+        pricingNote || `共 ${unpricedCalls} 次调用缺少定价${modelHint}`
+      );
+      c1MainRow.appendChild(unpricedBadge);
+    }
+    c1.appendChild(c1MainRow);
+
+    if (pricingNote || unpricedModels.length > 0) {
+      const noteText = pricingNote || `未定价模型：${unpricedModels.join(', ')}（以上费用不含未定价模型）`;
+      c1.appendChild(createEl(doc, 'div', 'tg-ctx-stat-pricing-note', noteText));
+    }
 
     const c1Kv = createEl(doc, 'div', 'tg-ctx-stat-kv-row');
     const mkKv = (k: string, v: string) => {
@@ -1023,7 +1263,13 @@ export function mountSessionContextView(
     const c3 = createEl(doc, 'article', 'tg-ctx-stat-card');
     const c3Top = createEl(doc, 'div', 'tg-ctx-stat-top');
     c3Top.appendChild(createEl(doc, 'span', 'tg-ctx-stat-label', '活跃耗时分布'));
-    c3Top.appendChild(
+    const c3TopBadges = createEl(doc, 'div', 'tg-ctx-pill-group');
+    if (typeof stats.avgTps === 'number' && Number.isFinite(stats.avgTps) && stats.avgTps > 0) {
+      c3TopBadges.appendChild(
+        createEl(doc, 'span', 'tg-ctx-badge is-ok', `${stats.avgTps.toFixed(1)} tok/s`)
+      );
+    }
+    c3TopBadges.appendChild(
       createEl(
         doc,
         'span',
@@ -1031,6 +1277,7 @@ export function mountSessionContextView(
         `平均 TTFT ${formatDuration(stats.avgTtftMs)}`
       )
     );
+    c3Top.appendChild(c3TopBadges);
     c3.appendChild(c3Top);
 
     c3.appendChild(createEl(doc, 'div', 'tg-ctx-stat-main', formatDuration(stats.totalDurationMs)));
@@ -1056,7 +1303,35 @@ export function mountSessionContextView(
     const c3Kv = createEl(doc, 'div', 'tg-ctx-stat-kv-row');
     c3Kv.appendChild(mkKv('模型', `${formatDuration(stats.modelDurationMs)} (${modelPct}%)`));
     c3Kv.appendChild(mkKv('工具', `${formatDuration(stats.toolDurationMs)} (${toolPct}%)`));
+    const activeMs = typeof stats.activeDurationMs === 'number' && Number.isFinite(stats.activeDurationMs)
+      ? Math.max(0, stats.activeDurationMs)
+      : (stats.modelDurationMs + stats.toolDurationMs);
+    const idleMs = typeof stats.idleWaitMs === 'number' && Number.isFinite(stats.idleWaitMs)
+      ? Math.max(0, stats.idleWaitMs)
+      : 0;
+    const totalActiveIdle = activeMs + idleMs;
+    if (totalActiveIdle > 0 && (typeof stats.activeDurationMs === 'number' || typeof stats.idleWaitMs === 'number')) {
+      const activeShare = Math.round((activeMs / totalActiveIdle) * 100);
+      c3Kv.appendChild(mkKv('活跃占比', `${formatDuration(activeMs)} (${activeShare}%)`));
+      if (idleMs > 0) {
+        c3Kv.appendChild(mkKv('空闲等待', formatDuration(idleMs)));
+      }
+    }
     c3.appendChild(c3Kv);
+
+    if (Array.isArray(stats.timingSpans) && stats.timingSpans.length > 0) {
+      const stripWrap = createEl(doc, 'div', 'tg-ctx-stat-timing');
+      stripWrap.appendChild(
+        renderTimingStrip(doc, {
+          spans: stats.timingSpans,
+          totalDurationMs: stats.totalDurationMs,
+          idleWaitMs: stats.idleWaitMs,
+          activeDurationMs: stats.activeDurationMs,
+          onSelectStep: (stepIndex) => jumpToStep(stepIndex)
+        })
+      );
+      c3.appendChild(stripWrap);
+    }
 
     const c3Foot = createEl(doc, 'div', 'tg-ctx-stat-foot');
     c3Foot.appendChild(createEl(doc, 'span', '', `平均流式 ${formatDuration(stats.avgStreamingMs)}`));
@@ -1065,6 +1340,94 @@ export function mountSessionContextView(
     grid.appendChild(c3);
 
     statsSlot.appendChild(grid);
+
+    // 紧凑卡片：工具来源与调用摘要
+    if (Array.isArray(stats.toolSummary) && stats.toolSummary.length > 0) {
+      const toolCard = createEl(doc, 'section', 'tg-ctx-card tg-ctx-tool-summary-card');
+      const tHead = createEl(doc, 'div', 'tg-ctx-card-head');
+      const tTitleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
+      tTitleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '工具来源与调用摘要'));
+      const totalToolCalls = stats.toolSummary.reduce((sum, item) => sum + toSafeNum(item.count, 0), 0);
+      tTitleWrap.appendChild(
+        createEl(
+          doc,
+          'span',
+          'tg-ctx-card-sub',
+          `共 ${stats.toolSummary.length} 种工具 · ${totalToolCalls} 次调用`
+        )
+      );
+      tHead.appendChild(tTitleWrap);
+
+      const sortSeg = createEl(doc, 'div', 'tg-ctx-seg');
+      sortSeg.setAttribute('role', 'group');
+      sortSeg.setAttribute('aria-label', '工具摘要排序');
+      const toolSortDefs: Array<{ mode: ToolSortMode; label: string }> = [
+        { mode: 'size', label: '按 Token' },
+        { mode: 'count', label: '按次数' },
+        { mode: 'name', label: '按名称' }
+      ];
+      for (const def of toolSortDefs) {
+        const b = createEl(
+          doc,
+          'button',
+          `tg-ctx-seg-btn ${toolSortMode === def.mode ? 'is-active' : ''}`.trim(),
+          def.label
+        );
+        b.type = 'button';
+        b.setAttribute('data-tool-sort', def.mode);
+        b.setAttribute('aria-pressed', String(toolSortMode === def.mode));
+        b.addEventListener('click', () => {
+          if (toolSortMode === def.mode) return;
+          toolSortMode = def.mode;
+          renderStats();
+        });
+        sortSeg.appendChild(b);
+      }
+      tHead.appendChild(sortSeg);
+      toolCard.appendChild(tHead);
+
+      const toolGrid = createEl(doc, 'div', 'tg-ctx-tool-summary-grid');
+      const sortedTools = sortToolSummaryItems(stats.toolSummary);
+      for (const item of sortedTools) {
+        const tItem = createEl(doc, 'div', 'tg-ctx-tool-summary-item');
+        const rowTop = createEl(doc, 'div', 'tg-ctx-tool-summary-head');
+        const nameLeft = createEl(doc, 'div', 'tg-ctx-pill-group');
+        nameLeft.appendChild(createEl(doc, 'strong', 'tg-ctx-mono tg-ctx-tool-summary-name', item.name));
+        const srcText = item.source || '内置';
+        nameLeft.appendChild(
+          createEl(doc, 'span', `tg-ctx-badge ${getToolSourceClass(srcText)}`, srcText)
+        );
+        rowTop.appendChild(nameLeft);
+
+        const figRight = createEl(doc, 'div', 'tg-ctx-pill-group');
+        figRight.appendChild(createEl(doc, 'span', 'tg-ctx-badge', `${item.count} 次`));
+        if (item.errorCount > 0) {
+          figRight.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-danger', `${item.errorCount} 错`));
+        }
+        figRight.appendChild(
+          createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', `≈${formatTokens(item.estimatedTokens)} tok`)
+        );
+        rowTop.appendChild(figRight);
+        tItem.appendChild(rowTop);
+
+        if (Array.isArray(item.sampleArgKeys) && item.sampleArgKeys.length > 0) {
+          const keysWrap = createEl(doc, 'div', 'tg-ctx-tool-arg-keys');
+          keysWrap.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', '参数键:'));
+          for (const ak of item.sampleArgKeys.slice(0, 6)) {
+            keysWrap.appendChild(createEl(doc, 'span', 'tg-ctx-tool-arg-key tg-ctx-mono', ak));
+          }
+          if (item.sampleArgKeys.length > 6) {
+            keysWrap.appendChild(
+              createEl(doc, 'span', 'tg-ctx-card-sub', `+${item.sampleArgKeys.length - 6}`)
+            );
+          }
+          tItem.appendChild(keysWrap);
+        }
+        toolGrid.appendChild(tItem);
+      }
+      toolCard.appendChild(toolGrid);
+      statsSlot.appendChild(toolCard);
+    }
   }
 
   /* --------------------------------------------------------------------------
@@ -1074,6 +1437,13 @@ export function mountSessionContextView(
     clearElement(compositionSlot);
     const comp = sessionData?.composition;
     if (!comp) return;
+
+    const reserved = computeReservedZone(
+      comp.authoritativeUsedTokens,
+      comp.contextMaxTokens,
+      comp.compactThresholdTokens,
+      comp.reservedOutputTokens
+    );
 
     const card = createEl(doc, 'section', 'tg-ctx-card');
     const head = createEl(doc, 'div', 'tg-ctx-card-head');
@@ -1090,14 +1460,40 @@ export function mountSessionContextView(
     );
     head.appendChild(titleWrap);
 
+    const headBadges = createEl(doc, 'div', 'tg-ctx-pill-group');
+    if (reserved) {
+      if (reserved.overThreshold) {
+        const overBadge = createEl(doc, 'span', 'tg-ctx-badge is-danger tg-ctx-compact-badge', '已越自动压缩线');
+        overBadge.setAttribute(
+          'title',
+          `自动压缩阈值 ${formatExactInt(reserved.compactThresholdTokens)} tok · 预留输出 ${formatExactInt(reserved.reservedOutputTokens)} tok`
+        );
+        headBadges.appendChild(overBadge);
+      } else {
+        const warnHeadroom = reserved.compactThresholdTokens > 0 && reserved.headroomTokens < reserved.compactThresholdTokens * 0.18;
+        const headroomBadge = createEl(
+          doc,
+          'span',
+          `tg-ctx-badge ${warnHeadroom ? 'is-warn' : 'is-ok'} tg-ctx-compact-badge`,
+          `距自动压缩余量 ${formatTokens(reserved.headroomTokens)} tok`
+        );
+        headBadges.appendChild(headroomBadge);
+        headroomBadge.setAttribute(
+          'title',
+          `自动压缩阈值 ${formatExactInt(reserved.compactThresholdTokens)} tok (${reserved.thresholdPct.toFixed(1)}%) · 输出预留 ${formatExactInt(reserved.reservedOutputTokens)} tok`
+        );
+      }
+    }
+
     const fillBadgeClass = comp.fillPct === null
       ? ''
       : (comp.fillPct >= 85 ? 'is-danger' : (comp.fillPct >= 70 ? 'is-warn' : 'is-ok'));
     const fillLabel = comp.fillPct !== null ? `窗口占用 ${comp.fillPct.toFixed(1)}%` : '占用率未知';
-    head.appendChild(createEl(doc, 'span', `tg-ctx-badge ${fillBadgeClass}`.trim(), fillLabel));
+    headBadges.appendChild(createEl(doc, 'span', `tg-ctx-badge ${fillBadgeClass}`.trim(), fillLabel));
+    head.appendChild(headBadges);
     card.appendChild(head);
 
-    // 堆叠条
+    // 堆叠条（支持自动压缩阈值线与输出预留斜线区）
     const bar = createEl(doc, 'div', 'tg-ctx-comp-bar');
     const visibleSegments = comp.segments.filter((s) => s.tokens > 0);
     if (visibleSegments.length === 0) {
@@ -1116,6 +1512,24 @@ export function mountSessionContextView(
         bar.appendChild(segEl);
       }
     }
+    if (reserved && reserved.outputReservePct > 0) {
+      const hatch = createEl(doc, 'div', 'tg-ctx-reserved-hatch');
+      hatch.style.width = `${reserved.outputReservePct}%`;
+      hatch.setAttribute(
+        'title',
+        `输出预留区间: ${formatExactInt(reserved.reservedOutputTokens)} tok (${reserved.outputReservePct.toFixed(1)}%)`
+      );
+      bar.appendChild(hatch);
+    }
+    if (reserved && reserved.thresholdPct > 0 && reserved.thresholdPct <= 100) {
+      const line = createEl(doc, 'div', `tg-ctx-compact-line ${reserved.overThreshold ? 'is-over' : ''}`.trim());
+      line.style.left = `${Math.min(99.5, reserved.thresholdPct)}%`;
+      line.setAttribute(
+        'title',
+        `自动压缩阈值线: ${formatExactInt(reserved.compactThresholdTokens)} tok (${reserved.thresholdPct.toFixed(1)}%)`
+      );
+      bar.appendChild(line);
+    }
     card.appendChild(bar);
 
     // 图例
@@ -1130,6 +1544,14 @@ export function mountSessionContextView(
       if (seg.detail) item.setAttribute('title', seg.detail);
       legend.appendChild(item);
     }
+    if (reserved && reserved.reservedOutputTokens > 0) {
+      const resItem = createEl(doc, 'span', 'tg-ctx-legend-item tg-ctx-legend-reserved');
+      resItem.appendChild(createEl(doc, 'span', 'tg-ctx-legend-dot tg-ctx-legend-dot-hatch'));
+      resItem.appendChild(doc.createTextNode('输出预留 '));
+      resItem.appendChild(createEl(doc, 'strong', '', formatTokens(reserved.reservedOutputTokens)));
+      resItem.appendChild(doc.createTextNode(` · 压缩线 ${formatTokens(reserved.compactThresholdTokens)}`));
+      legend.appendChild(resItem);
+    }
     card.appendChild(legend);
 
     // 本机规则与插件前缀 vs 宿主内置底座
@@ -1138,7 +1560,14 @@ export function mountSessionContextView(
     const localBox = createEl(doc, 'div', 'tg-ctx-prefix-box');
     const localHead = createEl(doc, 'div', 'tg-ctx-prefix-head');
     localHead.appendChild(createEl(doc, 'span', '', '本机规则与插件前缀 (prefixLocal)'));
-    localHead.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-primary', `${formatTokens(comp.localPrefixTokens)} tok`));
+    const localBadges = createEl(doc, 'div', 'tg-ctx-pill-group');
+    if (comp.prefixSnapshotSource === 'historical') {
+      localBadges.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-ok', '历史快照'));
+    } else if (comp.prefixSnapshotSource === 'current') {
+      localBadges.appendChild(createEl(doc, 'span', 'tg-ctx-badge', '当前磁盘估算'));
+    }
+    localBadges.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-primary', `${formatTokens(comp.localPrefixTokens)} tok`));
+    localHead.appendChild(localBadges);
     localBox.appendChild(localHead);
     const localChildren = comp.segments.find((s) => s.key === 'prefixLocal')?.children || [];
     const localSubText = localChildren.length > 0
@@ -1163,7 +1592,7 @@ export function mountSessionContextView(
     split.appendChild(hostBox);
     card.appendChild(split);
 
-    // 可展开 1：localPrefixFiles 明细表
+    // 可展开 1：localPrefixFiles 明细表（含预览按钮）
     const filesWrap = createEl(doc, 'div', 'tg-ctx-details');
     const filesBtn = createEl(doc, 'button', 'tg-ctx-details-toggle');
     filesBtn.type = 'button';
@@ -1191,7 +1620,7 @@ export function mountSessionContextView(
         const table = createEl(doc, 'table', 'tg-ctx-mini-table');
         const thead = doc.createElement('thead');
         const hr = doc.createElement('tr');
-        for (const h of ['类别', '脱敏路径', '估算 Token', '体积']) {
+        for (const h of ['类别', '脱敏路径', '估算 Token', '体积', '预览']) {
           hr.appendChild(createEl(doc, 'th', '', h));
         }
         thead.appendChild(hr);
@@ -1200,10 +1629,45 @@ export function mountSessionContextView(
         const tbody = doc.createElement('tbody');
         for (const f of comp.localPrefixFiles) {
           const tr = doc.createElement('tr');
-          tr.appendChild(createEl(doc, 'td', '', PREFIX_KIND_LABELS[f.kind] || f.kind));
-          tr.appendChild(createEl(doc, 'td', 'tg-ctx-mono', f.displayPath || f.path));
-          tr.appendChild(createEl(doc, 'td', '', formatExactInt(f.estimatedTokens)));
-          tr.appendChild(createEl(doc, 'td', '', formatBytes(f.bytes)));
+          const compatFile = f as unknown as {
+            label?: string;
+            tokens?: number;
+            chars?: number;
+          };
+          const displayPath = f.displayPath || compatFile.label || f.path || '';
+          const estTokens = typeof f.estimatedTokens === 'number'
+            ? f.estimatedTokens
+            : toSafeNum(compatFile.tokens, 0);
+          const bytesVal = typeof f.bytes === 'number'
+            ? f.bytes
+            : toSafeNum(compatFile.chars, 0);
+
+          tr.appendChild(createEl(doc, 'td', '', PREFIX_KIND_LABELS[f.kind] || f.kind || '前缀'));
+          tr.appendChild(createEl(doc, 'td', 'tg-ctx-mono', displayPath));
+          tr.appendChild(createEl(doc, 'td', '', formatExactInt(estTokens)));
+          tr.appendChild(createEl(doc, 'td', '', formatBytes(bytesVal)));
+
+          const tdAct = doc.createElement('td');
+          const previewBtn = createEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm', '预览');
+          previewBtn.type = 'button';
+          previewBtn.disabled = !f.path;
+          if (f.path) {
+            previewBtn.addEventListener('click', () => {
+              try {
+                options.onOpenPreview?.({
+                  kind: 'file',
+                  title: displayPath || f.path,
+                  conversationId: currentConversationId,
+                  filePath: f.path,
+                  workspaceRoot: getResolvedWorkspaceRoot()
+                });
+              } catch {
+                // Fail-Open：预览回调异常不阻断主视图
+              }
+            });
+          }
+          tdAct.appendChild(previewBtn);
+          tr.appendChild(tdAct);
           tbody.appendChild(tr);
         }
         table.appendChild(tbody);
@@ -1282,33 +1746,123 @@ export function mountSessionContextView(
   }
 
   /* --------------------------------------------------------------------------
-   * 3.4 逐请求/逐轮时间线渲染（Total / Delta + Step / Turn + 缩放 + 旗标）
+   * 3.4 逐请求/逐轮时间线渲染（丝带总览 + 双轴曲线 + 键盘步进 + 悬停预览 + 旗标）
    * -------------------------------------------------------------------------- */
   function resolveTimelineStepIndex(pt: SessionTimelinePoint): number | null {
     const steps = sessionData?.steps || [];
-    if (steps.length === 0) return pt.stepIndex ?? pt.stepIndices[0] ?? null;
+    const candidates = Array.isArray(pt.stepIndices) ? pt.stepIndices : [];
+    const fallbackStep =
+      typeof pt.stepIndex === 'number' && Number.isInteger(pt.stepIndex) && pt.stepIndex >= 0
+        ? pt.stepIndex
+        : (candidates.find((idx) => typeof idx === 'number' && Number.isInteger(idx) && idx >= 0) ?? null);
+    if (steps.length === 0) return fallbackStep;
     const stepMap = new Map(steps.map((s) => [s.stepIndex, s]));
     if (pt.stepIndex !== null && stepMap.has(pt.stepIndex)) {
       return pt.stepIndex;
     }
-    const candidates = Array.isArray(pt.stepIndices) ? pt.stepIndices : [];
     const preferred = candidates.find((idx) => {
       const s = stepMap.get(idx);
       return s && (s.stepType === 'PLANNER_RESPONSE' || s.stepType === 'USER_INPUT');
     });
     if (preferred !== undefined) return preferred;
     const anyMatch = candidates.find((idx) => stepMap.has(idx));
-    return anyMatch !== undefined ? anyMatch : null;
+    return anyMatch !== undefined ? anyMatch : fallbackStep;
+  }
+
+  function updateBrowserHoverPreview(pt: SessionTimelinePoint | null): void {
+    if (!browserHoverPreviewBar || unmounted) return;
+    clearElement(browserHoverPreviewBar);
+    if (!pt) {
+      browserHoverPreviewBar.setAttribute('hidden', '');
+      browserHoverPreviewBar.hidden = true;
+      return;
+    }
+
+    const targetIdx = resolveTimelineStepIndex(pt);
+    const matchedStep = targetIdx !== null
+      ? (sessionData?.steps || []).find((s) => s.stepIndex === targetIdx) || null
+      : null;
+
+    const headSpan = createEl(
+      doc,
+      'span',
+      'tg-ctx-badge is-primary',
+      targetIdx !== null ? `实时预览 · T${pt.turnIndex} #${targetIdx}` : `实时预览 · T${pt.turnIndex}`
+    );
+    browserHoverPreviewBar.appendChild(headSpan);
+
+    const deltaSign = pt.deltaCtxTokens >= 0 ? '+' : '';
+    browserHoverPreviewBar.appendChild(
+      createEl(
+        doc,
+        'span',
+        'tg-ctx-card-sub tg-ctx-num',
+        `上下文 ${formatExactInt(pt.totalCtxTokens)} (${deltaSign}${formatTokens(pt.deltaCtxTokens)})`
+      )
+    );
+
+    const durVal = typeof pt.durationMs === 'number' && pt.durationMs >= 0
+      ? pt.durationMs
+      : ((pt.ttftMs ?? 0) + (pt.streamingMs ?? 0));
+    if (durVal > 0) {
+      browserHoverPreviewBar.appendChild(createEl(doc, 'span', 'tg-ctx-badge', `耗时 ${formatDuration(durVal)}`));
+    }
+    if (typeof pt.tps === 'number' && Number.isFinite(pt.tps) && pt.tps > 0) {
+      browserHoverPreviewBar.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-ok', `${pt.tps.toFixed(1)} tok/s`));
+    }
+
+    const summaryText = matchedStep
+      ? (matchedStep.preview || matchedStep.title || matchedStep.stepType)
+      : (pt.summaryLines?.[0] || '');
+    if (summaryText) {
+      browserHoverPreviewBar.appendChild(createEl(doc, 'span', 'tg-ctx-hover-preview-text', summaryText));
+    }
+
+    browserHoverPreviewBar.removeAttribute('hidden');
+    browserHoverPreviewBar.hidden = false;
   }
 
   function jumpToStep(stepIndex: number | null | undefined): void {
     if (typeof stepIndex !== 'number' || !Number.isInteger(stepIndex) || stepIndex < 0) {
       return;
     }
-    const allSteps = sessionData?.steps || [];
-    const targetStep = allSteps.find((s) => s.stepIndex === stepIndex);
-    if (!targetStep) return;
+    const currentDelta = getActiveSnapshotDelta();
+    const activeSteps = currentDelta
+      ? (currentDelta.snapshotSteps || [])
+      : (sessionData?.steps || []);
+    let targetStep = activeSteps.find((s) => s.stepIndex === stepIndex);
+    if (!targetStep && snapshotSeq !== null) {
+      // 目标步骤不在当前历史快照中时，回退当前全会话定位
+      const fullStep = (sessionData?.steps || []).find((s) => s.stepIndex === stepIndex);
+      if (fullStep) {
+        snapshotSeq = null;
+        customBaseSeq = null;
+        deltaData = null;
+        deltaLoading = false;
+        deltaError = '';
+        deltaReqSeq += 1;
+        targetStep = fullStep;
+      }
+    }
+    if (!targetStep) {
+      const inEarlierPage = Boolean(
+        sessionData?.pagination?.stepsTruncated && !historyExhaustedParts.has('steps')
+      );
+      focusNoticeMap.set('browser', { stepIndex, inEarlierPage });
+      renderBrowser();
+      safeScrollTarget(browserSlot);
+      return;
+    }
+    focusNoticeMap.delete('browser');
 
+    if (browserMode === 'treemap') {
+      browserMode = 'category';
+    }
+
+    const postDelta = getActiveSnapshotDelta();
+    const allSteps = postDelta
+      ? (postDelta.snapshotSteps || [])
+      : (sessionData?.steps || []);
     // 放宽筛选并扩充可视上限，确保目标步骤在任何模式下都可见
     assistantFilter = 'all';
     browserSearchQuery = '';
@@ -1336,21 +1890,16 @@ export function mountSessionContextView(
 
     renderBrowser();
     void ensureStepDetailLoaded(stepIndex, false);
-
-    const rowEl = stepRowElements.get(stepIndex);
-    if (rowEl && typeof rowEl.scrollIntoView === 'function') {
-      try {
-        rowEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      } catch {
-        rowEl.scrollIntoView();
-      }
-    }
+    safeScrollTarget(stepRowElements.get(stepIndex));
   }
 
   function renderTimeline(): void {
     clearElement(timelineSlot);
     const points = sessionData?.timeline || [];
     const comp = sessionData?.composition;
+    const isRibbon = timelineViewMode === 'ribbon';
+    let colToFocus: HTMLElement | null = null;
+    let ribbonWrapToFocus: HTMLElement | null = null;
 
     const card = createEl(doc, 'section', 'tg-ctx-card');
     const head = createEl(doc, 'div', 'tg-ctx-card-head');
@@ -1397,24 +1946,62 @@ export function mountSessionContextView(
     );
     controls.appendChild(granSeg);
 
+    // 丝带总览切换按钮
+    const ribbonBtn = createEl(
+      doc,
+      'button',
+      `tg-ctx-btn tg-ctx-btn-sm ${isRibbon ? 'tg-ctx-btn-primary' : ''}`.trim(),
+      '丝带总览'
+    );
+    ribbonBtn.type = 'button';
+    ribbonBtn.setAttribute('aria-pressed', String(isRibbon));
+    ribbonBtn.setAttribute('title', '切换连续堆叠丝带总览或逐柱视图');
+    ribbonBtn.addEventListener('click', () => {
+      ribbonUserOverridden = true;
+      timelineViewMode = isRibbon ? 'bars' : 'ribbon';
+      renderTimeline();
+    });
+    controls.appendChild(ribbonBtn);
+
+    // 双轴叠加指标胶囊：无 / 耗时 / TPS / 缓存%
+    const overlaySeg = createEl(doc, 'div', 'tg-ctx-seg');
+    overlaySeg.setAttribute('role', 'group');
+    overlaySeg.setAttribute('aria-label', '双轴叠加指标');
+    const overlayDefs: Array<{ key: TimelineOverlayMetric; label: string }> = [
+      { key: 'none', label: '无' },
+      { key: 'duration', label: '耗时' },
+      { key: 'tps', label: 'TPS' },
+      { key: 'cache', label: '缓存%' }
+    ];
+    for (const def of overlayDefs) {
+      const b = mkSegBtn(def.label, overlayMetric === def.key, () => {
+        if (overlayMetric === def.key) return;
+        overlayMetric = def.key;
+        renderTimeline();
+      });
+      b.setAttribute('data-overlay-metric', def.key);
+      overlaySeg.appendChild(b);
+    }
+    controls.appendChild(overlaySeg);
+
     // 模式切换 Total / Delta
     const modeSeg = createEl(doc, 'div', 'tg-ctx-seg');
     modeSeg.setAttribute('role', 'group');
     modeSeg.setAttribute('aria-label', '时间线数值模式');
-    modeSeg.appendChild(
-      mkSegBtn('Total', currentMode === 'total', () => {
-        if (currentMode === 'total') return;
-        currentMode = 'total';
-        renderTimeline();
-      })
-    );
-    modeSeg.appendChild(
-      mkSegBtn('Delta', currentMode === 'delta', () => {
-        if (currentMode === 'delta') return;
-        currentMode = 'delta';
-        renderTimeline();
-      })
-    );
+    const totalModeBtn = mkSegBtn('Total', currentMode === 'total', () => {
+      if (currentMode === 'total') return;
+      currentMode = 'total';
+      renderTimeline();
+    });
+    const deltaModeBtn = mkSegBtn('Delta', currentMode === 'delta', () => {
+      if (currentMode === 'delta') return;
+      currentMode = 'delta';
+      renderTimeline();
+    });
+    totalModeBtn.disabled = isRibbon;
+    deltaModeBtn.disabled = isRibbon;
+    modeSeg.appendChild(totalModeBtn);
+    modeSeg.appendChild(deltaModeBtn);
     controls.appendChild(modeSeg);
 
     // 缩放控制：总览适应 / - / 1x / +
@@ -1425,6 +2012,7 @@ export function mountSessionContextView(
       '总览适应'
     );
     fitBtn.type = 'button';
+    fitBtn.disabled = isRibbon;
     fitBtn.setAttribute('aria-pressed', String(zoomFit));
     fitBtn.addEventListener('click', () => {
       zoomFit = true;
@@ -1435,6 +2023,7 @@ export function mountSessionContextView(
 
     const zoomOutBtn = createEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm');
     zoomOutBtn.type = 'button';
+    zoomOutBtn.disabled = isRibbon;
     zoomOutBtn.setAttribute('title', '缩小时间线');
     zoomOutBtn.appendChild(createIconSpan(doc, 'zoomOut'));
     zoomOutBtn.addEventListener('click', () => {
@@ -1451,6 +2040,7 @@ export function mountSessionContextView(
       zoomFit ? '1x' : `${zoomLevel.toFixed(1)}x`
     );
     resetZoomBtn.type = 'button';
+    resetZoomBtn.disabled = isRibbon;
     resetZoomBtn.setAttribute('title', '复位到 1x 缩放');
     resetZoomBtn.addEventListener('click', () => {
       zoomFit = false;
@@ -1461,6 +2051,7 @@ export function mountSessionContextView(
 
     const zoomInBtn = createEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm');
     zoomInBtn.type = 'button';
+    zoomInBtn.disabled = isRibbon;
     zoomInBtn.setAttribute('title', '放大时间线');
     zoomInBtn.appendChild(createIconSpan(doc, 'zoomIn'));
     zoomInBtn.addEventListener('click', () => {
@@ -1474,262 +2065,382 @@ export function mountSessionContextView(
     card.appendChild(head);
 
     if (points.length === 0) {
+      timelineRestoreFocusOnCol = false;
+      timelineRestoreFocusOnRibbon = false;
       card.appendChild(createEl(doc, 'div', 'tg-ctx-inline-empty', '暂无时间线请求记录'));
       timelineSlot.appendChild(card);
       return;
     }
 
-    const viewport = createEl(doc, 'div', `tg-ctx-tl-viewport ${zoomFit ? 'is-fit' : ''}`.trim());
-    // 仅在按住 Ctrl/Meta 或已进入自定义缩放模式时响应滚轮缩放，不抢占普通垂直滚动
-    viewport.addEventListener('wheel', (ev: WheelEvent) => {
-      if (!ev.ctrlKey && !ev.metaKey) return;
-      ev.preventDefault();
-      zoomFit = false;
-      const factor = ev.deltaY < 0 ? 1.25 : 0.8;
-      zoomLevel = Math.min(8, Math.max(1, Number((zoomLevel * factor).toFixed(2))));
-      renderTimeline();
-    });
-
-    const canvas = createEl(doc, 'div', 'tg-ctx-tl-canvas');
-    if (!zoomFit) {
-      const colPx = Math.max(14, Math.round(18 * zoomLevel));
-      const minCanvasW = points.length * (colPx + 3);
-      canvas.style.minWidth = `${minCanvasW}px`;
-    }
-
-    // 计算高度标尺
-    let maxTotal = 1;
-    let maxPosDelta = 1;
-    let maxNegDelta = 0;
-    for (const pt of points) {
-      if (pt.totalCtxTokens > maxTotal) maxTotal = pt.totalCtxTokens;
-      if (pt.deltaCtxTokens > maxPosDelta) maxPosDelta = pt.deltaCtxTokens;
-      if (pt.deltaCtxTokens < 0) maxNegDelta = Math.max(maxNegDelta, Math.abs(pt.deltaCtxTokens));
-    }
-    const peakTotal = maxTotal;
-    const scaleMaxTotal =
-      currentMode === 'total' && comp?.contextMaxTokens && comp.contextMaxTokens > maxTotal
-        // 保留合理可视化上限：如果窗口远大于实际占用，取 max(实际最大值*1.1, 实际最大值) 保证柱体不扁平
-        ? Math.max(maxTotal, Math.round(maxTotal * 1.1))
-        : maxTotal;
-
-    const axisRow = createEl(doc, 'div', 'tg-ctx-tl-axis-row');
-    if (currentMode === 'total') {
-      axisRow.appendChild(createEl(doc, 'span', '', `峰值 ${formatTokens(peakTotal)} tok`));
-      axisRow.appendChild(
-        createEl(
-          doc,
-          'span',
-          '',
-          comp?.contextMaxTokens ? `模型窗口上限 ${formatTokens(comp.contextMaxTokens)} tok` : '悬停查看读数 · 点击固定检查'
-        )
-      );
+    if (isRibbon) {
+      const ribbonHost = createEl(doc, 'div', 'tg-ctx-tl-ribbon-box');
+      const ribbonEl = renderTimelineRibbon(doc, {
+        points,
+        contextMaxTokens: comp?.contextMaxTokens,
+        compactThresholdTokens: comp?.compactThresholdTokens,
+        selectedIndex: pinnedPointIndex,
+        overlayMetric,
+        onSelectPoint: (idx) => {
+          const activeEl = getActiveElement();
+          if (activeEl && isNodeInside(ribbonHost, activeEl as unknown as Node)) {
+            timelineRestoreFocusOnRibbon = true;
+          }
+          pinnedPointIndex = pinnedPointIndex === idx ? null : idx;
+          renderTimeline();
+        },
+        onHoverPoint: (idx) => {
+          updateBrowserHoverPreview(idx !== null ? (points[idx] || null) : null);
+        }
+      });
+      if (timelineRestoreFocusOnRibbon) {
+        ribbonWrapToFocus = ribbonEl;
+      }
+      ribbonHost.appendChild(ribbonEl);
+      card.appendChild(ribbonHost);
     } else {
-      axisRow.appendChild(createEl(doc, 'span', '', `单步最大增长 +${formatTokens(maxPosDelta)}`));
-      axisRow.appendChild(
+      const viewport = createEl(doc, 'div', `tg-ctx-tl-viewport ${zoomFit ? 'is-fit' : ''}`.trim());
+      viewport.setAttribute('tabindex', '0');
+      viewport.setAttribute('aria-label', '时间线柱状图容器（方向键切换节点，Shift+滚轮横向平移，Ctrl+滚轮缩放）');
+
+      const handleBarArrowKey = (ev: KeyboardEvent): boolean => {
+        if (ev.ctrlKey || ev.metaKey || ev.altKey) return false;
+        let nextIdx: number | null = null;
+        if (ev.key === 'ArrowLeft') {
+          nextIdx = pinnedPointIndex === null ? points.length - 1 : Math.max(0, pinnedPointIndex - 1);
+        } else if (ev.key === 'ArrowRight') {
+          nextIdx = pinnedPointIndex === null ? 0 : Math.min(points.length - 1, pinnedPointIndex + 1);
+        } else if (ev.key === 'Home') {
+          nextIdx = 0;
+        } else if (ev.key === 'End') {
+          nextIdx = points.length - 1;
+        }
+        if (nextIdx === null) return false;
+        ev.preventDefault();
+        pinnedPointIndex = nextIdx;
+        timelineRestoreFocusOnCol = true;
+        updateBrowserHoverPreview(points[nextIdx] || null);
+        renderTimeline();
+        return true;
+      };
+
+      viewport.addEventListener('keydown', (ev: KeyboardEvent) => {
+        handleBarArrowKey(ev);
+      });
+
+      // 按住 Ctrl/Meta 滚轮缩放，按住 Shift 滚轮横向平移，不抢占普通垂直滚动
+      viewport.addEventListener('wheel', (ev: WheelEvent) => {
+        if (ev.ctrlKey || ev.metaKey) {
+          ev.preventDefault();
+          zoomFit = false;
+          const factor = ev.deltaY < 0 ? 1.25 : 0.8;
+          zoomLevel = Math.min(8, Math.max(1, Number((zoomLevel * factor).toFixed(2))));
+          renderTimeline();
+          return;
+        }
+        if (ev.shiftKey) {
+          ev.preventDefault();
+          const delta = Math.abs(ev.deltaY) >= Math.abs(ev.deltaX) ? ev.deltaY : ev.deltaX;
+          if (typeof viewport.scrollLeft === 'number') {
+            viewport.scrollLeft = Math.max(0, viewport.scrollLeft + delta);
+          }
+        }
+      });
+
+      const canvas = createEl(doc, 'div', 'tg-ctx-tl-canvas');
+      if (!zoomFit) {
+        const colPx = Math.max(14, Math.round(18 * zoomLevel));
+        const minCanvasW = points.length * (colPx + 3);
+        canvas.style.minWidth = `${minCanvasW}px`;
+      }
+
+      // 计算高度标尺
+      let maxTotal = 1;
+      let maxPosDelta = 1;
+      let maxNegDelta = 0;
+      for (const pt of points) {
+        if (pt.totalCtxTokens > maxTotal) maxTotal = pt.totalCtxTokens;
+        if (pt.deltaCtxTokens > maxPosDelta) maxPosDelta = pt.deltaCtxTokens;
+        if (pt.deltaCtxTokens < 0) maxNegDelta = Math.max(maxNegDelta, Math.abs(pt.deltaCtxTokens));
+      }
+      const peakTotal = maxTotal;
+      const scaleMaxTotal =
+        currentMode === 'total' && comp?.contextMaxTokens && comp.contextMaxTokens > maxTotal
+          // 保留合理可视化上限：如果窗口远大于实际占用，取 max(实际最大值*1.1, 实际最大值) 保证柱体不扁平
+          ? Math.max(maxTotal, Math.round(maxTotal * 1.1))
+          : maxTotal;
+
+      const overlayRes = overlayMetric !== 'none'
+        ? renderMetricCurveOverlay(doc, points, overlayMetric)
+        : null;
+
+      const axisRow = createEl(doc, 'div', 'tg-ctx-tl-axis-row');
+      if (currentMode === 'total') {
+        axisRow.appendChild(createEl(doc, 'span', '', `峰值 ${formatTokens(peakTotal)} tok`));
+      } else {
+        axisRow.appendChild(createEl(doc, 'span', '', `单步最大增长 +${formatTokens(maxPosDelta)}`));
+      }
+
+      const axisRightGroup = createEl(doc, 'div', 'tg-ctx-pill-group');
+      if (overlayRes) {
+        axisRightGroup.appendChild(
+          createEl(doc, 'span', 'tg-ctx-badge is-primary tg-ctx-tl-right-axis', `右轴峰值 ${overlayRes.maxLabel}`)
+        );
+      }
+      axisRightGroup.appendChild(
         createEl(
           doc,
           'span',
           '',
-          maxNegDelta > 0 ? `最大压缩回收 -${formatTokens(maxNegDelta)}` : '零基线双向增量（无压缩回收）'
+          currentMode === 'total'
+            ? (comp?.contextMaxTokens ? `模型窗口上限 ${formatTokens(comp.contextMaxTokens)} tok` : '悬停查看读数 · 点击固定检查')
+            : (maxNegDelta > 0 ? `最大压缩回收 -${formatTokens(maxNegDelta)}` : '零基线双向增量（无压缩回收）')
         )
       );
-    }
-    canvas.appendChild(axisRow);
+      axisRow.appendChild(axisRightGroup);
+      canvas.appendChild(axisRow);
 
-    const barsWrap = createEl(doc, 'div', `tg-ctx-tl-bars ${currentMode === 'delta' ? 'is-delta' : ''}`.trim());
+      const barsWrap = createEl(doc, 'div', `tg-ctx-tl-bars ${currentMode === 'delta' ? 'is-delta' : ''}`.trim());
 
-    // Delta 模式计算 0 基线占比
-    const deltaDenom = Math.max(1, maxPosDelta + maxNegDelta);
-    const posTrackPct = maxNegDelta > 0 ? Math.max(25, Math.min(82, (maxPosDelta / deltaDenom) * 100)) : 96;
-    const negTrackPct = 100 - posTrackPct;
+      // Delta 模式计算 0 基线占比
+      const deltaDenom = Math.max(1, maxPosDelta + maxNegDelta);
+      const posTrackPct = maxNegDelta > 0 ? Math.max(25, Math.min(82, (maxPosDelta / deltaDenom) * 100)) : 96;
+      const negTrackPct = 100 - posTrackPct;
 
-    if (currentMode === 'delta') {
-      const zeroLine = createEl(doc, 'div', 'tg-ctx-tl-zero-line');
-      zeroLine.style.top = `calc(22px + ${(posTrackPct / 100)} * (100% - 28px))`;
-      barsWrap.appendChild(zeroLine);
-    }
-
-    // 悬停读数浮层
-    const tooltip = createEl(doc, 'div', 'tg-ctx-tl-tooltip');
-    tooltip.setAttribute('hidden', '');
-
-    const showTooltip = (pt: SessionTimelinePoint, colIdx: number) => {
-      clearElement(tooltip);
-      const headLine = currentGranularity === 'turn'
-        ? `Turn ${pt.turnIndex} (${pt.modelLabel || pt.model})`
-        : `T${pt.turnIndex} · Req #${pt.generationIdx} (${pt.modelLabel || pt.model})`;
-      tooltip.appendChild(createEl(doc, 'div', 'tg-ctx-card-title', headLine));
-      tooltip.appendChild(
-        createEl(
-          doc,
-          'div',
-          '',
-          `上下文 ${formatExactInt(pt.totalCtxTokens)} · 增量 ${pt.deltaCtxTokens >= 0 ? '+' : ''}${formatExactInt(pt.deltaCtxTokens)}`
-        )
-      );
-      tooltip.appendChild(
-        createEl(
-          doc,
-          'div',
-          '',
-          `缓存读 ${formatTokens(pt.cacheReadTokens)} (${pt.cacheHitRatePct !== null ? `${pt.cacheHitRatePct.toFixed(1)}%` : '--'}) · 输出 ${formatTokens(pt.outputTokens)} · ${formatUsd(pt.estimatedCostUsd)}`
-        )
-      );
-      if (pt.events.length > 0) {
-        const evText = pt.events.map((e) => e.label).slice(0, 3).join('、');
-        tooltip.appendChild(createEl(doc, 'div', 'tg-ctx-badge is-warn', `事件: ${evText}`));
+      if (currentMode === 'delta') {
+        const zeroLine = createEl(doc, 'div', 'tg-ctx-tl-zero-line');
+        zeroLine.style.top = `calc(22px + ${(posTrackPct / 100)} * (100% - 28px))`;
+        barsWrap.appendChild(zeroLine);
       }
-      // 简单按列在左右半区调整浮层靠左或靠右，防止超出边缘
-      const onRightHalf = colIdx > points.length * 0.55;
-      tooltip.style.left = onRightHalf ? 'auto' : '8px';
-      tooltip.style.right = onRightHalf ? '8px' : 'auto';
-      tooltip.removeAttribute('hidden');
-    };
 
-    const hideTooltip = () => {
+      // 悬停读数浮层
+      const tooltip = createEl(doc, 'div', 'tg-ctx-tl-tooltip');
       tooltip.setAttribute('hidden', '');
-    };
 
-    const labelsRow = createEl(doc, 'div', 'tg-ctx-tl-labels');
-    const labelStride = Math.max(1, Math.ceil(points.length / 16));
-
-    points.forEach((pt, idx) => {
-      const col = createEl(
-        doc,
-        'div',
-        `tg-ctx-tl-col ${currentMode === 'delta' ? 'is-delta' : ''} ${pinnedPointIndex === idx ? 'is-selected' : ''}`.trim()
-      );
-      col.setAttribute('tabindex', '0');
-      col.setAttribute('role', 'button');
-      col.setAttribute(
-        'aria-label',
-        `Turn ${pt.turnIndex} 上下文 ${formatExactInt(pt.totalCtxTokens)} token`
-      );
-
-      // 柱顶事件旗标
-      if (pt.events.length > 0) {
-        const flags = createEl(doc, 'div', 'tg-ctx-tl-flags');
-        for (const ev of pt.events.slice(0, 3)) {
-          const sevClass = ev.severity === 'danger'
-            ? 'is-danger'
-            : (ev.severity === 'warn' ? 'is-warn' : '');
-          const dot = createEl(doc, 'span', `tg-ctx-tl-flag ${sevClass}`.trim());
-          dot.setAttribute('title', `${ev.label}: ${ev.summary}`);
-          flags.appendChild(dot);
+      const showTooltip = (pt: SessionTimelinePoint, colIdx: number) => {
+        clearElement(tooltip);
+        const headLine = currentGranularity === 'turn'
+          ? `Turn ${pt.turnIndex} (${pt.modelLabel || pt.model})`
+          : `T${pt.turnIndex} · Req #${pt.generationIdx} (${pt.modelLabel || pt.model})`;
+        tooltip.appendChild(createEl(doc, 'div', 'tg-ctx-card-title', headLine));
+        tooltip.appendChild(
+          createEl(
+            doc,
+            'div',
+            '',
+            `上下文 ${formatExactInt(pt.totalCtxTokens)} · 增量 ${pt.deltaCtxTokens >= 0 ? '+' : ''}${formatExactInt(pt.deltaCtxTokens)}`
+          )
+        );
+        const tpsPart = typeof pt.tps === 'number' && Number.isFinite(pt.tps) && pt.tps > 0
+          ? ` · ${pt.tps.toFixed(1)} tok/s`
+          : '';
+        const durPart = typeof pt.durationMs === 'number' && Number.isFinite(pt.durationMs)
+          ? ` · ${formatDuration(pt.durationMs)}`
+          : '';
+        tooltip.appendChild(
+          createEl(
+            doc,
+            'div',
+            '',
+            `缓存读 ${formatTokens(pt.cacheReadTokens)} (${typeof pt.cacheHitRatePct === 'number' && Number.isFinite(pt.cacheHitRatePct) ? `${pt.cacheHitRatePct.toFixed(1)}%` : '--'}) · 输出 ${formatTokens(pt.outputTokens)} · ${formatUsd(pt.estimatedCostUsd)}${durPart}${tpsPart}`
+          )
+        );
+        if (pt.events.length > 0) {
+          const evText = pt.events.map((e) => e.label).slice(0, 3).join('、');
+          tooltip.appendChild(createEl(doc, 'div', 'tg-ctx-badge is-warn', `事件: ${evText}`));
         }
-        col.appendChild(flags);
-      }
+        if (Array.isArray(pt.milestones) && pt.milestones.length > 0) {
+          const msText = pt.milestones.map((m) => m.label).slice(0, 3).join('、');
+          tooltip.appendChild(createEl(doc, 'div', 'tg-ctx-badge is-primary', `里程碑: ${msText}`));
+        }
+        // 简单按列在左右半区调整浮层靠左或靠右，防止超出边缘
+        const onRightHalf = colIdx > points.length * 0.55;
+        tooltip.style.left = onRightHalf ? 'auto' : '8px';
+        tooltip.style.right = onRightHalf ? '8px' : 'auto';
+        tooltip.removeAttribute('hidden');
+      };
 
-      if (currentMode === 'total') {
-        const heightPct = Math.max(2, Math.min(100, (pt.totalCtxTokens / scaleMaxTotal) * 100));
-        const stack = createEl(doc, 'div', 'tg-ctx-tl-stack');
-        stack.style.height = `${heightPct.toFixed(2)}%`;
+      const hideTooltip = () => {
+        tooltip.setAttribute('hidden', '');
+      };
 
-        let catSum = 0;
-        const catEntries: Array<{ key: ContextCategoryKey; val: number }> = [];
-        for (const key of STACKABLE_CATEGORY_KEYS) {
-          const val = toSafeNum(pt.byCategory?.[key], 0);
-          if (val > 0) {
-            catSum += val;
-            catEntries.push({ key, val });
+      const labelsRow = createEl(doc, 'div', 'tg-ctx-tl-labels');
+      const labelStride = Math.max(1, Math.ceil(points.length / 16));
+
+      points.forEach((pt, idx) => {
+        const col = createEl(
+          doc,
+          'div',
+          `tg-ctx-tl-col ${currentMode === 'delta' ? 'is-delta' : ''} ${pinnedPointIndex === idx ? 'is-selected' : ''}`.trim()
+        );
+        col.setAttribute('data-index', String(idx));
+        col.setAttribute('tabindex', '0');
+        col.setAttribute('role', 'button');
+        col.setAttribute(
+          'aria-label',
+          `Turn ${pt.turnIndex} 上下文 ${formatExactInt(pt.totalCtxTokens)} token`
+        );
+        if (timelineRestoreFocusOnCol && pinnedPointIndex === idx) {
+          colToFocus = col;
+        }
+
+        // 柱顶事件与里程碑旗标
+        const ptEvents = Array.isArray(pt.events) ? pt.events : [];
+        const ptMilestones = Array.isArray(pt.milestones) ? pt.milestones : [];
+        if (ptEvents.length > 0 || ptMilestones.length > 0) {
+          const flags = createEl(doc, 'div', 'tg-ctx-tl-flags');
+          for (const ev of ptEvents.slice(0, 2)) {
+            const sevClass = ev.severity === 'danger'
+              ? 'is-danger'
+              : (ev.severity === 'warn' ? 'is-warn' : '');
+            const dot = createEl(doc, 'span', `tg-ctx-tl-flag ${sevClass}`.trim());
+            dot.setAttribute('title', `${ev.label}: ${ev.summary}`);
+            flags.appendChild(dot);
           }
-        }
-
-        if (catEntries.length === 0) {
-          const fallbackSeg = createEl(doc, 'div', 'tg-ctx-tl-stack-seg tg-ctx-tone-blue');
-          fallbackSeg.style.height = '100%';
-          stack.appendChild(fallbackSeg);
-        } else {
-          const denom = Math.max(catSum, pt.totalCtxTokens, 1);
-          for (const entry of catEntries) {
-            const meta = getCategoryMeta(entry.key);
-            const seg = createEl(doc, 'div', `tg-ctx-tl-stack-seg ${toneClass(meta.tone)}`);
-            seg.style.height = `${((entry.val / denom) * 100).toFixed(2)}%`;
-            stack.appendChild(seg);
+          for (const ms of ptMilestones.slice(0, 2)) {
+            const sevClass = ms.severity === 'danger'
+              ? 'is-danger'
+              : (ms.severity === 'warn' ? 'is-warn' : 'is-milestone');
+            const dot = createEl(doc, 'span', `tg-ctx-tl-flag ${sevClass}`.trim());
+            dot.setAttribute('data-milestone-kind', ms.kind);
+            dot.setAttribute('title', ms.label);
+            flags.appendChild(dot);
           }
+          col.appendChild(flags);
         }
-        col.appendChild(stack);
-      } else {
-        // Delta 模式上下半区
-        const posHalf = createEl(doc, 'div', 'tg-ctx-tl-delta-half-pos');
-        posHalf.style.height = `${posTrackPct.toFixed(2)}%`;
-        const negHalf = createEl(doc, 'div', 'tg-ctx-tl-delta-half-neg');
-        negHalf.style.height = `${negTrackPct.toFixed(2)}%`;
 
-        if (pt.deltaCtxTokens > 0) {
-          const hPct = Math.max(4, Math.min(100, (pt.deltaCtxTokens / maxPosDelta) * 100));
+        if (currentMode === 'total') {
+          const heightPct = Math.max(2, Math.min(100, (pt.totalCtxTokens / scaleMaxTotal) * 100));
           const stack = createEl(doc, 'div', 'tg-ctx-tl-stack');
-          stack.style.height = `${hPct.toFixed(2)}%`;
+          stack.style.height = `${heightPct.toFixed(2)}%`;
 
-          let dSum = 0;
-          const dEntries: Array<{ key: ContextCategoryKey; val: number }> = [];
+          let catSum = 0;
+          const catEntries: Array<{ key: ContextCategoryKey; val: number }> = [];
           for (const key of STACKABLE_CATEGORY_KEYS) {
-            const val = toSafeNum(pt.deltaByCategory?.[key], 0);
+            const val = toSafeNum(pt.byCategory?.[key], 0);
             if (val > 0) {
-              dSum += val;
-              dEntries.push({ key, val });
+              catSum += val;
+              catEntries.push({ key, val });
             }
           }
-          if (dEntries.length === 0) {
-            const seg = createEl(doc, 'div', 'tg-ctx-tl-stack-seg tg-ctx-tone-blue');
-            seg.style.height = '100%';
-            stack.appendChild(seg);
+
+          if (catEntries.length === 0) {
+            const fallbackSeg = createEl(doc, 'div', 'tg-ctx-tl-stack-seg tg-ctx-tone-blue');
+            fallbackSeg.style.height = '100%';
+            stack.appendChild(fallbackSeg);
           } else {
-            for (const entry of dEntries) {
+            const denom = Math.max(catSum, pt.totalCtxTokens, 1);
+            for (const entry of catEntries) {
               const meta = getCategoryMeta(entry.key);
               const seg = createEl(doc, 'div', `tg-ctx-tl-stack-seg ${toneClass(meta.tone)}`);
-              seg.style.height = `${((entry.val / Math.max(1, dSum)) * 100).toFixed(2)}%`;
+              seg.style.height = `${((entry.val / denom) * 100).toFixed(2)}%`;
               stack.appendChild(seg);
             }
           }
-          posHalf.appendChild(stack);
-        } else if (pt.deltaCtxTokens < 0 && maxNegDelta > 0) {
-          const nPct = Math.max(6, Math.min(100, (Math.abs(pt.deltaCtxTokens) / maxNegDelta) * 100));
-          const negBar = createEl(doc, 'div', 'tg-ctx-tl-delta-neg-bar');
-          negBar.style.height = `${nPct.toFixed(2)}%`;
-          negHalf.appendChild(negBar);
+          col.appendChild(stack);
+        } else {
+          // Delta 模式上下半区
+          const posHalf = createEl(doc, 'div', 'tg-ctx-tl-delta-half-pos');
+          posHalf.style.height = `${posTrackPct.toFixed(2)}%`;
+          const negHalf = createEl(doc, 'div', 'tg-ctx-tl-delta-half-neg');
+          negHalf.style.height = `${negTrackPct.toFixed(2)}%`;
+
+          if (pt.deltaCtxTokens > 0) {
+            const hPct = Math.max(4, Math.min(100, (pt.deltaCtxTokens / maxPosDelta) * 100));
+            const stack = createEl(doc, 'div', 'tg-ctx-tl-stack');
+            stack.style.height = `${hPct.toFixed(2)}%`;
+
+            let dSum = 0;
+            const dEntries: Array<{ key: ContextCategoryKey; val: number }> = [];
+            for (const key of STACKABLE_CATEGORY_KEYS) {
+              const val = toSafeNum(pt.deltaByCategory?.[key], 0);
+              if (val > 0) {
+                dSum += val;
+                dEntries.push({ key, val });
+              }
+            }
+            if (dEntries.length === 0) {
+              const seg = createEl(doc, 'div', 'tg-ctx-tl-stack-seg tg-ctx-tone-blue');
+              seg.style.height = '100%';
+              stack.appendChild(seg);
+            } else {
+              for (const entry of dEntries) {
+                const meta = getCategoryMeta(entry.key);
+                const seg = createEl(doc, 'div', `tg-ctx-tl-stack-seg ${toneClass(meta.tone)}`);
+                seg.style.height = `${((entry.val / Math.max(1, dSum)) * 100).toFixed(2)}%`;
+                stack.appendChild(seg);
+              }
+            }
+            posHalf.appendChild(stack);
+          } else if (pt.deltaCtxTokens < 0 && maxNegDelta > 0) {
+            const nPct = Math.max(6, Math.min(100, (Math.abs(pt.deltaCtxTokens) / maxNegDelta) * 100));
+            const negBar = createEl(doc, 'div', 'tg-ctx-tl-delta-neg-bar');
+            negBar.style.height = `${nPct.toFixed(2)}%`;
+            negHalf.appendChild(negBar);
+          }
+
+          col.appendChild(posHalf);
+          col.appendChild(negHalf);
         }
 
-        col.appendChild(posHalf);
-        col.appendChild(negHalf);
-      }
-
-      col.addEventListener('mouseenter', () => showTooltip(pt, idx));
-      col.addEventListener('mouseleave', hideTooltip);
-      col.addEventListener('focus', () => showTooltip(pt, idx));
-      col.addEventListener('blur', hideTooltip);
-      col.addEventListener('click', () => {
-        pinnedPointIndex = pinnedPointIndex === idx ? null : idx;
-        renderTimeline();
-      });
-      col.addEventListener('keydown', (ev: KeyboardEvent) => {
-        if (ev.key === 'Enter' || ev.key === ' ') {
-          ev.preventDefault();
+        col.addEventListener('mouseenter', () => {
+          showTooltip(pt, idx);
+          updateBrowserHoverPreview(pt);
+        });
+        col.addEventListener('mouseleave', () => {
+          hideTooltip();
+          updateBrowserHoverPreview(null);
+        });
+        col.addEventListener('focus', () => {
+          showTooltip(pt, idx);
+          updateBrowserHoverPreview(pt);
+        });
+        col.addEventListener('blur', () => {
+          hideTooltip();
+          updateBrowserHoverPreview(null);
+        });
+        col.addEventListener('click', () => {
           pinnedPointIndex = pinnedPointIndex === idx ? null : idx;
           renderTimeline();
-        }
+        });
+        col.addEventListener('keydown', (ev: KeyboardEvent) => {
+          if (handleBarArrowKey(ev)) {
+            ev.stopPropagation();
+            return;
+          }
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            pinnedPointIndex = pinnedPointIndex === idx ? null : idx;
+            renderTimeline();
+          }
+        });
+
+        barsWrap.appendChild(col);
+
+        const lblText = idx % labelStride === 0 || idx === points.length - 1
+          ? (currentGranularity === 'turn' ? `T${pt.turnIndex}` : `#${idx + 1}`)
+          : '';
+        labelsRow.appendChild(createEl(doc, 'span', 'tg-ctx-tl-lbl', lblText));
       });
 
-      barsWrap.appendChild(col);
+      if (overlayRes) {
+        overlayRes.svg.style.zIndex = '3';
+        barsWrap.appendChild(overlayRes.svg);
+      }
 
-      const lblText = idx % labelStride === 0 || idx === points.length - 1
-        ? (currentGranularity === 'turn' ? `T${pt.turnIndex}` : `#${idx + 1}`)
-        : '';
-      labelsRow.appendChild(createEl(doc, 'span', 'tg-ctx-tl-lbl', lblText));
-    });
+      canvas.appendChild(barsWrap);
+      canvas.appendChild(labelsRow);
+      viewport.appendChild(canvas);
+      const viewportWrap = createEl(doc, 'div', 'tg-ctx-tl-wrap');
+      viewportWrap.appendChild(viewport);
+      viewportWrap.appendChild(tooltip);
+      card.appendChild(viewportWrap);
+    }
 
-    canvas.appendChild(barsWrap);
-    canvas.appendChild(labelsRow);
-    viewport.appendChild(canvas);
-    const viewportWrap = createEl(doc, 'div', 'tg-ctx-tl-wrap');
-    viewportWrap.appendChild(viewport);
-    viewportWrap.appendChild(tooltip);
-    card.appendChild(viewportWrap);
-
-    // 固定详情卡
+    // 固定详情卡（柱状与丝带总览共用）
     if (pinnedPointIndex !== null && points[pinnedPointIndex]) {
       const pt = points[pinnedPointIndex];
+      const targetJumpIdx = resolveTimelineStepIndex(pt);
       const pinned = createEl(doc, 'div', 'tg-ctx-tl-pinned');
       const pHead = createEl(doc, 'div', 'tg-ctx-card-head');
       const pTitle = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
@@ -1747,6 +2458,16 @@ export function mountSessionContextView(
       pTitle.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', formatTime(pt.tsMs)));
       pHead.appendChild(pTitle);
 
+      const pActions = createEl(doc, 'div', 'tg-ctx-pill-group');
+      if (targetJumpIdx !== null) {
+        const snapBtn = createEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-primary', '按此步还原快照');
+        snapBtn.type = 'button';
+        snapBtn.addEventListener('click', () => {
+          void selectSnapshotStep(targetJumpIdx);
+        });
+        pActions.appendChild(snapBtn);
+      }
+
       const closePinBtn = createEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-ghost');
       closePinBtn.type = 'button';
       closePinBtn.appendChild(createIconSpan(doc, 'close'));
@@ -1755,7 +2476,8 @@ export function mountSessionContextView(
         pinnedPointIndex = null;
         renderTimeline();
       });
-      pHead.appendChild(closePinBtn);
+      pActions.appendChild(closePinBtn);
+      pHead.appendChild(pActions);
       pinned.appendChild(pHead);
 
       const metricsGrid = createEl(doc, 'div', 'tg-ctx-tl-pinned-metrics');
@@ -1767,13 +2489,37 @@ export function mountSessionContextView(
       };
       metricsGrid.appendChild(mkMetric('Prompt 总输入', formatExactInt(pt.totalCtxTokens)));
       metricsGrid.appendChild(mkMetric('未命中 / Cache读', `${formatTokens(pt.inputTokens)} / ${formatTokens(pt.cacheReadTokens)}`));
-      metricsGrid.appendChild(mkMetric('缓存命中率', pt.cacheHitRatePct !== null ? `${pt.cacheHitRatePct.toFixed(1)}%` : '--'));
+      metricsGrid.appendChild(mkMetric('缓存命中率', typeof pt.cacheHitRatePct === 'number' && Number.isFinite(pt.cacheHitRatePct) ? `${pt.cacheHitRatePct.toFixed(1)}%` : '--'));
       metricsGrid.appendChild(mkMetric('Output (思/答)', `${formatTokens(pt.outputTokens)} (${formatTokens(pt.thinkingTokens)}/${formatTokens(pt.answerTokens)})`));
       metricsGrid.appendChild(mkMetric('预估成本', formatUsd(pt.estimatedCostUsd)));
       metricsGrid.appendChild(mkMetric('TTFT / 流式', `${formatDuration(pt.ttftMs)} / ${formatDuration(pt.streamingMs)}`));
+      const ptDur = typeof pt.durationMs === 'number' && Number.isFinite(pt.durationMs)
+        ? pt.durationMs
+        : ((typeof pt.ttftMs === 'number' || typeof pt.streamingMs === 'number')
+            ? (toSafeNum(pt.ttftMs, 0) + toSafeNum(pt.streamingMs, 0))
+            : null);
+      metricsGrid.appendChild(mkMetric('请求耗时', formatDuration(ptDur)));
+      metricsGrid.appendChild(
+        mkMetric(
+          '输出吞吐',
+          typeof pt.tps === 'number' && Number.isFinite(pt.tps) && pt.tps > 0
+            ? `${pt.tps.toFixed(1)} tok/s`
+            : '--'
+        )
+      );
       pinned.appendChild(metricsGrid);
 
-      const targetJumpIdx = resolveTimelineStepIndex(pt);
+      if (Array.isArray(pt.milestones) && pt.milestones.length > 0) {
+        const msWrap = createEl(doc, 'div', 'tg-ctx-tl-milestones');
+        for (const ms of pt.milestones) {
+          const sevCls = ms.severity === 'danger' ? 'is-danger' : (ms.severity === 'warn' ? 'is-warn' : 'is-primary');
+          const badge = createEl(doc, 'span', `tg-ctx-badge ${sevCls}`.trim(), ms.label);
+          badge.setAttribute('data-milestone-kind', ms.kind);
+          msWrap.appendChild(badge);
+        }
+        pinned.appendChild(msWrap);
+      }
+
       if (pt.summaryLines.length > 0) {
         const summaryBtn = createEl(doc, 'button', 'tg-ctx-tl-summary-lines');
         summaryBtn.type = 'button';
@@ -1801,11 +2547,362 @@ export function mountSessionContextView(
     }
 
     timelineSlot.appendChild(card);
+
+    if (timelineRestoreFocusOnCol) {
+      timelineRestoreFocusOnCol = false;
+      if (colToFocus && typeof colToFocus.focus === 'function') {
+        try {
+          colToFocus.focus();
+        } catch {
+          // 忽略聚焦异常
+        }
+      }
+    }
+    if (timelineRestoreFocusOnRibbon) {
+      timelineRestoreFocusOnRibbon = false;
+      if (ribbonWrapToFocus && typeof ribbonWrapToFocus.focus === 'function') {
+        try {
+          ribbonWrapToFocus.focus();
+        } catch {
+          // 忽略聚焦异常
+        }
+      }
+    }
   }
 
   /* --------------------------------------------------------------------------
-   * 3.5 缓存重建与上下文事件卡片渲染
+   * 3.5 游标分页共用辅助 + 缓存重建与上下文事件卡片渲染
    * -------------------------------------------------------------------------- */
+  function minNonNegativeInt<T>(list: readonly T[], pick: (item: T) => unknown): number | null {
+    let min: number | null = null;
+    for (let i = 0; i < list.length; i++) {
+      const val = pick(list[i]);
+      if (typeof val === 'number' && Number.isInteger(val) && val >= 0) {
+        if (min === null || val < min) min = val;
+      }
+    }
+    return min;
+  }
+
+  function resolveHistoryBeforeCursor(part: SessionHistoryPart): number | null {
+    if (historyNextBeforeMap.has(part)) {
+      const cached = historyNextBeforeMap.get(part) ?? null;
+      return typeof cached === 'number' && Number.isInteger(cached) && cached >= 0 ? cached : null;
+    }
+    if (part === 'steps') {
+      const nextBefore = sessionData?.pagination?.stepsNextBefore;
+      if (typeof nextBefore === 'number' && Number.isInteger(nextBefore) && nextBefore >= 0) {
+        return nextBefore;
+      }
+      return minNonNegativeInt(sessionData?.steps || [], (s) => s?.stepIndex);
+    }
+    if (part === 'events') {
+      return minNonNegativeInt(sessionData?.events || [], (e) => e?.stepIndex);
+    }
+    if (part === 'commands') {
+      return minNonNegativeInt(sessionData?.commandActivity?.executions || [], (c) => c?.stepIndex);
+    }
+    return minNonNegativeInt(sessionData?.fileActivity || [], (f) => f?.lastStepIndex);
+  }
+
+  function mergeSessionHistoryItems(part: SessionHistoryPart, items: unknown[]): void {
+    if (!sessionData) return;
+    if (part === 'steps') {
+      const existing = Array.isArray(sessionData.steps) ? sessionData.steps : [];
+      const map = new Map<number, ContextBrowserStepSummary>();
+      for (const it of items as ContextBrowserStepSummary[]) {
+        if (it && typeof it.stepIndex === 'number' && Number.isInteger(it.stepIndex) && it.stepIndex >= 0) {
+          map.set(it.stepIndex, it);
+        }
+      }
+      for (const s of existing) {
+        if (s && typeof s.stepIndex === 'number' && Number.isInteger(s.stepIndex) && s.stepIndex >= 0) {
+          map.set(s.stepIndex, s);
+        }
+      }
+      const merged = [...map.values()].sort((a, b) => a.stepIndex - b.stepIndex);
+      const addedLen = merged.length - existing.length;
+      sessionData.steps = merged;
+      if (addedLen > 0) browserVisibleLimit += addedLen;
+    } else if (part === 'events') {
+      const existing = Array.isArray(sessionData.events) ? sessionData.events : [];
+      const map = new Map<string, SessionEventFlag>();
+      const evKey = (e: SessionEventFlag) => e.id || `${e.type}:${e.stepIndex ?? 'n'}:${e.tsMs}`;
+      for (const it of items as SessionEventFlag[]) {
+        if (it) map.set(evKey(it), it);
+      }
+      for (const e of existing) {
+        map.set(evKey(e), e);
+      }
+      sessionData.events = [...map.values()].sort(
+        (a, b) =>
+          ((typeof a.stepIndex === 'number' ? a.stepIndex : -1) -
+            (typeof b.stepIndex === 'number' ? b.stepIndex : -1)) ||
+          ((a.tsMs ?? 0) - (b.tsMs ?? 0))
+      );
+    } else if (part === 'commands') {
+      const existing = Array.isArray(sessionData.commandActivity?.executions)
+        ? sessionData.commandActivity.executions
+        : [];
+      const map = new Map<string, CommandExecutionItem>();
+      const cmdUniq = (c: CommandExecutionItem) => `${c.stepIndex}:${c.tsMs ?? 0}:${c.program}:${c.command}`;
+      for (const it of items as CommandExecutionItem[]) {
+        if (it) map.set(cmdUniq(it), it);
+      }
+      for (const c of existing) {
+        map.set(cmdUniq(c), c);
+      }
+      if (sessionData.commandActivity) {
+        sessionData.commandActivity.executions = [...map.values()].sort(
+          (a, b) => (a.stepIndex - b.stepIndex) || ((a.tsMs ?? 0) - (b.tsMs ?? 0))
+        );
+      }
+    } else if (part === 'files') {
+      const existing = Array.isArray(sessionData.fileActivity) ? sessionData.fileActivity : [];
+      const map = new Map<string, FileActivityItem>();
+      for (const it of items as FileActivityItem[]) {
+        if (it && it.path) map.set(it.path, it);
+      }
+      for (const f of existing) {
+        map.set(f.path, f);
+      }
+      sessionData.fileActivity = [...map.values()].sort(
+        (a, b) => (b.lastStepIndex - a.lastStepIndex) || (b.totalOps - a.totalOps)
+      );
+    }
+  }
+
+  function hasStepInSection(section: ContextFocusSection, stepIndex: number): boolean {
+    if (!sessionData) return false;
+    if (section === 'browser') {
+      return (sessionData.steps || []).some((s) => s.stepIndex === stepIndex);
+    }
+    if (section === 'events') {
+      return (sessionData.events || []).some((e) => e.stepIndex === stepIndex);
+    }
+    if (section === 'commands') {
+      return (sessionData.commandActivity?.executions || []).some((c) => c.stepIndex === stepIndex);
+    }
+    return (sessionData.fileActivity || []).some(
+      (f) =>
+        f.lastStepIndex === stepIndex ||
+        (Array.isArray(f.operations) && f.operations.some((op) => op.stepIndex === stepIndex))
+    );
+  }
+
+  function rerenderSection(section: ContextFocusSection): void {
+    if (section === 'browser') renderBrowser();
+    else if (section === 'events') renderEvents();
+    else if (section === 'commands') renderCommandActivity();
+    else renderFileActivity();
+  }
+
+  function renderFocusNotice(section: ContextFocusSection, part: SessionHistoryPart | null): HTMLElement | null {
+    const notice = focusNoticeMap.get(section);
+    if (!notice) return null;
+
+    const bar = createEl(doc, 'div', 'tg-ctx-focus-notice');
+    bar.setAttribute('role', 'status');
+    bar.setAttribute('data-focus-notice-section', section);
+    bar.setAttribute('data-focus-notice-step', String(notice.stepIndex));
+
+    const msgText = notice.inEarlierPage && part !== null
+      ? `步骤 #${notice.stepIndex} 位于更早历史分页中，尚未加载`
+      : `当前已加载记录中未找到步骤 #${notice.stepIndex}`;
+    bar.appendChild(createEl(doc, 'span', 'tg-ctx-focus-notice-text', msgText));
+
+    const actions = createEl(doc, 'div', 'tg-ctx-pill-group');
+    if (notice.inEarlierPage && part !== null) {
+      const loading = loadingHistoryParts.has(part);
+      const loadBtn = createEl(
+        doc,
+        'button',
+        'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-primary',
+        loading ? '加载更早历史中...' : '加载更早历史'
+      );
+      loadBtn.type = 'button';
+      loadBtn.disabled = loading;
+      loadBtn.setAttribute('data-focus-load-history', part);
+      loadBtn.addEventListener('click', () => {
+        void loadOlderHistory(part);
+      });
+      actions.appendChild(loadBtn);
+    }
+    const closeBtn = createEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-ghost', '关闭');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', '关闭提示');
+    closeBtn.addEventListener('click', () => {
+      focusNoticeMap.delete(section);
+      rerenderSection(section);
+    });
+    actions.appendChild(closeBtn);
+    bar.appendChild(actions);
+    return bar;
+  }
+
+  async function loadOlderHistory(part: SessionHistoryPart): Promise<void> {
+    if (!sessionData || !currentConversationId || loadingHistoryParts.has(part)) return;
+    const epochAtCall = conversationEpoch;
+    const histEpochAtCall = historyEpoch;
+    const convAtCall = currentConversationId;
+    const beforeStepIndex = resolveHistoryBeforeCursor(part);
+
+    loadingHistoryParts.add(part);
+    historyErrorMap.delete(part);
+    const rerenderPart = () => {
+      if (part === 'steps') renderBrowser();
+      else if (part === 'events') renderEvents();
+      else if (part === 'commands') renderCommandActivity();
+      else renderFileActivity();
+    };
+    rerenderPart();
+
+    let autoFocusedSection: ContextFocusSection | null = null;
+
+    try {
+      const res = await options.callHost('insights.sessionHistory', {
+        conversationId: convAtCall,
+        part,
+        beforeStepIndex,
+        limit: 200
+      }) as InsightsSessionHistoryResponse;
+
+      if (
+        unmounted ||
+        epochAtCall !== conversationEpoch ||
+        histEpochAtCall !== historyEpoch ||
+        convAtCall !== currentConversationId
+      ) {
+        return;
+      }
+
+      if (res && res.found && Array.isArray(res.items)) {
+        mergeSessionHistoryItems(part, res.items);
+        const rawNext = res.nextBeforeStepIndex;
+        const validNextCursor =
+          typeof rawNext === 'number' && Number.isInteger(rawNext) && rawNext >= 0 ? rawNext : null;
+        const cursorAdvanced =
+          validNextCursor !== null && (beforeStepIndex === null || validNextCursor < beforeStepIndex);
+        const hasMoreValid = Boolean(res.hasMore) && res.items.length > 0 && cursorAdvanced;
+
+        if (hasMoreValid) {
+          historyNextBeforeMap.set(part, validNextCursor);
+        } else {
+          historyNextBeforeMap.set(part, null);
+          historyExhaustedParts.add(part);
+        }
+
+        if (sessionData.pagination) {
+          if (part === 'steps') {
+            sessionData.pagination.stepsTotal = Math.max(sessionData.pagination.stepsTotal, res.total || 0);
+            sessionData.pagination.stepsTruncated = hasMoreValid;
+            sessionData.pagination.stepsNextBefore = hasMoreValid ? validNextCursor : null;
+          } else if (part === 'events') {
+            sessionData.pagination.eventsTotal = Math.max(sessionData.pagination.eventsTotal, res.total || 0);
+            sessionData.pagination.eventsTruncated = hasMoreValid;
+          } else if (part === 'commands') {
+            sessionData.pagination.commandsTotal = Math.max(sessionData.pagination.commandsTotal, res.total || 0);
+            sessionData.pagination.commandsTruncated = hasMoreValid;
+          }
+        }
+
+        const targetSec: ContextFocusSection | null =
+          part === 'steps' ? 'browser' : (part === 'events' ? 'events' : (part === 'commands' ? 'commands' : null));
+        if (targetSec) {
+          const pendingNotice = focusNoticeMap.get(targetSec);
+          if (pendingNotice) {
+            if (hasStepInSection(targetSec, pendingNotice.stepIndex)) {
+              autoFocusedSection = targetSec;
+            } else if (!hasMoreValid) {
+              focusNoticeMap.set(targetSec, { stepIndex: pendingNotice.stepIndex, inEarlierPage: false });
+            }
+          }
+        }
+      } else {
+        historyErrorMap.set(part, '未能加载更早历史记录');
+      }
+    } catch (err) {
+      if (
+        unmounted ||
+        epochAtCall !== conversationEpoch ||
+        histEpochAtCall !== historyEpoch ||
+        convAtCall !== currentConversationId
+      ) {
+        return;
+      }
+      historyErrorMap.set(part, err instanceof Error ? err.message : '加载更早历史失败');
+    } finally {
+      if (
+        epochAtCall === conversationEpoch &&
+        histEpochAtCall === historyEpoch &&
+        convAtCall === currentConversationId
+      ) {
+        loadingHistoryParts.delete(part);
+        if (!unmounted) {
+          if (autoFocusedSection) {
+            const pendingNotice = focusNoticeMap.get(autoFocusedSection);
+            if (pendingNotice) {
+              executeFocusStep(pendingNotice.stepIndex, autoFocusedSection);
+            } else {
+              rerenderPart();
+            }
+          } else {
+            rerenderPart();
+          }
+        }
+      }
+    }
+  }
+
+  function renderHistoryPaginationBar(
+    part: SessionHistoryPart,
+    shownCount: number,
+    totalCount: number
+  ): HTMLElement | null {
+    const pag = sessionData?.pagination;
+    if (!pag) return null;
+    const isTruncated = part === 'steps'
+      ? Boolean(pag.stepsTruncated)
+      : (part === 'events' ? Boolean(pag.eventsTruncated) : (part === 'commands' ? Boolean(pag.commandsTruncated) : false));
+    if (!isTruncated || historyExhaustedParts.has(part)) {
+      return null;
+    }
+
+    const bar = createEl(doc, 'div', 'tg-ctx-history-bar');
+    bar.setAttribute('data-history-part', part);
+    const left = createEl(doc, 'div', 'tg-ctx-pill-group');
+    const safeTotal = Math.max(shownCount, toSafeNum(totalCount, shownCount));
+    left.appendChild(
+      createEl(
+        doc,
+        'span',
+        'tg-ctx-card-sub',
+        `已显示最近 ${shownCount} / 共 ${safeTotal} 条（避免单次超限）`
+      )
+    );
+    const errText = historyErrorMap.get(part);
+    if (errText) {
+      left.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-danger', errText));
+    }
+    bar.appendChild(left);
+
+    const loading = loadingHistoryParts.has(part);
+    const loadBtn = createEl(
+      doc,
+      'button',
+      'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-primary',
+      loading ? '加载更早历史中...' : '加载更早历史'
+    );
+    loadBtn.type = 'button';
+    loadBtn.disabled = loading;
+    loadBtn.setAttribute('data-history-load', part);
+    loadBtn.addEventListener('click', () => {
+      void loadOlderHistory(part);
+    });
+    bar.appendChild(loadBtn);
+    return bar;
+  }
+
   function renderAttributionBlock(attr: CacheDropAttribution): HTMLElement {
     const box = createEl(doc, 'div', 'tg-ctx-attr-box');
     const top = createEl(doc, 'div', 'tg-ctx-event-head');
@@ -1874,7 +2971,10 @@ export function mountSessionContextView(
     const head = createEl(doc, 'div', 'tg-ctx-card-head');
     const titleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
     titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '缓存重建与上下文事件'));
-    titleWrap.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', `共 ${events.length} 条记录`));
+    const evTotal = sessionData?.pagination?.eventsTruncated
+      ? Math.max(events.length, sessionData.pagination.eventsTotal)
+      : events.length;
+    titleWrap.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', `共 ${evTotal} 条记录`));
     head.appendChild(titleWrap);
 
     const pills = createEl(doc, 'div', 'tg-ctx-pill-group');
@@ -1900,6 +3000,20 @@ export function mountSessionContextView(
     head.appendChild(pills);
     card.appendChild(head);
 
+    const eventsFocusNotice = renderFocusNotice('events', 'events');
+    if (eventsFocusNotice) {
+      card.appendChild(eventsFocusNotice);
+    }
+
+    const historyBar = renderHistoryPaginationBar(
+      'events',
+      events.length,
+      sessionData?.pagination?.eventsTotal ?? events.length
+    );
+    if (historyBar) {
+      card.appendChild(historyBar);
+    }
+
     const filtered: SessionEventFlag[] = eventFilter === 'all'
       ? events
       : events.filter((e) => e.type === eventFilter);
@@ -1920,7 +3034,15 @@ export function mountSessionContextView(
     const list = createEl(doc, 'div', 'tg-ctx-events-list');
     for (const ev of filtered) {
       const sevClass = ev.severity === 'danger' ? 'is-danger' : (ev.severity === 'warn' ? 'is-warn' : '');
-      const item = createEl(doc, 'article', `tg-ctx-event-item ${sevClass}`.trim());
+      const isHighlightedEv = highlightedEventStepIndex !== null && ev.stepIndex === highlightedEventStepIndex;
+      const item = createEl(
+        doc,
+        'article',
+        `tg-ctx-event-item ${sevClass} ${isHighlightedEv ? 'is-highlighted' : ''}`.trim()
+      );
+      if (ev.stepIndex !== null) {
+        item.setAttribute('data-step-index', String(ev.stepIndex));
+      }
 
       const eHead = createEl(doc, 'div', 'tg-ctx-event-head');
       const eLeft = createEl(doc, 'div', 'tg-ctx-event-left');
@@ -1956,12 +3078,13 @@ export function mountSessionContextView(
   }
 
   /* --------------------------------------------------------------------------
-   * 3.6 上下文浏览器渲染（分类视图 + DNA 倒排平铺 + 按需步骤全文）
+   * 3.6 上下文浏览器渲染（分类 / DNA / Treemap + 历史快照 Diff + RichText + 分页）
    * -------------------------------------------------------------------------- */
   async function ensureStepDetailLoaded(stepIndex: number, includeFull: boolean): Promise<void> {
     const cacheKey = `${stepIndex}:${includeFull ? 1 : 0}`;
     if (stepDetailsCache.has(cacheKey)) {
       renderBrowser();
+      if (expandedCommands.size > 0) renderCommandActivity();
       return;
     }
 
@@ -1972,6 +3095,7 @@ export function mountSessionContextView(
     targetLoadingSet.add(stepIndex);
     stepErrorMap.delete(stepIndex);
     renderBrowser();
+    if (expandedCommands.size > 0) renderCommandActivity();
 
     try {
       const detail = await options.callHost('insights.stepDetail', {
@@ -2003,12 +3127,113 @@ export function mountSessionContextView(
       }
       if (!unmounted && epochAtCall === conversationEpoch && convAtCall === currentConversationId) {
         renderBrowser();
+        if (expandedCommands.size > 0) renderCommandActivity();
       }
     }
   }
 
   function getCachedStepDetail(stepIndex: number): InsightsStepDetailResponse | null {
     return stepDetailsCache.get(`${stepIndex}:1`) || stepDetailsCache.get(`${stepIndex}:0`) || null;
+  }
+
+  async function loadSessionDelta(): Promise<void> {
+    if (unmounted || snapshotSeq === null || !currentConversationId) return;
+    const reqId = ++deltaReqSeq;
+    const epochAtCall = conversationEpoch;
+    const convAtCall = currentConversationId;
+    const targetSeq = snapshotSeq;
+    const targetBaseSeq = customBaseSeq;
+    const targetBaseMode = deltaBaseMode;
+
+    deltaLoading = true;
+    deltaError = '';
+    renderBrowser();
+
+    try {
+      const res = await options.callHost('insights.sessionDelta', {
+        conversationId: convAtCall,
+        seq: targetSeq,
+        baseSeq: targetBaseSeq,
+        baseMode: targetBaseMode
+      }) as InsightsSessionDeltaResponse;
+
+      if (
+        unmounted ||
+        epochAtCall !== conversationEpoch ||
+        convAtCall !== currentConversationId ||
+        reqId !== deltaReqSeq ||
+        snapshotSeq !== targetSeq
+      ) {
+        return;
+      }
+
+      if (res && res.found) {
+        deltaData = res;
+        deltaError = '';
+      } else {
+        deltaData = null;
+        deltaError = '未能还原该步骤的历史快照';
+      }
+    } catch (err) {
+      if (
+        unmounted ||
+        epochAtCall !== conversationEpoch ||
+        convAtCall !== currentConversationId ||
+        reqId !== deltaReqSeq ||
+        snapshotSeq !== targetSeq
+      ) {
+        return;
+      }
+      deltaData = null;
+      deltaError = err instanceof Error ? err.message : '请求 insights.sessionDelta 失败';
+    } finally {
+      if (
+        epochAtCall === conversationEpoch &&
+        convAtCall === currentConversationId &&
+        reqId === deltaReqSeq &&
+        snapshotSeq === targetSeq
+      ) {
+        deltaLoading = false;
+        if (!unmounted) renderBrowser();
+      }
+    }
+  }
+
+  function getActiveSnapshotDelta(): InsightsSessionDeltaResponse | null {
+    return snapshotSeq !== null && deltaData?.found && (deltaData.seq === null || deltaData.seq === snapshotSeq)
+      ? deltaData
+      : null;
+  }
+
+  async function selectSnapshotStep(
+    nextSeq: number | null,
+    opts?: { baseSeq?: number | null; baseMode?: DeltaBaseMode }
+  ): Promise<void> {
+    if (nextSeq === null || !Number.isInteger(nextSeq) || nextSeq < 0) {
+      snapshotSeq = null;
+      customBaseSeq = null;
+      deltaData = null;
+      deltaLoading = false;
+      deltaError = '';
+      deltaReqSeq += 1;
+      renderBrowser();
+      return;
+    }
+
+    if (snapshotSeq !== nextSeq) {
+      deltaData = null;
+    }
+    snapshotSeq = nextSeq;
+    if (opts?.baseMode) {
+      deltaBaseMode = normalizeDeltaBaseMode(opts.baseMode);
+    }
+    if (opts && Object.prototype.hasOwnProperty.call(opts, 'baseSeq')) {
+      customBaseSeq = opts.baseSeq ?? null;
+    } else if (customBaseSeq !== null && customBaseSeq >= nextSeq) {
+      customBaseSeq = null;
+    }
+    safeScrollTarget(browserSlot);
+    await loadSessionDelta();
   }
 
   function renderStepDetailBox(step: ContextBrowserStepSummary): HTMLElement {
@@ -2074,26 +3299,6 @@ export function mountSessionContextView(
       fullBtn.addEventListener('click', () => void ensureStepDetailLoaded(step.stepIndex, true));
       actionsRight.appendChild(fullBtn);
     }
-
-    if (detail.text) {
-      const isRaw = stepOutputRawMode.has(step.stepIndex);
-      const mdToggle = createEl(doc, 'div', 'tg-ctx-seg');
-      const mdBtn = createEl(doc, 'button', `tg-ctx-seg-btn ${!isRaw ? 'is-active' : ''}`.trim(), 'Markdown');
-      mdBtn.type = 'button';
-      mdBtn.addEventListener('click', () => {
-        stepOutputRawMode.delete(step.stepIndex);
-        renderBrowser();
-      });
-      const rawBtn = createEl(doc, 'button', `tg-ctx-seg-btn ${isRaw ? 'is-active' : ''}`.trim(), 'Raw');
-      rawBtn.type = 'button';
-      rawBtn.addEventListener('click', () => {
-        stepOutputRawMode.add(step.stepIndex);
-        renderBrowser();
-      });
-      mdToggle.appendChild(mdBtn);
-      mdToggle.appendChild(rawBtn);
-      actionsRight.appendChild(mdToggle);
-    }
     bar.appendChild(actionsRight);
     box.appendChild(bar);
 
@@ -2103,9 +3308,9 @@ export function mountSessionContextView(
       box.appendChild(errWrap);
     }
 
-    // 思考内容
+    // 思考内容（接入富文本查看器，支持 Raw / Markdown 与关键字查找）
     if (detail.thinking) {
-      const sec = createEl(doc, 'div', 'tg-ctx-detail-section');
+      const sec = createEl(doc, 'div', 'tg-ctx-detail-section tg-ctx-thinking-section');
       sec.appendChild(
         createEl(
           doc,
@@ -2114,32 +3319,34 @@ export function mountSessionContextView(
           `思考推理 (${formatExactInt(detail.tokens?.thinkingTokens)} tok / ${detail.thinking.length} 字符)`
         )
       );
-      sec.appendChild(createEl(doc, 'pre', 'tg-ctx-code-pre tg-ctx-thinking-pre', detail.thinking));
+      sec.appendChild(
+        createRichTextViewer(doc, {
+          text: detail.thinking,
+          defaultMode: 'raw',
+          lang: 'plain',
+          renderMarkdown: renderMarkdownForViewer
+        })
+      );
       box.appendChild(sec);
     }
 
-    // 正文内容（Raw / Markdown）
+    // 正文内容（接入富文本查看器，自动兼容 Markdown / JSON Tree / Raw 与关键字查找）
     if (detail.text) {
       const sec = createEl(doc, 'div', 'tg-ctx-detail-section');
       sec.appendChild(createEl(doc, 'div', 'tg-ctx-detail-label', '消息 / 回答正文'));
-      if (stepOutputRawMode.has(step.stepIndex)) {
-        sec.appendChild(createEl(doc, 'pre', 'tg-ctx-code-pre', detail.text));
-      } else {
-        const mdBox = createEl(doc, 'div', 'tg-ctx-md');
-        mdBox.style.padding = '8px 10px';
-        mdBox.style.borderRadius = '7px';
-        mdBox.style.border = '1px solid var(--tg-v-border-soft)';
-        mdBox.style.background = 'var(--tg-v-bg)';
-        renderSafeMarkdown(doc, mdBox, detail.text);
-        sec.appendChild(mdBox);
-      }
+      sec.appendChild(
+        createRichTextViewer(doc, {
+          text: detail.text,
+          renderMarkdown: renderMarkdownForViewer
+        })
+      );
       box.appendChild(sec);
     }
 
     const toolCalls = Array.isArray(detail.toolCalls) ? detail.toolCalls : [];
     const media = Array.isArray(detail.media) ? detail.media : [];
 
-    // 工具调用列表
+    // 工具调用列表（参数与返回分别接入 JSON Tree / 富文本查看器）
     if (toolCalls.length > 0) {
       const sec = createEl(doc, 'div', 'tg-ctx-detail-section');
       sec.appendChild(createEl(doc, 'div', 'tg-ctx-detail-label', `工具调用 (${toolCalls.length})`));
@@ -2160,11 +3367,22 @@ export function mountSessionContextView(
         tcCard.appendChild(tcHead);
 
         if (tc.argsText) {
-          tcCard.appendChild(createEl(doc, 'pre', 'tg-ctx-code-pre', tc.argsText));
+          tcCard.appendChild(
+            createRichTextViewer(doc, {
+              text: tc.argsText,
+              lang: 'json',
+              renderMarkdown: renderMarkdownForViewer
+            })
+          );
         }
         if (tc.resultText) {
           tcCard.appendChild(createEl(doc, 'div', 'tg-ctx-detail-label', '工具返回'));
-          tcCard.appendChild(createEl(doc, 'pre', 'tg-ctx-code-pre', tc.resultText));
+          tcCard.appendChild(
+            createRichTextViewer(doc, {
+              text: tc.resultText,
+              renderMarkdown: renderMarkdownForViewer
+            })
+          );
         }
         sec.appendChild(tcCard);
       }
@@ -2175,7 +3393,12 @@ export function mountSessionContextView(
     if (detail.toolOutput && toolCalls.length === 0) {
       const sec = createEl(doc, 'div', 'tg-ctx-detail-section');
       sec.appendChild(createEl(doc, 'div', 'tg-ctx-detail-label', '工具输出'));
-      sec.appendChild(createEl(doc, 'pre', 'tg-ctx-code-pre', detail.toolOutput));
+      sec.appendChild(
+        createRichTextViewer(doc, {
+          text: detail.toolOutput,
+          renderMarkdown: renderMarkdownForViewer
+        })
+      );
       box.appendChild(sec);
     }
 
@@ -2204,13 +3427,17 @@ export function mountSessionContextView(
         cardBtn.appendChild(info);
         if (m.previewable) {
           cardBtn.addEventListener('click', () => {
-            options.onOpenPreview?.({
-              kind: 'file',
-              title: m.name || '图片附件',
-              conversationId: currentConversationId,
-              filePath: m.path,
-              workspaceRoot: getResolvedWorkspaceRoot()
-            });
+            try {
+              options.onOpenPreview?.({
+                kind: 'file',
+                title: m.name || '图片附件',
+                conversationId: currentConversationId,
+                filePath: m.path,
+                workspaceRoot: getResolvedWorkspaceRoot()
+              });
+            } catch {
+              // Fail-Open：预览回调异常不影响主视图
+            }
           });
         }
         grid.appendChild(cardBtn);
@@ -2228,18 +3455,24 @@ export function mountSessionContextView(
 
   function renderStepRow(
     step: ContextBrowserStepSummary,
-    turnDiffMap: Map<number, number>
+    turnDiffMap: Map<number, number>,
+    deltaTag?: 'added' | 'removed'
   ): HTMLElement {
     const meta = getCategoryMeta(step.category);
     const isExpanded = expandedSteps.has(step.stepIndex);
     const isHighlighted = highlightedStepIndex === step.stepIndex;
+    const deltaCls = deltaTag === 'added'
+      ? 'is-delta-added'
+      : (deltaTag === 'removed' ? 'is-delta-removed' : '');
 
     const row = createEl(
       doc,
       'div',
-      `tg-ctx-step-row ${toneClass(meta.tone)} ${isHighlighted ? 'is-highlighted' : ''}`.trim()
+      `tg-ctx-step-row ${toneClass(meta.tone)} ${isHighlighted ? 'is-highlighted' : ''} ${deltaCls}`.trim()
     );
-    stepRowElements.set(step.stepIndex, row);
+    if (deltaTag !== 'removed') {
+      stepRowElements.set(step.stepIndex, row);
+    }
 
     const head = createEl(doc, 'button', 'tg-ctx-step-head');
     head.type = 'button';
@@ -2249,6 +3482,11 @@ export function mountSessionContextView(
     const titleLine = createEl(doc, 'div', 'tg-ctx-step-title-line');
     titleLine.appendChild(createIconSpan(doc, isExpanded ? 'chevronDown' : 'chevronRight'));
     titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-step-idx', `#${step.stepIndex}`));
+    if (deltaTag === 'added') {
+      titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-ok tg-ctx-delta-tag-added', '[+新增]'));
+    } else if (deltaTag === 'removed') {
+      titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-danger tg-ctx-delta-tag-removed', '[-已移出]'));
+    }
     titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-step-title', step.title || step.stepType));
     titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-badge', meta.label));
     if (step.turnIndex > 0) {
@@ -2340,9 +3578,23 @@ export function mountSessionContextView(
   }
 
   function renderBrowser(): void {
+    const focusSnap = captureSlotSearchFocus(browserSlot);
     clearElement(browserSlot);
     stepRowElements = new Map<number, HTMLElement>();
-    const allSteps = sessionData?.steps || [];
+    const rawSessionSteps = sessionData?.steps || [];
+    const inSnapshotMode = snapshotSeq !== null;
+    const activeDelta = inSnapshotMode ? getActiveSnapshotDelta() : null;
+    const allSteps = activeDelta
+      ? (activeDelta.snapshotSteps || [])
+      : (inSnapshotMode ? [] : rawSessionSteps);
+    const addedStepSet = new Set<number>(
+      activeDelta
+        ? (activeDelta.addedSteps || []).map((s) => s.stepIndex)
+        : []
+    );
+    const removedSteps = activeDelta
+      ? (activeDelta.removedSteps || [])
+      : [];
 
     // 预计算每个轮次与上一轮的总估算 Token 差值，供步骤行展示 diff 参照
     const turnTotalMap = new Map<number, number>();
@@ -2364,13 +3616,22 @@ export function mountSessionContextView(
     const head = createEl(doc, 'div', 'tg-ctx-card-head');
     const titleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
     titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '上下文浏览器'));
-    titleWrap.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', `共 ${allSteps.length} 步`));
+    const stepsTotalDisp = !inSnapshotMode && sessionData?.pagination?.stepsTruncated
+      ? Math.max(rawSessionSteps.length, sessionData.pagination.stepsTotal)
+      : allSteps.length;
+    const stepSubText = inSnapshotMode
+      ? `历史快照 #${snapshotSeq} · ${allSteps.length} 步`
+      : `共 ${stepsTotalDisp} 步`;
+    titleWrap.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', stepSubText));
     head.appendChild(titleWrap);
 
     const viewSeg = createEl(doc, 'div', 'tg-ctx-seg');
+    viewSeg.setAttribute('role', 'group');
+    viewSeg.setAttribute('aria-label', '浏览器视图模式');
     const mkModeBtn = (label: string, mode: BrowserViewMode) => {
       const b = createEl(doc, 'button', `tg-ctx-seg-btn ${browserMode === mode ? 'is-active' : ''}`.trim(), label);
       b.type = 'button';
+      b.setAttribute('aria-pressed', String(browserMode === mode));
       b.addEventListener('click', () => {
         if (browserMode === mode) return;
         browserMode = mode;
@@ -2380,8 +3641,211 @@ export function mountSessionContextView(
     };
     viewSeg.appendChild(mkModeBtn('分类视图', 'category'));
     viewSeg.appendChild(mkModeBtn('DNA 倒排平铺', 'dna'));
+    viewSeg.appendChild(mkModeBtn('Treemap 树图', 'treemap'));
     head.appendChild(viewSeg);
     card.appendChild(head);
+
+    const browserFocusNotice = renderFocusNotice('browser', 'steps');
+    if (browserFocusNotice) {
+      card.appendChild(browserFocusNotice);
+    }
+
+    // 悬停时间线节点时的轻量实时预览摘要条（独立占位节点，不重绘浏览器主体）
+    browserHoverPreviewBar = createEl(doc, 'div', 'tg-ctx-hover-preview');
+    browserHoverPreviewBar.setAttribute('role', 'status');
+    browserHoverPreviewBar.setAttribute('aria-live', 'polite');
+    browserHoverPreviewBar.setAttribute('hidden', '');
+    browserHoverPreviewBar.hidden = true;
+    card.appendChild(browserHoverPreviewBar);
+
+    // 历史步快照与基准 Delta Diff 选择器（Step Picker）
+    const snapshotBar = createEl(doc, 'div', 'tg-ctx-snapshot-bar');
+    const snapLeft = createEl(doc, 'div', 'tg-ctx-pill-group');
+    snapLeft.appendChild(createEl(doc, 'span', 'tg-ctx-detail-label', '快照模式'));
+
+    const stepPicker = createEl(doc, 'select', 'tg-ctx-select');
+    stepPicker.setAttribute('aria-label', '选择历史快照步骤');
+    const curOpt = doc.createElement('option');
+    curOpt.value = '';
+    curOpt.textContent = '当前全会话';
+    if (snapshotSeq === null) curOpt.selected = true;
+    stepPicker.appendChild(curOpt);
+
+    const hasSnapshotInList = snapshotSeq !== null && rawSessionSteps.some((s) => s.stepIndex === snapshotSeq);
+    if (snapshotSeq !== null && !hasSnapshotInList) {
+      const extraOpt = doc.createElement('option');
+      extraOpt.value = String(snapshotSeq);
+      extraOpt.textContent = `#${snapshotSeq} (历史快照)`;
+      extraOpt.selected = true;
+      stepPicker.appendChild(extraOpt);
+    }
+    for (const s of rawSessionSteps) {
+      const opt = doc.createElement('option');
+      opt.value = String(s.stepIndex);
+      const labelTitle = (s.title || s.stepType).slice(0, 26);
+      opt.textContent = `#${s.stepIndex} T${s.turnIndex} · ${labelTitle} (${formatTokens(s.estimatedTokens)})`;
+      if (snapshotSeq === s.stepIndex) opt.selected = true;
+      stepPicker.appendChild(opt);
+    }
+    stepPicker.value = snapshotSeq === null ? '' : String(snapshotSeq);
+    stepPicker.addEventListener('change', () => {
+      const val = stepPicker.value;
+      if (!val) {
+        void selectSnapshotStep(null);
+      } else {
+        const parsed = Number.parseInt(val, 10);
+        if (Number.isInteger(parsed) && parsed >= 0) {
+          void selectSnapshotStep(parsed);
+        }
+      }
+    });
+    snapLeft.appendChild(stepPicker);
+
+    if (inSnapshotMode) {
+      const resetSnapBtn = createEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-ghost', '回到当前全会话');
+      resetSnapBtn.type = 'button';
+      resetSnapBtn.addEventListener('click', () => void selectSnapshotStep(null));
+      snapLeft.appendChild(resetSnapBtn);
+    }
+    snapshotBar.appendChild(snapLeft);
+
+    if (inSnapshotMode) {
+      const snapRight = createEl(doc, 'div', 'tg-ctx-pill-group');
+      const baseSeg = createEl(doc, 'div', 'tg-ctx-seg');
+      baseSeg.setAttribute('role', 'group');
+      baseSeg.setAttribute('aria-label', '快照对比基准模式');
+      const mkBaseBtn = (label: string, mode: DeltaBaseMode) => {
+        const active = customBaseSeq === null && deltaBaseMode === mode;
+        const b = createEl(doc, 'button', `tg-ctx-seg-btn ${active ? 'is-active' : ''}`.trim(), label);
+        b.type = 'button';
+        b.setAttribute('data-delta-base', mode);
+        b.setAttribute('aria-pressed', String(active));
+        b.addEventListener('click', () => {
+          deltaBaseMode = mode;
+          customBaseSeq = null;
+          void loadSessionDelta();
+        });
+        return b;
+      };
+      baseSeg.appendChild(mkBaseBtn('上一步 (step)', 'step'));
+      baseSeg.appendChild(mkBaseBtn('本轮首步 (turn)', 'turn'));
+      snapRight.appendChild(baseSeg);
+
+      const basePicker = createEl(doc, 'select', 'tg-ctx-select');
+      basePicker.setAttribute('aria-label', '自定义基准步骤');
+      const autoOpt = doc.createElement('option');
+      autoOpt.value = '';
+      autoOpt.textContent = `自动基准 (${deltaBaseMode === 'step' ? 'step' : 'turn'})`;
+      if (customBaseSeq === null) autoOpt.selected = true;
+      basePicker.appendChild(autoOpt);
+
+      for (const s of rawSessionSteps) {
+        if (snapshotSeq !== null && s.stepIndex >= snapshotSeq) continue;
+        const bOpt = doc.createElement('option');
+        bOpt.value = String(s.stepIndex);
+        bOpt.textContent = `基准 #${s.stepIndex} (T${s.turnIndex})`;
+        if (customBaseSeq === s.stepIndex) bOpt.selected = true;
+        basePicker.appendChild(bOpt);
+      }
+      basePicker.value = customBaseSeq === null ? '' : String(customBaseSeq);
+      basePicker.addEventListener('change', () => {
+        const v = basePicker.value;
+        if (!v) {
+          customBaseSeq = null;
+        } else {
+          const parsed = Number.parseInt(v, 10);
+          customBaseSeq = Number.isInteger(parsed) && parsed >= 0 ? parsed : null;
+        }
+        void loadSessionDelta();
+      });
+      snapRight.appendChild(basePicker);
+      snapshotBar.appendChild(snapRight);
+    }
+    card.appendChild(snapshotBar);
+
+    // Delta Diff 面板
+    if (inSnapshotMode) {
+      const deltaPanel = createEl(doc, 'div', 'tg-ctx-delta-panel');
+      if (deltaLoading) {
+        deltaPanel.appendChild(createEl(doc, 'div', 'tg-ctx-card-sub', `正在计算历史快照 #${snapshotSeq} 变化...`));
+      } else if (deltaError) {
+        const errBar = createEl(doc, 'div', 'tg-ctx-detail-bar');
+        errBar.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-danger', deltaError));
+        const retryBtn = createEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm', '重试');
+        retryBtn.type = 'button';
+        retryBtn.addEventListener('click', () => void loadSessionDelta());
+        errBar.appendChild(retryBtn);
+        deltaPanel.appendChild(errBar);
+      } else if (activeDelta) {
+        const dSum = createEl(doc, 'div', 'tg-ctx-delta-summary');
+        if (activeDelta.approximate) {
+          const approxBadge = createEl(doc, 'span', 'tg-ctx-badge is-warn tg-ctx-delta-approx', '近似估算 (approximate)');
+          approxBadge.setAttribute('title', '部分步骤日志被截断或缺乏完整 transcript，Token 构成采用近似还原');
+          dSum.appendChild(approxBadge);
+        }
+        dSum.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-primary', `快照 #${activeDelta.seq ?? snapshotSeq}`));
+        dSum.appendChild(
+          createEl(
+            doc,
+            'span',
+            'tg-ctx-badge',
+            activeDelta.baseSeq !== null ? `基准 #${activeDelta.baseSeq}` : '基准: 会话起点'
+          )
+        );
+        dSum.appendChild(
+          createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', `总 Token ${formatExactInt(activeDelta.totalTokens)}`)
+        );
+        dSum.appendChild(
+          createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', `基准 ${formatExactInt(activeDelta.baseTotalTokens)}`)
+        );
+        dSum.appendChild(createEl(doc, 'span', 'tg-ctx-diff is-pos', `+${formatTokens(activeDelta.tokenUp)}`));
+        dSum.appendChild(createEl(doc, 'span', 'tg-ctx-diff is-neg', `-${formatTokens(activeDelta.tokenDown)}`));
+        const netSign = activeDelta.netDeltaTokens >= 0 ? '+' : '';
+        dSum.appendChild(
+          createEl(
+            doc,
+            'span',
+            `tg-ctx-badge ${activeDelta.netDeltaTokens > 0 ? 'is-primary' : (activeDelta.netDeltaTokens < 0 ? 'is-ok' : '')}`.trim(),
+            `净变化 ${netSign}${formatTokens(activeDelta.netDeltaTokens)}`
+          )
+        );
+        deltaPanel.appendChild(dSum);
+
+        const visibleCatDiffs = (activeDelta.categoryDiffs || []).filter(
+          (c) => c.tokens > 0 || c.baseTokens > 0 || c.deltaTokens !== 0 || c.addedCount > 0 || c.removedCount > 0
+        );
+        if (visibleCatDiffs.length > 0) {
+          const catsBar = createEl(doc, 'div', 'tg-ctx-delta-cats');
+          for (const cd of visibleCatDiffs) {
+            const cMeta = getCategoryMeta(cd.key);
+            const chip = createEl(doc, 'span', `tg-ctx-delta-cat-chip ${toneClass(cMeta.tone)}`);
+            chip.appendChild(createEl(doc, 'span', 'tg-ctx-legend-dot'));
+            const dSign = cd.deltaTokens >= 0 ? '+' : '';
+            chip.appendChild(doc.createTextNode(`${cd.label} ${formatTokens(cd.tokens)} (${dSign}${formatTokens(cd.deltaTokens)})`));
+            if (cd.addedCount > 0 || cd.removedCount > 0) {
+              chip.appendChild(
+                createEl(doc, 'span', 'tg-ctx-card-sub', ` +${cd.addedCount}/-${cd.removedCount}`)
+              );
+            }
+            catsBar.appendChild(chip);
+          }
+          deltaPanel.appendChild(catsBar);
+        }
+      }
+      card.appendChild(deltaPanel);
+    }
+
+    // 超长会话游标分页加载提示条（全会话模式）
+    if (!inSnapshotMode) {
+      const stepsPagBar = renderHistoryPaginationBar(
+        'steps',
+        rawSessionSteps.length,
+        sessionData?.pagination?.stepsTotal ?? rawSessionSteps.length
+      );
+      if (stepsPagBar) {
+        card.appendChild(stepsPagBar);
+      }
+    }
 
     // 筛选工具条
     const toolbar = createEl(doc, 'div', 'tg-ctx-browser-toolbar');
@@ -2434,7 +3898,8 @@ export function mountSessionContextView(
       (val) => {
         browserSearchQuery = val;
         renderBrowser();
-      }
+      },
+      'browser'
     );
     rightControls.appendChild(searchInput);
     toolbar.appendChild(rightControls);
@@ -2444,8 +3909,17 @@ export function mountSessionContextView(
     const filteredSteps = allSteps.filter(
       (s) => stepMatchesAssistantFilter(s) && stepMatchesSearch(s, queryLower)
     );
+    const filteredRemovedSteps = removedSteps.filter(
+      (s) => stepMatchesAssistantFilter(s) && stepMatchesSearch(s, queryLower)
+    );
 
-    if (filteredSteps.length === 0) {
+    if (inSnapshotMode && deltaLoading && filteredSteps.length === 0) {
+      browserSlot.appendChild(card);
+      restoreSlotSearchFocus(browserSlot, focusSnap);
+      return;
+    }
+
+    if (filteredSteps.length === 0 && filteredRemovedSteps.length === 0) {
       card.appendChild(
         createEl(
           doc,
@@ -2455,15 +3929,49 @@ export function mountSessionContextView(
         )
       );
       browserSlot.appendChild(card);
+      restoreSlotSearchFocus(browserSlot, focusSnap);
       return;
     }
 
-    if (browserMode === 'dna') {
+    if (browserMode === 'treemap') {
+      const treemapHost = createEl(doc, 'div', 'tg-ctx-treemap-host');
+      const includeStaticPrefix = !inSnapshotMode && !queryLower && assistantFilter === 'all';
+      treemapHost.appendChild(
+        renderContextTreemap(doc, {
+          steps: filteredSteps,
+          prefixLocalTokens: includeStaticPrefix ? sessionData?.composition?.localPrefixTokens : 0,
+          prefixHostTokens: includeStaticPrefix ? sessionData?.composition?.hostPrefixTokens : 0,
+          activeCategory: activeTreemapCategory,
+          onPickCategory: (cat) => {
+            activeTreemapCategory = cat;
+            browserMode = 'category';
+            if (BROWSER_CATEGORY_KEYS.includes(cat)) {
+              collapsedCategories.delete(cat);
+              renderBrowser();
+            } else {
+              if (cat === 'prefixLocal') {
+                prefixFilesExpanded = true;
+                renderComposition();
+              }
+              renderBrowser();
+              safeScrollTarget(compositionSlot);
+            }
+          },
+          onPickStep: (stepIndex, cat) => {
+            activeTreemapCategory = cat;
+            browserMode = 'category';
+            jumpToStep(stepIndex);
+          }
+        })
+      );
+      card.appendChild(treemapHost);
+    } else if (browserMode === 'dna') {
       const dnaList = createEl(doc, 'div', 'tg-ctx-dna-list');
       const reversed = [...filteredSteps].sort((a, b) => b.stepIndex - a.stepIndex);
       const visibleDna = reversed.slice(0, browserVisibleLimit);
       for (const st of visibleDna) {
-        dnaList.appendChild(renderStepRow(st, turnDiffMap));
+        const tag = addedStepSet.has(st.stepIndex) ? 'added' : undefined;
+        dnaList.appendChild(renderStepRow(st, turnDiffMap, tag));
       }
       card.appendChild(dnaList);
       if (reversed.length > visibleDna.length) {
@@ -2502,7 +4010,7 @@ export function mountSessionContextView(
         list.push(st);
       }
 
-      const forceExpand = Boolean(queryLower || assistantFilter !== 'all');
+      const forceExpand = Boolean(queryLower || assistantFilter !== 'all' || inSnapshotMode);
       for (const catKey of BROWSER_CATEGORY_KEYS) {
         const catSteps = byCategory.get(catKey);
         if (!catSteps || catSteps.length === 0) continue;
@@ -2541,7 +4049,8 @@ export function mountSessionContextView(
           const gBody = createEl(doc, 'div', 'tg-ctx-cat-body');
           const visibleCat = catSteps.slice(0, browserVisibleLimit);
           for (const st of visibleCat) {
-            gBody.appendChild(renderStepRow(st, turnDiffMap));
+            const tag = addedStepSet.has(st.stepIndex) ? 'added' : undefined;
+            gBody.appendChild(renderStepRow(st, turnDiffMap, tag));
           }
           if (catSteps.length > visibleCat.length) {
             const catMore = createEl(doc, 'div', 'tg-ctx-detail-bar');
@@ -2565,11 +4074,33 @@ export function mountSessionContextView(
       card.appendChild(groupsWrap);
     }
 
+    // 历史快照较基准已移出步骤明细区
+    if (inSnapshotMode && filteredRemovedSteps.length > 0) {
+      const removedBox = createEl(doc, 'div', 'tg-ctx-delta-removed-box');
+      const rHead = createEl(doc, 'div', 'tg-ctx-detail-bar');
+      rHead.appendChild(
+        createEl(
+          doc,
+          'span',
+          'tg-ctx-detail-label',
+          `较基准已移出步骤 (${filteredRemovedSteps.length} 步)`
+        )
+      );
+      removedBox.appendChild(rHead);
+      const rList = createEl(doc, 'div', 'tg-ctx-dna-list');
+      for (const rs of filteredRemovedSteps) {
+        rList.appendChild(renderStepRow(rs, turnDiffMap, 'removed'));
+      }
+      removedBox.appendChild(rList);
+      card.appendChild(removedBox);
+    }
+
     browserSlot.appendChild(card);
+    restoreSlotSearchFocus(browserSlot, focusSnap);
   }
 
   /* --------------------------------------------------------------------------
-   * 3.7 文件活动渲染
+   * 3.7 文件活动渲染（5 种排序 + 点击原地展开逐次操作明细）
    * -------------------------------------------------------------------------- */
   function fileMatchesFilter(item: FileActivityItem): boolean {
     if (fileFilter === 'all') return true;
@@ -2580,8 +4111,48 @@ export function mountSessionContextView(
     return true;
   }
 
+  function sortFileActivityItems(items: readonly FileActivityItem[]): FileActivityItem[] {
+    const list = [...items];
+    if (fileSortMode === 'lines') {
+      list.sort(
+        (a, b) =>
+          ((b.linesAdded + b.linesRemoved) - (a.linesAdded + a.linesRemoved)) ||
+          (b.totalOps - a.totalOps) ||
+          (b.lastStepIndex - a.lastStepIndex)
+      );
+    } else if (fileSortMode === 'latest') {
+      list.sort(
+        (a, b) =>
+          (b.lastStepIndex - a.lastStepIndex) ||
+          ((b.lastTsMs ?? 0) - (a.lastTsMs ?? 0)) ||
+          (b.totalOps - a.totalOps)
+      );
+    } else if (fileSortMode === 'path') {
+      list.sort((a, b) => (a.displayPath || a.path).localeCompare(b.displayPath || b.path));
+    } else if (fileSortMode === 'name') {
+      list.sort(
+        (a, b) =>
+          (a.name || a.displayPath).localeCompare(b.name || b.displayPath) ||
+          (a.displayPath || a.path).localeCompare(b.displayPath || b.path)
+      );
+    } else {
+      list.sort((a, b) => (b.totalOps - a.totalOps) || (b.lastStepIndex - a.lastStepIndex));
+    }
+    return list;
+  }
+
+  const FILE_OP_CODE_MAP: Record<string, { code: string; label: string }> = {
+    read: { code: 'R', label: '读取' },
+    write: { code: 'W', label: '写入' },
+    edit: { code: 'E', label: '编辑' },
+    search: { code: 'S', label: '搜索' },
+    image: { code: 'Img', label: '图片' }
+  };
+
   function renderFileActivity(): void {
+    const focusSnap = captureSlotSearchFocus(filesSlot);
     clearElement(filesSlot);
+    fileRowElements = new Map<string, HTMLElement>();
     const allFiles = sessionData?.fileActivity || [];
 
     const card = createEl(doc, 'section', 'tg-ctx-card');
@@ -2622,6 +4193,11 @@ export function mountSessionContextView(
     head.appendChild(summary);
     card.appendChild(head);
 
+    const filesFocusNotice = renderFocusNotice('files', null);
+    if (filesFocusNotice) {
+      card.appendChild(filesFocusNotice);
+    }
+
     const toolbar = createEl(doc, 'div', 'tg-ctx-browser-toolbar');
     const pills = createEl(doc, 'div', 'tg-ctx-pill-group');
     const filterDefs: Array<{ key: FileFilterKey; label: string }> = [
@@ -2647,6 +4223,36 @@ export function mountSessionContextView(
     }
     toolbar.appendChild(pills);
 
+    const rightControls = createEl(doc, 'div', 'tg-ctx-pill-group');
+    const sortSeg = createEl(doc, 'div', 'tg-ctx-seg');
+    sortSeg.setAttribute('role', 'group');
+    sortSeg.setAttribute('aria-label', '文件活动排序');
+    const fileSortDefs: Array<{ mode: FileSortMode; label: string }> = [
+      { mode: 'count', label: '操作数' },
+      { mode: 'lines', label: '行数' },
+      { mode: 'latest', label: '最近' },
+      { mode: 'path', label: '路径' },
+      { mode: 'name', label: '文件名' }
+    ];
+    for (const def of fileSortDefs) {
+      const b = createEl(
+        doc,
+        'button',
+        `tg-ctx-seg-btn ${fileSortMode === def.mode ? 'is-active' : ''}`.trim(),
+        def.label
+      );
+      b.type = 'button';
+      b.setAttribute('data-file-sort', def.mode);
+      b.setAttribute('aria-pressed', String(fileSortMode === def.mode));
+      b.addEventListener('click', () => {
+        if (fileSortMode === def.mode) return;
+        fileSortMode = def.mode;
+        renderFileActivity();
+      });
+      sortSeg.appendChild(b);
+    }
+    rightControls.appendChild(sortSeg);
+
     const searchInput = createSearchInput(
       filesSlot,
       '按路径筛选文件...',
@@ -2655,21 +4261,25 @@ export function mountSessionContextView(
       (val) => {
         fileSearchQuery = val;
         renderFileActivity();
-      }
+      },
+      'files'
     );
-    toolbar.appendChild(searchInput);
+    rightControls.appendChild(searchInput);
+    toolbar.appendChild(rightControls);
     card.appendChild(toolbar);
 
     const qLower = fileSearchQuery.trim().toLowerCase();
-    const filtered = allFiles.filter((f) => {
-      if (!fileMatchesFilter(f)) return false;
-      if (!qLower) return true;
-      return (
-        f.displayPath.toLowerCase().includes(qLower) ||
-        f.name.toLowerCase().includes(qLower) ||
-        f.path.toLowerCase().includes(qLower)
-      );
-    });
+    const filtered = sortFileActivityItems(
+      allFiles.filter((f) => {
+        if (!fileMatchesFilter(f)) return false;
+        if (!qLower) return true;
+        return (
+          f.displayPath.toLowerCase().includes(qLower) ||
+          f.name.toLowerCase().includes(qLower) ||
+          f.path.toLowerCase().includes(qLower)
+        );
+      })
+    );
 
     if (filtered.length === 0) {
       card.appendChild(
@@ -2681,6 +4291,7 @@ export function mountSessionContextView(
         )
       );
       filesSlot.appendChild(card);
+      restoreSlotSearchFocus(filesSlot, focusSnap);
       return;
     }
 
@@ -2696,19 +4307,43 @@ export function mountSessionContextView(
 
     const tbody = doc.createElement('tbody');
     for (const f of filtered) {
-      const tr = doc.createElement('tr');
+      const isExpanded = expandedFilePaths.has(f.path);
+      const isHighlightedFile = highlightedFilePath === f.path;
+      const tr = createEl(
+        doc,
+        'tr',
+        `tg-ctx-file-row ${isExpanded ? 'is-expanded' : ''} ${isHighlightedFile ? 'is-highlighted' : ''}`.trim()
+      );
+      tr.setAttribute('data-file-path', f.path);
+      fileRowElements.set(f.path, tr);
+
+      const toggleFileExpand = () => {
+        if (expandedFilePaths.has(f.path)) {
+          expandedFilePaths.delete(f.path);
+        } else {
+          expandedFilePaths.add(f.path);
+        }
+        renderFileActivity();
+      };
 
       const tdPath = doc.createElement('td');
-      const pathWrap = createEl(doc, 'div');
-      pathWrap.style.display = 'flex';
-      pathWrap.style.flexDirection = 'column';
+      const pathBtn = createEl(doc, 'button', 'tg-ctx-file-toggle');
+      pathBtn.type = 'button';
+      pathBtn.setAttribute('aria-expanded', String(isExpanded));
+      pathBtn.appendChild(createIconSpan(doc, isExpanded ? 'chevronDown' : 'chevronRight'));
+      const pathWrap = createEl(doc, 'div', 'tg-ctx-file-name-wrap');
       pathWrap.appendChild(createEl(doc, 'strong', '', f.name || f.displayPath));
       if (f.displayPath && f.displayPath !== f.name) {
         const subPath = createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-mono', f.displayPath);
         subPath.setAttribute('title', f.path);
         pathWrap.appendChild(subPath);
       }
-      tdPath.appendChild(pathWrap);
+      pathBtn.appendChild(pathWrap);
+      pathBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        toggleFileExpand();
+      });
+      tdPath.appendChild(pathBtn);
       tr.appendChild(tdPath);
 
       const tdOps = doc.createElement('td');
@@ -2734,7 +4369,10 @@ export function mountSessionContextView(
       const tdStep = doc.createElement('td');
       const stepBtn = createEl(doc, 'button', 'tg-ctx-link-btn', `#${f.lastStepIndex}`);
       stepBtn.type = 'button';
-      stepBtn.addEventListener('click', () => jumpToStep(f.lastStepIndex));
+      stepBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        jumpToStep(f.lastStepIndex);
+      });
       tdStep.appendChild(stepBtn);
       tr.appendChild(tdStep);
 
@@ -2748,45 +4386,158 @@ export function mountSessionContextView(
       previewBtn.type = 'button';
       previewBtn.disabled = !f.previewable;
       if (f.previewable) {
-        previewBtn.addEventListener('click', () => {
-          options.onOpenPreview?.({
-            kind: 'file',
-            title: f.name || f.displayPath,
-            conversationId: currentConversationId,
-            filePath: f.path,
-            workspaceRoot: getResolvedWorkspaceRoot()
-          });
+        previewBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          try {
+            options.onOpenPreview?.({
+              kind: 'file',
+              title: f.name || f.displayPath,
+              conversationId: currentConversationId,
+              filePath: f.path,
+              workspaceRoot: getResolvedWorkspaceRoot()
+            });
+          } catch {
+            // Fail-Open
+          }
         });
       }
       tdAct.appendChild(previewBtn);
       tr.appendChild(tdAct);
 
+      tr.addEventListener('click', toggleFileExpand);
       tbody.appendChild(tr);
+
+      if (isExpanded) {
+        const opsTr = createEl(doc, 'tr', 'tg-ctx-file-ops-row');
+        const opsTd = doc.createElement('td');
+        opsTd.setAttribute('colspan', '5');
+        const ops = Array.isArray(f.operations) ? f.operations : [];
+        if (ops.length === 0) {
+          opsTd.appendChild(
+            createEl(
+              doc,
+              'div',
+              'tg-ctx-card-sub',
+              `暂无该文件的逐次操作时间明细（共记录 ${f.totalOps} 次操作，最近于 #${f.lastStepIndex}）`
+            )
+          );
+        } else {
+          const opsList = createEl(doc, 'div', 'tg-ctx-file-op-list');
+          for (const op of ops) {
+            const opItem = createEl(doc, 'div', 'tg-ctx-file-op-item');
+            const opLeft = createEl(doc, 'div', 'tg-ctx-pill-group');
+            const opMeta = FILE_OP_CODE_MAP[op.op] || { code: String(op.op || 'Op'), label: '操作' };
+            const opBadge = createEl(doc, 'span', 'tg-ctx-badge is-primary tg-ctx-mono', opMeta.code);
+            opBadge.setAttribute('title', opMeta.label);
+            opLeft.appendChild(opBadge);
+            opLeft.appendChild(createEl(doc, 'span', 'tg-ctx-mono', op.toolName || 'tool'));
+            if (op.linesAdded > 0 || op.linesRemoved > 0) {
+              opLeft.appendChild(createEl(doc, 'span', 'tg-ctx-lines-add', `+${op.linesAdded}`));
+              opLeft.appendChild(createEl(doc, 'span', 'tg-ctx-lines-del', `-${op.linesRemoved}`));
+            } else if (op.detail) {
+              opLeft.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', op.detail));
+            }
+            opItem.appendChild(opLeft);
+
+            const opRight = createEl(doc, 'div', 'tg-ctx-pill-group');
+            opRight.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', formatTime(op.tsMs)));
+            const opStepBtn = createEl(doc, 'button', 'tg-ctx-link-btn', `#${op.stepIndex}`);
+            opStepBtn.type = 'button';
+            opStepBtn.addEventListener('click', (ev) => {
+              ev.stopPropagation();
+              jumpToStep(op.stepIndex);
+            });
+            opRight.appendChild(opStepBtn);
+            opItem.appendChild(opRight);
+
+            opsList.appendChild(opItem);
+          }
+          opsTd.appendChild(opsList);
+        }
+        opsTr.appendChild(opsTd);
+        tbody.appendChild(opsTr);
+      }
     }
     table.appendChild(tbody);
     scrollWrap.appendChild(table);
     card.appendChild(scrollWrap);
     filesSlot.appendChild(card);
+    restoreSlotSearchFocus(filesSlot, focusSnap);
   }
 
   /* --------------------------------------------------------------------------
-   * 3.8 命令执行渲染
+   * 3.8 命令执行渲染（Attention 关注区 + 词法高亮 + 输出展开 + 分页）
    * -------------------------------------------------------------------------- */
+  function extractCommandOutputFromDetail(
+    detail: InsightsStepDetailResponse | null,
+    ex: CommandExecutionItem
+  ): string {
+    if (!detail) return '';
+    const toolCalls = Array.isArray(detail.toolCalls) ? detail.toolCalls : [];
+    const cmdNeedle = String(ex.command || '').trim();
+    if (cmdNeedle) {
+      const exactMatch = toolCalls.find(
+        (tc) => tc.resultText && typeof tc.argsText === 'string' && tc.argsText.includes(cmdNeedle)
+      );
+      if (exactMatch?.resultText) return exactMatch.resultText;
+    }
+    const runToolMatch = toolCalls.find((tc) => tc.resultText);
+    if (runToolMatch?.resultText) return runToolMatch.resultText;
+    return detail.toolOutput || '';
+  }
+
   function renderCommandActivity(): void {
+    const focusSnap = captureSlotSearchFocus(commandsSlot);
     clearElement(commandsSlot);
+    commandRowElements = new Map<string, HTMLElement>();
     const cmdAct = sessionData?.commandActivity;
-    if (!cmdAct) return;
+    if (!cmdAct) {
+      const fallbackNotice = renderFocusNotice('commands', 'commands');
+      if (!fallbackNotice) return;
+      const fallbackCard = createEl(doc, 'section', 'tg-ctx-card');
+      const fallbackHead = createEl(doc, 'div', 'tg-ctx-card-head');
+      const fallbackTitleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
+      fallbackTitleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '命令执行'));
+      fallbackHead.appendChild(fallbackTitleWrap);
+      fallbackCard.appendChild(fallbackHead);
+      fallbackCard.appendChild(fallbackNotice);
+      fallbackCard.appendChild(createEl(doc, 'div', 'tg-ctx-inline-empty', '本会话暂无命令行工具执行记录'));
+      commandsSlot.appendChild(fallbackCard);
+      return;
+    }
+
+    const seenKeys = new Map<string, number>();
+    const indexedExecs = (cmdAct.executions || []).map((ex) => {
+      const base = `${ex.stepIndex}:${ex.tsMs ?? 0}:${ex.program}:${ex.command}`;
+      const occ = seenKeys.get(base) || 0;
+      seenKeys.set(base, occ + 1);
+      return { ex, baseKey: base, cmdKey: `${base}#${occ}` };
+    });
+
+    const findMatchedCmdKey = (target: CommandExecutionItem): string | null => {
+      const targetBase = `${target.stepIndex}:${target.tsMs ?? 0}:${target.program}:${target.command}`;
+      const exact = indexedExecs.find((it) => it.baseKey === targetBase);
+      if (exact) return exact.cmdKey;
+      const byStepAndCmd = indexedExecs.find(
+        (it) => it.ex.stepIndex === target.stepIndex && it.ex.command === target.command
+      );
+      if (byStepAndCmd) return byStepAndCmd.cmdKey;
+      const byStep = indexedExecs.find((it) => it.ex.stepIndex === target.stepIndex);
+      return byStep ? byStep.cmdKey : null;
+    };
 
     const card = createEl(doc, 'section', 'tg-ctx-card');
     const head = createEl(doc, 'div', 'tg-ctx-card-head');
     const titleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
     titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '命令执行'));
+    const slowNote = (cmdAct.slowCount ?? 0) > 0 ? ` · ${cmdAct.slowCount} 次慢命令` : '';
+    const bgNote = (cmdAct.backgroundCount ?? 0) > 0 ? ` · ${cmdAct.backgroundCount} 后台` : '';
     titleWrap.appendChild(
       createEl(
         doc,
         'span',
         'tg-ctx-card-sub',
-        `共 ${cmdAct.totalCommands} 次执行 · ${cmdAct.errorCount} 次失败`
+        `共 ${cmdAct.totalCommands} 次执行 · ${cmdAct.errorCount} 次失败${slowNote}${bgNote}`
       )
     );
     head.appendChild(titleWrap);
@@ -2806,6 +4557,94 @@ export function mountSessionContextView(
       head.appendChild(clearProgBtn);
     }
     card.appendChild(head);
+
+    const cmdFocusNotice = renderFocusNotice('commands', 'commands');
+    if (cmdFocusNotice) {
+      card.appendChild(cmdFocusNotice);
+    }
+
+    // 异常与慢命令关注区（Attention）
+    const attentionList = Array.isArray(cmdAct.attention) ? cmdAct.attention : [];
+    if (attentionList.length > 0) {
+      const attWrap = createEl(doc, 'div', 'tg-ctx-cmd-attention');
+      const attHead = createEl(doc, 'div', 'tg-ctx-cmd-attention-head');
+      attHead.appendChild(
+        createEl(doc, 'span', 'tg-ctx-detail-label', `异常与慢命令关注 (${attentionList.length})`)
+      );
+      attHead.appendChild(
+        createEl(doc, 'span', 'tg-ctx-card-sub', '优先列出失败、慢执行与异常退出命令')
+      );
+      attWrap.appendChild(attHead);
+
+      const attItems = createEl(doc, 'div', 'tg-ctx-cmd-attention-list');
+      for (const att of attentionList) {
+        const attItem = createEl(doc, 'div', 'tg-ctx-cmd-attention-item');
+        const attCodeWrap = createEl(doc, 'div', 'tg-ctx-cmd-line');
+        const hlCmd = renderHighlightedCode(doc, att.command || att.program, 'shell', { maxLines: 2 });
+        attCodeWrap.appendChild(hlCmd.element);
+        attItem.appendChild(attCodeWrap);
+
+        const attMeta = createEl(doc, 'div', 'tg-ctx-cmd-meta');
+        const attLeft = createEl(doc, 'div', 'tg-ctx-pill-group');
+        if (att.status === 'error') {
+          attLeft.appendChild(
+            createEl(
+              doc,
+              'span',
+              'tg-ctx-badge is-danger',
+              att.exitCode !== null ? `失败 (exit ${att.exitCode})` : '失败'
+            )
+          );
+        }
+        if (att.isSlow) {
+          attLeft.appendChild(
+            createEl(doc, 'span', 'tg-ctx-badge is-warn', `慢命令 ${formatDuration(att.durationMs)}`)
+          );
+        }
+        if (att.isBackground) {
+          attLeft.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-primary', '后台'));
+        }
+        attMeta.appendChild(attLeft);
+
+        const attRight = createEl(doc, 'div', 'tg-ctx-pill-group');
+        const locateBtn = createEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-primary', '定位命令');
+        locateBtn.type = 'button';
+        locateBtn.addEventListener('click', () => {
+          selectedProgram = null;
+          commandStatusFilter = 'all';
+          commandSearchQuery = '';
+          const matchedKey = findMatchedCmdKey(att);
+          if (matchedKey) {
+            expandedCommands.add(matchedKey);
+            highlightedCommandKey = matchedKey;
+            renderCommandActivity();
+            safeScrollTarget(commandRowElements.get(matchedKey));
+          } else {
+            jumpToStep(att.stepIndex);
+          }
+        });
+        attRight.appendChild(locateBtn);
+
+        const stepLink = createEl(doc, 'button', 'tg-ctx-link-btn', `#${att.stepIndex}`);
+        stepLink.type = 'button';
+        stepLink.addEventListener('click', () => jumpToStep(att.stepIndex));
+        attRight.appendChild(stepLink);
+        attMeta.appendChild(attRight);
+        attItem.appendChild(attMeta);
+        attItems.appendChild(attItem);
+      }
+      attWrap.appendChild(attItems);
+      card.appendChild(attWrap);
+    }
+
+    const cmdPagBar = renderHistoryPaginationBar(
+      'commands',
+      (cmdAct.executions || []).length,
+      sessionData?.pagination?.commandsTotal ?? (cmdAct.executions || []).length
+    );
+    if (cmdPagBar) {
+      card.appendChild(cmdPagBar);
+    }
 
     if (cmdAct.executions.length === 0) {
       card.appendChild(createEl(doc, 'div', 'tg-ctx-inline-empty', '本会话暂无命令行工具执行记录'));
@@ -2859,7 +4698,9 @@ export function mountSessionContextView(
     const stDefs: Array<{ key: CommandStatusFilterKey; label: string }> = [
       { key: 'all', label: '全部' },
       { key: 'ok', label: '成功' },
-      { key: 'error', label: '失败' }
+      { key: 'error', label: '失败' },
+      { key: 'slow', label: '慢命令' },
+      { key: 'background', label: '后台' }
     ];
     for (const def of stDefs) {
       const p = createEl(
@@ -2877,6 +4718,33 @@ export function mountSessionContextView(
     }
     rightToolbar.appendChild(statusPills);
 
+    const rightCmdTools = createEl(doc, 'div', 'tg-ctx-pill-group');
+    const cmdSortSeg = createEl(doc, 'div', 'tg-ctx-seg');
+    cmdSortSeg.setAttribute('role', 'group');
+    cmdSortSeg.setAttribute('aria-label', '命令排序');
+    const cmdSortDefs: Array<{ mode: CommandSortMode; label: string }> = [
+      { mode: 'latest', label: '最新' },
+      { mode: 'slowest', label: '最慢' }
+    ];
+    for (const def of cmdSortDefs) {
+      const b = createEl(
+        doc,
+        'button',
+        `tg-ctx-seg-btn ${commandSortMode === def.mode ? 'is-active' : ''}`.trim(),
+        def.label
+      );
+      b.type = 'button';
+      b.setAttribute('data-cmd-sort', def.mode);
+      b.setAttribute('aria-pressed', String(commandSortMode === def.mode));
+      b.addEventListener('click', () => {
+        if (commandSortMode === def.mode) return;
+        commandSortMode = def.mode;
+        renderCommandActivity();
+      });
+      cmdSortSeg.appendChild(b);
+    }
+    rightCmdTools.appendChild(cmdSortSeg);
+
     const cmdSearch = createSearchInput(
       commandsSlot,
       '搜索命令行或工作目录...',
@@ -2885,29 +4753,58 @@ export function mountSessionContextView(
       (val) => {
         commandSearchQuery = val;
         renderCommandActivity();
-      }
+      },
+      'commands'
     );
-    rightToolbar.appendChild(cmdSearch);
+    rightCmdTools.appendChild(cmdSearch);
+    rightToolbar.appendChild(rightCmdTools);
     rightCol.appendChild(rightToolbar);
 
     const qLower = commandSearchQuery.trim().toLowerCase();
-    const filteredExecs: CommandExecutionItem[] = cmdAct.executions.filter((ex) => {
-      if (selectedProgram && ex.program !== selectedProgram) return false;
-      if (commandStatusFilter === 'ok' && ex.status !== 'ok') return false;
-      if (commandStatusFilter === 'error' && ex.status !== 'error') return false;
-      if (qLower) {
-        const hay = `${ex.program} ${ex.command} ${ex.cwd}`.toLowerCase();
-        if (!hay.includes(qLower)) return false;
-      }
-      return true;
-    });
+    const filteredExecs = indexedExecs
+      .filter(({ ex }) => {
+        if (selectedProgram && ex.program !== selectedProgram) return false;
+        if (commandStatusFilter === 'ok' && ex.status !== 'ok') return false;
+        if (commandStatusFilter === 'error' && ex.status !== 'error') return false;
+        if (commandStatusFilter === 'slow' && !ex.isSlow) return false;
+        if (commandStatusFilter === 'background' && !ex.isBackground) return false;
+        if (qLower) {
+          const hay = `${ex.program} ${ex.command} ${ex.cwd}`.toLowerCase();
+          if (!hay.includes(qLower)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (commandSortMode === 'slowest') {
+          return (
+            (toSafeNum(b.ex.durationMs, -1) - toSafeNum(a.ex.durationMs, -1)) ||
+            (b.ex.stepIndex - a.ex.stepIndex)
+          );
+        }
+        return (
+          (b.ex.stepIndex - a.ex.stepIndex) ||
+          ((b.ex.tsMs ?? 0) - (a.ex.tsMs ?? 0))
+        );
+      });
 
     if (filteredExecs.length === 0) {
       rightCol.appendChild(createEl(doc, 'div', 'tg-ctx-inline-empty', '当前筛选条件下无命令执行记录'));
     } else {
-      for (const ex of filteredExecs) {
-        const item = createEl(doc, 'div', 'tg-ctx-cmd-item');
-        item.appendChild(createEl(doc, 'div', 'tg-ctx-cmd-line', ex.command || ex.program));
+      for (const { ex, cmdKey } of filteredExecs) {
+        const isCmdExpanded = expandedCommands.has(cmdKey);
+        const isCmdHighlighted = highlightedCommandKey === cmdKey;
+        const item = createEl(
+          doc,
+          'div',
+          `tg-ctx-cmd-item ${isCmdHighlighted ? 'is-highlighted' : ''}`.trim()
+        );
+        item.setAttribute('data-cmd-key', cmdKey);
+        commandRowElements.set(cmdKey, item);
+
+        const lineWrap = createEl(doc, 'div', 'tg-ctx-cmd-line');
+        const hl = renderHighlightedCode(doc, ex.command || ex.program, 'shell');
+        lineWrap.appendChild(hl.element);
+        item.appendChild(lineWrap);
 
         const metaBar = createEl(doc, 'div', 'tg-ctx-cmd-meta');
         const mLeft = createEl(doc, 'div', 'tg-ctx-pill-group');
@@ -2919,6 +4816,12 @@ export function mountSessionContextView(
           : (ex.status === 'error' ? '失败' : (ex.status === 'running' ? '运行中' : '未知'));
         mLeft.appendChild(createEl(doc, 'span', `tg-ctx-badge ${stCls}`.trim(), stText));
 
+        if (ex.isSlow) {
+          mLeft.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-warn', '慢命令'));
+        }
+        if (ex.isBackground) {
+          mLeft.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-primary', '后台'));
+        }
         if (ex.exitCode !== null) {
           mLeft.appendChild(createEl(doc, 'span', 'tg-ctx-badge tg-ctx-mono', `exit ${ex.exitCode}`));
         }
@@ -2929,6 +4832,27 @@ export function mountSessionContextView(
         metaBar.appendChild(mLeft);
 
         const mRight = createEl(doc, 'div', 'tg-ctx-pill-group');
+        const hasAnyOutput = Boolean(ex.outputPreview || ex.hasOutput);
+        if (hasAnyOutput || isCmdExpanded) {
+          const outBtn = createEl(
+            doc,
+            'button',
+            `tg-ctx-btn tg-ctx-btn-sm ${isCmdExpanded ? 'tg-ctx-btn-primary' : ''}`.trim(),
+            isCmdExpanded ? '收起输出' : '展开输出'
+          );
+          outBtn.type = 'button';
+          outBtn.setAttribute('aria-expanded', String(isCmdExpanded));
+          outBtn.addEventListener('click', () => {
+            if (expandedCommands.has(cmdKey)) {
+              expandedCommands.delete(cmdKey);
+            } else {
+              expandedCommands.add(cmdKey);
+            }
+            renderCommandActivity();
+          });
+          mRight.appendChild(outBtn);
+        }
+
         const copyBtn = createEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-ghost');
         copyBtn.type = 'button';
         copyBtn.appendChild(createIconSpan(doc, 'copy'));
@@ -2943,6 +4867,67 @@ export function mountSessionContextView(
 
         metaBar.appendChild(mRight);
         item.appendChild(metaBar);
+
+        if (isCmdExpanded) {
+          const outBox = createEl(doc, 'div', 'tg-ctx-cmd-output-box');
+          const stepDetail = getCachedStepDetail(ex.stepIndex);
+          const fullOutput = extractCommandOutputFromDetail(stepDetail, ex);
+          const loadingFullOut = stepFullLoadingSet.has(ex.stepIndex);
+          const errOut = stepErrorMap.get(ex.stepIndex);
+
+          const outHead = createEl(doc, 'div', 'tg-ctx-detail-bar');
+          const isFullSource = Boolean(stepDetail && stepDetail.source === 'transcript_full' && fullOutput);
+          outHead.appendChild(
+            createEl(
+              doc,
+              'span',
+              `tg-ctx-badge ${isFullSource ? 'is-ok' : ''}`.trim(),
+              isFullSource ? '完整命令输出' : '命令输出预览'
+            )
+          );
+          if (!isFullSource) {
+            const loadFullOutBtn = createEl(
+              doc,
+              'button',
+              'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-primary',
+              loadingFullOut ? '加载完整输出中...' : '加载完整输出'
+            );
+            loadFullOutBtn.type = 'button';
+            loadFullOutBtn.disabled = loadingFullOut;
+            loadFullOutBtn.addEventListener('click', () => {
+              void ensureStepDetailLoaded(ex.stepIndex, true);
+            });
+            outHead.appendChild(loadFullOutBtn);
+          }
+          outBox.appendChild(outHead);
+
+          if (errOut) {
+            outBox.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-danger', errOut));
+          }
+
+          const displayOutText = fullOutput || ex.outputPreview || '';
+          if (displayOutText) {
+            outBox.appendChild(
+              createRichTextViewer(doc, {
+                text: displayOutText,
+                defaultMode: 'raw',
+                lang: 'plain',
+                renderMarkdown: renderMarkdownForViewer
+              })
+            );
+          } else {
+            outBox.appendChild(
+              createEl(
+                doc,
+                'div',
+                'tg-ctx-card-sub',
+                loadingFullOut ? '正在加载完整输出...' : '暂无本地输出预览，可点击「加载完整输出」读取日志'
+              )
+            );
+          }
+          item.appendChild(outBox);
+        }
+
         rightCol.appendChild(item);
       }
     }
@@ -2950,6 +4935,7 @@ export function mountSessionContextView(
     split.appendChild(rightCol);
     card.appendChild(split);
     commandsSlot.appendChild(card);
+    restoreSlotSearchFocus(commandsSlot, focusSnap);
   }
 
   /* --------------------------------------------------------------------------
@@ -3045,9 +5031,162 @@ export function mountSessionContextView(
   /* --------------------------------------------------------------------------
    * 3.10 对外控制方法
    * -------------------------------------------------------------------------- */
+  function executeFocusStep(stepIndex: number, section?: ContextFocusSection): void {
+    if (unmounted || !sessionData?.found) return;
+    const targetSection: ContextFocusSection = section || 'browser';
+
+    if (targetSection === 'files') {
+      const files = sessionData.fileActivity || [];
+      const matched = files.find(
+        (f) =>
+          f.lastStepIndex === stepIndex ||
+          (Array.isArray(f.operations) && f.operations.some((op) => op.stepIndex === stepIndex))
+      );
+      if (matched) {
+        focusNoticeMap.delete('files');
+        fileFilter = 'all';
+        fileSearchQuery = '';
+        expandedFilePaths.add(matched.path);
+        highlightedFilePath = matched.path;
+        renderFileActivity();
+        safeScrollTarget(fileRowElements.get(matched.path) || filesSlot);
+        return;
+      }
+      highlightedFilePath = null;
+      focusNoticeMap.set('files', { stepIndex, inEarlierPage: false });
+      renderFileActivity();
+      safeScrollTarget(filesSlot);
+      return;
+    }
+
+    if (targetSection === 'commands') {
+      const execs = sessionData.commandActivity?.executions || [];
+      const matched = execs.find((ex) => ex.stepIndex === stepIndex);
+      if (matched) {
+        focusNoticeMap.delete('commands');
+        selectedProgram = null;
+        commandStatusFilter = 'all';
+        commandSearchQuery = '';
+        renderCommandActivity();
+        const hitEl = [...commandRowElements.entries()].find(([k]) => k.startsWith(`${stepIndex}:`))?.[1];
+        if (hitEl) {
+          const hitKey = hitEl.getAttribute('data-cmd-key');
+          if (hitKey) {
+            expandedCommands.add(hitKey);
+            highlightedCommandKey = hitKey;
+            renderCommandActivity();
+            safeScrollTarget(commandRowElements.get(hitKey) || commandsSlot);
+            return;
+          }
+        }
+        safeScrollTarget(commandsSlot);
+        return;
+      }
+      highlightedCommandKey = null;
+      const inEarlierPage = Boolean(
+        sessionData.pagination?.commandsTruncated && !historyExhaustedParts.has('commands')
+      );
+      focusNoticeMap.set('commands', { stepIndex, inEarlierPage });
+      renderCommandActivity();
+      safeScrollTarget(commandsSlot);
+      return;
+    }
+
+    if (targetSection === 'events') {
+      const events = sessionData.events || [];
+      const matched = events.find((ev) => ev.stepIndex === stepIndex);
+      if (matched) {
+        focusNoticeMap.delete('events');
+        eventFilter = 'all';
+        highlightedEventStepIndex = stepIndex;
+        renderEvents();
+        const evEl = typeof eventsSlot.querySelector === 'function'
+          ? (eventsSlot.querySelector(`[data-step-index="${stepIndex}"]`) as HTMLElement | null)
+          : null;
+        safeScrollTarget(evEl || eventsSlot);
+        return;
+      }
+      highlightedEventStepIndex = null;
+      const inEarlierPage = Boolean(
+        sessionData.pagination?.eventsTruncated && !historyExhaustedParts.has('events')
+      );
+      focusNoticeMap.set('events', { stepIndex, inEarlierPage });
+      renderEvents();
+      safeScrollTarget(eventsSlot);
+      return;
+    }
+
+    jumpToStep(stepIndex);
+  }
+
+  function focusStep(stepIndex: number, section?: ContextFocusSection): void {
+    if (unmounted) return;
+    if (typeof stepIndex !== 'number' || !Number.isInteger(stepIndex) || stepIndex < 0) return;
+    if (!sessionData || !sessionData.found) {
+      pendingFocus = { stepIndex, section };
+      return;
+    }
+    pendingFocus = null;
+    executeFocusStep(stepIndex, section);
+  }
+
+  function applySettings(settings: Partial<InsightsSettings>): void {
+    if (unmounted || !settings || typeof settings !== 'object') return;
+    let needRefresh = false;
+
+    if (
+      (settings.defaultTimelineGranularity === 'step' || settings.defaultTimelineGranularity === 'turn') &&
+      settings.defaultTimelineGranularity !== currentGranularity
+    ) {
+      currentGranularity = settings.defaultTimelineGranularity;
+      pinnedPointIndex = null;
+      needRefresh = true;
+    }
+
+    if (settings.defaultTimelineMode === 'delta' || settings.defaultTimelineMode === 'total') {
+      currentMode = settings.defaultTimelineMode;
+    }
+
+    if (settings.overviewAutoSteps !== undefined) {
+      overviewAutoSteps = normalizeOverviewAutoSteps(settings.overviewAutoSteps);
+      if (!ribbonUserOverridden && sessionData?.timeline) {
+        timelineViewMode = overviewAutoSteps > 0 && sessionData.timeline.length >= overviewAutoSteps
+          ? 'ribbon'
+          : 'bars';
+      }
+    }
+
+    if (settings.defaultDeltaBase === 'step' || settings.defaultDeltaBase === 'turn') {
+      const nextBase = normalizeDeltaBaseMode(settings.defaultDeltaBase);
+      if (nextBase !== deltaBaseMode) {
+        deltaBaseMode = nextBase;
+        if (snapshotSeq !== null && customBaseSeq === null && !needRefresh) {
+          void loadSessionDelta();
+        }
+      }
+    }
+
+    if (settings.defaultToolSort !== undefined) {
+      toolSortMode = normalizeToolSortMode(settings.defaultToolSort);
+    }
+
+    if (settings.defaultFileSort !== undefined) {
+      fileSortMode = normalizeFileSortMode(settings.defaultFileSort);
+    }
+
+    if (needRefresh) {
+      void refresh({ forceRefresh: false });
+    } else if (sessionData?.found) {
+      renderAll();
+    }
+  }
+
   async function refresh(opts?: { forceRefresh?: boolean }): Promise<void> {
     if (unmounted) return;
     if (!currentConversationId) {
+      requestSeq += 1;
+      isLoading = false;
+      isRefreshing = false;
       sessionData = null;
       lastError = '';
       renderAll();
@@ -3060,7 +5199,9 @@ export function mountSessionContextView(
 
     if (!sessionData) {
       isLoading = true;
+      isRefreshing = false;
     } else {
+      isLoading = false;
       isRefreshing = true;
     }
     lastError = '';
@@ -3078,14 +5219,31 @@ export function mountSessionContextView(
       }
 
       sessionData = res || null;
+      historyEpoch += 1;
+      loadingHistoryParts.clear();
       lastError = '';
       isLoading = false;
       isRefreshing = false;
+      historyExhaustedParts.clear();
+      historyNextBeforeMap.clear();
+      historyErrorMap.clear();
+      focusNoticeMap.clear();
+
+      if (!ribbonUserOverridden) {
+        const ptLen = Array.isArray(res?.timeline) ? res.timeline.length : 0;
+        timelineViewMode = overviewAutoSteps > 0 && ptLen >= overviewAutoSteps ? 'ribbon' : 'bars';
+      }
 
       if (res && res.found) {
         emitBadgeUpdate(res);
       }
       renderAll();
+
+      if (res && res.found && pendingFocus) {
+        const target = pendingFocus;
+        pendingFocus = null;
+        executeFocusStep(target.stepIndex, target.section);
+      }
     } catch (err) {
       if (unmounted || seq !== requestSeq || targetConv !== currentConversationId) {
         return;
@@ -3119,7 +5277,10 @@ export function mountSessionContextView(
     currentWorkspaceRoot = nextWs;
     sessionData = null;
     liveSummary = null;
+    isLoading = false;
+    isRefreshing = false;
     lastError = '';
+    pendingFocus = null;
     if (liveRefreshTimer) {
       clearTimeout(liveRefreshTimer);
       liveRefreshTimer = null;
@@ -3167,7 +5328,10 @@ export function mountSessionContextView(
     if (unmounted) return;
     unmounted = true;
     requestSeq += 1;
+    deltaReqSeq += 1;
     conversationEpoch += 1;
+    historyEpoch += 1;
+    pendingFocus = null;
     if (liveRefreshTimer) {
       clearTimeout(liveRefreshTimer);
       liveRefreshTimer = null;
@@ -3176,8 +5340,22 @@ export function mountSessionContextView(
       clearTimeout(highlightTimer);
       highlightTimer = null;
     }
+    sessionData = null;
+    deltaData = null;
+    liveSummary = null;
+    browserHoverPreviewBar = null;
+    loadingHistoryParts.clear();
+    stepLoadingSet.clear();
+    stepFullLoadingSet.clear();
+    stepErrorMap.clear();
+    historyNextBeforeMap.clear();
+    historyExhaustedParts.clear();
+    historyErrorMap.clear();
+    focusNoticeMap.clear();
     stepRowElements.clear();
     stepDetailsCache.clear();
+    fileRowElements.clear();
+    commandRowElements.clear();
     clearElement(container);
   }
 
@@ -3188,6 +5366,8 @@ export function mountSessionContextView(
     refresh,
     setConversation,
     notifyLiveUpdate,
+    focusStep,
+    applySettings,
     unmount
   };
 }
