@@ -29,6 +29,7 @@ import {
 } from 'node:path';
 import {
   getAntigravityRoot,
+  readConversationChildCounts,
   readConversationGenerations,
   readConversationSteps,
   readConversationSummaries,
@@ -1382,9 +1383,8 @@ export function readSessionDetail(
   }
 
   try {
-    const summaries = readConversationSummaries({ appDataDir });
-    const summary = summaries.find((s) => s.conversationId === conversationId) || null;
-    const childCount = summaries.filter((s) => s.parentConversationId === conversationId).length;
+    const summary = readConversationSummaries({ appDataDir, conversationIds: [conversationId] })[0] || null;
+    const childCount = readConversationChildCounts([conversationId], { appDataDir }).get(conversationId) || 0;
     const wsInfo = selectPreferredWorkspace(summary);
 
     const dbSteps = hasDb ? readConversationSteps(conversationId, { appDataDir, includePayload: false }) : [];

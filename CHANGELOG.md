@@ -1,5 +1,17 @@
 # 更新日志（Changelog）
 
+## v0.8.1（2026-12-02）
+
+### Antigravity v2.37.0 兼容性加固与 Split View 适配
+- **Split View 多分屏追踪与拖拽自动避让**：在 `src/sidecar/session-tabs.js` 与 `src/sidecar/overview-client.js` 中落地基于 LCA 距离与唯一归属判定的分屏焦点追踪，支持单/双/三分屏、非对称展开/折叠 Overview 面板及关闭聚焦分屏后自动回迁；过滤侧栏与自有 Tab 栏点击避免焦点污染，未展开 Overview 且单内容容器时稳定下钻挂载消除切换跳动；同时支持外部拖拽进入覆层自动切回「对话」Tab 及 `window` 捕获自愈，并在 `dispose()` 时彻底清理监听与观察器。
+- **Swarm `narrator`（叙事观察员）全链路适配与编队定位澄清**：在 `src/core/antigravity-db.mjs`、`src/core/fleet-view.mjs`、`src/modules/quota-guard/*` 与前端编队视图中统一识别 `narrator` 系统角色，将其纳入与 `monitor` 一致的轻量模型锁定、低配额收口与静默豁免口径，展示独立「叙事观察员」徽章；同步在编队视图补充定位提示条，明确天工编队聚焦跨会话家族成本、缓存与调用链路分析，与官方原生 Swarm 协作面板互补。
+- **配额采样兼容升级锁模型（Upgrade Prompt）**：`src/core/quota-sampler.mjs` 新增不可用/待升级模型状态识别与窗口级显式/推断配额优先级分离，避免被官方升级提示锁定的模型将同窗口可用模型余额误压为 `0%`。
+- **插件清单元数据补齐**：在 `plugin.json` 补全官方 v2.37.0 规范元数据字段（`$schema`、`author`、`license`、`keywords`）。
+
+### 长历史数据库扩展性与缓存零影响
+- **定向查询与长历史提容防重扫**：`src/core/antigravity-db.mjs` 新增按 `conversationIds`（400 分块）与 `sinceModifiedMs` 的定向摘要查询、子会话计数与家族树读取，统一兼容 `conversation_parents` 表结构与缺列 Fail-Open，并将 `getConversationHierarchy` 改为逐层 `IN (...)` 查询；同步将 `cache-monitor.mjs` 与 `context-ledger.mjs` 的会话保留上限分别提升至 `1000` 与 `1200`、水位上限升至 `12000` 并按 400 天滚动裁剪，消除超长会话历史下的全表扫描与日桶重复计数。
+- **零 Prompt Cache 影响**：本次未改动 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter、`mcp_config.json` 与 MCP 对外工具清单，对现存活跃会话前缀缓存零影响，同大版本支持空闲静默热更新。
+
 ## v0.8.0（2026-12-02）
 
 ### 全链路上下文洞察与缓存重建文件级归因

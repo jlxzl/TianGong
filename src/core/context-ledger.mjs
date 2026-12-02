@@ -2,7 +2,7 @@
  * 天工（TianGong）跨会话增量上下文账本模块
  * - 沿用 conversations/<id>.db（gen_metadata + steps）增量水位扫描机制，零全量重扫
  * - 按字节偏移（lastTranscriptOffset）增量解析 brain/<id>/.system_generated/logs/transcript.jsonl，不缓存大文本正文
- * - 持久化精简聚合账本至 ${PLUGIN_DATA}/context-ledger.json（保留最近 400 天日桶与最近 300 条会话精简头摘要）
+ * - 持久化精简聚合账本至 ${PLUGIN_DATA}/context-ledger.json（保留最近 400 天日桶与最近 1200 条会话精简头摘要）
  * - 为洞察总览 RPC（insights.overview）提供 1d/7d/30d、单日、工作区、搜索、排序与分页查询能力
  * - 全链路 Fail-Open、零第三方依赖、UTF-8 无 BOM
  */
@@ -24,6 +24,7 @@ import {
 } from './atomic-fs.mjs';
 import {
   getAntigravityRoot,
+  readConversationChildCounts,
   readConversationGenerations,
   readConversationSteps,
   readConversationSummaries,
@@ -56,7 +57,8 @@ export const DEFAULT_LEDGER_INITIAL_DELAY_MS = 5 * 1000;
 
 const DAY_MS = 24 * 3600 * 1000;
 const MAX_DAILY_BUCKET_DAYS = 400;
-const MAX_STORED_CONVERSATIONS = 300;
+const DEFAULT_MAX_STORED_CONVERSATIONS = 1200;
+const MAX_STORED_WATERMARKS = 12000;
 const HEATMAP_DAYS_COUNT = 56;
 const TOP_RANK_LIMIT = 12;
 const DEFAULT_MAX_SCAN_FILES = 150;
@@ -419,27 +421,48 @@ function createEmptyLedgerState() {
   };
 }
 
-function sanitizeWatermarksMap(raw) {
+function sanitizeWatermarksMap(raw, { minMtimeMs = 0, maxWatermarks = MAX_STORED_WATERMARKS } = {}) {
   const out = {};
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-  const entries = Object.entries(raw);
-  const start = Math.max(0, entries.length - 2000);
-  for (let i = start; i < entries.length; i++) {
-    const [convId, w] = entries[i];
+  const safeMax = clampInt(maxWatermarks, MAX_STORED_WATERMARKS, 1, 100000);
+  const safeMinMtime = typeof minMtimeMs === 'number' && Number.isFinite(minMtimeMs) && minMtimeMs > 0
+    ? minMtimeMs
+    : 0;
+  const kept = [];
+  for (const [convId, w] of Object.entries(raw)) {
     if (!convId || !w || typeof w !== 'object' || Array.isArray(w)) continue;
-    out[convId] = {
-      m: toNonNegInt(w.m),
-      g: Number.isInteger(w.g) ? w.g : -1,
-      s: Number.isInteger(w.s) ? w.s : -1,
-      t: toNonNegInt(w.t),
-      f: typeof w.f === 'string' ? w.f : ''
-    };
+    const m = toNonNegInt(w.m);
+    if (m > 0 && safeMinMtime > 0 && m < safeMinMtime) continue;
+    kept.push([
+      convId,
+      {
+        m,
+        g: Number.isInteger(w.g) ? w.g : -1,
+        s: Number.isInteger(w.s) ? w.s : -1,
+        t: toNonNegInt(w.t),
+        f: typeof w.f === 'string' ? w.f : ''
+      }
+    ]);
+  }
+  if (kept.length > safeMax) {
+    kept.sort((a, b) => b[1].m - a[1].m || a[0].localeCompare(b[0]));
+    kept.length = safeMax;
+  }
+  for (const [convId, entry] of kept) {
+    out[convId] = entry;
   }
   return out;
 }
 
-function pruneConversationsWithWatermarks(rawConvs, rawWatermarks, cutoffDateKey) {
-  const watermarks = sanitizeWatermarksMap(rawWatermarks);
+function pruneConversationsWithWatermarks(
+  rawConvs,
+  rawWatermarks,
+  cutoffDateKey,
+  maxStoredConversations = DEFAULT_MAX_STORED_CONVERSATIONS,
+  minWatermarkMtimeMs = 0
+) {
+  const maxKeep = clampInt(maxStoredConversations, DEFAULT_MAX_STORED_CONVERSATIONS, 1, 5000);
+  const watermarks = sanitizeWatermarksMap(rawWatermarks, { minMtimeMs: minWatermarkMtimeMs });
   if (!rawConvs || typeof rawConvs !== 'object' || Array.isArray(rawConvs)) {
     return { conversations: {}, watermarks };
   }
@@ -450,9 +473,9 @@ function pruneConversationsWithWatermarks(rawConvs, rawWatermarks, cutoffDateKey
     const touchMs = Math.max(clean.lastActiveMs, clean.lastMtimeMs);
     kept.push([convId, clean, touchMs]);
   }
-  if (kept.length > MAX_STORED_CONVERSATIONS) {
+  if (kept.length > maxKeep) {
     kept.sort((a, b) => b[2] - a[2] || a[0].localeCompare(b[0]));
-    for (let i = MAX_STORED_CONVERSATIONS; i < kept.length; i++) {
+    for (let i = maxKeep; i < kept.length; i++) {
       const [evictedId, evictedConv] = kept[i];
       watermarks[evictedId] = {
         m: evictedConv.lastMtimeMs,
@@ -462,26 +485,33 @@ function pruneConversationsWithWatermarks(rawConvs, rawWatermarks, cutoffDateKey
         f: evictedConv.lastDbFingerprint || ''
       };
     }
-    kept.length = MAX_STORED_CONVERSATIONS;
+    kept.length = maxKeep;
   }
   const conversations = {};
   for (const [convId, clean] of kept) {
     delete watermarks[convId];
     conversations[convId] = clean;
   }
-  return { conversations, watermarks: sanitizeWatermarksMap(watermarks) };
+  return {
+    conversations,
+    watermarks: sanitizeWatermarksMap(watermarks, { minMtimeMs: minWatermarkMtimeMs })
+  };
 }
 
-function readLedgerState(filePath, now, { throwOnIoError = false } = {}) {
+function readLedgerState(
+  filePath,
+  now,
+  { throwOnIoError = false, maxStoredConversations = DEFAULT_MAX_STORED_CONVERSATIONS } = {}
+) {
   let raw;
   try {
     raw = readFileSyncWithRetry(filePath);
   } catch (err) {
     if (throwOnIoError) throw err;
-    return { state: createEmptyLedgerState(), exists: false, corrupt: false };
+    return { state: createEmptyLedgerState(), exists: false, corrupt: false, watermarksPruned: false };
   }
   if (raw === null) {
-    return { state: createEmptyLedgerState(), exists: false, corrupt: false };
+    return { state: createEmptyLedgerState(), exists: false, corrupt: false, watermarksPruned: false };
   }
   try {
     const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
@@ -489,14 +519,22 @@ function readLedgerState(filePath, now, { throwOnIoError = false } = {}) {
       throw new Error('invalid');
     }
     const cutoffDateKey = resolveCutoffDateKey(now);
+    const minMtimeMs = Math.max(0, (Number(now) || Date.now()) - DEFAULT_ACTIVE_WINDOW_MS);
+    const rawWatermarkCount = parsed.watermarks && typeof parsed.watermarks === 'object' && !Array.isArray(parsed.watermarks)
+      ? Object.keys(parsed.watermarks).length
+      : 0;
     const { conversations, watermarks } = pruneConversationsWithWatermarks(
       parsed.conversations,
       parsed.watermarks,
-      cutoffDateKey
+      cutoffDateKey,
+      maxStoredConversations,
+      minMtimeMs
     );
+    const watermarksPruned = Object.keys(watermarks).length !== rawWatermarkCount;
     return {
       exists: true,
       corrupt: false,
+      watermarksPruned,
       state: {
         version: CONTEXT_LEDGER_VERSION,
         updatedAt: toNonNegInt(parsed.updatedAt),
@@ -506,7 +544,7 @@ function readLedgerState(filePath, now, { throwOnIoError = false } = {}) {
       }
     };
   } catch {
-    return { state: createEmptyLedgerState(), exists: true, corrupt: true };
+    return { state: createEmptyLedgerState(), exists: true, corrupt: true, watermarksPruned: false };
   }
 }
 
@@ -1254,6 +1292,7 @@ export function scanContextLedgerOnce({
   appDataDir,
   now = Date.now(),
   maxScanFiles = DEFAULT_MAX_SCAN_FILES,
+  maxStoredConversations = DEFAULT_MAX_STORED_CONVERSATIONS,
   activeWindowMs = DEFAULT_ACTIVE_WINDOW_MS,
   minDropCtxTokens = DEFAULT_MIN_DROP_CTX_TOKENS,
   unexpectedDropMaxIdleMinutes = DEFAULT_IDLE_DROP_MINUTES
@@ -1303,29 +1342,20 @@ export function scanContextLedgerOnce({
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const limit = clampInt(maxScanFiles, DEFAULT_MAX_SCAN_FILES, 1, 1000);
 
-    // 预读取全局会话摘要与子会话计数
-    const summaries = readConversationSummaries({ appDataDir });
-    const summaryById = new Map();
-    const childCountByParent = new Map();
-    for (const s of summaries) {
-      summaryById.set(s.conversationId, s);
-      if (s.parentConversationId) {
-        childCountByParent.set(
-          s.parentConversationId,
-          (childCountByParent.get(s.parentConversationId) || 0) + 1
-        );
-      }
-    }
-
     const prefixChanges = readPrefixFingerprintChanges(dataDir);
     const cutoffDateKey = resolveCutoffDateKey(now);
+    const minWatermarkMtimeMs = Math.max(0, now - DEFAULT_ACTIVE_WINDOW_MS);
 
     withFileLockSync(`${ledgerPath}.lock`, () => {
-      const { state, exists } = readLedgerState(ledgerPath, now, { throwOnIoError: true });
+      const { state, exists, watermarksPruned } = readLedgerState(ledgerPath, now, {
+        throwOnIoError: true,
+        maxStoredConversations
+      });
       const bucketMap = state.dailyBuckets;
 
+      const dirtyItems = [];
       for (const item of candidates) {
-        if (scannedFiles >= limit) break;
+        if (dirtyItems.length >= limit) break;
         const existingConv = state.conversations[item.convId];
         const prevWatermark = !existingConv ? state.watermarks[item.convId] : null;
         const prevMtimeMs = existingConv ? existingConv.lastMtimeMs : (prevWatermark ? prevWatermark.m : 0);
@@ -1354,6 +1384,26 @@ export function scanContextLedgerOnce({
           continue;
         }
 
+        dirtyItems.push({ item, existingConv, prevWatermark, dbDirty, transcriptDirty });
+      }
+
+      const neededIds = [
+        ...new Set([
+          ...dirtyItems.map((d) => d.item.convId),
+          ...Object.keys(state.conversations)
+        ])
+      ];
+      const summaryById = new Map();
+      let childCountByParent = new Map();
+      if (neededIds.length > 0) {
+        const summaries = readConversationSummaries({ appDataDir, conversationIds: neededIds });
+        for (const s of summaries) {
+          summaryById.set(s.conversationId, s);
+        }
+        childCountByParent = readConversationChildCounts(neededIds, { appDataDir });
+      }
+
+      for (const { item, existingConv, prevWatermark, dbDirty } of dirtyItems) {
         scannedFiles += 1;
         let convState = existingConv;
         if (!convState) {
@@ -1652,6 +1702,10 @@ export function scanContextLedgerOnce({
         }
       }
 
+      if (watermarksPruned) {
+        stateChanged = true;
+      }
+
       const nextUpdatedAt = stateChanged || !exists ? now : (state.updatedAt || now);
       finalUpdatedAt = nextUpdatedAt;
 
@@ -1659,7 +1713,9 @@ export function scanContextLedgerOnce({
         const prunedConvs = pruneConversationsWithWatermarks(
           state.conversations,
           state.watermarks,
-          cutoffDateKey
+          cutoffDateKey,
+          maxStoredConversations,
+          minWatermarkMtimeMs
         );
         const nextState = {
           version: CONTEXT_LEDGER_VERSION,

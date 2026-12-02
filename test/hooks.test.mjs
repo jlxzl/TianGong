@@ -1459,3 +1459,175 @@ test('审改配置表、PreToolUse overwrite 清晰化与合规轻量分流正�
     env.cleanup();
   }
 });
+
+test('v2.37.0 兼容: narrator 观察角色不触发 Stop 未审查门禁且低配额无业务 worker 时静默放行', () => {
+  const env = createFixtureEnv();
+  const now = Date.now();
+  try {
+    env.addChild('c-root-nar', '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    env.addChild('c-narrator', 'narrator', 'c-root-nar', 0, 'CASCADE_RUN_STATUS_IDLE');
+    env.addChild('c-mon', 'monitor', 'c-root-nar', 0, 'CASCADE_RUN_STATUS_IDLE');
+
+    // 仅有 monitor 与 narrator（无业务实施 worker）时，Stop 门禁不得误拦截
+    const stopRes = dispatchHookEvent('Stop', {
+      conversationId: 'c-root-nar',
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '/swarm 调研方案'
+    }, { ...env, now });
+    assert.deepEqual(stopRes, {});
+
+    // 低配额 4% 时，树中只有 monitor + narrator 无活跃业务 worker，narrator 自身 PreInvocation 应静默放行
+    writeFileSync(
+      env.quotaSamplesPath,
+      JSON.stringify([
+        {
+          id: 'tiangong::gemini-5h',
+          active: true,
+          lastAt: now,
+          resetTimeMs: now + 3600_000,
+          checkpoints: [{ atMs: now, fraction: 0.04 }]
+        }
+      ]),
+      'utf8'
+    );
+    const narIdlePre = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-narrator',
+      invocationNum: 0,
+      modelName: 'gemini-4-hydrogen-low',
+      lastUserInput: 'update view'
+    }, { ...env, now });
+    assert.deepEqual(narIdlePre, {});
+
+    // 当树中存在活跃业务 worker 且跌至 2% 强收尾线时，narrator 收到专属只读静默刹车而非实施 worker 落盘提示
+    env.addChild('c-impl', 'worker-api', 'c-root-nar', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    writeFileSync(
+      env.quotaSamplesPath,
+      JSON.stringify([
+        {
+          id: 'tiangong::gemini-5h',
+          active: true,
+          lastAt: now + 1000,
+          resetTimeMs: now + 3600_000,
+          checkpoints: [{ atMs: now + 1000, fraction: 0.02 }]
+        }
+      ]),
+      'utf8'
+    );
+    const narHardPre = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-narrator',
+      invocationNum: 0,
+      modelName: 'gemini-4-hydrogen-low',
+      lastUserInput: 'update view'
+    }, { ...env, now: now + 1000 });
+    assert.equal(narHardPre.injectSteps?.length, 1);
+    assert.match(narHardPre.injectSteps[0].systemMessage.systemMessage, /narrator 叙事观察员/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('R1 回归: narrator 模型锁定（add/model 显式与省略自切）与低配额单会话/预警静默边界', () => {
+  const env = createFixtureEnv();
+  const now = 1_796_200_000_000;
+  try {
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
+    env.addChild('c-nar-root', '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    env.addChild('c-nar-child', 'narrator', 'c-nar-root', 0, 'CASCADE_RUN_STATUS_IDLE');
+    env.addChild('c-mon-child', 'monitor', 'c-nar-root', 0, 'CASCADE_RUN_STATUS_IDLE');
+
+    // 1) Major-4: swarm.add narrator 指定高价模型 -> 规则 6 改写为 monitor 锁定模型，称呼叙事观察员
+    const addNarHigh = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-nar-root',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'narrator', model: 'gemini-4-neon-xhigh' } }
+    }, { ...env, now });
+    assert.equal(addNarHigh.decision, 'allow');
+    assert.deepEqual(addNarHigh.overwrite, { model: 'gemini-4-hydrogen-low' });
+    assert.match(addNarHigh.reason, /叙事观察员 "narrator"/);
+
+    // 2) Major-4: swarm.add narrator 省略模型 -> 规则 6 直接改写为锁定轻量模型而非拒绝
+    const addNarOmit = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-nar-root',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'swarm-narrator-1' } }
+    }, { ...env, now: now + 100 });
+    assert.equal(addNarOmit.decision, 'allow');
+    assert.deepEqual(addNarOmit.overwrite, { model: 'gemini-4-hydrogen-low' });
+    assert.match(addNarOmit.reason, /叙事观察员 "swarm-narrator-1"/);
+
+    // 3) Major-4: swarm.model 显式切 narrator 高价模型 -> 拦截并输出系统角色锁定文案
+    const switchNarExplicit = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-nar-root',
+      toolCall: { name: 'swarm', args: { action: 'model', name: 'narrator', model: 'gemini-4-neon-xhigh' } }
+    }, { ...env, now: now + 200 });
+    assert.equal(switchNarExplicit.decision, 'deny');
+    assert.equal(
+      switchNarExplicit.reason,
+      '【天工系统角色模型锁定】已拦截将叙事观察员 "narrator" 切换为 "gemini-4-neon-xhigh"，当前配置锁定为 gemini-4-hydrogen-low（可在天工设置面板修改）。'
+    );
+
+    // 4) Major-4: narrator 省略 name 自切高价模型 -> 拦截
+    const switchNarSelf = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-nar-child',
+      toolCall: { name: 'swarm', args: { action: 'model', model: 'gemini-4-neon-xhigh' } }
+    }, { ...env, now: now + 300 });
+    assert.equal(switchNarSelf.decision, 'deny');
+    assert.match(switchNarSelf.reason, /【天工系统角色模型锁定】已拦截将叙事观察员 "narrator" 切换为 "gemini-4-neon-xhigh"/);
+
+    // 确认 monitor 原文案仍保持不变，且审计事件 rule 统一为 enforce_monitor_model
+    const switchMonExplicit = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-nar-root',
+      toolCall: { name: 'swarm', args: { action: 'model', name: 'monitor', model: 'gemini-4-neon-xhigh' } }
+    }, { ...env, now: now + 350 });
+    assert.equal(switchMonExplicit.decision, 'deny');
+    assert.match(switchMonExplicit.reason, /【天工 monitor 模型锁定】已拦截将看门狗 "monitor"/);
+
+    const enforceEvents = readEvents({ dataDir: env.dataDir }).filter((e) => e.rule === 'enforce_monitor_model');
+    assert.equal(enforceEvents.length, 5);
+
+    // 5) Major-9: 根会话仅存活 narrator 时 4% 放行（不触发 5% 多代理软冻结），2% 触发单会话强收尾
+    env.addChild('c-solo-nar-root', '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    env.addChild('c-solo-nar', 'narrator', 'c-solo-nar-root', 0, 'CASCADE_RUN_STATUS_IDLE');
+    env.setQuota({ fiveHourPct: 4.0, weeklyPct: 50, fiveHourReset: now + 3600_000, now: now + 400 });
+    const rootAt4 = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-solo-nar-root',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 400 });
+    assert.deepEqual(rootAt4, {}, '根会话仅存活 narrator 时 4% 不应按多代理软冻结拦截');
+
+    env.setQuota({ fiveHourPct: 2.0, weeklyPct: 50, fiveHourReset: now + 3600_000, now: now + 500 });
+    const rootAt2 = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-solo-nar-root',
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 500 });
+    assert.equal(rootAt2.injectSteps?.length, 1);
+    assert.match(rootAt2.injectSteps[0].systemMessage.systemMessage, /强收尾/);
+    const rootHardEvent = readEvents({ dataDir: env.dataDir }).find(
+      (e) => e.conversationId === 'c-solo-nar-root' && e.rule === 'quota_hard_wind_down'
+    );
+    assert.equal(rootHardEvent?.target, '单会话强收尾');
+
+    // 6) Major-9: 存在活跃业务 worker 且 5h=4% 软冻结区时，narrator 收到预警静默刹车且事件 target === 'narrator 预警静默'
+    env.addChild('c-active-root', '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    env.addChild('c-active-impl', 'worker-core', 'c-active-root', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    env.addChild('c-active-nar', 'narrator', 'c-active-root', 0, 'CASCADE_RUN_STATUS_IDLE');
+    env.setQuota({ fiveHourPct: 4.0, weeklyPct: 50, fiveHourReset: now + 7200_000, now: now + 600 });
+
+    const narSoftPre = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-active-nar',
+      invocationNum: 0,
+      lastUserInput: 'observe'
+    }, { ...env, now: now + 600 });
+    assert.equal(narSoftPre.injectSteps?.length, 1);
+    assert.match(narSoftPre.injectSteps[0].systemMessage.systemMessage, /narrator 叙事观察员/);
+    const narSoftEvent = readEvents({ dataDir: env.dataDir }).find(
+      (e) => e.conversationId === 'c-active-nar' && e.rule === 'quota_child_soft_brake'
+    );
+    assert.equal(narSoftEvent?.target, 'narrator 预警静默');
+  } finally {
+    env.cleanup();
+  }
+});

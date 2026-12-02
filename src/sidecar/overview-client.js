@@ -785,6 +785,194 @@
   }
 
   let cachedStore = null;
+  let lastActiveInteractionEl = null;
+
+  function isElementConnected(el) {
+    if (!el || typeof el !== 'object') return false;
+    if (typeof el.isConnected === 'boolean') return el.isConnected;
+    let cur = el;
+    let hops = 0;
+    while (cur && hops < 64) {
+      if (typeof document !== 'undefined' && (cur === document.body || cur === document.documentElement)) {
+        return true;
+      }
+      cur = cur.parentNode || null;
+      hops += 1;
+    }
+    return false;
+  }
+
+  function isElementLikelyVisible(el) {
+    if (!el || typeof el !== 'object') return false;
+    if (el.hidden === true) return false;
+    if (typeof getComputedStyle === 'function') {
+      try {
+        const cs = getComputedStyle(el);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      } catch {
+        // 忽略样式读取异常
+      }
+    }
+    if (typeof el.getBoundingClientRect === 'function') {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect && typeof rect.width === 'number' && typeof rect.height === 'number') {
+          if (rect.width <= 0 && rect.height <= 0) return false;
+        }
+      } catch {
+        // 忽略布局测量异常
+      }
+    }
+    return true;
+  }
+
+  function computeRefToLcaDepth(refNode, cand) {
+    if (!refNode || !cand) return Infinity;
+    if (refNode === cand) return 0;
+    const refDepths = new Map();
+    let cur = refNode;
+    let d = 0;
+    while (cur && d < 128) {
+      refDepths.set(cur, d);
+      cur = cur.parentNode || null;
+      d += 1;
+    }
+    cur = cand;
+    let hops = 0;
+    while (cur && hops < 128) {
+      if (refDepths.has(cur)) {
+        return refDepths.get(cur);
+      }
+      cur = cur.parentNode || null;
+      hops += 1;
+    }
+    return Infinity;
+  }
+
+  const CONV_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+
+  function pickValidConvId(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    return CONV_ID_RE.test(trimmed) ? trimmed : '';
+  }
+
+  function extractConversationIdFromNodeFiber(el) {
+    if (!el || typeof el !== 'object') return '';
+    let fiber = null;
+    try {
+      const keys = Object.keys(el);
+      for (let i = 0; i < keys.length; i++) {
+        if (keys[i].startsWith('__reactFiber$')) {
+          fiber = el[keys[i]];
+          break;
+        }
+      }
+    } catch {
+      return '';
+    }
+    let hops = 0;
+    while (fiber && hops < 48) {
+      const props = fiber.memoizedProps;
+      if (props && typeof props === 'object') {
+        const direct = pickValidConvId(props.conversationId || props.trajectoryId || props.cascadeId);
+        if (direct) return direct;
+        const val = props.value;
+        if (val && typeof val === 'object') {
+          const fromCtx = pickValidConvId(val.conversationId || val.trajectoryId || val.cascadeId);
+          if (fromCtx) return fromCtx;
+        }
+      }
+      fiber = fiber.return;
+      hops += 1;
+    }
+    return '';
+  }
+
+  function resolveConversationIdForOverview(activeOv) {
+    if (!activeOv) return '';
+    const host = typeof activeOv.closest === 'function'
+      ? activeOv.closest('[data-testid="overview-panel-host"]')
+      : null;
+    const input = host && typeof host.querySelector === 'function'
+      ? host.querySelector('[aria-label="Message input"]')
+      : null;
+    for (const node of [activeOv, host, input]) {
+      const cid = extractConversationIdFromNodeFiber(node);
+      if (cid) return cid;
+    }
+    return '';
+  }
+
+  function queryOverviewCandidates() {
+    if (typeof document === 'undefined') return [];
+    if (typeof document.querySelectorAll === 'function') {
+      try {
+        return Array.from(document.querySelectorAll(OVERVIEW_SELECTOR));
+      } catch {
+        // 回退 querySelector
+      }
+    }
+    if (typeof document.querySelector === 'function') {
+      const one = document.querySelector(OVERVIEW_SELECTOR);
+      return one ? [one] : [];
+    }
+    return [];
+  }
+
+  function getActiveInteractionRef() {
+    if (isElementConnected(lastActiveInteractionEl)) {
+      return lastActiveInteractionEl;
+    }
+    if (typeof document !== 'undefined' && document.activeElement && isElementConnected(document.activeElement)) {
+      if (document.activeElement !== document.body && document.activeElement !== document.documentElement) {
+        return document.activeElement;
+      }
+    }
+    return null;
+  }
+
+  function pickActiveOverviewPanel(preferredHost) {
+    const all = queryOverviewCandidates();
+    if (all.length <= 1) return all[0] || null;
+    const visible = all.filter(isElementLikelyVisible);
+    const pool = visible.length > 0 ? visible : all;
+    if (pool.length === 1) return pool[0];
+
+    let narrowedPool = pool;
+    const refNode = getActiveInteractionRef();
+    if (refNode) {
+      let bestDepth = Infinity;
+      let closest = [];
+      for (const cand of pool) {
+        const depth = computeRefToLcaDepth(refNode, cand);
+        if (depth < bestDepth) {
+          bestDepth = depth;
+          closest = [cand];
+        } else if (depth === bestDepth && Number.isFinite(depth)) {
+          closest.push(cand);
+        }
+      }
+      if (closest.length === 1) return closest[0];
+      if (closest.length > 1) {
+        narrowedPool = closest;
+      }
+    }
+
+    if (preferredHost && narrowedPool.includes(preferredHost)) {
+      return preferredHost;
+    }
+    const pathname = typeof location !== 'undefined' ? String(location.pathname || '') : '';
+    const urlConvId = extractConversationId(pathname);
+    if (urlConvId) {
+      for (const cand of narrowedPool) {
+        if (resolveConversationIdForOverview(cand) === urlConvId) {
+          return cand;
+        }
+      }
+    }
+    return narrowedPool[0];
+  }
 
   function findReduxStore() {
     if (cachedStore && typeof cachedStore.getState === 'function') {
@@ -874,22 +1062,42 @@
     return typeof direct === 'string' ? direct.trim() : '';
   }
 
-  function resolveWorkspaceContext() {
+  function hasSplitPaneHosts() {
+    if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+      return false;
+    }
+    try {
+      return document.querySelectorAll('[data-testid="overview-panel-host"]').length > 1;
+    } catch {
+      return false;
+    }
+  }
+
+  function resolveWorkspaceContext(preferredOverview) {
     const pathname = typeof location !== 'undefined' ? String(location.pathname || '') : '';
-    const conversationId = extractConversationId(pathname);
-    let rawUri = '';
-    if (conversationId) {
-      const store = findReduxStore();
-      if (store) {
-        try {
-          const rootState = store.getState();
-          const summaries = rootState && rootState.trajectorySummaries && rootState.trajectorySummaries.summaries;
-          const summary = summaries && summaries[conversationId];
-          rawUri = extractSummaryWorkspaceUri(summary);
-        } catch {
-          rawUri = '';
-        }
+    let conversationId = extractConversationId(pathname);
+    const allOverviews = queryOverviewCandidates();
+    let summaries = null;
+    const store = findReduxStore();
+    if (store) {
+      try {
+        const rootState = store.getState();
+        summaries = rootState && rootState.trajectorySummaries && rootState.trajectorySummaries.summaries;
+      } catch {
+        summaries = null;
       }
+    }
+    if (allOverviews.length > 1 || (allOverviews.length === 1 && hasSplitPaneHosts())) {
+      const activeOv = preferredOverview || pickActiveOverviewPanel(rootSection && rootSection.parentNode);
+      const paneConvId = resolveConversationIdForOverview(activeOv);
+      if (paneConvId && (!summaries || summaries[paneConvId])) {
+        conversationId = paneConvId;
+      }
+    }
+    let rawUri = '';
+    if (conversationId && summaries) {
+      const summary = summaries[conversationId];
+      rawUri = extractSummaryWorkspaceUri(summary);
     }
     const isSshRemote = detectSshRemote(rawUri);
     const workspaceRoot = isSshRemote ? '' : uriToLocalPath(rawUri);
@@ -2410,7 +2618,7 @@
     }
   }
 
-  function ensureMounted() {
+  function ensureMounted(targetOverview) {
     if (!state.active || typeof document === 'undefined' || typeof document.querySelector !== 'function') {
       return { mounted: false, needsRender: false };
     }
@@ -2418,7 +2626,7 @@
       unmountOverviewSection();
       return { mounted: false, needsRender: false };
     }
-    const overview = document.querySelector(OVERVIEW_SELECTOR);
+    const overview = targetOverview || pickActiveOverviewPanel(rootSection && rootSection.parentNode);
     if (!overview) return { mounted: false, needsRender: false };
 
     ensureStyleInjected();
@@ -2460,7 +2668,8 @@
       state.needsRefresh = true;
     }
 
-    const ctx = resolveWorkspaceContext();
+    const activeOverview = pickActiveOverviewPanel(rootSection && rootSection.parentNode);
+    const ctx = resolveWorkspaceContext(activeOverview);
     const prevWsKey = normalizePathKey(state.workspaceRoot);
     const nextWsKey = normalizePathKey(ctx.workspaceRoot);
     const wsChanged = nextWsKey !== prevWsKey || ctx.isSshRemote !== state.isSshRemote;
@@ -2494,7 +2703,7 @@
       state.needsRefresh = true;
     }
 
-    const { mounted, needsRender } = ensureMounted();
+    const { mounted, needsRender } = ensureMounted(activeOverview);
     if (!mounted) return;
 
     const currentWsKey = normalizePathKey(state.workspaceRoot);
@@ -2529,6 +2738,37 @@
   function onKeyDown(ev) {
     if (ev && ev.key === 'Escape' && (state.wideLogOpen || state.formState)) {
       closeModal();
+    }
+  }
+
+  function isInsideSessionTabsOverlay(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (typeof node.closest === 'function') {
+      try {
+        if (node.closest('[data-tiangong-root="session-tabs-overlay"]')) return true;
+      } catch {
+        // 回退 parentNode 遍历
+      }
+    }
+    let cur = node;
+    let hops = 0;
+    while (cur && hops < 64) {
+      if (typeof cur.getAttribute === 'function' && cur.getAttribute(ROOT_ATTR) === 'session-tabs-overlay') {
+        return true;
+      }
+      cur = cur.parentNode || cur.host || null;
+      hops += 1;
+    }
+    return false;
+  }
+
+  function onDocumentInteract(ev) {
+    if (!state.active || !ev || !ev.target) return;
+    if (modalBackdrop && isDescendantOrSelf(modalBackdrop, ev.target)) return;
+    if (isInsideSessionTabsOverlay(ev.target)) return;
+    lastActiveInteractionEl = ev.target;
+    if (queryOverviewCandidates().length > 1) {
+      scheduleSync();
     }
   }
 
@@ -2588,6 +2828,11 @@
       window.removeEventListener('popstate', onPopState);
       window.removeEventListener('keydown', onKeyDown);
     }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('pointerdown', onDocumentInteract, true);
+      document.removeEventListener('focusin', onDocumentInteract, true);
+    }
+    lastActiveInteractionEl = null;
     restoreHistory();
 
     for (const cleanup of cleanupListeners) {
@@ -2679,6 +2924,10 @@
     window.addEventListener('popstate', onPopState);
     window.addEventListener('keydown', onKeyDown);
   }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('pointerdown', onDocumentInteract, true);
+    document.addEventListener('focusin', onDocumentInteract, true);
+  }
 
   if (typeof MutationObserver === 'function' && typeof document !== 'undefined') {
     const target = document.body || document.documentElement;
@@ -2697,7 +2946,8 @@
     if (!state.active) return;
     runSyncListeners();
     if (state.clientSettings.enabled === false) return;
-    const ctx = resolveWorkspaceContext();
+    const activeOverview = pickActiveOverviewPanel(rootSection && rootSection.parentNode);
+    const ctx = resolveWorkspaceContext(activeOverview);
     const currentWsKey = normalizePathKey(state.workspaceRoot);
     const ctxWsKey = normalizePathKey(ctx.workspaceRoot);
     const contextDrifted =
@@ -2705,7 +2955,7 @@
       ctxWsKey !== currentWsKey ||
       ctx.isSshRemote !== state.isSshRemote;
     const needWorkspace = !state.workspaceRoot && !state.isSshRemote;
-    const detached = !rootSection || !rootSection.parentNode;
+    const detached = !rootSection || !isElementConnected(rootSection) || Boolean(activeOverview && rootSection.parentNode !== activeOverview);
     const canLoad = Boolean(!state.isSshRemote && currentWsKey);
     const isLoadingCurrent = state.loading && state.loadingWorkspaceKey === currentWsKey;
     const needInitialLoad = canLoad && !isLoadingCurrent && (

@@ -580,7 +580,7 @@ export interface InsightsFleetRequest {
   forceRefresh?: boolean;
 }
 
-export type FleetMemberKind = 'root' | 'swarm_worker' | 'subagent' | 'monitor';
+export type FleetMemberKind = 'root' | 'swarm_worker' | 'subagent' | 'monitor' | 'narrator';
 
 export interface FleetMemberNode {
   conversationId: string;

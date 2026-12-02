@@ -382,6 +382,11 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   let observedPlacementNodes = new Set();
   let mediaQueryList = null;
   let mediaQueryListener = null;
+  let lastActiveInteractionEl = null;
+  let activeAnchorEl = null;
+  let activeOverviewHostEl = null;
+  let activeOverviewPanelEl = null;
+  let internalDragActive = false;
 
   const tabBarControls = {
     primary: null,
@@ -1233,6 +1238,205 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     }
   }
 
+  function isNodeConnected(el) {
+    if (!el || typeof el !== 'object') return false;
+    if (typeof el.isConnected === 'boolean') return el.isConnected;
+    const doc = getDoc();
+    let cur = el;
+    let hops = 0;
+    while (cur && hops < 64) {
+      if (doc && (cur === doc.body || cur === doc.documentElement)) return true;
+      cur = cur.parentNode || null;
+      hops += 1;
+    }
+    return false;
+  }
+
+  function isElementLikelyVisible(el) {
+    if (!el || typeof el !== 'object') return false;
+    if (el.hidden === true) return false;
+    if (typeof getComputedStyle === 'function') {
+      try {
+        const cs = getComputedStyle(el);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+      } catch {
+        // 忽略样式读取异常
+      }
+    }
+    if (typeof el.getBoundingClientRect === 'function') {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect && typeof rect.width === 'number' && typeof rect.height === 'number') {
+          if (rect.width <= 0 && rect.height <= 0) return false;
+        }
+      } catch {
+        // 忽略布局测量异常
+      }
+    }
+    return true;
+  }
+
+  function computeRefToLcaDepth(refNode, cand) {
+    if (!refNode || !cand) return Infinity;
+    if (refNode === cand) return 0;
+    const refDepths = new Map();
+    let cur = refNode;
+    let d = 0;
+    while (cur && d < 128) {
+      refDepths.set(cur, d);
+      cur = cur.parentNode || null;
+      d += 1;
+    }
+    cur = cand;
+    let hops = 0;
+    while (cur && hops < 128) {
+      if (refDepths.has(cur)) return refDepths.get(cur);
+      cur = cur.parentNode || null;
+      hops += 1;
+    }
+    return Infinity;
+  }
+
+  function queryAllCandidates(doc, selector) {
+    if (!doc) return [];
+    if (typeof doc.querySelectorAll === 'function') {
+      try {
+        return Array.from(doc.querySelectorAll(selector));
+      } catch {
+        // 回退 querySelector
+      }
+    }
+    if (typeof doc.querySelector === 'function') {
+      const one = doc.querySelector(selector);
+      return one ? [one] : [];
+    }
+    return [];
+  }
+
+  function hasSplitPanes(doc) {
+    if (!doc) return false;
+    if (queryAllCandidates(doc, '[data-testid="overview-panel-host"]').length > 1) return true;
+    if (queryAllCandidates(doc, '[data-testid="overview-panel"]').length > 1) return true;
+    for (const sel of TITLEBAR_ANCHORS) {
+      if (queryAllCandidates(doc, sel).length > 1) return true;
+    }
+    return false;
+  }
+
+  function getActiveInteractionRef(doc) {
+    if (isNodeConnected(lastActiveInteractionEl)) {
+      return lastActiveInteractionEl;
+    }
+    if (doc && doc.activeElement && isNodeConnected(doc.activeElement)) {
+      if (doc.activeElement !== doc.body && doc.activeElement !== doc.documentElement) {
+        return doc.activeElement;
+      }
+    }
+    return null;
+  }
+
+  const CONV_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
+
+  function pickValidConvId(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    return CONV_ID_RE.test(trimmed) ? trimmed : '';
+  }
+
+  function extractConversationIdFromNodeFiber(el) {
+    if (!el || typeof el !== 'object') return '';
+    let fiber = null;
+    try {
+      const keys = Object.keys(el);
+      for (let i = 0; i < keys.length; i++) {
+        if (keys[i].startsWith('__reactFiber$')) {
+          fiber = el[keys[i]];
+          break;
+        }
+      }
+    } catch {
+      return '';
+    }
+    let hops = 0;
+    while (fiber && hops < 48) {
+      const props = fiber.memoizedProps;
+      if (props && typeof props === 'object') {
+        const direct = pickValidConvId(props.conversationId || props.trajectoryId || props.cascadeId);
+        if (direct) return direct;
+        const val = props.value;
+        if (val && typeof val === 'object') {
+          const fromCtx = pickValidConvId(val.conversationId || val.trajectoryId || val.cascadeId);
+          if (fromCtx) return fromCtx;
+        }
+      }
+      fiber = fiber.return;
+      hops += 1;
+    }
+    return '';
+  }
+
+  function resolveCandidateConvId(cand) {
+    if (!cand || typeof cand !== 'object') return '';
+    const direct = extractConversationIdFromNodeFiber(cand);
+    if (direct) return direct;
+    if (typeof cand.querySelector === 'function') {
+      const ov = cand.querySelector('[data-testid="overview-panel"]');
+      const ovId = extractConversationIdFromNodeFiber(ov);
+      if (ovId) return ovId;
+      const inp = cand.querySelector('[aria-label="Message input"]');
+      const inpId = extractConversationIdFromNodeFiber(inp);
+      if (inpId) return inpId;
+    }
+    if (typeof cand.closest === 'function') {
+      const host = cand.closest('[data-testid="overview-panel-host"]');
+      if (host && host !== cand) {
+        const hostId = extractConversationIdFromNodeFiber(host);
+        if (hostId) return hostId;
+      }
+    }
+    return '';
+  }
+
+  function pickBestSplitCandidate(candidates, refNode, preferredNode) {
+    if (!Array.isArray(candidates) || candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0];
+    const visible = candidates.filter(isElementLikelyVisible);
+    const pool = visible.length > 0 ? visible : candidates;
+    if (pool.length === 1) return pool[0];
+
+    let narrowedPool = pool;
+    if (refNode) {
+      let bestDepth = Infinity;
+      let closest = [];
+      for (const cand of pool) {
+        const depth = computeRefToLcaDepth(refNode, cand);
+        if (depth < bestDepth) {
+          bestDepth = depth;
+          closest = [cand];
+        } else if (depth === bestDepth && Number.isFinite(depth)) {
+          closest.push(cand);
+        }
+      }
+      if (closest.length === 1) return closest[0];
+      if (closest.length > 1) {
+        narrowedPool = closest;
+      }
+    }
+    if (preferredNode && narrowedPool.includes(preferredNode)) {
+      return preferredNode;
+    }
+    const pathname = typeof location !== 'undefined' ? String(location.pathname || '') : '';
+    const urlConvId = extractConversationId(pathname);
+    if (urlConvId) {
+      for (const cand of narrowedPool) {
+        if (resolveCandidateConvId(cand) === urlConvId) {
+          return cand;
+        }
+      }
+    }
+    return narrowedPool[0];
+  }
+
   function unmountTabbar() {
     if (tabbarEl && typeof tabbarEl.remove === 'function') {
       tabbarEl.remove();
@@ -1240,6 +1444,9 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     if (fallbackBarEl && typeof fallbackBarEl.remove === 'function') {
       fallbackBarEl.remove();
     }
+    activeAnchorEl = null;
+    activeOverviewHostEl = null;
+    activeOverviewPanelEl = null;
     tabbarMode = 'none';
   }
 
@@ -1247,16 +1454,20 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     const doc = getDoc();
     if (!doc || typeof doc.querySelector !== 'function') return;
 
+    const refNode = getActiveInteractionRef(doc);
     let anchor = null;
     for (const sel of TITLEBAR_ANCHORS) {
-      const candidate = doc.querySelector(sel);
-      if (candidate && candidate.parentElement && !isDescendantOrSelf(overlayEl, candidate)) {
-        anchor = candidate;
-        break;
+      const candidates = queryAllCandidates(doc, sel).filter(
+        (cand) => cand && cand.parentElement && !isDescendantOrSelf(overlayEl, cand)
+      );
+      if (candidates.length > 0) {
+        anchor = pickBestSplitCandidate(candidates, refNode, activeAnchorEl);
+        if (anchor) break;
       }
     }
 
     if (anchor && anchor.parentElement) {
+      activeAnchorEl = anchor;
       if (fallbackBarEl && typeof fallbackBarEl.remove === 'function') {
         fallbackBarEl.remove();
       }
@@ -1272,12 +1483,19 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       return;
     }
 
+    activeAnchorEl = null;
     if (tabbarEl && typeof tabbarEl.remove === 'function') {
       tabbarEl.remove();
     }
 
-    const overviewPanel = doc.querySelector('[data-testid="overview-panel"]');
+    const overviewCandidates = queryAllCandidates(doc, '[data-testid="overview-panel"]');
+    const overviewPanel = pickBestSplitCandidate(
+      overviewCandidates,
+      refNode,
+      fallbackBarEl && fallbackBarEl.parentNode
+    );
     if (overviewPanel) {
+      activeOverviewPanelEl = overviewPanel;
       if (!tabBarControls.fallback) {
         tabBarControls.fallback = buildTabbarDom(true);
         fallbackBarEl = tabBarControls.fallback.bar;
@@ -1322,6 +1540,16 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   function computeTitlebarBottomPx() {
     const doc = getDoc();
     if (!doc || typeof doc.querySelector !== 'function') return 44;
+    if (activeAnchorEl && isNodeConnected(activeAnchorEl) && typeof activeAnchorEl.getBoundingClientRect === 'function') {
+      try {
+        const rect = activeAnchorEl.getBoundingClientRect();
+        if (rect.bottom >= 24 && rect.bottom <= 96) {
+          return Math.round(rect.bottom + 4);
+        }
+      } catch {
+        // 忽略测量异常
+      }
+    }
     for (const sel of TITLEBAR_ANCHORS) {
       const anchor = doc.querySelector(sel);
       if (anchor && typeof anchor.getBoundingClientRect === 'function') {
@@ -1379,9 +1607,14 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       return;
     }
     const doc = getDoc();
+    const fallbackOverview = (!hasSplitPanes(doc) && doc && doc.querySelector)
+      ? doc.querySelector('[data-testid="overview-panel"]')
+      : null;
     const candidates = Array.from(new Set([
       targetParent,
-      doc && doc.querySelector ? doc.querySelector('[data-testid="overview-panel"]') : null,
+      activeOverviewPanelEl && isNodeConnected(activeOverviewPanelEl)
+        ? activeOverviewPanelEl
+        : fallbackOverview,
       doc && doc.querySelector ? doc.querySelector('[data-testid="sidebar-navigation-items"]') : null
     ].filter(Boolean)));
     const same = candidates.length === observedPlacementNodes.size &&
@@ -1402,32 +1635,66 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     }
   }
 
+  function isOverviewBelongingToOtherHost(ov, focusedHost, hostCandidates) {
+    if (!ov || !focusedHost || !Array.isArray(hostCandidates) || hostCandidates.length <= 1) {
+      return false;
+    }
+    if (isDescendantOrSelf(focusedHost, ov)) return false;
+    const focusedDepth = computeRefToLcaDepth(ov, focusedHost);
+    for (const h of hostCandidates) {
+      if (!h || h === focusedHost) continue;
+      if (isDescendantOrSelf(h, ov)) return true;
+      if (computeRefToLcaDepth(ov, h) < focusedDepth) return true;
+    }
+    return false;
+  }
+
   function resolveOverlayTarget() {
     const doc = getDoc();
     if (!doc || typeof doc.querySelector !== 'function') {
       return { parent: null, mode: 'none', fixedBounds: null, rightReservePx: 0 };
     }
-    const hostEl = doc.querySelector('[data-testid="overview-panel-host"]');
-    const overviewEl = doc.querySelector('[data-testid="overview-panel"]');
+    const paneRef = (activeAnchorEl && isNodeConnected(activeAnchorEl))
+      ? activeAnchorEl
+      : ((tabbarEl && isNodeConnected(tabbarEl)) ? tabbarEl : getActiveInteractionRef(doc));
+    const hostCandidates = queryAllCandidates(doc, '[data-testid="overview-panel-host"]');
+    const overviewCandidates = queryAllCandidates(doc, '[data-testid="overview-panel"]');
+    const hostEl = pickBestSplitCandidate(
+      hostCandidates,
+      paneRef,
+      activeOverviewHostEl
+    );
+    activeOverviewHostEl = hostEl || null;
+    const hostOverview = hostEl && typeof hostEl.querySelector === 'function'
+      ? hostEl.querySelector('[data-testid="overview-panel"]')
+      : null;
+    const eligibleOverviews = hostEl
+      ? overviewCandidates.filter((ov) => !isOverviewBelongingToOtherHost(ov, hostEl, hostCandidates))
+      : overviewCandidates;
+    const overviewEl = hostOverview || pickBestSplitCandidate(
+      eligibleOverviews,
+      paneRef,
+      activeOverviewPanelEl
+    );
+    activeOverviewPanelEl = overviewEl || null;
 
     if (hostEl) {
       let target = hostEl;
       let rightReservePx = 0;
 
-      if (overviewEl && isDescendantOrSelf(hostEl, overviewEl)) {
+      if (!overviewEl || isDescendantOrSelf(hostEl, overviewEl)) {
         const directChildren = hostEl.children && typeof hostEl.children.length === 'number'
           ? Array.from(hostEl.children)
           : [];
         const nonOverview = directChildren.filter((c) => (
           c &&
           c.nodeType === 1 &&
-          c !== overviewEl &&
-          !isDescendantOrSelf(c, overviewEl) &&
+          (!overviewEl || (c !== overviewEl && !isDescendantOrSelf(c, overviewEl))) &&
           !c.hasAttribute?.(ROOT_ATTR)
         ));
         if (nonOverview.length === 1) {
           target = nonOverview[0];
-        } else if (typeof hostEl.getBoundingClientRect === 'function') {
+        } else if (overviewEl && typeof hostEl.getBoundingClientRect === 'function') {
           rightReservePx = computeOverviewReserveRightPx(overviewEl, hostEl.getBoundingClientRect());
         }
       } else if (overviewEl && typeof hostEl.getBoundingClientRect === 'function') {
@@ -1474,6 +1741,14 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     };
   }
 
+  function onOverlayDragStart() {
+    internalDragActive = true;
+  }
+
+  function onOverlayDragEnd() {
+    internalDragActive = false;
+  }
+
   function ensureOverlayShell() {
     const doc = getDoc();
     if (!doc) return;
@@ -1483,6 +1758,11 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       overlayEl.setAttribute('data-testid', 'tiangong-session-tabs-overlay');
       overlayEl.className = 'tg-ctx-overlay-host';
       overlayEl.style.display = 'none';
+      if (typeof overlayEl.addEventListener === 'function') {
+        overlayEl.addEventListener('dragstart', onOverlayDragStart);
+        overlayEl.addEventListener('dragend', onOverlayDragEnd);
+        overlayEl.addEventListener('drop', onOverlayDragEnd);
+      }
 
       shadowRoot = typeof overlayEl.attachShadow === 'function'
         ? overlayEl.attachShadow({ mode: 'open' })
@@ -1731,6 +2011,12 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     detachPlacementResizeObserver();
     closePreviewDrawer();
     unmountActiveSubviews();
+    if (overlayEl && typeof overlayEl.removeEventListener === 'function') {
+      overlayEl.removeEventListener('dragstart', onOverlayDragStart);
+      overlayEl.removeEventListener('dragend', onOverlayDragEnd);
+      overlayEl.removeEventListener('drop', onOverlayDragEnd);
+    }
+    internalDragActive = false;
     if (overlayEl && typeof overlayEl.remove === 'function') {
       overlayEl.remove();
     }
@@ -2281,6 +2567,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     renderTabbarState();
 
     if (activeTab === 'chat') {
+      internalDragActive = false;
       detachPlacementResizeObserver();
       if (overlayEl) {
         overlayEl.style.display = 'none';
@@ -2310,12 +2597,94 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     fleetPendingRefresh = false;
   }
 
+  function isRefScopedToCandidate(candidates, selected, refNode) {
+    if (!refNode || !selected || !isNodeConnected(refNode)) return false;
+    if (isDescendantOrSelf(selected, refNode)) return true;
+    const list = Array.isArray(candidates) ? candidates : [];
+    const visible = list.filter(isElementLikelyVisible);
+    const pool = visible.length > 0 ? visible : list;
+    if (pool.length <= 1) return false;
+    const selectedDepth = computeRefToLcaDepth(refNode, selected);
+    if (!Number.isFinite(selectedDepth)) return false;
+    for (const cand of pool) {
+      if (cand === selected) continue;
+      if (computeRefToLcaDepth(refNode, cand) <= selectedDepth) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function syncSessionTabs(rawSettingsOverride) {
     if (disposed) return;
     settingsState = readInsightsSettingsFromClient(rawSettingsOverride);
 
     const pathname = typeof location !== 'undefined' ? String(location.pathname || '') : '';
-    const nextConvId = extractConversationId(pathname);
+    let nextConvId = extractConversationId(pathname);
+    const doc = getDoc();
+    if (doc && hasSplitPanes(doc)) {
+      const connectedAnchor = activeAnchorEl && isNodeConnected(activeAnchorEl) ? activeAnchorEl : null;
+      const paneRef = getActiveInteractionRef(doc) || connectedAnchor;
+      const hostCandidates = queryAllCandidates(doc, '[data-testid="overview-panel-host"]');
+      const overviewCandidates = queryAllCandidates(doc, '[data-testid="overview-panel"]');
+      const focusedHost = pickBestSplitCandidate(
+        hostCandidates,
+        paneRef,
+        activeOverviewHostEl
+      );
+      activeOverviewHostEl = focusedHost || null;
+      const hostOverview = focusedHost && typeof focusedHost.querySelector === 'function'
+        ? focusedHost.querySelector('[data-testid="overview-panel"]')
+        : null;
+      const eligibleOverviews = focusedHost
+        ? overviewCandidates.filter((ov) => !isOverviewBelongingToOtherHost(ov, focusedHost, hostCandidates))
+        : overviewCandidates;
+      const focusedOverview = hostOverview || pickBestSplitCandidate(
+        eligibleOverviews,
+        paneRef,
+        activeOverviewPanelEl
+      );
+      activeOverviewPanelEl = focusedOverview || null;
+      const hostInput = focusedHost && typeof focusedHost.querySelector === 'function'
+        ? focusedHost.querySelector('[aria-label="Message input"]')
+        : null;
+      const probes = [focusedHost, hostOverview || focusedOverview, hostInput];
+      if (
+        isRefScopedToCandidate(hostCandidates, focusedHost, paneRef) ||
+        isRefScopedToCandidate(eligibleOverviews, focusedOverview, paneRef)
+      ) {
+        probes.push(paneRef);
+      }
+      if (
+        connectedAnchor &&
+        !probes.includes(connectedAnchor) &&
+        (
+          (!focusedHost && !focusedOverview) ||
+          isRefScopedToCandidate(hostCandidates, focusedHost, connectedAnchor) ||
+          isRefScopedToCandidate(eligibleOverviews, focusedOverview, connectedAnchor)
+        )
+      ) {
+        probes.push(connectedAnchor);
+      }
+      let paneConvId = '';
+      for (const probe of probes) {
+        paneConvId = extractConversationIdFromNodeFiber(probe);
+        if (paneConvId) break;
+      }
+      if (paneConvId && (liveMap.size === 0 || liveMap.has(paneConvId))) {
+        nextConvId = paneConvId;
+      }
+    } else if (doc) {
+      if (activeAnchorEl && !isNodeConnected(activeAnchorEl)) {
+        activeAnchorEl = null;
+      }
+      if (activeOverviewHostEl && !isNodeConnected(activeOverviewHostEl)) {
+        activeOverviewHostEl = null;
+      }
+      if (activeOverviewPanelEl && !isNodeConnected(activeOverviewPanelEl)) {
+        activeOverviewPanelEl = null;
+      }
+    }
     const convChanged = nextConvId !== currentConversationId;
 
     if (!settingsState.enabled || !nextConvId) {
@@ -2381,6 +2750,127 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     updateOverlayPlacement();
   }
 
+  function isInsideDevServersModal(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (typeof node.closest === 'function') {
+      try {
+        if (node.closest('[data-tiangong-root="dev-servers-modal"]')) return true;
+      } catch {
+        // 回退 parentNode 遍历
+      }
+    }
+    let cur = node;
+    let hops = 0;
+    while (cur && hops < 64) {
+      if (typeof cur.getAttribute === 'function' && cur.getAttribute(ROOT_ATTR) === 'dev-servers-modal') {
+        return true;
+      }
+      cur = cur.parentNode || cur.host || null;
+      hops += 1;
+    }
+    return false;
+  }
+
+  function isEventInsideOverlay(event) {
+    if (!overlayEl || !event) return false;
+    const target = event.target;
+    if (target === overlayEl || isDescendantOrSelf(overlayEl, target)) {
+      return true;
+    }
+    if (typeof event.composedPath === 'function') {
+      try {
+        const path = event.composedPath();
+        if (Array.isArray(path) && path.includes(overlayEl)) {
+          return true;
+        }
+      } catch {
+        // 忽略 composedPath 异常
+      }
+    }
+    return false;
+  }
+
+  function isOwnTabbarTarget(node) {
+    return Boolean(
+      (tabbarEl && isDescendantOrSelf(tabbarEl, node)) ||
+      (fallbackBarEl && isDescendantOrSelf(fallbackBarEl, node))
+    );
+  }
+
+  function isRefUniquelyScopedInList(candidates, refNode) {
+    if (!refNode || !Array.isArray(candidates) || candidates.length <= 1) return false;
+    const visible = candidates.filter(isElementLikelyVisible);
+    const pool = visible.length > 0 ? visible : candidates;
+    if (pool.length <= 1) return false;
+    let bestDepth = Infinity;
+    let count = 0;
+    for (const cand of pool) {
+      const depth = computeRefToLcaDepth(refNode, cand);
+      if (depth < bestDepth) {
+        bestDepth = depth;
+        count = 1;
+      } else if (depth === bestDepth && Number.isFinite(depth)) {
+        count += 1;
+      }
+    }
+    return Number.isFinite(bestDepth) && count === 1;
+  }
+
+  function isTargetScopedToAnySplitPane(doc, target) {
+    if (!doc || !target || !isNodeConnected(target)) return false;
+    if (isRefUniquelyScopedInList(queryAllCandidates(doc, '[data-testid="overview-panel-host"]'), target)) {
+      return true;
+    }
+    if (isRefUniquelyScopedInList(queryAllCandidates(doc, '[data-testid="overview-panel"]'), target)) {
+      return true;
+    }
+    for (const sel of TITLEBAR_ANCHORS) {
+      const anchors = queryAllCandidates(doc, sel).filter(
+        (cand) => cand && cand.parentElement && !isDescendantOrSelf(overlayEl, cand)
+      );
+      if (isRefUniquelyScopedInList(anchors, target)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function onDocumentInteract(event) {
+    if (disposed || !event || !event.target) return;
+    if (event.type === 'pointerdown') {
+      internalDragActive = false;
+    }
+    if (overlayEl && isDescendantOrSelf(overlayEl, event.target)) return;
+    if (isOwnTabbarTarget(event.target)) return;
+    if (isInsideDevServersModal(event.target)) return;
+    const doc = getDoc();
+    if (doc && hasSplitPanes(doc)) {
+      if (!isTargetScopedToAnySplitPane(doc, event.target)) return;
+      lastActiveInteractionEl = event.target;
+      syncSessionTabs();
+      return;
+    }
+    lastActiveInteractionEl = event.target;
+  }
+
+  function onWindowDragStart(event) {
+    if (disposed) return;
+    internalDragActive = isEventInsideOverlay(event);
+  }
+
+  function onWindowDragEnter(event) {
+    if (disposed || activeTab === 'chat' || internalDragActive || !overlayEl || !event) return;
+    if (isEventInsideOverlay(event)) {
+      // 适配 Antigravity v2.37.0 侧栏拖拽会话/链接进输入框：外部拖入进入覆层时自动切回对话避免遮挡
+      closePreviewDrawer();
+      setActiveTab('chat');
+    }
+  }
+
+  function onWindowDragEnd() {
+    internalDragActive = false;
+  }
+
   const nativeUnsubs = [];
   function trackNativeUnsub(unsub) {
     if (typeof unsub === 'function') nativeUnsubs.push(unsub);
@@ -2420,7 +2910,21 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('keydown', onWindowKeyDown);
       window.removeEventListener('resize', onWindowResize);
+      window.removeEventListener('dragstart', onWindowDragStart, true);
+      window.removeEventListener('dragenter', onWindowDragEnter, true);
+      window.removeEventListener('dragend', onWindowDragEnd, true);
+      window.removeEventListener('drop', onWindowDragEnd, true);
     }
+    const docForCleanup = getDoc();
+    if (docForCleanup && typeof docForCleanup.removeEventListener === 'function') {
+      docForCleanup.removeEventListener('pointerdown', onDocumentInteract, true);
+      docForCleanup.removeEventListener('focusin', onDocumentInteract, true);
+    }
+    lastActiveInteractionEl = null;
+    activeAnchorEl = null;
+    activeOverviewHostEl = null;
+    activeOverviewPanelEl = null;
+    internalDragActive = false;
 
     if (typeof unsubHostEvents === 'function') {
       try {
@@ -2519,9 +3023,17 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('keydown', onWindowKeyDown);
     window.addEventListener('resize', onWindowResize);
+    window.addEventListener('dragstart', onWindowDragStart, true);
+    window.addEventListener('dragenter', onWindowDragEnter, true);
+    window.addEventListener('dragend', onWindowDragEnd, true);
+    window.addEventListener('drop', onWindowDragEnd, true);
   }
 
   const doc = getDoc();
+  if (doc && typeof doc.addEventListener === 'function') {
+    doc.addEventListener('pointerdown', onDocumentInteract, true);
+    doc.addEventListener('focusin', onDocumentInteract, true);
+  }
   if (typeof MutationObserver === 'function' && doc && doc.documentElement) {
     themeObserver = new MutationObserver(() => {
       syncOverlayTheme();

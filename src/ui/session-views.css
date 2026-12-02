@@ -2880,6 +2880,18 @@
   border-color: color-mix(in srgb, var(--tg-tone-amber) 45%, var(--tg-v-border));
 }
 
+.tg-fleet-badge.is-narrator {
+  color: var(--tg-tone-cyan);
+  border-color: color-mix(in srgb, var(--tg-tone-cyan) 45%, var(--tg-v-border));
+}
+
+.tg-fleet-scope-hint {
+  margin-block-start: 2px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--tg-v-muted);
+}
+
 .tg-fleet-badge.is-self {
   color: var(--tg-v-primary);
   border-color: color-mix(in srgb, var(--tg-v-primary) 50%, var(--tg-v-border));

@@ -729,6 +729,30 @@ test('fleet-view R1 回归: m1 边过滤与循环父链 root 防反向 spawn 边
     const dotFleet = readSessionFleet('.', { dataDir, appDataDir: appRoot, now });
     assert.equal(dotFleet.found, false);
     assert.deepEqual(dotFleet.members, []);
+
+    // v2.37.0 兼容：narrator 系统角色应归类为 narrator 而非普通 swarm_worker
+    createSummaryDb(appRoot, [
+      {
+        conversation_id: 'nar-root',
+        title: '带叙事员的编队',
+        last_modified_time: '2026-12-01T18:00:00Z'
+      },
+      {
+        conversation_id: 'nar-1',
+        agent_name: 'narrator-1',
+        parent_conversation_id: 'nar-root',
+        last_modified_time: '2026-12-01T18:00:01Z'
+      }
+    ]);
+    const narFleet = readSessionFleet('nar-root', { dataDir, appDataDir: appRoot, now });
+    assert.equal(narFleet.found, true);
+    const narNode = narFleet.members.find((m) => m.conversationId === 'nar-1');
+    assert.equal(narNode?.kind, 'narrator');
+    assert.equal(
+      narFleet.edges.find((e) => e.kind === 'spawn' && e.toId === 'nar-1')?.label,
+      'narrator',
+      'narrator 派生边 label 必须为 narrator'
+    );
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(appRoot, { recursive: true, force: true });

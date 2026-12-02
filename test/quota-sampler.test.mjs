@@ -109,6 +109,192 @@ test('parseUserStatusFallbackResponse: 从 GetUserStatus 过滤 3P 并取最严 
   assert.equal(buckets[0].fraction, 0.35);
 });
 
+test('parseUserStatusFallbackResponse: v2.37.0 升级锁定模型不得污染余额，全耗尽仍识别 0%', () => {
+  const now = Date.parse('2026-11-30T09:00:00Z');
+  const buckets = parseUserStatusFallbackResponse({
+    userStatus: {
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          {
+            label: 'Gemini 4 Neon (XHigh)',
+            modelId: 'gemini-4-neon-xhigh',
+            requiresUpgrade: true,
+            quotaInfo: { resetTime: '2026-11-30T12:00:00Z' }
+          },
+          {
+            label: 'Gemini 4 Carbon (High)',
+            modelId: 'gemini-4-carbon-high',
+            disabled: true,
+            quotaInfo: { remainingFraction: 0, resetTime: '2026-11-30T12:00:00Z' }
+          },
+          {
+            // 未带升级标志但缺省 remainingFraction 的灰色模型，不得覆盖同窗口显式正余额
+            label: 'Orchestrator (Neon)',
+            modelId: 'gemini-pro-orchestrator-neon',
+            quotaInfo: { resetTime: '2026-11-30T12:00:00Z' }
+          },
+          {
+            label: 'Gemini 4 Hydrogen (High)',
+            modelId: 'gemini-4-hydrogen-high',
+            quotaInfo: { remainingFraction: 0.68, resetTime: '2026-11-30T12:00:00Z' }
+          }
+        ]
+      }
+    }
+  }, { now });
+
+  assert.equal(buckets.length, 1);
+  assert.equal(buckets[0].id, 'tiangong::gemini-5h');
+  assert.equal(buckets[0].fraction, 0.68);
+
+  // 当所有可用模型都省略 remainingFraction 且带未来 resetTime 时，仍按 Protobuf3 零值省略识别为 0%
+  const exhausted = parseUserStatusFallbackResponse({
+    userStatus: {
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          {
+            label: 'Gemini 4 Hydrogen (High)',
+            modelId: 'gemini-4-hydrogen-high',
+            quotaInfo: { resetTime: '2026-11-30T12:00:00Z' }
+          }
+        ]
+      }
+    }
+  }, { now });
+  assert.equal(exhausted.length, 1);
+  assert.equal(exhausted[0].fraction, 0);
+});
+
+test('parseUserStatusFallbackResponse R1 回归: 状态字符串边界正则防误杀、短路消除、显式 0 压过正余额与 5h/weekly 混排', () => {
+  const now = Date.parse('2026-11-30T09:00:00Z');
+  const reset5h = '2026-11-30T12:00:00Z';
+  const resetWeekly = '2026-12-06T12:00:00Z';
+
+  // 1) MODEL_ACCESS_STATUS_UNLOCKED / PLAN_UPGRADED / NO_UPGRADE_REQUIRED 均不得被误过滤（先独立单候选校验防遮蔽，再测合并取最小值）
+  const unlockedSingleCases = [
+    {
+      label: 'Gemini 4 Neon (XHigh)',
+      modelId: 'gemini-4-neon-xhigh',
+      accessStatus: 'MODEL_ACCESS_STATUS_UNLOCKED',
+      quotaInfo: { remainingFraction: 0.52, resetTime: reset5h }
+    },
+    {
+      label: 'Gemini 4 Hydrogen (High)',
+      modelId: 'gemini-4-hydrogen-high',
+      planStatus: 'PLAN_UPGRADED',
+      quotaInfo: { remainingFraction: 0.44, resetTime: reset5h }
+    },
+    {
+      label: 'Gemini 4 Hydrogen (Low)',
+      modelId: 'gemini-4-hydrogen-low',
+      planStatus: 'NO_UPGRADE_REQUIRED',
+      quotaInfo: { remainingFraction: 0.31, resetTime: reset5h }
+    }
+  ];
+  for (const cfg of unlockedSingleCases) {
+    const singleRes = parseUserStatusFallbackResponse({
+      userStatus: { cascadeModelConfigData: { clientModelConfigs: [cfg] } }
+    }, { now });
+    assert.equal(singleRes.length, 1);
+    assert.equal(singleRes[0].bucketId, 'gemini-5h');
+    assert.equal(singleRes[0].fraction, cfg.quotaInfo.remainingFraction);
+  }
+
+  const unlockedBuckets = parseUserStatusFallbackResponse({
+    userStatus: {
+      cascadeModelConfigData: {
+        clientModelConfigs: unlockedSingleCases
+      }
+    }
+  }, { now });
+  assert.equal(unlockedBuckets.length, 1);
+  assert.equal(unlockedBuckets[0].bucketId, 'gemini-5h');
+  assert.equal(unlockedBuckets[0].fraction, 0.31);
+
+  // 2) accessStatus: 'AVAILABLE' 且 planStatus: 'UPGRADE_REQUIRED'（以及 quotaInfo 嵌套锁定字段）必须被过滤，不得短路放行
+  const filteredBuckets = parseUserStatusFallbackResponse({
+    userStatus: {
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          {
+            label: 'Gemini 4 Neon (XHigh)',
+            modelId: 'gemini-4-neon-xhigh',
+            accessStatus: 'AVAILABLE',
+            planStatus: 'UPGRADE_REQUIRED',
+            quotaInfo: { remainingFraction: 0, resetTime: reset5h }
+          },
+          {
+            label: 'Gemini 4 Carbon (High)',
+            modelId: 'gemini-4-carbon-high',
+            accessStatus: 'AVAILABLE',
+            quotaInfo: { isLocked: true, remainingFraction: 0, resetTime: reset5h }
+          },
+          {
+            label: 'Gemini 4 Carbon (Low)',
+            modelId: 'gemini-4-carbon-low',
+            quotaInfo: { available: false, remainingFraction: 0, resetTime: reset5h }
+          },
+          {
+            label: 'Gemini 4 Hydrogen (High)',
+            modelId: 'gemini-4-hydrogen-high',
+            accessStatus: 'AVAILABLE',
+            quotaInfo: { remainingFraction: 0.68, resetTime: reset5h }
+          }
+        ]
+      }
+    }
+  }, { now });
+  assert.equal(filteredBuckets.length, 1);
+  assert.equal(filteredBuckets[0].fraction, 0.68);
+
+  // 3) 显式 remainingFraction: 0 必须压过同窗口 0.68 输出 0
+  const explicitZeroBuckets = parseUserStatusFallbackResponse({
+    userStatus: {
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          {
+            label: 'Gemini 4 Hydrogen (High)',
+            modelId: 'gemini-4-hydrogen-high',
+            quotaInfo: { remainingFraction: 0.68, resetTime: reset5h }
+          },
+          {
+            label: 'Gemini 4 Neon (XHigh)',
+            modelId: 'gemini-4-neon-xhigh',
+            quotaInfo: { remainingFraction: 0, resetTime: reset5h }
+          }
+        ]
+      }
+    }
+  }, { now });
+  assert.equal(explicitZeroBuckets.length, 1);
+  assert.equal(explicitZeroBuckets[0].bucketId, 'gemini-5h');
+  assert.equal(explicitZeroBuckets[0].fraction, 0);
+
+  // 4) 5h 显式 0.68 + weekly 省略（未来 resetTime）混排必须输出 gemini-5h: 0.68 与 gemini-weekly: 0
+  const mixedWindowBuckets = parseUserStatusFallbackResponse({
+    userStatus: {
+      cascadeModelConfigData: {
+        clientModelConfigs: [
+          {
+            label: 'Gemini 4 Hydrogen (High)',
+            modelId: 'gemini-4-hydrogen-high',
+            quotaInfo: { remainingFraction: 0.68, resetTime: reset5h }
+          },
+          {
+            label: 'Gemini 4 Neon (XHigh)',
+            modelId: 'gemini-4-neon-xhigh',
+            quotaInfo: { resetTime: resetWeekly }
+          }
+        ]
+      }
+    }
+  }, { now });
+  const mixedById = new Map(mixedWindowBuckets.map((b) => [b.bucketId, b]));
+  assert.equal(mixedById.size, 2);
+  assert.equal(mixedById.get('gemini-5h').fraction, 0.68);
+  assert.equal(mixedById.get('gemini-weekly').fraction, 0);
+});
+
 test('fetchQuotaBucketsFromLs: 缺凭据跳过、主接口优先、主接口失败自动降级 GetUserStatus', async () => {
   const now = Date.parse('2026-11-30T09:00:00Z');
   const skipped = await fetchQuotaBucketsFromLs({ csrfToken: '', env: {} });

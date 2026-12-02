@@ -17,7 +17,7 @@ export const NEW_SESSION_HANDOFF_REMINDER =
  */
 export function shouldUseMultiAgentQuotaThresholds(hierarchy) {
   if (!hierarchy) return false;
-  if (hierarchy.self?.isMonitor) {
+  if (hierarchy.self?.isMonitor || hierarchy.self?.isNarrator) {
     return Boolean(hierarchy.hasActiveMultiAgent || hierarchy.treeHasActiveSwarm);
   }
   return Boolean(
@@ -194,16 +194,21 @@ export function buildChildBrakeMessage({
   kind = 'subagent',
   isReadOnlyOrSandboxed = false,
   isMonitor = false,
+  isNarrator = false,
   reasons = [],
   isSoftFreeze = false
 }) {
   const roleLabel = isMonitor
     ? 'monitor 看门狗'
-    : (kind === 'swarm_worker' ? 'Swarm worker' : '子代理/工作流子智能体');
+    : (isNarrator
+        ? 'narrator 叙事观察员'
+        : (kind === 'swarm_worker' ? 'Swarm worker' : '子代理/工作流子智能体'));
   const stageLabel = isSoftFreeze ? '低配额预警·轻量刹车' : '低配额紧急刹车';
   let actionLine;
   if (isMonitor) {
     actionLine = '当前已进入低配额保护区：仅保持只读观察与静默休眠，严禁发起新派工、修改代码或输出业务汇报/分支提交指令；若其余业务成员已收口请保持静默等待主会话结项。';
+  } else if (isNarrator) {
+    actionLine = '当前已进入低配额保护区：停止继续渲染或更新视图，保持只读静默等待主会话统一收口结项，严禁修改代码或发起新派工。';
   } else if (kind === 'swarm_worker') {
     actionLine = '请立即停止扩张新任务（禁止再调用 swarm add / invoke_subagent / run_workflow），将当前最小原子改动落盘（若处于 share/branch 独立工作区则提交/暂存到各自工作分支；若处于 inherit 共享工作区则仅落盘、严禁触碰 Git 暂存区或提交），在公告板向 Coordinator/父级回报改动文件、验证结果与未完成阻塞点后立即结束本轮。';
   } else if (isReadOnlyOrSandboxed) {

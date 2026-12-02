@@ -1,11 +1,25 @@
 {
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "tiangong",
   "displayName": "天工",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "天工（TianGong）：可扩展的 Antigravity 个人效率与守护底座，内置上下文洞察与会话三 Tab（对话 / 上下文 / 编队）、缓存重建文件级归因、额度守卫、防误切 3P、冷启动熔断、低配额自动收尾、Swarm 审改闭环编排、本地开发服务器管理、Google Flow 独立配额生图与空闲静默热更新。",
   "logo": "assets/logo.svg",
+  "author": {
+    "name": "jlxzl",
+    "url": "https://github.com/jlxzl"
+  },
   "homepage": "https://github.com/jlxzl/TianGong",
   "repository": "https://github.com/jlxzl/TianGong",
+  "license": "GPL-3.0",
+  "keywords": [
+    "antigravity",
+    "quota-guard",
+    "swarm",
+    "context-insights",
+    "dev-servers",
+    "flow-image"
+  ],
   "suggestedPrompts": [
     "列出当前工作区的开发服务器配置与运行状态",
     "使用 Google Flow 独立配额生成一张图片并归档到当前项目",

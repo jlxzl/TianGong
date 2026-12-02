@@ -505,7 +505,8 @@ test('context-ledger: 400 天日桶裁剪与 300 会话头裁剪及二次扫描�
       dataDir: env.dataDir,
       appDataDir: env.appDataDir,
       now,
-      maxScanFiles: 400
+      maxScanFiles: 400,
+      maxStoredConversations: 300
     });
     assert.equal(scan1.ok, true);
     assert.equal(scan1.newRecords, 305);
@@ -513,7 +514,7 @@ test('context-ledger: 400 天日桶裁剪与 300 会话头裁剪及二次扫描�
     const ledger1 = JSON.parse(readFileSync(getContextLedgerPath(env.dataDir), 'utf8'));
     assert.equal(ledger1.dailyBuckets[old410Key], undefined, '超出 400 天的旧日桶必须被裁剪');
     assert.ok(ledger1.dailyBuckets[keep10Key], '400 天内的日桶必须保留');
-    assert.equal(Object.keys(ledger1.conversations).length, 300, '会话头摘要必须裁剪至最多 300 条');
+    assert.equal(Object.keys(ledger1.conversations).length, 300, '会话头摘要必须裁剪至指定上限 300 条');
     assert.equal(ledger1.conversations['conv-000'], undefined, '最旧会话应被裁出 conversations');
     assert.ok(ledger1.conversations['conv-304'], '最新会话必须保留');
     assert.equal(Object.keys(ledger1.watermarks).length, 5, '被裁剪的 5 条历史会话应保留轻量水位防重扫');
@@ -525,12 +526,47 @@ test('context-ledger: 400 天日桶裁剪与 300 会话头裁剪及二次扫描�
       dataDir: env.dataDir,
       appDataDir: env.appDataDir,
       now: now + 1000,
-      maxScanFiles: 400
+      maxScanFiles: 400,
+      maxStoredConversations: 300
     });
     assert.equal(scan2.ok, true);
     assert.equal(scan2.newRecords, 0);
     const ledger2 = JSON.parse(readFileSync(getContextLedgerPath(env.dataDir), 'utf8'));
     assert.equal(ledger2.dailyBuckets[todayKey].calls, 305);
+
+    // 3. 验证默认上限适配 v2.35.0+ 无限历史（>300 条会话不会被提前裁掉）
+    const envInfinite = createLedgerEnv();
+    try {
+      for (let i = 0; i < 320; i++) {
+        const id = `inf-${String(i).padStart(3, '0')}`;
+        const ts = now - (319 - i) * 60_000;
+        envInfinite.writeConvDb(id, {
+          gens: [
+            {
+              idx: 0,
+              modelName: 'Gemini 4 Hydrogen (Medium)',
+              inputTokens: 500,
+              cacheReadTokens: 0,
+              outputTokens: 50,
+              stepIndex: 1,
+              ts
+            }
+          ],
+          mtimeMs: ts
+        });
+      }
+      const scanInf = scanContextLedgerOnce({
+        dataDir: envInfinite.dataDir,
+        appDataDir: envInfinite.appDataDir,
+        now,
+        maxScanFiles: 400
+      });
+      assert.equal(scanInf.ok, true);
+      const ledgerInf = JSON.parse(readFileSync(getContextLedgerPath(envInfinite.dataDir), 'utf8'));
+      assert.equal(Object.keys(ledgerInf.conversations).length, 320, '默认上限应高于 300 以适配无限历史');
+    } finally {
+      envInfinite.cleanup();
+    }
   } finally {
     env.cleanup();
   }
@@ -1095,6 +1131,165 @@ test('context-ledger 终审回归: Major-1 越界 page 钳位到末页 totalPage
     assert.equal(overflowPage.totalSessions, 4);
     assert.equal(overflowPage.page, 2);
     assert.equal(overflowPage.sessions.length, 2);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('context-ledger R1 回归: Major-5 定向子会话计数不被旧数据清零与 2100 条 400 天内水位防重扫不膨胀', () => {
+  const env = createLedgerEnv();
+  const now = new Date(2026, 11, 2, 10, 0, 0, 0).getTime();
+
+  try {
+    // 1) 活跃父会话有 2 个极旧的直属子会话 + 1 个仅登记在 conversation_parents 的旧子会话，并插入 5100 条更新时间的无关摘要行
+    const sumDbPath = join(env.appDataDir, 'conversation_summaries.db');
+    const sumDb = new DatabaseSync(sumDbPath);
+    sumDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT,
+        preview TEXT,
+        step_count INTEGER,
+        last_modified_time TEXT,
+        workspace_uris TEXT,
+        status TEXT,
+        source TEXT,
+        project_id TEXT,
+        agent_name TEXT,
+        parent_conversation_id TEXT,
+        nesting_depth INTEGER,
+        not_fully_idle INTEGER,
+        killed INTEGER,
+        last_user_input_time TEXT,
+        last_user_input_step_index INTEGER,
+        group_id TEXT
+      );
+      CREATE TABLE conversation_parents (
+        conversation_id TEXT PRIMARY KEY,
+        parent_id TEXT
+      );
+    `);
+    const ins = sumDb.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    sumDb.exec('BEGIN');
+    ins.run('parent-active', '活跃父会话', '', 5, new Date(now - 60_000).toISOString(), '[]', 'CASCADE_RUN_STATUS_IDLE', 'hub', '', '', '', 0, 0, 0, '', null, '');
+    ins.run('child-old-1', '旧子会话 1', '', 2, '2024-01-01T00:00:00.000Z', '[]', 'CASCADE_RUN_STATUS_IDLE', 'hub', '', 'w1', 'parent-active', 1, 0, 1, '', null, '');
+    ins.run('child-old-2', '旧子会话 2', '', 2, '2024-01-02T00:00:00.000Z', '[]', 'CASCADE_RUN_STATUS_IDLE', 'hub', '', 'w2', 'parent-active', 1, 0, 1, '', null, '');
+    ins.run('child-old-rel', '关联表旧子会话', '', 2, '2024-01-03T00:00:00.000Z', '[]', 'CASCADE_RUN_STATUS_IDLE', 'hub', '', 'w3', '', 1, 0, 1, '', null, '');
+    sumDb.prepare('INSERT INTO conversation_parents VALUES (?, ?)').run('child-old-rel', 'parent-active');
+    // 写入 5100 条比旧子会话更新的无关记录，反证原 limit=5000 全表拉取会把旧子会话挤掉导致 childCount 归零
+    const fillerTs = new Date(now - 120_000).toISOString();
+    for (let i = 0; i < 5100; i++) {
+      ins.run(`noise-${i}`, `无关记录 ${i}`, '', 1, fillerTs, '[]', 'CASCADE_RUN_STATUS_IDLE', 'hub', '', '', '', 0, 0, 0, '', null, '');
+    }
+    sumDb.exec('COMMIT');
+    sumDb.close();
+
+    env.writeConvDb('parent-active', {
+      gens: [
+        {
+          idx: 0,
+          modelName: 'Gemini 4 Neon (High)',
+          inputTokens: 8000,
+          cacheReadTokens: 0,
+          outputTokens: 200,
+          stepIndex: 1,
+          ts: now - 60_000
+        }
+      ],
+      mtimeMs: now - 60_000
+    });
+
+    const scanChildren = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(scanChildren.ok, true);
+    const ledgerAfterChild = JSON.parse(readFileSync(getContextLedgerPath(env.dataDir), 'utf8'));
+    assert.equal(ledgerAfterChild.conversations['parent-active'].childCount, 3, '活跃父会话的旧子会话（含关联表）计数必须准确不被清零');
+
+    // 2) 预置 2,100 条 400 天内水位 + 10 条 420 天前过期水位：过期被清理，2,100 条全部保留，二次扫描不重算不膨胀
+    const envWm = createLedgerEnv();
+    try {
+      const preWatermarks = {};
+      // 对第 0 条 400 天内水位落一个真实 DB，验证其水位不被旧 2000 截断丢弃而触发重扫
+      const sampleId = 'wm-keep-0000';
+      const sampleTs = now - 350 * DAY_MS;
+      envWm.writeConvDb(sampleId, {
+        gens: [
+          {
+            idx: 0,
+            modelName: 'Gemini 4 Hydrogen (High)',
+            inputTokens: 4000,
+            cacheReadTokens: 0,
+            outputTokens: 100,
+            stepIndex: 1,
+            ts: sampleTs
+          }
+        ],
+        mtimeMs: sampleTs
+      });
+      const sampleDbPath = join(envWm.appDataDir, 'conversations', `${sampleId}.db`);
+      const sampleStat = statSync(sampleDbPath);
+      const sampleMtime = Math.floor(sampleStat.mtimeMs);
+      const sampleSize = Math.floor(sampleStat.size);
+      preWatermarks[sampleId] = {
+        m: sampleMtime,
+        g: 0,
+        s: 1,
+        t: 0,
+        f: `${sampleMtime}:${sampleSize}|0:0`
+      };
+
+      for (let i = 1; i < 2100; i++) {
+        const id = `wm-keep-${String(i).padStart(4, '0')}`;
+        preWatermarks[id] = {
+          m: now - (350 - (i % 300)) * DAY_MS,
+          g: 1,
+          s: 2,
+          t: 0,
+          f: '1:100|0:0'
+        };
+      }
+      for (let i = 0; i < 10; i++) {
+        preWatermarks[`wm-expired-${i}`] = {
+          m: now - 420 * DAY_MS,
+          g: 1,
+          s: 2,
+          t: 0,
+          f: '1:100|0:0'
+        };
+      }
+
+      const ledgerPath = getContextLedgerPath(envWm.dataDir);
+      writeFileSync(
+        ledgerPath,
+        JSON.stringify({
+          version: 1,
+          updatedAt: now - 10_000,
+          dailyBuckets: {},
+          conversations: {},
+          watermarks: preWatermarks
+        }),
+        'utf8'
+      );
+
+      const scan1 = scanContextLedgerOnce({ dataDir: envWm.dataDir, appDataDir: envWm.appDataDir, now });
+      assert.equal(scan1.ok, true);
+      assert.equal(scan1.scannedFiles, 0, '2,100 条 400 天内水位中的最早记录不得因旧 2000 上限被截断而重扫');
+      assert.equal(scan1.newRecords, 0);
+
+      const saved1 = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+      assert.equal(Object.keys(saved1.watermarks).length, 2100, '应清理 10 条 420 天前过期水位并完整保留全部 2,100 条 400 天内水位');
+      assert.equal(saved1.watermarks['wm-expired-0'], undefined);
+      assert.ok(saved1.watermarks[sampleId]);
+
+      const scan2 = scanContextLedgerOnce({ dataDir: envWm.dataDir, appDataDir: envWm.appDataDir, now: now + 1000 });
+      assert.equal(scan2.ok, true);
+      assert.equal(scan2.scannedFiles, 0);
+      assert.equal(scan2.newRecords, 0);
+      assert.equal(scan2.changed, false, '二次扫描无过期水位亦无脏文件，不应重复写盘或膨胀');
+      const saved2 = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+      assert.equal(Object.keys(saved2.watermarks).length, 2100);
+    } finally {
+      envWm.cleanup();
+    }
   } finally {
     env.cleanup();
   }

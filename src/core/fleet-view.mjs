@@ -12,11 +12,12 @@ import { readFileSyncWithRetry } from './atomic-fs.mjs';
 import {
   BUILTIN_SUBAGENT_NAMES,
   MONITOR_NAME_REGEX,
+  NARRATOR_NAME_REGEX,
   getAntigravityRoot,
   isSwarmWorkerName,
+  readConversationFamilySummaries,
   readConversationGenerations,
-  readConversationSteps,
-  readConversationSummaries
+  readConversationSteps
 } from './antigravity-db.mjs';
 import { INSIGHTS_SCHEMA_VERSION, isSafeConversationId } from './insights-contract.mjs';
 import {
@@ -493,6 +494,9 @@ function classifyMemberKind(node, rootConversationId, customSubagentNames) {
   if (MONITOR_NAME_REGEX.test(agentName)) {
     return 'monitor';
   }
+  if (NARRATOR_NAME_REGEX.test(agentName)) {
+    return 'narrator';
+  }
   if (isSwarmWorkerName(agentName, customSubagentNames)) {
     return 'swarm_worker';
   }
@@ -778,6 +782,7 @@ function buildFleetEdges(members, messages) {
     if (!memberIds.has(m.parentConversationId)) continue;
     let label = 'subagent';
     if (m.kind === 'monitor') label = 'monitor';
+    else if (m.kind === 'narrator') label = 'narrator';
     else if (m.kind === 'swarm_worker') label = 'swarm';
     edges.push({
       fromId: m.parentConversationId,
@@ -1034,7 +1039,11 @@ export function readSessionFleet(
   const anchorId = conversationId;
 
   try {
-    const summaries = readConversationSummaries({ appDataDir });
+    const summaries = readConversationFamilySummaries(anchorId, {
+      appDataDir,
+      maxAncestorHops: MAX_ANCESTOR_HOPS,
+      maxDescendantDepth: MAX_DESCENDANT_DEPTH
+    });
     const byId = new Map();
     const childrenByParent = new Map();
     for (const row of summaries) {

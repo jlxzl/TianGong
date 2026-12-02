@@ -164,7 +164,8 @@ export function handlePreInvocation(payload, ctx) {
     const hierarchy = getHierarchy();
     const isChild = hierarchy.self.isChild;
     const isMonitor = Boolean(hierarchy.self.isMonitor);
-    if (isMonitor && !hierarchy.treeHasActiveSwarm && !hierarchy.hasActiveMultiAgent) {
+    const isNarrator = Boolean(hierarchy.self.isNarrator);
+    if ((isMonitor || isNarrator) && !hierarchy.treeHasActiveSwarm && !hierarchy.hasActiveMultiAgent) {
       return {};
     }
     const isSwarm = (hierarchy.activeNonMonitorSwarmWorkers || []).length > 0;
@@ -222,6 +223,7 @@ export function handlePreInvocation(payload, ctx) {
               kind: hierarchy.self.kind,
               isReadOnlyOrSandboxed: hierarchy.self.isReadOnlyOrSandboxed,
               isMonitor,
+              isNarrator,
               reasons,
               isSoftFreeze: false
             })
@@ -231,7 +233,9 @@ export function handlePreInvocation(payload, ctx) {
         const targetLabel = isChild
           ? (isMonitor
               ? 'monitor 静默保护'
-              : (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 紧急刹车' : '子代理紧急刹车'))
+              : (isNarrator
+                  ? 'narrator 静默保护'
+                  : (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 紧急刹车' : '子代理紧急刹车')))
           : (isSwarm ? 'Swarm 强收尾' : (hasActiveSubagents ? '多子代理强收尾' : '单会话强收尾'));
 
         appendEvent({
@@ -316,6 +320,7 @@ export function handlePreInvocation(payload, ctx) {
               kind: hierarchy.self.kind,
               isReadOnlyOrSandboxed: hierarchy.self.isReadOnlyOrSandboxed,
               isMonitor,
+              isNarrator,
               reasons,
               isSoftFreeze: true
             })
@@ -329,7 +334,9 @@ export function handlePreInvocation(payload, ctx) {
           target: isChild
             ? (isMonitor
                 ? 'monitor 预警静默'
-                : (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 预警刹车' : '子代理预警刹车'))
+                : (isNarrator
+                    ? 'narrator 预警静默'
+                    : (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 预警刹车' : '子代理预警刹车')))
             : (isSwarm ? 'Swarm 只收不发' : '多子代理只收不发'),
           reason: reasons.join('，')
         }, { dataDir });

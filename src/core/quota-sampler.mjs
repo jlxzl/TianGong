@@ -150,18 +150,86 @@ export function parseQuotaSummaryResponse(body, { now = Date.now() } = {}) {
   return Array.from(byKey.values());
 }
 
+const UNAVAILABLE_STATUS_RE =
+  /(?:^|[\s_-])(?:locked|tier[-_]?locked|unavailable|disabled|excluded|not[-_]?included|requires[-_]?upgrade|upgrade[-_]?required|needs[-_]?upgrade|upgrade)(?:$|[\s_-])/;
+const NO_UPGRADE_STATUS_RE = /(?:^|[\s_-])no[-_]?upgrade(?:$|[\s_-])/;
+
+function isUnavailableStatusString(raw) {
+  if (typeof raw !== 'string') return false;
+  const s = raw.trim().toLowerCase();
+  if (!s || NO_UPGRADE_STATUS_RE.test(s)) return false;
+  return UNAVAILABLE_STATUS_RE.test(s);
+}
+
+function isUnavailableModelConfig(cfg) {
+  if (!cfg || typeof cfg !== 'object') return true;
+  if (
+    cfg.disabled === true ||
+    cfg.isDisabled === true ||
+    cfg.enabled === false ||
+    cfg.locked === true ||
+    cfg.isLocked === true ||
+    cfg.tierLocked === true ||
+    cfg.requiresUpgrade === true ||
+    cfg.upgradeRequired === true ||
+    cfg.needsUpgrade === true ||
+    cfg.isUpgradeRequired === true ||
+    cfg.available === false ||
+    cfg.isAvailable === false ||
+    cfg.isAccessible === false ||
+    cfg.includedInPlan === false ||
+    cfg.inCurrentPlan === false
+  ) {
+    return true;
+  }
+  const qi = cfg.quotaInfo && typeof cfg.quotaInfo === 'object' ? cfg.quotaInfo : null;
+  if (qi) {
+    if (
+      qi.disabled === true ||
+      qi.isDisabled === true ||
+      qi.locked === true ||
+      qi.isLocked === true ||
+      qi.available === false ||
+      qi.isAvailable === false ||
+      qi.requiresUpgrade === true ||
+      qi.upgradeRequired === true
+    ) {
+      return true;
+    }
+  }
+  const statusFields = [
+    cfg.accessStatus,
+    cfg.availability,
+    cfg.planStatus,
+    qi?.accessStatus,
+    qi?.availability,
+    qi?.planStatus
+  ];
+  for (const field of statusFields) {
+    if (isUnavailableStatusString(field)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * 降级解析 GetUserStatus 中的 clientModelConfigs，提取 Gemini 窗口剩余比例
+ * - 跳过当前订阅套餐未包含或已禁用/锁定的升级提示模型（适配 Antigravity v2.37.0+ 模型分组）
+ * - 同一窗口内优先采信服务端显式返回 remainingFraction 的候选；仅当全部候选均省略 remainingFraction 且存在未来 resetTime 时，才按 Protobuf3 零值省略识别为 0%
  */
 export function parseUserStatusFallbackResponse(body, { now = Date.now() } = {}) {
   const configs = body?.userStatus?.cascadeModelConfigData?.clientModelConfigs;
   if (!Array.isArray(configs) || configs.length === 0) return [];
 
-  let worst5h = null;
-  let worstWeekly = null;
+  let worstExplicit5h = null;
+  let worstInferred5h = null;
+  let worstExplicitWeekly = null;
+  let worstInferredWeekly = null;
 
   for (const cfg of configs) {
     if (!cfg || typeof cfg !== 'object') continue;
+    if (isUnavailableModelConfig(cfg)) continue;
     const label = String(cfg.label || '');
     const modelId = String(cfg.modelId || cfg.modelOrAlias?.model || '');
     const combined = `${label} ${modelId}`.toLowerCase();
@@ -171,6 +239,7 @@ export function parseUserStatusFallbackResponse(body, { now = Date.now() } = {})
     const qi = cfg.quotaInfo;
     if (!qi || typeof qi !== 'object') continue;
     const resetTimeMs = parseResetTimeMs(qi.resetTime);
+    const hasExplicitFraction = typeof qi.remainingFraction === 'number' && Number.isFinite(qi.remainingFraction);
     const fraction = parseRemainingFraction(qi.remainingFraction, resetTimeMs, now);
     if (fraction === null) continue;
 
@@ -187,12 +256,20 @@ export function parseUserStatusFallbackResponse(body, { now = Date.now() } = {})
     };
 
     if (isWeekly) {
-      if (!worstWeekly || candidate.fraction < worstWeekly.fraction) worstWeekly = candidate;
-    } else if (!worst5h || candidate.fraction < worst5h.fraction) {
-      worst5h = candidate;
+      if (hasExplicitFraction) {
+        if (!worstExplicitWeekly || candidate.fraction < worstExplicitWeekly.fraction) worstExplicitWeekly = candidate;
+      } else if (!worstInferredWeekly || candidate.fraction < worstInferredWeekly.fraction) {
+        worstInferredWeekly = candidate;
+      }
+    } else if (hasExplicitFraction) {
+      if (!worstExplicit5h || candidate.fraction < worstExplicit5h.fraction) worstExplicit5h = candidate;
+    } else if (!worstInferred5h || candidate.fraction < worstInferred5h.fraction) {
+      worstInferred5h = candidate;
     }
   }
 
+  const worst5h = worstExplicit5h || worstInferred5h;
+  const worstWeekly = worstExplicitWeekly || worstInferredWeekly;
   return [worst5h, worstWeekly].filter(Boolean);
 }
 

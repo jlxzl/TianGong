@@ -44,7 +44,7 @@ export const DEFAULT_CACHE_INITIAL_DELAY_MS = 4 * 1000;
 const HOUR_MS = 3600 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 const RETENTION_7D_MS = 7 * DAY_MS;
-const MAX_STORED_CONVERSATIONS = 300;
+const MAX_STORED_CONVERSATIONS = 1000;
 const TRANSCRIPT_TAIL_BYTES = 128 * 1024;
 const RECENT_WRITE_GRACE_MS = 5000;
 
@@ -513,14 +513,6 @@ export function scanCacheTelemetryOnce({
     candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const limit = Math.max(1, Math.min(200, Number(maxScanFiles) || 40));
 
-    const workspaceUriByConvId = new Map();
-    for (const s of readConversationSummaries({ appDataDir })) {
-      const firstUri = Array.isArray(s?.workspaceUris) && s.workspaceUris.length > 0 ? s.workspaceUris[0] : '';
-      if (s?.conversationId && firstUri) {
-        workspaceUriByConvId.set(s.conversationId, firstUri);
-      }
-    }
-
     withFileLockSync(`${statsPath}.lock`, () => {
       const state = readRawCacheState(statsPath, now, { throwOnIoError: true });
       const bucketMap = new Map(state.hourlyBuckets.map((b) => [b.hourStartMs, { ...b }]));
@@ -528,8 +520,10 @@ export function scanCacheTelemetryOnce({
       const cutoff7dTs = now - RETENTION_7D_MS;
       const cutoff24hTs = now - DAY_MS;
 
+      // 先筛出实际需要打开 SQLite 的脏候选，仅在存在脏候选时按 conversationIds 定点查摘要，彻底避免无限历史下全表扫描
+      const dirtyCandidates = [];
       for (const item of candidates) {
-        if (scannedFiles >= limit) break;
+        if (dirtyCandidates.length >= limit) break;
         const existingConv = state.conversations[item.convId];
         const isJustWritten = Math.abs(realNow - item.mtimeMs) <= RECENT_WRITE_GRACE_MS;
         if (
@@ -540,7 +534,22 @@ export function scanCacheTelemetryOnce({
         ) {
           continue;
         }
+        dirtyCandidates.push(item);
+      }
 
+      const workspaceUriByConvId = new Map();
+      if (dirtyCandidates.length > 0) {
+        const dirtyIds = dirtyCandidates.map((c) => c.convId);
+        for (const s of readConversationSummaries({ appDataDir, conversationIds: dirtyIds })) {
+          const firstUri = Array.isArray(s?.workspaceUris) && s.workspaceUris.length > 0 ? s.workspaceUris[0] : '';
+          if (s?.conversationId && firstUri) {
+            workspaceUriByConvId.set(s.conversationId, firstUri);
+          }
+        }
+      }
+
+      for (const item of dirtyCandidates) {
+        const existingConv = state.conversations[item.convId];
         scannedFiles += 1;
         let db = null;
         let rows = [];

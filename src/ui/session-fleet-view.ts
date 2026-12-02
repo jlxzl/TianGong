@@ -314,6 +314,7 @@ function roleInfo(kind: FleetMemberKind): { label: string; cls: string } {
   if (kind === 'root') return { label: '主协调者', cls: 'is-root' };
   if (kind === 'swarm_worker') return { label: 'Swarm Worker', cls: 'is-worker' };
   if (kind === 'monitor') return { label: '看门狗', cls: 'is-monitor' };
+  if (kind === 'narrator') return { label: '叙事观察员', cls: 'is-narrator' };
   return { label: '子代理', cls: 'is-subagent' };
 }
 
@@ -366,6 +367,7 @@ function memberDisplayName(member: Pick<FleetMemberNode, 'displayName' | 'agentN
 function inferLiveMemberKind(live: LiveConversationSummary): FleetMemberKind {
   const name = String(live.agentName || live.title || '').trim().toLowerCase();
   if (name === 'monitor' || /monitor|watchdog|看门狗/.test(name)) return 'monitor';
+  if (/^(?:swarm[-_])?narrator(?:[-_]?\d+)?$/i.test(name)) return 'narrator';
   if (name && !/^(research|explore|planner|plan|coder|reviewer|tester)$/.test(name)) {
     return 'swarm_worker';
   }
@@ -770,7 +772,9 @@ export function mountSessionFleetView(
           fromId: pid,
           toId: m.conversationId,
           kind: 'spawn',
-          label: m.kind === 'monitor' ? 'monitor' : (m.kind === 'swarm_worker' ? 'swarm' : 'subagent'),
+          label: m.kind === 'monitor'
+            ? 'monitor'
+            : (m.kind === 'narrator' ? 'narrator' : (m.kind === 'swarm_worker' ? 'swarm' : 'subagent')),
           count: 1
         });
       }
@@ -1144,7 +1148,17 @@ export function mountSessionFleetView(
       ? ` · 根会话：${data.rootConversationId}`
       : '';
     metaRow.appendChild(makeEl(doc, 'span', 'tg-fleet-mono', anchorText + rootText));
+    const hasSwarmFamily = Boolean(
+      data?.hasSwarmPlan ||
+      model?.members.some((m) => m.kind === 'swarm_worker' || m.kind === 'monitor' || m.kind === 'narrator')
+    );
+    const scopeHintText = hasSwarmFamily
+      ? '聚焦全家族（含普通子代理）Token、成本与缓存透视；实时公告板与 @mention 图谱可配合右侧原生 Swarm 面板查看'
+      : '聚焦全家族（含普通子代理与工作流）Token、成本与缓存命中率透视';
+    const scopeHint = makeEl(doc, 'div', 'tg-fleet-scope-hint', scopeHintText);
+    scopeHint.setAttribute('data-tg-fleet-scope-hint', hasSwarmFamily ? 'swarm' : 'family');
     titleWrap.appendChild(metaRow);
+    titleWrap.appendChild(scopeHint);
 
     const actions = makeEl(doc, 'div', 'tg-fleet-actions');
 

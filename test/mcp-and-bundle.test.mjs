@@ -21,15 +21,20 @@ import { runUpdateInstall } from '../src/core/updater.mjs';
 import { createTianGongMcpServer } from '../src/mcp/server.mjs';
 
 const ALLOWED_PLUGIN_JSON_KEYS = new Set([
+  '$schema',
   'name',
   'displayName',
   'version',
   'description',
   'logo',
   'suggestedPrompts',
+  'skills',
   'author',
   'homepage',
   'repository',
+  'license',
+  'keywords',
+  'extensions',
   'disabled'
 ]);
 

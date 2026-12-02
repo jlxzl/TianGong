@@ -1181,5 +1181,141 @@ test('实时更新后事件检查交互不回退泳道状态、hide-quiet 唤醒
   ]));
   assert.equal(container.querySelector('.tg-fleet-lane-row[data-lane-member-id="conv-root"]'), focusedRootLaneRef, '被聚焦过滤隐藏的 running 成员不应导致反复重建');
 
+  // 校验 narrator 角色徽标与编队分工提示文案
+  assert.ok(
+    container.querySelector('[data-tg-fleet-scope-hint="swarm"]')?.textContent.includes('原生 Swarm 面板'),
+    '存在 Swarm 成员时顶部应明确提示与原生 Swarm 面板的分工边界'
+  );
+
+  handle.unmount();
+});
+
+test('R1 Major-9 回归: 纯子代理家族显示 family 分工提示，实时推送 narrator-1 后升级 swarm 提示并渲染叙事观察员徽标与卡片', async () => {
+  const { mountSessionFleetView } = await loadCompiledFleetModule();
+  const { container } = createMockDom();
+  const base = Date.UTC(2026, 11, 2, 10, 0, 0);
+
+  const familyOnlyFixture = {
+    schemaVersion: 1,
+    found: true,
+    anchorConversationId: 'conv-root',
+    rootConversationId: 'conv-root',
+    hasSwarmPlan: false,
+    swarmPlanPath: '',
+    summary: {
+      totalMembers: 2,
+      runningCount: 0,
+      idleCount: 2,
+      killedCount: 0,
+      totalTokens: 42000,
+      totalCostUsd: 0.05,
+      avgCacheHitRatePct: 80.0
+    },
+    members: [
+      {
+        conversationId: 'conv-root',
+        parentConversationId: '',
+        agentName: '',
+        displayName: '主会话',
+        title: '纯子代理测试',
+        kind: 'root',
+        depth: 0,
+        isSelf: true,
+        isRoot: true,
+        status: 'IDLE',
+        isRunning: false,
+        killed: false,
+        model: 'neon',
+        modelLabel: 'Neon',
+        stepsCount: 6,
+        turnsCount: 2,
+        ctxTokens: 30000,
+        contextMaxTokens: 1000000,
+        contextFillPct: 3.0,
+        cacheHitRatePct: 82.0,
+        estimatedCostUsd: 0.04,
+        unexpectedDrops: 0,
+        startedAtMs: base,
+        lastActiveMs: base + 60_000,
+        activeDurationMs: 4000
+      },
+      {
+        conversationId: 'conv-sub-only',
+        parentConversationId: 'conv-root',
+        agentName: 'research',
+        displayName: 'research',
+        title: '只读调研',
+        kind: 'subagent',
+        depth: 1,
+        isSelf: false,
+        isRoot: false,
+        status: 'IDLE',
+        isRunning: false,
+        killed: false,
+        model: 'flash',
+        modelLabel: 'Flash',
+        stepsCount: 3,
+        turnsCount: 1,
+        ctxTokens: 12000,
+        contextMaxTokens: 200000,
+        contextFillPct: 6.0,
+        cacheHitRatePct: 75.0,
+        estimatedCostUsd: 0.01,
+        unexpectedDrops: 0,
+        startedAtMs: base + 10_000,
+        lastActiveMs: base + 30_000,
+        activeDurationMs: 1800
+      }
+    ],
+    edges: [
+      { fromId: 'conv-root', toId: 'conv-sub-only', kind: 'spawn', label: 'subagent', count: 1 }
+    ],
+    tasks: [],
+    swimlanes: [
+      { conversationId: 'conv-root', agentName: '主会话', startMs: base, endMs: base + 60_000, status: 'idle', label: '主会话 · Neon' },
+      { conversationId: 'conv-sub-only', agentName: 'research', startMs: base + 10_000, endMs: base + 30_000, status: 'idle', label: 'research · Flash' }
+    ],
+    messages: []
+  };
+
+  const handle = mountSessionFleetView(container, {
+    conversationId: 'conv-root',
+    callHost: async () => familyOnlyFixture
+  });
+
+  await waitFor(() => container.querySelectorAll('.tg-fleet-card').length === 2);
+
+  // 1) 仅 root + subagent（hasSwarmPlan: false）时渲染 family 分工提示且不含原生 Swarm 面板字样
+  const familyHint = container.querySelector('[data-tg-fleet-scope-hint="family"]');
+  assert.ok(familyHint, '仅 root + subagent 且无 Swarm 计划时应渲染 family 分工提示');
+  assert.equal(familyHint.textContent.includes('原生 Swarm 面板'), false, '非 Swarm 家族不应提示原生 Swarm 面板');
+  assert.equal(container.querySelector('[data-tg-fleet-scope-hint="swarm"]'), null);
+
+  // 2) 实时推送 narrator-1（parentConversationId: 'conv-root'）后，渲染 narrator 节点卡片、叙事观察员徽标并升级为 swarm 提示
+  handle.notifyLiveUpdate({
+    conversationId: 'conv-nar-live',
+    title: 'narrator-1',
+    status: 'CASCADE_RUN_STATUS_RUNNING',
+    isRunning: true,
+    notFullyIdle: true,
+    killed: false,
+    stepCount: 2,
+    agentName: 'narrator-1',
+    parentConversationId: 'conv-root',
+    workspaceUris: [],
+    lastModifiedMs: base + 70_000,
+    unread: false
+  });
+
+  const narCard = container.querySelector('[data-member-id="conv-nar-live"]');
+  assert.ok(narCard, '推送实时 narrator-1 后必须渲染对应节点卡片');
+  const narBadge = narCard.querySelector('.tg-fleet-badge.is-narrator');
+  assert.ok(narBadge, 'narrator 节点卡片必须渲染 .tg-fleet-badge.is-narrator');
+  assert.equal(narBadge.textContent, '叙事观察员');
+
+  const swarmHint = container.querySelector('[data-tg-fleet-scope-hint="swarm"]');
+  assert.ok(swarmHint, '纳入 narrator 成员后顶部分工提示必须升级为 swarm');
+  assert.ok(swarmHint.textContent.includes('原生 Swarm 面板'));
+
   handle.unmount();
 });

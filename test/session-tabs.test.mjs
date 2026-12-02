@@ -598,6 +598,7 @@ function createSessionTabsMockDom({
     clipboardWrites,
     subscribers,
     winListeners,
+    docListeners,
     observers,
     mediaListeners,
     setPrefersDark: (next) => {
@@ -1756,5 +1757,618 @@ test('Minor-2 & Minor-3: 同会话更新 workspaceRoot 不吞 contextPendingRefr
     assert.equal(unsubRecords.every((r) => r.called), true, '单独调用 native.sessionTabs.dispose() 必须反注册全部 6 个宿主回调');
   } finally {
     sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('v2.37.0 适配: 外部拖拽进入覆层自动切回对话，且 Split View 聚焦第二分屏时跟随挂载至对应分屏', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({
+    pathname: '/c/conv-pane1',
+    withTitlebarAnchor: true,
+    withOverviewHost: true,
+    overviewInsideHost: true
+  });
+
+  // 搭建第二个分屏窗格（Split View pane 2）
+  const splitPane2 = dom.documentObj.createElement('div');
+  const pane2Titlebar = dom.documentObj.createElement('div');
+  const pane2MoreBtn = dom.documentObj.createElement('button');
+  pane2MoreBtn.setAttribute('data-testid', 'titlebar-more-actions');
+  pane2Titlebar.appendChild(pane2MoreBtn);
+  const pane2Host = dom.documentObj.createElement('div');
+  pane2Host.setAttribute('data-testid', 'overview-panel-host');
+  const pane2Chat = dom.documentObj.createElement('div');
+  const pane2Input = dom.documentObj.createElement('textarea');
+  pane2Chat.appendChild(pane2Input);
+  const pane2Overview = dom.documentObj.createElement('aside');
+  pane2Overview.setAttribute('data-testid', 'overview-panel');
+  pane2Host.appendChild(pane2Chat);
+  pane2Host.appendChild(pane2Overview);
+  splitPane2.appendChild(pane2Titlebar);
+  splitPane2.appendChild(pane2Host);
+  pane2Host.__reactFiber$split = { memoizedProps: { conversationId: 'conv-pane2' }, return: null };
+  pane2Overview.__reactFiber$split = { memoizedProps: { conversationId: 'conv-pane2' }, return: null };
+  dom.rootEl.appendChild(splitPane2);
+
+  dom.setSummaries({
+    'conv-pane1': {
+      title: '分屏 1',
+      status: 'IDLE',
+      stepCount: 3,
+      trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/WsOne' }] }
+    },
+    'conv-pane2': {
+      title: '分屏 2',
+      status: 'IDLE',
+      stepCount: 5,
+      trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/WsTwo' }] }
+    }
+  });
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: msg.params.workspaceRoot, servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.session') return createMockSessionResponse(msg.params.conversationId);
+    return undefined;
+  });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+    // 1. 切入「上下文」覆层，验证内部 dragstart 不会误切，外部拖拽进入覆层自动切回对话
+    ctrl.setActiveTab('context');
+    const overlay1 = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    assert.ok(overlay1);
+    assert.equal(ctrl.getActiveTab(), 'context');
+
+    // 模拟天工覆层内部拖拽（例如选字拖动），不得误切回对话
+    for (const fn of overlay1.listeners.get('dragstart') || []) fn({ target: overlay1 });
+    for (const fn of dom.winListeners.get('dragenter') || []) fn({ target: overlay1 });
+    assert.equal(ctrl.getActiveTab(), 'context', '覆层内部拖拽不得误切回对话');
+    for (const fn of overlay1.listeners.get('dragend') || []) fn({ target: overlay1 });
+
+    // 模拟从 Antigravity 侧栏外部拖入会话/链接进入覆层：自动切回对话防遮挡
+    for (const fn of dom.winListeners.get('dragenter') || []) fn({ target: overlay1 });
+    assert.equal(ctrl.getActiveTab(), 'chat', '外部拖拽进入覆层时必须自动切回对话');
+
+    // 2. 模拟用户点击聚焦第二分屏（Split View pane 2），三 Tab、覆层与概览服务器区块应自动迁移至 pane 2
+    for (const fn of dom.docListeners.get('pointerdown') || []) fn({ target: pane2Input });
+    assert.equal(ctrl.getCurrentConversationId(), 'conv-pane2', '聚焦分屏 2 时应识别分屏 2 的会话 ID');
+    assert.ok(pane2Titlebar.querySelector('[data-tiangong-root="session-tabs-bar"]'), '三 Tab 应挂载到分屏 2 顶栏');
+
+    ctrl.setActiveTab('context');
+    assert.ok(pane2Chat.querySelector('[data-tiangong-root="session-tabs-overlay"]'), '分屏 2 覆层应挂载在分屏 2 聊天区内');
+    assert.equal(dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]'), null, '分屏 1 不应残留分屏 2 的覆层');
+
+    // 验证 overview-client 的服务器区块也随聚焦分屏 2 迁移并切换至分屏 2 工作区
+    await waitFor(() => Boolean(pane2Overview.querySelector('[data-tiangong-root="dev-servers"]')));
+    assert.equal(sandbox.__tiangongNative.getState().workspaceRoot, 'D:/WsTwo', '聚焦分屏 2 后概览服务器应切至分屏 2 工作区');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('R1 Major-6 回归: Split View 侧栏点击不回跳(chat/context)、4层不对称嵌套精准命中、同工作区关闭分屏2自动回迁分屏1', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({
+    pathname: '/c/conv-sp1',
+    workspaceUri: 'file:///D:/WsShared',
+    withTitlebarAnchor: true,
+    withOverviewHost: true,
+    overviewInsideHost: true
+  });
+
+  // 将分屏 1 收拢至独立 splitPane1 容器，使侧栏成为分屏外兄弟节点（点击侧栏时到两分屏 LCA 均为 rootEl）
+  const splitPane1 = dom.documentObj.createElement('div');
+  splitPane1.appendChild(dom.titlebarContainer);
+  splitPane1.appendChild(dom.overviewPanelHost);
+  dom.rootEl.appendChild(splitPane1);
+  dom.overviewPanelHost.__reactFiber$p1 = {
+    tag: 10,
+    memoizedProps: { value: { conversationId: 'conv-sp1' } },
+    return: null
+  };
+
+  // 构建分屏 2：在 titlebar、host、overview 外部各多套 4 层不对称嵌套 div，并仅在 Context Provider / Message input 放 conversationId
+  const wrapDepth = (node, layers) => {
+    let cur = node;
+    for (let i = 0; i < layers; i++) {
+      const box = dom.documentObj.createElement('div');
+      box.appendChild(cur);
+      cur = box;
+    }
+    return cur;
+  };
+  const splitPane2 = dom.documentObj.createElement('div');
+  const pane2Titlebar = dom.documentObj.createElement('div');
+  const pane2MoreBtn = dom.documentObj.createElement('button');
+  pane2MoreBtn.setAttribute('data-testid', 'titlebar-more-actions');
+  pane2Titlebar.appendChild(pane2MoreBtn);
+
+  const pane2Host = dom.documentObj.createElement('div');
+  pane2Host.setAttribute('data-testid', 'overview-panel-host');
+  const pane2Chat = dom.documentObj.createElement('div');
+  const pane2Input = dom.documentObj.createElement('textarea');
+  pane2Input.setAttribute('aria-label', 'Message input');
+  pane2Input.__reactFiber$p2 = {
+    tag: 10,
+    memoizedProps: { value: { trajectoryId: 'conv-sp2' } },
+    return: null
+  };
+  pane2Chat.appendChild(pane2Input);
+
+  const pane2Overview = dom.documentObj.createElement('aside');
+  pane2Overview.setAttribute('data-testid', 'overview-panel');
+  pane2Host.appendChild(pane2Chat);
+  pane2Host.appendChild(wrapDepth(pane2Overview, 4));
+  splitPane2.appendChild(wrapDepth(pane2Titlebar, 4));
+  splitPane2.appendChild(wrapDepth(pane2Host, 4));
+  dom.rootEl.appendChild(splitPane2);
+
+  // 两分屏共享同一工作区，验证关闭分屏 2 即使工作区不变也能通过 contextTimer 检测到 detached 自动回迁分屏 1
+  dom.setSummaries({
+    'conv-sp1': {
+      title: '分屏 1',
+      status: 'IDLE',
+      stepCount: 3,
+      trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/WsShared' }] }
+    },
+    'conv-sp2': {
+      title: '分屏 2',
+      status: 'IDLE',
+      stepCount: 6,
+      trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/WsShared' }] }
+    }
+  });
+
+  const capturedIntervals = [];
+  const customSetInterval = (fn, ms) => {
+    const entry = { fn, ms, cleared: false };
+    capturedIntervals.push(entry);
+    return entry;
+  };
+  const customClearInterval = (handle) => {
+    if (handle && typeof handle === 'object') handle.cleared = true;
+  };
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: msg.params.workspaceRoot, servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.session') return createMockSessionResponse(msg.params.conversationId);
+    return undefined;
+  }, {
+    setInterval: customSetInterval,
+    clearInterval: customClearInterval
+  });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+    const sidebarLink = dom.documentObj.querySelector('a[href="/customizations"]');
+    assert.ok(sidebarLink);
+
+    // 1) 不对称 4 层嵌套下点击分屏 2 输入框，精准命中分屏 2（含 Context Provider value.trajectoryId 解析）
+    for (const fn of dom.docListeners.get('pointerdown') || []) fn({ type: 'pointerdown', target: pane2Input });
+    assert.equal(ctrl.getActiveTab(), 'chat');
+    assert.equal(ctrl.getCurrentConversationId(), 'conv-sp2');
+    assert.ok(pane2Titlebar.querySelector('[data-tiangong-root="session-tabs-bar"]'), '不对称 4 层嵌套下三 Tab 应命中分屏 2');
+    await waitFor(() => Boolean(pane2Overview.querySelector('[data-tiangong-root="dev-servers"]')));
+
+    // 2) chat 态点击侧栏不得回跳分屏 1
+    for (const fn of dom.docListeners.get('pointerdown') || []) fn({ type: 'pointerdown', target: sidebarLink });
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(ctrl.getCurrentConversationId(), 'conv-sp2', 'chat 态点击侧栏不得回跳分屏 1');
+    assert.ok(pane2Titlebar.querySelector('[data-tiangong-root="session-tabs-bar"]'), 'chat 态点击侧栏后三 Tab 仍须留在分屏 2');
+    assert.ok(pane2Overview.querySelector('[data-tiangong-root="dev-servers"]'), 'chat 态点击侧栏后概览区块仍须留在分屏 2');
+
+    // 3) context 态点击侧栏及点击 dev-servers-modal 内部同样不得回跳分屏 1
+    ctrl.setActiveTab('context');
+    assert.ok(pane2Chat.querySelector('[data-tiangong-root="session-tabs-overlay"]'));
+    for (const fn of dom.docListeners.get('pointerdown') || []) fn({ type: 'pointerdown', target: sidebarLink });
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(ctrl.getCurrentConversationId(), 'conv-sp2', 'context 态点击侧栏不得回跳分屏 1');
+    assert.ok(pane2Titlebar.querySelector('[data-tiangong-root="session-tabs-bar"]'));
+    assert.ok(pane2Chat.querySelector('[data-tiangong-root="session-tabs-overlay"]'));
+    assert.ok(pane2Overview.querySelector('[data-tiangong-root="dev-servers"]'));
+
+    const fakeModal = dom.documentObj.createElement('div');
+    fakeModal.setAttribute('data-tiangong-root', 'dev-servers-modal');
+    const fakeModalBtn = dom.documentObj.createElement('button');
+    fakeModal.appendChild(fakeModalBtn);
+    dom.body.appendChild(fakeModal);
+    for (const fn of dom.docListeners.get('pointerdown') || []) fn({ type: 'pointerdown', target: fakeModalBtn });
+    assert.equal(ctrl.getCurrentConversationId(), 'conv-sp2', '点击 dev-servers-modal 内节点不得改变分屏焦点');
+    fakeModal.remove();
+
+    // 4) 关闭分屏 2（同工作区场景）：主动触发 contextTimer 轮询，overview-client 与 session-tabs 均须自动回迁至分屏 1
+    splitPane2.remove();
+    for (const entry of capturedIntervals) {
+      if (!entry.cleared) entry.fn();
+    }
+    assert.equal(ctrl.getCurrentConversationId(), 'conv-sp1', '关闭分屏 2 后应回迁至分屏 1 会话');
+    assert.ok(dom.titlebarContainer.querySelector('[data-tiangong-root="session-tabs-bar"]'), '关闭分屏 2 后三 Tab 应回迁分屏 1');
+    assert.ok(dom.overviewPanel.querySelector('[data-tiangong-root="dev-servers"]'), '同工作区下关闭分屏 2 后概览服务器区块应通过 detached 探测回迁分屏 1');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('R1 Major-7 回归: 覆层异常拖拽状态自愈（切 Tab / 外部 dragstart / pointerdown）、composedPath 命中与 dispose 监听器彻底清零', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({
+    pathname: '/c/conv-drag',
+    withTitlebarAnchor: true,
+    withOverviewHost: true,
+    overviewInsideHost: true
+  });
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.session') return createMockSessionResponse(msg.params.conversationId);
+    return undefined;
+  });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+    ctrl.setActiveTab('context');
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    assert.ok(overlay);
+
+    // 1) 覆层内 dragstart 缺失 dragend，随后切到 chat 再切回 context：internalDragActive 必须已自愈清零，外部 dragenter 能切回 chat
+    for (const fn of overlay.listeners.get('dragstart') || []) fn({ target: overlay });
+    ctrl.setActiveTab('chat');
+    ctrl.setActiveTab('context');
+    for (const fn of dom.winListeners.get('dragenter') || []) fn({ target: overlay });
+    assert.equal(ctrl.getActiveTab(), 'chat', '切 Tab 复位后外部 dragenter 必须成功切回 chat');
+
+    // 2) 覆层内 dragstart 缺失 dragend，随后外部节点触发 window 捕获阶段 dragstart：必须实时重写 internalDragActive=false，随后外部 dragenter 成功切回 chat
+    ctrl.setActiveTab('context');
+    for (const fn of overlay.listeners.get('dragstart') || []) fn({ target: overlay });
+    const sidebarLink = dom.documentObj.querySelector('a[href="/customizations"]');
+    for (const fn of dom.winListeners.get('dragstart') || []) fn({ target: sidebarLink });
+    for (const fn of dom.winListeners.get('dragenter') || []) fn({ target: overlay });
+    assert.equal(ctrl.getActiveTab(), 'chat', '外部新 dragstart 覆盖内部拖拽标志后 dragenter 必须切回 chat');
+
+    // 3) 覆层内 dragstart 缺失 dragend，随后 pointerdown 触发复位：外部 dragenter（仅通过 composedPath 命中 overlay）必须成功切回 chat
+    ctrl.setActiveTab('context');
+    for (const fn of overlay.listeners.get('dragstart') || []) fn({ target: overlay });
+    for (const fn of dom.docListeners.get('pointerdown') || []) fn({ type: 'pointerdown', target: overlay });
+    const shadowInnerTarget = dom.documentObj.createElement('span');
+    for (const fn of dom.winListeners.get('dragenter') || []) {
+      fn({
+        target: shadowInnerTarget,
+        composedPath: () => [shadowInnerTarget, overlay, dom.chatPane, dom.body]
+      });
+    }
+    assert.equal(ctrl.getActiveTab(), 'chat', 'composedPath 包含 overlayEl 时 dragenter 必须成功切回 chat');
+
+    // 4) dispose() 后 overlay、document、window 全部监听集合必须清零
+    ctrl.setActiveTab('context');
+    assert.ok((overlay.listeners.get('dragstart')?.size || 0) >= 1);
+    assert.ok((dom.winListeners.get('dragstart')?.size || 0) >= 1);
+    assert.ok((dom.docListeners.get('pointerdown')?.size || 0) >= 1);
+
+    sandbox.__tiangongNative.dispose();
+
+    assert.equal(overlay.listeners.get('dragstart')?.size || 0, 0, 'unmountOverlay 必须移除 overlay dragstart 监听');
+    assert.equal(overlay.listeners.get('dragend')?.size || 0, 0, 'unmountOverlay 必须移除 overlay dragend 监听');
+    assert.equal(overlay.listeners.get('drop')?.size || 0, 0, 'unmountOverlay 必须移除 overlay drop 监听');
+    for (const [evType, set] of dom.docListeners.entries()) {
+      assert.equal(set.size, 0, `dispose 后 document 监听 ${evType} 必须清零`);
+    }
+    for (const [evType, set] of dom.winListeners.entries()) {
+      assert.equal(set.size, 0, `dispose 后 window 监听 ${evType} 必须清零`);
+    }
+  } finally {
+    sandbox.__tiangongNative?.dispose();
+  }
+});
+
+test('R2 Major-1 回归: (a) 侧栏 Fiber 不得劫持会话 ID，(b) 3 分屏关闭聚焦分屏后断连 anchor 不得滞留已关闭会话 ID', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+
+  // (a) 2 分屏场景：分屏 2 仅在消息子项挂 conv-sp2，侧栏节点挂 conv-other -> 点侧栏不得劫持为 conv-other，且三 Tab 留在分屏 2
+  {
+    const dom = createSessionTabsMockDom({
+      pathname: '/c/conv-sp1',
+      workspaceUri: 'file:///D:/WsOne',
+      withTitlebarAnchor: true,
+      withOverviewHost: true,
+      overviewInsideHost: true
+    });
+
+    const splitPane1 = dom.documentObj.createElement('div');
+    splitPane1.appendChild(dom.titlebarContainer);
+    splitPane1.appendChild(dom.overviewPanelHost);
+    dom.rootEl.appendChild(splitPane1);
+
+    const splitPane2 = dom.documentObj.createElement('div');
+    const pane2Titlebar = dom.documentObj.createElement('div');
+    const pane2MoreBtn = dom.documentObj.createElement('button');
+    pane2MoreBtn.setAttribute('data-testid', 'titlebar-more-actions');
+    pane2Titlebar.appendChild(pane2MoreBtn);
+    const pane2Host = dom.documentObj.createElement('div');
+    pane2Host.setAttribute('data-testid', 'overview-panel-host');
+    const pane2Chat = dom.documentObj.createElement('div');
+    const pane2Msg = dom.documentObj.createElement('div');
+    pane2Msg.__reactFiber$msg = { memoizedProps: { conversationId: 'conv-sp2' }, return: null };
+    pane2Chat.appendChild(pane2Msg);
+    const pane2Overview = dom.documentObj.createElement('aside');
+    pane2Overview.setAttribute('data-testid', 'overview-panel');
+    pane2Host.appendChild(pane2Chat);
+    pane2Host.appendChild(pane2Overview);
+    splitPane2.appendChild(pane2Titlebar);
+    splitPane2.appendChild(pane2Host);
+    dom.rootEl.appendChild(splitPane2);
+
+    const sidebarNav = dom.documentObj.querySelector('[data-testid="sidebar-navigation-items"]');
+    const sidebarConvRow = dom.documentObj.createElement('button');
+    sidebarConvRow.textContent = '其他历史会话';
+    sidebarConvRow.__reactFiber$side = { memoizedProps: { conversationId: 'conv-other' }, return: null };
+    sidebarNav.appendChild(sidebarConvRow);
+
+    dom.setSummaries({
+      'conv-sp1': { title: '分屏 1', status: 'IDLE', stepCount: 2 },
+      'conv-sp2': { title: '分屏 2', status: 'IDLE', stepCount: 5 },
+      'conv-other': { title: '侧栏其他会话', status: 'IDLE', stepCount: 9 }
+    });
+
+    const { sandbox, hostCalls } = runSandbox(dom, bundled, (msg) => {
+      if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+      if (msg.method === 'servers.list') return { workspaceRoot: '', servers: [], detected: [], otherRunning: [] };
+      if (msg.method === 'insights.session') return createMockSessionResponse(msg.params.conversationId);
+      return undefined;
+    });
+
+    try {
+      const ctrl = sandbox.__tiangongNative.sessionTabs;
+      // 聚焦分屏 2 消息子项，确认准确命中 conv-sp2 并挂载至分屏 2
+      for (const fn of dom.docListeners.get('pointerdown') || []) fn({ type: 'pointerdown', target: pane2Msg });
+      assert.equal(ctrl.getCurrentConversationId(), 'conv-sp2');
+      assert.ok(pane2Titlebar.querySelector('[data-tiangong-root="session-tabs-bar"]'));
+
+      // 点击带 conv-other Fiber 的侧栏节点：严格保持在 conv-sp2 且三 Tab 留在分屏 2
+      for (const fn of dom.docListeners.get('pointerdown') || []) fn({ type: 'pointerdown', target: sidebarConvRow });
+      assert.equal(ctrl.getCurrentConversationId(), 'conv-sp2', '侧栏外层点击不得污染或劫持聚焦分屏会话 ID');
+      assert.ok(pane2Titlebar.querySelector('[data-tiangong-root="session-tabs-bar"]'), '点击侧栏后三 Tab 仍须留在分屏 2');
+
+      // 聚焦 pane2Msg 后点击分屏 2 顶栏自有 Tab 按钮（依次触发 pointerdown -> focusin -> click）
+      const ctxTabBtn = pane2Titlebar.querySelector('[data-tg-tab="context"]');
+      assert.ok(ctxTabBtn);
+      for (const fn of dom.docListeners.get('pointerdown') || []) fn({ type: 'pointerdown', target: ctxTabBtn });
+      for (const fn of dom.docListeners.get('focusin') || []) fn({ type: 'focusin', target: ctxTabBtn });
+      ctxTabBtn.click();
+      await waitFor(() => hostCalls.some((c) => c.method === 'insights.session'));
+      assert.equal(ctrl.getCurrentConversationId(), 'conv-sp2', '点击自有 Tab 按钮不得回落为分屏 1');
+      assert.equal(ctrl.getActiveTab(), 'context');
+      assert.ok(pane2Chat.querySelector('[data-tiangong-root="session-tabs-overlay"]'), '覆层应挂在分屏 2 聊天区');
+      const lastSessionCall = hostCalls.filter((c) => c.method === 'insights.session').at(-1);
+      assert.equal(lastSessionCall?.params?.conversationId, 'conv-sp2', 'insights.session RPC 参数必须为 conv-sp2');
+
+      // context 态下点击侧栏节点：保持 context 态且会话 ID 仍为 conv-sp2
+      for (const fn of dom.docListeners.get('pointerdown') || []) fn({ type: 'pointerdown', target: sidebarConvRow });
+      assert.equal(ctrl.getActiveTab(), 'context', 'context 态点击侧栏不得复位为 chat');
+      assert.equal(ctrl.getCurrentConversationId(), 'conv-sp2', 'context 态点击侧栏不得污染会话 ID');
+    } finally {
+      sandbox.__tiangongNative.dispose();
+    }
+  }
+
+  // (b) 3 分屏场景：分屏 3 仅在 pane3MoreBtn 挂 conv-sp3；点击无 Fiber 的 pane3.chat 仍保 conv-sp3，移除分屏 3 后回退 conv-sp1
+  {
+    const dom = createSessionTabsMockDom({
+      pathname: '/c/conv-sp1',
+      workspaceUri: 'file:///D:/WsOne',
+      withTitlebarAnchor: true,
+      withOverviewHost: true,
+      overviewInsideHost: true
+    });
+
+    const splitPane1 = dom.documentObj.createElement('div');
+    splitPane1.appendChild(dom.titlebarContainer);
+    splitPane1.appendChild(dom.overviewPanelHost);
+    dom.rootEl.appendChild(splitPane1);
+
+    const makeSplitPane = (convId, attachOnlyToAnchor = false) => {
+      const pane = dom.documentObj.createElement('div');
+      const titlebar = dom.documentObj.createElement('div');
+      const moreBtn = dom.documentObj.createElement('button');
+      moreBtn.setAttribute('data-testid', 'titlebar-more-actions');
+      titlebar.appendChild(moreBtn);
+      const host = dom.documentObj.createElement('div');
+      host.setAttribute('data-testid', 'overview-panel-host');
+      const chat = dom.documentObj.createElement('div');
+      const overview = dom.documentObj.createElement('aside');
+      overview.setAttribute('data-testid', 'overview-panel');
+      host.appendChild(chat);
+      host.appendChild(overview);
+      pane.appendChild(titlebar);
+      pane.appendChild(host);
+      if (attachOnlyToAnchor) {
+        moreBtn.__reactFiber$anc = { memoizedProps: { conversationId: convId }, return: null };
+      } else {
+        host.__reactFiber$host = { memoizedProps: { conversationId: convId }, return: null };
+      }
+      dom.rootEl.appendChild(pane);
+      return { pane, titlebar, moreBtn, host, chat, overview };
+    };
+
+    makeSplitPane('conv-sp2', false);
+    const pane3 = makeSplitPane('conv-sp3', true);
+
+    dom.setSummaries({
+      'conv-sp1': { title: '分屏 1', status: 'IDLE', stepCount: 2 },
+      'conv-sp2': { title: '分屏 2', status: 'IDLE', stepCount: 4 },
+      'conv-sp3': { title: '分屏 3', status: 'IDLE', stepCount: 6 }
+    });
+
+    const { sandbox } = runSandbox(dom, bundled, (msg) => {
+      if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+      if (msg.method === 'servers.list') return { workspaceRoot: '', servers: [], detected: [], otherRunning: [] };
+      if (msg.method === 'insights.session') return createMockSessionResponse(msg.params.conversationId);
+      return undefined;
+    });
+
+    try {
+      const ctrl = sandbox.__tiangongNative.sessionTabs;
+      // 聚焦分屏 3（仅 pane3.moreBtn 上有 conv-sp3 Fiber）
+      for (const fn of dom.docListeners.get('pointerdown') || []) fn({ type: 'pointerdown', target: pane3.moreBtn });
+      assert.equal(ctrl.getCurrentConversationId(), 'conv-sp3');
+      assert.ok(pane3.titlebar.querySelector('[data-tiangong-root="session-tabs-bar"]'));
+
+      // 再点击无 Fiber 的 pane3.chat：仍通过同分屏 connectedAnchor 保住 conv-sp3
+      for (const fn of dom.docListeners.get('pointerdown') || []) fn({ type: 'pointerdown', target: pane3.chat });
+      assert.equal(ctrl.getCurrentConversationId(), 'conv-sp3', '点击同分屏无 Fiber 聊天区仍应通过 connectedAnchor 识别为 conv-sp3');
+
+      // 移除分屏 3（剩余分屏 1 与分屏 2 仍处于 Split View），触发 sync 后必须回退为存活分屏 conv-sp1
+      pane3.pane.remove();
+      sandbox.__tiangongNative.refresh();
+      assert.equal(ctrl.getCurrentConversationId(), 'conv-sp1', '关闭分屏 3 后不得滞留在已关闭的 conv-sp3，应回退为 URL 对应存活分屏 conv-sp1');
+      assert.ok(dom.titlebarContainer.querySelector('[data-tiangong-root="session-tabs-bar"]'));
+    } finally {
+      sandbox.__tiangongNative.dispose();
+    }
+  }
+});
+
+test('Final Major-2 回归: Split View 单侧折叠/关闭 Overview 时 session-tabs 与 overview-client 零跨分屏串扰', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+
+  // 用例 1：分屏 1 保留 pane1Overview(conv-sp1)，分屏 2 移除 pane2Overview 且仅 pane2Input 挂 conv-sp2 -> 聚焦分屏 2 切 context 挂 pane2Chat 且 right === '0'
+  {
+    const dom = createSessionTabsMockDom({
+      pathname: '/c/conv-sp1',
+      workspaceUri: 'file:///D:/WsOne',
+      withTitlebarAnchor: true,
+      withOverviewHost: true,
+      overviewInsideHost: true
+    });
+
+    const splitPane1 = dom.documentObj.createElement('div');
+    splitPane1.appendChild(dom.titlebarContainer);
+    splitPane1.appendChild(dom.overviewPanelHost);
+    dom.rootEl.appendChild(splitPane1);
+    dom.overviewPanel.__reactFiber$ov1 = { memoizedProps: { conversationId: 'conv-sp1' }, return: null };
+
+    const splitPane2 = dom.documentObj.createElement('div');
+    const pane2Titlebar = dom.documentObj.createElement('div');
+    const pane2MoreBtn = dom.documentObj.createElement('button');
+    pane2MoreBtn.setAttribute('data-testid', 'titlebar-more-actions');
+    pane2Titlebar.appendChild(pane2MoreBtn);
+    const pane2Host = dom.documentObj.createElement('div');
+    pane2Host.setAttribute('data-testid', 'overview-panel-host');
+    const pane2Chat = dom.documentObj.createElement('div');
+    const pane2Input = dom.documentObj.createElement('textarea');
+    pane2Input.setAttribute('aria-label', 'Message input');
+    pane2Input.__reactFiber$in2 = { memoizedProps: { conversationId: 'conv-sp2' }, return: null };
+    pane2Chat.appendChild(pane2Input);
+    pane2Host.appendChild(pane2Chat);
+    // 分屏 2 不包含 overview-panel（模拟用户已折叠/关闭分屏 2 右侧概览面板）
+    splitPane2.appendChild(pane2Titlebar);
+    splitPane2.appendChild(pane2Host);
+    dom.rootEl.appendChild(splitPane2);
+
+    dom.setSummaries({
+      'conv-sp1': {
+        title: '分屏 1',
+        status: 'IDLE',
+        stepCount: 3,
+        trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/WsOne' }] }
+      },
+      'conv-sp2': {
+        title: '分屏 2',
+        status: 'IDLE',
+        stepCount: 5,
+        trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/WsTwo' }] }
+      }
+    });
+
+    const { sandbox } = runSandbox(dom, bundled, (msg) => {
+      if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+      if (msg.method === 'servers.list') return { workspaceRoot: msg.params.workspaceRoot, servers: [], detected: [], otherRunning: [] };
+      if (msg.method === 'insights.session') return createMockSessionResponse(msg.params.conversationId);
+      return undefined;
+    });
+
+    try {
+      const ctrl = sandbox.__tiangongNative.sessionTabs;
+      for (const fn of dom.docListeners.get('pointerdown') || []) fn({ type: 'pointerdown', target: pane2Input });
+      assert.equal(ctrl.getCurrentConversationId(), 'conv-sp2', '分屏 2 无 Overview 时不得误读分屏 1 的 pane1Overview Fiber');
+
+      ctrl.setActiveTab('context');
+      const overlay = pane2Chat.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+      assert.ok(overlay, '分屏 2 无 Overview 时覆层应稳定挂载在 pane2Chat 内');
+      assert.equal(overlay.style.right, '0', '分屏 2 无 Overview 时不得预留分屏 1 的 Overview 右侧宽度');
+    } finally {
+      sandbox.__tiangongNative.dispose();
+    }
+  }
+
+  // 用例 2：分屏 1 移除 pane1Overview，仅分屏 2 保留 pane2Overview(conv-sp2) -> overview-client 挂载至 pane2Overview 且 workspaceRoot === 'D:/WsTwo'
+  {
+    const dom = createSessionTabsMockDom({
+      pathname: '/c/conv-sp1',
+      workspaceUri: 'file:///D:/WsOne',
+      withTitlebarAnchor: true,
+      withOverviewHost: true,
+      overviewInsideHost: true
+    });
+
+    const splitPane1 = dom.documentObj.createElement('div');
+    splitPane1.appendChild(dom.titlebarContainer);
+    splitPane1.appendChild(dom.overviewPanelHost);
+    dom.rootEl.appendChild(splitPane1);
+    // 移除分屏 1 的 overview-panel
+    dom.overviewPanel.remove();
+
+    const splitPane2 = dom.documentObj.createElement('div');
+    const pane2Titlebar = dom.documentObj.createElement('div');
+    const pane2MoreBtn = dom.documentObj.createElement('button');
+    pane2MoreBtn.setAttribute('data-testid', 'titlebar-more-actions');
+    pane2Titlebar.appendChild(pane2MoreBtn);
+    const pane2Host = dom.documentObj.createElement('div');
+    pane2Host.setAttribute('data-testid', 'overview-panel-host');
+    const pane2Chat = dom.documentObj.createElement('div');
+    const pane2Overview = dom.documentObj.createElement('aside');
+    pane2Overview.setAttribute('data-testid', 'overview-panel');
+    pane2Overview.__reactFiber$ov2 = { memoizedProps: { conversationId: 'conv-sp2' }, return: null };
+    pane2Host.appendChild(pane2Chat);
+    pane2Host.appendChild(pane2Overview);
+    splitPane2.appendChild(pane2Titlebar);
+    splitPane2.appendChild(pane2Host);
+    dom.rootEl.appendChild(splitPane2);
+
+    dom.setSummaries({
+      'conv-sp1': {
+        title: '分屏 1',
+        status: 'IDLE',
+        stepCount: 3,
+        trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/WsOne' }] }
+      },
+      'conv-sp2': {
+        title: '分屏 2',
+        status: 'IDLE',
+        stepCount: 5,
+        trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/WsTwo' }] }
+      }
+    });
+
+    const { sandbox } = runSandbox(dom, bundled, (msg) => {
+      if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+      if (msg.method === 'servers.list') return { workspaceRoot: msg.params.workspaceRoot, servers: [], detected: [], otherRunning: [] };
+      if (msg.method === 'insights.session') return createMockSessionResponse(msg.params.conversationId);
+      return undefined;
+    });
+
+    try {
+      sandbox.__tiangongNative.refresh();
+      await waitFor(() => Boolean(pane2Overview.querySelector('[data-tiangong-root="dev-servers"]')));
+      assert.equal(
+        sandbox.__tiangongNative.getState().workspaceRoot,
+        'D:/WsTwo',
+        '仅分屏 2 展开 Overview 时必须从 pane2Overview Fiber 解析出 conv-sp2 及其工作区 D:/WsTwo'
+      );
+    } finally {
+      sandbox.__tiangongNative.dispose();
+    }
   }
 });

@@ -71,7 +71,11 @@ import {
   decodeStepTimings,
   getConversationHierarchy,
   getSwarmChildren,
+  isSwarmSystemRoleName,
   MONITOR_NAME_REGEX,
+  NARRATOR_NAME_REGEX,
+  readConversationChildCounts,
+  readConversationFamilySummaries,
   readConversationGenerations,
   readConversationSteps,
   readConversationSummaries,
@@ -1579,5 +1583,272 @@ test('antigravity-db & insights-contract R1 回归: WAL 水位、损坏 DB 句�
     assert.equal(extractCommandProgram('   '), '');
   } finally {
     rmSync(appRoot, { recursive: true, force: true });
+  }
+});
+
+test('antigravity-db R1 回归: narrator 识别、summaries 分块与混排/负时区 sinceModifiedMs、childCounts、familySummaries 及 conversation_parents 缺列容错', () => {
+  // 1) NARRATOR_NAME_REGEX 与 isSwarmSystemRoleName 正反边界
+  assert.equal(NARRATOR_NAME_REGEX.test('narrator'), true);
+  assert.equal(NARRATOR_NAME_REGEX.test('narrator-1'), true);
+  assert.equal(NARRATOR_NAME_REGEX.test('swarm_narrator_2'), true);
+  assert.equal(NARRATOR_NAME_REGEX.test('NARRATOR3'), true);
+  assert.equal(NARRATOR_NAME_REGEX.test('narration'), false);
+  assert.equal(NARRATOR_NAME_REGEX.test('narrator-helper'), false);
+
+  assert.equal(isSwarmSystemRoleName('monitor'), true);
+  assert.equal(isSwarmSystemRoleName('swarm-monitor-1'), true);
+  assert.equal(isSwarmSystemRoleName('narrator'), true);
+  assert.equal(isSwarmSystemRoleName('swarm_narrator-2'), true);
+  assert.equal(isSwarmSystemRoleName('worker-1'), false);
+  assert.equal(isSwarmSystemRoleName(''), false);
+  assert.equal(isSwarmSystemRoleName(null), false);
+
+  // 2) readConversationSummaries({ conversationIds })（空数组、去重、>400 分块）与 sinceModifiedMs（负时区偏移、数值+文本混排、降序+limit）
+  const appMixed = mkdtempSync(join(tmpdir(), 'tg-r1-mixed-'));
+  try {
+    const db = new DatabaseSync(join(appMixed, 'conversation_summaries.db'));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT DEFAULT '',
+        agent_name TEXT DEFAULT '',
+        parent_conversation_id TEXT DEFAULT '',
+        killed INTEGER DEFAULT 0,
+        status TEXT DEFAULT '',
+        last_modified_time ANY
+      );
+      CREATE TABLE conversation_parents (
+        conversation_id TEXT PRIMARY KEY,
+        parent_id TEXT
+      );
+    `);
+    const ins = db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)');
+    db.exec('BEGIN');
+    // 插入 450 条常规记录用于验证 >400 分块查询
+    for (let i = 0; i < 450; i++) {
+      const id = `bulk-${String(i).padStart(3, '0')}`;
+      ins.run(id, `bulk ${i}`, '', '', 0, 'IDLE', '2026-11-20 00:00:00+00:00');
+    }
+    // 窗口基准：2026-12-01T00:30:00Z
+    const sinceMs = Date.parse('2026-12-01T00:30:00Z');
+    // 负时区文本（本地日期是 11-30 20:00-05:00，实际 UTC 是 12-01T01:00:00Z，晚于 sinceMs）
+    ins.run('tz-neg', '负时区较新', '', '', 0, 'IDLE', '2026-11-30 20:00:00-05:00');
+    // 数值毫秒（12-01T02:00:00Z，最新）
+    const newestNumMs = Date.parse('2026-12-01T02:00:00Z');
+    ins.run('num-newest', '数值最新', '', '', 0, 'IDLE', newestNumMs);
+    // 数值毫秒（早于 sinceMs，应被过滤）
+    ins.run('num-old', '数值旧记录', '', '', 0, 'IDLE', Date.parse('2026-11-30T12:00:00Z'));
+    // UTC 文本（12-01T01:30:00Z，第二新）
+    ins.run('txt-mid', '文本第二新', '', '', 0, 'IDLE', '2026-12-01 01:30:00+00:00');
+    // 仅在 conversation_parents 补齐父 ID 的行
+    ins.run('rel-only-child', '关联表补父', 'worker-rel', '', 0, 'IDLE', '2026-12-01 00:10:00+00:00');
+    db.prepare('INSERT INTO conversation_parents VALUES (?, ?)').run('rel-only-child', 'bulk-000');
+    db.exec('COMMIT');
+    db.close();
+
+    // 空数组直接返回 []
+    assert.deepEqual(readConversationSummaries({ appDataDir: appMixed, conversationIds: [] }), []);
+
+    // >400 分块 + 去重（450 个唯一 ID + 重复项）
+    const manyIds = Array.from({ length: 450 }, (_, i) => `bulk-${String(i).padStart(3, '0')}`);
+    manyIds.push('bulk-000', 'bulk-449', '  ', '');
+    const bulkRes = readConversationSummaries({ appDataDir: appMixed, conversationIds: manyIds });
+    assert.equal(bulkRes.length, 450, '>400 分块与去重应精确返回 450 条');
+
+    // conversation_parents 自动补齐 parentConversationId
+    const relRes = readConversationSummaries({ appDataDir: appMixed, conversationIds: ['rel-only-child'] });
+    assert.equal(relRes.length, 1);
+    assert.equal(relRes[0].parentConversationId, 'bulk-000');
+
+    // sinceModifiedMs 混合类型（数值 + 文本）+ 负时区偏移 + 真实时间戳降序 + limit 截断
+    const sinceAll = readConversationSummaries({ appDataDir: appMixed, sinceModifiedMs: sinceMs });
+    assert.deepEqual(
+      sinceAll.map((r) => r.conversationId),
+      ['num-newest', 'txt-mid', 'tz-neg'],
+      '混排与负时区偏移必须按真实 epoch 降序返回全部 3 条命中项且不漏数值/负时区行'
+    );
+    assert.equal(sinceAll[0].lastModifiedMs, newestNumMs, '数值型 last_modified_time 的 lastModifiedMs 必须保留精确毫秒');
+
+    const sinceTop2 = readConversationSummaries({ appDataDir: appMixed, sinceModifiedMs: sinceMs, limit: 2 });
+    assert.deepEqual(sinceTop2.map((r) => r.conversationId), ['num-newest', 'txt-mid'], 'limit 必须在精排后截断');
+  } finally {
+    rmSync(appMixed, { recursive: true, force: true });
+  }
+
+  // 3) readConversationChildCounts、readConversationFamilySummaries 与 getSwarmChildren 双表合并/去重/排序
+  const appFamily = mkdtempSync(join(tmpdir(), 'tg-r1-family-'));
+  try {
+    const db = new DatabaseSync(join(appFamily, 'conversation_summaries.db'));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT DEFAULT '',
+        agent_name TEXT DEFAULT '',
+        parent_conversation_id TEXT DEFAULT '',
+        killed INTEGER DEFAULT 0,
+        status TEXT DEFAULT '',
+        last_modified_time TEXT DEFAULT ''
+      );
+      CREATE TABLE conversation_parents (
+        conversation_id TEXT PRIMARY KEY,
+        parent_id TEXT
+      );
+    `);
+    const ins = db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)');
+    const insRel = db.prepare('INSERT INTO conversation_parents VALUES (?, ?)');
+    ins.run('fam-root', '根会话', '', '', 0, 'IDLE', '2026-12-01 10:00:00Z');
+    // w-direct 仅在 parent_conversation_id 中
+    ins.run('fam-w1', 'worker1', 'worker-1', 'fam-root', 0, 'IDLE', '2026-12-01 10:01:00Z');
+    // w-both 同时出现在两张表，不得重复计数
+    ins.run('fam-w2', 'worker2', 'worker-2', 'fam-root', 0, 'IDLE', '2026-12-01 10:02:00Z');
+    insRel.run('fam-w2', 'fam-root');
+    // w-rel 仅在 conversation_parents 中且时间最新（验证 getSwarmChildren 合并后按 modifiedMs 降序）
+    ins.run('fam-rev', 'reviewer', 'code-reviewer', '', 0, 'IDLE', '2026-12-01 10:05:00Z');
+    insRel.run('fam-rev', 'fam-root');
+    // 二级后代仅在 conversation_parents 中
+    ins.run('fam-helper', 'helper', 'sub-helper', '', 0, 'IDLE', '2026-12-01 10:04:00Z');
+    insRel.run('fam-helper', 'fam-w1');
+    // 无关会话（不得出现在 fam-root 家族中）
+    ins.run('unrelated-1', '无关会话', '', '', 0, 'IDLE', '2026-12-01 10:09:00Z');
+    db.close();
+
+    // readConversationChildCounts 去重统计
+    const counts = readConversationChildCounts(['fam-root', 'fam-w1', 'unrelated-1'], { appDataDir: appFamily });
+    assert.equal(counts.get('fam-root'), 3, 'fam-root 下 direct+both+rel 去重后应为 3');
+    assert.equal(counts.get('fam-w1'), 1);
+    assert.equal(counts.get('unrelated-1'), undefined);
+    assert.equal(readConversationChildCounts([], { appDataDir: appFamily }).size, 0);
+
+    // readConversationFamilySummaries 从二级后代锚定仍可向上回溯至 fam-root 并收集整棵家族树，排除无关会话
+    const family = readConversationFamilySummaries('fam-helper', { appDataDir: appFamily });
+    const familyIds = new Set(family.map((f) => f.conversationId));
+    assert.deepEqual(
+      [...familyIds].sort(),
+      ['fam-helper', 'fam-rev', 'fam-root', 'fam-w1', 'fam-w2']
+    );
+    assert.equal(familyIds.has('unrelated-1'), false);
+    assert.equal(family.find((f) => f.conversationId === 'fam-rev')?.parentConversationId, 'fam-root');
+    assert.equal(family.find((f) => f.conversationId === 'fam-helper')?.parentConversationId, 'fam-w1');
+
+    // getSwarmChildren 合并 conversation_parents 且按 modifiedMs 降序，最新 review 压过旧 impl
+    const swarmKids = getSwarmChildren('fam-root', { appDataDir: appFamily });
+    assert.equal(swarmKids.allWorkers.length, 3);
+    assert.equal(swarmKids.allWorkers[0].conversationId, 'fam-rev');
+    assert.equal(swarmKids.hasReviewWorker, true);
+    assert.equal(swarmKids.hasReviewForLatestBatch, true);
+  } finally {
+    rmSync(appFamily, { recursive: true, force: true });
+  }
+
+  // 4) 缺列容错 A：conversation_summaries 缺少 parent_conversation_id 与 last_modified_time，仅靠 conversation_parents 关联
+  const appNoParentCol = mkdtempSync(join(tmpdir(), 'tg-r1-noparent-'));
+  try {
+    const db = new DatabaseSync(join(appNoParentCol, 'conversation_summaries.db'));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        agent_name TEXT DEFAULT '',
+        killed INTEGER DEFAULT 0,
+        status TEXT DEFAULT ''
+      );
+      CREATE TABLE conversation_parents (
+        conversation_id TEXT PRIMARY KEY,
+        parent_id TEXT
+      );
+    `);
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)').run('np-root', '', 0, 'IDLE');
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)').run('np-w1', 'worker-a', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    db.prepare('INSERT INTO conversation_parents VALUES (?, ?)').run('np-w1', 'np-root');
+    db.close();
+
+    // 带 conversationIds + sinceModifiedMs 且缺 last_modified_time 列时不崩溃不误滤
+    const npSummaries = readConversationSummaries({
+      appDataDir: appNoParentCol,
+      conversationIds: ['np-root', 'np-w1'],
+      sinceModifiedMs: Date.now()
+    });
+    assert.equal(npSummaries.length, 2);
+    assert.equal(npSummaries.find((s) => s.conversationId === 'np-w1')?.parentConversationId, 'np-root');
+
+    const npHier = getConversationHierarchy('np-root', { appDataDir: appNoParentCol });
+    assert.equal(npHier.activeSwarmWorkers.length, 1);
+    assert.equal(npHier.activeSwarmWorkers[0].conversationId, 'np-w1');
+
+    const npSwarm = getSwarmChildren('np-root', { appDataDir: appNoParentCol });
+    assert.equal(npSwarm.allWorkers.length, 1);
+    assert.equal(npSwarm.allWorkers[0].conversationId, 'np-w1');
+
+    const npCounts = readConversationChildCounts(['np-root'], { appDataDir: appNoParentCol });
+    assert.equal(npCounts.get('np-root'), 1);
+
+    const npFamily = readConversationFamilySummaries('np-w1', { appDataDir: appNoParentCol });
+    assert.deepEqual(npFamily.map((f) => f.conversationId).sort(), ['np-root', 'np-w1']);
+  } finally {
+    rmSync(appNoParentCol, { recursive: true, force: true });
+  }
+
+  // 5) 缺列容错 B：conversation_parents 存在但缺失 conversation_id 列（仅含 parent_id），全接口不得崩溃
+  const appBadParents = mkdtempSync(join(tmpdir(), 'tg-r1-badparents-'));
+  try {
+    const db = new DatabaseSync(join(appBadParents, 'conversation_summaries.db'));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        agent_name TEXT DEFAULT '',
+        parent_conversation_id TEXT DEFAULT '',
+        killed INTEGER DEFAULT 0,
+        status TEXT DEFAULT '',
+        last_modified_time TEXT DEFAULT ''
+      );
+      CREATE TABLE conversation_parents (
+        parent_id TEXT
+      );
+    `);
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)').run('bp-root', '', '', 0, 'IDLE', '2026-12-01T10:00:00Z');
+    db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)').run('bp-w1', 'worker-b', 'bp-root', 0, 'IDLE', '2026-12-01T10:01:00Z');
+    db.prepare('INSERT INTO conversation_parents VALUES (?)').run('bp-root');
+    db.close();
+
+    assert.equal(readConversationSummaries({ appDataDir: appBadParents }).length, 2);
+    assert.equal(getConversationHierarchy('bp-root', { appDataDir: appBadParents }).allSwarmWorkers.length, 1);
+    assert.equal(getSwarmChildren('bp-root', { appDataDir: appBadParents }).allWorkers.length, 1);
+    assert.equal(readConversationChildCounts(['bp-root'], { appDataDir: appBadParents }).get('bp-root'), 1);
+    assert.equal(readConversationFamilySummaries('bp-w1', { appDataDir: appBadParents }).length, 2);
+  } finally {
+    rmSync(appBadParents, { recursive: true, force: true });
+  }
+
+  // 6) R2 Major-2：显式 TEXT affinity 列插入整数毫秒（SQLite 自动转存为 '1796...' 文本）与 ISO 文本混排不得被字典序漏行
+  const appTextAffinity = mkdtempSync(join(tmpdir(), 'tg-r2-text-affinity-'));
+  try {
+    const db = new DatabaseSync(join(appTextAffinity, 'conversation_summaries.db'));
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT DEFAULT '',
+        last_modified_time TEXT
+      );
+    `);
+    const sinceMs = Date.parse('2026-12-01T00:30:00Z');
+    const newestNumMs = Date.parse('2026-12-01T02:00:00Z');
+    const oldNumMs = Date.parse('2026-11-30T12:00:00Z');
+    const ins = db.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?)');
+    ins.run('num-in-text-newest', '文本列整数最新', newestNumMs);
+    ins.run('txt-mid', 'ISO 文本次新', '2026-12-01 01:30:00+00:00');
+    ins.run('num-in-text-old', '文本列整数旧值', oldNumMs);
+    // 核实 SQLite 确实将整数以 text 类型存储
+    const storedType = db.prepare("SELECT typeof(last_modified_time) AS t FROM conversation_summaries WHERE conversation_id = 'num-in-text-newest'").get()?.t;
+    assert.equal(storedType, 'text');
+    db.close();
+
+    const textAffRes = readConversationSummaries({ appDataDir: appTextAffinity, sinceModifiedMs: sinceMs });
+    assert.deepEqual(
+      textAffRes.map((r) => r.conversationId),
+      ['num-in-text-newest', 'txt-mid'],
+      'TEXT affinity 列中的数字文本毫秒不得被 ISO 文本下界漏掉'
+    );
+    assert.equal(textAffRes[0].lastModifiedMs, newestNumMs);
+  } finally {
+    rmSync(appTextAffinity, { recursive: true, force: true });
   }
 });

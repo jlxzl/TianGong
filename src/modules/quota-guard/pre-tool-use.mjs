@@ -15,6 +15,7 @@ import {
 } from '../../core/models.mjs';
 import {
   getConversationHierarchy,
+  isSwarmSystemRoleName,
   MONITOR_NAME_REGEX,
   readLatestGeneration,
   readQuotaSamples,
@@ -110,15 +111,18 @@ function handleSwarmModelSwitch(payload, args, ctx) {
   );
   const targetMember = explicitName || targetInfo.agentName || 'coordinator';
 
-  // monitor 看门狗锁定：禁止通过 swarm.model 将 monitor 切往非配置轻量模型（覆盖 monitor 省略 name 切自己）
+  // 系统角色（monitor 看门狗 / narrator 叙事观察员）锁定：禁止通过 swarm.model 切往非配置轻量模型（覆盖省略 name 切自己）
   if (
     qg.modelRouting.enforceMonitorModel &&
     targetModel &&
-    (MONITOR_NAME_REGEX.test(targetMember) || MONITOR_NAME_REGEX.test(targetInfo.agentName))
+    (isSwarmSystemRoleName(targetMember) || isSwarmSystemRoleName(targetInfo.agentName))
   ) {
     const targetMonitorModel = qg.modelRouting.roles.monitor;
     if (targetMonitorModel && !isSameNormalizedModel(targetModel, targetMonitorModel)) {
-      const reason = `【天工 monitor 模型锁定】已拦截将看门狗 "${targetMember}" 切换为 "${targetModel}"，当前配置锁定为 ${targetMonitorModel}（可在天工设置面板修改）。`;
+      const isMonitorTarget = MONITOR_NAME_REGEX.test(targetMember) || MONITOR_NAME_REGEX.test(targetInfo.agentName);
+      const reason = isMonitorTarget
+        ? `【天工 monitor 模型锁定】已拦截将看门狗 "${targetMember}" 切换为 "${targetModel}"，当前配置锁定为 ${targetMonitorModel}（可在天工设置面板修改）。`
+        : `【天工系统角色模型锁定】已拦截将叙事观察员 "${targetMember}" 切换为 "${targetModel}"，当前配置锁定为 ${targetMonitorModel}（可在天工设置面板修改）。`;
       appendEvent({
         ts: now,
         event: 'PreToolUse',
@@ -126,7 +130,7 @@ function handleSwarmModelSwitch(payload, args, ctx) {
         action: 'deny',
         conversationId: payload.conversationId,
         target: `swarm.model(${targetMember} -> ${targetModel})`,
-        reason: `拦截将 monitor 切换为非锁定模型 ${targetModel}`
+        reason: `拦截将 ${isMonitorTarget ? 'monitor' : 'narrator'} 切换为非锁定模型 ${targetModel}`
       }, { dataDir });
       return { decision: 'deny', reason };
     }
@@ -332,13 +336,16 @@ function handleSwarmAdd(payload, args, ctx) {
   });
   if (lowQuotaDeny) return lowQuotaDeny;
 
-  // 规则 6：monitor 看门狗强制锁定轻量模型（严格匹配 MONITOR_NAME_REGEX）
-  const isMonitorWorker = MONITOR_NAME_REGEX.test(workerName);
-  if (qg.modelRouting.enforceMonitorModel && isMonitorWorker) {
+  // 规则 6：系统角色（monitor 看门狗 / narrator 叙事观察员）强制锁定轻量模型
+  const isSystemRoleWorker = isSwarmSystemRoleName(workerName);
+  if (qg.modelRouting.enforceMonitorModel && isSystemRoleWorker) {
     const targetMonitorModel = qg.modelRouting.roles.monitor;
     if (targetMonitorModel && !isSameNormalizedModel(requestedModel, targetMonitorModel)) {
       const origLabel = requestedModel || '未指定';
-      const overwriteReason = `【天工模型改写·规则 6】看门狗 "${workerName}" 命中 monitor 命名锁定，已将 model 从 ${origLabel} 改写为 ${targetMonitorModel}（可在天工设置面板调整）。`;
+      const isMonitorName = MONITOR_NAME_REGEX.test(workerName);
+      const overwriteReason = isMonitorName
+        ? `【天工模型改写·规则 6】看门狗 "${workerName}" 命中 monitor 命名锁定，已将 model 从 ${origLabel} 改写为 ${targetMonitorModel}（可在天工设置面板调整）。`
+        : `【天工模型改写·规则 6】叙事观察员 "${workerName}" 命中系统角色命名锁定，已将 model 从 ${origLabel} 改写为 ${targetMonitorModel}（可在天工设置面板调整）。`;
       appendEvent({
         ts: now,
         event: 'PreToolUse',
@@ -346,7 +353,7 @@ function handleSwarmAdd(payload, args, ctx) {
         action: 'overwrite',
         conversationId: payload.conversationId,
         target: `swarm.add(${workerName}: ${origLabel} -> ${targetMonitorModel})`,
-        reason: `规则 6 命中看门狗 "${workerName}"：model 由 ${origLabel} 改写为 ${targetMonitorModel}`
+        reason: `规则 6 命中${isMonitorName ? '看门狗' : '叙事观察员'} "${workerName}"：model 由 ${origLabel} 改写为 ${targetMonitorModel}`
       }, { dataDir });
       trackLightweightPass(targetMonitorModel, { tool: 'swarmAdd', count: workerCount, isMonitor: true }, { dataDir, now });
       return {
@@ -401,7 +408,7 @@ function handleSwarmAdd(payload, args, ctx) {
   }
 
   // 合规放行轻量模型（Hydrogen / Flash）时累计独立正反馈分流统计（不污染拦截日志明细表）
-  trackLightweightPass(requestedModel, { tool: 'swarmAdd', count: workerCount, isMonitor: isMonitorWorker }, { dataDir, now });
+  trackLightweightPass(requestedModel, { tool: 'swarmAdd', count: workerCount, isMonitor: isSystemRoleWorker }, { dataDir, now });
   return {};
 }
 
