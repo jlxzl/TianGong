@@ -11,6 +11,8 @@ import { chmodSync, existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
+import { readQuotaHistory } from '../core/antigravity-db.mjs';
+import { hydrateRuntimePricing, startPricingSync } from '../core/pricing-store.mjs';
 import { getPluginDataDir, getSettingsPath, loadSettings } from '../core/settings.mjs';
 import { getRuntimeDir, pruneStaleRuntimeRecords } from '../core/sidecar-client.mjs';
 import { startQuotaSampler } from '../core/quota-sampler.mjs';
@@ -22,7 +24,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.8.2';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.8.3';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 
 function readFileFingerprint(filePath) {
@@ -92,6 +94,7 @@ export async function startSidecar(options = {}) {
   let currentSettings = loadSettings({ dataDir });
   let lastSettingsFingerprint = readFileFingerprint(settingsPath);
   let cdpBridge = null;
+  let pricingSync = null;
   let quotaSampler = null;
   let cacheMonitor = null;
   let contextLedgerMonitor = null;
@@ -123,16 +126,37 @@ export async function startSidecar(options = {}) {
     ...(options.cdpBridgeOptions || {})
   });
 
+  hydrateRuntimePricing({ dataDir });
+  if (!options.disablePricingSync && process.env.TIANGONG_DISABLE_PRICING_SYNC !== '1') {
+    const enablePricingSync = options.enablePricingSync ?? Boolean(!options.dataDir);
+    if (enablePricingSync) {
+      pricingSync = startPricingSync({
+        dataDir,
+        ...(options.pricingSyncOptions || {})
+      });
+    }
+  }
+
   if (!options.disableQuotaSampler && process.env.TIANGONG_DISABLE_QUOTA_SAMPLER !== '1') {
     const enableUsageObservation = options.enableUsageObservation ?? Boolean(options.appDataDir || !options.dataDir);
+    const resolveAccountEmail = options.resolveAccountEmail ?? Boolean(options.appDataDir || !options.dataDir);
     quotaSampler = startQuotaSampler({
       dataDir,
       appDataDir: options.appDataDir,
       enableUsageObservation,
+      resolveAccountEmail,
       getSettings: () => currentSettings,
       onSampled: (quota) => {
         if (cdpBridge && quota) {
-          void cdpBridge.broadcastEvent('quota-updated', quota);
+          const freshness = currentSettings?.modules?.quotaGuard?.quota?.freshnessMinutes ?? 10;
+          const history = readQuotaHistory({
+            dataDir,
+            appDataDir: options.appDataDir,
+            includeCheckpoints: false,
+            limit: 64,
+            freshnessMinutes: freshness
+          });
+          void cdpBridge.broadcastEvent('quota-updated', { ...quota, history });
         }
       },
       ...(options.quotaSamplerOptions || {})
@@ -241,6 +265,15 @@ export async function startSidecar(options = {}) {
         settingsTimer = null;
       }
 
+      if (pricingSync) {
+        try {
+          pricingSync.stop();
+        } catch {
+          // 忽略官方定价同步器停机异常
+        }
+        pricingSync = null;
+      }
+
       if (quotaSampler) {
         try {
           quotaSampler.stop();
@@ -333,6 +366,7 @@ export async function startSidecar(options = {}) {
     supervisor,
     cdpBridge,
     controlServer,
+    pricingSync,
     quotaSampler,
     cacheMonitor,
     contextLedgerMonitor,

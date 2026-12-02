@@ -1563,6 +1563,14 @@ function toFiniteOrNull(value) {
   return Number.isFinite(n) ? n : null;
 }
 
+function extractAccountEmailFromId(rawId) {
+  if (typeof rawId !== 'string') return '';
+  const idx = rawId.indexOf('::');
+  if (idx <= 0) return '';
+  const prefix = rawId.slice(0, idx).trim().toLowerCase();
+  return prefix.includes('@') ? prefix : '';
+}
+
 function formatQuotaCycleEntry(item, freshnessMinutes, now) {
   const checkpoints = Array.isArray(item.checkpoints) ? item.checkpoints : [];
   const lastCp = checkpoints.length > 0 ? checkpoints[checkpoints.length - 1] : null;
@@ -1581,6 +1589,7 @@ function formatQuotaCycleEntry(item, freshnessMinutes, now) {
 
   return {
     id: item.id,
+    accountEmail: extractAccountEmailFromId(item.id),
     bucketId: typeof item.bucketId === 'string' && item.bucketId
       ? item.bucketId
       : (item.id.includes('::') ? item.id.slice(item.id.lastIndexOf('::') + 2) : item.id),
@@ -1680,25 +1689,28 @@ export function readQuotaSamples({ quotaSamplesPath, dataDir, appDataDir, freshn
     }
     const fiveHour = parseQuotaBucket(parsed, '::gemini-5h', freshnessMinutes, now);
     const weekly = parseQuotaBucket(parsed, '::gemini-weekly', freshnessMinutes, now);
+    const accountEmail = fiveHour?.accountEmail || weekly?.accountEmail || '';
     return {
       available: Boolean(fiveHour || weekly),
       path: filePath,
+      accountEmail,
       fiveHour,
       weekly
     };
   } catch {
-    return { available: false, path: filePath, fiveHour: null, weekly: null };
+    return { available: false, path: filePath, accountEmail: '', fiveHour: null, weekly: null };
   }
 }
 
 /**
- * 读取天工自有额度多周期留档历史（含当前活跃周期与过去 14 天内归档周期，供跨周期系数对比与排障）
+ * 读取天工自有额度多周期留档历史（含当前活跃周期与过去 14 天内归档周期，支持按账号邮箱与桶筛选）
  */
 export function readQuotaHistory({
   quotaSamplesPath,
   dataDir,
   appDataDir,
   bucketId = '',
+  accountEmail = '',
   includeCheckpoints = true,
   limit = 128,
   freshnessMinutes = 10,
@@ -1706,39 +1718,54 @@ export function readQuotaHistory({
 } = {}) {
   const filePath = quotaSamplesPath || getDefaultQuotaSamplesPath({ dataDir, appDataDir });
   if (!filePath || !existsSync(filePath)) {
-    return { available: false, path: filePath, cycles: [] };
+    return { available: false, path: filePath, accounts: [], cycles: [] };
   }
   try {
     const rawText = readFileSyncWithRetry(filePath);
     if (rawText === null) {
-      return { available: false, path: filePath, cycles: [] };
+      return { available: false, path: filePath, accounts: [], cycles: [] };
     }
     const parsed = JSON.parse(rawText.replace(/^\uFEFF/, ''));
     if (!Array.isArray(parsed)) {
-      return { available: false, path: filePath, cycles: [] };
+      return { available: false, path: filePath, accounts: [], cycles: [] };
     }
     const filterBucket = String(bucketId || '').trim().toLowerCase();
+    const filterAccount = String(accountEmail || '').trim().toLowerCase();
     const safeLimit = Math.max(1, Math.min(256, Number(limit) || 128));
-    const cycles = [];
+    const allFormatted = [];
     for (const item of parsed) {
       if (!item || typeof item !== 'object' || typeof item.id !== 'string') continue;
       const formatted = formatQuotaCycleEntry(item, freshnessMinutes, now);
       if (!formatted) continue;
-      if (filterBucket && formatted.bucketId.toLowerCase() !== filterBucket) continue;
+      allFormatted.push({
+        formatted,
+        checkpoints: Array.isArray(item.checkpoints) ? item.checkpoints : []
+      });
+    }
+    allFormatted.sort((a, b) => Number(b.formatted.lastAt || 0) - Number(a.formatted.lastAt || 0));
+
+    const accountsSet = new Set();
+    const cycles = [];
+    for (const row of allFormatted) {
+      if (row.formatted.accountEmail) {
+        accountsSet.add(row.formatted.accountEmail);
+      }
+      if (filterBucket && row.formatted.bucketId.toLowerCase() !== filterBucket) continue;
+      if (filterAccount && row.formatted.accountEmail.toLowerCase() !== filterAccount) continue;
       cycles.push(
         includeCheckpoints
-          ? { ...formatted, checkpoints: Array.isArray(item.checkpoints) ? item.checkpoints : [] }
-          : formatted
+          ? { ...row.formatted, checkpoints: row.checkpoints }
+          : row.formatted
       );
     }
-    cycles.sort((a, b) => Number(b.lastAt || 0) - Number(a.lastAt || 0));
     const sliced = cycles.slice(0, safeLimit);
     return {
       available: sliced.length > 0,
       path: filePath,
+      accounts: Array.from(accountsSet),
       cycles: sliced
     };
   } catch {
-    return { available: false, path: filePath, cycles: [] };
+    return { available: false, path: filePath, accounts: [], cycles: [] };
   }
 }

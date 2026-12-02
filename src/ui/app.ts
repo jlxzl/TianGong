@@ -41,9 +41,15 @@ interface ModelCatalogItem {
 }
 
 interface QuotaBucket {
+  id?: string;
+  accountEmail?: string;
+  bucketId?: string;
+  window?: string;
+  active?: boolean;
   remainingPct: number;
   usedPct?: number;
   cycleStartMs?: number | null;
+  lastAt?: number;
   resetTimeMs: number;
   ageMinutes: number | null;
   fresh: boolean;
@@ -55,13 +61,29 @@ interface QuotaBucket {
   estimateUsd?: number | null;
   usdPerPct?: number | null;
   remainingUsd?: number | null;
+  estimateTokens?: number | null;
+  remainingTokens?: number | null;
   confidence?: 'medium' | 'low' | 'unknown';
+}
+
+interface QuotaHistoryPayload {
+  available: boolean;
+  accounts: string[];
+  cycles: QuotaBucket[];
+}
+
+interface PricingInfo {
+  status: 'live' | 'snapshot';
+  checkedAt: string;
+  rateCount: number;
 }
 
 interface QuotaSnapshot {
   available: boolean;
+  accountEmail?: string;
   fiveHour: QuotaBucket | null;
   weekly: QuotaBucket | null;
+  history?: QuotaHistoryPayload | null;
 }
 
 interface EventRecord {
@@ -184,7 +206,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.8.2';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.8.3';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -344,6 +366,9 @@ let currentRoutingStats: RoutingStats = {
   updatedAt: 0
 };
 let currentCacheStats: CacheStatsSnapshot | null = null;
+let currentQuotaHistory: QuotaHistoryPayload | null = null;
+let currentPricingInfo: PricingInfo | null = null;
+let activeQuotaAccountEmail = '';
 let eventsRefreshSeq = 0;
 let currentUpdateState: any = null;
 let currentRepositoryUrl = 'https://github.com/jlxzl/TianGong';
@@ -406,9 +431,264 @@ function splitModelId(fullId: string): { baseId: string; effort: string } {
   return { baseId: fullId || 'gemini-4-hydrogen', effort: 'high' };
 }
 
+function formatAccountLabel(email: string): string {
+  const clean = String(email || '').trim();
+  if (!clean) return '本机默认账号';
+  if (clean.length <= 28) return clean;
+  const at = clean.indexOf('@');
+  if (at > 12) {
+    return `${clean.slice(0, 10)}...${clean.slice(at)}`;
+  }
+  return `${clean.slice(0, 25)}...`;
+}
+
+function formatShortDateTime(ts: number): string {
+  if (!ts || !Number.isFinite(ts)) return '-';
+  const d = new Date(ts);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+function formatCompactTokens(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return '0';
+  if (tokens >= 1e9) return `${(tokens / 1e9).toFixed(2)}B`;
+  if (tokens >= 1e6) return `${(tokens / 1e6).toFixed(1)}M`;
+  if (tokens >= 1e3) return `${(tokens / 1e3).toFixed(1)}K`;
+  return String(Math.round(tokens));
+}
+
+function renderPricingStatus() {
+  const pill = shadowRoot.getElementById('quota-pricing-status');
+  if (!pill) return;
+  const info = currentPricingInfo;
+  if (!info) {
+    pill.className = 'quota-pricing-pill';
+    pill.textContent = '官方定价：内置快照';
+    pill.title = '默认使用内置官方快照定价，Sidecar 在线时每 24 小时自动同步最新费率';
+    return;
+  }
+  const isLive = info.status === 'live';
+  pill.className = isLive ? 'quota-pricing-pill is-live' : 'quota-pricing-pill';
+  const parsedMs = info.checkedAt ? Date.parse(info.checkedAt) : NaN;
+  const timeTag = Number.isFinite(parsedMs) ? formatShortDateTime(parsedMs) : (info.checkedAt || '-');
+  if (isLive) {
+    pill.textContent = `官方定价：实时同步（${timeTag}）`;
+    pill.title = `已从 Google 官方文档同步 ${info.rateCount} 项模型费率（24h 本地缓存，校验时间：${info.checkedAt}）`;
+  } else {
+    pill.textContent = `官方定价：内置快照（${info.checkedAt || '-'}）`;
+    pill.title = `当前使用内置 ${info.rateCount} 项官方快照费率，Sidecar 在线时自动尝试 24h 静默同步`;
+  }
+}
+
+function renderQuotaHistory() {
+  const tbody = shadowRoot.getElementById('quota-history-tbody');
+  const summaryEl = shadowRoot.getElementById('quota-history-summary');
+  const acctSelect = shadowRoot.getElementById('quota-history-account') as HTMLSelectElement | null;
+  const winSelect = shadowRoot.getElementById('quota-history-window') as HTMLSelectElement | null;
+  if (!tbody || !summaryEl || !acctSelect || !winSelect) return;
+
+  const history = currentQuotaHistory;
+  const allCycles = Array.isArray(history?.cycles) ? history.cycles : [];
+  const knownAccounts = Array.isArray(history?.accounts) ? history.accounts : [];
+  const hasLegacyCycles = allCycles.some((c) => !c.accountEmail);
+
+  const prevAccountVal = acctSelect.value;
+  acctSelect.textContent = '';
+  const optAll = document.createElement('option');
+  optAll.value = '';
+  optAll.textContent = knownAccounts.length > 1 ? `全部账号（${knownAccounts.length}）` : '全部账号';
+  acctSelect.appendChild(optAll);
+
+  for (const acct of knownAccounts) {
+    const opt = document.createElement('option');
+    opt.value = acct.toLowerCase();
+    const isCurrent = Boolean(activeQuotaAccountEmail && acct.toLowerCase() === activeQuotaAccountEmail.toLowerCase());
+    opt.textContent = isCurrent ? `${formatAccountLabel(acct)}（当前）` : formatAccountLabel(acct);
+    acctSelect.appendChild(opt);
+  }
+  if (hasLegacyCycles && knownAccounts.length > 0) {
+    const optLegacy = document.createElement('option');
+    optLegacy.value = '__legacy__';
+    optLegacy.textContent = '本机默认账号（历史无邮箱记录）';
+    acctSelect.appendChild(optLegacy);
+  }
+  const hasPrevOption = Array.from(acctSelect.options).some((o) => o.value === prevAccountVal);
+  acctSelect.value = hasPrevOption ? prevAccountVal : '';
+
+  const selectedAccount = acctSelect.value;
+  const selectedWindow = winSelect.value;
+
+  const filtered = allCycles.filter((item) => {
+    const itemAcct = String(item.accountEmail || '').trim().toLowerCase();
+    if (selectedAccount === '__legacy__') {
+      if (itemAcct) return false;
+    } else if (selectedAccount && itemAcct !== selectedAccount) {
+      return false;
+    }
+    if (selectedWindow && item.window !== selectedWindow) return false;
+    return true;
+  });
+
+  const activeCount = filtered.filter((c) => c.active).length;
+  if (allCycles.length === 0) {
+    summaryEl.textContent = '暂无周期记录';
+  } else if (filtered.length === allCycles.length) {
+    const acctPart = knownAccounts.length > 0 ? ` · ${knownAccounts.length} 个账号` : '';
+    summaryEl.textContent = `共 ${allCycles.length} 个周期${acctPart} · ${activeCount} 个当前活跃`;
+  } else {
+    summaryEl.textContent = `当前筛选 ${filtered.length} / 共 ${allCycles.length} 个周期 · ${activeCount} 个活跃`;
+  }
+
+  tbody.textContent = '';
+  if (filtered.length === 0) {
+    const tr = document.createElement('tr');
+    tr.className = 'empty-row';
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = allCycles.length === 0
+      ? '暂无 14 天额度周期采样记录（等待 Antigravity 采样或点击右上角刷新）'
+      : '当前筛选条件下无匹配周期记录';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+
+  for (const item of filtered) {
+    const tr = document.createElement('tr');
+
+    // 第 1 列：账号 / 窗口
+    const thAcctWin = document.createElement('th');
+    thAcctWin.scope = 'row';
+    const mainWin = document.createElement('div');
+    mainWin.className = 'qh-cell-main';
+    const winLabel = document.createElement('span');
+    winLabel.textContent = item.window === 'weekly' ? '周限额' : '5h 窗口';
+    const statusTag = document.createElement('span');
+    statusTag.className = item.active ? 'qh-tag qh-tag-active' : 'qh-tag';
+    statusTag.textContent = item.active ? (item.fresh ? '当前周期' : '进行中') : '已归档';
+    mainWin.append(winLabel, statusTag);
+    const subAcct = document.createElement('div');
+    subAcct.className = 'qh-cell-sub';
+    subAcct.textContent = formatAccountLabel(item.accountEmail || '');
+    if (item.accountEmail) {
+      subAcct.title = item.accountEmail;
+    }
+    thAcctWin.append(mainWin, subAcct);
+
+    // 第 2 列：周期时间
+    const tdTime = document.createElement('td');
+    const timeMain = document.createElement('div');
+    timeMain.className = 'qh-cell-main';
+    const startText = item.cycleStartMs ? formatShortDateTime(item.cycleStartMs) : '未知起点';
+    const resetText = item.resetTimeMs > 0 ? formatShortDateTime(item.resetTimeMs) : '-';
+    timeMain.textContent = `${startText} → ${resetText}`;
+    const timeSub = document.createElement('div');
+    timeSub.className = 'qh-cell-sub';
+    timeSub.textContent = item.lastAt && item.lastAt > 0
+      ? `末次采样 ${formatShortDateTime(item.lastAt)}`
+      : '暂无采样时间';
+    tdTime.append(timeMain, timeSub);
+
+    // 第 3 列：余额 / 已用
+    const tdPct = document.createElement('td');
+    const pctMain = document.createElement('div');
+    pctMain.className = 'qh-cell-main';
+    const usedPct = typeof item.usedPct === 'number' && Number.isFinite(item.usedPct)
+      ? item.usedPct
+      : Math.max(0, 100 - item.remainingPct);
+    pctMain.textContent = `剩余 ${item.remainingPct.toFixed(1)}% · 已用 ${usedPct.toFixed(1)}%`;
+    const pctSub = document.createElement('div');
+    pctSub.className = 'qh-cell-sub';
+    const cpCount = typeof item.checkpointCount === 'number' ? item.checkpointCount : 0;
+    pctSub.textContent = cpCount > 0 ? `${cpCount} 个有效变化点` : '无变化点';
+    tdPct.append(pctMain, pctSub);
+
+    // 第 4 列：可见消费
+    const tdCost = document.createElement('td');
+    const costMain = document.createElement('div');
+    costMain.className = 'qh-cell-main';
+    costMain.textContent = typeof item.observedCostUsd === 'number' && Number.isFinite(item.observedCostUsd)
+      ? `$${item.observedCostUsd.toFixed(2)}`
+      : '-';
+    const costSub = document.createElement('div');
+    costSub.className = 'qh-cell-sub';
+    const costMeta: string[] = [];
+    if (typeof item.observedRequests === 'number' && item.observedRequests > 0) {
+      costMeta.push(`${item.observedRequests} 次调用`);
+    }
+    if (typeof item.observedTokens === 'number' && item.observedTokens > 0) {
+      costMeta.push(`${formatCompactTokens(item.observedTokens)} tok`);
+    }
+    costSub.textContent = costMeta.length > 0 ? costMeta.join(' · ') : '暂无本地请求归因';
+    tdCost.append(costMain, costSub);
+
+    // 第 5 列：每 1% 折算
+    const tdRate = document.createElement('td');
+    const rateMain = document.createElement('div');
+    rateMain.className = 'qh-cell-main';
+    const hasCal = typeof item.usdPerPct === 'number' && Number.isFinite(item.usdPerPct) && item.confidence !== 'unknown';
+    if (hasCal) {
+      const rateVal = document.createElement('span');
+      rateVal.textContent = `$${item.usdPerPct!.toFixed(2)} / 1%`;
+      const confTag = document.createElement('span');
+      confTag.className = 'qh-tag qh-tag-conf';
+      confTag.textContent = item.confidence === 'medium' ? '置信度中' : '置信度低';
+      rateMain.append(rateVal, confTag);
+    } else {
+      const noCal = document.createElement('span');
+      noCal.textContent = '样本不足';
+      rateMain.appendChild(noCal);
+    }
+    tdRate.appendChild(rateMain);
+    if (item.hasRemoteGap) {
+      const gapSub = document.createElement('div');
+      gapSub.className = 'qh-cell-sub';
+      const gapTag = document.createElement('span');
+      gapTag.className = 'qh-tag qh-tag-gap';
+      gapTag.textContent = '含跨端扣费缺口';
+      gapTag.title = '检测到跨设备或未归因扣费缺口，已自动剔除缺口段按本机有效分段校准';
+      gapSub.appendChild(gapTag);
+      tdRate.appendChild(gapSub);
+    }
+
+    // 第 6 列：满池 / 剩余估算
+    const tdEst = document.createElement('td');
+    const estMain = document.createElement('div');
+    estMain.className = 'qh-cell-main';
+    if (hasCal && typeof item.estimateUsd === 'number' && Number.isFinite(item.estimateUsd)) {
+      estMain.textContent = `满池 $${item.estimateUsd.toFixed(0)}`;
+      const estSub = document.createElement('div');
+      estSub.className = 'qh-cell-sub';
+      if (typeof item.remainingUsd === 'number' && Number.isFinite(item.remainingUsd)) {
+        estSub.textContent = item.active
+          ? `剩余约 $${item.remainingUsd.toFixed(0)}`
+          : `期末剩余 $${item.remainingUsd.toFixed(0)}`;
+      } else {
+        estSub.textContent = '-';
+      }
+      tdEst.append(estMain, estSub);
+    } else {
+      estMain.textContent = '-';
+      tdEst.appendChild(estMain);
+    }
+
+    tr.append(thAcctWin, tdTime, tdPct, tdCost, tdRate, tdEst);
+    tbody.appendChild(tr);
+  }
+}
+
 function renderQuota(quota: QuotaSnapshot | null) {
   const container = $('quota-badges');
   container.textContent = '';
+
+  activeQuotaAccountEmail = typeof quota?.accountEmail === 'string' ? quota.accountEmail.trim() : '';
+  if (quota?.history && typeof quota.history === 'object') {
+    currentQuotaHistory = quota.history;
+    renderQuotaHistory();
+  }
 
   if (!quota || !quota.available) {
     const chip = document.createElement('span');
@@ -416,6 +696,14 @@ function renderQuota(quota: QuotaSnapshot | null) {
     chip.textContent = 'Gemini 额度：暂未采到实时余额（点击刷新重试）';
     container.appendChild(chip);
     return;
+  }
+
+  if (activeQuotaAccountEmail) {
+    const acctChip = document.createElement('span');
+    acctChip.className = 'quota-chip quota-account';
+    acctChip.textContent = `账号：${formatAccountLabel(activeQuotaAccountEmail)}`;
+    acctChip.title = `当前检测账号：${activeQuotaAccountEmail}\n多账号切换时自动按时间轴隔离本地消费归属，避免串号`;
+    container.appendChild(acctChip);
   }
 
   const addBucketChip = (label: string, bucket: QuotaBucket | null, warnAt: number, dangerAt: number) => {
@@ -1099,6 +1387,14 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
   if (sc.catalog) currentCatalog = sc.catalog;
   if (sc.settings) renderSettings(sc.settings);
   if (sc.quota !== undefined) renderQuota(sc.quota);
+  if (sc.pricingInfo && typeof sc.pricingInfo === 'object') {
+    currentPricingInfo = sc.pricingInfo;
+    renderPricingStatus();
+  }
+  if (sc.quotaHistory && typeof sc.quotaHistory === 'object') {
+    currentQuotaHistory = sc.quotaHistory;
+    renderQuotaHistory();
+  }
   if (sc.updateState || sc.version) {
     renderUpdateState(sc.updateState, sc.version);
   }
@@ -2007,6 +2303,8 @@ $('server-logs-dialog').addEventListener('close', () => {
 
 $('filter-event').addEventListener('change', renderEvents);
 $('filter-action').addEventListener('change', renderEvents);
+$('quota-history-account').addEventListener('change', renderQuotaHistory);
+$('quota-history-window').addEventListener('change', renderQuotaHistory);
 $('btn-refresh').addEventListener('click', () => { void refreshAll({ forceQuota: true }); });
 
 $('btn-reset-defaults').addEventListener('click', async () => {

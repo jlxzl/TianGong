@@ -1,5 +1,13 @@
 # 更新日志（Changelog）
 
+## v0.8.3（2026-12-02）
+
+### 官方定价在线同步、多账号消费隔离与 14 天周期历史面板
+- **在线官方定价 24h 同步缓存与计划调价支持**：新增 `src/core/pricing-store.mjs` 并接入 `src/core/models.mjs` 运行期覆盖层与 Sidecar 后台同步，静默抓取 Google AI Studio 官方定价文档与 Vertex Partner 合作模型费率，支持 `until / next` 计划调价自动切换，结果经跨进程原子锁缓存至 `${PLUGIN_DATA}/pricing-cache.json`（24 小时 TTL）；全链路 Fail-Open，离线、超时或页面改版时无缝回落内置快照费率。
+- **多账号邮箱自动检测与切号零串号隔离**：`src/core/quota-sampler.mjs` 在 `RetrieveUserQuotaSummary` 缺省邮箱时自动通过本机 `GetUserStatus` 解析当前登录邮箱并按 `<email>::<bucketId>` 分桶落盘；同步持久化 `${PLUGIN_DATA}/account-timeline.json` 记录切号时间轴，切换账号时自动将旧账号活跃桶归档为 `active: false` 防止跨账号余额泄漏，本地 SQLite 消费观察器严格按时间轴隔离各账号消费归属，切回原账号后无缝续接同周期检查点序列。
+- **侧边栏面板 14 天多账号额度周期历史对比表**：左侧栏天工面板顶部额度栏新增当前登录账号徽章，并在「额度守卫」页签顶部新增响应式「近 14 天额度周期历史与分段校准」对比表，支持按账号与窗口（`5h` / `周限额`）筛选、查看官方定价同步状态、各周期余额/变化点数、可见消费、每 `1%` 折算速率、跨端扣费缺口标记与满池/剩余估算，并随 `quota-updated` 事件实时刷新。
+- **零 Prompt Cache 影响**：本次未改动 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter、`mcp_config.json` 与 MCP 对外工具清单，对现存活跃会话前缀缓存零影响，同大版本支持空闲静默热更新。
+
 ## v0.8.2（2026-12-02）
 
 ### 额度采样多周期留档、变化记点与分段校准对齐

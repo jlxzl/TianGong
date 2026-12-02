@@ -10,7 +10,7 @@
  */
 
 import { existsSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   atomicWriteFileSync,
   readFileSyncWithRetry,
@@ -26,9 +26,10 @@ import {
 } from './antigravity-db.mjs';
 import {
   estimateUsageCostUsd,
+  getRuntimePricingRates,
+  hasKnownModelPricing,
   isThirdPartyModel,
-  normalizeModelId,
-  splitModelId
+  normalizeModelId
 } from './models.mjs';
 
 export const DEFAULT_LS_ADDRESS = 'localhost:5387';
@@ -51,12 +52,151 @@ const RESET_TIME_TOLERANCE_MS = 60 * 1000;
 const STALE_RECORD_TTL_MS = 14 * 24 * 3600 * 1000;
 const MAX_OBSERVER_CACHED_CONVS = 600;
 const MAX_OBSERVER_SCAN_FILES = 500;
+const MAX_TIMELINE_ENTRIES = 256;
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const LS_SERVICE_PREFIX = '/exa.language_server_pb.LanguageServerService';
 
+export function normalizeAccountEmail(raw) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.trim().toLowerCase();
+  if (!cleaned || /\s/.test(cleaned)) return '';
+  const atIdx = cleaned.indexOf('@');
+  if (atIdx <= 0 || atIdx >= cleaned.length - 1) return '';
+  return cleaned;
+}
+
 function normalizeAccountScope(raw) {
+  const email = normalizeAccountEmail(raw);
+  if (email) return email;
   const cleaned = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
   return cleaned || 'tiangong';
+}
+
+function extractRecordAccountScope(recordId) {
+  if (typeof recordId !== 'string') return '';
+  const idx = recordId.indexOf('::');
+  return idx > 0 ? recordId.slice(0, idx).toLowerCase() : '';
+}
+
+/**
+ * 从 GetUserStatus / RetrieveUserQuotaSummary 响应体中提取当前登录账号邮箱
+ */
+export function parseUserStatusAccountEmail(body) {
+  if (!body || typeof body !== 'object') return '';
+  const candidates = [
+    body?.userStatus?.email,
+    body?.userStatus?.userInfo?.email,
+    body?.userStatus?.accountEmail,
+    body?.response?.email,
+    body?.response?.accountEmail,
+    body?.email,
+    body?.accountEmail
+  ];
+  for (const cand of candidates) {
+    const email = normalizeAccountEmail(cand);
+    if (email) return email;
+  }
+  return '';
+}
+
+/**
+ * 获取多账号时间轴落盘路径（与 quota-samples.json 同目录）
+ */
+export function getAccountTimelinePath({ quotaSamplesPath, dataDir, appDataDir } = {}) {
+  const samplesPath = quotaSamplesPath || getDefaultQuotaSamplesPath({ dataDir, appDataDir });
+  if (!samplesPath) return '';
+  return join(dirname(samplesPath), 'account-timeline.json');
+}
+
+function collapseTimelineEntries(entries) {
+  if (!Array.isArray(entries)) return [];
+  const sorted = entries
+    .map((e) => ({ email: normalizeAccountEmail(e?.email), sinceMs: Number(e?.sinceMs) }))
+    .filter((e) => e.email && Number.isFinite(e.sinceMs) && e.sinceMs >= 0)
+    .sort((a, b) => a.sinceMs - b.sinceMs);
+  const out = [];
+  for (const item of sorted) {
+    if (out.length === 0 || out[out.length - 1].email !== item.email) {
+      out.push(item);
+    }
+  }
+  return out.slice(-MAX_TIMELINE_ENTRIES);
+}
+
+/**
+ * 读取多账号切换时间轴（Fail-Open，缺失或损坏返回空数组）
+ */
+export function readAccountTimeline({ quotaSamplesPath, dataDir, appDataDir } = {}) {
+  const filePath = getAccountTimelinePath({ quotaSamplesPath, dataDir, appDataDir });
+  if (!filePath || !existsSync(filePath)) return [];
+  try {
+    const raw = readFileSyncWithRetry(filePath);
+    if (raw === null) return [];
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    return collapseTimelineEntries(parsed);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 记录活跃账号切换时间点并原子落盘至 account-timeline.json
+ * - 首个唯一账号写入 sinceMs=0，确保单账号升级后可归因历史本地请求
+ * - 切至第二账号时写入 sinceMs=now，自动将切号前后本地请求严格隔离
+ */
+export function recordAccountSwitch(
+  email,
+  { quotaSamplesPath, dataDir, appDataDir, now = Date.now(), knownAccountCount = 0 } = {}
+) {
+  const norm = normalizeAccountEmail(email);
+  const filePath = getAccountTimelinePath({ quotaSamplesPath, dataDir, appDataDir });
+  if (!norm || !filePath) {
+    return readAccountTimeline({ quotaSamplesPath, dataDir, appDataDir });
+  }
+  return withFileLockSync(`${filePath}.lock`, () => {
+    let timeline = [];
+    try {
+      const raw = readFileSyncWithRetry(filePath);
+      if (raw !== null) {
+        timeline = collapseTimelineEntries(JSON.parse(raw.replace(/^\uFEFF/, '')));
+      }
+    } catch {
+      timeline = [];
+    }
+    const ts = Number.isFinite(Number(now)) ? Math.round(Number(now)) : Date.now();
+    if (timeline.length === 0) {
+      timeline.push({ email: norm, sinceMs: Number(knownAccountCount) > 1 ? ts : 0 });
+      atomicWriteFileSync(filePath, JSON.stringify(timeline, null, 2) + '\n');
+      return timeline.slice();
+    }
+    const last = timeline[timeline.length - 1];
+    if (last.email === norm) {
+      return timeline.slice();
+    }
+    const sinceMs = ts > last.sinceMs ? ts : last.sinceMs + 1;
+    timeline.push({ email: norm, sinceMs });
+    if (timeline.length > MAX_TIMELINE_ENTRIES) {
+      timeline = timeline.slice(-MAX_TIMELINE_ENTRIES);
+    }
+    atomicWriteFileSync(filePath, JSON.stringify(timeline, null, 2) + '\n');
+    return timeline.slice();
+  });
+}
+
+/**
+ * 按账号切换时间轴解析指定毫秒时间戳对应的活跃登录邮箱
+ */
+export function resolveEmailAtTimestamp(timeline, timestampMs) {
+  if (!Array.isArray(timeline) || timeline.length === 0 || !Number.isFinite(Number(timestampMs))) {
+    return '';
+  }
+  const ts = Number(timestampMs);
+  for (let i = timeline.length - 1; i >= 0; i--) {
+    if (ts >= timeline[i].sinceMs) {
+      return timeline[i].email;
+    }
+  }
+  return '';
 }
 
 function getPoolKeyForBucket(bucketId) {
@@ -78,20 +218,6 @@ function getMaxCheckpointsForRecord(windowName, bucketId = '') {
   return getWindowDurationMs(windowName, bucketId) === SEVEN_DAYS_MS
     ? MAX_CHECKPOINTS_WEEKLY
     : MAX_CHECKPOINTS_5H;
-}
-
-function hasKnownModelPricing(modelRaw) {
-  const { baseId } = splitModelId(modelRaw);
-  if (!baseId) return false;
-  return (
-    baseId.includes('neon') ||
-    baseId.includes('hydrogen') ||
-    baseId.includes('carbon') ||
-    baseId.includes('argon') ||
-    baseId.includes('flash') ||
-    baseId.startsWith('claude-opus-5-5') ||
-    baseId.startsWith('claude-sonnet-5-5')
-  );
 }
 
 function roundNum(value, digits = 6) {
@@ -375,6 +501,8 @@ export async function fetchQuotaBucketsFromLs({
   lsAddress,
   csrfToken,
   accountEmail = '',
+  resolveAccountEmail = false,
+  fallbackAccountEmail = '',
   env = process.env,
   fetcher = globalThis.fetch,
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
@@ -382,18 +510,20 @@ export async function fetchQuotaBucketsFromLs({
 } = {}) {
   const token = String(csrfToken ?? env?.ANTIGRAVITY_CSRF_TOKEN ?? '').trim();
   if (!token) {
-    return { ok: false, skipped: true, reason: 'missing_csrf_token', source: '', buckets: [] };
+    return { ok: false, skipped: true, reason: 'missing_csrf_token', source: '', accountEmail: '', buckets: [] };
   }
   const rawAddr = lsAddress ?? env?.ANTIGRAVITY_LS_ADDRESS ?? DEFAULT_LS_ADDRESS;
   const origin = resolveSafeLsOrigin(rawAddr);
   if (!origin) {
-    return { ok: false, skipped: true, reason: 'invalid_ls_address', source: '', buckets: [] };
+    return { ok: false, skipped: true, reason: 'invalid_ls_address', source: '', accountEmail: '', buckets: [] };
   }
   if (typeof fetcher !== 'function') {
-    return { ok: false, skipped: true, reason: 'missing_fetcher', source: '', buckets: [] };
+    return { ok: false, skipped: true, reason: 'missing_fetcher', source: '', accountEmail: '', buckets: [] };
   }
 
   const effectiveTimeout = Math.max(500, Math.min(30000, Number(timeoutMs) || DEFAULT_FETCH_TIMEOUT_MS));
+  const explicitEmail = normalizeAccountEmail(accountEmail);
+  const fallbackEmail = normalizeAccountEmail(fallbackAccountEmail);
 
   try {
     const summaryRes = await callLsJsonRpc(origin, 'RetrieveUserQuotaSummary', token, {
@@ -401,10 +531,32 @@ export async function fetchQuotaBucketsFromLs({
       timeoutMs: effectiveTimeout
     });
     if (summaryRes.ok && summaryRes.data) {
-      const buckets = parseQuotaSummaryResponse(summaryRes.data, { now, accountEmail });
+      let resolvedEmail = explicitEmail || parseUserStatusAccountEmail(summaryRes.data);
+      if (!resolvedEmail && resolveAccountEmail) {
+        try {
+          const userStatusRes = await callLsJsonRpc(origin, 'GetUserStatus', token, {
+            fetcher,
+            timeoutMs: Math.min(effectiveTimeout, 3000)
+          });
+          if (userStatusRes.ok && userStatusRes.data) {
+            resolvedEmail = parseUserStatusAccountEmail(userStatusRes.data);
+          }
+        } catch {
+          // 账号邮箱辅助查询失败时回退上次已知邮箱或默认前缀
+        }
+        if (!resolvedEmail) resolvedEmail = fallbackEmail;
+      }
+      const buckets = parseQuotaSummaryResponse(summaryRes.data, { now, accountEmail: resolvedEmail });
       const hasGemini = buckets.some((b) => b.bucketId === 'gemini-5h' || b.bucketId === 'gemini-weekly');
       if (hasGemini) {
-        return { ok: true, skipped: false, reason: '', source: 'RetrieveUserQuotaSummary', buckets };
+        return {
+          ok: true,
+          skipped: false,
+          reason: '',
+          source: 'RetrieveUserQuotaSummary',
+          accountEmail: resolvedEmail,
+          buckets
+        };
       }
     }
   } catch {
@@ -417,9 +569,18 @@ export async function fetchQuotaBucketsFromLs({
       timeoutMs: effectiveTimeout
     });
     if (statusRes.ok && statusRes.data) {
-      const buckets = parseUserStatusFallbackResponse(statusRes.data, { now, accountEmail });
+      const detectedEmail = resolveAccountEmail ? parseUserStatusAccountEmail(statusRes.data) : '';
+      const resolvedEmail = explicitEmail || detectedEmail || (resolveAccountEmail ? fallbackEmail : '');
+      const buckets = parseUserStatusFallbackResponse(statusRes.data, { now, accountEmail: resolvedEmail });
       if (buckets.length > 0) {
-        return { ok: true, skipped: false, reason: '', source: 'GetUserStatus', buckets };
+        return {
+          ok: true,
+          skipped: false,
+          reason: '',
+          source: 'GetUserStatus',
+          accountEmail: resolvedEmail,
+          buckets
+        };
       }
     }
     return {
@@ -427,6 +588,7 @@ export async function fetchQuotaBucketsFromLs({
       skipped: false,
       reason: statusRes.status ? `ls_http_${statusRes.status}` : 'empty_quota_response',
       source: '',
+      accountEmail: '',
       buckets: []
     };
   } catch (err) {
@@ -435,6 +597,7 @@ export async function fetchQuotaBucketsFromLs({
       skipped: false,
       reason: String(err?.name === 'TimeoutError' ? 'timeout' : (err?.message || 'fetch_failed')).slice(0, 120),
       source: '',
+      accountEmail: '',
       buckets: []
     };
   }
@@ -447,11 +610,25 @@ export async function fetchQuotaBucketsFromLs({
  */
 export function createLocalUsageObserver({
   appDataDir,
+  getPricingRates = null,
   maxCachedConvs = MAX_OBSERVER_CACHED_CONVS,
   maxScanFiles = MAX_OBSERVER_SCAN_FILES
 } = {}) {
   const convCache = new Map();
   let lastRefreshMs = 0;
+  let lastPricingKey = '';
+
+  function resolveCurrentRates() {
+    if (typeof getPricingRates === 'function') {
+      try {
+        const list = getPricingRates();
+        if (Array.isArray(list)) return list;
+      } catch {
+        // 忽略外部价目表回调异常
+      }
+    }
+    return getRuntimePricingRates();
+  }
 
   function refresh(now = Date.now(), minWindowStartMs = now - SEVEN_DAYS_MS - 3600 * 1000) {
     const safeMinMs = Number.isFinite(minWindowStartMs) ? minWindowStartMs : now - SEVEN_DAYS_MS;
@@ -460,6 +637,15 @@ export function createLocalUsageObserver({
       convCache.clear();
       lastRefreshMs = now;
       return;
+    }
+
+    const activeRates = resolveCurrentRates();
+    const pricingKey = activeRates.length > 0
+      ? activeRates.map((r) => `${r.model}:${r.input}:${r.cache}:${r.output}:${r.until || ''}`).join('|')
+      : '';
+    if (pricingKey !== lastPricingKey) {
+      convCache.clear();
+      lastPricingKey = pricingKey;
     }
 
     let names;
@@ -531,13 +717,16 @@ export function createLocalUsageObserver({
           const cachedTok = Math.max(0, Number(g.cacheReadTokens || 0));
           const outTok = Math.max(0, Number(g.outputTokens || 0));
           const tokens = uncached + cachedTok + outTok;
-          const knownPricing = hasKnownModelPricing(model);
+          const knownPricing = hasKnownModelPricing(model, { rates: activeRates });
+          const reqDate = new Date(ts).toISOString().slice(0, 10);
           const cost = knownPricing
             ? estimateUsageCostUsd({
               inputTokens: uncached,
               cacheReadTokens: cachedTok,
               outputTokens: outTok,
-              model
+              model,
+              rates: activeRates,
+              date: reqDate
             }).totalUsd
             : null;
 
@@ -571,7 +760,7 @@ export function createLocalUsageObserver({
     lastRefreshMs = now;
   }
 
-  function measureRange(poolKey, startMs, endMs) {
+  function measureRange(poolKey, startMs, endMs, { accountEmail = '', timeline = null } = {}) {
     let observedCost = 0;
     let observedTokens = 0;
     let observedRequests = 0;
@@ -579,10 +768,22 @@ export function createLocalUsageObserver({
     if (!poolKey || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
       return { observedCost: 0, observedTokens: 0, observedRequests: 0, unpricedRequests: 0 };
     }
+    const normEmail = normalizeAccountEmail(accountEmail);
+    const safeTimeline = Array.isArray(timeline) ? timeline : [];
+    const distinctEmails = new Set(safeTimeline.map((t) => t.email));
+    const isolateByAccount = Boolean(
+      normEmail &&
+      safeTimeline.length > 0 &&
+      (distinctEmails.size > 1 || safeTimeline[0].sinceMs > 0)
+    );
+
     for (const cached of convCache.values()) {
       for (const e of cached.entries) {
         if (e.pool !== poolKey) continue;
         if (e.ts <= startMs || e.ts > endMs) continue;
+        if (isolateByAccount && resolveEmailAtTimestamp(safeTimeline, e.ts) !== normEmail) {
+          continue;
+        }
         observedTokens += e.tokens;
         observedRequests += 1;
         if (e.cost === null) {
@@ -839,10 +1040,13 @@ function isSameCycleRecord(prevRecord, nextBucket) {
     if (!Number.isFinite(lastFrac)) return false;
     return nextBucket.fraction <= lastFrac + 0.05;
   }
-  // 原先满额未分配 resetTimeMs（0），刚开始消耗时平滑升级为同一周期，避免留下空记录
+  // 原先满额未分配 resetTimeMs（0），刚开始消耗时平滑升级为同一周期，避免留下空记录（限定同窗口时间范围内）
   if (prevReset === 0 && nextReset > 0) {
     const cps = Array.isArray(prevRecord.checkpoints) ? prevRecord.checkpoints : [];
-    return cps.length > 0 && cps.every((cp) => Number(cp?.fraction) >= 0.9999);
+    const windowMs = getWindowDurationMs(prevRecord.window, prevRecord.bucketId || prevRecord.id);
+    const prevAt = Number(prevRecord.lastAt || 0);
+    const withinWindow = prevAt <= 0 || Math.abs(nextReset - prevAt) <= windowMs + 3600 * 1000;
+    return withinWindow && cps.length > 0 && cps.every((cp) => Number(cp?.fraction) >= 0.9999);
   }
   return false;
 }
@@ -912,6 +1116,7 @@ export function mergeAndSaveQuotaSamples(
     quotaSamplesPath,
     dataDir,
     appDataDir,
+    accountEmail = '',
     observeUsage = null,
     usageObserver = null,
     now = Date.now()
@@ -935,13 +1140,49 @@ export function mergeAndSaveQuotaSamples(
 
     // 过滤超期记录（14 天内保留活跃与历史周期）
     const records = [];
+    const knownEmails = new Set();
     for (const item of existing) {
       if (!item || typeof item !== 'object' || typeof item.id !== 'string' || !item.id) continue;
       const lastAt = Number(item.lastAt || 0);
       const resetAt = Number(item.resetTimeMs || 0);
       const refMs = Math.max(lastAt, resetAt);
       if (refMs > 0 && now - refMs > STALE_RECORD_TTL_MS) continue;
+      const recEmail = normalizeAccountEmail(extractRecordAccountScope(item.id));
+      if (recEmail) knownEmails.add(recEmail);
       records.push({ ...item });
+    }
+
+    // 解析本次采样的活跃账号邮箱并更新多账号切换时间轴
+    let activeEmail = normalizeAccountEmail(accountEmail);
+    if (!activeEmail) {
+      for (const b of buckets) {
+        const candidate = normalizeAccountEmail(extractRecordAccountScope(b?.id));
+        if (candidate) {
+          activeEmail = candidate;
+          break;
+        }
+      }
+    }
+    if (activeEmail) knownEmails.add(activeEmail);
+
+    let timeline = readAccountTimeline({ quotaSamplesPath: targetPath, dataDir, appDataDir });
+    if (activeEmail) {
+      timeline = recordAccountSwitch(activeEmail, {
+        quotaSamplesPath: targetPath,
+        dataDir,
+        appDataDir,
+        now,
+        knownAccountCount: knownEmails.size
+      });
+    }
+
+    // 切号防串号：当明确识别出当前活跃账号邮箱时，将其他账号前缀（含旧 tiangong::）的活跃记录全部归档为 active: false
+    if (activeEmail) {
+      for (let i = 0; i < records.length; i++) {
+        if (records[i].active === true && extractRecordAccountScope(records[i].id) !== activeEmail) {
+          records[i] = { ...records[i], active: false };
+        }
+      }
     }
 
     // 若传入本地消费观察器，单次合并前统一增量刷新一次
@@ -960,6 +1201,7 @@ export function mergeAndSaveQuotaSamples(
     const resolveUsage = (bucket, cycleStartMs, limitMs) => {
       const poolKey = getPoolKeyForBucket(bucket.bucketId);
       if (!poolKey) return null;
+      const bucketEmail = normalizeAccountEmail(extractRecordAccountScope(bucket.id)) || activeEmail;
       if (typeof observeUsage === 'function') {
         try {
           return normalizeObservation(observeUsage({
@@ -967,7 +1209,9 @@ export function mergeAndSaveQuotaSamples(
             poolKey,
             window: bucket.window,
             cycleStartMs,
-            untilMs: limitMs
+            untilMs: limitMs,
+            accountEmail: bucketEmail,
+            timeline
           }));
         } catch {
           return null;
@@ -975,7 +1219,12 @@ export function mergeAndSaveQuotaSamples(
       }
       if (usageObserver && typeof usageObserver.measureRange === 'function') {
         try {
-          return normalizeObservation(usageObserver.measureRange(poolKey, cycleStartMs, limitMs));
+          return normalizeObservation(
+            usageObserver.measureRange(poolKey, cycleStartMs, limitMs, {
+              accountEmail: bucketEmail,
+              timeline
+            })
+          );
         } catch {
           return null;
         }
@@ -990,12 +1239,13 @@ export function mergeAndSaveQuotaSamples(
       const nextReset = Number(nextBucket.resetTimeMs || 0);
       const maxCheckpoints = getMaxCheckpointsForRecord(nextBucket.window, nextBucket.bucketId);
 
-      // 定位同一周期记录；若进入新周期，将同 id 的旧周期记录置为 active: false 保留
+      // 定位同一周期记录（优先命中最近采样的匹配记录）；若进入新周期，将同 id 的旧周期记录置为 active: false 保留
       let matchedIdx = -1;
-      for (let i = 0; i < records.length; i++) {
+      for (let i = records.length - 1; i >= 0; i--) {
         if (isSameCycleRecord(records[i], nextBucket)) {
-          matchedIdx = i;
-          break;
+          if (matchedIdx < 0 || Number(records[i].lastAt || 0) > Number(records[matchedIdx].lastAt || 0)) {
+            matchedIdx = i;
+          }
         }
       }
       for (let i = 0; i < records.length; i++) {
@@ -1186,6 +1436,8 @@ export async function sampleQuotaOnce({
   lsAddress,
   csrfToken,
   accountEmail = '',
+  resolveAccountEmail = false,
+  fallbackAccountEmail = '',
   enableUsageObservation = false,
   observeUsage = null,
   usageObserver = null,
@@ -1205,7 +1457,7 @@ export async function sampleQuotaOnce({
         freshnessMinutes,
         now
       });
-      return { ok: true, skipped: true, reason: 'fresh_cache', source: 'cache', quota: cached };
+      return { ok: true, skipped: true, reason: 'fresh_cache', source: 'cache', accountEmail: cached.accountEmail || '', quota: cached };
     }
   }
 
@@ -1213,6 +1465,8 @@ export async function sampleQuotaOnce({
     lsAddress,
     csrfToken,
     accountEmail,
+    resolveAccountEmail,
+    fallbackAccountEmail,
     env,
     fetcher,
     timeoutMs,
@@ -1232,6 +1486,7 @@ export async function sampleQuotaOnce({
       skipped: Boolean(fetched.skipped),
       reason: fetched.reason || 'no_buckets',
       source: '',
+      accountEmail: fallbackSnapshot.accountEmail || '',
       quota: fallbackSnapshot
     };
   }
@@ -1247,6 +1502,7 @@ export async function sampleQuotaOnce({
       quotaSamplesPath: targetPath,
       dataDir,
       appDataDir,
+      accountEmail: fetched.accountEmail || accountEmail,
       observeUsage,
       usageObserver: effectiveObserver,
       now
@@ -1264,6 +1520,7 @@ export async function sampleQuotaOnce({
       skipped: false,
       reason: String(err?.message || 'save_failed').slice(0, 120),
       source: fetched.source,
+      accountEmail: fetched.accountEmail || '',
       quota: fallbackSnapshot
     };
   }
@@ -1280,6 +1537,7 @@ export async function sampleQuotaOnce({
     skipped: false,
     reason: '',
     source: fetched.source,
+    accountEmail: fetched.accountEmail || latest.accountEmail || '',
     quota: latest
   };
 }
@@ -1295,6 +1553,7 @@ export function startQuotaSampler({
   lsAddress,
   csrfToken,
   accountEmail = '',
+  resolveAccountEmail = false,
   enableUsageObservation = false,
   observeUsage = null,
   env = process.env,
@@ -1308,6 +1567,7 @@ export function startQuotaSampler({
   let inFlight = null;
   let initialTimer = null;
   let pollTimer = null;
+  let lastResolvedEmail = normalizeAccountEmail(accountEmail);
   const sharedUsageObserver = !observeUsage && (enableUsageObservation || Boolean(appDataDir))
     ? createLocalUsageObserver({ appDataDir })
     : null;
@@ -1354,6 +1614,8 @@ export function startQuotaSampler({
       lsAddress,
       csrfToken,
       accountEmail,
+      resolveAccountEmail,
+      fallbackAccountEmail: lastResolvedEmail,
       enableUsageObservation,
       observeUsage,
       usageObserver: sharedUsageObserver,
@@ -1362,6 +1624,9 @@ export function startQuotaSampler({
       now
     })
       .then((res) => {
+        if (res?.accountEmail) {
+          lastResolvedEmail = normalizeAccountEmail(res.accountEmail) || lastResolvedEmail;
+        }
         if (!stopped && res?.ok && !res.skipped && typeof onSampled === 'function') {
           try {
             onSampled(res.quota, res);

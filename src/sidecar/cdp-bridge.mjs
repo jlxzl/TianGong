@@ -9,7 +9,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readQuotaSamples } from '../core/antigravity-db.mjs';
+import { readQuotaHistory, readQuotaSamples } from '../core/antigravity-db.mjs';
 import { readCacheStats } from '../core/cache-monitor.mjs';
 import { queryInsightsOverview, scanContextLedgerOnce } from '../core/context-ledger.mjs';
 import { clearEvents, readEvents } from '../core/events.mjs';
@@ -20,6 +20,7 @@ import {
   RESEARCH_SUBAGENT_MODELS
 } from '../core/models.mjs';
 import { scanPrefixFingerprintsOnce } from '../core/prefix-fingerprint.mjs';
+import { readPricingCache } from '../core/pricing-store.mjs';
 import { readRoutingStats, resetRoutingStats } from '../core/routing-stats.mjs';
 import {
   previewSessionFile,
@@ -60,7 +61,7 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.8.2';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.8.3';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 3500;
@@ -410,6 +411,21 @@ export function createCdpBridge(options = {}) {
       freshnessMinutes: freshness,
       now
     });
+    const quotaHistory = readQuotaHistory({
+      quotaSamplesPath,
+      dataDir,
+      appDataDir,
+      includeCheckpoints: false,
+      limit: 64,
+      freshnessMinutes: freshness,
+      now
+    });
+    const pricingCache = readPricingCache({ dataDir });
+    const pricingInfo = {
+      status: pricingCache.status,
+      checkedAt: pricingCache.checkedAt,
+      rateCount: pricingCache.rates.length
+    };
     const events = readEvents({ dataDir, limit: 200 });
     const routingStats = readRoutingStats({ dataDir });
     const cacheStats = readCacheStats({ dataDir, now });
@@ -425,6 +441,8 @@ export function createCdpBridge(options = {}) {
       dataDir: getPluginDataDir(dataDir),
       settings,
       quota,
+      quotaHistory,
+      pricingInfo,
       events,
       totalSavedUsd,
       routingStats,

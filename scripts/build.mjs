@@ -19,7 +19,7 @@ const distDir = join(rootDir, 'dist');
 mkdirSync(distDir, { recursive: true });
 
 const pkgMeta = JSON.parse(readFileSync(join(rootDir, 'package.json'), 'utf8'));
-const pkgVersion = String(pkgMeta.version || '0.8.2').trim();
+const pkgVersion = String(pkgMeta.version || '0.8.3').trim();
 const versionDefine = { __TIANGONG_VERSION__: JSON.stringify(pkgVersion) };
 
 const VOID_HTML_TAGS = new Set([

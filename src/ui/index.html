@@ -75,6 +75,56 @@
               </label>
             </div>
 
+            <!-- 近 14 天多账号额度周期历史与分段校准对比表（独立于表单，停用守卫开关仍可查阅） -->
+            <section class="card card-wide" id="sec-quota-history" aria-labelledby="quota-history-heading">
+              <div class="card-head-bar">
+                <div class="card-head-title">
+                  <h2 id="quota-history-heading" class="card-heading">近 14 天额度周期历史与分段校准</h2>
+                  <span id="quota-history-summary" class="events-summary">暂无周期记录</span>
+                </div>
+                <span id="quota-pricing-status" class="quota-pricing-pill">官方定价：内置快照</span>
+              </div>
+
+              <div class="quota-history-toolbar">
+                <div class="filter-group">
+                  <div class="filter-item">
+                    <label for="quota-history-account">账号筛选</label>
+                    <select id="quota-history-account">
+                      <option value="">全部账号</option>
+                    </select>
+                  </div>
+                  <div class="filter-item">
+                    <label for="quota-history-window">窗口筛选</label>
+                    <select id="quota-history-window">
+                      <option value="">全部窗口</option>
+                      <option value="5h">5h 窗口</option>
+                      <option value="weekly">周限额</option>
+                    </select>
+                  </div>
+                </div>
+                <span class="hint">按账号时间轴隔离本地消费归属，切号自动归档并在切回时续接原周期。</span>
+              </div>
+
+              <div tabindex="0" role="region" aria-labelledby="quota-history-table-caption" class="table-wrapper quota-history-table-wrap">
+                <table id="quota-history-table">
+                  <caption id="quota-history-table-caption" class="visually-hidden">近 14 天各账号 5h 与周限额周期分段校准历史</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">账号 / 窗口</th>
+                      <th scope="col">周期时间</th>
+                      <th scope="col">余额 / 已用</th>
+                      <th scope="col">可见消费</th>
+                      <th scope="col">每 1% 折算</th>
+                      <th scope="col">满池 / 剩余估算</th>
+                    </tr>
+                  </thead>
+                  <tbody id="quota-history-tbody">
+                    <tr class="empty-row"><td colspan="6">正在读取近 14 天额度周期记录…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
             <form id="settings-form" aria-label="额度守卫设置" novalidate>
               <div class="cards-grid">
                 <!-- 分组 1：低配额自动收尾与 3P 防护 -->

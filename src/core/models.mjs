@@ -66,6 +66,41 @@ const PARTNER_PRICING = new Map([
   ['claude-sonnet-5-5', { input: 2.0, cache: 0.1, output: 10.0 }]
 ]);
 
+let runtimePricingRates = [];
+
+/**
+ * 更新运行期官方定价覆盖表（由 pricing-store 在 Sidecar 启动与后台同步时注入）
+ */
+export function setRuntimePricingRates(rates) {
+  runtimePricingRates = Array.isArray(rates) ? rates.slice() : [];
+}
+
+/**
+ * 获取当前运行期官方定价覆盖表快照
+ */
+export function getRuntimePricingRates() {
+  return runtimePricingRates.slice();
+}
+
+function resolveDynamicPricing(baseId, { rates = null, date = '', pricingMode = 'promo' } = {}) {
+  const list = Array.isArray(rates) ? rates : runtimePricingRates;
+  if (!list || list.length === 0 || !baseId) return null;
+  const matched = list.find((r) => r && typeof r.model === 'string' && (baseId === r.model || baseId.startsWith(`${r.model}-`)));
+  if (!matched) return null;
+  const day = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)
+    ? date
+    : new Date().toISOString().slice(0, 10);
+  const hasScheduled = Boolean(matched.until && matched.next);
+  const active = hasScheduled && (pricingMode === 'standard' || day >= matched.until)
+    ? matched.next
+    : matched;
+  const input = Number(active?.input);
+  const cache = Number(active?.cache);
+  const output = Number(active?.output);
+  if (!Number.isFinite(input) || !Number.isFinite(cache) || !Number.isFinite(output)) return null;
+  return { input, cache, output };
+}
+
 /**
  * 将显示名或 ID 统一归一化为 canonical model ID（如 "Gemini 4 Neon (XHigh)" -> "gemini-4-neon-xhigh"）。
  * 空串或 "auto" 返回 ""。
@@ -180,11 +215,33 @@ export function isDifferentNormalizedModel(a, b) {
 }
 
 /**
- * 查找模型估算价格（美元 / 百万 token）
+ * 判定指定模型是否拥有已知正式定价（覆盖动态同步价目表与内置目录；未知新模型返回 false 以防误外推）
  */
-export function getModelPricing(raw) {
+export function hasKnownModelPricing(raw, { rates = null } = {}) {
+  const { baseId } = splitModelId(raw);
+  if (!baseId) return false;
+  if (resolveDynamicPricing(baseId, { rates })) return true;
+  if (CATALOG_BY_ID.has(baseId) || LEGACY_PRICING.has(baseId)) return true;
+  for (const prefix of PARTNER_PRICING.keys()) {
+    if (baseId === prefix || baseId.startsWith(`${prefix}-`)) return true;
+  }
+  return (
+    baseId.includes('neon') ||
+    baseId.includes('hydrogen') ||
+    baseId.includes('flash') ||
+    baseId.includes('carbon') ||
+    baseId.includes('argon')
+  );
+}
+
+/**
+ * 查找模型估算价格（美元 / 百万 token，优先使用已同步的官方价目表，未命中回落内置目录）
+ */
+export function getModelPricing(raw, { rates = null, date = '', pricingMode = 'promo' } = {}) {
   const { baseId } = splitModelId(raw);
   if (!baseId) return null;
+  const dynamic = resolveDynamicPricing(baseId, { rates, date, pricingMode });
+  if (dynamic) return dynamic;
   if (CATALOG_BY_ID.has(baseId)) return CATALOG_BY_ID.get(baseId).pricing;
   if (LEGACY_PRICING.has(baseId)) return LEGACY_PRICING.get(baseId);
   for (const [prefix, pricing] of PARTNER_PRICING.entries()) {
@@ -239,7 +296,10 @@ export function estimateUsageCostUsd({
   inputTokens = 0,
   cacheReadTokens = 0,
   outputTokens = 0,
-  model = ''
+  model = '',
+  rates = null,
+  date = '',
+  pricingMode = 'promo'
 } = {}) {
   const safeInput = toSafeTokenCount(inputTokens);
   const safeCache = toSafeTokenCount(cacheReadTokens);
@@ -247,7 +307,7 @@ export function estimateUsageCostUsd({
   if (!safeInput && !safeCache && !safeOutput) {
     return { inputUsd: 0, cacheUsd: 0, outputUsd: 0, totalUsd: 0 };
   }
-  const pricing = getModelPricing(model) || { input: 3.0, cache: 0.15, output: 15.0 };
+  const pricing = getModelPricing(model, { rates, date, pricingMode }) || { input: 3.0, cache: 0.15, output: 15.0 };
   const rawInputUsd = (safeInput / 1e6) * pricing.input;
   const rawCacheUsd = (safeCache / 1e6) * pricing.cache;
   const rawOutputUsd = (safeOutput / 1e6) * pricing.output;

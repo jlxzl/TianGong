@@ -357,6 +357,86 @@ code {
   color: var(--text-secondary);
 }
 
+.quota-chip.quota-account {
+  border-color: var(--accent);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.quota-pricing-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.75rem;
+  font-weight: 600;
+  padding: 0.18rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.quota-pricing-pill.is-live {
+  border-color: var(--success);
+  color: var(--text-primary);
+}
+
+.quota-history-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.quota-history-table-wrap {
+  max-block-size: min(360px, 50vh);
+}
+
+.qh-cell-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.qh-cell-sub {
+  margin-block-start: 0.18rem;
+  font-size: 0.75rem;
+  font-weight: 400;
+  color: var(--text-secondary);
+  white-space: normal;
+  word-break: break-all;
+}
+
+.qh-tag {
+  display: inline-block;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.06rem 0.36rem;
+  border-radius: 5px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+}
+
+.qh-tag-active {
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.qh-tag-gap {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.qh-tag-conf {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .strip-actions {
   display: flex;
   align-items: center;
@@ -969,7 +1049,8 @@ input[type="checkbox"][switch] {
 }
 
 #events-table,
-#dev-servers-table {
+#dev-servers-table,
+#quota-history-table {
   inline-size: 100%;
   border-collapse: separate;
   border-spacing: 0;
@@ -994,8 +1075,18 @@ input[type="checkbox"][switch] {
   --label-6: "操作";
 }
 
+#quota-history-table {
+  --label-1: "账号 / 窗口";
+  --label-2: "周期时间";
+  --label-3: "余额 / 已用";
+  --label-4: "可见消费";
+  --label-5: "每 1% 折算";
+  --label-6: "满池 / 剩余估算";
+}
+
 #events-table thead,
-#dev-servers-table thead {
+#dev-servers-table thead,
+#quota-history-table thead {
   position: sticky;
   inset-block-start: 0;
   z-index: 2;
@@ -1004,7 +1095,9 @@ input[type="checkbox"][switch] {
 #events-table th,
 #events-table td,
 #dev-servers-table th,
-#dev-servers-table td {
+#dev-servers-table td,
+#quota-history-table th,
+#quota-history-table td {
   padding: 0.55rem 0.7rem;
   text-align: start;
   border-block-end: 1px solid var(--border-secondary);
@@ -1012,7 +1105,8 @@ input[type="checkbox"][switch] {
 }
 
 #events-table thead th,
-#dev-servers-table thead th {
+#dev-servers-table thead th,
+#quota-history-table thead th {
   background: var(--bg-tertiary);
   color: var(--text-secondary);
   font-weight: 700;
@@ -1020,7 +1114,8 @@ input[type="checkbox"][switch] {
 }
 
 #events-table tbody th,
-#dev-servers-table tbody th {
+#dev-servers-table tbody th,
+#quota-history-table tbody th {
   position: sticky;
   inset-inline-start: 0;
   z-index: 1;
@@ -1077,17 +1172,25 @@ input[type="checkbox"][switch] {
   #dev-servers-table tbody,
   #dev-servers-table tr,
   #dev-servers-table th,
-  #dev-servers-table td {
+  #dev-servers-table td,
+  #quota-history-table,
+  #quota-history-table thead,
+  #quota-history-table tbody,
+  #quota-history-table tr,
+  #quota-history-table th,
+  #quota-history-table td {
     display: block;
   }
 
   #events-table thead,
-  #dev-servers-table thead {
+  #dev-servers-table thead,
+  #quota-history-table thead {
     display: none;
   }
 
   #events-table tr,
-  #dev-servers-table tr {
+  #dev-servers-table tr,
+  #quota-history-table tr {
     margin: 0.65rem;
     border: 1px solid var(--border-primary);
     border-radius: 10px;
@@ -1096,12 +1199,14 @@ input[type="checkbox"][switch] {
   }
 
   #events-table tr.empty-row,
-  #dev-servers-table tr.empty-row {
+  #dev-servers-table tr.empty-row,
+  #quota-history-table tr.empty-row {
     border-style: dashed;
   }
 
   #events-table tbody th,
-  #dev-servers-table tbody th {
+  #dev-servers-table tbody th,
+  #quota-history-table tbody th {
     position: sticky;
     inset-block-start: 0;
     z-index: 2;
@@ -1110,25 +1215,32 @@ input[type="checkbox"][switch] {
   }
 
   #events-table td,
-  #dev-servers-table td {
+  #dev-servers-table td,
+  #quota-history-table td {
     border-block-end: 1px solid var(--border-secondary);
   }
 
   #events-table td:last-child,
-  #dev-servers-table td:last-child {
+  #dev-servers-table td:last-child,
+  #quota-history-table td:last-child {
     border-block-end: 0;
   }
 
   #events-table tr:not(.empty-row) td:nth-child(2)::before,
-  #dev-servers-table tr:not(.empty-row) td:nth-child(2)::before { content: var(--label-2) "："; font-weight: 600; color: var(--text-secondary); }
+  #dev-servers-table tr:not(.empty-row) td:nth-child(2)::before,
+  #quota-history-table tr:not(.empty-row) td:nth-child(2)::before { content: var(--label-2) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(3)::before,
-  #dev-servers-table tr:not(.empty-row) td:nth-child(3)::before { content: var(--label-3) "："; font-weight: 600; color: var(--text-secondary); }
+  #dev-servers-table tr:not(.empty-row) td:nth-child(3)::before,
+  #quota-history-table tr:not(.empty-row) td:nth-child(3)::before { content: var(--label-3) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(4)::before,
-  #dev-servers-table tr:not(.empty-row) td:nth-child(4)::before { content: var(--label-4) "："; font-weight: 600; color: var(--text-secondary); }
+  #dev-servers-table tr:not(.empty-row) td:nth-child(4)::before,
+  #quota-history-table tr:not(.empty-row) td:nth-child(4)::before { content: var(--label-4) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(5)::before,
-  #dev-servers-table tr:not(.empty-row) td:nth-child(5)::before { content: var(--label-5) "："; font-weight: 600; color: var(--text-secondary); }
+  #dev-servers-table tr:not(.empty-row) td:nth-child(5)::before,
+  #quota-history-table tr:not(.empty-row) td:nth-child(5)::before { content: var(--label-5) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(6)::before,
-  #dev-servers-table tr:not(.empty-row) td:nth-child(6)::before { content: var(--label-6) "："; font-weight: 600; color: var(--text-secondary); }
+  #dev-servers-table tr:not(.empty-row) td:nth-child(6)::before,
+  #quota-history-table tr:not(.empty-row) td:nth-child(6)::before { content: var(--label-6) "："; font-weight: 600; color: var(--text-secondary); }
 }
 
 /* 原生模态确认框 */
