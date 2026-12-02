@@ -1,5 +1,23 @@
 # 更新日志（Changelog）
 
+## v0.10.0（2026-12-02）
+
+### 全链路上下文洞察深度对标与超长会话 8MB 上限根治
+- **超长会话与超大编队 4MB 渐进体积守卫（根治 8MB 报错）**：`src/core/session-detail.mjs` 与 `src/core/fleet-view.mjs` 在保持全会话统计总量与构成权威数值 100% 精确的前提下，落地首屏尾部窗口与 4MB 响应体积渐进收敛守卫，彻底解决百级子代理超大编队与超长会话切入「上下文」Tab 触发 `响应体积超过 8MB 安全上限` 的报错；同步新增 `insights.sessionHistory` 游标分页按需回溯更早步骤、事件、文件与命令记录，以及 `src/core/session-fold-worker.mjs`（V8 堆水位冷读闸门与内联 `worker_threads` 后台折叠）。
+- **全模型 8 级在线定价兜底与未定价透出**：`src/core/pricing-store.mjs` 与 `src/core/models.mjs` 在保留 Google AI Studio / Vertex Partner 官方同步优先的前提下，接入 `models.dev` 8 级模型身份映射兜底（跳过订阅制 0 元套餐分支，覆盖 OpenAI/Anthropic/Google/DeepSeek/Qwen/Kimi/GLM 等主流模型），上线 `strictUnpriced` 模式不再将未知模型静默按 Neon 计费，并按请求日期精准切换 `until / next` 计划调价与运行期定价版本缓存联动失效。
+- **缓存归因与数据精度 6 项修复**：统一 `cache-monitor`、`context-ledger`、`session-detail`、`fleet-view` 异常掉缓存口径（已精确归因的规则/技能/插件/MCP 变更与图片附件不再误计入未明异常）；`prefix-fingerprint.mjs` 新增 7 天历史前缀快照时间线消除回看老会话的前缀占比漂移；`session-detail.mjs` 补齐独立 `prefix_change` 事件、`view_file` 与 `fast_apply_edits(create)` 行数统计、`tool_call_id` 精确配对、图片实际像素分辨率估算 Token 以及本机工具来源归属识别；`fleet-view.mjs` 改为 64KB 流式扫描消除 512KB 头尾截断丢中段消息、成员上限升至 200 并接通 `forceRefresh` 与实时委派状态。
+
+### 单会话「上下文」深度可视化与交互全面升级
+- **矩形树图、历史快照对比与零依赖富文本查找**：新增纯 DOM 零依赖模块 `src/ui/context-treemap.ts`、`src/ui/context-rich-text.ts` 与 `src/ui/context-timeline-viz.ts`。上下文浏览器新增「Treemap 树图」面积下钻视图、历史步 Step Picker 与自定义基准（`step / turn`）精确 Delta Diff（经由 `insights.sessionDelta` 重建任意历史步窗口快照），展开正文/思考/参数/输出全面支持 `Raw / Markdown / JSON Tree`（含 JSONPath/值复制、循环引用防护）与卡片内关键字高亮跳转。
+- **时间线丝带总览、双轴曲线、压缩预留区与执行时间带**：时间线新增连续 SVG 堆叠丝带总览（支持按 `overviewAutoSteps` 阈值自动开启）、双轴指标叠加曲线（`耗时 / TPS / 缓存%`）、`Shift+滚轮` 平移、键盘步进、柱体悬停实时预览条与里程碑标注；当前构成条新增自动压缩阈值线与输出预留斜线区；耗时统计补充输出吞吐 TPS、120 秒人工等待剥离（Idle Carve）与执行时间带（超 600 段自动降级 CSS 渐变）；工具摘要展示来源归属并支持多维排序。
+- **文件活动与命令执行细化**：文件活动新增 5 种排序与单行原地展开逐次操作明细日志；命令执行顶部新增失败/慢命令 Attention 关注区、5 状态筛选与 `最新 / 最慢` 排序，支持纯手写零依赖 Shell 词法高亮与行内按需展开完整输出。
+
+### 全局洞察深化、编队检视器与宿主轻量入口
+- **全局「用量洞察」筛选与卡片升级**：支持自定义起止日期范围（上限 400 天）、Top 技能/工具/命令与组成环图/模型行独立精确 `pick` 反查（与搜索框正交叠加）、活动热力图 `Token / 会话数` 切换、`全部 / 活跃 / 已归档` 覆盖筛选、索引回填进度条、以及带纯 SVG 迷你组成环图、末条用户消息与家族合计的会话卡片。
+- **编队 `writeScopes` 冲突预警与完整 `AgentInspector`**：`src/ui/session-fleet-view.ts` 新增任务写入范围展示与双层 DP 路径重叠检测（兼容 Windows 大小写、目录前缀与通配符）、按任务聚焦泳道，并导出完整可复用 `renderAgentInspector`（同步升级右侧停靠预览抽屉替代原 8 步简报）。
+- **宿主轻量入口、居中浮层与 7 项偏好设置全链路打通**：`src/sidecar/session-tabs.js` 落地 `contextPlacement`（`all / tab / sidebar / hide`）四态控制、右侧 Overview 常驻可折叠轻量 Context 概览卡（调用 `insights.sessionOverviewCard` 提供近 10 步微柱与 4 快捷跳链）、聊天助手回复「直跳上下文」Context Jump 按钮、以及全局快捷键（默认 `Ctrl+Shift+K`）与输入框旁极简按钮唤起的居中 `ContextModal` 浮层；设置中心「界面与视图」与 `cdp-bridge` 同步补齐全部 7 项新偏好配置。
+- **零 Prompt Cache 影响**：本次未改动 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter、`mcp_config.json` 与 MCP 对外工具清单，对现存活跃会话前缀缓存零影响，同大版本支持空闲静默热更新。
+
 ## v0.9.0（2026-12-02）
 
 ### 全局主页面「查看/运控与设置分离」架构重构
