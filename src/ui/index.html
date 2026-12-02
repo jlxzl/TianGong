@@ -445,15 +445,32 @@
                             </div>
                             <input id="insights-reset-tab" name="insights.resetTabOnConversationChange" type="checkbox" switch aria-describedby="insights-reset-tab-hint">
                           </div>
+
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="insights-context-jump">在聊天助手回复旁显示「直跳上下文」快捷按钮</label>
+                              <span id="insights-context-jump-hint" class="hint">点击后直接打开或定位到对应步骤的上下文明细；隐藏上下文入口时自动收起</span>
+                            </div>
+                            <input id="insights-context-jump" name="insights.contextJumpEnabled" type="checkbox" switch aria-describedby="insights-context-jump-hint">
+                          </div>
                         </div>
 
-                        <div class="numeric-grid">
+                        <div class="numeric-grid insights-options-grid">
                           <div class="field-col">
                             <label for="insights-fleet-visibility">会话「编队」Tab 可见性</label>
                             <select id="insights-fleet-visibility" name="insights.fleetTabVisibility">
                               <option value="always">始终显示（always）</option>
                               <option value="when-children">存在子代理或 Swarm 时显示</option>
                               <option value="hidden">隐藏「编队」Tab</option>
+                            </select>
+                          </div>
+                          <div class="field-col">
+                            <label for="insights-context-placement">上下文视图显示位置</label>
+                            <select id="insights-context-placement" name="insights.contextPlacement">
+                              <option value="all">顶栏 Tab 与右侧概览卡同时显示</option>
+                              <option value="tab">仅会话顶栏 Tab</option>
+                              <option value="sidebar">仅右侧概览卡与快捷浮层</option>
+                              <option value="hide">隐藏上下文入口</option>
                             </select>
                           </div>
                           <div class="field-col">
@@ -477,6 +494,45 @@
                               <option value="total">累计总量（total）</option>
                               <option value="delta">单步增量（delta）</option>
                             </select>
+                          </div>
+                          <div class="field-col">
+                            <label for="insights-auto-overview-steps">自动切换丝带总览步数阈值</label>
+                            <select id="insights-auto-overview-steps" name="insights.overviewAutoSteps">
+                              <option value="0">关闭自动切换</option>
+                              <option value="100">&gt;= 100 步自动切换丝带总览</option>
+                              <option value="200">&gt;= 200 步（默认）</option>
+                              <option value="300">&gt;= 300 步</option>
+                            </select>
+                          </div>
+                          <div class="field-col">
+                            <label for="insights-delta-base">上下文增量对比基准</label>
+                            <select id="insights-delta-base" name="insights.defaultDeltaBase">
+                              <option value="turn">本轮首步（默认）</option>
+                              <option value="step">上一步</option>
+                            </select>
+                          </div>
+                          <div class="field-col">
+                            <label for="insights-tool-sort">工具调用默认排序</label>
+                            <select id="insights-tool-sort" name="insights.defaultToolSort">
+                              <option value="size">按估算 Token（默认）</option>
+                              <option value="count">按调用次数</option>
+                              <option value="name">按工具名</option>
+                            </select>
+                          </div>
+                          <div class="field-col">
+                            <label for="insights-file-sort">文件活动默认排序</label>
+                            <select id="insights-file-sort" name="insights.defaultFileSort">
+                              <option value="count">按操作次数（默认）</option>
+                              <option value="lines">按增删行数</option>
+                              <option value="latest">按最近步骤</option>
+                              <option value="path">按路径</option>
+                              <option value="name">按文件名</option>
+                            </select>
+                          </div>
+                          <div class="field-col">
+                            <label for="insights-modal-shortcut">居中上下文浮层快捷键</label>
+                            <input id="insights-modal-shortcut" name="insights.contextModalShortcut" type="text" placeholder="Ctrl+Shift+K" autocomplete="off" spellcheck="false" aria-describedby="insights-modal-shortcut-hint">
+                            <span id="insights-modal-shortcut-hint" class="hint">修饰键+字母/数字，如 Ctrl+Shift+K</span>
                           </div>
                         </div>
                       </fieldset>

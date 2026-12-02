@@ -1574,11 +1574,13 @@ test('overview-client.js: 语法、零 innerHTML、全 .tg-srv- 类名隔离门�
   assert.equal(sandbox.__tiangongNative.active, true);
   assert.equal(sandbox.__tiangongNative.version, '0.5.0-sandbox');
 
-  // 挂载到 overview-panel 末尾，且不动原有兄弟节点
-  assert.equal(dom.overviewPanel.children.length, 2);
+  // 挂载到 overview-panel 末尾，且保持 [otherPluginSection, session-ctx-ovcard, dev-servers] 顺序
+  assert.equal(dom.overviewPanel.children.length, 3);
   assert.equal(dom.overviewPanel.children[0], dom.otherPluginSection);
-  const mountedSec = dom.overviewPanel.children[1];
-  assert.equal(mountedSec.getAttribute('data-tiangong-root'), 'dev-servers');
+  assert.equal(dom.overviewPanel.children[1].getAttribute('data-tiangong-root'), 'session-ctx-ovcard');
+  const mountedSec = dom.overviewPanel.querySelector('[data-tiangong-root="dev-servers"]');
+  assert.ok(mountedSec, '应已挂载 dev-servers 区块');
+  assert.equal(dom.overviewPanel.children[2], mountedSec);
   assert.equal(mountedSec.getAttribute('data-testid'), 'tg-dev-servers-panel');
   assert.equal(dom.head.querySelectorAll('style[data-tiangong-style="dev-servers"]').length, 1);
 
@@ -1628,12 +1630,13 @@ test('overview-client.js: 语法、零 innerHTML、全 .tg-srv- 类名隔离门�
     '无关 DOM 变动不得重复触发 servers.list'
   );
 
-  // 回归：当宿主意外卸载 rootSection 时，外部 DOM 变动仍应自动重新挂回 overview-panel
+  // 回归：当宿主意外卸载 rootSection 时，外部 DOM 变动仍应自动重新挂回 overview-panel，且保持在 session-ctx-ovcard 之后
   mountedSec.remove();
-  assert.equal(dom.overviewPanel.children.length, 1);
+  assert.equal(dom.overviewPanel.children.length, 2);
   dom.triggerMutations([{ target: dom.overviewPanel }]);
-  await waitFor(() => dom.overviewPanel.children.length === 2);
-  assert.equal(dom.overviewPanel.children[1], mountedSec);
+  await waitFor(() => dom.overviewPanel.children.length === 3);
+  assert.equal(dom.overviewPanel.children[1].getAttribute('data-tiangong-root'), 'session-ctx-ovcard');
+  assert.equal(dom.overviewPanel.children[2], mountedSec);
 
   const activeToggleBtn = mountedSec.querySelector('[data-tg-action="toggle-log"]');
   assert.ok(activeToggleBtn, '重挂后应保留服务行日志展开入口');
@@ -1736,7 +1739,8 @@ test('overview-client.js: 语法、零 innerHTML、全 .tg-srv- 类名隔离门�
 
   assert.equal(sshSandbox.__tiangongNative.getState().isSshRemote, true);
   assert.equal(sshCalls.some((c) => c.method === 'servers.list'), false, 'SSH 远端窗口不应触发本机 servers.list');
-  assert.ok(sshDom.overviewPanel.children[1].textContent.includes('SSH'));
+  const sshMountedSec = sshDom.overviewPanel.querySelector('[data-tiangong-root="dev-servers"]');
+  assert.ok(sshMountedSec && sshMountedSec.textContent.includes('SSH'));
   sshSandbox.__tiangongNative.dispose();
 });
 
@@ -1808,7 +1812,8 @@ test('overview-client.js: 回归覆盖延迟挂载、跨工作区/同工作区�
     const firstList = await waitFor(() => hostCalls.find((c) => c.method === 'servers.list'));
     assert.equal(firstList.params.workspaceRoot, 'D:/WsA', '延迟挂载后必须补发 servers.list，不能吞掉刷新');
 
-    const mountedSec = dom.overviewPanel.children[1];
+    assert.equal(dom.overviewPanel.children[0], dom.otherPluginSection);
+    const mountedSec = dom.overviewPanel.querySelector('[data-tiangong-root="dev-servers"]');
     assert.ok(mountedSec, '应已挂载服务器区块');
     assert.equal(mountedSec.textContent.includes('暂无服务'), false, '首次加载中绝不能误显暂无服务');
     assert.equal(mountedSec.textContent.includes('正在加载服务'), true, '首次加载中应展示加载提示');
@@ -2003,26 +2008,48 @@ test('sidebar-panel: 左侧栏常驻入口（解耦总开关）、首选原生�
   }
   await waitFor(() => navigated.length === 1);
   assert.equal(navigated[0].to, '/tiangong');
+  // 切回会话路由 /c/conv-1 后继续验证双卡开关解耦
+  domNative.locationObj.pathname = '/c/conv-1';
 
-  // 收到 settings-changed(enabled: false) 仅卸载右侧概览区块，左侧栏天工入口必须常驻
-  assert.equal(domNative.overviewPanel.children.length, 2);
+  // 收到 settings-changed 开关解耦验证：仅关 overviewPanelEnabled(enabled:false, globalEnabled:true) 保留 session-ctx-ovcard；关 globalEnabled 卸载全部天工概览区块；左侧栏天工入口必须常驻
+  assert.equal(domNative.overviewPanel.children.length, 3);
+  assert.equal(domNative.overviewPanel.children[0], domNative.otherPluginSection);
+  assert.equal(domNative.overviewPanel.children[1].getAttribute('data-tiangong-root'), 'session-ctx-ovcard');
+  assert.equal(domNative.overviewPanel.children[2].getAttribute('data-tiangong-root'), 'dev-servers');
+
+  nativeSandbox.__tiangongReceive({
+    type: 'event',
+    event: 'settings-changed',
+    payload: { enabled: false, globalEnabled: true }
+  });
+  assert.equal(domNative.overviewPanel.children.length, 2, '仅关闭服务概览卡应移除 dev-servers 并保留 session-ctx-ovcard');
+  assert.equal(domNative.overviewPanel.children[0], domNative.otherPluginSection);
+  assert.equal(domNative.overviewPanel.children[1].getAttribute('data-tiangong-root'), 'session-ctx-ovcard');
+
   nativeSandbox.__tiangongReceive({
     type: 'event',
     event: 'settings-changed',
     payload: { enabled: false, globalEnabled: false }
   });
-  assert.equal(domNative.overviewPanel.children.length, 1, '关闭概览开关应仅移除右侧概览区块');
+  assert.equal(domNative.overviewPanel.children.length, 1, '关闭全局开关应卸载全部天工概览区块');
+  assert.equal(domNative.overviewPanel.children[0], domNative.otherPluginSection);
   assert.equal(nativeSandbox.__tiangongNative.active, true, 'CDP 客户端必须保持常驻');
   assert.ok(domNative.sidebarNav.querySelector('[data-testid="tiangong-sidebar-trigger"]'), '左侧栏天工入口必须继续常驻');
 
-  // 重新开启 overviewPanelEnabled 后右侧概览区块应自动恢复挂载
+  // 重新开启开关后右侧概览双卡应恢复为 [otherPluginSection, session-ctx-ovcard, dev-servers]
   nativeSandbox.__tiangongReceive({
     type: 'event',
     event: 'settings-changed',
     payload: { enabled: true, globalEnabled: true }
   });
-  assert.equal(domNative.overviewPanel.children.length, 2, '重新开启开关后右侧概览区块应自动恢复');
+  assert.equal(domNative.overviewPanel.children.length, 3, '重新开启开关后右侧双卡应自动恢复');
+  assert.equal(domNative.overviewPanel.children[0], domNative.otherPluginSection);
+  assert.equal(domNative.overviewPanel.children[1].getAttribute('data-tiangong-root'), 'session-ctx-ovcard');
+  assert.equal(domNative.overviewPanel.children[2].getAttribute('data-tiangong-root'), 'dev-servers');
+
   nativeSandbox.__tiangongNative.dispose();
+  assert.equal(domNative.overviewPanel.children.length, 1, 'dispose 后两卡必须彻底清零且原兄弟节点无损');
+  assert.equal(domNative.overviewPanel.children[0], domNative.otherPluginSection);
   assert.equal(domNative.sidebarNav.querySelector('[data-testid="tiangong-sidebar-trigger"]'), null);
 
   // 场景 2：宿主不提供 createFileRoute 时自动降级为纯 DOM 覆层 + ShadowRoot 完整 UI 渲染

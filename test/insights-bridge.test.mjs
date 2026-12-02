@@ -386,7 +386,14 @@ test('insights-bridge: 8 个 insights.* RPC 全链路闭环、settings 透传与
       fleetTabVisibility: 'always',
       defaultOverviewRange: '7d',
       defaultTimelineGranularity: 'turn',
-      defaultTimelineMode: 'total'
+      defaultTimelineMode: 'total',
+      contextPlacement: 'all',
+      overviewAutoSteps: 200,
+      defaultDeltaBase: 'turn',
+      defaultToolSort: 'size',
+      defaultFileSort: 'count',
+      contextJumpEnabled: true,
+      contextModalShortcut: 'Ctrl+Shift+K'
     });
 
     const saveRes = await invokeRpc('rpc-save', 'panel.saveSettings', {
@@ -394,7 +401,14 @@ test('insights-bridge: 8 个 insights.* RPC 全链路闭环、settings 透传与
         modules: {
           insights: {
             fleetTabVisibility: 'when-children',
-            defaultOverviewRange: '30d'
+            defaultOverviewRange: '30d',
+            contextPlacement: 'sidebar',
+            overviewAutoSteps: 0,
+            defaultDeltaBase: 'step',
+            defaultToolSort: 'count',
+            defaultFileSort: 'lines',
+            contextJumpEnabled: false,
+            contextModalShortcut: 'Alt+Shift+C'
           }
         }
       }
@@ -404,6 +418,21 @@ test('insights-bridge: 8 个 insights.* RPC 全链路闭环、settings 透传与
       (m) => m.type === 'event' && m.event === 'settings-changed' && m.payload?.insights?.fleetTabVisibility === 'when-children'
     ));
     assert.equal(settingsEvt.payload.insights.defaultOverviewRange, '30d');
+    assert.equal(settingsEvt.payload.insights.contextPlacement, 'sidebar');
+    assert.equal(settingsEvt.payload.insights.overviewAutoSteps, 0);
+    assert.equal(settingsEvt.payload.insights.defaultDeltaBase, 'step');
+    assert.equal(settingsEvt.payload.insights.defaultToolSort, 'count');
+    assert.equal(settingsEvt.payload.insights.defaultFileSort, 'lines');
+    assert.equal(settingsEvt.payload.insights.contextJumpEnabled, false);
+    assert.equal(settingsEvt.payload.insights.contextModalShortcut, 'Alt+Shift+C');
+
+    // 验证修改后再次 servers.ping 也返回最新持久化后的 7 项新字段（含 overviewAutoSteps === 0）
+    const pingAfterRes = await invokeRpc('rpc-ping-after', 'servers.ping', {});
+    assert.equal(pingAfterRes.ok, true);
+    assert.equal(pingAfterRes.result.settings.insights.contextPlacement, 'sidebar');
+    assert.equal(pingAfterRes.result.settings.insights.overviewAutoSteps, 0);
+    assert.equal(pingAfterRes.result.settings.insights.contextJumpEnabled, false);
+    assert.equal(pingAfterRes.result.settings.insights.contextModalShortcut, 'Alt+Shift+C');
 
     // 2. insights.overview（含 forceRefresh 触发前缀指纹与账本增量刷新，以及 startDate/endDate/coverage/pick 透传）
     const ovRes = await invokeRpc('rpc-overview', 'insights.overview', {

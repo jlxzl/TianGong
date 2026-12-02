@@ -653,7 +653,14 @@ function makeDefaultSettings() {
         fleetTabVisibility: 'always',
         defaultOverviewRange: '7d',
         defaultTimelineGranularity: 'turn',
-        defaultTimelineMode: 'total'
+        defaultTimelineMode: 'total',
+        contextPlacement: 'all',
+        overviewAutoSteps: 200,
+        defaultDeltaBase: 'turn',
+        defaultToolSort: 'size',
+        defaultFileSort: 'count',
+        contextJumpEnabled: true,
+        contextModalShortcut: 'Ctrl+Shift+K'
       }
     }
   };
@@ -1387,7 +1394,14 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
     fleetTabVisibility: 'when-children',
     defaultOverviewRange: '30d',
     defaultTimelineGranularity: 'step',
-    defaultTimelineMode: 'delta'
+    defaultTimelineMode: 'delta',
+    contextPlacement: 'all',
+    overviewAutoSteps: 200,
+    defaultDeltaBase: 'turn',
+    defaultToolSort: 'size',
+    defaultFileSort: 'count',
+    contextJumpEnabled: true,
+    contextModalShortcut: 'Ctrl+Shift+K'
   });
 
   // defaultOverviewRange 改成 30d 后自动同步到洞察视图

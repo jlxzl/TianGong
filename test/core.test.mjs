@@ -1201,12 +1201,13 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
   });
 
   const hiddenFleet = sanitizeSettings({
-    modules: { insights: { fleetTabVisibility: 'hidden', defaultOverviewRange: '1d' } }
+    modules: { insights: { fleetTabVisibility: 'hidden', defaultOverviewRange: '1d', contextModalShortcut: 'ctrl+alt+p' } }
   });
   assert.equal(hiddenFleet.modules.insights.fleetTabVisibility, 'hidden');
   assert.equal(hiddenFleet.modules.insights.defaultOverviewRange, '1d');
+  assert.equal(hiddenFleet.modules.insights.contextModalShortcut, 'Ctrl+Alt+P');
 
-  // 非法值与类型错误自动回退默认值
+  // 非法值与类型错误自动回退默认值（含重复修饰键 Ctrl+Ctrl+K）
   const bad = sanitizeSettings({
     modules: {
       insights: {
@@ -1216,11 +1217,16 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         fleetTabVisibility: 'never',
         defaultOverviewRange: '90d',
         defaultTimelineGranularity: 'epoch',
-        defaultTimelineMode: 'cumulative'
+        defaultTimelineMode: 'cumulative',
+        contextModalShortcut: 'Ctrl+Ctrl+K'
       }
     }
   });
   assert.deepEqual(bad.modules.insights, DEFAULT_SETTINGS.modules.insights);
+  assert.equal(
+    sanitizeSettings({ modules: { insights: { contextModalShortcut: 'ctrl+CTRL+k' } } }).modules.insights.contextModalShortcut,
+    'Ctrl+Shift+K'
+  );
   assert.deepEqual(sanitizeSettings({ modules: { insights: null } }).modules.insights, DEFAULT_SETTINGS.modules.insights);
 
   const dir = mkdtempSync(join(tmpdir(), 'tg-insights-settings-'));

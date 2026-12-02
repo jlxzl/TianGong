@@ -5,7 +5,13 @@
  * - 严格安全门禁：零动态 HTML 字符串注入、全部 DOM 经由 AST/createElement 与 textContent 构建
  */
 
-import type { InsightsRange } from './insights-types';
+import type {
+  ContextPlacementMode,
+  DeltaBaseMode,
+  FileSortMode,
+  InsightsRange,
+  ToolSortMode
+} from './insights-types';
 import { mountInsightsOverview, type InsightsOverviewViewHandle } from './insights-overview';
 
 export type AstNode =
@@ -956,8 +962,89 @@ function renderRolesList(roles: Record<string, string>) {
   }
 }
 
+const VALID_CONTEXT_PLACEMENTS = new Set<string>(['all', 'tab', 'sidebar', 'hide']);
+const VALID_AUTO_OVERVIEW_STEPS = new Set<number>([0, 100, 200, 300]);
+const VALID_DELTA_BASES = new Set<string>(['turn', 'step']);
+const VALID_TOOL_SORTS = new Set<string>(['size', 'count', 'name']);
+const VALID_FILE_SORTS = new Set<string>(['count', 'lines', 'latest', 'path', 'name']);
+const MODAL_SHORTCUT_MOD_MAP: Record<string, string> = {
+  ctrl: 'Ctrl',
+  alt: 'Alt',
+  shift: 'Shift',
+  meta: 'Meta'
+};
+const DEFAULT_MODAL_SHORTCUT = 'Ctrl+Shift+K';
+const DEFAULT_MODAL_SHORTCUT_HINT = '修饰键+字母/数字，如 Ctrl+Shift+K';
+
 function sanitizeOverviewRange(raw: unknown): InsightsRange {
   return raw === '1d' || raw === '30d' ? raw : '7d';
+}
+
+function sanitizeContextPlacement(raw: unknown): ContextPlacementMode {
+  return typeof raw === 'string' && VALID_CONTEXT_PLACEMENTS.has(raw)
+    ? (raw as ContextPlacementMode)
+    : 'all';
+}
+
+function sanitizeAutoOverviewSteps(raw: unknown): number {
+  if (
+    raw === null ||
+    raw === undefined ||
+    typeof raw === 'boolean' ||
+    typeof raw === 'object' ||
+    typeof raw === 'symbol'
+  ) {
+    return 200;
+  }
+  if (typeof raw === 'string' && raw.trim() === '') return 200;
+  const n = Number(raw);
+  return VALID_AUTO_OVERVIEW_STEPS.has(n) ? n : 200;
+}
+
+function sanitizeDeltaBase(raw: unknown): DeltaBaseMode {
+  return typeof raw === 'string' && VALID_DELTA_BASES.has(raw)
+    ? (raw as DeltaBaseMode)
+    : 'turn';
+}
+
+function sanitizeToolSort(raw: unknown): ToolSortMode {
+  return typeof raw === 'string' && VALID_TOOL_SORTS.has(raw)
+    ? (raw as ToolSortMode)
+    : 'size';
+}
+
+function sanitizeFileSort(raw: unknown): FileSortMode {
+  return typeof raw === 'string' && VALID_FILE_SORTS.has(raw)
+    ? (raw as FileSortMode)
+    : 'count';
+}
+
+function parseCanonicalModalShortcut(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parts = trimmed.split('+').map((p) => p.trim());
+  if (parts.length < 2 || parts.length > 4) return null;
+  const keyToken = parts[parts.length - 1];
+  if (!/^[A-Za-z0-9]$/.test(keyToken)) return null;
+  const seen = new Set<string>();
+  const mods: string[] = [];
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const canonical = MODAL_SHORTCUT_MOD_MAP[parts[i].toLowerCase()];
+    if (!canonical) return null;
+    seen.add(canonical);
+    mods.push(canonical);
+  }
+  if (seen.size !== parts.length - 1) return null;
+  return `${mods.join('+')}+${keyToken.toUpperCase()}`;
+}
+
+function sanitizeModalShortcut(raw: unknown, fallback = DEFAULT_MODAL_SHORTCUT): string {
+  return parseCanonicalModalShortcut(raw) ?? fallback;
+}
+
+function getSavedModalShortcut(): string {
+  return sanitizeModalShortcut(currentSettings?.modules?.insights?.contextModalShortcut, DEFAULT_MODAL_SHORTCUT);
 }
 
 function openSettingsSection(section: 'ui' | 'services' | 'agent' | 'about') {
@@ -995,6 +1082,27 @@ function syncInsightsRangeFromSettings(settings: any) {
   lastSyncedOverviewRange = nextRange;
   if (insightsView && prevRange !== nextRange && !(prevRange === null && nextRange === '7d')) {
     insightsView.setDefaultRange(nextRange);
+  }
+}
+
+function setModalShortcutFeedback(
+  message = DEFAULT_MODAL_SHORTCUT_HINT,
+  isHintError = false,
+  markInputInvalid = false
+) {
+  const inputEl = shadowRoot.getElementById('insights-modal-shortcut') as HTMLInputElement | null;
+  const hintEl = shadowRoot.getElementById('insights-modal-shortcut-hint');
+  if (hintEl) {
+    hintEl.textContent = message;
+    hintEl.classList.toggle('is-error', isHintError);
+  }
+  if (inputEl) {
+    inputEl.classList.toggle('is-invalid', markInputInvalid);
+    if (markInputInvalid) {
+      inputEl.setAttribute('aria-invalid', 'true');
+    } else {
+      inputEl.removeAttribute('aria-invalid');
+    }
   }
 }
 
@@ -1087,6 +1195,15 @@ function renderSettings(settings: any) {
       ins.defaultTimelineGranularity === 'step' ? 'step' : 'turn';
     ($('insights-timeline-mode') as HTMLSelectElement).value =
       ins.defaultTimelineMode === 'delta' ? 'delta' : 'total';
+    ($('insights-context-placement') as HTMLSelectElement).value = sanitizeContextPlacement(ins.contextPlacement);
+    ($('insights-auto-overview-steps') as HTMLSelectElement).value = String(sanitizeAutoOverviewSteps(ins.overviewAutoSteps));
+    ($('insights-delta-base') as HTMLSelectElement).value = sanitizeDeltaBase(ins.defaultDeltaBase);
+    ($('insights-tool-sort') as HTMLSelectElement).value = sanitizeToolSort(ins.defaultToolSort);
+    ($('insights-file-sort') as HTMLSelectElement).value = sanitizeFileSort(ins.defaultFileSort);
+    ($('insights-context-jump') as HTMLInputElement).checked =
+      typeof ins.contextJumpEnabled === 'boolean' ? ins.contextJumpEnabled : true;
+    ($('insights-modal-shortcut') as HTMLInputElement).value = sanitizeModalShortcut(ins.contextModalShortcut);
+    setModalShortcutFeedback(DEFAULT_MODAL_SHORTCUT_HINT, false, false);
     syncInsightsRangeFromSettings(settings);
   } finally {
     isRendering = false;
@@ -1194,6 +1311,16 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
       if (el.value !== text) el.value = text;
     }
   }
+  const shortcutEl = shadowRoot.getElementById('insights-modal-shortcut') as HTMLInputElement | null;
+  if (shortcutEl && (forceAll || shadowRoot.activeElement !== shortcutEl)) {
+    const expectedShortcut = sanitizeModalShortcut(settings?.modules?.insights?.contextModalShortcut);
+    if (shortcutEl.value !== expectedShortcut) {
+      shortcutEl.value = expectedShortcut;
+      if (shortcutEl.classList.contains('is-invalid') || shortcutEl.hasAttribute('aria-invalid')) {
+        setModalShortcutFeedback(DEFAULT_MODAL_SHORTCUT_HINT, false, false);
+      }
+    }
+  }
 }
 
 function collectPatchFromForm() {
@@ -1280,17 +1407,29 @@ function collectPatchFromForm() {
         fleetTabVisibility: val('insights-fleet-visibility'),
         defaultOverviewRange: val('insights-default-range'),
         defaultTimelineGranularity: val('insights-timeline-granularity'),
-        defaultTimelineMode: val('insights-timeline-mode')
+        defaultTimelineMode: val('insights-timeline-mode'),
+        contextPlacement: sanitizeContextPlacement(val('insights-context-placement')),
+        overviewAutoSteps: sanitizeAutoOverviewSteps(val('insights-auto-overview-steps')),
+        defaultDeltaBase: sanitizeDeltaBase(val('insights-delta-base')),
+        defaultToolSort: sanitizeToolSort(val('insights-tool-sort')),
+        defaultFileSort: sanitizeFileSort(val('insights-file-sort')),
+        contextJumpEnabled: checked('insights-context-jump'),
+        contextModalShortcut: sanitizeModalShortcut(
+          ($('insights-modal-shortcut') as HTMLInputElement).value,
+          getSavedModalShortcut()
+        )
       }
     }
   };
 }
 
-function cancelPendingSaveTimer() {
+function cancelPendingSaveTimer(): boolean {
   if (saveTimer !== null) {
     window.clearTimeout(saveTimer);
     saveTimer = null;
+    return true;
   }
+  return false;
 }
 
 function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
@@ -1913,10 +2052,35 @@ function confirmAction(title: string, message: string): Promise<boolean> {
   });
 }
 
+function commitModalShortcutInput(inputEl: HTMLInputElement) {
+  const canonical = parseCanonicalModalShortcut(inputEl.value);
+  if (!canonical) {
+    if (cancelPendingSaveTimer()) setStatus('');
+    const fallback = getSavedModalShortcut();
+    inputEl.value = fallback;
+    setModalShortcutFeedback(`快捷键格式无效，已还原为 ${fallback}`, true, false);
+    return;
+  }
+  inputEl.value = canonical;
+  setModalShortcutFeedback(DEFAULT_MODAL_SHORTCUT_HINT, false, false);
+  scheduleSave(0, true);
+}
+
 function bindSettingsFormEvents(formEl: HTMLElement) {
+  formEl.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const active = shadowRoot.activeElement as HTMLElement | null;
+    if (active && active.id === 'insights-modal-shortcut') {
+      commitModalShortcutInput(active as HTMLInputElement);
+    }
+  });
   formEl.addEventListener('change', (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+    if (target.id === 'insights-modal-shortcut') {
+      commitModalShortcutInput(target as HTMLInputElement);
+      return;
+    }
     if (target instanceof HTMLInputElement && target.type === 'number') {
       if (!isNumericInputValid(target)) {
         syncNumericFieldsFromSettings(currentSettings, true);
@@ -1930,6 +2094,22 @@ function bindSettingsFormEvents(formEl: HTMLElement) {
   formEl.addEventListener('input', (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+    if (target.id === 'insights-modal-shortcut') {
+      const inputEl = target as HTMLInputElement;
+      const trimmed = String(inputEl.value || '').trim();
+      const canonical = parseCanonicalModalShortcut(trimmed);
+      if (!canonical) {
+        if (cancelPendingSaveTimer()) setStatus('');
+        const msg = trimmed === ''
+          ? '请输入快捷键（修饰键+字母/数字，如 Ctrl+Shift+K）'
+          : '格式需为：1~3 个不重复修饰键+字母/数字（如 Ctrl+Shift+K，支持 Ctrl/Alt/Shift/Meta）';
+        setModalShortcutFeedback(msg, true, true);
+        return;
+      }
+      setModalShortcutFeedback(DEFAULT_MODAL_SHORTCUT_HINT, false, false);
+      scheduleSave(450, false);
+      return;
+    }
     if (target instanceof HTMLInputElement && target.type === 'number') {
       // 退格清空或越界非法输入态暂不自动落盘（忽略 stepMismatch，允许任意合法自定义整数/小数）
       if (!isNumericInputValid(target)) return;
@@ -1938,6 +2118,23 @@ function bindSettingsFormEvents(formEl: HTMLElement) {
   });
   formEl.addEventListener('focusout', (e) => {
     const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (target.id === 'insights-modal-shortcut') {
+      const inputEl = target as HTMLInputElement;
+      const canonical = parseCanonicalModalShortcut(inputEl.value);
+      if (!canonical) {
+        if (cancelPendingSaveTimer()) setStatus('');
+        const fallback = getSavedModalShortcut();
+        inputEl.value = fallback;
+        setModalShortcutFeedback(`快捷键格式无效，已还原为 ${fallback}`, true, false);
+      } else {
+        inputEl.value = canonical;
+        if (inputEl.classList.contains('is-invalid') || inputEl.hasAttribute('aria-invalid')) {
+          setModalShortcutFeedback(DEFAULT_MODAL_SHORTCUT_HINT, false, false);
+        }
+      }
+      return;
+    }
     if (target instanceof HTMLInputElement && target.type === 'number') {
       if (!isNumericInputValid(target)) {
         syncNumericFieldsFromSettings(currentSettings, true);

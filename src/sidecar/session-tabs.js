@@ -8,7 +8,7 @@
  */
 
 import { mountSessionContextView } from '../ui/session-context-view.ts';
-import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
+import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet-view.ts';
 
 (function () {
   'use strict';
@@ -47,10 +47,30 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   const TABBAR_ROOT_VALUE = 'session-tabs-bar';
   const FALLBACK_ROOT_VALUE = 'session-tabs-fallback';
   const OVERLAY_ROOT_VALUE = 'session-tabs-overlay';
+  const OVCARD_ROOT_VALUE = 'session-ctx-ovcard';
+  const JUMP_ROOT_VALUE = 'session-ctx-jump';
+  const MODAL_TRIGGER_ROOT_VALUE = 'session-ctx-modal-trigger';
+  const MODAL_ROOT_VALUE = 'session-ctx-modal';
   const STYLE_VALUE = 'session-tabs';
+  const LS_OVCARD_FOLDED_KEY = 'tiangong:ctx-ovcard-folded';
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const REDUX_THROTTLE_MS = 320;
+  const OVCARD_REFRESH_THROTTLE_MS = 2500;
   const MAX_CODE_PREVIEW_LINES = 4000;
+  const MODAL_SHORTCUT_MOD_MAP = {
+    ctrl: 'Ctrl',
+    alt: 'Alt',
+    shift: 'Shift',
+    meta: 'Meta'
+  };
+  const CONTEXT_VIEW_SETTING_KEYS = [
+    'defaultTimelineGranularity',
+    'defaultTimelineMode',
+    'overviewAutoSteps',
+    'defaultDeltaBase',
+    'defaultToolSort',
+    'defaultFileSort'
+  ];
 
   const TITLEBAR_ANCHORS = [
     '[data-testid="titlebar-more-actions"]',
@@ -186,6 +206,411 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   position: fixed;
   z-index: 35;
 }
+.tg-ctx-ovcard {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 4px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.22));
+  background: color-mix(in srgb, var(--secondary, rgba(127, 127, 127, 0.08)) 60%, var(--background, #ffffff));
+  color: var(--foreground, #1f2328);
+  font-family: var(--font-sans, "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.tg-ctx-ovcard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-width: 0;
+}
+.tg-ctx-ovcard-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tg-ctx-ovcard-toggle:hover {
+  background: color-mix(in srgb, var(--foreground, #1f2328) 6%, transparent);
+}
+.tg-ctx-ovcard-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+  color: var(--muted-foreground, #656d76);
+  transition: transform 140ms ease;
+  flex-shrink: 0;
+}
+.tg-ctx-ovcard.tg-ctx-is-folded .tg-ctx-ovcard-chevron {
+  transform: rotate(-90deg);
+}
+.tg-ctx-ovcard-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.tg-ctx-ovcard-title {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tg-ctx-ovcard-pct {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--primary, #2563eb) 14%, transparent);
+  color: var(--primary, #2563eb);
+}
+.tg-ctx-ovcard-drop-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--error, #dc2626);
+  flex-shrink: 0;
+}
+.tg-ctx-ovcard-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+.tg-ctx-ovcard-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted-foreground, #656d76);
+  cursor: pointer;
+}
+.tg-ctx-ovcard-icon-btn:hover {
+  background: color-mix(in srgb, var(--foreground, #1f2328) 8%, transparent);
+  color: var(--foreground, #1f2328);
+}
+.tg-ctx-ovcard-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 2px;
+}
+.tg-ctx-ovcard-state {
+  font-size: 11.5px;
+  color: var(--muted-foreground, #656d76);
+  padding: 4px 2px;
+}
+.tg-ctx-ovcard-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tg-ctx-ovcard-meter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
+.tg-ctx-ovcard-meter-label {
+  color: var(--muted-foreground, #656d76);
+}
+.tg-ctx-ovcard-meter-val {
+  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.tg-ctx-ovcard-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--border, rgba(127, 127, 127, 0.25)) 55%, transparent);
+  overflow: hidden;
+}
+.tg-ctx-ovcard-fill {
+  height: 100%;
+  border-radius: 9999px;
+  background: var(--primary, #2563eb);
+  transition: width 160ms ease;
+}
+.tg-ctx-ovcard-fill.tg-ctx-is-warn {
+  background: var(--warning, #d97706);
+}
+.tg-ctx-ovcard-fill.tg-ctx-is-danger {
+  background: var(--error, #dc2626);
+}
+.tg-ctx-ovcard-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+.tg-ctx-ovcard-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  background: var(--background, #ffffff);
+  min-width: 0;
+}
+.tg-ctx-ovcard-metric-k {
+  font-size: 10px;
+  color: var(--muted-foreground, #656d76);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tg-ctx-ovcard-metric-v {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.tg-ctx-ovcard-metric-v.tg-ctx-is-danger {
+  color: var(--error, #dc2626);
+}
+.tg-ctx-ovcard-spark {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  background: var(--background, #ffffff);
+}
+.tg-ctx-ovcard-spark-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--muted-foreground, #656d76);
+}
+.tg-ctx-ovcard-spark-label {
+  font-weight: 500;
+}
+.tg-ctx-ovcard-spark-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tg-ctx-ovcard-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+}
+.tg-ctx-ovcard-legend-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 9999px;
+  background: var(--primary, #2563eb);
+}
+.tg-ctx-ovcard-legend-dot.tg-ctx-is-drop {
+  background: var(--error, #dc2626);
+}
+.tg-ctx-ovcard-legend-dot.tg-ctx-is-compact {
+  background: var(--warning, #d97706);
+}
+.tg-ctx-ovcard-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  height: 28px;
+  padding-top: 4px;
+}
+.tg-ctx-ovcard-bar {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 4px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  cursor: pointer;
+}
+.tg-ctx-ovcard-bar-col {
+  width: 100%;
+  min-height: 3px;
+  border-radius: 2px 2px 0 0;
+  background: color-mix(in srgb, var(--primary, #2563eb) 72%, transparent);
+}
+.tg-ctx-ovcard-bar:hover .tg-ctx-ovcard-bar-col {
+  background: var(--primary, #2563eb);
+}
+.tg-ctx-ovcard-bar.tg-ctx-is-drop .tg-ctx-ovcard-bar-col {
+  background: color-mix(in srgb, var(--error, #dc2626) 82%, transparent);
+}
+.tg-ctx-ovcard-bar.tg-ctx-is-compact .tg-ctx-ovcard-bar-col {
+  background: color-mix(in srgb, var(--warning, #d97706) 82%, transparent);
+}
+.tg-ctx-ovcard-bar-mark {
+  position: absolute;
+  top: 0;
+  width: 4px;
+  height: 4px;
+  border-radius: 9999px;
+}
+.tg-ctx-ovcard-bar-mark.tg-ctx-is-drop {
+  background: var(--error, #dc2626);
+}
+.tg-ctx-ovcard-bar-mark.tg-ctx-is-compact {
+  background: var(--warning, #d97706);
+}
+.tg-ctx-ovcard-quick {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+.tg-ctx-ovcard-quick-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  background: var(--background, #ffffff);
+  color: var(--foreground, #1f2328);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.tg-ctx-ovcard-quick-btn:hover:not(:disabled) {
+  border-color: var(--primary, #2563eb);
+  background: color-mix(in srgb, var(--primary, #2563eb) 7%, var(--background, #ffffff));
+}
+.tg-ctx-ovcard-quick-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.tg-ctx-ovcard-quick-label {
+  color: var(--muted-foreground, #656d76);
+}
+.tg-ctx-ovcard-quick-count {
+  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.tg-ctx-ovcard-foot {
+  display: flex;
+}
+.tg-ctx-ovcard-expand-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 26px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--primary, #2563eb) 42%, var(--border, rgba(127, 127, 127, 0.25)));
+  background: color-mix(in srgb, var(--primary, #2563eb) 10%, var(--background, #ffffff));
+  color: var(--primary, #2563eb);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tg-ctx-ovcard-expand-btn:hover {
+  background: color-mix(in srgb, var(--primary, #2563eb) 16%, var(--background, #ffffff));
+}
+.tg-ctx-jump-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  margin-left: 6px;
+  vertical-align: middle;
+  border-radius: 5px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.22));
+  background: color-mix(in srgb, var(--secondary, rgba(127, 127, 127, 0.08)) 75%, transparent);
+  color: var(--muted-foreground, #656d76);
+  cursor: pointer;
+  opacity: 0.68;
+  transition: opacity 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.tg-ctx-jump-btn:hover {
+  opacity: 1;
+  color: var(--primary, #2563eb);
+  border-color: var(--primary, #2563eb);
+}
+.tg-ctx-jump-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+}
+.tg-ctx-modal-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  margin: 2px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.22));
+  background: transparent;
+  color: var(--muted-foreground, #656d76);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.tg-ctx-modal-trigger:hover {
+  color: var(--primary, #2563eb);
+  border-color: var(--primary, #2563eb);
+  background: color-mix(in srgb, var(--primary, #2563eb) 10%, transparent);
+}
+.tg-ctx-modal-host {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  display: block;
+}
+.tg-ctx-ovcard-toggle:focus-visible,
+.tg-ctx-ovcard-icon-btn:focus-visible,
+.tg-ctx-ovcard-quick-btn:focus-visible,
+.tg-ctx-ovcard-expand-btn:focus-visible,
+.tg-ctx-jump-btn:focus-visible,
+.tg-ctx-modal-trigger:focus-visible {
+  outline: 2px solid var(--ring, var(--primary, #2563eb));
+  outline-offset: 1px;
+}
 @keyframes tg-ctx-pulse {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.4; transform: scale(0.85); }
@@ -214,6 +639,10 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
 }
 :host([data-theme="light"]) {
   color-scheme: light;
+}
+:host([data-tiangong-root="session-ctx-modal"]),
+:host([data-tiangong-root="session-ctx-modal"][data-theme="dark"]) {
+  background: transparent;
 }
 .tg-views-shell {
   position: relative;
@@ -339,6 +768,96 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   height: auto;
   display: block;
 }
+.tg-ctx-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(15, 23, 42, 0.56);
+}
+.tg-ctx-modal-dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(1160px, 94vw);
+  height: min(86vh, 900px);
+  max-width: 100%;
+  max-height: 100%;
+  min-width: 0;
+  min-height: 0;
+  border-radius: 12px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.25));
+  background: var(--background, #ffffff);
+  color: var(--foreground, #1f2328);
+  overflow: hidden;
+}
+.tg-ctx-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  flex-shrink: 0;
+}
+.tg-ctx-modal-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.tg-ctx-modal-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.tg-ctx-modal-shortcut {
+  padding: 2px 7px;
+  border-radius: 9999px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.24));
+  font-size: 10.5px;
+}
+.tg-ctx-modal-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tg-ctx-modal-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.26));
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.tg-ctx-modal-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.tg-ctx-modal-body {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
 `;
 
   let disposed = false;
@@ -370,6 +889,40 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   let drawerReqSeq = 0;
   let copyFeedbackTimer = null;
 
+  let ovCardEl = null;
+  let ovCardFolded = false;
+  let ovCardConvId = '';
+  let ovCardData = null;
+  let ovCardLoading = false;
+  let ovCardError = '';
+  let ovCardDirty = false;
+  let ovCardReqSeq = 0;
+  let ovCardLastFetchAt = 0;
+  let ovCardThrottleTimer = null;
+
+  const mountedJumpButtons = new Set();
+
+  let modalTriggerEl = null;
+  let modalHostEl = null;
+  let modalShadowRoot = null;
+  let modalBackdropEl = null;
+  let modalDialogEl = null;
+  let modalShortcutEl = null;
+  let modalOpenTabBtn = null;
+  let modalContextPaneEl = null;
+  let modalDrawerBackdropEl = null;
+  let modalDrawerEl = null;
+  let modalContextHandle = null;
+  let modalOpen = false;
+  let modalDrawerOpen = false;
+  let modalDrawerReqSeq = 0;
+  let lastHandledEscapeEvent = null;
+
+  const sessionDataCache = new Map();
+  let pendingSectionFocus = null;
+  let pendingPostNavIntent = null;
+  const agentInspectorSectionStates = new Map();
+
   let subscribedStore = null;
   let reduxUnsubscribe = null;
   let reduxThrottleTimer = null;
@@ -398,7 +951,14 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     resetTabOnConversationChange: true,
     fleetTabVisibility: 'always',
     defaultTimelineGranularity: 'turn',
-    defaultTimelineMode: 'total'
+    defaultTimelineMode: 'total',
+    contextPlacement: 'all',
+    overviewAutoSteps: 200,
+    defaultDeltaBase: 'turn',
+    defaultToolSort: 'size',
+    defaultFileSort: 'count',
+    contextJumpEnabled: true,
+    contextModalShortcut: 'Ctrl+Shift+K'
   };
 
   let badgeState = {
@@ -411,6 +971,29 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     liveFamilyCount: 0,
     liveRunningCount: 0
   };
+
+  function readOvCardFolded() {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
+        return localStorage.getItem(LS_OVCARD_FOLDED_KEY) === '1';
+      }
+    } catch {
+      // 容错缺失或禁用 localStorage
+    }
+    return false;
+  }
+
+  function writeOvCardFolded(folded) {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
+        localStorage.setItem(LS_OVCARD_FOLDED_KEY, folded ? '1' : '0');
+      }
+    } catch {
+      // 容错缺失或禁用 localStorage
+    }
+  }
+
+  ovCardFolded = readOvCardFolded();
 
   function getDoc() {
     return typeof document !== 'undefined' ? document : null;
@@ -512,6 +1095,21 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
         'M6 3.5H12.5V10',
         'M12.5 3.5L5.5 10.5',
         'M10.5 12.5H3.5V5.5'
+      ],
+      refresh: [
+        'M13.5 3.5V7H10',
+        'M2.5 12.5V9H6',
+        'M3.2 6A5.5 5.5 0 0 1 12.5 4.2L13.5 5.5',
+        'M12.8 10A5.5 5.5 0 0 1 3.5 11.8L2.5 10.5'
+      ],
+      chevronDown: [
+        'M4 6L8 10L12 6'
+      ],
+      expand: [
+        'M9.5 2.5H13.5V6.5',
+        'M6.5 13.5H2.5V9.5',
+        'M13.5 2.5L9 7',
+        'M2.5 13.5L7 9'
       ]
     };
 
@@ -591,8 +1189,90 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   }
 
   function syncOverlayTheme() {
-    if (!overlayEl) return;
-    overlayEl.setAttribute('data-theme', detectHostTheme());
+    const theme = detectHostTheme();
+    if (overlayEl) {
+      overlayEl.setAttribute('data-theme', theme);
+    }
+    if (modalHostEl) {
+      modalHostEl.setAttribute('data-theme', theme);
+    }
+  }
+
+  function parseShortcutTokens(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const parts = trimmed.split('+').map((p) => p.trim());
+    if (parts.length < 2 || parts.length > 4) return null;
+    const keyToken = parts[parts.length - 1];
+    if (!/^[A-Za-z0-9]$/.test(keyToken)) return null;
+    const seen = new Set();
+    const mods = [];
+    for (let i = 0; i < parts.length - 1; i++) {
+      const canonical = MODAL_SHORTCUT_MOD_MAP[parts[i].toLowerCase()];
+      if (!canonical) return null;
+      seen.add(canonical);
+      mods.push(canonical);
+    }
+    if (seen.size !== parts.length - 1) return null;
+    return { mods, key: keyToken.toUpperCase(), seen };
+  }
+
+  function normalizeShortcutString(raw) {
+    const parsed = parseShortcutTokens(raw);
+    return parsed ? parsed.mods.join('+') + '+' + parsed.key : 'Ctrl+Shift+K';
+  }
+
+  function parseModalShortcut(raw) {
+    const str = typeof raw === 'string' && raw.trim() ? raw : 'Ctrl+Shift+K';
+    const parsed = parseShortcutTokens(str);
+    if (!parsed) return null;
+    return {
+      ctrl: parsed.seen.has('Ctrl'),
+      alt: parsed.seen.has('Alt'),
+      shift: parsed.seen.has('Shift'),
+      meta: parsed.seen.has('Meta'),
+      key: parsed.key.toLowerCase()
+    };
+  }
+
+  function isEditableElement(node) {
+    if (!node || typeof node !== 'object') return false;
+    const tag = String(node.tagName || '').toUpperCase();
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (node.isContentEditable === true) return true;
+    if (typeof node.getAttribute === 'function') {
+      const ce = node.getAttribute('contenteditable');
+      if (ce === '' || ce === 'true') return true;
+    }
+    return false;
+  }
+
+  function matchesModalShortcut(ev, parsed) {
+    if (!ev || !parsed || ev.isComposing || ev.repeat) return false;
+    if (Boolean(ev.ctrlKey) !== parsed.ctrl) return false;
+    if (Boolean(ev.altKey) !== parsed.alt) return false;
+    if (Boolean(ev.shiftKey) !== parsed.shift) return false;
+    if (Boolean(ev.metaKey) !== parsed.meta) return false;
+    let pathTarget = null;
+    if (typeof ev.composedPath === 'function') {
+      try {
+        const path = ev.composedPath();
+        if (Array.isArray(path) && path.length > 0) pathTarget = path[0];
+      } catch {
+        // Fail-Open：忽略受限事件路径读取异常
+      }
+    }
+    const editTarget = pathTarget || ev.target;
+    if (!parsed.ctrl && !parsed.alt && !parsed.meta && parsed.shift && (isEditableElement(ev.target) || isEditableElement(editTarget))) {
+      return false;
+    }
+    const evKey = typeof ev.key === 'string' ? ev.key.toLowerCase() : '';
+    const evCode = typeof ev.code === 'string' ? ev.code.toLowerCase() : '';
+    const expectedCode = /^[a-z]$/.test(parsed.key)
+      ? 'key' + parsed.key
+      : (/^[0-9]$/.test(parsed.key) ? 'digit' + parsed.key : '');
+    return evKey === parsed.key || (Boolean(expectedCode) && evCode === expectedCode);
   }
 
   function readInsightsSettingsFromClient(rawSettings) {
@@ -608,18 +1288,88 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
         resetTabOnConversationChange: true,
         fleetTabVisibility: 'always',
         defaultTimelineGranularity: 'turn',
-        defaultTimelineMode: 'total'
+        defaultTimelineMode: 'total',
+        contextPlacement: 'all',
+        overviewAutoSteps: 200,
+        defaultDeltaBase: 'turn',
+        defaultToolSort: 'size',
+        defaultFileSort: 'count',
+        contextJumpEnabled: true,
+        contextModalShortcut: 'Ctrl+Shift+K'
       };
     }
     const ins = merged.insights && typeof merged.insights === 'object' ? merged.insights : {};
     const vis = ins.fleetTabVisibility;
+    const placement = ins.contextPlacement;
+    let autoSteps = 200;
+    if (
+      ins.overviewAutoSteps !== null &&
+      ins.overviewAutoSteps !== undefined &&
+      typeof ins.overviewAutoSteps !== 'boolean' &&
+      !(typeof ins.overviewAutoSteps === 'string' && ins.overviewAutoSteps.trim() === '')
+    ) {
+      const n = Number(ins.overviewAutoSteps);
+      if (Number.isFinite(n) && n >= 0) {
+        autoSteps = Math.floor(n);
+      }
+    }
     return {
       enabled: ins.enabled !== false && ins.sessionTabsEnabled !== false,
       resetTabOnConversationChange: ins.resetTabOnConversationChange !== false,
       fleetTabVisibility: vis === 'when-children' || vis === 'hidden' ? vis : 'always',
       defaultTimelineGranularity: ins.defaultTimelineGranularity === 'step' ? 'step' : 'turn',
-      defaultTimelineMode: ins.defaultTimelineMode === 'delta' ? 'delta' : 'total'
+      defaultTimelineMode: ins.defaultTimelineMode === 'delta' ? 'delta' : 'total',
+      contextPlacement: placement === 'tab' || placement === 'sidebar' || placement === 'hide' ? placement : 'all',
+      overviewAutoSteps: autoSteps,
+      defaultDeltaBase: ins.defaultDeltaBase === 'step' ? 'step' : 'turn',
+      defaultToolSort: ins.defaultToolSort === 'count' || ins.defaultToolSort === 'name' ? ins.defaultToolSort : 'size',
+      defaultFileSort:
+        ins.defaultFileSort === 'lines' ||
+        ins.defaultFileSort === 'latest' ||
+        ins.defaultFileSort === 'path' ||
+        ins.defaultFileSort === 'name'
+          ? ins.defaultFileSort
+          : 'count',
+      contextJumpEnabled: ins.contextJumpEnabled !== false,
+      contextModalShortcut: normalizeShortcutString(ins.contextModalShortcut)
     };
+  }
+
+  function shouldShowContextTab() {
+    return settingsState.enabled && (
+      settingsState.contextPlacement === 'all' ||
+      settingsState.contextPlacement === 'tab'
+    );
+  }
+
+  function shouldShowOverviewCard() {
+    return settingsState.enabled && (
+      settingsState.contextPlacement === 'all' ||
+      settingsState.contextPlacement === 'sidebar'
+    );
+  }
+
+  function shouldShowContextJump() {
+    return settingsState.enabled &&
+      settingsState.contextJumpEnabled !== false &&
+      settingsState.contextPlacement !== 'hide';
+  }
+
+  function shouldShowModalTrigger() {
+    return settingsState.enabled && settingsState.contextPlacement !== 'hide';
+  }
+
+  function diffContextViewSettingsPatch(prev, next) {
+    const patch = {};
+    let hasChange = false;
+    for (let i = 0; i < CONTEXT_VIEW_SETTING_KEYS.length; i++) {
+      const key = CONTEXT_VIEW_SETTING_KEYS[i];
+      if (!prev || prev[key] !== next[key]) {
+        patch[key] = next[key];
+        hasChange = true;
+      }
+    }
+    return hasChange ? patch : null;
   }
 
   function getReactFiber(el) {
@@ -1010,6 +1760,9 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
 
     if (stats.signature !== lastFamilySignature) {
       lastFamilySignature = stats.signature;
+      if (currentConversationId) {
+        sessionDataCache.delete(currentConversationId);
+      }
       const selfLive = currentConversationId ? (liveMap.get(currentConversationId) || null) : null;
       if (activeTab === 'context' && contextHandle && typeof contextHandle.notifyLiveUpdate === 'function') {
         try {
@@ -1020,6 +1773,13 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       } else if (contextHandle && contextMountedConvId === currentConversationId) {
         contextPendingRefresh = true;
       }
+      if (modalOpen && modalContextHandle && typeof modalContextHandle.notifyLiveUpdate === 'function') {
+        try {
+          modalContextHandle.notifyLiveUpdate(selfLive);
+        } catch {
+          // Fail-Open：忽略浮层视图实时更新异常
+        }
+      }
       if (activeTab === 'fleet' && fleetHandle && typeof fleetHandle.notifyLiveUpdate === 'function') {
         try {
           fleetHandle.notifyLiveUpdate(new Map(liveMap));
@@ -1028,6 +1788,9 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
         }
       } else if (fleetHandle && fleetMountedConvId === currentConversationId) {
         fleetPendingRefresh = true;
+      }
+      if (shouldShowOverviewCard() && ovCardEl && ovCardConvId === currentConversationId) {
+        scheduleOverviewCardRefresh();
       }
     }
   }
@@ -1198,9 +1961,16 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   }
 
   function renderTabbarState() {
+    const contextVisible = shouldShowContextTab();
     const fleetVisible = shouldShowFleetTab();
+    if (!contextVisible && activeTab === 'context') {
+      activeTab = 'chat';
+      detachPlacementResizeObserver();
+      if (overlayEl) overlayEl.style.display = 'none';
+    }
     if (settingsState.fleetTabVisibility === 'hidden' && activeTab === 'fleet') {
       activeTab = 'chat';
+      detachPlacementResizeObserver();
       if (overlayEl) overlayEl.style.display = 'none';
     }
 
@@ -1224,7 +1994,13 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
         btn.className = isActive ? 'tg-ctx-tab-btn tg-ctx-tab-btn-active' : 'tg-ctx-tab-btn';
       }
 
+      setElementVisible(ctrl.buttons.context, contextVisible, 'inline-flex');
       setElementVisible(ctrl.buttons.fleet, fleetVisible, 'inline-flex');
+      setElementVisible(
+        ctrl.bar,
+        contextVisible || fleetVisible,
+        ctrl === tabBarControls.fallback ? 'flex' : 'inline-flex'
+      );
 
       ctrl.ctxSpace.textContent = ctxBadgeText ? ' ' : '';
       ctrl.ctxBadgeEl.textContent = ctxBadgeText;
@@ -1872,6 +2648,242 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     }
   }
 
+  const SECTION_TITLE_MAP = {
+    browser: '上下文浏览器',
+    commands: '命令执行',
+    events: '缓存重建与上下文事件',
+    files: '文件活动'
+  };
+
+  function cacheSessionData(convId, res) {
+    const cleanId = String(convId || '').trim();
+    if (!cleanId || !res || !res.found) return;
+    if (sessionDataCache.has(cleanId)) {
+      sessionDataCache.delete(cleanId);
+    }
+    sessionDataCache.set(cleanId, res);
+    while (sessionDataCache.size > 8) {
+      const oldestKey = sessionDataCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      sessionDataCache.delete(oldestKey);
+    }
+  }
+
+  function resolveStepIndexByAssistantOrdinal(sessionRes, ordinal) {
+    if (!sessionRes || !sessionRes.found) return null;
+    const steps = Array.isArray(sessionRes.steps) ? sessionRes.steps : [];
+    const answerSteps = steps.filter(
+      (s) => s && typeof s.stepIndex === 'number' && s.role === 'assistant' &&
+        (s.category === 'answer' || Number(s.answerTokens || 0) > 0)
+    );
+    const assistantSteps = answerSteps.length > 0
+      ? answerSteps
+      : steps.filter((s) => s && typeof s.stepIndex === 'number' && s.role === 'assistant');
+    if (assistantSteps.length > 0) {
+      const idx = Math.min(Math.max(0, ordinal), assistantSteps.length - 1);
+      return assistantSteps[idx].stepIndex;
+    }
+    const timeline = Array.isArray(sessionRes.timeline) ? sessionRes.timeline : [];
+    const tlSteps = timeline.filter((pt) => pt && typeof pt.stepIndex === 'number' && pt.stepIndex >= 0);
+    if (tlSteps.length > 0) {
+      const idx = Math.min(Math.max(0, ordinal), tlSteps.length - 1);
+      return tlSteps[idx].stepIndex;
+    }
+    const validSteps = steps.filter((s) => s && typeof s.stepIndex === 'number' && s.stepIndex >= 0);
+    if (validSteps.length > 0) {
+      const idx = Math.min(Math.max(0, ordinal), validSteps.length - 1);
+      return validSteps[idx].stepIndex;
+    }
+    return null;
+  }
+
+  function scrollContextPaneToSection(paneEl, section) {
+    if (!paneEl) return;
+    const targetSection = (section === 'files' || section === 'commands' || section === 'events') ? section : 'browser';
+    paneEl.setAttribute('data-tg-focus-section', targetSection);
+    const targetTitle = SECTION_TITLE_MAP[targetSection] || '';
+    if (!targetTitle || typeof paneEl.querySelectorAll !== 'function') return;
+    const titles = paneEl.querySelectorAll('.tg-ctx-card-title');
+    for (const titleEl of titles) {
+      if (!titleEl || titleEl.textContent !== targetTitle) continue;
+      const card = typeof titleEl.closest === 'function' ? titleEl.closest('.tg-ctx-card') : titleEl.parentNode;
+      const scrollEl = card || titleEl;
+      if (scrollEl && typeof scrollEl.scrollIntoView === 'function') {
+        try {
+          scrollEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        } catch {
+          try {
+            scrollEl.scrollIntoView();
+          } catch {
+            // 忽略受限滚动异常
+          }
+        }
+      }
+      for (const oldHighlighted of paneEl.querySelectorAll('.tg-ctx-card.is-highlighted')) {
+        if (oldHighlighted && oldHighlighted.classList && typeof oldHighlighted.classList.remove === 'function') {
+          oldHighlighted.classList.remove('is-highlighted');
+        }
+      }
+      if (card && card.classList && typeof card.classList.add === 'function') {
+        card.classList.add('is-highlighted');
+      }
+      break;
+    }
+  }
+
+  function applyPendingSectionFocus(convId) {
+    if (disposed || !pendingSectionFocus || pendingSectionFocus.targetConvId !== convId) return;
+    const info = pendingSectionFocus;
+    pendingSectionFocus = null;
+    const targetHandle = info.mode === 'modal' ? modalContextHandle : contextHandle;
+    const targetPaneEl = info.mode === 'modal' ? modalContextPaneEl : contextPaneEl;
+    if (!targetHandle || !targetPaneEl) return;
+    if (info.mode === 'modal' && !modalOpen) return;
+    if (info.mode === 'tab' && activeTab !== 'context') return;
+
+    if (typeof info.stepIndex === 'number' && Number.isInteger(info.stepIndex) && info.stepIndex >= 0) {
+      targetPaneEl.setAttribute('data-tg-focus-section', info.section);
+      if (typeof targetHandle.focusStep === 'function') {
+        targetHandle.focusStep(info.stepIndex, info.section);
+      }
+      return;
+    }
+
+    if (typeof info.assistantOrdinal === 'number') {
+      const cached = sessionDataCache.get(convId);
+      const mapped = resolveStepIndexByAssistantOrdinal(cached, info.assistantOrdinal);
+      if (mapped !== null && typeof targetHandle.focusStep === 'function') {
+        targetPaneEl.setAttribute('data-tg-focus-section', info.section);
+        targetHandle.focusStep(mapped, info.section);
+        return;
+      }
+    }
+
+    scrollContextPaneToSection(targetPaneEl, info.section);
+  }
+
+  function callHostForContext(method, params, timeoutMs) {
+    const p = native.callHost(method, params, timeoutMs);
+    if (method === 'insights.session' && p && typeof p.then === 'function') {
+      return p.then((res) => {
+        const reqConv = params && typeof params.conversationId === 'string' ? params.conversationId.trim() : '';
+        if (res && res.found && reqConv) {
+          cacheSessionData(reqConv, res);
+          if (pendingSectionFocus && pendingSectionFocus.targetConvId === reqConv) {
+            Promise.resolve()
+              .then(() => Promise.resolve())
+              .then(() => applyPendingSectionFocus(reqConv));
+          }
+        }
+        return res;
+      });
+    }
+    return p;
+  }
+
+  function openContextForConversation(targetConvId) {
+    if (disposed || !settingsState.enabled) return;
+    const cleanId = String(targetConvId || currentConversationId || '').trim();
+    if (!cleanId) return;
+    closePreviewDrawer();
+    closeModalPreviewDrawer();
+    if (cleanId === currentConversationId) {
+      if (shouldShowContextTab()) {
+        closeContextModal();
+        setActiveTab('context');
+      } else {
+        openContextModal();
+      }
+      return;
+    }
+    closeContextModal();
+    pendingPostNavIntent = {
+      targetConvId: cleanId,
+      mode: shouldShowContextTab() ? 'tab' : 'modal',
+      expiresAt: Date.now() + 5000
+    };
+    navigateToConversation(cleanId);
+  }
+
+  function focusStepInContext(stepIndex, section) {
+    if (disposed || !settingsState.enabled || !currentConversationId) return;
+    const targetSection = (section === 'files' || section === 'commands' || section === 'events')
+      ? section
+      : 'browser';
+    const useModal = !shouldShowContextTab();
+    const willFetchFresh = useModal
+      ? !modalOpen
+      : (!contextHandle || contextMountedConvId !== currentConversationId || contextPendingRefresh);
+    if (useModal) {
+      openContextModal();
+    } else {
+      setActiveTab('context');
+    }
+
+    const targetHandle = useModal ? modalContextHandle : contextHandle;
+    const targetPaneEl = useModal ? modalContextPaneEl : contextPaneEl;
+    if (!targetHandle || !targetPaneEl) return;
+
+    if (typeof stepIndex === 'number' && Number.isInteger(stepIndex) && stepIndex >= 0) {
+      targetPaneEl.setAttribute('data-tg-focus-section', targetSection);
+      if (willFetchFresh) {
+        pendingSectionFocus = {
+          targetConvId: currentConversationId,
+          mode: useModal ? 'modal' : 'tab',
+          section: targetSection,
+          assistantOrdinal: null,
+          stepIndex
+        };
+        return;
+      }
+      pendingSectionFocus = null;
+      if (typeof targetHandle.focusStep === 'function') {
+        targetHandle.focusStep(stepIndex, targetSection);
+      }
+      return;
+    }
+
+    if (typeof stepIndex === 'number' && Number.isInteger(stepIndex) && stepIndex < 0) {
+      const ordinal = Math.abs(stepIndex) - 1;
+      const cached = sessionDataCache.get(currentConversationId);
+      if (!willFetchFresh && cached && cached.found) {
+        const mapped = resolveStepIndexByAssistantOrdinal(cached, ordinal);
+        if (mapped !== null && typeof targetHandle.focusStep === 'function') {
+          pendingSectionFocus = null;
+          targetPaneEl.setAttribute('data-tg-focus-section', targetSection);
+          targetHandle.focusStep(mapped, targetSection);
+          return;
+        }
+        scrollContextPaneToSection(targetPaneEl, targetSection);
+        return;
+      }
+      pendingSectionFocus = {
+        targetConvId: currentConversationId,
+        mode: useModal ? 'modal' : 'tab',
+        section: targetSection,
+        assistantOrdinal: ordinal,
+        stepIndex: null
+      };
+      return;
+    }
+
+    const cached = sessionDataCache.get(currentConversationId);
+    const hasRenderedCards = typeof targetPaneEl.querySelectorAll === 'function' &&
+      targetPaneEl.querySelectorAll('.tg-ctx-card-title').length > 0;
+    if (!willFetchFresh && cached && cached.found && hasRenderedCards) {
+      pendingSectionFocus = null;
+      scrollContextPaneToSection(targetPaneEl, targetSection);
+    } else {
+      pendingSectionFocus = {
+        targetConvId: currentConversationId,
+        mode: useModal ? 'modal' : 'tab',
+        section: targetSection,
+        assistantOrdinal: null,
+        stepIndex: null
+      };
+    }
+  }
+
   function mountOrUpdateActiveView() {
     if (!overlayEl || !currentConversationId) return;
 
@@ -1884,11 +2896,15 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
         contextMountedWsRoot = currentWorkspaceRoot;
         contextPendingRefresh = false;
         contextHandle = mountSessionContextView(contextPaneEl, {
-          callHost: (method, params, timeoutMs) => native.callHost(method, params, timeoutMs),
+          callHost: callHostForContext,
           conversationId: currentConversationId,
           workspaceRoot: currentWorkspaceRoot || undefined,
           initialGranularity: settingsState.defaultTimelineGranularity,
           initialMode: settingsState.defaultTimelineMode,
+          overviewAutoSteps: settingsState.overviewAutoSteps,
+          defaultDeltaBase: settingsState.defaultDeltaBase,
+          defaultToolSort: settingsState.defaultToolSort,
+          defaultFileSort: settingsState.defaultFileSort,
           onOpenPreview: (req) => openPreviewDrawer(req),
           onSwitchTab: (tab) => setActiveTab(tab),
           onBadgeUpdate: handleBadgeUpdate
@@ -1945,6 +2961,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
           conversationId: currentConversationId,
           onOpenPreview: (req) => openPreviewDrawer(req),
           onNavigateConversation: navigateToConversation,
+          onOpenContextTab: openContextForConversation,
           onBadgeUpdate: handleBadgeUpdate
         });
         if (liveMap.size > 0 && typeof fleetHandle.notifyLiveUpdate === 'function') {
@@ -2009,7 +3026,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
 
   function unmountOverlay() {
     detachPlacementResizeObserver();
-    closePreviewDrawer();
+    closeOverlayDrawer();
     unmountActiveSubviews();
     if (overlayEl && typeof overlayEl.removeEventListener === 'function') {
       overlayEl.removeEventListener('dragstart', onOverlayDragStart);
@@ -2063,6 +3080,25 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     if (n < 1024) return n + ' B';
     if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
     return (n / (1024 * 1024)).toFixed(2) + ' MB';
+  }
+
+  function formatTokensShort(raw) {
+    const n = Math.round(Number(raw || 0));
+    if (!Number.isFinite(n)) return '0';
+    const abs = Math.abs(n);
+    const sign = n < 0 ? '-' : '';
+    if (abs < 1000) return String(n);
+    if (abs < 100000) return sign + (abs / 1000).toFixed(1) + 'k';
+    if (abs < 1000000) return sign + Math.round(abs / 1000) + 'k';
+    return sign + (abs / 1000000).toFixed(2) + 'M';
+  }
+
+  function formatUsdShort(raw) {
+    const n = Math.max(0, Number(raw || 0));
+    if (!Number.isFinite(n) || n === 0) return '$0.00';
+    if (n < 0.01) return '$' + n.toFixed(4);
+    if (n < 1) return '$' + n.toFixed(3);
+    return '$' + n.toFixed(2);
   }
 
   function appendInlineMarkdown(parent, text) {
@@ -2193,7 +3229,28 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     }
   }
 
-  function buildDrawerHeader(titleText, subtitleText, extraButtons) {
+  function getDrawerTargetCtx(drawerTarget) {
+    if (drawerTarget === 'modal') {
+      return {
+        target: 'modal',
+        el: modalDrawerEl,
+        backdrop: modalDrawerBackdropEl,
+        isOpen: () => !disposed && modalOpen && modalDrawerOpen,
+        getSeq: () => modalDrawerReqSeq,
+        close: closeModalPreviewDrawer
+      };
+    }
+    return {
+      target: 'overlay',
+      el: drawerEl,
+      backdrop: drawerBackdropEl,
+      isOpen: () => !disposed && drawerOpen,
+      getSeq: () => drawerReqSeq,
+      close: closeOverlayDrawer
+    };
+  }
+
+  function buildDrawerHeader(titleText, subtitleText, extraButtons, onCloseFn) {
     const head = makeEl('div', 'tg-drawer-head');
     const titleGroup = makeEl('div', 'tg-drawer-title-wrap');
     titleGroup.appendChild(makeEl('div', 'tg-drawer-title', titleText || '详情预览'));
@@ -2214,7 +3271,11 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     const closeIcon = makeSvgIcon('close', 14);
     if (closeIcon) closeBtn.appendChild(closeIcon);
     closeBtn.addEventListener('click', () => {
-      closePreviewDrawer();
+      if (typeof onCloseFn === 'function') {
+        onCloseFn();
+      } else {
+        closePreviewDrawer();
+      }
     });
     actions.appendChild(closeBtn);
 
@@ -2268,9 +3329,9 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     }
   }
 
-  function renderFilePreviewSuccess(req, res) {
-    if (!drawerEl) return;
-    clearChildren(drawerEl);
+  function renderFilePreviewSuccess(ctx, req, res) {
+    if (!ctx.el) return;
+    clearChildren(ctx.el);
 
     const copyBtn = makeEl('button', 'tg-drawer-btn');
     copyBtn.type = 'button';
@@ -2282,7 +3343,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     copyBtn.addEventListener('click', () => {
       const targetPath = res.path || req.filePath || '';
       void copyPlainText(targetPath).then((ok) => {
-        if (!drawerOpen || !copyTextEl) return;
+        if (!ctx.isOpen() || !copyTextEl) return;
         copyTextEl.textContent = ok ? '已复制' : '复制失败';
         if (copyFeedbackTimer) clearTimeout(copyFeedbackTimer);
         copyFeedbackTimer = setTimeout(() => {
@@ -2295,9 +3356,10 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     const head = buildDrawerHeader(
       res.name || req.title || '文件预览',
       res.displayPath || req.filePath || '',
-      [copyBtn]
+      [copyBtn],
+      ctx.close
     );
-    drawerEl.appendChild(head);
+    ctx.el.appendChild(head);
 
     const meta = makeEl('div', 'tg-drawer-meta');
     if (res.language || res.kind) {
@@ -2310,7 +3372,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     if (res.displayPath || res.path) {
       meta.appendChild(makeEl('span', 'tg-drawer-path', res.displayPath || res.path));
     }
-    drawerEl.appendChild(meta);
+    ctx.el.appendChild(meta);
 
     const body = makeEl('div', 'tg-drawer-body');
     if (res.truncated) {
@@ -2338,7 +3400,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
           }
         });
         img.addEventListener('error', () => {
-          if (!drawerOpen) return;
+          if (!ctx.isOpen()) return;
           clearChildren(wrap);
           wrap.appendChild(makeEl('div', 'tg-drawer-error', '图片解码失败，请在编辑器中直接查看。'));
         });
@@ -2354,12 +3416,136 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       renderCodePreviewLines(body, res.content || '');
     }
 
-    drawerEl.appendChild(body);
+    ctx.el.appendChild(body);
   }
 
-  function renderAgentPreviewSuccess(req, targetId, res) {
-    if (!drawerEl) return;
-    clearChildren(drawerEl);
+  function findFleetMemberByOwnerOrId(owner, members) {
+    const clean = String(owner || '').trim();
+    if (!clean) return null;
+    const lower = clean.toLowerCase();
+    const byId = members.find((m) => m && m.conversationId === clean);
+    if (byId) return byId;
+    if (lower === 'coordinator') {
+      const root = members.find((m) => m && m.isRoot);
+      if (root) return root;
+    }
+    const byAgent = members.find((m) => m && m.agentName && m.agentName.toLowerCase() === lower);
+    if (byAgent) return byAgent;
+    const byDisplay = members.find((m) => m && m.displayName && m.displayName.toLowerCase() === lower);
+    return byDisplay || null;
+  }
+
+  function doesFleetTaskMatchMember(task, member, allMembers) {
+    if (!task || !member) return false;
+    if (task.id === 'subagent-' + member.conversationId) return true;
+    const ownerMatched = findFleetMemberByOwnerOrId(task.owner, allMembers);
+    if (ownerMatched) {
+      return ownerMatched.conversationId === member.conversationId;
+    }
+    const ownerLower = String(task.owner || '').trim().toLowerCase();
+    if (!ownerLower) return false;
+    return (
+      String(member.agentName || '').trim().toLowerCase() === ownerLower ||
+      String(member.displayName || '').trim().toLowerCase() === ownerLower ||
+      (Boolean(member.isRoot) && ownerLower === 'coordinator')
+    );
+  }
+
+  function doesFleetMessageMatchMember(msg, member) {
+    if (!msg || !member) return false;
+    const cid = member.conversationId;
+    if (msg.fromId === cid || msg.toId === cid) return true;
+    const agentLower = String(member.agentName || '').trim().toLowerCase();
+    const dispLower = String(member.displayName || '').trim().toLowerCase();
+    const fromLower = String(msg.fromName || '').trim().toLowerCase();
+    const toLower = String(msg.toName || '').trim().toLowerCase();
+    if (agentLower && (fromLower === agentLower || toLower === agentLower)) return true;
+    if (!msg.fromId && dispLower && fromLower === dispLower) return true;
+    if (!msg.toId && dispLower && toLower === dispLower) return true;
+    if (member.isRoot && (fromLower === 'coordinator' || toLower === 'coordinator')) {
+      return true;
+    }
+    return false;
+  }
+
+  function buildInspectorMemberNode(req, targetId, anchorId, fleetRes, sessionRes) {
+    const members = fleetRes && Array.isArray(fleetRes.members) ? fleetRes.members : [];
+    const fleetNode = members.find((m) => m && m.conversationId === targetId) || null;
+    const meta = sessionRes && sessionRes.meta ? sessionRes.meta : {};
+    const stats = sessionRes && sessionRes.stats ? sessionRes.stats : {};
+    const comp = sessionRes && sessionRes.composition ? sessionRes.composition : {};
+    const lv = liveMap.get(targetId) || null;
+
+    if (fleetNode) {
+      const merged = Object.assign({}, fleetNode, {
+        isSelf: targetId === currentConversationId
+      });
+      if (lv) {
+        if (typeof lv.killed === 'boolean') merged.killed = lv.killed;
+        merged.isRunning = merged.killed
+          ? false
+          : (typeof lv.isRunning === 'boolean' ? lv.isRunning : Boolean(merged.isRunning));
+        if (typeof lv.stepCount === 'number' && Number.isFinite(lv.stepCount)) {
+          merged.stepsCount = Math.max(merged.stepsCount || 0, lv.stepCount);
+        }
+      }
+      if (sessionRes && sessionRes.found) {
+        if (!merged.model && meta.model) merged.model = meta.model;
+        if (!merged.modelLabel && meta.modelLabel) merged.modelLabel = meta.modelLabel;
+        if (!merged.stepsCount && stats.stepsCount) merged.stepsCount = stats.stepsCount;
+        if (!merged.turnsCount && stats.turnsCount) merged.turnsCount = stats.turnsCount;
+        if (!merged.ctxTokens && comp.authoritativeUsedTokens) merged.ctxTokens = comp.authoritativeUsedTokens;
+        if (!merged.contextMaxTokens && comp.contextMaxTokens) merged.contextMaxTokens = comp.contextMaxTokens;
+        if (merged.contextFillPct == null && comp.fillPct !== undefined) merged.contextFillPct = comp.fillPct;
+        if (merged.cacheHitRatePct == null && stats.cacheHitRatePct !== undefined) {
+          merged.cacheHitRatePct = stats.cacheHitRatePct;
+        }
+        if (!merged.estimatedCostUsd && stats.estimatedCostUsd) {
+          merged.estimatedCostUsd = stats.estimatedCostUsd;
+        }
+        if (!merged.unexpectedDrops && stats.unexpectedDrops) {
+          merged.unexpectedDrops = stats.unexpectedDrops;
+        }
+      }
+      return { member: merged, allMembers: members };
+    }
+
+    const synthesized = {
+      conversationId: targetId,
+      parentConversationId: meta.parentConversationId || (targetId !== anchorId ? anchorId : ''),
+      agentName: meta.agentName || (lv && lv.agentName) || '',
+      displayName: meta.agentName || meta.title || req.title || (lv && lv.title) || targetId,
+      title: meta.title || req.title || targetId,
+      kind: meta.isChild === false && targetId === anchorId ? 'root' : 'subagent',
+      depth: targetId === anchorId ? 0 : 1,
+      isSelf: targetId === currentConversationId,
+      isRoot: Boolean(targetId === anchorId && !meta.parentConversationId),
+      status: (lv && lv.status) || meta.status || 'IDLE',
+      isRunning: lv ? Boolean(lv.isRunning && !lv.killed) : Boolean(meta.isRunning),
+      killed: lv ? Boolean(lv.killed) : false,
+      model: meta.model || '',
+      modelLabel: meta.modelLabel || meta.model || '',
+      stepsCount: Math.max(Number(stats.stepsCount || 0), Number((lv && lv.stepCount) || 0)),
+      turnsCount: Number(stats.turnsCount || 0),
+      ctxTokens: Number(comp.authoritativeUsedTokens || 0),
+      contextMaxTokens: Number(comp.contextMaxTokens || 0),
+      contextFillPct: comp.fillPct !== undefined ? comp.fillPct : null,
+      cacheHitRatePct: stats.cacheHitRatePct !== undefined ? stats.cacheHitRatePct : null,
+      estimatedCostUsd: Number(stats.estimatedCostUsd || 0),
+      unexpectedDrops: Number(stats.unexpectedDrops || 0),
+      startedAtMs: meta.createdAtMs !== undefined ? meta.createdAtMs : null,
+      lastActiveMs: meta.lastActiveMs !== undefined ? meta.lastActiveMs : null,
+      activeDurationMs: Number(stats.activeDurationMs || stats.totalDurationMs || 0),
+      unpricedCalls: Number(stats.unpricedCalls || 0)
+    };
+    return { member: synthesized, allMembers: [synthesized] };
+  }
+
+  function renderAgentPreviewSuccess(ctx, req, targetId, anchorId, fleetRes, sessionRes) {
+    if (!ctx.el) return;
+    const doc = getDoc();
+    if (!doc) return;
+    clearChildren(ctx.el);
 
     const jumpBtn = makeEl('button', 'tg-drawer-btn is-primary');
     jumpBtn.type = 'button';
@@ -2368,102 +3554,281 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     if (jumpIcon) jumpBtn.appendChild(jumpIcon);
     jumpBtn.appendChild(makeEl('span', '', '跳转到该会话'));
     jumpBtn.addEventListener('click', () => {
-      closePreviewDrawer();
+      ctx.close();
+      if (ctx.target === 'modal') closeContextModal();
       navigateToConversation(targetId);
     });
 
-    const meta = res && res.meta ? res.meta : null;
-    const title = (meta && (meta.agentName || meta.title)) || req.title || targetId;
-    drawerEl.appendChild(buildDrawerHeader(title, targetId, [jumpBtn]));
+    const { member, allMembers } = buildInspectorMemberNode(req, targetId, anchorId, fleetRes, sessionRes);
+    const meta = sessionRes && sessionRes.meta ? sessionRes.meta : null;
+    const title = member.displayName || member.agentName || (meta && meta.title) || req.title || targetId;
+    ctx.el.appendChild(buildDrawerHeader(title, targetId, [jumpBtn], ctx.close));
 
     const body = makeEl('div', 'tg-drawer-body');
-    if (!res || !res.found) {
-      body.appendChild(makeEl('div', 'tg-drawer-empty', '未找到该子会话的明细记录，可能尚未落盘或已清理。'));
-      drawerEl.appendChild(body);
+    const card = makeEl('div', 'tg-drawer-agent-card');
+
+    const tasks = fleetRes && Array.isArray(fleetRes.tasks)
+      ? fleetRes.tasks.filter((t) => doesFleetTaskMatchMember(t, member, allMembers))
+      : [];
+    const messages = fleetRes && Array.isArray(fleetRes.messages)
+      ? fleetRes.messages.filter((msg) => doesFleetMessageMatchMember(msg, member))
+      : [];
+    const recentSteps = sessionRes && Array.isArray(sessionRes.steps) ? sessionRes.steps : [];
+    const recentEvents = sessionRes && Array.isArray(sessionRes.events) ? sessionRes.events : [];
+
+    const inspectorEl = renderAgentInspector(doc, {
+      member,
+      tasks,
+      messages,
+      recentSteps,
+      recentEvents,
+      onJumpSession: (cid) => {
+        ctx.close();
+        if (ctx.target === 'modal') closeContextModal();
+        navigateToConversation(cid);
+      },
+      onOpenContextTab: (cid) => {
+        ctx.close();
+        if (ctx.target === 'modal') closeContextModal();
+        openContextForConversation(cid);
+      }
+    });
+    if (inspectorEl && inspectorEl.classList) {
+      inspectorEl.classList.add('tg-ctx-is-compact');
+    }
+    if (inspectorEl && typeof inspectorEl.querySelectorAll === 'function') {
+      for (const sec of inspectorEl.querySelectorAll('[data-tg-agent-section]')) {
+        const key = sec.getAttribute('data-tg-agent-section');
+        const toggle = sec.querySelector('.tg-ctx-agent-section-toggle');
+        const secBody = sec.querySelector('.tg-ctx-agent-section-body');
+        if (!key || !toggle || !secBody) continue;
+        if (agentInspectorSectionStates.has(targetId + ':' + key)) {
+          const open = Boolean(agentInspectorSectionStates.get(targetId + ':' + key));
+          secBody.hidden = !open;
+          toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+          sec.classList.toggle('tg-ctx-is-collapsed', !open);
+        }
+        toggle.addEventListener('click', () => {
+          agentInspectorSectionStates.set(
+            targetId + ':' + key,
+            toggle.getAttribute('aria-expanded') === 'true'
+          );
+        });
+      }
+    }
+
+    card.appendChild(inspectorEl);
+    body.appendChild(card);
+    ctx.el.appendChild(body);
+  }
+
+  function renderAgentPreviewEmpty(ctx, req, targetId) {
+    if (!ctx.el) return;
+    clearChildren(ctx.el);
+    const jumpBtn = makeEl('button', 'tg-drawer-btn is-primary');
+    jumpBtn.type = 'button';
+    jumpBtn.setAttribute('data-tg-drawer-action', 'jump-conversation');
+    const jumpIcon = makeSvgIcon('jump', 12);
+    if (jumpIcon) jumpBtn.appendChild(jumpIcon);
+    jumpBtn.appendChild(makeEl('span', '', '跳转到该会话'));
+    jumpBtn.addEventListener('click', () => {
+      ctx.close();
+      if (ctx.target === 'modal') closeContextModal();
+      navigateToConversation(targetId);
+    });
+    ctx.el.appendChild(buildDrawerHeader(req.title || targetId, targetId, [jumpBtn], ctx.close));
+    const body = makeEl('div', 'tg-drawer-body');
+    body.appendChild(makeEl('div', 'tg-drawer-empty', '未找到该子会话的明细记录，可能尚未落盘或已清理。'));
+    ctx.el.appendChild(body);
+  }
+
+  function showDrawerLoading(ctx, titleText, subtitleText) {
+    if (!ctx.el) return;
+    clearChildren(ctx.el);
+    ctx.el.appendChild(buildDrawerHeader(titleText, subtitleText, [], ctx.close));
+    const body = makeEl('div', 'tg-drawer-body');
+    body.appendChild(makeEl('div', 'tg-drawer-loading', '正在加载详情...'));
+    ctx.el.appendChild(body);
+  }
+
+  function showDrawerError(ctx, titleText, subtitleText, errorMsg, extraButtons) {
+    if (!ctx.el) return;
+    clearChildren(ctx.el);
+    ctx.el.appendChild(buildDrawerHeader(titleText, subtitleText, extraButtons || [], ctx.close));
+    const body = makeEl('div', 'tg-drawer-body');
+    body.appendChild(makeEl('div', 'tg-drawer-error', errorMsg));
+    ctx.el.appendChild(body);
+  }
+
+  function startPreviewDrawerRequest(ctx, seq, req) {
+    ctx.el.className = 'tg-drawer is-open';
+    ctx.backdrop.className = 'tg-drawer-backdrop is-open';
+    setElementVisible(ctx.el, true);
+    setElementVisible(ctx.backdrop, true);
+
+    if (req.kind === 'file') {
+      const convId = String(req.conversationId || currentConversationId || '').trim();
+      const filePath = String(req.filePath || '').trim();
+      showDrawerLoading(ctx, req.title || '文件预览', filePath);
+      if (!convId || !filePath) {
+        showDrawerError(ctx, req.title || '文件预览', filePath, '缺少会话 ID 或文件路径。');
+        return;
+      }
+      void native.callHost('insights.previewFile', {
+        conversationId: convId,
+        filePath,
+        workspaceRoot: req.workspaceRoot || currentWorkspaceRoot || undefined
+      }).then((res) => {
+        if (!ctx.isOpen() || seq !== ctx.getSeq()) return;
+        if (!res || !res.ok) {
+          showDrawerError(
+            ctx,
+            req.title || '文件预览',
+            filePath,
+            mapPreviewErrorText(res && res.code, res && res.error)
+          );
+          return;
+        }
+        renderFilePreviewSuccess(ctx, req, res);
+      }).catch((err) => {
+        if (!ctx.isOpen() || seq !== ctx.getSeq()) return;
+        showDrawerError(ctx, req.title || '文件预览', filePath, String((err && err.message) || '文件预览失败'));
+      });
       return;
     }
 
-    const card = makeEl('div', 'tg-drawer-agent-card');
-    const comp = res.composition || {};
-    const stats = res.stats || {};
-
-    const statusBar = makeEl('div', 'tg-drawer-agent-status');
-    statusBar.appendChild(makeEl('span', 'tg-drawer-badge', meta && meta.isRunning ? '运行中' : '已空闲'));
-    if (meta && (meta.modelLabel || meta.model)) {
-      statusBar.appendChild(makeEl('span', 'tg-drawer-badge', meta.modelLabel || meta.model));
-    }
-    if (typeof comp.fillPct === 'number' && Number.isFinite(comp.fillPct)) {
-      statusBar.appendChild(makeEl('span', 'tg-drawer-badge', '水位 ' + comp.fillPct.toFixed(1) + '%'));
-    }
-    card.appendChild(statusBar);
-
-    const statGrid = makeEl('div', 'tg-drawer-agent-stats');
-    const pairs = [
-      ['上下文体积', Number(comp.authoritativeUsedTokens || 0).toLocaleString('en-US')],
-      ['轮次 / 步骤', String(stats.turnsCount || 0) + ' / ' + String(stats.stepsCount || 0)],
-      ['缓存命中率', typeof stats.cacheHitRatePct === 'number' && Number.isFinite(stats.cacheHitRatePct) ? stats.cacheHitRatePct.toFixed(1) + '%' : '-'],
-      ['估算费用', typeof stats.estimatedCostUsd === 'number' && Number.isFinite(stats.estimatedCostUsd) ? '$' + stats.estimatedCostUsd.toFixed(4) : '-']
-    ];
-    for (const [k, v] of pairs) {
-      const item = makeEl('div', 'tg-drawer-agent-stat');
-      item.appendChild(makeEl('div', 'tg-drawer-subtitle', k));
-      item.appendChild(makeEl('div', '', v));
-      statGrid.appendChild(item);
-    }
-    card.appendChild(statGrid);
-
-    const recentSteps = Array.isArray(res.steps) ? res.steps.slice(-8) : [];
-    if (recentSteps.length > 0) {
-      const stepsBox = makeEl('div', 'tg-drawer-agent-steps');
-      stepsBox.appendChild(makeEl('div', 'tg-drawer-subtitle', '最近步骤摘要'));
-      for (const step of recentSteps) {
-        const line = '#' + step.stepIndex + ' [' + (step.role || step.category) + '] ' +
-          (step.title || step.preview || step.stepType);
-        stepsBox.appendChild(makeEl('div', 'tg-drawer-agent-step-row', line));
+    if (req.kind === 'agent') {
+      const anchorId = String(req.conversationId || currentConversationId || '').trim();
+      const targetId = String(req.targetConversationId || '').trim();
+      showDrawerLoading(ctx, req.title || '子会话预览', targetId);
+      if (!targetId) {
+        showDrawerError(ctx, req.title || '子会话预览', '', '缺少目标子会话 ID。');
+        return;
       }
-      card.appendChild(stepsBox);
-    }
 
-    const recentEvents = Array.isArray(res.events) ? res.events.slice(-5) : [];
-    if (recentEvents.length > 0) {
-      const eventsBox = makeEl('div', 'tg-drawer-agent-events');
-      eventsBox.appendChild(makeEl('div', 'tg-drawer-subtitle', '近期上下文事件'));
-      for (const evt of recentEvents) {
-        eventsBox.appendChild(makeEl('div', 'tg-drawer-agent-step-row', (evt.label || evt.type) + '：' + (evt.summary || '')));
+      let fleetDone = false;
+      let fleetOk = false;
+      let fleetRes = null;
+      let fleetErr = null;
+      let sessionDone = false;
+      let sessionOk = false;
+      let sessionRes = null;
+      let sessionErr = null;
+      let lastRenderedKey = '';
+
+      function tryUpdateAgentDrawer() {
+        if (!ctx.isOpen() || seq !== ctx.getSeq()) return;
+        if (!fleetDone && !sessionDone) return;
+
+        const hasFleetMember = Boolean(
+          fleetOk && fleetRes && fleetRes.found && Array.isArray(fleetRes.members) &&
+          fleetRes.members.some((m) => m && m.conversationId === targetId)
+        );
+        const hasSession = Boolean(sessionOk && sessionRes && sessionRes.found);
+
+        if (!hasFleetMember && !hasSession) {
+          if (!fleetDone || !sessionDone) {
+            return;
+          }
+          if (!fleetOk && !sessionOk) {
+            const jumpBtn = makeEl('button', 'tg-drawer-btn is-primary', '跳转到该会话');
+            jumpBtn.type = 'button';
+            jumpBtn.setAttribute('data-tg-drawer-action', 'jump-conversation');
+            jumpBtn.addEventListener('click', () => {
+              ctx.close();
+              if (ctx.target === 'modal') closeContextModal();
+              navigateToConversation(targetId);
+            });
+            const errMsg = String(
+              (sessionErr && sessionErr.message) ||
+              (fleetErr && fleetErr.message) ||
+              '加载子会话失败'
+            );
+            showDrawerError(ctx, req.title || '子会话预览', targetId, errMsg, [jumpBtn]);
+            return;
+          }
+          renderAgentPreviewEmpty(ctx, req, targetId);
+          return;
+        }
+
+        const renderKey = (hasFleetMember ? 'F' : '') + '|' + (hasSession ? 'S' : '');
+        if (renderKey === lastRenderedKey) return;
+        lastRenderedKey = renderKey;
+
+        renderAgentPreviewSuccess(
+          ctx,
+          req,
+          targetId,
+          anchorId,
+          fleetOk ? fleetRes : null,
+          sessionOk ? sessionRes : null
+        );
       }
-      card.appendChild(eventsBox);
+
+      if (anchorId) {
+        void native.callHost('insights.fleet', {
+          conversationId: anchorId
+        }).then((res) => {
+          fleetDone = true;
+          fleetOk = true;
+          fleetRes = res || null;
+          tryUpdateAgentDrawer();
+        }).catch((err) => {
+          fleetDone = true;
+          fleetOk = false;
+          fleetErr = err;
+          tryUpdateAgentDrawer();
+        });
+      } else {
+        fleetDone = true;
+      }
+
+      void native.callHost('insights.session', {
+        conversationId: targetId,
+        granularity: 'turn'
+      }).then((res) => {
+        sessionDone = true;
+        sessionOk = true;
+        sessionRes = res || null;
+        tryUpdateAgentDrawer();
+      }).catch((err) => {
+        sessionDone = true;
+        sessionOk = false;
+        sessionErr = err;
+        tryUpdateAgentDrawer();
+      });
     }
-
-    body.appendChild(card);
-    drawerEl.appendChild(body);
   }
 
-  function showDrawerLoading(titleText, subtitleText) {
-    if (!drawerEl) return;
-    clearChildren(drawerEl);
-    drawerEl.appendChild(buildDrawerHeader(titleText, subtitleText, []));
-    const body = makeEl('div', 'tg-drawer-body');
-    body.appendChild(makeEl('div', 'tg-drawer-loading', '正在加载详情...'));
-    drawerEl.appendChild(body);
-  }
-
-  function showDrawerError(titleText, subtitleText, errorMsg, extraButtons) {
-    if (!drawerEl) return;
-    clearChildren(drawerEl);
-    drawerEl.appendChild(buildDrawerHeader(titleText, subtitleText, extraButtons || []));
-    const body = makeEl('div', 'tg-drawer-body');
-    body.appendChild(makeEl('div', 'tg-drawer-error', errorMsg));
-    drawerEl.appendChild(body);
-  }
-
-  function openPreviewDrawer(req) {
+  function openPreviewDrawer(req, preferredTarget) {
     if (disposed || !req || typeof req !== 'object') return;
     if (copyFeedbackTimer) {
       clearTimeout(copyFeedbackTimer);
       copyFeedbackTimer = null;
     }
+
+    const useModalDrawer = preferredTarget === 'modal' || (modalOpen && preferredTarget !== 'overlay');
+    if (useModalDrawer && modalDrawerEl && modalDrawerBackdropEl) {
+      modalDrawerOpen = true;
+      const seq = ++modalDrawerReqSeq;
+      startPreviewDrawerRequest(getDrawerTargetCtx('modal'), seq, req);
+      return;
+    }
+
     if (activeTab === 'chat') {
-      setActiveTab('context');
+      if (shouldShowContextTab()) {
+        setActiveTab('context');
+      } else if (shouldShowFleetTab()) {
+        setActiveTab('fleet');
+      } else {
+        openContextModal();
+        if (modalDrawerEl && modalDrawerBackdropEl) {
+          modalDrawerOpen = true;
+          const seq = ++modalDrawerReqSeq;
+          startPreviewDrawerRequest(getDrawerTargetCtx('modal'), seq, req);
+        }
+        return;
+      }
     } else {
       ensureOverlayShell();
       updateOverlayPlacement();
@@ -2473,69 +3838,10 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
 
     drawerOpen = true;
     const seq = ++drawerReqSeq;
-    drawerEl.className = 'tg-drawer is-open';
-    drawerBackdropEl.className = 'tg-drawer-backdrop is-open';
-    setElementVisible(drawerEl, true);
-    setElementVisible(drawerBackdropEl, true);
-
-    if (req.kind === 'file') {
-      const convId = String(req.conversationId || currentConversationId || '').trim();
-      const filePath = String(req.filePath || '').trim();
-      showDrawerLoading(req.title || '文件预览', filePath);
-      if (!convId || !filePath) {
-        showDrawerError(req.title || '文件预览', filePath, '缺少会话 ID 或文件路径。');
-        return;
-      }
-      void native.callHost('insights.previewFile', {
-        conversationId: convId,
-        filePath,
-        workspaceRoot: req.workspaceRoot || currentWorkspaceRoot || undefined
-      }).then((res) => {
-        if (disposed || !drawerOpen || seq !== drawerReqSeq) return;
-        if (!res || !res.ok) {
-          showDrawerError(
-            req.title || '文件预览',
-            filePath,
-            mapPreviewErrorText(res && res.code, res && res.error)
-          );
-          return;
-        }
-        renderFilePreviewSuccess(req, res);
-      }).catch((err) => {
-        if (disposed || !drawerOpen || seq !== drawerReqSeq) return;
-        showDrawerError(req.title || '文件预览', filePath, String((err && err.message) || '文件预览失败'));
-      });
-      return;
-    }
-
-    if (req.kind === 'agent') {
-      const targetId = String(req.targetConversationId || '').trim();
-      showDrawerLoading(req.title || '子会话预览', targetId);
-      if (!targetId) {
-        showDrawerError(req.title || '子会话预览', '', '缺少目标子会话 ID。');
-        return;
-      }
-      void native.callHost('insights.session', {
-        conversationId: targetId,
-        granularity: 'turn'
-      }).then((res) => {
-        if (disposed || !drawerOpen || seq !== drawerReqSeq) return;
-        renderAgentPreviewSuccess(req, targetId, res);
-      }).catch((err) => {
-        if (disposed || !drawerOpen || seq !== drawerReqSeq) return;
-        const jumpBtn = makeEl('button', 'tg-drawer-btn is-primary', '跳转到该会话');
-        jumpBtn.type = 'button';
-        jumpBtn.setAttribute('data-tg-drawer-action', 'jump-conversation');
-        jumpBtn.addEventListener('click', () => {
-          closePreviewDrawer();
-          navigateToConversation(targetId);
-        });
-        showDrawerError(req.title || '子会话预览', targetId, String((err && err.message) || '加载子会话失败'), [jumpBtn]);
-      });
-    }
+    startPreviewDrawerRequest(getDrawerTargetCtx('overlay'), seq, req);
   }
 
-  function closePreviewDrawer() {
+  function closeOverlayDrawer() {
     drawerReqSeq += 1;
     drawerOpen = false;
     if (copyFeedbackTimer) {
@@ -2553,14 +3859,43 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     }
   }
 
+  function closeModalPreviewDrawer() {
+    modalDrawerReqSeq += 1;
+    modalDrawerOpen = false;
+    if (copyFeedbackTimer) {
+      clearTimeout(copyFeedbackTimer);
+      copyFeedbackTimer = null;
+    }
+    if (modalDrawerEl) {
+      modalDrawerEl.className = 'tg-drawer';
+      setElementVisible(modalDrawerEl, false);
+      clearChildren(modalDrawerEl);
+    }
+    if (modalDrawerBackdropEl) {
+      modalDrawerBackdropEl.className = 'tg-drawer-backdrop';
+      setElementVisible(modalDrawerBackdropEl, false);
+    }
+  }
+
+  function closePreviewDrawer() {
+    closeOverlayDrawer();
+    closeModalPreviewDrawer();
+  }
+
   function setActiveTab(tabId) {
     if (disposed) return;
     const nextTab = tabId === 'context' || tabId === 'fleet' ? tabId : 'chat';
+    if (nextTab === 'context' && !shouldShowContextTab()) {
+      return;
+    }
     if (nextTab === 'fleet' && settingsState.fleetTabVisibility === 'hidden') {
       return;
     }
     if (!currentConversationId && nextTab !== 'chat') {
       return;
+    }
+    if (nextTab !== 'chat' && modalOpen) {
+      closeContextModal();
     }
 
     activeTab = nextTab;
@@ -2579,6 +3914,848 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     updateOverlayPlacement();
     overlayEl.style.display = 'flex';
     mountOrUpdateActiveView();
+  }
+
+  /* ==========================================================================
+   * 右侧 Overview 面板常驻轻量 Context 概览卡（.tg-ctx-ovcard）
+   * ========================================================================== */
+
+  function unmountOverviewCard() {
+    ovCardReqSeq += 1;
+    ovCardLoading = false;
+    ovCardDirty = false;
+    ovCardConvId = '';
+    ovCardData = null;
+    ovCardError = '';
+    if (ovCardThrottleTimer) {
+      clearTimeout(ovCardThrottleTimer);
+      ovCardThrottleTimer = null;
+    }
+    if (ovCardEl && typeof ovCardEl.remove === 'function') {
+      ovCardEl.remove();
+    }
+    ovCardEl = null;
+    const doc = getDoc();
+    if (doc && typeof doc.querySelectorAll === 'function') {
+      for (const orphan of queryAllCandidates(doc, '[' + ROOT_ATTR + '="' + OVCARD_ROOT_VALUE + '"]')) {
+        if (orphan && typeof orphan.remove === 'function') orphan.remove();
+      }
+    }
+  }
+
+  function scheduleOverviewCardRefresh() {
+    if (disposed || !shouldShowOverviewCard() || !ovCardEl || !currentConversationId) return;
+    ovCardDirty = true;
+    const elapsed = Date.now() - ovCardLastFetchAt;
+    if (elapsed >= OVCARD_REFRESH_THROTTLE_MS && !ovCardLoading) {
+      ovCardDirty = false;
+      void refreshOverviewCard();
+      return;
+    }
+    if (ovCardThrottleTimer) return;
+    const delay = Math.max(200, OVCARD_REFRESH_THROTTLE_MS - elapsed);
+    ovCardThrottleTimer = setTimeout(() => {
+      ovCardThrottleTimer = null;
+      if (!disposed && shouldShowOverviewCard() && ovCardEl && ovCardDirty && !ovCardLoading) {
+        ovCardDirty = false;
+        void refreshOverviewCard();
+      }
+    }, delay);
+    if (ovCardThrottleTimer && typeof ovCardThrottleTimer.unref === 'function') {
+      ovCardThrottleTimer.unref();
+    }
+  }
+
+  function renderOverviewCard() {
+    if (!ovCardEl) return;
+    const doc = getDoc();
+    if (!doc) return;
+    clearChildren(ovCardEl);
+    ovCardEl.className = ovCardFolded ? 'tg-ctx-ovcard tg-ctx-is-folded' : 'tg-ctx-ovcard';
+
+    const data = ovCardData;
+    const found = Boolean(data && data.found);
+    const usedTokens = found ? Math.max(0, Number(data.usedTokens || 0)) : 0;
+    const maxTokens = found ? Math.max(0, Number(data.maxTokens || 0)) : 0;
+    let fillPct = found && typeof data.fillPct === 'number' && Number.isFinite(data.fillPct)
+      ? Math.min(100, Math.max(0, data.fillPct))
+      : null;
+    if (fillPct === null && found && maxTokens > 0) {
+      fillPct = Math.min(100, Math.max(0, (usedTokens / maxTokens) * 100));
+    }
+    const unexpectedDrops = found ? Math.max(0, Math.round(Number(data.unexpectedDrops || 0))) : 0;
+
+    // 标题栏与折叠按钮
+    const head = makeEl('div', 'tg-ctx-ovcard-head');
+    const toggleBtn = makeEl('button', 'tg-ctx-ovcard-toggle');
+    toggleBtn.type = 'button';
+    toggleBtn.setAttribute('data-tg-ovcard-action', 'toggle');
+    toggleBtn.setAttribute('aria-expanded', ovCardFolded ? 'false' : 'true');
+
+    const chevronWrap = makeEl('span', 'tg-ctx-ovcard-chevron');
+    const chevronSvg = makeSvgIcon('chevronDown', 12);
+    if (chevronSvg) chevronWrap.appendChild(chevronSvg);
+    toggleBtn.appendChild(chevronWrap);
+
+    const titleWrap = makeEl('span', 'tg-ctx-ovcard-title-wrap');
+    titleWrap.appendChild(makeEl('span', 'tg-ctx-ovcard-title', '上下文概览'));
+    const pctText = fillPct !== null ? Math.round(fillPct) + '%' : '--';
+    titleWrap.appendChild(makeEl('span', 'tg-ctx-ovcard-pct', pctText));
+    if (unexpectedDrops > 0) {
+      const dropDot = makeEl('span', 'tg-ctx-ovcard-drop-dot');
+      const dropTitle = '检测到 ' + unexpectedDrops + ' 次异常掉缓存';
+      dropDot.title = dropTitle;
+      dropDot.setAttribute('title', dropTitle);
+      titleWrap.appendChild(dropDot);
+    }
+    toggleBtn.appendChild(titleWrap);
+    toggleBtn.addEventListener('click', () => {
+      ovCardFolded = !ovCardFolded;
+      writeOvCardFolded(ovCardFolded);
+      renderOverviewCard();
+    });
+    head.appendChild(toggleBtn);
+
+    const headActions = makeEl('div', 'tg-ctx-ovcard-head-actions');
+    const refreshBtn = makeEl('button', 'tg-ctx-ovcard-icon-btn');
+    refreshBtn.type = 'button';
+    refreshBtn.setAttribute('data-tg-ovcard-action', 'refresh');
+    refreshBtn.setAttribute('aria-label', '刷新上下文概览');
+    refreshBtn.title = '刷新上下文概览';
+    refreshBtn.setAttribute('title', '刷新上下文概览');
+    const refreshSvg = makeSvgIcon('refresh', 12);
+    if (refreshSvg) refreshBtn.appendChild(refreshSvg);
+    refreshBtn.addEventListener('click', () => {
+      void refreshOverviewCard();
+    });
+    headActions.appendChild(refreshBtn);
+    head.appendChild(headActions);
+    ovCardEl.appendChild(head);
+
+    const body = makeEl('div', 'tg-ctx-ovcard-body');
+    setElementVisible(body, !ovCardFolded, 'flex');
+
+    if (ovCardLoading && !data) {
+      body.appendChild(makeEl('div', 'tg-ctx-ovcard-state', '正在加载上下文概览...'));
+    } else if (ovCardError && !data) {
+      body.appendChild(makeEl('div', 'tg-ctx-ovcard-state', ovCardError));
+    } else if (!found) {
+      body.appendChild(makeEl('div', 'tg-ctx-ovcard-state', '暂无当前会话上下文记录'));
+    } else {
+      // 水位进度条
+      const meter = makeEl('div', 'tg-ctx-ovcard-meter');
+      const meterRow = makeEl('div', 'tg-ctx-ovcard-meter-row');
+      meterRow.appendChild(makeEl('span', 'tg-ctx-ovcard-meter-label', '上下文水位'));
+      const meterValText = (fillPct !== null ? fillPct.toFixed(1) + '%' : '--') +
+        (maxTokens > 0 ? ' (' + formatTokensShort(usedTokens) + '/' + formatTokensShort(maxTokens) + ')' : '');
+      meterRow.appendChild(makeEl('span', 'tg-ctx-ovcard-meter-val', meterValText));
+      meter.appendChild(meterRow);
+
+      const track = makeEl('div', 'tg-ctx-ovcard-track');
+      const fillTone = fillPct !== null && fillPct >= 88
+        ? ' tg-ctx-is-danger'
+        : (fillPct !== null && fillPct >= 72 ? ' tg-ctx-is-warn' : '');
+      const fill = makeEl('div', 'tg-ctx-ovcard-fill' + fillTone);
+      fill.style.width = (fillPct !== null ? fillPct.toFixed(1) : '0') + '%';
+      track.appendChild(fill);
+      meter.appendChild(track);
+      body.appendChild(meter);
+
+      // 关键指标三栏：缓存命中率 / 预估费用 / 异常掉缓存
+      const metrics = makeEl('div', 'tg-ctx-ovcard-metrics');
+      const cacheVal = typeof data.cacheHitRatePct === 'number' && Number.isFinite(data.cacheHitRatePct)
+        ? data.cacheHitRatePct.toFixed(1) + '%'
+        : '--';
+      const costVal = formatUsdShort(data.estimatedCostUsd);
+
+      const mCache = makeEl('div', 'tg-ctx-ovcard-metric');
+      mCache.appendChild(makeEl('span', 'tg-ctx-ovcard-metric-k', '缓存命中'));
+      mCache.appendChild(makeEl('span', 'tg-ctx-ovcard-metric-v', cacheVal));
+      metrics.appendChild(mCache);
+
+      const mCost = makeEl('div', 'tg-ctx-ovcard-metric');
+      mCost.appendChild(makeEl('span', 'tg-ctx-ovcard-metric-k', '预估费用'));
+      mCost.appendChild(makeEl('span', 'tg-ctx-ovcard-metric-v', costVal));
+      metrics.appendChild(mCost);
+
+      const mDrop = makeEl('div', 'tg-ctx-ovcard-metric');
+      mDrop.appendChild(makeEl('span', 'tg-ctx-ovcard-metric-k', '异常掉缓存'));
+      const dropValEl = makeEl(
+        'span',
+        unexpectedDrops > 0 ? 'tg-ctx-ovcard-metric-v tg-ctx-is-danger' : 'tg-ctx-ovcard-metric-v'
+      );
+      if (unexpectedDrops > 0) {
+        dropValEl.appendChild(makeEl('span', 'tg-ctx-ovcard-drop-dot'));
+      }
+      dropValEl.appendChild(doc.createTextNode(unexpectedDrops + ' 次'));
+      mDrop.appendChild(dropValEl);
+      metrics.appendChild(mDrop);
+      body.appendChild(metrics);
+
+      // 近 10 步微柱状图
+      const bars = Array.isArray(data.recentBars) ? data.recentBars.slice(-10) : [];
+      if (bars.length > 0) {
+        const spark = makeEl('div', 'tg-ctx-ovcard-spark');
+        const sparkHead = makeEl('div', 'tg-ctx-ovcard-spark-head');
+        sparkHead.appendChild(makeEl('span', 'tg-ctx-ovcard-spark-label', '近 ' + bars.length + ' 步微柱'));
+        const hasAnyDrop = bars.some((b) => Boolean(b && b.hasDrop));
+        const hasAnyCompact = bars.some((b) => Boolean(b && b.hasCompaction));
+        if (hasAnyDrop || hasAnyCompact) {
+          const legend = makeEl('span', 'tg-ctx-ovcard-spark-legend');
+          if (hasAnyDrop) {
+            const item = makeEl('span', 'tg-ctx-ovcard-legend-item');
+            item.appendChild(makeEl('span', 'tg-ctx-ovcard-legend-dot tg-ctx-is-drop'));
+            item.appendChild(doc.createTextNode('掉缓存'));
+            legend.appendChild(item);
+          }
+          if (hasAnyCompact) {
+            const item = makeEl('span', 'tg-ctx-ovcard-legend-item');
+            item.appendChild(makeEl('span', 'tg-ctx-ovcard-legend-dot tg-ctx-is-compact'));
+            item.appendChild(doc.createTextNode('压缩'));
+            legend.appendChild(item);
+          }
+          sparkHead.appendChild(legend);
+        }
+        spark.appendChild(sparkHead);
+
+        const barsRow = makeEl('div', 'tg-ctx-ovcard-bars');
+        let maxBarTokens = 1;
+        for (const b of bars) {
+          const t = Number(b && b.totalTokens ? b.totalTokens : 0);
+          if (Number.isFinite(t) && t > maxBarTokens) maxBarTokens = t;
+        }
+        for (const b of bars) {
+          const barBtn = makeEl(
+            'button',
+            'tg-ctx-ovcard-bar' +
+              (b && b.hasDrop ? ' tg-ctx-is-drop' : '') +
+              (b && b.hasCompaction ? ' tg-ctx-is-compact' : '')
+          );
+          barBtn.type = 'button';
+          const tot = Math.max(0, Number(b && b.totalTokens ? b.totalTokens : 0));
+          const pctH = Math.max(12, Math.round((tot / maxBarTokens) * 100));
+          const col = makeEl('span', 'tg-ctx-ovcard-bar-col');
+          col.style.height = pctH + '%';
+          if (b && b.hasDrop) {
+            barBtn.appendChild(makeEl('span', 'tg-ctx-ovcard-bar-mark tg-ctx-is-drop'));
+          } else if (b && b.hasCompaction) {
+            barBtn.appendChild(makeEl('span', 'tg-ctx-ovcard-bar-mark tg-ctx-is-compact'));
+          }
+          barBtn.appendChild(col);
+          const turnTitleLabel = (b && typeof b.turnIndex === 'number' && Number.isFinite(b.turnIndex) && b.turnIndex > 0)
+            ? 'Turn ' + Math.round(b.turnIndex)
+            : ((b && typeof b.stepIndex === 'number' && Number.isInteger(b.stepIndex) && b.stepIndex >= 0)
+                ? 'Step #' + b.stepIndex
+                : 'Turn 1');
+          const barTitle = turnTitleLabel +
+            ' · ' + formatTokensShort(tot) +
+            (b && b.hasDrop ? ' · 掉缓存' : '') +
+            (b && b.hasCompaction ? ' · 压缩' : '');
+          barBtn.title = barTitle;
+          barBtn.setAttribute('title', barTitle);
+          if (b && typeof b.stepIndex === 'number' && Number.isInteger(b.stepIndex) && b.stepIndex >= 0) {
+            barBtn.setAttribute('data-tg-bar-step', String(b.stepIndex));
+            barBtn.addEventListener('click', () => {
+              focusStepInContext(b.stepIndex, 'browser');
+            });
+          } else {
+            barBtn.addEventListener('click', () => {
+              focusStepInContext(null, 'browser');
+            });
+          }
+          barsRow.appendChild(barBtn);
+        }
+        spark.appendChild(barsRow);
+        body.appendChild(spark);
+      }
+
+      // 4 个语义快捷计数按钮：工具 -> browser，命令 -> commands，技能 -> events，子代理 -> 编队 Tab
+      const counts = data.counts && typeof data.counts === 'object' ? data.counts : {};
+      const subCount = Math.max(0, Math.round(Number(counts.subagents || 0)));
+      const subDisabled = settingsState.fleetTabVisibility === 'hidden' ||
+        (settingsState.fleetTabVisibility === 'when-children' && subCount <= 0 && effectiveFleetMemberCount() <= 1);
+      const subDisabledTitle = settingsState.fleetTabVisibility === 'hidden'
+        ? '当前已隐藏编队视图'
+        : (subDisabled ? '当前会话暂无子代理' : '');
+      const quickGrid = makeEl('div', 'tg-ctx-ovcard-quick');
+      const quickDefs = [
+        {
+          key: 'tools',
+          label: '工具',
+          count: Math.max(0, Math.round(Number(counts.tools || 0))),
+          onClick: () => focusStepInContext(null, 'browser')
+        },
+        {
+          key: 'commands',
+          label: '命令',
+          count: Math.max(0, Math.round(Number(counts.commands || 0))),
+          onClick: () => focusStepInContext(null, 'commands')
+        },
+        {
+          key: 'skills',
+          label: '技能',
+          count: Math.max(0, Math.round(Number(counts.skills || 0))),
+          onClick: () => focusStepInContext(null, 'events')
+        },
+        {
+          key: 'subagents',
+          label: '子代理',
+          count: subCount,
+          disabled: subDisabled,
+          title: subDisabledTitle,
+          onClick: () => {
+            if (subDisabled) return;
+            if (subCount > 0) {
+              badgeState.rpcFleetMemberCount = Math.max(badgeState.rpcFleetMemberCount, 1 + subCount);
+            }
+            if (!shouldShowFleetTab()) return;
+            setActiveTab('fleet');
+          }
+        }
+      ];
+      for (const q of quickDefs) {
+        const btn = makeEl('button', 'tg-ctx-ovcard-quick-btn');
+        btn.type = 'button';
+        btn.setAttribute('data-tg-ovcard-jump', q.key);
+        if (q.disabled) {
+          btn.disabled = true;
+          btn.setAttribute('disabled', '');
+        }
+        if (q.title) {
+          btn.title = q.title;
+          btn.setAttribute('title', q.title);
+        }
+        btn.appendChild(makeEl('span', 'tg-ctx-ovcard-quick-label', q.label));
+        btn.appendChild(makeEl('span', 'tg-ctx-ovcard-quick-count', String(q.count)));
+        btn.addEventListener('click', q.onClick);
+        quickGrid.appendChild(btn);
+      }
+      body.appendChild(quickGrid);
+    }
+
+    // 展开完整视图按钮（在 sidebar 模式下打开居中 ContextModal，否则切至上下文 Tab）
+    const foot = makeEl('div', 'tg-ctx-ovcard-foot');
+    const expandBtn = makeEl('button', 'tg-ctx-ovcard-expand-btn');
+    expandBtn.type = 'button';
+    expandBtn.setAttribute('data-tg-ovcard-action', 'expand');
+    const expIcon = makeSvgIcon('expand', 12);
+    if (expIcon) expandBtn.appendChild(expIcon);
+    expandBtn.appendChild(makeEl('span', '', '展开完整视图'));
+    expandBtn.addEventListener('click', () => {
+      if (shouldShowContextTab()) {
+        setActiveTab('context');
+      } else {
+        openContextModal();
+      }
+    });
+    foot.appendChild(expandBtn);
+    body.appendChild(foot);
+
+    ovCardEl.appendChild(body);
+  }
+
+  function refreshOverviewCard() {
+    if (disposed || !shouldShowOverviewCard() || !currentConversationId) {
+      return Promise.resolve();
+    }
+    const targetConv = currentConversationId;
+    const seq = ++ovCardReqSeq;
+    ovCardLoading = true;
+    ovCardError = '';
+    ovCardLastFetchAt = Date.now();
+    if (!ovCardData) {
+      renderOverviewCard();
+    }
+    return native.callHost('insights.sessionOverviewCard', {
+      conversationId: targetConv
+    }).then((res) => {
+      if (seq !== ovCardReqSeq) {
+        return;
+      }
+      if (disposed || targetConv !== currentConversationId || !shouldShowOverviewCard()) {
+        ovCardLoading = false;
+        return;
+      }
+      ovCardLoading = false;
+      ovCardError = '';
+      ovCardData = res || null;
+      if (res && res.found) {
+        const subCount = Math.max(0, Math.round(Number((res.counts && res.counts.subagents) || 0)));
+        const badgePatch = {
+          conversationId: targetConv,
+          ctxFillPct: res.fillPct,
+          cacheHitRatePct: res.cacheHitRatePct,
+          hasUnexpectedDrop: Number(res.unexpectedDrops || 0) > 0
+        };
+        if (subCount > 0) {
+          badgePatch.fleetMemberCount = Math.max(badgeState.rpcFleetMemberCount, 1 + subCount);
+        }
+        handleBadgeUpdate(badgePatch);
+      }
+      renderOverviewCard();
+      if (ovCardDirty) {
+        ovCardDirty = false;
+        void refreshOverviewCard();
+      }
+    }).catch((err) => {
+      if (seq !== ovCardReqSeq) {
+        return;
+      }
+      if (disposed || targetConv !== currentConversationId || !shouldShowOverviewCard()) {
+        ovCardLoading = false;
+        return;
+      }
+      ovCardLoading = false;
+      ovCardError = String((err && err.message) || '加载上下文概览失败');
+      renderOverviewCard();
+    });
+  }
+
+  function syncOverviewCard(doc, focusedOverview) {
+    if (!doc || !settingsState.enabled || !currentConversationId || !shouldShowOverviewCard() || !focusedOverview) {
+      unmountOverviewCard();
+      return;
+    }
+
+    if (!ovCardEl) {
+      const existing = typeof focusedOverview.querySelector === 'function'
+        ? focusedOverview.querySelector('[' + ROOT_ATTR + '="' + OVCARD_ROOT_VALUE + '"]')
+        : null;
+      if (existing) {
+        ovCardEl = existing;
+      } else {
+        ovCardEl = doc.createElement('section');
+        ovCardEl.className = ovCardFolded ? 'tg-ctx-ovcard tg-ctx-is-folded' : 'tg-ctx-ovcard';
+        ovCardEl.setAttribute(ROOT_ATTR, OVCARD_ROOT_VALUE);
+        ovCardEl.setAttribute('data-testid', 'tg-ctx-ovcard');
+      }
+    }
+
+    // 清理其他分屏残留的孤立概览卡
+    for (const orphan of queryAllCandidates(doc, '[' + ROOT_ATTR + '="' + OVCARD_ROOT_VALUE + '"]')) {
+      if (orphan !== ovCardEl && typeof orphan.remove === 'function') {
+        orphan.remove();
+      }
+    }
+
+    // 幂等插入至 dev-servers 之前（或 overview-panel 末尾），严禁挤占首位的降级 Tab 栏或原有兄弟节点顺序
+    const directChildren = focusedOverview.children && typeof focusedOverview.children.length === 'number'
+      ? Array.from(focusedOverview.children)
+      : [];
+    const devServersChild = directChildren.find(
+      (c) => c && typeof c.getAttribute === 'function' && c.getAttribute(ROOT_ATTR) === 'dev-servers'
+    ) || null;
+
+    if (ovCardEl.parentNode !== focusedOverview) {
+      if (devServersChild) {
+        focusedOverview.insertBefore(ovCardEl, devServersChild);
+      } else {
+        focusedOverview.appendChild(ovCardEl);
+      }
+    } else if (devServersChild && ovCardEl.nextSibling !== devServersChild) {
+      focusedOverview.insertBefore(ovCardEl, devServersChild);
+    }
+
+    if (ovCardConvId !== currentConversationId) {
+      ovCardConvId = currentConversationId;
+      ovCardData = null;
+      ovCardError = '';
+      ovCardDirty = false;
+      renderOverviewCard();
+      void refreshOverviewCard();
+    } else if (ovCardDirty || (!ovCardData && !ovCardLoading && !ovCardError)) {
+      ovCardDirty = false;
+      void refreshOverviewCard();
+    } else if (!ovCardEl.firstChild) {
+      renderOverviewCard();
+    }
+  }
+
+  /* ==========================================================================
+   * 聊天流助手回复「直跳 Context」按钮（Context Jump）
+   * ========================================================================== */
+
+  function readStepIndexFromNodeFiber(el) {
+    try {
+      let fiber = getReactFiber(el);
+      let hops = 0;
+      while (fiber && hops < 12) {
+        const props = fiber.memoizedProps;
+        if (props && typeof props === 'object') {
+          const candidates = [
+            props.stepIndex,
+            props.step_index,
+            props.step && typeof props.step === 'object' ? props.step.stepIndex : undefined,
+            props.step && typeof props.step === 'object' ? props.step.step_index : undefined
+          ];
+          if (hops === 0) {
+            candidates.push(props.index);
+          }
+          for (const raw of candidates) {
+            if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0) {
+              return raw;
+            }
+            if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
+              return Number(raw.trim());
+            }
+          }
+        }
+        fiber = fiber.return;
+        hops += 1;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  function listFocusedAgentResponses(chatRoot, focusedOverview) {
+    if (!chatRoot) return [];
+    const list = queryAllCandidates(chatRoot, '[data-testid="agent-response"]');
+    return list.filter((node) => (
+      node &&
+      (!overlayEl || !isDescendantOrSelf(overlayEl, node)) &&
+      (!modalHostEl || !isDescendantOrSelf(modalHostEl, node)) &&
+      (!focusedOverview || !isDescendantOrSelf(focusedOverview, node))
+    ));
+  }
+
+  function cleanupContextJumpButtons(doc) {
+    for (const btn of mountedJumpButtons) {
+      if (btn && typeof btn.remove === 'function') {
+        btn.remove();
+      }
+    }
+    mountedJumpButtons.clear();
+    if (doc) {
+      for (const orphan of queryAllCandidates(doc, '[' + ROOT_ATTR + '="' + JUMP_ROOT_VALUE + '"]')) {
+        if (orphan && typeof orphan.remove === 'function') {
+          orphan.remove();
+        }
+      }
+    }
+  }
+
+  function syncContextJumpButtons(doc, focusedChatContainer, focusedOverview) {
+    if (!doc || !settingsState.enabled || !currentConversationId || !shouldShowContextJump() || !focusedChatContainer) {
+      cleanupContextJumpButtons(doc);
+      return;
+    }
+
+    const responses = listFocusedAgentResponses(focusedChatContainer, focusedOverview);
+    const activeButtons = new Set();
+
+    for (let idx = 0; idx < responses.length; idx++) {
+      const respNode = responses[idx];
+      const existing = Array.from(respNode.children || []).find(
+        (c) => c && typeof c.getAttribute === 'function' && c.getAttribute('data-tg-ctx-jump') === '1'
+      );
+      if (existing && mountedJumpButtons.has(existing)) {
+        activeButtons.add(existing);
+        continue;
+      }
+      if (existing && typeof existing.remove === 'function') {
+        existing.remove();
+      }
+
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'tg-ctx-jump-btn';
+      btn.setAttribute(ROOT_ATTR, JUMP_ROOT_VALUE);
+      btn.setAttribute('data-tg-ctx-jump', '1');
+      btn.setAttribute('aria-label', '在上下文视图中定位该回复');
+      const jumpTitle = '在上下文视图中定位该回复';
+      btn.title = jumpTitle;
+      btn.setAttribute('title', jumpTitle);
+
+      const iconWrap = makeEl('span', 'tg-ctx-jump-icon');
+      const iconSvg = makeSvgIcon('context', 12);
+      if (iconSvg) iconWrap.appendChild(iconSvg);
+      btn.appendChild(iconWrap);
+
+      btn.addEventListener('click', (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+        const fiberStep = readStepIndexFromNodeFiber(respNode);
+        if (fiberStep !== null) {
+          focusStepInContext(fiberStep, 'browser');
+          return;
+        }
+        const curList = listFocusedAgentResponses(focusedChatContainer, focusedOverview);
+        const curIdx = curList.indexOf(respNode);
+        const ordinal = curIdx >= 0 ? curIdx : idx;
+        focusStepInContext(-(ordinal + 1), 'browser');
+      });
+
+      respNode.appendChild(btn);
+      activeButtons.add(btn);
+      mountedJumpButtons.add(btn);
+    }
+
+    for (const btn of Array.from(mountedJumpButtons)) {
+      if (!activeButtons.has(btn) || !isNodeConnected(btn)) {
+        if (btn && typeof btn.remove === 'function') btn.remove();
+        mountedJumpButtons.delete(btn);
+      }
+    }
+    for (const orphan of queryAllCandidates(doc, '[' + ROOT_ATTR + '="' + JUMP_ROOT_VALUE + '"]')) {
+      if (!activeButtons.has(orphan) && typeof orphan.remove === 'function') {
+        orphan.remove();
+      }
+    }
+  }
+
+  /* ==========================================================================
+   * 输入框旁极简触发按钮与居中 ContextModal 浮层
+   * ========================================================================== */
+
+  function unmountModalTrigger() {
+    if (modalTriggerEl && typeof modalTriggerEl.remove === 'function') {
+      modalTriggerEl.remove();
+    }
+    modalTriggerEl = null;
+    const doc = getDoc();
+    if (doc) {
+      for (const orphan of queryAllCandidates(doc, '[' + ROOT_ATTR + '="' + MODAL_TRIGGER_ROOT_VALUE + '"]')) {
+        if (orphan && typeof orphan.remove === 'function') orphan.remove();
+      }
+    }
+  }
+
+  function findComposerCardForFocusedPane(doc, focusedChatContainer, focusedHost, focusedOverview) {
+    if (!doc) return null;
+    const filterFn = (el) => (
+      el &&
+      (!overlayEl || !isDescendantOrSelf(overlayEl, el)) &&
+      (!modalHostEl || !isDescendantOrSelf(modalHostEl, el)) &&
+      (!focusedOverview || !isDescendantOrSelf(focusedOverview, el))
+    );
+    if (focusedChatContainer) {
+      const inChat = queryAllCandidates(focusedChatContainer, '.surface-composer-card').filter(filterFn);
+      if (inChat.length > 0) return inChat[0];
+    }
+    if (focusedHost) {
+      const inHost = queryAllCandidates(focusedHost, '.surface-composer-card').filter(filterFn);
+      if (inHost.length > 0) return inHost[0];
+    }
+    if (!hasSplitPanes(doc)) {
+      const globalCards = queryAllCandidates(doc, '.surface-composer-card').filter(filterFn);
+      return globalCards[0] || null;
+    }
+    return null;
+  }
+
+  function syncModalTrigger(doc, focusedChatContainer, focusedHost, focusedOverview) {
+    if (!doc || !settingsState.enabled || !currentConversationId || !shouldShowModalTrigger()) {
+      unmountModalTrigger();
+      return;
+    }
+    const composerCard = findComposerCardForFocusedPane(doc, focusedChatContainer, focusedHost, focusedOverview);
+    if (!composerCard) {
+      unmountModalTrigger();
+      return;
+    }
+
+    const triggerTitle = '打开上下文快捷视图 (' + settingsState.contextModalShortcut + ')';
+    if (!modalTriggerEl) {
+      const existing = typeof composerCard.querySelector === 'function'
+        ? composerCard.querySelector('[' + ROOT_ATTR + '="' + MODAL_TRIGGER_ROOT_VALUE + '"]')
+        : null;
+      if (existing && typeof existing.remove === 'function') {
+        existing.remove();
+      }
+      modalTriggerEl = doc.createElement('button');
+      modalTriggerEl.type = 'button';
+      modalTriggerEl.className = 'tg-ctx-modal-trigger';
+      modalTriggerEl.setAttribute(ROOT_ATTR, MODAL_TRIGGER_ROOT_VALUE);
+      modalTriggerEl.setAttribute('data-tg-ctx-modal-trigger', '1');
+      modalTriggerEl.setAttribute('aria-label', '打开上下文快捷视图');
+      const iconSvg = makeSvgIcon('context', 13);
+      if (iconSvg) modalTriggerEl.appendChild(iconSvg);
+      modalTriggerEl.addEventListener('click', (ev) => {
+        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+        openContextModal();
+      });
+    }
+
+    if (modalTriggerEl.title !== triggerTitle) {
+      modalTriggerEl.title = triggerTitle;
+      modalTriggerEl.setAttribute('title', triggerTitle);
+    }
+
+    for (const orphan of queryAllCandidates(doc, '[' + ROOT_ATTR + '="' + MODAL_TRIGGER_ROOT_VALUE + '"]')) {
+      if (orphan !== modalTriggerEl && typeof orphan.remove === 'function') {
+        orphan.remove();
+      }
+    }
+
+    if (modalTriggerEl.parentNode !== composerCard) {
+      composerCard.appendChild(modalTriggerEl);
+    }
+  }
+
+  function closeContextModal() {
+    closeModalPreviewDrawer();
+    modalOpen = false;
+    if (modalContextHandle) {
+      const h = modalContextHandle;
+      modalContextHandle = null;
+      try {
+        h.unmount();
+      } catch {
+        // 忽略浮层视图卸载异常
+      }
+    }
+    if (modalHostEl && typeof modalHostEl.remove === 'function') {
+      modalHostEl.remove();
+    }
+    modalHostEl = null;
+    modalShadowRoot = null;
+    modalBackdropEl = null;
+    modalDialogEl = null;
+    modalShortcutEl = null;
+    modalOpenTabBtn = null;
+    modalContextPaneEl = null;
+    modalDrawerBackdropEl = null;
+    modalDrawerEl = null;
+    const doc = getDoc();
+    if (doc) {
+      for (const orphan of queryAllCandidates(doc, '[' + ROOT_ATTR + '="' + MODAL_ROOT_VALUE + '"]')) {
+        if (orphan && typeof orphan.remove === 'function') orphan.remove();
+      }
+    }
+  }
+
+  function openContextModal() {
+    if (disposed || !settingsState.enabled || !currentConversationId) return;
+    const doc = getDoc();
+    if (!doc) return;
+    const mountParent = doc.body || doc.documentElement;
+    if (!mountParent) return;
+
+    if (modalOpen && modalHostEl && modalContextHandle) {
+      syncOverlayTheme();
+      if (modalShortcutEl) modalShortcutEl.textContent = settingsState.contextModalShortcut;
+      if (modalOpenTabBtn) setElementVisible(modalOpenTabBtn, shouldShowContextTab(), 'inline-flex');
+      return;
+    }
+
+    closeContextModal();
+
+    modalHostEl = doc.createElement('div');
+    modalHostEl.className = 'tg-ctx-modal-host';
+    modalHostEl.setAttribute(ROOT_ATTR, MODAL_ROOT_VALUE);
+    modalHostEl.setAttribute('data-testid', 'tg-ctx-modal-host');
+    modalHostEl.setAttribute('data-theme', detectHostTheme());
+
+    modalShadowRoot = typeof modalHostEl.attachShadow === 'function'
+      ? modalHostEl.attachShadow({ mode: 'open' })
+      : modalHostEl;
+
+    const shadowStyle = doc.createElement('style');
+    shadowStyle.textContent = SESSION_VIEWS_CSS || FALLBACK_SHADOW_CSS;
+    modalShadowRoot.appendChild(shadowStyle);
+
+    modalBackdropEl = makeEl('div', 'tg-ctx-modal-backdrop');
+    modalBackdropEl.addEventListener('click', (ev) => {
+      if (ev && ev.target === modalBackdropEl) {
+        closeContextModal();
+      }
+    });
+
+    modalDialogEl = makeEl('div', 'tg-ctx-modal-dialog');
+    modalDialogEl.setAttribute('role', 'dialog');
+    modalDialogEl.setAttribute('aria-modal', 'true');
+    modalDialogEl.setAttribute('aria-label', '上下文快捷视图');
+
+    const head = makeEl('div', 'tg-ctx-modal-head');
+    const titleWrap = makeEl('div', 'tg-ctx-modal-title-wrap');
+    const iconSvg = makeSvgIcon('context', 14);
+    if (iconSvg) titleWrap.appendChild(iconSvg);
+    titleWrap.appendChild(makeEl('h2', 'tg-ctx-modal-title', '上下文快捷视图'));
+    modalShortcutEl = makeEl('span', 'tg-ctx-modal-shortcut', settingsState.contextModalShortcut);
+    titleWrap.appendChild(modalShortcutEl);
+    head.appendChild(titleWrap);
+
+    const actions = makeEl('div', 'tg-ctx-modal-actions');
+    modalOpenTabBtn = makeEl('button', 'tg-ctx-modal-action-btn', '在完整页签中打开');
+    modalOpenTabBtn.type = 'button';
+    modalOpenTabBtn.setAttribute('data-tg-ctx-modal-action', 'open-tab');
+    setElementVisible(modalOpenTabBtn, shouldShowContextTab(), 'inline-flex');
+    modalOpenTabBtn.addEventListener('click', () => {
+      closeContextModal();
+      setActiveTab('context');
+    });
+    actions.appendChild(modalOpenTabBtn);
+
+    const closeBtn = makeEl('button', 'tg-ctx-modal-close');
+    closeBtn.type = 'button';
+    closeBtn.setAttribute('aria-label', '关闭上下文浮层');
+    closeBtn.setAttribute('data-tg-ctx-modal-action', 'close');
+    const closeSvg = makeSvgIcon('close', 14);
+    if (closeSvg) closeBtn.appendChild(closeSvg);
+    closeBtn.addEventListener('click', () => {
+      closeContextModal();
+    });
+    actions.appendChild(closeBtn);
+    head.appendChild(actions);
+
+    const body = makeEl('div', 'tg-ctx-modal-body');
+    const shell = makeEl('div', 'tg-views-shell');
+    const main = makeEl('div', 'tg-views-main');
+    modalContextPaneEl = makeEl('div', 'tg-views-pane');
+    modalContextPaneEl.setAttribute('data-tg-pane', 'context');
+    main.appendChild(modalContextPaneEl);
+
+    modalDrawerBackdropEl = makeEl('div', 'tg-drawer-backdrop');
+    setElementVisible(modalDrawerBackdropEl, false);
+    modalDrawerBackdropEl.addEventListener('click', () => {
+      closeModalPreviewDrawer();
+    });
+
+    modalDrawerEl = makeEl('aside', 'tg-drawer');
+    modalDrawerEl.setAttribute('aria-label', '详情预览抽屉');
+    setElementVisible(modalDrawerEl, false);
+
+    shell.appendChild(main);
+    shell.appendChild(modalDrawerBackdropEl);
+    shell.appendChild(modalDrawerEl);
+    body.appendChild(shell);
+
+    modalDialogEl.appendChild(head);
+    modalDialogEl.appendChild(body);
+    modalBackdropEl.appendChild(modalDialogEl);
+    modalShadowRoot.appendChild(modalBackdropEl);
+    mountParent.appendChild(modalHostEl);
+
+    modalOpen = true;
+    modalContextHandle = mountSessionContextView(modalContextPaneEl, {
+      callHost: callHostForContext,
+      conversationId: currentConversationId,
+      workspaceRoot: currentWorkspaceRoot || undefined,
+      initialGranularity: settingsState.defaultTimelineGranularity,
+      initialMode: settingsState.defaultTimelineMode,
+      overviewAutoSteps: settingsState.overviewAutoSteps,
+      defaultDeltaBase: settingsState.defaultDeltaBase,
+      defaultToolSort: settingsState.defaultToolSort,
+      defaultFileSort: settingsState.defaultFileSort,
+      onOpenPreview: (req) => openPreviewDrawer(req, 'modal'),
+      onSwitchTab: (tab) => {
+        closeContextModal();
+        setActiveTab(tab);
+      },
+      onBadgeUpdate: handleBadgeUpdate
+    });
+
+    const selfLive = liveMap.get(currentConversationId) || null;
+    if (selfLive && typeof modalContextHandle.notifyLiveUpdate === 'function') {
+      try {
+        modalContextHandle.notifyLiveUpdate(selfLive);
+      } catch {
+        // Fail-Open：忽略浮层视图实时更新异常
+      }
+    }
   }
 
   function resetBadgeForConversation(convId) {
@@ -2615,19 +4792,83 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     return true;
   }
 
+  function resolveFocusedChatContainer(doc, focusedHost, focusedOverview) {
+    if (!doc) return null;
+    if (focusedHost) {
+      const directChildren = focusedHost.children && typeof focusedHost.children.length === 'number'
+        ? Array.from(focusedHost.children)
+        : [];
+      const nonOverview = directChildren.filter((c) => (
+        c &&
+        c.nodeType === 1 &&
+        (!focusedOverview || (c !== focusedOverview && !isDescendantOrSelf(c, focusedOverview))) &&
+        !c.hasAttribute?.(ROOT_ATTR)
+      ));
+      if (nonOverview.length === 1) return nonOverview[0];
+      if (typeof focusedHost.querySelector === 'function') {
+        const pane = focusedHost.querySelector('[data-testid="chat-main-pane"]') ||
+          focusedHost.querySelector('[data-testid="message-list"]');
+        if (pane && (!focusedOverview || !isDescendantOrSelf(focusedOverview, pane))) {
+          return pane;
+        }
+      }
+      return focusedHost;
+    }
+    if (!hasSplitPanes(doc)) {
+      return (
+        (typeof doc.querySelector === 'function' && (
+          doc.querySelector('[data-testid="chat-main-pane"]') ||
+          doc.querySelector('[data-testid="message-list"]') ||
+          doc.querySelector('#root')
+        )) ||
+        doc.body ||
+        null
+      );
+    }
+    const ref = getActiveInteractionRef(doc) || (activeAnchorEl && isNodeConnected(activeAnchorEl) ? activeAnchorEl : null);
+    if (ref && typeof ref.closest === 'function') {
+      const pane = ref.closest('[data-testid="chat-main-pane"]');
+      if (pane) return pane;
+    }
+    return null;
+  }
+
+  function syncContextHandlesWithSettings(patch) {
+    if (!patch || typeof patch !== 'object' || Object.keys(patch).length === 0) return;
+    if (contextHandle && typeof contextHandle.applySettings === 'function') {
+      try {
+        contextHandle.applySettings(patch);
+      } catch {
+        // Fail-Open：忽略视图设置同步异常
+      }
+    }
+    if (modalOpen && modalContextHandle && typeof modalContextHandle.applySettings === 'function') {
+      try {
+        modalContextHandle.applySettings(patch);
+      } catch {
+        // Fail-Open：忽略浮层设置同步异常
+      }
+    }
+  }
+
   function syncSessionTabs(rawSettingsOverride) {
     if (disposed) return;
+    const prevSettings = settingsState;
     settingsState = readInsightsSettingsFromClient(rawSettingsOverride);
+    const changedContextPatch = diffContextViewSettingsPatch(prevSettings, settingsState);
 
     const pathname = typeof location !== 'undefined' ? String(location.pathname || '') : '';
     let nextConvId = extractConversationId(pathname);
     const doc = getDoc();
+    let focusedHost = null;
+    let focusedOverview = null;
+
     if (doc && hasSplitPanes(doc)) {
       const connectedAnchor = activeAnchorEl && isNodeConnected(activeAnchorEl) ? activeAnchorEl : null;
       const paneRef = getActiveInteractionRef(doc) || connectedAnchor;
       const hostCandidates = queryAllCandidates(doc, '[data-testid="overview-panel-host"]');
       const overviewCandidates = queryAllCandidates(doc, '[data-testid="overview-panel"]');
-      const focusedHost = pickBestSplitCandidate(
+      focusedHost = pickBestSplitCandidate(
         hostCandidates,
         paneRef,
         activeOverviewHostEl
@@ -2639,7 +4880,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       const eligibleOverviews = focusedHost
         ? overviewCandidates.filter((ov) => !isOverviewBelongingToOtherHost(ov, focusedHost, hostCandidates))
         : overviewCandidates;
-      const focusedOverview = hostOverview || pickBestSplitCandidate(
+      focusedOverview = hostOverview || pickBestSplitCandidate(
         eligibleOverviews,
         paneRef,
         activeOverviewPanelEl
@@ -2684,8 +4925,16 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       if (activeOverviewPanelEl && !isNodeConnected(activeOverviewPanelEl)) {
         activeOverviewPanelEl = null;
       }
+      focusedHost = typeof doc.querySelector === 'function'
+        ? doc.querySelector('[data-testid="overview-panel-host"]')
+        : null;
+      focusedOverview = typeof doc.querySelector === 'function'
+        ? doc.querySelector('[data-testid="overview-panel"]')
+        : null;
     }
+
     const convChanged = nextConvId !== currentConversationId;
+    const focusedChatContainer = resolveFocusedChatContainer(doc, focusedHost, focusedOverview);
 
     if (!settingsState.enabled || !nextConvId) {
       if (convChanged) {
@@ -2693,7 +4942,13 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
         currentWorkspaceRoot = '';
         resetBadgeForConversation(nextConvId);
       }
+      pendingPostNavIntent = null;
+      pendingSectionFocus = null;
       activeTab = 'chat';
+      closeContextModal();
+      unmountOverviewCard();
+      cleanupContextJumpButtons(doc);
+      unmountModalTrigger();
       unmountTabbar();
       unmountOverlay();
       return;
@@ -2702,26 +4957,65 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     ensureStyleInjected();
     ensureReduxSubscription();
 
+    let openModalAfterSync = false;
     if (convChanged) {
       currentConversationId = nextConvId;
       currentWorkspaceRoot = resolveLiveWorkspaceRoot(nextConvId);
       closePreviewDrawer();
+      closeContextModal();
       resetBadgeForConversation(nextConvId);
-      if (settingsState.resetTabOnConversationChange) {
-        activeTab = 'chat';
+
+      const hasValidNavIntent = Boolean(
+        pendingPostNavIntent &&
+        pendingPostNavIntent.targetConvId === nextConvId &&
+        Date.now() <= pendingPostNavIntent.expiresAt
+      );
+      if (hasValidNavIntent) {
+        const intentMode = pendingPostNavIntent.mode;
+        pendingPostNavIntent = null;
+        if (intentMode === 'tab' && shouldShowContextTab()) {
+          activeTab = 'context';
+        } else {
+          activeTab = 'chat';
+          openModalAfterSync = true;
+        }
+      } else {
+        pendingPostNavIntent = null;
+        pendingSectionFocus = null;
+        if (settingsState.resetTabOnConversationChange) {
+          activeTab = 'chat';
+        }
       }
+
       if (liveMap.size > 0) {
         const stats = computeFamilyLiveStats(liveMap, currentConversationId);
         badgeState.liveFamilyCount = stats.familyCount;
         badgeState.liveRunningCount = stats.runningCount;
         lastFamilySignature = stats.signature;
       }
+      if (!shouldShowContextTab() && activeTab === 'context') {
+        activeTab = 'chat';
+        closeOverlayDrawer();
+      }
       if (!shouldShowFleetTab() && activeTab === 'fleet') {
         activeTab = 'chat';
+        closeOverlayDrawer();
       }
     } else {
       const ws = resolveLiveWorkspaceRoot(currentConversationId);
       if (ws) currentWorkspaceRoot = ws;
+      if (!shouldShowContextTab() && activeTab === 'context') {
+        activeTab = 'chat';
+        closeOverlayDrawer();
+      }
+      if (!shouldShowFleetTab() && activeTab === 'fleet') {
+        activeTab = 'chat';
+        closeOverlayDrawer();
+      }
+    }
+
+    if (changedContextPatch) {
+      syncContextHandlesWithSettings(changedContextPatch);
     }
 
     ensureTabbarMounted();
@@ -2737,12 +5031,74 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       overlayEl.style.display = 'flex';
       mountOrUpdateActiveView();
     }
+
+    if (modalOpen) {
+      if (prevSettings.contextPlacement !== 'hide' && settingsState.contextPlacement === 'hide') {
+        closeContextModal();
+      } else {
+        if (modalShortcutEl) modalShortcutEl.textContent = settingsState.contextModalShortcut;
+        if (modalOpenTabBtn) setElementVisible(modalOpenTabBtn, shouldShowContextTab(), 'inline-flex');
+      }
+    }
+
+    syncOverviewCard(doc, focusedOverview);
+    if (prevSettings.fleetTabVisibility !== settingsState.fleetTabVisibility && ovCardEl && ovCardConvId === currentConversationId) {
+      renderOverviewCard();
+    }
+    syncContextJumpButtons(doc, focusedChatContainer, focusedOverview);
+    syncModalTrigger(doc, focusedChatContainer, focusedHost, focusedOverview);
+
+    if (openModalAfterSync) {
+      openContextModal();
+    }
+  }
+
+  function handleEscapeKey(event) {
+    if (disposed || !event || event.key !== 'Escape') return false;
+    if (lastHandledEscapeEvent === event) return true;
+    if (modalDrawerOpen) {
+      lastHandledEscapeEvent = event;
+      closeModalPreviewDrawer();
+      return true;
+    }
+    if (modalOpen) {
+      lastHandledEscapeEvent = event;
+      closeContextModal();
+      return true;
+    }
+    if (drawerOpen && activeTab !== 'chat') {
+      lastHandledEscapeEvent = event;
+      closeOverlayDrawer();
+      return true;
+    }
+    return false;
+  }
+
+  function onDocumentKeyDown(event) {
+    if (disposed || !event) return;
+    if (event.key === 'Escape') {
+      if (handleEscapeKey(event)) {
+        if (typeof event.preventDefault === 'function') event.preventDefault();
+        if (typeof event.stopPropagation === 'function') event.stopPropagation();
+      }
+      return;
+    }
+    if (!settingsState.enabled || !currentConversationId || (!shouldShowModalTrigger() && !modalOpen)) return;
+    const parsed = parseModalShortcut(settingsState.contextModalShortcut);
+    if (parsed && matchesModalShortcut(event, parsed)) {
+      if (typeof event.preventDefault === 'function') event.preventDefault();
+      if (typeof event.stopPropagation === 'function') event.stopPropagation();
+      if (modalOpen) {
+        closeContextModal();
+      } else {
+        openContextModal();
+      }
+    }
   }
 
   function onWindowKeyDown(event) {
-    if (disposed || !drawerOpen || !event || event.key !== 'Escape') return;
-    if (activeTab === 'chat') return;
-    closePreviewDrawer();
+    if (disposed || !event || event.key !== 'Escape') return;
+    handleEscapeKey(event);
   }
 
   function onWindowResize() {
@@ -2771,6 +5127,43 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     return false;
   }
 
+  function isInsideContextModal(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (modalHostEl && (node === modalHostEl || isDescendantOrSelf(modalHostEl, node))) {
+      return true;
+    }
+    let cur = node;
+    let hops = 0;
+    while (cur && hops < 64) {
+      if (typeof cur.getAttribute === 'function' && cur.getAttribute(ROOT_ATTR) === MODAL_ROOT_VALUE) {
+        return true;
+      }
+      cur = cur.parentNode || cur.host || null;
+      hops += 1;
+    }
+    return false;
+  }
+
+  function isOwnSessionTabsNode(node) {
+    if (!node || typeof node !== 'object') return false;
+    if (
+      (styleEl && isDescendantOrSelf(styleEl, node)) ||
+      (ovCardEl && isDescendantOrSelf(ovCardEl, node)) ||
+      (modalTriggerEl && isDescendantOrSelf(modalTriggerEl, node)) ||
+      (modalHostEl && isDescendantOrSelf(modalHostEl, node))
+    ) {
+      return true;
+    }
+    for (const btn of mountedJumpButtons) {
+      if (btn && isDescendantOrSelf(btn, node)) return true;
+    }
+    return false;
+  }
+
+  const ownNodesCompositeMatcher = {
+    contains: (node) => isOwnSessionTabsNode(node)
+  };
+
   function isEventInsideOverlay(event) {
     if (!overlayEl || !event) return false;
     const target = event.target;
@@ -2791,10 +5184,20 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   }
 
   function isOwnTabbarTarget(node) {
-    return Boolean(
+    if (
       (tabbarEl && isDescendantOrSelf(tabbarEl, node)) ||
-      (fallbackBarEl && isDescendantOrSelf(fallbackBarEl, node))
-    );
+      (fallbackBarEl && isDescendantOrSelf(fallbackBarEl, node)) ||
+      (ovCardEl && isDescendantOrSelf(ovCardEl, node)) ||
+      (modalTriggerEl && isDescendantOrSelf(modalTriggerEl, node))
+    ) {
+      return true;
+    }
+    for (const btn of mountedJumpButtons) {
+      if (btn && isDescendantOrSelf(btn, node)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function isRefUniquelyScopedInList(candidates, refNode) {
@@ -2843,6 +5246,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     if (overlayEl && isDescendantOrSelf(overlayEl, event.target)) return;
     if (isOwnTabbarTarget(event.target)) return;
     if (isInsideDevServersModal(event.target)) return;
+    if (isInsideContextModal(event.target)) return;
     const doc = getDoc();
     if (doc && hasSplitPanes(doc)) {
       if (!isTargetScopedToAnySplitPane(doc, event.target)) return;
@@ -2883,10 +5287,16 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     detachPlacementResizeObserver();
     contextPendingRefresh = false;
     fleetPendingRefresh = false;
+    pendingSectionFocus = null;
+    pendingPostNavIntent = null;
     detachReduxSubscription();
     if (copyFeedbackTimer) {
       clearTimeout(copyFeedbackTimer);
       copyFeedbackTimer = null;
+    }
+    if (ovCardThrottleTimer) {
+      clearTimeout(ovCardThrottleTimer);
+      ovCardThrottleTimer = null;
     }
 
     if (themeObserver && typeof themeObserver.disconnect === 'function') {
@@ -2919,12 +5329,14 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     if (docForCleanup && typeof docForCleanup.removeEventListener === 'function') {
       docForCleanup.removeEventListener('pointerdown', onDocumentInteract, true);
       docForCleanup.removeEventListener('focusin', onDocumentInteract, true);
+      docForCleanup.removeEventListener('keydown', onDocumentKeyDown, true);
     }
     lastActiveInteractionEl = null;
     activeAnchorEl = null;
     activeOverviewHostEl = null;
     activeOverviewPanelEl = null;
     internalDragActive = false;
+    lastHandledEscapeEvent = null;
 
     if (typeof unsubHostEvents === 'function') {
       try {
@@ -2935,6 +5347,10 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       unsubHostEvents = null;
     }
 
+    closeContextModal();
+    unmountOverviewCard();
+    cleanupContextJumpButtons(docForCleanup);
+    unmountModalTrigger();
     unmountOverlay();
     unmountTabbar();
     tabBarControls.primary = null;
@@ -2950,7 +5366,14 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     const doc = getDoc();
     if (doc && typeof doc.querySelectorAll === 'function') {
       const orphans = doc.querySelectorAll(
-        '[' + ROOT_ATTR + '="' + TABBAR_ROOT_VALUE + '"], [' + ROOT_ATTR + '="' + FALLBACK_ROOT_VALUE + '"], [' + ROOT_ATTR + '="' + OVERLAY_ROOT_VALUE + '"], style[' + STYLE_ATTR + '="' + STYLE_VALUE + '"]'
+        '[' + ROOT_ATTR + '="' + TABBAR_ROOT_VALUE + '"], ' +
+        '[' + ROOT_ATTR + '="' + FALLBACK_ROOT_VALUE + '"], ' +
+        '[' + ROOT_ATTR + '="' + OVERLAY_ROOT_VALUE + '"], ' +
+        '[' + ROOT_ATTR + '="' + OVCARD_ROOT_VALUE + '"], ' +
+        '[' + ROOT_ATTR + '="' + JUMP_ROOT_VALUE + '"], ' +
+        '[' + ROOT_ATTR + '="' + MODAL_TRIGGER_ROOT_VALUE + '"], ' +
+        '[' + ROOT_ATTR + '="' + MODAL_ROOT_VALUE + '"], ' +
+        'style[' + STYLE_ATTR + '="' + STYLE_VALUE + '"]'
       );
       for (const node of orphans) {
         if (node && typeof node.remove === 'function') node.remove();
@@ -2969,6 +5392,8 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     }
 
     liveMap.clear();
+    sessionDataCache.clear();
+    agentInspectorSectionStates.clear();
     if (native.sessionTabs && native.sessionTabs.version === VERSION) {
       native.sessionTabs.active = false;
       delete native.sessionTabs;
@@ -2982,7 +5407,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     trackNativeUnsub(native.registerOwnNode(() => tabbarEl));
     trackNativeUnsub(native.registerOwnNode(() => fallbackBarEl));
     trackNativeUnsub(native.registerOwnNode(() => overlayEl));
-    trackNativeUnsub(native.registerOwnNode(() => styleEl));
+    trackNativeUnsub(native.registerOwnNode(() => ownNodesCompositeMatcher));
   }
   if (typeof native.registerSync === 'function') {
     trackNativeUnsub(native.registerSync(syncSessionTabs));
@@ -2998,23 +5423,32 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
         ? payload
         : (eventName && typeof eventName === 'object' ? eventName.payload : null);
       if (name === 'settings-changed') {
-        settingsState = readInsightsSettingsFromClient(data);
-        if (!shouldShowFleetTab() && activeTab === 'fleet') {
-          activeTab = 'chat';
-        }
         syncSessionTabs(data);
         return;
       }
       if (name === 'insights-updated') {
+        if (currentConversationId) {
+          sessionDataCache.delete(currentConversationId);
+        }
         if (activeTab === 'context' && contextHandle && typeof contextHandle.refresh === 'function') {
           void contextHandle.refresh();
         } else if (contextHandle && contextMountedConvId === currentConversationId) {
           contextPendingRefresh = true;
         }
+        if (modalOpen && modalContextHandle && typeof modalContextHandle.refresh === 'function') {
+          void modalContextHandle.refresh();
+        }
         if (activeTab === 'fleet' && fleetHandle && typeof fleetHandle.refresh === 'function') {
           void fleetHandle.refresh();
         } else if (fleetHandle && fleetMountedConvId === currentConversationId) {
           fleetPendingRefresh = true;
+        }
+        if (shouldShowOverviewCard() && ovCardEl && ovCardConvId === currentConversationId) {
+          ovCardDirty = true;
+          if (!ovCardLoading) {
+            ovCardDirty = false;
+            void refreshOverviewCard();
+          }
         }
       }
     });
@@ -3033,6 +5467,7 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
   if (doc && typeof doc.addEventListener === 'function') {
     doc.addEventListener('pointerdown', onDocumentInteract, true);
     doc.addEventListener('focusin', onDocumentInteract, true);
+    doc.addEventListener('keydown', onDocumentKeyDown, true);
   }
   if (typeof MutationObserver === 'function' && doc && doc.documentElement) {
     themeObserver = new MutationObserver(() => {
@@ -3063,6 +5498,9 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
     getCurrentConversationId: () => currentConversationId,
     openPreviewDrawer,
     closePreviewDrawer,
+    openContextModal,
+    closeContextModal,
+    focusStepInContext,
     getMode: () => tabbarMode,
     getState: () => ({
       active: !disposed,
@@ -3071,6 +5509,8 @@ import { mountSessionFleetView } from '../ui/session-fleet-view.ts';
       tabbarMode,
       overlayMode,
       drawerOpen,
+      modalOpen,
+      contextPlacement: settingsState.contextPlacement,
       reduxSubscribed: Boolean(reduxUnsubscribe),
       badge: {
         ctxFillPct: badgeState.ctxFillPct,

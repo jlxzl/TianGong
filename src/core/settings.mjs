@@ -116,8 +116,36 @@ const VALID_AUTO_OVERVIEW_STEPS = new Set(AUTO_OVERVIEW_STEPS_OPTIONS);
 const VALID_DELTA_BASES = new Set(DELTA_BASE_MODES);
 const VALID_TOOL_SORTS = new Set(TOOL_SORT_MODES);
 const VALID_FILE_SORTS = new Set(FILE_SORT_MODES);
-const MODAL_SHORTCUT_REGEX = /^(?:(?:Ctrl|Alt|Shift|Meta)\+){1,3}[A-Za-z0-9]$/;
+const MODAL_SHORTCUT_MOD_MAP = {
+  ctrl: 'Ctrl',
+  alt: 'Alt',
+  shift: 'Shift',
+  meta: 'Meta'
+};
 const REPO_SLUG_REGEX = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+
+/**
+ * 规范化并校验模态框快捷键（2~4 段，1~3 个不重复修饰键 + 单字母/数字主键）
+ */
+function sanitizeModalShortcut(raw, fallback) {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  const parts = trimmed.split('+').map((p) => p.trim());
+  if (parts.length < 2 || parts.length > 4) return fallback;
+  const keyToken = parts[parts.length - 1];
+  if (!/^[A-Za-z0-9]$/.test(keyToken)) return fallback;
+  const seen = new Set();
+  const mods = [];
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const canonical = MODAL_SHORTCUT_MOD_MAP[parts[i].toLowerCase()];
+    if (!canonical) return fallback;
+    seen.add(canonical);
+    mods.push(canonical);
+  }
+  if (seen.size !== parts.length - 1) return fallback;
+  return `${mods.join('+')}+${keyToken.toUpperCase()}`;
+}
 
 export function getPluginDataDir(overrideDir) {
   if (overrideDir && typeof overrideDir === 'string') return overrideDir;
@@ -317,9 +345,7 @@ export function sanitizeSettings(raw) {
           ? ins.defaultFileSort
           : dins.defaultFileSort,
         contextJumpEnabled: toBool(ins.contextJumpEnabled, dins.contextJumpEnabled),
-        contextModalShortcut: typeof ins.contextModalShortcut === 'string' && MODAL_SHORTCUT_REGEX.test(ins.contextModalShortcut.trim())
-          ? ins.contextModalShortcut.trim()
-          : dins.contextModalShortcut
+        contextModalShortcut: sanitizeModalShortcut(ins.contextModalShortcut, dins.contextModalShortcut)
       }
     }
   };

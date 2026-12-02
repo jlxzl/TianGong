@@ -416,7 +416,26 @@ export function createCdpBridge(options = {}) {
           : 'turn',
         defaultTimelineMode: typeof ins.defaultTimelineMode === 'string' && ins.defaultTimelineMode
           ? ins.defaultTimelineMode
-          : 'total'
+          : 'total',
+        contextPlacement: typeof ins.contextPlacement === 'string' && ins.contextPlacement
+          ? ins.contextPlacement
+          : 'all',
+        overviewAutoSteps: typeof ins.overviewAutoSteps === 'number' && Number.isFinite(ins.overviewAutoSteps) && ins.overviewAutoSteps >= 0
+          ? Math.floor(ins.overviewAutoSteps)
+          : 200,
+        defaultDeltaBase: typeof ins.defaultDeltaBase === 'string' && ins.defaultDeltaBase
+          ? ins.defaultDeltaBase
+          : 'turn',
+        defaultToolSort: typeof ins.defaultToolSort === 'string' && ins.defaultToolSort
+          ? ins.defaultToolSort
+          : 'size',
+        defaultFileSort: typeof ins.defaultFileSort === 'string' && ins.defaultFileSort
+          ? ins.defaultFileSort
+          : 'count',
+        contextJumpEnabled: ins.contextJumpEnabled !== false,
+        contextModalShortcut: typeof ins.contextModalShortcut === 'string' && ins.contextModalShortcut.trim()
+          ? ins.contextModalShortcut.trim()
+          : 'Ctrl+Shift+K'
       }
     };
   }

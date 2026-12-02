@@ -779,10 +779,19 @@ fieldset.card > legend {
   color: var(--text-secondary);
 }
 
+.hint.is-error {
+  color: var(--danger);
+}
+
 .numeric-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
   gap: 0.65rem;
+}
+
+.numeric-grid.insights-options-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  align-items: start;
 }
 
 .field-col {
@@ -790,6 +799,10 @@ fieldset.card > legend {
   flex-direction: column;
   gap: 0.25rem;
   min-inline-size: 0;
+}
+
+.field-col .hint {
+  line-height: 1.4;
 }
 
 .field-col label {
@@ -813,7 +826,9 @@ select {
 }
 
 input:user-invalid,
-select:user-invalid {
+select:user-invalid,
+input.is-invalid,
+input[aria-invalid="true"] {
   border-color: var(--danger);
 }
 

@@ -5023,3 +5023,621 @@ mark.tg-ctx-find-mark.is-current {
     animation: none;
   }
 }
+
+/* ============================================================================
+ * 6. 轻量 Overview 上下文卡、聊天 Jump 按钮、输入框触发器与居中 ContextModal 样式
+ * ============================================================================ */
+
+.tg-ctx-ovcard {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0;
+  padding: 6px 8px;
+  border-radius: 9px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: color-mix(in srgb, var(--tg-v-secondary) 55%, var(--tg-v-card));
+  color: var(--tg-v-fg);
+  font-family: var(--tg-v-sans);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.tg-ctx-ovcard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  min-inline-size: 0;
+}
+
+.tg-ctx-ovcard-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.tg-ctx-ovcard-toggle:hover {
+  background: color-mix(in srgb, var(--tg-v-fg) 6%, transparent);
+}
+
+.tg-ctx-ovcard-toggle:focus-visible,
+.tg-ctx-ovcard-icon-btn:focus-visible,
+.tg-ctx-ovcard-quick-btn:focus-visible,
+.tg-ctx-ovcard-expand-btn:focus-visible,
+.tg-ctx-jump-btn:focus-visible,
+.tg-ctx-modal-trigger:focus-visible,
+.tg-ctx-modal-action-btn:focus-visible,
+.tg-ctx-modal-close:focus-visible {
+  outline: 2px solid var(--tg-v-ring);
+  outline-offset: 1px;
+}
+
+.tg-ctx-ovcard-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 12px;
+  block-size: 12px;
+  color: var(--tg-v-muted);
+  transition: transform 0.14s ease;
+  flex: none;
+}
+
+.tg-ctx-ovcard.tg-ctx-is-folded .tg-ctx-ovcard-chevron {
+  transform: rotate(-90deg);
+}
+
+.tg-ctx-ovcard-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-inline-size: 0;
+}
+
+.tg-ctx-ovcard-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--tg-v-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-ctx-ovcard-pct {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: color-mix(in srgb, var(--tg-v-primary) 13%, transparent);
+  color: var(--tg-v-primary);
+}
+
+.tg-ctx-ovcard-drop-dot {
+  display: inline-block;
+  inline-size: 6px;
+  block-size: 6px;
+  border-radius: 999px;
+  background: var(--tg-v-error);
+  flex: none;
+}
+
+.tg-ctx-ovcard-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.tg-ctx-ovcard-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 22px;
+  block-size: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tg-v-muted);
+  cursor: pointer;
+}
+
+.tg-ctx-ovcard-icon-btn:hover {
+  background: color-mix(in srgb, var(--tg-v-fg) 8%, transparent);
+  color: var(--tg-v-fg);
+}
+
+.tg-ctx-ovcard-body {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-block-start: 2px;
+}
+
+.tg-ctx-ovcard-state {
+  font-size: 11.5px;
+  color: var(--tg-v-muted);
+  padding: 4px 2px;
+}
+
+.tg-ctx-ovcard-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tg-ctx-ovcard-meter-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.tg-ctx-ovcard-meter-label {
+  color: var(--tg-v-muted);
+}
+
+.tg-ctx-ovcard-meter-val {
+  font-family: var(--tg-v-mono);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--tg-v-fg);
+}
+
+.tg-ctx-ovcard-track {
+  inline-size: 100%;
+  block-size: 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--tg-v-border) 50%, transparent);
+  overflow: hidden;
+}
+
+.tg-ctx-ovcard-fill {
+  block-size: 100%;
+  border-radius: 999px;
+  background: var(--tg-v-primary);
+  transition: width 0.16s ease;
+}
+
+.tg-ctx-ovcard-fill.tg-ctx-is-warn {
+  background: var(--tg-v-warning);
+}
+
+.tg-ctx-ovcard-fill.tg-ctx-is-danger {
+  background: var(--tg-v-error);
+}
+
+.tg-ctx-ovcard-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.tg-ctx-ovcard-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-card);
+  min-inline-size: 0;
+}
+
+.tg-ctx-ovcard-metric-k {
+  font-size: 10px;
+  color: var(--tg-v-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-ctx-ovcard-metric-v {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--tg-v-fg);
+}
+
+.tg-ctx-ovcard-metric-v.tg-ctx-is-danger {
+  color: var(--tg-v-error);
+}
+
+.tg-ctx-ovcard-spark {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-card);
+}
+
+.tg-ctx-ovcard-spark-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--tg-v-muted);
+}
+
+.tg-ctx-ovcard-spark-label {
+  font-weight: 500;
+}
+
+.tg-ctx-ovcard-spark-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tg-ctx-ovcard-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+}
+
+.tg-ctx-ovcard-legend-dot {
+  inline-size: 5px;
+  block-size: 5px;
+  border-radius: 999px;
+  background: var(--tg-v-primary);
+}
+
+.tg-ctx-ovcard-legend-dot.tg-ctx-is-drop {
+  background: var(--tg-v-error);
+}
+
+.tg-ctx-ovcard-legend-dot.tg-ctx-is-compact {
+  background: var(--tg-tone-purple);
+}
+
+.tg-ctx-ovcard-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 3px;
+  block-size: 28px;
+  padding-block-start: 4px;
+}
+
+.tg-ctx-ovcard-bar {
+  position: relative;
+  flex: 1 1 0;
+  min-inline-size: 4px;
+  block-size: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  cursor: pointer;
+}
+
+.tg-ctx-ovcard-bar-col {
+  inline-size: 100%;
+  min-block-size: 3px;
+  border-radius: 2px 2px 0 0;
+  background: color-mix(in srgb, var(--tg-v-primary) 72%, transparent);
+  transition: background-color 0.12s ease;
+}
+
+.tg-ctx-ovcard-bar:hover .tg-ctx-ovcard-bar-col {
+  background: var(--tg-v-primary);
+}
+
+.tg-ctx-ovcard-bar.tg-ctx-is-drop .tg-ctx-ovcard-bar-col {
+  background: color-mix(in srgb, var(--tg-v-error) 82%, transparent);
+}
+
+.tg-ctx-ovcard-bar.tg-ctx-is-compact .tg-ctx-ovcard-bar-col {
+  background: color-mix(in srgb, var(--tg-tone-purple) 82%, transparent);
+}
+
+.tg-ctx-ovcard-bar-mark {
+  position: absolute;
+  inset-block-start: 0;
+  inline-size: 4px;
+  block-size: 4px;
+  border-radius: 999px;
+}
+
+.tg-ctx-ovcard-bar-mark.tg-ctx-is-drop {
+  background: var(--tg-v-error);
+}
+
+.tg-ctx-ovcard-bar-mark.tg-ctx-is-compact {
+  background: var(--tg-tone-purple);
+}
+
+.tg-ctx-ovcard-quick {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.tg-ctx-ovcard-quick-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-card);
+  color: var(--tg-v-fg);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.tg-ctx-ovcard-quick-btn:hover:not(:disabled) {
+  border-color: var(--tg-v-primary);
+  background: color-mix(in srgb, var(--tg-v-primary) 7%, var(--tg-v-card));
+}
+
+.tg-ctx-ovcard-quick-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.tg-ctx-ovcard-quick-label {
+  color: var(--tg-v-muted);
+}
+
+.tg-ctx-ovcard-quick-count {
+  font-family: var(--tg-v-mono);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ctx-ovcard-foot {
+  display: flex;
+}
+
+.tg-ctx-ovcard-expand-btn {
+  inline-size: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-block-size: 26px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--tg-v-primary) 42%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-v-primary) 10%, var(--tg-v-card));
+  color: var(--tg-v-primary);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tg-ctx-ovcard-expand-btn:hover {
+  background: color-mix(in srgb, var(--tg-v-primary) 16%, var(--tg-v-card));
+}
+
+/* 聊天助手回复「直跳 Context」按钮 */
+.tg-ctx-jump-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 20px;
+  block-size: 20px;
+  padding: 0;
+  margin-inline-start: 6px;
+  vertical-align: middle;
+  border-radius: 5px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: color-mix(in srgb, var(--tg-v-secondary) 75%, transparent);
+  color: var(--tg-v-muted);
+  cursor: pointer;
+  opacity: 0.68;
+  transition: opacity 0.14s ease, color 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.tg-ctx-jump-btn:hover {
+  opacity: 1;
+  color: var(--tg-v-primary);
+  border-color: var(--tg-v-primary);
+  background: color-mix(in srgb, var(--tg-v-primary) 10%, var(--tg-v-card));
+}
+
+.tg-ctx-jump-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 12px;
+  block-size: 12px;
+}
+
+/* 输入框旁极简 ContextModal 触发按钮 */
+.tg-ctx-modal-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 24px;
+  block-size: 24px;
+  padding: 0;
+  margin: 2px 4px;
+  border-radius: 6px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: transparent;
+  color: var(--tg-v-muted);
+  cursor: pointer;
+  flex: none;
+  transition: color 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.tg-ctx-modal-trigger:hover {
+  color: var(--tg-v-primary);
+  border-color: var(--tg-v-primary);
+  background: color-mix(in srgb, var(--tg-v-primary) 10%, transparent);
+}
+
+/* 居中 ContextModal 浮层（Shadow DOM 顶层弹框） */
+:host([data-tiangong-root="session-ctx-modal"]) {
+  background: transparent;
+}
+
+.tg-ctx-modal-host {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  display: block;
+}
+
+.tg-ctx-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(15, 23, 42, 0.56);
+}
+
+.tg-ctx-modal-dialog {
+  display: flex;
+  flex-direction: column;
+  inline-size: min(1160px, 94vw);
+  block-size: min(86vh, 900px);
+  max-inline-size: 100%;
+  max-block-size: 100%;
+  min-inline-size: 0;
+  min-block-size: 0;
+  border-radius: 12px;
+  border: 1px solid var(--tg-v-border);
+  background: var(--tg-v-bg);
+  color: var(--tg-v-fg);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.35);
+  overflow: hidden;
+}
+
+.tg-ctx-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-block-end: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-card);
+  flex: none;
+}
+
+.tg-ctx-modal-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+}
+
+.tg-ctx-modal-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--tg-v-fg);
+}
+
+.tg-ctx-modal-shortcut {
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--tg-v-border-soft);
+  background: var(--tg-v-secondary);
+  color: var(--tg-v-muted);
+  font-family: var(--tg-v-mono);
+  font-size: 10.5px;
+}
+
+.tg-ctx-modal-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.tg-ctx-modal-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-block-size: 26px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--tg-v-border);
+  background: var(--tg-v-secondary);
+  color: var(--tg-v-fg);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.tg-ctx-modal-action-btn:hover {
+  border-color: var(--tg-v-primary);
+  color: var(--tg-v-primary);
+}
+
+.tg-ctx-modal-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 26px;
+  block-size: 26px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--tg-v-muted);
+  cursor: pointer;
+}
+
+.tg-ctx-modal-close:hover {
+  border-color: var(--tg-v-border);
+  background: var(--tg-v-secondary);
+  color: var(--tg-v-fg);
+}
+
+.tg-ctx-modal-body {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  min-block-size: 0;
+  overflow: hidden;
+}
+
+@media (max-width: 720px) {
+  .tg-ctx-modal-backdrop {
+    padding: 8px;
+  }
+
+  .tg-ctx-modal-dialog {
+    inline-size: 100%;
+    block-size: 94vh;
+  }
+}

@@ -286,7 +286,7 @@ function createSessionTabsMockDom({
       if (this.nodeType !== 1) return false;
       const s = sel.trim();
       if (s.startsWith('#')) return this.getAttribute('id') === s.slice(1);
-      if (s.startsWith('.')) return this.classList.contains(s.slice(1));
+      if (/^\.[a-zA-Z0-9_-]+$/.test(s)) return this.classList.contains(s.slice(1));
       const tagMatch = s.match(/^([a-zA-Z0-9_-]*)/);
       const tag = tagMatch ? tagMatch[1] : '';
       if (tag && this.tagName !== tag.toUpperCase()) return false;
@@ -834,6 +834,38 @@ test('静态安全门禁：session-tabs.js / session-context-view.ts / session-f
   for (const cls of classTokens) {
     assert.ok(cls.startsWith('.tg-ctx-'), `宿主轻 DOM 样式类名必须以 .tg-ctx- 开头，发现非法类名：${cls}`);
   }
+
+  const viewsCss = readFileSync(new URL('../src/ui/session-views.css', import.meta.url), 'utf8');
+  const sec6Marker = '6. 轻量 Overview 上下文卡、聊天 Jump 按钮、输入框触发器与居中 ContextModal 样式';
+  const sec6Idx = viewsCss.indexOf(sec6Marker);
+  assert.ok(sec6Idx > 0, 'session-views.css 末尾必须包含第 6 节 Phase 4 追加样式');
+  const sec6Css = viewsCss.slice(sec6Idx).replace(/\/\*[\s\S]*?\*\//g, '');
+  const sec6SelectorBlocks = [...sec6Css.matchAll(/([^{}@]+)\{/g)].map((m) => m[1]);
+  const sec6Classes = new Set();
+  for (const sel of sec6SelectorBlocks) {
+    for (const match of sel.matchAll(/\.([A-Za-z_-][A-Za-z0-9_-]*)/g)) {
+      sec6Classes.add(match[1]);
+    }
+  }
+  assert.ok(sec6Classes.size >= 25, 'session-views.css 第 6 节应包含完整 Phase 4 样式类名');
+  for (const cls of sec6Classes) {
+    assert.ok(cls.startsWith('tg-ctx-'), `session-views.css 第 6 节新增类名必须以 tg-ctx- 开头，发现：${cls}`);
+  }
+  assert.match(
+    sec6Css,
+    /:host\(\[data-tiangong-root="session-ctx-modal"\]\)\s*\{[^}]*background:\s*transparent\b/,
+    'session-views.css 第 6 节必须为 session-ctx-modal 宿主声明透明背景'
+  );
+  assert.match(
+    tabsSrc,
+    /:host\(\[data-tiangong-root="session-ctx-modal"\]\)\s*,\s*:host\(\[data-tiangong-root="session-ctx-modal"\]\[data-theme="dark"\]\)\s*\{[^}]*background:\s*transparent\b/,
+    'session-tabs.js FALLBACK_SHADOW_CSS 必须为 session-ctx-modal 双主题宿主声明透明背景'
+  );
+  assert.match(
+    styleMatch[1],
+    /\.tg-ctx-ovcard-quick-btn:focus-visible[\s\S]*outline:/,
+    'TABBAR_STYLE_CSS 必须为交互按钮提供 :focus-visible 焦点环'
+  );
 
   const buildSrc = readFileSync(new URL('../scripts/build.mjs', import.meta.url), 'utf8');
   assert.ok(buildSrc.includes('__TIANGONG_SESSION_VIEWS_CSS__'), 'scripts/build.mjs 必须注入 __TIANGONG_SESSION_VIEWS_CSS__');
@@ -2370,5 +2402,1388 @@ test('Final Major-2 回归: Split View 单侧折叠/关闭 Overview 时 session-
     } finally {
       sandbox.__tiangongNative.dispose();
     }
+  }
+});
+
+function createPhase4RichSessionResponse(conversationId) {
+  const base = createMockSessionResponse(conversationId);
+  base.stats.toolSummary = [
+    { name: 'read_file', source: '内置', count: 5, errorCount: 0, estimatedTokens: 1200, sampleArgKeys: ['Path'] },
+    { name: 'run_command', source: '内置', count: 8, errorCount: 1, estimatedTokens: 600, sampleArgKeys: ['CommandLine'] }
+  ];
+  base.steps = [
+    {
+      stepIndex: 0,
+      turnIndex: 0,
+      generationIdx: null,
+      stepType: 'USER_INPUT',
+      category: 'user',
+      status: 'DONE',
+      tsMs: 1700000005000,
+      durationMs: null,
+      role: 'user',
+      title: '用户提问',
+      preview: '请分析上下文构成',
+      estimatedTokens: 120,
+      deltaTokens: 120,
+      thinkingTokens: 0,
+      answerTokens: 0,
+      hasMedia: false,
+      mediaCount: 0,
+      hasError: false,
+      hasTruncatedContent: false,
+      hasFullDetail: false
+    },
+    {
+      stepIndex: 1,
+      turnIndex: 0,
+      generationIdx: 1,
+      stepType: 'PLANNER_RESPONSE',
+      category: 'answer',
+      status: 'DONE',
+      tsMs: 1700000010000,
+      durationMs: 1800,
+      role: 'assistant',
+      title: '首条助手回复',
+      preview: '已完成初步分析',
+      estimatedTokens: 650,
+      deltaTokens: 650,
+      thinkingTokens: 100,
+      answerTokens: 550,
+      hasMedia: false,
+      mediaCount: 0,
+      hasError: false,
+      hasTruncatedContent: false,
+      hasFullDetail: false
+    },
+    {
+      stepIndex: 2,
+      turnIndex: 1,
+      generationIdx: 2,
+      stepType: 'GENERIC',
+      category: 'tools',
+      status: 'DONE',
+      tsMs: 1700000015000,
+      durationMs: 420,
+      role: 'tool',
+      title: 'run_command',
+      preview: 'node --test test/session-tabs.test.mjs',
+      estimatedTokens: 320,
+      deltaTokens: 320,
+      thinkingTokens: 0,
+      answerTokens: 0,
+      toolName: 'run_command',
+      hasMedia: false,
+      mediaCount: 0,
+      hasError: false,
+      hasTruncatedContent: false,
+      hasFullDetail: false
+    },
+    {
+      stepIndex: 3,
+      turnIndex: 1,
+      generationIdx: 2,
+      stepType: 'PLANNER_RESPONSE',
+      category: 'answer',
+      status: 'DONE',
+      tsMs: 1700000025000,
+      durationMs: 2200,
+      role: 'assistant',
+      title: '第二条助手回复',
+      preview: '测试已全部通过',
+      estimatedTokens: 900,
+      deltaTokens: 900,
+      thinkingTokens: 120,
+      answerTokens: 780,
+      hasMedia: false,
+      mediaCount: 0,
+      hasError: false,
+      hasTruncatedContent: false,
+      hasFullDetail: false
+    }
+  ];
+  base.fileActivity = [
+    {
+      path: 'D:/Demo Workspace/src/a.ts',
+      displayPath: 'src/a.ts',
+      name: 'a.ts',
+      reads: 5,
+      writes: 0,
+      edits: 0,
+      searches: 0,
+      images: 0,
+      totalOps: 5,
+      linesAdded: 2,
+      linesRemoved: 1,
+      lastStepIndex: 1,
+      lastTsMs: 1700000010000,
+      previewable: true
+    },
+    {
+      path: 'D:/Demo Workspace/src/b.ts',
+      displayPath: 'src/b.ts',
+      name: 'b.ts',
+      reads: 1,
+      writes: 1,
+      edits: 1,
+      searches: 0,
+      images: 0,
+      totalOps: 3,
+      linesAdded: 80,
+      linesRemoved: 12,
+      lastStepIndex: 2,
+      lastTsMs: 1700000015000,
+      previewable: true
+    }
+  ];
+  base.commandActivity = {
+    totalCommands: 1,
+    errorCount: 0,
+    programs: [{ program: 'node', count: 1, errorCount: 0, totalDurationMs: 420 }],
+    executions: [
+      {
+        stepIndex: 2,
+        tsMs: 1700000015000,
+        program: 'node',
+        command: 'node --test test/session-tabs.test.mjs',
+        cwd: 'D:/Demo Workspace',
+        durationMs: 420,
+        exitCode: 0,
+        status: 'ok',
+        outputPreview: 'pass 15'
+      }
+    ]
+  };
+  base.timeline = [
+    ...base.timeline,
+    {
+      index: 1,
+      turnIndex: 1,
+      generationIdx: 2,
+      stepIndex: 3,
+      stepIndices: [2, 3],
+      tsMs: 1700000025000,
+      model: 'gemini-4-neon-xhigh',
+      modelLabel: 'Gemini 4 Neon',
+      totalCtxTokens: 56000,
+      deltaCtxTokens: 14000,
+      inputTokens: 56000,
+      cacheReadTokens: 48000,
+      outputTokens: 1600,
+      thinkingTokens: 400,
+      answerTokens: 1200,
+      cacheHitRatePct: 85.7,
+      estimatedCostUsd: 0.022,
+      ttftMs: 480,
+      streamingMs: 2800,
+      retries: 0,
+      byCategory: { user: 5000, tools: 4000, answer: 35000 },
+      deltaByCategory: { tools: 4000, answer: 10000 },
+      summaryLines: ['Command: node --test', 'Response: 测试已全部通过'],
+      events: base.events
+    }
+  ];
+  return base;
+}
+
+function createPhase4OverviewCardResponse(conversationId) {
+  return {
+    schemaVersion: 1,
+    found: true,
+    conversationId,
+    usedTokens: 56000,
+    maxTokens: 100000,
+    fillPct: 56.0,
+    cacheHitRatePct: 85.7,
+    estimatedCostUsd: 0.042,
+    unexpectedDrops: 1,
+    counts: {
+      tools: 13,
+      commands: 4,
+      skills: 2,
+      subagents: 1
+    },
+    recentBars: [
+      { turnIndex: 1, stepIndex: 1, totalTokens: 28000, deltaTokens: 28000, hasDrop: false, hasCompaction: false },
+      { turnIndex: 2, stepIndex: 2, totalTokens: 42000, deltaTokens: 14000, hasDrop: true, hasCompaction: false },
+      { turnIndex: 3, stepIndex: 3, totalTokens: 56000, deltaTokens: 14000, hasDrop: false, hasCompaction: true }
+    ]
+  };
+}
+
+function createPhase4FleetResponse(anchorId) {
+  return {
+    schemaVersion: 1,
+    found: true,
+    anchorConversationId: anchorId,
+    rootConversationId: anchorId,
+    hasSwarmPlan: true,
+    swarmPlanPath: 'docs/plan.md',
+    summary: {
+      totalMembers: 2,
+      runningCount: 1,
+      idleCount: 1,
+      killedCount: 0,
+      totalTokens: 70000,
+      totalCostUsd: 0.08,
+      avgCacheHitRatePct: 82.0
+    },
+    members: [
+      {
+        conversationId: anchorId,
+        parentConversationId: '',
+        agentName: 'coordinator',
+        displayName: '主协调者',
+        title: '主协调者',
+        kind: 'root',
+        depth: 0,
+        isSelf: true,
+        isRoot: true,
+        status: 'IDLE',
+        isRunning: false,
+        killed: false,
+        model: 'gemini-4-neon-xhigh',
+        modelLabel: 'Gemini 4 Neon',
+        stepsCount: 4,
+        turnsCount: 2,
+        ctxTokens: 56000,
+        contextMaxTokens: 100000,
+        contextFillPct: 56,
+        cacheHitRatePct: 85.7,
+        estimatedCostUsd: 0.05,
+        unexpectedDrops: 1,
+        startedAtMs: 1700000000000,
+        lastActiveMs: 1700000025000,
+        activeDurationMs: 12000
+      },
+      {
+        conversationId: 'conv-child-1',
+        parentConversationId: anchorId,
+        agentName: 'worker-1',
+        displayName: 'worker-1',
+        title: 'worker-1 子代理',
+        kind: 'swarm_worker',
+        depth: 1,
+        isSelf: false,
+        isRoot: false,
+        status: 'RUNNING',
+        isRunning: true,
+        killed: false,
+        model: 'gemini-4-hydrogen',
+        modelLabel: 'Gemini 4 Hydrogen',
+        stepsCount: 4,
+        turnsCount: 2,
+        ctxTokens: 14000,
+        contextMaxTokens: 100000,
+        contextFillPct: 14,
+        cacheHitRatePct: 78.5,
+        estimatedCostUsd: 0.03,
+        unexpectedDrops: 0,
+        startedAtMs: 1700000005000,
+        lastActiveMs: 1700000020000,
+        activeDurationMs: 8000,
+        initialPromptPreview: '请实现 Phase 4 宿主入口并补充测试',
+        lastReplyPreview: '已完成核心功能自测'
+      }
+    ],
+    edges: [{ fromId: anchorId, toId: 'conv-child-1', kind: 'spawn', label: 'swarm_add', count: 1 }],
+    tasks: [
+      {
+        id: 'T1',
+        title: '实施 Phase 4 入口',
+        status: 'in_progress',
+        owner: 'worker-1',
+        group: 'Phase 4',
+        dependencies: [],
+        writeScopes: ['src/sidecar/session-tabs.js'],
+        source: 'swarm_plan',
+        stepIndex: 1,
+        detail: '完成 7 项偏好与概览卡联动'
+      }
+    ],
+    swimlanes: [
+      { conversationId: anchorId, agentName: '主协调者', startMs: 1700000000000, endMs: 1700000025000, status: 'idle', label: '主协调者' },
+      { conversationId: 'conv-child-1', agentName: 'worker-1', startMs: 1700000005000, endMs: 1700000020000, status: 'running', label: 'worker-1' }
+    ],
+    messages: [
+      {
+        id: 'm1',
+        tsMs: 1700000006000,
+        fromId: anchorId,
+        fromName: 'coordinator',
+        toId: 'conv-child-1',
+        toName: 'worker-1',
+        kind: 'swarm_add',
+        summary: '派发 Phase 4 任务',
+        stepIndex: 1
+      }
+    ]
+  };
+}
+
+test('Phase 4: 7 项偏好设置联动、contextPlacement 四态、applySettings 透传与 Fleet onOpenContextTab 跳转', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-p4-1', withTitlebarAnchor: true, withOverviewHost: true });
+  const composerCard = dom.documentObj.createElement('div');
+  composerCard.className = 'surface-composer-card';
+  dom.composer.remove();
+  composerCard.appendChild(dom.composer);
+  dom.chatPane.appendChild(composerCard);
+
+  const { sandbox, hostCalls } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') return createPhase4RichSessionResponse(msg.params.conversationId);
+    if (msg.method === 'insights.fleet') return createPhase4FleetResponse(msg.params.conversationId);
+    return undefined;
+  });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+    const ctxBtn = dom.titlebarContainer.querySelector('[data-tg-tab="context"]');
+    const fleetBtn = dom.titlebarContainer.querySelector('[data-tg-tab="fleet"]');
+
+    // 1. 默认 'all'：顶栏 Tab、右侧轻量概览卡、Jump 按钮、输入框触发器全部显示
+    await waitFor(() => dom.overviewPanel.querySelector('.tg-ctx-ovcard') !== null);
+    assert.equal(ctxBtn.hidden, false);
+    assert.ok(dom.msg2.querySelector('.tg-ctx-jump-btn'));
+    assert.ok(composerCard.querySelector('.tg-ctx-modal-trigger'));
+
+    // 2. 透传新设置（overviewAutoSteps=2 -> 自动切换丝带总览，defaultToolSort='count'，defaultFileSort='lines'）
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: {
+        enabled: true,
+        globalEnabled: true,
+        insights: {
+          enabled: true,
+          sessionTabsEnabled: true,
+          contextPlacement: 'all',
+          overviewAutoSteps: 2,
+          defaultDeltaBase: 'step',
+          defaultToolSort: 'count',
+          defaultFileSort: 'lines',
+          contextJumpEnabled: true,
+          contextModalShortcut: 'Alt+Shift+C'
+        }
+      }
+    });
+    assert.ok(
+      composerCard.querySelector('.tg-ctx-modal-trigger').getAttribute('title').includes('Alt+Shift+C'),
+      '输入框触发按钮 title 应随 contextModalShortcut 实时更新'
+    );
+
+    ctrl.setActiveTab('context');
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const contextPane = overlay.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => contextPane.querySelector('.tg-ctx-ribbon-wrap') !== null);
+    const toolItems = [...contextPane.querySelectorAll('.tg-ctx-tool-summary-item')];
+    assert.ok(toolItems.length >= 2);
+    assert.ok(toolItems[0].textContent.includes('run_command'), 'defaultToolSort=count 应将调用次数最多的 run_command 排在首位');
+    const fileRows = [...contextPane.querySelectorAll('.tg-ctx-file-row')];
+    assert.ok(fileRows.length >= 2);
+    assert.ok(fileRows[0].textContent.includes('b.ts'), 'defaultFileSort=lines 应将增删行数最多的 b.ts 排在首位');
+
+    // 3. 'tab' 态：保留顶栏 Tab 与 Jump，卸载右侧轻量概览卡
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: {
+        enabled: true,
+        globalEnabled: true,
+        insights: { enabled: true, sessionTabsEnabled: true, contextPlacement: 'tab' }
+      }
+    });
+    assert.equal(ctxBtn.hidden, false);
+    assert.equal(dom.overviewPanel.querySelector('.tg-ctx-ovcard'), null, 'tab 态必须卸载右侧轻量概览卡');
+    assert.ok(dom.msg2.querySelector('.tg-ctx-jump-btn'));
+
+    // 4. 'sidebar' 态：隐藏顶栏 Context Tab（当前在 context 自动切回 chat），保留右侧概览卡与 Jump
+    assert.equal(ctrl.getActiveTab(), 'context');
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: {
+        enabled: true,
+        globalEnabled: true,
+        insights: { enabled: true, sessionTabsEnabled: true, contextPlacement: 'sidebar' }
+      }
+    });
+    assert.equal(ctxBtn.hidden, true, 'sidebar 态必须隐藏顶栏上下文 Tab');
+    assert.equal(ctrl.getActiveTab(), 'chat', '切到 sidebar 态若原在 context Tab 必须自动切回对话');
+    assert.equal(overlay.style.display, 'none');
+    await waitFor(() => dom.overviewPanel.querySelector('.tg-ctx-ovcard') !== null);
+    assert.ok(dom.msg2.querySelector('.tg-ctx-jump-btn'));
+
+    // 5. 'hide' 态：隐藏 Context Tab、右侧概览卡、Jump 与输入框触发器，但 fleetTabVisibility 保持独立
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: {
+        enabled: true,
+        globalEnabled: true,
+        insights: {
+          enabled: true,
+          sessionTabsEnabled: true,
+          contextPlacement: 'hide',
+          fleetTabVisibility: 'always'
+        }
+      }
+    });
+    assert.equal(ctxBtn.hidden, true);
+    assert.equal(fleetBtn.hidden, false, 'fleetTabVisibility 必须独立于 contextPlacement=hide');
+    assert.equal(dom.overviewPanel.querySelector('.tg-ctx-ovcard'), null);
+    assert.equal(dom.msg2.querySelector('.tg-ctx-jump-btn'), null);
+    assert.equal(composerCard.querySelector('.tg-ctx-modal-trigger'), null);
+
+    // 6. 恢复 'all'，验证 Fleet onOpenContextTab（跨会话跳转直入目标会话上下文视图）
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: {
+        enabled: true,
+        globalEnabled: true,
+        insights: { enabled: true, sessionTabsEnabled: true, contextPlacement: 'all', resetTabOnConversationChange: true }
+      }
+    });
+    ctrl.setActiveTab('fleet');
+    const fleetPane = overlay.shadowRoot.querySelector('[data-tg-pane="fleet"]');
+    await waitFor(() => fleetPane.querySelector('[data-member-id="conv-child-1"]') !== null);
+    fleetPane.querySelector('[data-member-id="conv-child-1"]').click();
+    const openCtxBtn = await waitFor(() => fleetPane.querySelector('[data-tg-ctx-agent-action="open-context"]'));
+    openCtxBtn.click();
+    await waitFor(() => ctrl.getCurrentConversationId() === 'conv-child-1');
+    assert.equal(ctrl.getActiveTab(), 'context', 'Fleet onOpenContextTab 导航跨会话后应直入目标会话上下文 Tab');
+    await waitFor(() => hostCalls.some((c) => c.method === 'insights.session' && c.params.conversationId === 'conv-child-1'));
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('Phase 4: 右侧 Overview 轻量概览卡渲染、localStorage 容错、4 快捷跳链与 Split View 零串扰', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-ov', withTitlebarAnchor: true, withOverviewHost: true });
+
+  // 制造禁用抛错的 localStorage 验证容错
+  const throwingStorage = {
+    getItem() { throw new Error('SecurityError'); },
+    setItem() { throw new Error('SecurityError'); }
+  };
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') return createPhase4RichSessionResponse(msg.params.conversationId);
+    if (msg.method === 'insights.fleet') return createPhase4FleetResponse(msg.params.conversationId);
+    return undefined;
+  }, { localStorage: throwingStorage });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+    const ovCard = await waitFor(() => dom.overviewPanel.querySelector('.tg-ctx-ovcard'));
+    await waitFor(() => ovCard.querySelector('.tg-ctx-ovcard-meter') !== null);
+
+    // 验证不破坏 dev-servers 兄弟卡片
+    await waitFor(() => dom.overviewPanel.querySelector('[data-tiangong-root="dev-servers"]') !== null);
+    assert.ok(ovCard.textContent.includes('56.0%'));
+    assert.ok(ovCard.textContent.includes('85.7%'));
+    assert.ok(ovCard.textContent.includes('$0.042'));
+    assert.ok(ovCard.querySelector('.tg-ctx-ovcard-drop-dot'), '有异常掉缓存时应渲染红点');
+    const bars = ovCard.querySelectorAll('.tg-ctx-ovcard-bar');
+    assert.equal(bars.length, 3);
+    assert.equal(bars[0].getAttribute('title').startsWith('Turn 1 ·'), true);
+    assert.equal(bars[1].getAttribute('title').startsWith('Turn 2 ·'), true);
+    assert.equal(bars[2].getAttribute('title').startsWith('Turn 3 ·'), true);
+    assert.equal(bars[1].classList.contains('tg-ctx-is-drop'), true);
+    assert.equal(bars[2].classList.contains('tg-ctx-is-compact'), true);
+
+    // 折叠态切换在 localStorage 抛错时仍正常生效
+    const toggleBtn = ovCard.querySelector('[data-tg-ovcard-action="toggle"]');
+    const bodyEl = ovCard.querySelector('.tg-ctx-ovcard-body');
+    assert.equal(bodyEl.hidden, false);
+    toggleBtn.click();
+    assert.equal(ovCard.querySelector('.tg-ctx-ovcard-body').hidden, true);
+    ovCard.querySelector('[data-tg-ovcard-action="toggle"]').click();
+    assert.equal(ovCard.querySelector('.tg-ctx-ovcard-body').hidden, false);
+
+    // 4 快捷按钮语义跳转（all 态：工具->browser、命令->commands、技能->events、子代理->fleet）
+    ovCard.querySelector('[data-tg-ovcard-jump="commands"]').click();
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const contextPane = overlay.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => contextPane.getAttribute('data-tg-focus-section') === 'commands');
+    assert.equal(ctrl.getActiveTab(), 'context');
+
+    ovCard.querySelector('[data-tg-ovcard-jump="skills"]').click();
+    await waitFor(() => contextPane.getAttribute('data-tg-focus-section') === 'events');
+
+    ovCard.querySelector('[data-tg-ovcard-jump="tools"]').click();
+    await waitFor(() => contextPane.getAttribute('data-tg-focus-section') === 'browser');
+
+    ovCard.querySelector('[data-tg-ovcard-jump="subagents"]').click();
+    assert.equal(ctrl.getActiveTab(), 'fleet');
+
+    // 切到 sidebar 态：点击命令快捷钮打开居中 ContextModal 并定位 commands
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: { enabled: true, globalEnabled: true, insights: { enabled: true, contextPlacement: 'sidebar' } }
+    });
+    const ovCard2 = await waitFor(() => dom.overviewPanel.querySelector('.tg-ctx-ovcard'));
+    await waitFor(() => ovCard2.querySelector('[data-tg-ovcard-jump="commands"]') !== null);
+    ovCard2.querySelector('[data-tg-ovcard-jump="commands"]').click();
+    const modalHost = await waitFor(() => dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'));
+    const modalCtxPane = modalHost.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => modalCtxPane.getAttribute('data-tg-focus-section') === 'commands');
+    ctrl.closeContextModal();
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+
+  // Split View 聚焦无 Overview 的分屏 2 时严禁把概览卡挂载到分屏 1
+  const dom2 = createSessionTabsMockDom({ pathname: '/c/conv-sp1', withTitlebarAnchor: true, withOverviewHost: true });
+  const splitPane1 = dom2.documentObj.createElement('div');
+  splitPane1.appendChild(dom2.titlebarContainer);
+  splitPane1.appendChild(dom2.overviewPanelHost);
+  dom2.rootEl.appendChild(splitPane1);
+
+  const splitPane2 = dom2.documentObj.createElement('div');
+  const pane2Titlebar = dom2.documentObj.createElement('div');
+  const pane2More = dom2.documentObj.createElement('button');
+  pane2More.setAttribute('data-testid', 'titlebar-more-actions');
+  pane2Titlebar.appendChild(pane2More);
+  const pane2Host = dom2.documentObj.createElement('div');
+  pane2Host.setAttribute('data-testid', 'overview-panel-host');
+  const pane2Chat = dom2.documentObj.createElement('div');
+  const pane2Input = dom2.documentObj.createElement('textarea');
+  pane2Input.setAttribute('aria-label', 'Message input');
+  pane2Input.__reactFiber$sp2 = { memoizedProps: { conversationId: 'conv-sp2' }, return: null };
+  pane2Chat.appendChild(pane2Input);
+  pane2Host.appendChild(pane2Chat);
+  splitPane2.appendChild(pane2Titlebar);
+  splitPane2.appendChild(pane2Host);
+  dom2.rootEl.appendChild(splitPane2);
+  dom2.setSummaries({ 'conv-sp1': { title: 'P1', status: 1 }, 'conv-sp2': { title: 'P2', status: 1 } });
+
+  const { sandbox: sb2 } = runSandbox(dom2, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: '', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    return undefined;
+  });
+
+  try {
+    await waitFor(() => dom2.overviewPanel.querySelector('.tg-ctx-ovcard') !== null);
+    for (const fn of dom2.docListeners.get('pointerdown') || []) fn({ type: 'pointerdown', target: pane2Input });
+    assert.equal(sb2.__tiangongNative.sessionTabs.getCurrentConversationId(), 'conv-sp2');
+    assert.equal(dom2.overviewPanel.querySelector('.tg-ctx-ovcard'), null, 'Split View 分屏 2 无 Overview 时不得残留挂载在分屏 1');
+    assert.equal(dom2.localStorageObj.getItem('tiangong:ctx-ovcard-folded'), null);
+  } finally {
+    sb2.__tiangongNative.dispose();
+  }
+});
+
+test('Phase 4: 聊天流 Context Jump 幂等挂载、Fiber/序号双定位、sidebar 呼出浮层与开关关闭清理', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-jump', withTitlebarAnchor: true, withOverviewHost: true });
+
+  // 第二条助手回复挂 Fiber stepIndex=3，第一条 dom.msg2 无 Fiber（走序号映射 -> stepIndex 1）
+  const msg3 = dom.documentObj.createElement('div');
+  msg3.setAttribute('data-testid', 'agent-response');
+  msg3.textContent = '第二条带有 Fiber 的助手回复';
+  msg3.__reactFiber$msg3 = { memoizedProps: { stepIndex: 3 }, return: null };
+  dom.messageList.appendChild(msg3);
+  const initialMsgChildrenCount = dom.messageList.children.length;
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') return createPhase4RichSessionResponse(msg.params.conversationId);
+    return undefined;
+  });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+    const j1 = dom.msg2.querySelector('[data-tg-ctx-jump="1"]');
+    const j2 = msg3.querySelector('[data-tg-ctx-jump="1"]');
+    assert.ok(j1 && j2, '应为每条 agent-response 幂等挂载 Jump 按钮');
+    assert.equal(dom.messageList.children.length, initialMsgChildrenCount, '不得改动或重排原生 messageList 子节点');
+
+    // 多次触发 sync 保持幂等不重复挂载
+    sandbox.__tiangongNative.refresh();
+    assert.equal(dom.msg2.querySelectorAll('[data-tg-ctx-jump="1"]').length, 1);
+    assert.equal(msg3.querySelectorAll('[data-tg-ctx-jump="1"]').length, 1);
+
+    // 点击无 Fiber 的第 1 条回复 Jump -> 通过序号映射定位到 stepIndex=1
+    j1.click();
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const contextPane = overlay.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => {
+      const highlighted = [...contextPane.querySelectorAll('.tg-ctx-step-row')].find((r) => r.classList.contains('is-highlighted'));
+      return highlighted && highlighted.textContent.includes('#1');
+    });
+
+    // 切到 sidebar 模式并点击带 Fiber stepIndex=3 的第 2 条回复 Jump -> 打开居中 ContextModal 并高亮 #3
+    ctrl.setActiveTab('chat');
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: { enabled: true, globalEnabled: true, insights: { enabled: true, contextPlacement: 'sidebar' } }
+    });
+    msg3.querySelector('[data-tg-ctx-jump="1"]').click();
+    const modalHost = await waitFor(() => dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'));
+    await waitFor(() => {
+      const highlighted = [...modalHost.shadowRoot.querySelectorAll('.tg-ctx-step-row')].find((r) => r.classList.contains('is-highlighted'));
+      return highlighted && highlighted.textContent.includes('#3');
+    });
+    ctrl.closeContextModal();
+
+    // 关闭 contextJumpEnabled 开关 -> 彻底清理全部注入按钮
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: { enabled: true, globalEnabled: true, insights: { enabled: true, contextJumpEnabled: false } }
+    });
+    assert.equal(dom.chatPane.querySelectorAll('.tg-ctx-jump-btn').length, 0);
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+  assert.equal(dom.documentObj.querySelectorAll('.tg-ctx-jump-btn').length, 0);
+});
+
+test('Phase 4: 快捷键与 .surface-composer-card 按钮唤起居中 ContextModal、内嵌预览 Escape 分级关闭与切会话/dispose 清理', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-modal', withTitlebarAnchor: true, withOverviewHost: true });
+  const composerCard = dom.documentObj.createElement('div');
+  composerCard.className = 'surface-composer-card';
+  dom.composer.remove();
+  composerCard.appendChild(dom.composer);
+  dom.chatPane.appendChild(composerCard);
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') return createPhase4RichSessionResponse(msg.params.conversationId);
+    if (msg.method === 'insights.previewFile') {
+      return {
+        schemaVersion: 1,
+        ok: true,
+        path: 'D:/Demo Workspace/src/b.ts',
+        displayPath: 'src/b.ts',
+        name: 'b.ts',
+        kind: 'code',
+        language: 'typescript',
+        mimeType: 'text/plain',
+        bytes: 42,
+        lineCount: 1,
+        truncated: false,
+        content: 'export const ok = true;'
+      };
+    }
+    return undefined;
+  });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+    const triggerBtn = composerCard.querySelector('.tg-ctx-modal-trigger');
+    assert.ok(triggerBtn, '应在 .surface-composer-card 内挂载极简触发按钮');
+    assert.equal(triggerBtn.getAttribute('title'), '打开上下文快捷视图 (Ctrl+Shift+K)');
+
+    // 1. 通过 Ctrl+Shift+K（兼容大小写与 target）打开居中 Modal
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'k', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, target: dom.composer, preventDefault() {}, stopPropagation() {} });
+    }
+    const modalHost = await waitFor(() => dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'));
+    assert.ok(modalHost.shadowRoot);
+    assert.equal(ctrl.getState().modalOpen, true);
+
+    // 2. 在 Modal 内打开文件预览抽屉，验证 Escape 优先关闭内层抽屉，第二次 Escape 再关闭 Modal
+    ctrl.openPreviewDrawer({ kind: 'file', title: 'b.ts', conversationId: 'conv-modal', filePath: 'src/b.ts' });
+    const modalDrawer = modalHost.shadowRoot.querySelector('.tg-drawer');
+    await waitFor(() => modalDrawer.querySelector('.tg-drawer-line') !== null);
+    assert.equal(modalDrawer.classList.contains('is-open'), true);
+
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    }
+    assert.equal(modalDrawer.classList.contains('is-open'), false, '首次 Escape 应先关闭 Modal 内层抽屉');
+    assert.equal(ctrl.getState().modalOpen, true, '首次 Escape 不应直接关闭整个 Modal');
+
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    }
+    assert.equal(ctrl.getState().modalOpen, false, '第二次 Escape 应关闭 Modal 并销毁挂载');
+    assert.equal(dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'), null);
+
+    // 3. 点击触发按钮打开并点击遮罩关闭
+    triggerBtn.click();
+    const modalHost2 = await waitFor(() => dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'));
+    const backdrop2 = modalHost2.shadowRoot.querySelector('.tg-ctx-modal-backdrop');
+    for (const fn of backdrop2.listeners.get('click') || []) {
+      fn({ target: backdrop2 });
+    }
+    assert.equal(ctrl.getState().modalOpen, false);
+
+    // 4. 快捷键再次切换开关 & 切会话自动卸载释放
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'K', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, preventDefault() {}, stopPropagation() {} });
+    }
+    assert.equal(ctrl.getState().modalOpen, true);
+    dom.historyObj.pushState({}, '', '/c/conv-modal-next');
+    await waitFor(() => ctrl.getCurrentConversationId() === 'conv-modal-next');
+    assert.equal(ctrl.getState().modalOpen, false, '切会话时必须自动关闭并卸载 ContextModal');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+  assert.equal(dom.docListeners.get('keydown')?.size || 0, 0, 'dispose 后必须彻底移除 doc keydown 监听');
+  assert.equal(dom.documentObj.querySelectorAll('.tg-ctx-modal-trigger').length, 0);
+  assert.equal(dom.body.querySelectorAll('[data-tiangong-root="session-ctx-modal"]').length, 0);
+});
+
+test('Phase 4: 右侧停靠抽屉升级为完整 AgentInspector，并验证单边失败 Fail-Open 兜底', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-agent-host', withTitlebarAnchor: true, withOverviewHost: true });
+  let failFleet = false;
+  let failSession = false;
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.fleet') {
+      if (failFleet) throw new Error('fleet unavailable');
+      return createPhase4FleetResponse(msg.params.conversationId);
+    }
+    if (msg.method === 'insights.session') {
+      if (failSession) throw new Error('session unavailable');
+      return createPhase4RichSessionResponse(msg.params.conversationId);
+    }
+    return undefined;
+  });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+    ctrl.openPreviewDrawer({
+      kind: 'agent',
+      title: 'worker-1',
+      conversationId: 'conv-agent-host',
+      targetConversationId: 'conv-child-1'
+    });
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const drawer = overlay.shadowRoot.querySelector('.tg-drawer');
+
+    // 1. 正常双源并行拉取：渲染完整 AgentInspector（含任务、消息、步骤、事件及查看上下文/跳转按钮）
+    const inspector = await waitFor(() => drawer.querySelector('.tg-ctx-agent-inspector'));
+    await waitFor(() => inspector.textContent.includes('实施 Phase 4 入口') && inspector.textContent.includes('第二条助手回复'));
+    assert.ok(inspector.textContent.includes('派发 Phase 4 任务'));
+    assert.ok(inspector.textContent.includes('src/sidecar/session-tabs.js'));
+    assert.ok(inspector.querySelector('[data-tg-ctx-agent-action="open-context"]'));
+    assert.ok(inspector.querySelector('[data-tg-ctx-agent-action="jump-session"]'));
+
+    // 点击「查看上下文」应关闭抽屉、导航至 conv-child-1 并直接切入其上下文视图
+    inspector.querySelector('[data-tg-ctx-agent-action="open-context"]').click();
+    await waitFor(() => ctrl.getCurrentConversationId() === 'conv-child-1');
+    assert.equal(ctrl.getActiveTab(), 'context');
+    assert.equal(drawer.classList.contains('is-open'), false);
+
+    // 2. 单边 insights.fleet 失败 Fail-Open：仅凭 insights.session 仍渲染 AgentInspector
+    failFleet = true;
+    failSession = false;
+    ctrl.openPreviewDrawer({
+      kind: 'agent',
+      title: 'worker-only-session',
+      conversationId: 'conv-child-1',
+      targetConversationId: 'conv-child-2'
+    });
+    const ins2 = await waitFor(() => drawer.querySelector('.tg-ctx-agent-inspector'));
+    await waitFor(() => ins2.textContent.includes('第二条助手回复'));
+
+    // 3. 单边 insights.session 失败 Fail-Open：仅凭 insights.fleet 仍渲染 AgentInspector
+    failFleet = false;
+    failSession = true;
+    ctrl.openPreviewDrawer({
+      kind: 'agent',
+      title: 'worker-only-fleet',
+      conversationId: 'conv-agent-host',
+      targetConversationId: 'conv-child-1'
+    });
+    const ins3 = await waitFor(() => drawer.querySelector('.tg-ctx-agent-inspector'));
+    await waitFor(() => ins3.textContent.includes('实施 Phase 4 入口'));
+
+    // 4. 双边均失败：显示友好错误与跳转按钮
+    failFleet = true;
+    failSession = true;
+    ctrl.openPreviewDrawer({
+      kind: 'agent',
+      title: 'worker-broken',
+      conversationId: 'conv-agent-host',
+      targetConversationId: 'conv-child-9'
+    });
+    await waitFor(() => drawer.querySelector('.tg-drawer-error') !== null);
+    assert.ok(drawer.querySelector('[data-tg-drawer-action="jump-conversation"]'));
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('Phase 4 R1 回归: ovcard 在途卸载重挂恢复、subagents 按钮实时同步与连续跳链高亮单选', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-r1-ov', withTitlebarAnchor: true, withOverviewHost: true });
+
+  let ovCardReqCount = 0;
+  let resolvePendingCard = null;
+  const cardPayload = createPhase4OverviewCardResponse('conv-r1-ov');
+  cardPayload.counts.subagents = 0;
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') {
+      ovCardReqCount += 1;
+      if (ovCardReqCount === 1) {
+        return new Promise((resolve) => {
+          resolvePendingCard = resolve;
+        });
+      }
+      return cardPayload;
+    }
+    if (msg.method === 'insights.session') return createPhase4RichSessionResponse(msg.params.conversationId);
+    if (msg.method === 'insights.fleet') return createPhase4FleetResponse(msg.params.conversationId);
+    return undefined;
+  });
+
+  try {
+    const ovCard1 = await waitFor(() => dom.overviewPanel.querySelector('.tg-ctx-ovcard'));
+    assert.equal(ovCardReqCount, 1);
+    assert.ok(ovCard1.textContent.includes('正在加载上下文概览'));
+
+    // 1. 在途期间切至 tab 卸载 ovcard，随后旧 Promise 才 resolve，再切回 all 必须重新拉取并完成渲染
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: { enabled: true, globalEnabled: true, insights: { enabled: true, contextPlacement: 'tab' } }
+    });
+    assert.equal(dom.overviewPanel.querySelector('.tg-ctx-ovcard'), null);
+    resolvePendingCard({ ...cardPayload, fillPct: 11.1 });
+    await new Promise((r) => setTimeout(r, 40));
+
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: { enabled: true, globalEnabled: true, insights: { enabled: true, contextPlacement: 'all' } }
+    });
+    const ovCard2 = await waitFor(() => dom.overviewPanel.querySelector('.tg-ctx-ovcard'));
+    await waitFor(() => ovCardReqCount >= 2 && ovCard2.querySelector('.tg-ctx-ovcard-meter') !== null);
+    assert.ok(ovCard2.textContent.includes('56.0%'));
+
+    // 2. subagents=0 时按钮随 fleetTabVisibility 三态实时更新
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: {
+        enabled: true,
+        globalEnabled: true,
+        insights: { enabled: true, contextPlacement: 'all', fleetTabVisibility: 'when-children' }
+      }
+    });
+    const subBtnWhen = ovCard2.querySelector('[data-tg-ovcard-jump="subagents"]');
+    assert.equal(subBtnWhen.disabled, true);
+    assert.ok(subBtnWhen.getAttribute('title').includes('暂无子代理'));
+
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: {
+        enabled: true,
+        globalEnabled: true,
+        insights: { enabled: true, contextPlacement: 'all', fleetTabVisibility: 'always' }
+      }
+    });
+    assert.equal(ovCard2.querySelector('[data-tg-ovcard-jump="subagents"]').disabled, false);
+
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: {
+        enabled: true,
+        globalEnabled: true,
+        insights: { enabled: true, contextPlacement: 'all', fleetTabVisibility: 'hidden' }
+      }
+    });
+    const subBtnHidden = ovCard2.querySelector('[data-tg-ovcard-jump="subagents"]');
+    assert.equal(subBtnHidden.disabled, true);
+    assert.ok(subBtnHidden.getAttribute('title').includes('隐藏'));
+
+    // 3. 连续跳 commands -> events 仅单张卡片保留 is-highlighted
+    ovCard2.querySelector('[data-tg-ovcard-jump="commands"]').click();
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const contextPane = overlay.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => contextPane.querySelectorAll('.tg-ctx-card.is-highlighted').length === 1);
+    const firstHighlightedTitle = contextPane.querySelector('.tg-ctx-card.is-highlighted .tg-ctx-card-title')?.textContent || '';
+
+    ovCard2.querySelector('[data-tg-ovcard-jump="skills"]').click();
+    await waitFor(() => {
+      const active = contextPane.querySelectorAll('.tg-ctx-card.is-highlighted');
+      return active.length === 1 && active[0].querySelector('.tg-ctx-card-title')?.textContent !== firstHighlightedTitle;
+    });
+    assert.equal(contextPane.querySelectorAll('.tg-ctx-card.is-highlighted').length, 1);
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('Phase 4 R1 回归: 无关配置变更不重置排序、hide 态屏蔽 Modal/快捷键、repeat 过滤与孤儿触发器重绑', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-r1-settings', withTitlebarAnchor: true, withOverviewHost: true });
+  const composerCard = dom.documentObj.createElement('div');
+  composerCard.className = 'surface-composer-card';
+  dom.composer.remove();
+  composerCard.appendChild(dom.composer);
+  dom.chatPane.appendChild(composerCard);
+
+  // 预埋无任何 click 监听的孤儿触发按钮
+  const orphanTrigger = dom.documentObj.createElement('button');
+  orphanTrigger.type = 'button';
+  orphanTrigger.className = 'tg-ctx-modal-trigger';
+  orphanTrigger.setAttribute('data-tiangong-root', 'session-ctx-modal-trigger');
+  composerCard.appendChild(orphanTrigger);
+
+  const sessionPayload = createPhase4RichSessionResponse('conv-r1-settings');
+  sessionPayload.stats.toolSummary.push({
+    name: 'apply_patch',
+    source: '内置',
+    count: 1,
+    errorCount: 0,
+    estimatedTokens: 100,
+    sampleArgKeys: ['Path']
+  });
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') return sessionPayload;
+    if (msg.method === 'insights.fleet') return createPhase4FleetResponse(msg.params.conversationId);
+    return undefined;
+  });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+    // 1. 孤儿触发按钮必须被替换并能正常弹出 Modal
+    assert.equal(orphanTrigger.parentNode, null, '旧实例孤儿触发按钮必须被移除');
+    const freshTrigger = composerCard.querySelector('[data-tiangong-root="session-ctx-modal-trigger"]');
+    assert.ok(freshTrigger && freshTrigger !== orphanTrigger);
+    freshTrigger.click();
+    await waitFor(() => ctrl.getState().modalOpen === true);
+
+    // 2. Modal 打开态调用 setActiveTab('context') 必须同步关闭 Modal
+    ctrl.setActiveTab('context');
+    assert.equal(ctrl.getState().modalOpen, false, '切入 context Tab 必须关闭顶层 ContextModal');
+    assert.equal(ctrl.getActiveTab(), 'context');
+
+    // 3. 手动切工具排序为 name 后，推送无关设置变更不得覆写排序
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const contextPane = overlay.shadowRoot.querySelector('[data-tg-pane="context"]');
+    const nameSortBtn = await waitFor(() => contextPane.querySelector('[data-tool-sort="name"]'));
+    nameSortBtn.click();
+    await waitFor(() => contextPane.querySelector('[data-tool-sort="name"]')?.getAttribute('aria-pressed') === 'true');
+    assert.ok(contextPane.querySelectorAll('.tg-ctx-tool-summary-item')[0].textContent.includes('apply_patch'));
+
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: { enabled: true, globalEnabled: true, insights: { enabled: true, contextJumpEnabled: false } }
+    });
+    assert.equal(contextPane.querySelector('[data-tool-sort="name"]')?.getAttribute('aria-pressed'), 'true');
+    assert.ok(contextPane.querySelectorAll('.tg-ctx-tool-summary-item')[0].textContent.includes('apply_patch'));
+
+    // 4. repeat:true 快捷键不触发 toggle；打开态切 contextPlacement='hide' 自动关闭且不再弹出
+    ctrl.setActiveTab('chat');
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'k', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, repeat: true, preventDefault() {}, stopPropagation() {} });
+    }
+    assert.equal(ctrl.getState().modalOpen, false, 'repeat:true 长按快捷键不得触发开关');
+
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'k', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, repeat: false, preventDefault() {}, stopPropagation() {} });
+    }
+    assert.equal(ctrl.getState().modalOpen, true);
+
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: { enabled: true, globalEnabled: true, insights: { enabled: true, contextPlacement: 'hide', fleetTabVisibility: 'always' } }
+    });
+    assert.equal(ctrl.getState().modalOpen, false, '切到 hide 态必须自动关闭已打开的 Modal');
+    assert.equal(dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'), null);
+
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'k', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, repeat: false, preventDefault() {}, stopPropagation() {} });
+    }
+    assert.equal(ctrl.getState().modalOpen, false, 'hide 态下按快捷键不得再弹出 Modal');
+
+    // 5. hide 态下从编队显式点击「查看上下文」打开 Modal 后，后续 sync/refresh 不得误关，Escape 可正常关闭
+    ctrl.setActiveTab('fleet');
+    const fleetPane = overlay.shadowRoot.querySelector('[data-tg-pane="fleet"]');
+    await waitFor(() => fleetPane.querySelector('[data-member-id="conv-child-1"]') !== null);
+    fleetPane.querySelector('[data-member-id="conv-child-1"]').click();
+    const openCtxBtn = await waitFor(() => fleetPane.querySelector('[data-tg-ctx-agent-action="open-context"]'));
+    openCtxBtn.click();
+    await waitFor(() => ctrl.getCurrentConversationId() === 'conv-child-1' && ctrl.getState().modalOpen === true);
+    sandbox.__tiangongNative.refresh();
+    assert.equal(ctrl.getState().modalOpen, true, 'hide 态显式打开的 ContextModal 在后续 refresh 中不得被秒关');
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    }
+    assert.equal(ctrl.getState().modalOpen, false, 'Escape 应正常关闭 hide 态下显式打开的 Modal');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('Phase 4 R1 回归: Fiber 祖先 index/getter 抛错隔离、旧缓存失效重定位与 AgentInspector 去重稳定', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+
+  // 场景 1a（无抛错）：自身 memoizedProps 为空，遍历到 hops===1 父级 Fiber 含 props.index:0 时必须忽略并命中 #3
+  const dom1a = createSessionTabsMockDom({ pathname: '/c/conv-r1-fiber-hops', withTitlebarAnchor: true, withOverviewHost: true });
+  const msgNoThrow = dom1a.documentObj.createElement('div');
+  msgNoThrow.setAttribute('data-testid', 'agent-response');
+  msgNoThrow.textContent = '第 2 条助手回复（hops=1 父级含 index:0）';
+  msgNoThrow.__reactFiber$noThrow = { memoizedProps: {}, return: { memoizedProps: { index: 0 }, return: null } };
+  dom1a.messageList.appendChild(msgNoThrow);
+
+  const { sandbox: sb1a } = runSandbox(dom1a, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') return createPhase4RichSessionResponse(msg.params.conversationId);
+    return undefined;
+  });
+
+  try {
+    const jNoThrow = await waitFor(() => msgNoThrow.querySelector('[data-tg-ctx-jump="1"]'));
+    jNoThrow.click();
+    const overlay1a = dom1a.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const contextPane1a = overlay1a.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => {
+      const highlighted = [...contextPane1a.querySelectorAll('.tg-ctx-step-row')].find((r) => r.classList.contains('is-highlighted'));
+      return highlighted && highlighted.textContent.includes('#3');
+    });
+  } finally {
+    sb1a.__tiangongNative.dispose();
+  }
+
+  // 场景 1b（抛错 Fail-Open）：节点 stepIndex getter 抛错时不中断点击，安全回退序号映射命中 #3
+  const dom1b = createSessionTabsMockDom({ pathname: '/c/conv-r1-fiber-throw', withTitlebarAnchor: true, withOverviewHost: true });
+  const msgThrow = dom1b.documentObj.createElement('div');
+  msgThrow.setAttribute('data-testid', 'agent-response');
+  msgThrow.textContent = '第 2 条助手回复（getter 抛错）';
+  const throwingProps = {};
+  Object.defineProperty(throwingProps, 'stepIndex', {
+    enumerable: true,
+    get() {
+      throw new Error('simulated fiber getter error');
+    }
+  });
+  msgThrow.__reactFiber$bad = { memoizedProps: throwingProps, return: null };
+  dom1b.messageList.appendChild(msgThrow);
+
+  const { sandbox: sb1b } = runSandbox(dom1b, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') return createPhase4RichSessionResponse(msg.params.conversationId);
+    return undefined;
+  });
+
+  try {
+    const jThrow = await waitFor(() => msgThrow.querySelector('[data-tg-ctx-jump="1"]'));
+    jThrow.click();
+    const overlay1b = dom1b.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const contextPane1b = overlay1b.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => {
+      const highlighted = [...contextPane1b.querySelectorAll('.tg-ctx-step-row')].find((r) => r.classList.contains('is-highlighted'));
+      return highlighted && highlighted.textContent.includes('#3');
+    });
+  } finally {
+    sb1b.__tiangongNative.dispose();
+  }
+
+  // 场景 2：旧缓存仅 1 条回复，切回 chat 新增第 2 条回复并派发 insights-updated 后点第 2 条 Jump 高亮新步骤 #3
+  const dom2 = createSessionTabsMockDom({ pathname: '/c/conv-r1-cache', withTitlebarAnchor: true, withOverviewHost: true });
+  const oneReplyPayload = createPhase4RichSessionResponse('conv-r1-cache');
+  oneReplyPayload.steps = oneReplyPayload.steps.slice(0, 2);
+  let useTwoReplies = false;
+
+  const { sandbox: sb2 } = runSandbox(dom2, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') {
+      return useTwoReplies
+        ? createPhase4RichSessionResponse(msg.params.conversationId)
+        : oneReplyPayload;
+    }
+    return undefined;
+  });
+
+  try {
+    const ctrl2 = sb2.__tiangongNative.sessionTabs;
+    ctrl2.setActiveTab('context');
+    const overlay2 = dom2.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const contextPane2 = overlay2.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => contextPane2.querySelectorAll('.tg-ctx-step-row').length >= 2);
+
+    ctrl2.setActiveTab('chat');
+    useTwoReplies = true;
+    const msgNew = dom2.documentObj.createElement('div');
+    msgNew.setAttribute('data-testid', 'agent-response');
+    msgNew.textContent = '新到达的第 2 条回复';
+    dom2.messageList.appendChild(msgNew);
+    dom2.triggerMutations([{ target: dom2.messageList }]);
+
+    sb2.__tiangongReceive({
+      type: 'event',
+      event: 'insights-updated',
+      payload: { conversationId: 'conv-r1-cache' }
+    });
+
+    const jNew = await waitFor(() => msgNew.querySelector('[data-tg-ctx-jump="1"]'));
+    jNew.click();
+    await waitFor(() => {
+      const highlighted = [...contextPane2.querySelectorAll('.tg-ctx-step-row')].find((r) => r.classList.contains('is-highlighted'));
+      return highlighted && highlighted.textContent.includes('#3');
+    });
+  } finally {
+    sb2.__tiangongNative.dispose();
+  }
+
+  // 场景 3：fleet 先成功而 session 延迟失败时，.tg-ctx-agent-inspector DOM 引用保持不变
+  const dom3 = createSessionTabsMockDom({ pathname: '/c/conv-r1-agent', withTitlebarAnchor: true, withOverviewHost: true });
+  let sessionFailed = false;
+  const { sandbox: sb3 } = runSandbox(dom3, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.fleet') return createPhase4FleetResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') {
+      return new Promise((_resolve, reject) => {
+        setTimeout(() => {
+          sessionFailed = true;
+          reject(new Error('delayed session failure'));
+        }, 60);
+      });
+    }
+    return undefined;
+  });
+
+  try {
+    const ctrl3 = sb3.__tiangongNative.sessionTabs;
+    ctrl3.openPreviewDrawer({
+      kind: 'agent',
+      title: 'worker-1',
+      conversationId: 'conv-r1-agent',
+      targetConversationId: 'conv-child-1'
+    });
+    const overlay3 = dom3.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const drawer3 = overlay3.shadowRoot.querySelector('.tg-drawer');
+    const insRef = await waitFor(() => drawer3.querySelector('.tg-ctx-agent-inspector'));
+    await waitFor(() => sessionFailed === true);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(
+      drawer3.querySelector('.tg-ctx-agent-inspector'),
+      insRef,
+      'fleet 已渲染且 session 失败时不得无谓重绘销毁 AgentInspector DOM'
+    );
+  } finally {
+    sb3.__tiangongNative.dispose();
+  }
+});
+
+test('Phase 4 Final 回归: 待刷新态 Fiber/微柱正序号跳新步、微柱兜底、孤儿 Jump 重绑与全家族成员数保护', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+
+  // 场景 1a：旧缓存 2 步切回 chat，新增带 Fiber stepIndex:3 回复并派发 insights-updated，点 Jump 等新数据高亮 #3 且无未找到提示
+  const domA = createSessionTabsMockDom({ pathname: '/c/conv-fin-fiber', withTitlebarAnchor: true, withOverviewHost: true });
+  const twoStepsA = createPhase4RichSessionResponse('conv-fin-fiber');
+  twoStepsA.steps = twoStepsA.steps.slice(0, 2);
+  let useRichA = false;
+
+  const { sandbox: sbA } = runSandbox(domA, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') {
+      if (!useRichA) return twoStepsA;
+      return new Promise((resolve) => {
+        setTimeout(() => resolve(createPhase4RichSessionResponse(msg.params.conversationId)), 30);
+      });
+    }
+    return undefined;
+  });
+
+  try {
+    const ctrlA = sbA.__tiangongNative.sessionTabs;
+    ctrlA.setActiveTab('context');
+    const overlayA = domA.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const contextPaneA = overlayA.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => contextPaneA.querySelectorAll('.tg-ctx-step-row').length === 2);
+
+    ctrlA.setActiveTab('chat');
+    useRichA = true;
+    const msgFiber3 = domA.documentObj.createElement('div');
+    msgFiber3.setAttribute('data-testid', 'agent-response');
+    msgFiber3.textContent = '新到达带 Fiber stepIndex:3 的回复';
+    msgFiber3.__reactFiber$step3 = { memoizedProps: { stepIndex: 3 }, return: null };
+    domA.messageList.appendChild(msgFiber3);
+    domA.triggerMutations([{ target: domA.messageList }]);
+
+    sbA.__tiangongReceive({
+      type: 'event',
+      event: 'insights-updated',
+      payload: { conversationId: 'conv-fin-fiber' }
+    });
+
+    const j3 = await waitFor(() => msgFiber3.querySelector('[data-tg-ctx-jump="1"]'));
+    j3.click();
+    await waitFor(() => {
+      const highlighted = [...contextPaneA.querySelectorAll('.tg-ctx-step-row')].find((r) => r.classList.contains('is-highlighted'));
+      return highlighted && highlighted.textContent.includes('#3');
+    });
+    assert.equal(contextPaneA.textContent.includes('未找到步骤'), false, '待刷新态 Fiber Jump 不得在旧数据上残留未找到步骤误报');
+  } finally {
+    sbA.__tiangongNative.dispose();
+  }
+
+  // 场景 1b：旧缓存 2 步切回 chat，派发 insights-updated 后点击 ovcard data-tg-bar-step="3" 微柱，等新数据高亮 #3 且无未找到提示
+  const domB = createSessionTabsMockDom({ pathname: '/c/conv-fin-bar', withTitlebarAnchor: true, withOverviewHost: true });
+  const twoStepsB = createPhase4RichSessionResponse('conv-fin-bar');
+  twoStepsB.steps = twoStepsB.steps.slice(0, 2);
+  let useRichB = false;
+
+  const { sandbox: sbB } = runSandbox(domB, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') {
+      if (!useRichB) return twoStepsB;
+      return new Promise((resolve) => {
+        setTimeout(() => resolve(createPhase4RichSessionResponse(msg.params.conversationId)), 30);
+      });
+    }
+    return undefined;
+  });
+
+  try {
+    const ctrlB = sbB.__tiangongNative.sessionTabs;
+    const ovCardB = await waitFor(() => domB.overviewPanel.querySelector('.tg-ctx-ovcard'));
+    await waitFor(() => ovCardB.querySelector('[data-tg-bar-step="3"]') !== null);
+
+    ctrlB.setActiveTab('context');
+    const overlayB = domB.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const contextPaneB = overlayB.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => contextPaneB.querySelectorAll('.tg-ctx-step-row').length === 2);
+
+    ctrlB.setActiveTab('chat');
+    useRichB = true;
+    sbB.__tiangongReceive({
+      type: 'event',
+      event: 'insights-updated',
+      payload: { conversationId: 'conv-fin-bar' }
+    });
+
+    ovCardB.querySelector('[data-tg-bar-step="3"]').click();
+    await waitFor(() => {
+      const highlighted = [...contextPaneB.querySelectorAll('.tg-ctx-step-row')].find((r) => r.classList.contains('is-highlighted'));
+      return highlighted && highlighted.textContent.includes('#3');
+    });
+    assert.equal(contextPaneB.textContent.includes('未找到步骤'), false, '待刷新态点击微柱不得在旧数据上残留未找到步骤误报');
+  } finally {
+    sbB.__tiangongNative.dispose();
+  }
+
+  // 场景 2 & 3：孤儿 Jump 按钮替换重绑、微柱异常 turnIndex 安全兜底与全家族 fleetMemberCount 不被局部 subCount 缩减
+  const domC = createSessionTabsMockDom({ pathname: '/c/conv-fin-misc', withTitlebarAnchor: true, withOverviewHost: true });
+  const orphanJump = domC.documentObj.createElement('button');
+  orphanJump.type = 'button';
+  orphanJump.className = 'tg-ctx-jump-btn';
+  orphanJump.setAttribute('data-tiangong-root', 'session-ctx-jump');
+  orphanJump.setAttribute('data-tg-ctx-jump', '1');
+  domC.msg2.appendChild(orphanJump);
+
+  let cardFetchCount = 0;
+  const fiveMemberFleet = createPhase4FleetResponse('conv-fin-misc');
+  for (let i = 2; i <= 4; i++) {
+    fiveMemberFleet.members.push({
+      ...fiveMemberFleet.members[1],
+      conversationId: `conv-child-${i}`,
+      agentName: `worker-${i}`,
+      displayName: `worker-${i}`,
+      title: `worker-${i} 子代理`
+    });
+  }
+  fiveMemberFleet.summary.totalMembers = 5;
+
+  const { sandbox: sbC } = runSandbox(domC, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') {
+      cardFetchCount += 1;
+      const card = createPhase4OverviewCardResponse(msg.params.conversationId);
+      card.counts.subagents = 1;
+      card.recentBars = [
+        { turnIndex: 0, stepIndex: 5, totalTokens: 1000, deltaTokens: 1000, hasDrop: false, hasCompaction: false },
+        { turnIndex: Number.NaN, stepIndex: null, totalTokens: 800, deltaTokens: 800, hasDrop: false, hasCompaction: false }
+      ];
+      return card;
+    }
+    if (msg.method === 'insights.fleet') return fiveMemberFleet;
+    if (msg.method === 'insights.session') return createPhase4RichSessionResponse(msg.params.conversationId);
+    return undefined;
+  });
+
+  try {
+    const ctrlC = sbC.__tiangongNative.sessionTabs;
+    // 1. 孤儿 Jump 节点必须被替换重绑，且再次 refresh 保持新节点引用幂等
+    assert.equal(orphanJump.parentNode, null, '未在当前实例登记的孤儿 Jump 按钮必须被移除');
+    const freshJump = domC.msg2.querySelector('[data-tg-ctx-jump="1"]');
+    assert.ok(freshJump && freshJump !== orphanJump);
+    sbC.__tiangongNative.refresh();
+    assert.equal(domC.msg2.querySelector('[data-tg-ctx-jump="1"]'), freshJump, '本实例已挂载 Jump 按钮在重复同步时必须保持幂等');
+
+    freshJump.click();
+    const overlayC = domC.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const contextPaneC = overlayC.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => {
+      const highlighted = [...contextPaneC.querySelectorAll('.tg-ctx-step-row')].find((r) => r.classList.contains('is-highlighted'));
+      return highlighted && highlighted.textContent.includes('#1');
+    });
+
+    // 2. 微柱异常 turnIndex 安全兜底，绝不出现 Turn 0 或 Turn NaN
+    const ovCardC = await waitFor(() => domC.overviewPanel.querySelector('.tg-ctx-ovcard'));
+    await waitFor(() => ovCardC.querySelectorAll('.tg-ctx-ovcard-bar').length === 2);
+    const fallbackBars = ovCardC.querySelectorAll('.tg-ctx-ovcard-bar');
+    assert.equal(fallbackBars[0].getAttribute('title').startsWith('Step #5 ·'), true);
+    assert.equal(fallbackBars[1].getAttribute('title').startsWith('Turn 1 ·'), true);
+
+    // 3. insights.fleet 上报 5 成员后，再触发 ovcard 刷新（subagents: 1），fleetMemberCount 仍保持 5
+    ctrlC.setActiveTab('fleet');
+    await waitFor(() => ctrlC.getState().badge.fleetMemberCount === 5);
+    ctrlC.setActiveTab('chat');
+    const prevCardCount = cardFetchCount;
+    ovCardC.querySelector('[data-tg-ovcard-action="refresh"]').click();
+    await waitFor(() => cardFetchCount > prevCardCount);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(
+      ctrlC.getState().badge.fleetMemberCount,
+      5,
+      'ovcard 局部 subagents 计数不得缩减 insights.fleet 已知的全家族成员数'
+    );
+  } finally {
+    sbC.__tiangongNative.dispose();
   }
 });
