@@ -1631,3 +1631,334 @@ test('R1 回归: narrator 模型锁定（add/model 显式与省略自切）与�
     env.cleanup();
   }
 });
+
+test('PreInvocation 规则 10: Swarm plan.json 漂移检测、宽限期、去重复位、损坏修复与豁免边界', () => {
+  const env = createFixtureEnv();
+  try {
+    const now = 1_765_000_000_000;
+    const convId = 'c-plan-drift-root';
+    const swarmDir = join(env.appDataDir, 'brain', convId, '.system_generated', 'swarm');
+    const membersPath = join(swarmDir, 'members.json');
+    const planPath = join(swarmDir, 'plan.json');
+    const expectedDisplayPath = planPath.replace(/\\/g, '/');
+
+    const writeSwarm = ({ members, plan }) => {
+      mkdirSync(swarmDir, { recursive: true });
+      writeFileSync(membersPath, JSON.stringify({ title: '测试蜂群', members }), 'utf8');
+      if (plan === null) {
+        rmSync(planPath, { force: true });
+      } else if (typeof plan === 'string') {
+        writeFileSync(planPath, plan, 'utf8');
+      } else if (plan !== undefined) {
+        writeFileSync(planPath, JSON.stringify(plan, null, 2), 'utf8');
+      }
+    };
+
+    // 1) 非 Swarm 会话（无 members.json）直接返回空对象，且在无 quota-samples.json 时也不报错
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: 'c-non-swarm',
+        invocationNum: 0,
+        lastUserInput: '你好'
+      }, { ...env, now }),
+      {}
+    );
+
+    // 2) 仅含 coordinator + monitor + narrator 时排除系统角色，不触发
+    env.addChild(convId, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    writeSwarm({
+      members: {
+        coordinator: { role: 'coordinator', killed: false },
+        monitor: { role: 'worker', killed: false },
+        narrator: { role: 'worker', killed: false }
+      },
+      plan: null
+    });
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: convId,
+        invocationNum: 0,
+        lastUserInput: '开始'
+      }, { ...env, now: now + 100 }),
+      {}
+    );
+
+    // 3) 业务 worker 均已登记在 threads[*].tasks 中时静默放行
+    writeSwarm({
+      members: {
+        coordinator: { role: 'coordinator', killed: false },
+        monitor: { role: 'worker', killed: false },
+        't01-a': { role: 'worker', killed: true },
+        't01-b': { role: 'worker', killed: true }
+      },
+      plan: {
+        goal: { title: '测试', line: '目标' },
+        tasks: { 't01-a': 'A', 't01-b': 'B' },
+        threads: [{ id: 'p0', title: 'P0', goal: '底座', tasks: ['t01-a', 't01-b'] }]
+      }
+    });
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: convId,
+        invocationNum: 0,
+        lastUserInput: '继续'
+      }, { ...env, now: now + 200 }),
+      {}
+    );
+
+    // 4) 工具循环中（invocationNum > 0）首次出现 >=2 个未归类 worker 享受 1 步宽限期
+    //    其中 t02-a 仅写了顶层 tasks 而漏入 threads[*].tasks，t02-b 完全漏录
+    writeSwarm({
+      members: {
+        coordinator: { role: 'coordinator', killed: false },
+        monitor: { role: 'worker', killed: false },
+        't01-a': { role: 'worker', killed: true },
+        't01-b': { role: 'worker', killed: true },
+        't02-a': { role: 'worker', killed: false },
+        't02-b': { role: 'worker', killed: false }
+      },
+      plan: {
+        goal: { title: '测试', line: '目标' },
+        tasks: { 't01-a': 'A', 't01-b': 'B', 't02-a': '仅顶层' },
+        threads: [{ id: 'p0', title: 'P0', goal: '底座', tasks: ['t01-a', 't01-b'] }]
+      }
+    });
+    const graceStep = dispatchHookEvent('PreInvocation', {
+      conversationId: convId,
+      invocationNum: 1,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 300 });
+    assert.deepEqual(graceStep, {}, '工具循环首次检测到漂移应先给 1 步宽限期');
+
+    // 下一步仍未补齐 -> 触发提醒（严格无 metadata、不含 @coordinator、包含准确路径与仅顶层提示）
+    const remindStep = dispatchHookEvent('PreInvocation', {
+      conversationId: convId,
+      invocationNum: 2,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 400 });
+    assert.equal(remindStep.injectSteps?.length, 1);
+    assert.deepEqual(Object.keys(remindStep.injectSteps[0].systemMessage), ['systemMessage']);
+    const msg1 = remindStep.injectSteps[0].systemMessage.systemMessage;
+    assert.match(msg1, /2\/4 个业务 worker 未归入任何 thread/);
+    assert.ok(msg1.includes(expectedDisplayPath), '提醒文案必须包含精确 plan.json 路径');
+    assert.match(msg1, /t02-a/);
+    assert.match(msg1, /t02-b/);
+    assert.match(msg1, /仅写了顶层 tasks 而漏入 threads\[\*\]\.tasks/);
+    assert.match(msg1, /1–6 组/);
+    assert.equal(msg1.includes('@coordinator'), false, '提醒文案严禁包含 @coordinator 字面量');
+
+    // 5) 去重保护：未修复且新增不足 3 个漏录成员时不重复刷屏
+    writeSwarm({
+      members: {
+        coordinator: { role: 'coordinator', killed: false },
+        't01-a': { role: 'worker', killed: true },
+        't01-b': { role: 'worker', killed: true },
+        't02-a': { role: 'worker', killed: true },
+        't02-b': { role: 'worker', killed: true },
+        't02-c': { role: 'worker', killed: false },
+        't02-d': { role: 'worker', killed: false }
+      },
+      plan: {
+        goal: { title: '测试', line: '目标' },
+        tasks: { 't01-a': 'A', 't01-b': 'B' },
+        threads: [{ id: 'p0', title: 'P0', goal: '底座', tasks: ['t01-a', 't01-b'] }]
+      }
+    });
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: convId,
+        invocationNum: 0,
+        lastUserInput: '继续'
+      }, { ...env, now: now + 500 }),
+      {},
+      '漏录从 2 增至 4（增量 2 < 3）时应静默去重'
+    );
+
+    // 漏录增至 5（2 + 3）且为新唤醒首轮 invocationNum === 0 -> 立即复提
+    writeSwarm({
+      members: {
+        coordinator: { role: 'coordinator', killed: false },
+        't01-a': { role: 'worker', killed: true },
+        't01-b': { role: 'worker', killed: true },
+        't02-a': { role: 'worker', killed: true },
+        't02-b': { role: 'worker', killed: true },
+        't02-c': { role: 'worker', killed: true },
+        't02-d': { role: 'worker', killed: true },
+        't03-live': { role: 'worker', killed: false }
+      },
+      plan: {
+        goal: { title: '测试', line: '目标' },
+        tasks: { 't01-a': 'A', 't01-b': 'B' },
+        threads: [{ id: 'p0', title: 'P0', goal: '底座', tasks: ['t01-a', 't01-b'] }]
+      }
+    });
+    const reRemind = dispatchHookEvent('PreInvocation', {
+      conversationId: convId,
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 600 });
+    assert.equal(reRemind.injectSteps?.length, 1);
+    assert.match(reRemind.injectSteps[0].systemMessage.systemMessage, /5\/7 个业务 worker/);
+    assert.match(reRemind.injectSteps[0].systemMessage.systemMessage, /未归类成员：t03-live/);
+
+    // 6) 补齐 plan.json 后自动清零去重状态；后续再次漏录 2 个成员可重新触发
+    writeSwarm({
+      members: {
+        coordinator: { role: 'coordinator', killed: false },
+        't01-a': { role: 'worker', killed: true },
+        't01-b': { role: 'worker', killed: true },
+        't02-a': { role: 'worker', killed: true },
+        't02-b': { role: 'worker', killed: true },
+        't02-c': { role: 'worker', killed: true },
+        't02-d': { role: 'worker', killed: true },
+        't03-live': { role: 'worker', killed: true }
+      },
+      plan: {
+        goal: { title: '测试', line: '目标' },
+        tasks: {},
+        threads: [{ id: 'p0', title: 'P0', goal: '底座', tasks: ['t01-a', 't01-b', 't02-a', 't02-b', 't02-c', 't02-d', 't03-live'] }]
+      }
+    });
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: convId,
+        invocationNum: 0,
+        lastUserInput: '继续'
+      }, { ...env, now: now + 700 }),
+      {}
+    );
+
+    writeSwarm({
+      members: {
+        coordinator: { role: 'coordinator', killed: false },
+        't01-a': { role: 'worker', killed: true },
+        't01-b': { role: 'worker', killed: true },
+        't02-a': { role: 'worker', killed: true },
+        't02-b': { role: 'worker', killed: true },
+        't02-c': { role: 'worker', killed: true },
+        't02-d': { role: 'worker', killed: true },
+        't03-live': { role: 'worker', killed: true },
+        't04-x': { role: 'worker', killed: false },
+        't04-y': { role: 'worker', killed: false }
+      },
+      plan: {
+        goal: { title: '测试', line: '目标' },
+        tasks: {},
+        threads: [{ id: 'p0', title: 'P0', goal: '底座', tasks: ['t01-a', 't01-b', 't02-a', 't02-b', 't02-c', 't02-d', 't03-live'] }]
+      }
+    });
+    const afterReset = dispatchHookEvent('PreInvocation', {
+      conversationId: convId,
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 800 });
+    assert.equal(afterReset.injectSteps?.length, 1);
+    assert.match(afterReset.injectSteps[0].systemMessage.systemMessage, /2\/9 个业务 worker/);
+
+    // 7) 损坏 JSON 与缺失 plan.json 场景
+    const brokenConvId = 'c-plan-broken';
+    env.addChild(brokenConvId, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    const brokenDir = join(env.appDataDir, 'brain', brokenConvId, '.system_generated', 'swarm');
+    mkdirSync(brokenDir, { recursive: true });
+    writeFileSync(join(brokenDir, 'members.json'), JSON.stringify({
+      members: { coordinator: { role: 'coordinator' }, 'w-1': { role: 'worker' }, 'w-2': { role: 'worker' } }
+    }), 'utf8');
+    writeFileSync(join(brokenDir, 'plan.json'), '{bad json', 'utf8');
+    const brokenRes = dispatchHookEvent('PreInvocation', {
+      conversationId: brokenConvId,
+      invocationNum: 1,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 900 });
+    assert.equal(brokenRes.injectSteps?.length, 1);
+    assert.match(brokenRes.injectSteps[0].systemMessage.systemMessage, /内容损坏/);
+
+    const missingPlanConvId = 'c-plan-missing';
+    env.addChild(missingPlanConvId, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    const missingDir = join(env.appDataDir, 'brain', missingPlanConvId, '.system_generated', 'swarm');
+    mkdirSync(missingDir, { recursive: true });
+    writeFileSync(join(missingDir, 'members.json'), JSON.stringify({
+      members: { coordinator: { role: 'coordinator' }, 'w-1': { role: 'worker' }, 'w-2': { role: 'worker' } }
+    }), 'utf8');
+    const missingRes = dispatchHookEvent('PreInvocation', {
+      conversationId: missingPlanConvId,
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 1000 });
+    assert.equal(missingRes.injectSteps?.length, 1);
+    assert.match(missingRes.injectSteps[0].systemMessage.systemMessage, /尚未创建 plan\.json/);
+
+    // 8) 豁免边界：子会话、低配额软冻结、#skip-plan-drift、关闭配置开关均不触发
+    const childConvId = 'c-plan-child';
+    env.addChild(childConvId, 'worker-sub', convId, 0, 'CASCADE_RUN_STATUS_RUNNING');
+    const childDir = join(env.appDataDir, 'brain', childConvId, '.system_generated', 'swarm');
+    mkdirSync(childDir, { recursive: true });
+    writeFileSync(join(childDir, 'members.json'), JSON.stringify({
+      members: { coordinator: { role: 'coordinator' }, 'h-1': { role: 'worker' }, 'h-2': { role: 'worker' } }
+    }), 'utf8');
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: childConvId,
+        invocationNum: 0,
+        lastUserInput: '执行'
+      }, { ...env, now: now + 1100 }),
+      {},
+      '子会话绝不应触发 plan.json 漂移提醒'
+    );
+
+    const lowQuotaConvId = 'c-plan-low-quota';
+    env.addChild(lowQuotaConvId, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    env.addChild('c-plan-low-w1', 'worker-a', lowQuotaConvId, 0, 'CASCADE_RUN_STATUS_RUNNING');
+    const lqDir = join(env.appDataDir, 'brain', lowQuotaConvId, '.system_generated', 'swarm');
+    mkdirSync(lqDir, { recursive: true });
+    writeFileSync(join(lqDir, 'members.json'), JSON.stringify({
+      members: { coordinator: { role: 'coordinator' }, 'w-1': { role: 'worker' }, 'w-2': { role: 'worker' } }
+    }), 'utf8');
+    env.setQuota({ fiveHourPct: 4.0, weeklyPct: 50, fiveHourReset: now + 3600_000, now: now + 1200 });
+    const lqFirst = dispatchHookEvent('PreInvocation', {
+      conversationId: lowQuotaConvId,
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 1200 });
+    assert.match(lqFirst.injectSteps?.[0]?.systemMessage?.systemMessage || '', /只收不发/);
+    // 同低配额周期内再次调用（软冻结已去重）：依然处于低配额态，不应改弹 plan.json 漂移提醒
+    const lqSecond = dispatchHookEvent('PreInvocation', {
+      conversationId: lowQuotaConvId,
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 1250 });
+    assert.deepEqual(lqSecond, {}, '低配额软冻结态内不应插入 plan.json 维护提醒');
+
+    const skipConvId = 'c-plan-skip';
+    env.addChild(skipConvId, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    const skipDir = join(env.appDataDir, 'brain', skipConvId, '.system_generated', 'swarm');
+    mkdirSync(skipDir, { recursive: true });
+    writeFileSync(join(skipDir, 'members.json'), JSON.stringify({
+      members: { coordinator: { role: 'coordinator' }, 'w-1': { role: 'worker' }, 'w-2': { role: 'worker' } }
+    }), 'utf8');
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: skipConvId,
+        invocationNum: 0,
+        lastUserInput: '继续 #skip-plan-drift'
+      }, { ...env, now: now + 1300 }),
+      {}
+    );
+
+    saveSettings({
+      modules: { quotaGuard: { swarmWorkflow: { planDriftReminderEnabled: false } } }
+    }, { dataDir: env.dataDir });
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: skipConvId,
+        invocationNum: 0,
+        lastUserInput: '继续'
+      }, { ...env, now: now + 1400 }),
+      {}
+    );
+
+    const driftEvents = readEvents({ dataDir: env.dataDir }).filter((e) => e.rule === 'swarm_plan_drift_remind');
+    assert.equal(driftEvents.length, 5);
+  } finally {
+    env.cleanup();
+  }
+});

@@ -72,7 +72,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
       swarmWorkflow: {
         autoReviewLoopEnabled: true,
         stopGateRequireReview: true,
-        escalationRetryLimit: 2
+        escalationRetryLimit: 2,
+        planDriftReminderEnabled: true,
+        planDriftMinMissingWorkers: 2
       }
     },
     devServers: {
@@ -301,7 +303,9 @@ export function sanitizeSettings(raw) {
         swarmWorkflow: {
           autoReviewLoopEnabled: toBool(sw.autoReviewLoopEnabled, dqg.swarmWorkflow.autoReviewLoopEnabled),
           stopGateRequireReview: toBool(sw.stopGateRequireReview, dqg.swarmWorkflow.stopGateRequireReview),
-          escalationRetryLimit: clampNumber(sw.escalationRetryLimit, dqg.swarmWorkflow.escalationRetryLimit, 1, 10, true)
+          escalationRetryLimit: clampNumber(sw.escalationRetryLimit, dqg.swarmWorkflow.escalationRetryLimit, 1, 10, true),
+          planDriftReminderEnabled: toBool(sw.planDriftReminderEnabled, dqg.swarmWorkflow.planDriftReminderEnabled),
+          planDriftMinMissingWorkers: clampNumber(sw.planDriftMinMissingWorkers, dqg.swarmWorkflow.planDriftMinMissingWorkers, 1, 20, true)
         }
       },
       devServers: {

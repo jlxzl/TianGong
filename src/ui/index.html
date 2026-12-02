@@ -842,6 +842,14 @@
                             </div>
                             <input id="stop-gate" name="swarmWorkflow.stopGateRequireReview" type="checkbox" switch>
                           </div>
+
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="plan-drift-remind">启用 Swarm <code>plan.json</code> 漂移提醒</label>
+                              <span class="hint">检测到压缩丢路径或漏录 worker 即将掉入蜂巢图 Other 时，自动注入真实路径与 1–6 组归类提醒，逃生口 <code>#skip-plan-drift</code></span>
+                            </div>
+                            <input id="plan-drift-remind" name="swarmWorkflow.planDriftReminderEnabled" type="checkbox" switch>
+                          </div>
                         </div>
 
                         <div class="numeric-grid">
@@ -849,6 +857,11 @@
                             <label for="escalation-limit">同根因不收敛升级 L1 上限 (轮，1–10)</label>
                             <input id="escalation-limit" name="swarmWorkflow.escalationRetryLimit" type="number" min="1" max="10" step="1" inputmode="numeric" aria-describedby="escalation-limit-hint">
                             <span id="escalation-limit-hint" class="hint">同一问题连续达到该轮次未收敛即升级 L1 根治；R2+ 仅接收确定性客观缺陷，禁主观风格翻案</span>
+                          </div>
+                          <div class="field-col">
+                            <label for="plan-drift-min">plan.json 漏录提醒阈值 (个，1–20)</label>
+                            <input id="plan-drift-min" name="swarmWorkflow.planDriftMinMissingWorkers" type="number" min="1" max="20" step="1" inputmode="numeric" aria-describedby="plan-drift-min-hint">
+                            <span id="plan-drift-min-hint" class="hint">未归入任意 thread 的业务 worker 达到该数量时触发提醒（默认 2 个，自动排除 monitor / narrator）</span>
                           </div>
                         </div>
                       </fieldset>

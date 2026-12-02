@@ -316,6 +316,7 @@ const RULE_LABELS: Record<string, string> = {
   quota_child_brake: '子会话低配额紧急刹车',
   quota_child_soft_brake: '子会话低配额预警刹车',
   stop_require_review_loop: '未审查防偷懒门禁',
+  swarm_plan_drift_remind: 'Swarm 蜂巢计划漂移提醒',
   cache_unexpected_drop: '同模型缓存突发掉 0',
   auto_update: '后台自动更新'
 };
@@ -1158,7 +1159,9 @@ function renderSettings(settings: any) {
 
     ($('auto-review-loop') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.autoReviewLoopEnabled);
     ($('stop-gate') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.stopGateRequireReview);
+    ($('plan-drift-remind') as HTMLInputElement).checked = qg.swarmWorkflow.planDriftReminderEnabled !== false;
     ($('escalation-limit') as HTMLInputElement).value = String(qg.swarmWorkflow.escalationRetryLimit);
+    ($('plan-drift-min') as HTMLInputElement).value = String(qg.swarmWorkflow.planDriftMinMissingWorkers ?? 2);
 
     const au = settings.autoUpdate || {};
     ($('auto-check-start') as HTMLInputElement).checked = au.autoCheckOnStart !== false;
@@ -1294,7 +1297,8 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
       ['cold-ctx-k', Math.round(qg.cacheProtection.coldStartMinCtxTokens / 1000)],
       ['cold-idle-min', qg.cacheProtection.coldStartIdleMinutes],
       ['large-ctx-k', Math.round(qg.cacheProtection.largeCtxSwitchThresholdTokens / 1000)],
-      ['escalation-limit', qg.swarmWorkflow.escalationRetryLimit]
+      ['escalation-limit', qg.swarmWorkflow.escalationRetryLimit],
+      ['plan-drift-min', qg.swarmWorkflow.planDriftMinMissingWorkers ?? 2]
     );
   }
   if (ds) {
@@ -1386,7 +1390,9 @@ function collectPatchFromForm() {
         swarmWorkflow: {
           autoReviewLoopEnabled: checked('auto-review-loop'),
           stopGateRequireReview: checked('stop-gate'),
-          escalationRetryLimit: num('escalation-limit', curQg?.swarmWorkflow?.escalationRetryLimit ?? 2)
+          escalationRetryLimit: num('escalation-limit', curQg?.swarmWorkflow?.escalationRetryLimit ?? 2),
+          planDriftReminderEnabled: checked('plan-drift-remind'),
+          planDriftMinMissingWorkers: num('plan-drift-min', curQg?.swarmWorkflow?.planDriftMinMissingWorkers ?? 2)
         }
       },
       devServers: {

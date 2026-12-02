@@ -245,21 +245,40 @@ test('settings: 深度合并、边界消毒、坏 JSON 回退与无 BOM 原子�
     assert.equal(emptyNumSanitized.modules.quotaGuard.quota.freshnessMinutes, 10);
     assert.equal(emptyNumSanitized.modules.quotaGuard.cacheProtection.coldStartMinCtxTokens, 150000);
 
-    // 验证 weeklySoftFreezePct 默认值、1..30 整数消毒与旧版 maxReviewRounds 自动清洗
+    // 验证 weeklySoftFreezePct 默认值、1..30 整数消毒、planDrift 配置消毒与旧版 maxReviewRounds 自动清洗
     assert.equal(init.modules.quotaGuard.quota.weeklySoftFreezePct, 2);
     assert.equal('maxReviewRounds' in init.modules.quotaGuard.swarmWorkflow, false);
+    assert.equal(init.modules.quotaGuard.swarmWorkflow.planDriftReminderEnabled, true);
+    assert.equal(init.modules.quotaGuard.swarmWorkflow.planDriftMinMissingWorkers, 2);
 
     const weeklyAndLegacy = sanitizeSettings({
       modules: {
         quotaGuard: {
           quota: { weeklySoftFreezePct: 0 },
-          swarmWorkflow: { maxReviewRounds: 5, escalationRetryLimit: 3 }
+          swarmWorkflow: {
+            maxReviewRounds: 5,
+            escalationRetryLimit: 3,
+            planDriftReminderEnabled: false,
+            planDriftMinMissingWorkers: 0
+          }
         }
       }
     });
     assert.equal(weeklyAndLegacy.modules.quotaGuard.quota.weeklySoftFreezePct, 1);
     assert.equal('maxReviewRounds' in weeklyAndLegacy.modules.quotaGuard.swarmWorkflow, false);
     assert.equal(weeklyAndLegacy.modules.quotaGuard.swarmWorkflow.escalationRetryLimit, 3);
+    assert.equal(weeklyAndLegacy.modules.quotaGuard.swarmWorkflow.planDriftReminderEnabled, false);
+    assert.equal(weeklyAndLegacy.modules.quotaGuard.swarmWorkflow.planDriftMinMissingWorkers, 1);
+    assert.equal(
+      sanitizeSettings({ modules: { quotaGuard: { swarmWorkflow: { planDriftMinMissingWorkers: 99 } } } })
+        .modules.quotaGuard.swarmWorkflow.planDriftMinMissingWorkers,
+      20
+    );
+    assert.equal(
+      sanitizeSettings({ modules: { quotaGuard: { swarmWorkflow: { planDriftMinMissingWorkers: '' } } } })
+        .modules.quotaGuard.swarmWorkflow.planDriftMinMissingWorkers,
+      2
+    );
 
     assert.equal(
       sanitizeSettings({ modules: { quotaGuard: { quota: { weeklySoftFreezePct: 45 } } } }).modules.quotaGuard.quota.weeklySoftFreezePct,

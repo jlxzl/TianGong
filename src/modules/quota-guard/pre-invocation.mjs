@@ -1,5 +1,5 @@
 /**
- * Quota Guard - PreInvocation 处理器（规则 8 冷启动熔断闸 + 规则 9 Gemini 双档低配额自动收尾）
+ * Quota Guard - PreInvocation 处理器（规则 8 冷启动熔断闸 + 规则 9 Gemini 双档低配额自动收尾 + 规则 10 Swarm plan.json 漂移提醒）
  *
  * Phase 0 实测确认：
  * - 首轮调用的 payload.invocationNum 为 0（0-based），后续工具循环中为 1, 2...
@@ -30,6 +30,7 @@ import {
   hasEscapeHatch,
   shouldUseMultiAgentQuotaThresholds
 } from './helpers.mjs';
+import { evaluateSwarmPlanDriftReminder } from './swarm-plan-drift.mjs';
 
 export function handlePreInvocation(payload, ctx) {
   const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = ctx;
@@ -144,6 +145,7 @@ export function handlePreInvocation(payload, ctx) {
   }
 
   // 规则 9：Gemini 双档低配额自动收尾（严格单周期去重，无 metadata 纯 systemMessage 注入）
+  let inQuotaWindDown = false;
   if (
     qg.quota.enabled &&
     !hasEscapeHatch(lastUserInput, '#continue') &&
@@ -159,197 +161,205 @@ export function handlePreInvocation(payload, ctx) {
 
     const hasFresh5h = Boolean(quota.fiveHour?.fresh);
     const hasFreshWeekly = Boolean(quota.weekly?.fresh);
-    if (!hasFresh5h && !hasFreshWeekly) return {};
-
-    const hierarchy = getHierarchy();
-    const isChild = hierarchy.self.isChild;
-    const isMonitor = Boolean(hierarchy.self.isMonitor);
-    const isNarrator = Boolean(hierarchy.self.isNarrator);
-    if ((isMonitor || isNarrator) && !hierarchy.treeHasActiveSwarm && !hierarchy.hasActiveMultiAgent) {
-      return {};
-    }
-    const isSwarm = (hierarchy.activeNonMonitorSwarmWorkers || []).length > 0;
-    const hasActiveSubagents = hierarchy.activeSubagents.length > 0;
-    const useMultiAgentThresholds = shouldUseMultiAgentQuotaThresholds(hierarchy);
-
-    const hard5hThreshold = useMultiAgentThresholds
-      ? qg.quota.swarm5hHardWindDownPct
-      : qg.quota.singleSession5hWindDownPct;
-
-    const hit5hHard = Boolean(hasFresh5h && quota.fiveHour.remainingPct <= hard5hThreshold);
-    const hitWeeklyHard = Boolean(hasFreshWeekly && quota.weekly.remainingPct <= qg.quota.weeklyWindDownPct);
-
-    if (hit5hHard || hitWeeklyHard) {
-      const fiveHourResetTimeMs = hit5hHard ? Number(quota.fiveHour?.resetTimeMs || 0) : 0;
-      const weeklyResetTimeMs = hitWeeklyHard ? Number(quota.weekly?.resetTimeMs || 0) : 0;
-      const resetTimeMs = Math.max(fiveHourResetTimeMs, weeklyResetTimeMs) || 'unknown';
-      const dedupeKey = `${conversationId}::${resetTimeMs}::hard`;
-
-      // 同时检查同周期内是否已由另一配额窗口（5h 或周限额）触发过且尚未恢复的强收尾，避免重复注入
-      if (
-        !hasStateKey(dedupeKey, { dataDir, now }) &&
-        !hasActiveHardWindDown(conversationId, quota, {
-          dataDir,
-          now,
-          fiveHourThreshold: hard5hThreshold,
-          weeklyThreshold: qg.quota.weeklyWindDownPct
-        })
-      ) {
-        const reasons = [];
-        if (hit5hHard) reasons.push(`Gemini 5h 窗口仅剩 ${quota.fiveHour.remainingPct}%（已触达强收尾线 ≤ ${hard5hThreshold}%）`);
-        if (hitWeeklyHard) reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（已触达强收尾线 ≤ ${qg.quota.weeklyWindDownPct}%）`);
-
-        markStateKey(dedupeKey, {
-          mode: 'hard',
-          isSwarm,
-          isChild,
-          trigger5h: hit5hHard,
-          triggerWeekly: hitWeeklyHard,
-          fiveHourResetTimeMs,
-          weeklyResetTimeMs,
-          resetTimeMs
-        }, { dataDir, now });
-        markStateKey(`${conversationId}::windDownHard`, {
-          mode: 'hard',
-          trigger5h: hit5hHard,
-          triggerWeekly: hitWeeklyHard,
-          fiveHourResetTimeMs,
-          weeklyResetTimeMs,
-          resetTimeMs
-        }, { dataDir, now });
-
-        const text = isChild
-          ? buildChildBrakeMessage({
-              kind: hierarchy.self.kind,
-              isReadOnlyOrSandboxed: hierarchy.self.isReadOnlyOrSandboxed,
-              isMonitor,
-              isNarrator,
-              reasons,
-              isSoftFreeze: false
-            })
-          : buildHardWindDownMessage({ isSwarm, hasActiveSubagents, reasons });
-
-        const ruleName = isChild ? 'quota_child_brake' : 'quota_hard_wind_down';
-        const targetLabel = isChild
-          ? (isMonitor
-              ? 'monitor 静默保护'
-              : (isNarrator
-                  ? 'narrator 静默保护'
-                  : (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 紧急刹车' : '子代理紧急刹车')))
-          : (isSwarm ? 'Swarm 强收尾' : (hasActiveSubagents ? '多子代理强收尾' : '单会话强收尾'));
-
-        appendEvent({
-          ts: now,
-          event: 'PreInvocation',
-          rule: ruleName,
-          action: 'inject',
-          conversationId,
-          target: targetLabel,
-          reason: reasons.join('，')
-        }, { dataDir });
-
-        return {
-          injectSteps: [
-            {
-              systemMessage: { systemMessage: text }
-            }
-          ]
-        };
+    if (hasFresh5h || hasFreshWeekly) {
+      const hierarchy = getHierarchy();
+      const isChild = hierarchy.self.isChild;
+      const isMonitor = Boolean(hierarchy.self.isMonitor);
+      const isNarrator = Boolean(hierarchy.self.isNarrator);
+      if ((isMonitor || isNarrator) && !hierarchy.treeHasActiveSwarm && !hierarchy.hasActiveMultiAgent) {
+        return {};
       }
-      return {};
-    }
+      const isSwarm = (hierarchy.activeNonMonitorSwarmWorkers || []).length > 0;
+      const hasActiveSubagents = hierarchy.activeSubagents.length > 0;
+      const useMultiAgentThresholds = shouldUseMultiAgentQuotaThresholds(hierarchy);
 
-    const hit5hSoft = Boolean(
-      useMultiAgentThresholds &&
-      hasFresh5h &&
-      quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct
-    );
-    const hitWeeklySoft = Boolean(
-      useMultiAgentThresholds &&
-      hasFreshWeekly &&
-      quota.weekly.remainingPct <= qg.quota.weeklySoftFreezePct
-    );
-    if (hit5hSoft || hitWeeklySoft) {
-      const fiveHourResetTimeMs = hit5hSoft ? Number(quota.fiveHour?.resetTimeMs || 0) : 0;
-      const weeklyResetTimeMs = hitWeeklySoft ? Number(quota.weekly?.resetTimeMs || 0) : 0;
-      const resetTimeMs = Math.max(fiveHourResetTimeMs, weeklyResetTimeMs) || 'unknown';
-      const dedupeKey = `${conversationId}::${resetTimeMs}::soft`;
+      const hard5hThreshold = useMultiAgentThresholds
+        ? qg.quota.swarm5hHardWindDownPct
+        : qg.quota.singleSession5hWindDownPct;
 
-      if (
-        !hasStateKey(dedupeKey, { dataDir, now }) &&
-        !hasActiveSoftFreeze(conversationId, quota, {
-          dataDir,
-          now,
-          fiveHourThreshold: qg.quota.swarm5hSoftFreezePct,
-          weeklyThreshold: qg.quota.weeklySoftFreezePct
-        }) &&
-        !hasActiveHardWindDown(conversationId, quota, {
-          dataDir,
-          now,
-          fiveHourThreshold: hard5hThreshold,
-          weeklyThreshold: qg.quota.weeklyWindDownPct
-        })
-      ) {
-        markStateKey(dedupeKey, {
-          mode: 'soft',
-          isSwarm,
-          isChild,
-          trigger5h: hit5hSoft,
-          triggerWeekly: hitWeeklySoft,
-          fiveHourResetTimeMs,
-          weeklyResetTimeMs,
-          resetTimeMs
-        }, { dataDir, now });
-        markStateKey(`${conversationId}::windDownSoft`, {
-          mode: 'soft',
-          trigger5h: hit5hSoft,
-          triggerWeekly: hitWeeklySoft,
-          fiveHourResetTimeMs,
-          weeklyResetTimeMs,
-          resetTimeMs
-        }, { dataDir, now });
-        const reasons = [];
-        if (hit5hSoft) {
-          reasons.push(`Gemini 5h 窗口仅剩 ${quota.fiveHour.remainingPct}%（已触达多代理只收不发软冻结线 ≤ ${qg.quota.swarm5hSoftFreezePct}%）`);
-        }
-        if (hitWeeklySoft) {
-          reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（已触达多代理只收不发软冻结线 ≤ ${qg.quota.weeklySoftFreezePct}%）`);
-        }
-        const text = isChild
-          ? buildChildBrakeMessage({
-              kind: hierarchy.self.kind,
-              isReadOnlyOrSandboxed: hierarchy.self.isReadOnlyOrSandboxed,
-              isMonitor,
-              isNarrator,
-              reasons,
-              isSoftFreeze: true
-            })
-          : buildSwarmSoftFreezeMessage({ reasons, hasActiveSubagents });
-        appendEvent({
-          ts: now,
-          event: 'PreInvocation',
-          rule: isChild ? 'quota_child_soft_brake' : 'quota_swarm_soft_freeze',
-          action: 'inject',
-          conversationId,
-          target: isChild
+      const hit5hHard = Boolean(hasFresh5h && quota.fiveHour.remainingPct <= hard5hThreshold);
+      const hitWeeklyHard = Boolean(hasFreshWeekly && quota.weekly.remainingPct <= qg.quota.weeklyWindDownPct);
+
+      if (hit5hHard || hitWeeklyHard) {
+        inQuotaWindDown = true;
+        const fiveHourResetTimeMs = hit5hHard ? Number(quota.fiveHour?.resetTimeMs || 0) : 0;
+        const weeklyResetTimeMs = hitWeeklyHard ? Number(quota.weekly?.resetTimeMs || 0) : 0;
+        const resetTimeMs = Math.max(fiveHourResetTimeMs, weeklyResetTimeMs) || 'unknown';
+        const dedupeKey = `${conversationId}::${resetTimeMs}::hard`;
+
+        // 同时检查同周期内是否已由另一配额窗口（5h 或周限额）触发过且尚未恢复的强收尾，避免重复注入
+        if (
+          !hasStateKey(dedupeKey, { dataDir, now }) &&
+          !hasActiveHardWindDown(conversationId, quota, {
+            dataDir,
+            now,
+            fiveHourThreshold: hard5hThreshold,
+            weeklyThreshold: qg.quota.weeklyWindDownPct
+          })
+        ) {
+          const reasons = [];
+          if (hit5hHard) reasons.push(`Gemini 5h 窗口仅剩 ${quota.fiveHour.remainingPct}%（已触达强收尾线 ≤ ${hard5hThreshold}%）`);
+          if (hitWeeklyHard) reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（已触达强收尾线 ≤ ${qg.quota.weeklyWindDownPct}%）`);
+
+          markStateKey(dedupeKey, {
+            mode: 'hard',
+            isSwarm,
+            isChild,
+            trigger5h: hit5hHard,
+            triggerWeekly: hitWeeklyHard,
+            fiveHourResetTimeMs,
+            weeklyResetTimeMs,
+            resetTimeMs
+          }, { dataDir, now });
+          markStateKey(`${conversationId}::windDownHard`, {
+            mode: 'hard',
+            trigger5h: hit5hHard,
+            triggerWeekly: hitWeeklyHard,
+            fiveHourResetTimeMs,
+            weeklyResetTimeMs,
+            resetTimeMs
+          }, { dataDir, now });
+
+          const text = isChild
+            ? buildChildBrakeMessage({
+                kind: hierarchy.self.kind,
+                isReadOnlyOrSandboxed: hierarchy.self.isReadOnlyOrSandboxed,
+                isMonitor,
+                isNarrator,
+                reasons,
+                isSoftFreeze: false
+              })
+            : buildHardWindDownMessage({ isSwarm, hasActiveSubagents, reasons });
+
+          const ruleName = isChild ? 'quota_child_brake' : 'quota_hard_wind_down';
+          const targetLabel = isChild
             ? (isMonitor
-                ? 'monitor 预警静默'
+                ? 'monitor 静默保护'
                 : (isNarrator
-                    ? 'narrator 预警静默'
-                    : (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 预警刹车' : '子代理预警刹车')))
-            : (isSwarm ? 'Swarm 只收不发' : '多子代理只收不发'),
-          reason: reasons.join('，')
-        }, { dataDir });
+                    ? 'narrator 静默保护'
+                    : (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 紧急刹车' : '子代理紧急刹车')))
+            : (isSwarm ? 'Swarm 强收尾' : (hasActiveSubagents ? '多子代理强收尾' : '单会话强收尾'));
 
-        return {
-          injectSteps: [
-            {
-              systemMessage: { systemMessage: text }
-            }
-          ]
-        };
+          appendEvent({
+            ts: now,
+            event: 'PreInvocation',
+            rule: ruleName,
+            action: 'inject',
+            conversationId,
+            target: targetLabel,
+            reason: reasons.join('，')
+          }, { dataDir });
+
+          return {
+            injectSteps: [
+              {
+                systemMessage: { systemMessage: text }
+              }
+            ]
+          };
+        }
+        return {};
+      }
+
+      const hit5hSoft = Boolean(
+        useMultiAgentThresholds &&
+        hasFresh5h &&
+        quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct
+      );
+      const hitWeeklySoft = Boolean(
+        useMultiAgentThresholds &&
+        hasFreshWeekly &&
+        quota.weekly.remainingPct <= qg.quota.weeklySoftFreezePct
+      );
+      if (hit5hSoft || hitWeeklySoft) {
+        inQuotaWindDown = true;
+        const fiveHourResetTimeMs = hit5hSoft ? Number(quota.fiveHour?.resetTimeMs || 0) : 0;
+        const weeklyResetTimeMs = hitWeeklySoft ? Number(quota.weekly?.resetTimeMs || 0) : 0;
+        const resetTimeMs = Math.max(fiveHourResetTimeMs, weeklyResetTimeMs) || 'unknown';
+        const dedupeKey = `${conversationId}::${resetTimeMs}::soft`;
+
+        if (
+          !hasStateKey(dedupeKey, { dataDir, now }) &&
+          !hasActiveSoftFreeze(conversationId, quota, {
+            dataDir,
+            now,
+            fiveHourThreshold: qg.quota.swarm5hSoftFreezePct,
+            weeklyThreshold: qg.quota.weeklySoftFreezePct
+          }) &&
+          !hasActiveHardWindDown(conversationId, quota, {
+            dataDir,
+            now,
+            fiveHourThreshold: hard5hThreshold,
+            weeklyThreshold: qg.quota.weeklyWindDownPct
+          })
+        ) {
+          markStateKey(dedupeKey, {
+            mode: 'soft',
+            isSwarm,
+            isChild,
+            trigger5h: hit5hSoft,
+            triggerWeekly: hitWeeklySoft,
+            fiveHourResetTimeMs,
+            weeklyResetTimeMs,
+            resetTimeMs
+          }, { dataDir, now });
+          markStateKey(`${conversationId}::windDownSoft`, {
+            mode: 'soft',
+            trigger5h: hit5hSoft,
+            triggerWeekly: hitWeeklySoft,
+            fiveHourResetTimeMs,
+            weeklyResetTimeMs,
+            resetTimeMs
+          }, { dataDir, now });
+          const reasons = [];
+          if (hit5hSoft) {
+            reasons.push(`Gemini 5h 窗口仅剩 ${quota.fiveHour.remainingPct}%（已触达多代理只收不发软冻结线 ≤ ${qg.quota.swarm5hSoftFreezePct}%）`);
+          }
+          if (hitWeeklySoft) {
+            reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（已触达多代理只收不发软冻结线 ≤ ${qg.quota.weeklySoftFreezePct}%）`);
+          }
+          const text = isChild
+            ? buildChildBrakeMessage({
+                kind: hierarchy.self.kind,
+                isReadOnlyOrSandboxed: hierarchy.self.isReadOnlyOrSandboxed,
+                isMonitor,
+                isNarrator,
+                reasons,
+                isSoftFreeze: true
+              })
+            : buildSwarmSoftFreezeMessage({ reasons, hasActiveSubagents });
+          appendEvent({
+            ts: now,
+            event: 'PreInvocation',
+            rule: isChild ? 'quota_child_soft_brake' : 'quota_swarm_soft_freeze',
+            action: 'inject',
+            conversationId,
+            target: isChild
+              ? (isMonitor
+                  ? 'monitor 预警静默'
+                  : (isNarrator
+                      ? 'narrator 预警静默'
+                      : (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 预警刹车' : '子代理预警刹车')))
+              : (isSwarm ? 'Swarm 只收不发' : '多子代理只收不发'),
+            reason: reasons.join('，')
+          }, { dataDir });
+
+          return {
+            injectSteps: [
+              {
+                systemMessage: { systemMessage: text }
+              }
+            ]
+          };
+        }
       }
     }
+  }
+
+  // 规则 10：Swarm plan.json 漂移检测与路径召回（仅在非低配额收尾态执行）
+  if (!inQuotaWindDown) {
+    const driftResult = evaluateSwarmPlanDriftReminder(payload, ctx, { getHierarchy });
+    if (driftResult) return driftResult;
   }
 
   return {};

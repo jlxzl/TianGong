@@ -18,7 +18,7 @@ const MAX_DOC_PREVIEW_CHARS = 48_000;
 const HOOK_DESCRIPTIONS = Object.freeze({
   SessionStart: '新会话启动时注入实时角色模型配表与编排策略',
   PreToolUse: '拦截 swarm / invoke_subagent / run_workflow 误切 3P、低配额新派与未声明模型',
-  PreInvocation: '模型调用前执行首轮冷启动熔断与低配额自动收尾提示',
+  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额自动收尾与 Swarm 计划漂移提醒',
   Stop: '检查 Swarm 实施波次是否遗漏独立审查员，必要时提醒补审'
 });
 
