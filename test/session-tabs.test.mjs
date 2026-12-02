@@ -3100,6 +3100,10 @@ test('Phase 4: 快捷键与 .surface-composer-card 按钮唤起居中 ContextMod
     const modalHost = await waitFor(() => dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'));
     assert.ok(modalHost.shadowRoot);
     assert.equal(ctrl.getState().modalOpen, true);
+    assert.ok(
+      modalHost.shadowRoot.querySelector('.tg-ctx-modal-dialog.tg-ctx-modal-compact'),
+      '快捷键唤起居中 ContextModal 应默认以紧凑精简模式打开'
+    );
 
     // 2. 在 Modal 内打开文件预览抽屉，验证 Escape 优先关闭内层抽屉，第二次 Escape 再关闭 Modal
     ctrl.openPreviewDrawer({ kind: 'file', title: 'b.ts', conversationId: 'conv-modal', filePath: 'src/b.ts' });
@@ -3536,7 +3540,7 @@ test('Phase 4 R1 回归: Fiber 祖先 index/getter 抛错隔离、旧缓存失�
     ctrl2.setActiveTab('context');
     const overlay2 = dom2.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
     const contextPane2 = overlay2.shadowRoot.querySelector('[data-tg-pane="context"]');
-    await waitFor(() => contextPane2.querySelectorAll('.tg-ctx-step-row').length >= 2);
+    await waitFor(() => contextPane2.querySelectorAll('.tg-ctx-cat-group').length >= 1);
 
     ctrl2.setActiveTab('chat');
     useTwoReplies = true;
@@ -3631,7 +3635,7 @@ test('Phase 4 Final 回归: 待刷新态 Fiber/微柱正序号跳新步、微柱
     ctrlA.setActiveTab('context');
     const overlayA = domA.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
     const contextPaneA = overlayA.shadowRoot.querySelector('[data-tg-pane="context"]');
-    await waitFor(() => contextPaneA.querySelectorAll('.tg-ctx-step-row').length === 2);
+    await waitFor(() => contextPaneA.querySelectorAll('.tg-ctx-cat-group').length >= 1);
 
     ctrlA.setActiveTab('chat');
     useRichA = true;
@@ -3686,7 +3690,7 @@ test('Phase 4 Final 回归: 待刷新态 Fiber/微柱正序号跳新步、微柱
     ctrlB.setActiveTab('context');
     const overlayB = domB.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
     const contextPaneB = overlayB.shadowRoot.querySelector('[data-tg-pane="context"]');
-    await waitFor(() => contextPaneB.querySelectorAll('.tg-ctx-step-row').length === 2);
+    await waitFor(() => contextPaneB.querySelectorAll('.tg-ctx-cat-group').length >= 1);
 
     ctrlB.setActiveTab('chat');
     useRichB = true;

@@ -806,6 +806,15 @@ test('分类/DNA 切换、Thinking/Tools/Answer 筛选、按需加载全文、�
 
   await waitFor(() => container.querySelector('.tg-ctx-cat-group'));
 
+  // 默认对齐 dsh-context：7 大分类初始全部折叠，点击「全部展开」后再检查步骤行
+  assert.equal(container.querySelectorAll('.tg-ctx-step-row').length, 0, '上下文浏览器分类默认应全部折叠');
+  assert.ok(container.querySelector('.tg-ctx-bento-head'), '应采用 Bento Row 1 布局');
+  assert.ok(container.querySelectorAll('.tg-ctx-donut-svg').length >= 2, 'Row 2 应展示 Token 与耗时双 Donut');
+
+  const expandAllBtn = container.querySelectorAll('button').find((b) => b.textContent === '全部展开');
+  assert.ok(expandAllBtn);
+  expandAllBtn.click();
+
   // 验证 step.deltaTokens === 0 时只标「所在轮次较上一轮」，不误标「本步变化」
   const initialStep1Row = container.querySelectorAll('.tg-ctx-step-row').find((r) => r.querySelector('.tg-ctx-step-idx')?.textContent === '#1');
   assert.ok(initialStep1Row);
@@ -821,7 +830,7 @@ test('分类/DNA 切换、Thinking/Tools/Answer 筛选、按需加载全文、�
   let visibleIdx = container.querySelectorAll('.tg-ctx-step-idx').map((el) => el.textContent);
   assert.deepEqual(visibleIdx, ['#2']);
 
-  // 搜索 step.toolName ('run_command') 应唯一匹配 #2，清空后恢复全部步骤
+  // 搜索 step.toolName ('run_command') 应唯一匹配 #2，清空后保持展开态并恢复全部步骤
   container.querySelectorAll('.tg-ctx-pill').find((b) => b.textContent === '全部').click();
   const browserSearchInput = container.querySelector('input[placeholder="搜索步骤、工具名或正文摘要..."]');
   assert.ok(browserSearchInput);
@@ -833,7 +842,7 @@ test('分类/DNA 切换、Thinking/Tools/Answer 筛选、按需加载全文、�
   assert.ok(browserSearchClear);
   browserSearchClear.value = '';
   browserSearchClear.dispatch('input');
-  assert.equal(container.querySelectorAll('.tg-ctx-step-idx').length, 3);
+  assert.equal(container.querySelectorAll('.tg-ctx-step-idx').length, 4);
 
   // Thinking 筛选与 Answer 筛选
   const thinkingPill = container.querySelectorAll('.tg-ctx-pill').find((b) => b.textContent === 'Thinking');
@@ -1090,6 +1099,7 @@ test('Minor-1: 已有摘要缓存时加载完整全文失败必须保留摘要�
   });
 
   await waitFor(() => container.querySelector('.tg-ctx-cat-group'));
+  container.querySelectorAll('button').find((b) => b.textContent === '全部展开').click();
   const step1Row = container.querySelectorAll('.tg-ctx-step-row').find((r) => r.querySelector('.tg-ctx-step-idx')?.textContent === '#1');
   step1Row.querySelector('.tg-ctx-step-head').click();
 
@@ -1151,7 +1161,8 @@ test('Minor-2: 同会话补齐 workspaceRoot 仅轻量刷新头栏、不增发 R
 
   await waitFor(() => sessionCallCount === 1 && container.querySelector('.tg-ctx-cat-group'));
 
-  // 展开步骤 #1 并切到 Thinking 筛选态
+  // 展开分类与步骤 #1 并切到 Thinking 筛选态
+  container.querySelectorAll('button').find((b) => b.textContent === '全部展开').click();
   const step1Row = container.querySelectorAll('.tg-ctx-step-row').find((r) => r.querySelector('.tg-ctx-step-idx')?.textContent === '#1');
   step1Row.querySelector('.tg-ctx-step-head').click();
   await waitFor(() => container.textContent.includes('已展开步骤正文'));
@@ -1533,6 +1544,7 @@ test('Phase 2 增强：Treemap 下钻、历史快照 Step Picker Delta Diff、Ri
   assert.ok(loadStepsHistBtn);
   loadStepsHistBtn.click();
   await waitFor(() => historyCalls.some((c) => c.part === 'steps'));
+  container.querySelectorAll('button').find((b) => b.textContent === '全部展开').click();
   await waitFor(() => container.textContent.includes('补全历史步骤10'));
   // #0 去重后只能出现一次
   assert.equal(container.querySelectorAll('.tg-ctx-step-idx').filter((el) => el.textContent === '#0').length, 1);
@@ -2186,7 +2198,8 @@ test('R1 回归 Major-3：时间线柱状/丝带键盘聚焦仅在挂载后触�
   assert.equal(container.contains(doc.activeElement), true);
 
   // 3. 搜索框中间位置 (2, 2) 输入后选区恢复为 (2, 2)，且异步 stepDetail 回包重绘后焦点仍停留搜索框
-  // 先点击展开步骤 #2 触发挂起的异步 stepDetail 请求
+  // 先展开浏览器分类，再点击步骤 #2 触发挂起的异步 stepDetail 请求
+  container.querySelectorAll('button').find((b) => b.textContent === '全部展开').click();
   const stepRow2 = container.querySelectorAll('.tg-ctx-step-row').find((r) => r.textContent.includes('#2'));
   assert.ok(stepRow2);
   stepRow2.querySelector('.tg-ctx-step-head').click();

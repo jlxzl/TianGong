@@ -1513,19 +1513,24 @@ export function mountSessionFleetView(
   const headerSlot = makeEl(doc, 'div', 'tg-fleet-slot-header');
   const warnSlot = makeEl(doc, 'div', 'tg-fleet-slot-warn');
   const stateSlot = makeEl(doc, 'div', 'tg-fleet-slot-state');
+  const cockpitMain = makeEl(doc, 'div', 'tg-fleet-cockpit-main');
+  const cockpitRight = makeEl(doc, 'div', 'tg-fleet-cockpit-right');
   const networkSlot = makeEl(doc, 'div', 'tg-fleet-slot-network');
   const singleNoticeSlot = makeEl(doc, 'div', 'tg-fleet-slot-single');
   const swimlaneSlot = makeEl(doc, 'div', 'tg-fleet-slot-swimlanes');
   const tasksSlot = makeEl(doc, 'div', 'tg-fleet-slot-tasks');
   const inspectorSlot = makeEl(doc, 'div', 'tg-fleet-slot-inspector');
 
+  cockpitMain.appendChild(networkSlot);
+  cockpitRight.appendChild(swimlaneSlot);
+  cockpitRight.appendChild(tasksSlot);
+  cockpitMain.appendChild(cockpitRight);
+
   root.appendChild(headerSlot);
   root.appendChild(warnSlot);
   root.appendChild(stateSlot);
-  root.appendChild(networkSlot);
+  root.appendChild(cockpitMain);
   root.appendChild(singleNoticeSlot);
-  root.appendChild(swimlaneSlot);
-  root.appendChild(tasksSlot);
   root.appendChild(inspectorSlot);
   container.appendChild(root);
 
@@ -2074,6 +2079,7 @@ export function mountSessionFleetView(
     clearNode(headerSlot);
     summaryRefs = null;
 
+    const pulseHead = makeEl(doc, 'div', 'tg-fleet-pulse-head');
     const toolbar = makeEl(doc, 'div', 'tg-fleet-toolbar');
     const titleWrap = makeEl(doc, 'div', 'tg-fleet-title-wrap');
     const titleRow = makeEl(doc, 'div', 'tg-fleet-title-row');
@@ -2162,7 +2168,8 @@ export function mountSessionFleetView(
 
     toolbar.appendChild(titleWrap);
     toolbar.appendChild(actions);
-    headerSlot.appendChild(toolbar);
+    pulseHead.appendChild(toolbar);
+    headerSlot.appendChild(pulseHead);
 
     if (!model) return;
 
@@ -2223,7 +2230,7 @@ export function mountSessionFleetView(
     kpiCache.appendChild(makeEl(doc, 'span', 'tg-fleet-kpi-val', formatPct(model.summary.avgCacheHitRatePct)));
     kpis.appendChild(kpiCache);
 
-    headerSlot.appendChild(kpis);
+    pulseHead.appendChild(kpis);
     summaryRefs = {
       totalEl,
       runningWrapEl,
@@ -2303,7 +2310,7 @@ export function mountSessionFleetView(
     badgeEl.appendChild(makeEl(doc, 'span', '', st.label));
   }
 
-  function buildMemberCard(member: FleetMemberNode): HTMLElement {
+  function buildMemberCard(member: FleetMemberNode, memberOrderIndex = 0): HTMLElement {
     const st = memberStatusInfo(member);
     const role = roleInfo(member.kind);
     const isCurrent = Boolean(member.isSelf || member.conversationId === currentConvId);
@@ -2316,6 +2323,10 @@ export function mountSessionFleetView(
     if (focusedMemberId === member.conversationId) cardClasses.push('is-focused');
 
     const card = makeEl(doc, 'div', cardClasses.join(' '));
+    const accentHue = Math.round((memberOrderIndex * 137.508 + 214) % 360);
+    if (card.style && typeof card.style.setProperty === 'function') {
+      card.style.setProperty('--tg-member-accent', `hsl(${accentHue} 62% 52%)`);
+    }
     card.setAttribute('data-member-id', member.conversationId);
     card.setAttribute('data-member-depth', String(member.depth || 0));
     card.setAttribute('role', 'button');
@@ -2711,6 +2722,7 @@ export function mountSessionFleetView(
     }
     activeTiers = tiers;
 
+    const treeScroll = makeEl(doc, 'div', 'tg-fleet-tree-scroll');
     const treeEl = makeEl(doc, 'div', 'tg-fleet-tree');
     const edgeSvg = createSvgEl(doc, 'svg', {
       class: 'tg-fleet-edge-svg',
@@ -2719,6 +2731,7 @@ export function mountSessionFleetView(
     treeEl.appendChild(edgeSvg);
 
     const tiersContainer = makeEl(doc, 'div', 'tg-fleet-tiers');
+    let cardOrder = 0;
     for (const tier of tiers) {
       const tierEl = makeEl(doc, 'div', 'tg-fleet-tier');
       tierEl.setAttribute('data-depth', String(tier.depth));
@@ -2732,14 +2745,16 @@ export function mountSessionFleetView(
 
       const grid = makeEl(doc, 'div', 'tg-fleet-tier-grid');
       for (const m of tier.members) {
-        grid.appendChild(buildMemberCard(m));
+        grid.appendChild(buildMemberCard(m, cardOrder));
+        cardOrder += 1;
       }
       tierEl.appendChild(grid);
       tiersContainer.appendChild(tierEl);
     }
 
     treeEl.appendChild(tiersContainer);
-    section.appendChild(treeEl);
+    treeScroll.appendChild(treeEl);
+    section.appendChild(treeScroll);
     inlineInspectorSlot = makeEl(doc, 'div', 'tg-ctx-fleet-inline-slot');
     section.appendChild(inlineInspectorSlot);
     networkSlot.appendChild(section);
@@ -3617,6 +3632,7 @@ export function mountSessionFleetView(
     });
 
     if (filtered.length === 0) {
+      inspectorBodyEl.classList.remove('is-split');
       inspectorBodyEl.appendChild(
         makeEl(
           doc,
@@ -3688,6 +3704,7 @@ export function mountSessionFleetView(
       listEl.appendChild(row);
     }
 
+    inspectorBodyEl.classList.toggle('is-split', Boolean(selectedMsg));
     inspectorBodyEl.appendChild(listEl);
 
     if (selectedMsg) {
@@ -3866,6 +3883,10 @@ export function mountSessionFleetView(
     renderSingleSessionNotice(model);
     renderSwimlanesSection(model);
     renderTasksSection(model);
+    cockpitMain.classList.toggle(
+      'is-single-col',
+      swimlaneSlot.childNodes.length === 0 && tasksSlot.childNodes.length === 0
+    );
     renderInspectorSection(model);
   }
 

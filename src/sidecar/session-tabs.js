@@ -210,16 +210,17 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin: 6px 4px;
-  padding: 6px 8px;
-  border-radius: 9px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.22));
-  background: color-mix(in srgb, var(--secondary, rgba(127, 127, 127, 0.08)) 60%, var(--background, #ffffff));
+  gap: 5px;
+  margin: 5px 4px;
+  padding: 5px 7px;
+  border-radius: 8px;
+  border: 0.5px solid var(--border, rgba(127, 127, 127, 0.22));
+  background: var(--background, #ffffff);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
   color: var(--foreground, #1f2328);
   font-family: var(--font-sans, "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif);
   font-size: 12px;
-  line-height: 1.4;
+  line-height: 1.38;
 }
 .tg-ctx-ovcard-head {
   display: flex;
@@ -317,7 +318,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
 .tg-ctx-ovcard-body {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
   padding-top: 2px;
 }
 .tg-ctx-ovcard-state {
@@ -367,20 +368,20 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
 .tg-ctx-ovcard-metrics {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 5px;
+  gap: 4px;
 }
 .tg-ctx-ovcard-metric {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  padding: 4px 6px;
-  border-radius: 6px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
-  background: var(--background, #ffffff);
+  padding: 3px 5px;
+  border-radius: 5px;
+  border: 0.5px solid var(--border, rgba(127, 127, 127, 0.18));
+  background: color-mix(in srgb, var(--secondary, rgba(127, 127, 127, 0.08)) 42%, var(--background, #ffffff));
   min-width: 0;
 }
 .tg-ctx-ovcard-metric-k {
-  font-size: 10px;
+  font-size: 9.5px;
   color: var(--muted-foreground, #656d76);
   white-space: nowrap;
   overflow: hidden;
@@ -390,7 +391,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -400,11 +401,11 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
 .tg-ctx-ovcard-spark {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 5px 6px;
-  border-radius: 6px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
-  background: var(--background, #ffffff);
+  gap: 3px;
+  padding: 4px 5px;
+  border-radius: 5px;
+  border: 0.5px solid var(--border, rgba(127, 127, 127, 0.18));
+  background: color-mix(in srgb, var(--secondary, rgba(127, 127, 127, 0.06)) 35%, var(--background, #ffffff));
 }
 .tg-ctx-ovcard-spark-head {
   display: flex;
@@ -443,9 +444,9 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
 .tg-ctx-ovcard-bars {
   display: flex;
   align-items: flex-end;
-  gap: 3px;
-  height: 28px;
-  padding-top: 4px;
+  gap: 2px;
+  height: 24px;
+  padding-top: 3px;
 }
 .tg-ctx-ovcard-bar {
   position: relative;
@@ -492,20 +493,20 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
 .tg-ctx-ovcard-quick {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px;
+  gap: 4px;
 }
 .tg-ctx-ovcard-quick-btn {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  padding: 4px 7px;
-  border-radius: 6px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  padding: 3px 6px;
+  border-radius: 5px;
+  border: 0.5px solid var(--border, rgba(127, 127, 127, 0.2));
   background: var(--background, #ffffff);
   color: var(--foreground, #1f2328);
   font: inherit;
-  font-size: 11px;
+  font-size: 10.5px;
   cursor: pointer;
 }
 .tg-ctx-ovcard-quick-btn:hover:not(:disabled) {
@@ -533,14 +534,14 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   align-items: center;
   justify-content: center;
   gap: 5px;
-  min-height: 26px;
-  padding: 4px 8px;
+  min-height: 24px;
+  padding: 3px 8px;
   border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--primary, #2563eb) 42%, var(--border, rgba(127, 127, 127, 0.25)));
-  background: color-mix(in srgb, var(--primary, #2563eb) 10%, var(--background, #ffffff));
+  border: 0.5px solid color-mix(in srgb, var(--primary, #2563eb) 42%, var(--border, rgba(127, 127, 127, 0.25)));
+  background: color-mix(in srgb, var(--primary, #2563eb) 9%, var(--background, #ffffff));
   color: var(--primary, #2563eb);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -914,6 +915,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   let modalDrawerEl = null;
   let modalContextHandle = null;
   let modalOpen = false;
+  let modalFullView = false;
   let modalDrawerOpen = false;
   let modalDrawerReqSeq = 0;
   let lastHandledEscapeEvent = null;
@@ -2811,11 +2813,12 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       ? section
       : 'browser';
     const useModal = !shouldShowContextTab();
+    const needFullModal = useModal && (targetSection === 'commands' || targetSection === 'events' || targetSection === 'files');
     const willFetchFresh = useModal
-      ? !modalOpen
+      ? (!modalOpen || modalFullView !== needFullModal)
       : (!contextHandle || contextMountedConvId !== currentConversationId || contextPendingRefresh);
     if (useModal) {
-      openContextModal();
+      openContextModal({ fullView: needFullModal });
     } else {
       setActiveTab('context');
     }
@@ -4245,7 +4248,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       if (shouldShowContextTab()) {
         setActiveTab('context');
       } else {
-        openContextModal();
+        openContextModal({ fullView: true });
       }
     });
     foot.appendChild(expandBtn);
@@ -4598,6 +4601,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   function closeContextModal() {
     closeModalPreviewDrawer();
     modalOpen = false;
+    modalFullView = false;
     if (modalContextHandle) {
       const h = modalContextHandle;
       modalContextHandle = null;
@@ -4627,14 +4631,15 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     }
   }
 
-  function openContextModal() {
+  function openContextModal(opts) {
     if (disposed || !settingsState.enabled || !currentConversationId) return;
     const doc = getDoc();
     if (!doc) return;
     const mountParent = doc.body || doc.documentElement;
     if (!mountParent) return;
+    const wantFull = Boolean(opts && opts.fullView);
 
-    if (modalOpen && modalHostEl && modalContextHandle) {
+    if (modalOpen && modalHostEl && modalContextHandle && modalFullView === wantFull) {
       syncOverlayTheme();
       if (modalShortcutEl) modalShortcutEl.textContent = settingsState.contextModalShortcut;
       if (modalOpenTabBtn) setElementVisible(modalOpenTabBtn, shouldShowContextTab(), 'inline-flex');
@@ -4642,6 +4647,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     }
 
     closeContextModal();
+    modalFullView = wantFull;
 
     modalHostEl = doc.createElement('div');
     modalHostEl.className = 'tg-ctx-modal-host';
@@ -4664,7 +4670,10 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       }
     });
 
-    modalDialogEl = makeEl('div', 'tg-ctx-modal-dialog');
+    modalDialogEl = makeEl(
+      'div',
+      wantFull ? 'tg-ctx-modal-dialog' : 'tg-ctx-modal-dialog tg-ctx-modal-compact'
+    );
     modalDialogEl.setAttribute('role', 'dialog');
     modalDialogEl.setAttribute('aria-modal', 'true');
     modalDialogEl.setAttribute('aria-label', '上下文快捷视图');
@@ -4740,6 +4749,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       defaultDeltaBase: settingsState.defaultDeltaBase,
       defaultToolSort: settingsState.defaultToolSort,
       defaultFileSort: settingsState.defaultFileSort,
+      compactModal: !wantFull,
       onOpenPreview: (req) => openPreviewDrawer(req, 'modal'),
       onSwitchTab: (tab) => {
         closeContextModal();

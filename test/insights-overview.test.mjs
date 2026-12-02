@@ -1232,7 +1232,10 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
   // 校验首次查询参数、KPI、柱状图、56 天热力图、环形图与模型分布
   const firstOverviewCall = rpcCalls.find((c) => c.method === 'insights.overview');
   assert.equal(firstOverviewCall.params.range, '7d');
-  assert.equal(sr.querySelectorAll('.tg-ov-kpi-card').length, 5);
+  assert.equal(firstOverviewCall.params.pageSize, 12);
+  assert.equal(sr.querySelectorAll('.tg-ov-kpi-card').length, 6);
+  assert.ok(sr.querySelector('[data-rank-card="project"]'), '应展示 4 列瓷砖中的项目分布排行');
+  assert.ok(sr.querySelector('.tg-ov-first-row'), '首屏应为三联布局容器');
   assert.ok(sr.querySelector('[data-kpi="tokens"]').textContent.includes('未命中'));
   assert.ok(sr.querySelector('[data-kpi="cache"]').classList.contains('is-danger'));
   assert.equal(sr.querySelectorAll('.tg-ov-bar-col').length, 7);

@@ -12,31 +12,39 @@
   overflow: hidden;
   color-scheme: light dark;
 
-  /* 浅色/深色回退令牌 */
-  --tg-bg-light: #f8fafc;
-  --tg-bg-dark: #14161a;
+  /* 浅色/深色回退令牌（对齐 dsh-context 浅冷灰蓝画布 + 纯白微投影卡片分层美学） */
+  --tg-bg-light: #f3f5f8;
+  --tg-bg-dark: #12151a;
   --tg-surface-light: #ffffff;
-  --tg-surface-dark: #1c2026;
-  --tg-surface-2-light: #f1f5f9;
-  --tg-surface-2-dark: #242933;
+  --tg-surface-dark: #1a1e25;
+  --tg-surface-2-light: #eef2f6;
+  --tg-surface-2-dark: #232832;
   --tg-text-light: #0f172a;
   --tg-text-dark: #e8edf5;
-  --tg-muted-light: #475569;
+  --tg-muted-light: #5b677a;
   --tg-muted-dark: #94a3b8;
-  --tg-border-light: #cbd5e1;
-  --tg-border-dark: #334155;
-  --tg-accent-light: #1d4ed8;
+  --tg-border-light: rgba(15, 23, 42, 0.11);
+  --tg-border-dark: rgba(255, 255, 255, 0.1);
+  --tg-border-fine-light: rgba(15, 23, 42, 0.08);
+  --tg-border-fine-dark: rgba(255, 255, 255, 0.07);
+  --tg-shadow-card-light: 0 1px 2px rgba(15, 23, 42, 0.045), 0 0 0 0.5px rgba(15, 23, 42, 0.06);
+  --tg-shadow-card-dark: 0 1px 2px rgba(0, 0, 0, 0.28), 0 0 0 0.5px rgba(255, 255, 255, 0.07);
+  --tg-track-light: #e8ecf2;
+  --tg-track-dark: #14171e;
+  --tg-stripe-light: rgba(15, 23, 42, 0.026);
+  --tg-stripe-dark: rgba(255, 255, 255, 0.028);
+  --tg-accent-light: #2563eb;
   --tg-accent-dark: #60a5fa;
-  --tg-danger-light: #b91c1c;
+  --tg-danger-light: #dc2626;
   --tg-danger-dark: #f87171;
-  --tg-success-light: #15803d;
+  --tg-success-light: #16a34a;
   --tg-success-dark: #4ade80;
-  --tg-warn-light: #b45309;
+  --tg-warn-light: #d97706;
   --tg-warn-dark: #fbbf24;
   --tg-scroll-track-light: #eef2f7;
   --tg-scroll-track-dark: #1a1e24;
-  --tg-scroll-thumb-light: #64748b;
-  --tg-scroll-thumb-dark: #64748b;
+  --tg-scroll-thumb-light: #94a3b8;
+  --tg-scroll-thumb-dark: #475569;
 
   --tg-bg: var(--tg-bg-light);
   --tg-surface: var(--tg-surface-light);
@@ -44,6 +52,10 @@
   --tg-text: var(--tg-text-light);
   --tg-muted: var(--tg-muted-light);
   --tg-border: var(--tg-border-light);
+  --tg-border-fine: var(--tg-border-fine-light);
+  --tg-shadow-card: var(--tg-shadow-card-light);
+  --tg-track: var(--tg-track-light);
+  --tg-stripe: var(--tg-stripe-light);
   --tg-accent: var(--tg-accent-light);
   --tg-danger: var(--tg-danger-light);
   --tg-success: var(--tg-success-light);
@@ -58,6 +70,10 @@
     --tg-text: var(--tg-text-dark);
     --tg-muted: var(--tg-muted-dark);
     --tg-border: var(--tg-border-dark);
+    --tg-border-fine: var(--tg-border-fine-dark);
+    --tg-shadow-card: var(--tg-shadow-card-dark);
+    --tg-track: var(--tg-track-dark);
+    --tg-stripe: var(--tg-stripe-dark);
     --tg-accent: var(--tg-accent-dark);
     --tg-danger: var(--tg-danger-dark);
     --tg-success: var(--tg-success-dark);
@@ -73,6 +89,9 @@
     --tg-text: light-dark(var(--tg-text-light), var(--tg-text-dark));
     --tg-muted: light-dark(var(--tg-muted-light), var(--tg-muted-dark));
     --tg-border: light-dark(var(--tg-border-light), var(--tg-border-dark));
+    --tg-border-fine: light-dark(var(--tg-border-fine-light), var(--tg-border-fine-dark));
+    --tg-track: light-dark(var(--tg-track-light), var(--tg-track-dark));
+    --tg-stripe: light-dark(var(--tg-stripe-light), var(--tg-stripe-dark));
     --tg-accent: light-dark(var(--tg-accent-light), var(--tg-accent-dark));
     --tg-danger: light-dark(var(--tg-danger-light), var(--tg-danger-dark));
     --tg-success: light-dark(var(--tg-success-light), var(--tg-success-dark));
@@ -81,14 +100,14 @@
     --tg-scroll-thumb: light-dark(var(--tg-scroll-thumb-light), var(--tg-scroll-thumb-dark));
   }
 
-  /* 映射 Antigravity 宿主 CSS 变量（经由不同名中转变量避免同名自引用循环） */
-  --bg-primary: var(--background, var(--tg-bg));
+  /* 映射 Antigravity 宿主 CSS 变量，同时保留画布与卡片清晰层次对比 */
+  --bg-primary: var(--tg-bg);
   --bg-secondary: var(--card, var(--tg-surface));
   --bg-tertiary: var(--secondary, var(--tg-surface-2));
   --text-primary: var(--foreground, var(--tg-text));
   --text-secondary: var(--muted-foreground, var(--tg-muted));
-  --border-primary: var(--border, var(--tg-border));
-  --border-secondary: var(--border, var(--tg-border));
+  --border-primary: var(--tg-border);
+  --border-secondary: var(--tg-border-fine);
   --accent: var(--primary, var(--tg-accent));
   --danger: var(--error, var(--tg-danger));
   --tg-host-success: var(--success, var(--tg-success));
@@ -99,17 +118,33 @@
   background: var(--bg-primary);
   color: var(--text-primary);
   font-family: var(--font-sans, "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif);
-  font-size: 14px;
-  line-height: 1.5;
+  font-size: 13px;
+  line-height: 1.45;
 }
 
 /* 显式同步宿主浅/深色主题 */
 :host([data-theme="light"]) {
   color-scheme: light;
+  --tg-bg: var(--tg-bg-light);
+  --tg-surface: var(--tg-surface-light);
+  --tg-surface-2: var(--tg-surface-2-light);
+  --tg-border: var(--tg-border-light);
+  --tg-border-fine: var(--tg-border-fine-light);
+  --tg-shadow-card: var(--tg-shadow-card-light);
+  --tg-track: var(--tg-track-light);
+  --tg-stripe: var(--tg-stripe-light);
 }
 
 :host([data-theme="dark"]) {
   color-scheme: dark;
+  --tg-bg: var(--tg-bg-dark);
+  --tg-surface: var(--tg-surface-dark);
+  --tg-surface-2: var(--tg-surface-2-dark);
+  --tg-border: var(--tg-border-dark);
+  --tg-border-fine: var(--tg-border-fine-dark);
+  --tg-shadow-card: var(--tg-shadow-card-dark);
+  --tg-track: var(--tg-track-dark);
+  --tg-stripe: var(--tg-stripe-dark);
 }
 
 .tg-panel-surface {
@@ -131,8 +166,8 @@
   background: var(--bg-primary);
   color: var(--text-primary);
   font-family: var(--font-sans, "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif);
-  font-size: 14px;
-  line-height: 1.5;
+  font-size: 13px;
+  line-height: 1.45;
 }
 
 @supports not (scrollbar-color: auto) {
@@ -183,23 +218,24 @@ code {
 }
 
 .app-shell {
-  max-inline-size: 1120px;
+  max-inline-size: 1480px;
   margin-inline: auto;
-  padding: 0.875rem 1rem 2.25rem;
+  padding: 0.55rem 0.85rem 1.75rem;
   display: flex;
   flex-direction: column;
-  gap: 0.875rem;
+  gap: 0.5rem;
 }
 
-/* 顶部栏 */
+/* 顶部栏（紧凑双行微投影卡，最大化释放首屏高度） */
 .app-header {
   background: var(--bg-secondary);
-  border: 1px solid var(--border-primary);
-  border-radius: 12px;
-  padding: 0.875rem 1rem;
+  border: 0.5px solid var(--border-primary);
+  box-shadow: var(--tg-shadow-card);
+  border-radius: 10px;
+  padding: 0.48rem 0.78rem;
   display: flex;
   flex-direction: column;
-  gap: 0.75rem;
+  gap: 0.4rem;
 }
 
 .header-main {
@@ -207,19 +243,19 @@ code {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.75rem;
+  gap: 0.55rem;
 }
 
 .brand-group {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
+  gap: 0.55rem;
   min-inline-size: 0;
 }
 
 .brand-logo {
-  inline-size: 38px;
-  block-size: 38px;
+  inline-size: 26px;
+  block-size: 26px;
   flex: none;
   display: grid;
   place-items: center;
@@ -233,22 +269,22 @@ code {
 .brand-text {
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
+  gap: 0.1rem;
 }
 
 .brand-text h1 {
   margin: 0;
-  font-size: 1.125rem;
+  font-size: 0.96rem;
   font-weight: 700;
-  line-height: 1.25;
+  line-height: 1.2;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 0.4rem;
+  gap: 0.35rem;
 }
 
 .brand-sub {
-  font-size: 0.8125rem;
+  font-size: 0.76rem;
   font-weight: 500;
   color: var(--text-secondary);
 }
@@ -303,27 +339,27 @@ code {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
-  padding-block-start: 0.625rem;
-  border-block-start: 1px solid var(--border-secondary);
+  gap: 0.35rem;
+  padding-block-start: 0.36rem;
+  border-block-start: 0.5px solid var(--border-secondary);
 }
 
 .quota-badges {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.45rem;
+  gap: 0.35rem;
 }
 
 .quota-chip {
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
-  font-size: 0.8125rem;
-  padding: 0.2rem 0.6rem;
+  gap: 0.3rem;
+  font-size: 0.73rem;
+  padding: 0.12rem 0.5rem;
   border-radius: 999px;
   background: var(--bg-tertiary);
-  border: 1px solid var(--border-primary);
+  border: 0.5px solid var(--border-primary);
   color: var(--text-primary);
 }
 
@@ -509,7 +545,7 @@ select:focus-visible,
 }
 
 .primary-tablist {
-  min-block-size: 42px;
+  min-block-size: 34px;
 }
 
 .tablist-spacer {
@@ -521,15 +557,16 @@ select:focus-visible,
   position: relative;
   flex: none;
   font: inherit;
+  font-size: 0.8125rem;
   font-weight: 600;
-  padding: 0.6rem 0.95rem;
+  padding: 0.38rem 0.78rem;
   border: 0;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 0.42rem;
+  gap: 0.38rem;
   white-space: nowrap;
 }
 
@@ -588,27 +625,27 @@ select:focus-visible,
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.65rem;
+  gap: 0.45rem;
 }
 
 .subtab-group {
   display: inline-flex;
   align-items: center;
-  gap: 0.2rem;
-  padding: 0.2rem;
-  border-radius: 10px;
-  border: 1px solid var(--border-primary);
-  background: var(--bg-secondary);
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  border: 0.5px solid var(--border-primary);
+  background: var(--tg-track);
 }
 
 .subtab-btn {
   position: relative;
   font: inherit;
-  font-size: 0.8125rem;
+  font-size: 0.76rem;
   font-weight: 600;
-  padding: 0.34rem 0.82rem;
+  padding: 0.22rem 0.65rem;
   border: 0;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
@@ -620,14 +657,15 @@ select:focus-visible,
 }
 
 .subtab-btn[aria-selected="true"] {
-  background: var(--bg-tertiary);
+  background: var(--bg-secondary);
   color: var(--accent);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 .subtab-btn[aria-selected="true"]::after {
   content: "";
   position: absolute;
-  inset: auto 0.55rem 0.12rem;
+  inset: auto 0.55rem 0.08rem;
   border-block-end: 2px solid var(--accent);
 }
 
@@ -635,15 +673,15 @@ select:focus-visible,
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.45rem;
+  gap: 0.35rem;
 }
 
 .inline-metric-chip {
-  font-size: 0.78rem;
+  font-size: 0.72rem;
   font-weight: 600;
-  padding: 0.22rem 0.62rem;
+  padding: 0.14rem 0.5rem;
   border-radius: 999px;
-  border: 1px solid var(--border-primary);
+  border: 0.5px solid var(--border-primary);
   background: var(--bg-secondary);
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
@@ -689,10 +727,10 @@ select:focus-visible,
 }
 
 .panel-inner {
-  padding-block-start: 0.875rem;
+  padding-block-start: 0.55rem;
   display: flex;
   flex-direction: column;
-  gap: 0.875rem;
+  gap: 0.55rem;
 }
 
 .module-banner {
@@ -2112,8 +2150,10 @@ dialog::backdrop {
 
   display: flex;
   flex-direction: column;
-  gap: 0.875rem;
+  gap: 10px;
   min-inline-size: 0;
+  container-type: inline-size;
+  container-name: tg-ov;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -2209,15 +2249,12 @@ dialog::backdrop {
   }
 }
 
-/* 工具栏 */
+/* 极简单行页头（对齐 dsh-context .lc-ov-pagehead） */
 .tg-ov-toolbar {
-  background: var(--bg-secondary);
-  border: 1px solid var(--border-primary);
-  border-radius: 12px;
-  padding: 0.75rem 0.9rem;
   display: flex;
   flex-direction: column;
-  gap: 0.65rem;
+  gap: 6px;
+  padding: 2px 2px 0;
 }
 
 .tg-ov-toolbar-top {
@@ -2225,26 +2262,27 @@ dialog::backdrop {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.65rem;
+  gap: 8px;
 }
 
 .tg-ov-title-wrap {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem;
+  gap: 8px;
   min-inline-size: 0;
 }
 
 .tg-ov-title {
   margin: 0;
-  font-size: 0.96rem;
-  font-weight: 700;
+  font-size: 1.05rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
   color: var(--text-primary);
 }
 
 .tg-ov-updated {
-  font-size: 0.76rem;
+  font-size: 11px;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -2252,13 +2290,13 @@ dialog::backdrop {
 .tg-ov-date-chip {
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
-  padding: 0.14rem 0.45rem 0.14rem 0.6rem;
+  gap: 4px;
+  padding: 2px 6px 2px 9px;
   border-radius: 999px;
-  border: 1px solid var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
+  border: 0.5px solid color-mix(in srgb, var(--accent) 45%, transparent);
   color: var(--accent);
-  font-size: 0.76rem;
+  font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -2271,8 +2309,8 @@ dialog::backdrop {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  inline-size: 18px;
-  block-size: 18px;
+  inline-size: 16px;
+  block-size: 16px;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -2282,38 +2320,44 @@ dialog::backdrop {
 }
 
 .tg-ov-chip-clear:hover {
-  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .tg-ov-toolbar-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.45rem;
+  gap: 6px;
+}
+
+.tg-ov-date-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
 }
 
 .tg-ov-seg {
   display: inline-flex;
   align-items: center;
   padding: 2px;
-  border-radius: 8px;
-  border: 1px solid var(--border-primary);
-  background: var(--bg-primary);
+  border-radius: 7px;
+  background: var(--tg-track);
   gap: 2px;
 }
 
 .tg-ov-seg-btn {
   font: inherit;
-  font-size: 0.75rem;
+  font-size: 11.5px;
   font-weight: 600;
-  padding: 0.24rem 0.62rem;
-  min-block-size: 26px;
+  padding: 3px 8px;
+  min-block-size: 24px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 5px;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
   white-space: nowrap;
+  transition: color 0.14s ease, background-color 0.14s ease;
 }
 
 .tg-ov-seg-btn:hover {
@@ -2322,27 +2366,27 @@ dialog::backdrop {
 
 .tg-ov-seg-btn.is-active {
   background: var(--bg-secondary);
-  color: var(--accent);
-  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+  color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 .tg-ov-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 0.35rem;
+  gap: 4px;
   font: inherit;
-  font-size: 0.8125rem;
-  font-weight: 600;
-  padding: 0.35rem 0.72rem;
-  min-block-size: 30px;
-  border-radius: 8px;
-  border: 1px solid var(--border-primary);
-  background: var(--bg-tertiary);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 3px 9px;
+  min-block-size: 26px;
+  border-radius: 7px;
+  border: 0.5px solid var(--border-primary);
+  background: var(--bg-secondary);
   color: var(--text-primary);
   cursor: pointer;
   white-space: nowrap;
-  transition: border-color 0.15s ease, color 0.15s ease;
+  transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
 }
 
 .tg-ov-btn:hover:not(:disabled) {
@@ -2356,54 +2400,37 @@ dialog::backdrop {
 }
 
 .tg-ov-btn-sm {
-  font-size: 0.75rem;
-  padding: 0.24rem 0.56rem;
-  min-block-size: 28px;
+  font-size: 11.5px;
+  padding: 2px 8px;
+  min-block-size: 26px;
   border-radius: 7px;
 }
 
 .tg-ov-btn-ghost {
-  background: transparent;
+  background: var(--bg-secondary);
 }
 
 .tg-ov-btn.is-active {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-primary));
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-secondary));
   color: var(--accent);
 }
 
-.tg-ov-toolbar-filters {
-  display: grid;
-  grid-template-columns: minmax(135px, 0.9fr) minmax(180px, 1.7fr) minmax(120px, 0.7fr) auto;
-  gap: 0.55rem;
-  align-items: center;
-}
-
-@media (max-width: 860px) {
-  .tg-ov-toolbar-filters {
-    grid-template-columns: 1fr 1fr;
-  }
-  .tg-ov-search-wrap {
-    grid-column: 1 / -1;
-  }
-}
-
-@media (max-width: 520px) {
-  .tg-ov-toolbar-filters {
-    grid-template-columns: 1fr;
-  }
-}
-
+/* 自定义起止日期浮层面板（不推挤主网格） */
 .tg-ov-custom-date-bar {
+  position: absolute;
+  inset-block-start: calc(100% + 6px);
+  inset-inline-end: 0;
+  z-index: 40;
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem 0.75rem;
-  padding: 0.5rem 0.65rem;
-  border-radius: 9px;
-  border: 1px solid var(--border-secondary);
-  background: var(--bg-primary);
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  min-inline-size: min(420px, 88vw);
+  border-radius: 10px;
+  border: 0.5px solid var(--border-primary);
+  background: var(--bg-secondary);
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.14);
 }
 
 .tg-ov-custom-date-bar[hidden] {
@@ -2414,24 +2441,24 @@ dialog::backdrop {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.45rem;
+  gap: 6px;
   min-inline-size: 0;
 }
 
 .tg-ov-custom-date-label {
-  font-size: 0.76rem;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--text-secondary);
   white-space: nowrap;
 }
 
 .tg-ov-custom-date-sep {
-  font-size: 0.76rem;
+  font-size: 11.5px;
   color: var(--text-secondary);
 }
 
 .tg-ov-custom-date-hint {
-  font-size: 0.74rem;
+  font-size: 11px;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
 }
@@ -2441,15 +2468,11 @@ dialog::backdrop {
   font-weight: 600;
 }
 
-.tg-ov-coverage-seg {
-  justify-self: start;
-}
-
 .tg-ov-active-chips {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.45rem;
+  gap: 6px;
 }
 
 .tg-ov-active-chips[hidden] {
@@ -2459,13 +2482,13 @@ dialog::backdrop {
 .tg-ov-pick-chip {
   display: inline-flex;
   align-items: center;
-  gap: 0.35rem;
-  padding: 0.14rem 0.45rem 0.14rem 0.6rem;
+  gap: 4px;
+  padding: 2px 6px 2px 9px;
   border-radius: 999px;
-  border: 1px solid var(--tg-ov-tone-indigo);
-  background: color-mix(in srgb, var(--tg-ov-tone-indigo) 12%, transparent);
+  border: 0.5px solid color-mix(in srgb, var(--tg-ov-tone-indigo) 45%, transparent);
+  background: color-mix(in srgb, var(--tg-ov-tone-indigo) 10%, var(--bg-secondary));
   color: var(--tg-ov-tone-indigo);
-  font-size: 0.76rem;
+  font-size: 11px;
   font-weight: 600;
   max-inline-size: 100%;
 }
@@ -2483,12 +2506,12 @@ dialog::backdrop {
 .tg-ov-select,
 .tg-ov-input {
   font: inherit;
-  font-size: 0.8125rem;
-  min-block-size: 32px;
-  padding: 0.28rem 0.58rem;
-  border-radius: 8px;
-  border: 1px solid var(--border-primary);
-  background: var(--bg-primary);
+  font-size: 12px;
+  min-block-size: 26px;
+  padding: 2px 8px;
+  border-radius: 7px;
+  border: 0.5px solid var(--border-primary);
+  background: var(--bg-secondary);
   color: var(--text-primary);
   inline-size: 100%;
   min-inline-size: 0;
@@ -2505,29 +2528,30 @@ dialog::backdrop {
   position: relative;
   display: flex;
   align-items: center;
-  min-inline-size: 0;
+  min-inline-size: 170px;
+  flex: 1 1 200px;
 }
 
 .tg-ov-search-wrap > .tg-ov-icon {
   position: absolute;
-  inset-inline-start: 0.58rem;
+  inset-inline-start: 8px;
   color: var(--text-secondary);
   pointer-events: none;
 }
 
 .tg-ov-search-wrap > .tg-ov-input {
-  padding-inline-start: 1.95rem;
-  padding-inline-end: 1.95rem;
+  padding-inline-start: 26px;
+  padding-inline-end: 24px;
 }
 
 .tg-ov-search-clear {
   position: absolute;
-  inset-inline-end: 0.35rem;
+  inset-inline-end: 4px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  inline-size: 22px;
-  block-size: 22px;
+  inline-size: 18px;
+  block-size: 18px;
   padding: 0;
   border: 0;
   border-radius: 50%;
@@ -2548,7 +2572,7 @@ dialog::backdrop {
 .tg-ov-body {
   display: flex;
   flex-direction: column;
-  gap: 0.875rem;
+  gap: 10px;
   min-inline-size: 0;
 }
 
@@ -2557,25 +2581,25 @@ dialog::backdrop {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.55rem;
-  padding: 0.65rem 0.85rem;
+  gap: 8px;
+  padding: 8px 12px;
   border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--danger) 55%, var(--border-primary));
-  background: color-mix(in srgb, var(--danger) 8%, var(--bg-secondary));
+  border: 0.5px solid color-mix(in srgb, var(--danger) 50%, var(--border-primary));
+  background: color-mix(in srgb, var(--danger) 7%, var(--bg-secondary));
   color: var(--danger);
-  font-size: 0.8125rem;
+  font-size: 12px;
 }
 
 .tg-ov-error-left {
   display: inline-flex;
   align-items: center;
-  gap: 0.45rem;
+  gap: 6px;
 }
 
 .tg-ov-loading-card {
   align-items: center;
   justify-content: center;
-  padding: 2rem 1rem;
+  padding: 28px 14px;
   color: var(--text-secondary);
 }
 
@@ -2584,23 +2608,23 @@ dialog::backdrop {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.6rem;
-  padding: 0.55rem 0.85rem;
+  gap: 8px;
+  padding: 7px 12px;
   border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--accent) 42%, var(--border-primary));
-  background: color-mix(in srgb, var(--accent) 8%, var(--bg-secondary));
+  border: 0.5px solid color-mix(in srgb, var(--accent) 36%, var(--border-primary));
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-secondary));
 }
 
 .tg-ov-backfill-info {
   flex: 1 1 220px;
   display: flex;
   flex-direction: column;
-  gap: 0.3rem;
+  gap: 4px;
   min-inline-size: 0;
 }
 
 .tg-ov-backfill-text {
-  font-size: 0.78rem;
+  font-size: 11.5px;
   font-weight: 600;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
@@ -2608,7 +2632,7 @@ dialog::backdrop {
 
 .tg-ov-backfill-track {
   inline-size: 100%;
-  block-size: 5px;
+  block-size: 4px;
   border-radius: 999px;
   background: var(--bg-tertiary);
   overflow: hidden;
@@ -2621,52 +2645,113 @@ dialog::backdrop {
   transition: width 0.2s ease;
 }
 
-/* KPI 概览栏 */
-.tg-ov-kpi-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-  gap: 0.65rem;
-}
-
-.tg-ov-kpi-card {
+/* 通用纯白微投影卡片（对齐 dsh-context .lc-card） */
+.tg-ov-card {
   background: var(--bg-secondary);
-  border: 1px solid var(--border-primary);
-  border-radius: 10px;
-  padding: 0.7rem 0.85rem;
+  border: 0.5px solid var(--border-primary);
+  box-shadow: var(--tg-shadow-card);
+  border-radius: 11px;
+  padding: 10px 12px;
   display: flex;
   flex-direction: column;
-  gap: 0.22rem;
+  gap: 8px;
   min-inline-size: 0;
 }
 
-.tg-ov-kpi-card.is-accent {
-  border-color: color-mix(in srgb, var(--accent) 42%, var(--border-primary));
+.tg-ov-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-block-end: 6px;
+  border-block-end: 0.5px solid var(--border-secondary);
 }
 
-.tg-ov-kpi-card.is-ok {
-  border-color: color-mix(in srgb, var(--success) 42%, var(--border-primary));
-}
-
-.tg-ov-kpi-card.is-warn {
-  border-color: color-mix(in srgb, var(--warning) 48%, var(--border-primary));
-}
-
-.tg-ov-kpi-card.is-danger {
-  border-color: color-mix(in srgb, var(--danger) 52%, var(--border-primary));
-}
-
-.tg-ov-kpi-label {
-  font-size: 0.75rem;
+.tg-ov-card-title {
+  margin: 0;
+  font-size: 12.5px;
   font-weight: 600;
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tg-ov-card-title > .tg-ov-icon {
   color: var(--text-secondary);
 }
 
+.tg-ov-pill-count {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-empty {
+  padding: 20px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+/* 1. 首屏三联行：[6 KPI 矩阵 | 每日双轴柱图 | 8 周方形热力图] */
+.tg-ov-first-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  align-items: stretch;
+}
+
+@container tg-ov (width < 940px) {
+  .tg-ov-first-row {
+    grid-template-columns: 1fr;
+  }
+}
+
+.tg-ov-kpi-panel {
+  justify-content: center;
+}
+
+.tg-ov-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  block-size: 100%;
+  align-content: stretch;
+}
+
+.tg-ov-kpi-card {
+  background: var(--bg-tertiary);
+  border-radius: 8px;
+  padding: 8px 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 2px;
+  min-inline-size: 0;
+}
+
+.tg-ov-kpi-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 .tg-ov-kpi-value {
-  font-size: 1.2rem;
-  font-weight: 700;
-  line-height: 1.25;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.2;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .tg-ov-kpi-card.is-ok .tg-ov-kpi-value {
@@ -2682,105 +2767,47 @@ dialog::backdrop {
 }
 
 .tg-ov-kpi-sub {
-  font-size: 0.72rem;
+  font-size: 10.5px;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-  line-height: 1.35;
-  overflow-wrap: anywhere;
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-inline-size: 100%;
 }
 
 .tg-ov-kpi-badge {
-  align-self: flex-start;
   display: inline-flex;
   align-items: center;
-  margin-block-start: 0.15rem;
-  padding: 0.1rem 0.48rem;
+  margin-block-start: 2px;
+  padding: 1px 6px;
   border-radius: 999px;
-  font-size: 0.7rem;
+  font-size: 10px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
-  border: 1px solid var(--border-secondary);
-  background: var(--bg-tertiary);
-  color: var(--text-secondary);
-}
-
-.tg-ov-kpi-badge.is-warn {
-  border-color: color-mix(in srgb, var(--warning) 52%, var(--border-secondary));
-  background: color-mix(in srgb, var(--warning) 12%, transparent);
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
   color: var(--warning);
 }
 
-/* 通用卡片容器 */
-.tg-ov-card {
-  background: var(--bg-secondary);
-  border: 1px solid var(--border-primary);
-  border-radius: 12px;
-  padding: 0.85rem 0.95rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.6rem;
-  min-inline-size: 0;
-}
-
-.tg-ov-card-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.45rem;
-}
-
-.tg-ov-card-title {
-  margin: 0;
-  font-size: 0.88rem;
-  font-weight: 700;
-  color: var(--text-primary);
-}
-
-.tg-ov-pill-count {
-  font-size: 0.72rem;
-  font-weight: 600;
-  padding: 0.1rem 0.5rem;
-  border-radius: 999px;
-  border: 1px solid var(--border-secondary);
-  background: var(--bg-tertiary);
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.tg-ov-empty {
-  padding: 1.35rem 0.75rem;
-  text-align: center;
-  font-size: 0.8rem;
-  color: var(--text-secondary);
-  border-radius: 8px;
-  border: 1px dashed var(--border-secondary);
-}
-
-/* 柱状图与 8 周热力图双栏 */
-.tg-ov-charts-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
-  gap: 0.875rem;
-}
-
+/* 每日双轴无槽柱图 */
 .tg-ov-chart-legend {
   display: inline-flex;
   align-items: center;
-  gap: 0.65rem;
-  font-size: 0.72rem;
+  gap: 10px;
+  font-size: 11px;
   color: var(--text-secondary);
 }
 
 .tg-ov-legend-item {
   display: inline-flex;
   align-items: center;
-  gap: 0.28rem;
+  gap: 4px;
 }
 
 .tg-ov-legend-dot {
-  inline-size: 8px;
-  block-size: 8px;
+  inline-size: 7px;
+  block-size: 7px;
   border-radius: 2px;
 }
 
@@ -2792,33 +2819,49 @@ dialog::backdrop {
   background: var(--tg-ov-tone-emerald);
 }
 
-.tg-ov-chart-detail {
-  font-size: 0.74rem;
+.tg-ov-bar-frame {
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 4px;
+  align-items: stretch;
+  min-block-size: 136px;
+}
+
+.tg-ov-y-axis {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding-block: 14px 16px;
+  font-size: 10px;
+  line-height: 1;
   color: var(--text-secondary);
-  padding: 0.3rem 0.55rem;
-  border-radius: 7px;
-  background: var(--bg-primary);
-  border: 1px solid var(--border-secondary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+}
+
+.tg-ov-y-axis.is-left {
+  text-align: end;
+}
+
+.tg-ov-y-axis.is-right {
+  text-align: start;
 }
 
 .tg-ov-bar-chart {
   display: flex;
   align-items: flex-end;
-  gap: 0.32rem;
-  block-size: 146px;
-  padding: 0.4rem 0.25rem 0.1rem;
-  border-radius: 8px;
-  background: var(--bg-primary);
-  border: 1px solid var(--border-secondary);
+  gap: 3px;
+  min-block-size: 136px;
+  padding: 2px 2px 0;
+  background-image: linear-gradient(to bottom, var(--border-secondary) 0.5px, transparent 0.5px);
+  background-size: 100% 33.3%;
+  background-position: 0 14px;
   overflow-x: auto;
 }
 
 .tg-ov-bar-chart.is-dense {
-  gap: 2px;
+  gap: 1px;
 }
 
 .tg-ov-bar-col {
@@ -2829,10 +2872,10 @@ dialog::backdrop {
   flex-direction: column;
   align-items: center;
   justify-content: flex-end;
-  gap: 0.28rem;
-  padding: 0.2rem 2px 0.15rem;
-  border: 1px solid transparent;
-  border-radius: 6px;
+  gap: 3px;
+  padding: 1px 2px;
+  border: 0;
+  border-radius: 5px;
   background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
@@ -2840,19 +2883,27 @@ dialog::backdrop {
 }
 
 .tg-ov-bar-col:hover {
-  background: var(--bg-tertiary);
+  background: var(--tg-stripe);
 }
 
 .tg-ov-bar-col.is-selected {
-  border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   color: var(--accent);
+}
+
+.tg-ov-bar-val {
+  font-size: 9.5px;
+  line-height: 1;
+  min-block-size: 10px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .tg-ov-bar-pair {
   flex: 1 1 auto;
   inline-size: 100%;
-  max-inline-size: 26px;
+  max-inline-size: 22px;
   display: flex;
   align-items: flex-end;
   justify-content: center;
@@ -2865,15 +2916,13 @@ dialog::backdrop {
   block-size: 100%;
   display: flex;
   align-items: flex-end;
-  background: color-mix(in srgb, var(--border-secondary) 45%, transparent);
-  border-radius: 3px 3px 0 0;
-  overflow: hidden;
+  background: transparent;
 }
 
 .tg-ov-bar-fill {
   inline-size: 100%;
-  border-radius: 3px 3px 0 0;
-  transition: height 0.18s ease;
+  border-radius: 2px 2px 0 0;
+  transition: height 0.16s ease;
 }
 
 .tg-ov-bar-fill.is-token {
@@ -2885,7 +2934,7 @@ dialog::backdrop {
 }
 
 .tg-ov-bar-label {
-  font-size: 0.66rem;
+  font-size: 10px;
   line-height: 1;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -2895,64 +2944,92 @@ dialog::backdrop {
   visibility: hidden;
 }
 
-/* 8 周活动热力图 */
-.tg-ov-heat-controls {
-  display: inline-flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.tg-ov-seg-sm .tg-ov-seg-btn {
-  font-size: 0.7rem;
-  padding: 0.16rem 0.48rem;
-  min-block-size: 22px;
-}
-
-.tg-ov-heat-scale {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-}
-
-.tg-ov-heat-scale-txt {
-  font-size: 0.7rem;
+.tg-ov-chart-detail {
+  font-size: 11px;
   color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-inline-size: 0;
+  flex: 1 1 auto;
 }
 
-.tg-ov-heat-dot {
-  inline-size: 10px;
-  block-size: 10px;
-  border-radius: 2px;
-  border: 1px solid color-mix(in srgb, var(--border-primary) 55%, transparent);
+/* 近 8 周方形日历热力图（对齐 dsh-context heatmap.tsx） */
+.tg-ov-seg-sm .tg-ov-seg-btn {
+  font-size: 10.5px;
+  padding: 2px 6px;
+  min-block-size: 20px;
+}
+
+.tg-ov-heat-cal {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  overflow-x: auto;
+  padding-block: 2px;
+}
+
+.tg-ov-heat-months {
+  display: grid;
+  gap: 3px;
+  align-items: center;
+}
+
+.tg-ov-heat-month {
+  font-size: 10px;
+  line-height: 1;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.tg-ov-heat-body {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.tg-ov-heat-dows {
+  display: grid;
+  grid-template-rows: repeat(7, 16px);
+  gap: 3px;
+  inline-size: 18px;
+}
+
+.tg-ov-heat-dow {
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--text-secondary);
+  text-align: end;
 }
 
 .tg-ov-heat-grid {
   display: grid;
-  grid-template-rows: repeat(7, 1fr);
+  grid-template-rows: repeat(7, 16px);
   grid-auto-flow: column;
-  gap: 4px;
-  padding: 0.55rem;
-  border-radius: 8px;
-  background: var(--bg-primary);
-  border: 1px solid var(--border-secondary);
-  overflow-x: auto;
+  gap: 3px;
+}
+
+.tg-ov-heat-pad {
+  inline-size: 16px;
+  block-size: 16px;
 }
 
 .tg-ov-heat-cell {
-  inline-size: 100%;
-  min-inline-size: 13px;
-  block-size: 15px;
+  inline-size: 16px;
+  block-size: 16px;
   padding: 0;
   border-radius: 3px;
-  border: 1px solid color-mix(in srgb, var(--border-primary) 45%, transparent);
+  border: 0;
   cursor: pointer;
-  transition: transform 0.12s ease, border-color 0.12s ease;
+  transition: transform 0.12s ease;
 }
 
 .tg-ov-heat-cell:hover {
-  transform: scale(1.1);
-  border-color: var(--accent);
+  transform: scale(1.15);
 }
 
 .tg-ov-heat-cell.is-selected {
@@ -2966,123 +3043,56 @@ dialog::backdrop {
 .tg-ov-heat-lv-3 { background: var(--tg-ov-heat-3); }
 .tg-ov-heat-lv-4 { background: var(--tg-ov-heat-4); }
 
-/* 三列排行卡 */
-.tg-ov-rank-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
-  gap: 0.875rem;
-}
-
-.tg-ov-rank-list {
-  display: flex;
-  flex-direction: column;
-  gap: 0.4rem;
-}
-
-.tg-ov-rank-item {
-  display: flex;
-  flex-direction: column;
-  gap: 0.22rem;
-  padding: 0.45rem 0.55rem;
-  border-radius: 8px;
-  border: 1px solid var(--border-secondary);
-  background: var(--bg-primary);
-  color: var(--text-primary);
-  text-align: start;
-  cursor: pointer;
-  font: inherit;
-  transition: border-color 0.14s ease, background-color 0.14s ease;
-}
-
-.tg-ov-rank-item:hover {
-  border-color: var(--accent);
-}
-
-.tg-ov-rank-item.is-active {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 11%, var(--bg-primary));
-}
-
-.tg-ov-rank-top {
+.tg-ov-heat-foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.45rem;
-  min-inline-size: 0;
+  gap: 8px;
 }
 
-.tg-ov-rank-name-wrap {
+.tg-ov-heat-scale {
   display: inline-flex;
-  align-items: baseline;
-  gap: 0.35rem;
-  min-inline-size: 0;
-  flex: 1 1 auto;
-}
-
-.tg-ov-rank-idx {
-  font-size: 0.72rem;
-  font-weight: 700;
-  color: var(--text-secondary);
+  align-items: center;
+  gap: 3px;
   flex: none;
-  font-variant-numeric: tabular-nums;
 }
 
-.tg-ov-rank-name {
-  font-size: 0.8rem;
-  font-weight: 600;
-  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tg-ov-rank-stat {
-  font-size: 0.72rem;
-  color: var(--text-secondary);
-  flex: none;
-  font-variant-numeric: tabular-nums;
-}
-
-.tg-ov-rank-extra {
-  font-size: 0.7rem;
+.tg-ov-heat-scale-txt {
+  font-size: 10px;
   color: var(--text-secondary);
 }
 
-.tg-ov-rank-bar-track {
-  block-size: 4px;
-  inline-size: 100%;
-  border-radius: 999px;
-  background: var(--bg-tertiary);
-  overflow: hidden;
+.tg-ov-heat-dot {
+  inline-size: 9px;
+  block-size: 9px;
+  border-radius: 2px;
 }
 
-.tg-ov-rank-bar-fill {
-  display: block;
-  block-size: 100%;
-  border-radius: 999px;
-  background: var(--accent);
-}
-
-/* 模型分布与上下文组成环形图 */
+/* 2. 双栏分析行（96px Donut + 自动多列图例 | 紧凑模型分布） */
 .tg-ov-analytics-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
-  gap: 0.875rem;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@container tg-ov (width < 720px) {
+  .tg-ov-analytics-grid {
+    grid-template-columns: 1fr;
+  }
 }
 
 .tg-ov-donut-layout {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 1rem;
+  gap: 14px;
+  min-inline-size: 0;
 }
 
 .tg-ov-donut-box {
   position: relative;
-  inline-size: 148px;
-  block-size: 148px;
+  inline-size: 96px;
+  block-size: 96px;
   flex: none;
-  margin-inline: auto;
 }
 
 .tg-ov-donut-svg {
@@ -3094,27 +3104,28 @@ dialog::backdrop {
 .tg-ov-donut-track {
   fill: none;
   stroke: var(--bg-tertiary);
-  stroke-width: 18;
+  stroke-width: 15;
 }
 
 .tg-ov-donut-arc {
   fill: none;
-  stroke-width: 18;
+  stroke-width: 15;
   stroke-linecap: butt;
   cursor: pointer;
   transition: opacity 0.14s ease, stroke-width 0.14s ease;
+  stroke: var(--tg-ov-slice-color, var(--accent));
 }
 
 .tg-ov-donut-arc:hover {
-  stroke-width: 20;
+  stroke-width: 17;
 }
 
 .tg-ov-donut-arc.is-selected {
-  stroke-width: 21;
+  stroke-width: 18;
 }
 
 .tg-ov-donut-arc.is-dimmed {
-  opacity: 0.35;
+  opacity: 0.32;
 }
 
 .tg-ov-tone-indigo { --tg-ov-slice-color: var(--tg-ov-tone-indigo); }
@@ -3128,13 +3139,9 @@ dialog::backdrop {
 .tg-ov-tone-rose { --tg-ov-slice-color: var(--tg-ov-tone-rose); }
 .tg-ov-tone-muted { --tg-ov-slice-color: var(--tg-ov-tone-muted); }
 
-.tg-ov-donut-arc {
-  stroke: var(--tg-ov-slice-color, var(--accent));
-}
-
 .tg-ov-tone-dot {
-  inline-size: 9px;
-  block-size: 9px;
+  inline-size: 7px;
+  block-size: 7px;
   border-radius: 50%;
   flex: none;
   background: var(--tg-ov-slice-color, var(--accent));
@@ -3152,71 +3159,85 @@ dialog::backdrop {
 }
 
 .tg-ov-donut-total {
-  font-size: 1rem;
+  font-size: 13px;
   font-weight: 700;
   color: var(--text-primary);
   font-variant-numeric: tabular-nums;
+  line-height: 1.15;
 }
 
 .tg-ov-donut-sub {
-  font-size: 0.7rem;
+  font-size: 10px;
   color: var(--text-secondary);
 }
 
 .tg-ov-donut-legend {
-  flex: 1 1 180px;
-  display: flex;
-  flex-direction: column;
-  gap: 0.35rem;
+  flex: 1 1 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(132px, 100%), 1fr));
+  gap: 4px 10px;
   min-inline-size: 0;
 }
 
 .tg-ov-donut-row {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
+  flex-direction: column;
+  gap: 1px;
   font: inherit;
-  font-size: 0.76rem;
-  inline-size: 100%;
-  padding: 0.22rem 0.42rem;
+  padding: 3px 6px;
   border-radius: 6px;
-  border: 1px solid transparent;
+  border: 0;
   background: transparent;
   color: var(--text-primary);
   text-align: start;
   cursor: pointer;
-  transition: border-color 0.14s ease, background-color 0.14s ease;
+  min-inline-size: 0;
+  transition: background-color 0.14s ease;
 }
 
 .tg-ov-donut-row:hover {
-  border-color: var(--border-primary);
-  background: var(--bg-primary);
+  background: var(--tg-stripe);
 }
 
 .tg-ov-donut-row.is-active {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 11%, var(--bg-primary));
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
-.tg-ov-donut-row.is-zero {
-  opacity: 0.52;
+.tg-ov-donut-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  inline-size: 100%;
+  min-inline-size: 0;
 }
 
 .tg-ov-donut-key {
   display: inline-flex;
   align-items: center;
-  gap: 0.38rem;
+  gap: 5px;
   min-inline-size: 0;
 }
 
 .tg-ov-donut-label {
+  font-size: 11.5px;
+  font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.tg-ov-donut-pct {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
+
 .tg-ov-donut-val {
+  font-size: 10.5px;
+  padding-inline-start: 12px;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -3225,14 +3246,16 @@ dialog::backdrop {
 .tg-ov-model-list {
   display: flex;
   flex-direction: column;
-  gap: 0.55rem;
+  gap: 2px;
+  max-block-size: 136px;
+  overflow-y: auto;
 }
 
 .tg-ov-model-row {
-  padding: 0.5rem 0.65rem;
-  border-radius: 8px;
-  border: 1px solid var(--border-secondary);
-  background: var(--bg-primary);
+  padding: 4px 6px 5px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
   color: var(--text-primary);
   font: inherit;
   text-align: start;
@@ -3240,53 +3263,67 @@ dialog::backdrop {
   cursor: pointer;
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
-  transition: border-color 0.14s ease, background-color 0.14s ease;
+  gap: 3px;
+  transition: background-color 0.14s ease;
+}
+
+.tg-ov-model-row:nth-child(even) {
+  background: var(--tg-stripe);
 }
 
 .tg-ov-model-row:hover {
-  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 
 .tg-ov-model-row.is-active {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 11%, var(--bg-primary));
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
 
 .tg-ov-model-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
+  gap: 8px;
   inline-size: 100%;
+  min-inline-size: 0;
 }
 
 .tg-ov-model-name {
-  font-size: 0.82rem;
-  font-weight: 700;
+  font-size: 12px;
+  font-weight: 600;
   color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-ov-model-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
 }
 
 .tg-ov-model-cost {
-  font-size: 0.8rem;
-  font-weight: 700;
-  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
   font-variant-numeric: tabular-nums;
 }
 
 .tg-ov-model-meta {
-  font-size: 0.72rem;
+  font-size: 11px;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
+  white-space: nowrap;
 }
 
 .tg-ov-model-bar-track {
   display: block;
-  block-size: 4px;
+  block-size: 2px;
   inline-size: 100%;
   border-radius: 999px;
-  background: var(--bg-tertiary);
+  background: transparent;
   overflow: hidden;
 }
 
@@ -3297,26 +3334,207 @@ dialog::backdrop {
   background: var(--tg-ov-tone-emerald);
 }
 
-/* 工作区胶囊与会话卡片网格 */
+/* 3. 四列定高 272px 无框斑马条排行瓷砖（对齐 dsh-context .lc-ov-tiles） */
+.tg-ov-rank-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@container tg-ov (width < 940px) {
+  .tg-ov-rank-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container tg-ov (width < 560px) {
+  .tg-ov-rank-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.tg-ov-tile {
+  block-size: 272px;
+  overflow: hidden;
+}
+
+.tg-ov-rank-list {
+  flex: 1 1 auto;
+  min-block-size: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding-inline-end: 2px;
+}
+
+.tg-ov-rank-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 4px 6px 4px;
+  border-radius: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: start;
+  cursor: pointer;
+  font: inherit;
+  transition: background-color 0.12s ease;
+}
+
+.tg-ov-rank-item:nth-child(even) {
+  background: var(--tg-stripe);
+}
+
+.tg-ov-rank-item:hover {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.tg-ov-rank-item.is-active {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.tg-ov-rank-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+.tg-ov-rank-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+  flex: 1 1 auto;
+}
+
+.tg-ov-rank-dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--accent);
+}
+
+.tg-ov-rank-name {
+  font-size: 12px;
+  font-weight: 500;
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-ov-rank-stat {
+  font-size: 11px;
+  color: var(--text-secondary);
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-rank-bar-track {
+  display: block;
+  block-size: 2px;
+  inline-size: 100%;
+  border-radius: 999px;
+  background: transparent;
+  overflow: hidden;
+}
+
+.tg-ov-rank-bar-fill {
+  display: block;
+  block-size: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.tg-ov-rank-more {
+  padding: 5px 6px 2px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+/* 4. 无外框包裹的会话区 + 下沉筛选控制条 */
+.tg-ov-sessions-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-inline-size: 0;
+  padding-block-start: 4px;
+}
+
+.tg-ov-sessions-section[hidden] {
+  display: none;
+}
+
+.tg-ov-list-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tg-ov-list-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.tg-ov-list-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.tg-ov-toolbar-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 420px;
+  justify-content: flex-end;
+}
+
+.tg-ov-toolbar-filters > .tg-ov-select {
+  inline-size: auto;
+  max-inline-size: 185px;
+}
+
+.tg-ov-sessions-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
 .tg-ov-ws-pills {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.4rem;
+  gap: 5px;
 }
 
 .tg-ov-ws-pill {
   font: inherit;
-  font-size: 0.75rem;
-  font-weight: 600;
-  padding: 0.2rem 0.62rem;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 2px 8px;
   border-radius: 999px;
-  border: 1px solid var(--border-primary);
-  background: var(--bg-primary);
+  border: 0.5px solid var(--border-primary);
+  background: var(--bg-secondary);
   color: var(--text-secondary);
   cursor: pointer;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+  transition: border-color 0.12s ease, color 0.12s ease, background-color 0.12s ease;
 }
 
 .tg-ov-ws-pill:hover {
@@ -3325,41 +3543,44 @@ dialog::backdrop {
 }
 
 .tg-ov-ws-pill.is-active {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 13%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--bg-secondary));
   color: var(--accent);
+  font-weight: 600;
 }
 
 .tg-ov-session-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
-  gap: 0.7rem;
+  gap: 10px;
 }
 
 .tg-ov-session-card {
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
-  padding: 0.75rem 0.85rem;
-  border-radius: 10px;
-  border: 1px solid var(--border-primary);
-  background: var(--bg-primary);
+  gap: 6px;
+  padding: 10px 12px;
+  min-block-size: 156px;
+  border-radius: 11px;
+  border: 0.5px solid var(--border-primary);
+  box-shadow: var(--tg-shadow-card);
+  background: var(--bg-secondary);
   color: var(--text-primary);
   text-align: start;
   font: inherit;
   cursor: pointer;
   min-inline-size: 0;
-  transition: border-color 0.15s ease, transform 0.12s ease, background-color 0.15s ease;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, transform 0.12s ease;
 }
 
 .tg-ov-session-card:hover {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 5%, var(--bg-primary));
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-primary));
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.08);
 }
 
 .tg-ov-session-card.is-archived {
   border-style: dashed;
-  background: color-mix(in srgb, var(--bg-tertiary) 35%, var(--bg-primary));
+  opacity: 0.85;
 }
 
 .tg-ov-session-card:focus-visible,
@@ -3381,45 +3602,17 @@ dialog::backdrop {
 
 .tg-ov-session-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
-  gap: 0.5rem;
+  gap: 8px;
   inline-size: 100%;
   min-inline-size: 0;
-}
-
-.tg-ov-mini-donut-wrap {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  inline-size: 32px;
-  block-size: 32px;
-  flex: none;
-}
-
-.tg-ov-mini-donut {
-  display: block;
-  inline-size: 32px;
-  block-size: 32px;
-}
-
-.tg-ov-mini-donut-track {
-  fill: none;
-  stroke: var(--bg-tertiary);
-  stroke-width: 5;
-}
-
-.tg-ov-mini-donut-arc {
-  fill: none;
-  stroke-width: 5;
-  stroke-linecap: butt;
-  stroke: var(--tg-ov-slice-color, var(--accent));
 }
 
 .tg-ov-session-title-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 0.4rem;
+  gap: 5px;
   min-inline-size: 0;
   flex: 1 1 auto;
 }
@@ -3434,187 +3627,216 @@ dialog::backdrop {
 }
 
 .tg-ov-session-title {
-  font-size: 0.84rem;
-  font-weight: 700;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+
+.tg-ov-session-time {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-session-crumb {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+
+.tg-ov-crumb-text {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-inline-size: 0;
+}
+
+.tg-ov-session-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.tg-ov-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ov-badge.is-primary {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+}
+
+.tg-ov-badge.is-warn {
+  background: color-mix(in srgb, var(--warning) 14%, transparent);
+  color: var(--warning);
+}
+
+.tg-ov-badge.is-muted {
+  opacity: 0.82;
+}
+
+.tg-ov-badge.is-danger {
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+}
+
+.tg-ov-session-body {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  inline-size: 100%;
+  margin-block: 2px;
+}
+
+.tg-ov-mini-donut-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 52px;
+  block-size: 52px;
+  flex: none;
+}
+
+.tg-ov-mini-donut {
+  display: block;
+  inline-size: 52px;
+  block-size: 52px;
+}
+
+.tg-ov-mini-donut-track {
+  fill: none;
+  stroke: var(--bg-tertiary);
+  stroke-width: 3.4;
+}
+
+.tg-ov-mini-donut-arc {
+  fill: none;
+  stroke-width: 3.4;
+  stroke-linecap: butt;
+  stroke: var(--tg-ov-slice-color, var(--accent));
+}
+
+.tg-ov-mini-donut-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.tg-ov-session-kvs {
+  flex: 1 1 0;
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tg-ov-kv-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  min-inline-size: 0;
+}
+
+.tg-ov-kv-k {
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex: none;
+}
+
+.tg-ov-kv-v {
+  color: var(--text-primary);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: end;
+}
+
+.tg-ov-kv-family {
+  color: var(--tg-ov-tone-indigo);
+}
+
+.tg-ov-session-msg {
+  display: block;
+  inline-size: 100%;
+  margin-block-start: auto;
+  padding-block-start: 5px;
+  border-block-start: 0.5px solid var(--border-secondary);
+  font-size: 11px;
+  color: var(--text-secondary);
   line-height: 1.3;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.tg-ov-session-msg {
-  display: block;
-  inline-size: 100%;
-  font-size: 0.74rem;
-  color: var(--text-secondary);
-  line-height: 1.35;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tg-ov-session-tags {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.32rem;
-  inline-size: 100%;
-}
-
-.tg-ov-badge {
-  display: inline-flex;
-  align-items: center;
-  font-size: 0.7rem;
-  font-weight: 600;
-  padding: 0.08rem 0.45rem;
-  border-radius: 999px;
-  border: 1px solid var(--border-secondary);
-  background: var(--bg-tertiary);
-  color: var(--text-secondary);
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
-.tg-ov-badge.is-model {
-  flex: none;
-  color: var(--text-primary);
-}
-
-.tg-ov-badge.is-ok {
-  border-color: color-mix(in srgb, var(--success) 48%, var(--border-secondary));
-  color: var(--success);
-}
-
-.tg-ov-badge.is-primary {
-  border-color: color-mix(in srgb, var(--accent) 48%, var(--border-secondary));
-  color: var(--accent);
-}
-
-.tg-ov-badge.is-family {
-  border-color: color-mix(in srgb, var(--tg-ov-tone-indigo) 48%, var(--border-secondary));
-  background: color-mix(in srgb, var(--tg-ov-tone-indigo) 10%, var(--bg-tertiary));
-  color: var(--tg-ov-tone-indigo);
-}
-
-.tg-ov-badge.is-warn {
-  border-color: color-mix(in srgb, var(--warning) 48%, var(--border-secondary));
-  background: color-mix(in srgb, var(--warning) 10%, var(--bg-tertiary));
-  color: var(--warning);
-}
-
-.tg-ov-badge.is-muted {
-  border-color: var(--border-secondary);
-  background: var(--bg-secondary);
-  color: var(--text-secondary);
-  opacity: 0.85;
-}
-
-.tg-ov-badge.is-danger {
-  border-color: color-mix(in srgb, var(--danger) 52%, var(--border-secondary));
-  color: var(--danger);
-}
-
-.tg-ov-meter {
-  display: flex;
-  flex-direction: column;
-  gap: 0.22rem;
-  inline-size: 100%;
-}
-
-.tg-ov-meter-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.4rem;
-  font-size: 0.72rem;
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.tg-ov-meter-track {
-  block-size: 6px;
-  inline-size: 100%;
-  border-radius: 999px;
-  background: var(--bg-tertiary);
-  overflow: hidden;
-}
-
-.tg-ov-meter-fill {
-  display: block;
-  block-size: 100%;
-  border-radius: 999px;
-  background: var(--accent);
-}
-
-.tg-ov-meter-fill.is-warn {
-  background: var(--warning);
-}
-
-.tg-ov-meter-fill.is-danger {
-  background: var(--danger);
-}
-
-.tg-ov-session-metrics {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.35rem 0.65rem;
-  inline-size: 100%;
-  font-size: 0.72rem;
-  color: var(--text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.tg-ov-session-jump {
-  margin-inline-start: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.15rem;
-  font-weight: 600;
-  color: var(--accent);
-}
-
 .tg-ov-empty-box {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 0.65rem;
-  padding: 1.5rem 1rem;
-  border-radius: 8px;
-  border: 1px dashed var(--border-secondary);
+  gap: 8px;
+  padding: 24px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-primary);
+  background: var(--bg-secondary);
 }
 
 .tg-ov-empty-text {
   margin: 0;
-  font-size: 0.82rem;
+  font-size: 12px;
   color: var(--text-secondary);
 }
 
-/* 分页控件 */
+/* 居中极简分页控件 */
 .tg-ov-pagination {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.6rem;
-  padding-block-start: 0.35rem;
-  border-block-start: 1px solid var(--border-secondary);
+  justify-content: center;
+  padding-block-start: 6px;
 }
 
 .tg-ov-page-info {
-  font-size: 0.76rem;
+  font-size: 11.5px;
+  font-weight: 500;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
+  padding-inline: 8px;
 }
 
 .tg-ov-page-controls {
-  display: flex;
-  flex-wrap: wrap;
+  display: inline-flex;
   align-items: center;
-  gap: 0.3rem;
-}
-
-.tg-ov-page-num {
-  min-inline-size: 28px;
-  padding-inline: 0.45rem;
+  gap: 4px;
 }

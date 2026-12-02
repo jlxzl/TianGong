@@ -55,6 +55,7 @@ export interface SessionContextViewOptions {
   defaultDeltaBase?: DeltaBaseMode;
   defaultToolSort?: ToolSortMode;
   defaultFileSort?: FileSortMode;
+  compactModal?: boolean;
   onOpenPreview?: (req: PreviewDrawerRequest) => void;
   onSwitchTab?: (tab: SessionTabId) => void;
   onBadgeUpdate?: (badge: Partial<SessionTabBadgeState>) => void;
@@ -168,7 +169,15 @@ type SvgIconName =
   | 'copy'
   | 'search'
   | 'folder'
-  | 'layers';
+  | 'layers'
+  | 'stats'
+  | 'donut'
+  | 'clock'
+  | 'shield'
+  | 'timeline'
+  | 'browser'
+  | 'events'
+  | 'wrench';
 
 const SVG_ICON_SHAPES: Record<SvgIconName, Array<{ tag: string; attrs: Record<string, string> }>> = {
   refresh: [
@@ -239,6 +248,43 @@ const SVG_ICON_SHAPES: Record<SvgIconName, Array<{ tag: string; attrs: Record<st
     { tag: 'polygon', attrs: { points: '8 2.5 13.5 5.5 8 8.5 2.5 5.5' } },
     { tag: 'polyline', attrs: { points: '2.5 8 8 11 13.5 8' } },
     { tag: 'polyline', attrs: { points: '2.5 10.5 8 13.5 13.5 10.5' } }
+  ],
+  stats: [
+    { tag: 'rect', attrs: { x: '2.5', y: '2.5', width: '11', height: '11', rx: '1.8' } },
+    { tag: 'line', attrs: { x1: '2.5', y1: '6.5', x2: '13.5', y2: '6.5' } },
+    { tag: 'line', attrs: { x1: '8', y1: '6.5', x2: '8', y2: '13.5' } }
+  ],
+  donut: [
+    { tag: 'circle', attrs: { cx: '8', cy: '8', r: '5.5' } },
+    { tag: 'circle', attrs: { cx: '8', cy: '8', r: '2.4' } }
+  ],
+  clock: [
+    { tag: 'circle', attrs: { cx: '8', cy: '8', r: '5.6' } },
+    { tag: 'polyline', attrs: { points: '8 4.8 8 8 10.4 9.6' } }
+  ],
+  shield: [
+    { tag: 'path', attrs: { d: 'M8 2.3L13 4.2v3.6c0 2.9-2 5-5 5.9-3-.9-5-3-5-5.9V4.2Z' } }
+  ],
+  timeline: [
+    { tag: 'line', attrs: { x1: '2.5', y1: '13', x2: '13.5', y2: '13' } },
+    { tag: 'rect', attrs: { x: '3.5', y: '8', width: '2', height: '5', rx: '0.5' } },
+    { tag: 'rect', attrs: { x: '7', y: '5', width: '2', height: '8', rx: '0.5' } },
+    { tag: 'rect', attrs: { x: '10.5', y: '3', width: '2', height: '10', rx: '0.5' } }
+  ],
+  browser: [
+    { tag: 'rect', attrs: { x: '2.5', y: '3', width: '11', height: '10', rx: '1.6' } },
+    { tag: 'line', attrs: { x1: '2.5', y1: '6.2', x2: '13.5', y2: '6.2' } }
+  ],
+  events: [
+    { tag: 'line', attrs: { x1: '4.5', y1: '4.5', x2: '13', y2: '4.5' } },
+    { tag: 'line', attrs: { x1: '4.5', y1: '8', x2: '13', y2: '8' } },
+    { tag: 'line', attrs: { x1: '4.5', y1: '11.5', x2: '13', y2: '11.5' } },
+    { tag: 'circle', attrs: { cx: '2.6', cy: '4.5', r: '0.8' } },
+    { tag: 'circle', attrs: { cx: '2.6', cy: '8', r: '0.8' } },
+    { tag: 'circle', attrs: { cx: '2.6', cy: '11.5', r: '0.8' } }
+  ],
+  wrench: [
+    { tag: 'path', attrs: { d: 'M10.2 3.2a3.2 3.2 0 0 0-3.8 4.4l-3.4 3.4a1.2 1.2 0 1 0 1.7 1.7l3.4-3.4a3.2 3.2 0 0 0 4.4-3.8l-1.8 1.8-1.5-1.5 1.8-1.8Z' } }
   ]
 };
 
@@ -266,6 +312,91 @@ function createEl<K extends keyof HTMLElementTagNameMap>(
   if (className) el.className = className;
   if (text !== undefined) el.textContent = text;
   return el;
+}
+
+function createSvgEl(doc: Document, tag: string): Element {
+  return typeof doc.createElementNS === 'function'
+    ? doc.createElementNS(SVG_NS, tag)
+    : doc.createElement(tag);
+}
+
+interface CompactDonutSlice {
+  label: string;
+  value: number;
+  valueText: string;
+  color: string;
+}
+
+function createCompactDonut(
+  doc: Document,
+  slices: readonly CompactDonutSlice[],
+  centerMain: string,
+  centerSub: string
+): HTMLElement {
+  const wrap = createEl(doc, 'div', 'tg-ctx-donut-wrap');
+  const box = createEl(doc, 'div', 'tg-ctx-donut-box');
+  const total = slices.reduce((sum, s) => sum + Math.max(0, s.value), 0);
+
+  const svg = createSvgEl(doc, 'svg');
+  svg.setAttribute('class', 'tg-ctx-donut-svg');
+  svg.setAttribute('viewBox', '0 0 104 104');
+  svg.setAttribute('aria-hidden', 'true');
+
+  const r = 40;
+  const c = 2 * Math.PI * r;
+  const track = createSvgEl(doc, 'circle');
+  track.setAttribute('class', 'tg-ctx-donut-track');
+  track.setAttribute('cx', '52');
+  track.setAttribute('cy', '52');
+  track.setAttribute('r', String(r));
+  svg.appendChild(track);
+
+  if (total > 0) {
+    let offset = 0;
+    for (const s of slices) {
+      const val = Math.max(0, s.value);
+      if (val <= 0) continue;
+      const segLen = Math.max(1.2, (val / total) * c);
+      const arc = createSvgEl(doc, 'circle');
+      arc.setAttribute('class', 'tg-ctx-donut-arc');
+      arc.setAttribute('cx', '52');
+      arc.setAttribute('cy', '52');
+      arc.setAttribute('r', String(r));
+      arc.setAttribute('stroke', s.color);
+      arc.setAttribute('stroke-dasharray', `${segLen.toFixed(2)} ${c.toFixed(2)}`);
+      arc.setAttribute('stroke-dashoffset', `${(-offset).toFixed(2)}`);
+      arc.setAttribute('transform', 'rotate(-90 52 52)');
+      svg.appendChild(arc);
+      offset += segLen;
+    }
+  }
+
+  const center = createEl(doc, 'div', 'tg-ctx-donut-center');
+  center.appendChild(createEl(doc, 'strong', 'tg-ctx-donut-total', centerMain));
+  center.appendChild(createEl(doc, 'span', 'tg-ctx-donut-sub', centerSub));
+  box.appendChild(svg);
+  box.appendChild(center);
+  wrap.appendChild(box);
+
+  const legend = createEl(doc, 'div', 'tg-ctx-donut-legend');
+  for (const s of slices) {
+    const val = Math.max(0, s.value);
+    const pct = total > 0 ? ((val / total) * 100).toFixed(1) : '0.0';
+    const item = createEl(doc, 'div', 'tg-ctx-donut-item');
+    const top = createEl(doc, 'div', 'tg-ctx-donut-item-top');
+    const key = createEl(doc, 'span', 'tg-ctx-donut-key');
+    const dot = createEl(doc, 'span', 'tg-ctx-donut-dot');
+    dot.style.backgroundColor = s.color;
+    key.appendChild(dot);
+    key.appendChild(createEl(doc, 'span', 'tg-ctx-donut-label', s.label));
+    top.appendChild(key);
+    top.appendChild(createEl(doc, 'span', 'tg-ctx-donut-pct', `${pct}%`));
+    item.appendChild(top);
+    item.appendChild(createEl(doc, 'span', 'tg-ctx-donut-val', s.valueText));
+    legend.appendChild(item);
+  }
+  wrap.appendChild(legend);
+  return wrap;
 }
 
 function createIconSpan(doc: Document, name: SvgIconName): HTMLSpanElement {
@@ -746,17 +877,18 @@ export function mountSessionContextView(
   let timelineRestoreFocusOnCol = false;
   let timelineRestoreFocusOnRibbon = false;
 
-  // 事件筛选与高亮状态
+  // 事件筛选与高亮状态（归因文件明细默认折叠）
   let eventFilter: EventFilterKey = 'all';
   let highlightedEventStepIndex: number | null = null;
+  let expandedEventAttributions = new Set<string>();
 
-  // 上下文浏览器交互状态
+  // 上下文浏览器交互状态（对齐 dsh-context：7 大分类默认全部折叠）
   let browserMode: BrowserViewMode = 'category';
   let activeTreemapCategory: ContextCategoryKey | null = null;
   let assistantFilter: AssistantFilterKey = 'all';
   let browserSearchQuery = '';
   let browserVisibleLimit = 200;
-  let collapsedCategories = new Set<ContextCategoryKey>(['system', 'thinking']);
+  let collapsedCategories = new Set<ContextCategoryKey>(BROWSER_CATEGORY_KEYS);
   let expandedSteps = new Set<number>();
   let stepDetailsCache = new Map<string, InsightsStepDetailResponse>();
   let stepLoadingSet = new Set<number>();
@@ -765,6 +897,9 @@ export function mountSessionContextView(
   let highlightedStepIndex: number | null = null;
   let stepRowElements = new Map<number, HTMLElement>();
   let browserHoverPreviewBar: HTMLElement | null = null;
+
+  // 统计账本中工具参数详情默认折叠
+  let toolDetailsExpanded = false;
 
   // 历史步快照与基准 Delta Diff 状态
   let snapshotSeq: number | null = null;
@@ -781,7 +916,8 @@ export function mountSessionContextView(
   let historyNextBeforeMap = new Map<SessionHistoryPart, number | null>();
   let focusNoticeMap = new Map<ContextFocusSection, { stepIndex: number; inEarlierPage: boolean }>();
 
-  // 构成条折叠状态
+  // 构成条折叠状态（前缀说明、文件明细、宿主原生分布均默认折叠）
+  let prefixExplainExpanded = false;
   let prefixFilesExpanded = false;
   let nativeBreakdownExpanded = false;
 
@@ -801,30 +937,35 @@ export function mountSessionContextView(
   let highlightedCommandKey: string | null = null;
   let commandRowElements = new Map<string, HTMLElement>();
 
-  // 根 DOM 槽位
+  const isCompactModal = Boolean(options.compactModal);
+  let mainHeightObserver: ResizeObserver | null = null;
+
+  // 根 DOM 槽位（5 行 Bento 网格，严格对标 dsh-context）
   clearElement(container);
-  const root = createEl(doc, 'div', 'tg-ctx-root');
+  const root = createEl(doc, 'div', `tg-ctx-root ${isCompactModal ? 'tg-ctx-is-modal' : ''}`.trim());
   root.setAttribute('data-tiangong-view', 'session-context');
   container.appendChild(root);
 
-  const headerSlot = createEl(doc, 'div');
-  const bodySlot = createEl(doc, 'div');
-  bodySlot.style.display = 'flex';
-  bodySlot.style.flexDirection = 'column';
-  bodySlot.style.gap = '14px';
-  bodySlot.style.minWidth = '0';
+  const headerSlot = createEl(doc, 'div', 'tg-ctx-slot-header');
+  const healthSlot = createEl(doc, 'div', 'tg-ctx-slot-health');
+  const bodySlot = createEl(doc, 'div', 'tg-ctx-bento-body');
 
   let contentMounted = false;
   const warnSlot = createEl(doc, 'div');
-  const statsSlot = createEl(doc, 'div');
+  const ledgerSlot = createEl(doc, 'div', 'tg-ctx-bento-col tg-ctx-bento-ledger');
+  const tokensStatSlot = createEl(doc, 'div', 'tg-ctx-bento-col');
+  const timingStatSlot = createEl(doc, 'div', 'tg-ctx-bento-col');
   const compositionSlot = createEl(doc, 'div');
   const timelineSlot = createEl(doc, 'div');
-  const eventsSlot = createEl(doc, 'div');
-  const browserSlot = createEl(doc, 'div');
-  const filesSlot = createEl(doc, 'div');
+  const eventsSlot = createEl(doc, 'div', 'tg-ctx-bento-col');
+  const browserSlot = createEl(doc, 'div', 'tg-ctx-bento-col tg-ctx-bento-browser');
+  const filesSlot = createEl(doc, 'div', 'tg-ctx-bento-col');
   const commandsSlot = createEl(doc, 'div');
 
-  root.appendChild(headerSlot);
+  const leftMainCol = createEl(doc, 'div', 'tg-ctx-bento-col tg-ctx-bento-main-left');
+  leftMainCol.appendChild(compositionSlot);
+  leftMainCol.appendChild(timelineSlot);
+
   root.appendChild(bodySlot);
 
   interface SearchFocusSnapshot {
@@ -957,11 +1098,16 @@ export function mountSessionContextView(
     timelineRestoreFocusOnRibbon = false;
     eventFilter = 'all';
     highlightedEventStepIndex = null;
+    expandedEventAttributions.clear();
     activeTreemapCategory = null;
     assistantFilter = 'all';
     browserSearchQuery = '';
     browserVisibleLimit = 200;
-    collapsedCategories = new Set<ContextCategoryKey>(['system', 'thinking']);
+    collapsedCategories = new Set<ContextCategoryKey>(BROWSER_CATEGORY_KEYS);
+    toolDetailsExpanded = false;
+    prefixExplainExpanded = false;
+    prefixFilesExpanded = false;
+    nativeBreakdownExpanded = false;
     expandedSteps = new Set<number>();
     stepDetailsCache = new Map<string, InsightsStepDetailResponse>();
     stepLoadingSet = new Set<number>();
@@ -1017,90 +1163,41 @@ export function mountSessionContextView(
   function renderHeader(): void {
     clearElement(headerSlot);
     const meta = sessionData?.meta;
-    const header = createEl(doc, 'section', 'tg-ctx-header');
+    const header = createEl(doc, 'section', 'tg-ctx-card tg-ctx-header');
 
-    const main = createEl(doc, 'div', 'tg-ctx-header-main');
-    const titleRow = createEl(doc, 'div', 'tg-ctx-header-title-row');
-
+    const titleHead = createEl(doc, 'div', 'tg-ctx-card-head');
+    const titleLeft = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
     const isLiveRunning = Boolean(
       (liveSummary && liveSummary.conversationId === currentConversationId && liveSummary.isRunning) ||
       meta?.isRunning
     );
-
     if (isLiveRunning) {
       const dot = createEl(doc, 'span', 'tg-ctx-live-dot');
       dot.setAttribute('title', '会话运行中');
-      titleRow.appendChild(dot);
+      titleLeft.appendChild(dot);
+    } else {
+      titleLeft.appendChild(createIconSpan(doc, 'layers'));
     }
-
     const titleText =
       (liveSummary && liveSummary.conversationId === currentConversationId && liveSummary.title) ||
       meta?.title ||
       currentConversationId ||
       '未选择会话';
-    titleRow.appendChild(createEl(doc, 'h2', 'tg-ctx-title', titleText));
-
-    if (isLiveRunning) {
-      titleRow.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-ok', '运行中'));
-    } else if (meta?.status) {
-      titleRow.appendChild(createEl(doc, 'span', 'tg-ctx-badge', meta.status));
-    }
-
-    if (meta?.modelLabel || meta?.model) {
-      titleRow.appendChild(
-        createEl(doc, 'span', 'tg-ctx-badge is-primary tg-ctx-mono', meta.modelLabel || meta.model)
-      );
-    }
-
-    if (meta?.isChild) {
-      const roleLabel = meta.agentName ? `子代理: ${meta.agentName}` : '子代理会话';
-      titleRow.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-warn', roleLabel));
-    }
-
-    main.appendChild(titleRow);
-
-    const metaRow = createEl(doc, 'div', 'tg-ctx-header-meta');
-    const wsDisplay = meta?.workspacePath || currentWorkspaceRoot || '';
-    if (wsDisplay) {
-      const wsSpan = createEl(doc, 'span', 'tg-ctx-ws-path');
-      wsSpan.appendChild(createIconSpan(doc, 'folder'));
-      const label = meta?.workspaceName ? `${meta.workspaceName} (${wsDisplay})` : wsDisplay;
-      wsSpan.appendChild(doc.createTextNode(label));
-      wsSpan.setAttribute('title', wsDisplay);
-      metaRow.appendChild(wsSpan);
-    }
-
-    if (meta?.lastActiveMs) {
-      metaRow.appendChild(createEl(doc, 'span', 'tg-ctx-num', `最近活跃 ${formatDateTime(meta.lastActiveMs)}`));
-    }
-
-    if (sessionData && sessionData.found) {
-      const av = sessionData.available;
-      if (av && (!av.hasDb || !av.hasTranscript)) {
-        const tags: string[] = [];
-        if (!av.hasDb) tags.push('无会话库');
-        if (!av.hasTranscript) tags.push('无对话日志');
-        metaRow.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-warn', tags.join(' / ')));
-      }
-    }
-
-    const metaLen = (metaRow.children?.length ?? 0) || (metaRow.childNodes?.length ?? 0);
-    if (metaLen > 0) {
-      main.appendChild(metaRow);
-    }
-    header.appendChild(main);
+    const titleEl = createEl(doc, 'h2', 'tg-ctx-title', titleText);
+    titleEl.setAttribute('title', titleText);
+    titleLeft.appendChild(titleEl);
+    titleHead.appendChild(titleLeft);
 
     const actions = createEl(doc, 'div', 'tg-ctx-header-actions');
-
     const childCount = meta?.childCount ?? 0;
     const fleetBtn = createEl(
       doc,
       'button',
-      `tg-ctx-btn ${childCount > 0 ? 'tg-ctx-btn-primary' : ''}`.trim()
+      `tg-ctx-btn tg-ctx-btn-sm ${childCount > 0 ? 'tg-ctx-btn-primary' : ''}`.trim()
     );
     fleetBtn.type = 'button';
     fleetBtn.appendChild(createIconSpan(doc, 'fleet'));
-    fleetBtn.appendChild(doc.createTextNode(childCount > 0 ? `编队 (${childCount})` : '编队'));
+    fleetBtn.appendChild(doc.createTextNode(childCount > 0 ? `编队(${childCount})` : '编队'));
     fleetBtn.setAttribute('title', '切换到当前会话的多 Agent 编队视图');
     fleetBtn.addEventListener('click', () => {
       options.onSwitchTab?.('fleet');
@@ -1110,24 +1207,143 @@ export function mountSessionContextView(
     const refreshBtn = createEl(
       doc,
       'button',
-      `tg-ctx-btn ${isRefreshing ? 'tg-ctx-spinning' : ''}`.trim()
+      `tg-ctx-btn tg-ctx-btn-sm ${isRefreshing ? 'tg-ctx-spinning' : ''}`.trim()
     );
     refreshBtn.type = 'button';
     refreshBtn.disabled = isLoading || isRefreshing || !currentConversationId;
     refreshBtn.appendChild(createIconSpan(doc, 'refresh'));
-    refreshBtn.appendChild(doc.createTextNode(isRefreshing ? '扫描中...' : '刷新'));
+    refreshBtn.appendChild(doc.createTextNode(isRefreshing ? '扫描中' : '刷新'));
     refreshBtn.setAttribute('title', '强制重新扫描会话数据库与本地日志');
     refreshBtn.addEventListener('click', () => {
       void refresh({ forceRefresh: true });
     });
     actions.appendChild(refreshBtn);
+    titleHead.appendChild(actions);
+    header.appendChild(titleHead);
 
-    header.appendChild(actions);
+    const infoList = createEl(doc, 'div', 'tg-ctx-side-kv-list');
+    const addKv = (k: string, v: string, extraCls = '', titleVal = '') => {
+      const row = createEl(doc, 'div', 'tg-ctx-side-kv');
+      row.appendChild(createEl(doc, 'span', 'tg-ctx-side-k', k));
+      const vEl = createEl(doc, 'span', `tg-ctx-side-v ${extraCls}`.trim(), v);
+      if (titleVal) vEl.setAttribute('title', titleVal);
+      row.appendChild(vEl);
+      infoList.appendChild(row);
+    };
+
+    if (meta?.modelLabel || meta?.model) {
+      addKv('模型', meta.modelLabel || meta.model, 'tg-ctx-mono', meta.model || meta.modelLabel);
+    }
+    const wsDisplay = meta?.workspacePath || currentWorkspaceRoot || '';
+    if (wsDisplay) {
+      const label = meta?.workspaceName ? `${meta.workspaceName} (${wsDisplay})` : wsDisplay;
+      addKv('工作区', label, 'tg-ctx-ws-path', wsDisplay);
+    }
+    if (meta?.lastActiveMs) {
+      addKv('活跃', formatDateTime(meta.lastActiveMs), 'tg-ctx-num');
+    }
+    if (sessionData?.stats) {
+      addKv(
+        '进度',
+        `${formatExactInt(sessionData.stats.turnsCount)} 轮 · ${formatExactInt(sessionData.stats.stepsCount)} 步`,
+        'tg-ctx-num'
+      );
+    }
+    if (meta?.isChild) {
+      addKv('角色', meta.agentName ? `子代理: ${meta.agentName}` : '子代理会话');
+    }
+    if (sessionData && sessionData.found) {
+      const av = sessionData.available;
+      if (av && (!av.hasDb || !av.hasTranscript)) {
+        const tags: string[] = [];
+        if (!av.hasDb) tags.push('无会话库');
+        if (!av.hasTranscript) tags.push('无对话日志');
+        addKv('数据源', tags.join(' / '), 'tg-ctx-text-warn');
+      }
+    }
+    header.appendChild(infoList);
     headerSlot.appendChild(header);
   }
 
+  function renderHealthCard(): void {
+    clearElement(healthSlot);
+    if (!sessionData || !sessionData.stats) return;
+    const stats = sessionData.stats;
+    const events = sessionData.events || [];
+    const dropEvents = events.filter((e) => e.type === 'cache_drop');
+    const latestDrop = dropEvents.length > 0 ? dropEvents[dropEvents.length - 1] : null;
+
+    const card = createEl(doc, 'section', 'tg-ctx-card tg-ctx-health-card');
+    const head = createEl(doc, 'div', 'tg-ctx-card-head');
+    const titleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
+    titleWrap.appendChild(createIconSpan(doc, 'shield'));
+    titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '缓存健康速览'));
+    head.appendChild(titleWrap);
+
+    const hitPct = stats.cacheHitRatePct;
+    const hitClass = hitPct === null
+      ? ''
+      : (hitPct >= 75 ? 'is-ok' : (hitPct >= 35 ? 'is-warn' : 'is-danger'));
+    head.appendChild(
+      createEl(
+        doc,
+        'span',
+        `tg-ctx-badge ${hitClass}`.trim(),
+        hitPct !== null ? `${hitPct.toFixed(1)}%` : '--'
+      )
+    );
+    card.appendChild(head);
+
+    const body = createEl(doc, 'div', 'tg-ctx-health-body');
+    if (stats.unexpectedDrops > 0) {
+      body.appendChild(
+        createEl(
+          doc,
+          'div',
+          'tg-ctx-health-alert',
+          `异常掉缓存 ${stats.unexpectedDrops} 次 · 约浪费 ${formatUsd(stats.unexpectedWasteUsd)}`
+        )
+      );
+      if (latestDrop) {
+        const causeText = latestDrop.attribution?.label || latestDrop.label || latestDrop.summary;
+        const dropRow = createEl(doc, 'div', 'tg-ctx-health-row');
+        dropRow.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', `最近归因：${causeText}`));
+        if (latestDrop.stepIndex !== null) {
+          const locBtn = createEl(doc, 'button', 'tg-ctx-link-btn', '定位');
+          locBtn.type = 'button';
+          locBtn.addEventListener('click', () => {
+            highlightedEventStepIndex = latestDrop.stepIndex;
+            renderEvents();
+            safeScrollTarget(eventsSlot);
+          });
+          dropRow.appendChild(locBtn);
+        }
+        body.appendChild(dropRow);
+      }
+    } else {
+      body.appendChild(
+        createEl(doc, 'div', 'tg-ctx-health-ok', '缓存前缀稳定 · 异常掉缓存 0 次')
+      );
+    }
+
+    const prefixTok = sessionData.composition?.staticPrefixTotalTokens ?? 0;
+    const localTok = sessionData.composition?.localPrefixTokens ?? 0;
+    if (prefixTok > 0) {
+      body.appendChild(
+        createEl(
+          doc,
+          'div',
+          'tg-ctx-card-sub tg-ctx-num',
+          `静态前缀 ${formatTokens(prefixTok)}（本机规则/技能 ${formatTokens(localTok)}）`
+        )
+      );
+    }
+    card.appendChild(body);
+    healthSlot.appendChild(card);
+  }
+
   /* --------------------------------------------------------------------------
-   * 3.2 Stats 三卡渲染
+   * 3.2 Row 1 账本卡（StatsContext） + Row 2 双 Donut（Token / 耗时）
    * -------------------------------------------------------------------------- */
   function sortToolSummaryItems(items: readonly SessionToolSummaryItem[]): SessionToolSummaryItem[] {
     const list = [...items];
@@ -1142,28 +1358,25 @@ export function mountSessionContextView(
   }
 
   function renderStats(): void {
-    clearElement(statsSlot);
+    clearElement(ledgerSlot);
+    clearElement(tokensStatSlot);
+    clearElement(timingStatSlot);
     if (!sessionData || !sessionData.stats) return;
     const stats = sessionData.stats;
     const meta = sessionData.meta;
-    const grid = createEl(doc, 'section', 'tg-ctx-stats-grid');
+    const events = sessionData.events || [];
+    const files = sessionData.fileActivity || [];
+    const cmdAct = sessionData.commandActivity;
+    const toolSummary = Array.isArray(stats.toolSummary) ? stats.toolSummary : [];
 
-    // 卡片 1：会话概览与成本
-    const c1 = createEl(doc, 'article', 'tg-ctx-stat-card');
-    const c1Top = createEl(doc, 'div', 'tg-ctx-stat-top');
-    c1Top.appendChild(createEl(doc, 'span', 'tg-ctx-stat-label', '会话概览与成本'));
-    c1Top.appendChild(
-      createEl(
-        doc,
-        'span',
-        'tg-ctx-badge',
-        `${stats.turnsCount} 轮 / ${stats.stepsCount} 步`
-      )
-    );
-    c1.appendChild(c1Top);
+    // ===== Row 1 左 75%：上下文统计账本卡（完全对齐 dsh-context StatsContext） =====
+    const ledgerCard = createEl(doc, 'section', 'tg-ctx-card tg-ctx-ledger-card');
+    const lHead = createEl(doc, 'div', 'tg-ctx-card-head');
+    const lTitleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
+    lTitleWrap.appendChild(createIconSpan(doc, 'stats'));
+    lTitleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '上下文统计'));
+    lHead.appendChild(lTitleWrap);
 
-    const c1MainRow = createEl(doc, 'div', 'tg-ctx-stat-main-row');
-    c1MainRow.appendChild(createEl(doc, 'div', 'tg-ctx-stat-main', formatUsd(stats.estimatedCostUsd)));
     const unpricedCalls = Math.max(0, toSafeNum(stats.unpricedCalls, 0));
     const unpricedModels = Array.isArray(stats.unpricedModels) ? stats.unpricedModels.filter(Boolean) : [];
     const pricingNote = typeof stats.pricingNote === 'string' ? stats.pricingNote.trim() : '';
@@ -1179,192 +1392,86 @@ export function mountSessionContextView(
         'title',
         pricingNote || `共 ${unpricedCalls} 次调用缺少定价${modelHint}`
       );
-      c1MainRow.appendChild(unpricedBadge);
+      lHead.appendChild(unpricedBadge);
     }
-    c1.appendChild(c1MainRow);
+    ledgerCard.appendChild(lHead);
+
+    // 顶部 5 格浅灰统计瓷砖
+    const numsGrid = createEl(doc, 'div', 'tg-ctx-ledger-nums');
+    const addNumTile = (val: string, label: string, sub?: string, onClick?: () => void) => {
+      const tag = onClick ? 'button' : 'div';
+      const tile = createEl(doc, tag, `tg-ctx-ledger-num ${onClick ? 'is-clickable' : ''}`.trim());
+      if (onClick) {
+        (tile as HTMLButtonElement).type = 'button';
+        tile.addEventListener('click', onClick);
+      }
+      tile.appendChild(createEl(doc, 'strong', 'tg-ctx-ledger-val', val));
+      tile.appendChild(createEl(doc, 'span', 'tg-ctx-ledger-lbl', label));
+      if (sub) tile.appendChild(createEl(doc, 'span', 'tg-ctx-ledger-sub', sub));
+      numsGrid.appendChild(tile);
+    };
+    addNumTile(formatExactInt(stats.turnsCount), '轮次');
+    addNumTile(formatExactInt(stats.stepsCount), '步骤', `${formatExactInt(stats.generationsCount)} 次请求`);
+    addNumTile(formatUsd(stats.estimatedCostUsd), '估算成本', `输入 ${formatUsd(stats.costBreakdown?.inputUsd)} · 缓存 ${formatUsd(stats.costBreakdown?.cacheUsd)}`);
+    addNumTile(
+      `${formatExactInt(toolSummary.reduce((s, x) => s + toSafeNum(x.count, 0), 0))}`,
+      '工具调用',
+      `${toolSummary.length} 种工具`
+    );
+    const dropCount = stats.unexpectedDrops;
+    addNumTile(
+      `${formatExactInt(events.length)}`,
+      '上下文事件',
+      dropCount > 0 ? `掉缓存 ${dropCount} 次` : '点击定位事件',
+      () => safeScrollTarget(eventsSlot)
+    );
+    ledgerCard.appendChild(numsGrid);
 
     if (pricingNote || unpricedModels.length > 0) {
       const noteText = pricingNote || `未定价模型：${unpricedModels.join(', ')}（以上费用不含未定价模型）`;
-      c1.appendChild(createEl(doc, 'div', 'tg-ctx-stat-pricing-note', noteText));
+      ledgerCard.appendChild(createEl(doc, 'div', 'tg-ctx-stat-pricing-note', noteText));
     }
 
-    const c1Kv = createEl(doc, 'div', 'tg-ctx-stat-kv-row');
-    const mkKv = (k: string, v: string) => {
-      const s = createEl(doc, 'span', 'tg-ctx-stat-kv');
-      s.appendChild(doc.createTextNode(`${k} `));
-      s.appendChild(createEl(doc, 'strong', '', v));
-      return s;
-    };
-    c1Kv.appendChild(mkKv('请求', `${stats.generationsCount} 次`));
-    c1Kv.appendChild(mkKv('Input', formatUsd(stats.costBreakdown?.inputUsd)));
-    c1Kv.appendChild(mkKv('Cache', formatUsd(stats.costBreakdown?.cacheUsd)));
-    c1Kv.appendChild(mkKv('Output', formatUsd(stats.costBreakdown?.outputUsd)));
-    c1.appendChild(c1Kv);
+    // 下方 2 列紧凑账本区（文件 IO / 工具调用单行胶囊 / 命令执行单行胶囊 / 编队与成本）
+    const ledgerGrid = createEl(doc, 'div', 'tg-ctx-ledger-grid');
 
-    const c1Foot = createEl(doc, 'div', 'tg-ctx-stat-foot');
-    const childCount = meta?.childCount ?? 0;
-    c1Foot.appendChild(
-      createEl(
-        doc,
-        'span',
-        '',
-        childCount > 0 ? `含 ${childCount} 个派生子会话` : (meta?.isChild ? '属于多 Agent 家族成员' : '独立单会话')
-      )
+    // 账本格 1：文件活动摘要
+    const ioCell = createEl(doc, 'div', 'tg-ctx-ledger-cell');
+    const ioHead = createEl(doc, 'div', 'tg-ctx-ledger-cell-head');
+    ioHead.appendChild(createEl(doc, 'span', 'tg-ctx-ledger-cell-title', '文件活动'));
+    const ioBtn = createEl(doc, 'button', 'tg-ctx-link-btn', `${files.length} 文件`);
+    ioBtn.type = 'button';
+    ioBtn.addEventListener('click', () => safeScrollTarget(filesSlot));
+    ioHead.appendChild(ioBtn);
+    ioCell.appendChild(ioHead);
+    const totalReads = files.reduce((s, f) => s + f.reads, 0);
+    const totalWrites = files.reduce((s, f) => s + f.writes + f.edits, 0);
+    const totalSearches = files.reduce((s, f) => s + f.searches, 0);
+    const totalImages = files.reduce((s, f) => s + f.images, 0);
+    const ioLine = createEl(doc, 'div', 'tg-ctx-chip-lane');
+    ioLine.appendChild(createEl(doc, 'span', 'tg-ctx-mini-chip', `读 ${totalReads}`));
+    ioLine.appendChild(createEl(doc, 'span', 'tg-ctx-mini-chip', `改写 ${totalWrites}`));
+    ioLine.appendChild(createEl(doc, 'span', 'tg-ctx-mini-chip', `搜索 ${totalSearches}`));
+    if (totalImages > 0) ioLine.appendChild(createEl(doc, 'span', 'tg-ctx-mini-chip', `图片 ${totalImages}`));
+    ioCell.appendChild(ioLine);
+    ledgerGrid.appendChild(ioCell);
+
+    // 账本格 2：工具调用（默认单行紧凑胶囊，参数键明细默认折叠）
+    const toolCell = createEl(doc, 'div', 'tg-ctx-ledger-cell tg-ctx-tool-summary-card');
+    const toolHead = createEl(doc, 'div', 'tg-ctx-ledger-cell-head');
+    const totalToolCalls = toolSummary.reduce((sum, item) => sum + toSafeNum(item.count, 0), 0);
+    toolHead.appendChild(
+      createEl(doc, 'span', 'tg-ctx-ledger-cell-title', `工具调用 (${totalToolCalls})`)
     );
-    const fleetLink = createEl(doc, 'button', 'tg-ctx-link-btn', '查看家族编队');
-    fleetLink.type = 'button';
-    fleetLink.addEventListener('click', () => options.onSwitchTab?.('fleet'));
-    c1Foot.appendChild(fleetLink);
-    c1.appendChild(c1Foot);
-    grid.appendChild(c1);
-
-    // 卡片 2：Token 构成
-    const c2 = createEl(doc, 'article', 'tg-ctx-stat-card');
-    const c2Top = createEl(doc, 'div', 'tg-ctx-stat-top');
-    c2Top.appendChild(createEl(doc, 'span', 'tg-ctx-stat-label', '计费 Token 构成'));
-    const hitPct = stats.cacheHitRatePct;
-    const hitClass = hitPct === null
-      ? ''
-      : (hitPct >= 75 ? 'is-ok' : (hitPct >= 35 ? 'is-warn' : 'is-danger'));
-    const hitText = hitPct !== null ? `缓存命中 ${hitPct.toFixed(1)}%` : '无缓存数据';
-    c2Top.appendChild(createEl(doc, 'span', `tg-ctx-badge ${hitClass}`.trim(), hitText));
-    c2.appendChild(c2Top);
-
-    c2.appendChild(
-      createEl(doc, 'div', 'tg-ctx-stat-main', `${formatTokens(stats.totalInputTokens)} 输入`)
-    );
-
-    const c2Kv = createEl(doc, 'div', 'tg-ctx-stat-kv-row');
-    c2Kv.appendChild(mkKv('未命中', formatTokens(stats.uncachedInputTokens)));
-    c2Kv.appendChild(mkKv('缓存读', formatTokens(stats.cacheReadTokens)));
-    c2Kv.appendChild(mkKv('思考', formatTokens(stats.thinkingTokens)));
-    c2Kv.appendChild(mkKv('回答', formatTokens(stats.answerTokens)));
-    if (stats.outputTokens > stats.thinkingTokens + stats.answerTokens) {
-      c2Kv.appendChild(mkKv('总输出', formatTokens(stats.outputTokens)));
-    }
-    c2.appendChild(c2Kv);
-
-    const c2Foot = createEl(doc, 'div', 'tg-ctx-stat-foot');
-    if (stats.unexpectedDrops > 0) {
-      const warnSpan = createEl(
-        doc,
-        'span',
-        'tg-ctx-badge is-danger',
-        `异常掉缓存 ${stats.unexpectedDrops} 次 · 约浪费 ${formatUsd(stats.unexpectedWasteUsd)}`
-      );
-      c2Foot.appendChild(warnSpan);
-    } else {
-      c2Foot.appendChild(createEl(doc, 'span', '', '异常掉缓存 0 次'));
-    }
-    c2.appendChild(c2Foot);
-    grid.appendChild(c2);
-
-    // 卡片 3：耗时分布
-    const c3 = createEl(doc, 'article', 'tg-ctx-stat-card');
-    const c3Top = createEl(doc, 'div', 'tg-ctx-stat-top');
-    c3Top.appendChild(createEl(doc, 'span', 'tg-ctx-stat-label', '活跃耗时分布'));
-    const c3TopBadges = createEl(doc, 'div', 'tg-ctx-pill-group');
-    if (typeof stats.avgTps === 'number' && Number.isFinite(stats.avgTps) && stats.avgTps > 0) {
-      c3TopBadges.appendChild(
-        createEl(doc, 'span', 'tg-ctx-badge is-ok', `${stats.avgTps.toFixed(1)} tok/s`)
-      );
-    }
-    c3TopBadges.appendChild(
-      createEl(
-        doc,
-        'span',
-        'tg-ctx-badge',
-        `平均 TTFT ${formatDuration(stats.avgTtftMs)}`
-      )
-    );
-    c3Top.appendChild(c3TopBadges);
-    c3.appendChild(c3Top);
-
-    c3.appendChild(createEl(doc, 'div', 'tg-ctx-stat-main', formatDuration(stats.totalDurationMs)));
-
-    const denom = Math.max(1, stats.modelDurationMs + stats.toolDurationMs);
-    const modelPct = Math.round((stats.modelDurationMs / denom) * 100);
-    const toolPct = Math.max(0, 100 - modelPct);
-    const ratioBar = createEl(doc, 'div', 'tg-ctx-ratio-bar');
-    if (stats.modelDurationMs > 0) {
-      const mEl = createEl(doc, 'div', 'tg-ctx-ratio-model');
-      mEl.style.width = `${modelPct}%`;
-      mEl.setAttribute('title', `模型耗时 ${formatDuration(stats.modelDurationMs)} (${modelPct}%)`);
-      ratioBar.appendChild(mEl);
-    }
-    if (stats.toolDurationMs > 0) {
-      const tEl = createEl(doc, 'div', 'tg-ctx-ratio-tool');
-      tEl.style.width = `${toolPct}%`;
-      tEl.setAttribute('title', `工具耗时 ${formatDuration(stats.toolDurationMs)} (${toolPct}%)`);
-      ratioBar.appendChild(tEl);
-    }
-    c3.appendChild(ratioBar);
-
-    const c3Kv = createEl(doc, 'div', 'tg-ctx-stat-kv-row');
-    c3Kv.appendChild(mkKv('模型', `${formatDuration(stats.modelDurationMs)} (${modelPct}%)`));
-    c3Kv.appendChild(mkKv('工具', `${formatDuration(stats.toolDurationMs)} (${toolPct}%)`));
-    const activeMs = typeof stats.activeDurationMs === 'number' && Number.isFinite(stats.activeDurationMs)
-      ? Math.max(0, stats.activeDurationMs)
-      : (stats.modelDurationMs + stats.toolDurationMs);
-    const idleMs = typeof stats.idleWaitMs === 'number' && Number.isFinite(stats.idleWaitMs)
-      ? Math.max(0, stats.idleWaitMs)
-      : 0;
-    const totalActiveIdle = activeMs + idleMs;
-    if (totalActiveIdle > 0 && (typeof stats.activeDurationMs === 'number' || typeof stats.idleWaitMs === 'number')) {
-      const activeShare = Math.round((activeMs / totalActiveIdle) * 100);
-      c3Kv.appendChild(mkKv('活跃占比', `${formatDuration(activeMs)} (${activeShare}%)`));
-      if (idleMs > 0) {
-        c3Kv.appendChild(mkKv('空闲等待', formatDuration(idleMs)));
-      }
-    }
-    c3.appendChild(c3Kv);
-
-    if (Array.isArray(stats.timingSpans) && stats.timingSpans.length > 0) {
-      const stripWrap = createEl(doc, 'div', 'tg-ctx-stat-timing');
-      stripWrap.appendChild(
-        renderTimingStrip(doc, {
-          spans: stats.timingSpans,
-          totalDurationMs: stats.totalDurationMs,
-          idleWaitMs: stats.idleWaitMs,
-          activeDurationMs: stats.activeDurationMs,
-          onSelectStep: (stepIndex) => jumpToStep(stepIndex)
-        })
-      );
-      c3.appendChild(stripWrap);
-    }
-
-    const c3Foot = createEl(doc, 'div', 'tg-ctx-stat-foot');
-    c3Foot.appendChild(createEl(doc, 'span', '', `平均流式 ${formatDuration(stats.avgStreamingMs)}`));
-    c3Foot.appendChild(createEl(doc, 'span', '', '基于 steps 元数据估算'));
-    c3.appendChild(c3Foot);
-    grid.appendChild(c3);
-
-    statsSlot.appendChild(grid);
-
-    // 紧凑卡片：工具来源与调用摘要
-    if (Array.isArray(stats.toolSummary) && stats.toolSummary.length > 0) {
-      const toolCard = createEl(doc, 'section', 'tg-ctx-card tg-ctx-tool-summary-card');
-      const tHead = createEl(doc, 'div', 'tg-ctx-card-head');
-      const tTitleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
-      tTitleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '工具来源与调用摘要'));
-      const totalToolCalls = stats.toolSummary.reduce((sum, item) => sum + toSafeNum(item.count, 0), 0);
-      tTitleWrap.appendChild(
-        createEl(
-          doc,
-          'span',
-          'tg-ctx-card-sub',
-          `共 ${stats.toolSummary.length} 种工具 · ${totalToolCalls} 次调用`
-        )
-      );
-      tHead.appendChild(tTitleWrap);
-
+    const toolHeadCtrl = createEl(doc, 'div', 'tg-ctx-pill-group');
+    if (toolSummary.length > 0) {
       const sortSeg = createEl(doc, 'div', 'tg-ctx-seg');
       sortSeg.setAttribute('role', 'group');
       sortSeg.setAttribute('aria-label', '工具摘要排序');
       const toolSortDefs: Array<{ mode: ToolSortMode; label: string }> = [
-        { mode: 'size', label: '按 Token' },
-        { mode: 'count', label: '按次数' },
-        { mode: 'name', label: '按名称' }
+        { mode: 'size', label: 'Token' },
+        { mode: 'count', label: '次数' },
+        { mode: 'name', label: '名称' }
       ];
       for (const def of toolSortDefs) {
         const b = createEl(
@@ -1383,51 +1490,197 @@ export function mountSessionContextView(
         });
         sortSeg.appendChild(b);
       }
-      tHead.appendChild(sortSeg);
-      toolCard.appendChild(tHead);
+      toolHeadCtrl.appendChild(sortSeg);
 
-      const toolGrid = createEl(doc, 'div', 'tg-ctx-tool-summary-grid');
-      const sortedTools = sortToolSummaryItems(stats.toolSummary);
-      for (const item of sortedTools) {
-        const tItem = createEl(doc, 'div', 'tg-ctx-tool-summary-item');
-        const rowTop = createEl(doc, 'div', 'tg-ctx-tool-summary-head');
-        const nameLeft = createEl(doc, 'div', 'tg-ctx-pill-group');
-        nameLeft.appendChild(createEl(doc, 'strong', 'tg-ctx-mono tg-ctx-tool-summary-name', item.name));
-        const srcText = item.source || '内置';
-        nameLeft.appendChild(
-          createEl(doc, 'span', `tg-ctx-badge ${getToolSourceClass(srcText)}`, srcText)
-        );
-        rowTop.appendChild(nameLeft);
-
-        const figRight = createEl(doc, 'div', 'tg-ctx-pill-group');
-        figRight.appendChild(createEl(doc, 'span', 'tg-ctx-badge', `${item.count} 次`));
-        if (item.errorCount > 0) {
-          figRight.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-danger', `${item.errorCount} 错`));
-        }
-        figRight.appendChild(
-          createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', `≈${formatTokens(item.estimatedTokens)} tok`)
-        );
-        rowTop.appendChild(figRight);
-        tItem.appendChild(rowTop);
-
-        if (Array.isArray(item.sampleArgKeys) && item.sampleArgKeys.length > 0) {
-          const keysWrap = createEl(doc, 'div', 'tg-ctx-tool-arg-keys');
-          keysWrap.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', '参数键:'));
-          for (const ak of item.sampleArgKeys.slice(0, 6)) {
-            keysWrap.appendChild(createEl(doc, 'span', 'tg-ctx-tool-arg-key tg-ctx-mono', ak));
-          }
-          if (item.sampleArgKeys.length > 6) {
-            keysWrap.appendChild(
-              createEl(doc, 'span', 'tg-ctx-card-sub', `+${item.sampleArgKeys.length - 6}`)
-            );
-          }
-          tItem.appendChild(keysWrap);
-        }
-        toolGrid.appendChild(tItem);
-      }
-      toolCard.appendChild(toolGrid);
-      statsSlot.appendChild(toolCard);
+      const toggleArgBtn = createEl(
+        doc,
+        'button',
+        'tg-ctx-link-btn',
+        toolDetailsExpanded ? '收起参数' : '参数'
+      );
+      toggleArgBtn.type = 'button';
+      toggleArgBtn.setAttribute('aria-expanded', String(toolDetailsExpanded));
+      toggleArgBtn.addEventListener('click', () => {
+        toolDetailsExpanded = !toolDetailsExpanded;
+        renderStats();
+      });
+      toolHeadCtrl.appendChild(toggleArgBtn);
     }
+    toolHead.appendChild(toolHeadCtrl);
+    toolCell.appendChild(toolHead);
+
+    if (toolSummary.length === 0) {
+      toolCell.appendChild(createEl(doc, 'div', 'tg-ctx-card-sub', '暂无工具调用'));
+    } else {
+      const sortedTools = sortToolSummaryItems(toolSummary);
+      const chipLane = createEl(doc, 'div', `tg-ctx-chip-lane ${toolDetailsExpanded ? 'is-expanded' : ''}`.trim());
+      for (const item of sortedTools) {
+        const chip = createEl(doc, 'span', 'tg-ctx-mini-chip tg-ctx-tool-chip tg-ctx-tool-summary-item');
+        const srcText = item.source || '内置';
+        chip.setAttribute(
+          'title',
+          `${item.name} [${srcText}] · ${item.count} 次${item.errorCount > 0 ? ` (${item.errorCount} 错)` : ''} · ≈${formatTokens(item.estimatedTokens)} tok`
+        );
+        chip.appendChild(createEl(doc, 'strong', 'tg-ctx-mono tg-ctx-tool-summary-name', item.name));
+        if (srcText !== '内置') {
+          chip.appendChild(createEl(doc, 'span', `tg-ctx-tool-src ${getToolSourceClass(srcText)}`, srcText));
+        }
+        chip.appendChild(createEl(doc, 'span', 'tg-ctx-num', `x${item.count}`));
+        if (item.errorCount > 0) {
+          chip.appendChild(createEl(doc, 'span', 'tg-ctx-tool-err', `${item.errorCount} 错`));
+        }
+        if (toolDetailsExpanded && Array.isArray(item.sampleArgKeys) && item.sampleArgKeys.length > 0) {
+          const keysSpan = createEl(doc, 'span', 'tg-ctx-tool-arg-keys');
+          for (const ak of item.sampleArgKeys.slice(0, 6)) {
+            keysSpan.appendChild(createEl(doc, 'span', 'tg-ctx-tool-arg-key tg-ctx-mono', ak));
+          }
+          chip.appendChild(keysSpan);
+        }
+        chipLane.appendChild(chip);
+      }
+      toolCell.appendChild(chipLane);
+    }
+    ledgerGrid.appendChild(toolCell);
+
+    // 账本格 3：命令执行单行摘要
+    const cmdCell = createEl(doc, 'div', 'tg-ctx-ledger-cell');
+    const cmdHead = createEl(doc, 'div', 'tg-ctx-ledger-cell-head');
+    cmdHead.appendChild(createEl(doc, 'span', 'tg-ctx-ledger-cell-title', '命令执行'));
+    const cmdCount = cmdAct?.totalCommands ?? 0;
+    const cmdBtn = createEl(doc, 'button', 'tg-ctx-link-btn', `${cmdCount} 次`);
+    cmdBtn.type = 'button';
+    cmdBtn.addEventListener('click', () => safeScrollTarget(commandsSlot));
+    cmdHead.appendChild(cmdBtn);
+    cmdCell.appendChild(cmdHead);
+    if (!cmdAct || cmdAct.programs.length === 0) {
+      cmdCell.appendChild(createEl(doc, 'div', 'tg-ctx-card-sub', '暂无命令记录'));
+    } else {
+      const cmdLane = createEl(doc, 'div', 'tg-ctx-chip-lane');
+      for (const p of cmdAct.programs.slice(0, 5)) {
+        const chip = createEl(doc, 'span', 'tg-ctx-mini-chip');
+        chip.appendChild(createEl(doc, 'span', 'tg-ctx-mono', p.program));
+        chip.appendChild(createEl(doc, 'span', 'tg-ctx-num', `x${p.count}`));
+        if (p.errorCount > 0) chip.appendChild(createEl(doc, 'span', 'tg-ctx-tool-err', `${p.errorCount} 错`));
+        cmdLane.appendChild(chip);
+      }
+      if (cmdAct.programs.length > 5) {
+        cmdLane.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', `其余 ${cmdAct.programs.length - 5} 项`));
+      }
+      cmdCell.appendChild(cmdLane);
+    }
+    ledgerGrid.appendChild(cmdCell);
+
+    // 账本格 4：编队与费用拆解
+    const teamCell = createEl(doc, 'div', 'tg-ctx-ledger-cell');
+    const teamHead = createEl(doc, 'div', 'tg-ctx-ledger-cell-head');
+    teamHead.appendChild(createEl(doc, 'span', 'tg-ctx-ledger-cell-title', '编队与费用拆解'));
+    const fleetLink = createEl(doc, 'button', 'tg-ctx-link-btn', '查看家族编队');
+    fleetLink.type = 'button';
+    fleetLink.addEventListener('click', () => options.onSwitchTab?.('fleet'));
+    teamHead.appendChild(fleetLink);
+    teamCell.appendChild(teamHead);
+    const childCount = meta?.childCount ?? 0;
+    const teamLane = createEl(doc, 'div', 'tg-ctx-chip-lane');
+    teamLane.appendChild(
+      createEl(
+        doc,
+        'span',
+        'tg-ctx-mini-chip',
+        childCount > 0 ? `子会话 ${childCount}` : (meta?.isChild ? '子代理成员' : '独立会话')
+      )
+    );
+    teamLane.appendChild(createEl(doc, 'span', 'tg-ctx-mini-chip tg-ctx-num', `Input ${formatUsd(stats.costBreakdown?.inputUsd)}`));
+    teamLane.appendChild(createEl(doc, 'span', 'tg-ctx-mini-chip tg-ctx-num', `Cache ${formatUsd(stats.costBreakdown?.cacheUsd)}`));
+    teamLane.appendChild(createEl(doc, 'span', 'tg-ctx-mini-chip tg-ctx-num', `Output ${formatUsd(stats.costBreakdown?.outputUsd)}`));
+    teamCell.appendChild(teamLane);
+    ledgerGrid.appendChild(teamCell);
+
+    ledgerCard.appendChild(ledgerGrid);
+    ledgerSlot.appendChild(ledgerCard);
+
+    // ===== Row 2 左 50%：Token 统计卡（96px Donut + 多列紧凑图例） =====
+    const tokCard = createEl(doc, 'article', 'tg-ctx-card tg-ctx-donut-card');
+    const tokHead = createEl(doc, 'div', 'tg-ctx-card-head');
+    const tokTitleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
+    tokTitleWrap.appendChild(createIconSpan(doc, 'donut'));
+    tokTitleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', 'Token 统计'));
+    tokHead.appendChild(tokTitleWrap);
+
+    const hitPct = stats.cacheHitRatePct;
+    const hitClass = hitPct === null
+      ? ''
+      : (hitPct >= 75 ? 'is-ok' : (hitPct >= 35 ? 'is-warn' : 'is-danger'));
+    const hitText = hitPct !== null ? `缓存命中 ${hitPct.toFixed(1)}%` : '无缓存数据';
+    tokHead.appendChild(createEl(doc, 'span', `tg-ctx-badge ${hitClass}`.trim(), hitText));
+    tokCard.appendChild(tokHead);
+
+    const totalBilled = toSafeNum(stats.totalInputTokens, 0) + toSafeNum(stats.outputTokens, 0);
+    const otherOutput = Math.max(0, toSafeNum(stats.outputTokens, 0) - toSafeNum(stats.thinkingTokens, 0) - toSafeNum(stats.answerTokens, 0));
+    const tokSlices: CompactDonutSlice[] = [
+      { label: '缓存命中读', value: stats.cacheReadTokens, valueText: formatTokens(stats.cacheReadTokens), color: 'var(--tg-tone-emerald)' },
+      { label: '未命中输入', value: stats.uncachedInputTokens, valueText: formatTokens(stats.uncachedInputTokens), color: 'var(--tg-tone-blue)' },
+      { label: '模型思考', value: stats.thinkingTokens, valueText: formatTokens(stats.thinkingTokens), color: 'var(--tg-tone-purple)' },
+      { label: '模型回答', value: stats.answerTokens, valueText: formatTokens(stats.answerTokens), color: 'var(--tg-tone-cyan)' }
+    ];
+    if (otherOutput > 0) {
+      tokSlices.push({ label: '其他输出', value: otherOutput, valueText: formatTokens(otherOutput), color: 'var(--tg-tone-amber)' });
+    }
+    tokCard.appendChild(createCompactDonut(doc, tokSlices, formatTokens(totalBilled), '总用量'));
+    tokensStatSlot.appendChild(tokCard);
+
+    // ===== Row 2 右 50%：耗时统计卡（96px Donut + 多列图例 + 底部 TimingStrip） =====
+    const timeCard = createEl(doc, 'article', 'tg-ctx-card tg-ctx-donut-card');
+    const timeHead = createEl(doc, 'div', 'tg-ctx-card-head');
+    const timeTitleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
+    timeTitleWrap.appendChild(createIconSpan(doc, 'clock'));
+    timeTitleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '耗时统计'));
+    timeHead.appendChild(timeTitleWrap);
+
+    const timeBadges = createEl(doc, 'div', 'tg-ctx-pill-group');
+    if (typeof stats.avgTps === 'number' && Number.isFinite(stats.avgTps) && stats.avgTps > 0) {
+      timeBadges.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-ok', `${stats.avgTps.toFixed(1)} tok/s`));
+    }
+    timeBadges.appendChild(
+      createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', `TTFT ${formatDuration(stats.avgTtftMs)} · 流式 ${formatDuration(stats.avgStreamingMs)}`)
+    );
+    timeHead.appendChild(timeBadges);
+    timeCard.appendChild(timeHead);
+
+    const activeMs = typeof stats.activeDurationMs === 'number' && Number.isFinite(stats.activeDurationMs)
+      ? Math.max(0, stats.activeDurationMs)
+      : (stats.modelDurationMs + stats.toolDurationMs);
+    const idleMs = typeof stats.idleWaitMs === 'number' && Number.isFinite(stats.idleWaitMs)
+      ? Math.max(0, stats.idleWaitMs)
+      : 0;
+    const totalActiveIdle = activeMs + idleMs;
+    const activeShareText = totalActiveIdle > 0 ? ` (${Math.round((activeMs / totalActiveIdle) * 100)}%)` : '';
+    const timeSlices: CompactDonutSlice[] = [
+      { label: '模型耗时', value: stats.modelDurationMs, valueText: formatDuration(stats.modelDurationMs), color: 'var(--tg-tone-indigo)' },
+      { label: '工具耗时', value: stats.toolDurationMs, valueText: formatDuration(stats.toolDurationMs), color: 'var(--tg-tone-emerald)' }
+    ];
+    if (idleMs > 0) {
+      timeSlices.push({ label: '空闲等待', value: idleMs, valueText: formatDuration(idleMs), color: 'var(--tg-tone-slate)' });
+    }
+    timeCard.appendChild(
+      createCompactDonut(doc, timeSlices, formatDuration(stats.totalDurationMs), `活跃${activeShareText}`)
+    );
+
+    if (Array.isArray(stats.timingSpans) && stats.timingSpans.length > 0) {
+      const stripWrap = createEl(doc, 'div', 'tg-ctx-stat-timing');
+      stripWrap.appendChild(
+        renderTimingStrip(doc, {
+          spans: stats.timingSpans,
+          totalDurationMs: stats.totalDurationMs,
+          idleWaitMs: stats.idleWaitMs,
+          activeDurationMs: stats.activeDurationMs,
+          onSelectStep: (stepIndex) => jumpToStep(stepIndex)
+        })
+      );
+      timeCard.appendChild(stripWrap);
+    }
+    timingStatSlot.appendChild(timeCard);
+
+    renderHealthCard();
   }
 
   /* --------------------------------------------------------------------------
@@ -1448,16 +1701,8 @@ export function mountSessionContextView(
     const card = createEl(doc, 'section', 'tg-ctx-card');
     const head = createEl(doc, 'div', 'tg-ctx-card-head');
     const titleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
-    titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '当前上下文构成'));
-    const maxText = comp.contextMaxTokens > 0 ? formatTokens(comp.contextMaxTokens) : '未知上限';
-    titleWrap.appendChild(
-      createEl(
-        doc,
-        'span',
-        'tg-ctx-card-sub',
-        `服务端权威用量 ${formatExactInt(comp.authoritativeUsedTokens)} / ${maxText} tok`
-      )
-    );
+    titleWrap.appendChild(createIconSpan(doc, 'layers'));
+    titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '当前上下文'));
     head.appendChild(titleWrap);
 
     const headBadges = createEl(doc, 'div', 'tg-ctx-pill-group');
@@ -1484,16 +1729,29 @@ export function mountSessionContextView(
         );
       }
     }
-
-    const fillBadgeClass = comp.fillPct === null
-      ? ''
-      : (comp.fillPct >= 85 ? 'is-danger' : (comp.fillPct >= 70 ? 'is-warn' : 'is-ok'));
-    const fillLabel = comp.fillPct !== null ? `窗口占用 ${comp.fillPct.toFixed(1)}%` : '占用率未知';
-    headBadges.appendChild(createEl(doc, 'span', `tg-ctx-badge ${fillBadgeClass}`.trim(), fillLabel));
+    if (sessionData?.meta?.modelLabel || sessionData?.meta?.model) {
+      headBadges.appendChild(
+        createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-mono', sessionData.meta.modelLabel || sessionData.meta.model)
+      );
+    }
     head.appendChild(headBadges);
     card.appendChild(head);
 
-    // 堆叠条（支持自动压缩阈值线与输出预留斜线区）
+    // 主数字行（对齐图 2：28.0k / 1.0M tokens   2.8% 上下文已用）
+    const maxText = comp.contextMaxTokens > 0 ? formatTokens(comp.contextMaxTokens) : '未知上限';
+    const bigRow = createEl(doc, 'div', 'tg-ctx-comp-bignum');
+    const bigLeft = createEl(doc, 'div', 'tg-ctx-comp-big-left');
+    bigLeft.appendChild(createEl(doc, 'strong', 'tg-ctx-comp-used', formatTokens(comp.authoritativeUsedTokens)));
+    bigLeft.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', `/ ${maxText} tokens`));
+    bigRow.appendChild(bigLeft);
+    const fillBadgeClass = comp.fillPct === null
+      ? ''
+      : (comp.fillPct >= 85 ? 'is-danger' : (comp.fillPct >= 70 ? 'is-warn' : ''));
+    const fillLabel = comp.fillPct !== null ? `${comp.fillPct.toFixed(1)}% 上下文已用` : '占用率未知';
+    bigRow.appendChild(createEl(doc, 'span', `tg-ctx-comp-pct ${fillBadgeClass}`.trim(), fillLabel));
+    card.appendChild(bigRow);
+
+    // 堆叠条（支持双斜线预留区：headroom 琥珀斜线 + output 蓝斜线 + 2px 自动压缩线）
     const bar = createEl(doc, 'div', 'tg-ctx-comp-bar');
     const visibleSegments = comp.segments.filter((s) => s.tokens > 0);
     if (visibleSegments.length === 0) {
@@ -1511,6 +1769,14 @@ export function mountSessionContextView(
         );
         bar.appendChild(segEl);
       }
+    }
+    if (reserved && reserved.headroomPct > 0 && reserved.thresholdPct > 0) {
+      const hrHatch = createEl(doc, 'div', 'tg-ctx-headroom-hatch');
+      const usedPct = Math.min(100, Math.max(0, reserved.thresholdPct - reserved.headroomPct));
+      hrHatch.style.left = `${usedPct}%`;
+      hrHatch.style.width = `${Math.max(0, reserved.headroomPct)}%`;
+      hrHatch.setAttribute('title', `距自动压缩余量: ${formatExactInt(reserved.headroomTokens)} tok`);
+      bar.appendChild(hrHatch);
     }
     if (reserved && reserved.outputReservePct > 0) {
       const hatch = createEl(doc, 'div', 'tg-ctx-reserved-hatch');
@@ -1532,7 +1798,7 @@ export function mountSessionContextView(
     }
     card.appendChild(bar);
 
-    // 图例
+    // 紧凑图例
     const legend = createEl(doc, 'div', 'tg-ctx-legend');
     for (const seg of comp.segments) {
       if (seg.tokens <= 0 && seg.key !== 'free') continue;
@@ -1540,7 +1806,7 @@ export function mountSessionContextView(
       item.appendChild(createEl(doc, 'span', 'tg-ctx-legend-dot'));
       item.appendChild(doc.createTextNode(`${seg.label} `));
       item.appendChild(createEl(doc, 'strong', '', formatTokens(seg.tokens)));
-      item.appendChild(doc.createTextNode(` (${seg.sharePct.toFixed(1)}%)`));
+      item.appendChild(doc.createTextNode(` ${seg.sharePct.toFixed(0)}%`));
       if (seg.detail) item.setAttribute('title', seg.detail);
       legend.appendChild(item);
     }
@@ -1549,48 +1815,67 @@ export function mountSessionContextView(
       resItem.appendChild(createEl(doc, 'span', 'tg-ctx-legend-dot tg-ctx-legend-dot-hatch'));
       resItem.appendChild(doc.createTextNode('输出预留 '));
       resItem.appendChild(createEl(doc, 'strong', '', formatTokens(reserved.reservedOutputTokens)));
-      resItem.appendChild(doc.createTextNode(` · 压缩线 ${formatTokens(reserved.compactThresholdTokens)}`));
       legend.appendChild(resItem);
     }
     card.appendChild(legend);
 
-    // 本机规则与插件前缀 vs 宿主内置底座
-    const split = createEl(doc, 'div', 'tg-ctx-prefix-split');
-
-    const localBox = createEl(doc, 'div', 'tg-ctx-prefix-box');
-    const localHead = createEl(doc, 'div', 'tg-ctx-prefix-head');
-    localHead.appendChild(createEl(doc, 'span', '', '本机规则与插件前缀 (prefixLocal)'));
-    const localBadges = createEl(doc, 'div', 'tg-ctx-pill-group');
-    if (comp.prefixSnapshotSource === 'historical') {
-      localBadges.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-ok', '历史快照'));
-    } else if (comp.prefixSnapshotSource === 'current') {
-      localBadges.appendChild(createEl(doc, 'span', 'tg-ctx-badge', '当前磁盘估算'));
-    }
-    localBadges.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-primary', `${formatTokens(comp.localPrefixTokens)} tok`));
-    localHead.appendChild(localBadges);
-    localBox.appendChild(localHead);
-    const localChildren = comp.segments.find((s) => s.key === 'prefixLocal')?.children || [];
-    const localSubText = localChildren.length > 0
-      ? localChildren.map((c) => `${c.label} ${formatTokens(c.tokens)}`).join(' · ')
-      : '基于磁盘规则、技能目录摘要、插件清单与 MCP 配置估算';
-    localBox.appendChild(createEl(doc, 'div', 'tg-ctx-prefix-note', localSubText));
-    split.appendChild(localBox);
-
-    const hostBox = createEl(doc, 'div', 'tg-ctx-prefix-box');
-    const hostHead = createEl(doc, 'div', 'tg-ctx-prefix-head');
-    hostHead.appendChild(createEl(doc, 'span', '', '宿主内置底座 (prefixHost)'));
-    hostHead.appendChild(createEl(doc, 'span', 'tg-ctx-badge', `${formatTokens(comp.hostPrefixTokens)} tok`));
-    hostBox.appendChild(hostHead);
-    hostBox.appendChild(
-      createEl(
-        doc,
-        'div',
-        'tg-ctx-prefix-note',
-        `静态前缀合计 ${formatTokens(comp.staticPrefixTotalTokens)} tok；宿主底座为服务端权威总量扣除历史估算与本机前缀后的余量（不编造不可见原文）。`
+    // 默认折叠：本机前缀 vs 宿主底座说明（收紧不占版面，保留历史快照标记）
+    const prefixExplainWrap = createEl(doc, 'div', 'tg-ctx-details');
+    const prefixExplainBtn = createEl(doc, 'button', 'tg-ctx-details-toggle');
+    prefixExplainBtn.type = 'button';
+    prefixExplainBtn.setAttribute('aria-expanded', String(prefixExplainExpanded));
+    const peLeft = createEl(doc, 'span', 'tg-ctx-details-left');
+    peLeft.appendChild(createIconSpan(doc, prefixExplainExpanded ? 'chevronDown' : 'chevronRight'));
+    peLeft.appendChild(
+      doc.createTextNode(
+        `静态前缀拆分 · 本机 ${formatTokens(comp.localPrefixTokens)} / 宿主 ${formatTokens(comp.hostPrefixTokens)}`
       )
     );
-    split.appendChild(hostBox);
-    card.appendChild(split);
+    if (comp.prefixSnapshotSource === 'historical') {
+      peLeft.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-ok', '历史快照'));
+    } else if (comp.prefixSnapshotSource === 'current') {
+      peLeft.appendChild(createEl(doc, 'span', 'tg-ctx-badge', '当前磁盘估算'));
+    }
+    prefixExplainBtn.appendChild(peLeft);
+    prefixExplainBtn.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', prefixExplainExpanded ? '收起' : '说明'));
+    prefixExplainBtn.addEventListener('click', () => {
+      prefixExplainExpanded = !prefixExplainExpanded;
+      renderComposition();
+    });
+    prefixExplainWrap.appendChild(prefixExplainBtn);
+
+    if (prefixExplainExpanded) {
+      const split = createEl(doc, 'div', 'tg-ctx-prefix-split');
+
+      const localBox = createEl(doc, 'div', 'tg-ctx-prefix-box');
+      const localHead = createEl(doc, 'div', 'tg-ctx-prefix-head');
+      localHead.appendChild(createEl(doc, 'span', '', '本机规则与插件前缀 (prefixLocal)'));
+      localHead.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-primary', `${formatTokens(comp.localPrefixTokens)} tok`));
+      localBox.appendChild(localHead);
+      const localChildren = comp.segments.find((s) => s.key === 'prefixLocal')?.children || [];
+      const localSubText = localChildren.length > 0
+        ? localChildren.map((c) => `${c.label} ${formatTokens(c.tokens)}`).join(' · ')
+        : '基于磁盘规则、技能目录摘要、插件清单与 MCP 配置估算';
+      localBox.appendChild(createEl(doc, 'div', 'tg-ctx-prefix-note', localSubText));
+      split.appendChild(localBox);
+
+      const hostBox = createEl(doc, 'div', 'tg-ctx-prefix-box');
+      const hostHead = createEl(doc, 'div', 'tg-ctx-prefix-head');
+      hostHead.appendChild(createEl(doc, 'span', '', '宿主内置底座 (prefixHost)'));
+      hostHead.appendChild(createEl(doc, 'span', 'tg-ctx-badge', `${formatTokens(comp.hostPrefixTokens)} tok`));
+      hostBox.appendChild(hostHead);
+      hostBox.appendChild(
+        createEl(
+          doc,
+          'div',
+          'tg-ctx-prefix-note',
+          `静态前缀合计 ${formatTokens(comp.staticPrefixTotalTokens)} tok；宿主底座为服务端权威总量扣除历史估算与本机前缀后的余量（不编造不可见原文）。`
+        )
+      );
+      split.appendChild(hostBox);
+      prefixExplainWrap.appendChild(split);
+    }
+    card.appendChild(prefixExplainWrap);
 
     // 可展开 1：localPrefixFiles 明细表（含预览按钮）
     const filesWrap = createEl(doc, 'div', 'tg-ctx-details');
@@ -1904,7 +2189,8 @@ export function mountSessionContextView(
     const card = createEl(doc, 'section', 'tg-ctx-card');
     const head = createEl(doc, 'div', 'tg-ctx-card-head');
     const titleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
-    titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '上下文演化时间线'));
+    titleWrap.appendChild(createIconSpan(doc, 'timeline'));
+    titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '上下文时间线'));
     titleWrap.appendChild(
       createEl(
         doc,
@@ -2437,25 +2723,30 @@ export function mountSessionContextView(
       card.appendChild(viewportWrap);
     }
 
-    // 固定详情卡（柱状与丝带总览共用）
-    if (pinnedPointIndex !== null && points[pinnedPointIndex]) {
-      const pt = points[pinnedPointIndex];
+    // 常驻 3 行选中步摘要卡（对齐 dsh-context RequestDetail：默认展示最新步，高度稳定不跳动）
+    const activeIdx = pinnedPointIndex !== null && points[pinnedPointIndex]
+      ? pinnedPointIndex
+      : (points.length > 0 ? points.length - 1 : -1);
+    const isManuallyPinned = pinnedPointIndex !== null && Boolean(points[pinnedPointIndex]);
+    if (activeIdx >= 0 && points[activeIdx]) {
+      const pt = points[activeIdx];
       const targetJumpIdx = resolveTimelineStepIndex(pt);
-      const pinned = createEl(doc, 'div', 'tg-ctx-tl-pinned');
-      const pHead = createEl(doc, 'div', 'tg-ctx-card-head');
+      const pinned = createEl(doc, 'div', `tg-ctx-tl-pinned ${isManuallyPinned ? 'is-pinned' : ''}`.trim());
+      const pHead = createEl(doc, 'div', 'tg-ctx-tl-brief-head');
       const pTitle = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
+      const prefixTag = isManuallyPinned ? '固定检查' : '最新';
       pTitle.appendChild(
         createEl(
           doc,
           'span',
-          'tg-ctx-card-title',
+          'tg-ctx-tl-brief-title',
           currentGranularity === 'turn'
-            ? `固定检查 · Turn ${pt.turnIndex}`
-            : `固定检查 · Turn ${pt.turnIndex} / Req #${pt.generationIdx}`
+            ? `${prefixTag} · 第 ${pt.turnIndex} 轮`
+            : `${prefixTag} · 第 ${pt.turnIndex} 轮 / Req #${pt.generationIdx}`
         )
       );
-      pTitle.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-primary tg-ctx-mono', pt.modelLabel || pt.model));
-      pTitle.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', formatTime(pt.tsMs)));
+      pTitle.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-mono', pt.modelLabel || pt.model));
+      pTitle.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', formatTime(pt.tsMs)));
       pHead.appendChild(pTitle);
 
       const pActions = createEl(doc, 'div', 'tg-ctx-pill-group');
@@ -2468,46 +2759,47 @@ export function mountSessionContextView(
         pActions.appendChild(snapBtn);
       }
 
-      const closePinBtn = createEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-ghost');
-      closePinBtn.type = 'button';
-      closePinBtn.appendChild(createIconSpan(doc, 'close'));
-      closePinBtn.appendChild(doc.createTextNode('取消固定'));
-      closePinBtn.addEventListener('click', () => {
-        pinnedPointIndex = null;
-        renderTimeline();
-      });
-      pActions.appendChild(closePinBtn);
+      if (isManuallyPinned) {
+        const closePinBtn = createEl(doc, 'button', 'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-ghost');
+        closePinBtn.type = 'button';
+        closePinBtn.appendChild(createIconSpan(doc, 'close'));
+        closePinBtn.appendChild(doc.createTextNode('取消固定'));
+        closePinBtn.addEventListener('click', () => {
+          pinnedPointIndex = null;
+          renderTimeline();
+        });
+        pActions.appendChild(closePinBtn);
+      }
       pHead.appendChild(pActions);
       pinned.appendChild(pHead);
 
-      const metricsGrid = createEl(doc, 'div', 'tg-ctx-tl-pinned-metrics');
-      const mkMetric = (label: string, val: string) => {
-        const box = createEl(doc, 'div', 'tg-ctx-tl-metric');
-        box.appendChild(createEl(doc, 'span', '', label));
-        box.appendChild(createEl(doc, 'strong', '', val));
-        return box;
-      };
-      metricsGrid.appendChild(mkMetric('Prompt 总输入', formatExactInt(pt.totalCtxTokens)));
-      metricsGrid.appendChild(mkMetric('未命中 / Cache读', `${formatTokens(pt.inputTokens)} / ${formatTokens(pt.cacheReadTokens)}`));
-      metricsGrid.appendChild(mkMetric('缓存命中率', typeof pt.cacheHitRatePct === 'number' && Number.isFinite(pt.cacheHitRatePct) ? `${pt.cacheHitRatePct.toFixed(1)}%` : '--'));
-      metricsGrid.appendChild(mkMetric('Output (思/答)', `${formatTokens(pt.outputTokens)} (${formatTokens(pt.thinkingTokens)}/${formatTokens(pt.answerTokens)})`));
-      metricsGrid.appendChild(mkMetric('预估成本', formatUsd(pt.estimatedCostUsd)));
-      metricsGrid.appendChild(mkMetric('TTFT / 流式', `${formatDuration(pt.ttftMs)} / ${formatDuration(pt.streamingMs)}`));
+      // 紧凑单行指标流（替代原 8 格占屏大网格）
       const ptDur = typeof pt.durationMs === 'number' && Number.isFinite(pt.durationMs)
         ? pt.durationMs
         : ((typeof pt.ttftMs === 'number' || typeof pt.streamingMs === 'number')
             ? (toSafeNum(pt.ttftMs, 0) + toSafeNum(pt.streamingMs, 0))
             : null);
-      metricsGrid.appendChild(mkMetric('请求耗时', formatDuration(ptDur)));
-      metricsGrid.appendChild(
-        mkMetric(
-          '输出吞吐',
-          typeof pt.tps === 'number' && Number.isFinite(pt.tps) && pt.tps > 0
-            ? `${pt.tps.toFixed(1)} tok/s`
-            : '--'
-        )
-      );
-      pinned.appendChild(metricsGrid);
+      const hitStr = typeof pt.cacheHitRatePct === 'number' && Number.isFinite(pt.cacheHitRatePct)
+        ? `${pt.cacheHitRatePct.toFixed(1)}%`
+        : '--';
+      const tpsStr = typeof pt.tps === 'number' && Number.isFinite(pt.tps) && pt.tps > 0
+        ? `${pt.tps.toFixed(1)} tok/s`
+        : '--';
+
+      const inlineMetrics = createEl(doc, 'div', 'tg-ctx-tl-inline-metrics');
+      const mkInline = (k: string, v: string) => {
+        const span = createEl(doc, 'span', 'tg-ctx-tl-im');
+        span.appendChild(createEl(doc, 'span', 'tg-ctx-tl-im-k', k));
+        span.appendChild(createEl(doc, 'strong', 'tg-ctx-tl-im-v', v));
+        return span;
+      };
+      inlineMetrics.appendChild(mkInline('实际', formatTokens(pt.totalCtxTokens)));
+      inlineMetrics.appendChild(mkInline('输出', `${formatTokens(pt.outputTokens)}(${formatTokens(pt.thinkingTokens)}/${formatTokens(pt.answerTokens)})`));
+      inlineMetrics.appendChild(mkInline('缓存', hitStr));
+      inlineMetrics.appendChild(mkInline('吞吐', tpsStr));
+      inlineMetrics.appendChild(mkInline('耗时', formatDuration(ptDur)));
+      inlineMetrics.appendChild(mkInline('费用', formatUsd(pt.estimatedCostUsd)));
+      pinned.appendChild(inlineMetrics);
 
       if (Array.isArray(pt.milestones) && pt.milestones.length > 0) {
         const msWrap = createEl(doc, 'div', 'tg-ctx-tl-milestones');
@@ -2534,10 +2826,10 @@ export function mountSessionContextView(
       }
 
       if (pt.events.length > 0) {
-        const evWrap = createEl(doc, 'div', 'tg-ctx-events-list');
+        const evWrap = createEl(doc, 'div', 'tg-ctx-tl-events');
         for (const ev of pt.events) {
           const sevCls = ev.severity === 'danger' ? 'is-danger' : (ev.severity === 'warn' ? 'is-warn' : '');
-          const evLine = createEl(doc, 'div', `tg-ctx-badge ${sevCls}`.trim(), `${ev.label}: ${ev.summary}`);
+          const evLine = createEl(doc, 'span', `tg-ctx-badge ${sevCls}`.trim(), `${ev.label}: ${ev.summary}`);
           evWrap.appendChild(evLine);
         }
         pinned.appendChild(evWrap);
@@ -2967,14 +3259,15 @@ export function mountSessionContextView(
     clearElement(eventsSlot);
     const events = sessionData?.events || [];
 
-    const card = createEl(doc, 'section', 'tg-ctx-card');
+    const card = createEl(doc, 'section', 'tg-ctx-card tg-ctx-events-card');
     const head = createEl(doc, 'div', 'tg-ctx-card-head');
     const titleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
-    titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '缓存重建与上下文事件'));
+    titleWrap.appendChild(createIconSpan(doc, 'events'));
+    titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '上下文事件'));
     const evTotal = sessionData?.pagination?.eventsTruncated
       ? Math.max(events.length, sessionData.pagination.eventsTotal)
       : events.length;
-    titleWrap.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', `共 ${evTotal} 条记录`));
+    titleWrap.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', `${evTotal} 条`));
     head.appendChild(titleWrap);
 
     const pills = createEl(doc, 'div', 'tg-ctx-pill-group');
@@ -3031,8 +3324,10 @@ export function mountSessionContextView(
       return;
     }
 
-    const list = createEl(doc, 'div', 'tg-ctx-events-list');
-    for (const ev of filtered) {
+    const list = createEl(doc, 'div', 'tg-ctx-events-list tg-ctx-fixed-scroll');
+    for (let evIdx = 0; evIdx < filtered.length; evIdx++) {
+      const ev = filtered[evIdx];
+      const evKey = ev.id || `${ev.type}:${ev.stepIndex ?? 'n'}:${ev.tsMs}:${evIdx}`;
       const sevClass = ev.severity === 'danger' ? 'is-danger' : (ev.severity === 'warn' ? 'is-warn' : '');
       const isHighlightedEv = highlightedEventStepIndex !== null && ev.stepIndex === highlightedEventStepIndex;
       const item = createEl(
@@ -3048,26 +3343,53 @@ export function mountSessionContextView(
       const eLeft = createEl(doc, 'div', 'tg-ctx-event-left');
       const typeBadgeCls = ev.severity === 'danger' ? 'is-danger' : (ev.severity === 'warn' ? 'is-warn' : 'is-primary');
       eLeft.appendChild(createEl(doc, 'span', `tg-ctx-badge ${typeBadgeCls}`, ev.label));
-      if (ev.turnIndex !== null) {
-        eLeft.appendChild(createEl(doc, 'span', 'tg-ctx-badge', `T${ev.turnIndex}`));
-      }
-      if (ev.generationIdx !== null) {
-        eLeft.appendChild(createEl(doc, 'span', 'tg-ctx-badge', `Req #${ev.generationIdx}`));
-      }
-      eLeft.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', formatDateTime(ev.tsMs)));
+      const sumEl = createEl(doc, 'span', 'tg-ctx-event-summary', ev.summary);
+      sumEl.setAttribute('title', ev.summary);
+      eLeft.appendChild(sumEl);
       eHead.appendChild(eLeft);
 
-      if (ev.stepIndex !== null) {
-        const jumpBtn = createEl(doc, 'button', 'tg-ctx-link-btn', `定位步骤 #${ev.stepIndex}`);
-        jumpBtn.type = 'button';
-        jumpBtn.addEventListener('click', () => jumpToStep(ev.stepIndex));
-        eHead.appendChild(jumpBtn);
+      const eRight = createEl(doc, 'div', 'tg-ctx-event-right');
+      if (ev.turnIndex !== null) {
+        eRight.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', `T${ev.turnIndex}`));
       }
-      item.appendChild(eHead);
-
-      item.appendChild(createEl(doc, 'div', 'tg-ctx-event-summary', ev.summary));
+      if (ev.generationIdx !== null) {
+        eRight.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', `#${ev.generationIdx}`));
+      }
+      eRight.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', formatTime(ev.tsMs)));
 
       if (ev.attribution) {
+        const attrOpen = expandedEventAttributions.has(evKey);
+        const attrBtn = createEl(
+          doc,
+          'button',
+          'tg-ctx-link-btn',
+          attrOpen ? '收起归因' : '归因'
+        );
+        attrBtn.type = 'button';
+        attrBtn.setAttribute('data-action', 'toggle-event-attr');
+        attrBtn.setAttribute('aria-expanded', String(attrOpen));
+        attrBtn.addEventListener('click', () => {
+          if (expandedEventAttributions.has(evKey)) {
+            expandedEventAttributions.delete(evKey);
+          } else {
+            expandedEventAttributions.add(evKey);
+          }
+          renderEvents();
+        });
+        eRight.appendChild(attrBtn);
+      }
+
+      if (ev.stepIndex !== null) {
+        const jumpBtn = createEl(doc, 'button', 'tg-ctx-link-btn', `#${ev.stepIndex}`);
+        jumpBtn.type = 'button';
+        jumpBtn.setAttribute('title', `定位步骤 #${ev.stepIndex}`);
+        jumpBtn.addEventListener('click', () => jumpToStep(ev.stepIndex));
+        eRight.appendChild(jumpBtn);
+      }
+      eHead.appendChild(eRight);
+      item.appendChild(eHead);
+
+      if (ev.attribution && expandedEventAttributions.has(evKey)) {
         item.appendChild(renderAttributionBlock(ev.attribution));
       }
 
@@ -3488,24 +3810,22 @@ export function mountSessionContextView(
       titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-danger tg-ctx-delta-tag-removed', '[-已移出]'));
     }
     titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-step-title', step.title || step.stepType));
-    titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-badge', meta.label));
+    if (step.preview) {
+      titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-step-preview', step.preview));
+    }
     if (step.turnIndex > 0) {
-      titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', `T${step.turnIndex}`));
+      titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', `T${step.turnIndex}`));
     }
     if (step.hasError) {
       titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-danger', '出错'));
     }
     if (step.hasMedia) {
-      titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-badge', `图 ${step.mediaCount}`));
+      titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-badge', `图${step.mediaCount}`));
     }
     if (step.hasTruncatedContent) {
-      titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-warn', '可载全文'));
+      titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-warn', '全文'));
     }
     main.appendChild(titleLine);
-
-    if (step.preview) {
-      main.appendChild(createEl(doc, 'div', 'tg-ctx-step-preview', step.preview));
-    }
     head.appendChild(main);
 
     const right = createEl(doc, 'div', 'tg-ctx-step-right');
@@ -3612,9 +3932,10 @@ export function mountSessionContextView(
       turnDiffMap.set(t, i === 0 ? cur : cur - prev);
     }
 
-    const card = createEl(doc, 'section', 'tg-ctx-card');
+    const card = createEl(doc, 'section', 'tg-ctx-card tg-ctx-browser-card');
     const head = createEl(doc, 'div', 'tg-ctx-card-head');
     const titleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
+    titleWrap.appendChild(createIconSpan(doc, 'browser'));
     titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '上下文浏览器'));
     const stepsTotalDisp = !inSnapshotMode && sessionData?.pagination?.stepsTruncated
       ? Math.max(rawSessionSteps.length, sessionData.pagination.stepsTotal)
@@ -3933,6 +4254,8 @@ export function mountSessionContextView(
       return;
     }
 
+    const brScroll = createEl(doc, 'div', 'tg-ctx-br-scroll');
+
     if (browserMode === 'treemap') {
       const treemapHost = createEl(doc, 'div', 'tg-ctx-treemap-host');
       const includeStaticPrefix = !inSnapshotMode && !queryLower && assistantFilter === 'all';
@@ -3964,7 +4287,7 @@ export function mountSessionContextView(
           }
         })
       );
-      card.appendChild(treemapHost);
+      brScroll.appendChild(treemapHost);
     } else if (browserMode === 'dna') {
       const dnaList = createEl(doc, 'div', 'tg-ctx-dna-list');
       const reversed = [...filteredSteps].sort((a, b) => b.stepIndex - a.stepIndex);
@@ -3973,7 +4296,7 @@ export function mountSessionContextView(
         const tag = addedStepSet.has(st.stepIndex) ? 'added' : undefined;
         dnaList.appendChild(renderStepRow(st, turnDiffMap, tag));
       }
-      card.appendChild(dnaList);
+      brScroll.appendChild(dnaList);
       if (reversed.length > visibleDna.length) {
         const moreBar = createEl(doc, 'div', 'tg-ctx-detail-bar');
         moreBar.appendChild(
@@ -3995,11 +4318,12 @@ export function mountSessionContextView(
         moreActions.appendChild(moreBtn);
         moreActions.appendChild(allBtn);
         moreBar.appendChild(moreActions);
-        card.appendChild(moreBar);
+        brScroll.appendChild(moreBar);
       }
     } else {
       const groupsWrap = createEl(doc, 'div', 'tg-ctx-browser-groups');
       const byCategory = new Map<ContextCategoryKey, ContextBrowserStepSummary[]>();
+      let grandTotalEst = 0;
       for (const st of filteredSteps) {
         const key = BROWSER_CATEGORY_KEYS.includes(st.category) ? st.category : 'system';
         let list = byCategory.get(key);
@@ -4008,6 +4332,7 @@ export function mountSessionContextView(
           byCategory.set(key, list);
         }
         list.push(st);
+        grandTotalEst += Math.max(0, st.estimatedTokens);
       }
 
       const forceExpand = Boolean(queryLower || assistantFilter !== 'all' || inSnapshotMode);
@@ -4018,23 +4343,25 @@ export function mountSessionContextView(
         const meta = getCategoryMeta(catKey);
         const isCollapsed = !forceExpand && collapsedCategories.has(catKey);
         const totalEst = catSteps.reduce((acc, s) => acc + s.estimatedTokens, 0);
+        const sharePct = grandTotalEst > 0 ? Math.round((totalEst / grandTotalEst) * 100) : 0;
 
         const group = createEl(doc, 'div', `tg-ctx-cat-group ${toneClass(meta.tone)}`);
         const gHead = createEl(doc, 'button', 'tg-ctx-cat-head');
         gHead.type = 'button';
+        gHead.setAttribute('data-cat-key', catKey);
         gHead.setAttribute('aria-expanded', String(!isCollapsed));
 
-        const gLeft = createEl(doc, 'span');
-        gLeft.style.display = 'inline-flex';
-        gLeft.style.alignItems = 'center';
-        gLeft.style.gap = '7px';
+        const gLeft = createEl(doc, 'span', 'tg-ctx-cat-head-left');
         gLeft.appendChild(createIconSpan(doc, isCollapsed ? 'chevronRight' : 'chevronDown'));
-        gLeft.appendChild(createEl(doc, 'span', 'tg-ctx-legend-dot'));
-        gLeft.appendChild(createEl(doc, 'span', '', meta.label));
-        gLeft.appendChild(createEl(doc, 'span', 'tg-ctx-badge', `${catSteps.length} 步`));
+        gLeft.appendChild(createEl(doc, 'span', 'tg-ctx-cat-swatch'));
+        gLeft.appendChild(createEl(doc, 'span', 'tg-ctx-cat-name', meta.label));
+        gLeft.appendChild(createEl(doc, 'span', 'tg-ctx-cat-count', `${catSteps.length} 项`));
         gHead.appendChild(gLeft);
 
-        gHead.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', `${formatTokens(totalEst)} tok`));
+        const gRight = createEl(doc, 'span', 'tg-ctx-cat-head-right');
+        gRight.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', `≈${formatTokens(totalEst)}`));
+        gRight.appendChild(createEl(doc, 'span', 'tg-ctx-cat-pct', `${sharePct}%`));
+        gHead.appendChild(gRight);
         gHead.addEventListener('click', () => {
           if (collapsedCategories.has(catKey)) {
             collapsedCategories.delete(catKey);
@@ -4054,7 +4381,7 @@ export function mountSessionContextView(
           }
           if (catSteps.length > visibleCat.length) {
             const catMore = createEl(doc, 'div', 'tg-ctx-detail-bar');
-            catMore.style.padding = '8px 10px';
+            catMore.style.padding = '6px 8px';
             catMore.appendChild(
               createEl(doc, 'span', 'tg-ctx-card-sub', `已显示 ${visibleCat.length} / ${catSteps.length} 步`)
             );
@@ -4071,7 +4398,7 @@ export function mountSessionContextView(
         }
         groupsWrap.appendChild(group);
       }
-      card.appendChild(groupsWrap);
+      brScroll.appendChild(groupsWrap);
     }
 
     // 历史快照较基准已移出步骤明细区
@@ -4092,8 +4419,10 @@ export function mountSessionContextView(
         rList.appendChild(renderStepRow(rs, turnDiffMap, 'removed'));
       }
       removedBox.appendChild(rList);
-      card.appendChild(removedBox);
+      brScroll.appendChild(removedBox);
     }
+
+    card.appendChild(brScroll);
 
     browserSlot.appendChild(card);
     restoreSlotSearchFocus(browserSlot, focusSnap);
@@ -4155,11 +4484,12 @@ export function mountSessionContextView(
     fileRowElements = new Map<string, HTMLElement>();
     const allFiles = sessionData?.fileActivity || [];
 
-    const card = createEl(doc, 'section', 'tg-ctx-card');
+    const card = createEl(doc, 'section', 'tg-ctx-card tg-ctx-files-card');
     const head = createEl(doc, 'div', 'tg-ctx-card-head');
     const titleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
+    titleWrap.appendChild(createIconSpan(doc, 'file'));
     titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '文件活动'));
-    titleWrap.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', `显式工具触及 ${allFiles.length} 个文件`));
+    titleWrap.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', `${allFiles.length} 个文件`));
     head.appendChild(titleWrap);
 
     let totalAdd = 0;
@@ -4526,18 +4856,19 @@ export function mountSessionContextView(
       return byStep ? byStep.cmdKey : null;
     };
 
-    const card = createEl(doc, 'section', 'tg-ctx-card');
+    const card = createEl(doc, 'section', 'tg-ctx-card tg-ctx-cmd-card');
     const head = createEl(doc, 'div', 'tg-ctx-card-head');
     const titleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
+    titleWrap.appendChild(createIconSpan(doc, 'terminal'));
     titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '命令执行'));
-    const slowNote = (cmdAct.slowCount ?? 0) > 0 ? ` · ${cmdAct.slowCount} 次慢命令` : '';
+    const slowNote = (cmdAct.slowCount ?? 0) > 0 ? ` · ${cmdAct.slowCount} 慢` : '';
     const bgNote = (cmdAct.backgroundCount ?? 0) > 0 ? ` · ${cmdAct.backgroundCount} 后台` : '';
     titleWrap.appendChild(
       createEl(
         doc,
         'span',
         'tg-ctx-card-sub',
-        `共 ${cmdAct.totalCommands} 次执行 · ${cmdAct.errorCount} 次失败${slowNote}${bgNote}`
+        `${cmdAct.totalCommands} 次 · ${cmdAct.errorCount} 失败${slowNote}${bgNote}`
       )
     );
     head.appendChild(titleWrap);
@@ -4563,16 +4894,31 @@ export function mountSessionContextView(
       card.appendChild(cmdFocusNotice);
     }
 
-    // 异常与慢命令关注区（Attention）
+    const cmdPagBar = renderHistoryPaginationBar(
+      'commands',
+      (cmdAct.executions || []).length,
+      sessionData?.pagination?.commandsTotal ?? (cmdAct.executions || []).length
+    );
+    if (cmdPagBar) {
+      card.appendChild(cmdPagBar);
+    }
+
+    if (cmdAct.executions.length === 0) {
+      card.appendChild(createEl(doc, 'div', 'tg-ctx-inline-empty', '本会话暂无命令行工具执行记录'));
+      commandsSlot.appendChild(card);
+      return;
+    }
+
+    const split = createEl(doc, 'div', 'tg-ctx-cmd-split');
+    const leftSide = createEl(doc, 'div', 'tg-ctx-cmd-side');
+
+    // 异常与慢命令关注区（收纳至左窄栏，对齐 dsh-context commandPanel.tsx）
     const attentionList = Array.isArray(cmdAct.attention) ? cmdAct.attention : [];
     if (attentionList.length > 0) {
       const attWrap = createEl(doc, 'div', 'tg-ctx-cmd-attention');
       const attHead = createEl(doc, 'div', 'tg-ctx-cmd-attention-head');
       attHead.appendChild(
-        createEl(doc, 'span', 'tg-ctx-detail-label', `异常与慢命令关注 (${attentionList.length})`)
-      );
-      attHead.appendChild(
-        createEl(doc, 'span', 'tg-ctx-card-sub', '优先列出失败、慢执行与异常退出命令')
+        createEl(doc, 'span', 'tg-ctx-detail-label', `异常与慢命令 (${attentionList.length})`)
       );
       attWrap.appendChild(attHead);
 
@@ -4580,7 +4926,7 @@ export function mountSessionContextView(
       for (const att of attentionList) {
         const attItem = createEl(doc, 'div', 'tg-ctx-cmd-attention-item');
         const attCodeWrap = createEl(doc, 'div', 'tg-ctx-cmd-line');
-        const hlCmd = renderHighlightedCode(doc, att.command || att.program, 'shell', { maxLines: 2 });
+        const hlCmd = renderHighlightedCode(doc, att.command || att.program, 'shell', { maxLines: 1 });
         attCodeWrap.appendChild(hlCmd.element);
         attItem.appendChild(attCodeWrap);
 
@@ -4592,13 +4938,13 @@ export function mountSessionContextView(
               doc,
               'span',
               'tg-ctx-badge is-danger',
-              att.exitCode !== null ? `失败 (exit ${att.exitCode})` : '失败'
+              att.exitCode !== null ? `失败(${att.exitCode})` : '失败'
             )
           );
         }
         if (att.isSlow) {
           attLeft.appendChild(
-            createEl(doc, 'span', 'tg-ctx-badge is-warn', `慢命令 ${formatDuration(att.durationMs)}`)
+            createEl(doc, 'span', 'tg-ctx-badge is-warn', `慢 ${formatDuration(att.durationMs)}`)
           );
         }
         if (att.isBackground) {
@@ -4634,25 +4980,8 @@ export function mountSessionContextView(
         attItems.appendChild(attItem);
       }
       attWrap.appendChild(attItems);
-      card.appendChild(attWrap);
+      leftSide.appendChild(attWrap);
     }
-
-    const cmdPagBar = renderHistoryPaginationBar(
-      'commands',
-      (cmdAct.executions || []).length,
-      sessionData?.pagination?.commandsTotal ?? (cmdAct.executions || []).length
-    );
-    if (cmdPagBar) {
-      card.appendChild(cmdPagBar);
-    }
-
-    if (cmdAct.executions.length === 0) {
-      card.appendChild(createEl(doc, 'div', 'tg-ctx-inline-empty', '本会话暂无命令行工具执行记录'));
-      commandsSlot.appendChild(card);
-      return;
-    }
-
-    const split = createEl(doc, 'div', 'tg-ctx-cmd-split');
 
     // 左侧程序分布列表
     const progList = createEl(doc, 'div', 'tg-ctx-prog-list');
@@ -4669,8 +4998,8 @@ export function mountSessionContextView(
 
       const topRow = createEl(doc, 'div', 'tg-ctx-prog-row');
       topRow.appendChild(createEl(doc, 'strong', 'tg-ctx-mono', p.program));
-      const statRight = p.errorCount > 0 ? `${p.count} 次 (${p.errorCount} 错)` : `${p.count} 次`;
-      topRow.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', statRight));
+      const statRight = p.errorCount > 0 ? `${p.count}次(${p.errorCount}错)` : `${p.count}次`;
+      topRow.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', statRight));
       pBtn.appendChild(topRow);
 
       const bar = createEl(doc, 'div', 'tg-ctx-prog-bar');
@@ -4679,17 +5008,14 @@ export function mountSessionContextView(
       bar.appendChild(fill);
       pBtn.appendChild(bar);
 
-      pBtn.appendChild(
-        createEl(doc, 'span', 'tg-ctx-card-sub', `累计耗时 ${formatDuration(p.totalDurationMs)}`)
-      );
-
       pBtn.addEventListener('click', () => {
         selectedProgram = isSelected ? null : p.program;
         renderCommandActivity();
       });
       progList.appendChild(pBtn);
     }
-    split.appendChild(progList);
+    leftSide.appendChild(progList);
+    split.appendChild(leftSide);
 
     // 右侧执行明细
     const rightCol = createEl(doc, 'div', 'tg-ctx-cmd-list');
@@ -4941,9 +5267,54 @@ export function mountSessionContextView(
   /* --------------------------------------------------------------------------
    * 3.9 视图状态总控渲染
    * -------------------------------------------------------------------------- */
+  function disconnectMainHeightObserver(): void {
+    if (mainHeightObserver) {
+      try {
+        mainHeightObserver.disconnect();
+      } catch {
+        // 忽略清理异常
+      }
+      mainHeightObserver = null;
+    }
+  }
+
+  function syncBrowserHeightToLeftCol(): void {
+    if (isCompactModal || unmounted) return;
+    try {
+      const h = typeof leftMainCol.getBoundingClientRect === 'function'
+        ? leftMainCol.getBoundingClientRect().height
+        : 0;
+      if (Number.isFinite(h) && h > 200) {
+        browserSlot.style.maxHeight = `${Math.max(460, Math.ceil(h))}px`;
+      }
+    } catch {
+      // Fail-Open
+    }
+  }
+
+  function attachMainHeightObserver(): void {
+    if (isCompactModal) return;
+    disconnectMainHeightObserver();
+    if (typeof ResizeObserver === 'function') {
+      try {
+        mainHeightObserver = new ResizeObserver(() => {
+          syncBrowserHeightToLeftCol();
+        });
+        mainHeightObserver.observe(leftMainCol);
+      } catch {
+        mainHeightObserver = null;
+      }
+    }
+    syncBrowserHeightToLeftCol();
+  }
+
   function renderStateScreen(kind: 'loading' | 'error' | 'empty', title: string, desc: string): void {
     contentMounted = false;
+    disconnectMainHeightObserver();
     clearElement(bodySlot);
+    if (!isCompactModal) {
+      bodySlot.appendChild(headerSlot);
+    }
     const box = createEl(doc, 'div', `tg-ctx-state-box ${kind === 'error' ? 'is-error' : ''}`.trim());
     if (kind === 'error') {
       box.appendChild(createIconSpan(doc, 'alert'));
@@ -4997,14 +5368,47 @@ export function mountSessionContextView(
     if (!contentMounted) {
       clearElement(bodySlot);
       bodySlot.appendChild(warnSlot);
-      bodySlot.appendChild(statsSlot);
-      bodySlot.appendChild(compositionSlot);
-      bodySlot.appendChild(timelineSlot);
-      bodySlot.appendChild(eventsSlot);
-      bodySlot.appendChild(browserSlot);
-      bodySlot.appendChild(filesSlot);
-      bodySlot.appendChild(commandsSlot);
+
+      if (isCompactModal) {
+        // 居中浮层精简模式（对齐 dsh-context ContextModal：仅当前上下文 + 上下文浏览器）
+        bodySlot.appendChild(compositionSlot);
+        bodySlot.appendChild(browserSlot);
+      } else {
+        // Row 1: 左 75% 上下文统计账本卡 + 右 25% 侧边信息/缓存健康卡
+        const row1 = createEl(doc, 'div', 'tg-ctx-bento-row tg-ctx-bento-head');
+        const sideInfoCol = createEl(doc, 'div', 'tg-ctx-bento-col tg-ctx-bento-side');
+        sideInfoCol.appendChild(headerSlot);
+        sideInfoCol.appendChild(healthSlot);
+        row1.appendChild(ledgerSlot);
+        row1.appendChild(sideInfoCol);
+        bodySlot.appendChild(row1);
+
+        // Row 2: 50/50 Token 统计 Donut + 耗时统计 Donut/TimingStrip
+        const row2 = createEl(doc, 'div', 'tg-ctx-bento-row tg-ctx-bento-half');
+        row2.appendChild(tokensStatSlot);
+        row2.appendChild(timingStatSlot);
+        bodySlot.appendChild(row2);
+
+        // Row 3: 左 50% (当前上下文 + 时间线) + 右 50% 等高滚动浏览器
+        const row3 = createEl(doc, 'div', 'tg-ctx-bento-row tg-ctx-bento-main');
+        row3.appendChild(leftMainCol);
+        row3.appendChild(browserSlot);
+        bodySlot.appendChild(row3);
+
+        // Row 4: 50/50 定高内滚 上下文事件 + 文件活动
+        const row4 = createEl(doc, 'div', 'tg-ctx-bento-row tg-ctx-bento-half');
+        row4.appendChild(eventsSlot);
+        row4.appendChild(filesSlot);
+        bodySlot.appendChild(row4);
+
+        // Row 5: 通栏限高 命令执行
+        const row5 = createEl(doc, 'div', 'tg-ctx-bento-row');
+        row5.appendChild(commandsSlot);
+        bodySlot.appendChild(row5);
+      }
+
       contentMounted = true;
+      attachMainHeightObserver();
     }
 
     clearElement(warnSlot);
@@ -5019,13 +5423,19 @@ export function mountSessionContextView(
       );
     }
 
-    renderStats();
-    renderComposition();
-    renderTimeline();
-    renderEvents();
-    renderBrowser();
-    renderFileActivity();
-    renderCommandActivity();
+    if (isCompactModal) {
+      renderComposition();
+      renderBrowser();
+    } else {
+      renderStats();
+      renderComposition();
+      renderTimeline();
+      renderEvents();
+      renderBrowser();
+      renderFileActivity();
+      renderCommandActivity();
+      syncBrowserHeightToLeftCol();
+    }
   }
 
   /* --------------------------------------------------------------------------
@@ -5332,6 +5742,7 @@ export function mountSessionContextView(
     conversationEpoch += 1;
     historyEpoch += 1;
     pendingFocus = null;
+    disconnectMainHeightObserver();
     if (liveRefreshTimer) {
       clearTimeout(liveRefreshTimer);
       liveRefreshTimer = null;
