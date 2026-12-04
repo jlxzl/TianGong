@@ -1,7 +1,7 @@
 /**
  * 天工（TianGong）左侧栏原生入口与主面板挂载器
  * - 复用 overview-client.js 建立的 __tiangongNative 共享桥接通道（零重复绑定与监听）
- * - 锚定左侧栏 a[href="/customizations"] 下方插入独立「天工」入口（常驻不随总开关隐藏）
+ * - 锚定左侧栏竖向导航列表 [data-testid="sidebar-navigation-items"] 内 a[href="/customizations"] 所在行正下方插入独立「天工」入口（常驻不随总开关隐藏）
  * - 主工作区优先通过宿主 TanStack Router 注册原生 /tiangong 路由（零宿主脚本解析与混淆依赖）
  * - 若宿主路由结构变化，自动降级为贴合主工作区的纯 DOM 覆层，保证面板始终可用
  * - 完整主面板封装在 ShadowRoot 内部，通过编译期 AST 纯 DOM 节点构建，样式与宿主完全隔离
@@ -658,8 +658,8 @@ import { mountTianGongPanel } from '../ui/app.ts';
     if (!navLinkEl) return;
     const active = isPanelActive();
     navLinkEl.className =
-      'tg-nav-link flex w-full items-center justify-start h-8 min-w-0 gap-1.5 px-2 py-1 rounded-lg text-secondary-foreground hover:bg-sidebar-muted transition-colors duration-150' +
-      (active ? ' bg-sidebar-muted text-foreground font-medium' : '');
+      'tg-nav-link flex w-full shrink-0 items-center justify-start h-8 min-w-0 gap-2 px-2.5 py-1.5 rounded-lg text-foreground hover:bg-sidebar-muted transition-colors duration-150' +
+      (active ? ' bg-sidebar-muted font-medium' : ' font-normal');
     if (active) {
       navLinkEl.setAttribute('aria-current', 'page');
     } else {
@@ -728,6 +728,79 @@ import { mountTianGongPanel } from '../ui/app.ts';
     return link;
   }
 
+  function isHorizontalFlexRow(el) {
+    if (!el) return false;
+    if (typeof getComputedStyle === 'function') {
+      try {
+        const cs = getComputedStyle(el);
+        if (cs) {
+          const disp = String(cs.display || '').toLowerCase();
+          const dir = String(cs.flexDirection || '').toLowerCase();
+          if (disp === 'flex' || disp === 'inline-flex') {
+            return dir === '' || dir === 'row' || dir === 'row-reverse';
+          }
+          if (disp && disp !== 'contents') {
+            return false;
+          }
+        }
+      } catch {
+        // 忽略样式计算异常，退回类名判断
+      }
+    }
+    const cls = typeof el.className === 'string' ? el.className : '';
+    if (!cls) return false;
+    const tokens = cls.trim().split(/\s+/);
+    const hasFlex = tokens.includes('flex') || tokens.includes('inline-flex');
+    const hasCol = tokens.includes('flex-col') || tokens.includes('flex-col-reverse');
+    return hasFlex && !hasCol;
+  }
+
+  function resolveSidebarMountTarget() {
+    const customizations = document.querySelector(CUSTOMIZATIONS_SELECTOR);
+    const navContainer = document.querySelector(NAV_CONTAINER_SELECTOR);
+
+    // 优先挂载在竖向导航列表容器内：若宿主将 a[href="/customizations"] 包进横向行容器（如 group/plugin-row），
+    // 则向上回溯到 navContainer 的直接子行节点，插在其正下方保持独立整行竖向排列。
+    if (navContainer) {
+      if (customizations) {
+        let rowAnchor = customizations;
+        let steps = 0;
+        while (rowAnchor && rowAnchor.parentElement && rowAnchor.parentElement !== navContainer && steps < 8) {
+          rowAnchor = rowAnchor.parentElement;
+          steps += 1;
+        }
+        if (rowAnchor && rowAnchor.parentElement === navContainer) {
+          return { targetParent: navContainer, anchorItem: rowAnchor };
+        }
+      }
+      return { targetParent: navContainer, anchorItem: null };
+    }
+
+    // 兜底：若未找到 navContainer，当 customizations 的父级为横向 flex 行时向上跳出到竖向列表容器
+    if (customizations && customizations.parentElement) {
+      let rowAnchor = customizations;
+      let parent = customizations.parentElement;
+      let steps = 0;
+      while (
+        parent &&
+        parent !== document.body &&
+        parent !== document.documentElement &&
+        isHorizontalFlexRow(parent) &&
+        parent.parentElement &&
+        parent.parentElement !== document.body &&
+        parent.parentElement !== document.documentElement &&
+        steps < 4
+      ) {
+        rowAnchor = parent;
+        parent = parent.parentElement;
+        steps += 1;
+      }
+      return { targetParent: parent, anchorItem: rowAnchor };
+    }
+
+    return { targetParent: null, anchorItem: null };
+  }
+
   function syncSidebarAndRoute() {
     if (disposed || typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
 
@@ -744,9 +817,7 @@ import { mountTianGongPanel } from '../ui/app.ts';
       tryInstallNativeRoute();
     }
 
-    const customizations = document.querySelector(CUSTOMIZATIONS_SELECTOR);
-    const navContainer = customizations ? null : document.querySelector(NAV_CONTAINER_SELECTOR);
-    const targetParent = (customizations && customizations.parentElement) || navContainer;
+    const { targetParent, anchorItem } = resolveSidebarMountTarget();
     if (!targetParent) return;
 
     if (!navLinkEl) {
@@ -757,10 +828,10 @@ import { mountTianGongPanel } from '../ui/app.ts';
       buildSidebarLink();
     }
 
-    // 仅当尚未挂载到目标容器时插入，绝不与同容器内其他插件反复抢占 nextSibling
+    // 仅当尚未挂载到目标竖向容器时插入，绝不与同容器内其他插件反复抢占 nextSibling
     if (navLinkEl.parentNode !== targetParent) {
-      if (customizations && customizations.parentElement === targetParent) {
-        targetParent.insertBefore(navLinkEl, customizations.nextSibling || null);
+      if (anchorItem && anchorItem.parentElement === targetParent) {
+        targetParent.insertBefore(navLinkEl, anchorItem.nextSibling || null);
       } else {
         targetParent.appendChild(navLinkEl);
       }

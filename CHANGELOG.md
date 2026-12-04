@@ -1,5 +1,12 @@
 # 更新日志（Changelog）
 
+## v0.11.4（2026-12-04）
+
+### 左侧栏「天工」导航入口竖向排列与视觉对齐修复
+- **修复新版宿主左侧栏与 `Plugins` 横向并排问题**：在 `src/sidecar/sidebar-panel.js` 新增 `resolveSidebarMountTarget` 与 `isHorizontalFlexRow` 挂载锚点解析——优先锁定竖向导航列表 `[data-testid="sidebar-navigation-items"]`，当宿主将 `a[href="/customizations"]` 包裹在横向行容器（如 `div.group/plugin-row`）内时自动上溯至对应直属行节点，将「天工」入口插入其正下方独立成行（无 `data-testid` 容器时亦自动识别横向 flex 行并跳出至外层竖向列表），彻底消除与 `Plugins` 并排挤压现象。
+- **对齐原生左侧菜单视觉间距与字色**：将「天工」侧栏入口的样式类同步为 `shrink-0 gap-2 px-2.5 py-1.5 text-foreground`（非激活态 `font-normal`、激活态 `bg-sidebar-muted font-medium`），使图标与文字与上方原生菜单项（`New Conversation` / `Automations` / `Plugins`）像素级垂直齐线。
+- **零 Prompt Cache 影响**：本次仅改动侧栏客户端注入脚本与单元测试，未触及 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter、`mcp_config.json` 与 MCP 对外工具清单，对现存活跃会话前缀缓存零影响；版本保持 `0.x` 同主版本号，支持存量客户端在全部会话空闲时自动静默热更新（或随时通过面板手动更新）。
+
 ## v0.11.3（2026-12-04）
 
 ### 右侧 Overview「上下文」区块原生化与分段构成重构

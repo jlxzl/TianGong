@@ -2296,3 +2296,134 @@ test('sidebar-panel: 同版本二次注入幂等跳过，切换新版本自动 d
     sandbox.__tiangongNative.panel?.dispose?.();
   }
 });
+
+test('sidebar-panel: Plugins 被包在横向行容器（group/plugin-row）内时，天工入口保持竖向独立成行不并排', async () => {
+  const pkgMeta = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const pkgVersion = String(pkgMeta.version || '0.11.4').trim();
+  const built = await esbuild.build({
+    entryPoints: [new URL('../src/sidecar/sidebar-panel.js', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')],
+    bundle: true,
+    platform: 'browser',
+    format: 'iife',
+    target: 'es2022',
+    define: {
+      __TIANGONG_VERSION__: JSON.stringify(pkgVersion),
+      __TIANGONG_PANEL_TEMPLATE_AST__: '[]',
+      __TIANGONG_PANEL_STYLES_CSS__: '""',
+      __TIANGONG_LOGO_AST__: 'null'
+    },
+    write: false,
+    minify: true
+  });
+  const sidebarCode = built.outputFiles[0].text.replace(
+    /(['"])__TIANGONG_CLIENT_VERSION__\1/g,
+    () => JSON.stringify('0.11.4-vertical-nav')
+  );
+
+  // 场景 A：存在 [data-testid="sidebar-navigation-items"] 且 a[href="/customizations"] 被包在 div.group/plugin-row 内
+  const domWrapped = createMinimalMockDom({ pathname: '/c/conv-wrap' });
+  domWrapped.sidebarNav.className = 'flex flex-col gap-1';
+  const pluginRow = domWrapped.documentObj.createElement('div');
+  pluginRow.className = 'group/plugin-row relative flex w-full items-center';
+  domWrapped.sidebarNav.insertBefore(pluginRow, domWrapped.customizationsLink);
+  pluginRow.appendChild(domWrapped.customizationsLink);
+
+  const sandboxA = {
+    document: domWrapped.documentObj,
+    window: domWrapped.windowObj,
+    location: domWrapped.locationObj,
+    history: domWrapped.historyObj,
+    localStorage: domWrapped.localStorageObj,
+    MutationObserver: domWrapped.MutationObserver,
+    navigator: {},
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console,
+    __tiangongNative: {
+      active: true,
+      registerCleanup() { return () => {}; },
+      registerOwnNode() { return () => {}; },
+      registerSync() { return () => {}; },
+      onEvent() { return () => {}; },
+      callHost: async () => ({})
+    }
+  };
+  sandboxA.globalThis = sandboxA;
+  vm.createContext(sandboxA);
+
+  try {
+    vm.runInContext(sidebarCode, sandboxA);
+    const navBtn = domWrapped.sidebarNav.querySelector('[data-testid="tiangong-sidebar-trigger"]');
+    assert.ok(navBtn, '应在竖向导航列表容器内挂载天工入口');
+    assert.equal(navBtn.parentNode, domWrapped.sidebarNav, '天工入口必须直接挂载于 sidebar-navigation-items，不得挤进横向 pluginRow');
+    assert.equal(pluginRow.children.length, 1, '横向 pluginRow 内应仅保留原生 Plugins 链接');
+    assert.equal(pluginRow.children[0], domWrapped.customizationsLink);
+    assert.equal(domWrapped.sidebarNav.children[0], pluginRow);
+    assert.equal(domWrapped.sidebarNav.children[1], navBtn, '天工入口应紧跟 Plugins 行正下方独立成行');
+    assert.equal(domWrapped.sidebarNav.children[2], domWrapped.otherNavLink);
+    assert.ok(navBtn.classList.contains('w-full') && navBtn.classList.contains('px-2.5') && navBtn.classList.contains('gap-2') && navBtn.classList.contains('text-foreground'));
+
+    // 另一插件插入两者之间后再次同步，不抢占位置
+    const otherPluginEntry = domWrapped.documentObj.createElement('a');
+    otherPluginEntry.setAttribute('href', '/other-plugin');
+    domWrapped.sidebarNav.insertBefore(otherPluginEntry, navBtn);
+    sandboxA.__tiangongNative.panel.syncSidebar();
+    assert.equal(domWrapped.sidebarNav.children[1], otherPluginEntry);
+    assert.equal(domWrapped.sidebarNav.children[2], navBtn);
+  } finally {
+    sandboxA.__tiangongNative.panel?.dispose?.();
+  }
+
+  // 场景 B：兜底路径（缺少 data-testid="sidebar-navigation-items" 时，通过横向 flex 行识别自动跳出外层竖向容器）
+  const domNoTestId = createMinimalMockDom({ pathname: '/c/conv-fallback-vertical' });
+  domNoTestId.sidebarNav.removeAttribute('data-testid');
+  domNoTestId.sidebarNav.className = 'flex flex-col gap-1';
+  const pluginRowB = domNoTestId.documentObj.createElement('div');
+  pluginRowB.className = 'group/plugin-row relative flex w-full items-center';
+  domNoTestId.sidebarNav.insertBefore(pluginRowB, domNoTestId.customizationsLink);
+  pluginRowB.appendChild(domNoTestId.customizationsLink);
+
+  const sandboxB = {
+    document: domNoTestId.documentObj,
+    window: domNoTestId.windowObj,
+    location: domNoTestId.locationObj,
+    history: domNoTestId.historyObj,
+    localStorage: domNoTestId.localStorageObj,
+    MutationObserver: domNoTestId.MutationObserver,
+    getComputedStyle: (el) => {
+      if (el === pluginRowB) return { display: 'flex', flexDirection: 'row' };
+      if (el === domNoTestId.sidebarNav) return { display: 'flex', flexDirection: 'column' };
+      return { display: 'block', flexDirection: 'row' };
+    },
+    navigator: {},
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    console,
+    __tiangongNative: {
+      active: true,
+      registerCleanup() { return () => {}; },
+      registerOwnNode() { return () => {}; },
+      registerSync() { return () => {}; },
+      onEvent() { return () => {}; },
+      callHost: async () => ({})
+    }
+  };
+  sandboxB.globalThis = sandboxB;
+  vm.createContext(sandboxB);
+
+  try {
+    vm.runInContext(sidebarCode, sandboxB);
+    const navBtnB = domNoTestId.sidebarNav.querySelector('[data-testid="tiangong-sidebar-trigger"]');
+    assert.ok(navBtnB, '无 data-testid 时也应成功挂载天工入口');
+    assert.equal(navBtnB.parentNode, domNoTestId.sidebarNav, '应识别横向 flex 行并跳出至外层竖向容器');
+    assert.equal(pluginRowB.children.length, 1);
+    assert.equal(domNoTestId.sidebarNav.children[0], pluginRowB);
+    assert.equal(domNoTestId.sidebarNav.children[1], navBtnB);
+  } finally {
+    sandboxB.__tiangongNative.panel?.dispose?.();
+  }
+});
