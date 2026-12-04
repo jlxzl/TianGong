@@ -160,6 +160,13 @@ export function buildSwarmSoftFreezeMessage(arg1, arg2, arg3) {
   ].join('\n');
 }
 
+export function buildAutomationWindDownMessage({ reasons = [] } = {}) {
+  return [
+    `【天工低配额强收尾】（定时自动化会话）${reasons.join('，')}。`,
+    '严禁切往 3P 池或派生新的子代理/工作流；请本次定时运行仅汇总已收集的核心结果并简短输出后立即结束，无需创建 .claude/execution-board.md 或等待人工交互。'
+  ].join('\n');
+}
+
 export function buildHardWindDownMessage({ isSwarm = false, hasActiveSubagents = false, reasons = [] }) {
   const isMultiAgent = Boolean(isSwarm || hasActiveSubagents);
   const modeLabel = isSwarm

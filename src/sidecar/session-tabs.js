@@ -552,30 +552,31 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   padding: 0;
-  margin-left: 6px;
+  margin-left: 4px;
   vertical-align: middle;
-  border-radius: 5px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.22));
-  background: color-mix(in srgb, var(--secondary, rgba(127, 127, 127, 0.08)) 75%, transparent);
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--muted-foreground, #656d76);
   cursor: pointer;
-  opacity: 0.68;
-  transition: opacity 140ms ease, color 140ms ease, border-color 140ms ease;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition: opacity 140ms ease, color 140ms ease, background 140ms ease;
 }
 .tg-ctx-jump-btn:hover {
   opacity: 1;
   color: var(--primary, #2563eb);
-  border-color: var(--primary, #2563eb);
+  background: color-mix(in srgb, var(--foreground, #1f2328) 7%, transparent);
 }
 .tg-ctx-jump-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 12px;
-  height: 12px;
+  width: 13px;
+  height: 13px;
 }
 .tg-ctx-modal-trigger {
   display: inline-flex;
@@ -584,18 +585,19 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   width: 24px;
   height: 24px;
   padding: 0;
-  margin: 2px 4px;
+  margin: 0 2px;
   border-radius: 6px;
-  border: 1px solid var(--border, rgba(127, 127, 127, 0.22));
+  border: 1px solid transparent;
   background: transparent;
   color: var(--muted-foreground, #656d76);
   cursor: pointer;
   flex-shrink: 0;
+  align-self: center;
+  transition: color 140ms ease, background 140ms ease;
 }
 .tg-ctx-modal-trigger:hover {
   color: var(--primary, #2563eb);
-  border-color: var(--primary, #2563eb);
-  background: color-mix(in srgb, var(--primary, #2563eb) 10%, transparent);
+  background: color-mix(in srgb, var(--foreground, #1f2328) 7%, transparent);
 }
 .tg-ctx-modal-host {
   position: fixed;
@@ -902,6 +904,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   let ovCardThrottleTimer = null;
 
   const mountedJumpButtons = new Set();
+  const jumpButtonByResponse = new WeakMap();
 
   let modalTriggerEl = null;
   let modalHostEl = null;
@@ -1158,6 +1161,11 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   function detectHostTheme() {
     const doc = getDoc();
     if (doc) {
+      if (doc.body && typeof doc.body.getAttribute === 'function') {
+        const bodyTheme = String(doc.body.getAttribute('data-theme') || '').toLowerCase();
+        if (bodyTheme === 'dark') return 'dark';
+        if (bodyTheme === 'light') return 'light';
+      }
       const rootEl = doc.documentElement;
       if (rootEl) {
         if (rootEl.classList && rootEl.classList.contains('dark')) return 'dark';
@@ -1175,9 +1183,20 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
           }
         }
       }
-      if (doc.body && doc.body.classList) {
-        if (doc.body.classList.contains('dark')) return 'dark';
-        if (doc.body.classList.contains('light')) return 'light';
+      if (doc.body) {
+        if (doc.body.classList) {
+          if (doc.body.classList.contains('dark')) return 'dark';
+          if (doc.body.classList.contains('light')) return 'light';
+        }
+        if (typeof getComputedStyle === 'function') {
+          try {
+            const bodyScheme = String(getComputedStyle(doc.body).colorScheme || '').toLowerCase();
+            if (bodyScheme === 'dark') return 'dark';
+            if (bodyScheme === 'light') return 'light';
+          } catch {
+            // 忽略计算样式异常
+          }
+        }
       }
     }
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
@@ -4423,6 +4442,339 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     ));
   }
 
+  const ACTION_EXCLUDED_SELECTOR =
+    '[data-testid="user-input-step"],[data-markdown-root],[data-tiangong-root],.surface-composer-card';
+  const ACTION_BOUNDARY_SELECTOR =
+    '[data-markdown-root],[data-testid="agent-response"],[data-testid="user-input-step"],[data-testid="worked-for-collapsible"]';
+  const RESPONSE_TIMESTAMP_RE =
+    /^(?:just now|now|moments? ago|a few seconds? ago|\d+\s*[smhdwy]\s*ago|\d+\s*(?:sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours|day|days|wk|wks|week|weeks|mo|mos|month|months|yr|yrs|year|years)\s*ago|刚刚|\d+\s*(?:秒|分钟|分鐘|小时|小時|天|周|週|个月|個月|年)前|\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)$/i;
+
+  function safeGetComputedStyle(el) {
+    if (!el) return null;
+    if (typeof getComputedStyle === 'function') {
+      try {
+        return getComputedStyle(el);
+      } catch {
+        // 降级读取内联 style
+      }
+    }
+    return el.style && typeof el.style === 'object' ? el.style : null;
+  }
+
+  function getNextElementSibling(el) {
+    if (!el) return null;
+    if ('nextElementSibling' in el) return el.nextElementSibling || null;
+    let sib = el.nextSibling || null;
+    while (sib && sib.nodeType !== 1) {
+      sib = sib.nextSibling || null;
+    }
+    return sib;
+  }
+
+  function getLastChildNode(host) {
+    if (!host) return null;
+    if ('lastChild' in host) return host.lastChild || null;
+    const list = host.children;
+    if (list && list.length > 0) return list[list.length - 1] || null;
+    return null;
+  }
+
+  function safeMatches(el, selector) {
+    if (!el || !selector) return false;
+    if (typeof el.matches === 'function') {
+      try {
+        return el.matches(selector);
+      } catch {
+        return false;
+      }
+    }
+    if (typeof el.matchesSelector === 'function') {
+      try {
+        return String(selector)
+          .split(',')
+          .some((part) => part.trim() && el.matchesSelector(part.trim()));
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  function safeClosest(el, selector) {
+    if (!el || typeof el.closest !== 'function') return null;
+    try {
+      return el.closest(selector);
+    } catch {
+      return null;
+    }
+  }
+
+  function isElementInsideExcludedActionArea(el, respNode) {
+    if (!el) return true;
+    if (safeClosest(el, ACTION_EXCLUDED_SELECTOR)) return true;
+    const owner = safeClosest(el, '[data-testid="agent-response"]');
+    return Boolean(owner && owner !== respNode);
+  }
+
+  function rankResponseActionLabel(raw, allowIconName) {
+    const s = String(raw || '').trim();
+    if (!s) return 0;
+    if (
+      /^(?:Bad response|Good response|Thumbs up|Thumbs down|无帮助|有帮助|無幫助|有幫助|赞|踩)$/i.test(s) ||
+      (allowIconName && /^(?:thumb_down|thumb_up|thumbs-up|thumbs-down)$/i.test(s))
+    ) {
+      return 2;
+    }
+    if (
+      /^(?:Copy|Copy message|Copy response|复制|複製|复制消息)$/i.test(s) ||
+      (allowIconName && /^content_copy$/i.test(s))
+    ) {
+      return 1;
+    }
+    return 0;
+  }
+
+  function getResponseActionButtonRank(doc, btn) {
+    if (!btn || typeof btn.getAttribute !== 'function') return 0;
+    let best = 0;
+    for (const attr of ['aria-label', 'title', 'data-tooltip-content']) {
+      best = Math.max(best, rankResponseActionLabel(btn.getAttribute(attr), false));
+      if (best === 2) return 2;
+    }
+    const parent = btn.parentElement || btn.parentNode;
+    const tipId = btn.getAttribute('data-tooltip-id') ||
+      (parent && typeof parent.getAttribute === 'function' && parent.getAttribute('data-tooltip-id') ? parent.getAttribute('data-tooltip-id') : '');
+    if (tipId && doc && typeof doc.getElementById === 'function') {
+      const tipEl = doc.getElementById(tipId);
+      if (tipEl) {
+        best = Math.max(best, rankResponseActionLabel(tipEl.textContent, false));
+        if (best === 2) return 2;
+      }
+    }
+    best = Math.max(best, rankResponseActionLabel(btn.textContent, true));
+    if (best === 2) return 2;
+    for (const child of queryAllCandidates(btn, 'span,i')) {
+      best = Math.max(best, rankResponseActionLabel(child.textContent, true));
+      if (best === 2) return 2;
+    }
+    const rootFiber = getReactFiber(btn);
+    for (let f = rootFiber, hops = 0; f && hops < 4 && best < 2; f = f.return, hops += 1) {
+      const m = f.memoizedProps;
+      if (m && typeof m === 'object') {
+        best = Math.max(
+          best,
+          rankResponseActionLabel(m.tooltip, false),
+          rankResponseActionLabel(m['aria-label'], false),
+          rankResponseActionLabel(m.title, false),
+          rankResponseActionLabel(m.name, true)
+        );
+      }
+    }
+    return best;
+  }
+
+  function isResponseTimestampNode(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (typeof el.getAttribute === 'function' && el.getAttribute(ROOT_ATTR)) return false;
+    const tag = String(el.tagName || '').toLowerCase();
+    if (tag === 'time' || (typeof el.hasAttribute === 'function' && el.hasAttribute('datetime'))) {
+      return true;
+    }
+    if (tag === 'button' || (typeof el.getAttribute === 'function' && el.getAttribute('role') === 'button')) {
+      return false;
+    }
+    if (typeof el.querySelector === 'function' && el.querySelector('button,[role="button"]')) {
+      return false;
+    }
+    const txt = String(el.textContent || '').trim();
+    if (!txt || txt.length > 36) return false;
+    return RESPONSE_TIMESTAMP_RE.test(txt);
+  }
+
+  function unwrapResponseActionRow(doc, anchorBtn) {
+    const countNativeBtns = (el) => queryAllCandidates(el, 'button,[role="button"]').filter(
+      (b) => !safeClosest(b, '[data-tiangong-root]')
+    ).length;
+    let cur = anchorBtn.parentElement || anchorBtn.parentNode || null;
+    for (let hops = 0; hops < 3 && cur && (cur.parentElement || cur.parentNode); hops += 1) {
+      if (countNativeBtns(cur) >= 2) break;
+      const outer = cur.parentElement || cur.parentNode;
+      if (
+        !outer ||
+        outer === doc.body ||
+        outer === doc.documentElement ||
+        safeMatches(outer, ACTION_BOUNDARY_SELECTOR) ||
+        (typeof outer.querySelector === 'function' && outer.querySelector(ACTION_BOUNDARY_SELECTOR))
+      ) {
+        break;
+      }
+      const n = countNativeBtns(outer);
+      if (n >= 2) return outer;
+      if (n === 1) {
+        cur = outer;
+      } else {
+        break;
+      }
+    }
+    return cur;
+  }
+
+  function isHorizontalFlexElement(el) {
+    const cs = safeGetComputedStyle(el);
+    if (!cs) return false;
+    const display = String(cs.display || '').toLowerCase();
+    if (!display.includes('flex')) return false;
+    const dir = String(cs.flexDirection || 'row').toLowerCase();
+    return !dir.startsWith('column');
+  }
+
+  function hasInlineTimestampSiblingAfter(actionRow) {
+    let sib = getNextElementSibling(actionRow);
+    while (sib) {
+      if (typeof sib.getAttribute === 'function' && sib.getAttribute(ROOT_ATTR) === JUMP_ROOT_VALUE) {
+        sib = getNextElementSibling(sib);
+        continue;
+      }
+      if (isResponseTimestampNode(sib)) return true;
+      sib = getNextElementSibling(sib);
+    }
+    return false;
+  }
+
+  function findResponseActionRowForNode(doc, respNode, chatRoot) {
+    if (!doc || !respNode) return null;
+    const isTurnBox = (el) => {
+      if (!el || el === doc.body || el === doc.documentElement || el === chatRoot) return false;
+      if (safeMatches(el, '[data-testid="conversation-view"],[data-testid="message-list"],[data-testid="chat-main-pane"],.surface-composer-card')) {
+        return false;
+      }
+      if (
+        typeof el.querySelector === 'function' &&
+        el.querySelector('[data-testid="agent-input-box"],.surface-composer-card,[data-testid="model-selector-trigger"]')
+      ) {
+        return false;
+      }
+      return true;
+    };
+
+    const containers = [];
+    for (
+      let el = respNode.parentElement || respNode.parentNode;
+      isTurnBox(el) && queryAllCandidates(el, '[data-testid="agent-response"]').length === 1;
+      el = el.parentElement || el.parentNode
+    ) {
+      containers.push(el);
+    }
+    containers.push(respNode);
+
+    // 额外兼容操作栏紧跟在 agent-response 后的平铺兄弟结构
+    let sib = getNextElementSibling(respNode);
+    for (let steps = 0; sib && steps < 2; steps += 1, sib = getNextElementSibling(sib)) {
+      if (safeMatches(sib, '[data-testid="agent-response"],[data-testid="user-input-step"],.surface-composer-card')) {
+        break;
+      }
+      if (typeof sib.querySelector === 'function' && sib.querySelector('[data-testid="agent-response"],[data-testid="user-input-step"]')) {
+        break;
+      }
+      containers.push(sib);
+    }
+
+    let copyCandidate = null;
+    for (const box of containers) {
+      const btns = queryAllCandidates(box, 'button,[role="button"]').filter(
+        (b) => !isElementInsideExcludedActionArea(b, respNode)
+      );
+      for (const btn of btns) {
+        const rank = getResponseActionButtonRank(doc, btn);
+        if (rank === 2) {
+          return unwrapResponseActionRow(doc, btn);
+        }
+        if (rank === 1 && !copyCandidate) {
+          copyCandidate = btn;
+        }
+      }
+    }
+    return copyCandidate ? unwrapResponseActionRow(doc, copyCandidate) : null;
+  }
+
+  function resolveResponseJumpMount(doc, respNode, chatRoot, anyActionRowFound, precomputedActionRow) {
+    const actionRow = precomputedActionRow !== undefined
+      ? precomputedActionRow
+      : findResponseActionRowForNode(doc, respNode, chatRoot);
+    if (actionRow) {
+      let host = actionRow;
+      const parent = actionRow.parentElement || actionRow.parentNode;
+      const canPromoteToParent = Boolean(
+        parent &&
+        parent !== doc.body &&
+        parent !== doc.documentElement &&
+        parent !== chatRoot &&
+        parent !== respNode &&
+        !safeMatches(parent, ACTION_BOUNDARY_SELECTOR) &&
+        !(typeof parent.querySelector === 'function' && parent.querySelector(ACTION_BOUNDARY_SELECTOR))
+      );
+      if (canPromoteToParent) {
+        const hasTimestampAfter = hasInlineTimestampSiblingAfter(actionRow);
+        const hasAnySiblingAfter = Boolean(getNextElementSibling(actionRow));
+        if (hasTimestampAfter || (hasAnySiblingAfter && isHorizontalFlexElement(parent))) {
+          host = parent;
+        }
+      }
+
+      // 优先放在该行最后一个时间节点之后，若无明确时间节点则直接追加在操作行末尾
+      const children = Array.from(host.children || []);
+      let lastTimestampEl = null;
+      for (const child of children) {
+        if (typeof child.getAttribute === 'function' && child.getAttribute(ROOT_ATTR) === JUMP_ROOT_VALUE) {
+          continue;
+        }
+        if (isResponseTimestampNode(child)) {
+          lastTimestampEl = child;
+        }
+      }
+      if (lastTimestampEl) {
+        return { host, afterNode: lastTimestampEl, before: lastTimestampEl.nextSibling || null, mode: 'action-row' };
+      }
+      return { host, afterNode: null, before: null, mode: 'action-row' };
+    }
+
+    // 真实宿主 DOM 中回复正在流式输出时尚未渲染操作栏，此时暂不强插正文下方
+    const isRichHostResponse = Boolean(
+      anyActionRowFound ||
+      (typeof respNode.querySelector === 'function' &&
+        respNode.querySelector('[data-markdown-root],[data-testid="planner-response-text"],[data-testid="worked-for-collapsible"]'))
+    );
+    if (isRichHostResponse) {
+      return null;
+    }
+    return { host: respNode, afterNode: null, before: null, mode: 'fallback' };
+  }
+
+  function insertNodeIdempotently(host, node, afterNode, beforeNode) {
+    if (!host || !node) return;
+    if (afterNode) {
+      if (node.parentNode === host && afterNode.nextSibling === node) return;
+      const targetBefore = afterNode.nextSibling === node ? node.nextSibling : afterNode.nextSibling;
+      if (typeof host.insertBefore === 'function') {
+        host.insertBefore(node, targetBefore || null);
+      } else {
+        host.appendChild(node);
+      }
+      return;
+    }
+    if (beforeNode && beforeNode !== node && beforeNode.parentNode === host) {
+      if (node.parentNode === host && node.nextSibling === beforeNode) return;
+      if (typeof host.insertBefore === 'function') {
+        host.insertBefore(node, beforeNode);
+      } else {
+        host.appendChild(node);
+      }
+      return;
+    }
+    if (node.parentNode === host && getLastChildNode(host) === node) return;
+    host.appendChild(node);
+  }
+
   function cleanupContextJumpButtons(doc) {
     for (const btn of mountedJumpButtons) {
       if (btn && typeof btn.remove === 'function') {
@@ -4448,49 +4800,56 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     const responses = listFocusedAgentResponses(focusedChatContainer, focusedOverview);
     const activeButtons = new Set();
 
+    // 先检查该会话是否已出现原生操作栏，用以区分「正在流式输出」与「极简 DOM 兜底」
+    const precomputedRows = responses.map((respNode) => findResponseActionRowForNode(doc, respNode, focusedChatContainer));
+    const anyActionRowFound = precomputedRows.some(Boolean);
+
     for (let idx = 0; idx < responses.length; idx++) {
       const respNode = responses[idx];
-      const existing = Array.from(respNode.children || []).find(
-        (c) => c && typeof c.getAttribute === 'function' && c.getAttribute('data-tg-ctx-jump') === '1'
-      );
-      if (existing && mountedJumpButtons.has(existing)) {
-        activeButtons.add(existing);
+      const mount = resolveResponseJumpMount(doc, respNode, focusedChatContainer, anyActionRowFound, precomputedRows[idx]);
+      let btn = jumpButtonByResponse.get(respNode) || null;
+      if (!mount || !mount.host) {
+        if (btn && typeof btn.remove === 'function') {
+          btn.remove();
+          mountedJumpButtons.delete(btn);
+        }
         continue;
       }
-      if (existing && typeof existing.remove === 'function') {
-        existing.remove();
+
+      if (!btn) {
+        btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tg-ctx-jump-btn';
+        btn.setAttribute(ROOT_ATTR, JUMP_ROOT_VALUE);
+        btn.setAttribute('data-tg-ctx-jump', '1');
+        btn.setAttribute('aria-label', '在上下文视图中定位该回复');
+        const jumpTitle = '在上下文视图中定位该回复';
+        btn.title = jumpTitle;
+        btn.setAttribute('title', jumpTitle);
+
+        const iconWrap = makeEl('span', 'tg-ctx-jump-icon');
+        const iconSvg = makeSvgIcon('context', 13);
+        if (iconSvg) iconWrap.appendChild(iconSvg);
+        btn.appendChild(iconWrap);
+
+        btn.addEventListener('click', (ev) => {
+          if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+          if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+          const fiberStep = readStepIndexFromNodeFiber(respNode);
+          if (fiberStep !== null) {
+            focusStepInContext(fiberStep, 'browser');
+            return;
+          }
+          const curList = listFocusedAgentResponses(focusedChatContainer, focusedOverview);
+          const curIdx = curList.indexOf(respNode);
+          const ordinal = curIdx >= 0 ? curIdx : idx;
+          focusStepInContext(-(ordinal + 1), 'browser');
+        });
+
+        jumpButtonByResponse.set(respNode, btn);
       }
 
-      const btn = doc.createElement('button');
-      btn.type = 'button';
-      btn.className = 'tg-ctx-jump-btn';
-      btn.setAttribute(ROOT_ATTR, JUMP_ROOT_VALUE);
-      btn.setAttribute('data-tg-ctx-jump', '1');
-      btn.setAttribute('aria-label', '在上下文视图中定位该回复');
-      const jumpTitle = '在上下文视图中定位该回复';
-      btn.title = jumpTitle;
-      btn.setAttribute('title', jumpTitle);
-
-      const iconWrap = makeEl('span', 'tg-ctx-jump-icon');
-      const iconSvg = makeSvgIcon('context', 12);
-      if (iconSvg) iconWrap.appendChild(iconSvg);
-      btn.appendChild(iconWrap);
-
-      btn.addEventListener('click', (ev) => {
-        if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
-        if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
-        const fiberStep = readStepIndexFromNodeFiber(respNode);
-        if (fiberStep !== null) {
-          focusStepInContext(fiberStep, 'browser');
-          return;
-        }
-        const curList = listFocusedAgentResponses(focusedChatContainer, focusedOverview);
-        const curIdx = curList.indexOf(respNode);
-        const ordinal = curIdx >= 0 ? curIdx : idx;
-        focusStepInContext(-(ordinal + 1), 'browser');
-      });
-
-      respNode.appendChild(btn);
+      insertNodeIdempotently(mount.host, btn, mount.afterNode, mount.before);
       activeButtons.add(btn);
       mountedJumpButtons.add(btn);
     }
@@ -4509,7 +4868,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   }
 
   /* ==========================================================================
-   * 输入框旁极简触发按钮与居中 ContextModal 浮层
+   * 输入框模型选择同行触发按钮与居中 ContextModal 浮层
    * ========================================================================== */
 
   function unmountModalTrigger() {
@@ -4548,6 +4907,59 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     return null;
   }
 
+  function resolveComposerTriggerMount(composerCard) {
+    if (!composerCard) return null;
+    const modelTrigger = typeof composerCard.querySelector === 'function'
+      ? composerCard.querySelector('[data-testid="model-selector-trigger"]')
+      : null;
+    if (modelTrigger && (modelTrigger.parentElement || modelTrigger.parentNode)) {
+      let anchor = modelTrigger;
+      let matchedFlexHost = null;
+      for (let hops = 0; hops < 4; hops += 1) {
+        const parent = anchor.parentElement || anchor.parentNode;
+        if (!parent || parent === composerCard) break;
+        const cs = safeGetComputedStyle(parent);
+        const disp = String(cs?.display || '').toLowerCase();
+        const dir = String(cs?.flexDirection || 'row').toLowerCase();
+        if (!disp) {
+          // 无计算样式（如精简测试环境）：直接锚定 modelTrigger 所在父容器
+          matchedFlexHost = parent;
+          break;
+        }
+        if (disp.includes('flex') && !dir.startsWith('column')) {
+          matchedFlexHost = parent;
+          break;
+        }
+        anchor = parent;
+      }
+      if (matchedFlexHost) {
+        return { host: matchedFlexHost, afterNode: anchor, before: anchor.nextSibling || null };
+      }
+      const directParent = modelTrigger.parentElement || modelTrigger.parentNode;
+      if (directParent) {
+        return { host: directParent, afterNode: modelTrigger, before: modelTrigger.nextSibling || null };
+      }
+    }
+
+    // 无模型选择器时（如子代理输入框）：优先寻找底栏中含原生按钮的横向工具行
+    const cardChildren = Array.from(composerCard.children || []);
+    for (let i = cardChildren.length - 1; i >= 0; i -= 1) {
+      const row = cardChildren[i];
+      if (!row || row.nodeType !== 1) continue;
+      if (typeof row.getAttribute === 'function' && row.getAttribute(ROOT_ATTR)) continue;
+      if (typeof row.querySelector === 'function' && row.querySelector('[contenteditable="true"],textarea,[aria-label="Message input"]')) {
+        continue;
+      }
+      if (typeof row.querySelector === 'function' && row.querySelector('button,[role="button"]')) {
+        const firstGroup = Array.from(row.children || []).find(
+          (c) => c && c.nodeType === 1 && !(typeof c.getAttribute === 'function' && c.getAttribute(ROOT_ATTR))
+        );
+        return { host: firstGroup || row, afterNode: null, before: null };
+      }
+    }
+    return { host: composerCard, afterNode: null, before: null };
+  }
+
   function syncModalTrigger(doc, focusedChatContainer, focusedHost, focusedOverview) {
     if (!doc || !settingsState.enabled || !currentConversationId || !shouldShowModalTrigger()) {
       unmountModalTrigger();
@@ -4555,6 +4967,11 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     }
     const composerCard = findComposerCardForFocusedPane(doc, focusedChatContainer, focusedHost, focusedOverview);
     if (!composerCard) {
+      unmountModalTrigger();
+      return;
+    }
+    const mount = resolveComposerTriggerMount(composerCard);
+    if (!mount || !mount.host) {
       unmountModalTrigger();
       return;
     }
@@ -4593,9 +5010,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       }
     }
 
-    if (modalTriggerEl.parentNode !== composerCard) {
-      composerCard.appendChild(modalTriggerEl);
-    }
+    insertNodeIdempotently(mount.host, modalTriggerEl, mount.afterNode, mount.before);
   }
 
   function closeContextModal() {
@@ -5479,14 +5894,20 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     doc.addEventListener('focusin', onDocumentInteract, true);
     doc.addEventListener('keydown', onDocumentKeyDown, true);
   }
-  if (typeof MutationObserver === 'function' && doc && doc.documentElement) {
+  if (typeof MutationObserver === 'function' && doc && (doc.documentElement || doc.body)) {
     themeObserver = new MutationObserver(() => {
       syncOverlayTheme();
     });
-    themeObserver.observe(doc.documentElement, {
+    const themeOpts = {
       attributes: true,
       attributeFilter: ['class', 'style', 'data-theme']
-    });
+    };
+    if (doc.documentElement) {
+      themeObserver.observe(doc.documentElement, themeOpts);
+    }
+    if (doc.body) {
+      themeObserver.observe(doc.body, themeOpts);
+    }
   }
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     try {

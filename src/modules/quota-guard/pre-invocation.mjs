@@ -14,12 +14,14 @@ import {
 } from '../../core/models.mjs';
 import {
   getConversationHierarchy,
+  isAutomationHookPayload,
   readLatestGeneration,
   readQuotaSamples
 } from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
 import {
+  buildAutomationWindDownMessage,
   buildChildBrakeMessage,
   buildHardWindDownMessage,
   buildSwarmSoftFreezeMessage,
@@ -104,9 +106,11 @@ export function handlePreInvocation(payload, ctx) {
 
       if (triggers.length > 0) {
         const hierarchy = getHierarchy();
-        // 非顶层子会话（Swarm worker / 子代理 / 工作流子智能体）无法由用户输入 #force，
-        // 若在此硬 terminate 会造成主会话 #force 切 worker 模型或低配额收口唤醒时永久死锁
-        if (!hierarchy.self.isChild) {
+        const isAutomation = Boolean(hierarchy.self.isAutomation || isAutomationHookPayload(payload));
+        const exemptAutomation = qg.cacheProtection.exemptAutomationColdStart !== false && isAutomation;
+        // 非顶层子会话（Swarm worker / 子代理 / 工作流子智能体）无法由用户输入 #force；
+        // 定时自动化「同会话续跑」同样处于无人值守模式，开启豁免时避免误拦截阻断周期任务
+        if (!hierarchy.self.isChild && !exemptAutomation) {
           const cost = estimateColdStartCostUsd(
             latestGen.ctxTokens,
             payload.modelName || latestGen.modelName
@@ -221,6 +225,7 @@ export function handlePreInvocation(payload, ctx) {
             resetTimeMs
           }, { dataDir, now });
 
+          const isAutomation = Boolean(hierarchy.self.isAutomation || isAutomationHookPayload(payload));
           const text = isChild
             ? buildChildBrakeMessage({
                 kind: hierarchy.self.kind,
@@ -230,7 +235,9 @@ export function handlePreInvocation(payload, ctx) {
                 reasons,
                 isSoftFreeze: false
               })
-            : buildHardWindDownMessage({ isSwarm, hasActiveSubagents, reasons });
+            : (isAutomation
+                ? buildAutomationWindDownMessage({ reasons })
+                : buildHardWindDownMessage({ isSwarm, hasActiveSubagents, reasons }));
 
           const ruleName = isChild ? 'quota_child_brake' : 'quota_hard_wind_down';
           const targetLabel = isChild
@@ -239,7 +246,9 @@ export function handlePreInvocation(payload, ctx) {
                 : (isNarrator
                     ? 'narrator 静默保护'
                     : (hierarchy.self.kind === 'swarm_worker' ? 'Swarm worker 紧急刹车' : '子代理紧急刹车')))
-            : (isSwarm ? 'Swarm 强收尾' : (hasActiveSubagents ? '多子代理强收尾' : '单会话强收尾'));
+            : (isAutomation
+                ? '定时自动化强收尾'
+                : (isSwarm ? 'Swarm 强收尾' : (hasActiveSubagents ? '多子代理强收尾' : '单会话强收尾')));
 
           appendEvent({
             ts: now,

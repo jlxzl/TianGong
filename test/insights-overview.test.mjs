@@ -1404,7 +1404,8 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
     defaultToolSort: 'size',
     defaultFileSort: 'count',
     contextJumpEnabled: true,
-    contextModalShortcut: 'Ctrl+Shift+K'
+    contextModalShortcut: 'Ctrl+Shift+K',
+    accountEmailPrivacy: 'auto'
   });
 
   // defaultOverviewRange 改成 30d 后自动同步到洞察视图

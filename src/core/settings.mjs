@@ -12,6 +12,7 @@ import {
 } from './atomic-fs.mjs';
 import { isValidCatalogModelId, normalizeModelId } from './models.mjs';
 import {
+  ACCOUNT_EMAIL_PRIVACY_MODES,
   AUTO_OVERVIEW_STEPS_OPTIONS,
   CONTEXT_PLACEMENT_MODES,
   DELTA_BASE_MODES,
@@ -48,6 +49,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
         coldStartBreakerEnabled: true,
         coldStartMinCtxTokens: 150000,
         coldStartIdleMinutes: 60,
+        exemptAutomationColdStart: true,
         blockDuplicateSameModelSwitch: true,
         blockLargeCtxModelSwitch: true,
         largeCtxSwitchThresholdTokens: 150000,
@@ -111,7 +113,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
       defaultToolSort: 'size',
       defaultFileSort: 'count',
       contextJumpEnabled: true,
-      contextModalShortcut: 'Ctrl+Shift+K'
+      contextModalShortcut: 'Ctrl+Shift+K',
+      accountEmailPrivacy: 'auto'
     }
   }
 });
@@ -123,6 +126,7 @@ const VALID_INSIGHTS_RANGES = new Set(INSIGHTS_RANGES);
 const VALID_TIMELINE_GRANULARITIES = new Set(['step', 'turn']);
 const VALID_TIMELINE_MODES = new Set(['total', 'delta']);
 const VALID_CONTEXT_PLACEMENTS = new Set(CONTEXT_PLACEMENT_MODES);
+const VALID_ACCOUNT_EMAIL_PRIVACY = new Set(ACCOUNT_EMAIL_PRIVACY_MODES);
 const VALID_AUTO_OVERVIEW_STEPS = new Set(AUTO_OVERVIEW_STEPS_OPTIONS);
 const VALID_DELTA_BASES = new Set(DELTA_BASE_MODES);
 const VALID_TOOL_SORTS = new Set(TOOL_SORT_MODES);
@@ -290,6 +294,7 @@ export function sanitizeSettings(raw) {
           coldStartBreakerEnabled: toBool(cp.coldStartBreakerEnabled, dqg.cacheProtection.coldStartBreakerEnabled),
           coldStartMinCtxTokens: clampNumber(cp.coldStartMinCtxTokens, dqg.cacheProtection.coldStartMinCtxTokens, 10000, 2000000, true),
           coldStartIdleMinutes: clampNumber(cp.coldStartIdleMinutes, dqg.cacheProtection.coldStartIdleMinutes, 1, 1440, true),
+          exemptAutomationColdStart: toBool(cp.exemptAutomationColdStart, dqg.cacheProtection.exemptAutomationColdStart),
           blockDuplicateSameModelSwitch: toBool(cp.blockDuplicateSameModelSwitch, dqg.cacheProtection.blockDuplicateSameModelSwitch),
           blockLargeCtxModelSwitch: toBool(cp.blockLargeCtxModelSwitch, dqg.cacheProtection.blockLargeCtxModelSwitch),
           largeCtxSwitchThresholdTokens: clampNumber(cp.largeCtxSwitchThresholdTokens, dqg.cacheProtection.largeCtxSwitchThresholdTokens, 10000, 2000000, true),
@@ -373,7 +378,10 @@ export function sanitizeSettings(raw) {
           ? ins.defaultFileSort
           : dins.defaultFileSort,
         contextJumpEnabled: toBool(ins.contextJumpEnabled, dins.contextJumpEnabled),
-        contextModalShortcut: sanitizeModalShortcut(ins.contextModalShortcut, dins.contextModalShortcut)
+        contextModalShortcut: sanitizeModalShortcut(ins.contextModalShortcut, dins.contextModalShortcut),
+        accountEmailPrivacy: VALID_ACCOUNT_EMAIL_PRIVACY.has(ins.accountEmailPrivacy)
+          ? ins.accountEmailPrivacy
+          : dins.accountEmailPrivacy
       }
     }
   };

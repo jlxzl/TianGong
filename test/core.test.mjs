@@ -27,6 +27,11 @@ import {
   saveSettings
 } from '../src/core/settings.mjs';
 import {
+  detectHostHideAccountEmail,
+  isHostPrivacyFlagKey,
+  parseHostPrivacyBool
+} from '../src/core/host-privacy.mjs';
+import {
   CACHE_DROP_CAUSES,
   CACHE_DROP_LABELS,
   clampInt,
@@ -1211,11 +1216,17 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
     defaultToolSort: 'size',
     defaultFileSort: 'count',
     contextJumpEnabled: true,
-    contextModalShortcut: 'Ctrl+Shift+K'
+    contextModalShortcut: 'Ctrl+Shift+K',
+    accountEmailPrivacy: 'auto'
   });
 
   const valid = sanitizeSettings({
     modules: {
+      quotaGuard: {
+        cacheProtection: {
+          exemptAutomationColdStart: false
+        }
+      },
       insights: {
         enabled: false,
         sessionTabsEnabled: false,
@@ -1230,10 +1241,12 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         defaultToolSort: 'count',
         defaultFileSort: 'lines',
         contextJumpEnabled: false,
-        contextModalShortcut: 'Alt+Shift+C'
+        contextModalShortcut: 'Alt+Shift+C',
+        accountEmailPrivacy: 'mask'
       }
     }
   });
+  assert.equal(valid.modules.quotaGuard.cacheProtection.exemptAutomationColdStart, false);
   assert.deepEqual(valid.modules.insights, {
     enabled: false,
     sessionTabsEnabled: false,
@@ -1248,17 +1261,19 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
     defaultToolSort: 'count',
     defaultFileSort: 'lines',
     contextJumpEnabled: false,
-    contextModalShortcut: 'Alt+Shift+C'
+    contextModalShortcut: 'Alt+Shift+C',
+    accountEmailPrivacy: 'mask'
   });
 
   const hiddenFleet = sanitizeSettings({
-    modules: { insights: { fleetTabVisibility: 'hidden', defaultOverviewRange: '1d', contextModalShortcut: 'ctrl+alt+p' } }
+    modules: { insights: { fleetTabVisibility: 'hidden', defaultOverviewRange: '1d', contextModalShortcut: 'ctrl+alt+p', accountEmailPrivacy: 'show' } }
   });
   assert.equal(hiddenFleet.modules.insights.fleetTabVisibility, 'hidden');
   assert.equal(hiddenFleet.modules.insights.defaultOverviewRange, '1d');
   assert.equal(hiddenFleet.modules.insights.contextModalShortcut, 'Ctrl+Alt+P');
+  assert.equal(hiddenFleet.modules.insights.accountEmailPrivacy, 'show');
 
-  // 非法值与类型错误自动回退默认值（含重复修饰键 Ctrl+Ctrl+K）
+  // 非法值与类型错误自动回退默认值（含重复修饰键 Ctrl+Ctrl+K 与未知隐私枚举）
   const bad = sanitizeSettings({
     modules: {
       insights: {
@@ -1269,7 +1284,8 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         defaultOverviewRange: '90d',
         defaultTimelineGranularity: 'epoch',
         defaultTimelineMode: 'cumulative',
-        contextModalShortcut: 'Ctrl+Ctrl+K'
+        contextModalShortcut: 'Ctrl+Ctrl+K',
+        accountEmailPrivacy: 'secret'
       }
     }
   });
@@ -1288,6 +1304,64 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
     assert.equal(saved.modules.insights.defaultOverviewRange, '30d');
     assert.equal(saved.modules.insights.defaultTimelineMode, 'delta');
     assert.equal(saved.modules.insights.fleetTabVisibility, 'always');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('host-privacy: 精确探测宿主 Hide name and email 开关、排除无关布尔项并 Fail-Open', () => {
+  assert.equal(isHostPrivacyFlagKey('hideNameAndEmail'), true);
+  assert.equal(isHostPrivacyFlagKey('hide_account_info'), true);
+  assert.equal(isHostPrivacyFlagKey('screenReaderMode'), false);
+  assert.equal(isHostPrivacyFlagKey('contextUsageIndicatorEnabled'), false);
+  assert.equal(parseHostPrivacyBool(true), true);
+  assert.equal(parseHostPrivacyBool('false'), false);
+  assert.equal(parseHostPrivacyBool('{"enabled":true}'), true);
+
+  const dir = mkdtempSync(join(tmpdir(), 'tg-host-privacy-'));
+  try {
+    const cfgPath = join(dir, 'config.json');
+    const storagePath = join(dir, 'app_storage.json');
+
+    // 缺失文件 Fail-Open
+    assert.deepEqual(
+      detectHostHideAccountEmail({ configJsonPath: cfgPath, appStoragePath: storagePath }),
+      { detected: false, hidden: false, source: '' }
+    );
+
+    // 仅含无关布尔值时不得误判
+    writeFileSync(cfgPath, JSON.stringify({
+      userSettings: { screenReaderMode: true, contextUsageIndicatorEnabled: true }
+    }), 'utf8');
+    assert.deepEqual(
+      detectHostHideAccountEmail({ configJsonPath: cfgPath, appStoragePath: storagePath }),
+      { detected: false, hidden: false, source: '' }
+    );
+
+    // app_storage.json 开启隐藏
+    writeFileSync(storagePath, JSON.stringify({ hideNameAndEmail: true }), 'utf8');
+    assert.deepEqual(
+      detectHostHideAccountEmail({ configJsonPath: cfgPath, appStoragePath: storagePath }),
+      { detected: true, hidden: true, source: 'app_storage.json' }
+    );
+
+    // config.json 显式设为 false 时优先尊重 config.json
+    writeFileSync(cfgPath, JSON.stringify({
+      userSettings: { hideNameAndEmail: false }
+    }), 'utf8');
+    assert.deepEqual(
+      detectHostHideAccountEmail({ configJsonPath: cfgPath, appStoragePath: storagePath }),
+      { detected: true, hidden: false, source: 'config.json' }
+    );
+
+    // config.json 设为 true
+    writeFileSync(cfgPath, JSON.stringify({
+      userSettings: { hideNameAndEmail: true }
+    }), 'utf8');
+    assert.deepEqual(
+      detectHostHideAccountEmail({ configJsonPath: cfgPath, appStoragePath: storagePath }),
+      { detected: true, hidden: true, source: 'config.json' }
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

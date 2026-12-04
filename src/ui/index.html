@@ -448,8 +448,8 @@
 
                           <div class="field-row switch-row">
                             <div class="field-meta">
-                              <label for="insights-context-jump">在聊天助手回复旁显示「直跳上下文」快捷按钮</label>
-                              <span id="insights-context-jump-hint" class="hint">点击后直接打开或定位到对应步骤的上下文明细；隐藏上下文入口时自动收起</span>
+                              <label for="insights-context-jump">在聊天助手回复时间后显示「直跳上下文」快捷按钮</label>
+                              <span id="insights-context-jump-hint" class="hint">紧跟回复操作栏时间戳后方，点击直达对应步骤的上下文明细；隐藏上下文入口时自动收起</span>
                             </div>
                             <input id="insights-context-jump" name="insights.contextJumpEnabled" type="checkbox" switch aria-describedby="insights-context-jump-hint">
                           </div>
@@ -533,6 +533,14 @@
                             <label for="insights-modal-shortcut">居中上下文浮层快捷键</label>
                             <input id="insights-modal-shortcut" name="insights.contextModalShortcut" type="text" placeholder="Ctrl+Shift+K" autocomplete="off" spellcheck="false" aria-describedby="insights-modal-shortcut-hint">
                             <span id="insights-modal-shortcut-hint" class="hint">修饰键+字母/数字，如 Ctrl+Shift+K</span>
+                          </div>
+                          <div class="field-col">
+                            <label for="insights-account-email-privacy">账号邮箱隐私显示</label>
+                            <select id="insights-account-email-privacy" name="insights.accountEmailPrivacy">
+                              <option value="auto">跟随官方「隐藏姓名和邮箱」（默认）</option>
+                              <option value="mask">始终隐藏邮箱</option>
+                              <option value="show">始终显示邮箱</option>
+                            </select>
                           </div>
                         </div>
                       </fieldset>
@@ -730,6 +738,14 @@
                             <span id="cold-breaker-hint" class="hint">仅每轮首次调用检测；高上下文过期或换模型时在 API 调用前拦停，逃生口 <code>#force</code></span>
                           </div>
                           <input id="cold-breaker" name="cacheProtection.coldStartBreakerEnabled" type="checkbox" switch aria-describedby="cold-breaker-hint">
+                        </div>
+
+                        <div class="field-row switch-row">
+                          <div class="field-meta">
+                            <label for="cold-exempt-automation">豁免定时自动化会话（兼容同会话续跑）</label>
+                            <span id="cold-exempt-automation-hint" class="hint">开启后不对 Antigravity 定时自动化任务执行冷启动硬熔断，防止无人值守同会话续跑被拦截</span>
+                          </div>
+                          <input id="cold-exempt-automation" name="cacheProtection.exemptAutomationColdStart" type="checkbox" switch aria-describedby="cold-exempt-automation-hint">
                         </div>
 
                         <div class="numeric-grid">

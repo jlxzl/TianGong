@@ -14,6 +14,7 @@ import { readCacheStats, scanCacheTelemetryOnce } from '../core/cache-monitor.mj
 import { queryInsightsOverview, scanContextLedgerOnce } from '../core/context-ledger.mjs';
 import { clearEvents, readEvents } from '../core/events.mjs';
 import { readSessionFleet } from '../core/fleet-view.mjs';
+import { detectHostHideAccountEmail } from '../core/host-privacy.mjs';
 import {
   EFFORT_LABELS,
   MODEL_CATALOG,
@@ -70,7 +71,7 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.11.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.11.2';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 3500;
@@ -435,7 +436,10 @@ export function createCdpBridge(options = {}) {
         contextJumpEnabled: ins.contextJumpEnabled !== false,
         contextModalShortcut: typeof ins.contextModalShortcut === 'string' && ins.contextModalShortcut.trim()
           ? ins.contextModalShortcut.trim()
-          : 'Ctrl+Shift+K'
+          : 'Ctrl+Shift+K',
+        accountEmailPrivacy: ins.accountEmailPrivacy === 'mask' || ins.accountEmailPrivacy === 'show'
+          ? ins.accountEmailPrivacy
+          : 'auto'
       }
     };
   }
@@ -474,12 +478,18 @@ export function createCdpBridge(options = {}) {
     );
     const repoSlug = settings.autoUpdate?.repository || 'jlxzl/TianGong';
     const updateState = readUpdateState({ dataDir, currentVersion: installedVersion, now });
+    const hostPrivacyInfo = detectHostHideAccountEmail();
 
     return {
       version: installedVersion,
       repositoryUrl: `https://github.com/${repoSlug}`,
       dataDir: getPluginDataDir(dataDir),
       settings,
+      hostPrivacy: {
+        hideAccountEmail: Boolean(hostPrivacyInfo.hidden),
+        detected: Boolean(hostPrivacyInfo.detected),
+        source: hostPrivacyInfo.source || ''
+      },
       quota,
       quotaHistory,
       pricingInfo,

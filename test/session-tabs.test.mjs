@@ -145,6 +145,18 @@ function createSessionTabsMockDom({
       const idx = this.parentNode.children.indexOf(this);
       return idx >= 0 ? (this.parentNode.children[idx + 1] || null) : null;
     }
+    get nextElementSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx < 0) return null;
+      for (let i = idx + 1; i < this.parentNode.children.length; i += 1) {
+        if (this.parentNode.children[i]?.nodeType === 1) return this.parentNode.children[i];
+      }
+      return null;
+    }
+    get lastChild() {
+      return this.children[this.children.length - 1] || null;
+    }
     get isConnected() {
       let cur = this;
       while (cur) {
@@ -222,12 +234,18 @@ function createSessionTabsMockDom({
       return false;
     }
     closest(sel) {
+      const parts = String(sel || '').split(',').map((s) => s.trim()).filter(Boolean);
       let cur = this;
       while (cur) {
-        if (cur.nodeType === 1 && cur.matchesSelector(sel)) return cur;
+        if (cur.nodeType === 1 && parts.some((p) => cur.matchesSelector(p))) return cur;
         cur = cur.parentNode || null;
       }
       return null;
+    }
+    matches(sel) {
+      if (this.nodeType !== 1) return false;
+      const parts = String(sel || '').split(',').map((s) => s.trim()).filter(Boolean);
+      return parts.some((p) => this.matchesSelector(p));
     }
     appendChild(child) {
       if (child.tagName === '#FRAGMENT') {
@@ -3789,5 +3807,143 @@ test('Phase 4 Final 回归: 待刷新态 Fiber/微柱正序号跳新步、微柱
     );
   } finally {
     sbC.__tiangongNative.dispose();
+  }
+});
+
+test('v2.38.0 适配: 对话快捷按钮挂到时间后方、流式等待不占正文行、输入框按钮紧跟模型选择器同行与 body 主题覆盖同步', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-v238-layout', withTitlebarAnchor: true, withOverviewHost: true });
+
+  // 清空旧简化消息，构造真实 Antigravity 回合 DOM：
+  // 1) 已完成回复：turn1 > [agent-response > markdown-root] + [outerRow > [actionRow > Copy/Good/Bad] + <span>4m ago</span>]
+  // 2) 正在流式回复：turn2 > [agent-response > markdown-root]（暂无操作栏）
+  dom.msg2.remove();
+  const turn1 = dom.documentObj.createElement('div');
+  const resp1 = dom.documentObj.createElement('div');
+  resp1.setAttribute('data-testid', 'agent-response');
+  resp1.__reactFiber$r1 = { memoizedProps: { stepIndex: 1 }, return: null };
+  const md1 = dom.documentObj.createElement('div');
+  md1.setAttribute('data-markdown-root', '');
+  md1.textContent = '已完成回复正文';
+  resp1.appendChild(md1);
+
+  const outerRow1 = dom.documentObj.createElement('div');
+  outerRow1.style.display = 'flex';
+  const actionRow1 = dom.documentObj.createElement('div');
+  actionRow1.style.display = 'flex';
+  const copyBtn = dom.documentObj.createElement('button');
+  copyBtn.setAttribute('aria-label', 'Copy');
+  const goodBtn = dom.documentObj.createElement('button');
+  goodBtn.setAttribute('aria-label', 'Good response');
+  const badBtn = dom.documentObj.createElement('button');
+  badBtn.setAttribute('aria-label', 'Bad response');
+  actionRow1.appendChild(copyBtn);
+  actionRow1.appendChild(goodBtn);
+  actionRow1.appendChild(badBtn);
+  const timeEl1 = dom.documentObj.createElement('span');
+  timeEl1.textContent = '4m ago';
+  outerRow1.appendChild(actionRow1);
+  outerRow1.appendChild(timeEl1);
+
+  turn1.appendChild(resp1);
+  turn1.appendChild(outerRow1);
+  dom.messageList.appendChild(turn1);
+
+  const turn2 = dom.documentObj.createElement('div');
+  const resp2 = dom.documentObj.createElement('div');
+  resp2.setAttribute('data-testid', 'agent-response');
+  resp2.__reactFiber$r2 = { memoizedProps: { stepIndex: 3 }, return: null };
+  const md2 = dom.documentObj.createElement('div');
+  md2.setAttribute('data-markdown-root', '');
+  md2.textContent = '流式输出中的第二条回复';
+  resp2.appendChild(md2);
+  turn2.appendChild(resp2);
+  dom.messageList.appendChild(turn2);
+
+  // 构造真实输入框卡片：输入区 + 底部横向工具栏（+ / model-selector-trigger / 右侧官方指示器）
+  const composerCard = dom.documentObj.createElement('div');
+  composerCard.className = 'surface-composer-card';
+  composerCard.style.display = 'flex';
+  composerCard.style.flexDirection = 'column';
+  dom.composer.remove();
+  composerCard.appendChild(dom.composer);
+
+  const toolbarRow = dom.documentObj.createElement('div');
+  toolbarRow.style.display = 'flex';
+  const leftGroup = dom.documentObj.createElement('div');
+  leftGroup.style.display = 'flex';
+  const addBtn = dom.documentObj.createElement('button');
+  addBtn.textContent = '+';
+  const modelTrigger = dom.documentObj.createElement('button');
+  modelTrigger.setAttribute('data-testid', 'model-selector-trigger');
+  modelTrigger.textContent = 'Gemini 4 Neon Extra High';
+  const spacerBtn = dom.documentObj.createElement('span');
+  spacerBtn.textContent = 'trailing';
+  leftGroup.appendChild(addBtn);
+  leftGroup.appendChild(modelTrigger);
+  leftGroup.appendChild(spacerBtn);
+  toolbarRow.appendChild(leftGroup);
+  composerCard.appendChild(toolbarRow);
+  dom.chatPane.appendChild(composerCard);
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') return createPhase4RichSessionResponse(msg.params.conversationId);
+    return undefined;
+  });
+
+  try {
+    // 1. 已完成回复的直跳按钮必须挂在时间戳 4m ago 之后，且不得插入 resp1 正文内部
+    assert.ok(resp1.querySelector('[data-tg-ctx-jump="1"]') === null, '不得再追加在回复正文下方');
+    const j1 = outerRow1.querySelector('[data-tg-ctx-jump="1"]');
+    assert.ok(Boolean(j1), '直跳按钮应挂载在含时间戳的操作栏行中');
+    assert.ok(timeEl1.nextSibling === j1, '直跳按钮应紧跟在 4m ago 时间节点之后');
+
+    // 2. 流式输出中尚未出现操作栏的第二条回复不得误挂到正文下方
+    assert.ok(turn2.querySelector('[data-tg-ctx-jump="1"]') === null, '流式回复未出操作栏时不应提前占行');
+
+    // 流式完成挂出操作栏与时间戳后，同步自动挂到时间后面并精准跳至 stepIndex=3
+    const outerRow2 = dom.documentObj.createElement('div');
+    outerRow2.style.display = 'flex';
+    const good2 = dom.documentObj.createElement('button');
+    good2.setAttribute('aria-label', '有帮助');
+    const timeEl2 = dom.documentObj.createElement('span');
+    timeEl2.textContent = '刚刚';
+    outerRow2.appendChild(good2);
+    outerRow2.appendChild(timeEl2);
+    turn2.appendChild(outerRow2);
+
+    sandbox.__tiangongNative.refresh();
+    const j2 = outerRow2.querySelector('[data-tg-ctx-jump="1"]');
+    assert.ok(Boolean(j2), '操作栏出现后应自动挂载直跳按钮');
+    assert.ok(timeEl2.nextSibling === j2, '中文时间戳「刚刚」后应紧跟直跳按钮');
+
+    j2.click();
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    const contextPane = overlay.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => {
+      const highlighted = [...contextPane.querySelectorAll('.tg-ctx-step-row')].find((r) => r.classList.contains('is-highlighted'));
+      return highlighted && highlighted.textContent.includes('#3');
+    });
+
+    // 3. 对话框快捷按钮必须紧跟 [data-testid="model-selector-trigger"] 右侧同行，不再掉到 composerCard 末尾换行
+    const triggerBtn = leftGroup.querySelector('.tg-ctx-modal-trigger');
+    assert.ok(Boolean(triggerBtn), '对话框快捷按钮应挂载在模型选择器所在的工具栏行内');
+    assert.ok(modelTrigger.nextSibling === triggerBtn, '对话框快捷按钮应紧跟模型选择器右侧同行');
+    assert.ok(composerCard.lastChild === toolbarRow, '不得再直接追加在 .surface-composer-card 末尾撑高输入框');
+
+    // 重复刷新保持位置与节点引用幂等，不重复移动
+    sandbox.__tiangongNative.refresh();
+    assert.ok(modelTrigger.nextSibling === triggerBtn);
+    assert.equal(leftGroup.querySelectorAll('.tg-ctx-modal-trigger').length, 1);
+
+    // 4. body data-theme 变更（插件主题预览 overlay）能驱动覆层主题同步
+    dom.body.setAttribute('data-theme', 'dark');
+    sandbox.__tiangongNative.refresh();
+    assert.equal(overlay.getAttribute('data-theme'), 'dark');
+  } finally {
+    sandbox.__tiangongNative.dispose();
   }
 });

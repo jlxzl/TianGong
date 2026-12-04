@@ -42,6 +42,66 @@ export const MONITOR_NAME_REGEX = /^(?:swarm[-_])?monitor(?:[-_]?\d+)?$/i;
 
 export const NARRATOR_NAME_REGEX = /^(?:swarm[-_])?narrator(?:[-_]?\d+)?$/i;
 
+const AUTOMATION_SOURCE_REGEX = /(?:^|[^a-z])(?:automation|scheduled|schedule|cron)(?:$|[^a-z])/i;
+const AUTOMATION_EXACT_TAGS = Object.freeze(new Set([
+  'automation',
+  'scheduled',
+  'scheduled-automation',
+  'schedule',
+  'cron'
+]));
+
+export function isAutomationSourceString(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) return false;
+  return AUTOMATION_SOURCE_REGEX.test(clean);
+}
+
+export function hasAutomationTag(tags) {
+  if (!Array.isArray(tags) || tags.length === 0) return false;
+  for (const tag of tags) {
+    const clean = String(tag || '').trim().toLowerCase();
+    if (clean && AUTOMATION_EXACT_TAGS.has(clean)) return true;
+  }
+  return false;
+}
+
+export function isAutomationHookPayload(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  if (payload.isAutomation === true || payload.isScheduledAutomation === true) return true;
+  for (const field of ['source', 'conversationSource', 'triggerSource', 'origin']) {
+    if (isAutomationSourceString(payload[field])) return true;
+  }
+  if (hasAutomationTag(payload.tags)) return true;
+  if (hasAutomationTag(payload.metadata?.tags)) return true;
+  if (hasAutomationTag(payload.annotations?.tags)) return true;
+  return false;
+}
+
+function hasAutomationTagInAnnotationFile(conversationId, appDataDir) {
+  if (!isSafeConversationId(conversationId)) return false;
+  try {
+    const pbPath = join(getAntigravityRoot(appDataDir), 'annotations', `${conversationId}.pb`);
+    if (!existsSync(pbPath)) return false;
+    const st = statSync(pbPath);
+    if (!st.isFile() || st.size <= 0 || st.size > 64 * 1024) return false;
+    const buf = readFileSyncWithRetry(pbPath, { encoding: null });
+    if (!Buffer.isBuffer(buf) || buf.length === 0) return false;
+    const fields = decodeFields(buf);
+    for (const values of fields.values()) {
+      if (!Array.isArray(values)) continue;
+      for (const val of values) {
+        if (!Buffer.isBuffer(val) || val.length === 0 || val.length > 64) continue;
+        const text = val.toString('utf8').trim().toLowerCase();
+        if (AUTOMATION_EXACT_TAGS.has(text)) return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 /**
  * 判定 Swarm 成员名是否属于官方系统观察角色（monitor 看门狗 / narrator 叙事观察员）
  */
@@ -1088,7 +1148,9 @@ export function getConversationHierarchy(
       kind: 'root',
       isMonitor: false,
       isNarrator: false,
-      isReadOnlyOrSandboxed: false
+      isReadOnlyOrSandboxed: false,
+      source: '',
+      isAutomation: false
     },
     ancestors: [],
     allSwarmWorkers: [],
@@ -1118,6 +1180,7 @@ export function getConversationHierarchy(
       hasParentCol ? 'parent_conversation_id' : "'' AS parent_conversation_id",
       cols.has('killed') ? 'killed' : '0 AS killed',
       cols.has('status') ? 'status' : "'' AS status",
+      cols.has('source') ? 'source' : "'' AS source",
       hasNotFullyIdle ? 'not_fully_idle' : '0 AS not_fully_idle',
       hasLastModified ? 'last_modified_time' : "'' AS last_modified_time"
     ].join(', ');
@@ -1141,6 +1204,7 @@ export function getConversationHierarchy(
 
     const selfRow = byIdStmt.get(conversationId);
     const selfAgentName = String(selfRow?.agent_name || '').trim();
+    const selfSource = String(selfRow?.source || '').trim();
     const immediateParentId = lookupParentId(selfRow, conversationId);
 
     // 向上回溯祖先链，定位顶层主会话 rootConversationId
@@ -1338,6 +1402,13 @@ export function getConversationHierarchy(
       }
     }
 
+    const isAutomation = Boolean(
+      !isChild && (
+        isAutomationSourceString(selfSource) ||
+        hasAutomationTagInAnnotationFile(conversationId, appDataDir)
+      )
+    );
+
     return {
       self: {
         conversationId,
@@ -1348,7 +1419,9 @@ export function getConversationHierarchy(
         kind: selfKind,
         isMonitor,
         isNarrator,
-        isReadOnlyOrSandboxed
+        isReadOnlyOrSandboxed,
+        source: selfSource,
+        isAutomation
       },
       ancestors,
       allSwarmWorkers,

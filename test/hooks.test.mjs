@@ -1962,3 +1962,99 @@ test('PreInvocation 规则 10: Swarm plan.json 漂移检测、宽限期、去重
     env.cleanup();
   }
 });
+
+test('v2.38.0 适配: 定时自动化同会话续跑豁免冷启动熔断闸与低配额简洁刹车', () => {
+  const env = createFixtureEnv();
+  const now = 1_796_260_000_000;
+  try {
+    // 扩展 conversation_summaries 添加 source 列（匹配真实 Antigravity DB）
+    const db = new DatabaseSync(join(env.appDataDir, 'conversation_summaries.db'));
+    db.exec("ALTER TABLE conversation_summaries ADD COLUMN source text NOT NULL DEFAULT ''");
+    db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'c-auto-src', '', '', 0, 'CASCADE_RUN_STATUS_IDLE', '2026-12-03 10:00:00', 'CONVERSATION_SOURCE_AUTOMATION'
+    );
+    db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'c-auto-tag', '', '', 0, 'CASCADE_RUN_STATUS_IDLE', '2026-12-03 10:00:00', ''
+    );
+    db.prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      'c-normal-user', '', '', 0, 'CASCADE_RUN_STATUS_IDLE', '2026-12-03 10:00:00', ''
+    );
+    db.close();
+
+    // 为 c-auto-tag 写入含 "automation" 字符串标签字段的 annotations/<id>.pb
+    mkdirSync(join(env.appDataDir, 'annotations'), { recursive: true });
+    const tagBytes = Buffer.from('automation', 'utf8');
+    const pbBuf = Buffer.concat([Buffer.from([0x12, tagBytes.length]), tagBytes]);
+    writeFileSync(join(env.appDataDir, 'annotations', 'c-auto-tag.pb'), pbBuf);
+
+    // 均设置为 180K ctx 且闲置 90 分钟（超过 150K / 60m 冷启动线）
+    const staleAt = now - 90 * 60_000;
+    for (const cid of ['c-auto-src', 'c-auto-tag', 'c-auto-payload', 'c-normal-user']) {
+      env.setConvGen(cid, { modelName: 'gemini-4-neon-xhigh', ctxTokens: 180000, lastRequestMs: staleAt });
+    }
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, fiveHourReset: now + 3600_000, now });
+
+    // 1) 普通用户会话照常触发冷启动熔断
+    const normalRes = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-normal-user',
+      invocationNum: 0,
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.equal(normalRes.terminationBehavior, 'terminate');
+
+    // 2) SQLite source / annotation tag / Hook payload 识别的定时自动化会话均默认豁免冷启动熔断
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-auto-src',
+      invocationNum: 0,
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '每日巡检'
+    }, { ...env, now }), {});
+
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-auto-tag',
+      invocationNum: 0,
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '每周汇总'
+    }, { ...env, now }), {});
+
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-auto-payload',
+      invocationNum: 0,
+      modelName: 'gemini-4-neon-xhigh',
+      source: 'automation',
+      lastUserInput: '每小时同步'
+    }, { ...env, now }), {});
+
+    // 3) 显式关闭 exemptAutomationColdStart 后恢复冷启动拦截
+    saveSettings({
+      modules: { quotaGuard: { cacheProtection: { exemptAutomationColdStart: false } } }
+    }, { dataDir: env.dataDir });
+    const blockedAuto = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-auto-src',
+      invocationNum: 0,
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '每日巡检'
+    }, { ...env, now });
+    assert.equal(blockedAuto.terminationBehavior, 'terminate');
+
+    // 4) 恢复默认豁免，并验证定时自动化会话触达低配额强收尾时使用简洁自动化刹车提示（不要求写交接板）
+    saveSettings({
+      modules: { quotaGuard: { cacheProtection: { exemptAutomationColdStart: true } } }
+    }, { dataDir: env.dataDir });
+    env.setQuota({ fiveHourPct: 2.0, weeklyPct: 50, fiveHourReset: now + 3600_000, now: now + 1000 });
+    const lowQuotaAuto = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-auto-src',
+      invocationNum: 0,
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '每日巡检'
+    }, { ...env, now: now + 1000 });
+    const autoMsg = lowQuotaAuto.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(autoMsg, /定时自动化会话/);
+    assert.match(autoMsg, /无需创建 \.claude\/execution-board\.md/);
+    const latestEvt = readEvents({ dataDir: env.dataDir })[0];
+    assert.equal(latestEvt?.target, '定时自动化强收尾');
+  } finally {
+    env.cleanup();
+  }
+});

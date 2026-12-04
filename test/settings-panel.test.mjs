@@ -1035,3 +1035,159 @@ test('settings-panel: renderSettings 非法/缺失值安全回退、全量双向
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('v2.38.0 适配: 账号邮箱隐私联动（auto / mask / show）零明文脱敏与冷启动自动化豁免开关', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-privacy-'));
+  const secretEmailA = 'alice.secret@example.com';
+  const secretEmailB = 'bob.work@corp.example.com';
+  try {
+    const quotaFixture = {
+      available: true,
+      accountEmail: secretEmailA,
+      fiveHour: { remainingPct: 68, resetTimeMs: Date.now() + 3600_000, ageMinutes: 1, fresh: true },
+      weekly: { remainingPct: 82, resetTimeMs: Date.now() + 86400_000, ageMinutes: 1, fresh: true }
+    };
+    const quotaHistoryFixture = {
+      accounts: [secretEmailA, secretEmailB],
+      cycles: [
+        {
+          id: 'c1',
+          accountEmail: secretEmailA,
+          window: '5h',
+          active: true,
+          fresh: true,
+          remainingPct: 68,
+          usedPct: 32,
+          cycleStartMs: Date.now() - 3600_000,
+          resetTimeMs: Date.now() + 3600_000,
+          lastAt: Date.now() - 60_000,
+          checkpointCount: 4,
+          observedCostUsd: 1.2,
+          usdPerPct: 0.04,
+          estimateUsd: 4.0,
+          remainingUsd: 2.72
+        },
+        {
+          id: 'c2',
+          accountEmail: secretEmailB,
+          window: 'weekly',
+          active: false,
+          fresh: false,
+          remainingPct: 45,
+          usedPct: 55,
+          cycleStartMs: Date.now() - 86400_000,
+          resetTimeMs: Date.now() - 3600_000,
+          lastAt: Date.now() - 7200_000,
+          checkpointCount: 6,
+          observedCostUsd: 8.5,
+          usdPerPct: 0.15,
+          estimateUsd: 15.0,
+          remainingUsd: 6.75
+        }
+      ]
+    };
+
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.11.1',
+            settings: loadSettings({ dataDir }),
+            hostPrivacy: { hideAccountEmail: true, detected: true, source: 'config.json' },
+            quota: quotaFixture,
+            quotaHistory: quotaHistoryFixture,
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.11.1' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'panel.saveSettings') {
+          const next = saveSettings(params?.patch || {}, { dataDir });
+          return {
+            savedAt: Date.now(),
+            settings: next,
+            quota: quotaFixture,
+            updateState: { status: 'current', currentVersion: '0.11.1' }
+          };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      const quotaBadges = sr.getElementById('quota-badges');
+      const acctSelect = sr.getElementById('quota-history-account');
+      const historyBody = sr.getElementById('quota-history-tbody');
+      const privacySel = sr.getElementById('insights-account-email-privacy');
+      const exemptAutoEl = sr.getElementById('cold-exempt-automation');
+
+      // 默认配置应为 auto 且豁免定时自动化开启
+      assert.equal(privacySel.value, 'auto');
+      assert.equal(exemptAutoEl.checked, true);
+
+      // 1) auto 模式下收到宿主 hostPrivacy.hideAccountEmail=true -> 全链路零明文邮箱（含 textContent / title / option.value）
+      const dumpVisibleAndAttrs = (root) => {
+        const parts = [];
+        const walk = (n) => {
+          if (!n) return;
+          if (n.textContent) parts.push(String(n.textContent));
+          if (typeof n.getAttribute === 'function') {
+            for (const attr of ['title', 'value']) {
+              const v = n.getAttribute(attr);
+              if (v) parts.push(String(v));
+            }
+          }
+          if (n.title) parts.push(String(n.title));
+          if (typeof n.value === 'string' && n.value) parts.push(n.value);
+          for (const c of n.children || []) walk(c);
+        };
+        walk(root);
+        return parts.join(' | ');
+      };
+
+      const maskedDump = [
+        dumpVisibleAndAttrs(quotaBadges),
+        dumpVisibleAndAttrs(acctSelect),
+        dumpVisibleAndAttrs(historyBody)
+      ].join('\n');
+      assert.equal(maskedDump.includes(secretEmailA), false, '隐私隐藏态下不得出现当前账号明文邮箱');
+      assert.equal(maskedDump.includes(secretEmailB), false, '隐私隐藏态下不得出现历史账号明文邮箱');
+      assert.match(quotaBadges.textContent, /已隐藏/);
+
+      // 在隐私隐藏态下仍可按脱敏下拉选项准确筛选单账号周期
+      acctSelect.value = '__acct_idx_1';
+      acctSelect.dispatch('change');
+      assert.equal(historyBody.children.length, 1);
+
+      // 2) 手动切到 show -> 恢复显示真实邮箱，且同步保存设置与豁免开关
+      privacySel.value = 'show';
+      exemptAutoEl.checked = false;
+      privacySel.dispatch('change');
+      await waitFor(() => session.rpcCalls.filter((c) => c.method === 'panel.saveSettings').length >= 1);
+      const saved = loadSettings({ dataDir });
+      assert.equal(saved.modules.insights.accountEmailPrivacy, 'show');
+      assert.equal(saved.modules.quotaGuard.cacheProtection.exemptAutomationColdStart, false);
+      assert.ok(quotaBadges.textContent.includes(secretEmailA));
+
+      // 3) 切到 mask -> 即便宿主未隐藏也强制脱敏
+      session.panel.setHostHideEmail(false);
+      privacySel.value = 'mask';
+      privacySel.dispatch('change');
+      await waitFor(() => loadSettings({ dataDir }).modules.insights.accountEmailPrivacy === 'mask');
+      assert.equal(dumpVisibleAndAttrs(quotaBadges).includes(secretEmailA), false);
+      assert.equal(dumpVisibleAndAttrs(historyBody).includes(secretEmailB), false);
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

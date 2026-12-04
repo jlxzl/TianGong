@@ -1,5 +1,14 @@
 # 更新日志（Changelog）
 
+## v0.11.2（2026-12-04）
+
+### Antigravity v2.38.0 兼容性适配与交互细节收口
+- **对话与对话框快捷按钮精准重定位**：在 `src/sidecar/session-tabs.js` 中重构聊天回复「直跳上下文」按钮与输入框上下文快捷浮层按钮的挂载策略——回复直跳按钮改为定位原生操作栏及外层时间戳行，幂等挂载至回复时间戳正后方并采用无边框极简图标样式，流式输出未出操作栏时暂不强插正文下方；对话框快捷按钮改为定位 `[data-testid="model-selector-trigger"]` 所在的横向工具栏行，紧跟模型选择器右侧同行插入（幂等防输入法闪烁，避开官方输入框上下文/配额指示器与季节飘雪层）；同时保留右侧 Overview 轻量上下文概览卡与官方指示器互补。
+- **账号邮箱隐私联动与全链路零明文脱敏**：新增 `src/core/host-privacy.mjs` 只读探测宿主「隐藏姓名和邮箱（Hide name and email）」开关，并在 `src/sidecar/sidebar-panel.js` 补充前端 `localStorage` 与 Redux 实时监听及跨标签 `storage` 同步；在设置中心「界面与视图」新增「账号邮箱隐私显示」选项（`跟随官方 / 始终隐藏 / 始终显示`，默认跟随官方），隐藏态下左侧栏顶栏账号徽章、14 天周期表筛选下拉（含 `option.value`）、表格单元格与全部悬停 `title` 均零明文暴露。
+- **定时自动化「同会话续跑」冷启动豁免与简洁刹车**：在 `src/core/antigravity-db.mjs` 新增定时自动化会话识别（兼容 SQLite `source`、`annotations/<id>.pb` 标签与 Hook payload 字段），并在 `PreInvocation` 规则 8 默认豁免定时自动化冷启动硬熔断（可在「设置 › Agent 守卫与编排 › 冷启动熔断与切模型保护」开关控制），规则 9 触达低配额强收尾时对定时自动化会话改用面向无人值守任务的简洁刹车提示。
+- **主题预览 Overlay 加固与 `flow-image` 指引同步**：将 `sidebar-panel.js` 与 `session-tabs.js` 的宿主主题检测与 `MutationObserver` 同步扩展至 `document.body`，兼容插件主题预览覆盖层；更新 `skills/flow-image/SKILL.md` 正文补充官方 `Settings > Browser` 按站点清理 Cookie 入口与折叠侧栏展开提示。
+- **零 Prompt Cache 影响**：本次未改动 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter、`mcp_config.json` 与 MCP 对外工具清单，对现存活跃会话前缀缓存零影响；版本保持 `0.x` 同主版本号，支持存量客户端在全部会话空闲时自动静默热更新（或随时通过面板手动更新）。
+
 ## v0.11.1（2026-12-02）
 
 ### 四大视图布局、默认折叠态与视觉密度全面精炼对齐

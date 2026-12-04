@@ -154,8 +154,136 @@ import { mountTianGongPanel } from '../ui/app.ts';
     parent.appendChild(el);
   }
 
+  const EXACT_HOST_PRIVACY_KEYS = new Set([
+    'hidenameandemail',
+    'hideemailandname',
+    'hideaccountinfo',
+    'hideaccountemail',
+    'hideuseremail',
+    'hideemail',
+    'hideprofileinfo',
+    'hideaccountdetails',
+    'masknameandemail',
+    'maskemail',
+    'maskaccountinfo',
+    'accountprivacymode',
+    'privacyhidenameandemail',
+    'streamerprivacymode',
+    'screenshareprivacy'
+  ]);
+  const HOST_PRIVACY_KEY_RE =
+    /(?:(?:hide|mask|obfuscate|redact|anonymize).*(?:email|nameandemail|accountinfo|accountidentity|profileinfo|userinfo)|(?:email|nameandemail|accountinfo|accountidentity).*(?:hidden|masked|privacy|redacted))/i;
+
+  function isHostPrivacyKey(rawKey) {
+    const clean = String(rawKey || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!clean) return false;
+    return EXACT_HOST_PRIVACY_KEYS.has(clean) || HOST_PRIVACY_KEY_RE.test(clean);
+  }
+
+  function parsePrivacyFlagValue(rawVal) {
+    if (typeof rawVal === 'boolean') return rawVal;
+    if (typeof rawVal === 'number') return rawVal === 1 ? true : (rawVal === 0 ? false : null);
+    if (typeof rawVal === 'string') {
+      const s = rawVal.trim().toLowerCase();
+      if (s === 'true' || s === '1' || s === 'yes' || s === 'on') return true;
+      if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
+      if (s.startsWith('{') && s.endsWith('}')) {
+        try {
+          const parsed = JSON.parse(s);
+          if (parsed && typeof parsed === 'object') {
+            if (typeof parsed.enabled === 'boolean') return parsed.enabled;
+            if (typeof parsed.value === 'boolean') return parsed.value;
+          }
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  function scanStateObjForPrivacy(obj, depth) {
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj) || depth > 2) return null;
+    let sawFalse = false;
+    let keys;
+    try {
+      keys = Object.keys(obj);
+    } catch {
+      return null;
+    }
+    for (let i = 0; i < keys.length && i < 80; i += 1) {
+      const k = keys[i];
+      if (!isHostPrivacyKey(k)) continue;
+      const v = parsePrivacyFlagValue(obj[k]);
+      if (v === true) return true;
+      if (v === false) sawFalse = true;
+    }
+    if (sawFalse) return false;
+    if (depth < 2) {
+      const nestedNames = ['userSettings', 'settings', 'account', 'privacy', 'preferences', 'ui'];
+      for (let i = 0; i < nestedNames.length; i += 1) {
+        const sub = obj[nestedNames[i]];
+        if (sub && typeof sub === 'object' && !Array.isArray(sub)) {
+          const hit = scanStateObjForPrivacy(sub, depth + 1);
+          if (hit !== null) return hit;
+        }
+      }
+    }
+    return null;
+  }
+
+  function detectHostHideAccountEmail() {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        const len = window.localStorage.length;
+        for (let i = 0; i < len && i < 300; i += 1) {
+          const key = window.localStorage.key(i);
+          if (!key || !isHostPrivacyKey(key)) continue;
+          const parsed = parsePrivacyFlagValue(window.localStorage.getItem(key));
+          if (parsed !== null) return parsed;
+        }
+      } catch {
+        // 忽略 localStorage 读取异常
+      }
+    }
+    try {
+      const anchor =
+        (typeof document !== 'undefined' && typeof document.querySelector === 'function')
+          ? (document.querySelector(CUSTOMIZATIONS_SELECTOR) || document.querySelector(NAV_CONTAINER_SELECTOR) || document.querySelector('#root'))
+          : null;
+      let node = getReactFiber(anchor);
+      let steps = 0;
+      while (node && steps < 200) {
+        steps += 1;
+        const val = node.memoizedProps && node.memoizedProps.value;
+        const store = (val && typeof val.getState === 'function')
+          ? val
+          : (val && val.store && typeof val.store.getState === 'function' ? val.store : null);
+        if (store) {
+          const hit = scanStateObjForPrivacy(store.getState(), 0);
+          if (hit !== null) return hit;
+          break;
+        }
+        node = node.return;
+      }
+    } catch {
+      // 忽略 Redux 探测异常
+    }
+    return false;
+  }
+
+  function syncMountedPrivacy() {
+    if (!mountedPanel || typeof mountedPanel.setHostHideEmail !== 'function') return;
+    mountedPanel.setHostHideEmail(detectHostHideAccountEmail());
+  }
+
   function detectHostTheme() {
     if (typeof document !== 'undefined') {
+      if (document.body && typeof document.body.getAttribute === 'function') {
+        const bodyTheme = String(document.body.getAttribute('data-theme') || '').toLowerCase();
+        if (bodyTheme === 'dark') return 'dark';
+        if (bodyTheme === 'light') return 'light';
+      }
       const rootEl = document.documentElement;
       if (rootEl) {
         if (rootEl.classList && rootEl.classList.contains('dark')) return 'dark';
@@ -173,9 +301,20 @@ import { mountTianGongPanel } from '../ui/app.ts';
           }
         }
       }
-      if (document.body && document.body.classList) {
-        if (document.body.classList.contains('dark')) return 'dark';
-        if (document.body.classList.contains('light')) return 'light';
+      if (document.body) {
+        if (document.body.classList) {
+          if (document.body.classList.contains('dark')) return 'dark';
+          if (document.body.classList.contains('light')) return 'light';
+        }
+        if (typeof getComputedStyle === 'function') {
+          try {
+            const bodyScheme = String(getComputedStyle(document.body).colorScheme || '').toLowerCase();
+            if (bodyScheme === 'dark') return 'dark';
+            if (bodyScheme === 'light') return 'light';
+          } catch {
+            // 忽略样式计算异常
+          }
+        }
       }
     }
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
@@ -301,6 +440,7 @@ import { mountTianGongPanel } from '../ui/app.ts';
       stylesCss: STYLES_CSS,
       version: VERSION,
       initialTheme: detectHostTheme(),
+      initialHostHideEmail: detectHostHideAccountEmail(),
       onUpdateStateChange: updateSidebarBadge,
       onNavigateConversation: navigateToConversation
     });
@@ -627,9 +767,15 @@ import { mountTianGongPanel } from '../ui/app.ts';
     }
 
     syncNavActiveClass();
+    syncMountedPrivacy();
     if (fallbackOpen) {
       updateOverlayBounds();
     }
+  }
+
+  function onWindowStorage() {
+    if (disposed) return;
+    syncMountedPrivacy();
   }
 
   function onWindowKeyDown(event) {
@@ -693,6 +839,7 @@ import { mountTianGongPanel } from '../ui/app.ts';
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('keydown', onWindowKeyDown);
       window.removeEventListener('resize', onWindowResize);
+      window.removeEventListener('storage', onWindowStorage);
     }
     if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
       document.removeEventListener('click', onDocumentClickCapture, true);
@@ -806,19 +953,26 @@ import { mountTianGongPanel } from '../ui/app.ts';
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('keydown', onWindowKeyDown);
     window.addEventListener('resize', onWindowResize);
+    window.addEventListener('storage', onWindowStorage);
   }
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('click', onDocumentClickCapture, true);
   }
 
-  if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.documentElement) {
+  if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && (document.documentElement || document.body)) {
     themeObserver = new MutationObserver(() => {
       syncMountedTheme();
     });
-    themeObserver.observe(document.documentElement, {
+    const themeOpts = {
       attributes: true,
       attributeFilter: ['class', 'style', 'data-theme']
-    });
+    };
+    if (document.documentElement) {
+      themeObserver.observe(document.documentElement, themeOpts);
+    }
+    if (document.body) {
+      themeObserver.observe(document.body, themeOpts);
+    }
   }
   if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
     try {

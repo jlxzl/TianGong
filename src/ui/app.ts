@@ -25,6 +25,7 @@ export interface MountTianGongPanelOptions {
   version?: string;
   initialTab?: string;
   initialTheme?: 'light' | 'dark';
+  initialHostHideEmail?: boolean;
   onUpdateStateChange?: (updateState: any) => void;
   onNavigateConversation?: (conversationId: string) => void;
 }
@@ -32,6 +33,7 @@ export interface MountTianGongPanelOptions {
 export interface MountedTianGongPanel {
   unmount: () => void;
   setTheme: (theme: 'light' | 'dark') => void;
+  setHostHideEmail?: (hidden: boolean) => void;
   selectTab: (tabId: string) => void;
   refresh: () => Promise<void>;
   updateQuota: (quota: QuotaSnapshot | null) => void;
@@ -296,7 +298,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.11.1';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.11.2';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -466,9 +468,14 @@ let currentRoutingStats: RoutingStats = {
   updatedAt: 0
 };
 let currentCacheStats: CacheStatsSnapshot | null = null;
+let currentQuotaSnapshot: QuotaSnapshot | null = null;
 let currentQuotaHistory: QuotaHistoryPayload | null = null;
 let currentPricingInfo: PricingInfo | null = null;
 let activeQuotaAccountEmail = '';
+let hostHideEmailFromClient = Boolean(options.initialHostHideEmail);
+let hostHideEmailFromBackend = false;
+let selectedQuotaHistoryAccount = '';
+let quotaHistoryOptionValueToAccount = new Map<string, string>();
 let eventsRefreshSeq = 0;
 let currentUpdateState: any = null;
 let currentRepositoryUrl = 'https://github.com/jlxzl/TianGong';
@@ -543,15 +550,65 @@ function splitModelId(fullId: string): { baseId: string; effort: string } {
   return { baseId: fullId || 'gemini-4-hydrogen', effort: 'high' };
 }
 
-function formatAccountLabel(email: string): string {
+function sanitizeAccountEmailPrivacy(raw: unknown): 'auto' | 'mask' | 'show' {
+  if (raw === 'mask' || raw === 'show') return raw;
+  return 'auto';
+}
+
+function isAccountEmailHidden(): boolean {
+  const mode = sanitizeAccountEmailPrivacy(currentSettings?.modules?.insights?.accountEmailPrivacy);
+  if (mode === 'mask') return true;
+  if (mode === 'show') return false;
+  return Boolean(hostHideEmailFromClient || hostHideEmailFromBackend);
+}
+
+function buildMaskedAccountAliasMap(): Map<string, string> {
+  const map = new Map<string, string>();
+  const ordered: string[] = [];
+  const pushEmail = (raw: string) => {
+    const key = String(raw || '').trim().toLowerCase();
+    if (!key || map.has(key)) return;
+    ordered.push(key);
+    map.set(key, `账号 ${ordered.length}`);
+  };
+  if (Array.isArray(currentQuotaHistory?.accounts)) {
+    for (const acct of currentQuotaHistory.accounts) pushEmail(acct);
+  }
+  if (activeQuotaAccountEmail) pushEmail(activeQuotaAccountEmail);
+  if (Array.isArray(currentQuotaHistory?.cycles)) {
+    for (const c of currentQuotaHistory.cycles) {
+      if (c?.accountEmail) pushEmail(c.accountEmail);
+    }
+  }
+  return map;
+}
+
+function formatAccountLabel(email: string, aliasMap?: Map<string, string>): string {
   const clean = String(email || '').trim();
   if (!clean) return '本机默认账号';
+  if (isAccountEmailHidden()) {
+    const map = aliasMap || buildMaskedAccountAliasMap();
+    const key = clean.toLowerCase();
+    if (map.size <= 1) return '已隐藏';
+    return map.get(key) || '已隐藏';
+  }
   if (clean.length <= 28) return clean;
   const at = clean.indexOf('@');
   if (at > 12) {
     return `${clean.slice(0, 10)}...${clean.slice(at)}`;
   }
   return `${clean.slice(0, 25)}...`;
+}
+
+function applyHostHideEmail(hidden: boolean) {
+  const next = Boolean(hidden);
+  if (hostHideEmailFromClient === next) return;
+  hostHideEmailFromClient = next;
+  if (currentQuotaSnapshot !== null) {
+    renderQuota(currentQuotaSnapshot);
+  } else if (currentQuotaHistory !== null) {
+    renderQuotaHistory();
+  }
 }
 
 function formatShortDateTime(ts: number): string {
@@ -606,31 +663,51 @@ function renderQuotaHistory() {
   const allCycles = Array.isArray(history?.cycles) ? history.cycles : [];
   const knownAccounts = Array.isArray(history?.accounts) ? history.accounts : [];
   const hasLegacyCycles = allCycles.some((c) => !c.accountEmail);
+  const hideEmail = isAccountEmailHidden();
+  const aliasMap = buildMaskedAccountAliasMap();
 
-  const prevAccountVal = acctSelect.value;
+  const nextValueMap = new Map<string, string>();
   acctSelect.textContent = '';
   const optAll = document.createElement('option');
   optAll.value = '';
   optAll.textContent = knownAccounts.length > 1 ? `全部账号（${knownAccounts.length}）` : '全部账号';
   acctSelect.appendChild(optAll);
 
-  for (const acct of knownAccounts) {
+  let selectedOptionValue = '';
+  for (let i = 0; i < knownAccounts.length; i += 1) {
+    const acct = knownAccounts[i];
+    const normAcct = String(acct || '').trim().toLowerCase();
+    const optVal = hideEmail ? `__acct_idx_${i}` : normAcct;
+    nextValueMap.set(optVal, normAcct);
     const opt = document.createElement('option');
-    opt.value = acct.toLowerCase();
-    const isCurrent = Boolean(activeQuotaAccountEmail && acct.toLowerCase() === activeQuotaAccountEmail.toLowerCase());
-    opt.textContent = isCurrent ? `${formatAccountLabel(acct)}（当前）` : formatAccountLabel(acct);
+    opt.value = optVal;
+    const isCurrent = Boolean(activeQuotaAccountEmail && normAcct === activeQuotaAccountEmail.toLowerCase());
+    const labelText = hideEmail
+      ? (aliasMap.get(normAcct) || `账号 ${i + 1}`)
+      : formatAccountLabel(acct, aliasMap);
+    opt.textContent = isCurrent ? `${labelText}（当前）` : labelText;
     acctSelect.appendChild(opt);
+    if (selectedQuotaHistoryAccount && selectedQuotaHistoryAccount === normAcct) {
+      selectedOptionValue = optVal;
+    }
   }
   if (hasLegacyCycles && knownAccounts.length > 0) {
     const optLegacy = document.createElement('option');
     optLegacy.value = '__legacy__';
     optLegacy.textContent = '本机默认账号（历史无邮箱记录）';
     acctSelect.appendChild(optLegacy);
+    nextValueMap.set('__legacy__', '__legacy__');
+    if (selectedQuotaHistoryAccount === '__legacy__') {
+      selectedOptionValue = '__legacy__';
+    }
   }
-  const hasPrevOption = Array.from(acctSelect.options).some((o) => o.value === prevAccountVal);
-  acctSelect.value = hasPrevOption ? prevAccountVal : '';
+  quotaHistoryOptionValueToAccount = nextValueMap;
+  acctSelect.value = selectedOptionValue;
+  if (!selectedOptionValue) {
+    selectedQuotaHistoryAccount = '';
+  }
 
-  const selectedAccount = acctSelect.value;
+  const selectedAccount = selectedQuotaHistoryAccount;
   const selectedWindow = winSelect.value;
 
   const filtered = allCycles.filter((item) => {
@@ -684,9 +761,11 @@ function renderQuotaHistory() {
     mainWin.append(winLabel, statusTag);
     const subAcct = document.createElement('div');
     subAcct.className = 'qh-cell-sub';
-    subAcct.textContent = formatAccountLabel(item.accountEmail || '');
+    subAcct.textContent = formatAccountLabel(item.accountEmail || '', aliasMap);
     if (item.accountEmail) {
-      subAcct.title = item.accountEmail;
+      subAcct.title = hideEmail
+        ? '已按隐私设置隐藏账号邮箱'
+        : item.accountEmail;
     }
     thAcctWin.append(mainWin, subAcct);
 
@@ -793,6 +872,7 @@ function renderQuotaHistory() {
 }
 
 function renderQuota(quota: QuotaSnapshot | null) {
+  currentQuotaSnapshot = quota;
   const container = $('quota-badges');
   container.textContent = '';
 
@@ -811,10 +891,17 @@ function renderQuota(quota: QuotaSnapshot | null) {
   }
 
   if (activeQuotaAccountEmail) {
+    const hideEmail = isAccountEmailHidden();
+    const aliasMap = buildMaskedAccountAliasMap();
     const acctChip = document.createElement('span');
     acctChip.className = 'quota-chip quota-account';
-    acctChip.textContent = `账号：${formatAccountLabel(activeQuotaAccountEmail)}`;
-    acctChip.title = `当前检测账号：${activeQuotaAccountEmail}\n多账号切换时自动按时间轴隔离本地消费归属，避免串号`;
+    const displayAcct = formatAccountLabel(activeQuotaAccountEmail, aliasMap);
+    acctChip.textContent = hideEmail
+      ? (aliasMap.size > 1 ? `账号：${displayAcct}（已隐藏）` : '账号：已隐藏')
+      : `账号：${displayAcct}`;
+    acctChip.title = hideEmail
+      ? '已按隐私设置隐藏账号邮箱\n多账号切换时仍自动按时间轴隔离本地消费归属，避免串号'
+      : `当前检测账号：${activeQuotaAccountEmail}\n多账号切换时自动按时间轴隔离本地消费归属，避免串号`;
     container.appendChild(acctChip);
   }
 
@@ -1137,6 +1224,8 @@ function renderSettings(settings: any) {
     ($('freshness-min') as HTMLInputElement).value = String(qg.quota.freshnessMinutes);
 
     ($('cold-breaker') as HTMLInputElement).checked = Boolean(qg.cacheProtection.coldStartBreakerEnabled);
+    const coldExemptEl = shadowRoot.getElementById('cold-exempt-automation') as HTMLInputElement | null;
+    if (coldExemptEl) coldExemptEl.checked = qg.cacheProtection.exemptAutomationColdStart !== false;
     ($('cold-ctx-k') as HTMLInputElement).value = String(Math.round(qg.cacheProtection.coldStartMinCtxTokens / 1000));
     ($('cold-idle-min') as HTMLInputElement).value = String(qg.cacheProtection.coldStartIdleMinutes);
     ($('block-dup-switch') as HTMLInputElement).checked = Boolean(qg.cacheProtection.blockDuplicateSameModelSwitch);
@@ -1218,8 +1307,16 @@ function renderSettings(settings: any) {
     ($('insights-context-jump') as HTMLInputElement).checked =
       typeof ins.contextJumpEnabled === 'boolean' ? ins.contextJumpEnabled : true;
     ($('insights-modal-shortcut') as HTMLInputElement).value = sanitizeModalShortcut(ins.contextModalShortcut);
+    const privacySel = shadowRoot.getElementById('insights-account-email-privacy') as HTMLSelectElement | null;
+    if (privacySel) privacySel.value = sanitizeAccountEmailPrivacy(ins.accountEmailPrivacy);
     setModalShortcutFeedback(DEFAULT_MODAL_SHORTCUT_HINT, false, false);
     syncInsightsRangeFromSettings(settings);
+    if (currentQuotaSnapshot !== null) {
+      renderQuota(currentQuotaSnapshot);
+    }
+    if (currentQuotaHistory !== null) {
+      renderQuotaHistory();
+    }
   } finally {
     isRendering = false;
   }
@@ -1385,6 +1482,7 @@ function collectPatchFromForm() {
         },
         cacheProtection: {
           coldStartBreakerEnabled: checked('cold-breaker'),
+          exemptAutomationColdStart: (shadowRoot.getElementById('cold-exempt-automation') as HTMLInputElement | null)?.checked ?? true,
           coldStartMinCtxTokens: Math.round(
             num('cold-ctx-k', Math.round((curQg?.cacheProtection?.coldStartMinCtxTokens ?? 150000) / 1000)) * 1000
           ),
@@ -1453,6 +1551,9 @@ function collectPatchFromForm() {
         contextModalShortcut: sanitizeModalShortcut(
           ($('insights-modal-shortcut') as HTMLInputElement).value,
           getSavedModalShortcut()
+        ),
+        accountEmailPrivacy: sanitizeAccountEmailPrivacy(
+          (shadowRoot.getElementById('insights-account-email-privacy') as HTMLSelectElement | null)?.value
         )
       }
     }
@@ -1704,6 +1805,9 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
   if (typeof sc.dataDir === 'string' && sc.dataDir) {
     const dataDirEl = shadowRoot.getElementById('about-data-dir');
     if (dataDirEl) dataDirEl.textContent = sc.dataDir;
+  }
+  if (sc.hostPrivacy && typeof sc.hostPrivacy === 'object') {
+    hostHideEmailFromBackend = Boolean(sc.hostPrivacy.hideAccountEmail);
   }
   if (sc.catalog) currentCatalog = sc.catalog;
   if (sc.settings) renderSettings(sc.settings);
@@ -3457,7 +3561,12 @@ $('server-logs-dialog').addEventListener('close', () => {
 
 $('filter-event').addEventListener('change', renderEvents);
 $('filter-action').addEventListener('change', renderEvents);
-$('quota-history-account').addEventListener('change', renderQuotaHistory);
+$('quota-history-account').addEventListener('change', () => {
+  const acctSelect = $('quota-history-account') as HTMLSelectElement;
+  const rawVal = acctSelect.value;
+  selectedQuotaHistoryAccount = rawVal ? (quotaHistoryOptionValueToAccount.get(rawVal) ?? rawVal) : '';
+  renderQuotaHistory();
+});
 $('quota-history-window').addEventListener('change', renderQuotaHistory);
 $('btn-refresh').addEventListener('click', () => { void refreshAll({ forceQuota: true }); });
 
@@ -3706,6 +3815,7 @@ function hasOpenDialog(): boolean {
 return {
   unmount,
   setTheme: applyTheme,
+  setHostHideEmail: applyHostHideEmail,
   selectTab: (tabId: string) => selectTab(tabId),
   refresh: () => refreshAll({ refreshInsights: true }),
   updateQuota: (quota: QuotaSnapshot | null) => {
