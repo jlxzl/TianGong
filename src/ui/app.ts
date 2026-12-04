@@ -258,6 +258,8 @@ interface CapabilitiesSnapshot {
     coldStartIdleMinutes: number;
     autoReviewLoopEnabled: boolean;
     stopGateRequireReview: boolean;
+    liveVerificationEnabled?: boolean;
+    liveVerifyStopGateEnabled?: boolean;
     escalationRetryLimit: number;
     singleSession5hPct: number;
     swarm5hSoftPct: number;
@@ -298,7 +300,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.11.4';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.12.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -318,6 +320,7 @@ const RULE_LABELS: Record<string, string> = {
   quota_child_brake: '子会话低配额紧急刹车',
   quota_child_soft_brake: '子会话低配额预警刹车',
   stop_require_review_loop: '未审查防偷懒门禁',
+  stop_require_live_verification: '实机验证防偷懒门禁',
   swarm_plan_drift_remind: 'Swarm 蜂巢计划漂移提醒',
   relay_should_handoff: '阶段接力换棒提醒',
   relay_stop_require_handoff: '阶段接力防忘拉兜底',
@@ -1250,6 +1253,10 @@ function renderSettings(settings: any) {
     }
     researchSel.value = qg.modelRouting.researchSubagentModel;
 
+    const lv = qg.liveVerification || {};
+    ($('live-verify-enabled') as HTMLInputElement).checked = lv.enabled !== false;
+    ($('live-verify-stop-gate') as HTMLInputElement).checked = lv.stopGateEnabled !== false;
+
     ($('auto-review-loop') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.autoReviewLoopEnabled);
     ($('stop-gate') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.stopGateRequireReview);
     ($('plan-drift-remind') as HTMLInputElement).checked = qg.swarmWorkflow.planDriftReminderEnabled !== false;
@@ -1508,6 +1515,10 @@ function collectPatchFromForm() {
           escalationRetryLimit: num('escalation-limit', curQg?.swarmWorkflow?.escalationRetryLimit ?? 2),
           planDriftReminderEnabled: checked('plan-drift-remind'),
           planDriftMinMissingWorkers: num('plan-drift-min', curQg?.swarmWorkflow?.planDriftMinMissingWorkers ?? 2)
+        },
+        liveVerification: {
+          enabled: checked('live-verify-enabled'),
+          stopGateEnabled: checked('live-verify-stop-gate')
         },
         sessionRelay: {
           enabled: checked('relay-enabled'),
@@ -2899,6 +2910,13 @@ function renderCapabilities(cap: CapabilitiesSnapshot) {
         g.coldStartBreakerEnabled ? `冷启动闸 ${g.coldStartMinCtxK}K/${g.coldStartIdleMinutes}m` : '冷启动闸关闭',
         g.autoReviewLoopEnabled ? `审改 LOOP 开启（升级线 ${g.escalationRetryLimit} 轮）` : '审改 LOOP 关闭'
       ];
+      if (typeof g.liveVerificationEnabled === 'boolean') {
+        parts.push(
+          g.liveVerificationEnabled
+            ? (g.liveVerifyStopGateEnabled !== false ? '实机验证兜底开启' : '实机验证仅引导')
+            : '实机验证关闭'
+        );
+      }
       flagsEl.textContent = parts.join(' · ');
     }
   }

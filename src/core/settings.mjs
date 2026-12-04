@@ -78,6 +78,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
         planDriftReminderEnabled: true,
         planDriftMinMissingWorkers: 2
       },
+      liveVerification: {
+        enabled: true,
+        stopGateEnabled: true
+      },
       sessionRelay: {
         enabled: true,
         ctxThresholdTokens: 200000,
@@ -251,6 +255,7 @@ export function sanitizeSettings(raw) {
   const mr = isPlainObject(qg.modelRouting) ? qg.modelRouting : dqg.modelRouting;
   const roles = isPlainObject(mr.roles) ? mr.roles : dqg.modelRouting.roles;
   const sw = isPlainObject(qg.swarmWorkflow) ? qg.swarmWorkflow : dqg.swarmWorkflow;
+  const lv = isPlainObject(qg.liveVerification) ? qg.liveVerification : dqg.liveVerification;
   const sr = isPlainObject(qg.sessionRelay) ? qg.sessionRelay : dqg.sessionRelay;
 
   const readOnlyTypes = Array.isArray(mr.readOnlySubagentTypes)
@@ -326,6 +331,10 @@ export function sanitizeSettings(raw) {
           escalationRetryLimit: clampNumber(sw.escalationRetryLimit, dqg.swarmWorkflow.escalationRetryLimit, 1, 10, true),
           planDriftReminderEnabled: toBool(sw.planDriftReminderEnabled, dqg.swarmWorkflow.planDriftReminderEnabled),
           planDriftMinMissingWorkers: clampNumber(sw.planDriftMinMissingWorkers, dqg.swarmWorkflow.planDriftMinMissingWorkers, 1, 20, true)
+        },
+        liveVerification: {
+          enabled: toBool(lv.enabled, dqg.liveVerification.enabled),
+          stopGateEnabled: toBool(lv.stopGateEnabled, dqg.liveVerification.stopGateEnabled)
         },
         sessionRelay: {
           enabled: toBool(sr.enabled, dqg.sessionRelay.enabled),

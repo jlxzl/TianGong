@@ -838,6 +838,29 @@
                         </div>
                       </fieldset>
 
+                      <!-- 实机流程验证护卫 -->
+                      <fieldset class="card card-wide" id="fs-live-verification">
+                        <legend>实机流程验证护卫</legend>
+
+                        <div class="workflow-grid">
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="live-verify-enabled">启用实机流程验证护卫（<code>SessionStart</code> 规范注入）</label>
+                              <span class="hint">新会话自动注入「构建/单测通过 ≠ 真实流程生效，须从真实入口实机验证」约定（不改常驻规则文件，零 Prompt Cache 影响）</span>
+                            </div>
+                            <input id="live-verify-enabled" name="liveVerification.enabled" type="checkbox" switch>
+                          </div>
+
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="live-verify-stop-gate">启用 <code>Stop</code> 实机验证防偷懒兜底门禁</label>
+                              <span class="hint">修改实质源码后若未运行或仅跑构建/单测即拟收尾，自动拦截 1 次促其走通真实入口（纯问答/文档/子会话/定时自动化/低配额自动豁免，逃生口 <code>#skip-verify</code>）</span>
+                            </div>
+                            <input id="live-verify-stop-gate" name="liveVerification.stopGateEnabled" type="checkbox" switch>
+                          </div>
+                        </div>
+                      </fieldset>
+
                       <!-- Swarm 自动审改 LOOP -->
                       <fieldset class="card card-wide" id="fs-workflow">
                         <legend>Swarm 自动审改 LOOP</legend>

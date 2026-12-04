@@ -12,6 +12,7 @@ import { getConversationHierarchy, getSwarmChildren, readQuotaSamples } from '..
 import { appendEvent } from '../../core/events.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
 import { getCustomSubagentTypes, hasEscapeHatch, isConversationInWindDown } from './helpers.mjs';
+import { evaluateLiveVerificationStopGate } from './live-verification-guard.mjs';
 import { evaluateRelayStopGate } from './relay-guard.mjs';
 
 export function handleStop(payload, ctx) {
@@ -20,8 +21,9 @@ export function handleStop(payload, ctx) {
   if (!settings?.enabled || !qg?.enabled) return {};
 
   const reviewGateEnabled = Boolean(qg.swarmWorkflow?.autoReviewLoopEnabled && qg.swarmWorkflow?.stopGateRequireReview);
+  const liveVerifyGateEnabled = Boolean(qg.liveVerification?.enabled !== false && qg.liveVerification?.stopGateEnabled !== false);
   const relayGateEnabled = Boolean(qg.sessionRelay?.enabled);
-  if (!reviewGateEnabled && !relayGateEnabled) {
+  if (!reviewGateEnabled && !liveVerifyGateEnabled && !relayGateEnabled) {
     return {};
   }
 
@@ -68,10 +70,18 @@ export function handleStop(payload, ctx) {
   }
 
   // 门禁 1：Swarm 未审查防偷懒兜底
+  let cachedSwarmChildren = null;
+  const getChildren = () => {
+    if (!cachedSwarmChildren) {
+      const customSubagentNames = getCustomSubagentTypes([conversationId], { dataDir, now });
+      cachedSwarmChildren = getSwarmChildren(conversationId, { appDataDir, customSubagentNames });
+    }
+    return cachedSwarmChildren;
+  };
+
   if (reviewGateEnabled && !hasEscapeHatch(lastUserInput, '#skip-review')) {
     // 查询本会话派出的 Swarm worker（已自动排除内置及运行期登记的自定义子代理）
-    const customSubagentNames = getCustomSubagentTypes([conversationId], { dataDir, now });
-    const children = getSwarmChildren(conversationId, { appDataDir, customSubagentNames });
+    const children = getChildren();
     if (
       children.hasNonMonitorWorker &&
       children.runningNonMonitorWorkers.length === 0 &&
@@ -105,7 +115,16 @@ export function handleStop(payload, ctx) {
     }
   }
 
-  // 门禁 2：长任务阶段接力防忘拉兜底（仅对显式绑定接力的会话生效）
+  // 门禁 2：实机流程验证防偷懒兜底（修改实质源码后未运行或仅跑构建/单测时提醒 1 次；若有在途业务 worker 正在运行则避让）
+  if (liveVerifyGateEnabled) {
+    const children = getChildren();
+    if ((children.runningNonMonitorWorkers || []).length === 0) {
+      const liveStop = evaluateLiveVerificationStopGate(payload, ctx, { getHierarchy });
+      if (liveStop) return liveStop;
+    }
+  }
+
+  // 门禁 3：长任务阶段接力防忘拉兜底（仅对显式绑定接力的会话生效）
   if (relayGateEnabled) {
     const relayStop = evaluateRelayStopGate(payload, ctx, { getHierarchy });
     if (relayStop) return relayStop;

@@ -1,5 +1,16 @@
 # 更新日志（Changelog）
 
+## v0.12.0（2026-12-04）
+
+### 新增「实机流程验证护卫」：事前规范引导与 `Stop` 防偷懒兜底闭环
+- **新会话实时规范引导（零缓存破坏）**：在 `src/core/settings.mjs` 的 `quotaGuard` 下新增独立配置组 `liveVerification`（`enabled` 与 `stopGateEnabled` 默认开启），通过 `SessionStart` 实时配置表向新会话注入「构建/单测通过 ≠ 真实流程生效」约定——凡修改实质代码（含纯逻辑、算法、脚本、配置与界面），收口前均须从真实入口用贴近真实的数据走通完整流程并核对实际输出、状态变化或日志；受环境限制确实无法实机时明确回报未验证边界，禁止以单测冒充已实测。
+- **低开销 `Stop` 实机验证兜底门禁**：新增 `src/modules/quota-guard/live-verification-guard.mjs` 并接入 `Stop` 钩子（零高频 `PostToolUse` 进程开销，优先级位于 Swarm 未审查门禁之后、阶段接力门禁之前）。仅在顶层非自动化主会话正常结束（`NO_TOOL_CALL` 且 `fullyIdle`）时，按需读取 `transcript.jsonl` 尾部并自动联动同目录 `transcript_full.jsonl` 还原被截断的超长工具参数（无完整版时支持截断前缀解包与 `GENERIC` 编辑结果摘要双重兜底），精准分析当前轮最新用户消息之后的行为轨迹：
+  - **实质源码过滤**：精确区分业务代码与工程配置，自动排除纯文档（`.md`/`.txt`）、图片/静态资源、锁文件、纯测试文件、Artifact 脑区与系统临时目录；
+  - **高置信度命令与工具分类**：明确区分日常非验证命令（`git` / 文件查询 / 依赖安装等，忽略不误放行）、纯静态检查/构建/单元测试（`npm run build`、`npm test`、`node --test`、`tsc`、`vitest`、`dotnet build/test`、`pytest`、`cargo test` 等，含 `cmd /c`、`pwsh -Command` 壳包装剥离）与真实入口实机验证（真实 CLI/脚本执行、接口探测、`dev_server_start` / `dev_server_logs`、`browser` 子代理、E2E/集成/冒烟测试等）；
+  - **改后重验与防死循环护栏**：若最后一次修改实质源码后未执行任何验证或仅跑了构建/单测，拦截 1 次（`decision: "continue"`）提醒补做实机流程验证并写入 `stop_require_live_verification` 审计事件；复用 `!continuationActive` + `executionNum === 0` + 按最新源码写入位点锚定的持久化去重键，同一批改动最多提醒 1 次，自动豁免 Swarm Worker/子代理、运行中业务 Worker 等待态、定时自动化与低配额收尾态，支持逃生口 `#skip-verify`。
+- **控制台独立设置卡片与守护能力总览联动**：在左侧栏天工控制台「设置 › Agent 守卫与编排」新增「实机流程验证护卫」独立卡片（可分别开关会话规范引导与 `Stop` 兜底门禁）；同步更新 `src/core/runtime-overview.mjs` 与「守护与能力」总览摘要、Hooks 生效态计算及审计事件中文规则标签（`实机验证防偷懒门禁`）。
+- **零 Prompt Cache 影响**：本次未改动 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter、`mcp_config.json` 与 MCP 对外工具清单，对现存活跃会话前缀缓存零影响；版本保持 `0.x` 同主版本号，支持存量客户端在全部会话空闲时自动静默热更新（或随时通过面板手动更新）。
+
 ## v0.11.4（2026-12-04）
 
 ### 左侧栏「天工」导航入口竖向排列与视觉对齐修复

@@ -169,7 +169,7 @@ test('runtime-overview: buildCapabilitiesSnapshot 读取真实插件规则、技
   assert.ok(cap.skills.some((s) => s.id === 'resume' && s.description.length > 10));
   assert.ok(cap.skills.some((s) => s.id === 'relay' && s.description.length > 10));
 
-  // Minor-4 回归：仅关 stopGateRequireReview 时 Stop 因阶段接力仍生效；同时关掉两者后仅 Stop Hook 为非生效态
+  // Minor-4 回归：仅关 stopGateRequireReview 时 Stop 因实机验证与阶段接力仍生效；全关后仅 Stop Hook 为非生效态
   const reviewOnlyOff = cloneDefaults();
   reviewOnlyOff.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
   assert.equal(
@@ -177,8 +177,17 @@ test('runtime-overview: buildCapabilitiesSnapshot 读取真实插件规则、技
     true
   );
 
+  const reviewAndRelayOff = cloneDefaults();
+  reviewAndRelayOff.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
+  reviewAndRelayOff.modules.quotaGuard.sessionRelay.enabled = false;
+  assert.equal(
+    buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: reviewAndRelayOff }).hooks.find((h) => h.event === 'Stop').active,
+    true
+  );
+
   const stopOffSettings = cloneDefaults();
   stopOffSettings.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
+  stopOffSettings.modules.quotaGuard.liveVerification.stopGateEnabled = false;
   stopOffSettings.modules.quotaGuard.sessionRelay.enabled = false;
   const stopOffCap = buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: stopOffSettings });
   const stopHook = stopOffCap.hooks.find((h) => h.event === 'Stop');

@@ -119,12 +119,19 @@ export function formatRoleTableText(settings) {
   const qg = settings.modules.quotaGuard;
   const r = qg.modelRouting.roles;
   const sw = qg.swarmWorkflow;
+  const lv = qg.liveVerification;
   const lines = [
     '【天工实时配置表】Swarm 各角色模型与编排策略（以本表为准，勿硬编码）：',
     `- L1攻坚: ${r.l1Core} | 代码审查员: ${r.codeReviewer} | 视觉审查员: ${r.visualReviewer}`,
     `- L2实施: ${r.l2Worker} | Fixer: ${r.fixer} | monitor: ${r.monitor}`,
     `- 自动审改LOOP: ${sw.autoReviewLoopEnabled ? '开启（清零退出·不限轮数）' : '关闭'} | 同根因升级L1上限: ${sw.escalationRetryLimit} 轮`
   ];
+  if (lv?.enabled !== false) {
+    const gateNote = lv?.stopGateEnabled !== false ? '（含 Stop 兜底门禁）' : '（仅规范引导）';
+    lines.push(
+      `- 实机流程验证: 开启${gateNote}——构建/单测通过 ≠ 真实流程生效；凡修改实质代码（含纯逻辑/算法/脚本/配置与界面），收口前须从真实入口用贴近真实的数据走通完整流程并核对实际输出、状态或日志；仅环境受限无法实机时明确回报未验证边界，勿拿单测冒充实测（单次跳过 #skip-verify）`
+    );
+  }
   return lines.join('\n');
 }
 
