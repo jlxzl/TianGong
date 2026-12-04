@@ -210,79 +210,105 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  margin: 5px 4px;
-  padding: 5px 7px;
-  border-radius: 8px;
-  border: 0.5px solid var(--border, rgba(127, 127, 127, 0.22));
-  background: var(--background, #ffffff);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  padding: 4px;
+  border-top: 1px solid var(--border, rgba(127, 127, 127, 0.2));
+  background: transparent;
   color: var(--foreground, #1f2328);
   font-family: var(--font-sans, "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif);
   font-size: 12px;
-  line-height: 1.38;
+  line-height: 1.4;
 }
 .tg-ctx-ovcard-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  min-width: 0;
+  width: 100%;
+  border-radius: 8px;
 }
 .tg-ctx-ovcard-toggle {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   flex: 1 1 auto;
   min-width: 0;
-  padding: 2px 4px;
+  padding: 4px 6px 4px 8px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 8px;
   background: transparent;
-  color: inherit;
+  color: var(--foreground, #1f2328);
   font: inherit;
   text-align: left;
   cursor: pointer;
+  outline: none;
 }
-.tg-ctx-ovcard-toggle:hover {
-  background: color-mix(in srgb, var(--foreground, #1f2328) 6%, transparent);
+.tg-ctx-ovcard-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.tg-ctx-ovcard-title {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: var(--agy-fw-medium, 500);
+  color: var(--foreground, #1f2328);
+  opacity: 0.5;
+  user-select: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: opacity 150ms ease;
+}
+.tg-ctx-ovcard-pct {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 9999px;
+  font-size: 10px;
+  line-height: 1;
+  font-weight: var(--agy-fw-medium, 500);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  background: var(--border, rgba(127, 127, 127, 0.22));
+  color: var(--foreground, #1f2328);
+  opacity: 0.5;
+  transition: opacity 150ms ease;
+}
+.tg-ctx-ovcard-pct.tg-ctx-is-warn {
+  background: color-mix(in srgb, var(--warning, #d97706) 16%, transparent);
+  color: var(--warning, #d97706);
+  opacity: 0.9;
+}
+.tg-ctx-ovcard-pct.tg-ctx-is-danger {
+  background: color-mix(in srgb, var(--error, #dc2626) 16%, transparent);
+  color: var(--error, #dc2626);
+  opacity: 0.95;
 }
 .tg-ctx-ovcard-chevron {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 12px;
-  height: 12px;
   color: var(--muted-foreground, #656d76);
-  transition: transform 140ms ease;
+  opacity: 0;
+  transform: rotate(90deg);
+  transition: color 150ms ease, opacity 150ms ease, transform 150ms ease;
   flex-shrink: 0;
 }
 .tg-ctx-ovcard.tg-ctx-is-folded .tg-ctx-ovcard-chevron {
-  transform: rotate(-90deg);
+  opacity: 0.55;
+  transform: rotate(0deg);
 }
-.tg-ctx-ovcard-title-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
+.tg-ctx-ovcard-head:hover .tg-ctx-ovcard-title,
+.tg-ctx-ovcard-toggle:focus-visible .tg-ctx-ovcard-title,
+.tg-ctx-ovcard-head:hover .tg-ctx-ovcard-pct,
+.tg-ctx-ovcard-toggle:focus-visible .tg-ctx-ovcard-pct {
+  opacity: 1;
 }
-.tg-ctx-ovcard-title {
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.tg-ctx-ovcard-pct {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 6px;
-  border-radius: 9999px;
-  font-size: 10.5px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  background: color-mix(in srgb, var(--primary, #2563eb) 14%, transparent);
-  color: var(--primary, #2563eb);
+.tg-ctx-ovcard-head:hover .tg-ctx-ovcard-chevron,
+.tg-ctx-ovcard-toggle:focus-visible .tg-ctx-ovcard-chevron {
+  opacity: 1;
+  color: var(--secondary-foreground, var(--foreground, #1f2328));
 }
 .tg-ctx-ovcard-drop-dot {
   display: inline-block;
@@ -296,7 +322,20 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  padding-right: 4px;
   flex-shrink: 0;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+.tg-ctx-ovcard:hover .tg-ctx-ovcard-head-actions,
+.tg-ctx-ovcard:focus-within .tg-ctx-ovcard-head-actions {
+  opacity: 1;
+}
+@media (hover: none) {
+  .tg-ctx-ovcard-chevron,
+  .tg-ctx-ovcard-head-actions {
+    opacity: 0.7;
+  }
 }
 .tg-ctx-ovcard-icon-btn {
   display: inline-flex;
@@ -310,48 +349,60 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   background: transparent;
   color: var(--muted-foreground, #656d76);
   cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
 }
 .tg-ctx-ovcard-icon-btn:hover {
-  background: color-mix(in srgb, var(--foreground, #1f2328) 8%, transparent);
+  background: var(--secondary, rgba(127, 127, 127, 0.14));
   color: var(--foreground, #1f2328);
 }
 .tg-ctx-ovcard-body {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding-top: 2px;
+  gap: 8px;
+  padding: 2px 8px 6px;
 }
 .tg-ctx-ovcard-state {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--muted-foreground, #656d76);
-  padding: 4px 2px;
+  padding: 4px 0;
 }
 .tg-ctx-ovcard-meter {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
 }
 .tg-ctx-ovcard-meter-row {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
-  gap: 6px;
-  font-size: 11px;
+  gap: 8px;
 }
 .tg-ctx-ovcard-meter-label {
-  color: var(--muted-foreground, #656d76);
+  font-size: 12.5px;
+  font-weight: var(--agy-fw-medium, 500);
+  color: var(--foreground, #1f2328);
+  font-variant-numeric: tabular-nums;
 }
 .tg-ctx-ovcard-meter-val {
-  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
-  font-weight: 600;
+  font-size: 11.5px;
+  color: var(--muted-foreground, #656d76);
   font-variant-numeric: tabular-nums;
 }
 .tg-ctx-ovcard-track {
+  display: flex;
+  align-items: stretch;
+  gap: 1px;
   width: 100%;
-  height: 6px;
+  height: 4px;
   border-radius: 9999px;
-  background: color-mix(in srgb, var(--border, rgba(127, 127, 127, 0.25)) 55%, transparent);
+  background: color-mix(in srgb, var(--foreground, #1f2328) 10%, transparent);
   overflow: hidden;
+}
+.tg-ctx-ovcard-seg {
+  height: 100%;
+  min-width: 2px;
+  border-radius: 1px;
+  flex-shrink: 1;
 }
 .tg-ctx-ovcard-fill {
   height: 100%;
@@ -365,188 +416,148 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
 .tg-ctx-ovcard-fill.tg-ctx-is-danger {
   background: var(--error, #dc2626);
 }
-.tg-ctx-ovcard-metrics {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
-}
-.tg-ctx-ovcard-metric {
+.tg-ctx-ovcard-group {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  padding: 3px 5px;
-  border-radius: 5px;
-  border: 0.5px solid var(--border, rgba(127, 127, 127, 0.18));
-  background: color-mix(in srgb, var(--secondary, rgba(127, 127, 127, 0.08)) 42%, var(--background, #ffffff));
-  min-width: 0;
+  gap: 2px;
 }
-.tg-ctx-ovcard-metric-k {
-  font-size: 9.5px;
-  color: var(--muted-foreground, #656d76);
+.tg-ctx-ovcard-group + .tg-ctx-ovcard-group {
+  margin-top: 2px;
+}
+.tg-ctx-ovcard-seg-row {
+  display: grid;
+  grid-template-columns: 9px minmax(0, 1fr) auto 44px;
+  align-items: center;
+  column-gap: 7px;
+  width: 100%;
+  padding: 2px 2px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+}
+.tg-ctx-ovcard-seg-row.tg-ctx-is-clickable {
+  cursor: pointer;
+}
+.tg-ctx-ovcard-seg-row.tg-ctx-is-clickable:hover {
+  background: var(--secondary, rgba(127, 127, 127, 0.1));
+}
+.tg-ctx-ovcard-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--foreground, #1f2328) 22%, transparent);
+}
+.tg-ctx-ovcard-swatch.tg-ctx-tone-blue { background: #3b6fd8; }
+.tg-ctx-ovcard-swatch.tg-ctx-tone-cyan { background: #d96b38; }
+.tg-ctx-ovcard-swatch.tg-ctx-tone-emerald { background: #3b9d6e; }
+.tg-ctx-ovcard-swatch.tg-ctx-tone-slate { background: #d99b26; }
+.tg-ctx-ovcard-swatch.tg-ctx-tone-violet { background: #d16b9a; }
+.tg-ctx-ovcard-swatch.tg-ctx-tone-indigo { background: #3a7d34; }
+.tg-ctx-ovcard-swatch.tg-ctx-tone-purple { background: #8b5cf6; }
+.tg-ctx-ovcard-swatch.tg-ctx-tone-amber { background: #ca8a04; }
+.tg-ctx-ovcard-swatch.tg-ctx-tone-rose { background: #e11d48; }
+.tg-ctx-ovcard-swatch.tg-ctx-tone-muted { background: color-mix(in srgb, var(--foreground, #1f2328) 16%, transparent); }
+.tg-ctx-ovcard-swatch.tg-ctx-tone-soft { background: color-mix(in srgb, var(--foreground, #1f2328) 28%, transparent); }
+.tg-ctx-ovcard-swatch.tg-ctx-tone-danger { background: var(--error, #dc2626); }
+.tg-ctx-ovcard-seg.tg-ctx-tone-blue { background: #3b6fd8; }
+.tg-ctx-ovcard-seg.tg-ctx-tone-cyan { background: #d96b38; }
+.tg-ctx-ovcard-seg.tg-ctx-tone-emerald { background: #3b9d6e; }
+.tg-ctx-ovcard-seg.tg-ctx-tone-slate { background: #d99b26; }
+.tg-ctx-ovcard-seg.tg-ctx-tone-violet { background: #d16b9a; }
+.tg-ctx-ovcard-seg.tg-ctx-tone-indigo { background: #3a7d34; }
+.tg-ctx-ovcard-seg.tg-ctx-tone-purple { background: #8b5cf6; }
+.tg-ctx-ovcard-seg.tg-ctx-tone-amber { background: #ca8a04; }
+.tg-ctx-ovcard-seg.tg-ctx-tone-rose { background: #e11d48; }
+.tg-ctx-ovcard-seg-label {
+  color: var(--secondary-foreground, var(--foreground, #1f2328));
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.tg-ctx-ovcard-metric-v {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  font-weight: 600;
+.tg-ctx-ovcard-seg-label.tg-ctx-has-detail {
+  text-decoration: underline dotted color-mix(in srgb, var(--muted-foreground, #656d76) 70%, transparent);
+  text-underline-offset: 3px;
+}
+.tg-ctx-ovcard-seg-tokens {
+  color: var(--muted-foreground, #656d76);
+  text-align: right;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-.tg-ctx-ovcard-metric-v.tg-ctx-is-danger {
-  color: var(--error, #dc2626);
+.tg-ctx-ovcard-seg-pct {
+  color: var(--foreground, #1f2328);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-.tg-ctx-ovcard-spark {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 4px 5px;
-  border-radius: 5px;
-  border: 0.5px solid var(--border, rgba(127, 127, 127, 0.18));
-  background: color-mix(in srgb, var(--secondary, rgba(127, 127, 127, 0.06)) 35%, var(--background, #ffffff));
-}
-.tg-ctx-ovcard-spark-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  font-size: 10.5px;
+.tg-ctx-ovcard-seg-pct.tg-ctx-is-muted {
   color: var(--muted-foreground, #656d76);
 }
-.tg-ctx-ovcard-spark-label {
+.tg-ctx-ovcard-seg-pct.tg-ctx-is-danger {
+  color: var(--error, #dc2626);
   font-weight: 500;
 }
-.tg-ctx-ovcard-spark-legend {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.tg-ctx-ovcard-legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  font-size: 10px;
-}
-.tg-ctx-ovcard-legend-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 9999px;
-  background: var(--primary, #2563eb);
-}
-.tg-ctx-ovcard-legend-dot.tg-ctx-is-drop {
-  background: var(--error, #dc2626);
-}
-.tg-ctx-ovcard-legend-dot.tg-ctx-is-compact {
-  background: var(--warning, #d97706);
-}
-.tg-ctx-ovcard-bars {
-  display: flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 24px;
-  padding-top: 3px;
-}
-.tg-ctx-ovcard-bar {
-  position: relative;
-  flex: 1 1 0;
-  min-width: 4px;
-  height: 100%;
-  padding: 0;
-  border: 0;
-  background: transparent;
+.tg-ctx-ovcard-quick {
   display: flex;
   flex-direction: column;
-  align-items: center;
-  justify-content: flex-end;
-  cursor: pointer;
-}
-.tg-ctx-ovcard-bar-col {
-  width: 100%;
-  min-height: 3px;
-  border-radius: 2px 2px 0 0;
-  background: color-mix(in srgb, var(--primary, #2563eb) 72%, transparent);
-}
-.tg-ctx-ovcard-bar:hover .tg-ctx-ovcard-bar-col {
-  background: var(--primary, #2563eb);
-}
-.tg-ctx-ovcard-bar.tg-ctx-is-drop .tg-ctx-ovcard-bar-col {
-  background: color-mix(in srgb, var(--error, #dc2626) 82%, transparent);
-}
-.tg-ctx-ovcard-bar.tg-ctx-is-compact .tg-ctx-ovcard-bar-col {
-  background: color-mix(in srgb, var(--warning, #d97706) 82%, transparent);
-}
-.tg-ctx-ovcard-bar-mark {
-  position: absolute;
-  top: 0;
-  width: 4px;
-  height: 4px;
-  border-radius: 9999px;
-}
-.tg-ctx-ovcard-bar-mark.tg-ctx-is-drop {
-  background: var(--error, #dc2626);
-}
-.tg-ctx-ovcard-bar-mark.tg-ctx-is-compact {
-  background: var(--warning, #d97706);
-}
-.tg-ctx-ovcard-quick {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px;
+  gap: 1px;
+  padding-top: 2px;
 }
 .tg-ctx-ovcard-quick-btn {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
-  padding: 3px 6px;
-  border-radius: 5px;
-  border: 0.5px solid var(--border, rgba(127, 127, 127, 0.2));
-  background: var(--background, #ffffff);
+  gap: 6px;
+  width: 100%;
+  min-height: 24px;
+  padding: 2px 4px 2px 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
   color: var(--foreground, #1f2328);
   font: inherit;
-  font-size: 10.5px;
+  font-size: 12px;
   cursor: pointer;
+  transition: background 120ms ease;
 }
 .tg-ctx-ovcard-quick-btn:hover:not(:disabled) {
-  border-color: var(--primary, #2563eb);
-  background: color-mix(in srgb, var(--primary, #2563eb) 7%, var(--background, #ffffff));
+  background: var(--secondary, rgba(127, 127, 127, 0.1));
 }
 .tg-ctx-ovcard-quick-btn:disabled {
-  opacity: 0.45;
+  opacity: 0.42;
   cursor: not-allowed;
 }
-.tg-ctx-ovcard-quick-label {
-  color: var(--muted-foreground, #656d76);
+.tg-ctx-ovcard-quick-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
-.tg-ctx-ovcard-quick-count {
-  font-family: var(--font-mono, ui-monospace, Consolas, monospace);
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-}
-.tg-ctx-ovcard-foot {
-  display: flex;
-}
-.tg-ctx-ovcard-expand-btn {
-  width: 100%;
+.tg-ctx-ovcard-quick-arrow {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  min-height: 24px;
-  padding: 3px 8px;
-  border-radius: 6px;
-  border: 0.5px solid color-mix(in srgb, var(--primary, #2563eb) 42%, var(--border, rgba(127, 127, 127, 0.25)));
-  background: color-mix(in srgb, var(--primary, #2563eb) 9%, var(--background, #ffffff));
-  color: var(--primary, #2563eb);
-  font: inherit;
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
+  width: 12px;
+  height: 12px;
+  color: var(--muted-foreground, #656d76);
+  flex-shrink: 0;
 }
-.tg-ctx-ovcard-expand-btn:hover {
-  background: color-mix(in srgb, var(--primary, #2563eb) 16%, var(--background, #ffffff));
+.tg-ctx-ovcard-quick-label {
+  color: var(--secondary-foreground, var(--foreground, #1f2328));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tg-ctx-ovcard-quick-count {
+  color: var(--muted-foreground, #656d76);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .tg-ctx-jump-btn {
   display: inline-flex;
@@ -607,8 +618,8 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
 }
 .tg-ctx-ovcard-toggle:focus-visible,
 .tg-ctx-ovcard-icon-btn:focus-visible,
+.tg-ctx-ovcard-seg-row:focus-visible,
 .tg-ctx-ovcard-quick-btn:focus-visible,
-.tg-ctx-ovcard-expand-btn:focus-visible,
 .tg-ctx-jump-btn:focus-visible,
 .tg-ctx-modal-trigger:focus-visible {
   outline: 2px solid var(--ring, var(--primary, #2563eb));
@@ -1109,6 +1120,9 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       ],
       chevronDown: [
         'M4 6L8 10L12 6'
+      ],
+      chevronRight: [
+        'M6 4L10 8L6 12'
       ],
       expand: [
         'M9.5 2.5H13.5V6.5',
@@ -3988,6 +4002,24 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     }
   }
 
+  function formatOverviewTokens(raw) {
+    const n = Math.max(0, Math.round(Number(raw) || 0));
+    if (n >= 1000000) {
+      const m = n / 1000000;
+      return (m >= 10 ? Math.round(m) : Number(m.toFixed(1))) + 'M';
+    }
+    if (n >= 10000) {
+      const k = n / 1000;
+      return (k >= 100 ? Math.round(k) : Number(k.toFixed(1))) + 'k';
+    }
+    return n.toLocaleString('en-US');
+  }
+
+  function sanitizeOverviewTone(tone) {
+    const valid = new Set(['blue', 'cyan', 'emerald', 'slate', 'violet', 'indigo', 'purple', 'amber', 'rose', 'muted', 'soft', 'danger']);
+    return valid.has(tone) ? tone : 'slate';
+  }
+
   function renderOverviewCard() {
     if (!ovCardEl) return;
     const doc = getDoc();
@@ -3999,6 +4031,11 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     const found = Boolean(data && data.found);
     const usedTokens = found ? Math.max(0, Number(data.usedTokens || 0)) : 0;
     const maxTokens = found ? Math.max(0, Number(data.maxTokens || 0)) : 0;
+    const freeTokens = found
+      ? (typeof data.freeTokens === 'number' && Number.isFinite(data.freeTokens)
+          ? Math.max(0, Math.round(data.freeTokens))
+          : (maxTokens > 0 ? Math.max(0, maxTokens - usedTokens) : 0))
+      : 0;
     let fillPct = found && typeof data.fillPct === 'number' && Number.isFinite(data.fillPct)
       ? Math.min(100, Math.max(0, data.fillPct))
       : null;
@@ -4007,22 +4044,20 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     }
     const unexpectedDrops = found ? Math.max(0, Math.round(Number(data.unexpectedDrops || 0))) : 0;
 
-    // 标题栏与折叠按钮
+    // 原生风格分区标题栏（对齐 Overview 内「服务器 / Skills Used」区块）
     const head = makeEl('div', 'tg-ctx-ovcard-head');
     const toggleBtn = makeEl('button', 'tg-ctx-ovcard-toggle');
     toggleBtn.type = 'button';
     toggleBtn.setAttribute('data-tg-ovcard-action', 'toggle');
     toggleBtn.setAttribute('aria-expanded', ovCardFolded ? 'false' : 'true');
 
-    const chevronWrap = makeEl('span', 'tg-ctx-ovcard-chevron');
-    const chevronSvg = makeSvgIcon('chevronDown', 12);
-    if (chevronSvg) chevronWrap.appendChild(chevronSvg);
-    toggleBtn.appendChild(chevronWrap);
-
     const titleWrap = makeEl('span', 'tg-ctx-ovcard-title-wrap');
-    titleWrap.appendChild(makeEl('span', 'tg-ctx-ovcard-title', '上下文概览'));
+    titleWrap.appendChild(makeEl('span', 'tg-ctx-ovcard-title', '上下文'));
     const pctText = fillPct !== null ? Math.round(fillPct) + '%' : '--';
-    titleWrap.appendChild(makeEl('span', 'tg-ctx-ovcard-pct', pctText));
+    const pctTone = fillPct !== null && fillPct >= 88
+      ? ' tg-ctx-is-danger'
+      : (fillPct !== null && fillPct >= 72 ? ' tg-ctx-is-warn' : '');
+    titleWrap.appendChild(makeEl('span', 'tg-ctx-ovcard-pct' + pctTone, pctText));
     if (unexpectedDrops > 0) {
       const dropDot = makeEl('span', 'tg-ctx-ovcard-drop-dot');
       const dropTitle = '检测到 ' + unexpectedDrops + ' 次异常掉缓存';
@@ -4030,6 +4065,10 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       dropDot.setAttribute('title', dropTitle);
       titleWrap.appendChild(dropDot);
     }
+    const chevronWrap = makeEl('span', 'tg-ctx-ovcard-chevron');
+    const chevronSvg = makeSvgIcon('chevronRight', 12);
+    if (chevronSvg) chevronWrap.appendChild(chevronSvg);
+    titleWrap.appendChild(chevronWrap);
     toggleBtn.appendChild(titleWrap);
     toggleBtn.addEventListener('click', () => {
       ovCardFolded = !ovCardFolded;
@@ -4042,15 +4081,32 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     const refreshBtn = makeEl('button', 'tg-ctx-ovcard-icon-btn');
     refreshBtn.type = 'button';
     refreshBtn.setAttribute('data-tg-ovcard-action', 'refresh');
-    refreshBtn.setAttribute('aria-label', '刷新上下文概览');
-    refreshBtn.title = '刷新上下文概览';
-    refreshBtn.setAttribute('title', '刷新上下文概览');
+    refreshBtn.setAttribute('aria-label', '刷新上下文');
+    refreshBtn.title = '刷新上下文';
+    refreshBtn.setAttribute('title', '刷新上下文');
     const refreshSvg = makeSvgIcon('refresh', 12);
     if (refreshSvg) refreshBtn.appendChild(refreshSvg);
     refreshBtn.addEventListener('click', () => {
       void refreshOverviewCard();
     });
     headActions.appendChild(refreshBtn);
+
+    const expandBtn = makeEl('button', 'tg-ctx-ovcard-icon-btn');
+    expandBtn.type = 'button';
+    expandBtn.setAttribute('data-tg-ovcard-action', 'expand');
+    expandBtn.setAttribute('aria-label', '展开完整上下文视图');
+    expandBtn.title = '展开完整视图';
+    expandBtn.setAttribute('title', '展开完整视图');
+    const expIcon = makeSvgIcon('expand', 12);
+    if (expIcon) expandBtn.appendChild(expIcon);
+    expandBtn.addEventListener('click', () => {
+      if (shouldShowContextTab()) {
+        setActiveTab('context');
+      } else {
+        openContextModal({ fullView: true });
+      }
+    });
+    headActions.appendChild(expandBtn);
     head.appendChild(headActions);
     ovCardEl.appendChild(head);
 
@@ -4058,140 +4114,124 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     setElementVisible(body, !ovCardFolded, 'flex');
 
     if (ovCardLoading && !data) {
-      body.appendChild(makeEl('div', 'tg-ctx-ovcard-state', '正在加载上下文概览...'));
+      body.appendChild(makeEl('div', 'tg-ctx-ovcard-state', '正在加载上下文...'));
     } else if (ovCardError && !data) {
       body.appendChild(makeEl('div', 'tg-ctx-ovcard-state', ovCardError));
     } else if (!found) {
       body.appendChild(makeEl('div', 'tg-ctx-ovcard-state', '暂无当前会话上下文记录'));
     } else {
-      // 水位进度条
+      const segments = Array.isArray(data.segments)
+        ? data.segments.filter((s) => s && s.key !== 'free' && Number(s.tokens) > 0)
+        : [];
+      const denom = maxTokens > 0 ? Math.max(maxTokens, usedTokens) : Math.max(1, usedTokens);
+
+      // 1. 摘要水位行 + 4px 多段彩色细条
       const meter = makeEl('div', 'tg-ctx-ovcard-meter');
       const meterRow = makeEl('div', 'tg-ctx-ovcard-meter-row');
-      meterRow.appendChild(makeEl('span', 'tg-ctx-ovcard-meter-label', '上下文水位'));
-      const meterValText = (fillPct !== null ? fillPct.toFixed(1) + '%' : '--') +
-        (maxTokens > 0 ? ' (' + formatTokensShort(usedTokens) + '/' + formatTokensShort(maxTokens) + ')' : '');
-      meterRow.appendChild(makeEl('span', 'tg-ctx-ovcard-meter-val', meterValText));
+      const pctDisplay = fillPct !== null
+        ? (fillPct >= 10 || Math.abs(fillPct - Math.round(fillPct)) < 0.05
+            ? fillPct.toFixed(1).replace(/\.0$/, '')
+            : fillPct.toFixed(1)) + '%'
+        : '--';
+      meterRow.appendChild(makeEl('span', 'tg-ctx-ovcard-meter-label', '已使用 ' + pctDisplay));
+      const ratioText = maxTokens > 0
+        ? formatOverviewTokens(usedTokens) + ' / ' + formatOverviewTokens(maxTokens)
+        : formatOverviewTokens(usedTokens);
+      meterRow.appendChild(makeEl('span', 'tg-ctx-ovcard-meter-val', ratioText));
       meter.appendChild(meterRow);
 
       const track = makeEl('div', 'tg-ctx-ovcard-track');
-      const fillTone = fillPct !== null && fillPct >= 88
-        ? ' tg-ctx-is-danger'
-        : (fillPct !== null && fillPct >= 72 ? ' tg-ctx-is-warn' : '');
-      const fill = makeEl('div', 'tg-ctx-ovcard-fill' + fillTone);
-      fill.style.width = (fillPct !== null ? fillPct.toFixed(1) : '0') + '%';
-      track.appendChild(fill);
+      if (segments.length > 0 && denom > 0) {
+        for (const seg of segments) {
+          const widthPct = Math.min(100, Math.max(0.6, (Number(seg.tokens) / denom) * 100));
+          const segBar = makeEl('span', 'tg-ctx-ovcard-seg tg-ctx-tone-' + sanitizeOverviewTone(seg.tone));
+          segBar.style.width = widthPct.toFixed(2) + '%';
+          const segTip = String(seg.label || seg.key || '') + '：' + formatOverviewTokens(seg.tokens) +
+            ' (' + Number(seg.sharePct || 0).toFixed(1) + '%)';
+          segBar.title = segTip;
+          segBar.setAttribute('title', segTip);
+          track.appendChild(segBar);
+        }
+      } else {
+        const fillTone = fillPct !== null && fillPct >= 88
+          ? ' tg-ctx-is-danger'
+          : (fillPct !== null && fillPct >= 72 ? ' tg-ctx-is-warn' : '');
+        const fill = makeEl('div', 'tg-ctx-ovcard-fill' + fillTone);
+        fill.style.width = (fillPct !== null ? fillPct.toFixed(1) : '0') + '%';
+        track.appendChild(fill);
+      }
       meter.appendChild(track);
       body.appendChild(meter);
 
-      // 关键指标三栏：缓存命中率 / 预估费用 / 异常掉缓存
-      const metrics = makeEl('div', 'tg-ctx-ovcard-metrics');
+      // 2. 上下文构成明细（色块 + 名称 + Token + 占比，点击直达上下文浏览器）
+      if (segments.length > 0) {
+        const segGroup = makeEl('div', 'tg-ctx-ovcard-group');
+        for (const seg of segments) {
+          const rowBtn = makeEl('button', 'tg-ctx-ovcard-seg-row tg-ctx-is-clickable');
+          rowBtn.type = 'button';
+          rowBtn.setAttribute('data-tg-ovcard-seg', String(seg.key || ''));
+          rowBtn.appendChild(makeEl('span', 'tg-ctx-ovcard-swatch tg-ctx-tone-' + sanitizeOverviewTone(seg.tone)));
+
+          const hasDetail = Boolean(
+            (typeof seg.detail === 'string' && seg.detail) ||
+            (Array.isArray(seg.children) && seg.children.length > 0)
+          );
+          const lbl = makeEl(
+            'span',
+            hasDetail ? 'tg-ctx-ovcard-seg-label tg-ctx-has-detail' : 'tg-ctx-ovcard-seg-label',
+            String(seg.label || seg.key || '')
+          );
+          rowBtn.appendChild(lbl);
+          rowBtn.appendChild(makeEl('span', 'tg-ctx-ovcard-seg-tokens', formatOverviewTokens(seg.tokens)));
+          const shareVal = Number.isFinite(Number(seg.sharePct))
+            ? Number(seg.sharePct).toFixed(1) + '%'
+            : '--';
+          rowBtn.appendChild(makeEl('span', 'tg-ctx-ovcard-seg-pct', shareVal));
+
+          const tipParts = [];
+          if (typeof seg.detail === 'string' && seg.detail) tipParts.push(seg.detail);
+          if (Array.isArray(seg.children) && seg.children.length > 0) {
+            tipParts.push(seg.children.map((c) => c.label + ' ' + formatOverviewTokens(c.tokens)).join(' · '));
+          }
+          if (tipParts.length > 0) {
+            const tip = tipParts.join('\n');
+            rowBtn.title = tip;
+            rowBtn.setAttribute('title', tip);
+          }
+          rowBtn.addEventListener('click', () => {
+            focusStepInContext(null, 'browser');
+          });
+          segGroup.appendChild(rowBtn);
+        }
+        body.appendChild(segGroup);
+      }
+
+      // 3. 可用空间与天工补偿指标（缓存命中 / 预估费用 / 异常掉缓存）
+      const metaGroup = makeEl('div', 'tg-ctx-ovcard-group');
+      const appendMetaRow = (tone, label, valueText, rightText, rightClass) => {
+        const row = makeEl('div', 'tg-ctx-ovcard-seg-row');
+        row.appendChild(makeEl('span', 'tg-ctx-ovcard-swatch tg-ctx-tone-' + tone));
+        row.appendChild(makeEl('span', 'tg-ctx-ovcard-seg-label', label));
+        row.appendChild(makeEl('span', 'tg-ctx-ovcard-seg-tokens', valueText));
+        row.appendChild(makeEl('span', 'tg-ctx-ovcard-seg-pct' + (rightClass ? ' ' + rightClass : ''), rightText));
+        metaGroup.appendChild(row);
+      };
+
+      if (maxTokens > 0) {
+        const freePct = ((freeTokens / denom) * 100).toFixed(1) + '%';
+        appendMetaRow('muted', '可用空间', formatOverviewTokens(freeTokens), freePct, '');
+      }
       const cacheVal = typeof data.cacheHitRatePct === 'number' && Number.isFinite(data.cacheHitRatePct)
         ? data.cacheHitRatePct.toFixed(1) + '%'
         : '--';
-      const costVal = formatUsdShort(data.estimatedCostUsd);
-
-      const mCache = makeEl('div', 'tg-ctx-ovcard-metric');
-      mCache.appendChild(makeEl('span', 'tg-ctx-ovcard-metric-k', '缓存命中'));
-      mCache.appendChild(makeEl('span', 'tg-ctx-ovcard-metric-v', cacheVal));
-      metrics.appendChild(mCache);
-
-      const mCost = makeEl('div', 'tg-ctx-ovcard-metric');
-      mCost.appendChild(makeEl('span', 'tg-ctx-ovcard-metric-k', '预估费用'));
-      mCost.appendChild(makeEl('span', 'tg-ctx-ovcard-metric-v', costVal));
-      metrics.appendChild(mCost);
-
-      const mDrop = makeEl('div', 'tg-ctx-ovcard-metric');
-      mDrop.appendChild(makeEl('span', 'tg-ctx-ovcard-metric-k', '异常掉缓存'));
-      const dropValEl = makeEl(
-        'span',
-        unexpectedDrops > 0 ? 'tg-ctx-ovcard-metric-v tg-ctx-is-danger' : 'tg-ctx-ovcard-metric-v'
-      );
+      appendMetaRow('soft', '缓存命中', cacheVal, '—', 'tg-ctx-is-muted');
+      appendMetaRow('soft', '预估费用', formatUsdShort(data.estimatedCostUsd), '—', 'tg-ctx-is-muted');
       if (unexpectedDrops > 0) {
-        dropValEl.appendChild(makeEl('span', 'tg-ctx-ovcard-drop-dot'));
+        appendMetaRow('danger', '异常掉缓存', unexpectedDrops + ' 次', '异常', 'tg-ctx-is-danger');
       }
-      dropValEl.appendChild(doc.createTextNode(unexpectedDrops + ' 次'));
-      mDrop.appendChild(dropValEl);
-      metrics.appendChild(mDrop);
-      body.appendChild(metrics);
+      body.appendChild(metaGroup);
 
-      // 近 10 步微柱状图
-      const bars = Array.isArray(data.recentBars) ? data.recentBars.slice(-10) : [];
-      if (bars.length > 0) {
-        const spark = makeEl('div', 'tg-ctx-ovcard-spark');
-        const sparkHead = makeEl('div', 'tg-ctx-ovcard-spark-head');
-        sparkHead.appendChild(makeEl('span', 'tg-ctx-ovcard-spark-label', '近 ' + bars.length + ' 步微柱'));
-        const hasAnyDrop = bars.some((b) => Boolean(b && b.hasDrop));
-        const hasAnyCompact = bars.some((b) => Boolean(b && b.hasCompaction));
-        if (hasAnyDrop || hasAnyCompact) {
-          const legend = makeEl('span', 'tg-ctx-ovcard-spark-legend');
-          if (hasAnyDrop) {
-            const item = makeEl('span', 'tg-ctx-ovcard-legend-item');
-            item.appendChild(makeEl('span', 'tg-ctx-ovcard-legend-dot tg-ctx-is-drop'));
-            item.appendChild(doc.createTextNode('掉缓存'));
-            legend.appendChild(item);
-          }
-          if (hasAnyCompact) {
-            const item = makeEl('span', 'tg-ctx-ovcard-legend-item');
-            item.appendChild(makeEl('span', 'tg-ctx-ovcard-legend-dot tg-ctx-is-compact'));
-            item.appendChild(doc.createTextNode('压缩'));
-            legend.appendChild(item);
-          }
-          sparkHead.appendChild(legend);
-        }
-        spark.appendChild(sparkHead);
-
-        const barsRow = makeEl('div', 'tg-ctx-ovcard-bars');
-        let maxBarTokens = 1;
-        for (const b of bars) {
-          const t = Number(b && b.totalTokens ? b.totalTokens : 0);
-          if (Number.isFinite(t) && t > maxBarTokens) maxBarTokens = t;
-        }
-        for (const b of bars) {
-          const barBtn = makeEl(
-            'button',
-            'tg-ctx-ovcard-bar' +
-              (b && b.hasDrop ? ' tg-ctx-is-drop' : '') +
-              (b && b.hasCompaction ? ' tg-ctx-is-compact' : '')
-          );
-          barBtn.type = 'button';
-          const tot = Math.max(0, Number(b && b.totalTokens ? b.totalTokens : 0));
-          const pctH = Math.max(12, Math.round((tot / maxBarTokens) * 100));
-          const col = makeEl('span', 'tg-ctx-ovcard-bar-col');
-          col.style.height = pctH + '%';
-          if (b && b.hasDrop) {
-            barBtn.appendChild(makeEl('span', 'tg-ctx-ovcard-bar-mark tg-ctx-is-drop'));
-          } else if (b && b.hasCompaction) {
-            barBtn.appendChild(makeEl('span', 'tg-ctx-ovcard-bar-mark tg-ctx-is-compact'));
-          }
-          barBtn.appendChild(col);
-          const turnTitleLabel = (b && typeof b.turnIndex === 'number' && Number.isFinite(b.turnIndex) && b.turnIndex > 0)
-            ? 'Turn ' + Math.round(b.turnIndex)
-            : ((b && typeof b.stepIndex === 'number' && Number.isInteger(b.stepIndex) && b.stepIndex >= 0)
-                ? 'Step #' + b.stepIndex
-                : 'Turn 1');
-          const barTitle = turnTitleLabel +
-            ' · ' + formatTokensShort(tot) +
-            (b && b.hasDrop ? ' · 掉缓存' : '') +
-            (b && b.hasCompaction ? ' · 压缩' : '');
-          barBtn.title = barTitle;
-          barBtn.setAttribute('title', barTitle);
-          if (b && typeof b.stepIndex === 'number' && Number.isInteger(b.stepIndex) && b.stepIndex >= 0) {
-            barBtn.setAttribute('data-tg-bar-step', String(b.stepIndex));
-            barBtn.addEventListener('click', () => {
-              focusStepInContext(b.stepIndex, 'browser');
-            });
-          } else {
-            barBtn.addEventListener('click', () => {
-              focusStepInContext(null, 'browser');
-            });
-          }
-          barsRow.appendChild(barBtn);
-        }
-        spark.appendChild(barsRow);
-        body.appendChild(spark);
-      }
-
-      // 4 个语义快捷计数按钮：工具 -> browser，命令 -> commands，技能 -> events，子代理 -> 编队 Tab
+      // 4. 原生 `>` 语义快捷行：工具 -> browser，命令 -> commands，技能 -> events，子代理 -> 编队 Tab
       const counts = data.counts && typeof data.counts === 'object' ? data.counts : {};
       const subCount = Math.max(0, Math.round(Number(counts.subagents || 0)));
       const subDisabled = settingsState.fleetTabVisibility === 'hidden' ||
@@ -4199,7 +4239,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       const subDisabledTitle = settingsState.fleetTabVisibility === 'hidden'
         ? '当前已隐藏编队视图'
         : (subDisabled ? '当前会话暂无子代理' : '');
-      const quickGrid = makeEl('div', 'tg-ctx-ovcard-quick');
+      const quickList = makeEl('div', 'tg-ctx-ovcard-quick');
       const quickDefs = [
         {
           key: 'tools',
@@ -4247,31 +4287,19 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
           btn.title = q.title;
           btn.setAttribute('title', q.title);
         }
-        btn.appendChild(makeEl('span', 'tg-ctx-ovcard-quick-label', q.label));
+        const left = makeEl('span', 'tg-ctx-ovcard-quick-left');
+        const arrowWrap = makeEl('span', 'tg-ctx-ovcard-quick-arrow');
+        const arrowSvg = makeSvgIcon('chevronRight', 11);
+        if (arrowSvg) arrowWrap.appendChild(arrowSvg);
+        left.appendChild(arrowWrap);
+        left.appendChild(makeEl('span', 'tg-ctx-ovcard-quick-label', q.label));
+        btn.appendChild(left);
         btn.appendChild(makeEl('span', 'tg-ctx-ovcard-quick-count', String(q.count)));
         btn.addEventListener('click', q.onClick);
-        quickGrid.appendChild(btn);
+        quickList.appendChild(btn);
       }
-      body.appendChild(quickGrid);
+      body.appendChild(quickList);
     }
-
-    // 展开完整视图按钮（在 sidebar 模式下打开居中 ContextModal，否则切至上下文 Tab）
-    const foot = makeEl('div', 'tg-ctx-ovcard-foot');
-    const expandBtn = makeEl('button', 'tg-ctx-ovcard-expand-btn');
-    expandBtn.type = 'button';
-    expandBtn.setAttribute('data-tg-ovcard-action', 'expand');
-    const expIcon = makeSvgIcon('expand', 12);
-    if (expIcon) expandBtn.appendChild(expIcon);
-    expandBtn.appendChild(makeEl('span', '', '展开完整视图'));
-    expandBtn.addEventListener('click', () => {
-      if (shouldShowContextTab()) {
-        setActiveTab('context');
-      } else {
-        openContextModal({ fullView: true });
-      }
-    });
-    foot.appendChild(expandBtn);
-    body.appendChild(foot);
 
     ovCardEl.appendChild(body);
   }

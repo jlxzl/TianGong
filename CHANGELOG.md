@@ -1,5 +1,12 @@
 # 更新日志（Changelog）
 
+## v0.11.3（2026-12-04）
+
+### 右侧 Overview「上下文」区块原生化与分段构成重构
+- **移除「近 10 步微柱」并升级后端分段构成数据**：`src/core/session-detail.mjs` 的 `readSessionOverviewCard` 与 `src/ui/insights-types.ts` 彻底移除 `recentBars` 微柱字段，改为直接返回 `freeTokens` 与按 Token 降序排列的 `segments` 分段构成（排除 `free` 与 0 Token 项，保留 `key / label / tone / tokens / sharePct` 及可选 `detail / children` 明细）。
+- **对齐原生无边框视觉与分段构成清单**：重构 `src/sidecar/session-tabs.js` 与 `src/ui/session-views.css` 中的右侧 Overview「上下文」区块样式——取消外框卡片、独立指标小格、微柱区与底部大按钮，统一采用与原生区块及「服务器」区块一致的顶部分隔线透明容器与静音标题栏（悬停显示折叠箭头、刷新与展开完整视图图标）；主体展示「已使用百分比 + 已用/上限」摘要行、4px 多段彩色进度条（空分段安全回退单色条）、带色块与右对齐 Token/占比的类目明细行（含子明细/说明项带虚线下划线与悬停提示，点击直达上下文浏览器）、独立分组展示「可用空间 / 缓存命中 / 预估费用 / 异常掉缓存」，底部改用扁平 `>` 原生语义快捷行（工具 / 命令 / 技能 / 子代理）。
+- **零 Prompt Cache 影响**：本次仅涉及 UI、样式与概览数据层改动，未触及 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter、`mcp_config.json` 与 MCP 对外工具清单，对现存活跃会话前缀缓存零影响；版本保持 `0.x` 同主版本号，支持存量客户端在全部会话空闲时自动静默热更新（或随时通过面板手动更新）。
+
 ## v0.11.2（2026-12-04）
 
 ### Antigravity v2.38.0 兼容性适配与交互细节收口

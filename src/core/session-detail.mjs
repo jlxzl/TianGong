@@ -4671,7 +4671,7 @@ export function readSessionHistory(
 }
 
 /**
- * 返回供侧边栏/概览注入使用的轻量右侧单会话概览卡片（含最近 10 步微柱）
+ * 返回供右侧 Overview 原生区块使用的轻量单会话上下文构成摘要（按类目分段 + 缓存/费用 + 快捷计数）
  */
 export function readSessionOverviewCard(
   conversationId,
@@ -4683,17 +4683,18 @@ export function readSessionOverviewCard(
     conversationId: String(conversationId || ''),
     usedTokens: 0,
     maxTokens: 0,
+    freeTokens: 0,
     fillPct: null,
     cacheHitRatePct: null,
     estimatedCostUsd: 0,
     unexpectedDrops: 0,
+    segments: [],
     counts: {
       tools: 0,
       commands: 0,
       skills: 0,
       subagents: 0
-    },
-    recentBars: []
+    }
   };
 
   if (!isSafeConversationId(conversationId)) {
@@ -4716,31 +4717,53 @@ export function readSessionOverviewCard(
   const subagentEventCount = (full.events || []).filter((e) => e.type === 'subagent_spawn').length;
   const subagentsCount = Math.max(toSafeNonNegInt(full.meta?.childCount), subagentEventCount);
 
-  const recentBars = (full.timeline || []).slice(-10).map((pt) => ({
-    turnIndex: pt.turnIndex,
-    stepIndex: pt.stepIndex ?? null,
-    totalTokens: toSafeNonNegInt(pt.totalCtxTokens),
-    deltaTokens: Number(pt.deltaCtxTokens) || 0,
-    hasDrop: Array.isArray(pt.events) && pt.events.some((e) => e.type === 'cache_drop'),
-    hasCompaction: Array.isArray(pt.events) && pt.events.some((e) => e.type === 'compaction')
-  }));
+  const usedTokens = toSafeNonNegInt(full.composition?.authoritativeUsedTokens);
+  const maxTokens = toSafeNonNegInt(full.composition?.contextMaxTokens);
+  const rawSegments = Array.isArray(full.composition?.segments) ? full.composition.segments : [];
+  const freeSeg = rawSegments.find((s) => s && s.key === 'free');
+  const freeTokens = freeSeg
+    ? toSafeNonNegInt(freeSeg.tokens)
+    : (maxTokens > 0 ? Math.max(0, maxTokens - usedTokens) : 0);
+
+  const segments = rawSegments
+    .filter((s) => s && s.key !== 'free' && toSafeNonNegInt(s.tokens) > 0)
+    .map((s) => {
+      const item = {
+        key: String(s.key || ''),
+        label: String(s.label || s.key || ''),
+        tone: String(s.tone || 'slate'),
+        tokens: toSafeNonNegInt(s.tokens),
+        sharePct: Number.isFinite(Number(s.sharePct)) ? Number(Number(s.sharePct).toFixed(1)) : 0
+      };
+      if (typeof s.detail === 'string' && s.detail) {
+        item.detail = s.detail;
+      }
+      if (Array.isArray(s.children) && s.children.length > 0) {
+        item.children = s.children
+          .filter((c) => c && toSafeNonNegInt(c.tokens) > 0)
+          .map((c) => ({ label: String(c.label || ''), tokens: toSafeNonNegInt(c.tokens) }));
+      }
+      return item;
+    })
+    .sort((a, b) => b.tokens - a.tokens);
 
   return {
     schemaVersion: INSIGHTS_SCHEMA_VERSION,
     found: true,
     conversationId,
-    usedTokens: toSafeNonNegInt(full.composition?.authoritativeUsedTokens),
-    maxTokens: toSafeNonNegInt(full.composition?.contextMaxTokens),
+    usedTokens,
+    maxTokens,
+    freeTokens,
     fillPct: full.composition?.fillPct ?? null,
     cacheHitRatePct: full.stats?.cacheHitRatePct ?? null,
     estimatedCostUsd: Number(full.stats?.estimatedCostUsd) || 0,
     unexpectedDrops: toSafeNonNegInt(full.stats?.unexpectedDrops),
+    segments,
     counts: {
       tools: toolsCount,
       commands: commandsCount,
       skills: skillsCount,
       subagents: subagentsCount
-    },
-    recentBars
+    }
   };
 }

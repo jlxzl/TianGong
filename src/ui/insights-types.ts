@@ -943,30 +943,34 @@ export interface InsightsSessionOverviewCardRequest {
   conversationId: string;
 }
 
+export interface InsightsSessionOverviewCardSegment {
+  key: string;
+  label: string;
+  tone: string;
+  tokens: number;
+  sharePct: number;
+  detail?: string;
+  children?: Array<{ label: string; tokens: number }>;
+}
+
 export interface InsightsSessionOverviewCardResponse {
   schemaVersion: number;
   found: boolean;
   conversationId: string;
   usedTokens: number;
   maxTokens: number;
+  freeTokens: number;
   fillPct: number | null;
   cacheHitRatePct: number | null;
   estimatedCostUsd: number;
   unexpectedDrops: number;
+  segments: InsightsSessionOverviewCardSegment[];
   counts: {
     tools: number;
     commands: number;
     skills: number;
     subagents: number;
   };
-  recentBars: Array<{
-    turnIndex: number;
-    stepIndex: number | null;
-    totalTokens: number;
-    deltaTokens: number;
-    hasDrop: boolean;
-    hasCompaction: boolean;
-  }>;
 }
 
 export interface SessionTabsController {

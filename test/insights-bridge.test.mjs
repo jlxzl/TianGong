@@ -529,7 +529,9 @@ test('insights-bridge: 8 个 insights.* RPC 全链路闭环、settings 透传与
     assert.equal(overviewCardRes.result.found, true);
     assert.equal(overviewCardRes.result.conversationId, 'conv-root');
     assert.ok(overviewCardRes.result.counts && typeof overviewCardRes.result.counts.tools === 'number');
-    assert.ok(Array.isArray(overviewCardRes.result.recentBars));
+    assert.equal(typeof overviewCardRes.result.freeTokens, 'number');
+    assert.ok(Array.isArray(overviewCardRes.result.segments));
+    assert.equal('recentBars' in overviewCardRes.result, false);
 
     // 6. insights.previewFile（正常读取与越界拦截）
     const previewOk = await invokeRpc('rpc-preview-ok', 'insights.previewFile', {

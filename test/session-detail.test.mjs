@@ -1664,14 +1664,18 @@ test('readSessionDelta / readSessionHistory / readSessionOverviewCard 新 API �
     assert.equal(card.found, true);
     assert.equal(card.usedTokens, 30_000);
     assert.equal(card.maxTokens, 200_000);
+    assert.equal(card.freeTokens, 170_000);
     assert.equal(card.fillPct, 15);
     assert.equal(card.unexpectedDrops, 1); // gen 1 无外部/本地诱因 -> upstream_eviction
     assert.equal(card.counts.tools, 2);
     assert.equal(card.counts.commands, 1);
     assert.equal(card.counts.subagents, 1);
-    assert.equal(card.recentBars.length, 3);
-    assert.equal(card.recentBars[1].hasDrop, true);
-    assert.equal(card.recentBars[2].hasCompaction, true);
+    assert.equal('recentBars' in card, false, '概览卡不应再返回已移除的 recentBars 微柱字段');
+    assert.ok(Array.isArray(card.segments) && card.segments.length >= 1, '应返回按类目拆分的 segments 构成');
+    assert.equal(card.segments.some((s) => s.key === 'free'), false, 'segments 不应混入 free 可用空间');
+    for (let i = 1; i < card.segments.length; i += 1) {
+      assert.ok(card.segments[i - 1].tokens >= card.segments[i].tokens, 'segments 应按 tokens 降序排列');
+    }
     assert.equal(readSessionOverviewCard('../bad').found, false);
   } finally {
     env.cleanup();

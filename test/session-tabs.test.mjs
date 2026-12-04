@@ -2611,21 +2611,31 @@ function createPhase4OverviewCardResponse(conversationId) {
     conversationId,
     usedTokens: 56000,
     maxTokens: 100000,
+    freeTokens: 44000,
     fillPct: 56.0,
     cacheHitRatePct: 85.7,
     estimatedCostUsd: 0.042,
     unexpectedDrops: 1,
+    segments: [
+      { key: 'tools', label: '工具调用与输出', tone: 'cyan', tokens: 24000, sharePct: 24.0 },
+      { key: 'answer', label: '模型回答', tone: 'emerald', tokens: 12000, sharePct: 12.0 },
+      { key: 'prefixHost', label: '宿主底座估算', tone: 'slate', tokens: 8500, sharePct: 8.5, detail: '含宿主系统提示与工具定义估算' },
+      {
+        key: 'prefixLocal',
+        label: '本地规则与技能',
+        tone: 'indigo',
+        tokens: 7000,
+        sharePct: 7.0,
+        children: [{ label: '规则', tokens: 4500 }, { label: '技能', tokens: 2500 }]
+      },
+      { key: 'user', label: '用户消息', tone: 'blue', tokens: 4500, sharePct: 4.5 }
+    ],
     counts: {
       tools: 13,
       commands: 4,
       skills: 2,
       subagents: 1
-    },
-    recentBars: [
-      { turnIndex: 1, stepIndex: 1, totalTokens: 28000, deltaTokens: 28000, hasDrop: false, hasCompaction: false },
-      { turnIndex: 2, stepIndex: 2, totalTokens: 42000, deltaTokens: 14000, hasDrop: true, hasCompaction: false },
-      { turnIndex: 3, stepIndex: 3, totalTokens: 56000, deltaTokens: 14000, hasDrop: false, hasCompaction: true }
-    ]
+    }
   };
 }
 
@@ -2906,17 +2916,27 @@ test('Phase 4: 右侧 Overview 轻量概览卡渲染、localStorage 容错、4 �
 
     // 验证不破坏 dev-servers 兄弟卡片
     await waitFor(() => dom.overviewPanel.querySelector('[data-tiangong-root="dev-servers"]') !== null);
-    assert.ok(ovCard.textContent.includes('56.0%'));
+    assert.ok(ovCard.textContent.includes('上下文'));
+    assert.ok(ovCard.textContent.includes('已使用 56%'));
+    assert.ok(ovCard.textContent.includes('56k / 100k'));
+    assert.ok(ovCard.textContent.includes('可用空间'));
+    assert.ok(ovCard.textContent.includes('44k'));
+    assert.ok(ovCard.textContent.includes('44.0%'));
     assert.ok(ovCard.textContent.includes('85.7%'));
     assert.ok(ovCard.textContent.includes('$0.042'));
     assert.ok(ovCard.querySelector('.tg-ctx-ovcard-drop-dot'), '有异常掉缓存时应渲染红点');
-    const bars = ovCard.querySelectorAll('.tg-ctx-ovcard-bar');
-    assert.equal(bars.length, 3);
-    assert.equal(bars[0].getAttribute('title').startsWith('Turn 1 ·'), true);
-    assert.equal(bars[1].getAttribute('title').startsWith('Turn 2 ·'), true);
-    assert.equal(bars[2].getAttribute('title').startsWith('Turn 3 ·'), true);
-    assert.equal(bars[1].classList.contains('tg-ctx-is-drop'), true);
-    assert.equal(bars[2].classList.contains('tg-ctx-is-compact'), true);
+    assert.equal(ovCard.querySelectorAll('.tg-ctx-ovcard-bar').length, 0, '概览区块不应再渲染近 10 步微柱');
+    assert.equal(ovCard.querySelector('.tg-ctx-ovcard-spark'), null, '概览区块不应再渲染微柱容器');
+    assert.equal(ovCard.querySelector('.tg-ctx-ovcard-expand-btn'), null, '概览区块底部不应再渲染大按钮');
+
+    const trackSegs = ovCard.querySelectorAll('.tg-ctx-ovcard-seg');
+    assert.equal(trackSegs.length, 5, '多段彩色进度条应渲染全部 5 个非空分段');
+    assert.equal(trackSegs[0].classList.contains('tg-ctx-tone-cyan'), true);
+    const segRows = ovCard.querySelectorAll('[data-tg-ovcard-seg]');
+    assert.equal(segRows.length, 5);
+    assert.ok(segRows[2].querySelector('.tg-ctx-has-detail'), '含 detail 的分段应带虚线下划线标记');
+    assert.ok(segRows[3].querySelector('.tg-ctx-has-detail'), '含 children 的分段应带虚线下划线标记');
+    assert.ok(segRows[3].getAttribute('title').includes('规则 4,500'));
 
     // 折叠态切换在 localStorage 抛错时仍正常生效
     const toggleBtn = ovCard.querySelector('[data-tg-ovcard-action="toggle"]');
@@ -2927,10 +2947,19 @@ test('Phase 4: 右侧 Overview 轻量概览卡渲染、localStorage 容错、4 �
     ovCard.querySelector('[data-tg-ovcard-action="toggle"]').click();
     assert.equal(ovCard.querySelector('.tg-ctx-ovcard-body').hidden, false);
 
-    // 4 快捷按钮语义跳转（all 态：工具->browser、命令->commands、技能->events、子代理->fleet）
-    ovCard.querySelector('[data-tg-ovcard-jump="commands"]').click();
+    // 点击分段行直达 browser；头部展开图标可进入完整上下文视图
+    ovCard.querySelector('[data-tg-ovcard-seg="tools"]').click();
     const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
     const contextPane = overlay.shadowRoot.querySelector('[data-tg-pane="context"]');
+    await waitFor(() => contextPane.getAttribute('data-tg-focus-section') === 'browser');
+    assert.equal(ctrl.getActiveTab(), 'context');
+
+    ctrl.setActiveTab('chat');
+    ovCard.querySelector('[data-tg-ovcard-action="expand"]').click();
+    assert.equal(ctrl.getActiveTab(), 'context');
+
+    // 4 快捷按钮语义跳转（all 态：工具->browser、命令->commands、技能->events、子代理->fleet）
+    ovCard.querySelector('[data-tg-ovcard-jump="commands"]').click();
     await waitFor(() => contextPane.getAttribute('data-tg-focus-section') === 'commands');
     assert.equal(ctrl.getActiveTab(), 'context');
 
@@ -3281,7 +3310,7 @@ test('Phase 4 R1 回归: ovcard 在途卸载重挂恢复、subagents 按钮实�
   try {
     const ovCard1 = await waitFor(() => dom.overviewPanel.querySelector('.tg-ctx-ovcard'));
     assert.equal(ovCardReqCount, 1);
-    assert.ok(ovCard1.textContent.includes('正在加载上下文概览'));
+    assert.ok(ovCard1.textContent.includes('正在加载上下文'));
 
     // 1. 在途期间切至 tab 卸载 ovcard，随后旧 Promise 才 resolve，再切回 all 必须重新拉取并完成渲染
     sandbox.__tiangongReceive({
@@ -3300,7 +3329,7 @@ test('Phase 4 R1 回归: ovcard 在途卸载重挂恢复、subagents 按钮实�
     });
     const ovCard2 = await waitFor(() => dom.overviewPanel.querySelector('.tg-ctx-ovcard'));
     await waitFor(() => ovCardReqCount >= 2 && ovCard2.querySelector('.tg-ctx-ovcard-meter') !== null);
-    assert.ok(ovCard2.textContent.includes('56.0%'));
+    assert.ok(ovCard2.textContent.includes('已使用 56%'));
 
     // 2. subagents=0 时按钮随 fleetTabVisibility 三态实时更新
     sandbox.__tiangongReceive({
@@ -3626,7 +3655,7 @@ test('Phase 4 R1 回归: Fiber 祖先 index/getter 抛错隔离、旧缓存失�
   }
 });
 
-test('Phase 4 Final 回归: 待刷新态 Fiber/微柱正序号跳新步、微柱兜底、孤儿 Jump 重绑与全家族成员数保护', async () => {
+test('Phase 4 Final 回归: 待刷新态 Fiber/API 正序号跳新步、分段空态兜底、孤儿 Jump 重绑与全家族成员数保护', async () => {
   const bundled = await buildSessionTabsBundleInMemory();
 
   // 场景 1a：旧缓存 2 步切回 chat，新增带 Fiber stepIndex:3 回复并派发 insights-updated，点 Jump 等新数据高亮 #3 且无未找到提示
@@ -3681,7 +3710,7 @@ test('Phase 4 Final 回归: 待刷新态 Fiber/微柱正序号跳新步、微柱
     sbA.__tiangongNative.dispose();
   }
 
-  // 场景 1b：旧缓存 2 步切回 chat，派发 insights-updated 后点击 ovcard data-tg-bar-step="3" 微柱，等新数据高亮 #3 且无未找到提示
+  // 场景 1b：旧缓存 2 步切回 chat，派发 insights-updated 后通过 focusStepInContext(3) 跳新步，等新数据高亮 #3 且无未找到提示
   const domB = createSessionTabsMockDom({ pathname: '/c/conv-fin-bar', withTitlebarAnchor: true, withOverviewHost: true });
   const twoStepsB = createPhase4RichSessionResponse('conv-fin-bar');
   twoStepsB.steps = twoStepsB.steps.slice(0, 2);
@@ -3703,7 +3732,7 @@ test('Phase 4 Final 回归: 待刷新态 Fiber/微柱正序号跳新步、微柱
   try {
     const ctrlB = sbB.__tiangongNative.sessionTabs;
     const ovCardB = await waitFor(() => domB.overviewPanel.querySelector('.tg-ctx-ovcard'));
-    await waitFor(() => ovCardB.querySelector('[data-tg-bar-step="3"]') !== null);
+    await waitFor(() => ovCardB.querySelector('[data-tg-ovcard-seg="tools"]') !== null);
 
     ctrlB.setActiveTab('context');
     const overlayB = domB.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
@@ -3718,17 +3747,17 @@ test('Phase 4 Final 回归: 待刷新态 Fiber/微柱正序号跳新步、微柱
       payload: { conversationId: 'conv-fin-bar' }
     });
 
-    ovCardB.querySelector('[data-tg-bar-step="3"]').click();
+    ctrlB.focusStepInContext(3, 'browser');
     await waitFor(() => {
       const highlighted = [...contextPaneB.querySelectorAll('.tg-ctx-step-row')].find((r) => r.classList.contains('is-highlighted'));
       return highlighted && highlighted.textContent.includes('#3');
     });
-    assert.equal(contextPaneB.textContent.includes('未找到步骤'), false, '待刷新态点击微柱不得在旧数据上残留未找到步骤误报');
+    assert.equal(contextPaneB.textContent.includes('未找到步骤'), false, '待刷新态聚焦新步骤不得在旧数据上残留未找到步骤误报');
   } finally {
     sbB.__tiangongNative.dispose();
   }
 
-  // 场景 2 & 3：孤儿 Jump 按钮替换重绑、微柱异常 turnIndex 安全兜底与全家族 fleetMemberCount 不被局部 subCount 缩减
+  // 场景 2 & 3：孤儿 Jump 按钮替换重绑、分段空态/非法 tone 安全兜底与全家族 fleetMemberCount 不被局部 subCount 缩减
   const domC = createSessionTabsMockDom({ pathname: '/c/conv-fin-misc', withTitlebarAnchor: true, withOverviewHost: true });
   const orphanJump = domC.documentObj.createElement('button');
   orphanJump.type = 'button';
@@ -3757,9 +3786,9 @@ test('Phase 4 Final 回归: 待刷新态 Fiber/微柱正序号跳新步、微柱
       cardFetchCount += 1;
       const card = createPhase4OverviewCardResponse(msg.params.conversationId);
       card.counts.subagents = 1;
-      card.recentBars = [
-        { turnIndex: 0, stepIndex: 5, totalTokens: 1000, deltaTokens: 1000, hasDrop: false, hasCompaction: false },
-        { turnIndex: Number.NaN, stepIndex: null, totalTokens: 800, deltaTokens: 800, hasDrop: false, hasCompaction: false }
+      card.segments = [
+        { key: 'free', label: '可用空间', tone: 'muted', tokens: 44000, sharePct: 44 },
+        { key: 'empty', label: '空项', tone: 'evil-tone', tokens: 0, sharePct: 0 }
       ];
       return card;
     }
@@ -3785,12 +3814,11 @@ test('Phase 4 Final 回归: 待刷新态 Fiber/微柱正序号跳新步、微柱
       return highlighted && highlighted.textContent.includes('#1');
     });
 
-    // 2. 微柱异常 turnIndex 安全兜底，绝不出现 Turn 0 或 Turn NaN
+    // 2. 分段空态安全过滤并回退单色进度条，不渲染微柱
     const ovCardC = await waitFor(() => domC.overviewPanel.querySelector('.tg-ctx-ovcard'));
-    await waitFor(() => ovCardC.querySelectorAll('.tg-ctx-ovcard-bar').length === 2);
-    const fallbackBars = ovCardC.querySelectorAll('.tg-ctx-ovcard-bar');
-    assert.equal(fallbackBars[0].getAttribute('title').startsWith('Step #5 ·'), true);
-    assert.equal(fallbackBars[1].getAttribute('title').startsWith('Turn 1 ·'), true);
+    await waitFor(() => ovCardC.querySelector('.tg-ctx-ovcard-fill') !== null);
+    assert.equal(ovCardC.querySelectorAll('.tg-ctx-ovcard-seg').length, 0);
+    assert.equal(ovCardC.querySelectorAll('.tg-ctx-ovcard-bar').length, 0);
 
     // 3. insights.fleet 上报 5 成员后，再触发 ovcard 刷新（subagents: 1），fleetMemberCount 仍保持 5
     ctrlC.setActiveTab('fleet');
