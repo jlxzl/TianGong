@@ -16,6 +16,7 @@
 - 本仓库是插件源码目录，Antigravity 实际加载的是插件运行目录（`~/.gemini/config/plugins/tiangong`）。
 - **缓存敏感分发项判定口径**：插件分发内容中，会直接进入 Antigravity System Prompt、导致现存热缓存老会话在下一轮重算前缀缓存的改动包括三类——`rules/AGENTS.md` 任意变动、`skills/*/SKILL.md` 的 frontmatter（`name` / `description`）变动或技能增删、`mcp_config.json` 或 MCP 对外工具清单变动；其余纯代码/UI/Hook/Sidecar/文档改动（如 `dist/hook-dispatch.mjs`、`dist/sidecar.mjs`、`sidecars/*`、仅改 `SKILL.md` 正文、`README.md`、`plugin.json`）不影响现存会话缓存。
 - **改动完成后必报缓存影响**：每次优化或功能实现完成后，必须在汇报中明确说明本次变更是否触及上述缓存敏感项、是否会影响现存活跃会话的 Prompt Cache，便于判断是否可直接发版。
+- **勿因过度担忧缓存而降级设计**：正式更新已有空闲热更新守卫避开活跃会话，不会在开发期反复重建缓存。**凡需要最高约束权重且抗上下文压缩的核心长期行为协议，应直接写入 `rules/AGENTS.md`**（仅把动态模型、开关态与运行时状态留在 `SessionStart`），不得为追求「零缓存敏感改动」而将核心规则降级塞入 `SessionStart` 导致遵从度与抗压缩能力下降。
 - **正式更新一律走发版与正常更新渠道**：后续所有面向本机的非测试性质更新，统一通过正式发版（GitHub Release）并由天工自身正常更新渠道（空闲自动热更新或面板点击更新）完成升级，保持本地运行版本与发布版本严格一致，同时自动避开活跃会话保护缓存。
 - **`npm run install:plugin` 仅限无缓存影响的本地测试**：仅在明确属于测试性质验证且经确认时才允许使用，严禁在开发改完后顺手覆盖；**测试性质更新严禁覆盖任何会影响现存会话缓存的内容**（只要本地插件运行目录与工作区之间在上述三类缓存敏感项上存在差异，禁止执行测试性覆盖安装，须等正式发版走正常更新渠道）。
 - 仅在仓库内改代码并运行 `npm run build` / `npm test` 不会影响本机其他活跃会话的 Prompt Cache。

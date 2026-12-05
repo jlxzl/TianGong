@@ -129,8 +129,10 @@ export function formatRoleTableText(settings) {
   if (lv?.enabled !== false) {
     const gateNote = lv?.stopGateEnabled !== false ? '（含 Stop 兜底门禁）' : '（仅规范引导）';
     lines.push(
-      `- 实机流程验证: 开启${gateNote}——构建/单测通过 ≠ 真实流程生效；凡修改实质代码（含纯逻辑/算法/脚本/配置与界面），收口前须从真实入口用贴近真实的数据走通完整流程并核对实际输出、状态或日志；仅环境受限无法实机时明确回报未验证边界，勿拿单测冒充实测（单次跳过 #skip-verify）`
+      `- 实机流程验证: 开启${gateNote}（按常驻规则第 7 节执行：优先真实入口实测，降级须显眼披露替身范围、未执行路径与高危风险；单次跳过 #skip-verify）`
     );
+  } else {
+    lines.push('- 实机流程验证: 关闭（已跳过常驻规则第 7 节与 Stop 门禁）');
   }
   return lines.join('\n');
 }

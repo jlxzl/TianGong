@@ -7,7 +7,7 @@
  * 1. 仅顶层非自动化主会话生效（Swarm worker / 子代理 / 工作流子智能体 / 定时自动化均豁免）
  * 2. 零高频 PostToolUse 开销：仅在 Stop 阶段按需读取 transcript.jsonl 尾部（上限 2MB），只扫描本轮最新用户消息之后轨迹
  * 3. 精准过滤非业务源码写入：纯文档（.md/.txt）、图片/产物目录、锁文件与纯测试文件修改不触发拦截
- * 4. 高置信度命令分类：区分日常查询（忽略）、纯构建/静态检查/单测（不足以替代实机）与真实入口/E2E/接口/服务/浏览器实测（放行）
+ * 4. 高置信度四档命令分类：区分日常查询/管道格式化（忽略）、纯构建/静态检查/单测（不足以替代实机）、临时/脑区目录次级验证脚手架（secondary，须升级实测或补充重点风险披露）与真实入口/E2E/接口/服务/浏览器实测（live，放行）
  * 5. 三重防死循环护栏：!continuationActive + executionNum === 0 + 按最后一次源码写入锚定的持久化去重键（同一批改动最多提醒 1 次）
  */
 
@@ -115,9 +115,9 @@ const CODE_BASENAMES = new Set([
 ]);
 
 const IGNORED_SHELL_PROGRAMS = new Set([
-  'git', 'gh', 'ls', 'dir', 'll', 'pwd', 'cd', 'set-location', 'sl', 'pushd', 'popd',
+  'git', 'gh', 'ls', 'dir', 'll', 'pwd', 'cd', 'chdir', 'set-location', 'sl', 'pushd', 'popd',
   'cat', 'type', 'head', 'tail', 'less', 'more', 'wc', 'sort', 'uniq', 'cut', 'awk', 'sed',
-  'find', 'fd', 'rg', 'ripgrep', 'grep', 'select-string', 'get-content', 'gc',
+  'find', 'findstr', 'fd', 'rg', 'ripgrep', 'grep', 'select-string', 'get-content', 'gc',
   'get-childitem', 'gci', 'get-item', 'test-path', 'resolve-path', 'split-path', 'join-path',
   'mkdir', 'md', 'new-item', 'ni', 'rm', 'rmdir', 'rd', 'del', 'erase', 'remove-item', 'ri',
   'mv', 'move', 'move-item', 'mi', 'cp', 'copy', 'copy-item', 'ci', 'xcopy', 'robocopy',
@@ -125,8 +125,27 @@ const IGNORED_SHELL_PROGRAMS = new Set([
   'set', 'export', 'unset', 'env', 'printenv', 'true', 'false', 'clear', 'cls',
   'sleep', 'start-sleep', 'chmod', 'chown', 'ln', 'tar', 'zip', 'unzip',
   'compress-archive', 'expand-archive', 'stat', 'file', 'tree', 'diff', 'fc', 'comp',
-  'certutil', 'shasum', 'sha256sum', 'md5sum', 'get-filehash'
+  'certutil', 'shasum', 'sha256sum', 'md5sum', 'get-filehash',
+  // PowerShell 常见只读/管道/格式化/进程清理别名与 Unix/Windows 查询清理工具
+  'select', 'where', 'ft', 'fl', 'fw', 'gps', 'spps', 'gsv', 'gl', 'gv', 'sv', 'rv',
+  'sc', 'ac', 'clc', 'clv', 'oh', 'tee', 'foreach', 'measure', 'group', 'compare',
+  'gm', 'gp', 'sp', 'rp', 'rni',
+  'ps', 'kill', 'pkill', 'killall', 'pgrep', 'tasklist', 'taskkill', 'wmic',
+  'lsof', 'ss', 'netstat', 'ip', 'ifconfig', 'ipconfig', 'ping', 'nslookup', 'dig',
+  'arp', 'route', 'tracert', 'traceroute', 'hostname', 'whoami', 'id', 'uname', 'date',
+  'uptime', 'df', 'du', 'free', 'jq', 'yq', 'xargs', 'tr', 'column', 'nl', 'rev',
+  'paste', 'comm', 'cmp', 'basename', 'dirname', 'realpath', 'readlink', 'seq', 'yes',
+  'attrib', 'icacls', 'cacls', 'takeown',
+  // 纯壳控制流关键字（含块体的 if/while/try 等会在 classifySingleStage 中单独递归检测块体）
+  'exit', 'return', 'break', 'continue', 'throw', 'then', 'fi', 'do', 'done',
+  'elif', 'esac', 'local', 'readonly', 'declare', 'typeset', 'shift', 'trap', 'wait',
+  ':', '[', '[[', 'test'
 ]);
+
+// PowerShell 标准化 Verb-Noun 只读查询、管道格式化、文件/变量/进程管理 cmdlet（显式不匹配 Invoke-* / Start-* / Restart-*）
+const IGNORED_PS_CMDLET_RE = /^(?:get|select|where|format|out|sort|group|measure|foreach|tee|write|read|clear|remove|rename|copy|move|new-item|set-item|set-content|add-content|set-location|set-variable|stop|wait|convert(?:from|to)?|export|import|compare|join|split|resolve|show|find|search|trace|debug|limit|skip|take)-[a-z][a-z0-9]*$/i;
+const IGNORED_PS_TEST_CMDLET_RE = /^test-(?:path|connection|netconnection|json|modulemanifest|scriptfileinfo)$/i;
+const SHELL_BLOCK_CONTROL_RE = /^(?:if|elseif|else|while|until|for|foreach|try|catch|finally|switch)$/i;
 
 const E2E_OR_LIVE_RE = /\b(?:playwright|cypress|puppeteer|selenium|webdriver|wdio|k6|locust|artillery|newman|hurl)\b|\b(?:e2e|end[-_]?to[-_]?end|integration|smoke|acceptance)\b/i;
 
@@ -325,11 +344,80 @@ function stripLeadingShellPrefixes(segment) {
   return rest;
 }
 
+/**
+ * 判定路径是否位于会话脑区 scratch 或系统临时目录（用于区分次级临时验证脚手架与真实项目入口）
+ */
+export function isScratchOrTempPath(rawPath) {
+  const text = String(rawPath || '').trim().replace(/^['"]+|['"]+$/g, '');
+  if (!text) return false;
+  const normalized = text.replace(/\\/g, '/').toLowerCase();
+  if (/(?:^|\/)\.gemini\/antigravity\/brain\//.test(normalized)) return true;
+  if (/(?:^|\/)appdata\/local\/temp(?:\/|$)/.test(normalized)) return true;
+  if (/^\/(?:var\/|private\/)?tmp(?:\/|$)/.test(normalized)) return true;
+  if (/^\/var\/folders\/[^/]+\/[^/]+\/t(?:\/|$)/.test(normalized)) return true;
+  if (/^[a-z]:\/temp(?:\/|$)/.test(normalized)) return true;
+  if (/^(?:\$env:(?:temp|tmp)|\$(?:temp|tmp)|%(?:temp|tmp)%)(?:\/|$)/.test(normalized)) return true;
+  return false;
+}
+
+function isRelativePathToken(rawPath) {
+  const text = String(rawPath || '').trim().replace(/^['"]+|['"]+$/g, '');
+  if (!text) return false;
+  if (/^[a-z]:[\\/]|^\/|^\\\\|^(?:\$env:|\$|%)/i.test(text)) return false;
+  return true;
+}
+
+function tokenizeShellArgs(text) {
+  const src = String(text || '');
+  const tokens = [];
+  let cur = '';
+  let quote = '';
+  let escaped = false;
+
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote === '"') {
+      const next = src[i + 1];
+      if (next === '"' || next === '\\') {
+        cur += next;
+        i += 1;
+        continue;
+      }
+      cur += ch;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = '';
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = '';
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
 function extractFirstProgram(stage) {
   const cleaned = stripLeadingShellPrefixes(stage);
-  if (!cleaned) return { program: '', rest: '', cleaned: '' };
+  if (!cleaned) return { program: '', rawToken: '', rest: '', cleaned: '' };
   const match = /^("([^"]+)"|'([^']+)'|([^\s]+))(?:\s+([\s\S]*))?$/.exec(cleaned);
-  if (!match) return { program: '', rest: '', cleaned };
+  if (!match) return { program: '', rawToken: '', rest: '', cleaned };
   const rawToken = match[2] || match[3] || match[4] || '';
   const sepIdx = Math.max(rawToken.lastIndexOf('/'), rawToken.lastIndexOf('\\'));
   const base = (sepIdx >= 0 ? rawToken.slice(sepIdx + 1) : rawToken)
@@ -337,9 +425,236 @@ function extractFirstProgram(stage) {
     .toLowerCase();
   return {
     program: base,
+    rawToken,
     rest: String(match[5] || '').trim(),
     cleaned
   };
+}
+
+function detectDirectoryChange(segment) {
+  if (!segment || splitPipelineStages(segment).length > 1) return null;
+  const { program, rest } = extractFirstProgram(segment);
+  if (program === 'popd') return { isScratch: false };
+  if (!/^(?:cd|chdir|set-location|sl|pushd)$/.test(program)) return null;
+  const tokens = tokenizeShellArgs(rest);
+  let dirArg = '';
+  for (let i = 0; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (/^-(?:path|literalpath)$/i.test(t) && i + 1 < tokens.length) {
+      dirArg = tokens[i + 1];
+      break;
+    }
+    if (/^-(?:path|literalpath)[=:]/i.test(t)) {
+      dirArg = t.replace(/^-(?:path|literalpath)[=:]/i, '');
+      break;
+    }
+    if (t.startsWith('-') && t !== '-') continue;
+    dirArg = t;
+    break;
+  }
+  return { isScratch: Boolean(dirArg && isScratchOrTempPath(dirArg)) };
+}
+
+function isTargetPathInScratch(targetPath, inScratchDir) {
+  if (!targetPath) return false;
+  if (isScratchOrTempPath(targetPath)) return true;
+  return Boolean(inScratchDir && isRelativePathToken(targetPath));
+}
+
+function pickFirstPositionalArg(tokens, { valueFlags = new Set(), stopFlags = new Set(), startIndex = 0 } = {}) {
+  for (let i = startIndex; i < tokens.length; i += 1) {
+    const t = tokens[i];
+    if (t === '--') return '';
+    const lower = t.toLowerCase();
+    if (stopFlags.has(lower)) return '';
+    if (valueFlags.has(lower)) {
+      i += 1;
+      continue;
+    }
+    if (t.startsWith('-')) continue;
+    return t;
+  }
+  return '';
+}
+
+/**
+ * 判定当前执行阶段的目标程序/脚本/工程本身是否位于临时或脑区目录（不误伤真实入口读取临时数据文件的参数）
+ */
+function isSecondaryScratchExecution(program, rawToken, rest, inScratchDir) {
+  // 1. 直接运行的可执行文件或脚本路径本身位于临时目录（或在 cd 切入临时目录后执行 ./xxx）
+  if (isScratchOrTempPath(rawToken)) return true;
+  if (inScratchDir && /[\\/]/.test(rawToken) && isRelativePathToken(rawToken)) return true;
+
+  const tokens = tokenizeShellArgs(rest);
+
+  if (program === 'dotnet') {
+    const sub = (tokens[0] || '').toLowerCase();
+    if (sub === 'run') {
+      let projectPath = '';
+      for (let i = 1; i < tokens.length; i += 1) {
+        const t = tokens[i];
+        if (t === '--') break;
+        if (/^(?:--project|-p)$/i.test(t) && i + 1 < tokens.length) {
+          projectPath = tokens[i + 1];
+          break;
+        }
+        if (/^(?:--project|-p)=/i.test(t)) {
+          projectPath = t.replace(/^(?:--project|-p)=/i, '');
+          break;
+        }
+      }
+      if (projectPath) return isTargetPathInScratch(projectPath, inScratchDir);
+      return Boolean(inScratchDir);
+    }
+    if (sub.endsWith('.dll')) {
+      return isTargetPathInScratch(tokens[0], inScratchDir);
+    }
+    return false;
+  }
+
+  if (/^(?:node|bun|deno|tsx|ts-node|ts-node-esm)$/.test(program)) {
+    const startIndex = (program === 'deno' || program === 'bun') && (tokens[0] || '').toLowerCase() === 'run' ? 1 : 0;
+    const script = pickFirstPositionalArg(tokens, {
+      startIndex,
+      stopFlags: new Set(['-e', '--eval', '-p', '--print', 'eval']),
+      valueFlags: new Set([
+        '-r', '--require', '--import', '--loader', '--experimental-loader',
+        '--conditions', '-c', '--env-file', '--env-file-if-exists',
+        '--input-type', '--title', '--max-old-space-size', '--inspect',
+        '--inspect-brk', '--watch-path', '--test-name-pattern', '--config'
+      ])
+    });
+    return isTargetPathInScratch(script, inScratchDir);
+  }
+
+  if (/^(?:python|python3|py)$/.test(program)) {
+    const script = pickFirstPositionalArg(tokens, {
+      stopFlags: new Set(['-c', '-m']),
+      valueFlags: new Set(['-w', '-x', '-q', '--check-hash-based-pycs'])
+    });
+    return isTargetPathInScratch(script, inScratchDir);
+  }
+
+  if (program === 'pwsh' || program === 'powershell') {
+    let fileArg = '';
+    for (let i = 0; i < tokens.length; i += 1) {
+      const t = tokens[i];
+      if (/^(?:-file|-f)$/i.test(t) && i + 1 < tokens.length) {
+        fileArg = tokens[i + 1];
+        break;
+      }
+      if (/^(?:-file|-f)[=:]/i.test(t)) {
+        fileArg = t.replace(/^(?:-file|-f)[=:]/i, '');
+        break;
+      }
+    }
+    if (!fileArg) {
+      fileArg = pickFirstPositionalArg(tokens, {
+        stopFlags: new Set(['-command', '-c', '-encodedcommand', '-enc']),
+        valueFlags: new Set(['-executionpolicy', '-ep', '-workingdirectory', '-wd'])
+      });
+    }
+    return isTargetPathInScratch(fileArg, inScratchDir);
+  }
+
+  if (program === 'sh' || program === 'bash' || program === 'zsh') {
+    const script = pickFirstPositionalArg(tokens, {
+      stopFlags: new Set(['-c']),
+      valueFlags: new Set(['-o', '+o'])
+    });
+    return isTargetPathInScratch(script, inScratchDir);
+  }
+
+  if (program === 'start-process' || program === 'saps' || program === 'start') {
+    let filePath = '';
+    for (let i = 0; i < tokens.length; i += 1) {
+      const t = tokens[i];
+      if (/^-filepath$/i.test(t) && i + 1 < tokens.length) {
+        filePath = tokens[i + 1];
+        break;
+      }
+      if (/^-filepath[=:]/i.test(t)) {
+        filePath = t.replace(/^-filepath[=:]/i, '');
+        break;
+      }
+    }
+    if (!filePath) {
+      filePath = pickFirstPositionalArg(tokens, {
+        valueFlags: new Set(['-argumentlist', '-workingdirectory', '-windowstyle', '-verb', '-redirectstandardoutput', '-redirectstandarderror'])
+      });
+    }
+    return isTargetPathInScratch(filePath, inScratchDir);
+  }
+
+  if (program === 'go' && (tokens[0] || '').toLowerCase() === 'run') {
+    const target = pickFirstPositionalArg(tokens, { startIndex: 1, valueFlags: new Set(['-tags', '-ldflags', '-gcflags']) });
+    return target ? isTargetPathInScratch(target, inScratchDir) : Boolean(inScratchDir);
+  }
+
+  if (program === 'cargo' && (tokens[0] || '').toLowerCase() === 'run') {
+    for (let i = 1; i < tokens.length; i += 1) {
+      const t = tokens[i];
+      if (t === '--manifest-path' && i + 1 < tokens.length) {
+        return isTargetPathInScratch(tokens[i + 1], inScratchDir);
+      }
+      if (t.startsWith('--manifest-path=')) {
+        return isTargetPathInScratch(t.slice('--manifest-path='.length), inScratchDir);
+      }
+    }
+    return Boolean(inScratchDir);
+  }
+
+  if (program === 'java') {
+    for (let i = 0; i < tokens.length; i += 1) {
+      if (tokens[i] === '-jar' && i + 1 < tokens.length) {
+        return isTargetPathInScratch(tokens[i + 1], inScratchDir);
+      }
+    }
+    const target = pickFirstPositionalArg(tokens, { valueFlags: new Set(['-cp', '-classpath', '-p', '--module-path']) });
+    return Boolean(target && /\.java$/i.test(target) && isTargetPathInScratch(target, inScratchDir));
+  }
+
+  if (/^(?:ruby|php|perl|lua)$/.test(program)) {
+    const script = pickFirstPositionalArg(tokens, {
+      stopFlags: new Set(['-e', '-r', '-f']),
+      valueFlags: new Set(['-i', '-c', '-d'])
+    });
+    return isTargetPathInScratch(script, inScratchDir);
+  }
+
+  return false;
+}
+
+function extractBalancedBraceBodies(text) {
+  const src = String(text || '');
+  const bodies = [];
+  let quote = '';
+  let depth = 0;
+  let start = -1;
+
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i + 1;
+      depth += 1;
+    } else if (ch === '}' && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        const inner = src.slice(start, i).trim();
+        if (inner) bodies.push(inner);
+        start = -1;
+      }
+    }
+  }
+  return bodies;
 }
 
 function unwrapWrappedShellCommand(program, rest) {
@@ -358,20 +673,44 @@ function unwrapWrappedShellCommand(program, rest) {
   return '';
 }
 
-function classifySingleStage(stage, depth = 0) {
-  const { program, rest, cleaned } = extractFirstProgram(stage);
-  if (!program) return 'ignored';
+function classifySingleStage(stage, depth = 0, inScratchDir = false) {
+  const { program, rawToken, rest, cleaned } = extractFirstProgram(stage);
+  if (!program || !/[a-z0-9]/i.test(program)) return 'ignored';
 
   // 0. 剥离单层 shell 壳包装（如 cmd /c "npm test"、pwsh -Command "npm run build"、bash -c "pytest"）
   if (depth < 2) {
     const inner = unwrapWrappedShellCommand(program, rest);
     if (inner) {
-      return classifyShellCommand(inner, depth + 1);
+      return classifyShellCommand(inner, depth + 1, inScratchDir);
     }
   }
 
-  // 1. 日常版本管理、文件查看与非验证命令优先忽略（防止 git diff live-e2e 等误判为实机验证）
-  if (IGNORED_SHELL_PROGRAMS.has(program)) {
+  // 0.5 处理 PowerShell / Shell 控制流块（如 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }）与独立变量赋值
+  if (SHELL_BLOCK_CONTROL_RE.test(program)) {
+    if (depth < 2) {
+      const bodies = extractBalancedBraceBodies(cleaned);
+      if (bodies.length > 0) {
+        let best = 'ignored';
+        for (const body of bodies) {
+          const kind = classifyShellCommand(body, depth + 1, inScratchDir);
+          if (kind === 'live') return 'live';
+          if (kind === 'secondary') best = 'secondary';
+          else if (kind === 'build_or_unit' && best === 'ignored') best = 'build_or_unit';
+        }
+        return best;
+      }
+    }
+    return 'ignored';
+  }
+  if (program.startsWith('$') && /^\+?=/.test(rest)) {
+    if (/\b(?:invoke-restmethod|invoke-webrequest|irm|iwr|curl)\b/i.test(rest)) {
+      return 'live';
+    }
+    return 'ignored';
+  }
+
+  // 1. 日常版本管理、文件查看、管道格式化与进程清理命令优先忽略（防止 git diff live-e2e / Get-Item | Select-Object 误判为实机验证）
+  if (IGNORED_SHELL_PROGRAMS.has(program) || IGNORED_PS_CMDLET_RE.test(program) || IGNORED_PS_TEST_CMDLET_RE.test(program)) {
     return 'ignored';
   }
 
@@ -383,6 +722,11 @@ function classifySingleStage(stage, depth = 0) {
   // 3. 显式网络请求、接口探测或容器实跑 -> 实机验证
   if (NETWORK_OR_LIVE_CMD_RE.test(cleaned)) {
     return 'live';
+  }
+
+  // 3.5 临时/脑区目录自写验证脚手架或临时二进制 -> 次级验证（置于 E2E_OR_LIVE_RE 之前，防止临时脚本名含 smoke/e2e 绕过）
+  if (isSecondaryScratchExecution(program, rawToken, rest, inScratchDir)) {
+    return 'secondary';
   }
 
   // 4. 显式 E2E / 集成 / 冒烟 / 浏览器测试框架 -> 优先于单测规则升格为实机流程验证
@@ -410,14 +754,14 @@ function classifySingleStage(stage, depth = 0) {
       return 'build_or_unit';
     }
     if (sub === 'exec' || sub === 'dlx') {
-      return classifySingleStage(rest.slice(sub.length).trim());
+      return classifySingleStage(rest.slice(sub.length).trim(), depth, inScratchDir);
     }
     return 'live';
   }
 
   if (/^(?:npx|bunx)$/.test(program)) {
     const forwarded = rest.replace(/^(?:-y|--yes|-p\s+\S+|--package(?:=\S+|\s+\S+))\s+/i, '').trim();
-    return classifySingleStage(forwarded);
+    return classifySingleStage(forwarded, depth, inScratchDir);
   }
 
   if (/^(?:pip|pip3|uv|poetry)$/.test(program)) {
@@ -426,7 +770,7 @@ function classifySingleStage(stage, depth = 0) {
       return 'ignored';
     }
     if (sub === 'run') {
-      return classifySingleStage(rest.slice(sub.length).trim());
+      return classifySingleStage(rest.slice(sub.length).trim(), depth, inScratchDir);
     }
   }
 
@@ -506,33 +850,47 @@ function classifySingleStage(stage, depth = 0) {
 }
 
 /**
- * 分类整条命令行：
- * - 'live'：包含真实入口运行、接口实测、E2E/集成/冒烟测试或自定义实跑脚本
+ * 分类整条命令行（优先级：live > secondary > build_or_unit > ignored）：
+ * - 'live'：包含真实项目入口运行、接口实测、容器实跑、E2E/集成/冒烟测试
+ * - 'secondary'：仅包含临时/脑区目录自写验证脚手架或临时二进制，未触达项目真实入口
  * - 'build_or_unit'：仅包含构建、静态检查、Lint 或单元测试
- * - 'ignored'：仅包含 git / 列目录 / 看文件 / 装依赖等日常非验证命令
+ * - 'ignored'：仅包含 git / 文件查询 / PowerShell 管道格式化 / 进程清理 / 装依赖等日常非验证命令
  */
-export function classifyShellCommand(commandText, depth = 0) {
+export function classifyShellCommand(commandText, depth = 0, initialInScratchDir = false) {
   const segments = splitShellSegments(commandText);
   if (segments.length === 0) return 'ignored';
 
+  let inScratchDir = Boolean(initialInScratchDir);
   let sawBuildOrUnit = false;
+  let sawSecondary = false;
+
   for (const seg of segments) {
+    const dirChange = detectDirectoryChange(seg);
+    if (dirChange) {
+      inScratchDir = dirChange.isScratch;
+      continue;
+    }
+
     const stages = splitPipelineStages(seg);
     let segKind = 'ignored';
     for (let i = 0; i < stages.length; i += 1) {
-      const kind = classifySingleStage(stages[i], depth);
+      const kind = classifySingleStage(stages[i], depth, inScratchDir);
       if (kind === 'live') {
         segKind = 'live';
         break;
       }
-      if (kind === 'build_or_unit') {
+      if (kind === 'secondary') {
+        segKind = 'secondary';
+      } else if (kind === 'build_or_unit' && segKind === 'ignored') {
         segKind = 'build_or_unit';
       }
     }
     if (segKind === 'live') return 'live';
-    if (segKind === 'build_or_unit') sawBuildOrUnit = true;
+    if (segKind === 'secondary') sawSecondary = true;
+    else if (segKind === 'build_or_unit') sawBuildOrUnit = true;
   }
 
+  if (sawSecondary) return 'secondary';
   return sawBuildOrUnit ? 'build_or_unit' : 'ignored';
 }
 
@@ -684,7 +1042,8 @@ function extractAppliedEditPathsFromGeneric(content) {
 
 function compactCommandLabel(cmd) {
   const oneLine = String(cmd || '').replace(/\s+/g, ' ').trim();
-  return oneLine.length > 72 ? `${oneLine.slice(0, 69)}...` : oneLine;
+  if (oneLine.length <= 88) return oneLine;
+  return `${oneLine.slice(0, 42)}...${oneLine.slice(-43)}`;
 }
 
 function extractActionsFromToolCall(toolName, rawArgs) {
@@ -821,8 +1180,10 @@ export function analyzeCurrentTurnVerification(entries) {
   const substantiveFileSet = new Set();
 
   let hasBuildOrUnitAfterWrite = false;
+  let hasSecondaryAfterWrite = false;
   let hasLiveAfterWrite = false;
   const buildOrUnitSamples = [];
+  const secondarySamples = [];
   const liveSamples = [];
   let pendingTruncatedBatchEdits = 0;
 
@@ -853,8 +1214,10 @@ export function analyzeCurrentTurnVerification(entries) {
             if (substantiveFiles.length < 5) substantiveFiles.push(base);
           }
           hasBuildOrUnitAfterWrite = false;
+          hasSecondaryAfterWrite = false;
           hasLiveAfterWrite = false;
           buildOrUnitSamples.length = 0;
+          secondarySamples.length = 0;
           liveSamples.length = 0;
         }
       }
@@ -883,8 +1246,10 @@ export function analyzeCurrentTurnVerification(entries) {
             }
             // 新写入业务源码后，此前验证作废，须以最新代码之后的验证为准
             hasBuildOrUnitAfterWrite = false;
+            hasSecondaryAfterWrite = false;
             hasLiveAfterWrite = false;
             buildOrUnitSamples.length = 0;
+            secondarySamples.length = 0;
             liveSamples.length = 0;
           }
           continue;
@@ -901,6 +1266,10 @@ export function analyzeCurrentTurnVerification(entries) {
             hasLiveAfterWrite = true;
             const label = compactCommandLabel(act.command);
             if (liveSamples.length < 3 && !liveSamples.includes(label)) liveSamples.push(label);
+          } else if (kind === 'secondary') {
+            hasSecondaryAfterWrite = true;
+            const label = compactCommandLabel(act.command);
+            if (secondarySamples.length < 3 && !secondarySamples.includes(label)) secondarySamples.push(label);
           } else if (kind === 'build_or_unit') {
             hasBuildOrUnitAfterWrite = true;
             const label = compactCommandLabel(act.command);
@@ -916,16 +1285,36 @@ export function analyzeCurrentTurnVerification(entries) {
     writeAnchor: lastSubstantiveWrite ? `${lastSubstantiveWrite.stepIndex}_${lastSubstantiveWrite.seq}` : '',
     substantiveFiles,
     hasBuildOrUnitAfterWrite,
+    hasSecondaryAfterWrite,
     hasLiveAfterWrite,
     buildOrUnitSamples,
+    secondarySamples,
     liveSamples
   };
 }
+
+const DEGRADED_RISK_DISCLOSURE_REQUIREMENT =
+  '若确因环境或外部依赖受限只能保留降级/次级验证，允许保留，但严禁冠以「端到端实测通过 / 可直接上线」，必须向用户补充显眼的「降级验证与高危风险说明」，逐项写清：' +
+  '（1）实际验证方式与替身范围（明确未启动真实进程/未连真实依赖，具体用什么模拟替代了什么）；' +
+  '（2）仅过编译、压根未实际执行的代码路径清单（具体到改动文件/类/方法/分支）；' +
+  '（3）最可能「编译通过但真跑报错」的高危运行时风险点（如 ORM/SQL 表达式翻译、事务锁粒度、序列化与路由绑定、DI/配置装配、并发与外部协议边界等，拒绝泛泛套话）；' +
+  '（4）解锁真机实测所需前置条件（如开启本地 Docker 数据库或某服务即可补测）。完成后即可正常结束（或在消息中附带 #skip-verify）。';
 
 function buildStopLiveVerifyReason(analysis) {
   const fileText = analysis.substantiveFiles.length > 0
     ? analysis.substantiveFiles.join('、')
     : '项目源码';
+
+  if (analysis.hasSecondaryAfterWrite) {
+    const sampleText = analysis.secondarySamples.length > 0
+      ? `（如 ${analysis.secondarySamples.join('；')}）`
+      : '';
+    return [
+      `【天工实机验证门禁】检测到本轮修改了实质源码（${fileText}），但最后一次改动后仅运行了临时/脑区目录的自写次级验证程序${sampleText}，尚未启动或命中项目真实运行入口、真实进程或真实外部依赖。`,
+      '临时替身脚本/内存 Mock 往往绕过真实 ORM/SQL 翻译、事务、路由与依赖装配，无法等价于真实入口实机通过。请先核查项目配置与本机环境（连接串、本地端口、Docker 容器、发布产物等），能起真实入口就直接升级补跑实机流程验证。',
+      DEGRADED_RISK_DISCLOSURE_REQUIREMENT
+    ].join('\n');
+  }
 
   if (analysis.hasBuildOrUnitAfterWrite) {
     const sampleText = analysis.buildOrUnitSamples.length > 0
@@ -933,14 +1322,15 @@ function buildStopLiveVerifyReason(analysis) {
       : '';
     return [
       `【天工实机验证门禁】检测到本轮修改了实质源码（${fileText}），但最后一次改动后仅执行了构建/静态检查/单元测试${sampleText}，尚未见真实入口的实机流程验证记录。`,
-      '单测与构建通过只能验证局部假设，无法保证真实链路已接通且产生预期效果。请从真实入口用贴近真实的数据或真实运行环境跑通完整流程，核对实际输出、状态变化或日志（本地服务优先使用 dev_server_* 或真实接口，前端页面可派 browser 子代理检查控制台与核心渲染并仅回传文字结论）。',
-      '若确因环境或外部依赖受限无法实机运行，请向用户明确说明未验证边界（勿拿单测代替实机结论）后即可正常结束（或在消息中附带 #skip-verify）。'
+      '单测与构建通过只能验证局部假设，无法保证真实链路已接通且产生预期效果。请先核查项目配置与本地环境，从真实入口用贴近真实的数据或真实运行环境跑通完整流程，核对实际输出、状态变化或日志（本地服务优先使用 dev_server_* 或真实接口，前端页面可派 browser 子代理检查控制台与核心渲染并仅回传文字结论）。',
+      DEGRADED_RISK_DISCLOSURE_REQUIREMENT
     ].join('\n');
   }
 
   return [
     `【天工实机验证门禁】检测到本轮修改了实质源码（${fileText}），但最后一次改动后尚未运行任何构建测试或实机流程验证即准备收尾。`,
-    '请先运行必要构建/测试，并从真实入口用贴近真实的数据走通完整流程，核对实际输出、状态变化或日志确认生效；若确因环境受限无法实机运行，请向用户明确说明未验证边界后即可正常结束（或在消息中附带 #skip-verify）。'
+    '请先运行必要构建/测试，并先核查本地环境后从真实入口用贴近真实的数据走通完整流程，核对实际输出、状态变化或日志确认生效。',
+    DEGRADED_RISK_DISCLOSURE_REQUIREMENT
   ].join('\n');
 }
 
@@ -984,12 +1374,15 @@ export function evaluateLiveVerificationStopGate(payload, ctx, { getHierarchy } 
   markStateKey(dedupeKey, {
     writeAnchor: analysis.writeAnchor,
     files: analysis.substantiveFiles,
-    hasBuildOrUnitAfterWrite: analysis.hasBuildOrUnitAfterWrite
+    hasBuildOrUnitAfterWrite: analysis.hasBuildOrUnitAfterWrite,
+    hasSecondaryAfterWrite: analysis.hasSecondaryAfterWrite
   }, { dataDir, now });
 
-  const modeSummary = analysis.hasBuildOrUnitAfterWrite
-    ? '仅跑构建/单测，缺少真实入口实机验证'
-    : '修改源码后未见运行与实机验证';
+  const modeSummary = analysis.hasSecondaryAfterWrite
+    ? '仅跑临时次级验证脚手架，未走真实入口'
+    : (analysis.hasBuildOrUnitAfterWrite
+        ? '仅跑构建/单测，缺少真实入口实机验证'
+        : '修改源码后未见运行与实机验证');
 
   appendEvent({
     ts: now,

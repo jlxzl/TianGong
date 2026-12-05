@@ -10,6 +10,7 @@ import { readEvents } from '../src/core/events.mjs';
 import {
   analyzeCurrentTurnVerification,
   classifyShellCommand,
+  isScratchOrTempPath,
   isSubstantiveCodePath
 } from '../src/modules/quota-guard/live-verification-guard.mjs';
 
@@ -442,11 +443,12 @@ test('SessionStart 与 Stop 实机验证门禁集成：拦截、单次去重、�
   try {
     env.setQuota({ fiveHourPct: 80, weeklyPct: 85, now });
 
-    // 1. SessionStart 默认注入实机流程验证约定；关闭开关后不注入
+    // 1. SessionStart 默认同步实机流程验证开启态与第 7 节引用；关闭开关后显式标明关闭以覆盖常驻规则第 7 节
     const startDefault = dispatchHookEvent('SessionStart', { conversationId: 'c-start-1' }, { ...env, now });
     const startMsg = startDefault.injectSteps[0].systemMessage.systemMessage;
     assert.match(startMsg, /实机流程验证: 开启（含 Stop 兜底门禁）/);
-    assert.match(startMsg, /构建\/单测通过 ≠ 真实流程生效/);
+    assert.match(startMsg, /常驻规则第 7 节/);
+    assert.match(startMsg, /高危风险/);
 
     const disabledSettings = cloneDefaults();
     disabledSettings.modules.quotaGuard.liveVerification.enabled = false;
@@ -455,7 +457,7 @@ test('SessionStart 与 Stop 实机验证门禁集成：拦截、单次去重、�
       settings: disabledSettings,
       now
     });
-    assert.doesNotMatch(startOff.injectSteps[0].systemMessage.systemMessage, /实机流程验证/);
+    assert.match(startOff.injectSteps[0].systemMessage.systemMessage, /实机流程验证: 关闭/);
 
     // 2. 改了核心逻辑后仅跑 npm run build && npm test -> Stop 拦截 1 次并记审计事件
     const convId = 'c-live-unit-only';
@@ -745,5 +747,281 @@ test('settings: liveVerification 配置默认值、消毒与持久化读写', ()
     assert.equal(reloaded.modules.quotaGuard.liveVerification.stopGateEnabled, false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('isScratchOrTempPath 与 classifyShellCommand 四档分类：封堵 PowerShell 误放行与临时替身绕过', () => {
+  // 临时/脑区路径识别
+  assert.equal(isScratchOrTempPath('C:/Users/demo/.gemini/antigravity/brain/abc/scratch/verify-flow/VerifyFlow.csproj'), true);
+  assert.equal(isScratchOrTempPath('C:\\Users\\demo\\AppData\\Local\\Temp\\verify.mjs'), true);
+  assert.equal(isScratchOrTempPath('/tmp/probe.py'), true);
+  assert.equal(isScratchOrTempPath('/var/folders/aa/bb/T/check.sh'), true);
+  assert.equal(isScratchOrTempPath('$env:TEMP/harness.ps1'), true);
+  assert.equal(isScratchOrTempPath('%TEMP%\\mock.exe'), true);
+  assert.equal(isScratchOrTempPath('d:/proj/src/templates/template.mjs'), false);
+  assert.equal(isScratchOrTempPath('d:/proj/src/tmp_utils/calc.mjs'), false);
+  assert.equal(isScratchOrTempPath('d:/proj/RCS/bin/Release/net8.0/publish/RCS.exe'), false);
+
+  // PowerShell 只读查询、管道格式化、进程清理与退出码检查 -> ignored（严禁误判为 live）
+  assert.equal(
+    classifyShellCommand(
+      'Get-Item "d:\\proj\\RCS\\publish\\RCS.exe","d:\\proj\\WCS\\publish\\WCS.Service.dll" | Select-Object FullName,Length,LastWriteTime | Format-Table -AutoSize'
+    ),
+    'ignored'
+  );
+  assert.equal(
+    classifyShellCommand('Get-Process -Name "WCS.Service" -ErrorAction SilentlyContinue | Stop-Process -Force'),
+    'ignored'
+  );
+  assert.equal(
+    classifyShellCommand('Test-NetConnection -ComputerName 127.0.0.1 -Port 7001 -InformationLevel Quiet'),
+    'ignored'
+  );
+  assert.equal(
+    classifyShellCommand('Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike "127.*" } | Select-Object IPAddress'),
+    'ignored'
+  );
+  assert.equal(
+    classifyShellCommand('git -C "d:/proj" checkout -- Worker.cs; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; git -C "d:/proj" status'),
+    'ignored'
+  );
+  assert.equal(
+    classifyShellCommand('$deadline = (Get-Date).AddSeconds(20); while ((Get-Date) -lt $deadline) { Start-Sleep 1 }'),
+    'ignored'
+  );
+
+  // 临时/脑区目录自写验证脚手架或临时二进制 -> secondary（即使名称含 smoke/e2e 也不得误升格为 live）
+  assert.equal(
+    classifyShellCommand('dotnet run --project "C:/Users/demo/.gemini/antigravity/brain/conv1/scratch/verify-flow/VerifyFlow.csproj" -c Release'),
+    'secondary'
+  );
+  assert.equal(
+    classifyShellCommand('dotnet run --project "C:/Users/demo/.gemini/antigravity/brain/conv1/scratch/e2e-smoke/SmokeTest.csproj"'),
+    'secondary'
+  );
+  assert.equal(
+    classifyShellCommand('node "C:/Users/demo/AppData/Local/Temp/verify_mock.mjs"'),
+    'secondary'
+  );
+  assert.equal(
+    classifyShellCommand('python "/tmp/integration_stub.py"'),
+    'secondary'
+  );
+  assert.equal(
+    classifyShellCommand('pwsh -NoProfile -File "C:/Users/demo/AppData/Local/Temp/check.ps1"'),
+    'secondary'
+  );
+  assert.equal(
+    classifyShellCommand('Set-Location "C:/Users/demo/.gemini/antigravity/brain/conv1/scratch/verify"; .\\VerifyFlow.exe'),
+    'secondary'
+  );
+  assert.equal(
+    classifyShellCommand('Start-Process -FilePath "C:/Users/demo/AppData/Local/Temp/mock-runner.exe"'),
+    'secondary'
+  );
+  assert.equal(
+    classifyShellCommand('pwsh -NoProfile -Command "dotnet run --project \'C:/Users/demo/AppData/Local/Temp/Test.csproj\'"'),
+    'secondary'
+  );
+
+  // 项目真实入口（哪怕读取临时目录数据文件，或处于控制流块内）-> live 零误伤
+  assert.equal(
+    classifyShellCommand('node dist/cli.mjs --input "C:/Users/demo/AppData/Local/Temp/sample.json"'),
+    'live'
+  );
+  assert.equal(
+    classifyShellCommand('python src/main.py --data "/tmp/real_input.csv"'),
+    'live'
+  );
+  assert.equal(
+    classifyShellCommand('dotnet run --project src/App -- --cfg "C:/Users/demo/AppData/Local/Temp/cfg.json"'),
+    'live'
+  );
+  assert.equal(
+    classifyShellCommand('Set-Location "d:\\proj\\WCS\\publish"; .\\WCS.Service.exe'),
+    'live'
+  );
+  assert.equal(
+    classifyShellCommand('Set-Location "C:/Users/demo/AppData/Local/Temp"; curl -s http://127.0.0.1:7001/health'),
+    'live'
+  );
+  assert.equal(
+    classifyShellCommand('if (Test-Path dist/app.mjs) { node dist/app.mjs --probe }'),
+    'live'
+  );
+  assert.equal(
+    classifyShellCommand('Start-Process -FilePath ".\\RCS.exe"'),
+    'live'
+  );
+});
+
+test('Stop 实机验证门禁回归：仅跑临时目录替身程序与查产物时间戳须拦截并要求重点风险披露；启动真实发布进程后放行', () => {
+  const env = createStopTestEnv();
+  const now = 1_796_300_000_000;
+  try {
+    env.setQuota({ fiveHourPct: 85, weeklyPct: 90, now });
+
+    // 复现真实翻车场景（第 1 轮）：改完核心源码后仅跑了 dotnet build + scratch 临时验证项目 + dotnet publish + Get-Item | Select-Object
+    const convId = 'c-secondary-regression';
+    const round1Path = env.writeTranscript(convId, [
+      { step_index: 100, type: 'USER_INPUT', content: '全部修改，最后给我发布后的本地地址' },
+      {
+        step_index: 120,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'edit_file', args: encodedArgs({ Path: 'd:\\proj\\WCS\\Services\\RcsStationPlacementCheckService.cs' }) },
+          { name: 'edit_file', args: encodedArgs({ Path: 'd:\\proj\\RCS\\Services\\Core\\TaskManager.cs' }) }
+        ]
+      },
+      {
+        step_index: 129,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'mcp_agy-fast_fast_run_checks',
+            args: encodedArgs({
+              commands: [
+                { command: 'dotnet build "d:/proj/RCS/RCS.sln" -c Release' },
+                { command: 'dotnet build "d:/proj/WCS/WCS.sln" -c Release' }
+              ]
+            })
+          }
+        ]
+      },
+      {
+        step_index: 131,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'run_command',
+            args: encodedArgs({
+              CommandLine: 'dotnet run --project "C:/Users/demo/.gemini/antigravity/brain/conv1/scratch/verify-flow/VerifyFlow.csproj" -c Release'
+            })
+          }
+        ]
+      },
+      {
+        step_index: 136,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'mcp_agy-fast_fast_run_checks',
+            args: encodedArgs({
+              commands: [
+                { command: 'dotnet publish "d:/proj/RCS/RCS/RCS.csproj" -c Release' },
+                { command: 'dotnet publish "d:/proj/WCS/WCS.Service/WCS.Service.csproj" -c Release' }
+              ]
+            })
+          }
+        ]
+      },
+      {
+        step_index: 141,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'run_command',
+            args: encodedArgs({
+              CommandLine: 'Get-Item "d:\\proj\\RCS\\publish\\RCS.exe","d:\\proj\\WCS\\publish\\WCS.Service.dll" | Select-Object FullName,Length,LastWriteTime | Format-Table -AutoSize'
+            })
+          }
+        ]
+      }
+    ]);
+
+    const stopRound1 = dispatchHookEvent('Stop', {
+      conversationId: convId,
+      transcriptPath: round1Path,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '全部修改，最后给我发布后的本地地址'
+    }, { ...env, now });
+
+    assert.equal(stopRound1.decision, 'continue', '仅跑临时替身脚手架 + Get-Item 查时间戳必须拦截 1 次');
+    assert.match(stopRound1.reason, /临时\/脑区目录的自写次级验证程序/);
+    assert.match(stopRound1.reason, /VerifyFlow\.csproj/);
+    assert.match(stopRound1.reason, /降级验证与高危风险说明/);
+    assert.match(stopRound1.reason, /ORM\/SQL 表达式翻译/);
+
+    const events = readEvents({ dataDir: env.dataDir });
+    assert.ok(
+      events.some((e) => e.rule === 'stop_require_live_verification' && /临时次级验证脚手架/.test(e.reason)),
+      '审计日志应明确记录命中了次级验证兜底'
+    );
+
+    // 同一批改动去重：补充完高危风险说明后再次 Stop 直接放行
+    const stopRound1Again = dispatchHookEvent('Stop', {
+      conversationId: convId,
+      transcriptPath: round1Path,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '全部修改，最后给我发布后的本地地址'
+    }, { ...env, now });
+    assert.deepEqual(stopRound1Again, {});
+
+    // 复现真机实测场景（第 2 轮）：修完 Bug 后重启真实发布版 WCS.Service.exe，再跑驱动脚本与清理进程 -> 直接放行
+    const round2Path = env.writeTranscript(convId, [
+      { step_index: 153, type: 'USER_INPUT', content: '我都在 docker 开起来了，你自己测试吧' },
+      {
+        step_index: 201,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'edit_file', args: encodedArgs({ Path: 'd:\\proj\\WCS\\Services\\RcsStationPlacementCheckService.cs' }) }
+        ]
+      },
+      {
+        step_index: 207,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'run_command',
+            args: encodedArgs({
+              CommandLine: 'Get-Process -Name "WCS.Service" -ErrorAction SilentlyContinue | Stop-Process -Force; Set-Location "d:\\proj\\WCS"; dotnet publish WCS.Service/WCS.Service.csproj -c Release; Set-Location "d:\\proj\\WCS\\publish"; .\\WCS.Service.exe'
+            })
+          }
+        ]
+      },
+      {
+        step_index: 209,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'run_command',
+            args: encodedArgs({
+              CommandLine: 'dotnet run --project "C:/Users/demo/.gemini/antigravity/brain/conv1/scratch/verify-flow/VerifyFlow.csproj" -c Release'
+            })
+          }
+        ]
+      },
+      {
+        step_index: 222,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          {
+            name: 'run_command',
+            args: encodedArgs({
+              CommandLine: 'Get-Process -Name "RCS","WCS.Service" -ErrorAction SilentlyContinue | Stop-Process -Force'
+            })
+          }
+        ]
+      }
+    ]);
+
+    const stopRound2 = dispatchHookEvent('Stop', {
+      conversationId: convId,
+      transcriptPath: round2Path,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '我都在 docker 开起来了，你自己测试吧'
+    }, { ...env, now });
+    assert.deepEqual(stopRound2, {}, '已真实启动发布版 WCS.Service.exe 并联调通过后应直接放行');
+  } finally {
+    env.cleanup();
   }
 });
