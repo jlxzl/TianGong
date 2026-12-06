@@ -17,6 +17,7 @@ import {
   statSync
 } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import {
   atomicWriteFileSync,
   readFileSyncWithRetry,
@@ -28,8 +29,10 @@ import {
   readConversationGenerations,
   readConversationSteps,
   readConversationSummaries,
+  readQuotaHistory,
   statSqliteWatermark
 } from './antigravity-db.mjs';
+import { SEVEN_DAYS_MS } from './quota-calibration.mjs';
 import {
   CACHE_DROP_CAUSES,
   CONTEXT_CATEGORY_META,
@@ -1584,6 +1587,9 @@ export function scanContextLedgerOnce({
               stateChanged = true;
             }
             const stepTs = toNonNegInt(st.timestampMs) || item.mtimeMs || now;
+            if (stepTs > convState.lastActiveMs) {
+              convState.lastActiveMs = stepTs;
+            }
             if (Number.isInteger(st.idx)) {
               stepTimestampMap.set(st.idx, stepTs);
               if (typeof st.timings?.durationMs === 'number' && Number.isFinite(st.timings.durationMs)) {
@@ -2022,7 +2028,7 @@ function sessionMatchesWorkspace(conv, selectedWorkspace) {
   return false;
 }
 
-function sessionMatchesQuery(conv, queryLower, targetDateKeys) {
+function sessionMatchesQuery(conv, queryLower, targetDateKeys, overrideSlicesByDate = null) {
   if (!queryLower) return true;
   if (conv.title.toLowerCase().includes(queryLower)) return true;
   if (conv.conversationId.toLowerCase().includes(queryLower)) return true;
@@ -2033,14 +2039,18 @@ function sessionMatchesQuery(conv, queryLower, targetDateKeys) {
   if (conv.agentName.toLowerCase().includes(queryLower)) return true;
   if (conv.lastUserMessage && conv.lastUserMessage.toLowerCase().includes(queryLower)) return true;
 
-  for (const map of [conv.skills, conv.tools, conv.commands]) {
-    for (const k of Object.keys(map || {})) {
-      if (k.toLowerCase().includes(queryLower)) return true;
+  if (!overrideSlicesByDate) {
+    for (const map of [conv.skills, conv.tools, conv.commands]) {
+      for (const k of Object.keys(map || {})) {
+        if (k.toLowerCase().includes(queryLower)) return true;
+      }
     }
   }
   if (targetDateKeys) {
     for (const dk of targetDateKeys) {
-      const slice = conv.dailySlices?.[dk];
+      const slice = overrideSlicesByDate && overrideSlicesByDate.has(dk)
+        ? (overrideSlicesByDate.get(dk)?.slice || null)
+        : conv.dailySlices?.[dk];
       if (!slice) continue;
       for (const map of [slice.skills, slice.tools, slice.commands, slice.byModel]) {
         for (const k of Object.keys(map || {})) {
@@ -2148,11 +2158,629 @@ function computeBackfillProgress(state, appDataDir, now) {
   }
 }
 
-function summarizeConvInWindow(conv, targetDateKeySet) {
+function localDayBoundsMs(dateKey) {
+  const d = parseLocalDateKey(dateKey);
+  if (!d) return null;
+  const y = d.getFullYear();
+  const m = d.getMonth();
+  const day = d.getDate();
+  return {
+    dayStartMs: new Date(y, m, day, 0, 0, 0, 0).getTime(),
+    dayEndMs: new Date(y, m, day + 1, 0, 0, 0, 0).getTime()
+  };
+}
+
+/**
+ * 解析当前或上一周限额周期的精确起止毫秒区间（仅聚焦周限额，优先当前活跃账号的 Gemini 池）
+ */
+export function resolveWeeklyQuotaCycleWindow(mode = 'cycle', { dataDir, appDataDir, now = Date.now() } = {}) {
+  const safeMode = mode === 'prev_cycle' ? 'prev_cycle' : 'cycle';
+  const unavailable = {
+    mode: safeMode,
+    available: false,
+    fallbackRange: '7d',
+    inferred: false,
+    poolKey: 'gemini',
+    window: 'weekly',
+    startMs: 0,
+    endMs: 0,
+    resetTimeMs: 0,
+    remainingPct: null,
+    usedPct: null,
+    active: false,
+    hasPreviousCycle: false
+  };
+
+  let hist;
+  try {
+    hist = readQuotaHistory({
+      dataDir,
+      appDataDir,
+      window: 'weekly',
+      rangeDays: 90,
+      includeCheckpoints: false,
+      limit: 100,
+      now
+    });
+  } catch {
+    return unavailable;
+  }
+
+  const allWeekly = Array.isArray(hist?.cycles)
+    ? hist.cycles.filter((c) => c && c.window === 'weekly')
+    : [];
+  if (allWeekly.length === 0) return unavailable;
+
+  const geminiWeekly = allWeekly.filter((c) => (c.poolKey || 'gemini') === 'gemini');
+  const poolScoped = geminiWeekly.length > 0 ? geminiWeekly : allWeekly;
+
+  const sortByRecentDesc = (a, b) => {
+    const aRef = Math.max(Number(a.resetTimeMs || 0), Number(a.lastAt || 0), Number(a.cycleStartMs || 0));
+    const bRef = Math.max(Number(b.resetTimeMs || 0), Number(b.lastAt || 0), Number(b.cycleStartMs || 0));
+    return bRef - aRef;
+  };
+
+  const activeCandidates = poolScoped.filter((c) => c.active === true).sort((a, b) => Number(b.lastAt || 0) - Number(a.lastAt || 0));
+  const preferredAccount = String(activeCandidates[0]?.accountEmail || '').trim().toLowerCase();
+  const acctScoped = preferredAccount
+    ? poolScoped.filter((c) => String(c.accountEmail || '').trim().toLowerCase() === preferredAccount)
+    : poolScoped;
+  const scoped = acctScoped.length > 0 ? acctScoped : poolScoped;
+
+  let current = scoped.filter((c) => c.active === true).sort((a, b) => Number(b.lastAt || 0) - Number(a.lastAt || 0))[0] || null;
+  if (!current) {
+    current = scoped
+      .filter((c) => !c.isIdle && Number(c.resetTimeMs || 0) > now)
+      .sort(sortByRecentDesc)[0] || null;
+  }
+  if (!current) {
+    current = scoped.filter((c) => !c.isIdle).sort(sortByRecentDesc)[0] || scoped.slice().sort(sortByRecentDesc)[0] || null;
+  }
+  if (!current) return unavailable;
+
+  const rawCurReset = toNonNegInt(current.resetTimeMs);
+  let curStartMs = toNonNegInt(current.cycleStartMs);
+  if (curStartMs <= 0 && rawCurReset > SEVEN_DAYS_MS) {
+    curStartMs = rawCurReset - SEVEN_DAYS_MS;
+  }
+  if (curStartMs <= 0) {
+    const fallbackAnchor = toNonNegInt(current.lastAt) || now;
+    curStartMs = Math.max(0, fallbackAnchor - SEVEN_DAYS_MS);
+  }
+  const curResetMs = rawCurReset > curStartMs ? rawCurReset : curStartMs + SEVEN_DAYS_MS;
+
+  // 若最近已知周限额周期已过重置点但尚未完成新一轮采样，自动按 7 天滚存推算当前/上一周期，避免藏匿重置后新会话
+  if (curResetMs <= now) {
+    const elapsedCycles = Math.floor((now - curResetMs) / SEVEN_DAYS_MS);
+    const rolledStartMs = curResetMs + elapsedCycles * SEVEN_DAYS_MS;
+    const rolledResetMs = rolledStartMs + SEVEN_DAYS_MS;
+    if (safeMode === 'cycle') {
+      return {
+        mode: 'cycle',
+        available: true,
+        fallbackRange: null,
+        inferred: true,
+        poolKey: current.poolKey || 'gemini',
+        window: 'weekly',
+        startMs: rolledStartMs,
+        endMs: Math.min(now, rolledResetMs),
+        resetTimeMs: rolledResetMs,
+        remainingPct: null,
+        usedPct: null,
+        active: true,
+        hasPreviousCycle: true
+      };
+    }
+    if (elapsedCycles === 0 && !current.isIdle) {
+      return {
+        mode: 'prev_cycle',
+        available: true,
+        fallbackRange: null,
+        inferred: false,
+        poolKey: current.poolKey || 'gemini',
+        window: 'weekly',
+        startMs: curStartMs,
+        endMs: curResetMs,
+        resetTimeMs: curResetMs,
+        remainingPct: typeof current.remainingPct === 'number' && Number.isFinite(current.remainingPct) ? current.remainingPct : null,
+        usedPct: typeof current.usedPct === 'number' && Number.isFinite(current.usedPct) ? current.usedPct : null,
+        active: false,
+        hasPreviousCycle: true
+      };
+    }
+    return {
+      mode: 'prev_cycle',
+      available: true,
+      fallbackRange: null,
+      inferred: true,
+      poolKey: current.poolKey || 'gemini',
+      window: 'weekly',
+      startMs: Math.max(0, rolledStartMs - SEVEN_DAYS_MS),
+      endMs: rolledStartMs,
+      resetTimeMs: rolledStartMs,
+      remainingPct: null,
+      usedPct: null,
+      active: false,
+      hasPreviousCycle: true
+    };
+  }
+
+  const curEndMs = Math.max(curStartMs, Math.min(now, curResetMs));
+
+  if (safeMode === 'cycle') {
+    return {
+      mode: 'cycle',
+      available: true,
+      fallbackRange: null,
+      inferred: false,
+      poolKey: current.poolKey || 'gemini',
+      window: 'weekly',
+      startMs: curStartMs,
+      endMs: curEndMs,
+      resetTimeMs: curResetMs,
+      remainingPct: typeof current.remainingPct === 'number' && Number.isFinite(current.remainingPct) ? current.remainingPct : null,
+      usedPct: typeof current.usedPct === 'number' && Number.isFinite(current.usedPct) ? current.usedPct : null,
+      active: Boolean(current.active),
+      hasPreviousCycle: true
+    };
+  }
+
+  // 解析上一周限额周期：仅匹配与当前周期相邻的上一条非空转归档（兼容官方提前重置导致原 resetTimeMs 晚于 curStartMs，同时拒绝跨整周陈旧归档）
+  const prevCandidates = scoped
+    .filter((c) => {
+      if (c === current || (current.cycleKey && c.cycleKey === current.cycleKey)) return false;
+      if (c.isIdle) return false;
+      const cReset = toNonNegInt(c.resetTimeMs);
+      const cLast = toNonNegInt(c.lastAt);
+      const cStart = toNonNegInt(c.cycleStartMs) || (cReset > SEVEN_DAYS_MS ? cReset - SEVEN_DAYS_MS : 0);
+      if (!(cStart > 0 && cStart < curStartMs - 60_000)) return false;
+      // 提前归档的旧周期其原定 resetTimeMs 可能仍大于 curStartMs，此时以末次采样 lastAt 判定真实邻接结束点
+      const cActualEnd = (cReset > cStart && cReset <= curStartMs + 10 * 60_000)
+        ? cReset
+        : (cLast >= cStart && cLast <= curStartMs + 10 * 60_000
+          ? cLast
+          : (cReset > cStart ? cReset : cStart + SEVEN_DAYS_MS));
+      return cActualEnd > curStartMs - SEVEN_DAYS_MS && cActualEnd <= curStartMs + 10 * 60_000;
+    })
+    .sort(sortByRecentDesc);
+
+  const prev = prevCandidates[0] || null;
+  if (prev) {
+    const rawPrevReset = toNonNegInt(prev.resetTimeMs);
+    let prevStartMs = toNonNegInt(prev.cycleStartMs);
+    if (prevStartMs <= 0 && rawPrevReset > SEVEN_DAYS_MS) {
+      prevStartMs = rawPrevReset - SEVEN_DAYS_MS;
+    }
+    if (prevStartMs <= 0) {
+      prevStartMs = Math.max(0, curStartMs - SEVEN_DAYS_MS);
+    }
+    const prevEndMs = rawPrevReset > prevStartMs
+      ? Math.min(rawPrevReset, curStartMs)
+      : Math.min(prevStartMs + SEVEN_DAYS_MS, curStartMs);
+    return {
+      mode: 'prev_cycle',
+      available: true,
+      fallbackRange: null,
+      inferred: false,
+      poolKey: prev.poolKey || current.poolKey || 'gemini',
+      window: 'weekly',
+      startMs: prevStartMs,
+      endMs: Math.max(prevStartMs, prevEndMs),
+      resetTimeMs: rawPrevReset > prevStartMs ? rawPrevReset : prevEndMs,
+      remainingPct: typeof prev.remainingPct === 'number' && Number.isFinite(prev.remainingPct) ? prev.remainingPct : null,
+      usedPct: typeof prev.usedPct === 'number' && Number.isFinite(prev.usedPct) ? prev.usedPct : null,
+      active: false,
+      hasPreviousCycle: true
+    };
+  }
+
+  const inferredStartMs = Math.max(0, curStartMs - SEVEN_DAYS_MS);
+  return {
+    mode: 'prev_cycle',
+    available: true,
+    fallbackRange: null,
+    inferred: true,
+    poolKey: current.poolKey || 'gemini',
+    window: 'weekly',
+    startMs: inferredStartMs,
+    endMs: curStartMs,
+    resetTimeMs: curStartMs,
+    remainingPct: null,
+    usedPct: null,
+    active: false,
+    hasPreviousCycle: true
+  };
+}
+
+/**
+ * 仅对跨周限额起止时刻的边界日做会话毫秒级精确切片：
+ * - 整日记录全在窗口外 -> null
+ * - 整日记录全在窗口内 -> 直接复用原 dailySlice（零额外 I/O）
+ * - 会话跨边界时刻 -> 从 conversations/<id>.db 与 transcript.jsonl 精确过滤毫秒窗内记录
+ */
+function sliceConversationOnBoundaryDay(
+  conv,
+  boundaryDateKey,
+  { startMs, endMs, inclusiveEnd, appDataDir, prefixChanges = [], now = Date.now() }
+) {
+  const fullSlice = conv.dailySlices?.[boundaryDateKey] || null;
+  const inWindow = (ts) => ts >= startMs && (inclusiveEnd ? ts <= endMs : ts < endMs);
+  const boundaryBounds = localDayBoundsMs(boundaryDateKey);
+  const maxKnownTs = Math.max(toNonNegInt(conv.lastActiveMs), toNonNegInt(conv.lastMtimeMs));
+  // 零 I/O 数学快路径：兼顾旧账本与纯 step 推进的 lastMtimeMs，确认整个会话上界再免开库
+  if (maxKnownTs > 0) {
+    if (maxKnownTs < startMs) {
+      return fullSlice ? { slice: null, partial: false, excluded: true } : null;
+    }
+    if (boundaryBounds && boundaryBounds.dayStartMs >= startMs && (inclusiveEnd ? maxKnownTs <= endMs : maxKnownTs < endMs)) {
+      return fullSlice ? { slice: fullSlice, partial: false } : null;
+    }
+  }
+
+  const rootDir = getAntigravityRoot(appDataDir);
+  const dbPath = join(rootDir, 'conversations', `${conv.conversationId}.db`);
+
+  if (!existsSync(dbPath)) {
+    // 原始会话库已归档删除或测试仅构造账本 JSON：按会话末次活跃时间戳保守归属（含上界排除）
+    const lastTs = toNonNegInt(conv.lastActiveMs || conv.lastMtimeMs);
+    if (lastTs > 0 && !inWindow(lastTs)) {
+      if (lastTs < startMs) {
+        return fullSlice ? { slice: null, partial: false, excluded: true } : null;
+      }
+      const otherKeys = Object.keys(conv.dailySlices || {}).filter((k) => k !== boundaryDateKey);
+      if (otherKeys.length === 0 && (inclusiveEnd ? lastTs > endMs : lastTs >= endMs)) {
+        return fullSlice ? { slice: null, partial: false, excluded: true } : null;
+      }
+    }
+    return fullSlice ? { slice: fullSlice, partial: false } : null;
+  }
+
+  let steps = [];
+  let gens = [];
+  try {
+    steps = readConversationSteps(conv.conversationId, { appDataDir, afterIdx: -1 });
+    gens = readConversationGenerations(conv.conversationId, { appDataDir, afterIdx: -1 });
+  } catch {
+    return fullSlice ? { slice: fullSlice, partial: false } : null;
+  }
+
+  const stepTimestampMap = new Map();
+  const stepDurationMap = new Map();
+  let dayStepsTotal = 0;
+  let dayStepsIn = 0;
+  let dayStepsOut = 0;
+  const inWindowSteps = [];
+
+  for (const st of steps) {
+    const stepTs = toNonNegInt(st.timestampMs) || conv.lastMtimeMs || now;
+    if (Number.isInteger(st.idx)) {
+      stepTimestampMap.set(st.idx, stepTs);
+      if (typeof st.timings?.durationMs === 'number' && Number.isFinite(st.timings.durationMs)) {
+        stepDurationMap.set(st.idx, st.timings.durationMs);
+      }
+    }
+    if (formatLocalDateKey(stepTs) === boundaryDateKey) {
+      dayStepsTotal += 1;
+      if (inWindow(stepTs)) {
+        dayStepsIn += 1;
+        inWindowSteps.push(st);
+      } else {
+        dayStepsOut += 1;
+      }
+    }
+  }
+
+  let dayGensTotal = 0;
+  let dayGensIn = 0;
+  let dayGensOut = 0;
+  const genRecords = [];
+
+  for (const gen of gens) {
+    if (!Number.isInteger(gen.idx)) continue;
+    const totalIn = toNonNegInt(gen.providerInputTokens);
+    const uncachedIn = toNonNegInt(gen.inputTokens);
+    const cacheRead = toNonNegInt(gen.cacheReadTokens);
+    const outputTok = toNonNegInt(gen.outputTokens);
+    const thinkingTok = toNonNegInt(gen.thinkingTokens);
+    const answerTok = toNonNegInt(gen.answerTokens);
+    if (!(totalIn > 0 || outputTok > 0 || thinkingTok > 0 || answerTok > 0)) continue;
+
+    const stepIndices = Array.isArray(gen.stepIndices) ? gen.stepIndices : [];
+    let stepIdx = null;
+    let rowTs = null;
+    let hasStepDur = false;
+    if (stepIndices.length > 0) {
+      stepIdx = Math.max(...stepIndices);
+      for (const si of stepIndices) {
+        if (stepDurationMap.has(si)) hasStepDur = true;
+      }
+      if (stepTimestampMap.has(stepIdx)) {
+        rowTs = stepTimestampMap.get(stepIdx);
+      }
+    }
+    rowTs = toNonNegInt(rowTs) || conv.lastActiveMs || conv.lastMtimeMs || now;
+    const dk = formatLocalDateKey(rowTs);
+    genRecords.push({ gen, rowTs, dk, stepIdx, hasStepDur, totalIn, uncachedIn, cacheRead, outputTok, thinkingTok, answerTok });
+    if (dk === boundaryDateKey) {
+      dayGensTotal += 1;
+      if (inWindow(rowTs)) {
+        dayGensIn += 1;
+      } else {
+        dayGensOut += 1;
+      }
+    }
+  }
+
+  // 快速分支 1：该日全部记录均在目标周期之外
+  if (dayGensIn === 0 && dayStepsIn === 0) {
+    if (dayGensTotal > 0 || dayStepsTotal > 0) {
+      return { slice: null, partial: false, excluded: true };
+    }
+    const lastTs = toNonNegInt(conv.lastActiveMs || conv.lastMtimeMs);
+    if (lastTs > 0 && !inWindow(lastTs)) {
+      return fullSlice ? { slice: null, partial: false, excluded: true } : null;
+    }
+    return fullSlice ? { slice: fullSlice, partial: false } : null;
+  }
+
+  // 快速分支 2：该日全部记录均在目标周期之内（95%+ 会话命中，直接复用账本日切片）
+  if (dayGensOut === 0 && dayStepsOut === 0 && fullSlice) {
+    return { slice: fullSlice, partial: false };
+  }
+
+  // 精确分支 3：会话横跨边界时刻，按毫秒重建目标窗内精确日切片
+  const out = createEmptyDailySlice();
+  out.stepsCount = inWindowSteps.length;
+  for (const st of inWindowSteps) {
+    if (typeof st.timings?.durationMs === 'number' && Number.isFinite(st.timings.durationMs) && st.timings.durationMs > 0) {
+      out.activeDurationMs = toNonNegFloat(out.activeDurationMs + st.timings.durationMs, 3);
+    }
+  }
+
+  const skillCountHint = Object.keys(conv.skills || {}).length;
+  const modelsState = {};
+  const needDropCheck = Boolean(fullSlice && fullSlice.unexpectedDrops > 0);
+  for (const rec of genRecords) {
+    const { gen, rowTs, dk, stepIdx, hasStepDur, totalIn, uncachedIn, cacheRead, outputTok, thinkingTok, answerTok } = rec;
+    const modelKey =
+      gen.normalizedModel ||
+      normalizeModelId(gen.modelName) ||
+      String(gen.modelName || 'unknown').trim().toLowerCase() ||
+      'unknown';
+    const modelDisplay = formatModelLabel(gen.modelName || modelKey) || gen.modelName || modelKey;
+    const prevModelState = modelsState[modelKey] || null;
+    const isConvFirst = gen.idx === 0 && Object.keys(modelsState).length === 0;
+
+    if (dk === boundaryDateKey && inWindow(rowTs)) {
+      const cost = estimateUsageCostUsd({
+        inputTokens: uncachedIn,
+        cacheReadTokens: cacheRead,
+        outputTokens: outputTok,
+        model: gen.modelName || modelKey,
+        date: boundaryDateKey,
+        strictUnpriced: true
+      });
+      const isUnpriced = Boolean(cost?.unpriced);
+
+      let isUnexpectedDrop = false;
+      let dropWasteUsd = 0;
+      if (needDropCheck && !isConvFirst && totalIn >= DEFAULT_MIN_DROP_CTX_TOKENS) {
+        const isFullDrop = cacheRead === 0;
+        const isSharpDrop = Boolean(
+          prevModelState &&
+          prevModelState.lastCtxTokens >= DEFAULT_MIN_DROP_CTX_TOKENS &&
+          cacheRead < prevModelState.lastCtxTokens * 0.7 &&
+          cacheRead / totalIn < 0.25
+        );
+        if ((isFullDrop || isSharpDrop) && prevModelState) {
+          const idleMinutes = prevModelState.lastRequestMs
+            ? Math.max(0, (rowTs - prevModelState.lastRequestMs) / 60000)
+            : Infinity;
+          const signals = inspectTranscriptTailForSignals(conv.conversationId, {
+            appDataDir,
+            prevStepIdx: prevModelState.lastStepIdx,
+            curStepIdx: stepIdx
+          });
+          const matchedChanges = filterPrefixChangesForWindow(
+            prefixChanges,
+            prevModelState.lastRequestMs,
+            rowTs,
+            conv.workspaceUri || conv.workspacePath
+          );
+          const attribution = classifyCacheDrop({
+            prevGen: prevModelState,
+            currGen: gen,
+            prevTsMs: prevModelState.lastRequestMs,
+            currTsMs: rowTs,
+            idleMinutes,
+            transcriptSignals: signals,
+            prefixChanges: matchedChanges,
+            minDropCtxTokens: DEFAULT_MIN_DROP_CTX_TOKENS,
+            unexpectedDropMaxIdleMinutes: DEFAULT_IDLE_DROP_MINUTES
+          });
+          if (!isExpectedCacheDropCause(attribution.cause)) {
+            isUnexpectedDrop = true;
+            const uncachedForDrop = Math.max(0, totalIn - cacheRead);
+            dropWasteUsd = estimateColdStartCostUsd(uncachedForDrop, gen.modelName || modelKey, {
+              date: boundaryDateKey
+            }).extraWasteUsd;
+          }
+        }
+      }
+
+      let fallbackDurMs = 0;
+      if (!hasStepDur) {
+        const ttft = typeof gen.ttftMs === 'number' && Number.isFinite(gen.ttftMs) ? Math.max(0, gen.ttftMs) : 0;
+        const stream = typeof gen.streamingMs === 'number' && Number.isFinite(gen.streamingMs) ? Math.max(0, gen.streamingMs) : 0;
+        fallbackDurMs = ttft + stream;
+      }
+
+      out.calls += 1;
+      out.inputTokens += uncachedIn;
+      out.cacheReadTokens += cacheRead;
+      out.outputTokens += outputTok;
+      out.thinkingTokens += thinkingTok;
+      out.answerTokens += answerTok;
+      out.estimatedCostUsd = toNonNegFloat(out.estimatedCostUsd + cost.totalUsd, 6);
+      if (isUnpriced) {
+        out.unpricedCalls += 1;
+        mergeStringArrayUnique(out.unpricedModels, [modelKey]);
+      }
+      if (isUnexpectedDrop) {
+        out.unexpectedDrops += 1;
+        out.unexpectedWasteUsd = toNonNegFloat(out.unexpectedWasteUsd + dropWasteUsd, 4);
+      }
+      if (fallbackDurMs > 0) {
+        out.activeDurationMs = toNonNegFloat(out.activeDurationMs + fallbackDurMs, 3);
+      }
+      mergeByModelMap(out.byModel, {
+        [modelKey]: {
+          label: modelDisplay,
+          calls: 1,
+          inputTokens: uncachedIn,
+          cacheReadTokens: cacheRead,
+          outputTokens: outputTok,
+          estimatedCostUsd: cost.totalUsd
+        }
+      });
+      const catDelta = estimateGenCategoryBreakdown(gen, { skillCount: skillCountHint });
+      for (const catKey of BILLED_CATEGORY_KEYS) {
+        out.byCategory[catKey] = (out.byCategory[catKey] || 0) + (catDelta[catKey] || 0);
+      }
+    }
+
+    modelsState[modelKey] = {
+      lastRequestMs: rowTs,
+      lastCtxTokens: totalIn,
+      lastStepIdx: stepIdx
+    };
+  }
+
+  // 仅对跨边界会话按 1MB 块流式扫描 transcript.jsonl（从偏移 0 起读，最高 64MB 上限，避免长会话尾部截取丢失边界日日志）
+  const transcriptPath = join(rootDir, 'brain', conv.conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+  if (existsSync(transcriptPath)) {
+    let fd = null;
+    try {
+      const st = statSync(transcriptPath);
+      const maxScanBytes = 64 * 1024 * 1024;
+      const totalLimit = Math.min(toNonNegInt(st.size), maxScanBytes);
+      if (totalLimit > 0) {
+        fd = openSync(transcriptPath, 'r');
+        const chunkBuf = Buffer.allocUnsafe(Math.min(totalLimit, MAX_TRANSCRIPT_CHUNK_BYTES));
+        const decoder = new StringDecoder('utf8');
+        const stopAfterTs = boundaryBounds ? boundaryBounds.dayEndMs + DAY_MS : 0;
+        let offset = 0;
+        let carry = '';
+        let skipOversizedLine = false;
+        let consecutivePastDay = 0;
+        let stopScan = false;
+
+        const processLine = (rawLine) => {
+          const trimmed = rawLine.trim();
+          if (!trimmed) return;
+          let entry;
+          try { entry = JSON.parse(trimmed); } catch { return; }
+          if (!entry || typeof entry !== 'object') return;
+          const entryTs = parseEntryTimestampMs(entry, stepTimestampMap, 0);
+          if (!entryTs) return;
+          if (stopAfterTs > 0 && entryTs > stopAfterTs) {
+            consecutivePastDay += 1;
+            if (consecutivePastDay >= 8) stopScan = true;
+            return;
+          }
+          consecutivePastDay = 0;
+          if (formatLocalDateKey(entryTs) !== boundaryDateKey || !inWindow(entryTs)) return;
+          const typeUpper = String(entry.type || '').toUpperCase();
+          if (typeUpper === 'USER_INPUT') {
+            out.turnsCount += 1;
+            const userText = [entry.content, entry.user_input, entry.text]
+              .filter((v) => typeof v === 'string' && v)
+              .join('\n');
+            for (const skillName of extractSkillsFromUserInput(userText)) {
+              incrementCountMap(out.skills, skillName, 1);
+            }
+          } else if (typeUpper === 'PLANNER_RESPONSE' && Array.isArray(entry.tool_calls)) {
+            for (const tc of entry.tool_calls) {
+              if (!tc || typeof tc !== 'object') continue;
+              const toolName = String(tc.name || '').trim();
+              if (!toolName) continue;
+              incrementCountMap(out.tools, toolName, 1);
+              const args = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
+              for (const skillName of extractSkillsFromToolCall(toolName, args)) {
+                incrementCountMap(out.skills, skillName, 1);
+              }
+              for (const prog of extractProgramsFromToolCall(toolName, args)) {
+                incrementCountMap(out.commands, prog, 1);
+              }
+            }
+          }
+        };
+
+        while (offset < totalLimit && !stopScan) {
+          const toRead = Math.min(chunkBuf.length, totalLimit - offset);
+          const actual = readSync(fd, chunkBuf, 0, toRead, offset);
+          if (actual <= 0) break;
+          offset += actual;
+          const piece = decoder.write(chunkBuf.subarray(0, actual));
+          let cursor = 0;
+          while (cursor < piece.length && !stopScan) {
+            const nl = piece.indexOf('\n', cursor);
+            if (nl === -1) {
+              if (!skipOversizedLine) {
+                carry += piece.slice(cursor);
+                if (carry.length > MAX_TRANSCRIPT_CHUNK_BYTES) {
+                  carry = '';
+                  skipOversizedLine = true;
+                }
+              }
+              break;
+            }
+            if (skipOversizedLine) {
+              skipOversizedLine = false;
+              carry = '';
+            } else {
+              const line = carry ? carry + piece.slice(cursor, nl) : piece.slice(cursor, nl);
+              carry = '';
+              if (line.length <= MAX_TRANSCRIPT_CHUNK_BYTES) {
+                processLine(line);
+              }
+            }
+            cursor = nl + 1;
+          }
+        }
+
+        if (!stopScan && !skipOversizedLine) {
+          const tail = carry + decoder.end();
+          if (tail && tail.length <= MAX_TRANSCRIPT_CHUNK_BYTES) {
+            processLine(tail);
+          }
+        }
+      }
+    } catch {
+      // Fail-Open：transcript 读取异常不阻断基础 token 与费用统计
+    } finally {
+      if (fd !== null) {
+        try { closeSync(fd); } catch { /* noop */ }
+      }
+    }
+  }
+
+  return { slice: out, partial: true };
+}
+
+function summarizeConvInWindow(conv, targetDateKeySet, overrideSlicesByDate = null) {
   const out = createEmptyDailySlice();
   let matchedAnySlice = false;
+  let hasPartialBoundary = false;
   for (const dk of targetDateKeySet) {
-    const sl = conv.dailySlices?.[dk];
+    let sl;
+    if (overrideSlicesByDate && overrideSlicesByDate.has(dk)) {
+      const ov = overrideSlicesByDate.get(dk);
+      sl = ov ? ov.slice : null;
+      if (ov?.partial || ov?.excluded) hasPartialBoundary = true;
+    } else {
+      sl = conv.dailySlices?.[dk];
+    }
     if (!sl) continue;
     matchedAnySlice = true;
     out.calls += sl.calls;
@@ -2177,7 +2805,7 @@ function summarizeConvInWindow(conv, targetDateKeySet) {
     mergeCountMap(out.tools, sl.tools);
     mergeCountMap(out.commands, sl.commands);
   }
-  return { matchedAnySlice, slice: out };
+  return { matchedAnySlice, hasPartialBoundary, slice: out };
 }
 
 function buildDailyBucketFromSlice(dateKey, slice, sessionsCount) {
@@ -2243,7 +2871,7 @@ function sortSessionCards(cards, sort) {
  */
 export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = Date.now() } = {}) {
   const safeParams = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
-  const range = sanitizeInsightsRange(safeParams.range, '7d');
+  const range = sanitizeInsightsRange(safeParams.range, 'cycle');
   const selectedDate = sanitizeDateKey(safeParams.date);
   let startDate = sanitizeDateKey(safeParams.startDate);
   let endDate = sanitizeDateKey(safeParams.endDate);
@@ -2284,6 +2912,8 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
   const todayKey = formatLocalDateKey(now) || formatLocalDateKey(Date.now());
   const rangeDays = range === '1d' ? 1 : (range === '30d' ? 30 : 7);
 
+  let quotaCycle = null;
+  let exactCycleWindow = null;
   let seriesDateKeys;
   if (selectedDate) {
     seriesDateKeys = [selectedDate];
@@ -2304,12 +2934,43 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
       startDate = seriesDateKeys[0];
       endDate = seriesDateKeys[seriesDateKeys.length - 1];
     }
+  } else if (range === 'cycle' || range === 'prev_cycle') {
+    quotaCycle = resolveWeeklyQuotaCycleWindow(range, { dataDir, appDataDir, now });
+    if (quotaCycle.available && quotaCycle.startMs > 0) {
+      const inclusiveEnd = range === 'cycle';
+      const endForKey = inclusiveEnd
+        ? Math.max(quotaCycle.startMs, quotaCycle.endMs)
+        : Math.max(quotaCycle.startMs, quotaCycle.endMs - 1);
+      const startKey = formatLocalDateKey(quotaCycle.startMs) || todayKey;
+      const endKey = formatLocalDateKey(endForKey) || startKey;
+      seriesDateKeys = buildDateRangeKeysBetween(startKey, endKey, 14);
+      const boundaryDateKeys = new Set();
+      const startBounds = localDayBoundsMs(startKey);
+      if (startBounds && quotaCycle.startMs > startBounds.dayStartMs) {
+        boundaryDateKeys.add(startKey);
+      }
+      const endBounds = localDayBoundsMs(endKey);
+      if (endBounds && quotaCycle.endMs < endBounds.dayEndMs) {
+        boundaryDateKeys.add(endKey);
+      }
+      exactCycleWindow = {
+        startMs: quotaCycle.startMs,
+        endMs: quotaCycle.endMs,
+        inclusiveEnd,
+        boundaryDateKeys
+      };
+    } else {
+      // 尚未采到周限额周期时安全回退近 7 天，零白屏
+      seriesDateKeys = buildDateRangeKeys(todayKey, 7);
+    }
   } else {
     seriesDateKeys = buildDateRangeKeys(todayKey, rangeDays);
   }
 
   const targetDateKeySet = new Set(seriesDateKeys);
-  const isDefaultUnfiltered = !selectedWorkspace && !queryLower && !pick && coverage === 'all';
+  const useExactBoundary = Boolean(exactCycleWindow && exactCycleWindow.boundaryDateKeys.size > 0);
+  const isDefaultUnfiltered = !selectedWorkspace && !queryLower && !pick && coverage === 'all' && !useExactBoundary;
+  const prefixChangesForBoundary = useExactBoundary ? readPrefixFingerprintChanges(dataDir) : [];
 
   const allConversations = Object.values(state.conversations);
   const scopedConversations = [];
@@ -2320,16 +2981,47 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
     if (coverage === 'active' && archived) continue;
     if (coverage === 'archived' && !archived) continue;
 
-    const winRes = summarizeConvInWindow(conv, targetDateKeySet);
-    const activeDateKey = formatLocalDateKey(conv.lastActiveMs || conv.lastMtimeMs);
-    const activeInWindow = winRes.matchedAnySlice || (activeDateKey && targetDateKeySet.has(activeDateKey));
+    let overrideSlicesByDate = null;
+    if (useExactBoundary) {
+      overrideSlicesByDate = new Map();
+      for (const bdk of exactCycleWindow.boundaryDateKeys) {
+        const hasDaySlice = Boolean(conv.dailySlices?.[bdk]);
+        const activeKey = formatLocalDateKey(conv.lastActiveMs || conv.lastMtimeMs);
+        if (!hasDaySlice && activeKey !== bdk) continue;
+        const sliced = sliceConversationOnBoundaryDay(conv, bdk, {
+          startMs: exactCycleWindow.startMs,
+          endMs: exactCycleWindow.endMs,
+          inclusiveEnd: exactCycleWindow.inclusiveEnd,
+          appDataDir,
+          prefixChanges: prefixChangesForBoundary,
+          now
+        });
+        overrideSlicesByDate.set(bdk, sliced);
+      }
+    }
+
+    const winRes = summarizeConvInWindow(conv, targetDateKeySet, overrideSlicesByDate);
+    const activeTs = toNonNegInt(conv.lastActiveMs || conv.lastMtimeMs);
+    const activeDateKey = formatLocalDateKey(activeTs);
+    let activeInWindow = winRes.matchedAnySlice;
+    if (!activeInWindow && activeDateKey && targetDateKeySet.has(activeDateKey)) {
+      if (useExactBoundary && exactCycleWindow.boundaryDateKeys.has(activeDateKey)) {
+        const ov = overrideSlicesByDate?.get(activeDateKey);
+        if (!ov?.excluded) {
+          activeInWindow = activeTs >= exactCycleWindow.startMs &&
+            (exactCycleWindow.inclusiveEnd ? activeTs <= exactCycleWindow.endMs : activeTs < exactCycleWindow.endMs);
+        }
+      } else {
+        activeInWindow = true;
+      }
+    }
     if (!activeInWindow) continue;
-    if (!sessionMatchesQuery(conv, queryLower, seriesDateKeys)) continue;
+    if (!sessionMatchesQuery(conv, queryLower, seriesDateKeys, overrideSlicesByDate)) continue;
     if (!sessionMatchesPick(conv, winRes.slice, pick)) continue;
 
-    scopedConversations.push({ conv, winRes, archived });
+    scopedConversations.push({ conv, winRes, overrideSlicesByDate, archived });
     if (sessionMatchesWorkspace(conv, selectedWorkspace)) {
-      filteredConversations.push({ conv, winRes, archived });
+      filteredConversations.push({ conv, winRes, overrideSlicesByDate, archived });
     }
   }
 
@@ -2451,11 +3143,11 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
       sessionsByDay[dk] = new Set();
     }
 
-    for (const { conv, winRes } of filteredConversations) {
+    for (const { conv, winRes, overrideSlicesByDate } of filteredConversations) {
       kpiAcc.sessionsSet.add(conv.conversationId);
       const sl = winRes.slice;
       kpiAcc.turnsCount += sl.turnsCount;
-      kpiAcc.stepsCount += sl.stepsCount > 0 ? sl.stepsCount : conv.stepsCount;
+      kpiAcc.stepsCount += sl.stepsCount > 0 ? sl.stepsCount : (winRes.hasPartialBoundary ? 0 : conv.stepsCount);
       kpiAcc.uncachedInputTokens += sl.inputTokens;
       kpiAcc.cacheReadTokens += sl.cacheReadTokens;
       kpiAcc.outputTokens += sl.outputTokens;
@@ -2477,7 +3169,9 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
       mergeCountMap(aggCommands, sl.commands);
 
       for (const dk of seriesDateKeys) {
-        const daySl = conv.dailySlices?.[dk];
+        const daySl = overrideSlicesByDate && overrideSlicesByDate.has(dk)
+          ? (overrideSlicesByDate.get(dk)?.slice || null)
+          : conv.dailySlices?.[dk];
         if (!daySl) continue;
         sessionsByDay[dk].add(conv.conversationId);
         const dayAcc = sliceByDay[dk];
@@ -2501,9 +3195,10 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
     }
   }
 
-  // 构建 8 周（56 天）热力图
+  // 构建 8 周（56 天）热力图（时间范围过滤不影响 8 周日历本身，仅应用工作区/归档/搜索/pick 维度）
+  const heatmapFilteredByUser = Boolean(selectedWorkspace || queryLower || pick || coverage !== 'all');
   const heatmapSourceMap = {};
-  if (isDefaultUnfiltered) {
+  if (!heatmapFilteredByUser) {
     for (const [dk, bucket] of Object.entries(state.dailyBuckets)) {
       heatmapSourceMap[dk] = {
         calls: bucket.calls,
@@ -2653,10 +3348,10 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
     const latestCtx = conv.latestCtxTokens;
     const fillPct = ctxMax > 0 ? Number(Math.min(100, Math.max(0, (latestCtx / ctxMax) * 100)).toFixed(1)) : null;
     const sliceKeys = Object.keys(conv.dailySlices || {});
-    const allSlicesInWindow = sliceKeys.length === 0 || sliceKeys.every((dk) => targetDateKeySet.has(dk));
+    const allSlicesInWindow = !winRes.hasPartialBoundary && (sliceKeys.length === 0 || sliceKeys.every((dk) => targetDateKeySet.has(dk)));
     const cardStepsCount = allSlicesInWindow
       ? Math.max(sl.stepsCount, conv.stepsCount)
-      : (sl.stepsCount > 0 ? sl.stepsCount : conv.stepsCount);
+      : (sl.stepsCount > 0 ? sl.stepsCount : (winRes.hasPartialBoundary ? 0 : conv.stepsCount));
     const familyTotals = computeFamilyTotals(conv);
 
     return {
@@ -2714,6 +3409,7 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
     schemaVersion: INSIGHTS_SCHEMA_VERSION,
     updatedAt: state.updatedAt,
     range,
+    quotaCycle,
     selectedDate,
     startDate,
     endDate,

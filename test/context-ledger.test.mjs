@@ -17,9 +17,11 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   getContextLedgerPath,
   queryInsightsOverview,
+  resolveWeeklyQuotaCycleWindow,
   scanContextLedgerOnce,
   startContextLedgerMonitor
 } from '../src/core/context-ledger.mjs';
+import { mergeAndSaveQuotaSamples } from '../src/core/quota-sampler.mjs';
 import {
   CONTEXT_CATEGORY_META,
   INSIGHTS_SCHEMA_VERSION,
@@ -1852,5 +1854,435 @@ test('context-ledger: 自定义日期范围、coverage、pick 精确筛选、min
     );
   } finally {
     env.cleanup();
+  }
+});
+
+test('context-ledger: 周限额当前周期与上一周期毫秒级边界精确切片、无归档自动推算与无采样温和回退 7d', () => {
+  const env = createLedgerEnv();
+  try {
+    // 构造本地时间 2026-12-06 11:06 为周限额重置分界点
+    const curStartMs = new Date(2026, 11, 6, 11, 6, 0, 0).getTime();
+    const curResetMs = curStartMs + 7 * DAY_MS;
+    const prevStartMs = curStartMs - 7 * DAY_MS;
+    const now = new Date(2026, 11, 6, 16, 0, 0, 0).getTime();
+
+    const morningTs = new Date(2026, 11, 6, 8, 30, 0, 0).getTime();
+    const straddlePreTs = new Date(2026, 11, 6, 10, 30, 0, 0).getTime();
+    const straddlePostTs = new Date(2026, 11, 6, 12, 0, 0, 0).getTime();
+    const afternoonTs = new Date(2026, 11, 6, 14, 0, 0, 0).getTime();
+    const interiorPrevTs = new Date(2026, 11, 3, 15, 0, 0, 0).getTime();
+
+    // 4 个覆盖全部边界场景的会话：
+    // 1) conv-morning: 12-06 08:30（纯重置前，只能进 prev_cycle）
+    // 2) conv-straddle: 12-06 10:30（重置前 100k）+ 12-06 12:00（重置后 300k），必须精准劈开零双计
+    // 3) conv-interior: 12-03 15:00（上一周期内部整日，只能进 prev_cycle）
+    // 4) conv-afternoon: 12-06 14:00（纯重置后 200k，只能进 cycle）
+    env.writeSummaries([
+      { conversationId: 'conv-morning', title: '早晨会话', stepCount: 2, lastModifiedTime: new Date(morningTs).toISOString(), workspaceUris: ['file:///D:/work/app'] },
+      { conversationId: 'conv-straddle', title: '跨重置会话', stepCount: 4, lastModifiedTime: new Date(straddlePostTs).toISOString(), workspaceUris: ['file:///D:/work/app'] },
+      { conversationId: 'conv-interior', title: '上周三会话', stepCount: 2, lastModifiedTime: new Date(interiorPrevTs).toISOString(), workspaceUris: ['file:///D:/work/app'] },
+      { conversationId: 'conv-afternoon', title: '下午会话', stepCount: 2, lastModifiedTime: new Date(afternoonTs).toISOString(), workspaceUris: ['file:///D:/work/app'] }
+    ]);
+
+    env.writeConvDb('conv-morning', {
+      gens: [{ idx: 0, modelName: 'gemini-4-neon', inputTokens: 50_000, cacheReadTokens: 0, outputTokens: 10_000, stepIndex: 1, ts: morningTs }],
+      mtimeMs: morningTs
+    });
+    env.writeTranscript('conv-morning', [
+      { type: 'USER_INPUT', timestamp: new Date(morningTs).toISOString(), content: 'morning' },
+      { type: 'PLANNER_RESPONSE', timestamp: new Date(morningTs + 1000).toISOString(), tool_calls: [{ name: 'morning_tool', args: {} }] }
+    ]);
+
+    env.writeConvDb('conv-straddle', {
+      gens: [
+        { idx: 0, modelName: 'gemini-4-neon', inputTokens: 100_000, cacheReadTokens: 0, outputTokens: 10_000, stepIndex: 1, ts: straddlePreTs },
+        { idx: 1, modelName: 'gemini-4-neon', inputTokens: 300_000, cacheReadTokens: 0, outputTokens: 20_000, stepIndex: 2, ts: straddlePostTs }
+      ],
+      mtimeMs: straddlePostTs
+    });
+    env.writeTranscript('conv-straddle', [
+      { type: 'USER_INPUT', timestamp: new Date(straddlePreTs).toISOString(), content: 'before reset' },
+      { type: 'PLANNER_RESPONSE', timestamp: new Date(straddlePreTs + 1000).toISOString(), tool_calls: [{ name: 'pre_reset_tool', args: {} }] },
+      { type: 'USER_INPUT', timestamp: new Date(straddlePostTs).toISOString(), content: 'after reset' },
+      { type: 'PLANNER_RESPONSE', timestamp: new Date(straddlePostTs + 1000).toISOString(), tool_calls: [{ name: 'post_reset_tool', args: {} }] }
+    ]);
+
+    env.writeConvDb('conv-interior', {
+      gens: [{ idx: 0, modelName: 'gemini-4-neon', inputTokens: 80_000, cacheReadTokens: 0, outputTokens: 5_000, stepIndex: 1, ts: interiorPrevTs }],
+      mtimeMs: interiorPrevTs
+    });
+
+    env.writeConvDb('conv-afternoon', {
+      gens: [{ idx: 0, modelName: 'gemini-4-neon', inputTokens: 200_000, cacheReadTokens: 0, outputTokens: 15_000, stepIndex: 1, ts: afternoonTs }],
+      mtimeMs: afternoonTs
+    });
+
+    scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+
+    // 场景 A：尚无任何周限额采样时，默认 range=cycle 自动温和回退 7 天
+    const noQuotaOv = queryInsightsOverview({ range: 'cycle' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(noQuotaOv.range, 'cycle');
+    assert.equal(noQuotaOv.quotaCycle.available, false);
+    assert.equal(noQuotaOv.quotaCycle.fallbackRange, '7d');
+    assert.equal(noQuotaOv.dailySeries.length, 7);
+
+    // 场景 B：仅存在 1 条当前周限额活跃周期 -> prev_cycle 自动前移 7 天推算（inferred=true），且精准切片边界日
+    mergeAndSaveQuotaSamples([{
+      id: 'alice@example.com::gemini-weekly',
+      bucketId: 'gemini-weekly',
+      group: 'Gemini Models',
+      window: 'weekly',
+      fraction: 0.94,
+      resetTimeMs: curResetMs,
+      atMs: now - 60_000
+    }], {
+      dataDir: env.dataDir,
+      accountEmail: 'alice@example.com',
+      now: now - 60_000,
+      observeUsage: () => ({ observedCost: 135, observedTokens: 535_000, observedRequests: 2 })
+    });
+
+    const curOv = queryInsightsOverview({ range: 'cycle' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(curOv.quotaCycle.available, true);
+    assert.equal(curOv.quotaCycle.mode, 'cycle');
+    assert.equal(curOv.quotaCycle.startMs, curStartMs);
+    assert.equal(curOv.kpi.sessionsCount, 2, '当前周期只能包含 conv-straddle 与 conv-afternoon，绝不混入重置前 conv-morning');
+    assert.equal(curOv.kpi.totalTokens, 320_000 + 215_000, '当前周期应仅计入重置后 Token（320k + 215k = 535k）');
+    assert.deepEqual(curOv.sessions.map((s) => s.conversationId).sort(), ['conv-afternoon', 'conv-straddle']);
+    assert.ok(curOv.topTools.some((t) => t.name === 'post_reset_tool'));
+    assert.equal(curOv.topTools.some((t) => t.name === 'pre_reset_tool'), false, '重置前工具绝不得渗入当前周期');
+    assert.equal(curOv.topTools.some((t) => t.name === 'morning_tool'), false);
+
+    const prevInferredOv = queryInsightsOverview({ range: 'prev_cycle' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(prevInferredOv.quotaCycle.available, true);
+    assert.equal(prevInferredOv.quotaCycle.inferred, true, '无历史周归档时应自动推算上一周限额');
+    assert.equal(prevInferredOv.quotaCycle.startMs, prevStartMs);
+    assert.equal(prevInferredOv.quotaCycle.endMs, curStartMs);
+    assert.equal(prevInferredOv.kpi.sessionsCount, 3, '上一周期应包含 conv-morning、conv-straddle（重置前半段）与 conv-interior');
+    assert.equal(prevInferredOv.kpi.totalTokens, 60_000 + 110_000 + 85_000, '上一周期 Token 应精确为 60k + 110k + 85k = 255k');
+    assert.ok(prevInferredOv.topTools.some((t) => t.name === 'pre_reset_tool'));
+    assert.ok(prevInferredOv.topTools.some((t) => t.name === 'morning_tool'));
+    assert.equal(prevInferredOv.topTools.some((t) => t.name === 'post_reset_tool'), false, '重置后工具绝不得渗入上一周期');
+
+    // 场景 C：存在真实已归档上一周限额周期时，prev_cycle 应命中真实归档（inferred=false）并返回其期末余量
+    const envWithArchive = createLedgerEnv();
+    try {
+      // 先采样上一周限额（结束于 curStartMs），再触发新周期重置使其归档
+      mergeAndSaveQuotaSamples([{
+        id: 'alice@example.com::gemini-weekly',
+        bucketId: 'gemini-weekly',
+        group: 'Gemini Models',
+        window: 'weekly',
+        fraction: 0.45,
+        resetTimeMs: curStartMs,
+        atMs: curStartMs - 3600_000
+      }], {
+        dataDir: envWithArchive.dataDir,
+        accountEmail: 'alice@example.com',
+        now: curStartMs - 3600_000,
+        observeUsage: () => ({ observedCost: 1100, observedTokens: 200_000_000, observedRequests: 500 })
+      });
+      mergeAndSaveQuotaSamples([{
+        id: 'alice@example.com::gemini-weekly',
+        bucketId: 'gemini-weekly',
+        group: 'Gemini Models',
+        window: 'weekly',
+        fraction: 0.94,
+        resetTimeMs: curResetMs,
+        atMs: now - 60_000
+      }], {
+        dataDir: envWithArchive.dataDir,
+        accountEmail: 'alice@example.com',
+        now: now - 60_000,
+        observeUsage: () => ({ observedCost: 135, observedTokens: 535_000, observedRequests: 2 })
+      });
+
+      const resolvedPrev = resolveWeeklyQuotaCycleWindow('prev_cycle', {
+        dataDir: envWithArchive.dataDir,
+        appDataDir: envWithArchive.appDataDir,
+        now
+      });
+      assert.equal(resolvedPrev.available, true);
+      assert.equal(resolvedPrev.inferred, false, '存在真实已归档上一周限额时不得标记为推算');
+      assert.equal(resolvedPrev.remainingPct, 45);
+      assert.equal(resolvedPrev.startMs, prevStartMs);
+      assert.equal(resolvedPrev.endMs, curStartMs);
+    } finally {
+      envWithArchive.cleanup();
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('context-ledger L1 审查回归(Major-1/2/3): 边界剔除禁复活与步数防污、过期滚存与邻接上/下界、>4.5MB 流式 transcript 与纯 step 推进', () => {
+  // 1) Major-1 & Major-3(B):
+  //    - conv-pre: 08:30 有 10 步 + 1 gen，但 summary.lastModifiedTime 被推到 13:00（> 11:06 重置点），绝不得复活成 0-Token 幽灵卡片或灌入 10 步
+  //    - conv-multi: 12-05 有 3 步（prev_cycle），12-06 14:00 有 25 步（cycle），查 prev_cycle 卡片 stepsCount 必须严格为 3
+  //    - conv-step-after: 10:50 有 1 gen（1 步），11:10 新增 1 个纯 step（无新 gen、无 summary 更新），prev_cycle 仅 1 步、cycle 含 11:10 步骤
+  const env1 = createLedgerEnv();
+  try {
+    const curStartMs = new Date(2026, 11, 6, 11, 6, 0, 0).getTime();
+    const curResetMs = curStartMs + 7 * DAY_MS;
+    const now = new Date(2026, 11, 6, 16, 0, 0, 0).getTime();
+
+    const preTs = new Date(2026, 11, 6, 8, 30, 0, 0).getTime();
+    const touchedAfterResetTs = new Date(2026, 11, 6, 13, 0, 0, 0).getTime();
+    const day5Ts = new Date(2026, 11, 5, 15, 0, 0, 0).getTime();
+    const day6AfterTs = new Date(2026, 11, 6, 14, 0, 0, 0).getTime();
+    const stepBeforeTs = new Date(2026, 11, 6, 10, 50, 0, 0).getTime();
+    const stepAfterTs = new Date(2026, 11, 6, 11, 10, 0, 0).getTime();
+
+    env1.writeSummaries([
+      { conversationId: 'conv-pre', title: '被触碰的重置前旧会话', stepCount: 10, lastModifiedTime: new Date(touchedAfterResetTs).toISOString(), workspaceUris: ['file:///D:/work/app'] },
+      { conversationId: 'conv-multi', title: '跨日两周期会话', stepCount: 28, lastModifiedTime: new Date(day6AfterTs).toISOString(), workspaceUris: ['file:///D:/work/app'] },
+      { conversationId: 'conv-step-after', title: '重置后纯步骤会话', stepCount: 2, lastModifiedTime: new Date(stepBeforeTs).toISOString(), workspaceUris: ['file:///D:/work/app'] }
+    ]);
+
+    env1.writeConvDb('conv-pre', {
+      steps: Array.from({ length: 10 }, (_, idx) => ({ idx: idx + 1, ts: preTs + idx * 1000 })),
+      gens: [{ idx: 0, modelName: 'gemini-4-neon', inputTokens: 40_000, cacheReadTokens: 0, outputTokens: 5_000, stepIndex: 10 }],
+      mtimeMs: preTs
+    });
+
+    env1.writeConvDb('conv-multi', {
+      steps: [
+        ...Array.from({ length: 3 }, (_, idx) => ({ idx: idx + 1, ts: day5Ts + idx * 1000 })),
+        ...Array.from({ length: 25 }, (_, idx) => ({ idx: idx + 4, ts: day6AfterTs + idx * 1000 }))
+      ],
+      gens: [
+        { idx: 0, modelName: 'gemini-4-neon', inputTokens: 60_000, cacheReadTokens: 0, outputTokens: 5_000, stepIndex: 3 },
+        { idx: 1, modelName: 'gemini-4-neon', inputTokens: 120_000, cacheReadTokens: 0, outputTokens: 10_000, stepIndex: 28 }
+      ],
+      mtimeMs: day6AfterTs
+    });
+
+    env1.writeConvDb('conv-step-after', {
+      steps: [
+        { idx: 1, ts: stepBeforeTs },
+        { idx: 2, ts: stepAfterTs }
+      ],
+      gens: [{ idx: 0, modelName: 'gemini-4-neon', inputTokens: 30_000, cacheReadTokens: 0, outputTokens: 3_000, stepIndex: 1 }],
+      mtimeMs: stepBeforeTs
+    });
+
+    // Major-3(A): 构造 > 4.5MB 跨边界 transcript.jsonl，目标重置后记录位于文件前部，尾部填充 > 4.2MB 噪声行
+    const bigConvId = 'conv-big-transcript';
+    const bigPreTs = new Date(2026, 11, 6, 10, 0, 0, 0).getTime();
+    const bigPostTs = new Date(2026, 11, 6, 12, 30, 0, 0).getTime();
+    env1.writeSummaries([
+      { conversationId: 'conv-pre', title: '被触碰的重置前旧会话', stepCount: 10, lastModifiedTime: new Date(touchedAfterResetTs).toISOString(), workspaceUris: ['file:///D:/work/app'] },
+      { conversationId: 'conv-multi', title: '跨日两周期会话', stepCount: 28, lastModifiedTime: new Date(day6AfterTs).toISOString(), workspaceUris: ['file:///D:/work/app'] },
+      { conversationId: 'conv-step-after', title: '重置后纯步骤会话', stepCount: 2, lastModifiedTime: new Date(stepBeforeTs).toISOString(), workspaceUris: ['file:///D:/work/app'] },
+      { conversationId: bigConvId, title: '超大日志跨边界会话', stepCount: 4, lastModifiedTime: new Date(bigPostTs).toISOString(), workspaceUris: ['file:///D:/work/app'] }
+    ]);
+    env1.writeConvDb(bigConvId, {
+      steps: [
+        { idx: 1, ts: bigPreTs },
+        { idx: 2, ts: bigPostTs }
+      ],
+      gens: [
+        { idx: 0, modelName: 'gemini-4-neon', inputTokens: 20_000, cacheReadTokens: 0, outputTokens: 2_000, stepIndex: 1 },
+        { idx: 1, modelName: 'gemini-4-neon', inputTokens: 50_000, cacheReadTokens: 0, outputTokens: 4_000, stepIndex: 2 }
+      ],
+      mtimeMs: bigPostTs
+    });
+    const bigTranscriptDir = join(env1.appDataDir, 'brain', bigConvId, '.system_generated', 'logs');
+    mkdirSync(bigTranscriptDir, { recursive: true });
+    const bigTranscriptPath = join(bigTranscriptDir, 'transcript.jsonl');
+    const padPayload = 'x'.repeat(20_000);
+    const bigLines = [
+      JSON.stringify({ type: 'USER_INPUT', timestamp: new Date(bigPreTs).toISOString(), content: 'pre big' }),
+      JSON.stringify({ type: 'USER_INPUT', timestamp: new Date(bigPostTs).toISOString(), content: 'post big' }),
+      JSON.stringify({ type: 'PLANNER_RESPONSE', timestamp: new Date(bigPostTs + 1000).toISOString(), tool_calls: [{ name: 'big_post_tool', args: {} }] })
+    ];
+    // 尾部追加约 5MB 后续输出行，确保目标记录距离文件尾 > 4.5 MiB
+    for (let i = 0; i < 250; i++) {
+      bigLines.push(JSON.stringify({ type: 'TOOL_OUTPUT', timestamp: new Date(bigPostTs + 2000 + i * 1000).toISOString(), output: padPayload }));
+    }
+    writeFileSync(bigTranscriptPath, bigLines.join('\n') + '\n', 'utf8');
+    assert.ok(statSync(bigTranscriptPath).size > 4.5 * 1024 * 1024);
+
+    scanContextLedgerOnce({ dataDir: env1.dataDir, appDataDir: env1.appDataDir, now });
+    mergeAndSaveQuotaSamples([{
+      id: 'alice@example.com::gemini-weekly',
+      bucketId: 'gemini-weekly',
+      group: 'Gemini Models',
+      window: 'weekly',
+      fraction: 0.94,
+      resetTimeMs: curResetMs,
+      atMs: now - 60_000
+    }], {
+      dataDir: env1.dataDir,
+      accountEmail: 'alice@example.com',
+      now: now - 60_000,
+      observeUsage: () => ({ observedCost: 100, observedTokens: 100_000, observedRequests: 2 })
+    });
+
+    const curOv = queryInsightsOverview({ range: 'cycle' }, { dataDir: env1.dataDir, appDataDir: env1.appDataDir, now });
+    assert.equal(curOv.sessions.some((s) => s.conversationId === 'conv-pre'), false, 'Major-1: 边界被剔除的旧会话绝不得被 summary.lastModifiedTime 复活成幽灵卡片');
+    const stepAfterInCur = curOv.sessions.find((s) => s.conversationId === 'conv-step-after');
+    assert.ok(stepAfterInCur, 'Major-3(B): 重置后纯 step 会话必须出现在当前周期');
+    assert.equal(stepAfterInCur.stepsCount, 1);
+    const bigInCur = curOv.sessions.find((s) => s.conversationId === bigConvId);
+    assert.ok(bigInCur);
+    assert.equal(bigInCur.turnsCount, 1, 'Major-3(A): >4.5MB 日志前部目标 USER_INPUT 必须被流式检出');
+    assert.ok(curOv.topTools.some((t) => t.name === 'big_post_tool'), 'Major-3(A): >4.5MB 日志前部目标工具必须被流式检出');
+    // KPI stepsCount = conv-multi(25) + conv-step-after(1) + conv-big-transcript(1) = 27（严禁混入 conv-pre 的 10 步）
+    assert.equal(curOv.kpi.stepsCount, 27);
+
+    const prevOv = queryInsightsOverview({ range: 'prev_cycle' }, { dataDir: env1.dataDir, appDataDir: env1.appDataDir, now });
+    const multiInPrev = prevOv.sessions.find((s) => s.conversationId === 'conv-multi');
+    assert.ok(multiInPrev);
+    assert.equal(multiInPrev.stepsCount, 3, 'Major-1(B): 跨日会话边界被剔除时卡片 stepsCount 必须严格为 3，绝不得 Math.max 成 28');
+    const stepAfterInPrev = prevOv.sessions.find((s) => s.conversationId === 'conv-step-after');
+    assert.ok(stepAfterInPrev);
+    assert.equal(stepAfterInPrev.stepsCount, 1, 'Major-3(B): prev_cycle 仅包含 10:50 的 1 步，绝不得把 11:10 步骤错算进上一周期');
+  } finally {
+    env1.cleanup();
+  }
+
+  // 2) Major-2(A): 过期周限额自动滚存推算（curResetMs <= now）
+  const env2 = createLedgerEnv();
+  try {
+    const expiredResetMs = new Date(2026, 11, 6, 11, 6, 0, 0).getTime();
+    const expiredStartMs = expiredResetMs - 7 * DAY_MS;
+    const now = new Date(2026, 11, 6, 16, 0, 0, 0).getTime();
+    const postResetSessionTs = new Date(2026, 11, 6, 14, 0, 0, 0).getTime();
+
+    env2.writeSummaries([
+      { conversationId: 'conv-fresh', title: '重置后新会话', stepCount: 2, lastModifiedTime: new Date(postResetSessionTs).toISOString(), workspaceUris: ['file:///D:/work/app'] }
+    ]);
+    env2.writeConvDb('conv-fresh', {
+      gens: [{ idx: 0, modelName: 'gemini-4-neon', inputTokens: 80_000, cacheReadTokens: 0, outputTokens: 10_000, stepIndex: 1, ts: postResetSessionTs }],
+      mtimeMs: postResetSessionTs
+    });
+    scanContextLedgerOnce({ dataDir: env2.dataDir, appDataDir: env2.appDataDir, now });
+
+    // 仅存在已过重置点的旧周限额记录（采样器尚未拉到新一轮）
+    mergeAndSaveQuotaSamples([{
+      id: 'alice@example.com::gemini-weekly',
+      bucketId: 'gemini-weekly',
+      group: 'Gemini Models',
+      window: 'weekly',
+      fraction: 0.35,
+      resetTimeMs: expiredResetMs,
+      atMs: expiredResetMs - 1800_000
+    }], {
+      dataDir: env2.dataDir,
+      accountEmail: 'alice@example.com',
+      now: expiredResetMs - 1800_000,
+      observeUsage: () => ({ observedCost: 1300, observedTokens: 300_000_000, observedRequests: 600 })
+    });
+
+    const rolledCur = queryInsightsOverview({ range: 'cycle' }, { dataDir: env2.dataDir, appDataDir: env2.appDataDir, now });
+    assert.equal(rolledCur.quotaCycle.available, true);
+    assert.equal(rolledCur.quotaCycle.inferred, true, '过期周期应自动滚存为推算当前周期');
+    assert.equal(rolledCur.quotaCycle.startMs, expiredResetMs);
+    assert.equal(rolledCur.quotaCycle.remainingPct, null, '推算当前周期不得沿用过期旧余量');
+    assert.equal(rolledCur.sessions.some((s) => s.conversationId === 'conv-fresh'), true, '重置后新会话必须在滚存后的当前周期中可见');
+
+    const rolledPrev = resolveWeeklyQuotaCycleWindow('prev_cycle', { dataDir: env2.dataDir, appDataDir: env2.appDataDir, now });
+    assert.equal(rolledPrev.available, true);
+    assert.equal(rolledPrev.inferred, false, '刚好滚过 1 个周期时 prev_cycle 应精确命中刚结束的原周限额记录');
+    assert.equal(rolledPrev.startMs, expiredStartMs);
+    assert.equal(rolledPrev.endMs, expiredResetMs);
+    assert.equal(rolledPrev.remainingPct, 35);
+  } finally {
+    env2.cleanup();
+  }
+
+  // 3) Major-2(B): 仅存 3 周前陈旧归档 + 当前周期 -> prev_cycle 拒绝错抓 3 周前归档，改为前移 7 天推算
+  const env3 = createLedgerEnv();
+  try {
+    const curStartMs = new Date(2026, 11, 6, 11, 6, 0, 0).getTime();
+    const curResetMs = curStartMs + 7 * DAY_MS;
+    const staleResetMs = curStartMs - 2 * 7 * DAY_MS; // 2 周前结束（距离 curStartMs 隔了整整两周）
+    const now = new Date(2026, 11, 6, 16, 0, 0, 0).getTime();
+
+    mergeAndSaveQuotaSamples([{
+      id: 'alice@example.com::gemini-weekly',
+      bucketId: 'gemini-weekly',
+      group: 'Gemini Models',
+      window: 'weekly',
+      fraction: 0.2,
+      resetTimeMs: staleResetMs,
+      atMs: staleResetMs - 3600_000
+    }], {
+      dataDir: env3.dataDir,
+      accountEmail: 'alice@example.com',
+      now: staleResetMs - 3600_000,
+      observeUsage: () => ({ observedCost: 1500, observedTokens: 350_000_000, observedRequests: 700 })
+    });
+    mergeAndSaveQuotaSamples([{
+      id: 'alice@example.com::gemini-weekly',
+      bucketId: 'gemini-weekly',
+      group: 'Gemini Models',
+      window: 'weekly',
+      fraction: 0.94,
+      resetTimeMs: curResetMs,
+      atMs: now - 60_000
+    }], {
+      dataDir: env3.dataDir,
+      accountEmail: 'alice@example.com',
+      now: now - 60_000,
+      observeUsage: () => ({ observedCost: 100, observedTokens: 20_000_000, observedRequests: 40 })
+    });
+
+    const prevWin = resolveWeeklyQuotaCycleWindow('prev_cycle', { dataDir: env3.dataDir, appDataDir: env3.appDataDir, now });
+    assert.equal(prevWin.available, true);
+    assert.equal(prevWin.inferred, true, '跨越整周以上的陈旧归档不得冒充上一周期，应改为前移 7 天推算');
+    assert.equal(prevWin.startMs, curStartMs - 7 * DAY_MS);
+    assert.equal(prevWin.endMs, curStartMs);
+  } finally {
+    env3.cleanup();
+  }
+
+  // 4) 兼容官方提前重置场景：上一归档周期原定 resetTimeMs 晚于 curStartMs（如 12-01 14:04 -> 12-08 14:04，但 12-06 11:06 提前换新）
+  const env4 = createLedgerEnv();
+  try {
+    const prevStartMs = new Date(2026, 11, 1, 14, 4, 0, 0).getTime();
+    const prevOrigResetMs = prevStartMs + 7 * DAY_MS; // 12-08 14:04（晚于新周期起点！）
+    const curStartMs = new Date(2026, 11, 6, 11, 6, 0, 0).getTime();
+    const curResetMs = curStartMs + 7 * DAY_MS;
+    const now = new Date(2026, 11, 6, 16, 0, 0, 0).getTime();
+
+    mergeAndSaveQuotaSamples([{
+      id: 'alice@example.com::gemini-weekly',
+      bucketId: 'gemini-weekly',
+      group: 'Gemini Models',
+      window: 'weekly',
+      fraction: 0.5676,
+      resetTimeMs: prevOrigResetMs,
+      atMs: curStartMs - 6 * 60_000
+    }], {
+      dataDir: env4.dataDir,
+      accountEmail: 'alice@example.com',
+      now: curStartMs - 6 * 60_000,
+      observeUsage: () => ({ observedCost: 980, observedTokens: 200_000_000, observedRequests: 400 })
+    });
+    mergeAndSaveQuotaSamples([{
+      id: 'alice@example.com::gemini-weekly',
+      bucketId: 'gemini-weekly',
+      group: 'Gemini Models',
+      window: 'weekly',
+      fraction: 0.94,
+      resetTimeMs: curResetMs,
+      atMs: now - 60_000
+    }], {
+      dataDir: env4.dataDir,
+      accountEmail: 'alice@example.com',
+      now: now - 60_000,
+      observeUsage: () => ({ observedCost: 120, observedTokens: 30_000_000, observedRequests: 60 })
+    });
+
+    const earlyPrev = resolveWeeklyQuotaCycleWindow('prev_cycle', { dataDir: env4.dataDir, appDataDir: env4.appDataDir, now });
+    assert.equal(earlyPrev.available, true);
+    assert.equal(earlyPrev.inferred, false, '提前重置归档的相邻上一周期必须准确命中真实归档而非退回推算');
+    assert.equal(earlyPrev.startMs, prevStartMs);
+    assert.equal(earlyPrev.endMs, curStartMs);
+    assert.equal(earlyPrev.remainingPct, 56.76);
+  } finally {
+    env4.cleanup();
   }
 });

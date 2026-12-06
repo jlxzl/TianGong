@@ -1438,8 +1438,13 @@ test('额度周期与校准视图: 驾驶舱浅样本历史基线估算、池/�
       // 1) 默认选中 Gemini 池 + 隐藏 0% 空转 -> 展示 3 条非空转 Gemini 周期
       assert.equal(tbody.children.length, 3, '默认应仅显示 3 条非空转 Gemini 周期');
       assert.match(cockpit.textContent, /按历史基线估算/, '浅样本（<3%）当前周期应明确提示按历史基线估算剩余价值');
+      assert.ok(cockpit.querySelector('.qh-cockpit-diag.is-info'), '浅样本（<3%）即使初估偏低也不得误弹 is-danger 告警');
+      assert.equal(cockpit.querySelector('.qh-cockpit-diag.is-danger'), null);
       assert.match(healthKpis.textContent, /基本稳定/);
       assert.ok(trendChart.querySelectorAll('svg').length === 1, '应渲染原生 SVG 跨周期价值趋势图');
+      const baseLbl = trendChart.querySelector('text.qh-svg-baseline-label');
+      assert.ok(baseLbl, '趋势图应渲染加权基线图例文本');
+      assert.ok(Number(baseLbl.getAttribute('y')) <= 20, '加权基线图例必须置于绘图区上方留白栏（y <= 20），避免遮挡折线与圆点');
 
       // 2) 取消勾选隐藏空转 -> 显示 4 条 Gemini 周期
       hideIdleEl.checked = false;

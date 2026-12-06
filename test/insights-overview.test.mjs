@@ -651,7 +651,7 @@ function makeDefaultSettings() {
         sessionTabsEnabled: true,
         resetTabOnConversationChange: true,
         fleetTabVisibility: 'always',
-        defaultOverviewRange: '7d',
+        defaultOverviewRange: 'cycle',
         defaultTimelineGranularity: 'turn',
         defaultTimelineMode: 'total',
         contextPlacement: 'all',
@@ -667,7 +667,7 @@ function makeDefaultSettings() {
 }
 
 function makeMockOverviewResponse(params = {}) {
-  const range = params.range || '7d';
+  const range = params.range || 'cycle';
   const selectedDate = params.date || '';
   const startDate = params.startDate || '';
   const endDate = params.endDate || '';
@@ -678,6 +678,23 @@ function makeMockOverviewResponse(params = {}) {
   const sort = params.sort || 'recent';
   const page = Number(params.page) || 1;
   const pageSize = Number(params.pageSize) || 24;
+  const quotaCycle = !selectedDate && !startDate && !endDate && (range === 'cycle' || range === 'prev_cycle')
+    ? {
+      mode: range,
+      available: true,
+      fallbackRange: null,
+      inferred: false,
+      poolKey: 'gemini',
+      window: 'weekly',
+      startMs: Date.parse(range === 'prev_cycle' ? '2026-11-24T03:06:00Z' : '2026-12-01T03:06:00Z'),
+      endMs: Date.parse(range === 'prev_cycle' ? '2026-12-01T03:06:00Z' : '2026-12-06T12:00:00Z'),
+      resetTimeMs: Date.parse(range === 'prev_cycle' ? '2026-12-01T03:06:00Z' : '2026-12-08T03:06:00Z'),
+      remainingPct: range === 'prev_cycle' ? 42 : 94,
+      usedPct: range === 'prev_cycle' ? 58 : 6,
+      active: range === 'cycle',
+      hasPreviousCycle: true
+    }
+    : null;
 
   const heatmapDays = [];
   for (let i = 0; i < 56; i++) {
@@ -827,6 +844,7 @@ function makeMockOverviewResponse(params = {}) {
     schemaVersion: 1,
     updatedAt: Date.UTC(2026, 11, 1, 14, 30, 0),
     range,
+    quotaCycle,
     selectedDate,
     startDate,
     endDate,
@@ -1229,24 +1247,41 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
   await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').length >= 1);
   await waitFor(() => sr.querySelectorAll('.tg-ov-session-card').length === 2);
 
-  // 校验首次查询参数、KPI、柱状图、56 天热力图、环形图与模型分布
+  // 校验首次查询默认进入当前额度周期（cycle）、按钮顺序及周期胶囊与柱顶防重叠类
   const firstOverviewCall = rpcCalls.find((c) => c.method === 'insights.overview');
-  assert.equal(firstOverviewCall.params.range, '7d');
+  assert.equal(firstOverviewCall.params.range, 'cycle');
   assert.equal(firstOverviewCall.params.pageSize, 12);
+  const rangeBtns = sr.querySelector('.tg-ov-toolbar-actions').querySelectorAll('[data-range]');
+  assert.deepEqual(
+    rangeBtns.map((b) => b.getAttribute('data-range')),
+    ['cycle', 'prev_cycle', '1d', '7d', '30d'],
+    '范围按钮必须按 当前周期 -> 上一周期 -> 今天 -> 近 7 天 -> 近 30 天 顺序排列'
+  );
+  const cycleChip = sr.querySelector('[data-role="quota-cycle-chip"]');
+  assert.ok(cycleChip && cycleChip.hidden === false, '当前周期模式下应展示周限额时段提示胶囊');
+  assert.match(cycleChip.textContent, /当前周限额/);
   assert.equal(sr.querySelectorAll('.tg-ov-kpi-card').length, 6);
   assert.ok(sr.querySelector('[data-rank-card="project"]'), '应展示 4 列瓷砖中的项目分布排行');
   assert.ok(sr.querySelector('.tg-ov-first-row'), '首屏应为三联布局容器');
   assert.ok(sr.querySelector('[data-kpi="tokens"]').textContent.includes('未命中'));
   assert.ok(sr.querySelector('[data-kpi="cache"]').classList.contains('is-danger'));
   assert.equal(sr.querySelectorAll('.tg-ov-bar-col').length, 7);
+  assert.equal(sr.querySelectorAll('.tg-ov-bar-val.is-hover-only').length, 7, '7 根柱状图顶标必须启用 is-hover-only 避免常显重叠');
   assert.equal(sr.querySelectorAll('.tg-ov-heat-cell').length, 56);
   assert.equal(sr.querySelectorAll('.tg-ov-donut-arc').length, 6);
 
-  // 切换时间范围 1d -> 30d
+  // 切换上一周期 prev_cycle -> 时间范围 1d
+  const beforePrevCycle = rpcCalls.filter((c) => c.method === 'insights.overview').length;
+  sr.querySelector('[data-range="prev_cycle"]').click();
+  await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').length > beforePrevCycle);
+  assert.equal(rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.range, 'prev_cycle');
+  await waitFor(() => sr.querySelector('[data-role="quota-cycle-chip"]')?.textContent?.includes('上一周限额'));
+
   const prevOverviewCount = rpcCalls.filter((c) => c.method === 'insights.overview').length;
   sr.querySelector('[data-range="1d"]').click();
   await waitFor(() => rpcCalls.filter((c) => c.method === 'insights.overview').length > prevOverviewCount);
   assert.equal(rpcCalls.filter((c) => c.method === 'insights.overview').at(-1).params.range, '1d');
+  await waitFor(() => sr.querySelector('[data-role="quota-cycle-chip"]')?.hidden === true);
 
   // 点击 7 天柱状图某天悬停与点击筛选
   const barCols = sr.querySelectorAll('.tg-ov-bar-col');
@@ -2456,6 +2491,22 @@ test('Phase 3 R1 回归(Major-2/3/6 & Minor-1/2/3): 自定义 400 天上限与�
   resolvePending(makeMockOverviewResponse({ workspace: 'D:/Demo/TianGong' }));
   await waitFor(() => hostEl.querySelector('[data-action="force-refresh"]').disabled === false);
 
+  // L1 审查回归 Minor-2: 切换周期在途（RPC 未回包前）不得展示上一个模式的陈旧周期胶囊
+  customRespHandler = null;
+  let resolvePrevCycle = null;
+  pendingManualPromise = new Promise((r) => {
+    resolvePrevCycle = r;
+  });
+  hostEl.querySelector('[data-range="prev_cycle"]').click();
+  assert.equal(
+    hostEl.querySelector('[data-role="quota-cycle-chip"]').hidden,
+    true,
+    '切换至 prev_cycle 且 RPC 未回包前必须隐藏旧 cycle 周期胶囊，防止文案错位'
+  );
+  resolvePrevCycle(makeMockOverviewResponse({ range: 'prev_cycle' }));
+  await waitFor(() => hostEl.querySelector('[data-role="quota-cycle-chip"]')?.hidden === false);
+  assert.match(hostEl.querySelector('[data-role="quota-cycle-chip"]').textContent, /上一周限额/);
+
   handle.unmount();
 });
 
@@ -2489,4 +2540,10 @@ test('Phase 3 Final 回归(Major-1 & Major-2): 日期输入框特异度防换行
   assert.ok(fillRule, 'styles.css 必须包含 .tg-ov-model-bar-fill');
   assert.match(trackRule[1], /display\s*:\s*block\s*;/);
   assert.match(fillRule[1], /display\s*:\s*block\s*;/);
+
+  // L1 审查回归 Minor-1: .tg-ov-cycle-chip 必须使用已定义的 var(--bg-secondary)，严禁引用未定义的 var(--card-bg)
+  const cycleChipRule = css.match(/\.tg-ov-cycle-chip\s*\{([^}]*)\}/);
+  assert.ok(cycleChipRule, 'styles.css 必须包含 .tg-ov-cycle-chip');
+  assert.match(cycleChipRule[1], /var\(--bg-secondary\)/);
+  assert.equal(css.includes('var(--card-bg)'), false, 'styles.css 不得引用未定义的 CSS 自定义属性 var(--card-bg)');
 });

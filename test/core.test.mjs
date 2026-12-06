@@ -1039,7 +1039,7 @@ test('insights-contract: 常量冻结、文本 Token 估算、工作区 URI 归�
   assert.equal(CONTEXT_LEDGER_VERSION, 1);
   assert.equal(MAX_PREVIEW_FILE_BYTES, 512 * 1024);
   assert.equal(MAX_PREVIEW_IMAGE_BYTES, 4 * 1024 * 1024);
-  assert.deepEqual(INSIGHTS_RANGES, ['1d', '7d', '30d']);
+  assert.deepEqual(INSIGHTS_RANGES, ['cycle', 'prev_cycle', '1d', '7d', '30d']);
   assert.deepEqual(INSIGHTS_SORTS, ['recent', 'tokens', 'context', 'drops', 'cost']);
   assert.deepEqual(INSIGHTS_RPC_METHODS, {
     overview: 'insights.overview',
@@ -1126,9 +1126,11 @@ test('insights-contract: 常量冻结、文本 Token 估算、工作区 URI 归�
   assert.deepEqual(parseWorkspaceUri(null), { name: '', path: '' });
 
   // sanitizeInsightsRange / sanitizeInsightsSort / clampInt
+  assert.equal(sanitizeInsightsRange('cycle'), 'cycle');
+  assert.equal(sanitizeInsightsRange(' PREV_CYCLE '), 'prev_cycle');
   assert.equal(sanitizeInsightsRange('1d'), '1d');
   assert.equal(sanitizeInsightsRange(' 30D '), '30d');
-  assert.equal(sanitizeInsightsRange('90d'), '7d');
+  assert.equal(sanitizeInsightsRange('90d'), 'cycle');
   assert.equal(sanitizeInsightsRange(null, '1d'), '1d');
 
   assert.equal(sanitizeInsightsSort('cost'), 'cost');
@@ -1207,7 +1209,7 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
     sessionTabsEnabled: true,
     resetTabOnConversationChange: true,
     fleetTabVisibility: 'always',
-    defaultOverviewRange: '7d',
+    defaultOverviewRange: 'cycle',
     defaultTimelineGranularity: 'turn',
     defaultTimelineMode: 'total',
     contextPlacement: 'all',

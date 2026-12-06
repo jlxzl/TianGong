@@ -594,12 +594,12 @@ export function createQuotaHistoryView(deps: QuotaHistoryViewDeps): QuotaHistory
     if (cycle.hasRemoteGap) {
       diag.classList.add('is-warn');
       diag.textContent = `检测到跨端或未归因扣费缺口，已剔除缺口段按本机有效分段校准${rebHint}。`;
+    } else if (cycle.effectiveRemainingSource === 'baseline' && usedPct < 3) {
+      diag.classList.add('is-info');
+      diag.textContent = `当前周期已用 ${usedPct.toFixed(1)}%（< 3% 浅样本），单价波动属正常量化误差，剩余价值已自动按历史加权基线估算。`;
     } else if (cycle.valueVerdict === 'low' && typeof cycle.deviationPct === 'number') {
       diag.classList.add('is-danger');
       diag.textContent = `本周期折算单价较历史基线偏低 ${Math.abs(cycle.deviationPct).toFixed(1)}%，可结合下方趋势图排查是否缩水或存在未归因消耗${rebHint}。`;
-    } else if (cycle.effectiveRemainingSource === 'baseline' && usedPct < 3) {
-      diag.classList.add('is-info');
-      diag.textContent = `当前周期已用 ${usedPct.toFixed(1)}%（< 3% 浅样本），剩余可用价值已自动采用历史加权基线估算，随着消耗增加将切回本周期校准。`;
     } else if (cycle.valueVerdict === 'normal') {
       diag.classList.add('is-ok');
       diag.textContent = `额度单价处于历史基线合理区间内${rebHint}。`;
@@ -642,10 +642,10 @@ export function createQuotaHistoryView(deps: QuotaHistoryViewDeps): QuotaHistory
     const ySpan = Math.max(1, yMax - yMin);
 
     const W = 760;
-    const H = 205;
+    const H = 218;
     const padL = 56;
     const padR = 20;
-    const padT = 16;
+    const padT = 30;
     const padB = 30;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
@@ -705,13 +705,29 @@ export function createQuotaHistoryView(deps: QuotaHistoryViewDeps): QuotaHistory
         y2: baseY.toFixed(1),
         class: 'qh-svg-baseline'
       }));
+      // 将基线图例独立置于绘图区上方留白栏（y <= 16），彻底避免与折线及圆点重叠
+      svg.appendChild(svgEl('rect', {
+        x: padL,
+        y: '5',
+        width: '18',
+        height: '10',
+        rx: '2',
+        class: 'qh-svg-band'
+      }));
+      svg.appendChild(svgEl('line', {
+        x1: padL,
+        y1: '10',
+        x2: padL + 18,
+        y2: '10',
+        class: 'qh-svg-baseline'
+      }));
       const baseLbl = svgEl('text', {
-        x: W - padR - 4,
-        y: Math.max(padT + 10, baseY - 5).toFixed(1),
-        'text-anchor': 'end',
+        x: padL + 24,
+        y: '14',
+        'text-anchor': 'start',
         class: 'qh-svg-baseline-label'
       });
-      baseLbl.textContent = `加权基线 ${formatUsdCompact(baseline.baselineEstimateUsd)} (±15%)`;
+      baseLbl.textContent = `加权基线 ${formatUsdCompact(baseline.baselineEstimateUsd)} (±15% 合理带)`;
       svg.appendChild(baseLbl);
     }
 

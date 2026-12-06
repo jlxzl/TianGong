@@ -108,7 +108,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
       sessionTabsEnabled: true,
       resetTabOnConversationChange: true,
       fleetTabVisibility: 'always',
-      defaultOverviewRange: '7d',
+      defaultOverviewRange: 'cycle',
       defaultTimelineGranularity: 'turn',
       defaultTimelineMode: 'total',
       contextPlacement: 'all',

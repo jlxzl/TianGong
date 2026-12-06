@@ -51,9 +51,11 @@ const DEFAULT_CUSTOM_DATE_HINT = '选择起止日期后点击应用（闭区间�
 const RANK_MAX_VISIBLE = 24;
 
 const RANGE_OPTIONS: ReadonlyArray<{ value: InsightsRange; label: string }> = [
-  { value: '1d', label: '今天 1d' },
-  { value: '7d', label: '近 7 天 7d' },
-  { value: '30d', label: '近 30 天 30d' }
+  { value: 'cycle', label: '当前周期' },
+  { value: 'prev_cycle', label: '上一周期' },
+  { value: '1d', label: '今天' },
+  { value: '7d', label: '近 7 天' },
+  { value: '30d', label: '近 30 天' }
 ];
 
 const COVERAGE_OPTIONS: ReadonlyArray<{ value: InsightsCoverage; label: string; title: string }> = [
@@ -295,7 +297,10 @@ function fmtPct(val: unknown): string {
 }
 
 function sanitizeRange(raw: unknown): InsightsRange {
-  return raw === '1d' || raw === '30d' ? raw : '7d';
+  if (raw === 'cycle' || raw === 'prev_cycle' || raw === '1d' || raw === '7d' || raw === '30d') {
+    return raw;
+  }
+  return 'cycle';
 }
 
 function isValidDateKey(raw: unknown): raw is string {
@@ -428,6 +433,26 @@ function formatTokens(raw: unknown): string {
   if (abs < 100_000) return `${sign}${(abs / 1000).toFixed(1)}k`;
   if (abs < 1_000_000) return `${sign}${Math.round(abs / 1000)}k`;
   return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+}
+
+function formatTokensCompact(raw: unknown): string {
+  const n = Math.round(toSafeNum(raw, 0));
+  const abs = Math.abs(n);
+  const sign = n < 0 ? '-' : '';
+  if (abs < 1000) return `${n}`;
+  if (abs < 100_000) return `${sign}${(abs / 1000).toFixed(1)}k`;
+  if (abs < 1_000_000) return `${sign}${Math.round(abs / 1000)}k`;
+  if (abs < 10_000_000) return `${sign}${(abs / 1_000_000).toFixed(1)}M`;
+  if (abs < 999_500_000) return `${sign}${Math.round(abs / 1_000_000)}M`;
+  return `${sign}${(abs / 1_000_000_000).toFixed(1)}B`;
+}
+
+function formatUsdCompact(raw: unknown): string {
+  const n = Math.max(0, toSafeNum(raw, 0));
+  if (n === 0) return '$0';
+  if (n < 1) return `$${n.toFixed(2)}`;
+  if (n < 100) return `$${n.toFixed(1)}`;
+  return `$${Math.round(n)}`;
 }
 
 function formatExactInt(raw: unknown): string {
@@ -823,8 +848,8 @@ export function mountInsightsOverview(
 
   actionsWrap.appendChild(openSettingsBtn);
   actionsWrap.appendChild(forceRefreshBtn);
-  actionsWrap.appendChild(customDateAnchor);
   actionsWrap.appendChild(rangeSeg);
+  actionsWrap.appendChild(customDateAnchor);
 
   toolbarTop.appendChild(titleWrap);
   toolbarTop.appendChild(actionsWrap);
@@ -982,6 +1007,13 @@ export function mountInsightsOverview(
   pickChip.appendChild(pickChipLabel);
   pickChip.appendChild(clearPickBtn);
 
+  const cycleChip = createEl(doc, 'div', 'tg-ov-date-chip tg-ov-cycle-chip');
+  cycleChip.setAttribute('data-role', 'quota-cycle-chip');
+  cycleChip.hidden = true;
+  const cycleChipLabel = createEl(doc, 'span', 'tg-ov-date-chip-text');
+  cycleChip.appendChild(cycleChipLabel);
+
+  activeChipsBar.appendChild(cycleChip);
   activeChipsBar.appendChild(customDateChip);
   activeChipsBar.appendChild(pickChip);
 
@@ -1091,7 +1123,36 @@ export function mountInsightsOverview(
       pickChip.hidden = true;
     }
 
-    activeChipsBar.hidden = !hasCustomRange && !pick;
+    const qc = overviewData?.quotaCycle || null;
+    const showCycleChip = !hasCustomRange && !selectedDate && (currentRange === 'cycle' || currentRange === 'prev_cycle') && Boolean(qc && qc.mode === currentRange);
+    if (showCycleChip && qc) {
+      if (qc.available && qc.startMs > 0) {
+        const prefix = qc.mode === 'prev_cycle'
+          ? (qc.inferred ? '推算上一周限额' : '上一周限额')
+          : (qc.inferred ? '推算当前周限额' : '当前周限额');
+        const endDisplayMs = qc.mode === 'prev_cycle'
+          ? (qc.endMs > qc.startMs ? qc.endMs : qc.resetTimeMs)
+          : (qc.resetTimeMs > qc.startMs ? qc.resetTimeMs : qc.endMs);
+        const pctParts: string[] = [];
+        if (typeof qc.usedPct === 'number' && Number.isFinite(qc.usedPct)) {
+          pctParts.push(`已用 ${qc.usedPct.toFixed(1)}%`);
+        }
+        if (typeof qc.remainingPct === 'number' && Number.isFinite(qc.remainingPct)) {
+          pctParts.push(`剩 ${qc.remainingPct.toFixed(1)}%`);
+        }
+        const suffix = pctParts.length > 0 ? ` · ${pctParts.join(' / ')}` : '';
+        cycleChipLabel.textContent = `${prefix} · ${formatDateTimeShort(qc.startMs)} → ${formatDateTimeShort(endDisplayMs)}${suffix}`;
+        cycleChip.classList.remove('is-warn');
+      } else {
+        cycleChipLabel.textContent = '暂未采到周限额周期，已自动回退展示近 7 天';
+        cycleChip.classList.add('is-warn');
+      }
+      cycleChip.hidden = false;
+    } else {
+      cycleChip.hidden = true;
+    }
+
+    activeChipsBar.hidden = !showCycleChip && !hasCustomRange && !pick;
 
     if (wsSelect.value !== selectedWorkspace) {
       wsSelect.value = selectedWorkspace;
@@ -1309,7 +1370,7 @@ export function mountInsightsOverview(
       'tokens',
       '计费 Token',
       formatTokens(kpi.totalTokens),
-      `未命中 ${formatTokens(kpi.uncachedInputTokens)} · 缓存 ${formatTokens(kpi.cacheReadTokens)}`,
+      `未命中 ${formatTokensCompact(kpi.uncachedInputTokens)} · 缓存 ${formatTokensCompact(kpi.cacheReadTokens)}`,
       'accent',
       null,
       `未命中 ${formatTokens(kpi.uncachedInputTokens)} · 缓存 ${formatTokens(kpi.cacheReadTokens)} · 思考 ${formatTokens(kpi.thinkingTokens)} · 回答 ${formatTokens(kpi.answerTokens)}`
@@ -1337,9 +1398,10 @@ export function mountInsightsOverview(
       'cost',
       '估算成本',
       formatUsd(kpi.estimatedCostUsd),
-      `输入 ${formatTokens(kpi.totalInputTokens)} · 输出 ${formatTokens(kpi.outputTokens)}`,
+      `输入 ${formatTokensCompact(kpi.totalInputTokens)} · 输出 ${formatTokensCompact(kpi.outputTokens)}`,
       undefined,
-      costExtraBadge
+      costExtraBadge,
+      `输入 ${formatTokens(kpi.totalInputTokens)} · 输出 ${formatTokens(kpi.outputTokens)}`
     );
 
     const hitText = fmtPct(kpi.cacheHitRatePct);
@@ -1384,11 +1446,16 @@ export function mountInsightsOverview(
     const card = createEl(doc, 'section', 'tg-ov-card tg-ov-daily-card');
     card.setAttribute('aria-label', '每日用量与费用柱状图');
 
+    const activeQc = overviewData?.quotaCycle || null;
     const titleText = dailySeries.length === 1
-      ? '单日用量与费用'
+      ? (activeQc?.available && !selectedDate && !startDate && !endDate
+          ? (activeQc.mode === 'prev_cycle' ? '上一周期用量与费用' : '本周期用量与费用')
+          : '单日用量与费用')
       : (!selectedDate && startDate && endDate
           ? `自定义区间用量与费用（${dailySeries.length} 天）`
-          : `近 ${dailySeries.length} 天用量与费用`);
+          : (!selectedDate && activeQc?.available
+              ? `${activeQc.mode === 'prev_cycle' ? '上一周期' : '本周期'}用量与费用（${dailySeries.length} 天）`
+              : `近 ${dailySeries.length} 天用量与费用`));
 
     const legend = createEl(doc, 'div', 'tg-ov-chart-legend');
     const legToken = createEl(doc, 'span', 'tg-ov-legend-item');
@@ -1427,8 +1494,8 @@ export function mountInsightsOverview(
 
     const leftAxis = createEl(doc, 'div', 'tg-ov-y-axis is-left');
     leftAxis.setAttribute('aria-hidden', 'true');
-    leftAxis.appendChild(createEl(doc, 'span', 'tg-ov-y-tick', maxTokens > 0 ? formatTokens(maxTokens) : '0'));
-    leftAxis.appendChild(createEl(doc, 'span', 'tg-ov-y-tick', maxTokens > 0 ? formatTokens(maxTokens / 2) : ''));
+    leftAxis.appendChild(createEl(doc, 'span', 'tg-ov-y-tick', maxTokens > 0 ? formatTokensCompact(maxTokens) : '0'));
+    leftAxis.appendChild(createEl(doc, 'span', 'tg-ov-y-tick', maxTokens > 0 ? formatTokensCompact(maxTokens / 2) : ''));
     leftAxis.appendChild(createEl(doc, 'span', 'tg-ov-y-tick', '0'));
 
     const chart = createEl(doc, 'div', 'tg-ov-bar-chart');
@@ -1436,7 +1503,8 @@ export function mountInsightsOverview(
       chart.classList.add('is-dense');
     }
 
-    const showBarTopVal = dailySeries.length <= 7;
+    // 柱数 <= 5 时常显紧凑顶标；6 柱及以上仅在悬停/聚焦/选中时浮现，彻底杜绝相邻数值遮挡重叠
+    const showRestingBarVal = dailySeries.length <= 5;
     for (let i = 0; i < dailySeries.length; i++) {
       const bucket = dailySeries[i];
       const detailText = formatDayDetail(bucket, 'tokens');
@@ -1449,10 +1517,14 @@ export function mountInsightsOverview(
       colBtn.classList.toggle('is-selected', isSelected);
       colBtn.setAttribute('aria-pressed', String(isSelected));
 
-      if (showBarTopVal) {
-        colBtn.appendChild(
-          createEl(doc, 'span', 'tg-ov-bar-val', bucket.totalTokens > 0 ? formatTokens(bucket.totalTokens) : '')
+      if (dailySeries.length <= 14) {
+        const valEl = createEl(
+          doc,
+          'span',
+          showRestingBarVal ? 'tg-ov-bar-val' : 'tg-ov-bar-val is-hover-only',
+          bucket.totalTokens > 0 ? formatTokensCompact(bucket.totalTokens) : ''
         );
+        colBtn.appendChild(valEl);
       }
 
       const pair = createEl(doc, 'span', 'tg-ov-bar-pair');
@@ -1497,8 +1569,8 @@ export function mountInsightsOverview(
 
     const rightAxis = createEl(doc, 'div', 'tg-ov-y-axis is-right');
     rightAxis.setAttribute('aria-hidden', 'true');
-    rightAxis.appendChild(createEl(doc, 'span', 'tg-ov-y-tick', maxCost > 0 ? formatUsd(maxCost) : '$0'));
-    rightAxis.appendChild(createEl(doc, 'span', 'tg-ov-y-tick', maxCost > 0 ? formatUsd(maxCost / 2) : ''));
+    rightAxis.appendChild(createEl(doc, 'span', 'tg-ov-y-tick', maxCost > 0 ? formatUsdCompact(maxCost) : '$0'));
+    rightAxis.appendChild(createEl(doc, 'span', 'tg-ov-y-tick', maxCost > 0 ? formatUsdCompact(maxCost / 2) : ''));
     rightAxis.appendChild(createEl(doc, 'span', 'tg-ov-y-tick', '$0'));
 
     plotFrame.appendChild(leftAxis);

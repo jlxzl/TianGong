@@ -319,7 +319,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.13.1';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.13.2';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -909,7 +909,10 @@ const DEFAULT_MODAL_SHORTCUT = 'Ctrl+Shift+K';
 const DEFAULT_MODAL_SHORTCUT_HINT = '修饰键+字母/数字，如 Ctrl+Shift+K';
 
 function sanitizeOverviewRange(raw: unknown): InsightsRange {
-  return raw === '1d' || raw === '30d' ? raw : '7d';
+  if (raw === 'cycle' || raw === 'prev_cycle' || raw === '1d' || raw === '7d' || raw === '30d') {
+    return raw;
+  }
+  return 'cycle';
 }
 
 function sanitizeContextPlacement(raw: unknown): ContextPlacementMode {
@@ -1002,7 +1005,7 @@ function ensureInsightsMounted() {
   if (!mountEl) return;
   insightsView = mountInsightsOverview(mountEl, {
     callHost: options.callHost,
-    defaultRange: lastSyncedOverviewRange || '7d',
+    defaultRange: lastSyncedOverviewRange || 'cycle',
     onNavigateConversation: options.onNavigateConversation,
     onOpenSettings: openInsightsSettingsSection
   });
@@ -1012,7 +1015,7 @@ function syncInsightsRangeFromSettings(settings: any) {
   const nextRange = sanitizeOverviewRange(settings?.modules?.insights?.defaultOverviewRange);
   const prevRange = lastSyncedOverviewRange;
   lastSyncedOverviewRange = nextRange;
-  if (insightsView && prevRange !== nextRange && !(prevRange === null && nextRange === '7d')) {
+  if (insightsView && prevRange !== nextRange && !(prevRange === null && nextRange === 'cycle')) {
     insightsView.setDefaultRange(nextRange);
   }
 }

@@ -3416,10 +3416,10 @@ dialog::backdrop {
   font-size: 10.5px;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-  line-height: 1.25;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.3;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: anywhere;
   max-inline-size: 100%;
 }
 
@@ -3469,7 +3469,7 @@ dialog::backdrop {
   flex: 1 1 auto;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
-  gap: 4px;
+  gap: 8px;
   align-items: stretch;
   min-block-size: 136px;
 }
@@ -3540,10 +3540,36 @@ dialog::backdrop {
 .tg-ov-bar-val {
   font-size: 9.5px;
   line-height: 1;
-  min-block-size: 10px;
+  min-block-size: 11px;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  transition: opacity 0.12s ease;
+}
+
+.tg-ov-bar-val.is-hover-only {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.tg-ov-bar-col:hover .tg-ov-bar-val.is-hover-only,
+.tg-ov-bar-col:focus-visible .tg-ov-bar-val.is-hover-only,
+.tg-ov-bar-col.is-selected .tg-ov-bar-val.is-hover-only {
+  opacity: 1;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.tg-ov-cycle-chip {
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-secondary));
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--border-secondary));
+  color: var(--text-primary);
+}
+
+.tg-ov-cycle-chip.is-warn {
+  background: color-mix(in srgb, var(--warning) 10%, var(--bg-secondary));
+  border-color: color-mix(in srgb, var(--warning) 35%, var(--border-secondary));
+  color: var(--warning);
 }
 
 .tg-ov-bar-pair {

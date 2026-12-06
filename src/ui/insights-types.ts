@@ -13,7 +13,7 @@ export type InsightsRpcMethod =
   | 'insights.sessionHistory'
   | 'insights.sessionOverviewCard';
 
-export type InsightsRange = '1d' | '7d' | '30d';
+export type InsightsRange = 'cycle' | 'prev_cycle' | '1d' | '7d' | '30d';
 
 export type InsightsSort = 'recent' | 'tokens' | 'context' | 'drops' | 'cost';
 
@@ -328,10 +328,27 @@ export interface OverviewPricingSummary {
   unpricedCalls: number;
 }
 
+export interface InsightsQuotaCycleMeta {
+  mode: 'cycle' | 'prev_cycle';
+  available: boolean;
+  fallbackRange?: '7d' | null;
+  inferred?: boolean;
+  poolKey?: 'gemini' | '3p';
+  window: 'weekly';
+  startMs: number;
+  endMs: number;
+  resetTimeMs: number;
+  remainingPct?: number | null;
+  usedPct?: number | null;
+  active?: boolean;
+  hasPreviousCycle?: boolean;
+}
+
 export interface InsightsOverviewResponse {
   schemaVersion: number;
   updatedAt: number;
   range: InsightsRange;
+  quotaCycle?: InsightsQuotaCycleMeta | null;
   selectedDate: string;
   startDate?: string;
   endDate?: string;

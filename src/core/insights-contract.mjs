@@ -69,7 +69,7 @@ export const INSIGHTS_RPC_METHODS = Object.freeze({
   sessionOverviewCard: 'insights.sessionOverviewCard'
 });
 
-export const INSIGHTS_RANGES = Object.freeze(['1d', '7d', '30d']);
+export const INSIGHTS_RANGES = Object.freeze(['cycle', 'prev_cycle', '1d', '7d', '30d']);
 export const INSIGHTS_SORTS = Object.freeze(['recent', 'tokens', 'context', 'drops', 'cost']);
 export const INSIGHTS_COVERAGE_MODES = Object.freeze(['all', 'active', 'archived']);
 export const OVERVIEW_PICK_FIELDS = Object.freeze(['skill', 'tool', 'command', 'model', 'category']);
@@ -283,10 +283,10 @@ export function parseWorkspaceUri(uri) {
 }
 
 /**
- * 校验并归一化洞察时间范围（1d / 7d / 30d），非法值回退默认值
+ * 校验并归一化洞察时间范围（cycle / prev_cycle / 1d / 7d / 30d），非法值回退默认值
  */
-export function sanitizeInsightsRange(v, fallback = '7d') {
-  const safeFallback = RANGE_SET.has(fallback) ? fallback : '7d';
+export function sanitizeInsightsRange(v, fallback = 'cycle') {
+  const safeFallback = RANGE_SET.has(fallback) ? fallback : 'cycle';
   if (typeof v !== 'string') return safeFallback;
   const key = v.trim().toLowerCase();
   return RANGE_SET.has(key) ? key : safeFallback;

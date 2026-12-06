@@ -384,7 +384,7 @@ test('insights-bridge: 8 个 insights.* RPC 全链路闭环、settings 透传与
       sessionTabsEnabled: true,
       resetTabOnConversationChange: true,
       fleetTabVisibility: 'always',
-      defaultOverviewRange: '7d',
+      defaultOverviewRange: 'cycle',
       defaultTimelineGranularity: 'turn',
       defaultTimelineMode: 'total',
       contextPlacement: 'all',

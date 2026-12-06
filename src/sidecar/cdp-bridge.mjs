@@ -71,7 +71,7 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.13.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.13.2';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 3500;
@@ -420,7 +420,7 @@ export function createCdpBridge(options = {}) {
           : 'always',
         defaultOverviewRange: typeof ins.defaultOverviewRange === 'string' && ins.defaultOverviewRange
           ? ins.defaultOverviewRange
-          : '7d',
+          : 'cycle',
         defaultTimelineGranularity: typeof ins.defaultTimelineGranularity === 'string' && ins.defaultTimelineGranularity
           ? ins.defaultTimelineGranularity
           : 'turn',
