@@ -24,7 +24,7 @@ import {
 import { hydrateRuntimePricing } from '../core/pricing-store.mjs';
 import { requestSidecar } from '../core/sidecar-client.mjs';
 
-export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.12.1';
+export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.13.0';
 const AGENT_TOOLS_DISABLED_MESSAGE = '天工服务器管理 Agent 协同工具当前未开启，请在左侧栏天工面板中启用。';
 
 function parseCliArg(flag, argv = process.argv) {
@@ -281,13 +281,14 @@ export function createTianGongMcpServer(options = {}) {
     'dev_server_start',
     {
       title: '启动开发服务器',
-      description: '按已配置的服务名称启动或重启本地开发服务器，并与概览面板同步运行态与实时日志。',
+      description: '按已配置的服务名称启动或重启本地开发服务器，并与概览面板同步运行态与实时日志；支持通过可选 env 传入本次启动的临时环境变量覆盖（不改写持久化配置；服务已在运行时需配合 restart: true 生效）。',
       inputSchema: {
         workspaceRoot: z.string().min(1),
         name: z.string().min(1),
         restart: z.boolean().optional(),
         waitForReady: z.boolean().optional(),
-        timeoutSec: z.number().int().min(5).max(120).optional()
+        timeoutSec: z.number().int().min(5).max(120).optional(),
+        env: z.record(z.string(), z.string()).optional()
       }
     },
     async (args) => {
@@ -306,7 +307,8 @@ export function createTianGongMcpServer(options = {}) {
           name: args.name,
           restart: Boolean(args.restart),
           waitForReady,
-          ...(args.timeoutSec !== undefined ? { timeoutSec: args.timeoutSec } : {})
+          ...(args.timeoutSec !== undefined ? { timeoutSec: args.timeoutSec } : {}),
+          ...(args.env && typeof args.env === 'object' && !Array.isArray(args.env) ? { env: args.env } : {})
         },
         dataDir,
         timeoutMs

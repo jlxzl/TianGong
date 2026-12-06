@@ -9,7 +9,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readQuotaHistory, readQuotaSamples } from '../core/antigravity-db.mjs';
+import { readQuotaCycleDetail, readQuotaHistory, readQuotaSamples } from '../core/antigravity-db.mjs';
 import { readCacheStats, scanCacheTelemetryOnce } from '../core/cache-monitor.mjs';
 import { queryInsightsOverview, scanContextLedgerOnce } from '../core/context-ledger.mjs';
 import { clearEvents, readEvents } from '../core/events.mjs';
@@ -71,7 +71,7 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.12.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.13.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 3500;
@@ -459,8 +459,9 @@ export function createCdpBridge(options = {}) {
       quotaSamplesPath,
       dataDir,
       appDataDir,
+      rangeDays: 30,
       includeCheckpoints: false,
-      limit: 64,
+      limit: 500,
       freshnessMinutes: freshness,
       now
     });
@@ -776,6 +777,55 @@ export function createCdpBridge(options = {}) {
           quota: state.quota,
           updateState: state.updateState
         };
+      }
+
+      case 'panel.getQuotaHistory': {
+        const settings = loadSettings({ dataDir });
+        const freshness = settings.modules.quotaGuard.quota.freshnessMinutes;
+        const allowedRangeDays = new Set([0, 7, 14, 30, 90, 180, 365]);
+        const rawInput = params?.rangeDays;
+        const hasRangeInput = rawInput !== null && rawInput !== undefined && typeof rawInput !== 'boolean' && String(rawInput).trim() !== '';
+        const rawRange = hasRangeInput ? Number(rawInput) : NaN;
+        const rangeDays = Number.isFinite(rawRange) && allowedRangeDays.has(rawRange)
+          ? rawRange
+          : 30;
+        const pool = params?.pool === 'gemini' || params?.pool === '3p' || params?.pool === 'all'
+          ? params.pool
+          : '';
+        const win = params?.window === '5h' || params?.window === 'weekly' ? params.window : '';
+        const accountEmail = typeof params?.accountEmail === 'string' ? params.accountEmail.trim() : '';
+        const rawLimit = Number(params?.limit);
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(3000, Math.round(rawLimit))) : 1500;
+        return readQuotaHistory({
+          quotaSamplesPath,
+          dataDir,
+          appDataDir,
+          pool,
+          window: win,
+          accountEmail,
+          rangeDays,
+          includeCheckpoints: false,
+          limit,
+          freshnessMinutes: freshness
+        });
+      }
+
+      case 'panel.getQuotaCycleDetail': {
+        const cycleKey = typeof params?.cycleKey === 'string' ? params.cycleKey.trim() : '';
+        if (!cycleKey) {
+          throw createInvalidParamsError('缺少周期标识 cycleKey。');
+        }
+        const settings = loadSettings({ dataDir });
+        const freshness = settings.modules.quotaGuard.quota.freshnessMinutes;
+        return readQuotaCycleDetail({
+          cycleKey,
+          quotaSamplesPath,
+          dataDir,
+          appDataDir,
+          resetTimeMs: Number(params?.resetTimeMs || 0),
+          lastAt: Number(params?.lastAt || 0),
+          freshnessMinutes: freshness
+        });
       }
 
       case 'panel.getEvents': {
@@ -1764,6 +1814,7 @@ export function createCdpBridge(options = {}) {
     pollOnce,
     syncSettings,
     broadcastEvent,
+    dispatchRpc,
     getStatus
   };
 }

@@ -77,54 +77,96 @@
               <div id="insights-overview-mount" class="tg-ov-mount"></div>
             </div>
 
-            <!-- 子视图 1B：近 14 天多账号额度周期历史与分段校准 -->
+            <!-- 子视图 1B：额度周期与价值校准（当前驾驶舱 + 跨周期健康趋势 + 明细轨迹） -->
             <div id="subpanel-insights-quota" role="tabpanel" aria-labelledby="subtab-insights-quota" hidden="until-found">
               <section class="card card-wide" id="sec-quota-history" aria-labelledby="quota-history-heading">
                 <div class="card-head-bar">
                   <div class="card-head-title">
-                    <h2 id="quota-history-heading" class="card-heading">近 14 天额度周期历史与分段校准</h2>
+                    <h2 id="quota-history-heading" class="card-heading">近 30 天额度周期与价值校准</h2>
                     <span id="quota-history-summary" class="events-summary">暂无周期记录</span>
                   </div>
                   <span id="quota-pricing-status" class="quota-pricing-pill">官方定价：内置快照</span>
                 </div>
 
                 <div class="quota-history-toolbar">
-                  <div class="filter-group">
+                  <div class="qh-toolbar-left">
+                    <div class="qh-seg-group" id="quota-history-pool-group" role="group" aria-label="模型池切换">
+                      <button type="button" class="qh-seg-btn is-active" data-pool="gemini" aria-pressed="true">Gemini</button>
+                      <button type="button" class="qh-seg-btn" data-pool="3p" aria-pressed="false">Claude / GPT</button>
+                      <button type="button" class="qh-seg-btn" data-pool="all" aria-pressed="false">全部池</button>
+                    </div>
+                    <div class="qh-seg-group" id="quota-history-range-group" role="group" aria-label="历史时间跨度">
+                      <button type="button" class="qh-seg-btn is-active" data-range="30" aria-pressed="true">30 天</button>
+                      <button type="button" class="qh-seg-btn" data-range="90" aria-pressed="false">90 天</button>
+                      <button type="button" class="qh-seg-btn" data-range="365" aria-pressed="false">1 年</button>
+                      <button type="button" class="qh-seg-btn" data-range="0" aria-pressed="false">全部</button>
+                    </div>
+                  </div>
+                  <div class="qh-toolbar-right">
                     <div class="filter-item">
-                      <label for="quota-history-account">账号筛选</label>
+                      <label for="quota-history-account">账号</label>
                       <select id="quota-history-account">
                         <option value="">全部账号</option>
                       </select>
                     </div>
                     <div class="filter-item">
-                      <label for="quota-history-window">窗口筛选</label>
+                      <label for="quota-history-window">窗口</label>
                       <select id="quota-history-window">
                         <option value="">全部窗口</option>
                         <option value="5h">5h 窗口</option>
                         <option value="weekly">周限额</option>
                       </select>
                     </div>
+                    <label class="qh-idle-toggle" for="quota-history-hide-idle">
+                      <input type="checkbox" id="quota-history-hide-idle" checked />
+                      <span id="quota-history-hide-idle-label">隐藏 0% 空转</span>
+                    </label>
                   </div>
-                  <span class="hint">按账号时间轴隔离本地消费归属，切号自动归档并在切回时续接原周期。</span>
                 </div>
 
-                <div tabindex="0" role="region" aria-labelledby="quota-history-table-caption" class="table-wrapper quota-history-table-wrap">
-                  <table id="quota-history-table">
-                    <caption id="quota-history-table-caption" class="visually-hidden">近 14 天各账号 5h 与周限额周期分段校准历史</caption>
-                    <thead>
-                      <tr>
-                        <th scope="col">账号 / 窗口</th>
-                        <th scope="col">周期时间</th>
-                        <th scope="col">余额 / 已用</th>
-                        <th scope="col">可见消费</th>
-                        <th scope="col">每 1% 折算</th>
-                        <th scope="col">满池 / 剩余估算</th>
-                      </tr>
-                    </thead>
-                    <tbody id="quota-history-tbody">
-                      <tr class="empty-row"><td colspan="6">正在读取近 14 天额度周期记录…</td></tr>
-                    </tbody>
-                  </table>
+                <!-- 第一层：当前周期消耗与剩余驾驶舱 -->
+                <div id="quota-cockpit-grid" class="qh-cockpit-grid" aria-label="当前周期消耗与剩余驾驶舱"></div>
+
+                <!-- 第二层：跨周期价值健康总览与趋势图 -->
+                <div class="qh-health-section" id="quota-health-section">
+                  <div class="qh-section-head">
+                    <div class="qh-section-title-group">
+                      <h3 class="qh-section-title">跨周期额度价值健康度</h3>
+                      <span class="qh-section-sub">按无偏净分段算法平滑官方微回弹，识别额度单价是否缩水或波动</span>
+                    </div>
+                    <div id="quota-trend-window-toggle" class="qh-pill-group" role="group" aria-label="趋势图窗口切换"></div>
+                  </div>
+                  <div id="quota-health-kpis" class="qh-health-kpis"></div>
+                  <div id="quota-trend-readout" class="qh-trend-readout" aria-live="polite"></div>
+                  <div id="quota-trend-chart" class="qh-trend-chart-wrap"></div>
+                </div>
+
+                <!-- 第三层：紧凑可展开周期明细表 -->
+                <div class="qh-table-section">
+                  <div class="qh-section-head">
+                    <div class="qh-section-title-group">
+                      <h3 class="qh-section-title">周期校准明细</h3>
+                      <span class="qh-section-sub">点击每行「轨迹」按钮按需加载单周期余额与消费双曲线明细</span>
+                    </div>
+                  </div>
+                  <div tabindex="0" role="region" aria-labelledby="quota-history-table-caption" class="table-wrapper quota-history-table-wrap">
+                    <table id="quota-history-table">
+                      <caption id="quota-history-table-caption" class="visually-hidden">近 30 天各账号与模型池 5h 与周限额周期无偏校准历史</caption>
+                      <thead>
+                        <tr>
+                          <th scope="col">账号 / 池与窗口</th>
+                          <th scope="col">周期时段</th>
+                          <th scope="col">用量进度</th>
+                          <th scope="col">可见消费</th>
+                          <th scope="col">每 1% / 满池校准</th>
+                          <th scope="col">较基线 / 剩余</th>
+                        </tr>
+                      </thead>
+                      <tbody id="quota-history-tbody">
+                        <tr class="empty-row"><td colspan="6">正在读取额度周期记录…</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
                 </div>
               </section>
             </div>

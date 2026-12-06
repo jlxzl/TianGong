@@ -32,6 +32,7 @@ import {
   normalizeModelId
 } from './models.mjs';
 import {
+  DEFAULT_MAX_IDLE_MINUTES,
   classifyCacheDrop,
   findPrefixChangeBetween
 } from './prefix-fingerprint.mjs';
@@ -48,7 +49,7 @@ const DEFAULT_MAX_FLEET_RESPONSE_BYTES = 4 * 1024 * 1024;
 const FLEET_CACHE_TTL_MS = 15_000;
 const FLEET_CACHE_MAX_ENTRIES = 16;
 const MIN_DROP_CTX_TOKENS = 50_000;
-const UNEXPECTED_DROP_MAX_IDLE_MINUTES = 15;
+const UNEXPECTED_DROP_MAX_IDLE_MINUTES = DEFAULT_MAX_IDLE_MINUTES;
 
 const COLLAB_TOOL_NAMES = new Set([
   'swarm',

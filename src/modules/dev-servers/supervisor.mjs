@@ -29,6 +29,25 @@ import {
 
 const ACTIVE_MANAGED_STATUSES = new Set(['starting', 'running', 'stopping']);
 const ACTIVE_DISPLAY_STATUSES = new Set(['starting', 'running', 'stopping', 'attached']);
+const FORBIDDEN_ENV_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_EPHEMERAL_ENV_KEYS = 64;
+
+function sanitizeEphemeralEnv(rawEnv) {
+  if (!rawEnv || typeof rawEnv !== 'object' || Array.isArray(rawEnv)) return {};
+  const out = {};
+  let count = 0;
+  for (const [rawKey, rawVal] of Object.entries(rawEnv)) {
+    if (count >= MAX_EPHEMERAL_ENV_KEYS) break;
+    const key = String(rawKey || '').trim();
+    if (!key || FORBIDDEN_ENV_KEYS.has(key) || /[\0\r\n=]/.test(key)) continue;
+    if (rawVal === null || rawVal === undefined) continue;
+    if (typeof rawVal === 'string' || typeof rawVal === 'number' || typeof rawVal === 'boolean') {
+      out[key] = String(rawVal);
+      count += 1;
+    }
+  }
+  return out;
+}
 
 function createCodedError(message, code, extra = {}) {
   const err = new Error(message);
@@ -730,8 +749,10 @@ export function createServerSupervisor(options = {}) {
     const {
       restart = false,
       waitForReady = true,
-      timeoutSec
+      timeoutSec,
+      env: rawEphemeralEnv
     } = startOptions || {};
+    const ephemeralEnv = sanitizeEphemeralEnv(rawEphemeralEnv);
 
     const {
       workspaceRoot: normRoot,
@@ -817,7 +838,8 @@ export function createServerSupervisor(options = {}) {
       const configuredPort = Number.isInteger(config.port) ? config.port : null;
       let actualPort = configuredPort;
       let spawnArgs = [...(config.runtimeArgs || [])];
-      const spawnEnv = { ...process.env, ...(config.env || {}) };
+      const mergedConfigEnv = { ...(config.env || {}), ...ephemeralEnv };
+      const spawnEnv = { ...process.env, ...mergedConfigEnv };
       if (process.env.ComSpec) {
         for (const key of Object.keys(spawnEnv)) {
           if (key.toLowerCase() === 'comspec') {
@@ -839,9 +861,8 @@ export function createServerSupervisor(options = {}) {
       if (configuredPort !== null) {
         const free = await isPortFree(configuredPort);
         if (free) {
-          const configEnv = config.env || {};
-          const explicitPortKeys = Object.keys(configEnv).filter(
-            (key) => key.toLowerCase() === 'port' && configEnv[key] !== undefined
+          const explicitPortKeys = Object.keys(mergedConfigEnv).filter(
+            (key) => key.toLowerCase() === 'port' && mergedConfigEnv[key] !== undefined
           );
           if (explicitPortKeys.length === 0) {
             setSpawnPort(configuredPort);

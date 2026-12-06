@@ -953,7 +953,7 @@ test('全面复审回归：C1 子会话冷启动免死锁、C2 Stop 等待/子�
     }, { ...env, now });
     assert.equal(singleBatchSwarmBlock.decision, 'deny');
 
-    // M7：autoFillModelByRoleName 开启时，fix-visual 命中 fixer 而非 visualReviewer
+    // M7：autoFillModelByRoleName 开启时，fix-visual 与 visual-fixer 均命中 fixer 而非 visualReviewer，visual-reviewer 仍命中 visualReviewer
     env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
     saveSettings({ modules: { quotaGuard: { modelRouting: { autoFillModelByRoleName: true } } } }, { dataDir: env.dataDir });
     const fixVisualFill = dispatchHookEvent('PreToolUse', {
@@ -963,6 +963,22 @@ test('全面复审回归：C1 子会话冷启动免死锁、C2 Stop 等待/子�
     }, { ...env, now });
     assert.equal(fixVisualFill.decision, 'allow');
     assert.deepEqual(fixVisualFill.overwrite, { model: 'gemini-4-hydrogen-xhigh' });
+
+    const visualFixerFill = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-brand-new-single',
+      lastUserInput: '修视觉问题',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'visual-fixer' } }
+    }, { ...env, now });
+    assert.equal(visualFixerFill.decision, 'allow');
+    assert.deepEqual(visualFixerFill.overwrite, { model: 'gemini-4-hydrogen-xhigh' });
+
+    const visualReviewerFill = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-brand-new-single',
+      lastUserInput: '视觉审查',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'visual-reviewer' } }
+    }, { ...env, now });
+    assert.equal(visualReviewerFill.decision, 'allow');
+    assert.deepEqual(visualReviewerFill.overwrite, { model: 'gemini-4-neon-xhigh' });
 
     // m5：曾触发低配额标记但实时新鲜采样恢复到 80% 时，Stop 门禁恢复正常工作
     env.addChild('w-recover', 's9-impl', 'c-recover-stop', 1, 'CASCADE_RUN_STATUS_IDLE');

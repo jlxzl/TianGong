@@ -808,3 +808,59 @@ test('回归: 空闲端口默认注入 PORT 环境变量，且显式指定 PORT/
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('supervisor E2E: startServer 支持一次性临时 env 覆盖且不改写磁盘配置', async () => {
+  const { root, ws, dataDir } = createTempWorkspace();
+  const supervisor = createServerSupervisor({ dataDir });
+
+  try {
+    const port = await findFreePort(43900, 100);
+    assert.ok(port);
+
+    writeFileSync(
+      join(ws, 'env-echo.mjs'),
+      [
+        "import http from 'node:http';",
+        "const listenPort = Number(process.env.PORT || 0);",
+        "const srv = http.createServer((req, res) => res.end('ok'));",
+        "srv.listen(listenPort, '127.0.0.1', () => {",
+        "  console.log(`ENV_CHECK BASE=${process.env.BASE_VAL || ''} OVER=${process.env.OVERRIDE_VAL || ''} TEMP=${process.env.TEMP_DATA_DIR || ''}`);",
+        "  console.log('Listening http://localhost:' + srv.address().port);",
+        '});'
+      ].join('\n'),
+      'utf8'
+    );
+
+    writeLaunchJson(ws, [
+      {
+        name: 'env-srv',
+        runtimeExecutable: process.execPath,
+        runtimeArgs: ['env-echo.mjs'],
+        port,
+        autoPort: true,
+        env: { BASE_VAL: 'keep-me', OVERRIDE_VAL: 'from-config' }
+      }
+    ]);
+
+    const res = await supervisor.startServer(ws, 'env-srv', {
+      waitForReady: true,
+      timeoutSec: 10,
+      env: {
+        OVERRIDE_VAL: 'from-ephemeral',
+        TEMP_DATA_DIR: 'C:/Temp/e2e-run-1',
+        __proto__: 'ignored'
+      }
+    });
+    assert.equal(res.ready, true);
+    const logs = res.recentLogs.map((l) => l.text).join('\n');
+    assert.match(logs, /ENV_CHECK BASE=keep-me OVER=from-ephemeral TEMP=C:\/Temp\/e2e-run-1/);
+
+    // 确认磁盘 launch.json 未被临时 env 污染
+    const savedRaw = readFileSync(join(ws, '.claude', 'launch.json'), 'utf8');
+    assert.equal(savedRaw.includes('from-ephemeral'), false);
+    assert.equal(savedRaw.includes('e2e-run-1'), false);
+  } finally {
+    await supervisor.stopAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

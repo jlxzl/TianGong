@@ -3,9 +3,9 @@
  * - 直接调用本机 Antigravity Language Server 标准只读端点 RetrieveUserQuotaSummary
  *   （缺省或不支持时自动降级至 GetUserStatus 提取 Gemini 窗口余额）
  * - 兼容 Protobuf3 JSON 零值省略（remainingFraction 省略且存在未来 resetTime 时识别为 0%）
- * - 按（账号范围 + 桶 + 重置周期）独立留档（保留 14 天 / 最多 128 个周期），换周期不覆盖历史
- * - 仅在余额发生有效变动时追加 checkpoint，挂载同期本机可见消费锚点，并执行分段回归校准与跨设备/暗扣缺口识别
- * - 跨进程文件锁 + 原子落盘至 ${PLUGIN_DATA}/quota-samples.json，彻底摆脱第三方插件依赖
+ * - 基于冷热分库 SQLite（${PLUGIN_DATA}/db/quota.db + 按年冷库 quota-archive-YYYY.db）长期留档，
+ *   热库恒定保留活跃周期与近 400 天记录，超期按年自动滚存，换周期不覆盖历史且不产生 100% 空转幽灵
+ * - 仅在余额发生有效变动时追加 checkpoint，挂载同期本机可见消费锚点，并执行无偏净分段校准与跨设备/暗扣缺口识别
  * - 全链路 Fail-Open：缺少凭据、离线、超时或接口异常绝不影响插件核心功能
  */
 
@@ -31,28 +31,45 @@ import {
   isThirdPartyModel,
   normalizeModelId
 } from './models.mjs';
+import {
+  CALIBRATION_VERSION,
+  FIVE_HOURS_MS,
+  MIN_FRACTION_CHANGE,
+  REMOTE_GAP_ANCHOR_MAX_FRAC,
+  REMOTE_GAP_ZERO_REQ_DROP,
+  SEVEN_DAYS_MS,
+  analyzeQuotaCycle,
+  clampFraction,
+  getWindowDurationMs,
+  hasCheckpointObservation,
+  isIdleQuotaCycle,
+  normalizeObservation,
+  roundNum
+} from './quota-calibration.mjs';
+import {
+  HOT_RETENTION_DAYS,
+  HOT_RETENTION_MS,
+  MAX_TIMELINE_ENTRIES,
+  buildCycleKey,
+  readAccountTimelineFromStore,
+  recordAccountSwitchInStore,
+  runQuotaSamplerTransaction
+} from './quota-store.mjs';
+
+export { analyzeQuotaCycle };
 
 export const DEFAULT_LS_ADDRESS = 'localhost:5387';
 export const DEFAULT_POLL_INTERVAL_MS = 60 * 1000;
 export const MCP_FALLBACK_POLL_INTERVAL_MS = 90 * 1000;
 export const MCP_FALLBACK_MIN_INTERVAL_MS = 85 * 1000;
 
-const FIVE_HOURS_MS = 5 * 3600 * 1000;
-const SEVEN_DAYS_MS = 7 * 24 * 3600 * 1000;
 const DEFAULT_FETCH_TIMEOUT_MS = 5000;
-const MIN_FRACTION_CHANGE = 0.0005;
-const REMOTE_GAP_FRAC_DROP = 0.02;
-const REMOTE_GAP_MIN_INTERVAL_MS = 60 * 1000;
-const REMOTE_GAP_ANCHOR_MAX_FRAC = 0.995;
-const REMOTE_GAP_ZERO_REQ_DROP = 0.005;
 const MAX_CHECKPOINTS_5H = 64;
 const MAX_CHECKPOINTS_WEEKLY = 128;
-const MAX_STORED_RECORDS = 128;
+const MAX_LEGACY_JSON_RECORDS = 512;
 const RESET_TIME_TOLERANCE_MS = 60 * 1000;
-const STALE_RECORD_TTL_MS = 14 * 24 * 3600 * 1000;
 const MAX_OBSERVER_CACHED_CONVS = 600;
 const MAX_OBSERVER_SCAN_FILES = 500;
-const MAX_TIMELINE_ENTRIES = 256;
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const LS_SERVICE_PREFIX = '/exa.language_server_pb.LanguageServerService';
 
@@ -124,9 +141,13 @@ function collapseTimelineEntries(entries) {
 }
 
 /**
- * 读取多账号切换时间轴（Fail-Open，缺失或损坏返回空数组）
+ * 读取多账号切换时间轴（优先读 SQLite 存储，未建库或显式指定自定义 JSON 路径时回退 account-timeline.json）
  */
 export function readAccountTimeline({ quotaSamplesPath, dataDir, appDataDir } = {}) {
+  if (!quotaSamplesPath) {
+    const fromDb = readAccountTimelineFromStore({ dataDir, appDataDir });
+    if (Array.isArray(fromDb)) return fromDb;
+  }
   const filePath = getAccountTimelinePath({ quotaSamplesPath, dataDir, appDataDir });
   if (!filePath || !existsSync(filePath)) return [];
   try {
@@ -140,7 +161,7 @@ export function readAccountTimeline({ quotaSamplesPath, dataDir, appDataDir } = 
 }
 
 /**
- * 记录活跃账号切换时间点并原子落盘至 account-timeline.json
+ * 记录活跃账号切换时间点（默认写入 db/quota.db，显式指定 quotaSamplesPath 时写自定义路径旁 account-timeline.json）
  * - 首个唯一账号写入 sinceMs=0，确保单账号升级后可归因历史本地请求
  * - 切至第二账号时写入 sinceMs=now，自动将切号前后本地请求严格隔离
  */
@@ -149,8 +170,18 @@ export function recordAccountSwitch(
   { quotaSamplesPath, dataDir, appDataDir, now = Date.now(), knownAccountCount = 0 } = {}
 ) {
   const norm = normalizeAccountEmail(email);
+  if (!norm) {
+    return readAccountTimeline({ quotaSamplesPath, dataDir, appDataDir });
+  }
+  if (!quotaSamplesPath) {
+    try {
+      return recordAccountSwitchInStore(norm, { dataDir, appDataDir, now, knownAccountCount });
+    } catch {
+      // Fail-Open：回退至文件模式
+    }
+  }
   const filePath = getAccountTimelinePath({ quotaSamplesPath, dataDir, appDataDir });
-  if (!norm || !filePath) {
+  if (!filePath) {
     return readAccountTimeline({ quotaSamplesPath, dataDir, appDataDir });
   }
   return withFileLockSync(`${filePath}.lock`, () => {
@@ -206,24 +237,10 @@ function getPoolKeyForBucket(bucketId) {
   return '';
 }
 
-function getWindowDurationMs(windowName, bucketId = '') {
-  const w = String(windowName || '').toLowerCase();
-  if (w === 'weekly' || String(bucketId || '').toLowerCase().endsWith('-weekly')) {
-    return SEVEN_DAYS_MS;
-  }
-  return FIVE_HOURS_MS;
-}
-
 function getMaxCheckpointsForRecord(windowName, bucketId = '') {
   return getWindowDurationMs(windowName, bucketId) === SEVEN_DAYS_MS
     ? MAX_CHECKPOINTS_WEEKLY
     : MAX_CHECKPOINTS_5H;
-}
-
-function roundNum(value, digits = 6) {
-  const n = Number(value);
-  if (!Number.isFinite(n)) return 0;
-  return Number(n.toFixed(digits));
 }
 
 /**
@@ -245,10 +262,6 @@ export function resolveSafeLsOrigin(rawAddress = DEFAULT_LS_ADDRESS) {
   const portNum = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
   if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
   return `${parsed.protocol}//${parsed.host}`;
-}
-
-function clampFraction(value) {
-  return Math.max(0, Math.min(1, value));
 }
 
 function parseResetTimeMs(raw) {
@@ -809,32 +822,6 @@ export function createLocalUsageObserver({
   };
 }
 
-function normalizeObservation(raw) {
-  if (!raw || typeof raw !== 'object') return null;
-  const observedCost = Number(raw.observedCost);
-  const observedTokens = Number(raw.observedTokens);
-  const observedRequests = Number(raw.observedRequests);
-  const unpricedRequests = Number(raw.unpricedRequests ?? 0);
-  if (!Number.isFinite(observedCost) || !Number.isFinite(observedTokens) || !Number.isFinite(observedRequests)) {
-    return null;
-  }
-  return {
-    observedCost: roundNum(Math.max(0, observedCost), 6),
-    observedTokens: Math.max(0, Math.round(observedTokens)),
-    observedRequests: Math.max(0, Math.round(observedRequests)),
-    unpricedRequests: Number.isFinite(unpricedRequests) && unpricedRequests > 0 ? Math.round(unpricedRequests) : 0
-  };
-}
-
-function hasCheckpointObservation(cp) {
-  return Boolean(
-    cp &&
-    Number.isFinite(Number(cp.observedCost)) &&
-    Number.isFinite(Number(cp.observedTokens)) &&
-    Number.isFinite(Number(cp.observedRequests))
-  );
-}
-
 function buildCheckpoint(atMs, fraction, obs) {
   const cp = { atMs, fraction };
   if (obs) {
@@ -848,191 +835,33 @@ function buildCheckpoint(atMs, fraction, obs) {
   return cp;
 }
 
-/**
- * 基于单周期 checkpoint 序列执行分段增量回归校准与跨设备/暗扣缺口识别（对齐 agy-powertools 算法）
- */
-export function analyzeQuotaCycle(record, { currentObservation = null, now = Date.now() } = {}) {
-  const cps = Array.isArray(record?.checkpoints) ? record.checkpoints : [];
-  const lastCp = cps.length > 0 ? cps[cps.length - 1] : null;
-  const fraction = lastCp && Number.isFinite(Number(lastCp.fraction))
-    ? clampFraction(Number(lastCp.fraction))
-    : 1;
-  const resetTimeMs = Number(record?.resetTimeMs || 0);
-  const windowMs = getWindowDurationMs(record?.window, record?.bucketId || record?.id);
-  const cycleStartMs = Number.isFinite(Number(record?.cycleStartMs)) && Number(record.cycleStartMs) > 0
-    ? Number(record.cycleStartMs)
-    : (resetTimeMs > 0 ? resetTimeMs - windowMs : Math.max(0, now - windowMs));
 
-  const normCurObs = normalizeObservation(currentObservation);
-  const observedPoints = cps.filter(hasCheckpointObservation).map((cp) => ({
-    atMs: Number(cp.atMs || 0),
-    fraction: clampFraction(Number(cp.fraction)),
-    observedCost: Math.max(0, Number(cp.observedCost)),
-    observedTokens: Math.max(0, Number(cp.observedTokens)),
-    observedRequests: Math.max(0, Number(cp.observedRequests)),
-    unpricedRequests: Math.max(0, Number(cp.unpricedRequests || 0))
-  }));
 
-  let hasRemoteGap = Boolean(record?.hasRemoteGap);
-  let remoteGapLocked = Boolean(record?.remoteGapLocked);
 
-  if (observedPoints.length === 0 && !normCurObs) {
-    return {
-      cycleStartMs,
-      observedCostUsd: null,
-      observedTokens: null,
-      observedRequests: null,
-      unpricedRequests: 0,
-      estimateUsd: null,
-      usdPerPct: null,
-      remainingUsd: null,
-      estimateTokens: null,
-      remainingTokens: null,
-      confidence: 'unknown',
-      hasRemoteGap,
-      remoteGapLocked
-    };
-  }
 
-  const points = observedPoints.slice();
-  if (normCurObs) {
-    const tail = points[points.length - 1];
-    const sampleAt = Number(record?.lastAt || now);
-    if (
-      !tail ||
-      sampleAt > tail.atMs ||
-      Math.abs(fraction - tail.fraction) >= 1e-9 ||
-      normCurObs.observedRequests !== tail.observedRequests ||
-      normCurObs.observedTokens !== tail.observedTokens
-    ) {
-      points.push({
-        atMs: sampleAt,
-        fraction,
-        ...normCurObs
-      });
-    }
-  }
 
-  const latestPoint = points[points.length - 1];
-  const totalDelta = Math.max(0, 1 - latestPoint.fraction);
-  let effectiveObservedCost = latestPoint.observedCost;
-  let effectiveObservedTokens = latestPoint.observedTokens;
-  let effectiveObservedRequests = latestPoint.observedRequests;
-  let effectiveDelta = totalDelta;
-  let estimateUsd = null;
-  let estimateTokens = null;
 
-  if (totalDelta > 0) {
-    if (!hasRemoteGap && points[0].fraction < REMOTE_GAP_ANCHOR_MAX_FRAC && points[0].observedRequests === 0) {
-      hasRemoteGap = true;
-    }
 
-    let historyRegressed = false;
-    for (let i = 1; i < points.length; i++) {
-      const prev = points[i - 1];
-      const cur = points[i];
-      const dFrac = prev.fraction - cur.fraction;
-      const dReqs = cur.observedRequests - prev.observedRequests;
-      const dtMs = cur.atMs - prev.atMs;
-      if (dReqs < 0 || cur.observedTokens < prev.observedTokens) {
-        historyRegressed = true;
-        break;
-      }
-      if (dFrac >= REMOTE_GAP_FRAC_DROP - 1e-9 && dReqs === 0 && dtMs >= REMOTE_GAP_MIN_INTERVAL_MS) {
-        hasRemoteGap = true;
-        remoteGapLocked = true;
-      }
-    }
 
-    let segDelta = 0;
-    let segCost = 0;
-    let segTokens = 0;
-    let segReqs = 0;
-    let segCostComplete = true;
 
-    if (historyRegressed && !hasRemoteGap && points[0].observedRequests > 0) {
-      segDelta = Math.max(0, 1 - points[0].fraction);
-      segCost = points[0].observedCost;
-      segTokens = points[0].observedTokens;
-      segReqs = points[0].observedRequests;
-      segCostComplete = points[0].unpricedRequests === 0;
-    }
-
-    for (let i = 1; i < points.length; i++) {
-      const prev = points[i - 1];
-      const cur = points[i];
-      const dFrac = prev.fraction - cur.fraction;
-      const dCost = cur.observedCost - prev.observedCost;
-      const dTok = cur.observedTokens - prev.observedTokens;
-      const dReqs = cur.observedRequests - prev.observedRequests;
-      if (dFrac > 0 && dReqs > 0 && dTok > 0) {
-        segDelta += dFrac;
-        segCost += Math.max(0, dCost);
-        segTokens += dTok;
-        segReqs += dReqs;
-        const dUnpriced = cur.unpricedRequests - prev.unpricedRequests;
-        if (dUnpriced !== 0 || dCost < 0) {
-          segCostComplete = false;
-        }
-      }
-    }
-
-    const hasValidIncremental = segDelta >= 0.01 - 1e-9 && segReqs >= 3 && segTokens > 0;
-    if (hasValidIncremental) {
-      effectiveObservedRequests = segReqs;
-      effectiveObservedCost = segCost;
-      effectiveObservedTokens = segTokens;
-      effectiveDelta = segDelta;
-      if (segCostComplete && segCost > 0) {
-        estimateUsd = segCost / segDelta;
-      }
-      estimateTokens = segTokens / segDelta;
-    } else if (hasRemoteGap || historyRegressed) {
-      effectiveObservedRequests = segReqs;
-      effectiveObservedCost = segCost;
-      effectiveObservedTokens = segTokens;
-      effectiveDelta = segDelta;
-    } else if (totalDelta >= 0.01 - 1e-9 && latestPoint.observedRequests >= 3 && latestPoint.observedTokens > 0) {
-      if (latestPoint.unpricedRequests === 0 && latestPoint.observedCost > 0) {
-        estimateUsd = latestPoint.observedCost / totalDelta;
-      }
-      estimateTokens = latestPoint.observedTokens / totalDelta;
-    }
-  }
-
-  const safeEstimateUsd = estimateUsd !== null && Number.isFinite(estimateUsd) ? roundNum(estimateUsd, 2) : null;
-  const usdPerPct = estimateUsd !== null && Number.isFinite(estimateUsd) ? roundNum(estimateUsd / 100, 4) : null;
-  const remainingUsd = estimateUsd !== null && Number.isFinite(estimateUsd) ? roundNum(estimateUsd * latestPoint.fraction, 2) : null;
-  const safeEstimateTokens = estimateTokens !== null && Number.isFinite(estimateTokens) ? Math.round(estimateTokens) : null;
-  const remainingTokens = estimateTokens !== null && Number.isFinite(estimateTokens) ? Math.round(estimateTokens * latestPoint.fraction) : null;
-  const hasEstimate = safeEstimateUsd !== null || safeEstimateTokens !== null;
-  const confidence = !hasEstimate
-    ? 'unknown'
-    : (effectiveDelta >= 0.05 - 1e-9 && effectiveObservedRequests >= 8 ? 'medium' : 'low');
-
-  return {
-    cycleStartMs,
-    observedCostUsd: roundNum(latestPoint.observedCost, 4),
-    observedTokens: Math.round(latestPoint.observedTokens),
-    observedRequests: Math.round(latestPoint.observedRequests),
-    unpricedRequests: Math.round(latestPoint.unpricedRequests),
-    estimateUsd: safeEstimateUsd,
-    usdPerPct,
-    remainingUsd,
-    estimateTokens: safeEstimateTokens,
-    remainingTokens,
-    confidence,
-    hasRemoteGap,
-    remoteGapLocked
-  };
-}
 
 function isSameCycleRecord(prevRecord, nextBucket) {
   if (!prevRecord || prevRecord.id !== nextBucket.id) return false;
   const prevReset = Number(prevRecord.resetTimeMs || 0);
   const nextReset = Number(nextBucket.resetTimeMs || 0);
   if (prevReset > 0 && nextReset > 0) {
-    return Math.abs(prevReset - nextReset) <= RESET_TIME_TOLERANCE_MS;
+    if (Math.abs(prevReset - nextReset) <= RESET_TIME_TOLERANCE_MS) {
+      return true;
+    }
+    // 100% 未使用空转窗口的 resetTimeMs 会随时间向前滑动：原地续接为同一活跃记录，避免每数分钟归档空转幽灵
+    if (
+      prevRecord.active === true &&
+      isIdleQuotaCycle(prevRecord) &&
+      nextReset >= prevReset - RESET_TIME_TOLERANCE_MS
+    ) {
+      return true;
+    }
+    return false;
   }
   if (prevReset === 0 && nextReset === 0) {
     const cps = Array.isArray(prevRecord.checkpoints) ? prevRecord.checkpoints : [];
@@ -1040,7 +869,7 @@ function isSameCycleRecord(prevRecord, nextBucket) {
     if (!Number.isFinite(lastFrac)) return false;
     return nextBucket.fraction <= lastFrac + 0.05;
   }
-  // 原先满额未分配 resetTimeMs（0），刚开始消耗时平滑升级为同一周期，避免留下空记录（限定同窗口时间范围内）
+  // 原先满额未分配 resetTimeMs（0），刚开始消耗或滑动时平滑升级为同一周期，避免留下空记录（限定同窗口时间范围内）
   if (prevReset === 0 && nextReset > 0) {
     const cps = Array.isArray(prevRecord.checkpoints) ? prevRecord.checkpoints : [];
     const windowMs = getWindowDurationMs(prevRecord.window, prevRecord.bucketId || prevRecord.id);
@@ -1104,11 +933,306 @@ function dedupeFlatCheckpoints(checkpoints) {
   return out;
 }
 
+function mergeBucketsIntoWorkingRecords(
+  workingRecords,
+  buckets,
+  {
+    activeEmail = '',
+    timeline = [],
+    observeUsage = null,
+    usageObserver = null,
+    now = Date.now()
+  } = {}
+) {
+  const records = workingRecords.map((r) => ({ ...r }));
+  const archiveKeys = new Set();
+  const deleteKeys = new Set();
+  const upserts = [];
+
+  const deactivateRecord = (idx) => {
+    const rec = records[idx];
+    if (!rec || rec.active !== true) return;
+    if (isIdleQuotaCycle(rec)) {
+      if (rec.cycleKey) deleteKeys.add(rec.cycleKey);
+      records[idx] = { ...rec, active: false, _deleted: true };
+    } else {
+      if (rec.cycleKey) archiveKeys.add(rec.cycleKey);
+      records[idx] = { ...rec, active: false };
+    }
+  };
+
+  // 切号防串号：当明确识别出当前活跃账号邮箱时，将其他账号前缀（含旧 tiangong::）的活跃记录归档或清理空转壳
+  if (activeEmail) {
+    for (let i = 0; i < records.length; i++) {
+      if (records[i].active === true && extractRecordAccountScope(records[i].id) !== activeEmail) {
+        deactivateRecord(i);
+      }
+    }
+  }
+
+  // 若传入本地消费观察器，单次合并前统一增量刷新一次
+  if (usageObserver && typeof usageObserver.refresh === 'function') {
+    let minCycleStart = now - SEVEN_DAYS_MS - 3600 * 1000;
+    for (const b of buckets) {
+      if (!b || typeof b.id !== 'string') continue;
+      const cStart = computeCycleStartMs(b, records, now);
+      if (cStart > 0 && cStart < minCycleStart) {
+        minCycleStart = cStart;
+      }
+    }
+    usageObserver.refresh(now, minCycleStart);
+  }
+
+  const resolveUsage = (bucket, cycleStartMs, limitMs) => {
+    const poolKey = getPoolKeyForBucket(bucket.bucketId);
+    if (!poolKey) return null;
+    const bucketEmail = normalizeAccountEmail(extractRecordAccountScope(bucket.id)) || activeEmail;
+    if (typeof observeUsage === 'function') {
+      try {
+        return normalizeObservation(observeUsage({
+          bucketId: bucket.bucketId,
+          poolKey,
+          window: bucket.window,
+          cycleStartMs,
+          untilMs: limitMs,
+          accountEmail: bucketEmail,
+          timeline
+        }));
+      } catch {
+        return null;
+      }
+    }
+    if (usageObserver && typeof usageObserver.measureRange === 'function') {
+      try {
+        return normalizeObservation(
+          usageObserver.measureRange(poolKey, cycleStartMs, limitMs, {
+            accountEmail: bucketEmail,
+            timeline
+          })
+        );
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  };
+
+  for (const nextBucket of buckets) {
+    if (!nextBucket || typeof nextBucket.id !== 'string') continue;
+    const sampleAt = Number(nextBucket.atMs || now);
+    const frac = clampFraction(Number(nextBucket.fraction));
+    const nextReset = Number(nextBucket.resetTimeMs || 0);
+    const maxCheckpoints = getMaxCheckpointsForRecord(nextBucket.window, nextBucket.bucketId);
+
+    let matchedIdx = -1;
+    for (let i = records.length - 1; i >= 0; i--) {
+      if (records[i]._deleted) continue;
+      if (isSameCycleRecord(records[i], nextBucket)) {
+        if (matchedIdx < 0 || Number(records[i].lastAt || 0) > Number(records[matchedIdx].lastAt || 0)) {
+          matchedIdx = i;
+        }
+      }
+    }
+    for (let i = 0; i < records.length; i++) {
+      if (i !== matchedIdx && !records[i]._deleted && records[i].id === nextBucket.id && records[i].active) {
+        deactivateRecord(i);
+      }
+    }
+
+    const prev = matchedIdx >= 0 ? records[matchedIdx] : null;
+    const wasIdleSliding = Boolean(
+      prev &&
+      isIdleQuotaCycle(prev) &&
+      nextReset > 0 &&
+      Number(prev.resetTimeMs || 0) > 0 &&
+      Math.abs(Number(prev.resetTimeMs) - nextReset) > RESET_TIME_TOLERANCE_MS
+    );
+
+    const cycleStartMs = (
+      prev &&
+      !wasIdleSliding &&
+      Number.isFinite(Number(prev.cycleStartMs)) &&
+      Number(prev.cycleStartMs) > 0 &&
+      nextReset > 0 &&
+      Math.abs(Number(prev.resetTimeMs || 0) - nextReset) <= RESET_TIME_TOLERANCE_MS
+    )
+      ? Number(prev.cycleStartMs)
+      : computeCycleStartMs(nextBucket, records.filter((r) => !r._deleted), sampleAt);
+
+    const curObs = resolveUsage(nextBucket, cycleStartMs, sampleAt);
+    const currentCp = buildCheckpoint(sampleAt, frac, curObs);
+
+    let persistedRemoteGap = Boolean(prev?.hasRemoteGap);
+    let remoteGapLocked = Boolean(prev?.remoteGapLocked);
+    let checkpoints;
+
+    if (wasIdleSliding && frac >= 1 - MIN_FRACTION_CHANGE && (!curObs || curObs.observedRequests === 0)) {
+      // 100% 空转窗口向前滑动：原地刷新唯一满额锚点，零幽灵留档
+      checkpoints = [currentCp];
+      persistedRemoteGap = false;
+      remoteGapLocked = false;
+    } else if (wasIdleSliding) {
+      // 刚从 100% 空转滑动转入消耗
+      if (curObs && curObs.observedRequests > 0) {
+        const rawPrevLastAt = Number(prev?.lastAt || 0);
+        const boundedStart = cycleStartMs > 0 ? Math.min(sampleAt, cycleStartMs) : sampleAt;
+        const anchorAt = rawPrevLastAt > 0
+          ? Math.min(sampleAt, Math.max(boundedStart, rawPrevLastAt))
+          : boundedStart;
+        checkpoints = [
+          buildCheckpoint(anchorAt, 1, { observedCost: 0, observedTokens: 0, observedRequests: 0, unpricedRequests: 0 }),
+          currentCp
+        ];
+        persistedRemoteGap = false;
+      } else {
+        checkpoints = [currentCp];
+        persistedRemoteGap = Boolean(curObs && frac < REMOTE_GAP_ANCHOR_MAX_FRAC);
+      }
+      remoteGapLocked = false;
+    } else if (prev && Array.isArray(prev.checkpoints) && prev.checkpoints.length > 0) {
+      // 若历史点因 SQLite 延迟写入偏小，按原时间点自动补全回算；并折叠旧版冗余平直心跳点
+      const rawPrev = dedupeFlatCheckpoints(
+        prev.checkpoints.filter((cp) => cp && Number.isFinite(Number(cp.atMs)) && Number.isFinite(Number(cp.fraction)))
+      );
+      const recoveredPrev = rawPrev.map((cp) => {
+        if (!curObs || !hasCheckpointObservation(cp)) return cp;
+        const recomp = resolveUsage(nextBucket, cycleStartMs, Number(cp.atMs));
+        if (!recomp) return cp;
+        const improved = recomp.observedTokens >= Number(cp.observedTokens) && (
+          recomp.observedRequests > Number(cp.observedRequests) ||
+          (recomp.observedRequests === Number(cp.observedRequests) && (
+            Math.abs(recomp.observedCost - Number(cp.observedCost)) > 1e-6 ||
+            recomp.unpricedRequests !== Number(cp.unpricedRequests || 0)
+          ))
+        );
+        return improved ? buildCheckpoint(Number(cp.atMs), clampFraction(Number(cp.fraction)), recomp) : cp;
+      });
+
+      const anchorRecoveredFromZero = !remoteGapLocked &&
+        rawPrev.length > 0 &&
+        hasCheckpointObservation(rawPrev[0]) &&
+        Number(rawPrev[0].observedRequests) === 0 &&
+        hasCheckpointObservation(recoveredPrev[0]) &&
+        Number(recoveredPrev[0].observedRequests) > 0;
+      persistedRemoteGap = remoteGapLocked || (Boolean(prev.hasRemoteGap) && !anchorRecoveredFromZero);
+
+      checkpoints = recoveredPrev.slice();
+      const lastCp = checkpoints[checkpoints.length - 1];
+      const lastFrac = Number(lastCp?.fraction ?? -1);
+      const fracDelta = Math.abs(frac - lastFrac);
+
+      if (
+        curObs &&
+        hasCheckpointObservation(lastCp) &&
+        curObs.observedRequests === 0 &&
+        Number(lastCp.observedRequests) === 0 &&
+        frac < lastFrac - REMOTE_GAP_ZERO_REQ_DROP
+      ) {
+        // 尚无任何本机请求但官方余额持续掉额：原地更新当前锚点并锁定远端缺口标记
+        checkpoints[checkpoints.length - 1] = currentCp;
+        persistedRemoteGap = true;
+        remoteGapLocked = true;
+      } else if (fracDelta >= MIN_FRACTION_CHANGE - 1e-9) {
+        checkpoints.push(currentCp);
+        checkpoints = pruneCheckpoints(checkpoints, maxCheckpoints);
+      }
+
+      if (
+        checkpoints.length > 0 &&
+        hasCheckpointObservation(checkpoints[0]) &&
+        checkpoints[0].fraction < REMOTE_GAP_ANCHOR_MAX_FRAC &&
+        Number(checkpoints[0].observedRequests) === 0
+      ) {
+        persistedRemoteGap = true;
+      }
+    } else {
+      checkpoints = [currentCp];
+      if (curObs && frac < REMOTE_GAP_ANCHOR_MAX_FRAC && curObs.observedRequests === 0) {
+        persistedRemoteGap = true;
+      }
+    }
+
+    const cycleKey = prev?.cycleKey || buildCycleKey({
+      id: nextBucket.id,
+      resetTimeMs: nextReset,
+      cycleStartMs,
+      lastAt: sampleAt,
+      checkpoints
+    });
+
+    const draftRecord = {
+      cycleKey,
+      id: nextBucket.id,
+      active: true,
+      bucketId: nextBucket.bucketId,
+      group: nextBucket.group,
+      window: nextBucket.window,
+      cycleStartMs,
+      lastAt: sampleAt,
+      resetTimeMs: nextReset,
+      checkpoints,
+      ...(persistedRemoteGap ? { hasRemoteGap: true } : {}),
+      ...(remoteGapLocked ? { remoteGapLocked: true } : {})
+    };
+
+    const calibration = analyzeQuotaCycle(draftRecord, { currentObservation: curObs, now: sampleAt });
+    const finalRecord = {
+      cycleKey,
+      id: draftRecord.id,
+      active: true,
+      bucketId: draftRecord.bucketId,
+      group: draftRecord.group,
+      window: draftRecord.window,
+      cycleStartMs: calibration.cycleStartMs,
+      lastAt: sampleAt,
+      resetTimeMs: nextReset,
+      fraction: frac,
+      checkpoints,
+      reboundCount: calibration.reboundCount,
+      burnPctPerHour: calibration.burnPctPerHour,
+      burnUsdPerHour: calibration.burnUsdPerHour,
+      estimatedHoursToDeplete: calibration.estimatedHoursToDeplete,
+      calVersion: CALIBRATION_VERSION,
+      ...(calibration.hasRemoteGap ? { hasRemoteGap: true } : {}),
+      ...(calibration.remoteGapLocked ? { remoteGapLocked: true } : {}),
+      ...(calibration.observedCostUsd !== null ? {
+        observedCostUsd: calibration.observedCostUsd,
+        observedTokens: calibration.observedTokens,
+        observedRequests: calibration.observedRequests,
+        ...(calibration.unpricedRequests > 0 ? { unpricedRequests: calibration.unpricedRequests } : {}),
+        estimateUsd: calibration.estimateUsd,
+        usdPerPct: calibration.usdPerPct,
+        remainingUsd: calibration.remainingUsd,
+        estimateTokens: calibration.estimateTokens,
+        remainingTokens: calibration.remainingTokens,
+        confidence: calibration.confidence
+      } : {})
+    };
+
+    archiveKeys.delete(cycleKey);
+    deleteKeys.delete(cycleKey);
+    upserts.push(finalRecord);
+
+    if (matchedIdx >= 0) {
+      records[matchedIdx] = finalRecord;
+    } else {
+      records.push(finalRecord);
+    }
+  }
+
+  return {
+    records: records.filter((r) => !r._deleted),
+    upserts,
+    archiveKeys: Array.from(archiveKeys),
+    deleteKeys: Array.from(deleteKeys)
+  };
+}
+
 /**
- * 锁内原子合并并写入天工自有 quota-samples.json：
- * - 按（账号/桶 + 重置周期）独立留档，换周期时旧周期标为 active: false 保留最近 14 天（上限 128 条）
- * - 余额发生有效变动（>= 0.05%）才追加 checkpoint，余额不动时仅刷新 lastAt 与校准统计，避免挂机挤爆采样点
- * - 若传入 observeUsage / usageObserver，为每个变化点锚定同期本机可见消费并输出分段校准与缺口标识
+ * 原子合并并写入额度采样记录：
+ * - 默认路径写入冷热分库 SQLite（${PLUGIN_DATA}/db/quota.db，热库留 400 天 + 超期自动按年滚存 quota-archive-YYYY.db）
+ * - 显式指定 quotaSamplesPath 时保留文件原子落盘模式以兼容自定义路径测试夹具
+ * - 余额发生有效变动（>= 0.05%）才追加 checkpoint，100% 空转滑动窗口原地更新零幽灵留档
  */
 export function mergeAndSaveQuotaSamples(
   buckets,
@@ -1119,13 +1243,50 @@ export function mergeAndSaveQuotaSamples(
     accountEmail = '',
     observeUsage = null,
     usageObserver = null,
+    hotRetentionDays = HOT_RETENTION_DAYS,
     now = Date.now()
   } = {}
 ) {
   if (!Array.isArray(buckets) || buckets.length === 0) return null;
-  const targetPath = quotaSamplesPath || getDefaultQuotaSamplesPath({ dataDir, appDataDir });
-  if (!targetPath) return null;
 
+  const resolveActiveEmail = () => {
+    let email = normalizeAccountEmail(accountEmail);
+    if (!email) {
+      for (const b of buckets) {
+        const candidate = normalizeAccountEmail(extractRecordAccountScope(b?.id));
+        if (candidate) {
+          email = candidate;
+          break;
+        }
+      }
+    }
+    return email;
+  };
+
+  if (!quotaSamplesPath) {
+    const activeEmail = resolveActiveEmail();
+    const bucketIds = buckets.map((b) => b?.id).filter((id) => typeof id === 'string' && id);
+    return runQuotaSamplerTransaction(
+      { dataDir, appDataDir, bucketIds, now, hotRetentionDays },
+      ({ workingRecords, knownEmails, timeline: initialTimeline, recordAccountSwitch: recSwitch }) => {
+        let timeline = initialTimeline;
+        if (activeEmail) {
+          knownEmails.add(activeEmail);
+          timeline = recSwitch(activeEmail, knownEmails.size);
+        }
+        return mergeBucketsIntoWorkingRecords(workingRecords, buckets, {
+          activeEmail,
+          timeline,
+          observeUsage,
+          usageObserver,
+          now
+        });
+      }
+    );
+  }
+
+  // 自定义 quotaSamplesPath 路径回退至 JSON 原子锁写入
+  const targetPath = quotaSamplesPath;
   return withFileLockSync(`${targetPath}.lock`, () => {
     let existing = [];
     try {
@@ -1138,31 +1299,21 @@ export function mergeAndSaveQuotaSamples(
       existing = [];
     }
 
-    // 过滤超期记录（14 天内保留活跃与历史周期）
     const records = [];
     const knownEmails = new Set();
     for (const item of existing) {
       if (!item || typeof item !== 'object' || typeof item.id !== 'string' || !item.id) continue;
+      if (item.active !== true && isIdleQuotaCycle(item)) continue;
       const lastAt = Number(item.lastAt || 0);
       const resetAt = Number(item.resetTimeMs || 0);
       const refMs = Math.max(lastAt, resetAt);
-      if (refMs > 0 && now - refMs > STALE_RECORD_TTL_MS) continue;
+      if (refMs > 0 && now - refMs > HOT_RETENTION_MS) continue;
       const recEmail = normalizeAccountEmail(extractRecordAccountScope(item.id));
       if (recEmail) knownEmails.add(recEmail);
-      records.push({ ...item });
+      records.push({ ...item, cycleKey: item.cycleKey || buildCycleKey(item) });
     }
 
-    // 解析本次采样的活跃账号邮箱并更新多账号切换时间轴
-    let activeEmail = normalizeAccountEmail(accountEmail);
-    if (!activeEmail) {
-      for (const b of buckets) {
-        const candidate = normalizeAccountEmail(extractRecordAccountScope(b?.id));
-        if (candidate) {
-          activeEmail = candidate;
-          break;
-        }
-      }
-    }
+    const activeEmail = resolveActiveEmail();
     if (activeEmail) knownEmails.add(activeEmail);
 
     let timeline = readAccountTimeline({ quotaSamplesPath: targetPath, dataDir, appDataDir });
@@ -1176,220 +1327,24 @@ export function mergeAndSaveQuotaSamples(
       });
     }
 
-    // 切号防串号：当明确识别出当前活跃账号邮箱时，将其他账号前缀（含旧 tiangong::）的活跃记录全部归档为 active: false
-    if (activeEmail) {
-      for (let i = 0; i < records.length; i++) {
-        if (records[i].active === true && extractRecordAccountScope(records[i].id) !== activeEmail) {
-          records[i] = { ...records[i], active: false };
-        }
-      }
-    }
+    const merged = mergeBucketsIntoWorkingRecords(records, buckets, {
+      activeEmail,
+      timeline,
+      observeUsage,
+      usageObserver,
+      now
+    });
 
-    // 若传入本地消费观察器，单次合并前统一增量刷新一次
-    if (usageObserver && typeof usageObserver.refresh === 'function') {
-      let minCycleStart = now - SEVEN_DAYS_MS - 3600 * 1000;
-      for (const b of buckets) {
-        if (!b || typeof b.id !== 'string') continue;
-        const cStart = computeCycleStartMs(b, records, now);
-        if (cStart > 0 && cStart < minCycleStart) {
-          minCycleStart = cStart;
-        }
-      }
-      usageObserver.refresh(now, minCycleStart);
-    }
-
-    const resolveUsage = (bucket, cycleStartMs, limitMs) => {
-      const poolKey = getPoolKeyForBucket(bucket.bucketId);
-      if (!poolKey) return null;
-      const bucketEmail = normalizeAccountEmail(extractRecordAccountScope(bucket.id)) || activeEmail;
-      if (typeof observeUsage === 'function') {
-        try {
-          return normalizeObservation(observeUsage({
-            bucketId: bucket.bucketId,
-            poolKey,
-            window: bucket.window,
-            cycleStartMs,
-            untilMs: limitMs,
-            accountEmail: bucketEmail,
-            timeline
-          }));
-        } catch {
-          return null;
-        }
-      }
-      if (usageObserver && typeof usageObserver.measureRange === 'function') {
-        try {
-          return normalizeObservation(
-            usageObserver.measureRange(poolKey, cycleStartMs, limitMs, {
-              accountEmail: bucketEmail,
-              timeline
-            })
-          );
-        } catch {
-          return null;
-        }
-      }
-      return null;
-    };
-
-    for (const nextBucket of buckets) {
-      if (!nextBucket || typeof nextBucket.id !== 'string') continue;
-      const sampleAt = Number(nextBucket.atMs || now);
-      const frac = clampFraction(Number(nextBucket.fraction));
-      const nextReset = Number(nextBucket.resetTimeMs || 0);
-      const maxCheckpoints = getMaxCheckpointsForRecord(nextBucket.window, nextBucket.bucketId);
-
-      // 定位同一周期记录（优先命中最近采样的匹配记录）；若进入新周期，将同 id 的旧周期记录置为 active: false 保留
-      let matchedIdx = -1;
-      for (let i = records.length - 1; i >= 0; i--) {
-        if (isSameCycleRecord(records[i], nextBucket)) {
-          if (matchedIdx < 0 || Number(records[i].lastAt || 0) > Number(records[matchedIdx].lastAt || 0)) {
-            matchedIdx = i;
-          }
-        }
-      }
-      for (let i = 0; i < records.length; i++) {
-        if (i !== matchedIdx && records[i].id === nextBucket.id && records[i].active) {
-          records[i] = { ...records[i], active: false };
-        }
-      }
-
-      const prev = matchedIdx >= 0 ? records[matchedIdx] : null;
-      const cycleStartMs = prev && Number.isFinite(Number(prev.cycleStartMs)) && Number(prev.cycleStartMs) > 0 && nextReset > 0 && Math.abs(Number(prev.resetTimeMs || 0) - nextReset) <= RESET_TIME_TOLERANCE_MS
-        ? Number(prev.cycleStartMs)
-        : computeCycleStartMs(nextBucket, records, sampleAt);
-
-      const curObs = resolveUsage(nextBucket, cycleStartMs, sampleAt);
-      const currentCp = buildCheckpoint(sampleAt, frac, curObs);
-
-      let persistedRemoteGap = Boolean(prev?.hasRemoteGap);
-      let remoteGapLocked = Boolean(prev?.remoteGapLocked);
-      let checkpoints;
-
-      if (prev && Array.isArray(prev.checkpoints) && prev.checkpoints.length > 0) {
-        // 对齐 agy-powertools：若历史点因 SQLite 延迟写入偏小，按原时间点自动补全回算；并折叠旧版冗余平直心跳点
-        const rawPrev = dedupeFlatCheckpoints(
-          prev.checkpoints.filter((cp) => cp && Number.isFinite(Number(cp.atMs)) && Number.isFinite(Number(cp.fraction)))
-        );
-        const recoveredPrev = rawPrev.map((cp) => {
-          if (!curObs || !hasCheckpointObservation(cp)) return cp;
-          const recomp = resolveUsage(nextBucket, cycleStartMs, Number(cp.atMs));
-          if (!recomp) return cp;
-          const improved = recomp.observedTokens >= Number(cp.observedTokens) && (
-            recomp.observedRequests > Number(cp.observedRequests) ||
-            (recomp.observedRequests === Number(cp.observedRequests) && (
-              Math.abs(recomp.observedCost - Number(cp.observedCost)) > 1e-6 ||
-              recomp.unpricedRequests !== Number(cp.unpricedRequests || 0)
-            ))
-          );
-          return improved ? buildCheckpoint(Number(cp.atMs), clampFraction(Number(cp.fraction)), recomp) : cp;
-        });
-
-        const anchorRecoveredFromZero = !remoteGapLocked &&
-          rawPrev.length > 0 &&
-          hasCheckpointObservation(rawPrev[0]) &&
-          Number(rawPrev[0].observedRequests) === 0 &&
-          hasCheckpointObservation(recoveredPrev[0]) &&
-          Number(recoveredPrev[0].observedRequests) > 0;
-        persistedRemoteGap = remoteGapLocked || (Boolean(prev.hasRemoteGap) && !anchorRecoveredFromZero);
-
-        checkpoints = recoveredPrev.slice();
-        const lastCp = checkpoints[checkpoints.length - 1];
-        const lastFrac = Number(lastCp?.fraction ?? -1);
-        const fracDelta = Math.abs(frac - lastFrac);
-
-        if (
-          curObs &&
-          hasCheckpointObservation(lastCp) &&
-          curObs.observedRequests === 0 &&
-          Number(lastCp.observedRequests) === 0 &&
-          frac < lastFrac - REMOTE_GAP_ZERO_REQ_DROP
-        ) {
-          // 尚无任何本机请求但官方余额持续掉额：原地更新当前锚点并锁定远端缺口标记
-          checkpoints[checkpoints.length - 1] = currentCp;
-          persistedRemoteGap = true;
-          remoteGapLocked = true;
-        } else if (fracDelta >= MIN_FRACTION_CHANGE - 1e-9) {
-          checkpoints.push(currentCp);
-          checkpoints = pruneCheckpoints(checkpoints, maxCheckpoints);
-        }
-        // 余额无有效变化（< 0.05%）时不追加新点，仅更新记录顶层 lastAt 与最新校准结果
-
-        if (
-          checkpoints.length > 0 &&
-          hasCheckpointObservation(checkpoints[0]) &&
-          checkpoints[0].fraction < REMOTE_GAP_ANCHOR_MAX_FRAC &&
-          Number(checkpoints[0].observedRequests) === 0
-        ) {
-          persistedRemoteGap = true;
-        }
-      } else {
-        checkpoints = [currentCp];
-        if (curObs && frac < REMOTE_GAP_ANCHOR_MAX_FRAC && curObs.observedRequests === 0) {
-          persistedRemoteGap = true;
-        }
-      }
-
-      const draftRecord = {
-        id: nextBucket.id,
-        active: true,
-        bucketId: nextBucket.bucketId,
-        group: nextBucket.group,
-        window: nextBucket.window,
-        cycleStartMs,
-        lastAt: sampleAt,
-        resetTimeMs: nextReset,
-        checkpoints,
-        ...(persistedRemoteGap ? { hasRemoteGap: true } : {}),
-        ...(remoteGapLocked ? { remoteGapLocked: true } : {})
-      };
-
-      const calibration = analyzeQuotaCycle(draftRecord, { currentObservation: curObs, now: sampleAt });
-      const finalRecord = {
-        id: draftRecord.id,
-        active: true,
-        bucketId: draftRecord.bucketId,
-        group: draftRecord.group,
-        window: draftRecord.window,
-        cycleStartMs: calibration.cycleStartMs,
-        lastAt: sampleAt,
-        resetTimeMs: nextReset,
-        checkpoints,
-        ...(calibration.hasRemoteGap ? { hasRemoteGap: true } : {}),
-        ...(calibration.remoteGapLocked ? { remoteGapLocked: true } : {}),
-        ...(calibration.observedCostUsd !== null ? {
-          observedCostUsd: calibration.observedCostUsd,
-          observedTokens: calibration.observedTokens,
-          observedRequests: calibration.observedRequests,
-          ...(calibration.unpricedRequests > 0 ? { unpricedRequests: calibration.unpricedRequests } : {}),
-          estimateUsd: calibration.estimateUsd,
-          usdPerPct: calibration.usdPerPct,
-          remainingUsd: calibration.remainingUsd,
-          estimateTokens: calibration.estimateTokens,
-          remainingTokens: calibration.remainingTokens,
-          confidence: calibration.confidence
-        } : {})
-      };
-
-      if (matchedIdx >= 0) {
-        records[matchedIdx] = finalRecord;
-      } else {
-        records.push(finalRecord);
-      }
-    }
-
-    // 限制历史总条数：始终保留全部 active 记录，非活跃旧周期按 lastAt 降序截取
-    let bounded = records;
-    if (records.length > MAX_STORED_RECORDS) {
-      const actives = records.filter((r) => r.active === true);
-      const archived = records
+    let bounded = merged.records;
+    if (bounded.length > MAX_LEGACY_JSON_RECORDS) {
+      const actives = bounded.filter((r) => r.active === true);
+      const archived = bounded
         .filter((r) => r.active !== true)
         .sort((a, b) => Number(b.lastAt || 0) - Number(a.lastAt || 0))
-        .slice(0, Math.max(0, MAX_STORED_RECORDS - actives.length));
+        .slice(0, Math.max(0, MAX_LEGACY_JSON_RECORDS - actives.length));
       bounded = [...actives, ...archived];
     }
 
-    // 排序：按 id 升序；同 id 下 active: true 排最前，旧周期按 lastAt 降序紧随其后（兼容既有 .find(x => x.id === ...) 用法）
     bounded.sort((a, b) => {
       const idCmp = a.id.localeCompare(b.id);
       if (idCmp !== 0) return idCmp;
@@ -1404,10 +1359,8 @@ export function mergeAndSaveQuotaSamples(
 }
 
 function getLatestGeminiSampleAgeMs({ quotaSamplesPath, dataDir, appDataDir, now }) {
-  const filePath = quotaSamplesPath || getDefaultQuotaSamplesPath({ dataDir, appDataDir });
-  if (!filePath || !existsSync(filePath)) return Infinity;
   const snapshot = readQuotaSamples({
-    quotaSamplesPath: filePath,
+    quotaSamplesPath,
     dataDir,
     appDataDir,
     freshnessMinutes: 1440,
@@ -1446,12 +1399,11 @@ export async function sampleQuotaOnce({
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   now = Date.now()
 } = {}) {
-  const targetPath = quotaSamplesPath || getDefaultQuotaSamplesPath({ dataDir, appDataDir });
   if (minIntervalMs > 0) {
-    const ageMs = getLatestGeminiSampleAgeMs({ quotaSamplesPath: targetPath, dataDir, appDataDir, now });
+    const ageMs = getLatestGeminiSampleAgeMs({ quotaSamplesPath, dataDir, appDataDir, now });
     if (ageMs < minIntervalMs) {
       const cached = readQuotaSamples({
-        quotaSamplesPath: targetPath,
+        quotaSamplesPath,
         dataDir,
         appDataDir,
         freshnessMinutes,
@@ -1475,7 +1427,7 @@ export async function sampleQuotaOnce({
 
   if (!fetched.ok || fetched.buckets.length === 0) {
     const fallbackSnapshot = readQuotaSamples({
-      quotaSamplesPath: targetPath,
+      quotaSamplesPath,
       dataDir,
       appDataDir,
       freshnessMinutes,
@@ -1499,7 +1451,7 @@ export async function sampleQuotaOnce({
 
   try {
     mergeAndSaveQuotaSamples(fetched.buckets, {
-      quotaSamplesPath: targetPath,
+      quotaSamplesPath,
       dataDir,
       appDataDir,
       accountEmail: fetched.accountEmail || accountEmail,
@@ -1509,7 +1461,7 @@ export async function sampleQuotaOnce({
     });
   } catch (err) {
     const fallbackSnapshot = readQuotaSamples({
-      quotaSamplesPath: targetPath,
+      quotaSamplesPath,
       dataDir,
       appDataDir,
       freshnessMinutes,
@@ -1526,7 +1478,7 @@ export async function sampleQuotaOnce({
   }
 
   const latest = readQuotaSamples({
-    quotaSamplesPath: targetPath,
+    quotaSamplesPath,
     dataDir,
     appDataDir,
     freshnessMinutes,

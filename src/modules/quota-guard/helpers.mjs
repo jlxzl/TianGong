@@ -86,8 +86,8 @@ export function hasEscapeHatch(lastUserInput, tag) {
 export function inferRoleMatchByName(workerName, roles) {
   const name = String(workerName || '').trim().toLowerCase();
   if (!name || !roles) return null;
-  // 显式 fix/fixer 前缀优先归 Fixer（避免 fix-visual / fix-review 被错配为昂贵审查员）
-  if (/^fix(?:er)?(?:$|[-_\d])/i.test(name)) {
+  // 显式 fix/fixer（含前缀 fix-visual 与后缀 visual-fixer / be-fixer）均优先归 Fixer，避免被错配为昂贵审查员
+  if (/^fix(?:er)?(?:$|[-_\d])|[-_]fix(?:er)?(?:$|[-_\d])/i.test(name)) {
     return roles.fixer ? { roleKey: 'fixer', roleLabel: '修复员（Fixer）', model: roles.fixer } : null;
   }
   if (/^visual(?:$|[-_\d])|(?:^|[-_])visual[-_]?review(?:er)?(?:$|[-_\d])/i.test(name)) {
@@ -95,9 +95,6 @@ export function inferRoleMatchByName(workerName, roles) {
   }
   if (/^review(?:er)?(?:$|[-_\d])|[-_]review(?:er)?(?:$|[-_\d])/i.test(name)) {
     return roles.codeReviewer ? { roleKey: 'codeReviewer', roleLabel: '代码审查员', model: roles.codeReviewer } : null;
-  }
-  if (/[-_]fix(?:er)?(?:$|[-_\d])/i.test(name)) {
-    return roles.fixer ? { roleKey: 'fixer', roleLabel: '修复员（Fixer）', model: roles.fixer } : null;
   }
   if (/^gate(?:$|[-_\d])|[-_]gate(?:$|[-_\d])|^verify(?:$|[-_\d])|(?:^|[-_])verifier(?:$|[-_\d])/i.test(name)) {
     return roles.l2Worker ? { roleKey: 'l2Worker', roleLabel: 'L2 实施', model: roles.l2Worker } : null;

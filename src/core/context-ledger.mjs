@@ -53,7 +53,7 @@ import {
   formatModelLabel,
   normalizeModelId
 } from './models.mjs';
-import { classifyCacheDrop } from './prefix-fingerprint.mjs';
+import { DEFAULT_MAX_IDLE_MINUTES, classifyCacheDrop } from './prefix-fingerprint.mjs';
 import { getPluginDataDir } from './settings.mjs';
 
 export const DEFAULT_LEDGER_POLL_INTERVAL_MS = 60 * 1000;
@@ -72,7 +72,7 @@ const MAX_TRANSCRIPT_CHUNK_BYTES = 1024 * 1024;
 const TRANSCRIPT_TAIL_BYTES = 128 * 1024;
 const RECENT_WRITE_GRACE_MS = 5000;
 const DEFAULT_MIN_DROP_CTX_TOKENS = 50000;
-const DEFAULT_IDLE_DROP_MINUTES = 15;
+const DEFAULT_IDLE_DROP_MINUTES = DEFAULT_MAX_IDLE_MINUTES;
 const MAX_DAILY_SESSION_IDS = 1000;
 const MAX_TALLY_KEYS = 200;
 const MAX_USER_MESSAGE_PREVIEW = 160;

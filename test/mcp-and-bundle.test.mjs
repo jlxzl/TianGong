@@ -256,7 +256,13 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.match(agentsMd, /干净 L1 终审/);
   assert.match(agentsMd, />500 行/);
   assert.match(agentsMd, /3,500/);
-  assert.match(agentsMd, /@coordinator/);
+  assert.match(agentsMd, /防误唤醒约束/);
+  assert.equal(agentsMd.includes('@coordinator'), false, 'rules/AGENTS.md 正文不应拼出字面量 @coordinator 导致模板复述误唤醒');
+  assert.match(agentsMd, /多路并行实施波次/);
+  assert.match(agentsMd, /150K/);
+  assert.match(agentsMd, /git diff --stat/);
+  assert.match(agentsMd, /manage_subagents\(kill\)/);
+  assert.match(agentsMd, /可选 `env` 临时环境变量覆盖/);
   assert.match(agentsMd, /Orchestrator/);
   assert.match(agentsMd, /Wave 0/);
   assert.match(agentsMd, /workspace: "inherit"/);
@@ -563,10 +569,12 @@ test('MCP Server Mock Sidecar 控制面端到端转发：runtime 鉴权与全部
 
     const startRes = await session.client.callTool({
       name: 'dev_server_start',
-      arguments: { workspaceRoot: ws, name: 'web' }
+      arguments: { workspaceRoot: ws, name: 'web', env: { TEMP_DATA_DIR: 'C:/Temp/test' } }
     });
     assert.equal(startRes.structuredContent.ready, true);
     assert.equal(startRes.structuredContent.url, 'http://localhost:5173');
+    const startReq = requestsSeen.find((r) => r.url === '/servers/start');
+    assert.deepEqual(startReq.body.env, { TEMP_DATA_DIR: 'C:/Temp/test' });
 
     const logsRes = await session.client.callTool({
       name: 'dev_server_logs',

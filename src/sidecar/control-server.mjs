@@ -29,7 +29,7 @@ const SIDECAR_ID = 'tiangong-bridge';
 const MAX_BODY_BYTES = 512 * 1024;
 const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.12.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.13.0';
 
 function createCodedError(message, code, status = 400, extra = {}) {
   const err = new Error(message);
@@ -587,7 +587,8 @@ export function createControlServer(options = {}) {
           const result = await supervisor.startServer(body.workspaceRoot, body.name, {
             restart: Boolean(body.restart),
             waitForReady: body.waitForReady !== false,
-            timeoutSec: body.timeoutSec
+            timeoutSec: body.timeoutSec,
+            ...(body.env && typeof body.env === 'object' && !Array.isArray(body.env) ? { env: body.env } : {})
           });
           sendJson(res, 200, result);
           return;

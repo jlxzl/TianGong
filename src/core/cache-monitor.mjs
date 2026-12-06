@@ -35,7 +35,11 @@ import {
   formatModelLabel,
   normalizeModelId
 } from './models.mjs';
-import { classifyCacheDrop, findPrefixChangeBetween } from './prefix-fingerprint.mjs';
+import {
+  DEFAULT_MAX_IDLE_MINUTES,
+  classifyCacheDrop,
+  findPrefixChangeBetween
+} from './prefix-fingerprint.mjs';
 import { getPluginDataDir } from './settings.mjs';
 
 export const CACHE_STATS_VERSION = 1;
@@ -418,7 +422,7 @@ export function scanCacheTelemetryOnce({
   now = Date.now(),
   maxScanFiles = 40,
   activeWindowMs = DAY_MS,
-  unexpectedDropMaxIdleMinutes = 15,
+  unexpectedDropMaxIdleMinutes = DEFAULT_MAX_IDLE_MINUTES,
   minDropCtxTokens = 50000,
   emitEvents = true
 } = {}) {

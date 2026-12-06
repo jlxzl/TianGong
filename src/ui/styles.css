@@ -406,13 +406,492 @@ code {
 .quota-history-toolbar {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-end;
+  align-items: center;
   justify-content: space-between;
   gap: 0.65rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 10px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
 }
 
+.qh-toolbar-left,
+.qh-toolbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.qh-seg-group,
+.qh-pill-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-tertiary);
+  gap: 2px;
+}
+
+.qh-seg-btn,
+.qh-pill-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 0.24rem 0.6rem;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.qh-seg-btn:hover,
+.qh-pill-btn:hover {
+  color: var(--text-primary);
+}
+
+.qh-seg-btn.is-active,
+.qh-pill-btn.is-active {
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  border-color: var(--border-primary);
+  box-shadow: var(--tg-shadow-card);
+}
+
+.qh-seg-btn:disabled,
+.qh-pill-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.qh-idle-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.qh-idle-toggle input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+/* 第一层：当前周期驾驶舱 */
+.qh-cockpit-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 0.75rem;
+}
+
+.qh-cockpit-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 0.85rem 0.95rem;
+  border-radius: 10px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+}
+
+.qh-cockpit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.qh-cockpit-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.qh-cockpit-title {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.qh-cockpit-countdown {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.qh-cockpit-empty {
+  margin: 0.3rem 0;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.qh-progress-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.qh-progress-labels {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  font-variant-numeric: tabular-nums;
+}
+
+.qh-progress-used {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.qh-progress-rem {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.qh-progress-rem.is-warn {
+  color: var(--warning);
+}
+
+.qh-progress-rem.is-danger {
+  color: var(--danger);
+}
+
+.qh-progress-track {
+  inline-size: 100%;
+  block-size: 8px;
+  border-radius: 999px;
+  background: var(--tg-track);
+  overflow: hidden;
+}
+
+.qh-progress-fill {
+  block-size: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: inline-size 0.25s ease;
+}
+
+.qh-progress-fill.is-warn {
+  background: var(--warning);
+}
+
+.qh-progress-fill.is-danger {
+  background: var(--danger);
+}
+
+.qh-cockpit-metrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+}
+
+.qh-metric {
+  display: flex;
+  flex-direction: column;
+  gap: 0.14rem;
+  padding: 0.48rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-secondary);
+  min-inline-size: 0;
+}
+
+.qh-metric-label {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.qh-metric-val {
+  font-size: 0.9rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.qh-metric-val.is-muted {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.qh-metric-sub {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+.qh-metric-sub.is-accent {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.qh-metric-sub.is-warn {
+  color: var(--warning);
+  font-weight: 600;
+}
+
+.qh-cockpit-diag {
+  font-size: 0.75rem;
+  line-height: 1.4;
+  padding: 0.42rem 0.6rem;
+  border-radius: 7px;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-secondary);
+  color: var(--text-secondary);
+}
+
+.qh-cockpit-diag.is-ok {
+  border-color: color-mix(in srgb, var(--success) 35%, var(--border-secondary));
+  color: var(--text-primary);
+}
+
+.qh-cockpit-diag.is-info {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border-secondary));
+}
+
+.qh-cockpit-diag.is-warn {
+  border-color: color-mix(in srgb, var(--warning) 45%, var(--border-secondary));
+  color: var(--warning);
+}
+
+.qh-cockpit-diag.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border-secondary));
+  color: var(--danger);
+}
+
+/* 第二层：跨周期价值健康与趋势 */
+.qh-health-section,
+.qh-table-section {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding-block-start: 0.2rem;
+}
+
+.qh-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.qh-section-title-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.45rem;
+}
+
+.qh-section-title {
+  margin: 0;
+  font-size: 0.88rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.qh-section-sub {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.qh-health-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 0.55rem;
+}
+
+.qh-kpi-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.16rem;
+  padding: 0.55rem 0.72rem;
+  border-radius: 9px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+}
+
+.qh-kpi-label {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.qh-kpi-val {
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.qh-kpi-sub {
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+}
+
+.qh-kpi-card.is-stable .qh-kpi-val {
+  color: var(--success);
+}
+
+.qh-kpi-card.is-watch .qh-kpi-val {
+  color: var(--warning);
+}
+
+.qh-kpi-card.is-shrunk .qh-kpi-val {
+  color: var(--danger);
+}
+
+.qh-kpi-card.is-insufficient .qh-kpi-val {
+  color: var(--text-secondary);
+}
+
+.qh-trend-readout {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  padding: 0.36rem 0.65rem;
+  border-radius: 7px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+  font-variant-numeric: tabular-nums;
+  min-block-size: 1.75rem;
+  display: flex;
+  align-items: center;
+}
+
+.qh-trend-chart-wrap {
+  border: 1px solid var(--border-primary);
+  border-radius: 10px;
+  background: var(--bg-primary);
+  padding: 0.45rem 0.5rem 0.3rem;
+  overflow-x: auto;
+}
+
+.qh-trend-empty {
+  padding: 1.4rem 0.8rem;
+  text-align: center;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.qh-trend-svg,
+.qh-detail-svg {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+}
+
+.qh-svg-grid {
+  stroke: var(--border-secondary);
+  stroke-width: 1;
+}
+
+.qh-svg-axis-text {
+  fill: var(--text-secondary);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.qh-svg-axis-text.is-cost {
+  fill: var(--success);
+}
+
+.qh-svg-band {
+  fill: color-mix(in srgb, var(--success) 10%, transparent);
+}
+
+.qh-svg-baseline {
+  stroke: var(--success);
+  stroke-width: 1.25;
+  stroke-dasharray: 4 4;
+}
+
+.qh-svg-baseline-label {
+  fill: var(--success);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.qh-svg-depth-bar {
+  fill: color-mix(in srgb, var(--text-secondary) 16%, transparent);
+}
+
+.qh-svg-line {
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.qh-svg-cost-line {
+  stroke: var(--success);
+  stroke-width: 1.8;
+  stroke-dasharray: 3 2;
+  stroke-linejoin: round;
+}
+
+.qh-svg-point {
+  cursor: pointer;
+  outline: none;
+}
+
+.qh-svg-point:focus-visible circle,
+.qh-svg-point:focus-visible polygon {
+  stroke-width: 3;
+}
+
+.qh-svg-active-ring {
+  fill: none;
+  stroke: var(--success);
+  stroke-width: 1.8;
+}
+
+.qh-svg-dot-solid {
+  fill: var(--accent);
+  stroke: var(--bg-secondary);
+  stroke-width: 1.5;
+}
+
+.qh-svg-dot-hollow {
+  fill: var(--bg-secondary);
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.qh-svg-dot-solid.is-low,
+.qh-svg-dot-hollow.is-low {
+  stroke: var(--danger);
+}
+
+.qh-svg-dot-solid.is-low {
+  fill: var(--danger);
+}
+
+.qh-svg-dot-solid.is-high {
+  fill: var(--success);
+}
+
+.qh-svg-dot-gap {
+  fill: var(--warning);
+  stroke: var(--bg-secondary);
+  stroke-width: 1.2;
+}
+
+/* 第三层：明细表与按需轨迹抽屉 */
 .quota-history-table-wrap {
-  max-block-size: min(360px, 50vh);
+  max-block-size: min(440px, 56vh);
+}
+
+.qh-num {
+  font-variant-numeric: tabular-nums;
 }
 
 .qh-cell-main {
@@ -425,12 +904,139 @@ code {
 }
 
 .qh-cell-sub {
-  margin-block-start: 0.18rem;
-  font-size: 0.75rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  margin-block-start: 0.2rem;
+  font-size: 0.74rem;
   font-weight: 400;
   color: var(--text-secondary);
   white-space: normal;
-  word-break: break-all;
+  word-break: break-word;
+}
+
+.qh-mini-bar {
+  inline-size: min(124px, 100%);
+  block-size: 5px;
+  margin-block-start: 0.24rem;
+  border-radius: 999px;
+  background: var(--tg-track);
+  overflow: hidden;
+}
+
+.qh-mini-bar-fill {
+  block-size: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.qh-mini-bar-fill.is-warn {
+  background: var(--warning);
+}
+
+.qh-mini-bar-fill.is-danger {
+  background: var(--danger);
+}
+
+.qh-expand-btn {
+  appearance: none;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 0.08rem 0.4rem;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.qh-expand-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.qh-row.is-expanded > th,
+.qh-row.is-expanded > td {
+  background: color-mix(in srgb, var(--accent) 5%, var(--bg-secondary));
+}
+
+.qh-detail-row > td {
+  background: var(--bg-primary);
+  padding: 0.7rem 0.85rem;
+}
+
+.qh-detail-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.qh-detail-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.qh-detail-chart-wrap {
+  border: 1px solid var(--border-secondary);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  padding: 0.45rem 0.55rem;
+}
+
+.qh-detail-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.8rem;
+  margin-block-end: 0.25rem;
+  font-size: 0.72rem;
+}
+
+.qh-legend-item.is-pct {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.qh-legend-item.is-cost {
+  color: var(--success);
+  font-weight: 600;
+}
+
+.qh-detail-empty {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  padding: 0.45rem 0;
+}
+
+.qh-cp-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-secondary);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  overflow: hidden;
+  font-size: 0.74rem;
+}
+
+.qh-cp-row {
+  display: grid;
+  grid-template-columns: 1.25fr 0.75fr 0.75fr 1.25fr;
+  gap: 0.5rem;
+  padding: 0.32rem 0.55rem;
+  border-block-end: 1px solid var(--border-secondary);
+  color: var(--text-primary);
+}
+
+.qh-cp-row:last-child {
+  border-block-end: 0;
+}
+
+.qh-cp-row.is-head {
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-weight: 700;
 }
 
 .qh-tag {
@@ -449,6 +1055,11 @@ code {
   color: var(--success);
 }
 
+.qh-tag-warn {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
 .qh-tag-gap {
   border-color: var(--warning);
   color: var(--warning);
@@ -457,6 +1068,41 @@ code {
 .qh-tag-conf {
   border-color: var(--accent);
   color: var(--accent);
+}
+
+.qh-tag-conf-high {
+  border-color: var(--success);
+  color: var(--success);
+}
+
+.qh-tag-pool-gemini {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-primary));
+  color: var(--accent);
+}
+
+.qh-tag-pool-3p {
+  border-color: color-mix(in srgb, var(--warning) 50%, var(--border-primary));
+  color: var(--warning);
+}
+
+.qh-verdict-normal {
+  border-color: color-mix(in srgb, var(--success) 50%, var(--border-primary));
+  color: var(--success);
+}
+
+.qh-verdict-low {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--border-primary));
+  color: var(--danger);
+}
+
+.qh-verdict-high {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border-primary));
+  color: var(--accent);
+}
+
+.qh-verdict-cal,
+.qh-verdict-muted {
+  color: var(--text-secondary);
 }
 
 .strip-actions {
@@ -1266,12 +1912,12 @@ input[type="checkbox"][switch] {
 }
 
 #quota-history-table {
-  --label-1: "账号 / 窗口";
-  --label-2: "周期时间";
-  --label-3: "余额 / 已用";
+  --label-1: "账号 / 池与窗口";
+  --label-2: "周期时段";
+  --label-3: "用量进度";
   --label-4: "可见消费";
-  --label-5: "每 1% 折算";
-  --label-6: "满池 / 剩余估算";
+  --label-5: "每 1% / 满池校准";
+  --label-6: "较基线 / 剩余";
 }
 
 #services-tasks-table {

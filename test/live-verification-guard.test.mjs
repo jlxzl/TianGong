@@ -1025,3 +1025,279 @@ test('Stop 实机验证门禁回归：仅跑临时目录替身程序与查产物
     env.cleanup();
   }
 });
+
+test('classifyShellCommand 回归：npm --prefix、PowerShell 赋值/here-string/for/.NET/publish 脚本严禁误判为 live', () => {
+  // 1. 包管理器前置选项（--prefix / -C / --dir / --cwd / --filter）
+  assert.equal(classifyShellCommand('npm --prefix D:\\proj\\frontend run typecheck && npm --prefix D:\\proj\\frontend run build'), 'build_or_unit');
+  assert.equal(classifyShellCommand('pnpm --dir apps/web --filter web test'), 'build_or_unit');
+  assert.equal(classifyShellCommand('yarn --cwd frontend build'), 'build_or_unit');
+  assert.equal(classifyShellCommand('npm -C frontend ci'), 'ignored');
+  assert.equal(classifyShellCommand('npm --prefix frontend run dev'), 'live');
+  assert.equal(classifyShellCommand('npm --prefix frontend run test:e2e'), 'live');
+
+  // 2. PowerShell 常见变量赋值、.NET 文件/压缩调用、for 循环、here-string 与纯 git 包装脚本 -> ignored
+  assert.equal(
+    classifyShellCommand("$hasBom = ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF)"),
+    'ignored'
+  );
+  assert.equal(
+    classifyShellCommand("$p = 'D:\\proj\\deploy\\site.nginx.conf'; $txt = [System.IO.File]::ReadAllText($p, [System.Text.UTF8Encoding]::new($false)).Replace(\"`r`n\", \"`n\"); [System.IO.File]::WriteAllText($p, $txt, [System.Text.UTF8Encoding]::new($false))"),
+    'ignored'
+  );
+  assert.equal(
+    classifyShellCommand("$ErrorActionPreference = 'Continue'\n$repo = 'D:\\proj'\nfor ($i = 1; $i -le 6; $i++) { git -C $repo push origin main }"),
+    'ignored'
+  );
+  assert.equal(
+    classifyShellCommand("$msgPath = Join-Path $env:LOCALAPPDATA 'Temp\\commit.txt'\n$msg = @\"\n全栈深度加固：后端防爆解析\n- 详情说明\n\"@\n[System.IO.File]::WriteAllText($msgPath, $msg, [System.Text.UTF8Encoding]::new($false))\ngit commit -F $msgPath"),
+    'ignored'
+  );
+  assert.equal(
+    classifyShellCommand("Get-ChildItem 'D:\\proj\\wwwroot\\assets' | Sort-Object Length -Descending | ForEach-Object { $cs = [System.IO.Compression.GZipStream]::new($gz, [System.IO.Compression.CompressionLevel]::Optimal, $true); $cs.Write($bytes, 0, $bytes.Length); $cs.Dispose(); \"{0,-42} raw={1,8:N1} KB\" -f $_.Name, ($_.Length/1024) }"),
+    'ignored'
+  );
+
+  // 3. 变量赋值右侧确为真实网络探测/真实运行入口时仍准确识别为 live
+  assert.equal(classifyShellCommand('$resp = Invoke-RestMethod http://127.0.0.1:19020/api/v1/health'), 'live');
+  assert.equal(classifyShellCommand('$out = node dist/cli.mjs --probe'), 'live');
+
+  // 4. 构建/发布脚本 -> build_or_unit；真实实机验收脚本 -> live
+  assert.equal(classifyShellCommand("powershell -ExecutionPolicy Bypass -File 'D:\\proj\\deploy\\publish-linux.ps1'"), 'build_or_unit');
+  assert.equal(classifyShellCommand("powershell -ExecutionPolicy Bypass -File 'D:\\proj\\deploy\\run-stage5-verification.ps1'"), 'live');
+});
+
+test('Stop 实机验证门禁回归：Tooltip 仅构建+Temp部署拦截、send_message 复用 browser 放行与 Swarm worker 写码感知', () => {
+  const env = createStopTestEnv();
+  const now = 1_796_400_000_000;
+  try {
+    env.setQuota({ fiveHourPct: 85, weeklyPct: 90, now });
+
+    // 1. 复现真实漏检：修改 charts.ts 后仅跑 npm --prefix build + Temp 部署脚本 + PowerShell git 重试 -> 必须拦截
+    const convTooltip = 'c-live-tooltip-leak';
+    const tooltipPath = env.writeTranscript(convTooltip, [
+      { step_index: 10, type: 'USER_INPUT', created_at: '2026-12-05T15:10:00Z', content: '直接就把鼠标挡住了' },
+      {
+        step_index: 11,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-05T15:10:15Z',
+        tool_calls: [
+          {
+            name: 'mcp_agy-fast_fast_apply_edits',
+            args: encodedArgs({
+              cwd: 'D:\\proj\\frontend',
+              edits: [{ path: 'src/admin/charts.ts', hunks: [] }],
+              verify: 'npm --prefix D:\\proj\\frontend run typecheck && npm --prefix D:\\proj\\frontend run build'
+            })
+          }
+        ]
+      },
+      {
+        step_index: 12,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-05T15:11:00Z',
+        tool_calls: [
+          {
+            name: 'run_command',
+            args: encodedArgs({
+              CommandLine: 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:\\Users\\demo\\AppData\\Local\\Temp\\deploy_tooltip_fix.ps1"'
+            })
+          },
+          {
+            name: 'run_command',
+            args: encodedArgs({
+              CommandLine: "$ErrorActionPreference = 'Continue'\n$repo = 'D:\\proj'\nfor ($i = 1; $i -le 6; $i++) { git -C $repo push origin main }"
+            })
+          }
+        ]
+      }
+    ]);
+    const stopTooltip = dispatchHookEvent('Stop', {
+      conversationId: convTooltip,
+      transcriptPath: tooltipPath,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '直接就把鼠标挡住了'
+    }, { ...env, now });
+    assert.equal(stopTooltip.decision, 'continue', '仅跑 npm --prefix build + Temp 脚本 + git 重试必须触发实机验证拦截');
+    assert.match(stopTooltip.reason, /charts\.ts/);
+
+    // 2. send_message 复用已登记的 browser 子代理 -> 放行；发给非 browser 子代理 -> 不放行
+    const convBrowserReuse = 'c-live-browser-reuse';
+    const subDir = join(env.appDataDir, 'brain', convBrowserReuse, '.system_generated', 'subagents');
+    mkdirSync(subDir, { recursive: true });
+    writeFileSync(join(subDir, 'sub-browser-1.json'), JSON.stringify({
+      conversationId: 'sub-browser-1',
+      subagentDescriptor: { typeName: 'browser', role: 'Production E2E Verifier' },
+      state: 'SUBAGENT_STATE_ALIVE'
+    }), 'utf8');
+    writeFileSync(join(subDir, 'sub-research-1.json'), JSON.stringify({
+      conversationId: 'sub-research-1',
+      subagentDescriptor: { typeName: 'research', role: 'Code Auditor' },
+      state: 'SUBAGENT_STATE_ALIVE'
+    }), 'utf8');
+
+    const reuseResearchPath = env.writeTranscript(convBrowserReuse, [
+      { step_index: 20, type: 'USER_INPUT', created_at: '2026-12-05T15:20:00Z', content: '安全加固' },
+      {
+        step_index: 21,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-05T15:21:00Z',
+        tool_calls: [{ name: 'edit_file', args: encodedArgs({ Path: 'D:\\proj\\src\\security.ts' }) }]
+      },
+      {
+        step_index: 22,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-05T15:22:00Z',
+        tool_calls: [{ name: 'send_message', args: encodedArgs({ Recipient: 'sub-research-1', Message: '再看看' }) }]
+      }
+    ]);
+    const stopNonBrowser = dispatchHookEvent('Stop', {
+      conversationId: convBrowserReuse,
+      transcriptPath: reuseResearchPath,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '安全加固'
+    }, { ...env, now });
+    assert.equal(stopNonBrowser.decision, 'continue', 'send_message 给非 browser 子代理不得绕过实机验证门禁');
+
+    const reuseBrowserPath = env.writeTranscript(convBrowserReuse, [
+      { step_index: 30, type: 'USER_INPUT', created_at: '2026-12-05T15:30:00Z', content: '再次加固并复测' },
+      {
+        step_index: 31,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-05T15:31:00Z',
+        tool_calls: [{ name: 'edit_file', args: encodedArgs({ Path: 'D:\\proj\\src\\security.ts' }) }]
+      },
+      {
+        step_index: 32,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-05T15:32:00Z',
+        tool_calls: [{ name: 'send_message', args: encodedArgs({ Recipient: 'sub-browser-1', Message: '复测线上页面' }) }]
+      }
+    ]);
+    const stopReuseBrowser = dispatchHookEvent('Stop', {
+      conversationId: convBrowserReuse,
+      transcriptPath: reuseBrowserPath,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '再次加固并复测'
+    }, { ...env, now });
+    assert.deepEqual(stopReuseBrowser, {}, 'send_message 复用已登记的 browser 子代理后必须直接放行');
+
+    // 3. Swarm 模式感知：关闭审改门禁以直测实机门禁，主协调者仅写 plan.json，业务 worker 写源码但未实机验证 -> 必须拦截；
+    //    实机验证晚于 worker 最后写入时间戳（即使 worker 稍后才 kill）-> 直接放行；纯调研 Swarm -> 放行
+    const settingsNoReview = cloneDefaults();
+    settingsNoReview.modules.quotaGuard.swarmWorkflow.autoReviewLoopEnabled = false;
+
+    const convSwarmLeak = 'c-live-swarm-worker-writes';
+    env.addChild('w-be-1', 'be-impl', convSwarmLeak, 1, 'CASCADE_RUN_STATUS_IDLE');
+    const swarmSubDir = join(env.appDataDir, 'brain', convSwarmLeak, '.system_generated', 'subagents');
+    mkdirSync(swarmSubDir, { recursive: true });
+    writeFileSync(join(swarmSubDir, 'w-be-1.json'), JSON.stringify({
+      conversationId: 'w-be-1',
+      subagentDescriptor: { typeName: 'worker', role: 'Swarm Worker (be-impl)' },
+      state: 'SUBAGENT_STATE_KILLED',
+      spawnStepIndex: 5
+    }), 'utf8');
+    writeFileSync(join(swarmSubDir, 'sub-browser-sw.json'), JSON.stringify({
+      conversationId: 'sub-browser-sw',
+      subagentDescriptor: { typeName: 'browser', role: 'Live Verifier' },
+      state: 'SUBAGENT_STATE_ALIVE',
+      spawnStepIndex: 8
+    }), 'utf8');
+    env.writeTranscript('w-be-1', [
+      { step_index: 1, type: 'USER_INPUT', created_at: '2026-12-06T07:10:00Z', content: '实现后端' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-06T07:19:49Z',
+        tool_calls: [{ name: 'edit_file', args: encodedArgs({ Path: 'D:\\proj\\backend\\OrderRepo.cs' }) }]
+      }
+    ]);
+    const swarmLeakPath = env.writeTranscript(convSwarmLeak, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-06T07:00:00Z', content: '/swarm 落地优化' },
+      {
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-06T07:05:00Z',
+        tool_calls: [{ name: 'write_file', args: encodedArgs({ Path: join(env.appDataDir, 'brain', convSwarmLeak, '.system_generated', 'swarm', 'plan.json') }) }]
+      },
+      {
+        step_index: 7,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-06T07:20:10Z',
+        tool_calls: [{ name: 'run_command', args: encodedArgs({ CommandLine: 'dotnet test D:\\proj\\App.sln' }) }]
+      }
+    ]);
+    const stopSwarmLeak = dispatchHookEvent('Stop', {
+      conversationId: convSwarmLeak,
+      transcriptPath: swarmLeakPath,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '/swarm 落地优化'
+    }, { ...env, settings: settingsNoReview, now });
+    assert.equal(stopSwarmLeak.decision, 'continue', 'Swarm worker 改写业务代码但主协调者仅跑单测时必须触发实机验证拦截');
+    assert.match(stopSwarmLeak.reason, /OrderRepo\.cs/);
+
+    // 补上晚于 worker 最后写码时间戳（07:19:49Z）的 browser 复用实机验证（07:20:42Z），随后 07:25:57Z 才 kill worker -> 直接放行
+    const convSwarmVerified = 'c-live-swarm-verified';
+    env.addChild('w-vis-fix', 'visual-fixer', convSwarmVerified, 1, 'CASCADE_RUN_STATUS_IDLE');
+    const swarmVerSubDir = join(env.appDataDir, 'brain', convSwarmVerified, '.system_generated', 'subagents');
+    mkdirSync(swarmVerSubDir, { recursive: true });
+    writeFileSync(join(swarmVerSubDir, 'w-vis-fix.json'), JSON.stringify({
+      conversationId: 'w-vis-fix',
+      subagentDescriptor: { typeName: 'worker', role: 'Swarm Worker (visual-fixer)' },
+      state: 'SUBAGENT_STATE_KILLED',
+      spawnStepIndex: 5
+    }), 'utf8');
+    writeFileSync(join(swarmVerSubDir, 'sub-browser-v.json'), JSON.stringify({
+      conversationId: 'sub-browser-v',
+      subagentDescriptor: { typeName: 'browser', role: 'Visual Recheck' },
+      state: 'SUBAGENT_STATE_ALIVE',
+      spawnStepIndex: 6
+    }), 'utf8');
+    env.writeTranscript('w-vis-fix', [
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-06T07:19:49Z',
+        tool_calls: [{ name: 'edit_file', args: encodedArgs({ Path: 'D:\\proj\\frontend\\styles.css' }) }]
+      }
+    ]);
+    const swarmVerPath = env.writeTranscript(convSwarmVerified, [
+      { step_index: 0, type: 'USER_INPUT', created_at: '2026-12-06T07:00:00Z', content: '/swarm 落地优化' },
+      {
+        step_index: 8,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-06T07:20:42Z',
+        tool_calls: [{ name: 'send_message', args: encodedArgs({ Recipient: 'sub-browser-v', Message: '复拍桌面端页面' }) }]
+      },
+      {
+        step_index: 9,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-06T07:25:57Z',
+        tool_calls: [{ name: 'swarm', args: encodedArgs({ action: 'kill', name: 'visual-fixer' }) }]
+      }
+    ]);
+    const stopSwarmVerified = dispatchHookEvent('Stop', {
+      conversationId: convSwarmVerified,
+      transcriptPath: swarmVerPath,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '/swarm 落地优化'
+    }, { ...env, settings: settingsNoReview, now });
+    assert.deepEqual(stopSwarmVerified, {}, 'Swarm worker 最后写码之后已完成实机验证，不应误拦');
+  } finally {
+    env.cleanup();
+  }
+});

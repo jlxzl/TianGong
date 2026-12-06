@@ -1,5 +1,22 @@
 # 更新日志（Changelog）
 
+## v0.13.0（2026-12-06）
+
+### 重构「用量洞察 › 额度周期与校准」：无偏校准引擎与三层诊断视图
+- **纯计算无偏校准与健康度引擎**：新增 `src/core/quota-calibration.mjs`，改为按无缺口连续区间净跨度（`ΔCost / ΔFrac`）校准满池价值，彻底消除官方 `remainingFraction` 微回弹被反复累加导致的满池低估；仅在无跨端缺口且首点已记录本机请求时启用虚拟原点并移除有偏总差兜底；消除滚动窗口启动抖动误报跨端缺口（同时保护中段裁剪后的真实 `remoteGapLocked`）；100% 空转窗口 `resetTime` 滑动改为原地刷新零幽灵留档；休眠唤醒转消费时将合成满额锚点钳位至 `cycleStartMs` 避免虚假拉低燃尽速度。
+- **跨周期价值基线与缩水预警**：按用量加权聚合各模型池与窗口（5h / 周限额）历史基线（含 ±15% 合理波动带与近 3 周期对比趋势，自动识别 `基本稳定 / 轻微波动 / 疑似缩水`）；对当前已用不足 3% 的浅样本活跃周期自动改按历史基线估算剩余价值，避免初估抖动误导判断。
+- **三层交互视图与按需轨迹抽屉**：新增纯 DOM 零依赖视图 `src/ui/quota-history-view.ts` 及 `panel.getQuotaHistory` / `panel.getQuotaCycleDetail` RPC——顶部支持模型池（默认 `Gemini` / `Claude & GPT (3P)` / `全部池`）、时间跨度（`30 天 / 90 天 / 1 年 / 全部`）、账号、窗口与「隐藏 0% 空转」联动筛选；第一层驾驶舱直出当前 5h 与周限额进度、重置倒计时、剩余估算、燃尽速度与一句话诊断；第二层呈现 4 项健康 KPI 与原生 SVG 跨周期价值趋势图（含合理带、基线虚线、消费深度柱与点击定位）；第三层升级为 6 列紧凑明细表（行锚点零明文邮箱隐私脱敏），点击「轨迹」按需拉取并渲染余额/消费双曲线 SVG（带序号防乱序与无闪烁刷新）。
+
+### 新增冷热分库 SQLite 持久化底座（支撑 1 年以上长周期零卡顿存储）
+- **垂直分表 + 按年冷热物理分库**：新增 `src/core/quota-store.mjs`（零第三方依赖，基于 Node 内置 `node:sqlite`），热库落地 `${PLUGIN_DATA}/db/quota.db`（`WAL` + `busy_timeout = 3000` + `auto_vacuum = INCREMENTAL` + `wal_autocheckpoint = 200`），将高频列表/Hook 扫描的标量摘要表 `quota_cycles` 与轨迹 JSON 大字段 `quota_cycle_details` 垂直分离，保持 Hook 读热路径 `< 1ms` 并发无阻塞；超过 400 天的已归档周期自动按年滚存至独立冷库 `db/quota-archive-YYYY.db`（`DELETE` 模式零附属文件，先冷库事务提交再删热行，单年故障 Fail-Open 不阻断热采样且下次自动重试）。
+- **旧 JSON 自动零损迁移与去幽灵**：Sidecar 启动与首次写入在 `BEGIN IMMEDIATE` 内二次检查，自动迁移既有 `quota-samples.json` 与 `account-timeline.json` 并跳过历史已归档 100% 空转幽灵，原 JSON 文件保持不动作为备份。
+
+### 生产复盘加固：实机验证护卫、开发服务器临时环境、角色路由与发版打包边界
+- **实机验证护卫增强**：升级 `src/modules/quota-guard/live-verification-guard.mjs`，支持跨 Swarm 多 worker 归因实质源码改动、精准剥离 PowerShell 多行 here-string（`@'...'@` / `@"..."@`）与脚本块避免误判、并将 `browser` 子代理实机核验准确计入真实验证证据。
+- **开发服务器临时 `env` 覆盖与规则务实对齐**：`dev_server_start` MCP 工具与 `src/modules/dev-servers/supervisor.mjs` 新增可选 `env` 临时环境变量覆盖（仅对本次启动生效、不改写持久化配置）；同步更新 `rules/AGENTS.md`，明确看门狗 `monitor` 仅在多路并行实施期启用并提前退役、单 worker 作用域上限建议、隔离一次性 E2E 验收进程务实放行与严格防误唤醒表述。
+- **路由、缓存口径与打包边界修复**：修正 `src/modules/quota-guard/helpers.mjs` 中 `visual-fixer` 后缀型修复员被误配为昂贵审查员的问题；将 `prefix-fingerprint.mjs`、`cache-monitor.mjs`、`context-ledger.mjs`、`session-detail.mjs` 与 `fleet-view.mjs` 的异常掉缓存闲置判定口径统一收口至 `DEFAULT_MAX_IDLE_MINUTES = 10`；修复 `src/core/release-package.mjs` 大体积 Base64 校验正则回溯栈溢出（>500KB 稳定通过）。
+- **升级与缓存影响说明**：本次更新包含 `rules/AGENTS.md` 与 `dev_server_start` 工具参数变更（属于缓存敏感分发项），已由空闲静默热更新守卫确保仅在全部会话空闲时落盘，不会在开发期反复重建缓存；版本保持 `0.x` 同主版本号，支持存量客户端自动静默热更新或通过面板一键升级。
+
 ## v0.12.1（2026-12-05）
 
 ### 加固「实机流程验证护卫」：升级常驻规则第 7 节、修复命令误判并新增次级方案高危风险披露兜底

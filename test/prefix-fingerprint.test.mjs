@@ -513,16 +513,24 @@ test('prefix-fingerprint: classifyCacheDrop 覆盖全量 11 类诱因与优先�
   assert.equal(cMcp.cause, 'prefix_mcp_changed');
   assert.match(cMcp.detail, /mcp_config\.json/);
 
-  // 6. idle_ttl（优先级高于 hasNewImage）
+  // 6. idle_ttl（默认阈值 10 分钟，优先级高于 hasNewImage；8 分钟仍归 upstream_eviction，11 分钟归 idle_ttl）
   const cIdle = classifyCacheDrop({
     prevGen: basePrev,
     currGen: baseCurr,
     prevTsMs: 1000,
-    currTsMs: 1000 + 20 * 60 * 1000,
+    currTsMs: 1000 + 11 * 60 * 1000,
     transcriptSignals: { hasNewImage: true }
   });
   assert.equal(cIdle.cause, 'idle_ttl');
   assert.equal(cIdle.confidence, 'high');
+
+  const cShortGap = classifyCacheDrop({
+    prevGen: basePrev,
+    currGen: baseCurr,
+    prevTsMs: 1000,
+    currTsMs: 1000 + 8 * 60 * 1000
+  });
+  assert.equal(cShortGap.cause, 'upstream_eviction');
 
   // 7. image_attachment（满足 minDropCtxTokens）与低于阈值回退 upstream_eviction
   const cImg = classifyCacheDrop({

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -17,6 +17,7 @@ import {
   startQuotaSampler
 } from '../src/core/quota-sampler.mjs';
 import { readQuotaHistory, readQuotaSamples } from '../src/core/antigravity-db.mjs';
+import { getQuotaHotDbPath, listQuotaArchiveFiles, rolloverColdQuotaCycles } from '../src/core/quota-store.mjs';
 import { startSidecar } from '../src/sidecar/main.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
 
@@ -427,8 +428,10 @@ test('mergeAndSaveQuotaSamples + sampleQuotaOnce: 同周期累积 checkpoint、�
     });
     assert.equal(r2.ok, true);
     assert.equal(r2.quota.fiveHour.remainingPct, 82);
-    const savedMid = JSON.parse(readFileSync(join(dataDir, 'quota-samples.json'), 'utf8'));
-    const fiveRecMid = savedMid.find((x) => x.id === 'tiangong::gemini-5h');
+    assert.equal(existsSync(getQuotaHotDbPath({ dataDir })), true, '应写入冷热分库 SQLite 热库 db/quota.db');
+    const histMid = readQuotaHistory({ dataDir, bucketId: 'gemini-5h', includeCheckpoints: true, now: t0 + 65_000 });
+    const fiveRecMid = histMid.cycles.find((x) => x.id === 'tiangong::gemini-5h' && x.active);
+    assert.ok(fiveRecMid);
     assert.equal(fiveRecMid.active, true);
     assert.equal(fiveRecMid.checkpoints.length, 2);
 
@@ -444,11 +447,12 @@ test('mergeAndSaveQuotaSamples + sampleQuotaOnce: 同周期累积 checkpoint、�
     });
     assert.equal(r3.ok, true);
     assert.equal(r3.quota.fiveHour.remainingPct, 99);
-    const savedReset = JSON.parse(readFileSync(join(dataDir, 'quota-samples.json'), 'utf8'));
-    const fiveRecReset = savedReset.find((x) => x.id === 'tiangong::gemini-5h');
+    const histReset = readQuotaHistory({ dataDir, bucketId: 'gemini-5h', includeCheckpoints: true, now: reset1 + 60_000 });
+    const fiveRecReset = histReset.cycles.find((x) => x.id === 'tiangong::gemini-5h' && x.active);
+    assert.ok(fiveRecReset);
     assert.equal(fiveRecReset.active, true);
     assert.equal(fiveRecReset.checkpoints.length, 1);
-    const archivedFive = savedReset.filter((x) => x.id === 'tiangong::gemini-5h' && x.active === false);
+    const archivedFive = histReset.cycles.filter((x) => x.id === 'tiangong::gemini-5h' && x.active === false);
     assert.equal(archivedFive.length, 1);
     assert.equal(archivedFive[0].resetTimeMs, reset1);
     assert.equal(archivedFive[0].checkpoints.length, 2);
@@ -602,14 +606,14 @@ test('startSidecar: 自动启动内置额度采集器落盘并在停机时干净
   }
 });
 
-test('mergeAndSaveQuotaSamples: 余额无变化不挤占 checkpoint，旧版平直心跳自动折叠，且保留周期首点锚点与 14 天清理', () => {
+test('mergeAndSaveQuotaSamples: 余额无变化不挤占 checkpoint，旧版平直心跳自动折叠，且保留周期首点锚点与 400 天按年冷库滚存', () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-quota-change-only-'));
   try {
     const t0 = Date.parse('2026-12-01T08:00:00Z');
     const resetMs = t0 + 5 * 3600 * 1000;
     const quotaPath = join(dataDir, 'quota-samples.json');
 
-    // 预置旧版 v0.8.1 的 10 条平直冗余心跳点 + 一条超过 14 天的僵尸历史周期
+    // 预置旧版 v0.8.1 的冗余平直心跳点 + 15 天前真实历史周期（应保留在热库）+ 410 天前超期周期（应自动滚存到按年冷库）
     writeFileSync(quotaPath, JSON.stringify([
       {
         id: 'tiangong::gemini-5h',
@@ -637,6 +641,16 @@ test('mergeAndSaveQuotaSamples: 余额无变化不挤占 checkpoint，旧版平�
         lastAt: t0 - 15 * 24 * 3600 * 1000,
         resetTimeMs: t0 - 15 * 24 * 3600 * 1000,
         checkpoints: [{ atMs: t0 - 15 * 24 * 3600 * 1000, fraction: 0.5 }]
+      },
+      {
+        id: 'tiangong::gemini-5h',
+        active: false,
+        bucketId: 'gemini-5h',
+        group: 'Gemini Models',
+        window: '5h',
+        lastAt: t0 - 410 * 24 * 3600 * 1000,
+        resetTimeMs: t0 - 410 * 24 * 3600 * 1000,
+        checkpoints: [{ atMs: t0 - 410 * 24 * 3600 * 1000, fraction: 0.42 }]
       }
     ]), 'utf8');
 
@@ -654,12 +668,18 @@ test('mergeAndSaveQuotaSamples: 余额无变化不挤占 checkpoint，旧版平�
       }], { dataDir, now: sampleAt });
     }
 
-    const saved = JSON.parse(readFileSync(quotaPath, 'utf8'));
-    assert.equal(saved.length, 1, '超过 14 天的僵尸历史周期应被清理');
-    assert.equal(saved[0].checkpoints.length, 2, '旧版冗余心跳应被折叠且无变化不新增点');
-    assert.equal(saved[0].checkpoints[0].fraction, 0.91);
-    assert.equal(saved[0].checkpoints[1].fraction, 0.89);
-    assert.equal(saved[0].lastAt, t0 + 18 * 60_000);
+    rolloverColdQuotaCycles({ dataDir, now: t0 + 18 * 60_000 });
+    const hotHist = readQuotaHistory({ dataDir, rangeDays: 365, includeCheckpoints: true, now: t0 + 18 * 60_000 });
+    assert.equal(hotHist.cycles.length, 2, '热库应保留当前活跃周期与 15 天前历史周期，并将 410 天前记录移入冷库');
+    assert.equal(hotHist.cycles[0].checkpoints.length, 2, '旧版冗余心跳应被折叠且无变化不新增点');
+    assert.equal(hotHist.cycles[0].checkpoints[0].fraction, 0.91);
+    assert.equal(hotHist.cycles[0].checkpoints[1].fraction, 0.89);
+    assert.equal(hotHist.cycles[0].lastAt, t0 + 18 * 60_000);
+
+    const archives = listQuotaArchiveFiles({ dataDir });
+    assert.equal(archives.length, 1, '410 天前记录应自动滚存到按年冷库文件');
+    const allHist = readQuotaHistory({ dataDir, rangeDays: 0, includeCheckpoints: true, now: t0 + 18 * 60_000 });
+    assert.equal(allHist.cycles.length, 3, '查询全部范围时应无缝合并热库与按年冷库');
 
     const snap = readQuotaSamples({ dataDir, freshnessMinutes: 5, now: t0 + 20 * 60_000 });
     assert.equal(snap.fiveHour.fresh, true);
@@ -680,9 +700,10 @@ test('mergeAndSaveQuotaSamples: 余额无变化不挤占 checkpoint，旧版平�
         atMs: sampleAt
       }], { dataDir, now: sampleAt });
     }
-    const pruned = JSON.parse(readFileSync(quotaPath, 'utf8'));
-    assert.equal(pruned[0].checkpoints.length, 64);
-    assert.equal(pruned[0].checkpoints[0].fraction, 0.91, '裁剪时必须保留周期首点作为起始锚点');
+    const pruned = readQuotaHistory({ dataDir, bucketId: 'gemini-5h', includeCheckpoints: true, now: t0 + 100 * 60_000 });
+    const actPruned = pruned.cycles.find((c) => c.active);
+    assert.equal(actPruned.checkpoints.length, 64);
+    assert.equal(actPruned.checkpoints[0].fraction, 0.91, '裁剪时必须保留周期首点作为起始锚点');
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }

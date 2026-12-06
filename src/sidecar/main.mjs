@@ -12,6 +12,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { readQuotaHistory } from '../core/antigravity-db.mjs';
+import { migrateLegacyQuotaStoreIfNeeded } from '../core/quota-store.mjs';
 import { hydrateRuntimePricing, refreshPricingCache, startPricingSync } from '../core/pricing-store.mjs';
 import { getPluginDataDir, getSettingsPath, loadSettings } from '../core/settings.mjs';
 import { getRuntimeDir, pruneStaleRuntimeRecords } from '../core/sidecar-client.mjs';
@@ -24,7 +25,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.12.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.13.0';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 
 function readFileFingerprint(filePath) {
@@ -151,6 +152,13 @@ export async function startSidecar(options = {}) {
     }
   }
 
+  // 启动时将历史 quota-samples.json 一次性静默迁移至冷热分库 SQLite（剔除空转幽灵并回算无偏校准）
+  try {
+    migrateLegacyQuotaStoreIfNeeded({ dataDir, appDataDir: options.appDataDir });
+  } catch {
+    // Fail-Open：忽略迁移异常
+  }
+
   if (!options.disableQuotaSampler && process.env.TIANGONG_DISABLE_QUOTA_SAMPLER !== '1') {
     const enableUsageObservation = options.enableUsageObservation ?? Boolean(options.appDataDir || !options.dataDir);
     const resolveAccountEmail = options.resolveAccountEmail ?? Boolean(options.appDataDir || !options.dataDir);
@@ -166,8 +174,9 @@ export async function startSidecar(options = {}) {
           const history = readQuotaHistory({
             dataDir,
             appDataDir: options.appDataDir,
+            rangeDays: 30,
             includeCheckpoints: false,
-            limit: 64,
+            limit: 500,
             freshnessMinutes: freshness
           });
           void cdpBridge.broadcastEvent('quota-updated', { ...quota, history });

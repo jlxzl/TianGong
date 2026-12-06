@@ -84,8 +84,12 @@ export const REQUIRED_CORE_FILES = Object.freeze([
 ]);
 
 const SEMVER_REGEX = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/;
-const BASE64_REGEX = /^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const BASE64_CHARS_REGEX = /^[A-Za-z0-9+/]*={0,2}$/;
 const SHA256_HEX_REGEX = /^[a-f0-9]{64}$/;
+
+function isValidBase64String(raw) {
+  return typeof raw === 'string' && raw.length % 4 === 0 && BASE64_CHARS_REGEX.test(raw);
+}
 
 export function sha256Hex(bytes) {
   return createHash('sha256').update(bytes).digest('hex');
@@ -162,7 +166,7 @@ export function validateReleaseBundle(bundle, expectedVersion = '') {
     if (seen.has(key)) {
       throw new Error(`安装包包含重复路径：${item.path}`);
     }
-    if (typeof item.data !== 'string' || !BASE64_REGEX.test(item.data)) {
+    if (!isValidBase64String(item.data)) {
       throw new Error(`安装包文件编码无效：${item.path}`);
     }
     if (typeof item.sha256 !== 'string' || !SHA256_HEX_REGEX.test(item.sha256)) {

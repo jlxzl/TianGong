@@ -13,6 +13,11 @@ import type {
   ToolSortMode
 } from './insights-types';
 import { mountInsightsOverview, type InsightsOverviewViewHandle } from './insights-overview';
+import {
+  createQuotaHistoryView,
+  type QuotaHistoryViewController,
+  type QuotaHistoryViewPayload
+} from './quota-history-view';
 
 export type AstNode =
   | string
@@ -49,11 +54,16 @@ interface ModelCatalogItem {
 }
 
 interface QuotaBucket {
+  cycleKey?: string;
   id?: string;
   accountEmail?: string;
+  poolKey?: 'gemini' | '3p';
+  poolLabel?: string;
   bucketId?: string;
+  group?: string;
   window?: string;
   active?: boolean;
+  fraction?: number;
   remainingPct: number;
   usedPct?: number;
   cycleStartMs?: number | null;
@@ -63,22 +73,31 @@ interface QuotaBucket {
   fresh: boolean;
   checkpointCount?: number;
   hasRemoteGap?: boolean;
+  remoteGapLocked?: boolean;
   observedCostUsd?: number | null;
   observedTokens?: number | null;
   observedRequests?: number | null;
+  unpricedRequests?: number;
   estimateUsd?: number | null;
   usdPerPct?: number | null;
   remainingUsd?: number | null;
   estimateTokens?: number | null;
   remainingTokens?: number | null;
-  confidence?: 'medium' | 'low' | 'unknown';
+  confidence?: 'high' | 'medium' | 'low' | 'unknown';
+  reboundCount?: number;
+  burnPctPerHour?: number | null;
+  burnUsdPerHour?: number | null;
+  estimatedHoursToDeplete?: number | null;
+  isIdle?: boolean;
+  baselineEstimateUsd?: number | null;
+  baselineUsdPerPct?: number | null;
+  deviationPct?: number | null;
+  valueVerdict?: 'normal' | 'low' | 'high' | 'calibrating' | 'insufficient';
+  effectiveRemainingUsd?: number | null;
+  effectiveRemainingSource?: 'cycle' | 'baseline' | 'cycle_low' | 'none';
 }
 
-interface QuotaHistoryPayload {
-  available: boolean;
-  accounts: string[];
-  cycles: QuotaBucket[];
-}
+type QuotaHistoryPayload = QuotaHistoryViewPayload;
 
 interface PricingInfo {
   status: 'live' | 'snapshot';
@@ -300,7 +319,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.12.1';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.13.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -357,7 +376,9 @@ const TOOL_TO_RPC: Record<string, string> = {
   tg_dev_servers_cdp_action: 'panel.devServersCdpAction',
   tg_get_runtime_health: 'panel.getRuntimeHealth',
   tg_run_service_task: 'panel.runServiceTask',
-  tg_get_capabilities: 'panel.getCapabilities'
+  tg_get_capabilities: 'panel.getCapabilities',
+  tg_get_quota_history: 'panel.getQuotaHistory',
+  tg_get_quota_cycle_detail: 'panel.getQuotaCycleDetail'
 };
 
 function appendAstNode(parent: Node, node: AstNode, doc: Document, inSvg = false): void {
@@ -477,8 +498,7 @@ let currentPricingInfo: PricingInfo | null = null;
 let activeQuotaAccountEmail = '';
 let hostHideEmailFromClient = Boolean(options.initialHostHideEmail);
 let hostHideEmailFromBackend = false;
-let selectedQuotaHistoryAccount = '';
-let quotaHistoryOptionValueToAccount = new Map<string, string>();
+let quotaHistoryView: QuotaHistoryViewController | null = null;
 let eventsRefreshSeq = 0;
 let currentUpdateState: any = null;
 let currentRepositoryUrl = 'https://github.com/jlxzl/TianGong';
@@ -609,8 +629,9 @@ function applyHostHideEmail(hidden: boolean) {
   hostHideEmailFromClient = next;
   if (currentQuotaSnapshot !== null) {
     renderQuota(currentQuotaSnapshot);
-  } else if (currentQuotaHistory !== null) {
-    renderQuotaHistory();
+  }
+  if (currentQuotaHistory !== null) {
+    quotaHistoryView?.render();
   }
 }
 
@@ -655,223 +676,43 @@ function renderPricingStatus() {
   }
 }
 
-function renderQuotaHistory() {
-  const tbody = shadowRoot.getElementById('quota-history-tbody');
-  const summaryEl = shadowRoot.getElementById('quota-history-summary');
-  const acctSelect = shadowRoot.getElementById('quota-history-account') as HTMLSelectElement | null;
-  const winSelect = shadowRoot.getElementById('quota-history-window') as HTMLSelectElement | null;
-  if (!tbody || !summaryEl || !acctSelect || !winSelect) return;
-
-  const history = currentQuotaHistory;
-  const allCycles = Array.isArray(history?.cycles) ? history.cycles : [];
-  const knownAccounts = Array.isArray(history?.accounts) ? history.accounts : [];
-  const hasLegacyCycles = allCycles.some((c) => !c.accountEmail);
-  const hideEmail = isAccountEmailHidden();
-  const aliasMap = buildMaskedAccountAliasMap();
-
-  const nextValueMap = new Map<string, string>();
-  acctSelect.textContent = '';
-  const optAll = document.createElement('option');
-  optAll.value = '';
-  optAll.textContent = knownAccounts.length > 1 ? `全部账号（${knownAccounts.length}）` : '全部账号';
-  acctSelect.appendChild(optAll);
-
-  let selectedOptionValue = '';
-  for (let i = 0; i < knownAccounts.length; i += 1) {
-    const acct = knownAccounts[i];
-    const normAcct = String(acct || '').trim().toLowerCase();
-    const optVal = hideEmail ? `__acct_idx_${i}` : normAcct;
-    nextValueMap.set(optVal, normAcct);
-    const opt = document.createElement('option');
-    opt.value = optVal;
-    const isCurrent = Boolean(activeQuotaAccountEmail && normAcct === activeQuotaAccountEmail.toLowerCase());
-    const labelText = hideEmail
-      ? (aliasMap.get(normAcct) || `账号 ${i + 1}`)
-      : formatAccountLabel(acct, aliasMap);
-    opt.textContent = isCurrent ? `${labelText}（当前）` : labelText;
-    acctSelect.appendChild(opt);
-    if (selectedQuotaHistoryAccount && selectedQuotaHistoryAccount === normAcct) {
-      selectedOptionValue = optVal;
-    }
-  }
-  if (hasLegacyCycles && knownAccounts.length > 0) {
-    const optLegacy = document.createElement('option');
-    optLegacy.value = '__legacy__';
-    optLegacy.textContent = '本机默认账号（历史无邮箱记录）';
-    acctSelect.appendChild(optLegacy);
-    nextValueMap.set('__legacy__', '__legacy__');
-    if (selectedQuotaHistoryAccount === '__legacy__') {
-      selectedOptionValue = '__legacy__';
-    }
-  }
-  quotaHistoryOptionValueToAccount = nextValueMap;
-  acctSelect.value = selectedOptionValue;
-  if (!selectedOptionValue) {
-    selectedQuotaHistoryAccount = '';
-  }
-
-  const selectedAccount = selectedQuotaHistoryAccount;
-  const selectedWindow = winSelect.value;
-
-  const filtered = allCycles.filter((item) => {
-    const itemAcct = String(item.accountEmail || '').trim().toLowerCase();
-    if (selectedAccount === '__legacy__') {
-      if (itemAcct) return false;
-    } else if (selectedAccount && itemAcct !== selectedAccount) {
-      return false;
-    }
-    if (selectedWindow && item.window !== selectedWindow) return false;
-    return true;
-  });
-
-  const activeCount = filtered.filter((c) => c.active).length;
-  if (allCycles.length === 0) {
-    summaryEl.textContent = '暂无周期记录';
-  } else if (filtered.length === allCycles.length) {
-    const acctPart = knownAccounts.length > 0 ? ` · ${knownAccounts.length} 个账号` : '';
-    summaryEl.textContent = `共 ${allCycles.length} 个周期${acctPart} · ${activeCount} 个当前活跃`;
-  } else {
-    summaryEl.textContent = `当前筛选 ${filtered.length} / 共 ${allCycles.length} 个周期 · ${activeCount} 个活跃`;
-  }
-
-  tbody.textContent = '';
-  if (filtered.length === 0) {
-    const tr = document.createElement('tr');
-    tr.className = 'empty-row';
-    const td = document.createElement('td');
-    td.colSpan = 6;
-    td.textContent = allCycles.length === 0
-      ? '暂无 14 天额度周期采样记录（等待 Antigravity 采样或点击右上角刷新）'
-      : '当前筛选条件下无匹配周期记录';
-    tr.appendChild(td);
-    tbody.appendChild(tr);
-    return;
-  }
-
-  for (const item of filtered) {
-    const tr = document.createElement('tr');
-
-    // 第 1 列：账号 / 窗口
-    const thAcctWin = document.createElement('th');
-    thAcctWin.scope = 'row';
-    const mainWin = document.createElement('div');
-    mainWin.className = 'qh-cell-main';
-    const winLabel = document.createElement('span');
-    winLabel.textContent = item.window === 'weekly' ? '周限额' : '5h 窗口';
-    const statusTag = document.createElement('span');
-    statusTag.className = item.active ? 'qh-tag qh-tag-active' : 'qh-tag';
-    statusTag.textContent = item.active ? (item.fresh ? '当前周期' : '进行中') : '已归档';
-    mainWin.append(winLabel, statusTag);
-    const subAcct = document.createElement('div');
-    subAcct.className = 'qh-cell-sub';
-    subAcct.textContent = formatAccountLabel(item.accountEmail || '', aliasMap);
-    if (item.accountEmail) {
-      subAcct.title = hideEmail
-        ? '已按隐私设置隐藏账号邮箱'
-        : item.accountEmail;
-    }
-    thAcctWin.append(mainWin, subAcct);
-
-    // 第 2 列：周期时间
-    const tdTime = document.createElement('td');
-    const timeMain = document.createElement('div');
-    timeMain.className = 'qh-cell-main';
-    const startText = item.cycleStartMs ? formatShortDateTime(item.cycleStartMs) : '未知起点';
-    const resetText = item.resetTimeMs > 0 ? formatShortDateTime(item.resetTimeMs) : '-';
-    timeMain.textContent = `${startText} → ${resetText}`;
-    const timeSub = document.createElement('div');
-    timeSub.className = 'qh-cell-sub';
-    timeSub.textContent = item.lastAt && item.lastAt > 0
-      ? `末次采样 ${formatShortDateTime(item.lastAt)}`
-      : '暂无采样时间';
-    tdTime.append(timeMain, timeSub);
-
-    // 第 3 列：余额 / 已用
-    const tdPct = document.createElement('td');
-    const pctMain = document.createElement('div');
-    pctMain.className = 'qh-cell-main';
-    const usedPct = typeof item.usedPct === 'number' && Number.isFinite(item.usedPct)
-      ? item.usedPct
-      : Math.max(0, 100 - item.remainingPct);
-    pctMain.textContent = `剩余 ${item.remainingPct.toFixed(1)}% · 已用 ${usedPct.toFixed(1)}%`;
-    const pctSub = document.createElement('div');
-    pctSub.className = 'qh-cell-sub';
-    const cpCount = typeof item.checkpointCount === 'number' ? item.checkpointCount : 0;
-    pctSub.textContent = cpCount > 0 ? `${cpCount} 个有效变化点` : '无变化点';
-    tdPct.append(pctMain, pctSub);
-
-    // 第 4 列：可见消费
-    const tdCost = document.createElement('td');
-    const costMain = document.createElement('div');
-    costMain.className = 'qh-cell-main';
-    costMain.textContent = typeof item.observedCostUsd === 'number' && Number.isFinite(item.observedCostUsd)
-      ? `$${item.observedCostUsd.toFixed(2)}`
-      : '-';
-    const costSub = document.createElement('div');
-    costSub.className = 'qh-cell-sub';
-    const costMeta: string[] = [];
-    if (typeof item.observedRequests === 'number' && item.observedRequests > 0) {
-      costMeta.push(`${item.observedRequests} 次调用`);
-    }
-    if (typeof item.observedTokens === 'number' && item.observedTokens > 0) {
-      costMeta.push(`${formatCompactTokens(item.observedTokens)} tok`);
-    }
-    costSub.textContent = costMeta.length > 0 ? costMeta.join(' · ') : '暂无本地请求归因';
-    tdCost.append(costMain, costSub);
-
-    // 第 5 列：每 1% 折算
-    const tdRate = document.createElement('td');
-    const rateMain = document.createElement('div');
-    rateMain.className = 'qh-cell-main';
-    const hasCal = typeof item.usdPerPct === 'number' && Number.isFinite(item.usdPerPct) && item.confidence !== 'unknown';
-    if (hasCal) {
-      const rateVal = document.createElement('span');
-      rateVal.textContent = `$${item.usdPerPct!.toFixed(2)} / 1%`;
-      const confTag = document.createElement('span');
-      confTag.className = 'qh-tag qh-tag-conf';
-      confTag.textContent = item.confidence === 'medium' ? '置信度中' : '置信度低';
-      rateMain.append(rateVal, confTag);
-    } else {
-      const noCal = document.createElement('span');
-      noCal.textContent = '样本不足';
-      rateMain.appendChild(noCal);
-    }
-    tdRate.appendChild(rateMain);
-    if (item.hasRemoteGap) {
-      const gapSub = document.createElement('div');
-      gapSub.className = 'qh-cell-sub';
-      const gapTag = document.createElement('span');
-      gapTag.className = 'qh-tag qh-tag-gap';
-      gapTag.textContent = '含跨端扣费缺口';
-      gapTag.title = '检测到跨设备或未归因扣费缺口，已自动剔除缺口段按本机有效分段校准';
-      gapSub.appendChild(gapTag);
-      tdRate.appendChild(gapSub);
-    }
-
-    // 第 6 列：满池 / 剩余估算
-    const tdEst = document.createElement('td');
-    const estMain = document.createElement('div');
-    estMain.className = 'qh-cell-main';
-    if (hasCal && typeof item.estimateUsd === 'number' && Number.isFinite(item.estimateUsd)) {
-      estMain.textContent = `满池 $${item.estimateUsd.toFixed(0)}`;
-      const estSub = document.createElement('div');
-      estSub.className = 'qh-cell-sub';
-      if (typeof item.remainingUsd === 'number' && Number.isFinite(item.remainingUsd)) {
-        estSub.textContent = item.active
-          ? `剩余约 $${item.remainingUsd.toFixed(0)}`
-          : `期末剩余 $${item.remainingUsd.toFixed(0)}`;
-      } else {
-        estSub.textContent = '-';
+function ensureQuotaHistoryView(): QuotaHistoryViewController {
+  if (!quotaHistoryView) {
+    quotaHistoryView = createQuotaHistoryView({
+      shadowRoot,
+      formatShortDateTime,
+      formatCompactTokens,
+      isAccountEmailHidden,
+      buildMaskedAccountAliasMap,
+      formatAccountLabel,
+      getActiveAccountEmail: () => activeQuotaAccountEmail,
+      onPayloadChange: (payload) => {
+        currentQuotaHistory = payload;
+        if (currentQuotaSnapshot !== null) {
+          renderQuota(currentQuotaSnapshot);
+        }
+      },
+      fetchQuotaHistory: async ({ rangeDays }) => {
+        const res = await callAppTool('tg_get_quota_history', { rangeDays, limit: 2000 });
+        const sc = res?.structuredContent as QuotaHistoryPayload | undefined;
+        return sc && typeof sc === 'object' ? sc : null;
+      },
+      fetchCycleDetail: async ({ cycleKey, resetTimeMs, lastAt }) => {
+        const res = await callAppTool('tg_get_quota_cycle_detail', { cycleKey, resetTimeMs, lastAt });
+        const sc = res?.structuredContent;
+        return sc && typeof sc === 'object' ? sc : null;
       }
-      tdEst.append(estMain, estSub);
-    } else {
-      estMain.textContent = '-';
-      tdEst.appendChild(estMain);
-    }
-
-    tr.append(thAcctWin, tdTime, tdPct, tdCost, tdRate, tdEst);
-    tbody.appendChild(tr);
+    });
   }
+  return quotaHistoryView;
+}
+
+function renderQuotaHistory(
+  payload: QuotaHistoryPayload | null = currentQuotaHistory,
+  opts: { fromLiveUpdate?: boolean } = {}
+) {
+  const view = ensureQuotaHistoryView();
+  view.setData(payload, opts);
 }
 
 function renderQuota(quota: QuotaSnapshot | null) {
@@ -880,10 +721,6 @@ function renderQuota(quota: QuotaSnapshot | null) {
   container.textContent = '';
 
   activeQuotaAccountEmail = typeof quota?.accountEmail === 'string' ? quota.accountEmail.trim() : '';
-  if (quota?.history && typeof quota.history === 'object') {
-    currentQuotaHistory = quota.history;
-    renderQuotaHistory();
-  }
 
   if (!quota || !quota.available) {
     const chip = document.createElement('span');
@@ -938,7 +775,7 @@ function renderQuota(quota: QuotaSnapshot | null) {
       tipParts.push(`本周期可见消费：$${bucket.observedCostUsd.toFixed(2)}${reqStr}`);
     }
     if (hasCal) {
-      const confLabel = bucket.confidence === 'medium' ? '中' : '低';
+      const confLabel = bucket.confidence === 'high' ? '高' : (bucket.confidence === 'medium' ? '中' : '低');
       const estStr = typeof bucket.estimateUsd === 'number' ? ` · 满池估算 $${bucket.estimateUsd.toFixed(0)}` : '';
       const remStr = typeof bucket.remainingUsd === 'number' ? ` · 剩余约 $${bucket.remainingUsd.toFixed(0)}` : '';
       tipParts.push(`分段校准：每 1% 约 $${bucket.usdPerPct!.toFixed(2)}${estStr}${remStr}（置信度：${confLabel}）`);
@@ -1322,7 +1159,7 @@ function renderSettings(settings: any) {
       renderQuota(currentQuotaSnapshot);
     }
     if (currentQuotaHistory !== null) {
-      renderQuotaHistory();
+      quotaHistoryView?.render();
     }
   } finally {
     isRendering = false;
@@ -1615,7 +1452,14 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
         }
         syncNumericFieldsFromSettings(sc.settings, forceSyncAfterSave);
         syncInsightsRangeFromSettings(sc.settings);
-        if (sc.quota) renderQuota(sc.quota);
+        if (sc.quota !== undefined) {
+          renderQuota(sc.quota);
+        } else if (currentQuotaSnapshot !== null) {
+          renderQuota(currentQuotaSnapshot);
+        }
+        if (currentQuotaHistory !== null) {
+          quotaHistoryView?.render();
+        }
         if (sc.updateState) renderUpdateState(sc.updateState);
         const timeText = new Date().toLocaleTimeString('zh-CN', { hour12: false });
         setStatus(`已保存 ${timeText}`);
@@ -1828,8 +1672,7 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
     renderPricingStatus();
   }
   if (sc.quotaHistory && typeof sc.quotaHistory === 'object') {
-    currentQuotaHistory = sc.quotaHistory;
-    renderQuotaHistory();
+    renderQuotaHistory(sc.quotaHistory, { fromLiveUpdate: true });
   }
   if (sc.updateState || sc.version) {
     renderUpdateState(sc.updateState, sc.version);
@@ -2837,8 +2680,7 @@ async function runServiceTask(taskId: ServiceTaskItem['id'], taskName: string) {
     const slice = sc.panelStateSlice || {};
     if (slice.quota !== undefined) renderQuota(slice.quota);
     if (slice.quotaHistory && typeof slice.quotaHistory === 'object') {
-      currentQuotaHistory = slice.quotaHistory;
-      renderQuotaHistory();
+      renderQuotaHistory(slice.quotaHistory, { fromLiveUpdate: true });
     }
     if (slice.pricingInfo && typeof slice.pricingInfo === 'object') {
       currentPricingInfo = slice.pricingInfo;
@@ -3579,13 +3421,7 @@ $('server-logs-dialog').addEventListener('close', () => {
 
 $('filter-event').addEventListener('change', renderEvents);
 $('filter-action').addEventListener('change', renderEvents);
-$('quota-history-account').addEventListener('change', () => {
-  const acctSelect = $('quota-history-account') as HTMLSelectElement;
-  const rawVal = acctSelect.value;
-  selectedQuotaHistoryAccount = rawVal ? (quotaHistoryOptionValueToAccount.get(rawVal) ?? rawVal) : '';
-  renderQuotaHistory();
-});
-$('quota-history-window').addEventListener('change', renderQuotaHistory);
+ensureQuotaHistoryView();
 $('btn-refresh').addEventListener('click', () => { void refreshAll({ forceQuota: true }); });
 
 $('btn-reset-defaults').addEventListener('click', async () => {
@@ -3806,6 +3642,14 @@ function unmount() {
     }
     insightsView = null;
   }
+  if (quotaHistoryView) {
+    try {
+      quotaHistoryView.dispose();
+    } catch {
+      // 忽略额度周期视图卸载异常
+    }
+    quotaHistoryView = null;
+  }
   if (logsGrepTimer !== null) {
     window.clearTimeout(logsGrepTimer);
     logsGrepTimer = null;
@@ -3837,7 +3681,11 @@ return {
   selectTab: (tabId: string) => selectTab(tabId),
   refresh: () => refreshAll({ refreshInsights: true }),
   updateQuota: (quota: QuotaSnapshot | null) => {
-    if (!disposed) renderQuota(quota);
+    if (disposed) return;
+    renderQuota(quota);
+    if (quota?.history && typeof quota.history === 'object') {
+      renderQuotaHistory(quota.history, { fromLiveUpdate: true });
+    }
   },
   updateCacheStats: (stats: CacheStatsSnapshot | null) => {
     if (!disposed) {

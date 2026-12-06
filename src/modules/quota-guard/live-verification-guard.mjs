@@ -11,9 +11,9 @@
  * 5. 三重防死循环护栏：!continuationActive + executionNum === 0 + 按最后一次源码写入锚定的持久化去重键（同一批改动最多提醒 1 次）
  */
 
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
-import { getAntigravityRoot, isAutomationHookPayload } from '../../core/antigravity-db.mjs';
+import { getAntigravityRoot, isAutomationHookPayload, isSwarmSystemRoleName } from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { unwrapJsonString } from '../../core/insights-contract.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
@@ -21,6 +21,8 @@ import { hasEscapeHatch } from './helpers.mjs';
 
 const MAX_TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
 const MAX_FULL_TRANSCRIPT_TAIL_BYTES = 6 * 1024 * 1024;
+const MAX_WORKER_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+const MAX_SWARM_WORKERS_SCAN = 24;
 
 const DIRECT_WRITE_TOOLS = new Set([
   'edit_file',
@@ -135,17 +137,26 @@ const IGNORED_SHELL_PROGRAMS = new Set([
   'arp', 'route', 'tracert', 'traceroute', 'hostname', 'whoami', 'id', 'uname', 'date',
   'uptime', 'df', 'du', 'free', 'jq', 'yq', 'xargs', 'tr', 'column', 'nl', 'rev',
   'paste', 'comm', 'cmp', 'basename', 'dirname', 'realpath', 'readlink', 'seq', 'yes',
-  'attrib', 'icacls', 'cacls', 'takeown',
+  'attrib', 'icacls', 'cacls', 'takeown', 'scp', 'rsync', 'sftp',
   // 纯壳控制流关键字（含块体的 if/while/try 等会在 classifySingleStage 中单独递归检测块体）
   'exit', 'return', 'break', 'continue', 'throw', 'then', 'fi', 'do', 'done',
   'elif', 'esac', 'local', 'readonly', 'declare', 'typeset', 'shift', 'trap', 'wait',
-  ':', '[', '[[', 'test'
+  'param', ':', '[', '[[', 'test'
 ]);
 
 // PowerShell 标准化 Verb-Noun 只读查询、管道格式化、文件/变量/进程管理 cmdlet（显式不匹配 Invoke-* / Start-* / Restart-*）
-const IGNORED_PS_CMDLET_RE = /^(?:get|select|where|format|out|sort|group|measure|foreach|tee|write|read|clear|remove|rename|copy|move|new-item|set-item|set-content|add-content|set-location|set-variable|stop|wait|convert(?:from|to)?|export|import|compare|join|split|resolve|show|find|search|trace|debug|limit|skip|take)-[a-z][a-z0-9]*$/i;
+const IGNORED_PS_CMDLET_RE = /^(?:get|select|where|format|out|sort|group|measure|foreach|tee|write|read|clear|remove|rename|copy|move|new-item|new-object|add-type|set-item|set-content|add-content|set-location|push-location|pop-location|set-variable|stop|wait|convert(?:from|to)?|export|import|compare|join|split|resolve|show|find|search|trace|debug|limit|skip|take)-[a-z][a-z0-9]*$/i;
 const IGNORED_PS_TEST_CMDLET_RE = /^test-(?:path|connection|netconnection|json|modulemanifest|scriptfileinfo)$/i;
 const SHELL_BLOCK_CONTROL_RE = /^(?:if|elseif|else|while|until|for|foreach|try|catch|finally|switch)$/i;
+
+const PKG_LEADING_VALUE_FLAGS = new Set([
+  '--prefix', '-c', '--cwd', '--dir', '--filter', '-f', '--workspace',
+  '--loglevel', '--registry', '--cache', '--userconfig', '--globalconfig'
+]);
+
+const BUILD_OR_PUBLISH_SCRIPT_RE = /(?:^|[-_.])(?:build|compile|publish|pack|bundle|lint|format|typecheck)(?:[-_.]|$)/i;
+
+const EXPLICIT_LIVE_PROGRAMS_RE = /^(?:tsx|ts-node|ts-node-esm|deno|uvicorn|gunicorn|flask|fastapi|django-admin|rails|ruby|php|perl|lua|java|kotlin|elixir|mix|iex|pwsh|powershell|bash|sh|zsh|cmd|start-process|saps|start|invoke-expression|invoke-command|icm|start-service|restart-service|ssh|psql|mysql|sqlite3|redis-cli|valkey-cli|mongosh|kubectl|helm|docker|podman|caddy|nginx)$/;
 
 const E2E_OR_LIVE_RE = /\b(?:playwright|cypress|puppeteer|selenium|webdriver|wdio|k6|locust|artillery|newman|hurl)\b|\b(?:e2e|end[-_]?to[-_]?end|integration|smoke|acceptance)\b/i;
 
@@ -237,14 +248,24 @@ export function isSubstantiveCodePath(rawPath) {
 }
 
 /**
- * 按引号外命令分隔符（&& / || / ; / 换行）拆分复合命令行（保留管道 | 作为同段）
+ * 剥离 PowerShell here-string（@"..."@ / @'...'@）正文，防止提交说明或内嵌多行文本被拆分为伪命令
+ */
+function stripHereStrings(commandText) {
+  return String(commandText || '')
+    .replace(/@"[^\r\n]*\r?\n(?:[\s\S]*?\r?\n)?"@/g, '""')
+    .replace(/@'[^\r\n]*\r?\n(?:[\s\S]*?\r?\n)?'@/g, "''");
+}
+
+/**
+ * 按引号外命令分隔符（&& / || / ; / 换行）拆分复合命令行（保留管道 | 作为同段；括号内分号如 for ($i=1; $i -le 6; $i++) 不拆分）
  */
 function splitShellSegments(commandText) {
-  const src = String(commandText || '');
+  const src = stripHereStrings(commandText);
   const segments = [];
   let cur = '';
   let quote = '';
   let escaped = false;
+  let parenDepth = 0;
 
   for (let i = 0; i < src.length; i += 1) {
     const ch = src[i];
@@ -268,7 +289,23 @@ function splitShellSegments(commandText) {
       cur += ch;
       continue;
     }
-    if (ch === '\n' || ch === '\r' || ch === ';') {
+    if (ch === '(') {
+      parenDepth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === ')' && parenDepth > 0) {
+      parenDepth -= 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === '\n' || ch === '\r') {
+      parenDepth = 0;
+      if (cur.trim()) segments.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    if (ch === ';' && parenDepth === 0) {
       if (cur.trim()) segments.push(cur.trim());
       cur = '';
       continue;
@@ -319,14 +356,11 @@ function splitPipelineStages(segment) {
 
 function stripLeadingShellPrefixes(segment) {
   let rest = String(segment || '').trim();
+  let invokedWithCallOp = false;
   for (let i = 0; i < 8; i += 1) {
     if (rest.startsWith('&') && !rest.startsWith('&&')) {
+      invokedWithCallOp = true;
       rest = rest.slice(1).trimStart();
-      continue;
-    }
-    const pwshEnv = /^\$(?:env:)?[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z0-9_]+)?\s*=\s*(?:"[^"]*"|'[^']*'|[^\s;]+)\s+/i.exec(rest);
-    if (pwshEnv) {
-      rest = rest.slice(pwshEnv[0].length).trimStart();
       continue;
     }
     const unixEnv = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)\s+/.exec(rest);
@@ -341,7 +375,7 @@ function stripLeadingShellPrefixes(segment) {
     }
     break;
   }
-  return rest;
+  return { cleaned: rest, invokedWithCallOp };
 }
 
 /**
@@ -414,10 +448,10 @@ function tokenizeShellArgs(text) {
 }
 
 function extractFirstProgram(stage) {
-  const cleaned = stripLeadingShellPrefixes(stage);
-  if (!cleaned) return { program: '', rawToken: '', rest: '', cleaned: '' };
+  const { cleaned, invokedWithCallOp } = stripLeadingShellPrefixes(stage);
+  if (!cleaned) return { program: '', rawToken: '', rest: '', cleaned: '', invokedWithCallOp: false };
   const match = /^("([^"]+)"|'([^']+)'|([^\s]+))(?:\s+([\s\S]*))?$/.exec(cleaned);
-  if (!match) return { program: '', rawToken: '', rest: '', cleaned };
+  if (!match) return { program: '', rawToken: '', rest: '', cleaned, invokedWithCallOp };
   const rawToken = match[2] || match[3] || match[4] || '';
   const sepIdx = Math.max(rawToken.lastIndexOf('/'), rawToken.lastIndexOf('\\'));
   const base = (sepIdx >= 0 ? rawToken.slice(sepIdx + 1) : rawToken)
@@ -427,7 +461,8 @@ function extractFirstProgram(stage) {
     program: base,
     rawToken,
     rest: String(match[5] || '').trim(),
-    cleaned
+    cleaned,
+    invokedWithCallOp
   };
 }
 
@@ -673,8 +708,63 @@ function unwrapWrappedShellCommand(program, rest) {
   return '';
 }
 
+function extractShellScriptArg(program, rest) {
+  const tokens = tokenizeShellArgs(rest);
+  if (program === 'pwsh' || program === 'powershell') {
+    for (let i = 0; i < tokens.length; i += 1) {
+      const t = tokens[i];
+      if (/^(?:-file|-f)$/i.test(t) && i + 1 < tokens.length) return tokens[i + 1];
+      if (/^(?:-file|-f)[=:]/i.test(t)) return t.replace(/^(?:-file|-f)[=:]/i, '');
+    }
+    return pickFirstPositionalArg(tokens, {
+      stopFlags: new Set(['-command', '-c', '-encodedcommand', '-enc']),
+      valueFlags: new Set(['-executionpolicy', '-ep', '-workingdirectory', '-wd'])
+    });
+  }
+  if (program === 'sh' || program === 'bash' || program === 'zsh') {
+    return pickFirstPositionalArg(tokens, {
+      stopFlags: new Set(['-c']),
+      valueFlags: new Set(['-o', '+o'])
+    });
+  }
+  return '';
+}
+
+function extractPkgManagerSubcommand(rest) {
+  const tokens = tokenizeShellArgs(rest);
+  let idx = 0;
+  while (idx < tokens.length) {
+    const t = tokens[idx];
+    const lower = t.toLowerCase();
+    if (t === '--') return { sub: '', subIndex: -1, tokens };
+    if (PKG_LEADING_VALUE_FLAGS.has(lower)) {
+      idx += 2;
+      continue;
+    }
+    if (lower === '-w') {
+      const next = (tokens[idx + 1] || '').toLowerCase();
+      if (
+        next &&
+        !next.startsWith('-') &&
+        !/^(?:run|test|t|build|compile|lint|typecheck|type-check|check|install|i|ci|add|remove|rm|exec|dlx|start|dev|preview)$/.test(next)
+      ) {
+        idx += 2;
+        continue;
+      }
+      idx += 1;
+      continue;
+    }
+    if (t.startsWith('-')) {
+      idx += 1;
+      continue;
+    }
+    return { sub: lower, subIndex: idx, tokens };
+  }
+  return { sub: '', subIndex: -1, tokens };
+}
+
 function classifySingleStage(stage, depth = 0, inScratchDir = false) {
-  const { program, rawToken, rest, cleaned } = extractFirstProgram(stage);
+  const { program, rawToken, rest, cleaned, invokedWithCallOp } = extractFirstProgram(stage);
   if (!program || !/[a-z0-9]/i.test(program)) return 'ignored';
 
   // 0. 剥离单层 shell 壳包装（如 cmd /c "npm test"、pwsh -Command "npm run build"、bash -c "pytest"）
@@ -685,7 +775,7 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
     }
   }
 
-  // 0.5 处理 PowerShell / Shell 控制流块（如 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }）与独立变量赋值
+  // 0.5 处理 PowerShell / Shell 控制流块、变量赋值、.NET 静态表达式、格式化字符串与孤立非命令片段
   if (SHELL_BLOCK_CONTROL_RE.test(program)) {
     if (depth < 2) {
       const bodies = extractBalancedBraceBodies(cleaned);
@@ -702,10 +792,43 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
     }
     return 'ignored';
   }
-  if (program.startsWith('$') && /^\+?=/.test(rest)) {
-    if (/\b(?:invoke-restmethod|invoke-webrequest|irm|iwr|curl)\b/i.test(rest)) {
-      return 'live';
+  if (cleaned.startsWith('[')) {
+    // PowerShell .NET 静态/类型表达式（如 [System.IO.File]::WriteAllText(...)）
+    return /\b(?:invoke-restmethod|invoke-webrequest|irm|iwr)\b/i.test(cleaned) ? 'live' : 'ignored';
+  }
+  if (
+    (cleaned.startsWith('"') || cleaned.startsWith("'")) &&
+    !/[\\/]/.test(rawToken) &&
+    !/\.(?:exe|cmd|bat|ps1|sh|mjs|cjs|js|py|dll)$/i.test(rawToken)
+  ) {
+    // 纯字面量或 PowerShell 格式化表达式（如 "{0,-42}..." -f ...）
+    return 'ignored';
+  }
+  if (program.startsWith('$')) {
+    const assignMatch = /^(?:\+|-|\*|\/)?=\s*([\s\S]*)$/.exec(rest);
+    if (assignMatch) {
+      const rhs = assignMatch[1].trim();
+      if (!rhs || /^["'@\d{[\[]/.test(rhs)) {
+        return /\b(?:invoke-restmethod|invoke-webrequest|irm|iwr)\b/i.test(rhs) ? 'live' : 'ignored';
+      }
+      if (rhs.startsWith('(') || rhs.startsWith('$')) {
+        return /\b(?:invoke-restmethod|invoke-webrequest|irm|iwr|curl|wget)\b/i.test(rhs) ? 'live' : 'ignored';
+      }
+      if (depth < 2) {
+        return classifyShellCommand(rhs, depth + 1, inScratchDir);
+      }
+      return 'ignored';
     }
+    // 非赋值且非 & 显式调用的 $var 表达式（如 $cs.Write(...)、$cs.Dispose()、$i++）
+    if (!invokedWithCallOp) {
+      return 'ignored';
+    }
+  }
+  if (
+    /^[{}()[\];,]+$/.test(program) ||
+    /^-[a-z]/i.test(program) ||
+    (/[^\x00-\x7F]/.test(program) && !/[\\/]/.test(rawToken))
+  ) {
     return 'ignored';
   }
 
@@ -734,18 +857,36 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
     return 'live';
   }
 
-  // 5. 包管理器（安装/查询忽略，build/lint/test 归 build_or_unit，其余自定义运行归 live）
+  // 4.5 显式构建/发布脚本（如 deploy/publish-linux.ps1、scripts/build.sh）-> build_or_unit
+  if (program === 'pwsh' || program === 'powershell' || program === 'sh' || program === 'bash' || program === 'zsh') {
+    const scriptArg = extractShellScriptArg(program, rest);
+    if (scriptArg) {
+      const scriptBase = basename(scriptArg.replace(/\\/g, '/'));
+      if (BUILD_OR_PUBLISH_SCRIPT_RE.test(scriptBase) && !E2E_OR_LIVE_RE.test(scriptBase)) {
+        return 'build_or_unit';
+      }
+    }
+  }
+
+  // 5. 包管理器（先跳过 --prefix/-C/--dir/--filter 等前置选项；安装/查询忽略，build/lint/test 归 build_or_unit，其余自定义运行归 live）
   if (/^(?:npm|pnpm|yarn|bun)$/.test(program)) {
-    const sub = rest.split(/\s+/)[0]?.toLowerCase() || '';
-    if (/^(?:install|i|ci|add|remove|rm|uninstall|un|update|up|upgrade|outdated|audit|ls|list|view|info|pack|publish|whoami|config|cache|why|dedupe|prune|-v|--version)$/.test(sub)) {
+    const { sub, subIndex, tokens } = extractPkgManagerSubcommand(rest);
+    if (!sub || /^(?:install|i|ci|add|remove|rm|uninstall|un|update|up|upgrade|outdated|audit|ls|list|view|info|pack|publish|whoami|config|cache|why|dedupe|prune|-v|--version)$/.test(sub)) {
       return 'ignored';
     }
     if (sub === 'test' || sub === 't') {
       return 'build_or_unit';
     }
     if (sub === 'run') {
-      const scriptName = (rest.split(/\s+/)[1] || '').toLowerCase();
-      if (/^(?:test|test:unit|unit|build|build:[a-z0-9:_-]+|compile|lint|lint:[a-z0-9:_-]+|typecheck|type-check|check|format|fmt|verify:types|clean)$/.test(scriptName)) {
+      let scriptName = '';
+      for (let k = subIndex + 1; k < tokens.length; k += 1) {
+        if (tokens[k] === '--') break;
+        if (tokens[k].startsWith('-')) continue;
+        scriptName = tokens[k].toLowerCase();
+        break;
+      }
+      if (!scriptName) return 'ignored';
+      if (/^(?:test|test:unit(?:[:_-][a-z0-9:_-]+)?|unit|build|build:[a-z0-9:_-]+|compile|lint|lint:[a-z0-9:_-]+|typecheck|typecheck:[a-z0-9:_-]+|type-check|check|check:types|tsc|format|fmt|verify:types|clean)$/.test(scriptName)) {
         return 'build_or_unit';
       }
       return 'live';
@@ -754,7 +895,8 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
       return 'build_or_unit';
     }
     if (sub === 'exec' || sub === 'dlx') {
-      return classifySingleStage(rest.slice(sub.length).trim(), depth, inScratchDir);
+      const forwarded = tokens.slice(subIndex + 1).join(' ').trim();
+      return forwarded ? classifySingleStage(forwarded, depth, inScratchDir) : 'ignored';
     }
     return 'live';
   }
@@ -846,7 +988,17 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
     return 'build_or_unit';
   }
 
-  return 'live';
+  // 8. 仅对明确运行时入口、服务/脚本解释器、本地可执行路径或 & 显式调用判为 live；未知壳片段保守归 ignored，杜绝误放行
+  if (
+    EXPLICIT_LIVE_PROGRAMS_RE.test(program) ||
+    /[\\/]/.test(rawToken) ||
+    /\.(?:exe|cmd|bat|ps1|sh|mjs|cjs|js|py|dll)$/i.test(rawToken) ||
+    invokedWithCallOp
+  ) {
+    return 'live';
+  }
+
+  return 'ignored';
 }
 
 /**
@@ -1046,7 +1198,184 @@ function compactCommandLabel(cmd) {
   return `${oneLine.slice(0, 42)}...${oneLine.slice(-43)}`;
 }
 
-function extractActionsFromToolCall(toolName, rawArgs) {
+function parseEntryTimestampMs(raw) {
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+function resolveBrainConversationDir(transcriptPath, conversationId, appDataDir) {
+  if (transcriptPath) {
+    const logsDir = dirname(transcriptPath);
+    const sysGenDir = dirname(logsDir);
+    if (basename(logsDir) === 'logs' && basename(sysGenDir) === '.system_generated') {
+      return dirname(sysGenDir);
+    }
+  }
+  if (conversationId) {
+    return join(getAntigravityRoot(appDataDir), 'brain', conversationId);
+  }
+  return '';
+}
+
+function extractWorkerNameFromDescriptor(obj) {
+  const desc = obj?.subagentDescriptor && typeof obj.subagentDescriptor === 'object'
+    ? obj.subagentDescriptor
+    : {};
+  const role = String(desc.role || obj?.role || '').trim();
+  const parenMatch = /^Swarm Worker\s*\(([^)]+)\)$/i.exec(role);
+  if (parenMatch && parenMatch[1]) return parenMatch[1].trim();
+  return String(desc.name || obj?.agentName || obj?.name || role).trim();
+}
+
+/**
+ * 读取当前会话的 .system_generated/subagents/*.json，识别 browser 子代理（用于 send_message 复用放行）与 Swarm 业务 worker
+ */
+function loadConversationSubagentMeta(brainConvDir) {
+  const browserIds = new Set();
+  const workers = [];
+  if (!brainConvDir) return { browserIds, workers };
+
+  const subDir = join(brainConvDir, '.system_generated', 'subagents');
+  if (!existsSync(subDir)) return { browserIds, workers };
+
+  let files = [];
+  try {
+    files = readdirSync(subDir).filter((f) => f.endsWith('.json'));
+  } catch {
+    return { browserIds, workers };
+  }
+
+  for (const file of files) {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(readFileSync(join(subDir, file), 'utf8').replace(/^\uFEFF/, ''));
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== 'object') continue;
+    const cid = String(parsed.conversationId || parsed.conversation_id || file.slice(0, -5)).trim();
+    if (!cid) continue;
+    const desc = parsed.subagentDescriptor && typeof parsed.subagentDescriptor === 'object'
+      ? parsed.subagentDescriptor
+      : {};
+    const typeName = String(desc.typeName || parsed.typeName || parsed.type || '').trim().toLowerCase();
+    const spawnStep = Number.isFinite(Number(parsed.spawnStepIndex)) ? Number(parsed.spawnStepIndex) : null;
+
+    if (typeName === 'browser') {
+      browserIds.add(cid);
+    } else if (typeName === 'worker') {
+      const name = extractWorkerNameFromDescriptor(parsed);
+      if (!isSwarmSystemRoleName(name)) {
+        workers.push({ conversationId: cid, name, spawnStepIndex: spawnStep });
+      }
+    }
+  }
+  return { browserIds, workers };
+}
+
+/**
+ * 扫描本轮 Swarm 业务 worker 转录尾部，汇总是否写入了实质业务源码及最新写入时间戳（仅用于补齐 Swarm 主协调者零直接改文件盲区）
+ */
+function inspectSwarmWorkerSubstantiveWrites(brainConvDir, workers, { lastUserStepIndex = -1, lastUserTsMs = 0 } = {}) {
+  if (!brainConvDir || !Array.isArray(workers) || workers.length === 0) return null;
+  const brainRoot = dirname(brainConvDir);
+
+  const candidates = [];
+  for (const w of workers) {
+    if (!w?.conversationId) continue;
+    const workerTranscript = join(brainRoot, w.conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+    if (!existsSync(workerTranscript)) continue;
+
+    if (Number.isFinite(w.spawnStepIndex) && lastUserStepIndex >= 0) {
+      if (w.spawnStepIndex < lastUserStepIndex) continue;
+    } else if (lastUserTsMs > 0) {
+      try {
+        if (statSync(workerTranscript).mtimeMs < lastUserTsMs) continue;
+      } catch {
+        continue;
+      }
+    }
+    candidates.push({ ...w, transcriptPath: workerTranscript });
+  }
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => (b.spawnStepIndex ?? -1) - (a.spawnStepIndex ?? -1));
+  const selected = candidates.slice(0, MAX_SWARM_WORKERS_SCAN);
+
+  const files = [];
+  const fileSet = new Set();
+  let lastWriteTsMs = 0;
+  let lastSpawnStep = -1;
+  let hasSubstantiveWrite = false;
+
+  for (const w of selected) {
+    const entries = readTranscriptTailEntries(w.transcriptPath, MAX_WORKER_TRANSCRIPT_TAIL_BYTES);
+    let pendingTruncated = 0;
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object') continue;
+      const typeUpper = String(entry.type || '').toUpperCase();
+      const tsMs = parseEntryTimestampMs(entry.created_at);
+
+      if (
+        pendingTruncated > 0 &&
+        typeUpper === 'GENERIC' &&
+        typeof entry.content === 'string' &&
+        entry.content.includes('Applied edits to ')
+      ) {
+        pendingTruncated -= 1;
+        for (const p of extractAppliedEditPathsFromGeneric(entry.content)) {
+          if (isSubstantiveCodePath(p)) {
+            hasSubstantiveWrite = true;
+            if (tsMs > lastWriteTsMs) lastWriteTsMs = tsMs;
+            if (Number.isFinite(w.spawnStepIndex) && w.spawnStepIndex > lastSpawnStep) {
+              lastSpawnStep = w.spawnStepIndex;
+            }
+            const base = basename(p.replace(/\\/g, '/'));
+            if (base && !fileSet.has(base)) {
+              fileSet.add(base);
+              if (files.length < 5) files.push(base);
+            }
+          }
+        }
+        continue;
+      }
+
+      if (typeUpper !== 'PLANNER_RESPONSE' || !Array.isArray(entry.tool_calls)) continue;
+      for (const tc of entry.tool_calls) {
+        if (!tc || typeof tc !== 'object' || !tc.name) continue;
+        const actions = extractActionsFromToolCall(tc.name, tc.args ?? tc.arguments ?? tc.input);
+        for (const act of actions) {
+          if (act.type === 'truncated_batch_edit') {
+            pendingTruncated += 1;
+          } else if (act.type === 'write' && isSubstantiveCodePath(act.path)) {
+            hasSubstantiveWrite = true;
+            if (tsMs > lastWriteTsMs) lastWriteTsMs = tsMs;
+            if (Number.isFinite(w.spawnStepIndex) && w.spawnStepIndex > lastSpawnStep) {
+              lastSpawnStep = w.spawnStepIndex;
+            }
+            const base = basename(act.path.replace(/\\/g, '/'));
+            if (base && !fileSet.has(base)) {
+              fileSet.add(base);
+              if (files.length < 5) files.push(base);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (!hasSubstantiveWrite) return null;
+  return {
+    hasSubstantiveWrite: true,
+    files,
+    lastWriteTsMs,
+    lastSpawnStep
+  };
+}
+
+function extractActionsFromToolCall(toolName, rawArgs, context = null) {
   const lower = String(toolName || '').trim().toLowerCase();
   const args = parseToolArgsObject(rawArgs);
   const actions = [];
@@ -1121,6 +1450,14 @@ function extractActionsFromToolCall(toolName, rawArgs) {
     return actions;
   }
 
+  if (lower === 'send_message') {
+    const recipient = unwrapString(args.Recipient ?? args.recipient).trim();
+    if (recipient && context?.browserSubagentIds instanceof Set && context.browserSubagentIds.has(recipient)) {
+      actions.push({ type: 'live_tool', label: 'browser 子代理（复用）' });
+    }
+    return actions;
+  }
+
   if (lower === 'call_mcp_tool') {
     const innerTool = unwrapString(args.ToolName ?? args.toolName);
     const innerServer = unwrapString(args.ServerName ?? args.serverName).toLowerCase();
@@ -1161,7 +1498,7 @@ function extractActionsFromToolCall(toolName, rawArgs) {
 /**
  * 分析当前轮 transcript 轨迹，判断是否修改了实质性业务源码以及之后是否完成实机流程验证
  */
-export function analyzeCurrentTurnVerification(entries) {
+export function analyzeCurrentTurnVerification(entries, options = {}) {
   const list = Array.isArray(entries) ? entries : [];
   let lastUserIdx = -1;
   for (let i = list.length - 1; i >= 0; i -= 1) {
@@ -1173,18 +1510,16 @@ export function analyzeCurrentTurnVerification(entries) {
   }
 
   const turnEntries = lastUserIdx >= 0 ? list.slice(lastUserIdx + 1) : list;
+  const browserSubagentIds = options?.browserSubagentIds instanceof Set
+    ? options.browserSubagentIds
+    : new Set(Array.isArray(options?.browserSubagentIds) ? options.browserSubagentIds : []);
+  const toolContext = { browserSubagentIds };
 
   let seq = 0;
-  let lastSubstantiveWrite = null;
+  let lastDirectWrite = null;
   const substantiveFiles = [];
   const substantiveFileSet = new Set();
-
-  let hasBuildOrUnitAfterWrite = false;
-  let hasSecondaryAfterWrite = false;
-  let hasLiveAfterWrite = false;
-  const buildOrUnitSamples = [];
-  const secondarySamples = [];
-  const liveSamples = [];
+  const verifications = [];
   let pendingTruncatedBatchEdits = 0;
 
   for (let i = 0; i < turnEntries.length; i += 1) {
@@ -1192,6 +1527,7 @@ export function analyzeCurrentTurnVerification(entries) {
     if (!entry || typeof entry !== 'object') continue;
     const typeUpper = String(entry.type || '').toUpperCase();
     const stepIndex = Number.isFinite(Number(entry.step_index)) ? Number(entry.step_index) : i;
+    const tsMs = parseEntryTimestampMs(entry.created_at);
 
     // 兜底：仅当上一条 apply_edits 的 edits 参数被截断且未能解析出路径时，
     // 从紧随其后的 GENERIC 返回摘要（Applied edits to N file(s): - <path>: updated）补齐修改文件，
@@ -1207,18 +1543,12 @@ export function analyzeCurrentTurnVerification(entries) {
       for (const p of genericPaths) {
         if (isSubstantiveCodePath(p)) {
           seq += 1;
-          lastSubstantiveWrite = { stepIndex, seq };
+          lastDirectWrite = { stepIndex, seq, tsMs };
           const base = basename(p.replace(/\\/g, '/'));
           if (base && !substantiveFileSet.has(base)) {
             substantiveFileSet.add(base);
             if (substantiveFiles.length < 5) substantiveFiles.push(base);
           }
-          hasBuildOrUnitAfterWrite = false;
-          hasSecondaryAfterWrite = false;
-          hasLiveAfterWrite = false;
-          buildOrUnitSamples.length = 0;
-          secondarySamples.length = 0;
-          liveSamples.length = 0;
         }
       }
       continue;
@@ -1229,7 +1559,7 @@ export function analyzeCurrentTurnVerification(entries) {
     for (let j = 0; j < entry.tool_calls.length; j += 1) {
       const tc = entry.tool_calls[j];
       if (!tc || typeof tc !== 'object' || !tc.name) continue;
-      const actions = extractActionsFromToolCall(tc.name, tc.args ?? tc.arguments ?? tc.input);
+      const actions = extractActionsFromToolCall(tc.name, tc.args ?? tc.arguments ?? tc.input, toolContext);
       for (const act of actions) {
         seq += 1;
         if (act.type === 'truncated_batch_edit') {
@@ -1238,51 +1568,100 @@ export function analyzeCurrentTurnVerification(entries) {
         }
         if (act.type === 'write') {
           if (isSubstantiveCodePath(act.path)) {
-            lastSubstantiveWrite = { stepIndex, seq };
+            lastDirectWrite = { stepIndex, seq, tsMs };
             const base = basename(act.path.replace(/\\/g, '/'));
             if (base && !substantiveFileSet.has(base)) {
               substantiveFileSet.add(base);
               if (substantiveFiles.length < 5) substantiveFiles.push(base);
             }
-            // 新写入业务源码后，此前验证作废，须以最新代码之后的验证为准
-            hasBuildOrUnitAfterWrite = false;
-            hasSecondaryAfterWrite = false;
-            hasLiveAfterWrite = false;
-            buildOrUnitSamples.length = 0;
-            secondarySamples.length = 0;
-            liveSamples.length = 0;
           }
           continue;
         }
 
-        if (!lastSubstantiveWrite) continue;
-
         if (act.type === 'live_tool') {
-          hasLiveAfterWrite = true;
-          if (liveSamples.length < 3 && !liveSamples.includes(act.label)) liveSamples.push(act.label);
+          verifications.push({ kind: 'live', label: act.label, stepIndex, seq, tsMs });
         } else if (act.type === 'command') {
           const kind = classifyShellCommand(act.command);
-          if (kind === 'live') {
-            hasLiveAfterWrite = true;
-            const label = compactCommandLabel(act.command);
-            if (liveSamples.length < 3 && !liveSamples.includes(label)) liveSamples.push(label);
-          } else if (kind === 'secondary') {
-            hasSecondaryAfterWrite = true;
-            const label = compactCommandLabel(act.command);
-            if (secondarySamples.length < 3 && !secondarySamples.includes(label)) secondarySamples.push(label);
-          } else if (kind === 'build_or_unit') {
-            hasBuildOrUnitAfterWrite = true;
-            const label = compactCommandLabel(act.command);
-            if (buildOrUnitSamples.length < 3 && !buildOrUnitSamples.includes(label)) buildOrUnitSamples.push(label);
+          if (kind !== 'ignored') {
+            verifications.push({ kind, label: compactCommandLabel(act.command), stepIndex, seq, tsMs });
           }
         }
       }
     }
   }
 
+  const swarmSummary = options?.swarmWriteSummary?.hasSubstantiveWrite
+    ? options.swarmWriteSummary
+    : null;
+  if (swarmSummary) {
+    for (const f of swarmSummary.files || []) {
+      if (f && !substantiveFileSet.has(f)) {
+        substantiveFileSet.add(f);
+        if (substantiveFiles.length < 5) substantiveFiles.push(f);
+      }
+    }
+  }
+
+  // 合并直接写入与 Swarm worker 写入，确定最新的实质写入锚点
+  let useSwarmAnchor = false;
+  if (swarmSummary) {
+    if (!lastDirectWrite) {
+      useSwarmAnchor = true;
+    } else if (swarmSummary.lastWriteTsMs > 0 && lastDirectWrite.tsMs > 0) {
+      useSwarmAnchor = swarmSummary.lastWriteTsMs > lastDirectWrite.tsMs;
+    } else if (swarmSummary.lastSpawnStep > lastDirectWrite.stepIndex) {
+      useSwarmAnchor = true;
+    }
+  }
+
+  const hasSubstantiveWrite = Boolean(lastDirectWrite || swarmSummary);
+  let writeAnchor = '';
+  if (useSwarmAnchor && swarmSummary) {
+    const anchorToken = swarmSummary.lastWriteTsMs > 0
+      ? Math.floor(swarmSummary.lastWriteTsMs / 1000)
+      : Math.max(0, Number(swarmSummary.lastSpawnStep) || 0);
+    writeAnchor = `swarm_${anchorToken}`;
+  } else if (lastDirectWrite) {
+    writeAnchor = `${lastDirectWrite.stepIndex}_${lastDirectWrite.seq}`;
+  }
+
+  let hasBuildOrUnitAfterWrite = false;
+  let hasSecondaryAfterWrite = false;
+  let hasLiveAfterWrite = false;
+  const buildOrUnitSamples = [];
+  const secondarySamples = [];
+  const liveSamples = [];
+
+  if (hasSubstantiveWrite) {
+    for (const v of verifications) {
+      let isAfter = false;
+      if (useSwarmAnchor && swarmSummary) {
+        if (v.tsMs > 0 && swarmSummary.lastWriteTsMs > 0) {
+          isAfter = v.tsMs >= swarmSummary.lastWriteTsMs;
+        } else {
+          isAfter = v.stepIndex > swarmSummary.lastSpawnStep;
+        }
+      } else if (lastDirectWrite) {
+        isAfter = v.seq > lastDirectWrite.seq;
+      }
+      if (!isAfter) continue;
+
+      if (v.kind === 'live') {
+        hasLiveAfterWrite = true;
+        if (liveSamples.length < 3 && !liveSamples.includes(v.label)) liveSamples.push(v.label);
+      } else if (v.kind === 'secondary') {
+        hasSecondaryAfterWrite = true;
+        if (secondarySamples.length < 3 && !secondarySamples.includes(v.label)) secondarySamples.push(v.label);
+      } else if (v.kind === 'build_or_unit') {
+        hasBuildOrUnitAfterWrite = true;
+        if (buildOrUnitSamples.length < 3 && !buildOrUnitSamples.includes(v.label)) buildOrUnitSamples.push(v.label);
+      }
+    }
+  }
+
   return {
-    hasSubstantiveWrite: Boolean(lastSubstantiveWrite),
-    writeAnchor: lastSubstantiveWrite ? `${lastSubstantiveWrite.stepIndex}_${lastSubstantiveWrite.seq}` : '',
+    hasSubstantiveWrite,
+    writeAnchor,
     substantiveFiles,
     hasBuildOrUnitAfterWrite,
     hasSecondaryAfterWrite,
@@ -1360,7 +1739,28 @@ export function evaluateLiveVerificationStopGate(payload, ctx, { getHierarchy } 
   if (rawEntries.length === 0) return null;
 
   const entries = hydrateTruncatedTurnEntries(rawEntries, transcriptPath);
-  const analysis = analyzeCurrentTurnVerification(entries);
+  const brainConvDir = resolveBrainConversationDir(transcriptPath, conversationId, appDataDir);
+  const subMeta = loadConversationSubagentMeta(brainConvDir);
+
+  let lastUserStepIndex = -1;
+  let lastUserTsMs = 0;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    if (String(entries[i]?.type || '').toUpperCase() === 'USER_INPUT') {
+      lastUserStepIndex = Number.isFinite(Number(entries[i].step_index)) ? Number(entries[i].step_index) : -1;
+      lastUserTsMs = parseEntryTimestampMs(entries[i].created_at);
+      break;
+    }
+  }
+
+  const swarmWriteSummary = inspectSwarmWorkerSubstantiveWrites(brainConvDir, subMeta.workers, {
+    lastUserStepIndex,
+    lastUserTsMs
+  });
+
+  const analysis = analyzeCurrentTurnVerification(entries, {
+    browserSubagentIds: subMeta.browserIds,
+    swarmWriteSummary
+  });
   if (!analysis.hasSubstantiveWrite || analysis.hasLiveAfterWrite) {
     return null;
   }

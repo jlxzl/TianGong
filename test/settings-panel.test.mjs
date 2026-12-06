@@ -389,8 +389,10 @@ function createMockDomSandbox() {
       if (child.parentNode) child.remove();
       child.parentNode = this;
       this.children.push(child);
-      if (this.tagName === 'SELECT' && child.tagName === 'OPTION' && !this.value) {
-        this.value = child.value;
+      if (this.tagName === 'SELECT' && child.tagName === 'OPTION') {
+        if (this.options.length === 1 || child.hasAttribute('selected')) {
+          this.value = child.value;
+        }
       }
       return child;
     }
@@ -676,7 +678,7 @@ async function mountPanelInMockSandbox({ initialSettings, callHostImpl }) {
 }
 
 test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、编码安全及 CSS 规则校验', async () => {
-  const checkedFiles = ['src/ui/index.html', 'src/ui/app.ts', 'src/ui/styles.css'];
+  const checkedFiles = ['src/ui/index.html', 'src/ui/app.ts', 'src/ui/quota-history-view.ts', 'src/ui/styles.css'];
   for (const rel of checkedFiles) {
     const buf = readFileSync(join(ROOT_DIR, rel));
     assert.notDeepEqual([...buf.subarray(0, 3)], [0xef, 0xbb, 0xbf], `${rel} 不得带 UTF-8 BOM`);
@@ -1051,6 +1053,7 @@ test('v2.38.0 适配: 账号邮箱隐私联动（auto / mask / show）零明文�
       accounts: [secretEmailA, secretEmailB],
       cycles: [
         {
+          cycleKey: `${secretEmailA}::gemini-5h@${Date.now() + 3600_000}`,
           id: 'c1',
           accountEmail: secretEmailA,
           window: '5h',
@@ -1068,6 +1071,7 @@ test('v2.38.0 适配: 账号邮箱隐私联动（auto / mask / show）零明文�
           remainingUsd: 2.72
         },
         {
+          cycleKey: `${secretEmailB}::gemini-weekly@${Date.now() - 3600_000}`,
           id: 'c2',
           accountEmail: secretEmailB,
           window: 'weekly',
@@ -1140,8 +1144,13 @@ test('v2.38.0 适配: 账号邮箱隐私联动（auto / mask / show）零明文�
           if (!n) return;
           if (n.textContent) parts.push(String(n.textContent));
           if (typeof n.getAttribute === 'function') {
-            for (const attr of ['title', 'value']) {
+            for (const attr of ['title', 'value', 'data-cycle-key', 'data-cycle-row', 'aria-label']) {
               const v = n.getAttribute(attr);
+              if (v) parts.push(String(v));
+            }
+          }
+          if (n.attributes instanceof Map) {
+            for (const v of n.attributes.values()) {
               if (v) parts.push(String(v));
             }
           }
@@ -1165,7 +1174,11 @@ test('v2.38.0 适配: 账号邮箱隐私联动（auto / mask / show）零明文�
       // 在隐私隐藏态下仍可按脱敏下拉选项准确筛选单账号周期
       acctSelect.value = '__acct_idx_1';
       acctSelect.dispatch('change');
-      assert.equal(historyBody.children.length, 1);
+      assert.equal(
+        historyBody.querySelectorAll('tr.qh-row').length,
+        1,
+        `筛选 __acct_idx_1 后应显示 1 条真实周期行，实际：opts=${JSON.stringify(acctSelect.options.map((o) => [o.value, o.textContent]))} win=${JSON.stringify(sr.getElementById('quota-history-window').value)} html=${dumpVisibleAndAttrs(historyBody)}`
+      );
 
       // 2) 手动切到 show -> 恢复显示真实邮箱，且同步保存设置与豁免开关
       privacySel.value = 'show';
@@ -1176,14 +1189,566 @@ test('v2.38.0 适配: 账号邮箱隐私联动（auto / mask / show）零明文�
       assert.equal(saved.modules.insights.accountEmailPrivacy, 'show');
       assert.equal(saved.modules.quotaGuard.cacheProtection.exemptAutomationColdStart, false);
       assert.ok(quotaBadges.textContent.includes(secretEmailA));
+      assert.ok(
+        dumpVisibleAndAttrs(historyBody).includes(secretEmailB),
+        `切到 show 并保存后历史表格必须立刻恢复显示真实邮箱，实际：${dumpVisibleAndAttrs(historyBody)}`
+      );
+      assert.ok(
+        dumpVisibleAndAttrs(acctSelect).includes(secretEmailA),
+        `切到 show 并保存后账号筛选器必须立刻恢复显示真实邮箱，实际：${dumpVisibleAndAttrs(acctSelect)}`
+      );
 
-      // 3) 切到 mask -> 即便宿主未隐藏也强制脱敏
+      // 3) 切到 mask -> 即便宿主未隐藏也强制脱敏（顶栏、筛选器与历史表格三处同步清零）
       session.panel.setHostHideEmail(false);
       privacySel.value = 'mask';
       privacySel.dispatch('change');
       await waitFor(() => loadSettings({ dataDir }).modules.insights.accountEmailPrivacy === 'mask');
-      assert.equal(dumpVisibleAndAttrs(quotaBadges).includes(secretEmailA), false);
-      assert.equal(dumpVisibleAndAttrs(historyBody).includes(secretEmailB), false);
+      const remaskedDump = [
+        dumpVisibleAndAttrs(quotaBadges),
+        dumpVisibleAndAttrs(acctSelect),
+        dumpVisibleAndAttrs(historyBody)
+      ].join('\n');
+      assert.equal(remaskedDump.includes(secretEmailA), false, '切到 mask 后不得残留当前账号明文邮箱');
+      assert.equal(remaskedDump.includes(secretEmailB), false, '切到 mask 后不得残留历史账号明文邮箱');
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('额度周期与校准视图: 驾驶舱浅样本历史基线估算、池/范围/空转筛选、按需轨迹展开与实时广播不弹回', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-qh-ui-'));
+  try {
+    const now = Date.parse('2026-12-06T12:00:00Z');
+    const history30d = {
+      available: true,
+      engine: 'sqlite',
+      rangeDays: 30,
+      hotRetentionDays: 400,
+      accounts: ['user@example.com'],
+      storageStats: { engine: 'sqlite', hotRetentionDays: 400, hotRows: 5, archiveYears: [2025], queriedArchiveYears: [] },
+      cycles: [
+        // 当前活跃浅样本（仅用 1.5%，应自动按历史基线估算剩余价值）
+        {
+          cycleKey: 'k-act-5h',
+          id: 'user@example.com::gemini-5h',
+          accountEmail: 'user@example.com',
+          poolKey: 'gemini',
+          bucketId: 'gemini-5h',
+          window: '5h',
+          active: true,
+          fresh: true,
+          fraction: 0.985,
+          remainingPct: 98.5,
+          usedPct: 1.5,
+          cycleStartMs: now - 30 * 60_000,
+          resetTimeMs: now + 4.5 * 3600_000,
+          lastAt: now - 60_000,
+          checkpointCount: 2,
+          observedCostUsd: 6,
+          observedRequests: 20,
+          observedTokens: 12_000_000,
+          estimateUsd: 400,
+          usdPerPct: 4,
+          remainingUsd: 394,
+          confidence: 'low'
+        },
+        // 历史深度样本 1 & 2（~$550 满池基线）
+        {
+          cycleKey: 'k-hist-1',
+          id: 'user@example.com::gemini-5h',
+          accountEmail: 'user@example.com',
+          poolKey: 'gemini',
+          bucketId: 'gemini-5h',
+          window: '5h',
+          active: false,
+          fresh: false,
+          fraction: 0.8,
+          remainingPct: 80,
+          usedPct: 20,
+          cycleStartMs: now - 24 * 3600_000,
+          resetTimeMs: now - 19 * 3600_000,
+          lastAt: now - 20 * 3600_000,
+          checkpointCount: 8,
+          observedCostUsd: 110,
+          observedRequests: 150,
+          observedTokens: 250_000_000,
+          estimateUsd: 550,
+          usdPerPct: 5.5,
+          remainingUsd: 440,
+          confidence: 'high',
+          reboundCount: 4
+        },
+        {
+          cycleKey: 'k-hist-2',
+          id: 'user@example.com::gemini-5h',
+          accountEmail: 'user@example.com',
+          poolKey: 'gemini',
+          bucketId: 'gemini-5h',
+          window: '5h',
+          active: false,
+          fresh: false,
+          fraction: 0.82,
+          remainingPct: 82,
+          usedPct: 18,
+          cycleStartMs: now - 48 * 3600_000,
+          resetTimeMs: now - 43 * 3600_000,
+          lastAt: now - 44 * 3600_000,
+          checkpointCount: 6,
+          observedCostUsd: 100.8,
+          observedRequests: 120,
+          observedTokens: 210_000_000,
+          estimateUsd: 560,
+          usdPerPct: 5.6,
+          remainingUsd: 459.2,
+          confidence: 'high'
+        },
+        // 0% 空转记录（默认应被隐藏）
+        {
+          cycleKey: 'k-idle-0',
+          id: 'user@example.com::gemini-5h',
+          accountEmail: 'user@example.com',
+          poolKey: 'gemini',
+          bucketId: 'gemini-5h',
+          window: '5h',
+          active: false,
+          fresh: false,
+          fraction: 1,
+          remainingPct: 100,
+          usedPct: 0,
+          cycleStartMs: now - 72 * 3600_000,
+          resetTimeMs: now - 67 * 3600_000,
+          lastAt: now - 67 * 3600_000,
+          checkpointCount: 1,
+          observedCostUsd: 0,
+          observedRequests: 0,
+          isIdle: true
+        },
+        // 3P 池记录（默认 Gemini 池下应隐藏，切到 3P 池可见）
+        {
+          cycleKey: 'k-3p-1',
+          id: 'user@example.com::3p-5h',
+          accountEmail: 'user@example.com',
+          poolKey: '3p',
+          bucketId: '3p-5h',
+          window: '5h',
+          active: true,
+          fresh: true,
+          fraction: 0.9,
+          remainingPct: 90,
+          usedPct: 10,
+          cycleStartMs: now - 3600_000,
+          resetTimeMs: now + 4 * 3600_000,
+          lastAt: now - 60_000,
+          checkpointCount: 3,
+          observedCostUsd: 20,
+          observedRequests: 30,
+          estimateUsd: 200,
+          usdPerPct: 2,
+          remainingUsd: 180,
+          confidence: 'high'
+        }
+      ]
+    };
+
+    const history365d = {
+      ...history30d,
+      rangeDays: 365,
+      cycles: [
+        ...history30d.cycles,
+        {
+          ...history30d.cycles[1],
+          cycleKey: 'k-hist-old',
+          lastAt: now - 200 * 24 * 3600_000,
+          resetTimeMs: now - 200 * 24 * 3600_000 + 5 * 3600_000
+        }
+      ]
+    };
+
+    let actDetailCalls = 0;
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.12.1',
+            settings: loadSettings({ dataDir }),
+            hostPrivacy: { hideAccountEmail: false, detected: false, source: '' },
+            quota: { available: true, accountEmail: 'user@example.com', fiveHour: history30d.cycles[0], weekly: null },
+            quotaHistory: history30d,
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.12.1' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'panel.getQuotaHistory') {
+          return params?.rangeDays === 365 ? history365d : history30d;
+        }
+        if (method === 'panel.getQuotaCycleDetail') {
+          if (params?.cycleKey === 'k-act-5h') {
+            actDetailCalls += 1;
+            const checkpoints = actDetailCalls === 1
+              ? [
+                { atMs: now - 30 * 60_000, fraction: 1.0, observedCost: 0, observedRequests: 0, observedTokens: 0 },
+                { atMs: now - 60_000, fraction: 0.985, observedCost: 6, observedRequests: 20, observedTokens: 12_000_000 }
+              ]
+              : [
+                { atMs: now - 30 * 60_000, fraction: 1.0, observedCost: 0, observedRequests: 0, observedTokens: 0 },
+                { atMs: now - 10 * 60_000, fraction: 0.985, observedCost: 6, observedRequests: 20, observedTokens: 12_000_000 },
+                { atMs: now, fraction: 0.96, observedCost: 22, observedRequests: 60, observedTokens: 45_000_000 }
+              ];
+            return {
+              available: true,
+              cycleKey: 'k-act-5h',
+              cycle: { ...history30d.cycles[0], checkpointCount: checkpoints.length },
+              checkpoints
+            };
+          }
+          return {
+            available: true,
+            cycleKey: params?.cycleKey,
+            cycle: history30d.cycles[1],
+            checkpoints: [
+              { atMs: now - 24 * 3600_000, fraction: 1.0, observedCost: 0, observedRequests: 0, observedTokens: 0 },
+              { atMs: now - 22 * 3600_000, fraction: 0.9, observedCost: 55, observedRequests: 75, observedTokens: 120_000_000 },
+              { atMs: now - 20 * 3600_000, fraction: 0.8, observedCost: 110, observedRequests: 150, observedTokens: 250_000_000 }
+            ]
+          };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      const cockpit = sr.getElementById('quota-cockpit-grid');
+      const healthKpis = sr.getElementById('quota-health-kpis');
+      const trendChart = sr.getElementById('quota-trend-chart');
+      const tbody = sr.getElementById('quota-history-tbody');
+      const hideIdleEl = sr.getElementById('quota-history-hide-idle');
+
+      // 1) 默认选中 Gemini 池 + 隐藏 0% 空转 -> 展示 3 条非空转 Gemini 周期
+      assert.equal(tbody.children.length, 3, '默认应仅显示 3 条非空转 Gemini 周期');
+      assert.match(cockpit.textContent, /按历史基线估算/, '浅样本（<3%）当前周期应明确提示按历史基线估算剩余价值');
+      assert.match(healthKpis.textContent, /基本稳定/);
+      assert.ok(trendChart.querySelectorAll('svg').length === 1, '应渲染原生 SVG 跨周期价值趋势图');
+
+      // 2) 取消勾选隐藏空转 -> 显示 4 条 Gemini 周期
+      hideIdleEl.checked = false;
+      hideIdleEl.dispatch('change');
+      assert.equal(tbody.children.length, 4);
+
+      // 3) 点击 3P 池切换 -> 仅显示 1 条 3P 周期
+      const pool3pBtn = sr.getElementById('quota-history-pool-group').querySelectorAll('button[data-pool]').find((b) => b.getAttribute('data-pool') === '3p');
+      pool3pBtn.dispatch('click');
+      assert.equal(tbody.children.length, 1);
+
+      // 切回 Gemini 池并重新勾选隐藏空转
+      const poolGeminiBtn = sr.getElementById('quota-history-pool-group').querySelectorAll('button[data-pool]').find((b) => b.getAttribute('data-pool') === 'gemini');
+      poolGeminiBtn.dispatch('click');
+      hideIdleEl.checked = true;
+      hideIdleEl.dispatch('change');
+      assert.equal(tbody.children.length, 3);
+
+      // 4) 点击「轨迹」按需调用 panel.getQuotaCycleDetail 并插入详情行（含双曲线 SVG）
+      const expandBtn = tbody.querySelectorAll('button.qh-expand-btn')[1];
+      expandBtn.dispatch('click');
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'panel.getQuotaCycleDetail'));
+      await waitFor(() => tbody.querySelectorAll('tr.qh-detail-row').length === 1 && tbody.querySelectorAll('svg.qh-detail-svg').length === 1);
+      assert.equal(tbody.children.length, 4, '展开 1 行后应为 3 数据行 + 1 轨迹详情行');
+
+      // 5) 切换时间范围到「1 年」调用 panel.getQuotaHistory({ rangeDays: 365 }) 并等待 1 年数据落表
+      const range1yBtn = sr.getElementById('quota-history-range-group').querySelectorAll('button[data-range]').find((b) => b.getAttribute('data-range') === '365');
+      range1yBtn.dispatch('click');
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'panel.getQuotaHistory' && c.params?.rangeDays === 365));
+      await waitFor(() => sr.getElementById('quota-history-heading').textContent.includes('近 1 年') && tbody.querySelectorAll('tr.qh-row').length === 4);
+
+      // 6) 展开活跃周期（k-act-5h）后，依次收到后台 30 天 quota-updated 广播与手动 panel.refresh()，
+      //    视图均须维持 365 天不回退，且活跃展开行自动重新拉取新轨迹点并保留 2 行双曲线 SVG
+      const actExpandBtn = tbody.querySelectorAll('button.qh-expand-btn')[0];
+      actExpandBtn.dispatch('click');
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'panel.getQuotaCycleDetail' && c.params?.cycleKey === 'k-act-5h'));
+      await waitFor(() => tbody.querySelectorAll('tr.qh-detail-row').length === 2 && tbody.querySelectorAll('svg.qh-detail-svg').length === 2);
+      assert.equal(tbody.children[0].getAttribute('data-cycle-row'), 'row-0');
+      assert.equal(tbody.children[1].classList.contains('qh-detail-row'), true, '活跃行紧邻下方应为对应轨迹详情行');
+      assert.equal(tbody.children[1].querySelectorAll('svg.qh-detail-svg').length, 1);
+      assert.ok(tbody.children[1].textContent.includes('98.50%'));
+      assert.equal(tbody.children[1].textContent.includes('96.00%'), false);
+
+      const prev365Calls = session.rpcCalls.filter((c) => c.method === 'panel.getQuotaHistory' && c.params?.rangeDays === 365).length;
+      const prevActDetailCalls = session.rpcCalls.filter((c) => c.method === 'panel.getQuotaCycleDetail' && c.params?.cycleKey === 'k-act-5h').length;
+      session.panel.updateQuota({
+        available: true,
+        accountEmail: 'user@example.com',
+        fiveHour: history30d.cycles[0],
+        weekly: null,
+        history: history30d
+      });
+      await waitFor(() => session.rpcCalls.filter((c) => c.method === 'panel.getQuotaHistory' && c.params?.rangeDays === 365).length > prev365Calls);
+      await waitFor(() => session.rpcCalls.filter((c) => c.method === 'panel.getQuotaCycleDetail' && c.params?.cycleKey === 'k-act-5h').length > prevActDetailCalls);
+      await waitFor(() => tbody.children[1]?.textContent?.includes('96.00%'));
+      assert.ok(sr.getElementById('quota-history-heading').textContent.includes('近 1 年'), '后台 30 天广播不得打断 1 年视图');
+      assert.equal(tbody.querySelectorAll('tr.qh-detail-row').length, 2, '实时广播后两条已展开详情行均须保留');
+      assert.equal(tbody.querySelectorAll('svg.qh-detail-svg').length, 2, '实时广播后两条已展开周期的轨迹 SVG 均不得消失');
+      assert.equal(tbody.children[1].querySelectorAll('svg.qh-detail-svg').length, 1);
+      assert.ok(tbody.children[1].textContent.includes('$22.00'), '活跃展开行必须刷新出最新采样点消费明细');
+
+      // 7) 点击顶栏刷新（panel.getState 返回 30 天切片）同样维持 1 年跨度不静默覆盖
+      const beforeRefresh365 = session.rpcCalls.filter((c) => c.method === 'panel.getQuotaHistory' && c.params?.rangeDays === 365).length;
+      await session.panel.refresh();
+      await waitFor(() => session.rpcCalls.filter((c) => c.method === 'panel.getQuotaHistory' && c.params?.rangeDays === 365).length > beforeRefresh365);
+      assert.ok(sr.getElementById('quota-history-heading').textContent.includes('近 1 年'), 'refresh 后仍须保持 1 年视图');
+      assert.equal(tbody.querySelectorAll('tr.qh-row').length, 4, 'refresh 后 1 年视图数据行数不得被 30 天切片静默覆盖');
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('额度周期与校准视图 Major-2 回归: 重拉失败保底多账号脱敏映射 + 明细乱序响应防护 + 活跃转归档刷新', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-qh-m2-'));
+  try {
+    const now = Date.parse('2026-12-06T12:00:00Z');
+    const acctA = 'alice.m2@example.com';
+    const acctB = 'bob.m2@example.com';
+
+    const makeActCycle = (overrides = {}) => ({
+      cycleKey: 'k-m2-act',
+      id: `${acctA}::gemini-5h`,
+      accountEmail: acctA,
+      poolKey: 'gemini',
+      bucketId: 'gemini-5h',
+      window: '5h',
+      active: true,
+      fresh: true,
+      fraction: 0.95,
+      remainingPct: 95,
+      usedPct: 5,
+      cycleStartMs: now - 3600_000,
+      resetTimeMs: now + 4 * 3600_000,
+      lastAt: now - 60_000,
+      checkpointCount: 2,
+      observedCostUsd: 27.5,
+      observedRequests: 30,
+      observedTokens: 50_000_000,
+      estimateUsd: 550,
+      usdPerPct: 5.5,
+      remainingUsd: 522.5,
+      confidence: 'medium',
+      ...overrides
+    });
+
+    const histCycleB = {
+      cycleKey: 'k-m2-b',
+      id: `${acctB}::gemini-5h`,
+      accountEmail: acctB,
+      poolKey: 'gemini',
+      bucketId: 'gemini-5h',
+      window: '5h',
+      active: false,
+      fresh: false,
+      fraction: 0.8,
+      remainingPct: 80,
+      usedPct: 20,
+      cycleStartMs: now - 120 * 24 * 3600_000,
+      resetTimeMs: now - 120 * 24 * 3600_000 + 5 * 3600_000,
+      lastAt: now - 120 * 24 * 3600_000 + 2 * 3600_000,
+      checkpointCount: 4,
+      observedCostUsd: 110,
+      observedRequests: 90,
+      observedTokens: 200_000_000,
+      estimateUsd: 550,
+      usdPerPct: 5.5,
+      remainingUsd: 440,
+      confidence: 'high'
+    };
+
+    const history30dOnlyA = {
+      available: true,
+      engine: 'sqlite',
+      rangeDays: 30,
+      hotRetentionDays: 400,
+      accounts: [acctA],
+      storageStats: { engine: 'sqlite', hotRetentionDays: 400, hotRows: 1, archiveYears: [], queriedArchiveYears: [] },
+      cycles: [makeActCycle()]
+    };
+
+    let current365Act = makeActCycle();
+    let fail365 = false;
+    let detailCallIdx = 0;
+    let resolveSlowReq1 = null;
+
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.12.1',
+            settings: loadSettings({ dataDir }),
+            hostPrivacy: { hideAccountEmail: true, detected: true, source: 'config.json' },
+            quota: { available: true, accountEmail: acctA, fiveHour: current365Act, weekly: null },
+            quotaHistory: history30dOnlyA,
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.12.1' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'panel.getQuotaHistory') {
+          if (params?.rangeDays === 365) {
+            if (fail365) throw new Error('rpc timeout');
+            return {
+              available: true,
+              engine: 'sqlite',
+              rangeDays: 365,
+              hotRetentionDays: 400,
+              accounts: [acctA, acctB],
+              storageStats: { engine: 'sqlite', hotRetentionDays: 400, hotRows: 2, archiveYears: [], queriedArchiveYears: [] },
+              cycles: [current365Act, histCycleB]
+            };
+          }
+          return history30dOnlyA;
+        }
+        if (method === 'panel.getQuotaCycleDetail') {
+          detailCallIdx += 1;
+          const callNo = detailCallIdx;
+          if (callNo === 1) {
+            // 故意挂起第 1 次慢响应（旧 2 点 98.50%）
+            return await new Promise((resolve) => {
+              resolveSlowReq1 = () => resolve({
+                available: true,
+                cycleKey: 'k-m2-act',
+                cycle: makeActCycle({ checkpointCount: 2 }),
+                checkpoints: [
+                  { atMs: now - 3600_000, fraction: 1.0, observedCost: 0, observedRequests: 0, observedTokens: 0 },
+                  { atMs: now - 30 * 60_000, fraction: 0.985, observedCost: 8.25, observedRequests: 10, observedTokens: 15_000_000 }
+                ]
+              });
+            });
+          }
+          if (callNo === 2) {
+            // 第 2 次新响应立刻返回 3 点（终值 95.00% / $27.50）
+            return {
+              available: true,
+              cycleKey: 'k-m2-act',
+              cycle: makeActCycle({ checkpointCount: 3 }),
+              checkpoints: [
+                { atMs: now - 3600_000, fraction: 1.0, observedCost: 0, observedRequests: 0, observedTokens: 0 },
+                { atMs: now - 20 * 60_000, fraction: 0.97, observedCost: 16.5, observedRequests: 20, observedTokens: 30_000_000 },
+                { atMs: now - 60_000, fraction: 0.95, observedCost: 27.5, observedRequests: 30, observedTokens: 50_000_000 }
+              ]
+            };
+          }
+          // 第 3 次：周期归档后的完整 4 点（终值 88.00% / $66.00）
+          return {
+            available: true,
+            cycleKey: 'k-m2-act',
+            cycle: makeActCycle({ active: false, fresh: false, fraction: 0.88, remainingPct: 88, usedPct: 12, checkpointCount: 4, lastAt: now + 60_000 }),
+            checkpoints: [
+              { atMs: now - 3600_000, fraction: 1.0, observedCost: 0, observedRequests: 0, observedTokens: 0 },
+              { atMs: now - 20 * 60_000, fraction: 0.97, observedCost: 16.5, observedRequests: 20, observedTokens: 30_000_000 },
+              { atMs: now - 60_000, fraction: 0.95, observedCost: 27.5, observedRequests: 30, observedTokens: 50_000_000 },
+              { atMs: now + 60_000, fraction: 0.88, observedCost: 66, observedRequests: 75, observedTokens: 120_000_000 }
+            ]
+          };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      const quotaBadges = sr.getElementById('quota-badges');
+      const acctSelect = sr.getElementById('quota-history-account');
+      const tbody = sr.getElementById('quota-history-tbody');
+      const range1yBtn = sr.getElementById('quota-history-range-group').querySelectorAll('button[data-range]').find((b) => b.getAttribute('data-range') === '365');
+
+      // (a) 切到 365 天加载 2 个脱敏账号 -> 令 365 天重拉失败后收到仅 1 账号的 30 天广播
+      range1yBtn.dispatch('click');
+      await waitFor(() => acctSelect.options.length === 3 && tbody.querySelectorAll('tr.qh-row').length === 2);
+
+      fail365 = true;
+      const beforeFailCalls = session.rpcCalls.filter((c) => c.method === 'panel.getQuotaHistory' && c.params?.rangeDays === 365).length;
+      session.panel.updateQuota({
+        available: true,
+        accountEmail: acctA,
+        fiveHour: current365Act,
+        weekly: null,
+        history: history30dOnlyA
+      });
+      await waitFor(() => session.rpcCalls.filter((c) => c.method === 'panel.getQuotaHistory' && c.params?.rangeDays === 365).length > beforeFailCalls);
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.ok(sr.getElementById('quota-history-heading').textContent.includes('近 1 年'));
+      assert.equal(acctSelect.options.length, 3, '365 天重拉失败后，不得因 30 天广播覆盖而丢失第二账号脱敏选项');
+      assert.equal(tbody.querySelectorAll('tr.qh-row').length, 2, '365 天重拉失败后，视图必须保留原有双账号行');
+      assert.equal(acctSelect.textContent.includes(acctA) || acctSelect.textContent.includes(acctB), false, '隐私态下不得泄露明文邮箱');
+      assert.ok(
+        tbody.textContent.includes('账号 1') && tbody.textContent.includes('账号 2'),
+        '365 天重拉失败后，历史表格脱敏别名必须保持 账号 1 / 账号 2，不得因 currentQuotaHistory 被 30 天广播覆写而退化为 已隐藏'
+      );
+      assert.ok(
+        quotaBadges.textContent.includes('账号 1'),
+        '365 天重拉失败后，顶栏账号徽章必须保持多账号脱敏编号 账号 1'
+      );
+
+      // (b) 明细乱序响应防护：先展开触发慢 req1，再由新广播触发快 req2（3 点 95.00%），最后释放慢 req1（2 点 98.50%）
+      fail365 = false;
+      tbody.querySelectorAll('button.qh-expand-btn')[0].dispatch('click');
+      await waitFor(() => typeof resolveSlowReq1 === 'function');
+
+      current365Act = makeActCycle({ checkpointCount: 3 });
+      session.panel.updateQuota({
+        available: true,
+        accountEmail: acctA,
+        fiveHour: current365Act,
+        weekly: null,
+        history: history30dOnlyA
+      });
+      await waitFor(() => tbody.children[1]?.textContent?.includes('95.00%'));
+
+      // 此时迟到的旧 req1 才返回，绝不得回写覆盖较新的 3 点结果
+      resolveSlowReq1();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.ok(tbody.children[1].textContent.includes('95.00%'), '较新的 3 点轨迹不得被迟到旧响应覆盖');
+      assert.equal(tbody.children[1].textContent.includes('98.50%'), false, '迟到旧响应的 98.50% 不得回写进 DOM');
+
+      // (c) 已展开活跃周期切换为 active=false 且 checkpointCount 增加 -> 必须自动刷新拉取归档终态轨迹
+      const beforeArchiveDetailCalls = detailCallIdx;
+      current365Act = makeActCycle({
+        active: false,
+        fresh: false,
+        fraction: 0.88,
+        remainingPct: 88,
+        usedPct: 12,
+        checkpointCount: 4,
+        lastAt: now + 60_000
+      });
+      session.panel.updateQuota({
+        available: true,
+        accountEmail: acctA,
+        fiveHour: current365Act,
+        weekly: null,
+        history: history30dOnlyA
+      });
+      await waitFor(() => detailCallIdx > beforeArchiveDetailCalls);
+      await waitFor(() => tbody.children[1]?.textContent?.includes('88.00%'));
+      assert.ok(tbody.children[1].textContent.includes('$66.00'), '活跃周期转归档后已展开详情行必须刷新出终态采样点');
     } finally {
       session.panel.unmount();
     }

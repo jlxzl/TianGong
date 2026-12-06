@@ -144,9 +144,9 @@ test('cache-monitor: 精准区分长闲置/重启/压缩失效 与 同模型短�
   const min = 60 * 1000;
 
   try {
-    // 1. 长闲置（20 分钟 >= 15 分钟）掉 0 -> idleOrRestartDrops，不写异常
+    // 1. 长闲置（11 分钟 >= 10 分钟默认 TTL）掉 0 -> idleOrRestartDrops，不写异常
     env.writeConvDb('conv-idle-drop', [
-      { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 60000, cacheReadTokens: 0, stepIndex: 2, ts: now - 30 * min },
+      { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 60000, cacheReadTokens: 0, stepIndex: 2, ts: now - 21 * min },
       { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 65000, cacheReadTokens: 0, stepIndex: 5, ts: now - 10 * min }
     ]);
 

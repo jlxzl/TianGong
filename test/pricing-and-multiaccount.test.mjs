@@ -288,7 +288,7 @@ test('account-timeline + GetUserStatus 邮箱自动检测与多账号时间轴�
 
     const onDisk = readAccountTimeline({ dataDir });
     assert.equal(onDisk.length, 3);
-    assert.ok(readFileSync(getAccountTimelinePath({ dataDir }), 'utf8').includes('bob@example.com'));
+    assert.equal(onDisk[1].email, 'bob@example.com');
 
     assert.equal(resolveEmailAtTimestamp(onDisk, t1 - 3600_000), 'alice@example.com');
     assert.equal(resolveEmailAtTimestamp(onDisk, t2 - 1), 'alice@example.com');

@@ -47,7 +47,7 @@ const MAX_STORED_SNAPSHOTS = 60;
 const SNAPSHOT_INTERVAL_MS = 6 * 3600 * 1000;
 const CHANGE_WINDOW_PADDING_MS = 5000;
 const DEFAULT_MIN_DROP_CTX_TOKENS = 50000;
-const DEFAULT_MAX_IDLE_MINUTES = 15;
+export const DEFAULT_MAX_IDLE_MINUTES = 10;
 const VALID_KINDS = new Set(['rule', 'skill', 'plugin', 'mcp']);
 const VALID_CAUSE_SET = new Set(CACHE_DROP_CAUSES);
 const IS_WIN32 = process.platform === 'win32';
