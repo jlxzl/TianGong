@@ -1,5 +1,12 @@
 # 更新日志（Changelog）
 
+## v0.13.1（2026-12-06）
+
+### 修复旧版客户端（`<=v0.12.1`）一键热更新触发 `Maximum call stack size exceeded` 的兼容问题
+- **消除 `esbuild` 宏重复内联（`dist/sidecar.mjs` 瘦身近 1 MB）**：修复 `src/sidecar/cdp-bridge.mjs`（以及 `sidebar-panel.js`、`session-tabs.js`）中对 `__TIANGONG_*__` 构建宏的多次引用——此前在非压缩打包下 3 份前端内联脚本各被展开 3 遍，导致 `v0.13.0` 的 `dist/sidecar.mjs` 达到 `2.95 MB`（Base64 `3.93 MB`），在旧版 `<=v0.12.1` 客户端执行老回溯 Base64 正则校验时触发 V8 `Maximum call stack size exceeded`。改为单点 `try/catch` 引用后，`dist/sidecar.mjs` 降至 `1.97 MB`（Base64 `2.63 MB`，比 `v0.12.1` 更小 `1.07 MB`），旧版客户端可直接无痛热更升级，并同步获得无回溯 O(N) 校验器永久杜绝该问题。
+- **补齐旧版热更兼容回归门禁**：在 `test/quota-calibration-and-store.test.mjs` 新增对真实构建产物 `dist/sidecar.mjs` 单份内联与旧版正则栈上限的自动校验，防止后续版本再次引入体积回退。
+- **零新增缓存敏感改动**：本次补丁本身未触及 `rules/AGENTS.md`、技能 frontmatter、`mcp_config.json` 或 MCP 对外工具清单；从 `v0.12.1` 跨版本升级时会按正常热更新流程一并同步 `v0.13.0` 全部新能力（冷热分库 SQLite 额度存储、无偏校准与三层诊断视图等）。
+
 ## v0.13.0（2026-12-06）
 
 ### 重构「用量洞察 › 额度周期与校准」：无偏校准引擎与三层诊断视图

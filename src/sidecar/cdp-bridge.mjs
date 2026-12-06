@@ -71,7 +71,7 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.13.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.13.1';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 3500;
@@ -103,8 +103,11 @@ function serializeForJs(value) {
  * 读取概览面板客户端注入源码（优先构建期内联常量，未定义时回退读取同目录源文件）
  */
 export function loadOverviewClientSource() {
-  if (typeof __TIANGONG_OVERVIEW_CLIENT_SOURCE__ === 'string' && __TIANGONG_OVERVIEW_CLIENT_SOURCE__) {
-    return __TIANGONG_OVERVIEW_CLIENT_SOURCE__;
+  try {
+    const inlined = __TIANGONG_OVERVIEW_CLIENT_SOURCE__;
+    if (typeof inlined === 'string' && inlined) return inlined;
+  } catch {
+    // 源码直跑模式回退读取同目录文件
   }
   return readFileSync(new URL('./overview-client.js', import.meta.url), 'utf8');
 }
@@ -127,8 +130,11 @@ function readFirstExistingSource(relativePaths) {
  * 读取左侧栏原生入口与主面板客户端注入源码（优先构建期内联常量，未定义时按需回退读取构建产物）
  */
 export function loadSidebarPanelSource() {
-  if (typeof __TIANGONG_SIDEBAR_PANEL_SOURCE__ === 'string' && __TIANGONG_SIDEBAR_PANEL_SOURCE__) {
-    return __TIANGONG_SIDEBAR_PANEL_SOURCE__;
+  try {
+    const inlined = __TIANGONG_SIDEBAR_PANEL_SOURCE__;
+    if (typeof inlined === 'string' && inlined) return inlined;
+  } catch {
+    // 源码直跑模式回退读取构建产物
   }
   return readFirstExistingSource(['../../dist/sidebar-panel.js', './sidebar-panel.js']);
 }
@@ -137,8 +143,11 @@ export function loadSidebarPanelSource() {
  * 读取会话顶部三 Tab 客户端注入源码（优先构建期内联常量，未定义时按需回退读取构建产物）
  */
 export function loadSessionTabsSource() {
-  if (typeof __TIANGONG_SESSION_TABS_SOURCE__ === 'string' && __TIANGONG_SESSION_TABS_SOURCE__) {
-    return __TIANGONG_SESSION_TABS_SOURCE__;
+  try {
+    const inlined = __TIANGONG_SESSION_TABS_SOURCE__;
+    if (typeof inlined === 'string' && inlined) return inlined;
+  } catch {
+    // 源码直跑模式回退读取构建产物
   }
   return readFirstExistingSource(['../../dist/session-tabs.js', './session-tabs.js']);
 }

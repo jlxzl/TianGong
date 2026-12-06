@@ -35,12 +35,20 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     }
   }
 
-  const LOGO_AST = typeof __TIANGONG_LOGO_AST__ !== 'undefined'
-    ? __TIANGONG_LOGO_AST__
-    : null;
-  const SESSION_VIEWS_CSS = typeof __TIANGONG_SESSION_VIEWS_CSS__ === 'string'
-    ? __TIANGONG_SESSION_VIEWS_CSS__
-    : '';
+  let LOGO_AST = null;
+  try {
+    const rawLogo = __TIANGONG_LOGO_AST__;
+    if (rawLogo !== undefined) LOGO_AST = rawLogo;
+  } catch {
+    LOGO_AST = null;
+  }
+  let SESSION_VIEWS_CSS = '';
+  try {
+    const rawCss = __TIANGONG_SESSION_VIEWS_CSS__;
+    if (typeof rawCss === 'string') SESSION_VIEWS_CSS = rawCss;
+  } catch {
+    SESSION_VIEWS_CSS = '';
+  }
 
   const ROOT_ATTR = 'data-tiangong-root';
   const STYLE_ATTR = 'data-tiangong-style';

@@ -41,15 +41,27 @@ import { mountTianGongPanel } from '../ui/app.ts';
   const NAV_CONTAINER_SELECTOR = '[data-testid="sidebar-navigation-items"]';
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
-  const TEMPLATE_AST = typeof __TIANGONG_PANEL_TEMPLATE_AST__ !== 'undefined'
-    ? __TIANGONG_PANEL_TEMPLATE_AST__
-    : [];
-  const STYLES_CSS = typeof __TIANGONG_PANEL_STYLES_CSS__ === 'string'
-    ? __TIANGONG_PANEL_STYLES_CSS__
-    : '';
-  const LOGO_AST = typeof __TIANGONG_LOGO_AST__ !== 'undefined'
-    ? __TIANGONG_LOGO_AST__
-    : null;
+  let TEMPLATE_AST = [];
+  try {
+    const rawAst = __TIANGONG_PANEL_TEMPLATE_AST__;
+    if (rawAst !== undefined) TEMPLATE_AST = rawAst;
+  } catch {
+    TEMPLATE_AST = [];
+  }
+  let STYLES_CSS = '';
+  try {
+    const rawCss = __TIANGONG_PANEL_STYLES_CSS__;
+    if (typeof rawCss === 'string') STYLES_CSS = rawCss;
+  } catch {
+    STYLES_CSS = '';
+  }
+  let LOGO_AST = null;
+  try {
+    const rawLogo = __TIANGONG_LOGO_AST__;
+    if (rawLogo !== undefined) LOGO_AST = rawLogo;
+  } catch {
+    LOGO_AST = null;
+  }
 
   const NAV_STYLE_CSS = `
 .tg-nav-link {

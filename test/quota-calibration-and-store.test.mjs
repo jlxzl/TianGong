@@ -403,6 +403,18 @@ test('release-package: 大体积 Base64（>500KB）校验不得触发正则栈�
   };
   const validated = validateReleaseBundle(bundle);
   assert.equal(validated.files.find((f) => f.path === 'dist/sidecar.mjs')?.size, bigBuf.length);
+
+  // 兼容旧版客户端（<=v0.12.1）热更新：实际构建产物 dist/sidecar.mjs 不得重复内联前端脚本，且 Base64 必须安全通过旧版回溯正则
+  const sidecarDistPath = join(process.cwd(), 'dist', 'sidecar.mjs');
+  if (existsSync(sidecarDistPath)) {
+    const sidecarBuf = readFileSync(sidecarDistPath);
+    const sidecarText = sidecarBuf.toString('utf8');
+    assert.equal(sidecarText.split('session-tabs-bar').length - 1, 1, 'dist/sidecar.mjs 中 session-tabs 只能内联 1 份，严禁宏重复展开');
+    assert.equal(sidecarText.split('tiangong-sidebar-trigger').length - 1, 1, 'dist/sidecar.mjs 中 sidebar-panel 只能内联 1 份，严禁宏重复展开');
+    const legacyBase64Re = /^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+    const b64 = sidecarBuf.toString('base64');
+    assert.equal(legacyBase64Re.test(b64), true, 'dist/sidecar.mjs Base64 必须兼容 <=v0.12.1 旧版更新器正则栈上限');
+  }
 });
 
 test('R1 回归 Major-1 & Minor-3: 并发/重复迁移不回写冷库与覆盖新采样，且 rangeDays 空值安全回退 30 天', async () => {
