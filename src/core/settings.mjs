@@ -21,7 +21,7 @@ import {
   TOOL_SORT_MODES
 } from './insights-contract.mjs';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   schemaVersion: SCHEMA_VERSION,
@@ -273,6 +273,20 @@ export function sanitizeSettings(raw) {
     clampNumber(sr.finalItemMaxCtxTokens, dqg.sessionRelay.finalItemMaxCtxTokens, 150000, 450000, true)
   );
 
+  const rawSchemaVersion = (
+    isPlainObject(raw) &&
+    typeof raw.schemaVersion === 'number' &&
+    Number.isFinite(raw.schemaVersion)
+  ) ? raw.schemaVersion : null;
+  // v1 时代 defaultOverviewRange 默认为 '7d'，历史保存过的旧配置文件会携带该旧默认值；升至 v2 时自动一次性迁移至 'cycle'
+  const rawDefaultOverviewRange = (
+    rawSchemaVersion !== null &&
+    rawSchemaVersion < 2 &&
+    ins.defaultOverviewRange === '7d'
+  )
+    ? dins.defaultOverviewRange
+    : ins.defaultOverviewRange;
+
   return {
     schemaVersion: SCHEMA_VERSION,
     enabled: toBool(merged.enabled, defaults.enabled),
@@ -364,8 +378,8 @@ export function sanitizeSettings(raw) {
         fleetTabVisibility: VALID_FLEET_TAB_VISIBILITY.has(ins.fleetTabVisibility)
           ? ins.fleetTabVisibility
           : dins.fleetTabVisibility,
-        defaultOverviewRange: VALID_INSIGHTS_RANGES.has(ins.defaultOverviewRange)
-          ? ins.defaultOverviewRange
+        defaultOverviewRange: VALID_INSIGHTS_RANGES.has(rawDefaultOverviewRange)
+          ? rawDefaultOverviewRange
           : dins.defaultOverviewRange,
         defaultTimelineGranularity: VALID_TIMELINE_GRANULARITIES.has(ins.defaultTimelineGranularity)
           ? ins.defaultTimelineGranularity

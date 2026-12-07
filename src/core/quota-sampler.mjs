@@ -33,6 +33,7 @@ import {
 } from './models.mjs';
 import {
   CALIBRATION_VERSION,
+  DAILY_RHYTHM_WINDOW_DAYS,
   FIVE_HOURS_MS,
   MIN_FRACTION_CHANGE,
   REMOTE_GAP_ANCHOR_MAX_FRAC,
@@ -40,6 +41,8 @@ import {
   SEVEN_DAYS_MS,
   analyzeQuotaCycle,
   clampFraction,
+  computeActiveDurationMsFromTimestamps,
+  computeDailyActiveRhythm,
   getWindowDurationMs,
   hasCheckpointObservation,
   isIdleQuotaCycle,
@@ -68,8 +71,9 @@ const MAX_CHECKPOINTS_5H = 64;
 const MAX_CHECKPOINTS_WEEKLY = 128;
 const MAX_LEGACY_JSON_RECORDS = 512;
 const RESET_TIME_TOLERANCE_MS = 60 * 1000;
-const MAX_OBSERVER_CACHED_CONVS = 600;
-const MAX_OBSERVER_SCAN_FILES = 500;
+const MAX_OBSERVER_CACHED_CONVS = 1600;
+const MAX_OBSERVER_SCAN_FILES = 1500;
+const RHYTHM_LOOKBACK_MS = (DAILY_RHYTHM_WINDOW_DAYS + 1) * 24 * 3600 * 1000;
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const LS_SERVICE_PREFIX = '/exa.language_server_pb.LanguageServerService';
 
@@ -630,6 +634,7 @@ export function createLocalUsageObserver({
   const convCache = new Map();
   let lastRefreshMs = 0;
   let lastPricingKey = '';
+  let lastMinWindowStartMs = Infinity;
 
   function resolveCurrentRates() {
     if (typeof getPricingRates === 'function') {
@@ -643,8 +648,8 @@ export function createLocalUsageObserver({
     return getRuntimePricingRates();
   }
 
-  function refresh(now = Date.now(), minWindowStartMs = now - SEVEN_DAYS_MS - 3600 * 1000) {
-    const safeMinMs = Number.isFinite(minWindowStartMs) ? minWindowStartMs : now - SEVEN_DAYS_MS;
+  function refresh(now = Date.now(), minWindowStartMs = now - RHYTHM_LOOKBACK_MS - 3600 * 1000) {
+    const safeMinMs = Number.isFinite(minWindowStartMs) ? minWindowStartMs : now - RHYTHM_LOOKBACK_MS;
     const convDir = join(getAntigravityRoot(appDataDir), 'conversations');
     if (!existsSync(convDir)) {
       convCache.clear();
@@ -656,10 +661,11 @@ export function createLocalUsageObserver({
     const pricingKey = activeRates.length > 0
       ? activeRates.map((r) => `${r.model}:${r.input}:${r.cache}:${r.output}:${r.until || ''}`).join('|')
       : '';
-    if (pricingKey !== lastPricingKey) {
+    if (pricingKey !== lastPricingKey || safeMinMs < lastMinWindowStartMs) {
       convCache.clear();
       lastPricingKey = pricingKey;
     }
+    lastMinWindowStartMs = safeMinMs;
 
     let names;
     try {
@@ -778,8 +784,9 @@ export function createLocalUsageObserver({
     let observedTokens = 0;
     let observedRequests = 0;
     let unpricedRequests = 0;
+    const matchedTimestamps = [];
     if (!poolKey || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
-      return { observedCost: 0, observedTokens: 0, observedRequests: 0, unpricedRequests: 0 };
+      return { observedCost: 0, observedTokens: 0, observedRequests: 0, unpricedRequests: 0, activeMs: 0 };
     }
     const normEmail = normalizeAccountEmail(accountEmail);
     const safeTimeline = Array.isArray(timeline) ? timeline : [];
@@ -797,6 +804,7 @@ export function createLocalUsageObserver({
         if (isolateByAccount && resolveEmailAtTimestamp(safeTimeline, e.ts) !== normEmail) {
           continue;
         }
+        matchedTimestamps.push(e.ts);
         observedTokens += e.tokens;
         observedRequests += 1;
         if (e.cost === null) {
@@ -806,17 +814,45 @@ export function createLocalUsageObserver({
         }
       }
     }
+    const activeMs = computeActiveDurationMsFromTimestamps(matchedTimestamps, {
+      maxDurationMs: Math.max(0, endMs - startMs)
+    });
     return {
       observedCost: roundNum(observedCost, 6),
       observedTokens: Math.round(observedTokens),
       observedRequests,
-      unpricedRequests
+      unpricedRequests,
+      activeMs
     };
+  }
+
+  function measureDailyRhythm(poolKey, { accountEmail = '', timeline = null, now = Date.now(), windowDays = DAILY_RHYTHM_WINDOW_DAYS } = {}) {
+    const normEmail = normalizeAccountEmail(accountEmail);
+    const safeTimeline = Array.isArray(timeline) ? timeline : [];
+    const distinctEmails = new Set(safeTimeline.map((t) => t.email));
+    const isolateByAccount = Boolean(
+      normEmail &&
+      safeTimeline.length > 0 &&
+      (distinctEmails.size > 1 || safeTimeline[0].sinceMs > 0)
+    );
+
+    const matchedTimestamps = [];
+    for (const cached of convCache.values()) {
+      for (const e of cached.entries) {
+        if (poolKey && poolKey !== 'all' && e.pool !== poolKey) continue;
+        if (isolateByAccount && resolveEmailAtTimestamp(safeTimeline, e.ts) !== normEmail) {
+          continue;
+        }
+        matchedTimestamps.push(e.ts);
+      }
+    }
+    return computeDailyActiveRhythm(matchedTimestamps, { now, windowDays });
   }
 
   return {
     refresh,
     measureRange,
+    measureDailyRhythm,
     getLastRefreshMs: () => lastRefreshMs,
     getCachedCount: () => convCache.size
   };
@@ -939,6 +975,7 @@ function mergeBucketsIntoWorkingRecords(
   {
     activeEmail = '',
     timeline = [],
+    initialUsageRhythm = null,
     observeUsage = null,
     usageObserver = null,
     now = Date.now()
@@ -970,9 +1007,9 @@ function mergeBucketsIntoWorkingRecords(
     }
   }
 
-  // 若传入本地消费观察器，单次合并前统一增量刷新一次
+  // 若传入本地消费观察器，单次合并前统一增量刷新一次（覆盖周限额周期与近 14 个完整自然日个人作息窗口）
   if (usageObserver && typeof usageObserver.refresh === 'function') {
-    let minCycleStart = now - SEVEN_DAYS_MS - 3600 * 1000;
+    let minCycleStart = now - RHYTHM_LOOKBACK_MS - 3600 * 1000;
     for (const b of buckets) {
       if (!b || typeof b.id !== 'string') continue;
       const cStart = computeCycleStartMs(b, records, now);
@@ -1171,6 +1208,9 @@ function mergeBucketsIntoWorkingRecords(
       lastAt: sampleAt,
       resetTimeMs: nextReset,
       checkpoints,
+      ...(prev && !wasIdleSliding && Number.isFinite(Number(prev.activeMs)) && Number(prev.activeMs) > 0
+        ? { activeMs: Number(prev.activeMs) }
+        : {}),
       ...(persistedRemoteGap ? { hasRemoteGap: true } : {}),
       ...(remoteGapLocked ? { remoteGapLocked: true } : {})
     };
@@ -1189,6 +1229,8 @@ function mergeBucketsIntoWorkingRecords(
       fraction: frac,
       checkpoints,
       reboundCount: calibration.reboundCount,
+      activeMs: calibration.activeMs,
+      burnBasis: calibration.burnBasis,
       burnPctPerHour: calibration.burnPctPerHour,
       burnUsdPerHour: calibration.burnUsdPerHour,
       estimatedHoursToDeplete: calibration.estimatedHoursToDeplete,
@@ -1220,11 +1262,41 @@ function mergeBucketsIntoWorkingRecords(
     }
   }
 
+  // 计算并合并各池近期个人日均活跃作息基线（保留历史其他账号记录不被覆盖）
+  let usageRhythm = null;
+  if (usageObserver && typeof usageObserver.measureDailyRhythm === 'function') {
+    const mergedRhythm = initialUsageRhythm && typeof initialUsageRhythm === 'object'
+      ? { ...initialUsageRhythm }
+      : {};
+    for (const poolKey of ['gemini', '3p']) {
+      try {
+        const poolWide = usageObserver.measureDailyRhythm(poolKey, { accountEmail: '', timeline: null, now });
+        if (poolWide && typeof poolWide === 'object') {
+          mergedRhythm[`::${poolKey}`] = poolWide;
+        }
+        if (activeEmail) {
+          const acctRhythm = usageObserver.measureDailyRhythm(poolKey, {
+            accountEmail: activeEmail,
+            timeline,
+            now
+          });
+          if (acctRhythm && typeof acctRhythm === 'object') {
+            mergedRhythm[`${activeEmail}::${poolKey}`] = acctRhythm;
+          }
+        }
+      } catch {
+        // Fail-Open：作息统计异常不影响主采样落盘
+      }
+    }
+    usageRhythm = mergedRhythm;
+  }
+
   return {
     records: records.filter((r) => !r._deleted),
     upserts,
     archiveKeys: Array.from(archiveKeys),
-    deleteKeys: Array.from(deleteKeys)
+    deleteKeys: Array.from(deleteKeys),
+    ...(usageRhythm ? { usageRhythm } : {})
   };
 }
 
@@ -1268,7 +1340,7 @@ export function mergeAndSaveQuotaSamples(
     const bucketIds = buckets.map((b) => b?.id).filter((id) => typeof id === 'string' && id);
     return runQuotaSamplerTransaction(
       { dataDir, appDataDir, bucketIds, now, hotRetentionDays },
-      ({ workingRecords, knownEmails, timeline: initialTimeline, recordAccountSwitch: recSwitch }) => {
+      ({ workingRecords, knownEmails, timeline: initialTimeline, usageRhythm: initialUsageRhythm, recordAccountSwitch: recSwitch }) => {
         let timeline = initialTimeline;
         if (activeEmail) {
           knownEmails.add(activeEmail);
@@ -1277,6 +1349,7 @@ export function mergeAndSaveQuotaSamples(
         return mergeBucketsIntoWorkingRecords(workingRecords, buckets, {
           activeEmail,
           timeline,
+          initialUsageRhythm,
           observeUsage,
           usageObserver,
           now

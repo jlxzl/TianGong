@@ -1715,6 +1715,8 @@ function formatQuotaCycleEntry(item, freshnessMinutes, now) {
     remainingTokens,
     confidence,
     reboundCount: cal ? Number(cal.reboundCount || 0) : Number(item.reboundCount || 0),
+    activeMs: cal ? cal.activeMs : toFiniteOrNull(item.activeMs),
+    burnBasis: cal ? cal.burnBasis : ((item.burnBasis === 'active' || item.burnBasis === 'checkpoint') ? item.burnBasis : 'none'),
     burnPctPerHour: cal ? cal.burnPctPerHour : toFiniteOrNull(item.burnPctPerHour),
     burnUsdPerHour: cal ? cal.burnUsdPerHour : toFiniteOrNull(item.burnUsdPerHour),
     estimatedHoursToDeplete: cal ? cal.estimatedHoursToDeplete : toFiniteOrNull(item.estimatedHoursToDeplete)
@@ -1868,6 +1870,7 @@ export function readQuotaHistory({
       hotRetentionDays: HOT_RETENTION_DAYS,
       accounts: [],
       baselines: {},
+      usageRhythm: {},
       cycles: [],
       storageStats: { engine: 'json', hotRetentionDays: HOT_RETENTION_DAYS, hotRows: 0, archiveYears: [], queriedArchiveYears: [] }
     };
@@ -1959,6 +1962,7 @@ export function readQuotaHistory({
       hotRetentionDays: HOT_RETENTION_DAYS,
       accounts: Array.from(accountsSet),
       baselines,
+      usageRhythm: {},
       cycles,
       storageStats: {
         engine: 'json',
@@ -1977,6 +1981,7 @@ export function readQuotaHistory({
       hotRetentionDays: HOT_RETENTION_DAYS,
       accounts: [],
       baselines: {},
+      usageRhythm: {},
       cycles: [],
       storageStats: { engine: 'json', hotRetentionDays: HOT_RETENTION_DAYS, hotRows: 0, archiveYears: [], queriedArchiveYears: [] }
     };

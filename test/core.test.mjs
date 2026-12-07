@@ -708,7 +708,7 @@ test('routing-stats: 原子累计、坏 JSON Fail-Open、重置与 6 路并发�
 });
 
 test('settings: devServers 默认值补齐与数值边界消毒', () => {
-  assert.equal(DEFAULT_SETTINGS.schemaVersion, 1);
+  assert.equal(DEFAULT_SETTINGS.schemaVersion, 2);
   assert.deepEqual(DEFAULT_SETTINGS.modules.devServers, {
     enabled: true,
     overviewPanelEnabled: true,
@@ -1306,6 +1306,40 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
     assert.equal(saved.modules.insights.defaultOverviewRange, '30d');
     assert.equal(saved.modules.insights.defaultTimelineMode, 'delta');
     assert.equal(saved.modules.insights.fleetTabVisibility, 'always');
+
+    // v1 旧配置迁移：曾携带旧默认值 7d 的 v1 文件自动升至 v2 并迁移为 cycle；显式 30d/1d 保持不变
+    const legacyDir = mkdtempSync(join(tmpdir(), 'tg-insights-v1-mig-'));
+    try {
+      const legacyPath = join(legacyDir, 'settings.json');
+      writeFileSync(legacyPath, JSON.stringify({
+        schemaVersion: 1,
+        modules: { insights: { defaultOverviewRange: '7d', defaultTimelineGranularity: 'step' } }
+      }, null, 2));
+      const migrated = loadSettings({ dataDir: legacyDir });
+      assert.equal(migrated.schemaVersion, 2);
+      assert.equal(migrated.modules.insights.defaultOverviewRange, 'cycle');
+      assert.equal(migrated.modules.insights.defaultTimelineGranularity, 'step');
+
+      // 升级到 v2 后用户再次手动选回 7d，保存并重新读取须严格保留 7d
+      const explicit7d = saveSettings({
+        modules: { insights: { defaultOverviewRange: '7d' } }
+      }, { dataDir: legacyDir });
+      assert.equal(explicit7d.schemaVersion, 2);
+      assert.equal(explicit7d.modules.insights.defaultOverviewRange, '7d');
+      const reloaded = loadSettings({ dataDir: legacyDir });
+      assert.equal(reloaded.modules.insights.defaultOverviewRange, '7d');
+
+      // v1 中显式选过的 30d 不应被覆盖
+      writeFileSync(legacyPath, JSON.stringify({
+        schemaVersion: 1,
+        modules: { insights: { defaultOverviewRange: '30d' } }
+      }, null, 2));
+      const kept30d = loadSettings({ dataDir: legacyDir });
+      assert.equal(kept30d.schemaVersion, 2);
+      assert.equal(kept30d.modules.insights.defaultOverviewRange, '30d');
+    } finally {
+      rmSync(legacyDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

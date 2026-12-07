@@ -58,6 +58,8 @@ export interface QuotaCycleItem {
   remainingTokens?: number | null;
   confidence?: 'high' | 'medium' | 'low' | 'unknown';
   reboundCount?: number;
+  activeMs?: number | null;
+  burnBasis?: 'active' | 'checkpoint' | 'none';
   burnPctPerHour?: number | null;
   burnUsdPerHour?: number | null;
   estimatedHoursToDeplete?: number | null;
@@ -91,6 +93,15 @@ export interface QuotaBaselineSummary {
   healthLabel: string;
 }
 
+export interface QuotaUsageRhythm {
+  available: boolean;
+  dailyActiveHours: number | null;
+  activeDays: number;
+  observedDays: number;
+  windowDays: number;
+  updatedAt?: number;
+}
+
 export interface QuotaHistoryStorageStats {
   engine: 'sqlite' | 'json';
   hotRetentionDays: number;
@@ -107,6 +118,7 @@ export interface QuotaHistoryViewPayload {
   hotRetentionDays?: number;
   accounts: string[];
   baselines?: Record<string, QuotaBaselineSummary>;
+  usageRhythm?: Record<string, QuotaUsageRhythm>;
   cycles: QuotaCycleItem[];
   storageStats?: QuotaHistoryStorageStats;
 }
@@ -190,11 +202,19 @@ function formatResetCountdown(resetTimeMs: number, now: number): string {
   return remHours > 0 ? `距重置 ${days}d ${remHours}h` : `距重置 ${days}d`;
 }
 
-function formatHoursEta(hours: number | null | undefined): string {
+function formatActiveHours(hours: number | null | undefined, { short = false } = {}): string {
   if (typeof hours !== 'number' || !Number.isFinite(hours) || hours <= 0) return '-';
   if (hours < 1) return `${Math.max(1, Math.round(hours * 60))}m`;
-  if (hours < 48) return `${hours.toFixed(1)}h`;
-  return `${(hours / 24).toFixed(1)}d`;
+  if (short) {
+    return hours < 10 ? `${hours.toFixed(1)}h` : `${Math.round(hours)}h`;
+  }
+  return hours < 10 ? `${hours.toFixed(1)} 活跃h` : `${Math.round(hours)} 活跃h`;
+}
+
+function formatDaysEta(days: number | null | undefined): string {
+  if (typeof days !== 'number' || !Number.isFinite(days) || days <= 0) return '-';
+  if (days < 0.1) return '<0.1d';
+  return `${days.toFixed(1)}d`;
 }
 
 function formatSignedPct(value: number | null | undefined): string {
@@ -278,7 +298,7 @@ export function createQuotaHistoryView(deps: QuotaHistoryViewDeps): QuotaHistory
   let selectedPool: QuotaPoolFilter = 'gemini';
   let selectedRangeDays: QuotaRangeDays = 30;
   let selectedAccount = '';
-  let selectedTrendWindow: '5h' | 'weekly' = '5h';
+  let selectedTrendWindow: '5h' | 'weekly' = 'weekly';
   let hideIdleCycles = true;
   let accountOptionMap = new Map<string, string>();
   let expandedCycleKeys = new Set<string>();
@@ -455,6 +475,27 @@ export function createQuotaHistoryView(deps: QuotaHistoryViewDeps): QuotaHistory
     }
   }
 
+  function resolveUsageRhythm(cycle: QuotaCycleItem | null, poolKey: 'gemini' | '3p'): QuotaUsageRhythm | null {
+    const map = currentPayload?.usageRhythm;
+    if (!map || typeof map !== 'object') return null;
+    const acctFromCycle = String(cycle?.accountEmail || '').trim().toLowerCase();
+    const acctFromFilter = selectedAccount && selectedAccount !== '__legacy__'
+      ? selectedAccount.trim().toLowerCase()
+      : '';
+    const candidates = [
+      acctFromCycle ? `${acctFromCycle}::${poolKey}` : '',
+      acctFromFilter ? `${acctFromFilter}::${poolKey}` : '',
+      `::${poolKey}`
+    ].filter(Boolean);
+    for (const k of candidates) {
+      const entry = map[k];
+      if (entry && entry.available && typeof entry.dailyActiveHours === 'number' && Number.isFinite(entry.dailyActiveHours) && entry.dailyActiveHours > 0) {
+        return entry;
+      }
+    }
+    return null;
+  }
+
   function renderCockpitCard(
     cycle: QuotaCycleItem | null,
     baseline: QuotaBaselineSummary | null,
@@ -564,25 +605,93 @@ export function createQuotaHistoryView(deps: QuotaHistoryViewDeps): QuotaHistory
       mUnit.appendChild(el('span', 'qh-metric-sub', '需消耗 >= 1% 且 >= 3 次请求'));
     }
 
-    // 4) 燃尽速度与预计耗尽
+    // 4) 燃尽速度与预计耗尽（按真实活跃时长统计，剔除休眠/离席空档；周限额结合近 14 天个人作息与客观日预算评估）
     const mBurn = el('div', 'qh-metric');
     mBurn.appendChild(el('span', 'qh-metric-label', '消耗速度'));
+    const remHours = cycle.resetTimeMs > now ? (cycle.resetTimeMs - now) / 3600_000 : 0;
+    const remDays = remHours / 24;
+    const activeHoursLogged = typeof cycle.activeMs === 'number' && Number.isFinite(cycle.activeMs) && cycle.activeMs > 0
+      ? cycle.activeMs / 3600_000
+      : null;
+
     if (typeof cycle.burnPctPerHour === 'number' && Number.isFinite(cycle.burnPctPerHour) && cycle.burnPctPerHour > 0) {
-      const burnParts = [`${cycle.burnPctPerHour.toFixed(1)}%/h`];
-      if (typeof cycle.burnUsdPerHour === 'number' && Number.isFinite(cycle.burnUsdPerHour) && cycle.burnUsdPerHour > 0) {
-        burnParts.push(`${formatUsdCompact(cycle.burnUsdPerHour)}/h`);
+      const rateCore = typeof cycle.burnUsdPerHour === 'number' && Number.isFinite(cycle.burnUsdPerHour) && cycle.burnUsdPerHour > 0
+        ? `${cycle.burnPctPerHour.toFixed(1)}% · ${formatUsdCompact(cycle.burnUsdPerHour)} / 活跃h`
+        : `${cycle.burnPctPerHour.toFixed(1)}% / 活跃h`;
+      mBurn.appendChild(el('strong', 'qh-metric-val', rateCore));
+
+      const etaActiveH = cycle.estimatedHoursToDeplete;
+      let subText = '持续监测中';
+      let willHit = false;
+      const tipParts: string[] = [];
+
+      if (activeHoursLogged !== null) {
+        const basisHint = cycle.burnBasis === 'checkpoint'
+          ? '按采样活跃段估算（已剔除超 60m 空档）'
+          : '已剔除超 15m 离席/休眠时段';
+        tipParts.push(`本周期累计活跃 ${formatActiveHours(activeHoursLogged, { short: true })}（${basisHint}）`);
       }
-      mBurn.appendChild(el('strong', 'qh-metric-val', burnParts.join(' · ')));
-      const remHours = cycle.resetTimeMs > now ? (cycle.resetTimeMs - now) / 3600_000 : 0;
-      const eta = cycle.estimatedHoursToDeplete;
-      const willHit = typeof eta === 'number' && remHours > 0 && eta < remHours;
-      const etaText = typeof eta === 'number'
-        ? (willHit ? `预计 ${formatHoursEta(eta)} 耗尽（早于重置）` : `预计 ${formatHoursEta(eta)} 耗尽 · 周期内充裕`)
-        : '持续监测中';
-      mBurn.appendChild(el('span', willHit ? 'qh-metric-sub is-warn' : 'qh-metric-sub', etaText));
+
+      if (win === '5h') {
+        if (typeof etaActiveH === 'number' && Number.isFinite(etaActiveH) && etaActiveH > 0) {
+          willHit = remHours > 0 && etaActiveH < remHours;
+          if (willHit) {
+            subText = `持续使用约 ${formatActiveHours(etaActiveH, { short: true })} 耗尽（早于重置）`;
+          } else if (etaActiveH > 24) {
+            subText = '持续使用 >24h · 本窗充裕';
+          } else {
+            subText = `持续使用可撑约 ${formatActiveHours(etaActiveH, { short: true })} · 本窗充裕`;
+          }
+          tipParts.push(`按当前活跃强度，剩余 ${remPct.toFixed(1)}% 可持续使用约 ${formatActiveHours(etaActiveH, { short: true })}`);
+        }
+      } else {
+        const rhythm = resolveUsageRhythm(cycle, poolKey);
+        const dailyH = rhythm?.dailyActiveHours ?? null;
+        const obsDays = rhythm?.observedDays ?? 0;
+        const dailyBudgetPct = remDays >= 1 ? remPct / remDays : null;
+        const dailyBudgetUsd = remDays >= 1 && effRem !== null ? effRem / remDays : null;
+
+        if (typeof etaActiveH === 'number' && Number.isFinite(etaActiveH) && etaActiveH > 0) {
+          if (dailyH !== null && dailyH > 0) {
+            const estDays = etaActiveH / dailyH;
+            willHit = remDays > 0 && estDays < remDays;
+            if (willHit) {
+              subText = `可撑约 ${formatActiveHours(etaActiveH)} · 按近${obsDays}天(${dailyH}h/天)约 ${formatDaysEta(estDays)} 耗尽（早于重置）`;
+            } else if (estDays <= 30) {
+              subText = `可撑约 ${formatActiveHours(etaActiveH)} · 按近${obsDays}天(${dailyH}h/天)约 ${formatDaysEta(estDays)} · 充裕`;
+            } else {
+              subText = `可撑约 ${formatActiveHours(etaActiveH)} · 按近${obsDays}天(${dailyH}h/天)周期内充裕`;
+            }
+            tipParts.push(`近 ${obsDays} 个完整自然日均活跃 ${dailyH}h/天（其中活跃 ${rhythm?.activeDays ?? 0} 天）`);
+          } else if (dailyBudgetPct !== null) {
+            subText = `可撑约 ${formatActiveHours(etaActiveH)} · 剩日均可用 ${dailyBudgetPct.toFixed(1)}%/天`;
+            tipParts.push('近 14 天完整日样本不足 3 天，暂不做跨日作息外推');
+          } else {
+            willHit = remHours > 0 && etaActiveH < remHours;
+            subText = willHit
+              ? `可撑约 ${formatActiveHours(etaActiveH)}（早于重置）`
+              : `可撑约 ${formatActiveHours(etaActiveH)} · 距重置不足 1 天`;
+          }
+        }
+        if (dailyBudgetPct !== null) {
+          tipParts.push(
+            `剩余日均可用预算 ${dailyBudgetPct.toFixed(1)}%/天${dailyBudgetUsd !== null ? `（约 ${formatUsdCompact(dailyBudgetUsd)}/天）` : ''}`
+          );
+        }
+      }
+
+      if (tipParts.length > 0) {
+        mBurn.title = tipParts.join('；');
+      }
+      mBurn.appendChild(el('span', willHit ? 'qh-metric-sub is-warn' : 'qh-metric-sub', subText));
     } else {
       mBurn.appendChild(el('strong', 'qh-metric-val is-muted', usedPct < 0.5 ? '空闲中' : '统计中'));
-      mBurn.appendChild(el('span', 'qh-metric-sub', usedPct < 0.5 ? '当前周期尚未产生显著消耗' : '满 10 分钟后输出燃尽速率'));
+      const waitSub = usedPct < 0.5
+        ? '当前周期尚未产生显著消耗'
+        : (activeHoursLogged !== null
+          ? `已活跃 ${formatActiveHours(activeHoursLogged, { short: true })}，满 10m 后输出活跃速度`
+          : '累计活跃满 10 分钟后输出消耗速度');
+      mBurn.appendChild(el('span', 'qh-metric-sub', waitSub));
     }
 
     grid.append(mSpend, mRem, mUnit, mBurn);
@@ -997,8 +1106,11 @@ export function createQuotaHistoryView(deps: QuotaHistoryViewDeps): QuotaHistory
     if ((item.reboundCount ?? 0) > 0) {
       pills.push(`平滑官方微回弹：${item.reboundCount} 次`);
     }
+    if (typeof item.activeMs === 'number' && Number.isFinite(item.activeMs) && item.activeMs > 0) {
+      pills.push(`累计活跃：${formatActiveHours(item.activeMs / 3600_000, { short: true })}`);
+    }
     if (typeof item.burnPctPerHour === 'number' && Number.isFinite(item.burnPctPerHour)) {
-      pills.push(`燃尽速度：${item.burnPctPerHour.toFixed(2)}%/h`);
+      pills.push(`燃尽速度：${item.burnPctPerHour.toFixed(2)}%/活跃h`);
     }
     if (item.hasRemoteGap) {
       pills.push('缺口标记：含跨端/未归因扣费');
@@ -1239,7 +1351,7 @@ export function createQuotaHistoryView(deps: QuotaHistoryViewDeps): QuotaHistory
     if (trendWindowToggle) {
       trendWindowToggle.textContent = '';
       const poolHint = selectedPool === 'all' ? `${getQuotaPoolLabel(trendPool)} ` : '';
-      for (const w of ['5h', 'weekly'] as const) {
+      for (const w of ['weekly', '5h'] as const) {
         const b = el('button', 'qh-pill-btn', `${poolHint}${w === 'weekly' ? '周限额趋势' : '5h 趋势'}`);
         b.type = 'button';
         const isAct = effectiveTrendWin === w;

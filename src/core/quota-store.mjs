@@ -27,7 +27,7 @@ import {
   toFiniteOrNull
 } from './quota-calibration.mjs';
 
-export const QUOTA_STORE_SCHEMA_VERSION = 1;
+export const QUOTA_STORE_SCHEMA_VERSION = 2;
 export const HOT_RETENTION_DAYS = 400;
 export const HOT_RETENTION_MS = HOT_RETENTION_DAYS * 24 * 3600 * 1000;
 export const ROLLOVER_INTERVAL_MS = 24 * 3600 * 1000;
@@ -141,6 +141,8 @@ function initQuotaSchema(db, { includeTimeline = true } = {}) {
       remaining_tokens INTEGER,
       confidence TEXT NOT NULL DEFAULT 'unknown',
       rebound_count INTEGER NOT NULL DEFAULT 0,
+      active_ms INTEGER,
+      burn_basis TEXT NOT NULL DEFAULT 'none',
       burn_pct_per_hour REAL,
       burn_usd_per_hour REAL,
       estimated_hours_to_deplete REAL,
@@ -176,8 +178,19 @@ function initQuotaSchema(db, { includeTimeline = true } = {}) {
     `);
   }
 
+  // 兼容已有热库与历史年度冷库：按需无损补齐新增活跃时长与燃尽口径列
+  const existingCols = new Set(
+    db.prepare('PRAGMA table_info(quota_cycles)').all().map((r) => String(r?.name || ''))
+  );
+  if (!existingCols.has('active_ms')) {
+    db.exec('ALTER TABLE quota_cycles ADD COLUMN active_ms INTEGER;');
+  }
+  if (!existingCols.has('burn_basis')) {
+    db.exec("ALTER TABLE quota_cycles ADD COLUMN burn_basis TEXT NOT NULL DEFAULT 'none';");
+  }
+
   db.prepare(
-    'INSERT OR IGNORE INTO schema_meta (key, value) VALUES (?, ?)'
+    'INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)'
   ).run('schema_version', String(QUOTA_STORE_SCHEMA_VERSION));
 }
 
@@ -238,6 +251,38 @@ function getMeta(db, key) {
 
 function setMeta(db, key, value) {
   db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)').run(key, String(value));
+}
+
+function parseUsageRhythmMeta(raw) {
+  if (typeof raw !== 'string' || !raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out = {};
+    for (const [key, val] of Object.entries(parsed)) {
+      if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+      const dailyActiveHours = toFiniteOrNull(val.dailyActiveHours);
+      const activeDays = Math.max(0, Math.round(Number(val.activeDays || 0)));
+      const observedDays = Math.max(0, Math.round(Number(val.observedDays || 0)));
+      const windowDays = Math.max(1, Math.round(Number(val.windowDays || 14)));
+      const updatedAt = Math.max(0, Math.round(Number(val.updatedAt || 0)));
+      out[key] = {
+        available: Boolean(val.available && dailyActiveHours !== null && dailyActiveHours > 0),
+        dailyActiveHours: dailyActiveHours !== null && dailyActiveHours > 0 ? dailyActiveHours : null,
+        activeDays,
+        observedDays,
+        windowDays,
+        updatedAt
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function readUsageRhythmFromDb(db) {
+  return parseUsageRhythmMeta(getMeta(db, 'usage_rhythm_json'));
 }
 
 function parseCheckpointsJson(raw) {
@@ -310,6 +355,10 @@ function normalizeRecordToDbParams(record, { now = Date.now() } = {}) {
     remaining_tokens: toFiniteOrNull(record?.remainingTokens) !== null ? Math.round(Number(record.remainingTokens)) : null,
     confidence,
     rebound_count: Math.max(0, Math.round(Number(record?.reboundCount || 0))),
+    active_ms: toFiniteOrNull(record?.activeMs) !== null && Number(record.activeMs) >= 0
+      ? Math.round(Number(record.activeMs))
+      : null,
+    burn_basis: (record?.burnBasis === 'active' || record?.burnBasis === 'checkpoint') ? record.burnBasis : 'none',
     burn_pct_per_hour: toFiniteOrNull(record?.burnPctPerHour),
     burn_usd_per_hour: toFiniteOrNull(record?.burnUsdPerHour),
     estimated_hours_to_deplete: toFiniteOrNull(record?.estimatedHoursToDeplete),
@@ -327,7 +376,7 @@ const UPSERT_CYCLE_SQL = `
     checkpoint_count, has_remote_gap, remote_gap_locked,
     observed_cost_usd, observed_tokens, observed_requests, unpriced_requests,
     estimate_usd, usd_per_pct, remaining_usd, estimate_tokens, remaining_tokens,
-    confidence, rebound_count, burn_pct_per_hour, burn_usd_per_hour,
+    confidence, rebound_count, active_ms, burn_basis, burn_pct_per_hour, burn_usd_per_hour,
     estimated_hours_to_deplete, cal_version
   ) VALUES (
     ?, ?, ?, ?, ?, ?,
@@ -335,7 +384,7 @@ const UPSERT_CYCLE_SQL = `
     ?, ?, ?,
     ?, ?, ?, ?,
     ?, ?, ?, ?, ?,
-    ?, ?, ?, ?,
+    ?, ?, ?, ?, ?, ?,
     ?, ?
   )
 `;
@@ -374,6 +423,8 @@ function bindAndUpsertCycle(stmtCycle, stmtDetail, params) {
     params.remaining_tokens,
     params.confidence,
     params.rebound_count,
+    params.active_ms,
+    params.burn_basis,
     params.burn_pct_per_hour,
     params.burn_usd_per_hour,
     params.estimated_hours_to_deplete,
@@ -439,6 +490,8 @@ export function dbRowToCycleEntry(row, { freshnessMinutes = 10, now = Date.now()
     remainingTokens: toFiniteOrNull(row.remaining_tokens),
     confidence,
     reboundCount: Number(row.rebound_count || 0),
+    activeMs: toFiniteOrNull(row.active_ms),
+    burnBasis: (row.burn_basis === 'active' || row.burn_basis === 'checkpoint') ? row.burn_basis : 'none',
     burnPctPerHour: toFiniteOrNull(row.burn_pct_per_hour),
     burnUsdPerHour: toFiniteOrNull(row.burn_usd_per_hour),
     estimatedHoursToDeplete: toFiniteOrNull(row.estimated_hours_to_deplete),
@@ -480,6 +533,8 @@ function dbRowToSamplerRecord(row, checkpointsJson) {
       confidence: row.confidence || 'unknown'
     } : {}),
     reboundCount: Number(row.rebound_count || 0),
+    activeMs: toFiniteOrNull(row.active_ms),
+    burnBasis: (row.burn_basis === 'active' || row.burn_basis === 'checkpoint') ? row.burn_basis : 'none',
     burnPctPerHour: toFiniteOrNull(row.burn_pct_per_hour),
     burnUsdPerHour: toFiniteOrNull(row.burn_usd_per_hour),
     estimatedHoursToDeplete: toFiniteOrNull(row.estimated_hours_to_deplete),
@@ -571,6 +626,8 @@ function migrateLegacyFilesIntoOpenDb(db, opts = {}, now = Date.now(), { inTrans
         hasRemoteGap: cal.hasRemoteGap,
         remoteGapLocked: cal.remoteGapLocked,
         reboundCount: cal.reboundCount,
+        activeMs: cal.activeMs,
+        burnBasis: cal.burnBasis,
         burnPctPerHour: cal.burnPctPerHour,
         burnUsdPerHour: cal.burnUsdPerHour,
         estimatedHoursToDeplete: cal.estimatedHoursToDeplete,
@@ -705,7 +762,10 @@ function rolloverColdCyclesOnOpenDb(hotDb, { dataDir, appDataDir, now = Date.now
             r.checkpoint_count, r.has_remote_gap, r.remote_gap_locked,
             r.observed_cost_usd, r.observed_tokens, r.observed_requests, r.unpriced_requests,
             r.estimate_usd, r.usd_per_pct, r.remaining_usd, r.estimate_tokens, r.remaining_tokens,
-            r.confidence, r.rebound_count, r.burn_pct_per_hour, r.burn_usd_per_hour,
+            r.confidence, r.rebound_count,
+            toFiniteOrNull(r.active_ms),
+            (r.burn_basis === 'active' || r.burn_basis === 'checkpoint') ? r.burn_basis : 'none',
+            r.burn_pct_per_hour, r.burn_usd_per_hour,
             r.estimated_hours_to_deplete, r.cal_version
           );
           if (typeof r.checkpoints_json === 'string' && r.checkpoints_json) {
@@ -899,11 +959,13 @@ export function runQuotaSamplerTransaction(
       const knownEmails = new Set(knownEmailRows.map((r) => String(r.account_email).toLowerCase()).filter(Boolean));
       const timelineRows = db.prepare('SELECT email, since_ms FROM account_timeline ORDER BY since_ms ASC').all();
       const initialTimeline = collapseTimelineEntries(timelineRows.map((r) => ({ email: r.email, sinceMs: r.since_ms })));
+      const initialUsageRhythm = readUsageRhythmFromDb(db);
 
       const result = updaterFn({
         workingRecords: Array.from(byKey.values()),
         knownEmails,
         timeline: initialTimeline,
+        usageRhythm: initialUsageRhythm,
         recordAccountSwitch: (normEmail, knownCount) =>
           recordAccountSwitchOnOpenDb(db, normEmail, { now, knownAccountCount: knownCount })
       });
@@ -911,6 +973,9 @@ export function runQuotaSamplerTransaction(
       upserts = Array.isArray(result?.upserts) ? result.upserts : [];
       const deleteKeys = Array.isArray(result?.deleteKeys) ? result.deleteKeys : [];
       const archiveKeys = Array.isArray(result?.archiveKeys) ? result.archiveKeys : [];
+      const nextUsageRhythm = result?.usageRhythm && typeof result.usageRhythm === 'object'
+        ? result.usageRhythm
+        : null;
 
       if (archiveKeys.length > 0) {
         const stmtArch = db.prepare('UPDATE quota_cycles SET active = 0 WHERE cycle_key = ?');
@@ -933,6 +998,9 @@ export function runQuotaSamplerTransaction(
           const params = normalizeRecordToDbParams(rec, { now });
           bindAndUpsertCycle(stmtCycle, stmtDetail, params);
         }
+      }
+      if (nextUsageRhythm) {
+        setMeta(db, 'usage_rhythm_json', JSON.stringify(nextUsageRhythm));
       }
       db.exec('COMMIT;');
     } catch (err) {
@@ -1098,11 +1166,14 @@ export function queryQuotaHistoryFromStore({
   let hotSizeBytes = 0;
   const archiveMeta = listQuotaArchiveFiles({ dataDir, appDataDir });
   let queriedArchiveYears = [];
+  let usageRhythm = {};
 
   let hotDb = null;
   try {
     hotDb = openReadOnlyDb(hotPath);
     if (!hotDb) return null;
+
+    usageRhythm = readUsageRhythmFromDb(hotDb);
 
     try { hotSizeBytes = statSync(hotPath).size; } catch { hotSizeBytes = 0; }
     try {
@@ -1187,6 +1258,7 @@ export function queryQuotaHistoryFromStore({
     rangeDays: safeRangeDays,
     hotRetentionDays: HOT_RETENTION_DAYS,
     accounts: Array.from(accountsSet),
+    usageRhythm,
     cycles,
     storageStats: {
       engine: 'sqlite',

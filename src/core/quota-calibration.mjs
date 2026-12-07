@@ -12,9 +12,17 @@ export const REMOTE_GAP_FRAC_DROP = 0.02;
 export const REMOTE_GAP_MIN_INTERVAL_MS = 60 * 1000;
 export const REMOTE_GAP_ANCHOR_MAX_FRAC = 0.995;
 export const REMOTE_GAP_ZERO_REQ_DROP = 0.005;
-export const CALIBRATION_VERSION = 2;
+export const CALIBRATION_VERSION = 3;
+export const ACTIVE_IDLE_GAP_MS = 15 * 60 * 1000;
+export const ACTIVE_SEGMENT_TAIL_MS = 2 * 60 * 1000;
+export const CHECKPOINT_ACTIVE_GAP_MS = 60 * 60 * 1000;
+export const CHECKPOINT_WAKE_PAD_MS = 6 * 60 * 1000;
+export const MIN_BURN_ACTIVE_MS = 10 * 60 * 1000;
+export const DAILY_RHYTHM_WINDOW_DAYS = 14;
+export const DAILY_RHYTHM_MIN_DAYS = 3;
+export const DAILY_RHYTHM_MAX_HOURS_PER_DAY = 16;
 
-const MIN_BURN_SPAN_MS = 10 * 60 * 1000;
+const PRUNED_CHECKPOINT_MIN_COUNT = 60;
 const SHALLOW_USED_PCT_THRESHOLD = 3;
 
 export function clampFraction(value) {
@@ -96,11 +104,172 @@ export function normalizeObservation(raw) {
   if (!Number.isFinite(observedCost) || !Number.isFinite(observedTokens) || !Number.isFinite(observedRequests)) {
     return null;
   }
+  const activeMsRaw = toFiniteOrNull(raw.activeMs);
+  const activeMs = activeMsRaw !== null && activeMsRaw >= 0 ? Math.round(activeMsRaw) : null;
   return {
     observedCost: roundNum(Math.max(0, observedCost), 6),
     observedTokens: Math.max(0, Math.round(observedTokens)),
     observedRequests: Math.max(0, Math.round(observedRequests)),
-    unpricedRequests: Number.isFinite(unpricedRequests) ? Math.max(0, Math.round(unpricedRequests)) : 0
+    unpricedRequests: Number.isFinite(unpricedRequests) ? Math.max(0, Math.round(unpricedRequests)) : 0,
+    ...(activeMs !== null ? { activeMs } : {})
+  };
+}
+
+/**
+ * 基于请求时间戳序列计算真实活跃工作时长（心跳合并算法）：
+ * - 相邻请求间隔 <= idleGapMs（默认 15 分钟）合并为连续活跃段，超出视为离席/休眠断开
+ * - 每个独立活跃段补 tailPadMs（默认 2 分钟）覆盖末次生成与阅读时间，总时长不超过 maxDurationMs
+ */
+export function computeActiveDurationMsFromTimestamps(
+  timestamps,
+  {
+    idleGapMs = ACTIVE_IDLE_GAP_MS,
+    tailPadMs = ACTIVE_SEGMENT_TAIL_MS,
+    maxDurationMs = Infinity
+  } = {}
+) {
+  if (!Array.isArray(timestamps) || timestamps.length === 0) return 0;
+  const valid = [];
+  for (const raw of timestamps) {
+    const ts = Number(raw);
+    if (Number.isFinite(ts) && ts > 0) valid.push(ts);
+  }
+  if (valid.length === 0) return 0;
+  valid.sort((a, b) => a - b);
+
+  const safeGap = Math.max(60_000, Number(idleGapMs) || ACTIVE_IDLE_GAP_MS);
+  const safePad = Math.max(0, Number(tailPadMs) || ACTIVE_SEGMENT_TAIL_MS);
+  let totalMs = safePad;
+  for (let i = 1; i < valid.length; i++) {
+    const dt = valid[i] - valid[i - 1];
+    if (dt <= 0) continue;
+    totalMs += dt <= safeGap ? dt : safePad;
+  }
+  if (Number.isFinite(maxDurationMs) && maxDurationMs >= 0) {
+    totalMs = Math.min(totalMs, maxDurationMs);
+  }
+  return Math.max(0, Math.round(totalMs));
+}
+
+function getLocalDayStartMs(ms) {
+  const d = new Date(ms);
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+}
+
+function formatLocalDayKey(ms) {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * 基于近 windowDays（默认 14）个完整本地自然日的请求时间戳计算个人自然日均活跃时长：
+ * - 自动排除当天未完结自然日，防止上午刚开工拉低均值
+ * - 将 0h 休息日/周末纳入自然日分母，自动适配工作日+休息日节奏；单日封顶 maxHoursPerDay（16h）防止偶发通宵自动化拉偏
+ * - 若观测跨度不足 minObservedDays（默认 3 个完整日），返回 available=false，绝不硬编天数或假设 24h
+ */
+export function computeDailyActiveRhythm(
+  timestamps,
+  {
+    now = Date.now(),
+    windowDays = DAILY_RHYTHM_WINDOW_DAYS,
+    minObservedDays = DAILY_RHYTHM_MIN_DAYS,
+    maxHoursPerDay = DAILY_RHYTHM_MAX_HOURS_PER_DAY,
+    idleGapMs = ACTIVE_IDLE_GAP_MS,
+    tailPadMs = ACTIVE_SEGMENT_TAIL_MS
+  } = {}
+) {
+  const safeNow = Number.isFinite(Number(now)) && Number(now) > 0 ? Number(now) : Date.now();
+  const safeWindowDays = Math.max(1, Math.min(60, Math.round(Number(windowDays) || DAILY_RHYTHM_WINDOW_DAYS)));
+  const safeMinDays = Math.max(1, Math.min(safeWindowDays, Math.round(Number(minObservedDays) || DAILY_RHYTHM_MIN_DAYS)));
+  const safeMaxHours = Math.max(1, Math.min(24, Number(maxHoursPerDay) || DAILY_RHYTHM_MAX_HOURS_PER_DAY));
+
+  const nowDt = new Date(safeNow);
+  const todayStartMs = new Date(nowDt.getFullYear(), nowDt.getMonth(), nowDt.getDate()).getTime();
+  const windowStartMs = new Date(nowDt.getFullYear(), nowDt.getMonth(), nowDt.getDate() - safeWindowDays).getTime();
+
+  const byDay = new Map();
+  let hasHistoryBeforeWindow = false;
+  let earliestDayStartMs = Infinity;
+
+  if (Array.isArray(timestamps)) {
+    for (const raw of timestamps) {
+      const ts = Number(raw);
+      if (!Number.isFinite(ts) || ts <= 0 || ts >= todayStartMs) continue;
+      if (ts < windowStartMs) {
+        hasHistoryBeforeWindow = true;
+        continue;
+      }
+      const key = formatLocalDayKey(ts);
+      let arr = byDay.get(key);
+      if (!arr) {
+        arr = [];
+        byDay.set(key, arr);
+        const dayStart = getLocalDayStartMs(ts);
+        if (dayStart < earliestDayStartMs) earliestDayStartMs = dayStart;
+      }
+      arr.push(ts);
+    }
+  }
+
+  const activeDays = byDay.size;
+  if (activeDays === 0) {
+    return {
+      available: false,
+      dailyActiveHours: null,
+      activeDays: 0,
+      observedDays: 0,
+      windowDays: safeWindowDays,
+      updatedAt: Math.round(safeNow)
+    };
+  }
+
+  const observedDays = hasHistoryBeforeWindow
+    ? safeWindowDays
+    : Math.max(1, Math.min(safeWindowDays, Math.round((todayStartMs - earliestDayStartMs) / (24 * 3600 * 1000))));
+
+  if (observedDays < safeMinDays) {
+    return {
+      available: false,
+      dailyActiveHours: null,
+      activeDays,
+      observedDays,
+      windowDays: safeWindowDays,
+      updatedAt: Math.round(safeNow)
+    };
+  }
+
+  let cappedTotalHours = 0;
+  for (const dayTs of byDay.values()) {
+    const dayMs = computeActiveDurationMsFromTimestamps(dayTs, {
+      idleGapMs,
+      tailPadMs,
+      maxDurationMs: 24 * 3600 * 1000
+    });
+    cappedTotalHours += Math.min(safeMaxHours, dayMs / 3600000);
+  }
+
+  const rawDailyHours = cappedTotalHours / observedDays;
+  if (!Number.isFinite(rawDailyHours) || rawDailyHours < 0.1) {
+    return {
+      available: false,
+      dailyActiveHours: null,
+      activeDays,
+      observedDays,
+      windowDays: safeWindowDays,
+      updatedAt: Math.round(safeNow)
+    };
+  }
+
+  return {
+    available: true,
+    dailyActiveHours: roundNum(rawDailyHours, 1),
+    activeDays,
+    observedDays,
+    windowDays: safeWindowDays,
+    updatedAt: Math.round(safeNow)
   };
 }
 
@@ -138,77 +307,183 @@ export function isIdleQuotaCycle(entry, { strictZeroUsage = true } = {}) {
   return true;
 }
 
+/**
+ * 基于真实活跃时长计算燃尽速度与剩余可支撑活跃小时（彻底废除 24h 墙钟分母）：
+ * 1. 优先采用本地请求时间戳聚类得到的 explicitActiveMs（剔除 >15m 离席/休眠空档，且不受 128 点裁剪影响）
+ * 2. 存在跨端缺口时分子同步取本机有效扣减段 effectiveDelta 与 effectiveObservedCostUsd，保持分子分母口径一致
+ * 3. 无本地请求时间戳（如纯跨端消费或旧归档记录）时降级按未裁剪 checkpoint 活跃间隔估算（剔除 >60m 休眠与 0 请求微抖动）
+ */
 function computeBurnMetrics({
-  rawPoints,
+  points,
   cycleStartMs,
-  resetTimeMs,
-  active,
   latestFraction,
   observedCostUsd,
-  windowMs,
-  now
+  hasRemoteGap = false,
+  effectiveDelta = 0,
+  effectiveObservedCostUsd = null,
+  explicitActiveMs = null
 }) {
   const usedPct = Math.max(0, (1 - latestFraction) * 100);
   const remainingPct = Math.max(0, latestFraction * 100);
-  if (usedPct < 0.5 || !Array.isArray(rawPoints) || rawPoints.length === 0) {
+  const cleanActiveMs = toFiniteOrNull(explicitActiveMs);
+
+  // 1) 主路径：基于本地请求时间戳统计的真实活跃时长
+  if (cleanActiveMs !== null && cleanActiveMs > 0) {
+    const targetUsedPct = hasRemoteGap
+      ? Math.max(0, Number(effectiveDelta || 0) * 100)
+      : usedPct;
+    const targetCostUsd = hasRemoteGap
+      ? toFiniteOrNull(effectiveObservedCostUsd)
+      : toFiniteOrNull(observedCostUsd);
+
+    if (targetUsedPct < 0.5 || cleanActiveMs < MIN_BURN_ACTIVE_MS) {
+      return {
+        activeMs: Math.round(cleanActiveMs),
+        burnBasis: 'active',
+        burnPctPerHour: null,
+        burnUsdPerHour: null,
+        estimatedHoursToDeplete: null
+      };
+    }
+
+    const activeHours = cleanActiveMs / 3600000;
+    const burnPctPerHour = roundNum(targetUsedPct / activeHours, 2);
+    const burnUsdPerHour = targetCostUsd !== null && targetCostUsd > 0
+      ? roundNum(targetCostUsd / activeHours, 2)
+      : null;
+    const estimatedHoursToDeplete = burnPctPerHour > 0
+      ? roundNum(remainingPct / burnPctPerHour, 1)
+      : null;
+
     return {
+      activeMs: Math.round(cleanActiveMs),
+      burnBasis: 'active',
+      burnPctPerHour,
+      burnUsdPerHour,
+      estimatedHoursToDeplete
+    };
+  }
+
+  // 2) 降级路径：基于未裁剪 checkpoint 活跃间隔估算（剔除 >60m 睡眠/离席与纯 0 请求滚动微抖动）
+  if (usedPct < 0.5 || !Array.isArray(points) || points.length === 0) {
+    return {
+      activeMs: null,
+      burnBasis: 'none',
       burnPctPerHour: null,
       burnUsdPerHour: null,
       estimatedHoursToDeplete: null
     };
   }
 
-  const latestPoint = rawPoints[rawPoints.length - 1];
-  const latestAt = Number(latestPoint.atMs || 0);
-  if (latestAt <= 0) {
+  const isPrunedHead =
+    points.length >= PRUNED_CHECKPOINT_MIN_COUNT &&
+    (Number(points[1].atMs || 0) - Number(points[0].atMs || 0)) > CHECKPOINT_ACTIVE_GAP_MS;
+  const workPts = isPrunedHead ? points.slice(1) : points;
+  if (workPts.length === 0) {
     return {
+      activeMs: null,
+      burnBasis: 'none',
       burnPctPerHour: null,
       burnUsdPerHour: null,
       estimatedHoursToDeplete: null
     };
   }
 
-  let firstConsumeAt = 0;
-  const firstPoint = rawPoints[0];
-  if (firstPoint.fraction < 1 - MIN_FRACTION_CHANGE || Number(firstPoint.observedRequests || 0) > 0) {
-    firstConsumeAt = cycleStartMs > 0 && cycleStartMs < latestAt
-      ? Math.max(cycleStartMs, latestAt - windowMs)
-      : firstPoint.atMs;
+  let activeMs = 0;
+  const hasAnyLocalReqs = workPts.some((p) => Number(p.observedRequests || 0) > 0);
+
+  if (workPts.length === 1) {
+    const onlyAt = Number(workPts[0].atMs || 0);
+    const dt = cycleStartMs > 0 && onlyAt > cycleStartMs ? onlyAt - cycleStartMs : 0;
+    if (dt > 0 && dt <= CHECKPOINT_ACTIVE_GAP_MS) {
+      activeMs = dt;
+    }
   } else {
-    let dropIdx = -1;
-    for (let i = 1; i < rawPoints.length; i++) {
-      if (rawPoints[i].fraction < 1 - MIN_FRACTION_CHANGE || Number(rawPoints[i].observedRequests || 0) > 0) {
-        dropIdx = i;
-        break;
+    let startIdx = 0;
+    if (!isPrunedHead) {
+      const firstPt = workPts[0];
+      const firstHasConsume = firstPt.fraction < 1 - MIN_FRACTION_CHANGE || Number(firstPt.observedRequests || 0) > 0;
+      if (firstHasConsume) {
+        startIdx = 0;
+        if (cycleStartMs > 0 && Number(firstPt.atMs || 0) > cycleStartMs) {
+          const leadDt = Number(firstPt.atMs) - cycleStartMs;
+          activeMs += leadDt <= CHECKPOINT_ACTIVE_GAP_MS ? leadDt : CHECKPOINT_WAKE_PAD_MS;
+        }
+      } else {
+        let dropIdx = -1;
+        for (let i = 1; i < workPts.length; i++) {
+          if (workPts[i].fraction < 1 - MIN_FRACTION_CHANGE || Number(workPts[i].observedRequests || 0) > 0) {
+            dropIdx = i;
+            break;
+          }
+        }
+        if (dropIdx < 0) {
+          return {
+            activeMs: null,
+            burnBasis: 'none',
+            burnPctPerHour: null,
+            burnUsdPerHour: null,
+            estimatedHoursToDeplete: null
+          };
+        }
+        startIdx = dropIdx - 1;
       }
     }
-    firstConsumeAt = dropIdx > 0
-      ? rawPoints[dropIdx - 1].atMs
-      : (cycleStartMs > 0 ? cycleStartMs : firstPoint.atMs);
+
+    for (let i = startIdx + 1; i < workPts.length; i++) {
+      const prev = workPts[i - 1];
+      const cur = workPts[i];
+      const dt = Number(cur.atMs || 0) - Number(prev.atMs || 0);
+      if (dt <= 0) continue;
+
+      const bothHaveObs = hasCheckpointObservation(prev) && hasCheckpointObservation(cur);
+      const dReqs = bothHaveObs ? Number(cur.observedRequests) - Number(prev.observedRequests) : null;
+      const fracDropped = (prev.fraction - cur.fraction) >= MIN_FRACTION_CHANGE;
+      const isActiveInterval = (hasAnyLocalReqs && bothHaveObs)
+        ? (dReqs > 0)
+        : fracDropped;
+      if (!isActiveInterval) continue;
+
+      activeMs += dt <= CHECKPOINT_ACTIVE_GAP_MS ? dt : CHECKPOINT_WAKE_PAD_MS;
+    }
   }
 
-  const endAt = active && Number.isFinite(now) && now > latestAt
-    ? (resetTimeMs > 0 ? Math.min(now, resetTimeMs) : now)
-    : latestAt;
-  const spanMs = Math.max(0, endAt - firstConsumeAt);
-  if (spanMs < MIN_BURN_SPAN_MS) {
+  let deltaPct = usedPct;
+  let deltaCost = toFiniteOrNull(observedCostUsd);
+  if (isPrunedHead) {
+    const headPt = workPts[0];
+    const tailPt = workPts[workPts.length - 1];
+    deltaPct = Math.max(0, (headPt.fraction - tailPt.fraction) * 100);
+    deltaCost = hasCheckpointObservation(headPt) && hasCheckpointObservation(tailPt)
+      ? Math.max(0, Number(tailPt.observedCost) - Number(headPt.observedCost))
+      : null;
+  } else if (hasRemoteGap && hasAnyLocalReqs) {
+    deltaPct = Math.max(0, Number(effectiveDelta || 0) * 100);
+    deltaCost = toFiniteOrNull(effectiveObservedCostUsd);
+  }
+
+  if (deltaPct < 0.5 || activeMs < MIN_BURN_ACTIVE_MS) {
     return {
+      activeMs: activeMs > 0 ? Math.round(activeMs) : null,
+      burnBasis: activeMs > 0 ? 'checkpoint' : 'none',
       burnPctPerHour: null,
       burnUsdPerHour: null,
       estimatedHoursToDeplete: null
     };
   }
 
-  const hours = spanMs / 3600000;
-  const burnPctPerHour = roundNum(usedPct / hours, 2);
-  const burnUsdPerHour = observedCostUsd !== null && observedCostUsd > 0
-    ? roundNum(observedCostUsd / hours, 2)
+  const hours = activeMs / 3600000;
+  const burnPctPerHour = roundNum(deltaPct / hours, 2);
+  const burnUsdPerHour = deltaCost !== null && deltaCost > 0
+    ? roundNum(deltaCost / hours, 2)
     : null;
   const estimatedHoursToDeplete = burnPctPerHour > 0
     ? roundNum(remainingPct / burnPctPerHour, 1)
     : null;
 
   return {
+    activeMs: Math.round(activeMs),
+    burnBasis: 'checkpoint',
     burnPctPerHour,
     burnUsdPerHour,
     estimatedHoursToDeplete
@@ -254,16 +529,23 @@ export function analyzeQuotaCycle(record, { currentObservation = null, now = Dat
   let remoteGapLocked = Boolean(record?.remoteGapLocked);
   let hasRemoteGap = remoteGapLocked;
 
+  const explicitActiveMs = (() => {
+    const fromObs = toFiniteOrNull(normCurObs?.activeMs);
+    if (fromObs !== null && fromObs > 0) return fromObs;
+    const fromRec = toFiniteOrNull(record?.activeMs);
+    return fromRec !== null && fromRec > 0 ? fromRec : null;
+  })();
+
   if (observedPoints.length === 0 && !normCurObs) {
     const burn = computeBurnMetrics({
-      rawPoints,
+      points: rawPoints,
       cycleStartMs,
-      resetTimeMs,
-      active: record?.active === true,
       latestFraction: fraction,
       observedCostUsd: null,
-      windowMs,
-      now
+      hasRemoteGap: Boolean(record?.hasRemoteGap),
+      effectiveDelta: 0,
+      effectiveObservedCostUsd: null,
+      explicitActiveMs
     });
     return {
       cycleStartMs,
@@ -488,14 +770,14 @@ export function analyzeQuotaCycle(record, { currentObservation = null, now = Dat
   }
 
   const burn = computeBurnMetrics({
-    rawPoints: rawPoints.length > 0 ? rawPoints : points,
+    points: points.length > 0 ? points : rawPoints,
     cycleStartMs,
-    resetTimeMs,
-    active: record?.active === true,
     latestFraction: latestPoint.fraction,
     observedCostUsd: latestPoint.observedCost,
-    windowMs,
-    now
+    hasRemoteGap,
+    effectiveDelta,
+    effectiveObservedCostUsd: effectiveObservedCost,
+    explicitActiveMs
   });
 
   return {

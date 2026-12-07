@@ -8,6 +8,8 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   analyzeQuotaCycle,
   buildQuotaBaselinesAndHealth,
+  computeActiveDurationMsFromTimestamps,
+  computeDailyActiveRhythm,
   isIdleQuotaCycle
 } from '../src/core/quota-calibration.mjs';
 import {
@@ -776,6 +778,237 @@ test('L1 终审回归 Major-6: 长时间休眠后由 100% 空转转入消耗时�
     assert.equal(cyc.checkpoints[0].atMs, t1, '合成满额锚点时间戳必须钳位到新周期起点 cycleStartMs，不得回溯到 8 小时前休眠点');
     assert.equal(cyc.burnPctPerHour, null, '真实经过仅 2 分钟（<5 分钟门槛），不得输出被 8 小时跨度稀释的虚假燃尽速度');
     assert.equal(cyc.burnUsdPerHour, null);
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('活跃时长燃尽与个人作息基线: 剔除休眠空档、跨端缺口分子对齐、未裁剪尾段降级与 SQLite v1->v2 热迁移', () => {
+  const MIN = 60_000;
+  const HOUR = 3600_000;
+  const DAY = 24 * HOUR;
+
+  // 1) 心跳合并：两段 20m 工作中间隔 8h 睡眠 -> 仅计两段真实活跃时长（20m+2m + 20m+2m = 44m）
+  const base = Date.parse('2026-12-06T01:00:00Z');
+  const tsBurst = [
+    base,
+    base + 5 * MIN,
+    base + 12 * MIN,
+    base + 20 * MIN,
+    // 8 小时过夜休眠
+    base + 8 * HOUR + 20 * MIN,
+    base + 8 * HOUR + 30 * MIN,
+    base + 8 * HOUR + 40 * MIN
+  ];
+  assert.equal(computeActiveDurationMsFromTimestamps(tsBurst), 44 * MIN);
+  assert.equal(computeActiveDurationMsFromTimestamps(tsBurst, { maxDurationMs: 30 * MIN }), 30 * MIN);
+
+  // 2) 个人近 14 天作息基线：排除当天不完整日、纳入 0h 休息日、单日封顶 16h、不足 3 天不编造
+  const nowLocal = new Date(2026, 11, 15, 10, 30, 0).getTime(); // 本地 2026-12-15 10:30
+  const makeDayTimestamps = (daysAgo, hours, startHour = 9) => {
+    const start = new Date(2026, 11, 15 - daysAgo, startHour, 0, 0).getTime();
+    const out = [];
+    const steps = Math.max(1, Math.round(hours * 6)); // 每 10m 一个请求
+    for (let i = 0; i <= steps; i++) {
+      const t = start + i * 10 * MIN;
+      if (t <= start + hours * HOUR) out.push(t);
+    }
+    return out;
+  };
+
+  // 新号仅 2 天完整历史 -> available=false
+  const shortHistory = [...makeDayTimestamps(1, 8), ...makeDayTimestamps(2, 8), ...makeDayTimestamps(0, 1)];
+  const shortRhythm = computeDailyActiveRhythm(shortHistory, { now: nowLocal });
+  assert.equal(shortRhythm.available, false);
+  assert.equal(shortRhythm.dailyActiveHours, null);
+  assert.equal(shortRhythm.observedDays, 2);
+
+  // 完整 14 天：10 个工作日各 8h（4 天周末 0h）+ 1 个额外前导历史点 + 当天未完结 1h（必须忽略）
+  const weekdayTs = [new Date(2026, 11, 15 - 20, 10, 0, 0).getTime(), ...makeDayTimestamps(0, 1)];
+  for (const dAgo of [1, 2, 3, 4, 5, 8, 9, 10, 11, 12]) {
+    weekdayTs.push(...makeDayTimestamps(dAgo, 8));
+  }
+  const weekdayRhythm = computeDailyActiveRhythm(weekdayTs, { now: nowLocal });
+  assert.equal(weekdayRhythm.available, true);
+  assert.equal(weekdayRhythm.observedDays, 14);
+  assert.equal(weekdayRhythm.activeDays, 10);
+  // 10 * ~8.03h / 14 ≈ 5.7h/天
+  assert.ok(weekdayRhythm.dailyActiveHours >= 5.6 && weekdayRhythm.dailyActiveHours <= 5.9, `应约 5.7h/天，实际 ${weekdayRhythm.dailyActiveHours}`);
+
+  // 单日 22h 自动化通宵必须按 16h 封顶，避免拉爆日常基线（从 01:00 开始确保 22h 完整落于同日内）
+  const extremeTs = [
+    ...makeDayTimestamps(1, 22, 1),
+    ...makeDayTimestamps(2, 22, 1),
+    ...makeDayTimestamps(3, 22, 1),
+    ...makeDayTimestamps(4, 22, 1)
+  ];
+  const cappedRhythm = computeDailyActiveRhythm(extremeTs, { now: nowLocal });
+  assert.equal(cappedRhythm.available, true);
+  assert.equal(cappedRhythm.observedDays, 4, '无更早历史时仅按实际观测 4 天为分母，不得误除 14');
+  assert.equal(cappedRhythm.dailyActiveHours, 16);
+
+  // 3) analyzeQuotaCycle：显式 activeMs 拒绝 24h 睡眠稀释，且跨端缺口时分子取本机有效段
+  const t0 = Date.parse('2026-12-06T00:00:00Z');
+  const activeCal = analyzeQuotaCycle({
+    id: 'alice@example.com::gemini-weekly',
+    bucketId: 'gemini-weekly',
+    window: 'weekly',
+    active: true,
+    cycleStartMs: t0,
+    resetTimeMs: t0 + 7 * DAY,
+    lastAt: t0 + 24 * HOUR,
+    checkpoints: [
+      { atMs: t0, fraction: 1.0, observedCost: 0, observedTokens: 0, observedRequests: 0 },
+      { atMs: t0 + 24 * HOUR, fraction: 0.92, observedCost: 160, observedTokens: 400_000_000, observedRequests: 2000 }
+    ]
+  }, {
+    currentObservation: { observedCost: 160, observedTokens: 400_000_000, observedRequests: 2000, activeMs: 8 * HOUR },
+    now: t0 + 24 * HOUR
+  });
+  assert.equal(activeCal.burnBasis, 'active');
+  assert.equal(activeCal.activeMs, 8 * HOUR);
+  assert.equal(activeCal.burnPctPerHour, 1, '8% / 8 活跃h = 1%/活跃h（不被 24h 墙钟稀释成 0.33%）');
+  assert.equal(activeCal.burnUsdPerHour, 20);
+  assert.equal(activeCal.estimatedHoursToDeplete, 92);
+
+  // 含跨端缺口（远端先扣 10%，本机再活跃 2h 扣 4% / $80）：分子必须按本机有效段 4% 算（2%/活跃h），而非总掉额 14%
+  const gapCal = analyzeQuotaCycle({
+    id: 'alice@example.com::gemini-weekly',
+    bucketId: 'gemini-weekly',
+    window: 'weekly',
+    active: true,
+    cycleStartMs: t0,
+    resetTimeMs: t0 + 7 * DAY,
+    lastAt: t0 + 4 * HOUR,
+    checkpoints: [
+      { atMs: t0, fraction: 1.0, observedCost: 0, observedTokens: 0, observedRequests: 0 },
+      { atMs: t0 + 2 * HOUR, fraction: 0.9, observedCost: 0, observedTokens: 0, observedRequests: 0 },
+      { atMs: t0 + 4 * HOUR, fraction: 0.86, observedCost: 80, observedTokens: 200_000_000, observedRequests: 400 }
+    ]
+  }, {
+    currentObservation: { observedCost: 80, observedTokens: 200_000_000, observedRequests: 400, activeMs: 2 * HOUR },
+    now: t0 + 4 * HOUR
+  });
+  assert.equal(gapCal.hasRemoteGap, true);
+  assert.equal(gapCal.burnPctPerHour, 2, '跨端缺口周期须按本机有效掉额 4% / 2 活跃h = 2%/活跃h');
+  assert.equal(gapCal.burnUsdPerHour, 40);
+
+  // 4) 无 activeMs 降级至 checkpoint 路径：剔除 >60m 过夜睡眠与尾部 0 请求滚动微抖动
+  const cpFallbackCal = analyzeQuotaCycle({
+    id: 'alice@example.com::gemini-5h',
+    bucketId: 'gemini-5h',
+    window: '5h',
+    active: true,
+    cycleStartMs: t0,
+    resetTimeMs: t0 + 5 * HOUR,
+    lastAt: t0 + 10 * HOUR,
+    checkpoints: [
+      { atMs: t0, fraction: 1.0, observedCost: 0, observedTokens: 0, observedRequests: 0 },
+      { atMs: t0 + 30 * MIN, fraction: 0.97, observedCost: 15, observedTokens: 30_000_000, observedRequests: 50 },
+      // 过夜 8 小时后醒来再做 30 分钟
+      { atMs: t0 + 8 * HOUR + 30 * MIN, fraction: 0.96, observedCost: 20, observedTokens: 40_000_000, observedRequests: 70 },
+      { atMs: t0 + 9 * HOUR, fraction: 0.94, observedCost: 30, observedTokens: 60_000_000, observedRequests: 110 },
+      // 尾部 0 请求微抖动（持续 1 小时，不得计入活跃时长）
+      { atMs: t0 + 9 * HOUR + 30 * MIN, fraction: 0.942, observedCost: 30, observedTokens: 60_000_000, observedRequests: 110 },
+      { atMs: t0 + 10 * HOUR, fraction: 0.94, observedCost: 30, observedTokens: 60_000_000, observedRequests: 110 }
+    ]
+  }, { now: t0 + 10 * HOUR });
+  assert.equal(cpFallbackCal.burnBasis, 'checkpoint');
+  // 活跃段 = 30m + 6m(唤醒补段) + 30m = 66m = 1.1h -> 6% / 1.1h ≈ 5.45%/活跃h
+  assert.equal(cpFallbackCal.activeMs, 66 * MIN);
+  assert.ok(cpFallbackCal.burnPctPerHour > 5.0 && cpFallbackCal.burnPctPerHour < 6.0);
+
+  // 4b) 被裁剪的周限额 checkpoint（>=60 点且 pts[0]->pts[1] 存在大裁剪空洞）：仅按未裁剪尾段同口径算分母与分子
+  const prunedCps = [
+    { atMs: t0, fraction: 1.0, observedCost: 0, observedTokens: 0, observedRequests: 0 }
+  ];
+  const tailStart = t0 + 48 * HOUR; // 前 48 小时已掉 30% 且中间采样点已被裁剪
+  for (let i = 0; i < 60; i++) {
+    // 尾段 60 点，每 6m 掉 0.1%（总计 59 * 6m = 5.9h，尾段净掉 5.9%，速率精确为 1.0%/活跃h）
+    prunedCps.push({
+      atMs: tailStart + i * 6 * MIN,
+      fraction: Number((0.7 - i * 0.001).toFixed(4)),
+      observedCost: 600 + i * 2,
+      observedTokens: 1_000_000_000 + i * 5_000_000,
+      observedRequests: 5000 + i * 20
+    });
+  }
+  const prunedCal = analyzeQuotaCycle({
+    id: 'alice@example.com::gemini-weekly',
+    bucketId: 'gemini-weekly',
+    window: 'weekly',
+    active: false,
+    cycleStartMs: t0,
+    resetTimeMs: t0 + 7 * DAY,
+    lastAt: prunedCps[prunedCps.length - 1].atMs,
+    checkpoints: prunedCps
+  }, { now: prunedCps[prunedCps.length - 1].atMs });
+  assert.equal(prunedCal.burnBasis, 'checkpoint');
+  assert.equal(prunedCal.burnPctPerHour, 1, '被裁剪尾段必须分子分母同区间，精确得 1%/活跃h 而非被前 30% 夸大到 6%/h');
+
+  // 5) SQLite v1 旧库无 active_ms / burn_basis 列时的无损 ALTER TABLE 迁移与 usage_rhythm_json 持久化读取
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-quota-v1-v2-'));
+  try {
+    const dbPath = getQuotaHotDbPath({ dataDir });
+    mkdirSync(join(dataDir, 'db'), { recursive: true });
+    const legacyDb = new DatabaseSync(dbPath);
+    legacyDb.exec(`
+      CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO schema_meta (key, value) VALUES ('schema_version', '1');
+      CREATE TABLE quota_cycles (
+        cycle_key TEXT PRIMARY KEY, bucket_record_id TEXT NOT NULL, account_email TEXT NOT NULL DEFAULT '',
+        pool_key TEXT NOT NULL DEFAULT 'gemini', bucket_id TEXT NOT NULL, group_name TEXT NOT NULL DEFAULT '',
+        window_name TEXT NOT NULL DEFAULT '5h', active INTEGER NOT NULL DEFAULT 0,
+        cycle_start_ms INTEGER NOT NULL DEFAULT 0, reset_time_ms INTEGER NOT NULL DEFAULT 0,
+        last_at INTEGER NOT NULL DEFAULT 0, fraction REAL NOT NULL DEFAULT 1,
+        checkpoint_count INTEGER NOT NULL DEFAULT 0, has_remote_gap INTEGER NOT NULL DEFAULT 0,
+        remote_gap_locked INTEGER NOT NULL DEFAULT 0, observed_cost_usd REAL, observed_tokens INTEGER,
+        observed_requests INTEGER, unpriced_requests INTEGER NOT NULL DEFAULT 0,
+        estimate_usd REAL, usd_per_pct REAL, remaining_usd REAL, estimate_tokens INTEGER, remaining_tokens INTEGER,
+        confidence TEXT NOT NULL DEFAULT 'unknown', rebound_count INTEGER NOT NULL DEFAULT 0,
+        burn_pct_per_hour REAL, burn_usd_per_hour REAL, estimated_hours_to_deplete REAL,
+        cal_version INTEGER NOT NULL DEFAULT 2
+      );
+      CREATE TABLE quota_cycle_details (cycle_key TEXT PRIMARY KEY, checkpoints_json TEXT NOT NULL, point_count INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE account_timeline (since_ms INTEGER NOT NULL, email TEXT NOT NULL, PRIMARY KEY (since_ms, email));
+    `);
+    legacyDb.close();
+
+    const sampleAt = t0 + 24 * HOUR;
+    const mockObserver = {
+      refresh() {},
+      measureRange() {
+        return { observedCost: 165, observedTokens: 500_000_000, observedRequests: 2200, unpricedRequests: 0, activeMs: 9 * HOUR };
+      },
+      measureDailyRhythm(poolKey) {
+        return poolKey === 'gemini'
+          ? { available: true, dailyActiveHours: 9.6, activeDays: 14, observedDays: 14, windowDays: 14, updatedAt: sampleAt }
+          : { available: false, dailyActiveHours: null, activeDays: 0, observedDays: 0, windowDays: 14, updatedAt: sampleAt };
+      }
+    };
+
+    mergeAndSaveQuotaSamples([{
+      id: 'alice@example.com::gemini-weekly',
+      bucketId: 'gemini-weekly',
+      group: 'Gemini Models',
+      window: 'weekly',
+      fraction: 0.91,
+      resetTimeMs: t0 + 7 * DAY,
+      atMs: sampleAt
+    }], {
+      dataDir,
+      accountEmail: 'alice@example.com',
+      usageObserver: mockObserver,
+      now: sampleAt
+    });
+
+    const hist = readQuotaHistory({ dataDir, rangeDays: 30, now: sampleAt + 1000 });
+    assert.equal(hist.cycles.length, 1);
+    assert.equal(hist.cycles[0].activeMs, 9 * HOUR);
+    assert.equal(hist.cycles[0].burnBasis, 'active');
+    assert.equal(hist.cycles[0].burnPctPerHour, 1);
+    assert.equal(hist.usageRhythm['alice@example.com::gemini'].dailyActiveHours, 9.6);
+    assert.equal(hist.usageRhythm['::gemini'].observedDays, 14);
   } finally {
     rmSync(dataDir, { recursive: true, force: true });
   }

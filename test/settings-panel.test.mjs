@@ -1435,11 +1435,20 @@ test('额度周期与校准视图: 驾驶舱浅样本历史基线估算、池/�
       const tbody = sr.getElementById('quota-history-tbody');
       const hideIdleEl = sr.getElementById('quota-history-hide-idle');
 
-      // 1) 默认选中 Gemini 池 + 隐藏 0% 空转 -> 展示 3 条非空转 Gemini 周期
+      // 1) 默认选中 Gemini 池 + 隐藏 0% 空转 -> 展示 3 条非空转 Gemini 周期；趋势图默认选中周限额且排在首位
       assert.equal(tbody.children.length, 3, '默认应仅显示 3 条非空转 Gemini 周期');
       assert.match(cockpit.textContent, /按历史基线估算/, '浅样本（<3%）当前周期应明确提示按历史基线估算剩余价值');
       assert.ok(cockpit.querySelector('.qh-cockpit-diag.is-info'), '浅样本（<3%）即使初估偏低也不得误弹 is-danger 告警');
       assert.equal(cockpit.querySelector('.qh-cockpit-diag.is-danger'), null);
+
+      const trendBtns = sr.getElementById('quota-trend-window-toggle').querySelectorAll('button.qh-pill-btn');
+      assert.equal(trendBtns.length, 2);
+      assert.match(trendBtns[0].textContent, /周限额趋势/, '周限额趋势按钮须排在首位');
+      assert.equal(trendBtns[0].getAttribute('aria-pressed'), 'true', '趋势图默认须选中周限额');
+      assert.equal(trendBtns[1].getAttribute('aria-pressed'), 'false');
+
+      // 切换至 5h 趋势查看本夹具中的 5h 历史基线与趋势图
+      trendBtns[1].dispatch('click');
       assert.match(healthKpis.textContent, /基本稳定/);
       assert.ok(trendChart.querySelectorAll('svg').length === 1, '应渲染原生 SVG 跨周期价值趋势图');
       const baseLbl = trendChart.querySelector('text.qh-svg-baseline-label');
@@ -1754,6 +1763,211 @@ test('额度周期与校准视图 Major-2 回归: 重拉失败保底多账号脱
       await waitFor(() => detailCallIdx > beforeArchiveDetailCalls);
       await waitFor(() => tbody.children[1]?.textContent?.includes('88.00%'));
       assert.ok(tbody.children[1].textContent.includes('$66.00'), '活跃周期转归档后已展开详情行必须刷新出终态采样点');
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('额度周期与校准视图: 默认周限额趋势 + 活跃小时消耗速度 + 个人近 14 天作息折算与零明文隐私', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-qh-burn-'));
+  try {
+    const now = Date.now();
+    const secretEmail = 'private.dev@example.com';
+    const settings = loadSettings({ dataDir });
+    settings.modules.insights.accountEmailPrivacy = 'mask';
+
+    const makeHistory = ({ withRhythm = true, weeklyTight = false, fiveHTight = false } = {}) => ({
+      available: true,
+      engine: 'sqlite',
+      rangeDays: 30,
+      hotRetentionDays: 400,
+      accounts: [secretEmail],
+      usageRhythm: withRhythm
+        ? {
+          [`${secretEmail}::gemini`]: {
+            available: true,
+            dailyActiveHours: 9.6,
+            activeDays: 14,
+            observedDays: 14,
+            windowDays: 14,
+            updatedAt: now
+          }
+        }
+        : {},
+      cycles: [
+        {
+          cycleKey: 'k-5h-act',
+          id: `${secretEmail}::gemini-5h`,
+          accountEmail: secretEmail,
+          poolKey: 'gemini',
+          bucketId: 'gemini-5h',
+          window: '5h',
+          active: true,
+          fresh: true,
+          fraction: 0.96,
+          remainingPct: 96,
+          usedPct: 4,
+          cycleStartMs: now - 2 * 3600_000,
+          resetTimeMs: now + 3 * 3600_000,
+          lastAt: now - 60_000,
+          checkpointCount: 8,
+          observedCostUsd: 8,
+          observedRequests: 90,
+          observedTokens: 15_000_000,
+          estimateUsd: 520,
+          usdPerPct: 5.2,
+          remainingUsd: 499,
+          confidence: 'medium',
+          activeMs: Math.round(0.8 * 3600_000),
+          burnBasis: 'active',
+          burnPctPerHour: fiveHTight ? 48 : 3.2,
+          burnUsdPerHour: fiveHTight ? 96 : 10,
+          estimatedHoursToDeplete: fiveHTight ? 2.0 : 30.0
+        },
+        {
+          cycleKey: 'k-wk-act',
+          id: `${secretEmail}::gemini-weekly`,
+          accountEmail: secretEmail,
+          poolKey: 'gemini',
+          bucketId: 'gemini-weekly',
+          window: 'weekly',
+          active: true,
+          fresh: true,
+          fraction: 0.92,
+          remainingPct: 92,
+          usedPct: 8,
+          cycleStartMs: now - 24 * 3600_000,
+          resetTimeMs: now + 6 * 24 * 3600_000,
+          lastAt: now - 60_000,
+          checkpointCount: 40,
+          observedCostUsd: 168,
+          observedRequests: 2100,
+          observedTokens: 500_000_000,
+          estimateUsd: 2100,
+          usdPerPct: 21,
+          remainingUsd: 1932,
+          confidence: 'medium',
+          activeMs: Math.round(9.4 * 3600_000),
+          burnBasis: 'active',
+          burnPctPerHour: weeklyTight ? 2.5 : 0.85,
+          burnUsdPerHour: weeklyTight ? 52.5 : 17.87,
+          estimatedHoursToDeplete: weeklyTight ? 36.8 : 108.2
+        },
+        {
+          cycleKey: 'k-wk-prev',
+          id: `${secretEmail}::gemini-weekly`,
+          accountEmail: secretEmail,
+          poolKey: 'gemini',
+          bucketId: 'gemini-weekly',
+          window: 'weekly',
+          active: false,
+          fresh: false,
+          fraction: 0.55,
+          remainingPct: 55,
+          usedPct: 45,
+          cycleStartMs: now - 8 * 24 * 3600_000,
+          resetTimeMs: now - 24 * 3600_000,
+          lastAt: now - 24 * 3600_000,
+          checkpointCount: 100,
+          observedCostUsd: 945,
+          observedRequests: 12000,
+          observedTokens: 3_000_000_000,
+          estimateUsd: 2100,
+          usdPerPct: 21,
+          remainingUsd: 1155,
+          confidence: 'high'
+        }
+      ]
+    });
+
+    const histNormal = makeHistory({ withRhythm: true });
+    const session = await mountPanelInMockSandbox({
+      initialSettings: settings,
+      callHostImpl: async (method) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.13.2',
+            settings,
+            hostPrivacy: { hideAccountEmail: true, detected: true, source: 'test' },
+            quota: { available: true, accountEmail: secretEmail, fiveHour: histNormal.cycles[0], weekly: histNormal.cycles[1] },
+            quotaHistory: histNormal,
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.13.2' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      const cockpit = sr.getElementById('quota-cockpit-grid');
+      const trendChart = sr.getElementById('quota-trend-chart');
+      const healthKpis = sr.getElementById('quota-health-kpis');
+
+      // 1) 默认即渲染周限额趋势图与基线，无需手动切换
+      assert.match(healthKpis.textContent, /基本稳定/, '存在周限额历史校准样本时，首屏默认周趋势应直接计算健康度');
+      assert.equal(trendChart.querySelectorAll('svg').length, 1);
+
+      // 2) 5h 窗超 24h 活跃余量收敛为 ">24h · 本窗充裕"，不出现荒谬天数；周限额显示活跃速度与近 14 天作息折算
+      const card5h = cockpit.children[0];
+      const cardWeekly = cockpit.children[1];
+      assert.match(card5h.textContent, /3\.2% · \$10\.0 \/ 活跃h/);
+      assert.match(card5h.textContent, /持续使用 >24h · 本窗充裕/);
+      assert.equal(card5h.textContent.includes('1.3d'), false, '5h 窗口不得将活跃小时换算为天数展示');
+      assert.match(cardWeekly.textContent, /0\.8% · \$17\.9 \/ 活跃h|0\.9% · \$17\.9 \/ 活跃h/);
+      assert.match(cardWeekly.textContent, /可撑约 108 活跃h · 按近14天\(9\.6h\/天\)约 11\.3d · 充裕/);
+      assert.equal(cockpit.querySelectorAll('.qh-metric-sub.is-warn').length, 0);
+
+      // 隐私门禁：整张驾驶舱（含悬停 title 与所有属性）不得泄漏明文邮箱
+      const walkTextAndAttrs = (node) => {
+        if (!node) return '';
+        let buf = String(node.textContent || '') + ' ' + String(node.title || '');
+        if (node.attributes && typeof node.attributes === 'object') {
+          for (const [k, v] of Object.entries(node.attributes)) {
+            buf += ` ${k}=${String(v)}`;
+          }
+        }
+        if (Array.isArray(node.children)) {
+          for (const ch of node.children) buf += ' ' + walkTextAndAttrs(ch);
+        }
+        return buf;
+      };
+      assert.equal(walkTextAndAttrs(cockpit).includes(secretEmail), false, '脱敏模式下驾驶舱不得泄漏明文邮箱');
+
+      // 3) 缺历史作息样本（<3 天）时：周限额不编造天数，改为展示客观剩余日均可用百分比
+      const histNoRhythm = makeHistory({ withRhythm: false });
+      session.panel.updateQuota({
+        available: true,
+        accountEmail: secretEmail,
+        fiveHour: histNoRhythm.cycles[0],
+        weekly: histNoRhythm.cycles[1],
+        history: histNoRhythm
+      });
+      assert.match(cockpit.textContent, /可撑约 108 活跃h · 剩日均可用 15\.3%\/天/);
+
+      // 4) 紧张场景：5h 持续使用 2.0h < 剩 3h 与周限额按 9.6h/天 约 3.8d < 剩 6d 均须标黄预警「早于重置」
+      const histTight = makeHistory({ withRhythm: true, weeklyTight: true, fiveHTight: true });
+      session.panel.updateQuota({
+        available: true,
+        accountEmail: secretEmail,
+        fiveHour: histTight.cycles[0],
+        weekly: histTight.cycles[1],
+        history: histTight
+      });
+      assert.match(cockpit.textContent, /持续使用约 2\.0h 耗尽（早于重置）/);
+      assert.match(cockpit.textContent, /可撑约 37 活跃h · 按近14天\(9\.6h\/天\)约 3\.8d 耗尽（早于重置）/);
+      assert.equal(cockpit.querySelectorAll('.qh-metric-sub.is-warn').length, 2);
     } finally {
       session.panel.unmount();
     }
