@@ -230,7 +230,20 @@ export async function runRelayCli(argv = process.argv.slice(2)) {
     printJson({ ok: false, error: `未知子命令：${command}` });
     return 1;
   } catch (err) {
-    printJson({ ok: false, command, error: err?.message || String(err) });
+    const errMsg = err?.message || String(err);
+    const maybeSandboxNetErr =
+      command === 'handoff' &&
+      /(?:ECONNREFUSED|EPERM|EACCES|ENOTFOUND|ETIMEDOUT|EHOSTUNREACH|fetch failed|connect|network|loopback)/i.test(errMsg);
+    printJson({
+      ok: false,
+      command,
+      error: errMsg,
+      ...(maybeSandboxNetErr
+        ? {
+            hint: '若本机 Antigravity 正在运行但无法访问 127.0.0.1 本地 LS 端口，请检查 Antigravity v2.39+ 终端网络沙箱是否拦截了回环地址访问，或改走 /handoff 手动交接。'
+          }
+        : {})
+    });
     return 1;
   }
 }

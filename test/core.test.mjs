@@ -1053,9 +1053,10 @@ test('insights-contract: 常量冻结、文本 Token 估算、工作区 URI 归�
   });
 
   // 预期/已归因缓存重建诱因 vs 未明异常
-  assert.equal(EXPECTED_CACHE_DROP_CAUSES.length, 10);
+  assert.equal(EXPECTED_CACHE_DROP_CAUSES.length, 11);
   assert.equal(isExpectedCacheDropCause('prefix_rule_changed'), true);
   assert.equal(isExpectedCacheDropCause('image_attachment'), true);
+  assert.equal(isExpectedCacheDropCause('fork_cold_start'), true);
   assert.equal(isExpectedCacheDropCause('upstream_eviction'), false);
 
   // 新增日期/覆盖/pick/图片尺寸与工具来源纯函数校验
@@ -1077,8 +1078,8 @@ test('insights-contract: 常量冻结、文本 Token 估算、工作区 URI 归�
   assert.equal(resolveToolSourceLabel('read_file'), '内置');
   assert.equal(resolveToolSourceLabel('mcp_agy-fast_fast_batch_search', { mcpServers: ['agy-fast_fast'] }), 'MCP:agy-fast_fast');
 
-  // 全部 11 类缓存掉 0 诱因均有非空中文标签
-  assert.equal(CACHE_DROP_CAUSES.length, 11);
+  // 全部 12 类缓存掉 0 诱因均有非空中文标签
+  assert.equal(CACHE_DROP_CAUSES.length, 12);
   for (const cause of CACHE_DROP_CAUSES) {
     assert.equal(typeof CACHE_DROP_LABELS[cause], 'string');
     assert.ok(CACHE_DROP_LABELS[cause].length > 0, `缺少缓存重建标签：${cause}`);
@@ -1091,7 +1092,7 @@ test('insights-contract: 常量冻结、文本 Token 估算、工作区 URI 归�
   );
   assert.ok(CONTEXT_CATEGORY_META.every((c) => Boolean(c.label && c.tone)));
 
-  // 全部 7 类洞察事件类型均有标签
+  // 全部 8 类洞察事件类型均有标签
   assert.deepEqual(INSIGHTS_EVENT_TYPES, [
     'cache_drop',
     'compaction',
@@ -1099,7 +1100,8 @@ test('insights-contract: 常量冻结、文本 Token 估算、工作区 URI 归�
     'skill_load',
     'subagent_spawn',
     'prefix_change',
-    'settings_change'
+    'settings_change',
+    'fork_branch'
   ]);
   for (const evType of INSIGHTS_EVENT_TYPES) {
     assert.ok(typeof INSIGHTS_EVENT_LABELS[evType] === 'string' && INSIGHTS_EVENT_LABELS[evType].length > 0);
@@ -1218,7 +1220,7 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
     defaultToolSort: 'size',
     defaultFileSort: 'count',
     contextJumpEnabled: true,
-    contextModalShortcut: 'Ctrl+Shift+K',
+    contextModalShortcut: 'Ctrl+Alt+K',
     accountEmailPrivacy: 'auto'
   });
 
@@ -1294,6 +1296,11 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
   assert.deepEqual(bad.modules.insights, DEFAULT_SETTINGS.modules.insights);
   assert.equal(
     sanitizeSettings({ modules: { insights: { contextModalShortcut: 'ctrl+CTRL+k' } } }).modules.insights.contextModalShortcut,
+    'Ctrl+Alt+K'
+  );
+  // 老用户已保存的 Ctrl+Shift+K 配置必须保持不变
+  assert.equal(
+    sanitizeSettings({ modules: { insights: { contextModalShortcut: 'Ctrl+Shift+K' } } }).modules.insights.contextModalShortcut,
     'Ctrl+Shift+K'
   );
   assert.deepEqual(sanitizeSettings({ modules: { insights: null } }).modules.insights, DEFAULT_SETTINGS.modules.insights);

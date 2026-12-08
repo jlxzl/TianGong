@@ -393,7 +393,7 @@ test('insights-bridge: 8 个 insights.* RPC 全链路闭环、settings 透传与
       defaultToolSort: 'size',
       defaultFileSort: 'count',
       contextJumpEnabled: true,
-      contextModalShortcut: 'Ctrl+Shift+K',
+      contextModalShortcut: 'Ctrl+Alt+K',
       accountEmailPrivacy: 'auto'
     });
 

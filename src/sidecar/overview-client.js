@@ -736,8 +736,16 @@
   }
 
   function extractConversationId(pathname) {
-    const match = String(pathname || '').match(/^\/c\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})/);
+    const raw = String(pathname || '');
+    const forkMatch = raw.match(/^\/forked\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})/);
+    if (forkMatch) return forkMatch[2];
+    const match = raw.match(/^\/c\/([a-zA-Z0-9][a-zA-Z0-9_-]{0,127})/);
     return match ? match[1] : '';
+  }
+
+  function isCloudRemoteUri(rawUri) {
+    if (typeof rawUri !== 'string') return false;
+    return /^(?:https?:|cloud:|remote:|antigravity-cloud:|gcp:)/i.test(rawUri.trim());
   }
 
   function uriToLocalPath(rawUri) {
@@ -962,11 +970,21 @@
     if (preferredHost && narrowedPool.includes(preferredHost)) {
       return preferredHost;
     }
+    let focusedConvId = '';
+    const store = findReduxStore();
+    if (store) {
+      try {
+        focusedConvId = extractFocusedPaneCascadeId(store.getState());
+      } catch {
+        focusedConvId = '';
+      }
+    }
     const pathname = typeof location !== 'undefined' ? String(location.pathname || '') : '';
     const urlConvId = extractConversationId(pathname);
-    if (urlConvId) {
+    const preferredConvId = focusedConvId || urlConvId;
+    if (preferredConvId) {
       for (const cand of narrowedPool) {
-        if (resolveConversationIdForOverview(cand) === urlConvId) {
+        if (resolveConversationIdForOverview(cand) === preferredConvId) {
           return cand;
         }
       }
@@ -1034,8 +1052,63 @@
     return null;
   }
 
+  function extractFocusedPaneCascadeId(rootState) {
+    const layout = rootState && rootState.multiConvoLayout;
+    if (!layout || typeof layout !== 'object') return '';
+    const directFocused = pickValidConvId(layout.focusedCascadeId || layout.activeCascadeId || layout.focusedConversationId);
+    const focusedPaneId = String(layout.focusedPaneId || layout.activePaneId || layout.focusedId || '').trim();
+    const rootNode = layout.rootNode || layout.root || null;
+    if (rootNode && typeof rootNode === 'object' && focusedPaneId) {
+      const queue = [rootNode];
+      const visited = new Set();
+      let scanned = 0;
+      while (queue.length > 0 && scanned < 128) {
+        const node = queue.shift();
+        if (!node || typeof node !== 'object' || visited.has(node)) continue;
+        visited.add(node);
+        scanned += 1;
+        const nodeId = String(node.id || node.paneId || node.key || '').trim();
+        if (nodeId && nodeId === focusedPaneId) {
+          const cid = pickValidConvId(node.cascadeId || node.conversationId || node.trajectoryId);
+          if (cid) return cid;
+        }
+        if (Array.isArray(node.children)) {
+          for (const child of node.children) queue.push(child);
+        }
+        if (Array.isArray(node.panes)) {
+          for (const pane of node.panes) queue.push(pane);
+        }
+        if (node.first) queue.push(node.first);
+        if (node.second) queue.push(node.second);
+        if (node.left) queue.push(node.left);
+        if (node.right) queue.push(node.right);
+      }
+    }
+    return directFocused;
+  }
+
   function extractSummaryWorkspaceUri(summary) {
     if (!summary || typeof summary !== 'object') return '';
+    // Antigravity v2.39+ Worktree 分叉的真实路径在 trajectoryMetadata.workspaceUris / workspaceUris，
+    // 而 summary.workspaces[0] 仍可能保留原仓库路径，必须优先读取 workspaceUris。
+    const uriArrays = [
+      summary.trajectoryMetadata && summary.trajectoryMetadata.workspaceUris,
+      summary.workspaceUris
+    ];
+    let firstRawUri = '';
+    for (const arr of uriArrays) {
+      if (!Array.isArray(arr)) continue;
+      for (const item of arr) {
+        if (typeof item !== 'string' || !item.trim()) continue;
+        const trimmed = item.trim();
+        if (!firstRawUri) firstRawUri = trimmed;
+        if (!isCloudRemoteUri(trimmed) && uriToLocalPath(trimmed)) {
+          return trimmed;
+        }
+      }
+    }
+    if (firstRawUri) return firstRawUri;
+
     const lists = [
       summary.trajectoryMetadata && summary.trajectoryMetadata.workspaces,
       summary.workspaces
@@ -1062,6 +1135,29 @@
     return typeof direct === 'string' ? direct.trim() : '';
   }
 
+  function isCloudRemoteSession(rootState, conversationId, summary, rawUri) {
+    // 绝不单独以 trajectoryMetadata.environmentId !== '' 判定云端：本地 Worktree 分叉同样携带 environmentId 且 cloud: false
+    if (summary && typeof summary === 'object') {
+      if (summary.cloud === true || summary.offlineRemoteControlCache === true) return true;
+      const meta = summary.trajectoryMetadata;
+      if (meta && typeof meta === 'object' && (meta.cloud === true || meta.offlineRemoteControlCache === true)) {
+        return true;
+      }
+    }
+    const ext = rootState && rootState.trajectorySummaries && rootState.trajectorySummaries.externalSummaries;
+    if (conversationId && ext && typeof ext === 'object') {
+      if (ext instanceof Map) {
+        if (ext.has(conversationId)) return true;
+      } else if (Object.prototype.hasOwnProperty.call(ext, conversationId)) {
+        return true;
+      }
+    }
+    if (rawUri && isCloudRemoteUri(rawUri)) {
+      return true;
+    }
+    return false;
+  }
+
   function hasSplitPaneHosts() {
     if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
       return false;
@@ -1077,35 +1173,51 @@
     const pathname = typeof location !== 'undefined' ? String(location.pathname || '') : '';
     let conversationId = extractConversationId(pathname);
     const allOverviews = queryOverviewCandidates();
+    let rootState = null;
     let summaries = null;
     const store = findReduxStore();
     if (store) {
       try {
-        const rootState = store.getState();
+        rootState = store.getState();
         summaries = rootState && rootState.trajectorySummaries && rootState.trajectorySummaries.summaries;
       } catch {
+        rootState = null;
         summaries = null;
       }
     }
-    if (allOverviews.length > 1 || (allOverviews.length === 1 && hasSplitPaneHosts())) {
+    const inSplitView = allOverviews.length > 1 || (allOverviews.length === 1 && hasSplitPaneHosts());
+    if (inSplitView) {
       const activeOv = preferredOverview || pickActiveOverviewPanel(rootSection && rootSection.parentNode);
       const paneConvId = resolveConversationIdForOverview(activeOv);
       if (paneConvId && (!summaries || summaries[paneConvId])) {
         conversationId = paneConvId;
+      } else {
+        const focusedConvId = extractFocusedPaneCascadeId(rootState);
+        if (focusedConvId && (!summaries || summaries[focusedConvId])) {
+          conversationId = focusedConvId;
+        }
+      }
+    } else if (/^\/forked\//.test(pathname)) {
+      const focusedConvId = extractFocusedPaneCascadeId(rootState);
+      if (focusedConvId && (!summaries || summaries[focusedConvId])) {
+        conversationId = focusedConvId;
       }
     }
+    let summary = null;
     let rawUri = '';
     if (conversationId && summaries) {
-      const summary = summaries[conversationId];
+      summary = summaries[conversationId] || null;
       rawUri = extractSummaryWorkspaceUri(summary);
     }
-    const isSshRemote = detectSshRemote(rawUri);
-    const workspaceRoot = isSshRemote ? '' : uriToLocalPath(rawUri);
+    const isCloudRemote = isCloudRemoteSession(rootState, conversationId, summary, rawUri);
+    const isSshRemote = !isCloudRemote && detectSshRemote(rawUri);
+    const workspaceRoot = (isSshRemote || isCloudRemote) ? '' : uriToLocalPath(rawUri);
     return {
       conversationId,
       rawUri,
       workspaceRoot,
-      isSshRemote
+      isSshRemote,
+      isCloudRemote
     };
   }
 
@@ -1311,6 +1423,7 @@
     conversationId: '',
     workspaceRoot: '',
     isSshRemote: false,
+    isCloudRemote: false,
     loading: false,
     loadedWorkspaceKey: '',
     loadingWorkspaceKey: '',
@@ -1560,7 +1673,7 @@
   }
 
   async function refreshWorkspace(forceDetect) {
-    if (!state.active || state.isSshRemote || !state.workspaceRoot) return;
+    if (!state.active || state.isSshRemote || state.isCloudRemote || !state.workspaceRoot) return;
     const targetWorkspace = state.workspaceRoot;
     const targetWsKey = normalizePathKey(targetWorkspace);
     const ticket = ++refreshTicket;
@@ -2672,7 +2785,10 @@
     const ctx = resolveWorkspaceContext(activeOverview);
     const prevWsKey = normalizePathKey(state.workspaceRoot);
     const nextWsKey = normalizePathKey(ctx.workspaceRoot);
-    const wsChanged = nextWsKey !== prevWsKey || ctx.isSshRemote !== state.isSshRemote;
+    const wsChanged =
+      nextWsKey !== prevWsKey ||
+      ctx.isSshRemote !== state.isSshRemote ||
+      ctx.isCloudRemote !== state.isCloudRemote;
     const convChanged = ctx.conversationId !== state.conversationId;
 
     if (convChanged || wsChanged) {
@@ -2686,6 +2802,7 @@
       refreshTicket += 1;
       state.workspaceRoot = ctx.workspaceRoot;
       state.isSshRemote = ctx.isSshRemote;
+      state.isCloudRemote = ctx.isCloudRemote;
       state.error = '';
       state.lastErrorAt = 0;
       state.autoRetryCount = 0;
@@ -2694,9 +2811,15 @@
       state.loadedWorkspaceKey = '';
       state.servers = [];
       state.detected = [];
-      state.needsRefresh = Boolean(!ctx.isSshRemote && ctx.workspaceRoot);
+      state.needsRefresh = Boolean(!ctx.isSshRemote && !ctx.isCloudRemote && ctx.workspaceRoot);
     } else if (ctx.workspaceRoot && ctx.workspaceRoot !== state.workspaceRoot) {
       state.workspaceRoot = ctx.workspaceRoot;
+    }
+
+    if (state.isCloudRemote) {
+      state.needsRefresh = false;
+      unmountOverviewSection();
+      return;
     }
 
     if (convChanged && !wsChanged && !state.isSshRemote && state.workspaceRoot) {
@@ -2707,7 +2830,7 @@
     if (!mounted) return;
 
     const currentWsKey = normalizePathKey(state.workspaceRoot);
-    const canLoad = Boolean(!state.isSshRemote && currentWsKey);
+    const canLoad = Boolean(!state.isSshRemote && !state.isCloudRemote && currentWsKey);
     const isUnloaded = canLoad && state.loadedWorkspaceKey !== currentWsKey;
     const isLoadingCurrent = state.loading && state.loadingWorkspaceKey === currentWsKey;
     const shouldRefresh = canLoad && (
@@ -2906,6 +3029,7 @@
       loadedWorkspaceKey: state.loadedWorkspaceKey,
       loading: state.loading,
       isSshRemote: state.isSshRemote,
+      isCloudRemote: state.isCloudRemote,
       serversCount: state.servers.length,
       otherRunningCount: state.otherRunning.length,
       overviewEnabled: state.clientSettings.enabled !== false
@@ -2953,10 +3077,12 @@
     const contextDrifted =
       ctx.conversationId !== state.conversationId ||
       ctxWsKey !== currentWsKey ||
-      ctx.isSshRemote !== state.isSshRemote;
-    const needWorkspace = !state.workspaceRoot && !state.isSshRemote;
-    const detached = !rootSection || !isElementConnected(rootSection) || Boolean(activeOverview && rootSection.parentNode !== activeOverview);
-    const canLoad = Boolean(!state.isSshRemote && currentWsKey);
+      ctx.isSshRemote !== state.isSshRemote ||
+      ctx.isCloudRemote !== state.isCloudRemote;
+    const isRemoteHidden = Boolean(state.isCloudRemote || ctx.isCloudRemote);
+    const needWorkspace = !state.workspaceRoot && !state.isSshRemote && !isRemoteHidden;
+    const detached = !isRemoteHidden && (!rootSection || !isElementConnected(rootSection) || Boolean(activeOverview && rootSection.parentNode !== activeOverview));
+    const canLoad = Boolean(!state.isSshRemote && !isRemoteHidden && currentWsKey);
     const isLoadingCurrent = state.loading && state.loadingWorkspaceKey === currentWsKey;
     const needInitialLoad = canLoad && !isLoadingCurrent && (
       state.needsRefresh ||

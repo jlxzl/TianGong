@@ -147,6 +147,7 @@ const EVENT_FILTER_DEFS: ReadonlyArray<{ key: EventFilterKey; label: string }> =
   { key: 'all', label: '全部' },
   { key: 'cache_drop', label: '缓存重建' },
   { key: 'compaction', label: '压缩' },
+  { key: 'fork_branch', label: '会话分叉' },
   { key: 'model_switch', label: '模型切换' },
   { key: 'skill_load', label: '技能加载' },
   { key: 'subagent_spawn', label: '子代理' },
@@ -1252,6 +1253,18 @@ export function mountSessionContextView(
     if (meta?.isChild) {
       addKv('角色', meta.agentName ? `子代理: ${meta.agentName}` : '子代理会话');
     }
+    if (meta?.isForked) {
+      const parentTag = meta.forkParentConversationId ? meta.forkParentConversationId.slice(0, 8) : '父会话';
+      const inheritedSteps = sessionData?.stats?.inheritedStepsCount ?? (
+        typeof meta.forkAtStepIndex === 'number' && meta.forkAtStepIndex >= 0 ? meta.forkAtStepIndex + 1 : 0
+      );
+      addKv(
+        '分叉来源',
+        `自 ${parentTag} 分叉（前 ${formatExactInt(inheritedSteps)} 步继承前缀不重复计费）`,
+        'tg-ctx-mono',
+        meta.forkParentConversationId || '会话分叉分支'
+      );
+    }
     if (sessionData && sessionData.found) {
       const av = sessionData.available;
       if (av && (!av.hasDb || !av.hasTranscript)) {
@@ -1394,6 +1407,22 @@ export function mountSessionContextView(
       );
       lHead.appendChild(unpricedBadge);
     }
+    const inheritedGens = Math.max(0, toSafeNum(stats.inheritedGenerationsCount, 0));
+    const inheritedSteps = Math.max(0, toSafeNum(stats.inheritedStepsCount, 0));
+    const inheritedCost = toSafeNum(stats.inheritedCostUsd, 0);
+    if (meta?.isForked && (inheritedGens > 0 || inheritedSteps > 0)) {
+      const forkBadge = createEl(
+        doc,
+        'span',
+        'tg-ctx-badge is-primary tg-ctx-fork-badge',
+        '已剥离继承前缀'
+      );
+      forkBadge.setAttribute(
+        'title',
+        `继承自父会话前 ${formatExactInt(inheritedSteps)} 步 / ${formatExactInt(inheritedGens)} 次历史调用（原值 ${formatUsd(inheritedCost)}），不重复计费`
+      );
+      lHead.appendChild(forkBadge);
+    }
     ledgerCard.appendChild(lHead);
 
     // 顶部 5 格浅灰统计瓷砖
@@ -1427,6 +1456,10 @@ export function mountSessionContextView(
     );
     ledgerCard.appendChild(numsGrid);
 
+    if (meta?.isForked && (inheritedGens > 0 || inheritedSteps > 0)) {
+      const forkNote = `分叉增量口径：上方费用与 Token 仅统计分叉后本分支调用；继承自父会话的 ${formatExactInt(inheritedSteps)} 步 / ${formatExactInt(inheritedGens)} 次历史调用（原值 ${formatUsd(inheritedCost)}）不重复计费。`;
+      ledgerCard.appendChild(createEl(doc, 'div', 'tg-ctx-stat-pricing-note', forkNote));
+    }
     if (pricingNote || unpricedModels.length > 0) {
       const noteText = pricingNote || `未定价模型：${unpricedModels.join(', ')}（以上费用不含未定价模型）`;
       ledgerCard.appendChild(createEl(doc, 'div', 'tg-ctx-stat-pricing-note', noteText));
@@ -2508,6 +2541,9 @@ export function mountSessionContextView(
           ? `Turn ${pt.turnIndex} (${pt.modelLabel || pt.model})`
           : `T${pt.turnIndex} · Req #${pt.generationIdx} (${pt.modelLabel || pt.model})`;
         tooltip.appendChild(createEl(doc, 'div', 'tg-ctx-card-title', headLine));
+        if (pt.isInherited) {
+          tooltip.appendChild(createEl(doc, 'div', 'tg-ctx-badge', '继承前缀 · 父会话已计费（本分支不重复计费）'));
+        }
         tooltip.appendChild(
           createEl(
             doc,
@@ -2556,7 +2592,7 @@ export function mountSessionContextView(
         const col = createEl(
           doc,
           'div',
-          `tg-ctx-tl-col ${currentMode === 'delta' ? 'is-delta' : ''} ${pinnedPointIndex === idx ? 'is-selected' : ''}`.trim()
+          `tg-ctx-tl-col ${currentMode === 'delta' ? 'is-delta' : ''} ${pinnedPointIndex === idx ? 'is-selected' : ''} ${pt.isInherited ? 'is-inherited' : ''}`.trim()
         );
         col.setAttribute('data-index', String(idx));
         col.setAttribute('tabindex', '0');
@@ -2747,6 +2783,9 @@ export function mountSessionContextView(
       );
       pTitle.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-mono', pt.modelLabel || pt.model));
       pTitle.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub tg-ctx-num', formatTime(pt.tsMs)));
+      if (pt.isInherited) {
+        pTitle.appendChild(createEl(doc, 'span', 'tg-ctx-badge', '继承前缀 · 不重复计费'));
+      }
       pHead.appendChild(pTitle);
 
       const pActions = createEl(doc, 'div', 'tg-ctx-pill-group');
@@ -2798,7 +2837,9 @@ export function mountSessionContextView(
       inlineMetrics.appendChild(mkInline('缓存', hitStr));
       inlineMetrics.appendChild(mkInline('吞吐', tpsStr));
       inlineMetrics.appendChild(mkInline('耗时', formatDuration(ptDur)));
-      inlineMetrics.appendChild(mkInline('费用', formatUsd(pt.estimatedCostUsd)));
+      inlineMetrics.appendChild(
+        mkInline('费用', pt.isInherited ? `${formatUsd(pt.estimatedCostUsd)} (继承不重复计费)` : formatUsd(pt.estimatedCostUsd))
+      );
       pinned.appendChild(inlineMetrics);
 
       if (Array.isArray(pt.milestones) && pt.milestones.length > 0) {
@@ -3804,6 +3845,11 @@ export function mountSessionContextView(
     const titleLine = createEl(doc, 'div', 'tg-ctx-step-title-line');
     titleLine.appendChild(createIconSpan(doc, isExpanded ? 'chevronDown' : 'chevronRight'));
     titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-step-idx', `#${step.stepIndex}`));
+    if (step.isForkNotice) {
+      titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-primary tg-ctx-fork-notice-tag', '分叉起点'));
+    } else if (step.isInherited) {
+      titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-badge tg-ctx-inherited-tag', '继承前缀 · 不重复计费'));
+    }
     if (deltaTag === 'added') {
       titleLine.appendChild(createEl(doc, 'span', 'tg-ctx-badge is-ok tg-ctx-delta-tag-added', '[+新增]'));
     } else if (deltaTag === 'removed') {

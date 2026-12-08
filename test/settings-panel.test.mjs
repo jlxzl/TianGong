@@ -721,11 +721,11 @@ test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、
   assert.equal(shortcutNode[0].toLowerCase(), 'input');
   assert.equal(shortcutNode[1]?.type, 'text');
   assert.equal(shortcutNode[1]?.name, 'insights.contextModalShortcut');
-  assert.equal(shortcutNode[1]?.placeholder, 'Ctrl+Shift+K');
+  assert.equal(shortcutNode[1]?.placeholder, 'Ctrl+Alt+K');
 
   const shortcutHint = findAstNodeById(panelTemplateAst, 'insights-modal-shortcut-hint');
   assert.ok(shortcutHint, '模板缺少 #insights-modal-shortcut-hint 提示文案');
-  assert.match(collectAstText(shortcutHint), /修饰键\+字母\/数字.*Ctrl\+Shift\+K/);
+  assert.match(collectAstText(shortcutHint), /修饰键\+字母\/数字.*Ctrl\+Alt\+K/);
 
   // 验证 sidebar-panel.js 整体浏览器打包零报错且零受限 DOM API
   const sidebarBuilt = await esbuild.build({
@@ -779,7 +779,7 @@ test('settings-panel: renderSettings 非法/缺失值安全回退、全量双向
       assert.equal(sr.getElementById('insights-tool-sort').value, 'size');
       assert.equal(sr.getElementById('insights-file-sort').value, 'count');
       assert.equal(sr.getElementById('insights-context-jump').checked, true);
-      assert.equal(sr.getElementById('insights-modal-shortcut').value, 'Ctrl+Shift+K');
+      assert.equal(sr.getElementById('insights-modal-shortcut').value, 'Ctrl+Alt+K');
     } finally {
       sessionA.panel.unmount();
     }
@@ -796,7 +796,7 @@ test('settings-panel: renderSettings 非法/缺失值安全回退、全量双向
       assert.equal(sr.getElementById('insights-tool-sort').value, 'size');
       assert.equal(sr.getElementById('insights-file-sort').value, 'count');
       assert.equal(sr.getElementById('insights-context-jump').checked, true);
-      assert.equal(sr.getElementById('insights-modal-shortcut').value, 'Ctrl+Shift+K');
+      assert.equal(sr.getElementById('insights-modal-shortcut').value, 'Ctrl+Alt+K');
     } finally {
       sessionMissing.panel.unmount();
     }

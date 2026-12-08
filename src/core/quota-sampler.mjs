@@ -19,11 +19,21 @@ import {
 import {
   getAntigravityRoot,
   getDefaultQuotaSamplesPath,
+  isInheritedGeneration,
+  readConversationForkInfo,
   readConversationGenerations,
   readConversationSteps,
   readQuotaSamples,
   statSqliteWatermark
 } from './antigravity-db.mjs';
+import {
+  getByokStateJsonPath,
+  hasByokOverlapInRange,
+  isTimestampInByokRange,
+  parseUserStatusByokFlag,
+  readByokStateJsonFile,
+  recordByokStateJsonFile
+} from './host-byok.mjs';
 import {
   estimateUsageCostUsd,
   getRuntimePricingRates,
@@ -55,7 +65,10 @@ import {
   MAX_TIMELINE_ENTRIES,
   buildCycleKey,
   readAccountTimelineFromStore,
+  readByokStateFromStore,
+  readByokTimelineFromStore,
   recordAccountSwitchInStore,
+  recordByokStateInStore,
   runQuotaSamplerTransaction
 } from './quota-store.mjs';
 
@@ -519,6 +532,7 @@ export async function fetchQuotaBucketsFromLs({
   csrfToken,
   accountEmail = '',
   resolveAccountEmail = false,
+  resolveByokState = resolveAccountEmail,
   fallbackAccountEmail = '',
   env = process.env,
   fetcher = globalThis.fetch,
@@ -527,15 +541,15 @@ export async function fetchQuotaBucketsFromLs({
 } = {}) {
   const token = String(csrfToken ?? env?.ANTIGRAVITY_CSRF_TOKEN ?? '').trim();
   if (!token) {
-    return { ok: false, skipped: true, reason: 'missing_csrf_token', source: '', accountEmail: '', buckets: [] };
+    return { ok: false, skipped: true, reason: 'missing_csrf_token', source: '', accountEmail: '', byokDetected: false, byokActive: false, buckets: [] };
   }
   const rawAddr = lsAddress ?? env?.ANTIGRAVITY_LS_ADDRESS ?? DEFAULT_LS_ADDRESS;
   const origin = resolveSafeLsOrigin(rawAddr);
   if (!origin) {
-    return { ok: false, skipped: true, reason: 'invalid_ls_address', source: '', accountEmail: '', buckets: [] };
+    return { ok: false, skipped: true, reason: 'invalid_ls_address', source: '', accountEmail: '', byokDetected: false, byokActive: false, buckets: [] };
   }
   if (typeof fetcher !== 'function') {
-    return { ok: false, skipped: true, reason: 'missing_fetcher', source: '', accountEmail: '', buckets: [] };
+    return { ok: false, skipped: true, reason: 'missing_fetcher', source: '', accountEmail: '', byokDetected: false, byokActive: false, buckets: [] };
   }
 
   const effectiveTimeout = Math.max(500, Math.min(30000, Number(timeoutMs) || DEFAULT_FETCH_TIMEOUT_MS));
@@ -549,19 +563,30 @@ export async function fetchQuotaBucketsFromLs({
     });
     if (summaryRes.ok && summaryRes.data) {
       let resolvedEmail = explicitEmail || parseUserStatusAccountEmail(summaryRes.data);
-      if (!resolvedEmail && resolveAccountEmail) {
+      let byokFlag = parseUserStatusByokFlag(summaryRes.data);
+      const needUserStatus = Boolean(
+        (!resolvedEmail && resolveAccountEmail) ||
+        (!byokFlag.detected && resolveByokState)
+      );
+      if (needUserStatus) {
         try {
           const userStatusRes = await callLsJsonRpc(origin, 'GetUserStatus', token, {
             fetcher,
             timeoutMs: Math.min(effectiveTimeout, 3000)
           });
           if (userStatusRes.ok && userStatusRes.data) {
-            resolvedEmail = parseUserStatusAccountEmail(userStatusRes.data);
+            if (!resolvedEmail && resolveAccountEmail) {
+              resolvedEmail = parseUserStatusAccountEmail(userStatusRes.data);
+            }
+            const parsedFlag = parseUserStatusByokFlag(userStatusRes.data);
+            if (parsedFlag.detected) {
+              byokFlag = parsedFlag;
+            }
           }
         } catch {
-          // 账号邮箱辅助查询失败时回退上次已知邮箱或默认前缀
+          // 账号邮箱与 BYOK 辅助查询失败时回退上次已知状态
         }
-        if (!resolvedEmail) resolvedEmail = fallbackEmail;
+        if (!resolvedEmail && resolveAccountEmail) resolvedEmail = fallbackEmail;
       }
       const buckets = parseQuotaSummaryResponse(summaryRes.data, { now, accountEmail: resolvedEmail });
       const hasGemini = buckets.some((b) => b.bucketId === 'gemini-5h' || b.bucketId === 'gemini-weekly');
@@ -572,6 +597,8 @@ export async function fetchQuotaBucketsFromLs({
           reason: '',
           source: 'RetrieveUserQuotaSummary',
           accountEmail: resolvedEmail,
+          byokDetected: Boolean(byokFlag.detected),
+          byokActive: Boolean(byokFlag.active),
           buckets
         };
       }
@@ -588,6 +615,7 @@ export async function fetchQuotaBucketsFromLs({
     if (statusRes.ok && statusRes.data) {
       const detectedEmail = resolveAccountEmail ? parseUserStatusAccountEmail(statusRes.data) : '';
       const resolvedEmail = explicitEmail || detectedEmail || (resolveAccountEmail ? fallbackEmail : '');
+      const byokFlag = parseUserStatusByokFlag(statusRes.data);
       const buckets = parseUserStatusFallbackResponse(statusRes.data, { now, accountEmail: resolvedEmail });
       if (buckets.length > 0) {
         return {
@@ -596,6 +624,8 @@ export async function fetchQuotaBucketsFromLs({
           reason: '',
           source: 'GetUserStatus',
           accountEmail: resolvedEmail,
+          byokDetected: Boolean(byokFlag.detected),
+          byokActive: Boolean(byokFlag.active),
           buckets
         };
       }
@@ -606,6 +636,8 @@ export async function fetchQuotaBucketsFromLs({
       reason: statusRes.status ? `ls_http_${statusRes.status}` : 'empty_quota_response',
       source: '',
       accountEmail: '',
+      byokDetected: false,
+      byokActive: false,
       buckets: []
     };
   } catch (err) {
@@ -615,6 +647,8 @@ export async function fetchQuotaBucketsFromLs({
       reason: String(err?.name === 'TimeoutError' ? 'timeout' : (err?.message || 'fetch_failed')).slice(0, 120),
       source: '',
       accountEmail: '',
+      byokDetected: false,
+      byokActive: false,
       buckets: []
     };
   }
@@ -698,6 +732,7 @@ export function createLocalUsageObserver({
         continue;
       }
       try {
+        const forkInfo = readConversationForkInfo(item.convId, { appDataDir });
         const gens = readConversationGenerations(item.convId, { appDataDir });
         if (!Array.isArray(gens) || gens.length === 0) {
           convCache.set(item.convId, { fingerprint: item.fingerprint, mtimeMs: item.mtimeMs, entries: [] });
@@ -728,6 +763,8 @@ export function createLocalUsageObserver({
           }
           if (!ts) ts = lastKnownMs;
           if (ts) lastKnownMs = ts;
+          // 分叉前从父会话原样复制的历史调用不计入本机消费校准与作息统计，防双倍记账
+          if (forkInfo.isForked && isInheritedGeneration(g, forkInfo, { rowTs: ts })) continue;
           if (!ts || ts < safeMinMs) continue;
 
           const model = g.normalizedModel || normalizeModelId(g.modelName || '') || '';
@@ -779,17 +816,30 @@ export function createLocalUsageObserver({
     lastRefreshMs = now;
   }
 
-  function measureRange(poolKey, startMs, endMs, { accountEmail = '', timeline = null } = {}) {
+  function measureRange(poolKey, startMs, endMs, { accountEmail = '', timeline = null, byokTimeline = null } = {}) {
     let observedCost = 0;
     let observedTokens = 0;
     let observedRequests = 0;
     let unpricedRequests = 0;
+    let byokExcludedRequests = 0;
+    let byokExcludedCost = 0;
     const matchedTimestamps = [];
     if (!poolKey || !Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) {
-      return { observedCost: 0, observedTokens: 0, observedRequests: 0, unpricedRequests: 0, activeMs: 0 };
+      return {
+        observedCost: 0,
+        observedTokens: 0,
+        observedRequests: 0,
+        unpricedRequests: 0,
+        activeMs: 0,
+        hasByokOverlap: false,
+        byokExcludedRequests: 0,
+        byokExcludedCost: 0
+      };
     }
     const normEmail = normalizeAccountEmail(accountEmail);
     const safeTimeline = Array.isArray(timeline) ? timeline : [];
+    const safeByokTimeline = Array.isArray(byokTimeline) ? byokTimeline : [];
+    const isolateByok = poolKey === 'gemini' && safeByokTimeline.length > 0;
     const distinctEmails = new Set(safeTimeline.map((t) => t.email));
     const isolateByAccount = Boolean(
       normEmail &&
@@ -802,6 +852,14 @@ export function createLocalUsageObserver({
         if (e.pool !== poolKey) continue;
         if (e.ts <= startMs || e.ts > endMs) continue;
         if (isolateByAccount && resolveEmailAtTimestamp(safeTimeline, e.ts) !== normEmail) {
+          continue;
+        }
+        // 个人 Gemini API Key（BYOK）生效期间的自付消费自动从订阅额度校准中隔离
+        if (isolateByok && isTimestampInByokRange(safeByokTimeline, e.ts)) {
+          byokExcludedRequests += 1;
+          if (e.cost !== null) {
+            byokExcludedCost += e.cost;
+          }
           continue;
         }
         matchedTimestamps.push(e.ts);
@@ -817,18 +875,25 @@ export function createLocalUsageObserver({
     const activeMs = computeActiveDurationMsFromTimestamps(matchedTimestamps, {
       maxDurationMs: Math.max(0, endMs - startMs)
     });
+    const hasByokOverlap = Boolean(
+      isolateByok && (byokExcludedRequests > 0 || hasByokOverlapInRange(safeByokTimeline, startMs, endMs))
+    );
     return {
       observedCost: roundNum(observedCost, 6),
       observedTokens: Math.round(observedTokens),
       observedRequests,
       unpricedRequests,
-      activeMs
+      activeMs,
+      hasByokOverlap,
+      byokExcludedRequests,
+      byokExcludedCost: roundNum(byokExcludedCost, 6)
     };
   }
 
-  function measureDailyRhythm(poolKey, { accountEmail = '', timeline = null, now = Date.now(), windowDays = DAILY_RHYTHM_WINDOW_DAYS } = {}) {
+  function measureDailyRhythm(poolKey, { accountEmail = '', timeline = null, byokTimeline = null, now = Date.now(), windowDays = DAILY_RHYTHM_WINDOW_DAYS } = {}) {
     const normEmail = normalizeAccountEmail(accountEmail);
     const safeTimeline = Array.isArray(timeline) ? timeline : [];
+    const safeByokTimeline = Array.isArray(byokTimeline) ? byokTimeline : [];
     const distinctEmails = new Set(safeTimeline.map((t) => t.email));
     const isolateByAccount = Boolean(
       normEmail &&
@@ -841,6 +906,9 @@ export function createLocalUsageObserver({
       for (const e of cached.entries) {
         if (poolKey && poolKey !== 'all' && e.pool !== poolKey) continue;
         if (isolateByAccount && resolveEmailAtTimestamp(safeTimeline, e.ts) !== normEmail) {
+          continue;
+        }
+        if (e.pool === 'gemini' && safeByokTimeline.length > 0 && isTimestampInByokRange(safeByokTimeline, e.ts)) {
           continue;
         }
         matchedTimestamps.push(e.ts);
@@ -975,6 +1043,8 @@ function mergeBucketsIntoWorkingRecords(
   {
     activeEmail = '',
     timeline = [],
+    byokTimeline = [],
+    byokActive = false,
     initialUsageRhythm = null,
     observeUsage = null,
     usageObserver = null,
@@ -1033,7 +1103,8 @@ function mergeBucketsIntoWorkingRecords(
           cycleStartMs,
           untilMs: limitMs,
           accountEmail: bucketEmail,
-          timeline
+          timeline,
+          byokTimeline
         }));
       } catch {
         return null;
@@ -1044,7 +1115,8 @@ function mergeBucketsIntoWorkingRecords(
         return normalizeObservation(
           usageObserver.measureRange(poolKey, cycleStartMs, limitMs, {
             accountEmail: bucketEmail,
-            timeline
+            timeline,
+            byokTimeline
           })
         );
       } catch {
@@ -1197,6 +1269,25 @@ function mergeBucketsIntoWorkingRecords(
       checkpoints
     });
 
+    const poolKey = getPoolKeyForBucket(nextBucket.bucketId);
+    const hasCycleByokOverlap = Boolean(
+      poolKey === 'gemini' && (
+        prev?.hasByokOverlap ||
+        curObs?.hasByokOverlap ||
+        byokActive ||
+        hasByokOverlapInRange(byokTimeline, cycleStartMs, sampleAt)
+      )
+    );
+    const byokExcludedRequests = poolKey === 'gemini'
+      ? Math.max(Number(prev?.byokExcludedRequests || 0), Number(curObs?.byokExcludedRequests || 0))
+      : 0;
+    const byokExcludedCostUsd = poolKey === 'gemini'
+      ? (() => {
+          const v = Math.max(Number(prev?.byokExcludedCostUsd || 0), Number(curObs?.byokExcludedCost || 0));
+          return v > 0 ? roundNum(v, 4) : null;
+        })()
+      : null;
+
     const draftRecord = {
       cycleKey,
       id: nextBucket.id,
@@ -1212,7 +1303,10 @@ function mergeBucketsIntoWorkingRecords(
         ? { activeMs: Number(prev.activeMs) }
         : {}),
       ...(persistedRemoteGap ? { hasRemoteGap: true } : {}),
-      ...(remoteGapLocked ? { remoteGapLocked: true } : {})
+      ...(remoteGapLocked ? { remoteGapLocked: true } : {}),
+      ...(hasCycleByokOverlap ? { hasByokOverlap: true } : {}),
+      ...(byokExcludedRequests > 0 ? { byokExcludedRequests } : {}),
+      ...(byokExcludedCostUsd !== null ? { byokExcludedCostUsd } : {})
     };
 
     const calibration = analyzeQuotaCycle(draftRecord, { currentObservation: curObs, now: sampleAt });
@@ -1237,6 +1331,9 @@ function mergeBucketsIntoWorkingRecords(
       calVersion: CALIBRATION_VERSION,
       ...(calibration.hasRemoteGap ? { hasRemoteGap: true } : {}),
       ...(calibration.remoteGapLocked ? { remoteGapLocked: true } : {}),
+      ...(calibration.hasByokOverlap ? { hasByokOverlap: true } : {}),
+      ...(calibration.byokExcludedRequests > 0 ? { byokExcludedRequests: calibration.byokExcludedRequests } : {}),
+      ...(calibration.byokExcludedCostUsd !== null ? { byokExcludedCostUsd: calibration.byokExcludedCostUsd } : {}),
       ...(calibration.observedCostUsd !== null ? {
         observedCostUsd: calibration.observedCostUsd,
         observedTokens: calibration.observedTokens,
@@ -1270,7 +1367,7 @@ function mergeBucketsIntoWorkingRecords(
       : {};
     for (const poolKey of ['gemini', '3p']) {
       try {
-        const poolWide = usageObserver.measureDailyRhythm(poolKey, { accountEmail: '', timeline: null, now });
+        const poolWide = usageObserver.measureDailyRhythm(poolKey, { accountEmail: '', timeline: null, byokTimeline, now });
         if (poolWide && typeof poolWide === 'object') {
           mergedRhythm[`::${poolKey}`] = poolWide;
         }
@@ -1278,6 +1375,7 @@ function mergeBucketsIntoWorkingRecords(
           const acctRhythm = usageObserver.measureDailyRhythm(poolKey, {
             accountEmail: activeEmail,
             timeline,
+            byokTimeline,
             now
           });
           if (acctRhythm && typeof acctRhythm === 'object') {
@@ -1313,6 +1411,9 @@ export function mergeAndSaveQuotaSamples(
     dataDir,
     appDataDir,
     accountEmail = '',
+    byokDetected = false,
+    byokActive = false,
+    byokSource = '',
     observeUsage = null,
     usageObserver = null,
     hotRetentionDays = HOT_RETENTION_DAYS,
@@ -1340,15 +1441,33 @@ export function mergeAndSaveQuotaSamples(
     const bucketIds = buckets.map((b) => b?.id).filter((id) => typeof id === 'string' && id);
     return runQuotaSamplerTransaction(
       { dataDir, appDataDir, bucketIds, now, hotRetentionDays },
-      ({ workingRecords, knownEmails, timeline: initialTimeline, usageRhythm: initialUsageRhythm, recordAccountSwitch: recSwitch }) => {
+      ({
+        workingRecords,
+        knownEmails,
+        timeline: initialTimeline,
+        byokState: initialByokState,
+        byokTimeline: initialByokTimeline,
+        usageRhythm: initialUsageRhythm,
+        recordAccountSwitch: recSwitch,
+        recordByokState: recByok
+      }) => {
         let timeline = initialTimeline;
         if (activeEmail) {
           knownEmails.add(activeEmail);
           timeline = recSwitch(activeEmail, knownEmails.size);
         }
+        let byokTimeline = initialByokTimeline;
+        let effectiveByokActive = Boolean(initialByokState?.active);
+        if (byokDetected && typeof recByok === 'function') {
+          const byokRes = recByok(Boolean(byokActive), byokSource || 'GetUserStatus');
+          byokTimeline = byokRes.timeline;
+          effectiveByokActive = Boolean(byokRes.state.active);
+        }
         return mergeBucketsIntoWorkingRecords(workingRecords, buckets, {
           activeEmail,
           timeline,
+          byokTimeline,
+          byokActive: effectiveByokActive,
           initialUsageRhythm,
           observeUsage,
           usageObserver,
@@ -1400,9 +1519,20 @@ export function mergeAndSaveQuotaSamples(
       });
     }
 
+    const byokJsonPath = getByokStateJsonPath(targetPath);
+    let byokInfo = readByokStateJsonFile(byokJsonPath);
+    if (byokDetected) {
+      byokInfo = recordByokStateJsonFile(byokJsonPath, Boolean(byokActive), {
+        source: byokSource || 'GetUserStatus',
+        now
+      });
+    }
+
     const merged = mergeBucketsIntoWorkingRecords(records, buckets, {
       activeEmail,
       timeline,
+      byokTimeline: byokInfo.timeline,
+      byokActive: Boolean(byokInfo.state?.active),
       observeUsage,
       usageObserver,
       now
@@ -1528,6 +1658,9 @@ export async function sampleQuotaOnce({
       dataDir,
       appDataDir,
       accountEmail: fetched.accountEmail || accountEmail,
+      byokDetected: Boolean(fetched.byokDetected),
+      byokActive: Boolean(fetched.byokActive),
+      byokSource: fetched.source === 'GetUserStatus' ? 'GetUserStatus' : 'ls_user_status',
       observeUsage,
       usageObserver: effectiveObserver,
       now

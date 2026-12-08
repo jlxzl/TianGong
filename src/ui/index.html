@@ -124,6 +124,9 @@
                   </div>
                 </div>
 
+                <!-- 个人 Gemini API Key（BYOK）隔离与豁免提示 -->
+                <div id="quota-byok-banner" class="qh-cockpit-diag is-info" hidden></div>
+
                 <!-- 第一层：当前周期消耗与剩余驾驶舱 -->
                 <div id="quota-cockpit-grid" class="qh-cockpit-grid" aria-label="当前周期消耗与剩余驾驶舱"></div>
 
@@ -575,8 +578,8 @@
                           </div>
                           <div class="field-col">
                             <label for="insights-modal-shortcut">居中上下文浮层快捷键</label>
-                            <input id="insights-modal-shortcut" name="insights.contextModalShortcut" type="text" placeholder="Ctrl+Shift+K" autocomplete="off" spellcheck="false" aria-describedby="insights-modal-shortcut-hint">
-                            <span id="insights-modal-shortcut-hint" class="hint">修饰键+字母/数字，如 Ctrl+Shift+K</span>
+                            <input id="insights-modal-shortcut" name="insights.contextModalShortcut" type="text" placeholder="Ctrl+Alt+K" autocomplete="off" spellcheck="false" aria-describedby="insights-modal-shortcut-hint">
+                            <span id="insights-modal-shortcut-hint" class="hint">修饰键+字母/数字，新装默认 Ctrl+Alt+K（已避开官方搜索项目 Ctrl+Shift+K）</span>
                           </div>
                           <div class="field-col">
                             <label for="insights-account-email-privacy">账号邮箱隐私显示</label>

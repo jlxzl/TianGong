@@ -25,6 +25,8 @@ import {
   decodeGenerationMetadata,
   decodeStepTimestampMs,
   getAntigravityRoot,
+  isInheritedGeneration,
+  readConversationForkInfo,
   readConversationSummaries,
   statSqliteWatermark
 } from './antigravity-db.mjs';
@@ -135,6 +137,8 @@ function sanitizeConversationsMap(rawConvs, now) {
         lastModel: typeof item.lastModel === 'string' ? item.lastModel : '',
         lastCtxTokens: toNonNegInt(item.lastCtxTokens),
         lastRequestMs,
+        forkCutoffStepIdx: Number.isInteger(item.forkCutoffStepIdx) ? item.forkCutoffStepIdx : -1,
+        postForkCalls: toNonNegInt(item.postForkCalls),
         models: cleanModels
       },
       touchMs
@@ -529,6 +533,8 @@ export function scanCacheTelemetryOnce({
           const convState = existingConv
             ? {
                 ...existingConv,
+                forkCutoffStepIdx: Number.isInteger(existingConv.forkCutoffStepIdx) ? existingConv.forkCutoffStepIdx : -1,
+                postForkCalls: toNonNegInt(existingConv.postForkCalls),
                 models: { ...(existingConv.models || {}) }
               }
             : {
@@ -538,8 +544,15 @@ export function scanCacheTelemetryOnce({
                 lastModel: '',
                 lastCtxTokens: 0,
                 lastRequestMs: 0,
+                forkCutoffStepIdx: -1,
+                postForkCalls: 0,
                 models: {}
               };
+
+          const forkInfo = readConversationForkInfo(item.convId, { appDataDir });
+          if (forkInfo.isForked && forkInfo.inheritedCutoffStepIdx >= 0) {
+            convState.forkCutoffStepIdx = forkInfo.inheritedCutoffStepIdx;
+          }
 
           for (const row of rows) {
             if (!row || !row.data) {
@@ -565,6 +578,13 @@ export function scanCacheTelemetryOnce({
             const fallbackTs = convState.lastRequestMs || item.mtimeMs || now;
             const { ts: rowTs, stepIdx } = resolveRowStepMeta(db, gen, fallbackTs);
 
+            // 分叉前从父会话原样复制的历史调用不重复计入小时桶与缓存异常统计
+            if (forkInfo.isForked && isInheritedGeneration(gen, forkInfo, { rowTs })) {
+              convState.lastIdx = Math.max(convState.lastIdx, Number(row.idx));
+              stateChanged = true;
+              continue;
+            }
+
             if (!Number.isFinite(totalIn) || totalIn <= 0) {
               convState.lastIdx = Math.max(convState.lastIdx, Number(row.idx));
               stateChanged = true;
@@ -575,7 +595,8 @@ export function scanCacheTelemetryOnce({
             stateChanged = true;
 
             const modelKey = gen.normalizedModel || normalizeModelId(gen.modelName) || String(gen.modelName || 'unknown').toLowerCase();
-            const isConversationFirstCall = row.idx === 0 && Object.keys(convState.models).length === 0;
+            const isPostForkFirstCall = Boolean(forkInfo.isForked && (convState.postForkCalls || 0) === 0);
+            const isConversationFirstCall = !forkInfo.isForked && row.idx === 0 && Object.keys(convState.models).length === 0;
             const prevModelState = convState.models[modelKey] || null;
 
             if (!isConversationFirstCall && rowTs >= cutoff7dTs) {
@@ -599,7 +620,9 @@ export function scanCacheTelemetryOnce({
                     date: formatLocalDateKey(rowTs)
                   });
 
-                  if (!prevModelState) {
+                  if (isPostForkFirstCall) {
+                    bucket.idleOrRestartDrops += 1;
+                  } else if (!prevModelState) {
                     bucket.firstSwitchColdStarts += 1;
                     bucket.firstSwitchCostUsd = Number(
                       (bucket.firstSwitchCostUsd + cost.extraWasteUsd).toFixed(4)
@@ -681,6 +704,9 @@ export function scanCacheTelemetryOnce({
               }
             }
 
+            if (forkInfo.isForked) {
+              convState.postForkCalls = (convState.postForkCalls || 0) + 1;
+            }
             convState.lastIdx = Math.max(convState.lastIdx, Number(row.idx));
             convState.lastModel = modelKey;
             convState.lastCtxTokens = totalIn;

@@ -57,7 +57,8 @@ export type CacheDropCause =
   | 'server_restart'
   | 'image_attachment'
   | 'upstream_eviction'
-  | 'first_switch';
+  | 'first_switch'
+  | 'fork_cold_start';
 
 export type ContextCategoryKey =
   | 'prefixLocal'
@@ -96,7 +97,8 @@ export type InsightsEventType =
   | 'skill_load'
   | 'subagent_spawn'
   | 'prefix_change'
-  | 'settings_change';
+  | 'settings_change'
+  | 'fork_branch';
 
 export interface WorkspaceRef {
   name: string;
@@ -400,6 +402,10 @@ export interface SessionHeaderMeta {
   createdAtMs: number | null;
   lastActiveMs: number | null;
   childCount: number;
+  isForked?: boolean;
+  forkParentConversationId?: string;
+  forkAtStepIndex?: number | null;
+  forkNoticeStepIndex?: number | null;
 }
 
 export interface SessionTimingSpan {
@@ -448,6 +454,9 @@ export interface SessionStats {
   pricingNote?: string;
   timingSpans?: SessionTimingSpan[];
   toolSummary?: SessionToolSummaryItem[];
+  inheritedCostUsd?: number;
+  inheritedGenerationsCount?: number;
+  inheritedStepsCount?: number;
 }
 
 export interface ContextCompositionChild {
@@ -534,6 +543,7 @@ export interface SessionTimelinePoint {
   summaryLines: string[];
   events: SessionEventFlag[];
   milestones?: Array<{ kind: string; label: string; severity?: 'info' | 'warn' | 'danger' }>;
+  isInherited?: boolean;
 }
 
 export type ContextStepRole = 'user' | 'system' | 'assistant' | 'tool' | 'checkpoint';
@@ -561,6 +571,8 @@ export interface ContextBrowserStepSummary {
   hasError: boolean;
   hasTruncatedContent: boolean;
   hasFullDetail: boolean;
+  isInherited?: boolean;
+  isForkNotice?: boolean;
 }
 
 export interface FileActivityOperation {

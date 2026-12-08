@@ -568,6 +568,7 @@ function extractLightweightEntry(raw, seqFallback) {
 
   const isPlanner = type === 'PLANNER_RESPONSE';
   const isCheckpoint = type === 'CHECKPOINT' || type === 'COMPACTION' || type === 'SUMMARY';
+  const isForkNotice = type === 'SYSTEM_MESSAGE' && /<fork_notice>|Conversation Forked/i.test(contentStr);
   const genericSig = type === 'GENERIC'
     ? summarizeGenericOutput(contentStr)
     : {
@@ -644,6 +645,7 @@ function extractLightweightEntry(raw, seqFallback) {
     isCompaction: genericSig.isCompaction,
     isServerRestart: genericSig.isServerRestart,
     isSettingsChange: genericSig.isSettingsChange,
+    isForkNotice,
     exitCode: genericSig.exitCode,
     isRunningCmd: genericSig.isRunningCmd,
     isBackgroundHint: genericSig.isBackgroundHint,
@@ -917,6 +919,7 @@ function runFold() {
 
       const isPlanner = type === 'PLANNER_RESPONSE';
       const isCheckpoint = type === 'CHECKPOINT' || type === 'COMPACTION' || type === 'SUMMARY';
+      const isForkNotice = type === 'SYSTEM_MESSAGE' && /<fork_notice>|Conversation Forked/i.test(contentStr);
       const genericSig = type === 'GENERIC'
         ? summarizeGenericOutput(contentStr)
         : {
@@ -980,6 +983,7 @@ function runFold() {
         isCompaction: genericSig.isCompaction,
         isServerRestart: genericSig.isServerRestart,
         isSettingsChange: genericSig.isSettingsChange,
+        isForkNotice,
         exitCode: genericSig.exitCode,
         isRunningCmd: genericSig.isRunningCmd,
         isBackgroundHint: genericSig.isBackgroundHint,

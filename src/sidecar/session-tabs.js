@@ -80,6 +80,12 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     'defaultFileSort'
   ];
 
+  const DEFAULT_MODAL_SHORTCUT = 'Ctrl+Alt+K';
+  const SIDEBAR_MAX_WIDTH_PX = 520;
+  const SIDEBAR_OUTER_SELECTORS = [
+    '[role="navigation"][aria-label="Sidebar"]',
+    '[data-testid="sidebar-split"] > :first-child'
+  ];
   const TITLEBAR_ANCHORS = [
     '[data-testid="titlebar-more-actions"]',
     '[data-testid="toggle-overview-panel"]',
@@ -896,6 +902,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   let activeTab = 'chat';
   let currentConversationId = '';
   let currentWorkspaceRoot = '';
+  let currentIsCloudRemote = false;
   let tabbarMode = 'none';
   let overlayMode = 'none';
 
@@ -952,6 +959,8 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   let reduxThrottleTimer = null;
   let lastFamilySignature = '';
   let liveMap = new Map();
+  let externalSummaryIds = new Set();
+  let lastReportedHostByok = null;
 
   let unsubHostEvents = null;
   let themeObserver = null;
@@ -982,7 +991,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     defaultToolSort: 'size',
     defaultFileSort: 'count',
     contextJumpEnabled: true,
-    contextModalShortcut: 'Ctrl+Shift+K'
+    contextModalShortcut: DEFAULT_MODAL_SHORTCUT
   };
 
   let badgeState = {
@@ -1150,13 +1159,27 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   }
 
   function extractConversationId(pathname) {
-    const match = String(pathname || '').match(/^\/c\/([^/?#]+)/);
+    const raw = String(pathname || '');
+    const forkMatch = raw.match(/^\/forked\/([^/?#]+)\/([^/?#]+)/);
+    if (forkMatch && forkMatch[2]) {
+      try {
+        return decodeURIComponent(forkMatch[2]).trim();
+      } catch {
+        return String(forkMatch[2]).trim();
+      }
+    }
+    const match = raw.match(/^\/c\/([^/?#]+)/);
     if (!match || !match[1]) return '';
     try {
       return decodeURIComponent(match[1]).trim();
     } catch {
       return String(match[1]).trim();
     }
+  }
+
+  function isCloudRemoteUri(rawUri) {
+    if (typeof rawUri !== 'string') return false;
+    return /^(?:https?:|cloud:|remote:|antigravity-cloud:|gcp:)/i.test(rawUri.trim());
   }
 
   function uriToLocalPath(rawUri) {
@@ -1263,11 +1286,11 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
 
   function normalizeShortcutString(raw) {
     const parsed = parseShortcutTokens(raw);
-    return parsed ? parsed.mods.join('+') + '+' + parsed.key : 'Ctrl+Shift+K';
+    return parsed ? parsed.mods.join('+') + '+' + parsed.key : DEFAULT_MODAL_SHORTCUT;
   }
 
   function parseModalShortcut(raw) {
-    const str = typeof raw === 'string' && raw.trim() ? raw : 'Ctrl+Shift+K';
+    const str = typeof raw === 'string' && raw.trim() ? raw : DEFAULT_MODAL_SHORTCUT;
     const parsed = parseShortcutTokens(str);
     if (!parsed) return null;
     return {
@@ -1338,7 +1361,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
         defaultToolSort: 'size',
         defaultFileSort: 'count',
         contextJumpEnabled: true,
-        contextModalShortcut: 'Ctrl+Shift+K'
+        contextModalShortcut: DEFAULT_MODAL_SHORTCUT
       };
     }
     const ins = merged.insights && typeof merged.insights === 'object' ? merged.insights : {};
@@ -1436,6 +1459,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     const rootEl = doc.querySelector('#root');
     const seeds = [
       doc.querySelector('a[href="/customizations"]'),
+      doc.querySelector('[data-testid="plugins-button"]'),
       doc.querySelector('[data-testid="sidebar-navigation-items"]'),
       doc.querySelector('[data-testid="titlebar-more-actions"]'),
       doc.querySelector('[data-testid="overview-panel-host"]'),
@@ -1483,6 +1507,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
         '[data-testid="titlebar-more-actions"]',
         '[data-testid="overview-panel"]',
         'a[href="/customizations"]',
+        '[data-testid="plugins-button"]',
         '[data-testid="sidebar-navigation-items"]'
       ]) {
         const el = doc.querySelector(sel);
@@ -1582,6 +1607,10 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
         uris.push(val.trim());
       }
     };
+    // 优先读取 trajectoryMetadata.workspaceUris 与 workspaceUris（v2.39+ Worktree 分叉真实路径在此）
+    if (entry.trajectoryMetadata && Array.isArray(entry.trajectoryMetadata.workspaceUris)) {
+      for (const u of entry.trajectoryMetadata.workspaceUris) pushUri(u);
+    }
     if (Array.isArray(entry.workspaceUris)) {
       for (const u of entry.workspaceUris) pushUri(u);
     }
@@ -1646,7 +1675,25 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       }
     }
 
-    const parentConversationId = String(
+    const agentName = String(
+      raw.agentName ||
+      meta.agentName ||
+      (raw.annotations && raw.annotations.agentName) ||
+      ''
+    ).trim();
+
+    const forkParentConversationId = String(
+      meta.forkParentConversationId ||
+      raw.forkParentConversationId ||
+      meta.forkedFromConversationId ||
+      raw.forkedFromConversationId ||
+      meta.sourceCascadeId ||
+      raw.sourceCascadeId ||
+      ''
+    ).trim();
+    const trajectoryType = Number(raw.trajectoryType ?? meta.trajectoryType ?? 0);
+
+    const rawParentId = String(
       meta.parentConversationId ||
       raw.parentConversationId ||
       meta.parentCascadeId ||
@@ -1655,18 +1702,19 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       (meta.baseTrajectoryIdentifier && meta.baseTrajectoryIdentifier.identifier && meta.baseTrajectoryIdentifier.identifier.value) ||
       ''
     ).trim();
+    // 严格区分顶层分叉会话与子代理/Swarm worker：严禁将顶层分叉来源写进 parentConversationId 污染家族编队
+    const isTopLevelFork = Boolean(
+      !agentName && (
+        trajectoryType === 22 ||
+        (forkParentConversationId && (!rawParentId || rawParentId === forkParentConversationId))
+      )
+    );
+    const parentConversationId = isTopLevelFork ? '' : rawParentId;
 
     const title = String(
       (raw.annotations && raw.annotations.title) ||
       raw.title ||
       raw.summary ||
-      ''
-    ).trim();
-
-    const agentName = String(
-      raw.agentName ||
-      meta.agentName ||
-      (raw.annotations && raw.annotations.agentName) ||
       ''
     ).trim();
 
@@ -1680,10 +1728,127 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       stepCount: Math.max(0, Number(raw.stepCount ?? raw.stepsCount ?? 0) || 0),
       agentName,
       parentConversationId,
+      forkParentConversationId,
+      cloud: Boolean(raw.cloud === true || meta.cloud === true),
+      offlineRemoteControlCache: Boolean(
+        raw.offlineRemoteControlCache === true || meta.offlineRemoteControlCache === true
+      ),
+      isExternal: Boolean(raw.isExternal === true),
       workspaceUris: extractSummaryWorkspaceUris(raw),
       lastModifiedMs: parseTimestampMs(raw.lastModifiedMs || raw.lastModifiedTime),
       unread: Boolean(raw.unread)
     };
+  }
+
+  function extractExternalSummaryIdSet(rawExternal) {
+    const ids = new Set();
+    if (!rawExternal || typeof rawExternal !== 'object') return ids;
+    if (rawExternal instanceof Map) {
+      for (const k of rawExternal.keys()) {
+        const id = String(k || '').trim();
+        if (id) ids.add(id);
+      }
+      return ids;
+    }
+    for (const k of Object.keys(rawExternal)) {
+      const id = String(k || '').trim();
+      if (id) ids.add(id);
+    }
+    return ids;
+  }
+
+  function extractFocusedPaneCascadeId(rootState) {
+    const layout = rootState && rootState.multiConvoLayout;
+    if (!layout || typeof layout !== 'object') return '';
+    const directFocused = pickValidConvId(layout.focusedCascadeId || layout.activeCascadeId || layout.focusedConversationId);
+    const focusedPaneId = String(layout.focusedPaneId || layout.activePaneId || layout.focusedId || '').trim();
+    const rootNode = layout.rootNode || layout.root || null;
+    if (rootNode && typeof rootNode === 'object' && focusedPaneId) {
+      const queue = [rootNode];
+      const visited = new Set();
+      let scanned = 0;
+      while (queue.length > 0 && scanned < 128) {
+        const node = queue.shift();
+        if (!node || typeof node !== 'object' || visited.has(node)) continue;
+        visited.add(node);
+        scanned += 1;
+        const nodeId = String(node.id || node.paneId || node.key || '').trim();
+        if (nodeId && nodeId === focusedPaneId) {
+          const cid = pickValidConvId(node.cascadeId || node.conversationId || node.trajectoryId);
+          if (cid) return cid;
+        }
+        if (Array.isArray(node.children)) {
+          for (const child of node.children) queue.push(child);
+        }
+        if (Array.isArray(node.panes)) {
+          for (const pane of node.panes) queue.push(pane);
+        }
+        if (node.first) queue.push(node.first);
+        if (node.second) queue.push(node.second);
+        if (node.left) queue.push(node.left);
+        if (node.right) queue.push(node.right);
+      }
+    }
+    return directFocused;
+  }
+
+  function isCloudRemoteConversation(conversationId, rootState) {
+    if (!conversationId) return false;
+    if (externalSummaryIds.has(conversationId)) return true;
+    const live = liveMap.get(conversationId);
+    if (live) {
+      if (live.cloud || live.offlineRemoteControlCache || live.isExternal) return true;
+      if (Array.isArray(live.workspaceUris) && live.workspaceUris.length > 0) {
+        const hasLocal = live.workspaceUris.some((u) => !isCloudRemoteUri(u) && Boolean(uriToLocalPath(u)));
+        const hasCloud = live.workspaceUris.some((u) => isCloudRemoteUri(u));
+        if (hasCloud && !hasLocal) return true;
+      }
+    }
+    if (rootState && rootState.trajectorySummaries) {
+      const ext = rootState.trajectorySummaries.externalSummaries;
+      if (ext && typeof ext === 'object') {
+        if (ext instanceof Map ? ext.has(conversationId) : Object.prototype.hasOwnProperty.call(ext, conversationId)) {
+          return true;
+        }
+      }
+      const rawSummaries = rootState.trajectorySummaries.summaries;
+      const raw = rawSummaries && typeof rawSummaries === 'object'
+        ? (rawSummaries instanceof Map ? rawSummaries.get(conversationId) : rawSummaries[conversationId])
+        : null;
+      if (raw && typeof raw === 'object') {
+        const meta = raw.trajectoryMetadata && typeof raw.trajectoryMetadata === 'object' ? raw.trajectoryMetadata : null;
+        if (
+          raw.cloud === true ||
+          raw.offlineRemoteControlCache === true ||
+          (meta && (meta.cloud === true || meta.offlineRemoteControlCache === true))
+        ) {
+          return true;
+        }
+        const rawUris = extractSummaryWorkspaceUris(raw);
+        if (rawUris.length > 0) {
+          const hasLocal = rawUris.some((u) => !isCloudRemoteUri(u) && Boolean(uriToLocalPath(u)));
+          const hasCloud = rawUris.some((u) => isCloudRemoteUri(u));
+          if (hasCloud && !hasLocal) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function syncHostByokFromRootState(rootState) {
+    if (disposed || !rootState || typeof rootState !== 'object') return;
+    const userStatus = rootState.userStatus;
+    if (!userStatus || typeof userStatus !== 'object') return;
+    const flag = userStatus.isUsingLocalGeminiApiKey;
+    if (typeof flag !== 'boolean') return;
+    if (flag === lastReportedHostByok) return;
+    lastReportedHostByok = flag;
+    void native.callHost('panel.reportHostByokState', {
+      active: flag,
+      source: 'host_redux'
+    }).catch(() => {
+      // Fail-Open：忽略宿主 BYOK 推送异常
+    });
   }
 
   function normalizeSummariesMap(rawSummaries) {
@@ -1784,14 +1949,29 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
 
   function applyReduxLiveSnapshot() {
     if (disposed || !subscribedStore) return;
+    let rootState = null;
     let rawSummaries = null;
+    let rawExternal = null;
     try {
-      const rootState = subscribedStore.getState();
+      rootState = subscribedStore.getState();
       rawSummaries = rootState && rootState.trajectorySummaries && rootState.trajectorySummaries.summaries;
+      rawExternal = rootState && rootState.trajectorySummaries && rootState.trajectorySummaries.externalSummaries;
     } catch {
       return;
     }
+    syncHostByokFromRootState(rootState);
     liveMap = normalizeSummariesMap(rawSummaries);
+    externalSummaryIds = extractExternalSummaryIdSet(rawExternal);
+
+    const nextIsCloud = isCloudRemoteConversation(currentConversationId, rootState);
+    if (nextIsCloud !== currentIsCloudRemote) {
+      syncSessionTabs();
+      return;
+    }
+    if (currentIsCloudRemote || !currentConversationId) {
+      return;
+    }
+
     const stats = computeFamilyLiveStats(liveMap, currentConversationId);
     badgeState.liveFamilyCount = stats.familyCount;
     badgeState.liveRunningCount = stats.runningCount;
@@ -2244,11 +2424,20 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     if (preferredNode && narrowedPool.includes(preferredNode)) {
       return preferredNode;
     }
+    let focusedConvId = '';
+    if (subscribedStore && typeof subscribedStore.getState === 'function') {
+      try {
+        focusedConvId = extractFocusedPaneCascadeId(subscribedStore.getState());
+      } catch {
+        focusedConvId = '';
+      }
+    }
     const pathname = typeof location !== 'undefined' ? String(location.pathname || '') : '';
     const urlConvId = extractConversationId(pathname);
-    if (urlConvId) {
+    const preferredConvId = focusedConvId || urlConvId;
+    if (preferredConvId) {
       for (const cand of narrowedPool) {
-        if (resolveCandidateConvId(cand) === urlConvId) {
+        if (resolveCandidateConvId(cand) === preferredConvId) {
           return cand;
         }
       }
@@ -2333,27 +2522,103 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     tabbarMode = 'none';
   }
 
+  function findSidebarOuterContainer(doc) {
+    if (typeof window === 'undefined' || !doc || typeof doc.querySelector !== 'function') return null;
+    const winH = Number(window.innerHeight || 800);
+    const isValidRect = (rect) => Boolean(
+      rect &&
+      rect.left <= 8 &&
+      rect.width >= 160 &&
+      rect.width <= SIDEBAR_MAX_WIDTH_PX &&
+      rect.height >= winH * 0.5
+    );
+    for (const sel of SIDEBAR_OUTER_SELECTORS) {
+      try {
+        const el = doc.querySelector(sel);
+        if (el && typeof el.getBoundingClientRect === 'function' && isValidRect(el.getBoundingClientRect())) {
+          return el;
+        }
+      } catch {
+        // 忽略选择器异常
+      }
+    }
+    const navEl =
+      doc.querySelector('[data-testid="sidebar-navigation-items"]') ||
+      doc.querySelector('a[href="/customizations"]') ||
+      doc.querySelector('[data-testid="plugins-button"]');
+    let cur = navEl;
+    while (cur && cur !== doc.body && cur !== doc.documentElement) {
+      try {
+        if (typeof cur.getBoundingClientRect === 'function' && isValidRect(cur.getBoundingClientRect())) {
+          return cur;
+        }
+      } catch {
+        // 忽略布局测量异常
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
   function computeSidebarRightPx() {
     const doc = getDoc();
-    if (typeof window === 'undefined' || !doc || typeof doc.querySelector !== 'function') return 260;
-    const navEl = doc.querySelector('[data-testid="sidebar-navigation-items"]') || doc.querySelector('a[href="/customizations"]');
-    if (!navEl) return 260;
+    if (typeof window === 'undefined' || !doc) return 260;
     try {
-      const winH = Number(window.innerHeight || 800);
-      let cur = navEl;
-      while (cur && cur !== doc.body && cur !== doc.documentElement) {
-        if (typeof cur.getBoundingClientRect === 'function') {
-          const rect = cur.getBoundingClientRect();
-          if (rect.left <= 8 && rect.width >= 160 && rect.width <= 440 && rect.height >= winH * 0.5) {
-            return Math.round(rect.right);
-          }
-        }
-        cur = cur.parentElement;
+      const outer = findSidebarOuterContainer(doc);
+      if (outer && typeof outer.getBoundingClientRect === 'function') {
+        const rect = outer.getBoundingClientRect();
+        if (rect && rect.right > 0) return Math.round(rect.right);
       }
     } catch {
       // 忽略布局测量异常
     }
     return 260;
+  }
+
+  function findForkBannerBottomInScope(scopeEl, baseTopPx) {
+    if (!scopeEl || typeof scopeEl.querySelectorAll !== 'function') return 0;
+    let bestBottom = 0;
+    const considerEl = (el, requireTextMatch) => {
+      if (!el || typeof el.getBoundingClientRect !== 'function') return;
+      if (overlayEl && isDescendantOrSelf(overlayEl, el)) return;
+      if (modalHostEl && isDescendantOrSelf(modalHostEl, el)) return;
+      if (safeClosest(el, '[data-testid="agent-response"],[data-testid="user-input-step"],[data-tiangong-root]')) return;
+      if (!isElementLikelyVisible(el)) return;
+      try {
+        const rect = el.getBoundingClientRect();
+        if (!rect || rect.height < 18 || rect.height > 76 || rect.width < 120) return;
+        if (rect.top < baseTopPx - 8 || rect.top > baseTopPx + 72) return;
+        if (requireTextMatch) {
+          const txt = String(el.textContent || '').trim();
+          if (!txt || txt.length > 200 || !/^(?:Forked from|分叉自)\b/i.test(txt)) return;
+        }
+        if (rect.bottom > bestBottom) {
+          bestBottom = Math.round(rect.bottom);
+        }
+      } catch {
+        // 忽略测量异常
+      }
+    };
+
+    try {
+      const explicit = scopeEl.querySelectorAll('[data-testid="forked-from-banner"],[data-testid="fork-banner"],[data-testid*="forked-from"]');
+      for (const el of explicit) considerEl(el, false);
+      if (bestBottom > 0) return bestBottom;
+
+      const children = scopeEl.children ? Array.from(scopeEl.children) : [];
+      for (let i = 0; i < children.length && i < 6; i += 1) {
+        const child = children[i];
+        considerEl(child, true);
+        if (child && child.children && child.children.length <= 4) {
+          for (const sub of Array.from(child.children)) {
+            considerEl(sub, true);
+          }
+        }
+      }
+    } catch {
+      // 忽略查询异常
+    }
+    return bestBottom;
   }
 
   function computeTitlebarBottomPx() {
@@ -2434,6 +2699,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       activeOverviewPanelEl && isNodeConnected(activeOverviewPanelEl)
         ? activeOverviewPanelEl
         : fallbackOverview,
+      findSidebarOuterContainer(doc),
       doc && doc.querySelector ? doc.querySelector('[data-testid="sidebar-navigation-items"]') : null
     ].filter(Boolean)));
     const same = candidates.length === observedPlacementNodes.size &&
@@ -2523,6 +2789,21 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
         }
       }
 
+      let topOffsetPx = 0;
+      if (typeof target.getBoundingClientRect === 'function') {
+        try {
+          const tRect = target.getBoundingClientRect();
+          if (tRect && tRect.height > 80) {
+            const bannerBottom = findForkBannerBottomInScope(target, tRect.top);
+            if (bannerBottom > tRect.top) {
+              topOffsetPx = Math.min(80, Math.max(0, Math.round(bannerBottom - tRect.top)));
+            }
+          }
+        } catch {
+          topOffsetPx = 0;
+        }
+      }
+
       // 若目标容器是真实浏览器中的 static 定位元素，改为 fixed 贴合其客户区，绝不篡改 React 节点 style
       let fixedBounds = null;
       if (typeof getComputedStyle === 'function' && typeof target.getBoundingClientRect === 'function') {
@@ -2531,7 +2812,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
           const rect = target.getBoundingClientRect();
           if (pos === 'static' && rect && rect.width > 50 && rect.height > 50) {
             fixedBounds = {
-              top: Math.max(0, Math.round(rect.top)),
+              top: Math.max(0, Math.round(rect.top + topOffsetPx)),
               left: Math.max(0, Math.round(rect.left)),
               right: Math.max(0, Math.round((window.innerWidth || rect.right) - rect.right + rightReservePx)),
               bottom: Math.max(0, Math.round((window.innerHeight || rect.bottom) - rect.bottom))
@@ -2542,21 +2823,24 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
         }
       }
 
-      return { parent: target, mode: 'host', fixedBounds, rightReservePx };
+      return { parent: target, mode: 'host', fixedBounds, rightReservePx, topOffsetPx };
     }
 
     const fallbackParent = doc.body || doc.documentElement;
     if (!fallbackParent) {
-      return { parent: null, mode: 'none', fixedBounds: null, rightReservePx: 0 };
+      return { parent: null, mode: 'none', fixedBounds: null, rightReservePx: 0, topOffsetPx: 0 };
     }
     const leftPx = computeSidebarRightPx();
-    const topPx = computeTitlebarBottomPx();
+    const baseTopPx = computeTitlebarBottomPx();
+    const bannerBottomPx = findForkBannerBottomInScope(doc.body || doc.documentElement, baseTopPx);
+    const topPx = bannerBottomPx > baseTopPx ? Math.min(baseTopPx + 80, bannerBottomPx) : baseTopPx;
     const rightPx = computeOverviewReserveRightPx(overviewEl, null);
     return {
       parent: fallbackParent,
       mode: 'fixed-fallback',
       fixedBounds: { top: topPx, left: leftPx, right: rightPx, bottom: 0 },
-      rightReservePx: 0
+      rightReservePx: 0,
+      topOffsetPx: 0
     };
   }
 
@@ -2640,7 +2924,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       overlayEl.style.bottom = placement.fixedBounds.bottom + 'px';
     } else {
       overlayEl.className = 'tg-ctx-overlay-host';
-      overlayEl.style.top = '0';
+      overlayEl.style.top = placement.topOffsetPx > 0 ? placement.topOffsetPx + 'px' : '0';
       overlayEl.style.left = '0';
       overlayEl.style.bottom = '0';
       overlayEl.style.right = placement.rightReservePx > 0 ? placement.rightReservePx + 'px' : '0';
@@ -4556,8 +4840,8 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     const s = String(raw || '').trim();
     if (!s) return 0;
     if (
-      /^(?:Bad response|Good response|Thumbs up|Thumbs down|无帮助|有帮助|無幫助|有幫助|赞|踩)$/i.test(s) ||
-      (allowIconName && /^(?:thumb_down|thumb_up|thumbs-up|thumbs-down)$/i.test(s))
+      /^(?:Bad response|Good response|Thumbs up|Thumbs down|Fork Conversation|Fork|无帮助|有帮助|無幫助|有幫助|赞|踩|分叉对话|从此处分叉)$/i.test(s) ||
+      (allowIconName && /^(?:thumb_down|thumb_up|thumbs-up|thumbs-down|call_split|git-fork|fork_right)$/i.test(s))
     ) {
       return 2;
     }
@@ -4717,6 +5001,12 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
 
     let copyCandidate = null;
     for (const box of containers) {
+      const explicitToolbars = queryAllCandidates(box, '[data-testid="cascade-system-message-toolbar"]').filter(
+        (tb) => !isElementInsideExcludedActionArea(tb, respNode)
+      );
+      if (explicitToolbars.length > 0) {
+        return explicitToolbars[explicitToolbars.length - 1];
+      }
       const btns = queryAllCandidates(box, 'button,[role="button"]').filter(
         (b) => !isElementInsideExcludedActionArea(b, respNode)
       );
@@ -5083,7 +5373,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
   }
 
   function openContextModal(opts) {
-    if (disposed || !settingsState.enabled || !currentConversationId) return;
+    if (disposed || !settingsState.enabled || !currentConversationId || currentIsCloudRemote) return;
     const doc = getDoc();
     if (!doc) return;
     const mountParent = doc.body || doc.documentElement;
@@ -5324,6 +5614,17 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     let focusedHost = null;
     let focusedOverview = null;
 
+    // 优先建立宿主 Redux 订阅，确保即便位于 /tiangong、云端会话或分屏切换中也能实时同步 BYOK 开关与聚焦窗格
+    ensureReduxSubscription();
+    let rootState = null;
+    if (subscribedStore && typeof subscribedStore.getState === 'function') {
+      try {
+        rootState = subscribedStore.getState();
+      } catch {
+        rootState = null;
+      }
+    }
+
     if (doc && hasSplitPanes(doc)) {
       const connectedAnchor = activeAnchorEl && isNodeConnected(activeAnchorEl) ? activeAnchorEl : null;
       const paneRef = getActiveInteractionRef(doc) || connectedAnchor;
@@ -5373,7 +5674,10 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
         paneConvId = extractConversationIdFromNodeFiber(probe);
         if (paneConvId) break;
       }
-      if (paneConvId && (liveMap.size === 0 || liveMap.has(paneConvId))) {
+      if (!paneConvId && rootState) {
+        paneConvId = extractFocusedPaneCascadeId(rootState);
+      }
+      if (paneConvId && (liveMap.size === 0 || liveMap.has(paneConvId) || externalSummaryIds.has(paneConvId))) {
         nextConvId = paneConvId;
       }
     } else if (doc) {
@@ -5392,16 +5696,26 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       focusedOverview = typeof doc.querySelector === 'function'
         ? doc.querySelector('[data-testid="overview-panel"]')
         : null;
+      if (/^\/forked\//.test(pathname) && rootState) {
+        const focusedConvId = extractFocusedPaneCascadeId(rootState);
+        if (focusedConvId && (liveMap.size === 0 || liveMap.has(focusedConvId) || externalSummaryIds.has(focusedConvId))) {
+          nextConvId = focusedConvId;
+        }
+      }
     }
 
-    const convChanged = nextConvId !== currentConversationId;
+    const nextIsCloudRemote = Boolean(nextConvId && isCloudRemoteConversation(nextConvId, rootState));
+    const convChanged = nextConvId !== currentConversationId || nextIsCloudRemote !== currentIsCloudRemote;
     const focusedChatContainer = resolveFocusedChatContainer(doc, focusedHost, focusedOverview);
 
-    if (!settingsState.enabled || !nextConvId) {
+    if (!settingsState.enabled || !nextConvId || nextIsCloudRemote) {
       if (convChanged) {
         currentConversationId = nextConvId;
         currentWorkspaceRoot = '';
+        currentIsCloudRemote = nextIsCloudRemote;
         resetBadgeForConversation(nextConvId);
+      } else {
+        currentIsCloudRemote = nextIsCloudRemote;
       }
       pendingPostNavIntent = null;
       pendingSectionFocus = null;
@@ -5415,8 +5729,8 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       return;
     }
 
+    currentIsCloudRemote = false;
     ensureStyleInjected();
-    ensureReduxSubscription();
 
     let openModalAfterSync = false;
     if (convChanged) {
@@ -5544,7 +5858,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       }
       return;
     }
-    if (!settingsState.enabled || !currentConversationId || (!shouldShowModalTrigger() && !modalOpen)) return;
+    if (!settingsState.enabled || !currentConversationId || currentIsCloudRemote || (!shouldShowModalTrigger() && !modalOpen)) return;
     const parsed = parseModalShortcut(settingsState.contextModalShortcut);
     if (parsed && matchesModalShortcut(event, parsed)) {
       if (typeof event.preventDefault === 'function') event.preventDefault();
@@ -5853,6 +6167,9 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     }
 
     liveMap.clear();
+    externalSummaryIds.clear();
+    currentIsCloudRemote = false;
+    lastReportedHostByok = null;
     sessionDataCache.clear();
     agentInspectorSectionStates.clear();
     if (native.sessionTabs && native.sessionTabs.version === VERSION) {
@@ -5888,6 +6205,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
         return;
       }
       if (name === 'insights-updated') {
+        if (currentIsCloudRemote) return;
         if (currentConversationId) {
           sessionDataCache.delete(currentConversationId);
         }
@@ -5973,6 +6291,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
       active: !disposed,
       tab: activeTab,
       conversationId: currentConversationId,
+      isCloudRemote: currentIsCloudRemote,
       tabbarMode,
       overlayMode,
       drawerOpen,

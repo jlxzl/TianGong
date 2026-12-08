@@ -41,8 +41,15 @@ import {
   buildCycleKey,
   queryActiveQuotaFromStore,
   queryQuotaHistoryFromStore,
+  readByokStateFromStore,
   readQuotaCycleDetailFromStore
 } from './quota-store.mjs';
+import {
+  detectHostByokConfig,
+  getByokStateJsonPath,
+  normalizeByokState,
+  readByokStateJsonFile
+} from './host-byok.mjs';
 
 export const BUILTIN_SUBAGENT_NAMES = Object.freeze(new Set([
   'research',
@@ -399,6 +406,285 @@ export function decodeStepTimestampMs(metadataBytes) {
   return t.completedMs || t.finishedMs || t.createdMs || null;
 }
 
+/**
+ * 解码 conversation_summaries.raw_summary 中记录的分叉源会话 ID（field 24）
+ */
+export function decodeSummaryForkParentId(rawSummaryBytes, selfConversationId = '') {
+  if (!rawSummaryBytes) return '';
+  try {
+    const f = decodeFields(rawSummaryBytes);
+    const parentId = stringField(f, 24).trim();
+    if (!parentId) return '';
+    if (selfConversationId && parentId === selfConversationId) return '';
+    return parentId;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 解码 steps.step_payload 中的会话分叉系统提示（step_type=101, field 114, field 114.3 === 'fork_notice'）
+ */
+export function decodeForkNoticeStep(stepPayloadBytes) {
+  const empty = {
+    isForkNotice: false,
+    tag: '',
+    title: '',
+    summary: '',
+    rawText: ''
+  };
+  if (!stepPayloadBytes) return empty;
+  try {
+    const f = decodeFields(stepPayloadBytes);
+    const sysMsg = nestedFields(f, 114);
+    if (!sysMsg || sysMsg.size === 0) return empty;
+    const rawText = stringField(sysMsg, 1).trim();
+    const displayObj = nestedFields(sysMsg, 2);
+    const title = stringField(displayObj, 1).trim();
+    const summary = stringField(displayObj, 2).trim();
+    const tag = stringField(sysMsg, 3).trim();
+    const isForkNotice = (
+      tag === 'fork_notice' ||
+      rawText.includes('<fork_notice>') ||
+      /^Conversation Forked$/i.test(title)
+    );
+    if (!isForkNotice) return empty;
+    return {
+      isForkNotice: true,
+      tag: tag || 'fork_notice',
+      title: title || 'Conversation Forked',
+      summary,
+      rawText
+    };
+  } catch {
+    return empty;
+  }
+}
+
+const EMPTY_FORK_INFO = Object.freeze({
+  isForked: false,
+  forkParentConversationId: '',
+  inheritedCutoffStepIdx: -1,
+  forkNoticeStepIndex: null,
+  forkCreatedMs: null,
+  references: Object.freeze([])
+});
+
+/**
+ * 读取指定会话的 Conversation Forking 分叉元信息（自动过滤同会话 /compact 自引用，支持级联分叉取最大截断点）
+ */
+export function readConversationForkInfo(conversationId, { appDataDir } = {}) {
+  if (!isSafeConversationId(conversationId)) {
+    return { ...EMPTY_FORK_INFO, references: [] };
+  }
+  const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
+  let db = null;
+  try {
+    db = openReadOnlyDb(dbPath);
+    if (!db) return { ...EMPTY_FORK_INFO, references: [] };
+
+    const refCols = getTableColumns(db, 'parent_references');
+    if (!refCols.has('data')) {
+      return { ...EMPTY_FORK_INFO, references: [] };
+    }
+
+    const refRows = refCols.has('idx')
+      ? db.prepare('SELECT idx, data FROM parent_references ORDER BY idx ASC').all()
+      : db.prepare('SELECT rowid AS idx, data FROM parent_references ORDER BY rowid ASC').all();
+
+    if (!refRows || refRows.length === 0) {
+      return { ...EMPTY_FORK_INFO, references: [] };
+    }
+
+    const references = [];
+    for (const row of refRows) {
+      if (!row || !row.data) continue;
+      try {
+        const f = decodeFields(row.data);
+        const parentCascadeId = stringField(f, 6).trim();
+        // 严禁把同会话 /compact 产生的自引用（field 6 === 自身会话 ID）误判为跨会话分叉
+        if (!parentCascadeId || parentCascadeId === conversationId) continue;
+        const parentTrajectoryId = stringField(f, 1).trim();
+        const rawForkStep = firstField(f, 2, null);
+        const forkAtStepIndex = (typeof rawForkStep === 'number' && Number.isFinite(rawForkStep) && rawForkStep >= 0)
+          ? Math.trunc(rawForkStep)
+          : -1;
+        const parentTrajectoryType = Number(firstField(f, 3, 0)) || 0;
+        const forkStepType = Number(firstField(f, 4, 0)) || 0;
+        const refKind = Number(firstField(f, 5, 0)) || 0;
+        references.push({
+          idx: Number(row.idx) || 0,
+          parentCascadeId,
+          parentTrajectoryId,
+          forkAtStepIndex,
+          parentTrajectoryType,
+          forkStepType,
+          refKind
+        });
+      } catch {
+        // 跳过单条损坏 Protobuf 记录
+      }
+    }
+
+    if (references.length === 0) {
+      return { ...EMPTY_FORK_INFO, references: [] };
+    }
+
+    let inheritedCutoffStepIdx = -1;
+    let directRef = references[references.length - 1];
+    for (const ref of references) {
+      if (ref.forkAtStepIndex > inheritedCutoffStepIdx) {
+        inheritedCutoffStepIdx = ref.forkAtStepIndex;
+        directRef = ref;
+      } else if (ref.forkAtStepIndex === inheritedCutoffStepIdx && ref.idx >= (directRef?.idx ?? -1)) {
+        directRef = ref;
+      }
+    }
+
+    let forkCreatedMs = null;
+    try {
+      const metaCols = getTableColumns(db, 'trajectory_metadata');
+      if (metaCols.has('data')) {
+        const metaRow = db.prepare('SELECT data FROM trajectory_metadata LIMIT 1').get();
+        if (metaRow?.data) {
+          const mf = decodeFields(metaRow.data);
+          const createdTs = timestampMs(firstField(mf, 2));
+          if (typeof createdTs === 'number' && Number.isFinite(createdTs) && createdTs > 0) {
+            forkCreatedMs = createdTs;
+          }
+        }
+      }
+    } catch {
+      // 忽略 trajectory_metadata 缺失或解析异常
+    }
+
+    let forkNoticeStepIndex = null;
+    try {
+      const stepCols = getTableColumns(db, 'steps');
+      if (stepCols.has('idx') && stepCols.has('step_payload')) {
+        const minIdx = Math.max(0, inheritedCutoffStepIdx);
+        const maxIdx = inheritedCutoffStepIdx >= 0 ? inheritedCutoffStepIdx + 8 : 8;
+        const typeExpr = stepCols.has('step_type') ? 'step_type' : "'' AS step_type";
+        const metaExpr = stepCols.has('metadata') ? 'metadata' : 'NULL AS metadata';
+        const candidateSteps = db
+          .prepare(`SELECT idx, ${typeExpr}, ${metaExpr}, step_payload FROM steps WHERE idx >= ? AND idx <= ? ORDER BY idx ASC`)
+          .all(minIdx, maxIdx);
+        // 级联分叉时，inheritedCutoffStepIdx 处可能是父分叉遗留的旧 fork_notice，优先匹配 idx > inheritedCutoffStepIdx 的本分支新 fork_notice
+        let fallbackMatch = null;
+        for (const st of candidateSteps) {
+          const stType = String(st?.step_type ?? '');
+          if (stType && stType !== '101' && !/SYSTEM_MESSAGE/i.test(stType)) continue;
+          const decoded = decodeForkNoticeStep(st?.step_payload);
+          if (!decoded.isForkNotice) continue;
+          const idxNum = Number(st.idx);
+          if (inheritedCutoffStepIdx < 0 || idxNum > inheritedCutoffStepIdx) {
+            forkNoticeStepIndex = idxNum;
+            if (!forkCreatedMs && st.metadata) {
+              const timings = decodeStepTimings(st.metadata);
+              const noticeTs = timings.createdMs || timings.viewableMs || timings.completedMs || null;
+              if (noticeTs && noticeTs > 0) forkCreatedMs = noticeTs;
+            }
+            break;
+          }
+          if (!fallbackMatch) {
+            fallbackMatch = { idxNum, metadata: st.metadata };
+          }
+        }
+        if (forkNoticeStepIndex === null && fallbackMatch) {
+          forkNoticeStepIndex = fallbackMatch.idxNum;
+          if (!forkCreatedMs && fallbackMatch.metadata) {
+            const timings = decodeStepTimings(fallbackMatch.metadata);
+            const noticeTs = timings.createdMs || timings.viewableMs || timings.completedMs || null;
+            if (noticeTs && noticeTs > 0) forkCreatedMs = noticeTs;
+          }
+        }
+      }
+    } catch {
+      // 忽略 steps 探测异常
+    }
+
+    return {
+      isForked: true,
+      forkParentConversationId: directRef?.parentCascadeId || '',
+      inheritedCutoffStepIdx,
+      forkNoticeStepIndex,
+      forkCreatedMs,
+      references
+    };
+  } catch {
+    return { ...EMPTY_FORK_INFO, references: [] };
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 判定单条 stepIndex 是否属于分叉前从父会话继承的历史步骤（不重复计费）
+ */
+export function isInheritedStepIndex(stepIndex, forkInfo) {
+  if (!forkInfo || !forkInfo.isForked) return false;
+  const cutoff = Number.isInteger(forkInfo.inheritedCutoffStepIdx) ? forkInfo.inheritedCutoffStepIdx : -1;
+  if (cutoff < 0) return false;
+  const idx = Number(stepIndex);
+  return Number.isFinite(idx) && idx <= cutoff;
+}
+
+/**
+ * 判定单条 gen_metadata 是否属于分叉前从父会话原样复制的历史调用（不重复计费与校准）
+ */
+export function isInheritedGeneration(gen, forkInfo, { rowTs = 0 } = {}) {
+  if (!forkInfo || !forkInfo.isForked) return false;
+  const cutoff = Number.isInteger(forkInfo.inheritedCutoffStepIdx) ? forkInfo.inheritedCutoffStepIdx : -1;
+  const stepIndices = Array.isArray(gen?.stepIndices) ? gen.stepIndices : [];
+  if (stepIndices.length > 0 && cutoff >= 0) {
+    let maxStep = -Infinity;
+    for (const s of stepIndices) {
+      const n = Number(s);
+      if (Number.isFinite(n) && n > maxStep) maxStep = n;
+    }
+    if (Number.isFinite(maxStep)) {
+      return maxStep <= cutoff;
+    }
+  }
+  const ts = Number(rowTs || 0);
+  const createdMs = Number(forkInfo.forkCreatedMs || 0);
+  if (ts > 0 && createdMs > 0) {
+    return ts < createdMs;
+  }
+  return false;
+}
+
+/**
+ * 判定一条 conversation_summaries 记录是否属于顶层分叉会话（而非子代理或 Swarm worker）
+ * 实机核验：
+ * - 常规持久化分叉：parent_conversation_id="", nesting_depth=0, agent_name="", raw_summary field 24 非空
+ * - 侧边/临时分叉（trajectory_type=22）：同样 parent_conversation_id="", nesting_depth=0, agent_name=""，但可能写入 conversation_parents
+ */
+function isTopLevelForkSummaryRow(row, { appDataDir, forkCheckCache = null, checkDbIfAmbiguous = false } = {}) {
+  if (!row) return false;
+  const cid = String(row.conversation_id || '').trim();
+  const directParent = String(row.parent_conversation_id || '').trim();
+  const agentName = String(row.agent_name || '').trim();
+  const nestingDepth = Math.max(0, Number(row.nesting_depth) || 0);
+  if (directParent || agentName || nestingDepth > 0) return false;
+
+  const rawForkParent = decodeSummaryForkParentId(row.raw_summary, cid);
+  if (rawForkParent) return true;
+
+  const trajType = Number(row.trajectory_type) || 0;
+  if (trajType === 22) return true;
+
+  if (checkDbIfAmbiguous && cid) {
+    if (forkCheckCache && forkCheckCache.has(cid)) {
+      return forkCheckCache.get(cid);
+    }
+    const isFork = Boolean(readConversationForkInfo(cid, { appDataDir }).isForked);
+    if (forkCheckCache) forkCheckCache.set(cid, isFork);
+    return isFork;
+  }
+  return false;
+}
+
 const SUMMARY_IN_CHUNK_SIZE = 400;
 
 function buildSummarySelectSql(cols) {
@@ -420,12 +706,29 @@ function buildSummarySelectSql(cols) {
     colExpr('killed', '0'),
     colExpr('last_user_input_time', "''"),
     colExpr('last_user_input_step_index', 'NULL'),
-    colExpr('group_id', "''")
+    colExpr('group_id', "''"),
+    colExpr('raw_summary', 'NULL'),
+    colExpr('trajectory_type', '0')
   ].join(', ');
 }
 
-function enrichAndFormatSummaryRows(db, rows, { hasParentsTable = false, preloadedParentMap = null } = {}) {
+function enrichAndFormatSummaryRows(
+  db,
+  rows,
+  { hasParentsTable = false, preloadedParentMap = null, appDataDir = undefined, forkCheckCache = null } = {}
+) {
   const parentFallbackById = preloadedParentMap ? new Map(preloadedParentMap) : new Map();
+  const localForkCache = forkCheckCache || new Map();
+  const rowById = new Map();
+  const forkParentById = new Map();
+
+  for (const r of rows) {
+    const cid = String(r?.conversation_id || '').trim();
+    if (!cid) continue;
+    rowById.set(cid, r);
+    const forkParent = decodeSummaryForkParentId(r.raw_summary, cid);
+    if (forkParent) forkParentById.set(cid, forkParent);
+  }
 
   if (hasParentsTable && rows.length > 0) {
     const missingParentIds = [];
@@ -434,6 +737,10 @@ function enrichAndFormatSummaryRows(db, rows, { hasParentsTable = false, preload
       const cid = String(r?.conversation_id || '').trim();
       const directParent = String(r?.parent_conversation_id || '').trim();
       if (!cid || directParent || parentFallbackById.has(cid) || missingSeen.has(cid)) continue;
+      // 已知为顶层分叉会话时，不从 conversation_parents 回填 parentConversationId
+      if (isTopLevelForkSummaryRow(r, { appDataDir, forkCheckCache: localForkCache, checkDbIfAmbiguous: false })) {
+        continue;
+      }
       missingSeen.add(cid);
       missingParentIds.push(cid);
     }
@@ -448,9 +755,12 @@ function enrichAndFormatSummaryRows(db, rows, { hasParentsTable = false, preload
           for (const rel of relRows) {
             const cid = String(rel?.conversation_id || '').trim();
             const pid = String(rel?.parent_id || '').trim();
-            if (cid && pid && !parentFallbackById.has(cid)) {
-              parentFallbackById.set(cid, pid);
+            if (!cid || !pid || parentFallbackById.has(cid)) continue;
+            const targetRow = rowById.get(cid);
+            if (isTopLevelForkSummaryRow(targetRow, { appDataDir, forkCheckCache: localForkCache, checkDbIfAmbiguous: true })) {
+              continue;
             }
+            parentFallbackById.set(cid, pid);
           }
         }
       } catch {
@@ -479,7 +789,14 @@ function enrichAndFormatSummaryRows(db, rows, { hasParentsTable = false, preload
       rawStepIdx !== '' &&
       Number.isFinite(Number(rawStepIdx))
     ) ? Math.trunc(Number(rawStepIdx)) : null;
-    const parentConversationId = String(r.parent_conversation_id || '').trim() || parentFallbackById.get(conversationId) || '';
+    const directParent = String(r.parent_conversation_id || '').trim();
+    const isTopFork = !directParent && isTopLevelForkSummaryRow(r, {
+      appDataDir,
+      forkCheckCache: localForkCache,
+      checkDbIfAmbiguous: parentFallbackById.has(conversationId)
+    });
+    const parentConversationId = directParent || (isTopFork ? '' : (parentFallbackById.get(conversationId) || ''));
+    const forkParentConversationId = forkParentById.get(conversationId) || '';
 
     out.push({
       conversationId,
@@ -495,6 +812,8 @@ function enrichAndFormatSummaryRows(db, rows, { hasParentsTable = false, preload
       projectId: String(r.project_id || ''),
       agentName: String(r.agent_name || '').trim(),
       parentConversationId,
+      forkParentConversationId,
+      isForked: Boolean(forkParentConversationId || isTopFork),
       nestingDepth: Math.max(0, Number(r.nesting_depth) || 0),
       notFullyIdle,
       killed,
@@ -636,7 +955,7 @@ export function readConversationSummaries({ appDataDir, limit, conversationIds =
     }
 
     const hasParentsTable = hasConversationParentsTable(db);
-    return enrichAndFormatSummaryRows(db, rows, { hasParentsTable });
+    return enrichAndFormatSummaryRows(db, rows, { hasParentsTable, appDataDir });
   } catch {
     return [];
   } finally {
@@ -675,6 +994,11 @@ export function readConversationChildCounts(parentIds, { appDataDir } = {}) {
       set.add(cid);
     };
 
+    const forkCheckCache = new Map();
+    const relCandidatePairs = [];
+    const relCandidateIds = [];
+    const relCandidateSeen = new Set();
+
     for (let i = 0; i < cleanIds.length; i += SUMMARY_IN_CHUNK_SIZE) {
       const chunk = cleanIds.slice(i, i + SUMMARY_IN_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(', ');
@@ -692,11 +1016,56 @@ export function readConversationChildCounts(parentIds, { appDataDir } = {}) {
             .prepare(`SELECT parent_id, conversation_id FROM conversation_parents WHERE parent_id IN (${placeholders})`)
             .all(...chunk);
           for (const rel of relRows) {
-            recordPair(String(rel?.parent_id || '').trim(), String(rel?.conversation_id || '').trim());
+            const pid = String(rel?.parent_id || '').trim();
+            const cid = String(rel?.conversation_id || '').trim();
+            if (!pid || !cid || pid === cid) continue;
+            if (childrenByParent.get(pid)?.has(cid)) continue;
+            relCandidatePairs.push([pid, cid]);
+            if (!relCandidateSeen.has(cid)) {
+              relCandidateSeen.add(cid);
+              relCandidateIds.push(cid);
+            }
           }
         } catch {
           // 忽略关联表异常
         }
+      }
+    }
+
+    if (relCandidatePairs.length > 0) {
+      const candidateMetaById = new Map();
+      if (cols.has('conversation_id') && relCandidateIds.length > 0) {
+        const colExpr = (name, fallbackSql) => (cols.has(name) ? name : `${fallbackSql} AS ${name}`);
+        const metaSql = [
+          'conversation_id',
+          colExpr('parent_conversation_id', "''"),
+          colExpr('agent_name', "''"),
+          colExpr('nesting_depth', '0'),
+          colExpr('raw_summary', 'NULL'),
+          colExpr('trajectory_type', '0')
+        ].join(', ');
+        for (let i = 0; i < relCandidateIds.length; i += SUMMARY_IN_CHUNK_SIZE) {
+          const chunk = relCandidateIds.slice(i, i + SUMMARY_IN_CHUNK_SIZE);
+          const placeholders = chunk.map(() => '?').join(', ');
+          try {
+            const rows = db
+              .prepare(`SELECT ${metaSql} FROM conversation_summaries WHERE conversation_id IN (${placeholders})`)
+              .all(...chunk);
+            for (const r of rows) {
+              const cid = String(r?.conversation_id || '').trim();
+              if (cid) candidateMetaById.set(cid, r);
+            }
+          } catch {
+            // 忽略摘要补查异常
+          }
+        }
+      }
+      for (const [pid, cid] of relCandidatePairs) {
+        const metaRow = candidateMetaById.get(cid);
+        if (metaRow && isTopLevelForkSummaryRow(metaRow, { appDataDir, forkCheckCache, checkDbIfAmbiguous: true })) {
+          continue;
+        }
+        recordPair(pid, cid);
       }
     }
 
@@ -744,6 +1113,7 @@ export function readConversationFamilySummaries(
     const rowById = new Map();
     const fetchedIds = new Set();
     const parentByChild = new Map();
+    const forkCheckCache = new Map();
 
     const fetchRowsByIds = (ids) => {
       const pending = [];
@@ -771,7 +1141,11 @@ export function readConversationFamilySummaries(
           const needParentLookup = chunk.filter((cid) => {
             const existing = rowById.get(cid);
             const direct = String(existing?.parent_conversation_id || '').trim();
-            return !direct && !parentByChild.has(cid);
+            if (direct || parentByChild.has(cid)) return false;
+            if (existing && isTopLevelForkSummaryRow(existing, { appDataDir, forkCheckCache, checkDbIfAmbiguous: false })) {
+              return false;
+            }
+            return true;
           });
           if (needParentLookup.length > 0) {
             try {
@@ -782,9 +1156,12 @@ export function readConversationFamilySummaries(
               for (const rel of relRows) {
                 const cid = String(rel?.conversation_id || '').trim();
                 const pid = String(rel?.parent_id || '').trim();
-                if (cid && pid && !parentByChild.has(cid)) {
-                  parentByChild.set(cid, pid);
+                if (!cid || !pid || parentByChild.has(cid)) continue;
+                const existing = rowById.get(cid);
+                if (existing && isTopLevelForkSummaryRow(existing, { appDataDir, forkCheckCache, checkDbIfAmbiguous: true })) {
+                  continue;
                 }
+                parentByChild.set(cid, pid);
               }
             } catch {
               // 忽略关联表异常
@@ -795,8 +1172,13 @@ export function readConversationFamilySummaries(
     };
 
     const resolveParentId = (cid) => {
-      const direct = String(rowById.get(cid)?.parent_conversation_id || '').trim();
-      return direct || parentByChild.get(cid) || '';
+      const existing = rowById.get(cid);
+      const direct = String(existing?.parent_conversation_id || '').trim();
+      if (direct) return direct;
+      if (existing && isTopLevelForkSummaryRow(existing, { appDataDir, forkCheckCache, checkDbIfAmbiguous: parentByChild.has(cid) })) {
+        return '';
+      }
+      return parentByChild.get(cid) || '';
     };
 
     // 1. 从锚点向上回溯至顶层 rootId
@@ -813,12 +1195,14 @@ export function readConversationFamilySummaries(
       hops += 1;
     }
 
-    // 2. 从 rootId 按层向下定向批量查询后代（合并 conversation_summaries 与 conversation_parents）
+    // 2. 从 rootId 按层向下定向批量查询后代（合并 conversation_summaries 与 conversation_parents，严格排除顶层分叉会话）
     const visitedDown = new Set([rootId]);
     let frontier = [rootId];
     for (let depth = 1; depth <= safeMaxDown && frontier.length > 0; depth++) {
       const nextFrontier = [];
-      const missingSummaryChildIds = [];
+      const relCandidates = [];
+      const relMissingIds = [];
+      const relMissingSeen = new Set();
 
       for (let i = 0; i < frontier.length; i += SUMMARY_IN_CHUNK_SIZE) {
         const chunk = frontier.slice(i, i + SUMMARY_IN_CHUNK_SIZE);
@@ -848,16 +1232,11 @@ export function readConversationFamilySummaries(
             for (const rel of relRows) {
               const cid = String(rel?.conversation_id || '').trim();
               const pid = String(rel?.parent_id || '').trim();
-              if (!cid || !pid) continue;
-              if (!parentByChild.has(cid)) {
-                parentByChild.set(cid, pid);
-              }
-              if (!fetchedIds.has(cid)) {
-                missingSummaryChildIds.push(cid);
-              }
-              if (!visitedDown.has(cid)) {
-                visitedDown.add(cid);
-                nextFrontier.push(cid);
+              if (!cid || !pid || visitedDown.has(cid)) continue;
+              relCandidates.push([cid, pid]);
+              if (!rowById.has(cid) && !relMissingSeen.has(cid)) {
+                relMissingSeen.add(cid);
+                relMissingIds.push(cid);
               }
             }
           } catch {
@@ -866,15 +1245,49 @@ export function readConversationFamilySummaries(
         }
       }
 
-      if (missingSummaryChildIds.length > 0) {
-        fetchRowsByIds(missingSummaryChildIds);
+      if (relCandidates.length > 0) {
+        const tempFetched = new Map();
+        for (let i = 0; i < relMissingIds.length; i += SUMMARY_IN_CHUNK_SIZE) {
+          const chunk = relMissingIds.slice(i, i + SUMMARY_IN_CHUNK_SIZE);
+          const placeholders = chunk.map(() => '?').join(', ');
+          try {
+            const fetched = db
+              .prepare(`SELECT ${selectSql} FROM conversation_summaries WHERE conversation_id IN (${placeholders})`)
+              .all(...chunk);
+            for (const r of fetched) {
+              const cid = String(r?.conversation_id || '').trim();
+              if (cid) tempFetched.set(cid, r);
+            }
+          } catch {
+            // 忽略补查异常
+          }
+        }
+        for (const [cid, pid] of relCandidates) {
+          if (visitedDown.has(cid)) continue;
+          const candidateRow = rowById.get(cid) || tempFetched.get(cid) || null;
+          if (candidateRow && isTopLevelForkSummaryRow(candidateRow, { appDataDir, forkCheckCache, checkDbIfAmbiguous: true })) {
+            continue;
+          }
+          if (candidateRow) {
+            rowById.set(cid, candidateRow);
+            fetchedIds.add(cid);
+          }
+          if (!parentByChild.has(cid)) {
+            parentByChild.set(cid, pid);
+          }
+          visitedDown.add(cid);
+          nextFrontier.push(cid);
+        }
       }
+
       frontier = nextFrontier;
     }
 
     const formatted = enrichAndFormatSummaryRows(db, Array.from(rowById.values()), {
       hasParentsTable,
-      preloadedParentMap: parentByChild
+      preloadedParentMap: parentByChild,
+      appDataDir,
+      forkCheckCache
     });
     formatted.sort((a, b) => (b.lastModifiedMs || 0) - (a.lastModifiedMs || 0));
     return formatted;
@@ -1162,6 +1575,8 @@ export function getConversationHierarchy(
       conversationId: String(conversationId || ''),
       agentName: '',
       parentConversationId: '',
+      forkParentConversationId: '',
+      isForked: false,
       rootConversationId: String(conversationId || ''),
       isChild: false,
       kind: 'root',
@@ -1197,11 +1612,14 @@ export function getConversationHierarchy(
       'conversation_id',
       cols.has('agent_name') ? 'agent_name' : "'' AS agent_name",
       hasParentCol ? 'parent_conversation_id' : "'' AS parent_conversation_id",
+      cols.has('nesting_depth') ? 'nesting_depth' : '0 AS nesting_depth',
       cols.has('killed') ? 'killed' : '0 AS killed',
       cols.has('status') ? 'status' : "'' AS status",
       cols.has('source') ? 'source' : "'' AS source",
       hasNotFullyIdle ? 'not_fully_idle' : '0 AS not_fully_idle',
-      hasLastModified ? 'last_modified_time' : "'' AS last_modified_time"
+      hasLastModified ? 'last_modified_time' : "'' AS last_modified_time",
+      cols.has('raw_summary') ? 'raw_summary' : 'NULL AS raw_summary',
+      cols.has('trajectory_type') ? 'trajectory_type' : '0 AS trajectory_type'
     ].join(', ');
 
     const byIdStmt = db.prepare(`SELECT ${selectCols} FROM conversation_summaries WHERE conversation_id = ?`);
@@ -1209,13 +1627,22 @@ export function getConversationHierarchy(
     const parentFallbackStmt = hasParentsTable
       ? db.prepare('SELECT parent_id FROM conversation_parents WHERE conversation_id = ?')
       : null;
+    const forkCheckCache = new Map();
 
     const lookupParentId = (row, cid) => {
       const direct = String(row?.parent_conversation_id || '').trim();
       if (direct) return direct;
       if (!parentFallbackStmt || !cid) return '';
+      if (row && isTopLevelForkSummaryRow(row, { appDataDir, forkCheckCache, checkDbIfAmbiguous: false })) {
+        return '';
+      }
       try {
-        return String(parentFallbackStmt.get(cid)?.parent_id || '').trim();
+        const relParent = String(parentFallbackStmt.get(cid)?.parent_id || '').trim();
+        if (!relParent) return '';
+        if (row && isTopLevelForkSummaryRow(row, { appDataDir, forkCheckCache, checkDbIfAmbiguous: true })) {
+          return '';
+        }
+        return relParent;
       } catch {
         return '';
       }
@@ -1224,6 +1651,11 @@ export function getConversationHierarchy(
     const selfRow = byIdStmt.get(conversationId);
     const selfAgentName = String(selfRow?.agent_name || '').trim();
     const selfSource = String(selfRow?.source || '').trim();
+    const selfForkParentId = decodeSummaryForkParentId(selfRow?.raw_summary, conversationId);
+    const selfIsForked = Boolean(
+      selfForkParentId ||
+      (selfRow && isTopLevelForkSummaryRow(selfRow, { appDataDir, forkCheckCache, checkDbIfAmbiguous: false }))
+    );
     const immediateParentId = lookupParentId(selfRow, conversationId);
 
     // 向上回溯祖先链，定位顶层主会话 rootConversationId
@@ -1327,6 +1759,9 @@ export function getConversationHierarchy(
               if (!pid || !cid || matchedIds.has(`${pid}::${cid}`)) continue;
               const childRow = byIdStmt.get(cid);
               if (childRow) {
+                if (isTopLevelForkSummaryRow(childRow, { appDataDir, forkCheckCache, checkDbIfAmbiguous: true })) {
+                  continue;
+                }
                 childrenByParent.get(pid)?.push(childRow);
                 matchedIds.add(`${pid}::${cid}`);
               }
@@ -1433,6 +1868,8 @@ export function getConversationHierarchy(
         conversationId,
         agentName: selfAgentName,
         parentConversationId: immediateParentId,
+        forkParentConversationId: selfForkParentId,
+        isForked: selfIsForked,
         rootConversationId,
         isChild,
         kind: selfKind,
@@ -1489,10 +1926,14 @@ export function getSwarmChildren(parentConversationId, { appDataDir, customSubag
     const selectCols = [
       'conversation_id',
       cols.has('agent_name') ? 'agent_name' : "'' AS agent_name",
+      hasParentCol ? 'parent_conversation_id' : "'' AS parent_conversation_id",
+      cols.has('nesting_depth') ? 'nesting_depth' : '0 AS nesting_depth',
       cols.has('killed') ? 'killed' : '0 AS killed',
       cols.has('status') ? 'status' : "'' AS status",
       hasNotFullyIdle ? 'not_fully_idle' : '0 AS not_fully_idle',
-      hasLastModified ? 'last_modified_time' : "'' AS last_modified_time"
+      hasLastModified ? 'last_modified_time' : "'' AS last_modified_time",
+      cols.has('raw_summary') ? 'raw_summary' : 'NULL AS raw_summary',
+      cols.has('trajectory_type') ? 'trajectory_type' : '0 AS trajectory_type'
     ].join(', ');
     const orderClause = hasLastModified ? ' ORDER BY last_modified_time DESC' : '';
 
@@ -1530,9 +1971,9 @@ export function getSwarmChildren(parentConversationId, { appDataDir, customSubag
             .all(...chunk);
           for (const r of extraRows) {
             const cid = String(r?.conversation_id || '').trim();
-            if (cid && !rowById.has(cid)) {
-              rowById.set(cid, r);
-            }
+            if (!cid || rowById.has(cid)) continue;
+            if (isTopLevelForkSummaryRow(r, { appDataDir, checkDbIfAmbiguous: true })) continue;
+            rowById.set(cid, r);
           }
         }
       } catch {
@@ -1704,6 +2145,15 @@ function formatQuotaCycleEntry(item, freshnessMinutes, now) {
     checkpointCount: checkpoints.length,
     hasRemoteGap: hasObservedCps ? Boolean(cal.hasRemoteGap) : Boolean(item.hasRemoteGap),
     remoteGapLocked: hasObservedCps ? Boolean(cal.remoteGapLocked) : Boolean(item.remoteGapLocked),
+    hasByokOverlap: hasObservedCps
+      ? Boolean(cal.hasByokOverlap)
+      : Boolean(item.hasByokOverlap || Number(item.byokExcludedRequests || 0) > 0),
+    byokExcludedRequests: hasObservedCps
+      ? Number(cal.byokExcludedRequests || 0)
+      : Math.max(0, Math.round(Number(item.byokExcludedRequests || 0))),
+    byokExcludedCostUsd: hasObservedCps
+      ? cal.byokExcludedCostUsd
+      : toFiniteOrNull(item.byokExcludedCostUsd),
     observedCostUsd,
     observedTokens,
     observedRequests,
@@ -1776,26 +2226,66 @@ export function hasRunningConversations({ appDataDir, now = Date.now(), maxStale
 }
 
 /**
+ * 读取当前生效的个人 Gemini API Key（BYOK）公开布尔状态（零凭证，支持 SQLite / 自定义 JSON / 公开配置文件兜底）
+ */
+export function readEffectiveByokState({ quotaSamplesPath, dataDir, appDataDir } = {}) {
+  if (!quotaSamplesPath) {
+    const fromStore = readByokStateFromStore({ dataDir, appDataDir });
+    if (fromStore && fromStore.detected) {
+      return normalizeByokState(fromStore);
+    }
+  } else {
+    const fromJson = readByokStateJsonFile(getByokStateJsonPath(quotaSamplesPath));
+    if (fromJson?.state?.detected) {
+      return normalizeByokState(fromJson.state);
+    }
+  }
+  // 仅在非隔离测试环境（未显式指定独立 dataDir / appDataDir / quotaSamplesPath）时回退探测宿主公开配置，防止污染隔离测试
+  if (!dataDir && !appDataDir && !quotaSamplesPath) {
+    const cfg = detectHostByokConfig();
+    if (cfg.detected) {
+      return normalizeByokState({
+        active: cfg.active,
+        detected: true,
+        source: cfg.source,
+        updatedAt: 0
+      });
+    }
+  }
+  return { active: false, detected: false, source: '', updatedAt: 0 };
+}
+
+/**
  * 读取天工自有 Gemini 5h 与周限额实时快照（优先走 SQLite 热库 active=1 索引 <1ms；未建库或显式指定 JSON 路径时回退读 JSON）
  */
 export function readQuotaSamples({ quotaSamplesPath, dataDir, appDataDir, freshnessMinutes = 10, now = Date.now() } = {}) {
+  const resolveByokFallback = (existingByok) => {
+    if (existingByok && existingByok.detected) return normalizeByokState(existingByok);
+    return readEffectiveByokState({ quotaSamplesPath, dataDir, appDataDir });
+  };
   if (!quotaSamplesPath) {
     const fromStore = queryActiveQuotaFromStore({ dataDir, appDataDir, freshnessMinutes, now });
-    if (fromStore) return fromStore;
+    if (fromStore) {
+      return {
+        ...fromStore,
+        byok: resolveByokFallback(fromStore.byok)
+      };
+    }
   }
   const filePath = quotaSamplesPath || getDefaultQuotaSamplesPath({ dataDir, appDataDir });
+  const fallbackByok = readEffectiveByokState({ quotaSamplesPath, dataDir, appDataDir });
   if (!filePath || !existsSync(filePath)) {
-    return { available: false, path: filePath, accountEmail: '', fiveHour: null, weekly: null };
+    return { available: false, path: filePath, accountEmail: '', fiveHour: null, weekly: null, byok: fallbackByok };
   }
   try {
     const rawText = readFileSyncWithRetry(filePath);
     if (rawText === null) {
-      return { available: false, path: filePath, accountEmail: '', fiveHour: null, weekly: null };
+      return { available: false, path: filePath, accountEmail: '', fiveHour: null, weekly: null, byok: fallbackByok };
     }
     const raw = rawText.replace(/^\uFEFF/, '');
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) {
-      return { available: false, path: filePath, accountEmail: '', fiveHour: null, weekly: null };
+      return { available: false, path: filePath, accountEmail: '', fiveHour: null, weekly: null, byok: fallbackByok };
     }
     const fiveHour = parseQuotaBucket(parsed, '::gemini-5h', freshnessMinutes, now);
     const weekly = parseQuotaBucket(parsed, '::gemini-weekly', freshnessMinutes, now);
@@ -1806,10 +2296,11 @@ export function readQuotaSamples({ quotaSamplesPath, dataDir, appDataDir, freshn
       engine: 'json',
       accountEmail,
       fiveHour,
-      weekly
+      weekly,
+      byok: fallbackByok
     };
   } catch {
-    return { available: false, path: filePath, accountEmail: '', fiveHour: null, weekly: null };
+    return { available: false, path: filePath, accountEmail: '', fiveHour: null, weekly: null, byok: fallbackByok };
   }
 }
 
@@ -1846,8 +2337,12 @@ export function readQuotaHistory({
     });
     if (fromStore) {
       const { baselines, cycles } = buildQuotaBaselinesAndHealth(fromStore.cycles);
+      const effectiveByok = fromStore.byok?.detected
+        ? normalizeByokState(fromStore.byok)
+        : readEffectiveByokState({ quotaSamplesPath, dataDir, appDataDir });
       return {
         ...fromStore,
+        byok: effectiveByok,
         baselines,
         cycles
       };
@@ -1954,6 +2449,7 @@ export function readQuotaHistory({
 
     const sliced = filteredCycles.slice(0, safeLimit);
     const { baselines, cycles } = buildQuotaBaselinesAndHealth(sliced);
+    const jsonByok = readEffectiveByokState({ quotaSamplesPath, dataDir, appDataDir });
     return {
       available: cycles.length > 0,
       path: filePath,
@@ -1963,6 +2459,7 @@ export function readQuotaHistory({
       accounts: Array.from(accountsSet),
       baselines,
       usageRhythm: {},
+      byok: jsonByok,
       cycles,
       storageStats: {
         engine: 'json',

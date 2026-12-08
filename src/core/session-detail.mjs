@@ -25,8 +25,12 @@ import {
   sep
 } from 'node:path';
 import {
+  decodeForkNoticeStep,
   getAntigravityRoot,
+  isInheritedGeneration,
+  isInheritedStepIndex,
   readConversationChildCounts,
+  readConversationForkInfo,
   readConversationGenerations,
   readConversationSteps,
   readConversationSummaries,
@@ -993,6 +997,7 @@ function hydrateFoldedTranscriptEntries(rawEntries, { localWorkspacePath, appRoo
       isCompaction: raw.isCompaction,
       isServerRestart: raw.isServerRestart,
       isSettingsChange: raw.isSettingsChange,
+      isForkNotice: Boolean(raw.isForkNotice),
       exitCode: raw.exitCode,
       isRunningCmd: raw.isRunningCmd,
       isBackgroundHint: Boolean(raw.isBackgroundHint),
@@ -1050,7 +1055,10 @@ function buildSynthesizedGenerations(transcriptEntries) {
   return gens;
 }
 
-function buildStepTitle(stepType, toolNames, hasMedia, skillLoads) {
+function buildStepTitle(stepType, toolNames, hasMedia, skillLoads, { isForkNotice = false } = {}) {
+  if (isForkNotice) {
+    return '会话分叉起点';
+  }
   if (stepType === 'USER_INPUT') {
     return hasMedia ? '用户消息（含图片附件）' : '用户消息';
   }
@@ -1130,10 +1138,10 @@ function safeFindHistoricalLocalPrefix(targetTsMs, { dataDir, appDataDir, localW
   return { totalTokens: 0, totalBytes: 0, byKind: {}, files: [], source: 'current' };
 }
 
-function safeDiscoverLocalToolSources({ appDataDir } = {}) {
+function safeDiscoverLocalToolSources({ appDataDir, workspaceRoot } = {}) {
   try {
     if (typeof prefixFingerprintMod.discoverLocalToolSources === 'function') {
-      const res = prefixFingerprintMod.discoverLocalToolSources({ appDataDir });
+      const res = prefixFingerprintMod.discoverLocalToolSources({ appDataDir, workspaceRoot });
       if (res && typeof res === 'object') {
         const mcpServers = Array.isArray(res.mcpServers) ? res.mcpServers : [];
         let pluginMcpMap = new Map();
@@ -1454,6 +1462,8 @@ function attachTimelineMilestones(timeline) {
         pushMs('skill_load', ev.summary || '技能加载', 'info');
       } else if (ev.type === 'subagent_spawn') {
         pushMs('subagent_spawn', ev.summary || '子代理派生', 'info');
+      } else if (ev.type === 'fork_branch') {
+        pushMs('fork_branch', '会话分叉起点', 'info');
       }
     }
 
@@ -1612,7 +1622,8 @@ function buildTurnTimelinePoints(genTimelinePoints, unattachedEvents) {
         last.summaryLines[2]
       ],
       events: mergedEvents,
-      milestones: []
+      milestones: [],
+      isInherited: pts.length > 0 && pts.every((p) => Boolean(p.isInherited))
     });
   }
   if (unattachedEvents.length > 0 && timeline.length > 0) {
@@ -1659,7 +1670,18 @@ function buildSessionDetailFromTranscript({
     }
   }
 
-  const toolSources = safeDiscoverLocalToolSources({ appDataDir });
+  const forkInfo = available?.hasDb
+    ? readConversationForkInfo(conversationId, { appDataDir })
+    : {
+        isForked: Boolean(summary?.isForked),
+        forkParentConversationId: summary?.forkParentConversationId || '',
+        inheritedCutoffStepIdx: -1,
+        forkNoticeStepIndex: null,
+        forkCreatedMs: null,
+        references: []
+      };
+
+  const toolSources = safeDiscoverLocalToolSources({ appDataDir, workspaceRoot: wsInfo.localPath });
   const toolSummaryMap = new Map();
   const genericLinkedTool = new Map();
   const genericLinkedCmdInfo = new Map();
@@ -1789,6 +1811,13 @@ function buildSessionDetailFromTranscript({
     const turnIndex = currentTurn > 0 ? currentTurn : (stepType === 'PLANNER_RESPONSE' || stepType === 'USER_INPUT' ? 1 : 0);
     if (turnIndex > currentTurn) currentTurn = turnIndex;
 
+    const isInheritedStep = forkInfo.isForked && isInheritedStepIndex(sIdx, forkInfo);
+    const isForkNotice = Boolean(
+      forkInfo.isForked && forkInfo.forkNoticeStepIndex !== null
+        ? sIdx === forkInfo.forkNoticeStepIndex
+        : (stepType === 'SYSTEM_MESSAGE' && tr?.isForkNotice)
+    );
+
     mergedSteps.push({
       stepIndex: sIdx,
       turnIndex,
@@ -1797,6 +1826,8 @@ function buildSessionDetailFromTranscript({
       status,
       tsMs,
       durationMs,
+      isInherited: isInheritedStep,
+      isForkNotice,
       dbStep,
       tr
     });
@@ -1933,6 +1964,32 @@ function buildSessionDetailFromTranscript({
         turnIndex: st.turnIndex,
         severity: 'warn',
         summary: st.tr?.summaryLine || '触发上下文压缩或检查点恢复'
+      });
+    }
+
+    // 会话分叉起点事件
+    if (st.isForkNotice) {
+      const parentShort = forkInfo.forkParentConversationId
+        ? forkInfo.forkParentConversationId.slice(0, 8)
+        : '';
+      const inheritedCnt = forkInfo.inheritedCutoffStepIdx >= 0 ? (forkInfo.inheritedCutoffStepIdx + 1) : 0;
+      const forkDesc = parentShort
+        ? `自会话 ${parentShort} 分叉至此（继承前 ${inheritedCnt} 步前缀，不重复计费）`
+        : '会话分叉起点（继承前缀不重复计费）';
+      stepEvents.push({
+        id: `fork-branch-${st.stepIndex}`,
+        type: 'fork_branch',
+        label: INSIGHTS_EVENT_LABELS.fork_branch,
+        tsMs: st.tsMs || forkInfo.forkCreatedMs || now,
+        stepIndex: st.stepIndex,
+        generationIdx: st.generationIdx,
+        turnIndex: st.turnIndex,
+        severity: 'info',
+        summary: forkDesc,
+        meta: {
+          forkParentConversationId: forkInfo.forkParentConversationId || null,
+          forkAtStepIndex: forkInfo.inheritedCutoffStepIdx >= 0 ? forkInfo.inheritedCutoffStepIdx : null
+        }
       });
     }
 
@@ -2161,6 +2218,9 @@ function buildSessionDetailFromTranscript({
   const unpricedModelsSet = new Set();
   let unexpectedDrops = 0;
   let unexpectedWasteUsd = 0;
+  let inheritedCostUsd = 0;
+  let inheritedGenerationsCount = 0;
+  let postForkGenPos = 0;
 
   let modelDurationMs = 0;
   let ttftSum = 0;
@@ -2221,11 +2281,8 @@ function buildSessionDetailFromTranscript({
     }
     prevGenTurnIdx = genTurnIndex;
 
-    totalUncachedInput += toSafeNonNegInt(gen.inputTokens);
-    totalCacheRead += toSafeNonNegInt(gen.cacheReadTokens);
-    totalOutput += toSafeNonNegInt(gen.outputTokens);
-    totalThinking += toSafeNonNegInt(gen.thinkingTokens);
-    totalAnswer += toSafeNonNegInt(gen.answerTokens);
+    const isInheritedGen = forkInfo.isForked && isInheritedGeneration(gen, forkInfo, { rowTs: genTsMs });
+    const isPostForkFirstGen = Boolean(forkInfo.isForked && !isInheritedGen && postForkGenPos === 0);
 
     const genDateKey = formatLocalDateKey(genTsMs);
     const genCost = estimateUsageCostUsd({
@@ -2236,35 +2293,48 @@ function buildSessionDetailFromTranscript({
       date: genDateKey,
       strictUnpriced: true
     });
-    let isUnpriced = Boolean(genCost?.unpriced);
-    if (!isUnpriced && typeof modelsMod.resolveModelPricingInfo === 'function') {
-      const rawModelStr = String(gen.modelName || modelKey || '').trim();
-      if (rawModelStr) {
-        try {
-          isUnpriced = !modelsMod.resolveModelPricingInfo(rawModelStr, { date: genDateKey }).known;
-        } catch {
-          // Fail-Open
+
+    if (isInheritedGen) {
+      inheritedCostUsd += genCost.totalUsd;
+      inheritedGenerationsCount += 1;
+    } else {
+      postForkGenPos += 1;
+      totalUncachedInput += toSafeNonNegInt(gen.inputTokens);
+      totalCacheRead += toSafeNonNegInt(gen.cacheReadTokens);
+      totalOutput += toSafeNonNegInt(gen.outputTokens);
+      totalThinking += toSafeNonNegInt(gen.thinkingTokens);
+      totalAnswer += toSafeNonNegInt(gen.answerTokens);
+
+      let isUnpriced = Boolean(genCost?.unpriced);
+      if (!isUnpriced && typeof modelsMod.resolveModelPricingInfo === 'function') {
+        const rawModelStr = String(gen.modelName || modelKey || '').trim();
+        if (rawModelStr) {
+          try {
+            isUnpriced = !modelsMod.resolveModelPricingInfo(rawModelStr, { date: genDateKey }).known;
+          } catch {
+            // Fail-Open
+          }
         }
       }
-    }
-    if (isUnpriced) {
-      unpricedCalls += 1;
-      const labelOrKey = String(gen.modelName || modelKey || 'unknown').trim();
-      if (labelOrKey) unpricedModelsSet.add(labelOrKey);
-    }
+      if (isUnpriced) {
+        unpricedCalls += 1;
+        const labelOrKey = String(gen.modelName || modelKey || 'unknown').trim();
+        if (labelOrKey) unpricedModelsSet.add(labelOrKey);
+      }
 
-    costInputUsd += genCost.inputUsd;
-    costCacheUsd += genCost.cacheUsd;
-    costOutputUsd += genCost.outputUsd;
-    costTotalUsd += genCost.totalUsd;
+      costInputUsd += genCost.inputUsd;
+      costCacheUsd += genCost.cacheUsd;
+      costOutputUsd += genCost.outputUsd;
+      costTotalUsd += genCost.totalUsd;
 
-    if (typeof gen.ttftMs === 'number' && Number.isFinite(gen.ttftMs)) {
-      ttftSum += gen.ttftMs;
-      ttftCount += 1;
-    }
-    if (typeof gen.streamingMs === 'number' && Number.isFinite(gen.streamingMs)) {
-      streamingSum += gen.streamingMs;
-      streamingCount += 1;
+      if (typeof gen.ttftMs === 'number' && Number.isFinite(gen.ttftMs)) {
+        ttftSum += gen.ttftMs;
+        ttftCount += 1;
+      }
+      if (typeof gen.streamingMs === 'number' && Number.isFinite(gen.streamingMs)) {
+        streamingSum += gen.streamingMs;
+        streamingCount += 1;
+      }
     }
 
     let genDurationMs = null;
@@ -2273,12 +2343,16 @@ function buildSessionDetailFromTranscript({
         (typeof gen.ttftMs === 'number' ? gen.ttftMs : 0) +
         (typeof gen.streamingMs === 'number' ? gen.streamingMs : 0)
       );
-      modelDurationMs += genDurationMs;
+      if (!isInheritedGen) {
+        modelDurationMs += genDurationMs;
+      }
     } else if (primaryStepIdx !== null) {
       const pStep = stepByIdx.get(primaryStepIdx);
       if (typeof pStep?.durationMs === 'number') {
         genDurationMs = Math.round(pStep.durationMs);
-        modelDurationMs += pStep.durationMs;
+        if (!isInheritedGen) {
+          modelDurationMs += pStep.durationMs;
+        }
       }
     }
 
@@ -2291,7 +2365,7 @@ function buildSessionDetailFromTranscript({
     const stepTps = speedMs > 0 && outTokForTps > 0
       ? plausibleTpsOf(outTokForTps / (speedMs / 1000))
       : null;
-    if (stepTps !== null) {
+    if (!isInheritedGen && stepTps !== null) {
       tpsTokensSum += outTokForTps;
       tpsMsSum += speedMs;
     }
@@ -2368,14 +2442,14 @@ function buildSessionDetailFromTranscript({
     const deltaCtxTokens = gPos === 0 ? totalCtxTokens : (totalCtxTokens - prevGenTotalCtx);
     prevGenTotalCtx = totalCtxTokens;
 
-    // 掉缓存检测与统一口径归因（仅 upstream_eviction 计入异常）
-    const isConversationFirstCall = gPos === 0 && modelsSeen.size === 0;
+    // 掉缓存检测与统一口径归因（仅非继承增量调用且仅 upstream_eviction 计入异常）
+    const isConversationFirstCall = !forkInfo.isForked && gPos === 0 && modelsSeen.size === 0;
     const prevModelState = modelsSeen.get(modelKey) || null;
     const hitRatePct = totalCtxTokens > 0
       ? Number(Math.min(100, Math.max(0, (gen.cacheReadTokens / totalCtxTokens) * 100)).toFixed(1))
       : null;
 
-    if (!isConversationFirstCall && totalCtxTokens >= DEFAULT_MIN_DROP_CTX_TOKENS) {
+    if (!isInheritedGen && !isConversationFirstCall && totalCtxTokens >= DEFAULT_MIN_DROP_CTX_TOKENS) {
       const isFullDrop = gen.cacheReadTokens === 0;
       const isSharpDrop = Boolean(
         prevModelState &&
@@ -2385,7 +2459,29 @@ function buildSessionDetailFromTranscript({
       );
 
       if (isFullDrop || isSharpDrop) {
-        if (!prevModelState) {
+        if (isPostForkFirstGen) {
+          const attr = safeClassifyCacheDrop({
+            prevGen: prevModelState?.lastGen || null,
+            currGen: gen,
+            prevTsMs: prevModelState?.lastRequestMs || prevAnyTsMs,
+            currTsMs: genTsMs,
+            transcriptSignals: { forkColdStart: true },
+            minDropCtxTokens: DEFAULT_MIN_DROP_CTX_TOKENS
+          });
+          genEvents.push({
+            id: `cache-drop-${gen.idx}`,
+            type: 'cache_drop',
+            label: INSIGHTS_EVENT_LABELS.cache_drop,
+            tsMs: genTsMs,
+            stepIndex: primaryStepIdx,
+            generationIdx: gen.idx,
+            turnIndex: genTurnIndex,
+            severity: 'info',
+            summary: attr.detail || `${modelLabel} ${attr.label}`,
+            cause: attr.cause,
+            attribution: attr
+          });
+        } else if (!prevModelState) {
           const attr = safeClassifyCacheDrop({
             prevGen: null,
             currGen: gen,
@@ -2495,18 +2591,21 @@ function buildSessionDetailFromTranscript({
       deltaByCategory: deltaCat,
       summaryLines,
       events: [],
-      milestones: []
+      milestones: [],
+      isInherited: isInheritedGen
     });
 
     prevAnyModelKey = modelKey;
     prevAnyModelLabel = modelLabel;
     prevAnyTsMs = genTsMs;
-    modelsSeen.set(modelKey, {
-      lastGen: gen,
-      lastRequestMs: genTsMs,
-      lastCtxTokens: totalCtxTokens,
-      lastStepIdx: endStepIdx ?? primaryStepIdx
-    });
+    if (!isInheritedGen) {
+      modelsSeen.set(modelKey, {
+        lastGen: gen,
+        lastRequestMs: genTsMs,
+        lastCtxTokens: totalCtxTokens,
+        lastStepIdx: endStepIdx ?? primaryStepIdx
+      });
+    }
   }
 
   for (const st of mergedSteps) {
@@ -2640,11 +2739,16 @@ function buildSessionDetailFromTranscript({
       hasToolCalls: toolNames.length > 0
     });
 
-    const title = buildStepTitle(st.stepType, toolNames, hasMedia, skillLoads);
+    const title = buildStepTitle(st.stepType, toolNames, hasMedia, skillLoads, {
+      isForkNotice: st.isForkNotice
+    });
+    const forkFallbackPreview = st.isForkNotice
+      ? `会话分叉起点（继承自父会话前 ${forkInfo.inheritedCutoffStepIdx >= 0 ? (forkInfo.inheritedCutoffStepIdx + 1) : 0} 步，不重复计费）`
+      : title;
     const preview = tr?.preview || (
       genericLinkedCmdInfo.has(st.stepIndex)
         ? `命令：${genericLinkedCmdInfo.get(st.stepIndex)}`
-        : title
+        : forkFallbackPreview
     );
     const isCheckpointStep = st.stepType === 'CHECKPOINT' || st.stepType === 'COMPACTION' || st.stepType === 'SUMMARY';
     const deltaTokens = isCheckpointStep ? -Math.max(0, estTokens) : estTokens;
@@ -2669,7 +2773,9 @@ function buildSessionDetailFromTranscript({
       mediaCount,
       hasError: Boolean(st.dbStep?.hasError || tr?.hasError || st.status === 'ERROR'),
       hasTruncatedContent: Boolean(tr?.hasTruncatedContent),
-      hasFullDetail: Boolean(tr && (!tr.hasTruncatedContent || hasFullTranscript))
+      hasFullDetail: Boolean(tr && (!tr.hasTruncatedContent || hasFullTranscript)),
+      isInherited: Boolean(st.isInherited),
+      isForkNotice: Boolean(st.isForkNotice)
     };
     if (toolNames.length > 0) {
       item.toolName = toolNames[0];
@@ -2678,11 +2784,16 @@ function buildSessionDetailFromTranscript({
     return item;
   });
 
-  // 汇总耗时与活跃时长（剥离 >= 120s 人工等待）
+  // 汇总耗时与活跃时长（剥离 >= 120s 人工等待；分叉会话排除继承步骤耗时）
   let toolDurationMs = 0;
   let totalStepDurationMs = 0;
   let activeStepDurationMs = 0;
+  let inheritedStepsCount = 0;
   for (const st of mergedSteps) {
+    if (st.isInherited) {
+      inheritedStepsCount += 1;
+      continue;
+    }
     if (typeof st.durationMs === 'number' && Number.isFinite(st.durationMs)) {
       const isUserWait = st.stepType === 'USER_INPUT' && st.durationMs >= IDLE_GAP_MIN_MS;
       if (!isUserWait) {
@@ -2723,7 +2834,11 @@ function buildSessionDetailFromTranscript({
     parentConversationId: summary?.parentConversationId || '',
     createdAtMs: firstTs,
     lastActiveMs,
-    childCount
+    childCount,
+    isForked: Boolean(forkInfo.isForked || summary?.isForked),
+    forkParentConversationId: forkInfo.forkParentConversationId || summary?.forkParentConversationId || '',
+    forkAtStepIndex: forkInfo.inheritedCutoffStepIdx >= 0 ? forkInfo.inheritedCutoffStepIdx : null,
+    forkNoticeStepIndex: forkInfo.forkNoticeStepIndex
   };
 
   const totalInputTokens = totalUncachedInput + totalCacheRead;
@@ -2740,7 +2855,7 @@ function buildSessionDetailFromTranscript({
 
   const stats = {
     turnsCount,
-    generationsCount: generations.length,
+    generationsCount: Math.max(0, generations.length - inheritedGenerationsCount),
     stepsCount: mergedSteps.length || summary?.stepCount || 0,
     estimatedCostUsd: Number(costTotalUsd.toFixed(6)),
     costBreakdown: {
@@ -2749,6 +2864,9 @@ function buildSessionDetailFromTranscript({
       outputUsd: Number(costOutputUsd.toFixed(6)),
       totalUsd: Number(costTotalUsd.toFixed(6))
     },
+    inheritedCostUsd: Number(inheritedCostUsd.toFixed(6)),
+    inheritedGenerationsCount,
+    inheritedStepsCount,
     totalInputTokens,
     uncachedInputTokens: totalUncachedInput,
     cacheReadTokens: totalCacheRead,
@@ -3673,9 +3791,20 @@ export function readSessionStepDetail(
       return sliced;
     };
 
-    const rawText = targetEntry
+    let rawText = targetEntry
       ? (stepType === 'GENERIC' ? '' : String(targetEntry.content || ''))
       : '';
+    if (!rawText && stepType === 'SYSTEM_MESSAGE' && existsSync(dbPath)) {
+      const payloadStep = readConversationSteps(conversationId, {
+        appDataDir,
+        includePayload: true,
+        afterIdx: stepIndex - 1
+      }).find((s) => s.idx === stepIndex);
+      const forkNotice = decodeForkNoticeStep(payloadStep?.stepPayload);
+      if (forkNotice.isForkNotice) {
+        rawText = forkNotice.rawText || [forkNotice.title, forkNotice.summary].filter(Boolean).join('\n');
+      }
+    }
     const rawThinking = targetEntry ? String(targetEntry.thinking || '') : '';
     const rawToolOutput = targetEntry && stepType === 'GENERIC'
       ? String(targetEntry.content || '')

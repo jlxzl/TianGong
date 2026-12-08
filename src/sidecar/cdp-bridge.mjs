@@ -14,6 +14,7 @@ import { readCacheStats, scanCacheTelemetryOnce } from '../core/cache-monitor.mj
 import { queryInsightsOverview, scanContextLedgerOnce } from '../core/context-ledger.mjs';
 import { clearEvents, readEvents } from '../core/events.mjs';
 import { readSessionFleet } from '../core/fleet-view.mjs';
+import { getByokStateJsonPath, recordByokStateJsonFile } from '../core/host-byok.mjs';
 import { detectHostHideAccountEmail } from '../core/host-privacy.mjs';
 import {
   EFFORT_LABELS,
@@ -22,6 +23,7 @@ import {
 } from '../core/models.mjs';
 import { scanPrefixFingerprintsOnce } from '../core/prefix-fingerprint.mjs';
 import { readPricingCache, refreshPricingCache } from '../core/pricing-store.mjs';
+import { recordByokStateInStore } from '../core/quota-store.mjs';
 import { readRoutingStats, resetRoutingStats } from '../core/routing-stats.mjs';
 import { buildCapabilitiesSnapshot, buildServicesSnapshot } from '../core/runtime-overview.mjs';
 import {
@@ -71,14 +73,14 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.13.3';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.14.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 3500;
 const DEFAULT_CDP_CMD_TIMEOUT_MS = 5000;
 const MAX_RPC_RESPONSE_BYTES = 8 * 1024 * 1024;
 
-const HUB_PROBE_EXPRESSION = `(function(){try{if(typeof location==='undefined'||location.protocol!=='https:')return false;if(typeof globalThis.__tiangongNative!=='undefined')return true;if(typeof document!=='undefined'&&(document.querySelector('[data-testid="overview-panel"]')||document.querySelector('a[href="/customizations"]')))return true;var ua=typeof navigator!=='undefined'?String(navigator.userAgent||''):'';var title=typeof document!=='undefined'?String(document.title||''):'';return /Antigravity\\//i.test(ua)&&(/Antigravity/i.test(title)||/^\\/(?:c\\/[a-zA-Z0-9]|customizations|tiangong)/.test(location.pathname||''));}catch(_e){return false;}})()`;
+const HUB_PROBE_EXPRESSION = `(function(){try{if(typeof location==='undefined'||location.protocol!=='https:')return false;if(typeof globalThis.__tiangongNative!=='undefined')return true;if(typeof document!=='undefined'&&(document.querySelector('[data-testid="overview-panel"]')||document.querySelector('a[href="/customizations"]')||document.querySelector('[data-testid="plugins-button"]')))return true;var ua=typeof navigator!=='undefined'?String(navigator.userAgent||''):'';var title=typeof document!=='undefined'?String(document.title||''):'';return /Antigravity\\//i.test(ua)&&(/Antigravity/i.test(title)||/^\\/(?:c\\/[a-zA-Z0-9]|forked\\/[a-zA-Z0-9]|customizations|plugins|tiangong)/.test(location.pathname||''));}catch(_e){return false;}})()`;
 
 function resolveDefaultPluginRoot() {
   if (process.env.PLUGIN_ROOT) return resolve(process.env.PLUGIN_ROOT);
@@ -248,7 +250,7 @@ function isLikelyHubTarget(target) {
   if (/Antigravity/i.test(title)) return true;
   try {
     const parsed = new URL(String(target?.url || ''));
-    if (/^\/c\/[a-zA-Z0-9]/.test(parsed.pathname)) return true;
+    if (/^\/(?:c|forked)\/[a-zA-Z0-9]|^\/(?:customizations|plugins|tiangong)(?:\/|$)/.test(parsed.pathname)) return true;
   } catch {
     // 忽略解析异常
   }
@@ -445,7 +447,7 @@ export function createCdpBridge(options = {}) {
         contextJumpEnabled: ins.contextJumpEnabled !== false,
         contextModalShortcut: typeof ins.contextModalShortcut === 'string' && ins.contextModalShortcut.trim()
           ? ins.contextModalShortcut.trim()
-          : 'Ctrl+Shift+K',
+          : 'Ctrl+Alt+K',
         accountEmailPrivacy: ins.accountEmailPrivacy === 'mask' || ins.accountEmailPrivacy === 'show'
           ? ins.accountEmailPrivacy
           : 'auto'
@@ -1143,6 +1145,68 @@ export function createCdpBridge(options = {}) {
 
       case 'panel.openExternalUrl':
         return openExternalUrlInBrowser(params?.url, { openUrlFn });
+
+      case 'panel.reportHostByokState': {
+        if (typeof params?.active !== 'boolean') {
+          throw createInvalidParamsError('参数 active 必须为布尔值。');
+        }
+        const source = typeof params?.source === 'string' && params.source.trim()
+          ? params.source.trim().slice(0, 64)
+          : 'host_redux';
+        const now = Date.now();
+        let res = null;
+        if (quotaSamplesPath) {
+          const jsonPath = getByokStateJsonPath(quotaSamplesPath);
+          res = recordByokStateJsonFile(jsonPath, params.active, { source, now });
+        } else {
+          try {
+            res = recordByokStateInStore(params.active, {
+              source,
+              dataDir,
+              appDataDir,
+              now
+            });
+          } catch {
+            res = recordByokStateJsonFile(
+              join(getPluginDataDir(dataDir), 'byok-state.json'),
+              params.active,
+              { source, now }
+            );
+          }
+        }
+        if (res?.changed || params?.forceBroadcast === true) {
+          const settings = loadSettings({ dataDir });
+          const freshness = settings.modules.quotaGuard.quota.freshnessMinutes;
+          const quota = readQuotaSamples({
+            quotaSamplesPath,
+            dataDir,
+            appDataDir,
+            freshnessMinutes: freshness,
+            now
+          });
+          const history = readQuotaHistory({
+            quotaSamplesPath,
+            dataDir,
+            appDataDir,
+            rangeDays: 30,
+            includeCheckpoints: false,
+            limit: 500,
+            freshnessMinutes: freshness,
+            now
+          });
+          void broadcastEvent('quota-updated', { ...quota, history });
+        }
+        return {
+          ok: Boolean(res?.state?.detected),
+          changed: Boolean(res?.changed),
+          byok: res?.state || {
+            active: params.active,
+            detected: true,
+            source,
+            updatedAt: now
+          }
+        };
+      }
 
       case INSIGHTS_RPC_METHODS.overview: {
         if (params?.forceRefresh === true) {

@@ -39,7 +39,7 @@ description: >-
 
 ## 3. 未登录与验证拦截的完整处置流程
 
-Antigravity 桌面端（个人 Google 账号）的内置浏览器拥有**独立于外部 Chrome 的持久化 Cookie Profile**——首次使用 Flow 时自然处于未登录状态；一旦用户手动登录成功，会话与 Cookie 会跨标签页、跨会话及应用重启持续保留，后续无需重复登录。若处于 IDE 扩展 / CLI / 企业账号模式，子代理则通过远程调试复用本机 Chrome Profile。
+Antigravity 桌面端（个人 Google 账号，以及 Antigravity v2.39+ 起支持的 Google Workspace 商业版账号）的内置浏览器拥有**独立于外部 Chrome 的持久化 Cookie Profile**——首次使用 Flow 时自然处于未登录状态；一旦用户手动登录成功，会话与 Cookie 会跨标签页、跨会话及应用重启持续保留，后续无需重复登录。若处于 IDE 扩展 / CLI 或未启用内置浏览器的模式，子代理则通过远程调试复用本机 Chrome Profile。
 
 当 `browser` 子代理访问 `https://flow.google.com/` 遇到以下任一情况时，**立即暂停并按对应场景处理，严禁尝试自动登录或绕过**：
 
@@ -94,7 +94,7 @@ Antigravity 桌面端（个人 Google 账号）的内置浏览器拥有**独立�
   2. 切换到图片生成（Image）工作区，优先选择当前最高画质图片模型（如 Nano Banana Pro / 2.1 等），设置指定画幅比例；如有传入参考图裸文件名，先完成对应参考槽位上传。
   3. 提交完整英文 Prompt 并等待生成完成。
   4. 在网页内自行目视质检：核对主体、构图、比例、风格匹配度、文字拼写及明显畸变/伪影；若出现严重跑题或崩坏废片，可在 Flow 内调整/重试最多 1 次，或如实回报由主会话优化 Prompt。
-  5. 若需求指定 2K/4K 高清输出，对选定成图触发 Flow 内置高清放大，完成后点击下载并获取实际落盘的下载文件绝对路径。
+  5. 若需求指定 2K/4K 高清输出，对选定成图触发 Flow 内置高清放大，完成后点击下载并获取实际落盘的下载文件绝对路径（若 Flow 页面下载按钮无响应或未触发落盘，可在内置浏览器中对成图右键选择 **Save Image** 作为兜底下载方式）。
   6. 仅返回精简纯文本结构化回报：
      - `status`: `OK` / `LOGIN_REQUIRED` / `CAPTCHA_REQUIRED` / `ACCOUNT_OR_QUOTA_ISSUE` / `BLOCKED`
      - `model_used`: 实际使用的图片模型名称
@@ -141,6 +141,6 @@ Antigravity 桌面端（个人 Google 账号）的内置浏览器拥有**独立�
 5. 输入以下英文 Prompt 并生成：
    <ENGLISH_PROMPT>
 6. 出图后在网页内自行目视检查构图、主体完整性、风格匹配度与文字/伪影；如出现严重崩坏废片最多重试 1 次。
-7. 清晰度要求：<NONE_OR_2K_OR_4K>（如要求放大，选定成图后先执行 Flow 放大再下载）；完成后点击下载。
+7. 清晰度要求：<NONE_OR_2K_OR_4K>（如要求放大，选定成图后先执行 Flow 放大再下载）；完成后点击下载（若下载按钮无响应，可对成图右键选择 Save Image 兜底落盘）。
 8. 仅返回精简纯文本字段：status、model_used、aspect_ratio、upscaled、visual_check（2-3 句客观结论）、downloaded_path（下载文件完整绝对路径）。
 ```

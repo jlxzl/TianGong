@@ -15,6 +15,11 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSyncWithRetry } from './atomic-fs.mjs';
 import {
+  MAX_BYOK_TIMELINE_ENTRIES,
+  collapseByokTimelineEntries,
+  normalizeByokState
+} from './host-byok.mjs';
+import {
   CALIBRATION_VERSION,
   analyzeQuotaCycle,
   clampFraction,
@@ -130,6 +135,9 @@ function initQuotaSchema(db, { includeTimeline = true } = {}) {
       checkpoint_count INTEGER NOT NULL DEFAULT 0,
       has_remote_gap INTEGER NOT NULL DEFAULT 0,
       remote_gap_locked INTEGER NOT NULL DEFAULT 0,
+      has_byok_overlap INTEGER NOT NULL DEFAULT 0,
+      byok_excluded_requests INTEGER NOT NULL DEFAULT 0,
+      byok_excluded_cost_usd REAL,
       observed_cost_usd REAL,
       observed_tokens INTEGER,
       observed_requests INTEGER,
@@ -175,10 +183,16 @@ function initQuotaSchema(db, { includeTimeline = true } = {}) {
         email TEXT NOT NULL,
         PRIMARY KEY (since_ms, email)
       );
+
+      CREATE TABLE IF NOT EXISTS byok_timeline (
+        since_ms INTEGER PRIMARY KEY,
+        active INTEGER NOT NULL,
+        source TEXT NOT NULL DEFAULT ''
+      );
     `);
   }
 
-  // 兼容已有热库与历史年度冷库：按需无损补齐新增活跃时长与燃尽口径列
+  // 兼容已有热库与历史年度冷库：按需无损补齐新增列（活跃时长、燃尽口径与 BYOK 隔离字段）
   const existingCols = new Set(
     db.prepare('PRAGMA table_info(quota_cycles)').all().map((r) => String(r?.name || ''))
   );
@@ -187,6 +201,15 @@ function initQuotaSchema(db, { includeTimeline = true } = {}) {
   }
   if (!existingCols.has('burn_basis')) {
     db.exec("ALTER TABLE quota_cycles ADD COLUMN burn_basis TEXT NOT NULL DEFAULT 'none';");
+  }
+  if (!existingCols.has('has_byok_overlap')) {
+    db.exec('ALTER TABLE quota_cycles ADD COLUMN has_byok_overlap INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!existingCols.has('byok_excluded_requests')) {
+    db.exec('ALTER TABLE quota_cycles ADD COLUMN byok_excluded_requests INTEGER NOT NULL DEFAULT 0;');
+  }
+  if (!existingCols.has('byok_excluded_cost_usd')) {
+    db.exec('ALTER TABLE quota_cycles ADD COLUMN byok_excluded_cost_usd REAL;');
   }
 
   db.prepare(
@@ -285,6 +308,79 @@ function readUsageRhythmFromDb(db) {
   return parseUsageRhythmMeta(getMeta(db, 'usage_rhythm_json'));
 }
 
+function readByokStateFromDb(db) {
+  const raw = getMeta(db, 'byok_state_json');
+  if (!raw) {
+    return { active: false, detected: false, source: '', updatedAt: 0 };
+  }
+  try {
+    return normalizeByokState(JSON.parse(raw));
+  } catch {
+    return { active: false, detected: false, source: '', updatedAt: 0 };
+  }
+}
+
+function readByokTimelineFromDb(db) {
+  try {
+    const rows = db.prepare('SELECT since_ms, active, source FROM byok_timeline ORDER BY since_ms ASC').all();
+    return collapseByokTimelineEntries(
+      rows.map((r) => ({
+        sinceMs: Number(r.since_ms),
+        active: Number(r.active) === 1,
+        source: String(r.source || '')
+      })),
+      MAX_BYOK_TIMELINE_ENTRIES
+    );
+  } catch {
+    return [];
+  }
+}
+
+function recordByokStateOnOpenDb(db, active, { source = '', now = Date.now() } = {}) {
+  const prevState = readByokStateFromDb(db);
+  let timeline = readByokTimelineFromDb(db);
+  const ts = Number.isFinite(Number(now)) && Number(now) > 0 ? Math.round(Number(now)) : Date.now();
+  const boolActive = Boolean(active);
+  const cleanSource = typeof source === 'string' && source.trim() ? source.trim() : prevState.source;
+
+  const nextState = {
+    active: boolActive,
+    detected: true,
+    source: cleanSource,
+    updatedAt: ts
+  };
+  setMeta(db, 'byok_state_json', JSON.stringify(nextState));
+
+  let changed = !prevState.detected || prevState.active !== boolActive;
+  if (timeline.length === 0) {
+    const sinceMs = boolActive ? ts : 0;
+    db.prepare('INSERT OR REPLACE INTO byok_timeline (since_ms, active, source) VALUES (?, ?, ?)').run(
+      sinceMs,
+      boolActive ? 1 : 0,
+      cleanSource
+    );
+    timeline = [{ sinceMs, active: boolActive, source: cleanSource }];
+  } else {
+    const last = timeline[timeline.length - 1];
+    if (Boolean(last.active) !== boolActive) {
+      const sinceMs = ts > last.sinceMs ? ts : last.sinceMs + 1;
+      db.prepare('INSERT OR REPLACE INTO byok_timeline (since_ms, active, source) VALUES (?, ?, ?)').run(
+        sinceMs,
+        boolActive ? 1 : 0,
+        cleanSource
+      );
+      timeline.push({ sinceMs, active: boolActive, source: cleanSource });
+      changed = true;
+      if (timeline.length > MAX_BYOK_TIMELINE_ENTRIES) {
+        const keepFrom = timeline[timeline.length - MAX_BYOK_TIMELINE_ENTRIES].sinceMs;
+        db.prepare('DELETE FROM byok_timeline WHERE since_ms < ?').run(keepFrom);
+        timeline = timeline.slice(-MAX_BYOK_TIMELINE_ENTRIES);
+      }
+    }
+  }
+  return { state: nextState, timeline, changed };
+}
+
 function parseCheckpointsJson(raw) {
   if (typeof raw !== 'string' || !raw) return [];
   try {
@@ -344,6 +440,9 @@ function normalizeRecordToDbParams(record, { now = Date.now() } = {}) {
     checkpoint_count: checkpoints.length > 0 ? checkpoints.length : Math.max(0, Math.round(Number(record?.checkpointCount || 0))),
     has_remote_gap: record?.hasRemoteGap ? 1 : 0,
     remote_gap_locked: record?.remoteGapLocked ? 1 : 0,
+    has_byok_overlap: (record?.hasByokOverlap || Number(record?.byokExcludedRequests || 0) > 0) ? 1 : 0,
+    byok_excluded_requests: Math.max(0, Math.round(Number(record?.byokExcludedRequests || 0))),
+    byok_excluded_cost_usd: toFiniteOrNull(record?.byokExcludedCostUsd),
     observed_cost_usd: toFiniteOrNull(record?.observedCostUsd),
     observed_tokens: toFiniteOrNull(record?.observedTokens) !== null ? Math.round(Number(record.observedTokens)) : null,
     observed_requests: toFiniteOrNull(record?.observedRequests) !== null ? Math.round(Number(record.observedRequests)) : null,
@@ -374,6 +473,7 @@ const UPSERT_CYCLE_SQL = `
     cycle_key, bucket_record_id, account_email, pool_key, bucket_id, group_name,
     window_name, active, cycle_start_ms, reset_time_ms, last_at, fraction,
     checkpoint_count, has_remote_gap, remote_gap_locked,
+    has_byok_overlap, byok_excluded_requests, byok_excluded_cost_usd,
     observed_cost_usd, observed_tokens, observed_requests, unpriced_requests,
     estimate_usd, usd_per_pct, remaining_usd, estimate_tokens, remaining_tokens,
     confidence, rebound_count, active_ms, burn_basis, burn_pct_per_hour, burn_usd_per_hour,
@@ -381,6 +481,7 @@ const UPSERT_CYCLE_SQL = `
   ) VALUES (
     ?, ?, ?, ?, ?, ?,
     ?, ?, ?, ?, ?, ?,
+    ?, ?, ?,
     ?, ?, ?,
     ?, ?, ?, ?,
     ?, ?, ?, ?, ?,
@@ -412,6 +513,9 @@ function bindAndUpsertCycle(stmtCycle, stmtDetail, params) {
     params.checkpoint_count,
     params.has_remote_gap,
     params.remote_gap_locked,
+    params.has_byok_overlap,
+    params.byok_excluded_requests,
+    params.byok_excluded_cost_usd,
     params.observed_cost_usd,
     params.observed_tokens,
     params.observed_requests,
@@ -479,6 +583,9 @@ export function dbRowToCycleEntry(row, { freshnessMinutes = 10, now = Date.now()
     checkpointCount: Number(row.checkpoint_count || 0),
     hasRemoteGap: Number(row.has_remote_gap) === 1,
     remoteGapLocked: Number(row.remote_gap_locked) === 1,
+    hasByokOverlap: Number(row.has_byok_overlap) === 1 || Number(row.byok_excluded_requests || 0) > 0,
+    byokExcludedRequests: Math.max(0, Math.round(Number(row.byok_excluded_requests || 0))),
+    byokExcludedCostUsd: toFiniteOrNull(row.byok_excluded_cost_usd),
     observedCostUsd: toFiniteOrNull(row.observed_cost_usd),
     observedTokens: toFiniteOrNull(row.observed_tokens),
     observedRequests: toFiniteOrNull(row.observed_requests),
@@ -520,6 +627,9 @@ function dbRowToSamplerRecord(row, checkpointsJson) {
     checkpoints,
     ...(Number(row.has_remote_gap) === 1 ? { hasRemoteGap: true } : {}),
     ...(Number(row.remote_gap_locked) === 1 ? { remoteGapLocked: true } : {}),
+    ...(Number(row.has_byok_overlap) === 1 || Number(row.byok_excluded_requests || 0) > 0 ? { hasByokOverlap: true } : {}),
+    ...(Number(row.byok_excluded_requests || 0) > 0 ? { byokExcludedRequests: Number(row.byok_excluded_requests) } : {}),
+    ...(toFiniteOrNull(row.byok_excluded_cost_usd) !== null ? { byokExcludedCostUsd: Number(row.byok_excluded_cost_usd) } : {}),
     ...(toFiniteOrNull(row.observed_cost_usd) !== null ? {
       observedCostUsd: Number(row.observed_cost_usd),
       observedTokens: Number(row.observed_tokens || 0),
@@ -760,6 +870,7 @@ function rolloverColdCyclesOnOpenDb(hotDb, { dataDir, appDataDir, now = Date.now
             r.cycle_key, r.bucket_record_id, r.account_email, r.pool_key, r.bucket_id, r.group_name,
             r.window_name, 0, r.cycle_start_ms, r.reset_time_ms, r.last_at, r.fraction,
             r.checkpoint_count, r.has_remote_gap, r.remote_gap_locked,
+            Number(r.has_byok_overlap || 0), Number(r.byok_excluded_requests || 0), toFiniteOrNull(r.byok_excluded_cost_usd),
             r.observed_cost_usd, r.observed_tokens, r.observed_requests, r.unpriced_requests,
             r.estimate_usd, r.usd_per_pct, r.remaining_usd, r.estimate_tokens, r.remaining_tokens,
             r.confidence, r.rebound_count,
@@ -851,6 +962,63 @@ export function readAccountTimelineFromStore({ dataDir, appDataDir } = {}) {
     return collapseTimelineEntries(rows.map((r) => ({ email: r.email, sinceMs: r.since_ms })));
   } catch {
     return null;
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * O(1) 读取持久化的个人 Gemini API Key（BYOK）状态（未建库时返回 null）
+ */
+export function readByokStateFromStore({ dataDir, appDataDir } = {}) {
+  const hotPath = getQuotaHotDbPath({ dataDir, appDataDir });
+  if (!existsSync(hotPath)) return null;
+  let db = null;
+  try {
+    db = openReadOnlyDb(hotPath);
+    if (!db) return null;
+    return readByokStateFromDb(db);
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+export function readByokTimelineFromStore({ dataDir, appDataDir } = {}) {
+  const hotPath = getQuotaHotDbPath({ dataDir, appDataDir });
+  if (!existsSync(hotPath)) return null;
+  let db = null;
+  try {
+    db = openReadOnlyDb(hotPath);
+    if (!db) return null;
+    return readByokTimelineFromDb(db);
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 持久化记录个人 Gemini API Key（BYOK）状态与状态切换时间轴（零凭证，仅存布尔态与时间戳）
+ */
+export function recordByokStateInStore(active, { source = '', dataDir, appDataDir, now = Date.now() } = {}) {
+  const hotPath = getQuotaHotDbPath({ dataDir, appDataDir });
+  let db = null;
+  try {
+    db = openWritableDb(hotPath, { journalMode: 'WAL', includeTimeline: true });
+    const preloaded = preloadLegacyFilesIfNeeded(db, { dataDir, appDataDir });
+    db.exec('BEGIN IMMEDIATE;');
+    try {
+      migrateLegacyFilesIntoOpenDb(db, { dataDir, appDataDir }, now, { inTransaction: true, preloaded });
+      const res = recordByokStateOnOpenDb(db, Boolean(active), { source, now });
+      db.exec('COMMIT;');
+      return res;
+    } catch (err) {
+      try { db.exec('ROLLBACK;'); } catch { /* noop */ }
+      throw err;
+    }
   } finally {
     try { db?.close(); } catch { /* noop */ }
   }
@@ -960,14 +1128,20 @@ export function runQuotaSamplerTransaction(
       const timelineRows = db.prepare('SELECT email, since_ms FROM account_timeline ORDER BY since_ms ASC').all();
       const initialTimeline = collapseTimelineEntries(timelineRows.map((r) => ({ email: r.email, sinceMs: r.since_ms })));
       const initialUsageRhythm = readUsageRhythmFromDb(db);
+      const initialByokState = readByokStateFromDb(db);
+      const initialByokTimeline = readByokTimelineFromDb(db);
 
       const result = updaterFn({
         workingRecords: Array.from(byKey.values()),
         knownEmails,
         timeline: initialTimeline,
+        byokState: initialByokState,
+        byokTimeline: initialByokTimeline,
         usageRhythm: initialUsageRhythm,
         recordAccountSwitch: (normEmail, knownCount) =>
-          recordAccountSwitchOnOpenDb(db, normEmail, { now, knownAccountCount: knownCount })
+          recordAccountSwitchOnOpenDb(db, normEmail, { now, knownAccountCount: knownCount }),
+        recordByokState: (active, source = '') =>
+          recordByokStateOnOpenDb(db, Boolean(active), { source, now })
       });
 
       upserts = Array.isArray(result?.upserts) ? result.upserts : [];
@@ -1052,6 +1226,7 @@ export function queryActiveQuotaFromStore({ dataDir, appDataDir, freshnessMinute
     const fiveHour = pickBySuffix('::gemini-5h');
     const weekly = pickBySuffix('::gemini-weekly');
     const accountEmail = fiveHour?.accountEmail || weekly?.accountEmail || (rows[0]?.account_email ? String(rows[0].account_email) : '');
+    const byok = readByokStateFromDb(db);
 
     return {
       available: Boolean(fiveHour || weekly),
@@ -1059,7 +1234,8 @@ export function queryActiveQuotaFromStore({ dataDir, appDataDir, freshnessMinute
       engine: 'sqlite',
       accountEmail,
       fiveHour,
-      weekly
+      weekly,
+      byok
     };
   } catch {
     return null;
@@ -1167,6 +1343,7 @@ export function queryQuotaHistoryFromStore({
   const archiveMeta = listQuotaArchiveFiles({ dataDir, appDataDir });
   let queriedArchiveYears = [];
   let usageRhythm = {};
+  let byok = { active: false, detected: false, source: '', updatedAt: 0 };
 
   let hotDb = null;
   try {
@@ -1174,6 +1351,7 @@ export function queryQuotaHistoryFromStore({
     if (!hotDb) return null;
 
     usageRhythm = readUsageRhythmFromDb(hotDb);
+    byok = readByokStateFromDb(hotDb);
 
     try { hotSizeBytes = statSync(hotPath).size; } catch { hotSizeBytes = 0; }
     try {
@@ -1259,6 +1437,7 @@ export function queryQuotaHistoryFromStore({
     hotRetentionDays: HOT_RETENTION_DAYS,
     accounts: Array.from(accountsSet),
     usageRhythm,
+    byok,
     cycles,
     storageStats: {
       engine: 'sqlite',

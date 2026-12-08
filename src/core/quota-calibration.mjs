@@ -106,12 +106,18 @@ export function normalizeObservation(raw) {
   }
   const activeMsRaw = toFiniteOrNull(raw.activeMs);
   const activeMs = activeMsRaw !== null && activeMsRaw >= 0 ? Math.round(activeMsRaw) : null;
+  const byokExcludedRequests = Number(raw.byokExcludedRequests || 0);
+  const byokExcludedCostRaw = toFiniteOrNull(raw.byokExcludedCost ?? raw.byokExcludedCostUsd);
+  const hasByokOverlap = Boolean(raw.hasByokOverlap || byokExcludedRequests > 0);
   return {
     observedCost: roundNum(Math.max(0, observedCost), 6),
     observedTokens: Math.max(0, Math.round(observedTokens)),
     observedRequests: Math.max(0, Math.round(observedRequests)),
     unpricedRequests: Number.isFinite(unpricedRequests) ? Math.max(0, Math.round(unpricedRequests)) : 0,
-    ...(activeMs !== null ? { activeMs } : {})
+    ...(activeMs !== null ? { activeMs } : {}),
+    ...(hasByokOverlap ? { hasByokOverlap: true } : {}),
+    ...(Number.isFinite(byokExcludedRequests) && byokExcludedRequests > 0 ? { byokExcludedRequests: Math.round(byokExcludedRequests) } : {}),
+    ...(byokExcludedCostRaw !== null && byokExcludedCostRaw > 0 ? { byokExcludedCost: roundNum(byokExcludedCostRaw, 6) } : {})
   };
 }
 
@@ -536,6 +542,18 @@ export function analyzeQuotaCycle(record, { currentObservation = null, now = Dat
     return fromRec !== null && fromRec > 0 ? fromRec : null;
   })();
 
+  const hasByokOverlap = Boolean(record?.hasByokOverlap || normCurObs?.hasByokOverlap);
+  const byokExcludedRequests = Math.max(
+    Math.max(0, Math.round(Number(record?.byokExcludedRequests || 0))),
+    Math.max(0, Math.round(Number(normCurObs?.byokExcludedRequests || 0)))
+  );
+  const byokExcludedCostUsd = (() => {
+    const a = toFiniteOrNull(normCurObs?.byokExcludedCost);
+    const b = toFiniteOrNull(record?.byokExcludedCostUsd);
+    const best = Math.max(a ?? 0, b ?? 0);
+    return best > 0 ? roundNum(best, 4) : null;
+  })();
+
   if (observedPoints.length === 0 && !normCurObs) {
     const burn = computeBurnMetrics({
       points: rawPoints,
@@ -561,6 +579,9 @@ export function analyzeQuotaCycle(record, { currentObservation = null, now = Dat
       confidence: 'unknown',
       hasRemoteGap: Boolean(record?.hasRemoteGap),
       remoteGapLocked,
+      hasByokOverlap,
+      byokExcludedRequests,
+      byokExcludedCostUsd,
       reboundCount: 0,
       effectiveDelta: 0,
       effectiveObservedRequests: 0,
@@ -794,6 +815,9 @@ export function analyzeQuotaCycle(record, { currentObservation = null, now = Dat
     confidence,
     hasRemoteGap,
     remoteGapLocked,
+    hasByokOverlap,
+    byokExcludedRequests,
+    byokExcludedCostUsd,
     reboundCount,
     effectiveDelta: roundNum(effectiveDelta, 6),
     effectiveObservedRequests: Math.round(effectiveObservedRequests),

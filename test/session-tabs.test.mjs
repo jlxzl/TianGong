@@ -3138,11 +3138,11 @@ test('Phase 4: 快捷键与 .surface-composer-card 按钮唤起居中 ContextMod
     const ctrl = sandbox.__tiangongNative.sessionTabs;
     const triggerBtn = composerCard.querySelector('.tg-ctx-modal-trigger');
     assert.ok(triggerBtn, '应在 .surface-composer-card 内挂载极简触发按钮');
-    assert.equal(triggerBtn.getAttribute('title'), '打开上下文快捷视图 (Ctrl+Shift+K)');
+    assert.equal(triggerBtn.getAttribute('title'), '打开上下文快捷视图 (Ctrl+Alt+K)');
 
-    // 1. 通过 Ctrl+Shift+K（兼容大小写与 target）打开居中 Modal
+    // 1. 通过默认 Ctrl+Alt+K（兼容大小写与 target）打开居中 Modal
     for (const fn of dom.docListeners.get('keydown') || []) {
-      fn({ key: 'k', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, target: dom.composer, preventDefault() {}, stopPropagation() {} });
+      fn({ key: 'k', ctrlKey: true, shiftKey: false, altKey: true, metaKey: false, target: dom.composer, preventDefault() {}, stopPropagation() {} });
     }
     const modalHost = await waitFor(() => dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'));
     assert.ok(modalHost.shadowRoot);
@@ -3181,7 +3181,7 @@ test('Phase 4: 快捷键与 .surface-composer-card 按钮唤起居中 ContextMod
 
     // 4. 快捷键再次切换开关 & 切会话自动卸载释放
     for (const fn of dom.docListeners.get('keydown') || []) {
-      fn({ key: 'K', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, preventDefault() {}, stopPropagation() {} });
+      fn({ key: 'K', ctrlKey: true, shiftKey: false, altKey: true, metaKey: false, preventDefault() {}, stopPropagation() {} });
     }
     assert.equal(ctrl.getState().modalOpen, true);
     dom.historyObj.pushState({}, '', '/c/conv-modal-next');
@@ -3455,12 +3455,12 @@ test('Phase 4 R1 回归: 无关配置变更不重置排序、hide 态屏蔽 Moda
     // 4. repeat:true 快捷键不触发 toggle；打开态切 contextPlacement='hide' 自动关闭且不再弹出
     ctrl.setActiveTab('chat');
     for (const fn of dom.docListeners.get('keydown') || []) {
-      fn({ key: 'k', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, repeat: true, preventDefault() {}, stopPropagation() {} });
+      fn({ key: 'k', ctrlKey: true, shiftKey: false, altKey: true, metaKey: false, repeat: true, preventDefault() {}, stopPropagation() {} });
     }
     assert.equal(ctrl.getState().modalOpen, false, 'repeat:true 长按快捷键不得触发开关');
 
     for (const fn of dom.docListeners.get('keydown') || []) {
-      fn({ key: 'k', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, repeat: false, preventDefault() {}, stopPropagation() {} });
+      fn({ key: 'k', ctrlKey: true, shiftKey: false, altKey: true, metaKey: false, repeat: false, preventDefault() {}, stopPropagation() {} });
     }
     assert.equal(ctrl.getState().modalOpen, true);
 
@@ -3473,7 +3473,7 @@ test('Phase 4 R1 回归: 无关配置变更不重置排序、hide 态屏蔽 Moda
     assert.equal(dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'), null);
 
     for (const fn of dom.docListeners.get('keydown') || []) {
-      fn({ key: 'k', ctrlKey: true, shiftKey: true, altKey: false, metaKey: false, repeat: false, preventDefault() {}, stopPropagation() {} });
+      fn({ key: 'k', ctrlKey: true, shiftKey: false, altKey: true, metaKey: false, repeat: false, preventDefault() {}, stopPropagation() {} });
     }
     assert.equal(ctrl.getState().modalOpen, false, 'hide 态下按快捷键不得再弹出 Modal');
 

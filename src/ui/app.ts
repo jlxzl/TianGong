@@ -74,6 +74,9 @@ interface QuotaBucket {
   checkpointCount?: number;
   hasRemoteGap?: boolean;
   remoteGapLocked?: boolean;
+  hasByokOverlap?: boolean;
+  byokExcludedRequests?: number;
+  byokExcludedCostUsd?: number | null;
   observedCostUsd?: number | null;
   observedTokens?: number | null;
   observedRequests?: number | null;
@@ -112,6 +115,12 @@ interface QuotaSnapshot {
   accountEmail?: string;
   fiveHour: QuotaBucket | null;
   weekly: QuotaBucket | null;
+  byok?: {
+    active: boolean;
+    detected: boolean;
+    source?: string;
+    updatedAt?: number;
+  };
   history?: QuotaHistoryPayload | null;
 }
 
@@ -321,7 +330,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.13.3';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.14.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -724,6 +733,14 @@ function renderQuota(quota: QuotaSnapshot | null) {
 
   activeQuotaAccountEmail = typeof quota?.accountEmail === 'string' ? quota.accountEmail.trim() : '';
 
+  if (quota?.byok?.active) {
+    const byokChip = document.createElement('span');
+    byokChip.className = 'quota-chip quota-ok';
+    byokChip.textContent = '个人 Gemini API Key（BYOK）生效中 · 已豁免订阅低配额并隔离校准';
+    byokChip.title = '当前本地会话使用个人 Gemini API Key：已自动豁免规则 9 与 PreToolUse 低配额拦截，并将自付调用从订阅额度校准与作息基线中隔离；冷启动熔断、禁切 3P 池与 Stop 审改/实机验证门禁保持启用。';
+    container.appendChild(byokChip);
+  }
+
   if (!quota || !quota.available) {
     const chip = document.createElement('span');
     chip.className = 'quota-chip quota-muted';
@@ -907,8 +924,16 @@ const MODAL_SHORTCUT_MOD_MAP: Record<string, string> = {
   shift: 'Shift',
   meta: 'Meta'
 };
-const DEFAULT_MODAL_SHORTCUT = 'Ctrl+Shift+K';
-const DEFAULT_MODAL_SHORTCUT_HINT = '修饰键+字母/数字，如 Ctrl+Shift+K';
+const DEFAULT_MODAL_SHORTCUT = 'Ctrl+Alt+K';
+const OFFICIAL_CONFLICT_MODAL_SHORTCUT = 'Ctrl+Shift+K';
+const DEFAULT_MODAL_SHORTCUT_HINT = '修饰键+字母/数字，新装默认 Ctrl+Alt+K（已避开官方搜索项目 Ctrl+Shift+K）';
+const CONFLICT_MODAL_SHORTCUT_HINT = '提示：当前 Ctrl+Shift+K 与 Antigravity v2.39+ 官方「搜索项目」快捷键冲突，建议改为 Ctrl+Alt+K';
+
+function getModalShortcutHintForValue(shortcut: string): string {
+  return shortcut.toLowerCase() === OFFICIAL_CONFLICT_MODAL_SHORTCUT.toLowerCase()
+    ? CONFLICT_MODAL_SHORTCUT_HINT
+    : DEFAULT_MODAL_SHORTCUT_HINT;
+}
 
 function sanitizeOverviewRange(raw: unknown): InsightsRange {
   if (raw === 'cycle' || raw === 'prev_cycle' || raw === '1d' || raw === '7d' || raw === '30d') {
@@ -1155,10 +1180,11 @@ function renderSettings(settings: any) {
     ($('insights-file-sort') as HTMLSelectElement).value = sanitizeFileSort(ins.defaultFileSort);
     ($('insights-context-jump') as HTMLInputElement).checked =
       typeof ins.contextJumpEnabled === 'boolean' ? ins.contextJumpEnabled : true;
-    ($('insights-modal-shortcut') as HTMLInputElement).value = sanitizeModalShortcut(ins.contextModalShortcut);
+    const resolvedShortcut = sanitizeModalShortcut(ins.contextModalShortcut);
+    ($('insights-modal-shortcut') as HTMLInputElement).value = resolvedShortcut;
     const privacySel = shadowRoot.getElementById('insights-account-email-privacy') as HTMLSelectElement | null;
     if (privacySel) privacySel.value = sanitizeAccountEmailPrivacy(ins.accountEmailPrivacy);
-    setModalShortcutFeedback(DEFAULT_MODAL_SHORTCUT_HINT, false, false);
+    setModalShortcutFeedback(getModalShortcutHintForValue(resolvedShortcut), false, false);
     syncInsightsRangeFromSettings(settings);
     if (currentQuotaSnapshot !== null) {
       renderQuota(currentQuotaSnapshot);
@@ -2061,7 +2087,7 @@ function commitModalShortcutInput(inputEl: HTMLInputElement) {
     return;
   }
   inputEl.value = canonical;
-  setModalShortcutFeedback(DEFAULT_MODAL_SHORTCUT_HINT, false, false);
+  setModalShortcutFeedback(getModalShortcutHintForValue(canonical), false, false);
   scheduleSave(0, true);
 }
 
@@ -2100,12 +2126,12 @@ function bindSettingsFormEvents(formEl: HTMLElement) {
       if (!canonical) {
         if (cancelPendingSaveTimer()) setStatus('');
         const msg = trimmed === ''
-          ? '请输入快捷键（修饰键+字母/数字，如 Ctrl+Shift+K）'
-          : '格式需为：1~3 个不重复修饰键+字母/数字（如 Ctrl+Shift+K，支持 Ctrl/Alt/Shift/Meta）';
+          ? '请输入快捷键（修饰键+字母/数字，如 Ctrl+Alt+K）'
+          : '格式需为：1~3 个不重复修饰键+字母/数字（如 Ctrl+Alt+K，支持 Ctrl/Alt/Shift/Meta）';
         setModalShortcutFeedback(msg, true, true);
         return;
       }
-      setModalShortcutFeedback(DEFAULT_MODAL_SHORTCUT_HINT, false, false);
+      setModalShortcutFeedback(getModalShortcutHintForValue(canonical), false, false);
       scheduleSave(450, false);
       return;
     }

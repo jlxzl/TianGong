@@ -25,7 +25,10 @@ import {
 } from './atomic-fs.mjs';
 import {
   getAntigravityRoot,
+  isInheritedGeneration,
+  isInheritedStepIndex,
   readConversationChildCounts,
+  readConversationForkInfo,
   readConversationGenerations,
   readConversationSteps,
   readConversationSummaries,
@@ -413,6 +416,10 @@ function sanitizeConversationRecord(convId, raw, cutoffDateKey) {
     isChild: Boolean(raw.isChild),
     agentName: typeof raw.agentName === 'string' ? raw.agentName : '',
     parentConversationId: typeof raw.parentConversationId === 'string' ? raw.parentConversationId : '',
+    isForked: Boolean(raw.isForked),
+    forkParentConversationId: typeof raw.forkParentConversationId === 'string' ? raw.forkParentConversationId : '',
+    forkCutoffStepIdx: Number.isInteger(raw.forkCutoffStepIdx) ? raw.forkCutoffStepIdx : -1,
+    postForkGenCount: toNonNegInt(raw.postForkGenCount),
     childCount: toNonNegInt(raw.childCount),
     lastGenIdx: Number.isInteger(raw.lastGenIdx) ? raw.lastGenIdx : -1,
     lastStepIdx: Number.isInteger(raw.lastStepIdx) ? raw.lastStepIdx : -1,
@@ -1137,7 +1144,7 @@ function parseEntryTimestampMs(entry, stepTimestampMap, fallbackTs) {
 function scanTranscriptIncremental(
   convId,
   convState,
-  { appDataDir, bucketMap, stepTimestampMap, fallbackTs, cutoffDateKey }
+  { appDataDir, bucketMap, stepTimestampMap, fallbackTs, cutoffDateKey, forkInfo = null }
 ) {
   const transcriptPath = join(
     getAntigravityRoot(appDataDir),
@@ -1250,9 +1257,18 @@ function scanTranscriptIncremental(
     }
     if (!entry || typeof entry !== 'object') continue;
 
+    const entryTs = parseEntryTimestampMs(entry, stepTimestampMap, fallbackTs);
+    if (forkInfo?.isForked) {
+      if (Number.isInteger(entry.step_index) && isInheritedStepIndex(entry.step_index, forkInfo)) {
+        continue;
+      }
+      if (!Number.isInteger(entry.step_index) && forkInfo.forkCreatedMs > 0 && entryTs > 0 && entryTs < forkInfo.forkCreatedMs) {
+        continue;
+      }
+    }
+
     records += 1;
     changed = true;
-    const entryTs = parseEntryTimestampMs(entry, stepTimestampMap, fallbackTs);
     if (entryTs > convState.lastActiveMs) {
       convState.lastActiveMs = entryTs;
     }
@@ -1364,11 +1380,21 @@ function syncSummaryIntoConv(convState, summary, childCount) {
     convState.parentConversationId = summary.parentConversationId;
     changed = true;
   }
+  if (summary.isForked && !convState.isForked) {
+    convState.isForked = true;
+    changed = true;
+  }
+  if (summary.forkParentConversationId && summary.forkParentConversationId !== convState.forkParentConversationId) {
+    convState.forkParentConversationId = summary.forkParentConversationId;
+    changed = true;
+  }
   if (childCount !== convState.childCount) {
     convState.childCount = childCount;
     changed = true;
   }
-  const nextSteps = Math.max(convState.dbStepsCount || 0, toNonNegInt(summary.stepCount));
+  const nextSteps = convState.isForked
+    ? (convState.dbStepsCount || 0)
+    : Math.max(convState.dbStepsCount || 0, toNonNegInt(summary.stepCount));
   if (nextSteps !== convState.stepsCount) {
     convState.stepsCount = nextSteps;
     changed = true;
@@ -1395,6 +1421,10 @@ function createEmptyConvState(convId) {
     isChild: false,
     agentName: '',
     parentConversationId: '',
+    isForked: false,
+    forkParentConversationId: '',
+    forkCutoffStepIdx: -1,
+    postForkGenCount: 0,
     childCount: 0,
     lastGenIdx: -1,
     lastStepIdx: -1,
@@ -1567,6 +1597,22 @@ export function scanContextLedgerOnce({
         }
         state.conversations[item.convId] = convState;
 
+        const forkInfo = readConversationForkInfo(item.convId, { appDataDir });
+        if (forkInfo.isForked) {
+          if (!convState.isForked) {
+            convState.isForked = true;
+            stateChanged = true;
+          }
+          if (forkInfo.forkParentConversationId && forkInfo.forkParentConversationId !== convState.forkParentConversationId) {
+            convState.forkParentConversationId = forkInfo.forkParentConversationId;
+            stateChanged = true;
+          }
+          if (forkInfo.inheritedCutoffStepIdx >= 0 && forkInfo.inheritedCutoffStepIdx !== convState.forkCutoffStepIdx) {
+            convState.forkCutoffStepIdx = forkInfo.inheritedCutoffStepIdx;
+            stateChanged = true;
+          }
+        }
+
         const summary = summaryById.get(item.convId) || null;
         if (syncSummaryIntoConv(convState, summary, childCountByParent.get(item.convId) || 0)) {
           stateChanged = true;
@@ -1581,20 +1627,26 @@ export function scanContextLedgerOnce({
             afterIdx: convState.lastStepIdx
           });
           for (const st of newSteps) {
+            const isInheritedStep = forkInfo.isForked && isInheritedStepIndex(st.idx, forkInfo);
             if (Number.isInteger(st.idx) && st.idx > convState.lastStepIdx) {
               convState.lastStepIdx = st.idx;
-              convState.dbStepsCount += 1;
+              if (!isInheritedStep) {
+                convState.dbStepsCount += 1;
+              }
               stateChanged = true;
             }
             const stepTs = toNonNegInt(st.timestampMs) || item.mtimeMs || now;
-            if (stepTs > convState.lastActiveMs) {
-              convState.lastActiveMs = stepTs;
-            }
             if (Number.isInteger(st.idx)) {
               stepTimestampMap.set(st.idx, stepTs);
-              if (typeof st.timings?.durationMs === 'number' && Number.isFinite(st.timings.durationMs)) {
+              if (!isInheritedStep && typeof st.timings?.durationMs === 'number' && Number.isFinite(st.timings.durationMs)) {
                 stepDurationMap.set(st.idx, st.timings.durationMs);
               }
+            }
+            if (isInheritedStep) {
+              continue;
+            }
+            if (stepTs > convState.lastActiveMs) {
+              convState.lastActiveMs = stepTs;
             }
 
             const stepDateKey = formatLocalDateKey(stepTs);
@@ -1614,7 +1666,9 @@ export function scanContextLedgerOnce({
             }
           }
 
-          convState.stepsCount = Math.max(convState.dbStepsCount, toNonNegInt(summary?.stepCount));
+          convState.stepsCount = convState.isForked
+            ? convState.dbStepsCount
+            : Math.max(convState.dbStepsCount, toNonNegInt(summary?.stepCount));
           const nextMtimeMs = Math.max(convState.lastMtimeMs, item.mtimeMs);
           if (nextMtimeMs !== convState.lastMtimeMs) {
             convState.lastMtimeMs = nextMtimeMs;
@@ -1632,7 +1686,8 @@ export function scanContextLedgerOnce({
           bucketMap,
           stepTimestampMap,
           fallbackTs: convState.lastActiveMs || item.mtimeMs || now,
-          cutoffDateKey
+          cutoffDateKey,
+          forkInfo
         });
         if (transcriptRes.changed) {
           stateChanged = true;
@@ -1695,6 +1750,18 @@ export function scanContextLedgerOnce({
               String(gen.modelName || 'unknown').trim().toLowerCase() ||
               'unknown';
             const modelDisplay = formatModelLabel(gen.modelName || modelKey) || gen.modelName || modelKey;
+
+            // 分叉前原样复制自父会话的历史调用：仅刷新上下文水位/模型显示，绝不重复记账或计入日桶
+            if (forkInfo.isForked && isInheritedGeneration(gen, forkInfo, { rowTs })) {
+              convState.model = modelKey;
+              convState.modelLabel = modelDisplay;
+              convState.latestCtxTokens = totalIn || toNonNegInt(gen.contextUsedTokens);
+              if (toNonNegInt(gen.contextMaxTokens) > 0) {
+                convState.contextMaxTokens = toNonNegInt(gen.contextMaxTokens);
+              }
+              continue;
+            }
+
             const dateKey = formatLocalDateKey(rowTs);
             const cost = estimateUsageCostUsd({
               inputTokens: uncachedIn,
@@ -1707,7 +1774,8 @@ export function scanContextLedgerOnce({
             const isUnpriced = Boolean(cost?.unpriced);
 
             // 异常掉缓存检测
-            const isConversationFirstCall = gen.idx === 0 && Object.keys(convState.modelsState).length === 0;
+            const isPostForkFirstCall = Boolean(forkInfo.isForked && (convState.postForkGenCount || 0) === 0);
+            const isConversationFirstCall = !forkInfo.isForked && gen.idx === 0 && Object.keys(convState.modelsState).length === 0;
             const prevModelState = convState.modelsState[modelKey] || null;
             let isUnexpectedDrop = false;
             let dropWasteUsd = 0;
@@ -1727,7 +1795,9 @@ export function scanContextLedgerOnce({
                   date: dateKey
                 });
 
-                if (!prevModelState) {
+                if (isPostForkFirstCall) {
+                  convState.lastDropCause = 'fork_cold_start';
+                } else if (!prevModelState) {
                   convState.lastDropCause = 'first_switch';
                 } else {
                   const idleMinutes = prevModelState.lastRequestMs
@@ -1818,6 +1888,9 @@ export function scanContextLedgerOnce({
               lastCtxTokens: totalIn,
               lastStepIdx: stepIdx
             };
+            if (forkInfo.isForked) {
+              convState.postForkGenCount = (convState.postForkGenCount || 0) + 1;
+            }
 
             // 归因到日期桶与会话日切片
             if (dateKey && (!cutoffDateKey || dateKey >= cutoffDateKey)) {
@@ -2437,7 +2510,9 @@ function sliceConversationOnBoundaryDay(
 
   let steps = [];
   let gens = [];
+  let forkInfo = { isForked: false, inheritedCutoffStepIdx: -1, forkCreatedMs: null };
   try {
+    forkInfo = readConversationForkInfo(conv.conversationId, { appDataDir });
     steps = readConversationSteps(conv.conversationId, { appDataDir, afterIdx: -1 });
     gens = readConversationGenerations(conv.conversationId, { appDataDir, afterIdx: -1 });
   } catch {
@@ -2453,12 +2528,14 @@ function sliceConversationOnBoundaryDay(
 
   for (const st of steps) {
     const stepTs = toNonNegInt(st.timestampMs) || conv.lastMtimeMs || now;
+    const isInheritedStep = forkInfo.isForked && isInheritedStepIndex(st.idx, forkInfo);
     if (Number.isInteger(st.idx)) {
       stepTimestampMap.set(st.idx, stepTs);
-      if (typeof st.timings?.durationMs === 'number' && Number.isFinite(st.timings.durationMs)) {
+      if (!isInheritedStep && typeof st.timings?.durationMs === 'number' && Number.isFinite(st.timings.durationMs)) {
         stepDurationMap.set(st.idx, st.timings.durationMs);
       }
     }
+    if (isInheritedStep) continue;
     if (formatLocalDateKey(stepTs) === boundaryDateKey) {
       dayStepsTotal += 1;
       if (inWindow(stepTs)) {
@@ -2499,6 +2576,9 @@ function sliceConversationOnBoundaryDay(
       }
     }
     rowTs = toNonNegInt(rowTs) || conv.lastActiveMs || conv.lastMtimeMs || now;
+    if (forkInfo.isForked && isInheritedGeneration(gen, forkInfo, { rowTs })) {
+      continue;
+    }
     const dk = formatLocalDateKey(rowTs);
     genRecords.push({ gen, rowTs, dk, stepIdx, hasStepDur, totalIn, uncachedIn, cacheRead, outputTok, thinkingTok, answerTok });
     if (dk === boundaryDateKey) {
@@ -2540,6 +2620,7 @@ function sliceConversationOnBoundaryDay(
   const skillCountHint = Object.keys(conv.skills || {}).length;
   const modelsState = {};
   const needDropCheck = Boolean(fullSlice && fullSlice.unexpectedDrops > 0);
+  let postForkSliceIdx = 0;
   for (const rec of genRecords) {
     const { gen, rowTs, dk, stepIdx, hasStepDur, totalIn, uncachedIn, cacheRead, outputTok, thinkingTok, answerTok } = rec;
     const modelKey =
@@ -2549,7 +2630,9 @@ function sliceConversationOnBoundaryDay(
       'unknown';
     const modelDisplay = formatModelLabel(gen.modelName || modelKey) || gen.modelName || modelKey;
     const prevModelState = modelsState[modelKey] || null;
-    const isConvFirst = gen.idx === 0 && Object.keys(modelsState).length === 0;
+    const isPostForkFirst = Boolean(forkInfo.isForked && postForkSliceIdx === 0);
+    const isConvFirst = !forkInfo.isForked && gen.idx === 0 && Object.keys(modelsState).length === 0;
+    postForkSliceIdx += 1;
 
     if (dk === boundaryDateKey && inWindow(rowTs)) {
       const cost = estimateUsageCostUsd({
@@ -2564,7 +2647,7 @@ function sliceConversationOnBoundaryDay(
 
       let isUnexpectedDrop = false;
       let dropWasteUsd = 0;
-      if (needDropCheck && !isConvFirst && totalIn >= DEFAULT_MIN_DROP_CTX_TOKENS) {
+      if (needDropCheck && !isConvFirst && !isPostForkFirst && totalIn >= DEFAULT_MIN_DROP_CTX_TOKENS) {
         const isFullDrop = cacheRead === 0;
         const isSharpDrop = Boolean(
           prevModelState &&
@@ -2683,6 +2766,10 @@ function sliceConversationOnBoundaryDay(
           if (!entry || typeof entry !== 'object') return;
           const entryTs = parseEntryTimestampMs(entry, stepTimestampMap, 0);
           if (!entryTs) return;
+          if (forkInfo.isForked) {
+            if (Number.isInteger(entry.step_index) && isInheritedStepIndex(entry.step_index, forkInfo)) return;
+            if (!Number.isInteger(entry.step_index) && forkInfo.forkCreatedMs > 0 && entryTs < forkInfo.forkCreatedMs) return;
+          }
           if (stopAfterTs > 0 && entryTs > stopAfterTs) {
             consecutivePastDay += 1;
             if (consecutivePastDay >= 8) stopScan = true;

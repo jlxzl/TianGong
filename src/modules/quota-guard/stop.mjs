@@ -55,7 +55,7 @@ export function handleStop(payload, ctx) {
   };
   if (getHierarchy().self.isChild) return {};
 
-  // 低配额收尾或 Swarm 5% 只收不发态下不再强行续跑审改或接力，避免与禁新派工冲突
+  // 低配额收尾或 Swarm 5% 只收不发态下不再强行续跑审改或接力，避免与禁新派工冲突；BYOK 生效时自动豁免低配额跳过，完整保留 Stop 审改与实机验证门禁
   if (qg.quota.enabled) {
     const quota = readQuotaSamples({
       quotaSamplesPath,
@@ -64,7 +64,7 @@ export function handleStop(payload, ctx) {
       freshnessMinutes: qg.quota.freshnessMinutes,
       now
     });
-    if (isConversationInWindDown(conversationId, quota, qg, { dataDir, now, includeSoftFreeze: true })) {
+    if (!quota?.byok?.active && isConversationInWindDown(conversationId, quota, qg, { dataDir, now, includeSoftFreeze: true })) {
       return {};
     }
   }

@@ -47,6 +47,9 @@ export interface QuotaCycleItem {
   checkpointCount?: number;
   hasRemoteGap?: boolean;
   remoteGapLocked?: boolean;
+  hasByokOverlap?: boolean;
+  byokExcludedRequests?: number;
+  byokExcludedCostUsd?: number | null;
   observedCostUsd?: number | null;
   observedTokens?: number | null;
   observedRequests?: number | null;
@@ -111,6 +114,13 @@ export interface QuotaHistoryStorageStats {
   queriedArchiveYears: number[];
 }
 
+export interface QuotaByokStatus {
+  active: boolean;
+  detected: boolean;
+  source?: string;
+  updatedAt?: number;
+}
+
 export interface QuotaHistoryViewPayload {
   available: boolean;
   engine?: string;
@@ -119,6 +129,7 @@ export interface QuotaHistoryViewPayload {
   accounts: string[];
   baselines?: Record<string, QuotaBaselineSummary>;
   usageRhythm?: Record<string, QuotaUsageRhythm>;
+  byok?: QuotaByokStatus;
   cycles: QuotaCycleItem[];
   storageStats?: QuotaHistoryStorageStats;
 }
@@ -518,6 +529,11 @@ export function createQuotaHistoryView(deps: QuotaHistoryViewDeps): QuotaHistory
       badge.textContent = '暂无活跃采样';
     }
     titleWrap.appendChild(badge);
+    if (poolKey === 'gemini' && currentPayload?.byok?.active) {
+      const byokTag = el('span', 'qh-tag qh-tag-conf-high', 'BYOK 生效中');
+      byokTag.title = '当前本地会话正在使用个人 Gemini API Key（BYOK）：自付调用已自动从订阅校准与活跃作息基线隔离，订阅低配额拦截已豁免';
+      titleWrap.appendChild(byokTag);
+    }
     head.appendChild(titleWrap);
 
     const countdown = el('span', 'qh-cockpit-countdown');
@@ -700,20 +716,29 @@ export function createQuotaHistoryView(deps: QuotaHistoryViewDeps): QuotaHistory
     // 底部一句诊断条
     const diag = el('div', 'qh-cockpit-diag');
     const rebHint = (cycle.reboundCount ?? 0) > 0 ? `（已自动平滑 ${cycle.reboundCount} 次官方微回弹）` : '';
+    const byokReq = Math.max(0, Number(cycle.byokExcludedRequests || 0));
+    const byokCostPart = typeof cycle.byokExcludedCostUsd === 'number' && cycle.byokExcludedCostUsd > 0
+      ? ` / 约 ${formatUsd(cycle.byokExcludedCostUsd)}`
+      : '';
+    const byokHint = (cycle.hasByokOverlap || byokReq > 0)
+      ? (byokReq > 0
+          ? `；已自动隔离 ${byokReq} 次个人 Gemini API Key（BYOK）自付调用${byokCostPart}`
+          : '；本周期存在个人 Gemini API Key（BYOK）启用时段，已自动隔离校准')
+      : '';
     if (cycle.hasRemoteGap) {
       diag.classList.add('is-warn');
-      diag.textContent = `检测到跨端或未归因扣费缺口，已剔除缺口段按本机有效分段校准${rebHint}。`;
+      diag.textContent = `检测到跨端或未归因扣费缺口，已剔除缺口段按本机有效分段校准${rebHint}${byokHint}。`;
     } else if (cycle.effectiveRemainingSource === 'baseline' && usedPct < 3) {
       diag.classList.add('is-info');
-      diag.textContent = `当前周期已用 ${usedPct.toFixed(1)}%（< 3% 浅样本），单价波动属正常量化误差，剩余价值已自动按历史加权基线估算。`;
+      diag.textContent = `当前周期已用 ${usedPct.toFixed(1)}%（< 3% 浅样本），单价波动属正常量化误差，剩余价值已自动按历史加权基线估算${byokHint}。`;
     } else if (cycle.valueVerdict === 'low' && typeof cycle.deviationPct === 'number') {
       diag.classList.add('is-danger');
-      diag.textContent = `本周期折算单价较历史基线偏低 ${Math.abs(cycle.deviationPct).toFixed(1)}%，可结合下方趋势图排查是否缩水或存在未归因消耗${rebHint}。`;
+      diag.textContent = `本周期折算单价较历史基线偏低 ${Math.abs(cycle.deviationPct).toFixed(1)}%，可结合下方趋势图排查是否缩水或存在未归因消耗${rebHint}${byokHint}。`;
     } else if (cycle.valueVerdict === 'normal') {
       diag.classList.add('is-ok');
-      diag.textContent = `额度单价处于历史基线合理区间内${rebHint}。`;
+      diag.textContent = `额度单价处于历史基线合理区间内${rebHint}${byokHint}。`;
     } else {
-      diag.textContent = `持续采样中，末次更新 ${cycle.lastAt ? deps.formatShortDateTime(cycle.lastAt) : '-'}${rebHint}。`;
+      diag.textContent = `持续采样中，末次更新 ${cycle.lastAt ? deps.formatShortDateTime(cycle.lastAt) : '-'}${rebHint}${byokHint}。`;
     }
     card.appendChild(diag);
 
@@ -1184,6 +1209,7 @@ export function createQuotaHistoryView(deps: QuotaHistoryViewDeps): QuotaHistory
     const hideIdleLabelEl = getEl('quota-history-hide-idle-label');
     const poolGroup = getEl('quota-history-pool-group');
     const rangeGroup = getEl('quota-history-range-group');
+    const byokBanner = getEl('quota-byok-banner');
     const cockpitGrid = getEl('quota-cockpit-grid');
     const healthKpis = getEl('quota-health-kpis');
     const trendWindowToggle = getEl('quota-trend-window-toggle');
@@ -1320,6 +1346,16 @@ export function createQuotaHistoryView(deps: QuotaHistoryViewDeps): QuotaHistory
     } else {
       const acctPart = knownAccounts.length > 0 ? ` · ${knownAccounts.length} 个账号` : '';
       summaryEl.textContent = `显示 ${filtered.length} / 共 ${normalizedAll.length} 个周期${acctPart} · ${activeCount} 个活跃${storeTag}`;
+    }
+
+    if (byokBanner) {
+      if (currentPayload?.byok?.active) {
+        byokBanner.hidden = false;
+        byokBanner.textContent = '当前检测到个人 Gemini API Key（BYOK）生效中：该时段本地自付调用已自动从 5h / 周订阅额度校准与活跃作息基线中隔离，本地对话低配额自动收尾与禁新派已豁免（冷启动熔断、禁切 3P 池与 Stop 审改/实机门禁仍保持启用）。';
+      } else {
+        byokBanner.hidden = true;
+        byokBanner.textContent = '';
+      }
     }
 
     // ===================== 第一层：当前周期消耗与剩余驾驶舱 =====================
@@ -1556,13 +1592,34 @@ export function createQuotaHistoryView(deps: QuotaHistoryViewDeps): QuotaHistory
           gapTag.title = '检测到跨设备或未归因扣费缺口，已剔除缺口段按本机有效分段校准';
           subWrap.appendChild(gapTag);
         }
+        if (item.hasByokOverlap || (item.byokExcludedRequests ?? 0) > 0) {
+          const exclReqs = Math.max(0, Number(item.byokExcludedRequests || 0));
+          const exclCost = typeof item.byokExcludedCostUsd === 'number' && item.byokExcludedCostUsd > 0
+            ? `（约 ${formatUsd(item.byokExcludedCostUsd)}）`
+            : '';
+          const byokTag = el('span', 'qh-tag qh-tag-conf', 'BYOK 隔离');
+          byokTag.title = exclReqs > 0
+            ? `已从本周期订阅校准中隔离 ${exclReqs} 次个人 Gemini API Key 自付调用${exclCost}`
+            : '本周期包含个人 Gemini API Key（BYOK）启用时段，已自动隔离校准';
+          subWrap.appendChild(byokTag);
+        }
         tdRate.appendChild(subWrap);
       } else {
         rateMain.appendChild(el('span', '', '样本不足'));
         tdRate.appendChild(rateMain);
-        if (item.hasRemoteGap) {
+        if (item.hasRemoteGap || item.hasByokOverlap || (item.byokExcludedRequests ?? 0) > 0) {
           const gapSub = el('div', 'qh-cell-sub');
-          gapSub.appendChild(el('span', 'qh-tag qh-tag-gap', '跨端缺口'));
+          if (item.hasRemoteGap) {
+            gapSub.appendChild(el('span', 'qh-tag qh-tag-gap', '跨端缺口'));
+          }
+          if (item.hasByokOverlap || (item.byokExcludedRequests ?? 0) > 0) {
+            const exclReqs = Math.max(0, Number(item.byokExcludedRequests || 0));
+            const byokTag = el('span', 'qh-tag qh-tag-conf', 'BYOK 隔离');
+            byokTag.title = exclReqs > 0
+              ? `已从本周期订阅校准中隔离 ${exclReqs} 次个人 Gemini API Key 自付调用`
+              : '本周期包含个人 Gemini API Key（BYOK）启用时段，已自动隔离校准';
+            gapSub.appendChild(byokTag);
+          }
           tdRate.appendChild(gapSub);
         }
       }

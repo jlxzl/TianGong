@@ -164,8 +164,10 @@ export function handlePreInvocation(payload, ctx) {
       now
     });
 
-    const hasFresh5h = Boolean(quota.fiveHour?.fresh);
-    const hasFreshWeekly = Boolean(quota.weekly?.fresh);
+    // 个人 Gemini API Key（BYOK）生效的本地会话自动豁免订阅低配额收尾，规则 8/10/11 保持启用
+    const isByokExempt = Boolean(quota?.byok?.active) && !isThirdPartyModel(String(payload.modelName || ''));
+    const hasFresh5h = !isByokExempt && Boolean(quota.fiveHour?.fresh);
+    const hasFreshWeekly = !isByokExempt && Boolean(quota.weekly?.fresh);
     if (hasFresh5h || hasFreshWeekly) {
       const hierarchy = getHierarchy();
       const isChild = hierarchy.self.isChild;

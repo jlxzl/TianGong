@@ -14,8 +14,11 @@ import {
   MONITOR_NAME_REGEX,
   NARRATOR_NAME_REGEX,
   getAntigravityRoot,
+  isInheritedGeneration,
+  isInheritedStepIndex,
   isSwarmWorkerName,
   readConversationFamilySummaries,
+  readConversationForkInfo,
   readConversationGenerations,
   readConversationSteps
 } from './antigravity-db.mjs';
@@ -508,13 +511,16 @@ function computeMemberDbMetrics(rawNode, { dataDir, appDataDir, transcriptSummar
 
   let generations = [];
   let steps = [];
+  let forkInfo = { isForked: false, inheritedCutoffStepIdx: -1, forkCreatedMs: null };
   if (readDb && isSafeConversationId(convId)) {
+    forkInfo = readConversationForkInfo(convId, { appDataDir });
     generations = readConversationGenerations(convId, { appDataDir });
     steps = readConversationSteps(convId, { appDataDir });
   }
 
   const stepTsMap = new Map();
   let userInputCount = 0;
+  let postForkStepsCount = 0;
   let stepDurationSum = 0;
   let hasStepDuration = false;
   let hasCompletedStep = false;
@@ -529,6 +535,13 @@ function computeMemberDbMetrics(rawNode, { dataDir, appDataDir, transcriptSummar
   };
 
   for (const step of steps) {
+    if (Number.isInteger(step.idx) && typeof step.timestampMs === 'number' && step.timestampMs > 0) {
+      stepTsMap.set(step.idx, step.timestampMs);
+    }
+    if (forkInfo.isForked && isInheritedStepIndex(step.idx, forkInfo)) {
+      continue;
+    }
+    postForkStepsCount += 1;
     if (isUserInputStep(step.stepType)) userInputCount += 1;
     const stStr = String(step.status || '').trim().toUpperCase();
     if (DONE_STEP_STATUS_SET.has(stStr)) {
@@ -540,9 +553,6 @@ function computeMemberDbMetrics(rawNode, { dataDir, appDataDir, transcriptSummar
     trackTs(t.finishedMs);
     trackTs(t.completedMs);
     trackTs(step.timestampMs);
-    if (Number.isInteger(step.idx) && typeof step.timestampMs === 'number' && step.timestampMs > 0) {
-      stepTsMap.set(step.idx, step.timestampMs);
-    }
     if (typeof t.durationMs === 'number' && Number.isFinite(t.durationMs) && t.durationMs >= 0) {
       stepDurationSum += t.durationMs;
       hasStepDuration = true;
@@ -566,6 +576,7 @@ function computeMemberDbMetrics(rawNode, { dataDir, appDataDir, transcriptSummar
   let unpricedCalls = 0;
   let genDurationSum = 0;
   let unexpectedDrops = 0;
+  let postForkGenCount = 0;
   const seenModels = new Map();
   let lastRequestMs = 0;
 
@@ -578,6 +589,21 @@ function computeMemberDbMetrics(rawNode, { dataDir, appDataDir, transcriptSummar
       latestCtxGen = gen;
     }
 
+    const stepIndices = Array.isArray(gen.stepIndices) ? gen.stepIndices : [];
+    const maxStepIdx = stepIndices.length > 0 ? Math.max(...stepIndices) : null;
+    const rowTs =
+      (maxStepIdx !== null ? stepTsMap.get(maxStepIdx) : null) ||
+      lastRequestMs ||
+      summaryLastMs ||
+      transcriptSummary?.transcriptMaxTs ||
+      transcriptSummary?.transcriptMinTs ||
+      0;
+
+    // 跳过分叉前从父会话继承的历史调用，防止编队视图重复计费
+    if (forkInfo.isForked && isInheritedGeneration(gen, forkInfo, { rowTs })) {
+      continue;
+    }
+
     const uncached = Math.max(0, Number(gen.inputTokens) || 0);
     const cacheRead = Math.max(0, Number(gen.cacheReadTokens) || 0);
     const output = Math.max(0, Number(gen.outputTokens) || 0);
@@ -588,16 +614,6 @@ function computeMemberDbMetrics(rawNode, { dataDir, appDataDir, transcriptSummar
     sumProviderInput += providerIn;
     sumCacheRead += cacheRead;
     sumOutput += output;
-
-    const stepIndices = Array.isArray(gen.stepIndices) ? gen.stepIndices : [];
-    const maxStepIdx = stepIndices.length > 0 ? Math.max(...stepIndices) : null;
-    const rowTs =
-      (maxStepIdx !== null ? stepTsMap.get(maxStepIdx) : null) ||
-      lastRequestMs ||
-      summaryLastMs ||
-      transcriptSummary?.transcriptMaxTs ||
-      transcriptSummary?.transcriptMinTs ||
-      0;
 
     if (uncached > 0 || cacheRead > 0 || output > 0) {
       const dateKey = rowTs > 0 ? formatLocalDateKey(rowTs) : '';
@@ -625,9 +641,10 @@ function computeMemberDbMetrics(rawNode, { dataDir, appDataDir, transcriptSummar
     // 与 cache-monitor 同口径识别同模型短间隔突发掉缓存
     if (providerIn > 0) {
       const modelKey = gen.normalizedModel || normalizeModelId(gen.modelName) || String(gen.modelName || 'unknown').toLowerCase();
-      const isFirstCall = gen.idx === 0 && seenModels.size === 0;
+      const isPostForkFirstCall = Boolean(forkInfo.isForked && postForkGenCount === 0);
+      const isFirstCall = !forkInfo.isForked && gen.idx === 0 && seenModels.size === 0;
       const prevModel = seenModels.get(modelKey) || null;
-      if (!isFirstCall && prevModel && providerIn >= MIN_DROP_CTX_TOKENS) {
+      if (!isFirstCall && !isPostForkFirstCall && prevModel && providerIn >= MIN_DROP_CTX_TOKENS) {
         const isFullDrop = cacheRead === 0;
         const isSharpDrop = prevModel.lastCtxTokens >= MIN_DROP_CTX_TOKENS &&
           cacheRead < prevModel.lastCtxTokens * 0.7 &&
@@ -684,6 +701,7 @@ function computeMemberDbMetrics(rawNode, { dataDir, appDataDir, transcriptSummar
         lastCtxTokens: providerIn,
         lastStepIdx: maxStepIdx
       });
+      postForkGenCount += 1;
     }
   }
 
@@ -703,8 +721,10 @@ function computeMemberDbMetrics(rawNode, { dataDir, appDataDir, transcriptSummar
 
   const model = latestNormalizedModel || latestModelRaw || '';
   const modelLabel = latestModelRaw ? (formatModelLabel(latestModelRaw) || latestModelRaw) : '';
-  const stepsCount = steps.length > 0 ? steps.length : summarySteps;
-  const turnsCount = userInputCount > 0 ? userInputCount : generations.length;
+  const stepsCount = steps.length > 0
+    ? (forkInfo.isForked ? postForkStepsCount : steps.length)
+    : summarySteps;
+  const turnsCount = userInputCount > 0 ? userInputCount : (forkInfo.isForked ? postForkGenCount : generations.length);
   const startedAtMs = minTs ?? summaryLastMs;
   const lastActiveMs = maxTs ?? summaryLastMs;
   const activeDurationMs = Math.round(hasStepDuration ? stepDurationSum : genDurationSum);

@@ -348,6 +348,56 @@ function collectSkillsFromDir(skillsDir, displayPrefix, pushRecord) {
   }
 }
 
+const PLUGIN_MANIFEST_REL_PATHS = Object.freeze([
+  'plugin.json',
+  '.antigravity-plugin/plugin.json',
+  '.gemini-plugin/plugin.json'
+]);
+
+/**
+ * 兼容旧版与 Agent Plugins 1.1.0 插件清单位置（plugin.json / .antigravity-plugin/plugin.json / .gemini-plugin/plugin.json）
+ */
+function resolvePluginManifest(pluginDir, displayPrefix) {
+  for (const rel of PLUGIN_MANIFEST_REL_PATHS) {
+    const absPath = join(pluginDir, rel);
+    const readRes = safeReadBoundedFile(absPath);
+    if (readRes) {
+      return {
+        path: absPath,
+        displayPath: `${displayPrefix}/${rel}`,
+        readRes,
+        meta: safeParseJsonBuffer(readRes.buffer)
+      };
+    }
+  }
+  return null;
+}
+
+function collectWorkspacePluginsFromDir(pluginsDir, displayPrefix, pushRecord) {
+  for (const entry of safeListDirEntries(pluginsDir)) {
+    if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+    const pluginName = entry.name;
+    const pluginDir = join(pluginsDir, pluginName);
+    const pluginDisplayRoot = `${displayPrefix}/${pluginName}`;
+    const manifest = resolvePluginManifest(pluginDir, pluginDisplayRoot);
+    let pluginMeta = null;
+    if (manifest) {
+      pushRecord(manifest.path, manifest.displayPath, 'plugin', manifest.readRes);
+      pluginMeta = manifest.meta;
+    }
+    if (!isPluginEnabled(pluginName, null, null, pluginMeta)) {
+      continue;
+    }
+    collectMarkdownRulesFromDir(join(pluginDir, 'rules'), `${pluginDisplayRoot}/rules`, pushRecord);
+    collectSkillsFromDir(join(pluginDir, 'skills'), `${pluginDisplayRoot}/skills`, pushRecord);
+    const pluginMcpPath = join(pluginDir, 'mcp_config.json');
+    const pluginMcpRes = safeReadBoundedFile(pluginMcpPath);
+    if (pluginMcpRes) {
+      pushRecord(pluginMcpPath, `${pluginDisplayRoot}/mcp_config.json`, 'mcp', pluginMcpRes);
+    }
+  }
+}
+
 function collectWorkspacePrefixFiles(wsRoot, pushRecord) {
   const normWs = resolveLocalWorkspacePath(wsRoot);
   if (!normWs) return;
@@ -369,6 +419,7 @@ function collectWorkspacePrefixFiles(wsRoot, pushRecord) {
   collectMarkdownRulesFromDir(join(normWs, '.agents', 'rules'), '<workspace>/.agents/rules', pushRecord);
   collectMarkdownRulesFromDir(join(normWs, 'rules'), '<workspace>/rules', pushRecord);
   collectSkillsFromDir(join(normWs, '.agents', 'skills'), '<workspace>/.agents/skills', pushRecord);
+  collectWorkspacePluginsFromDir(join(normWs, '.agents', 'plugins'), '<workspace>/.agents/plugins', pushRecord);
 }
 
 function readPluginConfigState(resolvedConfigRoot, pushRecord = null) {
@@ -441,7 +492,7 @@ function extractMcpServerNamesFromFile(mcpPath) {
  * 只读扫描全局 configRoot/mcp_config.json 与已启用插件的 mcp_config.json，
  * 返回已注册 MCP server 列表与 server -> plugin 归属映射（全链路 Fail-Open）
  */
-export function discoverLocalToolSources({ appDataDir, configRoot } = {}) {
+export function discoverLocalToolSources({ appDataDir, configRoot, workspaceRoot } = {}) {
   const mcpServersSet = new Set();
   const pluginMcpMap = new Map();
   try {
@@ -452,25 +503,38 @@ export function discoverLocalToolSources({ appDataDir, configRoot } = {}) {
       mcpServersSet.add(srvName);
     }
 
-    const pluginsRoot = join(resolvedConfigRoot, 'plugins');
-    for (const entry of safeListDirEntries(pluginsRoot)) {
-      if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
-      const pluginDirName = entry.name;
-      const pluginDir = join(pluginsRoot, pluginDirName);
-      const pluginJsonRes = safeReadBoundedFile(join(pluginDir, 'plugin.json'));
-      const pluginMeta = pluginJsonRes ? safeParseJsonBuffer(pluginJsonRes.buffer) : null;
-      if (!isPluginEnabled(pluginDirName, configPlugins, disabledPluginsSet, pluginMeta)) {
-        continue;
-      }
-      const pluginName = (typeof pluginMeta?.name === 'string' && pluginMeta.name.trim())
-        ? pluginMeta.name.trim()
-        : pluginDirName;
-      for (const srvName of extractMcpServerNamesFromFile(join(pluginDir, 'mcp_config.json'))) {
-        mcpServersSet.add(srvName);
-        if (!pluginMcpMap.has(srvName)) {
-          pluginMcpMap.set(srvName, pluginName);
+    const scanPluginsRoot = (pluginsRoot, useGlobalConfigState) => {
+      for (const entry of safeListDirEntries(pluginsRoot)) {
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        const pluginDirName = entry.name;
+        const pluginDir = join(pluginsRoot, pluginDirName);
+        const manifest = resolvePluginManifest(pluginDir, pluginDirName);
+        const pluginMeta = manifest ? manifest.meta : null;
+        if (!isPluginEnabled(
+          pluginDirName,
+          useGlobalConfigState ? configPlugins : null,
+          useGlobalConfigState ? disabledPluginsSet : null,
+          pluginMeta
+        )) {
+          continue;
+        }
+        const pluginName = (typeof pluginMeta?.name === 'string' && pluginMeta.name.trim())
+          ? pluginMeta.name.trim()
+          : pluginDirName;
+        for (const srvName of extractMcpServerNamesFromFile(join(pluginDir, 'mcp_config.json'))) {
+          mcpServersSet.add(srvName);
+          if (!pluginMcpMap.has(srvName)) {
+            pluginMcpMap.set(srvName, pluginName);
+          }
         }
       }
+    };
+
+    scanPluginsRoot(join(resolvedConfigRoot, 'plugins'), true);
+
+    const normWs = resolveLocalWorkspacePath(workspaceRoot);
+    if (normWs) {
+      scanPluginsRoot(join(normWs, '.agents', 'plugins'), false);
     }
 
     return {
@@ -521,23 +585,23 @@ function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] }
 
   collectSkillsFromDir(join(resolvedConfigRoot, 'skills'), '~/.gemini/config/skills', pushRecord);
 
-  // 3. 插件目录：plugin.json 始终计入 plugin 维度；rules / skills / mcp_config.json 仅计入已启用插件
+  // 3. 插件目录：清单（plugin.json / .antigravity-plugin/plugin.json / .gemini-plugin/plugin.json）始终计入 plugin 维度；rules / skills / mcp_config.json 仅计入已启用插件
   const pluginsRoot = join(resolvedConfigRoot, 'plugins');
   for (const entry of safeListDirEntries(pluginsRoot)) {
     if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
     const pluginName = entry.name;
     const pluginDir = join(pluginsRoot, pluginName);
-    const pluginJsonPath = join(pluginDir, 'plugin.json');
-    const pluginJsonRes = safeReadBoundedFile(pluginJsonPath);
+    const pluginDisplayRoot = `~/.gemini/config/plugins/${pluginName}`;
+    const manifest = resolvePluginManifest(pluginDir, pluginDisplayRoot);
     let pluginMeta = null;
-    if (pluginJsonRes) {
+    if (manifest) {
       pushRecord(
-        pluginJsonPath,
-        `~/.gemini/config/plugins/${pluginName}/plugin.json`,
+        manifest.path,
+        manifest.displayPath,
         'plugin',
-        pluginJsonRes
+        manifest.readRes
       );
-      pluginMeta = safeParseJsonBuffer(pluginJsonRes.buffer);
+      pluginMeta = manifest.meta;
     }
 
     if (!isPluginEnabled(pluginName, configPlugins, disabledPluginsSet, pluginMeta)) {
@@ -546,12 +610,12 @@ function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] }
 
     collectMarkdownRulesFromDir(
       join(pluginDir, 'rules'),
-      `~/.gemini/config/plugins/${pluginName}/rules`,
+      `${pluginDisplayRoot}/rules`,
       pushRecord
     );
     collectSkillsFromDir(
       join(pluginDir, 'skills'),
-      `~/.gemini/config/plugins/${pluginName}/skills`,
+      `${pluginDisplayRoot}/skills`,
       pushRecord
     );
     const pluginMcpPath = join(pluginDir, 'mcp_config.json');
@@ -559,7 +623,7 @@ function scanPrefixFilesInternal({ appDataDir, configRoot, workspaceRoots = [] }
     if (pluginMcpRes) {
       pushRecord(
         pluginMcpPath,
-        `~/.gemini/config/plugins/${pluginName}/mcp_config.json`,
+        `${pluginDisplayRoot}/mcp_config.json`,
         'mcp',
         pluginMcpRes
       );
@@ -1131,7 +1195,10 @@ function selectPrimaryPrefixChangeKind(changes) {
 
   const hasPluginChange = changes.some((c) => c?.kind === 'plugin');
   const hasPluginSubChange = changes.some(
-    (c) => typeof c?.displayPath === 'string' && c.displayPath.startsWith('~/.gemini/config/plugins/')
+    (c) => typeof c?.displayPath === 'string' && (
+      c.displayPath.startsWith('~/.gemini/config/plugins/') ||
+      c.displayPath.startsWith('<workspace>/.agents/plugins/')
+    )
   );
   if (hasPluginChange && hasPluginSubChange) {
     return 'plugin';
@@ -1228,7 +1295,20 @@ export function classifyCacheDrop({
     ? Number(minDropCtxTokens)
     : DEFAULT_MIN_DROP_CTX_TOKENS;
 
-  // 1. 首次切模型冷启动
+  // 1. 会话分叉后的首次冷启动（服务端必为新分支重建 KV 前缀）
+  if (transcriptSignals?.forkColdStart) {
+    return buildAttributionResult({
+      cause: 'fork_cold_start',
+      confidence: 'high',
+      detail: '会话分叉后的首次调用，服务端需为新分支重建 Prompt Cache 前缀',
+      changedFiles: cleanChanges,
+      prevCtxTokens,
+      currCtxTokens,
+      estimatedWasteUsd
+    });
+  }
+
+  // 2. 首次切模型冷启动
   if (!prevGen) {
     return buildAttributionResult({
       cause: 'first_switch',

@@ -481,6 +481,7 @@ function checkQuotaBlockedForRelay(settings, { quotaSamplesPath, dataDir, appDat
     freshnessMinutes: qg.quota.freshnessMinutes,
     now
   });
+  if (quota?.byok?.active) return { blocked: false, reason: '' };
   const reasons = [];
   if (quota.fiveHour?.fresh && quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct) {
     reasons.push(`Gemini 5h 窗口仅剩 ${quota.fiveHour.remainingPct}%（≤ 软冻结线 ${qg.quota.swarm5hSoftFreezePct}%）`);
@@ -871,7 +872,7 @@ export async function executeRelayHandoff({
       ok: false,
       code: 'MISSING_LS_ENV',
       fallback: 'handoff',
-      message: '缺少 ANTIGRAVITY_LS_ADDRESS 或 ANTIGRAVITY_CSRF_TOKEN，无法调用本地 ConversationService，请回落 /handoff 手动交接。'
+      message: '缺少 ANTIGRAVITY_LS_ADDRESS 或 ANTIGRAVITY_CSRF_TOKEN，无法调用本地 ConversationService（若在 Antigravity v2.39+ 终端沙箱内执行，请核查终端沙箱环境变量透传与本机环回网络隔离设置），请回落 /handoff 手动交接。'
     };
   }
 
@@ -922,11 +923,14 @@ export async function executeRelayHandoff({
     ? String(createRes.json?.conversation?.id || createRes.json?.id || '').trim()
     : '';
   if (!newConvId) {
+    const sandboxHint = /ECONNREFUSED|EPERM|EACCES|ENETUNREACH|fetch failed|network|socket|timeout|aborted/i.test(lastError)
+      ? '；若已开启 Antigravity v2.39+ 终端沙箱网络隔离，本机环回（localhost）连接可能被拦截，请检查沙箱网络放行设置或在非隔离终端执行'
+      : '';
     return {
       ok: false,
       code: 'CREATE_FAILED',
       fallback: 'handoff',
-      message: `CreateConversation 调用失败（${lastError || '未返回新会话 ID'}），请改走 /handoff 手动交接。`
+      message: `CreateConversation 调用失败（${lastError || '未返回新会话 ID'}${sandboxHint}），请改走 /handoff 手动交接。`
     };
   }
 

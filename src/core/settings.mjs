@@ -117,7 +117,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
       defaultToolSort: 'size',
       defaultFileSort: 'count',
       contextJumpEnabled: true,
-      contextModalShortcut: 'Ctrl+Shift+K',
+      // 新装默认改用 Ctrl+Alt+K，避开 Antigravity v2.39+ 官方「搜索项目」快捷键 Ctrl+Shift+K（已持久化旧值仍完整保留）
+      contextModalShortcut: 'Ctrl+Alt+K',
       accountEmailPrivacy: 'auto'
     }
   }

@@ -223,6 +223,8 @@ function checkLowQuotaSpawnBlock(
     freshnessMinutes: qg.quota.freshnessMinutes,
     now
   });
+  // 个人 Gemini API Key（BYOK）生效时豁免订阅低配额禁新派拦截，规则 1-7 与防切 3P 仍完整生效
+  if (quota?.byok?.active) return null;
   if (!quota.fiveHour?.fresh && !quota.weekly?.fresh) return null;
 
   const hierarchy = getConversationHierarchy(payload.conversationId, {

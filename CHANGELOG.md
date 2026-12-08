@@ -1,5 +1,28 @@
 # 更新日志（Changelog）
 
+## v0.14.0（2026-12-08）
+
+### Antigravity App v2.39.0 全面适配：会话分叉全链路防双倍记账、个人 Gemini API Key（BYOK）隔离与分层豁免、新版 UI 与云端远程会话避让
+
+#### 1. 会话分叉（Conversation Forking）零双倍记账与守卫隔离
+- **底层分叉解码与顶层会话隔离**：在 `src/core/antigravity-db.mjs` 新增 `decodeSummaryForkParentId`、`decodeForkNoticeStep`、`readConversationForkInfo`、`isInheritedStepIndex` 与 `isInheritedGeneration`，精准解析 `parent_references`、`trajectory_metadata`、`steps`（`step_type=101` `fork_notice`）及 `raw_summary` 分叉源字段——自动过滤同会话 `/compact` 自引用，链式分叉取最大截断点并优先命中截断点之后本分支的新 `fork_notice`；在全局摘要、子会话计数、家族树与层级查询中严格将顶层分叉（含 `trajectory_type=22` Worktree 分叉）与子代理 / Swarm Worker 分离，防止分叉会话被误判为 `isChild` 导致规则 8 / 10 / 11 与 Stop 门禁失效，或导致原会话误触发多代理 5% 低配额软冻结。
+- **跨模块全链路防双倍记账与分叉冷启动归因**：在 `src/core/context-ledger.mjs`、`src/core/cache-monitor.mjs`、`src/core/fleet-view.mjs`、`src/core/quota-sampler.mjs`、`src/core/prefix-fingerprint.mjs`、`src/core/session-fold-worker.mjs`、`src/core/session-detail.mjs` 与 `src/ui/session-context-view.ts` 中统一剥离分叉点之前继承的历史 `steps`、`gen_metadata` 与转录本记录，仅将分叉后增量计入用量总览、24h/7d 缓存监测、额度本地观测与编队统计；新增预期缓存重建诱因 `fork_cold_start`（会话分叉冷启动，不报异常掉缓存）与 `fork_branch` 里程碑事件，单会话上下文视图支持 `step_type=101` SQLite 回退解码，并在头栏、统计卡、时间线与步骤行中明确标注分叉来源与「已剥离继承前缀（不重复计费）」。
+
+#### 2. 个人 Gemini API Key（BYOK）零凭据探测、校准隔离与 Hook 分层豁免
+- **零凭据布尔态探测与时间轴持久化**：新增 `src/core/host-byok.mjs`（绝不读取任何系统凭据库或 API Key 明文），联合 LS `GetUserStatus.userStatus.isUsingLocalGeminiApiKey`、宿主 Redux 实时推送（`panel.reportHostByokState` RPC）与本地公开配置布尔开关维护 BYOK 状态，并在 `src/core/quota-store.mjs` 的 `quota.db` 新增 `byok_timeline` 与周期隔离列无损热迁移。
+- **订阅额度校准自动隔离与面板状态展示**：`src/core/quota-sampler.mjs` 与 `src/core/quota-calibration.mjs` 自动将 BYOK 生效时段内的本地自付 Gemini 请求从 5h / 周订阅额度校准及近 14 天个人作息基线中剥离（不影响 3P 池统计）；`src/ui/quota-history-view.ts` 与主面板顶部额度条新增 BYOK 生效横幅、驾驶舱徽标及历史周期表隔离请求/费用标识。
+- **Hook 分层豁免策略**：BYOK 生效时，在 `pre-invocation.mjs`、`pre-tool-use.mjs`、`relay.mjs` 与 `stop.mjs` 中自动豁免 Gemini 模型的规则 9 低配额自动收尾、`PreToolUse` 低配额派工拦截及接力 `LOW_QUOTA` 拦截；同时完整保留规则 8 大上下文冷启动熔断闸、规则 1 / 4 禁切 3P 池、规则 10 / 11 以及 Stop 审改闭环与实机流程验证门禁。
+
+#### 3. 新版侧栏 / 标题栏 / Fork 双分屏适配与云端 Remote Agents 静默避让
+- **侧栏、标题栏与 Fork UI 加固**：`src/sidecar/sidebar-panel.js` 兼容 `[data-testid="plugins-button"]` 锚点，将左侧栏外层宽度上限放宽至 `520px`（完整覆盖 v2.39.0 最大 `456px` 拖拽宽度）并挂载侧栏 `ResizeObserver` 随拖拽同步更新覆层边界；`src/sidecar/cdp-bridge.mjs` 扩展 Hub 探测支持 `/forked/<src>/<new>` 与 `/plugins` 路由；`src/sidecar/overview-client.js` 与 `src/sidecar/session-tabs.js` 支持 `/forked/` 路由解析与 Redux `multiConvoLayout` 双分屏聚焦切换，工作区路径优先读取 `trajectoryMetadata.workspaceUris` / `workspaceUris` 精准绑定 Worktree 路径，上下文覆层自动避让 `Forked from` 顶部横幅，回复直跳按钮兼容 `[data-testid="cascade-system-message-toolbar"]` 与 `Fork Conversation` 工具栏。
+- **云端 Remote Agents 会话静默避让**：精准识别 `cloud: true`、`offlineRemoteControlCache: true`、`externalSummaries` 与云端 URI 会话（绝不单独凭 `environmentId` 误杀本地 Worktree 分叉），自动隐藏右侧本地「服务器」区块与顶部三 Tab / 概览卡，停止无效本地轮询。
+
+#### 4. Agent Plugins 1.1.0 归因、快捷键冲突避让、沙箱排错提示与技能正文同步
+- **Agent Plugins 1.1.0 扫描补齐**：`src/core/prefix-fingerprint.mjs` 兼容扫描 `.antigravity-plugin/plugin.json`、`.gemini-plugin/plugin.json` 及工作区 `.agents/plugins/` 与其 MCP 配置归因。
+- **避开官方「搜索项目」快捷键冲突**：新装默认上下文浮层快捷键由 `Ctrl+Shift+K` 调整为 `Ctrl+Alt+K`，完整保留老用户已持久化配置并在设置中心与输入反馈中提示冲突风险。
+- **沙箱排错提示与技能正文更新**：`src/core/relay.mjs` 与 `src/cli/relay-cli.mjs` 连接本机 LS 失败时补充 Antigravity v2.39+ 终端沙箱环回网络隔离排查提示；仅更新 `skills/flow-image/SKILL.md`（补充 Google Workspace 商业版内置浏览器与右键 `Save Image` 兜底说明）与 `skills/relay/SKILL.md`（界定 `/relay` 与官方 Conversation Forking 定位差异）正文。
+- **零 Prompt Cache 影响**：本次未改动 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter（`name` / `description`）、`mcp_config.json` 或 MCP 对外工具清单，对现存活跃会话前缀缓存零影响；版本保持 `0.x` 同主版本号，支持存量客户端空闲自动静默热更新或通过面板一键升级。
+
 ## v0.13.3（2026-12-07）
 
 ### 重构额度消耗速度评估（按真实活跃时长与个人作息自校准）并统一默认周周期视图

@@ -38,7 +38,13 @@ import { mountTianGongPanel } from '../ui/app.ts';
   const PAGE_ROOT_VALUE = 'panel-page';
   const NAV_TESTID = 'tiangong-sidebar-trigger';
   const CUSTOMIZATIONS_SELECTOR = 'a[href="/customizations"]';
+  const PLUGINS_BUTTON_SELECTOR = '[data-testid="plugins-button"]';
   const NAV_CONTAINER_SELECTOR = '[data-testid="sidebar-navigation-items"]';
+  const SIDEBAR_OUTER_SELECTORS = [
+    '[role="navigation"][aria-label="Sidebar"]',
+    '[data-testid="sidebar-split"] > :first-child'
+  ];
+  const SIDEBAR_MAX_WIDTH_PX = 520;
   const SVG_NS = 'http://www.w3.org/2000/svg';
 
   let TEMPLATE_AST = [];
@@ -131,6 +137,8 @@ import { mountTianGongPanel } from '../ui/app.ts';
   let fallbackOpen = false;
   let lastPath = typeof location !== 'undefined' ? String(location.pathname || '') : '';
   let themeObserver = null;
+  let sidebarResizeObserver = null;
+  let observedSidebarEl = null;
   let mediaQueryList = null;
   let mediaQueryListener = null;
   let updateBadgeTimer = null;
@@ -261,7 +269,7 @@ import { mountTianGongPanel } from '../ui/app.ts';
     try {
       const anchor =
         (typeof document !== 'undefined' && typeof document.querySelector === 'function')
-          ? (document.querySelector(CUSTOMIZATIONS_SELECTOR) || document.querySelector(NAV_CONTAINER_SELECTOR) || document.querySelector('#root'))
+          ? (findSidebarAnchor() || document.querySelector(NAV_CONTAINER_SELECTOR) || document.querySelector('#root'))
           : null;
       let node = getReactFiber(anchor);
       let steps = 0;
@@ -380,10 +388,18 @@ import { mountTianGongPanel } from '../ui/app.ts';
     return null;
   }
 
+  function findSidebarAnchor() {
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return null;
+    return (
+      document.querySelector(CUSTOMIZATIONS_SELECTOR) ||
+      document.querySelector(PLUGINS_BUTTON_SELECTOR)
+    );
+  }
+
   function findHostRouter() {
     if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return null;
     const anchor =
-      document.querySelector(CUSTOMIZATIONS_SELECTOR) ||
+      findSidebarAnchor() ||
       document.querySelector(NAV_CONTAINER_SELECTOR) ||
       (document.querySelector('#root') && document.querySelector('#root').firstElementChild) ||
       (document.body && document.body.firstElementChild);
@@ -590,31 +606,107 @@ import { mountTianGongPanel } from '../ui/app.ts';
     }
   }
 
-  function computeSidebarRightPx() {
-    if (typeof window === 'undefined' || !navLinkEl) return 260;
-    try {
-      let cur = navLinkEl.parentElement;
-      const winH = window.innerHeight || 800;
-      let best = 0;
-      while (cur && cur !== document.body && cur !== document.documentElement) {
-        if (typeof cur.getBoundingClientRect === 'function') {
-          const rect = cur.getBoundingClientRect();
-          if (rect.left <= 8 && rect.width >= 160 && rect.width <= 440 && rect.height >= winH * 0.5) {
-            best = Math.round(rect.right);
-            break;
+  function findSidebarOuterContainer() {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return null;
+    const winH = Number(window.innerHeight || 800);
+    const isValidSidebarRect = (rect) => Boolean(
+      rect &&
+      rect.left <= 8 &&
+      rect.width >= 160 &&
+      rect.width <= SIDEBAR_MAX_WIDTH_PX &&
+      rect.height >= winH * 0.5
+    );
+    if (typeof document.querySelector === 'function') {
+      for (const sel of SIDEBAR_OUTER_SELECTORS) {
+        try {
+          const el = document.querySelector(sel);
+          if (el && typeof el.getBoundingClientRect === 'function' && isValidSidebarRect(el.getBoundingClientRect())) {
+            return el;
           }
+        } catch {
+          // 忽略选择器或测量异常
         }
-        cur = cur.parentElement;
       }
-      if (best > 0) return best;
-      if (typeof navLinkEl.getBoundingClientRect === 'function') {
+    }
+    const seed =
+      navLinkEl ||
+      findSidebarAnchor() ||
+      (typeof document.querySelector === 'function' ? document.querySelector(NAV_CONTAINER_SELECTOR) : null);
+    let cur = seed ? (seed.parentElement || seed) : null;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      try {
+        if (typeof cur.getBoundingClientRect === 'function' && isValidSidebarRect(cur.getBoundingClientRect())) {
+          return cur;
+        }
+      } catch {
+        // 忽略测量异常
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function computeSidebarRightPx() {
+    if (typeof window === 'undefined') return 260;
+    try {
+      const outer = findSidebarOuterContainer();
+      if (outer && typeof outer.getBoundingClientRect === 'function') {
+        const rect = outer.getBoundingClientRect();
+        if (rect && rect.right > 0) return Math.round(rect.right);
+      }
+      if (navLinkEl && typeof navLinkEl.getBoundingClientRect === 'function') {
         const r = navLinkEl.getBoundingClientRect();
-        if (r.right >= 140 && r.right <= 440) return Math.round(r.right + 12);
+        if (r.right >= 140 && r.right <= SIDEBAR_MAX_WIDTH_PX) return Math.round(r.right + 12);
       }
     } catch {
       // 忽略测量异常
     }
     return 260;
+  }
+
+  function detachSidebarResizeObserver() {
+    if (sidebarResizeObserver && typeof sidebarResizeObserver.disconnect === 'function') {
+      try {
+        sidebarResizeObserver.disconnect();
+      } catch {
+        // 忽略断开异常
+      }
+    }
+    sidebarResizeObserver = null;
+    observedSidebarEl = null;
+  }
+
+  function syncSidebarResizeObserver() {
+    if (disposed || typeof ResizeObserver !== 'function') {
+      detachSidebarResizeObserver();
+      return;
+    }
+    const target =
+      findSidebarOuterContainer() ||
+      (typeof document !== 'undefined' && typeof document.querySelector === 'function'
+        ? document.querySelector(NAV_CONTAINER_SELECTOR)
+        : null);
+    if (!target) {
+      detachSidebarResizeObserver();
+      return;
+    }
+    if (observedSidebarEl === target && sidebarResizeObserver) return;
+    detachSidebarResizeObserver();
+    try {
+      sidebarResizeObserver = new ResizeObserver(() => {
+        if (disposed) return;
+        if (fallbackOpen) {
+          updateOverlayBounds();
+        }
+        if (routePageEl) {
+          updateRoutePageBounds();
+        }
+      });
+      sidebarResizeObserver.observe(target);
+      observedSidebarEl = target;
+    } catch {
+      detachSidebarResizeObserver();
+    }
   }
 
   function updateOverlayBounds() {
@@ -768,11 +860,11 @@ import { mountTianGongPanel } from '../ui/app.ts';
   }
 
   function resolveSidebarMountTarget() {
-    const customizations = document.querySelector(CUSTOMIZATIONS_SELECTOR);
+    const customizations = findSidebarAnchor();
     const navContainer = document.querySelector(NAV_CONTAINER_SELECTOR);
 
-    // 优先挂载在竖向导航列表容器内：若宿主将 a[href="/customizations"] 包进横向行容器（如 group/plugin-row），
-    // 则向上回溯到 navContainer 的直接子行节点，插在其正下方保持独立整行竖向排列。
+    // 优先挂载在竖向导航列表容器内：兼容 v2.39+ Plugins 分区与 [data-testid="plugins-button"]，
+    // 若宿主将锚点包进横向行容器（如 group/plugin-row），则向上回溯到 navContainer 的直接子行节点，插在其正下方保持独立整行竖向排列。
     if (navContainer) {
       if (customizations) {
         let rowAnchor = customizations;
@@ -788,7 +880,7 @@ import { mountTianGongPanel } from '../ui/app.ts';
       return { targetParent: navContainer, anchorItem: null };
     }
 
-    // 兜底：若未找到 navContainer，当 customizations 的父级为横向 flex 行时向上跳出到竖向列表容器
+    // 兜底：若未找到 navContainer，当锚点的父级为横向 flex 行时向上跳出到竖向列表容器
     if (customizations && customizations.parentElement) {
       let rowAnchor = customizations;
       let parent = customizations.parentElement;
@@ -851,6 +943,7 @@ import { mountTianGongPanel } from '../ui/app.ts';
 
     syncNavActiveClass();
     syncMountedPrivacy();
+    syncSidebarResizeObserver();
     if (fallbackOpen) {
       updateOverlayBounds();
     }
@@ -901,6 +994,7 @@ import { mountTianGongPanel } from '../ui/app.ts';
       clearTimeout(updateBadgeTimer);
       updateBadgeTimer = null;
     }
+    detachSidebarResizeObserver();
     if (themeObserver && typeof themeObserver.disconnect === 'function') {
       try {
         themeObserver.disconnect();

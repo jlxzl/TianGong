@@ -97,7 +97,8 @@ export const CACHE_DROP_CAUSES = Object.freeze([
   'server_restart',
   'image_attachment',
   'upstream_eviction',
-  'first_switch'
+  'first_switch',
+  'fork_cold_start'
 ]);
 
 /**
@@ -106,6 +107,7 @@ export const CACHE_DROP_CAUSES = Object.freeze([
  */
 export const EXPECTED_CACHE_DROP_CAUSES = Object.freeze([
   'first_switch',
+  'fork_cold_start',
   'server_restart',
   'compaction',
   'settings_change',
@@ -134,7 +136,8 @@ export const CACHE_DROP_LABELS = Object.freeze({
   server_restart: '服务端重启',
   image_attachment: '新增图片附件',
   upstream_eviction: '上游驱逐或重试',
-  first_switch: '首次切模型冷启动'
+  first_switch: '首次切模型冷启动',
+  fork_cold_start: '会话分叉冷启动'
 });
 
 export const CONTEXT_CATEGORY_META = Object.freeze([
@@ -157,7 +160,8 @@ export const INSIGHTS_EVENT_TYPES = Object.freeze([
   'skill_load',
   'subagent_spawn',
   'prefix_change',
-  'settings_change'
+  'settings_change',
+  'fork_branch'
 ]);
 
 export const INSIGHTS_EVENT_LABELS = Object.freeze({
@@ -167,7 +171,8 @@ export const INSIGHTS_EVENT_LABELS = Object.freeze({
   skill_load: '技能加载',
   subagent_spawn: '子代理派生',
   prefix_change: '前缀配置变更',
-  settings_change: '会话设置变更'
+  settings_change: '会话设置变更',
+  fork_branch: '会话分叉起点'
 });
 
 const RANGE_SET = new Set(INSIGHTS_RANGES);
