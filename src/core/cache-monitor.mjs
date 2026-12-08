@@ -138,6 +138,7 @@ function sanitizeConversationsMap(rawConvs, now) {
         lastCtxTokens: toNonNegInt(item.lastCtxTokens),
         lastRequestMs,
         forkCutoffStepIdx: Number.isInteger(item.forkCutoffStepIdx) ? item.forkCutoffStepIdx : -1,
+        forkMigrated: Boolean(item.forkMigrated),
         postForkCalls: toNonNegInt(item.postForkCalls),
         models: cleanModels
       },
@@ -478,8 +479,29 @@ export function scanCacheTelemetryOnce({
       const cutoff7dTs = now - RETENTION_7D_MS;
       const cutoff24hTs = now - DAY_MS;
 
+      // 检查是否存在升级前已入账、尚未完成分叉截断的存量分叉会话；若存在则一次性回洗近 7 天小时桶
+      const workspaceUriByConvId = new Map();
+      const fetchedSummaryIds = new Set();
+      let needsForkBackwash = false;
+      const unmigratedConvIds = Object.entries(state.conversations)
+        .filter(([, conv]) => conv && !conv.forkMigrated && (!Number.isInteger(conv.forkCutoffStepIdx) || conv.forkCutoffStepIdx < 0))
+        .map(([convId]) => convId);
+
+      if (unmigratedConvIds.length > 0 && candidates.length > 0) {
+        for (const id of unmigratedConvIds) fetchedSummaryIds.add(id);
+        for (const s of readConversationSummaries({ appDataDir, conversationIds: unmigratedConvIds })) {
+          const firstUri = Array.isArray(s?.workspaceUris) && s.workspaceUris.length > 0 ? s.workspaceUris[0] : '';
+          if (s?.conversationId && firstUri) {
+            workspaceUriByConvId.set(s.conversationId, firstUri);
+          }
+          if (s?.isForked) {
+            needsForkBackwash = true;
+          }
+        }
+      }
+
       // 先筛出实际需要打开 SQLite 的脏候选，仅在存在脏候选时按 conversationIds 定点查摘要，彻底避免无限历史下全表扫描
-      const dirtyCandidates = [];
+      let dirtyCandidates = [];
       for (const item of candidates) {
         if (dirtyCandidates.length >= limit) break;
         const existingConv = state.conversations[item.convId];
@@ -495,13 +517,61 @@ export function scanCacheTelemetryOnce({
         dirtyCandidates.push(item);
       }
 
-      const workspaceUriByConvId = new Map();
+      if (!needsForkBackwash && dirtyCandidates.length > 0) {
+        for (const item of dirtyCandidates) {
+          const existingConv = state.conversations[item.convId];
+          if (
+            existingConv &&
+            !existingConv.forkMigrated &&
+            (!Number.isInteger(existingConv.forkCutoffStepIdx) || existingConv.forkCutoffStepIdx < 0)
+          ) {
+            const probeFork = readConversationForkInfo(item.convId, { appDataDir });
+            if (probeFork.isForked && probeFork.inheritedCutoffStepIdx >= 0) {
+              needsForkBackwash = true;
+              break;
+            }
+          }
+        }
+      }
+
+      const prevLastIdxByConvId = new Map();
+      if (needsForkBackwash) {
+        for (const [convId, conv] of Object.entries(state.conversations)) {
+          if (conv && Number.isInteger(conv.lastIdx)) {
+            prevLastIdxByConvId.set(convId, conv.lastIdx);
+          }
+        }
+        bucketMap.clear();
+        state.conversations = {};
+        const backwashCutoff = Math.min(activeCutoff, cutoff7dTs);
+        const backwashCandidates = [];
+        for (const fileName of rawFiles) {
+          const fullPath = join(convDir, fileName);
+          const wm = statSqliteWatermark(fullPath);
+          if (!wm || wm.mtimeMs < backwashCutoff) continue;
+          backwashCandidates.push({
+            convId: fileName.slice(0, -3),
+            fullPath,
+            mtimeMs: wm.mtimeMs,
+            fingerprint: wm.fingerprint,
+            walSize: wm.walSize
+          });
+        }
+        backwashCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        dirtyCandidates = backwashCandidates.slice(0, Math.max(limit, 2000));
+        stateChanged = true;
+      }
+
       if (dirtyCandidates.length > 0) {
-        const dirtyIds = dirtyCandidates.map((c) => c.convId);
-        for (const s of readConversationSummaries({ appDataDir, conversationIds: dirtyIds })) {
-          const firstUri = Array.isArray(s?.workspaceUris) && s.workspaceUris.length > 0 ? s.workspaceUris[0] : '';
-          if (s?.conversationId && firstUri) {
-            workspaceUriByConvId.set(s.conversationId, firstUri);
+        const missingSummaryIds = dirtyCandidates
+          .map((c) => c.convId)
+          .filter((id) => !fetchedSummaryIds.has(id));
+        if (missingSummaryIds.length > 0) {
+          for (const s of readConversationSummaries({ appDataDir, conversationIds: missingSummaryIds })) {
+            const firstUri = Array.isArray(s?.workspaceUris) && s.workspaceUris.length > 0 ? s.workspaceUris[0] : '';
+            if (s?.conversationId && firstUri) {
+              workspaceUriByConvId.set(s.conversationId, firstUri);
+            }
           }
         }
       }
@@ -522,9 +592,10 @@ export function scanCacheTelemetryOnce({
             .all(afterIdx);
 
           if (rows.length === 0) {
-            if (existingConv && (item.mtimeMs > existingConv.lastMtimeMs || item.fingerprint !== existingConv.lastDbFingerprint)) {
+            if (existingConv && (item.mtimeMs > existingConv.lastMtimeMs || item.fingerprint !== existingConv.lastDbFingerprint || !existingConv.forkMigrated)) {
               existingConv.lastMtimeMs = Math.max(existingConv.lastMtimeMs || 0, item.mtimeMs);
               existingConv.lastDbFingerprint = item.fingerprint;
+              existingConv.forkMigrated = true;
               stateChanged = true;
             }
             continue;
@@ -534,6 +605,7 @@ export function scanCacheTelemetryOnce({
             ? {
                 ...existingConv,
                 forkCutoffStepIdx: Number.isInteger(existingConv.forkCutoffStepIdx) ? existingConv.forkCutoffStepIdx : -1,
+                forkMigrated: true,
                 postForkCalls: toNonNegInt(existingConv.postForkCalls),
                 models: { ...(existingConv.models || {}) }
               }
@@ -545,6 +617,7 @@ export function scanCacheTelemetryOnce({
                 lastCtxTokens: 0,
                 lastRequestMs: 0,
                 forkCutoffStepIdx: -1,
+                forkMigrated: true,
                 postForkCalls: 0,
                 models: {}
               };
@@ -672,7 +745,11 @@ export function scanCacheTelemetryOnce({
                       );
                       newUnexpectedDrops += 1;
 
-                      if (emitEvents && rowTs >= cutoff24hTs) {
+                      const isBackwashedOldRow =
+                        needsForkBackwash &&
+                        prevLastIdxByConvId.has(item.convId) &&
+                        Number(row.idx) <= prevLastIdxByConvId.get(item.convId);
+                      if (emitEvents && !isBackwashedOldRow && rowTs >= cutoff24hTs) {
                         const hitPct = ((gen.cacheReadTokens / totalIn) * 100).toFixed(1);
                         const idleLabel = Number.isFinite(idleMinutes)
                           ? `${idleMinutes.toFixed(1)} 分钟`

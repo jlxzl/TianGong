@@ -24,7 +24,7 @@ import {
 import { hydrateRuntimePricing } from '../core/pricing-store.mjs';
 import { requestSidecar } from '../core/sidecar-client.mjs';
 
-export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.14.0';
+export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.14.1';
 const AGENT_TOOLS_DISABLED_MESSAGE = '天工服务器管理 Agent 协同工具当前未开启，请在左侧栏天工面板中启用。';
 
 function parseCliArg(flag, argv = process.argv) {

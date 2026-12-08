@@ -15,6 +15,8 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
+  utimesSync,
   writeFileSync
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -920,7 +922,7 @@ test('v2.39.0 侧栏 456px+ / ResizeObserver / CDP BYOK 推送 / Worktree 双屏
         }
       }],
       define: {
-        __TIANGONG_VERSION__: JSON.stringify('0.14.0'),
+        __TIANGONG_VERSION__: JSON.stringify('0.14.1'),
         __TIANGONG_PANEL_TEMPLATE_AST__: JSON.stringify([['div', { id: 'root-tpl' }, ['ok']]]),
         __TIANGONG_PANEL_STYLES_CSS__: JSON.stringify(''),
         __TIANGONG_LOGO_AST__: JSON.stringify(['svg', { viewBox: '0 0 16 16' }, []])
@@ -1141,7 +1143,7 @@ test('v2.39.0 侧栏 456px+ / ResizeObserver / CDP BYOK 推送 / Worktree 双屏
       format: 'iife',
       target: 'es2022',
       define: {
-        __TIANGONG_VERSION__: JSON.stringify('0.14.0'),
+        __TIANGONG_VERSION__: JSON.stringify('0.14.1'),
         __TIANGONG_LOGO_AST__: JSON.stringify(['svg', { viewBox: '0 0 16 16' }, []]),
         __TIANGONG_SESSION_VIEWS_CSS__: JSON.stringify('')
       },
@@ -1442,6 +1444,216 @@ test('v2.39.0 P1/P2 收口：Plugins 1.1.0 目录扫描、默认 Ctrl+Alt+K、re
     assert.match(flowSkill, /Google Workspace/);
     assert.match(flowSkill, /Save Image/);
     assert.match(relaySkill, /Conversation Forking|会话分叉/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+// ============================================================================
+// 测试 6：存量升级自动回洗（v0.13.3/v0.14.0 已入账旧分叉在指纹未变时自动去重重算）
+// ============================================================================
+test('v0.14.1 存量旧分叉自动回洗：指纹未变时自动扣减旧双倍账本切片并回洗 7 天缓存统计且幂等', () => {
+  const env = createIsolatedEnv('tg-v239-fork-backwash-');
+  try {
+    const now = Date.now();
+    const staleMtimeSec = Math.floor((now - 180_000) / 1000);
+    const tPre1 = now - 900_000;
+    const tPre2 = now - 840_000;
+    const tFork = now - 300_000;
+    const tPost1 = now - 240_000;
+    const tPost2 = now - 200_000;
+
+    const parentId = 'conv-bw-parent';
+    const forkId = 'conv-bw-fork';
+    const wsUri = `file:///${env.workspaceRoot.replace(/\\/g, '/')}`;
+
+    const preGens = [
+      { stepIndex: 1, tsMs: tPre1, inputTokens: 80000, outputTokens: 2000, cacheReadTokens: 0 },
+      { stepIndex: 3, tsMs: tPre2, inputTokens: 100000, outputTokens: 2500, cacheReadTokens: 78000 }
+    ];
+    const parentDbPath = join(env.appDataDir, 'conversations', `${parentId}.db`);
+    createConvDb(parentDbPath, {
+      trajectoryCreatedAtMs: tPre1 - 5000,
+      steps: [
+        { stepIndex: 0, stepType: 1 },
+        { stepIndex: 1, stepType: 2 },
+        { stepIndex: 2, stepType: 1 },
+        { stepIndex: 3, stepType: 2 }
+      ],
+      gens: preGens
+    });
+
+    const noticeBuf = buildForkNoticeStepPayload('<fork_notice>Conversation Forked at step 3</fork_notice>');
+    const forkDbPath = join(env.appDataDir, 'conversations', `${forkId}.db`);
+    createConvDb(forkDbPath, {
+      trajectoryCreatedAtMs: tFork,
+      parentRefs: [{ cutoffStepIdx: 3, parentId }],
+      steps: [
+        { stepIndex: 0, stepType: 1 },
+        { stepIndex: 1, stepType: 2 },
+        { stepIndex: 2, stepType: 1 },
+        { stepIndex: 3, stepType: 2 },
+        { stepIndex: 4, stepType: 101, payload: noticeBuf },
+        { stepIndex: 5, stepType: 1 },
+        { stepIndex: 6, stepType: 2 },
+        { stepIndex: 7, stepType: 1 },
+        { stepIndex: 8, stepType: 2 }
+      ],
+      gens: [
+        ...preGens,
+        { stepIndex: 6, tsMs: tPost1, inputTokens: 110000, outputTokens: 1500, cacheReadTokens: 0 },
+        { stepIndex: 8, tsMs: tPost2, inputTokens: 115000, outputTokens: 1200, cacheReadTokens: 108000 }
+      ]
+    });
+
+    // 把 DB mtime 设为 3 分钟前，确保超出 RECENT_WRITE_GRACE_MS，不靠热写窗口触发重扫
+    utimesSync(parentDbPath, staleMtimeSec, staleMtimeSec);
+    utimesSync(forkDbPath, staleMtimeSec, staleMtimeSec);
+
+    const logDir = join(env.appDataDir, 'brain', forkId, '.system_generated', 'logs');
+    mkdirSync(logDir, { recursive: true });
+    const lines = [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: new Date(tPre1 - 1000).toISOString(), content: '原问题 1' },
+      { step_index: 2, type: 'USER_INPUT', status: 'DONE', created_at: new Date(tPre2 - 1000).toISOString(), content: '原问题 2' },
+      { step_index: 5, type: 'USER_INPUT', status: 'DONE', created_at: new Date(tPost1 - 1000).toISOString(), content: '分叉追问 1' },
+      { step_index: 7, type: 'USER_INPUT', status: 'DONE', created_at: new Date(tPost2 - 1000).toISOString(), content: '分叉追问 2' }
+    ];
+    const transcriptPath = join(logDir, 'transcript.jsonl');
+    writeFileSync(transcriptPath, lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
+
+    createSummariesDb(env.appDataDir, {
+      summaries: [
+        { id: parentId, title: '父会话', stepCount: 4, lastModifiedMs: tPre2, workspaceUris: [wsUri] },
+        { id: forkId, title: '存量旧分叉', stepCount: 9, lastModifiedMs: tPost2, workspaceUris: [wsUri], forkParentId: parentId }
+      ],
+      parents: [{ parentId, childId: forkId }]
+    });
+
+    // 先正常扫描一次作为真值基线，然后把 fork 条目人为篡改为「v0.13.3 升级前残留双倍状态」（指纹完全一致、forkCutoffStepIdx=-1、无 forkMigrated）
+    scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    const cleanOverview = queryInsightsOverview({ range: '7d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    const ledgerPath = join(env.dataDir, 'context-ledger.json');
+    const ledgerRaw = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    const forkRec = ledgerRaw.conversations[forkId];
+    assert.equal(forkRec.forkCutoffStepIdx, 3);
+    assert.equal(forkRec.forkMigrated, true);
+
+    const dateKey = Object.keys(forkRec.dailySlices)[0];
+    assert.ok(dateKey, '应存在当日分叉日切片');
+
+    // 注入模拟 v0.13.3 存量双倍脏数（保持 lastDbFingerprint / lastMtimeMs / lastTranscriptOffset 与磁盘完全一致）
+    forkRec.forkCutoffStepIdx = -1;
+    delete forkRec.forkMigrated;
+    forkRec.postForkGenCount = 0;
+    forkRec.turnsCount += 2;
+    forkRec.stepsCount += 4;
+    forkRec.dbStepsCount += 4;
+    forkRec.estimatedCostUsd = Number((forkRec.estimatedCostUsd + 2.41).toFixed(6));
+    forkRec.unexpectedDrops += 1;
+    forkRec.unexpectedWasteUsd = Number((forkRec.unexpectedWasteUsd + 1.04).toFixed(4));
+    forkRec.dailySlices[dateKey].calls += 2;
+    forkRec.dailySlices[dateKey].turnsCount += 2;
+    forkRec.dailySlices[dateKey].stepsCount += 4;
+    forkRec.dailySlices[dateKey].inputTokens += 102000;
+    forkRec.dailySlices[dateKey].cacheReadTokens += 78000;
+    forkRec.dailySlices[dateKey].estimatedCostUsd = Number((forkRec.dailySlices[dateKey].estimatedCostUsd + 2.41).toFixed(6));
+    forkRec.dailySlices[dateKey].unexpectedDrops += 1;
+    forkRec.dailySlices[dateKey].unexpectedWasteUsd = Number((forkRec.dailySlices[dateKey].unexpectedWasteUsd + 1.04).toFixed(4));
+
+    const dayBucket = ledgerRaw.dailyBuckets[dateKey];
+    dayBucket.calls += 2;
+    dayBucket.turnsCount += 2;
+    dayBucket.stepsCount += 4;
+    dayBucket.inputTokens += 102000;
+    dayBucket.cacheReadTokens += 78000;
+    dayBucket.estimatedCostUsd = Number((dayBucket.estimatedCostUsd + 2.41).toFixed(6));
+    dayBucket.unexpectedDrops += 1;
+    dayBucket.unexpectedWasteUsd = Number((dayBucket.unexpectedWasteUsd + 1.04).toFixed(4));
+    writeFileSync(ledgerPath, JSON.stringify(ledgerRaw, null, 2) + '\n', 'utf8');
+
+    // 1. 不改动任何 .db 文件，触发扫描：应自动识别并回洗存量旧分叉，恢复与干净基线完全一致
+    const res1 = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.scannedFiles, 1, '仅应定点重扫 1 个存量旧分叉，不重扫非分叉父会话');
+    assert.equal(res1.changed, true);
+
+    const fixedOverview = queryInsightsOverview({ range: '7d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(fixedOverview.kpi.calls, cleanOverview.kpi.calls, '总览 calls 应完全回洗至真值');
+    assert.equal(fixedOverview.kpi.unexpectedDrops, cleanOverview.kpi.unexpectedDrops, '总览异常掉缓存应完全回洗至 0');
+    assert.ok(
+      Math.abs(fixedOverview.kpi.estimatedCostUsd - cleanOverview.kpi.estimatedCostUsd) < 1e-5,
+      `总览费用应精确回到真值 (${fixedOverview.kpi.estimatedCostUsd} vs ${cleanOverview.kpi.estimatedCostUsd})`
+    );
+    const afterLedger = JSON.parse(readFileSync(ledgerPath, 'utf8'));
+    assert.equal(afterLedger.conversations[forkId].forkCutoffStepIdx, 3);
+    assert.equal(afterLedger.conversations[forkId].forkMigrated, true);
+    assert.equal(afterLedger.conversations[forkId].postForkGenCount, 2);
+
+    // 2. 再次扫描必须幂等（0 文件重扫，不陷入循环）
+    const res2 = scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(res2.scannedFiles, 0, '回洗完成后二次扫描不得重复触发');
+    assert.equal(res2.changed, false);
+
+    // 3. 缓存监控 cache-stats.json 存量旧分叉回洗与幂等性校验（含 3 天前非分叉会话，确保回洗不丢失第 2–7 天历史小时桶）
+    const older3dId = 'conv-bw-older-3d';
+    const tOlder3d1 = now - 3 * 24 * 3600_000 - 60_000;
+    const tOlder3d2 = now - 3 * 24 * 3600_000;
+    const older3dDbPath = join(env.appDataDir, 'conversations', `${older3dId}.db`);
+    createConvDb(older3dDbPath, {
+      trajectoryCreatedAtMs: tOlder3d1 - 5000,
+      steps: [
+        { stepIndex: 0, stepType: 1 },
+        { stepIndex: 1, stepType: 2 },
+        { stepIndex: 2, stepType: 1 },
+        { stepIndex: 3, stepType: 2 }
+      ],
+      gens: [
+        { stepIndex: 1, tsMs: tOlder3d1, inputTokens: 60000, outputTokens: 1000, cacheReadTokens: 0 },
+        { stepIndex: 3, tsMs: tOlder3d2, inputTokens: 70000, outputTokens: 1200, cacheReadTokens: 60000 }
+      ]
+    });
+    const older3dSec = Math.floor(tOlder3d2 / 1000);
+    utimesSync(older3dDbPath, older3dSec, older3dSec);
+
+    const cleanCache = scanCacheTelemetryOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now,
+      activeWindowMs: 7 * 24 * 3600_000,
+      emitEvents: false
+    });
+    assert.equal(cleanCache.stats.summary24h.calls, 3);
+    assert.equal(cleanCache.stats.summary7d.calls, 4, '基线 7 天应包含 3 天前会话的 1 次非首轮调用');
+    assert.equal(cleanCache.stats.summary24h.unexpectedDrops, 0);
+
+    const cacheStatsPath = join(env.dataDir, 'cache-stats.json');
+    const cacheRaw = JSON.parse(readFileSync(cacheStatsPath, 'utf8'));
+    cacheRaw.conversations[forkId].forkCutoffStepIdx = -1;
+    delete cacheRaw.conversations[forkId].forkMigrated;
+    cacheRaw.hourlyBuckets[cacheRaw.hourlyBuckets.length - 1].calls += 2;
+    cacheRaw.hourlyBuckets[cacheRaw.hourlyBuckets.length - 1].unexpectedDrops += 1;
+    cacheRaw.hourlyBuckets[cacheRaw.hourlyBuckets.length - 1].unexpectedWasteUsd = Number(
+      (cacheRaw.hourlyBuckets[cacheRaw.hourlyBuckets.length - 1].unexpectedWasteUsd + 1.04).toFixed(4)
+    );
+    writeFileSync(cacheStatsPath, JSON.stringify(cacheRaw, null, 2) + '\n', 'utf8');
+
+    // 使用默认 24h activeWindowMs 触发回洗，验证 7 天历史小时桶（含 3 天前会话）被完整保留
+    const backwashCache = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now, emitEvents: true });
+    assert.equal(backwashCache.ok, true);
+    assert.equal(backwashCache.changed, true);
+    assert.equal(backwashCache.stats.summary24h.calls, 3, 'cache-stats 24h 应自动回洗并去除旧双倍调用');
+    assert.equal(backwashCache.stats.summary7d.calls, 4, 'cache-stats 7d 回洗必须完整保留第 2-7 天历史会话桶');
+    assert.equal(backwashCache.stats.summary24h.unexpectedDrops, 0, 'cache-stats 应去除旧分叉误报的异常掉缓存');
+    assert.equal(backwashCache.stats.summary24h.idleOrRestartDrops, 1);
+
+    const afterCacheRaw = JSON.parse(readFileSync(cacheStatsPath, 'utf8'));
+    assert.equal(afterCacheRaw.conversations[forkId].forkCutoffStepIdx, 3);
+    assert.equal(afterCacheRaw.conversations[forkId].forkMigrated, true);
+
+    // 二次扫描幂等
+    const idleCache = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now, emitEvents: false });
+    assert.equal(idleCache.scannedFiles, 0, 'cache-stats 回洗完成后二次扫描不得重复触发');
+    assert.equal(idleCache.changed, false);
   } finally {
     env.cleanup();
   }

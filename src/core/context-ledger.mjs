@@ -282,6 +282,105 @@ function mergeByModelMap(target, source) {
   }
 }
 
+function subtractCountMap(target, source) {
+  if (!target || !source || typeof source !== 'object') return;
+  for (const [k, rawVal] of Object.entries(source)) {
+    const delta = toNonNegInt(rawVal);
+    if (!delta || !Object.prototype.hasOwnProperty.call(target, k)) continue;
+    const next = toNonNegInt(target[k]) - delta;
+    if (next > 0) {
+      target[k] = next;
+    } else {
+      delete target[k];
+    }
+  }
+}
+
+function subtractByModelMap(target, source) {
+  if (!target || !source || typeof source !== 'object') return;
+  for (const [modelKey, val] of Object.entries(source)) {
+    if (!modelKey || !val || !target[modelKey]) continue;
+    const item = target[modelKey];
+    item.calls = Math.max(0, toNonNegInt(item.calls) - toNonNegInt(val.calls));
+    item.inputTokens = Math.max(0, toNonNegInt(item.inputTokens) - toNonNegInt(val.inputTokens));
+    item.cacheReadTokens = Math.max(0, toNonNegInt(item.cacheReadTokens) - toNonNegInt(val.cacheReadTokens));
+    item.outputTokens = Math.max(0, toNonNegInt(item.outputTokens) - toNonNegInt(val.outputTokens));
+    item.estimatedCostUsd = toNonNegFloat(
+      Math.max(0, (Number(item.estimatedCostUsd) || 0) - (Number(val.estimatedCostUsd) || 0)),
+      6
+    );
+    if (
+      item.calls <= 0 &&
+      item.inputTokens <= 0 &&
+      item.cacheReadTokens <= 0 &&
+      item.outputTokens <= 0 &&
+      item.estimatedCostUsd <= 0
+    ) {
+      delete target[modelKey];
+    }
+  }
+}
+
+function subtractConvSlicesFromBuckets(bucketMap, convId, prevConvState) {
+  if (!bucketMap || !prevConvState || !prevConvState.dailySlices) return;
+  for (const [dateKey, slice] of Object.entries(prevConvState.dailySlices)) {
+    const bucket = bucketMap[dateKey];
+    if (!bucket || !slice) continue;
+    bucket.calls = Math.max(0, toNonNegInt(bucket.calls) - toNonNegInt(slice.calls));
+    bucket.turnsCount = Math.max(0, toNonNegInt(bucket.turnsCount) - toNonNegInt(slice.turnsCount));
+    bucket.stepsCount = Math.max(0, toNonNegInt(bucket.stepsCount) - toNonNegInt(slice.stepsCount));
+    bucket.inputTokens = Math.max(0, toNonNegInt(bucket.inputTokens) - toNonNegInt(slice.inputTokens));
+    bucket.cacheReadTokens = Math.max(0, toNonNegInt(bucket.cacheReadTokens) - toNonNegInt(slice.cacheReadTokens));
+    bucket.outputTokens = Math.max(0, toNonNegInt(bucket.outputTokens) - toNonNegInt(slice.outputTokens));
+    bucket.thinkingTokens = Math.max(0, toNonNegInt(bucket.thinkingTokens) - toNonNegInt(slice.thinkingTokens));
+    bucket.answerTokens = Math.max(0, toNonNegInt(bucket.answerTokens) - toNonNegInt(slice.answerTokens));
+    bucket.estimatedCostUsd = toNonNegFloat(
+      Math.max(0, (Number(bucket.estimatedCostUsd) || 0) - (Number(slice.estimatedCostUsd) || 0)),
+      6
+    );
+    bucket.unexpectedDrops = Math.max(0, toNonNegInt(bucket.unexpectedDrops) - toNonNegInt(slice.unexpectedDrops));
+    bucket.unexpectedWasteUsd = toNonNegFloat(
+      Math.max(0, (Number(bucket.unexpectedWasteUsd) || 0) - (Number(slice.unexpectedWasteUsd) || 0)),
+      4
+    );
+    bucket.unpricedCalls = Math.max(0, toNonNegInt(bucket.unpricedCalls) - toNonNegInt(slice.unpricedCalls));
+    if (bucket.unpricedCalls === 0) {
+      bucket.unpricedModels = [];
+    }
+    bucket.activeDurationMs = toNonNegFloat(
+      Math.max(0, (Number(bucket.activeDurationMs) || 0) - (Number(slice.activeDurationMs) || 0)),
+      3
+    );
+    subtractByModelMap(bucket.byModel, slice.byModel);
+    if (bucket.byCategory && slice.byCategory) {
+      for (const catKey of BILLED_CATEGORY_KEYS) {
+        bucket.byCategory[catKey] = Math.max(
+          0,
+          toNonNegInt(bucket.byCategory[catKey]) - toNonNegInt(slice.byCategory[catKey])
+        );
+      }
+    }
+    subtractCountMap(bucket.skills, slice.skills);
+    subtractCountMap(bucket.tools, slice.tools);
+    subtractCountMap(bucket.commands, slice.commands);
+    if (convId && Array.isArray(bucket.sessions)) {
+      const idx = bucket.sessions.indexOf(convId);
+      if (idx >= 0) {
+        bucket.sessions.splice(idx, 1);
+      }
+    }
+    if (
+      bucket.calls === 0 &&
+      bucket.turnsCount === 0 &&
+      bucket.stepsCount === 0 &&
+      bucket.sessions.length === 0 &&
+      bucket.extraSessionsCount === 0
+    ) {
+      delete bucketMap[dateKey];
+    }
+  }
+}
+
 function createEmptyDailySlice() {
   return {
     calls: 0,
@@ -419,6 +518,7 @@ function sanitizeConversationRecord(convId, raw, cutoffDateKey) {
     isForked: Boolean(raw.isForked),
     forkParentConversationId: typeof raw.forkParentConversationId === 'string' ? raw.forkParentConversationId : '',
     forkCutoffStepIdx: Number.isInteger(raw.forkCutoffStepIdx) ? raw.forkCutoffStepIdx : -1,
+    forkMigrated: Boolean(raw.forkMigrated),
     postForkGenCount: toNonNegInt(raw.postForkGenCount),
     childCount: toNonNegInt(raw.childCount),
     lastGenIdx: Number.isInteger(raw.lastGenIdx) ? raw.lastGenIdx : -1,
@@ -1424,6 +1524,7 @@ function createEmptyConvState(convId) {
     isForked: false,
     forkParentConversationId: '',
     forkCutoffStepIdx: -1,
+    forkMigrated: false,
     postForkGenCount: 0,
     childCount: 0,
     lastGenIdx: -1,
@@ -1531,6 +1632,14 @@ export function scanContextLedgerOnce({
       });
       const bucketMap = state.dailyBuckets;
 
+      const summaryById = new Map();
+      const existingConvIds = Object.keys(state.conversations);
+      if (existingConvIds.length > 0) {
+        for (const s of readConversationSummaries({ appDataDir, conversationIds: existingConvIds })) {
+          summaryById.set(s.conversationId, s);
+        }
+      }
+
       const dirtyItems = [];
       for (const item of candidates) {
         if (dirtyItems.length >= limit) break;
@@ -1540,7 +1649,15 @@ export function scanContextLedgerOnce({
         const prevFp = existingConv ? existingConv.lastDbFingerprint : (prevWatermark ? prevWatermark.f : '');
         const hasHistory = Boolean(existingConv || prevWatermark);
         const isJustWritten = Math.abs(realNow - item.mtimeMs) <= RECENT_WRITE_GRACE_MS;
+        const existingSummary = existingConv ? (summaryById.get(item.convId) || null) : null;
+        const needsForkBackwash = Boolean(
+          existingConv &&
+          !existingConv.forkMigrated &&
+          existingConv.forkCutoffStepIdx < 0 &&
+          (existingConv.isForked || existingSummary?.isForked)
+        );
         const dbDirty =
+          needsForkBackwash ||
           !hasHistory ||
           item.mtimeMs > prevMtimeMs ||
           (prevFp ? item.fingerprint !== prevFp : item.walSize > 0) ||
@@ -1556,32 +1673,36 @@ export function scanContextLedgerOnce({
           transcriptSize = 0;
         }
         const prevOffset = existingConv ? existingConv.lastTranscriptOffset : (prevWatermark ? prevWatermark.t : 0);
-        const transcriptDirty = transcriptSize !== prevOffset;
+        const transcriptDirty = needsForkBackwash || transcriptSize !== prevOffset;
 
         if (!dbDirty && !transcriptDirty) {
           continue;
         }
 
-        dirtyItems.push({ item, existingConv, prevWatermark, dbDirty, transcriptDirty });
+        dirtyItems.push({ item, existingConv, prevWatermark, dbDirty, transcriptDirty, needsForkBackwash });
+      }
+
+      const missingSummaryIds = dirtyItems
+        .map((d) => d.item.convId)
+        .filter((id) => !summaryById.has(id));
+      if (missingSummaryIds.length > 0) {
+        for (const s of readConversationSummaries({ appDataDir, conversationIds: missingSummaryIds })) {
+          summaryById.set(s.conversationId, s);
+        }
       }
 
       const neededIds = [
         ...new Set([
           ...dirtyItems.map((d) => d.item.convId),
-          ...Object.keys(state.conversations)
+          ...existingConvIds
         ])
       ];
-      const summaryById = new Map();
       let childCountByParent = new Map();
       if (neededIds.length > 0) {
-        const summaries = readConversationSummaries({ appDataDir, conversationIds: neededIds });
-        for (const s of summaries) {
-          summaryById.set(s.conversationId, s);
-        }
         childCountByParent = readConversationChildCounts(neededIds, { appDataDir });
       }
 
-      for (const { item, existingConv, prevWatermark, dbDirty } of dirtyItems) {
+      for (const { item, existingConv, prevWatermark, dbDirty, needsForkBackwash } of dirtyItems) {
         scannedFiles += 1;
         let convState = existingConv;
         if (!convState) {
@@ -1598,6 +1719,31 @@ export function scanContextLedgerOnce({
         state.conversations[item.convId] = convState;
 
         const forkInfo = readConversationForkInfo(item.convId, { appDataDir });
+        const hasLegacyUnstrippedData = Boolean(
+          existingConv && (
+            existingConv.lastGenIdx >= 0 ||
+            existingConv.lastStepIdx >= 0 ||
+            existingConv.lastTranscriptOffset > 0 ||
+            existingConv.dbStepsCount > 0 ||
+            Object.keys(existingConv.dailySlices || {}).length > 0
+          )
+        );
+        const shouldResetLegacyFork = Boolean(
+          existingConv &&
+          !existingConv.forkMigrated &&
+          existingConv.forkCutoffStepIdx < 0 &&
+          forkInfo.isForked &&
+          forkInfo.inheritedCutoffStepIdx >= 0 &&
+          hasLegacyUnstrippedData
+        );
+        let effectiveDbDirty = dbDirty;
+        if (shouldResetLegacyFork) {
+          subtractConvSlicesFromBuckets(bucketMap, item.convId, existingConv);
+          convState = createEmptyConvState(item.convId);
+          state.conversations[item.convId] = convState;
+          effectiveDbDirty = true;
+          stateChanged = true;
+        }
         if (forkInfo.isForked) {
           if (!convState.isForked) {
             convState.isForked = true;
@@ -1611,6 +1757,13 @@ export function scanContextLedgerOnce({
             convState.forkCutoffStepIdx = forkInfo.inheritedCutoffStepIdx;
             stateChanged = true;
           }
+          if (!convState.forkMigrated) {
+            convState.forkMigrated = true;
+            stateChanged = true;
+          }
+        } else if (needsForkBackwash && !convState.forkMigrated) {
+          convState.forkMigrated = true;
+          stateChanged = true;
         }
 
         const summary = summaryById.get(item.convId) || null;
@@ -1621,7 +1774,7 @@ export function scanContextLedgerOnce({
         const stepTimestampMap = new Map();
         const stepDurationMap = new Map();
 
-        if (dbDirty) {
+        if (effectiveDbDirty) {
           const newSteps = readConversationSteps(item.convId, {
             appDataDir,
             afterIdx: convState.lastStepIdx
@@ -1694,7 +1847,7 @@ export function scanContextLedgerOnce({
         }
         newRecords += transcriptRes.records;
 
-        if (dbDirty) {
+        if (effectiveDbDirty) {
           const newGens = readConversationGenerations(item.convId, {
             appDataDir,
             afterIdx: convState.lastGenIdx
