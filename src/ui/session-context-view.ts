@@ -26,6 +26,7 @@ import type {
   PrefixSourceKind,
   PreviewDrawerRequest,
   SessionEventFlag,
+  SessionGuardContextSnapshot,
   SessionHistoryPart,
   SessionTabBadgeState,
   SessionTabId,
@@ -160,6 +161,24 @@ const EVENT_FILTER_DEFS: ReadonlyArray<{ key: EventFilterKey; label: string }> =
   { key: 'settings_change', label: '设置变更' },
   { key: 'prefix_change', label: '前缀变更' }
 ];
+
+const GUARD_SIGNAL_LABELS: Record<string, string> = {
+  command: '/ui-craft',
+  intent: '前端意图',
+  file_trail: '文件轨迹',
+  swarm_blueprint: 'Swarm 蓝图',
+  compaction: '压缩恢复'
+};
+
+const GUARD_MODE_LABELS: Record<string, string> = {
+  off: '已关闭',
+  guidance_only: '仅规范引导',
+  commit_only: '仅提交门禁',
+  stop_only: '仅 Stop 门禁',
+  audit_only: '仅静态扫描',
+  inject_only: '仅自动唤醒',
+  default: '默认开启'
+};
 
 type SvgIconName =
   | 'refresh'
@@ -966,6 +985,8 @@ export function mountSessionContextView(
 
   let contentMounted = false;
   const warnSlot = createEl(doc, 'div');
+  const guardSlot = createEl(doc, 'div', 'tg-ctx-slot-guard');
+  guardSlot.hidden = true;
   const ledgerSlot = createEl(doc, 'div', 'tg-ctx-bento-col tg-ctx-bento-ledger');
   const tokensStatSlot = createEl(doc, 'div', 'tg-ctx-bento-col');
   const timingStatSlot = createEl(doc, 'div', 'tg-ctx-bento-col');
@@ -1366,6 +1387,170 @@ export function mountSessionContextView(
     }
     card.appendChild(body);
     healthSlot.appendChild(card);
+  }
+
+  function createInlineEmptyState(text: string, onReset?: () => void): HTMLElement {
+    const box = createEl(doc, 'div', 'tg-ctx-inline-empty');
+    box.appendChild(createEl(doc, 'span', 'tg-ctx-inline-empty-text', text));
+    if (typeof onReset === 'function') {
+      const btn = createEl(
+        doc,
+        'button',
+        'tg-ctx-btn tg-ctx-btn-sm tg-ctx-btn-primary tg-ctx-empty-reset-btn',
+        '清除筛选'
+      );
+      btn.type = 'button';
+      btn.setAttribute('type', 'button');
+      btn.setAttribute('data-action', 'clear-filter');
+      btn.addEventListener('click', onReset);
+      box.appendChild(btn);
+    }
+    return box;
+  }
+
+  function renderGuardContext(): void {
+    clearElement(guardSlot);
+    const gc: SessionGuardContextSnapshot | null | undefined = sessionData?.guardContext;
+    if (!gc || !gc.hasAnyActiveSignal) {
+      guardSlot.hidden = true;
+      return;
+    }
+    guardSlot.hidden = false;
+
+    const wd = gc.windDownState;
+    const wdClass = wd?.active
+      ? (wd.level === 'hard_wind_down' ? 'is-hard' : (wd.level === 'soft_freeze' ? 'is-soft' : ''))
+      : '';
+    const card = createEl(doc, 'section', `tg-ctx-card tg-ctx-guard-card ${wdClass}`.trim());
+    card.setAttribute('data-tiangong-guard-card', 'true');
+
+    const head = createEl(doc, 'div', 'tg-ctx-card-head');
+    const titleWrap = createEl(doc, 'div', 'tg-ctx-card-title-wrap');
+    titleWrap.appendChild(createIconSpan(doc, 'shield'));
+    titleWrap.appendChild(createEl(doc, 'h3', 'tg-ctx-card-title', '生效守卫与按需注入'));
+    head.appendChild(titleWrap);
+
+    const headRight = createEl(doc, 'div', 'tg-ctx-guard-head-right');
+    if (wd?.active) {
+      const badgeCls = wd.level === 'hard_wind_down' ? 'is-danger' : 'is-warn';
+      const winParts: string[] = [];
+      if (wd.trigger5h) winParts.push('5h');
+      if (wd.triggerWeekly) winParts.push('周限额');
+      const winSuffix = winParts.length > 0 ? ` (${winParts.join('+')})` : '';
+      const resetSuffix = wd.resetTimeMs ? ` · 重置 ${formatTime(wd.resetTimeMs)}` : '';
+      const wdBadge = createEl(
+        doc,
+        'span',
+        `tg-ctx-badge ${badgeCls} tg-ctx-num tg-ctx-guard-winddown`,
+        `${wd.label || (wd.level === 'hard_wind_down' ? '低配额强收尾' : '低配额只收不发')}${winSuffix}${resetSuffix}`
+      );
+      if (wd.resetTimeMs) {
+        wdBadge.setAttribute('title', `预计重置时间：${formatDateTime(wd.resetTimeMs)}`);
+      }
+      headRight.appendChild(wdBadge);
+    }
+
+    if (gc.activeUiCraftPreset) {
+      const presetBadge = createEl(
+        doc,
+        'span',
+        'tg-ctx-badge is-primary tg-ctx-num',
+        `UI Preset: ${gc.activeUiCraftPreset}`
+      );
+      presetBadge.setAttribute('title', `当前激活 UI Craft Preset：${gc.activeUiCraftPreset}`);
+      headRight.appendChild(presetBadge);
+    }
+
+    if (gc.uiCraftMode && gc.uiCraftMode !== 'default') {
+      headRight.appendChild(
+        createEl(
+          doc,
+          'span',
+          'tg-ctx-badge is-warn tg-ctx-num',
+          `UI Craft: ${GUARD_MODE_LABELS[gc.uiCraftMode] || gc.uiCraftMode}`
+        )
+      );
+    }
+
+    if (headRight.childNodes.length > 0) {
+      head.appendChild(headRight);
+    }
+    card.appendChild(head);
+
+    const groups = createEl(doc, 'div', 'tg-ctx-guard-groups');
+    const appendGroup = (label: string, chips: HTMLElement[]) => {
+      if (chips.length === 0) return;
+      const row = createEl(doc, 'div', 'tg-ctx-guard-group');
+      row.appendChild(createEl(doc, 'span', 'tg-ctx-guard-group-label', label));
+      const lane = createEl(doc, 'div', 'tg-ctx-guard-chips');
+      for (const ch of chips) lane.appendChild(ch);
+      row.appendChild(lane);
+      groups.appendChild(row);
+    };
+
+    const injections = Array.isArray(gc.onDemandInjections) ? gc.onDemandInjections : [];
+    if (injections.length > 0) {
+      const injChips = injections.map((inj) => {
+        const parts: string[] = [inj.label || inj.channel];
+        if (inj.preset) parts.push(inj.preset);
+        if (inj.signal) parts.push(GUARD_SIGNAL_LABELS[inj.signal] || inj.signal);
+        if (inj.mode && !inj.preset) parts.push(GUARD_MODE_LABELS[inj.mode] || inj.mode);
+        if (typeof inj.compactionCount === 'number' && inj.compactionCount > 0) {
+          parts.push(`压缩#${inj.compactionCount}`);
+        }
+        const chip = createEl(
+          doc,
+          'span',
+          'tg-ctx-mini-chip tg-ctx-guard-chip is-primary tg-ctx-num',
+          parts.join(' · ')
+        );
+        chip.setAttribute('data-guard-channel', inj.channel);
+        const titleParts = [inj.detail];
+        if (inj.injectedAtMs) titleParts.push(`注入时间：${formatDateTime(inj.injectedAtMs)}`);
+        const titleText = titleParts.filter(Boolean).join(' · ');
+        if (titleText) chip.setAttribute('title', titleText);
+        return chip;
+      });
+      appendGroup('按需注入', injChips);
+    }
+
+    const overrides = Array.isArray(gc.nonDefaultOverrides) ? gc.nonDefaultOverrides : [];
+    if (overrides.length > 0) {
+      const ovChips = overrides.map((ov) => {
+        const modeText = GUARD_MODE_LABELS[ov.mode] || ov.mode;
+        const chip = createEl(
+          doc,
+          'span',
+          'tg-ctx-mini-chip tg-ctx-guard-chip is-warn tg-ctx-num',
+          `${ov.label}: ${modeText}`
+        );
+        chip.setAttribute('data-guard-override', ov.key);
+        if (ov.detail) chip.setAttribute('title', ov.detail);
+        return chip;
+      });
+      appendGroup('非默认覆写', ovChips);
+    }
+
+    const hatches = Array.isArray(gc.escapeHatches) ? gc.escapeHatches : [];
+    if (hatches.length > 0) {
+      const hatchChips = hatches.map((tag) => {
+        const chip = createEl(
+          doc,
+          'span',
+          'tg-ctx-mini-chip tg-ctx-guard-chip tg-ctx-mono is-escape',
+          tag
+        );
+        chip.setAttribute('data-guard-escape', tag);
+        chip.setAttribute('title', `本轮用户消息生效逃生口：${tag}`);
+        return chip;
+      });
+      appendGroup('逃生口', hatchChips);
+    }
+
+    if (groups.childNodes.length > 0) {
+      card.appendChild(groups);
+    }
+    guardSlot.appendChild(card);
   }
 
   /* --------------------------------------------------------------------------
@@ -3369,12 +3554,16 @@ export function mountSessionContextView(
       : events.filter((e) => e.type === eventFilter);
 
     if (filtered.length === 0) {
+      const isFiltered = events.length > 0 && eventFilter !== 'all';
       card.appendChild(
-        createEl(
-          doc,
-          'div',
-          'tg-ctx-inline-empty',
-          events.length === 0 ? '本会话暂无缓存重建或上下文异常事件' : '当前筛选条件下无匹配事件'
+        createInlineEmptyState(
+          events.length === 0 ? '本会话暂无缓存重建或上下文异常事件' : '当前筛选条件下无匹配事件',
+          isFiltered
+            ? () => {
+                eventFilter = 'all';
+                renderEvents();
+              }
+            : undefined
         )
       );
       eventsSlot.appendChild(card);
@@ -4303,12 +4492,19 @@ export function mountSessionContextView(
     }
 
     if (filteredSteps.length === 0 && filteredRemovedSteps.length === 0) {
+      const hasRawSteps = allSteps.length > 0 || removedSteps.length > 0;
+      const isFiltered = hasRawSteps && (assistantFilter !== 'all' || Boolean(queryLower));
       card.appendChild(
-        createEl(
-          doc,
-          'div',
-          'tg-ctx-inline-empty',
-          allSteps.length === 0 ? '该会话尚无步骤记录' : '当前筛选或搜索无匹配步骤'
+        createInlineEmptyState(
+          !hasRawSteps ? '该会话尚无步骤记录' : '当前筛选或搜索无匹配步骤',
+          isFiltered
+            ? () => {
+                assistantFilter = 'all';
+                browserSearchQuery = '';
+                searchInput.value = '';
+                renderBrowser();
+              }
+            : undefined
         )
       );
       browserSlot.appendChild(card);
@@ -4674,12 +4870,18 @@ export function mountSessionContextView(
     );
 
     if (filtered.length === 0) {
+      const isFiltered = allFiles.length > 0 && (fileFilter !== 'all' || Boolean(qLower));
       card.appendChild(
-        createEl(
-          doc,
-          'div',
-          'tg-ctx-inline-empty',
-          allFiles.length === 0 ? '暂无显式文件读写或搜索记录' : '当前筛选条件下无匹配文件'
+        createInlineEmptyState(
+          allFiles.length === 0 ? '暂无显式文件读写或搜索记录' : '当前筛选条件下无匹配文件',
+          isFiltered
+            ? () => {
+                fileFilter = 'all';
+                fileSearchQuery = '';
+                searchInput.value = '';
+                renderFileActivity();
+              }
+            : undefined
         )
       );
       filesSlot.appendChild(card);
@@ -5176,7 +5378,25 @@ export function mountSessionContextView(
       });
 
     if (filteredExecs.length === 0) {
-      rightCol.appendChild(createEl(doc, 'div', 'tg-ctx-inline-empty', '当前筛选条件下无命令执行记录'));
+      const isFiltered = indexedExecs.length > 0 && (
+        Boolean(selectedProgram) ||
+        commandStatusFilter !== 'all' ||
+        Boolean(qLower)
+      );
+      rightCol.appendChild(
+        createInlineEmptyState(
+          '当前筛选条件下无命令执行记录',
+          isFiltered
+            ? () => {
+                selectedProgram = null;
+                commandStatusFilter = 'all';
+                commandSearchQuery = '';
+                cmdSearch.value = '';
+                renderCommandActivity();
+              }
+            : undefined
+        )
+      );
     } else {
       for (const { ex, cmdKey } of filteredExecs) {
         const isCmdExpanded = expandedCommands.has(cmdKey);
@@ -5430,6 +5650,7 @@ export function mountSessionContextView(
     if (!contentMounted) {
       clearElement(bodySlot);
       bodySlot.appendChild(warnSlot);
+      bodySlot.appendChild(guardSlot);
 
       if (isCompactModal) {
         // 居中浮层精简模式（对齐 dsh-context ContextModal：仅当前上下文 + 上下文浏览器）
@@ -5485,6 +5706,7 @@ export function mountSessionContextView(
       );
     }
 
+    renderGuardContext();
     if (isCompactModal) {
       renderComposition();
       renderBrowser();

@@ -523,6 +523,7 @@
   min-inline-size: 0;
   min-block-size: 0;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 12px 14px;
   scrollbar-width: thin;
   scrollbar-color: var(--tg-scroll-thumb) transparent;
@@ -533,6 +534,7 @@
   border-radius: 8px;
   background: var(--tg-v-bg);
   overflow: auto;
+  overscroll-behavior: contain;
   max-inline-size: 100%;
 }
 
@@ -2244,12 +2246,26 @@
 }
 
 .tg-ctx-inline-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 10px;
   padding: 16px 12px;
   text-align: center;
   font-size: 12px;
   color: var(--tg-v-muted);
   border: 1px dashed var(--tg-v-border-soft);
   border-radius: 8px;
+}
+
+.tg-ctx-inline-empty-text {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.tg-ctx-empty-reset-btn {
+  flex: none;
 }
 
 /* Stats 增强：未定价说明、Timing Strip 与工具摘要卡片 */
@@ -3375,6 +3391,107 @@ mark.tg-ctx-find-mark.is-current {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+
+/* 生效守卫与按需注入紧凑 L2 卡片 */
+.tg-ctx-slot-guard[hidden] {
+  display: none;
+}
+
+.tg-ctx-guard-card {
+  border-inline-start: 2.5px solid var(--tg-v-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ctx-guard-card.is-soft {
+  border-inline-start-color: var(--tg-v-warning);
+}
+
+.tg-ctx-guard-card.is-hard {
+  border-inline-start-color: var(--tg-v-error);
+}
+
+.tg-ctx-guard-head-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-inline-size: 0;
+}
+
+.tg-ctx-guard-groups {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px 14px;
+  min-inline-size: 0;
+}
+
+.tg-ctx-guard-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.tg-ctx-guard-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tg-v-muted);
+  white-space: nowrap;
+}
+
+.tg-ctx-guard-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.tg-ctx-mini-chip.tg-ctx-guard-chip {
+  white-space: normal;
+  flex: 0 1 auto;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+  padding: 2px 7px;
+  border: 0.5px solid var(--tg-v-border);
+  font-variant-numeric: tabular-nums;
+}
+
+.tg-ctx-mini-chip.tg-ctx-guard-chip.is-primary {
+  border-color: color-mix(in srgb, var(--tg-v-primary) 42%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-v-primary) 9%, var(--tg-v-bg));
+  color: var(--tg-v-primary);
+}
+
+.tg-ctx-mini-chip.tg-ctx-guard-chip.is-warn {
+  border-color: color-mix(in srgb, var(--tg-v-warning) 48%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-v-warning) 10%, var(--tg-v-bg));
+  color: var(--tg-v-warning);
+}
+
+.tg-ctx-mini-chip.tg-ctx-guard-chip.is-danger {
+  border-color: color-mix(in srgb, var(--tg-v-error) 50%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-v-error) 10%, var(--tg-v-bg));
+  color: var(--tg-v-error);
+}
+
+.tg-ctx-mini-chip.tg-ctx-guard-chip.is-escape {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--tg-tone-amber) 52%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-tone-amber) 9%, var(--tg-v-bg));
+  color: var(--tg-v-fg);
+}
+
+@container tg-ctx (width < 560px) {
+  .tg-ctx-guard-groups {
+    flex-direction: column;
+    gap: 5px;
+  }
 }
 
 /* Row 1 左 75% 账本卡 */
@@ -6059,6 +6176,7 @@ mark.tg-ctx-find-mark.is-current {
   background: var(--tg-v-card);
   max-block-size: 240px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .tg-ctx-agent-empty {
@@ -6122,6 +6240,7 @@ mark.tg-ctx-find-mark.is-current {
   word-break: break-word;
   max-block-size: 160px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .tg-ctx-agent-msg-time {

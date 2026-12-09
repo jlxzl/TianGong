@@ -85,6 +85,7 @@ function createSessionTabsMockDom({
       this.checked = false;
       this.disabled = false;
       this.hidden = false;
+      this.inert = false;
       this.type = '';
       this.placeholder = '';
       this.title = '';
@@ -95,6 +96,8 @@ function createSessionTabsMockDom({
       this.clientHeight = 300;
       this._textContent = '';
       this.shadowRoot = null;
+      this.activeElement = null;
+      this.focusCalls = 0;
       this.ownerDocument = null;
       this.dataset = new Proxy({}, {
         get: (_t, prop) => {
@@ -192,11 +195,13 @@ function createSessionTabsMockDom({
       if (k === 'placeholder') this.placeholder = String(v);
       if (k === 'disabled') this.disabled = true;
       if (k === 'hidden') this.hidden = true;
+      if (k === 'inert') this.inert = true;
     }
     removeAttribute(k) {
       this.attributes.delete(k);
       if (k === 'disabled') this.disabled = false;
       if (k === 'hidden') this.hidden = false;
+      if (k === 'inert') this.inert = false;
     }
     hasAttribute(k) {
       return this.attributes.has(k);
@@ -215,11 +220,61 @@ function createSessionTabsMockDom({
       const sr = new MockNode('#SHADOW');
       sr.host = this;
       sr.ownerDocument = documentObj;
+      sr.activeElement = null;
       sr.getElementById = (id) => sr.querySelector(`#${id}`);
       this.shadowRoot = sr;
       return sr;
     }
-    focus() {}
+    focus() {
+      if (!this.isConnected || this.disabled) return;
+      let cur = this;
+      while (cur) {
+        if (cur.hidden || cur.inert || cur.style?.display === 'none' || cur.style?.visibility === 'hidden') {
+          return;
+        }
+        if (cur !== this && cur.tagName === 'FIELDSET' && cur.disabled) {
+          return;
+        }
+        cur = cur.parentNode || cur.host || null;
+      }
+      this.focusCalls += 1;
+      if (!documentObj) return;
+      let prev = documentObj._activeElement || null;
+      const seen = new Set();
+      while (prev && prev.shadowRoot && !seen.has(prev)) {
+        seen.add(prev);
+        const sr = prev.shadowRoot;
+        prev = sr.activeElement || null;
+        sr.activeElement = null;
+      }
+      let node = this;
+      while (node) {
+        let root = node;
+        while (root && root.parentNode) {
+          root = root.parentNode;
+        }
+        if (root && root.tagName === '#SHADOW' && root.host) {
+          root.activeElement = node;
+          node = root.host;
+          continue;
+        }
+        documentObj._activeElement = node;
+        break;
+      }
+    }
+    blur() {
+      if (!documentObj) return;
+      let root = this;
+      while (root && root.parentNode) {
+        root = root.parentNode;
+      }
+      if (root && root.tagName === '#SHADOW' && root.activeElement === this) {
+        root.activeElement = null;
+      }
+      if (documentObj._activeElement === this) {
+        documentObj._activeElement = body;
+      }
+    }
     select() {}
     scrollIntoView() {}
     getBoundingClientRect() {
@@ -502,6 +557,21 @@ function createSessionTabsMockDom({
     head,
     body,
     documentElement,
+    _activeElement: body,
+    get activeElement() {
+      if (
+        this._activeElement &&
+        this._activeElement !== body &&
+        this._activeElement !== documentElement &&
+        !this._activeElement.isConnected
+      ) {
+        this._activeElement = body;
+      }
+      return this._activeElement;
+    },
+    set activeElement(v) {
+      this._activeElement = v;
+    },
     createElement: (tag) => {
       const n = new MockNode(tag);
       n.ownerDocument = documentObj;
@@ -883,6 +953,21 @@ test('静态安全门禁：session-tabs.js / session-context-view.ts / session-f
     styleMatch[1],
     /\.tg-ctx-ovcard-quick-btn:focus-visible[\s\S]*outline:/,
     'TABBAR_STYLE_CSS 必须为交互按钮提供 :focus-visible 焦点环'
+  );
+  assert.match(
+    tabsSrc,
+    /\.tg-views-main\s*\{[^}]*overscroll-behavior:\s*contain;/,
+    'session-tabs.js FALLBACK_SHADOW_CSS .tg-views-main 必须包含 overscroll-behavior: contain'
+  );
+  assert.match(
+    tabsSrc,
+    /\.tg-drawer-body\s*\{[^}]*overscroll-behavior:\s*contain;/,
+    'session-tabs.js FALLBACK_SHADOW_CSS .tg-drawer-body 必须包含 overscroll-behavior: contain'
+  );
+  assert.match(
+    styleMatch[1],
+    /@media\s*\(\s*max-width:\s*640px\s*\)\s*\{[\s\S]*?\.tg-ctx-tabbar\s*\{[\s\S]*?\.tg-ctx-tab-btn\s*\{[\s\S]*?\.tg-ctx-tab-icon\s*\{[^}]*display:\s*none;[\s\S]*?\.tg-ctx-badge\s*\{/,
+    'TABBAR_STYLE_CSS 必须在 @media (max-width: 640px) 中提供窄屏紧凑自适应规则'
   );
 
   const buildSrc = readFileSync(new URL('../scripts/build.mjs', import.meta.url), 'utf8');
@@ -3971,6 +4056,545 @@ test('v2.38.0 适配: 对话快捷按钮挂到时间后方、流式等待不占�
     dom.body.setAttribute('data-theme', 'dark');
     sandbox.__tiangongNative.refresh();
     assert.equal(overlay.getAttribute('data-theme'), 'dark');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('弹层/抽屉焦点归还（1）：ContextModal 单级归还、多层 Shadow DOM 触发源、重复打开不覆写与搜索框保焦', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-focus-modal', withTitlebarAnchor: true, withOverviewHost: true });
+
+  const composerCard = dom.documentObj.createElement('div');
+  composerCard.className = 'surface-composer-card';
+  dom.composer.remove();
+  composerCard.appendChild(dom.composer);
+  dom.chatPane.appendChild(composerCard);
+
+  // 构造双层嵌套 Shadow DOM 外部触发器：outerHost -> outerShadow -> innerHost -> innerShadow -> shadowTriggerBtn
+  const outerHost = dom.documentObj.createElement('div');
+  const outerShadow = outerHost.attachShadow({ mode: 'open' });
+  const innerHost = dom.documentObj.createElement('div');
+  const innerShadow = innerHost.attachShadow({ mode: 'open' });
+  const shadowTriggerBtn = dom.documentObj.createElement('button');
+  shadowTriggerBtn.type = 'button';
+  shadowTriggerBtn.textContent = 'Shadow 触发按钮';
+  innerShadow.appendChild(shadowTriggerBtn);
+  outerShadow.appendChild(innerHost);
+  dom.body.appendChild(outerHost);
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') return createPhase4RichSessionResponse(msg.params.conversationId);
+    return undefined;
+  });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+
+    // 1. Light DOM 外部触发按钮打开 -> 关闭后精准归还；重复调用 openContextModal 不覆写原外部触发器
+    const triggerBtn = composerCard.querySelector('.tg-ctx-modal-trigger');
+    assert.ok(triggerBtn);
+    triggerBtn.focus();
+    assert.equal(dom.documentObj.activeElement, triggerBtn);
+    triggerBtn.click();
+
+    const modalHost1 = await waitFor(() => dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'));
+    const modalDialog1 = modalHost1.shadowRoot.querySelector('.tg-ctx-modal-dialog');
+    assert.equal(dom.documentObj.activeElement, modalHost1);
+    assert.equal(modalHost1.shadowRoot.activeElement, modalDialog1, '打开 ContextModal 时初始焦点应平稳移入弹窗容器');
+
+    await waitFor(() => modalHost1.shadowRoot.querySelector('input[type="search"]') !== null);
+    const searchInput = modalHost1.shadowRoot.querySelector('input[type="search"]');
+    searchInput.focus();
+    assert.equal(modalHost1.shadowRoot.activeElement, searchInput);
+
+    // 重复调用同模式 openContextModal 与升级 fullView 模式均不得破坏搜索框焦点，也不得覆写原外部触发元素
+    ctrl.openContextModal();
+    assert.equal(modalHost1.shadowRoot.activeElement, searchInput, '重复调用同模式 openContextModal 不得抢走搜索框焦点');
+    ctrl.openContextModal({ fullView: true });
+    const modalHost1Upgraded = dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]');
+    assert.ok(modalHost1Upgraded);
+    ctrl.closeContextModal();
+    assert.equal(dom.documentObj.activeElement, triggerBtn, '升级 fullView 后关闭仍应将焦点归还至最初的外部触发元素');
+
+    // 2. 双层 Shadow DOM 触发源：openContextModal -> 点击关闭按钮 -> 精确穿透回到 innerShadow 内的 shadowTriggerBtn
+    shadowTriggerBtn.focus();
+    assert.equal(dom.documentObj.activeElement, outerHost);
+    assert.equal(outerShadow.activeElement, innerHost);
+    assert.equal(innerShadow.activeElement, shadowTriggerBtn);
+
+    ctrl.openContextModal();
+    const modalHost2 = await waitFor(() => dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'));
+    assert.equal(dom.documentObj.activeElement, modalHost2);
+
+    const closeModalBtn = modalHost2.shadowRoot.querySelector('[data-tg-ctx-modal-action="close"]');
+    assert.ok(closeModalBtn);
+    closeModalBtn.click();
+    assert.equal(ctrl.getState().modalOpen, false);
+    assert.equal(dom.documentObj.activeElement, outerHost);
+    assert.equal(outerShadow.activeElement, innerHost);
+    assert.equal(innerShadow.activeElement, shadowTriggerBtn, '关闭 ContextModal 后应穿透归还焦点至 Shadow DOM 原触发按钮');
+
+    // 3. 遮罩点击与 Escape 关闭同样精准归还焦点
+    shadowTriggerBtn.focus();
+    ctrl.openContextModal();
+    const modalHost3 = await waitFor(() => dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'));
+    const backdrop3 = modalHost3.shadowRoot.querySelector('.tg-ctx-modal-backdrop');
+    for (const fn of backdrop3.listeners.get('click') || []) fn({ target: backdrop3 });
+    assert.equal(innerShadow.activeElement, shadowTriggerBtn, '点击遮罩关闭 ContextModal 后应归还焦点');
+
+    dom.composer.focus();
+    ctrl.openContextModal();
+    assert.notEqual(dom.documentObj.activeElement, dom.composer);
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    }
+    assert.equal(ctrl.getState().modalOpen, false);
+    assert.equal(dom.documentObj.activeElement, dom.composer, '按 Escape 关闭 ContextModal 后应归还焦点至输入框');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('弹层/抽屉焦点归还（2）：ContextModal 嵌套 Modal 预览抽屉两级精准归还与独立 Overlay 抽屉归还', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-focus-nested', withTitlebarAnchor: true, withOverviewHost: true });
+
+  const externalBtn = dom.documentObj.createElement('button');
+  externalBtn.type = 'button';
+  externalBtn.textContent = '外部入口按钮';
+  dom.body.appendChild(externalBtn);
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') return createPhase4RichSessionResponse(msg.params.conversationId);
+    if (msg.method === 'insights.previewFile') {
+      return {
+        schemaVersion: 1,
+        ok: true,
+        path: 'D:/Demo Workspace/src/a.ts',
+        displayPath: 'src/a.ts',
+        name: 'a.ts',
+        kind: 'code',
+        language: 'typescript',
+        mimeType: 'text/plain',
+        bytes: 28,
+        lineCount: 1,
+        truncated: false,
+        content: 'export const a = 1;'
+      };
+    }
+    return undefined;
+  });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+
+    // 场景 A：openContextModal -> openPreviewDrawer('modal') -> closeModalPreviewDrawer -> closeContextModal 两级精准归还
+    externalBtn.focus();
+    assert.equal(dom.documentObj.activeElement, externalBtn);
+
+    ctrl.openContextModal({ fullView: true });
+    const modalHost = await waitFor(() => dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'));
+    await waitFor(() => [...modalHost.shadowRoot.querySelectorAll('button')].some((b) => b.textContent === '预览'));
+
+    const modalFileBtn = [...modalHost.shadowRoot.querySelectorAll('button')].find((b) => b.textContent === '预览');
+    assert.ok(modalFileBtn, 'ContextModal 内应渲染真实文件预览按钮');
+    modalFileBtn.focus();
+    assert.equal(modalHost.shadowRoot.activeElement, modalFileBtn);
+
+    modalFileBtn.click();
+    const modalDrawer = modalHost.shadowRoot.querySelector('.tg-drawer');
+    assert.equal(modalDrawer.classList.contains('is-open'), true);
+    assert.equal(modalHost.shadowRoot.activeElement, modalDrawer, '打开 Modal 内嵌抽屉后初始焦点应进入抽屉容器');
+
+    await waitFor(() => modalDrawer.querySelector('.tg-drawer-line') !== null);
+
+    // 用 closeModalPreviewDrawer 关闭第一级抽屉：焦点必须精确回到 modalFileBtn，且不破坏外层 externalBtn 槽位
+    ctrl.closeModalPreviewDrawer();
+    assert.equal(modalDrawer.classList.contains('is-open'), false);
+    assert.equal(ctrl.getState().modalOpen, true);
+    assert.equal(modalHost.shadowRoot.activeElement, modalFileBtn, '关闭 Modal 抽屉后应将焦点归还至弹窗内原触发按钮');
+
+    // 再次从 modalFileBtn 打开并通过 Escape 逐级关闭验证两级归还
+    modalFileBtn.click();
+    assert.equal(modalHost.shadowRoot.activeElement, modalDrawer);
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    }
+    assert.equal(modalDrawer.classList.contains('is-open'), false);
+    assert.equal(modalHost.shadowRoot.activeElement, modalFileBtn, '首次 Escape 关闭内嵌抽屉后焦点归还 modalFileBtn');
+
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    }
+    assert.equal(ctrl.getState().modalOpen, false);
+    assert.equal(dom.documentObj.activeElement, externalBtn, '第二次 Escape 关闭 ContextModal 后焦点归还至外部触发元素');
+
+    // 场景 B：独立 overlay 模式 openPreviewDrawer -> closeOverlayDrawer 焦点归还
+    ctrl.setActiveTab('context');
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    assert.ok(overlay && overlay.shadowRoot);
+    await waitFor(() => [...overlay.shadowRoot.querySelectorAll('button')].some((b) => b.textContent === '预览'));
+
+    const overlayFileBtn = [...overlay.shadowRoot.querySelectorAll('button')].find((b) => b.textContent === '预览');
+    assert.ok(overlayFileBtn);
+    overlayFileBtn.focus();
+    assert.equal(overlay.shadowRoot.activeElement, overlayFileBtn);
+
+    overlayFileBtn.click();
+    const overlayDrawer = overlay.shadowRoot.querySelector('.tg-drawer');
+    assert.equal(overlayDrawer.classList.contains('is-open'), true);
+    assert.equal(overlay.shadowRoot.activeElement, overlayDrawer, '打开独立 Overlay 抽屉后焦点应进入抽屉容器');
+
+    await waitFor(() => overlayDrawer.querySelector('.tg-drawer-line') !== null);
+    ctrl.closeOverlayDrawer();
+    assert.equal(overlayDrawer.classList.contains('is-open'), false);
+    assert.equal(dom.documentObj.activeElement, overlay);
+    assert.equal(overlay.shadowRoot.activeElement, overlayFileBtn, 'closeOverlayDrawer 后应将焦点精准归还至 overlay 内原触发按钮');
+
+    // 通过抽屉关闭按钮点击同样归还焦点
+    overlayFileBtn.focus();
+    overlayFileBtn.click();
+    await waitFor(() => overlayDrawer.querySelector('.tg-drawer-close') !== null);
+    overlayDrawer.querySelector('.tg-drawer-close').click();
+    assert.equal(overlay.shadowRoot.activeElement, overlayFileBtn, '点击 Overlay 抽屉关闭按钮后应归还焦点');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('弹层/抽屉焦点安全降级与顶层 <dialog open> 让权不抢焦点', async () => {
+  const bundled = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-focus-guard', withTitlebarAnchor: true, withOverviewHost: true });
+
+  const { sandbox } = runSandbox(dom, bundled, (msg) => {
+    if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true, globalEnabled: true } };
+    if (msg.method === 'servers.list') return { workspaceRoot: 'D:/Demo Workspace', servers: [], detected: [], otherRunning: [] };
+    if (msg.method === 'insights.sessionOverviewCard') return createPhase4OverviewCardResponse(msg.params.conversationId);
+    if (msg.method === 'insights.session') return createPhase4RichSessionResponse(msg.params.conversationId);
+    if (msg.method === 'insights.previewFile') {
+      return {
+        schemaVersion: 1,
+        ok: true,
+        path: 'D:/Demo Workspace/src/a.ts',
+        displayPath: 'src/a.ts',
+        name: 'a.ts',
+        kind: 'code',
+        language: 'typescript',
+        mimeType: 'text/plain',
+        bytes: 16,
+        lineCount: 1,
+        truncated: false,
+        content: 'const x = 1;'
+      };
+    }
+    return undefined;
+  });
+
+  try {
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+
+    // 1. 触发元素已从 DOM 卸载（isConnected=false）或不可用（disabled/hidden/inert）时的安全降级
+    const ephemeralBtn = dom.documentObj.createElement('button');
+    ephemeralBtn.type = 'button';
+    dom.body.appendChild(ephemeralBtn);
+    ephemeralBtn.focus();
+    const callsBeforeRemove = ephemeralBtn.focusCalls;
+    ctrl.openContextModal();
+    ephemeralBtn.remove();
+    assert.equal(ephemeralBtn.isConnected, false);
+    assert.doesNotThrow(() => ctrl.closeContextModal());
+    assert.equal(ephemeralBtn.focusCalls, callsBeforeRemove, '原触发元素已卸载时不得调用其 focus()');
+    assert.equal(dom.documentObj.activeElement, dom.body);
+
+    const inertWrap = dom.documentObj.createElement('div');
+    const inertBtn = dom.documentObj.createElement('button');
+    inertBtn.type = 'button';
+    inertWrap.appendChild(inertBtn);
+    dom.body.appendChild(inertWrap);
+    inertBtn.focus();
+    const inertCallsBefore = inertBtn.focusCalls;
+    ctrl.openContextModal();
+    inertWrap.setAttribute('inert', '');
+    ctrl.closeContextModal();
+    assert.equal(inertBtn.focusCalls, inertCallsBefore, '触发元素祖先处于 inert 态时不得调用 focus()');
+
+    // disabled 态同样不得强行 focus()
+    inertWrap.removeAttribute('inert');
+    inertBtn.focus();
+    const disabledCallsBefore = inertBtn.focusCalls;
+    ctrl.openContextModal();
+    inertBtn.disabled = true;
+    ctrl.closeContextModal();
+    assert.equal(inertBtn.focusCalls, disabledCallsBefore, '触发元素处于 disabled 态时不得调用 focus()');
+    inertBtn.disabled = false;
+
+    // 2. Modal 内嵌套触发源卸载时：不调用已卸载节点 focus()，焦点安全停留于弹窗容器
+    inertBtn.focus();
+    ctrl.openContextModal({ fullView: true });
+    const modalHost = await waitFor(() => dom.body.querySelector('[data-tiangong-root="session-ctx-modal"]'));
+    const modalDialog = modalHost.shadowRoot.querySelector('.tg-ctx-modal-dialog');
+    await waitFor(() => [...modalHost.shadowRoot.querySelectorAll('button')].some((b) => b.textContent === '预览'));
+    const modalInnerBtn = [...modalHost.shadowRoot.querySelectorAll('button')].find((b) => b.textContent === '预览');
+    modalInnerBtn.focus();
+    const innerCallsBefore = modalInnerBtn.focusCalls;
+    ctrl.openPreviewDrawer({ kind: 'file', title: 'a.ts', conversationId: 'conv-focus-guard', filePath: 'src/a.ts' }, 'modal');
+    modalInnerBtn.remove();
+    assert.equal(modalInnerBtn.isConnected, false);
+    ctrl.closeModalPreviewDrawer();
+    assert.equal(modalInnerBtn.focusCalls, innerCallsBefore, 'Modal 内嵌套触发源卸载后关闭抽屉不得调用其 focus()');
+    assert.equal(modalHost.shadowRoot.activeElement, modalDialog, '嵌套触发源卸载后焦点应安全回落到仍开启的 ContextModal 容器');
+
+    // 3. 顶层 <dialog open>（release-notes-modal ShadowRoot 内更新说明弹窗）打开时：捕获期 Escape 与关闭均不抢焦点
+    const rnHost = dom.documentObj.createElement('div');
+    rnHost.setAttribute('data-tiangong-root', 'release-notes-modal');
+    const rnShadow = rnHost.attachShadow({ mode: 'open' });
+    const rnDialog = dom.documentObj.createElement('dialog');
+    rnDialog.setAttribute('open', '');
+    rnDialog.open = true;
+    rnShadow.appendChild(rnDialog);
+    dom.body.appendChild(rnHost);
+    rnDialog.focus();
+    assert.equal(dom.documentObj.activeElement, rnHost);
+    assert.equal(rnShadow.activeElement, rnDialog);
+
+    let prevented = 0;
+    let stopped = 0;
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({
+        key: 'Escape',
+        preventDefault() { prevented += 1; },
+        stopPropagation() { stopped += 1; }
+      });
+    }
+    assert.equal(prevented, 0, '顶层更新说明 <dialog open> 打开时捕获期 Escape 不得 preventDefault');
+    assert.equal(stopped, 0, '顶层更新说明 <dialog open> 打开时捕获期 Escape 不得 stopPropagation');
+    assert.equal(ctrl.getState().modalOpen, true, 'Escape 让权期间不得关闭下层 ContextModal');
+
+    let shortcutStopped = 0;
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({
+        key: 'k',
+        ctrlKey: true,
+        altKey: true,
+        shiftKey: false,
+        metaKey: false,
+        preventDefault() { shortcutStopped += 1; },
+        stopPropagation() { shortcutStopped += 1; }
+      });
+    }
+    assert.equal(shortcutStopped, 0, '顶层 <dialog open> 打开时全局快捷键 Ctrl+Alt+K 同样必须让权');
+    assert.equal(ctrl.getState().modalOpen, true);
+
+    // 顶层 <dialog open> 打开时通过外部 API 关闭 ContextModal，严禁从 <dialog open> 强抢焦点
+    const inertCallsDuringDialog = inertBtn.focusCalls;
+    ctrl.closeContextModal();
+    assert.equal(ctrl.getState().modalOpen, false);
+    assert.equal(inertBtn.focusCalls, inertCallsDuringDialog, '顶层 <dialog open> 开启时关闭 ContextModal 严禁强抢焦点');
+    assert.equal(dom.documentObj.activeElement, rnHost);
+    assert.equal(rnShadow.activeElement, rnDialog);
+
+    // 关闭顶层更新说明弹窗并挂载 sidebar-panel（panel-overlay ShadowRoot 内 <dialog open>）与 direct <dialog open> 同样让权且不抢焦点
+    rnHost.remove();
+
+    ctrl.setActiveTab('context');
+    const overlay = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    await waitFor(() => [...overlay.shadowRoot.querySelectorAll('button')].some((b) => b.textContent === '预览'));
+    const ovBtn = [...overlay.shadowRoot.querySelectorAll('button')].find((b) => b.textContent === '预览');
+    ovBtn.focus();
+    const ovCallsBefore = ovBtn.focusCalls;
+    ovBtn.click();
+    const ovDrawer = overlay.shadowRoot.querySelector('.tg-drawer');
+    assert.equal(ovDrawer.classList.contains('is-open'), true);
+
+    const panelHost = dom.documentObj.createElement('div');
+    panelHost.setAttribute('data-tiangong-root', 'panel-overlay');
+    const panelShadow = panelHost.attachShadow({ mode: 'open' });
+    const panelDialog = dom.documentObj.createElement('dialog');
+    panelDialog.open = true;
+    panelShadow.appendChild(panelDialog);
+    dom.body.appendChild(panelHost);
+    panelDialog.focus();
+
+    let panelPrevented = 0;
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'Escape', preventDefault() { panelPrevented += 1; }, stopPropagation() {} });
+    }
+    assert.equal(panelPrevented, 0, 'panel-overlay ShadowRoot 内 <dialog open> 存在时捕获期 Escape 必须让权');
+    assert.equal(ovDrawer.classList.contains('is-open'), true);
+
+    ctrl.closeOverlayDrawer();
+    assert.equal(ovDrawer.classList.contains('is-open'), false);
+    assert.equal(ovBtn.focusCalls, ovCallsBefore, '顶层 <dialog open> 打开时关闭 Overlay 抽屉严禁强抢焦点');
+    assert.equal(dom.documentObj.activeElement, panelHost);
+    assert.equal(panelShadow.activeElement, panelDialog);
+
+    // 卸载 panel-overlay 后测试直接挂在 document.body 的原生 <dialog open> 让权；关闭后恢复正常 Escape
+    panelHost.remove();
+    ovBtn.focus();
+    ovBtn.click();
+    assert.equal(ovDrawer.classList.contains('is-open'), true);
+
+    const directDlg = dom.documentObj.createElement('dialog');
+    directDlg.setAttribute('open', '');
+    dom.body.appendChild(directDlg);
+    directDlg.focus();
+    let directStopped = 0;
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'Escape', preventDefault() {}, stopPropagation() { directStopped += 1; } });
+    }
+    assert.equal(directStopped, 0, 'light DOM 原生 <dialog open> 存在时捕获期 Escape 必须让权');
+    assert.equal(ovDrawer.classList.contains('is-open'), true);
+
+    directDlg.remove();
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    }
+    assert.equal(ovDrawer.classList.contains('is-open'), false, '顶层 <dialog open> 关闭后 Escape 应恢复关闭抽屉并归还焦点');
+    assert.equal(overlay.shadowRoot.activeElement, ovBtn);
+
+    // 4. 非用户主动关闭路径（contextPlacement='hide' / setActiveTab('context')）禁止跨区强抢键盘焦点
+    ctrl.setActiveTab('chat');
+    const nonUserTrigger = dom.documentObj.createElement('button');
+    nonUserTrigger.type = 'button';
+    dom.body.appendChild(nonUserTrigger);
+    nonUserTrigger.focus();
+    ctrl.openContextModal();
+    assert.equal(ctrl.getState().modalOpen, true);
+
+    const settingsSelect = dom.documentObj.createElement('select');
+    dom.body.appendChild(settingsSelect);
+    settingsSelect.focus();
+    const callsBeforeHide = nonUserTrigger.focusCalls;
+
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: {
+        enabled: true,
+        globalEnabled: true,
+        insights: { enabled: true, contextPlacement: 'hide' }
+      }
+    });
+    assert.equal(ctrl.getState().modalOpen, false, 'contextPlacement=hide 设置更新应自动关闭 ContextModal');
+    assert.equal(nonUserTrigger.focusCalls, callsBeforeHide, '设置更新关闭 ContextModal 严禁把焦点抢回原触发按钮');
+    assert.equal(dom.documentObj.activeElement, settingsSelect, '设置更新关闭 ContextModal 时焦点必须留在设置页 <select>');
+
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: {
+        enabled: true,
+        globalEnabled: true,
+        insights: { enabled: true, contextPlacement: 'all' }
+      }
+    });
+    nonUserTrigger.focus();
+    ctrl.openContextModal();
+    assert.equal(ctrl.getState().modalOpen, true);
+    const callsBeforeTabSwitch = nonUserTrigger.focusCalls;
+    ctrl.setActiveTab('context');
+    assert.equal(ctrl.getState().modalOpen, false);
+    assert.equal(ctrl.getState().tab, 'context');
+    assert.equal(nonUserTrigger.focusCalls, callsBeforeTabSwitch, '切到 context 页签隐式关闭 ContextModal 时不得向原外部触发按钮归还焦点');
+
+    // 5. Major-3: 无 <dialog open> 的纯 panel-overlay 覆层打开且底层 overlay 抽屉打开时，捕获期 Escape 与 Ctrl+Alt+K 均必须让权、closeOverlayDrawer 不跨区强抢焦点
+    ctrl.setActiveTab('context');
+    const ov2 = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    await waitFor(() => [...ov2.shadowRoot.querySelectorAll('button')].some((b) => b.textContent === '预览'));
+    const ovBtn2 = [...ov2.shadowRoot.querySelectorAll('button')].find((b) => b.textContent === '预览');
+    ovBtn2.focus();
+    ovBtn2.click();
+    const ovDrawer2 = ov2.shadowRoot.querySelector('.tg-drawer');
+    assert.equal(ovDrawer2.classList.contains('is-open'), true);
+    assert.equal(ctrl.getState().modalOpen, false);
+
+    const purePanelHost = dom.documentObj.createElement('div');
+    purePanelHost.setAttribute('data-tiangong-root', 'panel-overlay');
+    const purePanelShadow = purePanelHost.attachShadow({ mode: 'open' });
+    const panelFocusBtn = dom.documentObj.createElement('button');
+    panelFocusBtn.type = 'button';
+    purePanelShadow.appendChild(panelFocusBtn);
+    dom.body.appendChild(purePanelHost);
+    panelFocusBtn.focus();
+    assert.equal(dom.documentObj.activeElement, purePanelHost);
+    assert.equal(purePanelShadow.activeElement, panelFocusBtn);
+
+    let purePanelEscPrevented = 0;
+    let purePanelEscStopped = 0;
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({
+        key: 'Escape',
+        preventDefault() { purePanelEscPrevented += 1; },
+        stopPropagation() { purePanelEscStopped += 1; }
+      });
+    }
+    assert.equal(purePanelEscPrevented, 0, 'panel-overlay 打开时捕获期 Escape 不得 preventDefault');
+    assert.equal(purePanelEscStopped, 0, 'panel-overlay 打开时捕获期 Escape 不得 stopPropagation');
+    assert.equal(ovDrawer2.classList.contains('is-open'), true, 'panel-overlay 让权期间底层 overlay 抽屉必须保持打开');
+    assert.equal(dom.documentObj.activeElement, purePanelHost);
+    assert.equal(purePanelShadow.activeElement, panelFocusBtn, '焦点必须继续留在 panel-overlay 内');
+    assert.equal(ctrl.getState().modalOpen, false);
+
+    let purePanelShortcutTriggered = 0;
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({
+        key: 'k',
+        ctrlKey: true,
+        altKey: true,
+        shiftKey: false,
+        metaKey: false,
+        preventDefault() { purePanelShortcutTriggered += 1; },
+        stopPropagation() { purePanelShortcutTriggered += 1; }
+      });
+    }
+    assert.equal(purePanelShortcutTriggered, 0, 'panel-overlay 打开且 !modalOpen 时全局快捷键 Ctrl+Alt+K 必须让权');
+    assert.equal(ctrl.getState().modalOpen, false, 'panel-overlay 打开时 Ctrl+Alt+K 不得唤起 ContextModal');
+
+    const ovBtn2CallsBefore = ovBtn2.focusCalls;
+    ctrl.closeOverlayDrawer();
+    assert.equal(ovDrawer2.classList.contains('is-open'), false);
+    assert.equal(ovBtn2.focusCalls, ovBtn2CallsBefore, 'panel-overlay 打开时显式关闭底层 overlay 抽屉严禁跨区强抢焦点');
+    assert.equal(dom.documentObj.activeElement, purePanelHost);
+    assert.equal(purePanelShadow.activeElement, panelFocusBtn);
+
+    // 不变量：ContextModal 在 z-index: 2147483000 顶层已打开时，即使 panel-overlay 存在仍可按 Escape 关闭并归还焦点
+    ctrl.openContextModal();
+    assert.equal(ctrl.getState().modalOpen, true);
+    let modalOverPanelEsc = 0;
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({
+        key: 'Escape',
+        preventDefault() { modalOverPanelEsc += 1; },
+        stopPropagation() {}
+      });
+    }
+    assert.equal(modalOverPanelEsc, 1, '顶层 ContextModal 已打开时按 Escape 仍应优先关闭 Modal');
+    assert.equal(ctrl.getState().modalOpen, false);
+
+    // 移除 panel-overlay 后重新打开底层抽屉，Escape 立即恢复关闭抽屉并归还焦点至 ovBtn2
+    purePanelHost.remove();
+    ctrl.setActiveTab('context');
+    ovBtn2.focus();
+    ovBtn2.click();
+    assert.equal(ovDrawer2.classList.contains('is-open'), true);
+    let afterPanelCloseEsc = 0;
+    for (const fn of dom.docListeners.get('keydown') || []) {
+      fn({
+        key: 'Escape',
+        preventDefault() { afterPanelCloseEsc += 1; },
+        stopPropagation() {}
+      });
+    }
+    assert.equal(afterPanelCloseEsc, 1, 'panel-overlay 关闭后 Escape 应立刻恢复关闭底层抽屉');
+    assert.equal(ovDrawer2.classList.contains('is-open'), false);
+    assert.equal(ov2.shadowRoot.activeElement, ovBtn2);
   } finally {
     sandbox.__tiangongNative.dispose();
   }

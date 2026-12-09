@@ -282,6 +282,25 @@ function createMockDomSandbox() {
     get ownerDocument() {
       return documentObj;
     }
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur === documentObj.documentElement || cur === documentObj.body) return true;
+        if (cur.tagName === '#SHADOW') {
+          cur = cur.host || null;
+          continue;
+        }
+        if (cur.parentNode) {
+          if (Array.isArray(cur.parentNode.children) && !cur.parentNode.children.includes(cur)) {
+            return false;
+          }
+          cur = cur.parentNode;
+        } else {
+          return false;
+        }
+      }
+      return false;
+    }
     get id() {
       return this.attributes.get('id') || '';
     }
@@ -353,19 +372,35 @@ function createMockDomSandbox() {
       this.shadowRoot = sr;
       return sr;
     }
-    showModal() { this.open = true; }
+    showModal() {
+      this.open = true;
+      const autoFocusEl =
+        this.querySelector('[autofocus]') ||
+        this.querySelector('button, input, select, [tabindex]') ||
+        this;
+      if (autoFocusEl && typeof autoFocusEl.focus === 'function') {
+        autoFocusEl.focus();
+      }
+    }
     close() {
       this.open = false;
       this.dispatch('close', { target: this });
     }
-    focus() {
+    focus(opts) {
+      this.lastFocusOptions = opts;
+      let targetForScope = this;
       let cur = this;
       while (cur) {
         if (cur.tagName === '#SHADOW') {
-          cur.activeElement = this;
-          break;
+          cur.activeElement = targetForScope;
+          targetForScope = cur.host || cur;
+          cur = cur.host || null;
+          continue;
         }
         cur = cur.parentNode || null;
+      }
+      if (documentObj) {
+        documentObj.activeElement = targetForScope;
       }
       this.dispatch('focus', { target: this });
     }
@@ -524,6 +559,7 @@ function createMockDomSandbox() {
 
   documentObj = {
     hidden: false,
+    activeElement: body,
     head,
     body,
     documentElement,
@@ -579,7 +615,7 @@ function createMockDomSandbox() {
   };
 }
 
-async function mountPanelInMockSandbox({ initialSettings, callHostImpl }) {
+async function mountPanelInMockSandbox({ initialSettings, callHostImpl, onOpenReleaseNotes }) {
   const { pkgVersion, cssText, panelTemplateAst } = loadTemplateAstAndStyles();
   const built = await esbuild.build({
     entryPoints: [join(ROOT_DIR, 'src/ui/app.ts')],
@@ -629,6 +665,7 @@ async function mountPanelInMockSandbox({ initialSettings, callHostImpl }) {
     templateAst: panelTemplateAst,
     stylesCss: cssText,
     initialTab: 'settings',
+    ...(typeof onOpenReleaseNotes === 'function' ? { onOpenReleaseNotes } : {}),
     callHost: async (method, params) => {
       rpcCalls.push({ method, params: params ? structuredClone(params) : {} });
       if (typeof callHostImpl === 'function') {
@@ -673,7 +710,9 @@ async function mountPanelInMockSandbox({ initialSettings, callHostImpl }) {
   return {
     panel,
     shadowRoot: hostEl.shadowRoot,
-    rpcCalls
+    rpcCalls,
+    sandbox,
+    dom
   };
 }
 
@@ -726,6 +765,54 @@ test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、
   const shortcutHint = findAstNodeById(panelTemplateAst, 'insights-modal-shortcut-hint');
   assert.ok(shortcutHint, '模板缺少 #insights-modal-shortcut-hint 提示文案');
   assert.match(collectAstText(shortcutHint), /修饰键\+字母\/数字.*Ctrl\+Alt\+K/);
+
+  const fsUiCraft = findAstNodeById(panelTemplateAst, 'fs-ui-craft');
+  assert.ok(fsUiCraft, '模板缺少 #fs-ui-craft 设置卡片');
+  const qgFieldsArea = findAstNodeById(panelTemplateAst, 'quota-guard-fields-area');
+  const qgCardIds = (qgFieldsArea?.[2] || []).filter((n) => Array.isArray(n) && n[1]?.id).map((n) => n[1].id);
+  const dailyIdx = qgCardIds.indexOf('fs-daily-review');
+  const uiCraftIdx = qgCardIds.indexOf('fs-ui-craft');
+  const workflowIdx = qgCardIds.indexOf('fs-workflow');
+  assert.ok(dailyIdx >= 0 && uiCraftIdx === dailyIdx + 1 && workflowIdx === uiCraftIdx + 1, '#fs-ui-craft 必须紧邻 #fs-daily-review 后、#fs-workflow 前');
+
+  for (const spec of [
+    { id: 'ui-craft-enabled', name: 'uiCraft.enabled' },
+    { id: 'ui-craft-auto-inject', name: 'uiCraft.autoInjectEnabled' },
+    { id: 'ui-craft-static-audit', name: 'uiCraft.staticAuditEnabled' }
+  ]) {
+    const node = findAstNodeById(panelTemplateAst, spec.id);
+    assert.ok(node, `模板缺少控件 #${spec.id}`);
+    assert.equal(node[0].toLowerCase(), 'input');
+    assert.equal(node[1]?.type, 'checkbox');
+    assert.equal(node[1]?.name, spec.name);
+  }
+
+  const scrollBottomBtn = findAstNodeById(panelTemplateAst, 'btn-logs-scroll-bottom');
+  assert.ok(scrollBottomBtn, '日志弹窗缺少 #btn-logs-scroll-bottom 回底按钮');
+  assert.equal(scrollBottomBtn[1]?.type, 'button');
+  const serverLogsDialogAst = findAstNodeById(panelTemplateAst, 'server-logs-dialog');
+  assert.ok(serverLogsDialogAst, '模板缺少 #server-logs-dialog 浮层');
+  assert.ok(findAstNodeById([serverLogsDialogAst], 'logs-close-top'), '#server-logs-dialog 必须保留 #logs-close-top 关闭按钮');
+  assert.equal(findAstNodeById([serverLogsDialogAst], 'btn-logs-close'), null, '#server-logs-dialog 不得存在重复的 #btn-logs-close 关闭按钮');
+  assert.match(cssText, /\.logs-viewer\s*\{[\s\S]*?overscroll-behavior:\s*contain/);
+  assert.match(cssText, /\.doc-preview-body\s*\{[\s\S]*?overscroll-behavior:\s*contain/);
+  assert.match(cssText, /\.logs-viewer\s*\{[\s\S]*?font-variant-numeric:\s*tabular-nums/);
+  assert.match(cssText, /\.events-empty-state\s*\{/);
+  assert.match(
+    cssText,
+    /:host\(\[data-tiangong-root="panel-overlay"\]\)\s*\{[^}]*width:\s*auto;/,
+    'styles.css 必须为 panel-overlay 宿主设置 width: auto 防止右溢出裁切'
+  );
+  assert.match(
+    cssText,
+    /@media\s*\(\s*max-width:\s*640px\s*\)\s*\{[\s\S]*?:host\(\[data-tiangong-root="panel-overlay"\]\)\s*\{[^}]*left:\s*0\s*!important;[^}]*right:\s*0\s*!important;[^}]*width:\s*auto;/,
+    'styles.css 必须在 @media (max-width: 640px) 中为 panel-overlay 强制 left: 0 !important'
+  );
+  assert.match(
+    cssText,
+    /@media\s*\(\s*max-width:\s*640px\s*\)\s*\{[\s\S]*?\.numeric-grid[\s\S]*?grid-template-columns:\s*1fr;/,
+    'styles.css 必须在 @media (max-width: 640px) 中使 .numeric-grid 单列排布防窄屏溢出'
+  );
 
   // 验证 sidebar-panel.js 整体浏览器打包零报错且零受限 DOM API
   const sidebarBuilt = await esbuild.build({
@@ -2122,6 +2209,975 @@ test('面板设置：数字显示格式在国际三位制（en）与中文万进
       await waitFor(() => loadSettings({ dataDir }).modules.insights.numberFormat === 'en');
       await waitFor(() => overviewMount.textContent.includes('1.25M'));
       assert.ok(historyBody.textContent.includes('15.6M tok'));
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('设置中心 uiCraft 开关: 默认/脏值回退、总开关联动视觉禁用、双向持久化、恢复默认与能力摘要', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-uicraft-'));
+  try {
+    // 1. 缺失或非法 uiCraft 配置安全回退全 true
+    const dirtySettings = cloneDefaults();
+    dirtySettings.modules.quotaGuard.uiCraft = {
+      enabled: 'bad',
+      autoInjectEnabled: null,
+      staticAuditEnabled: 0
+    };
+    const sessionDirty = await mountPanelInMockSandbox({ initialSettings: dirtySettings });
+    try {
+      const sr = sessionDirty.shadowRoot;
+      assert.equal(sr.getElementById('ui-craft-enabled').checked, true);
+      assert.equal(sr.getElementById('ui-craft-auto-inject').checked, true);
+      assert.equal(sr.getElementById('ui-craft-static-audit').checked, true);
+      assert.equal(sr.getElementById('ui-craft-fields-area').classList.contains('is-disabled-area'), false);
+    } finally {
+      sessionDirty.panel.unmount();
+    }
+
+    // 2. 真实 settings.mjs 往返 + 联动禁用态 + 恢复默认 + 能力面板摘要
+    let currentCapMode = 'default';
+    saveSettings({
+      modules: {
+        quotaGuard: {
+          uiCraft: { enabled: true, autoInjectEnabled: false, staticAuditEnabled: true }
+        }
+      }
+    }, { dataDir });
+
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.17.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.17.0' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'panel.saveSettings') {
+          const next = saveSettings(params?.patch || {}, { dataDir });
+          const uc = next.modules.quotaGuard.uiCraft;
+          currentCapMode = !uc.enabled
+            ? 'off'
+            : (!uc.autoInjectEnabled && uc.staticAuditEnabled
+              ? 'audit_only'
+              : (uc.autoInjectEnabled && !uc.staticAuditEnabled ? 'inject_only' : (uc.autoInjectEnabled || uc.staticAuditEnabled ? 'default' : 'off')));
+          return {
+            savedAt: Date.now(),
+            settings: next,
+            quota: { available: false, fiveHour: null, weekly: null },
+            updateState: { status: 'current', currentVersion: '0.17.0' }
+          };
+        }
+        if (method === 'panel.resetSettings') {
+          const reseted = saveSettings(cloneDefaults(), { dataDir, replace: true });
+          currentCapMode = 'default';
+          return {
+            settings: reseted,
+            quota: { available: false, fiveHour: null, weekly: null },
+            updateState: { status: 'current', currentVersion: '0.17.0' }
+          };
+        }
+        if (method === 'panel.getCapabilities') {
+          const s = loadSettings({ dataDir });
+          return {
+            generatedAt: Date.now(),
+            injectedPromptPreview: 'preview',
+            roles: [],
+            guardSummary: {
+              globalEnabled: s.enabled,
+              quotaGuardEnabled: s.modules.quotaGuard.enabled,
+              quotaEnabled: true,
+              blockThirdPartyPool: true,
+              coldStartBreakerEnabled: true,
+              coldStartMinCtxK: 150,
+              coldStartIdleMinutes: 60,
+              autoReviewLoopEnabled: true,
+              stopGateRequireReview: true,
+              liveVerificationEnabled: true,
+              liveVerifyStopGateEnabled: true,
+              uiCraft: {
+                enabled: s.modules.quotaGuard.uiCraft.enabled,
+                autoInjectEnabled: s.modules.quotaGuard.uiCraft.autoInjectEnabled,
+                staticAuditEnabled: s.modules.quotaGuard.uiCraft.staticAuditEnabled,
+                mode: currentCapMode
+              },
+              escalationRetryLimit: 2,
+              singleSession5hPct: 3,
+              swarm5hSoftPct: 5,
+              swarm5hHardPct: 3,
+              weeklySoftPct: 2,
+              weeklyHardPct: 2
+            },
+            hooks: [],
+            mcp: { serverName: 'tiangong', configured: true, active: true, tools: [] },
+            rules: { id: 'rules', relativePath: 'rules/AGENTS.md', bytes: 100, content: 'rules' },
+            skills: []
+          };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      const ucEnabled = sr.getElementById('ui-craft-enabled');
+      const ucAutoInject = sr.getElementById('ui-craft-auto-inject');
+      const ucStaticAudit = sr.getElementById('ui-craft-static-audit');
+      const ucSubArea = sr.getElementById('ui-craft-fields-area');
+
+      // 回填非默认值（autoInjectEnabled=false）
+      assert.equal(ucEnabled.checked, true);
+      assert.equal(ucAutoInject.checked, false);
+      assert.equal(ucStaticAudit.checked, true);
+      assert.equal(ucSubArea.classList.contains('is-disabled-area'), false);
+
+      // 关闭 uiCraft 总开关 -> 立即视觉联动禁用子区 + 持久化
+      ucEnabled.checked = false;
+      ucEnabled.dispatch('change');
+      assert.equal(ucSubArea.classList.contains('is-disabled-area'), true);
+      await waitFor(() => loadSettings({ dataDir }).modules.quotaGuard.uiCraft.enabled === false);
+
+      // 切到能力面板验证 UI Craft 摘要显示「UI Craft 关闭」
+      session.panel.selectTab('guard');
+      sr.getElementById('subtab-guard-capabilities').click();
+      await waitFor(() => sr.getElementById('cap-guard-flags').textContent.includes('UI Craft 关闭'));
+
+      // 重新开启总开关并开启双子开关 -> 解除禁用态并同步能力摘要
+      session.panel.selectTab('settings');
+      ucEnabled.checked = true;
+      ucAutoInject.checked = true;
+      ucStaticAudit.checked = false;
+      ucEnabled.dispatch('change');
+      assert.equal(ucSubArea.classList.contains('is-disabled-area'), false);
+      await waitFor(() => {
+        const uc = loadSettings({ dataDir }).modules.quotaGuard.uiCraft;
+        return uc.enabled === true && uc.autoInjectEnabled === true && uc.staticAuditEnabled === false;
+      });
+
+      session.panel.selectTab('guard');
+      await waitFor(() => sr.getElementById('cap-guard-flags').textContent.includes('UI Craft 仅自动唤醒'));
+
+      // 恢复默认配置 -> 全部还原为 true
+      session.panel.selectTab('settings');
+      sr.getElementById('btn-reset-defaults').click();
+      sr.getElementById('confirm-ok').click();
+      await waitFor(() => {
+        const uc = loadSettings({ dataDir }).modules.quotaGuard.uiCraft;
+        return uc.enabled === true && uc.autoInjectEnabled === true && uc.staticAuditEnabled === true;
+      });
+      assert.equal(ucEnabled.checked, true);
+      assert.equal(ucAutoInject.checked, true);
+      assert.equal(ucStaticAudit.checked, true);
+      assert.equal(ucSubArea.classList.contains('is-disabled-area'), false);
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('服务日志弹窗: nearBottom 滚动锚定、历史浏览不顶回底部与 150ms 防闪烁/定时器竞态清理', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-logs-'));
+  try {
+    let logsFetchCount = 0;
+    let mode = 'fast';
+    let slowResolvers = [];
+
+    const makeLines = (count) =>
+      Array.from({ length: count }, (_v, idx) => ({
+        seq: idx + 1,
+        ts: 1_700_000_000_000 + idx * 1000,
+        stream: idx % 5 === 0 ? 'stderr' : 'stdout',
+        text: `log-entry-${idx + 1}`
+      }));
+
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.17.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.17.0' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'panel.devServersStatus') {
+          return {
+            sidecarReady: true,
+            sidecarError: '',
+            health: {
+              id: 'tg',
+              version: '0.17.0',
+              pid: 123,
+              cdp: { connected: true, attachedWindows: 1, everConnected: true, lastError: '', portFile: '' },
+              launcher: { patchedLaunchers: [], blockedUntil: null, autoRelaunchAttempts: 0, lastPromptAt: null, lastRelaunchAt: null, lastReadyAt: null },
+              runningCount: 1,
+              settingsEnabled: true
+            },
+            running: [
+              {
+                instanceKey: 'ws::web',
+                workspaceRoot: 'd:/proj/web',
+                workspaceName: 'web',
+                name: 'dev-web',
+                source: 'launch.json',
+                status: 'running',
+                pid: 456,
+                configuredPort: 5173,
+                actualPort: 5173,
+                url: 'http://127.0.0.1:5173',
+                startedAt: Date.now(),
+                stoppedAt: null,
+                exitCode: null,
+                exitSignal: null,
+                error: '',
+                logSeq: 10,
+                stderrCount: 0
+              }
+            ],
+            manualCommand: ''
+          };
+        }
+        if (method === 'panel.devServersAction' && params?.action === 'logs') {
+          logsFetchCount += 1;
+          const curIdx = logsFetchCount;
+          if (mode === 'fast') {
+            return {
+              status: 'running',
+              actualPort: 5173,
+              totalBuffered: 20,
+              lines: makeLines(20)
+            };
+          }
+          if (mode === 'empty_all') {
+            return {
+              status: 'running',
+              actualPort: 5173,
+              totalBuffered: 0,
+              lines: []
+            };
+          }
+          if (mode === 'filterable') {
+            const noMatch = params?.stream === 'stderr' || params?.grep === '__none__';
+            return {
+              status: 'running',
+              actualPort: 5173,
+              totalBuffered: 5,
+              lines: noMatch ? [] : makeLines(5)
+            };
+          }
+          if (mode === 'fail') {
+            throw new Error('模拟日志拉取失败');
+          }
+          return new Promise((resolve, reject) => {
+            slowResolvers.push({ idx: curIdx, resolve, reject });
+          });
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      session.panel.selectTab('dev-servers');
+      await waitFor(() => sr.getElementById('dev-servers-tbody').querySelectorAll('button').length >= 4);
+
+      const logsBtn = sr.getElementById('dev-servers-tbody').querySelectorAll('button')[1];
+      const logsDialog = sr.getElementById('server-logs-dialog');
+      const statusMsg = sr.getElementById('logs-status-msg');
+      const scrollNotice = sr.getElementById('logs-scroll-notice');
+      const scrollBottomBtn = sr.getElementById('btn-logs-scroll-bottom');
+      const viewer = sr.getElementById('logs-viewer');
+
+      // 1) 快速首次加载 (<150ms)：不闪加载态，且首次为空自动贴底、隐藏回底按钮
+      logsBtn.focus();
+      logsBtn.click();
+      assert.equal(logsDialog.open, true);
+      assert.equal(statusMsg.textContent.includes('正在读取日志'), false, '150ms 内不得闪现加载态');
+      await waitFor(() => viewer.querySelectorAll('.log-line').length === 20);
+      assert.equal(viewer.scrollTop, viewer.scrollHeight, '首次加载为空应视为贴底并滚至底部');
+      assert.equal(scrollNotice.hasAttribute('hidden'), true);
+
+      // 2) 用户向上翻看历史日志 (scrollHeight=1000, clientHeight=300, scrollTop=180 => gap=520 > 24)
+      viewer.scrollHeight = 1000;
+      viewer.clientHeight = 300;
+      viewer.scrollTop = 180;
+      viewer.dispatch('scroll');
+      assert.equal(scrollNotice.hasAttribute('hidden'), false, '向上翻阅历史日志时必须显示回底提示与按钮');
+
+      // 刷新后仍保持用户滚动位置，绝不强行顶回底部
+      sr.getElementById('btn-logs-refresh').click();
+      await waitFor(() => logsFetchCount === 2);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(viewer.scrollTop, 180, '非贴底态刷新后必须保持历史阅读 scrollTop，不得强行滚底');
+      assert.equal(scrollNotice.hasAttribute('hidden'), false);
+
+      // 3) 用户主动滚动回贴底 (gap=15 <= 24) -> 自动隐藏提示
+      viewer.scrollTop = 685;
+      viewer.dispatch('scroll');
+      assert.equal(scrollNotice.hasAttribute('hidden'), true, '滚动回贴底区间（<=24px）时应自动隐藏提示');
+
+      // 再次向上翻阅并点击「回到底部」按钮 -> 立即滚底、隐藏提示，并将焦点平静转移至 #logs-viewer
+      viewer.scrollTop = 120;
+      viewer.dispatch('scroll');
+      assert.equal(scrollNotice.hasAttribute('hidden'), false);
+      scrollBottomBtn.focus();
+      scrollBottomBtn.click();
+      assert.equal(viewer.scrollTop, viewer.scrollHeight);
+      assert.equal(scrollNotice.hasAttribute('hidden'), true);
+      assert.equal(sr.activeElement, viewer, '键盘点击隐藏自身父容器的回底按钮后焦点必须转移至 #logs-viewer');
+      assert.equal(viewer.lastFocusOptions?.preventScroll, true);
+
+      // 4) 150ms 防闪烁延迟 + 新请求覆盖防迟到覆写
+      mode = 'slow';
+      sr.getElementById('btn-logs-refresh').click();
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(statusMsg.classList.contains('is-loading'), false, '60ms 时不得提前进入加载态');
+
+      // 超过 150ms 后才显示加载态
+      await waitFor(() => statusMsg.classList.contains('is-loading') && statusMsg.textContent.includes('正在读取日志'));
+
+      // 发起新请求 req4 覆盖尚未返回的 req3
+      mode = 'fast';
+      const fastRefreshPromise = Promise.resolve().then(() => sr.getElementById('btn-logs-refresh').click());
+      await fastRefreshPromise;
+      await waitFor(() => statusMsg.classList.contains('is-loading') === false && statusMsg.textContent.includes('最近更新'));
+
+      // 迟到的旧 req3 返回完全不同的 1 行内容 -> 绝不得覆写已就绪视图
+      const stale = slowResolvers.shift();
+      assert.ok(stale, '应存在挂起的旧日志请求');
+      stale.resolve({
+        status: 'running',
+        actualPort: 5173,
+        totalBuffered: 1,
+        lines: [{ seq: 999, ts: 1_700_000_099_000, stream: 'stderr', text: 'STALE_OVERWRITE' }]
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(viewer.textContent.includes('STALE_OVERWRITE'), false, '迟到响应绝不得覆写已就绪日志视图');
+      assert.equal(viewer.querySelectorAll('.log-line').length, 20);
+
+      // 5) 慢请求期间关闭弹窗 -> 必须立即 clearTimeout 且等待 >180ms 后也不得触发加载态或覆写
+      mode = 'slow';
+      sr.getElementById('btn-logs-refresh').click();
+      await new Promise((r) => setTimeout(r, 30));
+      sr.getElementById('logs-close-top').click();
+      assert.equal(logsDialog.open, false);
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(statusMsg.classList.contains('is-loading'), false, '关闭弹窗后 150ms 定时器必须被彻底清理');
+      const lateAfterClose = slowResolvers.pop();
+      lateAfterClose?.resolve({
+        status: 'running',
+        actualPort: 5173,
+        totalBuffered: 1,
+        lines: [{ seq: 1000, ts: 1_700_000_100_000, stream: 'stdout', text: 'LATE_AFTER_CLOSE' }]
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(viewer.textContent.includes('LATE_AFTER_CLOSE'), false, '弹窗关闭后迟到响应不得写回 DOM');
+
+      // 6) 请求失败也必须清理 150ms 定时器并展示错误态
+      mode = 'fail';
+      logsBtn.focus();
+      logsBtn.click();
+      await waitFor(() => statusMsg.classList.contains('is-error'));
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(statusMsg.classList.contains('is-loading'), false, '失败后 150ms 加载态不得覆写错误态');
+      assert.equal(statusMsg.classList.contains('is-error'), true);
+      sr.getElementById('logs-close-top').click();
+
+      // 7) Major-4: 全量无缓冲日志 (totalBuffered === 0) 展示全量空态且严禁渲染「清除筛选」按钮
+      mode = 'empty_all';
+      logsBtn.focus();
+      logsBtn.click();
+      await waitFor(() => viewer.querySelector('.log-empty') !== null && statusMsg.textContent.includes('最近更新'));
+      assert.equal(sr.getElementById('btn-reset-logs-filter'), null, '全量无缓冲日志时严禁渲染清除筛选按钮');
+      assert.equal(viewer.querySelector('.log-empty').textContent, '暂无日志输出');
+
+      // 8) Major-4: 有缓冲日志但 stream='stderr' / grep='__none__' 筛选零结果时呈现「清除筛选」救援按钮，点击复位全量并归还焦点
+      mode = 'filterable';
+      sr.getElementById('btn-logs-refresh').click();
+      await waitFor(() => viewer.querySelectorAll('.log-line').length === 5);
+      const streamFilter = sr.getElementById('logs-stream-filter');
+      const grepInput = sr.getElementById('logs-grep-input');
+
+      // 先测试 stream='stderr'
+      streamFilter.value = 'stderr';
+      streamFilter.dispatch('change');
+      await waitFor(() => sr.getElementById('btn-reset-logs-filter') !== null);
+      let resetLogsBtn = sr.getElementById('btn-reset-logs-filter');
+      assert.equal(resetLogsBtn.type, 'button');
+      assert.equal(resetLogsBtn.textContent, '清除筛选');
+      assert.equal(resetLogsBtn.getAttribute('data-action'), 'clear-logs-filter');
+      assert.match(viewer.textContent, /当前筛选条件下无匹配日志（共缓冲 5 行）/);
+
+      resetLogsBtn.focus();
+      resetLogsBtn.click();
+      assert.equal(streamFilter.value, 'all');
+      assert.equal(grepInput.value, '');
+      assert.equal(sr.activeElement, streamFilter, '键盘点击清除筛选后焦点应平静移回筛选控件');
+      await waitFor(() => viewer.querySelectorAll('.log-line').length === 5);
+      assert.equal(sr.getElementById('btn-reset-logs-filter'), null);
+
+      // 再测试 grep='__none__'
+      grepInput.value = '__none__';
+      grepInput.dispatch('keydown', { key: 'Enter', preventDefault() {} });
+      await waitFor(() => sr.getElementById('btn-reset-logs-filter') !== null);
+      resetLogsBtn = sr.getElementById('btn-reset-logs-filter');
+      assert.equal(resetLogsBtn.textContent, '清除筛选');
+      assert.match(viewer.textContent, /当前筛选条件下无匹配日志（共缓冲 5 行）/);
+
+      resetLogsBtn.focus();
+      resetLogsBtn.click();
+      assert.equal(streamFilter.value, 'all');
+      assert.equal(grepInput.value, '');
+      assert.equal(sr.activeElement, streamFilter);
+      await waitFor(() => viewer.querySelectorAll('.log-line').length === 5);
+
+      sr.getElementById('logs-close-top').click();
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('弹窗焦点归还与顶层弹窗让权: 4 类 showModal 弹窗、closedby 降级、断连/禁用安全跳过与 whats-new 不变量', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-dialog-focus-'));
+  try {
+    let devServersList = [
+      {
+        instanceKey: 'ws::api',
+        workspaceRoot: 'd:/proj/api',
+        workspaceName: 'api',
+        name: 'dev-api',
+        source: 'launch.json',
+        status: 'running',
+        pid: 888,
+        configuredPort: 3000,
+        actualPort: 3000,
+        url: 'http://127.0.0.1:3000',
+        startedAt: Date.now(),
+        stoppedAt: null,
+        exitCode: null,
+        exitSignal: null,
+        error: '',
+        logSeq: 5,
+        stderrCount: 0
+      }
+    ];
+
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.17.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.17.0' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'panel.getCapabilities') {
+          return {
+            generatedAt: Date.now(),
+            injectedPromptPreview: 'ok',
+            roles: [],
+            guardSummary: {
+              globalEnabled: true,
+              quotaGuardEnabled: true,
+              quotaEnabled: true,
+              blockThirdPartyPool: true,
+              coldStartBreakerEnabled: true,
+              coldStartMinCtxK: 150,
+              coldStartIdleMinutes: 60,
+              autoReviewLoopEnabled: true,
+              stopGateRequireReview: true,
+              escalationRetryLimit: 2,
+              singleSession5hPct: 3,
+              swarm5hSoftPct: 5,
+              swarm5hHardPct: 3,
+              weeklySoftPct: 2,
+              weeklyHardPct: 2
+            },
+            hooks: [],
+            mcp: { serverName: 'tiangong', configured: true, active: true, tools: [] },
+            rules: { id: 'rules', title: 'AGENTS.md', relativePath: 'rules/AGENTS.md', bytes: 32, exists: true, content: '# Rules' },
+            skills: []
+          };
+        }
+        if (method === 'panel.devServersStatus') {
+          return {
+            sidecarReady: true,
+            sidecarError: '',
+            health: {
+              id: 'tg',
+              version: '0.17.0',
+              pid: 123,
+              cdp: { connected: true, attachedWindows: 1, everConnected: true, lastError: '', portFile: '' },
+              launcher: { patchedLaunchers: [], blockedUntil: null, autoRelaunchAttempts: 0, lastPromptAt: null, lastRelaunchAt: null, lastReadyAt: null },
+              runningCount: devServersList.length,
+              settingsEnabled: true
+            },
+            running: devServersList,
+            manualCommand: ''
+          };
+        }
+        if (method === 'panel.devServersAction') {
+          return { status: 'running', actualPort: 3000, totalBuffered: 0, lines: [] };
+        }
+        if (method === 'panel.getReleaseNotes') {
+          return {
+            currentVersion: '0.17.0',
+            repositoryUrl: 'https://github.com/jlxzl/TianGong',
+            releasesUrl: 'https://github.com/jlxzl/TianGong/releases',
+            entries: [{ version: '0.17.0', tag: 'v0.17.0', date: '2026-12-10', body: '- 测试说明' }]
+          };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      const doc = sr.host.ownerDocument;
+
+      // 1) confirmAction (#confirm-dialog): 取消与 Escape 均归还焦点（preventScroll: true）
+      session.panel.selectTab('settings');
+      sr.getElementById('snav-about').click();
+      const resetBtn = sr.getElementById('btn-reset-defaults');
+      resetBtn.focus();
+      resetBtn.click();
+      const confirmDlg = sr.getElementById('confirm-dialog');
+      assert.equal(confirmDlg.open, true);
+      assert.notEqual(sr.activeElement, resetBtn, '打开确认弹窗时焦点应进入弹窗内');
+      sr.getElementById('confirm-cancel').click();
+      assert.equal(confirmDlg.open, false);
+      assert.equal(sr.activeElement, resetBtn, '取消确认弹窗后必须归还焦点至触发按钮');
+      assert.equal(resetBtn.lastFocusOptions?.preventScroll, true);
+
+      // Escape (cancel -> close) 路径
+      resetBtn.focus();
+      resetBtn.click();
+      confirmDlg.dispatch('cancel');
+      assert.equal(confirmDlg.open, false);
+      assert.equal(sr.activeElement, resetBtn, 'Escape 关闭确认弹窗后必须归还焦点');
+
+      // 2) openDocPreviewDialog (#doc-preview-dialog): 按钮关闭 + closedby="any" 遮罩降级关闭
+      session.panel.selectTab('guard');
+      sr.getElementById('subtab-guard-capabilities').click();
+      await waitFor(() => sr.getElementById('cap-docs-list').querySelectorAll('button').length >= 1);
+      const previewBtn = sr.getElementById('cap-docs-list').querySelector('button[data-preview-doc="rules/AGENTS.md"]');
+      const docDlg = sr.getElementById('doc-preview-dialog');
+      docDlg.getBoundingClientRect = () => ({ left: 100, top: 100, right: 500, bottom: 500, width: 400, height: 400 });
+
+      previewBtn.focus();
+      previewBtn.click();
+      assert.equal(docDlg.open, true);
+      sr.getElementById('btn-doc-close').click();
+      assert.equal(docDlg.open, false);
+      assert.equal(sr.activeElement, previewBtn, '关闭文档预览弹窗后必须归还焦点至对应卡片按钮');
+      assert.equal(previewBtn.lastFocusOptions?.preventScroll, true);
+
+      // closedby="any" 遮罩点击降级路径
+      previewBtn.focus();
+      previewBtn.click();
+      assert.equal(docDlg.open, true);
+      docDlg.dispatch('pointerdown', { button: 0, clientX: 20, clientY: 20, target: docDlg });
+      docDlg.dispatch('pointerup', { button: 0, clientX: 20, clientY: 20, target: docDlg });
+      assert.equal(docDlg.open, false);
+      assert.equal(sr.activeElement, previewBtn, '遮罩点击降级关闭后也必须归还焦点');
+
+      // 3) 存在顶层 <dialog open>（如宿主更新说明弹窗）时绝不得从顶层弹窗强抢焦点
+      const topRnHost = doc.createElement('div');
+      topRnHost.setAttribute('data-tiangong-root', 'release-notes-modal');
+      const topRnShadow = topRnHost.attachShadow({ mode: 'open' });
+      const topRnDlg = doc.createElement('dialog');
+      topRnDlg.className = 'tg-rn-dialog';
+      topRnDlg.setAttribute('closedby', 'closerequest');
+      const topRnConfirm = doc.createElement('button');
+      topRnShadow.appendChild(topRnDlg);
+      topRnDlg.appendChild(topRnConfirm);
+      doc.body.appendChild(topRnHost);
+
+      previewBtn.focus();
+      previewBtn.click();
+      assert.equal(docDlg.open, true);
+      topRnDlg.showModal();
+      topRnDlg.focus();
+      sr.getElementById('btn-doc-close').click();
+      assert.equal(docDlg.open, false);
+      assert.notEqual(sr.activeElement, previewBtn, '存在其他顶层 <dialog open> 时关闭底层弹窗不得强抢焦点');
+      topRnDlg.close();
+      topRnHost.remove();
+
+      // 4) openServerLogsDialog: 触发按钮在轮询重渲染中被移除（isConnected=false）或被禁用时安全跳过、不抛异常
+      session.panel.selectTab('dev-servers');
+      await waitFor(() => sr.getElementById('dev-servers-tbody').querySelectorAll('button').length >= 4);
+      const staleLogsBtn = sr.getElementById('dev-servers-tbody').querySelectorAll('button')[1];
+      const logsDlg = sr.getElementById('server-logs-dialog');
+      staleLogsBtn.focus();
+      staleLogsBtn.click();
+      assert.equal(logsDlg.open, true);
+
+      // 模拟轮询刷新导致原列表行被重建卸载
+      devServersList = [];
+      sr.getElementById('btn-ds-refresh').click();
+      await waitFor(() => sr.getElementById('dev-servers-tbody').textContent.includes('无运行中'));
+      assert.equal(staleLogsBtn.isConnected, false);
+      sr.getElementById('logs-close-top').click();
+      assert.equal(logsDlg.open, false);
+      assert.notEqual(sr.activeElement, staleLogsBtn, '已从 DOM 卸载的触发按钮不得被重新聚焦');
+
+      // 触发按钮在弹窗开启期间变为 disabled 时安全跳过焦点归还
+      devServersList = [
+        {
+          instanceKey: 'ws::api',
+          workspaceRoot: 'd:/proj/api',
+          workspaceName: 'api',
+          name: 'dev-api',
+          source: 'launch.json',
+          status: 'running',
+          pid: 888,
+          configuredPort: 3000,
+          actualPort: 3000,
+          url: 'http://127.0.0.1:3000',
+          startedAt: Date.now(),
+          stoppedAt: null,
+          exitCode: null,
+          exitSignal: null,
+          error: '',
+          logSeq: 5,
+          stderrCount: 0
+        }
+      ];
+      sr.getElementById('btn-ds-refresh').click();
+      await waitFor(() => sr.getElementById('dev-servers-tbody').querySelectorAll('button').length >= 4);
+      const logsBtnToDisable = sr.getElementById('dev-servers-tbody').querySelectorAll('button')[1];
+      logsBtnToDisable.focus();
+      logsBtnToDisable.click();
+      assert.equal(logsDlg.open, true);
+      logsBtnToDisable.disabled = true;
+      sr.getElementById('logs-close-top').click();
+      assert.equal(logsDlg.open, false);
+      assert.notEqual(sr.activeElement, logsBtnToDisable, '已禁用的触发按钮不得被重新聚焦');
+
+      // 5) openReleaseNotesModal（本地模式）关闭归还焦点
+      session.panel.selectTab('settings');
+      sr.getElementById('snav-about').click();
+      const changelogBtn = sr.getElementById('btn-view-changelog');
+      changelogBtn.focus();
+      changelogBtn.click();
+      await waitFor(() => {
+        const rnHost = sr.querySelector('[data-tiangong-root="release-notes-modal"]');
+        return Boolean(rnHost?.shadowRoot?.querySelector('dialog')?.open);
+      });
+      const localRnHost = sr.querySelector('[data-tiangong-root="release-notes-modal"]');
+      const localRnDlg = localRnHost.shadowRoot.querySelector('dialog');
+      const localCloseBtn = localRnHost.shadowRoot.querySelector('.tg-rn-close-btn');
+      localCloseBtn.click();
+      assert.equal(localRnDlg.open, false);
+      assert.equal(sr.activeElement, changelogBtn, '关闭本地更新说明浮层后必须归还焦点至「更新说明」按钮');
+      assert.equal(changelogBtn.lastFocusOptions?.preventScroll, true);
+    } finally {
+      session.panel.unmount();
+    }
+
+    // 6) 宿主模式 onOpenReleaseNotes：真实 createReleaseNotesModalController 同源打包实测（用例 A / B / C 与 Minor-2 回归）
+    const rnBuilt = await esbuild.build({
+      entryPoints: [join(ROOT_DIR, 'src/ui/release-notes-modal.ts')],
+      bundle: true,
+      platform: 'browser',
+      format: 'iife',
+      globalName: 'TianGongReleaseNotesMod',
+      target: 'es2022',
+      write: false,
+      minify: false
+    });
+    assert.equal(rnBuilt.errors.length, 0);
+    assert.equal(rnBuilt.warnings.length, 0);
+
+    let resolveDeferredHostOpen = null;
+    let useDeferredHostOpen = false;
+    let hostRnCtrl = null;
+
+    const hostSession = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.17.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.17.0' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        return {};
+      },
+      onOpenReleaseNotes: (opts) => {
+        if (useDeferredHostOpen) {
+          return new Promise((resolve) => {
+            resolveDeferredHostOpen = resolve;
+          });
+        }
+        return hostRnCtrl.open({ mode: 'history', ...(opts || {}) });
+      }
+    });
+
+    try {
+      vm.runInContext(rnBuilt.outputFiles[0].text, hostSession.sandbox);
+      const hostDoc = hostSession.dom.documentObj;
+      const hostSr = hostSession.shadowRoot;
+      hostRnCtrl = hostSession.sandbox.TianGongReleaseNotesMod.createReleaseNotesModalController({
+        documentRef: hostDoc,
+        rootValue: 'release-notes-modal',
+        getTheme: () => 'light',
+        fetchReleaseNotes: async () => ({
+          currentVersion: '0.17.1',
+          repositoryUrl: 'https://github.com/jlxzl/TianGong',
+          releasesUrl: 'https://github.com/jlxzl/TianGong/releases',
+          entries: [
+            { version: '0.17.1', tag: 'v0.17.1', date: '2026-12-10', body: '- 宿主模式测试新版' },
+            { version: '0.17.0', tag: 'v0.17.0', date: '2026-12-09', body: '- 宿主模式测试旧版' }
+          ]
+        }),
+        onAcknowledge: async () => {},
+        onOpenExternalUrl: async () => {}
+      });
+
+      hostSession.panel.selectTab('settings');
+      hostSr.getElementById('snav-about').click();
+      const hostChangelogBtn = hostSr.getElementById('btn-view-changelog');
+      let hostChangelogFocusCount = 0;
+      hostChangelogBtn.addEventListener('focus', () => {
+        hostChangelogFocusCount += 1;
+      });
+
+      // 用例 A（宿主模式 history 正常归还）
+      hostChangelogBtn.focus();
+      const focusCountAfterUserA = hostChangelogFocusCount;
+      hostChangelogBtn.click();
+      await waitFor(() => Boolean(
+        hostDoc.body.querySelector('[data-tiangong-root="release-notes-modal"]')?.shadowRoot?.querySelector('dialog')?.open
+      ));
+      const hostRnEl = hostDoc.body.querySelector('[data-tiangong-root="release-notes-modal"]');
+      const hostRnShadow = hostRnEl.shadowRoot;
+      const hostRnDlg = hostRnShadow.querySelector('dialog');
+      assert.equal(hostDoc.activeElement, hostRnEl);
+
+      hostRnShadow.querySelector('.tg-rn-close-btn').click();
+      assert.equal(hostRnDlg.open, false);
+      assert.equal(hostSr.activeElement, hostChangelogBtn, '用例 A: 宿主模式 history 关闭后必须归还焦点至 changelogBtn');
+      assert.equal(hostDoc.activeElement, hostSr.host);
+      assert.equal(hostChangelogFocusCount, focusCountAfterUserA + 1);
+      assert.equal(hostChangelogBtn.lastFocusOptions?.preventScroll, true);
+
+      // 用例 B（Major-3 过期槽位反证）+ 用例 C（whats-new 既有不变量）
+      useDeferredHostOpen = true;
+      hostChangelogBtn.focus();
+      const focusCountBeforeDeferredB = hostChangelogFocusCount;
+      hostChangelogBtn.click();
+      await waitFor(() => typeof resolveDeferredHostOpen === 'function');
+      assert.equal(hostRnDlg.open, false, '用例 B 前置条件: resolve 前复用 <dialog> 处于关闭态');
+      resolveDeferredHostOpen();
+      await new Promise((r) => setTimeout(r, 20));
+
+      await hostRnCtrl.open({
+        mode: 'whats-new',
+        pending: { fromVersion: '0.17.0', toVersion: '0.17.1', source: 'auto' }
+      });
+      assert.equal(hostRnDlg.open, true);
+
+      // 用例 C：whats-new 不变量
+      const confirmBtn = hostRnShadow.querySelector('.tg-rn-btn-primary');
+      assert.ok(confirmBtn, 'whats-new 弹窗必须存在确认按钮');
+      assert.equal(hostRnDlg.getAttribute('closedby'), 'closerequest', '用例 C: whats-new 必须设置 closedby="closerequest"');
+      assert.equal(hostRnShadow.activeElement, hostRnDlg, '用例 C: whats-new 打开时焦点必须落在 <dialog> 本身');
+      assert.notEqual(hostRnShadow.activeElement, confirmBtn, '用例 C: whats-new 打开时严禁自动聚焦确认按钮');
+
+      // 关闭同一复用 <dialog>，不得消费过期触发器将焦点劫持回 changelogBtn
+      confirmBtn.click();
+      assert.equal(hostRnDlg.open, false);
+      assert.equal(
+        hostChangelogFocusCount,
+        focusCountBeforeDeferredB,
+        '用例 B: 延迟 openPromise 在关闭态结算后，后续 whats-new 关闭同一 <dialog> 不得重新聚焦 changelogBtn'
+      );
+      assert.notEqual(hostDoc.activeElement, hostSr.host);
+
+      // Minor-2 回归：穿透 shadowRoot 至宿主 inert/hidden/display:none 与祖先 <fieldset disabled> 安全跳过焦点归还
+      const resetBtnHost = hostSr.getElementById('btn-reset-defaults');
+      const confirmDlgHost = hostSr.getElementById('confirm-dialog');
+      resetBtnHost.focus();
+      resetBtnHost.click();
+      assert.equal(confirmDlgHost.open, true);
+      hostSr.host.setAttribute('inert', '');
+      let resetFocusedOnInertHost = false;
+      const onResetInertFocus = () => { resetFocusedOnInertHost = true; };
+      resetBtnHost.addEventListener('focus', onResetInertFocus);
+      hostSr.getElementById('confirm-cancel').click();
+      assert.equal(confirmDlgHost.open, false);
+      assert.equal(resetFocusedOnInertHost, false, 'shadowRoot 宿主处于 inert 态时关闭弹窗不得重新聚焦内部触发按钮');
+      resetBtnHost.removeEventListener('focus', onResetInertFocus);
+      hostSr.host.removeAttribute('inert');
+
+      resetBtnHost.focus();
+      resetBtnHost.click();
+      assert.equal(confirmDlgHost.open, true);
+      hostSr.host.style.display = 'none';
+      let resetFocusedOnHiddenHost = false;
+      const onResetHiddenFocus = () => { resetFocusedOnHiddenHost = true; };
+      resetBtnHost.addEventListener('focus', onResetHiddenFocus);
+      hostSr.getElementById('confirm-cancel').click();
+      assert.equal(confirmDlgHost.open, false);
+      assert.equal(resetFocusedOnHiddenHost, false, 'shadowRoot 宿主处于 display:none 时关闭弹窗不得重新聚焦内部触发按钮');
+      resetBtnHost.removeEventListener('focus', onResetHiddenFocus);
+      hostSr.host.style.display = '';
+
+      const fieldsetWrap = hostDoc.createElement('fieldset');
+      fieldsetWrap.setAttribute('disabled', '');
+      const origParent = resetBtnHost.parentNode;
+      const nextSib = resetBtnHost.nextSibling;
+      resetBtnHost.focus();
+      resetBtnHost.click();
+      assert.equal(confirmDlgHost.open, true);
+      fieldsetWrap.appendChild(resetBtnHost);
+      origParent.insertBefore(fieldsetWrap, nextSib);
+      let resetFocusedInDisabledFieldset = false;
+      const onResetFieldsetFocus = () => { resetFocusedInDisabledFieldset = true; };
+      resetBtnHost.addEventListener('focus', onResetFieldsetFocus);
+      hostSr.getElementById('confirm-cancel').click();
+      assert.equal(confirmDlgHost.open, false);
+      assert.equal(resetFocusedInDisabledFieldset, false, '触发器位于 <fieldset disabled> 内时不得重新聚焦');
+    } finally {
+      hostSession.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('守护事件列表: 严格区分全量空态与筛选零结果，并提供一键「清除筛选」救援按钮', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-events-empty-'));
+  try {
+    let mockEvents = [];
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.17.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: mockEvents,
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.17.0' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'panel.getEvents') {
+          return {
+            events: mockEvents,
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null
+          };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      const filterEvent = sr.getElementById('filter-event');
+      const filterAction = sr.getElementById('filter-action');
+      const tbody = sr.getElementById('events-tbody');
+
+      // 1) 全量无事件：不显示「清除筛选」按钮
+      session.panel.selectTab('guard');
+      await waitFor(() => tbody.textContent.includes('暂无拦截或守护记录'));
+      assert.equal(sr.getElementById('btn-reset-events-filter'), null, '全量无数据时严禁呈现清除筛选按钮');
+
+      // 2) 有真实事件但筛选命中 0 条：呈现「清除筛选」按钮，点击后重置全部筛选并立即恢复全量行
+      mockEvents = [
+        {
+          id: 'ev-1',
+          ts: Date.now() - 5000,
+          iso: new Date().toISOString(),
+          event: 'PreToolUse',
+          rule: 'block_3p_swarm_add',
+          action: 'deny',
+          conversationId: 'conv-12345678',
+          target: 'swarm',
+          reason: '禁止切往 3P 池',
+          estimatedSavedUsd: 1.5
+        }
+      ];
+      const getEventRows = () => tbody.querySelectorAll('tr').filter((tr) => !tr.classList.contains('empty-row'));
+
+      await session.panel.refresh();
+      await waitFor(() => getEventRows().length === 1);
+
+      filterEvent.value = 'Stop';
+      filterAction.value = 'terminate';
+      filterEvent.dispatch('change');
+
+      assert.equal(getEventRows().length, 0);
+      assert.match(tbody.textContent, /当前筛选条件下无匹配记录/);
+      const clearBtn = sr.getElementById('btn-reset-events-filter');
+      assert.ok(clearBtn, '筛选零结果必须呈现一键「清除筛选」按钮');
+      assert.equal(clearBtn.type, 'button');
+      assert.equal(clearBtn.textContent, '清除筛选');
+
+      clearBtn.focus();
+      clearBtn.click();
+      assert.equal(filterEvent.value, '');
+      assert.equal(filterAction.value, '');
+      assert.equal(getEventRows().length, 1, '点击清除筛选后应立即重新渲染全量列表');
+      assert.equal(sr.activeElement, filterEvent, '键盘点击清除筛选后焦点应平静移回首个筛选控件');
     } finally {
       session.panel.unmount();
     }

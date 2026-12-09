@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import * as esbuild from 'esbuild';
+import { auditFrontendFiles, formatUiAuditFindings } from '../src/core/ui-static-audit.mjs';
 
 const ROOT_PATH = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
 
@@ -2437,4 +2438,245 @@ test('终审回归 Minor-1 & Minor-2：切换快照加载期隔离旧 deltaData�
   resolveConvBInit();
   await pendingRefresh;
   convHandle.unmount();
+});
+
+test('session-context-view: guardContext 冷静渲染与默认静默 + 4处筛选零结果一键清除筛选救援与静态零缺陷', async () => {
+  const { mountSessionContextView } = await loadCompiledContextModule();
+
+  // 0. 静态扫描零缺陷校验（session-views.css + session-context-view.ts）
+  const cssPath = join(ROOT_PATH, 'src/ui/session-views.css');
+  const tsPath = join(ROOT_PATH, 'src/ui/session-context-view.ts');
+  const cssText = readFileSync(cssPath, 'utf8');
+  assertCleanClientText('src/ui/session-views.css', cssText);
+  const auditRes = auditFrontendFiles(['src/ui/session-views.css', 'src/ui/session-context-view.ts'], { cwd: ROOT_PATH });
+  assert.equal(auditRes.scannedFiles.length, 2, '应成功扫描 2 个前端文件');
+  assert.equal(auditRes.findings.length, 0, `静态扫描应为 0 命中，实际: ${formatUiAuditFindings(auditRes)}`);
+
+  // 1. 默认静默（hasAnyActiveSignal=false）不渲染占位卡片
+  const { container: silentContainer } = createMockDom();
+  const silentHandle = mountSessionContextView(silentContainer, {
+    conversationId: 'conv-guard-silent',
+    callHost: async (method, params) => {
+      if (method !== 'insights.session') return {};
+      const fx = buildContextSessionFixture(params.conversationId, 'turn');
+      fx.guardContext = {
+        onDemandInjections: [],
+        nonDefaultOverrides: [],
+        escapeHatches: [],
+        windDownState: { level: 'none', label: '正常', active: false },
+        uiCraftMode: 'default',
+        hasAnyActiveSignal: false
+      };
+      return fx;
+    }
+  });
+  await waitFor(() => silentContainer.querySelector('.tg-ctx-header'));
+  assert.equal(silentContainer.querySelector('.tg-ctx-guard-card'), null, '全默认无活跃信号时不得渲染守卫卡片');
+  assert.equal(silentContainer.querySelector('.tg-ctx-slot-guard')?.hidden, true);
+  silentHandle.unmount();
+
+  // 2. 活跃 guardContext 完整渲染（按需注入通道、非默认覆写、逃生口、soft_freeze 与 hard_wind_down）
+  const { container: guardContainer } = createMockDom();
+  let useHardWindDown = false;
+  const guardHandle = mountSessionContextView(guardContainer, {
+    conversationId: 'conv-guard-active',
+    callHost: async (method, params) => {
+      if (method !== 'insights.session') return {};
+      const fx = buildContextSessionFixture(params.conversationId, 'turn');
+      fx.guardContext = {
+        onDemandInjections: [
+          {
+            channel: 'swarm_table',
+            label: 'Swarm 配表',
+            detail: '已注入 Swarm 角色模型配表',
+            compactionCount: 1,
+            injectedAtMs: Date.UTC(2026, 11, 5, 10, 0, 0)
+          },
+          {
+            channel: 'ui_craft',
+            label: 'UI Craft',
+            detail: 'Preset: AI工具与控制台 · 信号: 前端意图',
+            preset: 'AI工具与控制台',
+            signal: 'intent',
+            mode: 'audit_only',
+            compactionCount: 1,
+            injectedAtMs: Date.UTC(2026, 11, 5, 10, 1, 0)
+          }
+        ],
+        nonDefaultOverrides: [
+          {
+            key: 'liveVerification',
+            label: '实机流程验证',
+            mode: 'guidance_only',
+            detail: '仅规范引导（已关闭 Stop 兜底门禁）'
+          },
+          {
+            key: 'uiCraft',
+            label: 'UI Craft',
+            mode: 'audit_only',
+            detail: '仅保留前端静态扫描'
+          }
+        ],
+        escapeHatches: ['#skip-review', '#continue'],
+        windDownState: useHardWindDown
+          ? {
+              level: 'hard_wind_down',
+              label: '低配额强收尾',
+              active: true,
+              trigger5h: true,
+              triggerWeekly: true,
+              resetTimeMs: Date.UTC(2026, 11, 5, 15, 0, 0)
+            }
+          : {
+              level: 'soft_freeze',
+              label: '低配额只收不发',
+              active: true,
+              trigger5h: true,
+              resetTimeMs: Date.UTC(2026, 11, 5, 13, 0, 0)
+            },
+        uiCraftMode: 'audit_only',
+        activeUiCraftPreset: 'AI工具与控制台',
+        hasAnyActiveSignal: true
+      };
+      return fx;
+    }
+  });
+  await waitFor(() => guardContainer.querySelector('.tg-ctx-guard-card'));
+  const softCard = guardContainer.querySelector('.tg-ctx-guard-card');
+  assert.ok(softCard);
+  assert.equal(guardContainer.querySelector('.tg-ctx-slot-guard')?.hidden, false);
+  assert.ok(softCard.classList.contains('is-soft'));
+  assert.ok(softCard.textContent.includes('生效守卫与按需注入'));
+  assert.ok(softCard.textContent.includes('UI Preset: AI工具与控制台'));
+  assert.ok(softCard.querySelector('[data-guard-channel="swarm_table"]'));
+  assert.ok(softCard.querySelector('[data-guard-channel="ui_craft"]'));
+  assert.ok(softCard.querySelector('[data-guard-override="liveVerification"]'));
+  assert.ok(softCard.querySelector('[data-guard-override="uiCraft"]'));
+  assert.ok(softCard.querySelector('[data-guard-escape="#skip-review"]'));
+  assert.ok(softCard.querySelector('[data-guard-escape="#continue"]'));
+  assert.ok(softCard.querySelector('.tg-ctx-guard-winddown.is-warn')?.textContent.includes('低配额只收不发'));
+
+  useHardWindDown = true;
+  await guardHandle.refresh({ forceRefresh: true });
+  const hardCard = guardContainer.querySelector('.tg-ctx-guard-card');
+  assert.ok(hardCard?.classList.contains('is-hard'));
+  assert.ok(hardCard.querySelector('.tg-ctx-guard-winddown.is-danger')?.textContent.includes('低配额强收尾'));
+  guardHandle.unmount();
+
+  // 3. 原集合本就为空时，仅展示纯空态文案，严禁出现「清除筛选」按钮
+  const { container: emptySourceContainer } = createMockDom();
+  const emptySourceHandle = mountSessionContextView(emptySourceContainer, {
+    conversationId: 'conv-empty-source',
+    callHost: async (method, params) => {
+      if (method !== 'insights.session') return {};
+      const fx = buildContextSessionFixture(params.conversationId, 'turn');
+      fx.events = [];
+      fx.steps = [];
+      fx.fileActivity = [];
+      fx.commandActivity = {
+        totalCommands: 0,
+        errorCount: 0,
+        slowCount: 0,
+        backgroundCount: 0,
+        attention: [],
+        programs: [],
+        executions: []
+      };
+      return fx;
+    }
+  });
+  await waitFor(() => emptySourceContainer.querySelector('.tg-ctx-events-card'));
+  // 即便点击事件筛选药丸，原集合为空仍不显示重置按钮
+  const emptyEvCompPill = emptySourceContainer
+    .querySelector('.tg-ctx-events-card')
+    ?.querySelectorAll('button.tg-ctx-pill')
+    .find((b) => b.textContent.startsWith('压缩'));
+  emptyEvCompPill?.click();
+  assert.equal(
+    emptySourceContainer.querySelectorAll('button[data-action="clear-filter"]').length,
+    0,
+    '原集合为空时 4 处均不得展示清除筛选按钮'
+  );
+  emptySourceHandle.unmount();
+
+  // 4. 非空集合下 4 处筛选/搜索零结果：展示「清除筛选」按钮并一键清零恢复视图
+  const { container: rescueContainer } = createMockDom();
+  const rescueHandle = mountSessionContextView(rescueContainer, {
+    conversationId: 'conv-filter-rescue',
+    callHost: async (method, params) => {
+      if (method !== 'insights.session') return {};
+      return buildContextSessionFixture(params.conversationId, 'turn');
+    }
+  });
+  await waitFor(() => rescueContainer.querySelector('.tg-ctx-cmd-card'));
+
+  // 4.1 上下文事件筛选零结果救援
+  const eventsCard = () => rescueContainer.querySelector('.tg-ctx-events-card');
+  const compPill = eventsCard().querySelectorAll('button.tg-ctx-pill').find((b) => b.textContent.startsWith('压缩'));
+  assert.ok(compPill);
+  compPill.click();
+  assert.ok(eventsCard().textContent.includes('当前筛选条件下无匹配事件'));
+  const evResetBtn = eventsCard().querySelector('.tg-ctx-inline-empty')?.querySelector('button[type="button"]');
+  assert.ok(evResetBtn && evResetBtn.textContent === '清除筛选');
+  evResetBtn.click();
+  assert.equal(eventsCard().querySelector('.tg-ctx-inline-empty'), null);
+  assert.ok(eventsCard().querySelectorAll('.tg-ctx-event-item').length > 0);
+
+  // 4.2 上下文浏览器筛选 + 搜索零结果救援
+  const browserCard = () => rescueContainer.querySelector('.tg-ctx-browser-card');
+  const thinkingPill = browserCard().querySelectorAll('button.tg-ctx-pill').find((b) => b.textContent === 'Thinking');
+  thinkingPill?.click();
+  const browserInput = browserCard().querySelector('input[data-tg-search-key="browser"]');
+  assert.ok(browserInput);
+  browserInput.value = '__no_matching_step__';
+  browserInput.dispatch('input');
+  assert.ok(browserCard().textContent.includes('当前筛选或搜索无匹配步骤'));
+  const brResetBtn = browserCard().querySelector('.tg-ctx-inline-empty')?.querySelector('button[type="button"]');
+  assert.ok(brResetBtn && brResetBtn.textContent === '清除筛选');
+  brResetBtn.click();
+  assert.equal(browserCard().querySelector('.tg-ctx-inline-empty'), null);
+  assert.equal(browserCard().querySelector('input[data-tg-search-key="browser"]').value, '');
+  assert.ok(
+    browserCard()
+      .querySelectorAll('button.tg-ctx-pill')
+      .find((b) => b.textContent === '全部')
+      ?.classList.contains('is-active')
+  );
+
+  // 4.3 文件活动筛选 + 搜索零结果救援
+  const filesCard = () => rescueContainer.querySelector('.tg-ctx-files-card');
+  const imagesPill = filesCard().querySelectorAll('button.tg-ctx-pill').find((b) => b.textContent === 'Images');
+  imagesPill?.click();
+  const fileInput = filesCard().querySelector('input[data-tg-search-key="files"]');
+  assert.ok(fileInput);
+  fileInput.value = '__no_matching_file__';
+  fileInput.dispatch('input');
+  assert.ok(filesCard().textContent.includes('当前筛选条件下无匹配文件'));
+  const fileResetBtn = filesCard().querySelector('.tg-ctx-inline-empty')?.querySelector('button[type="button"]');
+  assert.ok(fileResetBtn && fileResetBtn.textContent === '清除筛选');
+  fileResetBtn.click();
+  assert.equal(filesCard().querySelector('.tg-ctx-inline-empty'), null);
+  assert.equal(filesCard().querySelector('input[data-tg-search-key="files"]').value, '');
+  assert.equal(filesCard().querySelectorAll('.tg-ctx-file-row').length, 2);
+
+  // 4.4 命令执行程序筛选 + 状态筛选 + 搜索零结果救援
+  const cmdCard = () => rescueContainer.querySelector('.tg-ctx-cmd-card');
+  const gitProgBtn = cmdCard().querySelectorAll('button.tg-ctx-prog-item').find((b) => b.textContent.includes('git'));
+  gitProgBtn?.click();
+  const errPill = cmdCard().querySelectorAll('button.tg-ctx-pill').find((b) => b.textContent === '失败');
+  errPill?.click();
+  const cmdInput = cmdCard().querySelector('input[data-tg-search-key="commands"]');
+  assert.ok(cmdInput);
+  cmdInput.value = '__no_matching_cmd__';
+  cmdInput.dispatch('input');
+  assert.ok(cmdCard().textContent.includes('当前筛选条件下无命令执行记录'));
+  const cmdResetBtn = cmdCard().querySelector('.tg-ctx-inline-empty')?.querySelector('button[type="button"]');
+  assert.ok(cmdResetBtn && cmdResetBtn.textContent === '清除筛选');
+  cmdResetBtn.click();
+  assert.equal(cmdCard().querySelector('.tg-ctx-inline-empty'), null);
+  assert.equal(cmdCard().querySelector('input[data-tg-search-key="commands"]').value, '');
+  assert.equal(cmdCard().textContent.includes('程序筛选:'), false, '清除筛选必须同时清除程序选中筛选');
+  assert.equal(cmdCard().querySelectorAll('.tg-ctx-cmd-item').length, 2);
+
+  rescueHandle.unmount();
 });

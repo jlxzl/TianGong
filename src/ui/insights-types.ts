@@ -657,6 +657,52 @@ export interface InsightsSessionPagination {
   responseBytesEstimate?: number;
 }
 
+export type SessionGuardInjectionChannel =
+  | 'swarm_table'
+  | 'live_verify'
+  | 'daily_review'
+  | 'ui_craft';
+
+export interface SessionGuardInjectionItem {
+  channel: SessionGuardInjectionChannel;
+  label: string;
+  detail: string;
+  preset?: string;
+  signal?: string;
+  mode?: string;
+  compactionCount?: number;
+  injectedAtMs?: number | null;
+}
+
+export interface SessionGuardOverrideItem {
+  key: 'quotaGuard' | 'liveVerification' | 'dailyReview' | 'uiCraft';
+  label: string;
+  mode: string;
+  detail: string;
+}
+
+export interface SessionGuardWindDownState {
+  level: 'none' | 'soft_freeze' | 'hard_wind_down';
+  label: string;
+  active: boolean;
+  trigger5h?: boolean;
+  triggerWeekly?: boolean;
+  tsMs?: number | null;
+  resetTimeMs?: number | null;
+}
+
+export type UiCraftEffectiveMode = 'default' | 'audit_only' | 'inject_only' | 'off';
+
+export interface SessionGuardContextSnapshot {
+  onDemandInjections: SessionGuardInjectionItem[];
+  nonDefaultOverrides: SessionGuardOverrideItem[];
+  escapeHatches: string[];
+  windDownState: SessionGuardWindDownState;
+  uiCraftMode: UiCraftEffectiveMode;
+  activeUiCraftPreset?: string;
+  hasAnyActiveSignal: boolean;
+}
+
 export interface InsightsSessionResponse {
   schemaVersion: number;
   found: boolean;
@@ -670,6 +716,7 @@ export interface InsightsSessionResponse {
   commandActivity: SessionCommandActivity;
   available: InsightsSessionAvailability;
   pagination?: InsightsSessionPagination;
+  guardContext?: SessionGuardContextSnapshot | null;
 }
 
 /* ============================================================================

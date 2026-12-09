@@ -122,6 +122,21 @@
   line-height: 1.45;
 }
 
+:host([data-tiangong-root="panel-overlay"]) {
+  width: auto;
+  height: auto;
+  max-inline-size: 100vw;
+  max-block-size: 100vh;
+}
+
+@media (max-width: 640px) {
+  :host([data-tiangong-root="panel-overlay"]) {
+    left: 0 !important;
+    right: 0 !important;
+    width: auto;
+  }
+}
+
 /* 显式同步宿主浅/深色主题 */
 :host([data-theme="light"]) {
   color-scheme: light;
@@ -218,6 +233,8 @@ code {
 }
 
 .app-shell {
+  inline-size: 100%;
+  min-inline-size: 0;
   max-inline-size: 1480px;
   margin-inline: auto;
   padding: 0.55rem 0.85rem 1.75rem;
@@ -1114,6 +1131,7 @@ code {
 .save-status {
   font-size: 0.8125rem;
   color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 .save-status.is-error {
@@ -1171,7 +1189,12 @@ code {
 input:focus-visible,
 select:focus-visible,
 [role="tab"]:focus-visible,
-.table-wrapper:focus-visible {
+.table-wrapper:focus-visible,
+.qh-seg-btn:focus-visible,
+.qh-pill-btn:focus-visible,
+.logs-viewer:focus-visible,
+.doc-preview-body:focus-visible,
+dialog:focus-visible {
   outline: 3px solid var(--ring);
   outline-offset: 2px;
 }
@@ -1263,6 +1286,7 @@ select:focus-visible,
   border-radius: 999px;
   background: var(--bg-tertiary);
   color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 /* 二级视图切换栏 */
@@ -1450,7 +1474,9 @@ fieldset.card > legend {
   display: flex;
   flex-direction: column;
   gap: 0.15rem;
+  flex: 1 1 auto;
   min-inline-size: 0;
+  overflow-wrap: anywhere;
 }
 
 .field-meta label {
@@ -1622,11 +1648,13 @@ input[type="checkbox"][switch] {
   align-items: center;
   gap: 0.5rem;
   flex: none;
+  max-inline-size: 100%;
 }
 
 .inline-pair select {
   inline-size: auto;
   min-inline-size: 135px;
+  max-inline-size: 100%;
 }
 
 /* 关于与自动更新卡片（三行圆角列表风格） */
@@ -1877,11 +1905,13 @@ input[type="checkbox"][switch] {
 .events-summary {
   font-size: 0.8125rem;
   color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 /* 响应式表格（遵循 responsive-table 规范：container-type + sticky + <600px 堆叠卡片） */
 .table-wrapper {
   overflow: auto;
+  overscroll-behavior: contain;
   max-inline-size: 100%;
   max-block-size: min(560px, 68vh);
   container-type: inline-size;
@@ -1898,6 +1928,7 @@ input[type="checkbox"][switch] {
   border-collapse: separate;
   border-spacing: 0;
   font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
 }
 
 #events-table {
@@ -2015,6 +2046,19 @@ input[type="checkbox"][switch] {
   text-align: center;
   color: var(--text-secondary);
   padding: 2rem 1rem;
+}
+
+.events-empty-state {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.55rem;
+  max-inline-size: 100%;
+}
+
+.events-empty-text {
+  margin: 0;
+  color: var(--text-secondary);
 }
 
 @container (width < 600px) {
@@ -2610,6 +2654,32 @@ dialog::backdrop {
   }
 }
 
+@media (max-width: 640px) {
+  .app-shell {
+    padding: 0.5rem 0.65rem 1.25rem;
+  }
+
+  .numeric-grid,
+  .numeric-grid.insights-options-grid,
+  .qh-cockpit-grid,
+  .roles-list {
+    grid-template-columns: 1fr;
+  }
+
+  .field-row,
+  .switch-row,
+  .about-row {
+    flex-wrap: wrap;
+  }
+
+  .field-row > .field-meta,
+  .switch-row > .field-meta,
+  .about-row > .field-meta {
+    flex: 1 1 180px;
+    min-inline-size: 0;
+  }
+}
+
 /* 原生日志查看浮层与文档原文预览浮层 */
 .logs-dialog {
   inline-size: min(94vw, 860px);
@@ -2635,6 +2705,7 @@ dialog::backdrop {
   min-block-size: 260px;
   max-block-size: 62vh;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 0.85rem 1rem;
   border-radius: 9px;
   border: 1px solid var(--border-primary);
@@ -2703,14 +2774,48 @@ dialog::backdrop {
   gap: 0.4rem;
 }
 
+.logs-status-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem 0.75rem;
+  min-block-size: 26px;
+  min-inline-size: 0;
+}
+
 .logs-status-msg {
+  flex: 1 1 180px;
+  min-inline-size: 0;
   font-size: 0.78rem;
   color: var(--text-secondary);
   min-block-size: 1.2em;
+  font-variant-numeric: tabular-nums;
+}
+
+.logs-status-msg.is-loading {
+  color: var(--accent);
 }
 
 .logs-status-msg.is-error {
   color: var(--danger);
+}
+
+.logs-scroll-notice {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  min-inline-size: 0;
+}
+
+.logs-scroll-notice[hidden] {
+  display: none;
+}
+
+.logs-scroll-hint {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
 }
 
 .logs-viewer {
@@ -2718,12 +2823,14 @@ dialog::backdrop {
   min-block-size: 240px;
   max-block-size: 56vh;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 0.6rem 0.75rem;
   border-radius: 8px;
   border: 1px solid var(--border-primary);
   background: var(--bg-primary);
   font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
   font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
   line-height: 1.48;
 }
 
@@ -2746,6 +2853,7 @@ dialog::backdrop {
 .log-ts {
   flex: none;
   color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
   user-select: none;
 }
 
@@ -2773,6 +2881,20 @@ dialog::backdrop {
   color: var(--text-secondary);
   text-align: center;
   padding: 2rem 0.5rem;
+}
+
+.log-empty-state {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.55rem;
+  max-inline-size: 100%;
+  font-family: var(--font-sans, system-ui, sans-serif);
+}
+
+.log-empty-text {
+  margin: 0;
+  color: var(--text-secondary);
 }
 
 /* ============================================================================
@@ -3928,6 +4050,7 @@ dialog::backdrop {
   gap: 2px;
   max-block-size: 136px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .tg-ov-model-row {
@@ -4041,6 +4164,7 @@ dialog::backdrop {
   flex: 1 1 auto;
   min-block-size: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 1px;

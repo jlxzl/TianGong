@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  appendFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync
@@ -20,6 +23,8 @@ import {
 import { setRuntimePricingRates } from '../src/core/models.mjs';
 import { scanPrefixFingerprintsOnce } from '../src/core/prefix-fingerprint.mjs';
 import { parseModelsDevCatalog } from '../src/core/pricing-store.mjs';
+import { getPluginDataDir, getSettingsPath, saveSettings } from '../src/core/settings.mjs';
+import { getStatePath, markStateKey } from '../src/core/state.mjs';
 import {
   previewSessionFile,
   readSessionDelta,
@@ -2558,6 +2563,705 @@ test('session-detail 终审回归: Major-4 events/commands分组边界零漏项 
     }
   } finally {
     setRuntimePricingRates(null);
+    env.cleanup();
+  }
+});
+
+test('session-detail: guardContext 全链路聚合、逃生口剥离代码块、windDown 窗口与 LRU 缓存失效', async () => {
+  const env = createSessionTestEnv();
+  const baseTs = Date.UTC(2026, 11, 5, 10, 0, 0);
+
+  try {
+    // 1. 纯只读 Fail-Open 基线：无 state 与 settings.json 时不建文件、全默认返回 hasAnyActiveSignal=false
+    const cleanConv = 'conv-guard-clean';
+    env.upsertSummary({ conversationId: cleanConv, title: '全默认会话', stepCount: 2 });
+    env.writeConvDb(cleanConv, {
+      generations: [{ idx: 0, modelName: 'Gemini 4 Neon', inputTokens: 1200, outputTokens: 200, stepIndices: [1] }],
+      steps: [
+        { idx: 0, stepType: 14, status: 3, timings: { createdMs: baseTs, completedMs: baseTs + 10 } },
+        { idx: 1, stepType: 15, status: 3, timings: { createdMs: baseTs + 20, completedMs: baseTs + 200 } }
+      ]
+    });
+    env.writeTranscript(cleanConv, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: new Date(baseTs).toISOString(), content: '普通任务，无任何逃生口' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(baseTs + 200).toISOString(), model: 'Gemini 4 Neon', content: '已完成', input_tokens: 1200, output_tokens: 200 }
+    ]);
+
+    const cleanRes = readSessionDetail(cleanConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: baseTs + 1000
+    });
+    assert.equal(cleanRes.found, true);
+    assert.ok(cleanRes.guardContext);
+    assert.deepEqual(cleanRes.guardContext.onDemandInjections, []);
+    assert.deepEqual(cleanRes.guardContext.nonDefaultOverrides, []);
+    assert.deepEqual(cleanRes.guardContext.escapeHatches, []);
+    assert.equal(cleanRes.guardContext.windDownState.level, 'none');
+    assert.equal(cleanRes.guardContext.windDownState.active, false);
+    assert.equal(cleanRes.guardContext.uiCraftMode, 'default');
+    assert.equal(cleanRes.guardContext.activeUiCraftPreset, undefined);
+    assert.equal(cleanRes.guardContext.hasAnyActiveSignal, false);
+
+    // 验证纯只读未写盘
+    const cleanStatePath = getStatePath(env.dataDir, cleanConv);
+    const settingsPath = getSettingsPath(env.dataDir);
+    assert.equal(existsSync(cleanStatePath), false, '只读读取会话明细不得创建 state 文件');
+    assert.equal(existsSync(settingsPath), false, '只读读取会话明细不得创建 settings.json');
+
+    // 2. 损坏的 state 与 settings.json 必须 Fail-Open 不报错
+    const corruptConv = 'conv-guard-corrupt';
+    env.upsertSummary({ conversationId: corruptConv, title: '损坏状态会话', stepCount: 1 });
+    env.writeConvDb(corruptConv, {
+      generations: [{ idx: 0, modelName: 'Gemini 4 Neon', inputTokens: 800, outputTokens: 100, stepIndices: [0] }],
+      steps: [{ idx: 0, stepType: 15, status: 3, timings: { createdMs: baseTs, completedMs: baseTs + 50 } }]
+    });
+    mkdirSync(join(getPluginDataDir(env.dataDir), 'state'), { recursive: true });
+    writeFileSync(getStatePath(env.dataDir, corruptConv), '{not-valid-json', 'utf8');
+    writeFileSync(settingsPath, '<<<broken-settings>>>', 'utf8');
+
+    const corruptRes = readSessionDetail(corruptConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: baseTs + 1000
+    });
+    assert.equal(corruptRes.found, true);
+    assert.equal(corruptRes.guardContext.hasAnyActiveSignal, false);
+    assert.equal(corruptRes.guardContext.uiCraftMode, 'default');
+
+    // 3. 全量 guardContext 聚合 + 逃生口提取（最新 USER_INPUT、剥离代码块与反引号、防误匹配、去重保序）+ 窗口投影透传
+    const richConv = 'conv-guard-rich';
+    const richNow = baseTs + 60_000;
+    const longPrompt = [
+      '先讨论一下，以下正文超过两百字符用于测试不会因 preview 180 字符截断而丢失尾部逃生口标签，同时先忽略代码块：',
+      '```md',
+      '#skip-verify',
+      '#allow-3p',
+      '```',
+      '还有行内代码 `#skip-plan` 以及无关词汇 #forced #skip-planning 不要误报。',
+      '现在开始正式执行：#continue 然后 #skip-review 以及请继续#force 再重复 #continue，最后附带 #skip-ui-craft 和 #skip-verify 与 #skip-plan 以及 #allow-3p，补充 #skip-plan-drift 和 #skip-relay。'
+    ].join('\n');
+
+    const richDbSteps = [];
+    const richLines = [];
+    // Turn 1 old USER_INPUT contains #force only (must be ignored because Turn 2 is newer)
+    richDbSteps.push({ idx: 0, stepType: 14, status: 3, timings: { createdMs: baseTs, completedMs: baseTs + 10 } });
+    richLines.push({ step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: new Date(baseTs).toISOString(), content: '上一轮旧指令 #skip-plan' });
+    for (let i = 1; i <= 30; i++) {
+      richDbSteps.push({ idx: i, stepType: 15, status: 3, timings: { createdMs: baseTs + i * 100, completedMs: baseTs + i * 100 + 50 } });
+      richLines.push({ step_index: i, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(baseTs + i * 100).toISOString(), model: 'Gemini 4 Neon', content: `填充步骤 ${i} ${'X'.repeat(300)}`, input_tokens: 1000, output_tokens: 100 });
+    }
+    richDbSteps.push({ idx: 31, stepType: 14, status: 3, timings: { createdMs: baseTs + 4000, completedMs: baseTs + 4010 } });
+    richLines.push({ step_index: 31, type: 'USER_INPUT', status: 'DONE', created_at: new Date(baseTs + 4000).toISOString(), content: longPrompt });
+    richDbSteps.push({ idx: 32, stepType: 15, status: 3, timings: { createdMs: baseTs + 4100, completedMs: baseTs + 4200 } });
+    richLines.push({ step_index: 32, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(baseTs + 4100).toISOString(), model: 'Gemini 4 Neon', content: '收到，按约束执行', input_tokens: 1500, output_tokens: 150 });
+
+    env.upsertSummary({ conversationId: richConv, title: '完整守卫信号会话', stepCount: 33 });
+    env.writeConvDb(richConv, {
+      generations: [{ idx: 0, modelName: 'Gemini 4 Neon', inputTokens: 1500, outputTokens: 150, stepIndices: [32] }],
+      steps: richDbSteps
+    });
+    env.writeTranscript(richConv, richLines);
+
+    saveSettings({
+      modules: {
+        quotaGuard: {
+          enabled: false,
+          liveVerification: { enabled: true, stopGateEnabled: false },
+          dailyReview: { enabled: true, commitGateEnabled: true, stopGateEnabled: false },
+          uiCraft: { enabled: true, autoInjectEnabled: false, staticAuditEnabled: true }
+        }
+      }
+    }, { dataDir: env.dataDir, replace: true });
+
+    markStateKey(`${richConv}::onDemandSwarmRoleTable`, { fingerprint: 'abc123', compactionCount: 2 }, { dataDir: env.dataDir, now: richNow - 5000 });
+    markStateKey(`${richConv}::onDemandLiveVerifyMode`, { mode: 'guidance_only' }, { dataDir: env.dataDir, now: richNow - 4000 });
+    markStateKey(`${richConv}::onDemandDailyReviewMode`, { mode: 'commit_only' }, { dataDir: env.dataDir, now: richNow - 3000 });
+    markStateKey(`${richConv}::onDemandUiCraft`, { preset: 'B端PC', signal: 'file_trail', compactionCount: 1, injectedAt: richNow - 2000 }, { dataDir: env.dataDir, now: richNow - 2000 });
+    markStateKey(`${richConv}::onDemandUiCraftMode`, { mode: 'audit_only' }, { dataDir: env.dataDir, now: richNow - 1500 });
+    markStateKey(`${richConv}::windDownSoft`, { mode: 'soft', trigger5h: true, resetTimeMs: richNow + 120_000 }, { dataDir: env.dataDir, now: richNow - 1000 });
+    markStateKey(`${richConv}::windDownHard`, { mode: 'hard', trigger5h: true, triggerWeekly: true, resetTimeMs: richNow + 3600_000 }, { dataDir: env.dataDir, now: richNow - 500 });
+
+    const richRes = readSessionDetail(richConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      maxResponseBytes: 16 * 1024,
+      now: richNow
+    });
+    assert.equal(richRes.found, true);
+    assert.equal(richRes.pagination.payloadTrimmed, true, '预算裁剪应生效但不影响 guardContext 透传');
+    const gc = richRes.guardContext;
+    assert.ok(gc);
+    assert.equal(gc.hasAnyActiveSignal, true);
+    assert.equal(gc.uiCraftMode, 'audit_only');
+    assert.equal(gc.activeUiCraftPreset, 'B端PC');
+    assert.deepEqual(
+      gc.onDemandInjections.map((x) => x.channel),
+      ['swarm_table', 'live_verify', 'daily_review', 'ui_craft']
+    );
+    const uiInj = gc.onDemandInjections.find((x) => x.channel === 'ui_craft');
+    assert.equal(uiInj.preset, 'B端PC');
+    assert.equal(uiInj.signal, 'file_trail');
+    assert.equal(uiInj.mode, 'audit_only');
+    assert.equal(uiInj.compactionCount, 1);
+    assert.equal(uiInj.injectedAtMs, richNow - 2000);
+
+    assert.deepEqual(
+      gc.nonDefaultOverrides.map((x) => `${x.key}:${x.mode}`),
+      ['quotaGuard:off', 'liveVerification:guidance_only', 'dailyReview:commit_only', 'uiCraft:audit_only']
+    );
+    assert.deepEqual(
+      gc.escapeHatches,
+      ['#continue', '#skip-review', '#force', '#skip-ui-craft', '#skip-verify', '#skip-plan', '#allow-3p', '#skip-plan-drift', '#skip-relay']
+    );
+    assert.equal(gc.windDownState.level, 'hard_wind_down');
+    assert.equal(gc.windDownState.active, true);
+    assert.equal(gc.windDownState.trigger5h, true);
+    assert.equal(gc.windDownState.triggerWeekly, true);
+    assert.equal(gc.windDownState.resetTimeMs, richNow + 3600_000);
+
+    // 4. windDown 过期与 6h 兜底边界：hard 过期后降级读取活跃 soft；soft 无 resetTimeMs 按 6h 兜底
+    const wdConv = 'conv-guard-winddown';
+    env.upsertSummary({ conversationId: wdConv, title: 'windDown窗口校验', stepCount: 1 });
+    env.writeConvDb(wdConv, {
+      generations: [{ idx: 0, modelName: 'Gemini 4 Neon', inputTokens: 500, outputTokens: 50, stepIndices: [0] }],
+      steps: [{ idx: 0, stepType: 15, status: 3, timings: { createdMs: baseTs, completedMs: baseTs + 50 } }]
+    });
+    markStateKey(`${wdConv}::windDownHard`, { mode: 'hard', trigger5h: true, resetTimeMs: richNow - 10 }, { dataDir: env.dataDir, now: richNow - 5000 });
+    markStateKey(`${wdConv}::windDownSoft`, { mode: 'soft', resetTimeMs: 'unknown' }, { dataDir: env.dataDir, now: richNow - 2 * 60 * 60 * 1000 });
+
+    const wdActiveSoft = readSessionDetail(wdConv, { dataDir: env.dataDir, appDataDir: env.appDataDir, now: richNow });
+    assert.equal(wdActiveSoft.guardContext.windDownState.level, 'soft_freeze');
+    assert.equal(wdActiveSoft.guardContext.windDownState.active, true);
+    assert.equal(wdActiveSoft.guardContext.windDownState.resetTimeMs, null);
+
+    // 推进 now 超过 6h 兜底（不改文件），LRU 缓存不得返回过期活跃态
+    const wdExpired = readSessionDetail(wdConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: richNow + 5 * 60 * 60 * 1000
+    });
+    assert.equal(wdExpired.guardContext.windDownState.level, 'none');
+    assert.equal(wdExpired.guardContext.windDownState.active, false);
+
+    // 5. LRU 缓存随 settings.json 与 state 文件变更自动失效（同步 + 异步入口）
+    const lruConv = 'conv-guard-lru';
+    const lruNow = baseTs + 10_000;
+    env.upsertSummary({ conversationId: lruConv, title: 'LRU缓存失效验证', stepCount: 1 });
+    env.writeConvDb(lruConv, {
+      generations: [{ idx: 0, modelName: 'Gemini 4 Neon', inputTokens: 600, outputTokens: 60, stepIndices: [0] }],
+      steps: [{ idx: 0, stepType: 15, status: 3, timings: { createdMs: baseTs, completedMs: baseTs + 50 } }]
+    });
+    saveSettings({
+      modules: {
+        quotaGuard: {
+          enabled: true,
+          liveVerification: { enabled: true, stopGateEnabled: true },
+          dailyReview: { enabled: true, commitGateEnabled: true, stopGateEnabled: true },
+          uiCraft: { enabled: true, autoInjectEnabled: true, staticAuditEnabled: true }
+        }
+      }
+    }, { dataDir: env.dataDir, replace: true });
+
+    const sync1 = readSessionDetail(lruConv, { dataDir: env.dataDir, appDataDir: env.appDataDir, now: lruNow });
+    const async1 = await readSessionDetailAsync(lruConv, { dataDir: env.dataDir, appDataDir: env.appDataDir, now: lruNow });
+    assert.equal(sync1.guardContext.hasAnyActiveSignal, false);
+    assert.equal(async1.guardContext.hasAnyActiveSignal, false);
+
+    // 修改 settings.json（触发 uiCraftMode -> off）
+    saveSettings({
+      modules: {
+        quotaGuard: {
+          uiCraft: { enabled: false, autoInjectEnabled: false, staticAuditEnabled: false }
+        }
+      }
+    }, { dataDir: env.dataDir });
+
+    const sync2 = readSessionDetail(lruConv, { dataDir: env.dataDir, appDataDir: env.appDataDir, now: lruNow });
+    const async2 = await readSessionDetailAsync(lruConv, { dataDir: env.dataDir, appDataDir: env.appDataDir, now: lruNow });
+    assert.equal(sync2.guardContext.uiCraftMode, 'off');
+    assert.equal(sync2.guardContext.hasAnyActiveSignal, true);
+    assert.equal(async2.guardContext.uiCraftMode, 'off');
+    assert.equal(async2.guardContext.hasAnyActiveSignal, true);
+
+    // 写入 state 新注入键（无需 forceRefresh）
+    markStateKey(`${lruConv}::onDemandUiCraft`, { preset: '游戏HUD', signal: 'command', compactionCount: 0, injectedAt: lruNow + 100 }, { dataDir: env.dataDir, now: lruNow + 100 });
+    const sync3 = readSessionDetail(lruConv, { dataDir: env.dataDir, appDataDir: env.appDataDir, now: lruNow + 200 });
+    const async3 = await readSessionDetailAsync(lruConv, { dataDir: env.dataDir, appDataDir: env.appDataDir, now: lruNow + 200 });
+    assert.equal(sync3.guardContext.activeUiCraftPreset, '游戏HUD');
+    assert.equal(async3.guardContext.activeUiCraftPreset, '游戏HUD');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('readSessionDetail/Async: 超 4MB transcript_full.jsonl 有界尾读逃生口与超阈值 Fail-Open 降级', async () => {
+  const env = createSessionTestEnv();
+  const baseTs = Date.UTC(2026, 11, 10, 1, 0, 0);
+  try {
+    // 1. transcript_full.jsonl > 4MB 且截断 USER_INPUT 位于尾部 2MB 内 -> 尾读精确还原尾部逃生口
+    const tailConv = 'conv-full-tail-hit';
+    const padChunk = 'P'.repeat(24 * 1024);
+    const tailFullLines = [];
+    const tailDbSteps = [];
+    for (let i = 0; i < 190; i++) {
+      tailFullLines.push({
+        step_index: i,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(baseTs + i * 100).toISOString(),
+        content: `历史填充 ${i} ${padChunk}`
+      });
+      tailDbSteps.push({ idx: i, stepType: 15, status: 3, timings: { createdMs: baseTs + i * 100, completedMs: baseTs + i * 100 + 20 } });
+    }
+    const targetStepIdx = 190;
+    const compactUserLine = {
+      step_index: targetStepIdx,
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: new Date(baseTs + 20_000).toISOString(),
+      truncated_fields: ['content'],
+      content: '请先审校代码 <truncated>'
+    };
+    const fullUserLine = {
+      step_index: targetStepIdx,
+      type: 'USER_INPUT',
+      status: 'DONE',
+      created_at: new Date(baseTs + 20_000).toISOString(),
+      content: '请先审校代码，尾部逃生口：#skip-plan-drift #skip-relay'
+    };
+    const replyLine = {
+      step_index: 191,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(baseTs + 21_000).toISOString(),
+      model: 'Gemini 4 Neon',
+      content: '收到',
+      input_tokens: 1000,
+      output_tokens: 100
+    };
+    tailFullLines.push(fullUserLine, replyLine);
+    tailDbSteps.push(
+      { idx: targetStepIdx, stepType: 14, status: 3, timings: { createdMs: baseTs + 20_000, completedMs: baseTs + 20_010 } },
+      { idx: 191, stepType: 15, status: 3, timings: { createdMs: baseTs + 21_000, completedMs: baseTs + 21_050 } }
+    );
+
+    env.upsertSummary({ conversationId: tailConv, title: '大完整转录本尾部命中', stepCount: 192 });
+    env.writeConvDb(tailConv, {
+      generations: [{ idx: 0, modelName: 'Gemini 4 Neon', inputTokens: 1000, outputTokens: 100, stepIndices: [191] }],
+      steps: tailDbSteps
+    });
+    env.writeTranscript(tailConv, [compactUserLine, replyLine]);
+    env.writeTranscript(tailConv, tailFullLines, { full: true });
+
+    const tailFullPath = join(env.appDataDir, 'brain', tailConv, '.system_generated', 'logs', 'transcript_full.jsonl');
+    assert.ok(statSync(tailFullPath).size > 4 * 1024 * 1024, '前置条件: transcript_full.jsonl 必须超过 4MB');
+
+    const tailAsync = await readSessionDetailAsync(tailConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: baseTs + 30_000
+    });
+    assert.equal(tailAsync.found, true);
+    assert.deepEqual(tailAsync.guardContext.escapeHatches, ['#skip-plan-drift', '#skip-relay']);
+
+    const tailSync = readSessionDetail(tailConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: baseTs + 30_000
+    });
+    assert.equal(tailSync.found, true);
+    assert.deepEqual(tailSync.guardContext.escapeHatches, ['#skip-plan-drift', '#skip-relay']);
+
+    // 2. transcript_full.jsonl > 4MB 且目标 USER_INPUT 位于前部超出 2MB 尾窗 -> 不全扫且 Fail-Open 回退 compact 内容
+    const headConv = 'conv-full-head-skip';
+    const headFullLines = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: new Date(baseTs).toISOString(),
+        content: `开头保留 #skip-review ${'Z'.repeat(400)} 隐藏于前部完整版 #force`
+      }
+    ];
+    const headCompactLines = [
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: new Date(baseTs).toISOString(),
+        truncated_fields: ['content'],
+        content: '开头保留 #skip-review <truncated>'
+      }
+    ];
+    const headDbSteps = [
+      { idx: 0, stepType: 14, status: 3, timings: { createdMs: baseTs, completedMs: baseTs + 10 } }
+    ];
+    for (let i = 1; i <= 190; i++) {
+      headFullLines.push({
+        step_index: i,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(baseTs + i * 100).toISOString(),
+        content: `后续长回复 ${i} ${padChunk}`
+      });
+      headDbSteps.push({ idx: i, stepType: 15, status: 3, timings: { createdMs: baseTs + i * 100, completedMs: baseTs + i * 100 + 20 } });
+    }
+    headCompactLines.push({
+      step_index: 190,
+      type: 'PLANNER_RESPONSE',
+      status: 'DONE',
+      created_at: new Date(baseTs + 19_000).toISOString(),
+      model: 'Gemini 4 Neon',
+      content: '完成',
+      input_tokens: 900,
+      output_tokens: 90
+    });
+
+    env.upsertSummary({ conversationId: headConv, title: '大完整转录本前部跳过全扫', stepCount: 191 });
+    env.writeConvDb(headConv, {
+      generations: [{ idx: 0, modelName: 'Gemini 4 Neon', inputTokens: 900, outputTokens: 90, stepIndices: [190] }],
+      steps: headDbSteps
+    });
+    env.writeTranscript(headConv, headCompactLines);
+    env.writeTranscript(headConv, headFullLines, { full: true });
+
+    const headFullPath = join(env.appDataDir, 'brain', headConv, '.system_generated', 'logs', 'transcript_full.jsonl');
+    assert.ok(statSync(headFullPath).size > 4 * 1024 * 1024, '前置条件: transcript_full.jsonl 必须超过 4MB');
+
+    const headAsync = await readSessionDetailAsync(headConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: baseTs + 30_000
+    });
+    assert.equal(headAsync.found, true);
+    assert.deepEqual(
+      headAsync.guardContext.escapeHatches,
+      ['#skip-review'],
+      '超过 4MB 且超出 2MB 尾窗时不得全扫 transcript_full.jsonl，应 Fail-Open 降级返回 compact 内容'
+    );
+
+    const headSync = readSessionDetail(headConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: baseTs + 30_000
+    });
+    assert.equal(headSync.found, true);
+    assert.deepEqual(headSync.guardContext.escapeHatches, ['#skip-review']);
+
+    // 3. transcript.jsonl > 4MB 且当前轮回复超过 512KB（位于 2MB 尾窗内）-> Worker 折叠后通过 2MB 尾读准确命中 USER_INPUT
+    const bigTrConv = 'conv-transcript-2mb-tail';
+    const bigTrLines = [];
+    const bigTrSteps = [];
+    for (let i = 0; i < 180; i++) {
+      bigTrLines.push({
+        step_index: i,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(baseTs + i * 100).toISOString(),
+        content: `旧回复 ${i} ${padChunk}`
+      });
+      bigTrSteps.push({ idx: i, stepType: 15, status: 3, timings: { createdMs: baseTs + i * 100, completedMs: baseTs + i * 100 + 20 } });
+    }
+    bigTrLines.push(
+      {
+        step_index: 180,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: new Date(baseTs + 25_000).toISOString(),
+        content: '跳过校验测试 #skip-verify'
+      },
+      {
+        step_index: 181,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(baseTs + 26_000).toISOString(),
+        model: 'Gemini 4 Neon',
+        content: `大型单轮输出 ${'R'.repeat(700 * 1024)}`,
+        input_tokens: 1200,
+        output_tokens: 800
+      }
+    );
+    bigTrSteps.push(
+      { idx: 180, stepType: 14, status: 3, timings: { createdMs: baseTs + 25_000, completedMs: baseTs + 25_010 } },
+      { idx: 181, stepType: 15, status: 3, timings: { createdMs: baseTs + 26_000, completedMs: baseTs + 26_500 } }
+    );
+    env.upsertSummary({ conversationId: bigTrConv, title: '超大 transcript 2MB 尾窗命中', stepCount: 182 });
+    env.writeConvDb(bigTrConv, {
+      generations: [{ idx: 0, modelName: 'Gemini 4 Neon', inputTokens: 1200, outputTokens: 800, stepIndices: [181] }],
+      steps: bigTrSteps
+    });
+    env.writeTranscript(bigTrConv, bigTrLines);
+    const bigTrPath = join(env.appDataDir, 'brain', bigTrConv, '.system_generated', 'logs', 'transcript.jsonl');
+    assert.ok(statSync(bigTrPath).size > 4 * 1024 * 1024);
+
+    const bigTrRes = await readSessionDetailAsync(bigTrConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: baseTs + 40_000
+    });
+    assert.equal(bigTrRes.found, true);
+    assert.deepEqual(bigTrRes.guardContext.escapeHatches, ['#skip-verify']);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('readSessionDetail/Async: 冷读门禁零尾读穿透、fullTranscriptPath 缓存失效、无 step_index 尾读回退与 UI Craft 双键 TTL/默认声明', async () => {
+  const env = createSessionTestEnv();
+  const baseTs = Date.UTC(2026, 11, 10, 2, 0, 0);
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const padChunk = 'P'.repeat(24 * 1024);
+
+  try {
+    // 1. Major-1: > 4MB transcript.jsonl 在高水位冷读门禁下禁止同步尾读穿透，恢复后不污染 LRU 并立即可补全
+    const gatedConv = 'conv-gated-no-tail-read';
+    const gatedLines = [];
+    const gatedSteps = [];
+    for (let i = 0; i < 180; i++) {
+      gatedLines.push({
+        step_index: i,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(baseTs + i * 100).toISOString(),
+        content: `门禁填充 ${i} ${padChunk}`
+      });
+      gatedSteps.push({ idx: i, stepType: 15, status: 3, timings: { createdMs: baseTs + i * 100, completedMs: baseTs + i * 100 + 20 } });
+    }
+    gatedLines.push(
+      {
+        step_index: 180,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: new Date(baseTs + 25_000).toISOString(),
+        content: '高水位门禁保护验证 #skip-verify'
+      },
+      {
+        step_index: 181,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(baseTs + 26_000).toISOString(),
+        model: 'Gemini 4 Neon',
+        content: '门禁完成',
+        input_tokens: 1100,
+        output_tokens: 200
+      }
+    );
+    gatedSteps.push(
+      { idx: 180, stepType: 14, status: 3, timings: { createdMs: baseTs + 25_000, completedMs: baseTs + 25_010 } },
+      { idx: 181, stepType: 15, status: 3, timings: { createdMs: baseTs + 26_000, completedMs: baseTs + 26_500 } }
+    );
+    env.upsertSummary({ conversationId: gatedConv, title: '高水位门禁零尾读', stepCount: 182 });
+    env.writeConvDb(gatedConv, {
+      generations: [{ idx: 0, modelName: 'Gemini 4 Neon', inputTokens: 1100, outputTokens: 200, stepIndices: [181] }],
+      steps: gatedSteps
+    });
+    env.writeTranscript(gatedConv, gatedLines);
+    const gatedTrPath = join(env.appDataDir, 'brain', gatedConv, '.system_generated', 'logs', 'transcript.jsonl');
+    assert.ok(statSync(gatedTrPath).size > 4 * 1024 * 1024);
+
+    const highGate = createColdReadGate({
+      readHeapStats: () => ({ used: 90, limit: 100 }),
+      backoffMs: 0,
+      maxBackoffRetries: 0
+    });
+    const gatedRes = await readSessionDetailAsync(gatedConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      gate: highGate,
+      now: baseTs + 30_000
+    });
+    assert.equal(gatedRes.found, true);
+    assert.deepEqual(gatedRes.guardContext.escapeHatches, [], '高水位冷读门禁生效时必须零尾读穿透');
+
+    const healthyGate = createColdReadGate({
+      readHeapStats: () => ({ used: 10, limit: 100 }),
+      backoffMs: 0,
+      maxBackoffRetries: 0
+    });
+    const recoveredRes = await readSessionDetailAsync(gatedConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      gate: healthyGate,
+      now: baseTs + 30_000
+    });
+    assert.equal(recoveredRes.found, true);
+    assert.deepEqual(recoveredRes.guardContext.escapeHatches, ['#skip-verify'], '门禁态不得入 LRU，恢复后应立即补全逃生口');
+
+    // 2. Major-2: transcript_full.jsonl 已存在后仅追加新完整 USER_INPUT -> cacheStamp 必须立即使同步与异步 LRU 失效
+    const stampConv = 'conv-full-cache-stamp';
+    env.upsertSummary({ conversationId: stampConv, title: 'fullTranscript 缓存指纹失效', stepCount: 4 });
+    env.writeConvDb(stampConv, {
+      generations: [{ idx: 0, modelName: 'Gemini 4 Neon', inputTokens: 900, outputTokens: 120, stepIndices: [1, 3] }],
+      steps: [
+        { idx: 0, stepType: 14, status: 3, timings: { createdMs: baseTs, completedMs: baseTs + 10 } },
+        { idx: 1, stepType: 15, status: 3, timings: { createdMs: baseTs + 20, completedMs: baseTs + 50 } },
+        { idx: 2, stepType: 14, status: 3, timings: { createdMs: baseTs + 100, completedMs: baseTs + 110 } },
+        { idx: 3, stepType: 15, status: 3, timings: { createdMs: baseTs + 120, completedMs: baseTs + 150 } }
+      ]
+    });
+    env.writeTranscript(stampConv, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: new Date(baseTs).toISOString(), content: '首轮任务' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(baseTs + 50).toISOString(), content: '首轮完成' },
+      { step_index: 2, type: 'USER_INPUT', status: 'DONE', created_at: new Date(baseTs + 100).toISOString(), truncated_fields: ['content'], content: '截断提示词 <truncated>' },
+      { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(baseTs + 150).toISOString(), content: '二轮完成' }
+    ]);
+    env.writeTranscript(stampConv, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: new Date(baseTs).toISOString(), content: '首轮任务' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: new Date(baseTs + 50).toISOString(), content: '首轮完成' }
+    ], { full: true });
+
+    const syncCold = readSessionDetail(stampConv, { dataDir: env.dataDir, appDataDir: env.appDataDir, maxSteps: 100, now: baseTs + 1000 });
+    const asyncCold = await readSessionDetailAsync(stampConv, { dataDir: env.dataDir, appDataDir: env.appDataDir, maxSteps: 200, now: baseTs + 1000 });
+    assert.deepEqual(syncCold.guardContext.escapeHatches, []);
+    assert.deepEqual(asyncCold.guardContext.escapeHatches, []);
+
+    const stampFullPath = join(env.appDataDir, 'brain', stampConv, '.system_generated', 'logs', 'transcript_full.jsonl');
+    appendFileSync(
+      stampFullPath,
+      JSON.stringify({
+        step_index: 2,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: new Date(baseTs + 100).toISOString(),
+        content: '截断提示词完整还原，附带 #force'
+      }) + '\n',
+      'utf8'
+    );
+
+    const asyncAfterAppend = await readSessionDetailAsync(stampConv, { dataDir: env.dataDir, appDataDir: env.appDataDir, maxSteps: 200, now: baseTs + 1000 });
+    const syncAfterAppend = readSessionDetail(stampConv, { dataDir: env.dataDir, appDataDir: env.appDataDir, maxSteps: 100, now: baseTs + 1000 });
+    assert.deepEqual(asyncAfterAppend.guardContext.escapeHatches, ['#force'], '仅更新 transcript_full.jsonl 后异步 LRU 必须立刻失效并返回完整逃生口');
+    assert.deepEqual(syncAfterAppend.guardContext.escapeHatches, ['#force'], '仅更新 transcript_full.jsonl 后同步 LRU 必须立刻失效并返回完整逃生口');
+
+    // 3. Minor-1: > 4MB transcript.jsonl 且 USER_INPUT 缺省 step_index 时尾读仍应回退命中而非截断
+    const noIdxConv = 'conv-no-step-index-tail';
+    const noIdxLines = [];
+    const noIdxSteps = [];
+    for (let i = 0; i < 180; i++) {
+      noIdxLines.push({
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(baseTs + i * 100).toISOString(),
+        content: `m5 格式填充 ${i} ${padChunk}`
+      });
+      noIdxSteps.push({ idx: i, stepType: 15, status: 3, timings: { createdMs: baseTs + i * 100, completedMs: baseTs + i * 100 + 20 } });
+    }
+    noIdxLines.push(
+      {
+        type: 'USER_INPUT',
+        status: 'DONE',
+        created_at: new Date(baseTs + 25_000).toISOString(),
+        content: `${'长提示前缀'.repeat(60)} 尾部逃生口 #skip-relay`
+      },
+      {
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: new Date(baseTs + 26_000).toISOString(),
+        model: 'Gemini 4 Neon',
+        content: 'm5 完成',
+        input_tokens: 1000,
+        output_tokens: 100
+      }
+    );
+    noIdxSteps.push(
+      { idx: 180, stepType: 14, status: 3, timings: { createdMs: baseTs + 25_000, completedMs: baseTs + 25_010 } },
+      { idx: 181, stepType: 15, status: 3, timings: { createdMs: baseTs + 26_000, completedMs: baseTs + 26_500 } }
+    );
+    env.upsertSummary({ conversationId: noIdxConv, title: '缺省 step_index 超大转录本尾读', stepCount: 182 });
+    env.writeConvDb(noIdxConv, {
+      generations: [{ idx: 0, modelName: 'Gemini 4 Neon', inputTokens: 1000, outputTokens: 100, stepIndices: [181] }],
+      steps: noIdxSteps
+    });
+    env.writeTranscript(noIdxConv, noIdxLines);
+    assert.ok(statSync(join(env.appDataDir, 'brain', noIdxConv, '.system_generated', 'logs', 'transcript.jsonl')).size > 4 * 1024 * 1024);
+
+    const noIdxRes = await readSessionDetailAsync(noIdxConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: baseTs + 30_000
+    });
+    assert.equal(noIdxRes.found, true);
+    assert.deepEqual(noIdxRes.guardContext.escapeHatches, ['#skip-relay']);
+
+    // 4. Minor-2: !uiRec 时 onDemandUiCraftMode=default 恢复默认声明 + 双键共存 TTL 边界与零私有字段泄露
+    const uiDefaultConv = 'conv-ui-craft-default-mode';
+    env.upsertSummary({ conversationId: uiDefaultConv, title: 'UI Craft 恢复默认声明', stepCount: 1 });
+    env.writeConvDb(uiDefaultConv, {
+      generations: [{ idx: 0, modelName: 'Gemini 4 Neon', inputTokens: 500, outputTokens: 50, stepIndices: [0] }],
+      steps: [{ idx: 0, stepType: 15, status: 3, timings: { createdMs: baseTs, completedMs: baseTs + 50 } }]
+    });
+    markStateKey(`${uiDefaultConv}::onDemandUiCraftMode`, { mode: 'default' }, { dataDir: env.dataDir, now: baseTs + 500 });
+    const uiDefRes = readSessionDetail(uiDefaultConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now: baseTs + 1000
+    });
+    assert.equal(uiDefRes.guardContext.hasAnyActiveSignal, true);
+    assert.equal(uiDefRes.guardContext.onDemandInjections.length, 1);
+    assert.equal(uiDefRes.guardContext.onDemandInjections[0].channel, 'ui_craft');
+    assert.equal(uiDefRes.guardContext.onDemandInjections[0].mode, 'default');
+    assert.equal(
+      uiDefRes.guardContext.onDemandInjections[0].detail,
+      '已注入恢复默认开启声明（自动唤醒与静态扫描双轨）'
+    );
+
+    const dualTtlConv = 'conv-ui-dual-ttl';
+    env.upsertSummary({ conversationId: dualTtlConv, title: 'UI Craft 双键 TTL 边界', stepCount: 1 });
+    env.writeConvDb(dualTtlConv, {
+      generations: [{ idx: 0, modelName: 'Gemini 4 Neon', inputTokens: 600, outputTokens: 60, stepIndices: [0] }],
+      steps: [{ idx: 0, stepType: 15, status: 3, timings: { createdMs: baseTs, completedMs: baseTs + 50 } }]
+    });
+    markStateKey(`${dualTtlConv}::onDemandUiCraftMode`, { mode: 'audit_only' }, { dataDir: env.dataDir, now: baseTs });
+    markStateKey(
+      `${dualTtlConv}::onDemandUiCraft`,
+      { preset: 'B端PC', signal: 'command', compactionCount: 0, injectedAt: baseTs + 3 * DAY_MS },
+      { dataDir: env.dataDir, now: baseTs + 3 * DAY_MS }
+    );
+
+    const dualFreshSync = readSessionDetail(dualTtlConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      maxSteps: 100,
+      now: baseTs + 6 * DAY_MS
+    });
+    const dualFreshAsync = await readSessionDetailAsync(dualTtlConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      maxSteps: 200,
+      now: baseTs + 6 * DAY_MS
+    });
+    assert.equal(dualFreshSync.guardContext.onDemandInjections.find((x) => x.channel === 'ui_craft')?.mode, 'audit_only');
+    assert.equal(dualFreshAsync.guardContext.onDemandInjections.find((x) => x.channel === 'ui_craft')?.mode, 'audit_only');
+    assert.deepEqual(
+      Object.keys(dualFreshSync.guardContext).sort(),
+      ['activeUiCraftPreset', 'escapeHatches', 'hasAnyActiveSignal', 'nonDefaultOverrides', 'onDemandInjections', 'uiCraftMode', 'windDownState'],
+      'guardContext 不得向公开 JSON 暴露任何非契约私有字段'
+    );
+    assert.deepEqual(
+      Object.keys(JSON.parse(JSON.stringify(dualFreshAsync.guardContext))).sort(),
+      ['activeUiCraftPreset', 'escapeHatches', 'hasAnyActiveSignal', 'nonDefaultOverrides', 'onDemandInjections', 'uiCraftMode', 'windDownState']
+    );
+
+    const dualExpiredSync = readSessionDetail(dualTtlConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      maxSteps: 100,
+      now: baseTs + 7 * DAY_MS + 1000
+    });
+    const dualExpiredAsync = await readSessionDetailAsync(dualTtlConv, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      maxSteps: 200,
+      now: baseTs + 7 * DAY_MS + 1000
+    });
+    const syncInjAfter = dualExpiredSync.guardContext.onDemandInjections.find((x) => x.channel === 'ui_craft');
+    const asyncInjAfter = dualExpiredAsync.guardContext.onDemandInjections.find((x) => x.channel === 'ui_craft');
+    assert.equal(syncInjAfter?.preset, 'B端PC');
+    assert.equal(syncInjAfter?.mode, undefined, 'uiModeRec 满 7 天过期时同步缓存必须按最早 TTL 失效');
+    assert.equal(asyncInjAfter?.preset, 'B端PC');
+    assert.equal(asyncInjAfter?.mode, undefined, 'uiModeRec 满 7 天过期时异步缓存必须按最早 TTL 失效');
+  } finally {
     env.cleanup();
   }
 });

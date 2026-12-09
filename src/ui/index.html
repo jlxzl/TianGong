@@ -963,6 +963,39 @@
                         </div>
                       </fieldset>
 
+                      <!-- 前端交互工艺护卫（UI Craft） -->
+                      <fieldset class="card card-wide" id="fs-ui-craft">
+                        <legend>前端交互工艺护卫（UI Craft）</legend>
+
+                        <div class="workflow-grid">
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="ui-craft-enabled">启用前端交互工艺护卫（总开关）</label>
+                              <span id="ui-craft-enabled-hint" class="hint">默认开启；统一控制前端界面 <code>PreInvocation</code> 自动唤醒与审查出口静态扫描并轨，关闭后两者同步停用</span>
+                            </div>
+                            <input id="ui-craft-enabled" name="uiCraft.enabled" type="checkbox" switch aria-describedby="ui-craft-enabled-hint">
+                          </div>
+
+                          <div id="ui-craft-fields-area" class="workflow-grid">
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="ui-craft-auto-inject">启用 <code>PreInvocation</code> 双信号自动唤醒</label>
+                                <span id="ui-craft-auto-inject-hint" class="hint">非前端零注入，检测到前端意图或前端文件轨迹时静默唤醒 <code>ui-craft</code>，单次跳过 <code>#skip-ui-craft</code></span>
+                              </div>
+                              <input id="ui-craft-auto-inject" name="uiCraft.autoInjectEnabled" type="checkbox" switch aria-describedby="ui-craft-auto-inject-hint">
+                            </div>
+
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="ui-craft-static-audit">启用审查出口前端静态扫描并轨</label>
+                                <span id="ui-craft-static-audit-hint" class="hint"><code>git commit</code> 与 <code>Stop</code> 审查自动附带确定性静态缺陷线索</span>
+                              </div>
+                              <input id="ui-craft-static-audit" name="uiCraft.staticAuditEnabled" type="checkbox" switch aria-describedby="ui-craft-static-audit-hint">
+                            </div>
+                          </div>
+                        </div>
+                      </fieldset>
+
                       <!-- Swarm 全链路蓝图与自动审改 LOOP -->
                       <fieldset class="card card-wide" id="fs-workflow">
                         <legend>Swarm 全链路蓝图与自动审改 LOOP</legend>
@@ -1157,11 +1190,16 @@
       <div class="logs-toolbar-actions">
         <button type="button" id="btn-logs-refresh" class="btn btn-sm">刷新</button>
         <button type="button" id="btn-logs-copy" class="btn btn-sm">复制纯文本</button>
-        <button type="button" id="btn-logs-close" class="btn btn-sm btn-ghost">关闭</button>
       </div>
     </div>
 
-    <div id="logs-status-msg" class="logs-status-msg" role="status" aria-live="polite"></div>
+    <div class="logs-status-bar">
+      <div id="logs-status-msg" class="logs-status-msg" role="status" aria-live="polite"></div>
+      <div id="logs-scroll-notice" class="logs-scroll-notice" hidden>
+        <span class="logs-scroll-hint">正在浏览历史日志，已暂停自动滚底</span>
+        <button type="button" id="btn-logs-scroll-bottom" class="btn btn-sm btn-accent">回到底部</button>
+      </div>
+    </div>
     <div id="logs-viewer" class="logs-viewer" role="log" tabindex="0"></div>
   </dialog>
 

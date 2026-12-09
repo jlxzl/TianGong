@@ -58,8 +58,15 @@ import {
 } from './insights-contract.mjs';
 import * as modelsMod from './models.mjs';
 import * as prefixFingerprintMod from './prefix-fingerprint.mjs';
-import { getPluginDataDir, loadSettings } from './settings.mjs';
+import { getPluginDataDir, getSettingsPath, loadSettings } from './settings.mjs';
+import { getStatePath, loadState } from './state.mjs';
 import { formatCompactCount, sanitizeNumberFormat } from './number-format.mjs';
+import {
+  getDailyReviewMode,
+  getLiveVerificationMode,
+  getUiCraftMode
+} from '../modules/quota-guard/helpers.mjs';
+import { readTranscriptTailEntries } from '../modules/quota-guard/live-verification-guard.mjs';
 import {
   createColdReadGate,
   foldLargeTranscriptIfNeeded,
@@ -106,6 +113,12 @@ const DEFAULT_MAX_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MIN_BUDGET_STEPS_FLOOR = 80;
 const CONTROL_CHAR_REGEX = /[\x00-\x1f\x7f]/;
 const DEFAULT_COLD_READ_GATE = createColdReadGate();
+const WIND_DOWN_FALLBACK_TTL_MS = 6 * 60 * 60 * 1000;
+const STATE_RECORD_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const GUARD_STATE_EXPIRES_AT = new WeakMap();
+const USER_INPUT_TAIL_SCAN_BYTES = 2 * 1024 * 1024;
+const MAX_SYNC_FALLBACK_SCAN_BYTES = 4 * 1024 * 1024;
+const ESCAPE_HATCH_SCAN_RE = /(?<![a-z0-9_-])(#skip-plan-drift|#skip-review|#skip-verify|#skip-ui-craft|#skip-plan|#skip-relay|#continue|#allow-3p|#force)(?![a-z0-9_-])/gi;
 
 const DB_STEP_TYPE_MAP = new Map([
   [14, 'USER_INPUT'],
@@ -1251,6 +1264,7 @@ function buildEmptySessionResponse(available = { hasDb: false, hasTranscript: fa
       executions: []
     },
     available,
+    guardContext: null,
     pagination: {
       stepsTotal: 0,
       stepsTruncated: false,
@@ -1270,9 +1284,435 @@ function makeCacheStamp(paths) {
   const parts = [];
   for (const p of paths) {
     const st = safeStat(p);
-    parts.push(st ? `${Math.trunc(st.mtimeMs)}:${st.size}` : '0:0');
+    parts.push(st ? `${st.mtimeMs}:${st.size}` : '0:0');
   }
   return parts.join('|');
+}
+
+function toPositiveTimestampOrNull(val) {
+  if (typeof val === 'boolean' || val === null || val === undefined || val === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+}
+
+function isGuardContextCacheValid(guardContext, now) {
+  if (!guardContext || typeof guardContext !== 'object') return true;
+  const wd = guardContext.windDownState;
+  if (wd && wd.active) {
+    const resetMs = toPositiveTimestampOrNull(wd.resetTimeMs);
+    if (resetMs !== null && now >= resetMs) return false;
+    const tsMs = toPositiveTimestampOrNull(wd.tsMs);
+    if (resetMs === null && tsMs !== null && now - tsMs > WIND_DOWN_FALLBACK_TTL_MS) {
+      return false;
+    }
+  }
+  if (Array.isArray(guardContext.onDemandInjections)) {
+    for (const inj of guardContext.onDemandInjections) {
+      const injTs = toPositiveTimestampOrNull(inj?.injectedAtMs);
+      if (injTs !== null && now - injTs > STATE_RECORD_TTL_MS) {
+        return false;
+      }
+    }
+  }
+  const expiresAt = GUARD_STATE_EXPIRES_AT.get(guardContext);
+  if (typeof expiresAt === 'number' && now > expiresAt) {
+    return false;
+  }
+  return true;
+}
+
+function extractEscapeHatches(lastUserInput) {
+  if (typeof lastUserInput !== 'string' || !lastUserInput) return [];
+  const stripped = lastUserInput
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\r\n]*`/g, ' ');
+  const out = [];
+  const seen = new Set();
+  ESCAPE_HATCH_SCAN_RE.lastIndex = 0;
+  let match;
+  while ((match = ESCAPE_HATCH_SCAN_RE.exec(stripped)) !== null) {
+    const tag = String(match[1] || '').toLowerCase();
+    if (!tag || seen.has(tag)) continue;
+    seen.add(tag);
+    out.push(tag);
+  }
+  return out;
+}
+
+function readLatestUserInputText({
+  transcriptPath,
+  fullTranscriptPath,
+  transcriptGated = false,
+  mergedSteps = []
+}) {
+  let lastUserStep = null;
+  for (let i = mergedSteps.length - 1; i >= 0; i--) {
+    if (mergedSteps[i]?.stepType === 'USER_INPUT') {
+      lastUserStep = mergedSteps[i];
+      break;
+    }
+  }
+  const targetStepIdx = lastUserStep ? lastUserStep.stepIndex : null;
+  if (transcriptGated) {
+    return typeof lastUserStep?.tr?.preview === 'string' ? lastUserStep.tr.preview : '';
+  }
+
+  const findUserInputInTail = (filePath, wantStepIdx) => {
+    const entries = readTranscriptTailEntries(filePath, USER_INPUT_TAIL_SCAN_BYTES);
+    let fallbackEntry = null;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (!e || typeof e !== 'object' || String(e.type || '').toUpperCase() !== 'USER_INPUT') continue;
+      if (wantStepIdx === null) return e;
+      if (Number.isInteger(e.step_index)) {
+        if (e.step_index === wantStepIdx) return e;
+        continue;
+      }
+      if (!fallbackEntry) fallbackEntry = e;
+    }
+    return fallbackEntry;
+  };
+
+  let targetEntry = null;
+  if (!transcriptGated && transcriptPath && existsSync(transcriptPath)) {
+    targetEntry = findUserInputInTail(transcriptPath, targetStepIdx);
+    if (
+      !targetEntry &&
+      targetStepIdx !== null &&
+      !transcriptGated &&
+      (safeStat(transcriptPath)?.size ?? Infinity) <= MAX_SYNC_FALLBACK_SCAN_BYTES
+    ) {
+      const scanned = scanTargetStepsInJsonl(transcriptPath, targetStepIdx);
+      if (scanned.targetEntry && String(scanned.targetEntry.type || '').toUpperCase() === 'USER_INPUT') {
+        targetEntry = scanned.targetEntry;
+      }
+    }
+  }
+
+  if (
+    fullTranscriptPath &&
+    existsSync(fullTranscriptPath) &&
+    !transcriptGated &&
+    ((targetEntry && hasTruncatedMarker(targetEntry)) || (!targetEntry && targetStepIdx !== null))
+  ) {
+    const restoreIdx = Number.isInteger(targetEntry?.step_index) ? targetEntry.step_index : targetStepIdx;
+    if (restoreIdx !== null) {
+      let restoredEntry = findUserInputInTail(fullTranscriptPath, restoreIdx);
+      if (!restoredEntry && (safeStat(fullTranscriptPath)?.size ?? Infinity) <= MAX_SYNC_FALLBACK_SCAN_BYTES) {
+        const fullScanned = scanTargetStepsInJsonl(fullTranscriptPath, restoreIdx);
+        if (fullScanned.targetEntry && String(fullScanned.targetEntry.type || '').toUpperCase() === 'USER_INPUT') {
+          restoredEntry = fullScanned.targetEntry;
+        }
+      }
+      if (restoredEntry) {
+        targetEntry = restoredEntry;
+      }
+    }
+  }
+
+  if (typeof targetEntry?.content === 'string') {
+    return targetEntry.content;
+  }
+  return typeof lastUserStep?.tr?.preview === 'string' ? lastUserStep.tr.preview : '';
+}
+
+function isWindowResetActive(windowResetRaw, fallbackRecord, now) {
+  const windowReset = toPositiveTimestampOrNull(windowResetRaw);
+  if (windowReset !== null) return now < windowReset;
+  const storedReset = toPositiveTimestampOrNull(fallbackRecord?.resetTimeMs);
+  if (storedReset !== null) return now < storedReset;
+  const tsMs = toPositiveTimestampOrNull(fallbackRecord?.ts);
+  return tsMs !== null && now - tsMs <= WIND_DOWN_FALLBACK_TTL_MS;
+}
+
+function isWindDownRecordCurrentlyActive(record, now) {
+  if (!record || typeof record !== 'object') return false;
+  const by5h = Boolean(record.trigger5h);
+  const byWeekly = Boolean(record.triggerWeekly);
+  if (!by5h && !byWeekly) {
+    return isWindowResetActive(record.resetTimeMs, record, now);
+  }
+  const active5h = by5h && isWindowResetActive(record.fiveHourResetTimeMs, record, now);
+  const activeWeekly = byWeekly && isWindowResetActive(record.weeklyResetTimeMs, record, now);
+  return active5h || activeWeekly;
+}
+
+function resolveWindDownResetMs(record) {
+  if (!record || typeof record !== 'object') return null;
+  const direct = toPositiveTimestampOrNull(record.resetTimeMs);
+  if (direct !== null) return direct;
+  const h5 = toPositiveTimestampOrNull(record.fiveHourResetTimeMs) || 0;
+  const wk = toPositiveTimestampOrNull(record.weeklyResetTimeMs) || 0;
+  const maxReset = Math.max(h5, wk);
+  return maxReset > 0 ? maxReset : null;
+}
+
+/**
+ * 纯只读 Fail-Open 聚合当前会话生效守卫状态与按需注入上下文（绝不写盘或因状态损坏阻断明细读取）
+ */
+function buildSessionGuardContext({
+  conversationId,
+  dataDir,
+  transcriptPath,
+  fullTranscriptPath,
+  transcriptGated = false,
+  mergedSteps = [],
+  now = Date.now()
+}) {
+  let stateKeys = {};
+  try {
+    const loaded = loadState({ dataDir, key: `${conversationId}::`, now });
+    if (loaded && loaded.keys && typeof loaded.keys === 'object' && !Array.isArray(loaded.keys)) {
+      stateKeys = loaded.keys;
+    }
+  } catch {
+    stateKeys = {};
+  }
+
+  const onDemandInjections = [];
+  let minStateTs = null;
+  const trackStateTs = (rec) => {
+    const ts = toPositiveTimestampOrNull(rec?.ts);
+    if (ts !== null && (minStateTs === null || ts < minStateTs)) {
+      minStateTs = ts;
+    }
+  };
+
+  const swarmRec = stateKeys[`${conversationId}::onDemandSwarmRoleTable`];
+  if (swarmRec && typeof swarmRec === 'object' && !Array.isArray(swarmRec)) {
+    trackStateTs(swarmRec);
+    const compactionCount = toSafeNonNegInt(swarmRec.compactionCount);
+    const item = {
+      channel: 'swarm_table',
+      label: 'Swarm 配表',
+      detail: compactionCount > 0
+        ? `已注入 Swarm 角色模型配表（第 ${compactionCount} 次压缩后重注）`
+        : '已按需注入 Swarm 角色模型配表',
+      injectedAtMs: toPositiveTimestampOrNull(swarmRec.ts)
+    };
+    if (compactionCount > 0) item.compactionCount = compactionCount;
+    onDemandInjections.push(item);
+  }
+
+  const lvRec = stateKeys[`${conversationId}::onDemandLiveVerifyMode`];
+  if (lvRec && typeof lvRec === 'object' && !Array.isArray(lvRec)) {
+    trackStateTs(lvRec);
+    const mode = typeof lvRec.mode === 'string' && lvRec.mode.trim() ? lvRec.mode.trim() : 'default';
+    onDemandInjections.push({
+      channel: 'live_verify',
+      label: '实机验证覆写',
+      mode,
+      detail: mode === 'off'
+        ? '已注入关闭声明（跳过实机流程验证与 Stop 门禁）'
+        : (mode === 'guidance_only'
+            ? '已注入仅规范引导声明（关闭 Stop 兜底门禁）'
+            : '已注入恢复默认开启声明（含 Stop 兜底门禁）'),
+      injectedAtMs: toPositiveTimestampOrNull(lvRec.ts)
+    });
+  }
+
+  const drRec = stateKeys[`${conversationId}::onDemandDailyReviewMode`];
+  if (drRec && typeof drRec === 'object' && !Array.isArray(drRec)) {
+    trackStateTs(drRec);
+    const mode = typeof drRec.mode === 'string' && drRec.mode.trim() ? drRec.mode.trim() : 'default';
+    const drDetailMap = {
+      off: '已注入关闭声明（跳过提交前与 Stop 日常审查）',
+      guidance_only: '已注入仅规范引导声明（关闭 git commit 与 Stop 门禁）',
+      commit_only: '已注入仅 git commit 门禁声明（关闭 Stop 兜底门禁）',
+      stop_only: '已注入仅 Stop 门禁声明（关闭 git commit 拦截）',
+      default: '已注入恢复默认开启声明（双出口审查）'
+    };
+    onDemandInjections.push({
+      channel: 'daily_review',
+      label: '日常审查覆写',
+      mode,
+      detail: drDetailMap[mode] || `已注入覆写声明（${mode}）`,
+      injectedAtMs: toPositiveTimestampOrNull(drRec.ts)
+    });
+  }
+
+  const uiRecRaw = stateKeys[`${conversationId}::onDemandUiCraft`];
+  const uiRec = uiRecRaw && typeof uiRecRaw === 'object' && !Array.isArray(uiRecRaw) ? uiRecRaw : null;
+  const uiModeRecRaw = stateKeys[`${conversationId}::onDemandUiCraftMode`];
+  const uiModeRec = uiModeRecRaw && typeof uiModeRecRaw === 'object' && !Array.isArray(uiModeRecRaw) ? uiModeRecRaw : null;
+  const uiModeRecVal = typeof uiModeRec?.mode === 'string' && uiModeRec.mode.trim() ? uiModeRec.mode.trim() : '';
+  const activeUiCraftPreset = typeof uiRec?.preset === 'string' && uiRec.preset.trim()
+    ? uiRec.preset.trim()
+    : undefined;
+
+  if (uiRec) {
+    trackStateTs(uiRec);
+    if (uiModeRec) trackStateTs(uiModeRec);
+    const signal = typeof uiRec.signal === 'string' && uiRec.signal.trim() ? uiRec.signal.trim() : undefined;
+    const compactionCount = toSafeNonNegInt(uiRec.compactionCount);
+    const signalLabels = {
+      command: '/ui-craft 指令',
+      intent: '前端意图',
+      file_trail: '前端文件轨迹',
+      swarm_blueprint: 'Swarm 蓝图切片',
+      compaction: '压缩恢复'
+    };
+    const parts = [];
+    if (activeUiCraftPreset) parts.push(`Preset: ${activeUiCraftPreset}`);
+    if (signal) parts.push(`信号: ${signalLabels[signal] || signal}`);
+    if (uiModeRecVal && uiModeRecVal !== 'default') parts.push(`模式覆写: ${uiModeRecVal}`);
+    if (compactionCount > 0) parts.push(`压缩重注 #${compactionCount}`);
+
+    const item = {
+      channel: 'ui_craft',
+      label: 'UI Craft',
+      detail: parts.length > 0 ? parts.join(' · ') : '已唤醒前端交互工艺规范',
+      injectedAtMs: toPositiveTimestampOrNull(uiRec.injectedAt ?? uiRec.ts)
+    };
+    if (activeUiCraftPreset) item.preset = activeUiCraftPreset;
+    if (signal) item.signal = signal;
+    if (uiModeRecVal && uiModeRecVal !== 'default') item.mode = uiModeRecVal;
+    if (compactionCount > 0) item.compactionCount = compactionCount;
+    onDemandInjections.push(item);
+  } else if (uiModeRecVal) {
+    trackStateTs(uiModeRec);
+    const uiModeDetailMap = {
+      off: '已注入关闭声明（跳过 UI Craft 自动唤醒与静态扫描）',
+      audit_only: '已注入仅静态扫描声明（关闭自动唤醒）',
+      inject_only: '已注入仅自动唤醒声明（关闭静态扫描）',
+      default: '已注入恢复默认开启声明（自动唤醒与静态扫描双轨）'
+    };
+    onDemandInjections.push({
+      channel: 'ui_craft',
+      label: 'UI Craft 覆写',
+      mode: uiModeRecVal,
+      detail: uiModeDetailMap[uiModeRecVal] || `已注入模式覆写声明（${uiModeRecVal}）`,
+      injectedAtMs: toPositiveTimestampOrNull(uiModeRec?.ts)
+    });
+  }
+
+  let settings = null;
+  try {
+    settings = loadSettings({ dataDir });
+  } catch {
+    settings = null;
+  }
+
+  const uiCraftMode = settings ? getUiCraftMode(settings) : 'default';
+  const nonDefaultOverrides = [];
+  if (settings) {
+    if (settings.enabled === false || settings.modules?.quotaGuard?.enabled === false) {
+      nonDefaultOverrides.push({
+        key: 'quotaGuard',
+        label: '守卫总开关',
+        mode: 'off',
+        detail: settings.enabled === false
+          ? '全局开关已关闭（enabled=false）'
+          : '额度与流程守卫已关闭（modules.quotaGuard.enabled=false）'
+      });
+    }
+    const lvMode = getLiveVerificationMode(settings);
+    if (lvMode !== 'default') {
+      nonDefaultOverrides.push({
+        key: 'liveVerification',
+        label: '实机流程验证',
+        mode: lvMode,
+        detail: lvMode === 'off'
+          ? '已关闭实机流程验证与 Stop 兜底门禁'
+          : '仅规范引导（已关闭 Stop 兜底门禁）'
+      });
+    }
+    const drMode = getDailyReviewMode(settings);
+    if (drMode !== 'default') {
+      const drDetailMap = {
+        off: '已关闭提交前与 Stop 日常审查门禁',
+        guidance_only: '仅规范引导（已关闭 git commit 与 Stop 门禁）',
+        commit_only: '仅保留 git commit 门禁（已关闭 Stop 兜底门禁）',
+        stop_only: '仅保留 Stop 兜底门禁（已关闭 git commit 拦截）'
+      };
+      nonDefaultOverrides.push({
+        key: 'dailyReview',
+        label: '日常代码审查',
+        mode: drMode,
+        detail: drDetailMap[drMode] || `非默认模式（${drMode}）`
+      });
+    }
+    if (uiCraftMode !== 'default') {
+      const ucDetailMap = {
+        off: '已关闭 UI Craft 自动唤醒与静态扫描',
+        audit_only: '仅保留前端静态扫描（已关闭自动唤醒）',
+        inject_only: '仅保留 PreInvocation 自动唤醒（已关闭静态扫描）'
+      };
+      nonDefaultOverrides.push({
+        key: 'uiCraft',
+        label: 'UI Craft',
+        mode: uiCraftMode,
+        detail: ucDetailMap[uiCraftMode] || `非默认模式（${uiCraftMode}）`
+      });
+    }
+  }
+
+  const hardRec = stateKeys[`${conversationId}::windDownHard`];
+  const softRec = stateKeys[`${conversationId}::windDownSoft`];
+  let windDownState = {
+    level: 'none',
+    label: '正常',
+    active: false
+  };
+  if (isWindDownRecordCurrentlyActive(hardRec, now)) {
+    trackStateTs(hardRec);
+    windDownState = {
+      level: 'hard_wind_down',
+      label: '低配额强收尾',
+      active: true,
+      trigger5h: Boolean(hardRec.trigger5h),
+      triggerWeekly: Boolean(hardRec.triggerWeekly),
+      tsMs: toPositiveTimestampOrNull(hardRec.ts),
+      resetTimeMs: resolveWindDownResetMs(hardRec)
+    };
+  } else if (isWindDownRecordCurrentlyActive(softRec, now)) {
+    trackStateTs(softRec);
+    windDownState = {
+      level: 'soft_freeze',
+      label: '低配额只收不发',
+      active: true,
+      trigger5h: Boolean(softRec.trigger5h),
+      triggerWeekly: Boolean(softRec.triggerWeekly),
+      tsMs: toPositiveTimestampOrNull(softRec.ts),
+      resetTimeMs: resolveWindDownResetMs(softRec)
+    };
+  }
+
+  let escapeHatches = [];
+  try {
+    const latestUserText = readLatestUserInputText({
+      transcriptPath,
+      fullTranscriptPath,
+      transcriptGated,
+      mergedSteps
+    });
+    escapeHatches = extractEscapeHatches(latestUserText);
+  } catch {
+    escapeHatches = [];
+  }
+
+  const hasAnyActiveSignal = Boolean(
+    onDemandInjections.length > 0 ||
+    nonDefaultOverrides.length > 0 ||
+    escapeHatches.length > 0 ||
+    windDownState.active
+  );
+
+  const snapshot = {
+    onDemandInjections,
+    nonDefaultOverrides,
+    escapeHatches,
+    windDownState,
+    uiCraftMode,
+    hasAnyActiveSignal
+  };
+  if (activeUiCraftPreset) {
+    snapshot.activeUiCraftPreset = activeUiCraftPreset;
+  }
+  if (minStateTs !== null) {
+    GUARD_STATE_EXPIRES_AT.set(snapshot, minStateTs + STATE_RECORD_TTL_MS);
+  }
+  return snapshot;
 }
 
 function getLruEntryFromMap(cacheMap, cacheKey, stamp) {
@@ -1649,6 +2089,9 @@ function buildSessionDetailFromTranscript({
   transcript,
   hasTranscript,
   hasFullTranscript,
+  transcriptPath = '',
+  fullTranscriptPath = '',
+  transcriptGated = false,
   numberFormat = 'en',
   now
 }) {
@@ -3032,6 +3475,16 @@ function buildSessionDetailFromTranscript({
     nativeBreakdown
   };
 
+  const guardContext = buildSessionGuardContext({
+    conversationId,
+    dataDir,
+    transcriptPath,
+    fullTranscriptPath,
+    transcriptGated,
+    mergedSteps,
+    now
+  });
+
   return {
     schemaVersion: INSIGHTS_SCHEMA_VERSION,
     found: true,
@@ -3051,7 +3504,8 @@ function buildSessionDetailFromTranscript({
       programs,
       executions: commandExecutions
     },
-    available
+    available,
+    guardContext
   };
 }
 
@@ -3070,6 +3524,8 @@ function readFullSessionDetail(
   const fullTranscriptPath = join(appRootDir, 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
   const summariesPath = join(appRootDir, 'conversation_summaries.db');
   const prefixFpPath = join(getPluginDataDir(dataDir), 'prefix-fingerprints.json');
+  const statePath = getStatePath(dataDir, conversationId);
+  const settingsPath = getSettingsPath(dataDir);
 
   const hasDb = existsSync(dbPath);
   const hasTranscript = existsSync(transcriptPath);
@@ -3082,10 +3538,12 @@ function readFullSessionDetail(
 
   const numberFormat = resolveSessionNumberFormat(dataDir);
   const fullCacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}`;
-  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}|nf:${numberFormat}`;
+  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, fullTranscriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath, statePath, settingsPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}|nf:${numberFormat}`;
   if (!forceRefresh) {
     const cached = getLruEntryFromMap(FULL_SESSION_LRU_CACHE, fullCacheKey, cacheStamp);
-    if (cached) return { full: cached, cacheStamp, fullCacheKey, available };
+    if (cached && isGuardContextCacheValid(cached.guardContext, now)) {
+      return { full: cached, cacheStamp, fullCacheKey, available };
+    }
   }
 
   try {
@@ -3120,6 +3578,9 @@ function readFullSessionDetail(
       transcript,
       hasTranscript,
       hasFullTranscript,
+      transcriptPath,
+      fullTranscriptPath,
+      transcriptGated: false,
       numberFormat,
       now
     });
@@ -3228,6 +3689,26 @@ function projectWindowedSessionResponse(
   };
   const composition = { ...fullDetail.composition };
   let programs = Array.isArray(fullDetail.commandActivity?.programs) ? [...fullDetail.commandActivity.programs] : [];
+  const guardContext = fullDetail.guardContext
+    ? {
+        ...fullDetail.guardContext,
+        onDemandInjections: Array.isArray(fullDetail.guardContext.onDemandInjections)
+          ? fullDetail.guardContext.onDemandInjections.map((it) => ({ ...it }))
+          : [],
+        nonDefaultOverrides: Array.isArray(fullDetail.guardContext.nonDefaultOverrides)
+          ? fullDetail.guardContext.nonDefaultOverrides.map((it) => ({ ...it }))
+          : [],
+        escapeHatches: Array.isArray(fullDetail.guardContext.escapeHatches)
+          ? [...fullDetail.guardContext.escapeHatches]
+          : [],
+        windDownState: fullDetail.guardContext.windDownState
+          ? { ...fullDetail.guardContext.windDownState }
+          : { level: 'none', label: '正常', active: false }
+      }
+    : null;
+  if (guardContext && fullDetail.guardContext && GUARD_STATE_EXPIRES_AT.has(fullDetail.guardContext)) {
+    GUARD_STATE_EXPIRES_AT.set(guardContext, GUARD_STATE_EXPIRES_AT.get(fullDetail.guardContext));
+  }
 
   const assemblePayload = (payloadTrimmed, bytesEstimate = 0) => {
     const stepsTruncated = steps.length < fullSteps.length;
@@ -3254,6 +3735,7 @@ function projectWindowedSessionResponse(
         executions
       },
       available: fullDetail.available,
+      guardContext,
       pagination: {
         stepsTotal: fullSteps.length,
         stepsTruncated,
@@ -3452,6 +3934,8 @@ export function readSessionDetail(
   const fullTranscriptPath = join(appRootDir, 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
   const summariesPath = join(appRootDir, 'conversation_summaries.db');
   const prefixFpPath = join(getPluginDataDir(dataDir), 'prefix-fingerprints.json');
+  const statePath = getStatePath(dataDir, conversationId);
+  const settingsPath = getSettingsPath(dataDir);
 
   const hasDb = existsSync(dbPath);
   const hasTranscript = existsSync(transcriptPath);
@@ -3465,10 +3949,10 @@ export function readSessionDetail(
   const numberFormat = resolveSessionNumberFormat(dataDir);
   const windowTag = `${maxSteps}:${maxEvents}:${maxCommands}:${maxOpsPerFile}:${maxResponseBytes}`;
   const cacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}::${windowTag}`;
-  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}|nf:${numberFormat}`;
+  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, fullTranscriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath, statePath, settingsPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}|nf:${numberFormat}`;
   if (!forceRefresh) {
     const cached = getLruEntryFromMap(SESSION_LRU_CACHE, cacheKey, cacheStamp);
-    if (cached) return cached;
+    if (cached && isGuardContextCacheValid(cached.guardContext, now)) return cached;
   }
 
   const fullRes = readFullSessionDetail(conversationId, {
@@ -3526,6 +4010,8 @@ export async function readSessionDetailAsync(
   const fullTranscriptPath = join(appRootDir, 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
   const summariesPath = join(appRootDir, 'conversation_summaries.db');
   const prefixFpPath = join(getPluginDataDir(dataDir), 'prefix-fingerprints.json');
+  const statePath = getStatePath(dataDir, conversationId);
+  const settingsPath = getSettingsPath(dataDir);
 
   const hasDb = existsSync(dbPath);
   const hasTranscript = existsSync(transcriptPath);
@@ -3540,13 +4026,13 @@ export async function readSessionDetailAsync(
   const numberFormat = resolveSessionNumberFormat(dataDir);
   const cacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}::${windowTag}`;
   const fullCacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}`;
-  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}|nf:${numberFormat}`;
+  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, fullTranscriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath, statePath, settingsPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}|nf:${numberFormat}`;
 
   if (!forceRefresh) {
     const cached = getLruEntryFromMap(SESSION_LRU_CACHE, cacheKey, cacheStamp);
-    if (cached) return cached;
+    if (cached && isGuardContextCacheValid(cached.guardContext, now)) return cached;
     const fullCached = getLruEntryFromMap(FULL_SESSION_LRU_CACHE, fullCacheKey, cacheStamp);
-    if (fullCached && fullCached.found) {
+    if (fullCached && fullCached.found && isGuardContextCacheValid(fullCached.guardContext, now)) {
       const response = projectWindowedSessionResponse(fullCached, {
         maxSteps,
         maxEvents,
@@ -3612,6 +4098,9 @@ export async function readSessionDetailAsync(
       transcript,
       hasTranscript: hasTranscript && !transcriptGated,
       hasFullTranscript,
+      transcriptPath,
+      fullTranscriptPath,
+      transcriptGated,
       numberFormat,
       now
     });

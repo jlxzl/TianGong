@@ -194,6 +194,32 @@ import {
   background: var(--border, rgba(127, 127, 127, 0.2));
   color: var(--foreground, #1f2328);
 }
+@media (max-width: 640px) {
+  .tg-ctx-tabbar {
+    flex-shrink: 1;
+    min-width: 0;
+    max-width: calc(100vw - 160px);
+    margin-right: 4px;
+    padding: 1px;
+    gap: 1px;
+    overflow: hidden;
+  }
+  .tg-ctx-tab-btn {
+    padding: 0 5px;
+    gap: 2px;
+    font-size: 11px;
+    min-width: 0;
+  }
+  .tg-ctx-tab-icon {
+    display: none;
+  }
+  .tg-ctx-badge {
+    min-width: 14px;
+    height: 14px;
+    padding: 0 3px;
+    font-size: 9px;
+  }
+}
 .tg-ctx-dot-warn {
   width: 6px;
   height: 6px;
@@ -693,6 +719,7 @@ import {
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 16px;
 }
 .tg-views-pane[hidden] {
@@ -736,6 +763,7 @@ import {
   flex: 1 1 auto;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 12px 14px;
 }
 .tg-drawer-actions {
@@ -953,6 +981,9 @@ import {
   let modalFullView = false;
   let modalDrawerOpen = false;
   let modalDrawerReqSeq = 0;
+  let modalReturnFocusEl = null;
+  let modalDrawerReturnFocusEl = null;
+  let overlayDrawerReturnFocusEl = null;
   let lastHandledEscapeEvent = null;
 
   const sessionDataCache = new Map();
@@ -2254,10 +2285,268 @@ import {
     let hops = 0;
     while (cur && hops < 64) {
       if (doc && (cur === doc.body || cur === doc.documentElement)) return true;
-      cur = cur.parentNode || null;
+      cur = cur.parentNode || cur.host || null;
       hops += 1;
     }
     return false;
+  }
+
+  function isNodeInsideComposed(container, node) {
+    if (!container || !node || typeof node !== 'object') return false;
+    if (container === node) return true;
+    if (isDescendantOrSelf(container, node)) return true;
+    let cur = node;
+    let hops = 0;
+    while (cur && hops < 64) {
+      if (cur === container) return true;
+      cur = cur.parentNode || cur.host || null;
+      hops += 1;
+    }
+    return false;
+  }
+
+  function isNodeDisabled(el) {
+    if (!el || typeof el !== 'object') return false;
+    if (el.disabled === true) return true;
+    if (typeof el.hasAttribute === 'function' && el.hasAttribute('disabled')) return true;
+    return false;
+  }
+
+  function isNodeHiddenOrInert(el) {
+    if (!el || typeof el !== 'object') return false;
+    if (el.hidden === true || el.inert === true) return true;
+    if (typeof el.hasAttribute === 'function') {
+      if (el.hasAttribute('hidden') || el.hasAttribute('inert')) return true;
+    }
+    if (el.style && (el.style.display === 'none' || el.style.visibility === 'hidden')) {
+      return true;
+    }
+    if (el.nodeType === 1 && typeof getComputedStyle === 'function') {
+      try {
+        const cs = getComputedStyle(el);
+        if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return true;
+      } catch {
+        // 忽略模拟节点或脱离树节点的样式读取异常
+      }
+    }
+    return false;
+  }
+
+  function isFocusableAndConnected(el) {
+    if (!el || typeof el !== 'object') return false;
+    if (typeof el.focus !== 'function') return false;
+    if (!isNodeConnected(el)) return false;
+    if (isNodeDisabled(el)) return false;
+    const doc = getDoc();
+    let cur = el;
+    let hops = 0;
+    while (cur && hops < 64) {
+      if (doc && (cur === doc || cur === doc.documentElement)) break;
+      if (isNodeHiddenOrInert(cur)) return false;
+      const tag = typeof cur.tagName === 'string' ? cur.tagName.toUpperCase() : '';
+      if (cur !== el && tag === 'FIELDSET' && isNodeDisabled(cur)) {
+        return false;
+      }
+      cur = cur.parentNode || cur.host || null;
+      hops += 1;
+    }
+    return true;
+  }
+
+  function captureDeepActiveElement(docArg) {
+    const doc = docArg || getDoc();
+    if (!doc) return null;
+    let active = doc.activeElement || null;
+    if (!active) return null;
+    const seen = typeof Set === 'function' ? new Set() : null;
+    let depth = 0;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement && depth < 16) {
+      if (seen) {
+        if (seen.has(active)) break;
+        seen.add(active);
+      }
+      const next = active.shadowRoot.activeElement;
+      if (!next || next === active) break;
+      active = next;
+      depth += 1;
+    }
+    if (!active || active === doc.body || active === doc.documentElement) {
+      return null;
+    }
+    const tag = typeof active.tagName === 'string' ? active.tagName.toUpperCase() : '';
+    if (tag === 'BODY' || tag === 'HTML') {
+      return null;
+    }
+    return active;
+  }
+
+  function isNativeDialogOpen(dlg) {
+    if (!dlg || typeof dlg !== 'object') return false;
+    const tag = typeof dlg.tagName === 'string' ? dlg.tagName.toUpperCase() : '';
+    if (tag && tag !== 'DIALOG') return false;
+    return Boolean(
+      dlg.open === true ||
+      (typeof dlg.hasAttribute === 'function' && dlg.hasAttribute('open'))
+    );
+  }
+
+  function findOpenNativeDialogInRoot(root, depth) {
+    if (!root || (depth || 0) > 3) return false;
+    const nextDepth = (depth || 0) + 1;
+    if (typeof root.querySelectorAll === 'function') {
+      try {
+        const list = root.querySelectorAll('dialog');
+        for (const dlg of list) {
+          if (isNativeDialogOpen(dlg)) return true;
+        }
+        const nestedHosts = root.querySelectorAll(
+          '[' + ROOT_ATTR + '="release-notes-modal"], ' +
+          '[' + ROOT_ATTR + '="panel-overlay"], ' +
+          '[' + ROOT_ATTR + '="panel-page"]'
+        );
+        for (const host of nestedHosts) {
+          if (host && host.shadowRoot && findOpenNativeDialogInRoot(host.shadowRoot, nextDepth)) {
+            return true;
+          }
+        }
+      } catch {
+        // 忽略宿主 querySelectorAll 异常
+      }
+    }
+    if (typeof root.querySelector === 'function') {
+      try {
+        const openDlg = root.querySelector('dialog[open]');
+        if (isNativeDialogOpen(openDlg)) return true;
+        const anyDlg = root.querySelector('dialog');
+        if (isNativeDialogOpen(anyDlg)) return true;
+      } catch {
+        // 忽略宿主 querySelector 异常
+      }
+    }
+    return false;
+  }
+
+  function hasOpenTopReleaseNotesModal(docArg) {
+    const doc = docArg || getDoc();
+    if (!doc || typeof doc.querySelector !== 'function') return false;
+    try {
+      const host = doc.querySelector('[' + ROOT_ATTR + '="release-notes-modal"]');
+      if (!host) return false;
+      if (host.shadowRoot && findOpenNativeDialogInRoot(host.shadowRoot, 1)) {
+        return true;
+      }
+      return findOpenNativeDialogInRoot(host, 1);
+    } catch {
+      return false;
+    }
+  }
+
+  function hasOpenTopNativeDialog(docArg) {
+    const doc = docArg || getDoc();
+    if (!doc) return false;
+
+    if (hasOpenTopReleaseNotesModal(doc)) return true;
+    if (findOpenNativeDialogInRoot(doc, 0)) return true;
+
+    if (typeof doc.querySelector === 'function') {
+      for (const rv of ['release-notes-modal', 'panel-overlay', 'panel-page']) {
+        try {
+          const host = doc.querySelector('[' + ROOT_ATTR + '="' + rv + '"]');
+          if (host && host.shadowRoot && findOpenNativeDialogInRoot(host.shadowRoot, 1)) {
+            return true;
+          }
+          if (host && findOpenNativeDialogInRoot(host, 1)) {
+            return true;
+          }
+        } catch {
+          // 忽略单节点查询异常
+        }
+      }
+    }
+
+    // 穿透当前焦点链，兼容未标注 data-tiangong-root 的任意 Shadow DOM 原生 <dialog open>
+    let cur = doc.activeElement || null;
+    const seen = typeof Set === 'function' ? new Set() : null;
+    let depth = 0;
+    while (cur && depth < 16) {
+      if (seen) {
+        if (seen.has(cur)) break;
+        seen.add(cur);
+      }
+      if (isNativeDialogOpen(cur)) return true;
+      if (typeof cur.closest === 'function') {
+        try {
+          const ancDlg = cur.closest('dialog');
+          if (isNativeDialogOpen(ancDlg)) return true;
+        } catch {
+          // 忽略 closest 异常
+        }
+      }
+      let anc = cur.parentNode || null;
+      let hops = 0;
+      while (anc && hops < 32) {
+        if (isNativeDialogOpen(anc)) return true;
+        anc = anc.parentNode || null;
+        hops += 1;
+      }
+      if (cur.shadowRoot) {
+        if (findOpenNativeDialogInRoot(cur.shadowRoot, 1)) return true;
+        if (cur.shadowRoot.activeElement && cur.shadowRoot.activeElement !== cur) {
+          cur = cur.shadowRoot.activeElement;
+          depth += 1;
+          continue;
+        }
+      }
+      break;
+    }
+
+    return false;
+  }
+
+  function hasOpenDevServersModal(docArg) {
+    const doc = docArg || getDoc();
+    if (!doc || typeof doc.querySelector !== 'function') return false;
+    try {
+      const m = doc.querySelector('[' + ROOT_ATTR + '="dev-servers-modal"]');
+      return Boolean(m && isNodeConnected(m) && !isNodeHiddenOrInert(m));
+    } catch {
+      return false;
+    }
+  }
+
+  function hasOpenPanelOverlay(docArg) {
+    const doc = docArg || getDoc();
+    if (!doc || typeof doc.querySelector !== 'function') return false;
+    try {
+      const p = doc.querySelector('[' + ROOT_ATTR + '="panel-overlay"]');
+      return Boolean(p && isNodeConnected(p) && !isNodeHiddenOrInert(p));
+    } catch {
+      return false;
+    }
+  }
+
+  function safeFocusElement(el) {
+    if (!isFocusableAndConnected(el)) return false;
+    try {
+      el.focus({ preventScroll: true });
+      return true;
+    } catch {
+      try {
+        el.focus();
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
+
+  function restoreFocusSafely(targetEl) {
+    if (disposed || !targetEl) return false;
+    const doc = getDoc();
+    if (hasOpenTopNativeDialog(doc) || hasOpenDevServersModal(doc)) {
+      return false;
+    }
+    return safeFocusElement(targetEl);
   }
 
   function isElementLikelyVisible(el) {
@@ -2898,11 +3187,12 @@ import {
       drawerBackdropEl = makeEl('div', 'tg-drawer-backdrop');
       setElementVisible(drawerBackdropEl, false);
       drawerBackdropEl.addEventListener('click', () => {
-        closePreviewDrawer();
+        closeOverlayDrawer();
       });
 
       drawerEl = makeEl('aside', 'tg-drawer');
       drawerEl.setAttribute('aria-label', '详情预览抽屉');
+      drawerEl.setAttribute('tabindex', '-1');
       setElementVisible(drawerEl, false);
 
       shell.appendChild(main);
@@ -3121,18 +3411,20 @@ import {
     if (disposed || !settingsState.enabled) return;
     const cleanId = String(targetConvId || currentConversationId || '').trim();
     if (!cleanId) return;
-    closePreviewDrawer();
-    closeModalPreviewDrawer();
     if (cleanId === currentConversationId) {
       if (shouldShowContextTab()) {
-        closeContextModal();
+        closePreviewDrawerInternal({ restoreFocus: false });
+        closeContextModalInternal({ restoreFocus: false });
         setActiveTab('context');
       } else {
+        closeOverlayDrawerInternal({ restoreFocus: false });
+        closeModalPreviewDrawerInternal({ restoreFocus: false });
         openContextModal();
       }
       return;
     }
-    closeContextModal();
+    closePreviewDrawerInternal({ restoreFocus: false });
+    closeContextModalInternal({ restoreFocus: false });
     pendingPostNavIntent = {
       targetConvId: cleanId,
       mode: shouldShowContextTab() ? 'tab' : 'modal',
@@ -3363,7 +3655,7 @@ import {
 
   function unmountOverlay() {
     detachPlacementResizeObserver();
-    closeOverlayDrawer();
+    closeOverlayDrawerInternal({ restoreFocus: false });
     unmountActiveSubviews();
     if (overlayEl && typeof overlayEl.removeEventListener === 'function') {
       overlayEl.removeEventListener('dragstart', onOverlayDragStart);
@@ -3655,94 +3947,119 @@ import {
     }
   }
 
+  function renderDrawerContentPreservingFocus(ctx, renderFn) {
+    if (!ctx || !ctx.el) return;
+    const doc = getDoc();
+    const activeBefore = captureDeepActiveElement(doc);
+    const hadInnerChildFocus = Boolean(
+      activeBefore &&
+      activeBefore !== ctx.el &&
+      isNodeInsideComposed(ctx.el, activeBefore)
+    );
+    renderFn();
+    if (
+      hadInnerChildFocus &&
+      !disposed &&
+      !hasOpenTopNativeDialog(doc) &&
+      !hasOpenDevServersModal(doc)
+    ) {
+      const nextTarget =
+        (typeof ctx.el.querySelector === 'function' && ctx.el.querySelector('.tg-drawer-close')) ||
+        ctx.el;
+      safeFocusElement(nextTarget);
+    }
+  }
+
   function renderFilePreviewSuccess(ctx, req, res) {
     if (!ctx.el) return;
-    clearChildren(ctx.el);
+    renderDrawerContentPreservingFocus(ctx, () => {
+      clearChildren(ctx.el);
 
-    const copyBtn = makeEl('button', 'tg-drawer-btn');
-    copyBtn.type = 'button';
-    copyBtn.setAttribute('data-tg-drawer-action', 'copy-path');
-    const copyIcon = makeSvgIcon('copy', 12);
-    if (copyIcon) copyBtn.appendChild(copyIcon);
-    const copyTextEl = makeEl('span', '', '复制路径');
-    copyBtn.appendChild(copyTextEl);
-    copyBtn.addEventListener('click', () => {
-      const targetPath = res.path || req.filePath || '';
-      void copyPlainText(targetPath).then((ok) => {
-        if (!ctx.isOpen() || !copyTextEl) return;
-        copyTextEl.textContent = ok ? '已复制' : '复制失败';
-        if (copyFeedbackTimer) clearTimeout(copyFeedbackTimer);
-        copyFeedbackTimer = setTimeout(() => {
-          copyFeedbackTimer = null;
-          if (copyTextEl) copyTextEl.textContent = '复制路径';
-        }, 1500);
+      const copyBtn = makeEl('button', 'tg-drawer-btn');
+      copyBtn.type = 'button';
+      copyBtn.setAttribute('data-tg-drawer-action', 'copy-path');
+      const copyIcon = makeSvgIcon('copy', 12);
+      if (copyIcon) copyBtn.appendChild(copyIcon);
+      const copyTextEl = makeEl('span', '', '复制路径');
+      copyBtn.appendChild(copyTextEl);
+      copyBtn.addEventListener('click', () => {
+        const targetPath = res.path || req.filePath || '';
+        void copyPlainText(targetPath).then((ok) => {
+          if (!ctx.isOpen() || !copyTextEl) return;
+          copyTextEl.textContent = ok ? '已复制' : '复制失败';
+          if (copyFeedbackTimer) clearTimeout(copyFeedbackTimer);
+          copyFeedbackTimer = setTimeout(() => {
+            copyFeedbackTimer = null;
+            if (copyTextEl) copyTextEl.textContent = '复制路径';
+          }, 1500);
+        });
       });
-    });
 
-    const head = buildDrawerHeader(
-      res.name || req.title || '文件预览',
-      res.displayPath || req.filePath || '',
-      [copyBtn],
-      ctx.close
-    );
-    ctx.el.appendChild(head);
+      const head = buildDrawerHeader(
+        res.name || req.title || '文件预览',
+        res.displayPath || req.filePath || '',
+        [copyBtn],
+        ctx.close
+      );
+      ctx.el.appendChild(head);
 
-    const meta = makeEl('div', 'tg-drawer-meta');
-    if (res.language || res.kind) {
-      meta.appendChild(makeEl('span', 'tg-drawer-badge', String(res.language || res.kind)));
-    }
-    meta.appendChild(makeEl('span', 'tg-drawer-badge', formatBytes(res.bytes)));
-    if (typeof res.lineCount === 'number' && res.lineCount > 0) {
-      meta.appendChild(makeEl('span', 'tg-drawer-badge', res.lineCount + ' 行'));
-    }
-    if (res.displayPath || res.path) {
-      meta.appendChild(makeEl('span', 'tg-drawer-path', res.displayPath || res.path));
-    }
-    ctx.el.appendChild(meta);
-
-    const body = makeEl('div', 'tg-drawer-body');
-    if (res.truncated) {
-      body.appendChild(makeEl('div', 'tg-drawer-notice', '文件内容较长，已按预览上限截断展示。'));
-    }
-
-    if (res.kind === 'image') {
-      if (typeof res.dataUrl !== 'string' || !res.dataUrl.startsWith('data:image/')) {
-        body.appendChild(makeEl('div', 'tg-drawer-error', '图片数据无效或已损坏，无法预览。'));
-      } else {
-        const wrap = makeEl('div', 'tg-drawer-image-wrap');
-        const img = makeEl('img', 'tg-drawer-image');
-        img.setAttribute('alt', res.name || req.title || '图片预览');
-        img.setAttribute('src', res.dataUrl);
-        const info = makeEl(
-          'div',
-          'tg-drawer-image-info',
-          (res.mimeType || 'image') + ' · ' + formatBytes(res.bytes)
-        );
-        img.addEventListener('load', () => {
-          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-            info.textContent =
-              img.naturalWidth + ' x ' + img.naturalHeight + ' px · ' +
-              (res.mimeType || 'image') + ' · ' + formatBytes(res.bytes);
-          }
-        });
-        img.addEventListener('error', () => {
-          if (!ctx.isOpen()) return;
-          clearChildren(wrap);
-          wrap.appendChild(makeEl('div', 'tg-drawer-error', '图片解码失败，请在编辑器中直接查看。'));
-        });
-        wrap.appendChild(img);
-        wrap.appendChild(info);
-        body.appendChild(wrap);
+      const meta = makeEl('div', 'tg-drawer-meta');
+      if (res.language || res.kind) {
+        meta.appendChild(makeEl('span', 'tg-drawer-badge', String(res.language || res.kind)));
       }
-    } else if (res.kind === 'markdown') {
-      const mdBox = makeEl('div', 'tg-drawer-markdown');
-      renderSafeMarkdown(mdBox, res.content || '');
-      body.appendChild(mdBox);
-    } else {
-      renderCodePreviewLines(body, res.content || '');
-    }
+      meta.appendChild(makeEl('span', 'tg-drawer-badge', formatBytes(res.bytes)));
+      if (typeof res.lineCount === 'number' && res.lineCount > 0) {
+        meta.appendChild(makeEl('span', 'tg-drawer-badge', res.lineCount + ' 行'));
+      }
+      if (res.displayPath || res.path) {
+        meta.appendChild(makeEl('span', 'tg-drawer-path', res.displayPath || res.path));
+      }
+      ctx.el.appendChild(meta);
 
-    ctx.el.appendChild(body);
+      const body = makeEl('div', 'tg-drawer-body');
+      if (res.truncated) {
+        body.appendChild(makeEl('div', 'tg-drawer-notice', '文件内容较长，已按预览上限截断展示。'));
+      }
+
+      if (res.kind === 'image') {
+        if (typeof res.dataUrl !== 'string' || !res.dataUrl.startsWith('data:image/')) {
+          body.appendChild(makeEl('div', 'tg-drawer-error', '图片数据无效或已损坏，无法预览。'));
+        } else {
+          const wrap = makeEl('div', 'tg-drawer-image-wrap');
+          const img = makeEl('img', 'tg-drawer-image');
+          img.setAttribute('alt', res.name || req.title || '图片预览');
+          img.setAttribute('src', res.dataUrl);
+          const info = makeEl(
+            'div',
+            'tg-drawer-image-info',
+            (res.mimeType || 'image') + ' · ' + formatBytes(res.bytes)
+          );
+          img.addEventListener('load', () => {
+            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+              info.textContent =
+                img.naturalWidth + ' x ' + img.naturalHeight + ' px · ' +
+                (res.mimeType || 'image') + ' · ' + formatBytes(res.bytes);
+            }
+          });
+          img.addEventListener('error', () => {
+            if (!ctx.isOpen()) return;
+            clearChildren(wrap);
+            wrap.appendChild(makeEl('div', 'tg-drawer-error', '图片解码失败，请在编辑器中直接查看。'));
+          });
+          wrap.appendChild(img);
+          wrap.appendChild(info);
+          body.appendChild(wrap);
+        }
+      } else if (res.kind === 'markdown') {
+        const mdBox = makeEl('div', 'tg-drawer-markdown');
+        renderSafeMarkdown(mdBox, res.content || '');
+        body.appendChild(mdBox);
+      } else {
+        renderCodePreviewLines(body, res.content || '');
+      }
+
+      ctx.el.appendChild(body);
+    });
   }
 
   function findFleetMemberByOwnerOrId(owner, members) {
@@ -3871,119 +4188,127 @@ import {
     if (!ctx.el) return;
     const doc = getDoc();
     if (!doc) return;
-    clearChildren(ctx.el);
+    renderDrawerContentPreservingFocus(ctx, () => {
+      clearChildren(ctx.el);
 
-    const jumpBtn = makeEl('button', 'tg-drawer-btn is-primary');
-    jumpBtn.type = 'button';
-    jumpBtn.setAttribute('data-tg-drawer-action', 'jump-conversation');
-    const jumpIcon = makeSvgIcon('jump', 12);
-    if (jumpIcon) jumpBtn.appendChild(jumpIcon);
-    jumpBtn.appendChild(makeEl('span', '', '跳转到该会话'));
-    jumpBtn.addEventListener('click', () => {
-      ctx.close();
-      if (ctx.target === 'modal') closeContextModal();
-      navigateToConversation(targetId);
-    });
+      const jumpBtn = makeEl('button', 'tg-drawer-btn is-primary');
+      jumpBtn.type = 'button';
+      jumpBtn.setAttribute('data-tg-drawer-action', 'jump-conversation');
+      const jumpIcon = makeSvgIcon('jump', 12);
+      if (jumpIcon) jumpBtn.appendChild(jumpIcon);
+      jumpBtn.appendChild(makeEl('span', '', '跳转到该会话'));
+      jumpBtn.addEventListener('click', () => {
+        closePreviewDrawerInternal({ restoreFocus: false });
+        if (ctx.target === 'modal') closeContextModalInternal({ restoreFocus: false });
+        navigateToConversation(targetId);
+      });
 
-    const { member, allMembers } = buildInspectorMemberNode(req, targetId, anchorId, fleetRes, sessionRes);
-    const meta = sessionRes && sessionRes.meta ? sessionRes.meta : null;
-    const title = member.displayName || member.agentName || (meta && meta.title) || req.title || targetId;
-    ctx.el.appendChild(buildDrawerHeader(title, targetId, [jumpBtn], ctx.close));
+      const { member, allMembers } = buildInspectorMemberNode(req, targetId, anchorId, fleetRes, sessionRes);
+      const meta = sessionRes && sessionRes.meta ? sessionRes.meta : null;
+      const title = member.displayName || member.agentName || (meta && meta.title) || req.title || targetId;
+      ctx.el.appendChild(buildDrawerHeader(title, targetId, [jumpBtn], ctx.close));
 
-    const body = makeEl('div', 'tg-drawer-body');
-    const card = makeEl('div', 'tg-drawer-agent-card');
+      const body = makeEl('div', 'tg-drawer-body');
+      const card = makeEl('div', 'tg-drawer-agent-card');
 
-    const tasks = fleetRes && Array.isArray(fleetRes.tasks)
-      ? fleetRes.tasks.filter((t) => doesFleetTaskMatchMember(t, member, allMembers))
-      : [];
-    const messages = fleetRes && Array.isArray(fleetRes.messages)
-      ? fleetRes.messages.filter((msg) => doesFleetMessageMatchMember(msg, member))
-      : [];
-    const recentSteps = sessionRes && Array.isArray(sessionRes.steps) ? sessionRes.steps : [];
-    const recentEvents = sessionRes && Array.isArray(sessionRes.events) ? sessionRes.events : [];
+      const tasks = fleetRes && Array.isArray(fleetRes.tasks)
+        ? fleetRes.tasks.filter((t) => doesFleetTaskMatchMember(t, member, allMembers))
+        : [];
+      const messages = fleetRes && Array.isArray(fleetRes.messages)
+        ? fleetRes.messages.filter((msg) => doesFleetMessageMatchMember(msg, member))
+        : [];
+      const recentSteps = sessionRes && Array.isArray(sessionRes.steps) ? sessionRes.steps : [];
+      const recentEvents = sessionRes && Array.isArray(sessionRes.events) ? sessionRes.events : [];
 
-    const inspectorEl = renderAgentInspector(doc, {
-      member,
-      tasks,
-      messages,
-      recentSteps,
-      recentEvents,
-      onJumpSession: (cid) => {
-        ctx.close();
-        if (ctx.target === 'modal') closeContextModal();
-        navigateToConversation(cid);
-      },
-      onOpenContextTab: (cid) => {
-        ctx.close();
-        if (ctx.target === 'modal') closeContextModal();
-        openContextForConversation(cid);
-      }
-    });
-    if (inspectorEl && inspectorEl.classList) {
-      inspectorEl.classList.add('tg-ctx-is-compact');
-    }
-    if (inspectorEl && typeof inspectorEl.querySelectorAll === 'function') {
-      for (const sec of inspectorEl.querySelectorAll('[data-tg-agent-section]')) {
-        const key = sec.getAttribute('data-tg-agent-section');
-        const toggle = sec.querySelector('.tg-ctx-agent-section-toggle');
-        const secBody = sec.querySelector('.tg-ctx-agent-section-body');
-        if (!key || !toggle || !secBody) continue;
-        if (agentInspectorSectionStates.has(targetId + ':' + key)) {
-          const open = Boolean(agentInspectorSectionStates.get(targetId + ':' + key));
-          secBody.hidden = !open;
-          toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
-          sec.classList.toggle('tg-ctx-is-collapsed', !open);
+      const inspectorEl = renderAgentInspector(doc, {
+        member,
+        tasks,
+        messages,
+        recentSteps,
+        recentEvents,
+        onJumpSession: (cid) => {
+          closePreviewDrawerInternal({ restoreFocus: false });
+          if (ctx.target === 'modal') closeContextModalInternal({ restoreFocus: false });
+          navigateToConversation(cid);
+        },
+        onOpenContextTab: (cid) => {
+          closePreviewDrawerInternal({ restoreFocus: false });
+          if (ctx.target === 'modal') closeContextModalInternal({ restoreFocus: false });
+          openContextForConversation(cid);
         }
-        toggle.addEventListener('click', () => {
-          agentInspectorSectionStates.set(
-            targetId + ':' + key,
-            toggle.getAttribute('aria-expanded') === 'true'
-          );
-        });
+      });
+      if (inspectorEl && inspectorEl.classList) {
+        inspectorEl.classList.add('tg-ctx-is-compact');
       }
-    }
+      if (inspectorEl && typeof inspectorEl.querySelectorAll === 'function') {
+        for (const sec of inspectorEl.querySelectorAll('[data-tg-agent-section]')) {
+          const key = sec.getAttribute('data-tg-agent-section');
+          const toggle = sec.querySelector('.tg-ctx-agent-section-toggle');
+          const secBody = sec.querySelector('.tg-ctx-agent-section-body');
+          if (!key || !toggle || !secBody) continue;
+          if (agentInspectorSectionStates.has(targetId + ':' + key)) {
+            const open = Boolean(agentInspectorSectionStates.get(targetId + ':' + key));
+            secBody.hidden = !open;
+            toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+            sec.classList.toggle('tg-ctx-is-collapsed', !open);
+          }
+          toggle.addEventListener('click', () => {
+            agentInspectorSectionStates.set(
+              targetId + ':' + key,
+              toggle.getAttribute('aria-expanded') === 'true'
+            );
+          });
+        }
+      }
 
-    card.appendChild(inspectorEl);
-    body.appendChild(card);
-    ctx.el.appendChild(body);
+      card.appendChild(inspectorEl);
+      body.appendChild(card);
+      ctx.el.appendChild(body);
+    });
   }
 
   function renderAgentPreviewEmpty(ctx, req, targetId) {
     if (!ctx.el) return;
-    clearChildren(ctx.el);
-    const jumpBtn = makeEl('button', 'tg-drawer-btn is-primary');
-    jumpBtn.type = 'button';
-    jumpBtn.setAttribute('data-tg-drawer-action', 'jump-conversation');
-    const jumpIcon = makeSvgIcon('jump', 12);
-    if (jumpIcon) jumpBtn.appendChild(jumpIcon);
-    jumpBtn.appendChild(makeEl('span', '', '跳转到该会话'));
-    jumpBtn.addEventListener('click', () => {
-      ctx.close();
-      if (ctx.target === 'modal') closeContextModal();
-      navigateToConversation(targetId);
+    renderDrawerContentPreservingFocus(ctx, () => {
+      clearChildren(ctx.el);
+      const jumpBtn = makeEl('button', 'tg-drawer-btn is-primary');
+      jumpBtn.type = 'button';
+      jumpBtn.setAttribute('data-tg-drawer-action', 'jump-conversation');
+      const jumpIcon = makeSvgIcon('jump', 12);
+      if (jumpIcon) jumpBtn.appendChild(jumpIcon);
+      jumpBtn.appendChild(makeEl('span', '', '跳转到该会话'));
+      jumpBtn.addEventListener('click', () => {
+        closePreviewDrawerInternal({ restoreFocus: false });
+        if (ctx.target === 'modal') closeContextModalInternal({ restoreFocus: false });
+        navigateToConversation(targetId);
+      });
+      ctx.el.appendChild(buildDrawerHeader(req.title || targetId, targetId, [jumpBtn], ctx.close));
+      const body = makeEl('div', 'tg-drawer-body');
+      body.appendChild(makeEl('div', 'tg-drawer-empty', '未找到该子会话的明细记录，可能尚未落盘或已清理。'));
+      ctx.el.appendChild(body);
     });
-    ctx.el.appendChild(buildDrawerHeader(req.title || targetId, targetId, [jumpBtn], ctx.close));
-    const body = makeEl('div', 'tg-drawer-body');
-    body.appendChild(makeEl('div', 'tg-drawer-empty', '未找到该子会话的明细记录，可能尚未落盘或已清理。'));
-    ctx.el.appendChild(body);
   }
 
   function showDrawerLoading(ctx, titleText, subtitleText) {
     if (!ctx.el) return;
-    clearChildren(ctx.el);
-    ctx.el.appendChild(buildDrawerHeader(titleText, subtitleText, [], ctx.close));
-    const body = makeEl('div', 'tg-drawer-body');
-    body.appendChild(makeEl('div', 'tg-drawer-loading', '正在加载详情...'));
-    ctx.el.appendChild(body);
+    renderDrawerContentPreservingFocus(ctx, () => {
+      clearChildren(ctx.el);
+      ctx.el.appendChild(buildDrawerHeader(titleText, subtitleText, [], ctx.close));
+      const body = makeEl('div', 'tg-drawer-body');
+      body.appendChild(makeEl('div', 'tg-drawer-loading', '正在加载详情...'));
+      ctx.el.appendChild(body);
+    });
   }
 
   function showDrawerError(ctx, titleText, subtitleText, errorMsg, extraButtons) {
     if (!ctx.el) return;
-    clearChildren(ctx.el);
-    ctx.el.appendChild(buildDrawerHeader(titleText, subtitleText, extraButtons || [], ctx.close));
-    const body = makeEl('div', 'tg-drawer-body');
-    body.appendChild(makeEl('div', 'tg-drawer-error', errorMsg));
-    ctx.el.appendChild(body);
+    renderDrawerContentPreservingFocus(ctx, () => {
+      clearChildren(ctx.el);
+      ctx.el.appendChild(buildDrawerHeader(titleText, subtitleText, extraButtons || [], ctx.close));
+      const body = makeEl('div', 'tg-drawer-body');
+      body.appendChild(makeEl('div', 'tg-drawer-error', errorMsg));
+      ctx.el.appendChild(body);
+    });
   }
 
   function startPreviewDrawerRequest(ctx, seq, req) {
@@ -3992,137 +4317,154 @@ import {
     setElementVisible(ctx.el, true);
     setElementVisible(ctx.backdrop, true);
 
-    if (req.kind === 'file') {
-      const convId = String(req.conversationId || currentConversationId || '').trim();
-      const filePath = String(req.filePath || '').trim();
-      showDrawerLoading(ctx, req.title || '文件预览', filePath);
-      if (!convId || !filePath) {
-        showDrawerError(ctx, req.title || '文件预览', filePath, '缺少会话 ID 或文件路径。');
-        return;
+    const focusDrawerContainerIfNeeded = () => {
+      const doc = getDoc();
+      const deepActive = captureDeepActiveElement(doc);
+      if (
+        !hasOpenTopNativeDialog(doc) &&
+        !hasOpenDevServersModal(doc) &&
+        !(ctx.target !== 'modal' && hasOpenPanelOverlay(doc)) &&
+        (!deepActive || !isNodeInsideComposed(ctx.el, deepActive))
+      ) {
+        safeFocusElement(ctx.el);
       }
-      void native.callHost('insights.previewFile', {
-        conversationId: convId,
-        filePath,
-        workspaceRoot: req.workspaceRoot || currentWorkspaceRoot || undefined
-      }).then((res) => {
-        if (!ctx.isOpen() || seq !== ctx.getSeq()) return;
-        if (!res || !res.ok) {
-          showDrawerError(
-            ctx,
-            req.title || '文件预览',
-            filePath,
-            mapPreviewErrorText(res && res.code, res && res.error)
-          );
+    };
+
+    try {
+      if (req.kind === 'file') {
+        const convId = String(req.conversationId || currentConversationId || '').trim();
+        const filePath = String(req.filePath || '').trim();
+        showDrawerLoading(ctx, req.title || '文件预览', filePath);
+        if (!convId || !filePath) {
+          showDrawerError(ctx, req.title || '文件预览', filePath, '缺少会话 ID 或文件路径。');
           return;
         }
-        renderFilePreviewSuccess(ctx, req, res);
-      }).catch((err) => {
-        if (!ctx.isOpen() || seq !== ctx.getSeq()) return;
-        showDrawerError(ctx, req.title || '文件预览', filePath, String((err && err.message) || '文件预览失败'));
-      });
-      return;
-    }
-
-    if (req.kind === 'agent') {
-      const anchorId = String(req.conversationId || currentConversationId || '').trim();
-      const targetId = String(req.targetConversationId || '').trim();
-      showDrawerLoading(ctx, req.title || '子会话预览', targetId);
-      if (!targetId) {
-        showDrawerError(ctx, req.title || '子会话预览', '', '缺少目标子会话 ID。');
-        return;
-      }
-
-      let fleetDone = false;
-      let fleetOk = false;
-      let fleetRes = null;
-      let fleetErr = null;
-      let sessionDone = false;
-      let sessionOk = false;
-      let sessionRes = null;
-      let sessionErr = null;
-      let lastRenderedKey = '';
-
-      function tryUpdateAgentDrawer() {
-        if (!ctx.isOpen() || seq !== ctx.getSeq()) return;
-        if (!fleetDone && !sessionDone) return;
-
-        const hasFleetMember = Boolean(
-          fleetOk && fleetRes && fleetRes.found && Array.isArray(fleetRes.members) &&
-          fleetRes.members.some((m) => m && m.conversationId === targetId)
-        );
-        const hasSession = Boolean(sessionOk && sessionRes && sessionRes.found);
-
-        if (!hasFleetMember && !hasSession) {
-          if (!fleetDone || !sessionDone) {
-            return;
-          }
-          if (!fleetOk && !sessionOk) {
-            const jumpBtn = makeEl('button', 'tg-drawer-btn is-primary', '跳转到该会话');
-            jumpBtn.type = 'button';
-            jumpBtn.setAttribute('data-tg-drawer-action', 'jump-conversation');
-            jumpBtn.addEventListener('click', () => {
-              ctx.close();
-              if (ctx.target === 'modal') closeContextModal();
-              navigateToConversation(targetId);
-            });
-            const errMsg = String(
-              (sessionErr && sessionErr.message) ||
-              (fleetErr && fleetErr.message) ||
-              '加载子会话失败'
-            );
-            showDrawerError(ctx, req.title || '子会话预览', targetId, errMsg, [jumpBtn]);
-            return;
-          }
-          renderAgentPreviewEmpty(ctx, req, targetId);
-          return;
-        }
-
-        const renderKey = (hasFleetMember ? 'F' : '') + '|' + (hasSession ? 'S' : '');
-        if (renderKey === lastRenderedKey) return;
-        lastRenderedKey = renderKey;
-
-        renderAgentPreviewSuccess(
-          ctx,
-          req,
-          targetId,
-          anchorId,
-          fleetOk ? fleetRes : null,
-          sessionOk ? sessionRes : null
-        );
-      }
-
-      if (anchorId) {
-        void native.callHost('insights.fleet', {
-          conversationId: anchorId
+        void native.callHost('insights.previewFile', {
+          conversationId: convId,
+          filePath,
+          workspaceRoot: req.workspaceRoot || currentWorkspaceRoot || undefined
         }).then((res) => {
+          if (!ctx.isOpen() || seq !== ctx.getSeq()) return;
+          if (!res || !res.ok) {
+            showDrawerError(
+              ctx,
+              req.title || '文件预览',
+              filePath,
+              mapPreviewErrorText(res && res.code, res && res.error)
+            );
+            return;
+          }
+          renderFilePreviewSuccess(ctx, req, res);
+        }).catch((err) => {
+          if (!ctx.isOpen() || seq !== ctx.getSeq()) return;
+          showDrawerError(ctx, req.title || '文件预览', filePath, String((err && err.message) || '文件预览失败'));
+        });
+        return;
+      }
+
+      if (req.kind === 'agent') {
+        const anchorId = String(req.conversationId || currentConversationId || '').trim();
+        const targetId = String(req.targetConversationId || '').trim();
+        showDrawerLoading(ctx, req.title || '子会话预览', targetId);
+        if (!targetId) {
+          showDrawerError(ctx, req.title || '子会话预览', '', '缺少目标子会话 ID。');
+          return;
+        }
+
+        let fleetDone = false;
+        let fleetOk = false;
+        let fleetRes = null;
+        let fleetErr = null;
+        let sessionDone = false;
+        let sessionOk = false;
+        let sessionRes = null;
+        let sessionErr = null;
+        let lastRenderedKey = '';
+
+        function tryUpdateAgentDrawer() {
+          if (!ctx.isOpen() || seq !== ctx.getSeq()) return;
+          if (!fleetDone && !sessionDone) return;
+
+          const hasFleetMember = Boolean(
+            fleetOk && fleetRes && fleetRes.found && Array.isArray(fleetRes.members) &&
+            fleetRes.members.some((m) => m && m.conversationId === targetId)
+          );
+          const hasSession = Boolean(sessionOk && sessionRes && sessionRes.found);
+
+          if (!hasFleetMember && !hasSession) {
+            if (!fleetDone || !sessionDone) {
+              return;
+            }
+            if (!fleetOk && !sessionOk) {
+              const jumpBtn = makeEl('button', 'tg-drawer-btn is-primary', '跳转到该会话');
+              jumpBtn.type = 'button';
+              jumpBtn.setAttribute('data-tg-drawer-action', 'jump-conversation');
+              jumpBtn.addEventListener('click', () => {
+                closePreviewDrawerInternal({ restoreFocus: false });
+                if (ctx.target === 'modal') closeContextModalInternal({ restoreFocus: false });
+                navigateToConversation(targetId);
+              });
+              const errMsg = String(
+                (sessionErr && sessionErr.message) ||
+                (fleetErr && fleetErr.message) ||
+                '加载子会话失败'
+              );
+              showDrawerError(ctx, req.title || '子会话预览', targetId, errMsg, [jumpBtn]);
+              return;
+            }
+            renderAgentPreviewEmpty(ctx, req, targetId);
+            return;
+          }
+
+          const renderKey = (hasFleetMember ? 'F' : '') + '|' + (hasSession ? 'S' : '');
+          if (renderKey === lastRenderedKey) return;
+          lastRenderedKey = renderKey;
+
+          renderAgentPreviewSuccess(
+            ctx,
+            req,
+            targetId,
+            anchorId,
+            fleetOk ? fleetRes : null,
+            sessionOk ? sessionRes : null
+          );
+        }
+
+        if (anchorId) {
+          void native.callHost('insights.fleet', {
+            conversationId: anchorId
+          }).then((res) => {
+            fleetDone = true;
+            fleetOk = true;
+            fleetRes = res || null;
+            tryUpdateAgentDrawer();
+          }).catch((err) => {
+            fleetDone = true;
+            fleetOk = false;
+            fleetErr = err;
+            tryUpdateAgentDrawer();
+          });
+        } else {
           fleetDone = true;
-          fleetOk = true;
-          fleetRes = res || null;
+        }
+
+        void native.callHost('insights.session', {
+          conversationId: targetId,
+          granularity: 'turn'
+        }).then((res) => {
+          sessionDone = true;
+          sessionOk = true;
+          sessionRes = res || null;
           tryUpdateAgentDrawer();
         }).catch((err) => {
-          fleetDone = true;
-          fleetOk = false;
-          fleetErr = err;
+          sessionDone = true;
+          sessionOk = false;
+          sessionErr = err;
           tryUpdateAgentDrawer();
         });
-      } else {
-        fleetDone = true;
       }
-
-      void native.callHost('insights.session', {
-        conversationId: targetId,
-        granularity: 'turn'
-      }).then((res) => {
-        sessionDone = true;
-        sessionOk = true;
-        sessionRes = res || null;
-        tryUpdateAgentDrawer();
-      }).catch((err) => {
-        sessionDone = true;
-        sessionOk = false;
-        sessionErr = err;
-        tryUpdateAgentDrawer();
-      });
+    } finally {
+      focusDrawerContainerIfNeeded();
     }
   }
 
@@ -4133,8 +4475,25 @@ import {
       copyFeedbackTimer = null;
     }
 
+    const doc = getDoc();
+    const capturedTrigger = captureDeepActiveElement(doc);
+
     const useModalDrawer = preferredTarget === 'modal' || (modalOpen && preferredTarget !== 'overlay');
     if (useModalDrawer && modalDrawerEl && modalDrawerBackdropEl) {
+      if (!modalDrawerOpen) {
+        modalDrawerReturnFocusEl = (
+          capturedTrigger &&
+          !isNodeInsideComposed(modalDrawerEl, capturedTrigger)
+        )
+          ? capturedTrigger
+          : null;
+      } else if (
+        capturedTrigger &&
+        !isNodeInsideComposed(modalDrawerEl, capturedTrigger) &&
+        isNodeInsideComposed(modalContextPaneEl, capturedTrigger)
+      ) {
+        modalDrawerReturnFocusEl = capturedTrigger;
+      }
       modalDrawerOpen = true;
       const seq = ++modalDrawerReqSeq;
       startPreviewDrawerRequest(getDrawerTargetCtx('modal'), seq, req);
@@ -4149,6 +4508,7 @@ import {
       } else {
         openContextModal();
         if (modalDrawerEl && modalDrawerBackdropEl) {
+          modalDrawerReturnFocusEl = null;
           modalDrawerOpen = true;
           const seq = ++modalDrawerReqSeq;
           startPreviewDrawerRequest(getDrawerTargetCtx('modal'), seq, req);
@@ -4162,12 +4522,31 @@ import {
     }
     if (!drawerEl || !drawerBackdropEl) return;
 
+    if (!drawerOpen) {
+      overlayDrawerReturnFocusEl = (
+        capturedTrigger &&
+        !isNodeInsideComposed(drawerEl, capturedTrigger)
+      )
+        ? capturedTrigger
+        : null;
+    } else if (
+      capturedTrigger &&
+      !isNodeInsideComposed(drawerEl, capturedTrigger) &&
+      isNodeInsideComposed(overlayEl, capturedTrigger)
+    ) {
+      overlayDrawerReturnFocusEl = capturedTrigger;
+    }
+
     drawerOpen = true;
     const seq = ++drawerReqSeq;
     startPreviewDrawerRequest(getDrawerTargetCtx('overlay'), seq, req);
   }
 
-  function closeOverlayDrawer() {
+  function closeOverlayDrawerInternal(opts) {
+    const restoreFocus = !(opts && opts.restoreFocus === false);
+    const wasOpen = drawerOpen;
+    const triggerToRestore = overlayDrawerReturnFocusEl;
+    overlayDrawerReturnFocusEl = null;
     drawerReqSeq += 1;
     drawerOpen = false;
     if (copyFeedbackTimer) {
@@ -4183,9 +4562,20 @@ import {
       drawerBackdropEl.className = 'tg-drawer-backdrop';
       setElementVisible(drawerBackdropEl, false);
     }
+    if (restoreFocus && wasOpen && !disposed && !hasOpenPanelOverlay(getDoc())) {
+      restoreFocusSafely(triggerToRestore);
+    }
   }
 
-  function closeModalPreviewDrawer() {
+  function closeOverlayDrawer() {
+    closeOverlayDrawerInternal({ restoreFocus: true });
+  }
+
+  function closeModalPreviewDrawerInternal(opts) {
+    const restoreFocus = !(opts && opts.restoreFocus === false);
+    const wasOpen = modalDrawerOpen;
+    const triggerToRestore = modalDrawerReturnFocusEl;
+    modalDrawerReturnFocusEl = null;
     modalDrawerReqSeq += 1;
     modalDrawerOpen = false;
     if (copyFeedbackTimer) {
@@ -4201,6 +4591,20 @@ import {
       modalDrawerBackdropEl.className = 'tg-drawer-backdrop';
       setElementVisible(modalDrawerBackdropEl, false);
     }
+    if (restoreFocus && wasOpen && !disposed) {
+      if (!restoreFocusSafely(triggerToRestore) && modalOpen && modalDialogEl) {
+        restoreFocusSafely(modalDialogEl);
+      }
+    }
+  }
+
+  function closeModalPreviewDrawer() {
+    closeModalPreviewDrawerInternal({ restoreFocus: true });
+  }
+
+  function closePreviewDrawerInternal(opts) {
+    closeOverlayDrawerInternal(opts);
+    closeModalPreviewDrawerInternal(opts);
   }
 
   function closePreviewDrawer() {
@@ -4221,7 +4625,7 @@ import {
       return;
     }
     if (nextTab !== 'chat' && modalOpen) {
-      closeContextModal();
+      closeContextModalInternal({ restoreFocus: false });
     }
 
     activeTab = nextTab;
@@ -5324,8 +5728,13 @@ import {
     insertNodeIdempotently(mount.host, modalTriggerEl, mount.afterNode, mount.before);
   }
 
-  function closeContextModal() {
-    closeModalPreviewDrawer();
+  function closeContextModalInternal(opts) {
+    const restoreFocus = !(opts && opts.restoreFocus === false);
+    const wasOpen = modalOpen;
+    const triggerToRestore = modalReturnFocusEl;
+    modalReturnFocusEl = null;
+    modalDrawerReturnFocusEl = null;
+    closeModalPreviewDrawerInternal({ restoreFocus: false });
     modalOpen = false;
     modalFullView = false;
     if (modalContextHandle) {
@@ -5355,6 +5764,13 @@ import {
         if (orphan && typeof orphan.remove === 'function') orphan.remove();
       }
     }
+    if (restoreFocus && wasOpen && !disposed) {
+      restoreFocusSafely(triggerToRestore);
+    }
+  }
+
+  function closeContextModal() {
+    closeContextModalInternal({ restoreFocus: true });
   }
 
   function openContextModal(opts) {
@@ -5365,14 +5781,23 @@ import {
     if (!mountParent) return;
     const wantFull = Boolean(opts && opts.fullView);
 
-    if (modalOpen && modalHostEl && modalContextHandle && modalFullView === wantFull) {
+    if (modalOpen && modalHostEl && isNodeConnected(modalHostEl) && modalContextHandle && modalFullView === wantFull) {
       syncOverlayTheme();
       if (modalShortcutEl) modalShortcutEl.textContent = settingsState.contextModalShortcut;
       if (modalOpenTabBtn) setElementVisible(modalOpenTabBtn, shouldShowContextTab(), 'inline-flex');
       return;
     }
 
-    closeContextModal();
+    let capturedTrigger = null;
+    if (modalOpen) {
+      capturedTrigger = modalReturnFocusEl;
+      closeContextModalInternal({ restoreFocus: false });
+    } else {
+      const rawActive = captureDeepActiveElement(doc);
+      capturedTrigger = rawActive && !isInsideContextModal(rawActive) ? rawActive : null;
+      closeContextModalInternal({ restoreFocus: false });
+    }
+    modalReturnFocusEl = capturedTrigger;
     modalFullView = wantFull;
 
     modalHostEl = doc.createElement('div');
@@ -5403,6 +5828,7 @@ import {
     modalDialogEl.setAttribute('role', 'dialog');
     modalDialogEl.setAttribute('aria-modal', 'true');
     modalDialogEl.setAttribute('aria-label', '上下文快捷视图');
+    modalDialogEl.setAttribute('tabindex', '-1');
 
     const head = makeEl('div', 'tg-ctx-modal-head');
     const titleWrap = makeEl('div', 'tg-ctx-modal-title-wrap');
@@ -5419,7 +5845,7 @@ import {
     modalOpenTabBtn.setAttribute('data-tg-ctx-modal-action', 'open-tab');
     setElementVisible(modalOpenTabBtn, shouldShowContextTab(), 'inline-flex');
     modalOpenTabBtn.addEventListener('click', () => {
-      closeContextModal();
+      closeContextModalInternal({ restoreFocus: false });
       setActiveTab('context');
     });
     actions.appendChild(modalOpenTabBtn);
@@ -5451,6 +5877,7 @@ import {
 
     modalDrawerEl = makeEl('aside', 'tg-drawer');
     modalDrawerEl.setAttribute('aria-label', '详情预览抽屉');
+    modalDrawerEl.setAttribute('tabindex', '-1');
     setElementVisible(modalDrawerEl, false);
 
     shell.appendChild(main);
@@ -5478,7 +5905,7 @@ import {
       compactModal: !wantFull,
       onOpenPreview: (req) => openPreviewDrawer(req, 'modal'),
       onSwitchTab: (tab) => {
-        closeContextModal();
+        closeContextModalInternal({ restoreFocus: false });
         setActiveTab(tab);
       },
       onBadgeUpdate: handleBadgeUpdate
@@ -5491,6 +5918,15 @@ import {
       } catch {
         // Fail-Open：忽略浮层视图实时更新异常
       }
+    }
+
+    const activeAfterMount = captureDeepActiveElement(doc);
+    if (
+      !hasOpenTopNativeDialog(doc) &&
+      !hasOpenDevServersModal(doc) &&
+      (!activeAfterMount || !isInsideContextModal(activeAfterMount))
+    ) {
+      safeFocusElement(modalDialogEl);
     }
   }
 
@@ -5706,7 +6142,7 @@ import {
       pendingPostNavIntent = null;
       pendingSectionFocus = null;
       activeTab = 'chat';
-      closeContextModal();
+      closeContextModalInternal({ restoreFocus: false });
       unmountOverviewCard();
       cleanupContextJumpButtons(doc);
       unmountModalTrigger();
@@ -5722,8 +6158,8 @@ import {
     if (convChanged) {
       currentConversationId = nextConvId;
       currentWorkspaceRoot = resolveLiveWorkspaceRoot(nextConvId);
-      closePreviewDrawer();
-      closeContextModal();
+      closePreviewDrawerInternal({ restoreFocus: false });
+      closeContextModalInternal({ restoreFocus: false });
       resetBadgeForConversation(nextConvId);
 
       const hasValidNavIntent = Boolean(
@@ -5756,22 +6192,22 @@ import {
       }
       if (!shouldShowContextTab() && activeTab === 'context') {
         activeTab = 'chat';
-        closeOverlayDrawer();
+        closeOverlayDrawerInternal({ restoreFocus: false });
       }
       if (!shouldShowFleetTab() && activeTab === 'fleet') {
         activeTab = 'chat';
-        closeOverlayDrawer();
+        closeOverlayDrawerInternal({ restoreFocus: false });
       }
     } else {
       const ws = resolveLiveWorkspaceRoot(currentConversationId);
       if (ws) currentWorkspaceRoot = ws;
       if (!shouldShowContextTab() && activeTab === 'context') {
         activeTab = 'chat';
-        closeOverlayDrawer();
+        closeOverlayDrawerInternal({ restoreFocus: false });
       }
       if (!shouldShowFleetTab() && activeTab === 'fleet') {
         activeTab = 'chat';
-        closeOverlayDrawer();
+        closeOverlayDrawerInternal({ restoreFocus: false });
       }
     }
 
@@ -5802,7 +6238,7 @@ import {
 
     if (modalOpen) {
       if (prevSettings.contextPlacement !== 'hide' && settingsState.contextPlacement === 'hide') {
-        closeContextModal();
+        closeContextModalInternal({ restoreFocus: false });
       } else {
         if (modalShortcutEl) modalShortcutEl.textContent = settingsState.contextModalShortcut;
         if (modalOpenTabBtn) setElementVisible(modalOpenTabBtn, shouldShowContextTab(), 'inline-flex');
@@ -5838,7 +6274,7 @@ import {
       closeContextModal();
       return true;
     }
-    if (drawerOpen && activeTab !== 'chat') {
+    if (drawerOpen && activeTab !== 'chat' && !hasOpenPanelOverlay(getDoc())) {
       lastHandledEscapeEvent = event;
       closeOverlayDrawer();
       return true;
@@ -5846,18 +6282,10 @@ import {
     return false;
   }
 
-  function hasOpenTopReleaseNotesModal() {
-    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return false;
-    const host = document.querySelector('[data-tiangong-root="release-notes-modal"]');
-    const dlg = host && host.shadowRoot && typeof host.shadowRoot.querySelector === 'function'
-      ? host.shadowRoot.querySelector('dialog')
-      : null;
-    return Boolean(dlg && (dlg.open || (typeof dlg.hasAttribute === 'function' && dlg.hasAttribute('open'))));
-  }
-
   function onDocumentKeyDown(event) {
     if (disposed || !event) return;
-    if (hasOpenTopReleaseNotesModal()) return;
+    const doc = getDoc();
+    if (hasOpenTopNativeDialog(doc) || hasOpenDevServersModal(doc)) return;
     if (event.key === 'Escape') {
       if (handleEscapeKey(event)) {
         if (typeof event.preventDefault === 'function') event.preventDefault();
@@ -5866,6 +6294,7 @@ import {
       return;
     }
     if (!settingsState.enabled || !currentConversationId || currentIsCloudRemote || (!shouldShowModalTrigger() && !modalOpen)) return;
+    if (!modalOpen && hasOpenPanelOverlay(doc)) return;
     const parsed = parseModalShortcut(settingsState.contextModalShortcut);
     if (parsed && matchesModalShortcut(event, parsed)) {
       if (typeof event.preventDefault === 'function') event.preventDefault();
@@ -5880,7 +6309,8 @@ import {
 
   function onWindowKeyDown(event) {
     if (disposed || !event || event.key !== 'Escape') return;
-    if (hasOpenTopReleaseNotesModal()) return;
+    const doc = getDoc();
+    if (hasOpenTopNativeDialog(doc) || hasOpenDevServersModal(doc)) return;
     handleEscapeKey(event);
   }
 
@@ -6049,7 +6479,7 @@ import {
     if (disposed || activeTab === 'chat' || internalDragActive || !overlayEl || !event) return;
     if (isEventInsideOverlay(event)) {
       // 适配 Antigravity v2.37.0 侧栏拖拽会话/链接进输入框：外部拖入进入覆层时自动切回对话避免遮挡
-      closePreviewDrawer();
+      closePreviewDrawerInternal({ restoreFocus: false });
       setActiveTab('chat');
     }
   }
@@ -6119,6 +6549,9 @@ import {
     activeOverviewHostEl = null;
     activeOverviewPanelEl = null;
     internalDragActive = false;
+    modalReturnFocusEl = null;
+    modalDrawerReturnFocusEl = null;
+    overlayDrawerReturnFocusEl = null;
     lastHandledEscapeEvent = null;
 
     if (typeof unsubHostEvents === 'function') {
@@ -6291,6 +6724,8 @@ import {
     getCurrentConversationId: () => currentConversationId,
     openPreviewDrawer,
     closePreviewDrawer,
+    closeOverlayDrawer,
+    closeModalPreviewDrawer,
     openContextModal,
     closeContextModal,
     focusStepInContext,

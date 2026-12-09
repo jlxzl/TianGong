@@ -302,6 +302,15 @@ interface CapabilitiesSnapshot {
     stopGateRequireReview: boolean;
     liveVerificationEnabled?: boolean;
     liveVerifyStopGateEnabled?: boolean;
+    dailyReviewEnabled?: boolean;
+    dailyReviewCommitGateEnabled?: boolean;
+    dailyReviewStopGateEnabled?: boolean;
+    uiCraft?: {
+      enabled: boolean;
+      autoInjectEnabled: boolean;
+      staticAuditEnabled: boolean;
+      mode: 'default' | 'audit_only' | 'inject_only' | 'off';
+    };
     escalationRetryLimit: number;
     singleSession5hPct: number;
     swarm5hSoftPct: number;
@@ -565,9 +574,239 @@ let activeDocPreviewContent = '';
 let activeLogsTarget: { workspaceRoot: string; name: string } | null = null;
 let currentLogLines: ServerLogLine[] = [];
 let logsGrepTimer: number | null = null;
+let logsLoadingTimer: number | null = null;
 let logsRequestSeq = 0;
+let logsHasRenderedContent = false;
+let logsForceScrollBottom = false;
+const LOGS_NEAR_BOTTOM_PX = 24;
+const LOGS_LOADING_DELAY_MS = 150;
 const busyServerKeys = new Set<string>();
 let isStoppingAllServers = false;
+
+const dialogReturnFocusMap = new WeakMap<Element, HTMLElement>();
+const boundFocusReturnDialogs = new WeakSet<Element>();
+let pendingHostReleaseNotesTrigger: HTMLElement | null = null;
+let boundHostRnDialog: HTMLDialogElement | null = null;
+let hostRnCloseHandler: (() => void) | null = null;
+let hostReleaseNotesReqSeq = 0;
+
+function isElementConnected(el: Element | null | undefined): boolean {
+  if (!el || typeof el !== 'object') return false;
+  if (typeof el.isConnected === 'boolean') return el.isConnected;
+  let cur: any = el;
+  let hops = 0;
+  while (cur && hops < 64) {
+    if (typeof document !== 'undefined' && (cur === document.body || cur === document.documentElement)) {
+      return true;
+    }
+    const nextParent = cur.parentNode;
+    if (nextParent) {
+      if (Array.isArray(nextParent.children) && !nextParent.children.includes(cur)) {
+        return false;
+      }
+      cur = nextParent;
+    } else {
+      cur = cur.host || null;
+    }
+    hops += 1;
+  }
+  return false;
+}
+
+function walkShadowActiveElement(start: Element | null | undefined): HTMLElement | null {
+  let cur: Element | null = start || null;
+  let depth = 0;
+  while (cur && (cur as HTMLElement).shadowRoot?.activeElement && depth < 8) {
+    cur = (cur as HTMLElement).shadowRoot!.activeElement;
+    depth += 1;
+  }
+  if (!cur || (typeof document !== 'undefined' && (cur === document.body || cur === document.documentElement))) {
+    return null;
+  }
+  return cur as HTMLElement;
+}
+
+function getDeepActiveElement(): HTMLElement | null {
+  if (typeof document !== 'undefined') {
+    const fromDoc = walkShadowActiveElement(document.activeElement);
+    if (fromDoc) return fromDoc;
+  }
+  return walkShadowActiveElement((shadowRoot as unknown as { activeElement?: Element | null })?.activeElement);
+}
+
+function isDialogCurrentlyOpen(dlg: Element | null | undefined): boolean {
+  if (!dlg) return false;
+  return Boolean((dlg as HTMLDialogElement).open || dlg.hasAttribute('open'));
+}
+
+function hasOtherOpenDialog(excludeDlg?: Element | null): boolean {
+  for (const dlg of Array.from(shadowRoot.querySelectorAll('dialog'))) {
+    if (dlg !== excludeDlg && isDialogCurrentlyOpen(dlg)) {
+      return true;
+    }
+  }
+  const localRnHost = localReleaseNotesModal?.getHostElement();
+  const localRnRoot = localRnHost?.shadowRoot || localRnHost;
+  if (localRnRoot && typeof localRnRoot.querySelectorAll === 'function') {
+    for (const dlg of Array.from(localRnRoot.querySelectorAll('dialog'))) {
+      if (dlg !== excludeDlg && isDialogCurrentlyOpen(dlg)) {
+        return true;
+      }
+    }
+  }
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    for (const dlg of Array.from(document.querySelectorAll('dialog'))) {
+      if (dlg !== excludeDlg && isDialogCurrentlyOpen(dlg)) {
+        return true;
+      }
+    }
+    for (const root of Array.from(document.querySelectorAll('[data-tiangong-root]'))) {
+      const innerRoot = (root as HTMLElement).shadowRoot || root;
+      if (innerRoot && typeof innerRoot.querySelectorAll === 'function') {
+        for (const dlg of Array.from(innerRoot.querySelectorAll('dialog'))) {
+          if (dlg !== excludeDlg && isDialogCurrentlyOpen(dlg)) {
+            return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function isElementFocusableForRestore(el: Element | null | undefined): el is HTMLElement {
+  if (!el || !isElementConnected(el)) return false;
+  if ((el as HTMLButtonElement).disabled || el.hasAttribute('disabled')) return false;
+  let cur: any = el;
+  let hops = 0;
+  while (cur && hops < 64) {
+    if (cur.nodeType === 1) {
+      if (
+        cur.hidden ||
+        cur.inert === true ||
+        (typeof cur.hasAttribute === 'function' && (cur.hasAttribute('hidden') || cur.hasAttribute('inert')))
+      ) {
+        return false;
+      }
+      if (cur.style && (cur.style.display === 'none' || cur.style.visibility === 'hidden')) {
+        return false;
+      }
+      if (typeof getComputedStyle === 'function') {
+        try {
+          const cs = getComputedStyle(cur);
+          if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) {
+            return false;
+          }
+        } catch {
+          // 忽略模拟节点或脱离树节点的样式读取异常
+        }
+      }
+      const tag = typeof cur.tagName === 'string' ? cur.tagName.toUpperCase() : '';
+      if (
+        cur !== el &&
+        tag === 'FIELDSET' &&
+        (cur.disabled || (typeof cur.hasAttribute === 'function' && cur.hasAttribute('disabled')))
+      ) {
+        return false;
+      }
+    }
+    if (typeof document !== 'undefined' && (cur === document.body || cur === document.documentElement)) {
+      break;
+    }
+    cur = cur.parentNode || cur.host || null;
+    hops += 1;
+  }
+  return true;
+}
+
+function focusElementSafely(el: HTMLElement) {
+  if (typeof el.focus !== 'function') return;
+  try {
+    el.focus({ preventScroll: true });
+  } catch {
+    try {
+      el.focus();
+    } catch {
+      // 忽略模拟环境聚焦异常
+    }
+  }
+}
+
+function captureDialogReturnFocus(dlg: Element, explicitTrigger?: HTMLElement | null) {
+  const candidate = explicitTrigger !== undefined ? explicitTrigger : getDeepActiveElement();
+  if (candidate && !dlg.contains(candidate) && isElementConnected(candidate)) {
+    dialogReturnFocusMap.set(dlg, candidate);
+  } else {
+    dialogReturnFocusMap.delete(dlg);
+  }
+}
+
+function restoreDialogReturnFocus(dlg: Element) {
+  const trigger = dialogReturnFocusMap.get(dlg) || null;
+  dialogReturnFocusMap.delete(dlg);
+  if (disposed || !trigger) return;
+  if (isDialogCurrentlyOpen(dlg)) return;
+  if (hasOtherOpenDialog(dlg)) return;
+  if (!isElementFocusableForRestore(trigger)) return;
+  focusElementSafely(trigger);
+}
+
+function bindDialogFocusReturnClose(dlg: HTMLDialogElement) {
+  if (boundFocusReturnDialogs.has(dlg)) return;
+  boundFocusReturnDialogs.add(dlg);
+  dlg.addEventListener('close', () => {
+    if (isDialogCurrentlyOpen(dlg)) return;
+    restoreDialogReturnFocus(dlg);
+  });
+}
+
+function openModalDialogWithFocusReturn(dlg: HTMLDialogElement) {
+  bindDialogFocusReturnClose(dlg);
+  if (!dlg.open) {
+    captureDialogReturnFocus(dlg);
+    dlg.showModal();
+  }
+}
+
+function getExternalReleaseNotesDialog(): HTMLDialogElement | null {
+  if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return null;
+  const host = document.querySelector('[data-tiangong-root="release-notes-modal"]') as HTMLElement | null;
+  if (!host) return null;
+  const innerRoot = host.shadowRoot || host;
+  return typeof innerRoot.querySelector === 'function'
+    ? (innerRoot.querySelector('dialog') as HTMLDialogElement | null)
+    : null;
+}
+
+function bindHostReleaseNotesDialogClose(clearPendingIfClosed = false) {
+  const dlg = getExternalReleaseNotesDialog();
+  if (!dlg) {
+    if (clearPendingIfClosed) pendingHostReleaseNotesTrigger = null;
+    return;
+  }
+  if (boundHostRnDialog !== dlg) {
+    if (boundHostRnDialog && hostRnCloseHandler) {
+      boundHostRnDialog.removeEventListener('close', hostRnCloseHandler);
+    }
+    const onClose = () => {
+      if (isDialogCurrentlyOpen(dlg)) return;
+      restoreDialogReturnFocus(dlg);
+    };
+    dlg.addEventListener('close', onClose);
+    boundHostRnDialog = dlg;
+    hostRnCloseHandler = onClose;
+  }
+  if (pendingHostReleaseNotesTrigger) {
+    if (isDialogCurrentlyOpen(dlg)) {
+      if (!dlg.contains(pendingHostReleaseNotesTrigger) && isElementConnected(pendingHostReleaseNotesTrigger)) {
+        dialogReturnFocusMap.set(dlg, pendingHostReleaseNotesTrigger);
+      }
+      pendingHostReleaseNotesTrigger = null;
+    } else if (clearPendingIfClosed) {
+      pendingHostReleaseNotesTrigger = null;
+    }
+  }
+}
 
 function isSafeLoopbackUrl(raw: string): boolean {
   if (typeof raw !== 'string' || !raw || /[\x00-\x1f\x7f\s]/.test(raw)) return false;
@@ -1155,6 +1394,19 @@ function renderSettings(settings: any) {
     const drMaxIntEl = shadowRoot.getElementById('daily-review-max-intercepts') as HTMLInputElement | null;
     if (drMaxIntEl) drMaxIntEl.value = String(dr.maxInterceptsPerBatch ?? 2);
 
+    const uc = qg.uiCraft || {};
+    const ucEnabled = typeof uc.enabled === 'boolean' ? uc.enabled : true;
+    const ucEnabledEl = shadowRoot.getElementById('ui-craft-enabled') as HTMLInputElement | null;
+    if (ucEnabledEl) ucEnabledEl.checked = ucEnabled;
+    const ucAutoInjectEl = shadowRoot.getElementById('ui-craft-auto-inject') as HTMLInputElement | null;
+    if (ucAutoInjectEl) ucAutoInjectEl.checked = typeof uc.autoInjectEnabled === 'boolean' ? uc.autoInjectEnabled : true;
+    const ucStaticAuditEl = shadowRoot.getElementById('ui-craft-static-audit') as HTMLInputElement | null;
+    if (ucStaticAuditEl) ucStaticAuditEl.checked = typeof uc.staticAuditEnabled === 'boolean' ? uc.staticAuditEnabled : true;
+    shadowRoot.getElementById('ui-craft-fields-area')?.classList.toggle(
+      'is-disabled-area',
+      Boolean(settings.enabled && qg.enabled && !ucEnabled)
+    );
+
     const bpGateEl = shadowRoot.getElementById('require-blueprint-gate') as HTMLInputElement | null;
     if (bpGateEl) bpGateEl.checked = qg.swarmWorkflow.requireBlueprintGate !== false;
     ($('auto-review-loop') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.autoReviewLoopEnabled);
@@ -1451,6 +1703,11 @@ function collectPatchFromForm() {
           minChangedLines: num('daily-review-min-lines', curQg?.dailyReview?.minChangedLines ?? 60),
           maxInterceptsPerBatch: num('daily-review-max-intercepts', curQg?.dailyReview?.maxInterceptsPerBatch ?? 2)
         },
+        uiCraft: {
+          enabled: (shadowRoot.getElementById('ui-craft-enabled') as HTMLInputElement | null)?.checked ?? true,
+          autoInjectEnabled: (shadowRoot.getElementById('ui-craft-auto-inject') as HTMLInputElement | null)?.checked ?? true,
+          staticAuditEnabled: (shadowRoot.getElementById('ui-craft-static-audit') as HTMLInputElement | null)?.checked ?? true
+        },
         sessionRelay: {
           enabled: checked('relay-enabled'),
           ctxThresholdTokens: Math.round(
@@ -1536,6 +1793,14 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
         shadowRoot.getElementById('quota-guard-fields-area')?.classList.toggle(
           'is-disabled-area',
           !sc.settings.enabled || !sc.settings.modules.quotaGuard.enabled
+        );
+        shadowRoot.getElementById('ui-craft-fields-area')?.classList.toggle(
+          'is-disabled-area',
+          Boolean(
+            sc.settings.enabled &&
+            sc.settings.modules?.quotaGuard?.enabled &&
+            sc.settings.modules?.quotaGuard?.uiCraft?.enabled === false
+          )
         );
         shadowRoot.getElementById('dev-servers-policy-area')?.classList.toggle(
           'is-disabled-area',
@@ -1710,7 +1975,36 @@ function renderEvents() {
     tr.className = 'empty-row';
     const td = document.createElement('td');
     td.colSpan = 6;
-    td.textContent = currentEvents.length === 0 ? '暂无拦截或守护记录' : '当前筛选条件下无匹配记录';
+    const isFilteredEmpty = currentEvents.length > 0 && Boolean(eventFilter || actionFilter);
+    if (!isFilteredEmpty) {
+      td.textContent = '暂无拦截或守护记录';
+    } else {
+      const box = document.createElement('div');
+      box.className = 'events-empty-state';
+      const msg = document.createElement('p');
+      msg.className = 'events-empty-text';
+      msg.textContent = `当前筛选条件下无匹配记录（共 ${currentEvents.length} 条）`;
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.id = 'btn-reset-events-filter';
+      resetBtn.className = 'btn btn-sm';
+      resetBtn.setAttribute('data-action', 'clear-events-filter');
+      resetBtn.textContent = '清除筛选';
+      resetBtn.addEventListener('click', () => {
+        const fromResetBtn = getDeepActiveElement() === resetBtn;
+        ($('filter-event') as HTMLSelectElement).value = '';
+        ($('filter-action') as HTMLSelectElement).value = '';
+        renderEvents();
+        if (fromResetBtn) {
+          const filterEventEl = shadowRoot.getElementById('filter-event') as HTMLSelectElement | null;
+          if (filterEventEl && isElementFocusableForRestore(filterEventEl)) {
+            focusElementSafely(filterEventEl);
+          }
+        }
+      });
+      box.append(msg, resetBtn);
+      td.appendChild(box);
+    }
     tr.appendChild(td);
     tbody.appendChild(tr);
     return;
@@ -2105,6 +2399,8 @@ const onVisibilityChange = () => {
 
 const onPageHide = () => {
   stopDevServersPolling();
+  clearLogsLoadingTimer();
+  logsRequestSeq += 1;
   if (logsGrepTimer !== null) {
     window.clearTimeout(logsGrepTimer);
     logsGrepTimer = null;
@@ -2114,10 +2410,19 @@ const onPageHide = () => {
 document.addEventListener('visibilitychange', onVisibilityChange);
 window.addEventListener('pagehide', onPageHide);
 
-// 原生 <dialog> 确认弹窗（带重入防护与 close 事件兜底）
+// 原生 <dialog> 确认弹窗（带重入防护、焦点归还与 close 事件兜底）
 function confirmAction(title: string, message: string): Promise<boolean> {
   const dlg = $('confirm-dialog') as HTMLDialogElement;
-  if (dlg.open) dlg.close();
+  bindDialogFocusReturnClose(dlg);
+  if (dlg.open) {
+    const existingTrigger = dialogReturnFocusMap.get(dlg) || null;
+    dlg.close();
+    if (existingTrigger) {
+      dialogReturnFocusMap.set(dlg, existingTrigger);
+    }
+  } else {
+    captureDialogReturnFocus(dlg);
+  }
   $('confirm-title').textContent = title;
   $('confirm-message').textContent = message;
   return new Promise((resolve) => {
@@ -2237,9 +2542,31 @@ function bindSettingsFormEvents(formEl: HTMLElement) {
   });
 }
 
+function syncDisabledAreasFromForm() {
+  const globalOn = Boolean((shadowRoot.getElementById('global-enabled') as HTMLInputElement | null)?.checked ?? true);
+  const qgOn = Boolean((shadowRoot.getElementById('qg-enabled') as HTMLInputElement | null)?.checked ?? true);
+  const ucOn = Boolean((shadowRoot.getElementById('ui-craft-enabled') as HTMLInputElement | null)?.checked ?? true);
+  const dsOn = Boolean((shadowRoot.getElementById('ds-enabled') as HTMLInputElement | null)?.checked ?? true);
+  shadowRoot.getElementById('quota-guard-fields-area')?.classList.toggle('is-disabled-area', !globalOn || !qgOn);
+  shadowRoot.getElementById('ui-craft-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !ucOn);
+  shadowRoot.getElementById('dev-servers-policy-area')?.classList.toggle('is-disabled-area', !globalOn || !dsOn);
+}
+
 // 绑定表单与工具栏事件
-$('global-enabled').addEventListener('change', () => scheduleSave(0));
+$('global-enabled').addEventListener('change', () => {
+  syncDisabledAreasFromForm();
+  scheduleSave(0);
+});
 bindSettingsFormEvents($('settings-form'));
+$('settings-form').addEventListener('change', (e) => {
+  const target = e.target as HTMLElement | null;
+  if (
+    target &&
+    (target.id === 'qg-enabled' || target.id === 'ui-craft-enabled' || target.id === 'ds-enabled')
+  ) {
+    syncDisabledAreasFromForm();
+  }
+});
 
 const SERVER_STATUS_META: Record<string, { label: string; tone: string }> = {
   running: { label: '运行中', tone: 'is-ok' },
@@ -2824,9 +3151,7 @@ function openDocPreviewDialog(title: string, meta: string, content: string) {
   $('doc-preview-status').classList.remove('is-error');
   bodyEl.textContent = content || '（文件为空或暂不可读取）';
   bodyEl.scrollTop = 0;
-  if (!dlg.open) {
-    dlg.showModal();
-  }
+  openModalDialogWithFocusReturn(dlg);
 }
 
 function closeDocPreviewDialog() {
@@ -2858,6 +3183,16 @@ function renderCapabilities(cap: CapabilitiesSnapshot) {
             ? (g.liveVerifyStopGateEnabled !== false ? '实机验证兜底开启' : '实机验证仅引导')
             : '实机验证关闭'
         );
+      }
+      if (g.uiCraft && typeof g.uiCraft === 'object') {
+        const uiCraftLabel = g.uiCraft.mode === 'default'
+          ? 'UI Craft 双轨开启'
+          : (g.uiCraft.mode === 'audit_only'
+            ? 'UI Craft 仅静态扫描'
+            : (g.uiCraft.mode === 'inject_only'
+              ? 'UI Craft 仅自动唤醒'
+              : 'UI Craft 关闭'));
+        parts.push(uiCraftLabel);
       }
       flagsEl.textContent = parts.join(' · ');
     }
@@ -3257,14 +3592,85 @@ async function runCdpAction(
   }
 }
 
-function renderLogsViewer(lines: ServerLogLine[]) {
+function clearLogsLoadingTimer() {
+  if (logsLoadingTimer !== null) {
+    window.clearTimeout(logsLoadingTimer);
+    logsLoadingTimer = null;
+  }
+}
+
+function isViewerNearBottom(viewer: HTMLElement): boolean {
+  return (viewer.scrollHeight - viewer.scrollTop - viewer.clientHeight) <= LOGS_NEAR_BOTTOM_PX;
+}
+
+function updateLogsScrollNotice(show: boolean) {
+  const noticeEl = shadowRoot.getElementById('logs-scroll-notice');
+  if (!noticeEl) return;
+  if (show) {
+    noticeEl.removeAttribute('hidden');
+    noticeEl.hidden = false;
+  } else {
+    noticeEl.setAttribute('hidden', '');
+    noticeEl.hidden = true;
+  }
+}
+
+function renderLogsViewer(
+  lines: ServerLogLine[],
+  filterMeta?: { totalBuffered?: number; stream?: string; grep?: string }
+) {
   const viewer = $('logs-viewer');
+  const wasEmpty = !logsHasRenderedContent || viewer.children.length === 0 || Boolean(viewer.querySelector('.log-empty'));
+  const shouldStickBottom = logsForceScrollBottom || wasEmpty || isViewerNearBottom(viewer);
+  const prevScrollTop = viewer.scrollTop;
+
   viewer.textContent = '';
   if (lines.length === 0) {
+    logsHasRenderedContent = false;
+    logsForceScrollBottom = false;
+    const totalBuffered = Math.max(0, Number(filterMeta?.totalBuffered ?? 0) || 0);
+    const isFilteredEmpty =
+      totalBuffered > 0 &&
+      Boolean((filterMeta?.stream && filterMeta.stream !== 'all') || filterMeta?.grep);
     const empty = document.createElement('div');
     empty.className = 'log-empty';
-    empty.textContent = '暂无匹配的日志输出';
+    if (!isFilteredEmpty) {
+      empty.textContent = '暂无日志输出';
+    } else {
+      const box = document.createElement('div');
+      box.className = 'log-empty-state';
+      const msg = document.createElement('p');
+      msg.className = 'log-empty-text';
+      msg.textContent = `当前筛选条件下无匹配日志（共缓冲 ${totalBuffered} 行）`;
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.id = 'btn-reset-logs-filter';
+      resetBtn.className = 'btn btn-sm';
+      resetBtn.setAttribute('data-action', 'clear-logs-filter');
+      resetBtn.textContent = '清除筛选';
+      resetBtn.addEventListener('click', () => {
+        const fromResetBtn = getDeepActiveElement() === resetBtn;
+        if (logsGrepTimer !== null) {
+          window.clearTimeout(logsGrepTimer);
+          logsGrepTimer = null;
+        }
+        ($('logs-stream-filter') as HTMLSelectElement).value = 'all';
+        ($('logs-grep-input') as HTMLInputElement).value = '';
+        logsForceScrollBottom = true;
+        void loadServerLogs();
+        if (fromResetBtn) {
+          const streamFilterEl = shadowRoot.getElementById('logs-stream-filter') as HTMLSelectElement | null;
+          if (streamFilterEl && isElementFocusableForRestore(streamFilterEl)) {
+            focusElementSafely(streamFilterEl);
+          }
+        }
+      });
+      box.append(msg, resetBtn);
+      empty.appendChild(box);
+    }
     viewer.appendChild(empty);
+    viewer.scrollTop = 0;
+    updateLogsScrollNotice(false);
     return;
   }
   const frag = document.createDocumentFragment();
@@ -3289,27 +3695,64 @@ function renderLogsViewer(lines: ServerLogLine[]) {
     frag.appendChild(row);
   }
   viewer.appendChild(frag);
-  viewer.scrollTop = viewer.scrollHeight;
+  logsHasRenderedContent = true;
+  logsForceScrollBottom = false;
+
+  if (shouldStickBottom) {
+    viewer.scrollTop = viewer.scrollHeight;
+    updateLogsScrollNotice(false);
+  } else {
+    const maxScroll = Math.max(0, viewer.scrollHeight - viewer.clientHeight);
+    viewer.scrollTop = Math.max(0, Math.min(prevScrollTop, maxScroll));
+    updateLogsScrollNotice(!isViewerNearBottom(viewer));
+  }
 }
 
 async function loadServerLogs() {
   if (disposed || !activeLogsTarget) return;
+  clearLogsLoadingTimer();
   const reqId = ++logsRequestSeq;
+  const target = activeLogsTarget;
   const stream = ($('logs-stream-filter') as HTMLSelectElement).value || 'all';
   const grep = ($('logs-grep-input') as HTMLInputElement).value.trim();
   const statusEl = $('logs-status-msg');
-  statusEl.classList.remove('is-error');
-  statusEl.textContent = '正在读取日志…';
+  const viewerEl = $('logs-viewer');
+
+  const loadingTimerId = window.setTimeout(() => {
+    if (logsLoadingTimer === loadingTimerId) {
+      logsLoadingTimer = null;
+    }
+    if (disposed || reqId !== logsRequestSeq || !activeLogsTarget) return;
+    const dlg = shadowRoot.getElementById('server-logs-dialog') as HTMLDialogElement | null;
+    if (dlg && !dlg.open) return;
+    statusEl.classList.remove('is-error');
+    statusEl.classList.add('is-loading');
+    statusEl.textContent = '正在读取日志…';
+    viewerEl.setAttribute('aria-busy', 'true');
+  }, LOGS_LOADING_DELAY_MS);
+  logsLoadingTimer = loadingTimerId;
+
+  const cancelThisLoadingTimer = () => {
+    if (logsLoadingTimer === loadingTimerId) {
+      window.clearTimeout(loadingTimerId);
+      logsLoadingTimer = null;
+    }
+    if (reqId === logsRequestSeq) {
+      statusEl.classList.remove('is-loading');
+      viewerEl.removeAttribute('aria-busy');
+    }
+  };
 
   try {
     const res = await callAppTool('tg_dev_servers_action', {
       action: 'logs',
-      workspaceRoot: activeLogsTarget.workspaceRoot,
-      name: activeLogsTarget.name,
+      workspaceRoot: target.workspaceRoot,
+      name: target.name,
       tail: 300,
       stream,
       ...(grep ? { grep } : {})
     });
+    cancelThisLoadingTimer();
     if (disposed || reqId !== logsRequestSeq || !activeLogsTarget) return;
     const sc = (res?.structuredContent || {}) as any;
     const lines = Array.isArray(sc.lines) ? (sc.lines as ServerLogLine[]) : [];
@@ -3318,10 +3761,13 @@ async function loadServerLogs() {
     const portLabel = sc.actualPort ? `:${sc.actualPort}` : '';
     const total = Number(sc.totalBuffered ?? lines.length);
     $('logs-dialog-meta').textContent = `${statusLabel}${portLabel ? ` · ${portLabel}` : ''} · 缓冲 ${total} 行 / 显示 ${lines.length} 行`;
+    statusEl.classList.remove('is-error', 'is-loading');
     statusEl.textContent = `最近更新 ${formatLogTime(Date.now())}`;
-    renderLogsViewer(lines);
+    renderLogsViewer(lines, { totalBuffered: total, stream, grep });
   } catch (err: any) {
-    if (disposed || reqId !== logsRequestSeq) return;
+    cancelThisLoadingTimer();
+    if (disposed || reqId !== logsRequestSeq || !activeLogsTarget) return;
+    statusEl.classList.remove('is-loading');
     statusEl.classList.add('is-error');
     statusEl.textContent = `读取日志失败：${err?.message || '请重试'}`;
   }
@@ -3329,27 +3775,48 @@ async function loadServerLogs() {
 
 function openServerLogsDialog(item: ServerRuntimeState) {
   const dlg = $('server-logs-dialog') as HTMLDialogElement;
+  clearLogsLoadingTimer();
   activeLogsTarget = { workspaceRoot: item.workspaceRoot, name: item.name };
   currentLogLines = [];
+  logsHasRenderedContent = false;
+  logsForceScrollBottom = true;
   ($('logs-stream-filter') as HTMLSelectElement).value = 'all';
   ($('logs-grep-input') as HTMLInputElement).value = '';
   $('logs-dialog-title').textContent = `服务日志 · ${item.name}`;
   $('logs-dialog-meta').textContent = item.workspaceName || item.workspaceRoot || '';
-  $('logs-status-msg').textContent = '';
-  $('logs-viewer').textContent = '';
-  if (!dlg.open) {
-    dlg.showModal();
-  }
+  const statusEl = $('logs-status-msg');
+  statusEl.classList.remove('is-error', 'is-loading');
+  statusEl.textContent = '';
+  const viewerEl = $('logs-viewer');
+  viewerEl.textContent = '';
+  viewerEl.scrollTop = 0;
+  viewerEl.removeAttribute('aria-busy');
+  updateLogsScrollNotice(false);
+  openModalDialogWithFocusReturn(dlg);
   void loadServerLogs();
 }
 
-function closeServerLogsDialog() {
+function resetLogsDialogTransientState() {
+  clearLogsLoadingTimer();
+  logsRequestSeq += 1;
   if (logsGrepTimer !== null) {
     window.clearTimeout(logsGrepTimer);
     logsGrepTimer = null;
   }
   activeLogsTarget = null;
   currentLogLines = [];
+  logsHasRenderedContent = false;
+  logsForceScrollBottom = false;
+  const statusEl = shadowRoot.getElementById('logs-status-msg');
+  if (statusEl) {
+    statusEl.classList.remove('is-loading', 'is-error');
+  }
+  shadowRoot.getElementById('logs-viewer')?.removeAttribute('aria-busy');
+  updateLogsScrollNotice(false);
+}
+
+function closeServerLogsDialog() {
+  resetLogsDialogTransientState();
   const dlg = $('server-logs-dialog') as HTMLDialogElement;
   if (dlg.open) dlg.close();
 }
@@ -3358,13 +3825,29 @@ let localReleaseNotesModal: ReleaseNotesModalController | null = null;
 
 function openReleaseNotesModal(opts: OpenReleaseNotesOptions = {}) {
   if (typeof options.onOpenReleaseNotes === 'function') {
-    void Promise.resolve(options.onOpenReleaseNotes(opts)).catch(() => {});
+    const hostOpen = isDialogCurrentlyOpen(getExternalReleaseNotesDialog());
+    if (!hostOpen) {
+      pendingHostReleaseNotesTrigger = getDeepActiveElement();
+    }
+    const reqSeq = ++hostReleaseNotesReqSeq;
+    const openPromise = Promise.resolve(options.onOpenReleaseNotes(opts));
+    bindHostReleaseNotesDialogClose(false);
+    void openPromise
+      .then(() => {
+        if (disposed || reqSeq !== hostReleaseNotesReqSeq) return;
+        bindHostReleaseNotesDialogClose(true);
+      })
+      .catch(() => {
+        if (reqSeq === hostReleaseNotesReqSeq) pendingHostReleaseNotesTrigger = null;
+      });
     return;
   }
+  const wasOpen = Boolean(localReleaseNotesModal?.isOpen());
+  const capturedTrigger = wasOpen ? null : getDeepActiveElement();
   if (!localReleaseNotesModal) {
     localReleaseNotesModal = createReleaseNotesModalController({
       mountTarget: shadowRoot as unknown as HTMLElement,
-      getTheme: () => (hostElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light'),
+      getTheme: () => (hostEl.getAttribute('data-theme') === 'dark' ? 'dark' : 'light'),
       fetchReleaseNotes: (limit) => options.callHost('panel.getReleaseNotes', { limit: limit || 12 }),
       onAcknowledge: (ver) =>
         options
@@ -3376,7 +3859,17 @@ function openReleaseNotesModal(opts: OpenReleaseNotesOptions = {}) {
       onOpenExternalUrl: (url) => options.callHost('panel.openExternalUrl', { url }).catch(() => {})
     });
   }
-  void localReleaseNotesModal.open(opts).catch(() => {});
+  const openPromise = localReleaseNotesModal.open(opts);
+  const rnHost = localReleaseNotesModal.getHostElement();
+  const rnRoot = rnHost?.shadowRoot || rnHost;
+  const rnDlg = rnRoot?.querySelector('dialog') as HTMLDialogElement | null;
+  if (rnDlg) {
+    bindDialogFocusReturnClose(rnDlg);
+    if (!wasOpen && capturedTrigger && !rnDlg.contains(capturedTrigger)) {
+      dialogReturnFocusMap.set(rnDlg, capturedTrigger);
+    }
+  }
+  void openPromise.catch(() => {});
 }
 
 $('header-version').addEventListener('click', () => {
@@ -3418,6 +3911,8 @@ $('btn-cap-refresh').addEventListener('click', () => {
   void refreshCapabilities({ silent: false });
 });
 $('btn-doc-close').addEventListener('click', closeDocPreviewDialog);
+bindDialogFocusReturnClose($('confirm-dialog') as HTMLDialogElement);
+bindDialogFocusReturnClose($('doc-preview-dialog') as HTMLDialogElement);
 $('doc-preview-dialog').addEventListener('close', () => {
   activeDocPreviewContent = '';
   $('doc-preview-body').textContent = '';
@@ -3443,7 +3938,9 @@ $('btn-doc-copy').addEventListener('click', async () => {
 // closedby="any" 优雅降级（遵循 Modern Web Guidance dialog 规范：左键且按放均位于 dialog 外部 backdrop）
 if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
   const isOutsideDialog = (e: PointerEvent, dialog: HTMLDialogElement) => {
+    if (typeof dialog.getBoundingClientRect !== 'function') return false;
     const r = dialog.getBoundingClientRect();
+    if (r.width === 0 && r.height === 0) return false;
     return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
   };
   for (const dialog of Array.from(shadowRoot.querySelectorAll('dialog[closedby="any"]')) as HTMLDialogElement[]) {
@@ -3458,7 +3955,7 @@ if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElemen
     });
     dialog.addEventListener('pointerup', (e) => {
       const pe = e as PointerEvent;
-      if (pressedOutside && pe.target === dialog && isOutsideDialog(pe, dialog)) {
+      if (pressedOutside && pe.button === 0 && pe.target === dialog && isOutsideDialog(pe, dialog)) {
         dialog.close();
       }
       pressedOutside = false;
@@ -3550,15 +4047,33 @@ $('btn-logs-copy').addEventListener('click', async () => {
     statusEl.textContent = '当前环境限制剪贴板写入，请在日志区手动选中复制';
   }
 });
-$('btn-logs-close').addEventListener('click', closeServerLogsDialog);
 $('logs-close-top').addEventListener('click', closeServerLogsDialog);
-$('server-logs-dialog').addEventListener('close', () => {
-  if (logsGrepTimer !== null) {
-    window.clearTimeout(logsGrepTimer);
-    logsGrepTimer = null;
+$('btn-logs-scroll-bottom').addEventListener('click', () => {
+  const fromScrollBtn = getDeepActiveElement() === $('btn-logs-scroll-bottom');
+  const viewer = $('logs-viewer');
+  logsForceScrollBottom = true;
+  viewer.scrollTop = viewer.scrollHeight;
+  updateLogsScrollNotice(false);
+  if (fromScrollBtn && isElementFocusableForRestore(viewer)) {
+    focusElementSafely(viewer);
   }
-  activeLogsTarget = null;
-  currentLogLines = [];
+});
+$('logs-viewer').addEventListener('scroll', () => {
+  const viewer = $('logs-viewer');
+  if (!logsHasRenderedContent || currentLogLines.length === 0) {
+    updateLogsScrollNotice(false);
+    return;
+  }
+  if (isViewerNearBottom(viewer)) {
+    updateLogsScrollNotice(false);
+  } else {
+    logsForceScrollBottom = false;
+    updateLogsScrollNotice(true);
+  }
+});
+bindDialogFocusReturnClose($('server-logs-dialog') as HTMLDialogElement);
+$('server-logs-dialog').addEventListener('close', () => {
+  resetLogsDialogTransientState();
 });
 
 $('filter-event').addEventListener('change', renderEvents);
@@ -3794,10 +4309,19 @@ function unmount() {
     }
     quotaHistoryView = null;
   }
+  clearLogsLoadingTimer();
+  logsRequestSeq += 1;
   if (logsGrepTimer !== null) {
     window.clearTimeout(logsGrepTimer);
     logsGrepTimer = null;
   }
+  hostReleaseNotesReqSeq += 1;
+  pendingHostReleaseNotesTrigger = null;
+  if (boundHostRnDialog && hostRnCloseHandler) {
+    boundHostRnDialog.removeEventListener('close', hostRnCloseHandler);
+  }
+  boundHostRnDialog = null;
+  hostRnCloseHandler = null;
   document.removeEventListener('visibilitychange', onVisibilityChange);
   window.removeEventListener('pagehide', onPageHide);
   if (localReleaseNotesModal) {
