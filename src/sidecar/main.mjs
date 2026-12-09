@@ -15,6 +15,7 @@ import { readQuotaHistory } from '../core/antigravity-db.mjs';
 import { migrateLegacyQuotaStoreIfNeeded } from '../core/quota-store.mjs';
 import { hydrateRuntimePricing, refreshPricingCache, startPricingSync } from '../core/pricing-store.mjs';
 import { getPluginDataDir, getSettingsPath, loadSettings } from '../core/settings.mjs';
+import { getUpdateStatePath, readInstalledVersion, reconcileReleaseNotesState } from '../core/updater.mjs';
 import { getRuntimeDir, pruneStaleRuntimeRecords } from '../core/sidecar-client.mjs';
 import { startQuotaSampler } from '../core/quota-sampler.mjs';
 import { startCacheMonitor } from '../core/cache-monitor.mjs';
@@ -25,7 +26,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.15.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.16.0';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 
 function readFileFingerprint(filePath) {
@@ -78,6 +79,7 @@ export async function startSidecar(options = {}) {
     : FALLBACK_VERSION;
   const runtimeDir = getRuntimeDir(dataDir);
   const settingsPath = getSettingsPath(dataDir);
+  const updateStatePath = getUpdateStatePath(dataDir);
   const settingsPollMs = Number.isFinite(Number(options.settingsPollMs)) && Number(options.settingsPollMs) >= 100
     ? Number(options.settingsPollMs)
     : DEFAULT_SETTINGS_POLL_MS;
@@ -94,6 +96,12 @@ export async function startSidecar(options = {}) {
 
   let currentSettings = loadSettings({ dataDir });
   let lastSettingsFingerprint = readFileFingerprint(settingsPath);
+  reconcileReleaseNotesState({
+    dataDir,
+    pluginRoot,
+    currentVersion: readInstalledVersion(pluginRoot, version)
+  });
+  let lastUpdateStateFingerprint = readFileFingerprint(updateStatePath);
   const startedAt = Date.now();
   let cdpBridge = null;
   let pricingSync = null;
@@ -274,6 +282,18 @@ export async function startSidecar(options = {}) {
       void reloadSettings().catch(() => {
         // 定时重载异常忽略，下一周期重试
       });
+    }
+    const nextUpdateFingerprint = readFileFingerprint(updateStatePath);
+    if (nextUpdateFingerprint !== lastUpdateStateFingerprint) {
+      const reconciled = reconcileReleaseNotesState({
+        dataDir,
+        pluginRoot,
+        currentVersion: readInstalledVersion(pluginRoot, version)
+      });
+      lastUpdateStateFingerprint = readFileFingerprint(updateStatePath);
+      if (cdpBridge) {
+        void cdpBridge.broadcastEvent('update-state-changed', { updateState: reconciled });
+      }
     }
   }, settingsPollMs);
   if (typeof settingsTimer.unref === 'function') {

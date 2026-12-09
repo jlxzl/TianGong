@@ -26,8 +26,17 @@ import {
   INSIGHTS_SCHEMA_VERSION,
   formatLocalDateKey,
   isExpectedCacheDropCause,
-  isSafeConversationId
+  isSafeConversationId,
+  parseWorkspaceUri
 } from './insights-contract.mjs';
+import {
+  BLUEPRINT_STAGES,
+  checkBlueprintWorkspaceScope,
+  getActiveBlueprintPhase,
+  getIncompleteBlueprintGates,
+  readBlueprint,
+  resolveBlueprintPath
+} from './blueprint.mjs';
 import {
   estimateUsageCostUsd,
   formatModelLabel,
@@ -110,6 +119,7 @@ function createEmptyFleetResponse(anchorConversationId = '', rootConversationId 
     rootConversationId,
     hasSwarmPlan: false,
     swarmPlanPath: '',
+    blueprint: null,
     dataTruncated: false,
     summary: {
       totalMembers: 0,
@@ -1664,6 +1674,91 @@ function enforceFleetResponseBudget(payload, maxResponseBytes) {
 /**
  * 读取指定会话的完整多 Agent 家族视图（支持从家族树任意节点锚定、15s TTL 缓存与 4MB 响应守卫，全链路 Fail-Open）
  */
+function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now }) {
+  try {
+    let workspaceRoot = '';
+    const uris = Array.isArray(rootRow?.workspaceUris) ? rootRow.workspaceUris : [];
+    for (const uri of uris) {
+      const parsed = parseWorkspaceUri(uri);
+      if (parsed?.path) {
+        workspaceRoot = parsed.path;
+        break;
+      }
+    }
+    const bpPath = resolveBlueprintPath(rootId, { workspaceRoot, dataDir, now });
+    if (!bpPath || !existsSync(bpPath)) return null;
+    const bp = readBlueprint(bpPath);
+    if (!bp) return null;
+
+    const activePhase = getActiveBlueprintPhase(bp);
+    const incompleteGates = getIncompleteBlueprintGates(bp).map((g) => g.stage);
+
+    let scopeAudit = null;
+    if (bp.kind === 'engineering' && activePhase && bp.status !== 'completed' && bp.status !== 'abandoned') {
+      try {
+        const res = checkBlueprintWorkspaceScope({
+          workspaceRoot: bp.workspaceRoot || workspaceRoot,
+          blueprintPath: bpPath,
+          conversationId: rootId,
+          phaseId: activePhase.id,
+          dataDir,
+          now
+        });
+        if (res?.ok) {
+          scopeAudit = {
+            phaseId: res.phaseId,
+            totalChanged: res.totalChanged,
+            inScopeCount: res.inScope.length,
+            outOfScopeCount: res.outOfScope.length,
+            outOfScope: res.outOfScope.slice(0, 8)
+          };
+        }
+      } catch {
+        // 范围核查失败 Fail-Open
+      }
+    }
+
+    const phases = bp.phases.map((p) => {
+      const allSlices = (p.stages?.build?.waves || []).flatMap((w) => w.slices || []);
+      const completedSlices = allSlices.filter((s) => s.status === 'completed' || s.status === 'skipped').length;
+      const stagesMap = {};
+      for (const key of BLUEPRINT_STAGES) {
+        stagesMap[key] = p.stages?.[key]?.status || 'pending';
+      }
+      return {
+        id: p.id,
+        title: p.title,
+        status: p.status,
+        baselineCommit: p.baselineCommit || p.stages?.land?.commitHash || '',
+        sliceCount: allSlices.length,
+        completedSliceCount: completedSlices,
+        reviewRounds: Number(p.stages?.review?.rounds || 0),
+        reviewCleanZero: Boolean(p.stages?.review?.cleanZero),
+        verifyMode: p.stages?.verify?.mode || 'live',
+        stages: stagesMap
+      };
+    });
+
+    return {
+      id: bp.id,
+      kind: bp.kind,
+      status: bp.status,
+      projectTitle: bp.projectTitle,
+      goal: truncateText(bp.goal, 220),
+      workspaceMode: bp.workspaceMode,
+      relayLinked: Boolean(bp.relay?.linked),
+      confirmationReasons: (bp.confirmationReasons || []).slice(0, 5),
+      envGaps: (bp.envCheck?.gaps || []).slice(0, 5),
+      activePhaseId: activePhase?.id || '',
+      incompleteGates,
+      scopeAudit,
+      phases
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function readSessionFleet(
   conversationId,
   {
@@ -1926,6 +2021,7 @@ export function readSessionFleet(
     const swimlanes = buildFleetSwimlanes(members, safeNow);
     const anyDataTruncated = Boolean(messagesTruncated || members.some((m) => m.dataTruncated));
     const summary = buildFleetSummary(members, memberMetaById, anyDataTruncated);
+    const blueprint = buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now: safeNow });
 
     const payload = {
       schemaVersion: INSIGHTS_SCHEMA_VERSION,
@@ -1934,6 +2030,7 @@ export function readSessionFleet(
       rootConversationId: rootId,
       hasSwarmPlan,
       swarmPlanPath,
+      blueprint,
       dataTruncated: anyDataTruncated,
       summary,
       members,

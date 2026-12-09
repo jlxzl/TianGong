@@ -28,21 +28,18 @@ import {
 import { stopSidecarInstances } from './sidecar-client.mjs';
 
 const DEFAULT_REPO = 'jlxzl/TianGong';
-const DEFAULT_FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.15.0';
+const DEFAULT_FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.16.0';
 const REPO_SLUG_REGEX = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
 const SEMVER_PARSE_REGEX = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
 const MAX_RELEASE_JSON_BYTES = 1024 * 1024;
 const MAX_CHECKSUM_BYTES = 4096;
+const MAX_CHANGELOG_BYTES = 512 * 1024;
+const DEFAULT_RECENT_RELEASES_LIMIT = 12;
 const STALE_IN_PROGRESS_MS = 180 * 1000;
 const STARTUP_DELAY_MS = 45 * 1000;
 const POLL_TICK_MS = 5 * 60 * 1000;
-
-export function isSameMajorVersion(current, next) {
-  const a = String(current || '').trim().match(SEMVER_PARSE_REGEX)?.[1];
-  const b = String(next || '').trim().match(SEMVER_PARSE_REGEX)?.[1];
-  return Boolean(a !== undefined && b !== undefined && a === b);
-}
+const CHANGELOG_HEADING_RE = /^##\s+v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?)(?:\s*[（(]([^）)]+)[）)])?\s*$/;
 
 /**
  * 标准 SemVer 版本比较：a > b 返回 1，a < b 返回 -1，相等返回 0，任一格式非法返回 null
@@ -108,6 +105,116 @@ export function readInstalledVersion(pluginRoot, fallbackVersion = '0.0.0') {
   return fallbackVersion;
 }
 
+function normalizePendingReleaseNotes(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const toVersion = String(raw.toVersion || '').trim().replace(/^v/i, '');
+  if (!toVersion || compareVersions(toVersion, '0.0.0') === null) return null;
+  const fromVersion = String(raw.fromVersion || '').trim().replace(/^v/i, '');
+  const validFrom = fromVersion && compareVersions(fromVersion, '0.0.0') !== null ? fromVersion : '';
+  const source = raw.source === 'auto' || raw.source === 'manual' || raw.source === 'external'
+    ? raw.source
+    : 'auto';
+  return {
+    fromVersion: validFrom,
+    toVersion,
+    updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : 0,
+    source,
+    releaseUrl: typeof raw.releaseUrl === 'string' ? raw.releaseUrl : '',
+    notes: typeof raw.notes === 'string' ? raw.notes.slice(0, 6000) : '',
+    sidecarNotice: typeof raw.sidecarNotice === 'string' ? raw.sidecarNotice : '',
+    needsManualRefresh: Boolean(raw.needsManualRefresh)
+  };
+}
+
+function buildReleaseTagUrl(repository, version) {
+  const parsedRepo = parseRepositorySlug(repository || DEFAULT_REPO) || parseRepositorySlug(DEFAULT_REPO);
+  const clean = String(version || '').trim().replace(/^v/i, '');
+  if (!parsedRepo || !clean) return '';
+  return `https://github.com/${parsedRepo.owner}/${parsedRepo.repo}/releases/tag/${encodeURIComponent(`v${clean}`)}`;
+}
+
+/**
+ * 解析 CHANGELOG.md 中按 `## v<version>（日期）` 组织的近期版本记录（忽略围栏代码块内的伪标题）
+ */
+export function parseChangelogEntries(rawMarkdown, { maxEntries = DEFAULT_RECENT_RELEASES_LIMIT } = {}) {
+  if (typeof rawMarkdown !== 'string' || !rawMarkdown.trim()) return [];
+  const cap = Math.max(1, Math.min(50, Math.floor(Number(maxEntries) || DEFAULT_RECENT_RELEASES_LIMIT)));
+  const lines = rawMarkdown.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n');
+  const entries = [];
+  let active = null;
+  let inFence = false;
+  let fenceChar = '';
+
+  const flush = () => {
+    if (!active) return;
+    entries.push({
+      version: active.version,
+      tag: `v${active.version}`,
+      date: active.date,
+      body: active.lines.join('\n').trim()
+    });
+    active = null;
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const ch = fenceMatch[1][0];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+      } else if (ch === fenceChar) {
+        inFence = false;
+        fenceChar = '';
+      }
+      if (active) active.lines.push(line);
+      continue;
+    }
+
+    if (!inFence) {
+      const heading = line.match(CHANGELOG_HEADING_RE);
+      if (heading) {
+        flush();
+        if (entries.length >= cap) break;
+        active = {
+          version: heading[1].trim(),
+          date: String(heading[2] || '').trim(),
+          lines: []
+        };
+        continue;
+      }
+    }
+
+    if (active) {
+      active.lines.push(line);
+    }
+  }
+  flush();
+  return entries.slice(0, cap);
+}
+
+/**
+ * 从插件目录的 CHANGELOG.md 读取指定版本更新说明正文
+ */
+export function readChangelogEntryForVersion(pluginRoot, version) {
+  const cleanVer = String(version || '').trim().replace(/^v/i, '');
+  if (!pluginRoot || !cleanVer) return '';
+  try {
+    const changelogPath = join(pluginRoot, 'CHANGELOG.md');
+    if (!existsSync(changelogPath)) return '';
+    const raw = readFileSync(changelogPath, 'utf8');
+    if (Buffer.byteLength(raw, 'utf8') > MAX_CHANGELOG_BYTES) {
+      return '';
+    }
+    const entries = parseChangelogEntries(raw, { maxEntries: 50 });
+    const hit = entries.find((e) => compareVersions(e.version, cleanVer) === 0);
+    return hit ? hit.body : '';
+  } catch {
+    return '';
+  }
+}
+
 export function readUpdateState({ dataDir, currentVersion = '', now = Date.now() } = {}) {
   const filePath = getUpdateStatePath(dataDir);
   const empty = {
@@ -123,6 +230,8 @@ export function readUpdateState({ dataDir, currentVersion = '', now = Date.now()
     restarted: false,
     needsManualRefresh: false,
     sidecarNotice: '',
+    lastSeenReleaseNotesVersion: '',
+    pendingReleaseNotes: null,
     error: ''
   };
   let raw;
@@ -140,6 +249,8 @@ export function readUpdateState({ dataDir, currentVersion = '', now = Date.now()
       ...(parsed && typeof parsed === 'object' ? parsed : {}),
       currentVersion: currentVersion || parsed?.currentVersion || ''
     };
+    state.lastSeenReleaseNotesVersion = String(state.lastSeenReleaseNotesVersion || '').trim().replace(/^v/i, '');
+    state.pendingReleaseNotes = normalizePendingReleaseNotes(state.pendingReleaseNotes);
     const inProgress = ['checking', 'downloading', 'verifying', 'installing'].includes(state.status);
     if (inProgress && now - Number(state.at || 0) > STALE_IN_PROGRESS_MS) {
       state.status = 'failed';
@@ -158,17 +269,287 @@ export function readUpdateState({ dataDir, currentVersion = '', now = Date.now()
   }
 }
 
+function computeReconciledReleaseNotesPatch(state, { installedVersion, pluginRoot, repository, now }) {
+  if (!installedVersion || compareVersions(installedVersion, '0.0.0') === null) return null;
+  if (['checking', 'downloading', 'verifying', 'installing'].includes(state.status)) {
+    return null;
+  }
+  const seen = state.lastSeenReleaseNotesVersion || '';
+  const pending = state.pendingReleaseNotes;
+
+  if (pending) {
+    if (seen && compareVersions(seen, pending.toVersion) >= 0) {
+      return { pendingReleaseNotes: null };
+    }
+    if (compareVersions(installedVersion, pending.toVersion) > 0) {
+      const nextNotes = readChangelogEntryForVersion(pluginRoot, installedVersion) || pending.notes;
+      return {
+        currentVersion: installedVersion,
+        pendingReleaseNotes: {
+          ...pending,
+          toVersion: installedVersion,
+          updatedAt: now,
+          releaseUrl: buildReleaseTagUrl(repository, installedVersion) || pending.releaseUrl,
+          notes: nextNotes
+        }
+      };
+    }
+    if (!pending.notes && pluginRoot) {
+      const localNotes = readChangelogEntryForVersion(pluginRoot, pending.toVersion);
+      if (localNotes) {
+        return {
+          pendingReleaseNotes: { ...pending, notes: localNotes }
+        };
+      }
+    }
+    return null;
+  }
+
+  if (!seen) {
+    const completedUpgradeFromLegacy =
+      (state.status === 'completed' || state.status === 'current') &&
+      Number(state.lastUpdatedAt || 0) > 0 &&
+      Boolean(state.latestVersion) &&
+      compareVersions(installedVersion, state.latestVersion) === 0;
+
+    if (completedUpgradeFromLegacy) {
+      const localNotes = state.notes || readChangelogEntryForVersion(pluginRoot, installedVersion);
+      return {
+        currentVersion: installedVersion,
+        pendingReleaseNotes: {
+          fromVersion: '',
+          toVersion: installedVersion,
+          updatedAt: Number(state.lastUpdatedAt) || now,
+          source: 'auto',
+          releaseUrl: state.releaseUrl || buildReleaseTagUrl(repository, installedVersion),
+          notes: localNotes,
+          sidecarNotice: state.sidecarNotice || '',
+          needsManualRefresh: Boolean(state.needsManualRefresh)
+        }
+      };
+    }
+
+    // 首次全新安装：静默记录基线版本，不误弹更新说明
+    return {
+      currentVersion: installedVersion,
+      lastSeenReleaseNotesVersion: installedVersion
+    };
+  }
+
+  if (compareVersions(installedVersion, seen) > 0) {
+    const localNotes = readChangelogEntryForVersion(pluginRoot, installedVersion) || (
+      state.latestVersion && compareVersions(state.latestVersion, installedVersion) === 0 ? state.notes : ''
+    );
+    return {
+      currentVersion: installedVersion,
+      pendingReleaseNotes: {
+        fromVersion: seen,
+        toVersion: installedVersion,
+        updatedAt: now,
+        source: 'external',
+        releaseUrl: buildReleaseTagUrl(repository, installedVersion),
+        notes: localNotes,
+        sidecarNotice: '',
+        needsManualRefresh: false
+      }
+    };
+  }
+
+  return null;
+}
+
+/**
+ * 校对本地已安装版本与更新说明已读状态：
+ * - 首次全新安装：记录基线版本不弹窗
+ * - 刚经旧版热更新升级至新版 / 外部脚本覆盖升级：自动生成 pendingReleaseNotes 保证弹出更新说明
+ * - 已读版本 >= 待读版本：自动清理残留 pendingReleaseNotes
+ */
+export function reconcileReleaseNotesState({
+  dataDir,
+  pluginRoot,
+  currentVersion = '',
+  repository = '',
+  now = Date.now()
+} = {}) {
+  const installedVersion = String(currentVersion || readInstalledVersion(pluginRoot, '') || '')
+    .trim()
+    .replace(/^v/i, '');
+  const initial = readUpdateState({ dataDir, currentVersion: installedVersion, now });
+  if (!installedVersion || compareVersions(installedVersion, '0.0.0') === null) {
+    return initial;
+  }
+
+  const repo = repository || loadSettings({ dataDir }).autoUpdate?.repository || DEFAULT_REPO;
+  const quickPatch = computeReconciledReleaseNotesPatch(initial, {
+    installedVersion,
+    pluginRoot,
+    repository: repo,
+    now
+  });
+  if (!quickPatch) return initial;
+
+  try {
+    const filePath = getUpdateStatePath(dataDir);
+    return withFileLockSync(`${filePath}.lock`, () => {
+      const fresh = readUpdateState({ dataDir, currentVersion: installedVersion, now });
+      const patch = computeReconciledReleaseNotesPatch(fresh, {
+        installedVersion,
+        pluginRoot,
+        repository: repo,
+        now
+      });
+      if (!patch) return fresh;
+      const next = { ...fresh, ...patch, at: now };
+      atomicWriteFileSync(filePath, JSON.stringify(next, null, 2) + '\n');
+      return next;
+    });
+  } catch {
+    return { ...initial, ...quickPatch };
+  }
+}
+
+/**
+ * 标记指定版本的更新说明为已读（跨重启与多窗口去重）
+ */
+export function acknowledgeReleaseNotes({ dataDir, version = '', currentVersion = '', now = Date.now() } = {}) {
+  const cleanTarget = String(version || '').trim().replace(/^v/i, '');
+  try {
+    const filePath = getUpdateStatePath(dataDir);
+    return withFileLockSync(`${filePath}.lock`, () => {
+      const prev = readUpdateState({ dataDir, currentVersion, now });
+      const candidate = cleanTarget || prev.pendingReleaseNotes?.toVersion || prev.currentVersion || '';
+      let nextSeen = prev.lastSeenReleaseNotesVersion || '';
+      if (candidate && compareVersions(candidate, '0.0.0') !== null) {
+        if (!nextSeen || compareVersions(candidate, nextSeen) > 0) {
+          nextSeen = candidate;
+        }
+      }
+      let nextPending = prev.pendingReleaseNotes;
+      if (nextPending && nextSeen && compareVersions(nextSeen, nextPending.toVersion) >= 0) {
+        nextPending = null;
+      }
+      const next = {
+        ...prev,
+        lastSeenReleaseNotesVersion: nextSeen,
+        pendingReleaseNotes: nextPending,
+        at: now
+      };
+      atomicWriteFileSync(filePath, JSON.stringify(next, null, 2) + '\n');
+      return next;
+    });
+  } catch {
+    return readUpdateState({ dataDir, currentVersion, now });
+  }
+}
+
+/**
+ * 读取近期版本更新说明（优先离线读取随包分发的 CHANGELOG.md，缺失时回退 update-state.json 摘要）
+ */
+export function readRecentReleaseNotes({
+  pluginRoot,
+  dataDir,
+  currentVersion = '',
+  limit = DEFAULT_RECENT_RELEASES_LIMIT,
+  repository = '',
+  now = Date.now()
+} = {}) {
+  const settings = loadSettings({ dataDir });
+  const repoSlug = repository || settings.autoUpdate?.repository || DEFAULT_REPO;
+  const parsedRepo = parseRepositorySlug(repoSlug) || parseRepositorySlug(DEFAULT_REPO);
+  const repositoryUrl = parsedRepo
+    ? `https://github.com/${parsedRepo.owner}/${parsedRepo.repo}`
+    : `https://github.com/${DEFAULT_REPO}`;
+  const releasesUrl = `${repositoryUrl}/releases`;
+  const installedVer = String(currentVersion || readInstalledVersion(pluginRoot, DEFAULT_FALLBACK_VERSION) || '')
+    .trim()
+    .replace(/^v/i, '');
+  const cap = Math.max(1, Math.min(30, Math.floor(Number(limit) || DEFAULT_RECENT_RELEASES_LIMIT)));
+
+  const state = reconcileReleaseNotesState({
+    dataDir,
+    pluginRoot,
+    currentVersion: installedVer,
+    repository: repoSlug,
+    now
+  });
+
+  let entries = [];
+  try {
+    const changelogPath = pluginRoot ? join(pluginRoot, 'CHANGELOG.md') : '';
+    if (changelogPath && existsSync(changelogPath)) {
+      const raw = readFileSync(changelogPath, 'utf8');
+      if (Buffer.byteLength(raw, 'utf8') <= MAX_CHANGELOG_BYTES) {
+        entries = parseChangelogEntries(raw, { maxEntries: cap }).map((item) => ({
+          ...item,
+          releaseUrl: buildReleaseTagUrl(repoSlug, item.version)
+        }));
+      }
+    }
+  } catch {
+    entries = [];
+  }
+
+  const pending = state.pendingReleaseNotes || null;
+  const fallbackVer = pending?.toVersion || installedVer;
+  const fallbackNotes = pending?.notes || (
+    state.latestVersion && compareVersions(state.latestVersion, fallbackVer) === 0 ? state.notes : ''
+  );
+
+  if (fallbackVer && !entries.some((e) => compareVersions(e.version, fallbackVer) === 0) && fallbackNotes) {
+    entries.unshift({
+      version: fallbackVer,
+      tag: `v${fallbackVer}`,
+      date: state.publishedAt ? String(state.publishedAt).slice(0, 10) : '',
+      body: fallbackNotes,
+      releaseUrl: pending?.releaseUrl || buildReleaseTagUrl(repoSlug, fallbackVer)
+    });
+    entries = entries.slice(0, cap);
+  }
+
+  const highlightVersions = [];
+  if (pending?.toVersion) {
+    const fromVer = pending.fromVersion || '';
+    const toVer = pending.toVersion;
+    for (const entry of entries) {
+      const leTo = compareVersions(entry.version, toVer);
+      if (leTo === null || leTo > 0) continue;
+      if (fromVer) {
+        const gtFrom = compareVersions(entry.version, fromVer);
+        if (gtFrom !== null && gtFrom > 0) {
+          highlightVersions.push(entry.version);
+        }
+      } else if (leTo === 0) {
+        highlightVersions.push(entry.version);
+      }
+    }
+    if (highlightVersions.length === 0) {
+      highlightVersions.push(toVer);
+    }
+  }
+
+  return {
+    currentVersion: installedVer,
+    repositoryUrl,
+    releasesUrl,
+    pendingReleaseNotes: pending,
+    lastSeenReleaseNotesVersion: state.lastSeenReleaseNotesVersion || '',
+    highlightVersions,
+    entries
+  };
+}
+
 function writeUpdateState(dataDir, patch, now = Date.now()) {
   try {
     const filePath = getUpdateStatePath(dataDir);
     return withFileLockSync(`${filePath}.lock`, () => {
       const prev = readUpdateState({ dataDir, now });
-      const next = { ...prev, ...patch, at: now };
+      const resolved = typeof patch === 'function' ? patch(prev) : patch;
+      const next = { ...prev, ...(resolved && typeof resolved === 'object' ? resolved : {}), at: now };
       atomicWriteFileSync(filePath, JSON.stringify(next, null, 2) + '\n');
       return next;
     });
   } catch {
-    return patch;
+    return typeof patch === 'function' ? {} : patch;
   }
 }
 
@@ -512,6 +893,7 @@ export async function runUpdateInstall({
   pluginRoot,
   currentVersion,
   repository,
+  triggerSource = 'manual',
   fetcher = globalThis.fetch,
   restartFn = triggerMcpRestart,
   stopSidecarFn = stopSidecarInstances,
@@ -525,6 +907,8 @@ export async function runUpdateInstall({
   const settings = loadSettings({ dataDir });
   const version = currentVersion || readInstalledVersion(pluginRoot, DEFAULT_FALLBACK_VERSION);
   const repo = repository || settings.autoUpdate?.repository || DEFAULT_REPO;
+  const prevState = readUpdateState({ dataDir, currentVersion: version, now });
+  const pendingFromVersion = prevState.pendingReleaseNotes?.fromVersion || version;
 
   let lockNonce = acquireUpdateLock(dataDir, now);
   let targetVersion = '';
@@ -614,18 +998,31 @@ export async function runUpdateInstall({
       ? { restarted: false, scheduled: false, needsManualRefresh: false }
       : { restarted: false, scheduled: false, reason: 'missing_csrf_token', needsManualRefresh: true };
 
+    const resolvedNotes = check.notes || readChangelogEntryForVersion(pluginRoot, targetVersion);
+    const pendingReleaseNotes = {
+      fromVersion: pendingFromVersion,
+      toVersion: targetVersion,
+      updatedAt: now,
+      source: triggerSource === 'auto' ? 'auto' : 'manual',
+      releaseUrl: check.releaseUrl || buildReleaseTagUrl(repo, targetVersion),
+      notes: resolvedNotes,
+      sidecarNotice,
+      needsManualRefresh: !canAutoRestart
+    };
+
     const finishState = writeUpdateState(dataDir, {
       status: 'completed',
       currentVersion: targetVersion,
       latestVersion: targetVersion,
       releaseUrl: check.releaseUrl,
-      notes: check.notes,
+      notes: resolvedNotes,
       canInstall: false,
       lastCheckedAt: now,
       lastUpdatedAt: now,
       restarted: false,
       needsManualRefresh: !canAutoRestart,
       sidecarNotice,
+      pendingReleaseNotes,
       error: ''
     }, now);
 
@@ -648,16 +1045,24 @@ export async function runUpdateInstall({
     releaseUpdateLock(dataDir, lockNonce);
     lockNonce = '';
 
+    let finalState = finishState;
     if (canAutoRestart) {
+      const patchRestart = (ok) => (prev) => ({
+        restarted: ok,
+        needsManualRefresh: !ok,
+        ...(prev.pendingReleaseNotes && prev.pendingReleaseNotes.toVersion === targetVersion
+          ? { pendingReleaseNotes: { ...prev.pendingReleaseNotes, needsManualRefresh: !ok } }
+          : {})
+      });
       if (deferRestartMs > 0) {
         const timer = setTimeout(() => {
           void Promise.resolve(restartFn())
             .then((res) => {
               const ok = Boolean(res?.restarted);
-              writeUpdateState(dataDir, { restarted: ok, needsManualRefresh: !ok }, Date.now());
+              writeUpdateState(dataDir, patchRestart(ok), Date.now());
             })
             .catch(() => {
-              writeUpdateState(dataDir, { restarted: false, needsManualRefresh: true }, Date.now());
+              writeUpdateState(dataDir, patchRestart(false), Date.now());
             });
         }, deferRestartMs);
         timer.unref?.();
@@ -666,7 +1071,7 @@ export async function runUpdateInstall({
         const res = await restartFn();
         const ok = Boolean(res?.restarted);
         restartResult = { ...res, restarted: ok, scheduled: false, needsManualRefresh: !ok };
-        writeUpdateState(dataDir, { restarted: ok, needsManualRefresh: !ok }, now);
+        finalState = writeUpdateState(dataDir, patchRestart(ok), now);
       }
     }
 
@@ -682,7 +1087,7 @@ export async function runUpdateInstall({
         notice: sidecarNotice
       },
       state: {
-        ...finishState,
+        ...finalState,
         restarted: Boolean(restartResult?.restarted),
         needsManualRefresh: Boolean(restartResult?.needsManualRefresh)
       }
@@ -715,7 +1120,7 @@ export async function runUpdateInstall({
 /**
  * 单次后台静默轮询判定：
  * 1. autoCheckOnStart 开启且距上次检查达到间隔 -> 静默查询 GitHub Releases
- * 2. autoInstallOnIdle 开启且存在同大版本可安装更新且全部会话空闲 -> 自动 SHA256 校验覆盖并在具备凭据时热刷新 MCP
+ * 2. autoInstallOnIdle 开启且存在可安装新版本且全部会话空闲 -> 自动 SHA256 校验覆盖并在具备凭据时热刷新 MCP
  */
 export async function runBackgroundPollOnce({
   dataDir,
@@ -764,9 +1169,6 @@ export async function runBackgroundPollOnce({
     state.latestVersion &&
     compareVersions(state.latestVersion, version) > 0
   ) {
-    if (!isSameMajorVersion(version, state.latestVersion)) {
-      return { skipped: true, updated: false, checkedNow, reason: 'major_upgrade_manual_only', status: state.status };
-    }
     if (isBusyFn()) {
       return { skipped: true, updated: false, checkedNow, reason: 'sessions_busy', status: state.status };
     }
@@ -776,6 +1178,7 @@ export async function runBackgroundPollOnce({
         pluginRoot,
         currentVersion: version,
         repository: au.repository,
+        triggerSource: 'auto',
         fetcher,
         restartFn,
         stopSidecarFn,

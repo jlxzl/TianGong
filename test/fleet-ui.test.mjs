@@ -2422,3 +2422,84 @@ test('Phase 3 Final 回归(Major-3 & Minor-1/2): 并行同 stepIndex 排他隔�
   assert.match(conflictRule[1], /display\s*:\s*inline-block\s*;/);
   assert.match(conflictRule[1], /text-overflow\s*:\s*ellipsis\s*;/);
 });
+
+test('Fleet 视图全链路 5 段蓝图卡片渲染与片外改动预警', async () => {
+  const { mountSessionFleetView } = await loadCompiledFleetModule();
+  const { doc, container } = createMockDom();
+  const fixture = buildThreeTierFleetFixture();
+  fixture.blueprint = {
+    id: 'bp-fleet-ui',
+    kind: 'engineering',
+    status: 'executing',
+    projectTitle: '蓝图看板测试',
+    goal: '验证 5 段进度与越界预警',
+    workspaceMode: 'inherit',
+    relayLinked: true,
+    confirmationReasons: [],
+    envGaps: [],
+    activePhaseId: 'P1',
+    incompleteGates: ['review', 'verify', 'land'],
+    scopeAudit: {
+      phaseId: 'P1',
+      totalChanged: 3,
+      inScopeCount: 2,
+      outOfScopeCount: 1,
+      outOfScope: ['src/outside/leak.mjs']
+    },
+    phases: [
+      {
+        id: 'P1',
+        title: '底座实施',
+        status: 'in_progress',
+        baselineCommit: '',
+        sliceCount: 2,
+        completedSliceCount: 1,
+        reviewRounds: 1,
+        reviewCleanZero: false,
+        verifyMode: 'live',
+        stages: {
+          freeze: 'completed',
+          build: 'in_progress',
+          review: 'pending',
+          verify: 'pending',
+          land: 'pending'
+        }
+      },
+      {
+        id: 'P2',
+        title: '面板扩展',
+        status: 'pending',
+        baselineCommit: '',
+        sliceCount: 1,
+        completedSliceCount: 0,
+        reviewRounds: 0,
+        reviewCleanZero: false,
+        verifyMode: 'live',
+        stages: {
+          freeze: 'skipped',
+          build: 'pending',
+          review: 'pending',
+          verify: 'pending',
+          land: 'pending'
+        }
+      }
+    ]
+  };
+
+  const handle = mountSessionFleetView(container, {
+    conversationId: 'conv-root',
+    callHost: async () => fixture
+  });
+
+  await waitFor(() => Boolean(container.querySelector('.tg-fleet-blueprint')));
+  const bpEl = container.querySelector('.tg-fleet-blueprint');
+  assert.ok(bpEl, '存在 blueprint 时应渲染全链路施工蓝图卡片');
+  assert.equal(bpEl.querySelectorAll('.tg-fleet-bp-stage').length, 5, '应渲染 5 段闭环进度条');
+  assert.equal(bpEl.querySelectorAll('.tg-fleet-bp-phase-pill').length, 2, '多 Phase 时应渲染全部阶段胶囊');
+  const alertText = bpEl.querySelector('.tg-fleet-bp-alert-text')?.textContent || '';
+  assert.match(alertText, /src\/outside\/leak\.mjs/, '应提示片外越界改动文件');
+  assert.match(bpEl.textContent, /自动接力已联动/);
+
+  handle.unmount();
+  void doc;
+});

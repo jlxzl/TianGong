@@ -23,6 +23,8 @@ import {
 } from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { recordLightweightRoute } from '../../core/routing-stats.mjs';
+import { evaluateBlueprintPreToolSpawnGate } from './blueprint-guard.mjs';
+import { evaluateRelayPreToolSpawnGate } from './relay-guard.mjs';
 import {
   buildThirdPartyWindDownReason,
   formatRoleTableText,
@@ -337,6 +339,26 @@ function handleSwarmAdd(payload, args, ctx) {
     forceMultiAgentThreshold: isBatchAdd
   });
   if (lowQuotaDeny) return lowQuotaDeny;
+
+  // 延迟解析会话层级供蓝图门禁与接力换棒硬闸共用
+  let cachedHierarchy = null;
+  const getHierarchy = () => {
+    if (!cachedHierarchy) {
+      cachedHierarchy = getConversationHierarchy(payload.conversationId, {
+        appDataDir: ctx.appDataDir,
+        resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
+      });
+    }
+    return cachedHierarchy;
+  };
+
+  // 规则 5.5：Swarm 5 段全链路蓝图前置门禁（缺蓝图 / 待确认 / Wave 0 未冻结 / 同波 writeScopes 碰撞拦截，逃生口 #skip-plan）
+  const blueprintDeny = evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHierarchy });
+  if (blueprintDeny) return blueprintDeny;
+
+  // 规则 5.6：多阶段自动接力换棒硬闸（上阶段已收口且会话已越换棒红线时，拦截老会话硬扛开下一阶段，逃生口 #skip-relay）
+  const relaySpawnDeny = evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy });
+  if (relaySpawnDeny) return relaySpawnDeny;
 
   // 规则 6：系统角色（monitor 看门狗 / narrator 叙事观察员）强制锁定轻量模型
   const isSystemRoleWorker = isSwarmSystemRoleName(workerName);

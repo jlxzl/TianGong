@@ -1678,6 +1678,13 @@ input[type="checkbox"][switch] {
   flex-wrap: wrap;
 }
 
+.about-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
 .about-identity {
   display: inline-flex;
   align-items: center;

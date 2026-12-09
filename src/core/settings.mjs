@@ -22,7 +22,7 @@ import {
   TOOL_SORT_MODES
 } from './insights-contract.mjs';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   schemaVersion: SCHEMA_VERSION,
@@ -73,6 +73,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
         }
       },
       swarmWorkflow: {
+        requireBlueprintGate: true,
         autoReviewLoopEnabled: true,
         stopGateRequireReview: true,
         escalationRetryLimit: 2,
@@ -85,10 +86,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
       },
       sessionRelay: {
         enabled: true,
-        ctxThresholdTokens: 200000,
-        finalItemMaxCtxTokens: 280000,
+        ctxThresholdTokens: 300000,
+        finalItemMaxCtxTokens: 380000,
         maxCompactions: 1,
-        maxWorkers: 20,
+        maxWorkers: 35,
         maxHops: 10,
         confirmRunningTimeoutSec: 15
       }
@@ -271,17 +272,40 @@ export function sanitizeSettings(raw) {
     swarm5hHard,
     clampNumber(q.swarm5hSoftFreezePct, dqg.quota.swarm5hSoftFreezePct, 0, 100)
   );
-  const relayCtxThreshold = clampNumber(sr.ctxThresholdTokens, dqg.sessionRelay.ctxThresholdTokens, 120000, 450000, true);
-  const relayFinalCtx = Math.max(
-    relayCtxThreshold,
-    clampNumber(sr.finalItemMaxCtxTokens, dqg.sessionRelay.finalItemMaxCtxTokens, 150000, 450000, true)
-  );
-
   const rawSchemaVersion = (
     isPlainObject(raw) &&
     typeof raw.schemaVersion === 'number' &&
     Number.isFinite(raw.schemaVersion)
   ) ? raw.schemaVersion : null;
+
+  // v2 时代 sessionRelay 默认为 200K / 280K / 20 worker；升至 v3 时仅对仍停留在旧默认值的字段平滑迁移至 300K / 380K / 35 worker
+  const migratedRelayCtxRaw = (
+    rawSchemaVersion !== null &&
+    rawSchemaVersion < 3 &&
+    Number(sr.ctxThresholdTokens) === 200000
+  )
+    ? dqg.sessionRelay.ctxThresholdTokens
+    : sr.ctxThresholdTokens;
+  const migratedRelayFinalRaw = (
+    rawSchemaVersion !== null &&
+    rawSchemaVersion < 3 &&
+    Number(sr.finalItemMaxCtxTokens) === 280000
+  )
+    ? dqg.sessionRelay.finalItemMaxCtxTokens
+    : sr.finalItemMaxCtxTokens;
+  const migratedRelayWorkersRaw = (
+    rawSchemaVersion !== null &&
+    rawSchemaVersion < 3 &&
+    Number(sr.maxWorkers) === 20
+  )
+    ? dqg.sessionRelay.maxWorkers
+    : sr.maxWorkers;
+
+  const relayCtxThreshold = clampNumber(migratedRelayCtxRaw, dqg.sessionRelay.ctxThresholdTokens, 120000, 450000, true);
+  const relayFinalCtx = Math.max(
+    relayCtxThreshold,
+    clampNumber(migratedRelayFinalRaw, dqg.sessionRelay.finalItemMaxCtxTokens, 150000, 450000, true)
+  );
   // v1 时代 defaultOverviewRange 默认为 '7d'，历史保存过的旧配置文件会携带该旧默认值；升至 v2 时自动一次性迁移至 'cycle'
   const rawDefaultOverviewRange = (
     rawSchemaVersion !== null &&
@@ -344,6 +368,7 @@ export function sanitizeSettings(raw) {
           }
         },
         swarmWorkflow: {
+          requireBlueprintGate: toBool(sw.requireBlueprintGate, dqg.swarmWorkflow.requireBlueprintGate),
           autoReviewLoopEnabled: toBool(sw.autoReviewLoopEnabled, dqg.swarmWorkflow.autoReviewLoopEnabled),
           stopGateRequireReview: toBool(sw.stopGateRequireReview, dqg.swarmWorkflow.stopGateRequireReview),
           escalationRetryLimit: clampNumber(sw.escalationRetryLimit, dqg.swarmWorkflow.escalationRetryLimit, 1, 10, true),
@@ -359,7 +384,7 @@ export function sanitizeSettings(raw) {
           ctxThresholdTokens: relayCtxThreshold,
           finalItemMaxCtxTokens: relayFinalCtx,
           maxCompactions: clampNumber(sr.maxCompactions, dqg.sessionRelay.maxCompactions, 1, 5, true),
-          maxWorkers: clampNumber(sr.maxWorkers, dqg.sessionRelay.maxWorkers, 0, 200, true),
+          maxWorkers: clampNumber(migratedRelayWorkersRaw, dqg.sessionRelay.maxWorkers, 0, 200, true),
           maxHops: clampNumber(sr.maxHops, dqg.sessionRelay.maxHops, 1, 50, true),
           confirmRunningTimeoutSec: clampNumber(sr.confirmRunningTimeoutSec, dqg.sessionRelay.confirmRunningTimeoutSec, 3, 60, true)
         }

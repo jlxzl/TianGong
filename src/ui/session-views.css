@@ -5507,6 +5507,146 @@ mark.tg-ctx-find-mark.is-current {
   }
 }
 
+/* 编队全链路施工蓝图卡片 (.tg-fleet-blueprint*) */
+.tg-fleet-slot-blueprint:empty {
+  display: none;
+}
+
+.tg-fleet-blueprint {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--tg-v-border);
+  background: var(--tg-v-card);
+}
+
+.tg-fleet-bp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tg-fleet-bp-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tg-fleet-bp-goal {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--tg-v-muted);
+}
+
+.tg-fleet-bp-phases {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.tg-fleet-bp-phase-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--tg-v-border);
+  background: var(--tg-v-secondary);
+  color: var(--tg-v-muted);
+}
+
+.tg-fleet-bp-phase-pill.is-active {
+  border-color: color-mix(in srgb, var(--tg-v-primary) 55%, var(--tg-v-border));
+  color: var(--tg-v-fg);
+  font-weight: 600;
+}
+
+.tg-fleet-bp-phase-pill.is-completed {
+  border-color: color-mix(in srgb, var(--tg-v-success) 48%, var(--tg-v-border));
+  color: var(--tg-v-success);
+}
+
+.tg-fleet-bp-stages {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.tg-fleet-bp-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--tg-v-border);
+  background: var(--tg-v-secondary);
+  min-inline-size: 0;
+}
+
+.tg-fleet-bp-stage.is-completed {
+  border-color: color-mix(in srgb, var(--tg-v-success) 52%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-v-success) 9%, var(--tg-v-card));
+}
+
+.tg-fleet-bp-stage.is-in_progress {
+  border-color: color-mix(in srgb, var(--tg-tone-cyan) 56%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-tone-cyan) 10%, var(--tg-v-card));
+}
+
+.tg-fleet-bp-stage.is-skipped {
+  opacity: 0.65;
+}
+
+.tg-fleet-bp-stage-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tg-v-fg);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-fleet-bp-stage-state {
+  font-size: 10.5px;
+  color: var(--tg-v-muted);
+}
+
+.tg-fleet-bp-stage.is-completed .tg-fleet-bp-stage-state {
+  color: var(--tg-v-success);
+}
+
+.tg-fleet-bp-stage.is-in_progress .tg-fleet-bp-stage-state {
+  color: var(--tg-tone-cyan);
+}
+
+.tg-fleet-bp-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--tg-v-warning) 50%, var(--tg-v-border));
+  background: color-mix(in srgb, var(--tg-v-warning) 10%, var(--tg-v-card));
+  color: var(--tg-v-warning);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.tg-fleet-bp-alert-text {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+@container (width < 680px) {
+  .tg-fleet-bp-stages {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
 /* ============================================================================
  * 5. 编队成员检视器（AgentInspector）与编队任务范围增强样式 (.tg-ctx-*)
  * ============================================================================ */

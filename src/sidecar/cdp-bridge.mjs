@@ -46,8 +46,11 @@ import {
   saveSettings
 } from '../core/settings.mjs';
 import {
+  acknowledgeReleaseNotes,
   readInstalledVersion,
+  readRecentReleaseNotes,
   readUpdateState,
+  reconcileReleaseNotesState,
   runUpdateCheck,
   runUpdateInstall
 } from '../core/updater.mjs';
@@ -73,7 +76,7 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.15.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.16.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 3500;
@@ -490,7 +493,13 @@ export function createCdpBridge(options = {}) {
       events.reduce((sum, item) => sum + (Number(item.estimatedSavedUsd) || 0), 0).toFixed(2)
     );
     const repoSlug = settings.autoUpdate?.repository || 'jlxzl/TianGong';
-    const updateState = readUpdateState({ dataDir, currentVersion: installedVersion, now });
+    const updateState = reconcileReleaseNotesState({
+      dataDir,
+      pluginRoot,
+      currentVersion: installedVersion,
+      repository: repoSlug,
+      now
+    });
     const hostPrivacyInfo = detectHostHideAccountEmail();
 
     return {
@@ -886,7 +895,31 @@ export function createCdpBridge(options = {}) {
           currentVersion,
           fetcher: updaterFetcher
         });
+        void broadcastEvent('update-state-changed', { updateState: state });
         return { result, updateState: state };
+      }
+
+      case 'panel.getReleaseNotes': {
+        const currentVersion = readInstalledVersion(pluginRoot, version);
+        const limit = Number.isFinite(Number(params?.limit)) ? Number(params.limit) : 12;
+        return readRecentReleaseNotes({
+          pluginRoot,
+          dataDir,
+          currentVersion,
+          limit
+        });
+      }
+
+      case 'panel.ackUpdateNotes': {
+        const currentVersion = readInstalledVersion(pluginRoot, version);
+        const targetVersion = typeof params?.version === 'string' ? params.version : '';
+        const updateState = acknowledgeReleaseNotes({
+          dataDir,
+          version: targetVersion,
+          currentVersion
+        });
+        void broadcastEvent('update-state-changed', { updateState });
+        return { acknowledged: true, updateState };
       }
 
       case 'panel.applyUpdate': {
@@ -896,6 +929,7 @@ export function createCdpBridge(options = {}) {
             dataDir,
             pluginRoot,
             currentVersion,
+            triggerSource: 'manual',
             fetcher: updaterFetcher,
             ...(updaterRestartFn ? { restartFn: updaterRestartFn } : {}),
             stopSidecarFn: async () => {
@@ -915,6 +949,9 @@ export function createCdpBridge(options = {}) {
             },
             deferRestartMs: 350
           });
+          if (outcome?.state) {
+            void broadcastEvent('update-state-changed', { updateState: outcome.state });
+          }
           return {
             updated: outcome.updated,
             fromVersion: outcome.fromVersion || currentVersion,

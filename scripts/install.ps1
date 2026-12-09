@@ -21,6 +21,7 @@ if (-not $SkipBuild) {
 
 $files = @(
     @('README.md', 'README.md'),
+    @('CHANGELOG.md', 'CHANGELOG.md'),
     @('assets\logo.svg', 'assets\logo.svg'),
     @('rules\AGENTS.md', 'rules\AGENTS.md'),
     @('skills\handoff\SKILL.md', 'skills\handoff\SKILL.md'),
@@ -28,11 +29,13 @@ $files = @(
     @('skills\pause\SKILL.md', 'skills\pause\SKILL.md'),
     @('skills\resume\SKILL.md', 'skills\resume\SKILL.md'),
     @('skills\relay\SKILL.md', 'skills\relay\SKILL.md'),
+    @('skills\swarm-playbook\SKILL.md', 'skills\swarm-playbook\SKILL.md'),
     @('dist\hook-dispatch.mjs', 'dist\hook-dispatch.mjs'),
     @('dist\mcp-server.mjs', 'dist\mcp-server.mjs'),
     @('dist\sidecar.mjs', 'dist\sidecar.mjs'),
     @('dist\relaunch-worker.mjs', 'dist\relaunch-worker.mjs'),
     @('dist\relay-cli.mjs', 'dist\relay-cli.mjs'),
+    @('dist\blueprint-cli.mjs', 'dist\blueprint-cli.mjs'),
     @('sidecars\native-bridge\main.mjs', 'sidecars\native-bridge\main.mjs'),
     @('sidecars\native-bridge\relaunch-antigravity.cmd', 'sidecars\native-bridge\relaunch-antigravity.cmd'),
     @('hooks.json', 'hooks.json'),
@@ -59,6 +62,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\flow-ima
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\pause') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\resume') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\relay') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\swarm-playbook') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'sidecars\native-bridge') | Out-Null
 
 # 清理遗留探针与已移除的旧版 MCP App HTML 产物（若存在）

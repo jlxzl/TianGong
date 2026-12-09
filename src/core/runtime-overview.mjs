@@ -16,9 +16,9 @@ import { formatCapabilitiesInjectPreview } from '../modules/quota-guard/helpers.
 const MAX_DOC_PREVIEW_CHARS = 48_000;
 
 const HOOK_DESCRIPTIONS = Object.freeze({
-  PreToolUse: '拦截 swarm / invoke_subagent / run_workflow 误切 3P、低配额新派与未声明模型',
-  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、按需注入 Swarm 配表与非默认开关覆写，以及计划漂移与阶段接力提醒',
-  Stop: '检查 Swarm 实施波次是否遗漏独立审查员、源码改动是否遗漏实机流程验证，以及阶段接力会话是否遗漏拉起下一棒'
+  PreToolUse: '拦截 swarm / invoke_subagent / run_workflow 误切 3P、低配额新派、未声明模型、Swarm 蓝图前置/Wave 0/写范围冲突与老会话越线开下阶段',
+  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、按需注入 Swarm 配表与次级施工手册（含压缩重注）、非默认开关覆写、计划漂移与阶段接力提醒',
+  Stop: '检查活跃 Swarm 蓝图五段闭环、实施波次是否遗漏独立审查员、源码改动是否遗漏实机流程验证，以及阶段接力会话是否遗漏拉起下一棒'
 });
 
 const MCP_DEV_SERVER_TOOLS = Object.freeze([
@@ -322,7 +322,7 @@ export function buildServicesSnapshot({
     {
       id: 'autoUpdate',
       name: '自动更新检查器',
-      description: '定时检查 GitHub Releases 并在全会话空闲时安全热更新同大版本',
+      description: '定时检查 GitHub Releases 并在全会话空闲时安全热更新',
       status: updateTaskStatus,
       enabled: autoUpdateEnabled,
       intervalMs: Math.max(1, updateHours) * 60 * 60 * 1000,
@@ -402,6 +402,7 @@ export function buildCapabilitiesSnapshot({ pluginRoot = '', settings } = {}) {
     coldStartBreakerEnabled: Boolean(qgEnabled && qg.cacheProtection?.coldStartBreakerEnabled !== false),
     coldStartMinCtxK: Math.round(safeNum(qg.cacheProtection?.coldStartMinCtxTokens, 150000) / 1000),
     coldStartIdleMinutes: safeNum(qg.cacheProtection?.coldStartIdleMinutes, 60),
+    requireBlueprintGate: Boolean(qgEnabled && qg.swarmWorkflow?.requireBlueprintGate !== false),
     autoReviewLoopEnabled: Boolean(qgEnabled && qg.swarmWorkflow?.autoReviewLoopEnabled !== false),
     stopGateRequireReview: Boolean(qgEnabled && qg.swarmWorkflow?.stopGateRequireReview !== false),
     liveVerificationEnabled: Boolean(qgEnabled && qg.liveVerification?.enabled !== false),

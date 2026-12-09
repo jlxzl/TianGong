@@ -12,10 +12,32 @@ import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { isSwarmSystemRoleName } from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { evaluateRelayReadiness, getRelayBinding } from '../../core/relay.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
-import { hasEscapeHatch } from './helpers.mjs';
+import { hasEscapeHatch, inferRoleMatchByName } from './helpers.mjs';
+
+function extractPayloadWorkspaceHints(payload) {
+  const workspacePaths = Array.isArray(payload?.workspacePaths)
+    ? payload.workspacePaths.map((p) => String(p || '').trim()).filter(Boolean)
+    : [];
+  const workspaceRoot = workspacePaths[0] || String(payload?.workspaceRoot || payload?.cwd || '').trim();
+  return { workspacePaths, workspaceRoot };
+}
+
+function isWindDownOrReviewWorkerName(workerName) {
+  const name = String(workerName || '').trim().toLowerCase();
+  if (!name) return false;
+  if (isSwarmSystemRoleName(name)) return true;
+  const role = inferRoleMatchByName(name, {
+    codeReviewer: 'review',
+    visualReviewer: 'visual',
+    fixer: 'fixer',
+    l2Worker: 'l2'
+  });
+  return Boolean(role && (role.roleKey === 'codeReviewer' || role.roleKey === 'visualReviewer' || role.roleKey === 'fixer'));
+}
 
 function resolveRelayCliPath() {
   try {
@@ -77,7 +99,7 @@ export function evaluateRelayPreInvocation(payload, ctx, { getHierarchy } = {}) 
   if (hasEscapeHatch(lastUserInput, '#skip-relay')) return null;
 
   // O(1) 快速短路：未绑定接力状态的普通会话直接放行，零 SQLite 与文件开销
-  const workspaceHint = String(payload?.workspaceRoot || payload?.cwd || '').trim();
+  const { workspacePaths, workspaceRoot: workspaceHint } = extractPayloadWorkspaceHints(payload);
   const binding = getRelayBinding(conversationId, { dataDir, now });
   if (!binding && !workspaceHint) return null;
 
@@ -87,6 +109,7 @@ export function evaluateRelayPreInvocation(payload, ctx, { getHierarchy } = {}) 
     appDataDir,
     quotaSamplesPath,
     workspaceRoot: workspaceHint,
+    workspacePaths,
     now,
     includeQuotaCheck: true
   });
@@ -143,7 +166,7 @@ export function evaluateRelayStopGate(payload, ctx, { getHierarchy } = {}) {
   const lastUserInput = String(payload?.lastUserInput || '');
   if (hasEscapeHatch(lastUserInput, '#skip-relay')) return null;
 
-  const workspaceHint = String(payload?.workspaceRoot || payload?.cwd || '').trim();
+  const { workspacePaths, workspaceRoot: workspaceHint } = extractPayloadWorkspaceHints(payload);
   const binding = getRelayBinding(conversationId, { dataDir, now });
   if (!binding && !workspaceHint) return null;
 
@@ -153,6 +176,7 @@ export function evaluateRelayStopGate(payload, ctx, { getHierarchy } = {}) {
     appDataDir,
     quotaSamplesPath,
     workspaceRoot: workspaceHint,
+    workspacePaths,
     now,
     includeQuotaCheck: true
   });
@@ -196,4 +220,83 @@ export function evaluateRelayStopGate(payload, ctx, { getHierarchy } = {}) {
     decision: 'continue',
     reason: buildStopRelayGateReason(evalRes)
   };
+}
+
+/**
+ * PreToolUse 换棒硬闸：已绑定接力且触达换棒红线时，拦截在老会话里继续 swarm.add 开启下一阶段实施 worker
+ * - 放行收尾型角色（review / fix / visual / monitor），绝不打断正在收口的审改闭环
+ * - 放行当前仍有在途业务 worker 的同波派工（避免半波中断）
+ * - 逃生口：#skip-relay
+ */
+export function evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy } = {}) {
+  const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = ctx;
+  const sr = settings?.modules?.quotaGuard?.sessionRelay;
+  if (!sr?.enabled) return null;
+
+  const conversationId = String(payload?.conversationId || '');
+  if (!conversationId) return null;
+
+  const lastUserInput = String(payload?.lastUserInput || '');
+  if (hasEscapeHatch(lastUserInput, '#skip-relay')) return null;
+
+  const workerName = String(args?.name || '').trim();
+  if (isWindDownOrReviewWorkerName(workerName)) return null;
+
+  const { workspacePaths, workspaceRoot: workspaceHint } = extractPayloadWorkspaceHints(payload);
+  const binding = getRelayBinding(conversationId, { dataDir, now });
+  if (!binding && !workspaceHint) return null;
+
+  const evalRes = evaluateRelayReadiness(conversationId, {
+    settings,
+    dataDir,
+    appDataDir,
+    quotaSamplesPath,
+    workspaceRoot: workspaceHint,
+    workspacePaths,
+    now,
+    includeQuotaCheck: true
+  });
+  if (!evalRes.active || !evalRes.shouldRelay) return null;
+
+  // 当前仍有在途业务 worker（说明正处于同一波次并行实施中途），不中断本波
+  if ((evalRes.metrics?.activeBusinessWorkers || []).length > 0) return null;
+
+  // 仅对顶层主会话生效（子会话不触发）
+  if (typeof getHierarchy === 'function') {
+    const hierarchy = getHierarchy();
+    if (hierarchy?.self?.isChild) return null;
+  }
+
+  // 确认已经到达「阶段切换边界」或「已撞被动压缩」：
+  // 1) 已至少完成 1 个阶段（上一阶段已收口，正准备在老会话开下一阶段）；或
+  // 2) 已触发被动压缩（compactionCount >= maxCompactions）且上一波已清场
+  const hasCompletedAnyStage = Boolean(evalRes.lastCompletedStage);
+  const hitCompaction = Number(evalRes.metrics?.compactionCount || 0) >= Number(sr.maxCompactions || 1);
+  if (!hasCompletedAnyStage && !hitCompaction) return null;
+
+  const ws = String(evalRes.state?.workspaceRoot || workspaceHint || '').replace(/\\/g, '/');
+  const cliPath = resolveRelayCliPath();
+  const nextStage = evalRes.targetStage;
+  const stageDesc = nextStage ? `${nextStage.id}（${nextStage.title}）` : '下一阶段';
+
+  const reason = [
+    `【天工接力换棒硬闸】已拦截在当前老会话中继续 swarm.add("${workerName || 'unnamed'}") 开启新实施波次：`,
+    `- 触发红线：${evalRes.reasons.join('；')}`,
+    `- 剩余目标：${stageDesc}（剩余 ${evalRes.metrics.remainingCount} 项，已接力 ${evalRes.metrics.hopCount} 棒）`,
+    '- 请先确认本阶段已提交基线 commit 且交接板已更新，立即执行换棒命令拉起全新干净会话继续下一阶段：',
+    `  node "${cliPath}" handoff --workspace "${ws}"`,
+    '- 如确需在当前会话强行继续，请在用户消息中加入 #skip-relay 放行。'
+  ].join('\n');
+
+  appendEvent({
+    ts: now,
+    event: 'PreToolUse',
+    rule: 'relay_block_next_phase_in_old_session',
+    action: 'deny',
+    conversationId,
+    target: `swarm.add(${workerName || 'unnamed'}) -> ${stageDesc}`,
+    reason: `已越换棒红线且无在途 worker，拦截老会话硬扛开下阶段（${evalRes.reasons.join('；')}）`
+  }, { dataDir });
+
+  return { decision: 'deny', reason };
 }

@@ -106,7 +106,7 @@ function createRelayFixtureEnv() {
   };
 }
 
-test('relay 客观水位评估：默认质量优先阈值（200K / 末项 280K / 1 压缩 / 20 workers）与增量压缩计数', () => {
+test('relay 客观水位评估：默认质量优先阈值（300K / 末项 380K / 1 压缩 / 35 workers）与增量压缩计数', () => {
   const env = createRelayFixtureEnv();
   try {
     const now = 1_765_000_000_000;
@@ -130,15 +130,15 @@ test('relay 客观水位评估：默认质量优先阈值（200K / 末项 280K /
       now
     });
 
-    // 1) 180K、0 压缩、热缓存、5 workers -> 均未触红线，应留在当前热缓存继续
-    env.setConvGen(convId, { ctxTokens: 180_000, lastRequestMs: now - 60_000 });
+    // 1) 260K、0 压缩、热缓存、5 workers -> 均未触红线，应留在当前热缓存继续
+    env.setConvGen(convId, { ctxTokens: 260_000, lastRequestMs: now - 60_000 });
     env.writeTranscript(convId, [{ type: 'PLANNER_RESPONSE', content: 'ok' }]);
     const healthy = evaluateRelayReadiness(convId, { ...env, now });
     assert.equal(healthy.active, true);
     assert.equal(healthy.shouldRelay, false);
 
-    // 2) 达 200K 预防换棒水位（剩余 3 项 >= 2）-> 触发换棒红线
-    env.setConvGen(convId, { ctxTokens: 205_000, lastRequestMs: now - 60_000 });
+    // 2) 达 300K 预防换棒水位（剩余 3 项 >= 2）-> 触发换棒红线
+    env.setConvGen(convId, { ctxTokens: 305_000, lastRequestMs: now - 60_000 });
     const hitCtx = evaluateRelayReadiness(convId, { ...env, now });
     assert.equal(hitCtx.shouldRelay, true);
     assert.match(hitCtx.reasons.join(' '), /预防换棒水位/);
@@ -167,20 +167,20 @@ test('relay 客观水位评估：默认质量优先阈值（200K / 末项 280K /
     writeFileSync(join(env.workspaceRoot, '.claude', 'relay-state.json'), JSON.stringify(st, null, 2), 'utf8');
     bindRelayConversation(convFinal, env.workspaceRoot, { dataDir: env.dataDir, now: now + 500 });
 
-    // 240K（高于 200K 但低于 280K 末项上限）且 0 压缩 -> 末项冲刺豁免，直接留在热缓存收官
-    env.setConvGen(convFinal, { ctxTokens: 240_000, lastRequestMs: now - 60_000 });
+    // 340K（高于 300K 但低于 380K 末项上限）且 0 压缩 -> 末项冲刺豁免，直接留在热缓存收官
+    env.setConvGen(convFinal, { ctxTokens: 340_000, lastRequestMs: now - 60_000 });
     const finalExempt = evaluateRelayReadiness(convFinal, { ...env, now: now + 500 });
     assert.equal(finalExempt.isFinalItem, true);
     assert.equal(finalExempt.shouldRelay, false);
 
-    // 285K（>= 280K 末项质量保护上限）-> 即便只剩最后 1 项也换棒保终审质量
-    env.setConvGen(convFinal, { ctxTokens: 285_000, lastRequestMs: now - 60_000 });
+    // 385K（>= 380K 末项质量保护上限）-> 即便只剩最后 1 项也换棒保终审质量
+    env.setConvGen(convFinal, { ctxTokens: 385_000, lastRequestMs: now - 60_000 });
     const finalMustRelay = evaluateRelayReadiness(convFinal, { ...env, now: now + 600 });
     assert.equal(finalMustRelay.isFinalItem, true);
     assert.equal(finalMustRelay.shouldRelay, true);
     assert.match(finalMustRelay.reasons.join(' '), /末项质量保护上限/);
 
-    // 5) 蜂群业务 worker >= 20 触发（自动排除 coordinator / monitor / narrator）
+    // 5) 蜂群业务 worker >= 35 触发（自动排除 coordinator / monitor / narrator）
     const convWorkers = 'c-relay-workers';
     env.addConv(convWorkers);
     initRelayState({
@@ -197,14 +197,14 @@ test('relay 客观水位评估：默认质量优先阈值（200K / 末项 280K /
       monitor: { role: 'worker', killed: false },
       narrator: { role: 'worker', killed: false }
     };
-    for (let i = 1; i <= 19; i += 1) members[`w-${i}`] = { role: 'worker', killed: true };
+    for (let i = 1; i <= 34; i += 1) members[`w-${i}`] = { role: 'worker', killed: true };
     env.writeSwarmMembers(convWorkers, members);
     assert.equal(evaluateRelayReadiness(convWorkers, { ...env, now: now + 750 }).shouldRelay, false);
-    members['w-20'] = { role: 'worker', killed: true };
+    members['w-35'] = { role: 'worker', killed: true };
     env.writeSwarmMembers(convWorkers, members);
     const hitWorkers = evaluateRelayReadiness(convWorkers, { ...env, now: now + 800 });
     assert.equal(hitWorkers.shouldRelay, true);
-    assert.match(hitWorkers.reasons.join(' '), /业务 worker 20 个/);
+    assert.match(hitWorkers.reasons.join(' '), /业务 worker 35 个/);
   } finally {
     env.cleanup();
   }
@@ -422,8 +422,8 @@ test('Hook 联动：PreInvocation 规则 11 去重换棒提醒 + Stop 防忘拉�
       now
     });
 
-    // 低于 200K -> PreInvocation 与 Stop 均完全静默放行
-    env.setConvGen(convId, { ctxTokens: 150_000, lastRequestMs: now - 30_000 });
+    // 低于 300K -> PreInvocation 与 Stop 均完全静默放行
+    env.setConvGen(convId, { ctxTokens: 260_000, lastRequestMs: now - 30_000 });
     assert.deepEqual(
       dispatchHookEvent('PreInvocation', { conversationId: convId, invocationNum: 1, lastUserInput: '继续' }, { ...env, now }),
       {}
@@ -433,8 +433,8 @@ test('Hook 联动：PreInvocation 规则 11 去重换棒提醒 + Stop 防忘拉�
       {}
     );
 
-    // 到达 210K -> PreInvocation 注入 1 次换棒提醒（严格无 metadata）
-    env.setConvGen(convId, { ctxTokens: 210_000, lastRequestMs: now - 30_000 });
+    // 到达 310K -> PreInvocation 注入 1 次换棒提醒（严格无 metadata）
+    env.setConvGen(convId, { ctxTokens: 310_000, lastRequestMs: now - 30_000 });
     const pre1 = dispatchHookEvent('PreInvocation', { conversationId: convId, invocationNum: 1, lastUserInput: '继续' }, { ...env, now: now + 100 });
     assert.equal(pre1.injectSteps?.length, 1);
     assert.deepEqual(Object.keys(pre1.injectSteps[0].systemMessage), ['systemMessage']);
@@ -444,6 +444,61 @@ test('Hook 联动：PreInvocation 规则 11 去重换棒提醒 + Stop 防忘拉�
     // 同棒次重复调用 -> 去重静默不刷屏
     const pre2 = dispatchHookEvent('PreInvocation', { conversationId: convId, invocationNum: 2, lastUserInput: '继续' }, { ...env, now: now + 200 });
     assert.deepEqual(pre2, {});
+
+    // 模拟 P0 已完成（还剩 P1/P2 且 >= 300K），且无在途 worker -> PreToolUse 硬闸阻断在老会话继续 swarm.add 开新实施 worker
+    initRelayState({
+      workspaceRoot: env.workspaceRoot,
+      projectTitle: '硬闸测试',
+      stages: ['P0:首段', 'P1:二段', 'P2:三段'],
+      conversationId: convId,
+      dataDir: env.dataDir,
+      now: now + 220
+    });
+    markRelayStageCompleted({
+      workspaceRoot: env.workspaceRoot,
+      stageId: 'P0',
+      baselineCommit: 'abc1234',
+      conversationId: convId,
+      dataDir: env.dataDir,
+      now: now + 230
+    });
+    env.writeSwarmMembers(convId, {
+      coordinator: { role: 'coordinator', killed: false },
+      'p0-impl': { role: 'worker', killed: true }
+    });
+    const blockedNextPhase = dispatchHookEvent('PreToolUse', {
+      conversationId: convId,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '继续下一阶段 #skip-plan',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'p1-worker', model: 'gemini-4-hydrogen-xhigh', brief: '做 P1' } }
+    }, { ...env, now: now + 240 });
+    assert.equal(blockedNextPhase.decision, 'deny');
+    assert.match(blockedNextPhase.reason, /接力换棒硬闸/);
+
+    // 收尾型角色（reviewer / fixer）与 #skip-relay 逃生口必须放行，不打断审改闭环
+    const allowReviewer = dispatchHookEvent('PreToolUse', {
+      conversationId: convId,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '继续 #skip-plan',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'p0-reviewer', model: 'gemini-4-neon-xhigh', brief: '审 P0' } }
+    }, { ...env, now: now + 245 });
+    assert.equal(allowReviewer.decision, 'allow');
+
+    const allowEscape = dispatchHookEvent('PreToolUse', {
+      conversationId: convId,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '继续 #skip-plan #skip-relay',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'p1-worker', model: 'gemini-4-hydrogen-xhigh', brief: '强行继续' } }
+    }, { ...env, now: now + 250 });
+    assert.equal(allowEscape.decision, 'allow');
+
+    // buildRelayPrompt 在 swarm 模式下必须显式包含 native_swarm/SKILL.md 与 swarm_pane/SKILL.md 必读路径
+    const promptSwarm = buildRelayPrompt(readRelayState(join(env.workspaceRoot, '.claude', 'relay-state.json')), {
+      targetStage: { id: 'P1', title: '二段' },
+      appDataDir: env.appDataDir
+    });
+    assert.match(promptSwarm, /native_swarm\/SKILL\.md/);
+    assert.match(promptSwarm, /swarm_pane\/SKILL\.md/);
 
     // Stop 防忘拉兜底：若仍有活跃业务 worker -> 不拦
     env.writeSwarmMembers(convId, {
@@ -476,6 +531,71 @@ test('Hook 联动：PreInvocation 规则 11 去重换棒提醒 + Stop 防忘拉�
       dispatchHookEvent('PreInvocation', { conversationId: convId, invocationNum: 0, lastUserInput: '继续' }, { ...env, now: now + 700 }),
       {}
     );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('relay 实机回归：未跟踪 .claude/ 目录下的状态文件不得触发 DIRTY_WORKTREE（git status -uall）', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const env = createRelayFixtureEnv();
+  try {
+    execFileSync('git', ['-C', env.workspaceRoot, 'init'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', env.workspaceRoot, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', env.workspaceRoot, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
+    writeFileSync(join(env.workspaceRoot, 'a.txt'), 'ok\n', 'utf8');
+    execFileSync('git', ['-C', env.workspaceRoot, 'add', '.'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', env.workspaceRoot, 'commit', '-m', 'init'], { stdio: 'ignore' });
+
+    const convId = 'c-relay-uall';
+    env.addConv(convId);
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now: 1_765_003_000_000 });
+    initRelayState({
+      workspaceRoot: env.workspaceRoot,
+      projectTitle: 'uall回归',
+      stages: ['P1:一', 'P2:二'],
+      conversationId: convId,
+      dataDir: env.dataDir,
+      now: 1_765_003_000_000
+    });
+    writeFileSync(join(env.workspaceRoot, '.claude', 'swarm-blueprint.json'), '{"ok":true}\n', 'utf8');
+    writeFileSync(join(env.workspaceRoot, '.claude', 'execution-board.md'), '# board\n', 'utf8');
+
+    const res = await executeRelayHandoff({
+      workspaceRoot: env.workspaceRoot,
+      conversationId: convId,
+      lsAddress: 'localhost:59999',
+      csrfToken: 'tok',
+      fetchImpl: async (url) => {
+        if (url.endsWith('/CreateConversation')) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ conversation: { id: 'c-next-uall', state: { runState: 'RUN_STATE_RUNNING' } } })
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+      ...env,
+      now: 1_765_003_001_000
+    });
+    assert.equal(res.ok, true, `未跟踪 .claude/ 仅含状态文件时不得误报 DIRTY_WORKTREE，实际：${JSON.stringify(res)}`);
+    assert.equal(res.conversationId, 'c-next-uall');
+
+    // 若工作区额外出现真实未提交源码文件，则必须照常拦截 DIRTY_WORKTREE
+    writeFileSync(join(env.workspaceRoot, 'dirty.js'), 'console.log(1);\n', 'utf8');
+    const dirtyRes = await executeRelayHandoff({
+      workspaceRoot: env.workspaceRoot,
+      conversationId: 'c-next-uall',
+      lsAddress: 'localhost:59999',
+      csrfToken: 'tok',
+      fetchImpl: async () => ({ ok: true, status: 200, text: async () => '{}' }),
+      ...env,
+      now: 1_765_003_002_000
+    });
+    assert.equal(dirtyRes.ok, false);
+    assert.equal(dirtyRes.code, 'DIRTY_WORKTREE');
+    assert.deepEqual(dirtyRes.dirtyFiles, ['dirty.js']);
   } finally {
     env.cleanup();
   }

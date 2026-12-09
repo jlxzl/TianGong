@@ -454,6 +454,9 @@ function createMinimalMockDom({ pathname = '/c/conv-42', title = 'Antigravity', 
       if (s.startsWith('#')) {
         return this.getAttribute('id') === s.slice(1);
       }
+      if (/^\.[a-zA-Z0-9_-]+$/.test(s)) {
+        return this.classList.contains(s.slice(1));
+      }
       const tagMatch = s.match(/^([a-zA-Z0-9_-]*)/);
       const tag = tagMatch ? tagMatch[1] : '';
       if (tag && this.tagName !== tag.toUpperCase()) return false;
@@ -2268,7 +2271,7 @@ test('sidebar-panel: 同版本二次注入幂等跳过，切换新版本自动 d
     assert.equal(dom.observers.length, 1);
     assert.equal(dom.observers[0].disconnected, false);
     assert.equal(sandbox.__tiangongNative.panel?.active, true);
-    assert.equal(unsubRecords.length, 6);
+    assert.equal(unsubRecords.length, 7);
     assert.equal(unsubRecords.every((r) => r.called === false), true);
 
     // 同版本号二次执行应幂等返回，不得重复注册监听或观察器
@@ -2277,12 +2280,12 @@ test('sidebar-panel: 同版本二次注入幂等跳过，切换新版本自动 d
     assert.equal(dom.winListeners.get('resize')?.size, 1);
     assert.equal(dom.observers.length, 1);
     assert.equal(dom.observers[0].disconnected, false);
-    assert.equal(unsubRecords.length, 6);
+    assert.equal(unsubRecords.length, 7);
 
-    // 切换新版本号二次注入应先 dispose 旧实例（并反注册全部 6 个宿主回调）再注册新实例
+    // 切换新版本号二次注入应先 dispose 旧实例（并反注册全部 7 个宿主回调）再注册新实例
     vm.runInContext(withVersion('0.8.0-m4-b'), sandbox);
-    assert.equal(unsubRecords.slice(0, 6).every((r) => r.called === true), true);
-    assert.equal(unsubRecords.length, 12);
+    assert.equal(unsubRecords.slice(0, 7).every((r) => r.called === true), true);
+    assert.equal(unsubRecords.length, 14);
     assert.equal(dom.observers[0].disconnected, true);
     assert.equal(dom.observers.length, 2);
     assert.equal(dom.observers[1].disconnected, false);
@@ -2292,7 +2295,7 @@ test('sidebar-panel: 同版本二次注入幂等跳过，切换新版本自动 d
     assert.equal(sandbox.__tiangongNative.panel?.active, true);
 
     sandbox.__tiangongNative.panel.dispose();
-    assert.equal(unsubRecords.slice(6, 12).every((r) => r.called === true), true);
+    assert.equal(unsubRecords.slice(7, 14).every((r) => r.called === true), true);
   } finally {
     sandbox.__tiangongNative.panel?.dispose?.();
   }
@@ -2426,5 +2429,338 @@ test('sidebar-panel: Plugins 被包在横向行容器（group/plugin-row）内�
     assert.equal(domNoTestId.sidebarNav.children[1], navBtnB);
   } finally {
     sandboxB.__tiangongNative.panel?.dispose?.();
+  }
+});
+
+test('release-notes-modal & bridge: 更新后主窗口自动弹出、多版本切换、已读同步关闭与面板随时查看近期版本', async () => {
+  const sidebarCode = readFileSync(new URL('../dist/sidebar-panel.js', import.meta.url), 'utf8');
+  const root = mkdtempSync(join(tmpdir(), 'tg-rn-bridge-'));
+  const dataDir = join(root, 'data');
+  const pluginRoot = join(root, 'plugin');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(pluginRoot, { recursive: true });
+
+  const changelogMd = [
+    '# 更新日志',
+    '',
+    '## v1.0.0（2026-12-10）',
+    '### 新增与增强',
+    '- **取消跨大版本限制**：支持 `1.0.0` 空闲自动热更新',
+    '  - 子项说明验证嵌套列表渲染',
+    '',
+    '## v0.16.0（2026-12-09）',
+    '### 新增与增强',
+    '- 更新完成后主窗口自动弹出更新说明',
+    '',
+    '## v0.15.0（2026-12-08）',
+    '### 修复与调整',
+    '- 移除无条件 SessionStart 广播'
+  ].join('\n');
+  writeFileSync(join(pluginRoot, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '1.0.0' }), 'utf8');
+  writeFileSync(join(pluginRoot, 'CHANGELOG.md'), changelogMd, 'utf8');
+  writeFileSync(
+    join(dataDir, 'update-state.json'),
+    JSON.stringify({
+      status: 'completed',
+      currentVersion: '1.0.0',
+      latestVersion: '1.0.0',
+      lastUpdatedAt: 1_800_000_000_000,
+      lastSeenReleaseNotesVersion: '0.15.0',
+      pendingReleaseNotes: {
+        fromVersion: '0.15.0',
+        toVersion: '1.0.0',
+        updatedAt: 1_800_000_000_000,
+        source: 'auto',
+        releaseUrl: 'https://github.com/jlxzl/TianGong/releases/tag/v1.0.0',
+        notes: 'fallback',
+        sidecarNotice: '存在运行中的开发服务，Sidecar 将在服务停止或重启客户端后生效',
+        needsManualRefresh: false
+      }
+    }),
+    'utf8'
+  );
+
+  // 1. 验证 cdp-bridge 的 panel.getReleaseNotes / panel.ackUpdateNotes RPC
+  const bridge = createCdpBridge({
+    dataDir,
+    appDataDir: join(root, 'empty-app-data'),
+    pluginRoot,
+    version: '1.0.0',
+    supervisor: {
+      listAllRunning: () => [],
+      hasRunningServers: () => false
+    },
+    getSettings: () => ({ enabled: true, autoUpdate: { repository: 'jlxzl/TianGong' } })
+  });
+
+  try {
+    const notesPayload = await bridge.dispatchRpc('panel.getReleaseNotes', { limit: 12 });
+    assert.equal(notesPayload.currentVersion, '1.0.0');
+    assert.equal(notesPayload.entries.length, 3);
+    assert.deepEqual(notesPayload.highlightVersions, ['1.0.0', '0.16.0']);
+    assert.equal(notesPayload.pendingReleaseNotes?.fromVersion, '0.15.0');
+    assert.equal(notesPayload.pendingReleaseNotes?.toVersion, '1.0.0');
+
+    // 2. 在真实打包后的 sidebar-panel.js 中模拟宿主推送 update-state-changed -> 自动弹出主窗口 Shadow DOM 浮层
+    const dom = createMinimalMockDom({ pathname: '/c/conv-rn' });
+    const eventListeners = new Set();
+    const rpcLog = [];
+    const sandbox = {
+      document: dom.documentObj,
+      window: dom.windowObj,
+      location: dom.locationObj,
+      history: dom.historyObj,
+      localStorage: dom.localStorageObj,
+      MutationObserver: dom.MutationObserver,
+      navigator: {},
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      console,
+      __tiangongNative: {
+        active: true,
+        registerCleanup() { return () => {}; },
+        registerOwnNode() { return () => {}; },
+        registerSync() { return () => {}; },
+        onEvent(fn) {
+          eventListeners.add(fn);
+          return () => eventListeners.delete(fn);
+        },
+        callHost: async (method, params) => {
+          rpcLog.push({ method, params });
+          return bridge.dispatchRpc(method, params || {});
+        }
+      }
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+
+    try {
+      vm.runInContext(sidebarCode, sandbox);
+      const stBefore = await bridge.dispatchRpc('panel.getState', {});
+      assert.equal(stBefore.updateState.pendingReleaseNotes?.toVersion, '1.0.0');
+
+      // 推送 update-state-changed 事件，主窗口无需点开天工面板即直接弹出更新说明
+      for (const fn of eventListeners) {
+        fn('update-state-changed', { updateState: stBefore.updateState });
+      }
+
+      await waitFor(() => {
+        const host = dom.body.querySelector('[data-tiangong-root="release-notes-modal"]');
+        const dlg = host?.shadowRoot?.querySelector('dialog');
+        return Boolean(dlg && dlg.open && host.shadowRoot.querySelector('.tg-rn-ver-item'));
+      });
+
+      const modalHost = dom.body.querySelector('[data-tiangong-root="release-notes-modal"]');
+      const modalShadow = modalHost.shadowRoot;
+      assert.equal(modalShadow.getElementById('tg-rn-title').textContent, '天工已更新至 v1.0.0');
+      assert.match(modalShadow.querySelector('.tg-rn-notice').textContent, /存在运行中的开发服务/);
+      assert.equal(modalShadow.querySelector('.tg-rn-notice').hasAttribute('hidden'), false);
+
+      // 跨 0.15.0 -> 1.0.0 跨越 2 版，左侧应包含「本次升级汇总」+ 3 个近期版本共 4 项
+      const verBtns = modalShadow.querySelectorAll('.tg-rn-ver-item');
+      assert.equal(verBtns.length, 4);
+      assert.match(verBtns[0].textContent, /本次升级汇总/);
+      assert.match(modalShadow.querySelector('.tg-rn-content').textContent, /取消跨大版本限制/);
+      assert.match(modalShadow.querySelector('.tg-rn-content').textContent, /更新完成后主窗口自动弹出更新说明/);
+
+      // 切换到历史版本 v0.15.0 查看说明
+      const v015Btn = verBtns.find((b) => b.getAttribute('data-version-key') === '0.15.0');
+      assert.ok(v015Btn);
+      for (const fn of v015Btn.listeners.get('click') || []) fn({});
+      assert.match(modalShadow.querySelector('.tg-rn-content').textContent, /移除无条件 SessionStart 广播/);
+
+      // 点击「知道了」关闭浮层并触发 panel.ackUpdateNotes 落盘已读
+      const primaryBtn = modalShadow.querySelector('.tg-rn-btn-primary');
+      assert.equal(primaryBtn.textContent, '知道了');
+      for (const fn of primaryBtn.listeners.get('click') || []) fn({});
+
+      await waitFor(() => rpcLog.some((c) => c.method === 'panel.ackUpdateNotes'));
+      assert.equal(modalShadow.querySelector('dialog').open, false);
+
+      const stAfterAck = await bridge.dispatchRpc('panel.getState', {});
+      assert.equal(stAfterAck.updateState.pendingReleaseNotes, null);
+      assert.equal(stAfterAck.updateState.lastSeenReleaseNotesVersion, '1.0.0');
+
+      // 3. 验证打开天工面板并点击「更新说明」按钮可随时查看近期版本（history 模式，关闭不触发 ack）
+      const navBtn = dom.sidebarNav.querySelector('[data-testid="tiangong-sidebar-trigger"]');
+      for (const fn of navBtn.listeners.get('click') || []) {
+        fn({ button: 0, preventDefault() {} });
+      }
+      const overlay = dom.body.querySelector('[data-tiangong-root="panel-overlay"]');
+      const viewChangelogBtn = overlay.shadowRoot.getElementById('btn-view-changelog');
+      assert.ok(viewChangelogBtn, '设置 › 系统与关于 必须渲染「更新说明」入口按钮');
+
+      const ackCountBeforeHistory = rpcLog.filter((c) => c.method === 'panel.ackUpdateNotes').length;
+      for (const fn of viewChangelogBtn.listeners.get('click') || []) fn({});
+      await waitFor(() => modalShadow.querySelector('dialog').open && modalShadow.getElementById('tg-rn-title').textContent === '天工近期版本更新说明');
+      assert.equal(modalShadow.querySelector('.tg-rn-btn-primary').textContent, '关闭');
+      for (const fn of modalShadow.querySelector('.tg-rn-btn-primary').listeners.get('click') || []) fn({});
+      assert.equal(modalShadow.querySelector('dialog').open, false);
+      assert.equal(rpcLog.filter((c) => c.method === 'panel.ackUpdateNotes').length, ackCountBeforeHistory);
+
+      // 4. 模拟另一窗口已读广播（pendingReleaseNotes: null）自动关闭本窗口未读弹窗且不重复 ack
+      for (const fn of eventListeners) {
+        fn('update-state-changed', {
+          updateState: {
+            status: 'completed',
+            currentVersion: '1.0.0',
+            pendingReleaseNotes: { fromVersion: '0.16.0', toVersion: '1.0.0', source: 'auto' }
+          }
+        });
+      }
+      await waitFor(() => modalShadow.querySelector('dialog').open);
+      for (const fn of eventListeners) {
+        fn('update-state-changed', {
+          updateState: {
+            status: 'completed',
+            currentVersion: '1.0.0',
+            pendingReleaseNotes: null,
+            lastSeenReleaseNotesVersion: '1.0.0'
+          }
+        });
+      }
+      assert.equal(modalShadow.querySelector('dialog').open, false, '收到其他窗口已读广播应自动关闭 whats-new 弹窗');
+      assert.equal(rpcLog.filter((c) => c.method === 'panel.ackUpdateNotes').length, ackCountBeforeHistory, '被动同步关闭不得重复调用 ackUpdateNotes');
+
+      // 5. Major-3 回归：真实 Chromium 异步 close 事件晚于紧随其后的 open() 到达时不得破坏新弹窗状态
+      const rnDlg = modalShadow.querySelector('dialog');
+      const origClose = rnDlg.close.bind(rnDlg);
+      let deferredCloseListeners = null;
+      rnDlg.close = () => {
+        rnDlg.open = false;
+        deferredCloseListeners = [...(rnDlg.listeners.get('close') || [])];
+      };
+      try {
+        await sandbox.__tiangongNative.panel.openReleaseNotes({ mode: 'history' });
+        assert.equal(rnDlg.open, true);
+        // 关闭并立刻重新打开
+        for (const fn of modalShadow.querySelector('.tg-rn-btn-primary').listeners.get('click') || []) fn({});
+        assert.equal(rnDlg.open, false);
+        await sandbox.__tiangongNative.panel.openReleaseNotes({ mode: 'history' });
+        assert.equal(rnDlg.open, true);
+        // 触发前一次关闭遗留的迟到异步 close 事件
+        for (const fn of deferredCloseListeners || []) fn({ target: rnDlg });
+        assert.equal(rnDlg.open, true, '迟到的异步 close 事件不得误伤新打开的浮层');
+        // 关闭新打开的浮层仍可正常收口
+        for (const fn of modalShadow.querySelector('.tg-rn-btn-primary').listeners.get('click') || []) fn({});
+        assert.equal(rnDlg.open, false);
+      } finally {
+        rnDlg.close = origClose;
+      }
+
+      // 6. Minor-3 回归：弹窗打开期间按 Escape 不得误关底层 fallbackOverlay；顶栏 #header-version 点击按有无新版分流
+      assert.ok(dom.body.querySelector('[data-tiangong-root="panel-overlay"]'), '此时面板覆层应保持打开');
+      const headerVerBtn = overlay.shadowRoot.getElementById('header-version');
+      assert.ok(headerVerBtn);
+      // 6a. 无待装新版时点击顶栏版本号 -> 直接打开更新说明浮层
+      for (const fn of headerVerBtn.listeners.get('click') || []) fn({});
+      await waitFor(() => modalShadow.querySelector('dialog').open);
+      // 按 Escape 不得关闭底层 panel-overlay
+      for (const fn of dom.winListeners.get('keydown') || []) fn({ key: 'Escape' });
+      assert.ok(dom.body.querySelector('[data-tiangong-root="panel-overlay"]'), '更新说明浮层打开时按 Escape 不得误关底层面板覆层');
+      for (const fn of modalShadow.querySelector('.tg-rn-btn-primary').listeners.get('click') || []) fn({});
+      assert.equal(modalShadow.querySelector('dialog').open, false);
+
+      // 6b. 有待装新版时点击顶栏版本号 -> 跳转设置 › 系统与关于，不打开更新说明浮层
+      for (const fn of eventListeners) {
+        fn('update-state-changed', {
+          updateState: {
+            status: 'available',
+            currentVersion: '1.0.0',
+            latestVersion: '1.1.0',
+            canInstall: true,
+            pendingReleaseNotes: null
+          }
+        });
+      }
+      for (const fn of headerVerBtn.listeners.get('click') || []) fn({});
+      assert.equal(modalShadow.querySelector('dialog').open, false, '有待装新版时点击顶栏版本号应前往系统与关于而非弹历史说明');
+      assert.equal(overlay.shadowRoot.getElementById('tab-settings').getAttribute('aria-selected'), 'true');
+      assert.equal(overlay.shadowRoot.getElementById('sec-settings-about').hasAttribute('hidden'), false);
+    } finally {
+      sandbox.__tiangongNative.panel?.dispose?.();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('sidecar main.mjs: update-state.json 指纹监听变动即推送 update-state-changed 且无变动不重复广播', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tg-sidecar-upd-watch-'));
+  const dataDir = join(root, 'data');
+  const pluginRoot = join(root, 'plugin');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(pluginRoot, { recursive: true });
+  writeFileSync(join(pluginRoot, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '1.0.0' }), 'utf8');
+  writeFileSync(join(pluginRoot, 'CHANGELOG.md'), '## v1.0.0（2026-12-10）\n- 测试更新说明\n', 'utf8');
+
+  const portFile = join(dataDir, 'DevToolsActivePort');
+  const mockCdp = createMockCdpServer();
+  const cdpPort = await mockCdp.start();
+  writeFileSync(portFile, `${cdpPort}\n/devtools/browser/mock\n`, 'utf8');
+
+  let handle = null;
+  try {
+    handle = await startSidecar({
+      dataDir,
+      pluginRoot,
+      version: '1.0.0',
+      registerSignals: false,
+      exitProcess: false,
+      settingsPollMs: 100,
+      disablePricingSync: true,
+      disableQuotaSampler: true,
+      disableCacheMonitor: true,
+      disableContextLedger: true,
+      cdpBridgeOptions: {
+        portFile,
+        pollIntervalMs: 100,
+        maybeActivateCdpFn: async () => ({ action: 'skipped', patched: [] })
+      }
+    });
+
+    await waitFor(() => mockCdp.receivedCommands.some((c) => c.method === 'Runtime.addBinding'));
+    const countUpdateBroadcasts = () =>
+      mockCdp.receivedCommands.filter(
+        (c) =>
+          c.method === 'Runtime.evaluate' &&
+          String(c.params?.expression || '').includes('"event":"update-state-changed"')
+      ).length;
+
+    const beforeCount = countUpdateBroadcasts();
+
+    // 模拟后台 MCP 进程完成静默热更新并落盘 update-state.json
+    writeFileSync(
+      join(dataDir, 'update-state.json'),
+      JSON.stringify({
+        status: 'completed',
+        currentVersion: '1.0.0',
+        latestVersion: '1.0.0',
+        lastUpdatedAt: Date.now(),
+        lastSeenReleaseNotesVersion: '0.16.0',
+        pendingReleaseNotes: {
+          fromVersion: '0.16.0',
+          toVersion: '1.0.0',
+          updatedAt: Date.now(),
+          source: 'auto',
+          notes: '测试更新说明'
+        }
+      }),
+      'utf8'
+    );
+
+    await waitFor(() => countUpdateBroadcasts() > beforeCount);
+    const afterFirst = countUpdateBroadcasts();
+    assert.equal(afterFirst, beforeCount + 1, 'update-state.json 变动应立即广播 1 次 update-state-changed');
+
+    // 等待超过 3 个轮询周期（>350ms），文件未再变动时绝不可重复广播风暴
+    await new Promise((r) => setTimeout(r, 380));
+    assert.equal(countUpdateBroadcasts(), afterFirst, 'update-state.json 无新变动时不得重复广播');
+  } finally {
+    if (handle) await handle.shutdown('test-done');
+    await mockCdp.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

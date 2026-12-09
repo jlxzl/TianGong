@@ -384,11 +384,9 @@ export function handlePreInvocation(payload, ctx) {
       injectSteps.push(...driftResult.injectSteps);
     }
 
-    if (!driftResult) {
-      const relayResult = evaluateRelayPreInvocation(payload, ctx, { getHierarchy });
-      if (Array.isArray(relayResult?.injectSteps)) {
-        injectSteps.push(...relayResult.injectSteps);
-      }
+    const relayResult = evaluateRelayPreInvocation(payload, ctx, { getHierarchy });
+    if (Array.isArray(relayResult?.injectSteps)) {
+      injectSteps.push(...relayResult.injectSteps);
     }
 
     if (injectSteps.length > 0) {

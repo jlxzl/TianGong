@@ -21,6 +21,7 @@ export const DEPLOY_FILES = Object.freeze([
   'hooks.json',
   'mcp_config.json',
   'README.md',
+  'CHANGELOG.md',
   'assets/logo.svg',
   'rules/AGENTS.md',
   'skills/handoff/SKILL.md',
@@ -28,11 +29,13 @@ export const DEPLOY_FILES = Object.freeze([
   'skills/pause/SKILL.md',
   'skills/resume/SKILL.md',
   'skills/relay/SKILL.md',
+  'skills/swarm-playbook/SKILL.md',
   'dist/hook-dispatch.mjs',
   'dist/mcp-server.mjs',
   'dist/sidecar.mjs',
   'dist/relaunch-worker.mjs',
   'dist/relay-cli.mjs',
+  'dist/blueprint-cli.mjs',
   'sidecars/native-bridge/sidecar.json',
   'sidecars/native-bridge/main.mjs',
   'sidecars/native-bridge/relaunch-antigravity.cmd'
@@ -78,6 +81,7 @@ export const REQUIRED_CORE_FILES = Object.freeze([
   'dist/sidecar.mjs',
   'dist/relaunch-worker.mjs',
   'dist/relay-cli.mjs',
+  'dist/blueprint-cli.mjs',
   'sidecars/native-bridge/sidecar.json',
   'sidecars/native-bridge/main.mjs',
   'sidecars/native-bridge/relaunch-antigravity.cmd'
@@ -105,7 +109,7 @@ export function releaseZipFilename(version) {
 
 /**
  * 校验包内相对路径是否安全且处于允许的运行时目录与扩展名白名单内
- * （与 DEPLOY_FILES 解耦，确保未来同大版本新增 skill / rule / asset 时存量客户端可平滑热更）
+ * （与 DEPLOY_FILES 解耦，确保未来新版本新增 skill / rule / asset 时存量客户端可平滑热更）
  */
 export function isSafePackagePath(relPath) {
   if (typeof relPath !== 'string' || !relPath || relPath.length >= 240) return false;

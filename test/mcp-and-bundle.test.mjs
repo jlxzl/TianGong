@@ -238,30 +238,20 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.equal(sessionTabsSrc.includes('/main.js'), false, 'src/sidecar/session-tabs.js 严禁包含 /main.js');
   assert.equal(/\p{Extended_Pictographic}/u.test(sessionTabsSrc), false, 'src/sidecar/session-tabs.js 禁止包含 emoji');
 
-  // rules/AGENTS.md 无 frontmatter、不硬编码具体模型 ID、包含完整审改 LOOP、拆审阈值、防误唤醒、Wave 0 与双工作区指引
-  const agentsMd = readFileSync('rules/AGENTS.md', 'utf8');
+  // rules/AGENTS.md 薄常驻主干门禁：瘦身远离 24KB 截断线、无 frontmatter、无硬编码模型、零 @coordinator，核心细则由 skills/swarm-playbook/SKILL.md 按需承载
+  const agentsMdBuf = readFileSync('rules/AGENTS.md');
+  assert.notDeepEqual([...agentsMdBuf.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'rules/AGENTS.md 不能带 UTF-8 BOM');
+  assert.ok(agentsMdBuf.length <= 14000, `rules/AGENTS.md 应保持瘦身主干（<=14KB），当前 ${agentsMdBuf.length} 字节`);
+  const agentsMd = agentsMdBuf.toString('utf8');
   assert.equal(agentsMd.startsWith('---'), false, '插件内 rules/AGENTS.md 不应包含 YAML frontmatter');
   assert.equal(/gemini-4-(?:neon|hydrogen|carbon|argon)|gemini-3\.8-flash|(?:gemini|claude|gpt)-[a-z0-9]/i.test(agentsMd), false, '静态规则不应写死具体模型 ID');
-  assert.match(agentsMd, /审查出方案、修复只落地/);
-  assert.match(agentsMd, /唯一拍板的修复规格/);
-  assert.match(agentsMd, /严禁开放式方向表述/);
-  assert.match(agentsMd, /缺决策退回规则/);
-  assert.match(agentsMd, /精确现象、报错原文与期望标准/);
-  assert.match(agentsMd, /同款决策完备修复规格/);
-  assert.match(agentsMd, /dev_server_start/);
-  assert.match(agentsMd, /不设硬轮次上限/);
-  assert.match(agentsMd, /0 Critical \/ 0 Major \/ 0 Minor/);
-  assert.match(agentsMd, /扩展复审/);
-  assert.match(agentsMd, /反证检查/);
-  assert.match(agentsMd, /干净 L1 终审/);
-  assert.match(agentsMd, />500 行/);
-  assert.match(agentsMd, /3,500/);
-  assert.match(agentsMd, /防误唤醒约束/);
   assert.equal(agentsMd.includes('@coordinator'), false, 'rules/AGENTS.md 正文不应拼出字面量 @coordinator 导致模板复述误唤醒');
-  assert.match(agentsMd, /多路并行实施波次/);
-  assert.match(agentsMd, /150K/);
-  assert.match(agentsMd, /git diff --stat/);
-  assert.match(agentsMd, /manage_subagents\(kill\)/);
+  assert.match(agentsMd, /skills\/swarm-playbook\/SKILL\.md/);
+  assert.match(agentsMd, /dist\/blueprint-cli\.mjs/);
+  assert.match(agentsMd, /\.claude\/swarm-blueprint\.json/);
+  assert.match(agentsMd, /0 Critical \/ 0 Major \/ 0 Minor/);
+  assert.match(agentsMd, /干净 L1 终审/);
+  assert.match(agentsMd, /dev_server_start/);
   assert.match(agentsMd, /可选 `env` 临时环境变量覆盖/);
   assert.match(agentsMd, /Orchestrator/);
   assert.match(agentsMd, /Wave 0/);
@@ -275,7 +265,37 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.match(agentsMd, /反假完工红线/);
   assert.match(agentsMd, /BLOCKED.*PARTIAL/);
   assert.match(agentsMd, /\.system_generated\/swarm\/plan\.json/);
+  assert.match(agentsMd, /manage_subagents\(kill\)/);
   assert.equal(agentsMd.includes('最大审改轮次'), false, 'rules/AGENTS.md 不应再包含满轮数带病放行条款');
+
+  // skills/swarm-playbook/SKILL.md 次级施工手册门禁：承载完整 5 段蓝图、审改 5 要素规格、测试反证、干净 L1 终审与缓存经济学
+  const playbookBuf = readFileSync('skills/swarm-playbook/SKILL.md');
+  assert.notDeepEqual([...playbookBuf.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'skills/swarm-playbook/SKILL.md 不能带 UTF-8 BOM');
+  const playbook = playbookBuf.toString('utf8');
+  assert.match(playbook, /^---\r?\nname:\s*swarm-playbook\r?\ndescription:/);
+  assert.equal(playbook.includes('@coordinator'), false, 'swarm-playbook 正文不应拼出字面量 @coordinator');
+  assert.equal(/[A-Za-z]:\\Users\\|\/Users\/|\/home\//i.test(playbook), false, 'swarm-playbook 严禁包含本机绝对路径');
+  assert.match(playbook, /审查出方案、修复只落地/);
+  assert.match(playbook, /唯一拍板的修复规格/);
+  assert.match(playbook, /严禁开放式方向表述/);
+  assert.match(playbook, /缺决策退回规则/);
+  assert.match(playbook, /精确现象、报错原文与期望标准/);
+  assert.match(playbook, /同款决策完备修复规格/);
+  assert.match(playbook, /不设硬轮次上限/);
+  assert.match(playbook, /0 Critical \/ 0 Major \/ 0 Minor/);
+  assert.match(playbook, /扩展复审/);
+  assert.match(playbook, /反证检查/);
+  assert.match(playbook, /干净 L1 终审/);
+  assert.match(playbook, />500 行/);
+  assert.match(playbook, /3,500/);
+  assert.match(playbook, /防误唤醒约束/);
+  assert.match(playbook, /多路并行实施波次/);
+  assert.match(playbook, /150K/);
+  assert.match(playbook, /git diff --stat/);
+  assert.ok(DEPLOY_FILES.includes('skills/swarm-playbook/SKILL.md'), 'DEPLOY_FILES 必须包含 skills/swarm-playbook/SKILL.md');
+  assert.ok(DEPLOY_FILES.includes('dist/blueprint-cli.mjs'), 'DEPLOY_FILES 必须包含 dist/blueprint-cli.mjs');
+  assert.match(ps1.toString('utf8'), /skills\\swarm-playbook\\SKILL\.md/, 'scripts/install.ps1 必须部署 skills\\swarm-playbook\\SKILL.md');
+  assert.match(ps1.toString('utf8'), /dist\\blueprint-cli\.mjs/, 'scripts/install.ps1 必须部署 dist\\blueprint-cli.mjs');
 
   // skills/handoff/SKILL.md 包含 inherit 与 share 双工作区收口与清理指引
   const handoffSkill = readFileSync('skills/handoff/SKILL.md', 'utf8');

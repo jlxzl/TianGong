@@ -23,6 +23,11 @@ import {
   sanitizeNumberFormat,
   setNumberFormatMode
 } from '../core/number-format.mjs';
+import {
+  createReleaseNotesModalController,
+  type OpenReleaseNotesOptions,
+  type ReleaseNotesModalController
+} from './release-notes-modal';
 
 export type AstNode =
   | string
@@ -37,6 +42,7 @@ export interface MountTianGongPanelOptions {
   initialTheme?: 'light' | 'dark';
   initialHostHideEmail?: boolean;
   onUpdateStateChange?: (updateState: any) => void;
+  onOpenReleaseNotes?: (opts?: OpenReleaseNotesOptions) => Promise<void> | void;
   onNavigateConversation?: (conversationId: string) => void;
 }
 
@@ -48,6 +54,7 @@ export interface MountedTianGongPanel {
   refresh: () => Promise<void>;
   updateQuota: (quota: QuotaSnapshot | null) => void;
   updateCacheStats: (stats: CacheStatsSnapshot | null) => void;
+  updateUpdateState?: (updateState: any) => void;
   notifyInsightsUpdated: () => void;
   hasOpenDialog: () => boolean;
 }
@@ -335,7 +342,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.15.0';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.16.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -356,8 +363,13 @@ const RULE_LABELS: Record<string, string> = {
   quota_child_soft_brake: '子会话低配额预警刹车',
   stop_require_review_loop: '未审查防偷懒门禁',
   stop_require_live_verification: '实机验证防偷懒门禁',
+  require_swarm_blueprint: 'Swarm 蓝图前置门禁',
+  block_blueprint_wave0_unfrozen: 'Wave 0 未冻结拦截',
+  block_blueprint_scope_conflict: '写范围重叠前移拦截',
+  stop_blueprint_incomplete: '蓝图五段闭环兜底',
   swarm_plan_drift_remind: 'Swarm 蜂巢计划漂移提醒',
   relay_should_handoff: '阶段接力换棒提醒',
+  relay_block_next_phase_in_old_session: '老会话越线开下阶段拦截',
   relay_stop_require_handoff: '阶段接力防忘拉兜底',
   relay_session_spawned: '阶段接力拉起新会话',
   cache_unexpected_drop: '同模型缓存突发掉 0',
@@ -387,6 +399,8 @@ const TOOL_TO_RPC: Record<string, string> = {
   tg_clear_events: 'panel.clearEvents',
   tg_check_update: 'panel.checkUpdate',
   tg_apply_update: 'panel.applyUpdate',
+  tg_get_release_notes: 'panel.getReleaseNotes',
+  tg_ack_update_notes: 'panel.ackUpdateNotes',
   tg_dev_servers_status: 'panel.devServersStatus',
   tg_dev_servers_action: 'panel.devServersAction',
   tg_dev_servers_cdp_action: 'panel.devServersCdpAction',
@@ -1125,6 +1139,8 @@ function renderSettings(settings: any) {
     ($('live-verify-enabled') as HTMLInputElement).checked = lv.enabled !== false;
     ($('live-verify-stop-gate') as HTMLInputElement).checked = lv.stopGateEnabled !== false;
 
+    const bpGateEl = shadowRoot.getElementById('require-blueprint-gate') as HTMLInputElement | null;
+    if (bpGateEl) bpGateEl.checked = qg.swarmWorkflow.requireBlueprintGate !== false;
     ($('auto-review-loop') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.autoReviewLoopEnabled);
     ($('stop-gate') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.stopGateRequireReview);
     ($('plan-drift-remind') as HTMLInputElement).checked = qg.swarmWorkflow.planDriftReminderEnabled !== false;
@@ -1133,10 +1149,10 @@ function renderSettings(settings: any) {
 
     const sr = qg.sessionRelay || {};
     ($('relay-enabled') as HTMLInputElement).checked = sr.enabled !== false;
-    ($('relay-ctx-k') as HTMLInputElement).value = String(Math.round((sr.ctxThresholdTokens ?? 200000) / 1000));
-    ($('relay-final-ctx-k') as HTMLInputElement).value = String(Math.round((sr.finalItemMaxCtxTokens ?? 280000) / 1000));
+    ($('relay-ctx-k') as HTMLInputElement).value = String(Math.round((sr.ctxThresholdTokens ?? 300000) / 1000));
+    ($('relay-final-ctx-k') as HTMLInputElement).value = String(Math.round((sr.finalItemMaxCtxTokens ?? 380000) / 1000));
     ($('relay-max-compactions') as HTMLInputElement).value = String(sr.maxCompactions ?? 1);
-    ($('relay-max-workers') as HTMLInputElement).value = String(sr.maxWorkers ?? 20);
+    ($('relay-max-workers') as HTMLInputElement).value = String(sr.maxWorkers ?? 35);
     ($('relay-max-hops') as HTMLInputElement).value = String(sr.maxHops ?? 10);
 
     const au = settings.autoUpdate || {};
@@ -1204,14 +1220,22 @@ function renderSettings(settings: any) {
   }
 }
 
-function renderUpdateState(updateState: any, fallbackVersion = '') {
+function renderUpdateState(updateState: any, fallbackVersion = '', notifyHost = true) {
   currentUpdateState = updateState || null;
-  if (typeof options.onUpdateStateChange === 'function') {
+  if (notifyHost && typeof options.onUpdateStateChange === 'function') {
     try {
       options.onUpdateStateChange(currentUpdateState);
     } catch {
       // 忽略外部状态回调异常
     }
+  } else if (
+    !options.onOpenReleaseNotes &&
+    currentUpdateState?.pendingReleaseNotes?.toVersion
+  ) {
+    openReleaseNotesModal({
+      mode: 'whats-new',
+      pending: currentUpdateState.pendingReleaseNotes
+    });
   }
   const ver = updateState?.currentVersion || fallbackVersion || panelVersion;
   const verLabel = ver.startsWith('v') ? ver : `v${ver}`;
@@ -1223,7 +1247,7 @@ function renderUpdateState(updateState: any, fallbackVersion = '') {
     headerVer.classList.toggle('is-update-available', hasUpdate);
     headerVer.title = hasUpdate
       ? `发现新版本 v${updateState.latestVersion}，点击前往「设置 › 系统与关于」更新`
-      : '点击查看版本与自动更新状态';
+      : '点击查看近期版本更新说明';
   }
 
   const btn = $('btn-update-action') as HTMLButtonElement;
@@ -1290,10 +1314,10 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
       ['large-ctx-k', Math.round(qg.cacheProtection.largeCtxSwitchThresholdTokens / 1000)],
       ['escalation-limit', qg.swarmWorkflow.escalationRetryLimit],
       ['plan-drift-min', qg.swarmWorkflow.planDriftMinMissingWorkers ?? 2],
-      ['relay-ctx-k', Math.round((qg.sessionRelay?.ctxThresholdTokens ?? 200000) / 1000)],
-      ['relay-final-ctx-k', Math.round((qg.sessionRelay?.finalItemMaxCtxTokens ?? 280000) / 1000)],
+      ['relay-ctx-k', Math.round((qg.sessionRelay?.ctxThresholdTokens ?? 300000) / 1000)],
+      ['relay-final-ctx-k', Math.round((qg.sessionRelay?.finalItemMaxCtxTokens ?? 380000) / 1000)],
       ['relay-max-compactions', qg.sessionRelay?.maxCompactions ?? 1],
-      ['relay-max-workers', qg.sessionRelay?.maxWorkers ?? 20],
+      ['relay-max-workers', qg.sessionRelay?.maxWorkers ?? 35],
       ['relay-max-hops', qg.sessionRelay?.maxHops ?? 10]
     );
   }
@@ -1385,6 +1409,7 @@ function collectPatchFromForm() {
           roles
         },
         swarmWorkflow: {
+          requireBlueprintGate: (shadowRoot.getElementById('require-blueprint-gate') as HTMLInputElement | null)?.checked ?? true,
           autoReviewLoopEnabled: checked('auto-review-loop'),
           stopGateRequireReview: checked('stop-gate'),
           escalationRetryLimit: num('escalation-limit', curQg?.swarmWorkflow?.escalationRetryLimit ?? 2),
@@ -1398,13 +1423,13 @@ function collectPatchFromForm() {
         sessionRelay: {
           enabled: checked('relay-enabled'),
           ctxThresholdTokens: Math.round(
-            num('relay-ctx-k', Math.round((curQg?.sessionRelay?.ctxThresholdTokens ?? 200000) / 1000)) * 1000
+            num('relay-ctx-k', Math.round((curQg?.sessionRelay?.ctxThresholdTokens ?? 300000) / 1000)) * 1000
           ),
           finalItemMaxCtxTokens: Math.round(
-            num('relay-final-ctx-k', Math.round((curQg?.sessionRelay?.finalItemMaxCtxTokens ?? 280000) / 1000)) * 1000
+            num('relay-final-ctx-k', Math.round((curQg?.sessionRelay?.finalItemMaxCtxTokens ?? 380000) / 1000)) * 1000
           ),
           maxCompactions: num('relay-max-compactions', curQg?.sessionRelay?.maxCompactions ?? 1),
-          maxWorkers: num('relay-max-workers', curQg?.sessionRelay?.maxWorkers ?? 20),
+          maxWorkers: num('relay-max-workers', curQg?.sessionRelay?.maxWorkers ?? 35),
           maxHops: num('relay-max-hops', curQg?.sessionRelay?.maxHops ?? 10),
           confirmRunningTimeoutSec: curQg?.sessionRelay?.confirmRunningTimeoutSec ?? 15
         }
@@ -3298,8 +3323,41 @@ function closeServerLogsDialog() {
   if (dlg.open) dlg.close();
 }
 
+let localReleaseNotesModal: ReleaseNotesModalController | null = null;
+
+function openReleaseNotesModal(opts: OpenReleaseNotesOptions = {}) {
+  if (typeof options.onOpenReleaseNotes === 'function') {
+    void Promise.resolve(options.onOpenReleaseNotes(opts)).catch(() => {});
+    return;
+  }
+  if (!localReleaseNotesModal) {
+    localReleaseNotesModal = createReleaseNotesModalController({
+      mountTarget: shadowRoot as unknown as HTMLElement,
+      getTheme: () => (hostElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light'),
+      fetchReleaseNotes: (limit) => options.callHost('panel.getReleaseNotes', { limit: limit || 12 }),
+      onAcknowledge: (ver) =>
+        options
+          .callHost('panel.ackUpdateNotes', { version: ver })
+          .then((res) => {
+            if (!disposed && res?.updateState) renderUpdateState(res.updateState, '', false);
+          })
+          .catch(() => {}),
+      onOpenExternalUrl: (url) => options.callHost('panel.openExternalUrl', { url }).catch(() => {})
+    });
+  }
+  void localReleaseNotesModal.open(opts).catch(() => {});
+}
+
 $('header-version').addEventListener('click', () => {
-  openSettingsSection('about');
+  const hasUpdate = currentUpdateState?.status === 'available' && Boolean(currentUpdateState?.latestVersion);
+  if (hasUpdate) {
+    openSettingsSection('about');
+    return;
+  }
+  openReleaseNotesModal({ mode: 'history' });
+});
+$('btn-view-changelog').addEventListener('click', () => {
+  openReleaseNotesModal({ mode: 'history' });
 });
 $('btn-ds-goto-services').addEventListener('click', () => {
   selectTab('services');
@@ -3553,7 +3611,7 @@ $('btn-update-action').addEventListener('click', async () => {
     const targetVer = currentUpdateState.latestVersion;
     const ok = await confirmAction(
       `立即热更新至 v${targetVer}`,
-      `将从 GitHub Release 下载 v${targetVer} 安装包，完成 SHA256 完整性校验后覆盖插件目录（已保存的设置与日志不受影响；Hook 与 Sidecar 将自动重载生效）。`
+      `将从 GitHub Release 下载 v${targetVer} 安装包，完成 SHA256 完整性校验后覆盖插件目录（已保存的设置与日志不受影响；更新完成后将自动弹出更新说明）。`
     );
     if (disposed || !ok) return;
 
@@ -3700,6 +3758,14 @@ function unmount() {
   }
   document.removeEventListener('visibilitychange', onVisibilityChange);
   window.removeEventListener('pagehide', onPageHide);
+  if (localReleaseNotesModal) {
+    try {
+      localReleaseNotesModal.dispose();
+    } catch {
+      // 忽略本地更新说明浮层卸载异常
+    }
+    localReleaseNotesModal = null;
+  }
   const confirmDlg = shadowRoot.getElementById('confirm-dialog') as HTMLDialogElement | null;
   if (confirmDlg?.open) confirmDlg.close();
   const logsDlg = shadowRoot.getElementById('server-logs-dialog') as HTMLDialogElement | null;
@@ -3715,12 +3781,15 @@ function hasOpenDialog(): boolean {
   const confirmDlg = shadowRoot.getElementById('confirm-dialog') as HTMLDialogElement | null;
   const logsDlg = shadowRoot.getElementById('server-logs-dialog') as HTMLDialogElement | null;
   const docDlg = shadowRoot.getElementById('doc-preview-dialog') as HTMLDialogElement | null;
-  return Boolean(confirmDlg?.open || logsDlg?.open || docDlg?.open);
+  return Boolean(confirmDlg?.open || logsDlg?.open || docDlg?.open || localReleaseNotesModal?.isOpen());
 }
 
 return {
   unmount,
-  setTheme: applyTheme,
+  setTheme: (theme: 'light' | 'dark') => {
+    applyTheme(theme);
+    if (localReleaseNotesModal) localReleaseNotesModal.setTheme(theme);
+  },
   setHostHideEmail: applyHostHideEmail,
   selectTab: (tabId: string) => selectTab(tabId),
   refresh: () => refreshAll({ refreshInsights: true }),
@@ -3735,6 +3804,11 @@ return {
     if (!disposed) {
       currentCacheStats = stats;
       renderCacheStatsTile();
+    }
+  },
+  updateUpdateState: (updateState: any) => {
+    if (!disposed && updateState) {
+      renderUpdateState(updateState, '', false);
     }
   },
   notifyInsightsUpdated,

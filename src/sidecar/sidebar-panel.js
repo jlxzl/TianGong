@@ -8,6 +8,7 @@
  */
 
 import { mountTianGongPanel } from '../ui/app.ts';
+import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts';
 
 (function () {
   'use strict';
@@ -145,6 +146,24 @@ import { mountTianGongPanel } from '../ui/app.ts';
   let unsubHostEvents = null;
   let hasAvailableUpdate = false;
   let latestUpdateVersion = '';
+  let openingPendingVersion = '';
+
+  const releaseNotesModal = createReleaseNotesModalController({
+    rootAttr: ROOT_ATTR,
+    rootValue: 'release-notes-modal',
+    getTheme: detectHostTheme,
+    fetchReleaseNotes: (limit) => native.callHost('panel.getReleaseNotes', { limit: limit || 12 }),
+    onAcknowledge: (ver) =>
+      native
+        .callHost('panel.ackUpdateNotes', { version: ver })
+        .then((res) => {
+          if (!disposed && res && res.updateState) {
+            handleUpdateStateSignal(res.updateState);
+          }
+        })
+        .catch(() => {}),
+    onOpenExternalUrl: (url) => native.callHost('panel.openExternalUrl', { url }).catch(() => {})
+  });
 
   function appendAstNode(parent, node, doc, inSvg) {
     if (typeof node === 'string') {
@@ -348,8 +367,10 @@ import { mountTianGongPanel } from '../ui/app.ts';
   }
 
   function syncMountedTheme() {
+    const theme = detectHostTheme();
+    releaseNotesModal.setTheme(theme);
     if (!mountedPanel) return;
-    mountedPanel.setTheme(detectHostTheme());
+    mountedPanel.setTheme(theme);
   }
 
   function ensureNavStyleInjected() {
@@ -433,6 +454,40 @@ import { mountTianGongPanel } from '../ui/app.ts';
     }
   }
 
+  function handleUpdateStateSignal(updateState, { syncPanel = true } = {}) {
+    if (disposed || !updateState || typeof updateState !== 'object') return;
+    updateSidebarBadge(updateState);
+    if (syncPanel && mountedPanel && typeof mountedPanel.updateUpdateState === 'function') {
+      mountedPanel.updateUpdateState(updateState);
+    }
+
+    const pending = updateState.pendingReleaseNotes;
+    if (pending && typeof pending === 'object' && pending.toVersion) {
+      const targetVer = String(pending.toVersion).trim();
+      if (!targetVer) return;
+      const alreadyShowingSame =
+        releaseNotesModal.isOpen() &&
+        releaseNotesModal.getMode() === 'whats-new' &&
+        releaseNotesModal.getActivePendingVersion() === targetVer;
+      if (alreadyShowingSame || openingPendingVersion === targetVer) return;
+
+      openingPendingVersion = targetVer;
+      void releaseNotesModal
+        .open({ mode: 'whats-new', pending })
+        .catch(() => {})
+        .finally(() => {
+          if (openingPendingVersion === targetVer) {
+            openingPendingVersion = '';
+          }
+        });
+      return;
+    }
+
+    if (releaseNotesModal.isOpen() && releaseNotesModal.getMode() === 'whats-new') {
+      releaseNotesModal.close({ skipAck: true });
+    }
+  }
+
   function navigateToConversation(conversationId) {
     if (disposed) return;
     const cleanId = String(conversationId || '').trim();
@@ -469,7 +524,8 @@ import { mountTianGongPanel } from '../ui/app.ts';
       version: VERSION,
       initialTheme: detectHostTheme(),
       initialHostHideEmail: detectHostHideAccountEmail(),
-      onUpdateStateChange: updateSidebarBadge,
+      onUpdateStateChange: (st) => handleUpdateStateSignal(st, { syncPanel: false }),
+      onOpenReleaseNotes: (opts) => releaseNotesModal.open({ mode: 'history', ...(opts || {}) }),
       onNavigateConversation: navigateToConversation
     });
     mountedPanel = instance;
@@ -956,6 +1012,9 @@ import { mountTianGongPanel } from '../ui/app.ts';
 
   function onWindowKeyDown(event) {
     if (disposed || !fallbackOpen || !event || event.key !== 'Escape') return;
+    if (releaseNotesModal.isOpen()) {
+      return;
+    }
     if (mountedPanel && typeof mountedPanel.hasOpenDialog === 'function' && mountedPanel.hasOpenDialog()) {
       return;
     }
@@ -1023,6 +1082,7 @@ import { mountTianGongPanel } from '../ui/app.ts';
     }
 
     closeFallbackOverlay();
+    releaseNotesModal.dispose();
 
     if (typeof unsubHostEvents === 'function') {
       try {
@@ -1092,6 +1152,7 @@ import { mountTianGongPanel } from '../ui/app.ts';
     trackNativeUnsub(native.registerOwnNode(() => navStyleEl));
     trackNativeUnsub(native.registerOwnNode(() => overlayHostEl));
     trackNativeUnsub(native.registerOwnNode(() => routePageEl));
+    trackNativeUnsub(native.registerOwnNode(() => releaseNotesModal.getHostElement()));
   }
   if (typeof native.registerSync === 'function') {
     trackNativeUnsub(native.registerSync(syncSidebarAndRoute));
@@ -1123,6 +1184,11 @@ import { mountTianGongPanel } from '../ui/app.ts';
         if (mountedPanel && typeof mountedPanel.notifyInsightsUpdated === 'function') {
           mountedPanel.notifyInsightsUpdated();
         }
+        return;
+      }
+      if (name === 'update-state-changed') {
+        const nextState = data && typeof data === 'object' && 'updateState' in data ? data.updateState : data;
+        handleUpdateStateSignal(nextState);
       }
     });
   }
@@ -1169,6 +1235,7 @@ import { mountTianGongPanel } from '../ui/app.ts';
     open: openPanel,
     close: closeFallbackOverlay,
     isOpen: isPanelActive,
+    openReleaseNotes: (opts) => releaseNotesModal.open({ mode: 'history', ...(opts || {}) }),
     getMode: () => (routeInstalled ? 'native-route' : 'fallback-overlay'),
     syncSidebar: syncSidebarAndRoute,
     dispose: disposeSidebarPanel
@@ -1176,13 +1243,13 @@ import { mountTianGongPanel } from '../ui/app.ts';
 
   syncSidebarAndRoute();
 
-  // 延迟读取本地缓存更新状态（零公网请求），如有待装新版则在侧栏展示「新版」徽章
+  // 延迟读取本地缓存更新状态（零公网请求）：如有待装新版则展示「新版」徽章，如已完成更新则弹出更新说明
   updateBadgeTimer = setTimeout(() => {
     updateBadgeTimer = null;
     if (disposed) return;
     void native.callHost('panel.getState', {}).then((res) => {
       if (!disposed && res && res.updateState) {
-        updateSidebarBadge(res.updateState);
+        handleUpdateStateSignal(res.updateState);
       }
     }).catch(() => {});
   }, 1500);

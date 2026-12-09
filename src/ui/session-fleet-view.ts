@@ -1501,6 +1501,7 @@ export function mountSessionFleetView(
   const headerSlot = makeEl(doc, 'div', 'tg-fleet-slot-header');
   const warnSlot = makeEl(doc, 'div', 'tg-fleet-slot-warn');
   const stateSlot = makeEl(doc, 'div', 'tg-fleet-slot-state');
+  const blueprintSlot = makeEl(doc, 'div', 'tg-fleet-slot-blueprint');
   const cockpitMain = makeEl(doc, 'div', 'tg-fleet-cockpit-main');
   const cockpitRight = makeEl(doc, 'div', 'tg-fleet-cockpit-right');
   const networkSlot = makeEl(doc, 'div', 'tg-fleet-slot-network');
@@ -1517,6 +1518,7 @@ export function mountSessionFleetView(
   root.appendChild(headerSlot);
   root.appendChild(warnSlot);
   root.appendChild(stateSlot);
+  root.appendChild(blueprintSlot);
   root.appendChild(cockpitMain);
   root.appendChild(singleNoticeSlot);
   root.appendChild(inspectorSlot);
@@ -2244,6 +2246,113 @@ export function mountSessionFleetView(
       );
       headerSlot.appendChild(truncBanner);
     }
+  }
+
+  function renderBlueprintSection(): void {
+    clearNode(blueprintSlot);
+    const bp = data?.blueprint;
+    if (!bp || !Array.isArray(bp.phases) || bp.phases.length === 0) return;
+
+    const card = makeEl(doc, 'section', 'tg-fleet-section tg-fleet-blueprint');
+    const head = makeEl(doc, 'div', 'tg-fleet-section-head tg-fleet-bp-head');
+    const titleWrap = makeEl(doc, 'div', 'tg-fleet-section-title');
+    titleWrap.appendChild(makeIconSpan(doc, 'plan', 14));
+    titleWrap.appendChild(makeEl(doc, 'span', '', `全链路施工蓝图 · ${bp.projectTitle || bp.id}`));
+    head.appendChild(titleWrap);
+
+    const badges = makeEl(doc, 'div', 'tg-fleet-bp-badges');
+    const statusMap: Record<string, { label: string; cls: string }> = {
+      draft: { label: '草稿', cls: 'tg-ctx-badge-muted' },
+      needs_confirmation: { label: '待用户确认', cls: 'tg-ctx-badge-warn' },
+      ready: { label: '体检就绪', cls: 'tg-ctx-badge-primary' },
+      executing: { label: '执行中', cls: 'tg-ctx-badge-cyan' },
+      completed: { label: '已闭环', cls: 'tg-ctx-badge-ok' },
+      abandoned: { label: '已中止', cls: 'tg-ctx-badge-danger' }
+    };
+    const stMeta = statusMap[bp.status] || { label: bp.status, cls: 'tg-ctx-badge-muted' };
+    badges.appendChild(makeEl(doc, 'span', `tg-fleet-badge ${stMeta.cls}`, stMeta.label));
+    badges.appendChild(
+      makeEl(doc, 'span', 'tg-fleet-badge tg-ctx-badge-muted', bp.kind === 'research' ? '只读调研' : `工程 (${bp.workspaceMode})`)
+    );
+    if (bp.relayLinked) {
+      badges.appendChild(makeEl(doc, 'span', 'tg-fleet-badge tg-ctx-badge-violet', '自动接力已联动'));
+    }
+    head.appendChild(badges);
+    card.appendChild(head);
+
+    if (bp.goal) {
+      card.appendChild(makeEl(doc, 'div', 'tg-fleet-bp-goal', bp.goal));
+    }
+
+    const activePhase = bp.phases.find((p) => p.id === bp.activePhaseId) || bp.phases[0];
+
+    if (bp.phases.length > 1) {
+      const phaseRow = makeEl(doc, 'div', 'tg-fleet-bp-phases');
+      for (const p of bp.phases) {
+        const pill = makeEl(
+          doc,
+          'span',
+          `tg-fleet-bp-phase-pill is-${p.status}${p.id === activePhase?.id ? ' is-active' : ''}`,
+          `${p.id} ${p.title}${p.sliceCount > 0 ? ` (${p.completedSliceCount}/${p.sliceCount})` : ''}`
+        );
+        phaseRow.appendChild(pill);
+      }
+      card.appendChild(phaseRow);
+    }
+
+    if (activePhase) {
+      const stageBar = makeEl(doc, 'div', 'tg-fleet-bp-stages');
+      const stageDefs: Array<{ key: keyof typeof activePhase.stages; label: string }> = [
+        { key: 'freeze', label: '1. 冻结 Freeze' },
+        { key: 'build', label: '2. 实施 Build' },
+        { key: 'review', label: '3. 审改 Review' },
+        { key: 'verify', label: '4. 实机 Verify' },
+        { key: 'land', label: '5. 收口 Land' }
+      ];
+      const stageStateLabel: Record<string, string> = {
+        pending: '待执行',
+        in_progress: '进行中',
+        completed: '已完成',
+        skipped: '已跳过'
+      };
+      for (const def of stageDefs) {
+        const stVal = activePhase.stages?.[def.key] || 'pending';
+        const step = makeEl(doc, 'div', `tg-fleet-bp-stage is-${stVal}`);
+        step.appendChild(makeEl(doc, 'span', 'tg-fleet-bp-stage-name', def.label));
+        let subText = stageStateLabel[stVal] || stVal;
+        if (def.key === 'build' && activePhase.sliceCount > 0) {
+          subText = `${activePhase.completedSliceCount}/${activePhase.sliceCount} 切片`;
+        } else if (def.key === 'review' && activePhase.reviewRounds > 0) {
+          subText = activePhase.reviewCleanZero ? `${activePhase.reviewRounds} 轮清零` : `第 ${activePhase.reviewRounds} 轮`;
+        } else if (def.key === 'verify' && activePhase.verifyMode === 'degraded') {
+          subText = `${subText} · 降级`;
+        }
+        step.appendChild(makeEl(doc, 'span', 'tg-fleet-bp-stage-state', subText));
+        stageBar.appendChild(step);
+      }
+      card.appendChild(stageBar);
+    }
+
+    const alerts: string[] = [];
+    if (bp.status === 'needs_confirmation' && bp.confirmationReasons.length > 0) {
+      alerts.push(`待确认：${bp.confirmationReasons.join('；')}`);
+    }
+    if (bp.envGaps.length > 0) {
+      alerts.push(`真机环境缺口：${bp.envGaps.join('、')}`);
+    }
+    if (bp.scopeAudit && bp.scopeAudit.outOfScopeCount > 0) {
+      alerts.push(
+        `片外改动预警（${bp.scopeAudit.outOfScopeCount} 个文件超出 ${bp.scopeAudit.phaseId} 声明 writeScopes）：${bp.scopeAudit.outOfScope.slice(0, 4).join('、')}`
+      );
+    }
+    if (alerts.length > 0) {
+      const alertBox = makeEl(doc, 'div', 'tg-fleet-bp-alert');
+      alertBox.appendChild(makeIconSpan(doc, 'alert', 13));
+      alertBox.appendChild(makeEl(doc, 'span', 'tg-fleet-bp-alert-text', alerts.join(' | ')));
+      card.appendChild(alertBox);
+    }
+
+    blueprintSlot.appendChild(card);
   }
 
   function renderWarnBanner(): void {
@@ -3772,6 +3881,7 @@ export function mountSessionFleetView(
    * -------------------------------------------------------------------------- */
   function clearAllContentSlots(): void {
     detachGeometryObservers();
+    clearNode(blueprintSlot);
     clearNode(networkSlot);
     clearNode(singleNoticeSlot);
     clearNode(swimlaneSlot);
@@ -3867,6 +3977,7 @@ export function mountSessionFleetView(
     activeParentById = model.parentById;
     activeEdges = model.edges;
 
+    renderBlueprintSection();
     renderNetworkSection(model);
     renderSingleSessionNotice(model);
     renderSwimlanesSection(model);

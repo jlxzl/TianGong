@@ -12,6 +12,7 @@ import { getConversationHierarchy, getSwarmChildren, readQuotaSamples } from '..
 import { appendEvent } from '../../core/events.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
 import { getCustomSubagentTypes, hasEscapeHatch, isConversationInWindDown } from './helpers.mjs';
+import { evaluateBlueprintStopGate } from './blueprint-guard.mjs';
 import { evaluateLiveVerificationStopGate } from './live-verification-guard.mjs';
 import { evaluateRelayStopGate } from './relay-guard.mjs';
 
@@ -20,10 +21,11 @@ export function handleStop(payload, ctx) {
   const qg = settings?.modules?.quotaGuard;
   if (!settings?.enabled || !qg?.enabled) return {};
 
+  const blueprintGateEnabled = Boolean(qg.swarmWorkflow?.requireBlueprintGate !== false);
   const reviewGateEnabled = Boolean(qg.swarmWorkflow?.autoReviewLoopEnabled && qg.swarmWorkflow?.stopGateRequireReview);
   const liveVerifyGateEnabled = Boolean(qg.liveVerification?.enabled !== false && qg.liveVerification?.stopGateEnabled !== false);
   const relayGateEnabled = Boolean(qg.sessionRelay?.enabled);
-  if (!reviewGateEnabled && !liveVerifyGateEnabled && !relayGateEnabled) {
+  if (!blueprintGateEnabled && !reviewGateEnabled && !liveVerifyGateEnabled && !relayGateEnabled) {
     return {};
   }
 
@@ -69,7 +71,7 @@ export function handleStop(payload, ctx) {
     }
   }
 
-  // 门禁 1：Swarm 未审查防偷懒兜底
+  // 查询本会话派出的 Swarm worker（已自动排除内置及运行期登记的自定义子代理）
   let cachedSwarmChildren = null;
   const getChildren = () => {
     if (!cachedSwarmChildren) {
@@ -79,6 +81,16 @@ export function handleStop(payload, ctx) {
     return cachedSwarmChildren;
   };
 
+  // 门禁 0：活跃 5 段蓝图精准闭环门禁（若已绑定工程蓝图且当前 Phase 缺 review / verify / land 时优先精准提醒 1 次）
+  if (blueprintGateEnabled) {
+    const children = getChildren();
+    if ((children.runningNonMonitorWorkers || []).length === 0) {
+      const bpStop = evaluateBlueprintStopGate(payload, ctx, { getHierarchy });
+      if (bpStop) return bpStop;
+    }
+  }
+
+  // 门禁 1：Swarm 未审查防偷懒兜底
   if (reviewGateEnabled && !hasEscapeHatch(lastUserInput, '#skip-review')) {
     // 查询本会话派出的 Swarm worker（已自动排除内置及运行期登记的自定义子代理）
     const children = getChildren();

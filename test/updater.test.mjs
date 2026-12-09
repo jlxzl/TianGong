@@ -19,10 +19,13 @@ import {
   validateReleaseBundle
 } from '../src/core/release-package.mjs';
 import {
+  acknowledgeReleaseNotes,
   checkForRelease,
   compareVersions,
-  isSameMajorVersion,
+  parseChangelogEntries,
+  readRecentReleaseNotes,
   readUpdateState,
+  reconcileReleaseNotesState,
   runBackgroundPollOnce,
   runUpdateInstall,
   triggerMcpRestart
@@ -75,17 +78,13 @@ function makeMockResponse({ status = 200, body = '', url = '' }) {
   };
 }
 
-test('updater semver: 版本比较与同大版本判定', () => {
+test('updater semver: 版本比较与边界判定', () => {
   assert.equal(compareVersions('0.2.0', '0.1.0'), 1);
   assert.equal(compareVersions('v0.2.0', '0.2.0'), 0);
   assert.equal(compareVersions('0.2.0-rc.1', '0.2.0'), -1);
   assert.equal(compareVersions('0.10.0', '0.2.0'), 1);
+  assert.equal(compareVersions('1.0.0', '0.99.9'), 1);
   assert.equal(compareVersions('not-a-ver', '0.1.0'), null);
-
-  assert.equal(isSameMajorVersion('0.1.0', '0.2.0'), true);
-  assert.equal(isSameMajorVersion('0.2.0', '1.0.0'), false);
-  assert.equal(isSameMajorVersion('1.2.3', '1.9.0'), true);
-  assert.equal(isSameMajorVersion('1.9.0', '2.0.0'), false);
 });
 
 test('release-package: 打包/解包校验、安全路径演进白名单、末写 plugin.json 与失败自动回滚', () => {
@@ -107,6 +106,7 @@ test('release-package: 打包/解包校验、安全路径演进白名单、末�
   const realBundle = collectReleaseBundle(process.cwd());
   const realPaths = new Set(realBundle.files.map((f) => f.path));
   assert.equal(realBundle.files.length, DEPLOY_FILES.length);
+  assert.ok(realPaths.has('CHANGELOG.md'), 'collectReleaseBundle 必须包含 CHANGELOG.md 以支持离线查看近期更新说明');
   for (const rel of SIDECAR_CORE_FILES) {
     assert.ok(realPaths.has(rel), `collectReleaseBundle 必须包含 ${rel}`);
   }
@@ -305,7 +305,7 @@ test('hasRunningConversations: 空闲/忙碌/已退役/损坏库判定', () => {
   }
 });
 
-test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重启）、跨大版本拦截、篡改拒绝与开关控制', async () => {
+test('updater E2E: 忙碌避让 -> 空闲静默热更（含跨大版本升级、未读更新说明与已读去重）、篡改拒绝与开关控制', async () => {
   const root = mkdtempSync(join(tmpdir(), 'tg-upd-e2e-'));
   const pluginRoot = join(root, 'plugin');
   const dataDir = join(root, 'data');
@@ -399,10 +399,15 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重�
     assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.2.0');
     // 确认用户配置完整保留未丢失
     assert.equal(JSON.parse(readFileSync(join(dataDir, 'settings.json'), 'utf8')).modules.quotaGuard.quota.singleSession5hWindDownPct, 4);
-    assert.equal(readUpdateState({ dataDir, currentVersion: '0.2.0', now: t0 + 6 * 60 * 1000 }).status, 'completed');
+    const postIdleState = readUpdateState({ dataDir, currentVersion: '0.2.0', now: t0 + 6 * 60 * 1000 });
+    assert.equal(postIdleState.status, 'completed');
+    assert.equal(postIdleState.pendingReleaseNotes?.fromVersion, '0.1.0');
+    assert.equal(postIdleState.pendingReleaseNotes?.toVersion, '0.2.0');
+    assert.equal(postIdleState.pendingReleaseNotes?.source, 'auto');
+    assert.equal(postIdleState.pendingReleaseNotes?.notes, 'Release notes for v0.2.0');
     assert.ok(readEvents({ dataDir, event: 'AutoUpdate' }).some((e) => e.action === 'updated'));
 
-    // 4. 场景 C：跨大版本（0.2.0 -> 1.0.0）后台静默跳过，必须由用户手动确认升级
+    // 4. 场景 C：跨大版本（0.2.0 -> 1.0.0）已取消静默限制：空闲时自动热更新并保留跨版本待读起点 0.1.0 -> 1.0.0
     const v1Bundle = makeSyntheticBundle('1.0.0');
     const v1Gz = encodeReleaseBundle(v1Bundle);
     const v1Sha = sha256Hex(v1Gz);
@@ -414,6 +419,7 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重�
           url,
           body: {
             tag_name: 'v1.0.0',
+            body: '### 新增与增强\n- 跨大版本静默升级测试说明',
             assets: [{ name: v1Asset, state: 'uploaded', digest: `sha256:${v1Sha}` }]
           }
         });
@@ -432,8 +438,20 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重�
       isBusyFn: () => false,
       now: t0 + 7 * 3600 * 1000
     });
-    assert.equal(majorBg.reason, 'major_upgrade_manual_only');
-    assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.2.0');
+    assert.equal(majorBg.updated, true);
+    assert.equal(majorBg.fromVersion, '0.2.0');
+    assert.equal(majorBg.toVersion, '1.0.0');
+    assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '1.0.0');
+    // 此前 0.1.0 -> 0.2.0 尚未点「知道了」，继续升级到 1.0.0 时应保留最早起点 0.1.0 -> 1.0.0
+    const afterMajorState = readUpdateState({ dataDir, currentVersion: '1.0.0', now: t0 + 7 * 3600 * 1000 });
+    assert.equal(afterMajorState.pendingReleaseNotes?.fromVersion, '0.1.0');
+    assert.equal(afterMajorState.pendingReleaseNotes?.toVersion, '1.0.0');
+    assert.match(afterMajorState.pendingReleaseNotes?.notes || '', /跨大版本静默升级测试说明/);
+
+    // 确认已读后清空 pendingReleaseNotes 并落盘 lastSeenReleaseNotesVersion
+    const ackedState = acknowledgeReleaseNotes({ dataDir, version: '1.0.0', now: t0 + 7 * 3600 * 1000 + 1000 });
+    assert.equal(ackedState.pendingReleaseNotes, null);
+    assert.equal(ackedState.lastSeenReleaseNotesVersion, '1.0.0');
 
     // 5. 场景 D：SHA256 被篡改时拒绝安装且插件目录纹丝不动
     const badShaFetcher = async (url) => {
@@ -442,8 +460,8 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重�
           status: 200,
           url,
           body: {
-            tag_name: 'v0.3.0',
-            assets: [{ name: releaseBundleFilename('0.3.0'), state: 'uploaded', digest: `sha256:${'a'.repeat(64)}` }]
+            tag_name: 'v1.1.0',
+            assets: [{ name: releaseBundleFilename('1.1.0'), state: 'uploaded', digest: `sha256:${'a'.repeat(64)}` }]
           }
         });
       }
@@ -454,7 +472,7 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重�
       () => runUpdateInstall({ dataDir, pluginRoot, fetcher: badShaFetcher, restartFn: mockRestart, now: t0 + 8 * 3600 * 1000 }),
       /SHA256 校验失败/
     );
-    assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '0.2.0');
+    assert.equal(JSON.parse(readFileSync(join(pluginRoot, 'plugin.json'), 'utf8')).version, '1.0.0');
 
     // 6. 场景 E：非法重定向域名拒绝
     const evilRedirectFetcher = async (url) => {
@@ -463,8 +481,8 @@ test('updater E2E: 忙碌避让 -> 空闲静默热更（SHA256 校验 + MCP 重�
           status: 200,
           url,
           body: {
-            tag_name: 'v0.3.0',
-            assets: [{ name: releaseBundleFilename('0.3.0'), state: 'uploaded', digest: `sha256:${v1Sha}` }]
+            tag_name: 'v1.1.0',
+            assets: [{ name: releaseBundleFilename('1.1.0'), state: 'uploaded', digest: `sha256:${v1Sha}` }]
           }
         });
       }
@@ -607,4 +625,126 @@ test('release-notes: 从 CHANGELOG.md 精准提取对应版本完整更新正文
   const preMd = '## v0.3.0-rc.1\nRC内容\n\n## v0.3.0（2026-11-28）\n正式版内容\n';
   assert.equal(extractChangelogSection(preMd, '0.3.0'), '正式版内容');
   assert.throws(() => buildReleaseNotes('9.9.9', { rootDir: process.cwd(), strict: true }), /CHANGELOG\.md 中缺少/);
+});
+
+test('release-notes-local: CHANGELOG 多版本解析、离线近期列表、旧版升级检测与外部覆盖升级校对', () => {
+  const sampleMd = [
+    '# 更新日志',
+    '',
+    '## v1.0.0（2026-12-10）',
+    '### 新增与增强',
+    '- 支持跨大版本自动静默热更新',
+    '```md',
+    '## v9.9.9（2099-01-01）',
+    '围栏代码块中的伪标题必须被忽略',
+    '```',
+    '',
+    '## v0.16.0 (2026-12-09)',
+    '### 新增与增强',
+    '- 更新后自动弹出更新说明',
+    '',
+    '## v0.15.0（2026-12-08）',
+    '### 修复与调整',
+    '- 移除无条件 SessionStart 广播'
+  ].join('\n');
+
+  const parsed = parseChangelogEntries(sampleMd, { maxEntries: 10 });
+  assert.equal(parsed.length, 3);
+  assert.deepEqual(parsed.map((e) => e.version), ['1.0.0', '0.16.0', '0.15.0']);
+  assert.deepEqual(parsed.map((e) => e.date), ['2026-12-10', '2026-12-09', '2026-12-08']);
+  assert.match(parsed[0].body, /围栏代码块中的伪标题必须被忽略/);
+
+  const root = mkdtempSync(join(tmpdir(), 'tg-rn-reconcile-'));
+  try {
+    // 1. 全新首次安装：静默记录基线版本，不误弹 pendingReleaseNotes
+    const freshData = join(root, 'fresh-data');
+    const pluginRoot = join(root, 'plugin');
+    mkdirSync(freshData, { recursive: true });
+    mkdirSync(pluginRoot, { recursive: true });
+    writeFileSync(join(pluginRoot, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '0.16.0' }), 'utf8');
+    writeFileSync(join(pluginRoot, 'CHANGELOG.md'), sampleMd, 'utf8');
+
+    const freshState = reconcileReleaseNotesState({ dataDir: freshData, pluginRoot, currentVersion: '0.16.0', now: 1000 });
+    assert.equal(freshState.pendingReleaseNotes, null);
+    assert.equal(freshState.lastSeenReleaseNotesVersion, '0.16.0');
+
+    // 2. 外部覆盖升级（0.16.0 -> 1.0.0）：自动生成 pendingReleaseNotes 与多版本高亮区间
+    writeFileSync(join(pluginRoot, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '1.0.0' }), 'utf8');
+    const externalRecent = readRecentReleaseNotes({ dataDir: freshData, pluginRoot, currentVersion: '1.0.0', limit: 12, now: 2000 });
+    assert.equal(externalRecent.pendingReleaseNotes?.fromVersion, '0.16.0');
+    assert.equal(externalRecent.pendingReleaseNotes?.toVersion, '1.0.0');
+    assert.equal(externalRecent.pendingReleaseNotes?.source, 'external');
+    assert.deepEqual(externalRecent.highlightVersions, ['1.0.0']);
+    assert.equal(externalRecent.entries.length, 3);
+
+    // 模拟跨两版（0.15.0 -> 1.0.0）
+    writeFileSync(join(freshData, 'update-state.json'), JSON.stringify({
+      status: 'current',
+      currentVersion: '0.15.0',
+      lastSeenReleaseNotesVersion: '0.15.0'
+    }), 'utf8');
+    const jumpRecent = readRecentReleaseNotes({ dataDir: freshData, pluginRoot, currentVersion: '1.0.0', limit: 12, now: 3000 });
+    assert.deepEqual(jumpRecent.highlightVersions, ['1.0.0', '0.16.0']);
+
+    // 3. 从旧版（未写入 lastSeenReleaseNotesVersion / pendingReleaseNotes）热更新至新版：首次启动也能自动补弹
+    const legacyData = join(root, 'legacy-data');
+    mkdirSync(legacyData, { recursive: true });
+    writeFileSync(join(legacyData, 'update-state.json'), JSON.stringify({
+      status: 'completed',
+      currentVersion: '1.0.0',
+      latestVersion: '1.0.0',
+      lastUpdatedAt: 2500,
+      notes: 'Legacy installer notes'
+    }), 'utf8');
+    const legacyState = reconcileReleaseNotesState({ dataDir: legacyData, pluginRoot, currentVersion: '1.0.0', now: 3500 });
+    assert.equal(legacyState.pendingReleaseNotes?.toVersion, '1.0.0');
+    assert.equal(legacyState.pendingReleaseNotes?.source, 'auto');
+    assert.equal(legacyState.pendingReleaseNotes?.notes, 'Legacy installer notes');
+
+    // 确认已读后再读不再重复生成
+    const acked = acknowledgeReleaseNotes({ dataDir: legacyData, version: '1.0.0', now: 4000 });
+    assert.equal(acked.pendingReleaseNotes, null);
+    assert.equal(acked.lastSeenReleaseNotesVersion, '1.0.0');
+    const again = reconcileReleaseNotesState({ dataDir: legacyData, pluginRoot, currentVersion: '1.0.0', now: 5000 });
+    assert.equal(again.pendingReleaseNotes, null);
+
+    // 4. 本地缺少 CHANGELOG.md 时优雅回退 update-state.json.notes
+    const noChangelogPlugin = join(root, 'no-changelog');
+    mkdirSync(noChangelogPlugin, { recursive: true });
+    writeFileSync(join(noChangelogPlugin, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '1.0.0' }), 'utf8');
+    const fallbackRecent = readRecentReleaseNotes({ dataDir: legacyData, pluginRoot: noChangelogPlugin, currentVersion: '1.0.0', now: 5500 });
+    assert.equal(fallbackRecent.entries.length, 1);
+    assert.equal(fallbackRecent.entries[0].version, '1.0.0');
+    assert.equal(fallbackRecent.entries[0].body, 'Legacy installer notes');
+
+    // 5. Major-1 回归：热更新过渡态（installing 且新 plugin.json 已落盘）期间并发校对必须跳过，不得提前写入 lastSeen 或伪造 external
+    const inFlightData = join(root, 'inflight-data');
+    mkdirSync(inFlightData, { recursive: true });
+    writeFileSync(join(inFlightData, 'update-state.json'), JSON.stringify({
+      status: 'installing',
+      currentVersion: '0.16.0',
+      latestVersion: '1.0.0',
+      at: 6000
+    }), 'utf8');
+    const inFlightState = reconcileReleaseNotesState({ dataDir: inFlightData, pluginRoot, currentVersion: '1.0.0', now: 6100 });
+    assert.equal(inFlightState.status, 'installing');
+    assert.equal(inFlightState.lastSeenReleaseNotesVersion, '');
+    assert.equal(inFlightState.pendingReleaseNotes, null);
+
+    // 6. Major-2 回归：旧版热更新后未读前又被 runUpdateCheck 改写为 status: 'current'（保留 lastUpdatedAt > 0）时仍自动补弹
+    const legacyCurrentData = join(root, 'legacy-current-data');
+    mkdirSync(legacyCurrentData, { recursive: true });
+    writeFileSync(join(legacyCurrentData, 'update-state.json'), JSON.stringify({
+      status: 'current',
+      currentVersion: '1.0.0',
+      latestVersion: '1.0.0',
+      lastUpdatedAt: 6200,
+      notes: 'Legacy checked notes'
+    }), 'utf8');
+    const legacyCurrentState = reconcileReleaseNotesState({ dataDir: legacyCurrentData, pluginRoot, currentVersion: '1.0.0', now: 6300 });
+    assert.equal(legacyCurrentState.pendingReleaseNotes?.toVersion, '1.0.0');
+    assert.equal(legacyCurrentState.pendingReleaseNotes?.notes, 'Legacy checked notes');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

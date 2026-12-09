@@ -8,6 +8,7 @@
  *   - dist/sidecar.mjs（零外部依赖，内联概览卡片、左侧栏主面板与会话三 Tab 注入脚本，供 sidecars/native-bridge/main.mjs 启动）
  *   - dist/relaunch-worker.mjs（零外部依赖纯 Node 静态重启执行器）
  *   - dist/relay-cli.mjs（零外部依赖多阶段自动接力确定性 CLI）
+ *   - dist/blueprint-cli.mjs（零外部依赖 Swarm 5 段全链路施工蓝图确定性 CLI）
  */
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -390,6 +391,20 @@ await esbuild.build({
   minify: false
 });
 
+// 6.5 打包 Swarm 5 段全链路施工蓝图确定性 CLI（零外部依赖）
+await esbuild.build({
+  entryPoints: [join(rootDir, 'src/cli/blueprint-cli.mjs')],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  packages: 'bundle',
+  external: ['node:*'],
+  define: versionDefine,
+  outfile: join(distDir, 'blueprint-cli.mjs'),
+  minify: false
+});
+
 // 7. 校验关键 JSON 文件无 UTF-8 BOM 且语法合法
 for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/native-bridge/sidecar.json']) {
   const full = join(rootDir, rel);
@@ -400,4 +415,4 @@ for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/nat
   JSON.parse(buf.toString('utf8'));
 }
 
-console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidebar-panel.js, dist/session-tabs.js, dist/sidecar.mjs, dist/relaunch-worker.mjs, dist/relay-cli.mjs）`);
+console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidebar-panel.js, dist/session-tabs.js, dist/sidecar.mjs, dist/relaunch-worker.mjs, dist/relay-cli.mjs, dist/blueprint-cli.mjs）`);

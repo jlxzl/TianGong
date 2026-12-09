@@ -10,6 +10,8 @@
 
 import { createHash } from 'node:crypto';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
+import { countTranscriptCompactions } from '../../core/relay.mjs';
+import { buildSwarmPlaybookAnchor } from './blueprint-guard.mjs';
 import {
   formatLiveVerificationOverrideText,
   formatSwarmRoleTableText,
@@ -54,7 +56,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy } = {}
 
   const injectSteps = [];
 
-  // 通道 A：Swarm 实时配表（排除 monitor/narrator 及非 Swarm 子代理；仅 /swarm 指令或活跃 Swarm 会话触发）
+  // 通道 A：Swarm 实时配表 + 次级手册与蓝图锚点（排除 monitor/narrator 及非 Swarm 子代理；仅 /swarm 指令或活跃 Swarm 会话触发，压缩后自动重注防失忆）
   const eligibleForSwarmTable = !isMonitor && !isNarrator && (!isChild || selfKind === 'swarm_worker');
   if (eligibleForSwarmTable) {
     const triggeredByCommand = hasSwarmSlashCommand(lastUserInput);
@@ -64,14 +66,24 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy } = {}
 
     if (shouldInjectSwarm) {
       const tableText = formatSwarmRoleTableText(settings);
+      const playbookAnchor = !isChild ? buildSwarmPlaybookAnchor(payload, ctx) : '';
+      const combinedText = playbookAnchor ? `${tableText}\n\n${playbookAnchor}` : tableText;
       const fingerprint = hashText(tableText);
+      const compactionCount = !isChild
+        ? countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now })
+        : 0;
       const stateKey = `${conversationId}::onDemandSwarmRoleTable`;
       const prev = getStateKey(stateKey, { dataDir, now });
-      if (!prev || prev.fingerprint !== fingerprint) {
-        markStateKey(stateKey, { fingerprint }, { dataDir, now });
+      const prevCompactions = Number(prev?.compactionCount || 0);
+      const compactedSinceLastInject = Boolean(prev) && !isChild && compactionCount > prevCompactions;
+      if (!prev || prev.fingerprint !== fingerprint || compactedSinceLastInject) {
+        markStateKey(stateKey, { fingerprint, compactionCount }, { dataDir, now });
+        const prefixNotice = compactedSinceLastInject
+          ? `【天工压缩后锚点重注】检测到本会话已触发第 ${compactionCount} 次上下文压缩，重新注入 Swarm 配表、施工手册与蓝图路径：\n`
+          : '';
         injectSteps.push({
           systemMessage: {
-            systemMessage: tableText
+            systemMessage: `${prefixNotice}${combinedText}`
           }
         });
       }

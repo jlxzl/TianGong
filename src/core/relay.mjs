@@ -33,6 +33,7 @@ export const RELAY_STATE_REL_PATH = '.claude/relay-state.json';
 export const DEFAULT_BOARD_REL_PATH = '.claude/execution-board.md';
 
 const IGNORED_DIRTY_PREFIXES = Object.freeze([
+  '.claude/swarm-blueprint.json',
   '.claude/relay-state.json',
   '.claude/execution-board.md',
   '.claude/pause-checkpoint.md'
@@ -84,16 +85,33 @@ export function getRelayBinding(conversationId, { dataDir, now = Date.now() } = 
   };
 }
 
-export function resolveRelayStatePath(conversationId, { workspaceRoot = '', statePath = '', dataDir, now = Date.now() } = {}) {
+export function resolveRelayStatePath(conversationId, {
+  workspaceRoot = '',
+  workspacePaths = [],
+  statePath = '',
+  dataDir,
+  now = Date.now()
+} = {}) {
   if (statePath && typeof statePath === 'string') return resolve(statePath);
-  if (workspaceRoot && typeof workspaceRoot === 'string') {
-    const candidate = getWorkspaceRelayStatePath(workspaceRoot);
+
+  const candidates = [];
+  if (Array.isArray(workspacePaths)) {
+    for (const p of workspacePaths) {
+      if (typeof p === 'string' && p.trim()) candidates.push(p.trim());
+    }
+  }
+  if (workspaceRoot && typeof workspaceRoot === 'string' && workspaceRoot.trim()) {
+    candidates.push(workspaceRoot.trim());
+  }
+
+  for (const dir of candidates) {
+    const candidate = getWorkspaceRelayStatePath(dir);
     if (existsSync(candidate)) return candidate;
   }
   const binding = getRelayBinding(conversationId, { dataDir, now });
   if (binding?.statePath) return binding.statePath;
-  if (workspaceRoot && typeof workspaceRoot === 'string') {
-    return getWorkspaceRelayStatePath(workspaceRoot);
+  if (candidates.length > 0) {
+    return getWorkspaceRelayStatePath(candidates[0]);
   }
   return '';
 }
@@ -504,6 +522,7 @@ export function evaluateRelayReadiness(conversationId, {
   appDataDir,
   quotaSamplesPath,
   workspaceRoot = '',
+  workspacePaths = [],
   statePath = '',
   now = Date.now(),
   includeQuotaCheck = true
@@ -515,7 +534,7 @@ export function evaluateRelayReadiness(conversationId, {
     return { active: false, shouldRelay: false, blockedBy: 'disabled' };
   }
 
-  const resolvedPath = resolveRelayStatePath(conversationId, { workspaceRoot, statePath, dataDir, now });
+  const resolvedPath = resolveRelayStatePath(conversationId, { workspaceRoot, workspacePaths, statePath, dataDir, now });
   if (!resolvedPath) return { active: false, shouldRelay: false, blockedBy: 'not_bound' };
 
   const state = readRelayState(resolvedPath);
@@ -654,7 +673,7 @@ function inspectGitWorkspace(workspaceRoot) {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 5000
     }).trim();
-    const statusRaw = execFileSync('git', ['-C', workspaceRoot, 'status', '--porcelain'], {
+    const statusRaw = execFileSync('git', ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'status', '--porcelain', '-uall'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 5000
@@ -682,7 +701,8 @@ export function buildRelayPrompt(state, {
   targetStage,
   branch = '',
   baselineCommit = '',
-  cliPath = ''
+  cliPath = '',
+  appDataDir
 } = {}) {
   const ws = normalizeSlashPath(state.workspaceRoot);
   const hopNext = Number(state.hopCount || 0) + 1;
@@ -691,6 +711,11 @@ export function buildRelayPrompt(state, {
   const cliCmd = cliPath
     ? `node "${normalizeSlashPath(cliPath)}"`
     : 'node "<天工插件目录>/dist/relay-cli.mjs"';
+  const agyRoot = normalizeSlashPath(getAntigravityRoot(appDataDir));
+  const nativeSwarmSkillPath = `${agyRoot}/builtin/skills/native_swarm/SKILL.md`;
+  const swarmPaneSkillPath = `${agyRoot}/builtin/skills/swarm_pane/SKILL.md`;
+  const blueprintAbs = state.workspaceRoot ? join(resolve(state.workspaceRoot), '.claude', 'swarm-blueprint.json') : '';
+  const hasBlueprintFile = Boolean(blueprintAbs && existsSync(blueprintAbs));
 
   const lines = [];
   const prefix = state.mode === 'swarm' ? '/swarm ' : '';
@@ -705,19 +730,26 @@ export function buildRelayPrompt(state, {
   lines.push(`- 全部剩余阶段：${remainingList.join(' -> ')}`);
   lines.push('');
   lines.push('【开局必读（严格按顺序读完再动手，不可跳过）】');
+  if (state.mode === 'swarm') {
+    lines.push(`- Antigravity 原生蜂群协调者指南（HTTP CreateConversation 不会自动展开斜杠技能，首步必须 read_file）：${nativeSwarmSkillPath}`);
+    lines.push(`- Antigravity Swarm UI 总览指南：${swarmPaneSkillPath}`);
+  }
   if (state.charterFiles.length > 0) {
     for (const cf of state.charterFiles) {
       lines.push(`- 宪章/规范文件：${normalizeSlashPath(cf)}`);
     }
+  }
+  if (hasBlueprintFile && !state.charterFiles.some((f) => normalizeSlashPath(f).endsWith('.claude/swarm-blueprint.json'))) {
+    lines.push('- 全链路施工蓝图：.claude/swarm-blueprint.json');
   }
   lines.push(`- 当前交接板：${normalizeSlashPath(state.boardFile)}`);
   lines.push(`- 接力状态文件：${RELAY_STATE_REL_PATH}`);
   lines.push('');
   lines.push('【执行与下一棒交接纪律】');
   if (state.mode === 'swarm') {
-    lines.push('- 启动蜂群后按天工与项目规范拆片派工与验收；plan.json 按 1–6 个大阶段归组，勿写入 monitor/narrator。');
+    lines.push('- 启动蜂群后按天工次级施工手册与全链路蓝图（Freeze -> Build -> Review -> Verify -> Land）拆片派工与验收；plan.json 按 1–6 个大阶段归组，勿写入 monitor/narrator。');
   }
-  lines.push('- 每完成一个阶段并通过门禁提交基线后，先更新交接板，再运行：');
+  lines.push('- 每完成一个阶段并通过门禁提交基线后，先更新蓝图/交接板，再运行：');
   lines.push(`  ${cliCmd} complete-stage --workspace "${ws}" --stage "<已完成阶段ID>"`);
   lines.push('- 若收到天工换棒提醒（或上述命令提示应换棒），在当前阶段/任务卡提交干净且全部 worker 退役后，运行：');
   lines.push(`  ${cliCmd} handoff --workspace "${ws}"`);
@@ -894,7 +926,8 @@ export async function executeRelayHandoff({
     targetStage,
     branch: gitInfo.branch,
     baselineCommit,
-    cliPath
+    cliPath,
+    appDataDir
   });
 
   const createPayload = {
@@ -994,6 +1027,29 @@ export async function executeRelayHandoff({
     dataDir,
     now
   });
+
+  // 若工作区存在全链路蓝图文件，同步将下一棒会话绑定到该蓝图并更新 activeConversationId
+  try {
+    const bpPath = join(resolve(state.workspaceRoot), '.claude', 'swarm-blueprint.json');
+    if (existsSync(bpPath)) {
+      withFileLockSync(`${bpPath}.lock`, () => {
+        const rawBp = readFileSyncWithRetry(bpPath);
+        if (!rawBp) return;
+        const parsedBp = JSON.parse(rawBp.replace(/^\uFEFF/, ''));
+        if (parsedBp && typeof parsedBp === 'object') {
+          parsedBp.activeConversationId = newConvId;
+          parsedBp.updatedAt = now;
+          atomicWriteFileSync(bpPath, JSON.stringify(parsedBp, null, 2) + '\n');
+        }
+      });
+      markStateKey(`${newConvId}::blueprintBinding`, {
+        workspaceRoot: resolve(state.workspaceRoot),
+        blueprintPath: bpPath
+      }, { dataDir, now });
+    }
+  } catch {
+    // 蓝图交棒绑定失败 Fail-Open，不影响主接力
+  }
 
   appendEvent({
     ts: now,
