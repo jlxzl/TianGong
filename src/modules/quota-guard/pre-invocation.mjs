@@ -153,18 +153,20 @@ export function handlePreInvocation(payload, ctx) {
 
   // 规则 9：Gemini 双档低配额自动收尾（严格单周期去重，无 metadata 纯 systemMessage 注入）
   let inQuotaWindDown = false;
+  let quotaSnapshot = null;
   if (
     qg.quota.enabled &&
     !hasEscapeHatch(lastUserInput, '#continue') &&
     conversationId
   ) {
-    const quota = readQuotaSamples({
+    quotaSnapshot = readQuotaSamples({
       quotaSamplesPath,
       dataDir,
       appDataDir,
       freshnessMinutes: qg.quota.freshnessMinutes,
       now
     });
+    const quota = quotaSnapshot;
 
     // 个人 Gemini API Key（BYOK）生效的本地会话自动豁免订阅低配额收尾，规则 8/10/11 保持启用
     const isByokExempt = Boolean(quota?.byok?.active) && !isThirdPartyModel(String(payload.modelName || ''));
@@ -374,7 +376,7 @@ export function handlePreInvocation(payload, ctx) {
   if (!inQuotaWindDown) {
     const injectSteps = [];
 
-    const onDemandResult = evaluateOnDemandConfigInject(payload, ctx, { getHierarchy });
+    const onDemandResult = evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quotaSnapshot });
     if (Array.isArray(onDemandResult?.injectSteps)) {
       injectSteps.push(...onDemandResult.injectSteps);
     }

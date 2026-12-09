@@ -92,6 +92,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
         minChangedLines: 60,
         maxInterceptsPerBatch: 2
       },
+      uiCraft: {
+        enabled: true,
+        autoInjectEnabled: true,
+        staticAuditEnabled: true
+      },
       sessionRelay: {
         enabled: true,
         ctxThresholdTokens: 300000,
@@ -270,6 +275,7 @@ export function sanitizeSettings(raw) {
   const sw = isPlainObject(qg.swarmWorkflow) ? qg.swarmWorkflow : dqg.swarmWorkflow;
   const lv = isPlainObject(qg.liveVerification) ? qg.liveVerification : dqg.liveVerification;
   const dr = isPlainObject(qg.dailyReview) ? qg.dailyReview : dqg.dailyReview;
+  const uc = isPlainObject(qg.uiCraft) ? qg.uiCraft : dqg.uiCraft;
   const sr = isPlainObject(qg.sessionRelay) ? qg.sessionRelay : dqg.sessionRelay;
 
   const readOnlyTypes = Array.isArray(mr.readOnlySubagentTypes)
@@ -395,6 +401,11 @@ export function sanitizeSettings(raw) {
           minSubstantiveFiles: clampNumber(dr.minSubstantiveFiles, dqg.dailyReview.minSubstantiveFiles, 1, 50, true),
           minChangedLines: clampNumber(dr.minChangedLines, dqg.dailyReview.minChangedLines, 10, 5000, true),
           maxInterceptsPerBatch: clampNumber(dr.maxInterceptsPerBatch, dqg.dailyReview.maxInterceptsPerBatch, 1, 5, true)
+        },
+        uiCraft: {
+          enabled: toBool(uc.enabled, dqg.uiCraft.enabled),
+          autoInjectEnabled: toBool(uc.autoInjectEnabled, dqg.uiCraft.autoInjectEnabled),
+          staticAuditEnabled: toBool(uc.staticAuditEnabled, dqg.uiCraft.staticAuditEnabled)
         },
         sessionRelay: {
           enabled: toBool(sr.enabled, dqg.sessionRelay.enabled),

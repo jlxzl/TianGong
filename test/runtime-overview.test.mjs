@@ -169,6 +169,40 @@ test('runtime-overview: buildCapabilitiesSnapshot 读取真实插件规则、技
   assert.ok(cap.skills.some((s) => s.id === 'pause' && s.description.length > 10));
   assert.ok(cap.skills.some((s) => s.id === 'resume' && s.description.length > 10));
   assert.ok(cap.skills.some((s) => s.id === 'relay' && s.description.length > 10));
+  assert.ok(cap.skills.some((s) => s.id === 'ui-craft' && s.description.length > 10));
+  assert.deepEqual(cap.guardSummary.uiCraft, {
+    enabled: true,
+    autoInjectEnabled: true,
+    staticAuditEnabled: true,
+    mode: 'default'
+  });
+
+  const uiAuditOnly = cloneDefaults();
+  uiAuditOnly.modules.quotaGuard.uiCraft.autoInjectEnabled = false;
+  assert.deepEqual(buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: uiAuditOnly }).guardSummary.uiCraft, {
+    enabled: true,
+    autoInjectEnabled: false,
+    staticAuditEnabled: true,
+    mode: 'audit_only'
+  });
+
+  const uiInjectOnly = cloneDefaults();
+  uiInjectOnly.modules.quotaGuard.uiCraft.staticAuditEnabled = false;
+  assert.deepEqual(buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: uiInjectOnly }).guardSummary.uiCraft, {
+    enabled: true,
+    autoInjectEnabled: true,
+    staticAuditEnabled: false,
+    mode: 'inject_only'
+  });
+
+  const uiOff = cloneDefaults();
+  uiOff.modules.quotaGuard.uiCraft.enabled = false;
+  assert.deepEqual(buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: uiOff }).guardSummary.uiCraft, {
+    enabled: false,
+    autoInjectEnabled: false,
+    staticAuditEnabled: false,
+    mode: 'off'
+  });
 
   // Minor-4 回归：仅关 stopGateRequireReview 时 Stop 因实机验证与阶段接力仍生效；全关后仅 Stop Hook 为非生效态
   const reviewOnlyOff = cloneDefaults();
@@ -216,6 +250,12 @@ test('runtime-overview: buildCapabilitiesSnapshot 读取真实插件规则、技
   assert.equal(offCap.mcp.active, false);
   assert.equal(offCap.rules.exists, false);
   assert.deepEqual(offCap.skills, []);
+  assert.deepEqual(offCap.guardSummary.uiCraft, {
+    enabled: false,
+    autoInjectEnabled: false,
+    staticAuditEnabled: false,
+    mode: 'off'
+  });
 
   // 验证超长规则文档预览截断保护
   const fakePluginRoot = mkdtempSync(join(tmpdir(), 'tg-cap-trunc-'));

@@ -13,7 +13,7 @@
  */
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { getAntigravityRoot, isAutomationHookPayload, readQuotaSamples } from '../../core/antigravity-db.mjs';
@@ -25,7 +25,8 @@ import {
 } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
-import { hasEscapeHatch, isConversationInWindDown } from './helpers.mjs';
+import { auditFrontendFiles, formatUiAuditFindings } from '../../core/ui-static-audit.mjs';
+import { hasEscapeHatch, isConversationInWindDown, isFrontendUiPath } from './helpers.mjs';
 import {
   extractAppliedEditPathsFromGeneric,
   extractFirstProgram,
@@ -42,7 +43,7 @@ import {
   unwrapBool,
   unwrapString
 } from './live-verification-guard.mjs';
-import { hasSwarmSlashCommand } from './on-demand-inject.mjs';
+import { hasSwarmSlashCommand, resolveUiCraftSkillPath } from './on-demand-inject.mjs';
 
 const DIRECT_WRITE_TOOLS = new Set([
   'edit_file',
@@ -267,6 +268,10 @@ function countPatchChangedLines(patchText) {
 
 function normalizeFileKey(rawPath) {
   return String(rawPath || '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/').toLowerCase();
+}
+
+function normalizeRawFilePath(rawPath) {
+  return String(rawPath || '').trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
 }
 
 function toDisplayFileLabel(rawPath) {
@@ -533,6 +538,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
             seq,
             stepIndex,
             fileKey: normalizeFileKey(p),
+            rawPath: normalizeRawFilePath(p),
             displayPath: toDisplayFileLabel(p),
             lines: 12
           });
@@ -555,6 +561,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
               seq,
               stepIndex,
               fileKey: normalizeFileKey(act.path),
+              rawPath: normalizeRawFilePath(act.path),
               displayPath: toDisplayFileLabel(act.path),
               lines: act.lines
             });
@@ -574,6 +581,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
       reasonCode: 'no_substantive_write',
       substantiveFileCount: 0,
       substantiveFiles: [],
+      frontendFiles: [],
       changedLines: 0,
       writeAnchor: '',
       postReviewNewFiles: [],
@@ -583,16 +591,19 @@ export function analyzeCurrentTurnDailyReview(entries, {
   }
 
   const fileDisplayMap = new Map();
+  const fileRawMap = new Map();
   let totalChangedLines = 0;
   for (const w of writes) {
     totalChangedLines += w.lines;
     if (!fileDisplayMap.has(w.fileKey)) {
       fileDisplayMap.set(w.fileKey, w.displayPath);
+      fileRawMap.set(w.fileKey, w.rawPath);
     }
   }
 
   const substantiveFileCount = fileDisplayMap.size;
   const substantiveFiles = [...fileDisplayMap.values()].slice(0, 12);
+  const frontendFiles = [...fileRawMap.values()].filter((p) => isFrontendUiPath(p));
   const firstWriteSeq = writes[0].seq;
   const lastWrite = writes[writes.length - 1];
   const writeAnchor = `${lastWrite.stepIndex}_${lastWrite.seq}`;
@@ -606,6 +617,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
       reasonCode: 'below_threshold',
       substantiveFileCount,
       substantiveFiles,
+      frontendFiles,
       changedLines: totalChangedLines,
       writeAnchor,
       postReviewNewFiles: [],
@@ -624,6 +636,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
       reasonCode: 'no_review_after_write',
       substantiveFileCount,
       substantiveFiles,
+      frontendFiles,
       changedLines: totalChangedLines,
       writeAnchor,
       postReviewNewFiles: [],
@@ -641,6 +654,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
       reasonCode: 'reviewed',
       substantiveFileCount,
       substantiveFiles,
+      frontendFiles,
       changedLines: totalChangedLines,
       writeAnchor,
       postReviewNewFiles: [],
@@ -674,6 +688,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
       reasonCode: 'targeted_fix_after_review',
       substantiveFileCount,
       substantiveFiles,
+      frontendFiles,
       changedLines: totalChangedLines,
       writeAnchor,
       postReviewNewFiles: [],
@@ -689,6 +704,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
     reasonCode: 'modified_after_review',
     substantiveFileCount,
     substantiveFiles,
+    frontendFiles,
     changedLines: totalChangedLines,
     writeAnchor,
     postReviewNewFiles,
@@ -744,6 +760,91 @@ function isLowQuotaProtected(conversationId, ctx) {
   return isConversationInWindDown(conversationId, quota, qg, { dataDir, now, includeSoftFreeze: true });
 }
 
+function resolveAuditTargetsFromPayload(frontendFiles, payload) {
+  if (!Array.isArray(frontendFiles) || frontendFiles.length === 0) return [];
+
+  const rawRoots = [];
+  if (Array.isArray(payload?.workspacePaths)) {
+    for (const p of payload.workspacePaths) {
+      if (typeof p === 'string' && p.trim()) rawRoots.push(p.trim());
+    }
+  }
+  if (typeof payload?.workspaceRoot === 'string' && payload.workspaceRoot.trim()) {
+    rawRoots.push(payload.workspaceRoot.trim());
+  }
+  if (typeof payload?.cwd === 'string' && payload.cwd.trim()) {
+    rawRoots.push(payload.cwd.trim());
+  }
+
+  const candidateRoots = [];
+  const seenRoots = new Set();
+  for (const r of rawRoots) {
+    try {
+      const absRoot = resolve(r);
+      const key = absRoot.replace(/\\/g, '/').toLowerCase();
+      if (seenRoots.has(key)) continue;
+      seenRoots.add(key);
+      candidateRoots.push(absRoot);
+    } catch {
+      // 忽略无效工作区路径
+    }
+  }
+
+  const targets = [];
+  const seenAbs = new Set();
+  for (const rawPath of frontendFiles) {
+    const cleanPath = String(rawPath || '').trim();
+    if (!cleanPath || !isFrontendUiPath(cleanPath)) continue;
+
+    const isAbs = /^[A-Za-z]:[\\/]|^\//.test(cleanPath) || isAbsolute(cleanPath);
+    if (isAbs) {
+      try {
+        const absPath = resolve(cleanPath);
+        const key = absPath.replace(/\\/g, '/').toLowerCase();
+        if (seenAbs.has(key)) continue;
+        seenAbs.add(key);
+
+        let displayPath = '';
+        for (const root of candidateRoots) {
+          const rel = relative(root, absPath).replace(/\\/g, '/');
+          if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+            displayPath = rel;
+            break;
+          }
+        }
+        if (!displayPath) {
+          displayPath = toDisplayFileLabel(cleanPath);
+        }
+        targets.push({ scanPath: absPath, displayPath, root: candidateRoots[0] || '' });
+      } catch {
+        // Fail-Open
+      }
+      continue;
+    }
+
+    if (candidateRoots.length === 0) continue;
+    for (const root of candidateRoots) {
+      try {
+        const absPath = resolve(root, cleanPath);
+        if (!existsSync(absPath)) continue;
+        const key = absPath.replace(/\\/g, '/').toLowerCase();
+        if (seenAbs.has(key)) break;
+        seenAbs.add(key);
+        targets.push({
+          scanPath: cleanPath,
+          displayPath: cleanPath.replace(/\\/g, '/'),
+          root
+        });
+        break;
+      } catch {
+        // Fail-Open
+      }
+    }
+  }
+
+  return targets;
+}
+
 function buildDailyReviewGateReason({
   exitKind,
   analysis,
@@ -752,7 +853,10 @@ function buildDailyReviewGateReason({
   attemptNumber,
   maxIntercepts,
   reviewSkillPath,
-  checklistPaths
+  checklistPaths,
+  frontendFiles = [],
+  uiCraftSkillPath = '',
+  uiAuditText = ''
 }) {
   const isCommit = exitKind === 'commit';
   const header = isCommit
@@ -776,6 +880,16 @@ function buildDailyReviewGateReason({
     lines.push(`- 项目自检清单（必须传给审查专家逐条核对）：${checklistPaths.join('、')}`);
   } else {
     lines.push('- 项目自检清单：当前未发现 docs/review-checklist.md 或 .claude/review-checklist.md（如审出新类型架构暗病，修完建议沉淀）。');
+  }
+
+  if (uiCraftSkillPath && frontendFiles.length > 0) {
+    const uiLabels = frontendFiles.slice(0, 6).map((p) => toDisplayFileLabel(p)).join('、');
+    lines.push(
+      `- 前端交互工艺规范（涉前端改动 ${uiLabels}，请审查员一并按需 read_file 核查交互状态完整度与模板味）：${uiCraftSkillPath}`
+    );
+    if (uiAuditText) {
+      lines.push(`- 前端静态扫描线索（请审查员对照核实 file:line，确认属实一并纳入修复清单）：\n${uiAuditText}`);
+    }
   }
 
   lines.push(
@@ -854,6 +968,43 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
 
   const reviewSkillPath = resolveReviewSkillPath();
   const checklistPaths = resolveProjectChecklistPaths(payload);
+  const uc = qg?.uiCraft;
+  const frontendFiles = Array.isArray(analysis.frontendFiles) ? analysis.frontendFiles : [];
+  const shouldAttachUiCraft = Boolean(
+    frontendFiles.length > 0 &&
+    uc?.enabled !== false &&
+    uc?.staticAuditEnabled !== false &&
+    !hasEscapeHatch(lastUserInput, '#skip-ui-craft')
+  );
+  let uiCraftSkillPath = '';
+  let uiAuditText = '';
+  if (shouldAttachUiCraft) {
+    uiCraftSkillPath = resolveUiCraftSkillPath();
+    try {
+      const auditTargets = resolveAuditTargetsFromPayload(frontendFiles, payload);
+      if (auditTargets.length > 0) {
+        const mergedFindings = [];
+        for (const target of auditTargets) {
+          const report = auditFrontendFiles([target.scanPath], { cwd: target.root || undefined });
+          if (Array.isArray(report?.findings) && report.findings.length > 0) {
+            for (const f of report.findings) {
+              mergedFindings.push({
+                ...f,
+                file: target.displayPath || toDisplayFileLabel(f.file)
+              });
+            }
+          }
+        }
+        const formatted = formatUiAuditFindings({ findings: mergedFindings }, { maxItems: 6 });
+        if (typeof formatted === 'string' && formatted.trim()) {
+          uiAuditText = formatted.trim();
+        }
+      }
+    } catch {
+      // Fail-Open：静态扫描异常绝不阻断日常代码审查流程
+    }
+  }
+
   const reason = buildDailyReviewGateReason({
     exitKind,
     analysis,
@@ -862,7 +1013,10 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
     attemptNumber: nextCount,
     maxIntercepts,
     reviewSkillPath,
-    checklistPaths
+    checklistPaths,
+    frontendFiles,
+    uiCraftSkillPath,
+    uiAuditText
   });
 
   const isCommit = exitKind === 'commit';

@@ -31,12 +31,15 @@ export const DEPLOY_FILES = Object.freeze([
   'skills/relay/SKILL.md',
   'skills/review/SKILL.md',
   'skills/swarm-playbook/SKILL.md',
+  'skills/ui-craft/SKILL.md',
+  'skills/ui-craft/references/lexicon.md',
   'dist/hook-dispatch.mjs',
   'dist/mcp-server.mjs',
   'dist/sidecar.mjs',
   'dist/relaunch-worker.mjs',
   'dist/relay-cli.mjs',
   'dist/blueprint-cli.mjs',
+  'dist/ui-audit-cli.mjs',
   'sidecars/native-bridge/sidecar.json',
   'sidecars/native-bridge/main.mjs',
   'sidecars/native-bridge/relaunch-antigravity.cmd'
@@ -83,6 +86,7 @@ export const REQUIRED_CORE_FILES = Object.freeze([
   'dist/relaunch-worker.mjs',
   'dist/relay-cli.mjs',
   'dist/blueprint-cli.mjs',
+  'dist/ui-audit-cli.mjs',
   'sidecars/native-bridge/sidecar.json',
   'sidecars/native-bridge/main.mjs',
   'sidecars/native-bridge/relaunch-antigravity.cmd'

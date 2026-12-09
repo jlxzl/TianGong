@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { appendEvent, readEvents } from '../src/core/events.mjs';
@@ -14,6 +14,7 @@ import {
   DEPLOY_FILES,
   encodeReleaseBundle,
   releaseBundleFilename,
+  REQUIRED_CORE_FILES,
   sha256Hex,
   validateReleaseBundle
 } from '../src/core/release-package.mjs';
@@ -349,6 +350,46 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   }
   assert.ok(DEPLOY_FILES.includes('dist/relay-cli.mjs'), 'DEPLOY_FILES 必须包含 dist/relay-cli.mjs');
   assert.match(ps1.toString('utf8'), /dist\\relay-cli\.mjs/, 'scripts/install.ps1 必须部署 dist\\relay-cli.mjs');
+
+  // ui-craft 技能、术语表及 dist/ui-audit-cli.mjs 编码、脱敏、打包与安装脚本一致性门禁
+  for (const relPath of ['skills/ui-craft/SKILL.md', 'skills/ui-craft/references/lexicon.md']) {
+    assert.ok(DEPLOY_FILES.includes(relPath), `DEPLOY_FILES 必须包含 ${relPath}`);
+    assert.equal(existsSync(relPath), true, `${relPath} 必须存在`);
+    const buf = readFileSync(relPath);
+    assert.notDeepEqual([...buf.subarray(0, 3)], [0xef, 0xbb, 0xbf], `${relPath} 不能带 UTF-8 BOM`);
+    const text = buf.toString('utf8');
+    assert.equal(/[A-Za-z]:\\Users\\|\/Users\/|\/home\//i.test(text), false, `${relPath} 严禁包含本机绝对路径`);
+    assert.equal(/\p{Extended_Pictographic}/u.test(text), false, `${relPath} 禁止包含 emoji`);
+    if (relPath.endsWith('SKILL.md')) {
+      assert.match(text, /^---\r?\nname:\s*ui-craft\r?\ndescription:/);
+    }
+    if (relPath.endsWith('lexicon.md')) {
+      const nums = [...text.matchAll(/^\|\s*(\d+)\s*\|/gm)].map((m) => Number(m[1]));
+      assert.equal(nums.length, 130, 'lexicon.md 必须精确包含 130 项术语');
+      assert.deepEqual(nums, Array.from({ length: 130 }, (_, idx) => idx + 1), 'lexicon.md 必须保持 1..130 连续编号无缺漏重号');
+    }
+  }
+  assert.ok(DEPLOY_FILES.includes('dist/ui-audit-cli.mjs'), 'DEPLOY_FILES 必须包含 dist/ui-audit-cli.mjs');
+  assert.ok(REQUIRED_CORE_FILES.includes('dist/ui-audit-cli.mjs'), 'REQUIRED_CORE_FILES 必须包含 dist/ui-audit-cli.mjs');
+  assert.match(ps1.toString('utf8'), /skills\\ui-craft\\SKILL\.md/, 'scripts/install.ps1 必须部署 skills\\ui-craft\\SKILL.md');
+  assert.match(ps1.toString('utf8'), /skills\\ui-craft\\references\\lexicon\.md/, 'scripts/install.ps1 必须部署 skills\\ui-craft\\references\\lexicon.md');
+  assert.match(ps1.toString('utf8'), /dist\\ui-audit-cli\.mjs/, 'scripts/install.ps1 必须部署 dist\\ui-audit-cli.mjs');
+  assert.match(ps1.toString('utf8'), /skills\\ui-craft\\references'\)/, 'scripts/install.ps1 必须创建 skills\\ui-craft\\references 目录');
+
+  // C1：DEPLOY_FILES 非 dist/ 文件绝不能被 .gitignore 忽略（保留根目录 /references/ 忽略；无 git 时 Fail-Open）
+  const gitRepoCheck = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' });
+  if (!gitRepoCheck.error && gitRepoCheck.status === 0 && gitRepoCheck.stdout.trim() === 'true') {
+    const nonDistDeployFiles = DEPLOY_FILES.filter((f) => !f.startsWith('dist/'));
+    const deployIgnoreCheck = spawnSync('git', ['check-ignore', '-v', '--no-index', ...nonDistDeployFiles], { encoding: 'utf8' });
+    assert.equal(
+      deployIgnoreCheck.status,
+      1,
+      `DEPLOY_FILES 非 dist/ 文件禁止被 .gitignore 忽略：\n${deployIgnoreCheck.stdout || deployIgnoreCheck.stderr}`
+    );
+    const rootRefIgnoreCheck = spawnSync('git', ['check-ignore', '-v', '--no-index', 'references/'], { encoding: 'utf8' });
+    assert.equal(rootRefIgnoreCheck.status, 0, '仓库根目录 references/ 必须继续被 .gitignore 忽略');
+    assert.match(rootRefIgnoreCheck.stdout, /\/references\//, '根目录 references/ 须命中 /references/ 规则');
+  }
 });
 
 async function connectInMemoryMcp(options = {}) {

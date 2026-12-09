@@ -1,38 +1,598 @@
 /**
  * Quota Guard - PreInvocation 按需配置注入器
  *
- * 取代无条件的 SessionStart 全局广播，将动态配置按职责拆为两条按需通道：
- * 1. Swarm 实时配表：仅在进入 /swarm 或活跃 Swarm 会话树时，于当轮模型推理前精准注入 1 次
+ * 取代无条件的 SessionStart 全局广播，将动态配置按职责拆为四条按需通道：
+ * 1. 通道 A（Swarm 实时配表）：仅在进入 /swarm 或活跃 Swarm 会话树时，于当轮模型推理前精准注入 1 次
  *    （按会话 ID + 配表指纹去重，会话中途修改面板配置可自动补推；普通单会话与无关子代理零打扰）
- * 2. 实机流程验证覆写声明：常驻规则第 7 节默认开启（含 Stop 门禁）且默认态完全静默；
- *    仅在面板关闭实机验证或关闭 Stop 门禁（以及中途从关闭恢复开启）时，向顶层主会话注入 1 行覆写声明
+ * 2. 通道 B（实机流程验证覆写声明）：常驻规则第 7 节默认开启且静默；仅非默认态或恢复开启时注入 1 行覆写声明
+ * 3. 通道 C（日常代码审查护卫覆写声明）：默认双出口开启且静默；仅非默认态或恢复开启时注入 1 行覆写声明
+ * 4. 通道 D（前端交互工艺 UI Craft）：仅顶层主会话生效；非前端/纯讨论/纯后端零注入零写盘，
+ *    通过显式 /ui-craft、首轮前端意图（信号 A）或工具循环前端文件轨迹（信号 B）静默唤醒
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { getBlueprintBinding, readBlueprint } from '../../core/blueprint.mjs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readQuotaSamples } from '../../core/antigravity-db.mjs';
+import { isThirdPartyModel } from '../../core/models.mjs';
+import {
+  getBlueprintBinding,
+  readBlueprint,
+  resolveBlueprintPath,
+  resolveWorkspaceHintFromPayload
+} from '../../core/blueprint.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
 import { countTranscriptCompactions, getRelayBinding, readRelayState } from '../../core/relay.mjs';
 import { buildSwarmPlaybookAnchor } from './blueprint-guard.mjs';
 import {
+  extractAppliedEditPathsFromGeneric,
+  extractPathsFromTruncatedEdits,
+  parseToolArgsObject,
+  readTranscriptTailEntries,
+  resolveTranscriptPath,
+  unwrapArray,
+  unwrapBool,
+  unwrapString
+} from './live-verification-guard.mjs';
+import {
   formatDailyReviewOverrideText,
   formatLiveVerificationOverrideText,
   formatSwarmRoleTableText,
+  formatUiCraftOverrideText,
   getDailyReviewMode,
-  getLiveVerificationMode
+  getLiveVerificationMode,
+  getUiCraftMode,
+  hasEscapeHatch,
+  isConversationInWindDown,
+  isFrontendUiPath
 } from './helpers.mjs';
 
 const SWARM_SLASH_RE = /(?:^|[\s(（【\[])\/swarm(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
+const UI_CRAFT_SLASH_RE = /(?:^|[\s(（【\[])\/ui-craft(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
+const UI_CRAFT_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+const MAX_PKG_JSON_BYTES = 256 * 1024;
+
+const UI_READ_SINGLE_TOOLS = new Set([
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item'
+]);
+
+const UI_READ_MULTI_TOOLS = new Set([
+  'read_files',
+  'read_multiple_files',
+  'mcp_agy-fast_fast_read_files',
+  'fast_read_files',
+  'mcp__agy-fast__fast_read_files'
+]);
+
+const UI_DIRECT_WRITE_TOOLS = new Set([
+  'edit_file',
+  'write_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'write_to_file',
+  'patch_file',
+  'apply_patch'
+]);
+
+const UI_BATCH_EDIT_TOOLS = new Set([
+  'mcp_agy-fast_fast_apply_edits',
+  'fast_apply_edits',
+  'mcp__agy-fast__fast_apply_edits'
+]);
+
+const UI_INTENT_ACTION_RE = /(?:做|改|修改|改造|重构|重写|加|新增|添加|写|编写|开发|实现|搭建|打造|优化|重做|修|修复|完善|打磨|升级|调整|美化|排版|设计|体检|精修|补齐|补全|换肤|适配|对齐|落地|\b(?:build|create|make|add|edit|update|fix|refactor|redesign|polish|optimize|style|implement|design|adjust|improve)\b)/i;
+const UI_STRONG_OBJECT_RE = /(?:页面|界面|前端|组件|弹窗|模态框|对话框|抽屉|看板|大屏|样式|布局|交互|手感|丝滑|模板味|侧边栏|导航栏|动效|动画|暗黑模式|深色模式|主题色|企微|(?<![A-Za-z0-9_])(?:HUD|CSS|SCSS|Less|Vue|React|Svelte|Astro|Tailwind|PWA)(?![A-Za-z0-9_])|\.(?:tsx|jsx|vue|svelte|css|scss|sass|less)\b|\b(?:frontend|ui|ux|component|modal|drawer|dialog|sidebar|navbar|layout|styling|webpage)\b)/i;
+const UI_CONTEXT_OBJECT_RE = /(?:列表|表格|筛选|表单|面板|导航|菜单|按钮|卡片|页签|标签页|工作台|控制台|仪表盘)/i;
+const UI_NON_EDIT_DISCUSSION_RE = /(?:什么是|啥是|是什么|怎么看|怎么理解|如何评价|怎么评价|怎么写|如何写|怎么配|如何配置|怎么触发|如何触发|怎么判定|如何判定|讨论一下|探讨一下|聊一聊|聊聊|仅评估|只评估|先评估|仅分析|只分析|仅调研|只调研|是否可行|可行吗|要不要改|该不该|值不值得|停在方案|不要动手|先不动手|不动手|别写代码|不要写代码|别改代码|不要改代码|先不改|不改代码|\b(?:what\s+is|how\s+does|discuss|evaluate\s+only|read[- ]?only)\b)/i;
+const UI_PURE_QUESTION_LEAD_RE = /^(?:请问|想问|问下|问一下|请教|为什么|如何|怎么|怎样|能否说明|能不能解释|解释一下|科普一下|介绍一下|介绍下|\s*what\s+|\s*why\s+|\s*how\s+)/i;
+const UI_IMPERATIVE_DO_RE = /(?:帮我|给我|请帮|请直接|直接|动手|落地|立刻|马上|顺便帮我|帮着)/;
+const UI_DOCS_HTML_RE = /(?:^|[\s`'"(（【\[/\\])docs[\\/][^\s`'"]*\.html?(?=$|[\s`'",.;:!?，。；：！？)）】\]])/i;
+const UI_BACKEND_TECH_RE = /(?:后端|服务端|数据库|建表|存储过程|迁移脚本|后台服务|定时任务|单元测试|命令行|SqlSugar|EF\s*Core|Dapper|Controller|Repository|BackgroundService|OPC\s*UA|Modbus|\b(?:sql|plc|api|cli|tcp|udp|grpc|orm|redis|mysql|postgres|sqlite|dotnet)\b)/i;
+
+function stripCodeBlocksAndInlineCode(text) {
+  return String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\r\n]*`/g, ' ');
+}
+
+function stripFencedCodeBlocks(text) {
+  return String(text || '').replace(/```[\s\S]*?```/g, ' ');
+}
+
+function hasFrontendPathToken(text) {
+  return (String(text || '').match(/[A-Za-z0-9_.:\/\\-]+\.[A-Za-z0-9]+/g) || [])
+    .some((tok) => isFrontendUiPath(tok));
+}
 
 /**
  * 检测用户输入正文是否包含独立的 /swarm 斜杠指令（先剥离代码块与行内反引号防讨论误触发）
  */
 export function hasSwarmSlashCommand(lastUserInput) {
   if (typeof lastUserInput !== 'string' || !lastUserInput) return false;
-  const stripped = lastUserInput
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`[^`\r\n]*`/g, ' ');
-  return SWARM_SLASH_RE.test(stripped);
+  return SWARM_SLASH_RE.test(stripCodeBlocksAndInlineCode(lastUserInput));
+}
+
+/**
+ * 检测用户输入正文是否包含独立的 /ui-craft 斜杠指令（先剥离代码块与行内反引号防讨论误触发）
+ */
+export function hasUiCraftSlashCommand(lastUserInput) {
+  if (typeof lastUserInput !== 'string' || !lastUserInput) return false;
+  return UI_CRAFT_SLASH_RE.test(stripCodeBlocksAndInlineCode(lastUserInput));
+}
+
+function isReadOnlyDiscussionOrQuestion(lastUserInput) {
+  const strippedBody = stripCodeBlocksAndInlineCode(String(lastUserInput || '')).trim();
+  if (!strippedBody) return false;
+  if (UI_NON_EDIT_DISCUSSION_RE.test(strippedBody)) return true;
+  // 纯疑问句（如"如何优化 React 组件渲染？"）无动手指令时排除
+  if (UI_PURE_QUESTION_LEAD_RE.test(strippedBody) && /[？?]\s*$/.test(strippedBody) && !UI_IMPERATIVE_DO_RE.test(strippedBody)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 判断用户输入（首轮 invocationNum === 0）是否表达了前端界面/交互改造意图
+ * - 强对象词与动作词先剥离行内反引号防讨论误触发（同时保留反引号前端文件名的识别）
+ * - 排除纯问答/讨论/仅评估等非动手请求，以及纯后端/PLC/SQL 无强前端信号请求
+ */
+export function hasFrontendUiIntent(lastUserInput) {
+  if (typeof lastUserInput !== 'string' || !lastUserInput.trim()) return false;
+  const body = stripFencedCodeBlocks(lastUserInput).trim();
+  const strippedBody = stripCodeBlocksAndInlineCode(lastUserInput).trim();
+  if (!body || !strippedBody) return false;
+  if (isReadOnlyDiscussionOrQuestion(lastUserInput)) return false;
+
+  const isDocsHtmlOnly = UI_DOCS_HTML_RE.test(body) &&
+    !/(?:组件|弹窗|抽屉|Vue|React|企微|HUD|前端|侧边栏)/i.test(strippedBody);
+  if (isDocsHtmlOnly) return false;
+
+  if (!UI_INTENT_ACTION_RE.test(strippedBody)) return false;
+
+  const hasStrongUi = UI_STRONG_OBJECT_RE.test(strippedBody);
+  const hasContextUi = UI_CONTEXT_OBJECT_RE.test(strippedBody);
+  const hasFrontendPath = hasFrontendPathToken(body);
+  if (!hasStrongUi && !hasContextUi && !hasFrontendPath) return false;
+
+  // 含明显后端/PLC/SQL 词且缺少强前端词（如"优化订单列表查询 SQL"）时，排除不误唤醒
+  if (!hasStrongUi && !hasFrontendPath && UI_BACKEND_TECH_RE.test(strippedBody)) return false;
+
+  return true;
+}
+
+function isPureNonFrontendOrDiscussion(lastUserInput) {
+  const body = stripFencedCodeBlocks(String(lastUserInput || '')).trim();
+  const strippedBody = stripCodeBlocksAndInlineCode(String(lastUserInput || '')).trim();
+  if (!body || !strippedBody) return false;
+  if (isReadOnlyDiscussionOrQuestion(lastUserInput)) return true;
+  if (UI_BACKEND_TECH_RE.test(strippedBody) && !UI_STRONG_OBJECT_RE.test(strippedBody) && !hasFrontendPathToken(body)) {
+    return true;
+  }
+  return false;
+}
+
+function resolvePluginRootDir() {
+  const envRoot = String(process.env.PLUGIN_ROOT || process.env.AGY_PLUGIN_ROOT || '').trim();
+  if (
+    envRoot &&
+    (existsSync(join(envRoot, 'plugin.json')) || existsSync(join(envRoot, 'skills', 'ui-craft', 'SKILL.md')))
+  ) {
+    return envRoot.replace(/\\/g, '/').replace(/\/+$/, '');
+  }
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const parent = resolve(here, '..');
+    if (existsSync(join(parent, 'plugin.json'))) return parent.replace(/\\/g, '/');
+    const repoRoot = resolve(here, '../../..');
+    if (existsSync(join(repoRoot, 'plugin.json'))) return repoRoot.replace(/\\/g, '/');
+  } catch {
+    // 忽略探测异常
+  }
+  return join(homedir(), '.gemini', 'config', 'plugins', 'tiangong').replace(/\\/g, '/');
+}
+
+/**
+ * 解析 ui-craft 技能文档精确路径（正斜杠；优先插件根目录，兜底用户插件安装目录）
+ */
+export function resolveUiCraftSkillPath() {
+  const root = resolvePluginRootDir();
+  const candidate = `${root}/skills/ui-craft/SKILL.md`;
+  if (existsSync(candidate)) return candidate;
+  return join(homedir(), '.gemini', 'config', 'plugins', 'tiangong', 'skills', 'ui-craft', 'SKILL.md').replace(/\\/g, '/');
+}
+
+function collectWorkspaceRoots(payload) {
+  const raw = [];
+  if (Array.isArray(payload?.workspacePaths)) {
+    for (const p of payload.workspacePaths) {
+      if (typeof p === 'string' && p.trim()) raw.push(p.trim());
+    }
+  }
+  if (typeof payload?.workspaceRoot === 'string' && payload.workspaceRoot.trim()) {
+    raw.push(payload.workspaceRoot.trim());
+  }
+  if (typeof payload?.cwd === 'string' && payload.cwd.trim()) {
+    raw.push(payload.cwd.trim());
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    try {
+      const abs = resolve(item);
+      const key = abs.replace(/\\/g, '/').toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (existsSync(abs)) out.push(abs);
+      if (out.length >= 4) break;
+    } catch {
+      // 忽略无效工作区路径
+    }
+  }
+  return out;
+}
+
+function findProjectDesignSystemPath(workspaceRoots) {
+  for (const root of workspaceRoots) {
+    try {
+      const candidate = join(root, '.claude', 'design-system.md');
+      if (existsSync(candidate)) {
+        return candidate.replace(/\\/g, '/');
+      }
+    } catch {
+      // Fail-Open
+    }
+  }
+  return '';
+}
+
+function readRootPackageMeta(workspaceRoot) {
+  try {
+    const pkgPath = join(workspaceRoot, 'package.json');
+    if (!existsSync(pkgPath)) return null;
+    const st = statSync(pkgPath);
+    if (!st.isFile() || st.size > MAX_PKG_JSON_BYTES) return null;
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8').replace(/^\uFEFF/, ''));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 基于用户提示词、已读取前端路径与工作区根级配置轻量预判 4 套 Preset（零深层目录遍历）
+ */
+export function detectUiCraftPreset({ workspaceRoots = [], lastUserInput = '', matchedUiPaths = [] } = {}) {
+  const promptAndPaths = `${String(lastUserInput || '')}\n${(matchedUiPaths || []).join('\n')}`;
+
+  if (/(?:游戏|血条|小地图|背包|技能栏|局内|关卡|战斗界面|renderer\/|(?<![A-Za-z0-9_])(?:hud|phaser|pixi|three\.?js|unity|godot|ck3)(?![A-Za-z0-9_]))/i.test(promptAndPaths)) {
+    return '游戏HUD';
+  }
+  if (/(?:企微|企业微信|移动端|手机端|\bh5\b|\bpwa\b|底部导航|触控|mobile\/|(?<![A-Za-z0-9_])(?:wecom|wxwork|vant|nutui|taro|uni-app)(?![A-Za-z0-9_]))/i.test(promptAndPaths)) {
+    return '企微移动PWA';
+  }
+  if (/(?:ai\s*(?:工具|助手|对话|工作台)|控制台|调试台|对话流|提示词|token\s*看板|console\/|(?<![A-Za-z0-9_])(?:copilot|agent|llm|mcp|sidecar|devtools)(?![A-Za-z0-9_]))/i.test(promptAndPaths)) {
+    return 'AI工具与控制台';
+  }
+  if (/(?:b端|后台管理|管理后台|\b(?:erp|wms|wcs|mes|saas)\b|审批流|台账|(?<![A-Za-z0-9_])(?:workbench|backoffice|echarts)(?![A-Za-z0-9_]))/i.test(promptAndPaths)) {
+    return 'B端PC';
+  }
+
+  for (const root of workspaceRoots) {
+    try {
+      if (existsSync(join(root, 'project.godot')) || existsSync(join(root, 'ProjectSettings'))) {
+        return '游戏HUD';
+      }
+    } catch {
+      // Fail-Open
+    }
+
+    const pkg = readRootPackageMeta(root);
+    if (pkg) {
+      const deps = [
+        ...Object.keys(pkg.dependencies || {}),
+        ...Object.keys(pkg.devDependencies || {}),
+        ...Object.keys(pkg.peerDependencies || {})
+      ].join(' ').toLowerCase();
+      const metaText = `${String(pkg.name || '')} ${String(pkg.description || '')} ${Array.isArray(pkg.keywords) ? pkg.keywords.join(' ') : ''}`.toLowerCase();
+
+      if (/(?:phaser|pixi\.js|@pixi\/|three|babylonjs|kaboom|kaplay|excalibur|playcanvas|cocos)/i.test(deps) || /\b(?:game|hud|rpg|rts)\b/i.test(metaText)) {
+        return '游戏HUD';
+      }
+      if (/(?:@wecom\/|wecom|wxwork|weixin-js-sdk|vant|@vant\/|nutui|@nutui\/|antd-mobile|tdesign-mobile|varlet|@tarojs\/|@dcloudio\/|vite-plugin-pwa|workbox)/i.test(deps) || /\b(?:wecom|wxwork|pwa|mobile|h5)\b/i.test(metaText)) {
+        return '企微移动PWA';
+      }
+      if (/(?:@anthropic-ai\/|@google\/genai|@google\/generative-ai|openai|@ai-sdk\/|langchain|@modelcontextprotocol\/|monaco-editor|xterm|reactflow|@xyflow\/)/i.test(deps) || /\b(?:ai|agent|copilot|assistant|llm|mcp|devtools|console|sidecar)\b/i.test(metaText)) {
+        return 'AI工具与控制台';
+      }
+      if (/(?:antd|@ant-design\/|element-plus|element-ui|naive-ui|@arco-design\/|tdesign-vue|tdesign-react|vuetify|quasar|vxe-table|@tanstack\/react-table|ag-grid|echarts)/i.test(deps) || /\b(?:admin|erp|wms|wcs|mes|crm|oa|dashboard|backoffice|workbench)\b/i.test(metaText)) {
+        return 'B端PC';
+      }
+    }
+
+    try {
+      if (existsSync(join(root, 'manifest.webmanifest'))) {
+        return '企微移动PWA';
+      }
+      if (existsSync(join(root, 'mcp_config.json'))) {
+        return 'AI工具与控制台';
+      }
+    } catch {
+      // Fail-Open
+    }
+  }
+
+  return 'B端PC';
+}
+
+function resolveMaybeRelativePath(rawPath, cwd) {
+  const p = String(rawPath || '').trim();
+  if (!p) return '';
+  if (cwd && !/^[A-Za-z]:[\\/]|^\//.test(p)) {
+    return `${cwd.replace(/[\\/]+$/, '')}/${p}`;
+  }
+  return p;
+}
+
+function collectPathsFromMultiReadArgs(args) {
+  const out = [];
+  const cwd = unwrapString(args.cwd);
+  const rawList = unwrapArray(args.paths ?? args.files ?? args.Paths ?? args.Files);
+  for (const item of rawList) {
+    if (typeof item === 'string') {
+      const p = unwrapString(item);
+      if (p) out.push(resolveMaybeRelativePath(p, cwd));
+    } else if (item && typeof item === 'object') {
+      const p = unwrapString(item.path ?? item.Path ?? item.filePath ?? item.AbsolutePath);
+      if (p) out.push(resolveMaybeRelativePath(p, cwd));
+    }
+  }
+  const single = unwrapString(args.Path ?? args.path ?? args.AbsolutePath ?? args.filePath ?? args.file_path);
+  if (single) out.push(resolveMaybeRelativePath(single, cwd));
+  return out;
+}
+
+function extractFrontendPathsFromToolCall(toolName, rawArgs) {
+  const lower = String(toolName || '').trim().toLowerCase();
+  const args = parseToolArgsObject(rawArgs);
+  const matched = [];
+  let hasWrite = false;
+  let hasTruncatedBatchEdit = false;
+
+  if (UI_READ_SINGLE_TOOLS.has(lower) || UI_DIRECT_WRITE_TOOLS.has(lower)) {
+    const cwd = unwrapString(args.cwd);
+    const p = unwrapString(
+      args.Path ?? args.path ?? args.AbsolutePath ?? args.TargetFile ?? args.File ?? args.file ?? args.file_path ?? args.filePath
+    );
+    const full = resolveMaybeRelativePath(p, cwd);
+    if (full && isFrontendUiPath(full)) {
+      matched.push(full);
+      if (UI_DIRECT_WRITE_TOOLS.has(lower)) hasWrite = true;
+    }
+    return { matched, hasWrite, hasTruncatedBatchEdit };
+  }
+
+  if (UI_READ_MULTI_TOOLS.has(lower)) {
+    for (const p of collectPathsFromMultiReadArgs(args)) {
+      if (isFrontendUiPath(p)) matched.push(p);
+    }
+    return { matched, hasWrite: false, hasTruncatedBatchEdit };
+  }
+
+  if (UI_BATCH_EDIT_TOOLS.has(lower)) {
+    if (unwrapBool(args.dryRun)) return { matched, hasWrite: false, hasTruncatedBatchEdit };
+    const cwd = unwrapString(args.cwd);
+    const edits = unwrapArray(args.edits);
+    if (edits.length > 0) {
+      for (const item of edits) {
+        if (!item || typeof item !== 'object') continue;
+        const p = unwrapString(item.path ?? item.Path ?? item.filePath);
+        const full = resolveMaybeRelativePath(p, cwd);
+        if (full && isFrontendUiPath(full)) matched.push(full);
+      }
+      hasWrite = matched.length > 0;
+    } else if (typeof args.edits === 'string' && args.edits.trim()) {
+      const parsed = extractPathsFromTruncatedEdits(args.edits, cwd);
+      if (parsed.length > 0) {
+        for (const p of parsed) {
+          if (isFrontendUiPath(p)) matched.push(p);
+        }
+        hasWrite = matched.length > 0;
+      } else {
+        hasTruncatedBatchEdit = true;
+      }
+    }
+    return { matched, hasWrite, hasTruncatedBatchEdit };
+  }
+
+  if (lower === 'call_mcp_tool') {
+    const innerTool = unwrapString(args.ToolName ?? args.toolName);
+    const innerArgs = parseToolArgsObject(args.Arguments ?? args.arguments);
+    if (/^(?:fast_)?apply_edits$/i.test(innerTool)) {
+      if (!unwrapBool(innerArgs.dryRun)) {
+        const cwd = unwrapString(innerArgs.cwd);
+        for (const item of unwrapArray(innerArgs.edits)) {
+          const p = unwrapString(item?.path ?? item?.Path ?? item?.filePath);
+          const full = resolveMaybeRelativePath(p, cwd);
+          if (full && isFrontendUiPath(full)) matched.push(full);
+        }
+        hasWrite = matched.length > 0;
+      }
+    } else if (/^(?:(?:fast_)?read_files?|read_file|view_file)$/i.test(innerTool)) {
+      for (const p of collectPathsFromMultiReadArgs(innerArgs)) {
+        if (isFrontendUiPath(p)) matched.push(p);
+      }
+    }
+  }
+
+  return { matched, hasWrite, hasTruncatedBatchEdit };
+}
+
+/**
+ * 信号 B：轻量读取当轮 transcript 尾部（严格限制 512KB，Fail-Open），检测本轮是否读/写了命中 isFrontendUiPath 的文件
+ */
+function detectTurnFrontendFileTrail(payload, ctx) {
+  try {
+    const transcriptPath = resolveTranscriptPath(payload, { appDataDir: ctx?.appDataDir });
+    if (!transcriptPath) return { matched: [], hasWrite: false };
+    const entries = readTranscriptTailEntries(transcriptPath, UI_CRAFT_TRANSCRIPT_TAIL_BYTES);
+    if (entries.length === 0) return { matched: [], hasWrite: false };
+
+    let lastUserIdx = -1;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (String(entries[i]?.type || '').toUpperCase() === 'USER_INPUT') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const turnEntries = lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries;
+
+    const matched = [];
+    const seen = new Set();
+    let hasWrite = false;
+    let pendingTruncatedBatchEdits = 0;
+
+    const pushPath = (p) => {
+      const key = String(p || '').replace(/\\/g, '/').toLowerCase();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      if (matched.length < 12) matched.push(p);
+    };
+
+    for (const entry of turnEntries) {
+      if (!entry || typeof entry !== 'object') continue;
+      const typeUpper = String(entry.type || '').toUpperCase();
+
+      if (
+        pendingTruncatedBatchEdits > 0 &&
+        typeUpper === 'GENERIC' &&
+        typeof entry.content === 'string' &&
+        entry.content.includes('Applied edits to ')
+      ) {
+        pendingTruncatedBatchEdits -= 1;
+        for (const p of extractAppliedEditPathsFromGeneric(entry.content)) {
+          if (isFrontendUiPath(p)) {
+            pushPath(p);
+            hasWrite = true;
+          }
+        }
+        continue;
+      }
+
+      if (typeUpper !== 'PLANNER_RESPONSE' || !Array.isArray(entry.tool_calls)) continue;
+      for (const tc of entry.tool_calls) {
+        if (!tc || typeof tc !== 'object' || !tc.name) continue;
+        const res = extractFrontendPathsFromToolCall(tc.name, tc.args ?? tc.arguments ?? tc.input);
+        if (res.hasTruncatedBatchEdit) pendingTruncatedBatchEdits += 1;
+        if (res.hasWrite) hasWrite = true;
+        for (const p of res.matched) {
+          pushPath(p);
+        }
+      }
+    }
+    return { matched, hasWrite };
+  } catch {
+    return { matched: [], hasWrite: false };
+  }
+}
+
+function isLowQuotaProtectedForUiCraft(conversationId, ctx, lastUserInput, quotaSnapshot = null, modelName = '') {
+  try {
+    const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = ctx;
+    const qg = settings?.modules?.quotaGuard;
+    if (!qg?.quota?.enabled) return false;
+    if (hasEscapeHatch(lastUserInput, '#continue')) return false;
+    const quota = quotaSnapshot ?? readQuotaSamples({
+      quotaSamplesPath,
+      dataDir,
+      appDataDir,
+      freshnessMinutes: qg.quota.freshnessMinutes,
+      now
+    });
+    const isByokExempt = Boolean(quota?.byok?.active) && !isThirdPartyModel(String(modelName || ''));
+    if (isByokExempt) return false;
+    return isConversationInWindDown(conversationId, quota, qg, { dataDir, now, includeSoftFreeze: true });
+  } catch {
+    return false;
+  }
+}
+
+function resolveBoundActiveBlueprint(conversationId, payload, ctx) {
+  try {
+    const { dataDir, now = Date.now() } = ctx;
+    const binding = getBlueprintBinding(conversationId, { dataDir, now });
+    const wsHint = resolveWorkspaceHintFromPayload(payload);
+    if (!binding && !wsHint) return null;
+    const bpPath = resolveBlueprintPath(conversationId, {
+      workspaceRoot: wsHint,
+      workspacePaths: payload?.workspacePaths,
+      cwd: payload?.cwd,
+      dataDir,
+      now
+    });
+    const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
+    if (!bp) return null;
+    if (bp.status !== 'ready' && bp.status !== 'executing' && bp.status !== 'needs_confirmation') return null;
+    if (bp.activeConversationId) {
+      if (bp.activeConversationId !== conversationId) return null;
+    } else if (!binding || binding.blueprintPath !== bpPath) {
+      return null;
+    }
+    return bp;
+  } catch {
+    return null;
+  }
+}
+
+function collectBlueprintFrontendScopes(bp) {
+  const scopes = [];
+  if (!bp || !Array.isArray(bp.phases)) return scopes;
+  for (const phase of bp.phases) {
+    const waves = phase?.stages?.build?.waves;
+    if (!Array.isArray(waves)) continue;
+    for (const wave of waves) {
+      const slices = wave?.slices;
+      if (!Array.isArray(slices)) continue;
+      for (const slice of slices) {
+        if (!Array.isArray(slice?.writeScopes)) continue;
+        for (const s of slice.writeScopes) {
+          if (isFrontendUiPath(s)) scopes.push(s);
+        }
+      }
+    }
+  }
+  return scopes;
+}
+
+function buildUiCraftInjectText({
+  skillPath,
+  preset,
+  designSystemPath = '',
+  signal = 'intent',
+  compacted = false
+}) {
+  const signalLabels = {
+    command: '显式指令 /ui-craft',
+    intent: '前端意图',
+    file_trail: '前端文件轨迹',
+    compaction: '压缩恢复'
+  };
+  const header = compacted
+    ? `【天工压缩后锚点重注·UI Craft】（推荐 Preset：${preset}）前端交互工艺规范请按需 read_file：${skillPath}`
+    : `【天工 UI Craft 唤醒】（信号：${signalLabels[signal] || '自动唤醒'} | 推荐 Preset：${preset}）前端交互工艺规范请按需 read_file：${skillPath}`;
+  const lines = [header];
+  if (designSystemPath) {
+    lines.push(`- 项目设计系统（优先遵循）：${designSystemPath}`);
+  }
+  lines.push(
+    `- 技能分工：基础交互原语/间距层级/状态反馈按 ui-craft（${preset}）直接落地；复杂原生 Web API 按需查 modern-web-guidance。`,
+    '- 如本轮仅做纯后端逻辑或临时跳过前端工艺提示，请在消息中附带 #skip-ui-craft。'
+  );
+  return lines.join('\n');
 }
 
 function hashText(text) {
@@ -42,7 +602,7 @@ function hashText(text) {
 /**
  * 评估本轮 PreInvocation 是否需要按需注入 Swarm 实时配表或实机流程验证非默认覆写声明
  */
-export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy } = {}) {
+export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quotaSnapshot = null } = {}) {
   const { settings, dataDir, now = Date.now() } = ctx;
   const qg = settings?.modules?.quotaGuard;
   if (!settings?.enabled || !qg?.enabled) return null;
@@ -59,6 +619,20 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy } = {}
   const treeHasActiveSwarm = Boolean(hierarchy?.treeHasActiveSwarm);
 
   const injectSteps = [];
+  let cachedLowQuotaUiExempt = null;
+  const isLowQuotaUiExempt = () => {
+    if (cachedLowQuotaUiExempt === null) {
+      cachedLowQuotaUiExempt = isLowQuotaProtectedForUiCraft(
+        conversationId,
+        ctx,
+        lastUserInput,
+        quotaSnapshot,
+        payload?.modelName
+      );
+    }
+    return cachedLowQuotaUiExempt;
+  };
+  let uiInjectedByChannelA = false;
 
   // 通道 A：Swarm 实时配表 + 次级手册与蓝图锚点（排除 monitor/narrator 及非 Swarm 子代理；仅 /swarm 指令、活跃 Swarm 会话或已绑定活跃蓝图/接力的主会话触发，压缩后自动重注防波间失忆）
   const eligibleForSwarmTable = !isMonitor && !isNarrator && (!isChild || selfKind === 'swarm_worker');
@@ -92,8 +666,6 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy } = {}
 
     if (shouldInjectSwarm) {
       const tableText = formatSwarmRoleTableText(settings);
-      const playbookAnchor = !isChild ? buildSwarmPlaybookAnchor(payload, ctx) : '';
-      const combinedText = playbookAnchor ? `${tableText}\n\n${playbookAnchor}` : tableText;
       const fingerprint = hashText(tableText);
       const compactionCount = !isChild
         ? countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now })
@@ -101,6 +673,30 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy } = {}
       const prevCompactions = Number(prev?.compactionCount || 0);
       const compactedSinceLastInject = Boolean(prev) && !isChild && compactionCount > prevCompactions;
       if (!prev || prev.fingerprint !== fingerprint || compactedSinceLastInject) {
+        const playbookAnchor = !isChild ? buildSwarmPlaybookAnchor(payload, ctx) : '';
+        let uiHintLine = '';
+        if (
+          !isChild &&
+          qg?.uiCraft?.enabled !== false &&
+          qg?.uiCraft?.autoInjectEnabled !== false &&
+          !hasEscapeHatch(lastUserInput, '#skip-ui-craft')
+        ) {
+          const activeBp = resolveBoundActiveBlueprint(conversationId, payload, ctx);
+          const uiScopes = collectBlueprintFrontendScopes(activeBp);
+          if (uiScopes.length > 0 && !isLowQuotaUiExempt()) {
+            const uiCraftPath = resolveUiCraftSkillPath();
+            const preset = detectUiCraftPreset({
+              workspaceRoots: collectWorkspaceRoots(payload),
+              lastUserInput,
+              matchedUiPaths: uiScopes
+            });
+            uiHintLine = `\n- 前端切片工艺规范（UI Craft，按需 read_file，推荐 Preset：${preset}）：${uiCraftPath}`;
+            uiInjectedByChannelA = true;
+            const uiKey = `${conversationId}::onDemandUiCraft`;
+            markStateKey(uiKey, { preset, signal: 'swarm_blueprint', compactionCount, injectedAt: now }, { dataDir, now });
+          }
+        }
+        const combinedText = `${playbookAnchor ? `${tableText}\n\n${playbookAnchor}` : tableText}${uiHintLine}`;
         markStateKey(stateKey, { fingerprint, compactionCount }, { dataDir, now });
         const prefixNotice = compactedSinceLastInject
           ? `【天工压缩后锚点重注】检测到本会话已触发第 ${compactionCount} 次上下文压缩，重新注入 Swarm 配表、施工手册与蓝图路径：\n`
@@ -170,6 +766,116 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy } = {}
           systemMessage: '【天工实时覆写】日常代码审查护卫: 已恢复开启（含 git commit 与 Stop 双出口审查门禁，单次跳过 #skip-review）。'
         }
       });
+    }
+  }
+
+  // 通道 D：前端交互工艺（UI Craft）非默认开关覆写声明 + 零感知双信号自动唤醒（仅顶层主会话；覆写声明对齐通道 B/C，自动唤醒受低配额豁免）
+  if (!isChild) {
+    const ucMode = getUiCraftMode(settings);
+    const ucModeKey = `${conversationId}::onDemandUiCraftMode`;
+    const prevUcModeRec = getStateKey(ucModeKey, { dataDir, now });
+    const prevUcMode = typeof prevUcModeRec?.mode === 'string' ? prevUcModeRec.mode : '';
+
+    if (ucMode !== 'default') {
+      if (prevUcMode !== ucMode) {
+        const overrideText = formatUiCraftOverrideText(settings);
+        if (overrideText) {
+          markStateKey(ucModeKey, { mode: ucMode }, { dataDir, now });
+          injectSteps.push({
+            systemMessage: {
+              systemMessage: overrideText
+            }
+          });
+        }
+      }
+    } else if (prevUcMode && prevUcMode !== 'default') {
+      markStateKey(ucModeKey, { mode: 'default' }, { dataDir, now });
+      injectSteps.push({
+        systemMessage: {
+          systemMessage: '【天工实时覆写】前端交互工艺护卫（UI Craft）: 已恢复开启（含 PreInvocation 自动唤醒与前端静态扫描并轨，单次跳过 #skip-ui-craft）。'
+        }
+      });
+    }
+
+    const uc = qg?.uiCraft;
+    if (
+      !uiInjectedByChannelA &&
+      uc?.enabled !== false &&
+      uc?.autoInjectEnabled !== false &&
+      !hasEscapeHatch(lastUserInput, '#skip-ui-craft')
+    ) {
+      const uiKey = `${conversationId}::onDemandUiCraft`;
+      const prevUi = getStateKey(uiKey, { dataDir, now });
+      const invNum = Number(payload?.invocationNum);
+      const triggeredByCommand = hasUiCraftSlashCommand(lastUserInput);
+      const triggeredByIntent = invNum === 0 && hasFrontendUiIntent(lastUserInput);
+
+      let shouldInjectUi = false;
+      let compacted = false;
+      let signal = '';
+      let matchedPaths = [];
+      let compactionCount = 0;
+
+      if (!prevUi) {
+        if (triggeredByCommand) {
+          shouldInjectUi = true;
+          signal = 'command';
+        } else if (triggeredByIntent) {
+          shouldInjectUi = true;
+          signal = 'intent';
+        } else if (Number.isFinite(invNum) && invNum >= 1) {
+          const trail = detectTurnFrontendFileTrail(payload, ctx);
+          const allowFileTrail = trail.matched.length > 0 &&
+            (trail.hasWrite || !isReadOnlyDiscussionOrQuestion(lastUserInput));
+          if (allowFileTrail) {
+            matchedPaths = trail.matched;
+            shouldInjectUi = true;
+            signal = 'file_trail';
+          }
+        }
+      } else if (!isLowQuotaUiExempt()) {
+        compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
+        if (compactionCount > Number(prevUi?.compactionCount || 0)) {
+          const trail = Number.isFinite(invNum) && invNum >= 1
+            ? detectTurnFrontendFileTrail(payload, ctx)
+            : { matched: [], hasWrite: false };
+          const allowFileTrail = trail.matched.length > 0 &&
+            (trail.hasWrite || !isReadOnlyDiscussionOrQuestion(lastUserInput));
+          matchedPaths = allowFileTrail ? trail.matched : [];
+          const hasExplicitSignal = triggeredByCommand || triggeredByIntent || allowFileTrail;
+          if (hasExplicitSignal || !isPureNonFrontendOrDiscussion(lastUserInput)) {
+            shouldInjectUi = true;
+            compacted = true;
+            signal = triggeredByCommand
+              ? 'command'
+              : (triggeredByIntent ? 'intent' : (allowFileTrail ? 'file_trail' : 'compaction'));
+          }
+        }
+      }
+
+      if (shouldInjectUi && !isLowQuotaUiExempt()) {
+        if (!prevUi) {
+          compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
+        }
+        const workspaceRoots = collectWorkspaceRoots(payload);
+        const preset = signal !== 'compaction' || !prevUi?.preset
+          ? detectUiCraftPreset({ workspaceRoots, lastUserInput, matchedUiPaths: matchedPaths })
+          : String(prevUi.preset);
+        const designSystemPath = findProjectDesignSystemPath(workspaceRoots);
+        const skillPath = resolveUiCraftSkillPath();
+        markStateKey(uiKey, { preset, signal, compactionCount, injectedAt: now }, { dataDir, now });
+        injectSteps.push({
+          systemMessage: {
+            systemMessage: buildUiCraftInjectText({
+              skillPath,
+              preset,
+              designSystemPath,
+              signal,
+              compacted
+            })
+          }
+        });
+      }
     }
   }
 

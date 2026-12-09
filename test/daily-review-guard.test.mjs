@@ -9,6 +9,7 @@ import {
   analyzeCurrentTurnDailyReview,
   isGitCommitCommand
 } from '../src/modules/quota-guard/daily-review-guard.mjs';
+import { auditFrontendFiles, formatUiAuditFindings } from '../src/core/ui-static-audit.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
@@ -376,6 +377,195 @@ test('日常双出口确定性守卫全链路：PreToolUse(git commit) 拦截 + 
     }, { ...env, now: now + 130 });
     assert.equal(onInj.injectSteps?.length, 1);
     assert.match(onInj.injectSteps[0].systemMessage.systemMessage, /日常代码审查护卫: 已恢复开启/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('日常审查守卫与 UI Craft 静态扫描并轨: 涉前端改动附带锚点与扫描线索、关闭 staticAuditEnabled 跳过、小改与纯后端不附带', () => {
+  const env = createDailyReviewEnv();
+  const now = 1_766_100_000_000;
+  try {
+    env.setQuota({ fiveHourPct: 85, weeklyPct: 85, now });
+
+    // 1) analyzeCurrentTurnDailyReview 精确筛选 frontendFiles（排除 docs/review.html 与测试文件）
+    const mixedAnalysis = analyzeCurrentTurnDailyReview([
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, 'src/components/BadModal.vue', 25),
+      makeEditEntry(3, 'src/ui/app.ts', 25),
+      makeEditEntry(4, 'docs/review.html', 40),
+      makeEditEntry(5, 'test/modal.test.tsx', 40),
+      makeEditEntry(6, 'src/core/service.mjs', 25)
+    ]);
+    assert.deepEqual(mixedAnalysis.frontendFiles, ['src/components/BadModal.vue', 'src/ui/app.ts']);
+
+    // 在独立临时工作区内写入真实前端源码，供 auditFrontendFiles(frontendFiles, { cwd }) 读取
+    mkdirSync(join(env.workspaceRoot, 'src', 'components'), { recursive: true });
+    mkdirSync(join(env.workspaceRoot, 'src', 'styles'), { recursive: true });
+    mkdirSync(join(env.workspaceRoot, 'src', 'core'), { recursive: true });
+    const badVueSource = [
+      '<template>',
+      '  <div class="card" @click="open" style="transition: all 0.2s;">',
+      '    <button style="outline: none;" placeholder="请输入内容">打开</button>',
+      '  </div>',
+      '</template>',
+      '<style>',
+      '.card { transition: all 0.3s ease; outline: none; }',
+      '</style>'
+    ].join('\n');
+    const badCssSource = '.btn:focus { outline: none; }\n.panel { transition: all 0.2s; }\n';
+    writeFileSync(join(env.workspaceRoot, 'src', 'components', 'BadModal.vue'), badVueSource, 'utf8');
+    writeFileSync(join(env.workspaceRoot, 'src', 'styles', 'bad.css'), badCssSource, 'utf8');
+    writeFileSync(join(env.workspaceRoot, 'src', 'core', 'api.mjs'), 'export const ok = true;\n', 'utf8');
+
+    // 2) 纯前端小改（1 个文件 10 行，未达 3 文件 / 60 行阈值）仍按既有阈值放行，绝不额外拦截
+    const convSmallUi = 'c-daily-ui-small';
+    env.addConv(convSmallUi);
+    env.writeTranscript(convSmallUi, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, 'src/components/BadModal.vue', 10)
+    ]);
+    const smallCommit = dispatchHookEvent('PreToolUse', {
+      conversationId: convSmallUi,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '小修按钮样式并提交',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "style: tweak"' } }
+    }, { ...env, now });
+    assert.deepEqual(smallCommit, { decision: 'allow' });
+
+    // 3) 达到审查阈值且含前端文件改动 -> git commit 与 Stop 拦截附带 ui-craft 锚点及静态扫描摘要（不增加额外拦截轮次）
+    const convUi = 'c-daily-ui-main';
+    env.addConv(convUi);
+    env.writeTranscript(convUi, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, 'src/components/BadModal.vue', 25),
+      makeEditEntry(3, 'src/styles/bad.css', 25),
+      makeEditEntry(4, 'src/core/api.mjs', 25)
+    ]);
+    const commitHit = dispatchHookEvent('PreToolUse', {
+      conversationId: convUi,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '完成前端弹窗与样式改造并提交',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: modal"' } }
+    }, { ...env, now: now + 10 });
+    assert.equal(commitHit.decision, 'deny');
+    assert.match(commitHit.reason, /skills\/ui-craft\/SKILL\.md/);
+    assert.match(commitHit.reason, /BadModal\.vue/);
+
+    const expectedAudit = formatUiAuditFindings(
+      auditFrontendFiles(['src/components/BadModal.vue', 'src/styles/bad.css'], { cwd: env.workspaceRoot }),
+      { maxItems: 6 }
+    ).trim();
+    assert.ok(expectedAudit.length > 0, '静态扫描应对含已知硬伤的前端夹具命中线索');
+    assert.ok(commitHit.reason.includes(expectedAudit), '命中静态规则时应直接拼入静态扫描摘要');
+
+    // 第 2 次（Stop 出口）同样附带 ui-craft 锚点；第 3 次达到 maxInterceptsPerBatch=2 仍按原上限放行
+    const stopHit = dispatchHookEvent('Stop', {
+      conversationId: convUi,
+      workspacePaths: [env.workspaceRoot],
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      executionNum: 0,
+      lastUserInput: '完成改造'
+    }, { ...env, now: now + 20 });
+    assert.equal(stopHit.decision, 'continue');
+    assert.match(stopHit.reason, /skills\/ui-craft\/SKILL\.md/);
+
+    const commitBypass = dispatchHookEvent('PreToolUse', {
+      conversationId: convUi,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '提交',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "ship"' } }
+    }, { ...env, now: now + 30 });
+    assert.deepEqual(commitBypass, { decision: 'allow' });
+
+    // 4) 关闭 staticAuditEnabled 时跳过静态扫描与前端工艺并轨（日常审查本身照常触发）
+    const convAuditOff = 'c-daily-ui-audit-off';
+    env.addConv(convAuditOff);
+    env.writeTranscript(convAuditOff, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, 'src/components/BadModal.vue', 25),
+      makeEditEntry(3, 'src/styles/bad.css', 25),
+      makeEditEntry(4, 'src/core/api.mjs', 25)
+    ]);
+    saveSettings({ modules: { quotaGuard: { uiCraft: { staticAuditEnabled: false } } } }, { dataDir: env.dataDir });
+    const commitAuditOff = dispatchHookEvent('PreToolUse', {
+      conversationId: convAuditOff,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '提交',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: modal"' } }
+    }, { ...env, now: now + 40 });
+    assert.equal(commitAuditOff.decision, 'deny');
+    assert.match(commitAuditOff.reason, /skills\/review\/SKILL\.md/);
+    assert.equal(/skills\/ui-craft\/SKILL\.md/.test(commitAuditOff.reason), false);
+    assert.equal(/前端静态扫描线索/.test(commitAuditOff.reason), false);
+
+    // 5) 恢复默认后纯后端改动（及仅含 docs/review.html）绝不附带前端锚点
+    saveSettings({ modules: { quotaGuard: { uiCraft: { enabled: true, staticAuditEnabled: true } } } }, { dataDir: env.dataDir });
+    const convBackend = 'c-daily-backend-only';
+    env.addConv(convBackend);
+    env.writeTranscript(convBackend, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, 'src/core/a.mjs', 25),
+      makeEditEntry(3, 'src/core/b.mjs', 25),
+      makeEditEntry(4, 'docs/review.html', 30)
+    ]);
+    const commitBackend = dispatchHookEvent('PreToolUse', {
+      conversationId: convBackend,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '提交后端',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: api"' } }
+    }, { ...env, now: now + 50 });
+    assert.equal(commitBackend.decision, 'deny');
+    assert.match(commitBackend.reason, /skills\/review\/SKILL\.md/);
+    assert.equal(/skills\/ui-craft\/SKILL\.md/.test(commitBackend.reason), false);
+
+    // 6) M4：多工作区（[backendWs, frontendWs]）相对路径在次工作区命中静态扫描，且 #skip-ui-craft 跳过前端锚点与扫描但保留日常审查
+    const backendWs = join(env.root, 'ws-backend-only');
+    const frontendWs = join(env.root, 'ws-frontend-second');
+    mkdirSync(join(backendWs, 'src', 'api'), { recursive: true });
+    mkdirSync(join(frontendWs, 'src', 'components'), { recursive: true });
+    mkdirSync(join(frontendWs, 'src', 'styles'), { recursive: true });
+    writeFileSync(join(backendWs, 'src', 'api', 'server.mjs'), 'export const s = 1;\n', 'utf8');
+    writeFileSync(join(frontendWs, 'src', 'components', 'BadModal.vue'), badVueSource, 'utf8');
+    writeFileSync(join(frontendWs, 'src', 'styles', 'bad.css'), badCssSource, 'utf8');
+
+    const convMultiWs = 'c-daily-multi-ws';
+    env.addConv(convMultiWs);
+    env.writeTranscript(convMultiWs, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, 'src/components/BadModal.vue', 25),
+      makeEditEntry(3, 'src/styles/bad.css', 25),
+      makeEditEntry(4, 'src/api/server.mjs', 25)
+    ]);
+    const commitMultiWs = dispatchHookEvent('PreToolUse', {
+      conversationId: convMultiWs,
+      workspacePaths: [backendWs, frontendWs],
+      lastUserInput: '跨工作区提交前端改动',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: multi-ws"' } }
+    }, { ...env, now: now + 60 });
+    assert.equal(commitMultiWs.decision, 'deny');
+    assert.match(commitMultiWs.reason, /前端静态扫描线索/);
+    assert.match(commitMultiWs.reason, /src\/components\/BadModal\.vue/);
+
+    const convSkipUi = 'c-daily-skip-ui-craft';
+    env.addConv(convSkipUi);
+    env.writeTranscript(convSkipUi, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, 'src/components/BadModal.vue', 25),
+      makeEditEntry(3, 'src/styles/bad.css', 25),
+      makeEditEntry(4, 'src/api/server.mjs', 25)
+    ]);
+    const commitSkipUi = dispatchHookEvent('PreToolUse', {
+      conversationId: convSkipUi,
+      workspacePaths: [backendWs, frontendWs],
+      lastUserInput: '跳过前端扫描直接审查 #skip-ui-craft',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: skip-ui"' } }
+    }, { ...env, now: now + 70 });
+    assert.equal(commitSkipUi.decision, 'deny');
+    assert.match(commitSkipUi.reason, /skills\/review\/SKILL\.md/);
+    assert.equal(/skills\/ui-craft\/SKILL\.md/.test(commitSkipUi.reason), false);
+    assert.equal(/前端静态扫描线索/.test(commitSkipUi.reason), false);
   } finally {
     env.cleanup();
   }

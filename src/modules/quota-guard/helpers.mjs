@@ -123,7 +123,52 @@ export function getLiveVerificationMode(settings) {
 }
 
 /**
- * 获取日常代码审查护卫当前生效模式：
+ * 判定给定文件路径是否属于产品前端 UI / 样式 / 交互源码
+ * - 显式排除 docs/ 评审单页 HTML（归属 html-doc 技能）、测试文件、构建产物与第三方依赖目录
+ */
+const UI_DIRECT_EXT_RE = /\.(?:tsx|jsx|vue|svelte|astro|css|scss|sass|less|styl)$/i;
+const UI_HTML_EXT_RE = /\.(?:html|htm)$/i;
+const UI_SCRIPT_EXT_RE = /\.(?:ts|js|mjs|cjs)$/i;
+const UI_EXCLUDED_PATH_RE = /(?:^|\/)(?:node_modules|dist|build|out|\.next|\.nuxt|coverage|\.git|release|vendor|__tests__|tests?|spec|fixtures|mocks)\//i;
+const UI_TEST_OR_DTS_RE = /(?:\.(?:test|spec)\.[^/]+$|\.d\.ts$)/i;
+const UI_DOCS_DIR_RE = /(?:^|\/)docs\//i;
+const UI_SCRIPT_DIR_RE = /(?:^|\/)(?:src\/)?(?:ui|components?|pages?|views?|layouts?|screens?|widgets?|styles?|frontend|client|web|panels?|renderer|hud)\//i;
+const UI_SIDECAR_CLIENT_RE = /(?:^|\/)src\/sidecar\/(?:overview-client|sidebar-panel|session-tabs)\.js$/i;
+
+export function isFrontendUiPath(filePath) {
+  const norm = String(filePath || '').trim().replace(/\\/g, '/').replace(/^\.\/+/, '');
+  if (!norm) return false;
+  if (UI_EXCLUDED_PATH_RE.test(norm) || UI_TEST_OR_DTS_RE.test(norm)) return false;
+  if (UI_DIRECT_EXT_RE.test(norm)) return true;
+  if (UI_HTML_EXT_RE.test(norm)) {
+    return !UI_DOCS_DIR_RE.test(norm);
+  }
+  if (UI_SCRIPT_EXT_RE.test(norm)) {
+    return UI_SCRIPT_DIR_RE.test(norm) || UI_SIDECAR_CLIENT_RE.test(norm);
+  }
+  return false;
+}
+
+/**
+ * 获取前端交互工艺自动唤醒（UI Craft）当前生效模式：
+ * - 'default'：默认开启（含 PreInvocation 自动唤醒与静态扫描并轨）
+ * - 'audit_only'：开启但关闭 PreInvocation 自动唤醒，仅保留审查静态扫描
+ * - 'inject_only'：开启但关闭静态扫描，仅保留 PreInvocation 自动唤醒
+ * - 'off'：已关闭前端交互工艺自动唤醒与静态扫描
+ */
+export function getUiCraftMode(settings) {
+  const uc = settings?.modules?.quotaGuard?.uiCraft;
+  if (uc?.enabled === false) return 'off';
+  const injectOn = uc?.autoInjectEnabled !== false;
+  const auditOn = uc?.staticAuditEnabled !== false;
+  if (injectOn && auditOn) return 'default';
+  if (!injectOn && auditOn) return 'audit_only';
+  if (injectOn && !auditOn) return 'inject_only';
+  return 'off';
+}
+
+/**
+ * 格式化日常代码审查护卫当前生效模式：
  * - 'default'：默认开启且双出口（git commit 闸 + Stop 闸）均生效（静默）
  * - 'commit_only'：仅开启 git commit 门禁，关闭 Stop 兜底门禁
  * - 'stop_only'：仅开启 Stop 兜底门禁，关闭 git commit 门禁
@@ -191,6 +236,23 @@ export function formatDailyReviewOverrideText(settings) {
 }
 
 /**
+ * 格式化前端交互工艺（UI Craft）非默认态覆写声明（默认开启态返回空字符串，保持普通会话零注入静默）
+ */
+export function formatUiCraftOverrideText(settings) {
+  const mode = getUiCraftMode(settings);
+  if (mode === 'off') {
+    return '【天工实时覆写】前端交互工艺护卫（UI Craft）: 关闭（已跳过 PreInvocation 自动唤醒与前端静态扫描并轨）。';
+  }
+  if (mode === 'audit_only') {
+    return '【天工实时覆写】前端交互工艺护卫（UI Craft）: 仅保留审查静态扫描（已关闭 PreInvocation 自动唤醒）。';
+  }
+  if (mode === 'inject_only') {
+    return '【天工实时覆写】前端交互工艺护卫（UI Craft）: 仅保留 PreInvocation 自动唤醒（已关闭前端静态扫描并轨）。';
+  }
+  return '';
+}
+
+/**
  * 格式化面向 PreToolUse 门禁的精简配置表（与 Swarm 实时配置表同源）
  */
 export function formatRoleTableText(settings) {
@@ -204,6 +266,7 @@ export function formatCapabilitiesInjectPreview(settings) {
   const swarmTable = formatSwarmRoleTableText(settings);
   const overrideText = formatLiveVerificationOverrideText(settings);
   const dailyReviewOverrideText = formatDailyReviewOverrideText(settings);
+  const uiCraftOverrideText = formatUiCraftOverrideText(settings);
   const lines = [
     '# 通道 A：触发 /swarm 或活跃 Swarm 会话时由 PreInvocation 按需注入',
     swarmTable,
@@ -223,6 +286,12 @@ export function formatCapabilitiesInjectPreview(settings) {
     const minFiles = Number(dr.minSubstantiveFiles || 3);
     const minLines = Number(dr.minChangedLines || 60);
     lines.push(`（当前为默认开启态：>= ${minFiles} 个实质文件或 >= ${minLines} 行变动时，在 git commit 与 Stop 双出口校验独立审查；普通单会话零开局注入）`);
+  }
+  lines.push('', '# 通道 D：前端交互工艺自动唤醒与静态扫描（UI Craft，默认开启）');
+  if (uiCraftOverrideText) {
+    lines.push(uiCraftOverrideText);
+  } else {
+    lines.push('（当前为默认开启态：非前端会话零注入；检测到前端界面意图或读取前端 UI 文件时静默唤醒 ui-craft，并在审查出口自动并轨静态扫描线索，单次跳过 #skip-ui-craft）');
   }
   return lines.join('\n');
 }

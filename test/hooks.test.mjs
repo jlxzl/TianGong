@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
@@ -11,6 +11,7 @@ import { saveSettings } from '../src/core/settings.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import { readRoutingStats } from '../src/core/routing-stats.mjs';
 import { markStateKey } from '../src/core/state.mjs';
+import { initBlueprint } from '../src/core/blueprint.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
 
 function createFixtureEnv() {
@@ -2173,6 +2174,441 @@ test('v2.38.0 适配: 定时自动化同会话续跑豁免冷启动熔断闸与�
     assert.match(autoMsg, /无需创建 \.claude\/execution-board\.md/);
     const latestEvt = readEvents({ dataDir: env.dataDir })[0];
     assert.equal(latestEvt?.target, '定时自动化强收尾');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、去重/压缩重注、零误触发、逃生口、覆写恢复与通道 A 提示', () => {
+  const env = createFixtureEnv();
+  const now = 1_797_000_000_000;
+  const writeConvTranscript = (convId, entries) => {
+    const dir = join(env.appDataDir, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    const filePath = join(dir, 'transcript.jsonl');
+    writeFileSync(filePath, entries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    return filePath;
+  };
+  try {
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
+
+    // 1) 纯后端/PLC/SQL 与纯问答/讨论、docs/review.html 与反引号 /ui-craft：全部零注入且零写盘
+    const zeroCases = [
+      ['c-uc-zero-1', '写一个 PLC OPC UA 数据采集后台服务和 SQL 查询'],
+      ['c-uc-zero-2', '优化订单列表查询接口的 SQL 性能'],
+      ['c-uc-zero-3', '什么是 CSS Grid 布局'],
+      ['c-uc-zero-4', '怎么看这个前端页面的设计'],
+      ['c-uc-zero-5', '讨论一下前端弹窗组件要不要重做'],
+      ['c-uc-zero-6', '仅评估当前控制台界面的样式问题，不要动手'],
+      ['c-uc-zero-7', '文档里 `/ui-craft` 触发条件怎么写的？'],
+      ['c-uc-zero-8', '调整 docs/review.html 的排版和样式'],
+      ['c-uc-zero-9', 'React 页面样式怎么配？'],
+      ['c-uc-zero-10', 'fix stateless auth service in backend'],
+      ['c-uc-zero-11', 'build serverless API with dotnet'],
+      ['c-uc-zero-12', 'optimize headless PLC worker'],
+      ['c-uc-zero-13', 'refactor reactive stream in C# backend'],
+      ['c-uc-zero-14', '调整 docs\\review.html 的排版和样式'],
+      ['c-uc-zero-15', '调整 ./docs/review.html 的排版和样式'],
+      ['c-uc-zero-16', '调整 D:/proj/docs/review.html 的排版和样式']
+    ];
+    for (const [cid, prompt] of zeroCases) {
+      const res = dispatchHookEvent('PreInvocation', {
+        conversationId: cid,
+        invocationNum: 0,
+        lastUserInput: prompt
+      }, { ...env, now });
+      assert.deepEqual(res, {}, `非前端或讨论场景不应触发注入: ${prompt}`);
+      assert.equal(
+        existsSync(join(env.dataDir, 'state', `${cid}.json`)),
+        false,
+        `零注入场景绝不应落盘写入状态文件: ${cid}`
+      );
+    }
+
+    // 1.1) M1：紧邻中文技术词仍命中，且 community 不再误判为游戏HUD
+    const zhCssHit = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-zh-css',
+      invocationNum: 0,
+      lastUserInput: '修一下CSS样式'
+    }, { ...env, now });
+    assert.equal(zhCssHit.injectSteps?.length, 1);
+    assert.match(zhCssHit.injectSteps[0].systemMessage.systemMessage, /skills\/ui-craft\/SKILL\.md/);
+
+    const communityHit = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-community',
+      invocationNum: 0,
+      lastUserInput: '优化 community 表格布局'
+    }, { ...env, now });
+    assert.equal(communityHit.injectSteps?.length, 1);
+    assert.match(communityHit.injectSteps[0].systemMessage.systemMessage, /推荐 Preset：B端PC/);
+
+    // 2) 信号 A（invocationNum === 0）命中前端改造意图 + B端PC Preset + .claude/design-system.md 探测（严格 3-4 行、无 metadata）
+    const wsB = join(env.root, 'ws-b-pc');
+    mkdirSync(join(wsB, '.claude'), { recursive: true });
+    writeFileSync(join(wsB, 'package.json'), JSON.stringify({ dependencies: { antd: '^5.0.0', echarts: '^5.5.0' } }), 'utf8');
+    writeFileSync(join(wsB, '.claude', 'design-system.md'), '# Design System\n', 'utf8');
+
+    const sigA = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-siga',
+      workspacePaths: [wsB],
+      invocationNum: 0,
+      lastUserInput: '帮我优化弹窗和表格交互，去掉模板味'
+    }, { ...env, now });
+    assert.equal(sigA.injectSteps?.length, 1);
+    assert.deepEqual(Object.keys(sigA.injectSteps[0].systemMessage), ['systemMessage']);
+    const sigAMsg = sigA.injectSteps[0].systemMessage.systemMessage;
+    assert.match(sigAMsg, /skills\/ui-craft\/SKILL\.md/);
+    assert.match(sigAMsg, /推荐 Preset：B端PC/);
+    assert.ok(sigAMsg.includes('.claude/design-system.md'));
+    assert.match(sigAMsg, /modern-web-guidance/);
+    assert.match(sigAMsg, /#skip-ui-craft/);
+    assert.equal(sigAMsg.split('\n').length, 4);
+
+    // 同会话再次前端提问应去重，不再重复注入
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-siga',
+      workspacePaths: [wsB],
+      invocationNum: 0,
+      lastUserInput: '再调一下筛选表单布局'
+    }, { ...env, now: now + 100 }), {});
+
+    // 触发上下文压缩（CHECKPOINT）后自动重注，再调则重新去重
+    writeConvTranscript('c-uc-siga', [
+      { type: 'USER_INPUT', step_index: 1 },
+      { type: 'CHECKPOINT', step_index: 2, content: '# compacted' }
+    ]);
+    const sigACompact = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-siga',
+      workspacePaths: [wsB],
+      invocationNum: 0,
+      lastUserInput: '继续优化表单样式'
+    }, { ...env, now: now + 200 });
+    assert.equal(sigACompact.injectSteps?.length, 1);
+    assert.match(sigACompact.injectSteps[0].systemMessage.systemMessage, /压缩后锚点重注·UI Craft/);
+    assert.match(sigACompact.injectSteps[0].systemMessage.systemMessage, /skills\/ui-craft\/SKILL\.md/);
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-siga',
+      workspacePaths: [wsB],
+      invocationNum: 1,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 300 }), {});
+
+    // 3) 其余 3 套 Preset 预判 + 无 design-system.md 时严格 3 行
+    const wsMobile = join(env.root, 'ws-mobile');
+    mkdirSync(wsMobile, { recursive: true });
+    writeFileSync(join(wsMobile, 'package.json'), JSON.stringify({ dependencies: { vant: '^4.0.0', 'vite-plugin-pwa': '^0.20.0' } }), 'utf8');
+    const mobileInject = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-mobile',
+      workspacePaths: [wsMobile],
+      invocationNum: 0,
+      lastUserInput: '优化列表和底部导航交互'
+    }, { ...env, now });
+    const mobileMsg = mobileInject.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(mobileMsg, /推荐 Preset：企微移动PWA/);
+    assert.equal(mobileMsg.split('\n').length, 3);
+
+    const wsAi = join(env.root, 'ws-ai');
+    mkdirSync(wsAi, { recursive: true });
+    writeFileSync(join(wsAi, 'mcp_config.json'), '{}', 'utf8');
+    const aiInject = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-ai',
+      workspacePaths: [wsAi],
+      invocationNum: 0,
+      lastUserInput: '优化侧边栏面板样式'
+    }, { ...env, now });
+    assert.match(aiInject.injectSteps?.[0]?.systemMessage?.systemMessage || '', /推荐 Preset：AI工具与控制台/);
+
+    const wsHud = join(env.root, 'ws-hud');
+    mkdirSync(wsHud, { recursive: true });
+    writeFileSync(join(wsHud, 'package.json'), JSON.stringify({ dependencies: { phaser: '^3.80.0' } }), 'utf8');
+    const hudInject = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-hud',
+      workspacePaths: [wsHud],
+      invocationNum: 0,
+      lastUserInput: '调整状态组件布局'
+    }, { ...env, now });
+    assert.match(hudInject.injectSteps?.[0]?.systemMessage?.systemMessage || '', /推荐 Preset：游戏HUD/);
+
+    // 4) 显式 /ui-craft 触发 + 反引号内前端文件名改写意图保留
+    const cmdInject = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-cmd',
+      invocationNum: 0,
+      lastUserInput: '/ui-craft 帮我看下这个抽屉交互'
+    }, { ...env, now });
+    assert.equal(cmdInject.injectSteps?.length, 1);
+    assert.match(cmdInject.injectSteps[0].systemMessage.systemMessage, /显式指令 \/ui-craft/);
+
+    const inlineFileInject = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-inline-file',
+      invocationNum: 0,
+      lastUserInput: '改一下 `OrderList.vue`'
+    }, { ...env, now });
+    assert.equal(inlineFileInject.injectSteps?.length, 1);
+    assert.match(inlineFileInject.injectSteps[0].systemMessage.systemMessage, /skills\/ui-craft\/SKILL\.md/);
+
+    // 5) 信号 B（invocationNum >= 1 文件轨迹兜底）：首轮不命中，工具循环读到 .vue / .tsx / .css 后自动唤醒；docs/review.html 不误触发
+    const convVue = 'c-uc-trail-vue';
+    writeConvTranscript(convVue, [
+      { type: 'USER_INPUT', step_index: 1 },
+      { type: 'PLANNER_RESPONSE', step_index: 2, tool_calls: [{ name: 'read_file', args: { Path: 'src/components/OrderTable.vue' } }] }
+    ]);
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: convVue,
+      invocationNum: 0,
+      lastUserInput: '帮我接上昨天那个模块'
+    }, { ...env, now }), {});
+    const trailVue = dispatchHookEvent('PreInvocation', {
+      conversationId: convVue,
+      invocationNum: 1,
+      lastUserInput: '帮我接上昨天那个模块'
+    }, { ...env, now });
+    assert.equal(trailVue.injectSteps?.length, 1);
+    assert.match(trailVue.injectSteps[0].systemMessage.systemMessage, /前端文件轨迹/);
+    assert.match(trailVue.injectSteps[0].systemMessage.systemMessage, /skills\/ui-craft\/SKILL\.md/);
+
+    for (const [cid, toolName, filePath] of [
+      ['c-uc-trail-tsx', 'view_file', 'src/views/EditorModal.tsx'],
+      ['c-uc-trail-css', 'edit_file', 'src/styles/panel.css']
+    ]) {
+      writeConvTranscript(cid, [
+        { type: 'USER_INPUT', step_index: 1 },
+        { type: 'PLANNER_RESPONSE', step_index: 2, tool_calls: [{ name: toolName, args: { Path: filePath } }] }
+      ]);
+      const hit = dispatchHookEvent('PreInvocation', {
+        conversationId: cid,
+        invocationNum: 1,
+        lastUserInput: '继续处理'
+      }, { ...env, now });
+      assert.equal(hit.injectSteps?.length, 1, `${filePath} 应触发信号 B`);
+    }
+
+    const convDocsHtml = 'c-uc-trail-docs';
+    writeConvTranscript(convDocsHtml, [
+      { type: 'USER_INPUT', step_index: 1 },
+      { type: 'PLANNER_RESPONSE', step_index: 2, tool_calls: [{ name: 'read_file', args: { Path: 'docs/review.html' } }] }
+    ]);
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: convDocsHtml,
+      invocationNum: 1,
+      lastUserInput: '继续处理'
+    }, { ...env, now }), {});
+    assert.equal(existsSync(join(env.dataDir, 'state', `${convDocsHtml}.json`)), false);
+
+    // 5.1) M2：仅评估/纯讨论在 inv >= 1 仅读前端文件不得击穿零注入；后续发生真实前端写入或非讨论态才唤醒；压缩后纯讨论仅读不重注
+    const convReadOnlyEval = 'c-uc-readonly-eval';
+    writeConvTranscript(convReadOnlyEval, [
+      { type: 'USER_INPUT', step_index: 1 },
+      { type: 'PLANNER_RESPONSE', step_index: 2, tool_calls: [{ name: 'read_file', args: { Path: 'src/ui/styles.css' } }] }
+    ]);
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: convReadOnlyEval,
+      invocationNum: 0,
+      lastUserInput: '仅评估当前控制台界面的样式问题，不要动手'
+    }, { ...env, now }), {});
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: convReadOnlyEval,
+      invocationNum: 1,
+      lastUserInput: '仅评估当前控制台界面的样式问题，不要动手'
+    }, { ...env, now }), {});
+    assert.equal(existsSync(join(env.dataDir, 'state', `${convReadOnlyEval}.json`)), false);
+
+    // 同会话出现真实前端写入后 inv2 正常唤醒
+    writeConvTranscript(convReadOnlyEval, [
+      { type: 'USER_INPUT', step_index: 1 },
+      { type: 'PLANNER_RESPONSE', step_index: 2, tool_calls: [{ name: 'read_file', args: { Path: 'src/ui/styles.css' } }] },
+      { type: 'PLANNER_RESPONSE', step_index: 3, tool_calls: [{ name: 'edit_file', args: { Path: 'src/ui/styles.css', Target: 'a', Replacement: 'b' } }] }
+    ]);
+    const afterWriteHit = dispatchHookEvent('PreInvocation', {
+      conversationId: convReadOnlyEval,
+      invocationNum: 2,
+      lastUserInput: '仅评估当前控制台界面的样式问题，不要动手'
+    }, { ...env, now });
+    assert.equal(afterWriteHit.injectSteps?.length, 1);
+    assert.match(afterWriteHit.injectSteps[0].systemMessage.systemMessage, /skills\/ui-craft\/SKILL\.md/);
+
+    // 压缩后纯讨论仅 read_file 不重注
+    writeConvTranscript(convReadOnlyEval, [
+      { type: 'USER_INPUT', step_index: 1 },
+      { type: 'CHECKPOINT', step_index: 2, content: '# compacted' },
+      { type: 'USER_INPUT', step_index: 3 },
+      { type: 'PLANNER_RESPONSE', step_index: 4, tool_calls: [{ name: 'read_file', args: { Path: 'src/ui/styles.css' } }] }
+    ]);
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: convReadOnlyEval,
+      invocationNum: 1,
+      lastUserInput: '仅评估当前控制台界面的样式问题，不要动手'
+    }, { ...env, now: now + 50 }), {});
+
+    // 6) #skip-ui-craft 逃生口跳过（反引号引用 `#skip-ui-craft` 不跳过）、子会话豁免、低配额豁免
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-skip',
+      invocationNum: 0,
+      lastUserInput: '优化前端弹窗样式 #skip-ui-craft'
+    }, { ...env, now }), {});
+    assert.equal(existsSync(join(env.dataDir, 'state', 'c-uc-skip.json')), false);
+
+    const quotedSkip = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-quoted-skip',
+      invocationNum: 0,
+      lastUserInput: '帮我优化前端页面并保留 `#skip-ui-craft` 文案'
+    }, { ...env, now });
+    assert.equal(quotedSkip.injectSteps?.length, 1);
+
+    env.addChild('c-uc-child', 'worker-ui', 'c-uc-siga', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-child',
+      invocationNum: 0,
+      lastUserInput: '/ui-craft 优化弹窗样式'
+    }, { ...env, now }), {});
+
+    env.setQuota({ fiveHourPct: 2.0, weeklyPct: 80, fiveHourReset: now + 3600_000, now });
+    const lowQuotaRes = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-lowq',
+      invocationNum: 0,
+      lastUserInput: '优化前端页面样式'
+    }, { ...env, now });
+    const lowQuotaMsg = lowQuotaRes.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(lowQuotaMsg, /强收尾/);
+    assert.equal(/UI Craft 唤醒/.test(lowQuotaMsg), false);
+
+    // 6.1) M3：3%~5% 低配额保护区（fiveHourPct: 4.0）单会话不触发强收尾，仍必须豁免 UI Craft 自动唤醒且零写盘（即使存在真实 transcript.jsonl）；但非默认态关闭覆写声明照常下发
+    writeConvTranscript('c-uc-lowq4', [{ type: 'USER_INPUT', step_index: 1 }]);
+    env.setQuota({ fiveHourPct: 4.0, weeklyPct: 80, fiveHourReset: now + 3600_000, now });
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-lowq4',
+      invocationNum: 0,
+      lastUserInput: '优化前端页面样式'
+    }, { ...env, now }), {});
+    assert.equal(existsSync(join(env.dataDir, 'state', 'c-uc-lowq4.json')), false);
+
+    saveSettings({ modules: { quotaGuard: { uiCraft: { enabled: false } } } }, { dataDir: env.dataDir });
+    const lowQ4Override = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-lowq4-override',
+      invocationNum: 0,
+      lastUserInput: '查一下日志'
+    }, { ...env, now });
+    assert.equal(lowQ4Override.injectSteps?.length, 1);
+    assert.match(lowQ4Override.injectSteps[0].systemMessage.systemMessage, /前端交互工艺护卫（UI Craft）: 关闭/);
+    saveSettings({ modules: { quotaGuard: { uiCraft: { enabled: true, autoInjectEnabled: true, staticAuditEnabled: true } } } }, { dataDir: env.dataDir });
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now: now + 500 });
+
+    // 7) 通道 D 非默认态覆写声明与恢复默认声明
+    const convMode = 'c-uc-mode';
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: convMode,
+      invocationNum: 0,
+      lastUserInput: '查一下日志'
+    }, { ...env, now: now + 500 }), {});
+    assert.equal(existsSync(join(env.dataDir, 'state', `${convMode}.json`)), false);
+
+    saveSettings({ modules: { quotaGuard: { uiCraft: { enabled: false } } } }, { dataDir: env.dataDir });
+    const ucOff = dispatchHookEvent('PreInvocation', {
+      conversationId: convMode,
+      invocationNum: 0,
+      lastUserInput: '帮我优化前端页面样式'
+    }, { ...env, now: now + 600 });
+    assert.equal(ucOff.injectSteps?.length, 1);
+    assert.match(ucOff.injectSteps[0].systemMessage.systemMessage, /前端交互工艺护卫（UI Craft）: 关闭/);
+
+    // 同态去重且不自动唤醒
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: convMode,
+      invocationNum: 0,
+      lastUserInput: '/ui-craft 再调一下弹窗'
+    }, { ...env, now: now + 700 }), {});
+
+    // 切换为仅审查静态扫描（audit_only）：补推覆写声明且仍关闭自动唤醒
+    saveSettings({ modules: { quotaGuard: { uiCraft: { enabled: true, autoInjectEnabled: false, staticAuditEnabled: true } } } }, { dataDir: env.dataDir });
+    const ucAuditOnly = dispatchHookEvent('PreInvocation', {
+      conversationId: convMode,
+      invocationNum: 0,
+      lastUserInput: '帮我优化前端页面样式'
+    }, { ...env, now: now + 750 });
+    assert.equal(ucAuditOnly.injectSteps?.length, 1);
+    assert.match(ucAuditOnly.injectSteps[0].systemMessage.systemMessage, /仅保留审查静态扫描/);
+
+    // 恢复默认开启态补发 1 行恢复声明
+    saveSettings({ modules: { quotaGuard: { uiCraft: { enabled: true, autoInjectEnabled: true, staticAuditEnabled: true } } } }, { dataDir: env.dataDir });
+    const ucRestored = dispatchHookEvent('PreInvocation', {
+      conversationId: convMode,
+      invocationNum: 0,
+      lastUserInput: '继续'
+    }, { ...env, now: now + 800 });
+    assert.equal(ucRestored.injectSteps?.length, 1);
+    assert.match(ucRestored.injectSteps[0].systemMessage.systemMessage, /前端交互工艺护卫（UI Craft）: 已恢复开启/);
+
+    // 8) 通道 A（Swarm）小增强：活跃且绑定含前端切片 writeScopes 的蓝图时，附加 1 行 ui-craft 路径提示
+    const wsSwarmUi = join(env.root, 'ws-swarm-ui');
+    mkdirSync(wsSwarmUi, { recursive: true });
+    const convSwarmUi = 'c-uc-swarm-bp';
+    initBlueprint({
+      kind: 'engineering',
+      projectTitle: '前端改造工程',
+      goal: '重构列表组件',
+      envCheck: { checked: true, available: ['node'] },
+      phases: [{
+        id: 'P1',
+        title: '界面切片',
+        stages: {
+          build: {
+            waves: [{
+              id: 'W1',
+              slices: [{ id: 'W1-S1', owner: 'ui-worker', writeScopes: ['src/components/Panel.vue'], verifyCmd: 'npm test' }]
+            }]
+          },
+          review: { invariants: ['无回归'] },
+          verify: { mode: 'live', entryPoints: ['web'], scenarios: ['打开面板'] },
+          land: { regressionCmd: 'npm test' }
+        }
+      }]
+    }, { workspaceRoot: wsSwarmUi, conversationId: convSwarmUi, dataDir: env.dataDir, now: now + 900 });
+
+    const swarmUiOut = dispatchHookEvent('PreInvocation', {
+      conversationId: convSwarmUi,
+      workspacePaths: [wsSwarmUi],
+      invocationNum: 0,
+      lastUserInput: '/swarm 优化前端弹窗样式'
+    }, { ...env, now: now + 910 });
+    assert.equal(swarmUiOut.injectSteps?.length, 1);
+    const swarmUiMsg = swarmUiOut.injectSteps[0].systemMessage.systemMessage;
+    assert.match(swarmUiMsg, /天工实时配置表/);
+    assert.match(swarmUiMsg, /swarm-playbook\/SKILL\.md/);
+    assert.match(swarmUiMsg, /skills\/ui-craft\/SKILL\.md/);
+
+    // 8.1) M3：4% 低配额保护区下，通道 A 注入 Swarm 配表但不得附带 ui-craft 路径提示
+    const convSwarmUiLowQ = 'c-uc-swarm-bp-lowq4';
+    initBlueprint({
+      kind: 'engineering',
+      projectTitle: '前端改造工程',
+      goal: '重构列表组件',
+      envCheck: { checked: true, available: ['node'] },
+      phases: [{
+        id: 'P1',
+        title: '界面切片',
+        stages: {
+          build: {
+            waves: [{
+              id: 'W1',
+              slices: [{ id: 'W1-S1', owner: 'ui-worker', writeScopes: ['src/components/Panel.vue'], verifyCmd: 'npm test' }]
+            }]
+          },
+          review: { invariants: ['无回归'] },
+          verify: { mode: 'live', entryPoints: ['web'], scenarios: ['打开面板'] },
+          land: { regressionCmd: 'npm test' }
+        }
+      }]
+    }, { workspaceRoot: wsSwarmUi, conversationId: convSwarmUiLowQ, dataDir: env.dataDir, now: now + 920 });
+    env.setQuota({ fiveHourPct: 4.0, weeklyPct: 80, fiveHourReset: now + 3600_000, now: now + 930 });
+    const swarmUiLowQOut = dispatchHookEvent('PreInvocation', {
+      conversationId: convSwarmUiLowQ,
+      workspacePaths: [wsSwarmUi],
+      invocationNum: 0,
+      lastUserInput: '/swarm 优化前端弹窗样式'
+    }, { ...env, now: now + 930 });
+    assert.equal(swarmUiLowQOut.injectSteps?.length, 1);
+    const swarmUiLowQMsg = swarmUiLowQOut.injectSteps[0].systemMessage.systemMessage;
+    assert.match(swarmUiLowQMsg, /天工实时配置表/);
+    assert.equal(/skills\/ui-craft\/SKILL\.md/.test(swarmUiLowQMsg), false);
   } finally {
     env.cleanup();
   }
