@@ -14,6 +14,7 @@ import {
   initRelayState,
   markRelayStageCompleted,
   readRelayState,
+  resolveRelayStatePath,
   stopRelayChain
 } from '../src/core/relay.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
@@ -596,6 +597,119 @@ test('relay 实机回归：未跟踪 .claude/ 目录下的状态文件不得触�
     assert.equal(dirtyRes.ok, false);
     assert.equal(dirtyRes.code, 'DIRTY_WORKTREE');
     assert.deepEqual(dirtyRes.dirtyFiles, ['dirty.js']);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('relay v0.17 暗病回归: CLI 空 CONVERSATION_ID 自动回退 activeConversationId、多工作区绑定优先与 ENOBUFS/异常 Fail-Closed', async () => {
+  const env = createRelayFixtureEnv();
+  const now = 1_765_004_000_000;
+  try {
+    const convId = 'c-relay-cli-fallback';
+    env.addConv(convId);
+    env.setQuota({ fiveHourPct: 85, weeklyPct: 85, now });
+    env.setConvGen(convId, { ctxTokens: 325_000, lastRequestMs: now - 10_000 });
+
+    const initRes = initRelayState({
+      workspaceRoot: env.workspaceRoot,
+      projectTitle: 'CLI空ID回退',
+      stages: ['P1:阶段一', 'P2:阶段二'],
+      conversationId: convId,
+      dataDir: env.dataDir,
+      now
+    });
+
+    // 1) 未传 conversationId（模拟 CLI 无环境变量）仍能采样 activeConversationId 的真实 ctxTokens 判定换棒
+    const readinessEmptyConv = evaluateRelayReadiness('', {
+      workspaceRoot: env.workspaceRoot,
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      quotaSamplesPath: env.quotaSamplesPath,
+      now: now + 100
+    });
+    assert.equal(readinessEmptyConv.active, true);
+    assert.equal(readinessEmptyConv.shouldRelay, true);
+    assert.equal(readinessEmptyConv.metrics.ctxTokens, 325_000);
+
+    // 2) executeRelayHandoff 未传 conversationId 时，依然能查出 activeConversationId 下的在途 worker 并拦截 ACTIVE_WORKERS
+    env.writeSwarmMembers(convId, { 'worker-a': { conversationId: 'w-active-1', killed: false } });
+    const activeBlocked = await executeRelayHandoff({
+      workspaceRoot: env.workspaceRoot,
+      conversationId: '',
+      lsAddress: 'localhost:59999',
+      csrfToken: 'tok',
+      gitInspector: () => ({ isGitRepo: true, branch: 'main', headShort: 'abc', dirtyFiles: [] }),
+      ...env,
+      now: now + 200
+    });
+    assert.equal(activeBlocked.ok, false);
+    assert.equal(activeBlocked.code, 'ACTIVE_WORKERS');
+
+    // 退役 worker 后首次 handoff（不传 conversationId）成功并写入 fromConversationId = activeConversationId，二次调用命中幂等锁
+    env.writeSwarmMembers(convId, { 'worker-a': { conversationId: 'w-active-1', killed: true } });
+    let spawnCount = 0;
+    const mockFetch = async (url) => {
+      if (url.endsWith('/CreateConversation')) {
+        spawnCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ conversation: { id: 'c-relay-next-hop', state: { runState: 'RUN_STATE_RUNNING' } } })
+        };
+      }
+      return { ok: true, status: 200, text: async () => '{}' };
+    };
+    const hop1 = await executeRelayHandoff({
+      workspaceRoot: env.workspaceRoot,
+      conversationId: '',
+      lsAddress: 'localhost:59999',
+      csrfToken: 'tok',
+      fetchImpl: mockFetch,
+      gitInspector: () => ({ isGitRepo: true, branch: 'main', headShort: 'abc', dirtyFiles: [] }),
+      ...env,
+      now: now + 300
+    });
+    assert.equal(hop1.ok, true);
+    assert.equal(hop1.alreadySpawned, false);
+    assert.equal(spawnCount, 1);
+    const savedState = readRelayState(initRes.statePath);
+    assert.equal(savedState.hops[0].fromConversationId, convId);
+
+    // 3) 多工作区场景：resolveRelayStatePath 优先当前会话已绑定路径，不误读 workspacePaths[0]
+    const otherWs = join(env.root, 'other-ws');
+    mkdirSync(join(otherWs, '.claude'), { recursive: true });
+    writeFileSync(join(otherWs, '.claude', 'relay-state.json'), JSON.stringify({ version: 1, enabled: true, stages: [{ id: 'X', title: 'X' }] }), 'utf8');
+    const resolvedPath = resolveRelayStatePath('c-relay-next-hop', {
+      workspacePaths: [otherWs, env.workspaceRoot],
+      dataDir: env.dataDir,
+      now: now + 400
+    });
+    assert.equal(resolvedPath, initRes.statePath, '多工作区必须优先尊重当前会话绑定的接力状态文件');
+
+    // 4) 空 activeConversationId 的 relay-state.json 不得通配误伤同仓库无关未绑定会话
+    const wsEmpty = join(env.root, 'ws-empty-active');
+    mkdirSync(wsEmpty, { recursive: true });
+    initRelayState({
+      workspaceRoot: wsEmpty,
+      projectTitle: '无会话ID接力',
+      stages: ['S1:一', 'S2:二'],
+      conversationId: '',
+      dataDir: env.dataDir,
+      now: now + 450
+    });
+    const convUnrelated = 'c-unrelated-session';
+    env.addConv(convUnrelated);
+    env.setConvGen(convUnrelated, { ctxTokens: 350_000, lastRequestMs: now });
+    const unrelatedEval = evaluateRelayReadiness(convUnrelated, {
+      workspaceRoot: wsEmpty,
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      quotaSamplesPath: env.quotaSamplesPath,
+      now: now + 460
+    });
+    assert.equal(unrelatedEval.active, false);
+    assert.equal(unrelatedEval.blockedBy, 'not_active_conversation');
   } finally {
     env.cleanup();
   }

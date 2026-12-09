@@ -13,10 +13,13 @@ import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { isSwarmSystemRoleName } from '../../core/antigravity-db.mjs';
+import { getActiveBlueprintPhase, readBlueprint, resolveBlueprintPath } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { evaluateRelayReadiness, getRelayBinding } from '../../core/relay.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
 import { hasEscapeHatch, inferRoleMatchByName } from './helpers.mjs';
+
+const WIND_DOWN_EXTRA_ROLE_RE = /(?:^|[-_])(?:verif(?:y|ier|ication)|audit(?:or)?|final[-_]?audit|l1[-_]?audit|qa)(?:$|[-_\d])/i;
 
 function extractPayloadWorkspaceHints(payload) {
   const workspacePaths = Array.isArray(payload?.workspacePaths)
@@ -30,6 +33,7 @@ function isWindDownOrReviewWorkerName(workerName) {
   const name = String(workerName || '').trim().toLowerCase();
   if (!name) return false;
   if (isSwarmSystemRoleName(name)) return true;
+  if (WIND_DOWN_EXTRA_ROLE_RE.test(name)) return true;
   const role = inferRoleMatchByName(name, {
     codeReviewer: 'review',
     visualReviewer: 'visual',
@@ -37,6 +41,22 @@ function isWindDownOrReviewWorkerName(workerName) {
     l2Worker: 'l2'
   });
   return Boolean(role && (role.roleKey === 'codeReviewer' || role.roleKey === 'visualReviewer' || role.roleKey === 'fixer'));
+}
+
+function areAllWindDownOrReviewWorkers(args) {
+  const baseName = String(args?.name || '').trim();
+  const hasTasks = Array.isArray(args?.tasks) && args.tasks.length > 0;
+  if (!hasTasks) {
+    return Boolean(baseName && isWindDownOrReviewWorkerName(baseName));
+  }
+  const names = [];
+  if (baseName) names.push(baseName);
+  for (const t of args.tasks) {
+    const clean = String(t || '').trim();
+    if (clean) names.push(clean);
+  }
+  if (names.length === 0) return false;
+  return names.every((n) => isWindDownOrReviewWorkerName(n));
 }
 
 function resolveRelayCliPath() {
@@ -52,8 +72,9 @@ function resolveRelayCliPath() {
   return join(homedir(), '.gemini', 'config', 'plugins', 'tiangong', 'dist', 'relay-cli.mjs').replace(/\\/g, '/');
 }
 
-function buildPreInvocationRelayMessage(evalRes) {
+function buildPreInvocationRelayMessage(evalRes, conversationId = '') {
   const ws = String(evalRes.state?.workspaceRoot || '').replace(/\\/g, '/');
+  const convArg = conversationId ? ` --conversation "${conversationId}"` : '';
   const cliPath = resolveRelayCliPath();
   const nextStage = evalRes.targetStage;
   const stageDesc = nextStage ? `${nextStage.id}（${nextStage.title}）` : '剩余阶段';
@@ -64,13 +85,14 @@ function buildPreInvocationRelayMessage(evalRes) {
     `- 剩余目标：${stageDesc}（剩余 ${evalRes.metrics.remainingCount} 项，已接力 ${evalRes.metrics.hopCount} 棒）`,
     '- 操作指引（勿半路中断）：请专注把当前任务卡或阶段做到构建测试全绿、提交基线 commit、退役全部业务 worker 并更新交接板 `' + boardFile + '`；',
     `- 完成后切勿在当前会话继续开启下一个大阶段，请直接运行确定性接力命令拉起全新干净会话：`,
-    `  node "${cliPath}" handoff --workspace "${ws}"`,
+    `  node "${cliPath}" handoff --workspace "${ws}"${convArg}`,
     '- 如本次确需留在当前会话收官，可在消息中附带 #skip-relay 跳过提醒；若已全部收官请运行 `stop` 子命令结束接力链。'
   ].join('\n');
 }
 
-function buildStopRelayGateReason(evalRes) {
+function buildStopRelayGateReason(evalRes, conversationId = '') {
   const ws = String(evalRes.state?.workspaceRoot || '').replace(/\\/g, '/');
+  const convArg = conversationId ? ` --conversation "${conversationId}"` : '';
   const cliPath = resolveRelayCliPath();
   const nextStage = evalRes.targetStage;
   const stageDesc = nextStage ? `${nextStage.id}（${nextStage.title}）` : '后续阶段';
@@ -79,7 +101,7 @@ function buildStopRelayGateReason(evalRes) {
   return [
     `【天工阶段接力防忘拉兜底】检测到本会话已绑定自动接力计划且触达换棒红线（${evalRes.reasons.join('；')}），尚有未完成阶段（下一步：${stageDesc}），但尚未拉起下一棒新会话。`,
     `请核对工作区已提交基线 commit 且交接板 ${boardFile} 已更新，然后执行以下命令拉起并核验下一棒会话：`,
-    `node "${cliPath}" handoff --workspace "${ws}"`,
+    `node "${cliPath}" handoff --workspace "${ws}"${convArg}`,
     '若全部阶段均已彻底完成，或本次因硬停止/人工暂停有意终止，请运行 `stop` 结束接力链或在消息中附带 #skip-relay 后即可正常结束。'
   ].join('\n');
 }
@@ -146,7 +168,7 @@ export function evaluateRelayPreInvocation(payload, ctx, { getHierarchy } = {}) 
   return {
     injectSteps: [
       {
-        systemMessage: { systemMessage: buildPreInvocationRelayMessage(evalRes) }
+        systemMessage: { systemMessage: buildPreInvocationRelayMessage(evalRes, conversationId) }
       }
     ]
   };
@@ -218,7 +240,7 @@ export function evaluateRelayStopGate(payload, ctx, { getHierarchy } = {}) {
 
   return {
     decision: 'continue',
-    reason: buildStopRelayGateReason(evalRes)
+    reason: buildStopRelayGateReason(evalRes, conversationId)
   };
 }
 
@@ -240,7 +262,7 @@ export function evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy
   if (hasEscapeHatch(lastUserInput, '#skip-relay')) return null;
 
   const workerName = String(args?.name || '').trim();
-  if (isWindDownOrReviewWorkerName(workerName)) return null;
+  if (areAllWindDownOrReviewWorkers(args)) return null;
 
   const { workspacePaths, workspaceRoot: workspaceHint } = extractPayloadWorkspaceHints(payload);
   const binding = getRelayBinding(conversationId, { dataDir, now });
@@ -268,13 +290,39 @@ export function evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy
   }
 
   // 确认已经到达「阶段切换边界」或「已撞被动压缩」：
-  // 1) 已至少完成 1 个阶段（上一阶段已收口，正准备在老会话开下一阶段）；或
+  // 1) 已至少完成 1 个阶段且当前活跃蓝图 Phase 尚未进入半途实施（避免 P1 完成后热缓存推进 P2 Wave 2 时被误杀）；或
   // 2) 已触发被动压缩（compactionCount >= maxCompactions）且上一波已清场
   const hasCompletedAnyStage = Boolean(evalRes.lastCompletedStage);
   const hitCompaction = Number(evalRes.metrics?.compactionCount || 0) >= Number(sr.maxCompactions || 1);
   if (!hasCompletedAnyStage && !hitCompaction) return null;
 
+  if (!hitCompaction && hasCompletedAnyStage) {
+    const bpPath = resolveBlueprintPath(conversationId, {
+      workspaceRoot: evalRes.state?.workspaceRoot || workspaceHint,
+      workspacePaths,
+      dataDir,
+      now
+    });
+    const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
+    if (bp && bp.kind === 'engineering' && (bp.status === 'ready' || bp.status === 'executing')) {
+      const activePhase = getActiveBlueprintPhase(bp);
+      const st = activePhase?.stages;
+      const midPhaseWorkStarted = Boolean(
+        st &&
+        st.land?.status !== 'completed' &&
+        (
+          st.build?.status === 'in_progress' ||
+          st.build?.status === 'completed' ||
+          st.freeze?.status === 'in_progress' ||
+          st.freeze?.status === 'completed'
+        )
+      );
+      if (midPhaseWorkStarted) return null;
+    }
+  }
+
   const ws = String(evalRes.state?.workspaceRoot || workspaceHint || '').replace(/\\/g, '/');
+  const convArg = conversationId ? ` --conversation "${conversationId}"` : '';
   const cliPath = resolveRelayCliPath();
   const nextStage = evalRes.targetStage;
   const stageDesc = nextStage ? `${nextStage.id}（${nextStage.title}）` : '下一阶段';
@@ -284,7 +332,7 @@ export function evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy
     `- 触发红线：${evalRes.reasons.join('；')}`,
     `- 剩余目标：${stageDesc}（剩余 ${evalRes.metrics.remainingCount} 项，已接力 ${evalRes.metrics.hopCount} 棒）`,
     '- 请先确认本阶段已提交基线 commit 且交接板已更新，立即执行换棒命令拉起全新干净会话继续下一阶段：',
-    `  node "${cliPath}" handoff --workspace "${ws}"`,
+    `  node "${cliPath}" handoff --workspace "${ws}"${convArg}`,
     '- 如确需在当前会话强行继续，请在用户消息中加入 #skip-relay 放行。'
   ].join('\n');
 

@@ -29,6 +29,7 @@ export const DEPLOY_FILES = Object.freeze([
   'skills/pause/SKILL.md',
   'skills/resume/SKILL.md',
   'skills/relay/SKILL.md',
+  'skills/review/SKILL.md',
   'skills/swarm-playbook/SKILL.md',
   'dist/hook-dispatch.mjs',
   'dist/mcp-server.mjs',
@@ -191,6 +192,22 @@ export function validateReleaseBundle(bundle, expectedVersion = '') {
   for (const req of REQUIRED_CORE_FILES) {
     if (!decodedMap.has(req)) {
       throw new Error(`安装包缺少必要文件：${req}`);
+    }
+  }
+
+  // 可选：校验待清理废弃文件白名单（严禁越界、严禁删除本次核心或新写入文件）
+  if (bundle.obsoleteFiles !== undefined) {
+    if (!Array.isArray(bundle.obsoleteFiles) || bundle.obsoleteFiles.length > 64) {
+      throw new Error('安装包废弃文件清单格式无效');
+    }
+    const reqSet = new Set(REQUIRED_CORE_FILES);
+    for (const rel of bundle.obsoleteFiles) {
+      if (!isSafePackagePath(rel)) {
+        throw new Error(`安装包废弃清单包含非法路径：${String(rel || '')}`);
+      }
+      if (reqSet.has(rel) || seen.has(rel.toLowerCase())) {
+        throw new Error(`安装包废弃清单与保留文件冲突：${rel}`);
+      }
     }
   }
 
@@ -367,16 +384,50 @@ export function applyBundleToPluginDir(bundle, pluginDir, { writeFileFn = atomic
     plan.push({ relPath: item.path, destPath, existed, previousBytes, nextBytes });
   }
 
-  // 2. 逐文件原子写入（失败即逆序回滚）
+  // 2. 准备可选的废弃文件清理计划（删除前快照，失败自动回滚恢复）
+  const obsoletePlan = [];
+  if (Array.isArray(validated.obsoleteFiles)) {
+    for (const relPath of validated.obsoleteFiles) {
+      const destPath = resolve(resolvedRoot, ...relPath.split('/'));
+      const rel = relative(resolvedRoot, destPath);
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+        throw new Error(`废弃文件路径越界：${relPath}`);
+      }
+      if (existsSync(destPath)) {
+        const st = lstatSync(destPath);
+        if (st.isFile() && !st.isSymbolicLink()) {
+          obsoletePlan.push({ relPath, destPath, previousBytes: readFileSync(destPath) });
+        }
+      }
+    }
+  }
+
+  // 3. 逐文件原子写入与废弃文件清理（任一步骤失败即逆序全量回滚）
   const applied = [];
+  const removed = [];
   try {
     for (const step of plan) {
       mkdirSync(dirname(step.destPath), { recursive: true });
       writeFileFn(step.destPath, step.nextBytes);
       applied.push(step);
     }
+    for (const obs of obsoletePlan) {
+      if (existsSync(obs.destPath)) {
+        unlinkSync(obs.destPath);
+        removed.push(obs);
+      }
+    }
   } catch (err) {
     let rolledBack = true;
+    for (let i = removed.length - 1; i >= 0; i--) {
+      const obs = removed[i];
+      try {
+        mkdirSync(dirname(obs.destPath), { recursive: true });
+        atomicWriteFileSync(obs.destPath, obs.previousBytes);
+      } catch {
+        rolledBack = false;
+      }
+    }
     for (let i = applied.length - 1; i >= 0; i--) {
       const step = applied[i];
       try {
@@ -398,6 +449,7 @@ export function applyBundleToPluginDir(bundle, pluginDir, { writeFileFn = atomic
   return {
     id: PACKAGE_ID,
     version: validated.version,
-    filesUpdated: applied.length
+    filesUpdated: applied.length,
+    filesRemoved: removed.length
   };
 }

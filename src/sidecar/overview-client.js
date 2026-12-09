@@ -2860,6 +2860,15 @@
 
   function onKeyDown(ev) {
     if (ev && ev.key === 'Escape' && (state.wideLogOpen || state.formState)) {
+      if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+        const rnHost = document.querySelector('[data-tiangong-root="release-notes-modal"]');
+        const rnDlg = rnHost && rnHost.shadowRoot && typeof rnHost.shadowRoot.querySelector === 'function'
+          ? rnHost.shadowRoot.querySelector('dialog')
+          : null;
+        if (rnDlg && (rnDlg.open || (typeof rnDlg.hasAttribute === 'function' && rnDlg.hasAttribute('open')))) {
+          return;
+        }
+      }
       closeModal();
     }
   }

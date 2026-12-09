@@ -6,7 +6,7 @@
  * - 全路径 Fail-Open，网络离线或 API 限流绝不影响插件核心功能
  */
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
@@ -28,18 +28,19 @@ import {
 import { stopSidecarInstances } from './sidecar-client.mjs';
 
 const DEFAULT_REPO = 'jlxzl/TianGong';
-const DEFAULT_FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.16.0';
+const DEFAULT_FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.17.0';
 const REPO_SLUG_REGEX = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
 const SEMVER_PARSE_REGEX = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
 const MAX_RELEASE_JSON_BYTES = 1024 * 1024;
 const MAX_CHECKSUM_BYTES = 4096;
-const MAX_CHANGELOG_BYTES = 512 * 1024;
+const MAX_CHANGELOG_READ_BYTES = 256 * 1024;
 const DEFAULT_RECENT_RELEASES_LIMIT = 12;
 const STALE_IN_PROGRESS_MS = 180 * 1000;
 const STARTUP_DELAY_MS = 45 * 1000;
 const POLL_TICK_MS = 5 * 60 * 1000;
-const CHANGELOG_HEADING_RE = /^##\s+v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?)(?:\s*[（(]([^）)]+)[）)])?\s*$/;
+const CHANGELOG_HEADING_RE = /^##\s+v?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?)(?:\s*[（(]([^）)]+)[）)])?(?:\s*[:：\-—].*)?\s*$/;
+const INCOMPATIBLE_BUNDLE_ERR_RE = /安装包标识或格式版本不匹配|安装包文件清单数量无效|安装包包含非法或非白名单路径|安装包缺少必要文件|废弃清单/;
 
 /**
  * 标准 SemVer 版本比较：a > b 返回 1，a < b 返回 -1，相等返回 0，任一格式非法返回 null
@@ -195,18 +196,42 @@ export function parseChangelogEntries(rawMarkdown, { maxEntries = DEFAULT_RECENT
 }
 
 /**
+ * 读取插件目录 CHANGELOG.md 头部前缀（超过 256KB 时仅截断读取最新头部，绝不因历史增长而整本拒读）
+ */
+function readChangelogHeadText(pluginRoot) {
+  if (!pluginRoot) return '';
+  try {
+    const changelogPath = join(pluginRoot, 'CHANGELOG.md');
+    if (!existsSync(changelogPath)) return '';
+    const st = statSync(changelogPath);
+    if (!st.isFile() || st.size <= 0) return '';
+    if (st.size <= MAX_CHANGELOG_READ_BYTES) {
+      return readFileSync(changelogPath, 'utf8');
+    }
+    const fd = openSync(changelogPath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(MAX_CHANGELOG_READ_BYTES);
+      const bytesRead = readSync(fd, buf, 0, MAX_CHANGELOG_READ_BYTES, 0);
+      const text = buf.subarray(0, bytesRead).toString('utf8');
+      const lastNewline = text.lastIndexOf('\n');
+      return lastNewline > 0 ? text.slice(0, lastNewline) : text;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return '';
+  }
+}
+
+/**
  * 从插件目录的 CHANGELOG.md 读取指定版本更新说明正文
  */
 export function readChangelogEntryForVersion(pluginRoot, version) {
   const cleanVer = String(version || '').trim().replace(/^v/i, '');
   if (!pluginRoot || !cleanVer) return '';
   try {
-    const changelogPath = join(pluginRoot, 'CHANGELOG.md');
-    if (!existsSync(changelogPath)) return '';
-    const raw = readFileSync(changelogPath, 'utf8');
-    if (Buffer.byteLength(raw, 'utf8') > MAX_CHANGELOG_BYTES) {
-      return '';
-    }
+    const raw = readChangelogHeadText(pluginRoot);
+    if (!raw) return '';
     const entries = parseChangelogEntries(raw, { maxEntries: 50 });
     const hit = entries.find((e) => compareVersions(e.version, cleanVer) === 0);
     return hit ? hit.body : '';
@@ -232,6 +257,7 @@ export function readUpdateState({ dataDir, currentVersion = '', now = Date.now()
     sidecarNotice: '',
     lastSeenReleaseNotesVersion: '',
     pendingReleaseNotes: null,
+    incompatibleVersion: '',
     error: ''
   };
   let raw;
@@ -475,15 +501,12 @@ export function readRecentReleaseNotes({
 
   let entries = [];
   try {
-    const changelogPath = pluginRoot ? join(pluginRoot, 'CHANGELOG.md') : '';
-    if (changelogPath && existsSync(changelogPath)) {
-      const raw = readFileSync(changelogPath, 'utf8');
-      if (Buffer.byteLength(raw, 'utf8') <= MAX_CHANGELOG_BYTES) {
-        entries = parseChangelogEntries(raw, { maxEntries: cap }).map((item) => ({
-          ...item,
-          releaseUrl: buildReleaseTagUrl(repoSlug, item.version)
-        }));
-      }
+    const raw = readChangelogHeadText(pluginRoot);
+    if (raw) {
+      entries = parseChangelogEntries(raw, { maxEntries: cap }).map((item) => ({
+        ...item,
+        releaseUrl: buildReleaseTagUrl(repoSlug, item.version)
+      }));
     }
   } catch {
     entries = [];
@@ -844,6 +867,18 @@ export async function triggerMcpRestart({
   }
 }
 
+function isUpdateLockActive(dataDir, now = Date.now()) {
+  const lockPath = getUpdateLockPath(dataDir);
+  try {
+    if (!existsSync(lockPath)) return false;
+    const existing = JSON.parse(readFileSync(lockPath, 'utf8'));
+    const expired = now - Number(existing?.at || 0) > STALE_IN_PROGRESS_MS;
+    return !expired && isPidAlive(Number(existing?.pid));
+  } catch {
+    return false;
+  }
+}
+
 /**
  * 执行一次检查更新并落盘状态（供面板「检查更新」与后台轮询共用）
  */
@@ -859,8 +894,50 @@ export async function runUpdateCheck({
   const version = currentVersion || readInstalledVersion(pluginRoot, DEFAULT_FALLBACK_VERSION);
   const repo = repository || settings.autoUpdate?.repository || DEFAULT_REPO;
 
+  // 若另一进程正持有活跃更新锁（正在下载/安装），直接返回当前态，避免并发检查把安装态覆写回 available
+  const existingState = readUpdateState({ dataDir, currentVersion: version, now });
+  if (
+    isUpdateLockActive(dataDir, now) ||
+    ['downloading', 'verifying', 'installing'].includes(existingState.status)
+  ) {
+    return {
+      result: {
+        status: existingState.status,
+        currentVersion: version,
+        latestVersion: existingState.latestVersion || ''
+      },
+      state: existingState
+    };
+  }
+
+  // 二次核查辅助：防范网络请求等待期间另一窗口/后台任务抢先进入安装或完成升级引发 TOCTOU 覆写
+  const readActiveInstallIfTakenOver = (checkNow) => {
+    const latest = readUpdateState({ dataDir, currentVersion: version, now: checkNow });
+    const installedNewer = latest.status === 'completed' && compareVersions(latest.currentVersion, version) > 0;
+    if (
+      isUpdateLockActive(dataDir, checkNow) ||
+      ['downloading', 'verifying', 'installing'].includes(latest.status) ||
+      installedNewer
+    ) {
+      return latest;
+    }
+    return null;
+  };
+
   try {
     const result = await checkForRelease({ currentVersion: version, repository: repo, fetcher });
+    const postNow = Date.now();
+    const takenOver = readActiveInstallIfTakenOver(Math.max(now, postNow));
+    if (takenOver) {
+      return {
+        result: {
+          status: takenOver.status,
+          currentVersion: takenOver.currentVersion || version,
+          latestVersion: takenOver.latestVersion || ''
+        },
+        state: takenOver
+      };
+    }
     const state = writeUpdateState(dataDir, {
       status: result.status,
       currentVersion: version,
@@ -874,6 +951,18 @@ export async function runUpdateCheck({
     }, now);
     return { result, state };
   } catch (err) {
+    const postNow = Date.now();
+    const takenOver = readActiveInstallIfTakenOver(Math.max(now, postNow));
+    if (takenOver) {
+      return {
+        result: {
+          status: takenOver.status,
+          currentVersion: takenOver.currentVersion || version,
+          latestVersion: takenOver.latestVersion || ''
+        },
+        state: takenOver
+      };
+    }
     const error = String(err?.message || '检查更新失败').slice(0, 240);
     const state = writeUpdateState(dataDir, {
       status: 'failed',
@@ -897,6 +986,7 @@ export async function runUpdateInstall({
   fetcher = globalThis.fetch,
   restartFn = triggerMcpRestart,
   stopSidecarFn = stopSidecarInstances,
+  onAfterRestart,
   deferRestartMs = 0,
   writeFileFn,
   now = Date.now()
@@ -1046,6 +1136,15 @@ export async function runUpdateInstall({
     lockNonce = '';
 
     let finalState = finishState;
+    const notifyAfterRestart = (outcome) => {
+      if (typeof onAfterRestart === 'function') {
+        try {
+          onAfterRestart(outcome);
+        } catch {
+          // 忽略重启后回调异常
+        }
+      }
+    };
     if (canAutoRestart) {
       const patchRestart = (ok) => (prev) => ({
         restarted: ok,
@@ -1060,9 +1159,11 @@ export async function runUpdateInstall({
             .then((res) => {
               const ok = Boolean(res?.restarted);
               writeUpdateState(dataDir, patchRestart(ok), Date.now());
+              notifyAfterRestart({ restarted: ok, needsManualRefresh: !ok });
             })
             .catch(() => {
               writeUpdateState(dataDir, patchRestart(false), Date.now());
+              notifyAfterRestart({ restarted: false, needsManualRefresh: true });
             });
         }, deferRestartMs);
         timer.unref?.();
@@ -1072,7 +1173,10 @@ export async function runUpdateInstall({
         const ok = Boolean(res?.restarted);
         restartResult = { ...res, restarted: ok, scheduled: false, needsManualRefresh: !ok };
         finalState = writeUpdateState(dataDir, patchRestart(ok), now);
+        notifyAfterRestart({ restarted: ok, needsManualRefresh: !ok });
       }
+    } else {
+      notifyAfterRestart({ restarted: false, needsManualRefresh: true });
     }
 
     return {
@@ -1095,10 +1199,12 @@ export async function runUpdateInstall({
   } catch (err) {
     const errorMsg = String(err?.message || '自动更新失败').slice(0, 240);
     const status = err?.rolledBack ? 'rolled-back' : 'failed';
+    const isIncompatible = Boolean(targetVersion && INCOMPATIBLE_BUNDLE_ERR_RE.test(errorMsg));
     writeUpdateState(dataDir, {
       status,
       currentVersion: version,
       latestVersion: targetVersion,
+      ...(isIncompatible ? { incompatibleVersion: targetVersion } : {}),
       error: errorMsg
     }, now);
     appendEvent({
@@ -1169,6 +1275,15 @@ export async function runBackgroundPollOnce({
     state.latestVersion &&
     compareVersions(state.latestVersion, version) > 0
   ) {
+    if (state.incompatibleVersion && compareVersions(state.incompatibleVersion, state.latestVersion) === 0) {
+      return {
+        skipped: true,
+        updated: false,
+        checkedNow,
+        reason: 'incompatible_bundle_manual_only',
+        status: state.status
+      };
+    }
     if (isBusyFn()) {
       return { skipped: true, updated: false, checkedNow, reason: 'sessions_busy', status: state.status };
     }

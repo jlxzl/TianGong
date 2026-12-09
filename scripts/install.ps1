@@ -29,6 +29,7 @@ $files = @(
     @('skills\pause\SKILL.md', 'skills\pause\SKILL.md'),
     @('skills\resume\SKILL.md', 'skills\resume\SKILL.md'),
     @('skills\relay\SKILL.md', 'skills\relay\SKILL.md'),
+    @('skills\review\SKILL.md', 'skills\review\SKILL.md'),
     @('skills\swarm-playbook\SKILL.md', 'skills\swarm-playbook\SKILL.md'),
     @('dist\hook-dispatch.mjs', 'dist\hook-dispatch.mjs'),
     @('dist\mcp-server.mjs', 'dist\mcp-server.mjs'),
@@ -62,6 +63,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\flow-ima
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\pause') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\resume') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\relay') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\review') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\swarm-playbook') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'sidecars\native-bridge') | Out-Null
 

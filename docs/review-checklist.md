@@ -1,0 +1,35 @@
+# 天工（TianGong）仓库代码审查自检清单
+
+本清单随仓库版本管理，由 `/review` 技能及日常/Swarm 审查专家自动装载核对。每条均来自真实线上/发布后审计暴露出的架构暗病；后续排查出新类型隐患后，须在修复同轮向本清单追加 1 条精炼防回归条目。
+
+## 1. Sidecar 进程、事件循环与热更新时序
+
+- **严禁在 Sidecar 主事件循环中同步执行耗时外部命令**：所有 `git status`、`git diff` 或可能扫描大目录的操作在 Sidecar RPC / 定时轮询中必须使用异步调用（如 `execFileAsync`）并配 TTL 缓存；`git status --porcelain` 禁止全局 `-uall`（易触发大仓库 `ENOBUFS` 与数秒卡顿），确需展开 `.claude/` 时仅对其做定向子探测；Git 状态查询异常时对脏树校验必须 Fail-Closed，绝不误报为空数组。
+- **Sidecar 自重启与在途 RPC / 状态广播的竞态**：触发热更新自重启前，必须等待 `restartFn()` 落盘 `restarted` 并经 `onAfterRestart` 回调再退出，且留足 WebSocket RPC 响应刷出余量；即将自重启时跳过提前的 `update-state-changed` 推送，防止前端弹窗短暂闪现又重弹。
+- **跨窗口更新并发锁与轮询去重**：`runUpdateCheck` 在存在活跃更新锁（`downloading` / `verifying` / `installing`）时不得覆盖状态，且必须在 `await` 网络请求返回及 `catch` 分支写盘前二次复查锁与最新状态以防范 TOCTOU 覆写；本地 RPC 写回 `update-state.json` 后须同步刷新 `main.mjs` 的文件指纹缓存，并在不自重启分支的延迟重启回调中补推 `needsManualRefresh` 状态；不兼容未来主版本 bundle 须记录退避版本，避免每 6 小时无限重下载。
+- **异步聚合路径不漏写 LRU 缓存**：凡拆分为同步/异步双入口的视图聚合器（如 `readSessionFleetAsync`），在 `skipCacheWrite: true` 跳过内层写缓存后，外层必须在全部合法分支（含无蓝图/无附加元数据分支）统一回写 LRU 缓存，且局部子缓存键须纳入状态 `updatedAt` 防改后读脏。
+- **大文件读取上限**：离线更新日志（`CHANGELOG.md`）读取须按头部前缀定长读取（如 256KB），绝不因整文件超过单次字节上限直接返回空字符串。
+- **隔离测试 Sidecar 的 CDP 环境变量**：本机实机自测隔离 Sidecar 必须设置 `ANTIGRAVITY_CDP_PORT_FILE` 指向临时不存在路径，严禁误连宿主真实 Antigravity 窗口。
+
+## 2. 客户端多脚本共存、键盘与焦点边界
+
+- **多脚本捕获期键盘/焦点冲突**：凡新增或修改 `<dialog>` 弹窗、抽屉或快捷键监听，**必须同时核查全部三个宿主注入客户端脚本**（`src/sidecar/sidebar-panel.js`、`src/sidecar/session-tabs.js`、`src/sidecar/overview-client.js`）：
+  - 顶层更新说明弹窗打开时，捕获期 `Escape` 与全局快捷键（如 `Ctrl+Alt+K`）必须让权给顶层 `<dialog>`；
+  - 后台异步触发的自动弹窗（如更新说明 `whats-new`）在用户聚焦 `<input>`/`<textarea>`/`contenteditable` 输入期间必须延后弹出；失焦触发须通过 `setTimeout` 延后一个完整点击周期（严禁在 `blur` 同步栈直接 `showModal()`，否则同一次点击随后的 `click` 会触发遮罩轻触秒关），自动更新弹窗须设 `closedby="closerequest"`，且打开时焦点不得自动落在确认关闭按钮上防止误按 Enter/Space 永久吞掉提示；
+  - 独立滚动容器须设 `overscroll-behavior: contain`，外部链接打开失败须给出明确错误反馈。
+- **安全与打包门禁**：`src/sidecar/*` 与 `src/ui/*` 严禁 `innerHTML` / `outerHTML` / `insertAdjacentHTML`、严禁 emoji、`overview-client.js` 样式前缀统一 `.tg-srv-`；所有面向客户端内联的脚本须走 `scripts/build.mjs` 压缩与安全断言，留意 `dist/sidecar.mjs` 体积膨胀。
+
+## 3. Hook 门禁链、会话隔离与多工作区归属
+
+- **空 `CONVERSATION_ID` 禁止通配匹配**：蓝图、接力与 Stop 门禁绝不可用 `if (activeId && activeId !== convId)` 放任空 `activeId` 通配误拦同仓库无关单会话；CLI 未透传环境变量时须显式回落至状态内 `activeConversationId`，且 Hook 提示命令须显式附带 `--conversation`。
+- **多工作区路径解析优先级**：`resolveBlueprintPath` 与 `resolveRelayStatePath` 必须优先尊重当前会话已存在的绑定记录，再扫描 `workspacePaths`，防止误读列表首仓库的无关状态文件；工作区存在其他会话残留蓝图时必须要求重新初始化。
+- **Hook 门禁链上下游豁免与防死锁**：
+  - 修改任一门禁时，必须按完整顺序核对 `Stop`（Gate 0 蓝图 -> Gate 1 Swarm 审改 -> Gate 1.5 日常审查 -> Gate 2 实机验证 -> Gate 3 接力）与 `PreToolUse` 全链：确认 `research` 蓝图、已完成的 `review` 阶段、活跃 Swarm、低配额保护区（防与禁新派子代理死锁）以及 `#skip-*` 逃生口不会互相打架；
+  - 阶段接力硬闸在多阶段工程蓝图当前 Phase 已进入半途实施（`freeze`/`build` 进行中且 `land` 未完成）且未撞被动压缩时，严禁把上一 Phase 的完成态误判为换棒边界导致半途误杀；
+  - 批量派工（`swarm.add` 带 `tasks` / `n`）不得绕过 Wave 0、写范围冲突与角色校验。
+
+## 4. Schema 演进、分发白名单与编码规范
+
+- **新增分发文件同步三处**：凡新增随插件分发的文件（`skills/`、`rules/`、`dist/` 等），必须同步核对 `src/core/release-package.mjs`（`DEPLOY_FILES` 与路径白名单）、`scripts/install.ps1` 与打包单测。
+- **Windows 编码硬红线**：`scripts/install.ps1` 必须保留 UTF-8 带 BOM；所有 JSON、`.mjs`、`.ts`、`.js`、`.md` 必须 UTF-8 无 BOM；提交、文档与测试零本机绝对路径与隐私信息。
+- **缓存敏感项准确披露**：凡触及 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter 或 `mcp_config.json`/MCP 工具清单的改动，汇报与发版说明必须如实声明缓存影响，且禁止用 `npm run install:plugin` 直接覆盖本机运行目录。

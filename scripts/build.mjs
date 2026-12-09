@@ -343,8 +343,15 @@ const sessionTabsSource = sessionTabsBuild.outputFiles[0].text;
 assertClientBundleSafe('session-tabs', sessionTabsSource, sessionTabsRaw);
 writeFileSync(join(distDir, 'session-tabs.js'), sessionTabsSource, 'utf8');
 
-// 4. 打包 Native Bridge Sidecar 主入口（内联概览客户端、左侧栏主面板与会话三 Tab 客户端源码与版本号）
-const overviewClientSource = readFileSync(join(rootDir, 'src/sidecar/overview-client.js'), 'utf8');
+// 4. 打包 Native Bridge Sidecar 主入口（压缩内联概览客户端、左侧栏主面板与会话三 Tab 客户端源码与版本号）
+const overviewClientRaw = readFileSync(join(rootDir, 'src/sidecar/overview-client.js'), 'utf8');
+const overviewClientMin = await esbuild.transform(overviewClientRaw, {
+  loader: 'js',
+  target: 'es2022',
+  minify: true
+});
+const overviewClientSource = overviewClientMin.code;
+assertClientBundleSafe('overview-client', overviewClientSource, overviewClientRaw);
 await esbuild.build({
   entryPoints: [join(rootDir, 'src/sidecar/main.mjs')],
   bundle: true,

@@ -279,6 +279,7 @@ dialog.tg-rn-dialog::backdrop {
   border-right: 1px solid var(--rn-border-fine);
   background: var(--rn-surface);
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 10px 8px;
   display: flex;
   flex-direction: column;
@@ -355,6 +356,7 @@ dialog.tg-rn-dialog::backdrop {
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 16px 20px 20px;
 }
 
@@ -465,6 +467,7 @@ dialog.tg-rn-dialog::backdrop {
   background: var(--rn-surface);
   border: 1px solid var(--rn-border-fine);
   overflow-x: auto;
+  overscroll-behavior: contain;
   font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
   font-size: 12px;
   line-height: 1.5;
@@ -500,6 +503,10 @@ dialog.tg-rn-dialog::backdrop {
 .tg-rn-foot-meta {
   font-size: 12px;
   color: var(--rn-muted);
+}
+
+.tg-rn-foot-meta.is-error {
+  color: var(--rn-warn-text);
 }
 
 .tg-rn-foot-actions {
@@ -689,7 +696,7 @@ export function renderChangelogMarkdown(doc: Document, container: Element, rawTe
       const indent = listMatch[1].replace(/\t/g, '  ').length;
       const itemText = listMatch[2].trim();
 
-      while (listStack.length > 1 && indent < listStack[listStack.length - 1].indent) {
+      while (listStack.length > 0 && indent < listStack[listStack.length - 1].indent) {
         listStack.pop();
       }
 
@@ -778,6 +785,7 @@ export function createReleaseNotesModalController(options: ReleaseNotesModalOpti
   let openSeq = 0;
   let skipAckOnNextClose = false;
   let isModalOpen = false;
+  let openedAtMs = 0;
   let currentTheme: 'light' | 'dark' = options.getTheme ? options.getTheme() : 'light';
 
   function isDialogActuallyOpen(): boolean {
@@ -813,7 +821,8 @@ export function createReleaseNotesModalController(options: ReleaseNotesModalOpti
 
     const dialog = doc.createElement('dialog') as HTMLDialogElement;
     dialog.className = 'tg-rn-dialog';
-    dialog.setAttribute('closedby', 'any');
+    dialog.setAttribute('closedby', 'closerequest');
+    dialog.setAttribute('tabindex', '-1');
     dialog.setAttribute('aria-labelledby', 'tg-rn-title');
 
     // Header
@@ -891,7 +900,12 @@ export function createReleaseNotesModalController(options: ReleaseNotesModalOpti
     allReleasesBtnEl.addEventListener('click', () => {
       const url = activePayload?.releasesUrl || activePayload?.repositoryUrl || '';
       if (url && options.onOpenExternalUrl) {
-        void Promise.resolve(options.onOpenExternalUrl(url)).catch(() => {});
+        void Promise.resolve(options.onOpenExternalUrl(url)).catch(() => {
+          if (footMetaEl) {
+            footMetaEl.classList.add('is-error');
+            footMetaEl.textContent = `无法打开外部链接：${url}`;
+          }
+        });
       }
     });
     footActions.appendChild(allReleasesBtnEl);
@@ -899,7 +913,6 @@ export function createReleaseNotesModalController(options: ReleaseNotesModalOpti
     confirmBtnEl = doc.createElement('button');
     confirmBtnEl.type = 'button';
     confirmBtnEl.className = 'tg-rn-btn tg-rn-btn-primary';
-    confirmBtnEl.setAttribute('autofocus', '');
     confirmBtnEl.textContent = '知道了';
     confirmBtnEl.addEventListener('click', () => {
       closeDialog();
@@ -929,7 +942,14 @@ export function createReleaseNotesModalController(options: ReleaseNotesModalOpti
       });
       dialog.addEventListener('pointerup', (e) => {
         const pe = e as PointerEvent;
-        if (pressedOutside && pe.button === 0 && pe.target === dialog && isOutside(pe)) {
+        if (
+          currentMode === 'history' &&
+          Date.now() - openedAtMs >= 250 &&
+          pressedOutside &&
+          pe.button === 0 &&
+          pe.target === dialog &&
+          isOutside(pe)
+        ) {
           closeDialog();
         }
         pressedOutside = false;
@@ -1004,12 +1024,17 @@ export function createReleaseNotesModalController(options: ReleaseNotesModalOpti
     }
 
     if (toRender.length === 0) {
-      const empty = doc.createElement('p');
-      empty.className = 'tg-rn-empty';
-      empty.textContent = activePending?.notes
-        ? activePending.notes
-        : '本地暂未读取到近期版本说明，可点击下方按钮前往 GitHub 查看全部发布。';
-      contentEl.appendChild(empty);
+      if (activePending?.notes) {
+        const mdWrap = doc.createElement('div');
+        mdWrap.className = 'tg-rn-markdown';
+        renderChangelogMarkdown(doc, mdWrap, activePending.notes);
+        contentEl.appendChild(mdWrap);
+      } else {
+        const empty = doc.createElement('p');
+        empty.className = 'tg-rn-empty';
+        empty.textContent = '本地暂未读取到近期版本说明，可点击下方按钮前往 GitHub 查看全部发布。';
+        contentEl.appendChild(empty);
+      }
       return;
     }
 
@@ -1042,7 +1067,12 @@ export function createReleaseNotesModalController(options: ReleaseNotesModalOpti
         linkBtn.className = 'tg-rn-link-btn';
         linkBtn.textContent = '在 GitHub 查看';
         linkBtn.addEventListener('click', () => {
-          void Promise.resolve(options.onOpenExternalUrl?.(entry.releaseUrl || '')).catch(() => {});
+          void Promise.resolve(options.onOpenExternalUrl?.(entry.releaseUrl || '')).catch(() => {
+            if (footMetaEl) {
+              footMetaEl.classList.add('is-error');
+              footMetaEl.textContent = `无法打开外部链接：${entry.releaseUrl}`;
+            }
+          });
         });
         head.appendChild(linkBtn);
       }
@@ -1167,6 +1197,7 @@ export function createReleaseNotesModalController(options: ReleaseNotesModalOpti
       noticeEl.setAttribute('hidden', '');
     }
 
+    footMetaEl.classList.remove('is-error');
     footMetaEl.textContent = entries.length > 0
       ? `已展示近 ${entries.length} 个版本 · 本地离线可读`
       : '本地离线更新日志';
@@ -1183,7 +1214,11 @@ export function createReleaseNotesModalController(options: ReleaseNotesModalOpti
 
   function openDialogElement(): void {
     if (!dialogEl) return;
-    if (!isDialogActuallyOpen()) {
+    // whats-new 自动更新弹窗禁止外部轻触误关（避免失焦点击残余 click 事件秒关并永久误 ack）；history 手动查看模式允许轻触遮罩关闭
+    dialogEl.setAttribute('closedby', currentMode === 'whats-new' ? 'closerequest' : 'any');
+    const wasOpen = isDialogActuallyOpen();
+    if (!wasOpen) {
+      openedAtMs = Date.now();
       if (typeof dialogEl.showModal === 'function') {
         try {
           dialogEl.showModal();
@@ -1195,9 +1230,11 @@ export function createReleaseNotesModalController(options: ReleaseNotesModalOpti
       }
     }
     isModalOpen = true;
-    if (confirmBtnEl && typeof confirmBtnEl.focus === 'function') {
+    // whats-new 自动弹出时聚焦对话框容器本身（tabindex="-1"），绝不聚焦「知道了」按钮，避免用户打字时敲回车/空格误关并永久标已读
+    const focusTarget = currentMode === 'whats-new' ? dialogEl : confirmBtnEl;
+    if (!wasOpen && focusTarget && typeof focusTarget.focus === 'function') {
       try {
-        confirmBtnEl.focus();
+        focusTarget.focus();
       } catch {
         // 忽略模拟环境聚焦异常
       }

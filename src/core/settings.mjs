@@ -22,7 +22,7 @@ import {
   TOOL_SORT_MODES
 } from './insights-contract.mjs';
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   schemaVersion: SCHEMA_VERSION,
@@ -83,6 +83,14 @@ export const DEFAULT_SETTINGS = Object.freeze({
       liveVerification: {
         enabled: true,
         stopGateEnabled: true
+      },
+      dailyReview: {
+        enabled: true,
+        commitGateEnabled: true,
+        stopGateEnabled: true,
+        minSubstantiveFiles: 3,
+        minChangedLines: 60,
+        maxInterceptsPerBatch: 2
       },
       sessionRelay: {
         enabled: true,
@@ -261,6 +269,7 @@ export function sanitizeSettings(raw) {
   const roles = isPlainObject(mr.roles) ? mr.roles : dqg.modelRouting.roles;
   const sw = isPlainObject(qg.swarmWorkflow) ? qg.swarmWorkflow : dqg.swarmWorkflow;
   const lv = isPlainObject(qg.liveVerification) ? qg.liveVerification : dqg.liveVerification;
+  const dr = isPlainObject(qg.dailyReview) ? qg.dailyReview : dqg.dailyReview;
   const sr = isPlainObject(qg.sessionRelay) ? qg.sessionRelay : dqg.sessionRelay;
 
   const readOnlyTypes = Array.isArray(mr.readOnlySubagentTypes)
@@ -378,6 +387,14 @@ export function sanitizeSettings(raw) {
         liveVerification: {
           enabled: toBool(lv.enabled, dqg.liveVerification.enabled),
           stopGateEnabled: toBool(lv.stopGateEnabled, dqg.liveVerification.stopGateEnabled)
+        },
+        dailyReview: {
+          enabled: toBool(dr.enabled, dqg.dailyReview.enabled),
+          commitGateEnabled: toBool(dr.commitGateEnabled, dqg.dailyReview.commitGateEnabled),
+          stopGateEnabled: toBool(dr.stopGateEnabled, dqg.dailyReview.stopGateEnabled),
+          minSubstantiveFiles: clampNumber(dr.minSubstantiveFiles, dqg.dailyReview.minSubstantiveFiles, 1, 50, true),
+          minChangedLines: clampNumber(dr.minChangedLines, dqg.dailyReview.minChangedLines, 10, 5000, true),
+          maxInterceptsPerBatch: clampNumber(dr.maxInterceptsPerBatch, dqg.dailyReview.maxInterceptsPerBatch, 1, 5, true)
         },
         sessionRelay: {
           enabled: toBool(sr.enabled, dqg.sessionRelay.enabled),

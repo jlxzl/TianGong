@@ -342,7 +342,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.16.0';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.17.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -361,7 +361,9 @@ const RULE_LABELS: Record<string, string> = {
   quota_swarm_soft_freeze: '多代理低配额只收不发',
   quota_child_brake: '子会话低配额紧急刹车',
   quota_child_soft_brake: '子会话低配额预警刹车',
-  stop_require_review_loop: '未审查防偷懒门禁',
+  stop_require_review_loop: 'Swarm 未审查防偷懒门禁',
+  daily_review_before_commit: '提交前独立代码审查门禁',
+  stop_require_daily_review: '日常中大型改动审查兜底',
   stop_require_live_verification: '实机验证防偷懒门禁',
   require_swarm_blueprint: 'Swarm 蓝图前置门禁',
   block_blueprint_wave0_unfrozen: 'Wave 0 未冻结拦截',
@@ -1139,6 +1141,20 @@ function renderSettings(settings: any) {
     ($('live-verify-enabled') as HTMLInputElement).checked = lv.enabled !== false;
     ($('live-verify-stop-gate') as HTMLInputElement).checked = lv.stopGateEnabled !== false;
 
+    const dr = qg.dailyReview || {};
+    const drEnabledEl = shadowRoot.getElementById('daily-review-enabled') as HTMLInputElement | null;
+    if (drEnabledEl) drEnabledEl.checked = dr.enabled !== false;
+    const drCommitEl = shadowRoot.getElementById('daily-review-commit-gate') as HTMLInputElement | null;
+    if (drCommitEl) drCommitEl.checked = dr.commitGateEnabled !== false;
+    const drStopEl = shadowRoot.getElementById('daily-review-stop-gate') as HTMLInputElement | null;
+    if (drStopEl) drStopEl.checked = dr.stopGateEnabled !== false;
+    const drMinFilesEl = shadowRoot.getElementById('daily-review-min-files') as HTMLInputElement | null;
+    if (drMinFilesEl) drMinFilesEl.value = String(dr.minSubstantiveFiles ?? 3);
+    const drMinLinesEl = shadowRoot.getElementById('daily-review-min-lines') as HTMLInputElement | null;
+    if (drMinLinesEl) drMinLinesEl.value = String(dr.minChangedLines ?? 60);
+    const drMaxIntEl = shadowRoot.getElementById('daily-review-max-intercepts') as HTMLInputElement | null;
+    if (drMaxIntEl) drMaxIntEl.value = String(dr.maxInterceptsPerBatch ?? 2);
+
     const bpGateEl = shadowRoot.getElementById('require-blueprint-gate') as HTMLInputElement | null;
     if (bpGateEl) bpGateEl.checked = qg.swarmWorkflow.requireBlueprintGate !== false;
     ($('auto-review-loop') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.autoReviewLoopEnabled);
@@ -1261,7 +1277,11 @@ function renderUpdateState(updateState: any, fallbackVersion = '', notifyHost = 
   }
 
   const st = updateState?.status || 'idle';
-  if (st === 'available' && updateState?.canInstall) {
+  if (st === 'checking' || st === 'downloading' || st === 'verifying' || st === 'installing') {
+    btn.disabled = true;
+    btn.textContent = st === 'checking' ? '正在检查…' : '正在热更新…';
+    btn.title = '另一窗口或后台正在执行检查/热更新任务';
+  } else if (st === 'available' && updateState?.canInstall) {
     btn.textContent = `↓ 发现 v${updateState.latestVersion} · 立即热更新`;
     btn.classList.add('is-available');
     btn.title = '点击下载并校验 SHA256 后自动热更新';
@@ -1314,6 +1334,9 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
       ['large-ctx-k', Math.round(qg.cacheProtection.largeCtxSwitchThresholdTokens / 1000)],
       ['escalation-limit', qg.swarmWorkflow.escalationRetryLimit],
       ['plan-drift-min', qg.swarmWorkflow.planDriftMinMissingWorkers ?? 2],
+      ['daily-review-min-files', qg.dailyReview?.minSubstantiveFiles ?? 3],
+      ['daily-review-min-lines', qg.dailyReview?.minChangedLines ?? 60],
+      ['daily-review-max-intercepts', qg.dailyReview?.maxInterceptsPerBatch ?? 2],
       ['relay-ctx-k', Math.round((qg.sessionRelay?.ctxThresholdTokens ?? 300000) / 1000)],
       ['relay-final-ctx-k', Math.round((qg.sessionRelay?.finalItemMaxCtxTokens ?? 380000) / 1000)],
       ['relay-max-compactions', qg.sessionRelay?.maxCompactions ?? 1],
@@ -1419,6 +1442,14 @@ function collectPatchFromForm() {
         liveVerification: {
           enabled: checked('live-verify-enabled'),
           stopGateEnabled: checked('live-verify-stop-gate')
+        },
+        dailyReview: {
+          enabled: (shadowRoot.getElementById('daily-review-enabled') as HTMLInputElement | null)?.checked ?? true,
+          commitGateEnabled: (shadowRoot.getElementById('daily-review-commit-gate') as HTMLInputElement | null)?.checked ?? true,
+          stopGateEnabled: (shadowRoot.getElementById('daily-review-stop-gate') as HTMLInputElement | null)?.checked ?? true,
+          minSubstantiveFiles: num('daily-review-min-files', curQg?.dailyReview?.minSubstantiveFiles ?? 3),
+          minChangedLines: num('daily-review-min-lines', curQg?.dailyReview?.minChangedLines ?? 60),
+          maxInterceptsPerBatch: num('daily-review-max-intercepts', curQg?.dailyReview?.maxInterceptsPerBatch ?? 2)
         },
         sessionRelay: {
           enabled: checked('relay-enabled'),
@@ -3349,8 +3380,17 @@ function openReleaseNotesModal(opts: OpenReleaseNotesOptions = {}) {
 }
 
 $('header-version').addEventListener('click', () => {
-  const hasUpdate = currentUpdateState?.status === 'available' && Boolean(currentUpdateState?.latestVersion);
-  if (hasUpdate) {
+  const st = currentUpdateState?.status || 'idle';
+  const shouldOpenAbout =
+    (st === 'available' && Boolean(currentUpdateState?.latestVersion)) ||
+    st === 'failed' ||
+    st === 'rolled-back' ||
+    st === 'rate-limited' ||
+    st === 'checking' ||
+    st === 'downloading' ||
+    st === 'verifying' ||
+    st === 'installing';
+  if (shouldOpenAbout) {
     openSettingsSection('about');
     return;
   }
@@ -3623,7 +3663,9 @@ $('btn-update-action').addEventListener('click', async () => {
       if (disposed) return;
       const sc = res?.structuredContent as any;
       isUpdatingNow = false;
-      if (sc?.updateState) renderUpdateState(sc.updateState, sc.toVersion);
+      // 若本次热更即将触发 Sidecar 自重启（无 sidecarNotice），跳过此处瞬时弹窗通知，交由重启后的新版 Sidecar 稳定弹一次
+      const notifyModalNow = !sc?.updated || Boolean(sc.updateState?.sidecarNotice);
+      if (sc?.updateState) renderUpdateState(sc.updateState, sc.toVersion, notifyModalNow);
       if (sc?.updated) {
         const noticeSuffix = sc.updateState?.sidecarNotice ? `；${sc.updateState.sidecarNotice}` : '';
         if (sc.restarted || sc.restartScheduled) {

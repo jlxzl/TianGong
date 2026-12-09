@@ -31,6 +31,25 @@ import { hasEscapeHatch } from './helpers.mjs';
 
 const WAVE0_WORKER_NAME_RE = /^(?:wave[-_]?0|freeze|contract|bootstrap|shared|base(?:line)?)(?:$|[-_\d])/i;
 
+function collectSwarmAddWorkerNames(args) {
+  const baseName = String(args?.name || '').trim();
+  const names = [];
+  if (baseName) names.push(baseName);
+  if (Array.isArray(args?.tasks) && args.tasks.length > 0) {
+    for (let i = 0; i < args.tasks.length; i += 1) {
+      if (baseName) names.push(`${baseName}-${i + 1}`);
+      const t = String(args.tasks[i] || '').trim();
+      if (t) names.push(t);
+    }
+  } else if (Number.isInteger(Number(args?.n)) && Number(args.n) > 1 && baseName) {
+    const count = Math.min(20, Number(args.n));
+    for (let i = 0; i < count; i += 1) {
+      names.push(`${baseName}-${i + 1}`);
+    }
+  }
+  return [...new Set(names)];
+}
+
 function resolvePluginRootDir() {
   const envRoot = String(process.env.PLUGIN_ROOT || process.env.AGY_PLUGIN_ROOT || '').trim();
   if (envRoot && existsSync(join(envRoot, 'plugin.json'))) {
@@ -115,7 +134,9 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
   if (hasEscapeHatch(lastUserInput, '#skip-plan')) return null;
 
   const workerName = String(args?.name || '').trim();
-  if (isSwarmSystemRoleName(workerName)) return null;
+  const workerNames = collectSwarmAddWorkerNames(args);
+  if (workerNames.length > 0 && workerNames.every((n) => isSwarmSystemRoleName(n))) return null;
+  if (workerNames.length === 0 && isSwarmSystemRoleName(workerName)) return null;
 
   // 仅对顶层主会话生效（worker 拉 helper 或子会话不重复拦截）
   if (typeof getHierarchy === 'function') {
@@ -138,18 +159,28 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
     now
   });
   const wsDisplay = (binding?.workspaceRoot || wsHint || '').replace(/\\/g, '/');
+  const convArg = conversationId ? ` --conversation "${conversationId}"` : '';
   const cliPath = resolveBlueprintCliPath();
   const playbookPath = resolveSwarmPlaybookPath();
 
   const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
+  const isForeignBlueprint = Boolean(
+    bp &&
+    conversationId &&
+    bp.activeConversationId &&
+    bp.activeConversationId !== conversationId &&
+    (!binding || binding.blueprintPath !== bpPath)
+  );
 
-  // 1) 尚未创建蓝图，或既有蓝图已终结（completed / abandoned）需要为新任务重新建图
-  if (!bp || bp.status === 'completed' || bp.status === 'abandoned') {
-    const stateDesc = bp ? `既有蓝图已处于 ${bp.status} 态` : `工作区尚未生成 ${BLUEPRINT_REL_PATH}`;
+  // 1) 尚未创建蓝图，或既有蓝图属于其他会话残留/已终结（completed / abandoned）需要为新任务重新建图
+  if (!bp || isForeignBlueprint || bp.status === 'completed' || bp.status === 'abandoned') {
+    const stateDesc = isForeignBlueprint
+      ? `工作区蓝图归属其他会话（${bp.activeConversationId.slice(0, 8)}），尚未为当前会话初始化蓝图`
+      : (bp ? `既有蓝图已处于 ${bp.status} 态` : `工作区尚未生成 ${BLUEPRINT_REL_PATH}`);
     const reason = [
       `【天工 Swarm 蓝图前置门禁】拦截直接 swarm.add("${workerName || 'unnamed'}")：${stateDesc}。`,
       '请先完成只读摸底（可用 invoke_subagent research/flash）与本机实机环境预核查，按 5 段全链路结构（Freeze / Build / Review / Verify / Land）落盘蓝图 JSON 并运行确定性体检：',
-      `  node "${cliPath}" init --workspace "${wsDisplay}" --file "<蓝图JSON路径>"`,
+      `  node "${cliPath}" init --workspace "${wsDisplay}"${convArg} --file "<蓝图JSON路径>"`,
       `- 体检全绿且无需求分叉/环境缺口时会自动进入 ready 态解锁派工；详细蓝图模板见：${playbookPath}`,
       '- 若本次确属纯只读调研 Swarm，请在蓝图 JSON 声明 "kind": "research"（或附带 #skip-plan 单次跳过）。'
     ].join('\n');
@@ -178,13 +209,13 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
           `【天工 Swarm 蓝图待确认】当前蓝图（${BLUEPRINT_REL_PATH}）存在需用户拍板项，暂拦截 swarm.add("${workerName || 'unnamed'}")：`,
           ...(details.length > 0 ? details.map((d) => `- ${d}`) : ['- 蓝图处于 needs_confirmation 态']),
           `请先向用户精准确认上述分叉或降级预期；用户同意后运行以下命令解锁派工：`,
-          `  node "${cliPath}" approve --workspace "${wsDisplay}"`,
+          `  node "${cliPath}" approve --workspace "${wsDisplay}"${convArg}`,
           '（或由用户在消息中附带 #skip-plan 单次放行）'
         ].join('\n')
       : [
           `【天工 Swarm 蓝图体检未通过】当前蓝图处于 draft 态，请先修复以下校验错误并重新 init：`,
           ...(details.length > 0 ? details.map((d) => `- ${d}`) : ['- 蓝图校验未通过']),
-          `  node "${cliPath}" init --workspace "${wsDisplay}" --file "<蓝图JSON路径>"`
+          `  node "${cliPath}" init --workspace "${wsDisplay}"${convArg} --file "<蓝图JSON路径>"`
         ].join('\n');
 
     appendEvent({
@@ -209,17 +240,20 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
     const hasFreezeItems = Boolean(
       freeze && ((freeze.sharedFiles?.length || 0) > 0 || (freeze.contracts?.length || 0) > 0)
     );
+    const isAllWave0 = workerNames.length > 0
+      ? workerNames.every((n) => WAVE0_WORKER_NAME_RE.test(n) || isSwarmSystemRoleName(n))
+      : WAVE0_WORKER_NAME_RE.test(workerName);
     if (
       hasFreezeItems &&
       freeze.status !== 'completed' &&
       freeze.status !== 'skipped' &&
-      !WAVE0_WORKER_NAME_RE.test(workerName)
+      !isAllWave0
     ) {
       const sharedHint = (freeze.sharedFiles || []).slice(0, 5).join('、') || (freeze.contracts || []).slice(0, 3).join('、');
       const reason = [
         `【天工 Wave 0 冻结门禁】阶段 ${activePhase.id} 声明了待冻结的共享契约/文件（${sharedHint}），当前 freeze 状态仍为 pending，拦截直接并行派工 "${workerName || 'unnamed'}"。`,
         '请先由主协调者（或命名为 wave0-*/freeze-* 的前置攻坚切片）完成共享契约落盘并推进状态：',
-        `  node "${cliPath}" advance --workspace "${wsDisplay}" --phase "${activePhase.id}" --stage freeze --status completed`,
+        `  node "${cliPath}" advance --workspace "${wsDisplay}"${convArg} --phase "${activePhase.id}" --stage freeze --status completed`,
         '（如确需跳过请在消息中加入 #skip-plan）'
       ].join('\n');
 
@@ -236,8 +270,20 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
       return { decision: 'deny', reason };
     }
 
-    // 4) 同波 writeScopes 碰撞前移拦截
-    const conflicts = findBlueprintSliceConflictsForAdd(bp, workerName, String(args?.brief || ''));
+    // 4) 同波 writeScopes 碰撞前移拦截（覆盖单派与 tasks/n 批量派工）
+    const briefText = String(args?.brief || '');
+    const conflictCandidates = workerNames.length > 0 ? workerNames : [workerName];
+    const conflicts = [];
+    const seenConflictKeys = new Set();
+    for (const candidateName of conflictCandidates) {
+      for (const c of findBlueprintSliceConflictsForAdd(bp, candidateName, briefText)) {
+        const key = `${c.waveId}::${c.sliceId}::${c.peerSliceId}`;
+        if (!seenConflictKeys.has(key)) {
+          seenConflictKeys.add(key);
+          conflicts.push(c);
+        }
+      }
+    }
     if (conflicts.length > 0) {
       const desc = conflicts
         .slice(0, 3)
@@ -294,7 +340,12 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
   const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
   if (!bp || bp.kind !== 'engineering') return null;
   if (bp.status !== 'ready' && bp.status !== 'executing') return null;
-  if (bp.activeConversationId && bp.activeConversationId !== conversationId) return null;
+  // 严格归属隔离：有 activeConversationId 时须匹配；无 activeConversationId 时仅允许已显式绑定该蓝图的会话触发，避免空 ID 通配误拦同仓普通单会话
+  if (bp.activeConversationId) {
+    if (bp.activeConversationId !== conversationId) return null;
+  } else if (!binding || binding.blueprintPath !== bpPath) {
+    return null;
+  }
 
   if (typeof getHierarchy === 'function') {
     const hierarchy = getHierarchy();
@@ -325,6 +376,7 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
   markStateKey(dedupeKey, { phaseId, missing: stageNames }, { dataDir, now });
 
   const wsDisplay = (bp.workspaceRoot || wsHint || '').replace(/\\/g, '/');
+  const convArg = conversationId ? ` --conversation "${conversationId}"` : '';
   const cliPath = resolveBlueprintCliPath();
   const stageLabels = {
     freeze: 'Wave 0 冻结（freeze）',
@@ -338,7 +390,7 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
   const reason = [
     `【天工蓝图闭环门禁】检测到当前活跃阶段 ${phaseId}（${activePhase?.title || ''}）尚有未闭环门禁：${missingDesc}。`,
     `请完成剩余环节并运行以下命令更新蓝图状态后再收尾：`,
-    `  node "${cliPath}" advance --workspace "${wsDisplay}" --phase "${phaseId}" --stage "<stage>" --status completed`,
+    `  node "${cliPath}" advance --workspace "${wsDisplay}"${convArg} --phase "${phaseId}" --stage "<stage>" --status completed`,
     '若确实已全部闭环仅忘记登记状态，请补跑上述 advance 或 close 命令；若因外部阻塞无法完成，请在最终回复显式标注 BLOCKED / PARTIAL 及未闭环清单（逃生口 #skip-plan）。'
   ].join('\n');
 

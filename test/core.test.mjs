@@ -709,7 +709,34 @@ test('routing-stats: 原子累计、坏 JSON Fail-Open、重置与 6 路并发�
 });
 
 test('settings: devServers 默认值补齐与数值边界消毒', () => {
-  assert.equal(DEFAULT_SETTINGS.schemaVersion, 3);
+  assert.equal(DEFAULT_SETTINGS.schemaVersion, 4);
+  assert.deepEqual(DEFAULT_SETTINGS.modules.quotaGuard.dailyReview, {
+    enabled: true,
+    commitGateEnabled: true,
+    stopGateEnabled: true,
+    minSubstantiveFiles: 3,
+    minChangedLines: 60,
+    maxInterceptsPerBatch: 2
+  });
+  const sanitizedDr = sanitizeSettings({
+    modules: {
+      quotaGuard: {
+        dailyReview: {
+          enabled: false,
+          commitGateEnabled: 'invalid',
+          minSubstantiveFiles: 0,
+          minChangedLines: 99999,
+          maxInterceptsPerBatch: 99
+        }
+      }
+    }
+  });
+  assert.equal(sanitizedDr.modules.quotaGuard.dailyReview.enabled, false);
+  assert.equal(sanitizedDr.modules.quotaGuard.dailyReview.commitGateEnabled, true);
+  assert.equal(sanitizedDr.modules.quotaGuard.dailyReview.stopGateEnabled, true);
+  assert.equal(sanitizedDr.modules.quotaGuard.dailyReview.minSubstantiveFiles, 1);
+  assert.equal(sanitizedDr.modules.quotaGuard.dailyReview.minChangedLines, 5000);
+  assert.equal(sanitizedDr.modules.quotaGuard.dailyReview.maxInterceptsPerBatch, 5);
   assert.deepEqual(DEFAULT_SETTINGS.modules.devServers, {
     enabled: true,
     overviewPanelEnabled: true,
@@ -1329,15 +1356,15 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         modules: { insights: { defaultOverviewRange: '7d', defaultTimelineGranularity: 'step' } }
       }, null, 2));
       const migrated = loadSettings({ dataDir: legacyDir });
-      assert.equal(migrated.schemaVersion, 3);
+      assert.equal(migrated.schemaVersion, 4);
       assert.equal(migrated.modules.insights.defaultOverviewRange, 'cycle');
       assert.equal(migrated.modules.insights.defaultTimelineGranularity, 'step');
 
-      // 升级到 v3 后用户再次手动选回 7d，保存并重新读取须严格保留 7d
+      // 升级到 v4 后用户再次手动选回 7d，保存并重新读取须严格保留 7d
       const explicit7d = saveSettings({
         modules: { insights: { defaultOverviewRange: '7d' } }
       }, { dataDir: legacyDir });
-      assert.equal(explicit7d.schemaVersion, 3);
+      assert.equal(explicit7d.schemaVersion, 4);
       assert.equal(explicit7d.modules.insights.defaultOverviewRange, '7d');
       const reloaded = loadSettings({ dataDir: legacyDir });
       assert.equal(reloaded.modules.insights.defaultOverviewRange, '7d');
@@ -1348,7 +1375,7 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         modules: { insights: { defaultOverviewRange: '30d' } }
       }, null, 2));
       const kept30d = loadSettings({ dataDir: legacyDir });
-      assert.equal(kept30d.schemaVersion, 3);
+      assert.equal(kept30d.schemaVersion, 4);
       assert.equal(kept30d.modules.insights.defaultOverviewRange, '30d');
 
       // v2 旧默认值（200K / 280K / 20 worker）升至 v3 时平滑迁移至 300K / 380K / 35 worker；自定义值保持不动
@@ -1365,7 +1392,7 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         }
       }, null, 2));
       const migV3 = loadSettings({ dataDir: legacyDir });
-      assert.equal(migV3.schemaVersion, 3);
+      assert.equal(migV3.schemaVersion, 4);
       assert.equal(migV3.modules.quotaGuard.sessionRelay.ctxThresholdTokens, 300000);
       assert.equal(migV3.modules.quotaGuard.sessionRelay.finalItemMaxCtxTokens, 380000);
       assert.equal(migV3.modules.quotaGuard.sessionRelay.maxWorkers, 35);
@@ -1400,7 +1427,7 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
           }
         }
       }, { dataDir: legacyDir });
-      assert.equal(backTo200.schemaVersion, 3);
+      assert.equal(backTo200.schemaVersion, 4);
       assert.equal(backTo200.modules.quotaGuard.sessionRelay.ctxThresholdTokens, 200000);
       assert.equal(backTo200.modules.quotaGuard.sessionRelay.finalItemMaxCtxTokens, 280000);
       assert.equal(backTo200.modules.quotaGuard.sessionRelay.maxWorkers, 20);

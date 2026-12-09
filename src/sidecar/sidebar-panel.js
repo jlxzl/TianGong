@@ -147,6 +147,111 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
   let hasAvailableUpdate = false;
   let latestUpdateVersion = '';
   let openingPendingVersion = '';
+  let deferredWhatsNewPending = null;
+  let deferredWhatsNewTimer = null;
+  let deferredTypingTarget = null;
+  let deferredTypingBlurHandler = null;
+  let deferredTypingInputHandler = null;
+
+  function clearDeferredWhatsNew() {
+    if (deferredWhatsNewTimer) {
+      clearTimeout(deferredWhatsNewTimer);
+      deferredWhatsNewTimer = null;
+    }
+    if (deferredTypingTarget && typeof deferredTypingTarget.removeEventListener === 'function') {
+      if (deferredTypingBlurHandler) {
+        deferredTypingTarget.removeEventListener('blur', deferredTypingBlurHandler);
+      }
+      if (deferredTypingInputHandler) {
+        deferredTypingTarget.removeEventListener('keydown', deferredTypingInputHandler);
+      }
+    }
+    deferredTypingTarget = null;
+    deferredTypingBlurHandler = null;
+    deferredTypingInputHandler = null;
+    deferredWhatsNewPending = null;
+  }
+
+  function getActiveEditableElement() {
+    if (typeof document === 'undefined') return null;
+    let active = document.activeElement;
+    let depth = 0;
+    while (active && active.shadowRoot && active.shadowRoot.activeElement && depth < 6) {
+      active = active.shadowRoot.activeElement;
+      depth += 1;
+    }
+    if (!active || active === document.body || active === document.documentElement) return null;
+    const tag = String(active.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA') return active;
+    if (tag === 'INPUT') {
+      const type = String(active.type || 'text').toLowerCase();
+      if (!['button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'color', 'file'].includes(type)) {
+        return active;
+      }
+    }
+    if (active.isContentEditable || (typeof active.getAttribute === 'function' && active.getAttribute('contenteditable') === 'true')) {
+      return active;
+    }
+    return null;
+  }
+
+  function showWhatsNewModalNow(pending) {
+    if (disposed || !pending || !pending.toVersion) return;
+    const targetVer = String(pending.toVersion).trim();
+    if (!targetVer) return;
+    const alreadyShowingSame =
+      releaseNotesModal.isOpen() &&
+      releaseNotesModal.getMode() === 'whats-new' &&
+      releaseNotesModal.getActivePendingVersion() === targetVer;
+    if (alreadyShowingSame || openingPendingVersion === targetVer) return;
+
+    openingPendingVersion = targetVer;
+    void releaseNotesModal
+      .open({ mode: 'whats-new', pending })
+      .catch(() => {})
+      .finally(() => {
+        if (openingPendingVersion === targetVer) {
+          openingPendingVersion = '';
+        }
+      });
+  }
+
+  function scheduleWhatsNewAfterTyping(pending, editableEl) {
+    clearDeferredWhatsNew();
+    deferredWhatsNewPending = pending;
+    deferredTypingTarget = editableEl;
+    const flush = () => {
+      const next = deferredWhatsNewPending;
+      clearDeferredWhatsNew();
+      if (!next) return;
+      // 若焦点已切入另一个可编辑输入框（如从输入框 A 点进输入框 B），继续延后而不打断用户输入
+      const stillEditable = getActiveEditableElement();
+      if (stillEditable) {
+        scheduleWhatsNewAfterTyping(next, stillEditable);
+        return;
+      }
+      showWhatsNewModalNow(next);
+    };
+    const armTimer = (delayMs) => {
+      if (deferredWhatsNewTimer) clearTimeout(deferredWhatsNewTimer);
+      deferredWhatsNewTimer = setTimeout(flush, delayMs);
+      if (deferredWhatsNewTimer && typeof deferredWhatsNewTimer.unref === 'function') {
+        deferredWhatsNewTimer.unref();
+      }
+    };
+    // blur 回调发生在鼠标 mousedown 同步栈内，严禁直接 showModal()（会被紧随其后的 mouseup/click 误触遮罩关闭）；延后 150ms 待本次点击/键盘手势彻底结束再弹出
+    deferredTypingBlurHandler = () => {
+      armTimer(150);
+    };
+    deferredTypingInputHandler = () => {
+      armTimer(2500);
+    };
+    if (editableEl && typeof editableEl.addEventListener === 'function') {
+      editableEl.addEventListener('blur', deferredTypingBlurHandler);
+      editableEl.addEventListener('keydown', deferredTypingInputHandler);
+    }
+    armTimer(2500);
+  }
 
   const releaseNotesModal = createReleaseNotesModalController({
     rootAttr: ROOT_ATTR,
@@ -162,7 +267,7 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
           }
         })
         .catch(() => {}),
-    onOpenExternalUrl: (url) => native.callHost('panel.openExternalUrl', { url }).catch(() => {})
+    onOpenExternalUrl: (url) => native.callHost('panel.openExternalUrl', { url })
   });
 
   function appendAstNode(parent, node, doc, inSvg) {
@@ -471,18 +576,17 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
         releaseNotesModal.getActivePendingVersion() === targetVer;
       if (alreadyShowingSame || openingPendingVersion === targetVer) return;
 
-      openingPendingVersion = targetVer;
-      void releaseNotesModal
-        .open({ mode: 'whats-new', pending })
-        .catch(() => {})
-        .finally(() => {
-          if (openingPendingVersion === targetVer) {
-            openingPendingVersion = '';
-          }
-        });
+      const editable = getActiveEditableElement();
+      if (editable) {
+        scheduleWhatsNewAfterTyping(pending, editable);
+        return;
+      }
+      clearDeferredWhatsNew();
+      showWhatsNewModalNow(pending);
       return;
     }
 
+    clearDeferredWhatsNew();
     if (releaseNotesModal.isOpen() && releaseNotesModal.getMode() === 'whats-new') {
       releaseNotesModal.close({ skipAck: true });
     }
@@ -1082,6 +1186,7 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
     }
 
     closeFallbackOverlay();
+    clearDeferredWhatsNew();
     releaseNotesModal.dispose();
 
     if (typeof unsubHostEvents === 'function') {

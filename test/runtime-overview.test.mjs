@@ -186,8 +186,20 @@ test('runtime-overview: buildCapabilitiesSnapshot 读取真实插件规则、技
     true
   );
 
+  const onlyLegacyThreeOff = cloneDefaults();
+  onlyLegacyThreeOff.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
+  onlyLegacyThreeOff.modules.quotaGuard.liveVerification.stopGateEnabled = false;
+  onlyLegacyThreeOff.modules.quotaGuard.sessionRelay.enabled = false;
+  assert.equal(
+    buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: onlyLegacyThreeOff }).hooks.find((h) => h.event === 'Stop').active,
+    true,
+    '保留 requireBlueprintGate 或 dailyReview.stopGateEnabled 时 Stop 仍须显示激活'
+  );
+
   const stopOffSettings = cloneDefaults();
+  stopOffSettings.modules.quotaGuard.swarmWorkflow.requireBlueprintGate = false;
   stopOffSettings.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
+  stopOffSettings.modules.quotaGuard.dailyReview.stopGateEnabled = false;
   stopOffSettings.modules.quotaGuard.liveVerification.stopGateEnabled = false;
   stopOffSettings.modules.quotaGuard.sessionRelay.enabled = false;
   const stopOffCap = buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: stopOffSettings });

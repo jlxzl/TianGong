@@ -15,6 +15,7 @@ import {
 } from '../../core/models.mjs';
 import {
   getConversationHierarchy,
+  getSwarmChildren,
   isSwarmSystemRoleName,
   MONITOR_NAME_REGEX,
   readLatestGeneration,
@@ -24,6 +25,7 @@ import {
 import { appendEvent } from '../../core/events.mjs';
 import { recordLightweightRoute } from '../../core/routing-stats.mjs';
 import { evaluateBlueprintPreToolSpawnGate } from './blueprint-guard.mjs';
+import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
 import { evaluateRelayPreToolSpawnGate } from './relay-guard.mjs';
 import {
   buildThirdPartyWindDownReason,
@@ -534,6 +536,34 @@ export function handlePreToolUse(payload, ctx) {
 
   if (toolName === 'run_workflow') {
     return handleRunWorkflow(payload, args, ctx);
+  }
+
+  if (toolName === 'run_command') {
+    const cmdText = String(args.CommandLine ?? args.command ?? args.cmd ?? '');
+    if (!isGitCommitCommand(cmdText)) return {};
+    const { dataDir, appDataDir, now } = ctx;
+    const conversationId = String(payload.conversationId || '');
+    let cachedHierarchy = null;
+    const getHierarchy = () => {
+      if (!cachedHierarchy) {
+        cachedHierarchy = getConversationHierarchy(conversationId, {
+          appDataDir,
+          resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
+        });
+      }
+      return cachedHierarchy;
+    };
+    let cachedChildren = null;
+    const getChildren = () => {
+      if (!cachedChildren) {
+        const customSubagentNames = getCustomSubagentTypes([conversationId], { dataDir, now });
+        cachedChildren = getSwarmChildren(conversationId, { appDataDir, customSubagentNames });
+      }
+      return cachedChildren;
+    };
+    const commitDeny = evaluateDailyReviewCommitGate(payload, args, ctx, { getHierarchy, getChildren });
+    if (commitDeny) return commitDeny;
+    return {};
   }
 
   return {};

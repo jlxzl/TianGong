@@ -123,6 +123,25 @@ export function getLiveVerificationMode(settings) {
 }
 
 /**
+ * 获取日常代码审查护卫当前生效模式：
+ * - 'default'：默认开启且双出口（git commit 闸 + Stop 闸）均生效（静默）
+ * - 'commit_only'：仅开启 git commit 门禁，关闭 Stop 兜底门禁
+ * - 'stop_only'：仅开启 Stop 兜底门禁，关闭 git commit 门禁
+ * - 'guidance_only'：仅保留规范引导，双门禁均关闭
+ * - 'off'：已关闭日常代码审查护卫
+ */
+export function getDailyReviewMode(settings) {
+  const dr = settings?.modules?.quotaGuard?.dailyReview;
+  if (dr?.enabled === false) return 'off';
+  const commitOn = dr?.commitGateEnabled !== false;
+  const stopOn = dr?.stopGateEnabled !== false;
+  if (commitOn && stopOn) return 'default';
+  if (commitOn && !stopOn) return 'commit_only';
+  if (!commitOn && stopOn) return 'stop_only';
+  return 'guidance_only';
+}
+
+/**
  * 格式化精简版「天工 Swarm 实时配置表」（用于 PreInvocation 按需注入与 PreToolUse 显式模型门禁兜底）
  */
 export function formatSwarmRoleTableText(settings) {
@@ -152,6 +171,26 @@ export function formatLiveVerificationOverrideText(settings) {
 }
 
 /**
+ * 格式化日常代码审查护卫非默认态覆写声明（默认开启双出口态返回空字符串，保持普通单会话零注入静默）
+ */
+export function formatDailyReviewOverrideText(settings) {
+  const mode = getDailyReviewMode(settings);
+  if (mode === 'off') {
+    return '【天工实时覆写】日常代码审查护卫: 关闭（已跳过非 Swarm 中大型改动提交前与 Stop 独立审查门禁）。';
+  }
+  if (mode === 'guidance_only') {
+    return '【天工实时覆写】日常代码审查护卫: 仅规范引导（已关闭 git commit 与 Stop 拦截门禁；单次跳过 #skip-review）。';
+  }
+  if (mode === 'commit_only') {
+    return '【天工实时覆写】日常代码审查护卫: 仅保留 git commit 审查门禁（已关闭 Stop 兜底门禁；单次跳过 #skip-review）。';
+  }
+  if (mode === 'stop_only') {
+    return '【天工实时覆写】日常代码审查护卫: 仅保留 Stop 兜底审查门禁（已关闭 git commit 拦截；单次跳过 #skip-review）。';
+  }
+  return '';
+}
+
+/**
  * 格式化面向 PreToolUse 门禁的精简配置表（与 Swarm 实时配置表同源）
  */
 export function formatRoleTableText(settings) {
@@ -164,6 +203,7 @@ export function formatRoleTableText(settings) {
 export function formatCapabilitiesInjectPreview(settings) {
   const swarmTable = formatSwarmRoleTableText(settings);
   const overrideText = formatLiveVerificationOverrideText(settings);
+  const dailyReviewOverrideText = formatDailyReviewOverrideText(settings);
   const lines = [
     '# 通道 A：触发 /swarm 或活跃 Swarm 会话时由 PreInvocation 按需注入',
     swarmTable,
@@ -174,6 +214,15 @@ export function formatCapabilitiesInjectPreview(settings) {
     lines.push(overrideText);
   } else {
     lines.push('（当前为默认开启态含 Stop 兜底门禁：普通单会话完全静默、零开局注入；仅关闭时由 PreInvocation 注入 1 行覆写声明）');
+  }
+  lines.push('', '# 通道 C：日常代码审查护卫开关状态（非 Swarm 中大型改动双出口默认开启）');
+  if (dailyReviewOverrideText) {
+    lines.push(dailyReviewOverrideText);
+  } else {
+    const dr = settings?.modules?.quotaGuard?.dailyReview || {};
+    const minFiles = Number(dr.minSubstantiveFiles || 3);
+    const minLines = Number(dr.minChangedLines || 60);
+    lines.push(`（当前为默认开启态：>= ${minFiles} 个实质文件或 >= ${minLines} 行变动时，在 git commit 与 Stop 双出口校验独立审查；普通单会话零开局注入）`);
   }
   return lines.join('\n');
 }
@@ -391,10 +440,11 @@ export function isConversationInWindDown(
   const fiveHour = quotaSnapshot?.fiveHour;
   const weekly = quotaSnapshot?.weekly;
 
-  // 1) 实时新鲜采样检查：Swarm Stop 门禁纳入 5h 与周限额软冻结线，避免与规则 5 禁新派工矛盾
+  // 1) 实时新鲜采样检查：纳入单会话与 Swarm 5h/周限额收尾线，防止自定义高单会话 5h 阈值时与 PreToolUse 禁新派子代理互相死锁
+  const single5h = Number(qg?.quota?.singleSession5hWindDownPct ?? 0) || 0;
   const fiveHourThreshold = includeSoftFreeze
-    ? Math.max(qg.quota.swarm5hSoftFreezePct, qg.quota.swarm5hHardWindDownPct)
-    : qg.quota.swarm5hHardWindDownPct;
+    ? Math.max(single5h, qg.quota.swarm5hSoftFreezePct, qg.quota.swarm5hHardWindDownPct)
+    : Math.max(single5h, qg.quota.swarm5hHardWindDownPct);
   const weeklyThreshold = includeSoftFreeze
     ? Math.max(qg.quota.weeklySoftFreezePct, qg.quota.weeklyWindDownPct)
     : qg.quota.weeklyWindDownPct;

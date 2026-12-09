@@ -8,11 +8,20 @@
  * 4. 多阶段批次感知：新一波实施 worker 晚于历史审查员时重新生效，避免第 2 阶段起失效
  */
 
+import { existsSync } from 'node:fs';
 import { getConversationHierarchy, getSwarmChildren, readQuotaSamples } from '../../core/antigravity-db.mjs';
+import {
+  getActiveBlueprintPhase,
+  getBlueprintBinding,
+  readBlueprint,
+  resolveBlueprintPath,
+  resolveWorkspaceHintFromPayload
+} from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
 import { getCustomSubagentTypes, hasEscapeHatch, isConversationInWindDown } from './helpers.mjs';
 import { evaluateBlueprintStopGate } from './blueprint-guard.mjs';
+import { evaluateDailyReviewStopGate } from './daily-review-guard.mjs';
 import { evaluateLiveVerificationStopGate } from './live-verification-guard.mjs';
 import { evaluateRelayStopGate } from './relay-guard.mjs';
 
@@ -23,9 +32,10 @@ export function handleStop(payload, ctx) {
 
   const blueprintGateEnabled = Boolean(qg.swarmWorkflow?.requireBlueprintGate !== false);
   const reviewGateEnabled = Boolean(qg.swarmWorkflow?.autoReviewLoopEnabled && qg.swarmWorkflow?.stopGateRequireReview);
+  const dailyReviewGateEnabled = Boolean(qg.dailyReview?.enabled !== false && qg.dailyReview?.stopGateEnabled !== false);
   const liveVerifyGateEnabled = Boolean(qg.liveVerification?.enabled !== false && qg.liveVerification?.stopGateEnabled !== false);
   const relayGateEnabled = Boolean(qg.sessionRelay?.enabled);
-  if (!blueprintGateEnabled && !reviewGateEnabled && !liveVerifyGateEnabled && !relayGateEnabled) {
+  if (!blueprintGateEnabled && !reviewGateEnabled && !dailyReviewGateEnabled && !liveVerifyGateEnabled && !relayGateEnabled) {
     return {};
   }
 
@@ -90,11 +100,44 @@ export function handleStop(payload, ctx) {
     }
   }
 
-  // 门禁 1：Swarm 未审查防偷懒兜底
+  // 门禁 1：Swarm 未审查防偷懒兜底（自动豁免已登记的纯调研 research 蓝图，或工程蓝图当前阶段 review 已明确 completed/skipped）
   if (reviewGateEnabled && !hasEscapeHatch(lastUserInput, '#skip-review')) {
+    let exemptedByBlueprint = false;
+    const wsHint = resolveWorkspaceHintFromPayload(payload);
+    const bpBinding = getBlueprintBinding(conversationId, { dataDir, now });
+    if (wsHint || bpBinding) {
+      const bpPath = resolveBlueprintPath(conversationId, {
+        workspaceRoot: wsHint,
+        workspacePaths: payload?.workspacePaths,
+        cwd: payload?.cwd,
+        dataDir,
+        now
+      });
+      const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
+      const isActiveBp = Boolean(bp && (bp.status === 'ready' || bp.status === 'executing'));
+      const belongsToSession = Boolean(
+        isActiveBp && (
+          (bp.activeConversationId && bp.activeConversationId === conversationId) ||
+          (!bp.activeConversationId && bpBinding?.blueprintPath === bpPath)
+        )
+      );
+      if (belongsToSession) {
+        if (bp.kind === 'research') {
+          exemptedByBlueprint = true;
+        } else if (bp.kind === 'engineering') {
+          const activePhase = getActiveBlueprintPhase(bp);
+          const revStatus = activePhase?.stages?.review?.status;
+          if (revStatus === 'completed' || revStatus === 'skipped') {
+            exemptedByBlueprint = true;
+          }
+        }
+      }
+    }
+
     // 查询本会话派出的 Swarm worker（已自动排除内置及运行期登记的自定义子代理）
-    const children = getChildren();
+    const children = exemptedByBlueprint ? null : getChildren();
     if (
+      children &&
       children.hasNonMonitorWorker &&
       children.runningNonMonitorWorkers.length === 0 &&
       !children.hasReviewForLatestBatch
@@ -124,6 +167,15 @@ export function handleStop(payload, ctx) {
           reason
         };
       }
+    }
+  }
+
+  // 门禁 1.5：日常非 Swarm 中大型实质改动独立审查兜底（自动避让活跃 Swarm 会话与在途 worker）
+  if (dailyReviewGateEnabled) {
+    const children = getChildren();
+    if ((children.runningNonMonitorWorkers || []).length === 0) {
+      const dailyReviewStop = evaluateDailyReviewStopGate(payload, ctx, { getHierarchy, getChildren });
+      if (dailyReviewStop) return dailyReviewStop;
     }
   }
 

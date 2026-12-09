@@ -162,7 +162,7 @@ const E2E_OR_LIVE_RE = /\b(?:playwright|cypress|puppeteer|selenium|webdriver|wdi
 
 const NETWORK_OR_LIVE_CMD_RE = /^(?:curl|wget|irm|iwr|invoke-restmethod|invoke-webrequest|http|grpcurl|websocat|nc|ncat)\b|^docker(?:\s+compose)?\s+(?:up|run|exec)\b/i;
 
-function parseToolArgsObject(raw) {
+export function parseToolArgsObject(raw) {
   const unwrapped = unwrapJsonString(raw);
   if (unwrapped && typeof unwrapped === 'object' && !Array.isArray(unwrapped)) {
     return unwrapped;
@@ -184,7 +184,7 @@ function unescapeTruncatedJsonStringPrefix(raw) {
     .replace(/\\\\/g, '\\');
 }
 
-function unwrapString(val) {
+export function unwrapString(val) {
   if (val === null || val === undefined) return '';
   const unwrapped = unwrapJsonString(val);
   if (typeof unwrapped === 'string') {
@@ -199,14 +199,14 @@ function unwrapString(val) {
   return '';
 }
 
-function unwrapBool(val) {
+export function unwrapBool(val) {
   const unwrapped = unwrapJsonString(val);
   if (typeof unwrapped === 'boolean') return unwrapped;
   if (typeof unwrapped === 'string') return unwrapped.trim().toLowerCase() === 'true';
   return false;
 }
 
-function unwrapArray(val) {
+export function unwrapArray(val) {
   const unwrapped = unwrapJsonString(val);
   return Array.isArray(unwrapped) ? unwrapped : [];
 }
@@ -250,7 +250,7 @@ export function isSubstantiveCodePath(rawPath) {
 /**
  * 剥离 PowerShell here-string（@"..."@ / @'...'@）正文，防止提交说明或内嵌多行文本被拆分为伪命令
  */
-function stripHereStrings(commandText) {
+export function stripHereStrings(commandText) {
   return String(commandText || '')
     .replace(/@"[^\r\n]*\r?\n(?:[\s\S]*?\r?\n)?"@/g, '""')
     .replace(/@'[^\r\n]*\r?\n(?:[\s\S]*?\r?\n)?'@/g, "''");
@@ -259,7 +259,7 @@ function stripHereStrings(commandText) {
 /**
  * 按引号外命令分隔符（&& / || / ; / 换行）拆分复合命令行（保留管道 | 作为同段；括号内分号如 for ($i=1; $i -le 6; $i++) 不拆分）
  */
-function splitShellSegments(commandText) {
+export function splitShellSegments(commandText) {
   const src = stripHereStrings(commandText);
   const segments = [];
   let cur = '';
@@ -325,7 +325,7 @@ function splitShellSegments(commandText) {
 /**
  * 按引号外单管道符 | 拆分同一命令段内的流水线阶段
  */
-function splitPipelineStages(segment) {
+export function splitPipelineStages(segment) {
   const src = String(segment || '');
   const stages = [];
   let cur = '';
@@ -401,7 +401,7 @@ function isRelativePathToken(rawPath) {
   return true;
 }
 
-function tokenizeShellArgs(text) {
+export function tokenizeShellArgs(text) {
   const src = String(text || '');
   const tokens = [];
   let cur = '';
@@ -447,7 +447,7 @@ function tokenizeShellArgs(text) {
   return tokens;
 }
 
-function extractFirstProgram(stage) {
+export function extractFirstProgram(stage) {
   const { cleaned, invokedWithCallOp } = stripLeadingShellPrefixes(stage);
   if (!cleaned) return { program: '', rawToken: '', rest: '', cleaned: '', invokedWithCallOp: false };
   const match = /^("([^"]+)"|'([^']+)'|([^\s]+))(?:\s+([\s\S]*))?$/.exec(cleaned);
@@ -1046,7 +1046,7 @@ export function classifyShellCommand(commandText, depth = 0, initialInScratchDir
   return sawBuildOrUnit ? 'build_or_unit' : 'ignored';
 }
 
-function resolveTranscriptPath(payload, { appDataDir } = {}) {
+export function resolveTranscriptPath(payload, { appDataDir } = {}) {
   const direct = String(payload?.transcriptPath || '').trim();
   if (direct && existsSync(direct)) return direct;
 
@@ -1064,7 +1064,7 @@ function resolveTranscriptPath(payload, { appDataDir } = {}) {
   return existsSync(fallback) ? fallback : '';
 }
 
-function readTranscriptTailEntries(filePath, maxBytes = MAX_TRANSCRIPT_TAIL_BYTES) {
+export function readTranscriptTailEntries(filePath, maxBytes = MAX_TRANSCRIPT_TAIL_BYTES) {
   if (!filePath || !existsSync(filePath)) return [];
   let st;
   try {
@@ -1118,7 +1118,7 @@ function readTranscriptTailEntries(filePath, maxBytes = MAX_TRANSCRIPT_TAIL_BYTE
  * 若当前轮中存在 tool_calls 被 compact 版 transcript.jsonl 截断的 PLANNER_RESPONSE，
  * 按需从同目录 transcript_full.jsonl 尾部按 step_index 精准补全，还原完整参数。
  */
-function hydrateTruncatedTurnEntries(entries, transcriptPath) {
+export function hydrateTruncatedTurnEntries(entries, transcriptPath) {
   if (!Array.isArray(entries) || entries.length === 0 || !transcriptPath) return entries;
 
   let lastUserIdx = -1;
@@ -1165,7 +1165,7 @@ function hydrateTruncatedTurnEntries(entries, transcriptPath) {
   });
 }
 
-function extractPathsFromTruncatedEdits(rawEdits, cwd) {
+export function extractPathsFromTruncatedEdits(rawEdits, cwd) {
   if (typeof rawEdits !== 'string' || !rawEdits) return [];
   const out = [];
   const re = /"path"\s*:\s*"((?:\\.|[^"\\])+)"/g;
@@ -1181,7 +1181,7 @@ function extractPathsFromTruncatedEdits(rawEdits, cwd) {
   return out;
 }
 
-function extractAppliedEditPathsFromGeneric(content) {
+export function extractAppliedEditPathsFromGeneric(content) {
   if (typeof content !== 'string' || !content.includes('Applied edits to ')) return [];
   const out = [];
   const lines = content.split(/\r?\n/);

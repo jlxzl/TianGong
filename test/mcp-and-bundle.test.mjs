@@ -261,7 +261,9 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.match(agentsMd, /image-generator/);
   assert.match(agentsMd, /accounts\.google\.com/);
   assert.match(agentsMd, /send_message/);
-  assert.match(agentsMd, /独立只读子代理盲审 diff/);
+  assert.match(agentsMd, /正交对抗只读子代理/);
+  assert.match(agentsMd, /blind|盲审 diff/);
+  assert.match(agentsMd, /docs\/review-checklist\.md/);
   assert.match(agentsMd, /反假完工红线/);
   assert.match(agentsMd, /BLOCKED.*PARTIAL/);
   assert.match(agentsMd, /\.system_generated\/swarm\/plan\.json/);
@@ -293,6 +295,20 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.match(playbook, /150K/);
   assert.match(playbook, /git diff --stat/);
   assert.ok(DEPLOY_FILES.includes('skills/swarm-playbook/SKILL.md'), 'DEPLOY_FILES 必须包含 skills/swarm-playbook/SKILL.md');
+
+  // skills/review/SKILL.md 统一审查技能与 docs/review-checklist.md 项目自检清单门禁
+  const reviewSkillBuf = readFileSync('skills/review/SKILL.md');
+  assert.notDeepEqual([...reviewSkillBuf.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'skills/review/SKILL.md 不能带 UTF-8 BOM');
+  const reviewSkill = reviewSkillBuf.toString('utf8');
+  assert.match(reviewSkill, /^---\r?\nname:\s*review\r?\ndescription:/);
+  assert.equal(/[A-Za-z]:\\Users\\|\/Users\/|\/home\//i.test(reviewSkill), false, 'skills/review/SKILL.md 严禁包含本机绝对路径');
+  assert.match(reviewSkill, /正交对抗/);
+  assert.match(reviewSkill, /docs\/review-checklist\.md/);
+  assert.ok(DEPLOY_FILES.includes('skills/review/SKILL.md'), 'DEPLOY_FILES 必须包含 skills/review/SKILL.md');
+
+  const checklistBuf = readFileSync('docs/review-checklist.md');
+  assert.notDeepEqual([...checklistBuf.subarray(0, 3)], [0xef, 0xbb, 0xbf], 'docs/review-checklist.md 不能带 UTF-8 BOM');
+  assert.equal(/[A-Za-z]:\\Users\\|\/Users\/|\/home\//i.test(checklistBuf.toString('utf8')), false, 'docs/review-checklist.md 严禁包含本机绝对路径');
   assert.ok(DEPLOY_FILES.includes('dist/blueprint-cli.mjs'), 'DEPLOY_FILES 必须包含 dist/blueprint-cli.mjs');
   assert.match(ps1.toString('utf8'), /skills\\swarm-playbook\\SKILL\.md/, 'scripts/install.ps1 必须部署 skills\\swarm-playbook\\SKILL.md');
   assert.match(ps1.toString('utf8'), /dist\\blueprint-cli\.mjs/, 'scripts/install.ps1 必须部署 dist\\blueprint-cli.mjs');

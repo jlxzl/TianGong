@@ -13,7 +13,7 @@ import { readQuotaCycleDetail, readQuotaHistory, readQuotaSamples } from '../cor
 import { readCacheStats, scanCacheTelemetryOnce } from '../core/cache-monitor.mjs';
 import { queryInsightsOverview, scanContextLedgerOnce } from '../core/context-ledger.mjs';
 import { clearEvents, readEvents } from '../core/events.mjs';
-import { readSessionFleet } from '../core/fleet-view.mjs';
+import { readSessionFleetAsync } from '../core/fleet-view.mjs';
 import { getByokStateJsonPath, recordByokStateJsonFile } from '../core/host-byok.mjs';
 import { detectHostHideAccountEmail } from '../core/host-privacy.mjs';
 import {
@@ -76,7 +76,7 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.16.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.17.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const DEFAULT_POLL_INTERVAL_MS = 3500;
@@ -379,6 +379,9 @@ export function createCdpBridge(options = {}) {
     : Date.now();
   const onRequestSelfRestart = typeof options.onRequestSelfRestart === 'function'
     ? options.onRequestSelfRestart
+    : null;
+  const onUpdateStateWritten = typeof options.onUpdateStateWritten === 'function'
+    ? options.onUpdateStateWritten
     : null;
   const cdpActions = {
     configureLaunchers: options.cdpActions?.configureLaunchers || configureLaunchers,
@@ -895,6 +898,7 @@ export function createCdpBridge(options = {}) {
           currentVersion,
           fetcher: updaterFetcher
         });
+        if (onUpdateStateWritten) onUpdateStateWritten();
         void broadcastEvent('update-state-changed', { updateState: state });
         return { result, updateState: state };
       }
@@ -918,12 +922,28 @@ export function createCdpBridge(options = {}) {
           version: targetVersion,
           currentVersion
         });
+        if (onUpdateStateWritten) onUpdateStateWritten();
         void broadcastEvent('update-state-changed', { updateState });
         return { acknowledged: true, updateState };
       }
 
       case 'panel.applyUpdate': {
         const currentVersion = readInstalledVersion(pluginRoot, version);
+        let willSelfRestart = false;
+        let selfRestartTriggered = false;
+        let selfRestartFallbackTimer = null;
+        const scheduleSelfRestart = (delayMs = 120) => {
+          if (!willSelfRestart || selfRestartTriggered || !onRequestSelfRestart) return;
+          selfRestartTriggered = true;
+          if (selfRestartFallbackTimer) {
+            clearTimeout(selfRestartFallbackTimer);
+            selfRestartFallbackTimer = null;
+          }
+          const t = setTimeout(() => {
+            void Promise.resolve(onRequestSelfRestart()).catch(() => {});
+          }, delayMs);
+          if (typeof t.unref === 'function') t.unref();
+        };
         try {
           const outcome = await runUpdateInstall({
             dataDir,
@@ -940,16 +960,34 @@ export function createCdpBridge(options = {}) {
                 return { stopped: 0, skippedBusy: 1 };
               }
               if (onRequestSelfRestart) {
-                const timer = setTimeout(() => {
-                  void Promise.resolve(onRequestSelfRestart()).catch(() => {});
-                }, 450);
-                if (typeof timer.unref === 'function') timer.unref();
+                willSelfRestart = true;
+                // 兜底上限 6s（覆盖 deferRestartMs=350ms + restartFn 5s 网络超时）：既不抢跑 patchRestart 落盘，又防止异常卡死无法重载
+                selfRestartFallbackTimer = setTimeout(() => {
+                  scheduleSelfRestart(0);
+                }, 6000);
+                if (typeof selfRestartFallbackTimer.unref === 'function') selfRestartFallbackTimer.unref();
               }
               return { stopped: 1, skippedBusy: 0 };
             },
+            onAfterRestart: () => {
+              if (onUpdateStateWritten) onUpdateStateWritten();
+              if (willSelfRestart) {
+                scheduleSelfRestart(250);
+              } else {
+                // 开发服务繁忙保留旧 Sidecar 进程时，若延迟 MCP 重启失败写入了 needsManualRefresh=true，立即补推最新状态给前端
+                const latestState = readUpdateState({
+                  dataDir,
+                  currentVersion: readInstalledVersion(pluginRoot, version)
+                });
+                void broadcastEvent('update-state-changed', { updateState: latestState });
+              }
+            },
             deferRestartMs: 350
           });
-          if (outcome?.state) {
+          if (onUpdateStateWritten) onUpdateStateWritten();
+          // 仅在 Sidecar 不自停（如存在活跃开发服务保留旧进程）时立即广播更新弹窗；
+          // 即将自停重启的场景交由重启后的新版 Sidecar 稳定弹出一次，彻底消除 450ms 闪烁重弹
+          if (outcome?.state && !willSelfRestart) {
             void broadcastEvent('update-state-changed', { updateState: outcome.state });
           }
           return {
@@ -963,6 +1001,11 @@ export function createCdpBridge(options = {}) {
             updateState: outcome.state
           };
         } catch (err) {
+          if (selfRestartFallbackTimer) {
+            clearTimeout(selfRestartFallbackTimer);
+            selfRestartFallbackTimer = null;
+          }
+          if (onUpdateStateWritten) onUpdateStateWritten();
           const updateState = readUpdateState({ dataDir, currentVersion });
           return {
             updated: false,
@@ -1299,7 +1342,7 @@ export function createCdpBridge(options = {}) {
         if (typeof params?.conversationId !== 'string' || !params.conversationId.trim()) {
           throw createInvalidParamsError('缺少会话 ID conversationId。');
         }
-        return await readSessionFleet(params.conversationId.trim(), {
+        return await readSessionFleetAsync(params.conversationId.trim(), {
           dataDir,
           appDataDir,
           forceRefresh: Boolean(params?.forceRefresh)

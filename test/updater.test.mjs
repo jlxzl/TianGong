@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { gzipSync } from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 
 import {
@@ -27,6 +28,7 @@ import {
   readUpdateState,
   reconcileReleaseNotesState,
   runBackgroundPollOnce,
+  runUpdateCheck,
   runUpdateInstall,
   triggerMcpRestart
 } from '../src/core/updater.mjs';
@@ -744,6 +746,207 @@ test('release-notes-local: CHANGELOG 多版本解析、离线近期列表、旧�
     const legacyCurrentState = reconcileReleaseNotesState({ dataDir: legacyCurrentData, pluginRoot, currentVersion: '1.0.0', now: 6300 });
     assert.equal(legacyCurrentState.pendingReleaseNotes?.toVersion, '1.0.0');
     assert.equal(legacyCurrentState.pendingReleaseNotes?.notes, 'Legacy checked notes');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('updater v0.17 暗病回归: >512KB CHANGELOG 头部读取、obsoleteFiles 清理与回滚、并发检查锁保护、不兼容大版本退避与 onAfterRestart 时序', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tg-upd-v017-'));
+  const dataDir = join(root, 'data');
+  const pluginRoot = join(root, 'plugin');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(join(pluginRoot, 'dist'), { recursive: true });
+  mkdirSync(join(pluginRoot, 'sidecars', 'native-bridge'), { recursive: true });
+  mkdirSync(join(pluginRoot, 'skills', 'old-skill'), { recursive: true });
+  writeFileSync(join(pluginRoot, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '0.16.0' }), 'utf8');
+  writeFileSync(join(pluginRoot, 'skills', 'old-skill', 'SKILL.md'), 'legacy skill\n', 'utf8');
+
+  try {
+    // 1) CHANGELOG.md 超过 512KB 且含尾标题时仍可正确解析顶部版本（不再返回空）
+    const hugeFiller = '\n## v0.1.0（2026-01-01）\n' + '- 旧记录填充\n'.repeat(60_000);
+    const hugeChangelog = `## v0.17.0（2026-12-09） - 统一代码审查\n\n### 新增与增强\n- 头部可见条目\n${hugeFiller}`;
+    assert.ok(Buffer.byteLength(hugeChangelog, 'utf8') > 600 * 1024);
+    writeFileSync(join(pluginRoot, 'CHANGELOG.md'), hugeChangelog, 'utf8');
+    const recent = readRecentReleaseNotes({ dataDir, pluginRoot, currentVersion: '0.17.0', now: 1000 });
+    assert.ok(recent.entries.length >= 1);
+    assert.equal(recent.entries[0].version, '0.17.0');
+    assert.match(recent.entries[0].body, /头部可见条目/);
+
+    // 2) obsoleteFiles 正常删除旧文件，且若安装中途触发回滚则完整恢复被删除的旧文件
+    const goodBundle = {
+      format: 1,
+      id: 'tiangong',
+      version: '0.17.0',
+      builtAt: new Date().toISOString(),
+      obsoleteFiles: ['skills/old-skill/SKILL.md'],
+      files: REQUIRED_CORE_FILES.map((rel) => {
+        let content = `// ${rel} v0.17.0\n`;
+        if (rel === 'plugin.json') content = JSON.stringify({ name: 'tiangong', version: '0.17.0' });
+        else if (rel.endsWith('.json')) content = JSON.stringify({ ok: true });
+        const buf = Buffer.from(content, 'utf8');
+        return { path: rel, size: buf.length, sha256: sha256Hex(buf), data: buf.toString('base64') };
+      })
+    };
+    const vCheck = validateReleaseBundle(goodBundle, '0.17.0');
+    assert.equal(vCheck.version, '0.17.0');
+    assert.equal(vCheck.files.length, REQUIRED_CORE_FILES.length);
+    const applyRes = applyBundleToPluginDir(goodBundle, pluginRoot);
+    assert.equal(applyRes.version, '0.17.0');
+    assert.equal(applyRes.filesUpdated, REQUIRED_CORE_FILES.length);
+    assert.equal(applyRes.filesRemoved, 1);
+    assert.equal(existsSync(join(pluginRoot, 'skills', 'old-skill', 'SKILL.md')), false);
+
+    // 模拟中途写入失败：必须抛错且 rolledBack === true，既有文件保持完好不损坏
+    const badPluginRoot = join(root, 'plugin-rollback');
+    mkdirSync(join(badPluginRoot, 'skills', 'old-skill'), { recursive: true });
+    writeFileSync(join(badPluginRoot, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '0.16.0' }), 'utf8');
+    writeFileSync(join(badPluginRoot, 'skills', 'old-skill', 'SKILL.md'), 'must-restore\n', 'utf8');
+    let writeCount = 0;
+    assert.throws(
+      () => applyBundleToPluginDir(goodBundle, badPluginRoot, {
+        writeFileFn: (p, buf) => {
+          writeCount += 1;
+          if (writeCount === 3) throw new Error('simulated disk error');
+          writeFileSync(p, buf);
+        }
+      }),
+      (err) => err?.rolledBack === true
+    );
+    assert.equal(readFileSync(join(badPluginRoot, 'skills', 'old-skill', 'SKILL.md'), 'utf8'), 'must-restore\n');
+    assert.equal(JSON.parse(readFileSync(join(badPluginRoot, 'plugin.json'), 'utf8')).version, '0.16.0');
+
+    // 3) 活跃更新锁存在时 runUpdateCheck 不得覆盖 installing 状态
+    writeFileSync(join(dataDir, 'update.lock'), JSON.stringify({ pid: process.pid, ts: Date.now() }), 'utf8');
+    writeFileSync(join(dataDir, 'update-state.json'), JSON.stringify({
+      status: 'installing',
+      currentVersion: '0.16.0',
+      latestVersion: '0.17.0',
+      at: 2000
+    }), 'utf8');
+    const concurrentCheck = await runUpdateCheck({
+      dataDir,
+      pluginRoot,
+      fetcher: async () => { throw new Error('should not fetch while update lock active'); },
+      now: 2100
+    });
+    assert.equal(concurrentCheck.state.status, 'installing');
+    rmSync(join(dataDir, 'update.lock'), { force: true });
+
+    // 3b) TOCTOU 回归：runUpdateCheck 发起网络请求期间，另一进程抢先写入 installing 状态，返回时绝不可覆写
+    const toctouData = join(root, 'toctou-data');
+    mkdirSync(toctouData, { recursive: true });
+    const toctouCheck = await runUpdateCheck({
+      dataDir: toctouData,
+      pluginRoot,
+      fetcher: async (url) => {
+        writeFileSync(join(toctouData, 'update-state.json'), JSON.stringify({
+          status: 'installing',
+          currentVersion: '0.16.0',
+          latestVersion: '0.17.0',
+          at: Date.now()
+        }), 'utf8');
+        return makeMockResponse({ status: 200, url, body: { tag_name: 'v0.17.0', body: 'ok', assets: [] } });
+      },
+      now: 2200
+    });
+    assert.equal(toctouCheck.state.status, 'installing');
+    assert.equal(readUpdateState({ dataDir: toctouData, currentVersion: '0.16.0', now: 2300 }).status, 'installing');
+
+    // 4) 不兼容未来主版本格式 bundle -> 记录 incompatibleVersion 且后台轮询跳过不再无限重下
+    const incompatData = join(root, 'incompat-data');
+    const incompatPlugin = join(root, 'incompat-plugin');
+    mkdirSync(incompatData, { recursive: true });
+    mkdirSync(incompatPlugin, { recursive: true });
+    writeFileSync(join(incompatPlugin, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '0.17.0' }), 'utf8');
+    const badFormatGz = gzipSync(Buffer.from(JSON.stringify({ format: 99, id: 'tiangong', version: '2.0.0', files: [] }), 'utf8'));
+    const badFormatSha = sha256Hex(badFormatGz);
+    const badAsset = releaseBundleFilename('2.0.0');
+    let dlHits = 0;
+    const incompatFetcher = async (url) => {
+      if (url.includes('/releases/latest')) {
+        return makeMockResponse({
+          status: 200,
+          url,
+          body: {
+            tag_name: 'v2.0.0',
+            body: 'Future format',
+            assets: [{ name: badAsset, state: 'uploaded', digest: `sha256:${badFormatSha}` }]
+          }
+        });
+      }
+      dlHits += 1;
+      return makeMockResponse({
+        status: 200,
+        url: 'https://objects.githubusercontent.com/v2',
+        body: badFormatGz
+      });
+    };
+
+    const poll1 = await runBackgroundPollOnce({
+      dataDir: incompatData,
+      pluginRoot: incompatPlugin,
+      fetcher: incompatFetcher,
+      isBusyFn: () => false,
+      now: 1_800_100_000_000
+    });
+    assert.equal(poll1.updated, false);
+    assert.equal(dlHits, 1);
+    assert.equal(readUpdateState({ dataDir: incompatData, currentVersion: '0.17.0', now: 1_800_100_000_000 }).incompatibleVersion, '2.0.0');
+
+    // 7 小时后再次后台轮询发现仍是同一不兼容版本 2.0.0 -> 直接跳过下载
+    const poll2 = await runBackgroundPollOnce({
+      dataDir: incompatData,
+      pluginRoot: incompatPlugin,
+      fetcher: incompatFetcher,
+      isBusyFn: () => false,
+      now: 1_800_100_000_000 + 7 * 3600 * 1000
+    });
+    assert.equal(poll2.reason, 'incompatible_bundle_manual_only');
+    assert.equal(dlHits, 1, '已记录不兼容版本后不得重复下载');
+
+    // 5) onAfterRestart 在 restartFn 完成后触发
+    const orderData = join(root, 'order-data');
+    const orderPlugin = join(root, 'order-plugin');
+    mkdirSync(orderData, { recursive: true });
+    mkdirSync(orderPlugin, { recursive: true });
+    writeFileSync(join(orderPlugin, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '0.16.0' }), 'utf8');
+    const v17Gz = encodeReleaseBundle({ ...goodBundle, obsoleteFiles: [] });
+    const v17Sha = sha256Hex(v17Gz);
+    const v17Asset = releaseBundleFilename('0.17.0');
+    const seq = [];
+    const installRes = await runUpdateInstall({
+      dataDir: orderData,
+      pluginRoot: orderPlugin,
+      fetcher: async (url) => {
+        if (url.includes('/releases/latest')) {
+          return makeMockResponse({
+            status: 200,
+            url,
+            body: {
+              tag_name: 'v0.17.0',
+              body: 'v0.17 notes',
+              assets: [{ name: v17Asset, state: 'uploaded', digest: `sha256:${v17Sha}` }]
+            }
+          });
+        }
+        return makeMockResponse({
+          status: 200,
+          url: 'https://objects.githubusercontent.com/v17',
+          body: v17Gz
+        });
+      },
+      restartFn: async () => {
+        seq.push('restart');
+        return { restarted: true, status: 200 };
+      },
+      onAfterRestart: (info) => {
+        seq.push(`after:${info.restarted}`);
+      },
+      now: 1_800_200_000_000
+    });
+    assert.equal(installRes.updated, true);
+    assert.deepEqual(seq, ['restart', 'after:true']);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

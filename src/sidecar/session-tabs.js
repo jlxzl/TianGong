@@ -5846,8 +5846,18 @@ import {
     return false;
   }
 
+  function hasOpenTopReleaseNotesModal() {
+    if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return false;
+    const host = document.querySelector('[data-tiangong-root="release-notes-modal"]');
+    const dlg = host && host.shadowRoot && typeof host.shadowRoot.querySelector === 'function'
+      ? host.shadowRoot.querySelector('dialog')
+      : null;
+    return Boolean(dlg && (dlg.open || (typeof dlg.hasAttribute === 'function' && dlg.hasAttribute('open'))));
+  }
+
   function onDocumentKeyDown(event) {
     if (disposed || !event) return;
+    if (hasOpenTopReleaseNotesModal()) return;
     if (event.key === 'Escape') {
       if (handleEscapeKey(event)) {
         if (typeof event.preventDefault === 'function') event.preventDefault();
@@ -5870,6 +5880,7 @@ import {
 
   function onWindowKeyDown(event) {
     if (disposed || !event || event.key !== 'Escape') return;
+    if (hasOpenTopReleaseNotesModal()) return;
     handleEscapeKey(event);
   }
 

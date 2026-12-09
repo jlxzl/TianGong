@@ -18,7 +18,7 @@
             <h1>
               <span>天工</span>
               <span class="brand-sub">TianGong</span>
-              <button type="button" id="header-version" class="version-pill header-version-pill" title="查看版本与更新状态">v__TIANGONG_VERSION__</button>
+              <button type="button" id="header-version" class="version-pill header-version-pill" title="查看版本与更新说明">v__TIANGONG_VERSION__</button>
             </h1>
           </div>
         </div>
@@ -910,6 +910,55 @@
                               <span class="hint">修改实质源码后若未运行、仅跑构建/单测或仅跑临时目录次级脚手架即拟收尾，自动拦截 1 次促其升级真实入口实测或补充重点风险披露（纯问答/文档/子会话/定时自动化/低配额自动豁免，逃生口 <code>#skip-verify</code>）</span>
                             </div>
                             <input id="live-verify-stop-gate" name="liveVerification.stopGateEnabled" type="checkbox" switch>
+                          </div>
+                        </div>
+                      </fieldset>
+
+                      <!-- 日常代码审查护卫（非 Swarm） -->
+                      <fieldset class="card card-wide" id="fs-daily-review">
+                        <legend>日常代码审查护卫（非 Swarm）</legend>
+
+                        <div class="workflow-grid">
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="daily-review-enabled">启用非 Swarm 中大型实质改动独立审查护卫</label>
+                              <span class="hint">默认开启且普通单会话零开局注入；单轮改动达到阈值时须按 <code>/review</code> 技能派出独立只读审查子代理（自动避让活跃 Swarm、纯文档/纯单测、子会话、定时自动化与低配额保护区，逃生口 <code>#skip-review</code>）</span>
+                            </div>
+                            <input id="daily-review-enabled" name="dailyReview.enabled" type="checkbox" switch>
+                          </div>
+
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="daily-review-commit-gate">启用 <code>git commit</code> 提交前独立审查硬闸</label>
+                              <span class="hint">仅在 <code>run_command</code> 实际执行 <code>git commit</code> 时校验本轮实质改动是否已完成独立盲审（非提交命令零文件 IO 短路）</span>
+                            </div>
+                            <input id="daily-review-commit-gate" name="dailyReview.commitGateEnabled" type="checkbox" switch>
+                          </div>
+
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="daily-review-stop-gate">启用 <code>Stop</code> 最终收尾独立审查兜底门禁</label>
+                              <span class="hint">覆盖改完代码不提交直接回复收尾的场景；审后仅对已审文件做小范围定点修复自动放行，不死循环</span>
+                            </div>
+                            <input id="daily-review-stop-gate" name="dailyReview.stopGateEnabled" type="checkbox" switch>
+                          </div>
+                        </div>
+
+                        <div class="numeric-grid">
+                          <div class="field-col">
+                            <label for="daily-review-min-files">触发阈值：实质文件数 (个，1–50)</label>
+                            <input id="daily-review-min-files" name="dailyReview.minSubstantiveFiles" type="number" min="1" max="50" step="1" inputmode="numeric" aria-describedby="daily-review-min-files-hint">
+                            <span id="daily-review-min-files-hint" class="hint">默认 3 个：与下方行数阈值取「或」关系，排除纯文档、图片、锁文件与纯测试文件</span>
+                          </div>
+                          <div class="field-col">
+                            <label for="daily-review-min-lines">触发阈值：估算改动行数 (行，10–5000)</label>
+                            <input id="daily-review-min-lines" name="dailyReview.minChangedLines" type="number" min="10" max="5000" step="1" inputmode="numeric" aria-describedby="daily-review-min-lines-hint">
+                            <span id="daily-review-min-lines-hint" class="hint">默认 60 行：单文件大改达到该行数亦触发独立盲审，同时作为审后定向小修放行上限</span>
+                          </div>
+                          <div class="field-col">
+                            <label for="daily-review-max-intercepts">同批次最大拦截次数 (次，1–5)</label>
+                            <input id="daily-review-max-intercepts" name="dailyReview.maxInterceptsPerBatch" type="number" min="1" max="5" step="1" inputmode="numeric" aria-describedby="daily-review-max-intercepts-hint">
+                            <span id="daily-review-max-intercepts-hint" class="hint">默认 2 次：防首次敷衍绕过，达到上限后自动 Fail-Open 放行不锁死</span>
                           </div>
                         </div>
                       </fieldset>

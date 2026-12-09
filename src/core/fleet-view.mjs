@@ -32,6 +32,7 @@ import {
 import {
   BLUEPRINT_STAGES,
   checkBlueprintWorkspaceScope,
+  checkBlueprintWorkspaceScopeAsync,
   getActiveBlueprintPhase,
   getIncompleteBlueprintGates,
   readBlueprint,
@@ -1671,10 +1672,12 @@ function enforceFleetResponseBudget(payload, maxResponseBytes) {
   return payload;
 }
 
+const blueprintScopeMetaBySnapshot = new WeakMap();
+
 /**
  * 读取指定会话的完整多 Agent 家族视图（支持从家族树任意节点锚定、15s TTL 缓存与 4MB 响应守卫，全链路 Fail-Open）
  */
-function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now }) {
+function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now, skipSyncGitScope = false }) {
   try {
     let workspaceRoot = '';
     const uris = Array.isArray(rootRow?.workspaceUris) ? rootRow.workspaceUris : [];
@@ -1692,15 +1695,19 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now }) {
 
     const activePhase = getActiveBlueprintPhase(bp);
     const incompleteGates = getIncompleteBlueprintGates(bp).map((g) => g.stage);
+    const shouldAuditScope = Boolean(
+      bp.kind === 'engineering' && activePhase && bp.status !== 'completed' && bp.status !== 'abandoned'
+    );
 
     let scopeAudit = null;
-    if (bp.kind === 'engineering' && activePhase && bp.status !== 'completed' && bp.status !== 'abandoned') {
+    if (shouldAuditScope && !skipSyncGitScope) {
       try {
         const res = checkBlueprintWorkspaceScope({
           workspaceRoot: bp.workspaceRoot || workspaceRoot,
           blueprintPath: bpPath,
           conversationId: rootId,
           phaseId: activePhase.id,
+          baseCommit: activePhase.baselineCommit || '',
           dataDir,
           now
         });
@@ -1739,7 +1746,7 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now }) {
       };
     });
 
-    return {
+    const snapshot = {
       id: bp.id,
       kind: bp.kind,
       status: bp.status,
@@ -1754,6 +1761,16 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now }) {
       scopeAudit,
       phases
     };
+    if (shouldAuditScope && skipSyncGitScope) {
+      blueprintScopeMetaBySnapshot.set(snapshot, {
+        workspaceRoot: bp.workspaceRoot || workspaceRoot,
+        blueprintPath: bpPath,
+        conversationId: rootId,
+        phaseId: activePhase.id,
+        baseCommit: activePhase.baselineCommit || ''
+      });
+    }
+    return snapshot;
   } catch {
     return null;
   }
@@ -1767,7 +1784,9 @@ export function readSessionFleet(
     forceRefresh = false,
     now = Date.now(),
     maxMessages,
-    maxResponseBytes
+    maxResponseBytes,
+    skipSyncGitScope = false,
+    skipCacheWrite = false
   } = {}
 ) {
   if (!isSafeConversationId(conversationId)) {
@@ -2021,7 +2040,11 @@ export function readSessionFleet(
     const swimlanes = buildFleetSwimlanes(members, safeNow);
     const anyDataTruncated = Boolean(messagesTruncated || members.some((m) => m.dataTruncated));
     const summary = buildFleetSummary(members, memberMetaById, anyDataTruncated);
-    const blueprint = buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, now: safeNow });
+    const blueprint = buildFleetBlueprintSnapshot(rootId, rootRow, {
+      dataDir,
+      now: safeNow,
+      skipSyncGitScope
+    });
 
     const payload = {
       schemaVersion: INSIGHTS_SCHEMA_VERSION,
@@ -2041,9 +2064,96 @@ export function readSessionFleet(
     };
 
     enforceFleetResponseBudget(payload, effectiveMaxBytes);
-    setFleetCacheEntry(cacheKey, payload, safeNow);
+    if (!skipCacheWrite) {
+      setFleetCacheEntry(cacheKey, payload, safeNow);
+    }
     return payload;
   } catch {
     return createEmptyFleetResponse(anchorId, anchorId);
   }
+}
+
+/**
+ * 异步版多 Agent 家族视图读取（Sidecar RPC 专用：使用异步 git 范围巡检，绝不阻塞主事件循环）
+ */
+export async function readSessionFleetAsync(
+  conversationId,
+  {
+    dataDir,
+    appDataDir,
+    forceRefresh = false,
+    now = Date.now(),
+    maxMessages,
+    maxResponseBytes
+  } = {}
+) {
+  if (!isSafeConversationId(conversationId)) {
+    const rawId = typeof conversationId === 'string' ? conversationId.trim() : '';
+    return createEmptyFleetResponse(rawId, rawId);
+  }
+  const safeNow = Number.isFinite(Number(now)) && Number(now) > 0 ? Number(now) : Date.now();
+  const effectiveMaxMessages = Number.isInteger(maxMessages) && maxMessages > 0
+    ? Math.min(HARD_MAX_FLEET_MESSAGES, maxMessages)
+    : DEFAULT_FLEET_MESSAGES;
+  const effectiveMaxBytes = Number.isFinite(Number(maxResponseBytes)) && Number(maxResponseBytes) >= 1024
+    ? Math.floor(Number(maxResponseBytes))
+    : DEFAULT_MAX_FLEET_RESPONSE_BYTES;
+
+  const cacheKey = buildFleetCacheKey(conversationId, {
+    dataDir,
+    appDataDir,
+    maxMessages: effectiveMaxMessages,
+    maxResponseBytes: effectiveMaxBytes
+  });
+  if (!forceRefresh) {
+    const cached = getFleetCacheEntry(cacheKey, safeNow);
+    if (cached) return cached;
+  }
+
+  const payload = readSessionFleet(conversationId, {
+    dataDir,
+    appDataDir,
+    forceRefresh: true,
+    now: safeNow,
+    maxMessages: effectiveMaxMessages,
+    maxResponseBytes: effectiveMaxBytes,
+    skipSyncGitScope: true,
+    skipCacheWrite: true
+  });
+
+  if (payload?.found) {
+    if (payload.blueprint) {
+      const meta = blueprintScopeMetaBySnapshot.get(payload.blueprint);
+      if (meta) {
+        try {
+          const res = await checkBlueprintWorkspaceScopeAsync({
+            workspaceRoot: meta.workspaceRoot,
+            blueprintPath: meta.blueprintPath,
+            conversationId: meta.conversationId,
+            phaseId: meta.phaseId,
+            baseCommit: meta.baseCommit,
+            forceRefresh,
+            dataDir,
+            now: safeNow
+          });
+          if (res?.ok) {
+            payload.blueprint.scopeAudit = {
+              phaseId: res.phaseId,
+              totalChanged: res.totalChanged,
+              inScopeCount: res.inScope.length,
+              outOfScopeCount: res.outOfScope.length,
+              outOfScope: res.outOfScope.slice(0, 8)
+            };
+          }
+        } catch {
+          // 异步范围巡检 Fail-Open
+        }
+        blueprintScopeMetaBySnapshot.delete(payload.blueprint);
+      }
+    }
+    enforceFleetResponseBudget(payload, effectiveMaxBytes);
+    setFleetCacheEntry(cacheKey, payload, safeNow);
+  }
+
+  return payload;
 }

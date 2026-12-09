@@ -10,16 +10,18 @@ import {
   advanceBlueprintStage,
   approveBlueprint,
   checkBlueprintWorkspaceScope,
+  checkBlueprintWorkspaceScopeAsync,
   checkWriteScopesConflict,
   closeBlueprint,
   initBlueprint,
   matchPathToScopes,
   readBlueprint,
+  resolveBlueprintPath,
   scopesOverlap,
   validateBlueprint
 } from '../src/core/blueprint.mjs';
-import { readRelayState } from '../src/core/relay.mjs';
-import { readSessionFleet } from '../src/core/fleet-view.mjs';
+import { markRelayStageCompleted, readRelayState, updateRelayState } from '../src/core/relay.mjs';
+import { readSessionFleet, readSessionFleetAsync } from '../src/core/fleet-view.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import { runBlueprintCli } from '../src/cli/blueprint-cli.mjs';
@@ -62,11 +64,16 @@ function createBlueprintFixtureEnv() {
     },
     setConvGen(convId, { modelName = 'gemini-4-neon-xhigh', ctxTokens = 100_000, lastRequestMs = Date.now() }) {
       const db = new DatabaseSync(join(appDataDir, 'conversations', `${convId}.db`));
-      db.exec('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, metadata BLOB);');
+      db.exec('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);');
       db.exec('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, metadata BLOB);');
-      const genBlob = buildGenMetadataBlob({ modelName, inputTokens: ctxTokens, cacheReadTokens: 0 });
-      const stepBlob = buildStepMetadataBlob({ createdMs: lastRequestMs });
-      db.prepare('INSERT OR REPLACE INTO gen_metadata (idx, metadata) VALUES (1, ?)').run(genBlob);
+      const genBlob = buildGenMetadataBlob({
+        modelName,
+        inputTokens: Math.min(10000, ctxTokens),
+        cacheReadTokens: Math.max(0, ctxTokens - 10000),
+        stepIndex: 1
+      });
+      const stepBlob = buildStepMetadataBlob(lastRequestMs);
+      db.prepare('INSERT OR REPLACE INTO gen_metadata (idx, data) VALUES (1, ?)').run(genBlob);
       db.prepare('INSERT OR REPLACE INTO steps (idx, metadata) VALUES (1, ?)').run(stepBlob);
       db.close();
     },
@@ -633,6 +640,256 @@ test('blueprint 盲审回归(Major-1..4 & Minor-1..5): 分段 glob、Wave0 in_pr
     assert.equal(newRelay.enabled, true);
     assert.equal(newRelay.activeConversationId, conv2);
     assert.deepEqual(newRelay.stages.map((s) => s.id), ['N1', 'N2']);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免Gate1、P2半途不误杀、多工作区优先绑定、batch tasks校验与异步范围检查', async () => {
+  const env = createBlueprintFixtureEnv();
+  const now = 1_766_200_000_000;
+  try {
+    // 1) 空 activeConversationId 的蓝图不得通配误拦同仓库无关普通单会话（Stop Gate 0）
+    const convInitEmpty = 'c-bp-unbound';
+    env.addConv(convInitEmpty);
+    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
+    const bpEmpty = initBlueprint(makeSampleEngineeringBlueprint(), {
+      workspaceRoot: env.workspaceRoot,
+      conversationId: '', // 模拟 CLI 无环境变量直接 init
+      dataDir: env.dataDir,
+      now
+    });
+    assert.equal(bpEmpty.ok, true);
+    advanceBlueprintStage({
+      workspaceRoot: env.workspaceRoot,
+      conversationId: '',
+      phaseId: 'P1',
+      stage: 'freeze',
+      status: 'completed',
+      dataDir: env.dataDir,
+      now: now + 5
+    });
+    const unrelatedStop = dispatchHookEvent('Stop', {
+      conversationId: convInitEmpty,
+      workspacePaths: [env.workspaceRoot],
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      executionNum: 0,
+      lastUserInput: '普通问答'
+    }, { ...env, now: now + 10 });
+    assert.deepEqual(unrelatedStop, {}, '未绑定空 activeConversationId 蓝图的普通会话不得被 Stop 门禁 0 误拦');
+
+    // 2) research 多 Phase 蓝图绝不自动初始化 relay，且 Stop Gate 1（stop_require_review_loop）自动豁免 research 蓝图
+    const convResearch = 'c-bp-research';
+    env.addConv(convResearch);
+    const wsRes = join(env.root, 'ws-research');
+    mkdirSync(wsRes, { recursive: true });
+    const resInit = initBlueprint({
+      kind: 'research',
+      projectTitle: '纯调研蓝图',
+      goal: '跨模块代码梳理',
+      phases: [
+        { id: 'R1', title: '调研一' },
+        { id: 'R2', title: '调研二' }
+      ]
+    }, { workspaceRoot: wsRes, conversationId: convResearch, dataDir: env.dataDir, now: now + 20 });
+    assert.equal(resInit.ok, true);
+    assert.equal(resInit.relayLinked, false, 'research 蓝图不得自动联动接力');
+    assert.equal(existsSync(join(wsRes, '.claude', 'relay-state.json')), false);
+
+    // 模拟该 research 会话派出了非 monitor worker 后收尾 -> Stop Gate 1 不误拦要求代码审查
+    env.addConv('w-research-1', 'research-worker', convResearch);
+    const researchStop = dispatchHookEvent('Stop', {
+      conversationId: convResearch,
+      workspacePaths: [wsRes],
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      executionNum: 0,
+      lastUserInput: '汇总调研报告'
+    }, { ...env, now: now + 30 });
+    assert.deepEqual(researchStop, {}, 'research 蓝图须豁免 Stop Gate 1 未审查拦截');
+
+    // 3) 多工作区场景：绑定路径优先于 workspacePaths[0]
+    const wsOther = join(env.root, 'ws-other');
+    mkdirSync(wsOther, { recursive: true });
+    const resolvedForResearch = resolveBlueprintPath(convResearch, {
+      workspacePaths: [env.workspaceRoot, wsRes],
+      dataDir: env.dataDir,
+      now: now + 35
+    });
+    assert.equal(resolvedForResearch, resInit.blueprintPath, '多工作区必须优先解析当前会话绑定蓝图而非列表首仓库');
+
+    // 4) 工程蓝图：P1 完成后在热缓存中推进 P2 Wave 2（build=in_progress）即使上下文 310K 也不得被接力硬闸半途误杀；
+    // 且 verifier/final-audit 放行，同会话重 init 保留 hops 历史，markRelayStageCompleted 反向同步蓝图
+    const wsEng = join(env.root, 'ws-eng2');
+    mkdirSync(wsEng, { recursive: true });
+    const convEng = 'c-bp-eng2';
+    env.addConv(convEng);
+    env.setConvGen(convEng, { ctxTokens: 310_000, lastRequestMs: now });
+    const twoPhaseBp = makeSampleEngineeringBlueprint({
+      phases: [
+        makeSampleEngineeringBlueprint().phases[0],
+        {
+          id: 'P2',
+          title: '第二阶段扩展',
+          status: 'pending',
+          stages: {
+            freeze: { status: 'skipped', sharedFiles: [], contracts: [] },
+            build: { waves: [{ id: 'W1', slices: [{ id: 'P2-S1', owner: 'worker-c', writeScopes: ['src/mod-c/**'], verifyCmd: 'npm test' }] }] },
+            review: { strategy: 'single', invariants: ['无回归'] },
+            verify: { mode: 'live', entryPoints: ['npm test'], scenarios: ['P2主流程'] },
+            land: { regressionCmd: 'npm test', commitStrategy: '阶段提交' }
+          }
+        }
+      ]
+    });
+    const engBp = initBlueprint(twoPhaseBp, {
+      workspaceRoot: wsEng,
+      conversationId: convEng,
+      dataDir: env.dataDir,
+      now: now + 40
+    });
+    assert.equal(engBp.ok, true);
+    assert.equal(engBp.relayLinked, true);
+
+    // 外来会话尝试直接复用 convEng 的蓝图 -> PreToolUse 拦截要求重新 init
+    const convForeign = 'c-bp-foreign';
+    env.addConv(convForeign);
+    const foreignDeny = dispatchHookEvent('PreToolUse', {
+      conversationId: convForeign,
+      workspacePaths: [wsEng],
+      lastUserInput: '/swarm 新任务',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-a', model: 'gemini-4-hydrogen-xhigh', brief: 'x' } }
+    }, { ...env, now: now + 45 });
+    assert.equal(foreignDeny.decision, 'deny');
+    assert.match(foreignDeny.reason, /归属其他会话/);
+
+    // 模拟接力链已有 1 棒历史，再重新 init 调整阶段 -> 增量合并不得清零 hopCount/hops
+    const relayPath = join(wsEng, '.claude', 'relay-state.json');
+    updateRelayState(relayPath, (cur) => {
+      cur.hopCount = 1;
+      cur.hops = [{ hopIndex: 1, fromConversationId: 'c-prev', toConversationId: convEng, stageId: 'P1', baselineCommit: 'abc', model: 'm', spawnedAt: now }];
+      return cur;
+    });
+    const reInitMerge = initBlueprint({
+      ...twoPhaseBp,
+      projectTitle: '增量调整项目',
+      phases: [
+        ...twoPhaseBp.phases,
+        {
+          id: 'P3',
+          title: '第三阶段',
+          status: 'pending',
+          stages: {
+            freeze: { status: 'skipped', sharedFiles: [], contracts: [] },
+            build: { waves: [{ id: 'W1', slices: [{ id: 'P3-S1', owner: 'worker-p3', writeScopes: ['src/p3.mjs'], verifyCmd: 'npm test' }] }] },
+            review: { strategy: 'single', invariants: ['无回归'] },
+            verify: { mode: 'live', entryPoints: ['npm test'], scenarios: ['主流程'] },
+            land: { regressionCmd: 'npm test', commitStrategy: '阶段提交' }
+          }
+        }
+      ]
+    }, { workspaceRoot: wsEng, conversationId: convEng, dataDir: env.dataDir, now: now + 50 });
+    assert.equal(reInitMerge.ok, true);
+    const mergedRelay = readRelayState(relayPath);
+    assert.equal(mergedRelay.hopCount, 1, '同活跃链重 init 不得清零 hopCount');
+    assert.equal(mergedRelay.hops.length, 1, '同活跃链重 init 不得清零 hops');
+    assert.deepEqual(mergedRelay.stages.map((s) => s.id), ['P1', 'P2', 'P3']);
+
+    // 通过 markRelayStageCompleted 反向同步 P1 的蓝图 land=completed
+    markRelayStageCompleted({
+      workspaceRoot: wsEng,
+      stageId: 'P1',
+      baselineCommit: 'deadbeef',
+      summary: 'relay 侧收口 P1',
+      conversationId: convEng,
+      dataDir: env.dataDir,
+      now: now + 60
+    });
+    const syncedBp = readBlueprint(engBp.blueprintPath);
+    assert.equal(syncedBp.phases[0].stages.land.status, 'completed');
+    assert.equal(syncedBp.phases[0].status, 'completed');
+    assert.equal(syncedBp.phases[1].status, 'in_progress');
+
+    // 此时处于 P1->P2 边界（P2 尚未开始）且 ctx=310K -> 接力硬闸应拦截新开实施 worker，但放行 verifier/final-audit
+    const boundaryDeny = dispatchHookEvent('PreToolUse', {
+      conversationId: convEng,
+      workspacePaths: [wsEng],
+      lastUserInput: '继续 P2',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-c', model: 'gemini-4-hydrogen-xhigh', brief: '开 P2' } }
+    }, { ...env, now: now + 70 });
+    assert.equal(boundaryDeny.decision, 'deny');
+    assert.match(boundaryDeny.reason, /接力换棒硬闸/);
+    assert.match(boundaryDeny.reason, /--conversation/);
+
+    const verifierPass = dispatchHookEvent('PreToolUse', {
+      conversationId: convEng,
+      workspacePaths: [wsEng],
+      lastUserInput: '收尾验证',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'final-audit-l1', model: 'gemini-4-neon-xhigh', brief: '终审' } }
+    }, { ...env, now: now + 72 });
+    assert.deepEqual(verifierPass, { decision: 'allow' });
+
+    // 一旦 P2 已进入 build=in_progress（热缓存推进 P2 Wave 2），未撞压缩时接力硬闸绝不半途误杀
+    advanceBlueprintStage({
+      workspaceRoot: wsEng,
+      conversationId: convEng,
+      phaseId: 'P2',
+      stage: 'build',
+      status: 'in_progress',
+      dataDir: env.dataDir,
+      now: now + 75
+    });
+    const midPhasePass = dispatchHookEvent('PreToolUse', {
+      conversationId: convEng,
+      workspacePaths: [wsEng],
+      lastUserInput: '派发 P2 Wave 2',
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-c', model: 'gemini-4-hydrogen-xhigh', brief: 'P2 W2' } }
+    }, { ...env, now: now + 80 });
+    assert.deepEqual(midPhasePass, { decision: 'allow' }, 'P2 已开始实施且未撞压缩时不得误杀同阶段后续波次');
+
+    // 5) 异步范围巡检 checkBlueprintWorkspaceScopeAsync & readSessionFleetAsync 正常回填 scopeAudit
+    const asyncScope = await checkBlueprintWorkspaceScopeAsync({
+      workspaceRoot: wsEng,
+      blueprintPath: engBp.blueprintPath,
+      conversationId: convEng,
+      phaseId: 'P2',
+      dataDir: env.dataDir,
+      now: now + 90,
+      gitChangedFilesAsyncFn: async () => ['src/mod-c/index.mjs', 'src/outside.mjs']
+    });
+    assert.equal(asyncScope.ok, true);
+    assert.deepEqual(asyncScope.inScope, ['src/mod-c/index.mjs']);
+    assert.deepEqual(asyncScope.outOfScope, ['src/outside.mjs']);
+
+    const fleetAsync = await readSessionFleetAsync(convEng, {
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      forceRefresh: true,
+      now: now + 95
+    });
+    assert.equal(fleetAsync.found, true);
+    assert.ok(fleetAsync.blueprint);
+
+    // 6) 波间全员退役发生压缩后（无活跃子会话且用户未再输 /swarm），PreInvocation 依然重注 Swarm 配表与施工手册
+    const preFirst = dispatchHookEvent('PreInvocation', {
+      conversationId: convEng,
+      workspacePaths: [wsEng],
+      invocationNum: 1,
+      lastUserInput: '/swarm 启动'
+    }, { ...env, now: now + 100 });
+    assert.ok(preFirst.injectSteps?.some((s) => s.systemMessage?.systemMessage?.includes('天工实时配置表')));
+    env.writeTranscript(convEng, [{ type: 'CHECKPOINT', step_index: 99 }]);
+    const preAfterCompact = dispatchHookEvent('PreInvocation', {
+      conversationId: convEng,
+      workspacePaths: [wsEng],
+      invocationNum: 2,
+      lastUserInput: '继续 P2'
+    }, { ...env, now: now + 110 });
+    assert.ok(
+      preAfterCompact.injectSteps?.some((s) => s.systemMessage?.systemMessage?.includes('天工压缩后锚点重注')),
+      '波间全员退役压缩后须借助绑定蓝图自动重注 Swarm 配表与手册'
+    );
   } finally {
     env.cleanup();
   }

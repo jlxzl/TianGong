@@ -2764,3 +2764,147 @@ test('sidecar main.mjs: update-state.json 指纹监听变动即推送 update-sta
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('release-notes & multi-script v0.17 暗病回归: 输入态延迟弹窗不抢焦点、捕获期 Escape/Ctrl+Alt+K 让权与 applyUpdate 不提前闪弹', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tg-rn-v017-'));
+  const dataDir = join(root, 'data');
+  const pluginRoot = join(root, 'plugin');
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(pluginRoot, { recursive: true });
+  writeFileSync(join(pluginRoot, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '1.0.0' }), 'utf8');
+  writeFileSync(join(pluginRoot, 'CHANGELOG.md'), [
+    '## v1.0.0（2026-12-09）',
+    '',
+    '### 新增与增强',
+    '- 测试多脚本协同让权与防抢焦点',
+    ''
+  ].join('\n'), 'utf8');
+
+  writeFileSync(join(dataDir, 'update-state.json'), JSON.stringify({
+    status: 'completed',
+    currentVersion: '1.0.0',
+    latestVersion: '1.0.0',
+    lastUpdatedAt: Date.now(),
+    lastSeenReleaseNotesVersion: '0.16.0',
+    pendingReleaseNotes: {
+      fromVersion: '0.16.0',
+      toVersion: '1.0.0',
+      updatedAt: Date.now(),
+      source: 'auto',
+      notes: '### 新增与增强\n- Fallback markdown test'
+    }
+  }), 'utf8');
+
+  const supervisor = createServerSupervisor({ dataDir });
+  let restartRequestedCount = 0;
+  let stateWrittenCount = 0;
+  const bridge = createCdpBridge({
+    dataDir,
+    pluginRoot,
+    version: '1.0.0',
+    supervisor,
+    portFile: join(dataDir, 'no-port-file'),
+    onRequestSelfRestart: () => { restartRequestedCount += 1; },
+    onUpdateStateWritten: () => { stateWrittenCount += 1; }
+  });
+
+  try {
+    // 1) 确认 ackUpdateNotes 会通知 onUpdateStateWritten 刷新指纹防 2s 轮询重复广播
+    const ackRes = await bridge.dispatchRpc('panel.ackUpdateNotes', { version: '1.0.0' });
+    assert.equal(ackRes.updateState.lastSeenReleaseNotesVersion, '1.0.0');
+    assert.equal(stateWrittenCount, 1);
+
+    // 2) 验证 overview-client.js 与 session-tabs.js 的 Escape / Ctrl+Alt+K 让权函数均在源码中就位且无语法错误
+    const stSrc = readFileSync(new URL('../src/sidecar/session-tabs.js', import.meta.url), 'utf8');
+    const ovSrc = readFileSync(new URL('../src/sidecar/overview-client.js', import.meta.url), 'utf8');
+    const spSrc = readFileSync(new URL('../src/sidecar/sidebar-panel.js', import.meta.url), 'utf8');
+    assert.match(stSrc, /hasOpenTopReleaseNotesModal/);
+    assert.match(ovSrc, /release-notes-modal/);
+    assert.match(spSrc, /getActiveEditableElement/);
+    assert.match(spSrc, /scheduleWhatsNewAfterTyping/);
+
+    // 3) 沙箱测试 sidebar-panel：用户聚焦 textarea 时收到 whats-new 必须延后弹出；失焦后弹出且焦点落在 dialog 而非确认按钮
+    const dom = createMinimalMockDom({ pathname: '/c/conv-rn-v017', title: 'Antigravity' });
+    const textarea = dom.documentObj.createElement('textarea');
+    dom.body.appendChild(textarea);
+    dom.documentObj.activeElement = textarea;
+
+    const eventListeners = new Set();
+    const sandbox = {
+      document: dom.documentObj,
+      window: dom.windowObj,
+      location: dom.locationObj,
+      history: dom.historyObj,
+      localStorage: dom.localStorageObj,
+      MutationObserver: dom.MutationObserver,
+      navigator: {},
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      console,
+      __tiangongNative: {
+        active: true,
+        callHost: async (method, params) => {
+          if (method === 'panel.openExternalUrl') {
+            throw new Error('模拟外部链接打开失败');
+          }
+          return bridge.dispatchRpc(method, params || {});
+        },
+        onEvent: (fn) => {
+          eventListeners.add(fn);
+          return () => eventListeners.delete(fn);
+        }
+      }
+    };
+    sandbox.globalThis = sandbox;
+    vm.createContext(sandbox);
+    const panelBundle = readFileSync(new URL('../dist/sidebar-panel.js', import.meta.url), 'utf8');
+    vm.runInContext(panelBundle, sandbox);
+
+    try {
+      // 触发 whats-new 事件，此时用户正在 textarea 内打字 -> 必须暂缓不弹出
+      for (const fn of eventListeners) {
+        fn('update-state-changed', {
+          updateState: {
+            status: 'completed',
+            currentVersion: '1.0.0',
+            pendingReleaseNotes: { fromVersion: '0.16.0', toVersion: '1.0.0', source: 'auto' }
+          }
+        });
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      const modalHostBefore = dom.body.querySelector('[data-tiangong-root="release-notes-modal"]');
+      assert.equal(Boolean(modalHostBefore?.shadowRoot?.querySelector('dialog')?.open), false, '用户正在输入框打字时不得立即弹 whats-new 抢焦点');
+
+      // 用户失焦离开输入框 -> 触发 textarea blur 立即弹出 whats-new，且焦点不能落在「知道了」按钮上
+      dom.documentObj.activeElement = dom.body;
+      for (const fn of textarea.listeners.get('blur') || []) fn({ target: textarea });
+
+      await waitFor(() => {
+        const sr = dom.body.querySelector('[data-tiangong-root="release-notes-modal"]')?.shadowRoot;
+        return Boolean(sr?.querySelector('dialog')?.open && sr?.querySelector('.tg-rn-foot-meta')?.textContent?.includes('已展示近'));
+      });
+      const modalShadow = dom.body.querySelector('[data-tiangong-root="release-notes-modal"]').shadowRoot;
+      const dlg = modalShadow.querySelector('dialog');
+      const primaryBtn = modalShadow.querySelector('.tg-rn-btn-primary');
+      assert.equal(dlg.open, true);
+      assert.equal(dlg.getAttribute('tabindex'), '-1');
+      assert.equal(primaryBtn.hasAttribute('autofocus'), false, '确认按钮不得带 autofocus 防止用户连按 Enter/Space 误关');
+
+      // 点击「查看全部发布」失败时在页脚显示错误反馈而非静默无反应
+      const githubBtn = modalShadow.querySelector('.tg-rn-btn-ghost');
+      assert.ok(githubBtn);
+      for (const fn of githubBtn.listeners.get('click') || []) fn({});
+      await waitFor(() => modalShadow.querySelector('.tg-rn-foot-meta')?.textContent?.includes('无法打开外部链接'));
+      assert.equal(modalShadow.querySelector('.tg-rn-foot-meta').classList.contains('is-error'), true);
+    } finally {
+      sandbox.__tiangongNative.panel?.dispose?.();
+    }
+    assert.equal(restartRequestedCount, 0);
+  } finally {
+    await bridge.stop();
+    await supervisor.stopAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

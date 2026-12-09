@@ -26,9 +26,9 @@ disable-slash-command: true
 ### 1. 蓝图双模式
 - **工程改动类（默认 `kind: "engineering"`）**：每个大阶段（Phase）必须完整规划 5 个阶段门：
   1. `freeze`（Wave 0 共享冻结）：需先落盘/提交基线的共享接口、类型、配置键与同波被多模块直接 `import` 的共享文件（`sharedFiles` / `contracts`）；
-  2. `build`（并行实施波次）：按文件所有权严格互斥拆分 `waves -> slices`，每切片写明 `id`、`title`、`owner`、`tier`（`L1`/`L2`）、`workspaceMode`（`inherit`/`share`）、`writeScopes`、`dependsOn` 与可机检的 `verifyCmd`；
-  3. `review`（物理隔离审改 LOOP）：写明审查策略（`single` 或跨异构端 `dual`）、必查不变量 `invariants` 与是否预计触发干净 L1 终审 `requireCleanFinalAudit`；
-  4. `verify`（实机流程与视觉验证）：写明验证模式（`live` / `degraded` / `not_applicable`）、真实入口 `entryPoints`、贴近真实数据的核心链路 `scenarios`、是否需要独立视觉审查 `visualCheck`；若本机确定缺某外部依赖，在 `envCheck.gaps` 与 `degradedReason` 中提前写实；
+  2. `build`（并行实施波次）：按文件所有权严格互斥拆分 `waves -> slices`，每切片写明 `id`、`title`、`owner`、`tier`（`L1`/`L2`）、`workspaceMode`（`inherit`/`share`/`branch`）、`writeScopes`、`dependsOn` 与可机检的 `verifyCmd`；
+  3. `review`（物理隔离审改 LOOP）：复用 `skills/review/SKILL.md` 的正交对抗专家分工、既有代码耦合必查、高信噪比证据门槛与项目自检清单（`docs/review-checklist.md` / `.claude/review-checklist.md`），写明审查策略（`single` 或跨异构端 `dual`）、必查不变量 `invariants` 与是否预计触发干净 L1 终审 `requireCleanFinalAudit`；
+  4. `verify`（实机流程与视觉验证）：写明验证模式（`live` / `degraded` / `not_applicable`）、真实入口 `entryPoints`、贴近真实数据的核心链路 `scenarios`（须覆盖**完整并存宿主环境**与至少 2 个反向对抗边界用例，不得只靠隔离小样代替）、是否需要独立视觉审查 `visualCheck`；若本机确定缺某外部依赖，在 `envCheck.gaps` 与 `degradedReason` 中提前写实；
   5. `land`（阶段收口与接力）：写明全量回归命令 `regressionCmd` 与基线提交策略 `commitStrategy`。
 - **纯只读/调研类（`kind: "research"`）**：仅需声明调研目标、各只读切片分工与汇总口径，自动豁免 Wave 0 / 审改 LOOP / 实机验证门禁。
 
@@ -70,9 +70,9 @@ disable-slash-command: true
 
 ## 四、物理隔离的审改 LOOP（不限轮数、清零退出）
 
-每波实施合流并跑通构建/单测后，立即将实施 worker `kill` 退役，再进入审改闭环：
+每波实施合流并跑通构建/单测后，立即将实施 worker `kill` 退役，再进入审改闭环。审查方法论、高信噪比证据门槛、项目自检清单装载与审后 Compound 沉淀规则以 `skills/review/SKILL.md` 为统一规范源（严禁双源漂移）：
 
-- **物理隔离与拆路阈值**：严禁由编写代码的同一 worker 自审；默认派出 **1 名只读综合代码审查员（Reviewer）** + **1 名修复员（Fixer）**；仅当单波改动超过 **35 – 40 个文件** **或 净增改动超过 3,500 – 4,000 行且跨异构端**时，才拆分为前后端/异构 2 名独立代码审查员，前端审查员只读后端对外 DTO/Controller 契约文件，两者零互问。
+- **物理隔离、正交对抗与拆路阈值**：严禁由编写代码的同一 worker 自审；默认派出 **1 名只读综合代码审查员（Reviewer）** + **1 名修复员（Fixer）**，大波次或触及并发/跨脚本 UI/Hook/热更新等高危改动时，可按 `skills/review/SKILL.md` 的正交维度（状态机与并发、与未改既有文件的耦合边界、规格与测试反证）补充独立只读审查视角并强制核对 `docs/review-checklist.md` / `.claude/review-checklist.md`；当单波改动超过 **35 – 40 个文件** **或 净增改动超过 3,500 – 4,000 行且跨异构端**时，拆分为前后端/异构 2 名独立代码审查员，前端审查员只读后端对外 DTO/Controller 契约文件，两者零互问。
 - **审查出方案、修复只落地（决策完备规格）**：
   - 代码审查员（L1）对每条 `Critical / Major` 必须写清 5 项：① 精确位置（文件路径、符号名与行号）；② 根因与触发路径；③ **唯一拍板的修复规格**（定死涉及文件、签名/字段/返回值/错误码/边界处理；并发锁粒度、状态机、资源释放等易歧义逻辑直接给 3 – 15 行关键代码骨架或精确伪代码，但不贴整文件原文）；④ 不可破坏的既有契约/不变量；⑤ 可机检的回归验证点（输入 → 期望输出或验证命令）。`Minor` 可简写但同样须写死具体改法；
   - **严禁开放式方向表述**：禁止写「建议考虑… / 可选 A 或 B / 做好空值或并发处理 / 优化一下」等未定稿表述；存在多方案时由 L1 审查员直接拍板唯一方案；

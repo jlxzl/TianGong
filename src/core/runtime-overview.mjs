@@ -16,9 +16,9 @@ import { formatCapabilitiesInjectPreview } from '../modules/quota-guard/helpers.
 const MAX_DOC_PREVIEW_CHARS = 48_000;
 
 const HOOK_DESCRIPTIONS = Object.freeze({
-  PreToolUse: '拦截 swarm / invoke_subagent / run_workflow 误切 3P、低配额新派、未声明模型、Swarm 蓝图前置/Wave 0/写范围冲突与老会话越线开下阶段',
-  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、按需注入 Swarm 配表与次级施工手册（含压缩重注）、非默认开关覆写、计划漂移与阶段接力提醒',
-  Stop: '检查活跃 Swarm 蓝图五段闭环、实施波次是否遗漏独立审查员、源码改动是否遗漏实机流程验证，以及阶段接力会话是否遗漏拉起下一棒'
+  PreToolUse: '拦截 swarm / invoke_subagent / run_workflow 误切 3P、低配额新派、未声明模型、Swarm 蓝图前置/Wave 0/写范围冲突与老会话越线开下阶段，并在非 Swarm 中大型改动执行 git commit 前校验独立审查',
+  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、按需注入 Swarm 配表与次级施工手册（含压缩重注）、实机验证与日常审查非默认开关覆写、计划漂移与阶段接力提醒',
+  Stop: '检查活跃 Swarm 蓝图五段闭环、实施波次或日常非 Swarm 中大型改动是否遗漏独立审查、源码改动是否遗漏实机流程验证，以及阶段接力会话是否遗漏拉起下一棒'
 });
 
 const MCP_DEV_SERVER_TOOLS = Object.freeze([
@@ -411,6 +411,19 @@ export function buildCapabilitiesSnapshot({ pluginRoot = '', settings } = {}) {
       qg.liveVerification?.enabled !== false &&
       qg.liveVerification?.stopGateEnabled !== false
     ),
+    dailyReviewEnabled: Boolean(qgEnabled && qg.dailyReview?.enabled !== false),
+    dailyReviewCommitGateEnabled: Boolean(
+      qgEnabled &&
+      qg.dailyReview?.enabled !== false &&
+      qg.dailyReview?.commitGateEnabled !== false
+    ),
+    dailyReviewStopGateEnabled: Boolean(
+      qgEnabled &&
+      qg.dailyReview?.enabled !== false &&
+      qg.dailyReview?.stopGateEnabled !== false
+    ),
+    dailyReviewMinFiles: safeNum(qg.dailyReview?.minSubstantiveFiles, 3),
+    dailyReviewMinLines: safeNum(qg.dailyReview?.minChangedLines, 60),
     sessionRelayEnabled: Boolean(qgEnabled && qg.sessionRelay?.enabled !== false),
     escalationRetryLimit: safeNum(qg.swarmWorkflow?.escalationRetryLimit, 2),
     singleSession5hPct: safeNum(qg.quota?.singleSession5hWindDownPct, 3),
@@ -442,7 +455,9 @@ export function buildCapabilitiesSnapshot({ pluginRoot = '', settings } = {}) {
     const hookEffective = eventName === 'Stop'
       ? Boolean(
           qgEnabled && (
+            guardSummary.requireBlueprintGate ||
             (guardSummary.autoReviewLoopEnabled && guardSummary.stopGateRequireReview) ||
+            guardSummary.dailyReviewStopGateEnabled ||
             guardSummary.liveVerifyStopGateEnabled ||
             guardSummary.sessionRelayEnabled
           )

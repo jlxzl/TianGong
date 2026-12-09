@@ -11,7 +11,8 @@
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import {
   atomicWriteFileSync,
   readFileSyncWithRetry,
@@ -21,13 +22,20 @@ import { isSafeConversationId } from './insights-contract.mjs';
 import { getStateKey, markStateKey } from './state.mjs';
 import {
   DEFAULT_BOARD_REL_PATH,
+  bindRelayConversation,
   evaluateRelayReadiness,
+  getWorkspaceRelayStatePath,
   initRelayState,
   markRelayStageCompleted,
   readRelayState,
-  resolveRelayStatePath,
-  stopRelayChain
+  stopRelayChain,
+  updateRelayState
 } from './relay.mjs';
+
+const execFileAsync = promisify(execFile);
+const SCOPE_AUDIT_CACHE_TTL_MS = 30000;
+const SCOPE_AUDIT_CACHE_MAX = 64;
+const scopeAuditCache = new Map();
 
 export const BLUEPRINT_VERSION = 1;
 export const BLUEPRINT_REL_PATH = '.claude/swarm-blueprint.json';
@@ -711,6 +719,12 @@ export function resolveBlueprintPath(conversationId, {
 } = {}) {
   if (blueprintPath && typeof blueprintPath === 'string') return resolve(blueprintPath);
 
+  // 多工作区场景优先尊重当前会话已绑定的蓝图文件，防止误读 workspacePaths 首目录的无关蓝图
+  const binding = getBlueprintBinding(conversationId, { dataDir, now });
+  if (binding?.blueprintPath && existsSync(binding.blueprintPath)) {
+    return binding.blueprintPath;
+  }
+
   const candidates = [];
   if (Array.isArray(workspacePaths)) {
     for (const p of workspacePaths) {
@@ -725,10 +739,6 @@ export function resolveBlueprintPath(conversationId, {
     if (candidate && existsSync(candidate)) return candidate;
   }
 
-  const binding = getBlueprintBinding(conversationId, { dataDir, now });
-  if (binding?.blueprintPath && existsSync(binding.blueprintPath)) {
-    return binding.blueprintPath;
-  }
   if (binding?.blueprintPath) return binding.blueprintPath;
   if (candidates.length > 0) return getWorkspaceBlueprintPath(candidates[0]);
   return '';
@@ -940,16 +950,12 @@ export function initBlueprint(rawInput, {
     base.approvalHash = computeBlueprintHash(base);
   }
 
-  // 多 Phase 工程蓝图自动联动初始化 .claude/relay-state.json（消灭 0 触发死结；旧任务已完结/阶段变更/会话变更时自动重建）
+  // 仅多 Phase 工程蓝图自动联动初始化当前工作区的 .claude/relay-state.json（严禁跨仓库复用其他目录旧绑定；同一活跃接力链内重 init 增量合并 stages 保留历史 hops）
   const prevBp = existsSync(targetPath) ? readBlueprint(targetPath) : null;
   let relayInitResult = null;
-  if (base.phases.length >= 2 && base.relay.autoEnabled !== false) {
-    const existingRelayPath = resolveRelayStatePath(conversationId, {
-      workspaceRoot: resolvedWorkspace,
-      dataDir,
-      now
-    });
-    const existingRelay = existingRelayPath ? readRelayState(existingRelayPath) : null;
+  if (base.kind === 'engineering' && base.phases.length >= 2 && base.relay.autoEnabled !== false) {
+    const existingRelayPath = getWorkspaceRelayStatePath(resolvedWorkspace);
+    const existingRelay = existingRelayPath && existsSync(existingRelayPath) ? readRelayState(existingRelayPath) : null;
     const prevStageSig = existingRelay ? existingRelay.stages.map((s) => s.id).join('\0') : '';
     const nextStageSig = base.phases.map((p) => p.id).join('\0');
     const existingAllDone = Boolean(
@@ -957,19 +963,20 @@ export function initBlueprint(rawInput, {
       existingRelay.stages.length > 0 &&
       existingRelay.stages.every((s) => s.status === 'completed' || s.status === 'skipped')
     );
-    const shouldReinitRelay = !existingRelay ||
-      !existingRelay.enabled ||
-      existingRelay.hardStopped ||
-      existingAllDone ||
-      prevBp?.status === 'completed' ||
-      prevBp?.status === 'abandoned' ||
-      Boolean(conversationId && existingRelay.activeConversationId && existingRelay.activeConversationId !== conversationId) ||
-      prevStageSig !== nextStageSig;
+    const sameActiveChain = Boolean(
+      existingRelay &&
+      existingRelay.enabled &&
+      !existingRelay.hardStopped &&
+      !existingAllDone &&
+      prevBp?.status !== 'completed' &&
+      prevBp?.status !== 'abandoned' &&
+      (!conversationId || !existingRelay.activeConversationId || existingRelay.activeConversationId === conversationId)
+    );
+    const charterList = base.charterFiles.length > 0
+      ? [...new Set([...base.charterFiles, BLUEPRINT_REL_PATH])]
+      : [BLUEPRINT_REL_PATH];
 
-    if (shouldReinitRelay) {
-      const charterList = base.charterFiles.length > 0
-        ? [...new Set([...base.charterFiles, BLUEPRINT_REL_PATH])]
-        : [BLUEPRINT_REL_PATH];
+    if (!sameActiveChain) {
       relayInitResult = initRelayState({
         workspaceRoot: resolvedWorkspace,
         projectTitle: base.projectTitle,
@@ -978,15 +985,72 @@ export function initBlueprint(rawInput, {
         stages: base.phases.map((p) => ({
           id: p.id,
           title: p.title,
-          status: p.status === 'completed' ? 'completed' : (p.status === 'in_progress' ? 'in_progress' : 'pending')
+          status: p.status === 'completed'
+            ? 'completed'
+            : (p.status === 'skipped' ? 'skipped' : (p.status === 'in_progress' ? 'in_progress' : 'pending'))
         })),
         mode: base.relay.mode || 'swarm',
         conversationId,
         dataDir,
         now
       });
+    } else {
+      // 同活跃链重 init：反向同步已在 relay 中 completed/skipped 的阶段至蓝图防指针漂移，并按需合并 stages 或补绑 activeConversationId
+      const prevRelayById = new Map((existingRelay.stages || []).map((s) => [s.id, s]));
+      let syncedAnyCompleted = false;
+      for (const p of base.phases) {
+        const oldStage = prevRelayById.get(p.id);
+        if (oldStage && (oldStage.status === 'completed' || oldStage.status === 'skipped') && p.status !== oldStage.status) {
+          p.status = oldStage.status;
+          if (oldStage.baselineCommit && !p.baselineCommit) p.baselineCommit = oldStage.baselineCommit;
+          syncedAnyCompleted = true;
+        }
+      }
+      if (syncedAnyCompleted && !base.phases.some((p) => p.status === 'in_progress')) {
+        const nextPending = base.phases.find((p) => p.status === 'pending');
+        if (nextPending) nextPending.status = 'in_progress';
+      }
+
+      const needsConvBind = Boolean(conversationId && !existingRelay.activeConversationId);
+      if (prevStageSig !== nextStageSig || existingRelay.projectTitle !== base.projectTitle || needsConvBind) {
+        const merged = updateRelayState(existingRelayPath, (cur) => {
+          if (!cur) return null;
+          const prevById = new Map((cur.stages || []).map((s) => [s.id, s]));
+          cur.projectTitle = base.projectTitle;
+          cur.charterFiles = charterList;
+          cur.boardFile = base.boardFile;
+          if (needsConvBind) cur.activeConversationId = conversationId;
+          cur.stages = base.phases.map((p) => {
+            const old = prevById.get(p.id);
+            const mappedStatus = p.status === 'completed'
+              ? 'completed'
+              : (p.status === 'skipped' ? 'skipped' : (p.status === 'in_progress' ? 'in_progress' : 'pending'));
+            return {
+              id: p.id,
+              title: p.title,
+              status: old && (old.status === 'completed' || old.status === 'skipped') ? old.status : mappedStatus,
+              baselineCommit: old?.baselineCommit || p.baselineCommit || '',
+              summary: old?.summary || p.summary || '',
+              conversationId: old?.conversationId || '',
+              completedAt: Number(old?.completedAt || 0) || 0
+            };
+          });
+          cur.updatedAt = now;
+          return cur;
+        });
+        relayInitResult = { statePath: existingRelayPath, state: merged };
+      }
+      if (conversationId) {
+        bindRelayConversation(conversationId, resolvedWorkspace, {
+          statePath: existingRelayPath,
+          dataDir,
+          now
+        });
+      }
     }
     base.relay.linked = true;
+  } else if (base.kind !== 'engineering') {
+    base.relay.linked = false;
   }
 
   const saved = writeBlueprint(targetPath, base);
@@ -1199,20 +1263,22 @@ export function advanceBlueprintStage({
   // 联动推进 .claude/relay-state.json（仅当完成某 Phase 的 land 段且已联动时）
   let relaySync = null;
   if (!sliceId && cleanStage === 'land' && nextStatus === 'completed' && saved.relay.linked) {
+    const effectiveConvId = conversationId || saved.activeConversationId || '';
     try {
       markRelayStageCompleted({
         workspaceRoot: saved.workspaceRoot,
         stageId: targetPhase.id,
         baselineCommit: commitHash || targetPhase.baselineCommit || '',
         summary: summary || targetPhase.summary || '',
-        conversationId,
+        conversationId: effectiveConvId,
+        syncBlueprint: false,
         dataDir,
         now
       });
       if (saved.status === 'completed') {
         stopRelayChain({
           workspaceRoot: saved.workspaceRoot,
-          conversationId,
+          conversationId: effectiveConvId,
           hardStop: false,
           reason: 'blueprint_completed',
           dataDir,
@@ -1228,7 +1294,7 @@ export function advanceBlueprintStage({
           metrics: null
         };
       } else {
-        const readiness = evaluateRelayReadiness(conversationId, {
+        const readiness = evaluateRelayReadiness(effectiveConvId, {
           workspaceRoot: saved.workspaceRoot,
           dataDir,
           appDataDir,
@@ -1261,43 +1327,11 @@ export function advanceBlueprintStage({
   };
 }
 
-/**
- * 核对当前工作区实际改动文件与蓝图声明的 writeScopes + freeze.sharedFiles 偏差
- */
-export function checkBlueprintWorkspaceScope({
-  workspaceRoot = '',
-  blueprintPath = '',
-  conversationId = '',
-  phaseId = '',
-  baseCommit = '',
-  dataDir,
-  now = Date.now(),
-  gitChangedFilesFn
-} = {}) {
-  const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
-  if (!targetPath || !existsSync(targetPath)) {
-    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到 .claude/swarm-blueprint.json' };
-  }
-  const bp = readBlueprint(targetPath);
-  if (!bp) {
-    return { ok: false, code: 'BLUEPRINT_CORRUPTED', message: '蓝图文件损坏无法解析' };
-  }
-  const phase = phaseId ? bp.phases.find((p) => p.id === phaseId) : getActiveBlueprintPhase(bp);
-  if (!phase) {
-    return { ok: false, code: 'PHASE_NOT_FOUND', message: `未找到阶段 "${phaseId}"` };
-  }
-
+function buildScopeAuditOutput(phase, changedFiles) {
   const declaredScopes = dedupeStrings([
     ...(phase.stages.freeze.sharedFiles || []),
     ...phase.stages.build.waves.flatMap((w) => w.slices.flatMap((s) => s.writeScopes || []))
   ]);
-
-  let changedFiles = [];
-  if (typeof gitChangedFilesFn === 'function') {
-    changedFiles = gitChangedFilesFn(bp.workspaceRoot, baseCommit);
-  } else {
-    changedFiles = readGitChangedFiles(bp.workspaceRoot, baseCommit);
-  }
 
   const filtered = changedFiles
     .map(normalizeScopePath)
@@ -1323,9 +1357,116 @@ export function checkBlueprintWorkspaceScope({
   };
 }
 
+/**
+ * 核对当前工作区实际改动文件与蓝图声明的 writeScopes + freeze.sharedFiles 偏差（同步版，供 CLI 调用）
+ */
+export function checkBlueprintWorkspaceScope({
+  workspaceRoot = '',
+  blueprintPath = '',
+  conversationId = '',
+  phaseId = '',
+  baseCommit = '',
+  dataDir,
+  now = Date.now(),
+  gitChangedFilesFn
+} = {}) {
+  const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
+  if (!targetPath || !existsSync(targetPath)) {
+    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到 .claude/swarm-blueprint.json' };
+  }
+  const bp = readBlueprint(targetPath);
+  if (!bp) {
+    return { ok: false, code: 'BLUEPRINT_CORRUPTED', message: '蓝图文件损坏无法解析' };
+  }
+  const phase = phaseId ? bp.phases.find((p) => p.id === phaseId) : getActiveBlueprintPhase(bp);
+  if (!phase) {
+    return { ok: false, code: 'PHASE_NOT_FOUND', message: `未找到阶段 "${phaseId}"` };
+  }
+
+  let changedFiles = [];
+  if (typeof gitChangedFilesFn === 'function') {
+    changedFiles = gitChangedFilesFn(bp.workspaceRoot, baseCommit);
+  } else {
+    changedFiles = readGitChangedFiles(bp.workspaceRoot, baseCommit);
+  }
+
+  return buildScopeAuditOutput(phase, changedFiles);
+}
+
+/**
+ * 异步核对工作区改动范围（30s TTL 缓存，绝不阻塞 Sidecar 主事件循环）
+ */
+export async function checkBlueprintWorkspaceScopeAsync({
+  workspaceRoot = '',
+  blueprintPath = '',
+  conversationId = '',
+  phaseId = '',
+  baseCommit = '',
+  forceRefresh = false,
+  dataDir,
+  now = Date.now(),
+  gitChangedFilesAsyncFn
+} = {}) {
+  const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
+  if (!targetPath || !existsSync(targetPath)) {
+    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到 .claude/swarm-blueprint.json' };
+  }
+  const bp = readBlueprint(targetPath);
+  if (!bp) {
+    return { ok: false, code: 'BLUEPRINT_CORRUPTED', message: '蓝图文件损坏无法解析' };
+  }
+  const phase = phaseId ? bp.phases.find((p) => p.id === phaseId) : getActiveBlueprintPhase(bp);
+  if (!phase) {
+    return { ok: false, code: 'PHASE_NOT_FOUND', message: `未找到阶段 "${phaseId}"` };
+  }
+
+  const effectiveBase = String(baseCommit || phase.baselineCommit || '').trim();
+  const cacheKey = `${targetPath}::${Number(bp.updatedAt || 0)}::${phase.id}::${effectiveBase}`;
+  if (!forceRefresh && typeof gitChangedFilesAsyncFn !== 'function') {
+    const cached = scopeAuditCache.get(cacheKey);
+    if (cached && now - cached.ts <= SCOPE_AUDIT_CACHE_TTL_MS) {
+      return cached.value;
+    }
+  }
+
+  const changedFiles = typeof gitChangedFilesAsyncFn === 'function'
+    ? await gitChangedFilesAsyncFn(bp.workspaceRoot, effectiveBase)
+    : await readGitChangedFilesAsync(bp.workspaceRoot, effectiveBase);
+
+  const output = buildScopeAuditOutput(phase, changedFiles);
+  if (typeof gitChangedFilesAsyncFn !== 'function') {
+    if (scopeAuditCache.size >= SCOPE_AUDIT_CACHE_MAX) {
+      const oldestKey = scopeAuditCache.keys().next().value;
+      if (oldestKey !== undefined) scopeAuditCache.delete(oldestKey);
+    }
+    scopeAuditCache.set(cacheKey, { ts: now, value: output });
+  }
+  return output;
+}
+
 function isSafeGitRev(rev) {
   const s = String(rev || '').trim();
   return Boolean(s && !s.startsWith('-') && /^[A-Za-z0-9._~^/@{}-]+$/.test(s));
+}
+
+function parsePorcelainStatusIntoSet(stOut, filesSet) {
+  let needsClaudeExpand = false;
+  for (const line of String(stOut || '').split(/\r?\n/)) {
+    const trimmed = line.trimEnd();
+    if (!trimmed) continue;
+    let pathPart = trimmed.slice(3).trim();
+    if (pathPart.includes(' -> ')) {
+      pathPart = pathPart.split(' -> ').pop().trim();
+    }
+    pathPart = pathPart.replace(/^"(.*)"$/, '$1');
+    const normalized = pathPart.replace(/\\/g, '/');
+    if (normalized === '.claude' || normalized === '.claude/') {
+      needsClaudeExpand = true;
+    } else if (pathPart) {
+      filesSet.add(pathPart);
+    }
+  }
+  return needsClaudeExpand;
 }
 
 function readGitChangedFiles(workspaceRoot, baseCommit = '') {
@@ -1336,25 +1477,66 @@ function readGitChangedFiles(workspaceRoot, baseCommit = '') {
       const diffOut = execFileSync('git', ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'diff', '--name-only', `${baseCommit.trim()}..HEAD`], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 5000
+        timeout: 5000,
+        maxBuffer: 16 * 1024 * 1024
       });
       for (const line of diffOut.split(/\r?\n/)) {
         if (line.trim()) files.add(line.trim());
       }
     }
-    const stOut = execFileSync('git', ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'status', '--porcelain', '-uall'], {
+    const stOut = execFileSync('git', ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'status', '--porcelain'], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 5000
+      timeout: 5000,
+      maxBuffer: 16 * 1024 * 1024
     });
-    for (const line of stOut.split(/\r?\n/)) {
-      const trimmed = line.trimEnd();
-      if (!trimmed) continue;
-      let pathPart = trimmed.slice(3).trim().replace(/^"(.*)"$/, '$1');
-      if (pathPart.includes(' -> ')) {
-        pathPart = pathPart.split(' -> ').pop().trim().replace(/^"(.*)"$/, '$1');
+    const needsClaudeExpand = parsePorcelainStatusIntoSet(stOut, files);
+    if (needsClaudeExpand) {
+      const claudeOut = execFileSync(
+        'git',
+        ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'status', '--porcelain', '-uall', '--', '.claude'],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 5000,
+          maxBuffer: 4 * 1024 * 1024
+        }
+      );
+      parsePorcelainStatusIntoSet(claudeOut, files);
+    }
+  } catch {
+    return [...files];
+  }
+  return [...files];
+}
+
+async function readGitChangedFilesAsync(workspaceRoot, baseCommit = '') {
+  if (!workspaceRoot || !existsSync(workspaceRoot)) return [];
+  const files = new Set();
+  try {
+    if (baseCommit && isSafeGitRev(baseCommit)) {
+      const { stdout: diffOut } = await execFileAsync(
+        'git',
+        ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'diff', '--name-only', `${baseCommit.trim()}..HEAD`],
+        { encoding: 'utf8', timeout: 5000, maxBuffer: 16 * 1024 * 1024 }
+      );
+      for (const line of String(diffOut || '').split(/\r?\n/)) {
+        if (line.trim()) files.add(line.trim());
       }
-      if (pathPart) files.add(pathPart);
+    }
+    const { stdout: stOut } = await execFileAsync(
+      'git',
+      ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'status', '--porcelain'],
+      { encoding: 'utf8', timeout: 5000, maxBuffer: 16 * 1024 * 1024 }
+    );
+    const needsClaudeExpand = parsePorcelainStatusIntoSet(stOut, files);
+    if (needsClaudeExpand) {
+      const { stdout: claudeOut } = await execFileAsync(
+        'git',
+        ['-c', 'core.quotePath=false', '-C', workspaceRoot, 'status', '--porcelain', '-uall', '--', '.claude'],
+        { encoding: 'utf8', timeout: 5000, maxBuffer: 4 * 1024 * 1024 }
+      );
+      parsePorcelainStatusIntoSet(claudeOut, files);
     }
   } catch {
     return [...files];

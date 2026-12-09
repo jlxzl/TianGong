@@ -9,12 +9,16 @@
  */
 
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { getBlueprintBinding, readBlueprint } from '../../core/blueprint.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
-import { countTranscriptCompactions } from '../../core/relay.mjs';
+import { countTranscriptCompactions, getRelayBinding, readRelayState } from '../../core/relay.mjs';
 import { buildSwarmPlaybookAnchor } from './blueprint-guard.mjs';
 import {
+  formatDailyReviewOverrideText,
   formatLiveVerificationOverrideText,
   formatSwarmRoleTableText,
+  getDailyReviewMode,
   getLiveVerificationMode
 } from './helpers.mjs';
 
@@ -56,13 +60,35 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy } = {}
 
   const injectSteps = [];
 
-  // 通道 A：Swarm 实时配表 + 次级手册与蓝图锚点（排除 monitor/narrator 及非 Swarm 子代理；仅 /swarm 指令或活跃 Swarm 会话触发，压缩后自动重注防失忆）
+  // 通道 A：Swarm 实时配表 + 次级手册与蓝图锚点（排除 monitor/narrator 及非 Swarm 子代理；仅 /swarm 指令、活跃 Swarm 会话或已绑定活跃蓝图/接力的主会话触发，压缩后自动重注防波间失忆）
   const eligibleForSwarmTable = !isMonitor && !isNarrator && (!isChild || selfKind === 'swarm_worker');
   if (eligibleForSwarmTable) {
     const triggeredByCommand = hasSwarmSlashCommand(lastUserInput);
+    const stateKey = `${conversationId}::onDemandSwarmRoleTable`;
+    const prev = getStateKey(stateKey, { dataDir, now });
+    let hasBoundActivePlan = false;
+    if (!isChild && !triggeredByCommand && !treeHasActiveSwarm) {
+      const bpBinding = getBlueprintBinding(conversationId, { dataDir, now });
+      if (bpBinding?.blueprintPath && existsSync(bpBinding.blueprintPath)) {
+        const bp = readBlueprint(bpBinding.blueprintPath);
+        if (bp && (bp.status === 'ready' || bp.status === 'executing' || bp.status === 'needs_confirmation')) {
+          hasBoundActivePlan = true;
+        }
+      }
+      if (!hasBoundActivePlan && prev) {
+        // 曾经注入过 Swarm 配表的接力会话，在波间全员退役后压缩恢复时继续重注
+        const relayBinding = getRelayBinding(conversationId, { dataDir, now });
+        if (relayBinding?.statePath && existsSync(relayBinding.statePath)) {
+          const rs = readRelayState(relayBinding.statePath);
+          if (rs && rs.enabled && !rs.hardStopped && rs.mode === 'swarm') {
+            hasBoundActivePlan = true;
+          }
+        }
+      }
+    }
     const shouldInjectSwarm = isChild
       ? triggeredByCommand
-      : (triggeredByCommand || treeHasActiveSwarm);
+      : (triggeredByCommand || treeHasActiveSwarm || hasBoundActivePlan);
 
     if (shouldInjectSwarm) {
       const tableText = formatSwarmRoleTableText(settings);
@@ -72,8 +98,6 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy } = {}
       const compactionCount = !isChild
         ? countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now })
         : 0;
-      const stateKey = `${conversationId}::onDemandSwarmRoleTable`;
-      const prev = getStateKey(stateKey, { dataDir, now });
       const prevCompactions = Number(prev?.compactionCount || 0);
       const compactedSinceLastInject = Boolean(prev) && !isChild && compactionCount > prevCompactions;
       if (!prev || prev.fingerprint !== fingerprint || compactedSinceLastInject) {
@@ -115,6 +139,35 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy } = {}
       injectSteps.push({
         systemMessage: {
           systemMessage: '【天工实时覆写】实机流程验证: 已恢复开启（含 Stop 兜底门禁；按常驻规则第 7 节执行，单次跳过 #skip-verify）。'
+        }
+      });
+    }
+  }
+
+  // 通道 C：日常代码审查护卫非默认开关覆写声明（仅顶层主会话；默认双出口开启态零注入、零写盘）
+  if (!isChild) {
+    const drMode = getDailyReviewMode(settings);
+    const drKey = `${conversationId}::onDemandDailyReviewMode`;
+    const prevDr = getStateKey(drKey, { dataDir, now });
+    const prevDrMode = typeof prevDr?.mode === 'string' ? prevDr.mode : '';
+
+    if (drMode !== 'default') {
+      if (prevDrMode !== drMode) {
+        const overrideText = formatDailyReviewOverrideText(settings);
+        if (overrideText) {
+          markStateKey(drKey, { mode: drMode }, { dataDir, now });
+          injectSteps.push({
+            systemMessage: {
+              systemMessage: overrideText
+            }
+          });
+        }
+      }
+    } else if (prevDrMode && prevDrMode !== 'default') {
+      markStateKey(drKey, { mode: 'default' }, { dataDir, now });
+      injectSteps.push({
+        systemMessage: {
+          systemMessage: '【天工实时覆写】日常代码审查护卫: 已恢复开启（含 git commit 与 Stop 双出口审查门禁，单次跳过 #skip-review）。'
         }
       });
     }
