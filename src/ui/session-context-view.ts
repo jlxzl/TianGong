@@ -44,6 +44,12 @@ import {
   renderTimelineRibbon,
   renderTimingStrip
 } from './context-timeline-viz';
+import {
+  formatCompactCount,
+  formatExactInt,
+  formatTokens,
+  setNumberFormatMode
+} from '../core/number-format.mjs';
 
 export interface SessionContextViewOptions {
   callHost: InsightsHostCaller;
@@ -432,19 +438,26 @@ function toSafeNum(val: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function formatTokens(raw: unknown): string {
-  const n = Math.round(toSafeNum(raw, 0));
-  const abs = Math.abs(n);
-  const sign = n < 0 ? '-' : '';
-  if (abs < 1000) return `${n}`;
-  if (abs < 100_000) return `${sign}${(abs / 1000).toFixed(1)}k`;
-  if (abs < 1_000_000) return `${sign}${Math.round(abs / 1000)}k`;
-  return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
+function formatMilestoneDisplayLabel(
+  pt: SessionTimelinePoint,
+  ms: { kind: string; label: string }
+): string {
+  if (ms.kind === 'largest_growth' && typeof pt.deltaCtxTokens === 'number' && pt.deltaCtxTokens > 0) {
+    return `净增长最多 (+${formatTokens(pt.deltaCtxTokens)})`;
+  }
+  return ms.label;
 }
 
-function formatExactInt(raw: unknown): string {
-  const n = Math.round(toSafeNum(raw, 0));
-  return n.toLocaleString('en-US');
+function formatSummaryLineDisplay(
+  pt: SessionTimelinePoint,
+  line: string,
+  index: number
+): string {
+  if (index === 1 && line.startsWith('In:')) {
+    const deltaSign = pt.deltaCtxTokens >= 0 ? '+' : '';
+    return `In: ${formatCompactCount(pt.totalCtxTokens)} (cache ${pt.cacheHitRatePct ?? 0}%, ${deltaSign}${formatCompactCount(pt.deltaCtxTokens)})`;
+  }
+  return line;
 }
 
 function formatUsd(raw: unknown): string {
@@ -2571,7 +2584,7 @@ export function mountSessionContextView(
           tooltip.appendChild(createEl(doc, 'div', 'tg-ctx-badge is-warn', `事件: ${evText}`));
         }
         if (Array.isArray(pt.milestones) && pt.milestones.length > 0) {
-          const msText = pt.milestones.map((m) => m.label).slice(0, 3).join('、');
+          const msText = pt.milestones.map((m) => formatMilestoneDisplayLabel(pt, m)).slice(0, 3).join('、');
           tooltip.appendChild(createEl(doc, 'div', 'tg-ctx-badge is-primary', `里程碑: ${msText}`));
         }
         // 简单按列在左右半区调整浮层靠左或靠右，防止超出边缘
@@ -2846,7 +2859,7 @@ export function mountSessionContextView(
         const msWrap = createEl(doc, 'div', 'tg-ctx-tl-milestones');
         for (const ms of pt.milestones) {
           const sevCls = ms.severity === 'danger' ? 'is-danger' : (ms.severity === 'warn' ? 'is-warn' : 'is-primary');
-          const badge = createEl(doc, 'span', `tg-ctx-badge ${sevCls}`.trim(), ms.label);
+          const badge = createEl(doc, 'span', `tg-ctx-badge ${sevCls}`.trim(), formatMilestoneDisplayLabel(pt, ms));
           badge.setAttribute('data-milestone-kind', ms.kind);
           msWrap.appendChild(badge);
         }
@@ -2857,8 +2870,11 @@ export function mountSessionContextView(
         const summaryBtn = createEl(doc, 'button', 'tg-ctx-tl-summary-lines');
         summaryBtn.type = 'button';
         summaryBtn.setAttribute('title', targetJumpIdx !== null ? `点击定位至上下文浏览器步骤 #${targetJumpIdx}` : '');
-        for (const sl of pt.summaryLines.slice(0, 3)) {
-          summaryBtn.appendChild(createEl(doc, 'span', 'tg-ctx-tl-summary-line', sl));
+        const displayLines = pt.summaryLines.slice(0, 3);
+        for (let slIdx = 0; slIdx < displayLines.length; slIdx++) {
+          summaryBtn.appendChild(
+            createEl(doc, 'span', 'tg-ctx-tl-summary-line', formatSummaryLineDisplay(pt, displayLines[slIdx], slIdx))
+          );
         }
         if (targetJumpIdx !== null) {
           summaryBtn.addEventListener('click', () => jumpToStep(targetJumpIdx));
@@ -5628,6 +5644,10 @@ export function mountSessionContextView(
 
     if (settings.defaultFileSort !== undefined) {
       fileSortMode = normalizeFileSortMode(settings.defaultFileSort);
+    }
+
+    if (settings.numberFormat === 'en' || settings.numberFormat === 'zh') {
+      setNumberFormatMode(settings.numberFormat);
     }
 
     if (needRefresh) {

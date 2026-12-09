@@ -267,7 +267,6 @@
                       <option value="PreToolUse">PreToolUse</option>
                       <option value="PreInvocation">PreInvocation</option>
                       <option value="Stop">Stop</option>
-                      <option value="SessionStart">SessionStart</option>
                       <option value="CacheMonitor">CacheMonitor</option>
                       <option value="AutoUpdate">AutoUpdate</option>
                     </select>
@@ -322,7 +321,7 @@
                 <section class="card card-wide" aria-labelledby="cap-prompt-heading">
                   <div class="card-head-bar">
                     <div class="card-head-title">
-                      <h2 id="cap-prompt-heading" class="card-heading">新会话实时注入配表（SessionStart）</h2>
+                      <h2 id="cap-prompt-heading" class="card-heading">按需实时注入配表（PreInvocation）</h2>
                       <span id="cap-guard-flags" class="events-summary">正在读取生效策略…</span>
                     </div>
                     <button type="button" id="btn-cap-refresh" class="btn btn-sm">刷新清单</button>
@@ -335,7 +334,7 @@
                   <section class="card" aria-labelledby="cap-hooks-heading">
                     <div class="card-head-bar">
                       <h2 id="cap-hooks-heading" class="card-heading">生命周期 Hooks</h2>
-                      <span id="cap-hooks-summary" class="events-summary">0 / 4</span>
+                      <span id="cap-hooks-summary" class="events-summary">0 / 3</span>
                     </div>
                     <ul id="cap-hooks-list" class="cap-item-list"></ul>
                   </section>
@@ -589,6 +588,13 @@
                               <option value="show">始终显示邮箱</option>
                             </select>
                           </div>
+                          <div class="field-col">
+                            <label for="insights-number-format">数字显示格式</label>
+                            <select id="insights-number-format" name="insights.numberFormat">
+                              <option value="en">国际三位制（1,000 / 12.5K / 1.2M）</option>
+                              <option value="zh">中文万进制（1,0000 / 1.2万 / 1.2亿）</option>
+                            </select>
+                          </div>
                         </div>
                       </fieldset>
 
@@ -840,7 +846,7 @@
                       <!-- 模型与思考强度分配 -->
                       <fieldset class="card card-wide" id="fs-routing">
                         <legend>模型与思考强度分配</legend>
-                        <p class="card-desc">每个角色通过「模型 + 思考强度」双级联动配置，仅列出所选模型的合法强度，启动新会话自动同步至 <code>SessionStart</code>。</p>
+                        <p class="card-desc">每个角色通过「模型 + 思考强度」双级联动配置，仅列出所选模型的合法强度，触发 <code>/swarm</code> 时由 <code>PreInvocation</code> 按需实时同步。</p>
 
                         <div class="roles-list" id="roles-list"></div>
 
@@ -892,8 +898,8 @@
                         <div class="workflow-grid">
                           <div class="field-row switch-row">
                             <div class="field-meta">
-                              <label for="live-verify-enabled">启用实机流程验证护卫（常驻规则第 7 节 + <code>SessionStart</code> 状态同步）</label>
-                              <span class="hint">启用常驻规则「实机流程验证与降级风险披露约定」（抗上下文压缩），并通过 <code>SessionStart</code> 实时同步开关态；关闭后自动跳过第 7 节约束与 <code>Stop</code> 兜底门禁</span>
+                              <label for="live-verify-enabled">启用实机流程验证护卫（常驻规则第 7 节 + <code>PreInvocation</code> 非默认覆写）</label>
+                              <span class="hint">默认开启且普通单会话静默生效（抗上下文压缩）；关闭后由 <code>PreInvocation</code> 按需注入覆写声明，并跳过第 7 节约束与 <code>Stop</code> 兜底门禁</span>
                             </div>
                             <input id="live-verify-enabled" name="liveVerification.enabled" type="checkbox" switch>
                           </div>

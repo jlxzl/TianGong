@@ -437,27 +437,67 @@ test('Stop 实机验证门禁回归：自动联动同目录 transcript_full.json
   }
 });
 
-test('SessionStart 与 Stop 实机验证门禁集成：拦截、单次去重、改后重触发、逃生口与全面豁免', () => {
+test('PreInvocation 非默认覆写与 Stop 实机验证门禁集成：默认静默、覆写状态机、拦截去重与豁免', () => {
   const env = createStopTestEnv();
   const now = 1_796_200_000_000;
   try {
     env.setQuota({ fiveHourPct: 80, weeklyPct: 85, now });
 
-    // 1. SessionStart 默认同步实机流程验证开启态与第 7 节引用；关闭开关后显式标明关闭以覆盖常驻规则第 7 节
-    const startDefault = dispatchHookEvent('SessionStart', { conversationId: 'c-start-1' }, { ...env, now });
-    const startMsg = startDefault.injectSteps[0].systemMessage.systemMessage;
-    assert.match(startMsg, /实机流程验证: 开启（含 Stop 兜底门禁）/);
-    assert.match(startMsg, /常驻规则第 7 节/);
-    assert.match(startMsg, /高危风险/);
+    // 1. 默认开启态（含 Stop 门禁）下，普通单会话 PreInvocation 完全静默（零开局注入）
+    const startDefault = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-start-1',
+      invocationNum: 0,
+      lastUserInput: '帮我看下这个函数'
+    }, { ...env, now });
+    assert.deepEqual(startDefault, {});
 
+    // 2. 面板关闭实机流程验证后，首轮 PreInvocation 注入 1 行覆写声明覆盖常驻规则第 7 节，后续同态去重静默
     const disabledSettings = cloneDefaults();
     disabledSettings.modules.quotaGuard.liveVerification.enabled = false;
-    const startOff = dispatchHookEvent('SessionStart', { conversationId: 'c-start-2' }, {
+    const startOff = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-start-2',
+      invocationNum: 0,
+      lastUserInput: '继续改代码'
+    }, {
       ...env,
       settings: disabledSettings,
       now
     });
+    assert.equal(startOff.injectSteps.length, 1);
     assert.match(startOff.injectSteps[0].systemMessage.systemMessage, /实机流程验证: 关闭/);
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: 'c-start-2',
+        invocationNum: 0,
+        lastUserInput: '下一轮'
+      }, { ...env, settings: disabledSettings, now: now + 1000 }),
+      {}
+    );
+
+    // 3. 仅关闭 Stop 兜底门禁时，注入仅规范引导覆写声明；若随后恢复默认开启态，补推 1 行恢复声明
+    const guidanceOnlySettings = cloneDefaults();
+    guidanceOnlySettings.modules.quotaGuard.liveVerification.stopGateEnabled = false;
+    const startGuidance = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-start-2',
+      invocationNum: 0,
+      lastUserInput: '仅保留规范引导'
+    }, { ...env, settings: guidanceOnlySettings, now: now + 2000 });
+    assert.match(startGuidance.injectSteps[0].systemMessage.systemMessage, /仅规范引导/);
+
+    const restored = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-start-2',
+      invocationNum: 0,
+      lastUserInput: '恢复默认开启'
+    }, { ...env, settings: cloneDefaults(), now: now + 3000 });
+    assert.match(restored.injectSteps[0].systemMessage.systemMessage, /已恢复开启/);
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: 'c-start-2',
+        invocationNum: 0,
+        lastUserInput: '恢复后应静默'
+      }, { ...env, settings: cloneDefaults(), now: now + 4000 }),
+      {}
+    );
 
     // 2. 改了核心逻辑后仅跑 npm run build && npm test -> Stop 拦截 1 次并记审计事件
     const convId = 'c-live-unit-only';

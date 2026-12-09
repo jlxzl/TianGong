@@ -110,26 +110,70 @@ export function inferRoleModelByName(workerName, roles) {
 }
 
 /**
- * 格式化精简版「天工配置表」（用于 SessionStart 注入与 PreToolUse 提示，约 80-120 tokens）
+ * 获取实机流程验证当前生效模式：
+ * - 'default'：默认开启且含 Stop 兜底门禁（常驻规则第 7 节默认态，静默生效）
+ * - 'guidance_only'：开启第 7 节规范，但已关闭 Stop 兜底门禁
+ * - 'off'：已关闭实机流程验证护卫与 Stop 兜底门禁
  */
-export function formatRoleTableText(settings) {
+export function getLiveVerificationMode(settings) {
+  const lv = settings?.modules?.quotaGuard?.liveVerification;
+  if (lv?.enabled === false) return 'off';
+  if (lv?.stopGateEnabled === false) return 'guidance_only';
+  return 'default';
+}
+
+/**
+ * 格式化精简版「天工 Swarm 实时配置表」（用于 PreInvocation 按需注入与 PreToolUse 显式模型门禁兜底）
+ */
+export function formatSwarmRoleTableText(settings) {
   const qg = settings.modules.quotaGuard;
   const r = qg.modelRouting.roles;
   const sw = qg.swarmWorkflow;
-  const lv = qg.liveVerification;
-  const lines = [
+  return [
     '【天工实时配置表】Swarm 各角色模型与编排策略（以本表为准，勿硬编码）：',
     `- L1攻坚: ${r.l1Core} | 代码审查员: ${r.codeReviewer} | 视觉审查员: ${r.visualReviewer}`,
     `- L2实施: ${r.l2Worker} | Fixer: ${r.fixer} | monitor: ${r.monitor}`,
     `- 自动审改LOOP: ${sw.autoReviewLoopEnabled ? '开启（清零退出·不限轮数）' : '关闭'} | 同根因升级L1上限: ${sw.escalationRetryLimit} 轮`
+  ].join('\n');
+}
+
+/**
+ * 格式化实机流程验证非默认态覆写声明（默认开启态返回空字符串，保持普通单会话零注入静默）
+ */
+export function formatLiveVerificationOverrideText(settings) {
+  const mode = getLiveVerificationMode(settings);
+  if (mode === 'off') {
+    return '【天工实时覆写】实机流程验证: 关闭（已跳过常驻规则第 7 节与 Stop 兜底门禁）。';
+  }
+  if (mode === 'guidance_only') {
+    return '【天工实时覆写】实机流程验证: 开启（仅规范引导，已关闭 Stop 兜底门禁；按常驻规则第 7 节执行，单次跳过 #skip-verify）。';
+  }
+  return '';
+}
+
+/**
+ * 格式化面向 PreToolUse 门禁的精简配置表（与 Swarm 实时配置表同源）
+ */
+export function formatRoleTableText(settings) {
+  return formatSwarmRoleTableText(settings);
+}
+
+/**
+ * 格式化面向侧边栏能力清单的按需注入预览文本
+ */
+export function formatCapabilitiesInjectPreview(settings) {
+  const swarmTable = formatSwarmRoleTableText(settings);
+  const overrideText = formatLiveVerificationOverrideText(settings);
+  const lines = [
+    '# 通道 A：触发 /swarm 或活跃 Swarm 会话时由 PreInvocation 按需注入',
+    swarmTable,
+    '',
+    '# 通道 B：实机流程验证开关状态（常驻规则第 7 节默认开启）'
   ];
-  if (lv?.enabled !== false) {
-    const gateNote = lv?.stopGateEnabled !== false ? '（含 Stop 兜底门禁）' : '（仅规范引导）';
-    lines.push(
-      `- 实机流程验证: 开启${gateNote}（按常驻规则第 7 节执行：优先真实入口实测，降级须显眼披露替身范围、未执行路径与高危风险；单次跳过 #skip-verify）`
-    );
+  if (overrideText) {
+    lines.push(overrideText);
   } else {
-    lines.push('- 实机流程验证: 关闭（已跳过常驻规则第 7 节与 Stop 门禁）');
+    lines.push('（当前为默认开启态含 Stop 兜底门禁：普通单会话完全静默、零开局注入；仅关闭时由 PreInvocation 注入 1 行覆写声明）');
   }
   return lines.join('\n');
 }

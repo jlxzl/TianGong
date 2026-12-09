@@ -27,6 +27,11 @@ import type {
   RankedUsageItem,
   WorkspaceGroupSummary
 } from './insights-types';
+import {
+  formatExactInt,
+  formatTokens,
+  formatTokensCompact
+} from '../core/number-format.mjs';
 
 export interface InsightsOverviewViewOptions {
   callHost: InsightsHostCaller;
@@ -38,6 +43,7 @@ export interface InsightsOverviewViewOptions {
 export interface InsightsOverviewViewHandle {
   refresh: (opts?: { forceRefresh?: boolean }) => Promise<void>;
   setDefaultRange: (range: InsightsRange) => void;
+  rerender: () => void;
   unmount: () => void;
 }
 
@@ -425,38 +431,12 @@ function computeHeatmapLevels(
   return levels;
 }
 
-function formatTokens(raw: unknown): string {
-  const n = Math.round(toSafeNum(raw, 0));
-  const abs = Math.abs(n);
-  const sign = n < 0 ? '-' : '';
-  if (abs < 1000) return `${n}`;
-  if (abs < 100_000) return `${sign}${(abs / 1000).toFixed(1)}k`;
-  if (abs < 1_000_000) return `${sign}${Math.round(abs / 1000)}k`;
-  return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
-}
-
-function formatTokensCompact(raw: unknown): string {
-  const n = Math.round(toSafeNum(raw, 0));
-  const abs = Math.abs(n);
-  const sign = n < 0 ? '-' : '';
-  if (abs < 1000) return `${n}`;
-  if (abs < 100_000) return `${sign}${(abs / 1000).toFixed(1)}k`;
-  if (abs < 1_000_000) return `${sign}${Math.round(abs / 1000)}k`;
-  if (abs < 10_000_000) return `${sign}${(abs / 1_000_000).toFixed(1)}M`;
-  if (abs < 999_500_000) return `${sign}${Math.round(abs / 1_000_000)}M`;
-  return `${sign}${(abs / 1_000_000_000).toFixed(1)}B`;
-}
-
 function formatUsdCompact(raw: unknown): string {
   const n = Math.max(0, toSafeNum(raw, 0));
   if (n === 0) return '$0';
   if (n < 1) return `$${n.toFixed(2)}`;
   if (n < 100) return `$${n.toFixed(1)}`;
   return `$${Math.round(n)}`;
-}
-
-function formatExactInt(raw: unknown): string {
-  return Math.round(toSafeNum(raw, 0)).toLocaleString('en-US');
 }
 
 function formatUsd(raw: unknown): string {
@@ -2569,6 +2549,11 @@ export function mountInsightsOverview(
           void fetchOverview({ forceRefresh: false });
         }
       }
+    },
+    rerender() {
+      if (disposed) return;
+      syncToolbarControls();
+      renderBody();
     },
     unmount() {
       if (disposed) return;

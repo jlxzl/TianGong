@@ -1171,7 +1171,7 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
               weeklyHardPct: 2
             },
             hooks: [
-              { event: 'SessionStart', configured: true, active: true, matcher: '*', description: '注入配表' }
+              { event: 'PreInvocation', configured: true, active: true, matcher: '*', description: '按需注入配表与防熔断' }
             ],
             mcp: {
               serverName: 'tiangong',
@@ -1440,7 +1440,8 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
     defaultFileSort: 'count',
     contextJumpEnabled: true,
     contextModalShortcut: 'Ctrl+Shift+K',
-    accountEmailPrivacy: 'auto'
+    accountEmailPrivacy: 'auto',
+    numberFormat: 'en'
   });
 
   // defaultOverviewRange 改成 30d 后自动同步到洞察视图

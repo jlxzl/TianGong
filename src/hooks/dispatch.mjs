@@ -1,6 +1,6 @@
 /**
  * 天工（TianGong）统一钩子调度入口
- * - 按模块注册表顺序分发 SessionStart / PreToolUse / PreInvocation / Stop
+ * - 按模块注册表顺序分发 PreToolUse / PreInvocation / Stop
  * - 全链路 Fail-Open：任何异常绝不阻断客户端运行，永远在 stdout 输出合法 JSON 并以 0 退出
  */
 
@@ -49,7 +49,7 @@ function mergeHookResults(eventName, results) {
     return out;
   }
 
-  if (eventName === 'SessionStart' || eventName === 'PreInvocation') {
+  if (eventName === 'PreInvocation') {
     const injectSteps = [];
     let terminationBehavior = '';
     for (const r of results) {

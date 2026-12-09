@@ -18,6 +18,7 @@ import {
   DELTA_BASE_MODES,
   FILE_SORT_MODES,
   INSIGHTS_RANGES,
+  NUMBER_FORMAT_MODES,
   TOOL_SORT_MODES
 } from './insights-contract.mjs';
 
@@ -119,7 +120,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
       contextJumpEnabled: true,
       // 新装默认改用 Ctrl+Alt+K，避开 Antigravity v2.39+ 官方「搜索项目」快捷键 Ctrl+Shift+K（已持久化旧值仍完整保留）
       contextModalShortcut: 'Ctrl+Alt+K',
-      accountEmailPrivacy: 'auto'
+      accountEmailPrivacy: 'auto',
+      numberFormat: 'en'
     }
   }
 });
@@ -132,6 +134,7 @@ const VALID_TIMELINE_GRANULARITIES = new Set(['step', 'turn']);
 const VALID_TIMELINE_MODES = new Set(['total', 'delta']);
 const VALID_CONTEXT_PLACEMENTS = new Set(CONTEXT_PLACEMENT_MODES);
 const VALID_ACCOUNT_EMAIL_PRIVACY = new Set(ACCOUNT_EMAIL_PRIVACY_MODES);
+const VALID_NUMBER_FORMATS = new Set(NUMBER_FORMAT_MODES);
 const VALID_AUTO_OVERVIEW_STEPS = new Set(AUTO_OVERVIEW_STEPS_OPTIONS);
 const VALID_DELTA_BASES = new Set(DELTA_BASE_MODES);
 const VALID_TOOL_SORTS = new Set(TOOL_SORT_MODES);
@@ -405,7 +408,10 @@ export function sanitizeSettings(raw) {
         contextModalShortcut: sanitizeModalShortcut(ins.contextModalShortcut, dins.contextModalShortcut),
         accountEmailPrivacy: VALID_ACCOUNT_EMAIL_PRIVACY.has(ins.accountEmailPrivacy)
           ? ins.accountEmailPrivacy
-          : dins.accountEmailPrivacy
+          : dins.accountEmailPrivacy,
+        numberFormat: VALID_NUMBER_FORMATS.has(ins.numberFormat)
+          ? ins.numberFormat
+          : dins.numberFormat
       }
     }
   };

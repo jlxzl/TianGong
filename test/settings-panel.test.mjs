@@ -1975,3 +1975,157 @@ test('额度周期与校准视图: 默认周限额趋势 + 活跃小时消耗速
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('面板设置：数字显示格式在国际三位制（en）与中文万进制（zh）间持久化并即时热切换', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-numfmt-'));
+  const now = 1_796_600_000_000;
+  try {
+    const quotaFixture = {
+      available: true,
+      accountEmail: 'dev@example.com',
+      fiveHour: { remainingPct: 80, resetTimeMs: now + 3600_000 * 3, fresh: true, ageMinutes: 1 },
+      weekly: { remainingPct: 75, resetTimeMs: now + 3600_000 * 120, fresh: true, ageMinutes: 1 }
+    };
+    const historyPayload = {
+      available: true,
+      rangeDays: 30,
+      accounts: ['dev@example.com'],
+      cycles: [
+        {
+          id: 'c-numfmt-1',
+          window: 'weekly',
+          accountEmail: 'dev@example.com',
+          active: true,
+          fresh: true,
+          remainingPct: 75,
+          usedPct: 25,
+          cycleStartMs: now - 3600_000 * 6,
+          resetTimeMs: now + 3600_000 * 120,
+          lastAt: now,
+          checkpointCount: 3,
+          observedCostUsd: 12.5,
+          observedTokens: 15_600_000,
+          observedRequests: 42,
+          activeHours: 3.5,
+          usdPerPct: 0.5,
+          estimateUsd: 50,
+          remainingUsd: 37.5
+        }
+      ]
+    };
+    const overviewPayload = {
+      schemaVersion: 1,
+      updatedAt: now,
+      range: 'cycle',
+      selectedDate: '',
+      selectedWorkspace: '',
+      query: '',
+      sort: 'recent',
+      page: 1,
+      pageSize: 12,
+      totalSessions: 1,
+      kpi: {
+        sessionsCount: 12_345,
+        totalTokens: 1_250_000,
+        totalInputTokens: 1_100_000,
+        uncachedInputTokens: 200_000,
+        cacheReadTokens: 900_000,
+        outputTokens: 150_000,
+        thinkingTokens: 100_000,
+        answerTokens: 50_000,
+        cacheHitRatePct: 81.8,
+        estimatedCostUsd: 4.5,
+        cacheDropCount: 0,
+        unexpectedDropCount: 0,
+        unexpectedWasteUsd: 0,
+        guardSavedUsd: 0,
+        activeDurationMs: 600_000
+      },
+      dailySeries: [],
+      heatmapDays: [],
+      topSkills: [],
+      topTools: [],
+      topCommands: [],
+      models: [],
+      composition: [],
+      workspaces: [],
+      sessions: []
+    };
+
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.14.1',
+            settings: loadSettings({ dataDir }),
+            quota: quotaFixture,
+            quotaHistory: historyPayload,
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.14.1' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'panel.saveSettings') {
+          const next = saveSettings(params?.patch || {}, { dataDir });
+          return {
+            savedAt: Date.now(),
+            settings: next,
+            quota: quotaFixture,
+            updateState: { status: 'current', currentVersion: '0.14.1' }
+          };
+        }
+        if (method === 'insights.overview') {
+          return overviewPayload;
+        }
+        if (method === 'panel.getQuotaHistory') {
+          return historyPayload;
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      const numFmtSel = sr.getElementById('insights-number-format');
+      const overviewMount = sr.getElementById('insights-overview-mount');
+      const historyBody = sr.getElementById('quota-history-tbody');
+      const filterEvent = sr.getElementById('filter-event');
+
+      // 1. 审计事件筛选器不再包含已废弃的 SessionStart
+      assert.equal(filterEvent.options.some((o) => o.value === 'SessionStart'), false);
+
+      // 2. 切入洞察页并验证默认为国际三位制（en）
+      session.panel.selectTab('insights');
+      assert.equal(numFmtSel.value, 'en');
+      await waitFor(() => overviewMount.textContent.includes('1.25M'));
+      assert.ok(overviewMount.textContent.includes('1.25M'), `默认总览应展示 1.25M，实际：${overviewMount.textContent}`);
+      assert.ok(historyBody.textContent.includes('15.6M tok'), `默认额度历史应展示 15.6M tok，实际：${historyBody.textContent}`);
+
+      // 3. 切换为中文万进制（zh）-> 持久化并无刷新热切换全部数字显示
+      numFmtSel.value = 'zh';
+      numFmtSel.dispatch('change');
+      await waitFor(() => loadSettings({ dataDir }).modules.insights.numberFormat === 'zh');
+      await waitFor(() => overviewMount.textContent.includes('125万'));
+      assert.ok(overviewMount.textContent.includes('125万'), `中文万进制下总览应展示 125万，实际：${overviewMount.textContent}`);
+      assert.ok(historyBody.textContent.includes('1560.0万 tok'), `中文万进制下额度历史应展示 1560.0万 tok，实际：${historyBody.textContent}`);
+
+      // 4. 切回国际三位制（en）-> 立即还原
+      numFmtSel.value = 'en';
+      numFmtSel.dispatch('change');
+      await waitFor(() => loadSettings({ dataDir }).modules.insights.numberFormat === 'en');
+      await waitFor(() => overviewMount.textContent.includes('1.25M'));
+      assert.ok(historyBody.textContent.includes('15.6M tok'));
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

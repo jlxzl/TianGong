@@ -18,6 +18,11 @@ import {
   type QuotaHistoryViewController,
   type QuotaHistoryViewPayload
 } from './quota-history-view';
+import {
+  formatQuotaCompactTokens,
+  sanitizeNumberFormat,
+  setNumberFormatMode
+} from '../core/number-format.mjs';
 
 export type AstNode =
   | string
@@ -330,7 +335,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.14.1';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.15.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -657,11 +662,7 @@ function formatShortDateTime(ts: number): string {
 }
 
 function formatCompactTokens(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) return '0';
-  if (tokens >= 1e9) return `${(tokens / 1e9).toFixed(2)}B`;
-  if (tokens >= 1e6) return `${(tokens / 1e6).toFixed(1)}M`;
-  if (tokens >= 1e3) return `${(tokens / 1e3).toFixed(1)}K`;
-  return String(Math.round(tokens));
+  return formatQuotaCompactTokens(tokens);
 }
 
 function renderPricingStatus() {
@@ -1184,8 +1185,14 @@ function renderSettings(settings: any) {
     ($('insights-modal-shortcut') as HTMLInputElement).value = resolvedShortcut;
     const privacySel = shadowRoot.getElementById('insights-account-email-privacy') as HTMLSelectElement | null;
     if (privacySel) privacySel.value = sanitizeAccountEmailPrivacy(ins.accountEmailPrivacy);
+    const numFmtSel = shadowRoot.getElementById('insights-number-format') as HTMLSelectElement | null;
+    if (numFmtSel) numFmtSel.value = sanitizeNumberFormat(ins.numberFormat);
+    const numberFormatChanged = setNumberFormatMode(ins.numberFormat);
     setModalShortcutFeedback(getModalShortcutHintForValue(resolvedShortcut), false, false);
     syncInsightsRangeFromSettings(settings);
+    if (numberFormatChanged) {
+      insightsView?.rerender();
+    }
     if (currentQuotaSnapshot !== null) {
       renderQuota(currentQuotaSnapshot);
     }
@@ -1433,6 +1440,9 @@ function collectPatchFromForm() {
         ),
         accountEmailPrivacy: sanitizeAccountEmailPrivacy(
           (shadowRoot.getElementById('insights-account-email-privacy') as HTMLSelectElement | null)?.value
+        ),
+        numberFormat: sanitizeNumberFormat(
+          (shadowRoot.getElementById('insights-number-format') as HTMLSelectElement | null)?.value
         )
       }
     }
@@ -1483,6 +1493,9 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
         }
         syncNumericFieldsFromSettings(sc.settings, forceSyncAfterSave);
         syncInsightsRangeFromSettings(sc.settings);
+        if (setNumberFormatMode(sc.settings.modules?.insights?.numberFormat)) {
+          insightsView?.rerender();
+        }
         if (sc.quota !== undefined) {
           renderQuota(sc.quota);
         } else if (currentQuotaSnapshot !== null) {

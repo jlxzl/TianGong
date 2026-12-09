@@ -1,5 +1,6 @@
 /**
- * Quota Guard - PreInvocation 处理器（规则 8 冷启动熔断闸 + 规则 9 Gemini 双档低配额自动收尾 + 规则 10 Swarm plan.json 漂移提醒 + 规则 11 长任务阶段接力换棒提醒）
+ * Quota Guard - PreInvocation 处理器
+ * 覆盖：规则 8 冷启动熔断闸 + 规则 9 Gemini 双档低配额自动收尾 + 按需配置注入（Swarm 配表 / 非默认开关覆写）+ 规则 10 Swarm plan.json 漂移提醒 + 规则 11 长任务阶段接力换棒提醒
  *
  * Phase 0 实测确认：
  * - 首轮调用的 payload.invocationNum 为 0（0-based），后续工具循环中为 1, 2...
@@ -34,6 +35,7 @@ import {
 } from './helpers.mjs';
 import { evaluateSwarmPlanDriftReminder } from './swarm-plan-drift.mjs';
 import { evaluateRelayPreInvocation } from './relay-guard.mjs';
+import { evaluateOnDemandConfigInject } from './on-demand-inject.mjs';
 
 export function handlePreInvocation(payload, ctx) {
   const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = ctx;
@@ -368,13 +370,30 @@ export function handlePreInvocation(payload, ctx) {
     }
   }
 
-  // 规则 10 与规则 11：仅在非低配额收尾态执行，避免干扰低配额刹车
+  // 非低配额收尾态：按需配置注入（Swarm 配表 / 非默认开关覆写）+ 规则 10（plan 漂移）+ 规则 11（阶段接力）
   if (!inQuotaWindDown) {
-    const driftResult = evaluateSwarmPlanDriftReminder(payload, ctx, { getHierarchy });
-    if (driftResult) return driftResult;
+    const injectSteps = [];
 
-    const relayResult = evaluateRelayPreInvocation(payload, ctx, { getHierarchy });
-    if (relayResult) return relayResult;
+    const onDemandResult = evaluateOnDemandConfigInject(payload, ctx, { getHierarchy });
+    if (Array.isArray(onDemandResult?.injectSteps)) {
+      injectSteps.push(...onDemandResult.injectSteps);
+    }
+
+    const driftResult = evaluateSwarmPlanDriftReminder(payload, ctx, { getHierarchy });
+    if (Array.isArray(driftResult?.injectSteps)) {
+      injectSteps.push(...driftResult.injectSteps);
+    }
+
+    if (!driftResult) {
+      const relayResult = evaluateRelayPreInvocation(payload, ctx, { getHierarchy });
+      if (Array.isArray(relayResult?.injectSteps)) {
+        injectSteps.push(...relayResult.injectSteps);
+      }
+    }
+
+    if (injectSteps.length > 0) {
+      return { injectSteps };
+    }
   }
 
   return {};

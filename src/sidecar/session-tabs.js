@@ -9,6 +9,11 @@
 
 import { mountSessionContextView } from '../ui/session-context-view.ts';
 import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet-view.ts';
+import {
+  formatOverviewTokens,
+  sanitizeNumberFormat,
+  setNumberFormatMode
+} from '../core/number-format.mjs';
 
 (function () {
   'use strict';
@@ -77,7 +82,8 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     'overviewAutoSteps',
     'defaultDeltaBase',
     'defaultToolSort',
-    'defaultFileSort'
+    'defaultFileSort',
+    'numberFormat'
   ];
 
   const DEFAULT_MODAL_SHORTCUT = 'Ctrl+Alt+K';
@@ -991,7 +997,8 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     defaultToolSort: 'size',
     defaultFileSort: 'count',
     contextJumpEnabled: true,
-    contextModalShortcut: DEFAULT_MODAL_SHORTCUT
+    contextModalShortcut: DEFAULT_MODAL_SHORTCUT,
+    numberFormat: 'en'
   };
 
   let badgeState = {
@@ -1361,7 +1368,8 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
         defaultToolSort: 'size',
         defaultFileSort: 'count',
         contextJumpEnabled: true,
-        contextModalShortcut: DEFAULT_MODAL_SHORTCUT
+        contextModalShortcut: DEFAULT_MODAL_SHORTCUT,
+        numberFormat: 'en'
       };
     }
     const ins = merged.insights && typeof merged.insights === 'object' ? merged.insights : {};
@@ -1397,7 +1405,8 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
           ? ins.defaultFileSort
           : 'count',
       contextJumpEnabled: ins.contextJumpEnabled !== false,
-      contextModalShortcut: normalizeShortcutString(ins.contextModalShortcut)
+      contextModalShortcut: normalizeShortcutString(ins.contextModalShortcut),
+      numberFormat: sanitizeNumberFormat(ins.numberFormat)
     };
   }
 
@@ -3410,17 +3419,6 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     return (n / (1024 * 1024)).toFixed(2) + ' MB';
   }
 
-  function formatTokensShort(raw) {
-    const n = Math.round(Number(raw || 0));
-    if (!Number.isFinite(n)) return '0';
-    const abs = Math.abs(n);
-    const sign = n < 0 ? '-' : '';
-    if (abs < 1000) return String(n);
-    if (abs < 100000) return sign + (abs / 1000).toFixed(1) + 'k';
-    if (abs < 1000000) return sign + Math.round(abs / 1000) + 'k';
-    return sign + (abs / 1000000).toFixed(2) + 'M';
-  }
-
   function formatUsdShort(raw) {
     const n = Math.max(0, Number(raw || 0));
     if (!Number.isFinite(n) || n === 0) return '$0.00';
@@ -4292,19 +4290,6 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     if (ovCardThrottleTimer && typeof ovCardThrottleTimer.unref === 'function') {
       ovCardThrottleTimer.unref();
     }
-  }
-
-  function formatOverviewTokens(raw) {
-    const n = Math.max(0, Math.round(Number(raw) || 0));
-    if (n >= 1000000) {
-      const m = n / 1000000;
-      return (m >= 10 ? Math.round(m) : Number(m.toFixed(1))) + 'M';
-    }
-    if (n >= 10000) {
-      const k = n / 1000;
-      return (k >= 100 ? Math.round(k) : Number(k.toFixed(1))) + 'k';
-    }
-    return n.toLocaleString('en-US');
   }
 
   function sanitizeOverviewTone(tone) {
@@ -5606,6 +5591,7 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     if (disposed) return;
     const prevSettings = settingsState;
     settingsState = readInsightsSettingsFromClient(rawSettingsOverride);
+    const numberFormatChanged = setNumberFormatMode(settingsState.numberFormat);
     const changedContextPatch = diffContextViewSettingsPatch(prevSettings, settingsState);
 
     const pathname = typeof location !== 'undefined' ? String(location.pathname || '') : '';
@@ -5792,6 +5778,13 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     if (changedContextPatch) {
       syncContextHandlesWithSettings(changedContextPatch);
     }
+    if (numberFormatChanged && fleetHandle && typeof fleetHandle.rerender === 'function') {
+      try {
+        fleetHandle.rerender();
+      } catch {
+        // Fail-Open：忽略编队视图数字格式热重绘异常
+      }
+    }
 
     ensureTabbarMounted();
 
@@ -5817,7 +5810,11 @@ import { mountSessionFleetView, renderAgentInspector } from '../ui/session-fleet
     }
 
     syncOverviewCard(doc, focusedOverview);
-    if (prevSettings.fleetTabVisibility !== settingsState.fleetTabVisibility && ovCardEl && ovCardConvId === currentConversationId) {
+    if (
+      (prevSettings.fleetTabVisibility !== settingsState.fleetTabVisibility || numberFormatChanged) &&
+      ovCardEl &&
+      ovCardConvId === currentConversationId
+    ) {
       renderOverviewCard();
     }
     syncContextJumpButtons(doc, focusedChatContainer, focusedOverview);

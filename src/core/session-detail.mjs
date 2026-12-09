@@ -58,7 +58,8 @@ import {
 } from './insights-contract.mjs';
 import * as modelsMod from './models.mjs';
 import * as prefixFingerprintMod from './prefix-fingerprint.mjs';
-import { getPluginDataDir } from './settings.mjs';
+import { getPluginDataDir, loadSettings } from './settings.mjs';
+import { formatCompactCount, sanitizeNumberFormat } from './number-format.mjs';
 import {
   createColdReadGate,
   foldLargeTranscriptIfNeeded,
@@ -1087,12 +1088,12 @@ function buildStepTitle(stepType, toolNames, hasMedia, skillLoads, { isForkNotic
   return stepType || '步骤';
 }
 
-function formatCompactCount(num) {
-  const n = Number(num) || 0;
-  if (Math.abs(n) >= 1000) {
-    return `${(n / 1000).toFixed(1)}k`;
+function resolveSessionNumberFormat(dataDir) {
+  try {
+    return sanitizeNumberFormat(loadSettings({ dataDir }).modules?.insights?.numberFormat);
+  } catch {
+    return 'en';
   }
-  return String(Math.round(n));
 }
 
 function safeFindHistoricalLocalPrefix(targetTsMs, { dataDir, appDataDir, localWorkspacePath }) {
@@ -1416,7 +1417,7 @@ function plausibleTpsOf(value) {
   return Number(value.toFixed(1));
 }
 
-function attachTimelineMilestones(timeline) {
+function attachTimelineMilestones(timeline, numberFormat = 'en') {
   if (!Array.isArray(timeline) || timeline.length === 0) return timeline;
 
   let longestIdx = -1;
@@ -1471,7 +1472,7 @@ function attachTimelineMilestones(timeline) {
       pushMs('longest', `耗时最长 (${Math.round(longestDur)}ms)`, 'warn');
     }
     if (i === growthIdx && maxGrowth > 0) {
-      pushMs('largest_growth', `净增长最多 (+${formatCompactCount(maxGrowth)})`, 'info');
+      pushMs('largest_growth', `净增长最多 (+${formatCompactCount(maxGrowth, numberFormat)})`, 'info');
     }
 
     pt.milestones = milestones;
@@ -1535,7 +1536,7 @@ function mergeAndCapTimingSpans(rawSpans, maxSpans = MAX_TIMING_SPANS) {
   return merged;
 }
 
-function buildTurnTimelinePoints(genTimelinePoints, unattachedEvents) {
+function buildTurnTimelinePoints(genTimelinePoints, unattachedEvents, numberFormat = 'en') {
   const turnGroups = new Map();
   for (const pt of genTimelinePoints) {
     if (!turnGroups.has(pt.turnIndex)) turnGroups.set(pt.turnIndex, []);
@@ -1618,7 +1619,7 @@ function buildTurnTimelinePoints(genTimelinePoints, unattachedEvents) {
       deltaByCategory: mergedDeltaCat,
       summaryLines: [
         first.summaryLines[0],
-        `In: ${formatCompactCount(last.totalCtxTokens)} (cache ${turnHitPct ?? 0}%, ${turnDeltaCtx >= 0 ? '+' : ''}${formatCompactCount(turnDeltaCtx)})`,
+        `In: ${formatCompactCount(last.totalCtxTokens, numberFormat)} (cache ${turnHitPct ?? 0}%, ${turnDeltaCtx >= 0 ? '+' : ''}${formatCompactCount(turnDeltaCtx, numberFormat)})`,
         last.summaryLines[2]
       ],
       events: mergedEvents,
@@ -1629,7 +1630,7 @@ function buildTurnTimelinePoints(genTimelinePoints, unattachedEvents) {
   if (unattachedEvents.length > 0 && timeline.length > 0) {
     timeline[0].events = [...unattachedEvents, ...timeline[0].events];
   }
-  return attachTimelineMilestones(timeline);
+  return attachTimelineMilestones(timeline, numberFormat);
 }
 
 function buildSessionDetailFromTranscript({
@@ -1648,6 +1649,7 @@ function buildSessionDetailFromTranscript({
   transcript,
   hasTranscript,
   hasFullTranscript,
+  numberFormat = 'en',
   now
 }) {
   let generations = initialGenerations;
@@ -2552,10 +2554,10 @@ function buildSessionDetailFromTranscript({
     const userSummaryText = spanUserSummary || (gPos === 0 ? '系统初始化或首轮上下文' : '继续工具执行与推理');
     const responseSummaryText = spanPlannerTools.length > 0
       ? `工具 ${spanPlannerTools.slice(0, 3).join(', ')}`
-      : (spanPlannerPreview || `输出 ${formatCompactCount(gen.outputTokens)} tok`);
+      : (spanPlannerPreview || `输出 ${formatCompactCount(gen.outputTokens, numberFormat)} tok`);
     const summaryLines = [
       `User: ${truncateInlineText(userSummaryText, SUMMARY_LINE_LIMIT)}`,
-      `In: ${formatCompactCount(totalCtxTokens)} (cache ${hitRatePct ?? 0}%, ${deltaCtxTokens >= 0 ? '+' : ''}${formatCompactCount(deltaCtxTokens)})`,
+      `In: ${formatCompactCount(totalCtxTokens, numberFormat)} (cache ${hitRatePct ?? 0}%, ${deltaCtxTokens >= 0 ? '+' : ''}${formatCompactCount(deltaCtxTokens, numberFormat)})`,
       `Response: ${truncateInlineText(responseSummaryText, SUMMARY_LINE_LIMIT)}`
     ];
 
@@ -2704,9 +2706,9 @@ function buildSessionDetailFromTranscript({
     if (unattachedEvents.length > 0 && timeline.length > 0) {
       timeline[0].events = [...unattachedEvents, ...timeline[0].events];
     }
-    attachTimelineMilestones(timeline);
+    attachTimelineMilestones(timeline, numberFormat);
   } else {
-    timeline = buildTurnTimelinePoints(genTimelinePoints, unattachedEvents);
+    timeline = buildTurnTimelinePoints(genTimelinePoints, unattachedEvents, numberFormat);
   }
 
   // 构造 ContextBrowserStepSummary 列表
@@ -3078,8 +3080,9 @@ function readFullSessionDetail(
     return buildEmptySessionResponse(available);
   }
 
+  const numberFormat = resolveSessionNumberFormat(dataDir);
   const fullCacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}`;
-  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}`;
+  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}|nf:${numberFormat}`;
   if (!forceRefresh) {
     const cached = getLruEntryFromMap(FULL_SESSION_LRU_CACHE, fullCacheKey, cacheStamp);
     if (cached) return { full: cached, cacheStamp, fullCacheKey, available };
@@ -3117,6 +3120,7 @@ function readFullSessionDetail(
       transcript,
       hasTranscript,
       hasFullTranscript,
+      numberFormat,
       now
     });
 
@@ -3458,9 +3462,10 @@ export function readSessionDetail(
     return buildEmptySessionResponse(available);
   }
 
+  const numberFormat = resolveSessionNumberFormat(dataDir);
   const windowTag = `${maxSteps}:${maxEvents}:${maxCommands}:${maxOpsPerFile}:${maxResponseBytes}`;
   const cacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}::${windowTag}`;
-  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}`;
+  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}|nf:${numberFormat}`;
   if (!forceRefresh) {
     const cached = getLruEntryFromMap(SESSION_LRU_CACHE, cacheKey, cacheStamp);
     if (cached) return cached;
@@ -3532,9 +3537,10 @@ export async function readSessionDetailAsync(
   }
 
   const windowTag = `${maxSteps}:${maxEvents}:${maxCommands}:${maxOpsPerFile}:${maxResponseBytes}`;
+  const numberFormat = resolveSessionNumberFormat(dataDir);
   const cacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}::${windowTag}`;
   const fullCacheKey = `${appRootDir}::${dataDir || ''}::${conversationId}::${safeGranularity}`;
-  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}`;
+  const cacheStamp = `${makeCacheStamp([dbPath, `${dbPath}-wal`, transcriptPath, summariesPath, `${summariesPath}-wal`, prefixFpPath])}|${hasFullTranscript ? 1 : 0}|p${modelsMod.getRuntimePricingVersion()}|nf:${numberFormat}`;
 
   if (!forceRefresh) {
     const cached = getLruEntryFromMap(SESSION_LRU_CACHE, cacheKey, cacheStamp);
@@ -3606,6 +3612,7 @@ export async function readSessionDetailAsync(
       transcript,
       hasTranscript: hasTranscript && !transcriptGated,
       hasFullTranscript,
+      numberFormat,
       now
     });
 

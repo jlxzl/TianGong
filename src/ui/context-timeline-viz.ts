@@ -11,6 +11,7 @@ import type {
   SessionTimingSpan,
   TimelineOverlayMetric
 } from './insights-types';
+import { formatExactInt, formatTokens } from '../core/number-format.mjs';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const TIMING_DOM_MAX = 600;
@@ -167,20 +168,6 @@ function createSvgEl(
   }
   if (text !== undefined) el.textContent = text;
   return el;
-}
-
-function formatTokens(raw: unknown): string {
-  const n = Math.round(toSafeNum(raw, 0));
-  const abs = Math.abs(n);
-  const sign = n < 0 ? '-' : '';
-  if (abs < 1000) return `${n}`;
-  if (abs < 100_000) return `${sign}${(abs / 1000).toFixed(1)}k`;
-  if (abs < 1_000_000) return `${sign}${Math.round(abs / 1000)}k`;
-  return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
-}
-
-function formatExactInt(raw: unknown): string {
-  return Math.round(toSafeNum(raw, 0)).toLocaleString('en-US');
 }
 
 function formatDuration(rawMs: unknown): string {

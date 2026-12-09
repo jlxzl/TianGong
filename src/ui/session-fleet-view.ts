@@ -21,6 +21,7 @@ import type {
   SessionEventFlag,
   SessionTabBadgeState
 } from './insights-types';
+import { formatExactInt, formatTokens } from '../core/number-format.mjs';
 
 export type FleetLiveUpdatePayload =
   | LiveConversationSummary
@@ -51,6 +52,7 @@ export interface SessionFleetViewHandle {
   refresh: (opts?: { forceRefresh?: boolean }) => Promise<void>;
   setConversation: (conversationId: string) => void;
   notifyLiveUpdate?: (live: FleetLiveUpdatePayload) => void;
+  rerender?: () => void;
   unmount: () => void;
 }
 
@@ -289,20 +291,6 @@ function makeCtxIconSpan(doc: Document, name: SvgIconName, size = 14): HTMLSpanE
 function toSafeNum(val: unknown, fallback = 0): number {
   const n = Number(val);
   return Number.isFinite(n) ? n : fallback;
-}
-
-function formatTokens(raw: unknown): string {
-  const n = Math.round(toSafeNum(raw, 0));
-  const abs = Math.abs(n);
-  const sign = n < 0 ? '-' : '';
-  if (abs < 1000) return String(n);
-  if (abs < 100_000) return `${sign}${(abs / 1000).toFixed(1)}k`;
-  if (abs < 1_000_000) return `${sign}${Math.round(abs / 1000)}k`;
-  return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
-}
-
-function formatExactInt(raw: unknown): string {
-  return Math.round(toSafeNum(raw, 0)).toLocaleString('en-US');
 }
 
 function formatUsd(raw: unknown): string {
@@ -4092,6 +4080,9 @@ export function mountSessionFleetView(
     refresh,
     setConversation,
     notifyLiveUpdate,
+    rerender() {
+      if (!unmounted) renderFull();
+    },
     unmount
   };
 }

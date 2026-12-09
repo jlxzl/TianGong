@@ -155,7 +155,8 @@ test('runtime-overview: buildCapabilitiesSnapshot 读取真实插件规则、技
 
   assert.ok(cap.injectedPromptPreview.includes('天工实时配置表'));
   assert.equal(cap.roles.length, 6);
-  assert.equal(cap.hooks.length, 4);
+  assert.equal(cap.hooks.length, 3);
+  assert.deepEqual(cap.hooks.map((h) => h.event), ['PreToolUse', 'PreInvocation', 'Stop']);
   assert.ok(cap.hooks.every((h) => h.configured && h.active));
   assert.equal(cap.mcp.configured, true);
   assert.equal(cap.mcp.active, true);

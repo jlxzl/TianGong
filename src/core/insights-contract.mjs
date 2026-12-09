@@ -79,6 +79,7 @@ export const TOOL_SORT_MODES = Object.freeze(['size', 'count', 'name']);
 export const FILE_SORT_MODES = Object.freeze(['count', 'lines', 'latest', 'path', 'name']);
 export const CONTEXT_PLACEMENT_MODES = Object.freeze(['all', 'tab', 'sidebar', 'hide']);
 export const ACCOUNT_EMAIL_PRIVACY_MODES = Object.freeze(['auto', 'mask', 'show']);
+export const NUMBER_FORMAT_MODES = Object.freeze(['en', 'zh']);
 export const AUTO_OVERVIEW_STEPS_OPTIONS = Object.freeze([0, 100, 200, 300]);
 export const SESSION_HISTORY_PARTS = Object.freeze(['steps', 'events', 'files', 'commands']);
 

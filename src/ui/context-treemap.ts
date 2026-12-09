@@ -11,6 +11,7 @@ import type {
   ContextCategoryMeta,
   ContextCategoryTone
 } from './insights-types';
+import { formatTokens } from '../core/number-format.mjs';
 
 export interface TreemapRect {
   x: number;
@@ -108,18 +109,6 @@ const CATEGORY_ORDER_INDEX: Record<ContextCategoryKey, number> = {
 function toPositiveFinite(raw: unknown): number {
   const n = Number(raw);
   return Number.isFinite(n) && n > 0 ? n : 0;
-}
-
-function formatTokens(raw: unknown): string {
-  const n = Math.round(Number(raw) || 0);
-  if (!Number.isFinite(n)) return '--';
-  const abs = Math.abs(n);
-  const sign = n < 0 ? '-' : '';
-  if (abs < 1000) return `${n}`;
-  if (abs < 100_000) return `${sign}${(abs / 1000).toFixed(1)}k`;
-  if (abs < 1_000_000) return `${sign}${Math.round(abs / 1000)}k`;
-  if (abs < 1_000_000_000_000) return `${sign}${(abs / 1_000_000).toFixed(2)}M`;
-  return `${sign}${abs.toExponential(2)}`;
 }
 
 function formatSharePct(tokens: number, totalTokens: number): string {

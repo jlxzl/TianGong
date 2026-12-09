@@ -1413,7 +1413,8 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
     const capMsg = await invokeRpc('p-caps', 'panel.getCapabilities', {});
     assert.equal(capMsg.ok, true);
     assert.ok(capMsg.result.injectedPromptPreview.includes('天工实时配置表'));
-    assert.equal(capMsg.result.hooks.length, 4);
+    assert.equal(capMsg.result.hooks.length, 3);
+    assert.deepEqual(capMsg.result.hooks.map((h) => h.event), ['PreToolUse', 'PreInvocation', 'Stop']);
     assert.equal(capMsg.result.mcp.tools.length, 5);
 
     const runQuotaTask = await invokeRpc('p-run-quota', 'panel.runServiceTask', { taskId: 'quotaSampler' });

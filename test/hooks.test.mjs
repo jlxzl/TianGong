@@ -108,22 +108,110 @@ function createFixtureEnv() {
   };
 }
 
-test('SessionStart: 注入纯 systemMessage（严格无 metadata）且同步最新角色配置', () => {
+test('PreInvocation 按需配置注入: 取消 SessionStart 全局广播、仅 /swarm 或活跃 Swarm 按指纹注入且严格无 metadata', () => {
   const env = createFixtureEnv();
+  const now = 1_795_700_000_000;
   try {
     saveSettings({
       modules: { quotaGuard: { modelRouting: { roles: { l2Worker: 'gemini-4-carbon-high' } } } }
     }, { dataDir: env.dataDir });
 
-    const out = dispatchHookEvent('SessionStart', { conversationId: 'c-start' }, env);
+    // 1. SessionStart 钩子已移除，直接调用返回空对象
+    assert.deepEqual(dispatchHookEvent('SessionStart', { conversationId: 'c-legacy' }, { ...env, now }), {});
+
+    // 2. 普通单会话（默认实机验证开启）完全静默，不注入任何配置表
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: 'c-plain',
+        invocationNum: 0,
+        lastUserInput: '帮我查一下这个报错原因'
+      }, { ...env, now }),
+      {}
+    );
+
+    // 3. 反引号内提及 `/swarm`（讨论规则）不误触发注入
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: 'c-plain',
+        invocationNum: 0,
+        lastUserInput: '文档里写的 `/swarm` 是怎么工作的？'
+      }, { ...env, now }),
+      {}
+    );
+
+    // 4. 显式发起 /swarm 时，在当轮模型推理前精准注入 1 条纯 systemMessage（严格无 metadata）
+    const out = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-swarm-1',
+      invocationNum: 0,
+      lastUserInput: '/swarm 并行重构两个模块'
+    }, { ...env, now });
     assert.equal(out.injectSteps.length, 1);
     const step = out.injectSteps[0];
     assert.ok(step.systemMessage?.systemMessage.includes('gemini-4-carbon-high'));
     assert.equal('metadata' in step.systemMessage, false, 'systemMessage 严禁携带 metadata 字段');
 
-    // 总开关关闭时返回空对象
+    // 5. 同会话后续轮次配置未变化，去重不再重复注入
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: 'c-swarm-1',
+        invocationNum: 0,
+        lastUserInput: '/swarm 继续下一波'
+      }, { ...env, now: now + 1000 }),
+      {}
+    );
+
+    // 6. 会话中途在面板修改角色模型，配表指纹变化后自动补推 1 次最新配表
+    saveSettings({
+      modules: { quotaGuard: { modelRouting: { roles: { l2Worker: 'gemini-4-hydrogen-xhigh' } } } }
+    }, { dataDir: env.dataDir });
+    const updatedOut = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-swarm-1',
+      invocationNum: 0,
+      lastUserInput: '/swarm 用新配置继续'
+    }, { ...env, now: now + 2000 });
+    assert.equal(updatedOut.injectSteps.length, 1);
+    assert.ok(updatedOut.injectSteps[0].systemMessage?.systemMessage.includes('gemini-4-hydrogen-xhigh'));
+
+    // 7. 已有活跃 Swarm 会话（未再次敲 /swarm）首次也会自动注入 1 次
+    env.addChild('w-active-1', 'l2-worker', 'c-swarm-tree', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    const treeOut = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-swarm-tree',
+      invocationNum: 0,
+      lastUserInput: '继续推进'
+    }, { ...env, now });
+    assert.equal(treeOut.injectSteps.length, 1);
+    assert.ok(treeOut.injectSteps[0].systemMessage?.systemMessage.includes('天工实时配置表'));
+
+    // 8. 非 Swarm 子代理（research / monitor）绝不注入 Swarm 配表
+    env.addChild('c-sub-research', 'research', 'c-swarm-tree', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: 'c-sub-research',
+        invocationNum: 0,
+        lastUserInput: '/swarm 子代理不应收到配表'
+      }, { ...env, now }),
+      {}
+    );
+    env.addChild('c-sub-mon', 'monitor', 'c-swarm-tree', 0, 'CASCADE_RUN_STATUS_RUNNING');
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: 'c-sub-mon',
+        invocationNum: 0,
+        lastUserInput: '/swarm monitor 不应收到配表'
+      }, { ...env, now }),
+      {}
+    );
+
+    // 9. 总开关关闭时返回空对象
     saveSettings({ enabled: false }, { dataDir: env.dataDir });
-    assert.deepEqual(dispatchHookEvent('SessionStart', { conversationId: 'c-start' }, env), {});
+    assert.deepEqual(
+      dispatchHookEvent('PreInvocation', {
+        conversationId: 'c-disabled',
+        invocationNum: 0,
+        lastUserInput: '/swarm 不会触发'
+      }, { ...env, now }),
+      {}
+    );
   } finally {
     env.cleanup();
   }
@@ -465,7 +553,10 @@ test('PreInvocation: 规则 8 首轮冷启动熔断 + #force 与规则 9 双档�
       invocationNum: 0,
       lastUserInput: '跳过 #continue'
     }, { ...env, now });
-    assert.deepEqual(skipCont, {});
+    // #continue 跳过低配额软冻结；活跃 Swarm 首次 PreInvocation 仅按需补发 1 次 Swarm 配表
+    const skipContText = (skipCont.injectSteps || []).map((s) => s.systemMessage?.systemMessage || '').join('\n');
+    assert.equal(/只收不发|强收尾/.test(skipContText), false);
+    assert.match(skipContText, /天工实时配置表/);
 
     const swarmSoft = dispatchHookEvent('PreInvocation', {
       conversationId: 'c-q-swarm',
@@ -813,7 +904,9 @@ test('全面复审回归：C1 子会话冷启动免死锁、C2 Stop 等待/子�
       modelName: 'claude-opus-5-5-high',
       lastUserInput: '临时切一下 #allow-3p'
     }, { ...env, now });
-    assert.deepEqual(root3pSwitch, {});
+    assert.notEqual(root3pSwitch.terminationBehavior, 'terminate');
+    const root3pText = (root3pSwitch.injectSteps || []).map((s) => s.systemMessage?.systemMessage || '').join('\n');
+    assert.equal(/冷启动熔断/.test(root3pText), false);
 
     // m3：行内反引号中引用 `#force` / `#allow-3p` 不误触发逃生口
     const quotedForce = dispatchHookEvent('PreInvocation', {
@@ -1003,8 +1096,12 @@ test('monitor 清理与低配额口径: 配置表、孤立 monitor 阈值与 mon
   const env = createFixtureEnv();
   const now = 1_760_000_000_000;
   try {
-    // a) SessionStart 注入的配置表不再包含 自动monitor: 且仍包含 monitor: gemini-4-hydrogen-low
-    const ss = dispatchHookEvent('SessionStart', { conversationId: 'c-ss-mon' }, { ...env, now });
+    // a) PreInvocation 触发 /swarm 时按需注入的配置表不再包含 自动monitor: 且仍包含 monitor: gemini-4-hydrogen-low
+    const ss = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-ss-mon',
+      invocationNum: 0,
+      lastUserInput: '/swarm 检查 monitor 配置'
+    }, { ...env, now });
     const ssMsg = ss.injectSteps?.[0]?.systemMessage?.systemMessage || '';
     assert.equal(ssMsg.includes('自动monitor:'), false);
     assert.ok(ssMsg.includes('monitor: gemini-4-hydrogen-low'));
@@ -1361,8 +1458,12 @@ test('审改配置表、PreToolUse overwrite 清晰化与合规轻量分流正�
   try {
     env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
 
-    // 1) SessionStart 配置表体现不限轮数清零退出，不含旧版「最大审改轮次」
-    const ss = dispatchHookEvent('SessionStart', { conversationId: 'c-pos' }, { ...env, now });
+    // 1) PreInvocation 按需注入的配置表体现不限轮数清零退出，不含旧版「最大审改轮次」
+    const ss = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-pos',
+      invocationNum: 0,
+      lastUserInput: '/swarm 执行多路改造'
+    }, { ...env, now });
     const ssText = ss.injectSteps?.[0]?.systemMessage?.systemMessage || '';
     assert.match(ssText, /清零退出·不限轮数/);
     assert.match(ssText, /同根因升级L1上限: 2 轮/);

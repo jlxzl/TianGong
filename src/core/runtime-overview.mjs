@@ -1,7 +1,7 @@
 /**
  * 天工（TianGong）后台运行时健康度与 Agent 能力只读聚合模块（零第三方依赖）
  * - buildServicesSnapshot：汇总 Sidecar 底座、CDP 桥接与 5 项后台常驻子任务的健康状态
- * - buildCapabilitiesSnapshot：只读聚合当前生效的 SessionStart 注入配表、Hooks、MCP 工具、常驻规则与技能清单
+ * - buildCapabilitiesSnapshot：只读聚合当前生效的按需注入配表、Hooks、MCP 工具、常驻规则与技能清单
  * - 全链路 Fail-Open，严格限定仅读取 pluginRoot 目录下的插件内白名单文件
  */
 
@@ -11,14 +11,13 @@ import { formatModelLabel } from './models.mjs';
 import { readPricingCache } from './pricing-store.mjs';
 import { readCacheStats } from './cache-monitor.mjs';
 import { readQuotaSamples } from './antigravity-db.mjs';
-import { formatRoleTableText } from '../modules/quota-guard/helpers.mjs';
+import { formatCapabilitiesInjectPreview } from '../modules/quota-guard/helpers.mjs';
 
 const MAX_DOC_PREVIEW_CHARS = 48_000;
 
 const HOOK_DESCRIPTIONS = Object.freeze({
-  SessionStart: '新会话启动时注入实时角色模型配表、编排策略与实机验证约定',
   PreToolUse: '拦截 swarm / invoke_subagent / run_workflow 误切 3P、低配额新派与未声明模型',
-  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、Swarm 计划漂移与阶段接力提醒',
+  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、按需注入 Swarm 配表与非默认开关覆写，以及计划漂移与阶段接力提醒',
   Stop: '检查 Swarm 实施波次是否遗漏独立审查员、源码改动是否遗漏实机流程验证，以及阶段接力会话是否遗漏拉起下一棒'
 });
 
@@ -372,13 +371,13 @@ export function buildCapabilitiesSnapshot({ pluginRoot = '', settings } = {}) {
   const ds = safeSettings.modules?.devServers || {};
   const mcpToolsAllowed = globalEnabled && ds.enabled !== false && ds.agentToolsEnabled !== false;
 
-  // 1. SessionStart 实时注入配置表与守卫红线
+  // 1. PreInvocation 按需注入配置表与守卫红线
   let injectedPromptPreview = '';
   try {
     if (qgEnabled && qg.modelRouting?.roles) {
-      injectedPromptPreview = formatRoleTableText(safeSettings);
+      injectedPromptPreview = formatCapabilitiesInjectPreview(safeSettings);
     } else {
-      injectedPromptPreview = '（当前全局或额度守卫模块已关闭，SessionStart 不会向新会话注入配置表）';
+      injectedPromptPreview = '（当前全局或额度守卫模块已关闭，PreInvocation 不会向会话按需注入配置表）';
     }
   } catch {
     injectedPromptPreview = '';
@@ -436,7 +435,7 @@ export function buildCapabilitiesSnapshot({ pluginRoot = '', settings } = {}) {
   }
   const tgHooks = hooksConfig?.tiangong || {};
   const hooksFileEnabled = tgHooks.enabled !== false;
-  for (const eventName of ['SessionStart', 'PreToolUse', 'PreInvocation', 'Stop']) {
+  for (const eventName of ['PreToolUse', 'PreInvocation', 'Stop']) {
     const entries = Array.isArray(tgHooks[eventName]) ? tgHooks[eventName] : [];
     const matcher = entries.map((e) => e?.matcher).filter(Boolean).join(' | ');
     const hookEffective = eventName === 'Stop'

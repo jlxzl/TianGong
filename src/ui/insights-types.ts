@@ -36,6 +36,8 @@ export type FileSortMode = 'count' | 'lines' | 'latest' | 'path' | 'name';
 
 export type ContextPlacementMode = 'all' | 'tab' | 'sidebar' | 'hide';
 
+export type NumberFormatMode = 'en' | 'zh';
+
 export type SessionHistoryPart = 'steps' | 'events' | 'files' | 'commands';
 
 export type SessionTabId = 'chat' | 'context' | 'fleet';
@@ -120,6 +122,7 @@ export interface InsightsSettings {
   defaultFileSort?: FileSortMode;
   contextJumpEnabled?: boolean;
   contextModalShortcut?: string;
+  numberFormat?: NumberFormatMode;
 }
 
 export interface UsageCostBreakdown {

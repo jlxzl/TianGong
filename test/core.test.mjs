@@ -1221,7 +1221,8 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
     defaultFileSort: 'count',
     contextJumpEnabled: true,
     contextModalShortcut: 'Ctrl+Alt+K',
-    accountEmailPrivacy: 'auto'
+    accountEmailPrivacy: 'auto',
+    numberFormat: 'en'
   });
 
   const valid = sanitizeSettings({
@@ -1246,7 +1247,8 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         defaultFileSort: 'lines',
         contextJumpEnabled: false,
         contextModalShortcut: 'Alt+Shift+C',
-        accountEmailPrivacy: 'mask'
+        accountEmailPrivacy: 'mask',
+        numberFormat: 'zh'
       }
     }
   });
@@ -1266,16 +1268,18 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
     defaultFileSort: 'lines',
     contextJumpEnabled: false,
     contextModalShortcut: 'Alt+Shift+C',
-    accountEmailPrivacy: 'mask'
+    accountEmailPrivacy: 'mask',
+    numberFormat: 'zh'
   });
 
   const hiddenFleet = sanitizeSettings({
-    modules: { insights: { fleetTabVisibility: 'hidden', defaultOverviewRange: '1d', contextModalShortcut: 'ctrl+alt+p', accountEmailPrivacy: 'show' } }
+    modules: { insights: { fleetTabVisibility: 'hidden', defaultOverviewRange: '1d', contextModalShortcut: 'ctrl+alt+p', accountEmailPrivacy: 'show', numberFormat: 'zh' } }
   });
   assert.equal(hiddenFleet.modules.insights.fleetTabVisibility, 'hidden');
   assert.equal(hiddenFleet.modules.insights.defaultOverviewRange, '1d');
   assert.equal(hiddenFleet.modules.insights.contextModalShortcut, 'Ctrl+Alt+P');
   assert.equal(hiddenFleet.modules.insights.accountEmailPrivacy, 'show');
+  assert.equal(hiddenFleet.modules.insights.numberFormat, 'zh');
 
   // 非法值与类型错误自动回退默认值（含重复修饰键 Ctrl+Ctrl+K 与未知隐私枚举）
   const bad = sanitizeSettings({
@@ -1289,7 +1293,8 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         defaultTimelineGranularity: 'epoch',
         defaultTimelineMode: 'cumulative',
         contextModalShortcut: 'Ctrl+Ctrl+K',
-        accountEmailPrivacy: 'secret'
+        accountEmailPrivacy: 'secret',
+        numberFormat: 'jp'
       }
     }
   });
