@@ -41,6 +41,7 @@ import { startQuotaSampler } from '../core/quota-sampler.mjs';
 import { startCacheMonitor } from '../core/cache-monitor.mjs';
 import { startContextLedgerMonitor } from '../core/context-ledger.mjs';
 import { scanPrefixFingerprintsOnce } from '../core/prefix-fingerprint.mjs';
+import { startSessionSearchIndexer } from '../core/session-search-fts.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from '../core/workspace-key.mjs';
 import { createServerSupervisor } from '../modules/dev-servers/supervisor.mjs';
 import { createCdpBridge } from './cdp-bridge.mjs';
@@ -1293,6 +1294,7 @@ export async function startSidecar(options = {}) {
   let contextLedgerMonitor = null;
   let evolutionMaintainer = null;
   let reminderEngine = null;
+  let sessionSearchIndexer = null;
 
   const supervisor = createServerSupervisor({
     dataDir,
@@ -1309,9 +1311,21 @@ export async function startSidecar(options = {}) {
     ...(options.supervisorOptions || {})
   });
 
+  const effectiveEvolutionAppDataDir = options.appDataDir || (options.dataDir ? join(dataDir, '.isolated-app') : undefined);
+  const effectiveSearchAppDataDir = options.appDataDir || (options.dataDir ? join(dataDir, '.isolated-app') : undefined);
+  const effectiveSearchClaudeDir = options.claudeProjectsDir || (options.dataDir ? join(dataDir, '.isolated-claude-projects') : undefined);
+  function getFreshSettingsForEvolution() {
+    const fp = readFileFingerprint(settingsPath);
+    if (fp !== lastSettingsFingerprint) {
+      return loadSettings({ dataDir });
+    }
+    return currentSettings;
+  }
+
   cdpBridge = createCdpBridge({
     dataDir,
     appDataDir: options.appDataDir,
+    searchAppDataDir: effectiveSearchAppDataDir,
     claudeProjectsDir: options.claudeProjectsDir,
     pluginRoot,
     version,
@@ -1319,13 +1333,15 @@ export async function startSidecar(options = {}) {
     supervisor,
     getSettings: () => currentSettings,
     isOverviewEnabled: () => isOverviewPanelEnabled(currentSettings),
+    getSearchIndexerState: () => ({ indexing: Boolean(sessionSearchIndexer?.isIndexing?.()) }),
     getServiceWorkers: () => ({
       quotaSampler,
       cacheMonitor,
       contextLedgerMonitor,
       pricingSync,
       evolutionMaintainer,
-      reminderEngine
+      reminderEngine,
+      sessionSearchIndexer
     }),
     onSettingsUpdated: () => reloadSettings(),
     onRefreshQuota: (opts) => (quotaSampler ? quotaSampler.sampleNow(opts) : null),
@@ -1419,15 +1435,6 @@ export async function startSidecar(options = {}) {
     });
   }
 
-  const effectiveEvolutionAppDataDir = options.appDataDir || (options.dataDir ? join(dataDir, '.isolated-app') : undefined);
-  function getFreshSettingsForEvolution() {
-    const fp = readFileFingerprint(settingsPath);
-    if (fp !== lastSettingsFingerprint) {
-      return loadSettings({ dataDir });
-    }
-    return currentSettings;
-  }
-
   if (!options.disableEvolution && process.env.TIANGONG_DISABLE_EVOLUTION !== '1') {
     evolutionMaintainer = createEvolutionMaintainer({
       dataDir,
@@ -1472,11 +1479,43 @@ export async function startSidecar(options = {}) {
     });
   }
 
+  if (!options.disableSessionSearch && process.env.TIANGONG_DISABLE_SESSION_SEARCH !== '1') {
+    sessionSearchIndexer = startSessionSearchIndexer({
+      dataDir,
+      appDataDir: effectiveSearchAppDataDir,
+      claudeProjectsDir: effectiveSearchClaudeDir,
+      getSettings: getFreshSettingsForEvolution,
+      initialDelayMs: options.searchInitialDelayMs ?? 60000,
+      intervalMs: options.searchIntervalMs ?? 5 * 60 * 1000,
+      catchupDelayMs: options.searchCatchupDelayMs ?? 1000,
+      onUpdate: (info) => {
+        if (cdpBridge && info?.indexedDocs > 0) {
+          void cdpBridge.broadcastEvent('session-search-updated', info);
+        }
+      },
+      ...(options.sessionSearchOptions || {})
+    });
+  }
+
   let reloadChain = Promise.resolve();
   function reloadSettings() {
     const run = reloadChain.then(async () => {
+      const prevSettings = currentSettings;
       currentSettings = loadSettings({ dataDir });
       lastSettingsFingerprint = readFileFingerprint(settingsPath);
+      if (sessionSearchIndexer) {
+        const prevEnabled = prevSettings?.enabled !== false &&
+          prevSettings?.modules?.insights?.enabled !== false &&
+          prevSettings?.modules?.insights?.search?.enabled !== false;
+        const nextEnabled = currentSettings?.enabled !== false &&
+          currentSettings?.modules?.insights?.enabled !== false &&
+          currentSettings?.modules?.insights?.search?.enabled !== false;
+        const prevClaude = prevSettings?.modules?.insights?.search?.indexClaudeHistory === true;
+        const nextClaude = currentSettings?.modules?.insights?.search?.indexClaudeHistory === true;
+        if ((!prevEnabled && nextEnabled) || (nextEnabled && !prevClaude && nextClaude)) {
+          void sessionSearchIndexer.triggerNow().catch(() => {});
+        }
+      }
       return cdpBridge.syncSettings();
     });
     reloadChain = run.catch(() => {});
@@ -1619,6 +1658,15 @@ export async function startSidecar(options = {}) {
         reminderEngine = null;
       }
 
+      if (sessionSearchIndexer) {
+        try {
+          await sessionSearchIndexer.stop();
+        } catch {
+          // 忽略跨会话全文检索索引器停机异常
+        }
+        sessionSearchIndexer = null;
+      }
+
       if (signalHandlers) {
         process.off('SIGINT', signalHandlers.onSigInt);
         process.off('SIGTERM', signalHandlers.onSigTerm);
@@ -1690,6 +1738,7 @@ export async function startSidecar(options = {}) {
     contextLedgerMonitor,
     evolutionMaintainer,
     reminderEngine,
+    sessionSearchIndexer,
     runEvolutionMaintenanceOnce: (opts) => (
       evolutionMaintainer
         ? evolutionMaintainer.runOnce(opts)

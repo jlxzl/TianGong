@@ -1824,6 +1824,61 @@ export function getEvolutionSummary({ dataDir } = {}) {
   }
 }
 
+/**
+ * 获取 Sculta 3D 通道注入命中与编辑采纳聚合统计（只读 Fail-Open）
+ * 同时兼容通道名 'sculta_3d' 与 'sculta3d'
+ */
+export function getScultaInjectStats({ dataDir } = {}) {
+  const empty = {
+    totalInjects: 0,
+    editedCount: 0,
+    noEditCount: 0,
+    pendingCount: 0,
+    adoptionRatePct: null,
+    lastInjectAt: 0
+  };
+  let db = null;
+  try {
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return empty;
+
+    const row = db.prepare(`
+      SELECT
+        SUM(CASE WHEN signal_type = 'inject' THEN 1 ELSE 0 END) AS total_injects,
+        SUM(CASE WHEN signal_type = 'inject_outcome' AND fingerprint = 'edited' THEN 1 ELSE 0 END) AS edited_count,
+        SUM(CASE WHEN signal_type = 'inject_outcome' AND fingerprint = 'no_edit' THEN 1 ELSE 0 END) AS no_edit_count,
+        SUM(CASE WHEN signal_type = 'inject' AND processed = 0 THEN 1 ELSE 0 END) AS pending_count,
+        MAX(CASE WHEN signal_type = 'inject' THEN ts ELSE NULL END) AS last_inject_at
+      FROM friction_signals
+      WHERE target IN ('sculta_3d', 'sculta3d')
+    `).get();
+
+    const totalInjects = Number(row?.total_injects || 0);
+    const editedCount = Number(row?.edited_count || 0);
+    const noEditCount = Number(row?.no_edit_count || 0);
+    const pendingCount = Number(row?.pending_count || 0);
+    const outcomeTotal = editedCount + noEditCount;
+    const adoptionRatePct = outcomeTotal > 0
+      ? Math.round((editedCount / outcomeTotal) * 1000) / 10
+      : null;
+    const rawLastTs = Number(row?.last_inject_at || 0);
+    const lastInjectAt = Number.isFinite(rawLastTs) && rawLastTs > 0 ? Math.trunc(rawLastTs) : 0;
+
+    return {
+      totalInjects,
+      editedCount,
+      noEditCount,
+      pendingCount,
+      adoptionRatePct,
+      lastInjectAt
+    };
+  } catch {
+    return empty;
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
 // =============================================================================
 // 7. 容量裁剪（C4）与记忆索引构建/读取（C5）
 // =============================================================================

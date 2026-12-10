@@ -13,6 +13,7 @@ import { readCacheStats } from './cache-monitor.mjs';
 import { readQuotaSamples } from './antigravity-db.mjs';
 import { buildPluginContextTaxReport } from './prefix-fingerprint.mjs';
 import { createDefaultDailyReviewStats, readDailyReviewStats } from './daily-review-stats.mjs';
+import { getScultaInjectStats } from './evolution-store.mjs';
 import { formatCapabilitiesInjectPreview, getSculta3dMode, getUiCraftMode } from '../modules/quota-guard/helpers.mjs';
 
 const MAX_DOC_PREVIEW_CHARS = 48_000;
@@ -39,6 +40,17 @@ const ROLE_META = Object.freeze([
   { key: 'fixer', label: '修复员（Fixer）' },
   { key: 'monitor', label: '看门狗（monitor）' }
 ]);
+
+function createDefaultScultaInjectStats() {
+  return {
+    totalInjects: 0,
+    editedCount: 0,
+    noEditCount: 0,
+    pendingCount: 0,
+    adoptionRatePct: null,
+    lastInjectAt: 0
+  };
+}
 
 function readSafeUtf8(filePath, maxChars = MAX_DOC_PREVIEW_CHARS) {
   try {
@@ -590,13 +602,24 @@ export function buildCapabilitiesSnapshot({
   }
 
   // 6. 日常代码审查门禁命中率观测统计（仅传 dataDir 时读取，避免单测污染或误读本机真实目录）
+  const hasDataDir = typeof dataDir === 'string' && dataDir.trim().length > 0;
   let dailyReviewStats;
   try {
-    dailyReviewStats = dataDir
+    dailyReviewStats = hasDataDir
       ? readDailyReviewStats({ dataDir })
       : { ...createDefaultDailyReviewStats(), totalIntercepted: 0, totalPassed: 0, totalEvaluated: 0 };
   } catch {
     dailyReviewStats = { ...createDefaultDailyReviewStats(), totalIntercepted: 0, totalPassed: 0, totalEvaluated: 0 };
+  }
+
+  // 6b. Sculta 3D 通道注入命中与编辑采纳统计（仅传 dataDir 时读取，避免单测污染或误读本机真实目录）
+  let scultaInjectStats;
+  try {
+    scultaInjectStats = hasDataDir
+      ? getScultaInjectStats({ dataDir })
+      : createDefaultScultaInjectStats();
+  } catch {
+    scultaInjectStats = createDefaultScultaInjectStats();
   }
 
   // 7. 已启用插件上下文税与冲突体检（支持 Sidecar 传入 TTL 缓存结果；单测默认隔离不读本机真实目录）
@@ -617,6 +640,7 @@ export function buildCapabilitiesSnapshot({
     roles,
     guardSummary,
     dailyReviewStats,
+    scultaInjectStats,
     pluginContextTax,
     hooks,
     mcp,

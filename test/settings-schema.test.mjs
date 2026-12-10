@@ -101,8 +101,8 @@ test.after(() => {
 });
 
 test('settings v5: 默认值完整冻结且 v4 -> v5 平滑补齐新字段', () => {
-  assert.equal(SCHEMA_VERSION, 5);
-  assert.equal(DEFAULT_SETTINGS.schemaVersion, 5);
+  assert.equal(SCHEMA_VERSION, 6);
+  assert.equal(DEFAULT_SETTINGS.schemaVersion, 6);
 
   const cp = DEFAULT_SETTINGS.modules.quotaGuard.cacheProtection;
   assert.equal(cp.coldStartModelSwitchAction, 'terminate');
@@ -157,7 +157,7 @@ test('settings v5: 默认值完整冻结且 v4 -> v5 平滑补齐新字段', () 
   writeFileSync(join(dir, 'settings.json'), JSON.stringify(v4Doc, null, 2) + '\n', 'utf8');
 
   const loaded = loadSettings({ dataDir: dir });
-  assert.equal(loaded.schemaVersion, 5);
+  assert.equal(loaded.schemaVersion, 6);
   assert.equal(loaded.modules.quotaGuard.cacheProtection.coldStartIdleMinutes, 45);
   assert.equal(loaded.modules.quotaGuard.cacheProtection.largeCtxSwitchAction, 'force_ask');
   assert.equal(loaded.modules.quotaGuard.cacheProtection.coldStartModelSwitchAction, 'terminate');
@@ -181,7 +181,7 @@ test('settings v5: 默认值完整冻结且 v4 -> v5 平滑补齐新字段', () 
     }
   }, { dataDir: dir });
 
-  assert.equal(saved.schemaVersion, 5);
+  assert.equal(saved.schemaVersion, 6);
   assert.equal(saved.modules.quotaGuard.cacheProtection.coldStartModelSwitchAction, 'warn');
   assert.equal(saved.modules.quotaGuard.cacheProtection.coldStartIdleAction, 'off');
   assert.equal(saved.modules.quotaGuard.evolution.memoryRecallMaxChars, 420);
@@ -328,6 +328,99 @@ test('settings v5: 非法枚举回退默认、越界数值钳位、非数字回�
   assert.equal(safe.modules.projectPolicy.defaultProfile, 'light_mode');
   assert.equal(safe.modules.quotaGuard.evolution.inboxSoftCap, 250);
   assert.equal(safe.modules.insights.reminders.cooldownSec, 90);
+});
+
+test('settings v6: 默认值、v5 -> v6 平滑迁移 insights.search、非法布尔回退与持久化保持', () => {
+  assert.equal(SCHEMA_VERSION, 6);
+  assert.equal(DEFAULT_SETTINGS.schemaVersion, 6);
+  assert.deepEqual(DEFAULT_SETTINGS.modules.insights.search, {
+    enabled: true,
+    indexClaudeHistory: false
+  });
+
+  // 1. 模拟旧 v5 持久化配置（不含 insights.search），验证加载后自动补齐默认值并升至 v6，且保留既有自定义项
+  const dir = makeTempDir('tg-settings-v5-');
+  const v5Doc = {
+    schemaVersion: 5,
+    enabled: true,
+    modules: {
+      insights: {
+        defaultOverviewRange: '30d',
+        reminders: {
+          titleBadgeEnabled: false,
+          cooldownSec: 90
+        }
+      }
+    }
+  };
+  writeFileSync(join(dir, 'settings.json'), JSON.stringify(v5Doc, null, 2) + '\n', 'utf8');
+
+  const loaded = loadSettings({ dataDir: dir });
+  assert.equal(loaded.schemaVersion, 6);
+  assert.equal(loaded.modules.insights.defaultOverviewRange, '30d');
+  assert.equal(loaded.modules.insights.reminders.titleBadgeEnabled, false);
+  assert.equal(loaded.modules.insights.reminders.cooldownSec, 90);
+  assert.deepEqual(loaded.modules.insights.search, {
+    enabled: true,
+    indexClaudeHistory: false
+  });
+
+  // 2. 非布尔非法值（字符串/数字/null 及整个 search 分支非对象）安全回退默认，单字段越界不影响合法兄弟字段
+  for (const invalidSearch of [
+    { enabled: 'false', indexClaudeHistory: 'true' },
+    { enabled: 0, indexClaudeHistory: 1 },
+    { enabled: null, indexClaudeHistory: null },
+    null,
+    'invalid'
+  ]) {
+    const sanitized = sanitizeSettings({
+      modules: {
+        insights: {
+          search: invalidSearch
+        }
+      }
+    });
+    assert.equal(sanitized.schemaVersion, 6);
+    assert.deepEqual(sanitized.modules.insights.search, {
+      enabled: true,
+      indexClaudeHistory: false
+    });
+  }
+
+  assert.deepEqual(
+    sanitizeSettings({ modules: { insights: { search: { enabled: 'yes', indexClaudeHistory: true } } } }).modules.insights.search,
+    { enabled: true, indexClaudeHistory: true }
+  );
+  assert.deepEqual(
+    sanitizeSettings({ modules: { insights: { search: { enabled: false, indexClaudeHistory: 1 } } } }).modules.insights.search,
+    { enabled: false, indexClaudeHistory: false }
+  );
+
+  // 3. 显式配置 { enabled: false, indexClaudeHistory: true } 持久化与重新读取保持不变
+  const saved = saveSettings({
+    modules: {
+      insights: {
+        search: {
+          enabled: false,
+          indexClaudeHistory: true
+        }
+      }
+    }
+  }, { dataDir: dir });
+  assert.equal(saved.schemaVersion, 6);
+  assert.equal(saved.modules.insights.defaultOverviewRange, '30d');
+  assert.deepEqual(saved.modules.insights.search, {
+    enabled: false,
+    indexClaudeHistory: true
+  });
+
+  const reloaded = loadSettings({ dataDir: dir });
+  assert.equal(reloaded.schemaVersion, 6);
+  assert.equal(reloaded.modules.insights.defaultOverviewRange, '30d');
+  assert.deepEqual(reloaded.modules.insights.search, {
+    enabled: false,
+    indexClaudeHistory: true
+  });
 });
 
 test('evolution-contract: 冻结契约常量完备且不可变', () => {

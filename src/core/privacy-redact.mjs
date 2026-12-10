@@ -46,7 +46,11 @@ export const WIN_USER_PATH_RE = /(?<![A-Za-z0-9_])([A-Za-z]:(?:\\\\|\\|\/)Users(
 export const POSIX_USER_PATH_RE = /(^|[\s"'`(=,:;\[\]{}<>|]|file:\/\/)(\/(?:Users|home)\/(<[^>\s]+>|\$\{[^}\s]+\}|\{[^}\s]+\}|[^\s\\\/"'`:;,)}\]>]+)(?:\/[^\s"'`<>)}\]]*)?)/g;
 
 const LINE_PLACEHOLDER_RE = /(?:\b(?:EXAMPLE|DUMMY|FAKE|PLACEHOLDER|XXXX)\b|00000000)/i;
-const PEM_BLOCK_RE = /-----BEGIN ((?:RSA |EC |OPENSSH )?PRIVATE KEY)-----(?:(?!(?:-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----))[\s\S])*?-----END \1-----/g;
+const PEM_BLOCK_RE = /-----BEGIN ((?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY)-----(?:(?!(?:-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----))[\s\S])*?-----END \1-----/g;
+const INDEX_EXTRA_SECRET_PATTERNS = [
+  /(?<![A-Za-z0-9_-])sk-(?:ant|svcacct|proj)-[A-Za-z0-9_-]{24,}(?![A-Za-z0-9_-])/g,
+  /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----/g
+];
 const WIN_USERS_PREFIX_RE = /^[A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)/i;
 const POSIX_USERS_PREFIX_RE = /^\/(?:Users|home)\//;
 const FORBIDDEN_CLONE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -298,5 +302,36 @@ export function redactSensitiveObject(value, opts = {}) {
     return walk(value, 0, new Set());
   } catch {
     return value;
+  }
+}
+
+/**
+ * 面向本地全文检索索引（search-fts.db）的仅凭据脱敏：
+ * - 移除 Bidi 控制符与 \u0000/\u0001/\u0002 控制符；
+ * - 将全部明文凭据（sk-、ghp_/github_pat_、AIza、PEM 私钥块）与 conversation:// URI 替换为 [secret]；
+ * - 显式保留个人路径，供本地检索匹配（对外诊断导出时仍使用 redactSensitiveText）。
+ */
+export function redactIndexSecrets(text, replacement = '[secret]') {
+  try {
+    if (text === null || text === undefined) return '';
+    const raw = typeof text === 'string' ? text : String(text);
+    if (!raw) return '';
+    const token = typeof replacement === 'string' && replacement ? replacement : '[secret]';
+
+    let out = raw
+      .replace(new RegExp(BIDI_CONTROL_RE.source, BIDI_CONTROL_RE.flags), '')
+      .replace(/[\u0000\u0001\u0002]/g, '');
+
+    out = out.replace(new RegExp(PEM_BLOCK_RE.source, PEM_BLOCK_RE.flags), token);
+    for (const spec of SECRET_PATTERNS) {
+      out = out.replace(new RegExp(spec.re.source, spec.re.flags), token);
+    }
+    for (const extraRe of INDEX_EXTRA_SECRET_PATTERNS) {
+      out = out.replace(new RegExp(extraRe.source, extraRe.flags), token);
+    }
+    out = out.replace(new RegExp(CONVERSATION_URI_RE.source, CONVERSATION_URI_RE.flags), token);
+    return out;
+  } catch {
+    return typeof text === 'string' ? text : '';
   }
 }

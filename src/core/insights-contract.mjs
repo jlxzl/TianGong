@@ -66,8 +66,17 @@ export const INSIGHTS_RPC_METHODS = Object.freeze({
   previewFile: 'insights.previewFile',
   sessionDelta: 'insights.sessionDelta',
   sessionHistory: 'insights.sessionHistory',
-  sessionOverviewCard: 'insights.sessionOverviewCard'
+  sessionOverviewCard: 'insights.sessionOverviewCard',
+  searchSessions: 'insights.searchSessions',
+  searchStatus: 'insights.searchStatus'
 });
+
+export const SESSION_SEARCH_SOURCES = Object.freeze(['antigravity', 'claude']);
+export const SESSION_SEARCH_ROLES = Object.freeze(['user', 'assistant', 'command', 'error']);
+export const SESSION_SEARCH_QUERY_MIN_CHARS = 1;
+export const SESSION_SEARCH_QUERY_MAX_CHARS = 200;
+export const SESSION_SEARCH_DEFAULT_LIMIT = 30;
+export const SESSION_SEARCH_MAX_LIMIT = 100;
 
 export const INSIGHTS_RANGES = Object.freeze(['cycle', 'prev_cycle', '1d', '7d', '30d']);
 export const INSIGHTS_SORTS = Object.freeze(['recent', 'tokens', 'context', 'drops', 'cost']);

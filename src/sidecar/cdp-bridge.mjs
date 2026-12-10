@@ -69,7 +69,12 @@ import { buildCapabilitiesSnapshot, buildServicesSnapshot } from '../core/runtim
 import {
   DELTA_BASE_MODES,
   INSIGHTS_RPC_METHODS,
-  SESSION_HISTORY_PARTS
+  SESSION_HISTORY_PARTS,
+  SESSION_SEARCH_DEFAULT_LIMIT,
+  SESSION_SEARCH_MAX_LIMIT,
+  SESSION_SEARCH_QUERY_MAX_CHARS,
+  SESSION_SEARCH_QUERY_MIN_CHARS,
+  SESSION_SEARCH_SOURCES
 } from '../core/insights-contract.mjs';
 import {
   previewSessionFile,
@@ -79,6 +84,7 @@ import {
   readSessionOverviewCard,
   readSessionStepDetail
 } from '../core/session-detail.mjs';
+import { getSearchIndexStatus, searchSessions } from '../core/session-search-fts.mjs';
 import {
   DEFAULT_SETTINGS,
   getPluginDataDir,
@@ -142,6 +148,7 @@ const VALID_MEMORY_STATUSES_SET = new Set(MEMORY_STATUSES);
 const VALID_INBOX_STATUSES_SET = new Set(INBOX_STATUSES);
 const VALID_INBOX_TARGET_KINDS_SET = new Set(INBOX_TARGET_KINDS);
 const VALID_PROJECT_PROFILES_SET = new Set(PROJECT_PROFILES);
+const VALID_SESSION_SEARCH_SOURCES_SET = new Set(SESSION_SEARCH_SOURCES);
 
 const REPO_WRITE_PATHS_BY_EFFECTIVE_KIND = Object.freeze({
   hygiene_rule: '.claude/hygiene.json',
@@ -267,7 +274,9 @@ const POLICY_KEY_LABELS = Object.freeze({
   'reminders.titleBadgeEnabled': '启用标题栏未读提醒角标',
   'reminders.systemNotificationEnabled': '启用热缓存闲置系统通知',
   'reminders.cacheIdleLeadMinutes': '热缓存闲置提前提醒（分钟）',
-  'reminders.cooldownSec': '轻提醒防打扰冷却（秒）'
+  'reminders.cooldownSec': '轻提醒防打扰冷却（秒）',
+  'insights.search.enabled': '启用跨会话全文检索索引',
+  'insights.search.indexClaudeHistory': '跨会话检索包含 Claude 历史记录'
 });
 
 const POLICY_PRIORITY_KEYS = [
@@ -509,6 +518,7 @@ function decodeWsMessageData(data) {
 function createInvalidParamsError(message) {
   const err = new Error(message);
   err.code = 'INVALID_PARAMS';
+  err.status = 400;
   return err;
 }
 
@@ -682,7 +692,11 @@ export function createCdpBridge(options = {}) {
   const rawSessionTabsSource = options.sessionTabsSource;
   const pluginRoot = options.pluginRoot || resolveDefaultPluginRoot();
   const appDataDir = options.appDataDir;
+  const effectiveSearchAppDataDir = options.searchAppDataDir ?? appDataDir;
   const claudeProjectsDir = options.claudeProjectsDir;
+  const getSearchIndexerState = typeof options.getSearchIndexerState === 'function'
+    ? options.getSearchIndexerState
+    : () => ({ indexing: false });
   const quotaSamplesPath = options.quotaSamplesPath;
   const findPortOwnerFn = typeof options.findPortOwnerFn === 'function' ? options.findPortOwnerFn : null;
   const killPortOwnerFn = typeof options.killPortOwnerFn === 'function' ? options.killPortOwnerFn : null;
@@ -872,6 +886,22 @@ export function createCdpBridge(options = {}) {
       }
     }
     return out;
+  }
+
+  function readSessionSearchRuntimeState() {
+    const settings = dataDir ? loadSettings({ dataDir }) : getSettings();
+    const globalEnabled = settings?.enabled !== false;
+    const insightsCfg = settings?.modules?.insights ?? settings?.insights ?? {};
+    const searchCfg = insightsCfg?.search && typeof insightsCfg.search === 'object' ? insightsCfg.search : {};
+    const enabled = Boolean(globalEnabled && insightsCfg?.enabled !== false && searchCfg.enabled !== false);
+    const claudeEnabled = Boolean(searchCfg.indexClaudeHistory === true);
+    let isIndexing = false;
+    try {
+      isIndexing = Boolean(getSearchIndexerState()?.indexing);
+    } catch {
+      isIndexing = false;
+    }
+    return { enabled, claudeEnabled, isIndexing };
   }
 
   function resolveObservedWorkspaceRootByHash(wsHash) {
@@ -2265,6 +2295,114 @@ export function createCdpBridge(options = {}) {
           dataDir,
           appDataDir
         });
+      }
+
+      case INSIGHTS_RPC_METHODS.searchSessions: {
+        if (!params || typeof params !== 'object' || Array.isArray(params)) {
+          throw createInvalidParamsError('检索参数必须为对象。');
+        }
+        if (typeof params.query !== 'string') {
+          throw createInvalidParamsError('搜索关键词不能为空（需 1..200 个字符）。');
+        }
+        const trimmedQuery = params.query.trim();
+        if (trimmedQuery.length < SESSION_SEARCH_QUERY_MIN_CHARS) {
+          throw createInvalidParamsError(`搜索关键词不能为空（至少 ${SESSION_SEARCH_QUERY_MIN_CHARS} 个字符）。`);
+        }
+        if (trimmedQuery.length > SESSION_SEARCH_QUERY_MAX_CHARS) {
+          throw createInvalidParamsError(`搜索关键词长度不能超过 ${SESSION_SEARCH_QUERY_MAX_CHARS} 个字符。`);
+        }
+
+        let normalizedSources;
+        if (params.sources !== undefined) {
+          if (!Array.isArray(params.sources)) {
+            throw createInvalidParamsError('来源筛选 sources 必须为数组。');
+          }
+          normalizedSources = [];
+          for (const src of params.sources) {
+            if (typeof src !== 'string' || !VALID_SESSION_SEARCH_SOURCES_SET.has(src.trim())) {
+              throw createInvalidParamsError('来源筛选 sources 仅允许 antigravity 或 claude。');
+            }
+            normalizedSources.push(src.trim());
+          }
+        }
+
+        if (
+          params.limit !== undefined &&
+          (!Number.isInteger(params.limit) || params.limit < 1 || params.limit > SESSION_SEARCH_MAX_LIMIT)
+        ) {
+          throw createInvalidParamsError(`分页条数 limit 必须为 1..${SESSION_SEARCH_MAX_LIMIT} 的整数。`);
+        }
+        if (
+          params.offset !== undefined &&
+          (!Number.isInteger(params.offset) || params.offset < 0)
+        ) {
+          throw createInvalidParamsError('分页偏移 offset 必须为非负整数。');
+        }
+        if (
+          params.fromMs !== undefined &&
+          params.fromMs !== null &&
+          (typeof params.fromMs !== 'number' || !Number.isFinite(params.fromMs) || params.fromMs < 0)
+        ) {
+          throw createInvalidParamsError('起始时间 fromMs 必须为非负数字或 null。');
+        }
+        if (
+          params.toMs !== undefined &&
+          params.toMs !== null &&
+          (typeof params.toMs !== 'number' || !Number.isFinite(params.toMs) || params.toMs < 0)
+        ) {
+          throw createInvalidParamsError('结束时间 toMs 必须为非负数字或 null。');
+        }
+        if (params.onlyErrors !== undefined && typeof params.onlyErrors !== 'boolean') {
+          throw createInvalidParamsError('参数 onlyErrors 必须为布尔值。');
+        }
+        if (params.onlyCommands !== undefined && typeof params.onlyCommands !== 'boolean') {
+          throw createInvalidParamsError('参数 onlyCommands 必须为布尔值。');
+        }
+        if (
+          params.workspaceRoot !== undefined &&
+          params.workspaceRoot !== null &&
+          typeof params.workspaceRoot !== 'string'
+        ) {
+          throw createInvalidParamsError('工作区路径 workspaceRoot 必须为字符串。');
+        }
+
+        const { enabled, claudeEnabled, isIndexing } = readSessionSearchRuntimeState();
+        const searchParams = {
+          ...params,
+          query: trimmedQuery,
+          ...(normalizedSources !== undefined ? { sources: normalizedSources } : {}),
+          limit: params.limit ?? SESSION_SEARCH_DEFAULT_LIMIT,
+          offset: params.offset ?? 0
+        };
+        const result = searchSessions(searchParams, {
+          dataDir,
+          appDataDir: effectiveSearchAppDataDir,
+          claudeEnabled,
+          enabled,
+          isIndexing
+        });
+        if (result && result.indexStatus && typeof result.indexStatus === 'object') {
+          result.indexStatus = {
+            ...result.indexStatus,
+            enabled
+          };
+        }
+        return result;
+      }
+
+      case INSIGHTS_RPC_METHODS.searchStatus: {
+        const { enabled, claudeEnabled, isIndexing } = readSessionSearchRuntimeState();
+        const status = getSearchIndexStatus({
+          dataDir,
+          appDataDir: effectiveSearchAppDataDir,
+          enabled,
+          claudeEnabled,
+          indexing: isIndexing
+        });
+        return {
+          ok: true,
+          status
+        };
       }
 
       case 'evolution.getSummary': {

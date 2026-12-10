@@ -23,7 +23,7 @@ import {
 } from './insights-contract.mjs';
 import { PROJECT_PROFILES } from './evolution-contract.mjs';
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   schemaVersion: SCHEMA_VERSION,
@@ -175,6 +175,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
         systemNotificationEnabled: false,
         cacheIdleLeadMinutes: 8,
         cooldownSec: 60
+      },
+      search: {
+        enabled: true,
+        indexClaudeHistory: false
       }
     }
   }
@@ -313,6 +317,7 @@ export function sanitizeSettings(raw, opts = {}) {
   const dins = defaults.modules.insights;
   const ins = isPlainObject(merged.modules?.insights) ? merged.modules.insights : dins;
   const rem = isPlainObject(ins.reminders) ? ins.reminders : dins.reminders;
+  const searchCfg = isPlainObject(ins.search) ? ins.search : dins.search;
   const au = isPlainObject(merged.autoUpdate) ? merged.autoUpdate : defaults.autoUpdate;
   const repoSlug = typeof au.repository === 'string' && REPO_SLUG_REGEX.test(au.repository.trim())
     ? au.repository.trim()
@@ -572,6 +577,10 @@ export function sanitizeSettings(raw, opts = {}) {
           systemNotificationEnabled: toBool(rem.systemNotificationEnabled, dins.reminders.systemNotificationEnabled),
           cacheIdleLeadMinutes: clampNumber(rem.cacheIdleLeadMinutes, dins.reminders.cacheIdleLeadMinutes, 2, 30, true),
           cooldownSec: clampNumber(rem.cooldownSec, dins.reminders.cooldownSec, 10, 600, true)
+        },
+        search: {
+          enabled: toBool(searchCfg.enabled, dins.search.enabled),
+          indexClaudeHistory: toBool(searchCfg.indexClaudeHistory, dins.search.indexClaudeHistory)
         }
       }
     }

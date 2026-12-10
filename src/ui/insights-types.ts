@@ -11,7 +11,9 @@ export type InsightsRpcMethod =
   | 'insights.previewFile'
   | 'insights.sessionDelta'
   | 'insights.sessionHistory'
-  | 'insights.sessionOverviewCard';
+  | 'insights.sessionOverviewCard'
+  | 'insights.searchSessions'
+  | 'insights.searchStatus';
 
 export type InsightsRange = 'cycle' | 'prev_cycle' | '1d' | '7d' | '30d';
 
@@ -124,6 +126,12 @@ export interface InsightsSettings {
   contextModalShortcut?: string;
   numberFormat?: NumberFormatMode;
   reminders?: RemindersSettings;
+  search?: InsightsSearchSettings;
+}
+
+export interface InsightsSearchSettings {
+  enabled: boolean;
+  indexClaudeHistory: boolean;
 }
 
 export interface RemindersSettings {
@@ -1399,4 +1407,79 @@ export interface DiagnosticsExportResponse {
   filePath: string;
   generatedAt: number;
   diagnostics: DiagnosticsBundlePayload;
+}
+
+/* ============================================================================
+ * 跨会话 / 跨端全文检索（search-fts.db）与 Sculta 注入统计契约（v0.22.0）
+ * ============================================================================ */
+
+export type SessionSearchSource = 'antigravity' | 'claude';
+
+export type SessionSearchRole = 'user' | 'assistant' | 'command' | 'error';
+
+export interface SessionSearchRequest {
+  query: string;
+  sources?: SessionSearchSource[];
+  workspaceRoot?: string;
+  fromMs?: number;
+  toMs?: number;
+  onlyErrors?: boolean;
+  onlyCommands?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface SessionSearchItem {
+  id: number;
+  source: SessionSearchSource;
+  conversationId: string;
+  turnIndex: number;
+  ts: number;
+  workspacePath: string;
+  role: SessionSearchRole;
+  title: string;
+  snippet: string;
+  highlight: Array<[number, number]>;
+  body: string;
+  cmdOrErr: string;
+  filePaths: string[];
+  sourcePath: string;
+}
+
+export interface SessionSearchIndexStatus {
+  enabled: boolean;
+  ftsAvailable: boolean;
+  claudeEnabled: boolean;
+  indexing: boolean;
+  totalDocs: number;
+  totalFiles: number;
+  agFiles: number;
+  claudeFiles: number;
+  lastIndexMs: number;
+  lastPruneMs: number;
+  dbBytes: number;
+  workspaces: string[];
+}
+
+export interface SessionSearchResponse {
+  total: number;
+  hasMore: boolean;
+  ftsAvailable: boolean;
+  degradedLike: boolean;
+  indexStatus: SessionSearchIndexStatus;
+  items: SessionSearchItem[];
+}
+
+export interface SessionSearchStatusResponse {
+  ok: boolean;
+  status: SessionSearchIndexStatus;
+}
+
+export interface ScultaInjectStats {
+  totalInjects: number;
+  editedCount: number;
+  noEditCount: number;
+  pendingCount: number;
+  adoptionRatePct: number | null;
+  lastInjectAt: number;
 }

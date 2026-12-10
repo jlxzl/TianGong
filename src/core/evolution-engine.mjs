@@ -1377,6 +1377,8 @@ export function runDeterministicMining({
     }
     const r2ConsumedIds = [];
     const uiNoEditByWs = new Map();
+    const scultaNoEditByWs = new Map();
+    const isScultaChannel = (ch) => ch === 'sculta_3d' || ch === 'sculta3d';
 
     for (const row of injectOutcomeRows) {
       const payload = safeParseJsonObject(row.payload_json);
@@ -1386,6 +1388,10 @@ export function runDeterministicMining({
         const ws = String(row.workspace_hash || '').trim();
         if (!uiNoEditByWs.has(ws)) uiNoEditByWs.set(ws, []);
         uiNoEditByWs.get(ws).push(row);
+      } else if (isScultaChannel(channel) && outcome === 'no_edit') {
+        const ws = String(row.workspace_hash || '').trim();
+        if (!scultaNoEditByWs.has(ws)) scultaNoEditByWs.set(ws, []);
+        scultaNoEditByWs.get(ws).push(row);
       } else {
         // 已发生编辑或其他非观测通道的 outcome 标记已消费，避免无限堆积
         r2ConsumedIds.push(row.id);
@@ -1393,42 +1399,66 @@ export function runDeterministicMining({
     }
 
     const currentUiAuto = effectiveSettings?.modules?.quotaGuard?.uiCraft?.autoInjectEnabled ?? true;
-    for (const [ws, rows] of uiNoEditByWs.entries()) {
-      if (rows.length < R2_MIN_SIGNALS) continue;
-      if (shouldYieldForLock()) {
-        return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats, r2: r2Stats };
+    const currentScultaAuto = effectiveSettings?.modules?.quotaGuard?.sculta3d?.autoInjectEnabled ?? true;
+    const calibrationChannelSpecs = [
+      {
+        rowsByWs: uiNoEditByWs,
+        channel: 'ui_craft',
+        title: '建议收紧 UI Craft 触发信号或切换轻量模式',
+        buildRationale: (count) =>
+          `UI Craft 注入后累计 ${count} 次未触发实际编辑（no_edit >= ${R2_MIN_SIGNALS}），可能存在非前端开发误唤醒，建议收紧触发信号或切换轻量模式。`,
+        buildDraftPayload: (count) => ({
+          settingPath: 'uiCraft.autoInjectEnabled',
+          currentValue: Boolean(currentUiAuto),
+          suggestedValue: false,
+          reason: `UI Craft 注入后连续/累计 ${count} 次无编辑，建议收紧 UI Craft 触发信号或为当前项目切换轻量模式`
+        })
+      },
+      {
+        rowsByWs: scultaNoEditByWs,
+        channel: 'sculta_3d',
+        title: '建议收窄 Sculta 3D 触发词或补充排除词',
+        buildRationale: (count) =>
+          `Sculta 3D 注入后 30 分钟窗口内累计 ${count} 次未发生编辑（no_edit >= ${R2_MIN_SIGNALS}），建议人工收窄触发词或补充排除词（绝不自动改正则）。`,
+        buildDraftPayload: (count) => ({
+          settingPath: 'sculta3d.autoInjectEnabled',
+          currentValue: Boolean(currentScultaAuto),
+          suggestedValue: false,
+          suggestionType: 'narrow_trigger_or_add_exclusions',
+          reason: `Sculta 3D 注入后 30 分钟窗口内累计 ${count} 次无编辑（no_edit >= ${R2_MIN_SIGNALS}），建议人工收窄触发词或补充排除词`
+        })
       }
-      const sessions = [...new Set(rows.map((r) => String(r.conversation_id || '').trim()).filter(Boolean))];
-      const title = '建议收紧 UI Craft 触发信号或切换轻量模式';
-      const createRes = createInboxProposal(
-        {
-          workspaceHash: ws,
-          targetKind: 'tiangong_calibration',
-          title,
-          rationale: safeTruncateChars(
-            `UI Craft 注入后累计 ${rows.length} 次未触发实际编辑（no_edit >= ${R2_MIN_SIGNALS}），可能存在非前端开发误唤醒，建议收紧触发信号或切换轻量模式。`,
-            MAX_PROPOSAL_RATIONALE_CHARS
-          ),
-          dedupeKey: computeProposalDedupeKey(ws, 'tiangong_calibration', title),
-          evidence: {
-            count: rows.length,
-            sessions,
-            channel: 'ui_craft'
+    ];
+
+    for (const spec of calibrationChannelSpecs) {
+      for (const [ws, rows] of spec.rowsByWs.entries()) {
+        if (rows.length < R2_MIN_SIGNALS) continue;
+        if (shouldYieldForLock()) {
+          return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats, r2: r2Stats };
+        }
+        const sessions = [...new Set(rows.map((r) => String(r.conversation_id || '').trim()).filter(Boolean))];
+        const createRes = createInboxProposal(
+          {
+            workspaceHash: ws,
+            targetKind: 'tiangong_calibration',
+            title: spec.title,
+            rationale: safeTruncateChars(spec.buildRationale(rows.length), MAX_PROPOSAL_RATIONALE_CHARS),
+            dedupeKey: computeProposalDedupeKey(ws, 'tiangong_calibration', spec.title),
+            evidence: {
+              count: rows.length,
+              sessions,
+              channel: spec.channel
+            },
+            draftPayload: spec.buildDraftPayload(rows.length),
+            estimatedTokenTax: 0
           },
-          draftPayload: {
-            settingPath: 'uiCraft.autoInjectEnabled',
-            currentValue: Boolean(currentUiAuto),
-            suggestedValue: false,
-            reason: `UI Craft 注入后连续/累计 ${rows.length} 次无编辑，建议收紧 UI Craft 触发信号或为当前项目切换轻量模式`
-          },
-          estimatedTokenTax: 0
-        },
-        { dataDir: resolvedDataDir, inboxSoftCap, skipIfLocked: false, now: nowMs }
-      );
-      if (!createRes.rejected && !createRes.skipped && createRes.id) {
-        if (createRes.deduplicated) r2Stats.deduplicated += 1;
-        else r2Stats.proposalsCreated += 1;
-        for (const r of rows) r2ConsumedIds.push(r.id);
+          { dataDir: resolvedDataDir, inboxSoftCap, skipIfLocked: false, now: nowMs }
+        );
+        if (!createRes.rejected && !createRes.skipped && createRes.id) {
+          if (createRes.deduplicated) r2Stats.deduplicated += 1;
+          else r2Stats.proposalsCreated += 1;
+          for (const r of rows) r2ConsumedIds.push(r.id);
+        }
       }
     }
 
