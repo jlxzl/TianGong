@@ -135,7 +135,6 @@ test('Windows 路径零碰撞：15+ 独立工作区 hash 零碰撞，大小写/�
     mainRepo,
     mainRepo.replace(/\\/g, '/') + '/',
     mainRepo.replace(/\\/g, '/') + '///',
-    mainRepo.replace(/\//g, '\\') + '\\',
     wt1,
     wt1.replace(/\\/g, '/') + '/',
     wt2,
@@ -148,7 +147,7 @@ test('Windows 路径零碰撞：15+ 独立工作区 hash 零碰撞，大小写/�
     const upperDrive = mainRepo[0].toUpperCase() + mainRepo.slice(1);
     const upperAll = mainRepo.toUpperCase();
     const lowerAll = mainRepo.toLowerCase();
-    variants.push(upperDrive, upperAll, lowerAll);
+    variants.push(mainRepo.replace(/\//g, '\\') + '\\', upperDrive, upperAll, lowerAll);
   }
 
   for (const v of variants) {
@@ -184,9 +183,12 @@ test('resolveClaudeProjectDirsForWorkspace: jsonl cwd 优先匹配（含多行�
   const dirByJsonl = join(claudeProjects, 'legacy-arbitrary-name');
   mkdirSync(dirByJsonl, { recursive: true });
   const padding = 'x'.repeat(20000);
+  const cwdVariant = process.platform === 'win32'
+    ? targetWs.replace(/\//g, '\\') + '\\'
+    : targetWs + '///';
   const jsonlLines = [
     JSON.stringify({ type: 'queue-operation', operation: 'enqueue', sessionId: 's1' }),
-    JSON.stringify({ type: 'user', cwd: targetWs.replace(/\//g, '\\') + '\\', sessionId: 's1' }),
+    JSON.stringify({ type: 'user', cwd: cwdVariant, sessionId: 's1' }),
     JSON.stringify({ type: 'assistant', payload: padding })
   ].join('\n');
   writeFileSync(join(dirByJsonl, 'session-1.jsonl'), jsonlLines, 'utf8');

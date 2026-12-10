@@ -5,7 +5,7 @@
 
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, posix, resolve } from 'node:path';
 
 const MAX_DOT_GIT_FILE_BYTES = 64 * 1024;
 const MAX_COMMONDIR_FILE_BYTES = 4 * 1024;
@@ -202,6 +202,16 @@ export function normalizeWorkspaceRoot(workspaceRoot, { collapseWorktree = true,
   const trimmed = workspaceRoot.trim();
   if (trimmed.includes('\0')) {
     throw new Error('工作区根目录包含非法空字节。');
+  }
+
+  // 在 POSIX 平台处理仅需纯路径归一化的 Windows 盘符路径（requireExists: false），避免 path.resolve 误拼当前 POSIX 工作目录
+  if (process.platform !== 'win32' && !requireExists && /^[A-Za-z]:[\\/]/.test(trimmed)) {
+    const slashNorm = trimmed.replace(/\\/g, '/');
+    const drive = slashNorm[0].toLowerCase();
+    const rawRest = slashNorm.slice(2);
+    const normRest = posix.normalize(rawRest.startsWith('/') ? rawRest : `/${rawRest}`);
+    const formattedWin = formatCanonicalPath(`${drive}:${normRest}`);
+    return collapseWorktree ? resolveGitMainWorktreeRoot(formattedWin) : formattedWin;
   }
 
   const absPath = resolve(trimmed);
