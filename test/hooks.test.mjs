@@ -3,10 +3,11 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
+import { isGitCommitCommand } from '../src/modules/quota-guard/daily-review-guard.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import { readRoutingStats } from '../src/core/routing-stats.mjs';
@@ -2609,6 +2610,412 @@ test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、�
     const swarmUiLowQMsg = swarmUiLowQOut.injectSteps[0].systemMessage.systemMessage;
     assert.match(swarmUiLowQMsg, /天工实时配置表/);
     assert.equal(/skills\/ui-craft\/SKILL\.md/.test(swarmUiLowQMsg), false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('PreToolUse(run_command): 仓库卫生提交前门禁优先拦截、普通命令零误拦、#skip-hygiene 放行并衔接日常审查门禁', () => {
+  const env = createFixtureEnv();
+  const now = 1_797_500_000_000;
+  const writeConvTranscript = (convId, entries) => {
+    const dir = join(env.appDataDir, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    const filePath = join(dir, 'transcript.jsonl');
+    writeFileSync(filePath, entries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    return filePath;
+  };
+  const makeSubstantiveEdit = (stepIndex, filePath, lineCount = 10) => ({
+    type: 'PLANNER_RESPONSE',
+    step_index: stepIndex,
+    tool_calls: [{
+      name: 'edit_file',
+      args: {
+        Path: filePath,
+        Target: 'const oldVal = 0;',
+        Replacement: Array.from({ length: lineCount }, (_, idx) => `const v${idx} = ${idx};`).join('\n')
+      }
+    }]
+  });
+
+  try {
+    env.setQuota({ fiveHourPct: 85, weeklyPct: 85, now });
+
+    const wsRepo = join(env.root, 'ws-hygiene-repo');
+    const wsClean = join(env.root, 'ws-clean-other');
+    mkdirSync(join(wsRepo, 'src'), { recursive: true });
+    mkdirSync(join(wsRepo, 'config'), { recursive: true });
+    mkdirSync(wsClean, { recursive: true });
+
+    execFileSync('git', ['-C', wsRepo, 'init'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', wsRepo, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', wsRepo, 'config', 'user.name', 'Tester'], { stdio: 'ignore' });
+    writeFileSync(join(wsRepo, '.gitkeep'), '', 'utf8');
+    execFileSync('git', ['-C', wsRepo, 'add', '.gitkeep'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', wsRepo, 'commit', '-m', 'init'], { stdio: 'ignore' });
+
+    // 写入 3 个实质模块 + 1 个带 UTF-8 BOM 的 JSON 硬伤并暂存
+    writeFileSync(join(wsRepo, 'src', 'mod-a.mjs'), 'export const a = 1;\n', 'utf8');
+    writeFileSync(join(wsRepo, 'src', 'mod-b.mjs'), 'export const b = 2;\n', 'utf8');
+    writeFileSync(join(wsRepo, 'src', 'mod-c.mjs'), 'export const c = 3;\n', 'utf8');
+    const bomJson = Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('{"ok":false}\n', 'utf8')]);
+    writeFileSync(join(wsRepo, 'config', 'bad.json'), bomJson);
+    execFileSync('git', ['-C', wsRepo, 'add', 'src/mod-a.mjs', 'src/mod-b.mjs', 'src/mod-c.mjs', 'config/bad.json'], { stdio: 'ignore' });
+
+    // 1) 非 commit 的普通命令即使仓库存在硬伤也绝不误拦
+    const convMain = 'c-hook-hygiene-1';
+    env.addChild(convMain, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    writeConvTranscript(convMain, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeSubstantiveEdit(2, 'src/mod-a.mjs', 10),
+      makeSubstantiveEdit(3, 'src/mod-b.mjs', 10),
+      makeSubstantiveEdit(4, 'src/mod-c.mjs', 10)
+    ]);
+
+    for (const cmd of ['git status --short', 'npm test', 'echo "git commit -m fake"']) {
+      const passNormal = dispatchHookEvent('PreToolUse', {
+        conversationId: convMain,
+        workspacePaths: [wsRepo],
+        lastUserInput: '检查仓库状态',
+        toolCall: { name: 'run_command', args: { CommandLine: cmd } }
+      }, { ...env, now });
+      assert.deepEqual(passNormal, { decision: 'allow' }, `普通命令不应被提交前门禁误拦: ${cmd}`);
+    }
+
+    // 2) git commit 命中硬伤时优先被 repo-hygiene-guard 拦截（不先走 daily-review-guard）
+    const hygieneDeny = dispatchHookEvent('PreToolUse', {
+      conversationId: convMain,
+      workspacePaths: [wsRepo],
+      lastUserInput: '提交全部改动',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: add modules"' } }
+    }, { ...env, now: now + 10 });
+    assert.equal(hygieneDeny.decision, 'deny');
+    assert.match(hygieneDeny.reason, /天工仓库卫生门禁·提交前拦截/);
+    assert.match(hygieneDeny.reason, /config\/bad\.json:1/);
+    assert.match(hygieneDeny.reason, /json_utf8_bom/);
+    assert.match(hygieneDeny.reason, /#skip-hygiene/);
+
+    const eventsAfterFirst = readEvents({ dataDir: env.dataDir, limit: 20 });
+    assert.ok(eventsAfterFirst.some((e) => e.rule === 'repo_hygiene_before_commit' && e.action === 'deny'));
+    assert.equal(eventsAfterFirst.some((e) => e.rule === 'daily_review_before_commit'), false);
+
+    // 3) 即使主工作区传另一个干净目录，git -C <wsRepo> commit 仍精准扫描目标仓库并拦截
+    const convDashC = 'c-hook-hygiene-dash-c';
+    env.addChild(convDashC, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    writeConvTranscript(convDashC, [{ type: 'USER_INPUT', step_index: 1 }]);
+    const dashCDeny = dispatchHookEvent('PreToolUse', {
+      conversationId: convDashC,
+      workspacePaths: [wsClean],
+      lastUserInput: '跨目录提交',
+      toolCall: { name: 'run_command', args: { CommandLine: `git -C "${wsRepo}" commit -m "feat: target repo"` } }
+    }, { ...env, now: now + 20 });
+    assert.equal(dashCDeny.decision, 'deny');
+    assert.match(dashCDeny.reason, /天工仓库卫生门禁·提交前拦截/);
+    assert.match(dashCDeny.reason, /config\/bad\.json:1/);
+
+    // 4) 带 #skip-hygiene 跳过仓库卫生后，继续走日常代码审查门禁（因 3 个实质文件未盲审而被拦）
+    const convSkipHygiene = 'c-hook-hygiene-skip';
+    env.addChild(convSkipHygiene, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    writeConvTranscript(convSkipHygiene, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeSubstantiveEdit(2, 'src/mod-a.mjs', 10),
+      makeSubstantiveEdit(3, 'src/mod-b.mjs', 10),
+      makeSubstantiveEdit(4, 'src/mod-c.mjs', 10)
+    ]);
+
+    const fallthroughDailyDeny = dispatchHookEvent('PreToolUse', {
+      conversationId: convSkipHygiene,
+      workspacePaths: [wsRepo],
+      lastUserInput: '确认误报直接提交 #skip-hygiene',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: skip hygiene"' } }
+    }, { ...env, now: now + 30 });
+    assert.equal(fallthroughDailyDeny.decision, 'deny');
+    assert.match(fallthroughDailyDeny.reason, /天工日常代码审查门禁·提交前拦截/);
+    assert.match(fallthroughDailyDeny.reason, /skills\/review\/SKILL\.md/);
+
+    // 5) 同时携带 #skip-hygiene 与 #skip-review 时双门禁均放行
+    const bothSkipped = dispatchHookEvent('PreToolUse', {
+      conversationId: convSkipHygiene,
+      workspacePaths: [wsRepo],
+      lastUserInput: '跳过双门禁直接提交 #skip-hygiene #skip-review',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: ship"' } }
+    }, { ...env, now: now + 40 });
+    assert.deepEqual(bothSkipped, { decision: 'allow' });
+
+    // 6) 未达日常审查阈值的小改动会话带 #skip-hygiene 应直接放行
+    const convSmall = 'c-hook-hygiene-small';
+    env.addChild(convSmall, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    writeConvTranscript(convSmall, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeSubstantiveEdit(2, 'src/mod-a.mjs', 3)
+    ]);
+    const smallSkipHygiene = dispatchHookEvent('PreToolUse', {
+      conversationId: convSmall,
+      workspacePaths: [wsRepo],
+      lastUserInput: '小修提交 #skip-hygiene',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "fix: small"' } }
+    }, { ...env, now: now + 50 });
+    assert.deepEqual(smallSkipHygiene, { decision: 'allow' });
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('PreToolUse(run_command): Major-3 回归 — -am "--dry-run"/-am "-h" 防绕过、-ah 零误拦与单行多仓不漏检第二仓', () => {
+  const env = createFixtureEnv();
+  const now = 1_797_600_000_000;
+  const writeConvTranscript = (convId, entries) => {
+    const dir = join(env.appDataDir, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(dir, { recursive: true });
+    const filePath = join(dir, 'transcript.jsonl');
+    writeFileSync(filePath, entries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    return filePath;
+  };
+  const makeSubstantiveEdit = (stepIndex, filePath, lineCount = 10) => ({
+    type: 'PLANNER_RESPONSE',
+    step_index: stepIndex,
+    tool_calls: [{
+      name: 'edit_file',
+      args: {
+        Path: filePath,
+        Target: 'const oldVal = 0;',
+        Replacement: Array.from({ length: lineCount }, (_, idx) => `const v${idx} = ${idx};`).join('\n')
+      }
+    }]
+  });
+  const initRepo = (dir) => {
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['-C', dir, 'init'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', dir, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', dir, 'config', 'user.name', 'Tester'], { stdio: 'ignore' });
+    writeFileSync(join(dir, '.gitkeep'), '', 'utf8');
+    execFileSync('git', ['-C', dir, 'add', '.gitkeep'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', dir, 'commit', '-m', 'init'], { stdio: 'ignore' });
+  };
+
+  try {
+    env.setQuota({ fiveHourPct: 85, weeklyPct: 85, now });
+
+    const cleanRepo = join(env.root, 'clean-repo');
+    const dirtyRepo = join(env.root, 'dirty-repo');
+    const dirtyMultiRepo = join(env.root, 'dirty-multi-repo');
+    initRepo(cleanRepo);
+    initRepo(dirtyRepo);
+    initRepo(dirtyMultiRepo);
+
+    const realGh = ['ghp', 'Major3HookSecretToken123456'].join('_');
+    // dirtyRepo: 已暂存干净 staged.txt，未暂存 tracked 文件 unstaged-leak.txt 含真实凭据
+    writeFileSync(join(dirtyRepo, 'staged.txt'), 'v1\n', 'utf8');
+    writeFileSync(join(dirtyRepo, 'unstaged-leak.txt'), 'clean\n', 'utf8');
+    execFileSync('git', ['-C', dirtyRepo, 'add', 'staged.txt', 'unstaged-leak.txt'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', dirtyRepo, 'commit', '-m', 'base'], { stdio: 'ignore' });
+
+    writeFileSync(join(dirtyRepo, 'staged.txt'), 'v2\n', 'utf8');
+    execFileSync('git', ['-C', dirtyRepo, 'add', 'staged.txt'], { stdio: 'ignore' });
+    writeFileSync(join(dirtyRepo, 'unstaged-leak.txt'), `token=${realGh}\n`, 'utf8');
+
+    // dirtyMultiRepo: 已暂存含密文件 multi-leak.txt
+    writeFileSync(join(dirtyMultiRepo, 'multi-leak.txt'), `secret=${realGh}\n`, 'utf8');
+    execFileSync('git', ['-C', dirtyMultiRepo, 'add', 'multi-leak.txt'], { stdio: 'ignore' });
+
+    // 1) git commit -am "--dry-run" 与 git commit -am "-h" 均必须识别并被拦截记录 repo_hygiene_before_commit
+    assert.equal(isGitCommitCommand('git commit -am "--dry-run"'), true);
+    assert.equal(isGitCommitCommand('git commit -am "-h"'), true);
+
+    const convDryMsg = 'c-major3-am-dryrun';
+    env.addChild(convDryMsg, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    writeConvTranscript(convDryMsg, [{ type: 'USER_INPUT', step_index: 1 }]);
+    const denyDryMsg = dispatchHookEvent('PreToolUse', {
+      conversationId: convDryMsg,
+      workspacePaths: [dirtyRepo],
+      lastUserInput: '提交',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -am "--dry-run"' } }
+    }, { ...env, now: now + 10 });
+    assert.equal(denyDryMsg.decision, 'deny');
+    assert.match(denyDryMsg.reason, /unstaged-leak\.txt:1/);
+    assert.ok(readEvents({ dataDir: env.dataDir, rule: 'repo_hygiene_before_commit' }).some((e) => e.conversationId === convDryMsg && e.action === 'deny'));
+
+    const convHelpMsg = 'c-major3-am-help';
+    env.addChild(convHelpMsg, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    writeConvTranscript(convHelpMsg, [{ type: 'USER_INPUT', step_index: 1 }]);
+    const denyHelpMsg = dispatchHookEvent('PreToolUse', {
+      conversationId: convHelpMsg,
+      workspacePaths: [dirtyRepo],
+      lastUserInput: '提交',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -am "-h"' } }
+    }, { ...env, now: now + 20 });
+    assert.equal(denyHelpMsg.decision, 'deny');
+    assert.match(denyHelpMsg.reason, /unstaged-leak\.txt:1/);
+    assert.ok(readEvents({ dataDir: env.dataDir, rule: 'repo_hygiene_before_commit' }).some((e) => e.conversationId === convHelpMsg && e.action === 'deny'));
+
+    // 2) 非执行短参/长参（含 git commit -ah、-m"fix" --dry-run、-am"fix" --dry-run）即使在未审查中大型改动会话中也必须放行
+    assert.equal(isGitCommitCommand('git commit -ah'), false);
+    const convNonExec = 'c-major3-nonexec';
+    env.addChild(convNonExec, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    writeConvTranscript(convNonExec, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeSubstantiveEdit(2, 'src/a.mjs', 25),
+      makeSubstantiveEdit(3, 'src/b.mjs', 25),
+      makeSubstantiveEdit(4, 'src/c.mjs', 25)
+    ]);
+    for (const cmd of [
+      'git commit -ah',
+      'git commit --dry-run',
+      'git commit -m"fix" --dry-run',
+      'git commit -am"fix" --dry-run',
+      'git commit --help',
+      'git commit --short',
+      'git commit --porcelain'
+    ]) {
+      const allowRes = dispatchHookEvent('PreToolUse', {
+        conversationId: convNonExec,
+        workspacePaths: [dirtyRepo],
+        lastUserInput: '查看提交帮助或演练',
+        toolCall: { name: 'run_command', args: { CommandLine: cmd } }
+      }, { ...env, now: now + 30 });
+      assert.deepEqual(allowRes, { decision: 'allow' }, `非执行命令不应触发拦截: ${cmd}`);
+    }
+
+    // 3) 单行多仓：首仓 cleanRepo 干净，第二仓 dirtyMultiRepo / dirtyRepo 含硬伤 -> 必须拦截并命中第二仓硬伤文件
+    const convMulti = 'c-major3-multi';
+    env.addChild(convMulti, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    writeConvTranscript(convMulti, [{ type: 'USER_INPUT', step_index: 1 }]);
+    const denyMulti = dispatchHookEvent('PreToolUse', {
+      conversationId: convMulti,
+      workspacePaths: [cleanRepo],
+      lastUserInput: '连续提交两个仓库',
+      toolCall: {
+        name: 'run_command',
+        args: { CommandLine: `git -C "${cleanRepo}" commit --allow-empty -m ok && git -C "${dirtyMultiRepo}" commit -m leak` }
+      }
+    }, { ...env, now: now + 40 });
+    assert.equal(denyMulti.decision, 'deny');
+    assert.match(denyMulti.reason, /multi-leak\.txt:1/);
+
+    const convMultiUnstaged = 'c-major3-multi-unstaged';
+    env.addChild(convMultiUnstaged, '', '', 0, 'CASCADE_RUN_STATUS_IDLE');
+    writeConvTranscript(convMultiUnstaged, [{ type: 'USER_INPUT', step_index: 1 }]);
+    const denyMultiUnstaged = dispatchHookEvent('PreToolUse', {
+      conversationId: convMultiUnstaged,
+      workspacePaths: [cleanRepo],
+      lastUserInput: '连续提交两个仓库',
+      toolCall: {
+        name: 'run_command',
+        args: { CommandLine: `git -C "${cleanRepo}" commit --allow-empty -m ok && git -C "${dirtyRepo}" commit -am leak` }
+      }
+    }, { ...env, now: now + 50 });
+    assert.equal(denyMultiUnstaged.decision, 'deny');
+    assert.match(denyMultiUnstaged.reason, /unstaged-leak\.txt:1/);
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('Stop 门禁 1 回归: final-auditor 识别、防业务 audit 词误放行与 completed 蓝图全阶段审完才豁免', () => {
+  const env = createFixtureEnv();
+  const now = 1_760_020_000_000;
+  try {
+    // 1) 晚于 fixer-final 完成的 final-auditor 必须被识别为本批次独立审查员并放行
+    const convAuditPass = 'c-stop-auditor-pass';
+    env.addChild('w-impl-1', 'fixer-final', convAuditPass, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:00:00Z');
+    env.addChild('w-audit-1', 'final-auditor', convAuditPass, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:05:00Z');
+    const resAuditPass = dispatchHookEvent('Stop', {
+      conversationId: convAuditPass,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '收尾'
+    }, { ...env, now });
+    assert.deepEqual(resAuditPass, {}, 'final-auditor 晚于实施 worker 时应识别为已审查放行');
+
+    // 2) 反向对照：名字含 audit/review 子串或 fixer 组合的业务实施员绝不能误判为审查员
+    const convAuditBiz = 'c-stop-audit-biz-impl';
+    env.addChild('w-biz-audit', 'audit-log-writer', convAuditBiz, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:00:00Z');
+    env.addChild('w-biz-hyg', 'hygiene-audit-cli', convAuditBiz, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:01:00Z');
+    env.addChild('w-biz-prev', 'preview-panel', convAuditBiz, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:02:00Z');
+    env.addChild('w-biz-ui', 'review-ui-page', convAuditBiz, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:03:00Z');
+    env.addChild('w-biz-fix1', 'review-fixer', convAuditBiz, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:04:00Z');
+    env.addChild('w-biz-fix2', 'auditor-fixer', convAuditBiz, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:05:00Z');
+    const resAuditBiz = dispatchHookEvent('Stop', {
+      conversationId: convAuditBiz,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '收尾'
+    }, { ...env, now: now + 1000 });
+    assert.equal(resAuditBiz.decision, 'continue', '含 audit/preview/review-ui/fixer 的业务实施员绝不能被误判为审查员跳过门禁');
+
+    // 3) 已 close 为 completed 且全部阶段 review 已 completed 的本会话蓝图，即使末位 worker 为 fixer 也应豁免 Gate 1
+    const wsClosedOk = join(env.root, 'ws-bp-closed-ok');
+    mkdirSync(join(wsClosedOk, '.claude'), { recursive: true });
+    const convBpClosedOk = 'c-stop-bp-closed-ok';
+    writeFileSync(join(wsClosedOk, '.claude', 'swarm-blueprint.json'), JSON.stringify({
+      version: 1,
+      id: 'bp-closed-ok',
+      kind: 'engineering',
+      status: 'completed',
+      activeConversationId: convBpClosedOk,
+      phases: [{
+        id: 'P1',
+        title: '阶段一',
+        status: 'completed',
+        stages: {
+          freeze: { status: 'completed' },
+          build: { status: 'completed' },
+          review: { status: 'completed' },
+          verify: { status: 'completed' },
+          land: { status: 'completed' }
+        }
+      }]
+    }), 'utf8');
+    env.addChild('w-fixer-late', 'fixer-final', convBpClosedOk, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:10:00Z');
+    const resBpClosedOk = dispatchHookEvent('Stop', {
+      conversationId: convBpClosedOk,
+      workspacePaths: [wsClosedOk],
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '收尾'
+    }, { ...env, now: now + 2000 });
+    assert.deepEqual(resBpClosedOk, {}, '已正式 close 且全阶段完成 review 的蓝图应豁免 Gate 1');
+
+    // 4) 反向对照：蓝图 status=completed 但存在 review=pending（未审强关）严禁豁免，必须拦截提醒
+    const wsClosedSkip = join(env.root, 'ws-bp-closed-unreviewed');
+    mkdirSync(join(wsClosedSkip, '.claude'), { recursive: true });
+    const convBpClosedSkip = 'c-stop-bp-closed-unreviewed';
+    writeFileSync(join(wsClosedSkip, '.claude', 'swarm-blueprint.json'), JSON.stringify({
+      version: 1,
+      id: 'bp-closed-unreviewed',
+      kind: 'engineering',
+      status: 'completed',
+      activeConversationId: convBpClosedSkip,
+      phases: [{
+        id: 'P1',
+        title: '阶段一',
+        status: 'completed',
+        stages: {
+          freeze: { status: 'completed' },
+          build: { status: 'completed' },
+          review: { status: 'pending' },
+          verify: { status: 'completed' },
+          land: { status: 'completed' }
+        }
+      }]
+    }), 'utf8');
+    env.addChild('w-impl-unrev', 'l2-worker', convBpClosedSkip, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:10:00Z');
+    const resBpClosedSkip = dispatchHookEvent('Stop', {
+      conversationId: convBpClosedSkip,
+      workspacePaths: [wsClosedSkip],
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '收尾'
+    }, { ...env, now: now + 3000 });
+    assert.equal(resBpClosedSkip.decision, 'continue', '未完成 review 即强制 close 的蓝图绝不可绕过 Gate 1');
   } finally {
     env.cleanup();
   }

@@ -13,14 +13,17 @@ import {
   checkBlueprintWorkspaceScopeAsync,
   checkWriteScopesConflict,
   closeBlueprint,
+  computeBlueprintHash,
   initBlueprint,
   matchPathToScopes,
   readBlueprint,
+  renderExecutionBoardMarkdown,
   resolveBlueprintPath,
+  sanitizeBlueprint,
   scopesOverlap,
   validateBlueprint
 } from '../src/core/blueprint.mjs';
-import { markRelayStageCompleted, readRelayState, updateRelayState } from '../src/core/relay.mjs';
+import { buildRelayPrompt, markRelayStageCompleted, readRelayState, updateRelayState } from '../src/core/relay.mjs';
 import { readSessionFleet, readSessionFleetAsync } from '../src/core/fleet-view.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { readEvents } from '../src/core/events.mjs';
@@ -890,6 +893,169 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       preAfterCompact.injectSteps?.some((s) => s.systemMessage?.systemMessage?.includes('天工压缩后锚点重注')),
       '波间全员退役压缩后须借助绑定蓝图自动重注 Swarm 配表与手册'
     );
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('blueprint acceptanceCriteria: 向后兼容、指纹感知、执行板渲染、CLI 透出与多 Phase relay 自动透传', async () => {
+  const env = createBlueprintFixtureEnv();
+  try {
+    const now = 1_796_980_000_000;
+
+    // 1) 旧蓝图 JSON 缺少 acceptanceCriteria 字段 -> 向后兼容为 []，且执行板不渲染锚点段
+    const legacyRaw = makeSampleEngineeringBlueprint();
+    delete legacyRaw.acceptanceCriteria;
+    const legacyBp = sanitizeBlueprint(legacyRaw);
+    assert.deepEqual(legacyBp.acceptanceCriteria, []);
+    const legacyBoard = renderExecutionBoardMarkdown(legacyBp);
+    assert.equal(legacyBoard.includes('## 原始验收锚点（不可漂移）'), false);
+
+    // 读盘旧格式文件也向后兼容为空数组
+    const legacyPath = join(env.workspaceRoot, '.claude', 'legacy-bp.json');
+    mkdirSync(join(env.workspaceRoot, '.claude'), { recursive: true });
+    writeFileSync(legacyPath, JSON.stringify(legacyRaw, null, 2), 'utf8');
+    assert.deepEqual(readBlueprint(legacyPath).acceptanceCriteria, []);
+
+    // 2) 带 acceptanceCriteria -> trim/去重、指纹感知、执行板逐条渲染
+    const criteria = [
+      '全部 CLI 输出必须保持零第三方依赖与 UTF-8 无 BOM',
+      '多 Phase 换棒后禁止漏掉首轮约定的兼容旧档边界'
+    ];
+    const withCriteriaBp = sanitizeBlueprint(makeSampleEngineeringBlueprint({
+      acceptanceCriteria: [`  ${criteria[0]}  `, criteria[1], criteria[0], '   ']
+    }));
+    assert.deepEqual(withCriteriaBp.acceptanceCriteria, criteria);
+
+    const hashA = computeBlueprintHash(withCriteriaBp);
+    const hashB = computeBlueprintHash(sanitizeBlueprint(makeSampleEngineeringBlueprint({
+      acceptanceCriteria: [criteria[0], '改为另一条硬性要求']
+    })));
+    const hashEmpty = computeBlueprintHash(legacyBp);
+    assert.notEqual(hashA, hashEmpty, '新增 acceptanceCriteria 必须改变蓝图结构指纹');
+    assert.notEqual(hashA, hashB, '改写 acceptanceCriteria 任意条目必须改变蓝图结构指纹');
+
+    const boardMd = renderExecutionBoardMarkdown(withCriteriaBp);
+    assert.match(boardMd, /## 原始验收锚点（不可漂移）/);
+    assert.ok(boardMd.includes(`- [ ] ${criteria[0]}`));
+    assert.ok(boardMd.includes(`- [ ] ${criteria[1]}`));
+
+    // 3) blueprint-cli: init / validate / status 的 JSON 与 --text 输出透出 acceptanceCriteria
+    const twoPhaseInput = makeSampleEngineeringBlueprint({
+      acceptanceCriteria: criteria,
+      phases: [
+        makeSampleEngineeringBlueprint().phases[0],
+        {
+          id: 'P2',
+          title: '第二阶段收口',
+          stages: {
+            freeze: { status: 'skipped', sharedFiles: [], contracts: [] },
+            build: { waves: [{ id: 'W1', slices: [{ id: 'P2-S1', owner: 'worker-c', writeScopes: ['src/mod-c/'], verifyCmd: 'npm test' }] }] },
+            review: { strategy: 'single', invariants: ['无回归'] },
+            verify: { mode: 'live', entryPoints: ['dist/cli.mjs'], scenarios: ['实机跑通 P2'] },
+            land: { regressionCmd: 'npm test', commitStrategy: '阶段提交' }
+          }
+        }
+      ]
+    });
+    const inputPath = join(env.root, 'bp-criteria.json');
+    writeFileSync(inputPath, JSON.stringify(twoPhaseInput, null, 2), 'utf8');
+
+    const captureCli = async (argv) => {
+      const origWrite = process.stdout.write;
+      let buf = '';
+      process.stdout.write = (chunk) => {
+        buf += String(chunk);
+        return true;
+      };
+      try {
+        const code = await runBlueprintCli(argv);
+        return { code, stdout: buf };
+      } finally {
+        process.stdout.write = origWrite;
+      }
+    };
+
+    const valJsonRes = await captureCli(['validate', '--workspace', env.workspaceRoot, '--file', inputPath, '--data-dir', env.dataDir]);
+    assert.equal(valJsonRes.code, 0);
+    const valJson = JSON.parse(valJsonRes.stdout);
+    assert.deepEqual(valJson.acceptanceCriteria, criteria);
+    assert.equal(valJson.acceptanceCriteriaCount, 2);
+
+    const valTextRes = await captureCli(['validate', '--workspace', env.workspaceRoot, '--file', inputPath, '--data-dir', env.dataDir, '--text']);
+    assert.equal(valTextRes.code, 0);
+    assert.match(valTextRes.stdout, /原始验收锚点（2 项）：/);
+    assert.ok(valTextRes.stdout.includes(`- [ ] ${criteria[0]}`));
+    assert.match(valTextRes.stdout, /acceptanceCriteriaCount=2/);
+
+    const convId = 'c-bp-criteria-1';
+    const initJsonRes = await captureCli(['init', '--workspace', env.workspaceRoot, '--file', inputPath, '--conversation', convId, '--data-dir', env.dataDir]);
+    assert.equal(initJsonRes.code, 0);
+    const initJson = JSON.parse(initJsonRes.stdout);
+    assert.deepEqual(initJson.acceptanceCriteria, criteria);
+    assert.equal(initJson.acceptanceCriteriaCount, 2);
+    assert.equal(initJson.relayLinked, true);
+
+    const statusJsonRes = await captureCli(['status', '--workspace', env.workspaceRoot, '--conversation', convId, '--data-dir', env.dataDir]);
+    assert.equal(statusJsonRes.code, 0);
+    const statusJson = JSON.parse(statusJsonRes.stdout);
+    assert.deepEqual(statusJson.acceptanceCriteria, criteria);
+    assert.equal(statusJson.acceptanceCriteriaCount, 2);
+
+    const statusTextRes = await captureCli(['status', '--workspace', env.workspaceRoot, '--conversation', convId, '--data-dir', env.dataDir, '--text']);
+    assert.equal(statusTextRes.code, 0);
+    assert.match(statusTextRes.stdout, /原始验收锚点（2 项）：/);
+    assert.ok(statusTextRes.stdout.includes(`- [ ] ${criteria[1]}`));
+    assert.match(statusTextRes.stdout, /acceptanceCriteriaCount=2/);
+
+    const initTextWs = join(env.root, 'ws-cli-text');
+    mkdirSync(initTextWs, { recursive: true });
+    const initTextRes = await captureCli(['init', '--workspace', initTextWs, '--file', inputPath, '--data-dir', env.dataDir, '--text']);
+    assert.equal(initTextRes.code, 0);
+    assert.match(initTextRes.stdout, /原始验收锚点（2 项）：/);
+    assert.ok(initTextRes.stdout.includes(`- [ ] ${criteria[0]}`));
+    assert.match(initTextRes.stdout, /acceptanceCriteriaCount=2/);
+
+    // 4) 多 Phase 蓝图联动 relay-state 自动透传 acceptanceCriteria，且接力开场白原样包含全部验收锚点
+    const relayStatePath = join(env.workspaceRoot, '.claude', 'relay-state.json');
+    const relayState = readRelayState(relayStatePath);
+    assert.ok(relayState);
+    assert.deepEqual(relayState.acceptanceCriteria, criteria);
+
+    const handoffPrompt = buildRelayPrompt(relayState, {
+      targetStage: relayState.stages[1],
+      branch: 'main',
+      baselineCommit: 'abc1234',
+      appDataDir: env.appDataDir
+    });
+    assert.match(handoffPrompt, /【原始硬性验收锚点（严禁漂移或遗漏）】/);
+    for (const c of criteria) {
+      assert.ok(handoffPrompt.includes(`- [ ] ${c}`), `接力开场白必须原样包含验收锚点：${c}`);
+    }
+
+    // 5) 同活跃链重 init 更新 acceptanceCriteria 时，同步更新 relay-state.json 并保留既有 hop 历史
+    updateRelayState(relayStatePath, (cur) => {
+      cur.hopCount = 1;
+      cur.hops = [{ hopIndex: 1, fromConversationId: 'c-0', toConversationId: convId, stageId: 'P1', baselineCommit: 'abc', model: 'm', spawnedAt: now }];
+      return cur;
+    });
+    const updatedCriteria = [...criteria, '新增第三条不可漂移硬约束'];
+    const reInitRes = initBlueprint({
+      ...twoPhaseInput,
+      acceptanceCriteria: updatedCriteria
+    }, { workspaceRoot: env.workspaceRoot, conversationId: convId, dataDir: env.dataDir, now: now + 10 });
+    assert.equal(reInitRes.ok, true);
+    const syncedRelay = readRelayState(relayStatePath);
+    assert.equal(syncedRelay.hopCount, 1);
+    assert.deepEqual(syncedRelay.acceptanceCriteria, updatedCriteria);
+
+    // 6) R1 回归(m1): 非字符串脏元素不得被强转混入 acceptanceCriteria 或其他字符串数组字段
+    const dirtyBp = sanitizeBlueprint(makeSampleEngineeringBlueprint({
+      acceptanceCriteria: ['valid', { a: 1 }, 123, true, null, undefined, '  '],
+      nonGoals: ['valid-goal', { b: 2 }, 456, false, null]
+    }));
+    assert.deepEqual(dirtyBp.acceptanceCriteria, ['valid']);
+    assert.deepEqual(dirtyBp.nonGoals, ['valid-goal']);
   } finally {
     env.cleanup();
   }

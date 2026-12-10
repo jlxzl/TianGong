@@ -40,6 +40,7 @@ export const DEPLOY_FILES = Object.freeze([
   'dist/relay-cli.mjs',
   'dist/blueprint-cli.mjs',
   'dist/ui-audit-cli.mjs',
+  'dist/hygiene-audit-cli.mjs',
   'sidecars/native-bridge/sidecar.json',
   'sidecars/native-bridge/main.mjs',
   'sidecars/native-bridge/relaunch-antigravity.cmd'
@@ -87,6 +88,7 @@ export const REQUIRED_CORE_FILES = Object.freeze([
   'dist/relay-cli.mjs',
   'dist/blueprint-cli.mjs',
   'dist/ui-audit-cli.mjs',
+  'dist/hygiene-audit-cli.mjs',
   'sidecars/native-bridge/sidecar.json',
   'sidecars/native-bridge/main.mjs',
   'sidecars/native-bridge/relaunch-antigravity.cmd'

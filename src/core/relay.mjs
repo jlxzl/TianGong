@@ -45,6 +45,20 @@ function normalizeSlashPath(p) {
   return String(p || '').replace(/\\/g, '/');
 }
 
+function dedupeStrings(arr) {
+  if (!Array.isArray(arr)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
 export function getWorkspaceRelayStatePath(workspaceRoot) {
   const root = String(workspaceRoot || '').trim();
   if (!root) return '';
@@ -160,9 +174,8 @@ export function sanitizeRelayState(raw) {
   const stages = Array.isArray(raw.stages)
     ? raw.stages.map(normalizeStageItem).filter(Boolean)
     : [];
-  const charterFiles = Array.isArray(raw.charterFiles)
-    ? [...new Set(raw.charterFiles.map((s) => String(s || '').trim()).filter(Boolean))]
-    : [];
+  const charterFiles = dedupeStrings(raw.charterFiles);
+  const acceptanceCriteria = dedupeStrings(raw.acceptanceCriteria);
   const tags = Array.isArray(raw.tags)
     ? [...new Set(raw.tags.map((s) => String(s || '').trim()).filter(Boolean))]
     : ['tiangong-relay'];
@@ -187,6 +200,7 @@ export function sanitizeRelayState(raw) {
     projectTitle: String(raw.projectTitle || '').trim(),
     workspaceRoot: String(raw.workspaceRoot || '').trim(),
     charterFiles,
+    acceptanceCriteria,
     boardFile: String(raw.boardFile || DEFAULT_BOARD_REL_PATH).trim() || DEFAULT_BOARD_REL_PATH,
     mode,
     tags: tags.length > 0 ? tags : ['tiangong-relay'],
@@ -246,6 +260,7 @@ export function initRelayState({
   statePath = '',
   projectTitle = '',
   charterFiles = [],
+  acceptanceCriteria = [],
   boardFile = DEFAULT_BOARD_REL_PATH,
   stages = [],
   mode = 'swarm',
@@ -280,6 +295,7 @@ export function initRelayState({
     projectTitle: String(projectTitle || '').trim() || resolvedWorkspace.split(/[\\/]/).filter(Boolean).pop() || '多阶段接力任务',
     workspaceRoot: resolvedWorkspace,
     charterFiles,
+    acceptanceCriteria,
     boardFile,
     mode,
     tags: [...new Set(finalTags)],
@@ -827,6 +843,14 @@ export function buildRelayPrompt(state, {
   lines.push(`- 本棒首要目标：${targetStage ? `${targetStage.id}（${targetStage.title}）` : '按交接板推进剩余阶段'}`);
   lines.push(`- 全部剩余阶段：${remainingList.join(' -> ')}`);
   lines.push('');
+  const acceptanceCriteria = dedupeStrings(state?.acceptanceCriteria);
+  if (acceptanceCriteria.length > 0) {
+    lines.push('【原始硬性验收锚点（严禁漂移或遗漏）】');
+    for (const criterion of acceptanceCriteria) {
+      lines.push(`- [ ] ${criterion}`);
+    }
+    lines.push('');
+  }
   lines.push('【开局必读（严格按顺序读完再动手，不可跳过）】');
   if (state.mode === 'swarm') {
     lines.push(`- Antigravity 原生蜂群协调者指南（HTTP CreateConversation 不会自动展开斜杠技能，首步必须 read_file）：${nativeSwarmSkillPath}`);

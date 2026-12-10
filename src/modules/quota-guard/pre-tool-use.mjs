@@ -27,6 +27,7 @@ import { recordLightweightRoute } from '../../core/routing-stats.mjs';
 import { evaluateBlueprintPreToolSpawnGate } from './blueprint-guard.mjs';
 import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
 import { evaluateRelayPreToolSpawnGate } from './relay-guard.mjs';
+import { evaluateRepoHygieneCommitGate } from './repo-hygiene-guard.mjs';
 import {
   buildThirdPartyWindDownReason,
   formatRoleTableText,
@@ -561,6 +562,8 @@ export function handlePreToolUse(payload, ctx) {
       }
       return cachedChildren;
     };
+    const hygieneDeny = evaluateRepoHygieneCommitGate(payload, args, ctx, { getHierarchy });
+    if (hygieneDeny) return hygieneDeny;
     const commitDeny = evaluateDailyReviewCommitGate(payload, args, ctx, { getHierarchy, getChildren });
     if (commitDeny) return commitDeny;
     return {};

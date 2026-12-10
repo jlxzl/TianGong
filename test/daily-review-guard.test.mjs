@@ -126,13 +126,21 @@ test('isGitCommitCommand: 精准识别各类 git commit 并零误判常规命令
   assert.equal(isGitCommitCommand('cmd /c "git commit -m fix"'), true);
   assert.equal(isGitCommitCommand('bash -c "git commit -m fix"'), true);
   assert.equal(isGitCommitCommand('git commit -m "--dry-run"'), true);
+  assert.equal(isGitCommitCommand('git commit -am "--dry-run"'), true);
+  assert.equal(isGitCommitCommand('git commit -am "-h"'), true);
+  assert.equal(isGitCommitCommand('git commit -am"--dry-run"'), true);
 
   assert.equal(isGitCommitCommand('npm test'), false);
   assert.equal(isGitCommitCommand('git status --short'), false);
   assert.equal(isGitCommitCommand('git diff HEAD~1'), false);
   assert.equal(isGitCommitCommand('git log --grep="commit" -n 5'), false);
   assert.equal(isGitCommitCommand('git commit --dry-run -m "preview"'), false);
+  assert.equal(isGitCommitCommand('git commit -m"fix" --dry-run'), false);
+  assert.equal(isGitCommitCommand('git commit -am"fix" --dry-run'), false);
   assert.equal(isGitCommitCommand('git commit --help'), false);
+  assert.equal(isGitCommitCommand('git commit -ah'), false);
+  assert.equal(isGitCommitCommand('git commit --short'), false);
+  assert.equal(isGitCommitCommand('git commit --porcelain'), false);
   assert.equal(isGitCommitCommand('echo "git commit -m fake"'), false);
   assert.equal(isGitCommitCommand('Write-Output @" \ngit commit -m fake\n"@'), false);
 });
@@ -567,6 +575,232 @@ test('日常审查守卫与 UI Craft 静态扫描并轨: 涉前端改动附带�
     assert.equal(/skills\/ui-craft\/SKILL\.md/.test(commitSkipUi.reason), false);
     assert.equal(/前端静态扫描线索/.test(commitSkipUi.reason), false);
   } finally {
+    env.cleanup();
+  }
+});
+
+test('日常审查守卫与仓库卫生并轨: allWrittenFiles 覆盖非实质文件、自动附带线索、#skip-hygiene 与开关控制', () => {
+  const env = createDailyReviewEnv();
+  const now = 1_766_300_000_000;
+  let scratchDir = '';
+  try {
+    env.setQuota({ fiveHourPct: 85, weeklyPct: 85, now });
+
+    // 1) analyzeCurrentTurnDailyReview: allWrittenFiles 包含被 substantiveFiles 过滤掉的规则/技能/文档/测试文件，且不改变触发阈值语义
+    const mixedSmall = analyzeCurrentTurnDailyReview([
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, 'src/a.mjs', 6),
+      makeEditEntry(3, 'src/b.mjs', 6),
+      makeEditEntry(4, 'rules/AGENTS.md', 80),
+      makeEditEntry(5, 'skills/demo/SKILL.md', 80),
+      makeEditEntry(6, 'docs/guide.md', 80),
+      makeEditEntry(7, 'test/unit.test.mjs', 80)
+    ]);
+    assert.equal(mixedSmall.meetsThreshold, false, '非实质文件绝不应计入日常代码审查阈值');
+    assert.equal(mixedSmall.needsReview, false);
+    assert.equal(mixedSmall.substantiveFileCount, 2);
+    assert.deepEqual(mixedSmall.substantiveFiles, ['src/a.mjs', 'src/b.mjs']);
+    assert.deepEqual(mixedSmall.allWrittenFiles, [
+      'src/a.mjs',
+      'src/b.mjs',
+      'rules/AGENTS.md',
+      'skills/demo/SKILL.md',
+      'docs/guide.md',
+      'test/unit.test.mjs'
+    ]);
+
+    // 2) 在独立临时工作区内写入干净源码 + 带 BOM 的 JSON + 损坏 frontmatter 的 SKILL.md + 缺 BOM 的中文 .ps1
+    mkdirSync(join(env.workspaceRoot, 'src'), { recursive: true });
+    mkdirSync(join(env.workspaceRoot, 'config'), { recursive: true });
+    mkdirSync(join(env.workspaceRoot, 'skills', 'broken'), { recursive: true });
+    mkdirSync(join(env.workspaceRoot, 'scripts'), { recursive: true });
+
+    writeFileSync(join(env.workspaceRoot, 'src', 'one.mjs'), 'export const one = 1;\n', 'utf8');
+    writeFileSync(join(env.workspaceRoot, 'src', 'two.mjs'), 'export const two = 2;\n', 'utf8');
+    writeFileSync(join(env.workspaceRoot, 'src', 'three.mjs'), 'export const three = 3;\n', 'utf8');
+    writeFileSync(
+      join(env.workspaceRoot, 'config', 'bad.json'),
+      Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('{"broken":true}\n', 'utf8')])
+    );
+    writeFileSync(join(env.workspaceRoot, 'skills', 'broken', 'SKILL.md'), '# Missing YAML frontmatter\n', 'utf8');
+    writeFileSync(join(env.workspaceRoot, 'scripts', 'cn-no-bom.ps1'), 'Write-Output "中文输出"\n', 'utf8');
+
+    const convAttach = 'c-daily-hygiene-attach';
+    env.addConv(convAttach);
+    env.writeTranscript(convAttach, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, 'src/one.mjs', 10),
+      makeEditEntry(3, 'src/two.mjs', 10),
+      makeEditEntry(4, 'src/three.mjs', 10),
+      makeEditEntry(5, 'config/bad.json', 2),
+      makeEditEntry(6, 'skills/broken/SKILL.md', 3),
+      makeEditEntry(7, 'scripts/cn-no-bom.ps1', 2)
+    ]);
+
+    // PreToolUse(git commit) 出口拦截提示自动附带仓库卫生静态线索
+    const commitHit = dispatchHookEvent('PreToolUse', {
+      conversationId: convAttach,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '完成修改并准备提交',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: update"' } }
+    }, { ...env, now: now + 10 });
+    assert.equal(commitHit.decision, 'deny');
+    assert.match(commitHit.reason, /skills\/review\/SKILL\.md/);
+    assert.match(commitHit.reason, /仓库卫生静态线索（请审查员对照核实 file:line，确认属实一并纳入修复清单）：/);
+    assert.match(commitHit.reason, /config\/bad\.json:1.*json_utf8_bom/);
+    assert.match(commitHit.reason, /skills\/broken\/SKILL\.md:1.*skill_frontmatter_invalid/);
+    assert.match(commitHit.reason, /scripts\/cn-no-bom\.ps1:1.*ps1_missing_bom/);
+
+    // Stop 出口同样自动附带仓库卫生静态线索
+    const stopHit = dispatchHookEvent('Stop', {
+      conversationId: convAttach,
+      workspacePaths: [env.workspaceRoot],
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      executionNum: 0,
+      lastUserInput: '完成修改'
+    }, { ...env, now: now + 20 });
+    assert.equal(stopHit.decision, 'continue');
+    assert.match(stopHit.reason, /仓库卫生静态线索/);
+    assert.match(stopHit.reason, /skills\/broken\/SKILL\.md:1/);
+
+    // 3) 带 #skip-hygiene 时跳过仓库卫生线索附带，但保留日常代码审查门禁
+    const convSkipHyg = 'c-daily-hygiene-skip';
+    env.addConv(convSkipHyg);
+    env.writeTranscript(convSkipHyg, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, 'src/one.mjs', 10),
+      makeEditEntry(3, 'src/two.mjs', 10),
+      makeEditEntry(4, 'src/three.mjs', 10),
+      makeEditEntry(5, 'config/bad.json', 2),
+      makeEditEntry(6, 'skills/broken/SKILL.md', 3)
+    ]);
+    const commitSkipHyg = dispatchHookEvent('PreToolUse', {
+      conversationId: convSkipHyg,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '提交并跳过卫生检查 #skip-hygiene',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: skip-hyg"' } }
+    }, { ...env, now: now + 30 });
+    assert.equal(commitSkipHyg.decision, 'deny');
+    assert.match(commitSkipHyg.reason, /skills\/review\/SKILL\.md/);
+    assert.equal(/仓库卫生静态线索/.test(commitSkipHyg.reason), false);
+    assert.equal(/json_utf8_bom|skill_frontmatter_invalid/.test(commitSkipHyg.reason), false);
+
+    // 4) 关闭 reviewAttachEnabled 或 repoHygiene.enabled 时不附带仓库卫生线索
+    saveSettings({ modules: { quotaGuard: { repoHygiene: { reviewAttachEnabled: false } } } }, { dataDir: env.dataDir });
+    const convNoAttach = 'c-daily-hygiene-no-attach';
+    env.addConv(convNoAttach);
+    env.writeTranscript(convNoAttach, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, 'src/one.mjs', 10),
+      makeEditEntry(3, 'src/two.mjs', 10),
+      makeEditEntry(4, 'src/three.mjs', 10),
+      makeEditEntry(5, 'config/bad.json', 2),
+      makeEditEntry(6, 'skills/broken/SKILL.md', 3)
+    ]);
+    const commitNoAttach = dispatchHookEvent('PreToolUse', {
+      conversationId: convNoAttach,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '提交代码',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: no-attach"' } }
+    }, { ...env, now: now + 40 });
+    assert.equal(commitNoAttach.decision, 'deny');
+    assert.match(commitNoAttach.reason, /skills\/review\/SKILL\.md/);
+    assert.equal(/仓库卫生静态线索/.test(commitNoAttach.reason), false);
+
+    saveSettings({ modules: { quotaGuard: { repoHygiene: { enabled: false, reviewAttachEnabled: true } } } }, { dataDir: env.dataDir });
+    const convHygDisabled = 'c-daily-hygiene-disabled';
+    env.addConv(convHygDisabled);
+    env.writeTranscript(convHygDisabled, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, 'src/one.mjs', 10),
+      makeEditEntry(3, 'src/two.mjs', 10),
+      makeEditEntry(4, 'src/three.mjs', 10),
+      makeEditEntry(5, 'config/bad.json', 2)
+    ]);
+    const commitHygDisabled = dispatchHookEvent('PreToolUse', {
+      conversationId: convHygDisabled,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '提交代码',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: disabled"' } }
+    }, { ...env, now: now + 50 });
+    assert.equal(commitHygDisabled.decision, 'deny');
+    assert.equal(/仓库卫生静态线索/.test(commitHygDisabled.reason), false);
+
+    // 5) 恢复默认且仅修改干净文件时，不附带仓库卫生静态线索
+    saveSettings({ modules: { quotaGuard: { repoHygiene: { enabled: true, reviewAttachEnabled: true } } } }, { dataDir: env.dataDir });
+    const convCleanFiles = 'c-daily-hygiene-clean';
+    env.addConv(convCleanFiles);
+    env.writeTranscript(convCleanFiles, [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, 'src/one.mjs', 10),
+      makeEditEntry(3, 'src/two.mjs', 10),
+      makeEditEntry(4, 'src/three.mjs', 10)
+    ]);
+    const commitClean = dispatchHookEvent('PreToolUse', {
+      conversationId: convCleanFiles,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '提交干净代码',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: clean"' } }
+    }, { ...env, now: now + 60 });
+    assert.equal(commitClean.decision, 'deny');
+    assert.match(commitClean.reason, /skills\/review\/SKILL\.md/);
+    assert.equal(/仓库卫生静态线索/.test(commitClean.reason), false);
+
+    // 6) R1/R2 回归(M3/R2-m2): 脑区 Artifact、系统 Temp 与 .claude/execution-board.md 写入不得进入 allWrittenFiles 或引发误报
+    const brainArtifactPath = join(env.appDataDir, 'brain', 'conv-r1', 'implementation_plan.md');
+    const pureBrainArtifactPath = 'C:/Users/alice/.gemini/antigravity/brain/conv-r1/walkthrough.md';
+    scratchDir = mkdtempSync(join(tmpdir(), 'tg-r1-scratch-'));
+    const scratchTmpPath = join(scratchDir, 'scratch-note.md');
+    mkdirSync(join(env.appDataDir, 'brain', 'conv-r1'), { recursive: true });
+    mkdirSync(join(env.workspaceRoot, '.claude'), { recursive: true });
+    const fakeConvUri = 'conversation://' + 'deadbeef-1234-5678-90ab-cdef12345678';
+    const fakePersonalPath = ['C:/Users/', 'realperson/proj/demo.txt'].join('');
+    writeFileSync(brainArtifactPath, `[ref](${fakeConvUri})\npath=${fakePersonalPath}\n`, 'utf8');
+    writeFileSync(scratchTmpPath, `temp=${fakeConvUri}\npath=${fakePersonalPath}\n`, 'utf8');
+    writeFileSync(join(env.workspaceRoot, '.claude', 'execution-board.md'), `board=${fakeConvUri}\n`, 'utf8');
+
+    const m3Entries = [
+      { type: 'USER_INPUT', step_index: 1 },
+      makeEditEntry(2, brainArtifactPath, 10),
+      makeEditEntry(3, pureBrainArtifactPath, 10),
+      makeEditEntry(4, scratchTmpPath, 10),
+      makeEditEntry(5, join(env.workspaceRoot, '.claude', 'execution-board.md'), 10),
+      makeEditEntry(6, 'src/one.mjs', 10),
+      makeEditEntry(7, 'src/two.mjs', 10),
+      makeEditEntry(8, 'src/three.mjs', 10)
+    ];
+    const m3Analysis = analyzeCurrentTurnDailyReview(m3Entries);
+    assert.deepEqual(m3Analysis.allWrittenFiles, ['src/one.mjs', 'src/two.mjs', 'src/three.mjs']);
+    assert.equal(m3Analysis.allWrittenFiles.includes(pureBrainArtifactPath), false);
+
+    const convM3 = 'c-daily-hygiene-m3';
+    env.addConv(convM3);
+    env.writeTranscript(convM3, m3Entries);
+
+    const commitM3 = dispatchHookEvent('PreToolUse', {
+      conversationId: convM3,
+      workspacePaths: [env.workspaceRoot],
+      lastUserInput: '提交代码',
+      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: m3"' } }
+    }, { ...env, now: now + 70 });
+    assert.equal(commitM3.decision, 'deny');
+    assert.equal(/仓库卫生静态线索/.test(commitM3.reason), false);
+    assert.equal(/conversation_uri|personal_abs_path|implementation_plan\.md|walkthrough\.md|scratch-note\.md/.test(commitM3.reason), false);
+
+    const stopM3 = dispatchHookEvent('Stop', {
+      conversationId: convM3,
+      workspacePaths: [env.workspaceRoot],
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      executionNum: 0,
+      lastUserInput: '完成'
+    }, { ...env, now: now + 80 });
+    assert.equal(stopM3.decision, 'continue');
+    assert.equal(/仓库卫生静态线索/.test(stopM3.reason), false);
+    assert.equal(/conversation_uri|personal_abs_path|implementation_plan\.md|walkthrough\.md|scratch-note\.md/.test(stopM3.reason), false);
+  } finally {
+    if (scratchDir) rmSync(scratchDir, { recursive: true, force: true });
     env.cleanup();
   }
 });

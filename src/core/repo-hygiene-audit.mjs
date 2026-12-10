@@ -1,0 +1,1272 @@
+/**
+ * 天工（TianGong）确定性仓库卫生与防泄露静态扫描引擎
+ * - 零第三方运行时依赖，全链路 Fail-Open
+ * - 覆盖明文凭据、会话 URI、Unicode Bidi 伪装、JSON BOM、SKILL frontmatter、本机个人绝对路径、
+ *   PowerShell 中文缺 BOM、规则体积上限、Markdown 死链及项目级 .claude/hygiene.json 定制规则
+ */
+
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { sanitizeTerminalText, normalizePositiveInt } from './cli-contract.mjs';
+
+export const HYGIENE_SEVERITIES = Object.freeze({
+  BLOCK: 'block',
+  WARN: 'warn'
+});
+
+const MAX_SCAN_FILE_BYTES = 1024 * 1024;
+const DEFAULT_MAX_RULE_WARN_BYTES = 16384;
+const DEFAULT_MAX_RULE_BLOCK_BYTES = 24576;
+const DEFAULT_MAX_FORMAT_ITEMS = 8;
+const GIT_EXEC_TIMEOUT_MS = 5000;
+const GIT_EXEC_MAX_BUFFER = 8 * 1024 * 1024;
+
+const BUILTIN_IGNORED_SEGMENTS = new Set(['.git', 'node_modules', 'dist', 'release']);
+const BUILTIN_IGNORED_BASENAMES = new Set(['package-lock.json']);
+
+const BINARY_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.bmp', '.tiff', '.avif',
+  '.pdf', '.zip', '.gz', '.tar', '.tgz', '.7z', '.rar', '.bz2', '.xz',
+  '.woff', '.woff2', '.ttf', '.otf', '.eot',
+  '.mp3', '.mp4', '.wav', '.ogg', '.webm', '.avi', '.mov',
+  '.exe', '.dll', '.so', '.dylib', '.bin', '.node', '.wasm', '.o', '.a', '.lib',
+  '.db', '.sqlite', '.sqlite3', '.pyc', '.pyo', '.class', '.jar', '.war', '.psd'
+]);
+
+const VALID_PERSONAL_PATH_POLICIES = new Set(['remote_only', 'always', 'warn_only']);
+
+const PLACEHOLDER_USERNAMES = new Set([
+  '<user>', '<username>', '<name>', 'user', 'username', 'alice', 'bob',
+  'example', 'yourname', 'runner', 'vscode', 'admin', 'test', 'xxx', 'dev', 'foo', 'bar'
+]);
+
+const SECRET_PLACEHOLDER_RE = /(?:EXAMPLE|DUMMY|FAKE|PLACEHOLDER|XXXX|00000000)/i;
+const ADJACENT_PREFIX_PLACEHOLDER_RE = /(?:EXAMPLE|DUMMY|FAKE|PLACEHOLDER|XXXX)[_-]$/i;
+const ADJACENT_SUFFIX_PLACEHOLDER_RE = /^[_-](?:EXAMPLE|DUMMY|FAKE|PLACEHOLDER|XXXX)/i;
+const SECRET_PATTERNS = [
+  {
+    label: 'GitHub Token',
+    re: /(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])/g
+  },
+  {
+    label: 'GitHub Fine-Grained PAT',
+    re: /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{30,}(?![A-Za-z0-9_])/g
+  },
+  {
+    label: 'Google API Key',
+    re: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35,}(?![A-Za-z0-9_-])/g
+  },
+  {
+    label: 'API Secret Key (sk-)',
+    re: /(?<![A-Za-z0-9_-])sk-(?:proj-)?[A-Za-z0-9]{24,}(?![A-Za-z0-9_-])/g
+  },
+  {
+    label: 'Private Key Block',
+    re: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g,
+    allowLinePlaceholder: true
+  }
+];
+
+const CONVERSATION_URI_RE = /conversation:\/\/[0-9a-f-]{8,}/gi;
+const CONVERSATION_REGEX_LITERAL_RE = /new\s+RegExp\b|\/[^/\r\n]*conversation:\\\//i;
+const CONVERSATION_FIXTURE_LINE_RE = /(?:EXAMPLE|DUMMY|FAKE|PLACEHOLDER|XXXX|00000000-0000|11111111-1111|aaaaaaaa-aaaa|12345678-1234)/i;
+
+const BIDI_CONTROL_RE = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g;
+
+const WIN_USER_PATH_RE = /(?<![A-Za-z0-9_])([A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)(<[^>\s]+>|\$\{[^}\s]+\}|\{[^}\s]+\}|[^\s\\\/"'`:;,)}\]>]+)(?:(?:\\\\|\\|\/)[^\s"'`<>)}\]]*)?)/gi;
+const POSIX_USER_PATH_RE = /(^|[\s"'`(=,:;\[\]{}<>|]|file:\/\/)(\/(?:Users|home)\/(<[^>\s]+>|\$\{[^}\s]+\}|\{[^}\s]+\}|[^\s\\\/"'`:;,)}\]>]+)(?:\/[^\s"'`<>)}\]]*)?)/g;
+
+const NON_ASCII_RE = /[^\x00-\x7F]/;
+const EMOJI_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
+
+const RULE_BASENAMES = new Set(['AGENTS.MD', 'CLAUDE.MD', 'GEMINI.MD']);
+const RULE_SUBDIR_RE = /^(?:\.agents\/rules|\.claude\/rules|rules)\/.+\.md$/i;
+const SKILL_DIR_MD_RE = /^skills\/.+\.md$/i;
+const DOCS_DIR_MD_RE = /^docs\/.+\.md$/i;
+
+const BACKTICK_SPAN_RE = /`([^`\r\n]+)`/g;
+const EXPLICIT_REPO_PATH_RE = /^(?:\.\/)?(?:src|scripts|skills|docs|rules)\/[^\s]+$/;
+const HAS_FILE_EXT_RE = /\.[a-zA-Z0-9_-]{1,10}$/;
+
+function normalizeSlashes(p) {
+  return String(p || '').trim().replace(/\\/g, '/').replace(/^\.\/+/, '');
+}
+
+function hasUtf8Bom(buf) {
+  return Buffer.isBuffer(buf) && buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF;
+}
+
+function isBinaryBuffer(buf, ext) {
+  if (BINARY_EXTS.has(ext)) return true;
+  const sampleLen = Math.min(buf.length, 8192);
+  for (let i = 0; i < sampleLen; i += 1) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+function maskSecretToken(raw) {
+  const s = String(raw || '');
+  if (s.startsWith('-----BEGIN')) return s;
+  if (s.length <= 12) return `${s.slice(0, 4)}***`;
+  return `${s.slice(0, 6)}***${s.slice(-4)}`;
+}
+
+function formatBidiSnippet(line) {
+  const escaped = String(line || '').replace(
+    BIDI_CONTROL_RE,
+    (ch) => `[U+${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}]`
+  );
+  return sanitizeTerminalText(escaped, { singleLine: true, maxChars: 120 });
+}
+
+function makeSnippet(text) {
+  return sanitizeTerminalText(text, { singleLine: true, maxChars: 120 });
+}
+
+function isPlainObject(val) {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
+const MAX_IGNORE_RULES = 200;
+const MAX_IGNORE_PATTERN_LEN = 512;
+
+function isInsideDir(rootDir, targetAbs) {
+  const rel = relative(rootDir, targetAbs).replace(/\\/g, '/');
+  return Boolean(rel && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel));
+}
+
+function isPathInsideWorkspace(workspaceRoot, absPath) {
+  if (!isInsideDir(workspaceRoot, absPath)) return false;
+  try {
+    return isInsideDir(realpathSync(workspaceRoot), realpathSync(absPath));
+  } catch {
+    return false;
+  }
+}
+
+function matchSegmentWildcard(pat, text) {
+  let pi = 0;
+  let ti = 0;
+  let star = -1;
+  let mark = 0;
+  while (ti < text.length) {
+    if (pi < pat.length && (pat[pi] === '?' || pat[pi] === text[ti])) {
+      pi += 1;
+      ti += 1;
+    } else if (pi < pat.length && pat[pi] === '*') {
+      star = pi;
+      pi += 1;
+      mark = ti;
+    } else if (star !== -1) {
+      pi = star + 1;
+      mark += 1;
+      ti = mark;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pat.length && pat[pi] === '*') pi += 1;
+  return pi === pat.length;
+}
+
+function matchPathGlob(patSegs, pathSegs) {
+  const P = patSegs.length;
+  const T = pathSegs.length;
+  const stride = T + 1;
+  const memo = new Uint8Array((P + 1) * stride);
+
+  function dfs(pi, ti) {
+    const key = pi * stride + ti;
+    const cached = memo[key];
+    if (cached !== 0) return cached === 2;
+
+    let ok = false;
+    if (pi === P && ti === T) {
+      ok = true;
+    } else if (pi < P && patSegs[pi] === '**') {
+      ok = dfs(pi + 1, ti) || (ti < T && dfs(pi, ti + 1));
+    } else if (pi < P && ti < T && matchSegmentWildcard(patSegs[pi], pathSegs[ti])) {
+      ok = dfs(pi + 1, ti + 1);
+    }
+
+    memo[key] = ok ? 2 : 1;
+    return ok;
+  }
+
+  return dfs(0, 0);
+}
+
+function normalizeGlobSegments(cleanPattern) {
+  const collapsed = cleanPattern.replace(/(?:\*\*\/)+/g, '**/');
+  const rawSegs = collapsed.split('/').filter(Boolean);
+  const segs = [];
+  for (const rawSeg of rawSegs) {
+    const seg = rawSeg === '**' ? '**' : rawSeg.replace(/\*{2,}/g, '*');
+    if (seg === '**' && segs[segs.length - 1] === '**') continue;
+    segs.push(seg.toLowerCase());
+  }
+  return segs;
+}
+
+function compileIgnoreMatcher(ignorePaths) {
+  const rawList = Array.isArray(ignorePaths) ? ignorePaths : [];
+  const rules = [];
+  for (const item of rawList) {
+    if (rules.length >= MAX_IGNORE_RULES) break;
+    if (typeof item !== 'string') continue;
+    const norm = normalizeSlashes(item);
+    if (!norm || norm.length > MAX_IGNORE_PATTERN_LEN) continue;
+    const clean = norm.replace(/\/+$/, '');
+    if (!clean) continue;
+    if (norm.includes('*') || norm.includes('?')) {
+      const hasSlash = norm.includes('/');
+      if (hasSlash) {
+        const patSegs = normalizeGlobSegments(clean);
+        if (patSegs.length > 0) rules.push({ hasSlash: true, patSegs });
+      } else {
+        const pat = clean === '**' ? '*' : clean.replace(/\*{2,}/g, '*').toLowerCase();
+        rules.push({ hasSlash: false, pat });
+      }
+    } else {
+      rules.push({ exact: clean, prefix: `${clean}/` });
+    }
+  }
+  return (relPath) => {
+    const norm = normalizeSlashes(relPath);
+    if (!norm) return true;
+    const parts = norm.split('/').filter(Boolean);
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      if (BUILTIN_IGNORED_SEGMENTS.has(parts[i])) return true;
+    }
+    if (parts.length > 0 && BUILTIN_IGNORED_SEGMENTS.has(parts[0])) return true;
+    const base = parts[parts.length - 1] || '';
+    if (BUILTIN_IGNORED_BASENAMES.has(base)) return true;
+
+    const lowerNorm = norm.toLowerCase();
+    const lowerBase = base.toLowerCase();
+    const lowerParts = parts.map((p) => p.toLowerCase());
+    for (const rule of rules) {
+      if (rule.patSegs || rule.pat !== undefined) {
+        if (rule.hasSlash ? matchPathGlob(rule.patSegs, lowerParts) : matchSegmentWildcard(rule.pat, lowerBase)) {
+          return true;
+        }
+      } else {
+        const lowerExact = rule.exact.toLowerCase();
+        const lowerPrefix = rule.prefix.toLowerCase();
+        if (lowerNorm === lowerExact || lowerNorm.startsWith(lowerPrefix) || lowerBase === lowerExact) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+}
+
+/**
+ * 探测目标工作区是否已配置 git remote（失败 Fail-Open 返回 false）
+ * @param {string} workspaceRoot
+ * @returns {boolean}
+ */
+export function hasGitRemote(workspaceRoot) {
+  try {
+    if (!workspaceRoot || typeof workspaceRoot !== 'string') return false;
+    const absRoot = resolve(workspaceRoot);
+    if (!existsSync(absRoot)) return false;
+    const out = execFileSync('git', ['-C', absRoot, 'remote'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: GIT_EXEC_TIMEOUT_MS
+    });
+    return Boolean(String(out || '').trim());
+  } catch {
+    return false;
+  }
+}
+
+function parsePorcelainLine(line) {
+  if (!line || line.length < 4) return '';
+  const status = line.slice(0, 2);
+  // 跳过已删除或双端删除条目
+  if (status === 'D ' || status === ' D' || status === 'DD') return '';
+  let body = line.slice(3).trim();
+  const arrowIdx = body.lastIndexOf(' -> ');
+  if (arrowIdx >= 0) {
+    body = body.slice(arrowIdx + 4).trim();
+  }
+  return body.replace(/^"(.*)"$/, '$1');
+}
+
+/**
+ * 采集 git 工作区待检文件列表（防中文路径转义，全链路 Fail-Open）
+ * @param {string} workspaceRoot
+ * @param {{ stagedOnly?: boolean }} [opts]
+ * @returns {{ files: string[], usedStaged: boolean }}
+ */
+export function collectGitChangedFiles(workspaceRoot, { stagedOnly = false } = {}) {
+  const usedStaged = Boolean(stagedOnly);
+  const files = [];
+  const seen = new Set();
+
+  const pushFile = (raw) => {
+    const clean = String(raw || '').trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    files.push(clean);
+  };
+
+  try {
+    if (!workspaceRoot || typeof workspaceRoot !== 'string') {
+      return { files, usedStaged };
+    }
+    const absRoot = resolve(workspaceRoot);
+    if (!existsSync(absRoot)) {
+      return { files, usedStaged };
+    }
+
+    if (usedStaged) {
+      try {
+        const out = execFileSync(
+          'git',
+          ['-c', 'core.quotepath=false', '-C', absRoot, 'diff', '--cached', '--name-only', '--diff-filter=ACMR'],
+          {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: GIT_EXEC_TIMEOUT_MS,
+            maxBuffer: GIT_EXEC_MAX_BUFFER
+          }
+        );
+        for (const line of out.split(/\r?\n/)) {
+          pushFile(line);
+        }
+      } catch {
+        // Fail-Open
+      }
+      return { files, usedStaged: true };
+    }
+
+    let headDiffOk = false;
+    try {
+      const diffOut = execFileSync(
+        'git',
+        ['-c', 'core.quotepath=false', '-C', absRoot, 'diff', '--name-only', '--diff-filter=ACMR', 'HEAD'],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: GIT_EXEC_TIMEOUT_MS,
+          maxBuffer: GIT_EXEC_MAX_BUFFER
+        }
+      );
+      headDiffOk = true;
+      for (const line of diffOut.split(/\r?\n/)) {
+        pushFile(line);
+      }
+    } catch {
+      headDiffOk = false;
+    }
+
+    if (!headDiffOk) {
+      try {
+        const stOut = execFileSync(
+          'git',
+          ['-c', 'core.quotepath=false', '-C', absRoot, 'status', '--porcelain', '-uall'],
+          {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: GIT_EXEC_TIMEOUT_MS,
+            maxBuffer: GIT_EXEC_MAX_BUFFER
+          }
+        );
+        for (const line of stOut.split(/\r?\n/)) {
+          pushFile(parsePorcelainLine(line));
+        }
+      } catch {
+        // Fail-Open
+      }
+    }
+
+    try {
+      const untrackedOut = execFileSync(
+        'git',
+        ['-c', 'core.quotepath=false', '-C', absRoot, 'ls-files', '--others', '--exclude-standard'],
+        {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: GIT_EXEC_TIMEOUT_MS,
+          maxBuffer: GIT_EXEC_MAX_BUFFER
+        }
+      );
+      for (const line of untrackedOut.split(/\r?\n/)) {
+        pushFile(line);
+      }
+    } catch {
+      // Fail-Open
+    }
+  } catch {
+    // Fail-Open
+  }
+
+  return { files, usedStaged };
+}
+
+/**
+ * 读取工作区可选项目级卫生配置 .claude/hygiene.json（不存在或损坏 Fail-Open 返回 null）
+ * @param {string} workspaceRoot
+ */
+export function loadProjectHygieneConfig(workspaceRoot) {
+  try {
+    if (!workspaceRoot || typeof workspaceRoot !== 'string') return null;
+    const absRoot = resolve(workspaceRoot);
+    const cfgPath = join(absRoot, '.claude', 'hygiene.json');
+    if (!existsSync(cfgPath)) return null;
+    if (!isPathInsideWorkspace(absRoot, cfgPath)) return null;
+    const st = statSync(cfgPath);
+    if (!st.isFile() || st.size > MAX_SCAN_FILE_BYTES) return null;
+    const rawText = readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(rawText);
+    if (!isPlainObject(parsed)) return null;
+
+    const ignorePaths = Array.isArray(parsed.ignorePaths)
+      ? parsed.ignorePaths
+          .filter((s) => typeof s === 'string')
+          .map((s) => normalizeSlashes(s))
+          .filter(Boolean)
+      : [];
+
+    const maxWarnRaw = Number(parsed.maxRuleWarnBytes);
+    const maxBlockRaw = Number(parsed.maxRuleBlockBytes);
+    const maxRuleWarnBytes = Number.isFinite(maxWarnRaw) && maxWarnRaw > 0 ? Math.floor(maxWarnRaw) : null;
+    const maxRuleBlockBytes = Number.isFinite(maxBlockRaw) && maxBlockRaw > 0 ? Math.floor(maxBlockRaw) : null;
+
+    const policyRaw = String(parsed.blockPersonalPaths || '').trim();
+    const blockPersonalPaths = VALID_PERSONAL_PATH_POLICIES.has(policyRaw) ? policyRaw : '';
+
+    const syncTokens = [];
+    if (Array.isArray(parsed.syncTokens)) {
+      for (const grp of parsed.syncTokens) {
+        if (!isPlainObject(grp)) continue;
+        const files = Array.isArray(grp.files)
+          ? grp.files
+              .filter((f) => typeof f === 'string')
+              .filter((f) => {
+                const rawTrim = f.trim();
+                const norm = normalizeSlashes(rawTrim);
+                if (!norm) return false;
+                if (isAbsolute(rawTrim) || isAbsolute(norm) || /^[A-Za-z]:/.test(norm)) return false;
+                if (/(?:^|\/)\.\.(?:\/|$)/.test(norm)) return false;
+                return true;
+              })
+              .map((f) => normalizeSlashes(f))
+          : [];
+        const tokens = Array.isArray(grp.tokens)
+          ? grp.tokens.filter((t) => typeof t === 'string' && t.length > 0)
+          : [];
+        if (files.length === 0 || tokens.length === 0) continue;
+        const sevRaw = String(grp.severity || '').trim().toLowerCase();
+        syncTokens.push({
+          name: String(grp.name || '').trim() || `group-${syncTokens.length + 1}`,
+          files,
+          tokens,
+          severity: sevRaw === HYGIENE_SEVERITIES.BLOCK ? HYGIENE_SEVERITIES.BLOCK : HYGIENE_SEVERITIES.WARN
+        });
+      }
+    }
+
+    return {
+      ignorePaths,
+      noEmoji: parsed.noEmoji === true,
+      hardBlockRuleSize: parsed.hardBlockRuleSize === true,
+      maxRuleWarnBytes,
+      maxRuleBlockBytes,
+      blockPersonalPaths,
+      syncTokens
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isWorkspaceInsidePersonalConfigDir(workspaceRoot) {
+  if (!workspaceRoot) return false;
+  const norm = resolve(workspaceRoot).replace(/\\/g, '/').toLowerCase();
+  return /(?:^|\/)\.(?:claude|gemini|codex|cursor)(?:\/|$)/.test(norm);
+}
+
+function isTestOrFixtureFile(relFile) {
+  const norm = normalizeSlashes(relFile).toLowerCase();
+  if (!norm) return false;
+  if (/(?:^|\/)(?:test|tests|__tests__|fixtures)\//.test(norm)) return true;
+  if (/(?:^|\/)[^/]+\.test\.[^/]+$/.test(norm)) return true;
+  return false;
+}
+
+function isPlaceholderUsername(rawName) {
+  const clean = String(rawName || '').trim();
+  if (!clean) return true;
+  if (PLACEHOLDER_USERNAMES.has(clean.toLowerCase())) return true;
+  if (/^<[^>]+>$/.test(clean) || /^\{[^}]+\}$/.test(clean) || /^\$\{[^}]+\}$/.test(clean)) return true;
+  if (/^%[^%]+%$/.test(clean) || /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(clean)) return true;
+  if (/^x{3,}$/i.test(clean)) return true;
+  return false;
+}
+
+function isRuleFilePath(relFile) {
+  const norm = normalizeSlashes(relFile);
+  if (!norm) return false;
+  const base = basename(norm).toUpperCase();
+  if (RULE_BASENAMES.has(base)) return true;
+  return RULE_SUBDIR_RE.test(norm);
+}
+
+function isSkillFilePath(relFile) {
+  const norm = normalizeSlashes(relFile);
+  if (!norm) return false;
+  if (basename(norm).toUpperCase() === 'SKILL.MD') return true;
+  return SKILL_DIR_MD_RE.test(norm);
+}
+
+function isDocsMdFilePath(relFile) {
+  return DOCS_DIR_MD_RE.test(normalizeSlashes(relFile));
+}
+
+function stripYamlInlineComment(val) {
+  const s = String(val || '');
+  let quote = '';
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"') {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /\s/.test(s[i - 1]))) {
+      return s.slice(0, i).trim();
+    }
+  }
+  return s.trim();
+}
+
+function unwrapYamlScalar(raw) {
+  const trimmed = stripYamlInlineComment(raw);
+  if (!trimmed || trimmed === 'null' || trimmed === '~') return '';
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function checkSkillFrontmatter(text, relFile, findings) {
+  const lines = String(text || '').split(/\r?\n/);
+  const firstLine = (lines[0] || '').replace(/^\uFEFF/, '').trim();
+  if (firstLine !== '---') {
+    findings.push({
+      severity: HYGIENE_SEVERITIES.BLOCK,
+      code: 'skill_frontmatter_invalid',
+      file: relFile,
+      line: 1,
+      message: 'SKILL.md 缺少起始 YAML frontmatter 分隔符 "---"',
+      snippet: makeSnippet(lines[0] || '(empty)')
+    });
+    return;
+  }
+
+  let closeIdx = -1;
+  for (let i = 1; i < lines.length; i += 1) {
+    if (lines[i].trim() === '---') {
+      closeIdx = i;
+      break;
+    }
+  }
+  if (closeIdx === -1) {
+    findings.push({
+      severity: HYGIENE_SEVERITIES.BLOCK,
+      code: 'skill_frontmatter_invalid',
+      file: relFile,
+      line: 1,
+      message: 'SKILL.md 的 YAML frontmatter 未闭合（缺少结束 "---"）',
+      snippet: '---'
+    });
+    return;
+  }
+
+  const fields = new Map();
+  let activeMultilineKey = '';
+  for (let i = 1; i < closeIdx; i += 1) {
+    const rawLine = lines[i];
+    if (/^\s*$/.test(rawLine) || /^\s*#/.test(rawLine)) continue;
+
+    if (activeMultilineKey && /^\s+/.test(rawLine)) {
+      const part = rawLine.trim();
+      if (part) {
+        const cur = fields.get(activeMultilineKey);
+        cur.value = cur.value ? `${cur.value} ${part}` : part;
+      }
+      continue;
+    }
+
+    activeMultilineKey = '';
+    const m = /^([A-Za-z0-9_-]+)\s*:\s*(.*)$/.exec(rawLine);
+    if (!m) continue;
+    const key = m[1].toLowerCase();
+    const rest = m[2].trim();
+    if (/^[|>][+-]?$/.test(rest) || rest === '') {
+      fields.set(key, { value: '', line: i + 1 });
+      activeMultilineKey = key;
+    } else {
+      fields.set(key, { value: unwrapYamlScalar(rest), line: i + 1 });
+    }
+  }
+
+  const missing = [];
+  let reportLine = 1;
+  for (const requiredKey of ['name', 'description']) {
+    const rec = fields.get(requiredKey);
+    if (!rec || !rec.value) {
+      missing.push(requiredKey);
+      if (rec?.line && reportLine === 1) reportLine = rec.line;
+    }
+  }
+
+  if (missing.length > 0) {
+    findings.push({
+      severity: HYGIENE_SEVERITIES.BLOCK,
+      code: 'skill_frontmatter_invalid',
+      file: relFile,
+      line: reportLine,
+      message: `SKILL.md frontmatter 缺少非空必需字段：${missing.join('、')}`,
+      snippet: missing.map((k) => `${k}:`).join(', ')
+    });
+  }
+}
+
+/**
+ * 剥离 Markdown fenced code block（保留行数与 1-based 行号对齐）
+ */
+function stripMarkdownFencedLines(lines) {
+  const out = [];
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!fenceChar) {
+      const openMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+      if (openMatch) {
+        fenceChar = openMatch[1][0];
+        fenceLen = openMatch[1].length;
+        out.push('');
+        continue;
+      }
+      out.push(line);
+    } else {
+      const closeMatch = /^\s*(`{3,}|~{3,})\s*$/.exec(line);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      out.push('');
+    }
+  }
+
+  return out;
+}
+
+function maskInlineCodeSpans(line) {
+  return String(line || '').replace(/`[^`\r\n]*`/g, (m) => ' '.repeat(m.length));
+}
+
+function parseMarkdownLinkTarget(rawTarget) {
+  let target = String(rawTarget || '').trim();
+  if (!target) return '';
+  if (target.startsWith('<')) {
+    const endAngle = target.indexOf('>');
+    if (endAngle > 0) {
+      target = target.slice(1, endAngle).trim();
+    }
+  } else {
+    target = target.split(/\s+/)[0].trim();
+  }
+  return target;
+}
+
+function shouldSkipMarkdownTarget(target) {
+  if (!target) return true;
+  if (target.startsWith('#') || target.startsWith('/')) return true;
+  if (/^(?:[a-z][a-z0-9+.-]*:)/i.test(target)) return true;
+  if (/[<>{}*?]|(?:\$\{)/.test(target)) return true;
+  return false;
+}
+
+/**
+ * 线性 O(N) 扫描单行 Markdown 链接 [text](target)，避免正则回溯引发 ReDoS
+ * @param {string} line
+ * @returns {Array<{ rawMatch: string, rawTarget: string }>}
+ */
+function scanMarkdownLinks(line) {
+  const matches = [];
+  let pos = 0;
+  let floor = 0;
+  let closeIdx = -1;
+  while (pos < line.length) {
+    const mid = line.indexOf('](', pos);
+    if (mid === -1) break;
+    if (closeIdx < mid + 2) {
+      closeIdx = line.indexOf(')', mid + 2);
+      if (closeIdx === -1) break; // 本行后续无 ')'，剩余 '](' 均无法闭合
+    }
+    let openIdx = -1;
+    for (let k = mid - 1; k >= floor; k -= 1) {
+      const ch = line[k];
+      if (ch === ']') break;
+      if (ch === '[') {
+        openIdx = k;
+        break;
+      }
+    }
+    if (openIdx !== -1 && closeIdx > mid + 2) {
+      matches.push({
+        rawMatch: line.slice(openIdx, closeIdx + 1),
+        rawTarget: line.slice(mid + 2, closeIdx)
+      });
+      pos = closeIdx + 1;
+      floor = closeIdx + 1;
+    } else {
+      pos = mid + 2;
+      floor = mid + 2;
+    }
+  }
+  return matches;
+}
+
+function checkMarkdownLinksAndRefs(lines, relFile, absFilePath, workspaceRoot, { isRuleOrSkill, isDocsMd }, findings) {
+  const nonFencedLines = stripMarkdownFencedLines(lines);
+  const baseDir = dirname(absFilePath);
+
+  for (let idx = 0; idx < nonFencedLines.length; idx += 1) {
+    const rawLine = nonFencedLines[idx];
+    if (!rawLine) continue;
+    const lineNo = idx + 1;
+
+    // 1. 相对链接 [text](target)（剥离行内反引号防语法示例误报）
+    const linkScanLine = maskInlineCodeSpans(rawLine);
+    for (const linkMatch of scanMarkdownLinks(linkScanLine)) {
+      const target = parseMarkdownLinkTarget(linkMatch.rawTarget);
+      if (shouldSkipMarkdownTarget(target)) continue;
+      const cleanPart = target.split('#')[0].split('?')[0].trim();
+      if (!cleanPart) continue;
+
+      let decoded = cleanPart;
+      try {
+        decoded = decodeURIComponent(cleanPart);
+      } catch {
+        // 保留原始字符串
+      }
+
+      const resolvedTarget = resolve(baseDir, decoded);
+      if (!existsSync(resolvedTarget)) {
+        findings.push({
+          severity: HYGIENE_SEVERITIES.WARN,
+          code: 'broken_markdown_link',
+          file: relFile,
+          line: lineNo,
+          message: `Markdown 相对链接目标不存在：${cleanPart}`,
+          snippet: makeSnippet(linkMatch.rawMatch)
+        });
+      }
+    }
+
+    // 2. 规则/技能文件反引号中的显式项目内路径校验
+    if (isRuleOrSkill && workspaceRoot) {
+      BACKTICK_SPAN_RE.lastIndex = 0;
+      let spanMatch;
+      while ((spanMatch = BACKTICK_SPAN_RE.exec(rawLine)) !== null) {
+        const inner = String(spanMatch[1] || '').trim();
+        if (!inner || !EXPLICIT_REPO_PATH_RE.test(inner)) continue;
+        if (/[<>{}*?$]/.test(inner)) continue;
+
+        const cleanPath = normalizeSlashes(
+          inner.split('#')[0].replace(/:\d+(?:-\d+)?$/, '')
+        );
+        if (!cleanPath || !HAS_FILE_EXT_RE.test(cleanPath)) continue;
+
+        const targetAbs = resolve(workspaceRoot, cleanPath);
+        if (!existsSync(targetAbs)) {
+          findings.push({
+            severity: HYGIENE_SEVERITIES.WARN,
+            code: 'broken_markdown_link',
+            file: relFile,
+            line: lineNo,
+            message: `规则/技能引用了不存在的项目路径：${cleanPath}`,
+            snippet: makeSnippet(spanMatch[0])
+          });
+        }
+      }
+    }
+  }
+  void isDocsMd;
+}
+
+function checkLineRules({
+  lines,
+  relFile,
+  personalPathSeverity,
+  exemptPersonalPath,
+  currentUserName,
+  noEmoji,
+  findings
+}) {
+  const lowerCurrentUser = String(currentUserName || '').trim().toLowerCase();
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const line = lines[idx];
+    if (!line) continue;
+    const lineNo = idx + 1;
+
+    // (a) secret_token
+    for (const spec of SECRET_PATTERNS) {
+      spec.re.lastIndex = 0;
+      let m;
+      while ((m = spec.re.exec(line)) !== null) {
+        const token = m[0];
+        const before = line.slice(Math.max(0, m.index - 20), m.index);
+        const after = line.slice(m.index + token.length, m.index + token.length + 20);
+        const isPlaceholder = spec.allowLinePlaceholder
+          ? /(?:\b(?:EXAMPLE|DUMMY|FAKE|PLACEHOLDER|XXXX)\b|00000000)/i.test(line)
+          : (SECRET_PLACEHOLDER_RE.test(token) ||
+             ADJACENT_PREFIX_PLACEHOLDER_RE.test(before) ||
+             ADJACENT_SUFFIX_PLACEHOLDER_RE.test(after));
+        if (isPlaceholder) {
+          continue;
+        }
+        findings.push({
+          severity: HYGIENE_SEVERITIES.BLOCK,
+          code: 'secret_token',
+          file: relFile,
+          line: lineNo,
+          message: `检测到高置信明文凭据（${spec.label}），提交前必须移除并轮换密钥`,
+          snippet: makeSnippet(maskSecretToken(token))
+        });
+      }
+    }
+
+    // (b) conversation_uri
+    if (!CONVERSATION_REGEX_LITERAL_RE.test(line) && !CONVERSATION_FIXTURE_LINE_RE.test(line)) {
+      CONVERSATION_URI_RE.lastIndex = 0;
+      let cm;
+      while ((cm = CONVERSATION_URI_RE.exec(line)) !== null) {
+        const uri = cm[0];
+        const idPart = uri.slice('conversation://'.length);
+        if (/^([0-9a-f-])\1+$/i.test(idPart)) continue;
+        findings.push({
+          severity: HYGIENE_SEVERITIES.BLOCK,
+          code: 'conversation_uri',
+          file: relFile,
+          line: lineNo,
+          message: '检测到本机 conversation:// 会话内部链接，禁止提交进仓库',
+          snippet: makeSnippet(uri)
+        });
+      }
+    }
+
+    // (c) bidi_control_char
+    BIDI_CONTROL_RE.lastIndex = 0;
+    if (BIDI_CONTROL_RE.test(line)) {
+      findings.push({
+        severity: HYGIENE_SEVERITIES.BLOCK,
+        code: 'bidi_control_char',
+        file: relFile,
+        line: lineNo,
+        message: '检测到 Unicode Bidi 双向控制伪装字符，请清理隐藏控制符',
+        snippet: formatBidiSnippet(line)
+      });
+    }
+
+    // (f) personal_abs_path
+    if (!exemptPersonalPath) {
+      const pushPersonalPathFinding = (fullMatch, userName) => {
+        if (isPlaceholderUsername(userName)) return;
+        const isCurrentUser = Boolean(lowerCurrentUser && userName.toLowerCase() === lowerCurrentUser);
+        findings.push({
+          severity: personalPathSeverity,
+          code: 'personal_abs_path',
+          file: relFile,
+          line: lineNo,
+          message: `检测到本机个人绝对路径${isCurrentUser ? '（命中当前用户）' : ''}，请改用相对路径或环境变量/占位符`,
+          snippet: makeSnippet(fullMatch)
+        });
+      };
+
+      WIN_USER_PATH_RE.lastIndex = 0;
+      let wm;
+      while ((wm = WIN_USER_PATH_RE.exec(line)) !== null) {
+        pushPersonalPathFinding(wm[1], wm[2]);
+      }
+
+      POSIX_USER_PATH_RE.lastIndex = 0;
+      let pm;
+      while ((pm = POSIX_USER_PATH_RE.exec(line)) !== null) {
+        const slashPos = pm.index + pm[1].length;
+        const prefixBeforeSlash = line.slice(0, slashPos);
+        if (/(?:^|[\s"'`(=,:;\[\]{}<>|]|file:\/\/\/?)[A-Za-z]:$/i.test(prefixBeforeSlash)) {
+          continue;
+        }
+        pushPersonalPathFinding(pm[2], pm[3]);
+      }
+    }
+
+    // (j) noEmoji
+    if (noEmoji && EMOJI_PICTOGRAPHIC_RE.test(line)) {
+      findings.push({
+        severity: HYGIENE_SEVERITIES.WARN,
+        code: 'emoji_disallowed',
+        file: relFile,
+        line: lineNo,
+        message: '项目已启用 noEmoji 规范，检测到 Emoji 图形字符，请替换为纯文本说明',
+        snippet: makeSnippet(line)
+      });
+    }
+  }
+}
+
+function checkSyncTokens({
+  syncTokens,
+  workspaceRoot,
+  isIgnored,
+  findings
+}) {
+  if (!Array.isArray(syncTokens) || syncTokens.length === 0 || !workspaceRoot) return;
+
+  for (const group of syncTokens) {
+    const groupSeverity = group.severity === HYGIENE_SEVERITIES.BLOCK
+      ? HYGIENE_SEVERITIES.BLOCK
+      : HYGIENE_SEVERITIES.WARN;
+    const seenGroupFiles = new Set();
+
+    for (const rawFile of group.files) {
+      if (typeof rawFile !== 'string') continue;
+      const relFile = normalizeSlashes(rawFile);
+      if (!relFile || seenGroupFiles.has(relFile.toLowerCase())) continue;
+      seenGroupFiles.add(relFile.toLowerCase());
+      if (isIgnored(relFile)) continue;
+
+      const absPath = resolve(workspaceRoot, relFile);
+      if (!isPathInsideWorkspace(workspaceRoot, absPath)) continue;
+      try {
+        if (!existsSync(absPath)) continue;
+        const st = statSync(absPath);
+        if (!st.isFile() || st.size > MAX_SCAN_FILE_BYTES) continue;
+        const buf = readFileSync(absPath);
+        if (isBinaryBuffer(buf, extname(relFile).toLowerCase())) continue;
+        const text = buf.toString('utf8').replace(/^\uFEFF/, '');
+        const missingTokens = group.tokens.filter((tok) => !text.includes(tok));
+        if (missingTokens.length > 0) {
+          findings.push({
+            severity: groupSeverity,
+            code: 'sync_token_missing',
+            file: relFile,
+            line: 1,
+            message: `syncTokens 组「${group.name}」校验未通过：缺少必需标识 ${missingTokens.join('、')}`,
+            snippet: makeSnippet(missingTokens.join(', '))
+          });
+        }
+      } catch {
+        // Fail-Open
+      }
+    }
+  }
+}
+
+/**
+ * 对指定文件列表执行确定性仓库卫生扫描（全链路 Fail-Open）
+ * @param {string[]} files
+ * @param {{
+ *   workspaceRoot?: string,
+ *   settings?: object,
+ *   projectConfig?: object | null,
+ *   hasRemote?: boolean,
+ *   currentUserName?: string
+ * }} [opts]
+ */
+export function auditWorkspaceHygiene(files, opts = {}) {
+  const workspaceRoot = typeof opts?.workspaceRoot === 'string' && opts.workspaceRoot.trim()
+    ? resolve(opts.workspaceRoot.trim())
+    : '';
+  const hasRemote = typeof opts?.hasRemote === 'boolean'
+    ? opts.hasRemote
+    : (workspaceRoot ? hasGitRemote(workspaceRoot) : false);
+
+  const projectConfig = opts?.projectConfig !== undefined
+    ? (isPlainObject(opts.projectConfig) ? opts.projectConfig : null)
+    : (workspaceRoot ? loadProjectHygieneConfig(workspaceRoot) : null);
+
+  const projectConfigLoaded = Boolean(projectConfig);
+  const rhSettings = isPlainObject(opts?.settings?.modules?.quotaGuard?.repoHygiene)
+    ? opts.settings.modules.quotaGuard.repoHygiene
+    : (isPlainObject(opts?.settings?.repoHygiene)
+        ? opts.settings.repoHygiene
+        : (isPlainObject(opts?.settings) ? opts.settings : {}));
+
+  const policyCandidate = String(
+    projectConfig?.blockPersonalPaths || rhSettings?.blockPersonalPaths || 'remote_only'
+  ).trim();
+  const blockPolicy = VALID_PERSONAL_PATH_POLICIES.has(policyCandidate) ? policyCandidate : 'remote_only';
+  const personalPathSeverity = blockPolicy === 'always'
+    ? HYGIENE_SEVERITIES.BLOCK
+    : (blockPolicy === 'warn_only'
+        ? HYGIENE_SEVERITIES.WARN
+        : (hasRemote ? HYGIENE_SEVERITIES.BLOCK : HYGIENE_SEVERITIES.WARN));
+
+  const maxRuleWarnBytes = normalizePositiveInt(
+    projectConfig?.maxRuleWarnBytes ?? rhSettings?.maxRuleWarnBytes,
+    DEFAULT_MAX_RULE_WARN_BYTES
+  );
+  const maxRuleBlockBytes = Math.max(
+    maxRuleWarnBytes,
+    normalizePositiveInt(
+      projectConfig?.maxRuleBlockBytes ?? rhSettings?.maxRuleBlockBytes,
+      DEFAULT_MAX_RULE_BLOCK_BYTES
+    )
+  );
+  const hardBlockRuleSize = projectConfig?.hardBlockRuleSize === true;
+  const noEmoji = projectConfig?.noEmoji === true;
+  const currentUserName = typeof opts?.currentUserName === 'string'
+    ? opts.currentUserName
+    : (process.env.USERNAME || process.env.USER || '');
+
+  const isIgnored = compileIgnoreMatcher(projectConfig?.ignorePaths);
+  const wsInPersonalConfigDir = isWorkspaceInsidePersonalConfigDir(workspaceRoot);
+
+  const scannedFiles = [];
+  const findings = [];
+  const seenAbs = new Set();
+
+  if (!Array.isArray(files) || files.length === 0) {
+    return {
+      scannedFiles,
+      findings,
+      blockCount: 0,
+      warnCount: 0,
+      hasRemote,
+      projectConfigLoaded
+    };
+  }
+
+  const baseRoot = workspaceRoot || process.cwd();
+
+  for (const rawFile of files) {
+    const cleanInput = String(rawFile || '').trim();
+    if (!cleanInput) continue;
+
+    let absPath;
+    try {
+      absPath = resolve(baseRoot, cleanInput);
+    } catch {
+      continue;
+    }
+
+    const dedupKey = process.platform === 'win32' ? absPath.toLowerCase() : absPath;
+    if (seenAbs.has(dedupKey)) continue;
+    seenAbs.add(dedupKey);
+
+    let relFile = normalizeSlashes(cleanInput);
+    if (workspaceRoot) {
+      if (!isPathInsideWorkspace(workspaceRoot, absPath)) continue;
+      relFile = normalizeSlashes(relative(workspaceRoot, absPath));
+    }
+
+    if (isIgnored(relFile)) continue;
+
+    try {
+      if (!existsSync(absPath)) continue;
+      const st = statSync(absPath);
+      if (!st.isFile() || st.size > MAX_SCAN_FILE_BYTES) continue;
+
+      const ext = extname(relFile).toLowerCase();
+      const buf = readFileSync(absPath);
+      if (isBinaryBuffer(buf, ext)) continue;
+
+      scannedFiles.push(relFile);
+
+      const bomPresent = hasUtf8Bom(buf);
+      const rawText = buf.toString('utf8');
+      const textNoBom = bomPresent ? rawText.slice(1) : rawText;
+      const lines = textNoBom.split(/\r?\n/);
+
+      // (d) json_utf8_bom
+      if (ext === '.json' && bomPresent) {
+        findings.push({
+          severity: HYGIENE_SEVERITIES.BLOCK,
+          code: 'json_utf8_bom',
+          file: relFile,
+          line: 1,
+          message: '.json 文件包含 UTF-8 BOM 头（EF BB BF），易导致配置解析失败，请改为 UTF-8 无 BOM',
+          snippet: 'EF BB BF'
+        });
+      }
+
+      // (g) ps1_missing_bom
+      if (ext === '.ps1' && !bomPresent && NON_ASCII_RE.test(textNoBom)) {
+        findings.push({
+          severity: HYGIENE_SEVERITIES.WARN,
+          code: 'ps1_missing_bom',
+          file: relFile,
+          line: 1,
+          message: '含非 ASCII 字符的 .ps1 脚本缺少 UTF-8 BOM（EF BB BF），PowerShell 5.1 下易发生中文乱码或语法错乱',
+          snippet: 'missing EF BB BF'
+        });
+      }
+
+      // (e) skill_frontmatter_invalid
+      if (basename(relFile).toUpperCase() === 'SKILL.MD') {
+        checkSkillFrontmatter(textNoBom, relFile, findings);
+      }
+
+      // (h) rule_size_exceeded
+      const isRuleFile = isRuleFilePath(relFile);
+      if (isRuleFile) {
+        const byteCount = buf.length;
+        if (byteCount > maxRuleBlockBytes) {
+          findings.push({
+            severity: hardBlockRuleSize ? HYGIENE_SEVERITIES.BLOCK : HYGIENE_SEVERITIES.WARN,
+            code: 'rule_size_exceeded',
+            file: relFile,
+            line: 1,
+            message: `规则文件体积达 ${byteCount} 字节，超出上限阈值 ${maxRuleBlockBytes} 字节，请精简拆出按需文档`,
+            snippet: `${byteCount} bytes (> ${maxRuleBlockBytes})`
+          });
+        } else if (byteCount > maxRuleWarnBytes) {
+          findings.push({
+            severity: HYGIENE_SEVERITIES.WARN,
+            code: 'rule_size_exceeded',
+            file: relFile,
+            line: 1,
+            message: `规则文件体积达 ${byteCount} 字节，已超过预警阈值 ${maxRuleWarnBytes} 字节（上限 ${maxRuleBlockBytes} 字节）`,
+            snippet: `${byteCount} bytes (> ${maxRuleWarnBytes})`
+          });
+        }
+      }
+
+      // (i) broken_markdown_link
+      const isSkillFile = isSkillFilePath(relFile);
+      const isDocsMd = isDocsMdFilePath(relFile);
+      const isRuleOrSkill = isRuleFile || isSkillFile;
+      if (ext === '.md' && (isRuleOrSkill || isDocsMd)) {
+        checkMarkdownLinksAndRefs(lines, relFile, absPath, baseRoot, { isRuleOrSkill, isDocsMd }, findings);
+      }
+
+      // (a)(b)(c)(f)(j-noEmoji) 逐行扫描
+      const exemptPersonalPath = wsInPersonalConfigDir || isTestOrFixtureFile(relFile);
+      checkLineRules({
+        lines,
+        relFile,
+        personalPathSeverity,
+        exemptPersonalPath,
+        currentUserName,
+        noEmoji,
+        findings
+      });
+    } catch {
+      // Fail-Open：单文件读取异常跳过
+    }
+  }
+
+  // (j) syncTokens（仅在存在有效被检文件时执行分组同步校验）
+  if (scannedFiles.length > 0 && Array.isArray(projectConfig?.syncTokens) && projectConfig.syncTokens.length > 0) {
+    checkSyncTokens({
+      syncTokens: projectConfig.syncTokens,
+      workspaceRoot: baseRoot,
+      isIgnored,
+      findings
+    });
+  }
+
+  findings.sort((a, b) => {
+    const rankA = a.severity === HYGIENE_SEVERITIES.BLOCK ? 0 : 1;
+    const rankB = b.severity === HYGIENE_SEVERITIES.BLOCK ? 0 : 1;
+    if (rankA !== rankB) return rankA - rankB;
+    const fileCmp = String(a.file || '').localeCompare(String(b.file || ''));
+    if (fileCmp !== 0) return fileCmp;
+    if (a.line !== b.line) return a.line - b.line;
+    return String(a.code || '').localeCompare(String(b.code || ''));
+  });
+
+  let blockCount = 0;
+  let warnCount = 0;
+  for (const item of findings) {
+    if (item.severity === HYGIENE_SEVERITIES.BLOCK) blockCount += 1;
+    else warnCount += 1;
+  }
+
+  return {
+    scannedFiles,
+    findings,
+    blockCount,
+    warnCount,
+    hasRemote,
+    projectConfigLoaded
+  };
+}
+
+/**
+ * 格式化仓库卫生扫描清单（block 置顶免截断，warn 随预算跟后）
+ * @param {{ findings?: Array<object> }} report
+ * @param {{ maxItems?: number, includeWarnings?: boolean }} [opts]
+ * @returns {string}
+ */
+export function formatHygieneFindings(report, { maxItems = DEFAULT_MAX_FORMAT_ITEMS, includeWarnings = true } = {}) {
+  const items = Array.isArray(report?.findings) ? report.findings : [];
+  if (items.length === 0) return '';
+
+  const blockItems = [];
+  const warnItems = [];
+  for (const item of items) {
+    if (item?.severity === HYGIENE_SEVERITIES.BLOCK) blockItems.push(item);
+    else if (includeWarnings) warnItems.push(item);
+  }
+
+  const considered = includeWarnings ? [...blockItems, ...warnItems] : blockItems;
+  if (considered.length === 0) return '';
+
+  const budget = normalizePositiveInt(maxItems, DEFAULT_MAX_FORMAT_ITEMS);
+  let shown;
+  let blockOverflow = false;
+  if (blockItems.length > budget) {
+    shown = blockItems;
+    blockOverflow = true;
+  } else {
+    const remain = budget - blockItems.length;
+    shown = [...blockItems, ...warnItems.slice(0, remain)];
+  }
+
+  const lines = shown.map((f) => {
+    const sev = sanitizeTerminalText(f?.severity || 'warn', { singleLine: true });
+    const file = sanitizeTerminalText(f?.file || '', { singleLine: true });
+    const lineNo = Number.isFinite(f?.line) && f.line > 0 ? f.line : 1;
+    const code = sanitizeTerminalText(f?.code || '', { singleLine: true });
+    const msg = sanitizeTerminalText(f?.message || '', { singleLine: true });
+    const snippet = sanitizeTerminalText(f?.snippet || '', { singleLine: true, maxChars: 60 });
+    return `- [${sev}] ${file}:${lineNo} (${code}) ${msg}${snippet ? ` [${snippet}]` : ''}`;
+  });
+
+  const omitted = considered.length - shown.length;
+  if (omitted > 0) {
+    lines.push(
+      blockOverflow
+        ? `... 其余 ${omitted} 条仓库卫生线索已省略（已免截断保底全部 ${blockItems.length} 条阻塞项）`
+        : `... 其余 ${omitted} 条仓库卫生线索已省略（共 ${considered.length} 条）`
+    );
+  }
+
+  return lines.join('\n');
+}

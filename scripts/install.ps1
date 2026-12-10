@@ -40,6 +40,7 @@ $files = @(
     @('dist\relay-cli.mjs', 'dist\relay-cli.mjs'),
     @('dist\blueprint-cli.mjs', 'dist\blueprint-cli.mjs'),
     @('dist\ui-audit-cli.mjs', 'dist\ui-audit-cli.mjs'),
+    @('dist\hygiene-audit-cli.mjs', 'dist\hygiene-audit-cli.mjs'),
     @('sidecars\native-bridge\main.mjs', 'sidecars\native-bridge\main.mjs'),
     @('sidecars\native-bridge\relaunch-antigravity.cmd', 'sidecars\native-bridge\relaunch-antigravity.cmd'),
     @('hooks.json', 'hooks.json'),

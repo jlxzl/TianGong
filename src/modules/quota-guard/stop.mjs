@@ -114,9 +114,11 @@ export function handleStop(payload, ctx) {
         now
       });
       const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
-      const isActiveBp = Boolean(bp && (bp.status === 'ready' || bp.status === 'executing'));
+      const isTrackedBp = Boolean(
+        bp && (bp.status === 'ready' || bp.status === 'executing' || bp.status === 'completed')
+      );
       const belongsToSession = Boolean(
-        isActiveBp && (
+        isTrackedBp && (
           (bp.activeConversationId && bp.activeConversationId === conversationId) ||
           (!bp.activeConversationId && bpBinding?.blueprintPath === bpPath)
         )
@@ -125,10 +127,24 @@ export function handleStop(payload, ctx) {
         if (bp.kind === 'research') {
           exemptedByBlueprint = true;
         } else if (bp.kind === 'engineering') {
-          const activePhase = getActiveBlueprintPhase(bp);
-          const revStatus = activePhase?.stages?.review?.status;
-          if (revStatus === 'completed' || revStatus === 'skipped') {
-            exemptedByBlueprint = true;
+          if (bp.status === 'completed') {
+            // 仅当全部阶段均已明确完成或跳过 review 时才豁免，防止未审查强行 close 绕过门禁
+            const phases = Array.isArray(bp.phases) ? bp.phases : [];
+            if (
+              phases.length > 0 &&
+              phases.every((p) => {
+                const st = p?.stages?.review?.status;
+                return st === 'completed' || st === 'skipped';
+              })
+            ) {
+              exemptedByBlueprint = true;
+            }
+          } else {
+            const activePhase = getActiveBlueprintPhase(bp);
+            const revStatus = activePhase?.stages?.review?.status;
+            if (revStatus === 'completed' || revStatus === 'skipped') {
+              exemptedByBlueprint = true;
+            }
           }
         }
       }
@@ -148,7 +164,7 @@ export function handleStop(payload, ctx) {
       if (!hasStateKey(dedupeKey, { dataDir, now })) {
         markStateKey(dedupeKey, { workers: children.allWorkers.length, batchId }, { dataDir, now });
         const reason = [
-          '【天工审改闭环门禁】检测到本 Swarm 会话已派出实施 worker，但尚未派出独立代码审查员（名称含 review）。',
+          '【天工审改闭环门禁】检测到本 Swarm 会话已派出实施 worker，但尚未派出独立代码审查员（名称含 review 或 audit）。',
           '请按天工编排协议补充 1 名独立只读代码审查员 + Fixer 完成审改 LOOP；若本次确属纯调研或零代码改动，请向用户简要说明原因后即可正常结束（或在消息中附带 #skip-review）。'
         ].join('\n');
 

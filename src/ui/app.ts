@@ -286,6 +286,18 @@ interface CapabilityDocItem {
   content: string;
 }
 
+type PersonalPathPolicy = 'remote_only' | 'always' | 'warn_only';
+
+interface RepoHygieneSettings {
+  enabled: boolean;
+  commitGateEnabled: boolean;
+  reviewAttachEnabled: boolean;
+  blockPersonalPaths: PersonalPathPolicy;
+  maxRuleWarnBytes: number;
+  maxRuleBlockBytes: number;
+  maxInterceptsPerBatch: number;
+}
+
 interface CapabilitiesSnapshot {
   generatedAt: number;
   injectedPromptPreview: string;
@@ -310,6 +322,12 @@ interface CapabilitiesSnapshot {
       autoInjectEnabled: boolean;
       staticAuditEnabled: boolean;
       mode: 'default' | 'audit_only' | 'inject_only' | 'off';
+    };
+    repoHygiene?: {
+      enabled: boolean;
+      commitGateEnabled: boolean;
+      reviewAttachEnabled: boolean;
+      blockPersonalPaths: PersonalPathPolicy;
     };
     escalationRetryLimit: number;
     singleSession5hPct: number;
@@ -351,7 +369,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.18.3';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.19.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -372,6 +390,7 @@ const RULE_LABELS: Record<string, string> = {
   quota_child_soft_brake: '子会话低配额预警刹车',
   stop_require_review_loop: 'Swarm 未审查防偷懒门禁',
   daily_review_before_commit: '提交前独立代码审查门禁',
+  repo_hygiene_before_commit: '提交前仓库卫生防泄露门禁',
   stop_require_daily_review: '日常中大型改动审查兜底',
   stop_require_live_verification: '实机验证防偷懒门禁',
   require_swarm_blueprint: 'Swarm 蓝图前置门禁',
@@ -1174,6 +1193,7 @@ const VALID_AUTO_OVERVIEW_STEPS = new Set<number>([0, 100, 200, 300]);
 const VALID_DELTA_BASES = new Set<string>(['turn', 'step']);
 const VALID_TOOL_SORTS = new Set<string>(['size', 'count', 'name']);
 const VALID_FILE_SORTS = new Set<string>(['count', 'lines', 'latest', 'path', 'name']);
+const VALID_PERSONAL_PATH_POLICIES = new Set<string>(['remote_only', 'always', 'warn_only']);
 const MODAL_SHORTCUT_MOD_MAP: Record<string, string> = {
   ctrl: 'Ctrl',
   alt: 'Alt',
@@ -1235,6 +1255,32 @@ function sanitizeFileSort(raw: unknown): FileSortMode {
   return typeof raw === 'string' && VALID_FILE_SORTS.has(raw)
     ? (raw as FileSortMode)
     : 'count';
+}
+
+function sanitizePersonalPathPolicy(raw: unknown): PersonalPathPolicy {
+  return typeof raw === 'string' && VALID_PERSONAL_PATH_POLICIES.has(raw)
+    ? (raw as PersonalPathPolicy)
+    : 'remote_only';
+}
+
+function sanitizeRepoHygieneMaxIntercepts(raw: unknown): number {
+  if (
+    raw === null ||
+    raw === undefined ||
+    typeof raw === 'boolean' ||
+    typeof raw === 'object' ||
+    typeof raw === 'symbol'
+  ) {
+    return 1;
+  }
+  if (typeof raw === 'string' && raw.trim() === '') return 1;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 1;
+  return Math.min(5, Math.max(1, Math.round(n)));
+}
+
+function sanitizeRepoHygieneRuleBytes(raw: unknown, fallback: number): number {
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
 }
 
 function parseCanonicalModalShortcut(raw: unknown): string | null {
@@ -1405,6 +1451,24 @@ function renderSettings(settings: any) {
     shadowRoot.getElementById('ui-craft-fields-area')?.classList.toggle(
       'is-disabled-area',
       Boolean(settings.enabled && qg.enabled && !ucEnabled)
+    );
+
+    const rhRaw = qg.repoHygiene;
+    const rh: Partial<RepoHygieneSettings> = rhRaw && typeof rhRaw === 'object' ? rhRaw : {};
+    const rhEnabled = typeof rh.enabled === 'boolean' ? rh.enabled : true;
+    const rhEnabledEl = shadowRoot.getElementById('repo-hygiene-enabled') as HTMLInputElement | null;
+    if (rhEnabledEl) rhEnabledEl.checked = rhEnabled;
+    const rhCommitEl = shadowRoot.getElementById('repo-hygiene-commit-gate') as HTMLInputElement | null;
+    if (rhCommitEl) rhCommitEl.checked = typeof rh.commitGateEnabled === 'boolean' ? rh.commitGateEnabled : true;
+    const rhReviewEl = shadowRoot.getElementById('repo-hygiene-review-attach') as HTMLInputElement | null;
+    if (rhReviewEl) rhReviewEl.checked = typeof rh.reviewAttachEnabled === 'boolean' ? rh.reviewAttachEnabled : true;
+    const rhPathsEl = shadowRoot.getElementById('repo-hygiene-personal-paths') as HTMLSelectElement | null;
+    if (rhPathsEl) rhPathsEl.value = sanitizePersonalPathPolicy(rh.blockPersonalPaths);
+    const rhMaxIntEl = shadowRoot.getElementById('repo-hygiene-max-intercepts') as HTMLInputElement | null;
+    if (rhMaxIntEl) rhMaxIntEl.value = String(sanitizeRepoHygieneMaxIntercepts(rh.maxInterceptsPerBatch));
+    shadowRoot.getElementById('repo-hygiene-fields-area')?.classList.toggle(
+      'is-disabled-area',
+      Boolean(settings.enabled && qg.enabled && !rhEnabled)
     );
 
     const bpGateEl = shadowRoot.getElementById('require-blueprint-gate') as HTMLInputElement | null;
@@ -1589,6 +1653,7 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
       ['daily-review-min-files', qg.dailyReview?.minSubstantiveFiles ?? 3],
       ['daily-review-min-lines', qg.dailyReview?.minChangedLines ?? 60],
       ['daily-review-max-intercepts', qg.dailyReview?.maxInterceptsPerBatch ?? 2],
+      ['repo-hygiene-max-intercepts', sanitizeRepoHygieneMaxIntercepts(qg.repoHygiene?.maxInterceptsPerBatch)],
       ['relay-ctx-k', Math.round((qg.sessionRelay?.ctxThresholdTokens ?? 300000) / 1000)],
       ['relay-final-ctx-k', Math.round((qg.sessionRelay?.finalItemMaxCtxTokens ?? 380000) / 1000)],
       ['relay-max-compactions', qg.sessionRelay?.maxCompactions ?? 1],
@@ -1708,6 +1773,22 @@ function collectPatchFromForm() {
           autoInjectEnabled: (shadowRoot.getElementById('ui-craft-auto-inject') as HTMLInputElement | null)?.checked ?? true,
           staticAuditEnabled: (shadowRoot.getElementById('ui-craft-static-audit') as HTMLInputElement | null)?.checked ?? true
         },
+        repoHygiene: {
+          enabled: (shadowRoot.getElementById('repo-hygiene-enabled') as HTMLInputElement | null)?.checked ?? true,
+          commitGateEnabled: (shadowRoot.getElementById('repo-hygiene-commit-gate') as HTMLInputElement | null)?.checked ?? true,
+          reviewAttachEnabled: (shadowRoot.getElementById('repo-hygiene-review-attach') as HTMLInputElement | null)?.checked ?? true,
+          blockPersonalPaths: sanitizePersonalPathPolicy(
+            (shadowRoot.getElementById('repo-hygiene-personal-paths') as HTMLSelectElement | null)?.value
+          ),
+          maxRuleWarnBytes: sanitizeRepoHygieneRuleBytes(curQg?.repoHygiene?.maxRuleWarnBytes, 16384),
+          maxRuleBlockBytes: sanitizeRepoHygieneRuleBytes(curQg?.repoHygiene?.maxRuleBlockBytes, 24576),
+          maxInterceptsPerBatch: (() => {
+            const inputEl = shadowRoot.getElementById('repo-hygiene-max-intercepts') as HTMLInputElement | null;
+            const fallback = sanitizeRepoHygieneMaxIntercepts(curQg?.repoHygiene?.maxInterceptsPerBatch);
+            const raw = inputEl?.value?.trim() ?? '';
+            return raw === '' ? fallback : sanitizeRepoHygieneMaxIntercepts(raw);
+          })()
+        },
         sessionRelay: {
           enabled: checked('relay-enabled'),
           ctxThresholdTokens: Math.round(
@@ -1800,6 +1881,14 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
             sc.settings.enabled &&
             sc.settings.modules?.quotaGuard?.enabled &&
             sc.settings.modules?.quotaGuard?.uiCraft?.enabled === false
+          )
+        );
+        shadowRoot.getElementById('repo-hygiene-fields-area')?.classList.toggle(
+          'is-disabled-area',
+          Boolean(
+            sc.settings.enabled &&
+            sc.settings.modules?.quotaGuard?.enabled &&
+            sc.settings.modules?.quotaGuard?.repoHygiene?.enabled === false
           )
         );
         shadowRoot.getElementById('dev-servers-policy-area')?.classList.toggle(
@@ -2546,9 +2635,11 @@ function syncDisabledAreasFromForm() {
   const globalOn = Boolean((shadowRoot.getElementById('global-enabled') as HTMLInputElement | null)?.checked ?? true);
   const qgOn = Boolean((shadowRoot.getElementById('qg-enabled') as HTMLInputElement | null)?.checked ?? true);
   const ucOn = Boolean((shadowRoot.getElementById('ui-craft-enabled') as HTMLInputElement | null)?.checked ?? true);
+  const rhOn = Boolean((shadowRoot.getElementById('repo-hygiene-enabled') as HTMLInputElement | null)?.checked ?? true);
   const dsOn = Boolean((shadowRoot.getElementById('ds-enabled') as HTMLInputElement | null)?.checked ?? true);
   shadowRoot.getElementById('quota-guard-fields-area')?.classList.toggle('is-disabled-area', !globalOn || !qgOn);
   shadowRoot.getElementById('ui-craft-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !ucOn);
+  shadowRoot.getElementById('repo-hygiene-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !rhOn);
   shadowRoot.getElementById('dev-servers-policy-area')?.classList.toggle('is-disabled-area', !globalOn || !dsOn);
 }
 
@@ -2562,7 +2653,10 @@ $('settings-form').addEventListener('change', (e) => {
   const target = e.target as HTMLElement | null;
   if (
     target &&
-    (target.id === 'qg-enabled' || target.id === 'ui-craft-enabled' || target.id === 'ds-enabled')
+    (target.id === 'qg-enabled' ||
+      target.id === 'ui-craft-enabled' ||
+      target.id === 'repo-hygiene-enabled' ||
+      target.id === 'ds-enabled')
   ) {
     syncDisabledAreasFromForm();
   }
@@ -3193,6 +3287,14 @@ function renderCapabilities(cap: CapabilitiesSnapshot) {
               ? 'UI Craft 仅自动唤醒'
               : 'UI Craft 关闭'));
         parts.push(uiCraftLabel);
+      }
+      if (g.repoHygiene && typeof g.repoHygiene === 'object') {
+        const rhLabel = !g.repoHygiene.enabled
+          ? '仓库卫生关闭'
+          : (g.repoHygiene.commitGateEnabled
+            ? (g.repoHygiene.reviewAttachEnabled ? '仓库卫生双轨拦截' : '仓库卫生仅提交门禁')
+            : (g.repoHygiene.reviewAttachEnabled ? '仓库卫生仅审查附带' : '仓库卫生待命'));
+        parts.push(rhLabel);
       }
       flagsEl.textContent = parts.join(' · ');
     }

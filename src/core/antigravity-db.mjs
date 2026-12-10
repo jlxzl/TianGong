@@ -1895,6 +1895,25 @@ export function getConversationHierarchy(
   }
 }
 
+const FIXER_WORKER_NAME_REGEX = /(?:^|[-_])fix(?:er)?(?:$|[-_\d])/i;
+export const REVIEW_WORKER_NAME_REGEX = /(?:^|[-_])(?:reviewer|auditor)(?:$|[-_\d])|(?:^|[-_])audit(?:[-_]?\d+)?$/i;
+const REVIEW_WORD_NAME_REGEX = /(?:^|[-_])review(?:$|[-_\d])/i;
+const REVIEW_IMPL_QUALIFIER_REGEX = /(?:^|[-_])(?:page|panel|form|view|ui|impl|cli|writer|component|modal|drawer)(?:$|[-_\d])/i;
+
+/**
+ * 统一判定 Swarm 成员名称是否属于独立审查/终审员（先排除 fix/fixer，防 preview-panel / review-ui-page / review-fixer 误判，兼容 review-core）
+ */
+export function isReviewWorkerName(agentName) {
+  const name = String(agentName || '').trim();
+  if (!name) return false;
+  if (FIXER_WORKER_NAME_REGEX.test(name)) return false;
+  if (REVIEW_WORKER_NAME_REGEX.test(name)) return true;
+  if (REVIEW_WORD_NAME_REGEX.test(name)) {
+    return !REVIEW_IMPL_QUALIFIER_REGEX.test(name);
+  }
+  return false;
+}
+
 /**
  * 查询某主会话派出的全部 Swarm worker 状态（已排除内置及已登记自定义子代理）
  */
@@ -2005,11 +2024,11 @@ export function getSwarmChildren(parentConversationId, { appDataDir, customSubag
     const nonMonitorWorkers = allWorkers.filter((w) => !isSwarmSystemRoleName(w.agentName));
     const runningNonMonitorWorkers = nonMonitorWorkers.filter((w) => w.isRunning);
     const hasNonMonitorWorker = nonMonitorWorkers.length > 0;
-    const reviewWorkers = allWorkers.filter((w) => /review/i.test(w.agentName));
+    const reviewWorkers = allWorkers.filter((w) => isReviewWorkerName(w.agentName));
     const hasReviewWorker = reviewWorkers.length > 0;
 
-    // 区分非 monitor 且非 review 的实施 worker，以支持多阶段批次审查判定
-    const implWorkers = nonMonitorWorkers.filter((w) => !/review/i.test(w.agentName));
+    // 区分非 monitor 且非审查/终审的实施 worker，以支持多阶段批次审查判定
+    const implWorkers = nonMonitorWorkers.filter((w) => !isReviewWorkerName(w.agentName));
     const latestImpl = implWorkers[0] || nonMonitorWorkers[0] || null;
     const latestReview = reviewWorkers[0] || null;
 

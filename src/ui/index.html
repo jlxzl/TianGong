@@ -996,6 +996,56 @@
                         </div>
                       </fieldset>
 
+                      <!-- 仓库卫生与提交前防泄露 -->
+                      <fieldset class="card card-wide" id="fs-repo-hygiene">
+                        <legend>仓库卫生与提交前防泄露</legend>
+
+                        <div class="workflow-grid">
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="repo-hygiene-enabled">启用通用仓库卫生审计（总开关）</label>
+                              <span id="repo-hygiene-enabled-hint" class="hint">默认开启；控制提交前硬伤阻断与日常审查卫生线索附带，关闭后两者同步停用（支持 <code>#skip-hygiene</code> 单次放行）</span>
+                            </div>
+                            <input id="repo-hygiene-enabled" name="repoHygiene.enabled" type="checkbox" switch aria-describedby="repo-hygiene-enabled-hint">
+                          </div>
+
+                          <div id="repo-hygiene-fields-area" class="workflow-grid">
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="repo-hygiene-commit-gate">提交前拦截高置信硬伤</label>
+                                <span id="repo-hygiene-commit-gate-hint" class="hint">拦截明文凭据、<code>conversation://</code>、JSON BOM、Bidi 字符与损坏 <code>SKILL.md</code>，仅阻断高置信硬伤</span>
+                              </div>
+                              <input id="repo-hygiene-commit-gate" name="repoHygiene.commitGateEnabled" type="checkbox" switch aria-describedby="repo-hygiene-commit-gate-hint">
+                            </div>
+
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="repo-hygiene-review-attach">日常审查自动附带仓库卫生线索</label>
+                                <span id="repo-hygiene-review-attach-hint" class="hint">自动附带规则超限、文档死链与中文 <code>.ps1</code> 缺 BOM 线索交由审查员核实</span>
+                              </div>
+                              <input id="repo-hygiene-review-attach" name="repoHygiene.reviewAttachEnabled" type="checkbox" switch aria-describedby="repo-hygiene-review-attach-hint">
+                            </div>
+
+                            <div class="numeric-grid">
+                              <div class="field-col">
+                                <label for="repo-hygiene-personal-paths">本机个人绝对路径拦截策略</label>
+                                <select id="repo-hygiene-personal-paths" name="repoHygiene.blockPersonalPaths" aria-describedby="repo-hygiene-personal-paths-hint">
+                                  <option value="remote_only">仅带远端仓库阻断（推荐）</option>
+                                  <option value="always">全部仓库阻断</option>
+                                  <option value="warn_only">仅提示不阻断</option>
+                                </select>
+                                <span id="repo-hygiene-personal-paths-hint" class="hint">按工作区是否存在 git remote 分级处理个人目录绝对路径泄露，自动豁免占位符与测试目录</span>
+                              </div>
+                              <div class="field-col">
+                                <label for="repo-hygiene-max-intercepts">单批次提交防死锁拦截上限 (次，1–5)</label>
+                                <input id="repo-hygiene-max-intercepts" name="repoHygiene.maxInterceptsPerBatch" type="number" min="1" max="5" step="1" inputmode="numeric" aria-describedby="repo-hygiene-max-intercepts-hint">
+                                <span id="repo-hygiene-max-intercepts-hint" class="hint">默认 1 次：同对话同阻断指纹达到上限后自动 Fail-Open 放行，防止反复卡死</span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </fieldset>
+
                       <!-- Swarm 全链路蓝图与自动审改 LOOP -->
                       <fieldset class="card card-wide" id="fs-workflow">
                         <legend>Swarm 全链路蓝图与自动审改 LOOP</legend>

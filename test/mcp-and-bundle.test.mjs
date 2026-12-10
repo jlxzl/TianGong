@@ -379,6 +379,14 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.match(ps1.toString('utf8'), /dist\\ui-audit-cli\.mjs/, 'scripts/install.ps1 必须部署 dist\\ui-audit-cli.mjs');
   assert.match(ps1.toString('utf8'), /skills\\ui-craft\\references'\)/, 'scripts/install.ps1 必须创建 skills\\ui-craft\\references 目录');
 
+  // hygiene-audit-cli 打包白名单与安装脚本一致性门禁
+  assert.ok(DEPLOY_FILES.includes('dist/hygiene-audit-cli.mjs'), 'DEPLOY_FILES 必须包含 dist/hygiene-audit-cli.mjs');
+  assert.ok(REQUIRED_CORE_FILES.includes('dist/hygiene-audit-cli.mjs'), 'REQUIRED_CORE_FILES 必须包含 dist/hygiene-audit-cli.mjs');
+  assert.match(ps1.toString('utf8'), /dist\\hygiene-audit-cli\.mjs/, 'scripts/install.ps1 必须部署 dist\\hygiene-audit-cli.mjs');
+  const buildScript = readFileSync('scripts/build.mjs', 'utf8');
+  assert.match(buildScript, /src\/cli\/hygiene-audit-cli\.mjs/, 'scripts/build.mjs 必须打包 src/cli/hygiene-audit-cli.mjs');
+  assert.match(buildScript, /dist\/hygiene-audit-cli\.mjs/, 'scripts/build.mjs 必须输出 dist/hygiene-audit-cli.mjs');
+
   // C1：DEPLOY_FILES 非 dist/ 文件绝不能被 .gitignore 忽略（保留根目录 /references/ 忽略；无 git 时 Fail-Open）
   const gitRepoCheck = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' });
   if (!gitRepoCheck.error && gitRepoCheck.status === 0 && gitRepoCheck.stdout.trim() === 'true') {

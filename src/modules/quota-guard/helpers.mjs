@@ -3,7 +3,7 @@
  */
 
 import { formatModelLabel } from '../../core/models.mjs';
-import { BUILTIN_SUBAGENT_NAMES } from '../../core/antigravity-db.mjs';
+import { BUILTIN_SUBAGENT_NAMES, isReviewWorkerName } from '../../core/antigravity-db.mjs';
 import { getStateKey, updateStateKey } from '../../core/state.mjs';
 
 /**
@@ -93,7 +93,7 @@ export function inferRoleMatchByName(workerName, roles) {
   if (/^visual(?:$|[-_\d])|(?:^|[-_])visual[-_]?review(?:er)?(?:$|[-_\d])/i.test(name)) {
     return roles.visualReviewer ? { roleKey: 'visualReviewer', roleLabel: '视觉审查员', model: roles.visualReviewer } : null;
   }
-  if (/^review(?:er)?(?:$|[-_\d])|[-_]review(?:er)?(?:$|[-_\d])/i.test(name)) {
+  if (isReviewWorkerName(name)) {
     return roles.codeReviewer ? { roleKey: 'codeReviewer', roleLabel: '代码审查员', model: roles.codeReviewer } : null;
   }
   if (/^gate(?:$|[-_\d])|[-_]gate(?:$|[-_\d])|^verify(?:$|[-_\d])|(?:^|[-_])verifier(?:$|[-_\d])/i.test(name)) {

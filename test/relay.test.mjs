@@ -15,6 +15,7 @@ import {
   markRelayStageCompleted,
   readRelayState,
   resolveRelayStatePath,
+  sanitizeRelayState,
   stopRelayChain
 } from '../src/core/relay.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
@@ -710,6 +711,103 @@ test('relay v0.17 暗病回归: CLI 空 CONVERSATION_ID 自动回退 activeConve
     });
     assert.equal(unrelatedEval.active, false);
     assert.equal(unrelatedEval.blockedBy, 'not_active_conversation');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('relay acceptanceCriteria: 旧状态向后兼容、initRelayState 透传与接力开场白锚点渲染', async () => {
+  const env = createRelayFixtureEnv();
+  const now = 1_765_005_000_000;
+  try {
+    // 1) 旧格式 relay-state.json 缺 acceptanceCriteria -> sanitizeRelayState / readRelayState 向后兼容为 []
+    const legacyStatePath = join(env.workspaceRoot, '.claude', 'legacy-relay-state.json');
+    mkdirSync(join(env.workspaceRoot, '.claude'), { recursive: true });
+    writeFileSync(legacyStatePath, JSON.stringify({
+      version: 1,
+      enabled: true,
+      projectTitle: '旧接力任务',
+      workspaceRoot: env.workspaceRoot,
+      stages: [{ id: 'P1', title: '阶段一', status: 'in_progress' }, { id: 'P2', title: '阶段二', status: 'pending' }]
+    }, null, 2), 'utf8');
+    const legacyState = readRelayState(legacyStatePath);
+    assert.ok(legacyState);
+    assert.deepEqual(legacyState.acceptanceCriteria, []);
+    assert.deepEqual(sanitizeRelayState({ projectTitle: 'x', stages: [] }).acceptanceCriteria, []);
+
+    const legacyPrompt = buildRelayPrompt(legacyState, {
+      targetStage: legacyState.stages[1],
+      appDataDir: env.appDataDir
+    });
+    assert.equal(legacyPrompt.includes('【原始硬性验收锚点（严禁漂移或遗漏）】'), false);
+
+    // 2) initRelayState 写入 acceptanceCriteria 并验证去重与接力开场白/真实 CreateConversation 透传
+    const convId = 'c-relay-criteria-1';
+    env.addConv(convId);
+    env.setQuota({ fiveHourPct: 85, weeklyPct: 85, now });
+    const criteria = [
+      '保留全部旧版配置项零破坏兼容',
+      '实机验证必须覆盖异常分支与幂等锁'
+    ];
+    const initRes = initRelayState({
+      workspaceRoot: env.workspaceRoot,
+      projectTitle: '验收锚点透传测试',
+      acceptanceCriteria: [`  ${criteria[0]}  `, criteria[1], criteria[0], ''],
+      stages: ['P1:阶段一', 'P2:阶段二'],
+      conversationId: convId,
+      dataDir: env.dataDir,
+      now
+    });
+    assert.deepEqual(initRes.state.acceptanceCriteria, criteria);
+    assert.deepEqual(readRelayState(initRes.statePath).acceptanceCriteria, criteria);
+
+    const promptWithCriteria = buildRelayPrompt(initRes.state, {
+      targetStage: initRes.state.stages[1],
+      branch: 'main',
+      baselineCommit: 'faceb00c',
+      appDataDir: env.appDataDir
+    });
+    assert.match(promptWithCriteria, /【原始硬性验收锚点（严禁漂移或遗漏）】/);
+    for (const c of criteria) {
+      assert.ok(promptWithCriteria.includes(`- [ ] ${c}`));
+    }
+
+    // executeRelayHandoff 发起 CreateConversation 时发送的 prompt 原样带出全部验收锚点
+    let capturedPrompt = '';
+    const handoffRes = await executeRelayHandoff({
+      workspaceRoot: env.workspaceRoot,
+      conversationId: convId,
+      lsAddress: 'localhost:59998',
+      csrfToken: 'tok-criteria',
+      gitInspector: () => ({ isGitRepo: true, branch: 'main', headShort: 'faceb00c', dirtyFiles: [] }),
+      fetchImpl: async (url, opts) => {
+        if (url.endsWith('/CreateConversation')) {
+          const body = JSON.parse(opts.body);
+          capturedPrompt = body.prompt?.[0]?.text || '';
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ conversation: { id: 'c-relay-criteria-2', state: { runState: 'RUN_STATE_RUNNING' } } })
+          };
+        }
+        return { ok: true, status: 200, text: async () => '{}' };
+      },
+      ...env,
+      now: now + 100
+    });
+    assert.equal(handoffRes.ok, true);
+    assert.match(capturedPrompt, /【原始硬性验收锚点（严禁漂移或遗漏）】/);
+    for (const c of criteria) {
+      assert.ok(capturedPrompt.includes(`- [ ] ${c}`));
+    }
+
+    // 3) R1 回归(m1): 非字符串脏元素不得被强转混入 acceptanceCriteria
+    const dirtySanitized = sanitizeRelayState({
+      projectTitle: 'm1',
+      stages: [],
+      acceptanceCriteria: ['valid', { a: 1 }, 123, true, null, undefined, '  ']
+    });
+    assert.deepEqual(dirtySanitized.acceptanceCriteria, ['valid']);
   } finally {
     env.cleanup();
   }

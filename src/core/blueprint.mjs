@@ -223,7 +223,8 @@ function dedupeStrings(arr) {
   const out = [];
   const seen = new Set();
   for (const item of arr) {
-    const clean = String(item || '').trim();
+    if (typeof item !== 'string') continue;
+    const clean = item.trim();
     if (!clean || seen.has(clean)) continue;
     seen.add(clean);
     out.push(clean);
@@ -395,6 +396,7 @@ export function sanitizeBlueprint(raw) {
     workspaceRoot: String(raw.workspaceRoot || '').trim(),
     goal: String(raw.goal || '').trim(),
     nonGoals: dedupeStrings(raw.nonGoals),
+    acceptanceCriteria: dedupeStrings(raw.acceptanceCriteria),
     charterFiles: dedupeStrings(raw.charterFiles),
     boardFile: String(raw.boardFile || DEFAULT_BOARD_REL_PATH).trim() || DEFAULT_BOARD_REL_PATH,
     workspaceMode,
@@ -420,6 +422,7 @@ export function computeBlueprintHash(bp) {
     kind: bp.kind,
     goal: bp.goal,
     nonGoals: bp.nonGoals,
+    acceptanceCriteria: dedupeStrings(bp.acceptanceCriteria),
     workspaceMode: bp.workspaceMode,
     envGaps: bp.envCheck?.gaps || [],
     phases: (bp.phases || []).map((p) => ({
@@ -825,6 +828,15 @@ export function renderExecutionBoardMarkdown(bp) {
   }
   lines.push('');
 
+  const acceptanceCriteria = dedupeStrings(bp?.acceptanceCriteria);
+  if (acceptanceCriteria.length > 0) {
+    lines.push('## 原始验收锚点（不可漂移）');
+    for (const criterion of acceptanceCriteria) {
+      lines.push(`- [ ] ${criterion}`);
+    }
+    lines.push('');
+  }
+
   lines.push('## 环境预核查');
   lines.push(`- 已核查：${bp.envCheck.checked ? '是' : '否'}`);
   if (bp.envCheck.available.length > 0) {
@@ -981,6 +993,7 @@ export function initBlueprint(rawInput, {
         workspaceRoot: resolvedWorkspace,
         projectTitle: base.projectTitle,
         charterFiles: charterList,
+        acceptanceCriteria: base.acceptanceCriteria,
         boardFile: base.boardFile,
         stages: base.phases.map((p) => ({
           id: p.id,
@@ -1012,12 +1025,20 @@ export function initBlueprint(rawInput, {
       }
 
       const needsConvBind = Boolean(conversationId && !existingRelay.activeConversationId);
-      if (prevStageSig !== nextStageSig || existingRelay.projectTitle !== base.projectTitle || needsConvBind) {
+      const prevCriteriaSig = (existingRelay.acceptanceCriteria || []).join('\0');
+      const nextCriteriaSig = (base.acceptanceCriteria || []).join('\0');
+      if (
+        prevStageSig !== nextStageSig ||
+        existingRelay.projectTitle !== base.projectTitle ||
+        prevCriteriaSig !== nextCriteriaSig ||
+        needsConvBind
+      ) {
         const merged = updateRelayState(existingRelayPath, (cur) => {
           if (!cur) return null;
           const prevById = new Map((cur.stages || []).map((s) => [s.id, s]));
           cur.projectTitle = base.projectTitle;
           cur.charterFiles = charterList;
+          cur.acceptanceCriteria = base.acceptanceCriteria;
           cur.boardFile = base.boardFile;
           if (needsConvBind) cur.activeConversationId = conversationId;
           cur.stages = base.phases.map((p) => {

@@ -768,12 +768,18 @@ test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、
 
   const fsUiCraft = findAstNodeById(panelTemplateAst, 'fs-ui-craft');
   assert.ok(fsUiCraft, '模板缺少 #fs-ui-craft 设置卡片');
+  const fsRepoHygiene = findAstNodeById(panelTemplateAst, 'fs-repo-hygiene');
+  assert.ok(fsRepoHygiene, '模板缺少 #fs-repo-hygiene 设置卡片');
   const qgFieldsArea = findAstNodeById(panelTemplateAst, 'quota-guard-fields-area');
   const qgCardIds = (qgFieldsArea?.[2] || []).filter((n) => Array.isArray(n) && n[1]?.id).map((n) => n[1].id);
   const dailyIdx = qgCardIds.indexOf('fs-daily-review');
   const uiCraftIdx = qgCardIds.indexOf('fs-ui-craft');
+  const repoHygieneIdx = qgCardIds.indexOf('fs-repo-hygiene');
   const workflowIdx = qgCardIds.indexOf('fs-workflow');
-  assert.ok(dailyIdx >= 0 && uiCraftIdx === dailyIdx + 1 && workflowIdx === uiCraftIdx + 1, '#fs-ui-craft 必须紧邻 #fs-daily-review 后、#fs-workflow 前');
+  assert.ok(
+    dailyIdx >= 0 && uiCraftIdx === dailyIdx + 1 && repoHygieneIdx === uiCraftIdx + 1 && workflowIdx === repoHygieneIdx + 1,
+    '#fs-ui-craft 与 #fs-repo-hygiene 必须依次紧邻于 #fs-daily-review 后、#fs-workflow 前'
+  );
 
   for (const spec of [
     { id: 'ui-craft-enabled', name: 'uiCraft.enabled' },
@@ -786,6 +792,48 @@ test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、
     assert.equal(node[1]?.type, 'checkbox');
     assert.equal(node[1]?.name, spec.name);
   }
+
+  const findLabelFor = (nodes, targetId) => {
+    for (const n of nodes || []) {
+      if (!Array.isArray(n)) continue;
+      if (n[0].toLowerCase() === 'label' && n[1]?.for === targetId) return n;
+      const hit = findLabelFor(n[2], targetId);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  for (const spec of [
+    { id: 'repo-hygiene-enabled', name: 'repoHygiene.enabled', tag: 'input', type: 'checkbox' },
+    { id: 'repo-hygiene-commit-gate', name: 'repoHygiene.commitGateEnabled', tag: 'input', type: 'checkbox' },
+    { id: 'repo-hygiene-review-attach', name: 'repoHygiene.reviewAttachEnabled', tag: 'input', type: 'checkbox' },
+    { id: 'repo-hygiene-personal-paths', name: 'repoHygiene.blockPersonalPaths', tag: 'select' },
+    { id: 'repo-hygiene-max-intercepts', name: 'repoHygiene.maxInterceptsPerBatch', tag: 'input', type: 'number' }
+  ]) {
+    const node = findAstNodeById([fsRepoHygiene], spec.id);
+    assert.ok(node, `模板 #fs-repo-hygiene 缺少控件 #${spec.id}`);
+    assert.equal(node[0].toLowerCase(), spec.tag);
+    assert.equal(node[1]?.name, spec.name);
+    if (spec.type) assert.equal(node[1]?.type, spec.type);
+    const labelNode = findLabelFor([fsRepoHygiene], spec.id);
+    assert.ok(labelNode && collectAstText(labelNode).trim().length > 0, `#${spec.id} 缺少 <label for="${spec.id}">`);
+    const describedBy = node[1]?.['aria-describedby'];
+    assert.ok(describedBy, `#${spec.id} 必须绑定 aria-describedby`);
+    const hintNode = findAstNodeById([fsRepoHygiene], describedBy);
+    assert.ok(hintNode && collectAstText(hintNode).trim().length > 0, `#${spec.id} aria-describedby 指向的 #${describedBy} 不存在或为空`);
+  }
+
+  const rhPolicySelect = findAstNodeById([fsRepoHygiene], 'repo-hygiene-personal-paths');
+  const rhPolicyValues = (rhPolicySelect[2] || [])
+    .filter((c) => Array.isArray(c) && c[0].toLowerCase() === 'option')
+    .map((c) => c[1]?.value);
+  assert.deepEqual(rhPolicyValues, ['remote_only', 'always', 'warn_only']);
+
+  const rhMaxIntNode = findAstNodeById([fsRepoHygiene], 'repo-hygiene-max-intercepts');
+  assert.equal(rhMaxIntNode[1]?.min, '1');
+  assert.equal(rhMaxIntNode[1]?.max, '5');
+  assert.equal(rhMaxIntNode[1]?.step, '1');
+  assert.equal(rhMaxIntNode[1]?.inputmode, 'numeric');
 
   const scrollBottomBtn = findAstNodeById(panelTemplateAst, 'btn-logs-scroll-bottom');
   assert.ok(scrollBottomBtn, '日志弹窗缺少 #btn-logs-scroll-bottom 回底按钮');
@@ -2383,6 +2431,244 @@ test('设置中心 uiCraft 开关: 默认/脏值回退、总开关联动视觉�
       assert.equal(ucAutoInject.checked, true);
       assert.equal(ucStaticAudit.checked, true);
       assert.equal(ucSubArea.classList.contains('is-disabled-area'), false);
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('设置中心 repoHygiene 开关与策略: 默认/脏值回退、总开关联动禁用、保留规则字节阈值、双向持久化与恢复默认', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-repohygiene-'));
+  try {
+    const defaults = cloneDefaults().modules.quotaGuard.repoHygiene;
+
+    // 1. 缺失或非法 repoHygiene 配置安全回退默认值
+    const dirtySettings = cloneDefaults();
+    dirtySettings.modules.quotaGuard.repoHygiene = {
+      enabled: 'bad',
+      commitGateEnabled: null,
+      reviewAttachEnabled: 0,
+      blockPersonalPaths: 'invalid_policy',
+      maxInterceptsPerBatch: 'not-a-num'
+    };
+    const sessionDirty = await mountPanelInMockSandbox({ initialSettings: dirtySettings });
+    try {
+      const sr = sessionDirty.shadowRoot;
+      assert.equal(sr.getElementById('repo-hygiene-enabled').checked, defaults.enabled);
+      assert.equal(sr.getElementById('repo-hygiene-commit-gate').checked, defaults.commitGateEnabled);
+      assert.equal(sr.getElementById('repo-hygiene-review-attach').checked, defaults.reviewAttachEnabled);
+      assert.equal(sr.getElementById('repo-hygiene-personal-paths').value, defaults.blockPersonalPaths);
+      assert.equal(sr.getElementById('repo-hygiene-max-intercepts').value, String(defaults.maxInterceptsPerBatch));
+      assert.equal(sr.getElementById('repo-hygiene-fields-area').classList.contains('is-disabled-area'), false);
+    } finally {
+      sessionDirty.panel.unmount();
+    }
+
+    const missingSettings = cloneDefaults();
+    delete missingSettings.modules.quotaGuard.repoHygiene;
+    const sessionMissing = await mountPanelInMockSandbox({ initialSettings: missingSettings });
+    try {
+      const sr = sessionMissing.shadowRoot;
+      assert.equal(sr.getElementById('repo-hygiene-enabled').checked, true);
+      assert.equal(sr.getElementById('repo-hygiene-commit-gate').checked, true);
+      assert.equal(sr.getElementById('repo-hygiene-review-attach').checked, true);
+      assert.equal(sr.getElementById('repo-hygiene-personal-paths').value, 'remote_only');
+      assert.equal(sr.getElementById('repo-hygiene-max-intercepts').value, '1');
+    } finally {
+      sessionMissing.panel.unmount();
+    }
+
+    // 2. 真实 settings.mjs 往返 + 保留既有的 maxRuleWarnBytes / maxRuleBlockBytes + 策略选项与恢复默认
+    saveSettings({
+      modules: {
+        quotaGuard: {
+          repoHygiene: {
+            enabled: true,
+            commitGateEnabled: false,
+            reviewAttachEnabled: true,
+            blockPersonalPaths: 'always',
+            maxRuleWarnBytes: 20480,
+            maxRuleBlockBytes: 32768,
+            maxInterceptsPerBatch: 3
+          }
+        }
+      }
+    }, { dataDir });
+
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.18.3',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.18.3' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'panel.saveSettings') {
+          const next = saveSettings(params?.patch || {}, { dataDir });
+          return {
+            savedAt: Date.now(),
+            settings: next,
+            quota: { available: false, fiveHour: null, weekly: null },
+            updateState: { status: 'current', currentVersion: '0.18.3' }
+          };
+        }
+        if (method === 'panel.resetSettings') {
+          const reseted = saveSettings(cloneDefaults(), { dataDir, replace: true });
+          return {
+            settings: reseted,
+            quota: { available: false, fiveHour: null, weekly: null },
+            updateState: { status: 'current', currentVersion: '0.18.3' }
+          };
+        }
+        if (method === 'panel.getCapabilities') {
+          const s = loadSettings({ dataDir });
+          const rh = s.modules.quotaGuard.repoHygiene;
+          return {
+            generatedAt: Date.now(),
+            injectedPromptPreview: 'preview',
+            roles: [],
+            guardSummary: {
+              globalEnabled: s.enabled,
+              quotaGuardEnabled: s.modules.quotaGuard.enabled,
+              quotaEnabled: true,
+              blockThirdPartyPool: true,
+              coldStartBreakerEnabled: true,
+              coldStartMinCtxK: 150,
+              coldStartIdleMinutes: 60,
+              autoReviewLoopEnabled: true,
+              stopGateRequireReview: true,
+              repoHygiene: {
+                enabled: rh.enabled,
+                commitGateEnabled: rh.commitGateEnabled,
+                reviewAttachEnabled: rh.reviewAttachEnabled,
+                blockPersonalPaths: rh.blockPersonalPaths
+              },
+              escalationRetryLimit: 2,
+              singleSession5hPct: 3,
+              swarm5hSoftPct: 5,
+              swarm5hHardPct: 3,
+              weeklySoftPct: 2,
+              weeklyHardPct: 2
+            },
+            hooks: [],
+            mcp: { serverName: 'tiangong', configured: true, active: true, tools: [] },
+            rules: { id: 'rules', relativePath: 'rules/AGENTS.md', bytes: 100, content: 'rules' },
+            skills: []
+          };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      const rhEnabled = sr.getElementById('repo-hygiene-enabled');
+      const rhCommit = sr.getElementById('repo-hygiene-commit-gate');
+      const rhReview = sr.getElementById('repo-hygiene-review-attach');
+      const rhPolicy = sr.getElementById('repo-hygiene-personal-paths');
+      const rhMaxInt = sr.getElementById('repo-hygiene-max-intercepts');
+      const rhSubArea = sr.getElementById('repo-hygiene-fields-area');
+
+      // 回填非默认值
+      assert.equal(rhEnabled.checked, true);
+      assert.equal(rhCommit.checked, false);
+      assert.equal(rhReview.checked, true);
+      assert.equal(rhPolicy.value, 'always');
+      assert.equal(rhMaxInt.value, '3');
+      assert.equal(rhSubArea.classList.contains('is-disabled-area'), false);
+
+      // 关闭总开关 -> 立即视觉联动禁用子区 + 持久化且不丢失 maxRuleWarnBytes / maxRuleBlockBytes
+      rhEnabled.checked = false;
+      rhEnabled.dispatch('change');
+      assert.equal(rhSubArea.classList.contains('is-disabled-area'), true);
+      await waitFor(() => loadSettings({ dataDir }).modules.quotaGuard.repoHygiene.enabled === false);
+      {
+        const rh = loadSettings({ dataDir }).modules.quotaGuard.repoHygiene;
+        assert.equal(rh.maxRuleWarnBytes, 20480);
+        assert.equal(rh.maxRuleBlockBytes, 32768);
+        assert.equal(rh.blockPersonalPaths, 'always');
+        assert.equal(rh.maxInterceptsPerBatch, 3);
+      }
+
+      session.panel.selectTab('guard');
+      sr.getElementById('subtab-guard-capabilities').click();
+      await waitFor(() => sr.getElementById('cap-guard-flags').textContent.includes('仓库卫生关闭'));
+
+      // 切回设置，重新开启总开关并修改子控件、下拉策略与数字上限
+      session.panel.selectTab('settings');
+      rhEnabled.checked = true;
+      rhCommit.checked = true;
+      rhReview.checked = false;
+      rhPolicy.value = 'warn_only';
+      rhMaxInt.value = '4';
+      rhEnabled.dispatch('change');
+      rhMaxInt.dispatch('input');
+      assert.equal(rhSubArea.classList.contains('is-disabled-area'), false);
+      await waitFor(() => {
+        const rh = loadSettings({ dataDir }).modules.quotaGuard.repoHygiene;
+        return (
+          rh.enabled === true &&
+          rh.commitGateEnabled === true &&
+          rh.reviewAttachEnabled === false &&
+          rh.blockPersonalPaths === 'warn_only' &&
+          rh.maxInterceptsPerBatch === 4
+        );
+      });
+      {
+        const rh = loadSettings({ dataDir }).modules.quotaGuard.repoHygiene;
+        assert.equal(rh.maxRuleWarnBytes, 20480);
+        assert.equal(rh.maxRuleBlockBytes, 32768);
+      }
+
+      // 切换回 remote_only + 非法数字输入拦截还原
+      rhPolicy.value = 'remote_only';
+      rhPolicy.dispatch('change');
+      await waitFor(() => loadSettings({ dataDir }).modules.quotaGuard.repoHygiene.blockPersonalPaths === 'remote_only');
+      rhMaxInt.value = '9';
+      rhMaxInt.validity.rangeOverflow = true;
+      rhMaxInt.dispatch('change');
+      assert.equal(rhMaxInt.value, '4', '越界数字失焦/change 后必须还原为已保存合法值');
+      rhMaxInt.validity.rangeOverflow = false;
+      assert.equal(loadSettings({ dataDir }).modules.quotaGuard.repoHygiene.maxInterceptsPerBatch, 4);
+
+      session.panel.selectTab('guard');
+      await waitFor(() => sr.getElementById('cap-guard-flags').textContent.includes('仓库卫生仅提交门禁'));
+
+      // 恢复默认配置 -> 全部还原为默认值
+      session.panel.selectTab('settings');
+      sr.getElementById('btn-reset-defaults').click();
+      sr.getElementById('confirm-ok').click();
+      await waitFor(() => {
+        const rh = loadSettings({ dataDir }).modules.quotaGuard.repoHygiene;
+        return (
+          rh.enabled === defaults.enabled &&
+          rh.commitGateEnabled === defaults.commitGateEnabled &&
+          rh.reviewAttachEnabled === defaults.reviewAttachEnabled &&
+          rh.blockPersonalPaths === defaults.blockPersonalPaths &&
+          rh.maxInterceptsPerBatch === defaults.maxInterceptsPerBatch &&
+          rh.maxRuleWarnBytes === defaults.maxRuleWarnBytes &&
+          rh.maxRuleBlockBytes === defaults.maxRuleBlockBytes
+        );
+      });
+      assert.equal(rhEnabled.checked, true);
+      assert.equal(rhCommit.checked, true);
+      assert.equal(rhReview.checked, true);
+      assert.equal(rhPolicy.value, 'remote_only');
+      assert.equal(rhMaxInt.value, '1');
+      assert.equal(rhSubArea.classList.contains('is-disabled-area'), false);
     } finally {
       session.panel.unmount();
     }

@@ -29,8 +29,12 @@ import {
   normalizePositiveInt,
   sanitizeTerminalText
 } from '../core/cli-contract.mjs';
+import {
+  neutralizeUntrustedFenceTags,
+  wrapUntrustedContent
+} from '../core/untrusted-fence.mjs';
 
-export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.18.3';
+export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.19.0';
 const AGENT_TOOLS_DISABLED_MESSAGE = '天工服务器管理 Agent 协同工具当前未开启，请在左侧栏天工面板中启用。';
 const DEFAULT_LOG_BODY_MAX_CHARS = 6000;
 const DEFAULT_LOG_LINE_MAX_CHARS = 320;
@@ -183,8 +187,8 @@ export function formatDevServerLogsResult(payload, opts = {}) {
   const maxLineChars = normalizePositiveInt(opts.maxLineChars, DEFAULT_LOG_LINE_MAX_CHARS);
   const maxPinnedAlerts = normalizePositiveInt(opts.maxPinnedAlerts, DEFAULT_LOG_MAX_PINNED_ALERTS);
 
-  const name = sanitizeTerminalText(payload?.name || 'unknown', { singleLine: true });
-  const status = sanitizeTerminalText(payload?.status || 'stopped', { singleLine: true });
+  const name = sanitizeTerminalText(payload?.name || 'unknown', { singleLine: true }) || 'unknown';
+  const status = sanitizeTerminalText(payload?.status || 'stopped', { singleLine: true }) || 'stopped';
   const url = sanitizeTerminalText(payload?.url || '', { singleLine: true });
   const rawLines = Array.isArray(payload?.lines) ? payload.lines : [];
   const nextSeq = payload?.nextSeq ?? 1;
@@ -205,8 +209,10 @@ export function formatDevServerLogsResult(payload, opts = {}) {
   const allAlerts = enriched.filter((item) => item.isAlert);
   const alertCount = allAlerts.length;
 
-  const header = `[${name}] 状态：${status}${url ? `（${url}）` : ''}，返回 ${rawLines.length} 条日志` +
-    `${alertCount > 0 ? `（含告警 ${alertCount} 条）` : ''}（nextSeq=${nextSeq}，缓冲共 ${totalBuffered} 条）`;
+  const header = neutralizeUntrustedFenceTags(
+    `[${name}] 状态：${status}${url ? `（${url}）` : ''}，返回 ${rawLines.length} 条日志` +
+    `${alertCount > 0 ? `（含告警 ${alertCount} 条）` : ''}（nextSeq=${nextSeq}，缓冲共 ${totalBuffered} 条）`
+  );
 
   if (rawLines.length === 0) {
     return {
@@ -235,7 +241,7 @@ export function formatDevServerLogsResult(payload, opts = {}) {
   const budgetApplied = omittedCount > 0;
 
   // 只要发生预算裁剪或总日志超过 8 条，即在预算外置顶关键告警区，确保报错零丢失且短日志不重复刷屏
-  const sections = [header];
+  const bodySections = [];
   if (alertCount > 0 && (budgetApplied || rawLines.length > 8)) {
     // 优先保留最新高优先级报错（priority=2），再由最新 stderr（priority=1）补满上限
     const highAlerts = allAlerts.filter((a) => a.priority >= 2);
@@ -255,23 +261,28 @@ export function formatDevServerLogsResult(payload, opts = {}) {
     const pinnedLabel = alertCount > picked.length
       ? `[告警保底 · 免截断 已置顶最新 ${picked.length}/${alertCount} 条关键告警]`
       : `[告警保底 · 免截断 共 ${picked.length} 条]`;
-    sections.push(pinnedLabel);
-    sections.push(picked.map((item) => item.formatted).join('\n'));
+    bodySections.push(pinnedLabel);
+    bodySections.push(picked.map((item) => item.formatted).join('\n'));
   }
 
   if (budgetApplied) {
     const omittedText = enriched.slice(0, omittedCount).map((e) => e.formatted).join('\n');
     const savedTokens = estimateTokens(omittedText);
-    sections.push(
+    bodySections.push(
       `[预算账本] 常规区展示最新 ${keptTail.length}/${rawLines.length} 条` +
       `（已省略较早 ${omittedCount} 条，约省 ${savedTokens} tokens；可用 sinceSeq / grep 或缩小 tail 精准拉取）`
     );
   }
 
-  sections.push(keptTail.map((item) => item.formatted).join('\n'));
+  bodySections.push(keptTail.map((item) => item.formatted).join('\n'));
+
+  // 在预算截断与告警置顶完成后整体包裹不可信围栏，保证闭合标签完整且避免日志内容突破隔离
+  const fencedBody = wrapUntrustedContent(bodySections.join('\n'), {
+    source: `dev-server:${name}`
+  });
 
   return {
-    text: sections.join('\n'),
+    text: `${header}\n${fencedBody}`,
     alertCount,
     omittedCount,
     budgetApplied
@@ -505,20 +516,25 @@ export function createTianGongMcpServer(options = {}) {
           serverSnapshot.error || '请调用 dev_server_logs 查看错误输出',
           { singleLine: true, maxChars: 240 }
         );
-        const crashLines = [`开发服务器「${sanitizeTerminalText(args.name, { singleLine: true })}」启动后异常退出：${errText}`];
+        const safeName = sanitizeTerminalText(args.name, { singleLine: true }) || 'unknown';
+        const headerLine = neutralizeUntrustedFenceTags(
+          `开发服务器「${safeName}」启动后异常退出：${errText}`
+        );
+        let text = headerLine;
         if (recentLogs.length > 0) {
           const alertCandidates = recentLogs.filter((l) => classifyDevServerLogAlert(l).isAlert);
           const excerpt = (alertCandidates.length > 0 ? alertCandidates : recentLogs).slice(-5);
-          crashLines.push(`[最近异常日志 · ${excerpt.length} 条]`);
-          for (const line of excerpt) {
-            crashLines.push(formatSingleLogLine(line, 240));
-          }
+          const excerptLines = [
+            `[最近异常日志 · ${excerpt.length} 条]`,
+            ...excerpt.map((line) => formatSingleLogLine(line, 240))
+          ];
+          text = `${headerLine}\n${wrapUntrustedContent(excerptLines.join('\n'), { source: `dev-server:${safeName}` })}`;
         }
         return {
           isError: true,
           content: [{
             type: 'text',
-            text: crashLines.join('\n')
+            text
           }],
           structuredContent: structured
         };

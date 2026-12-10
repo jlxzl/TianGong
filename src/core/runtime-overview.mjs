@@ -16,7 +16,7 @@ import { formatCapabilitiesInjectPreview, getUiCraftMode } from '../modules/quot
 const MAX_DOC_PREVIEW_CHARS = 48_000;
 
 const HOOK_DESCRIPTIONS = Object.freeze({
-  PreToolUse: '拦截 swarm / invoke_subagent / run_workflow 误切 3P、低配额新派、未声明模型、Swarm 蓝图前置/Wave 0/写范围冲突与老会话越线开下阶段，并在非 Swarm 中大型改动执行 git commit 前校验独立审查（涉前端改动自动并轨静态扫描线索）',
+  PreToolUse: '拦截 swarm / invoke_subagent / run_workflow 误切 3P、低配额新派、未声明模型、Swarm 蓝图前置/Wave 0/写范围冲突与老会话越线开下阶段，并在 git commit 前优先拦截高置信仓库卫生硬伤与校验非 Swarm 中大型改动独立审查（自动并轨前端与仓库卫生静态线索）',
   PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、按需注入 Swarm 配表与次级施工手册（含压缩重注）、UI Craft 前端交互工艺双信号唤醒、实机验证/日常审查/UI Craft 非默认开关覆写、计划漂移与阶段接力提醒',
   Stop: '检查活跃 Swarm 蓝图五段闭环、实施波次或日常非 Swarm 中大型改动是否遗漏独立审查（涉前端改动附带静态扫描线索）、源码改动是否遗漏实机流程验证，以及阶段接力会话是否遗漏拉起下一棒'
 });
@@ -437,6 +437,20 @@ export function buildCapabilitiesSnapshot({ pluginRoot = '', settings } = {}) {
         qg.uiCraft?.staticAuditEnabled !== false
       ),
       mode: qgEnabled ? getUiCraftMode(safeSettings) : 'off'
+    },
+    repoHygiene: {
+      enabled: Boolean(qgEnabled && qg.repoHygiene?.enabled !== false),
+      commitGateEnabled: Boolean(
+        qgEnabled &&
+        qg.repoHygiene?.enabled !== false &&
+        qg.repoHygiene?.commitGateEnabled !== false
+      ),
+      reviewAttachEnabled: Boolean(
+        qgEnabled &&
+        qg.repoHygiene?.enabled !== false &&
+        qg.repoHygiene?.reviewAttachEnabled !== false
+      ),
+      blockPersonalPaths: String(qg.repoHygiene?.blockPersonalPaths || 'remote_only')
     },
     sessionRelayEnabled: Boolean(qgEnabled && qg.sessionRelay?.enabled !== false),
     escalationRetryLimit: safeNum(qg.swarmWorkflow?.escalationRetryLimit, 2),

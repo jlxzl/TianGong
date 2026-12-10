@@ -27,18 +27,16 @@ import { appendEvent } from '../../core/events.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
 import { auditFrontendFiles, formatUiAuditFindings } from '../../core/ui-static-audit.mjs';
 import { hasEscapeHatch, isConversationInWindDown, isFrontendUiPath } from './helpers.mjs';
+import { collectReviewHygieneSummary, inspectGitCommitTargets } from './repo-hygiene-guard.mjs';
 import {
   extractAppliedEditPathsFromGeneric,
-  extractFirstProgram,
   extractPathsFromTruncatedEdits,
   hydrateTruncatedTurnEntries,
+  isScratchOrTempPath,
   isSubstantiveCodePath,
   parseToolArgsObject,
   readTranscriptTailEntries,
   resolveTranscriptPath,
-  splitPipelineStages,
-  splitShellSegments,
-  tokenizeShellArgs,
   unwrapArray,
   unwrapBool,
   unwrapString
@@ -60,18 +58,6 @@ const BATCH_EDIT_TOOLS = new Set([
   'fast_apply_edits',
   'mcp__agy-fast__fast_apply_edits'
 ]);
-
-const GIT_VALUE_FLAGS = new Set([
-  '-c', '-C', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path'
-]);
-
-const GIT_COMMIT_VALUE_FLAGS = new Set([
-  '-m', '--message', '-f', '--file', '-c', '--reedit-message', '-t', '--template',
-  '--reuse-message', '--author', '--date', '--cleanup', '--fixup', '--squash',
-  '--pathspec-from-file', '--trailer'
-]);
-
-const NON_COMMIT_FLAGS = new Set(['--help', '-h', '--dry-run', '--short', '--porcelain']);
 
 const EXCLUDED_REVIEW_SUBAGENT_TYPES = new Set(['browser', 'image-generator', 'image_generator']);
 const REVIEW_ROLE_RE = /(?:review(?:er)?|audit(?:or)?|bugbot|security[-_\s]?review|code[-_\s]?review|diff[-_\s]?review|审查|盲审|复核|暗病|隐患|体检|核验|自审)/i;
@@ -137,110 +123,11 @@ export function resolveProjectChecklistPaths(payload) {
   return found;
 }
 
-function extractWrappedShellInnerCommand(program, rest) {
-  const tokens = tokenizeShellArgs(rest);
-  if (tokens.length === 0) return '';
-  if (program === 'pwsh' || program === 'powershell') {
-    for (let i = 0; i < tokens.length; i += 1) {
-      const lower = tokens[i].toLowerCase();
-      if (lower === '-command' || lower === '-c') {
-        return tokens.slice(i + 1).join(' ').trim();
-      }
-      if (lower.startsWith('-command:') || lower.startsWith('-c:')) {
-        const first = tokens[i].slice(tokens[i].indexOf(':') + 1);
-        return [first, ...tokens.slice(i + 1)].join(' ').trim();
-      }
-    }
-    return '';
-  }
-  if (program === 'cmd') {
-    for (let i = 0; i < tokens.length; i += 1) {
-      const lower = tokens[i].toLowerCase();
-      if (lower === '/c' || lower === '/k') {
-        return tokens.slice(i + 1).join(' ').trim();
-      }
-    }
-    return '';
-  }
-  if (program === 'bash' || program === 'sh' || program === 'zsh') {
-    for (let i = 0; i < tokens.length; i += 1) {
-      const lower = tokens[i].toLowerCase();
-      if (lower === '-c' || lower === '-lc' || lower === '-cl') {
-        return tokens[i + 1] ? String(tokens[i + 1]).trim() : '';
-      }
-    }
-    return '';
-  }
-  return '';
-}
-
 /**
- * 极速判定命令文本是否包含真实执行的 `git commit`（支持剥离 pwsh/cmd/bash 外壳包装，排除引号内字面量、-m 参数内伪装、--dry-run/--help 与其他 git 子命令）
+ * 极速判定命令文本是否包含真实执行的 `git commit`（复用 repo-hygiene-guard 单一解析真源）
  */
-export function isGitCommitCommand(commandText, depth = 0) {
-  const raw = String(commandText || '');
-  if (!raw || depth > 3 || !/\bgit\b/i.test(raw) || !/\bcommit\b/i.test(raw)) {
-    return false;
-  }
-
-  const segments = splitShellSegments(raw);
-  for (const seg of segments) {
-    const stages = splitPipelineStages(seg);
-    for (const stage of stages) {
-      const { program, rest } = extractFirstProgram(stage);
-      if (!program || !rest) continue;
-
-      if (
-        program === 'pwsh' ||
-        program === 'powershell' ||
-        program === 'cmd' ||
-        program === 'bash' ||
-        program === 'sh' ||
-        program === 'zsh'
-      ) {
-        const inner = extractWrappedShellInnerCommand(program, rest);
-        if (inner && isGitCommitCommand(inner, depth + 1)) {
-          return true;
-        }
-        continue;
-      }
-
-      if (program !== 'git') continue;
-      const tokens = tokenizeShellArgs(rest);
-      let subCmd = '';
-      let subIdx = -1;
-      for (let i = 0; i < tokens.length; i += 1) {
-        const t = tokens[i];
-        if (!t) continue;
-        if (GIT_VALUE_FLAGS.has(t)) {
-          i += 1;
-          continue;
-        }
-        if (t.startsWith('-')) continue;
-        subCmd = t.toLowerCase();
-        subIdx = i;
-        break;
-      }
-      if (subCmd !== 'commit') continue;
-
-      let isNonExecuting = false;
-      for (let j = subIdx + 1; j < tokens.length; j += 1) {
-        const rawArg = tokens[j];
-        if (rawArg === '--') break;
-        const arg = rawArg.toLowerCase();
-        if (GIT_COMMIT_VALUE_FLAGS.has(arg)) {
-          j += 1;
-          continue;
-        }
-        if (NON_COMMIT_FLAGS.has(arg)) {
-          isNonExecuting = true;
-          break;
-        }
-      }
-      if (!isNonExecuting) return true;
-    }
-  }
-  return false;
+export function isGitCommitCommand(commandText) {
+  return inspectGitCommitTargets(commandText).length > 0;
 }
 
 function countTextLines(text) {
@@ -516,7 +403,23 @@ export function analyzeCurrentTurnDailyReview(entries, {
   let seq = 0;
   const writes = [];
   const reviews = [];
+  const allWrittenFileMap = new Map();
   let pendingTruncatedBatchEdits = 0;
+
+  const recordWrittenFile = (rawPath) => {
+    const fileKey = normalizeFileKey(rawPath);
+    const raw = normalizeRawFilePath(rawPath);
+    if (!fileKey || !raw) return;
+    if (
+      isScratchOrTempPath(raw) ||
+      /(?:^|\/)\.claude\/(?:execution-board\.md|relay-state\.json|plans\/)/i.test(raw.replace(/\\/g, '/'))
+    ) {
+      return;
+    }
+    if (!allWrittenFileMap.has(fileKey)) {
+      allWrittenFileMap.set(fileKey, raw);
+    }
+  };
 
   for (let i = 0; i < turnEntries.length; i += 1) {
     const entry = turnEntries[i];
@@ -532,6 +435,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
     ) {
       pendingTruncatedBatchEdits -= 1;
       for (const p of extractAppliedEditPathsFromGeneric(entry.content)) {
+        recordWrittenFile(p);
         if (isSubstantiveCodePath(p)) {
           seq += 1;
           writes.push({
@@ -556,6 +460,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
         if (act.type === 'truncated_batch_edit') {
           pendingTruncatedBatchEdits += 1;
         } else if (act.type === 'write') {
+          recordWrittenFile(act.path);
           if (isSubstantiveCodePath(act.path)) {
             writes.push({
               seq,
@@ -573,6 +478,8 @@ export function analyzeCurrentTurnDailyReview(entries, {
     }
   }
 
+  const allWrittenFiles = [...allWrittenFileMap.values()];
+
   if (writes.length === 0) {
     return {
       hasSubstantiveWrite: false,
@@ -582,6 +489,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
       substantiveFileCount: 0,
       substantiveFiles: [],
       frontendFiles: [],
+      allWrittenFiles,
       changedLines: 0,
       writeAnchor: '',
       postReviewNewFiles: [],
@@ -618,6 +526,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
       substantiveFileCount,
       substantiveFiles,
       frontendFiles,
+      allWrittenFiles,
       changedLines: totalChangedLines,
       writeAnchor,
       postReviewNewFiles: [],
@@ -637,6 +546,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
       substantiveFileCount,
       substantiveFiles,
       frontendFiles,
+      allWrittenFiles,
       changedLines: totalChangedLines,
       writeAnchor,
       postReviewNewFiles: [],
@@ -655,6 +565,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
       substantiveFileCount,
       substantiveFiles,
       frontendFiles,
+      allWrittenFiles,
       changedLines: totalChangedLines,
       writeAnchor,
       postReviewNewFiles: [],
@@ -689,6 +600,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
       substantiveFileCount,
       substantiveFiles,
       frontendFiles,
+      allWrittenFiles,
       changedLines: totalChangedLines,
       writeAnchor,
       postReviewNewFiles: [],
@@ -705,6 +617,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
     substantiveFileCount,
     substantiveFiles,
     frontendFiles,
+    allWrittenFiles,
     changedLines: totalChangedLines,
     writeAnchor,
     postReviewNewFiles,
@@ -856,7 +769,8 @@ function buildDailyReviewGateReason({
   checklistPaths,
   frontendFiles = [],
   uiCraftSkillPath = '',
-  uiAuditText = ''
+  uiAuditText = '',
+  hygieneAuditText = ''
 }) {
   const isCommit = exitKind === 'commit';
   const header = isCommit
@@ -890,6 +804,10 @@ function buildDailyReviewGateReason({
     if (uiAuditText) {
       lines.push(`- 前端静态扫描线索（请审查员对照核实 file:line，确认属实一并纳入修复清单）：\n${uiAuditText}`);
     }
+  }
+
+  if (hygieneAuditText) {
+    lines.push(`- 仓库卫生静态线索（请审查员对照核实 file:line，确认属实一并纳入修复清单）：\n${hygieneAuditText}`);
   }
 
   lines.push(
@@ -1005,6 +923,21 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
     }
   }
 
+  const hygieneFiles = Array.isArray(analysis.allWrittenFiles) && analysis.allWrittenFiles.length > 0
+    ? analysis.allWrittenFiles
+    : (Array.isArray(analysis.substantiveFiles) ? analysis.substantiveFiles : []);
+  let hygieneAuditText = '';
+  if (hygieneFiles.length > 0) {
+    try {
+      const summary = collectReviewHygieneSummary(hygieneFiles, payload, ctx);
+      if (typeof summary === 'string' && summary.trim()) {
+        hygieneAuditText = summary.trim();
+      }
+    } catch {
+      // Fail-Open：仓库卫生静态扫描异常绝不阻断日常代码审查流程
+    }
+  }
+
   const reason = buildDailyReviewGateReason({
     exitKind,
     analysis,
@@ -1016,7 +949,8 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
     checklistPaths,
     frontendFiles,
     uiCraftSkillPath,
-    uiAuditText
+    uiAuditText,
+    hygieneAuditText
   });
 
   const isCommit = exitKind === 'commit';

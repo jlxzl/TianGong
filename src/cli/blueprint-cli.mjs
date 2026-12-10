@@ -26,6 +26,7 @@ import {
   initBlueprint,
   readBlueprint,
   resolveBlueprintPath,
+  sanitizeBlueprint,
   syncExecutionBoardFile,
   validateBlueprint
 } from '../core/blueprint.mjs';
@@ -216,6 +217,14 @@ function printJson(obj) {
   process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
 }
 
+function appendAcceptanceCriteriaTextLines(textLines, criteria) {
+  if (!Array.isArray(criteria) || criteria.length === 0) return;
+  textLines.push(`原始验收锚点（${criteria.length} 项）：`);
+  for (const item of criteria) {
+    textLines.push(`- [ ] ${item}`);
+  }
+}
+
 function emitBlueprintOutput(payload, exitCode, { compact = false, outcome = '', textLines = [], doneFields = {} } = {}) {
   const resolvedOutcome = outcome || exitCodeToOutcome(exitCode);
   if (compact) {
@@ -331,6 +340,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         saveDraftOnError: Boolean(flags['save-draft']),
         dataDir
       });
+      const criteria = res.blueprint?.acceptanceCriteria || [];
       const exitCode = !res.ok
         ? CLI_EXIT_CODES.ERROR
         : (res.status === 'needs_confirmation' ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.OK);
@@ -338,21 +348,30 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       if (!res.ok) {
         for (const e of (res.validation?.errors || [])) textLines.push(`! ${e}`);
         if (textLines.length === 0) textLines.push(`! ${res.message || res.code || '蓝图初始化失败'}`);
+        appendAcceptanceCriteriaTextLines(textLines, criteria);
       } else if (res.status === 'needs_confirmation') {
         textLines.push('[需人工拍板 · 禁止盲目重试]');
         for (const r of (res.validation?.confirmationReasons || res.confirmationReasons || [])) {
           textLines.push(`- ${r}`);
         }
+        appendAcceptanceCriteriaTextLines(textLines, criteria);
       } else {
         textLines.push(`蓝图初始化就绪：${res.blueprint?.projectTitle || ''}（${res.blueprint?.kind || 'engineering'}）`);
+        appendAcceptanceCriteriaTextLines(textLines, criteria);
       }
-      return emitBlueprintOutput({ command: 'init', ...res }, exitCode, {
+      return emitBlueprintOutput({
+        command: 'init',
+        acceptanceCriteria: criteria,
+        acceptanceCriteriaCount: criteria.length,
+        ...res
+      }, exitCode, {
         compact,
         textLines,
         doneFields: {
           status: res.status || '',
           code: res.code || '',
-          relayLinked: res.relayLinked
+          relayLinked: res.relayLinked,
+          acceptanceCriteriaCount: criteria.length
         }
       });
     }
@@ -365,6 +384,8 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         const resolved = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir });
         targetObj = readBlueprint(resolved);
       }
+      const sanitized = sanitizeBlueprint(targetObj);
+      const criteria = sanitized?.acceptanceCriteria || [];
       const validation = validateBlueprint(targetObj);
       const exitCode = !validation.ok
         ? CLI_EXIT_CODES.ERROR
@@ -378,12 +399,20 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       } else {
         textLines.push('蓝图确定性体检通过（无错误、无需阻塞确认）。');
       }
-      return emitBlueprintOutput({ ok: validation.ok, command: 'validate', validation }, exitCode, {
+      appendAcceptanceCriteriaTextLines(textLines, criteria);
+      return emitBlueprintOutput({
+        ok: validation.ok,
+        command: 'validate',
+        acceptanceCriteria: criteria,
+        acceptanceCriteriaCount: criteria.length,
+        validation
+      }, exitCode, {
         compact,
         textLines,
         doneFields: {
           errors: (validation.errors || []).length,
-          needsConfirmation: Boolean(validation.needsConfirmation)
+          needsConfirmation: Boolean(validation.needsConfirmation),
+          acceptanceCriteriaCount: criteria.length
         }
       });
     }
@@ -516,9 +545,11 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       const validation = validateBlueprint(bp);
       const activePhase = getActiveBlueprintPhase(bp);
       const incompleteGates = getIncompleteBlueprintGates(bp);
+      const criteria = bp.acceptanceCriteria || [];
       const textLines = [
         `蓝图状态：${bp.status}（${bp.kind}），活跃阶段：${activePhase ? `${activePhase.id} ${activePhase.title}` : '无'}，未闭环门禁：${incompleteGates.length}`
       ];
+      appendAcceptanceCriteriaTextLines(textLines, criteria);
       return emitBlueprintOutput({
         ok: true,
         command: 'status',
@@ -526,6 +557,8 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         status: bp.status,
         kind: bp.kind,
         relayLinked: bp.relay.linked,
+        acceptanceCriteria: criteria,
+        acceptanceCriteriaCount: criteria.length,
         activePhase: activePhase ? { id: activePhase.id, title: activePhase.title, status: activePhase.status, stages: activePhase.stages } : null,
         incompleteGates,
         validation,
@@ -537,7 +570,8 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
           status: bp.status,
           kind: bp.kind,
           activePhase: activePhase?.id || '',
-          incompleteGates: incompleteGates.length
+          incompleteGates: incompleteGates.length,
+          acceptanceCriteriaCount: criteria.length
         }
       });
     }

@@ -97,6 +97,15 @@ export const DEFAULT_SETTINGS = Object.freeze({
         autoInjectEnabled: true,
         staticAuditEnabled: true
       },
+      repoHygiene: {
+        enabled: true,
+        commitGateEnabled: true,
+        reviewAttachEnabled: true,
+        blockPersonalPaths: 'remote_only',
+        maxRuleWarnBytes: 16384,
+        maxRuleBlockBytes: 24576,
+        maxInterceptsPerBatch: 1
+      },
       sessionRelay: {
         enabled: true,
         ctxThresholdTokens: 300000,
@@ -142,6 +151,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
 
 const VALID_LARGE_CTX_ACTIONS = new Set(['deny', 'force_ask']);
 const VALID_RESEARCH_MODELS = new Set(['flash_lite', 'flash', 'pro', 'inherit']);
+const VALID_PERSONAL_PATH_POLICIES = new Set(['remote_only', 'always', 'warn_only']);
 const VALID_FLEET_TAB_VISIBILITY = new Set(['always', 'when-children', 'hidden']);
 const VALID_INSIGHTS_RANGES = new Set(INSIGHTS_RANGES);
 const VALID_TIMELINE_GRANULARITIES = new Set(['step', 'turn']);
@@ -276,6 +286,7 @@ export function sanitizeSettings(raw) {
   const lv = isPlainObject(qg.liveVerification) ? qg.liveVerification : dqg.liveVerification;
   const dr = isPlainObject(qg.dailyReview) ? qg.dailyReview : dqg.dailyReview;
   const uc = isPlainObject(qg.uiCraft) ? qg.uiCraft : dqg.uiCraft;
+  const rh = isPlainObject(qg.repoHygiene) ? qg.repoHygiene : dqg.repoHygiene;
   const sr = isPlainObject(qg.sessionRelay) ? qg.sessionRelay : dqg.sessionRelay;
 
   const readOnlyTypes = Array.isArray(mr.readOnlySubagentTypes)
@@ -407,6 +418,24 @@ export function sanitizeSettings(raw) {
           autoInjectEnabled: toBool(uc.autoInjectEnabled, dqg.uiCraft.autoInjectEnabled),
           staticAuditEnabled: toBool(uc.staticAuditEnabled, dqg.uiCraft.staticAuditEnabled)
         },
+        repoHygiene: (() => {
+          const warnBytes = clampNumber(rh.maxRuleWarnBytes, dqg.repoHygiene.maxRuleWarnBytes, 4096, 65536, true);
+          const blockBytes = Math.max(
+            warnBytes,
+            clampNumber(rh.maxRuleBlockBytes, dqg.repoHygiene.maxRuleBlockBytes, 4096, 131072, true)
+          );
+          return {
+            enabled: toBool(rh.enabled, dqg.repoHygiene.enabled),
+            commitGateEnabled: toBool(rh.commitGateEnabled, dqg.repoHygiene.commitGateEnabled),
+            reviewAttachEnabled: toBool(rh.reviewAttachEnabled, dqg.repoHygiene.reviewAttachEnabled),
+            blockPersonalPaths: VALID_PERSONAL_PATH_POLICIES.has(rh.blockPersonalPaths)
+              ? rh.blockPersonalPaths
+              : dqg.repoHygiene.blockPersonalPaths,
+            maxRuleWarnBytes: warnBytes,
+            maxRuleBlockBytes: blockBytes,
+            maxInterceptsPerBatch: clampNumber(rh.maxInterceptsPerBatch, dqg.repoHygiene.maxInterceptsPerBatch, 1, 5, true)
+          };
+        })(),
         sessionRelay: {
           enabled: toBool(sr.enabled, dqg.sessionRelay.enabled),
           ctxThresholdTokens: relayCtxThreshold,
