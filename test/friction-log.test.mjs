@@ -41,9 +41,12 @@ import {
 } from '../src/core/evolution-store.mjs';
 import {
   collectFrictionSignalsOnce,
+  extractCommandOutcome,
+  extractTranscriptFrictionSignals,
   getFrictionCollectorStatePath,
   isSameCommandTarget
 } from '../src/core/friction-collector.mjs';
+import { computeErrorFingerprint } from '../src/core/error-fingerprint.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const tempDirs = [];
@@ -755,4 +758,80 @@ test('friction-collector (M5): evolution.db 写库失败时不推进水位，恢
   } finally {
     db.close();
   }
+});
+
+test('friction-collector: 新版后台任务输出不误报 cmd_fail，多行测试报错聚焦摘要且与 computeErrorFingerprint 对齐', () => {
+  const bgContent =
+    'Tool is running as a background task with task id: 1a3b4506-0fbc-4e82-971d-702f8c5a74f3/task-562\nTask Description: Remove-Item temp.mjs -Force -ErrorAction SilentlyContinue';
+  const bgOutcome = extractCommandOutcome(bgContent);
+  assert.equal(bgOutcome.kind, 'background', '新版后台任务提示含 -ErrorAction 绝不得误判为 cmd_fail');
+
+  // 反向边界：命令已带非零退出码且输出正文恰好引用了 "Tool is running as a background task" 字符串，不得被吞成 background
+  const failedMentionBg =
+    'Command exited with code 1.\nCommand output:\nAssertionError: expected Tool is running as a background task to match';
+  const failedMentionOutcome = extractCommandOutcome(failedMentionBg);
+  assert.equal(failedMentionOutcome.kind, 'fail', '带明确退出码的失败输出中提及后台字样必须判为 fail');
+  assert.equal(failedMentionOutcome.exitCode, 1);
+
+  const multiFailContent = [
+    'Command exited with code 1. Command output:',
+    'npm notice run tiangong@0.22.0 build',
+    '\u2714 ok-case-1 (18.42ms)',
+    '\u2714 ok-case-2 (25.10ms)',
+    '\u2139 failing tests:',
+    'test at test/demo.test.mjs:19:1',
+    '\u2716 demo: assert fail (11.23ms)',
+    '  AssertionError [ERR_ASSERTION]: expected 1 to equal 2'
+  ].join('\n');
+
+  const state = {
+    offset: 0,
+    lastMtimeMs: 0,
+    lastSeenMs: 0,
+    workspaceHash: 'ws-bg',
+    pendingToolCalls: [],
+    lastCommand: null,
+    recentFailedCmds: [],
+    editCounts: {},
+    emittedRepeats: []
+  };
+  const now = Date.parse('2026-12-10T15:00:00Z');
+  const sigs = extractTranscriptFrictionSignals(
+    [
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 20_000).toISOString(),
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"Remove-Item temp.mjs -ErrorAction SilentlyContinue"' } }]
+      },
+      {
+        type: 'GENERIC',
+        created_at: new Date(now - 19_000).toISOString(),
+        content: bgContent
+      },
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 10_000).toISOString(),
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"npm run build && node --test test/demo.test.mjs"' } }]
+      },
+      {
+        type: 'GENERIC',
+        created_at: new Date(now - 9_000).toISOString(),
+        content: multiFailContent
+      }
+    ],
+    state,
+    { conversationId: 'conv-bg-multi', workspaceHash: 'ws-bg', now }
+  );
+
+  assert.equal(sigs.length, 1, '后台任务不得产生 cmd_fail，仅真实失败命令产生 1 条');
+  assert.equal(sigs[0].signalType, 'cmd_fail');
+  assert.equal(
+    sigs[0].fingerprint,
+    computeErrorFingerprint(multiFailContent),
+    '采集器指纹必须与原始多行输出经 computeErrorFingerprint 计算的结果完全一致（保障通道 F 召回直击）'
+  );
+  assert.ok(
+    sigs[0].payload.errorSummary.includes('AssertionError') && !sigs[0].payload.errorSummary.includes('npm notice'),
+    'errorSummary 应聚焦到真实报错内容而非前导 npm notice'
+  );
 });

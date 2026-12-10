@@ -25,6 +25,7 @@ import {
   ERROR_SIGNAL_RE,
   MAX_NORMALIZED_ERROR_CHARS,
   computeErrorFingerprint,
+  extractErrorFocusText,
   normalizeErrorText
 } from '../src/core/error-fingerprint.mjs';
 import {
@@ -57,6 +58,7 @@ import {
   mergePendingSignalsFile,
   openEvolutionDb,
   pruneEvolutionStore,
+  rankWorkspacesByEvolvePending,
   readMemoryIndex,
   rebuildMemoryIndex,
   recordMemoryHits,
@@ -244,6 +246,79 @@ test('error-fingerprint: 400 字截断幂等、同类报错指纹一致、空输
   for (const miss of ['Exit code 0', 'All 42 tests passed', '编译成功']) {
     assert.equal(ERROR_SIGNAL_RE.test(miss), false, `不应误报错误信号：${miss}`);
   }
+});
+
+test('error-fingerprint: 多行测试/构建日志剥离噪声并聚焦真实报错，归一化随机毫秒耗时且防碰撞', () => {
+  // 1) node --test 两次运行前序通过用例与随机毫秒不同，但真正失败用例相同 -> 指纹必须一致
+  const testRunA = [
+    'Command exited with code 1. Command output:',
+    '\u2714 settings-panel: 校验 A (88.6902ms)',
+    '\u2714 settings-panel: 校验 B (14.2211ms)',
+    '\u2716 settings-panel: 演进收件箱筛选 (41.05ms)',
+    '\u2139 tests 3',
+    '\u2139 pass 2',
+    '\u2139 fail 1',
+    '\u2139 duration_ms 144.23',
+    '\u2139 failing tests:',
+    'test at test/settings-panel.test.mjs:102:1',
+    '\u2716 settings-panel: 演进收件箱筛选 (41.05ms)',
+    '  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:',
+    '  1 !== 2'
+  ].join('\n');
+
+  const testRunB = [
+    'Command exited with code 1. Command output:',
+    '\u2714 settings-panel: 校验 A (12.11ms)',
+    '\u2714 settings-panel: 其他用例 (999.9ms)',
+    '\u2714 settings-panel: 校验 B (3.44ms)',
+    '\u2716 settings-panel: 演进收件箱筛选 (95.8821ms)',
+    '\u2139 tests 4',
+    '\u2139 pass 3',
+    '\u2139 fail 1',
+    '\u2139 duration_ms 1120.5',
+    '\u2139 failing tests:',
+    'test at test/settings-panel.test.mjs:158:5',
+    '\u2716 settings-panel: 演进收件箱筛选 (95.8821ms)',
+    '  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:',
+    '  1 !== 2'
+  ].join('\n');
+
+  const focusA = extractErrorFocusText(testRunA);
+  assert.ok(!focusA.includes('\u2714'), '聚焦文本不应包含前序通过用例');
+  assert.ok(focusA.includes('AssertionError'), '聚焦文本必须包含真实失败断言');
+  const normA = normalizeErrorText(testRunA);
+  const normB = normalizeErrorText(testRunB);
+  assert.equal(normA, normB, '仅前序通过用例/行号/耗时变化时归一化文本应一致');
+  assert.equal(normalizeErrorText(normA), normA, '多行聚焦归一化结果必须幂等');
+  assert.equal(computeErrorFingerprint(testRunA), computeErrorFingerprint(testRunB));
+
+  // 2) npm run build && node --test 开头同为 npm notice，不同真实报错绝不得碰撞同一指纹
+  const buildFailA = [
+    'Command exited with code 1. Command output:',
+    'npm notice run tiangong@0.22.0 build',
+    'npm notice run node scripts/build.mjs',
+    '> tiangong@0.22.0 build',
+    '> node scripts/build.mjs',
+    'TypeError: Cannot read properties of undefined (reading "summary")',
+    '    at runQuickTask (D:/repo/src/ui/evolution-view.ts:1690:12)'
+  ].join('\n');
+
+  const buildFailB = [
+    'Command exited with code 1. Command output:',
+    'npm notice run tiangong@0.22.0 build',
+    'npm notice run node scripts/build.mjs',
+    '> tiangong@0.22.0 build',
+    '> node scripts/build.mjs',
+    'SyntaxError: The requested module does not provide an export named "foo"',
+    '    at D:/repo/src/core/evolution-store.mjs:42:1'
+  ].join('\n');
+
+  assert.notEqual(
+    computeErrorFingerprint(buildFailA),
+    computeErrorFingerprint(buildFailB),
+    '共同 npm notice 前缀下不同根因报错不得碰撞同一指纹'
+  );
+  assert.ok(!normalizeErrorText(buildFailA).startsWith('npm notice'), '应剥离前导 npm notice');
 });
 
 // =============================================================================
@@ -1395,14 +1470,44 @@ test('evolution-store: recordMemoryHits、updateMemoryStatus、decideInboxPropos
   assert.equal(approvedList.length, 1);
   assert.equal(approvedList[0].decidedMs, now + 2000);
 
-  // 汇总校验
-  insertFrictionSignals([{ uid: 'ex-sig-1', ts: now, workspaceHash: 'ws-ex', signalType: 'cmd_fail' }], { dataDir });
+  // 汇总校验（含 signalsBreakdown 分类与 workspaceHash 过滤）
+  insertFrictionSignals(
+    [
+      { uid: 'ex-sig-1', ts: now, workspaceHash: 'ws-ex', signalType: 'cmd_fail' },
+      { uid: 'ex-sig-2', ts: now + 100, workspaceHash: 'ws-ex', signalType: 'cmd_fail_then_fix' },
+      { uid: 'ex-sig-3', ts: now + 200, workspaceHash: 'ws-ex', signalType: 'repeat_file_edit' },
+      { uid: 'ex-sig-4', ts: now + 300, workspaceHash: 'ws-ex', signalType: 'inject' },
+      { uid: 'ex-sig-5', ts: now + 400, workspaceHash: 'ws-other', signalType: 'gate_intercept' },
+      { uid: 'ex-sig-6', ts: now + 500, workspaceHash: 'ws-ex', signalType: 'inject', processed: 1 }
+    ],
+    { dataDir }
+  );
   const sum = getEvolutionSummary({ dataDir });
   assert.equal(sum.dbExists, true);
-  assert.equal(sum.signalsTotal, 1);
-  assert.equal(sum.signalsUnprocessed, 1);
+  assert.equal(sum.signalsTotal, 6);
+  assert.equal(sum.signalsUnprocessed, 5);
+  assert.equal(sum.signalsBreakdown.deterministicPending, 2);
+  assert.equal(sum.signalsBreakdown.evolvePending, 3);
+  assert.equal(sum.signalsBreakdown.byTypeUnprocessed.cmd_fail, 1);
+  assert.equal(sum.signalsBreakdown.byTypeUnprocessed.cmd_fail_then_fix, 1);
+  assert.equal(sum.signalsBreakdown.byTypeUnprocessed.repeat_file_edit, 1);
+  assert.equal(sum.signalsBreakdown.byTypeUnprocessed.inject, 1);
+  assert.equal(sum.signalsBreakdown.byTypeUnprocessed.gate_intercept, 1);
   assert.equal(sum.memoriesByStatus.stale, 1);
   assert.equal(sum.inboxByStatus.approved, 1);
+
+  const wsSum = getEvolutionSummary({ dataDir, workspaceHash: 'ws-ex' });
+  assert.equal(wsSum.signalsTotal, 5);
+  assert.equal(wsSum.signalsUnprocessed, 4);
+  assert.equal(wsSum.signalsBreakdown.deterministicPending, 2);
+  assert.equal(wsSum.signalsBreakdown.evolvePending, 2);
+
+  const ranked = rankWorkspacesByEvolvePending({ dataDir });
+  assert.equal(ranked.length, 2);
+  assert.equal(ranked[0].workspaceHash, 'ws-ex');
+  assert.equal(ranked[0].evolvePending, 2);
+  assert.equal(ranked[1].workspaceHash, 'ws-other');
+  assert.equal(ranked[1].evolvePending, 1);
 
   // 独占锁期间 1 小时内仅记录 1 条 evolution_exclusive_lock_skip 节流事件 + 异步 withExclusiveLock 释放
   await withExclusiveLock(async () => {

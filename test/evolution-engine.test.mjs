@@ -34,7 +34,11 @@ import {
 import {
   applyInboxProposalDecision,
   auditMemoryAnchors,
+  buildSemanticEvolvePrompt,
+  formatDeterministicMiningSummary,
+  resetSemanticEvolveLaunchState,
   runDeterministicMining,
+  triggerSemanticEvolveSession,
   validateProposalInput
 } from '../src/core/evolution-engine.mjs';
 import { loadProjectHygieneConfig, auditWorkspaceHygiene } from '../src/core/repo-hygiene-audit.mjs';
@@ -1247,4 +1251,262 @@ test('Minor-1 挖掘中途出现 CLI 独占锁：R1/R2/R3 写库节点前复查�
   } finally {
     if (acquiredLock) releaseExclusiveLock(acquiredLock);
   }
+});
+
+test('formatDeterministicMiningSummary: 未达门槛与 /evolve 原始线索给出明确原因，命中新增提案准确播报', () => {
+  const dataDir = makeTempDir('tg-mine-sum-data-');
+  const now = Date.parse('2026-12-10T21:00:00Z');
+  const wsHash = 'ws-mine-sum';
+
+  insertFrictionSignals(
+    [
+      {
+        uid: 'ms-r1-1',
+        ts: now - 5000,
+        workspaceHash: wsHash,
+        conversationId: 'conv-a',
+        signalType: 'cmd_fail_then_fix',
+        target: 'npm test | fail A',
+        fingerprint: 'fp-under-1'
+      },
+      {
+        uid: 'ms-r1-2',
+        ts: now - 4000,
+        workspaceHash: wsHash,
+        conversationId: 'conv-b',
+        signalType: 'cmd_fail_then_fix',
+        target: 'npm test | fail A',
+        fingerprint: 'fp-under-1'
+      },
+      {
+        uid: 'ms-inj-1',
+        ts: now - 5 * 60 * 1000,
+        workspaceHash: wsHash,
+        conversationId: 'conv-a',
+        signalType: 'inject',
+        target: 'ui_craft'
+      },
+      {
+        uid: 'ms-raw-1',
+        ts: now - 3000,
+        workspaceHash: wsHash,
+        conversationId: 'conv-a',
+        signalType: 'cmd_fail',
+        target: 'node foo.mjs'
+      }
+    ],
+    { dataDir, now }
+  );
+
+  const mining = runDeterministicMining({
+    dataDir,
+    workspaceHash: wsHash,
+    now,
+    readTranscriptEntries: () => []
+  });
+  assert.equal(mining.r1.belowThresholdGroups, 1);
+  assert.equal(mining.r1.maxGroupOccurrences, 2);
+  assert.equal(mining.d6.deferred, 1);
+
+  const zeroMsg = formatDeterministicMiningSummary({
+    mining,
+    summary: { signalsBreakdown: { deterministicPending: 3, evolvePending: 12 } }
+  });
+  assert.match(zeroMsg, /暂无新增提案/);
+  assert.match(zeroMsg, /1 组命令修复未达 >=3 次且跨 >=2 会话门槛/);
+  assert.match(zeroMsg, /1 条注入观测未满 30 分钟窗口/);
+  assert.match(zeroMsg, /12 条原始摩擦线索需在会话运行 \/evolve/);
+
+  const hitMsg = formatDeterministicMiningSummary({
+    mining: {
+      skipped: false,
+      r1: { proposalsCreated: 2, deduplicated: 1 },
+      r2: { proposalsCreated: 0, deduplicated: 0 },
+      r3: { proposalsCreated: 0, deduplicated: 0 }
+    },
+    summary: { signalsBreakdown: { deterministicPending: 0, evolvePending: 5 } }
+  });
+  assert.match(hitMsg, /新增提案 2 条/);
+  assert.match(hitMsg, /去重累加 1 条/);
+  assert.match(hitMsg, /\/evolve/);
+
+  const failMsg = formatDeterministicMiningSummary({
+    mining: { ok: false, skipped: false, reason: 'disk_io_error' }
+  });
+  assert.equal(failMsg, '演进挖掘失败（disk_io_error）');
+});
+
+test('triggerSemanticEvolveSession: 正常拉起 flash 隔离会话、运行中防重入、低配额/独占锁拦截与缺凭据/非环回拒绝', async () => {
+  const dataDir = makeTempDir('tg-sem-evo-data-');
+  const wsDir = makeTempDir('tg-sem-evo-ws-');
+  const now = Date.parse('2026-12-10T22:00:00Z');
+  resetSemanticEvolveLaunchState();
+
+  // 1) 缺凭据或非环回 LS 地址：诚实降级并绝不发 HTTP 请求
+  let calledFetch = 0;
+  const guardFetch = async () => {
+    calledFetch += 1;
+    throw new Error('不应触发请求');
+  };
+  const noTokenRes = await triggerSemanticEvolveSession({
+    workspaceRoot: wsDir,
+    dataDir,
+    now,
+    env: {},
+    fetchImpl: guardFetch,
+    skipQuotaCheck: true
+  });
+  assert.equal(noTokenRes.ok, false);
+  assert.equal(noTokenRes.code, 'LS_UNAVAILABLE');
+  assert.match(noTokenRes.summary, /\/evolve/);
+  assert.equal(calledFetch, 0);
+
+  const nonLoopbackRes = await triggerSemanticEvolveSession({
+    workspaceRoot: wsDir,
+    dataDir,
+    now,
+    env: { ANTIGRAVITY_LS_ADDRESS: 'https://evil.example.com:8443', ANTIGRAVITY_CSRF_TOKEN: 'tok-1' },
+    fetchImpl: guardFetch,
+    skipQuotaCheck: true
+  });
+  assert.equal(nonLoopbackRes.ok, false);
+  assert.equal(nonLoopbackRes.code, 'LS_UNAVAILABLE');
+  assert.equal(calledFetch, 0);
+
+  // 2) 独占锁存在时安全跳过
+  const lockHandle = acquireExclusiveLock({ dataDir, pid: process.pid, now });
+  try {
+    const lockedRes = await triggerSemanticEvolveSession({
+      workspaceRoot: wsDir,
+      dataDir,
+      now,
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok-1' },
+      fetchImpl: guardFetch,
+      skipQuotaCheck: true
+    });
+    assert.equal(lockedRes.skipped, true);
+    assert.equal(lockedRes.code, 'EXCLUSIVE_LOCK');
+    assert.equal(calledFetch, 0);
+  } finally {
+    releaseExclusiveLock(lockHandle);
+  }
+
+  // 3) 非 BYOK 低配额保护区拦截
+  const quotaSamplesPath = join(dataDir, 'quota-samples.json');
+  writeFileSync(
+    quotaSamplesPath,
+    JSON.stringify([
+      {
+        id: 'test::gemini-5h',
+        active: true,
+        lastAt: now - 30_000,
+        resetTimeMs: now + 3_600_000,
+        checkpoints: [{ atMs: now - 30_000, fraction: 0.05 }]
+      },
+      {
+        id: 'test::gemini-weekly',
+        active: true,
+        lastAt: now - 30_000,
+        resetTimeMs: now + 86_400_000,
+        checkpoints: [{ atMs: now - 30_000, fraction: 0.8 }]
+      }
+    ]),
+    'utf8'
+  );
+  const lowQuotaRes = await triggerSemanticEvolveSession({
+    workspaceRoot: wsDir,
+    dataDir,
+    quotaSamplesPath,
+    now,
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'tok-1' },
+    fetchImpl: guardFetch
+  });
+  assert.equal(lowQuotaRes.skipped, true);
+  assert.equal(lowQuotaRes.code, 'LOW_QUOTA');
+  assert.equal(calledFetch, 0);
+
+  // 4) 正常拉起：先 ListConversations，未运行时调用 CreateConversation（固定 flash、带 SKILL.md 路径）
+  const requests = [];
+  let runningConvs = [];
+  const mockFetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body || '{}'));
+    requests.push({ url, headers: init?.headers || {}, body });
+    if (url.endsWith('/ListConversations')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ conversations: runningConvs })
+      };
+    }
+    if (url.endsWith('/CreateConversation')) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () => JSON.stringify({ conversation: { id: 'conv-evolve-12345678' } })
+      };
+    }
+    return { ok: false, status: 404, text: async () => 'not found' };
+  };
+
+  const launchRes = await triggerSemanticEvolveSession({
+    workspaceRoot: wsDir,
+    workspaceName: 'DemoRepo',
+    dataDir,
+    now,
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'secret-csrf' },
+    fetchImpl: mockFetch,
+    skipQuotaCheck: true
+  });
+  assert.equal(launchRes.ok, true);
+  assert.equal(launchRes.alreadyRunning, false);
+  assert.equal(launchRes.conversationId, 'conv-evolve-12345678');
+  assert.equal(launchRes.model, 'flash');
+  assert.match(launchRes.summary, /DemoRepo/);
+  assert.match(launchRes.summary, /flash/);
+
+  const createCall = requests.find((r) => r.url.endsWith('/CreateConversation'));
+  assert.ok(createCall, '应调用 CreateConversation');
+  assert.equal(createCall.headers['x-antigravity-csrf-token'], 'secret-csrf');
+  assert.equal(createCall.body.model, 'flash');
+  assert.ok(createCall.body.tags.includes('tiangong-evolve'));
+  const promptText = createCall.body.prompt?.[0]?.text || '';
+  assert.match(promptText, /skills\/evolve\/SKILL\.md/);
+  assert.match(promptText, /dist\/evolution-cli\.mjs/);
+
+  // 5) 已有 RUN_STATE_RUNNING 同工作区会话时防重入，不再调用 CreateConversation
+  runningConvs = [{ id: 'conv-evolve-12345678', state: { runState: 'RUN_STATE_RUNNING' } }];
+  const prevCreateCount = requests.filter((r) => r.url.endsWith('/CreateConversation')).length;
+  const dupRes = await triggerSemanticEvolveSession({
+    workspaceRoot: wsDir,
+    workspaceName: 'DemoRepo',
+    dataDir,
+    now: now + 1000,
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'secret-csrf' },
+    fetchImpl: mockFetch,
+    skipQuotaCheck: true
+  });
+  assert.equal(dupRes.ok, true);
+  assert.equal(dupRes.alreadyRunning, true);
+  assert.equal(dupRes.code, 'ALREADY_RUNNING');
+  assert.equal(requests.filter((r) => r.url.endsWith('/CreateConversation')).length, prevCreateCount);
+
+  // 5.5) ListConversations 返回 200 空数组（索引延迟）且处于 60s 冷却内，仍须防重拦截（RECENTLY_LAUNCHED）
+  runningConvs = [];
+  const coolRes = await triggerSemanticEvolveSession({
+    workspaceRoot: wsDir,
+    workspaceName: 'DemoRepo',
+    dataDir,
+    now: now + 5000,
+    env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5387', ANTIGRAVITY_CSRF_TOKEN: 'secret-csrf' },
+    fetchImpl: mockFetch,
+    skipQuotaCheck: true
+  });
+  assert.equal(coolRes.ok, true);
+  assert.equal(coolRes.alreadyRunning, true);
+  assert.equal(coolRes.code, 'RECENTLY_LAUNCHED');
+  assert.equal(requests.filter((r) => r.url.endsWith('/CreateConversation')).length, prevCreateCount);
+
+  // buildSemanticEvolvePrompt 单独校验
+  const builtPrompt = buildSemanticEvolvePrompt({ workspaceRoot: wsDir, sinceDays: 14 });
+  assert.match(builtPrompt, /--since-days 14/);
 });

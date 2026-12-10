@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import {
   analyzeCurrentTurnDailyReview,
+  countChangedLines,
   isGitCommitCommand
 } from '../src/modules/quota-guard/daily-review-guard.mjs';
 import { auditFrontendFiles, formatUiAuditFindings } from '../src/core/ui-static-audit.mjs';
@@ -799,8 +800,90 @@ test('日常审查守卫与仓库卫生并轨: allWrittenFiles 覆盖非实质�
     assert.equal(stopM3.decision, 'continue');
     assert.equal(/仓库卫生静态线索/.test(stopM3.reason), false);
     assert.equal(/conversation_uri|personal_abs_path|implementation_plan\.md|walkthrough\.md|scratch-note\.md/.test(stopM3.reason), false);
+    assert.match(stopM3.reason, /收尾回复完整性提醒/, 'Stop 拦截提示必须附带防吞前一条草稿回复的提醒');
   } finally {
     if (scratchDir) rmSync(scratchDir, { recursive: true, force: true });
     env.cleanup();
   }
+});
+
+test('countChangedLines 剥离上下文锚点防放大，审后对已审文件带大上下文小修绝不误触发二次补审', () => {
+  const ctxBefore = Array.from({ length: 20 }, (_, i) => `const keepBefore${i} = ${i};`);
+  const ctxAfter = Array.from({ length: 20 }, (_, i) => `const keepAfter${i} = ${i};`);
+
+  // 1) 42 行锚点块内仅改 2 行 -> 真实变更行数必须为 2（而非 42）
+  const targetA = [...ctxBefore, 'const oldLine1 = 1;', 'const oldLine2 = 2;', ...ctxAfter].join('\n');
+  const replaceA = [...ctxBefore, 'const newLine1 = 10;', 'const newLine2 = 20;', ...ctxAfter].join('\n');
+  assert.equal(countChangedLines(targetA, replaceA), 2);
+
+  // 2) 中间夹着未改行、两处各改 1 行 -> multiset 扣除公共行后精确返回 2
+  const targetB = [...ctxBefore, 'const a = 1;', ...ctxAfter.slice(0, 10), 'const b = 2;', ...ctxAfter.slice(10)].join('\n');
+  const replaceB = [...ctxBefore, 'const a = 100;', ...ctxAfter.slice(0, 10), 'const b = 200;', ...ctxAfter.slice(10)].join('\n');
+  assert.equal(countChangedLines(targetB, replaceB), 2);
+
+  // 3) 完全相同的块返回 0；纯新增 65 行依然精确返回 65（不放水）
+  assert.equal(countChangedLines(targetA, targetA), 0);
+  const pureAdd = Array.from({ length: 65 }, (_, i) => `export const v${i} = ${i};`).join('\n');
+  assert.equal(countChangedLines('', pureAdd), 65);
+
+  // 3.5) 大块重排 + 改 1 行：LCS 绝不得低估成 1 行；批量编辑 0 变更行空 hunk 不计写入
+  const block80 = Array.from({ length: 80 }, (_, i) => `const line_${i} = ${i};`);
+  const moved80 = [...block80.slice(40), '// moved', ...block80.slice(0, 40)];
+  assert.ok(countChangedLines(block80.join('\n'), moved80.join('\n')) >= 40, '大块代码重排伴随小改不得被低估成 1 行');
+
+  const noopBatchAnalysis = analyzeCurrentTurnDailyReview([
+    { type: 'USER_INPUT', step_index: 1 },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      tool_calls: [{
+        name: 'fast_apply_edits',
+        args: {
+          edits: [
+            { path: 'src/a.mjs', hunks: [{ target: 'const x = 1;', replacement: 'const x = 1;' }] },
+            { path: 'src/b.mjs', hunks: [{ target: 'const y = 2;', replacement: 'const y = 2;' }] },
+            { path: 'src/c.mjs', hunks: [{ target: 'const z = 3;', replacement: 'const z = 3;' }] }
+          ]
+        }
+      }]
+    }
+  ]);
+  assert.equal(noopBatchAnalysis.hasSubstantiveWrite, false, '批量编辑全 0 变更行空 hunk 不得计入实质改动');
+
+  // 4) 端到端审后定向小修：3 个已审文件在独立审查后各做 1 次带 40 行锚点但仅改 3 行的 edit_file（总计 9 行 << 60 行）
+  const mkAnchoredEdit = (stepIndex, filePath, tag) => ({
+    type: 'PLANNER_RESPONSE',
+    step_index: stepIndex,
+    tool_calls: [{
+      name: 'edit_file',
+      args: {
+        Path: filePath,
+        Target: [...ctxBefore, `const ${tag}Old = 1;`, ...ctxAfter].join('\n'),
+        Replacement: [...ctxBefore, `const ${tag}New1 = 1;`, `const ${tag}New2 = 2;`, `const ${tag}New3 = 3;`, ...ctxAfter].join('\n')
+      }
+    }]
+  });
+
+  const entries = [
+    { type: 'USER_INPUT', step_index: 1 },
+    makeEditEntry(2, 'src/core/a.mjs', 30),
+    makeEditEntry(3, 'src/core/b.mjs', 30),
+    makeEditEntry(4, 'src/core/c.mjs', 30),
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 5,
+      tool_calls: [{
+        name: 'invoke_subagent',
+        args: { TypeName: 'research', Role: 'Code Reviewer', Prompt: '请独立审查上述 3 个核心文件的改动与边界风险' }
+      }]
+    },
+    mkAnchoredEdit(6, 'src/core/a.mjs', 'a'),
+    mkAnchoredEdit(7, 'src/core/b.mjs', 'b'),
+    mkAnchoredEdit(8, 'src/core/c.mjs', 'c')
+  ];
+
+  const analysis = analyzeCurrentTurnDailyReview(entries);
+  assert.equal(analysis.needsReview, false, '审后对已审文件带大上下文的小修不得误触发二次补审');
+  assert.equal(analysis.reasonCode, 'targeted_fix_after_review');
+  assert.equal(analysis.postReviewChangedLines, 9);
 });

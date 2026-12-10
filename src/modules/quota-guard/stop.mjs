@@ -32,6 +32,23 @@ import { evaluateDailyReviewStopGate } from './daily-review-guard.mjs';
 import { evaluateLiveVerificationStopGate } from './live-verification-guard.mjs';
 import { evaluateRelayStopGate } from './relay-guard.mjs';
 
+const STOP_DRAFT_RETENTION_NOTICE =
+  '- 收尾回复完整性提醒：被 Stop 门禁拦截的前一条草稿回复可能已被折叠进过程日志；完成门禁要求最终收尾时，请务必将对用户原问题的核心解答与结论完整呈现在最终回复中，勿仅简写「补审/验证已完成」。';
+
+function withStopDraftRetentionNotice(gateResult) {
+  if (!gateResult || typeof gateResult !== 'object') return gateResult;
+  if (gateResult.decision !== 'continue' || typeof gateResult.reason !== 'string' || !gateResult.reason.trim()) {
+    return gateResult;
+  }
+  if (gateResult.reason.includes('收尾回复完整性提醒')) {
+    return gateResult;
+  }
+  return {
+    ...gateResult,
+    reason: `${gateResult.reason}\n${STOP_DRAFT_RETENTION_NOTICE}`
+  };
+}
+
 export function handleStop(payload, ctx) {
   const effectiveCtx = resolveEffectiveHookCtx(payload, ctx);
   const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = effectiveCtx;
@@ -124,7 +141,7 @@ export function handleStop(payload, ctx) {
         }
       } else {
         const bpStop = evaluateBlueprintStopGate(payload, effectiveCtx, { getHierarchy });
-        if (bpStop) return bpStop;
+        if (bpStop) return withStopDraftRetentionNotice(bpStop);
       }
     }
   }
@@ -219,10 +236,10 @@ export function handleStop(payload, ctx) {
             reason: '检测到实施 worker 未经独立审查即拟收尾，已触发一次提醒'
           }, { dataDir });
 
-          return {
+          return withStopDraftRetentionNotice({
             decision: 'continue',
             reason
-          };
+          });
         }
       }
     }
@@ -250,7 +267,7 @@ export function handleStop(payload, ctx) {
         }
       } else {
         const dailyReviewStop = evaluateDailyReviewStopGate(payload, effectiveCtx, { getHierarchy, getChildren });
-        if (dailyReviewStop) return dailyReviewStop;
+        if (dailyReviewStop) return withStopDraftRetentionNotice(dailyReviewStop);
       }
     }
   }
@@ -277,7 +294,7 @@ export function handleStop(payload, ctx) {
         }
       } else {
         const liveStop = evaluateLiveVerificationStopGate(payload, effectiveCtx, { getHierarchy });
-        if (liveStop) return liveStop;
+        if (liveStop) return withStopDraftRetentionNotice(liveStop);
       }
     }
   }
@@ -285,7 +302,7 @@ export function handleStop(payload, ctx) {
   // 门禁 3：长任务阶段接力防忘拉兜底（仅对显式绑定接力的会话生效；接力红线不受静默影响）
   if (relayGateEnabled) {
     const relayStop = evaluateRelayStopGate(payload, effectiveCtx, { getHierarchy });
-    if (relayStop) return relayStop;
+    if (relayStop) return withStopDraftRetentionNotice(relayStop);
   }
 
   return {};

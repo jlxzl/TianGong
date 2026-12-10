@@ -4968,6 +4968,7 @@ dialog::backdrop {
   display: flex;
   flex-direction: column;
   gap: 0.85rem;
+  min-inline-size: 0;
 }
 
 .evo-tabular {
@@ -4976,6 +4977,31 @@ dialog::backdrop {
 
 .evo-summary-card {
   padding: 0.75rem 0.95rem;
+}
+
+.evo-task-feedback {
+  margin: 0.5rem 0 0;
+  padding-top: 0.45rem;
+  border-top: 0.5px solid var(--border-secondary);
+  line-height: 1.45;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.evo-task-feedback.is-error {
+  color: var(--danger);
+}
+
+.evo-root .btn.is-suggested {
+  border-color: var(--warning);
+  color: var(--warning);
+}
+
+.evo-scope-hint {
+  margin-top: 0.2rem;
+  font-size: 0.75rem;
+  line-height: 1.4;
 }
 
 .evo-summary-top {

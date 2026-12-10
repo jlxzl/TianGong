@@ -15,11 +15,13 @@ import { readConversationSummaries, readQuotaHistory } from '../core/antigravity
 import {
   DEFAULT_ANCHOR_THROTTLE_MS,
   auditMemoryAnchors,
+  formatDeterministicMiningSummary,
   runDeterministicMining
 } from '../core/evolution-engine.mjs';
 import {
   checkExclusiveLockSkip,
   consumeMemoryFeedbackSignals,
+  getEvolutionSummary,
   getMemoryIndexPath,
   mergePendingSignalsFile,
   pruneEvolutionStore,
@@ -48,7 +50,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.22.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.22.1';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 const DEFAULT_EVOLUTION_MERGE_INTERVAL_MS = 60 * 1000;
 const DEFAULT_EVOLUTION_COLLECT_INTERVAL_MS = 5 * 60 * 1000;
@@ -1002,15 +1004,25 @@ function createEvolutionMaintainer({
         return { ok: true, skipped: true, reason: 'exclusive_lock', merge, feedback, friction, mining };
       }
 
-      const createdCount =
-        Number(mining?.r1?.proposalsCreated || 0) +
-        Number(mining?.r2?.proposalsCreated || 0) +
-        Number(mining?.r3?.proposalsCreated || 0);
+      let summaryWsHash = typeof workspaceHash === 'string' ? workspaceHash.trim() : '';
+      if (!summaryWsHash && cleanWsRoot) {
+        try {
+          summaryWsHash = computeWorkspaceHash(cleanWsRoot, { requireExists: false });
+        } catch {
+          summaryWsHash = '';
+        }
+      }
+      const evoSummary = getEvolutionSummary({ dataDir, workspaceHash: summaryWsHash });
+      const miningOk = mining ? mining.ok !== false : true;
       return {
-        ok: true,
+        ok: miningOk,
         skipped: false,
-        reason: '',
-        summary: `手动演进挖掘完成（新增提案 ${createdCount} 条）`,
+        reason: miningOk ? '' : (mining?.reason || 'mining_error'),
+        summary: formatDeterministicMiningSummary({
+          mining,
+          anchorAudit: anchorRes.anchorAudits,
+          summary: evoSummary
+        }),
         merge,
         feedback,
         friction,

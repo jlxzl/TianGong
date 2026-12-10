@@ -26,9 +26,12 @@ import {
   PROJECT_PROFILES
 } from '../core/evolution-contract.mjs';
 import {
+  EVOLVE_SUGGEST_THRESHOLD,
   applyInboxProposalDecision,
   auditMemoryAnchors,
-  runDeterministicMining
+  formatDeterministicMiningSummary,
+  runDeterministicMining,
+  triggerSemanticEvolveSession
 } from '../core/evolution-engine.mjs';
 import {
   checkExclusiveLockSkip,
@@ -38,6 +41,7 @@ import {
   listInboxProposals,
   listProjectMemories,
   mergePendingSignalsFile,
+  rankWorkspacesByEvolvePending,
   readMemoryIndex,
   rebuildMemoryIndex,
   updateMemoryStatus,
@@ -133,7 +137,7 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.22.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.22.1';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -981,19 +985,53 @@ export function createCdpBridge(options = {}) {
     return rebuilt;
   }
 
-  function buildEvolutionSummaryPayload(now = Date.now()) {
-    const base = getEvolutionSummary({ dataDir });
+  function resolveTopEvolveWorkspace(observedWorkspaces) {
+    const list = Array.isArray(observedWorkspaces) ? observedWorkspaces : [];
+    if (list.length === 0) return null;
+    const byHash = new Map();
+    for (const item of list) {
+      if (item && typeof item.workspaceHash === 'string' && item.workspaceHash && item.workspaceRoot) {
+        byHash.set(item.workspaceHash, item);
+      }
+    }
+    const ranked = rankWorkspacesByEvolvePending({ dataDir });
+    for (const r of ranked) {
+      const match = byHash.get(r.workspaceHash);
+      if (match) {
+        return {
+          workspaceHash: match.workspaceHash,
+          workspaceRoot: match.workspaceRoot,
+          name: match.name || basename(match.workspaceRoot) || match.workspaceHash.slice(0, 8),
+          evolvePending: r.evolvePending
+        };
+      }
+    }
+    return null;
+  }
+
+  function buildEvolutionSummaryPayload(now = Date.now(), { workspaceHash = '', workspaceRoot = '' } = {}) {
+    let filterHash = String(workspaceHash || '').trim();
+    if (!filterHash && typeof workspaceRoot === 'string' && workspaceRoot.trim()) {
+      filterHash = safeComputeWorkspaceHash(workspaceRoot.trim());
+    }
+    const base = getEvolutionSummary({ dataDir, workspaceHash: filterHash });
+    const globalSummary = filterHash ? getEvolutionSummary({ dataDir }) : base;
     const lockInfo = isExclusiveLockActive({ dataDir, now });
     const workers = getServiceWorkers() || {};
     const maintainerStatus = typeof workers.evolutionMaintainer?.getStatus === 'function'
       ? workers.evolutionMaintainer.getStatus()
       : null;
     const observedWorkspaces = collectKnownWorkspaces();
+    const topEvolveWorkspace = filterHash ? null : resolveTopEvolveWorkspace(observedWorkspaces);
     return {
       ...base,
+      workspaceHash: filterHash,
+      globalInboxPending: Number(globalSummary?.inboxByStatus?.pending ?? 0),
       exclusiveLockActive: Boolean(lockInfo?.active),
       maintainerStatus,
-      observedWorkspaces
+      observedWorkspaces,
+      topEvolveWorkspace,
+      evolveSuggestThreshold: EVOLVE_SUGGEST_THRESHOLD
     };
   }
 
@@ -2406,7 +2444,10 @@ export function createCdpBridge(options = {}) {
       }
 
       case 'evolution.getSummary': {
-        return buildEvolutionSummaryPayload();
+        return buildEvolutionSummaryPayload(Date.now(), {
+          workspaceHash: typeof params?.workspaceHash === 'string' ? params.workspaceHash.trim() : '',
+          workspaceRoot: typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : ''
+        });
       }
 
       case 'evolution.listInbox': {
@@ -2793,10 +2834,25 @@ export function createCdpBridge(options = {}) {
               skipIfLocked: true
             }));
           }
+          const wsHashParam = typeof params?.workspaceHash === 'string' ? params.workspaceHash.trim() : '';
+          let summaryWsHash = wsHashParam;
+          if (!summaryWsHash && wsRoot) {
+            try {
+              summaryWsHash = computeWorkspaceHash(wsRoot, { requireExists: false });
+            } catch {
+              summaryWsHash = '';
+            }
+          }
+          const evoSummary = getEvolutionSummary({ dataDir, workspaceHash: summaryWsHash });
           res = {
             ok: Boolean(mining?.ok ?? true),
             skipped: Boolean(mining?.skipped),
             reason: mining?.reason || '',
+            summary: formatDeterministicMiningSummary({
+              mining,
+              anchorAudit,
+              summary: evoSummary
+            }),
             merge,
             mining,
             anchorAudit
@@ -2810,6 +2866,51 @@ export function createCdpBridge(options = {}) {
           action: 'runMiningNow'
         }, now);
         return res;
+      }
+
+      case 'evolution.runSemanticEvolveNow': {
+        const now = Date.now();
+        const observedWorkspaces = collectKnownWorkspaces();
+        const explicitWsRoot = typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : '';
+        let targetWsRoot = explicitWsRoot;
+        let targetWsName = '';
+        let autoSelected = false;
+
+        if (explicitWsRoot) {
+          const match = observedWorkspaces.find((w) => w.workspaceRoot === explicitWsRoot);
+          targetWsName = match?.name || '';
+        } else {
+          const topWs = resolveTopEvolveWorkspace(observedWorkspaces);
+          if (topWs) {
+            targetWsRoot = topWs.workspaceRoot;
+            targetWsName = topWs.name;
+            autoSelected = true;
+          } else if (observedWorkspaces.length > 0) {
+            targetWsRoot = observedWorkspaces[0].workspaceRoot;
+            targetWsName = observedWorkspaces[0].name || '';
+            autoSelected = true;
+          }
+        }
+
+        const rawDays = Number(params?.sinceDays);
+        const sinceDays = Number.isFinite(rawDays) && rawDays >= 1 ? Math.min(30, Math.trunc(rawDays)) : 7;
+
+        const evolveRes = await triggerSemanticEvolveSession({
+          workspaceRoot: targetWsRoot,
+          workspaceName: targetWsName,
+          sinceDays,
+          dataDir,
+          appDataDir,
+          quotaSamplesPath,
+          settings: getSettings(),
+          env: options.env || process.env,
+          fetchImpl: options.fetchImpl || globalThis.fetch,
+          now
+        });
+        return {
+          ...evolveRes,
+          autoSelectedWorkspace: autoSelected
+        };
       }
 
       case 'evolution.runBridgeNow': {
@@ -3066,6 +3167,7 @@ export function createCdpBridge(options = {}) {
             dbExists: Boolean(evoSummary.dbExists),
             signalsTotal: Number(evoSummary.signalsTotal || 0),
             signalsUnprocessed: Number(evoSummary.signalsUnprocessed || 0),
+            ...(evoSummary.signalsBreakdown ? { signalsBreakdown: evoSummary.signalsBreakdown } : {}),
             memoriesByStatus: evoSummary.memoriesByStatus || { active: 0, stale: 0, archived: 0 },
             inboxByStatus: evoSummary.inboxByStatus || { pending: 0, approved: 0, rejected: 0 },
             exclusiveLockActive: Boolean(evoSummary.exclusiveLockActive)

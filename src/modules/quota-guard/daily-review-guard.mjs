@@ -137,11 +137,97 @@ function countTextLines(text) {
   return s.split(/\r?\n/).length;
 }
 
-function countChangedLines(target, replacement) {
-  const a = countTextLines(target);
-  const b = countTextLines(replacement);
-  if (a === 0 && b === 0) return 1;
-  return Math.max(a, b);
+const MAX_LCS_LINES = 200;
+
+function computeLcsLength(aLines, aStart, aLen, bLines, bStart, bLen) {
+  let prev = new Int32Array(bLen + 1);
+  let curr = new Int32Array(bLen + 1);
+  for (let i = 1; i <= aLen; i += 1) {
+    const aLine = aLines[aStart + i - 1];
+    curr[0] = 0;
+    for (let j = 1; j <= bLen; j += 1) {
+      if (aLine === bLines[bStart + j - 1]) {
+        curr[j] = prev[j - 1] + 1;
+      } else {
+        const up = prev[j];
+        const left = curr[j - 1];
+        curr[j] = up >= left ? up : left;
+      }
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[bLen];
+}
+
+/**
+ * 计算两段文本之间的真实变更行数（防 edit_file 锚点上下文放大行数，同时防大块重排低估）：
+ * 1. 先逐行剥离完全相同的公共前缀与公共后缀；
+ * 2. 中间差异段 <= 200 行时用 O(N*M) 滚动数组 LCS 精确扣除有序保留行；
+ * 3. 超大差异段（> 200 行）退回线性频次差并按实际涉及规模下界兜底，避免大块重排漏检。
+ */
+export function countChangedLines(target, replacement) {
+  const rawA = String(target || '');
+  const rawB = String(replacement || '');
+  if (!rawA && !rawB) return 1;
+  if (!rawA) return countTextLines(rawB);
+  if (!rawB) return countTextLines(rawA);
+  if (rawA === rawB) return 0;
+
+  const aLines = rawA.split(/\r?\n/);
+  const bLines = rawB.split(/\r?\n/);
+
+  let prefix = 0;
+  const minLen = Math.min(aLines.length, bLines.length);
+  while (prefix < minLen && aLines[prefix] === bLines[prefix]) {
+    prefix += 1;
+  }
+
+  let suffix = 0;
+  const maxSuffix = minLen - prefix;
+  while (
+    suffix < maxSuffix &&
+    aLines[aLines.length - 1 - suffix] === bLines[bLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const aMidLen = aLines.length - prefix - suffix;
+  const bMidLen = bLines.length - prefix - suffix;
+  if (aMidLen === 0 && bMidLen === 0) return 0;
+  if (aMidLen === 0) return bMidLen;
+  if (bMidLen === 0) return aMidLen;
+
+  if (aMidLen <= MAX_LCS_LINES && bMidLen <= MAX_LCS_LINES) {
+    const lcs = computeLcsLength(aLines, prefix, aMidLen, bLines, prefix, bMidLen);
+    return Math.max(1, Math.max(aMidLen - lcs, bMidLen - lcs));
+  }
+
+  // 超 200 行大差异块：按线性 multiset 差 + 重排位置偏移计数取较大值，既 O(N) 又防重排低估
+  const freq = new Map();
+  for (let i = prefix; i < aLines.length - suffix; i += 1) {
+    const line = aLines[i];
+    freq.set(line, (freq.get(line) || 0) + 1);
+  }
+  let overlap = 0;
+  for (let i = prefix; i < bLines.length - suffix; i += 1) {
+    const line = bLines[i];
+    const left = freq.get(line) || 0;
+    if (left > 0) {
+      overlap += 1;
+      freq.set(line, left - 1);
+    }
+  }
+  let alignedMatches = 0;
+  const cmpLen = Math.min(aMidLen, bMidLen);
+  for (let i = 0; i < cmpLen; i += 1) {
+    if (aLines[prefix + i] === bLines[prefix + i]) alignedMatches += 1;
+  }
+  const multisetDiff = Math.max(aMidLen - overlap, bMidLen - overlap);
+  const positionalDiff = Math.max(aMidLen, bMidLen) - alignedMatches;
+  if (multisetDiff >= 60) return multisetDiff;
+  return Math.max(1, multisetDiff, Math.min(positionalDiff, Math.max(aMidLen, bMidLen)));
 }
 
 function countPatchChangedLines(patchText) {
@@ -282,7 +368,10 @@ function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
       lines = 10;
     }
 
-    actions.push({ type: 'write', path: p, lines: Math.max(1, lines) });
+    const safeLines = Math.max(0, lines);
+    if (safeLines > 0) {
+      actions.push({ type: 'write', path: p, lines: safeLines });
+    }
     return actions;
   }
 
@@ -308,7 +397,9 @@ function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
         } else {
           lines = 10;
         }
-        actions.push({ type: 'write', path: fullPath, lines: Math.max(1, lines) });
+        if (lines > 0) {
+          actions.push({ type: 'write', path: fullPath, lines });
+        }
       }
     } else if (typeof args.edits === 'string' && args.edits.trim()) {
       for (const p of extractPathsFromTruncatedEdits(args.edits, cwd)) {
@@ -342,7 +433,9 @@ function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
           } else {
             lines = 10;
           }
-          actions.push({ type: 'write', path: fullPath, lines: Math.max(1, lines) });
+          if (lines > 0) {
+            actions.push({ type: 'write', path: fullPath, lines });
+          }
         }
       }
     }

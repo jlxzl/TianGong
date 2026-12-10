@@ -18,8 +18,23 @@ const ANSI_DCS_RE = /\u001b[PX^_][^\u001b]*(?:\u001b\\|$)/g;
 const ANSI_CSI_RE = /(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]/g;
 const ANSI_ESC_RE = /\u001b(?:[()#][A-Za-z0-9]|[@-Z\\-_])/g;
 
-// 控制字符（保留空格、制表符、换行与回车，供后续空白合并）
+// 控制字符（保留空格、制表符、换行与回车，供多行聚焦提取与空白合并）
 const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g;
+
+// 命令结果外层包装前缀（Antigravity GENERIC 输出常见头）
+const CMD_OUTPUT_WRAPPER_PREFIX_RE = /^command exited with code \d+\.?(?:\s*command output:)?\s*/i;
+const CMD_OUTPUT_WRAPPER_ONLY_RE = /^command exited with code \d+\.?(?:\s*command output:)?$/i;
+
+// 测试与构建前导噪声行（仅在存在明确报错行时剥离，避免抢占前 400 字窗口）
+const NOISE_LINE_RE =
+  /^(?:npm\s+(?:notice|warn)\b|>\s+\S+@\S+|>\s+(?:node|npm|pnpm|yarn|bun|tsc|esbuild|vite)\b|[\u2714\u2713]\s|ok\s+\d+\b|pass(?:ed)?\b|\u2139\s*(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b|\u25b6\s)/i;
+
+// node --test 失败摘要分段标记
+const FAILING_TESTS_HEADER_RE = /^\u2139\s*failing tests:?$|^failing tests:?$/i;
+
+// 强失败特征行（用于从长多行构建/测试日志中精准定位真实根因）
+const STRONG_ERROR_LINE_RE =
+  /^\s*(?:[\u2716\u00d7]\s|not ok\s+\d+\b|fail(?:ed)?\b|err!|error\b|fatal\b|unhandled\b|parsererror\b|assertionerror\b|typeerror\b|referenceerror\b|syntaxerror\b|rangeerror\b|urierror\b|evalerror\b|aggregateerror\b|sqliteerror\b)|(?:\b(?:assertionerror|typeerror|referenceerror|syntaxerror|rangeerror|sqliteerror|parsererror|commandnotfoundexception|invalidoperationexception|nullreferenceexception|err_[a-z0-9_]+|enoent|eacces|eperm|eaddrinuse|ts\d{4,5}|cs\d{4,5})\b\s*:|\berror:\s+\S)/i;
 
 // Windows 盘符绝对路径（兼容可选 file:/// 前缀，不吞行列号冒号与引号/括号边界）
 const WIN_ABS_PATH_RE = /(^|[\s('"\[{<,;:=])(?:file:\/\/\/)?[a-z]:[\\/][^\s'"`()\[\]{}<>,;:|*?]*/g;
@@ -49,9 +64,121 @@ const EPOCH_TIMESTAMP_RE = /(?<![a-z0-9.])(?:\d{13}|\d{10})(?![a-z0-9.])/g;
 // 连续 >=8 位十六进制串（使用字母数字边界，兼容下划线/符号分隔的 hash token，不误伤含 g-z 的英文单词）
 const LONG_HEX_ID_RE = /(?<![a-z0-9])[0-9a-f]{8,}(?![a-z0-9])/g;
 
-// 显式行号与紧跟路径后的行列号
+// 显式行号与紧跟路径/代码文件扩展名后的行列号
 const LINE_NUMBER_RE = /\bline \d+\b/g;
 const PATH_LINE_COL_RE = /(<path>):\d+:\d+\b/g;
+const FILE_EXT_LINE_COL_RE = /(\.[a-z][a-z0-9]{0,5}):\d+:\d+\b/g;
+
+// 测试与构建耗时归一化（避免随机毫秒数打散同类报错指纹）
+const DURATION_MS_RE = /\b\d+(?:\.\d+)?\s*ms\b/g;
+const PAREN_SECONDS_RE = /\(\s*\d+(?:\.\d+)?\s*s\s*\)/g;
+const DURATION_FIELD_RE = /\bduration_ms\s+\d+(?:\.\d+)?\b/g;
+
+const MAX_FOCUS_LINES = 8;
+
+/**
+ * 去除 ANSI 转义与控制字符（保留换行结构）
+ */
+function stripAnsiAndControl(source) {
+  return source
+    .replace(ANSI_OSC_RE, '')
+    .replace(ANSI_DCS_RE, '')
+    .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_ESC_RE, '')
+    .replace(CONTROL_CHAR_RE, '');
+}
+
+/**
+ * 从长多行命令/测试输出中聚焦提取核心报错片段：
+ * - 单行或短文本原样返回（不改变既有一致性）
+ * - 多行构建/测试日志剥离 npm notice / 通过用例等前导噪声，优先定位失败摘要或强错误锚点行
+ */
+export function extractErrorFocusText(rawText) {
+  try {
+    const source = coerceToText(rawText);
+    if (!source) return '';
+
+    const cleaned = stripAnsiAndControl(source).trim();
+    if (!cleaned) return '';
+
+    const rawLines = cleaned.split(/\r?\n/);
+    if (rawLines.length <= 1) {
+      if (cleaned.length > MAX_NORMALIZED_ERROR_CHARS) {
+        const stripped = cleaned.replace(CMD_OUTPUT_WRAPPER_PREFIX_RE, '').trim();
+        return stripped || cleaned;
+      }
+      return cleaned;
+    }
+
+    const lines = [];
+    for (const rawLine of rawLines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (CMD_OUTPUT_WRAPPER_ONLY_RE.test(trimmed)) continue;
+      const unwrapped = trimmed.replace(CMD_OUTPUT_WRAPPER_PREFIX_RE, '').trim();
+      if (unwrapped) lines.push(unwrapped);
+    }
+    if (lines.length === 0) return cleaned;
+
+    // 1) 优先捕获 node --test 的 "failing tests:" 汇总段，避免被前序大量通过用例淹没
+    const failingHeaderIdx = lines.findIndex((line) => FAILING_TESTS_HEADER_RE.test(line));
+    if (failingHeaderIdx >= 0 && failingHeaderIdx + 1 < lines.length) {
+      const picked = [];
+      for (let i = failingHeaderIdx + 1; i < lines.length && picked.length < MAX_FOCUS_LINES; i += 1) {
+        const ln = lines[i];
+        if (NOISE_LINE_RE.test(ln) && !STRONG_ERROR_LINE_RE.test(ln)) continue;
+        picked.push(ln);
+      }
+      if (picked.length > 0) {
+        return picked.join('\n');
+      }
+    }
+
+    // 2) 判断是否存在前导噪声或超出单段 400 字窗口，仅在需要聚焦时裁取错误锚点段
+    const hasNoiseLine = lines.some((line) => NOISE_LINE_RE.test(line) && !STRONG_ERROR_LINE_RE.test(line));
+    const joinedClean = lines.join(' ');
+    const needsFocus = hasNoiseLine || joinedClean.length > MAX_NORMALIZED_ERROR_CHARS;
+    if (!needsFocus) {
+      return lines.join('\n');
+    }
+
+    const strongIdx = lines.findIndex((line) => STRONG_ERROR_LINE_RE.test(line));
+    if (strongIdx >= 0) {
+      const picked = [];
+      for (let i = strongIdx; i < lines.length && picked.length < MAX_FOCUS_LINES; i += 1) {
+        const ln = lines[i];
+        if (NOISE_LINE_RE.test(ln) && !STRONG_ERROR_LINE_RE.test(ln)) continue;
+        picked.push(ln);
+      }
+      if (picked.length > 0) {
+        return picked.join('\n');
+      }
+    }
+
+    const signalIdx = lines.findIndex(
+      (line) => ERROR_SIGNAL_RE.test(line) && !NOISE_LINE_RE.test(line)
+    );
+    if (signalIdx >= 0) {
+      const picked = [];
+      for (let i = signalIdx; i < lines.length && picked.length < MAX_FOCUS_LINES; i += 1) {
+        const ln = lines[i];
+        if (NOISE_LINE_RE.test(ln) && !ERROR_SIGNAL_RE.test(ln)) continue;
+        picked.push(ln);
+      }
+      if (picked.length > 0) {
+        return picked.join('\n');
+      }
+    }
+
+    const nonNoise = lines.filter((line) => !NOISE_LINE_RE.test(line));
+    if (nonNoise.length > 0) {
+      return nonNoise.slice(-MAX_FOCUS_LINES).join('\n');
+    }
+    return lines.slice(-MAX_FOCUS_LINES).join('\n');
+  } catch {
+    return '';
+  }
+}
 
 /**
  * 将任意输入安全转为字符串（Fail-Open）
@@ -85,22 +212,18 @@ function safeTruncateChars(text, maxChars) {
 
 /**
  * 归一化报错文本：
- * 1. 去除 ANSI 转义与控制字符、统一小写、合并连续空白；
- * 2. 替换 Windows/POSIX 绝对路径、0x 十六进制、UUID；
- * 3. 替换 ISO-8601 时间戳、10/13 位 epoch、>=8 位十六进制串及行号；
- * 4. 再次合并空白并截断至前 400 字符。
+ * 1. 对多行长日志聚焦提取真实报错段（剥离 npm notice / 通过用例等前导噪声）；
+ * 2. 去除 ANSI 转义与控制字符、统一小写、合并连续空白；
+ * 3. 替换 Windows/POSIX 绝对路径、0x 十六进制、UUID；
+ * 4. 替换 ISO-8601 时间戳、10/13 位 epoch、>=8 位十六进制串、行列号与测试耗时；
+ * 5. 再次合并空白并截断至前 400 字符。
  */
 export function normalizeErrorText(rawText) {
   try {
-    const source = coerceToText(rawText);
-    if (!source) return '';
+    const focused = extractErrorFocusText(rawText);
+    if (!focused) return '';
 
-    let text = source
-      .replace(ANSI_OSC_RE, '')
-      .replace(ANSI_DCS_RE, '')
-      .replace(ANSI_CSI_RE, '')
-      .replace(ANSI_ESC_RE, '')
-      .replace(CONTROL_CHAR_RE, '')
+    let text = stripAnsiAndControl(focused)
       .toLowerCase()
       .replace(/\s+/g, ' ')
       .trim();
@@ -118,9 +241,13 @@ export function normalizeErrorText(rawText) {
     text = text.replace(EPOCH_TIMESTAMP_RE, '<time>');
     text = text.replace(LONG_HEX_ID_RE, '<id>');
 
-    // 行号归一化
+    // 行列号与随机耗时归一化
     text = text.replace(LINE_NUMBER_RE, 'line <n>');
     text = text.replace(PATH_LINE_COL_RE, '$1:<n>:<n>');
+    text = text.replace(FILE_EXT_LINE_COL_RE, '$1:<n>:<n>');
+    text = text.replace(DURATION_FIELD_RE, 'duration_ms <dur>');
+    text = text.replace(DURATION_MS_RE, '<dur>');
+    text = text.replace(PAREN_SECONDS_RE, '(<dur>)');
 
     text = text.replace(/\s+/g, ' ').trim();
     if (!text) return '';

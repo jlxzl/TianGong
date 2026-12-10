@@ -7,14 +7,16 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, realpathSync, statSync, unlinkSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   atomicWriteFileSync,
   readFileSyncWithRetry,
   sleepSyncMs,
   withFileLockSync
 } from './atomic-fs.mjs';
-import { getAntigravityRoot } from './antigravity-db.mjs';
+import { getAntigravityRoot, readQuotaSamples } from './antigravity-db.mjs';
 import { appendEvent } from './events.mjs';
 import {
   ANCHOR_MATCH_PREFIX_CHARS,
@@ -37,6 +39,7 @@ import {
   createInboxProposal,
   decideInboxProposal,
   getEvolutionDbPath,
+  isExclusiveLockActive,
   listProjectMemories,
   openEvolutionDb,
   readMemoryIndex,
@@ -50,12 +53,22 @@ import {
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { extractCommandProgram, isSafeConversationId } from './insights-contract.mjs';
 import { resolveEffectivePolicy } from './project-policy.mjs';
+import { resolveSafeLsOrigin } from './quota-sampler.mjs';
 import { loadSettings } from './settings.mjs';
 import {
   normalizeWorkspaceRoot,
   realpathWithNearestAncestor,
   workspaceHash as computeWorkspaceHash
 } from './workspace-key.mjs';
+
+export const EVOLVE_CONVERSATION_TAG = 'tiangong-evolve';
+export const EVOLVE_SUGGEST_THRESHOLD = 20;
+const SEMANTIC_EVOLVE_COOLDOWN_MS = 60 * 1000;
+const SEMANTIC_EVOLVE_LIST_TIMEOUT_MS = 4000;
+const SEMANTIC_EVOLVE_CREATE_TIMEOUT_MS = 10000;
+
+const semanticEvolveLaunchingWorkspaces = new Set();
+const recentSemanticEvolveLaunches = new Map();
 
 export const R1_BLACKLIST_RE =
   /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|404 Not Found|ERESOLVE|Could not resolve host|network error|timeout of \d+ms exceeded/i;
@@ -1198,8 +1211,16 @@ export function runDeterministicMining({
     skipped: false,
     reason: '',
     d6: { processedInjects: 0, edited: 0, noEdit: 0, deferred: 0 },
-    r1: { groupsEvaluated: 0, proposalsCreated: 0, deduplicated: 0, blacklisted: 0, consumedSignals: 0 },
-    r2: { proposalsCreated: 0, deduplicated: 0, consumedSignals: 0 },
+    r1: {
+      groupsEvaluated: 0,
+      belowThresholdGroups: 0,
+      maxGroupOccurrences: 0,
+      proposalsCreated: 0,
+      deduplicated: 0,
+      blacklisted: 0,
+      consumedSignals: 0
+    },
+    r2: { proposalsCreated: 0, deduplicated: 0, consumedSignals: 0, pendingCalibrationSignals: 0 },
     r3: { proposalsCreated: 0, deduplicated: 0, candidateMemories: 0 }
   };
 
@@ -1293,7 +1314,15 @@ export function runDeterministicMining({
     }
 
     // 3) R1 黄金命令对聚合与黑名单过滤
-    const r1Stats = { groupsEvaluated: 0, proposalsCreated: 0, deduplicated: 0, blacklisted: 0, consumedSignals: 0 };
+    const r1Stats = {
+      groupsEvaluated: 0,
+      belowThresholdGroups: 0,
+      maxGroupOccurrences: 0,
+      proposalsCreated: 0,
+      deduplicated: 0,
+      blacklisted: 0,
+      consumedSignals: 0
+    };
     const blacklistedIds = [];
     const r1Groups = new Map();
 
@@ -1338,6 +1367,10 @@ export function runDeterministicMining({
     for (const grp of r1Groups.values()) {
       r1Stats.groupsEvaluated += 1;
       if (grp.rows.length < R1_MIN_OCCURRENCES || grp.sessions.size < R1_MIN_UNIQUE_SESSIONS) {
+        r1Stats.belowThresholdGroups += 1;
+        if (grp.rows.length > r1Stats.maxGroupOccurrences) {
+          r1Stats.maxGroupOccurrences = grp.rows.length;
+        }
         continue;
       }
       if (shouldYieldForLock()) {
@@ -1371,7 +1404,7 @@ export function runDeterministicMining({
     }
 
     // 4) R2 门禁校准（仅生成提案，绝不自动改配置）
-    const r2Stats = { proposalsCreated: 0, deduplicated: 0, consumedSignals: 0 };
+    const r2Stats = { proposalsCreated: 0, deduplicated: 0, consumedSignals: 0, pendingCalibrationSignals: 0 };
     if (shouldYieldForLock()) {
       return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats, r2: r2Stats };
     }
@@ -1432,7 +1465,10 @@ export function runDeterministicMining({
 
     for (const spec of calibrationChannelSpecs) {
       for (const [ws, rows] of spec.rowsByWs.entries()) {
-        if (rows.length < R2_MIN_SIGNALS) continue;
+        if (rows.length < R2_MIN_SIGNALS) {
+          r2Stats.pendingCalibrationSignals += rows.length;
+          continue;
+        }
         if (shouldYieldForLock()) {
           return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats, r2: r2Stats };
         }
@@ -1476,7 +1512,10 @@ export function runDeterministicMining({
     const sevenDaysAgo = nowMs - SEVEN_DAYS_MS;
 
     for (const [ws, rows] of skipReviewByWs.entries()) {
-      if (rows.length < R2_MIN_SIGNALS) continue;
+      if (rows.length < R2_MIN_SIGNALS) {
+        r2Stats.pendingCalibrationSignals += rows.length;
+        continue;
+      }
       let recentDefectCount = 0;
       const dbDefect = openEvolutionDb({ dataDir: resolvedDataDir, readOnly: true });
       try {
@@ -1598,6 +1637,89 @@ export function runDeterministicMining({
   } finally {
     miningRunning = false;
   }
+}
+
+/**
+ * 格式化确定性挖掘执行结果摘要（供 Sidecar 主路径与 fallback RPC 共用，避免前端静默无解释）
+ */
+export function formatDeterministicMiningSummary({ mining = null, anchorAudit = null, summary = null } = {}) {
+  if (mining?.ok === false) {
+    return `演进挖掘失败（${String(mining.reason || '内部异常').trim() || '内部异常'}）`;
+  }
+  if (mining?.skipped) {
+    if (mining.reason === 'exclusive_lock') {
+      return '演进挖掘已跳过（CLI 持有独占锁）';
+    }
+    if (mining.reason === 'already_running') {
+      return '演进挖掘已在运行中，请稍后再试';
+    }
+    return `演进挖掘已跳过（${mining.reason || '未就绪'}）`;
+  }
+
+  const r1 = mining?.r1 || {};
+  const r2 = mining?.r2 || {};
+  const r3 = mining?.r3 || {};
+  const d6 = mining?.d6 || {};
+
+  const createdCount =
+    Number(r1.proposalsCreated || 0) +
+    Number(r2.proposalsCreated || 0) +
+    Number(r3.proposalsCreated || 0);
+  const deduplicatedCount =
+    Number(r1.deduplicated || 0) +
+    Number(r2.deduplicated || 0) +
+    Number(r3.deduplicated || 0);
+
+  const audits = Array.isArray(anchorAudit) ? anchorAudit : [];
+  let anchorStaled = 0;
+  let anchorProposals = 0;
+  const seenAnchorProposalIds = new Set();
+  for (const a of audits) {
+    if (!a || typeof a !== 'object') continue;
+    anchorStaled += Number(a.staled || 0);
+    if (a.proposalId && !seenAnchorProposalIds.has(a.proposalId)) {
+      seenAnchorProposalIds.add(a.proposalId);
+      anchorProposals += 1;
+    }
+  }
+
+  const evolvePending = Number(summary?.signalsBreakdown?.evolvePending || 0);
+
+  if (createdCount > 0 || deduplicatedCount > 0 || anchorStaled > 0 || anchorProposals > 0) {
+    const hits = [];
+    if (createdCount > 0) hits.push(`新增提案 ${createdCount} 条`);
+    if (deduplicatedCount > 0) hits.push(`去重累加 ${deduplicatedCount} 条`);
+    if (anchorStaled > 0) hits.push(`发现失效代码锚点 ${anchorStaled} 条`);
+    else if (anchorProposals > 0) hits.push(`锚点清理提案 ${anchorProposals} 条`);
+    const tail = evolvePending > 0
+      ? `；另有 ${evolvePending} 条原始摩擦线索可在会话执行 /evolve 提炼`
+      : '';
+    return `确定性挖掘完成：${hits.join('，')}${tail}`;
+  }
+
+  const reasons = [];
+  const belowThreshold = Number(r1.belowThresholdGroups || 0);
+  if (belowThreshold > 0) {
+    const maxOcc = Number(r1.maxGroupOccurrences || 0);
+    const maxHint = maxOcc > 0 ? `，最高 ${maxOcc} 次` : '';
+    reasons.push(`${belowThreshold} 组命令修复未达 >=${R1_MIN_OCCURRENCES} 次且跨 >=${R1_MIN_UNIQUE_SESSIONS} 会话门槛${maxHint}`);
+  }
+  const deferredInjects = Number(d6.deferred || 0);
+  if (deferredInjects > 0) {
+    reasons.push(`${deferredInjects} 条注入观测未满 30 分钟窗口`);
+  }
+  const pendingCal = Number(r2.pendingCalibrationSignals || 0);
+  if (pendingCal > 0) {
+    reasons.push(`${pendingCal} 条校准信号未达 >=${R2_MIN_SIGNALS} 次门槛`);
+  }
+  if (evolvePending > 0) {
+    reasons.push(`另有 ${evolvePending} 条原始摩擦线索需在会话运行 /evolve 语义提炼`);
+  }
+
+  if (reasons.length > 0) {
+    return `确定性挖掘完成：暂无新增提案（${reasons.join('；')}）`;
+  }
+  return '确定性挖掘完成：暂无新增提案（当前无满足门槛的高摩擦候选）';
 }
 
 // =============================================================================
@@ -2809,5 +2931,430 @@ export function scanWorkspaceEvolution({
     };
   } finally {
     try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+// =============================================================================
+// 6. 一键语义提炼（经本机 ConversationService 拉起隔离轻量 /evolve 会话）
+// =============================================================================
+
+/**
+ * 探测天工插件根目录（兼容打包 dist/ 运行态、源码 src/core/ 开发态与默认安装目录）
+ */
+export function resolvePluginRootForEvolve(env = process.env) {
+  const envRoot = String(env?.PLUGIN_ROOT || env?.AGY_PLUGIN_ROOT || '').trim();
+  if (envRoot && existsSync(join(envRoot, 'plugin.json'))) {
+    return resolve(envRoot).replace(/\\/g, '/');
+  }
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    for (const rel of ['..', '../..']) {
+      const cand = resolve(here, rel);
+      if (existsSync(join(cand, 'plugin.json'))) {
+        return cand.replace(/\\/g, '/');
+      }
+    }
+  } catch {
+    // 忽略路径探测异常
+  }
+  return join(homedir(), '.gemini', 'config', 'plugins', 'tiangong').replace(/\\/g, '/');
+}
+
+/**
+ * 组装确定性语义提炼首条 Prompt（显式指引先 read_file 协议文档，不依赖斜杠展开）
+ */
+export function buildSemanticEvolvePrompt({
+  workspaceRoot,
+  skillPath = '',
+  cliPath = '',
+  sinceDays = 7
+} = {}) {
+  const normWs = String(workspaceRoot || '').trim().replace(/\\/g, '/');
+  const pluginRoot = resolvePluginRootForEvolve();
+  const resolvedSkill = String(skillPath || '').trim().replace(/\\/g, '/') || `${pluginRoot}/skills/evolve/SKILL.md`;
+  const resolvedCli = String(cliPath || '').trim().replace(/\\/g, '/') || `${pluginRoot}/dist/evolution-cli.mjs`;
+  const safeDays = Number.isFinite(Number(sinceDays)) && Number(sinceDays) > 0 ? Math.trunc(Number(sinceDays)) : 7;
+
+  return [
+    '请对目标工作区执行一次天工主动演进语义提炼（/evolve），仅将提炼出的高置信提案写入天工演进收件箱，严禁直接修改任何源码、规则、技能或仓库文件。',
+    '',
+    '【必读协议（HTTP CreateConversation 不会自动展开斜杠技能，首步必须 read_file）】',
+    `- ${resolvedSkill}`,
+    '',
+    '【本次提炼参数】',
+    `- 目标工作区路径：${normWs}`,
+    `- 扫描命令：node "${resolvedCli}" scan --workspace "${normWs}" --since-days ${safeDays} --json`,
+    `- 导入命令：node "${resolvedCli}" import-proposals --workspace "${normWs}" --file "<系统临时JSON路径>" --json`,
+    '',
+    '【执行纪律】',
+    '- 严格按协议四步执行：scan 获取高摩擦指纹锚点 -> 派只读子代理（TypeName: "research", Model: "flash"）按锚点抽查并仅返回纯 JSON 数组 -> 写入 UTF-8 无 BOM 临时 JSON 并调用 import-proposals 导入演进收件箱。',
+    '- 剔除一次性网络抖动、环境故障与低置信猜测；若近期无值得沉淀的候选，直接如实汇报并结束，不硬凑提案。',
+    '- 完成后简要列出新增/累加提案标题与类型并结束，无需等待人工确认。'
+  ].join('\n');
+}
+
+function checkQuotaBlockedForSemanticEvolve(settings, { quotaSamplesPath, dataDir, appDataDir, now }) {
+  const qg = settings?.modules?.quotaGuard;
+  if (!qg?.quota?.enabled) return { blocked: false, reason: '' };
+  const quota = readQuotaSamples({
+    quotaSamplesPath,
+    dataDir,
+    appDataDir,
+    freshnessMinutes: qg.quota.freshnessMinutes,
+    now
+  });
+  if (quota?.byok?.active) return { blocked: false, reason: '' };
+  const reasons = [];
+  if (quota.fiveHour?.fresh && quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct) {
+    reasons.push(`Gemini 5h 窗口仅剩 ${quota.fiveHour.remainingPct}%（<= 软冻结线 ${qg.quota.swarm5hSoftFreezePct}%）`);
+  }
+  if (quota.weekly?.fresh && quota.weekly.remainingPct <= qg.quota.weeklySoftFreezePct) {
+    reasons.push(`Gemini 周限额仅剩 ${quota.weekly.remainingPct}%（<= 软冻结线 ${qg.quota.weeklySoftFreezePct}%）`);
+  }
+  return {
+    blocked: reasons.length > 0,
+    reason: reasons.join('，')
+  };
+}
+
+async function callLocalConversationService(origin, csrfToken, method, body, {
+  fetchImpl = globalThis.fetch,
+  timeoutMs = SEMANTIC_EVOLVE_CREATE_TIMEOUT_MS
+} = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort();
+  }, Math.max(500, timeoutMs));
+  try {
+    const res = await fetchImpl(`${origin}/product.v1.ConversationService/${method}`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Connect-Protocol-Version': '1',
+        'x-antigravity-csrf-token': csrfToken
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      // 保留原始文本供报错诊断
+    }
+    return { ok: res.ok, status: res.status, text, json };
+  } catch (err) {
+    const isAbort = err?.name === 'AbortError';
+    return {
+      ok: false,
+      status: 0,
+      text: isAbort ? 'timeout' : String(err?.message || 'fetch_error'),
+      json: null,
+      networkError: true
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * 清理语义提炼内存防重状态（仅用于单元测试隔离）
+ */
+export function resetSemanticEvolveLaunchState() {
+  semanticEvolveLaunchingWorkspaces.clear();
+  recentSemanticEvolveLaunches.clear();
+}
+
+/**
+ * 通过本机 Antigravity ConversationService 拉起隔离轻量（flash）语义提炼会话
+ * - 三重护栏：独占锁检查 + 同工作区运行态防并发 + 非 BYOK 低配额保护
+ * - 环境未注入 LS 凭据或非环回地址时诚实降级提示手动 /evolve
+ */
+export async function triggerSemanticEvolveSession({
+  workspaceRoot = '',
+  workspaceName = '',
+  sinceDays = 7,
+  dataDir,
+  appDataDir,
+  quotaSamplesPath,
+  settings = null,
+  env = process.env,
+  lsAddress,
+  csrfToken,
+  fetchImpl = globalThis.fetch,
+  now = Date.now(),
+  skipQuotaCheck = false
+} = {}) {
+  const nowMs = normalizeNowMs(now);
+  const resolvedDataDir = resolvePluginDataDir(dataDir);
+  const effectiveSettings = settings || loadSettings({ dataDir: resolvedDataDir });
+
+  if (
+    effectiveSettings?.enabled === false ||
+    effectiveSettings?.modules?.quotaGuard?.enabled === false ||
+    effectiveSettings?.modules?.quotaGuard?.evolution?.enabled === false
+  ) {
+    return {
+      ok: false,
+      skipped: true,
+      code: 'DISABLED',
+      summary: '语义提炼已跳过（主动演进功能未启用）'
+    };
+  }
+
+  const rawRoot = String(workspaceRoot || '').trim();
+  if (!rawRoot) {
+    return {
+      ok: false,
+      skipped: false,
+      code: 'NO_WORKSPACE',
+      summary: '语义提炼失败（未探测到有效目标工作区，请先打开项目或在右上角选择工作区）'
+    };
+  }
+
+  let absRoot;
+  let wsHash;
+  try {
+    absRoot = normalizeWorkspaceRoot(rawRoot, { collapseWorktree: true, requireExists: true });
+    wsHash = computeWorkspaceHash(absRoot, { requireExists: false });
+  } catch {
+    return {
+      ok: false,
+      skipped: false,
+      code: 'INVALID_WORKSPACE',
+      summary: '语义提炼失败（目标工作区目录不存在或无法访问）'
+    };
+  }
+
+  const wsLabel = String(workspaceName || '').trim() || basename(absRoot) || wsHash.slice(0, 8);
+  const wsTag = `ws:${wsHash.slice(0, 12)}`;
+
+  if (semanticEvolveLaunchingWorkspaces.has(wsHash)) {
+    return {
+      ok: false,
+      skipped: true,
+      code: 'ALREADY_LAUNCHING',
+      workspaceRoot: absRoot,
+      workspaceHash: wsHash,
+      workspaceName: wsLabel,
+      summary: `正在为「${wsLabel}」拉起语义提炼会话，请稍候。`
+    };
+  }
+
+  const lockState = isExclusiveLockActive({ dataDir: resolvedDataDir, now: nowMs });
+  if (lockState.active) {
+    return {
+      ok: false,
+      skipped: true,
+      code: 'EXCLUSIVE_LOCK',
+      workspaceRoot: absRoot,
+      workspaceHash: wsHash,
+      workspaceName: wsLabel,
+      summary: '演进数据库当前由 CLI 持有独占锁（可能正在导入提案），请稍后再试。'
+    };
+  }
+
+  if (!skipQuotaCheck) {
+    const quotaGate = checkQuotaBlockedForSemanticEvolve(effectiveSettings, {
+      quotaSamplesPath,
+      dataDir: resolvedDataDir,
+      appDataDir,
+      now: nowMs
+    });
+    if (quotaGate.blocked) {
+      return {
+        ok: false,
+        skipped: true,
+        code: 'LOW_QUOTA',
+        workspaceRoot: absRoot,
+        workspaceHash: wsHash,
+        workspaceName: wsLabel,
+        summary: `当前处于低配额保护区（${quotaGate.reason}），已暂缓拉起语义提炼会话；请在配额恢复后重试或在会话手动运行 /evolve。`
+      };
+    }
+  }
+
+  const token = String(csrfToken ?? env?.ANTIGRAVITY_CSRF_TOKEN ?? '').trim();
+  const rawAddr = String(lsAddress ?? env?.ANTIGRAVITY_LS_ADDRESS ?? '').trim();
+  const origin = rawAddr ? resolveSafeLsOrigin(rawAddr) : null;
+  if (!token || !origin) {
+    return {
+      ok: false,
+      skipped: false,
+      code: 'LS_UNAVAILABLE',
+      workspaceRoot: absRoot,
+      workspaceHash: wsHash,
+      workspaceName: wsLabel,
+      summary: '当前 Sidecar 未接通 Antigravity 本地会话接口（缺少会话凭据），请在对话窗口中手动输入 /evolve 执行语义提炼。'
+    };
+  }
+
+  if (typeof fetchImpl !== 'function') {
+    return {
+      ok: false,
+      skipped: false,
+      code: 'FETCH_UNAVAILABLE',
+      workspaceRoot: absRoot,
+      workspaceHash: wsHash,
+      workspaceName: wsLabel,
+      summary: '当前运行环境不支持 HTTP 请求，请在对话窗口中手动输入 /evolve 执行语义提炼。'
+    };
+  }
+
+  semanticEvolveLaunchingWorkspaces.add(wsHash);
+  try {
+    // 1) 通过本地 ListConversations 检测同工作区是否已有正在运行的语义提炼会话（含客户端 tags 二次核验）
+    const listRes = await callLocalConversationService(
+      origin,
+      token,
+      'ListConversations',
+      {
+        pageSize: 10,
+        tags: [EVOLVE_CONVERSATION_TAG, wsTag],
+        includeArchived: false
+      },
+      { fetchImpl, timeoutMs: SEMANTIC_EVOLVE_LIST_TIMEOUT_MS }
+    );
+    const hasMatchingTags = (conv) => {
+      const metaTags = Array.isArray(conv?.metadata?.tags) ? conv.metadata.tags : null;
+      const annTags = Array.isArray(conv?.annotations?.tags) ? conv.annotations.tags : null;
+      if (!metaTags && !annTags) {
+        // 服务端精简对象未回传 tags 时，信任服务端按 tags 过滤结果
+        return true;
+      }
+      const all = new Set([...(metaTags || []), ...(annTags || [])]);
+      return all.has(EVOLVE_CONVERSATION_TAG) && all.has(wsTag);
+    };
+    const listedConvs = listRes.ok && Array.isArray(listRes.json?.conversations)
+      ? listRes.json.conversations
+      : null;
+
+    if (listedConvs) {
+      const running = listedConvs.find(
+        (c) =>
+          String(c?.state?.runState || '').toUpperCase() === 'RUN_STATE_RUNNING' &&
+          hasMatchingTags(c)
+      );
+      if (running?.id) {
+        const shortId = String(running.id).slice(0, 8);
+        return {
+          ok: true,
+          skipped: false,
+          alreadyRunning: true,
+          code: 'ALREADY_RUNNING',
+          conversationId: String(running.id),
+          workspaceRoot: absRoot,
+          workspaceHash: wsHash,
+          workspaceName: wsLabel,
+          model: 'flash',
+          summary: `「${wsLabel}」已有语义提炼会话正在运行（${shortId}），完成后待审提案将自动同步到收件箱。`
+        };
+      }
+    }
+
+    // 无论 ListConversations 是否返回 200，只要 60s 冷却期内刚拉起过且未确认完成/取消，均防连点重拉（防刚创建尚未进入 RUN_STATE_RUNNING 的索引延迟窗）
+    const recent = recentSemanticEvolveLaunches.get(wsHash);
+    if (recent && Math.abs(nowMs - recent.startedAt) < SEMANTIC_EVOLVE_COOLDOWN_MS) {
+      const matchedRecent = listedConvs && recent.conversationId
+        ? listedConvs.find((c) => String(c?.id || '') === recent.conversationId)
+        : null;
+      const recentRunState = String(matchedRecent?.state?.runState || '').toUpperCase();
+      const confirmedEnded =
+        Boolean(matchedRecent) &&
+        ((recentRunState === 'RUN_STATE_IDLE' && Math.abs(nowMs - recent.startedAt) >= 15_000) ||
+          recentRunState === 'RUN_STATE_CANCELLING');
+      if (!confirmedEnded) {
+        const shortId = String(recent.conversationId || '').slice(0, 8);
+        return {
+          ok: true,
+          skipped: false,
+          alreadyRunning: true,
+          code: 'RECENTLY_LAUNCHED',
+          conversationId: String(recent.conversationId || ''),
+          workspaceRoot: absRoot,
+          workspaceHash: wsHash,
+          workspaceName: wsLabel,
+          model: 'flash',
+          summary: `刚刚已为「${wsLabel}」拉起语义提炼会话（${shortId || '进行中'}），请稍候查看收件箱结果。`
+        };
+      }
+    }
+
+    // 2) 组装确定性 Prompt 并调用 CreateConversation（固定轻量模型 flash，绝不走贵模型/3P 池）
+    const pluginRoot = resolvePluginRootForEvolve(env);
+    const promptText = buildSemanticEvolvePrompt({
+      workspaceRoot: absRoot,
+      skillPath: `${pluginRoot}/skills/evolve/SKILL.md`,
+      cliPath: `${pluginRoot}/dist/evolution-cli.mjs`,
+      sinceDays
+    });
+    const createBody = {
+      title: `天工语义提炼：${wsLabel}`,
+      model: 'flash',
+      tags: [EVOLVE_CONVERSATION_TAG, wsTag],
+      prompt: [{ text: promptText }]
+    };
+
+    const createRes = await callLocalConversationService(
+      origin,
+      token,
+      'CreateConversation',
+      createBody,
+      { fetchImpl, timeoutMs: SEMANTIC_EVOLVE_CREATE_TIMEOUT_MS }
+    );
+
+    const newConvId = String(createRes.json?.conversation?.id || '').trim();
+    if (!createRes.ok || !newConvId) {
+      const detail = createRes.status ? `HTTP ${createRes.status}` : (createRes.text || '连接失败');
+      return {
+        ok: false,
+        skipped: false,
+        code: 'CREATE_FAILED',
+        workspaceRoot: absRoot,
+        workspaceHash: wsHash,
+        workspaceName: wsLabel,
+        summary: `拉起语义提炼会话失败（${detail}），请在对话窗口中手动输入 /evolve。`
+      };
+    }
+
+    recentSemanticEvolveLaunches.set(wsHash, { conversationId: newConvId, startedAt: nowMs });
+    if (recentSemanticEvolveLaunches.size > 64) {
+      const oldestKey = recentSemanticEvolveLaunches.keys().next().value;
+      if (oldestKey !== undefined) recentSemanticEvolveLaunches.delete(oldestKey);
+    }
+
+    try {
+      appendEvent(
+        {
+          ts: nowMs,
+          event: 'Sidecar',
+          rule: 'evolution_semantic_evolve_launch',
+          action: 'launch',
+          conversationId: newConvId,
+          target: wsLabel,
+          reason: `已通过面板触发隔离轻量（flash）语义提炼会话（工作区 ${wsLabel}）`
+        },
+        { dataDir: resolvedDataDir }
+      );
+    } catch {
+      // 审计日志 Fail-Open
+    }
+
+    const shortId = newConvId.slice(0, 8);
+    return {
+      ok: true,
+      skipped: false,
+      alreadyRunning: false,
+      code: 'LAUNCHED',
+      conversationId: newConvId,
+      workspaceRoot: absRoot,
+      workspaceHash: wsHash,
+      workspaceName: wsLabel,
+      model: 'flash',
+      summary: `已为「${wsLabel}」拉起轻量语义提炼会话（flash · ${shortId}），完成后待审提案将自动同步到收件箱。`
+    };
+  } finally {
+    semanticEvolveLaunchingWorkspaces.delete(wsHash);
   }
 }

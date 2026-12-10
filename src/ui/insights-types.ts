@@ -1146,6 +1146,7 @@ export type EvolutionRpcMethod =
   | 'evolution.upsertMemory'
   | 'evolution.updateMemoryStatus'
   | 'evolution.runMiningNow'
+  | 'evolution.runSemanticEvolveNow'
   | 'evolution.runBridgeNow';
 
 export type PolicyRpcMethod =
@@ -1239,10 +1240,37 @@ export interface EvolutionMemoryItem {
   updatedMs: number;
 }
 
+export interface EvolutionSignalsBreakdown {
+  deterministicPending: number;
+  evolvePending: number;
+  byTypeUnprocessed: {
+    cmd_fail: number;
+    cmd_fail_then_fix: number;
+    repeat_file_edit: number;
+    gate_intercept: number;
+    inject: number;
+    inject_outcome: number;
+    escape_hatch: number;
+    other: number;
+  };
+}
+
+export interface EvolutionTopWorkspaceHint {
+  workspaceHash: string;
+  workspaceRoot: string;
+  name: string;
+  evolvePending: number;
+}
+
 export interface EvolutionSummaryPayload {
   dbExists: boolean;
+  workspaceHash?: string;
+  globalInboxPending?: number;
   signalsTotal: number;
   signalsUnprocessed: number;
+  signalsBreakdown?: EvolutionSignalsBreakdown;
+  topEvolveWorkspace?: EvolutionTopWorkspaceHint | null;
+  evolveSuggestThreshold?: number;
   memoriesByStatus: {
     active: number;
     stale: number;

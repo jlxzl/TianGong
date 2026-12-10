@@ -3798,6 +3798,275 @@ test('v0.21.0 演进与记忆控制台: 收件箱共享写入原生弹窗确认�
   }
 });
 
+test('演进视图：信号分类胶囊（规则候选 / 待 /evolve）、空态引导与立即挖掘结果摘要反馈', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-evo-breakdown-'));
+  try {
+    const miningSummaryText =
+      '确定性挖掘完成：暂无新增提案（2 组命令修复未达 >=3 次且跨 >=2 会话门槛，最高 2 次；另有 98 条原始摩擦线索需在会话运行 /evolve 语义提炼）';
+    const summaryPayload = {
+      dbExists: true,
+      signalsTotal: 134,
+      signalsUnprocessed: 129,
+      signalsBreakdown: {
+        deterministicPending: 31,
+        evolvePending: 98,
+        byTypeUnprocessed: {
+          cmd_fail: 73,
+          cmd_fail_then_fix: 27,
+          repeat_file_edit: 16,
+          gate_intercept: 9,
+          inject: 4,
+          inject_outcome: 0,
+          escape_hatch: 0,
+          other: 0
+        }
+      },
+      memoriesByStatus: { active: 24, stale: 0, archived: 0 },
+      inboxByStatus: { pending: 0, approved: 0, rejected: 0 },
+      exclusiveLockActive: false,
+      observedWorkspaces: [
+        { workspaceRoot: 'D:/DemoWorkspace', workspaceHash: 'ws-alpha', name: 'DemoWorkspace' },
+        { workspaceRoot: 'D:/CleanWorkspace', workspaceHash: 'ws-beta', name: 'CleanWorkspace' }
+      ],
+      topEvolveWorkspace: { workspaceRoot: 'D:/DemoWorkspace', workspaceHash: 'ws-alpha', name: 'DemoWorkspace', evolvePending: 98 },
+      evolveSuggestThreshold: 20
+    };
+
+    let mineMode = 'summary';
+    let evolveMode = 'ok';
+    let currentSummary = summaryPayload;
+    let releaseDelayedSummary = null;
+
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.22.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.22.0' },
+            evolutionSummary: currentSummary,
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'evolution.getSummary') {
+          if (params?.workspaceRoot === 'D:/CleanWorkspace') {
+            return {
+              dbExists: true,
+              workspaceHash: 'ws-beta',
+              globalInboxPending: 0,
+              signalsTotal: 0,
+              signalsUnprocessed: 0,
+              signalsBreakdown: {
+                deterministicPending: 0,
+                evolvePending: 0,
+                byTypeUnprocessed: {
+                  cmd_fail: 0,
+                  cmd_fail_then_fix: 0,
+                  repeat_file_edit: 0,
+                  gate_intercept: 0,
+                  inject: 0,
+                  inject_outcome: 0,
+                  escape_hatch: 0,
+                  other: 0
+                }
+              },
+              memoriesByStatus: { active: 0, stale: 0, archived: 0 },
+              inboxByStatus: { pending: 0, approved: 0, rejected: 0 },
+              exclusiveLockActive: false,
+              observedWorkspaces: summaryPayload.observedWorkspaces,
+              topEvolveWorkspace: null,
+              evolveSuggestThreshold: 20
+            };
+          }
+          if (releaseDelayedSummary === 'hold') {
+            return await new Promise((resolveSummary) => {
+              releaseDelayedSummary = () => resolveSummary(currentSummary);
+            });
+          }
+          return currentSummary;
+        }
+        if (method === 'evolution.listInbox') return { items: [] };
+        if (method === 'evolution.listMemories') return { items: [] };
+        if (method === 'evolution.runSemanticEvolveNow') {
+          if (evolveMode === 'unavailable') {
+            return {
+              ok: false,
+              skipped: false,
+              code: 'LS_UNAVAILABLE',
+              summary: '当前 Sidecar 未接通 Antigravity 本地会话接口（缺少会话凭据），请在对话窗口中手动输入 /evolve 执行语义提炼。'
+            };
+          }
+          return {
+            ok: true,
+            skipped: false,
+            alreadyRunning: false,
+            code: 'LAUNCHED',
+            conversationId: 'conv-evolve-ui-001',
+            summary: '已为「DemoWorkspace」拉起轻量语义提炼会话（flash · conv-evo），完成后待审提案将自动同步到收件箱。'
+          };
+        }
+        if (method === 'evolution.runMiningNow') {
+          if (mineMode === 'skipped') {
+            return { ok: true, skipped: true, reason: 'disabled' };
+          }
+          if (mineMode === 'error') {
+            throw new Error('模拟挖掘失败');
+          }
+          return { ok: true, skipped: false, summary: miningSummaryText };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      session.panel.selectTab('evolution');
+      await waitFor(() => sr.getElementById('evo-stat-signals')?.textContent.includes('规则候选 31'));
+      const sigEl = sr.getElementById('evo-stat-signals');
+      assert.equal(sigEl.textContent, '摩擦信号 134（规则候选 31 · 待 /evolve 98）');
+      assert.match(sigEl.title, /命令失败 73/);
+      assert.match(sigEl.title, /\/evolve/);
+
+      const inboxText = sr.getElementById('evo-panel-inbox').textContent;
+      assert.match(inboxText, /31 条确定性规则候选/);
+      assert.match(inboxText, /98 条原始摩擦线索/);
+      assert.match(inboxText, /DemoWorkspace/);
+      assert.match(inboxText, /语义提炼/);
+
+      // 达到线索阈值且无待审提案时，顶栏与空态均提示「语义提炼」直达入口
+      const semBtn = sr.getElementById('btn-evo-semantic-evolve');
+      assert.equal(semBtn.textContent, '语义提炼 (98)');
+      assert.equal(semBtn.classList.contains('is-suggested'), true);
+      const emptySemBtn = sr.getElementById('btn-evo-empty-semantic-evolve');
+      assert.equal(emptySemBtn.hasAttribute('hidden'), false);
+
+      // 点击空态直达按钮拉起语义提炼并展示会话摘要
+      emptySemBtn.click();
+      await waitFor(() => sr.getElementById('evo-task-feedback').textContent.includes('拉起轻量语义提炼会话'));
+      assert.equal(sr.getElementById('evo-task-feedback').classList.contains('is-error'), false);
+
+      // 未接通本地会话接口降级时显红提示手动 /evolve
+      evolveMode = 'unavailable';
+      semBtn.click();
+      await waitFor(() => sr.getElementById('evo-task-feedback').classList.contains('is-error'));
+      assert.match(sr.getElementById('evo-task-feedback').textContent, /手动输入 \/evolve/);
+
+      // 切换记忆库检验作用域 tooltip 与新增表单作用域实时说明
+      sr.getElementById('evo-subtab-memories').click();
+      await waitFor(() => sr.getElementById('evo-mem-scope'));
+      assert.match(sr.getElementById('evo-mem-scope').title, /项目私有/);
+      sr.getElementById('btn-evo-toggle-add-memory').click();
+      await waitFor(() => sr.getElementById('evo-new-mem-scope-hint'));
+      assert.match(sr.getElementById('evo-new-mem-scope-hint').textContent, /仅存本机，只在当前仓库/);
+      sr.getElementById('evo-new-mem-scope').value = 'stack';
+      sr.getElementById('evo-new-mem-scope').dispatch('change');
+      assert.match(sr.getElementById('evo-new-mem-scope-hint').textContent, /技术栈标签/);
+
+      // 切回收件箱继续后续回归检验
+      sr.getElementById('evo-subtab-inbox').click();
+      await waitFor(() => sr.getElementById('evo-inbox-status'));
+
+      // 焦点保持回归：summary 晚到触发 updateSummaryDom() 时，只原地刷新空态提示段落，绝不销毁重建筛选下拉框
+      releaseDelayedSummary = 'hold';
+      sr.getElementById('btn-evo-refresh').click();
+      await waitFor(() => typeof releaseDelayedSummary === 'function');
+      const statusSelectBefore = sr.getElementById('evo-inbox-status');
+      statusSelectBefore.focus();
+      currentSummary = {
+        ...summaryPayload,
+        signalsTotal: 140,
+        signalsUnprocessed: 100,
+        signalsBreakdown: {
+          deterministicPending: 0,
+          evolvePending: 100,
+          byTypeUnprocessed: {
+            cmd_fail: 80,
+            cmd_fail_then_fix: 0,
+            repeat_file_edit: 12,
+            gate_intercept: 8,
+            inject: 0,
+            inject_outcome: 0,
+            escape_hatch: 0,
+            other: 0
+          }
+        }
+      };
+      const releaseFn = releaseDelayedSummary;
+      releaseDelayedSummary = null;
+      // 模拟 summary 到达但 listInbox 尚未重建时，先验证 updateSummaryDom 原地刷新不替换节点
+      const origListInbox = session.rpcCalls.filter((c) => c.method === 'evolution.listInbox').length;
+      releaseFn();
+      await waitFor(() => sr.getElementById('evo-stat-signals')?.textContent === '摩擦信号 140（待 /evolve 100）');
+      assert.match(sr.getElementById('evo-inbox-empty-hint').textContent, /100 条原始摩擦线索/);
+      // 等紧随其后的 listInbox 结束，保证环境安静
+      await waitFor(() => session.rpcCalls.filter((c) => c.method === 'evolution.listInbox').length > origListInbox);
+
+      // 仅由外部广播 notifyEvolutionUpdated 触发 summary 同步更新时，updateSummaryDom 原地刷新空态文案且绝不销毁收件箱筛选控件
+      const statusAfterLoad = sr.getElementById('evo-inbox-status');
+      statusAfterLoad.focus();
+      session.panel.notifyEvolutionUpdated({
+        summary: {
+          ...currentSummary,
+          signalsTotal: 141,
+          signalsUnprocessed: 101,
+          signalsBreakdown: {
+            ...currentSummary.signalsBreakdown,
+            evolvePending: 101
+          }
+        }
+      });
+      assert.equal(sr.getElementById('evo-stat-signals').textContent, '摩擦信号 141（待 /evolve 101）');
+      assert.match(sr.getElementById('evo-inbox-empty-hint').textContent, /101 条原始摩擦线索/);
+      assert.equal(sr.getElementById('evo-inbox-status'), statusAfterLoad, 'updateSummaryDom 阶段不得销毁收件箱筛选下拉框');
+
+      // 正常挖掘返回超长摘要：卡片内完整展示，顶栏保持短态
+      sr.getElementById('btn-evo-mine-now').click();
+      await waitFor(() => {
+        const fbEl = sr.getElementById('evo-task-feedback');
+        return fbEl && !fbEl.hasAttribute('hidden') && fbEl.textContent.includes('2 组命令修复未达');
+      });
+      assert.equal(sr.getElementById('evo-task-feedback').textContent, miningSummaryText);
+      assert.equal(sr.getElementById('save-status').textContent, '已完成演进挖掘');
+
+      // 跳过态（disabled）：翻译为中文且顶栏不误报已完成
+      mineMode = 'skipped';
+      sr.getElementById('btn-evo-mine-now').click();
+      await waitFor(() => sr.getElementById('evo-task-feedback').textContent.includes('演进功能未启用'));
+      assert.equal(sr.getElementById('evo-task-feedback').textContent, '演进挖掘已跳过（演进功能未启用）');
+      assert.equal(sr.getElementById('save-status').textContent, '演进挖掘已跳过（演进功能未启用）');
+
+      // 失败态：展示错误样式并恢复按钮可点击
+      mineMode = 'error';
+      sr.getElementById('btn-evo-mine-now').click();
+      await waitFor(() => sr.getElementById('evo-task-feedback').classList.contains('is-error'));
+      assert.match(sr.getElementById('evo-task-feedback').textContent, /模拟挖掘失败/);
+      assert.equal(sr.getElementById('btn-evo-mine-now').disabled, false);
+
+      // Major-1 回归：切换到零线索的单工作区后，getSummary 按工作区隔离，语义提炼按钮不再高亮误导且空态按钮隐藏
+      const wsSel = sr.getElementById('evo-workspace-select');
+      wsSel.value = 'D:/CleanWorkspace';
+      wsSel.dispatch('change');
+      await waitFor(() => sr.getElementById('evo-stat-signals')?.textContent === '摩擦信号 0');
+      assert.equal(sr.getElementById('btn-evo-semantic-evolve').textContent, '语义提炼');
+      assert.equal(sr.getElementById('btn-evo-semantic-evolve').classList.contains('is-suggested'), false);
+      assert.equal(sr.getElementById('btn-evo-empty-semantic-evolve').hasAttribute('hidden'), true);
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test('v0.21.0 设置搜索高亮/零结果清除、v5 双向绑定、运维工具条与显式通知权限申请', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-v5-settings-'));
   try {

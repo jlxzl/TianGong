@@ -27,6 +27,7 @@ import {
 import {
   ERROR_SIGNAL_RE,
   computeErrorFingerprint,
+  extractErrorFocusText,
   normalizeErrorText
 } from './error-fingerprint.mjs';
 import { getEventsPath } from './events.mjs';
@@ -88,7 +89,7 @@ const BATCH_EDIT_TOOLS = new Set([
 ]);
 
 const COMMAND_EXIT_CODE_RE = /Command exited with code (\d+)/i;
-const COMMAND_BACKGROUND_RE = /(?:Command running in background|Started background command|Background command ID)/i;
+const COMMAND_BACKGROUND_RE = /^(?:Command running in background|Started background command|Background command ID|Tool is running as a background task)/i;
 const ESCAPE_TAG_RE = /(?:^|[^a-z0-9_-])(#(?:skip-[a-z0-9-]+|force|allow-danger|allow-3p|continue|memory-stale))(?![a-z0-9_-])/i;
 const HEADER_PREFIX_RE = /^(?:Created At|Completed At):\s*[^\r\n]*\r?\n?/gim;
 const ANSI_STRIP_RE = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]/g;
@@ -435,32 +436,33 @@ export function isSameCommandTarget(failedCmd, successCmd) {
  */
 export function extractCommandOutcome(content) {
   const raw = typeof content === 'string' ? content : '';
-  if (!raw.trim()) return { kind: 'neutral', exitCode: null, cleanText: '' };
+  if (!raw.trim()) return { kind: 'neutral', exitCode: null, cleanText: '', multilineText: '' };
 
   const withoutHeaders = raw.replace(HEADER_PREFIX_RE, '').trim();
-  const cleanText = withoutHeaders.replace(ANSI_STRIP_RE, '').replace(/\s+/g, ' ').trim();
-  if (!cleanText) return { kind: 'neutral', exitCode: null, cleanText: '' };
-
-  if (COMMAND_BACKGROUND_RE.test(cleanText)) {
-    return { kind: 'background', exitCode: null, cleanText };
-  }
+  const multilineText = withoutHeaders.replace(ANSI_STRIP_RE, '').trim();
+  const cleanText = multilineText.replace(/\s+/g, ' ').trim();
+  if (!cleanText) return { kind: 'neutral', exitCode: null, cleanText: '', multilineText: '' };
 
   const exitMatch = COMMAND_EXIT_CODE_RE.exec(withoutHeaders);
   const exitCode = exitMatch ? Number(exitMatch[1]) : null;
   if (exitCode === 0) {
-    return { kind: 'success', exitCode: 0, cleanText };
+    return { kind: 'success', exitCode: 0, cleanText, multilineText };
+  }
+
+  if (exitCode === null && COMMAND_BACKGROUND_RE.test(multilineText)) {
+    return { kind: 'background', exitCode: null, cleanText, multilineText };
   }
 
   if (ERROR_SIGNAL_RE.test(cleanText)) {
-    return { kind: 'fail', exitCode, cleanText };
+    return { kind: 'fail', exitCode, cleanText, multilineText };
   }
 
   if (exitCode !== null && exitCode > 0) {
     // 非零退出但无错误关键词（如 rg/grep 无匹配返回 1），不误报为 cmd_fail，也不视作成功修复
-    return { kind: 'neutral', exitCode, cleanText };
+    return { kind: 'neutral', exitCode, cleanText, multilineText };
   }
 
-  return { kind: 'success', exitCode: 0, cleanText };
+  return { kind: 'success', exitCode: 0, cleanText, multilineText };
 }
 
 function createEmptySessionState(convId) {
@@ -613,7 +615,9 @@ export function extractTranscriptFrictionSignals(
         continue;
       }
 
-      const looksLikeCommandOutput = COMMAND_EXIT_CODE_RE.test(entry.content) || COMMAND_BACKGROUND_RE.test(entry.content);
+      const contentNoHeaders = entry.content.replace(HEADER_PREFIX_RE, '').trim();
+      const looksLikeCommandOutput =
+        COMMAND_EXIT_CODE_RE.test(contentNoHeaders) || COMMAND_BACKGROUND_RE.test(contentNoHeaders);
       if (matchedCall && matchedCall.kind !== 'command') {
         if (looksLikeCommandOutput) {
           const cmdIdx = pendingQueue.findIndex((item) => item.kind === 'command');
@@ -644,10 +648,12 @@ export function extractTranscriptFrictionSignals(
 
       if (outcome.kind === 'fail') {
         const cmdTarget = matchedCall.command.slice(0, 240);
-        const fingerprint = computeErrorFingerprint(outcome.cleanText);
+        const rawForFingerprint = outcome.multilineText || outcome.cleanText;
+        const fingerprint = computeErrorFingerprint(rawForFingerprint);
         if (!fingerprint) continue;
-        const normalizedErr = normalizeErrorText(outcome.cleanText);
-        const errorSummary = outcome.cleanText.slice(0, 300);
+        const normalizedErr = normalizeErrorText(rawForFingerprint);
+        const focusedSummary = extractErrorFocusText(rawForFingerprint).replace(/\s+/g, ' ').trim();
+        const errorSummary = (focusedSummary || outcome.cleanText).slice(0, 300);
 
         signals.push({
           uid: computeSignalUid({

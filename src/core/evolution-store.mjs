@@ -1770,14 +1770,45 @@ export function consumeMemoryFeedbackSignals({
   }
 }
 
+const DETERMINISTIC_SIGNAL_TYPES = new Set([
+  'cmd_fail_then_fix',
+  'inject',
+  'inject_outcome',
+  'escape_hatch'
+]);
+const EVOLVE_SIGNAL_TYPES = new Set([
+  'cmd_fail',
+  'repeat_file_edit',
+  'gate_intercept',
+  'review_defect'
+]);
+
+function createEmptySignalsBreakdown() {
+  return {
+    deterministicPending: 0,
+    evolvePending: 0,
+    byTypeUnprocessed: {
+      cmd_fail: 0,
+      cmd_fail_then_fix: 0,
+      repeat_file_edit: 0,
+      gate_intercept: 0,
+      inject: 0,
+      inject_outcome: 0,
+      escape_hatch: 0,
+      other: 0
+    }
+  };
+}
+
 /**
  * 获取 evolution.db 各表计数汇总（只读 Fail-Open）
  */
-export function getEvolutionSummary({ dataDir } = {}) {
+export function getEvolutionSummary({ dataDir, workspaceHash = '' } = {}) {
   const empty = {
     dbExists: false,
     signalsTotal: 0,
     signalsUnprocessed: 0,
+    signalsBreakdown: createEmptySignalsBreakdown(),
     memoriesByStatus: { active: 0, stale: 0, archived: 0 },
     inboxByStatus: { pending: 0, approved: 0, rejected: 0 }
   };
@@ -1786,13 +1817,46 @@ export function getEvolutionSummary({ dataDir } = {}) {
     db = openEvolutionDb({ dataDir, readOnly: true });
     if (!db) return empty;
 
-    const sigTotals = db.prepare(`
-      SELECT COUNT(*) AS total,
-             SUM(CASE WHEN processed = 0 THEN 1 ELSE 0 END) AS unprocessed
-      FROM friction_signals
-    `).get();
+    const wsFilter = String(workspaceHash ?? '').trim();
+    const sigGroups = wsFilter
+      ? db.prepare(`
+          SELECT signal_type, processed, COUNT(*) AS c
+          FROM friction_signals
+          WHERE workspace_hash = ?
+          GROUP BY signal_type, processed
+        `).all(wsFilter)
+      : db.prepare(`
+          SELECT signal_type, processed, COUNT(*) AS c
+          FROM friction_signals
+          GROUP BY signal_type, processed
+        `).all();
 
-    const memGroups = db.prepare('SELECT status, COUNT(*) AS c FROM project_memories GROUP BY status').all();
+    let signalsTotal = 0;
+    let signalsUnprocessed = 0;
+    const signalsBreakdown = createEmptySignalsBreakdown();
+    for (const r of sigGroups) {
+      const cnt = Number(r.c || 0);
+      const sigType = String(r.signal_type || '').trim();
+      const processed = Number(r.processed || 0);
+      signalsTotal += cnt;
+      if (processed === 0) {
+        signalsUnprocessed += cnt;
+        if (DETERMINISTIC_SIGNAL_TYPES.has(sigType)) {
+          signalsBreakdown.deterministicPending += cnt;
+        } else if (EVOLVE_SIGNAL_TYPES.has(sigType)) {
+          signalsBreakdown.evolvePending += cnt;
+        }
+        if (Object.prototype.hasOwnProperty.call(signalsBreakdown.byTypeUnprocessed, sigType)) {
+          signalsBreakdown.byTypeUnprocessed[sigType] += cnt;
+        } else {
+          signalsBreakdown.byTypeUnprocessed.other += cnt;
+        }
+      }
+    }
+
+    const memGroups = wsFilter
+      ? db.prepare('SELECT status, COUNT(*) AS c FROM project_memories WHERE workspace_hash = ? GROUP BY status').all(wsFilter)
+      : db.prepare('SELECT status, COUNT(*) AS c FROM project_memories GROUP BY status').all();
     const memoriesByStatus = { active: 0, stale: 0, archived: 0 };
     for (const r of memGroups) {
       const s = String(r.status || '');
@@ -1801,7 +1865,9 @@ export function getEvolutionSummary({ dataDir } = {}) {
       }
     }
 
-    const inboxGroups = db.prepare('SELECT status, COUNT(*) AS c FROM evolution_inbox GROUP BY status').all();
+    const inboxGroups = wsFilter
+      ? db.prepare('SELECT status, COUNT(*) AS c FROM evolution_inbox WHERE workspace_hash = ? GROUP BY status').all(wsFilter)
+      : db.prepare('SELECT status, COUNT(*) AS c FROM evolution_inbox GROUP BY status').all();
     const inboxByStatus = { pending: 0, approved: 0, rejected: 0 };
     for (const r of inboxGroups) {
       const s = String(r.status || '');
@@ -1812,13 +1878,48 @@ export function getEvolutionSummary({ dataDir } = {}) {
 
     return {
       dbExists: true,
-      signalsTotal: Number(sigTotals?.total || 0),
-      signalsUnprocessed: Number(sigTotals?.unprocessed || 0),
+      signalsTotal,
+      signalsUnprocessed,
+      signalsBreakdown,
       memoriesByStatus,
       inboxByStatus
     };
   } catch {
     return empty;
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 按未处理 /evolve 原始摩擦线索数量降序统计各工作区（只读 Fail-Open）
+ * 供面板在「全部观察工作区」模式下自动选择线索最多的目标工作区执行语义提炼
+ */
+export function rankWorkspacesByEvolvePending({ dataDir } = {}) {
+  let db = null;
+  try {
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return [];
+
+    const types = Array.from(EVOLVE_SIGNAL_TYPES);
+    const placeholders = types.map(() => '?').join(', ');
+    const rows = db.prepare(`
+      SELECT workspace_hash, COUNT(*) AS c, MAX(ts) AS last_ts
+      FROM friction_signals
+      WHERE processed = 0
+        AND workspace_hash <> ''
+        AND signal_type IN (${placeholders})
+      GROUP BY workspace_hash
+      ORDER BY c DESC, last_ts DESC
+    `).all(...types);
+
+    return rows.map((r) => ({
+      workspaceHash: String(r.workspace_hash || '').trim(),
+      evolvePending: Number(r.c || 0),
+      lastTs: Number(r.last_ts || 0)
+    })).filter((item) => item.workspaceHash && item.evolvePending > 0);
+  } catch {
+    return [];
   } finally {
     try { db?.close(); } catch { /* noop */ }
   }

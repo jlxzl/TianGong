@@ -80,6 +80,15 @@ const MEMORY_SCOPE_LABELS: Record<EvolutionMemoryScope, string> = {
   global: '全局（global）'
 };
 
+const MEMORY_SCOPE_DESCRIPTIONS: Record<EvolutionMemoryScope, string> = {
+  project_private: '仅存本机，只在当前仓库按需召回，不提交 Git',
+  project_shared: '双写至仓库 .claude/tiangong-memory.json，随 Git 团队共享，仅当前仓库生效',
+  stack: '仅存本机，绑定技术栈标签后跨仓库对同类项目自动生效',
+  global: '仅存本机，跨所有仓库按需召回'
+};
+
+const DEFAULT_EVOLVE_SUGGEST_THRESHOLD = 20;
+
 const MEMORY_STATUS_META: Record<EvolutionMemoryStatus, { label: string; tone: string }> = {
   active: { label: '生效中', tone: 'is-ok' },
   stale: { label: '待复核', tone: 'is-warn' },
@@ -248,6 +257,7 @@ export function mountEvolutionView(
   let activeSubtab: EvolutionSubtabId = 'inbox';
   let summaryData: EvolutionSummaryPayload | null = null;
   let summarySeq = 0;
+  let quickTaskSeq = 0;
   let observedWorkspaces: EvolutionWorkspaceOption[] = [];
   let selectedWorkspaceRoot = '';
 
@@ -318,6 +328,7 @@ export function mountEvolutionView(
   const statPendingEl = createEl('span', 'inline-metric-chip evo-tabular', '待审提案 0');
   const statMemoriesEl = createEl('span', 'inline-metric-chip evo-tabular', '生效记忆 0');
   const statSignalsEl = createEl('span', 'inline-metric-chip evo-tabular', '摩擦信号 0');
+  statSignalsEl.id = 'evo-stat-signals';
   const statMaintainerEl = createEl('span', 'inline-metric-chip', '维护器待命');
   summaryStats.append(statPendingEl, statMemoriesEl, statSignalsEl, statMaintainerEl);
 
@@ -336,6 +347,14 @@ export function mountEvolutionView(
   const btnMineNow = createEl('button', 'btn btn-sm btn-accent', '立即挖掘') as HTMLButtonElement;
   btnMineNow.id = 'btn-evo-mine-now';
   btnMineNow.type = 'button';
+  btnMineNow.title =
+    '仅运行零消耗确定性规则（高频失败修复 >=3 次且跨 >=2 会话、门禁校准、休眠与失效记忆）；命令失败与反复编辑等原始线索可点击「语义提炼」一键运行 /evolve。';
+
+  const btnSemanticEvolve = createEl('button', 'btn btn-sm evo-tabular', '语义提炼') as HTMLButtonElement;
+  btnSemanticEvolve.id = 'btn-evo-semantic-evolve';
+  btnSemanticEvolve.type = 'button';
+  btnSemanticEvolve.title =
+    '拉起隔离轻量（flash）会话运行 /evolve，将命令失败、反复编辑、门禁拦截等原始摩擦线索提炼为待审提案写入收件箱，严禁直接修改仓库源码。';
 
   const btnBridgeNow = createEl('button', 'btn btn-sm btn-ghost', '同步跨端记忆') as HTMLButtonElement;
   btnBridgeNow.id = 'btn-evo-bridge-now';
@@ -345,9 +364,14 @@ export function mountEvolutionView(
   btnRefreshAll.id = 'btn-evo-refresh';
   btnRefreshAll.type = 'button';
 
-  quickActions.append(wsPickerWrap, btnMineNow, btnBridgeNow, btnRefreshAll);
+  quickActions.append(wsPickerWrap, btnMineNow, btnSemanticEvolve, btnBridgeNow, btnRefreshAll);
   summaryTop.append(summaryStats, quickActions);
-  summaryBar.appendChild(summaryTop);
+  const taskFeedbackEl = createEl('p', 'evo-task-feedback hint') as HTMLParagraphElement;
+  taskFeedbackEl.id = 'evo-task-feedback';
+  taskFeedbackEl.setAttribute('role', 'status');
+  taskFeedbackEl.setAttribute('aria-live', 'polite');
+  taskFeedbackEl.setAttribute('hidden', '');
+  summaryBar.append(summaryTop, taskFeedbackEl);
 
   // 子页签导航
   const subbar = createEl('div', 'view-subbar evo-subbar');
@@ -505,19 +529,137 @@ export function mountEvolutionView(
     return observedWorkspaces[0]?.workspaceRoot || '';
   }
 
+  function buildSignalsTooltip(
+    breakdown: EvolutionSummaryPayload['signalsBreakdown'] | undefined,
+    signalsPending: number
+  ): string {
+    const guide =
+      '「立即挖掘」仅消费高频重复修复、注入观测与门禁校准规则；命令失败、反复编辑、门禁拦截等原始线索需在会话运行 /evolve 语义提炼。';
+    if (!breakdown || typeof breakdown !== 'object') {
+      return signalsPending > 0 ? `未处理信号 ${signalsPending} 条。${guide}` : guide;
+    }
+    const byType = breakdown.byTypeUnprocessed;
+    const labels: Array<[keyof NonNullable<EvolutionSummaryPayload['signalsBreakdown']>['byTypeUnprocessed'], string]> = [
+      ['cmd_fail', '命令失败'],
+      ['cmd_fail_then_fix', '失败后修复'],
+      ['repeat_file_edit', '反复编辑'],
+      ['gate_intercept', '门禁拦截'],
+      ['inject', '注入观测'],
+      ['inject_outcome', '注入结果'],
+      ['escape_hatch', '逃生放行'],
+      ['other', '其他']
+    ];
+    const parts: string[] = [];
+    if (byType && typeof byType === 'object') {
+      for (const [key, label] of labels) {
+        const cnt = Number(byType[key] || 0);
+        if (cnt > 0) parts.push(`${label} ${cnt}`);
+      }
+    }
+    const detail = parts.length > 0 ? `未处理明细：${parts.join(' / ')}。` : '';
+    return `${detail}${guide}`;
+  }
+
+  let activeQuickTaskKind: 'mining' | 'evolve' | 'bridge' | null = null;
+
+  function shouldSuggestSemanticEvolve(): boolean {
+    const pending = Number(summaryData?.inboxByStatus?.pending ?? 0);
+    const evoPending = Number(summaryData?.signalsBreakdown?.evolvePending || 0);
+    const thresholdRaw = Number(summaryData?.evolveSuggestThreshold);
+    const threshold = Number.isFinite(thresholdRaw) && thresholdRaw > 0
+      ? Math.trunc(thresholdRaw)
+      : DEFAULT_EVOLVE_SUGGEST_THRESHOLD;
+    return pending === 0 && evoPending >= threshold;
+  }
+
+  function buildInboxEmptyHint(): string {
+    const detPending = Number(summaryData?.signalsBreakdown?.deterministicPending || 0);
+    const evoPending = Number(summaryData?.signalsBreakdown?.evolvePending || 0);
+    const topWs = !selectedWorkspaceRoot ? summaryData?.topEvolveWorkspace : null;
+    const topHint = topWs && topWs.name
+      ? `（当前优先工作区「${topWs.name}」${topWs.evolvePending} 条）`
+      : '';
+    if (detPending > 0 && evoPending > 0) {
+      return `收件箱暂无待审提案。当前有 ${detPending} 条确定性规则候选（达到高频门槛后由「立即挖掘」生成）和 ${evoPending} 条原始摩擦线索${topHint}，可点击「语义提炼」一键拉起隔离轻量会话（flash）运行 /evolve 写入收件箱。`;
+    }
+    if (evoPending > 0) {
+      return `收件箱暂无待审提案。当前有 ${evoPending} 条原始摩擦线索${topHint}（命令失败、反复编辑、门禁拦截等），不会由「立即挖掘」自动生成，可点击「语义提炼」一键拉起隔离轻量会话（flash）运行 /evolve 送入收件箱。`;
+    }
+    if (detPending > 0) {
+      return `收件箱暂无待审提案。当前有 ${detPending} 条确定性规则候选，暂未跨过高频门槛（如同类修复需 >=3 次且跨 >=2 会话）；可稍后点击「立即挖掘」或点击「语义提炼」深度分析。`;
+    }
+    return '收件箱暂无演进提案。可点击上方「立即挖掘」执行确定性规则扫描，或点击「语义提炼」运行 /evolve 从高摩擦记录提炼提案。';
+  }
+
+  function syncQuickTaskButtons() {
+    const busy = activeQuickTaskKind !== null;
+    const evoPending = Number(summaryData?.signalsBreakdown?.evolvePending || 0);
+    const suggest = shouldSuggestSemanticEvolve();
+    btnSemanticEvolve.textContent = suggest ? `语义提炼 (${evoPending})` : '语义提炼';
+    btnSemanticEvolve.classList.toggle('is-suggested', suggest);
+
+    const pairs: Array<[HTMLButtonElement, 'mining' | 'evolve' | 'bridge']> = [
+      [btnMineNow, 'mining'],
+      [btnSemanticEvolve, 'evolve'],
+      [btnBridgeNow, 'bridge']
+    ];
+    for (const [el, kind] of pairs) {
+      el.disabled = busy;
+      if (activeQuickTaskKind === kind) {
+        el.setAttribute('aria-busy', 'true');
+      } else {
+        el.removeAttribute('aria-busy');
+      }
+    }
+
+    const emptyEvolveBtn = panelInbox.querySelector('#btn-evo-empty-semantic-evolve') as HTMLButtonElement | null;
+    if (emptyEvolveBtn) {
+      emptyEvolveBtn.disabled = busy;
+      if (activeQuickTaskKind === 'evolve') {
+        emptyEvolveBtn.setAttribute('aria-busy', 'true');
+      } else {
+        emptyEvolveBtn.removeAttribute('aria-busy');
+      }
+      if (suggest) {
+        emptyEvolveBtn.removeAttribute('hidden');
+      } else {
+        emptyEvolveBtn.setAttribute('hidden', '');
+      }
+    }
+  }
+
   function updateSummaryDom() {
     const pending = Number(summaryData?.inboxByStatus?.pending ?? 0);
     const activeMem = Number(summaryData?.memoriesByStatus?.active ?? 0);
     const signalsTotal = Number(summaryData?.signalsTotal ?? 0);
     const signalsPending = Number(summaryData?.signalsUnprocessed ?? 0);
+    const breakdown = summaryData?.signalsBreakdown;
     statPendingEl.textContent = `待审提案 ${pending}`;
     statPendingEl.classList.toggle('is-warn', pending > 0);
     inboxSubBadge.textContent = String(pending);
     inboxSubBadge.classList.toggle('has-items', pending > 0);
     statMemoriesEl.textContent = `生效记忆 ${activeMem}`;
-    statSignalsEl.textContent = signalsPending > 0
-      ? `摩擦信号 ${signalsTotal}（待掘 ${signalsPending}）`
-      : `摩擦信号 ${signalsTotal}`;
+
+    if (breakdown && typeof breakdown === 'object') {
+      const detPending = Number(breakdown.deterministicPending || 0);
+      const evoPending = Number(breakdown.evolvePending || 0);
+      if (detPending > 0 && evoPending > 0) {
+        statSignalsEl.textContent = `摩擦信号 ${signalsTotal}（规则候选 ${detPending} · 待 /evolve ${evoPending}）`;
+      } else if (detPending > 0) {
+        statSignalsEl.textContent = `摩擦信号 ${signalsTotal}（规则候选 ${detPending}）`;
+      } else if (evoPending > 0) {
+        statSignalsEl.textContent = `摩擦信号 ${signalsTotal}（待 /evolve ${evoPending}）`;
+      } else if (signalsPending > 0) {
+        statSignalsEl.textContent = `摩擦信号 ${signalsTotal}（待处理 ${signalsPending}）`;
+      } else {
+        statSignalsEl.textContent = `摩擦信号 ${signalsTotal}`;
+      }
+    } else {
+      statSignalsEl.textContent = signalsPending > 0
+        ? `摩擦信号 ${signalsTotal}（待掘 ${signalsPending}）`
+        : `摩擦信号 ${signalsTotal}`;
+    }
+    statSignalsEl.title = buildSignalsTooltip(breakdown, signalsPending);
 
     if (summaryData?.exclusiveLockActive) {
       statMaintainerEl.textContent = '挖掘器运行中';
@@ -535,7 +677,8 @@ export function mountEvolutionView(
     }
 
     if (typeof options.onPendingCountChange === 'function') {
-      options.onPendingCountChange(pending);
+      const globalPending = Number(summaryData?.globalInboxPending ?? pending);
+      options.onPendingCountChange(globalPending);
     }
 
     const nextWsList = Array.isArray(summaryData?.observedWorkspaces)
@@ -563,6 +706,16 @@ export function mountEvolutionView(
       selectedWorkspaceRoot = '';
       wsSelect.value = '';
     }
+
+    if (!inboxLoading && !inboxError && inboxItems.length === 0 && !inboxStatusFilter && !inboxKindFilter) {
+      const existingEmptyHint = panelInbox.querySelector('#evo-inbox-empty-hint');
+      if (existingEmptyHint) {
+        existingEmptyHint.textContent = buildInboxEmptyHint();
+      } else {
+        renderInbox();
+      }
+    }
+    syncQuickTaskButtons();
   }
 
   function clearLoadingTimer(kind: 'inbox' | 'memories' | 'policy') {
@@ -665,13 +818,10 @@ export function mountEvolutionView(
 
     if (visibleItems.length === 0) {
       const emptyBox = createEl('div', 'evo-state-box');
-      emptyBox.appendChild(createEl(
-        'p',
-        'hint',
-        hasFilters
-          ? '当前筛选条件下无匹配演进提案。'
-          : '收件箱暂无演化提案，可点击上方「立即挖掘」扫描近期高摩擦信号。'
-      ));
+      const emptyHint = hasFilters ? '当前筛选条件下无匹配演进提案。' : buildInboxEmptyHint();
+      const emptyHintEl = createEl('p', 'hint', emptyHint);
+      emptyHintEl.id = 'evo-inbox-empty-hint';
+      emptyBox.appendChild(emptyHintEl);
       if (hasFilters) {
         const resetBtn = createEl('button', 'btn btn-sm', '清除筛选') as HTMLButtonElement;
         resetBtn.id = 'btn-evo-reset-inbox-filter';
@@ -685,6 +835,21 @@ export function mountEvolutionView(
           });
         });
         emptyBox.appendChild(resetBtn);
+      } else {
+        const emptyEvolveBtn = createEl('button', 'btn btn-sm is-suggested', '一键语义提炼（/evolve）') as HTMLButtonElement;
+        emptyEvolveBtn.id = 'btn-evo-empty-semantic-evolve';
+        emptyEvolveBtn.type = 'button';
+        emptyEvolveBtn.disabled = activeQuickTaskKind !== null;
+        if (activeQuickTaskKind === 'evolve') {
+          emptyEvolveBtn.setAttribute('aria-busy', 'true');
+        }
+        if (!shouldSuggestSemanticEvolve()) {
+          emptyEvolveBtn.setAttribute('hidden', '');
+        }
+        emptyEvolveBtn.addEventListener('click', () => {
+          void runQuickTask('evolve');
+        });
+        emptyBox.appendChild(emptyEvolveBtn);
       }
       panelInbox.appendChild(emptyBox);
       return;
@@ -926,8 +1091,11 @@ export function mountEvolutionView(
     const scopeItem = createEl('div', 'filter-item');
     const scopeLabel = createEl('label', '', '作用域');
     scopeLabel.setAttribute('for', 'evo-mem-scope');
+    scopeLabel.title =
+      '项目私有：仅本机当前仓库；仓库共享：写入仓库随 Git 共享；技术栈：跨仓库按技术栈自动生效；全局：跨全部仓库按需召回。';
     const scopeSel = createEl('select', 'evo-select') as HTMLSelectElement;
     scopeSel.id = 'evo-mem-scope';
+    scopeSel.title = scopeLabel.title;
     for (const [v, lbl] of [
       ['', '全部作用域'],
       ['project_private', '项目私有（project_private）'],
@@ -938,6 +1106,9 @@ export function mountEvolutionView(
       const opt = document.createElement('option');
       opt.value = v;
       opt.textContent = lbl;
+      if (v && v in MEMORY_SCOPE_DESCRIPTIONS) {
+        opt.title = MEMORY_SCOPE_DESCRIPTIONS[v as EvolutionMemoryScope];
+      }
       scopeSel.appendChild(opt);
     }
     scopeSel.value = memoryScopeFilter;
@@ -1042,9 +1213,16 @@ export function mountEvolutionView(
         const opt = document.createElement('option');
         opt.value = v;
         opt.textContent = lbl;
+        opt.title = MEMORY_SCOPE_DESCRIPTIONS[v as EvolutionMemoryScope] || '';
         sScope.appendChild(opt);
       }
-      fScope.append(lScope, sScope);
+      const scopeHintEl = createEl(
+        'span',
+        'hint evo-scope-hint',
+        MEMORY_SCOPE_DESCRIPTIONS[addMemoryDraft.scope] || ''
+      );
+      scopeHintEl.id = 'evo-new-mem-scope-hint';
+      fScope.append(lScope, sScope, scopeHintEl);
 
       const fStack = createEl('div', 'field-col');
       const lStack = createEl('label', '', '技术栈标签（scope 选 stack 时必填）');
@@ -1092,7 +1270,11 @@ export function mountEvolutionView(
       iCat.value = addMemoryDraft.category;
       iTitle.value = addMemoryDraft.title;
       tGuidance.value = addMemoryDraft.guidance;
-      sScope.addEventListener('change', () => { addMemoryDraft.scope = sScope.value as EvolutionMemoryScope; });
+      sScope.addEventListener('change', () => {
+        const nextScope = sScope.value as EvolutionMemoryScope;
+        addMemoryDraft.scope = nextScope;
+        scopeHintEl.textContent = MEMORY_SCOPE_DESCRIPTIONS[nextScope] || '';
+      });
       iStack.addEventListener('input', () => { addMemoryDraft.stackTag = iStack.value; });
       iCat.addEventListener('input', () => { addMemoryDraft.category = iCat.value; });
       iTitle.addEventListener('input', () => { addMemoryDraft.title = iTitle.value; });
@@ -1220,7 +1402,9 @@ export function mountEvolutionView(
       titleWrap.appendChild(createEl('h3', 'evo-item-title', mem.title || `记忆 #${mem.id}`));
 
       const badges = createEl('div', 'evo-badges');
-      badges.appendChild(createEl('span', 'status-pill is-info', MEMORY_SCOPE_LABELS[mem.scope] || mem.scope));
+      const scopeBadge = createEl('span', 'status-pill is-info', MEMORY_SCOPE_LABELS[mem.scope] || mem.scope);
+      scopeBadge.title = MEMORY_SCOPE_DESCRIPTIONS[mem.scope] || '';
+      badges.appendChild(scopeBadge);
       if (mem.stackTag) {
         badges.appendChild(createEl('span', 'inline-metric-chip', mem.stackTag));
       }
@@ -1668,7 +1852,12 @@ export function mountEvolutionView(
   async function loadSummary() {
     const seq = ++summarySeq;
     try {
-      const res = await options.callHost('evolution.getSummary', {});
+      const wsRoot = selectedWorkspaceRoot;
+      const wsHash = getSelectedWorkspaceHash();
+      const params: Record<string, unknown> = {};
+      if (wsRoot) params.workspaceRoot = wsRoot;
+      if (wsHash) params.workspaceHash = wsHash;
+      const res = await options.callHost('evolution.getSummary', params);
       if (disposed || seq !== summarySeq || !res || typeof res !== 'object') return;
       summaryData = res as EvolutionSummaryPayload;
       updateSummaryDom();
@@ -1677,26 +1866,69 @@ export function mountEvolutionView(
     }
   }
 
-  async function runQuickTask(kind: 'mining' | 'bridge') {
-    const btn = kind === 'mining' ? btnMineNow : btnBridgeNow;
-    const method = kind === 'mining' ? 'evolution.runMiningNow' : 'evolution.runBridgeNow';
-    const label = kind === 'mining' ? '演进挖掘' : '跨端记忆同步';
-    btn.disabled = true;
-    btn.setAttribute('aria-busy', 'true');
+  function formatSkippedReason(rawReason: unknown): string {
+    const clean = typeof rawReason === 'string' ? rawReason.trim() : '';
+    if (!clean || clean === 'disabled') return '演进功能未启用';
+    if (clean === 'exclusive_lock') return 'CLI 持有独占锁';
+    if (clean === 'already_running') return '任务已在运行中';
+    return clean;
+  }
+
+  function setTaskFeedback(text: string, isError = false) {
+    const clean = text.trim();
+    taskFeedbackEl.textContent = clean;
+    taskFeedbackEl.classList.toggle('is-error', isError);
+    if (clean) {
+      taskFeedbackEl.removeAttribute('hidden');
+    } else {
+      taskFeedbackEl.setAttribute('hidden', '');
+    }
+  }
+
+  async function runQuickTask(kind: 'mining' | 'evolve' | 'bridge') {
+    if (activeQuickTaskKind !== null) return;
+    const seq = ++quickTaskSeq;
+    const method = kind === 'mining'
+      ? 'evolution.runMiningNow'
+      : (kind === 'evolve' ? 'evolution.runSemanticEvolveNow' : 'evolution.runBridgeNow');
+    const label = kind === 'mining' ? '演进挖掘' : (kind === 'evolve' ? '语义提炼' : '跨端记忆同步');
+    activeQuickTaskKind = kind;
+    syncQuickTaskButtons();
+    setTaskFeedback(`正在执行${label}…`, false);
     options.onStatus?.(`正在执行${label}…`);
     try {
       const wsRoot = selectedWorkspaceRoot;
-      await options.callHost(method, { workspaceRoot: wsRoot || undefined });
+      const res = await options.callHost(method, { workspaceRoot: wsRoot || undefined }) as Record<string, unknown> | null;
       if (disposed) return;
-      options.onStatus?.(`已完成${label}`);
+      if (seq === quickTaskSeq) {
+        const customSummary = typeof res?.summary === 'string' ? res.summary.trim() : '';
+        const isSkipped = Boolean(res?.skipped);
+        const isFailed = !isSkipped && res?.ok === false;
+        let feedbackText = isFailed
+          ? `${label}失败（${String(res?.reason || res?.code || '内部异常').trim() || '内部异常'}）`
+          : `已完成${label}`;
+        if (customSummary) {
+          feedbackText = customSummary;
+        } else if (isSkipped) {
+          feedbackText = `${label}已跳过（${formatSkippedReason(res?.reason)}）`;
+        }
+        setTaskFeedback(feedbackText, isFailed);
+        const fallbackShort = isFailed ? `${label}失败` : (isSkipped ? `${label}已跳过` : `已完成${label}`);
+        const shortStatus = feedbackText.length > 36 ? fallbackShort : feedbackText;
+        options.onStatus?.(shortStatus, isFailed);
+      }
       await refreshAllData();
     } catch (err: any) {
-      if (!disposed) {
-        options.onStatus?.(`${label}失败：${err?.message || '请重试'}`, true);
+      if (!disposed && seq === quickTaskSeq) {
+        const errMsg = `${label}失败：${err?.message || '请重试'}`;
+        setTaskFeedback(errMsg, true);
+        options.onStatus?.(errMsg, true);
       }
     } finally {
-      btn.disabled = false;
-      btn.removeAttribute('aria-busy');
+      activeQuickTaskKind = null;
+      if (!disposed) {
+        syncQuickTaskButtons();
+      }
     }
   }
 
@@ -1771,6 +2003,7 @@ export function mountEvolutionView(
   });
 
   btnMineNow.addEventListener('click', () => { void runQuickTask('mining'); });
+  btnSemanticEvolve.addEventListener('click', () => { void runQuickTask('evolve'); });
   btnBridgeNow.addEventListener('click', () => { void runQuickTask('bridge'); });
   btnRefreshAll.addEventListener('click', () => { void refreshAllData(); });
 
@@ -1793,6 +2026,14 @@ export function mountEvolutionView(
     setActiveSubtab,
     setInitialSummary: (summary) => {
       if (disposed || !summary || typeof summary !== 'object') return;
+      if (selectedWorkspaceRoot && !summary.workspaceHash) {
+        if (typeof options.onPendingCountChange === 'function') {
+          const globalPending = Number(summary.globalInboxPending ?? summary.inboxByStatus?.pending ?? 0);
+          options.onPendingCountChange(globalPending);
+        }
+        void loadSummary();
+        return;
+      }
       summarySeq += 1;
       summaryData = summary;
       updateSummaryDom();
@@ -1802,7 +2043,13 @@ export function mountEvolutionView(
       const candidate = payload && typeof payload === 'object' && 'summary' in (payload as Record<string, unknown>)
         ? (payload as Record<string, unknown>).summary
         : payload;
-      if (candidate && typeof candidate === 'object' && 'inboxByStatus' in (candidate as Record<string, unknown>)) {
+      // 已选定特定工作区时，避免用全局广播覆盖当前工作区的局部信号/线索统计，改按选定工作区重拉 summary
+      if (
+        !selectedWorkspaceRoot &&
+        candidate &&
+        typeof candidate === 'object' &&
+        'inboxByStatus' in (candidate as Record<string, unknown>)
+      ) {
         summarySeq += 1;
         summaryData = candidate as EvolutionSummaryPayload;
         updateSummaryDom();
