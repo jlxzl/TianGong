@@ -395,7 +395,13 @@ test('insights-bridge: 8 个 insights.* RPC 全链路闭环、settings 透传与
       contextJumpEnabled: true,
       contextModalShortcut: 'Ctrl+Alt+K',
       accountEmailPrivacy: 'auto',
-      numberFormat: 'en'
+      numberFormat: 'en',
+      reminders: {
+        titleBadgeEnabled: true,
+        systemNotificationEnabled: false,
+        cacheIdleLeadMinutes: 8,
+        cooldownSec: 60
+      }
     });
 
     const saveRes = await invokeRpc('rpc-save', 'panel.saveSettings', {

@@ -21,8 +21,10 @@ import { createLogBuffer, extractLocalUrl } from './log-buffer.mjs';
 import {
   buildSafeSpawnSpec,
   findFreePort,
+  findPortOwner,
   isPortFree,
   isPortListening,
+  killPortOwner,
   killProcessTree,
   rewritePortInArgs
 } from './ports.mjs';
@@ -30,6 +32,7 @@ import {
 const ACTIVE_MANAGED_STATUSES = new Set(['starting', 'running', 'stopping']);
 const ACTIVE_DISPLAY_STATUSES = new Set(['starting', 'running', 'stopping', 'attached']);
 const FORBIDDEN_ENV_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const FORBIDDEN_CONFIG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_EPHEMERAL_ENV_KEYS = 64;
 
 function sanitizeEphemeralEnv(rawEnv) {
@@ -57,11 +60,184 @@ function createCodedError(message, code, extra = {}) {
 }
 
 function cloneConfig(config) {
-  return {
+  const cloned = {
     ...config,
     runtimeArgs: Array.isArray(config?.runtimeArgs) ? [...config.runtimeArgs] : [],
     env: config?.env && typeof config.env === 'object' ? { ...config.env } : {}
   };
+  if (Array.isArray(config?.dependsOn)) {
+    cloned.dependsOn = [...config.dependsOn];
+  }
+  if (config?.readyCheck && typeof config.readyCheck === 'object') {
+    cloned.readyCheck = {
+      ...config.readyCheck,
+      ...(Array.isArray(config.readyCheck.expectStatus)
+        ? { expectStatus: [...config.readyCheck.expectStatus] }
+        : {})
+    };
+  }
+  if (config?.autoRestart && typeof config.autoRestart === 'object') {
+    cloned.autoRestart = { ...config.autoRestart };
+  }
+  return cloned;
+}
+
+function toConfigMap(configsByName) {
+  const map = new Map();
+  if (configsByName instanceof Map) {
+    for (const [key, cfg] of configsByName.entries()) {
+      const name = typeof cfg?.name === 'string' && cfg.name.trim() ? cfg.name.trim() : String(key || '').trim();
+      if (name && cfg && typeof cfg === 'object') {
+        map.set(name, cfg);
+      }
+    }
+    return map;
+  }
+  if (Array.isArray(configsByName)) {
+    for (const cfg of configsByName) {
+      const name = typeof cfg?.name === 'string' ? cfg.name.trim() : '';
+      if (name) map.set(name, cfg);
+    }
+    return map;
+  }
+  if (configsByName && typeof configsByName === 'object') {
+    for (const [key, cfg] of Object.entries(configsByName)) {
+      if (FORBIDDEN_CONFIG_KEYS.has(key)) continue;
+      const name = typeof cfg?.name === 'string' && cfg.name.trim() ? cfg.name.trim() : key.trim();
+      if (name && cfg && typeof cfg === 'object') {
+        map.set(name, cfg);
+      }
+    }
+  }
+  return map;
+}
+
+/**
+ * 使用 Kahn 算法解析服务拓扑启动顺序（被依赖者在前），检测未知依赖与环依赖
+ */
+export function resolveDependencyOrder(configsByName, targetNames) {
+  const map = toConfigMap(configsByName);
+  const rawTargets = targetNames === undefined || targetNames === null
+    ? Array.from(map.keys())
+    : Array.from(targetNames);
+
+  const uniqueTargets = [];
+  const targetSeen = new Set();
+  for (const item of rawTargets) {
+    const name = typeof item === 'string' ? item.trim() : '';
+    if (!name || targetSeen.has(name)) continue;
+    targetSeen.add(name);
+    uniqueTargets.push(name);
+  }
+  if (uniqueTargets.length === 0) return [];
+
+  const subgraph = new Map();
+  const bfsQueue = [...uniqueTargets];
+  while (bfsQueue.length > 0) {
+    const currentName = bfsQueue.shift();
+    if (subgraph.has(currentName)) continue;
+    const cfg = map.get(currentName);
+    if (!cfg) {
+      throw createCodedError(`目标或依赖服务 "${currentName}" 未配置`, 'DEPENDENCY_UNKNOWN', {
+        dependency: currentName
+      });
+    }
+    const deps = [];
+    const depSeen = new Set();
+    if (Array.isArray(cfg.dependsOn)) {
+      for (const rawDep of cfg.dependsOn) {
+        const dep = typeof rawDep === 'string' ? rawDep.trim() : '';
+        if (!dep || depSeen.has(dep)) continue;
+        depSeen.add(dep);
+        if (!map.has(dep)) {
+          throw createCodedError(
+            `服务 "${currentName}" 依赖的未知服务 "${dep}" 不存在`,
+            'DEPENDENCY_UNKNOWN',
+            { server: currentName, dependency: dep }
+          );
+        }
+        deps.push(dep);
+        if (!subgraph.has(dep)) {
+          bfsQueue.push(dep);
+        }
+      }
+    }
+    subgraph.set(currentName, deps);
+  }
+
+  const inDegree = new Map();
+  const dependents = new Map();
+  for (const name of subgraph.keys()) {
+    inDegree.set(name, 0);
+    dependents.set(name, []);
+  }
+  for (const [name, deps] of subgraph.entries()) {
+    inDegree.set(name, deps.length);
+    for (const dep of deps) {
+      dependents.get(dep).push(name);
+    }
+  }
+
+  const zeroQueue = [];
+  for (const [name, deg] of inDegree.entries()) {
+    if (deg === 0) zeroQueue.push(name);
+  }
+
+  const order = [];
+  while (zeroQueue.length > 0) {
+    const node = zeroQueue.shift();
+    order.push(node);
+    for (const dependent of dependents.get(node) || []) {
+      const nextDeg = inDegree.get(dependent) - 1;
+      inDegree.set(dependent, nextDeg);
+      if (nextDeg === 0) {
+        zeroQueue.push(dependent);
+      }
+    }
+  }
+
+  if (order.length < subgraph.size) {
+    const orderSet = new Set(order);
+    const visitState = new Map();
+    const stack = [];
+    let cycleNodes = null;
+
+    const dfs = (u) => {
+      visitState.set(u, 1);
+      stack.push(u);
+      for (const dep of subgraph.get(u) || []) {
+        const st = visitState.get(dep) || 0;
+        if (st === 1) {
+          const idx = stack.indexOf(dep);
+          cycleNodes = stack.slice(idx).concat(dep);
+          return true;
+        }
+        if (st === 0 && !orderSet.has(dep)) {
+          if (dfs(dep)) return true;
+        }
+      }
+      stack.pop();
+      visitState.set(u, 2);
+      return false;
+    };
+
+    for (const node of subgraph.keys()) {
+      if (!orderSet.has(node) && (visitState.get(node) || 0) === 0) {
+        if (dfs(node)) break;
+      }
+    }
+
+    const cyclePath = Array.isArray(cycleNodes) && cycleNodes.length > 0
+      ? cycleNodes.join(' -> ')
+      : [...subgraph.keys()].filter((k) => !orderSet.has(k)).join(' -> ');
+
+    throw createCodedError(`检测到服务依赖环：${cyclePath}`, 'DEPENDENCY_CYCLE', {
+      cycle: cycleNodes || [],
+      cyclePath
+    });
+  }
+
+  return order;
 }
 
 function buildStoppedSnapshot(workspaceRoot, workspaceKey, config) {
@@ -81,6 +257,8 @@ function buildStoppedSnapshot(workspaceRoot, workspaceKey, config) {
     exitCode: null,
     exitSignal: null,
     error: '',
+    portOwner: null,
+    autoRestartCount: 0,
     logSeq: 0,
     stderrCount: 0,
     config: cloneConfig(config)
@@ -105,6 +283,8 @@ function toSnapshot(inst) {
     exitCode: inst.exitCode,
     exitSignal: inst.exitSignal,
     error: inst.error,
+    portOwner: inst.portOwner || null,
+    autoRestartCount: inst.autoRestartCount || 0,
     logSeq: Math.max(0, stats.nextSeq - 1),
     stderrCount: stats.stderrCount,
     config: cloneConfig(inst.config)
@@ -173,10 +353,34 @@ export function createServerSupervisor(options = {}) {
     ? Number(options.graceMs)
     : 3000;
 
+  const findPortOwnerFn = typeof options?.findPortOwnerFn === 'function'
+    ? options.findPortOwnerFn
+    : findPortOwner;
+  const killPortOwnerFn = typeof options?.killPortOwnerFn === 'function'
+    ? options.killPortOwnerFn
+    : killPortOwner;
+
   const instances = new Map();
   const instanceLocks = new Map();
   const pendingLogEvents = new Map();
   const logEventTimers = new Map();
+  let disposed = false;
+
+  function clearAutoRestartTimer(inst) {
+    if (inst?.autoRestartTimer) {
+      clearTimeout(inst.autoRestartTimer);
+      inst.autoRestartTimer = null;
+    }
+  }
+
+  async function safeFindPortOwner(port) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+    try {
+      return await findPortOwnerFn(port);
+    } catch {
+      return null;
+    }
+  }
 
   function safeEmit(evt) {
     if (!onEvent) return;
@@ -306,6 +510,9 @@ export function createServerSupervisor(options = {}) {
         exitCode: null,
         exitSignal: null,
         error: '',
+        portOwner: null,
+        autoRestartCount: 0,
+        autoRestartTimer: null,
         config: cloneConfig(config),
         logBuffer: createLogBuffer(getConfiguredMaxLogLines()),
         child: null,
@@ -340,6 +547,11 @@ export function createServerSupervisor(options = {}) {
   }
 
   async function stopInstanceLocked(inst) {
+    const hadAutoRestart = Boolean(inst.autoRestartTimer);
+    clearAutoRestartTimer(inst);
+    inst.autoRestartCount = 0;
+    inst.portOwner = null;
+
     if (inst.status === 'attached') {
       inst.status = 'stopped';
       inst.pid = null;
@@ -352,7 +564,8 @@ export function createServerSupervisor(options = {}) {
     }
 
     if (!inst.child && (!inst.pid || !isPidAlive(inst.pid))) {
-      if (inst.status === 'starting' || inst.status === 'running' || inst.status === 'stopping') {
+      if (inst.status === 'starting' || inst.status === 'running' || inst.status === 'stopping' || hadAutoRestart) {
+        inst.manualStop = true;
         inst.status = 'stopped';
         inst.pid = null;
         inst.actualPort = null;
@@ -368,6 +581,7 @@ export function createServerSupervisor(options = {}) {
           inst.resolveReady(false);
         }
         emitState(inst);
+        return hadAutoRestart;
       }
       return false;
     }
@@ -419,6 +633,7 @@ export function createServerSupervisor(options = {}) {
     let pollTimer = null;
     let readyTimer = null;
     let probeInFlight = false;
+    let activeProbeController = null;
     const streamCleanups = [];
 
     const stopTimers = () => {
@@ -429,6 +644,14 @@ export function createServerSupervisor(options = {}) {
       if (pollTimer) {
         clearInterval(pollTimer);
         pollTimer = null;
+      }
+      if (activeProbeController) {
+        try {
+          activeProbeController.abort();
+        } catch {
+          // 忽略中止异常
+        }
+        activeProbeController = null;
       }
     };
 
@@ -465,28 +688,64 @@ export function createServerSupervisor(options = {}) {
     inst.stopTimers = stopTimers;
     inst.cleanupTimers = cleanupTimers;
 
+    const readyCheck = inst.config?.readyCheck || null;
+    const hasReadyCheck = Boolean(
+      readyCheck && (readyCheck.type === 'http' || readyCheck.type === 'logRegex')
+    );
+    let readyRegex = null;
+    if (readyCheck?.type === 'logRegex') {
+      try {
+        readyRegex = new RegExp(readyCheck.pattern);
+      } catch {
+        readyRegex = null;
+      }
+    }
+
     const handlePushedLines = (lines) => {
       if (!lines || lines.length === 0) return;
       queueLogEvents(inst, lines);
       if (inst.runId !== myRunId) return;
       if (inst.status !== 'starting' && inst.status !== 'running') return;
-      if (inst.status === 'running' && inst.url) return;
 
-      for (const line of lines) {
-        const extracted = extractLocalUrl(line.text);
-        if (!extracted) continue;
-        if (!inst.actualPort || inst.configuredPort === null) {
-          inst.actualPort = extracted.port;
+      if (!(inst.status === 'running' && inst.url)) {
+        for (const line of lines) {
+          const extracted = extractLocalUrl(line.text);
+          if (!extracted) continue;
+          const prevPort = inst.actualPort;
+          const prevUrl = inst.url;
+          if (!inst.actualPort || inst.configuredPort === null) {
+            inst.actualPort = extracted.port;
+          }
+          inst.url = resolvePreviewUrlTemplate(inst.config.url, inst.configuredPort, inst.actualPort) || extracted.url;
+          if (!hasReadyCheck) {
+            if (inst.status === 'starting') {
+              inst.status = 'running';
+              emitState(inst);
+              resolveReady(true);
+            } else {
+              emitState(inst);
+            }
+          } else if (inst.actualPort !== prevPort || inst.url !== prevUrl) {
+            emitState(inst);
+          }
+          break;
         }
-        inst.url = resolvePreviewUrlTemplate(inst.config.url, inst.configuredPort, inst.actualPort) || extracted.url;
-        if (inst.status === 'starting') {
-          inst.status = 'running';
-          emitState(inst);
-          resolveReady(true);
-        } else {
-          emitState(inst);
+      }
+
+      if (readyCheck?.type === 'logRegex' && readyRegex && inst.status === 'starting') {
+        for (const line of lines) {
+          if (readyRegex.test(line.text)) {
+            if (!inst.url && inst.actualPort) {
+              inst.url = resolvePreviewUrlTemplate(inst.config.url, inst.configuredPort, inst.actualPort)
+                || `http://localhost:${inst.actualPort}`;
+            }
+            inst.status = 'running';
+            inst.error = '';
+            emitState(inst);
+            resolveReady(true);
+            break;
+          }
         }
-        break;
       }
     };
 
@@ -568,7 +827,83 @@ export function createServerSupervisor(options = {}) {
     const flushStderr = bindStream(child.stderr, 'stderr');
     streamCleanups.push(flushStdout, flushStderr);
 
-    if (Number.isInteger(inst.actualPort)) {
+    if (readyCheck?.type === 'http') {
+      const checkHttpReady = async () => {
+        if (probeInFlight || inst.runId !== myRunId || inst.status !== 'starting') return;
+        if (!Number.isInteger(inst.actualPort)) return;
+        probeInFlight = true;
+        let controller = null;
+        try {
+          if (!inst.url) {
+            const listening = await isPortListening(inst.actualPort, 150);
+            if (listening && inst.runId === myRunId && !inst.url) {
+              inst.url = resolvePreviewUrlTemplate(inst.config.url, inst.configuredPort, inst.actualPort)
+                || `http://localhost:${inst.actualPort}`;
+              emitState(inst);
+            }
+          }
+          if (inst.runId !== myRunId || inst.status !== 'starting' || settledReady) return;
+          controller = new AbortController();
+          activeProbeController = controller;
+          const targetUrl = `http://127.0.0.1:${inst.actualPort}${readyCheck.path}`;
+          const resp = await fetch(targetUrl, {
+            method: 'GET',
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(1500)])
+          });
+          try {
+            await resp.body?.cancel?.();
+          } catch {
+            // 忽略响应体取消异常
+          }
+          const [minStatus, maxStatus] = Array.isArray(readyCheck.expectStatus)
+            ? readyCheck.expectStatus
+            : [200, 299];
+          if (
+            resp.status >= minStatus &&
+            resp.status <= maxStatus &&
+            inst.runId === myRunId &&
+            inst.status === 'starting'
+          ) {
+            if (!inst.url) {
+              inst.url = resolvePreviewUrlTemplate(inst.config.url, inst.configuredPort, inst.actualPort)
+                || `http://localhost:${inst.actualPort}`;
+            }
+            inst.status = 'running';
+            inst.error = '';
+            emitState(inst);
+            resolveReady(true);
+          }
+        } catch {
+          // HTTP 就绪探针未就绪或请求超时，等待下个周期重试
+        } finally {
+          if (controller && activeProbeController === controller) {
+            activeProbeController = null;
+          }
+          probeInFlight = false;
+        }
+      };
+      pollTimer = setInterval(checkHttpReady, 250);
+      if (typeof pollTimer.unref === 'function') pollTimer.unref();
+    } else if (hasReadyCheck) {
+      // logRegex 等就绪探针模式下，端口监听仅用于回填预览 URL 兜底，不提前标记为 running
+      const backfillUrlFromPort = async () => {
+        if (probeInFlight || inst.runId !== myRunId || inst.status !== 'starting') return;
+        if (!Number.isInteger(inst.actualPort) || inst.url) return;
+        probeInFlight = true;
+        try {
+          const alive = await isPortListening(inst.actualPort, 150);
+          if (alive && inst.runId === myRunId && !inst.url) {
+            inst.url = resolvePreviewUrlTemplate(inst.config.url, inst.configuredPort, inst.actualPort)
+              || `http://localhost:${inst.actualPort}`;
+            emitState(inst);
+          }
+        } finally {
+          probeInFlight = false;
+        }
+      };
+      pollTimer = setInterval(backfillUrlFromPort, 250);
+      if (typeof pollTimer.unref === 'function') pollTimer.unref();
+    } else if (Number.isInteger(inst.actualPort)) {
       const checkPort = async () => {
         if (probeInFlight || inst.runId !== myRunId || inst.status !== 'starting') return;
         probeInFlight = true;
@@ -580,6 +915,7 @@ export function createServerSupervisor(options = {}) {
                 || `http://localhost:${inst.actualPort}`;
             }
             inst.status = 'running';
+            inst.error = '';
             emitState(inst);
             resolveReady(true);
           }
@@ -593,6 +929,12 @@ export function createServerSupervisor(options = {}) {
 
     readyTimer = setTimeout(() => {
       if (inst.runId !== myRunId || inst.status !== 'starting') return;
+      if (hasReadyCheck) {
+        inst.error = `就绪探针超时（${Math.round(timeoutMs / 1000)}s）`;
+        emitState(inst);
+        resolveReady(false);
+        return;
+      }
       if (inst.pid && isPidAlive(inst.pid)) {
         if (!inst.url && inst.config.url) {
           inst.url = resolvePreviewUrlTemplate(inst.config.url, inst.configuredPort, inst.actualPort);
@@ -637,27 +979,78 @@ export function createServerSupervisor(options = {}) {
           inst.exitCode = code ?? null;
           inst.exitSignal = signal ?? null;
 
-          if (inst.manualStop) {
+          const autoRestartCfg = inst.config?.autoRestart;
+          const maxRetries = autoRestartCfg?.maxRetries ?? 3;
+          const canAutoRestart = Boolean(
+            !disposed &&
+            !inst.manualStop &&
+            code !== 0 &&
+            autoRestartCfg?.enabled
+          );
+
+          if (inst.manualStop || code === 0) {
             inst.status = 'stopped';
             inst.actualPort = null;
             inst.url = '';
             inst.error = '';
-          } else if (code === 0) {
-            inst.status = 'stopped';
+            inst.autoRestartCount = 0;
+            emitState(inst);
+            resolveReady(false);
+          } else if (canAutoRestart && inst.autoRestartCount < maxRetries) {
+            const retryAttempt = inst.autoRestartCount;
+            const backoffMs = autoRestartCfg.backoffMs ?? 1000;
+            const maxBackoffMs = autoRestartCfg.maxBackoffMs ?? 30000;
+            const delayMs = Math.min(maxBackoffMs, backoffMs * Math.pow(2, retryAttempt));
+            inst.autoRestartCount += 1;
+            inst.status = 'starting';
             inst.actualPort = null;
             inst.url = '';
-            inst.error = '';
+            inst.error = `进程异常退出（退出码：${code ?? 'null'}），将在 ${delayMs}ms 后自动重启（第 ${inst.autoRestartCount}/${maxRetries} 次）`;
+            inst.readyPromise = null;
+            inst.resolveReady = null;
+            emitState(inst);
+            resolveReady(false);
+
+            clearAutoRestartTimer(inst);
+            const scheduledRunId = myRunId;
+            inst.autoRestartTimer = setTimeout(() => {
+              inst.autoRestartTimer = null;
+              if (disposed || inst.manualStop || inst.runId !== scheduledRunId) return;
+              startServer(inst.workspaceRoot, inst.name, {
+                waitForReady: false,
+                _isAutoRestart: true,
+                _expectedRunId: scheduledRunId
+              }).catch((err) => {
+                if (disposed || inst.manualStop || inst.runId !== scheduledRunId) return;
+                inst.status = 'crashed';
+                const tail5 = inst.logBuffer.query({ tail: 5 }).map((l) => l.text).filter(Boolean);
+                const baseErr = err?.message || '自动重启失败';
+                inst.error = tail5.length > 0 ? `${baseErr}\n最近日志：\n${tail5.join('\n')}` : baseErr;
+                emitState(inst);
+              });
+            }, delayMs);
+            if (typeof inst.autoRestartTimer.unref === 'function') {
+              inst.autoRestartTimer.unref();
+            }
           } else {
             inst.status = 'crashed';
             const stats = inst.logBuffer.stats();
-            const lastOut = inst.logBuffer.query({ tail: 1 })[0]?.text || '';
-            inst.error = stats.lastErrorLine
-              || spawnErrorMessage
-              || lastOut
-              || `进程异常退出（退出码：${code ?? 'null'}，信号：${signal ?? 'none'}）`;
+            if (autoRestartCfg?.enabled) {
+              const tailLines = inst.logBuffer.query({ tail: 5 }).map((l) => l.text).filter(Boolean);
+              const prefix = `自动重启已达上限（${maxRetries} 次），进程异常退出（退出码：${code ?? 'null'}，信号：${signal ?? 'none'}）`;
+              inst.error = tailLines.length > 0
+                ? `${prefix}\n最近日志：\n${tailLines.join('\n')}`
+                : prefix;
+            } else {
+              const lastOut = inst.logBuffer.query({ tail: 1 })[0]?.text || '';
+              inst.error = stats.lastErrorLine
+                || spawnErrorMessage
+                || lastOut
+                || `进程异常退出（退出码：${code ?? 'null'}，信号：${signal ?? 'none'}）`;
+            }
+            emitState(inst);
+            resolveReady(false);
           }
-          emitState(inst);
-          resolveReady(false);
         }
         resolveClose();
       });
@@ -674,7 +1067,9 @@ export function createServerSupervisor(options = {}) {
     const {
       workspaceRoot: normRoot,
       workspaceKey,
-      configs
+      configs,
+      groups,
+      groupSources
     } = loadWorkspaceServerConfigs(workspaceRoot, { dataDir });
 
     const servers = [];
@@ -723,7 +1118,9 @@ export function createServerSupervisor(options = {}) {
       workspaceKey,
       servers,
       detected,
-      otherRunning
+      otherRunning,
+      groups: groups || {},
+      groupSources: groupSources || {}
     };
   }
 
@@ -750,7 +1147,9 @@ export function createServerSupervisor(options = {}) {
       restart = false,
       waitForReady = true,
       timeoutSec,
-      env: rawEphemeralEnv
+      env: rawEphemeralEnv,
+      _isAutoRestart = false,
+      _expectedRunId
     } = startOptions || {};
     const ephemeralEnv = sanitizeEphemeralEnv(rawEphemeralEnv);
 
@@ -765,6 +1164,19 @@ export function createServerSupervisor(options = {}) {
       throw createCodedError(`未找到名为“${serverName}”的开发服务器配置`, 'SERVER_NOT_FOUND', { name: serverName });
     }
 
+    if (Array.isArray(config.dependsOn) && config.dependsOn.length > 0) {
+      const configNames = new Set(configs.map((c) => c.name));
+      for (const dep of config.dependsOn) {
+        if (!configNames.has(dep)) {
+          throw createCodedError(
+            `服务 "${config.name}" 依赖的未知服务 "${dep}" 不存在`,
+            'DEPENDENCY_UNKNOWN',
+            { server: config.name, dependency: dep }
+          );
+        }
+      }
+    }
+
     const instanceKey = `${workspaceKey}::${config.name}`;
     let pendingReadyPromise = null;
     let instRef = null;
@@ -773,7 +1185,34 @@ export function createServerSupervisor(options = {}) {
       const inst = ensureInstance(normRoot, workspaceKey, config);
       instRef = inst;
 
-      if (!restart && (inst.status === 'running' || inst.status === 'attached')) {
+      const checkStartAborted = () => {
+        if (_isAutoRestart) {
+          if (disposed || inst.manualStop || (_expectedRunId !== undefined && inst.runId !== _expectedRunId)) {
+            return {
+              server: toSnapshot(inst),
+              ready: false,
+              url: inst.url,
+              recentLogs: inst.logBuffer.query({ tail: 30 })
+            };
+          }
+          return null;
+        }
+        if (disposed) {
+          throw createCodedError('开发服务器守护引擎已销毁', 'SUPERVISOR_DISPOSED');
+        }
+        return null;
+      };
+
+      const entryAbort = checkStartAborted();
+      if (entryAbort) return entryAbort;
+
+      if (!_isAutoRestart) {
+        clearAutoRestartTimer(inst);
+        inst.autoRestartCount = 0;
+        inst.portOwner = null;
+      }
+
+      if (!restart && !_isAutoRestart && (inst.status === 'running' || inst.status === 'attached')) {
         return {
           server: toSnapshot(inst),
           ready: true,
@@ -782,19 +1221,23 @@ export function createServerSupervisor(options = {}) {
         };
       }
 
-      if (!restart && inst.status === 'starting' && inst.readyPromise) {
+      if (!restart && !_isAutoRestart && inst.status === 'starting' && inst.child && inst.readyPromise) {
         pendingReadyPromise = inst.readyPromise;
         return null;
       }
 
-      if (restart && (inst.child || ACTIVE_DISPLAY_STATUSES.has(inst.status))) {
+      if (restart && (inst.child || inst.autoRestartTimer || ACTIVE_DISPLAY_STATUSES.has(inst.status))) {
         await stopInstanceLocked(inst);
+        const postStopAbort = checkStartAborted();
+        if (postStopAbort) return postStopAbort;
       }
 
       // 外部附着模式：仅配置 url、无 runtimeExecutable，探测可达后置 attached
       if (!config.runtimeExecutable && config.url) {
         const probePort = Number.isInteger(config.port) ? config.port : extractUrlPort(config.url);
         const reachable = probePort ? await isPortListening(probePort, 500) : false;
+        const postAttachProbeAbort = checkStartAborted();
+        if (postAttachProbeAbort) return postAttachProbeAbort;
         if (!reachable) {
           inst.status = 'stopped';
           inst.pid = null;
@@ -860,6 +1303,8 @@ export function createServerSupervisor(options = {}) {
 
       if (configuredPort !== null) {
         const free = await isPortFree(configuredPort);
+        const postFreeAbort = checkStartAborted();
+        if (postFreeAbort) return postFreeAbort;
         if (free) {
           const explicitPortKeys = Object.keys(mergedConfigEnv).filter(
             (key) => key.toLowerCase() === 'port' && mergedConfigEnv[key] !== undefined
@@ -876,24 +1321,40 @@ export function createServerSupervisor(options = {}) {
           }
         } else if (config.autoPort !== false) {
           const candidate = await findFreePort(configuredPort + 1, 50);
+          const postCandidateAbort = checkStartAborted();
+          if (postCandidateAbort) return postCandidateAbort;
           if (!candidate) {
+            const portOwner = await safeFindPortOwner(configuredPort);
+            const postOwnerAbort = checkStartAborted();
+            if (postOwnerAbort) return postOwnerAbort;
             inst.status = 'stopped';
+            inst.portOwner = portOwner;
             inst.error = `端口 ${configuredPort} 及后续 50 个端口均已被占用`;
             emitState(inst);
-            throw createCodedError(inst.error, 'PORT_IN_USE', { port: configuredPort });
+            throw createCodedError(inst.error, 'PORT_IN_USE', { port: configuredPort, portOwner });
           }
           actualPort = candidate;
           setSpawnPort(actualPort);
           spawnArgs = rewritePortInArgs(spawnArgs, configuredPort, actualPort);
         } else {
+          const portOwner = await safeFindPortOwner(configuredPort);
+          const postOwnerAbort = checkStartAborted();
+          if (postOwnerAbort) return postOwnerAbort;
           inst.status = 'stopped';
-          inst.error = `端口 ${configuredPort} 已被占用`;
+          inst.portOwner = portOwner;
+          inst.error = portOwner
+            ? `端口 ${configuredPort} 已被进程 ${portOwner.processName || '未知'} (PID ${portOwner.pid}) 占用`
+            : `端口 ${configuredPort} 已被占用`;
           emitState(inst);
           throw createCodedError(`端口 ${configuredPort} 已被占用，且未开启自动顺延端口`, 'PORT_IN_USE', {
-            port: configuredPort
+            port: configuredPort,
+            portOwner
           });
         }
       }
+
+      const preSpawnAbort = checkStartAborted();
+      if (preSpawnAbort) return preSpawnAbort;
 
       const spec = buildSafeSpawnSpec(config.runtimeExecutable, spawnArgs, {
         cwd: safeCwd,
@@ -913,8 +1374,17 @@ export function createServerSupervisor(options = {}) {
       inst.exitCode = null;
       inst.exitSignal = null;
       inst.error = '';
+      inst.portOwner = null;
       inst.logBuffer.setMaxLines(getConfiguredMaxLogLines());
-      inst.logBuffer.clear();
+      if (_isAutoRestart) {
+        const pushed = inst.logBuffer.push(
+          'system',
+          `[autoRestart] 正在执行第 ${inst.autoRestartCount} 次自动重启...\n`
+        );
+        queueLogEvents(inst, pushed);
+      } else {
+        inst.logBuffer.clear();
+      }
 
       let child;
       try {
@@ -934,7 +1404,8 @@ export function createServerSupervisor(options = {}) {
       inst.child = child;
       inst.pid = child.pid ?? null;
 
-      const timeoutMs = Math.max(1000, Math.round(getConfiguredReadyTimeoutSec(timeoutSec) * 1000));
+      const effectiveTimeoutSec = timeoutSec !== undefined ? timeoutSec : config.readyCheck?.timeoutSec;
+      const timeoutMs = Math.max(1000, Math.round(getConfiguredReadyTimeoutSec(effectiveTimeoutSec) * 1000));
       pendingReadyPromise = attachChildLifecycle(inst, child, myRunId, timeoutMs);
       emitState(inst);
       return null;
@@ -989,10 +1460,14 @@ export function createServerSupervisor(options = {}) {
       }
 
       if (inst.status === 'stopped') {
+        clearAutoRestartTimer(inst);
+        inst.autoRestartCount = 0;
         return { stopped: false, server: toSnapshot(inst) };
       }
 
       if (inst.status === 'crashed') {
+        clearAutoRestartTimer(inst);
+        inst.autoRestartCount = 0;
         inst.status = 'stopped';
         inst.pid = null;
         inst.actualPort = null;
@@ -1015,7 +1490,10 @@ export function createServerSupervisor(options = {}) {
     const targets = [];
 
     for (const inst of instances.values()) {
-      if (inst.workspaceKey === workspaceKey && ACTIVE_DISPLAY_STATUSES.has(inst.status)) {
+      if (
+        inst.workspaceKey === workspaceKey &&
+        (ACTIVE_DISPLAY_STATUSES.has(inst.status) || inst.autoRestartTimer)
+      ) {
         targets.push(inst.name);
       }
     }
@@ -1044,20 +1522,40 @@ export function createServerSupervisor(options = {}) {
     for (const key of [...logEventTimers.keys()]) {
       flushLogEvents(key);
     }
-    const targets = [];
+    const targetMap = new Map();
     for (const inst of instances.values()) {
-      if (ACTIVE_DISPLAY_STATUSES.has(inst.status) || inst.child) {
-        targets.push({ workspaceRoot: inst.workspaceRoot, name: inst.name, instanceKey: inst.instanceKey });
+      if (ACTIVE_DISPLAY_STATUSES.has(inst.status) || inst.child || inst.autoRestartTimer) {
+        targetMap.set(inst.instanceKey, {
+          workspaceRoot: inst.workspaceRoot,
+          name: inst.name,
+          instanceKey: inst.instanceKey
+        });
+      } else {
+        clearAutoRestartTimer(inst);
+      }
+    }
+    for (const key of instanceLocks.keys()) {
+      const inst = instances.get(key);
+      if (inst && !targetMap.has(key)) {
+        targetMap.set(key, {
+          workspaceRoot: inst.workspaceRoot,
+          name: inst.name,
+          instanceKey: key
+        });
       }
     }
 
     const stopped = [];
     await Promise.allSettled(
-      targets.map(async (item) => {
+      [...targetMap.values()].map(async (item) => {
         const res = await stopServer(item.workspaceRoot, item.name);
         if (res.stopped) stopped.push(item.instanceKey);
       })
     );
+    while (instanceLocks.size > 0) {
+      await Promise.allSettled([...instanceLocks.values()]);
+      if (!disposed) break;
+    }
     for (const key of [...logEventTimers.keys()]) {
       flushLogEvents(key);
     }
@@ -1124,6 +1622,235 @@ export function createServerSupervisor(options = {}) {
     return false;
   }
 
+  /**
+   * 按拓扑依赖顺序启动服务组（任一失败立即中止后续）
+   */
+  async function startGroup(params = {}, maybeGroup, maybeOpts) {
+    const opts = typeof params === 'string'
+      ? { workspaceRoot: params, group: maybeGroup, ...(maybeOpts || {}) }
+      : (params || {});
+    const workspaceRoot = opts.workspaceRoot;
+    const groupName = typeof opts.group === 'string' ? opts.group.trim() : '';
+    if (!groupName) {
+      throw createCodedError('服务组名称 group 不能为空', 'INVALID_PARAMS');
+    }
+
+    const loaded = loadWorkspaceServerConfigs(workspaceRoot, { dataDir });
+    const groups = loaded.groups || {};
+    if (!Object.prototype.hasOwnProperty.call(groups, groupName)) {
+      throw createCodedError(`未找到名为“${groupName}”的服务组配置`, 'GROUP_NOT_FOUND', {
+        group: groupName
+      });
+    }
+
+    const members = groups[groupName];
+    const configsByName = new Map(loaded.configs.map((cfg) => [cfg.name, cfg]));
+    const order = resolveDependencyOrder(configsByName, members);
+
+    const started = [];
+    for (let i = 0; i < order.length; i++) {
+      const svcName = order[i];
+      let failed = null;
+      let res = null;
+      try {
+        res = await startServer(loaded.workspaceRoot, svcName, {
+          restart: Boolean(opts.restart),
+          waitForReady: true,
+          timeoutSec: opts.timeoutSec,
+          env: opts.env
+        });
+      } catch (err) {
+        failed = {
+          name: svcName,
+          code: err?.code || 'START_FAILED',
+          error: err?.message || '启动失败',
+          ...(err?.portOwner ? { portOwner: err.portOwner } : {})
+        };
+      }
+
+      if (!failed) {
+        const status = res?.server?.status;
+        const hasReadyProbe = Boolean(configsByName.get(svcName)?.readyCheck);
+        const succeeded = Boolean(
+          res?.ready ||
+          status === 'attached' ||
+          (!hasReadyProbe && status === 'running')
+        );
+        if (!succeeded) {
+          const code = status === 'crashed' ? 'SERVER_CRASHED' : 'READY_TIMEOUT';
+          const error = res?.server?.error || `服务 "${svcName}" 未在预期时间内就绪`;
+          failed = { name: svcName, code, error };
+        }
+      }
+
+      if (failed) {
+        const remaining = order.slice(i + 1);
+        const listed = await listWorkspace(loaded.workspaceRoot);
+        return {
+          ok: false,
+          group: groupName,
+          order,
+          started,
+          failed,
+          remaining,
+          servers: listed.servers
+        };
+      }
+
+      started.push(svcName);
+    }
+
+    const listed = await listWorkspace(loaded.workspaceRoot);
+    return {
+      ok: true,
+      group: groupName,
+      order,
+      started,
+      failed: null,
+      remaining: [],
+      servers: listed.servers
+    };
+  }
+
+  /**
+   * 按拓扑逆序停止服务组内所有成员（含传递依赖）
+   */
+  async function stopGroup(params = {}, maybeGroup) {
+    const opts = typeof params === 'string'
+      ? { workspaceRoot: params, group: maybeGroup }
+      : (params || {});
+    const workspaceRoot = opts.workspaceRoot;
+    const groupName = typeof opts.group === 'string' ? opts.group.trim() : '';
+    if (!groupName) {
+      throw createCodedError('服务组名称 group 不能为空', 'INVALID_PARAMS');
+    }
+
+    const loaded = loadWorkspaceServerConfigs(workspaceRoot, { dataDir });
+    const groups = loaded.groups || {};
+    if (!Object.prototype.hasOwnProperty.call(groups, groupName)) {
+      throw createCodedError(`未找到名为“${groupName}”的服务组配置`, 'GROUP_NOT_FOUND', {
+        group: groupName
+      });
+    }
+
+    const members = groups[groupName];
+    const configsByName = new Map(loaded.configs.map((cfg) => [cfg.name, cfg]));
+    let stopOrder;
+    try {
+      stopOrder = [...resolveDependencyOrder(configsByName, members)].reverse();
+    } catch {
+      stopOrder = [...members].reverse();
+    }
+
+    const stopped = [];
+    for (const svcName of stopOrder) {
+      const res = await stopServer(loaded.workspaceRoot, svcName);
+      if (res.stopped) stopped.push(svcName);
+    }
+
+    const listed = await listWorkspace(loaded.workspaceRoot);
+    return {
+      ok: true,
+      group: groupName,
+      stopped,
+      order: stopOrder,
+      servers: listed.servers
+    };
+  }
+
+  /**
+   * 异步诊断指定端口的当前监听占用者（Fail-Open）
+   */
+  async function diagnosePortConflict(port) {
+    return safeFindPortOwner(port);
+  }
+
+  /**
+   * 经安全确认后清理占端口进程并按需重启原服务
+   */
+  async function killPortOwnerAndRetry({
+    workspaceRoot,
+    name,
+    port,
+    pid,
+    confirmPid,
+    retryStart = true,
+    waitForReady = true,
+    timeoutSec,
+    env
+  } = {}) {
+    const killRes = await killPortOwnerFn({
+      port,
+      pid,
+      confirmPid,
+      findPortOwnerFn,
+      killProcessTreeFn: killProcessTree
+    });
+    if (!killRes?.ok) {
+      return {
+        ...killRes,
+        retried: false
+      };
+    }
+
+    await waitPortRelease(port, 1000);
+
+    if (retryStart && workspaceRoot && typeof name === 'string' && name.trim()) {
+      try {
+        const startRes = await startServer(workspaceRoot, name.trim(), {
+          waitForReady,
+          timeoutSec,
+          env
+        });
+        return {
+          ok: true,
+          killed: true,
+          port,
+          pid: killRes.pid,
+          processName: killRes.processName || '',
+          retried: true,
+          server: startRes.server,
+          ready: startRes.ready,
+          url: startRes.url,
+          recentLogs: startRes.recentLogs
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          killed: true,
+          retried: true,
+          port,
+          pid: killRes.pid,
+          processName: killRes.processName || '',
+          code: err?.code || 'RETRY_START_FAILED',
+          error: err?.message || '清理端口后重启服务失败',
+          ...(err?.portOwner ? { portOwner: err.portOwner } : {})
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      killed: true,
+      port,
+      pid: killRes.pid,
+      processName: killRes.processName || '',
+      retried: false
+    };
+  }
+
+  /**
+   * 销毁守护引擎，清理全部自动重启定时器并停止所有活跃子进程
+   */
+  async function dispose() {
+    disposed = true;
+    for (const inst of instances.values()) {
+      clearAutoRestartTimer(inst);
+      inst.manualStop = true;
+    }
+    return stopAll();
+  }
+
   return {
     listWorkspace,
     listAllRunning,
@@ -1131,6 +1858,11 @@ export function createServerSupervisor(options = {}) {
     stopServer,
     stopWorkspaceAll,
     stopAll,
+    startGroup,
+    stopGroup,
+    diagnosePortConflict,
+    killPortOwnerAndRetry,
+    dispose,
     getLogs,
     clearLogs,
     hasRunningServers

@@ -615,7 +615,7 @@ function createMockDomSandbox() {
   };
 }
 
-async function mountPanelInMockSandbox({ initialSettings, callHostImpl, onOpenReleaseNotes }) {
+async function mountPanelInMockSandbox({ initialSettings, callHostImpl, onOpenReleaseNotes, extraGlobals = {} }) {
   const { pkgVersion, cssText, panelTemplateAst } = loadTemplateAstAndStyles();
   const built = await esbuild.build({
     entryPoints: [join(ROOT_DIR, 'src/ui/app.ts')],
@@ -651,7 +651,8 @@ async function mountPanelInMockSandbox({ initialSettings, callHostImpl, onOpenRe
     setInterval,
     clearInterval,
     URL,
-    console
+    console,
+    ...extraGlobals
   };
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
@@ -724,9 +725,19 @@ test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、
     assertSafeText(rel, buf.toString('utf8'));
   }
 
-  const { panelTemplateAst, cssText, pkgVersion, navLogoAst } = loadTemplateAstAndStyles();
+  const { templateHtml, panelTemplateAst, cssText, pkgVersion, navLogoAst } = loadTemplateAstAndStyles();
   assert.ok(panelTemplateAst.length > 0);
+  const idCounts = new Map();
+  for (const m of templateHtml.matchAll(/\bid="([^"]+)"/g)) {
+    idCounts.set(m[1], (idCounts.get(m[1]) || 0) + 1);
+  }
+  const dupIds = [...idCounts.entries()].filter(([, n]) => n > 1);
+  assert.deepEqual(dupIds, [], `index.html 严禁出现重复 id: ${JSON.stringify(dupIds)}`);
   assert.match(cssText, /\.insights-options-grid\s*\{/);
+  assert.match(cssText, /\.confirm-dialog p\s*\{[\s\S]*?white-space:\s*pre-wrap;/);
+  const policyHintNode = findAstNodeById(panelTemplateAst, 'policy-allow-repo-hint');
+  assert.ok(policyHintNode, '模板缺少 #policy-allow-repo-hint');
+  assert.match(collectAstText(policyHintNode), /\.claude\/tiangong\.json/);
   assert.match(cssText, /\.hint\.is-error\s*\{[\s\S]*?color:\s*var\(--danger\);/);
   assert.match(cssText, /input\.is-invalid[\s\S]*?border-color:\s*var\(--danger\);/);
 
@@ -3480,6 +3491,1132 @@ test('守护事件列表: 严格区分全量空态与筛选零结果，并提供
       assert.equal(filterAction.value, '');
       assert.equal(getEventRows().length, 1, '点击清除筛选后应立即重新渲染全量列表');
       assert.equal(sr.activeElement, filterEvent, '键盘点击清除筛选后焦点应平静移回首个筛选控件');
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.21.0 顶栏静默 1h 开关与倒计时联动 silent.enable / silent.clear 及状态广播', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-silent-'));
+  try {
+    let silentState = { active: false, untilMs: 0, setAt: 0, remainingMs: 0 };
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.21.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.21.0' },
+            silentMode: silentState,
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'silent.enable') {
+          const duration = Number(params?.durationMs) || 3600000;
+          silentState = { active: true, setAt: Date.now(), untilMs: Date.now() + duration, remainingMs: duration };
+          return silentState;
+        }
+        if (method === 'silent.clear') {
+          silentState = { active: false, setAt: 0, untilMs: 0, remainingMs: 0 };
+          return silentState;
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      const silentBtn = sr.getElementById('btn-silent-toggle');
+      const cdEl = sr.getElementById('silent-countdown');
+      assert.ok(silentBtn, '顶栏必须存在 #btn-silent-toggle');
+      assert.equal(silentBtn.textContent, '静默 1h');
+      assert.equal(silentBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(cdEl.hasAttribute('hidden'), true);
+
+      silentBtn.click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'silent.enable'));
+      await waitFor(() => silentBtn.textContent === '取消静默');
+      assert.equal(silentBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(cdEl.hasAttribute('hidden'), false);
+      assert.match(cdEl.textContent, /^\d+:\d{2}$/);
+
+      // 广播取消静默后顶栏应同步回退
+      session.panel.updateSilentMode({ active: false, untilMs: 0, setAt: 0, remainingMs: 0 });
+      assert.equal(silentBtn.textContent, '静默 1h');
+      assert.equal(cdEl.hasAttribute('hidden'), true);
+
+      // 再次激活后点击取消静默按钮调 silent.clear
+      session.panel.updateSilentMode({ active: true, untilMs: Date.now() + 1800000, setAt: Date.now(), remainingMs: 1800000 });
+      assert.equal(silentBtn.textContent, '取消静默');
+      silentBtn.click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'silent.clear'));
+      await waitFor(() => silentBtn.textContent === '静默 1h');
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.21.0 演进与记忆控制台: 收件箱共享写入原生弹窗确认、记忆库新增/归档与项目画像表格', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-evolution-'));
+  try {
+    let inboxList = [
+      {
+        id: 101,
+        createdMs: Date.now() - 60000,
+        workspaceHash: 'ws-alpha',
+        targetKind: 'hygiene_rule',
+        title: '禁止提交前残留临时调试日志',
+        rationale: '近 3 次提交前均触发调试语句拦截',
+        evidence: { signalCount: 3, files: ['src/app.ts'] },
+        draftPayload: { relativePath: '.claude/hygiene.json', id: 'no-debug-log' },
+        dedupeKey: 'k-101',
+        estimatedTokenTax: 18,
+        status: 'pending',
+        decidedMs: null
+      }
+    ];
+    let memoriesList = [
+      {
+        id: 201,
+        scope: 'project_private',
+        workspaceHash: 'ws-alpha',
+        stackTag: 'typescript',
+        sourceType: 'native',
+        category: 'pitfall',
+        title: '不要在 Mock 测试中直接触发真实网络请求',
+        guidance: '使用 callHost 桩注入模拟返回',
+        pathGlobs: ['test/*.mjs'],
+        errorSignatures: [],
+        keywords: ['mock', 'rpc'],
+        codeAnchors: [],
+        sourceEvidence: {},
+        status: 'active',
+        hitCount: 2,
+        lastHitMs: Date.now(),
+        createdMs: Date.now() - 3600000,
+        updatedMs: Date.now() - 60000
+      }
+    ];
+    let policySnap = {
+      workspaceRoot: 'D:/DemoWorkspace',
+      workspaceHash: 'ws-alpha',
+      profile: 'heavy_engineering',
+      profileSource: 'global',
+      stackTags: ['typescript'],
+      hasRepoConfig: false,
+      hasPrivateOverlay: false,
+      repoConfigPath: '.tiangong/policy.json',
+      privatePolicyPath: '',
+      deniedKeys: [],
+      relaxedKeys: [],
+      ignoredKeys: [],
+      entries: [
+        {
+          key: 'dailyReview.enabled',
+          label: '日常提交审查门禁',
+          value: true,
+          defaultValue: true,
+          source: 'global'
+        }
+      ],
+      lightModeSuggestion: {
+        shouldSuggest: true,
+        code: 'docs_only',
+        reason: '检测到当前工程偏文档与配置脚本，可切换为轻量模式减少阻断'
+      }
+    };
+
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.21.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.21.0' },
+            evolutionSummary: {
+              dbExists: true,
+              signalsTotal: 4,
+              signalsUnprocessed: 1,
+              memoriesByStatus: { active: 1, stale: 0, archived: 0 },
+              inboxByStatus: { pending: inboxList.filter((i) => i.status === 'pending').length, approved: 0, rejected: 0 },
+              exclusiveLockActive: false,
+              observedWorkspaces: [{ workspaceRoot: 'D:/DemoWorkspace', workspaceHash: 'ws-alpha', name: 'DemoWorkspace' }]
+            },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'evolution.getSummary') {
+          return {
+            dbExists: true,
+            signalsTotal: 4,
+            signalsUnprocessed: 1,
+            memoriesByStatus: { active: memoriesList.filter((m) => m.status === 'active').length, stale: 0, archived: memoriesList.filter((m) => m.status === 'archived').length },
+            inboxByStatus: { pending: inboxList.filter((i) => i.status === 'pending').length, approved: inboxList.filter((i) => i.status === 'approved').length, rejected: 0 },
+            exclusiveLockActive: false,
+            observedWorkspaces: [{ workspaceRoot: 'D:/DemoWorkspace', workspaceHash: 'ws-alpha', name: 'DemoWorkspace' }]
+          };
+        }
+        if (method === 'evolution.listInbox') {
+          return { items: inboxList };
+        }
+        if (method === 'evolution.decideProposal') {
+          if (params?.action === 'approve_shared' && params?.confirmSharedWrite !== true) {
+            return { ok: false, requiresConfirmation: true, targetPath: '.claude/hygiene.json' };
+          }
+          inboxList = inboxList.map((i) => (i.id === params?.proposalId ? { ...i, status: 'approved', decidedMs: Date.now() } : i));
+          return { ok: true };
+        }
+        if (method === 'evolution.listMemories') {
+          return { items: memoriesList };
+        }
+        if (method === 'evolution.upsertMemory') {
+          memoriesList.push({
+            id: 202,
+            scope: params.scope,
+            workspaceHash: params.workspaceHash || '',
+            stackTag: params.stackTag || '',
+            sourceType: 'native',
+            category: params.category || 'pitfall',
+            title: params.title,
+            guidance: params.guidance,
+            pathGlobs: [],
+            errorSignatures: [],
+            keywords: [],
+            codeAnchors: [],
+            sourceEvidence: {},
+            status: 'active',
+            hitCount: 0,
+            lastHitMs: null,
+            createdMs: Date.now(),
+            updatedMs: Date.now()
+          });
+          return { ok: true, id: 202 };
+        }
+        if (method === 'evolution.updateMemoryStatus') {
+          memoriesList = memoriesList.map((m) => (m.id === params.id ? { ...m, status: params.status } : m));
+          return { ok: true };
+        }
+        if (method === 'policy.getEffective') {
+          return policySnap;
+        }
+        if (method === 'policy.setProfile') {
+          policySnap = {
+            ...policySnap,
+            profile: params.profile,
+            profileSource: 'private',
+            lightModeSuggestion: { ...policySnap.lightModeSuggestion, shouldSuggest: false }
+          };
+          return policySnap;
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      assert.equal(sr.getElementById('evolution-inbox-badge').textContent, '1');
+      session.panel.selectTab('evolution');
+      await waitFor(() => sr.getElementById('evo-panel-inbox').textContent.includes('禁止提交前残留临时调试日志'));
+
+      // 筛选零结果后显示一键「清除筛选」救援按钮
+      const statusFilter = sr.getElementById('evo-inbox-status');
+      statusFilter.value = 'rejected';
+      statusFilter.dispatch('change');
+      await waitFor(() => sr.getElementById('btn-evo-reset-inbox-filter'));
+      sr.getElementById('btn-evo-reset-inbox-filter').click();
+      await waitFor(() => sr.getElementById('evo-panel-inbox').textContent.includes('禁止提交前残留临时调试日志'));
+
+      // 点击「写入仓库共享」必须先弹原生 <dialog> 展示相对路径，取消不写，确认才传 confirmSharedWrite:true
+      const shareBtn = sr.getElementById('evo-panel-inbox').querySelectorAll('button').find((b) => b.textContent === '写入仓库共享');
+      shareBtn.focus();
+      shareBtn.click();
+      const evoDlg = sr.getElementById('evo-confirm-dialog');
+      await waitFor(() => evoDlg.open === true);
+      assert.equal(sr.getElementById('evo-confirm-path').textContent, '.claude/hygiene.json');
+      sr.getElementById('evo-confirm-cancel').click();
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(session.rpcCalls.filter((c) => c.method === 'evolution.decideProposal').length, 0);
+
+      shareBtn.click();
+      await waitFor(() => evoDlg.open === true);
+      sr.getElementById('evo-confirm-ok').click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'evolution.decideProposal' && c.params.confirmSharedWrite === true));
+
+      // 切换记忆库：折叠新增表单不得预禁提交按钮，stack 时必填 stackTag
+      sr.getElementById('evo-subtab-memories').click();
+      await waitFor(() => sr.getElementById('btn-evo-toggle-add-memory'));
+      sr.getElementById('btn-evo-toggle-add-memory').click();
+      const submitMemBtn = sr.getElementById('btn-evo-submit-memory');
+      assert.equal(submitMemBtn.disabled, false, '新增记忆提交按钮绝不得预禁');
+      sr.getElementById('evo-new-mem-scope').value = 'stack';
+      sr.getElementById('evo-new-mem-title').value = 'Stack 规则测试';
+      sr.getElementById('evo-new-mem-guidance').value = '务必填写技术栈';
+      sr.getElementById('evo-add-memory-form').dispatch('submit');
+      assert.match(sr.getElementById('evo-new-mem-error').textContent, /stackTag/);
+      assert.equal(session.rpcCalls.filter((c) => c.method === 'evolution.upsertMemory').length, 0);
+
+      sr.getElementById('evo-new-mem-stack').value = 'node';
+      sr.getElementById('evo-add-memory-form').dispatch('submit');
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'evolution.upsertMemory'));
+
+      // 切换画像与策略：L4 横幅与表格 <th scope="row">
+      sr.getElementById('evo-subtab-policy').click();
+      await waitFor(() => sr.getElementById('evo-light-mode-banner'));
+      const policyRowTh = sr.getElementById('policy-effective-tbody').querySelector('th');
+      assert.equal(policyRowTh.getAttribute('scope'), 'row');
+      sr.getElementById('btn-evo-accept-light').click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'policy.setProfile' && c.params.profile === 'light_mode'));
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.21.0 设置搜索高亮/零结果清除、v5 双向绑定、运维工具条与显式通知权限申请', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-v5-settings-'));
+  try {
+    let notifRequestCount = 0;
+    const mockNotification = function MockNotification() {};
+    mockNotification.permission = 'default';
+    mockNotification.requestPermission = async () => {
+      notifRequestCount += 1;
+      mockNotification.permission = 'granted';
+      return 'granted';
+    };
+
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      extraGlobals: { Notification: mockNotification },
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.21.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.21.0' },
+            catalog: {
+              source: 'cache',
+              fetchedAt: Date.now() - 5000,
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'panel.saveSettings') {
+          const next = saveSettings(params?.patch || {}, { dataDir });
+          return { savedAt: Date.now(), settings: next };
+        }
+        if (method === 'panel.refreshModelCatalog') {
+          return {
+            source: 'remote',
+            fetchedAt: Date.now(),
+            models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+            effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+            researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+          };
+        }
+        if (method === 'panel.importSettings') {
+          const next = saveSettings(params?.settings || {}, { dataDir });
+          return { savedAt: Date.now(), settings: next };
+        }
+        if (method === 'panel.exportDiagnostics') {
+          return {
+            ok: true,
+            fileName: 'tiangong-diagnostics-test.json',
+            filePath: 'D:/tmp/tiangong-diagnostics-test.json',
+            generatedAt: Date.now(),
+            diagnostics: { schemaVersion: 1, version: '0.21.0', settingsSummary: {} }
+          };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      // 挂载期间绝不自动申请通知权限
+      assert.equal(notifRequestCount, 0);
+
+      // 1. 跨组搜索框 + <mark> 高亮 + 零结果救援清除
+      const searchInput = sr.getElementById('settings-search-input');
+      searchInput.value = '安全围栏';
+      searchInput.dispatch('input');
+      const marks = sr.getElementById('settings-form').querySelectorAll('mark.tg-search-mark');
+      assert.ok(marks.length > 0, '搜索匹配词必须用纯 DOM <mark class="tg-search-mark"> 高亮');
+      assert.equal(sr.getElementById('sec-settings-agent').hidden, false);
+
+      searchInput.value = 'zzzz-not-found-xyz';
+      searchInput.dispatch('input');
+      assert.equal(sr.getElementById('settings-search-empty').hasAttribute('hidden'), false);
+      sr.getElementById('btn-settings-search-rescue-clear').click();
+      assert.equal(searchInput.value, '');
+      assert.equal(sr.getElementById('settings-search-empty').hasAttribute('hidden'), true);
+      assert.equal(sr.getElementById('settings-form').querySelectorAll('mark.tg-search-mark').length, 0);
+
+      // 2. 仅用户点击「申请通知权限」按钮才调 Notification.requestPermission()
+      sr.getElementById('btn-request-notification-perm').click();
+      await waitFor(() => notifRequestCount === 1 && sr.getElementById('notif-permission-chip').textContent.includes('已授权'));
+      assert.match(sr.getElementById('notif-permission-chip').textContent, /已授权/);
+
+      // 3. v5 设置项双向绑定保存
+      const coldSwitchNodes = sr.querySelectorAll('#cold-model-switch-action');
+      assert.equal(coldSwitchNodes.length, 1, '全设置页必须仅存在唯一 #cold-model-switch-action');
+      let fsCursor = coldSwitchNodes[0].parentNode;
+      while (fsCursor && fsCursor.tagName !== 'FIELDSET') fsCursor = fsCursor.parentNode;
+      assert.equal(fsCursor?.id, 'fs-cache', '#cold-model-switch-action 必须位于 #fs-cache 内');
+      sr.getElementById('cold-model-switch-action').value = 'warn';
+      sr.getElementById('cold-model-switch-action').dispatch('change');
+      sr.getElementById('safety-fence-max-ask').value = '2';
+      sr.getElementById('safety-fence-max-ask').dispatch('change');
+      sr.getElementById('evo-mining-hours').value = '12';
+      sr.getElementById('evo-mining-hours').dispatch('change');
+      sr.getElementById('policy-default-profile').value = 'light_mode';
+      sr.getElementById('policy-default-profile').dispatch('change');
+      sr.getElementById('rem-idle-lead').value = '15';
+      sr.getElementById('rem-idle-lead').dispatch('change');
+
+      await waitFor(() => loadSettings({ dataDir }).modules.quotaGuard.safetyFence.maxForceAskPerTurn === 2);
+      const saved = loadSettings({ dataDir });
+      assert.equal(saved.modules.quotaGuard.cacheProtection.coldStartModelSwitchAction, 'warn');
+      assert.equal(saved.modules.quotaGuard.evolution.miningIntervalHours, 12);
+      assert.equal(saved.modules.projectPolicy.defaultProfile, 'light_mode');
+      assert.equal(saved.modules.insights.reminders.cacheIdleLeadMinutes, 15);
+
+      // 4. 运维工具条：刷新模型目录、导出脱敏诊断包、导入配置确认弹窗
+      sr.getElementById('btn-refresh-model-catalog').click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'panel.refreshModelCatalog'));
+      await waitFor(() => sr.getElementById('model-catalog-meta').textContent.includes('远端目录'));
+      assert.match(sr.getElementById('model-catalog-meta').textContent, /远端目录/);
+
+      sr.getElementById('btn-export-diagnostics').click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'panel.exportDiagnostics'));
+
+      const fileInput = sr.getElementById('import-settings-file');
+      fileInput.files = [{ name: 'backup.json', text: async () => JSON.stringify({ schemaVersion: 5, modules: { projectPolicy: { defaultProfile: 'heavy_engineering' } } }) }];
+      fileInput.dispatch('change');
+      const confirmDlg = sr.getElementById('confirm-dialog');
+      await waitFor(() => confirmDlg.open === true);
+      sr.getElementById('confirm-ok').click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'panel.importSettings' && c.params.confirmOverwrite === true));
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.21.0 服务组卡片、端口占用清理确认与洞察 CSV 公式注入防护', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-srv-export-'));
+  try {
+    const capturedBlobs = [];
+    class MockBlob {
+      constructor(parts, opts) {
+        this.content = parts.join('');
+        this.type = opts?.type || '';
+      }
+    }
+    const mockUrl = {
+      createObjectURL: (blob) => {
+        capturedBlobs.push(blob);
+        return 'blob:mock-1';
+      },
+      revokeObjectURL: () => {}
+    };
+
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      extraGlobals: { Blob: MockBlob, URL: mockUrl },
+      callHostImpl: async (method) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.21.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.21.0' },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'panel.devServersStatus') {
+          return {
+            sidecarReady: true,
+            sidecarError: '',
+            health: { id: 'tg', version: '0.21.0', pid: 100, cdp: { connected: true, attachedWindows: 1 }, launcher: null, runningCount: 0, settingsEnabled: true },
+            running: [
+              {
+                instanceKey: 'ws::web',
+                workspaceRoot: 'D:/App',
+                workspaceName: 'App',
+                name: 'web',
+                source: 'launch',
+                status: 'crashed',
+                pid: null,
+                configuredPort: 5173,
+                actualPort: null,
+                url: '',
+                error: '端口 5173 已被占用',
+                autoRestartCount: 1,
+                config: { readyCheck: { type: 'http', path: '/health' }, autoRestart: { enabled: true, maxRetries: 3 } },
+                logSeq: 1,
+                stderrCount: 1
+              }
+            ]
+          };
+        }
+        if (method === 'servers.list') {
+          return {
+            servers: [],
+            groups: { fullstack: ['api', 'web'], localOnly: ['worker'] },
+            groupSources: { fullstack: { source: 'launch.json' }, localOnly: { source: 'private' } }
+          };
+        }
+        if (method === 'servers.startGroup') {
+          return { ok: true, group: 'fullstack', order: ['api', 'web'], started: ['api', 'web'], remaining: [], failed: null };
+        }
+        if (method === 'servers.findPortOwner') {
+          return {
+            ok: true,
+            found: true,
+            port: 5173,
+            owner: { port: 5173, pid: 4321, processName: 'node.exe', commandLine: 'node vite.js', commandSummary: 'node vite.js' }
+          };
+        }
+        if (method === 'servers.killPortOwner') {
+          return { ok: true, killed: true, port: 5173, pid: 4321, retried: true };
+        }
+        if (method === 'insights.overview') {
+          return {
+            startDate: '2026-12-01',
+            endDate: '2026-12-10',
+            sessions: [
+              { conversationId: 'conv-1', title: '=CMD|calc', workspaceName: '+App', primaryModel: 'gemini-4', totalTokens: 1200 }
+            ]
+          };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      session.panel.selectTab('dev-servers');
+      await waitFor(() => sr.getElementById('ds-groups-grid').textContent.includes('fullstack'));
+      await waitFor(() => sr.getElementById('ds-groups-grid').textContent.includes('localOnly'));
+      const groupCards = sr.getElementById('ds-groups-grid').querySelectorAll('.ds-group-card');
+      const fullstackCard = groupCards.find((c) => c.textContent.includes('fullstack'));
+      const localOnlyCard = groupCards.find((c) => c.textContent.includes('localOnly'));
+      assert.ok(fullstackCard && localOnlyCard);
+      assert.equal(fullstackCard.querySelector('.srv-source-tag').textContent.includes('launch.json'), true, 'launch.json 组卡片必须展示 launch.json');
+      assert.equal(localOnlyCard.querySelector('.srv-source-tag').textContent.includes('私密'), true, 'private 组卡片必须展示 私密');
+      const beforeStatusCount = session.rpcCalls.filter((c) => c.method === 'panel.devServersStatus').length;
+      const startGroupBtn = sr.getElementById('ds-groups-grid').querySelectorAll('button').find((b) => b.textContent === '启动组');
+      startGroupBtn.click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'servers.startGroup'));
+      await waitFor(() => session.rpcCalls.filter((c) => c.method === 'panel.devServersStatus').length > beforeStatusCount);
+      await new Promise((r) => setTimeout(r, 10));
+
+      assert.match(sr.getElementById('dev-servers-tbody').textContent, /HTTP \/health/);
+      assert.match(sr.getElementById('dev-servers-tbody').textContent, /自动重启 1\/3/);
+
+      const diagBtn = sr.getElementById('dev-servers-tbody').querySelectorAll('button').find((b) => b.textContent === '排查端口');
+      diagBtn.focus();
+      diagBtn.click();
+      const confirmDlg = sr.getElementById('confirm-dialog');
+      await waitFor(() => confirmDlg.open === true);
+      assert.match(sr.getElementById('confirm-message').textContent, /4321/);
+      assert.match(sr.getElementById('confirm-message').textContent, /node\.exe/);
+      sr.getElementById('confirm-cancel').click();
+      await waitFor(() => confirmDlg.open === false);
+      assert.equal(sr.activeElement === diagBtn, true, '取消端口占用确认弹窗后必须恢复焦点至排查按钮');
+
+      diagBtn.click();
+      await waitFor(() => confirmDlg.open === true);
+      sr.getElementById('confirm-ok').click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'servers.killPortOwner' && c.params.confirmPid === 4321));
+
+      // 洞察导出 CSV 公式注入防护
+      sr.getElementById('btn-insights-export-csv').click();
+      await waitFor(() => capturedBlobs.length >= 1);
+      const csvText = capturedBlobs[0].content;
+      assert.equal(csvText.includes("'=CMD|calc"), true, 'CSV 公式前置符必须做防注入转义');
+      assert.equal(csvText.includes("'+App"), true, 'CSV + 前缀必须做防注入转义');
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.21.0 P4 演进多工作区归属、回退确认焦点、新增记忆草稿保留与角标竞态回归', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-p4-evo-'));
+  try {
+    const inboxList = [
+      {
+        id: 301,
+        createdMs: Date.now() - 60000,
+        workspaceHash: 'hash-b',
+        targetKind: 'checklist_item',
+        title: '检查空指针与边界',
+        rationale: '仓库 B 多次漏检',
+        evidence: { signalCount: 2 },
+        draftPayload: {},
+        dedupeKey: 'k-301',
+        estimatedTokenTax: 10,
+        status: 'pending',
+        decidedMs: null
+      },
+      {
+        id: 302,
+        createdMs: Date.now() - 30000,
+        workspaceHash: 'hash-a',
+        targetKind: 'memory_private',
+        title: '私有记忆升级共享测试',
+        rationale: '测试 memory_private 写入共享门禁',
+        evidence: { signalCount: 1 },
+        draftPayload: {},
+        dedupeKey: 'k-302',
+        estimatedTokenTax: 8,
+        status: 'pending',
+        decidedMs: null
+      }
+    ];
+    let memoriesList = [
+      {
+        id: 401,
+        scope: 'project_private',
+        workspaceHash: 'hash-a',
+        stackTag: 'ts',
+        sourceType: 'native',
+        category: 'pitfall',
+        title: '记忆 Alpha',
+        guidance: '指引 Alpha',
+        pathGlobs: [],
+        errorSignatures: [],
+        keywords: ['alpha'],
+        codeAnchors: [],
+        sourceEvidence: {},
+        status: 'active',
+        hitCount: 0,
+        lastHitMs: null,
+        createdMs: Date.now(),
+        updatedMs: Date.now()
+      },
+      {
+        id: 402,
+        scope: 'global',
+        workspaceHash: '',
+        stackTag: '',
+        sourceType: 'native',
+        category: 'pitfall',
+        title: '记忆 Beta',
+        guidance: '指引 Beta',
+        pathGlobs: [],
+        errorSignatures: [],
+        keywords: ['beta'],
+        codeAnchors: [],
+        sourceEvidence: {},
+        status: 'archived',
+        hitCount: 0,
+        lastHitMs: null,
+        createdMs: Date.now(),
+        updatedMs: Date.now()
+      }
+    ];
+    let upsertShouldFail = true;
+    let listInboxCount = 0;
+
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.21.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.21.0' },
+            evolutionSummary: {
+              dbExists: true,
+              signalsTotal: 2,
+              signalsUnprocessed: 0,
+              memoriesByStatus: { active: 1, stale: 0, archived: 1 },
+              inboxByStatus: { pending: 2, approved: 0, rejected: 0 },
+              exclusiveLockActive: false,
+              observedWorkspaces: [
+                { workspaceRoot: 'D:/WS-A', workspaceHash: 'hash-a', name: 'WS-A' },
+                { workspaceRoot: 'D:/WS-B', workspaceHash: 'hash-b', name: 'WS-B' }
+              ]
+            },
+            catalog: {
+              source: 'ls',
+              fetchedAt: Date.now(),
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'evolution.getSummary') {
+          return {
+            dbExists: true,
+            signalsTotal: 2,
+            signalsUnprocessed: 0,
+            memoriesByStatus: { active: 1, stale: 0, archived: 1 },
+            inboxByStatus: { pending: 2, approved: 0, rejected: 0 },
+            exclusiveLockActive: false,
+            observedWorkspaces: [
+              { workspaceRoot: 'D:/WS-A', workspaceHash: 'hash-a', name: 'WS-A' },
+              { workspaceRoot: 'D:/WS-B', workspaceHash: 'hash-b', name: 'WS-B' }
+            ]
+          };
+        }
+        if (method === 'evolution.listInbox') {
+          listInboxCount += 1;
+          return { items: inboxList };
+        }
+        if (method === 'evolution.decideProposal') {
+          if (params?.confirmSharedWrite !== true) {
+            return {
+              ok: false,
+              requiresConfirmation: true,
+              targetPath: params?.proposalId === 301 ? 'docs/review-checklist.md' : '.claude/tiangong-memory.json'
+            };
+          }
+          return { ok: true };
+        }
+        if (method === 'evolution.listMemories') {
+          return { items: memoriesList };
+        }
+        if (method === 'evolution.upsertMemory') {
+          if (upsertShouldFail) {
+            upsertShouldFail = false;
+            throw new Error('EXCLUSIVE_LOCK: 挖掘器正在写入');
+          }
+          return { ok: true, id: 403 };
+        }
+        if (method === 'evolution.runMiningNow') {
+          return { ok: true };
+        }
+        if (method === 'policy.getEffective') {
+          return {
+            workspaceRoot: params?.workspaceRoot || 'D:/WS-A',
+            workspaceHash: 'hash-a',
+            profile: 'heavy_engineering',
+            profileSource: 'repo',
+            stackTags: ['ts'],
+            hasRepoConfig: true,
+            hasPrivateOverlay: false,
+            repoConfigPath: '.claude/tiangong.json',
+            privatePolicyPath: 'policy.json',
+            deniedKeys: [],
+            relaxedKeys: [],
+            ignoredKeys: [],
+            entries: [
+              {
+                key: 'dailyReview.enabled',
+                label: '日常提交审查门禁',
+                value: true,
+                defaultValue: true,
+                source: 'repo'
+              }
+            ],
+            lightModeSuggestion: { shouldSuggest: false, reason: '' }
+          };
+        }
+        if (method === 'policy.setProfile') {
+          return {
+            workspaceRoot: params?.workspaceRoot || 'D:/WS-A',
+            workspaceHash: 'hash-a',
+            profile: 'heavy_engineering',
+            profileSource: 'repo',
+            stackTags: ['ts'],
+            hasRepoConfig: true,
+            hasPrivateOverlay: true,
+            repoConfigPath: '.claude/tiangong.json',
+            privatePolicyPath: 'policy.json',
+            deniedKeys: [],
+            relaxedKeys: [],
+            ignoredKeys: [],
+            entries: [
+              {
+                key: 'dailyReview.enabled',
+                label: '日常提交审查门禁',
+                value: true,
+                defaultValue: true,
+                source: 'repo'
+              }
+            ],
+            lightModeSuggestion: { shouldSuggest: false, reason: '' }
+          };
+        }
+        if (method === 'insights.overview') {
+          return {
+            startDate: '2026-12-01',
+            endDate: '2026-12-10',
+            workspaces: [],
+            sessions: [],
+            daily: []
+          };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      // 1. Minor-6: model catalog sourceMap 支持 ls / redux
+      assert.match(sr.getElementById('model-catalog-meta').textContent, /本地宿主实采/);
+
+      // 2. Major-5: 未切入 evolution 页时收到 nested summary 广播应更新主导航角标
+      session.panel.selectTab('insights');
+      session.panel.notifyEvolutionUpdated({
+        action: 'runMiningNow',
+        summary: {
+          dbExists: true,
+          signalsTotal: 5,
+          signalsUnprocessed: 1,
+          memoriesByStatus: { active: 1, stale: 0, archived: 1 },
+          inboxByStatus: { pending: 3, approved: 0, rejected: 0 },
+          exclusiveLockActive: false,
+          observedWorkspaces: [
+            { workspaceRoot: 'D:/WS-A', workspaceHash: 'hash-a', name: 'WS-A' },
+            { workspaceRoot: 'D:/WS-B', workspaceHash: 'hash-b', name: 'WS-B' }
+          ]
+        }
+      });
+      assert.equal(sr.getElementById('evolution-inbox-badge').textContent, '3');
+
+      // 3. 切入 evolution 页点顶部 #btn-refresh 应触发刷新演进视图
+      session.panel.selectTab('evolution');
+      await waitFor(() => sr.getElementById('evo-panel-inbox').textContent.includes('检查空指针与边界'));
+      const beforeRefreshInboxCalls = listInboxCount;
+      sr.getElementById('btn-refresh').click();
+      await waitFor(() => listInboxCount > beforeRefreshInboxCalls);
+
+      // 4. Minor-3: 全部观察工作区下点「立即挖掘」不回落到首个工作区
+      sr.getElementById('btn-evo-mine-now').click();
+      const mineCall = await waitFor(() => session.rpcCalls.find((c) => c.method === 'evolution.runMiningNow'));
+      assert.equal(mineCall.params.workspaceRoot, undefined, '全部观察工作区下 runMiningNow 不得误传首个工作区路径');
+
+      // 5. Critical-3: 多工作区「全部观察工作区」审批 hash-b 的 checklist_item -> workspaceRoot 必须为 D:/WS-B 且路径为 docs/review-checklist.md
+      const cardB = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="301"]');
+      const shareBtnB = cardB.querySelector('[data-evo-action="approve_shared"]');
+      shareBtnB.focus();
+      shareBtnB.click();
+      const evoDlg = sr.getElementById('evo-confirm-dialog');
+      await waitFor(() => evoDlg.open === true);
+      assert.equal(sr.getElementById('evo-confirm-path').textContent, 'docs/review-checklist.md');
+      sr.getElementById('evo-confirm-ok').click();
+      const decideB = await waitFor(() =>
+        session.rpcCalls.find((c) => c.method === 'evolution.decideProposal' && c.params.proposalId === 301 && c.params.confirmSharedWrite === true)
+      );
+      assert.equal(decideB.params.workspaceRoot, 'D:/WS-B', '不得错写入首个工作区 D:/WS-A');
+
+      // 6. Critical-3: memory_private + approve_shared 必须预弹确认；回退确认取消不丢焦点
+      const cardA = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="302"]');
+      const shareBtnA = cardA.querySelector('[data-evo-action="approve_shared"]');
+      shareBtnA.click();
+      await waitFor(() => evoDlg.open === true);
+      assert.equal(sr.getElementById('evo-confirm-path').textContent, '.claude/tiangong-memory.json');
+      sr.getElementById('evo-confirm-cancel').click();
+      await waitFor(() => evoDlg.open === false);
+
+      // 回退分支：对 checklist_item 点 approve_private，后端返回 requiresConfirmation: true，取消后归还焦点
+      const privBtnB = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="301"]').querySelector('[data-evo-action="approve_private"]');
+      privBtnB.focus();
+      privBtnB.click();
+      await waitFor(() => evoDlg.open === true);
+      assert.equal(sr.getElementById('evo-confirm-path').textContent, 'docs/review-checklist.md');
+      sr.getElementById('evo-confirm-cancel').click();
+      await waitFor(() => evoDlg.open === false);
+      await waitFor(() => {
+        const restored = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="301"]').querySelector('[data-evo-action="approve_private"]');
+        return sr.activeElement === restored;
+      });
+
+      // 7. Minor-4 & Major-4: 记忆库过滤计数取可见条数，且新增记忆提交失败保留输入草稿
+      sr.getElementById('evo-subtab-memories').click();
+      await waitFor(() => sr.getElementById('evo-panel-memories').textContent.includes('记忆 Alpha'));
+      const statusFilter = sr.getElementById('evo-mem-status');
+      statusFilter.value = 'active';
+      statusFilter.dispatch('change');
+      await waitFor(() => sr.getElementById('evo-panel-memories').textContent.includes('共 1 条记忆'));
+
+      sr.getElementById('btn-evo-toggle-add-memory').click();
+      const titleInput = sr.getElementById('evo-new-mem-title');
+      const guidanceInput = sr.getElementById('evo-new-mem-guidance');
+      titleInput.value = '草稿标题保护测试';
+      titleInput.dispatch('input');
+      guidanceInput.value = '提交失败时不得丢失该长指引内容';
+      guidanceInput.dispatch('input');
+      sr.getElementById('evo-add-memory-form').dispatch('submit');
+      await waitFor(() => !sr.getElementById('evo-new-mem-error').hasAttribute('hidden'));
+      assert.match(sr.getElementById('evo-new-mem-error').textContent, /EXCLUSIVE_LOCK/);
+      assert.equal(sr.getElementById('evo-new-mem-title').value, '草稿标题保护测试');
+      assert.equal(sr.getElementById('evo-new-mem-guidance').value, '提交失败时不得丢失该长指引内容');
+
+      // 失败后重试提交成功，表单收起且草稿清零
+      sr.getElementById('evo-add-memory-form').dispatch('submit');
+      await waitFor(() => !sr.getElementById('evo-add-memory-form'));
+      sr.getElementById('btn-evo-toggle-add-memory').click();
+      assert.equal(sr.getElementById('evo-new-mem-title').value, '');
+      assert.equal(sr.getElementById('evo-new-mem-guidance').value, '');
+
+      // 8. Minor-2: 仓库 .claude/tiangong.json 锁定画像时切换偏好，必须明确提示由仓库优先锁定并标红
+      sr.getElementById('evo-subtab-policy').click();
+      await waitFor(() => sr.getElementById('btn-evo-profile-light'));
+      sr.getElementById('btn-evo-profile-light').click();
+      await waitFor(() => session.rpcCalls.some((c) => c.method === 'policy.setProfile' && c.params.profile === 'light_mode'));
+      await waitFor(() => sr.getElementById('save-status').textContent.includes('仓库 .claude/tiangong.json'));
+      const statusEl = sr.getElementById('save-status');
+      assert.equal(statusEl.classList.contains('is-error'), true, '仓库锁定画像时状态栏必须标记 is-error');
+      assert.equal(
+        statusEl.textContent,
+        '已保存本机私有偏好，但当前生效画像仍由仓库 .claude/tiangong.json（重工程模式（heavy_engineering））优先锁定'
+      );
+      assert.equal(sr.getElementById('btn-evo-profile-heavy').classList.contains('is-active'), true);
+      assert.equal(sr.getElementById('btn-evo-profile-light').classList.contains('is-active'), false);
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('v0.21.0 P4 真实契约导出脱敏、导入防抖竞态与主导航 ArrowRight DOM 顺序回归', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-p4-app-'));
+  try {
+    const initial = loadSettings({ dataDir });
+    initial.modules.insights.accountEmailPrivacy = 'mask';
+    saveSettings(initial, { dataDir });
+
+    const capturedBlobs = [];
+    class MockBlob {
+      constructor(parts, opts) {
+        this.content = parts.join('');
+        this.type = opts?.type || '';
+      }
+    }
+    const mockUrl = {
+      createObjectURL: (blob) => {
+        capturedBlobs.push(blob);
+        return `blob:mock-${capturedBlobs.length}`;
+      },
+      revokeObjectURL: () => {}
+    };
+
+    const callOrder = [];
+    const session = await mountPanelInMockSandbox({
+      initialSettings: initial,
+      extraGlobals: { Blob: MockBlob, URL: mockUrl },
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.21.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.21.0' },
+            catalog: {
+              source: 'redux',
+              fetchedAt: Date.now(),
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'panel.saveSettings') {
+          callOrder.push('saveSettings');
+          const next = saveSettings(params?.patch || {}, { dataDir });
+          return { savedAt: Date.now(), settings: next };
+        }
+        if (method === 'panel.importSettings') {
+          callOrder.push('importSettings');
+          const next = saveSettings(params?.settings || {}, { dataDir });
+          return { savedAt: Date.now(), settings: next };
+        }
+        if (method === 'insights.overview') {
+          return {
+            startDate: '2026-12-01',
+            endDate: '2026-12-10',
+            sessions: [
+              {
+                conversationId: 'conv-real-1',
+                title: '=CMD|calc',
+                workspaceName: '+App',
+                model: 'gemini-4-pro',
+                totalInputTokens: 1000,
+                outputTokens: 250,
+                latestCtxTokens: 4096,
+                cacheHitRatePct: 85.2,
+                unexpectedDrops: 1,
+                estimatedCostUsd: 0.42,
+                lastActiveMs: 1765000000000
+              }
+            ]
+          };
+        }
+        if (method === 'panel.getQuotaHistory') {
+          return {
+            available: true,
+            accounts: ['alice@example.com', 'bob@example.com'],
+            usageRhythm: {
+              'alice@example.com::gemini': {
+                available: true,
+                dailyActiveHours: 4.5,
+                activeDays: 10,
+                observedDays: 14,
+                windowDays: 14
+              },
+              'bob@example.com::3p': {
+                available: true,
+                dailyActiveHours: 2.0,
+                activeDays: 5,
+                observedDays: 14,
+                windowDays: 14
+              }
+            },
+            cycles: [
+              {
+                cycleKey: 'alice@example.com::gemini_5h@1765000000',
+                id: 'alice@example.com::gemini_5h',
+                accountEmail: 'alice@example.com',
+                poolKey: 'gemini',
+                poolLabel: 'Gemini',
+                window: '5h',
+                active: true,
+                remainingPct: 60,
+                usedPct: 40,
+                cycleStartMs: 1764982000000,
+                resetTimeMs: 1765018000000,
+                observedCostUsd: 0.1234,
+                observedTokens: 8888,
+                observedRequests: 12
+              }
+            ]
+          };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      assert.match(sr.getElementById('model-catalog-meta').textContent, /宿主界面探测/);
+
+      // 1. Major-7: 主导航键盘 ArrowRight 严格按 index.html DOM 顺序遍历
+      const tabInsights = sr.getElementById('tab-insights');
+      tabInsights.focus();
+      const expectedOrder = ['tab-evolution', 'tab-dev-servers', 'tab-guard', 'tab-services', 'tab-settings'];
+      let currentTabEl = tabInsights;
+      for (const expectedId of expectedOrder) {
+        currentTabEl.dispatch('keydown', { key: 'ArrowRight', preventDefault() {} });
+        currentTabEl = sr.getElementById(expectedId);
+        assert.equal(currentTabEl.getAttribute('aria-selected'), 'true', `ArrowRight 后应激活 #${expectedId}`);
+        assert.equal(sr.activeElement === currentTabEl, true, `ArrowRight 后焦点应落在 #${expectedId}`);
+      }
+
+      // 2. Major-1: 真实 OverviewSessionCard + QuotaCycleItem CSV/JSON 导出及脱敏
+      sr.getElementById('btn-insights-export-csv').click();
+      await waitFor(() => capturedBlobs.length >= 1);
+      const insightCsv = capturedBlobs[0].content;
+      assert.equal(insightCsv.includes("'=CMD|calc"), true);
+      assert.equal(insightCsv.includes("'+App"), true);
+      assert.equal(insightCsv.includes('gemini-4-pro'), true);
+      assert.equal(insightCsv.includes('1250'), true);
+      assert.equal(insightCsv.includes('4096'), true);
+      assert.equal(insightCsv.includes(new Date(1765000000000).toISOString()), true);
+
+      sr.getElementById('btn-quota-export-csv').click();
+      await waitFor(() => capturedBlobs.length >= 2);
+      const quotaCsv = capturedBlobs[1].content;
+      assert.equal(quotaCsv.includes('8888'), true);
+      assert.equal(quotaCsv.includes('12'), true);
+      assert.equal(quotaCsv.includes('40.0'), true);
+      assert.equal(quotaCsv.includes('alice@example.com'), false, 'accountEmailPrivacy=mask 时 CSV 严禁泄露明文邮箱');
+      assert.equal(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(quotaCsv), false, 'accountEmailPrivacy=mask 时 CSV 不得含邮箱地址');
+
+      sr.getElementById('btn-quota-export-json').click();
+      await waitFor(() => capturedBlobs.length >= 3);
+      const quotaJson = capturedBlobs[2].content;
+      assert.equal(quotaJson.includes('alice@example.com'), false, 'accountEmailPrivacy=mask 时 JSON 严禁泄露明文邮箱');
+      assert.equal(quotaJson.includes('bob@example.com'), false, 'accountEmailPrivacy=mask 时 JSON 严禁泄露 usageRhythm 明文邮箱');
+      assert.equal(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/.test(quotaJson), false, 'accountEmailPrivacy=mask 时 JSON 不得含邮箱地址');
+      const parsedQuotaJson = JSON.parse(quotaJson);
+      assert.equal(Object.keys(parsedQuotaJson.usageRhythm).length, 2, '脱敏后应保留全部 2 个 usageRhythm 键且互不碰撞');
+
+      // 3. Major-6: 250ms 防抖保存尚未落盘时导入配置，必须取消防抖且不被旧脏值写回覆盖
+      const coldCtxInput = sr.getElementById('cold-ctx-k');
+      coldCtxInput.value = '222';
+      coldCtxInput.dispatch('input');
+      await new Promise((r) => setTimeout(r, 40));
+
+      const fileInput = sr.getElementById('import-settings-file');
+      fileInput.files = [{
+        name: 'imported.json',
+        text: async () => JSON.stringify({
+          schemaVersion: 5,
+          modules: {
+            quotaGuard: { cacheProtection: { coldStartMinCtxTokens: 99000 } },
+            projectPolicy: { defaultProfile: 'light_mode' }
+          }
+        })
+      }];
+      fileInput.dispatch('change');
+      const confirmDlg = sr.getElementById('confirm-dialog');
+      await waitFor(() => confirmDlg.open === true);
+      sr.getElementById('confirm-ok').click();
+      await waitFor(() => callOrder.includes('importSettings'));
+      await new Promise((r) => setTimeout(r, 420));
+
+      assert.equal(callOrder.includes('saveSettings'), false, '被导入抢占的防抖保存必须被取消');
+      const finalSaved = loadSettings({ dataDir });
+      assert.equal(finalSaved.modules.quotaGuard.cacheProtection.coldStartMinCtxTokens, 99000);
+      assert.equal(finalSaved.modules.projectPolicy.defaultProfile, 'light_mode');
     } finally {
       session.panel.unmount();
     }

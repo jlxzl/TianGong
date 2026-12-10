@@ -6,23 +6,63 @@
  * - 双向 RPC 路由至本地 supervisor 与配置引擎，并主动向所有已挂载窗口推送实时状态与日志事件
  */
 
-import { existsSync, readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { userInfo } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { readQuotaCycleDetail, readQuotaHistory, readQuotaSamples } from '../core/antigravity-db.mjs';
 import { readCacheStats, scanCacheTelemetryOnce } from '../core/cache-monitor.mjs';
 import { queryInsightsOverview, scanContextLedgerOnce } from '../core/context-ledger.mjs';
 import { clearEvents, readEvents } from '../core/events.mjs';
+import {
+  INBOX_STATUSES,
+  INBOX_TARGET_KINDS,
+  MAX_FULL_GUIDANCE_CHARS,
+  MAX_MEMORY_TITLE_CHARS,
+  MAX_STACK_TAG_LEN,
+  MEMORY_SCOPES,
+  MEMORY_STATUSES,
+  PROJECT_PROFILES
+} from '../core/evolution-contract.mjs';
+import {
+  applyInboxProposalDecision,
+  auditMemoryAnchors,
+  runDeterministicMining
+} from '../core/evolution-engine.mjs';
+import {
+  checkExclusiveLockSkip,
+  getEvolutionSummary,
+  getMemoryIndexPath,
+  isExclusiveLockActive,
+  listInboxProposals,
+  listProjectMemories,
+  mergePendingSignalsFile,
+  readMemoryIndex,
+  rebuildMemoryIndex,
+  updateMemoryStatus,
+  upsertProjectMemory
+} from '../core/evolution-store.mjs';
 import { readSessionFleetAsync } from '../core/fleet-view.mjs';
 import { getByokStateJsonPath, recordByokStateJsonFile } from '../core/host-byok.mjs';
 import { detectHostHideAccountEmail } from '../core/host-privacy.mjs';
+import { syncLegacyMemoriesForWorkspace } from '../core/legacy-memory-bridge.mjs';
 import {
   EFFORT_LABELS,
   MODEL_CATALOG,
-  RESEARCH_SUBAGENT_MODELS
+  RESEARCH_SUBAGENT_MODELS,
+  getEffectiveCatalogInfo
 } from '../core/models.mjs';
 import { buildPluginContextTaxReport, scanPrefixFingerprintsOnce } from '../core/prefix-fingerprint.mjs';
 import { readPricingCache, refreshPricingCache } from '../core/pricing-store.mjs';
+import { redactSensitiveObject } from '../core/privacy-redact.mjs';
+import {
+  evaluateLightModeSuggestion,
+  getPrivatePolicyPath,
+  getRepoPolicyPath,
+  resolveEffectivePolicy,
+  savePrivatePolicyOverlay
+} from '../core/project-policy.mjs';
 import { recordByokStateInStore } from '../core/quota-store.mjs';
 import { readRoutingStats, resetRoutingStats } from '../core/routing-stats.mjs';
 import { buildCapabilitiesSnapshot, buildServicesSnapshot } from '../core/runtime-overview.mjs';
@@ -40,9 +80,11 @@ import {
   readSessionStepDetail
 } from '../core/session-detail.mjs';
 import {
+  DEFAULT_SETTINGS,
   getPluginDataDir,
   loadSettings,
   resetSettings,
+  sanitizeSettings,
   saveSettings
 } from '../core/settings.mjs';
 import {
@@ -54,10 +96,17 @@ import {
   runUpdateCheck,
   runUpdateInstall
 } from '../core/updater.mjs';
+import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from '../core/workspace-key.mjs';
 import {
   deleteServerConfig,
+  saveServerGroups,
   upsertServerConfig
 } from '../modules/dev-servers/config.mjs';
+import {
+  clearSilentMode,
+  enableSilentMode,
+  getSilentModeState
+} from '../modules/quota-guard/helpers.mjs';
 import {
   configureLaunchers,
   getLauncherStatus,
@@ -69,6 +118,8 @@ import {
   verifyRelaunchStarted
 } from './cdp-launcher.mjs';
 import {
+  executeKillPortOwner,
+  lookupPortOwner,
   openConfigFile,
   openExternalUrlInBrowser,
   openUrlInBrowser
@@ -76,13 +127,181 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.20.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.21.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
 const DEFAULT_POLL_INTERVAL_MS = 3500;
 const DEFAULT_CDP_CMD_TIMEOUT_MS = 5000;
 const MAX_RPC_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_IMPORT_SETTINGS_BYTES = 256 * 1024;
+const DEFAULT_SILENT_DURATION_MS = 3600_000;
+const FORBIDDEN_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const VALID_MEMORY_SCOPES_SET = new Set(MEMORY_SCOPES);
+const VALID_MEMORY_STATUSES_SET = new Set(MEMORY_STATUSES);
+const VALID_INBOX_STATUSES_SET = new Set(INBOX_STATUSES);
+const VALID_INBOX_TARGET_KINDS_SET = new Set(INBOX_TARGET_KINDS);
+const VALID_PROJECT_PROFILES_SET = new Set(PROJECT_PROFILES);
+
+const REPO_WRITE_PATHS_BY_EFFECTIVE_KIND = Object.freeze({
+  hygiene_rule: '.claude/hygiene.json',
+  checklist_item: 'docs/review-checklist.md',
+  memory_shared: '.claude/tiangong-memory.json'
+});
+
+const MEMORY_INDEX_TARGET_KINDS = new Set([
+  'memory_private',
+  'memory_shared',
+  'memory_stack',
+  'memory_global',
+  'stale_cleanup'
+]);
+
+const POLICY_KEY_LABELS = Object.freeze({
+  enabled: '启用天工全局守卫与增强',
+  'autoUpdate.autoCheckOnStart': '启动时自动检查更新',
+  'autoUpdate.autoInstallOnIdle': '空闲时自动热更新',
+  'autoUpdate.checkIntervalHours': '更新检查周期（小时）',
+  'autoUpdate.repository': '更新源仓库',
+  'quotaGuard.enabled': '启用配额与行为守卫总开关',
+  'quota.enabled': '启用 Gemini 低配额自动收尾',
+  'quota.freshnessMinutes': '额度采样新鲜度上限（分钟）',
+  'quota.singleSession5hWindDownPct': '单会话 5h 强收尾阈值（%）',
+  'quota.swarm5hSoftFreezePct': '多代理 5h 软冻结阈值（%）',
+  'quota.swarm5hHardWindDownPct': '多代理 5h 强收尾阈值（%）',
+  'quota.weeklySoftFreezePct': '多代理周限额软冻结阈值（%）',
+  'quota.weeklyWindDownPct': '周限额强收尾阈值（%）',
+  'quota.blockThirdPartyPool': '禁止 Swarm 切往 3P 池',
+  'cacheProtection.coldStartBreakerEnabled': '启用首轮冷启动熔断闸',
+  'cacheProtection.coldStartMinCtxTokens': '冷启动上下文阈值（tokens）',
+  'cacheProtection.coldStartIdleMinutes': '闲置缓存过期线（分钟）',
+  'cacheProtection.coldStartModelSwitchAction': '冷启动切模型触发动作',
+  'cacheProtection.coldStartIdleAction': '冷启动超时闲置触发动作',
+  'cacheProtection.exemptAutomationColdStart': '豁免定时自动化冷启动',
+  'cacheProtection.blockDuplicateSameModelSwitch': '禁止同模型重复切换',
+  'cacheProtection.blockLargeCtxModelSwitch': '禁止大上下文原地切换模型',
+  'cacheProtection.largeCtxSwitchThresholdTokens': '大上下文原地切换阈值（tokens）',
+  'cacheProtection.largeCtxSwitchAction': '大上下文切模型触发动作',
+  'modelRouting.requireExplicitSwarmModel': 'swarm add 强制显式声明模型',
+  'modelRouting.autoFillModelByRoleName': '漏填模型按角色名自动补填',
+  'modelRouting.enforceMonitorModel': '强制锁定 monitor 模型',
+  'modelRouting.enforceResearchSubagentFlash': '只读子代理自动降档',
+  'modelRouting.researchSubagentModel': 'research 子代理目标模型',
+  'modelRouting.readOnlySubagentTypes': '只读子代理类型白名单',
+  'modelRouting.roles.l1Core': 'L1 攻坚默认模型',
+  'modelRouting.roles.codeReviewer': '代码审查员默认模型',
+  'modelRouting.roles.visualReviewer': '视觉审查员默认模型',
+  'modelRouting.roles.l2Worker': 'L2 实施默认模型',
+  'modelRouting.roles.fixer': '修复员默认模型',
+  'modelRouting.roles.monitor': '看门狗默认模型',
+  'swarmWorkflow.requireBlueprintGate': 'Swarm 启用 5 段施工蓝图门禁',
+  'swarmWorkflow.autoReviewLoopEnabled': 'Swarm 启用独立审改闭环',
+  'swarmWorkflow.stopGateRequireReview': 'Stop 未审查兜底门禁',
+  'swarmWorkflow.escalationRetryLimit': '同根因升级 L1 轮次上限',
+  'swarmWorkflow.planDriftReminderEnabled': '启用 plan.json 漂移提醒',
+  'swarmWorkflow.planDriftMinMissingWorkers': 'plan.json 漏录提醒阈值',
+  'liveVerification.enabled': '启用实机流程验证护卫',
+  'liveVerification.stopGateEnabled': 'Stop 实机验证防偷懒门禁',
+  'dailyReview.enabled': '启用日常代码审查护卫',
+  'dailyReview.commitGateEnabled': 'git commit 提交前独立审查硬闸',
+  'dailyReview.stopGateEnabled': 'Stop 最终收尾独立审查门禁',
+  'dailyReview.minSubstantiveFiles': '日常审查实质文件数阈值',
+  'dailyReview.minChangedLines': '日常审查改动行数阈值',
+  'dailyReview.maxInterceptsPerBatch': '同批次最大拦截次数',
+  'uiCraft.enabled': '启用前端交互工艺护卫',
+  'uiCraft.autoInjectEnabled': 'UI Craft 双信号自动唤醒',
+  'uiCraft.staticAuditEnabled': '审查出口前端静态扫描并轨',
+  'sculta3d.enabled': '启用 Sculta 3D 建模自触发',
+  'sculta3d.autoInjectEnabled': 'Sculta 3D 双信号自动唤醒',
+  'repoHygiene.enabled': '启用通用仓库卫生审计',
+  'repoHygiene.commitGateEnabled': '提交前拦截高置信卫生硬伤',
+  'repoHygiene.reviewAttachEnabled': '日常审查附带仓库卫生线索',
+  'repoHygiene.blockPersonalPaths': '个人绝对路径拦截策略',
+  'repoHygiene.maxRuleWarnBytes': '常驻规则警告阈值（字节）',
+  'repoHygiene.maxRuleBlockBytes': '常驻规则阻断阈值（字节）',
+  'repoHygiene.maxInterceptsPerBatch': '提交卫生拦截防死锁上限',
+  'sessionRelay.enabled': '启用长任务阶段自动接力',
+  'sessionRelay.ctxThresholdTokens': '预防换棒上下文水位（tokens）',
+  'sessionRelay.finalItemMaxCtxTokens': '末项质量保护上限（tokens）',
+  'sessionRelay.maxCompactions': '被动压缩换棒阈值',
+  'sessionRelay.maxWorkers': '单会话业务 Worker 上限',
+  'sessionRelay.maxHops': '最大连续自动接力棒数',
+  'sessionRelay.confirmRunningTimeoutSec': '接力确认超时（秒）',
+  'evolution.enabled': '启用主动演进与跨端记忆',
+  'evolution.frictionCollectionEnabled': '启用后台摩擦信号采集',
+  'evolution.memoryRecallEnabled': '启用对话前记忆召回注入',
+  'evolution.memoryRecallMaxChars': '单条记忆召回最大字符数',
+  'evolution.memoryRecallMaxPerTurn': '每轮记忆召回最大条数',
+  'evolution.miningIntervalHours': '确定性挖掘周期（小时）',
+  'evolution.inboxSoftCap': '演进收件箱待审批软上限',
+  'safetyFence.enabled': '启用事中安全围栏',
+  'safetyFence.maxForceAskPerTurn': '单轮最多强制确认次数',
+  'projectPolicy.enabled': '启用四层项目策略引擎',
+  'projectPolicy.defaultProfile': '默认项目画像',
+  'projectPolicy.allowRepoOverride': '允许仓库共享配置覆盖白名单',
+  'devServers.enabled': '启用开发服务器托管模块',
+  'devServers.overviewPanelEnabled': '会话概览挂载服务器区块',
+  'devServers.agentToolsEnabled': '允许 Agent 调用 dev_server 工具',
+  'devServers.autoEnableCdp': '自动修补 CDP 调试端口',
+  'devServers.autoDetectEnabled': '自动探测工作区候选服务',
+  'devServers.stopOnHostExit': '宿主退出时清理托管服务',
+  'devServers.maxLogLines': '单服务日志缓冲上限（行）',
+  'devServers.readyTimeoutSec': '服务就绪等待超时（秒）',
+  'devServers.showOtherWorkspaces': '显示其他工作区运行中服务',
+  'insights.enabled': '启用跨会话洞察与账本',
+  'insights.sessionTabsEnabled': '挂载会话三 Tab 栏',
+  'insights.resetTabOnConversationChange': '切换会话重置为对话 Tab',
+  'insights.fleetTabVisibility': '会话编队 Tab 可见性',
+  'insights.defaultOverviewRange': '总览默认时间范围',
+  'insights.defaultTimelineGranularity': '时间线默认粒度',
+  'insights.defaultTimelineMode': '时间线默认视图模式',
+  'insights.contextPlacement': '上下文视图显示位置',
+  'insights.overviewAutoSteps': '自动切换总览步数阈值',
+  'insights.defaultDeltaBase': '上下文增量对比基准',
+  'insights.defaultToolSort': '工具调用默认排序',
+  'insights.defaultFileSort': '文件活动默认排序',
+  'insights.contextJumpEnabled': '显示直跳上下文快捷按钮',
+  'insights.contextModalShortcut': '居中上下文浮层快捷键',
+  'insights.accountEmailPrivacy': '账号邮箱隐私显示',
+  'insights.numberFormat': '数字显示格式',
+  'reminders.titleBadgeEnabled': '启用标题栏未读提醒角标',
+  'reminders.systemNotificationEnabled': '启用热缓存闲置系统通知',
+  'reminders.cacheIdleLeadMinutes': '热缓存闲置提前提醒（分钟）',
+  'reminders.cooldownSec': '轻提醒防打扰冷却（秒）'
+});
+
+const POLICY_PRIORITY_KEYS = [
+  'dailyReview.enabled',
+  'dailyReview.commitGateEnabled',
+  'dailyReview.stopGateEnabled',
+  'dailyReview.minSubstantiveFiles',
+  'dailyReview.minChangedLines',
+  'liveVerification.enabled',
+  'liveVerification.stopGateEnabled',
+  'swarmWorkflow.requireBlueprintGate',
+  'swarmWorkflow.autoReviewLoopEnabled',
+  'swarmWorkflow.stopGateRequireReview',
+  'uiCraft.autoInjectEnabled',
+  'sculta3d.autoInjectEnabled',
+  'repoHygiene.enabled',
+  'repoHygiene.commitGateEnabled',
+  'repoHygiene.reviewAttachEnabled',
+  'safetyFence.enabled',
+  'safetyFence.maxForceAskPerTurn',
+  'quota.blockThirdPartyPool',
+  'evolution.enabled',
+  'evolution.memoryRecallEnabled'
+];
+
+const SENSITIVE_DIAG_KEY_RE = /^(?:authorization|cookie|set-cookie|password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|x-api-key|client[_-]?secret|private[_-]?key)$/i;
+const DIAG_EXTRA_REDACT_RULES = [
+  [/(\b(?:Bearer|Basic)\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1<REDACTED>'],
+  [/(\b(?:x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|secret|password|passwd|cookie)\s*[:=]\s*["']?)[^\s"',;}\]]{8,}/gi, '$1<REDACTED>'],
+  [/(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi, '$1<REDACTED>@'],
+  [/(?<![A-Za-z0-9_-])(?:sk-ant-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,})(?![A-Za-z0-9_-])/g, '<REDACTED_SECRET>'],
+  [/(?<![A-Za-z0-9_])[A-Za-z]:(?:\\\\|\\|\/)[^\s"'`<>)}\]]+/g, '<LOCAL_PATH>'],
+  [/(^|[\s"'`(=,:;\[\]{}<>|])\/mnt\/[a-z]\/[^\s"'`<>)}\]]+/gi, '$1<LOCAL_PATH>']
+];
 
 const HUB_PROBE_EXPRESSION = `(function(){try{if(typeof location==='undefined'||location.protocol!=='https:')return false;if(typeof globalThis.__tiangongNative!=='undefined')return true;if(typeof document!=='undefined'&&(document.querySelector('[data-testid="overview-panel"]')||document.querySelector('a[href="/customizations"]')||document.querySelector('[data-testid="plugins-button"]')))return true;var ua=typeof navigator!=='undefined'?String(navigator.userAgent||''):'';var title=typeof document!=='undefined'?String(document.title||''):'';return /Antigravity\\//i.test(ua)&&(/Antigravity/i.test(title)||/^\\/(?:c\\/[a-zA-Z0-9]|forked\\/[a-zA-Z0-9]|customizations|plugins|tiangong)/.test(location.pathname||''));}catch(_e){return false;}})()`;
 
@@ -293,6 +512,115 @@ function createInvalidParamsError(message) {
   return err;
 }
 
+function createCodedError(message, code = 'RPC_ERROR', status = 400, extra = {}) {
+  const err = new Error(message);
+  err.code = code;
+  if (Number.isInteger(status)) err.status = status;
+  Object.assign(err, extra);
+  return err;
+}
+
+function isPlainObject(val) {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
+function stripDangerousKeysDeep(node, depth = 0) {
+  if (depth > 24) return undefined;
+  if (node === null || node === undefined) return node;
+  if (typeof node !== 'object') return node;
+  if (Array.isArray(node)) {
+    const arr = [];
+    for (let i = 0; i < node.length; i += 1) {
+      const cleaned = stripDangerousKeysDeep(node[i], depth + 1);
+      arr.push(cleaned === undefined ? null : cleaned);
+    }
+    return arr;
+  }
+  const out = {};
+  for (const key of Object.getOwnPropertyNames(node)) {
+    if (FORBIDDEN_PROTO_KEYS.has(key)) continue;
+    const cleaned = stripDangerousKeysDeep(node[key], depth + 1);
+    if (cleaned !== undefined) {
+      out[key] = cleaned;
+    }
+  }
+  return out;
+}
+
+function scrubDiagnosticsAuthTokens(node, depth = 0, seen = new Set()) {
+  if (depth > 14 || node === null || node === undefined) return node;
+  if (typeof node === 'string') {
+    let out = node;
+    for (const [re, repl] of DIAG_EXTRA_REDACT_RULES) {
+      out = out.replace(re, repl);
+    }
+    return out;
+  }
+  if (typeof node !== 'object') return node;
+  if (seen.has(node)) return '[Circular]';
+  seen.add(node);
+  try {
+    if (Array.isArray(node)) {
+      return node.map((item) => scrubDiagnosticsAuthTokens(item, depth + 1, seen));
+    }
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+      if (FORBIDDEN_PROTO_KEYS.has(k)) continue;
+      out[k] = (SENSITIVE_DIAG_KEY_RE.test(k) && typeof v === 'string' && v.trim())
+        ? '<REDACTED>'
+        : scrubDiagnosticsAuthTokens(v, depth + 1, seen);
+    }
+    return out;
+  } finally {
+    seen.delete(node);
+  }
+}
+
+function resolveTaskTone(workerStatus, fallbackEnabled) {
+  if (!workerStatus) {
+    return fallbackEnabled ? 'idle' : 'disabled';
+  }
+  if (workerStatus.stopped) return 'stopped';
+  if (workerStatus.running) return 'running';
+  if (workerStatus.enabled === false) return 'disabled';
+  if (workerStatus.lastError) return 'error';
+  if (workerStatus.lastOkAt > 0) return 'ok';
+  return 'idle';
+}
+
+function readNestedByPath(obj, pathParts) {
+  let cur = obj;
+  for (const part of pathParts) {
+    if (!cur || typeof cur !== 'object') return undefined;
+    cur = cur[part];
+  }
+  return cur;
+}
+
+function getPolicyShortKeyValue(settingsObj, shortKey) {
+  if (!settingsObj || typeof settingsObj !== 'object' || !shortKey) return undefined;
+  if (shortKey === 'enabled') return settingsObj.enabled;
+  if (shortKey.startsWith('autoUpdate.')) {
+    return readNestedByPath(settingsObj.autoUpdate, shortKey.slice('autoUpdate.'.length).split('.'));
+  }
+  if (shortKey.startsWith('projectPolicy.')) {
+    return readNestedByPath(settingsObj.modules?.projectPolicy, shortKey.slice('projectPolicy.'.length).split('.'));
+  }
+  if (shortKey.startsWith('devServers.')) {
+    return readNestedByPath(settingsObj.modules?.devServers, shortKey.slice('devServers.'.length).split('.'));
+  }
+  if (shortKey.startsWith('insights.')) {
+    return readNestedByPath(settingsObj.modules?.insights, shortKey.slice('insights.'.length).split('.'));
+  }
+  if (shortKey.startsWith('reminders.')) {
+    return readNestedByPath(settingsObj.modules?.insights?.reminders, shortKey.slice('reminders.'.length).split('.'));
+  }
+  if (shortKey.startsWith('quotaGuard.')) {
+    return readNestedByPath(settingsObj.modules?.quotaGuard, shortKey.slice('quotaGuard.'.length).split('.'));
+  }
+  return readNestedByPath(settingsObj.modules?.quotaGuard, shortKey.split('.'));
+}
+
 /**
  * 创建天工 CDP 桥接器实例
  */
@@ -354,7 +682,11 @@ export function createCdpBridge(options = {}) {
   const rawSessionTabsSource = options.sessionTabsSource;
   const pluginRoot = options.pluginRoot || resolveDefaultPluginRoot();
   const appDataDir = options.appDataDir;
+  const claudeProjectsDir = options.claudeProjectsDir;
   const quotaSamplesPath = options.quotaSamplesPath;
+  const findPortOwnerFn = typeof options.findPortOwnerFn === 'function' ? options.findPortOwnerFn : null;
+  const killPortOwnerFn = typeof options.killPortOwnerFn === 'function' ? options.killPortOwnerFn : null;
+  const killProcessTreeFn = typeof options.killProcessTreeFn === 'function' ? options.killProcessTreeFn : null;
   const updaterFetcher = typeof options.updaterFetcher === 'function' ? options.updaterFetcher : globalThis.fetch;
   const updaterRestartFn = options.updaterRestartFn;
   const onSettingsUpdated = typeof options.onSettingsUpdated === 'function'
@@ -458,9 +790,262 @@ export function createCdpBridge(options = {}) {
         accountEmailPrivacy: ins.accountEmailPrivacy === 'mask' || ins.accountEmailPrivacy === 'show'
           ? ins.accountEmailPrivacy
           : 'auto',
-        numberFormat: ins.numberFormat === 'zh' ? 'zh' : 'en'
+        numberFormat: ins.numberFormat === 'zh' ? 'zh' : 'en',
+        reminders: (() => {
+          const rem = ins.reminders && typeof ins.reminders === 'object' ? ins.reminders : {};
+          const lead = Number(rem.cacheIdleLeadMinutes);
+          const cooldown = Number(rem.cooldownSec);
+          return {
+            titleBadgeEnabled: rem.titleBadgeEnabled !== false,
+            systemNotificationEnabled: rem.systemNotificationEnabled === true,
+            cacheIdleLeadMinutes: Number.isFinite(lead) ? Math.min(30, Math.max(2, Math.round(lead))) : 8,
+            cooldownSec: Number.isFinite(cooldown) ? Math.min(600, Math.max(10, Math.round(cooldown))) : 60
+          };
+        })()
       }
     };
+  }
+
+  function safeComputeWorkspaceHash(wsRoot) {
+    if (typeof wsRoot !== 'string' || !wsRoot.trim()) return '';
+    try {
+      return computeWorkspaceHash(wsRoot, { requireExists: false });
+    } catch {
+      return '';
+    }
+  }
+
+  function collectKnownWorkspaces() {
+    const out = [];
+    const seen = new Set();
+    const pushRoot = (rawRoot) => {
+      if (typeof rawRoot !== 'string' || !rawRoot.trim()) return;
+      try {
+        const normRoot = normalizeWorkspaceRoot(rawRoot, { collapseWorktree: true, requireExists: false });
+        const wsHash = safeComputeWorkspaceHash(normRoot);
+        if (!wsHash || seen.has(wsHash)) return;
+        seen.add(wsHash);
+        out.push({
+          workspaceRoot: normRoot,
+          workspaceHash: wsHash,
+          name: basename(normRoot) || normRoot
+        });
+      } catch {
+        // Fail-Open
+      }
+    };
+
+    const workers = getServiceWorkers() || {};
+    if (typeof workers.evolutionMaintainer?.getObservedWorkspaces === 'function') {
+      try {
+        for (const root of workers.evolutionMaintainer.getObservedWorkspaces()) {
+          pushRoot(root);
+        }
+      } catch {
+        // Fail-Open
+      }
+    }
+    if (typeof supervisor?.listAllRunning === 'function') {
+      try {
+        for (const srv of supervisor.listAllRunning()) {
+          if (srv?.workspaceRoot) pushRoot(srv.workspaceRoot);
+        }
+      } catch {
+        // Fail-Open
+      }
+    }
+    const baseDataDir = getPluginDataDir(dataDir);
+    const serversDir = join(baseDataDir, 'servers');
+    if (existsSync(serversDir)) {
+      try {
+        for (const name of readdirSync(serversDir)) {
+          if (!name.endsWith('.json') || name.endsWith('.lock')) continue;
+          try {
+            const doc = JSON.parse(readFileSync(join(serversDir, name), 'utf8').replace(/^\uFEFF/, ''));
+            if (doc?.workspaceRoot) pushRoot(doc.workspaceRoot);
+          } catch {
+            // 跳过损坏文件
+          }
+        }
+      } catch {
+        // Fail-Open
+      }
+    }
+    return out;
+  }
+
+  function resolveObservedWorkspaceRootByHash(wsHash) {
+    const target = typeof wsHash === 'string' ? wsHash.trim() : '';
+    if (!target) return '';
+    const known = collectKnownWorkspaces();
+    const matched = known.find((w) => w.workspaceHash === target);
+    return matched ? matched.workspaceRoot : '';
+  }
+
+  function resolvePolicyWorkspace(rawWorkspaceRoot) {
+    if (typeof rawWorkspaceRoot === 'string' && rawWorkspaceRoot.trim()) {
+      const trimmed = rawWorkspaceRoot.trim();
+      try {
+        return normalizeWorkspaceRoot(trimmed, { collapseWorktree: true, requireExists: false });
+      } catch {
+        return resolve(trimmed);
+      }
+    }
+    const known = collectKnownWorkspaces();
+    return known[0]?.workspaceRoot || '';
+  }
+
+  function rebuildIndexesForScope({ scope = '', workspaceHash = '', workspaceRoot = '', settings = null, now = Date.now() } = {}) {
+    const baseSettings = settings || loadSettings({ dataDir });
+    const isGlobalOrStack = scope === 'global' || scope === 'stack';
+    const targetHashes = new Set();
+    const known = collectKnownWorkspaces();
+    const rootByHash = new Map(known.map((w) => [w.workspaceHash, w.workspaceRoot]));
+
+    if (workspaceHash) {
+      targetHashes.add(workspaceHash);
+      if (workspaceRoot && !rootByHash.has(workspaceHash)) {
+        rootByHash.set(workspaceHash, workspaceRoot);
+      }
+    }
+    if (isGlobalOrStack) {
+      for (const w of known) {
+        targetHashes.add(w.workspaceHash);
+      }
+      const projectsDir = join(getPluginDataDir(dataDir), 'projects');
+      if (existsSync(projectsDir)) {
+        try {
+          for (const entry of readdirSync(projectsDir, { withFileTypes: true })) {
+            if (entry.isDirectory() && existsSync(getMemoryIndexPath(entry.name, dataDir))) {
+              targetHashes.add(entry.name);
+            }
+          }
+        } catch {
+          // Fail-Open
+        }
+      }
+    }
+
+    const rebuilt = [];
+    for (const targetHash of targetHashes) {
+      let stackTags = [];
+      const wsRoot = rootByHash.get(targetHash) || '';
+      if (wsRoot) {
+        try {
+          const policy = resolveEffectivePolicy(baseSettings, wsRoot, { dataDir, now, emitEvents: false });
+          if (Array.isArray(policy?.stackTags)) {
+            stackTags = policy.stackTags;
+          }
+        } catch {
+          stackTags = [];
+        }
+      } else {
+        const prevIdx = readMemoryIndex(targetHash, { dataDir });
+        if (Array.isArray(prevIdx?.entries)) {
+          stackTags = [...new Set(prevIdx.entries.filter((e) => e.scope === 'stack' && e.stackTag).map((e) => e.stackTag))];
+        }
+      }
+      rebuildMemoryIndex(targetHash, { dataDir, stackTags, now });
+      rebuilt.push(targetHash);
+    }
+    return rebuilt;
+  }
+
+  function buildEvolutionSummaryPayload(now = Date.now()) {
+    const base = getEvolutionSummary({ dataDir });
+    const lockInfo = isExclusiveLockActive({ dataDir, now });
+    const workers = getServiceWorkers() || {};
+    const maintainerStatus = typeof workers.evolutionMaintainer?.getStatus === 'function'
+      ? workers.evolutionMaintainer.getStatus()
+      : null;
+    const observedWorkspaces = collectKnownWorkspaces();
+    return {
+      ...base,
+      exclusiveLockActive: Boolean(lockInfo?.active),
+      maintainerStatus,
+      observedWorkspaces
+    };
+  }
+
+  function broadcastEvolutionUpdated(meta = {}, now = Date.now()) {
+    const summary = buildEvolutionSummaryPayload(now);
+    void broadcastEvent('evolution-updated', {
+      ...summary,
+      ...meta,
+      summary
+    });
+    return summary;
+  }
+
+  function buildWorkspacePolicySnapshot(rawWorkspaceRoot, now = Date.now()) {
+    const settings = loadSettings({ dataDir });
+    const wsRoot = resolvePolicyWorkspace(rawWorkspaceRoot);
+    const policy = resolveEffectivePolicy(settings, wsRoot, { dataDir, now, emitEvents: false });
+    const allowRepoOverride = settings?.modules?.projectPolicy?.allowRepoOverride !== false;
+
+    let profileSource = 'global';
+    if (allowRepoOverride && policy?.repoConfig?.profile) {
+      profileSource = 'repo';
+    } else if (policy?.privateOverlay?.profile) {
+      profileSource = 'private';
+    }
+
+    const allSourceKeys = Object.keys(policy?.sources || {});
+    const prioritySet = new Set(POLICY_PRIORITY_KEYS);
+    const orderedKeys = [
+      ...POLICY_PRIORITY_KEYS.filter((k) => Object.prototype.hasOwnProperty.call(policy?.sources || {}, k)),
+      ...allSourceKeys.filter((k) => !prioritySet.has(k))
+    ];
+
+    const entries = orderedKeys.map((key) => ({
+      key,
+      label: POLICY_KEY_LABELS[key] || key,
+      value: getPolicyShortKeyValue(policy.settings, key),
+      defaultValue: getPolicyShortKeyValue(DEFAULT_SETTINGS, key),
+      source: policy.sources[key] || 'global'
+    }));
+
+    const lightModeSuggestion = wsRoot
+      ? evaluateLightModeSuggestion(wsRoot, { dataDir })
+      : { shouldSuggest: false, reason: '' };
+
+    return {
+      workspaceRoot: wsRoot,
+      workspaceHash: policy?.workspaceHash || '',
+      profile: policy?.profile || 'heavy_engineering',
+      profileSource,
+      stackTags: Array.isArray(policy?.stackTags) ? policy.stackTags : [],
+      hasRepoConfig: Boolean(policy?.hasRepoConfig),
+      hasPrivateOverlay: Boolean(policy?.hasPrivateOverlay),
+      repoConfigPath: wsRoot ? getRepoPolicyPath(wsRoot) : '',
+      privatePolicyPath: wsRoot ? getPrivatePolicyPath(wsRoot, { dataDir }) : '',
+      deniedKeys: Array.isArray(policy?.deniedKeys) ? policy.deniedKeys : [],
+      relaxedKeys: Array.isArray(policy?.relaxedKeys) ? policy.relaxedKeys : [],
+      ignoredKeys: Array.isArray(policy?.ignoredKeys) ? policy.ignoredKeys : [],
+      entries,
+      lightModeSuggestion
+    };
+  }
+
+  function buildCatalogPayload() {
+    try {
+      const info = getEffectiveCatalogInfo({ dataDir });
+      return {
+        models: Array.isArray(info?.models) ? info.models : MODEL_CATALOG,
+        effortLabels: EFFORT_LABELS,
+        researchSubagentModels: RESEARCH_SUBAGENT_MODELS,
+        source: info?.source || 'builtin',
+        fetchedAt: Number(info?.fetchedAt) || 0
+      };
+    } catch {
+      return {
+        models: MODEL_CATALOG,
+        effortLabels: EFFORT_LABELS,
+        researchSubagentModels: RESEARCH_SUBAGENT_MODELS,
+        source: 'builtin',
+        fetchedAt: 0
+      };
+    }
   }
 
   function buildPanelStatePayload(now = Date.now()) {
@@ -505,6 +1090,12 @@ export function createCdpBridge(options = {}) {
       now
     });
     const hostPrivacyInfo = detectHostHideAccountEmail();
+    const workers = getServiceWorkers() || {};
+    const silentMode = getSilentModeState({ dataDir, now });
+    const evolutionSummary = buildEvolutionSummaryPayload(now);
+    const reminders = typeof workers.reminderEngine?.getUnreadState === 'function'
+      ? workers.reminderEngine.getUnreadState()
+      : { unreadCount: 0, items: [] };
 
     return {
       version: installedVersion,
@@ -524,11 +1115,10 @@ export function createCdpBridge(options = {}) {
       routingStats,
       cacheStats,
       updateState,
-      catalog: {
-        models: MODEL_CATALOG,
-        effortLabels: EFFORT_LABELS,
-        researchSubagentModels: RESEARCH_SUBAGENT_MODELS
-      }
+      catalog: buildCatalogPayload(),
+      silentMode,
+      evolutionSummary,
+      reminders
     };
   }
 
@@ -555,6 +1145,7 @@ export function createCdpBridge(options = {}) {
     const updateState = readUpdateState({ dataDir, currentVersion: installedVersion, now });
     const cdp = getStatus();
     const launcher = cdpActions.getLauncherStatus({ dataDir });
+    const workers = getServiceWorkers() || {};
     const snapshot = buildServicesSnapshot({
       startedAt: sidecarStartedAt,
       pid: process.pid,
@@ -567,11 +1158,75 @@ export function createCdpBridge(options = {}) {
       launcherStatus: launcher,
       runningCount: computeRunningCount(),
       updateState,
-      workers: getServiceWorkers() || {},
+      workers,
       now
     });
+
+    const evoSummary = buildEvolutionSummaryPayload(now);
+    const evoStatus = evoSummary.maintainerStatus;
+    const evoEnabled = Boolean(
+      settings.enabled !== false &&
+      settings.modules?.quotaGuard?.enabled !== false &&
+      settings.modules?.quotaGuard?.evolution?.enabled !== false
+    );
+    const evoTask = {
+      id: 'evolutionMaintainer',
+      name: '主动演进与记忆维护',
+      description: '异步归并摩擦信号、跨端记忆桥接、双环挖掘与代码锚点防腐',
+      status: resolveTaskTone(evoStatus, evoEnabled),
+      enabled: evoStatus ? Boolean(evoStatus.enabled) : evoEnabled,
+      intervalMs: evoStatus?.mergeIntervalMs || 60_000,
+      lastRunAt: evoStatus?.lastRunAt || 0,
+      lastOkAt: evoStatus?.lastOkAt || 0,
+      summary: (evoStatus?.lastRunAt ? evoStatus.lastSummary : '') ||
+        (evoEnabled
+          ? `待审批 ${evoSummary.inboxByStatus.pending} 条 / 活跃记忆 ${evoSummary.memoriesByStatus.active} 条`
+          : '主动演进已停用'),
+      error: evoStatus?.lastError || '',
+      canTrigger: true
+    };
+
+    const remStatus = typeof workers.reminderEngine?.getStatus === 'function'
+      ? workers.reminderEngine.getStatus()
+      : null;
+    const remUnread = typeof workers.reminderEngine?.getUnreadState === 'function'
+      ? workers.reminderEngine.getUnreadState()
+      : { unreadCount: 0, items: [] };
+    const remCfg = settings.modules?.insights?.reminders || {};
+    const remEnabled = Boolean(
+      settings.enabled !== false &&
+      settings.modules?.insights?.enabled !== false &&
+      (remCfg.titleBadgeEnabled !== false || remCfg.systemNotificationEnabled === true)
+    );
+    const remTask = {
+      id: 'reminderEngine',
+      name: '热缓存闲置轻提醒',
+      description: '每 30 秒巡检高上下文会话热缓存窗口并推送未读角标提醒',
+      status: resolveTaskTone(remStatus, remEnabled),
+      enabled: remStatus ? Boolean(remStatus.enabled) : remEnabled,
+      intervalMs: remStatus?.intervalMs || 30_000,
+      lastRunAt: remStatus?.lastRunAt || 0,
+      lastOkAt: remStatus?.lastOkAt || 0,
+      summary: (remStatus?.lastRunAt ? remStatus.lastSummary : '') ||
+        (remEnabled ? '等待首次巡检' : '轻提醒已停用'),
+      error: remStatus?.lastError || '',
+      canTrigger: true
+    };
+
+    const tasks = [...(snapshot.tasks || []), evoTask, remTask];
+    const hasExtraError = evoTask.status === 'error' || remTask.status === 'error';
+    const overallStatus = hasExtraError ? 'warn' : snapshot.overallStatus;
+
     return {
       ...snapshot,
+      overallStatus,
+      tasks,
+      evolution: evoSummary,
+      reminders: {
+        unreadCount: remUnread.unreadCount,
+        items: remUnread.items,
+        status: remStatus
+      },
       manualCommand: cdpActions.manualLaunchCommand()
     };
   }
@@ -696,24 +1351,53 @@ export function createCdpBridge(options = {}) {
         if (typeof params?.workspaceRoot !== 'string' || !params.workspaceRoot.trim()) {
           throw new Error('缺少工作区路径 workspaceRoot。');
         }
-        if (typeof params?.name !== 'string' || !params.name.trim()) {
-          throw new Error('缺少服务名称 name。');
+        const trimmedName = typeof params?.name === 'string' ? params.name.trim() : '';
+        const trimmedGroup = typeof params?.group === 'string' ? params.group.trim() : '';
+        if (!trimmedName && !trimmedGroup) {
+          throw new Error('缺少服务名称 name 或服务组名称 group。');
         }
-        return supervisor.startServer(params.workspaceRoot, params.name, {
+        if (trimmedName && trimmedGroup) {
+          throw createInvalidParamsError('参数 name 与 group 互斥，请仅提供其中一项。');
+        }
+        if (trimmedGroup) {
+          return supervisor.startGroup(params.workspaceRoot, trimmedGroup, {
+            restart: Boolean(params.restart),
+            timeoutSec: params.timeoutSec,
+            ...(params.env && typeof params.env === 'object' && !Array.isArray(params.env) ? { env: params.env } : {})
+          });
+        }
+        return supervisor.startServer(params.workspaceRoot, trimmedName, {
           restart: Boolean(params.restart),
           waitForReady: params.waitForReady !== false,
-          timeoutSec: params.timeoutSec
+          timeoutSec: params.timeoutSec,
+          ...(params.env && typeof params.env === 'object' && !Array.isArray(params.env) ? { env: params.env } : {})
         });
       }
 
       case 'servers.stop': {
+        const isAll = params?.all === true;
+        const trimmedName = typeof params?.name === 'string' ? params.name.trim() : '';
+        const trimmedGroup = typeof params?.group === 'string' ? params.group.trim() : '';
+        const modeCount = Number(isAll) + Number(Boolean(trimmedName)) + Number(Boolean(trimmedGroup));
+        if (modeCount === 0) {
+          throw new Error('缺少服务名称 name、服务组名称 group 或 all: true。');
+        }
+        if (modeCount > 1) {
+          throw createInvalidParamsError('参数 name、group 与 all 互斥，请仅指定一种停止方式。');
+        }
+        if (isAll) {
+          if (typeof params?.workspaceRoot === 'string' && params.workspaceRoot.trim()) {
+            return supervisor.stopWorkspaceAll(params.workspaceRoot);
+          }
+          const resAll = await supervisor.stopAll();
+          return { stopped: resAll.stopped, servers: [] };
+        }
         if (typeof params?.workspaceRoot !== 'string' || !params.workspaceRoot.trim()) {
           throw new Error('缺少工作区路径 workspaceRoot。');
         }
-        if (typeof params?.name !== 'string' || !params.name.trim()) {
-          throw new Error('缺少服务名称 name。');
+        if (trimmedGroup) {
+          return supervisor.stopGroup(params.workspaceRoot, trimmedGroup);
         }
-        const trimmedName = params.name.trim();
         const res = await supervisor.stopServer(params.workspaceRoot, trimmedName);
         const listed = await supervisor.listWorkspace(params.workspaceRoot);
         return {
@@ -721,6 +1405,73 @@ export function createCdpBridge(options = {}) {
           server: res.server,
           servers: listed.servers
         };
+      }
+
+      case 'servers.startGroup': {
+        if (typeof params?.workspaceRoot !== 'string' || !params.workspaceRoot.trim()) {
+          throw createInvalidParamsError('缺少工作区路径 workspaceRoot。');
+        }
+        const trimmedGroup = typeof params?.group === 'string' ? params.group.trim() : '';
+        if (!trimmedGroup) {
+          throw createInvalidParamsError('缺少服务组名称 group。');
+        }
+        return supervisor.startGroup(params.workspaceRoot, trimmedGroup, {
+          restart: Boolean(params.restart),
+          timeoutSec: params.timeoutSec,
+          ...(params.env && typeof params.env === 'object' && !Array.isArray(params.env) ? { env: params.env } : {})
+        });
+      }
+
+      case 'servers.stopGroup': {
+        if (typeof params?.workspaceRoot !== 'string' || !params.workspaceRoot.trim()) {
+          throw createInvalidParamsError('缺少工作区路径 workspaceRoot。');
+        }
+        const trimmedGroup = typeof params?.group === 'string' ? params.group.trim() : '';
+        if (!trimmedGroup) {
+          throw createInvalidParamsError('缺少服务组名称 group。');
+        }
+        return supervisor.stopGroup(params.workspaceRoot, trimmedGroup);
+      }
+
+      case 'servers.saveGroups': {
+        if (typeof params?.workspaceRoot !== 'string' || !params.workspaceRoot.trim()) {
+          throw createInvalidParamsError('缺少工作区路径 workspaceRoot。');
+        }
+        const target = params?.target ?? 'launch.json';
+        const saved = saveServerGroups(params.workspaceRoot, target, params?.groups, { dataDir });
+        const listed = await supervisor.listWorkspace(params.workspaceRoot);
+        void broadcastEvent('server-state', { workspaceRoot: listed.workspaceRoot, refresh: true });
+        return {
+          ok: true,
+          saved: true,
+          targetPath: saved.targetPath,
+          source: saved.source,
+          targetGroups: saved.targetGroups,
+          groups: listed.groups,
+          groupSources: listed.groupSources,
+          configs: saved.configs,
+          servers: listed.servers
+        };
+      }
+
+      case 'servers.findPortOwner': {
+        return lookupPortOwner(params?.port, {
+          supervisor,
+          findPortOwnerFn
+        });
+      }
+
+      case 'servers.killPortOwner': {
+        const result = await executeKillPortOwner(params || {}, {
+          supervisor,
+          findPortOwnerFn,
+          killPortOwnerFn,
+          killProcessTreeFn
+        });
+        if (result.retried && typeof params?.workspaceRoot === 'string' && params.workspaceRoot.trim()) {
+          void broadcastEvent('server-state', { workspaceRoot: params.workspaceRoot.trim(), refresh: true });
+        }
+        return result;
       }
 
       case 'servers.stopAll': {
@@ -1185,12 +1936,21 @@ export function createCdpBridge(options = {}) {
 
       case 'panel.runServiceTask': {
         const taskId = typeof params?.taskId === 'string' ? params.taskId.trim() : '';
-        const allowedTasks = new Set(['quotaSampler', 'cacheMonitor', 'contextLedger', 'pricingSync', 'autoUpdate']);
+        const allowedTasks = new Set([
+          'quotaSampler',
+          'cacheMonitor',
+          'contextLedger',
+          'pricingSync',
+          'autoUpdate',
+          'evolutionMaintainer',
+          'reminderEngine'
+        ]);
         if (!allowedTasks.has(taskId)) {
           throw createInvalidParamsError(`不支持的后台任务标识：${taskId || '空'}`);
         }
 
         const now = Date.now();
+        const workers = getServiceWorkers() || {};
         let normalizedDetail = { ok: false, skipped: false, reason: '' };
         if (taskId === 'quotaSampler') {
           const raw = onRefreshQuota ? await Promise.resolve(onRefreshQuota({ force: true })) : null;
@@ -1245,6 +2005,30 @@ export function createCdpBridge(options = {}) {
           const isOk = st === 'available' || st === 'current' || st === 'no-release';
           const reason = isOk ? '' : String(outcome?.result?.error || outcome?.state?.error || st);
           normalizedDetail = { ok: isOk, skipped: false, reason };
+        } else if (taskId === 'evolutionMaintainer') {
+          let raw = null;
+          if (typeof workers.evolutionMaintainer?.runOnce === 'function') {
+            raw = await Promise.resolve(workers.evolutionMaintainer.runOnce({ now }));
+          } else if (checkExclusiveLockSkip({ dataDir, skipIfLocked: true, now })) {
+            raw = { ok: true, skipped: true, reason: 'exclusive_lock' };
+          } else {
+            mergePendingSignalsFile({ dataDir, now, skipIfLocked: true });
+            raw = runDeterministicMining({ dataDir, appDataDir, now, skipIfLocked: true });
+          }
+          normalizedDetail = {
+            ok: Boolean(raw?.ok),
+            skipped: Boolean(raw?.skipped),
+            reason: typeof raw?.reason === 'string' ? raw.reason : ''
+          };
+        } else if (taskId === 'reminderEngine') {
+          const raw = typeof workers.reminderEngine?.evaluateOnce === 'function'
+            ? await Promise.resolve(workers.reminderEngine.evaluateOnce({ now }))
+            : { ok: false, skipped: false, reason: 'reminder_engine_unavailable' };
+          normalizedDetail = {
+            ok: Boolean(raw?.ok),
+            skipped: Boolean(raw?.skipped),
+            reason: typeof raw?.reason === 'string' ? raw.reason : ''
+          };
         }
 
         const ok = normalizedDetail.ok;
@@ -1259,7 +2043,9 @@ export function createCdpBridge(options = {}) {
             quotaHistory: state.quotaHistory,
             pricingInfo: state.pricingInfo,
             cacheStats: state.cacheStats,
-            updateState: state.updateState
+            updateState: state.updateState,
+            evolutionSummary: state.evolutionSummary,
+            reminders: state.reminders
           }
         };
       }
@@ -1479,6 +2265,723 @@ export function createCdpBridge(options = {}) {
           dataDir,
           appDataDir
         });
+      }
+
+      case 'evolution.getSummary': {
+        return buildEvolutionSummaryPayload();
+      }
+
+      case 'evolution.listInbox': {
+        const rawStatus = typeof params?.status === 'string' ? params.status.trim() : '';
+        if (rawStatus && !VALID_INBOX_STATUSES_SET.has(rawStatus)) {
+          throw createInvalidParamsError(`无效的提案状态筛选：${rawStatus}`);
+        }
+        const rawKind = typeof params?.targetKind === 'string' ? params.targetKind.trim() : '';
+        if (rawKind && !VALID_INBOX_TARGET_KINDS_SET.has(rawKind)) {
+          throw createInvalidParamsError(`无效的提案目标类型：${rawKind}`);
+        }
+        let wsHashFilter;
+        if (typeof params?.workspaceHash === 'string' && params.workspaceHash.trim()) {
+          wsHashFilter = params.workspaceHash.trim();
+        } else if (typeof params?.workspaceRoot === 'string' && params.workspaceRoot.trim()) {
+          wsHashFilter = safeComputeWorkspaceHash(params.workspaceRoot.trim());
+        }
+        const limit = Number.isInteger(params?.limit) && params.limit > 0
+          ? Math.min(500, params.limit)
+          : 200;
+        const items = listInboxProposals({
+          dataDir,
+          ...(wsHashFilter ? { workspaceHash: wsHashFilter } : {}),
+          ...(rawStatus ? { status: rawStatus } : {}),
+          ...(rawKind ? { targetKind: rawKind } : {}),
+          limit
+        });
+        const summary = buildEvolutionSummaryPayload();
+        return {
+          items,
+          total: items.length,
+          inboxByStatus: summary.inboxByStatus,
+          exclusiveLockActive: summary.exclusiveLockActive
+        };
+      }
+
+      case 'evolution.decideProposal': {
+        const rawId = params?.proposalId ?? params?.id;
+        const proposalId = Number(rawId);
+        if (!Number.isInteger(proposalId) || proposalId <= 0) {
+          throw createInvalidParamsError('提案编号 proposalId 必须为正整数。');
+        }
+        let action = typeof params?.action === 'string' ? params.action.trim() : '';
+        if (!action && typeof params?.decision === 'string') {
+          const dec = params.decision.trim();
+          if (dec === 'rejected') action = 'reject';
+          else if (dec === 'approved') action = params?.targetMode === 'shared' ? 'approve_shared' : 'approve_private';
+        }
+        if (action !== 'approve_private' && action !== 'approve_shared' && action !== 'reject') {
+          throw createInvalidParamsError('参数 action 必须为 approve_private / approve_shared / reject 之一。');
+        }
+
+        const proposal = listInboxProposals({ dataDir }).find((p) => p.id === proposalId) || null;
+        if (!proposal) {
+          throw createCodedError(`未找到编号为 #${proposalId} 的演进提案。`, 'NOT_FOUND', 404);
+        }
+
+        const resolvedWsRoot = (typeof params?.workspaceRoot === 'string' && params.workspaceRoot.trim())
+          ? params.workspaceRoot.trim()
+          : resolveObservedWorkspaceRootByHash(proposal.workspaceHash);
+
+        const effectiveTargetKind =
+          action === 'approve_shared' && proposal.targetKind === 'memory_private'
+            ? 'memory_shared'
+            : (action === 'approve_private' && proposal.targetKind === 'memory_shared'
+              ? 'memory_private'
+              : proposal.targetKind);
+
+        if (
+          action !== 'reject' &&
+          Object.prototype.hasOwnProperty.call(REPO_WRITE_PATHS_BY_EFFECTIVE_KIND, effectiveTargetKind) &&
+          params?.confirmSharedWrite !== true
+        ) {
+          return {
+            ok: false,
+            requiresConfirmation: true,
+            proposalId: proposal.id,
+            targetKind: effectiveTargetKind,
+            targetPath: REPO_WRITE_PATHS_BY_EFFECTIVE_KIND[effectiveTargetKind]
+          };
+        }
+
+        if (checkExclusiveLockSkip({ dataDir, skipIfLocked: true })) {
+          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可写入演进库。', 'EXCLUSIVE_LOCK', 409);
+        }
+
+        const decision = action === 'reject' ? 'rejected' : 'approved';
+        const targetMode = action === 'approve_shared'
+          ? 'shared'
+          : (action === 'approve_private' ? 'private' : '');
+
+        const res = applyInboxProposalDecision({
+          dataDir,
+          proposalId: proposal.id,
+          decision,
+          targetMode,
+          workspaceRoot: resolvedWsRoot,
+          stackTags: Array.isArray(params?.stackTags) ? params.stackTags : null,
+          skipIfLocked: true
+        });
+        if (res?.skipped && res.reason === 'exclusive_lock') {
+          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可写入演进库。', 'EXCLUSIVE_LOCK', 409);
+        }
+        if (!res?.ok) {
+          throw createCodedError(
+            res?.error || '演进提案处理失败。',
+            res?.reason === 'proposal_not_found' ? 'NOT_FOUND' : 'INVALID_PARAMS',
+            res?.reason === 'proposal_not_found' ? 404 : 400
+          );
+        }
+
+        let rebuiltWorkspaces = Array.isArray(res.rebuiltWorkspaces) ? [...res.rebuiltWorkspaces] : [];
+        if (decision === 'approved' && MEMORY_INDEX_TARGET_KINDS.has(res.targetKind)) {
+          const targetScope = res.targetKind === 'memory_stack'
+            ? 'stack'
+            : (res.targetKind === 'memory_global' || res.targetKind === 'stale_cleanup' ? 'global' : '');
+          const targetWsHash = proposal.workspaceHash || safeComputeWorkspaceHash(resolvedWsRoot);
+          if (targetScope || (rebuiltWorkspaces.length === 0 && targetWsHash)) {
+            const extraRebuilt = rebuildIndexesForScope({
+              scope: targetScope,
+              workspaceHash: targetWsHash,
+              workspaceRoot: resolvedWsRoot
+            });
+            rebuiltWorkspaces = [...new Set([...rebuiltWorkspaces, ...extraRebuilt])];
+          }
+        }
+
+        broadcastEvolutionUpdated({
+          action,
+          proposalId: proposal.id,
+          decision,
+          targetKind: res.targetKind
+        });
+
+        return {
+          ...res,
+          rebuiltWorkspaces
+        };
+      }
+
+      case 'evolution.listMemories': {
+        const rawScope = typeof params?.scope === 'string' ? params.scope.trim() : '';
+        if (rawScope && !VALID_MEMORY_SCOPES_SET.has(rawScope)) {
+          throw createInvalidParamsError(`无效的记忆作用域 scope：${rawScope}`);
+        }
+        const rawStatus = typeof params?.status === 'string' ? params.status.trim() : '';
+        if (rawStatus && !VALID_MEMORY_STATUSES_SET.has(rawStatus)) {
+          throw createInvalidParamsError(`无效的记忆状态 status：${rawStatus}`);
+        }
+        const stackTag = typeof params?.stackTag === 'string' ? params.stackTag.trim() : '';
+        const query = typeof params?.query === 'string' ? params.query.trim().toLowerCase() : '';
+        let wsHashFilter = '';
+        if (typeof params?.workspaceHash === 'string' && params.workspaceHash.trim()) {
+          wsHashFilter = params.workspaceHash.trim();
+        } else if (typeof params?.workspaceRoot === 'string' && params.workspaceRoot.trim()) {
+          wsHashFilter = safeComputeWorkspaceHash(params.workspaceRoot.trim());
+        }
+
+        let items = listProjectMemories({
+          dataDir,
+          ...(rawScope ? { scope: rawScope } : {}),
+          ...(rawStatus ? { status: rawStatus } : {}),
+          ...(stackTag ? { stackTag } : {})
+        });
+
+        if (wsHashFilter) {
+          if (params?.onlyWorkspace === true || rawScope === 'project_private' || rawScope === 'project_shared') {
+            items = items.filter((m) => m.workspaceHash === wsHashFilter);
+          } else if (!rawScope) {
+            items = items.filter((m) => m.workspaceHash === wsHashFilter || m.scope === 'global' || m.scope === 'stack');
+          }
+        }
+
+        if (query) {
+          items = items.filter((m) => {
+            const hay = [
+              m.title,
+              m.guidance,
+              m.category,
+              m.stackTag,
+              ...(Array.isArray(m.keywords) ? m.keywords : []),
+              ...(Array.isArray(m.pathGlobs) ? m.pathGlobs : []),
+              ...(Array.isArray(m.errorSignatures) ? m.errorSignatures : [])
+            ].join('\n').toLowerCase();
+            return hay.includes(query);
+          });
+        }
+
+        const limit = Number.isInteger(params?.limit) && params.limit > 0
+          ? Math.min(1000, params.limit)
+          : 500;
+        const sliced = items.slice(0, limit);
+        const summary = buildEvolutionSummaryPayload();
+        return {
+          items: sliced,
+          total: items.length,
+          memoriesByStatus: summary.memoriesByStatus
+        };
+      }
+
+      case 'evolution.upsertMemory': {
+        const rawScope = typeof params?.scope === 'string' ? params.scope.trim() : '';
+        if (!VALID_MEMORY_SCOPES_SET.has(rawScope)) {
+          throw createInvalidParamsError(`无效的记忆作用域 scope：${rawScope || '空'}`);
+        }
+        const stackTag = typeof params?.stackTag === 'string' ? params.stackTag.trim() : '';
+        if (rawScope === 'stack' && !stackTag) {
+          throw createInvalidParamsError('当 scope 为 stack 时必须填写非空 stackTag。');
+        }
+        if (stackTag.length > MAX_STACK_TAG_LEN) {
+          throw createInvalidParamsError(`stackTag 长度不能超过 ${MAX_STACK_TAG_LEN} 字。`);
+        }
+
+        const title = typeof params?.title === 'string' ? params.title.trim() : '';
+        const guidance = typeof params?.guidance === 'string' ? params.guidance.trim() : '';
+        if (!title) {
+          throw createInvalidParamsError('记忆标题 title 不能为空。');
+        }
+        if (title.length > MAX_MEMORY_TITLE_CHARS) {
+          throw createInvalidParamsError(`记忆标题 title 不能超过 ${MAX_MEMORY_TITLE_CHARS} 字。`);
+        }
+        if (!guidance) {
+          throw createInvalidParamsError('记忆指导内容 guidance 不能为空。');
+        }
+        if (guidance.length > MAX_FULL_GUIDANCE_CHARS) {
+          throw createInvalidParamsError(`记忆指导内容 guidance 不能超过 ${MAX_FULL_GUIDANCE_CHARS} 字。`);
+        }
+
+        const rawStatus = typeof params?.status === 'string' ? params.status.trim() : 'active';
+        if (!VALID_MEMORY_STATUSES_SET.has(rawStatus)) {
+          throw createInvalidParamsError(`无效的记忆状态 status：${rawStatus}`);
+        }
+
+        let wsHash = '';
+        let wsRoot = typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : '';
+        if (rawScope === 'project_private' || rawScope === 'project_shared') {
+          wsHash = typeof params?.workspaceHash === 'string' && params.workspaceHash.trim()
+            ? params.workspaceHash.trim()
+            : safeComputeWorkspaceHash(wsRoot);
+          if (!wsHash) {
+            throw createInvalidParamsError(`作用域为 ${rawScope} 时必须提供有效的 workspaceRoot 或 workspaceHash。`);
+          }
+          if (!wsRoot) wsRoot = resolveObservedWorkspaceRootByHash(wsHash);
+        }
+
+        if (checkExclusiveLockSkip({ dataDir, skipIfLocked: true })) {
+          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可写入记忆库。', 'EXCLUSIVE_LOCK', 409);
+        }
+
+        const now = Date.now();
+        const upsertRes = upsertProjectMemory(
+          {
+            scope: rawScope,
+            workspaceHash: wsHash,
+            stackTag: rawScope === 'stack' ? stackTag : '',
+            sourceType: typeof params?.sourceType === 'string' && params.sourceType.trim() ? params.sourceType.trim() : 'native',
+            category: typeof params?.category === 'string' && params.category.trim() ? params.category.trim() : 'general',
+            title,
+            guidance,
+            pathGlobs: Array.isArray(params?.pathGlobs) ? params.pathGlobs : [],
+            errorSignatures: Array.isArray(params?.errorSignatures) ? params.errorSignatures : [],
+            keywords: Array.isArray(params?.keywords) ? params.keywords : [],
+            codeAnchors: Array.isArray(params?.codeAnchors) ? params.codeAnchors : [],
+            status: rawStatus
+          },
+          { dataDir, skipIfLocked: true, now }
+        );
+        if (upsertRes?.skipped && upsertRes.reason === 'exclusive_lock') {
+          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可写入记忆库。', 'EXCLUSIVE_LOCK', 409);
+        }
+        if (!upsertRes?.id) {
+          throw createCodedError('写入项目记忆失败。', 'INTERNAL_ERROR', 500);
+        }
+
+        const rebuiltWorkspaces = rebuildIndexesForScope({
+          scope: rawScope,
+          workspaceHash: wsHash,
+          workspaceRoot: wsRoot,
+          now
+        });
+
+        const savedMemory = listProjectMemories({ dataDir }).find((m) => m.id === upsertRes.id) || null;
+        broadcastEvolutionUpdated({
+          action: 'upsertMemory',
+          memoryId: upsertRes.id
+        }, now);
+
+        return {
+          ok: true,
+          id: upsertRes.id,
+          created: Boolean(upsertRes.created),
+          updated: Boolean(upsertRes.updated),
+          rebuiltWorkspaces,
+          memory: savedMemory
+        };
+      }
+
+      case 'evolution.updateMemoryStatus': {
+        const memId = Number(params?.id);
+        if (!Number.isInteger(memId) || memId <= 0) {
+          throw createInvalidParamsError('记忆 ID id 必须为正整数。');
+        }
+        const status = typeof params?.status === 'string' ? params.status.trim() : '';
+        if (!VALID_MEMORY_STATUSES_SET.has(status)) {
+          throw createInvalidParamsError(`无效的记忆状态 status：${status || '空'}`);
+        }
+
+        const existing = listProjectMemories({ dataDir }).find((m) => m.id === memId) || null;
+        if (!existing) {
+          throw createCodedError(`未找到编号为 #${memId} 的项目记忆。`, 'NOT_FOUND', 404);
+        }
+
+        if (checkExclusiveLockSkip({ dataDir, skipIfLocked: true })) {
+          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可更新记忆状态。', 'EXCLUSIVE_LOCK', 409);
+        }
+
+        const now = Date.now();
+        const updRes = updateMemoryStatus(memId, status, { dataDir, now, skipIfLocked: true });
+        if (updRes?.skipped && updRes.reason === 'exclusive_lock') {
+          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可更新记忆状态。', 'EXCLUSIVE_LOCK', 409);
+        }
+        if (!updRes || updRes.updated === 0) {
+          throw createCodedError('更新项目记忆状态失败。', 'INTERNAL_ERROR', 500);
+        }
+
+        const rebuiltWorkspaces = rebuildIndexesForScope({
+          scope: existing.scope,
+          workspaceHash: existing.workspaceHash,
+          workspaceRoot: resolveObservedWorkspaceRootByHash(existing.workspaceHash),
+          now
+        });
+
+        broadcastEvolutionUpdated({
+          action: 'updateMemoryStatus',
+          memoryId: memId,
+          status
+        }, now);
+
+        return {
+          ok: true,
+          id: memId,
+          status,
+          updated: updRes.updated,
+          rebuiltWorkspaces
+        };
+      }
+
+      case 'evolution.runMiningNow': {
+        if (checkExclusiveLockSkip({ dataDir, skipIfLocked: true })) {
+          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可触发挖掘。', 'EXCLUSIVE_LOCK', 409);
+        }
+        const workers = getServiceWorkers() || {};
+        const now = Date.now();
+        let res;
+        if (typeof workers.evolutionMaintainer?.runMiningNow === 'function') {
+          res = await workers.evolutionMaintainer.runMiningNow({
+            now,
+            workspaceRoot: typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : '',
+            workspaceHash: typeof params?.workspaceHash === 'string' ? params.workspaceHash.trim() : '',
+            force: params?.force !== false
+          });
+        } else {
+          const settings = loadSettings({ dataDir });
+          const merge = mergePendingSignalsFile({ dataDir, now, skipIfLocked: true });
+          const mining = runDeterministicMining({
+            dataDir,
+            appDataDir,
+            settings,
+            workspaceRoot: typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : '',
+            workspaceHash: typeof params?.workspaceHash === 'string' ? params.workspaceHash.trim() : '',
+            now,
+            skipIfLocked: true
+          });
+          const anchorAudit = [];
+          const wsRoot = typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : '';
+          if (wsRoot && !mining?.skipped) {
+            anchorAudit.push(auditMemoryAnchors({
+              dataDir,
+              workspaceRoot: wsRoot,
+              now,
+              force: true,
+              onlyIfGitHeadChanged: false,
+              settings,
+              skipIfLocked: true
+            }));
+          }
+          res = {
+            ok: Boolean(mining?.ok ?? true),
+            skipped: Boolean(mining?.skipped),
+            reason: mining?.reason || '',
+            merge,
+            mining,
+            anchorAudit
+          };
+        }
+
+        if (res?.skipped && res.reason === 'exclusive_lock') {
+          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可触发挖掘。', 'EXCLUSIVE_LOCK', 409);
+        }
+        broadcastEvolutionUpdated({
+          action: 'runMiningNow'
+        }, now);
+        return res;
+      }
+
+      case 'evolution.runBridgeNow': {
+        if (checkExclusiveLockSkip({ dataDir, skipIfLocked: true })) {
+          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可同步跨端记忆。', 'EXCLUSIVE_LOCK', 409);
+        }
+        const workers = getServiceWorkers() || {};
+        const now = Date.now();
+        let res;
+        if (typeof workers.evolutionMaintainer?.runBridgeNow === 'function') {
+          res = await workers.evolutionMaintainer.runBridgeNow({
+            now,
+            workspaceRoot: typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : '',
+            forceRebuild: params?.forceRebuild !== false
+          });
+        } else {
+          const settings = loadSettings({ dataDir });
+          const targets = (typeof params?.workspaceRoot === 'string' && params.workspaceRoot.trim())
+            ? [{ workspaceRoot: params.workspaceRoot.trim(), workspaceHash: safeComputeWorkspaceHash(params.workspaceRoot.trim()) }]
+            : collectKnownWorkspaces();
+          const workspaces = [];
+          let skippedLocked = false;
+          for (const item of targets) {
+            if (checkExclusiveLockSkip({ dataDir, skipIfLocked: true, now })) {
+              skippedLocked = true;
+              workspaces.push({ workspaceRoot: item.workspaceRoot, workspaceHash: item.workspaceHash, skippedLocked: true });
+              break;
+            }
+            const policy = resolveEffectivePolicy(settings, item.workspaceRoot, { dataDir, now, emitEvents: false });
+            const stackTags = Array.isArray(policy?.stackTags) ? policy.stackTags : [];
+            const bRes = await syncLegacyMemoriesForWorkspace(item.workspaceRoot, {
+              dataDir,
+              claudeProjectsDir,
+              upsertMemory: upsertProjectMemory,
+              rebuildIndex: rebuildMemoryIndex,
+              stackTags,
+              now,
+              skipIfLocked: true
+            });
+            if (bRes?.skippedLocked) {
+              skippedLocked = true;
+              workspaces.push({ workspaceRoot: item.workspaceRoot, workspaceHash: item.workspaceHash, ...bRes });
+              break;
+            }
+            let indexRebuilt = Number(bRes?.upsertedCount || 0) > 0;
+            if (!indexRebuilt && params?.forceRebuild !== false && item.workspaceHash) {
+              if (!checkExclusiveLockSkip({ dataDir, skipIfLocked: true, now })) {
+                rebuildMemoryIndex(item.workspaceHash, { dataDir, stackTags, now });
+                indexRebuilt = true;
+              } else {
+                skippedLocked = true;
+                workspaces.push({
+                  workspaceRoot: item.workspaceRoot,
+                  workspaceHash: item.workspaceHash,
+                  ...bRes,
+                  indexRebuilt: false,
+                  skippedLocked: true
+                });
+                break;
+              }
+            }
+            workspaces.push({ workspaceRoot: item.workspaceRoot, workspaceHash: item.workspaceHash, indexRebuilt, ...bRes });
+          }
+          res = {
+            ok: true,
+            skipped: skippedLocked,
+            reason: skippedLocked ? 'exclusive_lock' : '',
+            workspaces
+          };
+        }
+
+        if (res?.skipped && res.reason === 'exclusive_lock') {
+          throw createCodedError('CLI 持有 evolution.db.exclusive 独占锁，暂不可同步跨端记忆。', 'EXCLUSIVE_LOCK', 409);
+        }
+        broadcastEvolutionUpdated({
+          action: 'runBridgeNow'
+        }, now);
+        return res;
+      }
+
+      case 'policy.getEffective': {
+        return buildWorkspacePolicySnapshot(params?.workspaceRoot);
+      }
+
+      case 'policy.setProfile': {
+        const wsRoot = resolvePolicyWorkspace(params?.workspaceRoot);
+        if (!wsRoot) {
+          throw createInvalidParamsError('缺少工作区路径 workspaceRoot。');
+        }
+        let nextProfile = '';
+        if (params?.profile !== null && params?.profile !== undefined && params?.profile !== '') {
+          if (typeof params.profile !== 'string' || !VALID_PROJECT_PROFILES_SET.has(params.profile.trim())) {
+            throw createInvalidParamsError('项目画像 profile 必须为 heavy_engineering 或 light_mode。');
+          }
+          nextProfile = params.profile.trim();
+        }
+        savePrivatePolicyOverlay(wsRoot, { profile: nextProfile }, { dataDir });
+        const snapshot = buildWorkspacePolicySnapshot(wsRoot);
+        void broadcastEvent('policy-updated', snapshot);
+        return { ok: true, ...snapshot };
+      }
+
+      case 'policy.dismissLightModeSuggestion': {
+        const wsRoot = resolvePolicyWorkspace(params?.workspaceRoot);
+        if (!wsRoot) {
+          throw createInvalidParamsError('缺少工作区路径 workspaceRoot。');
+        }
+        savePrivatePolicyOverlay(wsRoot, { lightModeSuggestionDismissed: true }, { dataDir });
+        const snapshot = buildWorkspacePolicySnapshot(wsRoot);
+        void broadcastEvent('policy-updated', snapshot);
+        return { ok: true, ...snapshot };
+      }
+
+      case 'silent.getState': {
+        return getSilentModeState({ dataDir });
+      }
+
+      case 'silent.enable': {
+        let durationMs = DEFAULT_SILENT_DURATION_MS;
+        if (params?.durationMs !== undefined && params?.durationMs !== null) {
+          const rawDur = Number(params.durationMs);
+          if (!Number.isFinite(rawDur) || rawDur <= 0 || rawDur > 24 * 3600_000) {
+            throw createInvalidParamsError('静默时长 durationMs 必须为 1..86400000 毫秒之间的正数。');
+          }
+          durationMs = Math.trunc(rawDur);
+        }
+        const state = enableSilentMode({ dataDir, durationMs });
+        void broadcastEvent('silent-mode-changed', state);
+        return state;
+      }
+
+      case 'silent.clear': {
+        const res = clearSilentMode({ dataDir });
+        const state = { active: false, untilMs: 0, setAt: 0, remainingMs: 0 };
+        void broadcastEvent('silent-mode-changed', state);
+        return { ...res, ...state };
+      }
+
+      case 'panel.refreshModelCatalog': {
+        if (onRefreshQuota) {
+          await Promise.resolve(onRefreshQuota({ force: true })).catch(() => {});
+        }
+        const catalog = buildCatalogPayload();
+        return {
+          ok: true,
+          catalog,
+          models: catalog.models,
+          source: catalog.source,
+          fetchedAt: catalog.fetchedAt
+        };
+      }
+
+      case 'panel.importSettings': {
+        if (params?.confirmOverwrite !== true) {
+          throw createCodedError(
+            '导入配置将覆盖现有全部设置，必须显式确认 confirmOverwrite === true。',
+            'CONFIRMATION_REQUIRED',
+            400
+          );
+        }
+        let parsedRaw;
+        if (params?.settingsJson !== undefined) {
+          if (typeof params.settingsJson !== 'string' || !params.settingsJson.trim()) {
+            throw createInvalidParamsError('配置内容 settingsJson 必须为非空字符串。');
+          }
+          const byteLen = Buffer.byteLength(params.settingsJson, 'utf8');
+          if (byteLen > MAX_IMPORT_SETTINGS_BYTES) {
+            throw createCodedError('导入配置大小超过 256KB 安全上限。', 'PAYLOAD_TOO_LARGE', 413);
+          }
+          if (params.settingsJson.charCodeAt(0) === 0xfeff) {
+            throw createCodedError('拒绝包含 UTF-8 BOM 的配置 JSON，请先移除 BOM 头。', 'BOM_REJECTED', 400);
+          }
+          try {
+            parsedRaw = JSON.parse(params.settingsJson);
+          } catch {
+            throw createCodedError('导入配置 JSON 语法非法。', 'INVALID_JSON', 400);
+          }
+        } else {
+          if (!isPlainObject(params?.settings)) {
+            throw createInvalidParamsError('缺少有效的配置对象 settings 或 settingsJson。');
+          }
+          const jsonLen = Buffer.byteLength(JSON.stringify(params.settings), 'utf8');
+          if (jsonLen > MAX_IMPORT_SETTINGS_BYTES) {
+            throw createCodedError('导入配置大小超过 256KB 安全上限。', 'PAYLOAD_TOO_LARGE', 413);
+          }
+          parsedRaw = params.settings;
+        }
+
+        if (!isPlainObject(parsedRaw)) {
+          throw createInvalidParamsError('导入配置根节点必须为 JSON 对象。');
+        }
+
+        const cleaned = stripDangerousKeysDeep(parsedRaw);
+        const sanitized = sanitizeSettings(cleaned, { dataDir });
+        const saved = saveSettings(sanitized, { dataDir, replace: true });
+        await notifySettingsChanged();
+        return {
+          ok: true,
+          importedAt: Date.now(),
+          settings: saved
+        };
+      }
+
+      case 'panel.exportDiagnostics': {
+        const now = Date.now();
+        const settings = loadSettings({ dataDir });
+        const installedVersion = readInstalledVersion(pluginRoot, version);
+        const cdpStatus = getStatus();
+        const evoSummary = buildEvolutionSummaryPayload(now);
+        const silentMode = getSilentModeState({ dataDir, now });
+        const recentEvents = readEvents({ dataDir, limit: 50 }).map((evt) => {
+          if (!evt || typeof evt !== 'object') return evt;
+          const convId = typeof evt.conversationId === 'string' ? evt.conversationId.trim() : '';
+          if (convId) {
+            return { ...evt, conversationId: convId.length > 4 ? `${convId.slice(0, 4)}***` : '***' };
+          }
+          return evt;
+        });
+        const runningServers = typeof supervisor?.listAllRunning === 'function'
+          ? supervisor.listAllRunning().map((srv) => ({
+            name: srv.name,
+            status: srv.status,
+            configuredPort: srv.configuredPort ?? null,
+            actualPort: srv.actualPort ?? null,
+            workspaceRoot: srv.workspaceRoot || '',
+            error: srv.error || ''
+          }))
+          : [];
+
+        const rawDiagnostics = {
+          schemaVersion: 1,
+          generatedAt: now,
+          version: installedVersion,
+          platform: process.platform,
+          nodeVersion: process.version,
+          sidecar: {
+            id: 'tiangong-bridge',
+            version: installedVersion,
+            pid: process.pid,
+            startedAt: sidecarStartedAt,
+            uptimeMs: Math.max(0, now - sidecarStartedAt),
+            dataDir: getPluginDataDir(dataDir),
+            runningServersCount: computeRunningCount(),
+            runningServers
+          },
+          cdp: {
+            connected: Boolean(cdpStatus.connected),
+            attachedWindows: Number(cdpStatus.attachedWindows || 0),
+            everConnected: Boolean(cdpStatus.everConnected),
+            lastError: String(cdpStatus.lastError || ''),
+            portFile: String(cdpStatus.portFile || '')
+          },
+          evolution: {
+            dbExists: Boolean(evoSummary.dbExists),
+            signalsTotal: Number(evoSummary.signalsTotal || 0),
+            signalsUnprocessed: Number(evoSummary.signalsUnprocessed || 0),
+            memoriesByStatus: evoSummary.memoriesByStatus || { active: 0, stale: 0, archived: 0 },
+            inboxByStatus: evoSummary.inboxByStatus || { pending: 0, approved: 0, rejected: 0 },
+            exclusiveLockActive: Boolean(evoSummary.exclusiveLockActive)
+          },
+          silentMode,
+          settingsSummary: {
+            schemaVersion: settings.schemaVersion,
+            enabled: settings.enabled,
+            autoUpdate: settings.autoUpdate,
+            modules: settings.modules
+          },
+          recentEvents
+        };
+
+        let currentUserName = '';
+        try {
+          currentUserName = userInfo().username || '';
+        } catch {
+          currentUserName = process.env.USERNAME || process.env.USER || '';
+        }
+
+        const redactPass = redactSensitiveObject(rawDiagnostics, { currentUserName });
+        const diagnostics = scrubDiagnosticsAuthTokens(redactPass);
+
+        const diagDir = join(getPluginDataDir(dataDir), 'diagnostics');
+        const fileName = `diagnostics-${now}.json`;
+        const filePath = join(diagDir, fileName);
+        atomicWriteFileSync(filePath, JSON.stringify(diagnostics, null, 2) + '\n');
+
+        return {
+          ok: true,
+          fileName,
+          filePath,
+          generatedAt: now,
+          diagnostics
+        };
+      }
+
+      case 'panel.ackReminder': {
+        const workers = getServiceWorkers() || {};
+        const conversationId = typeof params?.conversationId === 'string' ? params.conversationId.trim() : '';
+        const all = Boolean(params?.all);
+        const nextState = typeof workers.reminderEngine?.acknowledge === 'function'
+          ? workers.reminderEngine.acknowledge({ conversationId, all })
+          : { unreadCount: 0, items: [] };
+        void broadcastEvent('reminder-cleared', {
+          ...nextState,
+          conversationId,
+          all
+        });
+        return {
+          ok: true,
+          ...nextState
+        };
       }
 
       default: {
@@ -2008,6 +3511,7 @@ export function createCdpBridge(options = {}) {
     pollOnce,
     syncSettings,
     broadcastEvent,
+    broadcastEvolutionUpdated,
     dispatchRpc,
     getStatus
   };

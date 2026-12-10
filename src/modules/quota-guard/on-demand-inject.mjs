@@ -18,7 +18,9 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readQuotaSamples } from '../../core/antigravity-db.mjs';
+import { appendPendingSignal } from '../../core/friction-log.mjs';
 import { isThirdPartyModel } from '../../core/models.mjs';
+import { workspaceHash } from '../../core/workspace-key.mjs';
 import {
   getBlueprintBinding,
   readBlueprint,
@@ -237,17 +239,6 @@ export function hasFrontendUiIntent(lastUserInput) {
   return true;
 }
 
-function isPureNonFrontendOrDiscussion(lastUserInput) {
-  const body = stripFencedCodeBlocks(String(lastUserInput || '')).trim();
-  const strippedBody = stripCodeBlocksAndInlineCode(String(lastUserInput || '')).trim();
-  if (!body || !strippedBody) return false;
-  if (isReadOnlyDiscussionOrQuestion(lastUserInput)) return true;
-  if (UI_BACKEND_TECH_RE.test(strippedBody) && !UI_STRONG_OBJECT_RE.test(strippedBody) && !hasFrontendPathToken(body)) {
-    return true;
-  }
-  return false;
-}
-
 function resolvePluginRootDir() {
   const envRoot = String(process.env.PLUGIN_ROOT || process.env.AGY_PLUGIN_ROOT || '').trim();
   if (
@@ -444,7 +435,7 @@ function collectPathsFromMultiReadArgs(args) {
   return out;
 }
 
-function extractMatchedPathsFromToolCall(toolName, rawArgs, pathPredicate) {
+export function extractMatchedPathsFromToolCall(toolName, rawArgs, pathPredicate) {
   const lower = String(toolName || '').trim().toLowerCase();
   const args = parseToolArgsObject(rawArgs);
   const matched = [];
@@ -714,6 +705,36 @@ function hashText(text) {
   return createHash('sha256').update(String(text || ''), 'utf8').digest('hex').slice(0, 16);
 }
 
+function resolveSafeWorkspaceHash(payload) {
+  try {
+    const hint = resolveWorkspaceHintFromPayload(payload);
+    if (!hint) return '';
+    return workspaceHash(hint, { requireExists: false });
+  } catch {
+    return '';
+  }
+}
+
+function recordOnDemandInjectSignal(settings, { channel, signal, conversationId, wsHash, dataDir, now }) {
+  try {
+    const evo = settings?.modules?.quotaGuard?.evolution;
+    if (evo?.enabled === false || evo?.frictionCollectionEnabled === false) return;
+    appendPendingSignal({
+      type: 'inject',
+      signalType: 'inject',
+      channel,
+      conversationId,
+      workspaceHash: wsHash,
+      target: channel,
+      fingerprint: `${channel}:${signal}`,
+      payload: { channel, signal },
+      ts: now
+    }, { dataDir });
+  } catch {
+    // 注入结果回采严格 Fail-Open，绝不阻断按需注入
+  }
+}
+
 /**
  * 评估本轮 PreInvocation 是否需要按需注入 Swarm 实时配表或实机流程验证非默认覆写声明
  */
@@ -734,6 +755,20 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   const treeHasActiveSwarm = Boolean(hierarchy?.treeHasActiveSwarm);
 
   const injectSteps = [];
+  let cachedWsHash = null;
+  const emitInjectSignal = (channel, signal) => {
+    if (cachedWsHash === null) {
+      cachedWsHash = resolveSafeWorkspaceHash(payload);
+    }
+    recordOnDemandInjectSignal(settings, {
+      channel,
+      signal,
+      conversationId,
+      wsHash: cachedWsHash,
+      dataDir,
+      now
+    });
+  };
   let cachedTurnEntries = null;
   const getTurnEntries = () => {
     if (cachedTurnEntries === null) {
@@ -828,6 +863,12 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
             systemMessage: `${prefixNotice}${combinedText}`
           }
         });
+        const swarmSignal = compactedSinceLastInject
+          ? 'compaction'
+          : (prev
+              ? 'config_update'
+              : (triggeredByCommand ? 'command' : (treeHasActiveSwarm ? 'active_swarm' : 'blueprint')));
+        emitInjectSignal('swarm_playbook', swarmSignal);
       }
     }
   }
@@ -947,9 +988,8 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
           signal = 'intent';
         } else if (Number.isFinite(invNum) && invNum >= 1) {
           const trail = detectTurnFileTrailFromEntries(getTurnEntries(), isFrontendUiPath);
-          const allowFileTrail = trail.matched.length > 0 &&
-            (trail.hasWrite || !isReadOnlyDiscussionOrQuestion(lastUserInput));
-          if (allowFileTrail) {
+          // 信号 B 收紧：仅存在前端写操作时唤醒，纯只读（read_file/view_file/read_files/fast_read_files）零唤醒
+          if (trail.matched.length > 0 && trail.hasWrite) {
             matchedPaths = trail.matched;
             shouldInjectUi = true;
             signal = 'file_trail';
@@ -961,11 +1001,11 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
           const trail = Number.isFinite(invNum) && invNum >= 1
             ? detectTurnFileTrailFromEntries(getTurnEntries(), isFrontendUiPath)
             : { matched: [], hasWrite: false };
-          const allowFileTrail = trail.matched.length > 0 &&
-            (trail.hasWrite || !isReadOnlyDiscussionOrQuestion(lastUserInput));
+          const allowFileTrail = trail.matched.length > 0 && trail.hasWrite;
           matchedPaths = allowFileTrail ? trail.matched : [];
           const hasExplicitSignal = triggeredByCommand || triggeredByIntent || allowFileTrail;
-          if (hasExplicitSignal || !isPureNonFrontendOrDiscussion(lastUserInput)) {
+          const startedByCommand = prevUi?.signal === 'command';
+          if (hasExplicitSignal || startedByCommand) {
             shouldInjectUi = true;
             compacted = true;
             signal = triggeredByCommand
@@ -997,6 +1037,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
             })
           }
         });
+        emitInjectSignal('ui_craft', signal);
       }
     }
   }
@@ -1099,6 +1140,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
             })
           }
         });
+        emitInjectSignal('sculta_3d', signal);
       }
     }
   }

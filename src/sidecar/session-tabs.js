@@ -2400,6 +2400,7 @@ import {
           if (isNativeDialogOpen(dlg)) return true;
         }
         const nestedHosts = root.querySelectorAll(
+          '[' + ROOT_ATTR + '], ' +
           '[' + ROOT_ATTR + '="release-notes-modal"], ' +
           '[' + ROOT_ATTR + '="panel-overlay"], ' +
           '[' + ROOT_ATTR + '="panel-page"]'
@@ -2411,6 +2412,17 @@ import {
         }
       } catch {
         // 忽略宿主 querySelectorAll 异常
+      }
+    }
+    if ((depth || 0) === 0 && root.body && root.body.children && root.body.children.length > 0) {
+      try {
+        for (const child of root.body.children) {
+          if (child && child.shadowRoot && findOpenNativeDialogInRoot(child.shadowRoot, nextDepth)) {
+            return true;
+          }
+        }
+      } catch {
+        // 忽略子树 ShadowRoot 检查异常
       }
     }
     if (typeof root.querySelector === 'function') {
@@ -6283,7 +6295,7 @@ import {
   }
 
   function onDocumentKeyDown(event) {
-    if (disposed || !event) return;
+    if (disposed || !event || event.defaultPrevented === true) return;
     const doc = getDoc();
     if (hasOpenTopNativeDialog(doc) || hasOpenDevServersModal(doc)) return;
     if (event.key === 'Escape') {
@@ -6308,7 +6320,7 @@ import {
   }
 
   function onWindowKeyDown(event) {
-    if (disposed || !event || event.key !== 'Escape') return;
+    if (disposed || !event || event.key !== 'Escape' || event.defaultPrevented === true) return;
     const doc = getDoc();
     if (hasOpenTopNativeDialog(doc) || hasOpenDevServersModal(doc)) return;
     handleEscapeKey(event);

@@ -9,6 +9,32 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { sanitizeTerminalText, normalizePositiveInt } from './cli-contract.mjs';
+import {
+  matchGlob,
+  matchPathGlob,
+  matchSegmentWildcard,
+  normalizeGlobSegments,
+  normalizeSlashes
+} from './path-glob.mjs';
+import {
+  MAX_HYGIENE_RULE_FILES,
+  MAX_HYGIENE_RULE_MESSAGE_CHARS,
+  MAX_HYGIENE_RULE_PATTERN_CHARS
+} from './evolution-contract.mjs';
+import {
+  ADJACENT_PREFIX_PLACEHOLDER_RE,
+  ADJACENT_SUFFIX_PLACEHOLDER_RE,
+  BIDI_CONTROL_RE,
+  CONVERSATION_FIXTURE_LINE_RE,
+  CONVERSATION_REGEX_LITERAL_RE,
+  CONVERSATION_URI_RE,
+  POSIX_USER_PATH_RE,
+  SECRET_PATTERNS,
+  SECRET_PLACEHOLDER_RE,
+  WIN_USER_PATH_RE,
+  isPlaceholderUsername,
+  maskSecretToken
+} from './privacy-redact.mjs';
 
 export const HYGIENE_SEVERITIES = Object.freeze({
   BLOCK: 'block',
@@ -36,47 +62,6 @@ const BINARY_EXTS = new Set([
 
 const VALID_PERSONAL_PATH_POLICIES = new Set(['remote_only', 'always', 'warn_only']);
 
-const PLACEHOLDER_USERNAMES = new Set([
-  '<user>', '<username>', '<name>', 'user', 'username', 'alice', 'bob',
-  'example', 'yourname', 'runner', 'vscode', 'admin', 'test', 'xxx', 'dev', 'foo', 'bar'
-]);
-
-const SECRET_PLACEHOLDER_RE = /(?:EXAMPLE|DUMMY|FAKE|PLACEHOLDER|XXXX|00000000)/i;
-const ADJACENT_PREFIX_PLACEHOLDER_RE = /(?:EXAMPLE|DUMMY|FAKE|PLACEHOLDER|XXXX)[_-]$/i;
-const ADJACENT_SUFFIX_PLACEHOLDER_RE = /^[_-](?:EXAMPLE|DUMMY|FAKE|PLACEHOLDER|XXXX)/i;
-const SECRET_PATTERNS = [
-  {
-    label: 'GitHub Token',
-    re: /(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])/g
-  },
-  {
-    label: 'GitHub Fine-Grained PAT',
-    re: /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{30,}(?![A-Za-z0-9_])/g
-  },
-  {
-    label: 'Google API Key',
-    re: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35,}(?![A-Za-z0-9_-])/g
-  },
-  {
-    label: 'API Secret Key (sk-)',
-    re: /(?<![A-Za-z0-9_-])sk-(?:proj-)?[A-Za-z0-9]{24,}(?![A-Za-z0-9_-])/g
-  },
-  {
-    label: 'Private Key Block',
-    re: /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g,
-    allowLinePlaceholder: true
-  }
-];
-
-const CONVERSATION_URI_RE = /conversation:\/\/[0-9a-f-]{8,}/gi;
-const CONVERSATION_REGEX_LITERAL_RE = /new\s+RegExp\b|\/[^/\r\n]*conversation:\\\//i;
-const CONVERSATION_FIXTURE_LINE_RE = /(?:EXAMPLE|DUMMY|FAKE|PLACEHOLDER|XXXX|00000000-0000|11111111-1111|aaaaaaaa-aaaa|12345678-1234)/i;
-
-const BIDI_CONTROL_RE = /[\u202A-\u202E\u2066-\u2069\u200E\u200F\u061C]/g;
-
-const WIN_USER_PATH_RE = /(?<![A-Za-z0-9_])([A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)(<[^>\s]+>|\$\{[^}\s]+\}|\{[^}\s]+\}|[^\s\\\/"'`:;,)}\]>]+)(?:(?:\\\\|\\|\/)[^\s"'`<>)}\]]*)?)/gi;
-const POSIX_USER_PATH_RE = /(^|[\s"'`(=,:;\[\]{}<>|]|file:\/\/)(\/(?:Users|home)\/(<[^>\s]+>|\$\{[^}\s]+\}|\{[^}\s]+\}|[^\s\\\/"'`:;,)}\]>]+)(?:\/[^\s"'`<>)}\]]*)?)/g;
-
 const NON_ASCII_RE = /[^\x00-\x7F]/;
 const EMOJI_PICTOGRAPHIC_RE = /\p{Extended_Pictographic}/u;
 
@@ -92,10 +77,6 @@ const HAS_FILE_EXT_RE = /\.[a-zA-Z0-9_-]{1,10}$/;
 const RETIRED_MODEL_ID_RE = /(?<![A-Za-z0-9_.-])(?:claude-(?:instant|2(?:\.[01])?|3(?:[-.][57])?-(?:sonnet|opus|haiku)(?:-[0-9]{8})?|opus-4-(?:(?:0|1|5)(?:-[0-9]{8})?|[0-9]{8})|sonnet-4-(?:(?:0|5)(?:-[0-9]{8})?|[0-9]{8}))|gemini-(?:1\.0|1\.5|2\.0)-(?:pro|flash)(?:-[a-z0-9.-]+)?|gpt-(?:3\.5-turbo|4-turbo|4-0314|4-0613)(?:-[a-z0-9.-]+)?)(?![A-Za-z0-9_.-])/gi;
 const STALE_MODEL_EXEMPT_LINE_RE = /(?:退役|弃用|已移除|旧版|迁移|禁止使用|不要使用|替代|deprecated|retired|obsolete|removed|legacy|migration|do\s+not\s+use|replace\s+with|new\s+RegExp)/i;
 
-function normalizeSlashes(p) {
-  return String(p || '').trim().replace(/\\/g, '/').replace(/^\.\/+/, '');
-}
-
 function hasUtf8Bom(buf) {
   return Buffer.isBuffer(buf) && buf.length >= 3 && buf[0] === 0xEF && buf[1] === 0xBB && buf[2] === 0xBF;
 }
@@ -107,13 +88,6 @@ function isBinaryBuffer(buf, ext) {
     if (buf[i] === 0) return true;
   }
   return false;
-}
-
-function maskSecretToken(raw) {
-  const s = String(raw || '');
-  if (s.startsWith('-----BEGIN')) return s;
-  if (s.length <= 12) return `${s.slice(0, 4)}***`;
-  return `${s.slice(0, 6)}***${s.slice(-4)}`;
 }
 
 function formatBidiSnippet(line) {
@@ -134,6 +108,86 @@ function isPlainObject(val) {
 
 const MAX_IGNORE_RULES = 200;
 const MAX_IGNORE_PATTERN_LEN = 512;
+const MAX_CUSTOM_RULES = 50;
+const MAX_CUSTOM_RULE_HITS_PER_FILE = 20;
+
+function isSafeRelativeRulePattern(rawPath) {
+  if (typeof rawPath !== 'string') return false;
+  const rawTrim = rawPath.trim();
+  if (!rawTrim || rawTrim.length > MAX_IGNORE_PATTERN_LEN) return false;
+  const norm = normalizeSlashes(rawTrim);
+  if (!norm) return false;
+  if (rawTrim.startsWith('/') || rawTrim.startsWith('\\') || isAbsolute(rawTrim) || isAbsolute(norm) || /^[A-Za-z]:/.test(norm)) {
+    return false;
+  }
+  if (/(?:^|\/)\.\.(?:\/|$)/.test(norm)) return false;
+  return true;
+}
+
+function sanitizeCustomRuleFiles(rawFiles) {
+  if (rawFiles === undefined || rawFiles === null) {
+    return { valid: true, files: [] };
+  }
+  if (!Array.isArray(rawFiles)) {
+    return { valid: false, files: [] };
+  }
+  if (rawFiles.length === 0) {
+    return { valid: true, files: [] };
+  }
+  const files = [];
+  const seen = new Set();
+  for (const rawItem of rawFiles) {
+    if (files.length >= MAX_HYGIENE_RULE_FILES) break;
+    if (!isSafeRelativeRulePattern(rawItem)) continue;
+    const norm = normalizeSlashes(rawItem).replace(/\/+$/, '');
+    if (!norm) continue;
+    const key = norm.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    files.push(norm);
+  }
+  // 声明了非空 files 但全部非法/越界时，拒绝整条规则，严禁退化为全仓通配
+  if (files.length === 0) {
+    return { valid: false, files: [] };
+  }
+  return { valid: true, files };
+}
+
+function normalizeCustomRules(rawRules, { compileRegex = false } = {}) {
+  if (!Array.isArray(rawRules)) return [];
+  const out = [];
+  for (const item of rawRules) {
+    if (out.length >= MAX_CUSTOM_RULES) break;
+    if (!isPlainObject(item)) continue;
+    if (typeof item.pattern !== 'string') continue;
+    const pattern = item.pattern.trim();
+    if (!pattern || pattern.length > MAX_HYGIENE_RULE_PATTERN_CHARS) continue;
+
+    let regex;
+    try {
+      regex = new RegExp(pattern);
+    } catch {
+      continue;
+    }
+
+    const fileCheck = sanitizeCustomRuleFiles(item.files);
+    if (!fileCheck.valid) continue;
+
+    const rawMessage = typeof item.message === 'string' ? item.message.trim() : '';
+    const message = (rawMessage || `命中自定义卫生规则：${pattern.slice(0, 60)}`).slice(0, MAX_HYGIENE_RULE_MESSAGE_CHARS);
+    const sevRaw = String(item.severity || '').trim().toLowerCase();
+    const severity = sevRaw === HYGIENE_SEVERITIES.BLOCK
+      ? HYGIENE_SEVERITIES.BLOCK
+      : HYGIENE_SEVERITIES.WARN;
+
+    if (compileRegex) {
+      out.push({ pattern, regex, message, files: fileCheck.files, severity });
+    } else {
+      out.push({ pattern, message, files: fileCheck.files, severity });
+    }
+  }
+  return out;
+}
 
 function isInsideDir(rootDir, targetAbs) {
   const rel = relative(rootDir, targetAbs).replace(/\\/g, '/');
@@ -154,70 +208,6 @@ function classifyWorkspacePath(workspaceRoot, absPath) {
   if (!existsSync(absPath)) return 'missing';
   if (workspaceRoot && !isPathInsideWorkspace(workspaceRoot, absPath)) return 'outside';
   return 'ok';
-}
-
-function matchSegmentWildcard(pat, text) {
-  let pi = 0;
-  let ti = 0;
-  let star = -1;
-  let mark = 0;
-  while (ti < text.length) {
-    if (pi < pat.length && (pat[pi] === '?' || pat[pi] === text[ti])) {
-      pi += 1;
-      ti += 1;
-    } else if (pi < pat.length && pat[pi] === '*') {
-      star = pi;
-      pi += 1;
-      mark = ti;
-    } else if (star !== -1) {
-      pi = star + 1;
-      mark += 1;
-      ti = mark;
-    } else {
-      return false;
-    }
-  }
-  while (pi < pat.length && pat[pi] === '*') pi += 1;
-  return pi === pat.length;
-}
-
-function matchPathGlob(patSegs, pathSegs) {
-  const P = patSegs.length;
-  const T = pathSegs.length;
-  const stride = T + 1;
-  const memo = new Uint8Array((P + 1) * stride);
-
-  function dfs(pi, ti) {
-    const key = pi * stride + ti;
-    const cached = memo[key];
-    if (cached !== 0) return cached === 2;
-
-    let ok = false;
-    if (pi === P && ti === T) {
-      ok = true;
-    } else if (pi < P && patSegs[pi] === '**') {
-      ok = dfs(pi + 1, ti) || (ti < T && dfs(pi, ti + 1));
-    } else if (pi < P && ti < T && matchSegmentWildcard(patSegs[pi], pathSegs[ti])) {
-      ok = dfs(pi + 1, ti + 1);
-    }
-
-    memo[key] = ok ? 2 : 1;
-    return ok;
-  }
-
-  return dfs(0, 0);
-}
-
-function normalizeGlobSegments(cleanPattern) {
-  const collapsed = cleanPattern.replace(/(?:\*\*\/)+/g, '**/');
-  const rawSegs = collapsed.split('/').filter(Boolean);
-  const segs = [];
-  for (const rawSeg of rawSegs) {
-    const seg = rawSeg === '**' ? '**' : rawSeg.replace(/\*{2,}/g, '*');
-    if (seg === '**' && segs[segs.length - 1] === '**') continue;
-    segs.push(seg.toLowerCase());
-  }
-  return segs;
 }
 
 function compileIgnoreMatcher(ignorePaths) {
@@ -483,6 +473,8 @@ export function loadProjectHygieneConfig(workspaceRoot) {
       }
     }
 
+    const customRules = normalizeCustomRules(parsed.customRules, { compileRegex: false });
+
     return {
       ignorePaths,
       noEmoji: parsed.noEmoji === true,
@@ -490,7 +482,8 @@ export function loadProjectHygieneConfig(workspaceRoot) {
       maxRuleWarnBytes,
       maxRuleBlockBytes,
       blockPersonalPaths,
-      syncTokens
+      syncTokens,
+      customRules
     };
   } catch {
     return null;
@@ -508,16 +501,6 @@ function isTestOrFixtureFile(relFile) {
   if (!norm) return false;
   if (/(?:^|\/)(?:test|tests|__tests__|fixtures)\//.test(norm)) return true;
   if (/(?:^|\/)[^/]+\.test\.[^/]+$/.test(norm)) return true;
-  return false;
-}
-
-function isPlaceholderUsername(rawName) {
-  const clean = String(rawName || '').trim();
-  if (!clean) return true;
-  if (PLACEHOLDER_USERNAMES.has(clean.toLowerCase())) return true;
-  if (/^<[^>]+>$/.test(clean) || /^\{[^}]+\}$/.test(clean) || /^\$\{[^}]+\}$/.test(clean)) return true;
-  if (/^%[^%]+%$/.test(clean) || /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(clean)) return true;
-  if (/^x{3,}$/i.test(clean)) return true;
   return false;
 }
 
@@ -981,6 +964,40 @@ function checkLineRules({
   }
 }
 
+function checkCustomRules({ lines, relFile, customRules, findings }) {
+  if (!Array.isArray(customRules) || customRules.length === 0) return;
+
+  for (const rule of customRules) {
+    if (Array.isArray(rule.files) && rule.files.length > 0) {
+      const matchedFile = rule.files.some((glob) => matchGlob(glob, relFile));
+      if (!matchedFile) continue;
+    }
+
+    let fileHits = 0;
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx];
+      if (!line) continue;
+      let hit = false;
+      try {
+        hit = rule.regex.test(line);
+      } catch {
+        break;
+      }
+      if (!hit) continue;
+      findings.push({
+        severity: rule.severity,
+        code: 'custom_rule',
+        file: relFile,
+        line: idx + 1,
+        message: rule.message,
+        snippet: makeSnippet(line)
+      });
+      fileHits += 1;
+      if (fileHits >= MAX_CUSTOM_RULE_HITS_PER_FILE) break;
+    }
+  }
+}
+
 function checkSyncTokens({
   syncTokens,
   workspaceRoot,
@@ -1087,6 +1104,7 @@ export function auditWorkspaceHygiene(files, opts = {}) {
     : (process.env.USERNAME || process.env.USER || '');
 
   const isIgnored = compileIgnoreMatcher(projectConfig?.ignorePaths);
+  const compiledCustomRules = normalizeCustomRules(projectConfig?.customRules, { compileRegex: true });
   const wsInPersonalConfigDir = isWorkspaceInsidePersonalConfigDir(workspaceRoot);
 
   const scannedFiles = [];
@@ -1221,6 +1239,16 @@ export function auditWorkspaceHygiene(files, opts = {}) {
         noEmoji,
         findings
       });
+
+      // (l) .claude/hygiene.json customRules 自定义规则扫描
+      if (compiledCustomRules.length > 0) {
+        checkCustomRules({
+          lines,
+          relFile,
+          customRules: compiledCustomRules,
+          findings
+        });
+      }
     } catch {
       // Fail-Open：单文件读取异常跳过
     }

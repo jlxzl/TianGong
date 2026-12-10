@@ -123,6 +123,14 @@ export interface InsightsSettings {
   contextJumpEnabled?: boolean;
   contextModalShortcut?: string;
   numberFormat?: NumberFormatMode;
+  reminders?: RemindersSettings;
+}
+
+export interface RemindersSettings {
+  titleBadgeEnabled: boolean;
+  systemNotificationEnabled: boolean;
+  cacheIdleLeadMinutes: number;
+  cooldownSec: number;
 }
 
 export interface UsageCostBreakdown {
@@ -1117,3 +1125,278 @@ export type InsightsHostCaller = (
   params?: Record<string, unknown>,
   timeoutMs?: number
 ) => Promise<any>;
+
+/* ============================================================================
+ * v0.21.0 W4 演进收件箱、跨端记忆库、画像策略、静默 1h、服务编排、提醒与诊断契约
+ * ============================================================================ */
+
+export type EvolutionRpcMethod =
+  | 'evolution.getSummary'
+  | 'evolution.listInbox'
+  | 'evolution.decideProposal'
+  | 'evolution.listMemories'
+  | 'evolution.upsertMemory'
+  | 'evolution.updateMemoryStatus'
+  | 'evolution.runMiningNow'
+  | 'evolution.runBridgeNow';
+
+export type PolicyRpcMethod =
+  | 'policy.getEffective'
+  | 'policy.setProfile'
+  | 'policy.dismissLightModeSuggestion';
+
+export type SilentRpcMethod =
+  | 'silent.getState'
+  | 'silent.enable'
+  | 'silent.clear';
+
+export type DevServersExtendedRpcMethod =
+  | 'servers.saveGroups'
+  | 'servers.startGroup'
+  | 'servers.stopGroup'
+  | 'servers.findPortOwner'
+  | 'servers.killPortOwner';
+
+export type PanelExtendedRpcMethod =
+  | 'panel.importSettings'
+  | 'panel.refreshModelCatalog'
+  | 'panel.exportDiagnostics'
+  | 'panel.ackReminder';
+
+export type EvolutionTargetKind =
+  | 'memory_private'
+  | 'memory_shared'
+  | 'memory_stack'
+  | 'memory_global'
+  | 'hygiene_rule'
+  | 'checklist_item'
+  | 'skill_draft'
+  | 'tiangong_calibration'
+  | 'stale_cleanup';
+
+export type EvolutionMemoryScope =
+  | 'project_private'
+  | 'project_shared'
+  | 'stack'
+  | 'global';
+
+export type EvolutionMemoryStatus = 'active' | 'stale' | 'archived';
+
+export type EvolutionInboxStatus = 'pending' | 'approved' | 'rejected';
+
+export type ProjectProfileName = 'heavy_engineering' | 'light_mode';
+
+export type PolicySourceLayer = 'global' | 'profile' | 'repo' | 'private';
+
+export interface EvolutionCodeAnchor {
+  file: string;
+  line: number;
+  snippet: string;
+  pkg?: string;
+}
+
+export interface EvolutionInboxItem {
+  id: number;
+  createdMs: number;
+  workspaceHash: string;
+  targetKind: EvolutionTargetKind;
+  title: string;
+  rationale: string;
+  evidence: Record<string, unknown>;
+  draftPayload: Record<string, unknown>;
+  dedupeKey: string;
+  estimatedTokenTax: number | null;
+  status: EvolutionInboxStatus;
+  decidedMs: number | null;
+}
+
+export interface EvolutionMemoryItem {
+  id: number;
+  scope: EvolutionMemoryScope;
+  workspaceHash: string;
+  stackTag: string;
+  sourceType: 'native' | 'claude_bridge' | 'checklist_bridge' | string;
+  category: string;
+  title: string;
+  guidance: string;
+  pathGlobs: string[];
+  errorSignatures: string[];
+  keywords: string[];
+  codeAnchors: EvolutionCodeAnchor[];
+  sourceEvidence: Record<string, unknown>;
+  status: EvolutionMemoryStatus;
+  hitCount: number;
+  lastHitMs: number | null;
+  createdMs: number;
+  updatedMs: number;
+}
+
+export interface EvolutionSummaryPayload {
+  dbExists: boolean;
+  signalsTotal: number;
+  signalsUnprocessed: number;
+  memoriesByStatus: {
+    active: number;
+    stale: number;
+    archived: number;
+  };
+  inboxByStatus: {
+    pending: number;
+    approved: number;
+    rejected: number;
+  };
+  exclusiveLockActive: boolean;
+  maintainerStatus?: {
+    enabled: boolean;
+    frictionCollectionEnabled: boolean;
+    running: boolean;
+    lastRunAt: number;
+    lastOkAt: number;
+    lastMergeAt: number;
+    lastCollectAt: number;
+    lastMiningAt: number;
+    lastAnchorAuditAt: number;
+    lastPruneAt: number;
+    lastBridgeAt: number;
+    lastError: string;
+    lastSummary: string;
+    observedWorkspacesCount: number;
+  } | null;
+  observedWorkspaces?: Array<{
+    workspaceRoot: string;
+    workspaceHash: string;
+    name: string;
+  }>;
+}
+
+export interface EffectivePolicySourceEntry {
+  key: string;
+  label: string;
+  value: unknown;
+  defaultValue: unknown;
+  source: PolicySourceLayer;
+}
+
+export interface LightModeSuggestion {
+  shouldSuggest: boolean;
+  code?: 'no_git' | 'docs_only' | string;
+  reason: string;
+}
+
+export interface WorkspacePolicySnapshot {
+  workspaceRoot: string;
+  workspaceHash: string;
+  profile: ProjectProfileName;
+  profileSource: PolicySourceLayer;
+  stackTags: string[];
+  hasRepoConfig: boolean;
+  hasPrivateOverlay: boolean;
+  repoConfigPath: string;
+  privatePolicyPath: string;
+  deniedKeys: string[];
+  relaxedKeys: string[];
+  ignoredKeys: string[];
+  entries: EffectivePolicySourceEntry[];
+  lightModeSuggestion: LightModeSuggestion;
+}
+
+export interface SilentModeState {
+  active: boolean;
+  untilMs: number;
+  setAt: number;
+  remainingMs: number;
+}
+
+export interface ReminderPayload {
+  id: string;
+  kind: 'cache_idle';
+  conversationId: string;
+  ctxTokens: number;
+  idleMinutes: number;
+  lastRequestMs: number;
+  model: string;
+  isActive: boolean;
+  titleBadgeEnabled: boolean;
+  systemNotificationEnabled: boolean;
+  title: string;
+  message: string;
+  createdAt: number;
+  unreadCount?: number;
+}
+
+export interface ReminderUnreadState {
+  unreadCount: number;
+  items: ReminderPayload[];
+}
+
+export interface PortOwnerInfo {
+  port: number;
+  pid: number;
+  processName: string;
+  commandLine?: string;
+  commandSummary?: string;
+}
+
+export interface PortOwnerLookupResponse {
+  ok: boolean;
+  found: boolean;
+  port: number;
+  owner: PortOwnerInfo | null;
+}
+
+export interface DevServerReadyCheckConfig {
+  type: 'http' | 'logRegex';
+  path?: string;
+  expectStatus?: [number, number];
+  timeoutSec?: number;
+  pattern?: string;
+}
+
+export interface DevServerAutoRestartConfig {
+  enabled: boolean;
+  maxRetries: number;
+  backoffMs: number;
+  maxBackoffMs: number;
+}
+
+export interface DevServerGroupStartResult {
+  ok: boolean;
+  group: string;
+  order: string[];
+  started: string[];
+  remaining: string[];
+  failed: {
+    name: string;
+    code: string;
+    error: string;
+  } | null;
+}
+
+export interface DiagnosticsBundlePayload {
+  schemaVersion: number;
+  generatedAt: number;
+  version: string;
+  platform: string;
+  nodeVersion: string;
+  sidecar: Record<string, unknown>;
+  cdp: Record<string, unknown>;
+  evolution: {
+    dbExists: boolean;
+    signalsTotal: number;
+    signalsUnprocessed: number;
+    memoriesByStatus: Record<string, number>;
+    inboxByStatus: Record<string, number>;
+    exclusiveLockActive: boolean;
+  };
+  silentMode: SilentModeState;
+  settingsSummary: Record<string, unknown>;
+  recentEvents: Array<Record<string, unknown>>;
+}
+
+export interface DiagnosticsExportResponse {
+  ok: boolean;
+  fileName: string;
+  filePath: string;
+  generatedAt: number;
+  diagnostics: DiagnosticsBundlePayload;
+}

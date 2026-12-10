@@ -2,9 +2,25 @@
  * 额度守卫模块辅助函数：逃生口检测、角色模型表格式化、角色名推断与收尾状态判定
  */
 
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  unlinkSync
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 import { formatModelLabel } from '../../core/models.mjs';
 import { BUILTIN_SUBAGENT_NAMES, isReviewWorkerName } from '../../core/antigravity-db.mjs';
-import { getStateKey, updateStateKey } from '../../core/state.mjs';
+import { atomicWriteFileSync, withFileLockSync } from '../../core/atomic-fs.mjs';
+import { readEvents } from '../../core/events.mjs';
+import { resolveEffectiveSettings } from '../../core/project-policy.mjs';
+import { getPluginDataDir } from '../../core/settings.mjs';
+import { getStatePath, getStateKey, updateStateKey } from '../../core/state.mjs';
 
 /**
  * 收尾回复末尾固定附带的标准提醒：建议复制提示词开新会话而非回旧会话压缩
@@ -64,21 +80,7 @@ export function getCustomSubagentTypes(conversationIds, { dataDir, now = Date.no
   return out;
 }
 
-/**
- * 检测用户输入是否包含指定逃生口标签（如 #allow-3p / #force / #continue / #skip-review）
- * - 先剥离成对代码块与行内反引号，避免正文讨论/引用规则时误触发
- * - 兼容中文紧邻（如 "请继续#force"），同时避免误匹配前缀子串（如 #forced）
- */
-export function hasEscapeHatch(lastUserInput, tag) {
-  if (typeof lastUserInput !== 'string' || !lastUserInput) return false;
-  const escaped = String(tag || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  if (!escaped) return false;
-  const stripped = lastUserInput
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/`[^`\r\n]*`/g, ' ');
-  const re = new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, 'i');
-  return re.test(stripped);
-}
+export { hasEscapeHatch } from './escape-hatch.mjs';
 
 /**
  * 根据 worker 命名规范推断匹配的角色与推荐模型（带严格分隔边界与前缀优先规则，避免误匹配 fixtures / visualizer / fix-visual）
@@ -598,4 +600,199 @@ export function isConversationInWindDown(
 
 export function formatShortModelDisplay(modelId) {
   return formatModelLabel(modelId) || String(modelId || '');
+}
+
+const MAX_SILENT_MODE_FILE_BYTES = 16384;
+const DEFAULT_SILENT_DURATION_MS = 3600_000;
+
+/**
+ * 获取临时静默状态文件路径（${PLUGIN_DATA}/silent-mode.json）
+ */
+export function getSilentModePath(dataDir) {
+  return join(getPluginDataDir(dataDir), 'silent-mode.json');
+}
+
+/**
+ * 读取临时静默 1h 状态（到期自动失效，含 BOM / 超限 / 损坏 JSON 一律 Fail-Open 返回非激活）
+ */
+export function getSilentModeState({ dataDir, now = Date.now() } = {}) {
+  const safeNow = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const inactive = { active: false, untilMs: 0, setAt: 0, remainingMs: 0 };
+  try {
+    const filePath = getSilentModePath(dataDir);
+    if (!existsSync(filePath)) return inactive;
+    const st = statSync(filePath);
+    if (!st.isFile() || st.size > MAX_SILENT_MODE_FILE_BYTES) return inactive;
+    const rawBuf = readFileSync(filePath);
+    if (!rawBuf || rawBuf.length > MAX_SILENT_MODE_FILE_BYTES) return inactive;
+    if (rawBuf.length >= 3 && rawBuf[0] === 0xef && rawBuf[1] === 0xbb && rawBuf[2] === 0xbf) {
+      return inactive;
+    }
+    const parsed = JSON.parse(rawBuf.toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return inactive;
+    const untilMs = Number(parsed.untilMs);
+    const setAt = Number(parsed.setAt);
+    if (!Number.isFinite(untilMs) || untilMs <= 0) return inactive;
+    const safeSetAt = Number.isFinite(setAt) && setAt > 0 ? setAt : 0;
+    if (untilMs <= safeNow) {
+      return { active: false, untilMs, setAt: safeSetAt, remainingMs: 0 };
+    }
+    return {
+      active: true,
+      untilMs,
+      setAt: safeSetAt,
+      remainingMs: untilMs - safeNow
+    };
+  } catch {
+    return inactive;
+  }
+}
+
+/**
+ * 判断当前时刻是否处于临时静默期（同时兼容 isSilentActive(now)、isSilentActive(now, { dataDir }) 与 isSilentActive({ dataDir, now })）
+ */
+export function isSilentActive(nowOrOpts = Date.now(), opts = {}) {
+  let now;
+  let dataDir;
+  if (nowOrOpts && typeof nowOrOpts === 'object') {
+    now = Number.isFinite(Number(nowOrOpts.now)) ? Number(nowOrOpts.now) : Date.now();
+    dataDir = nowOrOpts.dataDir;
+  } else {
+    now = Number.isFinite(Number(nowOrOpts)) ? Number(nowOrOpts) : Date.now();
+    dataDir = opts?.dataDir;
+  }
+  return getSilentModeState({ dataDir, now }).active;
+}
+
+/**
+ * 开启临时静默模式（默认 1 小时 = 3600000ms），原子写入 silent-mode.json
+ */
+export function enableSilentMode({ dataDir, durationMs = DEFAULT_SILENT_DURATION_MS, now = Date.now() } = {}) {
+  const safeNow = Number.isFinite(Number(now)) ? Math.trunc(Number(now)) : Date.now();
+  const safeDur = Number.isFinite(Number(durationMs)) && Number(durationMs) > 0
+    ? Math.trunc(Number(durationMs))
+    : DEFAULT_SILENT_DURATION_MS;
+  const untilMs = safeNow + safeDur;
+  const filePath = getSilentModePath(dataDir);
+  withFileLockSync(`${filePath}.lock`, () => {
+    atomicWriteFileSync(filePath, JSON.stringify({ untilMs, setAt: safeNow }, null, 2) + '\n');
+  });
+  return {
+    active: true,
+    untilMs,
+    setAt: safeNow,
+    remainingMs: safeDur
+  };
+}
+
+/**
+ * 取消临时静默模式（原子删除 silent-mode.json，Fail-Open）
+ */
+export function clearSilentMode({ dataDir } = {}) {
+  const filePath = getSilentModePath(dataDir);
+  try {
+    withFileLockSync(`${filePath}.lock`, () => {
+      if (existsSync(filePath)) {
+        unlinkSync(filePath);
+      }
+    });
+    return { ok: true, active: false, untilMs: 0, setAt: 0, remainingMs: 0 };
+  } catch {
+    return { ok: false, active: false, untilMs: 0, setAt: 0, remainingMs: 0 };
+  }
+}
+
+/**
+ * 按 Hook 约定解析工作区路径（workspaceRoot -> workspacePaths[0] -> cwd）
+ */
+export function resolvePolicyWorkspaceRoot(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  const direct = String(payload.workspaceRoot || '').trim();
+  if (direct) return direct;
+  if (Array.isArray(payload.workspacePaths)) {
+    for (const p of payload.workspacePaths) {
+      const clean = String(p || '').trim();
+      if (clean) return clean;
+    }
+  }
+  return String(payload.cwd || '').trim();
+}
+
+/**
+ * 为 Hook 处理链解析工作区有效策略（带 _policyResolved 幂等标记避免同进程重复读盘）
+ */
+export function resolveEffectiveHookCtx(payload, ctx) {
+  if (!ctx || typeof ctx !== 'object') return ctx;
+  if (ctx._policyResolved) return ctx;
+  const wsRoot = resolvePolicyWorkspaceRoot(payload);
+  const now = ctx.now ?? Date.now();
+  if (!wsRoot || !ctx.settings?.modules?.projectPolicy?.enabled) {
+    return {
+      ...ctx,
+      now,
+      ...(wsRoot && !ctx.workspaceRoot ? { workspaceRoot: wsRoot } : {}),
+      _policyResolved: true
+    };
+  }
+  const effectiveSettings = resolveEffectiveSettings(ctx.settings, wsRoot, {
+    dataDir: ctx.dataDir,
+    now
+  });
+  return {
+    ...ctx,
+    now,
+    settings: effectiveSettings,
+    workspaceRoot: wsRoot,
+    _policyResolved: true
+  };
+}
+
+/**
+ * 在只读隔离沙盒数据目录中探测质量门禁是否触发（用于静默期无副作用检测，避免提前消耗去重键或写入真实 deny/continue 事件）
+ */
+export function runWithSilentProbeDataDir(ctx, conversationId, fn) {
+  const probeDir = mkdtempSync(join(tmpdir(), 'tg-silent-probe-'));
+  try {
+    const realDataDir = ctx?.dataDir ? getPluginDataDir(ctx.dataDir) : '';
+    if (realDataDir && existsSync(realDataDir)) {
+      const probeStateDir = join(probeDir, 'state');
+      mkdirSync(probeStateDir, { recursive: true });
+      const candidateFiles = new Set();
+      if (conversationId) {
+        candidateFiles.add(basename(getStatePath(realDataDir, conversationId)));
+      }
+      candidateFiles.add('anon.json');
+      candidateFiles.add('global.json');
+      for (const fileName of candidateFiles) {
+        const src = join(realDataDir, 'state', fileName);
+        if (existsSync(src)) {
+          try {
+            copyFileSync(src, join(probeStateDir, fileName));
+          } catch {
+            // 忽略瞬态拷贝失败
+          }
+        }
+      }
+    }
+    const effectiveQuotaSamplesPath = ctx?.quotaSamplesPath ||
+      (realDataDir && existsSync(join(realDataDir, 'quota-samples.json'))
+        ? join(realDataDir, 'quota-samples.json')
+        : undefined);
+    const probeCtx = {
+      ...ctx,
+      dataDir: probeDir,
+      ...(effectiveQuotaSamplesPath ? { quotaSamplesPath: effectiveQuotaSamplesPath } : {})
+    };
+    const result = fn(probeCtx);
+    const events = readEvents({ dataDir: probeDir, limit: 10 });
+    return { result, events };
+  } catch {
+    return { result: null, events: [] };
+  } finally {
+    try {
+      rmSync(probeDir, { recursive: true, force: true });
+    } catch {
+      // 忽略清理异常
+    }
+  }
 }

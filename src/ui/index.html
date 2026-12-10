@@ -25,6 +25,8 @@
 
         <div class="header-controls">
           <span id="save-status" class="save-status" role="status" aria-live="polite"></span>
+          <button type="button" id="btn-silent-toggle" class="btn btn-ghost" aria-pressed="false" title="启用 1 小时全局静默（抑制高噪音 Hook 与轻提醒打扰）">静默 1h</button>
+          <span id="silent-countdown" class="silent-countdown" hidden>60:00</span>
           <button type="button" id="btn-refresh" class="btn btn-ghost">刷新</button>
           <label class="master-toggle" for="global-enabled">
             <span>全局总开关</span>
@@ -45,6 +47,7 @@
       <div class="tabs-root">
         <div class="tablist primary-tablist" role="tablist" focusgroup="tablist nomemory" aria-label="天工主导航">
           <button type="button" role="tab" id="tab-insights" aria-selected="true" tabindex="0" focusgroupstart>用量洞察</button>
+          <button type="button" role="tab" id="tab-evolution" aria-selected="false" tabindex="-1">演进与记忆 <span id="evolution-inbox-badge" class="tab-badge">0</span></button>
           <button type="button" role="tab" id="tab-dev-servers" aria-selected="false" tabindex="-1">开发服务器 <span id="servers-count-badge" class="tab-badge">0</span></button>
           <button type="button" role="tab" id="tab-guard" aria-selected="false" tabindex="-1">守护与能力 <span id="events-count-badge" class="tab-badge">0</span></button>
           <button type="button" role="tab" id="tab-services" aria-selected="false" tabindex="-1">后台服务 <span id="services-health-dot" class="nav-health-dot is-muted" aria-hidden="true"></span></button>
@@ -69,6 +72,8 @@
               <div class="view-subbar-meta">
                 <span id="insights-guard-saved-chip" class="inline-metric-chip">守卫估算节省 $0.00</span>
                 <span id="insights-cache-hit-chip" class="inline-metric-chip">24h 缓存命中 -</span>
+                <button type="button" id="btn-insights-export-csv" class="btn btn-sm btn-ghost">导出 CSV</button>
+                <button type="button" id="btn-insights-export-json" class="btn btn-sm btn-ghost">导出 JSON</button>
               </div>
             </div>
 
@@ -85,7 +90,11 @@
                     <h2 id="quota-history-heading" class="card-heading">近 30 天额度周期与价值校准</h2>
                     <span id="quota-history-summary" class="events-summary">暂无周期记录</span>
                   </div>
-                  <span id="quota-pricing-status" class="quota-pricing-pill">官方定价：内置快照</span>
+                  <div class="toolbar-right">
+                    <span id="quota-pricing-status" class="quota-pricing-pill">官方定价：内置快照</span>
+                    <button type="button" id="btn-quota-export-csv" class="btn btn-sm btn-ghost">导出 CSV</button>
+                    <button type="button" id="btn-quota-export-json" class="btn btn-sm btn-ghost">导出 JSON</button>
+                  </div>
                 </div>
 
                 <div class="quota-history-toolbar">
@@ -187,6 +196,16 @@
               <button type="button" id="btn-ds-goto-services" class="btn btn-sm btn-accent">前往后台服务诊断</button>
             </div>
 
+            <section class="card card-wide" id="ds-groups-section" aria-labelledby="ds-groups-heading" hidden>
+              <div class="card-head-bar">
+                <div class="card-head-title">
+                  <h2 id="ds-groups-heading" class="card-heading">工作区服务组</h2>
+                  <span id="ds-groups-summary" class="events-summary">共 0 组</span>
+                </div>
+              </div>
+              <div id="ds-groups-grid" class="ds-groups-grid"></div>
+            </section>
+
             <section class="card card-wide" id="fs-ds-running" aria-labelledby="ds-running-heading">
               <div class="card-head-bar">
                 <div class="card-head-title">
@@ -285,11 +304,13 @@
                       <option value="updated">已热更新（updated）</option>
                       <option value="failed">失败（failed）</option>
                       <option value="rolled-back">已回滚（rolled-back）</option>
+                      <option value="silent_skip">静默跳过（silent_skip）</option>
                     </select>
                   </div>
                 </div>
 
                 <div class="toolbar-right">
+                  <span id="guard-safety-fence-chip" class="inline-metric-chip">事中安全围栏：开启</span>
                   <span id="events-summary" class="events-summary">当前筛选 0 条 | 缓存防护节省 $0.00</span>
                   <button type="button" id="btn-clear-events" class="btn btn-danger">清空日志</button>
                 </div>
@@ -475,6 +496,13 @@
           </div>
         </section>
 
+        <!-- 视图 4.5：演进与记忆控制台（收件箱 / 记忆库 / 画像与策略） -->
+        <section role="tabpanel" id="panel-evolution" aria-labelledby="tab-evolution" hidden="until-found">
+          <div class="panel-inner">
+            <div id="evolution-view-mount" class="evo-mount"></div>
+          </div>
+        </section>
+
         <!-- 视图 5：设置中心（全局唯一配置入口，左窄分组菜单 + 右表单区） -->
         <section role="tabpanel" id="panel-settings" aria-labelledby="tab-settings" hidden="until-found">
           <div class="panel-inner">
@@ -499,6 +527,25 @@
               </nav>
 
               <div class="settings-content">
+                <div class="settings-top-bar">
+                  <search class="settings-search-bar" aria-label="跨分组搜索设置项">
+                    <label for="settings-search-input" class="visually-hidden">搜索设置项</label>
+                    <input id="settings-search-input" type="search" placeholder="搜索设置项、模块名或配置键（支持跨全部分组过滤）" autocomplete="off" spellcheck="false">
+                    <button type="button" id="btn-settings-search-clear" class="btn btn-sm btn-ghost" hidden>清除搜索</button>
+                  </search>
+                  <div class="settings-ops-toolbar" role="group" aria-label="模型目录与配置运维操作">
+                    <button type="button" id="btn-refresh-model-catalog" class="btn btn-sm">刷新模型目录</button>
+                    <span id="model-catalog-meta" class="inline-metric-chip">目录：内置快照</span>
+                    <button type="button" id="btn-export-settings" class="btn btn-sm btn-ghost">导出配置 JSON</button>
+                    <button type="button" id="btn-import-settings" class="btn btn-sm btn-ghost">导入配置 JSON</button>
+                    <input id="import-settings-file" type="file" accept=".json,application/json" class="visually-hidden" aria-label="选择要导入的天工配置文件">
+                    <button type="button" id="btn-export-diagnostics" class="btn btn-sm btn-ghost">导出脱敏诊断包</button>
+                  </div>
+                </div>
+                <div id="settings-search-empty" class="evo-state-box settings-search-empty" hidden>
+                  <p class="hint">未找到与当前关键词匹配的设置项。</p>
+                  <button type="button" id="btn-settings-search-rescue-clear" class="btn btn-sm">清除搜索</button>
+                </div>
                 <form id="settings-form" aria-label="天工全局配置" novalidate>
                   <!-- 分组 1：界面与视图（对应「1. 用户看的」） -->
                   <div id="sec-settings-ui" class="settings-group" data-settings-panel="ui">
@@ -512,7 +559,7 @@
                         <legend>会话三 Tab 与用量洞察默认视图</legend>
 
                         <div class="workflow-grid">
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="insights-session-tabs">在会话标题栏挂载「对话 / 上下文 / 编队」三 Tab</label>
                               <span id="insights-session-tabs-hint" class="hint">需连接 CDP 调试端口；关闭后仅隐藏单会话顶栏切换条，不影响全局洞察总览</span>
@@ -520,7 +567,7 @@
                             <input id="insights-session-tabs" name="insights.sessionTabsEnabled" type="checkbox" switch aria-describedby="insights-session-tabs-hint">
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="insights-reset-tab">切换会话时自动重置为「对话」Tab</label>
                               <span id="insights-reset-tab-hint" class="hint">开启后每次从侧栏切入另一条会话都会回到原生对话视图</span>
@@ -528,7 +575,7 @@
                             <input id="insights-reset-tab" name="insights.resetTabOnConversationChange" type="checkbox" switch aria-describedby="insights-reset-tab-hint">
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="insights-context-jump">在聊天助手回复时间后显示「直跳上下文」快捷按钮</label>
                               <span id="insights-context-jump-hint" class="hint">紧跟回复操作栏时间戳后方，点击直达对应步骤的上下文明细；隐藏上下文入口时自动收起</span>
@@ -636,11 +683,50 @@
                         </div>
                       </fieldset>
 
+                      <fieldset class="card card-wide" id="fs-reminders">
+                        <legend>轻提醒与系统通知</legend>
+
+                        <div class="workflow-grid">
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="rem-title-badge">启用文档标题栏未读徽标</label>
+                              <span id="rem-title-badge-hint" class="hint">缓存即将过期时在窗口标题前显示未读数字前缀（如 (1)），切回会话或聚焦窗口后自动清零</span>
+                            </div>
+                            <input id="rem-title-badge" name="insights.reminders.titleBadgeEnabled" type="checkbox" switch aria-describedby="rem-title-badge-hint">
+                          </div>
+
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="rem-system-notif">启用操作系统原生桌面通知</label>
+                              <span id="rem-system-notif-hint" class="hint">仅在右侧「申请通知权限」已获浏览器/宿主授权后发送系统通知；绝不自动弹窗索要权限</span>
+                            </div>
+                            <div class="field-inline-actions">
+                              <span id="notif-permission-chip" class="inline-metric-chip">未检查</span>
+                              <button type="button" id="btn-request-notification-perm" class="btn btn-sm btn-ghost">申请通知权限</button>
+                              <input id="rem-system-notif" name="insights.reminders.systemNotificationEnabled" type="checkbox" switch aria-describedby="rem-system-notif-hint">
+                            </div>
+                          </div>
+                        </div>
+
+                        <div class="numeric-grid">
+                          <div class="field-col">
+                            <label for="rem-idle-lead">缓存过期提前提醒线 (分钟，2–30)</label>
+                            <input id="rem-idle-lead" name="insights.reminders.cacheIdleLeadMinutes" type="number" min="2" max="30" step="1" inputmode="numeric" aria-describedby="rem-idle-lead-hint">
+                            <span id="rem-idle-lead-hint" class="hint">距离冷启动闲置缓存过期前多少分钟触发温和提醒（默认 8 分钟）</span>
+                          </div>
+                          <div class="field-col">
+                            <label for="rem-cooldown-sec">同会话提醒冷却时间 (秒，10–600)</label>
+                            <input id="rem-cooldown-sec" name="insights.reminders.cooldownSec" type="number" min="10" max="600" step="1" inputmode="numeric" aria-describedby="rem-cooldown-sec-hint">
+                            <span id="rem-cooldown-sec-hint" class="hint">避免短时间内反复提醒同一会话（默认 60 秒）</span>
+                          </div>
+                        </div>
+                      </fieldset>
+
                       <fieldset class="card card-wide" id="fs-ui-overview">
                         <legend>右侧概览「服务器」区块</legend>
 
                         <div class="workflow-grid">
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="ds-overview-enabled">在会话概览面板挂载「服务器」区块</label>
                               <span id="ds-overview-hint" class="hint">连接调试端口后自动注入原生风格服务列表与内嵌日志</span>
@@ -648,7 +734,7 @@
                             <input id="ds-overview-enabled" name="devServers.overviewPanelEnabled" type="checkbox" switch aria-describedby="ds-overview-hint">
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="ds-show-other-ws">概览面板显示其他工作区运行中服务</label>
                               <span id="ds-show-other-ws-hint" class="hint">跨项目切换时在概览底部提醒并一键关闭遗留服务</span>
@@ -713,7 +799,7 @@
                         </div>
 
                         <div id="dev-servers-policy-area" class="sub-fields-stack">
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="ds-auto-cdp">未检测到调试端口时自动修补并引导重启</label>
                               <span id="ds-auto-cdp-hint" class="hint">若检测到其他工具近期已处理将自动让权防撞车</span>
@@ -721,7 +807,7 @@
                             <input id="ds-auto-cdp" name="devServers.autoEnableCdp" type="checkbox" switch aria-describedby="ds-auto-cdp-hint">
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="ds-auto-detect">无配置时自动探测工作区候选服务</label>
                               <span id="ds-auto-detect-hint" class="hint">只读识别 Node / .NET / Python / Docker Compose 项目供一键导入</span>
@@ -729,7 +815,7 @@
                             <input id="ds-auto-detect" name="devServers.autoDetectEnabled" type="checkbox" switch aria-describedby="ds-auto-detect-hint">
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="ds-stop-on-exit">Antigravity 退出时自动清理托管服务</label>
                               <span id="ds-stop-on-exit-hint" class="hint">关闭客户端时回收全部由天工拉起的子进程树，防止端口残留</span>
@@ -831,6 +917,26 @@
                           <input id="cold-breaker" name="cacheProtection.coldStartBreakerEnabled" type="checkbox" switch aria-describedby="cold-breaker-hint">
                         </div>
 
+                        <div class="numeric-grid">
+                          <div class="field-col">
+                            <label for="cold-model-switch-action">冷启动切模型命中动作</label>
+                            <select id="cold-model-switch-action" name="cacheProtection.coldStartModelSwitchAction" aria-describedby="cold-model-switch-action-hint">
+                              <option value="terminate">阻断拦截（terminate，推荐）</option>
+                              <option value="warn">仅提示告警（warn）</option>
+                            </select>
+                            <span id="cold-model-switch-action-hint" class="hint">高上下文会话首次切换模型池或主模型时的拦截级别</span>
+                          </div>
+                          <div class="field-col">
+                            <label for="cold-idle-action">冷启动闲置过期动作</label>
+                            <select id="cold-idle-action" name="cacheProtection.coldStartIdleAction" aria-describedby="cold-idle-action-hint">
+                              <option value="warn">仅注入提示（warn，默认）</option>
+                              <option value="terminate">阻断熔断（terminate）</option>
+                              <option value="off">关闭闲置检测（off）</option>
+                            </select>
+                            <span id="cold-idle-action-hint" class="hint">上下文超过闲置线后首次唤醒时的防护动作</span>
+                          </div>
+                        </div>
+
                         <div class="field-row switch-row">
                           <div class="field-meta">
                             <label for="cold-exempt-automation">豁免定时自动化会话（兼容同会话续跑）</label>
@@ -891,7 +997,7 @@
                         <div class="divider"></div>
 
                         <div class="routing-toggles">
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="req-explicit-model"><code>swarm add</code> 强制显式声明模型</label>
                               <span class="hint">防止新 worker 默认继承主会话高价顶配模型</span>
@@ -899,7 +1005,7 @@
                             <input id="req-explicit-model" name="modelRouting.requireExplicitSwarmModel" type="checkbox" switch>
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="autofill-role-model">漏填模型时按角色名自动补填</label>
                               <span class="hint">命中 <code>review*</code> / <code>visual*</code> / <code>fix*</code> / <code>gate*</code> 时自动 <code>overwrite</code>，否则 <code>deny</code> 并附最新表</span>
@@ -907,7 +1013,7 @@
                             <input id="autofill-role-model" name="modelRouting.autoFillModelByRoleName" type="checkbox" switch>
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="enforce-monitor">强制锁定 <code>monitor</code> 看门狗模型</label>
                               <span class="hint">由 <code>PreToolUse</code> 硬改写为上方配置的看门狗模型</span>
@@ -915,7 +1021,7 @@
                             <input id="enforce-monitor" name="modelRouting.enforceMonitorModel" type="checkbox" switch>
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="enforce-research">只读子代理（<code>research</code>）自动降档</label>
                               <span class="hint">缺省或 <code>inherit</code> 时自动覆写为所选轻量档位</span>
@@ -934,7 +1040,7 @@
                         <legend>实机流程验证护卫</legend>
 
                         <div class="workflow-grid">
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="live-verify-enabled">启用实机流程验证护卫（常驻规则第 7 节 + <code>PreInvocation</code> 非默认覆写）</label>
                               <span class="hint">默认开启且普通单会话静默生效（抗上下文压缩）；关闭后由 <code>PreInvocation</code> 按需注入覆写声明，并跳过第 7 节约束与 <code>Stop</code> 兜底门禁</span>
@@ -942,7 +1048,7 @@
                             <input id="live-verify-enabled" name="liveVerification.enabled" type="checkbox" switch>
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="live-verify-stop-gate">启用 <code>Stop</code> 实机验证防偷懒兜底门禁</label>
                               <span class="hint">修改实质源码后若未运行、仅跑构建/单测或仅跑临时目录次级脚手架即拟收尾，自动拦截 1 次促其升级真实入口实测或补充重点风险披露（纯问答/文档/子会话/定时自动化/低配额自动豁免，逃生口 <code>#skip-verify</code>）</span>
@@ -957,7 +1063,7 @@
                         <legend>日常代码审查护卫（非 Swarm）</legend>
 
                         <div class="workflow-grid">
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="daily-review-enabled">启用非 Swarm 中大型实质改动独立审查护卫</label>
                               <span class="hint">默认开启且普通单会话零开局注入；单轮改动达到阈值时须按 <code>/review</code> 技能派出独立只读审查子代理（自动避让活跃 Swarm、纯文档/纯单测、子会话、定时自动化与低配额保护区，逃生口 <code>#skip-review</code>）</span>
@@ -965,7 +1071,7 @@
                             <input id="daily-review-enabled" name="dailyReview.enabled" type="checkbox" switch>
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="daily-review-commit-gate">启用 <code>git commit</code> 提交前独立审查硬闸</label>
                               <span class="hint">仅在 <code>run_command</code> 实际执行 <code>git commit</code> 时校验本轮实质改动是否已完成独立盲审（非提交命令零文件 IO 短路）</span>
@@ -973,7 +1079,7 @@
                             <input id="daily-review-commit-gate" name="dailyReview.commitGateEnabled" type="checkbox" switch>
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="daily-review-stop-gate">启用 <code>Stop</code> 最终收尾独立审查兜底门禁</label>
                               <span class="hint">覆盖改完代码不提交直接回复收尾的场景；审后仅对已审文件做小范围定点修复自动放行，不死循环</span>
@@ -1006,7 +1112,7 @@
                         <legend>前端交互工艺护卫（UI Craft）</legend>
 
                         <div class="workflow-grid">
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="ui-craft-enabled">启用前端交互工艺护卫（总开关）</label>
                               <span id="ui-craft-enabled-hint" class="hint">默认开启；统一控制前端界面 <code>PreInvocation</code> 自动唤醒与审查出口静态扫描并轨，关闭后两者同步停用</span>
@@ -1015,7 +1121,7 @@
                           </div>
 
                           <div id="ui-craft-fields-area" class="workflow-grid">
-                            <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                               <div class="field-meta">
                                 <label for="ui-craft-auto-inject">启用 <code>PreInvocation</code> 双信号自动唤醒</label>
                                 <span id="ui-craft-auto-inject-hint" class="hint">非前端零注入，检测到前端意图或前端文件轨迹时静默唤醒 <code>ui-craft</code>，单次跳过 <code>#skip-ui-craft</code></span>
@@ -1023,7 +1129,7 @@
                               <input id="ui-craft-auto-inject" name="uiCraft.autoInjectEnabled" type="checkbox" switch aria-describedby="ui-craft-auto-inject-hint">
                             </div>
 
-                            <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                               <div class="field-meta">
                                 <label for="ui-craft-static-audit">启用审查出口前端静态扫描并轨</label>
                                 <span id="ui-craft-static-audit-hint" class="hint"><code>git commit</code> 与 <code>Stop</code> 审查自动附带确定性静态缺陷线索</span>
@@ -1039,7 +1145,7 @@
                         <legend>仓库卫生与提交前防泄露</legend>
 
                         <div class="workflow-grid">
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="repo-hygiene-enabled">启用通用仓库卫生审计（总开关）</label>
                               <span id="repo-hygiene-enabled-hint" class="hint">默认开启；控制提交前硬伤阻断与日常审查卫生线索附带，关闭后两者同步停用（支持 <code>#skip-hygiene</code> 单次放行）</span>
@@ -1048,7 +1154,7 @@
                           </div>
 
                           <div id="repo-hygiene-fields-area" class="workflow-grid">
-                            <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                               <div class="field-meta">
                                 <label for="repo-hygiene-commit-gate">提交前拦截高置信硬伤</label>
                                 <span id="repo-hygiene-commit-gate-hint" class="hint">拦截明文凭据、<code>conversation://</code>、JSON BOM、Bidi 字符与损坏 <code>SKILL.md</code>，仅阻断高置信硬伤</span>
@@ -1056,7 +1162,7 @@
                               <input id="repo-hygiene-commit-gate" name="repoHygiene.commitGateEnabled" type="checkbox" switch aria-describedby="repo-hygiene-commit-gate-hint">
                             </div>
 
-                            <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                               <div class="field-meta">
                                 <label for="repo-hygiene-review-attach">日常审查自动附带仓库卫生线索</label>
                                 <span id="repo-hygiene-review-attach-hint" class="hint">自动附带规则超限、文档死链与中文 <code>.ps1</code> 缺 BOM 线索交由审查员核实</span>
@@ -1089,7 +1195,7 @@
                         <legend>Sculta 3D 无头建模自触发</legend>
 
                         <div class="workflow-grid">
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="sculta-3d-enabled">启用 Sculta 3D 建模自触发（总开关）</label>
                               <span id="sculta-3d-enabled-hint" class="hint">默认开启；零常驻 MCP 进程，仅在检测到硬表面/CAD 3D 建模任务或 <code>.sculta</code> 脚本时按需唤醒 <code>sculta-3d</code></span>
@@ -1098,7 +1204,7 @@
                           </div>
 
                           <div id="sculta-3d-fields-area" class="workflow-grid">
-                            <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                               <div class="field-meta">
                                 <label for="sculta-3d-auto-inject">启用 <code>PreInvocation</code> 双信号自动唤醒</label>
                                 <span id="sculta-3d-auto-inject-hint" class="hint">非 3D 会话零注入；优先调用本机原生 <code>sculta</code>，未安装自动走 <code>npx -y sculta-3d</code>，单次跳过 <code>#skip-3d</code></span>
@@ -1114,7 +1220,7 @@
                         <legend>Swarm 全链路蓝图与自动审改 LOOP</legend>
 
                         <div class="workflow-grid">
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="require-blueprint-gate">使用 <code>/swarm</code> 默认启用 5 段全链路施工蓝图门禁</label>
                               <span class="hint">派工前须完成只读摸底与实机环境核查并落盘通过体检的 <code>.claude/swarm-blueprint.json</code>（无歧义且环境就绪自动开干，有分叉或环境缺口停下确认；逃生口 <code>#skip-plan</code>）</span>
@@ -1122,7 +1228,7 @@
                             <input id="require-blueprint-gate" name="swarmWorkflow.requireBlueprintGate" type="checkbox" switch>
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="auto-review-loop">使用 <code>/swarm</code> 默认启用独立审改闭环</label>
                               <span class="hint">不设硬轮次上限，须 <code>0 Critical / 0 Major / 0 Minor</code> 清零退出（大波次或 ≥2 轮修复后追加干净 L1 终审），逃生口 <code>#skip-review</code></span>
@@ -1130,7 +1236,7 @@
                             <input id="auto-review-loop" name="swarmWorkflow.autoReviewLoopEnabled" type="checkbox" switch>
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="stop-gate">启用 <code>Stop</code> 未审查防偷懒兜底门禁</label>
                               <span class="hint">派出过实施 worker 却零审查员时仅提醒 1 次（纯调研/低配额收尾自动豁免）</span>
@@ -1138,7 +1244,7 @@
                             <input id="stop-gate" name="swarmWorkflow.stopGateRequireReview" type="checkbox" switch>
                           </div>
 
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="plan-drift-remind">启用 Swarm <code>plan.json</code> 漂移提醒</label>
                               <span class="hint">检测到压缩丢路径或漏录 worker 即将掉入蜂巢图 Other 时，自动注入真实路径与 1–6 组归类提醒，逃生口 <code>#skip-plan-drift</code></span>
@@ -1166,7 +1272,7 @@
                         <legend>长任务阶段自动接力（质量优先）</legend>
 
                         <div class="workflow-grid">
-                          <div class="field-row switch-row">
+                        <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="relay-enabled">启用长任务阶段自动接力护卫</label>
                               <span class="hint">多阶段 Swarm 蓝图自动绑定 <code>.claude/relay-state.json</code>（亦支持手动 <code>/relay</code>）；触达红线时自动阻断老会话硬扛开下阶段并拉起全新干净会话，逃生口 <code>#skip-relay</code></span>
@@ -1203,7 +1309,116 @@
                           </div>
                         </div>
                       </fieldset>
+
+                      <!-- 事中安全围栏 -->
+                      <fieldset class="card card-wide" id="fs-safety-fence">
+                        <legend>事中安全围栏（Command / File / SQL / Git 防护）</legend>
+
+                        <div class="workflow-grid">
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="safety-fence-enabled">启用事中安全围栏</label>
+                              <span id="safety-fence-enabled-hint" class="hint">拦截越界强删、凭据明文读取与高危 SQL 破坏指令，并对危险 Git 操作二次确认</span>
+                            </div>
+                            <input id="safety-fence-enabled" name="safetyFence.enabled" type="checkbox" switch aria-describedby="safety-fence-enabled-hint">
+                          </div>
+                        </div>
+
+                        <div class="numeric-grid">
+                          <div class="field-col">
+                            <label for="safety-fence-max-ask">单轮强制确认上限 (次，0–3)</label>
+                            <input id="safety-fence-max-ask" name="safetyFence.maxForceAskPerTurn" type="number" min="0" max="3" step="1" inputmode="numeric" aria-describedby="safety-fence-max-ask-hint">
+                            <span id="safety-fence-max-ask-hint" class="hint">单轮允许弹窗确认次数上限（0 表示危险操作直接阻断，默认 1 次）</span>
+                          </div>
+                        </div>
+                      </fieldset>
+
+                      <!-- 演进挖掘与长期记忆召回 -->
+                      <fieldset class="card card-wide" id="fs-evolution">
+                        <legend>演进挖掘与跨会话记忆召回</legend>
+
+                        <div class="workflow-grid">
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="evo-enabled">启用演化引擎与记忆系统</label>
+                              <span id="evo-enabled-hint" class="hint">总开关：控制摩擦信号采集、自动挖掘、收件箱与跨端桥接</span>
+                            </div>
+                            <input id="evo-enabled" name="evolution.enabled" type="checkbox" switch aria-describedby="evo-enabled-hint">
+                          </div>
+
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="evo-friction-enabled">采集会话高摩擦信号</label>
+                              <span id="evo-friction-enabled-hint" class="hint">在安全脱敏边界内记录重复报错与回滚摩擦点以供挖掘</span>
+                            </div>
+                            <input id="evo-friction-enabled" name="evolution.frictionCollectionEnabled" type="checkbox" switch aria-describedby="evo-friction-enabled-hint">
+                          </div>
+
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="evo-recall-enabled">启用按需长期记忆召回</label>
+                              <span id="evo-recall-enabled-hint" class="hint">仅当命中相关文件路径或报错签名时在 PreInvocation 注入短指引</span>
+                            </div>
+                            <input id="evo-recall-enabled" name="evolution.memoryRecallEnabled" type="checkbox" switch aria-describedby="evo-recall-enabled-hint">
+                          </div>
+                        </div>
+
+                        <div class="numeric-grid">
+                          <div class="field-col">
+                            <label for="evo-recall-max-chars">单次记忆召回字符上限 (字符，100–500)</label>
+                            <input id="evo-recall-max-chars" name="evolution.memoryRecallMaxChars" type="number" min="100" max="500" step="1" inputmode="numeric" aria-describedby="evo-recall-max-chars-hint">
+                            <span id="evo-recall-max-chars-hint" class="hint">严控注入体积防前缀膨胀（默认 350 字符）</span>
+                          </div>
+                          <div class="field-col">
+                            <label for="evo-recall-max-turn">每轮最多召回记忆条数 (条，1–3)</label>
+                            <input id="evo-recall-max-turn" name="evolution.memoryRecallMaxPerTurn" type="number" min="1" max="3" step="1" inputmode="numeric" aria-describedby="evo-recall-max-turn-hint">
+                            <span id="evo-recall-max-turn-hint" class="hint">按关联度挑选最匹配的经验条目（默认 2 条）</span>
+                          </div>
+                          <div class="field-col">
+                            <label for="evo-mining-hours">自动挖掘周期 (小时，1–24)</label>
+                            <input id="evo-mining-hours" name="evolution.miningIntervalHours" type="number" min="1" max="24" step="1" inputmode="numeric" aria-describedby="evo-mining-hours-hint">
+                            <span id="evo-mining-hours-hint" class="hint">Sidecar 空闲巡检聚拢摩擦信号生成待审提案的间隔（默认 6 小时）</span>
+                          </div>
+                          <div class="field-col">
+                            <label for="evo-inbox-soft-cap">收件箱待审软上限 (条，20–500)</label>
+                            <input id="evo-inbox-soft-cap" name="evolution.inboxSoftCap" type="number" min="20" max="500" step="1" inputmode="numeric" aria-describedby="evo-inbox-soft-cap-hint">
+                            <span id="evo-inbox-soft-cap-hint" class="hint">超出后自动抑制低价值重复提案入箱（默认 100 条）</span>
+                          </div>
+                        </div>
+                      </fieldset>
                     </div>
+
+                    <!-- 项目自适应画像（独立于额度守卫启停） -->
+                    <fieldset class="card card-wide" id="fs-project-policy">
+                      <legend>项目自适应画像策略</legend>
+
+                      <div class="workflow-grid">
+                        <div class="field-row switch-row">
+                          <div class="field-meta">
+                            <label for="policy-enabled">启用项目自适应画像分级</label>
+                            <span id="policy-enabled-hint" class="hint">允许为不同性质工作区在重工程（heavy_engineering）与轻量模式（light_mode）间自适应切换</span>
+                          </div>
+                          <input id="policy-enabled" name="projectPolicy.enabled" type="checkbox" switch aria-describedby="policy-enabled-hint">
+                        </div>
+
+                        <div class="field-col">
+                          <label for="policy-default-profile">默认工作区画像模式</label>
+                          <select id="policy-default-profile" name="projectPolicy.defaultProfile" aria-describedby="policy-default-profile-hint">
+                            <option value="heavy_engineering">重工程模式（heavy_engineering，默认）</option>
+                            <option value="light_mode">轻量模式（light_mode）</option>
+                          </select>
+                          <span id="policy-default-profile-hint" class="hint">未单独配置私有覆盖或仓库策略的工作区采用此默认画像</span>
+                        </div>
+
+                        <div class="field-row switch-row">
+                          <div class="field-meta">
+                            <label for="policy-allow-repo">允许仓库级策略文件放宽门禁</label>
+                            <span id="policy-allow-repo-hint" class="hint">支持读取工作区 .claude/tiangong.json（仅白名单键生效，核心安全防线不可被仓库覆盖）</span>
+                          </div>
+                          <input id="policy-allow-repo" name="projectPolicy.allowRepoOverride" type="checkbox" switch aria-describedby="policy-allow-repo-hint">
+                        </div>
+                      </div>
+                    </fieldset>
 
                     <!-- MCP 工具授权（独立于额度守卫启停） -->
                     <fieldset class="card card-wide" id="fs-agent-mcp">

@@ -270,6 +270,7 @@ test('supervisor E2E: 启动就绪、幂等、restart 切换 PID 与增量日志
     const listed = await supervisor.listWorkspace(ws);
     assert.equal(listed.servers.length, 1);
     assert.equal(listed.servers[0].pid, r3.server.pid);
+    assert.deepEqual(listed.groups, {});
     assert.equal(supervisor.listAllRunning().length, 1);
 
     const logs1 = supervisor.getLogs(ws, 'web');

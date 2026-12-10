@@ -17,6 +17,7 @@ import {
   loadWorkspaceServerConfigs,
   normalizeWorkspaceRoot,
   resolveSafeCwd,
+  saveServerGroups,
   upsertServerConfig,
   validateServerConfig,
   workspaceHash
@@ -412,6 +413,218 @@ test('detectWorkspaceServers: 自动探测 Node/.NET/Python/Docker 四类生态�
     }
     const cappedDetected = detectWorkspaceServers(largeWs);
     assert.ok(cappedDetected.length <= 40);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('F1 配置 Schema: dependsOn / readyCheck / autoRestart 校验与单条容错跳过', () => {
+  const base = makeTempDir('tg-ws-f1-');
+  const ws = join(base, 'repo');
+  const dataDir = join(base, 'data');
+  try {
+    mkdirSync(join(ws, '.claude'), { recursive: true });
+
+    const validFull = validateServerConfig(
+      {
+        name: 'web',
+        runtimeExecutable: 'node',
+        runtimeArgs: ['server.mjs'],
+        port: 3000,
+        dependsOn: ['api', ' api ', 'db'],
+        readyCheck: { type: 'http', path: '/health', expectStatus: [200, 299], timeoutSec: 15 },
+        autoRestart: { enabled: true, maxRetries: 4, backoffMs: 500, maxBackoffMs: 10000 }
+      },
+      ws
+    );
+    assert.deepEqual(validFull.dependsOn, ['api', 'db']);
+    assert.deepEqual(validFull.readyCheck, {
+      type: 'http',
+      path: '/health',
+      expectStatus: [200, 299],
+      timeoutSec: 15
+    });
+    assert.deepEqual(validFull.autoRestart, {
+      enabled: true,
+      maxRetries: 4,
+      backoffMs: 500,
+      maxBackoffMs: 10000
+    });
+
+    const validLogRegex = validateServerConfig(
+      {
+        name: 'worker',
+        runtimeExecutable: 'node',
+        readyCheck: { type: 'logRegex', pattern: 'Now listening on' },
+        autoRestart: { enabled: false }
+      },
+      ws
+    );
+    assert.deepEqual(validLogRegex.readyCheck, { type: 'logRegex', pattern: 'Now listening on' });
+    assert.deepEqual(validLogRegex.autoRestart, {
+      enabled: false,
+      maxRetries: 3,
+      backoffMs: 1000,
+      maxBackoffMs: 30000
+    });
+
+    // 默认 expectStatus
+    const httpDefaultStatus = validateServerConfig(
+      { name: 'api', runtimeExecutable: 'node', readyCheck: { type: 'http', path: '/readyz' } },
+      ws
+    );
+    assert.deepEqual(httpDefaultStatus.readyCheck.expectStatus, [200, 299]);
+
+    // 非法 dependsOn 拒绝
+    assert.throws(() => validateServerConfig({ name: 'a', runtimeExecutable: 'node', dependsOn: ['a'] }, ws));
+    assert.throws(() => validateServerConfig({ name: 'a', runtimeExecutable: 'node', dependsOn: [123] }, ws));
+    assert.throws(() =>
+      validateServerConfig({ name: 'a', runtimeExecutable: 'node', dependsOn: Array(17).fill('x') }, ws)
+    );
+    assert.throws(() =>
+      validateServerConfig({ name: 'a', runtimeExecutable: 'node', dependsOn: ['x'.repeat(65)] }, ws)
+    );
+
+    // 非法 readyCheck 拒绝
+    assert.throws(() =>
+      validateServerConfig({ name: 'a', runtimeExecutable: 'node', readyCheck: { type: 'tcp' } }, ws)
+    );
+    assert.throws(() =>
+      validateServerConfig({ name: 'a', runtimeExecutable: 'node', readyCheck: { type: 'http', path: 'no-slash' } }, ws)
+    );
+    assert.throws(() =>
+      validateServerConfig(
+        { name: 'a', runtimeExecutable: 'node', readyCheck: { type: 'http', path: '/ok', expectStatus: [300, 200] } },
+        ws
+      )
+    );
+    assert.throws(() =>
+      validateServerConfig(
+        { name: 'a', runtimeExecutable: 'node', readyCheck: { type: 'http', path: '/ok', timeoutSec: 121 } },
+        ws
+      )
+    );
+    assert.throws(() =>
+      validateServerConfig(
+        { name: 'a', runtimeExecutable: 'node', readyCheck: { type: 'logRegex', pattern: '[invalid(' } },
+        ws
+      )
+    );
+
+    // 非法 autoRestart 拒绝
+    assert.throws(() =>
+      validateServerConfig(
+        { name: 'a', runtimeExecutable: 'node', autoRestart: { enabled: 'yes' } },
+        ws
+      )
+    );
+    assert.throws(() =>
+      validateServerConfig(
+        { name: 'a', runtimeExecutable: 'node', autoRestart: { enabled: true, backoffMs: 2000, maxBackoffMs: 1000 } },
+        ws
+      )
+    );
+
+    // extractValidConfigs 单条损坏跳过、其余可用
+    writeFileSync(
+      join(ws, '.claude', 'launch.json'),
+      JSON.stringify({
+        version: '0.0.1',
+        configurations: [
+          { name: 'good', runtimeExecutable: 'node', dependsOn: ['other'] },
+          { name: 'bad-self-dep', runtimeExecutable: 'node', dependsOn: ['bad-self-dep'] },
+          { name: 'bad-regex', runtimeExecutable: 'node', readyCheck: { type: 'logRegex', pattern: '[' } }
+        ]
+      }),
+      'utf8'
+    );
+    const loaded = loadWorkspaceServerConfigs(ws, { dataDir });
+    assert.deepEqual(loaded.configs.map((c) => c.name), ['good']);
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('F1 服务组 groups: 双源合并覆盖、无效组跳过、saveServerGroups 与无损保留', () => {
+  const base = makeTempDir('tg-ws-groups-');
+  const ws = join(base, 'repo');
+  const dataDir = join(base, 'data');
+  try {
+    mkdirSync(join(ws, '.claude'), { recursive: true });
+    const launchPath = join(ws, '.claude', 'launch.json');
+    writeFileSync(
+      launchPath,
+      JSON.stringify({
+        version: '0.0.1',
+        configurations: [
+          { name: 'api', runtimeExecutable: 'node', runtimeArgs: ['api.mjs'] },
+          { name: 'web', runtimeExecutable: 'node', runtimeArgs: ['web.mjs'] }
+        ],
+        groups: {
+          fullstack: ['api', 'web', 'api'],
+          'bad group name!': ['api'],
+          ['__proto__']: ['api'],
+          empty: []
+        }
+      }),
+      'utf8'
+    );
+
+    const loaded1 = loadWorkspaceServerConfigs(ws, { dataDir });
+    assert.deepEqual(loaded1.groups, { fullstack: ['api', 'web'] });
+    assert.equal(loaded1.groupSources.fullstack.source, 'launch.json');
+
+    // private 同名组覆盖 launch.json，新增私有组
+    const savedPriv = saveServerGroups(
+      ws,
+      'private',
+      {
+        fullstack: ['web'],
+        localOnly: ['api']
+      },
+      { dataDir }
+    );
+    assert.deepEqual(savedPriv.groups, {
+      fullstack: ['web'],
+      localOnly: ['api']
+    });
+    assert.equal(savedPriv.groupSources.fullstack.source, 'private');
+    assert.equal(savedPriv.groupSources.fullstack.overridesShared, true);
+
+    // saveServerGroups 写入 launch.json 保留原有 configurations
+    const savedShared = saveServerGroups(
+      ws,
+      'launch.json',
+      {
+        backend: ['api', 'api']
+      },
+      { dataDir }
+    );
+    assert.deepEqual(savedShared.targetGroups, { backend: ['api'] });
+    const rawLaunch = JSON.parse(readFileSync(launchPath, 'utf8'));
+    assert.equal(rawLaunch.configurations.length, 2);
+    assert.deepEqual(rawLaunch.groups, { backend: ['api'] });
+
+    // upsertServerConfig 与 deleteServerConfig 均保留顶层 groups 不被丢弃
+    upsertServerConfig(
+      ws,
+      { name: 'worker', runtimeExecutable: 'node', runtimeArgs: ['w.mjs'] },
+      { target: 'launch.json', dataDir }
+    );
+    const afterUpsert = JSON.parse(readFileSync(launchPath, 'utf8'));
+    assert.deepEqual(afterUpsert.groups, { backend: ['api'] });
+
+    deleteServerConfig(ws, 'worker', { target: 'launch.json', dataDir });
+    const afterDelete = JSON.parse(readFileSync(launchPath, 'utf8'));
+    assert.deepEqual(afterDelete.groups, { backend: ['api'] });
+
+    // saveServerGroups 严格校验非法组名与超限成员
+    assert.throws(() => saveServerGroups(ws, 'launch.json', { 'bad name': ['api'] }, { dataDir }));
+    assert.throws(() => saveServerGroups(ws, 'launch.json', JSON.parse('{"__proto__": ["api"]}'), { dataDir }));
+    assert.throws(() => saveServerGroups(ws, 'launch.json', { ok: [] }, { dataDir }));
+    assert.throws(() =>
+      saveServerGroups(ws, 'launch.json', { ok: Array(33).fill('api') }, { dataDir })
+    );
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

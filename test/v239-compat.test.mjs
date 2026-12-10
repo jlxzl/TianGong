@@ -39,6 +39,7 @@ import {
 } from '../src/core/antigravity-db.mjs';
 import { scanCacheTelemetryOnce } from '../src/core/cache-monitor.mjs';
 import { queryInsightsOverview, scanContextLedgerOnce } from '../src/core/context-ledger.mjs';
+import { readEvents } from '../src/core/events.mjs';
 import { readSessionFleet } from '../src/core/fleet-view.mjs';
 import {
   detectHostByokConfig,
@@ -767,21 +768,34 @@ test('v2.39.0 BYOK 探测、时间轴校准隔离与 Hook 分层豁免（豁免�
     }, ctxByok);
     assert.deepEqual(preInvNormal, {}, 'BYOK 生效时 Gemini 模型应豁免规则 9 低配额自动收尾拦截');
 
-    // (b) PreInvocation 规则 8（冷启动熔断闸）在 BYOK 下必须完整保留！
+    // (b) PreInvocation 规则 8（冷启动分治熔断/提醒）在 BYOK 下必须完整保留！
     const coldConvId = 'conv-byok-cold';
     const coldLastAt = tNow - 90 * 60_000;
     createConvDb(join(env.appDataDir, 'conversations', `${coldConvId}.db`), {
       trajectoryCreatedAtMs: coldLastAt - 60_000,
       gens: [{ stepIndex: 1, tsMs: coldLastAt, model: 'gemini-4-neon-xhigh', inputTokens: 200000, outputTokens: 2000 }]
     });
-    const preInvCold = dispatchHookEvent('PreInvocation', {
+    // (b1) 同模型纯闲置默认返回 warn 注入而不 terminate
+    const preInvColdIdle = dispatchHookEvent('PreInvocation', {
       conversationId: coldConvId,
       invocationNum: 0,
       modelName: 'gemini-4-neon-xhigh',
       lastUserInput: '继续改代码'
     }, ctxByok);
-    assert.equal(preInvCold.terminationBehavior, 'terminate', 'BYOK 下规则 8 大上下文冷启动熔断闸必须保持生效');
-    assert.match(preInvCold.injectSteps?.[0]?.errorMessage?.userMessage || '', /冷启动|缓存|200K/);
+    assert.equal(preInvColdIdle.terminationBehavior, undefined, 'BYOK 下同模型纯闲置规则 8 应默认 warn 而不终止');
+    assert.match(preInvColdIdle.injectSteps?.[0]?.systemMessage?.systemMessage || '', /冷启动|缓存|200K/);
+    const idleWarnEvents = readEvents({ dataDir: env.dataDir, rule: 'cold_start_idle_warn' });
+    assert.equal(idleWarnEvents.length, 1);
+
+    // (b2) 切模型冷启动仍触发 terminate 硬熔断
+    const preInvColdSwitch = dispatchHookEvent('PreInvocation', {
+      conversationId: coldConvId,
+      invocationNum: 0,
+      modelName: 'gemini-4-hydrogen-xhigh',
+      lastUserInput: '继续改代码'
+    }, ctxByok);
+    assert.equal(preInvColdSwitch.terminationBehavior, 'terminate', 'BYOK 下规则 8 切模型大上下文冷启动熔断闸必须保持生效');
+    assert.match(preInvColdSwitch.injectSteps?.[0]?.errorMessage?.userMessage || '', /冷启动|缓存|200K/);
 
     // (c) PreToolUse：BYOK 豁免规则 5 低配额派工拦截，但规则 4 禁切 3P 必须继续拦截
     const toolAddGemini = dispatchHookEvent('PreToolUse', {

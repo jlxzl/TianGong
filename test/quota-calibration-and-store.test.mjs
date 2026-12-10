@@ -384,7 +384,7 @@ test('release-package: 大体积 Base64（>500KB）校验不得触发正则栈�
   const required = [
     'plugin.json', 'hooks.json', 'mcp_config.json',
     'dist/hook-dispatch.mjs', 'dist/mcp-server.mjs',
-    'dist/relaunch-worker.mjs', 'dist/relay-cli.mjs', 'dist/blueprint-cli.mjs', 'dist/ui-audit-cli.mjs', 'dist/hygiene-audit-cli.mjs',
+    'dist/relaunch-worker.mjs', 'dist/relay-cli.mjs', 'dist/blueprint-cli.mjs', 'dist/ui-audit-cli.mjs', 'dist/hygiene-audit-cli.mjs', 'dist/evolution-cli.mjs',
     'sidecars/native-bridge/sidecar.json', 'sidecars/native-bridge/main.mjs',
     'sidecars/native-bridge/relaunch-antigravity.cmd'
   ];

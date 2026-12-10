@@ -372,13 +372,17 @@ function createSessionTabsMockDom({
           rest = rest.slice(cm[0].length);
           continue;
         }
-        const am = rest.match(/^\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/);
+        const am = rest.match(/^\[([a-zA-Z0-9_-]+)(?:(\^=|\*=|=)"([^"]*)")?\]/);
         if (!am) return false;
-        const [, attr, val] = am;
-        if (val === undefined) {
+        const [, attr, op, val] = am;
+        if (!op) {
           if (!this.hasAttribute(attr)) return false;
-        } else if (this.getAttribute(attr) !== val) {
-          return false;
+        } else {
+          const actual = this.getAttribute(attr);
+          if (actual === null) return false;
+          if (op === '=' && actual !== val) return false;
+          if (op === '^=' && !actual.startsWith(val)) return false;
+          if (op === '*=' && !actual.includes(val)) return false;
         }
         rest = rest.slice(am[0].length);
       }
@@ -4598,4 +4602,833 @@ test('弹层/抽屉焦点安全降级与顶层 <dialog open> 让权不抢焦点'
   } finally {
     sandbox.__tiangongNative.dispose();
   }
+});
+
+function parseHtmlBodyToAstForTest(fragment) {
+  const voidTags = new Set([
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+    'link', 'meta', 'param', 'source', 'track', 'wbr'
+  ]);
+  const rootChildren = [];
+  const stack = [{ lowerTag: '#root', children: rootChildren }];
+  const len = fragment.length;
+  let pos = 0;
+  while (pos < len) {
+    const lt = fragment.indexOf('<', pos);
+    if (lt === -1) {
+      const tail = fragment.slice(pos);
+      if (tail && !/^\s+$/.test(tail)) stack[stack.length - 1].children.push(tail.replace(/\s+/g, ' '));
+      break;
+    }
+    if (lt > pos) {
+      const chunk = fragment.slice(pos, lt);
+      if (chunk && !/^\s+$/.test(chunk)) stack[stack.length - 1].children.push(chunk.replace(/\s+/g, ' '));
+    }
+    if (fragment.startsWith('<!--', lt)) {
+      const end = fragment.indexOf('-->', lt + 4);
+      pos = end === -1 ? len : end + 3;
+      continue;
+    }
+    let gt = lt + 1;
+    let quote = '';
+    while (gt < len) {
+      const ch = fragment[gt];
+      if (quote) {
+        if (ch === quote) quote = '';
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '>') {
+        break;
+      }
+      gt += 1;
+    }
+    if (gt >= len) break;
+    const inner = fragment.slice(lt + 1, gt).trim();
+    pos = gt + 1;
+    if (!inner) continue;
+    if (inner.startsWith('/')) {
+      const closeName = inner.slice(1).trim().toLowerCase();
+      while (stack.length > 1) {
+        const popped = stack.pop();
+        if (popped.lowerTag === closeName) break;
+      }
+      continue;
+    }
+    const selfClosing = inner.endsWith('/');
+    const clean = selfClosing ? inner.slice(0, -1).trim() : inner;
+    const tm = clean.match(/^([A-Za-z][A-Za-z0-9:_-]*)([\s\S]*)$/);
+    if (!tm) continue;
+    const tagName = tm[1];
+    const lowerTag = tagName.toLowerCase();
+    const attrs = {};
+    let hasAttrs = false;
+    const ar = /([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+    let m;
+    while ((m = ar.exec(tm[2])) !== null) {
+      attrs[m[1]] = m[2] ?? m[3] ?? m[4] ?? '';
+      hasAttrs = true;
+    }
+    const node = [tagName, hasAttrs ? attrs : null];
+    stack[stack.length - 1].children.push(node);
+    if (!selfClosing && !voidTags.has(lowerTag)) {
+      const children = [];
+      node[2] = children;
+      stack.push({ lowerTag, children });
+    }
+  }
+  return rootChildren;
+}
+
+async function buildSidebarPanelBundleInMemory() {
+  const pkgMeta = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const pkgVersion = String(pkgMeta.version || '0.21.0').trim();
+  const rootPath = ROOT_DIR.pathname.replace(/^\/([A-Za-z]:)/, '$1');
+  const cssText = readFileSync(join(rootPath, 'src/ui/styles.css'), 'utf8');
+  const htmlText = readFileSync(join(rootPath, 'src/ui/index.html'), 'utf8');
+  const bodyMatch = htmlText.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
+  const bodyMarkup = (bodyMatch ? bodyMatch[1] : '')
+    .replace(/__TIANGONG_VERSION__/g, () => pkgVersion)
+    .replace('<!-- __TIANGONG_LOGO_SVG__ -->', '<svg viewBox="0 0 128 128"></svg>');
+  const templateAst = parseHtmlBodyToAstForTest(bodyMarkup);
+  const logoAst = ['svg', { viewBox: '0 0 128 128' }, []];
+  const result = await esbuild.build({
+    entryPoints: [join(rootPath, 'src/sidecar/sidebar-panel.js')],
+    bundle: true,
+    platform: 'browser',
+    format: 'iife',
+    target: 'es2022',
+    define: {
+      __TIANGONG_VERSION__: JSON.stringify(pkgVersion),
+      __TIANGONG_PANEL_TEMPLATE_AST__: JSON.stringify(templateAst),
+      __TIANGONG_PANEL_STYLES_CSS__: JSON.stringify(cssText),
+      __TIANGONG_LOGO_AST__: JSON.stringify(logoAst)
+    },
+    write: false,
+    minify: true
+  });
+  return result.outputFiles[0].text;
+}
+
+test('v0.21.0 三端轻提醒联动: 标题前缀 (N) 基线防叠加、侧栏角标、focus 清零与系统通知权限门禁', async () => {
+  const stBundle = await buildSessionTabsBundleInMemory();
+  const spBundle = await buildSidebarPanelBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-rem-1', title: 'Antigravity - DemoApp' });
+
+  let notifPermRequests = 0;
+  const sentNotifs = [];
+  function MockNotification(title, opts) {
+    sentNotifs.push({ title, opts });
+  }
+  MockNotification.permission = 'default';
+  MockNotification.requestPermission = async () => {
+    notifPermRequests += 1;
+    return 'default';
+  };
+
+  class MockHTMLInputElement {}
+  class MockHTMLSelectElement {}
+  class MockHTMLDialogElement {}
+
+  const { sandbox, hostCalls } = runSandbox(
+    dom,
+    stBundle,
+    async (msg) => {
+      if (msg.method === 'servers.ping') {
+        return { ok: true, settings: { enabled: true, insights: { reminders: { titleBadgeEnabled: true, systemNotificationEnabled: true } } } };
+      }
+      if (msg.method === 'servers.list') {
+        return { servers: [], detected: [], otherRunning: [], groups: {} };
+      }
+      if (msg.method === 'panel.getState') {
+        return { version: '0.21.0', updateState: { status: 'current', currentVersion: '0.21.0' }, reminders: { unreadCount: 0, items: [] } };
+      }
+      if (msg.method === 'panel.ackReminder') {
+        return { unreadCount: 0, items: [] };
+      }
+      if (msg.method === 'insights.getSettings') {
+        return { enabled: true, sessionTabsEnabled: true };
+      }
+      if (msg.method === 'insights.session') {
+        return createMockSessionResponse(msg.params?.conversationId || 'conv-rem-1');
+      }
+      return {};
+    },
+    {
+      Notification: MockNotification,
+      HTMLInputElement: MockHTMLInputElement,
+      HTMLSelectElement: MockHTMLSelectElement,
+      HTMLDialogElement: MockHTMLDialogElement
+    }
+  );
+
+  // 追加注入 sidebar-panel.js（共用同一 __tiangongNative）
+  const versionedSp = spBundle.replace(/(['"])__TIANGONG_CLIENT_VERSION__\1/g, JSON.stringify('0.8.0-test'));
+  vm.runInContext(versionedSp, sandbox);
+
+  try {
+    await waitFor(() => dom.documentObj.querySelector('[data-testid="tiangong-sidebar-reminder-badge"]'));
+    await waitFor(() => hostCalls.some((c) => c.method === 'servers.ping'));
+    await waitFor(() => sandbox.__tiangongNative.getClientSettings().reminders?.systemNotificationEnabled === true);
+    const remBadge = dom.documentObj.querySelector('[data-testid="tiangong-sidebar-reminder-badge"]');
+    assert.equal(remBadge.hasAttribute('hidden'), true);
+
+    // 1. permission === 'default' 时收到 reminder：更新 document.title "(1) ..." 与侧栏角标，但绝不发系统通知也不自动申请权限
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'reminder',
+      payload: {
+        id: 'rem-1',
+        kind: 'cache_idle',
+        conversationId: 'conv-rem-1',
+        titleBadgeEnabled: true,
+        systemNotificationEnabled: true,
+        title: '缓存即将过期',
+        message: '还剩 5 分钟进入冷启动窗口',
+        unreadCount: 1
+      }
+    });
+    assert.equal(dom.documentObj.title, '(1) Antigravity - DemoApp');
+    assert.equal(remBadge.textContent, '1');
+    assert.equal(remBadge.hasAttribute('hidden'), false);
+    assert.equal(sentNotifs.length, 0, '未授权状态严禁发送系统 Notification');
+    assert.equal(notifPermRequests, 0, '严禁自动调用 Notification.requestPermission()');
+
+    // 2. 第二次 reminder：不得叠加成 "(2) (1) ..."
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'reminder',
+      payload: {
+        id: 'rem-2',
+        kind: 'cache_idle',
+        conversationId: 'conv-rem-1',
+        titleBadgeEnabled: true,
+        systemNotificationEnabled: true,
+        title: '二次提醒',
+        message: '缓存即将到期',
+        unreadCount: 2
+      }
+    });
+    assert.equal(dom.documentObj.title, '(2) Antigravity - DemoApp');
+    assert.equal(remBadge.textContent, '2');
+
+    // 3. 授权变为 granted 且开启 systemNotificationEnabled 时才发送系统通知
+    MockNotification.permission = 'granted';
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'reminder',
+      payload: {
+        id: 'rem-3',
+        kind: 'cache_idle',
+        conversationId: 'conv-rem-1',
+        titleBadgeEnabled: true,
+        systemNotificationEnabled: true,
+        title: '第三次提醒',
+        message: '可以点击通知回访',
+        unreadCount: 3
+      }
+    });
+    assert.equal(sentNotifs.length, 1);
+    assert.equal(dom.documentObj.title, '(3) Antigravity - DemoApp');
+
+    // 4. 窗口 focus 时恢复基线标题并调用 panel.ackReminder；收到 reminder-cleared 隐藏侧栏角标
+    for (const fn of dom.winListeners.get('focus') || []) {
+      fn({});
+    }
+    assert.equal(dom.documentObj.title, 'Antigravity - DemoApp');
+    await waitFor(() => hostCalls.some((c) => c.method === 'panel.ackReminder'));
+
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'reminder-cleared',
+      payload: { unreadCount: 0, items: [] }
+    });
+    assert.equal(remBadge.hasAttribute('hidden'), true);
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('v0.21.0 三客户端 Escape 捕获让权协同: 任意 Shadow DOM <dialog open> 均阻止侧栏浮层/概览浮窗/抽屉误关', async () => {
+  const stBundle = await buildSessionTabsBundleInMemory();
+  const spBundle = await buildSidebarPanelBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-esc-3scripts', title: 'Antigravity' });
+
+  class MockHTMLInputElement {
+    static [Symbol.hasInstance](inst) { return Boolean(inst && inst.tagName === 'INPUT'); }
+  }
+  class MockHTMLSelectElement {
+    static [Symbol.hasInstance](inst) { return Boolean(inst && inst.tagName === 'SELECT'); }
+  }
+  class MockHTMLDialogElement {
+    static [Symbol.hasInstance](inst) { return Boolean(inst && inst.tagName === 'DIALOG'); }
+  }
+
+  const { sandbox } = runSandbox(
+    dom,
+    stBundle,
+    async (msg) => {
+      if (msg.method === 'servers.ping') {
+        return { ok: true, settings: { enabled: true } };
+      }
+      if (msg.method === 'servers.list') {
+        return {
+          servers: [
+            { instanceKey: 'ws::api', workspaceRoot: 'D:/Demo Workspace', name: 'api', status: 'running', pid: 101, actualPort: 3000 }
+          ],
+          detected: [],
+          otherRunning: [],
+          groups: { dev: ['api'] }
+        };
+      }
+      if (msg.method === 'servers.logs') {
+        return { name: 'api', status: 'running', actualPort: 3000, lines: [{ seq: 1, ts: Date.now(), stream: 'stdout', text: 'ready' }] };
+      }
+      if (msg.method === 'panel.getState') {
+        return {
+          version: '0.21.0',
+          settings: { enabled: true, modules: { quotaGuard: { enabled: true, quota: {}, cacheProtection: {}, modelRouting: { roles: {} }, swarmWorkflow: {}, sessionRelay: {} }, devServers: {}, insights: {} } },
+          quota: { available: false },
+          events: [],
+          routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+          updateState: { status: 'current', currentVersion: '0.21.0' },
+          catalog: { models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['high'] }], effortLabels: { high: 'High' }, researchSubagentModels: [{ id: 'flash', label: 'flash' }] }
+        };
+      }
+      if (msg.method === 'insights.getSettings') {
+        return { enabled: true, sessionTabsEnabled: true, contextModalShortcut: 'Ctrl+Alt+K' };
+      }
+      if (msg.method === 'insights.sessionOverviewCard') {
+        return createPhase4OverviewCardResponse(msg.params?.conversationId || 'conv-esc-3scripts');
+      }
+      if (msg.method === 'insights.session') {
+        return createPhase4RichSessionResponse(msg.params?.conversationId || 'conv-esc-3scripts');
+      }
+      if (msg.method === 'insights.previewFile') {
+        return {
+          schemaVersion: 1,
+          ok: true,
+          path: 'D:/Demo Workspace/src/a.ts',
+          displayPath: 'src/a.ts',
+          name: 'a.ts',
+          kind: 'code',
+          language: 'typescript',
+          mimeType: 'text/plain',
+          bytes: 16,
+          lineCount: 1,
+          truncated: false,
+          content: 'const x = 1;'
+        };
+      }
+      return {};
+    },
+    {
+      HTMLInputElement: MockHTMLInputElement,
+      HTMLSelectElement: MockHTMLSelectElement,
+      HTMLDialogElement: MockHTMLDialogElement
+    }
+  );
+
+  const versionedSp = spBundle.replace(/(['"])__TIANGONG_CLIENT_VERSION__\1/g, JSON.stringify('0.8.0-test'));
+  vm.runInContext(versionedSp, sandbox);
+
+  try {
+    // 1. 打开 session-tabs 停靠抽屉
+    const ctrl = sandbox.__tiangongNative.sessionTabs;
+    ctrl.setActiveTab('context');
+    const ov = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    await waitFor(() => [...ov.shadowRoot.querySelectorAll('button')].some((b) => b.textContent === '预览'));
+    const previewBtn = [...ov.shadowRoot.querySelectorAll('button')].find((b) => b.textContent === '预览');
+    previewBtn.click();
+    const ovDrawer = ov.shadowRoot.querySelector('.tg-drawer');
+    assert.equal(ovDrawer.classList.contains('is-open'), true);
+
+    // 2. 打开 overview-client 宽日志浮窗
+    await waitFor(() => dom.overviewPanel.querySelector('[data-tg-action="toggle-log"]'));
+    dom.overviewPanel.querySelector('[data-tg-action="toggle-log"]').click();
+    const expandBtn = await waitFor(() =>
+      [...dom.overviewPanel.querySelectorAll('button')].find((b) => b.textContent === '浮窗')
+    );
+    expandBtn.click();
+    await waitFor(() => dom.documentObj.querySelector('[data-tiangong-root="dev-servers-modal"]'));
+
+    // 3. 打开 sidebar-panel 降级面板
+    sandbox.__tiangongNative.panel.open();
+    assert.equal(sandbox.__tiangongNative.panel.isOpen(), true);
+
+    // 4. 在独立 Shadow DOM 中打开原生 <dialog open>
+    const customHost = dom.documentObj.createElement('div');
+    customHost.setAttribute('data-tiangong-root', 'panel-overlay');
+    const customShadow = customHost.attachShadow({ mode: 'open' });
+    const dlg = dom.documentObj.createElement('dialog');
+    dlg.open = true;
+    dlg.setAttribute('open', '');
+    customShadow.appendChild(dlg);
+    dom.body.appendChild(customHost);
+    dlg.focus();
+
+    let escPrevented = 0;
+    let escStopped = 0;
+    const escEv = {
+      key: 'Escape',
+      preventDefault() { escPrevented += 1; },
+      stopPropagation() { escStopped += 1; }
+    };
+    for (const fn of dom.docListeners.get('keydown') || []) fn(escEv);
+    for (const fn of dom.winListeners.get('keydown') || []) fn(escEv);
+
+    assert.equal(escPrevented, 0, '任意 Shadow DOM <dialog open> 打开时 Escape 不得被拦截');
+    assert.equal(escStopped, 0, '任意 Shadow DOM <dialog open> 打开时 Escape 不得阻止冒泡');
+    assert.equal(ovDrawer.classList.contains('is-open'), true, 'session-tabs 抽屉必须让权保持打开');
+    assert.ok(dom.documentObj.querySelector('[data-tiangong-root="dev-servers-modal"]'), 'overview-client 浮窗必须让权保持打开');
+    assert.equal(sandbox.__tiangongNative.panel.isOpen(), true, 'sidebar-panel 浮层必须让权保持打开');
+
+    // 5. 关闭 <dialog open> 与面板/浮窗后，Escape 恢复关闭抽屉
+    dlg.open = false;
+    dlg.removeAttribute('open');
+    customHost.remove();
+    for (const fn of dom.winListeners.get('keydown') || []) fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    assert.equal(sandbox.__tiangongNative.panel.isOpen(), false);
+    for (const fn of dom.winListeners.get('keydown') || []) fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    assert.equal(dom.documentObj.querySelector('[data-tiangong-root="dev-servers-modal"]'), null);
+    for (const fn of dom.docListeners.get('keydown') || []) fn({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    assert.equal(ovDrawer.classList.contains('is-open'), false);
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('v0.21.0 P4 overview-client 端口排查 .owner 解包/commandSummary、滚动隔离与长操作超时放宽', async () => {
+  const stBundle = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-port-p4', title: 'Antigravity' });
+  const recordedTimeouts = [];
+  let ownerLookupCalls = 0;
+
+  class MockHTMLInputElement {
+    static [Symbol.hasInstance](inst) { return Boolean(inst && inst.tagName === 'INPUT'); }
+  }
+  class MockHTMLSelectElement {
+    static [Symbol.hasInstance](inst) { return Boolean(inst && inst.tagName === 'SELECT'); }
+  }
+  class MockHTMLDialogElement {
+    static [Symbol.hasInstance](inst) { return Boolean(inst && inst.tagName === 'DIALOG'); }
+  }
+
+  const { sandbox, hostCalls } = runSandbox(
+    dom,
+    stBundle,
+    async (msg) => {
+      if (msg.method === 'servers.ping') {
+        return { ok: true, settings: { enabled: true } };
+      }
+      if (msg.method === 'servers.list') {
+        return {
+          servers: [
+            {
+              instanceKey: 'ws::web',
+              workspaceRoot: 'D:/Demo Workspace',
+              name: 'web',
+              status: 'crashed',
+              configuredPort: 5173,
+              error: '端口 5173 已被占用'
+            }
+          ],
+          detected: [],
+          otherRunning: [],
+          groups: { dev: ['web'] }
+        };
+      }
+      if (msg.method === 'servers.findPortOwner') {
+        ownerLookupCalls += 1;
+        if (ownerLookupCalls === 1) {
+          return {
+            ok: true,
+            found: true,
+            port: 5173,
+            owner: {
+              port: 5173,
+              pid: 4321,
+              processName: 'node.exe',
+              commandSummary: 'node vite.js --port 5173'
+            }
+          };
+        }
+        return { ok: true, found: false, port: 5173, owner: null };
+      }
+      if (msg.method === 'servers.killPortOwner') {
+        return { ok: true, killed: true, port: 5173, pid: 4321, retried: true };
+      }
+      if (msg.method === 'servers.startGroup') {
+        return { ok: true, group: 'dev', order: ['web'], started: ['web'], remaining: [], failed: null };
+      }
+      if (msg.method === 'insights.getSettings') {
+        return { enabled: false, sessionTabsEnabled: false };
+      }
+      return {};
+    },
+    {
+      HTMLInputElement: MockHTMLInputElement,
+      HTMLSelectElement: MockHTMLSelectElement,
+      HTMLDialogElement: MockHTMLDialogElement,
+      setTimeout: (fn, ms, ...args) => {
+        if (typeof ms === 'number') recordedTimeouts.push(ms);
+        return setTimeout(fn, ms, ...args);
+      }
+    }
+  );
+
+  try {
+    // 1. Minor-5: 独立滚动容器 overscroll-behavior: contain
+    const srvStyle = dom.head.querySelector('style[data-tiangong-style="dev-servers"]');
+    assert.ok(srvStyle, '应注入 dev-servers 内联样式');
+    assert.match(srvStyle.textContent, /\.tg-srv-log-box\s*\{[^}]*overscroll-behavior:\s*contain;/);
+    assert.match(srvStyle.textContent, /\.tg-srv-form-fields\s*\{[^}]*overscroll-behavior:\s*contain;/);
+
+    // 2. Critical-2: 解包 .owner 并展示 commandSummary，确认清理传 confirmPid
+    const diagBtn = await waitFor(() => dom.overviewPanel.querySelector('[data-tg-action="diagnose-port"]'));
+    diagBtn.click();
+    const ownerTextEl = await waitFor(() => dom.overviewPanel.querySelector('.tg-srv-port-owner-text'));
+    assert.match(ownerTextEl.textContent, /PID 4321/);
+    assert.match(ownerTextEl.textContent, /node\.exe/);
+    assert.match(ownerTextEl.textContent, /node vite\.js --port 5173/);
+
+    const killBtn = dom.overviewPanel.querySelector('[data-tg-action="confirm-kill-port"]');
+    recordedTimeouts.length = 0;
+    killBtn.click();
+    await waitFor(() => hostCalls.some((c) => c.method === 'servers.killPortOwner'));
+    const killCall = hostCalls.find((c) => c.method === 'servers.killPortOwner');
+    assert.equal(killCall.params.confirmPid, 4321);
+    assert.equal(killCall.params.retryStart, true);
+    assert.equal(recordedTimeouts.some((ms) => ms >= 60000), true, 'servers.killPortOwner 超时必须放宽至 >= 60s');
+
+    // 3. found: false 时不展示确认框并提示未检测到占用
+    const diagBtn2 = await waitFor(() => dom.overviewPanel.querySelector('[data-tg-action="diagnose-port"]'));
+    diagBtn2.click();
+    await waitFor(() => ownerLookupCalls >= 2);
+    await waitFor(() => {
+      const errBox = dom.overviewPanel.querySelector('.tg-srv-err-text');
+      return errBox && errBox.textContent.includes('未检测到活跃占用进程');
+    });
+    assert.equal(dom.overviewPanel.querySelector('.tg-srv-port-owner-box'), null);
+
+    // 4. Minor-5: servers.startGroup 超时放宽至至少 60s
+    const groupBtn = dom.overviewPanel.querySelector('[data-tg-action="start-group"]');
+    assert.ok(groupBtn);
+    recordedTimeouts.length = 0;
+    groupBtn.click();
+    await waitFor(() => hostCalls.some((c) => c.method === 'servers.startGroup'));
+    assert.equal(recordedTimeouts.some((ms) => ms >= 60000), true, 'servers.startGroup 超时必须放宽至 >= 60s');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('v0.21.0 P4 轻提醒防误清旧会话与不回弹: 点击 /c/conv-b 精准确认 conv-b、focus 传 all:true', async () => {
+  const stBundle = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-a', title: 'Antigravity - DemoApp' });
+  const ackCalls = [];
+
+  class MockHTMLInputElement {}
+  class MockHTMLSelectElement {}
+  class MockHTMLDialogElement {}
+
+  const { sandbox } = runSandbox(
+    dom,
+    stBundle,
+    async (msg) => {
+      if (msg.method === 'servers.ping') {
+        return { ok: true, settings: { enabled: true, insights: { reminders: { titleBadgeEnabled: true, systemNotificationEnabled: false } } } };
+      }
+      if (msg.method === 'servers.list') {
+        return { servers: [], detected: [], otherRunning: [], groups: {} };
+      }
+      if (msg.method === 'panel.getState') {
+        return { version: '0.21.0', updateState: { status: 'current', currentVersion: '0.21.0' }, reminders: { unreadCount: 0, items: [] } };
+      }
+      if (msg.method === 'panel.ackReminder') {
+        ackCalls.push(msg.params || {});
+        if (msg.params?.all === true || msg.params?.conversationId === 'conv-b') {
+          return { unreadCount: 0, items: [] };
+        }
+        return { unreadCount: 1, items: [{ conversationId: 'conv-b' }] };
+      }
+      if (msg.method === 'insights.getSettings') {
+        return { enabled: false, sessionTabsEnabled: false };
+      }
+      return {};
+    },
+    {
+      HTMLInputElement: MockHTMLInputElement,
+      HTMLSelectElement: MockHTMLSelectElement,
+      HTMLDialogElement: MockHTMLDialogElement
+    }
+  );
+
+  try {
+    await waitFor(() => Boolean(sandbox.__tiangongNative?.active));
+
+    // 当前位于 conv-a，收到后台 conv-b 提醒
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'reminder',
+      payload: {
+        id: 'rem-b-1',
+        kind: 'cache_idle',
+        conversationId: 'conv-b',
+        titleBadgeEnabled: true,
+        systemNotificationEnabled: false,
+        title: 'conv-b 提醒',
+        message: '后台会话即将过期',
+        unreadCount: 1
+      }
+    });
+    assert.equal(dom.documentObj.title, '(1) Antigravity - DemoApp');
+
+    // (a) 点击 conv-a 链接不得提前乐观清零，标题应保持 (1)
+    const linkA = dom.documentObj.createElement('a');
+    linkA.setAttribute('href', '/c/conv-a');
+    dom.rootEl.appendChild(linkA);
+    for (const fn of dom.docListeners.get('pointerdown') || []) {
+      fn({ type: 'pointerdown', target: linkA });
+    }
+    await waitFor(() => ackCalls.some((p) => p.conversationId === 'conv-a'));
+    assert.equal(dom.documentObj.title, '(1) Antigravity - DemoApp', '非目标会话确认不得提前清零导致后续回弹');
+
+    // (b) 点击 <a href="/c/conv-b"> 必须提取 conv-b 发送 panel.ackReminder({ conversationId: 'conv-b' })
+    const linkB = dom.documentObj.createElement('a');
+    linkB.setAttribute('href', '/c/conv-b');
+    dom.rootEl.appendChild(linkB);
+    for (const fn of dom.docListeners.get('pointerdown') || []) {
+      fn({ type: 'pointerdown', target: linkB });
+    }
+    await waitFor(() => ackCalls.some((p) => p.conversationId === 'conv-b'));
+    await waitFor(() => dom.documentObj.title === 'Antigravity - DemoApp');
+
+    // (c) 再次收到提醒后触发 window focus，必须带 { all: true }
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'reminder',
+      payload: {
+        id: 'rem-c-1',
+        kind: 'cache_idle',
+        conversationId: 'conv-c',
+        titleBadgeEnabled: true,
+        systemNotificationEnabled: false,
+        title: 'conv-c 提醒',
+        message: '后台会话提醒',
+        unreadCount: 1
+      }
+    });
+    assert.equal(dom.documentObj.title, '(1) Antigravity - DemoApp');
+
+    // (d) Major-1 回归：真实后端嵌套结构 settings-changed 实时撤除与恢复标题栏 "(1) "
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: {
+        enabled: true,
+        insights: {
+          reminders: {
+            titleBadgeEnabled: false,
+            systemNotificationEnabled: false
+          }
+        }
+      }
+    });
+    assert.equal(dom.documentObj.title, 'Antigravity - DemoApp', '关闭 insights.reminders.titleBadgeEnabled 后必须立即撤除 (1) 前缀');
+
+    sandbox.__tiangongReceive({
+      type: 'event',
+      event: 'settings-changed',
+      payload: {
+        enabled: true,
+        insights: {
+          reminders: {
+            titleBadgeEnabled: true,
+            systemNotificationEnabled: false
+          }
+        }
+      }
+    });
+    assert.equal(dom.documentObj.title, '(1) Antigravity - DemoApp', '重新开启 insights.reminders.titleBadgeEnabled 后必须立即恢复 (1) 前缀');
+
+    for (const fn of dom.winListeners.get('focus') || []) fn({});
+    await waitFor(() => ackCalls.some((p) => p.all === true));
+    assert.equal(dom.documentObj.title, 'Antigravity - DemoApp');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});
+
+test('v0.21.0 P4 三端 Escape 捕获协同: 普通 ShadowRoot <dialog open> 让权、单次 Escape 不双关且捕获监听器对称卸载', async () => {
+  const stBundle = await buildSessionTabsBundleInMemory();
+  const spBundle = await buildSidebarPanelBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-esc-p4', title: 'Antigravity' });
+
+  const trackedWinKeydown = [];
+  const origWinAdd = dom.windowObj.addEventListener;
+  const origWinRemove = dom.windowObj.removeEventListener;
+  dom.windowObj.addEventListener = (type, fn, opts) => {
+    const capture = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
+    if (type === 'keydown') {
+      trackedWinKeydown.push({ fn, capture });
+    }
+    return origWinAdd(type, fn, opts);
+  };
+  dom.windowObj.removeEventListener = (type, fn, opts) => {
+    const capture = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
+    if (type === 'keydown') {
+      const idx = trackedWinKeydown.findIndex((item) => item.fn === fn && item.capture === capture);
+      if (idx >= 0) trackedWinKeydown.splice(idx, 1);
+    }
+    return origWinRemove(type, fn, opts);
+  };
+
+  class MockHTMLInputElement {
+    static [Symbol.hasInstance](inst) { return Boolean(inst && inst.tagName === 'INPUT'); }
+  }
+  class MockHTMLSelectElement {
+    static [Symbol.hasInstance](inst) { return Boolean(inst && inst.tagName === 'SELECT'); }
+  }
+  class MockHTMLDialogElement {
+    static [Symbol.hasInstance](inst) { return Boolean(inst && inst.tagName === 'DIALOG'); }
+  }
+
+  const { sandbox } = runSandbox(
+    dom,
+    stBundle,
+    async (msg) => {
+      if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true } };
+      if (msg.method === 'servers.list') {
+        return {
+          servers: [{ instanceKey: 'ws::api', workspaceRoot: 'D:/Demo Workspace', name: 'api', status: 'running', pid: 101, actualPort: 3000 }],
+          detected: [],
+          otherRunning: [],
+          groups: {}
+        };
+      }
+      if (msg.method === 'servers.logs') {
+        return { name: 'api', status: 'running', actualPort: 3000, lines: [{ seq: 1, ts: Date.now(), stream: 'stdout', text: 'ready' }] };
+      }
+      if (msg.method === 'panel.getState') {
+        return {
+          version: '0.21.0',
+          settings: { enabled: true, modules: { quotaGuard: { enabled: true, quota: {}, cacheProtection: {}, modelRouting: { roles: {} }, swarmWorkflow: {}, sessionRelay: {} }, devServers: {}, insights: {} } },
+          quota: { available: false },
+          events: [],
+          routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+          updateState: { status: 'current', currentVersion: '0.21.0' },
+          catalog: { models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['high'] }], effortLabels: { high: 'High' }, researchSubagentModels: [{ id: 'flash', label: 'flash' }] }
+        };
+      }
+      if (msg.method === 'insights.getSettings') {
+        return { enabled: true, sessionTabsEnabled: true, contextModalShortcut: 'Ctrl+Alt+K' };
+      }
+      if (msg.method === 'insights.sessionOverviewCard') {
+        return createPhase4OverviewCardResponse(msg.params?.conversationId || 'conv-esc-p4');
+      }
+      if (msg.method === 'insights.session') {
+        return createPhase4RichSessionResponse(msg.params?.conversationId || 'conv-esc-p4');
+      }
+      if (msg.method === 'insights.previewFile') {
+        return {
+          schemaVersion: 1, ok: true, path: 'D:/Demo Workspace/src/a.ts', displayPath: 'src/a.ts', name: 'a.ts',
+          kind: 'code', language: 'typescript', mimeType: 'text/plain', bytes: 16, lineCount: 1, truncated: false, content: 'const x = 1;'
+        };
+      }
+      return {};
+    },
+    {
+      HTMLInputElement: MockHTMLInputElement,
+      HTMLSelectElement: MockHTMLSelectElement,
+      HTMLDialogElement: MockHTMLDialogElement
+    }
+  );
+
+  const versionedSp = spBundle.replace(/(['"])__TIANGONG_CLIENT_VERSION__\1/g, JSON.stringify('0.8.0-test'));
+  vm.runInContext(versionedSp, sandbox);
+
+  const dispatchRealEscape = () => {
+    let prevented = false;
+    let stopped = false;
+    const ev = {
+      key: 'Escape',
+      get defaultPrevented() { return prevented; },
+      preventDefault() { prevented = true; },
+      stopPropagation() { stopped = true; }
+    };
+    const captureListeners = trackedWinKeydown.filter((item) => item.capture).map((item) => item.fn);
+    const bubbleListeners = trackedWinKeydown.filter((item) => !item.capture).map((item) => item.fn);
+    for (const fn of captureListeners) fn(ev);
+    if (!stopped) {
+      for (const fn of [...(dom.docListeners.get('keydown') || [])]) fn(ev);
+    }
+    if (!stopped) {
+      for (const fn of bubbleListeners) fn(ev);
+    }
+    return { prevented, stopped };
+  };
+
+  try {
+    // 验证 overview-client 与 sidebar-panel 均在 window capture 注册 keydown
+    assert.equal(trackedWinKeydown.filter((i) => i.capture).length >= 2, true);
+
+    // 1. 打开 session-tabs 抽屉、overview-client 浮窗、sidebar-panel 浮层
+    sandbox.__tiangongNative.sessionTabs.setActiveTab('context');
+    const ov = dom.chatPane.querySelector('[data-tiangong-root="session-tabs-overlay"]');
+    await waitFor(() => [...ov.shadowRoot.querySelectorAll('button')].some((b) => b.textContent === '预览'));
+    [...ov.shadowRoot.querySelectorAll('button')].find((b) => b.textContent === '预览').click();
+    const ovDrawer = ov.shadowRoot.querySelector('.tg-drawer');
+    assert.equal(ovDrawer.classList.contains('is-open'), true);
+
+    await waitFor(() => dom.overviewPanel.querySelector('[data-tg-action="toggle-log"]'));
+    dom.overviewPanel.querySelector('[data-tg-action="toggle-log"]').click();
+    const expandBtn = await waitFor(() => [...dom.overviewPanel.querySelectorAll('button')].find((b) => b.textContent === '浮窗'));
+    expandBtn.click();
+    await waitFor(() => dom.documentObj.querySelector('[data-tiangong-root="dev-servers-modal"]'));
+
+    sandbox.__tiangongNative.panel.open();
+    assert.equal(sandbox.__tiangongNative.panel.isOpen(), true);
+
+    // 2. 在无 data-tiangong-root 属性的 body 子 ShadowRoot 中打开 <dialog open>，且焦点在 document.body
+    const plainHost = dom.documentObj.createElement('div');
+    const plainShadow = plainHost.attachShadow({ mode: 'open' });
+    const dlg = dom.documentObj.createElement('dialog');
+    dlg.open = true;
+    dlg.setAttribute('open', '');
+    plainShadow.appendChild(dlg);
+    dom.body.appendChild(plainHost);
+    dom.documentObj.activeElement = dom.body;
+
+    const r0 = dispatchRealEscape();
+    assert.equal(r0.prevented, false);
+    assert.equal(r0.stopped, false);
+    assert.ok(dom.documentObj.querySelector('[data-tiangong-root="dev-servers-modal"]'));
+    assert.equal(sandbox.__tiangongNative.panel.isOpen(), true);
+    assert.equal(ovDrawer.classList.contains('is-open'), true);
+
+    // 3. 移除 <dialog open> 后，单次 Escape 仅关闭最顶层 1 个浮层（不双关）
+    dlg.open = false;
+    dlg.removeAttribute('open');
+    plainHost.remove();
+
+    const r1 = dispatchRealEscape();
+    assert.equal(r1.prevented, true);
+    assert.equal(r1.stopped, true);
+    assert.equal(dom.documentObj.querySelector('[data-tiangong-root="dev-servers-modal"]'), null, '第 1 次 Escape 仅关闭 dev-servers-modal');
+    assert.equal(sandbox.__tiangongNative.panel.isOpen(), true, '第 1 次 Escape 不得同时关闭 sidebar-panel');
+    assert.equal(ovDrawer.classList.contains('is-open'), true, '第 1 次 Escape 不得同时关闭 session-tabs 抽屉');
+
+    const r2 = dispatchRealEscape();
+    assert.equal(r2.prevented, true);
+    assert.equal(r2.stopped, true);
+    assert.equal(sandbox.__tiangongNative.panel.isOpen(), false, '第 2 次 Escape 仅关闭 sidebar-panel');
+    assert.equal(ovDrawer.classList.contains('is-open'), true, '第 2 次 Escape 不得同时关闭 session-tabs 抽屉');
+
+    const r3 = dispatchRealEscape();
+    assert.equal(r3.prevented, true);
+    assert.equal(ovDrawer.classList.contains('is-open'), false, '第 3 次 Escape 关闭 session-tabs 抽屉');
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+  assert.equal(trackedWinKeydown.length, 0, 'dispose() 必须按匹配 capture 标志对称反注册全部 window keydown 监听器');
 });

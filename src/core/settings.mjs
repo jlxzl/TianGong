@@ -21,8 +21,9 @@ import {
   NUMBER_FORMAT_MODES,
   TOOL_SORT_MODES
 } from './insights-contract.mjs';
+import { PROJECT_PROFILES } from './evolution-contract.mjs';
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   schemaVersion: SCHEMA_VERSION,
@@ -50,6 +51,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
         coldStartBreakerEnabled: true,
         coldStartMinCtxTokens: 150000,
         coldStartIdleMinutes: 60,
+        coldStartModelSwitchAction: 'terminate',
+        coldStartIdleAction: 'warn',
         exemptAutomationColdStart: true,
         blockDuplicateSameModelSwitch: true,
         blockLargeCtxModelSwitch: true,
@@ -118,7 +121,25 @@ export const DEFAULT_SETTINGS = Object.freeze({
         maxWorkers: 35,
         maxHops: 10,
         confirmRunningTimeoutSec: 15
+      },
+      evolution: {
+        enabled: true,
+        frictionCollectionEnabled: true,
+        memoryRecallEnabled: true,
+        memoryRecallMaxChars: 350,
+        memoryRecallMaxPerTurn: 2,
+        miningIntervalHours: 6,
+        inboxSoftCap: 100
+      },
+      safetyFence: {
+        enabled: true,
+        maxForceAskPerTurn: 1
       }
+    },
+    projectPolicy: {
+      enabled: true,
+      defaultProfile: 'heavy_engineering',
+      allowRepoOverride: true
     },
     devServers: {
       enabled: true,
@@ -148,12 +169,21 @@ export const DEFAULT_SETTINGS = Object.freeze({
       // 新装默认改用 Ctrl+Alt+K，避开 Antigravity v2.39+ 官方「搜索项目」快捷键 Ctrl+Shift+K（已持久化旧值仍完整保留）
       contextModalShortcut: 'Ctrl+Alt+K',
       accountEmailPrivacy: 'auto',
-      numberFormat: 'en'
+      numberFormat: 'en',
+      reminders: {
+        titleBadgeEnabled: true,
+        systemNotificationEnabled: false,
+        cacheIdleLeadMinutes: 8,
+        cooldownSec: 60
+      }
     }
   }
 });
 
 const VALID_LARGE_CTX_ACTIONS = new Set(['deny', 'force_ask']);
+const VALID_COLD_START_MODEL_SWITCH_ACTIONS = new Set(['terminate', 'warn']);
+const VALID_COLD_START_IDLE_ACTIONS = new Set(['terminate', 'warn', 'off']);
+const VALID_PROJECT_PROFILES = new Set(PROJECT_PROFILES);
 const VALID_RESEARCH_MODELS = new Set(['flash_lite', 'flash', 'pro', 'inherit']);
 const VALID_PERSONAL_PATH_POLICIES = new Set(['remote_only', 'always', 'warn_only']);
 const VALID_FLEET_TAB_VISIBILITY = new Set(['always', 'when-children', 'hidden']);
@@ -260,23 +290,29 @@ function toBool(val, fallback) {
   return typeof val === 'boolean' ? val : fallback;
 }
 
-function sanitizeRoleModel(val, fallback) {
+function sanitizeRoleModel(val, fallback, catalogOpts) {
   const normalized = normalizeModelId(String(val || ''));
-  return isValidCatalogModelId(normalized) ? normalized : fallback;
+  return isValidCatalogModelId(normalized, catalogOpts) ? normalized : fallback;
 }
 
 /**
  * 将任意输入对象与默认值深度合并并做完整范围/合法性消毒
  */
-export function sanitizeSettings(raw) {
+export function sanitizeSettings(raw, opts = {}) {
+  const catalogOpts = (opts && typeof opts === 'object' && (opts.dataDir || opts.appDataDir))
+    ? { dataDir: opts.dataDir, appDataDir: opts.appDataDir }
+    : undefined;
   const defaults = cloneDefaults();
   const merged = deepMergeObjects(defaults, isPlainObject(raw) ? raw : {});
   const dqg = defaults.modules.quotaGuard;
   const qg = isPlainObject(merged.modules?.quotaGuard) ? merged.modules.quotaGuard : dqg;
   const dds = defaults.modules.devServers;
   const ds = isPlainObject(merged.modules?.devServers) ? merged.modules.devServers : dds;
+  const dpp = defaults.modules.projectPolicy;
+  const pp = isPlainObject(merged.modules?.projectPolicy) ? merged.modules.projectPolicy : dpp;
   const dins = defaults.modules.insights;
   const ins = isPlainObject(merged.modules?.insights) ? merged.modules.insights : dins;
+  const rem = isPlainObject(ins.reminders) ? ins.reminders : dins.reminders;
   const au = isPlainObject(merged.autoUpdate) ? merged.autoUpdate : defaults.autoUpdate;
   const repoSlug = typeof au.repository === 'string' && REPO_SLUG_REGEX.test(au.repository.trim())
     ? au.repository.trim()
@@ -293,6 +329,8 @@ export function sanitizeSettings(raw) {
   const s3d = isPlainObject(qg.sculta3d) ? qg.sculta3d : dqg.sculta3d;
   const rh = isPlainObject(qg.repoHygiene) ? qg.repoHygiene : dqg.repoHygiene;
   const sr = isPlainObject(qg.sessionRelay) ? qg.sessionRelay : dqg.sessionRelay;
+  const ev = isPlainObject(qg.evolution) ? qg.evolution : dqg.evolution;
+  const sf = isPlainObject(qg.safetyFence) ? qg.safetyFence : dqg.safetyFence;
 
   const readOnlyTypes = Array.isArray(mr.readOnlySubagentTypes)
     ? [...new Set(mr.readOnlySubagentTypes.map((s) => String(s || '').trim()).filter(Boolean))]
@@ -372,6 +410,12 @@ export function sanitizeSettings(raw) {
           coldStartBreakerEnabled: toBool(cp.coldStartBreakerEnabled, dqg.cacheProtection.coldStartBreakerEnabled),
           coldStartMinCtxTokens: clampNumber(cp.coldStartMinCtxTokens, dqg.cacheProtection.coldStartMinCtxTokens, 10000, 2000000, true),
           coldStartIdleMinutes: clampNumber(cp.coldStartIdleMinutes, dqg.cacheProtection.coldStartIdleMinutes, 1, 1440, true),
+          coldStartModelSwitchAction: VALID_COLD_START_MODEL_SWITCH_ACTIONS.has(cp.coldStartModelSwitchAction)
+            ? cp.coldStartModelSwitchAction
+            : dqg.cacheProtection.coldStartModelSwitchAction,
+          coldStartIdleAction: VALID_COLD_START_IDLE_ACTIONS.has(cp.coldStartIdleAction)
+            ? cp.coldStartIdleAction
+            : dqg.cacheProtection.coldStartIdleAction,
           exemptAutomationColdStart: toBool(cp.exemptAutomationColdStart, dqg.cacheProtection.exemptAutomationColdStart),
           blockDuplicateSameModelSwitch: toBool(cp.blockDuplicateSameModelSwitch, dqg.cacheProtection.blockDuplicateSameModelSwitch),
           blockLargeCtxModelSwitch: toBool(cp.blockLargeCtxModelSwitch, dqg.cacheProtection.blockLargeCtxModelSwitch),
@@ -390,12 +434,12 @@ export function sanitizeSettings(raw) {
             : dqg.modelRouting.researchSubagentModel,
           readOnlySubagentTypes: readOnlyTypes.length > 0 ? readOnlyTypes : [...dqg.modelRouting.readOnlySubagentTypes],
           roles: {
-            l1Core: sanitizeRoleModel(roles.l1Core, dqg.modelRouting.roles.l1Core),
-            codeReviewer: sanitizeRoleModel(roles.codeReviewer, dqg.modelRouting.roles.codeReviewer),
-            visualReviewer: sanitizeRoleModel(roles.visualReviewer, dqg.modelRouting.roles.visualReviewer),
-            l2Worker: sanitizeRoleModel(roles.l2Worker, dqg.modelRouting.roles.l2Worker),
-            fixer: sanitizeRoleModel(roles.fixer, dqg.modelRouting.roles.fixer),
-            monitor: sanitizeRoleModel(roles.monitor, dqg.modelRouting.roles.monitor)
+            l1Core: sanitizeRoleModel(roles.l1Core, dqg.modelRouting.roles.l1Core, catalogOpts),
+            codeReviewer: sanitizeRoleModel(roles.codeReviewer, dqg.modelRouting.roles.codeReviewer, catalogOpts),
+            visualReviewer: sanitizeRoleModel(roles.visualReviewer, dqg.modelRouting.roles.visualReviewer, catalogOpts),
+            l2Worker: sanitizeRoleModel(roles.l2Worker, dqg.modelRouting.roles.l2Worker, catalogOpts),
+            fixer: sanitizeRoleModel(roles.fixer, dqg.modelRouting.roles.fixer, catalogOpts),
+            monitor: sanitizeRoleModel(roles.monitor, dqg.modelRouting.roles.monitor, catalogOpts)
           }
         },
         swarmWorkflow: {
@@ -453,7 +497,27 @@ export function sanitizeSettings(raw) {
           maxWorkers: clampNumber(migratedRelayWorkersRaw, dqg.sessionRelay.maxWorkers, 0, 200, true),
           maxHops: clampNumber(sr.maxHops, dqg.sessionRelay.maxHops, 1, 50, true),
           confirmRunningTimeoutSec: clampNumber(sr.confirmRunningTimeoutSec, dqg.sessionRelay.confirmRunningTimeoutSec, 3, 60, true)
+        },
+        evolution: {
+          enabled: toBool(ev.enabled, dqg.evolution.enabled),
+          frictionCollectionEnabled: toBool(ev.frictionCollectionEnabled, dqg.evolution.frictionCollectionEnabled),
+          memoryRecallEnabled: toBool(ev.memoryRecallEnabled, dqg.evolution.memoryRecallEnabled),
+          memoryRecallMaxChars: clampNumber(ev.memoryRecallMaxChars, dqg.evolution.memoryRecallMaxChars, 100, 500, true),
+          memoryRecallMaxPerTurn: clampNumber(ev.memoryRecallMaxPerTurn, dqg.evolution.memoryRecallMaxPerTurn, 1, 3, true),
+          miningIntervalHours: clampNumber(ev.miningIntervalHours, dqg.evolution.miningIntervalHours, 1, 24, true),
+          inboxSoftCap: clampNumber(ev.inboxSoftCap, dqg.evolution.inboxSoftCap, 20, 500, true)
+        },
+        safetyFence: {
+          enabled: toBool(sf.enabled, dqg.safetyFence.enabled),
+          maxForceAskPerTurn: clampNumber(sf.maxForceAskPerTurn, dqg.safetyFence.maxForceAskPerTurn, 0, 3, true)
         }
+      },
+      projectPolicy: {
+        enabled: toBool(pp.enabled, dpp.enabled),
+        defaultProfile: VALID_PROJECT_PROFILES.has(pp.defaultProfile)
+          ? pp.defaultProfile
+          : dpp.defaultProfile,
+        allowRepoOverride: toBool(pp.allowRepoOverride, dpp.allowRepoOverride)
       },
       devServers: {
         enabled: toBool(ds.enabled, dds.enabled),
@@ -502,7 +566,13 @@ export function sanitizeSettings(raw) {
           : dins.accountEmailPrivacy,
         numberFormat: VALID_NUMBER_FORMATS.has(ins.numberFormat)
           ? ins.numberFormat
-          : dins.numberFormat
+          : dins.numberFormat,
+        reminders: {
+          titleBadgeEnabled: toBool(rem.titleBadgeEnabled, dins.reminders.titleBadgeEnabled),
+          systemNotificationEnabled: toBool(rem.systemNotificationEnabled, dins.reminders.systemNotificationEnabled),
+          cacheIdleLeadMinutes: clampNumber(rem.cacheIdleLeadMinutes, dins.reminders.cacheIdleLeadMinutes, 2, 30, true),
+          cooldownSec: clampNumber(rem.cooldownSec, dins.reminders.cooldownSec, 10, 600, true)
+        }
       }
     }
   };
@@ -523,7 +593,7 @@ export function loadSettings({ dataDir, throwOnIoError = false } = {}) {
   if (text === null) return cloneDefaults();
   try {
     const parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
-    return sanitizeSettings(parsed);
+    return sanitizeSettings(parsed, { dataDir });
   } catch {
     return cloneDefaults();
   }
@@ -538,7 +608,8 @@ export function saveSettings(patchOrFull, { dataDir, replace = false } = {}) {
   return withFileLockSync(`${target}.lock`, () => {
     const base = replace ? cloneDefaults() : loadSettings({ dataDir: dir, throwOnIoError: true });
     const next = sanitizeSettings(
-      replace ? patchOrFull : deepMergeObjects(base, isPlainObject(patchOrFull) ? patchOrFull : {})
+      replace ? patchOrFull : deepMergeObjects(base, isPlainObject(patchOrFull) ? patchOrFull : {}),
+      { dataDir: dir }
     );
     atomicWriteFileSync(target, JSON.stringify(next, null, 2) + '\n');
     return next;

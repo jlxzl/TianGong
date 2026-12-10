@@ -556,6 +556,7 @@
 .tg-srv-log-box {
   max-height: 210px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px 8px;
   border-radius: 7px;
   border: 1px solid color-mix(in srgb, var(--border, rgba(127, 127, 127, 0.22)) 70%, transparent);
@@ -659,6 +660,7 @@
   flex-direction: column;
   gap: 9px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding-right: 2px;
   flex: 1 1 auto;
 }
@@ -707,6 +709,77 @@
   align-items: center;
   gap: 6px;
   margin-left: auto;
+}
+.tg-srv-groups-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 2px 4px;
+}
+.tg-srv-group-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 7px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.22));
+  background: color-mix(in srgb, var(--foreground, #1f2328) 3%, transparent);
+}
+.tg-srv-group-name {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--foreground, #1f2328);
+}
+.tg-srv-group-btn {
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border, rgba(127, 127, 127, 0.28));
+  background: transparent;
+  color: var(--foreground, #1f2328);
+  font: inherit;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.tg-srv-group-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.tg-srv-meta-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 8px 4px 29px;
+}
+.tg-srv-meta-chip {
+  font-size: 10px;
+  line-height: 1.3;
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--border, rgba(127, 127, 127, 0.25)) 85%, transparent);
+  color: var(--foreground, #1f2328);
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+.tg-srv-port-owner-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 2px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--error, #dc2626) 45%, transparent);
+  background: color-mix(in srgb, var(--error, #dc2626) 7%, transparent);
+}
+.tg-srv-port-owner-text {
+  font-size: 11px;
+  color: var(--foreground, #1f2328);
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+.tg-srv-port-owner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 `;
 
@@ -1434,6 +1507,10 @@
     servers: [],
     detected: [],
     otherRunning: [],
+    groups: {},
+    groupSources: {},
+    busyGroups: {},
+    portOwnerConfirm: null,
     showDetected: false,
     clientSettings: {
       enabled: true,
@@ -1441,7 +1518,11 @@
       autoDetectEnabled: true,
       showOtherWorkspaces: true,
       maxLogLines: 1000,
-      readyTimeoutSec: 30
+      readyTimeoutSec: 30,
+      reminders: {
+        titleBadgeEnabled: true,
+        systemNotificationEnabled: false
+      }
     },
     busyNames: {},
     openLogName: '',
@@ -1475,6 +1556,124 @@
   let origPushState = null;
   let origReplaceState = null;
   let refreshTicket = 0;
+  let baselineDocumentTitle = '';
+  let appliedTitlePrefix = '';
+  let reminderUnreadCount = 0;
+
+  function applyClientSettings(patch) {
+    if (!patch || typeof patch !== 'object') return;
+    const prevReminders = (state.clientSettings && state.clientSettings.reminders && typeof state.clientSettings.reminders === 'object')
+      ? state.clientSettings.reminders
+      : { titleBadgeEnabled: true, systemNotificationEnabled: false };
+    const nextSettings = Object.assign({}, state.clientSettings, patch);
+    const insRem = patch.insights && typeof patch.insights === 'object' && patch.insights.reminders && typeof patch.insights.reminders === 'object'
+      ? patch.insights.reminders
+      : null;
+    const rawRem = insRem || (patch.reminders && typeof patch.reminders === 'object' ? patch.reminders : null);
+    nextSettings.reminders = {
+      titleBadgeEnabled: rawRem && typeof rawRem.titleBadgeEnabled === 'boolean'
+        ? rawRem.titleBadgeEnabled
+        : (prevReminders.titleBadgeEnabled !== false),
+      systemNotificationEnabled: rawRem && typeof rawRem.systemNotificationEnabled === 'boolean'
+        ? rawRem.systemNotificationEnabled
+        : (prevReminders.systemNotificationEnabled === true)
+    };
+    state.clientSettings = nextSettings;
+  }
+
+  function syncDocumentTitleBadge(rawCount) {
+    const count = Math.max(0, Math.round(Number(rawCount) || 0));
+    reminderUnreadCount = count;
+    if (typeof document === 'undefined') return;
+    const rawTitle = String(document.title || '');
+    if (appliedTitlePrefix && rawTitle.startsWith(appliedTitlePrefix)) {
+      baselineDocumentTitle = rawTitle.slice(appliedTitlePrefix.length);
+    } else if (!appliedTitlePrefix) {
+      baselineDocumentTitle = rawTitle;
+    } else if (rawTitle !== appliedTitlePrefix + baselineDocumentTitle) {
+      baselineDocumentTitle = rawTitle;
+    }
+    const badgeEnabled = state.clientSettings?.reminders?.titleBadgeEnabled !== false;
+    if (count > 0 && badgeEnabled) {
+      const nextPrefix = '(' + count + ') ';
+      document.title = nextPrefix + baselineDocumentTitle;
+      appliedTitlePrefix = nextPrefix;
+    } else if (appliedTitlePrefix) {
+      document.title = baselineDocumentTitle;
+      appliedTitlePrefix = '';
+    }
+  }
+
+  function ackActiveReminders(conversationId, opts) {
+    const clearAll = Boolean(opts && opts.all) || !conversationId;
+    if (!state.active || (!clearAll && reminderUnreadCount <= 0 && !(opts && opts.force))) return;
+    if (clearAll && reminderUnreadCount <= 0) return;
+    if (clearAll) syncDocumentTitleBadge(0);
+    const params = clearAll ? { all: true } : { conversationId: String(conversationId) };
+    void callHost('panel.ackReminder', params).then((res) => {
+      if (state.active && res && typeof res.unreadCount === 'number') {
+        syncDocumentTitleBadge(res.unreadCount);
+      }
+    }).catch(() => {});
+  }
+
+  function handleReminderBroadcast(payload) {
+    if (!payload || typeof payload !== 'object') return;
+    if (!state.clientSettings.reminders || typeof state.clientSettings.reminders !== 'object') {
+      state.clientSettings.reminders = { titleBadgeEnabled: true, systemNotificationEnabled: false };
+    }
+    if (typeof payload.titleBadgeEnabled === 'boolean') {
+      state.clientSettings.reminders.titleBadgeEnabled = payload.titleBadgeEnabled;
+    }
+    if (typeof payload.systemNotificationEnabled === 'boolean') {
+      state.clientSettings.reminders.systemNotificationEnabled = payload.systemNotificationEnabled;
+    }
+    const nextCount = typeof payload.unreadCount === 'number' && Number.isFinite(payload.unreadCount)
+      ? Math.max(0, Math.round(payload.unreadCount))
+      : (reminderUnreadCount + 1);
+    syncDocumentTitleBadge(nextCount);
+
+    const allowSystemNotif = Boolean(
+      payload.systemNotificationEnabled === true &&
+      state.clientSettings.reminders.systemNotificationEnabled !== false &&
+      typeof Notification !== 'undefined' &&
+      Notification.permission === 'granted'
+    );
+    if (allowSystemNotif) {
+      try {
+        const notif = new Notification(String(payload.title || '天工提醒'), {
+          body: String(payload.message || ''),
+          tag: payload.id ? 'tg-rem-' + String(payload.id) : 'tiangong-reminder'
+        });
+        if (notif) {
+          notif.onclick = () => {
+            try {
+              if (typeof window !== 'undefined' && typeof window.focus === 'function') {
+                window.focus();
+              }
+            } catch {
+              // 忽略聚焦异常
+            }
+            ackActiveReminders(payload.conversationId, payload.conversationId ? { force: true } : { all: true });
+          };
+        }
+      } catch {
+        // 忽略通知构造异常
+      }
+    }
+  }
+
+  function handleReminderClearedBroadcast(payload) {
+    const nextCount = payload && typeof payload === 'object' && typeof payload.unreadCount === 'number'
+      ? Math.max(0, Math.round(payload.unreadCount))
+      : 0;
+    syncDocumentTitleBadge(nextCount);
+  }
+
+  function onWindowFocus() {
+    if (!state.active) return;
+    ackActiveReminders('', { all: true });
+  }
 
   function callHost(method, params, timeoutMs) {
     if (!state.active) {
@@ -1487,9 +1686,12 @@
     const startWaitMs = (Number(state.clientSettings.readyTimeoutSec) > 0
       ? Number(state.clientSettings.readyTimeoutSec) + 10
       : 40) * 1000;
+    const longWaitMs = Math.max(60000, startWaitMs);
     const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0
       ? timeoutMs
-      : (method === 'servers.start' ? startWaitMs : 15000);
+      : (method === 'servers.start'
+        ? startWaitMs
+        : (method === 'servers.startGroup' || method === 'servers.killPortOwner' ? longWaitMs : 15000));
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1648,10 +1850,15 @@
         handleServerStateEvent(msg.payload);
       } else if (msg.event === 'server-logs') {
         handleServerLogsEvent(msg.payload);
+      } else if (msg.event === 'reminder') {
+        handleReminderBroadcast(msg.payload);
+      } else if (msg.event === 'reminder-cleared') {
+        handleReminderClearedBroadcast(msg.payload);
       } else if (msg.event === 'settings-changed' && msg.payload) {
         const prevEnabled = state.clientSettings.enabled !== false;
         const prevAutoDetect = state.clientSettings.autoDetectEnabled !== false;
-        state.clientSettings = Object.assign({}, state.clientSettings, msg.payload);
+        applyClientSettings(msg.payload);
+        syncDocumentTitleBadge(reminderUnreadCount);
         const nextEnabled = state.clientSettings.enabled !== false;
         const nextAutoDetect = state.clientSettings.autoDetectEnabled !== false;
         if (!nextEnabled) {
@@ -1702,8 +1909,10 @@
       state.servers = Array.isArray(res && res.servers) ? res.servers : [];
       state.detected = Array.isArray(res && res.detected) ? res.detected : [];
       state.otherRunning = Array.isArray(res && res.otherRunning) ? res.otherRunning : [];
+      state.groups = (res && res.groups && typeof res.groups === 'object') ? res.groups : {};
+      state.groupSources = (res && res.groupSources && typeof res.groupSources === 'object') ? res.groupSources : {};
       if (res && res.settings) {
-        state.clientSettings = Object.assign({}, state.clientSettings, res.settings);
+        applyClientSettings(res.settings);
       }
       state.loadedWorkspaceKey = targetWsKey;
       state.loadingWorkspaceKey = '';
@@ -2088,11 +2297,42 @@
     row.appendChild(right);
     card.appendChild(row);
 
+    const rc = srv && srv.config && srv.config.readyCheck;
+    const ar = srv && srv.config && srv.config.autoRestart;
+    if ((rc && typeof rc === 'object') || (ar && ar.enabled) || (srv.portOwner && srv.portOwner.pid)) {
+      const metaTags = makeEl('div', 'tg-srv-meta-tags');
+      if (rc && typeof rc === 'object') {
+        metaTags.appendChild(makeEl(
+          'span',
+          'tg-srv-meta-chip',
+          rc.type === 'http' ? 'HTTP ' + (rc.path || '/') : '日志就绪探测'
+        ));
+      }
+      if (ar && ar.enabled) {
+        const tries = Number(srv.autoRestartCount || 0);
+        const maxR = Number(ar.maxRetries || 0);
+        metaTags.appendChild(makeEl('span', 'tg-srv-meta-chip', '自动重启 ' + tries + '/' + maxR));
+      }
+      if (srv.portOwner && srv.portOwner.pid) {
+        metaTags.appendChild(makeEl('span', 'tg-srv-meta-chip', '占端口 PID ' + srv.portOwner.pid));
+      }
+      card.appendChild(metaTags);
+    }
+
     if (isCrashed && srv.error && !isLogOpen) {
       const errBar = makeEl('div', 'tg-srv-err-line');
       const errTxt = makeEl('span', 'tg-srv-err-text', srv.error);
       errTxt.title = srv.error;
       errBar.appendChild(errTxt);
+      if (displayPort) {
+        const diagBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '排查端口');
+        diagBtn.type = 'button';
+        diagBtn.setAttribute('data-tg-action', 'diagnose-port');
+        diagBtn.addEventListener('click', () => {
+          void handleDiagnosePort(displayPort, srv);
+        });
+        errBar.appendChild(diagBtn);
+      }
       const viewErrLog = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '日志');
       viewErrLog.type = 'button';
       viewErrLog.addEventListener('click', toggleLog);
@@ -2321,6 +2561,67 @@
       errText.title = state.error;
       errNotice.appendChild(errText);
       body.appendChild(errNotice);
+    }
+
+    if (state.portOwnerConfirm) {
+      const pc = state.portOwnerConfirm;
+      const box = makeEl('div', 'tg-srv-port-owner-box');
+      const cmdText = pc.owner.commandLine || pc.owner.commandSummary || '';
+      const cmdDesc = cmdText ? '\n命令：' + cmdText : '';
+      box.appendChild(makeEl(
+        'div',
+        'tg-srv-port-owner-text',
+        '端口 :' + pc.port + ' 占用者：PID ' + pc.owner.pid + ' (' + (pc.owner.processName || '未知进程') + ')' + cmdDesc
+      ));
+      const pActions = makeEl('div', 'tg-srv-port-owner-actions');
+      const killBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-danger', '确认清理并重启');
+      killBtn.type = 'button';
+      killBtn.setAttribute('data-tg-action', 'confirm-kill-port');
+      killBtn.addEventListener('click', () => {
+        void handleConfirmKillPort(pc);
+      });
+      const cancelPortBtn = makeEl('button', 'tg-srv-btn tg-srv-btn-ghost', '取消');
+      cancelPortBtn.type = 'button';
+      cancelPortBtn.addEventListener('click', () => {
+        state.portOwnerConfirm = null;
+        renderPanel();
+      });
+      pActions.appendChild(killBtn);
+      pActions.appendChild(cancelPortBtn);
+      box.appendChild(pActions);
+      body.appendChild(box);
+    }
+
+    const groupNames = Object.keys(state.groups || {});
+    if (groupNames.length > 0) {
+      const groupsBar = makeEl('div', 'tg-srv-groups-bar');
+      for (const gName of groupNames) {
+        const members = Array.isArray(state.groups[gName]) ? state.groups[gName] : [];
+        if (members.length === 0) continue;
+        const pill = makeEl('div', 'tg-srv-group-pill');
+        pill.appendChild(makeEl('span', 'tg-srv-group-name', gName + ' (' + members.length + ')'));
+        const gBusy = Boolean(state.busyGroups[gName]);
+        const startGrpBtn = makeEl('button', 'tg-srv-group-btn', '启动组');
+        startGrpBtn.type = 'button';
+        startGrpBtn.setAttribute('data-tg-action', 'start-group');
+        startGrpBtn.disabled = gBusy;
+        startGrpBtn.addEventListener('click', () => {
+          void handleGroupAction('start', gName);
+        });
+        const stopGrpBtn = makeEl('button', 'tg-srv-group-btn', '停止组');
+        stopGrpBtn.type = 'button';
+        stopGrpBtn.setAttribute('data-tg-action', 'stop-group');
+        stopGrpBtn.disabled = gBusy;
+        stopGrpBtn.addEventListener('click', () => {
+          void handleGroupAction('stop', gName);
+        });
+        pill.appendChild(startGrpBtn);
+        pill.appendChild(stopGrpBtn);
+        groupsBar.appendChild(pill);
+      }
+      if (groupsBar.children.length > 0) {
+        body.appendChild(groupsBar);
+      }
     }
 
     const currentWsKey = normalizePathKey(state.workspaceRoot);
@@ -2796,6 +3097,10 @@
       state.conversationId = ctx.conversationId;
       state.openLogName = '';
       state.showDetected = false;
+      state.portOwnerConfirm = null;
+      if (convChanged && ctx.conversationId && reminderUnreadCount > 0) {
+        ackActiveReminders(ctx.conversationId, { force: true });
+      }
     }
 
     if (wsChanged) {
@@ -2858,18 +3163,136 @@
     scheduleSync();
   }
 
-  function onKeyDown(ev) {
-    if (ev && ev.key === 'Escape' && (state.wideLogOpen || state.formState)) {
-      if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
-        const rnHost = document.querySelector('[data-tiangong-root="release-notes-modal"]');
-        const rnDlg = rnHost && rnHost.shadowRoot && typeof rnHost.shadowRoot.querySelector === 'function'
-          ? rnHost.shadowRoot.querySelector('dialog')
-          : null;
-        if (rnDlg && (rnDlg.open || (typeof rnDlg.hasAttribute === 'function' && rnDlg.hasAttribute('open')))) {
-          return;
+  async function handleGroupAction(action, groupName) {
+    if (!state.workspaceRoot || !groupName) return;
+    state.busyGroups[groupName] = true;
+    state.error = '';
+    renderPanel();
+    const method = action === 'start' ? 'servers.startGroup' : 'servers.stopGroup';
+    try {
+      const res = await callHost(method, { workspaceRoot: state.workspaceRoot, group: groupName });
+      if (action === 'start' && res && res.ok === false && res.failed) {
+        state.error = '服务组 ' + groupName + ' 启动至 ' + res.failed.name + ' 失败：' + res.failed.error;
+      }
+      await refreshWorkspace();
+    } catch (err) {
+      state.error = err && err.message ? err.message : '操作服务组失败';
+    } finally {
+      delete state.busyGroups[groupName];
+      if (state.active) renderPanel();
+    }
+  }
+
+  async function handleDiagnosePort(port, srv) {
+    state.error = '';
+    try {
+      const rawRes = await callHost('servers.findPortOwner', { port });
+      const owner = rawRes && typeof rawRes === 'object' && 'owner' in rawRes ? rawRes.owner : rawRes;
+      if (!owner || !owner.pid) {
+        state.error = '端口 :' + port + ' 当前未检测到活跃占用进程';
+        renderPanel();
+        return;
+      }
+      state.portOwnerConfirm = {
+        port,
+        name: srv.name,
+        workspaceRoot: state.workspaceRoot,
+        owner
+      };
+      renderPanel();
+    } catch (err) {
+      state.error = err && err.message ? err.message : '诊断端口占用失败';
+      renderPanel();
+    }
+  }
+
+  async function handleConfirmKillPort(pc) {
+    if (!pc || !pc.owner || !pc.owner.pid) return;
+    state.portOwnerConfirm = null;
+    await runServerAction(pc.name, async () => {
+      const res = await callHost('servers.killPortOwner', {
+        port: pc.port,
+        pid: pc.owner.pid,
+        confirmPid: pc.owner.pid,
+        workspaceRoot: pc.workspaceRoot,
+        name: pc.name,
+        retryStart: true
+      });
+      if (res && res.ok === false && res.error) {
+        state.error = res.error;
+      }
+      await refreshWorkspace();
+    });
+  }
+
+  function hasAnyOpenTopNativeDialog(docArg) {
+    const doc = docArg || (typeof document !== 'undefined' ? document : null);
+    if (!doc) return false;
+    const isDlgOpen = (dlg) => Boolean(
+      dlg &&
+      (dlg.open === true || (typeof dlg.hasAttribute === 'function' && dlg.hasAttribute('open')))
+    );
+    const checkRoot = (root, depth) => {
+      if (!root || (depth || 0) > 3) return false;
+      if (typeof root.querySelectorAll === 'function') {
+        try {
+          for (const dlg of root.querySelectorAll('dialog')) {
+            if (isDlgOpen(dlg)) return true;
+          }
+          for (const host of root.querySelectorAll('[' + ROOT_ATTR + ']')) {
+            if (host && host.shadowRoot && checkRoot(host.shadowRoot, (depth || 0) + 1)) {
+              return true;
+            }
+          }
+        } catch {
+          // 忽略宿主查询异常
         }
       }
+      if ((depth || 0) === 0 && root.body && root.body.children && root.body.children.length > 0) {
+        try {
+          for (const child of root.body.children) {
+            if (child && child.shadowRoot && checkRoot(child.shadowRoot, (depth || 0) + 1)) {
+              return true;
+            }
+          }
+        } catch {
+          // 忽略子树 ShadowRoot 检查异常
+        }
+      }
+      return false;
+    };
+    if (checkRoot(doc, 0)) return true;
+    const rnHost = typeof doc.querySelector === 'function'
+      ? doc.querySelector('[data-tiangong-root="release-notes-modal"]')
+      : null;
+    if (rnHost && rnHost.shadowRoot && checkRoot(rnHost.shadowRoot, 1)) {
+      return true;
+    }
+    let cur = doc.activeElement || null;
+    let hops = 0;
+    while (cur && hops < 12) {
+      if (cur.tagName === 'DIALOG' && isDlgOpen(cur)) return true;
+      if (cur.shadowRoot) {
+        if (checkRoot(cur.shadowRoot, 1)) return true;
+        if (cur.shadowRoot.activeElement && cur.shadowRoot.activeElement !== cur) {
+          cur = cur.shadowRoot.activeElement;
+          hops += 1;
+          continue;
+        }
+      }
+      break;
+    }
+    return false;
+  }
+
+  function onKeyDown(ev) {
+    if (ev && ev.key === 'Escape' && ev.defaultPrevented !== true && (state.wideLogOpen || state.formState)) {
+      if (hasAnyOpenTopNativeDialog(typeof document !== 'undefined' ? document : null)) {
+        return;
+      }
       closeModal();
+      if (typeof ev.preventDefault === 'function') ev.preventDefault();
+      if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
     }
   }
 
@@ -2896,6 +3319,32 @@
 
   function onDocumentInteract(ev) {
     if (!state.active || !ev || !ev.target) return;
+    if (
+      reminderUnreadCount > 0 &&
+      ev.type === 'pointerdown' &&
+      typeof ev.target.closest === 'function'
+    ) {
+      try {
+        const linkEl = ev.target.closest('a[href^="/c/"], [data-conversation-id], [data-testid*="conversation"]');
+        if (linkEl) {
+          const attrConv = typeof linkEl.getAttribute === 'function'
+            ? (linkEl.getAttribute('data-conversation-id') || '')
+            : '';
+          const hrefAttr = typeof linkEl.getAttribute === 'function'
+            ? (linkEl.getAttribute('href') || '')
+            : '';
+          const hrefMatch = hrefAttr.match(/\/c\/([^/?#]+)/);
+          const clickedConvId = (attrConv || (hrefMatch && hrefMatch[1]) || '').trim();
+          if (clickedConvId) {
+            ackActiveReminders(clickedConvId, { force: true });
+          } else {
+            ackActiveReminders('', { all: true });
+          }
+        }
+      } catch {
+        // 忽略选择器异常
+      }
+    }
     if (modalBackdrop && isDescendantOrSelf(modalBackdrop, ev.target)) return;
     if (isInsideSessionTabsOverlay(ev.target)) return;
     lastActiveInteractionEl = ev.target;
@@ -2958,8 +3407,10 @@
     }
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('popstate', onPopState);
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('focus', onWindowFocus);
     }
+    syncDocumentTitleBadge(0);
     if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
       document.removeEventListener('pointerdown', onDocumentInteract, true);
       document.removeEventListener('focusin', onDocumentInteract, true);
@@ -3055,7 +3506,8 @@
   hookHistory();
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('popstate', onPopState);
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('focus', onWindowFocus);
   }
   if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
     document.addEventListener('pointerdown', onDocumentInteract, true);
@@ -3120,7 +3572,8 @@
       const prevEnabled = state.clientSettings.enabled !== false;
       const prevAutoDetect = state.clientSettings.autoDetectEnabled !== false;
       const prevShowOther = state.clientSettings.showOtherWorkspaces !== false;
-      state.clientSettings = Object.assign({}, state.clientSettings, res.settings);
+      applyClientSettings(res.settings);
+      syncDocumentTitleBadge(reminderUnreadCount);
       const nextEnabled = state.clientSettings.enabled !== false;
       const nextAutoDetect = state.clientSettings.autoDetectEnabled !== false;
       const nextShowOther = state.clientSettings.showOtherWorkspaces !== false;

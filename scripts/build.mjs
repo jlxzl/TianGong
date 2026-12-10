@@ -11,6 +11,7 @@
  *   - dist/blueprint-cli.mjs（零外部依赖 Swarm 5 段全链路施工蓝图确定性 CLI）
  *   - dist/ui-audit-cli.mjs（零外部依赖前端交互静态扫描确定性 CLI）
  *   - dist/hygiene-audit-cli.mjs（零外部依赖通用仓库卫生与防泄露静态扫描确定性 CLI）
+ *   - dist/evolution-cli.mjs（零外部依赖主动演进摩擦扫描与提案导入确定性 CLI）
  */
 
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -283,7 +284,8 @@ function assertClientBundleSafe(name, code, rawSource = '') {
 }
 
 // 3. 编译静态 UI 模板与纯净 currentColor SVG Logo AST，打包左侧栏原生入口与会话三 Tab 客户端 IIFE
-const cssText = readFileSync(join(rootDir, 'src/ui/styles.css'), 'utf8');
+const rawCssText = readFileSync(join(rootDir, 'src/ui/styles.css'), 'utf8');
+const cssText = (await esbuild.transform(rawCssText, { loader: 'css', minify: true })).code;
 const rawLogoSvg = readFileSync(join(rootDir, 'assets/logo.svg'), 'utf8').trim();
 const panelLogoSvg = deriveInlineLogoSvg(rawLogoSvg, 8);
 const navLogoSvg = deriveInlineLogoSvg(rawLogoSvg, 12);
@@ -323,7 +325,8 @@ const sidebarPanelSource = sidebarPanelBuild.outputFiles[0].text;
 assertClientBundleSafe('sidebar-panel', sidebarPanelSource, sidebarPanelRaw);
 writeFileSync(join(distDir, 'sidebar-panel.js'), sidebarPanelSource, 'utf8');
 
-const sessionViewsCssText = readFileSync(join(rootDir, 'src/ui/session-views.css'), 'utf8');
+const rawSessionViewsCssText = readFileSync(join(rootDir, 'src/ui/session-views.css'), 'utf8');
+const sessionViewsCssText = (await esbuild.transform(rawSessionViewsCssText, { loader: 'css', minify: true })).code;
 const sessionTabsEntryPath = join(rootDir, 'src/sidecar/session-tabs.js');
 const sessionTabsRaw = readFileSync(sessionTabsEntryPath, 'utf8');
 const sessionTabsBuild = await esbuild.build({
@@ -369,7 +372,8 @@ await esbuild.build({
     __TIANGONG_SESSION_TABS_SOURCE__: JSON.stringify(sessionTabsSource)
   },
   outfile: join(distDir, 'sidecar.mjs'),
-  minify: false
+  minify: true,
+  keepNames: true
 });
 
 // 5. 打包静态独立 Antigravity 重启执行器
@@ -442,6 +446,20 @@ await esbuild.build({
   minify: false
 });
 
+// 6.8 打包主动演进与摩擦分析确定性 CLI（零外部依赖）
+await esbuild.build({
+  entryPoints: [join(rootDir, 'src/cli/evolution-cli.mjs')],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  packages: 'bundle',
+  external: ['node:*'],
+  define: versionDefine,
+  outfile: join(distDir, 'evolution-cli.mjs'),
+  minify: false
+});
+
 // 7. 校验关键 JSON 文件无 UTF-8 BOM 且语法合法
 for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/native-bridge/sidecar.json']) {
   const full = join(rootDir, rel);
@@ -452,4 +470,4 @@ for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/nat
   JSON.parse(buf.toString('utf8'));
 }
 
-console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidebar-panel.js, dist/session-tabs.js, dist/sidecar.mjs, dist/relaunch-worker.mjs, dist/relay-cli.mjs, dist/blueprint-cli.mjs, dist/ui-audit-cli.mjs, dist/hygiene-audit-cli.mjs）`);
+console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidebar-panel.js, dist/session-tabs.js, dist/sidecar.mjs, dist/relaunch-worker.mjs, dist/relay-cli.mjs, dist/blueprint-cli.mjs, dist/ui-audit-cli.mjs, dist/hygiene-audit-cli.mjs, dist/evolution-cli.mjs）`);

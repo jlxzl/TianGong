@@ -1232,11 +1232,11 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
   const sr = routeHostEl.shadowRoot;
   assert.ok(sr, '主面板应挂载在 ShadowRoot 内部');
 
-  // 验证顶层 5 个分域主导航顺序（4 个查看/运控页 + 独立设置中心）及默认选中「用量洞察」
+  // 验证顶层 6 个分域主导航顺序（5 个查看/运控页 + 独立设置中心）及默认选中「用量洞察」
   const primaryTabEls = sr.querySelector('.primary-tablist').querySelectorAll('[role="tab"]');
   assert.deepEqual(
     primaryTabEls.map((el) => el.id),
-    ['tab-insights', 'tab-dev-servers', 'tab-guard', 'tab-services', 'tab-settings']
+    ['tab-insights', 'tab-evolution', 'tab-dev-servers', 'tab-guard', 'tab-services', 'tab-settings']
   );
   assert.equal(sr.getElementById('tab-insights').getAttribute('aria-selected'), 'true');
   assert.equal(sr.getElementById('panel-insights').hasAttribute('hidden'), false);
@@ -1441,7 +1441,13 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
     contextJumpEnabled: true,
     contextModalShortcut: 'Ctrl+Shift+K',
     accountEmailPrivacy: 'auto',
-    numberFormat: 'en'
+    numberFormat: 'en',
+    reminders: {
+      titleBadgeEnabled: true,
+      systemNotificationEnabled: false,
+      cacheIdleLeadMinutes: 8,
+      cooldownSec: 60
+    }
   });
 
   // defaultOverviewRange 改成 30d 后自动同步到洞察视图

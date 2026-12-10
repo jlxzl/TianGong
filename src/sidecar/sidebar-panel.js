@@ -112,6 +112,29 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
   color: var(--primary, #2563eb);
   border: 1px solid color-mix(in srgb, var(--primary, #2563eb) 32%, transparent);
 }
+.tg-nav-reminder-badge {
+  margin-left: auto;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 9999px;
+  font-size: 10px;
+  line-height: 1;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--warning, #d97706) 18%, transparent);
+  color: var(--warning, #d97706);
+  border: 1px solid color-mix(in srgb, var(--warning, #d97706) 36%, transparent);
+}
+.tg-nav-reminder-badge[hidden],
+.tg-nav-update-pill[hidden] {
+  display: none;
+}
 .tg-nav-overlay {
   position: fixed;
   top: 0;
@@ -131,6 +154,8 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
   let navStyleEl = null;
   let navLinkEl = null;
   let navUpdatePillEl = null;
+  let navReminderBadgeEl = null;
+  let reminderUnreadCount = 0;
   let overlayHostEl = null;
   let routePageEl = null;
   let mountedPanel = null;
@@ -543,6 +568,74 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
       node = node.return;
     }
     return null;
+  }
+
+  function updateSidebarReminderBadge(rawCount) {
+    const n = Math.max(0, Math.round(Number(rawCount) || 0));
+    reminderUnreadCount = n;
+    if (!navReminderBadgeEl) return;
+    if (n > 0) {
+      navReminderBadgeEl.textContent = n > 99 ? '99+' : String(n);
+      navReminderBadgeEl.title = '有 ' + n + ' 条未读会话缓存轻提醒';
+      navReminderBadgeEl.removeAttribute('hidden');
+    } else {
+      navReminderBadgeEl.textContent = '';
+      navReminderBadgeEl.setAttribute('hidden', '');
+    }
+  }
+
+  function hasAnyOpenNativeDialog(docArg) {
+    const doc = docArg || (typeof document !== 'undefined' ? document : null);
+    if (!doc) return false;
+    const isDlgOpen = (dlg) => Boolean(
+      dlg &&
+      (dlg.open === true || (typeof dlg.hasAttribute === 'function' && dlg.hasAttribute('open')))
+    );
+    const checkRoot = (root, depth) => {
+      if (!root || (depth || 0) > 3) return false;
+      if (typeof root.querySelectorAll === 'function') {
+        try {
+          for (const dlg of root.querySelectorAll('dialog')) {
+            if (isDlgOpen(dlg)) return true;
+          }
+          for (const host of root.querySelectorAll('[' + ROOT_ATTR + ']')) {
+            if (host && host.shadowRoot && checkRoot(host.shadowRoot, (depth || 0) + 1)) {
+              return true;
+            }
+          }
+        } catch {
+          // 忽略宿主查询异常
+        }
+      }
+      if ((depth || 0) === 0 && root.body && root.body.children && root.body.children.length > 0) {
+        try {
+          for (const child of root.body.children) {
+            if (child && child.shadowRoot && checkRoot(child.shadowRoot, (depth || 0) + 1)) {
+              return true;
+            }
+          }
+        } catch {
+          // 忽略子树 ShadowRoot 检查异常
+        }
+      }
+      return false;
+    };
+    if (checkRoot(doc, 0)) return true;
+    let cur = doc.activeElement || null;
+    let hops = 0;
+    while (cur && hops < 12) {
+      if (cur.tagName === 'DIALOG' && isDlgOpen(cur)) return true;
+      if (cur.shadowRoot) {
+        if (checkRoot(cur.shadowRoot, 1)) return true;
+        if (cur.shadowRoot.activeElement && cur.shadowRoot.activeElement !== cur) {
+          cur = cur.shadowRoot.activeElement;
+          hops += 1;
+          continue;
+        }
+      }
+      break;
+    }
+    return false;
   }
 
   function updateSidebarBadge(updateState) {
@@ -970,6 +1063,16 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
     label.textContent = '天工';
     link.appendChild(label);
 
+    const remBadge = document.createElement('span');
+    remBadge.className = 'tg-nav-reminder-badge';
+    remBadge.setAttribute('data-testid', 'tiangong-sidebar-reminder-badge');
+    remBadge.setAttribute('hidden', '');
+    link.appendChild(remBadge);
+    navReminderBadgeEl = remBadge;
+    if (reminderUnreadCount > 0) {
+      updateSidebarReminderBadge(reminderUnreadCount);
+    }
+
     const pill = document.createElement('span');
     pill.className = 'tg-nav-update-pill';
     pill.setAttribute('data-testid', 'tiangong-sidebar-update-badge');
@@ -1115,14 +1218,22 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
   }
 
   function onWindowKeyDown(event) {
-    if (disposed || !fallbackOpen || !event || event.key !== 'Escape') return;
+    if (disposed || !fallbackOpen || !event || event.key !== 'Escape' || event.defaultPrevented === true) return;
     if (releaseNotesModal.isOpen()) {
       return;
     }
     if (mountedPanel && typeof mountedPanel.hasOpenDialog === 'function' && mountedPanel.hasOpenDialog()) {
       return;
     }
+    if (typeof document !== 'undefined' && typeof document.querySelector === 'function' && document.querySelector('[data-tiangong-root="dev-servers-modal"]')) {
+      return;
+    }
+    if (hasAnyOpenNativeDialog(typeof document !== 'undefined' ? document : null)) {
+      return;
+    }
     closeFallbackOverlay();
+    if (typeof event.preventDefault === 'function') event.preventDefault();
+    if (typeof event.stopPropagation === 'function') event.stopPropagation();
   }
 
   function onDocumentClickCapture(event) {
@@ -1177,7 +1288,7 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
     mediaQueryListener = null;
 
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-      window.removeEventListener('keydown', onWindowKeyDown);
+      window.removeEventListener('keydown', onWindowKeyDown, true);
       window.removeEventListener('resize', onWindowResize);
       window.removeEventListener('storage', onWindowStorage);
     }
@@ -1213,6 +1324,7 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
     }
     navLinkEl = null;
     navUpdatePillEl = null;
+    navReminderBadgeEl = null;
 
     if (navStyleEl && typeof navStyleEl.remove === 'function') {
       navStyleEl.remove();
@@ -1294,12 +1406,50 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
       if (name === 'update-state-changed') {
         const nextState = data && typeof data === 'object' && 'updateState' in data ? data.updateState : data;
         handleUpdateStateSignal(nextState);
+        return;
+      }
+      if (name === 'reminder') {
+        const countFromPayload = data && typeof data === 'object' && typeof data.unreadCount === 'number'
+          ? data.unreadCount
+          : (reminderUnreadCount + 1);
+        updateSidebarReminderBadge(countFromPayload);
+        if (mountedPanel && typeof mountedPanel.handleReminder === 'function') {
+          mountedPanel.handleReminder(data || null);
+        }
+        return;
+      }
+      if (name === 'reminder-cleared') {
+        const nextCount = data && typeof data === 'object' && typeof data.unreadCount === 'number'
+          ? data.unreadCount
+          : 0;
+        updateSidebarReminderBadge(nextCount);
+        if (mountedPanel && typeof mountedPanel.handleReminderCleared === 'function') {
+          mountedPanel.handleReminderCleared(data || null);
+        }
+        return;
+      }
+      if (name === 'silent-mode-changed') {
+        if (mountedPanel && typeof mountedPanel.updateSilentMode === 'function') {
+          mountedPanel.updateSilentMode(data || null);
+        }
+        return;
+      }
+      if (name === 'evolution-updated') {
+        if (mountedPanel && typeof mountedPanel.notifyEvolutionUpdated === 'function') {
+          mountedPanel.notifyEvolutionUpdated(data || null);
+        }
+        return;
+      }
+      if (name === 'policy-updated') {
+        if (mountedPanel && typeof mountedPanel.notifyPolicyUpdated === 'function') {
+          mountedPanel.notifyPolicyUpdated(data || null);
+        }
       }
     });
   }
 
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('keydown', onWindowKeyDown);
+    window.addEventListener('keydown', onWindowKeyDown, true);
     window.addEventListener('resize', onWindowResize);
     window.addEventListener('storage', onWindowStorage);
   }
@@ -1353,8 +1503,12 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
     updateBadgeTimer = null;
     if (disposed) return;
     void native.callHost('panel.getState', {}).then((res) => {
-      if (!disposed && res && res.updateState) {
+      if (disposed || !res) return;
+      if (res.updateState) {
         handleUpdateStateSignal(res.updateState);
+      }
+      if (res.reminders && typeof res.reminders.unreadCount === 'number') {
+        updateSidebarReminderBadge(res.reminders.unreadCount);
       }
     }).catch(() => {});
   }, 1500);

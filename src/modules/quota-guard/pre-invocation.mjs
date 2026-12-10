@@ -19,8 +19,11 @@ import {
   readLatestGeneration,
   readQuotaSamples
 } from '../../core/antigravity-db.mjs';
+import { resolveWorkspaceHintFromPayload } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
+import { appendPendingSignal } from '../../core/friction-log.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
+import { workspaceHash } from '../../core/workspace-key.mjs';
 import {
   buildAutomationWindDownMessage,
   buildChildBrakeMessage,
@@ -31,14 +34,20 @@ import {
   hasActiveHardWindDown,
   hasActiveSoftFreeze,
   hasEscapeHatch,
+  isSilentActive,
+  resolveEffectiveHookCtx,
+  resolvePolicyWorkspaceRoot,
+  runWithSilentProbeDataDir,
   shouldUseMultiAgentQuotaThresholds
 } from './helpers.mjs';
 import { evaluateSwarmPlanDriftReminder } from './swarm-plan-drift.mjs';
 import { evaluateRelayPreInvocation } from './relay-guard.mjs';
 import { evaluateOnDemandConfigInject } from './on-demand-inject.mjs';
+import { evaluateMemoryRecall } from './memory-recall.mjs';
 
 export function handlePreInvocation(payload, ctx) {
-  const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = ctx;
+  const effectiveCtx = resolveEffectiveHookCtx(payload, ctx);
+  const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = effectiveCtx;
   const qg = settings?.modules?.quotaGuard;
   if (!settings?.enabled || !qg?.enabled) return {};
 
@@ -56,7 +65,45 @@ export function handlePreInvocation(payload, ctx) {
     return cachedHierarchy;
   };
 
-  // 规则 8：冷启动熔断闸（严格仅在 invocationNum === 0 且顶层主会话触发；子会话豁免防切模型/收口死锁）
+  // C6 确定性摩擦信号：用户输入 #memory-stale 时记录 user_correction（仅首轮 invocationNum===0 且顶层主会话触发，受 evolution 开关控制，全程 Fail-Open）
+  try {
+    const evo = qg?.evolution;
+    if (
+      Number(payload.invocationNum ?? 0) === 0 &&
+      evo?.enabled &&
+      evo?.frictionCollectionEnabled &&
+      hasEscapeHatch(lastUserInput, '#memory-stale') &&
+      !getHierarchy().self.isChild
+    ) {
+      const wsRoot = effectiveCtx.workspaceRoot ||
+        resolvePolicyWorkspaceRoot(payload) ||
+        resolveWorkspaceHintFromPayload(payload);
+      let wsHash = '';
+      if (wsRoot) {
+        try {
+          wsHash = workspaceHash(wsRoot, { requireExists: false });
+        } catch {
+          wsHash = '';
+        }
+      }
+      appendPendingSignal({
+        type: 'user_correction',
+        signalType: 'user_correction',
+        conversationId,
+        workspaceHash: wsHash,
+        target: '#memory-stale',
+        fingerprint: 'memory_stale',
+        payload: { tag: '#memory-stale' },
+        ts: now
+      }, { dataDir });
+    }
+  } catch {
+    // 摩擦信号追加失败绝不阻断 PreInvocation 主流程
+  }
+
+  const earlyInjectSteps = [];
+
+  // 规则 8：冷启动分治熔断/提醒闸（严格仅在 invocationNum === 0 且顶层主会话触发；子会话豁免防切模型/收口死锁）
   if (
     payload.invocationNum === 0 &&
     qg.cacheProtection.coldStartBreakerEnabled &&
@@ -113,39 +160,102 @@ export function handlePreInvocation(payload, ctx) {
         // 非顶层子会话（Swarm worker / 子代理 / 工作流子智能体）无法由用户输入 #force；
         // 定时自动化「同会话续跑」同样处于无人值守模式，开启豁免时避免误拦截阻断周期任务
         if (!hierarchy.self.isChild && !exemptAutomation) {
+          const cp = qg.cacheProtection || {};
+          const modelSwitchAction = cp.coldStartModelSwitchAction === 'warn' ? 'warn' : 'terminate';
+          const idleAction = (cp.coldStartIdleAction === 'terminate' || cp.coldStartIdleAction === 'off')
+            ? cp.coldStartIdleAction
+            : 'warn';
+          const hasModelChange = isDiffFromLatest;
+          const idleOnly = !hasModelChange && isGlobalIdleExpired;
+          const action = hasModelChange ? modelSwitchAction : idleAction;
+
           const cost = estimateColdStartCostUsd(
             latestGen.ctxTokens,
             payload.modelName || latestGen.modelName
           );
           const ctxK = Math.round(latestGen.ctxTokens / 1000);
+          const targetSummary = `${ctxK}K ctx (${eventTag})`;
+          const reasonSummary = triggers.join('；');
 
-          const userMessage = [
-            '【天工冷启动熔断】已拦截本次模型 API 调用，防止大上下文缓存失效触发 20 倍未命中输入计费：',
-            `- 当前上下文体积：约 ${ctxK}K tokens`,
-            `- 触发原因：${triggers.join('；')}`,
-            `- 预计本次冷启动输入费用：约 $${cost.uncachedUsd.toFixed(2)}（较热缓存单次多花约 $${cost.extraWasteUsd.toFixed(2)}）`,
-            '建议：开新会话并读取 .claude/execution-board.md 续做；如确认必须在当前会话强行继续，请在消息中添加 #force 重发。'
-          ].join('\n');
+          if (action === 'terminate') {
+            const userMessage = [
+              '【天工冷启动熔断】已拦截本次模型 API 调用，防止大上下文缓存失效触发 20 倍未命中输入计费：',
+              `- 当前上下文体积：约 ${ctxK}K tokens`,
+              `- 触发原因：${reasonSummary}`,
+              `- 预计本次冷启动输入费用：约 $${cost.uncachedUsd.toFixed(2)}（较热缓存单次多花约 $${cost.extraWasteUsd.toFixed(2)}）`,
+              '建议：开新会话并读取 .claude/execution-board.md 续做；如确认必须在当前会话强行继续，请在消息中添加 #force 重发。'
+            ].join('\n');
 
-          appendEvent({
-            ts: now,
-            event: 'PreInvocation',
-            rule: 'cold_start_breaker',
-            action: 'terminate',
-            conversationId,
-            target: `${ctxK}K ctx (${eventTag})`,
-            reason: triggers.join('；'),
-            estimatedSavedUsd: cost.extraWasteUsd
-          }, { dataDir });
+            appendEvent({
+              ts: now,
+              event: 'PreInvocation',
+              rule: hasModelChange ? 'cold_start_model_switch' : 'cold_start_idle_terminate',
+              action: 'terminate',
+              conversationId,
+              target: targetSummary,
+              reason: reasonSummary,
+              estimatedSavedUsd: cost.extraWasteUsd
+            }, { dataDir });
 
-          return {
-            terminationBehavior: 'terminate',
-            injectSteps: [
-              {
-                errorMessage: { userMessage }
-              }
-            ]
-          };
+            return {
+              terminationBehavior: 'terminate',
+              injectSteps: [
+                {
+                  errorMessage: { userMessage }
+                }
+              ]
+            };
+          }
+
+          if (action === 'warn') {
+            const requestedModel = String(payload.modelName || '');
+            const reqTsKey = latestGen.lastRequestMs ?? 0;
+            const warnDedupeKey = hasModelChange
+              ? `${conversationId}::coldModelWarn::${reqTsKey}::${requestedModel}`
+              : `${conversationId}::coldIdleWarn::${reqTsKey}`;
+
+            if (!hasStateKey(warnDedupeKey, { dataDir, now })) {
+              markStateKey(warnDedupeKey, {
+                kind: hasModelChange ? 'model_switch' : (idleOnly ? 'idle' : 'cold_start'),
+                ctxTokens: latestGen.ctxTokens,
+                requestedModel
+              }, { dataDir, now });
+
+              const warnMessage = [
+                '【天工冷启动提醒】检测到热缓存可能已失效，本次调用将触发 20 倍未命中输入计费（本次不中断，仅提示）：',
+                `- 当前上下文体积：约 ${ctxK}K tokens`,
+                `- 触发原因：${reasonSummary}`,
+                `- 预计本次冷启动输入费用：约 $${cost.uncachedUsd.toFixed(2)}（较热缓存单次多花约 $${cost.extraWasteUsd.toFixed(2)}）`,
+                '建议：尽快收口当前步骤，开新会话并读取 .claude/execution-board.md 续做。'
+              ].join('\n');
+
+              earlyInjectSteps.push({
+                systemMessage: { systemMessage: warnMessage }
+              });
+
+              appendEvent({
+                ts: now,
+                event: 'PreInvocation',
+                rule: hasModelChange ? 'cold_start_model_switch' : 'cold_start_idle_warn',
+                action: 'warn',
+                conversationId,
+                target: targetSummary,
+                reason: reasonSummary,
+                estimatedSavedUsd: 0
+              }, { dataDir });
+            }
+          } else if (action === 'off') {
+            appendEvent({
+              ts: now,
+              event: 'PreInvocation',
+              rule: 'cold_start_disabled',
+              action: 'allow',
+              conversationId,
+              target: targetSummary,
+              reason: reasonSummary,
+              estimatedSavedUsd: 0
+            }, { dataDir });
+          }
         }
       }
     }
@@ -268,13 +378,14 @@ export function handlePreInvocation(payload, ctx) {
 
           return {
             injectSteps: [
+              ...earlyInjectSteps,
               {
                 systemMessage: { systemMessage: text }
               }
             ]
           };
         }
-        return {};
+        return earlyInjectSteps.length > 0 ? { injectSteps: earlyInjectSteps } : {};
       }
 
       const hit5hSoft = Boolean(
@@ -362,6 +473,7 @@ export function handlePreInvocation(payload, ctx) {
 
           return {
             injectSteps: [
+              ...earlyInjectSteps,
               {
                 systemMessage: { systemMessage: text }
               }
@@ -372,28 +484,56 @@ export function handlePreInvocation(payload, ctx) {
     }
   }
 
-  // 非低配额收尾态：按需配置注入（Swarm 配表 / 非默认开关覆写）+ 规则 10（plan 漂移）+ 规则 11（阶段接力）
+  // 非低配额收尾态：按需配置注入（Swarm 配表 / 非默认开关覆写）+ 规则 10（plan 漂移）+ 规则 11（阶段接力）+ 通道 F（项目记忆精准召回）
+  const injectSteps = [...earlyInjectSteps];
   if (!inQuotaWindDown) {
-    const injectSteps = [];
+    if (isSilentActive(now, { dataDir })) {
+      const probe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) => {
+        const od = evaluateOnDemandConfigInject(payload, probeCtx, { getHierarchy, quotaSnapshot });
+        const dr = evaluateSwarmPlanDriftReminder(payload, probeCtx, { getHierarchy });
+        return {
+          hasOd: Array.isArray(od?.injectSteps) && od.injectSteps.length > 0,
+          hasDr: Array.isArray(dr?.injectSteps) && dr.injectSteps.length > 0
+        };
+      });
+      if (probe?.result?.hasOd || probe?.result?.hasDr) {
+        appendEvent({
+          ts: now,
+          event: 'PreInvocation',
+          rule: probe.result.hasOd ? 'on_demand_inject' : (probe.events?.[0]?.rule || 'swarm_plan_drift_remind'),
+          action: 'silent_skip',
+          conversationId,
+          target: probe.result.hasOd && probe.result.hasDr
+            ? '按需配置注入 + 计划漂移提醒'
+            : (probe.result.hasOd ? '按需配置注入' : 'Swarm plan.json 漂移提醒'),
+          reason: '临时静默期内已跳过按需注入与计划漂移提示'
+        }, { dataDir });
+      }
+    } else {
+      const onDemandResult = evaluateOnDemandConfigInject(payload, effectiveCtx, { getHierarchy, quotaSnapshot });
+      if (Array.isArray(onDemandResult?.injectSteps)) {
+        injectSteps.push(...onDemandResult.injectSteps);
+      }
 
-    const onDemandResult = evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quotaSnapshot });
-    if (Array.isArray(onDemandResult?.injectSteps)) {
-      injectSteps.push(...onDemandResult.injectSteps);
+      const driftResult = evaluateSwarmPlanDriftReminder(payload, effectiveCtx, { getHierarchy });
+      if (Array.isArray(driftResult?.injectSteps)) {
+        injectSteps.push(...driftResult.injectSteps);
+      }
     }
 
-    const driftResult = evaluateSwarmPlanDriftReminder(payload, ctx, { getHierarchy });
-    if (Array.isArray(driftResult?.injectSteps)) {
-      injectSteps.push(...driftResult.injectSteps);
-    }
-
-    const relayResult = evaluateRelayPreInvocation(payload, ctx, { getHierarchy });
+    const relayResult = evaluateRelayPreInvocation(payload, effectiveCtx, { getHierarchy });
     if (Array.isArray(relayResult?.injectSteps)) {
       injectSteps.push(...relayResult.injectSteps);
     }
 
-    if (injectSteps.length > 0) {
-      return { injectSteps };
+    const recallResult = evaluateMemoryRecall(payload, effectiveCtx, { getHierarchy });
+    if (Array.isArray(recallResult?.injectSteps)) {
+      injectSteps.push(...recallResult.injectSteps);
     }
+  }
+
+  if (injectSteps.length > 0) {
+    return { injectSteps };
   }
 
   return {};

@@ -429,7 +429,8 @@ export function scanCacheTelemetryOnce({
   activeWindowMs = DAY_MS,
   unexpectedDropMaxIdleMinutes = DEFAULT_MAX_IDLE_MINUTES,
   minDropCtxTokens = 50000,
-  emitEvents = true
+  emitEvents = true,
+  classifyDrop = classifyCacheDrop
 } = {}) {
   const statsPath = getCacheStatsPath(dataDir);
   const convDir = join(getAntigravityRoot(appDataDir), 'conversations');
@@ -716,7 +717,8 @@ export function scanCacheTelemetryOnce({
                         dataDir,
                         workspaceRoot: workspaceUriByConvId.get(item.convId) || undefined
                       });
-                      attribution = classifyCacheDrop({
+                      const dropClassifier = typeof classifyDrop === 'function' ? classifyDrop : classifyCacheDrop;
+                      attribution = dropClassifier({
                         prevGen: prevModelState,
                         currGen: gen,
                         prevTsMs: prevModelState.lastRequestMs,
@@ -736,7 +738,7 @@ export function scanCacheTelemetryOnce({
                       };
                     }
 
-                    if (isExpectedCacheDropCause(attribution.cause)) {
+                    if (isExpectedCacheDropCause(attribution?.cause)) {
                       bucket.idleOrRestartDrops += 1;
                     } else {
                       bucket.unexpectedDrops += 1;
@@ -749,7 +751,13 @@ export function scanCacheTelemetryOnce({
                         needsForkBackwash &&
                         prevLastIdxByConvId.has(item.convId) &&
                         Number(row.idx) <= prevLastIdxByConvId.get(item.convId);
-                      if (emitEvents && !isBackwashedOldRow && rowTs >= cutoff24hTs) {
+                      // A1 分流：上游服务端驱逐属不可行动噪音，不写入 events.jsonl；cache-stats.json 照常累计
+                      if (
+                        emitEvents &&
+                        !isBackwashedOldRow &&
+                        rowTs >= cutoff24hTs &&
+                        attribution?.cause !== 'upstream_eviction'
+                      ) {
                         const hitPct = ((gen.cacheReadTokens / totalIn) * 100).toFixed(1);
                         const idleLabel = Number.isFinite(idleMinutes)
                           ? `${idleMinutes.toFixed(1)} 分钟`

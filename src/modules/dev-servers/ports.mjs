@@ -7,11 +7,15 @@
 import net from 'node:net';
 import { existsSync, statSync, accessSync, constants } from 'node:fs';
 import { delimiter, isAbsolute, join, resolve } from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { isPidAlive } from '../../core/atomic-fs.mjs';
 
+const execFileAsync = promisify(execFile);
 const CONTROL_CHAR_REGEX = /[\r\n\0]/;
 const DEFAULT_PATHEXT = ['.com', '.exe', '.bat', '.cmd'];
+const PROTECTED_PROCESS_NAME_REGEX =
+  /^(?:system|svchost\.exe|wininit\.exe|services\.exe|lsass\.exe|csrss\.exe|smss\.exe|winlogon\.exe|init|systemd|launchd)$/i;
 
 function assertNoControlChars(value, label) {
   const str = String(value);
@@ -463,4 +467,290 @@ export async function killProcessTree(pid, options = {}) {
     }
   }
   await waitUntilPidDead(pid, 1500, isGroupOrPidAlive);
+}
+
+function parseCsvLine(line) {
+  const fields = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          current += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        current += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      fields.push(current);
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  fields.push(current);
+  return fields;
+}
+
+async function execCommandText(runExec, file, args, timeoutMs = 3000) {
+  try {
+    const res = await runExec(file, args, {
+      timeout: timeoutMs,
+      windowsHide: true,
+      maxBuffer: 4 * 1024 * 1024
+    });
+    if (typeof res === 'string') return res;
+    return String(res?.stdout ?? '');
+  } catch {
+    return '';
+  }
+}
+
+function parseWindowsNetstatPid(stdout, port) {
+  if (!stdout) return null;
+  const lines = stdout.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(/\s+/);
+    if (parts.length < 5) continue;
+    if (parts[0].toUpperCase() !== 'TCP') continue;
+    if (parts[3].toUpperCase() !== 'LISTENING') continue;
+
+    const localAddr = parts[1];
+    const colonIdx = localAddr.lastIndexOf(':');
+    if (colonIdx <= 0) continue;
+    const portStr = localAddr.slice(colonIdx + 1);
+    if (!/^\d+$/.test(portStr)) continue;
+    const localPort = Number.parseInt(portStr, 10);
+    if (localPort !== port) continue;
+
+    const pidStr = parts[4];
+    if (!/^\d+$/.test(pidStr)) continue;
+    const pid = Number.parseInt(pidStr, 10);
+    if (Number.isInteger(pid) && pid > 0) {
+      return pid;
+    }
+  }
+  return null;
+}
+
+function parseWindowsTasklistName(stdout, pid) {
+  if (!stdout) return '';
+  const lines = stdout.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line.startsWith('"')) continue;
+    const fields = parseCsvLine(line);
+    if (fields.length < 2) continue;
+    const rowPid = Number.parseInt(String(fields[1]).trim(), 10);
+    if (rowPid === pid) {
+      return String(fields[0] || '').trim();
+    }
+  }
+  return '';
+}
+
+function parsePosixLsofOwner(stdout) {
+  if (!stdout) return null;
+  const lines = stdout.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    if (/^COMMAND\s+PID\b/i.test(line)) continue;
+    const cols = line.split(/\s+/);
+    if (cols.length < 2) continue;
+    if (!/^\d+$/.test(cols[1])) continue;
+    const pid = Number.parseInt(cols[1], 10);
+    if (!Number.isInteger(pid) || pid <= 0) continue;
+    const processName = cols[0].replace(/\\x20/g, ' ').trim();
+    return { pid, processName };
+  }
+  return null;
+}
+
+/**
+ * 异步探测监听指定本地 TCP 端口的进程信息（全程 Fail-Open，不阻塞事件循环）
+ */
+export async function findPortOwner(port, { execFileAsyncFn, platform } = {}) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+  const runExec = typeof execFileAsyncFn === 'function' ? execFileAsyncFn : execFileAsync;
+  const targetPlatform = platform || process.platform;
+
+  try {
+    if (targetPlatform === 'win32') {
+      const netstatOut = await execCommandText(runExec, 'netstat', ['-ano'], 3000);
+      const pid = parseWindowsNetstatPid(netstatOut, port);
+      if (!pid) return null;
+
+      const tasklistOut = await execCommandText(
+        runExec,
+        'tasklist',
+        ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'],
+        3000
+      );
+      const processName = parseWindowsTasklistName(tasklistOut, pid);
+
+      let commandSummary = '';
+      if (pid >= 100 && !PROTECTED_PROCESS_NAME_REGEX.test(processName)) {
+        const psOut = await execCommandText(
+          runExec,
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-Command',
+            `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`
+          ],
+          1500
+        );
+        commandSummary = psOut.replace(/\s+/g, ' ').trim().slice(0, 240);
+      }
+
+      return {
+        port,
+        pid,
+        processName,
+        commandSummary
+      };
+    }
+
+    const lsofOut = await execCommandText(
+      runExec,
+      'lsof',
+      ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN'],
+      3000
+    );
+    const parsed = parsePosixLsofOwner(lsofOut);
+    if (!parsed) return null;
+
+    let commandSummary = '';
+    if (parsed.pid >= 100 && !PROTECTED_PROCESS_NAME_REGEX.test(parsed.processName)) {
+      const psOut = await execCommandText(runExec, 'ps', ['-p', String(parsed.pid), '-o', 'args='], 1500);
+      commandSummary = psOut.replace(/\s+/g, ' ').trim().slice(0, 240);
+    }
+
+    return {
+      port,
+      pid: parsed.pid,
+      processName: parsed.processName,
+      commandSummary
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 经 TOCTOU 二次校验与系统进程白名单防护后，安全终止占端口进程树
+ */
+export async function killPortOwner({ port, pid, confirmPid, findPortOwnerFn, killProcessTreeFn } = {}) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return {
+      ok: false,
+      code: 'INVALID_PORT',
+      error: '端口号必须为 1..65535 之间的整数'
+    };
+  }
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return {
+      ok: false,
+      code: 'INVALID_PID',
+      error: '目标进程 PID 必须为正整数'
+    };
+  }
+  if (pid !== confirmPid) {
+    return {
+      ok: false,
+      code: 'PID_MISMATCH',
+      error: '确认 PID 与目标 PID 不一致，已拒绝终止操作'
+    };
+  }
+  if (confirmPid < 100) {
+    return {
+      ok: false,
+      code: 'PROTECTED_PROCESS',
+      error: `拒绝终止系统保留低位进程（PID ${confirmPid}）`
+    };
+  }
+  if (
+    confirmPid === process.pid ||
+    (Number.isInteger(process.ppid) && process.ppid > 0 && confirmPid === process.ppid)
+  ) {
+    return {
+      ok: false,
+      code: 'PROTECTED_PROCESS',
+      error: `拒绝终止当前或父级宿主进程（PID ${confirmPid}）`
+    };
+  }
+
+  const findOwner = typeof findPortOwnerFn === 'function' ? findPortOwnerFn : findPortOwner;
+  let current = null;
+  try {
+    current = await findOwner(port);
+  } catch {
+    current = null;
+  }
+
+  if (!current || !Number.isInteger(current.pid)) {
+    return {
+      ok: false,
+      code: 'PORT_NOT_OCCUPIED',
+      error: `端口 ${port} 当前未被任何进程监听占用`
+    };
+  }
+
+  if (current.pid !== confirmPid) {
+    return {
+      ok: false,
+      code: 'PORT_OWNER_CHANGED',
+      current,
+      error: `端口 ${port} 当前占用者已变更为 PID ${current.pid}（${current.processName || '未知进程'}），已取消终止`
+    };
+  }
+
+  const processName = String(current.processName || '').trim();
+  if (!processName) {
+    return {
+      ok: false,
+      code: 'PROTECTED_PROCESS',
+      current,
+      error: '无法识别占端口进程名称，出于安全拒绝终止'
+    };
+  }
+  if (PROTECTED_PROCESS_NAME_REGEX.test(processName)) {
+    return {
+      ok: false,
+      code: 'PROTECTED_PROCESS',
+      current,
+      error: `拒绝终止受保护的系统关键进程：${processName}`
+    };
+  }
+
+  const killTree = typeof killProcessTreeFn === 'function' ? killProcessTreeFn : killProcessTree;
+  try {
+    await killTree(confirmPid);
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'KILL_FAILED',
+      error: err?.message || '终止占端口进程树失败'
+    };
+  }
+
+  return {
+    ok: true,
+    port,
+    pid: confirmPid,
+    processName
+  };
 }

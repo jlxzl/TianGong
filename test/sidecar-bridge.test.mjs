@@ -10,16 +10,33 @@ import {
   symlinkSync,
   writeFileSync
 } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import * as esbuild from 'esbuild';
 import { appendEvent } from '../src/core/events.mjs';
+import {
+  acquireExclusiveLock,
+  getEvolutionDbPath,
+  getEvolutionSummary,
+  getMemoryIndexPath,
+  getPendingOffsetPath,
+  openEvolutionDb,
+  listProjectMemories,
+  readMemoryIndex,
+  releaseExclusiveLock,
+  upsertProjectMemory
+} from '../src/core/evolution-store.mjs';
+import { appendPendingSignal, getPendingSignalsPath } from '../src/core/friction-log.mjs';
+import { getBridgeStatePath } from '../src/core/legacy-memory-bridge.mjs';
 import { readRoutingStats, recordLightweightRoute } from '../src/core/routing-stats.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
 import { requestSidecar } from '../src/core/sidecar-client.mjs';
+import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
 import { buildInjectionScript, createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
 import { createControlServer } from '../src/sidecar/control-server.mjs';
@@ -1406,10 +1423,10 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
     const healthMsg = await invokeRpc('p-rt-health', 'panel.getRuntimeHealth', {});
     assert.equal(healthMsg.ok, true);
     assert.equal(healthMsg.result.sidecar.id, 'tiangong-bridge');
-    assert.equal(healthMsg.result.tasks.length, 5);
+    assert.equal(healthMsg.result.tasks.length, 7);
     assert.deepEqual(
       healthMsg.result.tasks.map((t) => t.id),
-      ['quotaSampler', 'cacheMonitor', 'contextLedger', 'pricingSync', 'autoUpdate']
+      ['quotaSampler', 'cacheMonitor', 'contextLedger', 'pricingSync', 'autoUpdate', 'evolutionMaintainer', 'reminderEngine']
     );
     assert.match(healthMsg.result.manualCommand, /--remote-debugging-port=0/);
 
@@ -1425,7 +1442,7 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
     assert.equal(runQuotaTask.result.ok, true);
     assert.equal(runQuotaTask.result.detail.ok, true);
     assert.equal(runQuotaTask.result.taskId, 'quotaSampler');
-    assert.equal(runQuotaTask.result.runtimeHealth.tasks.length, 5);
+    assert.equal(runQuotaTask.result.runtimeHealth.tasks.length, 7);
     assert.ok(runQuotaTask.result.panelStateSlice.quota);
 
     const runCacheTask = await invokeRpc('p-run-cache', 'panel.runServiceTask', { taskId: 'cacheMonitor' });
@@ -2905,6 +2922,632 @@ test('release-notes & multi-script v0.17 暗病回归: 输入态延迟弹窗不�
   } finally {
     await bridge.stop();
     await supervisor.stopAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('sidecar main.mjs: 演进后台循环自动归并 pending-signals、消费记忆反馈、桥接记忆与索引重建并支持开关热恢复', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tg-sidecar-evo-loop-'));
+  const dataDir = join(root, 'data');
+  const appDataDir = join(root, 'antigravity');
+  const claudeProjectsDir = join(root, 'claude-projects');
+  const wsDir = join(root, 'workspace-main');
+  const missingPortFile = join(root, 'missing-DevToolsActivePort');
+  const prevCdpEnv = process.env.ANTIGRAVITY_CDP_PORT_FILE;
+  process.env.ANTIGRAVITY_CDP_PORT_FILE = missingPortFile;
+
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(join(appDataDir, 'brain', 'conv-evo-1', '.system_generated', 'logs'), { recursive: true });
+  mkdirSync(join(claudeProjectsDir, 'proj-demo', 'memory'), { recursive: true });
+  mkdirSync(join(wsDir, '.claude'), { recursive: true });
+  mkdirSync(join(wsDir, 'docs'), { recursive: true });
+
+  writeFileSync(
+    join(wsDir, '.claude', 'tiangong.json'),
+    JSON.stringify({ version: 1, stackTags: ['dotnet'] }, null, 2) + '\n',
+    'utf8'
+  );
+  writeFileSync(
+    join(wsDir, 'CLAUDE.md'),
+    '# 项目规范\n\n修改 `src/core/sample.mjs` 前先运行定向单元测试确保零回归。\n',
+    'utf8'
+  );
+  writeFileSync(
+    join(wsDir, 'docs', 'review-checklist.md'),
+    '# 审查清单\n\n- 严禁在异步循环中同步阻塞读写大文件。\n',
+    'utf8'
+  );
+  writeFileSync(
+    join(claudeProjectsDir, 'proj-demo', 'session.jsonl'),
+    JSON.stringify({ type: 'user', cwd: wsDir, timestamp: new Date().toISOString() }) + '\n',
+    'utf8'
+  );
+  writeFileSync(
+    join(claudeProjectsDir, 'proj-demo', 'memory', 'tip.md'),
+    '---\nname: 跨端桥接经验\ndescription: Sidecar 自动桥接外部记忆\ntype: project\n---\n\n确保 `memory-index.json` 在启动后即可读取。\n',
+    'utf8'
+  );
+
+  const convTs = new Date().toISOString();
+  writeFileSync(
+    join(appDataDir, 'brain', 'conv-evo-1', '.system_generated', 'logs', 'transcript.jsonl'),
+    [
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: convTs,
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test', cwd: wsDir } }]
+      }),
+      JSON.stringify({
+        type: 'GENERIC',
+        created_at: convTs,
+        content: 'Command exited with code 1\nError: assertion failed at sample.test.mjs'
+      })
+    ].join('\n') + '\n',
+    'utf8'
+  );
+
+  const wsHash = workspaceHash(wsDir);
+  upsertProjectMemory(
+    {
+      scope: 'stack',
+      workspaceHash: '',
+      stackTag: 'dotnet',
+      sourceType: 'native',
+      category: 'stack_rule',
+      title: 'Dotnet 共享规范',
+      guidance: '保持 UTF-8 无 BOM 编码与异步异常边界。',
+      keywords: ['dotnet', 'utf8']
+    },
+    { dataDir }
+  );
+
+  let handle = null;
+  try {
+    handle = await startSidecar({
+      dataDir,
+      appDataDir,
+      claudeProjectsDir,
+      workspaceRoots: [wsDir],
+      registerSignals: false,
+      exitProcess: false,
+      settingsPollMs: 5000,
+      evolutionInitialDelayMs: 10,
+      evolutionMergeIntervalMs: 40,
+      evolutionCollectIntervalMs: 40,
+      evolutionBridgeIntervalMs: 40,
+      evolutionPruneIntervalMs: 60_000,
+      disablePricingSync: true,
+      disableQuotaSampler: true,
+      disableCacheMonitor: true,
+      disableContextLedger: true,
+      cdpBridgeOptions: {
+        portFile: missingPortFile,
+        pollIntervalMs: 60_000,
+        maybeActivateCdpFn: async () => ({ action: 'skipped', patched: [] })
+      }
+    });
+
+    await waitFor(() => {
+      const mems = listProjectMemories({ dataDir, workspaceHash: wsHash, status: 'active' });
+      const idx = readMemoryIndex(wsHash, { dataDir });
+      const sum = getEvolutionSummary({ dataDir });
+      return mems.length >= 3 && idx && idx.entries.length >= 4 && sum.signalsTotal >= 1;
+    }, 6000, 25);
+
+    const bridgedMems = listProjectMemories({ dataDir, workspaceHash: wsHash, status: 'active' });
+    assert.ok(bridgedMems.some((m) => m.sourceType === 'claude_bridge'));
+    assert.ok(bridgedMems.some((m) => m.sourceType === 'checklist_bridge'));
+
+    // 验证每日裁剪节流（evolutionPruneIntervalMs=60s 内不重复裁剪，跨过间隔后触发下一次裁剪）
+    const pruneAtFirst = handle.getEvolutionStatus().lastPruneAt;
+    assert.ok(pruneAtFirst > 0, '首轮维护应记录上次裁剪时间戳');
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(handle.getEvolutionStatus().lastPruneAt, pruneAtFirst, '节流窗口内不得重复执行裁剪');
+    await handle.runEvolutionMaintenanceOnce({ now: pruneAtFirst + 65_000 });
+    assert.equal(handle.getEvolutionStatus().lastPruneAt, pruneAtFirst + 65_000, '跨过节流窗口后应执行裁剪');
+
+    const initialIndex = readMemoryIndex(wsHash, { dataDir });
+    assert.ok(initialIndex.entries.some((e) => e.scope === 'stack' && e.stackTag === 'dotnet'));
+
+    const suggestions = handle.getLightModeSuggestions();
+    assert.equal(suggestions[wsHash]?.shouldSuggest, true);
+    assert.equal(suggestions[wsHash]?.code, 'no_git');
+    // 绝不自动改写配置文件
+    const repoCfgRaw = JSON.parse(readFileSync(join(wsDir, '.claude', 'tiangong.json'), 'utf8'));
+    assert.equal(repoCfgRaw.profile, undefined);
+
+    // 1) Hook 追加 pending-signals.jsonl（含 cmd_fail + memory_hit + #memory-stale）
+    const targetMem = bridgedMems[0];
+    const baseTs = Date.now();
+    appendPendingSignal({
+      type: 'cmd_fail',
+      signalType: 'cmd_fail',
+      conversationId: 'conv-hook-1',
+      workspaceHash: wsHash,
+      target: 'node --test',
+      fingerprint: 'fp_hook_fail_1',
+      ts: baseTs
+    }, { dataDir });
+    appendPendingSignal({
+      type: 'memory_hit',
+      signalType: 'memory_hit',
+      conversationId: 'conv-hook-1',
+      workspaceHash: wsHash,
+      target: String(targetMem.id),
+      payload: { ids: [targetMem.id] },
+      ts: baseTs + 1
+    }, { dataDir });
+    appendPendingSignal({
+      type: 'user_correction',
+      signalType: 'user_correction',
+      conversationId: 'conv-hook-1',
+      workspaceHash: wsHash,
+      target: '#memory-stale',
+      payload: { tag: '#memory-stale', ids: [targetMem.id] },
+      ts: baseTs + 2
+    }, { dataDir });
+
+    const expectedSize = readFileSync(getPendingSignalsPath(dataDir)).length;
+    await waitFor(() => {
+      const offsetPath = getPendingOffsetPath(dataDir);
+      if (!existsSync(offsetPath)) return false;
+      const offDoc = JSON.parse(readFileSync(offsetPath, 'utf8'));
+      const refreshed = listProjectMemories({ dataDir, workspaceHash: wsHash }).find((m) => m.id === targetMem.id);
+      return offDoc.offset === expectedSize && refreshed?.status === 'stale';
+    }, 6000, 25);
+
+    const updatedTargetMem = listProjectMemories({ dataDir, workspaceHash: wsHash }).find((m) => m.id === targetMem.id);
+    assert.equal(updatedTargetMem.hitCount >= 1, true);
+    assert.ok(updatedTargetMem.lastHitMs > 0);
+    assert.equal(updatedTargetMem.status, 'stale');
+
+    const indexAfterStale = readMemoryIndex(wsHash, { dataDir });
+    assert.equal(indexAfterStale.entries.some((e) => e.id === targetMem.id), false);
+    assert.equal(indexAfterStale.entries.some((e) => e.scope === 'stack' && e.stackTag === 'dotnet'), true);
+
+    // 2) 关闭 evolution.enabled 时跳过当轮但不拆定时骨架，热恢复开启后自动继续归并
+    saveSettings({ modules: { quotaGuard: { evolution: { enabled: false } } } }, { dataDir });
+    await handle.reloadSettings();
+    assert.equal(handle.getEvolutionStatus().enabled, false);
+
+    appendPendingSignal({
+      type: 'cmd_fail',
+      signalType: 'cmd_fail',
+      conversationId: 'conv-hook-disabled',
+      workspaceHash: wsHash,
+      target: 'npm run lint',
+      fingerprint: 'fp_disabled_wait',
+      ts: baseTs + 500
+    }, { dataDir });
+
+    await new Promise((r) => setTimeout(r, 140));
+    const offsetWhileDisabled = JSON.parse(readFileSync(getPendingOffsetPath(dataDir), 'utf8')).offset;
+    assert.equal(offsetWhileDisabled, expectedSize, 'evolution.enabled=false 时应跳过本轮归并');
+
+    saveSettings({ modules: { quotaGuard: { evolution: { enabled: true } } } }, { dataDir });
+    await handle.reloadSettings();
+    const expectedResumedSize = readFileSync(getPendingSignalsPath(dataDir)).length;
+    await waitFor(() => {
+      const offDoc = JSON.parse(readFileSync(getPendingOffsetPath(dataDir), 'utf8'));
+      return offDoc.offset === expectedResumedSize;
+    }, 6000, 25);
+
+    const db = openEvolutionDb({ dataDir, readOnly: true });
+    try {
+      const row = db.prepare("SELECT fingerprint FROM friction_signals WHERE fingerprint = 'fp_disabled_wait'").get();
+      assert.equal(row?.fingerprint, 'fp_disabled_wait');
+    } finally {
+      db?.close();
+    }
+  } finally {
+    if (handle) {
+      await handle.shutdown('test-done');
+    }
+    if (prevCdpEnv === undefined) {
+      delete process.env.ANTIGRAVITY_CDP_PORT_FILE;
+    } else {
+      process.env.ANTIGRAVITY_CDP_PORT_FILE = prevCdpEnv;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('sidecar main.mjs: CLI 持独占锁跳过归并与桥接且释放后恢复，并验证工作区切换与 stop() 零残留句柄', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tg-sidecar-evo-lock-'));
+  const dataDir = join(root, 'data');
+  const appDataDir = join(root, 'antigravity');
+  const claudeProjectsDir = join(root, 'claude-projects');
+  const wsDir1 = join(root, 'ws-one');
+  const wsDir2 = join(root, 'ws-two');
+  const missingPortFile = join(root, 'missing-DevToolsActivePort');
+  const prevCdpEnv = process.env.ANTIGRAVITY_CDP_PORT_FILE;
+  process.env.ANTIGRAVITY_CDP_PORT_FILE = missingPortFile;
+
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(appDataDir, { recursive: true });
+  mkdirSync(claudeProjectsDir, { recursive: true });
+  mkdirSync(join(wsDir1, 'docs'), { recursive: true });
+  mkdirSync(join(wsDir2, 'docs'), { recursive: true });
+
+  writeFileSync(join(wsDir1, 'CLAUDE.md'), '# 仓库一\n\n独占锁期间不得推进桥接状态。\n', 'utf8');
+  writeFileSync(join(wsDir1, 'docs', 'review-checklist.md'), '- 检查锁避让路径是否幂等。\n', 'utf8');
+  writeFileSync(join(wsDir2, 'CLAUDE.md'), '# 仓库二\n\n工作区切换配置后应自动触发桥接。\n', 'utf8');
+
+  const wsHash1 = workspaceHash(wsDir1);
+  const wsHash2 = workspaceHash(wsDir2);
+
+  // 先由 CLI 持有独占锁，再写入待归并信号
+  const lockHandle = acquireExclusiveLock({ dataDir });
+  assert.equal(lockHandle.acquired, true);
+
+  appendPendingSignal({
+    type: 'cmd_fail',
+    signalType: 'cmd_fail',
+    conversationId: 'conv-lock-1',
+    workspaceHash: wsHash1,
+    target: 'dotnet build',
+    fingerprint: 'fp_lock_recover_1',
+    ts: Date.now()
+  }, { dataDir });
+
+  let handle = null;
+  try {
+    handle = await startSidecar({
+      dataDir,
+      appDataDir,
+      claudeProjectsDir,
+      workspaceRoots: [wsDir1],
+      registerSignals: false,
+      exitProcess: false,
+      settingsPollMs: 5000,
+      evolutionInitialDelayMs: 10,
+      evolutionMergeIntervalMs: 40,
+      evolutionCollectIntervalMs: 40,
+      evolutionBridgeIntervalMs: 40,
+      disablePricingSync: true,
+      disableQuotaSampler: true,
+      disableCacheMonitor: true,
+      disableContextLedger: true,
+      cdpBridgeOptions: {
+        portFile: missingPortFile,
+        pollIntervalMs: 60_000,
+        maybeActivateCdpFn: async () => ({ action: 'skipped', patched: [] })
+      }
+    });
+
+    const lockedRun = await handle.runEvolutionMaintenanceOnce();
+    assert.equal(lockedRun.ok, true);
+    assert.equal(lockedRun.reason, 'exclusive_lock');
+
+    // 等待若干轮短周期，确认持锁期间不崩溃且绝不写库、绝不推进状态
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(existsSync(getPendingOffsetPath(dataDir)), false, '持独占锁期间不得生成 pending-signals.offset.json');
+    assert.equal(existsSync(getBridgeStatePath(wsHash1, dataDir)), false, '持独占锁期间不得推进 bridge-state.json');
+    assert.equal(existsSync(getMemoryIndexPath(wsHash1, dataDir)), false, '持独占锁期间不得落盘 memory-index.json');
+    assert.equal(existsSync(getEvolutionDbPath(dataDir)), false, '持独占锁期间不得新建或写入 evolution.db');
+
+    const healthRes = await requestSidecar('/health', { dataDir });
+    assert.equal(healthRes.ok, true, '遇 CLI 独占锁跳过时 Sidecar 必须保持健康运行');
+
+    // 释放独占锁后，下一轮自动恢复归并与桥接落库
+    assert.equal(releaseExclusiveLock(lockHandle), true);
+
+    await waitFor(() => {
+      const offsetReady = existsSync(getPendingOffsetPath(dataDir));
+      const bridgeReady = existsSync(getBridgeStatePath(wsHash1, dataDir));
+      const idx = readMemoryIndex(wsHash1, { dataDir });
+      const sum = getEvolutionSummary({ dataDir });
+      return offsetReady && bridgeReady && Boolean(idx && idx.entries.length >= 2) && sum.signalsTotal >= 1;
+    }, 6000, 25);
+
+    // 验证通过控制面工作区变更通知触发新工作区 wsDir2 桥接
+    const cfgRes = await requestSidecar('/servers/configure', {
+      method: 'POST',
+      dataDir,
+      body: {
+        workspaceRoot: wsDir2,
+        target: 'private',
+        config: {
+          name: 'demo-web',
+          runtimeExecutable: 'node',
+          runtimeArgs: ['-e', 'setTimeout(()=>{},1000)'],
+          port: 43123
+        }
+      }
+    });
+    assert.equal(cfgRes.ok, true);
+
+    await waitFor(() => {
+      const mems2 = listProjectMemories({ dataDir, workspaceHash: wsHash2, status: 'active' });
+      const idx2 = readMemoryIndex(wsHash2, { dataDir });
+      return mems2.length >= 1 && Boolean(idx2 && idx2.entries.length >= 1);
+    }, 6000, 25);
+
+    // 验证从 state/*.json 中观测到的真实工作区也会自动纳入桥接与索引重建
+    const wsDir3 = join(root, 'ws-three-from-state');
+    mkdirSync(wsDir3, { recursive: true });
+    writeFileSync(join(wsDir3, 'CLAUDE.md'), '# 仓库三\n\n通过 state 观测工作区自动生成索引。\n', 'utf8');
+    mkdirSync(join(dataDir, 'state'), { recursive: true });
+    writeFileSync(
+      join(dataDir, 'state', 'conv-state-ws.json'),
+      JSON.stringify({
+        keys: {
+          'conv-state-ws::blueprintBinding': {
+            workspaceRoot: wsDir3,
+            ts: Date.now()
+          }
+        }
+      }),
+      'utf8'
+    );
+    const wsHash3 = workspaceHash(wsDir3);
+    await handle.runEvolutionMaintenanceOnce();
+    const mems3 = listProjectMemories({ dataDir, workspaceHash: wsHash3, status: 'active' });
+    const idx3 = readMemoryIndex(wsHash3, { dataDir });
+    assert.ok(mems3.length >= 1);
+    assert.ok(idx3 && idx3.entries.length >= 1);
+
+    // 验证 stop() / shutdown() 后定时器彻底停止，不继续消费新追加的信号
+    const offsetBeforeStop = JSON.parse(readFileSync(getPendingOffsetPath(dataDir), 'utf8')).offset;
+    const maintainerRef = handle.evolutionMaintainer;
+    await handle.shutdown('test-done');
+    handle = null;
+
+    assert.equal(maintainerRef.getStatus().stopped, true);
+    assert.equal(maintainerRef.getStatus().running, false);
+
+    appendPendingSignal({
+      type: 'cmd_fail',
+      signalType: 'cmd_fail',
+      conversationId: 'conv-after-stop',
+      workspaceHash: wsHash1,
+      target: 'npm test',
+      fingerprint: 'fp_after_stop',
+      ts: Date.now()
+    }, { dataDir });
+    await new Promise((r) => setTimeout(r, 140));
+    const offsetAfterStop = JSON.parse(readFileSync(getPendingOffsetPath(dataDir), 'utf8')).offset;
+    assert.equal(offsetAfterStop, offsetBeforeStop, 'stop() 后不得继续运行归并定时器');
+
+    // 验证独立子进程在 shutdown() 后可自然退出（零残留非 unref 句柄）
+    const mainModuleUrl = pathToFileURL(join(process.cwd(), 'src', 'sidecar', 'main.mjs')).href;
+    const childDataDir = join(root, 'child-data');
+    const childAppDir = join(root, 'child-app');
+    const childClaudeDir = join(root, 'child-claude');
+    mkdirSync(childDataDir, { recursive: true });
+    mkdirSync(childAppDir, { recursive: true });
+    mkdirSync(childClaudeDir, { recursive: true });
+
+    const childScript = [
+      `import { startSidecar } from ${JSON.stringify(mainModuleUrl)};`,
+      'const h = await startSidecar({',
+      `  dataDir: ${JSON.stringify(childDataDir)},`,
+      `  appDataDir: ${JSON.stringify(childAppDir)},`,
+      `  claudeProjectsDir: ${JSON.stringify(childClaudeDir)},`,
+      `  workspaceRoots: [${JSON.stringify(wsDir1)}],`,
+      '  registerSignals: false,',
+      '  exitProcess: false,',
+      '  evolutionInitialDelayMs: 5,',
+      '  evolutionMergeIntervalMs: 30,',
+      '  evolutionCollectIntervalMs: 30,',
+      '  evolutionBridgeIntervalMs: 30,',
+      '  disablePricingSync: true,',
+      '  disableQuotaSampler: true,',
+      '  disableCacheMonitor: true,',
+      '  disableContextLedger: true,',
+      `  cdpBridgeOptions: { portFile: ${JSON.stringify(missingPortFile)}, pollIntervalMs: 50, maybeActivateCdpFn: async () => ({ action: "skipped", patched: [] }) }`,
+      '});',
+      'await h.runEvolutionMaintenanceOnce();',
+      'await h.shutdown("child-clean-exit");'
+    ].join('\n');
+
+    const childExitCode = await new Promise((resolveExit, rejectExit) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', childScript], {
+        env: { ...process.env, ANTIGRAVITY_CDP_PORT_FILE: missingPortFile },
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      let stderr = '';
+      child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        rejectExit(new Error(`子进程在 shutdown() 后未自然退出（存在残留句柄），stderr=${stderr}`));
+      }, 4500);
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        rejectExit(err);
+      });
+      child.on('exit', (code) => {
+        clearTimeout(timer);
+        if (code !== 0) {
+          rejectExit(new Error(`子进程异常退出 code=${code}, stderr=${stderr}`));
+        } else {
+          resolveExit(code);
+        }
+      });
+    });
+    assert.equal(childExitCode, 0);
+  } finally {
+    releaseExclusiveLock(lockHandle);
+    if (handle) {
+      await handle.shutdown('finally');
+    }
+    if (prevCdpEnv === undefined) {
+      delete process.env.ANTIGRAVITY_CDP_PORT_FILE;
+    } else {
+      process.env.ANTIGRAVITY_CDP_PORT_FILE = prevCdpEnv;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('sidecar main.mjs (M3 & m2): 跨仓 #memory-stale 保留他仓 stackTags 且归档裁剪联动重建索引', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tg-sidecar-m3-m2-'));
+  const dataDir = join(root, 'data');
+  const appDataDir = join(root, 'antigravity');
+  const claudeProjectsDir = join(root, 'claude-projects');
+  const wsDirA = join(root, 'ws-a');
+  const wsDirB = join(root, 'ws-b');
+  const missingPortFile = join(root, 'missing-DevToolsActivePort');
+  const prevCdpEnv = process.env.ANTIGRAVITY_CDP_PORT_FILE;
+  process.env.ANTIGRAVITY_CDP_PORT_FILE = missingPortFile;
+
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(appDataDir, { recursive: true });
+  mkdirSync(claudeProjectsDir, { recursive: true });
+  mkdirSync(join(wsDirA, '.claude'), { recursive: true });
+  mkdirSync(wsDirB, { recursive: true });
+
+  writeFileSync(
+    join(wsDirA, '.claude', 'tiangong.json'),
+    JSON.stringify({ version: 1, stackTags: ['dotnet'] }),
+    'utf8'
+  );
+
+  const wsHashA = workspaceHash(wsDirA);
+  const wsHashB = workspaceHash(wsDirB);
+  const baseTs = Date.parse('2026-12-10T16:00:00Z');
+
+  // 预置 M1（dotnet stack）与 M2（global）
+  const memStack = upsertProjectMemory(
+    {
+      workspaceHash: '',
+      scope: 'stack',
+      stackTag: 'dotnet',
+      sourceType: 'native',
+      category: 'build_rule',
+      title: 'M1-Dotnet 共享记忆',
+      guidance: '使用 --no-restore 避开文件锁'
+    },
+    { dataDir, now: baseTs }
+  );
+  const memGlobal = upsertProjectMemory(
+    {
+      workspaceHash: '',
+      scope: 'global',
+      sourceType: 'native',
+      category: 'style',
+      title: 'M2-待标旧全局记忆',
+      guidance: '已过时的全局建议'
+    },
+    { dataDir, now: baseTs }
+  );
+  assert.ok(memStack.id > 0 && memGlobal.id > 0);
+
+  let handle = null;
+  try {
+    handle = await startSidecar({
+      dataDir,
+      appDataDir,
+      claudeProjectsDir,
+      workspaceRoots: [wsDirA, wsDirB],
+      registerSignals: false,
+      exitProcess: false,
+      settingsPollMs: 5000,
+      evolutionInitialDelayMs: 60_000,
+      evolutionMergeIntervalMs: 60_000,
+      evolutionCollectIntervalMs: 60_000,
+      evolutionBridgeIntervalMs: 60_000,
+      disablePricingSync: true,
+      disableQuotaSampler: true,
+      disableCacheMonitor: true,
+      disableContextLedger: true,
+      cdpBridgeOptions: {
+        portFile: missingPortFile,
+        pollIntervalMs: 60_000,
+        maybeActivateCdpFn: async () => ({ action: 'skipped', patched: [] })
+      }
+    });
+
+    // 首轮运行触发 Task 2 为 wsDirA / wsDirB 生成索引（wsDirA 含 M1 + M2）
+    await handle.runEvolutionMaintenanceOnce();
+    const idxInitA = readMemoryIndex(wsHashA, { dataDir });
+    assert.ok(idxInitA);
+    assert.equal(idxInitA.entries.some((e) => e.id === memStack.id), true);
+    assert.equal(idxInitA.entries.some((e) => e.id === memGlobal.id), true);
+
+    // wsB 对全局记忆 M2 触发 memory_hit + #memory-stale
+    appendPendingSignal(
+      {
+        type: 'memory_hit',
+        signalType: 'memory_hit',
+        conversationId: 'conv-wsb-m3',
+        workspaceHash: wsHashB,
+        ids: [memGlobal.id],
+        ts: baseTs + 1000
+      },
+      { dataDir }
+    );
+    appendPendingSignal(
+      {
+        type: 'user_correction',
+        signalType: 'user_correction',
+        conversationId: 'conv-wsb-m3',
+        workspaceHash: wsHashB,
+        target: '#memory-stale',
+        payload: { tag: '#memory-stale' },
+        ts: baseTs + 2000
+      },
+      { dataDir }
+    );
+
+    await handle.runEvolutionMaintenanceOnce();
+    const idxAfterStaleA = readMemoryIndex(wsHashA, { dataDir });
+    assert.ok(idxAfterStaleA);
+    assert.equal(
+      idxAfterStaleA.entries.some((e) => e.id === memGlobal.id),
+      false,
+      'M2 标旧后必须从 wsA 索引中立即移除'
+    );
+    assert.equal(
+      idxAfterStaleA.entries.some((e) => e.id === memStack.id && e.scope === 'stack' && e.stackTag === 'dotnet'),
+      true,
+      'wsA 索引重建后必须继续保留原有 dotnet stack 记忆 M1'
+    );
+
+    // m2 回归：在 wsA 写入 201 条 active project_private 记忆，其中 created_ms 最旧的条目具有高 updated_ms
+    const db = openEvolutionDb({ dataDir });
+    let victimId = 0;
+    try {
+      db.exec('BEGIN IMMEDIATE;');
+      const stmt = db.prepare(`
+        INSERT INTO project_memories (
+          scope, workspace_hash, stack_tag, source_type, category, title, guidance,
+          path_globs_json, error_signatures_json, keywords_json, code_anchors_json,
+          source_evidence_json, status, hit_count, last_hit_ms, created_ms, updated_ms
+        ) VALUES ('project_private', ?, '', 'native', 'cmd_pattern', ?, ?, '[]', '[]', '[]', '[]', '{}', 'active', 0, NULL, ?, ?)
+      `);
+      // victim：最早 created_ms（将被归档），但拥有最高 updated_ms（此前排序排第一）
+      const vRes = stmt.run(wsHashA, 'prune-victim-high-updated', '待归档记忆', baseTs - 100_000, baseTs + 50_000);
+      victimId = Number(vRes.lastInsertRowid);
+      for (let i = 0; i < 200; i++) {
+        stmt.run(wsHashA, `prune-keep-${i}`, `保留记忆-${i}`, baseTs + i, baseTs + 1000 + i);
+      }
+      db.exec('COMMIT;');
+    } finally {
+      db.close();
+    }
+
+    // 强制重建一次索引（模拟裁剪前 victim 位于索引内），然后运行 forcePrune
+    await handle.runEvolutionMaintenanceOnce({ forceBridge: true, forcePrune: false });
+    const idxBeforePrune = readMemoryIndex(wsHashA, { dataDir });
+    assert.equal(idxBeforePrune.entries.some((e) => e.id === victimId), true, '裁剪前高 updated_ms 条目应在索引内');
+
+    await handle.runEvolutionMaintenanceOnce({ forcePrune: true, forceBridge: false, forceCollect: false });
+    const idxAfterPrune = readMemoryIndex(wsHashA, { dataDir });
+    assert.equal(
+      idxAfterPrune.entries.some((e) => e.id === victimId),
+      false,
+      'm2：pruneEvolutionStore 归档超限记忆后必须立即联动重建索引并将其剔除'
+    );
+  } finally {
+    if (handle) {
+      await handle.shutdown('finally');
+    }
+    if (prevCdpEnv === undefined) {
+      delete process.env.ANTIGRAVITY_CDP_PORT_FILE;
+    } else {
+      process.env.ANTIGRAVITY_CDP_PORT_FILE = prevCdpEnv;
+    }
     rmSync(root, { recursive: true, force: true });
   }
 });

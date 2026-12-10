@@ -437,8 +437,20 @@ test('PreInvocation: 规则 8 首轮冷启动熔断 + #force 与规则 9 双档�
   const env = createFixtureEnv();
   const now = 1_795_800_000_000;
   try {
-    // 规则 8：invocationNum === 0 + ctx>=150K + 闲置>60m -> terminate
+    // 规则 8：invocationNum === 0 + ctx>=150K + 闲置>60m -> 默认 warn，配置 terminate 时硬熔断
     env.setConvGen('c-cold', { modelName: 'Gemini 4 Neon (XHigh)', ctxTokens: 200000, lastRequestMs: now - 90 * 60000 });
+    const defaultIdleWarn = dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-cold',
+      invocationNum: 0,
+      modelName: 'gemini-4-neon-xhigh',
+      lastUserInput: '继续'
+    }, { ...env, now });
+    assert.equal(defaultIdleWarn.terminationBehavior, undefined);
+    assert.match(defaultIdleWarn.injectSteps[0].systemMessage.systemMessage, /200K/);
+
+    saveSettings({
+      modules: { quotaGuard: { cacheProtection: { coldStartIdleAction: 'terminate' } } }
+    }, { dataDir: env.dataDir });
     const brokeIdle = dispatchHookEvent('PreInvocation', {
       conversationId: 'c-cold',
       invocationNum: 0,
@@ -2115,16 +2127,17 @@ test('v2.38.0 适配: 定时自动化同会话续跑豁免冷启动熔断闸与�
     }
     env.setQuota({ fiveHourPct: 80, weeklyPct: 80, fiveHourReset: now + 3600_000, now });
 
-    // 1) 普通用户会话照常触发冷启动熔断
+    // 1) 普通用户会话照常触发仅闲置冷启动（默认 warn；配置 terminate 时拦截）
     const normalRes = dispatchHookEvent('PreInvocation', {
       conversationId: 'c-normal-user',
       invocationNum: 0,
       modelName: 'gemini-4-neon-xhigh',
       lastUserInput: '继续'
     }, { ...env, now });
-    assert.equal(normalRes.terminationBehavior, 'terminate');
+    assert.equal(normalRes.terminationBehavior, undefined);
+    assert.match(normalRes.injectSteps[0].systemMessage.systemMessage, /180K/);
 
-    // 2) SQLite source / annotation tag / Hook payload 识别的定时自动化会话均默认豁免冷启动熔断
+    // 2) SQLite source / annotation tag / Hook payload 识别的定时自动化会话均默认豁免冷启动熔断/提醒
     assert.deepEqual(dispatchHookEvent('PreInvocation', {
       conversationId: 'c-auto-src',
       invocationNum: 0,
@@ -2147,9 +2160,9 @@ test('v2.38.0 适配: 定时自动化同会话续跑豁免冷启动熔断闸与�
       lastUserInput: '每小时同步'
     }, { ...env, now }), {});
 
-    // 3) 显式关闭 exemptAutomationColdStart 后恢复冷启动拦截
+    // 3) 显式关闭 exemptAutomationColdStart 后恢复冷启动拦截（配置 coldStartIdleAction: 'terminate' 验证硬熔断）
     saveSettings({
-      modules: { quotaGuard: { cacheProtection: { exemptAutomationColdStart: false } } }
+      modules: { quotaGuard: { cacheProtection: { exemptAutomationColdStart: false, coldStartIdleAction: 'terminate' } } }
     }, { dataDir: env.dataDir });
     const blockedAuto = dispatchHookEvent('PreInvocation', {
       conversationId: 'c-auto-src',
@@ -2347,7 +2360,7 @@ test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、�
     assert.equal(inlineFileInject.injectSteps?.length, 1);
     assert.match(inlineFileInject.injectSteps[0].systemMessage.systemMessage, /skills\/ui-craft\/SKILL\.md/);
 
-    // 5) 信号 B（invocationNum >= 1 文件轨迹兜底）：首轮不命中，工具循环读到 .vue / .tsx / .css 后自动唤醒；docs/review.html 不误触发
+    // 5) 信号 B（invocationNum >= 1 写文件轨迹兜底）：纯只读 .vue / .tsx 零唤醒；出现前端写操作（edit_file/write_file）后自动唤醒；docs/review.html 不误触发
     const convVue = 'c-uc-trail-vue';
     writeConvTranscript(convVue, [
       { type: 'USER_INPUT', step_index: 1 },
@@ -2358,9 +2371,19 @@ test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、�
       invocationNum: 0,
       lastUserInput: '帮我接上昨天那个模块'
     }, { ...env, now }), {});
-    const trailVue = dispatchHookEvent('PreInvocation', {
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
       conversationId: convVue,
       invocationNum: 1,
+      lastUserInput: '帮我接上昨天那个模块'
+    }, { ...env, now }), {}, '纯只读 .vue 文件不得再唤醒 UI Craft');
+    writeConvTranscript(convVue, [
+      { type: 'USER_INPUT', step_index: 1 },
+      { type: 'PLANNER_RESPONSE', step_index: 2, tool_calls: [{ name: 'read_file', args: { Path: 'src/components/OrderTable.vue' } }] },
+      { type: 'PLANNER_RESPONSE', step_index: 3, tool_calls: [{ name: 'edit_file', args: { Path: 'src/components/OrderTable.vue' } }] }
+    ]);
+    const trailVue = dispatchHookEvent('PreInvocation', {
+      conversationId: convVue,
+      invocationNum: 2,
       lastUserInput: '帮我接上昨天那个模块'
     }, { ...env, now });
     assert.equal(trailVue.injectSteps?.length, 1);
@@ -2368,7 +2391,7 @@ test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、�
     assert.match(trailVue.injectSteps[0].systemMessage.systemMessage, /skills\/ui-craft\/SKILL\.md/);
 
     for (const [cid, toolName, filePath] of [
-      ['c-uc-trail-tsx', 'view_file', 'src/views/EditorModal.tsx'],
+      ['c-uc-trail-tsx', 'write_file', 'src/views/EditorModal.tsx'],
       ['c-uc-trail-css', 'edit_file', 'src/styles/panel.css']
     ]) {
       writeConvTranscript(cid, [
@@ -2380,8 +2403,18 @@ test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、�
         invocationNum: 1,
         lastUserInput: '继续处理'
       }, { ...env, now });
-      assert.equal(hit.injectSteps?.length, 1, `${filePath} 应触发信号 B`);
+      assert.equal(hit.injectSteps?.length, 1, `${filePath} 写操作应触发信号 B`);
     }
+
+    writeConvTranscript('c-uc-trail-tsx-ro', [
+      { type: 'USER_INPUT', step_index: 1 },
+      { type: 'PLANNER_RESPONSE', step_index: 2, tool_calls: [{ name: 'view_file', args: { Path: 'src/views/EditorModal.tsx' } }] }
+    ]);
+    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+      conversationId: 'c-uc-trail-tsx-ro',
+      invocationNum: 1,
+      lastUserInput: '继续处理'
+    }, { ...env, now }), {}, 'view_file 只读 .tsx 不得唤醒 UI Craft');
 
     const convDocsHtml = 'c-uc-trail-docs';
     writeConvTranscript(convDocsHtml, [

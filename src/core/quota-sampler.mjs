@@ -35,12 +35,18 @@ import {
   recordByokStateJsonFile
 } from './host-byok.mjs';
 import {
+  MODEL_CATALOG,
   estimateUsageCostUsd,
   getRuntimePricingRates,
   hasKnownModelPricing,
   isThirdPartyModel,
   normalizeModelId
 } from './models.mjs';
+import {
+  extractModelCatalogFromJson,
+  getModelCatalogCachePath,
+  maybeUpdateModelCatalog
+} from './model-catalog-cache.mjs';
 import {
   CALIBRATION_VERSION,
   DAILY_RHYTHM_WINDOW_DAYS,
@@ -89,6 +95,104 @@ const MAX_OBSERVER_SCAN_FILES = 1500;
 const RHYTHM_LOOKBACK_MS = (DAILY_RHYTHM_WINDOW_DAYS + 1) * 24 * 3600 * 1000;
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const LS_SERVICE_PREFIX = '/exa.language_server_pb.LanguageServerService';
+const CATALOG_FALLBACK_EMPTY_THRESHOLD = 3;
+
+// 按缓存路径隔离维护 LS 连续空提取计数（未传实例 tracker 时使用）
+const catalogEmptyStateByTarget = new Map();
+
+export function resetCatalogExtractionState() {
+  catalogEmptyStateByTarget.clear();
+}
+
+function getCatalogEmptyState(targetKey, catalogTracker) {
+  if (catalogTracker && typeof catalogTracker === 'object') {
+    if (!Number.isFinite(catalogTracker.emptyCount)) catalogTracker.emptyCount = 0;
+    return catalogTracker;
+  }
+  let state = catalogEmptyStateByTarget.get(targetKey);
+  if (!state) {
+    state = { emptyCount: 0 };
+    catalogEmptyStateByTarget.set(targetKey, state);
+  }
+  return state;
+}
+
+function hasExplicitCatalogDataTarget({ dataDir, appDataDir } = {}) {
+  if (typeof dataDir === 'string' && dataDir.trim()) return true;
+  if (typeof appDataDir === 'string' && appDataDir.trim()) return true;
+  if (typeof process.env.PLUGIN_DATA === 'string' && process.env.PLUGIN_DATA.trim()) return true;
+  return false;
+}
+
+function syncModelCatalogFromUserStatus(
+  body,
+  { dataDir, appDataDir, now, persistCatalog = false } = {}
+) {
+  if (!body || typeof body !== 'object') return 0;
+  try {
+    const extracted = extractModelCatalogFromJson(body, {
+      isThirdPartyFn: isThirdPartyModel,
+      builtinCatalog: MODEL_CATALOG
+    });
+    if (extracted.length > 0 && persistCatalog) {
+      maybeUpdateModelCatalog(extracted, {
+        dataDir,
+        appDataDir,
+        source: 'ls',
+        now,
+        builtinCatalog: MODEL_CATALOG,
+        isThirdPartyFn: isThirdPartyModel
+      });
+    }
+    return extracted.length;
+  } catch {
+    return 0;
+  }
+}
+
+async function finalizeCatalogExtractionObservation({
+  extractedCount,
+  lsResponded,
+  dataDir,
+  appDataDir,
+  now,
+  persistCatalog,
+  onCatalogFallbackNeeded,
+  catalogTracker
+}) {
+  const targetKey = getModelCatalogCachePath({ dataDir, appDataDir });
+  const state = getCatalogEmptyState(targetKey, catalogTracker);
+  if (extractedCount > 0) {
+    state.emptyCount = 0;
+    return;
+  }
+  if (!lsResponded) return;
+  state.emptyCount += 1;
+  if (state.emptyCount < CATALOG_FALLBACK_EMPTY_THRESHOLD) return;
+
+  // 触发前复位连续计数，避免后续采样持续刷屏触发兜底回调
+  state.emptyCount = 0;
+  if (typeof onCatalogFallbackNeeded !== 'function') return;
+  try {
+    const fallbackRaw = await onCatalogFallbackNeeded({ dataDir, appDataDir, now });
+    const fallbackModels = extractModelCatalogFromJson(fallbackRaw, {
+      isThirdPartyFn: isThirdPartyModel,
+      builtinCatalog: MODEL_CATALOG
+    });
+    if (fallbackModels.length > 0 && persistCatalog) {
+      maybeUpdateModelCatalog(fallbackModels, {
+        dataDir,
+        appDataDir,
+        source: 'redux',
+        now,
+        builtinCatalog: MODEL_CATALOG,
+        isThirdPartyFn: isThirdPartyModel
+      });
+    }
+  } catch {
+    // Fail-Open：兜底采样失败时保持内置目录
+  }
+}
 
 export function normalizeAccountEmail(raw) {
   if (typeof raw !== 'string') return '';
@@ -526,6 +630,7 @@ async function callLsJsonRpc(origin, methodName, csrfToken, { fetcher, timeoutMs
 
 /**
  * 从本机 Antigravity Language Server 采集实时配额桶（主走 RetrieveUserQuotaSummary，失败自动降级 GetUserStatus）
+ * - 同步从 GetUserStatus 响应提取合规 Gemini 模型并按需原子更新动态模型目录缓存
  */
 export async function fetchQuotaBucketsFromLs({
   lsAddress,
@@ -534,6 +639,11 @@ export async function fetchQuotaBucketsFromLs({
   resolveAccountEmail = false,
   resolveByokState = resolveAccountEmail,
   fallbackAccountEmail = '',
+  dataDir,
+  appDataDir,
+  persistCatalog,
+  onCatalogFallbackNeeded = null,
+  catalogTracker = null,
   env = process.env,
   fetcher = globalThis.fetch,
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
@@ -555,6 +665,10 @@ export async function fetchQuotaBucketsFromLs({
   const effectiveTimeout = Math.max(500, Math.min(30000, Number(timeoutMs) || DEFAULT_FETCH_TIMEOUT_MS));
   const explicitEmail = normalizeAccountEmail(accountEmail);
   const fallbackEmail = normalizeAccountEmail(fallbackAccountEmail);
+  const shouldPersistCatalog = persistCatalog ?? hasExplicitCatalogDataTarget({ dataDir, appDataDir });
+  let userStatusResponded = false;
+  let extractedCount = 0;
+  let result = null;
 
   try {
     const summaryRes = await callLsJsonRpc(origin, 'RetrieveUserQuotaSummary', token, {
@@ -575,6 +689,13 @@ export async function fetchQuotaBucketsFromLs({
             timeoutMs: Math.min(effectiveTimeout, 3000)
           });
           if (userStatusRes.ok && userStatusRes.data) {
+            userStatusResponded = true;
+            extractedCount += syncModelCatalogFromUserStatus(userStatusRes.data, {
+              dataDir,
+              appDataDir,
+              now,
+              persistCatalog: shouldPersistCatalog
+            });
             if (!resolvedEmail && resolveAccountEmail) {
               resolvedEmail = parseUserStatusAccountEmail(userStatusRes.data);
             }
@@ -591,7 +712,7 @@ export async function fetchQuotaBucketsFromLs({
       const buckets = parseQuotaSummaryResponse(summaryRes.data, { now, accountEmail: resolvedEmail });
       const hasGemini = buckets.some((b) => b.bucketId === 'gemini-5h' || b.bucketId === 'gemini-weekly');
       if (hasGemini) {
-        return {
+        result = {
           ok: true,
           skipped: false,
           reason: '',
@@ -607,51 +728,74 @@ export async function fetchQuotaBucketsFromLs({
     // 主端点网络/超时异常时继续尝试 GetUserStatus 降级兜底
   }
 
-  try {
-    const statusRes = await callLsJsonRpc(origin, 'GetUserStatus', token, {
-      fetcher,
-      timeoutMs: effectiveTimeout
-    });
-    if (statusRes.ok && statusRes.data) {
-      const detectedEmail = resolveAccountEmail ? parseUserStatusAccountEmail(statusRes.data) : '';
-      const resolvedEmail = explicitEmail || detectedEmail || (resolveAccountEmail ? fallbackEmail : '');
-      const byokFlag = parseUserStatusByokFlag(statusRes.data);
-      const buckets = parseUserStatusFallbackResponse(statusRes.data, { now, accountEmail: resolvedEmail });
-      if (buckets.length > 0) {
-        return {
-          ok: true,
+  if (!result) {
+    try {
+      const statusRes = await callLsJsonRpc(origin, 'GetUserStatus', token, {
+        fetcher,
+        timeoutMs: effectiveTimeout
+      });
+      if (statusRes.ok && statusRes.data) {
+        userStatusResponded = true;
+        extractedCount += syncModelCatalogFromUserStatus(statusRes.data, {
+          dataDir,
+          appDataDir,
+          now,
+          persistCatalog: shouldPersistCatalog
+        });
+        const detectedEmail = resolveAccountEmail ? parseUserStatusAccountEmail(statusRes.data) : '';
+        const resolvedEmail = explicitEmail || detectedEmail || (resolveAccountEmail ? fallbackEmail : '');
+        const byokFlag = parseUserStatusByokFlag(statusRes.data);
+        const buckets = parseUserStatusFallbackResponse(statusRes.data, { now, accountEmail: resolvedEmail });
+        if (buckets.length > 0) {
+          result = {
+            ok: true,
+            skipped: false,
+            reason: '',
+            source: 'GetUserStatus',
+            accountEmail: resolvedEmail,
+            byokDetected: Boolean(byokFlag.detected),
+            byokActive: Boolean(byokFlag.active),
+            buckets
+          };
+        }
+      }
+      if (!result) {
+        result = {
+          ok: false,
           skipped: false,
-          reason: '',
-          source: 'GetUserStatus',
-          accountEmail: resolvedEmail,
-          byokDetected: Boolean(byokFlag.detected),
-          byokActive: Boolean(byokFlag.active),
-          buckets
+          reason: statusRes.status ? `ls_http_${statusRes.status}` : 'empty_quota_response',
+          source: '',
+          accountEmail: '',
+          byokDetected: false,
+          byokActive: false,
+          buckets: []
         };
       }
+    } catch (err) {
+      result = {
+        ok: false,
+        skipped: false,
+        reason: String(err?.name === 'TimeoutError' ? 'timeout' : (err?.message || 'fetch_failed')).slice(0, 120),
+        source: '',
+        accountEmail: '',
+        byokDetected: false,
+        byokActive: false,
+        buckets: []
+      };
     }
-    return {
-      ok: false,
-      skipped: false,
-      reason: statusRes.status ? `ls_http_${statusRes.status}` : 'empty_quota_response',
-      source: '',
-      accountEmail: '',
-      byokDetected: false,
-      byokActive: false,
-      buckets: []
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      skipped: false,
-      reason: String(err?.name === 'TimeoutError' ? 'timeout' : (err?.message || 'fetch_failed')).slice(0, 120),
-      source: '',
-      accountEmail: '',
-      byokDetected: false,
-      byokActive: false,
-      buckets: []
-    };
   }
+
+  await finalizeCatalogExtractionObservation({
+    extractedCount,
+    lsResponded: userStatusResponded,
+    dataDir,
+    appDataDir,
+    now,
+    persistCatalog: shouldPersistCatalog,
+    onCatalogFallbackNeeded,
+    catalogTracker
+  });
+  return result;
 }
 
 /**
@@ -1597,6 +1741,8 @@ export async function sampleQuotaOnce({
   enableUsageObservation = false,
   observeUsage = null,
   usageObserver = null,
+  onCatalogFallbackNeeded = null,
+  catalogTracker = null,
   env = process.env,
   fetcher = globalThis.fetch,
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
@@ -1622,6 +1768,10 @@ export async function sampleQuotaOnce({
     accountEmail,
     resolveAccountEmail,
     fallbackAccountEmail,
+    dataDir,
+    appDataDir,
+    onCatalogFallbackNeeded,
+    catalogTracker,
     env,
     fetcher,
     timeoutMs,
@@ -1719,7 +1869,8 @@ export function startQuotaSampler({
   pollIntervalMs = DEFAULT_POLL_INTERVAL_MS,
   minIntervalMs = 0,
   initialDelayMs = 0,
-  onSampled
+  onSampled,
+  onCatalogFallbackNeeded = null
 } = {}) {
   let stopped = false;
   let inFlight = null;
@@ -1730,6 +1881,7 @@ export function startQuotaSampler({
   let lastOkAt = 0;
   let lastError = '';
   let lastSummary = '等待首次采样';
+  const catalogTracker = { emptyCount: 0 };
   const sharedUsageObserver = !observeUsage && (enableUsageObservation || Boolean(appDataDir))
     ? createLocalUsageObserver({ appDataDir })
     : null;
@@ -1781,6 +1933,8 @@ export function startQuotaSampler({
       enableUsageObservation,
       observeUsage,
       usageObserver: sharedUsageObserver,
+      onCatalogFallbackNeeded,
+      catalogTracker,
       env,
       fetcher,
       now

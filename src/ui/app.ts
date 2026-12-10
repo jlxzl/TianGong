@@ -8,11 +8,23 @@
 import type {
   ContextPlacementMode,
   DeltaBaseMode,
+  DevServerAutoRestartConfig,
+  DevServerGroupStartResult,
+  DevServerReadyCheckConfig,
+  DiagnosticsExportResponse,
+  EvolutionSummaryPayload,
   FileSortMode,
+  InsightsOverviewResponse,
   InsightsRange,
+  PortOwnerInfo,
+  PortOwnerLookupResponse,
+  ReminderPayload,
+  ReminderUnreadState,
+  SilentModeState,
   ToolSortMode
 } from './insights-types';
 import { mountInsightsOverview, type InsightsOverviewViewHandle } from './insights-overview';
+import { mountEvolutionView, type EvolutionViewController } from './evolution-view';
 import {
   createQuotaHistoryView,
   type QuotaHistoryViewController,
@@ -57,6 +69,11 @@ export interface MountedTianGongPanel {
   updateQuota: (quota: QuotaSnapshot | null) => void;
   updateCacheStats: (stats: CacheStatsSnapshot | null) => void;
   updateUpdateState?: (updateState: any) => void;
+  updateSilentMode?: (silentMode: SilentModeState | null) => void;
+  handleReminder?: (payload: ReminderPayload | null) => void;
+  handleReminderCleared?: (state?: ReminderUnreadState | null) => void;
+  notifyEvolutionUpdated?: (payload?: unknown) => void;
+  notifyPolicyUpdated?: (payload?: unknown) => void;
   notifyInsightsUpdated: () => void;
   hasOpenDialog: () => boolean;
 }
@@ -200,6 +217,13 @@ interface ServerRuntimeState {
   exitCode: number | null;
   exitSignal: string | null;
   error: string;
+  portOwner?: PortOwnerInfo | null;
+  autoRestartCount?: number;
+  config?: {
+    readyCheck?: DevServerReadyCheckConfig | null;
+    autoRestart?: DevServerAutoRestartConfig | null;
+    dependsOn?: string[];
+  } | null;
   logSeq: number;
   stderrCount: number;
 }
@@ -441,7 +465,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.20.0';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.21.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -474,6 +498,12 @@ const RULE_LABELS: Record<string, string> = {
   relay_block_next_phase_in_old_session: '老会话越线开下阶段拦截',
   relay_stop_require_handoff: '阶段接力防忘拉兜底',
   relay_session_spawned: '阶段接力拉起新会话',
+  safety_fence_fs: '事中安全围栏 · 越界删除',
+  safety_fence_secret: '事中安全围栏 · 凭据保护',
+  safety_fence_sql: '事中安全围栏 · SQL 防毁',
+  safety_fence_git: '事中安全围栏 · Git 危险操作',
+  silent_mode: '全局静默期抑制',
+  quiet_hour: '全局静默期抑制',
   cache_unexpected_drop: '同模型缓存突发掉 0',
   auto_update: '后台自动更新'
 };
@@ -489,7 +519,8 @@ const ACTION_LABELS: Record<string, string> = {
   anomaly: '异常',
   updated: '已热更新',
   failed: '失败',
-  'rolled-back': '已回滚'
+  'rolled-back': '已回滚',
+  silent_skip: '静默跳过'
 };
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -604,6 +635,8 @@ let currentCatalog: {
   models: ModelCatalogItem[];
   effortLabels: Record<string, string>;
   researchSubagentModels: Array<{ id: string; label: string }>;
+  source?: string;
+  fetchedAt?: number | string | null;
 } = {
   models: [],
   effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
@@ -612,7 +645,9 @@ let currentCatalog: {
     { id: 'flash', label: 'flash' },
     { id: 'pro', label: 'pro' },
     { id: 'inherit', label: 'inherit' }
-  ]
+  ],
+  source: 'builtin',
+  fetchedAt: null
 };
 let currentEvents: EventRecord[] = [];
 let currentRoutingStats: RoutingStats = {
@@ -640,7 +675,7 @@ let pendingSaveChain: Promise<void> = Promise.resolve();
 let stateEpoch = 0;
 let isRendering = false;
 
-const VALID_TABS = new Set(['insights', 'dev-servers', 'guard', 'services', 'settings']);
+const VALID_TABS = new Set(['insights', 'dev-servers', 'guard', 'evolution', 'services', 'settings']);
 const VALID_SETTINGS_SECTIONS = new Set(['ui', 'services', 'agent', 'about']);
 let isAppConnected = false;
 let currentActiveTab = 'insights';
@@ -648,8 +683,28 @@ let currentInsightsSubtab: 'overview' | 'quota' = 'overview';
 let currentGuardSubtab: 'audit' | 'capabilities' = 'audit';
 let currentSettingsSection: 'ui' | 'services' | 'agent' | 'about' = 'ui';
 let insightsView: InsightsOverviewViewHandle | null = null;
+let evolutionView: EvolutionViewController | null = null;
+let lastEvolutionSummary: EvolutionSummaryPayload | null = null;
+let pendingEvolutionRefresh = false;
+let evolutionHasLoaded = false;
 let lastSyncedOverviewRange: InsightsRange | null = null;
 let insightsPendingRefresh = false;
+let lastInsightsOverviewData: InsightsOverviewResponse | null = null;
+let lastInsightsOverviewParams: Record<string, unknown> = {};
+let currentSilentMode: SilentModeState = { active: false, untilMs: 0, setAt: 0, remainingMs: 0 };
+let silentCountdownTimer: number | null = null;
+let silentMutating = false;
+interface DevServerGroupCardModel {
+  workspaceRoot: string;
+  workspaceName: string;
+  name: string;
+  members: string[];
+  source: string;
+}
+let currentDevServerGroups: DevServerGroupCardModel[] = [];
+let devServerGroupsSeq = 0;
+const busyGroupKeys = new Set<string>();
+let currentSettingsSearch = '';
 let devServersPollTimer: number | null = null;
 let devServersPollInFlight = false;
 let devServersStatusSeq = 0;
@@ -1404,12 +1459,573 @@ function ensureInsightsMounted() {
   if (disposed || insightsView) return;
   const mountEl = shadowRoot.getElementById('insights-overview-mount');
   if (!mountEl) return;
+  const wrappedCallHost = async (method: string, params?: Record<string, unknown>, timeoutMs?: number) => {
+    const res = await options.callHost(method, params, timeoutMs);
+    if (!disposed && method === 'insights.overview' && res && typeof res === 'object') {
+      lastInsightsOverviewParams = params || {};
+      lastInsightsOverviewData = res as InsightsOverviewResponse;
+    }
+    return res;
+  };
   insightsView = mountInsightsOverview(mountEl, {
-    callHost: options.callHost,
+    callHost: wrappedCallHost,
     defaultRange: lastSyncedOverviewRange || 'cycle',
     onNavigateConversation: options.onNavigateConversation,
     onOpenSettings: openInsightsSettingsSection
   });
+}
+
+function updateEvolutionBadge(pendingCount: number) {
+  const badge = shadowRoot.getElementById('evolution-inbox-badge');
+  if (!badge) return;
+  const n = Math.max(0, Math.round(Number(pendingCount) || 0));
+  badge.textContent = String(n);
+  badge.classList.toggle('has-items', n > 0);
+}
+
+function ensureEvolutionMounted() {
+  if (disposed || evolutionView) return;
+  const mountEl = shadowRoot.getElementById('evolution-view-mount');
+  if (!mountEl) return;
+  evolutionView = mountEvolutionView(mountEl, {
+    callHost: options.callHost,
+    onPendingCountChange: updateEvolutionBadge,
+    onStatus: setStatus,
+    onOpenSettingsSection: openSettingsSection
+  });
+  if (lastEvolutionSummary) {
+    evolutionView.setInitialSummary(lastEvolutionSummary);
+  }
+}
+
+function formatSilentCountdown(ms: number): string {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) {
+    const mm = String(mins).padStart(2, '0');
+    const ss = String(secs).padStart(2, '0');
+    if (hrs === 1 && mins === 0 && secs === 0) return '60:00';
+    return `${hrs}:${mm}:${ss}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function stopSilentCountdownTimer() {
+  if (silentCountdownTimer !== null) {
+    window.clearInterval(silentCountdownTimer);
+    silentCountdownTimer = null;
+  }
+}
+
+function renderSilentMode(next?: SilentModeState | null) {
+  if (next && typeof next === 'object') {
+    const untilMs = Number(next.untilMs) || 0;
+    const remMs = next.active
+      ? Math.max(0, typeof next.remainingMs === 'number' ? next.remainingMs : untilMs - Date.now())
+      : 0;
+    currentSilentMode = {
+      active: Boolean(next.active && (untilMs === 0 || untilMs > Date.now() || remMs > 0)),
+      untilMs,
+      setAt: Number(next.setAt) || 0,
+      remainingMs: remMs
+    };
+  }
+  const btn = shadowRoot.getElementById('btn-silent-toggle') as HTMLButtonElement | null;
+  const cdEl = shadowRoot.getElementById('silent-countdown');
+  const effectiveRem = currentSilentMode.untilMs > 0
+    ? Math.max(0, currentSilentMode.untilMs - Date.now())
+    : currentSilentMode.remainingMs;
+  const isActive = Boolean(currentSilentMode.active && effectiveRem > 0);
+  if (btn) {
+    btn.textContent = isActive ? '取消静默' : '静默 1h';
+    btn.setAttribute('aria-pressed', String(isActive));
+    btn.classList.toggle('is-silent-active', isActive);
+    btn.disabled = silentMutating;
+    btn.title = isActive
+      ? '全局静默生效中（抑制高噪音 Hook 与轻提醒打扰），点击立即恢复'
+      : '启用 1 小时全局静默（抑制高噪音 Hook 与轻提醒打扰）';
+  }
+  if (cdEl) {
+    if (isActive) {
+      cdEl.textContent = formatSilentCountdown(effectiveRem);
+      cdEl.removeAttribute('hidden');
+    } else {
+      cdEl.setAttribute('hidden', '');
+    }
+  }
+  stopSilentCountdownTimer();
+  if (isActive && !disposed) {
+    silentCountdownTimer = window.setInterval(() => {
+      if (disposed) {
+        stopSilentCountdownTimer();
+        return;
+      }
+      const rem = currentSilentMode.untilMs > 0
+        ? Math.max(0, currentSilentMode.untilMs - Date.now())
+        : Math.max(0, currentSilentMode.remainingMs - 1000);
+      currentSilentMode.remainingMs = rem;
+      if (rem <= 0) {
+        currentSilentMode.active = false;
+        renderSilentMode(currentSilentMode);
+        return;
+      }
+      const el = shadowRoot.getElementById('silent-countdown');
+      if (el) el.textContent = formatSilentCountdown(rem);
+    }, 1000);
+  }
+}
+
+function sanitizeCsvCell(raw: unknown): string {
+  if (raw === null || raw === undefined) return '';
+  let str = typeof raw === 'string'
+    ? raw
+    : (typeof raw === 'number' || typeof raw === 'boolean' ? String(raw) : JSON.stringify(raw));
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\r\n]/.test(str) || str.startsWith("'")) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function buildCsvText(headers: string[], rows: unknown[][]): string {
+  const lines = [headers.map(sanitizeCsvCell).join(',')];
+  for (const row of rows) {
+    lines.push(row.map(sanitizeCsvCell).join(','));
+  }
+  return lines.join('\r\n');
+}
+
+function triggerClientFileDownload(filename: string, mime: string, content: string): boolean {
+  if (typeof Blob !== 'function' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return false;
+  }
+  try {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // 忽略释放异常
+      }
+    }, 1000);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function exportInsightsData(format: 'csv' | 'json') {
+  try {
+    let data = lastInsightsOverviewData;
+    if (!data) {
+      const res = await options.callHost('insights.overview', {
+        range: lastSyncedOverviewRange || 'cycle',
+        ...lastInsightsOverviewParams
+      });
+      if (disposed) return;
+      if (res && typeof res === 'object') {
+        data = res as InsightsOverviewResponse;
+        lastInsightsOverviewData = data;
+      }
+    }
+    if (!data) {
+      setStatus('暂无可导出的用量洞察数据', true);
+      return;
+    }
+    const stamp = new Date().toISOString().slice(0, 10);
+    if (format === 'json') {
+      const content = JSON.stringify(data, null, 2);
+      const triggered = triggerClientFileDownload(`tiangong-insights-${stamp}.json`, 'application/json;charset=utf-8', content);
+      setStatus(triggered ? `已生成会话洞察 JSON（tiangong-insights-${stamp}.json）` : '已准备会话洞察 JSON 导出数据');
+      return;
+    }
+    const headers = ['会话 ID', '标题', '工作区', '主模型', '总消耗 Token', '上下文长度', '缓存命中率(%)', '降幅事件', '估算费用(USD)', '最近活跃'];
+    const rows = (Array.isArray(data.sessions) ? data.sessions : []).map((s: any) => {
+      const totalTok = typeof s.totalTokens === 'number'
+        ? s.totalTokens
+        : (typeof s.totalInputTokens === 'number' || typeof s.outputTokens === 'number'
+          ? Number(s.totalInputTokens || 0) + Number(s.outputTokens || 0)
+          : '');
+      const ctxTok = s.latestCtxTokens ?? s.contextTokens ?? s.latestContextTokens ?? '';
+      const activeIso = s.lastActiveMs
+        ? new Date(s.lastActiveMs).toISOString()
+        : (s.lastModifiedIso || (s.lastModifiedMs ? new Date(s.lastModifiedMs).toISOString() : ''));
+      return [
+        s.conversationId || s.id || '',
+        s.title || '',
+        s.workspaceName || s.workspace || '',
+        s.primaryModel || s.model || '',
+        totalTok,
+        ctxTok,
+        typeof s.cacheHitRatePct === 'number' ? s.cacheHitRatePct.toFixed(1) : '',
+        s.unexpectedDrops ?? s.cacheDrops ?? 0,
+        typeof s.estimatedCostUsd === 'number' ? s.estimatedCostUsd.toFixed(4) : '',
+        activeIso
+      ];
+    });
+    const csv = buildCsvText(headers, rows);
+    const triggered = triggerClientFileDownload(`tiangong-insights-${stamp}.csv`, 'text/csv;charset=utf-8', csv);
+    setStatus(triggered ? `已导出会话洞察 CSV（${rows.length} 条会话）` : `已生成会话洞察 CSV（${rows.length} 条会话）`);
+  } catch (err: any) {
+    if (!disposed) {
+      setStatus(`导出会话洞察失败：${err?.message || '请重试'}`, true);
+    }
+  }
+}
+
+async function exportQuotaHistoryData(format: 'csv' | 'json') {
+  try {
+    let payload = currentQuotaHistory;
+    if (!payload) {
+      const res = await callAppTool('tg_get_quota_history', { rangeDays: 30, limit: 2000 });
+      if (disposed) return;
+      if (res?.structuredContent && typeof res.structuredContent === 'object') {
+        payload = res.structuredContent as QuotaHistoryPayload;
+      }
+    }
+    if (!payload) {
+      setStatus('暂无可导出的额度周期数据', true);
+      return;
+    }
+    const stamp = new Date().toISOString().slice(0, 10);
+    const hideEmail = isAccountEmailHidden();
+    const aliasMap = hideEmail ? buildMaskedAccountAliasMap() : undefined;
+    const rawRhythm = (payload as any).usageRhythm;
+    if (hideEmail && aliasMap) {
+      const pushExtra = (raw: unknown) => {
+        const key = String(raw || '').trim().toLowerCase();
+        if (!key || aliasMap.has(key)) return;
+        aliasMap.set(key, `账号 ${aliasMap.size + 1}`);
+      };
+      if (Array.isArray((payload as any).accounts)) {
+        for (const acct of (payload as any).accounts) pushExtra(acct);
+      }
+      if (Array.isArray((payload as any).cycles)) {
+        for (const c of (payload as any).cycles) pushExtra(c?.accountEmail);
+      }
+      if (rawRhythm && typeof rawRhythm === 'object' && !Array.isArray(rawRhythm)) {
+        for (const rk of Object.keys(rawRhythm)) {
+          const sep = rk.indexOf('::');
+          if (sep > 0 && rk.slice(0, sep).includes('@')) {
+            pushExtra(rk.slice(0, sep));
+          }
+        }
+      }
+    }
+    const maskCycleIdentifier = (rawId: unknown): string => {
+      const str = String(rawId || '');
+      if (!hideEmail || !str) return str;
+      let out = str;
+      const sepIdx = out.indexOf('::');
+      if (sepIdx > 0 && out.slice(0, sepIdx).includes('@')) {
+        const emailPart = out.slice(0, sepIdx);
+        out = `${formatAccountLabel(emailPart, aliasMap)}::${out.slice(sepIdx + 2)}`;
+      }
+      return out.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, (m) => formatAccountLabel(m, aliasMap));
+    };
+    if (format === 'json') {
+      let exportPayload: any = payload;
+      if (hideEmail) {
+        const maskedUsageRhythm = rawRhythm && typeof rawRhythm === 'object' && !Array.isArray(rawRhythm)
+          ? Object.fromEntries(Object.entries(rawRhythm).map(([rk, rv]) => [maskCycleIdentifier(rk), rv]))
+          : rawRhythm;
+        exportPayload = {
+          ...payload,
+          accounts: Array.isArray((payload as any).accounts)
+            ? (payload as any).accounts.map((a: string) => formatAccountLabel(a, aliasMap))
+            : (payload as any).accounts,
+          usageRhythm: maskedUsageRhythm,
+          cycles: Array.isArray((payload as any).cycles)
+            ? (payload as any).cycles.map((c: any) => {
+                if (!c || typeof c !== 'object') return c;
+                const copy: Record<string, any> = { ...c };
+                if ('accountEmail' in copy) {
+                  copy.accountEmail = formatAccountLabel(copy.accountEmail || '', aliasMap);
+                }
+                if (typeof copy.id === 'string') {
+                  copy.id = maskCycleIdentifier(copy.id);
+                }
+                if (typeof copy.cycleKey === 'string') {
+                  copy.cycleKey = maskCycleIdentifier(copy.cycleKey);
+                }
+                return copy;
+              })
+            : (payload as any).cycles
+        };
+      }
+      const content = JSON.stringify(exportPayload, null, 2);
+      const triggered = triggerClientFileDownload(`tiangong-quota-cycles-${stamp}.json`, 'application/json;charset=utf-8', content);
+      setStatus(triggered ? `已生成额度周期 JSON（tiangong-quota-cycles-${stamp}.json）` : '已准备额度周期 JSON 导出数据');
+      return;
+    }
+    const headers = ['周期键', '账号', '模型池', '窗口', '开始时间', '结束/重置时间', '用量进度(%)', '可见消费(USD)', '可见Token', '可见请求数', '状态'];
+    const cycles = Array.isArray((payload as any).cycles) ? (payload as any).cycles : [];
+    const rows = cycles.map((c: any) => {
+      const usedPct = typeof c.usedPct === 'number'
+        ? c.usedPct
+        : (typeof c.remainingPct === 'number' ? Math.max(0, 100 - c.remainingPct) : null);
+      const acctLabel = hideEmail
+        ? formatAccountLabel(c.accountEmail || '', aliasMap)
+        : (c.accountEmail || '');
+      return [
+        maskCycleIdentifier(c.cycleKey || c.id || ''),
+        acctLabel,
+        c.poolLabel || c.poolKey || '',
+        c.windowLabel || c.window || '',
+        c.cycleStartMs ? new Date(c.cycleStartMs).toISOString() : '',
+        c.resetTimeMs ? new Date(c.resetTimeMs).toISOString() : '',
+        usedPct !== null ? usedPct.toFixed(1) : '',
+        typeof c.observedCostUsd === 'number' ? c.observedCostUsd.toFixed(4) : '',
+        c.observedTokens ?? '',
+        c.observedRequests ?? '',
+        c.active ? '当前周期' : '历史周期'
+      ];
+    });
+    const csv = buildCsvText(headers, rows);
+    const triggered = triggerClientFileDownload(`tiangong-quota-cycles-${stamp}.csv`, 'text/csv;charset=utf-8', csv);
+    setStatus(triggered ? `已导出额度周期 CSV（${rows.length} 条周期）` : `已生成额度周期 CSV（${rows.length} 条周期）`);
+  } catch (err: any) {
+    if (!disposed) {
+      setStatus(`导出额度周期失败：${err?.message || '请重试'}`, true);
+    }
+  }
+}
+
+function renderModelCatalogMeta() {
+  const metaEl = shadowRoot.getElementById('model-catalog-meta');
+  if (!metaEl) return;
+  const sourceMap: Record<string, string> = {
+    builtin: '内置快照',
+    cache: '本地缓存',
+    cached: '本地缓存',
+    remote: '远端目录',
+    live: '实时拉取',
+    discovered: '宿主实采',
+    ls: '本地宿主实采',
+    redux: '宿主界面探测'
+  };
+  const srcKey = String(currentCatalog.source || 'builtin');
+  const srcLabel = sourceMap[srcKey] || srcKey;
+  const count = Array.isArray(currentCatalog.models) ? currentCatalog.models.length : 0;
+  const fetchedMs = typeof currentCatalog.fetchedAt === 'number'
+    ? currentCatalog.fetchedAt
+    : (typeof currentCatalog.fetchedAt === 'string' ? Date.parse(currentCatalog.fetchedAt) : 0);
+  const timeText = fetchedMs > 0 ? ` · 同步 ${formatTime(fetchedMs)}` : '';
+  metaEl.textContent = `目录来源：${srcLabel}（${count} 项）${timeText}`;
+}
+
+function renderNotificationPermissionChip() {
+  const chip = shadowRoot.getElementById('notif-permission-chip');
+  if (!chip) return;
+  if (typeof Notification === 'undefined') {
+    chip.className = 'inline-metric-chip';
+    chip.textContent = '环境不支持系统通知';
+    return;
+  }
+  const perm = Notification.permission;
+  if (perm === 'granted') {
+    chip.className = 'inline-metric-chip is-positive';
+    chip.textContent = '系统通知已授权';
+  } else if (perm === 'denied') {
+    chip.className = 'inline-metric-chip is-warn';
+    chip.textContent = '系统通知已拒绝';
+  } else {
+    chip.className = 'inline-metric-chip';
+    chip.textContent = '尚未授权';
+  }
+}
+
+function unwrapSearchMarks(root: ParentNode) {
+  const marks = Array.from(root.querySelectorAll('mark.tg-search-mark'));
+  const touchedParents = new Set<Node>();
+  for (const mark of marks) {
+    const parent = mark.parentNode;
+    if (!parent) continue;
+    touchedParents.add(parent);
+    const txt = document.createTextNode(mark.textContent || '');
+    parent.insertBefore(txt, mark);
+    parent.removeChild(mark);
+  }
+  for (const parent of touchedParents) {
+    const nodes = Array.from((parent as any).childNodes || (parent as any).children || []) as any[];
+    for (let i = nodes.length - 1; i > 0; i -= 1) {
+      const cur = nodes[i];
+      const prev = nodes[i - 1];
+      if (cur?.nodeType === 3 && prev?.nodeType === 3) {
+        prev.textContent = String(prev.textContent || '') + String(cur.textContent || '');
+        parent.removeChild(cur);
+      }
+    }
+  }
+}
+
+const SKIP_HIGHLIGHT_TAGS = new Set([
+  'INPUT',
+  'SELECT',
+  'TEXTAREA',
+  'OPTION',
+  'BUTTON',
+  'MARK',
+  'SCRIPT',
+  'STYLE',
+  'SVG'
+]);
+
+function highlightTextMatches(rootEl: HTMLElement, queryLower: string) {
+  if (!queryLower) return;
+  const textNodes: any[] = [];
+  const collect = (node: any) => {
+    if (!node) return;
+    if (node.nodeType === 1 && SKIP_HIGHLIGHT_TAGS.has(String(node.tagName || '').toUpperCase())) {
+      return;
+    }
+    const list = Array.from(node.childNodes || node.children || []);
+    for (const child of list as any[]) {
+      if (child.nodeType === 3) {
+        textNodes.push(child);
+      } else if (child.nodeType === 1) {
+        collect(child);
+      }
+    }
+  };
+  collect(rootEl);
+
+  for (const tn of textNodes) {
+    const rawText = String(tn.textContent ?? '');
+    const lower = rawText.toLowerCase();
+    let idx = lower.indexOf(queryLower);
+    if (idx < 0 || !tn.parentNode) continue;
+    const parent = tn.parentNode;
+    let cursor = 0;
+    while (idx >= 0) {
+      if (idx > cursor) {
+        parent.insertBefore(document.createTextNode(rawText.slice(cursor, idx)), tn);
+      }
+      const mark = document.createElement('mark');
+      mark.className = 'tg-search-mark';
+      mark.textContent = rawText.slice(idx, idx + queryLower.length);
+      parent.insertBefore(mark, tn);
+      cursor = idx + queryLower.length;
+      idx = lower.indexOf(queryLower, cursor);
+    }
+    if (cursor < rawText.length) {
+      parent.insertBefore(document.createTextNode(rawText.slice(cursor)), tn);
+    }
+    parent.removeChild(tn);
+  }
+}
+
+function getFieldSearchText(el: Element): string {
+  const parts: string[] = [el.textContent || ''];
+  for (const inp of Array.from(el.querySelectorAll('input, select'))) {
+    const n = inp.getAttribute('name');
+    if (n) parts.push(n);
+  }
+  return parts.join(' ').toLowerCase();
+}
+
+function applySettingsSearchFilter(rawQuery: string) {
+  currentSettingsSearch = rawQuery;
+  const qLower = rawQuery.trim().toLowerCase();
+  const formEl = shadowRoot.getElementById('settings-form');
+  const clearTopBtn = shadowRoot.getElementById('btn-settings-search-clear');
+  const emptyBox = shadowRoot.getElementById('settings-search-empty');
+  if (clearTopBtn) {
+    clearTopBtn.toggleAttribute('hidden', !qLower);
+  }
+  if (!formEl) return;
+
+  unwrapSearchMarks(formEl);
+
+  const groups = Array.from(formEl.querySelectorAll('.settings-group')) as HTMLElement[];
+  if (!qLower) {
+    if (emptyBox) emptyBox.setAttribute('hidden', '');
+    for (const g of groups) {
+      for (const el of Array.from(g.querySelectorAll('fieldset, .field-row, .field-col, .about-row, .module-banner')) as HTMLElement[]) {
+        el.removeAttribute('hidden');
+      }
+    }
+    selectSettingsSection(currentSettingsSection);
+    return;
+  }
+
+  let matchedGroups = 0;
+  for (const g of groups) {
+    let groupMatched = false;
+
+    const banners = Array.from(g.querySelectorAll('.module-banner')) as HTMLElement[];
+    for (const banner of banners) {
+      const hit = getFieldSearchText(banner).includes(qLower);
+      banner.toggleAttribute('hidden', !hit);
+      if (hit) {
+        groupMatched = true;
+        highlightTextMatches(banner, qLower);
+      }
+    }
+
+    const fieldsets = Array.from(g.querySelectorAll('fieldset')) as HTMLElement[];
+    for (const fs of fieldsets) {
+      const legendEl = fs.querySelector('legend') as HTMLElement | null;
+      const legendHit = Boolean(legendEl && (legendEl.textContent || '').toLowerCase().includes(qLower));
+      const leafItems = Array.from(fs.querySelectorAll('.field-row, .field-col')) as HTMLElement[];
+      let fsMatched = legendHit;
+      if (leafItems.length === 0) {
+        fsMatched = legendHit || getFieldSearchText(fs).includes(qLower);
+      } else {
+        for (const item of leafItems) {
+          const itemHit = legendHit || getFieldSearchText(item).includes(qLower);
+          item.toggleAttribute('hidden', !itemHit);
+          if (itemHit) {
+            fsMatched = true;
+            highlightTextMatches(item, qLower);
+          }
+        }
+      }
+      if (legendHit && legendEl) {
+        highlightTextMatches(legendEl, qLower);
+      }
+      fs.toggleAttribute('hidden', !fsMatched);
+      if (fsMatched) groupMatched = true;
+    }
+
+    const aboutRows = Array.from(g.querySelectorAll('.about-row')) as HTMLElement[];
+    for (const row of aboutRows) {
+      const hit = getFieldSearchText(row).includes(qLower);
+      row.toggleAttribute('hidden', !hit);
+      if (hit) {
+        groupMatched = true;
+        highlightTextMatches(row, qLower);
+      }
+    }
+
+    g.toggleAttribute('hidden', !groupMatched);
+    if (groupMatched) matchedGroups += 1;
+  }
+
+  if (emptyBox) {
+    emptyBox.toggleAttribute('hidden', matchedGroups > 0);
+  }
+}
+
+function clearSettingsSearch(opts: { focusInput?: boolean } = {}) {
+  const inputEl = shadowRoot.getElementById('settings-search-input') as HTMLInputElement | null;
+  if (inputEl) inputEl.value = '';
+  applySettingsSearchFilter('');
+  if (opts.focusInput && inputEl && isElementFocusableForRestore(inputEl)) {
+    focusElementSafely(inputEl);
+  }
 }
 
 function syncInsightsRangeFromSettings(settings: any) {
@@ -1468,6 +2084,15 @@ function renderSettings(settings: any) {
     ($('freshness-min') as HTMLInputElement).value = String(qg.quota.freshnessMinutes);
 
     ($('cold-breaker') as HTMLInputElement).checked = Boolean(qg.cacheProtection.coldStartBreakerEnabled);
+    const coldModelSwitchEl = shadowRoot.getElementById('cold-model-switch-action') as HTMLSelectElement | null;
+    if (coldModelSwitchEl) {
+      coldModelSwitchEl.value = qg.cacheProtection.coldStartModelSwitchAction === 'warn' ? 'warn' : 'terminate';
+    }
+    const coldIdleActionEl = shadowRoot.getElementById('cold-idle-action') as HTMLSelectElement | null;
+    if (coldIdleActionEl) {
+      const act = qg.cacheProtection.coldStartIdleAction;
+      coldIdleActionEl.value = act === 'terminate' || act === 'off' ? act : 'warn';
+    }
     const coldExemptEl = shadowRoot.getElementById('cold-exempt-automation') as HTMLInputElement | null;
     if (coldExemptEl) coldExemptEl.checked = qg.cacheProtection.exemptAutomationColdStart !== false;
     ($('cold-ctx-k') as HTMLInputElement).value = String(Math.round(qg.cacheProtection.coldStartMinCtxTokens / 1000));
@@ -1618,6 +2243,51 @@ function renderSettings(settings: any) {
     if (privacySel) privacySel.value = sanitizeAccountEmailPrivacy(ins.accountEmailPrivacy);
     const numFmtSel = shadowRoot.getElementById('insights-number-format') as HTMLSelectElement | null;
     if (numFmtSel) numFmtSel.value = sanitizeNumberFormat(ins.numberFormat);
+
+    // v0.21.0 新增字段双向回填：事中安全围栏、演进记忆、项目画像、轻提醒
+    const sf = qg.safetyFence || {};
+    const sfEnabledEl = shadowRoot.getElementById('safety-fence-enabled') as HTMLInputElement | null;
+    if (sfEnabledEl) sfEnabledEl.checked = sf.enabled !== false;
+    const sfMaxAskEl = shadowRoot.getElementById('safety-fence-max-ask') as HTMLInputElement | null;
+    if (sfMaxAskEl) sfMaxAskEl.value = String(sf.maxForceAskPerTurn ?? 1);
+
+    const evo = qg.evolution || {};
+    const evoEnabledEl = shadowRoot.getElementById('evo-enabled') as HTMLInputElement | null;
+    if (evoEnabledEl) evoEnabledEl.checked = evo.enabled !== false;
+    const evoFrictionEl = shadowRoot.getElementById('evo-friction-enabled') as HTMLInputElement | null;
+    if (evoFrictionEl) evoFrictionEl.checked = evo.frictionCollectionEnabled !== false;
+    const evoRecallEl = shadowRoot.getElementById('evo-recall-enabled') as HTMLInputElement | null;
+    if (evoRecallEl) evoRecallEl.checked = evo.memoryRecallEnabled !== false;
+    const evoCharsEl = shadowRoot.getElementById('evo-recall-max-chars') as HTMLInputElement | null;
+    if (evoCharsEl) evoCharsEl.value = String(evo.memoryRecallMaxChars ?? 350);
+    const evoTurnEl = shadowRoot.getElementById('evo-recall-max-turn') as HTMLInputElement | null;
+    if (evoTurnEl) evoTurnEl.value = String(evo.memoryRecallMaxPerTurn ?? 2);
+    const evoHoursEl = shadowRoot.getElementById('evo-mining-hours') as HTMLInputElement | null;
+    if (evoHoursEl) evoHoursEl.value = String(evo.miningIntervalHours ?? 6);
+    const evoSoftCapEl = shadowRoot.getElementById('evo-inbox-soft-cap') as HTMLInputElement | null;
+    if (evoSoftCapEl) evoSoftCapEl.value = String(evo.inboxSoftCap ?? 100);
+
+    const pp = settings.modules?.projectPolicy || {};
+    const ppEnabledEl = shadowRoot.getElementById('policy-enabled') as HTMLInputElement | null;
+    if (ppEnabledEl) ppEnabledEl.checked = pp.enabled !== false;
+    const ppProfileEl = shadowRoot.getElementById('policy-default-profile') as HTMLSelectElement | null;
+    if (ppProfileEl) {
+      ppProfileEl.value = pp.defaultProfile === 'light_mode' ? 'light_mode' : 'heavy_engineering';
+    }
+    const ppAllowRepoEl = shadowRoot.getElementById('policy-allow-repo') as HTMLInputElement | null;
+    if (ppAllowRepoEl) ppAllowRepoEl.checked = pp.allowRepoOverride !== false;
+
+    const rem = ins.reminders || {};
+    const remBadgeEl = shadowRoot.getElementById('rem-title-badge') as HTMLInputElement | null;
+    if (remBadgeEl) remBadgeEl.checked = rem.titleBadgeEnabled !== false;
+    const remSysEl = shadowRoot.getElementById('rem-system-notif') as HTMLInputElement | null;
+    if (remSysEl) remSysEl.checked = rem.systemNotificationEnabled === true;
+    const remLeadEl = shadowRoot.getElementById('rem-idle-lead') as HTMLInputElement | null;
+    if (remLeadEl) remLeadEl.value = String(rem.cacheIdleLeadMinutes ?? 8);
+    const remCooldownEl = shadowRoot.getElementById('rem-cooldown-sec') as HTMLInputElement | null;
+    if (remCooldownEl) remCooldownEl.value = String(rem.cooldownSec ?? 60);
+    renderNotificationPermissionChip();
+    renderModelCatalogMeta();
     const numberFormatChanged = setNumberFormatMode(ins.numberFormat);
     setModalShortcutFeedback(getModalShortcutHintForValue(resolvedShortcut), false, false);
     syncInsightsRangeFromSettings(settings);
@@ -1742,7 +2412,19 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
       ['relay-final-ctx-k', Math.round((qg.sessionRelay?.finalItemMaxCtxTokens ?? 380000) / 1000)],
       ['relay-max-compactions', qg.sessionRelay?.maxCompactions ?? 1],
       ['relay-max-workers', qg.sessionRelay?.maxWorkers ?? 35],
-      ['relay-max-hops', qg.sessionRelay?.maxHops ?? 10]
+      ['relay-max-hops', qg.sessionRelay?.maxHops ?? 10],
+      ['safety-fence-max-ask', qg.safetyFence?.maxForceAskPerTurn ?? 1],
+      ['evo-recall-max-chars', qg.evolution?.memoryRecallMaxChars ?? 350],
+      ['evo-recall-max-turn', qg.evolution?.memoryRecallMaxPerTurn ?? 2],
+      ['evo-mining-hours', qg.evolution?.miningIntervalHours ?? 6],
+      ['evo-inbox-soft-cap', qg.evolution?.inboxSoftCap ?? 100]
+    );
+  }
+  const remSettings = settings?.modules?.insights?.reminders;
+  if (remSettings) {
+    pairs.push(
+      ['rem-idle-lead', remSettings.cacheIdleLeadMinutes ?? 8],
+      ['rem-cooldown-sec', remSettings.cooldownSec ?? 60]
     );
   }
   if (ds) {
@@ -1774,15 +2456,26 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
 function collectPatchFromForm() {
   const curQg = currentSettings?.modules?.quotaGuard;
   const curDs = currentSettings?.modules?.devServers;
+  const curPp = currentSettings?.modules?.projectPolicy;
+  const curIns = currentSettings?.modules?.insights;
   const num = (id: string, fallback: number) => {
-    const el = $(id) as HTMLInputElement;
+    const el = shadowRoot.getElementById(id) as HTMLInputElement | null;
+    if (!el) return fallback;
     const raw = el.value.trim();
     if (raw === '') return fallback;
     const val = Number(raw);
     return Number.isFinite(val) ? val : fallback;
   };
   const checked = (id: string) => ($(id) as HTMLInputElement).checked;
+  const checkedOr = (id: string, fallback: boolean) => {
+    const el = shadowRoot.getElementById(id) as HTMLInputElement | null;
+    return el ? el.checked : fallback;
+  };
   const val = (id: string) => ($(id) as HTMLSelectElement).value;
+  const valOr = (id: string, fallback: string) => {
+    const el = shadowRoot.getElementById(id) as HTMLSelectElement | null;
+    return el ? el.value : fallback;
+  };
 
   const roles: Record<string, string> = {};
   for (const def of ROLE_DEFS) {
@@ -1817,6 +2510,14 @@ function collectPatchFromForm() {
             num('cold-ctx-k', Math.round((curQg?.cacheProtection?.coldStartMinCtxTokens ?? 150000) / 1000)) * 1000
           ),
           coldStartIdleMinutes: num('cold-idle-min', curQg?.cacheProtection?.coldStartIdleMinutes ?? 60),
+          coldStartModelSwitchAction: valOr(
+            'cold-model-switch-action',
+            curQg?.cacheProtection?.coldStartModelSwitchAction ?? 'terminate'
+          ),
+          coldStartIdleAction: valOr(
+            'cold-idle-action',
+            curQg?.cacheProtection?.coldStartIdleAction ?? 'warn'
+          ),
           blockDuplicateSameModelSwitch: checked('block-dup-switch'),
           blockLargeCtxModelSwitch: checked('block-large-switch'),
           largeCtxSwitchThresholdTokens: Math.round(
@@ -1889,7 +2590,25 @@ function collectPatchFromForm() {
           maxWorkers: num('relay-max-workers', curQg?.sessionRelay?.maxWorkers ?? 35),
           maxHops: num('relay-max-hops', curQg?.sessionRelay?.maxHops ?? 10),
           confirmRunningTimeoutSec: curQg?.sessionRelay?.confirmRunningTimeoutSec ?? 15
+        },
+        evolution: {
+          enabled: checkedOr('evo-enabled', curQg?.evolution?.enabled !== false),
+          frictionCollectionEnabled: checkedOr('evo-friction-enabled', curQg?.evolution?.frictionCollectionEnabled !== false),
+          memoryRecallEnabled: checkedOr('evo-recall-enabled', curQg?.evolution?.memoryRecallEnabled !== false),
+          memoryRecallMaxChars: num('evo-recall-max-chars', curQg?.evolution?.memoryRecallMaxChars ?? 350),
+          memoryRecallMaxPerTurn: num('evo-recall-max-turn', curQg?.evolution?.memoryRecallMaxPerTurn ?? 2),
+          miningIntervalHours: num('evo-mining-hours', curQg?.evolution?.miningIntervalHours ?? 6),
+          inboxSoftCap: num('evo-inbox-soft-cap', curQg?.evolution?.inboxSoftCap ?? 100)
+        },
+        safetyFence: {
+          enabled: checkedOr('safety-fence-enabled', curQg?.safetyFence?.enabled !== false),
+          maxForceAskPerTurn: num('safety-fence-max-ask', curQg?.safetyFence?.maxForceAskPerTurn ?? 1)
         }
+      },
+      projectPolicy: {
+        enabled: checkedOr('policy-enabled', curPp?.enabled !== false),
+        defaultProfile: valOr('policy-default-profile', curPp?.defaultProfile || 'heavy_engineering'),
+        allowRepoOverride: checkedOr('policy-allow-repo', curPp?.allowRepoOverride !== false)
       },
       devServers: {
         enabled: checked('ds-enabled'),
@@ -1925,7 +2644,13 @@ function collectPatchFromForm() {
         ),
         numberFormat: sanitizeNumberFormat(
           (shadowRoot.getElementById('insights-number-format') as HTMLSelectElement | null)?.value
-        )
+        ),
+        reminders: {
+          titleBadgeEnabled: checkedOr('rem-title-badge', curIns?.reminders?.titleBadgeEnabled !== false),
+          systemNotificationEnabled: checkedOr('rem-system-notif', curIns?.reminders?.systemNotificationEnabled === true),
+          cacheIdleLeadMinutes: num('rem-idle-lead', curIns?.reminders?.cacheIdleLeadMinutes ?? 8),
+          cooldownSec: num('rem-cooldown-sec', curIns?.reminders?.cooldownSec ?? 60)
+        }
       }
     }
   };
@@ -2109,6 +2834,19 @@ function renderEventStats() {
     insightSavedChip.textContent = `守卫估算节省 $${totalSavedUsd.toFixed(2)}`;
     insightSavedChip.classList.toggle('is-positive', totalSavedUsd > 0);
   }
+  const fenceChip = shadowRoot.getElementById('guard-safety-fence-chip');
+  if (fenceChip) {
+    const globalOn = currentSettings?.enabled !== false;
+    const qgOn = currentSettings?.modules?.quotaGuard?.enabled !== false;
+    const sf = currentSettings?.modules?.quotaGuard?.safetyFence || {};
+    const fenceOn = globalOn && qgOn && sf.enabled !== false;
+    const maxAsk = Number.isFinite(Number(sf.maxForceAskPerTurn)) ? Number(sf.maxForceAskPerTurn) : 1;
+    fenceChip.textContent = fenceOn
+      ? `事中安全围栏：开启（确认上限 ${maxAsk}/轮）`
+      : '事中安全围栏：已关闭';
+    fenceChip.classList.toggle('is-positive', fenceOn);
+    fenceChip.classList.toggle('is-warn', !fenceOn);
+  }
   renderCacheStatsTile();
 }
 
@@ -2244,8 +2982,19 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
   if (sc.hostPrivacy && typeof sc.hostPrivacy === 'object') {
     hostHideEmailFromBackend = Boolean(sc.hostPrivacy.hideAccountEmail);
   }
-  if (sc.catalog) currentCatalog = sc.catalog;
+  if (sc.catalog) {
+    currentCatalog = sc.catalog;
+    renderModelCatalogMeta();
+  }
   if (sc.settings) renderSettings(sc.settings);
+  if (sc.silentMode && typeof sc.silentMode === 'object') {
+    renderSilentMode(sc.silentMode as SilentModeState);
+  }
+  if (sc.evolutionSummary && typeof sc.evolutionSummary === 'object') {
+    lastEvolutionSummary = sc.evolutionSummary as EvolutionSummaryPayload;
+    updateEvolutionBadge(lastEvolutionSummary.inboxByStatus?.pending ?? 0);
+    evolutionView?.setInitialSummary(lastEvolutionSummary);
+  }
   if (sc.quota !== undefined) renderQuota(sc.quota);
   if (sc.pricingInfo && typeof sc.pricingInfo === 'object') {
     currentPricingInfo = sc.pricingInfo;
@@ -2316,6 +3065,9 @@ async function refreshAll({ forceQuota = false, refreshInsights = false } = {}) 
           insightsPendingRefresh = false;
           await insightsView.refresh({ forceRefresh: Boolean(forceQuota) });
         }
+      } else if (!stateError && currentActiveTab === 'evolution' && isAppConnected) {
+        ensureEvolutionMounted();
+        if (evolutionView) await evolutionView.refresh({ force: true });
       }
       if (!disposed) {
         if (stateError) {
@@ -2335,6 +3087,7 @@ async function refreshAll({ forceQuota = false, refreshInsights = false } = {}) 
 // 主分域页签切换（同步 aria-selected、focusgroupstart、hidden="until-found" 与 beforematch）
 const tabButtons = [
   { id: 'insights', btn: $('tab-insights'), panel: $('panel-insights') },
+  { id: 'evolution', btn: $('tab-evolution'), panel: $('panel-evolution') },
   { id: 'dev-servers', btn: $('tab-dev-servers'), panel: $('panel-dev-servers') },
   { id: 'guard', btn: $('tab-guard'), panel: $('panel-guard') },
   { id: 'services', btn: $('tab-services'), panel: $('panel-services') },
@@ -2398,6 +3151,9 @@ function selectGuardSubtab(target: 'audit' | 'capabilities', opts: { skipRefresh
 
 function selectSettingsSection(target: 'ui' | 'services' | 'agent' | 'about') {
   if (!VALID_SETTINGS_SECTIONS.has(target)) return;
+  if (currentSettingsSearch.trim()) {
+    clearSettingsSearch({ focusInput: false });
+  }
   currentSettingsSection = target;
   for (const item of settingsSections) {
     const active = item.id === target;
@@ -2502,6 +3258,13 @@ function selectTab(rawTargetId: string, tabOpts: { skipEventsRefresh?: boolean }
       if (currentGuardSubtab === 'capabilities' && (capabilitiesDirty || !lastCapabilities)) {
         void refreshCapabilities({ silent: true });
       }
+    } else if (targetId === 'evolution') {
+      ensureEvolutionMounted();
+      if (isAppConnected && evolutionView && (!evolutionHasLoaded || pendingEvolutionRefresh)) {
+        evolutionHasLoaded = true;
+        pendingEvolutionRefresh = false;
+        void evolutionView.refresh({ force: false });
+      }
     }
   }
 }
@@ -2597,7 +3360,7 @@ document.addEventListener('visibilitychange', onVisibilityChange);
 window.addEventListener('pagehide', onPageHide);
 
 // 原生 <dialog> 确认弹窗（带重入防护、焦点归还与 close 事件兜底）
-function confirmAction(title: string, message: string): Promise<boolean> {
+function confirmAction(title: string, message: string, explicitTrigger?: HTMLElement | null): Promise<boolean> {
   const dlg = $('confirm-dialog') as HTMLDialogElement;
   bindDialogFocusReturnClose(dlg);
   if (dlg.open) {
@@ -2607,7 +3370,7 @@ function confirmAction(title: string, message: string): Promise<boolean> {
       dialogReturnFocusMap.set(dlg, existingTrigger);
     }
   } else {
-    captureDialogReturnFocus(dlg);
+    captureDialogReturnFocus(dlg, explicitTrigger);
   }
   $('confirm-title').textContent = title;
   $('confirm-message').textContent = message;
@@ -2907,6 +3670,36 @@ function renderDevServersTableRows(list: ServerRuntimeState[], sidecarReady: boo
       tdSummary.textContent = '-';
     }
 
+    const metaTags = document.createElement('div');
+    metaTags.className = 'srv-meta-tags';
+    const rc = item.config?.readyCheck;
+    if (rc && typeof rc === 'object') {
+      const rcChip = document.createElement('span');
+      rcChip.className = 'srv-meta-chip';
+      rcChip.textContent = rc.type === 'http'
+        ? `就绪探测 HTTP ${rc.path || '/'}`
+        : `就绪探测 日志${rc.pattern ? `(${rc.pattern})` : ''}`;
+      metaTags.appendChild(rcChip);
+    }
+    const ar = item.config?.autoRestart;
+    if (ar && ar.enabled) {
+      const arChip = document.createElement('span');
+      arChip.className = 'srv-meta-chip';
+      const retries = Number(item.autoRestartCount || 0);
+      const maxR = Number(ar.maxRetries || 0);
+      arChip.textContent = `自动重启 ${retries}/${maxR}`;
+      metaTags.appendChild(arChip);
+    }
+    if (item.portOwner && item.portOwner.pid) {
+      const poChip = document.createElement('span');
+      poChip.className = 'srv-meta-chip';
+      poChip.textContent = `占端口 PID ${item.portOwner.pid} (${item.portOwner.processName || '未知'})`;
+      metaTags.appendChild(poChip);
+    }
+    if (metaTags.children.length > 0) {
+      tdSummary.appendChild(metaTags);
+    }
+
     const tdActions = document.createElement('td');
     const actionsWrap = document.createElement('div');
     actionsWrap.className = 'srv-row-actions';
@@ -2950,10 +3743,264 @@ function renderDevServersTableRows(list: ServerRuntimeState[], sidecarReady: boo
     });
 
     actionsWrap.append(btnOpen, btnLogs, btnRestart, btnStop);
+
+    const diagPort = item.actualPort || item.configuredPort;
+    const hasPortConflictHint = Boolean(
+      diagPort &&
+      (item.portOwner ||
+        item.status === 'crashed' ||
+        /端口|EADDRINUSE|占用|port/i.test(item.error || ''))
+    );
+    if (hasPortConflictHint && diagPort) {
+      const btnDiagPort = document.createElement('button');
+      btnDiagPort.type = 'button';
+      btnDiagPort.className = 'btn btn-sm btn-ghost';
+      btnDiagPort.textContent = '排查端口';
+      btnDiagPort.setAttribute('data-srv-action', 'diagnose-port');
+      btnDiagPort.disabled = rowBusy;
+      btnDiagPort.addEventListener('click', () => {
+        void diagnoseAndMaybeKillPortOwner(diagPort, item, btnDiagPort);
+      });
+      actionsWrap.appendChild(btnDiagPort);
+    }
+
     tdActions.appendChild(actionsWrap);
 
     tr.append(thWs, tdName, tdStatus, tdPort, tdSummary, tdActions);
     tbody.appendChild(tr);
+  }
+}
+
+async function diagnoseAndMaybeKillPortOwner(
+  port: number,
+  item: ServerRuntimeState,
+  triggerBtn: HTMLButtonElement
+) {
+  const prevDisabled = triggerBtn.disabled;
+  triggerBtn.disabled = true;
+  setStatus(`正在诊断端口 :${port} 占用进程…`);
+  try {
+    const rawRes = (await options.callHost('servers.findPortOwner', { port })) as
+      | PortOwnerLookupResponse
+      | PortOwnerInfo
+      | null;
+    if (disposed) return;
+    const owner = rawRes && typeof rawRes === 'object' && 'owner' in rawRes
+      ? rawRes.owner
+      : (rawRes as PortOwnerInfo | null);
+    if (!owner || !owner.pid) {
+      setStatus(`端口 :${port} 当前未检测到活跃监听进程，可直接尝试重启`);
+      return;
+    }
+    triggerBtn.disabled = prevDisabled;
+    const cmdText = owner.commandLine || owner.commandSummary || '';
+    const cmdSummary = cmdText ? `\n命令行摘要：${cmdText}` : '';
+    const msg =
+      `检测到端口 :${port} 正被进程占用：\n` +
+      `PID：${owner.pid}\n` +
+      `进程名：${owner.processName || '未知进程'}${cmdSummary}\n\n` +
+      `确认终止该占用进程并重新启动「${item.name}」吗？`;
+    const ok = await confirmAction(`端口 :${port} 占用确认`, msg, triggerBtn);
+    if (disposed || !ok) return;
+
+    triggerBtn.disabled = true;
+    setStatus(`正在清理端口 :${port} 占用进程 PID ${owner.pid}…`);
+    const killRes: any = await options.callHost('servers.killPortOwner', {
+      port,
+      pid: owner.pid,
+      confirmPid: owner.pid,
+      workspaceRoot: item.workspaceRoot,
+      name: item.name,
+      retryStart: true
+    });
+    if (disposed) return;
+    if (killRes && killRes.ok === false) {
+      setStatus(`清理或重启失败：${killRes.error || '请重试'}`, true);
+    } else {
+      setStatus(`已清理占用进程 PID ${owner.pid} 并重试启动 ${item.name}`);
+    }
+    await refreshDevServersStatus({ silent: true });
+  } catch (err: any) {
+    if (!disposed) {
+      setStatus(`端口诊断失败：${err?.message || '请重试'}`, true);
+    }
+  } finally {
+    if (!disposed) {
+      triggerBtn.disabled = prevDisabled;
+    }
+  }
+}
+
+function renderDevServerGroupsSection() {
+  const section = shadowRoot.getElementById('ds-groups-section');
+  const grid = shadowRoot.getElementById('ds-groups-grid');
+  const summaryEl = shadowRoot.getElementById('ds-groups-summary');
+  if (!section || !grid || !summaryEl) return;
+
+  grid.textContent = '';
+  if (currentDevServerGroups.length === 0) {
+    section.setAttribute('hidden', '');
+    summaryEl.textContent = '共 0 组';
+    return;
+  }
+
+  section.removeAttribute('hidden');
+  summaryEl.textContent = `共 ${currentDevServerGroups.length} 组`;
+
+  for (const grp of currentDevServerGroups) {
+    const groupKey = `${grp.workspaceRoot}::${grp.name}`;
+    const card = document.createElement('div');
+    card.className = 'ds-group-card';
+
+    const head = document.createElement('div');
+    head.className = 'ds-group-head';
+    const title = document.createElement('span');
+    title.className = 'ds-group-title';
+    title.textContent = grp.name;
+    const wsBadge = document.createElement('span');
+    wsBadge.className = 'srv-source-tag';
+    wsBadge.textContent = `${grp.workspaceName || grp.workspaceRoot} · ${grp.source === 'private' ? '私密' : 'launch.json'}`;
+    head.append(title, wsBadge);
+
+    const membersWrap = document.createElement('div');
+    membersWrap.className = 'ds-group-members';
+    for (const memberName of grp.members) {
+      const chip = document.createElement('span');
+      chip.className = 'srv-meta-chip';
+      chip.textContent = memberName;
+      membersWrap.appendChild(chip);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'ds-group-actions';
+    const busy = busyGroupKeys.has(groupKey);
+
+    const btnStartGrp = document.createElement('button');
+    btnStartGrp.type = 'button';
+    btnStartGrp.className = 'btn btn-sm btn-accent';
+    btnStartGrp.textContent = '启动组';
+    btnStartGrp.setAttribute('data-group-action', 'start');
+    btnStartGrp.disabled = busy;
+    btnStartGrp.addEventListener('click', () => {
+      void runDevServerGroupAction('start', grp);
+    });
+
+    const btnStopGrp = document.createElement('button');
+    btnStopGrp.type = 'button';
+    btnStopGrp.className = 'btn btn-sm btn-danger';
+    btnStopGrp.textContent = '停止组';
+    btnStopGrp.setAttribute('data-group-action', 'stop');
+    btnStopGrp.disabled = busy;
+    btnStopGrp.addEventListener('click', () => {
+      void runDevServerGroupAction('stop', grp);
+    });
+
+    actions.append(btnStartGrp, btnStopGrp);
+    card.append(head, membersWrap, actions);
+    grid.appendChild(card);
+  }
+}
+
+async function runDevServerGroupAction(action: 'start' | 'stop', grp: DevServerGroupCardModel) {
+  const key = `${grp.workspaceRoot}::${grp.name}`;
+  busyGroupKeys.add(key);
+  renderDevServerGroupsSection();
+  const method = action === 'start' ? 'servers.startGroup' : 'servers.stopGroup';
+  const verb = action === 'start' ? '启动' : '停止';
+  setStatus(`正在${verb}服务组「${grp.name}」…`);
+  try {
+    const res = (await options.callHost(method, {
+      workspaceRoot: grp.workspaceRoot,
+      group: grp.name
+    })) as DevServerGroupStartResult | any;
+    if (disposed) return;
+    if (action === 'start' && res && res.ok === false && res.failed) {
+      setStatus(`服务组「${grp.name}」在 ${res.failed.name} 失败：${res.failed.error}`, true);
+    } else {
+      setStatus(`已${verb}服务组「${grp.name}」`);
+    }
+    await refreshDevServersStatus({ silent: true });
+  } catch (err: any) {
+    if (!disposed) {
+      setStatus(`${verb}服务组失败：${err?.message || '请重试'}`, true);
+    }
+  } finally {
+    busyGroupKeys.delete(key);
+    if (!disposed) renderDevServerGroupsSection();
+  }
+}
+
+function extractGroupSourceName(rawSrc: unknown): string {
+  if (typeof rawSrc === 'string') {
+    return rawSrc.trim() || 'launch.json';
+  }
+  if (rawSrc && typeof rawSrc === 'object' && typeof (rawSrc as any).source === 'string') {
+    return (rawSrc as any).source.trim() || 'launch.json';
+  }
+  return 'launch.json';
+}
+
+function collectGroupsFromPayload(st: DevServersStatusPayload): DevServerGroupCardModel[] {
+  const out: DevServerGroupCardModel[] = [];
+  const rawList = Array.isArray((st as any)?.groups) ? (st as any).groups : [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object' || typeof item.name !== 'string') continue;
+    out.push({
+      workspaceRoot: String(item.workspaceRoot || ''),
+      workspaceName: String(item.workspaceName || item.workspaceRoot || ''),
+      name: item.name,
+      members: Array.isArray(item.members) ? item.members.map(String) : [],
+      source: extractGroupSourceName(item.source)
+    });
+  }
+  return out;
+}
+
+async function syncWorkspaceGroups(runningList: ServerRuntimeState[]) {
+  const rootsMap = new Map<string, string>();
+  for (const item of runningList) {
+    if (item.workspaceRoot && !rootsMap.has(item.workspaceRoot)) {
+      rootsMap.set(item.workspaceRoot, item.workspaceName || item.workspaceRoot);
+    }
+  }
+  for (const ws of lastEvolutionSummary?.observedWorkspaces || []) {
+    if (ws.workspaceRoot && !rootsMap.has(ws.workspaceRoot)) {
+      rootsMap.set(ws.workspaceRoot, ws.name || ws.workspaceRoot);
+    }
+  }
+  if (rootsMap.size === 0) return;
+
+  const seq = ++devServerGroupsSeq;
+  const collected: DevServerGroupCardModel[] = [];
+  for (const [wsRoot, wsName] of rootsMap.entries()) {
+    try {
+      const res: any = await options.callHost('servers.list', {
+        workspaceRoot: wsRoot,
+        includeDetected: false
+      });
+      if (disposed || seq !== devServerGroupsSeq) return;
+      const groupsObj = res?.groups;
+      const groupSources = res?.groupSources || {};
+      if (groupsObj && typeof groupsObj === 'object') {
+        for (const [gName, members] of Object.entries(groupsObj)) {
+          if (Array.isArray(members) && members.length > 0) {
+            collected.push({
+              workspaceRoot: wsRoot,
+              workspaceName: wsName,
+              name: gName,
+              members: members.map(String),
+              source: extractGroupSourceName(groupSources[gName])
+            });
+          }
+        }
+      }
+    } catch {
+      // Fail-Open：单工作区服务组查询失败忽略
+    }
+  }
+  if (!disposed && seq === devServerGroupsSeq) {
+    currentDevServerGroups = collected;
+    renderDevServerGroupsSection();
   }
 }
 
@@ -3034,6 +4081,17 @@ function renderDevServersStatus(st: DevServersStatusPayload) {
     : 'Sidecar 未就绪';
   ($('btn-ds-stop-all') as HTMLButtonElement).disabled = isStoppingAllServers || !st.sidecarReady || activeCount === 0;
   renderDevServersTableRows(list, Boolean(st.sidecarReady));
+
+  const inlineGroups = collectGroupsFromPayload(st);
+  if (inlineGroups.length > 0) {
+    currentDevServerGroups = inlineGroups;
+    renderDevServerGroupsSection();
+  } else {
+    renderDevServerGroupsSection();
+    if (st.sidecarReady && isAppConnected) {
+      void syncWorkspaceGroups(list);
+    }
+  }
 }
 
 function formatIntervalLabel(intervalMs: number): string {
@@ -3403,6 +4461,14 @@ function renderCapabilities(cap: CapabilitiesSnapshot, opts: { preserveDirty?: b
             ? (g.repoHygiene.reviewAttachEnabled ? '仓库卫生双轨拦截' : '仓库卫生仅提交门禁')
             : (g.repoHygiene.reviewAttachEnabled ? '仓库卫生仅审查附带' : '仓库卫生待命'));
         parts.push(rhLabel);
+      }
+      const sfSource = (g as any).safetyFence && typeof (g as any).safetyFence === 'object'
+        ? (g as any).safetyFence
+        : currentSettings?.modules?.quotaGuard?.safetyFence;
+      if (sfSource && typeof sfSource === 'object') {
+        const sfEnabled = sfSource.enabled !== false;
+        const sfMax = Number.isFinite(Number(sfSource.maxForceAskPerTurn)) ? Number(sfSource.maxForceAskPerTurn) : 1;
+        parts.push(sfEnabled ? `事中安全围栏开启（确认上限 ${sfMax}/轮）` : '事中安全围栏关闭');
       }
       flagsEl.textContent = parts.join(' · ');
     }
@@ -4477,6 +5543,221 @@ $('filter-action').addEventListener('change', renderEvents);
 ensureQuotaHistoryView();
 $('btn-refresh').addEventListener('click', () => { void refreshAll({ forceQuota: true }); });
 
+// 顶栏 1 小时静默模式开关
+shadowRoot.getElementById('btn-silent-toggle')?.addEventListener('click', async () => {
+  if (disposed || silentMutating) return;
+  silentMutating = true;
+  renderSilentMode();
+  try {
+    const method = currentSilentMode.active ? 'silent.clear' : 'silent.enable';
+    const params = currentSilentMode.active ? {} : { durationMs: 3600000 };
+    const next = (await options.callHost(method, params)) as SilentModeState | null;
+    if (disposed) return;
+    if (next && typeof next === 'object') {
+      renderSilentMode(next);
+    } else {
+      renderSilentMode({
+        active: !currentSilentMode.active,
+        untilMs: !currentSilentMode.active ? Date.now() + 3600000 : 0,
+        setAt: Date.now(),
+        remainingMs: !currentSilentMode.active ? 3600000 : 0
+      });
+    }
+    setStatus(currentSilentMode.active ? '已开启 1 小时全局静默' : '已取消全局静默');
+  } catch (err: any) {
+    if (!disposed) {
+      setStatus(`切换静默状态失败：${err?.message || '请重试'}`, true);
+    }
+  } finally {
+    silentMutating = false;
+    if (!disposed) renderSilentMode();
+  }
+});
+
+// 用量洞察与额度周期导出
+shadowRoot.getElementById('btn-insights-export-csv')?.addEventListener('click', () => {
+  void exportInsightsData('csv');
+});
+shadowRoot.getElementById('btn-insights-export-json')?.addEventListener('click', () => {
+  void exportInsightsData('json');
+});
+shadowRoot.getElementById('btn-quota-export-csv')?.addEventListener('click', () => {
+  void exportQuotaHistoryData('csv');
+});
+shadowRoot.getElementById('btn-quota-export-json')?.addEventListener('click', () => {
+  void exportQuotaHistoryData('json');
+});
+
+// 设置中心跨组实时搜索、清除与运维工具条
+const settingsSearchInput = shadowRoot.getElementById('settings-search-input') as HTMLInputElement | null;
+if (settingsSearchInput) {
+  settingsSearchInput.addEventListener('input', () => {
+    applySettingsSearchFilter(settingsSearchInput.value);
+  });
+}
+shadowRoot.getElementById('btn-settings-search-clear')?.addEventListener('click', () => {
+  clearSettingsSearch({ focusInput: true });
+});
+shadowRoot.getElementById('btn-settings-search-rescue-clear')?.addEventListener('click', () => {
+  clearSettingsSearch({ focusInput: true });
+});
+
+shadowRoot.getElementById('btn-request-notification-perm')?.addEventListener('click', async () => {
+  if (typeof Notification === 'undefined' || typeof Notification.requestPermission !== 'function') {
+    renderNotificationPermissionChip();
+    setStatus('当前运行环境不支持系统桌面通知权限申请', true);
+    return;
+  }
+  try {
+    const res = await Notification.requestPermission();
+    if (disposed) return;
+    renderNotificationPermissionChip();
+    if (res === 'granted') {
+      setStatus('已获取系统桌面通知权限');
+    } else if (res === 'denied') {
+      setStatus('系统桌面通知权限已被拒绝，请在浏览器或宿主设置中允许', true);
+    } else {
+      setStatus('尚未完成通知权限授权');
+    }
+  } catch (err: any) {
+    if (!disposed) {
+      renderNotificationPermissionChip();
+      setStatus(`申请通知权限失败：${err?.message || '未知错误'}`, true);
+    }
+  }
+});
+
+shadowRoot.getElementById('btn-refresh-model-catalog')?.addEventListener('click', async () => {
+  const btn = shadowRoot.getElementById('btn-refresh-model-catalog') as HTMLButtonElement | null;
+  if (btn) {
+    btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
+  }
+  setStatus('正在刷新模型目录…');
+  try {
+    const res: any = await options.callHost('panel.refreshModelCatalog', {});
+    if (disposed) return;
+    const cat = res?.catalog || res;
+    if (cat && Array.isArray(cat.models)) {
+      currentCatalog = cat;
+      renderModelCatalogMeta();
+      if (currentSettings) renderSettings(currentSettings);
+    }
+    setStatus('已刷新模型目录');
+  } catch (err: any) {
+    if (!disposed) {
+      setStatus(`刷新模型目录失败：${err?.message || '请重试'}`, true);
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.removeAttribute('aria-busy');
+    }
+  }
+});
+
+shadowRoot.getElementById('btn-export-settings')?.addEventListener('click', () => {
+  const payload = currentSettings || collectPatchFromForm();
+  const stamp = new Date().toISOString().slice(0, 10);
+  const content = JSON.stringify(payload, null, 2);
+  const triggered = triggerClientFileDownload(`tiangong-settings-${stamp}.json`, 'application/json;charset=utf-8', content);
+  setStatus(triggered ? `已导出配置 JSON（tiangong-settings-${stamp}.json）` : '已准备配置 JSON 导出内容');
+});
+
+const importFileInput = shadowRoot.getElementById('import-settings-file') as HTMLInputElement | null;
+shadowRoot.getElementById('btn-import-settings')?.addEventListener('click', () => {
+  if (!importFileInput) return;
+  importFileInput.value = '';
+  importFileInput.click();
+});
+importFileInput?.addEventListener('change', async () => {
+  const file = importFileInput.files?.[0];
+  if (!file) return;
+  try {
+    const rawText = await file.text();
+    if (disposed) return;
+    let parsed: any;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      setStatus('导入失败：所选文件不是合法的 JSON 格式', true);
+      return;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      setStatus('导入失败：配置文件顶层必须为 JSON 对象', true);
+      return;
+    }
+    const verLabel = parsed.schemaVersion ? `Schema v${parsed.schemaVersion}` : '兼容配置';
+    const ok = await confirmAction(
+      '确认导入并覆盖配置',
+      `即将导入文件「${file.name || 'settings.json'}」（${verLabel}）并覆盖当前天工全部设置项。确定执行覆盖导入吗？`
+    );
+    if (disposed || !ok) return;
+    cancelPendingSaveTimer();
+    stateEpoch += 1;
+    const importEpoch = stateEpoch;
+    setStatus('正在校验并导入配置…');
+    pendingSaveChain = pendingSaveChain.then(async () => {
+      if (disposed || importEpoch !== stateEpoch) return;
+      try {
+        const res: any = await options.callHost('panel.importSettings', {
+          settings: parsed,
+          settingsJson: rawText,
+          confirmOverwrite: true
+        });
+        if (disposed || importEpoch !== stateEpoch) return;
+        if (res?.settings) {
+          renderSettings(res.settings);
+        }
+        capabilitiesDirty = true;
+        setStatus('已导入并应用新配置');
+      } catch (err: any) {
+        if (!disposed && importEpoch === stateEpoch) {
+          setStatus(`导入配置失败：${err?.message || '请检查文件内容'}`, true);
+        }
+      }
+    });
+    await pendingSaveChain;
+  } catch (err: any) {
+    if (!disposed) {
+      setStatus(`导入配置失败：${err?.message || '请检查文件内容'}`, true);
+    }
+  }
+});
+
+shadowRoot.getElementById('btn-export-diagnostics')?.addEventListener('click', async () => {
+  const btn = shadowRoot.getElementById('btn-export-diagnostics') as HTMLButtonElement | null;
+  if (btn) {
+    btn.disabled = true;
+    btn.setAttribute('aria-busy', 'true');
+  }
+  setStatus('正在生成脱敏诊断包…');
+  try {
+    const res = (await options.callHost('panel.exportDiagnostics', {})) as DiagnosticsExportResponse | null;
+    if (disposed) return;
+    const payload = res?.diagnostics || res;
+    if (!payload) throw new Error('服务端未返回诊断包数据');
+    const stamp = new Date().toISOString().slice(0, 10);
+    const fileName = res?.fileName || `tiangong-diagnostics-${stamp}.json`;
+    const triggered = triggerClientFileDownload(
+      fileName,
+      'application/json;charset=utf-8',
+      JSON.stringify(payload, null, 2)
+    );
+    const suffix = res?.filePath ? `（已同时落盘：${res.filePath}）` : '';
+    setStatus(triggered ? `已导出脱敏诊断包 ${fileName}${suffix}` : `已生成脱敏诊断包 ${fileName}${suffix}`);
+  } catch (err: any) {
+    if (!disposed) {
+      setStatus(`导出脱敏诊断包失败：${err?.message || '请重试'}`, true);
+    }
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.removeAttribute('aria-busy');
+    }
+  }
+});
+
 $('btn-reset-defaults').addEventListener('click', async () => {
   const ok = await confirmAction('恢复默认配置', '确定将天工全部额度守卫、上下文洞察与服务器管理配置恢复为推荐默认值吗？');
   if (disposed || !ok) return;
@@ -4652,6 +5933,12 @@ async function boot() {
       startActiveRuntimePolling();
     } else if (currentActiveTab === 'guard' && currentGuardSubtab === 'capabilities') {
       void refreshCapabilities({ silent: true });
+    } else if (currentActiveTab === 'evolution') {
+      ensureEvolutionMounted();
+      if (evolutionView && !evolutionHasLoaded) {
+        evolutionHasLoaded = true;
+        void evolutionView.refresh({ force: false });
+      }
     }
   } catch (err: any) {
     if (!disposed) {
@@ -4689,6 +5976,15 @@ function unmount() {
   disposed = true;
   isAppConnected = false;
   stopDevServersPolling();
+  stopSilentCountdownTimer();
+  if (evolutionView) {
+    try {
+      evolutionView.unmount();
+    } catch {
+      // 忽略演进视图卸载异常
+    }
+    evolutionView = null;
+  }
   if (insightsView) {
     try {
       insightsView.unmount();
@@ -4743,7 +6039,13 @@ function hasOpenDialog(): boolean {
   const confirmDlg = shadowRoot.getElementById('confirm-dialog') as HTMLDialogElement | null;
   const logsDlg = shadowRoot.getElementById('server-logs-dialog') as HTMLDialogElement | null;
   const docDlg = shadowRoot.getElementById('doc-preview-dialog') as HTMLDialogElement | null;
-  return Boolean(confirmDlg?.open || logsDlg?.open || docDlg?.open || localReleaseNotesModal?.isOpen());
+  return Boolean(
+    confirmDlg?.open ||
+    logsDlg?.open ||
+    docDlg?.open ||
+    localReleaseNotesModal?.isOpen() ||
+    evolutionView?.hasOpenDialog()
+  );
 }
 
 return {
@@ -4771,6 +6073,42 @@ return {
   updateUpdateState: (updateState: any) => {
     if (!disposed && updateState) {
       renderUpdateState(updateState, '', false);
+    }
+  },
+  updateSilentMode: (silentMode: SilentModeState | null) => {
+    if (!disposed && silentMode) {
+      renderSilentMode(silentMode);
+    }
+  },
+  handleReminder: (payload: ReminderPayload | null) => {
+    if (!disposed && payload) {
+      setStatus(payload.title || payload.message || '收到会话缓存轻提醒');
+    }
+  },
+  handleReminderCleared: () => {
+    // 面板仅保留静默状态同步，不主动弹窗打扰
+  },
+  notifyEvolutionUpdated: (payload?: unknown) => {
+    if (disposed) return;
+    const candidate = payload && typeof payload === 'object' && 'summary' in (payload as Record<string, unknown>)
+      ? (payload as Record<string, unknown>).summary
+      : payload;
+    if (candidate && typeof candidate === 'object' && 'inboxByStatus' in (candidate as Record<string, unknown>)) {
+      lastEvolutionSummary = candidate as EvolutionSummaryPayload;
+      updateEvolutionBadge(lastEvolutionSummary.inboxByStatus?.pending ?? 0);
+    }
+    if (evolutionView) {
+      evolutionView.notifyEvolutionUpdated(payload);
+    } else {
+      pendingEvolutionRefresh = true;
+    }
+  },
+  notifyPolicyUpdated: (payload?: unknown) => {
+    if (disposed) return;
+    if (evolutionView) {
+      evolutionView.notifyPolicyUpdated(payload);
+    } else {
+      pendingEvolutionRefresh = true;
     }
   },
   notifyInsightsUpdated,

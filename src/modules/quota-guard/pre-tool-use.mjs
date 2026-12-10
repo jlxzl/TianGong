@@ -28,6 +28,7 @@ import { evaluateBlueprintPreToolSpawnGate } from './blueprint-guard.mjs';
 import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
 import { evaluateRelayPreToolSpawnGate } from './relay-guard.mjs';
 import { evaluateRepoHygieneCommitGate } from './repo-hygiene-guard.mjs';
+import { evaluateSafetyFence } from './safety-fence.mjs';
 import {
   buildThirdPartyWindDownReason,
   formatRoleTableText,
@@ -35,7 +36,10 @@ import {
   getCustomSubagentTypes,
   hasEscapeHatch,
   inferRoleMatchByName,
+  isSilentActive,
   recordCustomSubagentType,
+  resolveEffectiveHookCtx,
+  runWithSilentProbeDataDir,
   shouldUseMultiAgentQuotaThresholds
 } from './helpers.mjs';
 
@@ -356,8 +360,25 @@ function handleSwarmAdd(payload, args, ctx) {
   };
 
   // 规则 5.5：Swarm 5 段全链路蓝图前置门禁（缺蓝图 / 待确认 / Wave 0 未冻结 / 同波 writeScopes 碰撞拦截，逃生口 #skip-plan）
-  const blueprintDeny = evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHierarchy });
-  if (blueprintDeny) return blueprintDeny;
+  if (isSilentActive(now, { dataDir })) {
+    const bpProbe = runWithSilentProbeDataDir(ctx, payload.conversationId, (probeCtx) =>
+      evaluateBlueprintPreToolSpawnGate(payload, args, probeCtx, { getHierarchy })
+    );
+    if (bpProbe?.result) {
+      appendEvent({
+        ts: now,
+        event: 'PreToolUse',
+        rule: bpProbe.events?.[0]?.rule || 'require_swarm_blueprint',
+        action: 'silent_skip',
+        conversationId: payload.conversationId,
+        target: bpProbe.events?.[0]?.target || `swarm.add(${workerName || 'unnamed'})`,
+        reason: '临时静默期内已跳过 Swarm 蓝图前置门禁'
+      }, { dataDir });
+    }
+  } else {
+    const blueprintDeny = evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHierarchy });
+    if (blueprintDeny) return blueprintDeny;
+  }
 
   // 规则 5.6：多阶段自动接力换棒硬闸（上阶段已收口且会话已越换棒红线时，拦截老会话硬扛开下一阶段，逃生口 #skip-relay）
   const relaySpawnDeny = evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy });
@@ -515,7 +536,8 @@ function handleRunWorkflow(payload, args, ctx) {
 }
 
 export function handlePreToolUse(payload, ctx) {
-  const { settings } = ctx;
+  const effectiveCtx = resolveEffectiveHookCtx(payload, ctx);
+  const { settings } = effectiveCtx;
   const qg = settings?.modules?.quotaGuard;
   if (!settings?.enabled || !qg?.enabled) return {};
 
@@ -526,23 +548,25 @@ export function handlePreToolUse(payload, ctx) {
 
   if (toolName === 'swarm') {
     const action = String(args.action || '').trim().toLowerCase();
-    if (action === 'model') return handleSwarmModelSwitch(payload, args, ctx);
-    if (action === 'add') return handleSwarmAdd(payload, args, ctx);
+    if (action === 'model') return handleSwarmModelSwitch(payload, args, effectiveCtx);
+    if (action === 'add') return handleSwarmAdd(payload, args, effectiveCtx);
     return {};
   }
 
   if (toolName === 'invoke_subagent') {
-    return handleInvokeSubagent(payload, args, ctx);
+    return handleInvokeSubagent(payload, args, effectiveCtx);
   }
 
   if (toolName === 'run_workflow') {
-    return handleRunWorkflow(payload, args, ctx);
+    return handleRunWorkflow(payload, args, effectiveCtx);
   }
 
   if (toolName === 'run_command') {
+    const fenceDecision = evaluateSafetyFence(payload, args, effectiveCtx);
+    if (fenceDecision) return fenceDecision;
     const cmdText = String(args.CommandLine ?? args.command ?? args.cmd ?? '');
     if (!isGitCommitCommand(cmdText)) return {};
-    const { dataDir, appDataDir, now } = ctx;
+    const { dataDir, appDataDir, now } = effectiveCtx;
     const conversationId = String(payload.conversationId || '');
     let cachedHierarchy = null;
     const getHierarchy = () => {
@@ -562,9 +586,42 @@ export function handlePreToolUse(payload, ctx) {
       }
       return cachedChildren;
     };
-    const hygieneDeny = evaluateRepoHygieneCommitGate(payload, args, ctx, { getHierarchy });
+
+    if (isSilentActive(now, { dataDir })) {
+      const hygieneProbe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) =>
+        evaluateRepoHygieneCommitGate(payload, args, probeCtx, { getHierarchy })
+      );
+      if (hygieneProbe?.result) {
+        appendEvent({
+          ts: now,
+          event: 'PreToolUse',
+          rule: hygieneProbe.events?.[0]?.rule || 'repo_hygiene_before_commit',
+          action: 'silent_skip',
+          conversationId,
+          target: hygieneProbe.events?.[0]?.target || 'git commit',
+          reason: '临时静默期内已跳过提交前仓库卫生门禁'
+        }, { dataDir });
+      }
+      const commitProbe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) =>
+        evaluateDailyReviewCommitGate(payload, args, probeCtx, { getHierarchy, getChildren })
+      );
+      if (commitProbe?.result) {
+        appendEvent({
+          ts: now,
+          event: 'PreToolUse',
+          rule: commitProbe.events?.[0]?.rule || 'daily_review_before_commit',
+          action: 'silent_skip',
+          conversationId,
+          target: commitProbe.events?.[0]?.target || 'git commit',
+          reason: '临时静默期内已跳过提交前日常代码审查门禁'
+        }, { dataDir });
+      }
+      return {};
+    }
+
+    const hygieneDeny = evaluateRepoHygieneCommitGate(payload, args, effectiveCtx, { getHierarchy });
     if (hygieneDeny) return hygieneDeny;
-    const commitDeny = evaluateDailyReviewCommitGate(payload, args, ctx, { getHierarchy, getChildren });
+    const commitDeny = evaluateDailyReviewCommitGate(payload, args, effectiveCtx, { getHierarchy, getChildren });
     if (commitDeny) return commitDeny;
     return {};
   }

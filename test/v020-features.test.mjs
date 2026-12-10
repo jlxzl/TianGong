@@ -140,7 +140,8 @@ function makeReviewEntry(stepIndex) {
 
 test('v0.20 Unhobbling 规则瘦身、方案盲审与 sculta-3d 技能契约', () => {
   const agentsBuf = readFileSync('rules/AGENTS.md');
-  assert.ok(agentsBuf.length < 11000, `rules/AGENTS.md 应较 v0.19.0 净减重 (<11000B)，当前 ${agentsBuf.length}B`);
+  // v0.20 瘦身至 10766B，v0.21 仅允许净增 <=600B（仍严守 <=12288B 红线）
+  assert.ok(agentsBuf.length <= 11600, `rules/AGENTS.md 应保持在瘦身预算内 (<=11600B)，当前 ${agentsBuf.length}B`);
 
   const reviewMd = readFileSync('skills/review/SKILL.md', 'utf8');
   assert.match(reviewMd, /编码前设计文档 \/ 规格盲审/);

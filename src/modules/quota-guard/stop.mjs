@@ -19,14 +19,22 @@ import {
 } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
-import { getCustomSubagentTypes, hasEscapeHatch, isConversationInWindDown } from './helpers.mjs';
+import {
+  getCustomSubagentTypes,
+  hasEscapeHatch,
+  isConversationInWindDown,
+  isSilentActive,
+  resolveEffectiveHookCtx,
+  runWithSilentProbeDataDir
+} from './helpers.mjs';
 import { evaluateBlueprintStopGate } from './blueprint-guard.mjs';
 import { evaluateDailyReviewStopGate } from './daily-review-guard.mjs';
 import { evaluateLiveVerificationStopGate } from './live-verification-guard.mjs';
 import { evaluateRelayStopGate } from './relay-guard.mjs';
 
 export function handleStop(payload, ctx) {
-  const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = ctx;
+  const effectiveCtx = resolveEffectiveHookCtx(payload, ctx);
+  const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = effectiveCtx;
   const qg = settings?.modules?.quotaGuard;
   if (!settings?.enabled || !qg?.enabled) return {};
 
@@ -91,17 +99,38 @@ export function handleStop(payload, ctx) {
     return cachedSwarmChildren;
   };
 
+  const silentActive = isSilentActive(now, { dataDir });
+  let silentSkippedGate = false;
+
   // 门禁 0：活跃 5 段蓝图精准闭环门禁（若已绑定工程蓝图且当前 Phase 缺 review / verify / land 时优先精准提醒 1 次）
   if (blueprintGateEnabled) {
     const children = getChildren();
     if ((children.runningNonMonitorWorkers || []).length === 0) {
-      const bpStop = evaluateBlueprintStopGate(payload, ctx, { getHierarchy });
-      if (bpStop) return bpStop;
+      if (silentActive) {
+        const probe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) =>
+          evaluateBlueprintStopGate(payload, probeCtx, { getHierarchy })
+        );
+        if (probe?.result) {
+          appendEvent({
+            ts: now,
+            event: 'Stop',
+            rule: probe.events?.[0]?.rule || 'stop_blueprint_incomplete',
+            action: 'silent_skip',
+            conversationId,
+            target: probe.events?.[0]?.target || '蓝图闭环门禁',
+            reason: '临时静默期内已跳过 Stop 蓝图闭环门禁'
+          }, { dataDir });
+          silentSkippedGate = true;
+        }
+      } else {
+        const bpStop = evaluateBlueprintStopGate(payload, effectiveCtx, { getHierarchy });
+        if (bpStop) return bpStop;
+      }
     }
   }
 
   // 门禁 1：Swarm 未审查防偷懒兜底（自动豁免已登记的纯调研 research 蓝图，或工程蓝图当前阶段 review 已明确 completed/skipped）
-  if (reviewGateEnabled && !hasEscapeHatch(lastUserInput, '#skip-review')) {
+  if (!silentSkippedGate && reviewGateEnabled && !hasEscapeHatch(lastUserInput, '#skip-review')) {
     let exemptedByBlueprint = false;
     const wsHint = resolveWorkspaceHintFromPayload(payload);
     const bpBinding = getBlueprintBinding(conversationId, { dataDir, now });
@@ -162,51 +191,100 @@ export function handleStop(payload, ctx) {
       const batchId = children.latestNonMonitorId || 'default';
       const dedupeKey = `${conversationId}::stopReviewGate::${batchId}`;
       if (!hasStateKey(dedupeKey, { dataDir, now })) {
-        markStateKey(dedupeKey, { workers: children.allWorkers.length, batchId }, { dataDir, now });
-        const reason = [
-          '【天工审改闭环门禁】检测到本 Swarm 会话已派出实施 worker，但尚未派出独立代码审查员（名称含 review 或 audit）。',
-          '请按天工编排协议补充 1 名独立只读代码审查员 + Fixer 完成审改 LOOP；若本次确属纯调研或零代码改动，请向用户简要说明原因后即可正常结束（或在消息中附带 #skip-review）。'
-        ].join('\n');
+        if (silentActive) {
+          appendEvent({
+            ts: now,
+            event: 'Stop',
+            rule: 'stop_require_review_loop',
+            action: 'silent_skip',
+            conversationId,
+            target: `Swarm (${children.allWorkers.length} workers, 0 reviewers)`,
+            reason: '临时静默期内已跳过 Stop Swarm 审改闭环门禁'
+          }, { dataDir });
+          silentSkippedGate = true;
+        } else {
+          markStateKey(dedupeKey, { workers: children.allWorkers.length, batchId }, { dataDir, now });
+          const reason = [
+            '【天工审改闭环门禁】检测到本 Swarm 会话已派出实施 worker，但尚未派出独立代码审查员（名称含 review 或 audit）。',
+            '请按天工编排协议补充 1 名独立只读代码审查员 + Fixer 完成审改 LOOP；若本次确属纯调研或零代码改动，请向用户简要说明原因后即可正常结束（或在消息中附带 #skip-review）。'
+          ].join('\n');
 
-        appendEvent({
-          ts: now,
-          event: 'Stop',
-          rule: 'stop_require_review_loop',
-          action: 'continue',
-          conversationId,
-          target: `Swarm (${children.allWorkers.length} workers, 0 reviewers)`,
-          reason: '检测到实施 worker 未经独立审查即拟收尾，已触发一次提醒'
-        }, { dataDir });
+          appendEvent({
+            ts: now,
+            event: 'Stop',
+            rule: 'stop_require_review_loop',
+            action: 'continue',
+            conversationId,
+            target: `Swarm (${children.allWorkers.length} workers, 0 reviewers)`,
+            reason: '检测到实施 worker 未经独立审查即拟收尾，已触发一次提醒'
+          }, { dataDir });
 
-        return {
-          decision: 'continue',
-          reason
-        };
+          return {
+            decision: 'continue',
+            reason
+          };
+        }
       }
     }
   }
 
   // 门禁 1.5：日常非 Swarm 中大型实质改动独立审查兜底（自动避让活跃 Swarm 会话与在途 worker）
-  if (dailyReviewGateEnabled) {
+  if (!silentSkippedGate && dailyReviewGateEnabled) {
     const children = getChildren();
     if ((children.runningNonMonitorWorkers || []).length === 0) {
-      const dailyReviewStop = evaluateDailyReviewStopGate(payload, ctx, { getHierarchy, getChildren });
-      if (dailyReviewStop) return dailyReviewStop;
+      if (silentActive) {
+        const probe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) =>
+          evaluateDailyReviewStopGate(payload, probeCtx, { getHierarchy, getChildren })
+        );
+        if (probe?.result) {
+          appendEvent({
+            ts: now,
+            event: 'Stop',
+            rule: probe.events?.[0]?.rule || 'stop_require_daily_review',
+            action: 'silent_skip',
+            conversationId,
+            target: probe.events?.[0]?.target || '日常代码审查',
+            reason: '临时静默期内已跳过 Stop 日常代码审查门禁'
+          }, { dataDir });
+          silentSkippedGate = true;
+        }
+      } else {
+        const dailyReviewStop = evaluateDailyReviewStopGate(payload, effectiveCtx, { getHierarchy, getChildren });
+        if (dailyReviewStop) return dailyReviewStop;
+      }
     }
   }
 
   // 门禁 2：实机流程验证防偷懒兜底（修改实质源码后未运行或仅跑构建/单测时提醒 1 次；若有在途业务 worker 正在运行则避让）
-  if (liveVerifyGateEnabled) {
+  if (!silentSkippedGate && liveVerifyGateEnabled) {
     const children = getChildren();
     if ((children.runningNonMonitorWorkers || []).length === 0) {
-      const liveStop = evaluateLiveVerificationStopGate(payload, ctx, { getHierarchy });
-      if (liveStop) return liveStop;
+      if (silentActive) {
+        const probe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) =>
+          evaluateLiveVerificationStopGate(payload, probeCtx, { getHierarchy })
+        );
+        if (probe?.result) {
+          appendEvent({
+            ts: now,
+            event: 'Stop',
+            rule: probe.events?.[0]?.rule || 'stop_require_live_verification',
+            action: 'silent_skip',
+            conversationId,
+            target: probe.events?.[0]?.target || '实机流程验证',
+            reason: '临时静默期内已跳过 Stop 实机流程验证门禁'
+          }, { dataDir });
+          silentSkippedGate = true;
+        }
+      } else {
+        const liveStop = evaluateLiveVerificationStopGate(payload, effectiveCtx, { getHierarchy });
+        if (liveStop) return liveStop;
+      }
     }
   }
 
-  // 门禁 3：长任务阶段接力防忘拉兜底（仅对显式绑定接力的会话生效）
+  // 门禁 3：长任务阶段接力防忘拉兜底（仅对显式绑定接力的会话生效；接力红线不受静默影响）
   if (relayGateEnabled) {
-    const relayStop = evaluateRelayStopGate(payload, ctx, { getHierarchy });
+    const relayStop = evaluateRelayStopGate(payload, effectiveCtx, { getHierarchy });
     if (relayStop) return relayStop;
   }
 

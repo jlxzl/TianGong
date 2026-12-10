@@ -13,7 +13,7 @@ import {
 } from '../src/core/cache-monitor.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import { setRuntimePricingRates } from '../src/core/models.mjs';
-import { scanPrefixFingerprintsOnce } from '../src/core/prefix-fingerprint.mjs';
+import { classifyCacheDrop, scanPrefixFingerprintsOnce } from '../src/core/prefix-fingerprint.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
 
 function createMonitorEnv() {
@@ -192,21 +192,15 @@ test('cache-monitor: 精准区分长闲置/重启/压缩失效 与 同模型短�
     assert.equal(res.stats.summary24h.unexpectedDrops, 1);
     assert.ok(res.stats.summary24h.unexpectedWasteUsd > 0.2);
 
-    const events = readEvents({ dataDir: env.dataDir });
-    assert.equal(events.length, 1);
-    assert.equal(events[0].id, 'cache-drop-conv-une-2');
-    assert.equal(events[0].event, 'CacheMonitor');
-    assert.equal(events[0].rule, 'cache_unexpected_drop');
-    assert.equal(events[0].action, 'anomaly');
-    assert.equal(events[0].estimatedSavedUsd, 0, '缓存掉0损耗绝不能计入节省额');
-    assert.match(events[0].target, /Gemini 4 Neon \(XHigh\).*91K ctx/);
-    assert.match(events[0].reason, /2\.5 分钟/);
+    // A1 分流：upstream_eviction 计入 cache-stats.json 但不再写入 events.jsonl 降噪
+    const events = readEvents({ dataDir: env.dataDir, event: 'CacheMonitor' });
+    assert.equal(events.length, 0);
 
-    // 再次扫描不得重复写事件或重复累计
+    // 再次扫描不得重复累计
     const resAgain = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 500 });
     assert.equal(resAgain.newUnexpectedDrops, 0);
     assert.equal(resAgain.stats.summary24h.unexpectedDrops, 1);
-    assert.equal(readEvents({ dataDir: env.dataDir }).length, 1);
+    assert.equal(readEvents({ dataDir: env.dataDir, event: 'CacheMonitor' }).length, 0);
   } finally {
     env.cleanup();
   }
@@ -354,18 +348,28 @@ test('cache-monitor R1 回归: M1 WAL 增量水位不漏扫、旧状态不误重
       ]);
     }
 
-    const dropScan = scanCacheTelemetryOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    const dropAttributions = [];
+    const dropScan = scanCacheTelemetryOnce({
+      dataDir: env.dataDir,
+      appDataDir: env.appDataDir,
+      now,
+      classifyDrop(args) {
+        const res = classifyCacheDrop(args);
+        dropAttributions.push({ detail: res.detail, cause: res.cause, changedFiles: res.changedFiles });
+        return res;
+      }
+    });
     assert.equal(dropScan.ok, true);
     assert.equal(dropScan.newUnexpectedDrops, 2);
     assert.equal(dropScan.stats.summary24h.idleOrRestartDrops, 1);
-    const events = readEvents({ dataDir: env.dataDir, event: 'CacheMonitor' });
-    const evWsB = events.find((e) => e.conversationId === 'conv-wsb-drop');
-    const evRemote = events.find((e) => e.conversationId === 'conv-remote-drop');
-    const evWsA = events.find((e) => e.conversationId === 'conv-wsa-drop');
-    assert.ok(evWsB && evRemote);
-    assert.equal(evWsA, undefined, 'conv-wsa-drop 归因为 prefix_rule_changed，不得再发 cache_unexpected_drop 异常');
-    assert.doesNotMatch(evWsB.reason, /<workspace>\/AGENTS\.md/);
-    assert.doesNotMatch(evRemote.reason, /<workspace>\/AGENTS\.md/);
+    assert.equal(dropScan.stats.summary24h.unexpectedDrops, 2);
+    assert.equal(readEvents({ dataDir: env.dataDir, event: 'CacheMonitor' }).length, 0);
+    const upstreamAttrs = dropAttributions.filter((a) => a.cause === 'upstream_eviction');
+    assert.equal(upstreamAttrs.length, 2);
+    for (const a of upstreamAttrs) {
+      assert.doesNotMatch(a.detail, /<workspace>\/AGENTS\.md/);
+    }
+    assert.equal(dropAttributions.filter((a) => a.cause === 'prefix_rule_changed').length, 1);
   } finally {
     try { liveDb?.close(); } catch { /* noop */ }
     env.cleanup();
@@ -443,8 +447,7 @@ test('cache-monitor: 统一口径豁免前缀与图片归因，并按 rowTs 本�
     assert.equal(stdBucket.unexpectedWasteUsd, 0.57);
 
     const events = readEvents({ dataDir: env.dataDir, event: 'CacheMonitor' });
-    assert.equal(events.length, 1, '24h 内仅 conv-std-day 写入异常事件');
-    assert.equal(events[0].conversationId, 'conv-std-day');
+    assert.equal(events.length, 0, 'A1 分流后 upstream_eviction 不再写入 events.jsonl，统计口径仍保留在 cache-stats.json');
   } finally {
     setRuntimePricingRates(null);
     env.cleanup();

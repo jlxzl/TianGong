@@ -34,7 +34,7 @@ import {
   wrapUntrustedContent
 } from '../core/untrusted-fence.mjs';
 
-export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.20.0';
+export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.21.0';
 const AGENT_TOOLS_DISABLED_MESSAGE = '天工服务器管理 Agent 协同工具当前未开启，请在左侧栏天工面板中启用。';
 const DEFAULT_LOG_BODY_MAX_CHARS = 6000;
 const DEFAULT_LOG_LINE_MAX_CHARS = 320;
@@ -172,6 +172,21 @@ export function formatDevServerListSummary(payload, opts = {}) {
     });
     const extra = otherRunning.length > maxOther ? `（其余 ${otherRunning.length - maxOther} 项已省略）` : '';
     lines.push(`其他工作区运行中（${otherRunning.length}）：${shown.join('、')}${extra}`);
+  }
+
+  const rawGroups = payload?.groups && typeof payload.groups === 'object' && !Array.isArray(payload.groups)
+    ? payload.groups
+    : {};
+  const groupEntries = Object.entries(rawGroups).filter(
+    ([gName, members]) => gName && Array.isArray(members) && members.length > 0
+  );
+  if (groupEntries.length > 0) {
+    const formattedGroups = groupEntries.map(([gName, members]) => {
+      const safeGroup = sanitizeTerminalText(gName, { singleLine: true });
+      const safeMembers = members.map((m) => sanitizeTerminalText(m, { singleLine: true })).join(',');
+      return `${safeGroup}[${safeMembers}]`;
+    });
+    lines.push(`服务组（${groupEntries.length}）：${formattedGroups.join('；')}`);
   }
 
   return lines.join('\n');
@@ -342,6 +357,7 @@ export function createTianGongMcpServer(options = {}) {
               servers: [],
               detected: [],
               otherRunning: [],
+              groups: {},
               code: 'SIDECAR_UNAVAILABLE',
               error: message
             }
@@ -352,12 +368,17 @@ export function createTianGongMcpServer(options = {}) {
 
       const data = res.data && typeof res.data === 'object' ? res.data : {};
       const servers = Array.isArray(data.servers) ? data.servers : [];
+      const groups = data.groups && typeof data.groups === 'object' && !Array.isArray(data.groups)
+        ? data.groups
+        : {};
       const payload = {
         workspaceRoot: data.workspaceRoot || args.workspaceRoot,
         sidecarReady: true,
         servers,
         detected: Array.isArray(data.detected) ? data.detected : [],
         otherRunning: Array.isArray(data.otherRunning) ? data.otherRunning : [],
+        groups,
+        ...(data.groupSources && typeof data.groupSources === 'object' ? { groupSources: data.groupSources } : {}),
         alertServersCount: servers.filter((s) => s?.status === 'crashed' || Boolean(s?.error)).length
       };
       return {
@@ -386,7 +407,21 @@ export function createTianGongMcpServer(options = {}) {
           autoPort: z.boolean().optional(),
           env: z.record(z.string()).optional(),
           url: z.string().optional(),
-          autoVerify: z.boolean().optional()
+          autoVerify: z.boolean().optional(),
+          dependsOn: z.array(z.string().min(1)).max(16).optional(),
+          readyCheck: z.object({
+            type: z.enum(['http', 'logRegex']),
+            path: z.string().min(1).max(256).optional(),
+            expectStatus: z.array(z.number().int().min(100).max(599)).length(2).optional(),
+            pattern: z.string().min(1).max(256).optional(),
+            timeoutSec: z.number().int().min(1).max(120).optional()
+          }).optional(),
+          autoRestart: z.object({
+            enabled: z.boolean(),
+            maxRetries: z.number().int().min(0).max(10).optional(),
+            backoffMs: z.number().int().min(100).max(60000).optional(),
+            maxBackoffMs: z.number().int().min(500).max(300000).optional()
+          }).optional()
         }).optional()
       }
     },
@@ -461,10 +496,11 @@ export function createTianGongMcpServer(options = {}) {
     'dev_server_start',
     {
       title: '启动开发服务器',
-      description: '按已配置的服务名称启动或重启本地开发服务器，并与概览面板同步运行态与实时日志；支持通过可选 env 传入本次启动的临时环境变量覆盖（不改写持久化配置；服务已在运行时需配合 restart: true 生效）。',
+      description: '按已配置的服务名称或服务组名称启动/重启本地开发服务器，并与概览面板同步运行态与实时日志；支持通过可选 env 传入本次启动的临时环境变量覆盖（不改写持久化配置；服务已在运行时需配合 restart: true 生效）。',
       inputSchema: {
         workspaceRoot: z.string().min(1),
-        name: z.string().min(1),
+        name: z.string().min(1).optional(),
+        group: z.string().min(1).optional(),
         restart: z.boolean().optional(),
         waitForReady: z.boolean().optional(),
         timeoutSec: z.number().int().min(5).max(120).optional(),
@@ -475,16 +511,35 @@ export function createTianGongMcpServer(options = {}) {
       const gate = checkDevServerAgentToolsEnabled(dataDir);
       if (!gate.allowed) return gate.response;
 
-      const waitForReady = args.waitForReady !== false;
+      const trimmedName = typeof args.name === 'string' ? args.name.trim() : '';
+      const trimmedGroup = typeof args.group === 'string' ? args.group.trim() : '';
+      if (!trimmedName && !trimmedGroup) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '请提供要启动的服务名称 name 或服务组名称 group。' }],
+          structuredContent: { code: 'INVALID_PARAMS' }
+        };
+      }
+      if (trimmedName && trimmedGroup) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '参数 name 与 group 互斥，请仅提供其中一项。' }],
+          structuredContent: { code: 'INVALID_PARAMS' }
+        };
+      }
+
+      const waitForReady = trimmedGroup ? true : args.waitForReady !== false;
       const configuredReadySec = Number(gate.settings?.modules?.devServers?.readyTimeoutSec) || 30;
       const effectiveTimeoutSec = args.timeoutSec || configuredReadySec || 30;
-      const timeoutMs = (effectiveTimeoutSec + 10) * 1000;
+      const timeoutMs = trimmedGroup
+        ? Math.min(300, effectiveTimeoutSec * 3 + 15) * 1000
+        : (effectiveTimeoutSec + 10) * 1000;
 
       const res = await sidecarRequestFn('/servers/start', {
         method: 'POST',
         body: {
           workspaceRoot: args.workspaceRoot,
-          name: args.name,
+          ...(trimmedGroup ? { group: trimmedGroup } : { name: trimmedName }),
           restart: Boolean(args.restart),
           waitForReady,
           ...(args.timeoutSec !== undefined ? { timeoutSec: args.timeoutSec } : {}),
@@ -494,8 +549,76 @@ export function createTianGongMcpServer(options = {}) {
         timeoutMs
       });
 
+      if (trimmedGroup) {
+        const data = res?.data && typeof res.data === 'object' ? res.data : {};
+        const hasGroupPayload = Boolean(data.failed || Array.isArray(data.started));
+        if (!res?.ok && !hasGroupPayload) {
+          return buildSidecarErrorResult(res, `启动服务组「${trimmedGroup}」失败`);
+        }
+
+        const groupName = sanitizeTerminalText(data.group || trimmedGroup, { singleLine: true }) || trimmedGroup;
+        const order = Array.isArray(data.order) ? data.order : [];
+        const started = Array.isArray(data.started) ? data.started : [];
+        const failed = data.failed && typeof data.failed === 'object' ? data.failed : null;
+        const remaining = Array.isArray(data.remaining) ? data.remaining : [];
+        const servers = Array.isArray(data.servers) ? data.servers : [];
+
+        if (data.ok === false || failed) {
+          const failedName = sanitizeTerminalText(failed?.name || 'unknown', { singleLine: true });
+          const failedCode = sanitizeTerminalText(failed?.code || 'START_FAILED', { singleLine: true });
+          const failedErr = sanitizeTerminalText(failed?.error || '启动失败', { singleLine: true, maxChars: 240 });
+          const startedText = started.length > 0
+            ? started.map((s) => sanitizeTerminalText(s, { singleLine: true })).join('、')
+            : '无';
+          const remainingText = remaining.length > 0
+            ? remaining.map((s) => sanitizeTerminalText(s, { singleLine: true })).join('、')
+            : '无';
+          const text = neutralizeUntrustedFenceTags(
+            [
+              `服务组「${groupName}」启动中止：服务「${failedName}」失败（${failedCode}：${failedErr}）`,
+              `已启动（${started.length}）：${startedText}`,
+              `未启动（${remaining.length}）：${remainingText}`
+            ].join('\n')
+          );
+          return {
+            isError: true,
+            content: [{ type: 'text', text }],
+            structuredContent: {
+              ...data,
+              ok: false,
+              group: data.group || trimmedGroup,
+              order,
+              started,
+              failed,
+              remaining,
+              servers
+            }
+          };
+        }
+
+        const startedSeq = started.length > 0
+          ? started.map((s) => sanitizeTerminalText(s, { singleLine: true })).join(' -> ')
+          : '无';
+        const summary = neutralizeUntrustedFenceTags(
+          `服务组「${groupName}」已全部就绪（启动顺序：${startedSeq}）。`
+        );
+        return {
+          content: [{ type: 'text', text: summary }],
+          structuredContent: {
+            ...data,
+            ok: true,
+            group: data.group || trimmedGroup,
+            order,
+            started,
+            failed: null,
+            remaining,
+            servers
+          }
+        };
+      }
+
       if (!res?.ok || res?.data?.ok === false) {
-        return buildSidecarErrorResult(res, `启动开发服务器「${args.name}」失败`);
+        return buildSidecarErrorResult(res, `启动开发服务器「${trimmedName}」失败`);
       }
 
       const data = res.data && typeof res.data === 'object' ? res.data : {};
@@ -516,7 +639,7 @@ export function createTianGongMcpServer(options = {}) {
           serverSnapshot.error || '请调用 dev_server_logs 查看错误输出',
           { singleLine: true, maxChars: 240 }
         );
-        const safeName = sanitizeTerminalText(args.name, { singleLine: true }) || 'unknown';
+        const safeName = sanitizeTerminalText(trimmedName, { singleLine: true }) || 'unknown';
         const headerLine = neutralizeUntrustedFenceTags(
           `开发服务器「${safeName}」启动后异常退出：${errText}`
         );
@@ -541,8 +664,8 @@ export function createTianGongMcpServer(options = {}) {
       }
 
       const summary = serverSnapshot.status === 'starting'
-        ? `开发服务器「${args.name}」正在启动中（PID：${serverSnapshot.pid ?? '待分配'}）。`
-        : `开发服务器「${args.name}」已${args.restart ? '重启并' : ''}就绪（状态：${serverSnapshot.status || 'running'}${url ? `，地址：${url}` : (serverSnapshot.pid ? `，PID：${serverSnapshot.pid}` : '')}）。`;
+        ? `开发服务器「${trimmedName}」正在启动中（PID：${serverSnapshot.pid ?? '待分配'}）。`
+        : `开发服务器「${trimmedName}」已${args.restart ? '重启并' : ''}就绪（状态：${serverSnapshot.status || 'running'}${url ? `，地址：${url}` : (serverSnapshot.pid ? `，PID：${serverSnapshot.pid}` : '')}）。`;
 
       return {
         content: [{ type: 'text', text: summary }],
@@ -555,10 +678,11 @@ export function createTianGongMcpServer(options = {}) {
     'dev_server_stop',
     {
       title: '停止开发服务器',
-      description: '停止指定工作区中单个或全部运行中的本地开发服务器并清理派生进程树。',
+      description: '停止指定工作区中单个、服务组或全部运行中的本地开发服务器并清理派生进程树。',
       inputSchema: {
         workspaceRoot: z.string().min(1),
         name: z.string().optional(),
+        group: z.string().min(1).optional(),
         all: z.boolean().optional()
       }
     },
@@ -566,10 +690,20 @@ export function createTianGongMcpServer(options = {}) {
       const gate = checkDevServerAgentToolsEnabled(dataDir);
       if (!gate.allowed) return gate.response;
 
-      if (!args.all && !args.name?.trim()) {
+      const trimmedName = typeof args.name === 'string' ? args.name.trim() : '';
+      const trimmedGroup = typeof args.group === 'string' ? args.group.trim() : '';
+      const stopModeCount = Number(Boolean(args.all)) + Number(Boolean(trimmedName)) + Number(Boolean(trimmedGroup));
+      if (stopModeCount === 0) {
         return {
           isError: true,
-          content: [{ type: 'text', text: '请提供要停止的服务名称 name，或设置 all: true 停止工作区全部服务。' }],
+          content: [{ type: 'text', text: '请提供要停止的服务名称 name、服务组名称 group，或设置 all: true 停止工作区全部服务。' }],
+          structuredContent: { code: 'INVALID_PARAMS' }
+        };
+      }
+      if (stopModeCount > 1) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '参数 name、group 与 all 互斥，请仅指定一种停止方式。' }],
           structuredContent: { code: 'INVALID_PARAMS' }
         };
       }
@@ -578,7 +712,8 @@ export function createTianGongMcpServer(options = {}) {
         method: 'POST',
         body: {
           workspaceRoot: args.workspaceRoot,
-          ...(args.name !== undefined ? { name: args.name } : {}),
+          ...(trimmedName ? { name: trimmedName } : {}),
+          ...(trimmedGroup ? { group: trimmedGroup } : {}),
           all: Boolean(args.all)
         },
         dataDir
@@ -592,15 +727,23 @@ export function createTianGongMcpServer(options = {}) {
       let stopped = [];
       if (Array.isArray(data.stopped)) {
         stopped = data.stopped;
-      } else if (data.stopped === true && (data.server?.name || args.name)) {
-        stopped = [data.server?.name || args.name];
+      } else if (data.stopped === true && (data.server?.name || trimmedName)) {
+        stopped = [data.server?.name || trimmedName];
       }
       const servers = Array.isArray(data.servers)
         ? data.servers
         : (data.server ? [data.server] : []);
-      const summary = stopped.length > 0
-        ? `已停止开发服务器：${stopped.join('、')}。`
-        : '目标开发服务器当前未在运行。';
+      let summary;
+      if (trimmedGroup) {
+        const safeGroup = sanitizeTerminalText(trimmedGroup, { singleLine: true });
+        summary = stopped.length > 0
+          ? `已停止服务组「${safeGroup}」中的开发服务器：${stopped.join('、')}。`
+          : `服务组「${safeGroup}」中暂无运行中的开发服务器。`;
+      } else {
+        summary = stopped.length > 0
+          ? `已停止开发服务器：${stopped.join('、')}。`
+          : '目标开发服务器当前未在运行。';
+      }
 
       return {
         content: [{ type: 'text', text: summary }],

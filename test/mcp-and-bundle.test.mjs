@@ -554,7 +554,8 @@ test('MCP Server Mock Sidecar 控制面端到端转发：runtime 鉴权与全部
         workspaceRoot: body.workspaceRoot,
         servers: [{ name: 'web', status: 'stopped', configuredPort: 5173 }],
         detected: body.includeDetected ? [{ name: 'api', runtimeExecutable: 'node', detected: true }] : [],
-        otherRunning: []
+        otherRunning: [],
+        groups: { fullstack: ['api', 'web'] }
       });
     }
     if (req.method === 'POST' && req.url === '/servers/configure') {
@@ -569,6 +570,28 @@ test('MCP Server Mock Sidecar 控制面端到端转发：runtime 鉴权与全部
     if (req.method === 'POST' && req.url === '/servers/start') {
       if (body.name === 'port-conflict') {
         return sendJson(409, { code: 'PORT_IN_USE', error: '端口 5173 已被占用' });
+      }
+      if (body.group === 'partial-fail') {
+        return sendJson(200, {
+          ok: false,
+          group: 'partial-fail',
+          order: ['db', 'api', 'web'],
+          started: ['db'],
+          failed: { name: 'api', code: 'PORT_IN_USE', error: '端口 3000 已被占用' },
+          remaining: ['web'],
+          servers: []
+        });
+      }
+      if (body.group) {
+        return sendJson(200, {
+          ok: true,
+          group: body.group,
+          order: ['api', 'web'],
+          started: ['api', 'web'],
+          failed: null,
+          remaining: [],
+          servers: []
+        });
       }
       return sendJson(200, {
         server: { name: body.name, status: 'running', pid: 8888, actualPort: 5173, url: 'http://localhost:5173' },
@@ -590,7 +613,7 @@ test('MCP Server Mock Sidecar 控制面端到端转发：runtime 鉴权与全部
     }
     if (req.method === 'POST' && req.url === '/servers/stop') {
       return sendJson(200, {
-        stopped: body.all ? ['web'] : [body.name],
+        stopped: body.group ? ['web', 'api'] : (body.all ? ['web'] : [body.name]),
         servers: [{ name: body.name || 'web', status: 'stopped', pid: null }]
       });
     }
@@ -642,6 +665,7 @@ test('MCP Server Mock Sidecar 控制面端到端转发：runtime 鉴权与全部
     assert.equal(listRes.structuredContent.sidecarReady, true);
     assert.equal(listRes.structuredContent.servers.length, 1);
     assert.equal(listRes.structuredContent.detected.length, 1);
+    assert.deepEqual(listRes.structuredContent.groups, { fullstack: ['api', 'web'] });
 
     const cfgRes = await session.client.callTool({
       name: 'dev_server_configure',
@@ -649,11 +673,57 @@ test('MCP Server Mock Sidecar 控制面端到端转发：runtime 鉴权与全部
         workspaceRoot: ws,
         action: 'upsert',
         target: 'launch.json',
-        config: { name: 'web', runtimeExecutable: 'pnpm', runtimeArgs: ['run', 'dev'], port: 5173 }
+        config: {
+          name: 'web',
+          runtimeExecutable: 'pnpm',
+          runtimeArgs: ['run', 'dev'],
+          port: 5173,
+          dependsOn: ['api'],
+          readyCheck: { type: 'http', path: '/health', expectStatus: [200, 299], timeoutSec: 15 },
+          autoRestart: { enabled: true, maxRetries: 3, backoffMs: 1000, maxBackoffMs: 30000 }
+        }
       }
     });
     assert.equal(cfgRes.structuredContent.saved, true);
     assert.equal(cfgRes.structuredContent.source, 'launch.json');
+    assert.deepEqual(cfgRes.structuredContent.config.dependsOn, ['api']);
+
+    // dev_server_start 缺少 name 与 group 返回 INVALID_PARAMS
+    const badStart = await session.client.callTool({
+      name: 'dev_server_start',
+      arguments: { workspaceRoot: ws }
+    });
+    assert.equal(badStart.isError, true);
+    assert.equal(badStart.structuredContent.code, 'INVALID_PARAMS');
+
+    // dev_server_start 支持 group 成功启动与中途失败格式化输出，且 group 分支固定透传 waitForReady: true
+    const groupStartOk = await session.client.callTool({
+      name: 'dev_server_start',
+      arguments: { workspaceRoot: ws, group: 'fullstack', waitForReady: false }
+    });
+    assert.equal(groupStartOk.isError, undefined);
+    assert.deepEqual(groupStartOk.structuredContent.started, ['api', 'web']);
+    const groupStartReq = requestsSeen.find((r) => r.url === '/servers/start' && r.body?.group === 'fullstack');
+    assert.equal(groupStartReq?.body?.waitForReady, true, 'group 启动必须固定透传 waitForReady: true');
+
+    // dev_server_start 同时传入 name 与 group 返回 INVALID_PARAMS，且不请求 Sidecar
+    const beforeConflictStartCount = requestsSeen.length;
+    const conflictStart = await session.client.callTool({
+      name: 'dev_server_start',
+      arguments: { workspaceRoot: ws, name: 'web', group: 'fullstack' }
+    });
+    assert.equal(conflictStart.isError, true);
+    assert.equal(conflictStart.structuredContent.code, 'INVALID_PARAMS');
+    assert.equal(requestsSeen.length, beforeConflictStartCount);
+
+    const groupStartFail = await session.client.callTool({
+      name: 'dev_server_start',
+      arguments: { workspaceRoot: ws, group: 'partial-fail' }
+    });
+    assert.equal(groupStartFail.isError, true);
+    assert.deepEqual(groupStartFail.structuredContent.started, ['db']);
+    assert.equal(groupStartFail.structuredContent.failed?.name, 'api');
+    assert.deepEqual(groupStartFail.structuredContent.remaining, ['web']);
 
     const startRes = await session.client.callTool({
       name: 'dev_server_start',
@@ -661,7 +731,7 @@ test('MCP Server Mock Sidecar 控制面端到端转发：runtime 鉴权与全部
     });
     assert.equal(startRes.structuredContent.ready, true);
     assert.equal(startRes.structuredContent.url, 'http://localhost:5173');
-    const startReq = requestsSeen.find((r) => r.url === '/servers/start');
+    const startReq = requestsSeen.find((r) => r.url === '/servers/start' && r.body?.name === 'web');
     assert.deepEqual(startReq.body.env, { TEMP_DATA_DIR: 'C:/Temp/test' });
 
     const logsRes = await session.client.callTool({
@@ -672,6 +742,40 @@ test('MCP Server Mock Sidecar 控制面端到端转发：runtime 鉴权与全部
     assert.equal(logsRes.structuredContent.nextSeq, 2);
     const logsReq = requestsSeen.find((r) => r.url === '/servers/logs');
     assert.equal(logsReq.body.tail, 80);
+
+    // dev_server_stop 缺少 name/group/all 或互斥多选返回 INVALID_PARAMS，传入 group 正常转发且空白 name 不透传
+    const badStop = await session.client.callTool({
+      name: 'dev_server_stop',
+      arguments: { workspaceRoot: ws }
+    });
+    assert.equal(badStop.isError, true);
+    assert.equal(badStop.structuredContent.code, 'INVALID_PARAMS');
+
+    const beforeConflictStopCount = requestsSeen.length;
+    for (const conflictArgs of [
+      { workspaceRoot: ws, name: '   ' },
+      { workspaceRoot: ws, name: 'web', group: 'fullstack' },
+      { workspaceRoot: ws, name: 'web', all: true },
+      { workspaceRoot: ws, group: 'fullstack', all: true },
+      { workspaceRoot: ws, name: 'web', group: 'fullstack', all: true }
+    ]) {
+      const conflictStop = await session.client.callTool({
+        name: 'dev_server_stop',
+        arguments: conflictArgs
+      });
+      assert.equal(conflictStop.isError, true);
+      assert.equal(conflictStop.structuredContent.code, 'INVALID_PARAMS');
+    }
+    assert.equal(requestsSeen.length, beforeConflictStopCount);
+
+    const groupStopRes = await session.client.callTool({
+      name: 'dev_server_stop',
+      arguments: { workspaceRoot: ws, name: '   ', group: 'fullstack' }
+    });
+    assert.deepEqual(groupStopRes.structuredContent.stopped, ['web', 'api']);
+    const groupStopReq = requestsSeen.find((r) => r.url === '/servers/stop' && r.body?.group === 'fullstack');
+    assert.ok(groupStopReq);
+    assert.equal(Object.prototype.hasOwnProperty.call(groupStopReq.body, 'name'), false, '空白 name 不得透传给 Sidecar');
 
     const stopRes = await session.client.callTool({
       name: 'dev_server_stop',

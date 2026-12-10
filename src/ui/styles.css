@@ -1924,7 +1924,8 @@ input[type="checkbox"][switch] {
 #dev-servers-table,
 #quota-history-table,
 #services-tasks-table,
-#cap-plugin-tax-table {
+#cap-plugin-tax-table,
+#policy-effective-table {
   inline-size: 100%;
   border-collapse: separate;
   border-spacing: 0;
@@ -1977,11 +1978,19 @@ input[type="checkbox"][switch] {
   --label-6: "静态税合计";
 }
 
+#policy-effective-table {
+  --label-1: "配置项";
+  --label-2: "当前生效值";
+  --label-3: "生效来源";
+  --label-4: "默认值与键名";
+}
+
 #events-table thead,
 #dev-servers-table thead,
 #quota-history-table thead,
 #services-tasks-table thead,
-#cap-plugin-tax-table thead {
+#cap-plugin-tax-table thead,
+#policy-effective-table thead {
   position: sticky;
   inset-block-start: 0;
   z-index: 2;
@@ -1996,7 +2005,9 @@ input[type="checkbox"][switch] {
 #services-tasks-table th,
 #services-tasks-table td,
 #cap-plugin-tax-table th,
-#cap-plugin-tax-table td {
+#cap-plugin-tax-table td,
+#policy-effective-table th,
+#policy-effective-table td {
   padding: 0.55rem 0.7rem;
   text-align: start;
   border-block-end: 1px solid var(--border-secondary);
@@ -2007,7 +2018,8 @@ input[type="checkbox"][switch] {
 #dev-servers-table thead th,
 #quota-history-table thead th,
 #services-tasks-table thead th,
-#cap-plugin-tax-table thead th {
+#cap-plugin-tax-table thead th,
+#policy-effective-table thead th {
   background: var(--bg-tertiary);
   color: var(--text-secondary);
   font-weight: 700;
@@ -2018,7 +2030,8 @@ input[type="checkbox"][switch] {
 #dev-servers-table tbody th,
 #quota-history-table tbody th,
 #services-tasks-table tbody th,
-#cap-plugin-tax-table tbody th {
+#cap-plugin-tax-table tbody th,
+#policy-effective-table tbody th {
   position: sticky;
   inset-inline-start: 0;
   z-index: 1;
@@ -2106,7 +2119,13 @@ input[type="checkbox"][switch] {
   #cap-plugin-tax-table tbody,
   #cap-plugin-tax-table tr,
   #cap-plugin-tax-table th,
-  #cap-plugin-tax-table td {
+  #cap-plugin-tax-table td,
+  #policy-effective-table,
+  #policy-effective-table thead,
+  #policy-effective-table tbody,
+  #policy-effective-table tr,
+  #policy-effective-table th,
+  #policy-effective-table td {
     display: block;
   }
 
@@ -2114,7 +2133,8 @@ input[type="checkbox"][switch] {
   #dev-servers-table thead,
   #quota-history-table thead,
   #services-tasks-table thead,
-  #cap-plugin-tax-table thead {
+  #cap-plugin-tax-table thead,
+  #policy-effective-table thead {
     display: none;
   }
 
@@ -2122,7 +2142,8 @@ input[type="checkbox"][switch] {
   #dev-servers-table tr,
   #quota-history-table tr,
   #services-tasks-table tr,
-  #cap-plugin-tax-table tr {
+  #cap-plugin-tax-table tr,
+  #policy-effective-table tr {
     margin: 0.65rem;
     border: 1px solid var(--border-primary);
     border-radius: 10px;
@@ -2134,7 +2155,8 @@ input[type="checkbox"][switch] {
   #dev-servers-table tr.empty-row,
   #quota-history-table tr.empty-row,
   #services-tasks-table tr.empty-row,
-  #cap-plugin-tax-table tr.empty-row {
+  #cap-plugin-tax-table tr.empty-row,
+  #policy-effective-table tr.empty-row {
     border-style: dashed;
   }
 
@@ -2142,7 +2164,8 @@ input[type="checkbox"][switch] {
   #dev-servers-table tbody th,
   #quota-history-table tbody th,
   #services-tasks-table tbody th,
-  #cap-plugin-tax-table tbody th {
+  #cap-plugin-tax-table tbody th,
+  #policy-effective-table tbody th {
     position: sticky;
     inset-block-start: 0;
     z-index: 2;
@@ -2154,7 +2177,8 @@ input[type="checkbox"][switch] {
   #dev-servers-table td,
   #quota-history-table td,
   #services-tasks-table td,
-  #cap-plugin-tax-table td {
+  #cap-plugin-tax-table td,
+  #policy-effective-table td {
     border-block-end: 1px solid var(--border-secondary);
   }
 
@@ -2162,7 +2186,8 @@ input[type="checkbox"][switch] {
   #dev-servers-table td:last-child,
   #quota-history-table td:last-child,
   #services-tasks-table td:last-child,
-  #cap-plugin-tax-table td:last-child {
+  #cap-plugin-tax-table td:last-child,
+  #policy-effective-table td:last-child {
     border-block-end: 0;
   }
 
@@ -2170,17 +2195,20 @@ input[type="checkbox"][switch] {
   #dev-servers-table tr:not(.empty-row) td:nth-child(2)::before,
   #quota-history-table tr:not(.empty-row) td:nth-child(2)::before,
   #services-tasks-table tr:not(.empty-row) td:nth-child(2)::before,
-  #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(2)::before { content: var(--label-2) "："; font-weight: 600; color: var(--text-secondary); }
+  #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(2)::before,
+  #policy-effective-table tr:not(.empty-row) td:nth-child(2)::before { content: var(--label-2) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(3)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(3)::before,
   #quota-history-table tr:not(.empty-row) td:nth-child(3)::before,
   #services-tasks-table tr:not(.empty-row) td:nth-child(3)::before,
-  #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(3)::before { content: var(--label-3) "："; font-weight: 600; color: var(--text-secondary); }
+  #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(3)::before,
+  #policy-effective-table tr:not(.empty-row) td:nth-child(3)::before { content: var(--label-3) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(4)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(4)::before,
   #quota-history-table tr:not(.empty-row) td:nth-child(4)::before,
   #services-tasks-table tr:not(.empty-row) td:nth-child(4)::before,
-  #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(4)::before { content: var(--label-4) "："; font-weight: 600; color: var(--text-secondary); }
+  #cap-plugin-tax-table tr:not(.empty-row) td:nth-child(4)::before,
+  #policy-effective-table tr:not(.empty-row) td:nth-child(4)::before { content: var(--label-4) "："; font-weight: 600; color: var(--text-secondary); }
   #events-table tr:not(.empty-row) td:nth-child(5)::before,
   #dev-servers-table tr:not(.empty-row) td:nth-child(5)::before,
   #quota-history-table tr:not(.empty-row) td:nth-child(5)::before,
@@ -2226,6 +2254,7 @@ dialog::backdrop {
   margin: 0 0 1rem;
   font-size: 0.875rem;
   color: var(--text-secondary);
+  white-space: pre-wrap;
 }
 
 .dialog-actions {
@@ -4761,4 +4790,409 @@ dialog::backdrop {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+/* ---------------- v0.21.0 控制台增补样式（静默顶栏 / 演进记忆 / 服务组 / 设置搜导） ---------------- */
+
+.status-pill.is-info {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+#btn-silent-toggle.is-silent-active {
+  border-color: var(--warning);
+  color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 12%, var(--bg-secondary));
+}
+
+.silent-countdown {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.14rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--warning) 50%, var(--border-primary));
+  background: color-mix(in srgb, var(--warning) 10%, var(--bg-secondary));
+  color: var(--warning);
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.silent-countdown[hidden] {
+  display: none;
+}
+
+/* 开发服务器组与元数据标签 */
+.ds-groups-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 0.65rem;
+}
+
+.ds-group-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.7rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+}
+
+.ds-group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+}
+
+.ds-group-title {
+  font-size: 0.875rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.ds-group-ws {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.ds-group-members {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.ds-group-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-block-start: 0.15rem;
+}
+
+.srv-meta-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  margin-block-start: 0.3rem;
+}
+
+.srv-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.42rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 设置顶部搜索框与运维工具条 */
+.settings-top-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  margin-block-end: 0.85rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: 12px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-secondary);
+}
+
+.settings-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.settings-search-bar input {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+}
+
+.settings-ops-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.settings-search-empty {
+  margin-block-end: 0.85rem;
+}
+
+.tg-search-mark {
+  background: color-mix(in srgb, var(--warning) 28%, transparent);
+  color: var(--text-primary);
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.field-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+/* 演进与记忆控制台 */
+.evo-root {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+}
+
+.evo-tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+.evo-summary-card {
+  padding: 0.75rem 0.95rem;
+}
+
+.evo-summary-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.evo-summary-stats,
+.evo-quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.evo-ws-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.evo-inline-label {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.evo-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  margin-block-end: 0.75rem;
+}
+
+.evo-select,
+.evo-input,
+.evo-input-sm,
+.evo-textarea {
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--bg-primary);
+  border: 1px solid var(--border-primary);
+  border-radius: 8px;
+  padding: 0.35rem 0.55rem;
+}
+
+.evo-input-sm {
+  inline-size: 150px;
+}
+
+.evo-textarea {
+  resize: vertical;
+  min-block-size: 72px;
+}
+
+.evo-cards-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.evo-item-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.evo-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.evo-item-title-wrap {
+  min-inline-size: 0;
+  flex: 1 1 220px;
+}
+
+.evo-item-title {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.evo-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.evo-item-rationale {
+  margin: 0;
+  font-size: 0.83rem;
+  color: var(--text-primary);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.evo-evidence-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 8px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-secondary);
+  font-size: 0.78rem;
+}
+
+.evo-evidence-label {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.evo-evidence-text {
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.evo-item-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-block-start: 0.25rem;
+}
+
+.evo-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.evo-state-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  padding: 1.5rem 1rem;
+  border-radius: 12px;
+  border: 1px dashed var(--border-primary);
+  background: var(--bg-secondary);
+  text-align: center;
+}
+
+.evo-state-box.is-error {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--border-primary));
+}
+
+.evo-error-text {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--danger);
+}
+
+.evo-add-memory-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  margin-block-end: 0.85rem;
+}
+
+.evo-form-heading {
+  margin: 0;
+  font-size: 0.9rem;
+  font-weight: 700;
+}
+
+.evo-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 0.6rem;
+}
+
+.evo-form-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.evo-light-banner {
+  margin-block-end: 0.75rem;
+}
+
+.evo-profile-card {
+  margin-block-end: 0.75rem;
+}
+
+.evo-policy-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.evo-confirm-dialog {
+  max-inline-size: min(92vw, 460px);
+  overscroll-behavior: contain;
+}
+
+.evo-confirm-path-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  margin-block-end: 0.95rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+}
+
+.evo-confirm-path-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.evo-confirm-path-code {
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  font-size: 0.8rem;
+  color: var(--text-primary);
+  word-break: break-all;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .evo-item-card,
+  #btn-silent-toggle {
+    transition: none;
+  }
 }

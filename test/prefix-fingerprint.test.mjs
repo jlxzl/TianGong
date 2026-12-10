@@ -601,7 +601,7 @@ test('prefix-fingerprint + cache-monitor: 统一口径下规则/图片归因计�
       { step_index: 5, type: 'PLANNER_RESPONSE', content: 'analyzed' }
     ]);
 
-    // 3. 会话 3：无前缀变更、无图片、短间隔突发掉 0 -> upstream_eviction 才触发异常事件
+    // 3. 会话 3：无前缀变更、无图片、短间隔突发掉 0 -> 归因 upstream_eviction 计入 unexpectedDrops，但按 A1 口径不再写入 events.jsonl
     env.writeConvDb('conv-upstream-drop', [
       { idx: 0, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 75000, cacheReadTokens: 0, stepIndex: 1, ts: now - 15 * min },
       { idx: 1, modelName: 'Gemini 4 Neon (XHigh)', inputTokens: 3000, cacheReadTokens: 75000, stepIndex: 3, ts: now - 14 * min },
@@ -619,10 +619,7 @@ test('prefix-fingerprint + cache-monitor: 统一口径下规则/图片归因计�
     assert.equal(scanRes.stats.summary24h.unexpectedDrops, 1);
 
     const events = readEvents({ dataDir: env.dataDir, event: 'CacheMonitor' });
-    assert.equal(events.length, 1);
-    assert.equal(events[0].conversationId, 'conv-upstream-drop');
-    assert.equal(events[0].rule, 'cache_unexpected_drop');
-    assert.match(events[0].reason, /上游驱逐或重试/);
+    assert.equal(events.length, 0, 'A1 分流后 upstream_eviction 仅计入 cache-stats.json，不再写入 events.jsonl');
   } finally {
     env.cleanup();
   }

@@ -2,6 +2,8 @@
  * 天工（TianGong）官方模型目录、归一化、3P 池检测与单价估算模块
  */
 
+import { readModelCatalogCache } from './model-catalog-cache.mjs';
+
 export const MODEL_CATALOG = Object.freeze([
   {
     id: 'gemini-4-neon',
@@ -57,6 +59,56 @@ const EFFORT_ALIASES = new Map([
 export const MODELS_DEV_PRICING_SOURCE = 'https://models.dev/api.json';
 
 const CATALOG_BY_ID = new Map(MODEL_CATALOG.map((m) => [m.id, m]));
+
+function buildEffectiveCatalogFromCache(cache) {
+  const result = MODEL_CATALOG.map((m) => ({
+    ...m,
+    efforts: [...m.efforts],
+    ...(m.pricing ? { pricing: { ...m.pricing } } : {})
+  }));
+  if (!cache || !Array.isArray(cache.models) || cache.models.length === 0) {
+    return result;
+  }
+  const seen = new Set(CATALOG_BY_ID.keys());
+  for (const item of cache.models) {
+    if (!item || typeof item.id !== 'string' || !item.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    result.push({
+      id: item.id,
+      label: typeof item.label === 'string' && item.label ? item.label : item.id,
+      efforts: Array.isArray(item.efforts) ? [...item.efforts] : []
+    });
+  }
+  return result;
+}
+
+/**
+ * 获取当前有效模型目录（内置 MODEL_CATALOG + 动态缓存未知 ID；同 ID 冲突严格保留内置条目）
+ */
+export function getEffectiveCatalog(opts = {}) {
+  const cache = readModelCatalogCache(opts);
+  return buildEffectiveCatalogFromCache(cache);
+}
+
+/**
+ * 获取有效模型目录与来源元信息（供设置面板与运行态接口使用）
+ */
+export function getEffectiveCatalogInfo(opts = {}) {
+  const cache = readModelCatalogCache(opts);
+  return {
+    models: buildEffectiveCatalogFromCache(cache),
+    source: cache ? cache.source : 'builtin',
+    fetchedAt: cache ? cache.fetchedAt : 0
+  };
+}
+
+function findEffectiveCatalogEntry(baseId, opts) {
+  if (typeof baseId !== 'string' || !baseId) return null;
+  const builtin = CATALOG_BY_ID.get(baseId);
+  if (builtin) return builtin;
+  const effective = getEffectiveCatalog(opts);
+  return effective.find((m) => m.id === baseId) || null;
+}
 
 const LEGACY_PRICING = new Map([
   ['gemini-3.8-flash', { input: 0.5, cache: 0.15, output: 3.0 }],
@@ -753,21 +805,22 @@ export function splitModelId(raw) {
 }
 
 /**
- * 校验模型 ID 是否属于天工官方推荐目录且思考强度合法
+ * 校验模型 ID 是否属于天工有效目录（含动态缓存目录）且思考强度合法
  */
-export function isValidCatalogModelId(raw) {
+export function isValidCatalogModelId(raw, opts) {
   const { baseId, effort } = splitModelId(raw);
-  const entry = CATALOG_BY_ID.get(baseId);
-  if (!entry) return false;
-  return Boolean(effort && entry.efforts.includes(effort));
+  if (!baseId || !effort) return false;
+  const entry = findEffectiveCatalogEntry(baseId, opts);
+  if (!entry || !Array.isArray(entry.efforts)) return false;
+  return entry.efforts.includes(effort);
 }
 
 /**
  * 组合基础模型 ID 与思考强度；若强度对该模型非法则自动回落至合法强度（优先 high）
  */
-export function composeModelId(baseId, effort) {
-  const entry = CATALOG_BY_ID.get(baseId);
-  if (!entry) return '';
+export function composeModelId(baseId, effort, opts) {
+  const entry = findEffectiveCatalogEntry(baseId, opts);
+  if (!entry || !Array.isArray(entry.efforts) || entry.efforts.length === 0) return '';
   if (entry.efforts.includes(effort)) return `${entry.id}-${effort}`;
   if (entry.efforts.includes('high')) return `${entry.id}-high`;
   return `${entry.id}-${entry.efforts[entry.efforts.length - 1]}`;
@@ -1073,9 +1126,9 @@ export function estimateLightweightRouteSavedUsd(
 /**
  * 将 canonical model ID 格式化为人类可读标签（如 "Gemini 4 Hydrogen (Low)"）
  */
-export function formatModelLabel(raw) {
+export function formatModelLabel(raw, opts) {
   const { baseId, effort } = splitModelId(raw);
-  const entry = CATALOG_BY_ID.get(baseId);
+  const entry = findEffectiveCatalogEntry(baseId, opts);
   if (!entry) return String(raw || '');
   const effortName = effort === 'xhigh'
     ? 'XHigh'
