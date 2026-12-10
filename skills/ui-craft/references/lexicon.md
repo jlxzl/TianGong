@@ -40,15 +40,15 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | 17 | 感知延迟 | Perceived Latency | `[认知与视觉标尺]` | 通过即时反馈与过渡让主观等待感觉更短 | 操纵即时确认（`< 100ms`）+ 骨架结构先行，缩短空等感知 |
 | 18 | 帧间隔稳定性 | Frame Pacing | `[硬抓手]` | 保证每帧渲染间隔均匀不卡顿掉帧 | 动画仅改 `transform`/`opacity`（合成层）；每帧主线程 JS 预算 `< 8–16ms` |
-| 19 | 弹簧动画 | Spring Animation | `[默认禁用-仅C端按需]` | 基于刚度与阻尼的真实物理弹性运动 | 常规 B 端禁用，改用 `cubic-bezier(0.2, 0, 0, 1)` `150–220ms`；HUD/C 端按需启用 |
-| 20 | 可中断动画 | Interruptible Animation | `[默认禁用-仅C端按需]` | 动画播到一半被反向操作时平滑转向不跳变 | 取消进行中过渡时保留当前计算态（`getComputedStyle`/WAAPI `commitStyles`）接续；HUD/抽屉按需 |
+| 19 | 弹簧动画 | Spring Animation | `[默认禁用-仅C端按需]` | 基于刚度与阻尼的真实物理弹性运动 | 常规 B 端禁用，改用 `cubic-bezier(0.2, 0, 0, 1)` `150–220ms`（禁用 `linear` 位移）；HUD/C 端按需启用时优先低过冲阻尼（`bounce: 0–0.15`） |
+| 20 | 可中断动画 | Interruptible Animation | `[硬抓手]` | 动画播到一半被反向操作时平滑转向不跳变、不吞点击 | 往返状态优先使用天然可中断的 CSS `transition`/WAAPI/弹簧而非重置零帧的 `@keyframes`；严禁过渡期用 `isAnimating` 或 `pointer-events: none` 锁死交互 |
 | 21 | 速度连续性 | Velocity Continuity | `[默认禁用-仅C端按需]` | 离手动画继承手势结束瞬间的真实速度向量 | 根据释放前末 2–3 个指针点计算 `vx/vy` 注入过渡初速（游戏/手势跟手专用） |
 | 22 | 对象恒常性 | Object Constancy | `[认知与视觉标尺]` | 视图筛选或排序切换时同一数据对象保持身份连续不瞬移消失 | 绑定稳定 `key`（禁数组下标），必要时用平滑过渡维持锚点认知 |
 | 23 | 空间连续性 | Spatial Continuity | `[认知与视觉标尺]` | 页面层级进出方向与导航结构始终一致 | 前进右入/左出，返回左入/右出，抽屉从触发侧滑出 |
 | 24 | 乐观更新 | Optimistic UI | `[硬抓手]` | 高成功率轻量操作不等接口返回先展示成功态 | 本地先更新状态并保留旧快照，请求失败时回滚并明确提示重试 |
 | 25 | 渐进式渲染 | Progressive Rendering | `[硬抓手]` | 首屏核心框架与可见数据优先呈现、次级内容后加载 | 关键首屏同步或骨架先行，`content-visibility: auto` 延后视口外重区块 |
 | 26 | 多尔蒂阈值 | Doherty Threshold | `[硬抓手]` | 系统响应 `<= 400ms` 内才能维持操作者心流不中断 | 交互响应 `< 100ms` 给出态变，请求 `<= 400ms` 返回或给明确进度态 |
-| 27 | FLIP 动画 | FLIP Animation | `[硬抓手]` | 先算首尾几何差再用 `transform` 逆向播放实现无重排位移动画 | First-Last-Invert-Play：仅操作 `transform: translate(...) scale(...)`，禁用 `top/left/width/height` 过渡 |
+| 27 | FLIP 动画 | FLIP Animation | `[硬抓手]` | 先算首尾几何差再用 `transform` 逆向播放实现无重排位移动画 | First-Last-Invert-Play：仅操作 `transform: translate(...) scale(...)`，禁用 `top/left/width/height` 过渡（适用中小列表归档/折叠，禁用于 Preset A 大表格高频刷新） |
 | 28 | 共享元素转场 | Shared Element Transition | `[默认禁用-仅C端按需]` | 跨路由或视图切换时同主体元素无缝变形衔接 | `document.startViewTransition()` + `view-transition-name`（仅展示/C 端按需，B 端表格勿滥用） |
 | 29 | 投机性预加载 | Speculative Preloading | `[硬抓手]` | 指针悬停或聚焦高概率入口时提前拉取数据 | 悬停 `>= 80–120ms` 触发预取，配套 `AbortController` 与缓存 TTL 防浪费 |
 | 30 | 防闪烁加载延迟 | Anti-Flicker Loading Delay | `[硬抓手]` | 极快返回的请求不瞬间闪现又消失转圈/骨架屏 | 定时器延迟 `150–200ms` 才展示 Loading 态；完成/取消/卸载时必须 `clearTimeout` |
