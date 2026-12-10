@@ -2731,6 +2731,7 @@ test('sidecar main.mjs: update-state.json 指纹监听变动即推送 update-sta
       disableQuotaSampler: true,
       disableCacheMonitor: true,
       disableContextLedger: true,
+      disableSessionSearch: true,
       cdpBridgeOptions: {
         portFile,
         pollIntervalMs: 100,
@@ -2738,7 +2739,13 @@ test('sidecar main.mjs: update-state.json 指纹监听变动即推送 update-sta
       }
     });
 
-    await waitFor(() => mockCdp.receivedCommands.some((c) => c.method === 'Runtime.addBinding'));
+    await waitFor(() =>
+      mockCdp.receivedCommands.some(
+        (c) =>
+          c.method === 'Runtime.evaluate' &&
+          String(c.params?.expression || '').includes('"event":"settings-changed"')
+      )
+    );
     const countUpdateBroadcasts = () =>
       mockCdp.receivedCommands.filter(
         (c) =>
