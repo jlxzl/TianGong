@@ -21,7 +21,7 @@ import {
   MODEL_CATALOG,
   RESEARCH_SUBAGENT_MODELS
 } from '../core/models.mjs';
-import { scanPrefixFingerprintsOnce } from '../core/prefix-fingerprint.mjs';
+import { buildPluginContextTaxReport, scanPrefixFingerprintsOnce } from '../core/prefix-fingerprint.mjs';
 import { readPricingCache, refreshPricingCache } from '../core/pricing-store.mjs';
 import { recordByokStateInStore } from '../core/quota-store.mjs';
 import { readRoutingStats, resetRoutingStats } from '../core/routing-stats.mjs';
@@ -76,9 +76,10 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.19.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.20.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
+const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
 const DEFAULT_POLL_INTERVAL_MS = 3500;
 const DEFAULT_CDP_CMD_TIMEOUT_MS = 5000;
 const MAX_RPC_RESPONSE_BYTES = 8 * 1024 * 1024;
@@ -530,6 +531,23 @@ export function createCdpBridge(options = {}) {
       }
     };
   }
+
+  let cachedPluginTax = null;
+  const resolveCapabilitiesPluginTax = ({ workspaceRoot = '', force = false } = {}) => {
+    const now = Date.now();
+    const normWs = String(workspaceRoot || '').trim();
+    if (
+      !force &&
+      cachedPluginTax &&
+      cachedPluginTax.workspaceRoot === normWs &&
+      now - cachedPluginTax.at < PLUGIN_TAX_CACHE_TTL_MS
+    ) {
+      return cachedPluginTax.report;
+    }
+    const report = buildPluginContextTaxReport({ appDataDir, workspaceRoot: normWs });
+    cachedPluginTax = { workspaceRoot: normWs, at: now, report };
+    return report;
+  };
 
   function buildRuntimeHealthPayload(now = Date.now()) {
     const settings = loadSettings({ dataDir });
@@ -1140,7 +1158,29 @@ export function createCdpBridge(options = {}) {
 
       case 'panel.getCapabilities': {
         const settings = loadSettings({ dataDir });
-        return buildCapabilitiesSnapshot({ pluginRoot, settings });
+        let workspaceRoot = typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : '';
+        if (!workspaceRoot) {
+          try {
+            const running = supervisor?.listAllRunning?.() || [];
+            if (running.length > 0 && typeof running[0]?.workspaceRoot === 'string') {
+              workspaceRoot = running[0].workspaceRoot.trim();
+            }
+          } catch {
+            workspaceRoot = '';
+          }
+        }
+        const pluginContextTax = resolveCapabilitiesPluginTax({
+          workspaceRoot,
+          force: Boolean(params?.force)
+        });
+        return buildCapabilitiesSnapshot({
+          pluginRoot,
+          settings,
+          dataDir,
+          appDataDir,
+          workspaceRoot,
+          pluginContextTaxOverride: pluginContextTax
+        });
       }
 
       case 'panel.runServiceTask': {

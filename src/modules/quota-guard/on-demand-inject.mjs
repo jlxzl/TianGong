@@ -8,6 +8,8 @@
  * 3. 通道 C（日常代码审查护卫覆写声明）：默认双出口开启且静默；仅非默认态或恢复开启时注入 1 行覆写声明
  * 4. 通道 D（前端交互工艺 UI Craft）：仅顶层主会话生效；非前端/纯讨论/纯后端零注入零写盘，
  *    通过显式 /ui-craft、首轮前端意图（信号 A）或工具循环前端文件轨迹（信号 B）静默唤醒
+ * 5. 通道 E（Sculta 3D 建模自触发）：仅顶层主会话生效；非 3D 会话零注入零写盘，
+ *    通过显式 /sculta-3d、首轮硬表面/CAD 3D 建模意图（信号 A）或 .sculta 文件轨迹（信号 B）静默唤醒
  */
 
 import { createHash } from 'node:crypto';
@@ -39,18 +41,22 @@ import {
 import {
   formatDailyReviewOverrideText,
   formatLiveVerificationOverrideText,
+  formatSculta3dOverrideText,
   formatSwarmRoleTableText,
   formatUiCraftOverrideText,
   getDailyReviewMode,
   getLiveVerificationMode,
+  getSculta3dMode,
   getUiCraftMode,
   hasEscapeHatch,
   isConversationInWindDown,
-  isFrontendUiPath
+  isFrontendUiPath,
+  isSculta3dPath
 } from './helpers.mjs';
 
 const SWARM_SLASH_RE = /(?:^|[\s(（【\[])\/swarm(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
 const UI_CRAFT_SLASH_RE = /(?:^|[\s(（【\[])\/ui-craft(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
+const SCULTA_SLASH_RE = /(?:^|[\s(（【\[])\/sculta(?:-3d)?(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
 const UI_CRAFT_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
 const MAX_PKG_JSON_BYTES = 256 * 1024;
 
@@ -94,6 +100,16 @@ const UI_IMPERATIVE_DO_RE = /(?:帮我|给我|请帮|请直接|直接|动手|落
 const UI_DOCS_HTML_RE = /(?:^|[\s`'"(（【\[/\\])docs[\\/][^\s`'"]*\.html?(?=$|[\s`'",.;:!?，。；：！？)）】\]])/i;
 const UI_BACKEND_TECH_RE = /(?:后端|服务端|数据库|建表|存储过程|迁移脚本|后台服务|定时任务|单元测试|命令行|SqlSugar|EF\s*Core|Dapper|Controller|Repository|BackgroundService|OPC\s*UA|Modbus|\b(?:sql|plc|api|cli|tcp|udp|grpc|orm|redis|mysql|postgres|sqlite|dotnet)\b)/i;
 
+const SCULTA_ACTION_RE = /(?:做|建|生成|建模|设计|修改|改造|调整|导出|渲染|出图|打样|画一个|画个|建一个|建个|做个|做一个|拼一个|转成|转换为|输出|切片|校验|检查|\b(?:build|create|make|model|generate|export|render|draw|design|edit|modify|inspect|lint|extrude|bevel)\b)/i;
+const SCULTA_STRONG_OBJECT_RE = /(?:3D\s*模型|三维模型|3D\s*建模|三维建模|CAD\s*建模|参数化建模|实体建模|硬表面|机械件|结构件|机构件|法兰|齿轮|螺纹|水密网格|布尔运算|四视图|工程蓝图|\bsculta(?:-3d|-pipe)?\b|\.(?:sculta|forma)\b)/i;
+const SCULTA_CONTEXT_PART_RE = /(?:支架|机架|壳体|外壳|箱体|载具)/i;
+const SCULTA_3D_CONTEXT_RE = /(?:3D|三维|CAD|建模|模型|水密|布尔|四视图|蓝图|sculta|\.(?:sculta|forma|glb|stl|3mf|step|stp)\b)/i;
+const SCULTA_EXPORT_FORMAT_RE = /(?:\.(?:glb|stl|3mf)\b|\b(?:glb|stl|3mf|step)\s*(?:模型|文件|导出|资产))/i;
+const SCULTA_AMBIGUOUS_FORMAT_RE = /\.(?:step|stp|obj)\b/i;
+const SCULTA_BUILD_OR_TEST_EXCLUDE_RE = /(?:编译|链接|linker|cmake|gcc|clang|msvc|msbuild|cargo|测试步骤|测试用例|工作流步骤|pipeline)/i;
+const SCULTA_ENGINE_OR_ORGANIC_EXCLUDE_RE = /(?:shader|着色器|轨道控制|OrbitControls|Raycast|射线检测|骨骼动画|蒙皮|角色雕刻|生物雕刻|贴图烘焙|粒子系统|加载\s*(?:glb|gltf|模型)|材质球|MonoBehaviour|Update\s*\(|Three\.?js\s*(?:场景|相机|灯光|动画)|Unity\s*(?:脚本|场景|动画|碰撞))/i;
+const SCULTA_BACKEND_EXCLUDE_RE = /(?:后端|服务端|数据库|建表|点位表|存储过程|调度状态机|后台服务|定时任务|单元测试|SqlSugar|EF\s*Core|Dapper|Controller|Repository|OPC\s*UA|Modbus|\b(?:sql|plc|wcs|wms|api|tcp|udp|grpc|orm|redis|mysql|postgres|sqlite|dotnet)\b)/i;
+
 function stripCodeBlocksAndInlineCode(text) {
   return String(text || '')
     .replace(/```[\s\S]*?```/g, ' ')
@@ -115,6 +131,62 @@ function hasFrontendPathToken(text) {
 export function hasSwarmSlashCommand(lastUserInput) {
   if (typeof lastUserInput !== 'string' || !lastUserInput) return false;
   return SWARM_SLASH_RE.test(stripCodeBlocksAndInlineCode(lastUserInput));
+}
+
+function hasScultaPathToken(text) {
+  return (String(text || '').match(/[A-Za-z0-9_.:\/\\-]+\.[A-Za-z0-9]+/g) || [])
+    .some((tok) => isSculta3dPath(tok));
+}
+
+/**
+ * 检测用户输入正文是否包含独立的 /sculta-3d 或 /sculta 斜杠指令
+ */
+export function hasSculta3dSlashCommand(lastUserInput) {
+  if (typeof lastUserInput !== 'string' || !lastUserInput) return false;
+  return SCULTA_SLASH_RE.test(stripCodeBlocksAndInlineCode(lastUserInput));
+}
+
+/**
+ * 判断用户输入（首轮 invocationNum === 0）是否表达了硬表面/CAD 3D 建模意图
+ * - 排除纯讨论/问答/评估，排除纯引擎脚本（Shader/相机/加载器）与有机角色雕刻/蒙皮，避免非建模会话误唤醒
+ */
+export function hasSculta3dIntent(lastUserInput) {
+  if (typeof lastUserInput !== 'string' || !lastUserInput.trim()) return false;
+  const body = stripFencedCodeBlocks(lastUserInput).trim();
+  const strippedBody = stripCodeBlocksAndInlineCode(lastUserInput).trim();
+  if (!body || !strippedBody) return false;
+  if (isReadOnlyDiscussionOrQuestion(lastUserInput)) return false;
+
+  const hasScultaFile = hasScultaPathToken(body);
+  // 含引擎脚本/着色器/骨骼雕刻词时（除非明确操作 .sculta 源文件）排除，防止"用 Three.js 给 sculta 导出的 model.glb 加 OrbitControls"误触发
+  if (!hasScultaFile && SCULTA_ENGINE_OR_ORGANIC_EXCLUDE_RE.test(strippedBody)) {
+    return false;
+  }
+
+  const hasExplicitSculta = /\bsculta(?:-3d|-pipe)?\b/i.test(strippedBody) || hasScultaFile;
+  if (hasExplicitSculta && (SCULTA_ACTION_RE.test(strippedBody) || hasScultaFile)) {
+    return true;
+  }
+
+  if (!SCULTA_ACTION_RE.test(strippedBody)) return false;
+
+  const hasStrong3d = SCULTA_STRONG_OBJECT_RE.test(strippedBody);
+  const hasContextPart = SCULTA_CONTEXT_PART_RE.test(strippedBody) && SCULTA_3D_CONTEXT_RE.test(body);
+  const hasUnambiguousFormat = SCULTA_EXPORT_FORMAT_RE.test(body);
+  const hasAmbiguousFormat = SCULTA_AMBIGUOUS_FORMAT_RE.test(body) && !SCULTA_BUILD_OR_TEST_EXCLUDE_RE.test(strippedBody);
+  if (!hasStrong3d && !hasContextPart && !hasUnambiguousFormat && !hasAmbiguousFormat) return false;
+
+  // 排除工业后端/WCS/SQL 语境（如"建一个机架点位表 SQL"、"修改 WCS 载具调度状态机"），除非带有强 3D 建模/格式信号
+  if (SCULTA_BACKEND_EXCLUDE_RE.test(strippedBody) && !hasUnambiguousFormat && !/(?:3D|三维|CAD|水密|布尔|建模|四视图|sculta)/i.test(strippedBody)) {
+    return false;
+  }
+
+  // 仅提到常见机械/工业词但无任何 3D/CAD/模型/导出格式上下文时防误判（如"修一下外壳样式 CSS"）
+  if (!hasUnambiguousFormat && UI_STRONG_OBJECT_RE.test(strippedBody) && !/(?:3D|三维|CAD|水密|布尔|建模|四视图|蓝图)/i.test(strippedBody)) {
+    return false;
+  }
+
+  return true;
 }
 
 /**
@@ -206,6 +278,16 @@ export function resolveUiCraftSkillPath() {
   return join(homedir(), '.gemini', 'config', 'plugins', 'tiangong', 'skills', 'ui-craft', 'SKILL.md').replace(/\\/g, '/');
 }
 
+/**
+ * 解析 sculta-3d 技能文档精确路径（正斜杠；优先插件根目录，兜底用户插件安装目录）
+ */
+export function resolveSculta3dSkillPath() {
+  const root = resolvePluginRootDir();
+  const candidate = `${root}/skills/sculta-3d/SKILL.md`;
+  if (existsSync(candidate)) return candidate;
+  return join(homedir(), '.gemini', 'config', 'plugins', 'tiangong', 'skills', 'sculta-3d', 'SKILL.md').replace(/\\/g, '/');
+}
+
 function collectWorkspaceRoots(payload) {
   const raw = [];
   if (Array.isArray(payload?.workspacePaths)) {
@@ -236,15 +318,21 @@ function collectWorkspaceRoots(payload) {
   return out;
 }
 
-function findProjectDesignSystemPath(workspaceRoots) {
-  for (const root of workspaceRoots) {
-    try {
-      const candidate = join(root, '.claude', 'design-system.md');
-      if (existsSync(candidate)) {
-        return candidate.replace(/\\/g, '/');
+export function findProjectDesignSystemPath(workspaceRoots) {
+  const candidates = [
+    ['.claude', 'design-system.md'],
+    ['DESIGN.md']
+  ];
+  for (const relParts of candidates) {
+    for (const root of workspaceRoots || []) {
+      try {
+        const candidate = join(root, ...relParts);
+        if (existsSync(candidate)) {
+          return candidate.replace(/\\/g, '/');
+        }
+      } catch {
+        // Fail-Open
       }
-    } catch {
-      // Fail-Open
     }
   }
   return '';
@@ -356,7 +444,7 @@ function collectPathsFromMultiReadArgs(args) {
   return out;
 }
 
-function extractFrontendPathsFromToolCall(toolName, rawArgs) {
+function extractMatchedPathsFromToolCall(toolName, rawArgs, pathPredicate) {
   const lower = String(toolName || '').trim().toLowerCase();
   const args = parseToolArgsObject(rawArgs);
   const matched = [];
@@ -369,7 +457,7 @@ function extractFrontendPathsFromToolCall(toolName, rawArgs) {
       args.Path ?? args.path ?? args.AbsolutePath ?? args.TargetFile ?? args.File ?? args.file ?? args.file_path ?? args.filePath
     );
     const full = resolveMaybeRelativePath(p, cwd);
-    if (full && isFrontendUiPath(full)) {
+    if (full && pathPredicate(full)) {
       matched.push(full);
       if (UI_DIRECT_WRITE_TOOLS.has(lower)) hasWrite = true;
     }
@@ -378,7 +466,7 @@ function extractFrontendPathsFromToolCall(toolName, rawArgs) {
 
   if (UI_READ_MULTI_TOOLS.has(lower)) {
     for (const p of collectPathsFromMultiReadArgs(args)) {
-      if (isFrontendUiPath(p)) matched.push(p);
+      if (pathPredicate(p)) matched.push(p);
     }
     return { matched, hasWrite: false, hasTruncatedBatchEdit };
   }
@@ -392,14 +480,14 @@ function extractFrontendPathsFromToolCall(toolName, rawArgs) {
         if (!item || typeof item !== 'object') continue;
         const p = unwrapString(item.path ?? item.Path ?? item.filePath);
         const full = resolveMaybeRelativePath(p, cwd);
-        if (full && isFrontendUiPath(full)) matched.push(full);
+        if (full && pathPredicate(full)) matched.push(full);
       }
       hasWrite = matched.length > 0;
     } else if (typeof args.edits === 'string' && args.edits.trim()) {
       const parsed = extractPathsFromTruncatedEdits(args.edits, cwd);
       if (parsed.length > 0) {
         for (const p of parsed) {
-          if (isFrontendUiPath(p)) matched.push(p);
+          if (pathPredicate(p)) matched.push(p);
         }
         hasWrite = matched.length > 0;
       } else {
@@ -418,13 +506,13 @@ function extractFrontendPathsFromToolCall(toolName, rawArgs) {
         for (const item of unwrapArray(innerArgs.edits)) {
           const p = unwrapString(item?.path ?? item?.Path ?? item?.filePath);
           const full = resolveMaybeRelativePath(p, cwd);
-          if (full && isFrontendUiPath(full)) matched.push(full);
+          if (full && pathPredicate(full)) matched.push(full);
         }
         hasWrite = matched.length > 0;
       }
     } else if (/^(?:(?:fast_)?read_files?|read_file|view_file)$/i.test(innerTool)) {
       for (const p of collectPathsFromMultiReadArgs(innerArgs)) {
-        if (isFrontendUiPath(p)) matched.push(p);
+        if (pathPredicate(p)) matched.push(p);
       }
     }
   }
@@ -432,16 +520,12 @@ function extractFrontendPathsFromToolCall(toolName, rawArgs) {
   return { matched, hasWrite, hasTruncatedBatchEdit };
 }
 
-/**
- * 信号 B：轻量读取当轮 transcript 尾部（严格限制 512KB，Fail-Open），检测本轮是否读/写了命中 isFrontendUiPath 的文件
- */
-function detectTurnFrontendFileTrail(payload, ctx) {
+function readCurrentTurnEntries(payload, ctx) {
   try {
     const transcriptPath = resolveTranscriptPath(payload, { appDataDir: ctx?.appDataDir });
-    if (!transcriptPath) return { matched: [], hasWrite: false };
+    if (!transcriptPath) return [];
     const entries = readTranscriptTailEntries(transcriptPath, UI_CRAFT_TRANSCRIPT_TAIL_BYTES);
-    if (entries.length === 0) return { matched: [], hasWrite: false };
-
+    if (entries.length === 0) return [];
     let lastUserIdx = -1;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       if (String(entries[i]?.type || '').toUpperCase() === 'USER_INPUT') {
@@ -449,8 +533,18 @@ function detectTurnFrontendFileTrail(payload, ctx) {
         break;
       }
     }
-    const turnEntries = lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries;
+    return lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries;
+  } catch {
+    return [];
+  }
+}
 
+/**
+ * 信号 B：基于当轮 transcript 尾部（复用已读条目避免重复 IO），检测本轮是否读/写了命中 pathPredicate 的文件
+ */
+function detectTurnFileTrailFromEntries(turnEntries, pathPredicate) {
+  try {
+    if (!Array.isArray(turnEntries) || turnEntries.length === 0) return { matched: [], hasWrite: false };
     const matched = [];
     const seen = new Set();
     let hasWrite = false;
@@ -475,7 +569,7 @@ function detectTurnFrontendFileTrail(payload, ctx) {
       ) {
         pendingTruncatedBatchEdits -= 1;
         for (const p of extractAppliedEditPathsFromGeneric(entry.content)) {
-          if (isFrontendUiPath(p)) {
+          if (pathPredicate(p)) {
             pushPath(p);
             hasWrite = true;
           }
@@ -486,7 +580,7 @@ function detectTurnFrontendFileTrail(payload, ctx) {
       if (typeUpper !== 'PLANNER_RESPONSE' || !Array.isArray(entry.tool_calls)) continue;
       for (const tc of entry.tool_calls) {
         if (!tc || typeof tc !== 'object' || !tc.name) continue;
-        const res = extractFrontendPathsFromToolCall(tc.name, tc.args ?? tc.arguments ?? tc.input);
+        const res = extractMatchedPathsFromToolCall(tc.name, tc.args ?? tc.arguments ?? tc.input, pathPredicate);
         if (res.hasTruncatedBatchEdit) pendingTruncatedBatchEdits += 1;
         if (res.hasWrite) hasWrite = true;
         for (const p of res.matched) {
@@ -595,6 +689,27 @@ function buildUiCraftInjectText({
   return lines.join('\n');
 }
 
+function buildSculta3dInjectText({
+  skillPath,
+  signal = 'intent',
+  compacted = false
+}) {
+  const signalLabels = {
+    command: '显式指令 /sculta-3d',
+    intent: '3D 建模意图',
+    file_trail: '.sculta 文件轨迹',
+    compaction: '压缩恢复'
+  };
+  const header = compacted
+    ? `【天工压缩后锚点重注·Sculta 3D】无头 3D 硬表面建模规范请按需 read_file：${skillPath}`
+    : `【天工 Sculta 3D 唤醒】（信号：${signalLabels[signal] || '自动唤醒'}）无头 3D 硬表面建模规范请按需 read_file：${skillPath}`;
+  return [
+    header,
+    '- 调用方式：优先使用本机原生 `sculta`，未安装则直接运行 `npx -y sculta-3d`（首次建模先跑 `spec` 获取当前语法，导出加 `--strict --critique --scene` 并 `--render` 出图验收）。',
+    '- 边界：硬表面/CAD 机械件/参数化装配体与 `.glb/.step/.stl/.3mf` 原型优先走 Sculta；有机角色雕刻或骨骼蒙皮动画退回 Blender（单次跳过请附带 #skip-3d）。'
+  ].join('\n');
+}
+
 function hashText(text) {
   return createHash('sha256').update(String(text || ''), 'utf8').digest('hex').slice(0, 16);
 }
@@ -619,6 +734,13 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   const treeHasActiveSwarm = Boolean(hierarchy?.treeHasActiveSwarm);
 
   const injectSteps = [];
+  let cachedTurnEntries = null;
+  const getTurnEntries = () => {
+    if (cachedTurnEntries === null) {
+      cachedTurnEntries = readCurrentTurnEntries(payload, ctx);
+    }
+    return cachedTurnEntries;
+  };
   let cachedLowQuotaUiExempt = null;
   const isLowQuotaUiExempt = () => {
     if (cachedLowQuotaUiExempt === null) {
@@ -824,7 +946,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
           shouldInjectUi = true;
           signal = 'intent';
         } else if (Number.isFinite(invNum) && invNum >= 1) {
-          const trail = detectTurnFrontendFileTrail(payload, ctx);
+          const trail = detectTurnFileTrailFromEntries(getTurnEntries(), isFrontendUiPath);
           const allowFileTrail = trail.matched.length > 0 &&
             (trail.hasWrite || !isReadOnlyDiscussionOrQuestion(lastUserInput));
           if (allowFileTrail) {
@@ -837,7 +959,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
         compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
         if (compactionCount > Number(prevUi?.compactionCount || 0)) {
           const trail = Number.isFinite(invNum) && invNum >= 1
-            ? detectTurnFrontendFileTrail(payload, ctx)
+            ? detectTurnFileTrailFromEntries(getTurnEntries(), isFrontendUiPath)
             : { matched: [], hasWrite: false };
           const allowFileTrail = trail.matched.length > 0 &&
             (trail.hasWrite || !isReadOnlyDiscussionOrQuestion(lastUserInput));
@@ -870,6 +992,108 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
               skillPath,
               preset,
               designSystemPath,
+              signal,
+              compacted
+            })
+          }
+        });
+      }
+    }
+  }
+
+  // 通道 E：Sculta 3D 无头建模非默认开关覆写声明 + 零感知双信号自动唤醒（仅顶层主会话；非 3D 会话零注入零写盘）
+  if (!isChild) {
+    const s3dMode = getSculta3dMode(settings);
+    const s3dModeKey = `${conversationId}::onDemandSculta3dMode`;
+    const prevS3dModeRec = getStateKey(s3dModeKey, { dataDir, now });
+    const prevS3dMode = typeof prevS3dModeRec?.mode === 'string' ? prevS3dModeRec.mode : '';
+
+    if (s3dMode !== 'default') {
+      if (prevS3dMode !== s3dMode) {
+        const overrideText = formatSculta3dOverrideText(settings);
+        if (overrideText) {
+          markStateKey(s3dModeKey, { mode: s3dMode }, { dataDir, now });
+          injectSteps.push({
+            systemMessage: {
+              systemMessage: overrideText
+            }
+          });
+        }
+      }
+    } else if (prevS3dMode && prevS3dMode !== 'default') {
+      markStateKey(s3dModeKey, { mode: 'default' }, { dataDir, now });
+      injectSteps.push({
+        systemMessage: {
+          systemMessage: '【天工实时覆写】Sculta 3D 建模自触发: 已恢复开启（检测到 3D 硬表面建模意图或 .sculta 文件时自动唤醒，单次跳过 #skip-3d）。'
+        }
+      });
+    }
+
+    const s3d = qg?.sculta3d;
+    if (
+      s3d?.enabled !== false &&
+      s3d?.autoInjectEnabled !== false &&
+      !hasEscapeHatch(lastUserInput, '#skip-3d')
+    ) {
+      const s3dKey = `${conversationId}::onDemandSculta3d`;
+      const prevS3d = getStateKey(s3dKey, { dataDir, now });
+      const invNum = Number(payload?.invocationNum);
+      const triggeredByCommand = hasSculta3dSlashCommand(lastUserInput);
+      const triggeredByIntent = invNum === 0 && hasSculta3dIntent(lastUserInput);
+
+      let shouldInject3d = false;
+      let compacted = false;
+      let signal = '';
+      let compactionCount = 0;
+
+      if (!prevS3d) {
+        if (triggeredByCommand) {
+          shouldInject3d = true;
+          signal = 'command';
+        } else if (triggeredByIntent) {
+          shouldInject3d = true;
+          signal = 'intent';
+        } else if (Number.isFinite(invNum) && invNum >= 1) {
+          const trail = detectTurnFileTrailFromEntries(getTurnEntries(), isSculta3dPath);
+          const allowFileTrail = trail.matched.length > 0 &&
+            (trail.hasWrite || !isReadOnlyDiscussionOrQuestion(lastUserInput));
+          if (allowFileTrail) {
+            shouldInject3d = true;
+            signal = 'file_trail';
+          }
+        }
+      } else if (!isLowQuotaUiExempt()) {
+        compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
+        if (compactionCount > Number(prevS3d?.compactionCount || 0)) {
+          const trail = Number.isFinite(invNum) && invNum >= 1
+            ? detectTurnFileTrailFromEntries(getTurnEntries(), isSculta3dPath)
+            : { matched: [], hasWrite: false };
+          const allowFileTrail = trail.matched.length > 0 &&
+            (trail.hasWrite || !isReadOnlyDiscussionOrQuestion(lastUserInput));
+          const hasExplicitSignal = triggeredByCommand || triggeredByIntent || allowFileTrail;
+          const strippedForCompaction = stripCodeBlocksAndInlineCode(lastUserInput).trim();
+          const isPureNon3dTurn = isReadOnlyDiscussionOrQuestion(lastUserInput) ||
+            (SCULTA_BACKEND_EXCLUDE_RE.test(strippedForCompaction) && !SCULTA_3D_CONTEXT_RE.test(lastUserInput));
+          if (hasExplicitSignal || !isPureNon3dTurn) {
+            shouldInject3d = true;
+            compacted = true;
+            signal = triggeredByCommand
+              ? 'command'
+              : (triggeredByIntent ? 'intent' : (allowFileTrail ? 'file_trail' : 'compaction'));
+          }
+        }
+      }
+
+      if (shouldInject3d && !isLowQuotaUiExempt()) {
+        if (!prevS3d) {
+          compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
+        }
+        const skillPath = resolveSculta3dSkillPath();
+        markStateKey(s3dKey, { signal, compactionCount, injectedAt: now }, { dataDir, now });
+        injectSteps.push({
+          systemMessage: {
+            systemMessage: buildSculta3dInjectText({
+              skillPath,
               signal,
               compacted
             })

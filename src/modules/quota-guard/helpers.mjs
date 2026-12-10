@@ -150,6 +150,31 @@ export function isFrontendUiPath(filePath) {
 }
 
 /**
+ * 判定给定文件路径是否属于 Sculta 3D 建模脚本文件
+ */
+const SCULTA_SCRIPT_EXT_RE = /\.(?:sculta|forma)$/i;
+
+export function isSculta3dPath(filePath) {
+  const norm = String(filePath || '').trim().replace(/\\/g, '/').replace(/^\.\/+/, '');
+  if (!norm) return false;
+  if (UI_EXCLUDED_PATH_RE.test(norm) || UI_TEST_OR_DTS_RE.test(norm)) return false;
+  return SCULTA_SCRIPT_EXT_RE.test(norm);
+}
+
+/**
+ * 获取 Sculta 3D 建模自动唤醒当前生效模式：
+ * - 'default'：默认开启（启用且支持 PreInvocation 自动唤醒）
+ * - 'manual_only'：开启但关闭自动唤醒，仅保留手动 /sculta-3d 调用
+ * - 'off'：已关闭 Sculta 3D 自动唤醒
+ */
+export function getSculta3dMode(settings) {
+  const s3d = settings?.modules?.quotaGuard?.sculta3d;
+  if (s3d?.enabled === false) return 'off';
+  if (s3d?.autoInjectEnabled === false) return 'manual_only';
+  return 'default';
+}
+
+/**
  * 获取前端交互工艺自动唤醒（UI Craft）当前生效模式：
  * - 'default'：默认开启（含 PreInvocation 自动唤醒与静态扫描并轨）
  * - 'audit_only'：开启但关闭 PreInvocation 自动唤醒，仅保留审查静态扫描
@@ -253,6 +278,20 @@ export function formatUiCraftOverrideText(settings) {
 }
 
 /**
+ * 格式化 Sculta 3D 建模自动唤醒非默认态覆写声明（默认开启态返回空字符串，保持普通会话零注入静默）
+ */
+export function formatSculta3dOverrideText(settings) {
+  const mode = getSculta3dMode(settings);
+  if (mode === 'off') {
+    return '【天工实时覆写】Sculta 3D 建模自触发: 关闭（已跳过 PreInvocation 自动唤醒）。';
+  }
+  if (mode === 'manual_only') {
+    return '【天工实时覆写】Sculta 3D 建模自触发: 仅手动模式（已关闭自动唤醒，可显式使用 /sculta-3d）。';
+  }
+  return '';
+}
+
+/**
  * 格式化面向 PreToolUse 门禁的精简配置表（与 Swarm 实时配置表同源）
  */
 export function formatRoleTableText(settings) {
@@ -267,6 +306,7 @@ export function formatCapabilitiesInjectPreview(settings) {
   const overrideText = formatLiveVerificationOverrideText(settings);
   const dailyReviewOverrideText = formatDailyReviewOverrideText(settings);
   const uiCraftOverrideText = formatUiCraftOverrideText(settings);
+  const sculta3dOverrideText = formatSculta3dOverrideText(settings);
   const lines = [
     '# 通道 A：触发 /swarm 或活跃 Swarm 会话时由 PreInvocation 按需注入',
     swarmTable,
@@ -292,6 +332,12 @@ export function formatCapabilitiesInjectPreview(settings) {
     lines.push(uiCraftOverrideText);
   } else {
     lines.push('（当前为默认开启态：非前端会话零注入；检测到前端界面意图或读取前端 UI 文件时静默唤醒 ui-craft，并在审查出口自动并轨静态扫描线索，单次跳过 #skip-ui-craft）');
+  }
+  lines.push('', '# 通道 E：Sculta 3D 建模按需自触发（默认开启）');
+  if (sculta3dOverrideText) {
+    lines.push(sculta3dOverrideText);
+  } else {
+    lines.push('（当前为默认开启态：非 3D 会话零注入；检测到硬表面/CAD 3D 建模意图或 .sculta 脚本轨迹时静默唤醒 sculta-3d，单次跳过 #skip-3d）');
   }
   return lines.join('\n');
 }

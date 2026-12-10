@@ -11,13 +11,15 @@ import { formatModelLabel } from './models.mjs';
 import { readPricingCache } from './pricing-store.mjs';
 import { readCacheStats } from './cache-monitor.mjs';
 import { readQuotaSamples } from './antigravity-db.mjs';
-import { formatCapabilitiesInjectPreview, getUiCraftMode } from '../modules/quota-guard/helpers.mjs';
+import { buildPluginContextTaxReport } from './prefix-fingerprint.mjs';
+import { createDefaultDailyReviewStats, readDailyReviewStats } from './daily-review-stats.mjs';
+import { formatCapabilitiesInjectPreview, getSculta3dMode, getUiCraftMode } from '../modules/quota-guard/helpers.mjs';
 
 const MAX_DOC_PREVIEW_CHARS = 48_000;
 
 const HOOK_DESCRIPTIONS = Object.freeze({
   PreToolUse: '拦截 swarm / invoke_subagent / run_workflow 误切 3P、低配额新派、未声明模型、Swarm 蓝图前置/Wave 0/写范围冲突与老会话越线开下阶段，并在 git commit 前优先拦截高置信仓库卫生硬伤与校验非 Swarm 中大型改动独立审查（自动并轨前端与仓库卫生静态线索）',
-  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、按需注入 Swarm 配表与次级施工手册（含压缩重注）、UI Craft 前端交互工艺双信号唤醒、实机验证/日常审查/UI Craft 非默认开关覆写、计划漂移与阶段接力提醒',
+  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、按需注入 Swarm 配表与次级施工手册（含压缩重注）、UI Craft 前端工艺与 Sculta 3D 建模双信号自触发、非默认开关覆写、计划漂移与阶段接力提醒',
   Stop: '检查活跃 Swarm 蓝图五段闭环、实施波次或日常非 Swarm 中大型改动是否遗漏独立审查（涉前端改动附带静态扫描线索）、源码改动是否遗漏实机流程验证，以及阶段接力会话是否遗漏拉起下一棒'
 });
 
@@ -363,7 +365,16 @@ export function buildServicesSnapshot({
 /**
  * 汇总面向 Agent 的生效约束、钩子、MCP 工具、常驻规则与技能只读清单
  */
-export function buildCapabilitiesSnapshot({ pluginRoot = '', settings } = {}) {
+export function buildCapabilitiesSnapshot({
+  pluginRoot = '',
+  settings,
+  dataDir = '',
+  appDataDir,
+  configRoot,
+  workspaceRoot = '',
+  includeLocalPlugins = false,
+  pluginContextTaxOverride = undefined
+} = {}) {
   const safeSettings = settings || {};
   const globalEnabled = safeSettings.enabled !== false;
   const qg = safeSettings.modules?.quotaGuard || {};
@@ -437,6 +448,15 @@ export function buildCapabilitiesSnapshot({ pluginRoot = '', settings } = {}) {
         qg.uiCraft?.staticAuditEnabled !== false
       ),
       mode: qgEnabled ? getUiCraftMode(safeSettings) : 'off'
+    },
+    sculta3d: {
+      enabled: Boolean(qgEnabled && qg.sculta3d?.enabled !== false),
+      autoInjectEnabled: Boolean(
+        qgEnabled &&
+        qg.sculta3d?.enabled !== false &&
+        qg.sculta3d?.autoInjectEnabled !== false
+      ),
+      mode: qgEnabled ? getSculta3dMode(safeSettings) : 'off'
     },
     repoHygiene: {
       enabled: Boolean(qgEnabled && qg.repoHygiene?.enabled !== false),
@@ -569,11 +589,35 @@ export function buildCapabilitiesSnapshot({ pluginRoot = '', settings } = {}) {
     }
   }
 
+  // 6. 日常代码审查门禁命中率观测统计（仅传 dataDir 时读取，避免单测污染或误读本机真实目录）
+  let dailyReviewStats;
+  try {
+    dailyReviewStats = dataDir
+      ? readDailyReviewStats({ dataDir })
+      : { ...createDefaultDailyReviewStats(), totalIntercepted: 0, totalPassed: 0, totalEvaluated: 0 };
+  } catch {
+    dailyReviewStats = { ...createDefaultDailyReviewStats(), totalIntercepted: 0, totalPassed: 0, totalEvaluated: 0 };
+  }
+
+  // 7. 已启用插件上下文税与冲突体检（支持 Sidecar 传入 TTL 缓存结果；单测默认隔离不读本机真实目录）
+  let pluginContextTax = null;
+  if (pluginContextTaxOverride !== undefined) {
+    pluginContextTax = pluginContextTaxOverride;
+  } else if (includeLocalPlugins || appDataDir || configRoot) {
+    try {
+      pluginContextTax = buildPluginContextTaxReport({ appDataDir, configRoot, workspaceRoot });
+    } catch {
+      pluginContextTax = null;
+    }
+  }
+
   return {
     generatedAt: Date.now(),
     injectedPromptPreview,
     roles,
     guardSummary,
+    dailyReviewStats,
+    pluginContextTax,
     hooks,
     mcp,
     rules,

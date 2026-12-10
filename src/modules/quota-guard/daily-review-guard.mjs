@@ -24,7 +24,8 @@ import {
   resolveWorkspaceHintFromPayload
 } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
-import { getStateKey, markStateKey } from '../../core/state.mjs';
+import { recordDailyReviewOutcome } from '../../core/daily-review-stats.mjs';
+import { updateStateKey } from '../../core/state.mjs';
 import { auditFrontendFiles, formatUiAuditFindings } from '../../core/ui-static-audit.mjs';
 import { hasEscapeHatch, isConversationInWindDown, isFrontendUiPath } from './helpers.mjs';
 import { collectReviewHygieneSummary, inspectGitCommitTargets } from './repo-hygiene-guard.mjs';
@@ -787,11 +788,11 @@ function buildDailyReviewGateReason({
   const lines = [
     `${header}：${deltaSummary}。`,
     `- 本轮实质改动文件：${fileList}`,
-    `- 审查规范（按需 read_file，严禁自审或拿探索子代理凑数）：${reviewSkillPath}`
+    `- 审查规范（按需 read_file，不以自审或探索子代理替代独立盲审）：${reviewSkillPath}`
   ];
 
   if (checklistPaths.length > 0) {
-    lines.push(`- 项目自检清单（必须传给审查专家逐条核对）：${checklistPaths.join('、')}`);
+    lines.push(`- 项目自检清单（传给审查专家逐条核对）：${checklistPaths.join('、')}`);
   } else {
     lines.push('- 项目自检清单：当前未发现 docs/review-checklist.md 或 .claude/review-checklist.md（如审出新类型架构暗病，修完建议沉淀）。');
   }
@@ -799,7 +800,7 @@ function buildDailyReviewGateReason({
   if (uiCraftSkillPath && frontendFiles.length > 0) {
     const uiLabels = frontendFiles.slice(0, 6).map((p) => toDisplayFileLabel(p)).join('、');
     lines.push(
-      `- 前端交互工艺规范（涉前端改动 ${uiLabels}，请审查员一并按需 read_file 核查交互状态完整度与模板味）：${uiCraftSkillPath}`
+      `- 前端交互工艺规范（涉前端改动 ${uiLabels}，请审查员按需 read_file 核查交互状态完整度与模板味）：${uiCraftSkillPath}`
     );
     if (uiAuditText) {
       lines.push(`- 前端静态扫描线索（请审查员对照核实 file:line，确认属实一并纳入修复清单）：\n${uiAuditText}`);
@@ -811,13 +812,13 @@ function buildDailyReviewGateReason({
   }
 
   lines.push(
-    '- 请立即按变动类型派出 1–3 名正交对抗只读审查子代理（invoke_subagent, TypeName: "research", Model: "flash"，Role 含 Reviewer/Auditor/审查，Prompt 带改动文件清单与自检清单路径），重点交叉核查：状态机/并发/静默失败、与未改既有文件的耦合与宿主边界、规格符合度与测试反证。',
+    '- 按变动类型派出 1–3 名正交对抗只读审查子代理（invoke_subagent, TypeName: "research", Model: "flash"，Role 含 Reviewer/Auditor/审查，Prompt 带改动文件清单与自检清单路径），重点交叉核查：状态机/并发/静默失败、与未改既有文件的耦合与宿主边界、规格符合度与测试反证。',
     '- 收到报告后由主会话逐条 read_file 核实并修复确认问题，重跑构建/单测后即可正常提交或收尾（单次跳过请在用户消息中附带 #skip-review）。'
   );
 
   if (attemptNumber >= 2) {
     lines.push(
-      `【第 ${attemptNumber}/${maxIntercepts} 次警告】检测到同一批代码仍未补充独立审查子代理即再次尝试${isCommit ? '提交' : '收尾'}，请勿跳过审查直接敷衍结束。`
+      `【第 ${attemptNumber}/${maxIntercepts} 次警告】同一批改动尚未补充独立审查子代理即再次尝试${isCommit ? '提交' : '收尾'}，建议完成盲审后再继续（或由用户加 #skip-review 明确跳过）。`
     );
   }
 
@@ -836,7 +837,7 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
   if (!conversationId) return null;
 
   const lastUserInput = String(payload?.lastUserInput || '');
-  if (hasEscapeHatch(lastUserInput, '#skip-review')) return null;
+  const skippedByTag = hasEscapeHatch(lastUserInput, '#skip-review');
 
   const hierarchy = typeof getHierarchy === 'function' ? getHierarchy() : null;
   if (hierarchy?.self?.isChild) return null;
@@ -866,23 +867,63 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
     minChangedLines,
     knownReviewSubagentIds
   });
-  if (!analysis.needsReview) return null;
 
-  const stateKey = `${conversationId}::dailyReviewIntercept::${analysis.writeAnchor}`;
-  const prev = getStateKey(stateKey, { dataDir, now });
-  const prevCount = Number(prev?.count || 0);
-  if (prevCount >= maxIntercepts) {
+  const recordOutcomeOnce = (outcome) => {
+    const anchor = analysis.writeAnchor || 'none';
+    const statKey = `${conversationId}::dailyReviewStat::${outcome}::${anchor}`;
+    let claimed = false;
+    const written = updateStateKey(statKey, (existing) => {
+      if (existing) return null;
+      claimed = true;
+      return { outcome, exitKind };
+    }, { dataDir, now });
+    if (written && claimed) {
+      recordDailyReviewOutcome(outcome, { dataDir, now });
+    }
+  };
+
+  if (skippedByTag) {
+    if (analysis.needsReview) {
+      recordOutcomeOnce('skippedByTag');
+    }
     return null;
   }
 
-  const nextCount = prevCount + 1;
-  markStateKey(stateKey, {
-    count: nextCount,
-    lastExit: exitKind,
-    writeAnchor: analysis.writeAnchor,
-    files: analysis.substantiveFiles,
-    changedLines: analysis.changedLines
+  if (!analysis.needsReview) {
+    if (analysis.reasonCode === 'reviewed') {
+      recordOutcomeOnce('passedReviewed');
+    } else if (analysis.reasonCode === 'targeted_fix_after_review') {
+      recordOutcomeOnce('passedTargetedFix');
+    }
+    return null;
+  }
+
+  const stateKey = `${conversationId}::dailyReviewIntercept::${analysis.writeAnchor}`;
+  let capped = false;
+  let nextCount = 0;
+  updateStateKey(stateKey, (prev) => {
+    const prevCount = Number(prev?.count || 0);
+    if (prevCount >= maxIntercepts) {
+      capped = true;
+      return null;
+    }
+    nextCount = prevCount + 1;
+    return {
+      count: nextCount,
+      lastExit: exitKind,
+      writeAnchor: analysis.writeAnchor,
+      files: analysis.substantiveFiles,
+      changedLines: analysis.changedLines
+    };
   }, { dataDir, now });
+  if (capped) {
+    recordOutcomeOnce('failOpenCapped');
+    return null;
+  }
+  if (nextCount === 0) {
+    // 极端锁写失败 Fail-Open：仍按第 1 次尝试生成提示，不产生非法 0/N 文案
+    nextCount = 1;
+  }
 
   const reviewSkillPath = resolveReviewSkillPath();
   const checklistPaths = resolveProjectChecklistPaths(payload);
@@ -954,6 +995,7 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy, getChil
   });
 
   const isCommit = exitKind === 'commit';
+  recordDailyReviewOutcome(isCommit ? 'interceptedCommit' : 'interceptedStop', { dataDir, now });
   appendEvent({
     ts: now,
     event: isCommit ? 'PreToolUse' : 'Stop',

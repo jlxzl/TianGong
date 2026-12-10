@@ -25,6 +25,7 @@
   - **Shadow DOM 弹窗 / 抽屉焦点归还**：侧栏 `<dialog>`（如日志弹窗、文档预览弹窗）及宿主注入浮层/预览抽屉打开前须记录原触发元素（穿透 `shadowRoot.activeElement` 并校验 `isConnected`），关闭或按 `Escape` 退出后将键盘焦点安全归还至原触发按钮；
   - **零结果一键清除筛选救援**：凡带关键字搜索或条件筛选的列表/表格（如守护事件表、会话列表、日志流、工具/文件清单），必须区分「全量无数据」与「筛选条件无匹配」，后者的空态须提供一键「清除筛选/重置条件」救援按钮直接恢复视图。
 - **安全与打包门禁**：`src/sidecar/*` 与 `src/ui/*` 严禁 `innerHTML` / `outerHTML` / `insertAdjacentHTML`、严禁 emoji、`overview-client.js` 样式前缀统一 `.tg-srv-`；所有面向客户端内联的脚本须走 `scripts/build.mjs` 压缩与安全断言，留意 `dist/sidecar.mjs` 体积膨胀。
+- **左侧栏新增表格与主题令牌同步**：凡在 `src/ui/index.html` 新增面板表格，必须同步登记至 `src/ui/styles.css` 的公共表格样式组、`@container (width < 600px)` 卡片堆叠组与 `--label-1..6`，首列单元格使用 `<th scope="row">`；状态色值一律复用既有宿主主题变量（`--success`、`--warning`、`--danger`、`--accent`），禁止引用未定义的 CSS 自定义属性。
 
 ## 3. Hook 门禁链、会话隔离与多工作区归属
 

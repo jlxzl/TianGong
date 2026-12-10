@@ -19,7 +19,9 @@ import {
   type QuotaHistoryViewPayload
 } from './quota-history-view';
 import {
+  formatExactInt,
   formatQuotaCompactTokens,
+  formatTokens,
   sanitizeNumberFormat,
   setNumberFormatMode
 } from '../core/number-format.mjs';
@@ -323,12 +325,19 @@ interface CapabilitiesSnapshot {
       staticAuditEnabled: boolean;
       mode: 'default' | 'audit_only' | 'inject_only' | 'off';
     };
+    sculta3d?: {
+      enabled: boolean;
+      autoInjectEnabled: boolean;
+      mode: 'default' | 'manual_only' | 'off';
+    };
     repoHygiene?: {
       enabled: boolean;
       commitGateEnabled: boolean;
       reviewAttachEnabled: boolean;
       blockPersonalPaths: PersonalPathPolicy;
     };
+    dailyReviewMinFiles?: number;
+    dailyReviewMinLines?: number;
     escalationRetryLimit: number;
     singleSession5hPct: number;
     swarm5hSoftPct: number;
@@ -336,6 +345,69 @@ interface CapabilitiesSnapshot {
     weeklySoftPct: number;
     weeklyHardPct: number;
   };
+  dailyReviewStats?: {
+    interceptedCommit: number;
+    interceptedStop: number;
+    passedReviewed: number;
+    passedTargetedFix: number;
+    skippedByTag: number;
+    failOpenCapped: number;
+    totalIntercepted: number;
+    totalPassed: number;
+    totalEvaluated: number;
+    updatedAt: number;
+  };
+  pluginContextTax?: {
+    generatedAt: number;
+    plugins: Array<{
+      id: string;
+      name: string;
+      version: string;
+      scope: string;
+      rulesCount: number;
+      rulesBytes: number;
+      maxRuleFileBytes: number;
+      rulesTokens: number;
+      ruleSizeStatus: 'ok' | 'warn' | 'over';
+      skillsCount: number;
+      skillsTokens: number;
+      mcpServers: string[];
+      mcpCount: number;
+      hooks: {
+        configured: boolean;
+        events: string[];
+        hookCount: number;
+        hasSessionStart: boolean;
+        interceptsReadFile: boolean;
+      };
+      totalStaticTokens: number;
+    }>;
+    globalPrefix: {
+      rulesBytes: number;
+      rulesTokens: number;
+      skillsCount: number;
+      skillsTokens: number;
+    };
+    summary: {
+      totalEnabledPlugins: number;
+      totalRulesBytes: number;
+      totalRulesTokens: number;
+      totalSkillsCount: number;
+      totalSkillsTokens: number;
+      totalStaticTokens: number;
+      ruleBudgetTokens: number;
+      ruleBudgetPct: number;
+      sessionStartCount: number;
+      conflictCount: number;
+    };
+    conflicts: Array<{
+      severity: 'warn' | 'info';
+      code: string;
+      title: string;
+      detail: string;
+      plugins: string[];
+    }>;
+  } | null;
   hooks: Array<{
     event: string;
     configured: boolean;
@@ -369,7 +441,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.19.0';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.20.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -1453,6 +1525,17 @@ function renderSettings(settings: any) {
       Boolean(settings.enabled && qg.enabled && !ucEnabled)
     );
 
+    const s3d = qg.sculta3d || {};
+    const s3dEnabled = typeof s3d.enabled === 'boolean' ? s3d.enabled : true;
+    const s3dEnabledEl = shadowRoot.getElementById('sculta-3d-enabled') as HTMLInputElement | null;
+    if (s3dEnabledEl) s3dEnabledEl.checked = s3dEnabled;
+    const s3dAutoInjectEl = shadowRoot.getElementById('sculta-3d-auto-inject') as HTMLInputElement | null;
+    if (s3dAutoInjectEl) s3dAutoInjectEl.checked = typeof s3d.autoInjectEnabled === 'boolean' ? s3d.autoInjectEnabled : true;
+    shadowRoot.getElementById('sculta-3d-fields-area')?.classList.toggle(
+      'is-disabled-area',
+      Boolean(settings.enabled && qg.enabled && !s3dEnabled)
+    );
+
     const rhRaw = qg.repoHygiene;
     const rh: Partial<RepoHygieneSettings> = rhRaw && typeof rhRaw === 'object' ? rhRaw : {};
     const rhEnabled = typeof rh.enabled === 'boolean' ? rh.enabled : true;
@@ -1540,6 +1623,7 @@ function renderSettings(settings: any) {
     syncInsightsRangeFromSettings(settings);
     if (numberFormatChanged) {
       insightsView?.rerender();
+      if (lastCapabilities) renderCapabilities(lastCapabilities, { preserveDirty: true });
     }
     if (currentQuotaSnapshot !== null) {
       renderQuota(currentQuotaSnapshot);
@@ -1773,6 +1857,10 @@ function collectPatchFromForm() {
           autoInjectEnabled: (shadowRoot.getElementById('ui-craft-auto-inject') as HTMLInputElement | null)?.checked ?? true,
           staticAuditEnabled: (shadowRoot.getElementById('ui-craft-static-audit') as HTMLInputElement | null)?.checked ?? true
         },
+        sculta3d: {
+          enabled: (shadowRoot.getElementById('sculta-3d-enabled') as HTMLInputElement | null)?.checked ?? true,
+          autoInjectEnabled: (shadowRoot.getElementById('sculta-3d-auto-inject') as HTMLInputElement | null)?.checked ?? true
+        },
         repoHygiene: {
           enabled: (shadowRoot.getElementById('repo-hygiene-enabled') as HTMLInputElement | null)?.checked ?? true,
           commitGateEnabled: (shadowRoot.getElementById('repo-hygiene-commit-gate') as HTMLInputElement | null)?.checked ?? true,
@@ -1883,6 +1971,14 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
             sc.settings.modules?.quotaGuard?.uiCraft?.enabled === false
           )
         );
+        shadowRoot.getElementById('sculta-3d-fields-area')?.classList.toggle(
+          'is-disabled-area',
+          Boolean(
+            sc.settings.enabled &&
+            sc.settings.modules?.quotaGuard?.enabled &&
+            sc.settings.modules?.quotaGuard?.sculta3d?.enabled === false
+          )
+        );
         shadowRoot.getElementById('repo-hygiene-fields-area')?.classList.toggle(
           'is-disabled-area',
           Boolean(
@@ -1905,6 +2001,7 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
         syncInsightsRangeFromSettings(sc.settings);
         if (setNumberFormatMode(sc.settings.modules?.insights?.numberFormat)) {
           insightsView?.rerender();
+          if (lastCapabilities) renderCapabilities(lastCapabilities, { preserveDirty: true });
         }
         if (sc.quota !== undefined) {
           renderQuota(sc.quota);
@@ -2635,10 +2732,12 @@ function syncDisabledAreasFromForm() {
   const globalOn = Boolean((shadowRoot.getElementById('global-enabled') as HTMLInputElement | null)?.checked ?? true);
   const qgOn = Boolean((shadowRoot.getElementById('qg-enabled') as HTMLInputElement | null)?.checked ?? true);
   const ucOn = Boolean((shadowRoot.getElementById('ui-craft-enabled') as HTMLInputElement | null)?.checked ?? true);
+  const s3dOn = Boolean((shadowRoot.getElementById('sculta-3d-enabled') as HTMLInputElement | null)?.checked ?? true);
   const rhOn = Boolean((shadowRoot.getElementById('repo-hygiene-enabled') as HTMLInputElement | null)?.checked ?? true);
   const dsOn = Boolean((shadowRoot.getElementById('ds-enabled') as HTMLInputElement | null)?.checked ?? true);
   shadowRoot.getElementById('quota-guard-fields-area')?.classList.toggle('is-disabled-area', !globalOn || !qgOn);
   shadowRoot.getElementById('ui-craft-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !ucOn);
+  shadowRoot.getElementById('sculta-3d-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !s3dOn);
   shadowRoot.getElementById('repo-hygiene-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !rhOn);
   shadowRoot.getElementById('dev-servers-policy-area')?.classList.toggle('is-disabled-area', !globalOn || !dsOn);
 }
@@ -2655,6 +2754,7 @@ $('settings-form').addEventListener('change', (e) => {
     target &&
     (target.id === 'qg-enabled' ||
       target.id === 'ui-craft-enabled' ||
+      target.id === 'sculta-3d-enabled' ||
       target.id === 'repo-hygiene-enabled' ||
       target.id === 'ds-enabled')
   ) {
@@ -3253,9 +3353,11 @@ function closeDocPreviewDialog() {
   if (dlg.open) dlg.close();
 }
 
-function renderCapabilities(cap: CapabilitiesSnapshot) {
+function renderCapabilities(cap: CapabilitiesSnapshot, opts: { preserveDirty?: boolean } = {}) {
   lastCapabilities = cap;
-  capabilitiesDirty = false;
+  if (!opts.preserveDirty) {
+    capabilitiesDirty = false;
+  }
 
   const flagsEl = shadowRoot.getElementById('cap-guard-flags');
   if (flagsEl && cap.guardSummary) {
@@ -3287,6 +3389,12 @@ function renderCapabilities(cap: CapabilitiesSnapshot) {
               ? 'UI Craft 仅自动唤醒'
               : 'UI Craft 关闭'));
         parts.push(uiCraftLabel);
+      }
+      if (g.sculta3d && typeof g.sculta3d === 'object') {
+        const s3dLabel = g.sculta3d.mode === 'default'
+          ? 'Sculta 3D 自触发开启'
+          : (g.sculta3d.mode === 'manual_only' ? 'Sculta 3D 仅手动' : 'Sculta 3D 关闭');
+        parts.push(s3dLabel);
       }
       if (g.repoHygiene && typeof g.repoHygiene === 'object') {
         const rhLabel = !g.repoHygiene.enabled
@@ -3321,6 +3429,177 @@ function renderCapabilities(cap: CapabilitiesSnapshot) {
   const promptPre = shadowRoot.getElementById('cap-prompt-preview');
   if (promptPre) {
     promptPre.textContent = cap.injectedPromptPreview || '暂无注入配置表';
+  }
+
+  // 渲染日常代码审查门禁观测
+  const drSummaryEl = shadowRoot.getElementById('cap-dr-stats-summary');
+  const drGridEl = shadowRoot.getElementById('cap-dr-stats-grid');
+  const drStats = cap.dailyReviewStats;
+  if (drSummaryEl) {
+    const minFiles = cap.guardSummary?.dailyReviewMinFiles ?? 3;
+    const minLines = cap.guardSummary?.dailyReviewMinLines ?? 60;
+    if (!drStats || drStats.totalEvaluated === 0) {
+      drSummaryEl.textContent = `当前阈值 >= ${minFiles} 文件或 >= ${minLines} 行 · 暂无累计判定样本`;
+    } else {
+      const passRate = Math.round((drStats.totalPassed / drStats.totalEvaluated) * 100);
+      drSummaryEl.textContent = `阈值 >= ${minFiles} 文件 / ${minLines} 行 · 累计 ${drStats.totalEvaluated} 次判定（合规放行占比 ${passRate}%）`;
+    }
+  }
+  if (drGridEl) {
+    drGridEl.textContent = '';
+    const metrics: Array<{ label: string; value: number; tone?: string; hint: string }> = [
+      { label: '提交前拦截', value: drStats?.interceptedCommit ?? 0, tone: (drStats?.interceptedCommit ?? 0) > 0 ? 'warn' : 'muted', hint: 'PreToolUse git commit 拦截次数' },
+      { label: '收尾兜底拦截', value: drStats?.interceptedStop ?? 0, tone: (drStats?.interceptedStop ?? 0) > 0 ? 'warn' : 'muted', hint: 'Stop 门禁提醒补审次数' },
+      { label: '审后合规通过', value: drStats?.passedReviewed ?? 0, tone: (drStats?.passedReviewed ?? 0) > 0 ? 'ok' : 'muted', hint: '已完成独立盲审并一次放行' },
+      { label: '定向小修放行', value: drStats?.passedTargetedFix ?? 0, tone: 'muted', hint: '审后对已审文件小改免循环放行' },
+      { label: '#skip-review 跳过', value: drStats?.skippedByTag ?? 0, tone: 'muted', hint: '通过逃生口显式跳过审查次数' },
+      { label: '达上限 Fail-Open', value: drStats?.failOpenCapped ?? 0, tone: (drStats?.failOpenCapped ?? 0) > 0 ? 'warn' : 'muted', hint: '同批次超过最大拦截次数自动放行' }
+    ];
+    for (const m of metrics) {
+      const tile = document.createElement('div');
+      tile.className = 'cap-metric-tile';
+      tile.title = m.hint;
+      const lbl = document.createElement('span');
+      lbl.className = 'cap-metric-label';
+      lbl.textContent = m.label;
+      const val = document.createElement('span');
+      val.className = `cap-metric-value${m.tone === 'ok' ? ' is-ok' : (m.tone === 'warn' ? ' is-warn' : '')}`;
+      val.textContent = formatExactInt(m.value);
+      tile.append(lbl, val);
+      drGridEl.appendChild(tile);
+    }
+  }
+
+  // 渲染已启用插件上下文税与冲突体检
+  const taxSummaryEl = shadowRoot.getElementById('cap-plugin-tax-summary');
+  const taxConflictsEl = shadowRoot.getElementById('cap-plugin-tax-conflicts');
+  const taxTbody = shadowRoot.getElementById('cap-plugin-tax-tbody');
+  const tax = cap.pluginContextTax;
+  if (taxSummaryEl) {
+    if (!tax) {
+      taxSummaryEl.textContent = '未启用本地插件前缀扫描';
+    } else {
+      const s = tax.summary;
+      const conflictText = s.conflictCount > 0 ? ` · ${s.conflictCount} 项提醒` : ' · 无冲突';
+      taxSummaryEl.textContent = `已启用 ${s.totalEnabledPlugins} 个插件 · 常驻规则约 ${formatTokens(s.totalRulesTokens)} / ${formatTokens(s.ruleBudgetTokens || 20000)} (${s.ruleBudgetPct}%) · 静态前缀约 ${formatTokens(s.totalStaticTokens)}${conflictText}`;
+    }
+  }
+  if (taxConflictsEl) {
+    taxConflictsEl.textContent = '';
+    const conflicts = Array.isArray(tax?.conflicts) ? tax.conflicts : [];
+    if (conflicts.length === 0) {
+      taxConflictsEl.hidden = true;
+    } else {
+      taxConflictsEl.hidden = false;
+      for (const c of conflicts) {
+        const item = document.createElement('div');
+        item.className = `cap-conflict-item ${c.severity === 'warn' ? 'is-warn' : 'is-info'}`;
+        const badge = document.createElement('span');
+        badge.className = c.severity === 'warn' ? 'status-pill is-warn' : 'status-pill is-muted';
+        badge.textContent = c.severity === 'warn' ? '冲突预警' : '优化提示';
+        const body = document.createElement('div');
+        body.className = 'cap-conflict-body';
+        const title = document.createElement('strong');
+        title.className = 'cap-conflict-title';
+        title.textContent = c.title;
+        const detail = document.createElement('span');
+        detail.className = 'cap-conflict-detail';
+        detail.textContent = c.detail;
+        body.append(title, detail);
+        item.append(badge, body);
+        taxConflictsEl.appendChild(item);
+      }
+    }
+  }
+  if (taxTbody) {
+    taxTbody.textContent = '';
+    const pluginList = Array.isArray(tax?.plugins) ? tax.plugins : [];
+    if (!tax) {
+      const tr = document.createElement('tr');
+      tr.className = 'empty-row';
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.textContent = '当前未挂载本机插件扫描源。';
+      tr.appendChild(td);
+      taxTbody.appendChild(tr);
+    } else if (pluginList.length === 0) {
+      const tr = document.createElement('tr');
+      tr.className = 'empty-row';
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.textContent = '未检测到已启用插件（全局前缀规则约 ' + formatTokens(tax.globalPrefix?.rulesTokens || 0) + ' tokens）。';
+      tr.appendChild(td);
+      taxTbody.appendChild(tr);
+    } else {
+      for (const p of pluginList) {
+        const tr = document.createElement('tr');
+
+        const tdName = document.createElement('th');
+        tdName.scope = 'row';
+        const nameWrap = document.createElement('div');
+        nameWrap.className = 'cap-item-main';
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'cap-item-name';
+        nameSpan.textContent = p.version ? `${p.name} v${p.version}` : p.name;
+        const scopeSpan = document.createElement('span');
+        scopeSpan.className = 'hint';
+        scopeSpan.textContent = p.scope === 'workspace' ? '工作区插件' : '全局插件';
+        nameWrap.append(nameSpan, scopeSpan);
+        tdName.appendChild(nameWrap);
+
+        const tdRules = document.createElement('td');
+        tdRules.className = 'num-cell';
+        if (p.rulesCount === 0) {
+          tdRules.textContent = '无';
+        } else {
+          const ruleText = `${formatBytesLabel(p.rulesBytes)} (~${formatTokens(p.rulesTokens)})`;
+          tdRules.appendChild(document.createTextNode(ruleText));
+          if (p.ruleSizeStatus === 'over' || p.ruleSizeStatus === 'warn') {
+            const flag = document.createElement('span');
+            flag.className = p.ruleSizeStatus === 'over' ? 'status-pill is-warn cap-inline-pill' : 'status-pill is-muted cap-inline-pill';
+            flag.textContent = p.ruleSizeStatus === 'over' ? '超24KB' : '近上限';
+            tdRules.appendChild(flag);
+          }
+        }
+
+        const tdSkills = document.createElement('td');
+        tdSkills.className = 'num-cell';
+        tdSkills.textContent = p.skillsCount > 0 ? `${p.skillsCount} 项 (~${formatTokens(p.skillsTokens)})` : '无';
+
+        const tdMcp = document.createElement('td');
+        tdMcp.className = 'num-cell';
+        tdMcp.textContent = p.mcpCount > 0 ? `${p.mcpCount} (${p.mcpServers.slice(0, 2).join(', ')})` : '无';
+
+        const tdHooks = document.createElement('td');
+        if (!p.hooks?.configured || p.hooks.events.length === 0) {
+          tdHooks.textContent = '无';
+        } else {
+          const hookText = document.createElement('span');
+          hookText.className = 'mono-path';
+          hookText.textContent = p.hooks.events.join(', ');
+          tdHooks.appendChild(hookText);
+          if (p.hooks.hasSessionStart) {
+            const pill = document.createElement('span');
+            pill.className = 'status-pill is-muted cap-inline-pill';
+            pill.textContent = '含启动钩子';
+            tdHooks.appendChild(pill);
+          }
+          if (p.hooks.interceptsReadFile) {
+            const pill = document.createElement('span');
+            pill.className = 'status-pill is-warn cap-inline-pill';
+            pill.textContent = '拦read_file';
+            tdHooks.appendChild(pill);
+          }
+        }
+
+        const tdTotal = document.createElement('td');
+        tdTotal.className = 'num-cell';
+        tdTotal.textContent = `~${formatTokens(p.totalStaticTokens)}`;
+
+        tr.append(tdName, tdRules, tdSkills, tdMcp, tdHooks, tdTotal);
+        taxTbody.appendChild(tr);
+      }
+    }
   }
 
   const hooksList = shadowRoot.getElementById('cap-hooks-list');
@@ -3469,6 +3748,21 @@ function renderCapabilitiesErrorFallback(msg: string) {
   if (flagsEl) flagsEl.textContent = '读取失败';
   const promptPre = shadowRoot.getElementById('cap-prompt-preview');
   if (promptPre) promptPre.textContent = `加载生效能力与配表失败：${msg}`;
+  const drSummaryEl = shadowRoot.getElementById('cap-dr-stats-summary');
+  if (drSummaryEl) drSummaryEl.textContent = '读取失败';
+  const taxSummaryEl = shadowRoot.getElementById('cap-plugin-tax-summary');
+  if (taxSummaryEl) taxSummaryEl.textContent = '读取失败';
+  const taxTbody = shadowRoot.getElementById('cap-plugin-tax-tbody');
+  if (taxTbody) {
+    taxTbody.textContent = '';
+    const tr = document.createElement('tr');
+    tr.className = 'empty-row';
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.textContent = `读取插件上下文税失败：${msg}`;
+    tr.appendChild(td);
+    taxTbody.appendChild(tr);
+  }
 }
 
 async function refreshCapabilities(opts: { silent?: boolean } = {}) {
@@ -3476,7 +3770,7 @@ async function refreshCapabilities(opts: { silent?: boolean } = {}) {
   const reqSeq = ++capabilitiesSeq;
   if (!opts.silent) setStatus('正在刷新生效能力清单…');
   try {
-    const res = await callAppTool('tg_get_capabilities', {});
+    const res = await callAppTool('tg_get_capabilities', { force: !opts.silent });
     if (disposed || reqSeq !== capabilitiesSeq) return;
     const sc = res?.structuredContent as CapabilitiesSnapshot | undefined;
     if (!sc || typeof sc !== 'object' || !Array.isArray(sc.hooks)) {

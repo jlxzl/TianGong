@@ -661,7 +661,8 @@ export type SessionGuardInjectionChannel =
   | 'swarm_table'
   | 'live_verify'
   | 'daily_review'
-  | 'ui_craft';
+  | 'ui_craft'
+  | 'sculta_3d';
 
 export interface SessionGuardInjectionItem {
   channel: SessionGuardInjectionChannel;
@@ -675,7 +676,7 @@ export interface SessionGuardInjectionItem {
 }
 
 export interface SessionGuardOverrideItem {
-  key: 'quotaGuard' | 'liveVerification' | 'dailyReview' | 'uiCraft';
+  key: 'quotaGuard' | 'liveVerification' | 'dailyReview' | 'uiCraft' | 'sculta3d';
   label: string;
   mode: string;
   detail: string;
@@ -692,6 +693,7 @@ export interface SessionGuardWindDownState {
 }
 
 export type UiCraftEffectiveMode = 'default' | 'audit_only' | 'inject_only' | 'off';
+export type Sculta3dEffectiveMode = 'default' | 'manual_only' | 'off';
 
 export interface SessionGuardContextSnapshot {
   onDemandInjections: SessionGuardInjectionItem[];
@@ -699,6 +701,7 @@ export interface SessionGuardContextSnapshot {
   escapeHatches: string[];
   windDownState: SessionGuardWindDownState;
   uiCraftMode: UiCraftEffectiveMode;
+  sculta3dMode?: Sculta3dEffectiveMode;
   activeUiCraftPreset?: string;
   hasAnyActiveSignal: boolean;
 }

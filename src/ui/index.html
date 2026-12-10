@@ -330,6 +330,44 @@
                   <pre id="cap-prompt-preview" class="code-preview-box">正在加载当前注入文本…</pre>
                 </section>
 
+                <section class="card card-wide" aria-labelledby="cap-dr-stats-heading">
+                  <div class="card-head-bar">
+                    <div class="card-head-title">
+                      <h2 id="cap-dr-stats-heading" class="card-heading">日常代码审查门禁观测</h2>
+                      <span id="cap-dr-stats-summary" class="events-summary">正在统计命中与放行数据…</span>
+                    </div>
+                  </div>
+                  <div id="cap-dr-stats-grid" class="cap-metrics-grid"></div>
+                </section>
+
+                <section class="card card-wide" aria-labelledby="cap-plugin-tax-heading">
+                  <div class="card-head-bar">
+                    <div class="card-head-title">
+                      <h2 id="cap-plugin-tax-heading" class="card-heading">本机已启用插件上下文税与冲突体检</h2>
+                      <span id="cap-plugin-tax-summary" class="events-summary">正在扫描本机插件前缀构成…</span>
+                    </div>
+                  </div>
+                  <div id="cap-plugin-tax-conflicts" class="cap-conflicts-list" hidden></div>
+                  <div tabindex="0" role="region" aria-labelledby="cap-plugin-tax-table-caption" class="table-wrapper">
+                    <table id="cap-plugin-tax-table">
+                      <caption id="cap-plugin-tax-table-caption" class="visually-hidden">本机已启用插件常驻规则体积、技能索引估算 Token、MCP 与钩子冲突状态</caption>
+                      <thead>
+                        <tr>
+                          <th scope="col">插件</th>
+                          <th scope="col">常驻规则</th>
+                          <th scope="col">技能索引</th>
+                          <th scope="col">MCP</th>
+                          <th scope="col">Hooks 挂载</th>
+                          <th scope="col">静态税合计</th>
+                        </tr>
+                      </thead>
+                      <tbody id="cap-plugin-tax-tbody">
+                        <tr class="empty-row"><td colspan="6">正在读取已启用插件清单…</td></tr>
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+
                 <div class="cap-columns">
                   <section class="card" aria-labelledby="cap-hooks-heading">
                     <div class="card-head-bar">
@@ -1041,6 +1079,31 @@
                                 <input id="repo-hygiene-max-intercepts" name="repoHygiene.maxInterceptsPerBatch" type="number" min="1" max="5" step="1" inputmode="numeric" aria-describedby="repo-hygiene-max-intercepts-hint">
                                 <span id="repo-hygiene-max-intercepts-hint" class="hint">默认 1 次：同对话同阻断指纹达到上限后自动 Fail-Open 放行，防止反复卡死</span>
                               </div>
+                            </div>
+                          </div>
+                        </div>
+                      </fieldset>
+
+                      <!-- Sculta 3D 无头建模自触发 -->
+                      <fieldset class="card card-wide" id="fs-sculta-3d">
+                        <legend>Sculta 3D 无头建模自触发</legend>
+
+                        <div class="workflow-grid">
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="sculta-3d-enabled">启用 Sculta 3D 建模自触发（总开关）</label>
+                              <span id="sculta-3d-enabled-hint" class="hint">默认开启；零常驻 MCP 进程，仅在检测到硬表面/CAD 3D 建模任务或 <code>.sculta</code> 脚本时按需唤醒 <code>sculta-3d</code></span>
+                            </div>
+                            <input id="sculta-3d-enabled" name="sculta3d.enabled" type="checkbox" switch aria-describedby="sculta-3d-enabled-hint">
+                          </div>
+
+                          <div id="sculta-3d-fields-area" class="workflow-grid">
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="sculta-3d-auto-inject">启用 <code>PreInvocation</code> 双信号自动唤醒</label>
+                                <span id="sculta-3d-auto-inject-hint" class="hint">非 3D 会话零注入；优先调用本机原生 <code>sculta</code>，未安装自动走 <code>npx -y sculta-3d</code>，单次跳过 <code>#skip-3d</code></span>
+                              </div>
+                              <input id="sculta-3d-auto-inject" name="sculta3d.autoInjectEnabled" type="checkbox" switch aria-describedby="sculta-3d-auto-inject-hint">
                             </div>
                           </div>
                         </div>

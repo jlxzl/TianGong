@@ -678,6 +678,360 @@ export function estimateLocalPrefixBreakdown({ appDataDir, configRoot, workspace
   }
 }
 
+const HOOK_EVENT_NAMES = new Set([
+  'SessionStart',
+  'PreToolUse',
+  'PostToolUse',
+  'PreInvocation',
+  'PostInvocation',
+  'Stop',
+  'SubagentStop',
+  'Notification',
+  'UserPromptSubmit'
+]);
+const PLUGIN_RULE_WARN_BYTES = 16384;
+const PLUGIN_RULE_OVER_BYTES = 24576;
+const GLOBAL_RULE_TOKEN_BUDGET = 20000;
+
+function matcherTargetsReadFile(rawMatcher) {
+  if (rawMatcher === undefined || rawMatcher === null) return true; // 省略 matcher 表示通配所有工具
+  if (typeof rawMatcher !== 'string') return false;
+  const trimmed = rawMatcher.trim();
+  if (!trimmed) return true;
+  if (trimmed === '*' || trimmed === '.*' || trimmed === '^.*$') return true;
+  return /(?:read_file|view_file|read_multiple_files|read_files)/i.test(trimmed);
+}
+
+/**
+ * 静态只读解析插件 hooks.json（兼容 { "<plugin>": { PreToolUse: [...] } } 与扁平 { PreToolUse: [...] } 两种格式）
+ */
+function inspectPluginHooksMetadata(pluginDir) {
+  const empty = {
+    configured: false,
+    events: [],
+    hookCount: 0,
+    hasSessionStart: false,
+    interceptsReadFile: false
+  };
+  const readRes = safeReadBoundedFile(join(pluginDir, 'hooks.json'));
+  if (!readRes) return empty;
+  const parsed = safeParseJsonBuffer(readRes.buffer);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
+
+  const eventSet = new Set();
+  let hookCount = 0;
+  let hasSessionStart = false;
+  let interceptsReadFile = false;
+
+  const inspectGroup = (groupObj) => {
+    if (!groupObj || typeof groupObj !== 'object' || Array.isArray(groupObj)) return;
+    if (groupObj.enabled === false) return;
+    for (const [evName, entries] of Object.entries(groupObj)) {
+      if (!HOOK_EVENT_NAMES.has(evName) || !Array.isArray(entries) || entries.length === 0) continue;
+      let activeEntries = 0;
+      for (const entry of entries) {
+        if (!entry || typeof entry !== 'object') continue;
+        const innerHooks = Array.isArray(entry.hooks) ? entry.hooks : (entry.command || entry.type ? [entry] : []);
+        if (innerHooks.length === 0) continue;
+        activeEntries += innerHooks.length;
+        if (evName === 'PreToolUse' && matcherTargetsReadFile(entry.matcher)) {
+          interceptsReadFile = true;
+        }
+      }
+      if (activeEntries > 0) {
+        eventSet.add(evName);
+        hookCount += activeEntries;
+        if (evName === 'SessionStart') hasSessionStart = true;
+      }
+    }
+  };
+
+  // 先检测顶层是否直接挂钩事件；否则扫描各插件分组对象
+  const hasTopLevelEvents = Object.keys(parsed).some((k) => HOOK_EVENT_NAMES.has(k));
+  if (hasTopLevelEvents) {
+    inspectGroup(parsed);
+  } else {
+    for (const val of Object.values(parsed)) {
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        inspectGroup(val);
+      }
+    }
+  }
+
+  return {
+    configured: true,
+    events: Array.from(eventSet).sort(),
+    hookCount,
+    hasSessionStart,
+    interceptsReadFile
+  };
+}
+
+/**
+ * 按已启用插件维度聚合本机静态「上下文税」与潜在冲突体检报告（纯只读、零外部执行、Fail-Open）
+ */
+export function buildPluginContextTaxReport({ appDataDir, configRoot, workspaceRoot } = {}) {
+  const emptyReport = {
+    generatedAt: Date.now(),
+    plugins: [],
+    globalPrefix: {
+      rulesBytes: 0,
+      rulesTokens: 0,
+      skillsCount: 0,
+      skillsTokens: 0
+    },
+    summary: {
+      totalEnabledPlugins: 0,
+      totalRulesBytes: 0,
+      totalRulesTokens: 0,
+      totalSkillsCount: 0,
+      totalSkillsTokens: 0,
+      totalStaticTokens: 0,
+      ruleBudgetTokens: GLOBAL_RULE_TOKEN_BUDGET,
+      ruleBudgetPct: 0,
+      sessionStartCount: 0,
+      conflictCount: 0
+    },
+    conflicts: []
+  };
+
+  try {
+    const { configRoot: resolvedConfigRoot, includeUserAgentsSkills } = resolveScanRoots({
+      appDataDir,
+      configRoot
+    });
+    const { configPlugins, disabledPluginsSet } = readPluginConfigState(resolvedConfigRoot);
+
+    // 1. 全局常驻规则与用户技能索引基线
+    const globalRecords = [];
+    const pushGlobal = (absPath, displayPath, kind, readRes, opts) => {
+      const rec = buildPrefixFileRecord(absPath, displayPath, kind, readRes, opts);
+      if (rec) globalRecords.push(rec);
+    };
+    const globalAgentsPath = join(resolvedConfigRoot, 'AGENTS.md');
+    const globalAgentsRes = safeReadBoundedFile(globalAgentsPath);
+    if (globalAgentsRes) {
+      pushGlobal(globalAgentsPath, '~/.gemini/config/AGENTS.md', 'rule', globalAgentsRes);
+    }
+    collectSkillsFromDir(join(resolvedConfigRoot, 'skills'), '~/.gemini/config/skills', pushGlobal);
+    if (includeUserAgentsSkills) {
+      collectSkillsFromDir(join(homedir(), '.agents', 'skills'), '~/.agents/skills', pushGlobal);
+    }
+
+    const globalBreakdown = buildBreakdownFromFiles(globalRecords);
+    const globalPrefix = {
+      rulesBytes: globalBreakdown.byKind.rule.bytes,
+      rulesTokens: globalBreakdown.byKind.rule.tokens,
+      skillsCount: globalBreakdown.byKind.skill.count,
+      skillsTokens: globalBreakdown.byKind.skill.tokens
+    };
+
+    // 2. 逐插件聚合静态前缀税与 Hook 特征
+    const plugins = [];
+    const seenPluginKeys = new Set();
+
+    const MAX_PLUGINS_PER_ROOT = 64;
+    const scanRoot = (pluginsRoot, scope, useGlobalConfigState, displayBase) => {
+      let scannedInRoot = 0;
+      for (const entry of safeListDirEntries(pluginsRoot)) {
+        if (scannedInRoot >= MAX_PLUGINS_PER_ROOT) break;
+        if (entry.isSymbolicLink() || !entry.isDirectory()) continue;
+        scannedInRoot += 1;
+        const dirName = entry.name;
+        const pluginDir = join(pluginsRoot, dirName);
+        const displayRoot = `${displayBase}/${dirName}`;
+        const manifest = resolvePluginManifest(pluginDir, displayRoot);
+        const pluginMeta = manifest ? manifest.meta : null;
+
+        if (!isPluginEnabled(
+          dirName,
+          useGlobalConfigState ? configPlugins : null,
+          useGlobalConfigState ? disabledPluginsSet : null,
+          pluginMeta
+        )) {
+          continue;
+        }
+
+        const pluginName = (typeof pluginMeta?.name === 'string' && pluginMeta.name.trim())
+          ? pluginMeta.name.trim()
+          : dirName;
+        const dedupKey = `${scope}:${pluginName.toLowerCase()}`;
+        if (seenPluginKeys.has(dedupKey)) continue;
+        seenPluginKeys.add(dedupKey);
+
+        const pluginFiles = [];
+        const pushPluginFile = (absPath, displayPath, kind, readRes, opts) => {
+          const rec = buildPrefixFileRecord(absPath, displayPath, kind, readRes, opts);
+          if (rec) pluginFiles.push(rec);
+        };
+
+        collectMarkdownRulesFromDir(join(pluginDir, 'rules'), `${displayRoot}/rules`, pushPluginFile);
+        collectSkillsFromDir(join(pluginDir, 'skills'), `${displayRoot}/skills`, pushPluginFile);
+
+        const bd = buildBreakdownFromFiles(pluginFiles);
+        const ruleFiles = bd.files.filter((f) => f.kind === 'rule');
+        let maxRuleFileBytes = 0;
+        for (const rf of ruleFiles) {
+          if (rf.bytes > maxRuleFileBytes) maxRuleFileBytes = rf.bytes;
+        }
+        const ruleSizeStatus = maxRuleFileBytes > PLUGIN_RULE_OVER_BYTES
+          ? 'over'
+          : (maxRuleFileBytes > PLUGIN_RULE_WARN_BYTES ? 'warn' : 'ok');
+
+        const mcpServers = extractMcpServerNamesFromFile(join(pluginDir, 'mcp_config.json'));
+        const hooks = inspectPluginHooksMetadata(pluginDir);
+
+        const rulesTokens = bd.byKind.rule.tokens;
+        const skillsTokens = bd.byKind.skill.tokens;
+
+        plugins.push({
+          id: dirName,
+          name: pluginName,
+          version: typeof pluginMeta?.version === 'string' ? pluginMeta.version.trim() : '',
+          scope,
+          rulesCount: bd.byKind.rule.count,
+          rulesBytes: bd.byKind.rule.bytes,
+          maxRuleFileBytes,
+          rulesTokens,
+          ruleSizeStatus,
+          skillsCount: bd.byKind.skill.count,
+          skillsTokens,
+          mcpServers,
+          mcpCount: mcpServers.length,
+          hooks,
+          totalStaticTokens: rulesTokens + skillsTokens
+        });
+      }
+    };
+
+    scanRoot(join(resolvedConfigRoot, 'plugins'), 'global', true, '~/.gemini/config/plugins');
+    const normWs = resolveLocalWorkspacePath(workspaceRoot);
+    if (normWs) {
+      scanRoot(join(normWs, '.agents', 'plugins'), 'workspace', false, '<workspace>/.agents/plugins');
+    }
+
+    plugins.sort((a, b) => (b.totalStaticTokens - a.totalStaticTokens) || a.name.localeCompare(b.name));
+
+    // 3. 汇总统计与确定性冲突/风险检测
+    let totalRulesBytes = globalPrefix.rulesBytes;
+    let totalRulesTokens = globalPrefix.rulesTokens;
+    let totalSkillsCount = globalPrefix.skillsCount;
+    let totalSkillsTokens = globalPrefix.skillsTokens;
+    let sessionStartCount = 0;
+    const sessionStartPlugins = [];
+    const readFileHookPlugins = [];
+    const heavyPlugins = [];
+    let hasAgyFast = false;
+
+    for (const p of plugins) {
+      totalRulesBytes += p.rulesBytes;
+      totalRulesTokens += p.rulesTokens;
+      totalSkillsCount += p.skillsCount;
+      totalSkillsTokens += p.skillsTokens;
+      if (p.hooks.hasSessionStart) {
+        sessionStartCount += 1;
+        sessionStartPlugins.push(p.name);
+      }
+      if (p.hooks.interceptsReadFile) {
+        readFileHookPlugins.push(p.name);
+      }
+      if (/agy-fast/i.test(p.name) || /agy-fast/i.test(p.id)) {
+        hasAgyFast = true;
+      }
+      if (p.rulesBytes > 0 || p.mcpCount > 0 || p.hooks.hookCount > 0) {
+        heavyPlugins.push(p.name);
+      }
+    }
+
+    const conflicts = [];
+
+    const overRulePlugins = plugins.filter((p) => p.ruleSizeStatus === 'over');
+    if (overRulePlugins.length > 0) {
+      conflicts.push({
+        severity: 'warn',
+        code: 'rule_file_over_24kb',
+        title: '存在超过 24 KB 单文件截断线的常驻规则',
+        detail: `${overRulePlugins.map((p) => `${p.name} (${(p.maxRuleFileBytes / 1024).toFixed(1)} KB)`).join('、')} 超出 24 KB 警戒线，超出部分易被宿主截断或抬高每轮前缀税。`,
+        plugins: overRulePlugins.map((p) => p.name)
+      });
+    }
+
+    const warnRulePlugins = plugins.filter((p) => p.ruleSizeStatus === 'warn');
+    if (warnRulePlugins.length > 0) {
+      conflicts.push({
+        severity: 'info',
+        code: 'rule_file_near_24kb',
+        title: '部分插件常驻规则接近 24 KB 上限',
+        detail: `${warnRulePlugins.map((p) => `${p.name} (${(p.maxRuleFileBytes / 1024).toFixed(1)} KB)`).join('、')} 已超过 16 KB，建议留意后续规则膨胀。`,
+        plugins: warnRulePlugins.map((p) => p.name)
+      });
+    }
+
+    const ruleBudgetPct = Number(((totalRulesTokens / GLOBAL_RULE_TOKEN_BUDGET) * 100).toFixed(1));
+    if (totalRulesTokens >= 15000) {
+      conflicts.push({
+        severity: 'warn',
+        code: 'global_rule_budget_high',
+        title: '全局常驻规则接近 20K Tokens 预算上限',
+        detail: `全局规则与已启用插件常驻规则合计约 ${totalRulesTokens} tokens（占 20K 预算约 ${ruleBudgetPct}%），建议关闭当前阶段用不到的重型插件。`,
+        plugins: plugins.filter((p) => p.rulesTokens > 0).map((p) => p.name)
+      });
+    }
+
+    const externalReadFileHookPlugins = readFileHookPlugins.filter((n) => !/agy-fast/i.test(n));
+    if (hasAgyFast && externalReadFileHookPlugins.length > 0) {
+      conflicts.push({
+        severity: 'warn',
+        code: 'read_file_hook_conflict',
+        title: '检测到 read_file 同步拦截钩子与 agy-fast 共存',
+        detail: `${externalReadFileHookPlugins.join('、')} 的 PreToolUse 钩子覆盖了 read_file，可能与 agy-fast 推崇的 46 KB 原生快读路线冲突；建议调高截断阈值或仅按需启用其一。`,
+        plugins: ['agy-fast', ...externalReadFileHookPlugins]
+      });
+    }
+
+    if (sessionStartPlugins.length >= 2) {
+      conflicts.push({
+        severity: 'info',
+        code: 'multi_session_start',
+        title: '多个插件同时挂载了 SessionStart 钩子',
+        detail: `${sessionStartPlugins.join('、')} 会在每次新开会话时串行拉起启动钩子并注入静态上下文，可能拉长首轮启动延迟。`,
+        plugins: sessionStartPlugins
+      });
+    }
+
+    if (heavyPlugins.length >= 4) {
+      conflicts.push({
+        severity: 'info',
+        code: 'many_active_plugins',
+        title: '常驻重型插件数量偏多（建议控制在 3 个以内）',
+        detail: `当前有 ${heavyPlugins.length} 个插件同时挂载常驻规则、MCP 或钩子（${heavyPlugins.join('、')}）；场景型插件建议仅在对应项目开启，并避免在长对话中途开关以防击穿 Prompt Cache。`,
+        plugins: heavyPlugins
+      });
+    }
+
+    return {
+      generatedAt: Date.now(),
+      plugins,
+      globalPrefix,
+      summary: {
+        totalEnabledPlugins: plugins.length,
+        totalRulesBytes,
+        totalRulesTokens,
+        totalSkillsCount,
+        totalSkillsTokens,
+        totalStaticTokens: totalRulesTokens + totalSkillsTokens,
+        ruleBudgetTokens: GLOBAL_RULE_TOKEN_BUDGET,
+        ruleBudgetPct,
+        sessionStartCount,
+        conflictCount: conflicts.length
+      },
+      conflicts
+    };
+  } catch {
+    return emptyReport;
+  }
+}
+
 function sanitizeStoredFileRecord(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const path = typeof raw.path === 'string' ? raw.path.trim() : '';

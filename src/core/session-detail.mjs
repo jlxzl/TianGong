@@ -64,6 +64,7 @@ import { formatCompactCount, sanitizeNumberFormat } from './number-format.mjs';
 import {
   getDailyReviewMode,
   getLiveVerificationMode,
+  getSculta3dMode,
   getUiCraftMode
 } from '../modules/quota-guard/helpers.mjs';
 import { readTranscriptTailEntries } from '../modules/quota-guard/live-verification-guard.mjs';
@@ -118,7 +119,7 @@ const STATE_RECORD_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const GUARD_STATE_EXPIRES_AT = new WeakMap();
 const USER_INPUT_TAIL_SCAN_BYTES = 2 * 1024 * 1024;
 const MAX_SYNC_FALLBACK_SCAN_BYTES = 4 * 1024 * 1024;
-const ESCAPE_HATCH_SCAN_RE = /(?<![a-z0-9_-])(#skip-plan-drift|#skip-review|#skip-verify|#skip-ui-craft|#skip-plan|#skip-relay|#continue|#allow-3p|#force)(?![a-z0-9_-])/gi;
+const ESCAPE_HATCH_SCAN_RE = /(?<![a-z0-9_-])(#skip-plan-drift|#skip-review|#skip-verify|#skip-ui-craft|#skip-3d|#skip-hygiene|#skip-plan|#skip-relay|#continue|#allow-3p|#force)(?![a-z0-9_-])/gi;
 
 const DB_STEP_TYPE_MAP = new Map([
   [14, 'USER_INPUT'],
@@ -1586,6 +1587,54 @@ function buildSessionGuardContext({
     });
   }
 
+  const s3dRecRaw = stateKeys[`${conversationId}::onDemandSculta3d`];
+  const s3dRec = s3dRecRaw && typeof s3dRecRaw === 'object' && !Array.isArray(s3dRecRaw) ? s3dRecRaw : null;
+  const s3dModeRecRaw = stateKeys[`${conversationId}::onDemandSculta3dMode`];
+  const s3dModeRec = s3dModeRecRaw && typeof s3dModeRecRaw === 'object' && !Array.isArray(s3dModeRecRaw) ? s3dModeRecRaw : null;
+  const s3dModeRecVal = typeof s3dModeRec?.mode === 'string' && s3dModeRec.mode.trim() ? s3dModeRec.mode.trim() : '';
+
+  if (s3dRec) {
+    trackStateTs(s3dRec);
+    if (s3dModeRec) trackStateTs(s3dModeRec);
+    const signal = typeof s3dRec.signal === 'string' && s3dRec.signal.trim() ? s3dRec.signal.trim() : undefined;
+    const compactionCount = toSafeNonNegInt(s3dRec.compactionCount);
+    const signalLabels = {
+      command: '/sculta-3d 指令',
+      intent: '3D 建模意图',
+      file_trail: '.sculta 文件轨迹',
+      compaction: '压缩恢复'
+    };
+    const parts = [];
+    if (signal) parts.push(`信号: ${signalLabels[signal] || signal}`);
+    if (s3dModeRecVal && s3dModeRecVal !== 'default') parts.push(`模式覆写: ${s3dModeRecVal}`);
+    if (compactionCount > 0) parts.push(`压缩重注 #${compactionCount}`);
+
+    const item = {
+      channel: 'sculta_3d',
+      label: 'Sculta 3D',
+      detail: parts.length > 0 ? parts.join(' · ') : '已唤醒 Sculta 3D 建模工作流',
+      injectedAtMs: toPositiveTimestampOrNull(s3dRec.injectedAt ?? s3dRec.ts)
+    };
+    if (signal) item.signal = signal;
+    if (s3dModeRecVal && s3dModeRecVal !== 'default') item.mode = s3dModeRecVal;
+    if (compactionCount > 0) item.compactionCount = compactionCount;
+    onDemandInjections.push(item);
+  } else if (s3dModeRecVal) {
+    trackStateTs(s3dModeRec);
+    const s3dDetailMap = {
+      off: '已注入关闭声明（跳过 Sculta 3D 自动唤醒）',
+      manual_only: '已注入仅手动模式声明（关闭自动唤醒，可显式 /sculta-3d）',
+      default: '已注入恢复默认开启声明（自动唤醒 Sculta 3D）'
+    };
+    onDemandInjections.push({
+      channel: 'sculta_3d',
+      label: 'Sculta 3D 覆写',
+      mode: s3dModeRecVal,
+      detail: s3dDetailMap[s3dModeRecVal] || `已注入模式覆写声明（${s3dModeRecVal}）`,
+      injectedAtMs: toPositiveTimestampOrNull(s3dModeRec?.ts)
+    });
+  }
+
   let settings = null;
   try {
     settings = loadSettings({ dataDir });
@@ -1594,6 +1643,7 @@ function buildSessionGuardContext({
   }
 
   const uiCraftMode = settings ? getUiCraftMode(settings) : 'default';
+  const sculta3dMode = settings ? getSculta3dMode(settings) : 'default';
   const nonDefaultOverrides = [];
   if (settings) {
     if (settings.enabled === false || settings.modules?.quotaGuard?.enabled === false) {
@@ -1643,6 +1693,18 @@ function buildSessionGuardContext({
         label: 'UI Craft',
         mode: uiCraftMode,
         detail: ucDetailMap[uiCraftMode] || `非默认模式（${uiCraftMode}）`
+      });
+    }
+    if (sculta3dMode !== 'default') {
+      const s3dDetailMap = {
+        off: '已关闭 Sculta 3D 自动唤醒',
+        manual_only: '仅保留手动 /sculta-3d（已关闭自动唤醒）'
+      };
+      nonDefaultOverrides.push({
+        key: 'sculta3d',
+        label: 'Sculta 3D',
+        mode: sculta3dMode,
+        detail: s3dDetailMap[sculta3dMode] || `非默认模式（${sculta3dMode}）`
       });
     }
   }
@@ -1704,6 +1766,7 @@ function buildSessionGuardContext({
     escapeHatches,
     windDownState,
     uiCraftMode,
+    sculta3dMode,
     hasAnyActiveSignal
   };
   if (activeUiCraftPreset) {

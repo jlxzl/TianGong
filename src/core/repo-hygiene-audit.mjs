@@ -86,8 +86,11 @@ const SKILL_DIR_MD_RE = /^skills\/.+\.md$/i;
 const DOCS_DIR_MD_RE = /^docs\/.+\.md$/i;
 
 const BACKTICK_SPAN_RE = /`([^`\r\n]+)`/g;
-const EXPLICIT_REPO_PATH_RE = /^(?:\.\/)?(?:src|scripts|skills|docs|rules)\/[^\s]+$/;
+const EXPLICIT_REPO_PATH_RE = /^(?:\.\/)?(?:src|scripts|skills|docs|rules|sidecars|test)\/[^\s]+$/;
 const HAS_FILE_EXT_RE = /\.[a-zA-Z0-9_-]{1,10}$/;
+
+const RETIRED_MODEL_ID_RE = /(?<![A-Za-z0-9_.-])(?:claude-(?:instant|2(?:\.[01])?|3(?:[-.][57])?-(?:sonnet|opus|haiku)(?:-[0-9]{8})?|opus-4-(?:(?:0|1|5)(?:-[0-9]{8})?|[0-9]{8})|sonnet-4-(?:(?:0|5)(?:-[0-9]{8})?|[0-9]{8}))|gemini-(?:1\.0|1\.5|2\.0)-(?:pro|flash)(?:-[a-z0-9.-]+)?|gpt-(?:3\.5-turbo|4-turbo|4-0314|4-0613)(?:-[a-z0-9.-]+)?)(?![A-Za-z0-9_.-])/gi;
+const STALE_MODEL_EXEMPT_LINE_RE = /(?:退役|弃用|已移除|旧版|迁移|禁止使用|不要使用|替代|deprecated|retired|obsolete|removed|legacy|migration|do\s+not\s+use|replace\s+with|new\s+RegExp)/i;
 
 function normalizeSlashes(p) {
   return String(p || '').trim().replace(/\\/g, '/').replace(/^\.\/+/, '');
@@ -134,7 +137,7 @@ const MAX_IGNORE_PATTERN_LEN = 512;
 
 function isInsideDir(rootDir, targetAbs) {
   const rel = relative(rootDir, targetAbs).replace(/\\/g, '/');
-  return Boolean(rel && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel));
+  return rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel);
 }
 
 function isPathInsideWorkspace(workspaceRoot, absPath) {
@@ -144,6 +147,13 @@ function isPathInsideWorkspace(workspaceRoot, absPath) {
   } catch {
     return false;
   }
+}
+
+function classifyWorkspacePath(workspaceRoot, absPath) {
+  if (workspaceRoot && !isInsideDir(workspaceRoot, absPath)) return 'outside';
+  if (!existsSync(absPath)) return 'missing';
+  if (workspaceRoot && !isPathInsideWorkspace(workspaceRoot, absPath)) return 'outside';
+  return 'ok';
 }
 
 function matchSegmentWildcard(pat, text) {
@@ -774,13 +784,16 @@ function checkMarkdownLinksAndRefs(lines, relFile, absFilePath, workspaceRoot, {
       }
 
       const resolvedTarget = resolve(baseDir, decoded);
-      if (!existsSync(resolvedTarget)) {
+      const pathStatus = classifyWorkspacePath(workspaceRoot, resolvedTarget);
+      if (pathStatus !== 'ok') {
         findings.push({
           severity: HYGIENE_SEVERITIES.WARN,
           code: 'broken_markdown_link',
           file: relFile,
           line: lineNo,
-          message: `Markdown 相对链接目标不存在：${cleanPart}`,
+          message: pathStatus === 'outside'
+            ? `Markdown 相对链接越出工作区边界：${cleanPart}`
+            : `Markdown 相对链接目标不存在：${cleanPart}`,
           snippet: makeSnippet(linkMatch.rawMatch)
         });
       }
@@ -801,13 +814,16 @@ function checkMarkdownLinksAndRefs(lines, relFile, absFilePath, workspaceRoot, {
         if (!cleanPath || !HAS_FILE_EXT_RE.test(cleanPath)) continue;
 
         const targetAbs = resolve(workspaceRoot, cleanPath);
-        if (!existsSync(targetAbs)) {
+        const pathStatus = classifyWorkspacePath(workspaceRoot, targetAbs);
+        if (pathStatus !== 'ok') {
           findings.push({
             severity: HYGIENE_SEVERITIES.WARN,
             code: 'broken_markdown_link',
             file: relFile,
             line: lineNo,
-            message: `规则/技能引用了不存在的项目路径：${cleanPath}`,
+            message: pathStatus === 'outside'
+              ? `规则/技能引用了越出工作区边界的路径：${cleanPath}`
+              : `规则/技能引用了不存在的项目路径：${cleanPath}`,
             snippet: makeSnippet(spanMatch[0])
           });
         }
@@ -815,6 +831,32 @@ function checkMarkdownLinksAndRefs(lines, relFile, absFilePath, workspaceRoot, {
     }
   }
   void isDocsMd;
+}
+
+function checkRuleOrSkillStaleModels(lines, relFile, findings) {
+  const nonFencedLines = stripMarkdownFencedLines(lines);
+  for (let idx = 0; idx < nonFencedLines.length; idx += 1) {
+    const rawLine = nonFencedLines[idx];
+    if (!rawLine || STALE_MODEL_EXEMPT_LINE_RE.test(rawLine)) continue;
+    const lineNo = idx + 1;
+    RETIRED_MODEL_ID_RE.lastIndex = 0;
+    const seenOnLine = new Set();
+    let match;
+    while ((match = RETIRED_MODEL_ID_RE.exec(rawLine)) !== null) {
+      const modelId = match[0];
+      const key = modelId.toLowerCase();
+      if (seenOnLine.has(key)) continue;
+      seenOnLine.add(key);
+      findings.push({
+        severity: HYGIENE_SEVERITIES.WARN,
+        code: 'stale_model_id',
+        file: relFile,
+        line: lineNo,
+        message: `规则/技能中出现疑似已退役模型标识 ${modelId}，建议核实是否过期或改为动态配置引用`,
+        snippet: makeSnippet(modelId)
+      });
+    }
+  }
 }
 
 function checkLineRules({
@@ -1157,12 +1199,15 @@ export function auditWorkspaceHygiene(files, opts = {}) {
         }
       }
 
-      // (i) broken_markdown_link
+      // (i) broken_markdown_link & (k) stale_model_id（规则/技能配置腐化确定性线索）
       const isSkillFile = isSkillFilePath(relFile);
       const isDocsMd = isDocsMdFilePath(relFile);
       const isRuleOrSkill = isRuleFile || isSkillFile;
       if (ext === '.md' && (isRuleOrSkill || isDocsMd)) {
         checkMarkdownLinksAndRefs(lines, relFile, absPath, baseRoot, { isRuleOrSkill, isDocsMd }, findings);
+      }
+      if (ext === '.md' && isRuleOrSkill) {
+        checkRuleOrSkillStaleModels(lines, relFile, findings);
       }
 
       // (a)(b)(c)(f)(j-noEmoji) 逐行扫描

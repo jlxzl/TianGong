@@ -97,6 +97,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
         autoInjectEnabled: true,
         staticAuditEnabled: true
       },
+      sculta3d: {
+        enabled: true,
+        autoInjectEnabled: true
+      },
       repoHygiene: {
         enabled: true,
         commitGateEnabled: true,
@@ -286,6 +290,7 @@ export function sanitizeSettings(raw) {
   const lv = isPlainObject(qg.liveVerification) ? qg.liveVerification : dqg.liveVerification;
   const dr = isPlainObject(qg.dailyReview) ? qg.dailyReview : dqg.dailyReview;
   const uc = isPlainObject(qg.uiCraft) ? qg.uiCraft : dqg.uiCraft;
+  const s3d = isPlainObject(qg.sculta3d) ? qg.sculta3d : dqg.sculta3d;
   const rh = isPlainObject(qg.repoHygiene) ? qg.repoHygiene : dqg.repoHygiene;
   const sr = isPlainObject(qg.sessionRelay) ? qg.sessionRelay : dqg.sessionRelay;
 
@@ -417,6 +422,10 @@ export function sanitizeSettings(raw) {
           enabled: toBool(uc.enabled, dqg.uiCraft.enabled),
           autoInjectEnabled: toBool(uc.autoInjectEnabled, dqg.uiCraft.autoInjectEnabled),
           staticAuditEnabled: toBool(uc.staticAuditEnabled, dqg.uiCraft.staticAuditEnabled)
+        },
+        sculta3d: {
+          enabled: toBool(s3d.enabled, dqg.sculta3d.enabled),
+          autoInjectEnabled: toBool(s3d.autoInjectEnabled, dqg.sculta3d.autoInjectEnabled)
         },
         repoHygiene: (() => {
           const warnBytes = clampNumber(rh.maxRuleWarnBytes, dqg.repoHygiene.maxRuleWarnBytes, 4096, 65536, true);

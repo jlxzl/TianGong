@@ -770,16 +770,32 @@ test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、
   assert.ok(fsUiCraft, '模板缺少 #fs-ui-craft 设置卡片');
   const fsRepoHygiene = findAstNodeById(panelTemplateAst, 'fs-repo-hygiene');
   assert.ok(fsRepoHygiene, '模板缺少 #fs-repo-hygiene 设置卡片');
+  const fsSculta3d = findAstNodeById(panelTemplateAst, 'fs-sculta-3d');
+  assert.ok(fsSculta3d, '模板缺少 #fs-sculta-3d 设置卡片');
   const qgFieldsArea = findAstNodeById(panelTemplateAst, 'quota-guard-fields-area');
   const qgCardIds = (qgFieldsArea?.[2] || []).filter((n) => Array.isArray(n) && n[1]?.id).map((n) => n[1].id);
   const dailyIdx = qgCardIds.indexOf('fs-daily-review');
   const uiCraftIdx = qgCardIds.indexOf('fs-ui-craft');
   const repoHygieneIdx = qgCardIds.indexOf('fs-repo-hygiene');
+  const scultaIdx = qgCardIds.indexOf('fs-sculta-3d');
   const workflowIdx = qgCardIds.indexOf('fs-workflow');
   assert.ok(
-    dailyIdx >= 0 && uiCraftIdx === dailyIdx + 1 && repoHygieneIdx === uiCraftIdx + 1 && workflowIdx === repoHygieneIdx + 1,
-    '#fs-ui-craft 与 #fs-repo-hygiene 必须依次紧邻于 #fs-daily-review 后、#fs-workflow 前'
+    dailyIdx >= 0 && uiCraftIdx === dailyIdx + 1 && repoHygieneIdx === uiCraftIdx + 1 && scultaIdx === repoHygieneIdx + 1 && workflowIdx === scultaIdx + 1,
+    '#fs-ui-craft、#fs-repo-hygiene 与 #fs-sculta-3d 必须依次紧邻于 #fs-daily-review 后、#fs-workflow 前'
   );
+
+  for (const spec of [
+    { id: 'sculta-3d-enabled', name: 'sculta3d.enabled' },
+    { id: 'sculta-3d-auto-inject', name: 'sculta3d.autoInjectEnabled' }
+  ]) {
+    const node = findAstNodeById(panelTemplateAst, spec.id);
+    assert.ok(node, `模板缺少控件 #${spec.id}`);
+    assert.equal(node[0].toLowerCase(), 'input');
+    assert.equal(node[1]?.type, 'checkbox');
+    assert.equal(node[1]?.name, spec.name);
+  }
+  assert.ok(findAstNodeById(panelTemplateAst, 'cap-dr-stats-grid'), '模板缺少日常审查门禁观测容器 #cap-dr-stats-grid');
+  assert.ok(findAstNodeById(panelTemplateAst, 'cap-plugin-tax-table'), '模板缺少插件上下文税表格 #cap-plugin-tax-table');
 
   for (const spec of [
     { id: 'ui-craft-enabled', name: 'uiCraft.enabled' },

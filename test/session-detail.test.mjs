@@ -3235,12 +3235,12 @@ test('readSessionDetail/Async: 冷读门禁零尾读穿透、fullTranscriptPath 
     assert.equal(dualFreshAsync.guardContext.onDemandInjections.find((x) => x.channel === 'ui_craft')?.mode, 'audit_only');
     assert.deepEqual(
       Object.keys(dualFreshSync.guardContext).sort(),
-      ['activeUiCraftPreset', 'escapeHatches', 'hasAnyActiveSignal', 'nonDefaultOverrides', 'onDemandInjections', 'uiCraftMode', 'windDownState'],
+      ['activeUiCraftPreset', 'escapeHatches', 'hasAnyActiveSignal', 'nonDefaultOverrides', 'onDemandInjections', 'sculta3dMode', 'uiCraftMode', 'windDownState'],
       'guardContext 不得向公开 JSON 暴露任何非契约私有字段'
     );
     assert.deepEqual(
       Object.keys(JSON.parse(JSON.stringify(dualFreshAsync.guardContext))).sort(),
-      ['activeUiCraftPreset', 'escapeHatches', 'hasAnyActiveSignal', 'nonDefaultOverrides', 'onDemandInjections', 'uiCraftMode', 'windDownState']
+      ['activeUiCraftPreset', 'escapeHatches', 'hasAnyActiveSignal', 'nonDefaultOverrides', 'onDemandInjections', 'sculta3dMode', 'uiCraftMode', 'windDownState']
     );
 
     const dualExpiredSync = readSessionDetail(dualTtlConv, {

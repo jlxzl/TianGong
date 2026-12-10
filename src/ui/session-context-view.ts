@@ -163,12 +163,25 @@ const EVENT_FILTER_DEFS: ReadonlyArray<{ key: EventFilterKey; label: string }> =
 ];
 
 const GUARD_SIGNAL_LABELS: Record<string, string> = {
-  command: '/ui-craft',
-  intent: '前端意图',
+  command: '显式指令',
+  intent: '意图识别',
   file_trail: '文件轨迹',
   swarm_blueprint: 'Swarm 蓝图',
   compaction: '压缩恢复'
 };
+
+function resolveGuardSignalLabel(channel: string, signal: string): string {
+  if (channel === 'sculta_3d') {
+    if (signal === 'command') return '/sculta-3d';
+    if (signal === 'intent') return '3D 建模意图';
+    if (signal === 'file_trail') return '.sculta 轨迹';
+  } else if (channel === 'ui_craft') {
+    if (signal === 'command') return '/ui-craft';
+    if (signal === 'intent') return '前端意图';
+    if (signal === 'file_trail') return '前端文件轨迹';
+  }
+  return GUARD_SIGNAL_LABELS[signal] || signal;
+}
 
 const GUARD_MODE_LABELS: Record<string, string> = {
   off: '已关闭',
@@ -177,6 +190,7 @@ const GUARD_MODE_LABELS: Record<string, string> = {
   stop_only: '仅 Stop 门禁',
   audit_only: '仅静态扫描',
   inject_only: '仅自动唤醒',
+  manual_only: '仅手动调用',
   default: '默认开启'
 };
 
@@ -1472,6 +1486,17 @@ export function mountSessionContextView(
       );
     }
 
+    if (gc.sculta3dMode && gc.sculta3dMode !== 'default') {
+      headRight.appendChild(
+        createEl(
+          doc,
+          'span',
+          'tg-ctx-badge is-warn tg-ctx-num',
+          `Sculta 3D: ${GUARD_MODE_LABELS[gc.sculta3dMode] || gc.sculta3dMode}`
+        )
+      );
+    }
+
     if (headRight.childNodes.length > 0) {
       head.appendChild(headRight);
     }
@@ -1493,7 +1518,7 @@ export function mountSessionContextView(
       const injChips = injections.map((inj) => {
         const parts: string[] = [inj.label || inj.channel];
         if (inj.preset) parts.push(inj.preset);
-        if (inj.signal) parts.push(GUARD_SIGNAL_LABELS[inj.signal] || inj.signal);
+        if (inj.signal) parts.push(resolveGuardSignalLabel(inj.channel, inj.signal));
         if (inj.mode && !inj.preset) parts.push(GUARD_MODE_LABELS[inj.mode] || inj.mode);
         if (typeof inj.compactionCount === 'number' && inj.compactionCount > 0) {
           parts.push(`压缩#${inj.compactionCount}`);
