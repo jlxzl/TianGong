@@ -1444,6 +1444,12 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
         if (mountedPanel && typeof mountedPanel.notifyPolicyUpdated === 'function') {
           mountedPanel.notifyPolicyUpdated(data || null);
         }
+        return;
+      }
+      if (name === 'session-search-updated') {
+        if (mountedPanel && typeof mountedPanel.notifySessionSearchUpdated === 'function') {
+          mountedPanel.notifySessionSearchUpdated();
+        }
       }
     });
   }

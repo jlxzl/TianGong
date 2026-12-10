@@ -47,6 +47,7 @@ function assertUtf8NoBom(label, rawBuf) {
 
 const STRICT_RAW_FILES = new Set([
   'src/ui/evolution-view.ts',
+  'src/ui/session-search-view.ts',
   'src/ui/app.ts',
   'src/ui/index.html',
   'src/ui/styles.css',
@@ -55,11 +56,12 @@ const STRICT_RAW_FILES = new Set([
   'src/sidecar/session-tabs.js'
 ]);
 
-test('ui-safety: src/ui/*（含 evolution-view.ts）与 src/sidecar/*.js 严格零受限 DOM API、零 emoji、UTF-8 无 BOM', async () => {
+test('ui-safety: src/ui/*（含 evolution-view.ts、session-search-view.ts）与 src/sidecar/*.js 严格零受限 DOM API、零 emoji、UTF-8 无 BOM', async () => {
   const uiFiles = readdirSync(join(ROOT_DIR, 'src/ui'))
     .filter((f) => /\.(?:ts|js|html|css)$/i.test(f))
     .map((f) => `src/ui/${f}`);
   assert.ok(uiFiles.includes('src/ui/evolution-view.ts'), '必须显式扫描 src/ui/evolution-view.ts');
+  assert.ok(uiFiles.includes('src/ui/session-search-view.ts'), '必须显式扫描 src/ui/session-search-view.ts');
 
   const sidecarClientFiles = readdirSync(join(ROOT_DIR, 'src/sidecar'))
     .filter((f) => /\.js$/i.test(f))
@@ -101,6 +103,18 @@ test('ui-safety: src/ui/*（含 evolution-view.ts）与 src/sidecar/*.js 严格�
   assert.equal(builtEvo.errors.length, 0);
   assert.equal(builtEvo.warnings.length, 0);
   assertSafeFrontendText('evolution-view bundle', builtEvo.outputFiles[0].text);
+
+  const builtSearch = await esbuild.build({
+    entryPoints: [join(ROOT_DIR, 'src/ui/session-search-view.ts')],
+    bundle: true,
+    platform: 'browser',
+    format: 'esm',
+    target: 'es2022',
+    write: false
+  });
+  assert.equal(builtSearch.errors.length, 0);
+  assert.equal(builtSearch.warnings.length, 0);
+  assertSafeFrontendText('session-search-view bundle', builtSearch.outputFiles[0].text);
 
   const builtApp = await esbuild.build({
     entryPoints: [join(ROOT_DIR, 'src/ui/app.ts')],

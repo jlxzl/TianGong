@@ -1447,6 +1447,10 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
       systemNotificationEnabled: false,
       cacheIdleLeadMinutes: 8,
       cooldownSec: 60
+    },
+    search: {
+      enabled: true,
+      indexClaudeHistory: false
     }
   });
 

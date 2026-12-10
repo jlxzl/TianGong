@@ -20,10 +20,13 @@ import type {
   PortOwnerLookupResponse,
   ReminderPayload,
   ReminderUnreadState,
+  ScultaInjectStats,
+  SessionSearchViewHandle,
   SilentModeState,
   ToolSortMode
 } from './insights-types';
 import { mountInsightsOverview, type InsightsOverviewViewHandle } from './insights-overview';
+import { mountSessionSearchView } from './session-search-view';
 import { mountEvolutionView, type EvolutionViewController } from './evolution-view';
 import {
   createQuotaHistoryView,
@@ -75,6 +78,7 @@ export interface MountedTianGongPanel {
   notifyEvolutionUpdated?: (payload?: unknown) => void;
   notifyPolicyUpdated?: (payload?: unknown) => void;
   notifyInsightsUpdated: () => void;
+  notifySessionSearchUpdated?: () => void;
   hasOpenDialog: () => boolean;
 }
 
@@ -381,6 +385,7 @@ interface CapabilitiesSnapshot {
     totalEvaluated: number;
     updatedAt: number;
   };
+  scultaInjectStats?: ScultaInjectStats;
   pluginContextTax?: {
     generatedAt: number;
     plugins: Array<{
@@ -679,16 +684,20 @@ const VALID_TABS = new Set(['insights', 'dev-servers', 'guard', 'evolution', 'se
 const VALID_SETTINGS_SECTIONS = new Set(['ui', 'services', 'agent', 'about']);
 let isAppConnected = false;
 let currentActiveTab = 'insights';
-let currentInsightsSubtab: 'overview' | 'quota' = 'overview';
+let currentInsightsSubtab: 'overview' | 'quota' | 'search' = 'overview';
 let currentGuardSubtab: 'audit' | 'capabilities' = 'audit';
 let currentSettingsSection: 'ui' | 'services' | 'agent' | 'about' = 'ui';
 let insightsView: InsightsOverviewViewHandle | null = null;
+let sessionSearchView: SessionSearchViewHandle | null = null;
 let evolutionView: EvolutionViewController | null = null;
 let lastEvolutionSummary: EvolutionSummaryPayload | null = null;
 let pendingEvolutionRefresh = false;
 let evolutionHasLoaded = false;
 let lastSyncedOverviewRange: InsightsRange | null = null;
 let insightsPendingRefresh = false;
+let sessionSearchHasLoaded = false;
+let sessionSearchPendingRefresh = false;
+let sessionSearchRefreshSeq = 0;
 let lastInsightsOverviewData: InsightsOverviewResponse | null = null;
 let lastInsightsOverviewParams: Record<string, unknown> = {};
 let currentSilentMode: SilentModeState = { active: false, untilMs: 0, setAt: 0, remainingMs: 0 };
@@ -1475,6 +1484,45 @@ function ensureInsightsMounted() {
   });
 }
 
+function ensureSessionSearchMounted() {
+  if (disposed || sessionSearchView) return;
+  const mountEl = shadowRoot.getElementById('insights-search-mount');
+  if (!mountEl) return;
+  sessionSearchView = mountSessionSearchView(mountEl, {
+    callHost: options.callHost,
+    onNavigateConversation: options.onNavigateConversation,
+    onOpenSettings: openInsightsSettingsSection,
+    onToast: (msg, tone) => setStatus(msg, tone === 'error')
+  });
+}
+
+function markSessionSearchDirty() {
+  sessionSearchRefreshSeq += 1;
+  sessionSearchPendingRefresh = true;
+}
+
+async function refreshSessionSearchStatus(): Promise<boolean> {
+  if (disposed || !isAppConnected || !sessionSearchView) return false;
+  const reqSeq = ++sessionSearchRefreshSeq;
+  sessionSearchPendingRefresh = false;
+  try {
+    const ok = await sessionSearchView.refreshStatus();
+    if (disposed || reqSeq !== sessionSearchRefreshSeq) return false;
+    if (ok) {
+      sessionSearchHasLoaded = true;
+      sessionSearchPendingRefresh = false;
+      return true;
+    }
+    sessionSearchPendingRefresh = true;
+    return false;
+  } catch {
+    if (!disposed && reqSeq === sessionSearchRefreshSeq) {
+      sessionSearchPendingRefresh = true;
+    }
+    return false;
+  }
+}
+
 function updateEvolutionBadge(pendingCount: number) {
   const badge = shadowRoot.getElementById('evolution-inbox-badge');
   if (!badge) return;
@@ -2243,6 +2291,15 @@ function renderSettings(settings: any) {
     if (privacySel) privacySel.value = sanitizeAccountEmailPrivacy(ins.accountEmailPrivacy);
     const numFmtSel = shadowRoot.getElementById('insights-number-format') as HTMLSelectElement | null;
     if (numFmtSel) numFmtSel.value = sanitizeNumberFormat(ins.numberFormat);
+    const searchCfg = ins.search && typeof ins.search === 'object' ? ins.search : {};
+    const searchEnabledEl = shadowRoot.getElementById('cfg-insights-search-enabled') as HTMLInputElement | null;
+    if (searchEnabledEl) {
+      searchEnabledEl.checked = typeof searchCfg.enabled === 'boolean' ? searchCfg.enabled : true;
+    }
+    const searchClaudeEl = shadowRoot.getElementById('cfg-insights-search-claude') as HTMLInputElement | null;
+    if (searchClaudeEl) {
+      searchClaudeEl.checked = searchCfg.indexClaudeHistory === true;
+    }
 
     // v0.21.0 新增字段双向回填：事中安全围栏、演进记忆、项目画像、轻提醒
     const sf = qg.safetyFence || {};
@@ -2650,6 +2707,16 @@ function collectPatchFromForm() {
           systemNotificationEnabled: checkedOr('rem-system-notif', curIns?.reminders?.systemNotificationEnabled === true),
           cacheIdleLeadMinutes: num('rem-idle-lead', curIns?.reminders?.cacheIdleLeadMinutes ?? 8),
           cooldownSec: num('rem-cooldown-sec', curIns?.reminders?.cooldownSec ?? 60)
+        },
+        search: {
+          enabled: checkedOr(
+            'cfg-insights-search-enabled',
+            typeof curIns?.search?.enabled === 'boolean' ? curIns.search.enabled : true
+          ),
+          indexClaudeHistory: checkedOr(
+            'cfg-insights-search-claude',
+            curIns?.search?.indexClaudeHistory === true
+          )
         }
       }
     }
@@ -2717,6 +2784,7 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
           !sc.settings.enabled || sc.settings.modules?.devServers?.enabled === false
         );
         capabilitiesDirty = true;
+        markSessionSearchDirty();
         if (currentActiveTab === 'guard' && currentGuardSubtab === 'capabilities') {
           void refreshCapabilities({ silent: true });
         } else if (currentActiveTab === 'services') {
@@ -3060,10 +3128,17 @@ async function refreshAll({ forceQuota = false, refreshInsights = false } = {}) 
           await refreshCapabilities({ silent: true });
         }
       } else if (currentActiveTab === 'insights' && isAppConnected) {
-        ensureInsightsMounted();
-        if (insightsView && (forceQuota || refreshInsights)) {
-          insightsPendingRefresh = false;
-          await insightsView.refresh({ forceRefresh: Boolean(forceQuota) });
+        if (currentInsightsSubtab === 'search') {
+          ensureSessionSearchMounted();
+          if (sessionSearchView) {
+            await refreshSessionSearchStatus();
+          }
+        } else {
+          ensureInsightsMounted();
+          if (insightsView && (forceQuota || refreshInsights)) {
+            insightsPendingRefresh = false;
+            await insightsView.refresh({ forceRefresh: Boolean(forceQuota) });
+          }
         }
       } else if (!stateError && currentActiveTab === 'evolution' && isAppConnected) {
         ensureEvolutionMounted();
@@ -3096,7 +3171,8 @@ const tabButtons = [
 
 const insightsSubtabs = [
   { id: 'overview' as const, btn: $('subtab-insights-overview'), panel: $('subpanel-insights-overview') },
-  { id: 'quota' as const, btn: $('subtab-insights-quota'), panel: $('subpanel-insights-quota') }
+  { id: 'quota' as const, btn: $('subtab-insights-quota'), panel: $('subpanel-insights-quota') },
+  { id: 'search' as const, btn: $('subtab-insights-search'), panel: $('subpanel-insights-search') }
 ];
 
 const guardSubtabs = [
@@ -3111,7 +3187,7 @@ const settingsSections = [
   { id: 'about' as const, btn: $('snav-about'), panel: $('sec-settings-about') }
 ];
 
-function selectInsightsSubtab(target: 'overview' | 'quota') {
+function selectInsightsSubtab(target: 'overview' | 'quota' | 'search') {
   currentInsightsSubtab = target;
   for (const item of insightsSubtabs) {
     const active = item.id === target;
@@ -3128,6 +3204,11 @@ function selectInsightsSubtab(target: 'overview' | 'quota') {
     if (insightsPendingRefresh && insightsView && isAppConnected) {
       insightsPendingRefresh = false;
       void insightsView.refresh({ forceRefresh: false });
+    }
+  } else if (target === 'search') {
+    ensureSessionSearchMounted();
+    if (isAppConnected && sessionSearchView && (!sessionSearchHasLoaded || sessionSearchPendingRefresh)) {
+      void refreshSessionSearchStatus();
     }
   }
 }
@@ -3249,6 +3330,11 @@ function selectTab(rawTargetId: string, tabOpts: { skipEventsRefresh?: boolean }
         if (insightsPendingRefresh && insightsView && isAppConnected) {
           insightsPendingRefresh = false;
           void insightsView.refresh({ forceRefresh: false });
+        }
+      } else if (currentInsightsSubtab === 'search') {
+        ensureSessionSearchMounted();
+        if (isAppConnected && sessionSearchView && (!sessionSearchHasLoaded || sessionSearchPendingRefresh)) {
+          void refreshSessionSearchStatus();
         }
       }
     } else if (targetId === 'guard' && isAppConnected) {
@@ -4536,6 +4622,67 @@ function renderCapabilities(cap: CapabilitiesSnapshot, opts: { preserveDirty?: b
     }
   }
 
+  // 渲染 Sculta 3D 引导注入观测
+  const scultaSummaryEl = shadowRoot.getElementById('cap-sculta-stats-summary');
+  const scultaGridEl = shadowRoot.getElementById('cap-sculta-stats-grid');
+  const scultaStats = cap.scultaInjectStats;
+  const scultaTotal = scultaStats?.totalInjects ?? 0;
+  const scultaEdited = scultaStats?.editedCount ?? 0;
+  const scultaNoEdit = scultaStats?.noEditCount ?? 0;
+  const scultaPending = scultaStats?.pendingCount ?? 0;
+  const scultaRate =
+    typeof scultaStats?.adoptionRatePct === 'number' && Number.isFinite(scultaStats.adoptionRatePct)
+      ? `${scultaStats.adoptionRatePct.toFixed(1)}%`
+      : '-';
+  const scultaLastAt =
+    scultaStats?.lastInjectAt && Number.isFinite(scultaStats.lastInjectAt) && scultaStats.lastInjectAt > 0
+      ? formatShortDateTime(scultaStats.lastInjectAt)
+      : '-';
+  if (scultaSummaryEl) {
+    const modeLabel = cap.guardSummary?.sculta3d
+      ? (cap.guardSummary.sculta3d.mode === 'default'
+        ? '自触发开启'
+        : (cap.guardSummary.sculta3d.mode === 'manual_only' ? '仅手动触发' : '已关闭'))
+      : '观测中';
+    if (scultaTotal === 0) {
+      scultaSummaryEl.textContent = `当前策略：${modeLabel} · 暂无 Sculta 3D 注入样本`;
+    } else {
+      scultaSummaryEl.textContent = `当前策略：${modeLabel} · 累计 ${formatExactInt(scultaTotal)} 次注入（编辑采纳率 ${scultaRate}）`;
+    }
+  }
+  if (scultaGridEl) {
+    scultaGridEl.textContent = '';
+    const scultaMetrics: Array<{ label: string; text: string; tone?: 'ok' | 'warn' | 'muted'; hint: string }> = [
+      { label: '累计注入', text: formatExactInt(scultaTotal), tone: scultaTotal > 0 ? 'ok' : 'muted', hint: 'Sculta 3D 通道累计注入引导次数' },
+      { label: '编辑采纳', text: formatExactInt(scultaEdited), tone: scultaEdited > 0 ? 'ok' : 'muted', hint: '注入后 30 分钟内产生关联编辑的会话数' },
+      { label: '30m 未编辑', text: formatExactInt(scultaNoEdit), tone: scultaNoEdit >= 5 ? 'warn' : 'muted', hint: '注入后 30 分钟无编辑（累计 >= 5 次生成校准提案）' },
+      { label: '待观察', text: formatExactInt(scultaPending), tone: 'muted', hint: '尚在 30 分钟观察窗口内的注入样本数' },
+      {
+        label: '编辑采纳率',
+        text: scultaRate,
+        tone:
+          typeof scultaStats?.adoptionRatePct === 'number' && scultaStats.adoptionRatePct >= 50
+            ? 'ok'
+            : (typeof scultaStats?.adoptionRatePct === 'number' && scultaStats.adoptionRatePct < 20 ? 'warn' : 'muted'),
+        hint: '编辑采纳 / (编辑采纳 + 30m 未编辑)'
+      },
+      { label: '最近注入', text: scultaLastAt, tone: 'muted', hint: '最近一次 Sculta 3D 注入时间戳' }
+    ];
+    for (const m of scultaMetrics) {
+      const tile = document.createElement('div');
+      tile.className = 'cap-metric-tile';
+      tile.title = m.hint;
+      const lbl = document.createElement('span');
+      lbl.className = 'cap-metric-label';
+      lbl.textContent = m.label;
+      const val = document.createElement('span');
+      val.className = `cap-metric-value${m.tone === 'ok' ? ' is-ok' : (m.tone === 'warn' ? ' is-warn' : '')}`;
+      val.textContent = m.text;
+      tile.append(lbl, val);
+      scultaGridEl.appendChild(tile);
+    }
+  }
+
   // 渲染已启用插件上下文税与冲突体检
   const taxSummaryEl = shadowRoot.getElementById('cap-plugin-tax-summary');
   const taxConflictsEl = shadowRoot.getElementById('cap-plugin-tax-conflicts');
@@ -4816,6 +4963,8 @@ function renderCapabilitiesErrorFallback(msg: string) {
   if (promptPre) promptPre.textContent = `加载生效能力与配表失败：${msg}`;
   const drSummaryEl = shadowRoot.getElementById('cap-dr-stats-summary');
   if (drSummaryEl) drSummaryEl.textContent = '读取失败';
+  const scultaSummaryEl = shadowRoot.getElementById('cap-sculta-stats-summary');
+  if (scultaSummaryEl) scultaSummaryEl.textContent = '读取失败';
   const taxSummaryEl = shadowRoot.getElementById('cap-plugin-tax-summary');
   if (taxSummaryEl) taxSummaryEl.textContent = '读取失败';
   const taxTbody = shadowRoot.getElementById('cap-plugin-tax-tbody');
@@ -5710,6 +5859,7 @@ importFileInput?.addEventListener('change', async () => {
           renderSettings(res.settings);
         }
         capabilitiesDirty = true;
+        markSessionSearchDirty();
         setStatus('已导入并应用新配置');
       } catch (err: any) {
         if (!disposed && importEpoch === stateEpoch) {
@@ -5775,6 +5925,7 @@ $('btn-reset-defaults').addEventListener('click', async () => {
       if (!sc?.settings) throw new Error('服务端未返回重置后的配置');
       renderSettings(sc.settings);
       capabilitiesDirty = true;
+      markSessionSearchDirty();
       if (sc.quota) renderQuota(sc.quota);
       if (sc.updateState) renderUpdateState(sc.updateState);
       setStatus('已恢复默认配置');
@@ -5961,6 +6112,15 @@ function notifyInsightsUpdated() {
   }
 }
 
+function notifySessionSearchUpdated() {
+  if (disposed) return;
+  if (currentActiveTab === 'insights' && currentInsightsSubtab === 'search' && isAppConnected && sessionSearchView) {
+    void refreshSessionSearchStatus();
+  } else {
+    markSessionSearchDirty();
+  }
+}
+
 function unmount() {
   if (disposed) return;
   if (saveTimer !== null && currentSettings) {
@@ -5992,6 +6152,14 @@ function unmount() {
       // 忽略洞察视图卸载异常
     }
     insightsView = null;
+  }
+  if (sessionSearchView) {
+    try {
+      sessionSearchView.unmount();
+    } catch {
+      // 忽略跨会话全文搜索视图卸载异常
+    }
+    sessionSearchView = null;
   }
   if (quotaHistoryView) {
     try {
@@ -6039,10 +6207,15 @@ function hasOpenDialog(): boolean {
   const confirmDlg = shadowRoot.getElementById('confirm-dialog') as HTMLDialogElement | null;
   const logsDlg = shadowRoot.getElementById('server-logs-dialog') as HTMLDialogElement | null;
   const docDlg = shadowRoot.getElementById('doc-preview-dialog') as HTMLDialogElement | null;
+  const searchMountEl = shadowRoot.getElementById('insights-search-mount');
+  const searchPreviewOpen = searchMountEl
+    ? Array.from(searchMountEl.querySelectorAll('dialog')).some((dlg) => isDialogCurrentlyOpen(dlg))
+    : false;
   return Boolean(
     confirmDlg?.open ||
     logsDlg?.open ||
     docDlg?.open ||
+    searchPreviewOpen ||
     localReleaseNotesModal?.isOpen() ||
     evolutionView?.hasOpenDialog()
   );
@@ -6112,6 +6285,7 @@ return {
     }
   },
   notifyInsightsUpdated,
+  notifySessionSearchUpdated,
   hasOpenDialog
 };
 }

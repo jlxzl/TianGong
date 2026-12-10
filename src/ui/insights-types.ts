@@ -1483,3 +1483,16 @@ export interface ScultaInjectStats {
   adoptionRatePct: number | null;
   lastInjectAt: number;
 }
+
+export interface SessionSearchViewOptions {
+  callHost: InsightsHostCaller;
+  onNavigateConversation?: (conversationId: string) => void;
+  onOpenSettings?: () => void;
+  onToast?: (message: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+export interface SessionSearchViewHandle {
+  refreshStatus: () => Promise<boolean>;
+  focusInput: () => void;
+  unmount: () => void;
+}

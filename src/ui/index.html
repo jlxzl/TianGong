@@ -68,6 +68,7 @@
               <div class="subtab-group" role="tablist" aria-label="用量洞察子视图">
                 <button type="button" role="tab" id="subtab-insights-overview" class="subtab-btn" aria-selected="true" tabindex="0">会话与上下文</button>
                 <button type="button" role="tab" id="subtab-insights-quota" class="subtab-btn" aria-selected="false" tabindex="-1">额度周期与校准</button>
+                <button type="button" role="tab" id="subtab-insights-search" class="subtab-btn" aria-selected="false" tabindex="-1">跨会话全文搜索</button>
               </div>
               <div class="view-subbar-meta">
                 <span id="insights-guard-saved-chip" class="inline-metric-chip">守卫估算节省 $0.00</span>
@@ -181,6 +182,11 @@
                   </div>
                 </div>
               </section>
+            </div>
+
+            <!-- 子视图 1C：跨会话全文搜索 -->
+            <div id="subpanel-insights-search" role="tabpanel" aria-labelledby="subtab-insights-search" hidden="until-found">
+              <div id="insights-search-mount" class="tg-ss-mount"></div>
             </div>
           </div>
         </section>
@@ -359,6 +365,16 @@
                     </div>
                   </div>
                   <div id="cap-dr-stats-grid" class="cap-metrics-grid"></div>
+                </section>
+
+                <section class="card card-wide" aria-labelledby="cap-sculta-stats-heading">
+                  <div class="card-head-bar">
+                    <div class="card-head-title">
+                      <h2 id="cap-sculta-stats-heading" class="card-heading">Sculta 3D 引导注入观测</h2>
+                      <span id="cap-sculta-stats-summary" class="events-summary">正在统计注入与编辑采纳数据…</span>
+                    </div>
+                  </div>
+                  <div id="cap-sculta-stats-grid" class="cap-metrics-grid"></div>
                 </section>
 
                 <section class="card card-wide" aria-labelledby="cap-plugin-tax-heading">
@@ -581,6 +597,22 @@
                               <span id="insights-context-jump-hint" class="hint">紧跟回复操作栏时间戳后方，点击直达对应步骤的上下文明细；隐藏上下文入口时自动收起</span>
                             </div>
                             <input id="insights-context-jump" name="insights.contextJumpEnabled" type="checkbox" switch aria-describedby="insights-context-jump-hint">
+                          </div>
+
+                        <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="cfg-insights-search-enabled">启用跨会话全文检索索引</label>
+                              <span id="cfg-insights-search-enabled-hint" class="hint">后台增量索引本地会话正文、命令与报错（search-fts.db）；关闭后停止新增写入，已索引内容仍可检索</span>
+                            </div>
+                            <input id="cfg-insights-search-enabled" name="insights.search.enabled" type="checkbox" switch aria-describedby="cfg-insights-search-enabled-hint">
+                          </div>
+
+                        <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="cfg-insights-search-claude">跨会话检索包含本机 Claude 历史记录</label>
+                              <span id="cfg-insights-search-claude-hint" class="hint">仅只读扫描 ~/.claude/projects 主会话，自动跳过子代理目录；默认关闭</span>
+                            </div>
+                            <input id="cfg-insights-search-claude" name="insights.search.indexClaudeHistory" type="checkbox" switch aria-describedby="cfg-insights-search-claude-hint">
                           </div>
                         </div>
 

@@ -2506,8 +2506,14 @@ dialog::backdrop {
   background: var(--bg-primary);
 }
 
+.cap-item-row > :last-child {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .cap-item-main {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 0.18rem;
   min-inline-size: 0;
@@ -2518,6 +2524,8 @@ dialog::backdrop {
   font-size: 0.84rem;
   color: var(--text-primary);
   font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .cap-item-desc {
@@ -2589,8 +2597,20 @@ dialog::backdrop {
 
 .cap-metrics-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(132px, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 0.5rem;
+}
+
+@media (max-width: 1120px) {
+  .cap-metrics-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 520px) {
+  .cap-metrics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .cap-metric-tile {
@@ -4924,6 +4944,11 @@ dialog::backdrop {
   margin-block-end: 0.85rem;
 }
 
+.settings-search-empty[hidden],
+.evo-state-box[hidden] {
+  display: none;
+}
+
 .tg-search-mark {
   background: color-mix(in srgb, var(--warning) 28%, transparent);
   color: var(--text-primary);
@@ -5193,6 +5218,646 @@ dialog::backdrop {
 @media (prefers-reduced-motion: reduce) {
   .evo-item-card,
   #btn-silent-toggle {
+    transition: none;
+  }
+}
+
+/* ============================================================================
+ * 跨会话 / 跨端全文检索视图 (.tg-ss-*)
+ * ============================================================================ */
+
+.tg-ss-mount {
+  min-inline-size: 0;
+  inline-size: 100%;
+  max-inline-size: 100%;
+}
+
+.tg-ss-root {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  min-inline-size: 0;
+  inline-size: 100%;
+  max-inline-size: 100%;
+  container-type: inline-size;
+  container-name: tg-ss;
+}
+
+.tg-ss-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem 0.75rem;
+  padding: 0.62rem 0.85rem;
+  border-radius: 10px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+  min-inline-size: 0;
+}
+
+.tg-ss-banner > * {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.tg-ss-banner.is-warn {
+  border-color: color-mix(in srgb, var(--warning) 55%, var(--border-primary));
+  background: color-mix(in srgb, var(--warning) 10%, var(--bg-secondary));
+}
+
+.tg-ss-banner.is-info {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-primary));
+  background: color-mix(in srgb, var(--accent) 7%, var(--bg-secondary));
+}
+
+.tg-ss-banner[hidden] {
+  display: none;
+}
+
+.tg-ss-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: 12px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-secondary);
+  box-shadow: var(--tg-shadow-card);
+  min-inline-size: 0;
+}
+
+.tg-ss-search-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  min-inline-size: 0;
+}
+
+.tg-ss-input {
+  flex: 1 1 220px;
+  min-inline-size: 0;
+  inline-size: 100%;
+  font: inherit;
+  min-block-size: 34px;
+  padding: 0.34rem 0.62rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  transition: border-color 0.14s ease;
+}
+
+.tg-ss-input::placeholder {
+  color: var(--text-secondary);
+}
+
+.tg-ss-clear-btn {
+  flex: none;
+}
+
+.tg-ss-clear-btn[hidden] {
+  display: none;
+}
+
+.tg-ss-meta-count {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  margin-inline-start: auto;
+  min-inline-size: 0;
+}
+
+.tg-ss-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.55rem;
+  min-inline-size: 0;
+}
+
+.tg-ss-select {
+  font: inherit;
+  font-size: 0.78rem;
+  inline-size: auto;
+  min-inline-size: 112px;
+  max-inline-size: 100%;
+  flex: 0 1 auto;
+  min-block-size: 30px;
+  padding: 0.24rem 0.52rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-ss-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.36rem;
+  min-block-size: 30px;
+  padding: 0.16rem 0.52rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  flex: none;
+}
+
+.tg-ss-check input[type="checkbox"] {
+  inline-size: auto;
+  min-block-size: 0;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+  flex: none;
+}
+
+.tg-ss-inline-hint {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.18rem 0.55rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: 0.74rem;
+  max-inline-size: 100%;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.tg-ss-inline-hint[hidden] {
+  display: none;
+}
+
+.tg-ss-inline-hint.is-error {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 48%, var(--border-primary));
+  background: color-mix(in srgb, var(--danger) 8%, var(--bg-primary));
+}
+
+.tg-ss-inline-hint.is-success {
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 48%, var(--border-primary));
+  background: color-mix(in srgb, var(--success) 8%, var(--bg-primary));
+}
+
+.tg-ss-query-hint {
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  padding: 0.34rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--warning) 42%, var(--border-secondary));
+  background: color-mix(in srgb, var(--warning) 9%, var(--bg-primary));
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.tg-ss-query-hint.is-warn {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 58%, var(--border-primary));
+  background: color-mix(in srgb, var(--warning) 11%, var(--bg-secondary));
+  font-weight: 600;
+}
+
+.tg-ss-query-hint[hidden] {
+  display: none;
+}
+
+.tg-ss-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem 1rem;
+  border-radius: 12px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+}
+
+.tg-ss-loading[hidden] {
+  display: none;
+}
+
+.tg-ss-results {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-inline-size: 0;
+}
+
+.tg-ss-results[hidden] {
+  display: none;
+}
+
+.tg-ss-item {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: 11px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-secondary);
+  box-shadow: var(--tg-shadow-card);
+  min-inline-size: 0;
+  transition: border-color 0.14s ease;
+}
+
+.tg-ss-item:hover {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-primary));
+}
+
+.tg-ss-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.36rem 0.5rem;
+  min-inline-size: 0;
+}
+
+.tg-ss-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.48rem;
+  border-radius: 999px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  font-size: 0.71rem;
+  font-weight: 700;
+  white-space: nowrap;
+  flex: none;
+}
+
+.tg-ss-badge.is-ag {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-primary));
+  background: color-mix(in srgb, var(--accent) 10%, var(--bg-primary));
+}
+
+.tg-ss-badge.is-claude {
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 45%, var(--border-primary));
+  background: color-mix(in srgb, var(--success) 10%, var(--bg-primary));
+}
+
+.tg-ss-role {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1rem 0.44rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  font-size: 0.71rem;
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+}
+
+.tg-ss-role.is-error {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border-primary));
+  background: color-mix(in srgb, var(--danger) 10%, var(--bg-primary));
+}
+
+.tg-ss-role.is-command {
+  color: var(--warning);
+  border-color: color-mix(in srgb, var(--warning) 45%, var(--border-primary));
+  background: color-mix(in srgb, var(--warning) 10%, var(--bg-primary));
+}
+
+.tg-ss-role.is-user {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 36%, var(--border-secondary));
+}
+
+.tg-ss-role.is-assistant {
+  color: var(--text-secondary);
+}
+
+.tg-ss-item-title {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  flex: 1 1 160px;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.tg-ss-item-ws {
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tg-ss-item-time {
+  font-size: 0.73rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  margin-inline-start: auto;
+}
+
+.tg-ss-snippet {
+  margin: 0;
+  font-size: 0.81rem;
+  line-height: 1.55;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-inline-size: 0;
+}
+
+.tg-ss-mark {
+  background: color-mix(in srgb, var(--warning) 28%, transparent);
+  color: var(--text-primary);
+  border-radius: 3px;
+  padding: 0 2px;
+  font-weight: 600;
+}
+
+.tg-ss-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.45rem;
+  min-inline-size: 0;
+}
+
+.tg-ss-pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem 0.65rem;
+  padding-block: 0.25rem 0.5rem;
+}
+
+.tg-ss-pager[hidden] {
+  display: none;
+}
+
+.tg-ss-load-more {
+  min-inline-size: 140px;
+}
+
+.tg-ss-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  padding: 1.6rem 1rem;
+  border-radius: 12px;
+  border: 1px dashed var(--border-primary);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+  text-align: center;
+  min-inline-size: 0;
+}
+
+.tg-ss-empty[hidden] {
+  display: none;
+}
+
+.tg-ss-empty p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.tg-ss-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  padding: 1.4rem 1rem;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 55%, var(--border-primary));
+  background: color-mix(in srgb, var(--danger) 7%, var(--bg-secondary));
+  color: var(--danger);
+  font-size: 0.82rem;
+  text-align: center;
+  min-inline-size: 0;
+}
+
+.tg-ss-error[hidden] {
+  display: none;
+}
+
+.tg-ss-error p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.tg-ss-preview-dialog {
+  inline-size: min(94vw, 820px);
+  max-inline-size: 94vw;
+  max-block-size: min(88vh, 760px);
+  border: 1px solid var(--border-primary);
+  border-radius: 12px;
+  padding: 1rem 1.1rem;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  display: none;
+  flex-direction: column;
+  gap: 0.65rem;
+  overscroll-behavior: contain;
+}
+
+.tg-ss-preview-dialog[open] {
+  display: flex;
+}
+
+.tg-ss-preview-dialog::backdrop {
+  background: rgb(0 0 0 / 0.52);
+  overscroll-behavior: contain;
+}
+
+.tg-ss-preview-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.6rem;
+  min-inline-size: 0;
+}
+
+.tg-ss-preview-head h2,
+.tg-ss-preview-head h3 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.tg-ss-preview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.6rem;
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.tg-ss-preview-body {
+  flex: 1 1 auto;
+  min-block-size: 160px;
+  max-block-size: 54vh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0.75rem 0.85rem;
+  border-radius: 9px;
+  border: 1px solid var(--border-primary);
+  background: var(--bg-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-inline-size: 0;
+}
+
+.tg-ss-preview-body > div:not(.tg-ss-preview-paths) {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.tg-ss-preview-code {
+  margin: 0;
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  font-size: 0.79rem;
+  line-height: 1.55;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-inline-size: 0;
+}
+
+.tg-ss-preview-paths {
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-primary);
+  font-family: var(--font-mono, ui-monospace, "Cascadia Code", Consolas, monospace);
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-inline-size: 0;
+}
+
+.tg-ss-preview-paths > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.4rem;
+  min-inline-size: 0;
+}
+
+.tg-ss-preview-paths > div > strong {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.tg-ss-preview-paths code {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.tg-ss-preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.45rem;
+  min-inline-size: 0;
+}
+
+.tg-ss-root button:focus-visible,
+.tg-ss-input:focus-visible,
+.tg-ss-select:focus-visible,
+.tg-ss-check input:focus-visible,
+.tg-ss-load-more:focus-visible,
+.tg-ss-preview-dialog:focus-visible,
+.tg-ss-preview-body:focus-visible,
+.tg-ss-preview-dialog button:focus-visible {
+  outline: 3px solid var(--ring);
+  outline-offset: 2px;
+}
+
+@container tg-ss (width < 520px) {
+  .tg-ss-meta-count {
+    margin-inline-start: 0;
+  }
+
+  .tg-ss-select {
+    flex: 1 1 100%;
+    inline-size: 100%;
+  }
+
+  .tg-ss-item-time {
+    margin-inline-start: 0;
+  }
+
+  .tg-ss-item-actions {
+    justify-content: flex-start;
+  }
+}
+
+@media (max-width: 640px) {
+  .tg-ss-toolbar,
+  .tg-ss-item {
+    padding: 0.65rem 0.72rem;
+  }
+
+  .tg-ss-preview-dialog {
+    inline-size: 96vw;
+    max-inline-size: 96vw;
+    padding: 0.85rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tg-ss-item,
+  .tg-ss-input,
+  .tg-ss-root .btn {
     transition: none;
   }
 }
