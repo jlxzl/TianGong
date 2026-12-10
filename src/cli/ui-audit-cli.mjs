@@ -7,9 +7,15 @@ import { execFileSync } from 'node:child_process';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { auditFrontendFiles, formatUiAuditFindings } from '../core/ui-static-audit.mjs';
+import {
+  CLI_EXIT_CODES,
+  CLI_OUTCOMES,
+  formatDoneLine,
+  sanitizeTerminalText
+} from '../core/cli-contract.mjs';
 
 const KNOWN_VALUE_FLAGS = new Set(['files', 'workspace', 'max-items']);
-const KNOWN_BOOL_FLAGS = new Set(['git-diff', 'json', 'text', 'help']);
+const KNOWN_BOOL_FLAGS = new Set(['git-diff', 'json', 'text', 'strict-exit', 'help']);
 
 function parseCliArgs(argv) {
   const flags = {};
@@ -130,7 +136,7 @@ function collectGitDiffFiles(workspaceRoot) {
 function printUsage(errorMsg = '') {
   const lines = [];
   if (errorMsg) {
-    lines.push(`参数提示：${errorMsg}`, '');
+    lines.push(`参数提示：${sanitizeTerminalText(errorMsg, { singleLine: true })}`, '');
   }
   lines.push(
     '天工（TianGong）前端交互确定性静态扫描 CLI',
@@ -141,28 +147,44 @@ function printUsage(errorMsg = '') {
     '  --workspace <dir>      工作区根目录（默认当前目录）',
     '  --git-diff             自动采集 git diff --name-only HEAD 与未追踪文件（Fail-Open）',
     '  --json                 输出 JSON 结果（默认）',
-    '  --text                 输出紧凑人类可读文本',
-    '  --max-items <n>        formatted 字段与文本模式最多展示条数（默认 8）',
+    '  --text                 输出紧凑人类可读文本（高危免截断置顶 + 末尾 tg-done 状态行）',
+    '  --max-items <n>        formatted 字段与文本模式最多展示条数（默认 8；高危硬伤免截断保底）',
+    '  --strict-exit          启用统一分层退出码（0=无命中 / 1=异常 / 2=参数错误 / 3=命中线索；默认 Fail-Open 恒返回 0）',
     '  --help, -h             显示帮助'
   );
   process.stdout.write(lines.join('\n') + '\n');
+}
+
+function resolveStrictExitFlag(argv) {
+  let strict = false;
+  for (const raw of (Array.isArray(argv) ? argv : [])) {
+    const token = String(raw ?? '');
+    if (token === '--strict-exit') {
+      strict = true;
+    } else if (token.startsWith('--strict-exit=')) {
+      const val = token.slice('--strict-exit='.length).trim().toLowerCase();
+      strict = val !== 'false' && val !== '0';
+    }
+  }
+  return strict;
 }
 
 export async function runUiAuditCli(argv = process.argv.slice(2)) {
   const list = Array.isArray(argv) ? argv : [];
   if (list.length === 0) {
     printUsage();
-    return 0;
+    return CLI_EXIT_CODES.OK;
   }
 
   const { error, flags, positionals } = parseCliArgs(list);
+  const strictExit = error ? resolveStrictExitFlag(list) : Boolean(flags['strict-exit']);
   if (error) {
     printUsage(error);
-    return 0;
+    return strictExit ? CLI_EXIT_CODES.USAGE : CLI_EXIT_CODES.OK;
   }
   if (flags.help) {
     printUsage();
-    return 0;
+    return CLI_EXIT_CODES.OK;
   }
 
   let maxItems = 8;
@@ -170,7 +192,7 @@ export async function runUiAuditCli(argv = process.argv.slice(2)) {
     const parsed = Number(flags['max-items']);
     if (!Number.isInteger(parsed) || parsed <= 0) {
       printUsage(`--max-items 需要正整数，收到：${String(flags['max-items'])}`);
-      return 0;
+      return strictExit ? CLI_EXIT_CODES.USAGE : CLI_EXIT_CODES.OK;
     }
     maxItems = parsed;
   }
@@ -198,10 +220,14 @@ export async function runUiAuditCli(argv = process.argv.slice(2)) {
 
   let report;
   let formatted = '';
+  let scanFailed = false;
+  let scanError = '';
   try {
     report = auditFrontendFiles(candidateFiles, { cwd: workspaceRoot });
     formatted = formatUiAuditFindings(report, { maxItems });
-  } catch {
+  } catch (err) {
+    scanFailed = true;
+    scanError = sanitizeTerminalText(err?.message || String(err), { singleLine: true });
     report = {
       scannedFiles: [],
       findings: [],
@@ -210,12 +236,34 @@ export async function runUiAuditCli(argv = process.argv.slice(2)) {
     formatted = '';
   }
 
+  const semanticExitCode = scanFailed
+    ? CLI_EXIT_CODES.ERROR
+    : (report.summary.total > 0 ? CLI_EXIT_CODES.OK_WITH_WARNINGS : CLI_EXIT_CODES.OK);
+  const outcome = scanFailed
+    ? CLI_OUTCOMES.ERROR
+    : (report.summary.total > 0 ? CLI_OUTCOMES.WARNINGS : CLI_OUTCOMES.OK);
+
   if (flags.text && !flags.json) {
-    const output = formatted || `静态前端扫描：已扫描 ${report.scannedFiles.length} 个前端文件，未命中高置信风险。`;
-    process.stdout.write(output + '\n');
+    const body = scanFailed
+      ? `静态前端扫描异常（Fail-Open）：${scanError || '未知错误'}`
+      : (formatted || `静态前端扫描：已扫描 ${report.scannedFiles.length} 个前端文件，未命中高置信风险。`);
+    const doneLine = formatDoneLine('ui-audit', {
+      ok: !scanFailed,
+      exit: semanticExitCode,
+      outcome,
+      files: report.scannedFiles.length,
+      total: report.summary.total,
+      high: report.summary.high,
+      medium: report.summary.medium,
+      low: report.summary.low
+    });
+    process.stdout.write(`${body}\n${doneLine}\n`);
   } else {
     process.stdout.write(JSON.stringify({
-      ok: true,
+      ok: !scanFailed,
+      exitCode: semanticExitCode,
+      outcome,
+      ...(scanError ? { error: scanError } : {}),
       scannedFiles: report.scannedFiles,
       findings: report.findings,
       summary: report.summary,
@@ -223,7 +271,7 @@ export async function runUiAuditCli(argv = process.argv.slice(2)) {
     }, null, 2) + '\n');
   }
 
-  return 0;
+  return strictExit ? semanticExitCode : CLI_EXIT_CODES.OK;
 }
 
 const isDirectEntry = Boolean(

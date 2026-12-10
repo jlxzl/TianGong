@@ -23,9 +23,20 @@ import {
 } from '../core/quota-sampler.mjs';
 import { hydrateRuntimePricing } from '../core/pricing-store.mjs';
 import { requestSidecar } from '../core/sidecar-client.mjs';
+import {
+  classifyDevServerLogAlert,
+  estimateTokens,
+  normalizePositiveInt,
+  sanitizeTerminalText
+} from '../core/cli-contract.mjs';
 
-export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.18.2';
+export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.18.3';
 const AGENT_TOOLS_DISABLED_MESSAGE = '天工服务器管理 Agent 协同工具当前未开启，请在左侧栏天工面板中启用。';
+const DEFAULT_LOG_BODY_MAX_CHARS = 6000;
+const DEFAULT_LOG_LINE_MAX_CHARS = 320;
+const DEFAULT_LOG_MAX_PINNED_ALERTS = 12;
+const DEFAULT_LIST_MAX_DETECTED = 10;
+const DEFAULT_LIST_MAX_OTHER_RUNNING = 8;
 
 function parseCliArg(flag, argv = process.argv) {
   const idx = argv.indexOf(flag);
@@ -83,36 +94,192 @@ function buildSidecarErrorResult(res, fallbackMessage = 'Sidecar 请求失败', 
 }
 
 
-function formatDevServerListSummary(payload) {
-  const { workspaceRoot, servers, detected, otherRunning } = payload;
-  const parts = [];
-  if (servers.length === 0) {
-    parts.push(`工作区 ${workspaceRoot} 暂无已配置开发服务器`);
-  } else {
-    const runningCount = servers.filter((s) => s.status === 'running' || s.status === 'attached').length;
-    const items = servers
-      .map((s) => `${s.name}(${s.status}${s.actualPort ? `:${s.actualPort}` : ''})`)
-      .join('、');
-    parts.push(`工作区 ${workspaceRoot} 共 ${servers.length} 个服务（${runningCount} 个运行中）：${items}`);
-  }
-  if (detected.length > 0) {
-    parts.push(`自动探测到 ${detected.length} 个候选：${detected.map((d) => d.name).join('、')}`);
-  }
-  if (otherRunning.length > 0) {
-    parts.push(`其他工作区运行中 ${otherRunning.length} 个`);
-  }
-  return `${parts.join('；')}。`;
+function formatSingleLogLine(line, maxLineChars = DEFAULT_LOG_LINE_MAX_CHARS) {
+  const seq = line?.seq ?? '?';
+  const stream = sanitizeTerminalText(line?.stream || 'stdout', { singleLine: true }) || 'stdout';
+  const text = sanitizeTerminalText(line?.text ?? '', { singleLine: true, maxChars: maxLineChars });
+  return `#${seq} [${stream}] ${text}`;
 }
 
-function formatDevServerLogsSummary(payload) {
-  const header = `[${payload.name}] 状态：${payload.status}${payload.url ? `（${payload.url}）` : ''}，返回 ${payload.lines.length} 条日志（nextSeq=${payload.nextSeq}，缓冲共 ${payload.totalBuffered} 条）`;
-  if (payload.lines.length === 0) {
-    return `${header}\n（暂无匹配日志）`;
+/**
+ * 格式化 dev_server_list 紧凑摘要：异常/崩溃服务永远置顶免截断，其余按预算紧凑排列
+ */
+export function formatDevServerListSummary(payload, opts = {}) {
+  const maxDetected = normalizePositiveInt(opts.maxDetected, DEFAULT_LIST_MAX_DETECTED);
+  const maxOther = normalizePositiveInt(opts.maxOtherRunning, DEFAULT_LIST_MAX_OTHER_RUNNING);
+
+  const workspaceRoot = sanitizeTerminalText(payload?.workspaceRoot || '', { singleLine: true });
+  const servers = Array.isArray(payload?.servers) ? payload.servers : [];
+  const detected = Array.isArray(payload?.detected) ? payload.detected : [];
+  const otherRunning = Array.isArray(payload?.otherRunning) ? payload.otherRunning : [];
+
+  const runningCount = servers.filter((s) => s?.status === 'running' || s?.status === 'attached').length;
+  const alertServers = servers.filter((s) => s?.status === 'crashed' || Boolean(s?.error));
+  const normalServers = servers.filter((s) => !(s?.status === 'crashed' || Boolean(s?.error)));
+
+  const lines = [];
+  if (servers.length === 0) {
+    lines.push(`工作区 ${workspaceRoot}：暂无已配置开发服务器`);
+  } else {
+    lines.push(
+      `工作区 ${workspaceRoot}：共 ${servers.length} 个服务（运行中 ${runningCount}` +
+      `${alertServers.length > 0 ? `，异常 ${alertServers.length}` : ''}）`
+    );
   }
-  const body = payload.lines
-    .map((line) => `#${line.seq} [${line.stream || 'stdout'}] ${line.text}`)
-    .join('\n');
-  return `${header}\n${body}`;
+
+  // 异常/崩溃服务永远位于预算外置顶展示，防止被大列表淹没
+  if (alertServers.length > 0) {
+    lines.push(`[异常告警 · 免截断 ${alertServers.length} 项]`);
+    for (const s of alertServers) {
+      const name = sanitizeTerminalText(s?.name || 'unknown', { singleLine: true });
+      const status = sanitizeTerminalText(s?.status || 'crashed', { singleLine: true });
+      const port = s?.actualPort ? `:${s.actualPort}` : (s?.configuredPort ? `:cfg ${s.configuredPort}` : '');
+      const errMsg = sanitizeTerminalText(s?.error || '进程异常退出，请调用 dev_server_logs 查看错误输出', {
+        singleLine: true,
+        maxChars: 200
+      });
+      lines.push(`! ${name} | ${status}${port} | ${errMsg}`);
+    }
+  }
+
+  if (normalServers.length > 0) {
+    for (const s of normalServers) {
+      const name = sanitizeTerminalText(s?.name || 'unknown', { singleLine: true });
+      const status = sanitizeTerminalText(s?.status || 'stopped', { singleLine: true });
+      const endpoint = s?.url
+        ? sanitizeTerminalText(s.url, { singleLine: true })
+        : (s?.actualPort ? `:${s.actualPort}` : (s?.configuredPort ? `cfg:${s.configuredPort}` : '-'));
+      const src = s?.source ? ` | ${sanitizeTerminalText(s.source, { singleLine: true })}` : '';
+      lines.push(`- ${name} | ${status} | ${endpoint}${src}`);
+    }
+  }
+
+  if (detected.length > 0) {
+    const shown = detected.slice(0, maxDetected).map((d) => sanitizeTerminalText(d?.name || 'unknown', { singleLine: true }));
+    const extra = detected.length > maxDetected ? `（其余 ${detected.length - maxDetected} 项已省略）` : '';
+    lines.push(`自动探测候选（${detected.length}）：${shown.join('、')}${extra}`);
+  }
+
+  if (otherRunning.length > 0) {
+    const shown = otherRunning.slice(0, maxOther).map((s) => {
+      const name = sanitizeTerminalText(s?.name || 'unknown', { singleLine: true });
+      const port = s?.actualPort ? `:${s.actualPort}` : '';
+      return `${name}${port}`;
+    });
+    const extra = otherRunning.length > maxOther ? `（其余 ${otherRunning.length - maxOther} 项已省略）` : '';
+    lines.push(`其他工作区运行中（${otherRunning.length}）：${shown.join('、')}${extra}`);
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * 格式化 dev_server_logs 紧凑摘要与预算账本：
+ * - 常规日志按字符预算优先保留最新尾部，并输出显式省略账本
+ * - stderr 与高置信报错行在预算之外置顶保底，绝不因日志刷屏被截断丢失
+ */
+export function formatDevServerLogsResult(payload, opts = {}) {
+  const maxBodyChars = normalizePositiveInt(opts.maxBodyChars, DEFAULT_LOG_BODY_MAX_CHARS);
+  const maxLineChars = normalizePositiveInt(opts.maxLineChars, DEFAULT_LOG_LINE_MAX_CHARS);
+  const maxPinnedAlerts = normalizePositiveInt(opts.maxPinnedAlerts, DEFAULT_LOG_MAX_PINNED_ALERTS);
+
+  const name = sanitizeTerminalText(payload?.name || 'unknown', { singleLine: true });
+  const status = sanitizeTerminalText(payload?.status || 'stopped', { singleLine: true });
+  const url = sanitizeTerminalText(payload?.url || '', { singleLine: true });
+  const rawLines = Array.isArray(payload?.lines) ? payload.lines : [];
+  const nextSeq = payload?.nextSeq ?? 1;
+  const totalBuffered = payload?.totalBuffered ?? rawLines.length;
+
+  const enriched = rawLines.map((line, index) => {
+    const cls = classifyDevServerLogAlert(line);
+    const formatted = formatSingleLogLine(line, maxLineChars);
+    return {
+      index,
+      line,
+      formatted,
+      isAlert: cls.isAlert,
+      priority: cls.priority
+    };
+  });
+
+  const allAlerts = enriched.filter((item) => item.isAlert);
+  const alertCount = allAlerts.length;
+
+  const header = `[${name}] 状态：${status}${url ? `（${url}）` : ''}，返回 ${rawLines.length} 条日志` +
+    `${alertCount > 0 ? `（含告警 ${alertCount} 条）` : ''}（nextSeq=${nextSeq}，缓冲共 ${totalBuffered} 条）`;
+
+  if (rawLines.length === 0) {
+    return {
+      text: `${header}\n（暂无匹配日志）`,
+      alertCount: 0,
+      omittedCount: 0,
+      budgetApplied: false
+    };
+  }
+
+  // 从尾部向前按常规预算选取最新日志（至少保留最后 1 条）
+  const keptTail = [];
+  let usedChars = 0;
+  for (let i = enriched.length - 1; i >= 0; i -= 1) {
+    const entry = enriched[i];
+    const lineCost = entry.formatted.length + (keptTail.length > 0 ? 1 : 0);
+    if (keptTail.length > 0 && usedChars + lineCost > maxBodyChars) {
+      break;
+    }
+    keptTail.push(entry);
+    usedChars += lineCost;
+  }
+  keptTail.reverse();
+
+  const omittedCount = enriched.length - keptTail.length;
+  const budgetApplied = omittedCount > 0;
+
+  // 只要发生预算裁剪或总日志超过 8 条，即在预算外置顶关键告警区，确保报错零丢失且短日志不重复刷屏
+  const sections = [header];
+  if (alertCount > 0 && (budgetApplied || rawLines.length > 8)) {
+    // 优先保留最新高优先级报错（priority=2），再由最新 stderr（priority=1）补满上限
+    const highAlerts = allAlerts.filter((a) => a.priority >= 2);
+    const stdErrAlerts = allAlerts.filter((a) => a.priority === 1);
+    const picked = [];
+    if (highAlerts.length >= maxPinnedAlerts) {
+      picked.push(...highAlerts.slice(-maxPinnedAlerts));
+    } else {
+      picked.push(...highAlerts);
+      const remain = maxPinnedAlerts - picked.length;
+      if (remain > 0 && stdErrAlerts.length > 0) {
+        picked.push(...stdErrAlerts.slice(-remain));
+      }
+    }
+    picked.sort((a, b) => a.index - b.index);
+
+    const pinnedLabel = alertCount > picked.length
+      ? `[告警保底 · 免截断 已置顶最新 ${picked.length}/${alertCount} 条关键告警]`
+      : `[告警保底 · 免截断 共 ${picked.length} 条]`;
+    sections.push(pinnedLabel);
+    sections.push(picked.map((item) => item.formatted).join('\n'));
+  }
+
+  if (budgetApplied) {
+    const omittedText = enriched.slice(0, omittedCount).map((e) => e.formatted).join('\n');
+    const savedTokens = estimateTokens(omittedText);
+    sections.push(
+      `[预算账本] 常规区展示最新 ${keptTail.length}/${rawLines.length} 条` +
+      `（已省略较早 ${omittedCount} 条，约省 ${savedTokens} tokens；可用 sinceSeq / grep 或缩小 tail 精准拉取）`
+    );
+  }
+
+  sections.push(keptTail.map((item) => item.formatted).join('\n'));
+
+  return {
+    text: sections.join('\n'),
+    alertCount,
+    omittedCount,
+    budgetApplied
+  };
+}
+
+export function formatDevServerLogsSummary(payload, opts = {}) {
+  return formatDevServerLogsResult(payload, opts).text;
 }
 
 /**
@@ -173,12 +340,14 @@ export function createTianGongMcpServer(options = {}) {
       }
 
       const data = res.data && typeof res.data === 'object' ? res.data : {};
+      const servers = Array.isArray(data.servers) ? data.servers : [];
       const payload = {
         workspaceRoot: data.workspaceRoot || args.workspaceRoot,
         sidecarReady: true,
-        servers: Array.isArray(data.servers) ? data.servers : [],
+        servers,
         detected: Array.isArray(data.detected) ? data.detected : [],
-        otherRunning: Array.isArray(data.otherRunning) ? data.otherRunning : []
+        otherRunning: Array.isArray(data.otherRunning) ? data.otherRunning : [],
+        alertServersCount: servers.filter((s) => s?.status === 'crashed' || Boolean(s?.error)).length
       };
       return {
         content: [{ type: 'text', text: formatDevServerListSummary(payload) }],
@@ -332,11 +501,24 @@ export function createTianGongMcpServer(options = {}) {
       };
 
       if (serverSnapshot.status === 'crashed') {
+        const errText = sanitizeTerminalText(
+          serverSnapshot.error || '请调用 dev_server_logs 查看错误输出',
+          { singleLine: true, maxChars: 240 }
+        );
+        const crashLines = [`开发服务器「${sanitizeTerminalText(args.name, { singleLine: true })}」启动后异常退出：${errText}`];
+        if (recentLogs.length > 0) {
+          const alertCandidates = recentLogs.filter((l) => classifyDevServerLogAlert(l).isAlert);
+          const excerpt = (alertCandidates.length > 0 ? alertCandidates : recentLogs).slice(-5);
+          crashLines.push(`[最近异常日志 · ${excerpt.length} 条]`);
+          for (const line of excerpt) {
+            crashLines.push(formatSingleLogLine(line, 240));
+          }
+        }
         return {
           isError: true,
           content: [{
             type: 'text',
-            text: `开发服务器「${args.name}」启动后异常退出：${serverSnapshot.error || '请调用 dev_server_logs 查看错误输出'}`
+            text: crashLines.join('\n')
           }],
           structuredContent: structured
         };
@@ -452,7 +634,7 @@ export function createTianGongMcpServer(options = {}) {
 
       const data = res.data && typeof res.data === 'object' ? res.data : {};
       const lines = Array.isArray(data.lines) ? data.lines : [];
-      const payload = {
+      const basePayload = {
         ...data,
         name: data.name || args.name,
         status: data.status || 'stopped',
@@ -462,9 +644,16 @@ export function createTianGongMcpServer(options = {}) {
         totalBuffered: Number.isInteger(data.totalBuffered) ? data.totalBuffered : lines.length,
         lines
       };
+      const formatted = formatDevServerLogsResult(basePayload);
+      const payload = {
+        ...basePayload,
+        alertCount: formatted.alertCount,
+        omittedCount: formatted.omittedCount,
+        budgetApplied: formatted.budgetApplied
+      };
 
       return {
-        content: [{ type: 'text', text: formatDevServerLogsSummary(payload) }],
+        content: [{ type: 'text', text: formatted.text }],
         structuredContent: payload
       };
     }

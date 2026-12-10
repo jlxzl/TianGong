@@ -305,6 +305,9 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.equal(/[A-Za-z]:\\Users\\|\/Users\/|\/home\//i.test(reviewSkill), false, 'skills/review/SKILL.md 严禁包含本机绝对路径');
   assert.match(reviewSkill, /正交对抗/);
   assert.match(reviewSkill, /docs\/review-checklist\.md/);
+  assert.match(reviewSkill, /未证实不上报/);
+  assert.match(reviewSkill, /已验证 vs 未验证边界分栏/);
+  assert.match(reviewSkill, /性能与量化宣称必附复现证据/);
   assert.ok(DEPLOY_FILES.includes('skills/review/SKILL.md'), 'DEPLOY_FILES 必须包含 skills/review/SKILL.md');
 
   const checklistBuf = readFileSync('docs/review-checklist.md');

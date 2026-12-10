@@ -56,6 +56,7 @@ disable-slash-command: true
     ```powershell
     node "<BLUEPRINT_CLI>" close --workspace "<项目根>"
     ```
+  - **统一退出码与紧凑模式**：各子命令均支持 `--text` / `--compact` 输出置顶免截断告警与单行 `tg-done` 机器状态尾行（默认 JSON 亦附带 `exitCode` / `outcome`）；退出码统一为 `0`（成功）、`1`（错误或体检失败）、`2`（参数用法错误）、`3`（带告警完成，如越界改动或建议换棒）、`4`（需人工拍板或安全门阻断，**严禁原样盲目重试**）。
 
 ## 三、Wave 0、工作区双模式与蜂巢图纪律
 

@@ -7,6 +7,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { extname, resolve } from 'node:path';
 import { isFrontendUiPath } from '../modules/quota-guard/helpers.mjs';
+import { normalizePositiveInt, sanitizeTerminalText } from './cli-contract.mjs';
 
 const DEFAULT_MAX_FILE_BYTES = 512 * 1024;
 const DEFAULT_MAX_FINDINGS_PER_FILE = 12;
@@ -1482,6 +1483,8 @@ export function auditFrontendFiles(filePaths, opts = {}) {
 
 /**
  * 将扫描结果格式化为紧凑的多行文本（无命中返回空字符串）
+ * - 全部 high 级高危缺陷优先置顶且免受 maxItems 预算截断，防止高危无障碍/焦点硬伤被中低危淹没
+ * - 路径、描述与建议均经单行控制字符/ANSI/Bidi 清洗，防止终端输出污染
  * @param {ReturnType<typeof auditFrontendFiles>} report
  * @param {{ maxItems?: number }} [opts]
  * @returns {string}
@@ -1490,16 +1493,43 @@ export function formatUiAuditFindings(report, opts = {}) {
   const items = Array.isArray(report?.findings) ? report.findings : [];
   if (items.length === 0) return '';
 
-  const maxItems = Number.isFinite(opts?.maxItems) && opts.maxItems > 0
-    ? Math.floor(opts.maxItems)
-    : DEFAULT_MAX_FORMAT_ITEMS;
+  const maxItems = normalizePositiveInt(opts?.maxItems, DEFAULT_MAX_FORMAT_ITEMS);
 
-  const shown = items.slice(0, maxItems);
-  const lines = shown.map(
-    (f) => `- [${f.severity}] ${f.file}:${f.line} (${f.ruleId}) ${f.message}${f.hint ? `；建议：${f.hint}` : ''}`
-  );
-  if (items.length > maxItems) {
-    lines.push(`... 其余 ${items.length - maxItems} 条静态扫描线索已省略（共 ${items.length} 条）`);
+  const highItems = [];
+  const otherItems = [];
+  for (const item of items) {
+    if (item?.severity === 'high') highItems.push(item);
+    else otherItems.push(item);
+  }
+
+  let shown;
+  let highGuaranteedOverflow = false;
+  if (highItems.length > maxItems) {
+    // 预算外高危保底：当 high 条数超过 maxItems 时全量输出全部 high，只省略 medium/low
+    shown = highItems;
+    highGuaranteedOverflow = true;
+  } else {
+    const remain = maxItems - highItems.length;
+    shown = [...highItems, ...otherItems.slice(0, remain)];
+  }
+
+  const lines = shown.map((f) => {
+    const sev = sanitizeTerminalText(f?.severity || 'low', { singleLine: true });
+    const file = sanitizeTerminalText(f?.file || '', { singleLine: true });
+    const lineNo = Number.isFinite(f?.line) ? f.line : 0;
+    const ruleId = sanitizeTerminalText(f?.ruleId || '', { singleLine: true });
+    const msg = sanitizeTerminalText(f?.message || '', { singleLine: true });
+    const hint = sanitizeTerminalText(f?.hint || '', { singleLine: true });
+    return `- [${sev}] ${file}:${lineNo} (${ruleId}) ${msg}${hint ? `；建议：${hint}` : ''}`;
+  });
+
+  const omitted = items.length - shown.length;
+  if (omitted > 0) {
+    lines.push(
+      highGuaranteedOverflow
+        ? `... 其余 ${omitted} 条静态扫描线索已省略（共 ${items.length} 条，已免截断保底全部 ${highItems.length} 条高危）`
+        : `... 其余 ${omitted} 条静态扫描线索已省略（共 ${items.length} 条）`
+    );
   }
   return lines.join('\n');
 }

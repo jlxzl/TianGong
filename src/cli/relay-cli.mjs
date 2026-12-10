@@ -20,39 +20,141 @@ import {
   stopRelayChain
 } from '../core/relay.mjs';
 import { loadSettings } from '../core/settings.mjs';
+import {
+  CLI_EXIT_CODES,
+  exitCodeToOutcome,
+  formatDoneLine,
+  sanitizeTerminalText
+} from '../core/cli-contract.mjs';
+
+const BOOL_FLAGS = new Set([
+  'help',
+  'allow-dirty',
+  'force-quota',
+  'force-spawn',
+  'hard-stop',
+  'text',
+  'compact',
+  'json'
+]);
+
+const VALUE_FLAGS = new Set([
+  'workspace',
+  'state',
+  'conversation',
+  'data-dir',
+  'app-data-dir',
+  'title',
+  'stages',
+  'stage',
+  'charters',
+  'charter',
+  'board',
+  'mode',
+  'model',
+  'tags',
+  'tag',
+  'group',
+  'commit',
+  'summary',
+  'reason'
+]);
+
+const NON_EMPTY_VALUE_FLAGS = new Set([
+  'workspace',
+  'state',
+  'stage',
+  'stages',
+  'board',
+  'mode'
+]);
+
+const HANDOFF_DECISION_CODES = new Set([
+  'LOW_QUOTA',
+  'ACTIVE_WORKERS',
+  'DIRTY_WORKTREE',
+  'MAX_HOPS_REACHED',
+  'NO_REMAINING_STAGES',
+  'RELAY_STOPPED'
+]);
 
 function parseCliArgs(argv) {
-  const command = String(argv[0] || '').trim().toLowerCase();
+  const list = Array.isArray(argv) ? argv : [];
+  let command = '';
   const flags = {};
   const listFlags = { stage: [], charter: [], tag: [] };
+  let parseError = '';
+  let startIdx = 0;
 
-  for (let i = 1; i < argv.length; i += 1) {
-    const token = argv[i];
+  if (list.length > 0 && !String(list[0]).startsWith('-')) {
+    command = String(list[0] || '').trim().toLowerCase();
+    startIdx = 1;
+  }
+
+  for (let i = startIdx; i < list.length; i += 1) {
+    const token = String(list[i] ?? '');
+    if (!token) continue;
+    if (token === '-h' || token === '--help') {
+      flags.help = true;
+      continue;
+    }
     if (!token.startsWith('--')) continue;
+
     const eqIdx = token.indexOf('=');
-    let key;
-    let val;
-    if (eqIdx > 2) {
-      key = token.slice(2, eqIdx);
-      val = token.slice(eqIdx + 1);
+    const hasInline = eqIdx > 2;
+    const key = hasInline ? token.slice(2, eqIdx) : token.slice(2);
+    const inlineVal = hasInline ? token.slice(eqIdx + 1) : '';
+
+    if (BOOL_FLAGS.has(key)) {
+      if (hasInline) {
+        const lower = inlineVal.trim().toLowerCase();
+        flags[key] = lower !== 'false' && lower !== '0';
+      } else {
+        flags[key] = true;
+      }
+      continue;
+    }
+
+    if (VALUE_FLAGS.has(key)) {
+      let val;
+      if (hasInline) {
+        val = inlineVal;
+      } else {
+        const next = list[i + 1];
+        if (next === undefined || String(next).startsWith('--') || String(next) === '-h') {
+          if (!parseError) parseError = `参数 --${key} 缺少值`;
+          continue;
+        }
+        val = String(next);
+        i += 1;
+      }
+      if (NON_EMPTY_VALUE_FLAGS.has(key) && !val.trim()) {
+        if (!parseError) parseError = `参数 --${key} 不能为空`;
+        continue;
+      }
+      if (key in listFlags) {
+        listFlags[key].push(val);
+      } else {
+        flags[key] = val;
+      }
+      continue;
+    }
+
+    // 兼容未列举扩展参数
+    if (hasInline) {
+      flags[key] = inlineVal;
     } else {
-      key = token.slice(2);
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--')) {
-        val = next;
+      const next = list[i + 1];
+      if (next !== undefined && !String(next).startsWith('--') && String(next) !== '-h') {
+        flags[key] = String(next);
         i += 1;
       } else {
-        val = true;
+        flags[key] = true;
       }
-    }
-    if (key in listFlags && typeof val === 'string') {
-      listFlags[key].push(val);
-    } else {
-      flags[key] = val;
     }
   }
 
-  return { command, flags, listFlags };
+  return { command, flags, listFlags, parseError };
 }
 
 function splitCsvOrList(singleVal, listArr) {
@@ -84,6 +186,32 @@ function printJson(obj) {
   process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
 }
 
+function emitRelayOutput(payload, exitCode, { compact = false, outcome = '', textLines = [], doneFields = {} } = {}) {
+  const resolvedOutcome = outcome || exitCodeToOutcome(exitCode);
+  if (compact) {
+    const lines = [];
+    for (const raw of textLines) {
+      const clean = sanitizeTerminalText(raw, { singleLine: true });
+      if (clean) lines.push(clean);
+    }
+    lines.push(formatDoneLine('relay', {
+      cmd: payload.command || 'unknown',
+      ok: Boolean(payload.ok),
+      exit: exitCode,
+      outcome: resolvedOutcome,
+      ...doneFields
+    }));
+    process.stdout.write(lines.join('\n') + '\n');
+  } else {
+    printJson({
+      ...payload,
+      exitCode,
+      outcome: resolvedOutcome
+    });
+  }
+  return exitCode;
+}
+
 function printUsage() {
   process.stdout.write([
     '天工（TianGong）多阶段自动接力 CLI',
@@ -103,21 +231,34 @@ function printUsage() {
     '  --commit <SHA>              complete-stage 指定基线提交号（默认自动读 HEAD）',
     '  --summary <摘要>            阶段完成摘要',
     '  --allow-dirty               handoff 时允许工作区存在未提交改动',
-    '  --hard-stop --reason <原因> stop 时标记硬停止'
+    '  --hard-stop --reason <原因> stop 时标记硬停止',
+    '  --text / --compact          输出防刷屏紧凑文本与单行 tg-done 机器状态（默认 JSON）',
+    '',
+    '统一退出码：0=成功 | 1=运行或通信错误 | 2=参数/用法错误 | 3=已完成并建议换棒 | 4=安全门拦截需人工处理或改走 /handoff（禁盲目重试）'
   ].join('\n') + '\n');
 }
 
 export async function runRelayCli(argv = process.argv.slice(2)) {
-  const { command, flags, listFlags } = parseCliArgs(argv);
-  if (!command || command === 'help' || flags.help) {
+  const { command, flags, listFlags, parseError } = parseCliArgs(argv);
+  if (flags.help || !command || command === 'help') {
     printUsage();
-    return 0;
+    return CLI_EXIT_CODES.OK;
   }
 
+  const compact = Boolean((flags.text || flags.compact) && !flags.json);
+  if (parseError) {
+    return emitRelayOutput(
+      { ok: false, command, error: parseError },
+      CLI_EXIT_CODES.USAGE,
+      { compact, textLines: [`! ${parseError}`], doneFields: { code: 'INVALID_USAGE' } }
+    );
+  }
   const workspaceRoot = typeof flags.workspace === 'string' && flags.workspace.trim()
     ? resolve(flags.workspace.trim())
     : process.cwd();
-  const statePath = typeof flags.state === 'string' ? resolve(flags.state) : '';
+  const statePath = typeof flags.state === 'string' && flags.state.trim()
+    ? resolve(flags.state.trim())
+    : '';
   const conversationId = String(flags.conversation || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
   const dataDir = typeof flags['data-dir'] === 'string' ? flags['data-dir'] : undefined;
   const appDataDir = typeof flags['app-data-dir'] === 'string'
@@ -144,8 +285,11 @@ export async function runRelayCli(argv = process.argv.slice(2)) {
         conversationId,
         dataDir
       });
-      printJson({ ok: true, command: 'init', ...res });
-      return 0;
+      return emitRelayOutput({ ok: true, command: 'init', ...res }, CLI_EXIT_CODES.OK, {
+        compact,
+        textLines: [`已初始化接力链：${res.state?.projectTitle || ''}（${(res.state?.stages || []).length} 阶段）`],
+        doneFields: { stages: (res.state?.stages || []).length, statePath: res.statePath || '' }
+      });
     }
 
     if (command === 'status') {
@@ -157,8 +301,23 @@ export async function runRelayCli(argv = process.argv.slice(2)) {
         workspaceRoot,
         statePath
       });
-      printJson({ ok: true, command: 'status', ...evalRes });
-      return 0;
+      const textLines = [
+        `接力状态：active=${Boolean(evalRes.active)}，shouldRelay=${Boolean(evalRes.shouldRelay)}` +
+        `${evalRes.targetStage?.id ? `，下一阶段=${evalRes.targetStage.id}` : ''}`
+      ];
+      if (Array.isArray(evalRes.reasons) && evalRes.reasons.length > 0) {
+        textLines.push(`原因：${evalRes.reasons.join('；')}`);
+      }
+      return emitRelayOutput({ ok: true, command: 'status', ...evalRes }, CLI_EXIT_CODES.OK, {
+        compact,
+        textLines,
+        doneFields: {
+          active: Boolean(evalRes.active),
+          shouldRelay: Boolean(evalRes.shouldRelay),
+          nextStage: evalRes.targetStage?.id || '',
+          blockedBy: evalRes.blockedBy || ''
+        }
+      });
     }
 
     if (command === 'complete-stage') {
@@ -182,18 +341,34 @@ export async function runRelayCli(argv = process.argv.slice(2)) {
         workspaceRoot,
         statePath: done.statePath
       });
-      printJson({
+      const shouldRelay = Boolean(readiness.shouldRelay);
+      const exitCode = shouldRelay ? CLI_EXIT_CODES.OK_WITH_WARNINGS : CLI_EXIT_CODES.OK;
+      const outcome = shouldRelay ? 'relay_recommended' : '';
+      const textLines = [];
+      if (shouldRelay) {
+        textLines.push(`[换棒告警 · 免截断] 触达换棒红线：${(readiness.reasons || []).join('；')}`);
+      }
+      textLines.push(`阶段 ${done.completedStage?.id || ''} 已标记完成，下一阶段：${readiness.targetStage?.id || '无'}`);
+      return emitRelayOutput({
         ok: true,
         command: 'complete-stage',
         completedStage: done.completedStage,
         statePath: done.statePath,
-        shouldRelay: readiness.shouldRelay,
+        shouldRelay,
         reasons: readiness.reasons || [],
         blockedBy: readiness.blockedBy || '',
         nextStage: readiness.targetStage || null,
         metrics: readiness.metrics || null
+      }, exitCode, {
+        compact,
+        outcome,
+        textLines,
+        doneFields: {
+          stage: done.completedStage?.id || '',
+          shouldRelay,
+          nextStage: readiness.targetStage?.id || ''
+        }
       });
-      return 0;
     }
 
     if (command === 'handoff') {
@@ -210,8 +385,35 @@ export async function runRelayCli(argv = process.argv.slice(2)) {
         dataDir,
         appDataDir
       });
-      printJson({ command: 'handoff', ...res });
-      return res.ok ? 0 : 1;
+      const exitCode = res.ok
+        ? CLI_EXIT_CODES.OK
+        : (HANDOFF_DECISION_CODES.has(res.code) ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.ERROR);
+      const textLines = [];
+      if (!res.ok) {
+        const tag = exitCode === CLI_EXIT_CODES.NEEDS_DECISION ? '[安全门拦截 · 禁止盲目重试]' : '[接力失败]';
+        textLines.push(`${tag} ${res.code || 'ERROR'}：${res.message || res.error || '未知原因'}`);
+        if (Array.isArray(res.dirtyFiles) && res.dirtyFiles.length > 0) {
+          textLines.push(`未提交文件（${res.dirtyFiles.length}）：${res.dirtyFiles.slice(0, 8).join('、')}`);
+        }
+        if (Array.isArray(res.activeWorkers) && res.activeWorkers.length > 0) {
+          textLines.push(`活跃 worker：${res.activeWorkers.slice(0, 8).join('、')}`);
+        }
+        if (res.fallback === 'handoff') {
+          textLines.push('建议动作：立即改走 /handoff 安全停机。');
+        }
+      } else {
+        textLines.push(`下一棒已拉起：conversationId=${res.conversationId || ''}（runState=${res.runState || ''}）`);
+      }
+      return emitRelayOutput({ command: 'handoff', ...res }, exitCode, {
+        compact,
+        textLines,
+        doneFields: {
+          code: res.code || '',
+          conversationId: res.conversationId || '',
+          runState: res.runState || '',
+          fallback: res.fallback || ''
+        }
+      });
     }
 
     if (command === 'stop' || command === 'clear') {
@@ -223,28 +425,37 @@ export async function runRelayCli(argv = process.argv.slice(2)) {
         reason: typeof flags.reason === 'string' ? flags.reason : '',
         dataDir
       });
-      printJson({ command: 'stop', ...res });
-      return 0;
+      const exitCode = res.ok === false ? CLI_EXIT_CODES.ERROR : CLI_EXIT_CODES.OK;
+      return emitRelayOutput({ command: 'stop', ...res }, exitCode, {
+        compact,
+        textLines: [res.ok === false ? `! ${res.message || '停止接力失败'}` : '已关闭接力链并解除绑定。'],
+        doneFields: { hardStop: Boolean(flags['hard-stop']) }
+      });
     }
 
-    printJson({ ok: false, error: `未知子命令：${command}` });
-    return 1;
+    return emitRelayOutput(
+      { ok: false, command, error: `未知子命令：${command}` },
+      CLI_EXIT_CODES.USAGE,
+      { compact, textLines: [`! 未知子命令：${command}`], doneFields: { code: 'UNKNOWN_COMMAND' } }
+    );
   } catch (err) {
     const errMsg = err?.message || String(err);
     const maybeSandboxNetErr =
       command === 'handoff' &&
       /(?:ECONNREFUSED|EPERM|EACCES|ENOTFOUND|ETIMEDOUT|EHOSTUNREACH|fetch failed|connect|network|loopback)/i.test(errMsg);
-    printJson({
+    const hint = maybeSandboxNetErr
+      ? '若本机 Antigravity 正在运行但无法访问 127.0.0.1 本地 LS 端口，请检查 Antigravity v2.39+ 终端网络沙箱是否拦截了回环地址访问，或改走 /handoff 手动交接。'
+      : '';
+    return emitRelayOutput({
       ok: false,
       command,
       error: errMsg,
-      ...(maybeSandboxNetErr
-        ? {
-            hint: '若本机 Antigravity 正在运行但无法访问 127.0.0.1 本地 LS 端口，请检查 Antigravity v2.39+ 终端网络沙箱是否拦截了回环地址访问，或改走 /handoff 手动交接。'
-          }
-        : {})
+      ...(hint ? { hint } : {})
+    }, CLI_EXIT_CODES.ERROR, {
+      compact,
+      textLines: [`! ${errMsg}`, ...(hint ? [`提示：${hint}`] : [])],
+      doneFields: { code: 'RUNTIME_ERROR' }
     });
-    return 1;
   }
 }
 

@@ -29,28 +29,164 @@ import {
   syncExecutionBoardFile,
   validateBlueprint
 } from '../core/blueprint.mjs';
+import {
+  CLI_EXIT_CODES,
+  exitCodeToOutcome,
+  formatDoneLine,
+  sanitizeTerminalText
+} from '../core/cli-contract.mjs';
+
+class CliUsageError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'CliUsageError';
+  }
+}
+
+const BOOL_FLAGS = new Set([
+  'help',
+  'require-approval',
+  'save-draft',
+  'reject-degradation',
+  'clean-zero',
+  'abandoned',
+  'keep-relay',
+  'stdin',
+  'text',
+  'compact'
+]);
+
+const VALUE_FLAGS = new Set([
+  'workspace',
+  'file',
+  'kind',
+  'title',
+  'blueprint',
+  'conversation',
+  'data-dir',
+  'app-data-dir',
+  'phase',
+  'stage',
+  'slice',
+  'status',
+  'summary',
+  'evidence',
+  'commit',
+  'rounds',
+  'base',
+  'reason'
+]);
+
+const NON_EMPTY_VALUE_FLAGS = new Set([
+  'workspace',
+  'file',
+  'blueprint',
+  'rounds',
+  'phase',
+  'stage',
+  'slice',
+  'status',
+  'base'
+]);
+
+function parseBoolLiteral(rawVal) {
+  const lower = String(rawVal ?? '').trim().toLowerCase();
+  if (lower === 'false' || lower === '0') return false;
+  if (lower === 'true' || lower === '1') return true;
+  return null;
+}
 
 function parseCliArgs(argv) {
-  const command = String(argv[0] || '').trim().toLowerCase();
+  const list = Array.isArray(argv) ? argv : [];
+  let command = '';
   const flags = {};
-  for (let i = 1; i < argv.length; i += 1) {
-    const token = argv[i];
+  let parseError = '';
+  let startIdx = 0;
+
+  if (list.length > 0 && !String(list[0]).startsWith('-')) {
+    command = String(list[0] || '').trim().toLowerCase();
+    startIdx = 1;
+  }
+
+  for (let i = startIdx; i < list.length; i += 1) {
+    const token = String(list[i] ?? '');
+    if (!token) continue;
+    if (token === '-h' || token === '--help') {
+      flags.help = true;
+      continue;
+    }
     if (!token.startsWith('--')) continue;
+
     const eqIdx = token.indexOf('=');
-    if (eqIdx > 2) {
-      flags[token.slice(2, eqIdx)] = token.slice(eqIdx + 1);
+    const hasInline = eqIdx > 2;
+    const key = hasInline ? token.slice(2, eqIdx) : token.slice(2);
+    const inlineVal = hasInline ? token.slice(eqIdx + 1) : '';
+
+    if (key === 'json') {
+      if (hasInline) {
+        const asBool = parseBoolLiteral(inlineVal);
+        flags.json = asBool !== null ? asBool : inlineVal;
+      } else {
+        const next = list[i + 1];
+        const canConsumePayload = (command === 'init' || command === 'validate') &&
+          next !== undefined &&
+          !String(next).startsWith('-');
+        if (canConsumePayload) {
+          const asBool = parseBoolLiteral(next);
+          flags.json = asBool !== null ? asBool : String(next);
+          i += 1;
+        } else {
+          flags.json = true;
+        }
+      }
+      continue;
+    }
+
+    if (BOOL_FLAGS.has(key)) {
+      if (hasInline) {
+        const lower = inlineVal.trim().toLowerCase();
+        flags[key] = lower !== 'false' && lower !== '0';
+      } else {
+        flags[key] = true;
+      }
+      continue;
+    }
+
+    if (VALUE_FLAGS.has(key)) {
+      let val;
+      if (hasInline) {
+        val = inlineVal;
+      } else {
+        const next = list[i + 1];
+        if (next === undefined || String(next).startsWith('--') || String(next) === '-h') {
+          if (!parseError) parseError = `参数 --${key} 缺少值`;
+          continue;
+        }
+        val = String(next);
+        i += 1;
+      }
+      if (NON_EMPTY_VALUE_FLAGS.has(key) && !val.trim()) {
+        if (!parseError) parseError = `参数 --${key} 不能为空`;
+        continue;
+      }
+      flags[key] = val;
+      continue;
+    }
+
+    // 兼容未列举扩展参数
+    if (hasInline) {
+      flags[key] = inlineVal;
     } else {
-      const key = token.slice(2);
-      const next = argv[i + 1];
-      if (next !== undefined && !next.startsWith('--')) {
-        flags[key] = next;
+      const next = list[i + 1];
+      if (next !== undefined && !String(next).startsWith('--') && String(next) !== '-h') {
+        flags[key] = String(next);
         i += 1;
       } else {
         flags[key] = true;
       }
     }
   }
-  return { command, flags };
+  return { command, flags, parseError };
 }
 
 function tryReadGitHead(workspaceRoot) {
@@ -80,6 +216,32 @@ function printJson(obj) {
   process.stdout.write(JSON.stringify(obj, null, 2) + '\n');
 }
 
+function emitBlueprintOutput(payload, exitCode, { compact = false, outcome = '', textLines = [], doneFields = {} } = {}) {
+  const resolvedOutcome = outcome || exitCodeToOutcome(exitCode);
+  if (compact) {
+    const lines = [];
+    for (const raw of textLines) {
+      const clean = sanitizeTerminalText(raw, { singleLine: true });
+      if (clean) lines.push(clean);
+    }
+    lines.push(formatDoneLine('blueprint', {
+      cmd: payload.command || 'unknown',
+      ok: Boolean(payload.ok),
+      exit: exitCode,
+      outcome: resolvedOutcome,
+      ...doneFields
+    }));
+    process.stdout.write(lines.join('\n') + '\n');
+  } else {
+    printJson({
+      ...payload,
+      exitCode,
+      outcome: resolvedOutcome
+    });
+  }
+  return exitCode;
+}
+
 function printUsage() {
   process.stdout.write([
     '天工（TianGong）Swarm 5 段式全链路施工蓝图 CLI',
@@ -99,7 +261,10 @@ function printUsage() {
     '  --commit <SHA>              land 阶段的基线提交号（默认自动读取 HEAD）',
     '  --rounds <N>                review 阶段累计审查轮次',
     '  --base <SHA>                check-scope 对比基准提交号',
-    '  --abandoned --reason <原因> close 时标记放弃'
+    '  --abandoned --reason <原因> close 时标记放弃',
+    '  --text / --compact          输出防刷屏紧凑文本与单行 tg-done 机器状态（默认 JSON）',
+    '',
+    '统一退出码：0=成功 | 1=运行错误或体检失败 | 2=参数/用法错误 | 3=带告警完成（如越界或建议换棒） | 4=需人工决策门禁（禁盲目重试）'
   ].join('\n') + '\n');
 }
 
@@ -116,7 +281,7 @@ async function readBlueprintInputFromFlags(flags) {
   } else if (typeof flags.json === 'string' && flags.json.trim()) {
     rawText = flags.json;
   } else {
-    throw new Error('请通过 --file <蓝图JSON路径> 或 --stdin 提供蓝图内容');
+    throw new CliUsageError('请通过 --file <蓝图JSON路径> 或 --stdin 提供蓝图内容');
   }
   const parsed = JSON.parse(rawText.replace(/^\uFEFF/, ''));
   if (typeof flags.kind === 'string' && flags.kind.trim()) {
@@ -129,12 +294,20 @@ async function readBlueprintInputFromFlags(flags) {
 }
 
 export async function runBlueprintCli(argv = process.argv.slice(2)) {
-  const { command, flags } = parseCliArgs(argv);
-  if (!command || command === 'help' || flags.help) {
+  const { command, flags, parseError } = parseCliArgs(argv);
+  if (flags.help || !command || command === 'help') {
     printUsage();
-    return 0;
+    return CLI_EXIT_CODES.OK;
   }
 
+  const compact = Boolean((flags.text || flags.compact) && flags.json !== true);
+  if (parseError) {
+    return emitBlueprintOutput(
+      { ok: false, command, error: parseError },
+      CLI_EXIT_CODES.USAGE,
+      { compact, textLines: [`! ${parseError}`], doneFields: { code: 'INVALID_USAGE' } }
+    );
+  }
   const workspaceRoot = typeof flags.workspace === 'string' && flags.workspace.trim()
     ? resolve(flags.workspace.trim())
     : process.cwd();
@@ -158,21 +331,61 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         saveDraftOnError: Boolean(flags['save-draft']),
         dataDir
       });
-      printJson({ command: 'init', ...res });
-      return res.ok ? 0 : 1;
+      const exitCode = !res.ok
+        ? CLI_EXIT_CODES.ERROR
+        : (res.status === 'needs_confirmation' ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.OK);
+      const textLines = [];
+      if (!res.ok) {
+        for (const e of (res.validation?.errors || [])) textLines.push(`! ${e}`);
+        if (textLines.length === 0) textLines.push(`! ${res.message || res.code || '蓝图初始化失败'}`);
+      } else if (res.status === 'needs_confirmation') {
+        textLines.push('[需人工拍板 · 禁止盲目重试]');
+        for (const r of (res.validation?.confirmationReasons || res.confirmationReasons || [])) {
+          textLines.push(`- ${r}`);
+        }
+      } else {
+        textLines.push(`蓝图初始化就绪：${res.blueprint?.projectTitle || ''}（${res.blueprint?.kind || 'engineering'}）`);
+      }
+      return emitBlueprintOutput({ command: 'init', ...res }, exitCode, {
+        compact,
+        textLines,
+        doneFields: {
+          status: res.status || '',
+          code: res.code || '',
+          relayLinked: res.relayLinked
+        }
+      });
     }
 
     if (command === 'validate') {
       let targetObj = null;
-      if (flags.file || flags.stdin || flags.json) {
+      if (flags.file || flags.stdin || (typeof flags.json === 'string' && flags.json.trim())) {
         targetObj = await readBlueprintInputFromFlags(flags);
       } else {
         const resolved = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir });
         targetObj = readBlueprint(resolved);
       }
       const validation = validateBlueprint(targetObj);
-      printJson({ ok: validation.ok, command: 'validate', validation });
-      return validation.ok ? 0 : 1;
+      const exitCode = !validation.ok
+        ? CLI_EXIT_CODES.ERROR
+        : (validation.needsConfirmation ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.OK);
+      const textLines = [];
+      if (!validation.ok) {
+        for (const e of (validation.errors || [])) textLines.push(`! ${e}`);
+      } else if (validation.needsConfirmation) {
+        textLines.push('[体检通过但需人工确认]');
+        for (const r of (validation.confirmationReasons || [])) textLines.push(`- ${r}`);
+      } else {
+        textLines.push('蓝图确定性体检通过（无错误、无需阻塞确认）。');
+      }
+      return emitBlueprintOutput({ ok: validation.ok, command: 'validate', validation }, exitCode, {
+        compact,
+        textLines,
+        doneFields: {
+          errors: (validation.errors || []).length,
+          needsConfirmation: Boolean(validation.needsConfirmation)
+        }
+      });
     }
 
     if (command === 'approve') {
@@ -183,12 +396,27 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         acceptDegradation: flags['reject-degradation'] ? false : true,
         dataDir
       });
-      printJson({ command: 'approve', ...res });
-      return res.ok ? 0 : 1;
+      const exitCode = res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR;
+      const textLines = res.ok
+        ? [`蓝图已批准解锁：status=${res.blueprint?.status || 'ready'}`]
+        : [`! ${res.message || res.code || '蓝图批准失败'}`];
+      return emitBlueprintOutput({ command: 'approve', ...res }, exitCode, {
+        compact,
+        textLines,
+        doneFields: { status: res.blueprint?.status || '', code: res.code || '' }
+      });
     }
 
     if (command === 'advance') {
       const stage = typeof flags.stage === 'string' ? flags.stage : '';
+      let rounds;
+      if (flags.rounds !== undefined) {
+        const parsedRounds = Number(flags.rounds);
+        if (!Number.isInteger(parsedRounds) || parsedRounds < 0) {
+          throw new CliUsageError(`--rounds 需要非负整数，收到：${String(flags.rounds)}`);
+        }
+        rounds = parsedRounds;
+      }
       const commitHash = typeof flags.commit === 'string' && flags.commit.trim()
         ? flags.commit.trim()
         : (stage.toLowerCase() === 'land' ? tryReadGitHead(workspaceRoot) : '');
@@ -203,13 +431,41 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         summary: typeof flags.summary === 'string' ? flags.summary : '',
         evidence: typeof flags.evidence === 'string' ? flags.evidence : '',
         commitHash,
-        rounds: flags.rounds !== undefined ? Number(flags.rounds) : undefined,
-        cleanZero: flags['clean-zero'] === undefined ? undefined : String(flags['clean-zero']) !== 'false',
+        rounds,
+        cleanZero: flags['clean-zero'] === undefined ? undefined : Boolean(flags['clean-zero']),
         dataDir,
         appDataDir
       });
-      printJson({ command: 'advance', ...res });
-      return res.ok ? 0 : 1;
+      let exitCode = CLI_EXIT_CODES.OK;
+      let outcome = '';
+      if (!res.ok) {
+        if (res.code === 'INVALID_STAGE') exitCode = CLI_EXIT_CODES.USAGE;
+        else if (res.code === 'BLUEPRINT_NOT_EXECUTABLE') exitCode = CLI_EXIT_CODES.NEEDS_DECISION;
+        else exitCode = CLI_EXIT_CODES.ERROR;
+      } else if (res.relaySync?.shouldRelay) {
+        exitCode = CLI_EXIT_CODES.OK_WITH_WARNINGS;
+        outcome = 'relay_recommended';
+      }
+      const textLines = [];
+      if (!res.ok) {
+        textLines.push(`! ${res.message || res.code || '推进阶段失败'}`);
+      } else {
+        if (res.relaySync?.shouldRelay) {
+          textLines.push(`[换棒告警 · 免截断] 阶段已完成且触达换棒红线：${(res.relaySync.reasons || []).join('；')}`);
+        }
+        textLines.push(`已推进阶段 ${res.phase?.id || ''}（蓝图状态：${res.blueprintStatus || ''}）`);
+      }
+      return emitBlueprintOutput({ command: 'advance', ...res }, exitCode, {
+        compact,
+        outcome,
+        textLines,
+        doneFields: {
+          phase: res.phase?.id || '',
+          blueprintStatus: res.blueprintStatus || '',
+          shouldRelay: res.relaySync?.shouldRelay,
+          code: res.code || ''
+        }
+      });
     }
 
     if (command === 'check-scope') {
@@ -221,21 +477,49 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         baseCommit: typeof flags.base === 'string' ? flags.base : '',
         dataDir
       });
-      printJson({ command: 'check-scope', ...res });
-      return res.ok ? 0 : 1;
+      const outOfScope = Array.isArray(res.outOfScope) ? res.outOfScope : [];
+      const exitCode = !res.ok
+        ? CLI_EXIT_CODES.ERROR
+        : (outOfScope.length > 0 ? CLI_EXIT_CODES.OK_WITH_WARNINGS : CLI_EXIT_CODES.OK);
+      const outcome = !res.ok ? '' : (outOfScope.length > 0 ? 'out_of_scope' : '');
+      const textLines = [];
+      if (!res.ok) {
+        textLines.push(`! ${res.message || res.code || '范围核查失败'}`);
+      } else if (outOfScope.length > 0) {
+        textLines.push(`[越界告警 · 免截断 共 ${outOfScope.length} 个片外文件]`);
+        for (const f of outOfScope) textLines.push(`! ${f}`);
+      } else {
+        textLines.push(`范围核查通过：片内 ${(res.inScope || []).length} 个文件，零越界改动。`);
+      }
+      return emitBlueprintOutput({ command: 'check-scope', ...res }, exitCode, {
+        compact,
+        outcome,
+        textLines,
+        doneFields: {
+          inScope: (res.inScope || []).length,
+          outOfScope: outOfScope.length,
+          code: res.code || ''
+        }
+      });
     }
 
     if (command === 'status') {
       const resolved = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir });
       const bp = readBlueprint(resolved);
       if (!bp) {
-        printJson({ ok: false, command: 'status', code: 'BLUEPRINT_NOT_FOUND', blueprintPath: resolved });
-        return 1;
+        return emitBlueprintOutput(
+          { ok: false, command: 'status', code: 'BLUEPRINT_NOT_FOUND', blueprintPath: resolved },
+          CLI_EXIT_CODES.ERROR,
+          { compact, textLines: [`! 未找到蓝图文件：${resolved}`], doneFields: { code: 'BLUEPRINT_NOT_FOUND' } }
+        );
       }
       const validation = validateBlueprint(bp);
       const activePhase = getActiveBlueprintPhase(bp);
       const incompleteGates = getIncompleteBlueprintGates(bp);
-      printJson({
+      const textLines = [
+        `蓝图状态：${bp.status}（${bp.kind}），活跃阶段：${activePhase ? `${activePhase.id} ${activePhase.title}` : '无'}，未闭环门禁：${incompleteGates.length}`
+      ];
+      return emitBlueprintOutput({
         ok: true,
         command: 'status',
         blueprintPath: resolved,
@@ -246,20 +530,34 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         incompleteGates,
         validation,
         blueprint: bp
+      }, CLI_EXIT_CODES.OK, {
+        compact,
+        textLines,
+        doneFields: {
+          status: bp.status,
+          kind: bp.kind,
+          activePhase: activePhase?.id || '',
+          incompleteGates: incompleteGates.length
+        }
       });
-      return 0;
     }
 
     if (command === 'render-board') {
       const resolved = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir });
       const bp = readBlueprint(resolved);
       if (!bp) {
-        printJson({ ok: false, command: 'render-board', code: 'BLUEPRINT_NOT_FOUND', blueprintPath: resolved });
-        return 1;
+        return emitBlueprintOutput(
+          { ok: false, command: 'render-board', code: 'BLUEPRINT_NOT_FOUND', blueprintPath: resolved },
+          CLI_EXIT_CODES.ERROR,
+          { compact, textLines: [`! 未找到蓝图文件：${resolved}`], doneFields: { code: 'BLUEPRINT_NOT_FOUND' } }
+        );
       }
       const boardPath = syncExecutionBoardFile(bp);
-      printJson({ ok: true, command: 'render-board', blueprintPath: resolved, boardPath });
-      return 0;
+      return emitBlueprintOutput(
+        { ok: true, command: 'render-board', blueprintPath: resolved, boardPath },
+        CLI_EXIT_CODES.OK,
+        { compact, textLines: [`已渲染执行板：${boardPath}`], doneFields: { boardPath } }
+      );
     }
 
     if (command === 'close') {
@@ -272,15 +570,31 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         stopRelay: flags['keep-relay'] ? false : true,
         dataDir
       });
-      printJson({ command: 'close', ...res });
-      return res.ok ? 0 : 1;
+      const exitCode = res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR;
+      const textLines = res.ok
+        ? [`蓝图已收口：status=${res.blueprint?.status || 'completed'}`]
+        : [`! ${res.message || res.code || '关闭蓝图失败'}`];
+      return emitBlueprintOutput({ command: 'close', ...res }, exitCode, {
+        compact,
+        textLines,
+        doneFields: { status: res.blueprint?.status || '', code: res.code || '' }
+      });
     }
 
-    printJson({ ok: false, error: `未知子命令：${command}` });
-    return 1;
+    return emitBlueprintOutput(
+      { ok: false, command, error: `未知子命令：${command}` },
+      CLI_EXIT_CODES.USAGE,
+      { compact, textLines: [`! 未知子命令：${command}`], doneFields: { code: 'UNKNOWN_COMMAND' } }
+    );
   } catch (err) {
-    printJson({ ok: false, command, error: err?.message || String(err) });
-    return 1;
+    const isUsage = err instanceof CliUsageError;
+    const exitCode = isUsage ? CLI_EXIT_CODES.USAGE : CLI_EXIT_CODES.ERROR;
+    const errMsg = err?.message || String(err);
+    return emitBlueprintOutput(
+      { ok: false, command, error: errMsg },
+      exitCode,
+      { compact, textLines: [`! ${errMsg}`], doneFields: { code: isUsage ? 'INVALID_USAGE' : 'RUNTIME_ERROR' } }
+    );
   }
 }
 

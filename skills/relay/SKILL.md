@@ -21,7 +21,7 @@ description: >-
 1. `%PLUGIN_ROOT%/dist/relay-cli.mjs`（若环境变量已设置）；
 2. `~/.gemini/config/plugins/tiangong/dist/relay-cli.mjs`（Windows 下对应 `%USERPROFILE%/.gemini/config/plugins/tiangong/dist/relay-cli.mjs`）。
 
-后续命令以 `<RELAY_CLI>` 代指该绝对路径（Windows 命令行传路径一律用正斜杠）。
+后续命令以 `<RELAY_CLI>` 代指该绝对路径（Windows 命令行传路径一律用正斜杠）。各子命令默认输出含 `exitCode` / `outcome` 的 JSON，可加 `--text` / `--compact` 输出置顶免截断告警与单行 `tg-done` 状态尾行；统一退出码：`0` 成功、`1` 运行/通信错误、`2` 用法错误、`3` 阶段已完成且建议换棒、`4` 前置安全门拦截需人工处理或改走 `/handoff`（**严禁原样盲目重试**）。
 
 ## 步骤 1：开局初始化接力计划（多阶段蓝图会自动完成；手工场景第 1 棒执行一次）
 
