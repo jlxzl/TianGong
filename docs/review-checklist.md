@@ -37,6 +37,7 @@
   - 阶段接力硬闸在多阶段工程蓝图当前 Phase 已进入半途实施（`freeze`/`build` 进行中且 `land` 未完成）且未撞被动压缩时，严禁把上一 Phase 的完成态误判为换棒边界导致半途误杀；
   - 批量派工（`swarm.add` 带 `tasks` / `n`）不得绕过 Wave 0、写范围冲突与角色校验。
 - **演进数据三方读写隔离与并发回归**：Hook 进程写演进数据只允许追加 `pending-signals.jsonl`，严禁打开 `evolution.db`（Hook 仅只读 `memory-index.json`）；Sidecar 写 `evolution.db` 前须校验 `evolution.db.exclusive` 独占锁并让步跳过；新增 SQLite / 数据库模块必须附带并发写入与幂等单测。
+- **新增 SQLite 模块声明单写者、预算与降级测试**：凡新增 SQLite 存储模块，必须明确声明单写者边界、分片/容量预算与自动裁剪策略，并为特性降级路径（如 FTS5 不可用降级）提供确定性自动化测试。
 
 ## 4. Schema 演进、分发白名单与编码规范
 
