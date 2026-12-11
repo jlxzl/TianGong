@@ -45,7 +45,7 @@ description: 对最近高摩擦会话做证据提炼，生成待审批演进提�
 
 4. **引导用户审批**
 
-   导入成功后，简要列出本次新增/累加的提案标题与类型，并提示用户在天工面板 **「演进与记忆 -> 收件箱」** 人工审批（私有生效、写入仓库共享或驳回）。
+   导入成功后，简要列出本次新增/累加的提案标题、推荐落地范围与简短理由，并提示用户在天工面板 **「演进与记忆 -> 收件箱」** 人工审批（默认按推荐范围采纳、按需改选其他记忆范围或驳回）。
 
 ## 提案 JSON Schema 约束
 
@@ -65,9 +65,18 @@ description: 对最近高摩擦会话做证据提炼，生成待审批演进提�
 }
 ```
 
+### 记忆类提案推荐落地范围选择基准
+
+提炼记忆类提案时，必须按实际适用边界选定最准确的 `targetKind`，并在 `draftPayload.scopeReason`（可选，不超过 200 字）中用一句话说明推荐该范围的理由，方便用户直接拍板：
+
+- `memory_private`（项目私有，仅本机当前仓库生效、不改 Git）：仅适用于当前仓库且偏个人习惯、本机环境或尚未形成团队规范的经验。
+- `memory_shared`（仓库共享，写入 `.claude/tiangong-memory.json` 随 Git 共享）：仅适用于当前仓库、但所有协作者都会踩坑的构建/单测/脚本/架构约束。
+- `memory_stack`（技术栈记忆，跨仓库对同技术栈生效、不改 Git）：与特定语言/框架强绑定且可跨项目复用的避坑经验，必须提供非空 `stackTag`（如 `dotnet`、`typescript`、`powershell`）。
+- `memory_global`（全局记忆，跨所有仓库按需召回、不改 Git）：不限于单一项目或单一技术栈的通用本机工具链、Shell 或工作流避坑经验。
+
 各 `targetKind` 的 `draftPayload` 校验要求：
 
-- `memory_private` / `memory_shared` / `memory_stack` / `memory_global`：`{ category, title, guidance (<=800字), pathGlobs[] (<=10), errorSignatures[] (<=10), keywords[] (<=10), stackTag? }`；其中 `memory_stack` 必须包含非空 `stackTag`。
+- `memory_private` / `memory_shared` / `memory_stack` / `memory_global`：`{ category, title, guidance (<=800字), pathGlobs[] (<=10), errorSignatures[] (<=10), keywords[] (<=10), stackTag?, scopeReason? (<=200字) }`；其中 `memory_stack` 必须包含非空 `stackTag`。
 - `hygiene_rule`：`{ pattern (<=256字且可编译正则), message (<=200字), files[] (<=10且仅安全相对路径), severity: "warn" | "block" }`。
 - `checklist_item`：`{ heading, item }`（均非空，审批后写入项目审查自检清单）。
 - `skill_draft`：`{ name (仅 [a-z0-9_-] 1..64字), content (<=64KB) }`（审批后仅落盘到插件私有草案目录，不改仓库）。

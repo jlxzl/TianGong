@@ -1433,7 +1433,9 @@ dialog:focus-visible {
 }
 
 fieldset.card,
-section.card {
+section.card,
+article.card,
+form.card {
   margin: 0;
   padding: 0.9rem 1rem 1rem;
   background: var(--bg-secondary);
@@ -1446,7 +1448,9 @@ section.card {
 }
 
 fieldset.card.card-wide,
-section.card.card-wide {
+section.card.card-wide,
+article.card.card-wide,
+form.card.card-wide {
   grid-column: 1 / -1;
 }
 
@@ -4971,6 +4975,10 @@ dialog::backdrop {
   min-inline-size: 0;
 }
 
+.evo-root [hidden] {
+  display: none !important;
+}
+
 .evo-tabular {
   font-variant-numeric: tabular-nums;
 }
@@ -4994,8 +5002,8 @@ dialog::backdrop {
 }
 
 .evo-root .btn.is-suggested {
-  border-color: var(--warning);
-  color: var(--warning);
+  border-color: var(--warning, var(--tg-warn));
+  color: var(--warning, var(--tg-warn));
 }
 
 .evo-scope-hint {
@@ -5063,17 +5071,34 @@ dialog::backdrop {
   min-block-size: 72px;
 }
 
+.evo-select:focus-visible,
+.evo-input:focus-visible,
+.evo-input-sm:focus-visible,
+.evo-textarea:focus-visible {
+  outline: 2px solid var(--ring, var(--accent));
+  outline-offset: 1px;
+}
+
 .evo-cards-list {
   display: flex;
   flex-direction: column;
-  gap: 0.7rem;
+  gap: 0.85rem;
 }
 
 .evo-item-card {
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
+  gap: 0.55rem;
+  padding: 0.85rem 1rem;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: 12px;
+  box-shadow: var(--tg-shadow-card);
   transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.evo-item-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border-primary));
 }
 
 .evo-item-head {
@@ -5094,6 +5119,8 @@ dialog::backdrop {
   font-size: 0.92rem;
   font-weight: 700;
   color: var(--text-primary);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .evo-badges {
@@ -5103,12 +5130,54 @@ dialog::backdrop {
   gap: 0.35rem;
 }
 
+.evo-project-chip {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--border-primary));
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg-tertiary));
+  color: var(--text-primary);
+  font-weight: 600;
+  max-inline-size: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .evo-item-rationale {
   margin: 0;
   font-size: 0.83rem;
   color: var(--text-primary);
   line-height: 1.5;
   white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.evo-recommend-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.2rem 0.3rem;
+  padding: 0.42rem 0.65rem;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-primary));
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--border-secondary));
+  font-size: 0.79rem;
+  line-height: 1.45;
+  min-inline-size: 0;
+}
+
+.evo-recommend-label {
+  font-weight: 700;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.evo-recommend-text {
+  color: var(--text-primary);
+  font-weight: 500;
+  word-break: break-word;
+}
+
+.evo-recommend-reason {
+  color: var(--text-secondary);
   word-break: break-word;
 }
 
@@ -5138,15 +5207,39 @@ dialog::backdrop {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
-  padding-block-start: 0.25rem;
+  gap: 0.55rem 0.75rem;
+  padding-block-start: 0.55rem;
+  margin-block-start: 0.1rem;
+  border-block-start: 1px solid var(--border-secondary);
 }
 
 .evo-item-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.4rem;
+  gap: 0.45rem;
+}
+
+.evo-target-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-inline-size: 0;
+}
+
+.evo-target-select {
+  font-size: 0.78rem;
+  padding: 0.24rem 0.5rem;
+  min-block-size: 28px;
+  max-inline-size: min(260px, 60vw);
+}
+
+.evo-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
 }
 
 .evo-state-box {
@@ -5176,6 +5269,11 @@ dialog::backdrop {
   display: flex;
   flex-direction: column;
   gap: 0.65rem;
+  padding: 0.9rem 1rem;
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-primary);
+  border-radius: 12px;
+  box-shadow: var(--tg-shadow-card);
   margin-block-end: 0.85rem;
 }
 

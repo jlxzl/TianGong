@@ -8,7 +8,7 @@
 
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { readQuotaCycleDetail, readQuotaHistory, readQuotaSamples } from '../core/antigravity-db.mjs';
@@ -40,10 +40,12 @@ import {
   isExclusiveLockActive,
   listInboxProposals,
   listProjectMemories,
+  listRecordedWorkspaceMetas,
   mergePendingSignalsFile,
   rankWorkspacesByEvolvePending,
   readMemoryIndex,
   rebuildMemoryIndex,
+  recordWorkspaceMeta,
   updateMemoryStatus,
   upsertProjectMemory
 } from '../core/evolution-store.mjs';
@@ -137,7 +139,7 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.22.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.22.2';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -159,6 +161,13 @@ const REPO_WRITE_PATHS_BY_EFFECTIVE_KIND = Object.freeze({
   checklist_item: 'docs/review-checklist.md',
   memory_shared: '.claude/tiangong-memory.json'
 });
+
+const MEMORY_TARGET_KINDS_SET = new Set([
+  'memory_private',
+  'memory_shared',
+  'memory_stack',
+  'memory_global'
+]);
 
 const MEMORY_INDEX_TARGET_KINDS = new Set([
   'memory_private',
@@ -833,7 +842,7 @@ export function createCdpBridge(options = {}) {
     }
   }
 
-  function collectKnownWorkspaces() {
+  function collectKnownWorkspaces({ recordedMetas = null } = {}) {
     const out = [];
     const seen = new Set();
     const pushRoot = (rawRoot) => {
@@ -889,7 +898,66 @@ export function createCdpBridge(options = {}) {
         // Fail-Open
       }
     }
+    const metas = Array.isArray(recordedMetas) ? recordedMetas : listRecordedWorkspaceMetas({ dataDir });
+    for (const meta of metas) {
+      if (!meta || !meta.workspaceHash || seen.has(meta.workspaceHash)) continue;
+      if (meta.workspaceRoot && isAbsolute(meta.workspaceRoot) && existsSync(meta.workspaceRoot)) {
+        let normMetaRoot = meta.workspaceRoot;
+        try {
+          normMetaRoot = normalizeWorkspaceRoot(meta.workspaceRoot, { collapseWorktree: true, requireExists: false });
+        } catch {
+          // 保留原绝对路径
+        }
+        seen.add(meta.workspaceHash);
+        out.push({
+          workspaceRoot: normMetaRoot,
+          workspaceHash: meta.workspaceHash,
+          name: meta.name || basename(normMetaRoot) || normMetaRoot
+        });
+      }
+    }
     return out;
+  }
+
+  function buildWorkspaceMetaContext() {
+    const recordedMetas = listRecordedWorkspaceMetas({ dataDir });
+    const knownWorkspaces = collectKnownWorkspaces({ recordedMetas });
+    const lookup = new Map();
+    for (const item of knownWorkspaces) {
+      if (item && item.workspaceHash && !lookup.has(item.workspaceHash)) {
+        lookup.set(item.workspaceHash, {
+          name: item.name || basename(item.workspaceRoot || '') || '',
+          workspaceRoot: item.workspaceRoot || ''
+        });
+      }
+    }
+    for (const meta of recordedMetas) {
+      if (meta && meta.workspaceHash && !lookup.has(meta.workspaceHash)) {
+        lookup.set(meta.workspaceHash, {
+          name: meta.name || basename(meta.workspaceRoot || '') || '',
+          workspaceRoot: meta.workspaceRoot || ''
+        });
+      }
+    }
+    return { lookup, knownWorkspaces };
+  }
+
+  function enrichEvolutionWorkspaceMeta(item, lookup) {
+    if (!item || typeof item !== 'object') return item;
+    const wsHash = typeof item.workspaceHash === 'string' ? item.workspaceHash.trim() : '';
+    if (!wsHash) {
+      return { ...item, workspaceName: '', workspaceRoot: '' };
+    }
+    const matched = lookup.get(wsHash);
+    const fallbackName =
+      (typeof item.evidence?.workspaceName === 'string' && item.evidence.workspaceName.trim()) ||
+      (typeof item.sourceEvidence?.workspaceName === 'string' && item.sourceEvidence.workspaceName.trim()) ||
+      '';
+    return {
+      ...item,
+      workspaceName: matched?.name || fallbackName,
+      workspaceRoot: matched?.workspaceRoot || ''
+    };
   }
 
   function readSessionSearchRuntimeState() {
@@ -1009,7 +1077,10 @@ export function createCdpBridge(options = {}) {
     return null;
   }
 
-  function buildEvolutionSummaryPayload(now = Date.now(), { workspaceHash = '', workspaceRoot = '' } = {}) {
+  function buildEvolutionSummaryPayload(
+    now = Date.now(),
+    { workspaceHash = '', workspaceRoot = '', knownWorkspaces = null } = {}
+  ) {
     let filterHash = String(workspaceHash || '').trim();
     if (!filterHash && typeof workspaceRoot === 'string' && workspaceRoot.trim()) {
       filterHash = safeComputeWorkspaceHash(workspaceRoot.trim());
@@ -1021,7 +1092,7 @@ export function createCdpBridge(options = {}) {
     const maintainerStatus = typeof workers.evolutionMaintainer?.getStatus === 'function'
       ? workers.evolutionMaintainer.getStatus()
       : null;
-    const observedWorkspaces = collectKnownWorkspaces();
+    const observedWorkspaces = Array.isArray(knownWorkspaces) ? knownWorkspaces : collectKnownWorkspaces();
     const topEvolveWorkspace = filterHash ? null : resolveTopEvolveWorkspace(observedWorkspaces);
     return {
       ...base,
@@ -2468,14 +2539,15 @@ export function createCdpBridge(options = {}) {
         const limit = Number.isInteger(params?.limit) && params.limit > 0
           ? Math.min(500, params.limit)
           : 200;
+        const { lookup: wsLookup, knownWorkspaces } = buildWorkspaceMetaContext();
         const items = listInboxProposals({
           dataDir,
           ...(wsHashFilter ? { workspaceHash: wsHashFilter } : {}),
           ...(rawStatus ? { status: rawStatus } : {}),
           ...(rawKind ? { targetKind: rawKind } : {}),
           limit
-        });
-        const summary = buildEvolutionSummaryPayload();
+        }).map((item) => enrichEvolutionWorkspaceMeta(item, wsLookup));
+        const summary = buildEvolutionSummaryPayload(Date.now(), { knownWorkspaces });
         return {
           items,
           total: items.length,
@@ -2505,16 +2577,34 @@ export function createCdpBridge(options = {}) {
           throw createCodedError(`未找到编号为 #${proposalId} 的演进提案。`, 'NOT_FOUND', 404);
         }
 
+        const overrideTargetKind = typeof params?.targetKind === 'string' ? params.targetKind.trim() : '';
+        if (overrideTargetKind) {
+          if (!VALID_INBOX_TARGET_KINDS_SET.has(overrideTargetKind)) {
+            throw createInvalidParamsError(`无效的目标落地范围 targetKind：${overrideTargetKind}`);
+          }
+          if (
+            overrideTargetKind !== proposal.targetKind &&
+            (!MEMORY_TARGET_KINDS_SET.has(proposal.targetKind) || !MEMORY_TARGET_KINDS_SET.has(overrideTargetKind))
+          ) {
+            throw createInvalidParamsError(`提案类型 ${proposal.targetKind} 不支持切换为 ${overrideTargetKind}。`);
+          }
+        }
+        const overrideStackTag = typeof params?.stackTag === 'string' ? params.stackTag.trim() : '';
+        if (overrideStackTag.length > MAX_STACK_TAG_LEN) {
+          throw createInvalidParamsError(`stackTag 长度不能超过 ${MAX_STACK_TAG_LEN} 字。`);
+        }
+
         const resolvedWsRoot = (typeof params?.workspaceRoot === 'string' && params.workspaceRoot.trim())
           ? params.workspaceRoot.trim()
           : resolveObservedWorkspaceRootByHash(proposal.workspaceHash);
 
-        const effectiveTargetKind =
+        const effectiveTargetKind = overrideTargetKind || (
           action === 'approve_shared' && proposal.targetKind === 'memory_private'
             ? 'memory_shared'
             : (action === 'approve_private' && proposal.targetKind === 'memory_shared'
               ? 'memory_private'
-              : proposal.targetKind);
+              : proposal.targetKind)
+        );
 
         if (
           action !== 'reject' &&
@@ -2544,6 +2634,8 @@ export function createCdpBridge(options = {}) {
           proposalId: proposal.id,
           decision,
           targetMode,
+          targetKind: overrideTargetKind,
+          stackTag: overrideStackTag,
           workspaceRoot: resolvedWsRoot,
           stackTags: Array.isArray(params?.stackTags) ? params.stackTags : null,
           skipIfLocked: true
@@ -2564,12 +2656,14 @@ export function createCdpBridge(options = {}) {
           const targetScope = res.targetKind === 'memory_stack'
             ? 'stack'
             : (res.targetKind === 'memory_global' || res.targetKind === 'stale_cleanup' ? 'global' : '');
-          const targetWsHash = proposal.workspaceHash || safeComputeWorkspaceHash(resolvedWsRoot);
+          const resolvedWsHash = resolvedWsRoot ? safeComputeWorkspaceHash(resolvedWsRoot) : '';
+          const targetWsHash = resolvedWsHash || proposal.workspaceHash;
+          const alignedWsRoot = resolvedWsHash && resolvedWsHash === targetWsHash ? resolvedWsRoot : '';
           if (targetScope || (rebuiltWorkspaces.length === 0 && targetWsHash)) {
             const extraRebuilt = rebuildIndexesForScope({
               scope: targetScope,
               workspaceHash: targetWsHash,
-              workspaceRoot: resolvedWsRoot
+              workspaceRoot: alignedWsRoot
             });
             rebuiltWorkspaces = [...new Set([...rebuiltWorkspaces, ...extraRebuilt])];
           }
@@ -2597,6 +2691,10 @@ export function createCdpBridge(options = {}) {
         if (rawStatus && !VALID_MEMORY_STATUSES_SET.has(rawStatus)) {
           throw createInvalidParamsError(`无效的记忆状态 status：${rawStatus}`);
         }
+        if (params?.excludeArchived !== undefined && typeof params.excludeArchived !== 'boolean') {
+          throw createInvalidParamsError('参数 excludeArchived 必须为布尔值。');
+        }
+        const excludeArchived = params?.excludeArchived === true;
         const stackTag = typeof params?.stackTag === 'string' ? params.stackTag.trim() : '';
         const query = typeof params?.query === 'string' ? params.query.trim().toLowerCase() : '';
         let wsHashFilter = '';
@@ -2606,12 +2704,18 @@ export function createCdpBridge(options = {}) {
           wsHashFilter = safeComputeWorkspaceHash(params.workspaceRoot.trim());
         }
 
+        const { lookup: wsLookup, knownWorkspaces } = buildWorkspaceMetaContext();
         let items = listProjectMemories({
           dataDir,
           ...(rawScope ? { scope: rawScope } : {}),
           ...(rawStatus ? { status: rawStatus } : {}),
-          ...(stackTag ? { stackTag } : {})
-        });
+          excludeArchived
+        }).map((m) => enrichEvolutionWorkspaceMeta(m, wsLookup));
+
+        if (stackTag) {
+          const stackLower = stackTag.toLowerCase();
+          items = items.filter((m) => String(m.stackTag || '').toLowerCase().includes(stackLower));
+        }
 
         if (wsHashFilter) {
           if (params?.onlyWorkspace === true || rawScope === 'project_private' || rawScope === 'project_shared') {
@@ -2628,6 +2732,7 @@ export function createCdpBridge(options = {}) {
               m.guidance,
               m.category,
               m.stackTag,
+              m.workspaceName,
               ...(Array.isArray(m.keywords) ? m.keywords : []),
               ...(Array.isArray(m.pathGlobs) ? m.pathGlobs : []),
               ...(Array.isArray(m.errorSignatures) ? m.errorSignatures : [])
@@ -2640,7 +2745,7 @@ export function createCdpBridge(options = {}) {
           ? Math.min(1000, params.limit)
           : 500;
         const sliced = items.slice(0, limit);
-        const summary = buildEvolutionSummaryPayload();
+        const summary = buildEvolutionSummaryPayload(Date.now(), { knownWorkspaces });
         return {
           items: sliced,
           total: items.length,
@@ -2683,14 +2788,25 @@ export function createCdpBridge(options = {}) {
 
         let wsHash = '';
         let wsRoot = typeof params?.workspaceRoot === 'string' ? params.workspaceRoot.trim() : '';
+        let normalizedWsRoot = '';
         if (rawScope === 'project_private' || rawScope === 'project_shared') {
-          wsHash = typeof params?.workspaceHash === 'string' && params.workspaceHash.trim()
-            ? params.workspaceHash.trim()
-            : safeComputeWorkspaceHash(wsRoot);
+          if (wsRoot) {
+            try {
+              normalizedWsRoot = normalizeWorkspaceRoot(wsRoot, { collapseWorktree: true, requireExists: false });
+            } catch {
+              normalizedWsRoot = '';
+            }
+          }
+          const explicitHash = typeof params?.workspaceHash === 'string' ? params.workspaceHash.trim() : '';
+          const computedFromRoot = normalizedWsRoot ? safeComputeWorkspaceHash(normalizedWsRoot) : '';
+          wsHash = explicitHash || computedFromRoot;
           if (!wsHash) {
             throw createInvalidParamsError(`作用域为 ${rawScope} 时必须提供有效的 workspaceRoot 或 workspaceHash。`);
           }
           if (!wsRoot) wsRoot = resolveObservedWorkspaceRootByHash(wsHash);
+          if (normalizedWsRoot && computedFromRoot && computedFromRoot === wsHash) {
+            wsRoot = normalizedWsRoot;
+          }
         }
 
         if (checkExclusiveLockSkip({ dataDir, skipIfLocked: true })) {
@@ -2722,14 +2838,29 @@ export function createCdpBridge(options = {}) {
           throw createCodedError('写入项目记忆失败。', 'INTERNAL_ERROR', 500);
         }
 
+        if (
+          (rawScope === 'project_private' || rawScope === 'project_shared') &&
+          wsHash &&
+          normalizedWsRoot &&
+          safeComputeWorkspaceHash(normalizedWsRoot) === wsHash
+        ) {
+          recordWorkspaceMeta(wsHash, { workspaceRoot: normalizedWsRoot, dataDir, now });
+        }
+
+        const alignedRebuildRoot =
+          normalizedWsRoot && safeComputeWorkspaceHash(normalizedWsRoot) === wsHash
+            ? normalizedWsRoot
+            : resolveObservedWorkspaceRootByHash(wsHash);
         const rebuiltWorkspaces = rebuildIndexesForScope({
           scope: rawScope,
           workspaceHash: wsHash,
-          workspaceRoot: wsRoot,
+          workspaceRoot: alignedRebuildRoot,
           now
         });
 
-        const savedMemory = listProjectMemories({ dataDir }).find((m) => m.id === upsertRes.id) || null;
+        const { lookup: wsLookup } = buildWorkspaceMetaContext();
+        const rawSavedMemory = listProjectMemories({ dataDir }).find((m) => m.id === upsertRes.id) || null;
+        const savedMemory = rawSavedMemory ? enrichEvolutionWorkspaceMeta(rawSavedMemory, wsLookup) : null;
         broadcastEvolutionUpdated({
           action: 'upsertMemory',
           memoryId: upsertRes.id

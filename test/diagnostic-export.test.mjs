@@ -25,6 +25,7 @@ import {
   listProjectMemories,
   readMemoryIndex,
   rebuildMemoryIndex,
+  recordWorkspaceMeta,
   releaseExclusiveLock,
   upsertProjectMemory
 } from '../src/core/evolution-store.mjs';
@@ -862,6 +863,72 @@ test('evolution.decideProposal 确认门禁与多工作区索引、evolution-upd
     assert.ok(rpcEvoEvent, 'RPC 审批后应广播顶层带 summary 的 evolution-updated');
     assert.equal(typeof rpcEvoEvent.payload.inboxByStatus?.pending, 'number');
     assert.equal(rpcEvoEvent.payload.inboxByStatus.pending, rpcEvoEvent.payload.summary.inboxByStatus.pending);
+
+    // 验证：memory_global 通过 targetKind 覆盖为 memory_shared 时必触发现存确认门禁；确认后落盘并富化 workspaceName
+    const propGlobalOverride = createInboxProposal(
+      {
+        workspaceHash: hashA,
+        targetKind: 'memory_global',
+        title: '全局提案改选仓库共享',
+        rationale: '测试跨范围确认门禁',
+        draftPayload: { category: 'pitfall', guidance: '确认后双写仓库共享' }
+      },
+      { dataDir }
+    );
+    const inboxListed = await handle.cdpBridge.dispatchRpc('evolution.listInbox', { status: 'pending' });
+    const foundProp = inboxListed.items.find((p) => p.id === propGlobalOverride.id);
+    assert.equal(foundProp?.workspaceName, 'ws-a');
+
+    const needConfirmOverride = await handle.cdpBridge.dispatchRpc('evolution.decideProposal', {
+      proposalId: propGlobalOverride.id,
+      action: 'approve_shared',
+      targetKind: 'memory_shared',
+      workspaceRoot: wsA
+    });
+    assert.equal(needConfirmOverride.requiresConfirmation, true);
+    assert.equal(needConfirmOverride.targetPath, '.claude/tiangong-memory.json');
+
+    const confirmedOverride = await handle.cdpBridge.dispatchRpc('evolution.decideProposal', {
+      proposalId: propGlobalOverride.id,
+      action: 'approve_shared',
+      targetKind: 'memory_shared',
+      workspaceRoot: wsA,
+      confirmSharedWrite: true
+    });
+    assert.equal(confirmedOverride.ok, true);
+    assert.equal(confirmedOverride.targetKind, 'memory_shared');
+
+    // 验证：evolution.listMemories 支持 excludeArchived 与项目名富化（含持久化历史项目名回溯与按项目名查询）
+    recordWorkspaceMeta('hash-archived-proj', {
+      workspaceRoot: join(root, 'gone-legacy-repo'),
+      name: 'GoneLegacyRepo',
+      dataDir
+    });
+    upsertProjectMemory(
+      { workspaceHash: 'hash-archived-proj', scope: 'project_private', title: '历史项目记忆', guidance: '应能回溯项目名', status: 'active' },
+      { dataDir }
+    );
+    upsertProjectMemory(
+      { workspaceHash: hashA, scope: 'project_private', title: '已归档隐藏记忆', guidance: '默认不显示', status: 'archived' },
+      { dataDir }
+    );
+    const memNonArchived = await handle.cdpBridge.dispatchRpc('evolution.listMemories', { excludeArchived: true });
+    assert.equal(memNonArchived.items.some((m) => m.title === '已归档隐藏记忆'), false);
+    const legacyMem = memNonArchived.items.find((m) => m.title === '历史项目记忆');
+    assert.equal(legacyMem?.workspaceName, 'GoneLegacyRepo');
+
+    const byProjectQuery = await handle.cdpBridge.dispatchRpc('evolution.listMemories', {
+      excludeArchived: true,
+      query: 'GoneLegacyRepo'
+    });
+    assert.equal(byProjectQuery.items.some((m) => m.title === '历史项目记忆'), true);
+
+    // 验证：stackTag 筛选前后端一致支持大小写不敏感子串匹配
+    const byStackSub = await handle.cdpBridge.dispatchRpc('evolution.listMemories', {
+      excludeArchived: true,
+      stackTag: 'NO'
+    });
+    assert.equal(byStackSub.items.some((m) => m.title === 'stack mem'), true);
   } finally {
     if (handle) {
       await handle.shutdown('evo-fixes-test-done');

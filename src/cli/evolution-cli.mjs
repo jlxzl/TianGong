@@ -20,6 +20,7 @@ import {
   getEvolutionSummary,
   isExclusiveLockActive,
   listInboxProposals,
+  recordWorkspaceMeta,
   withExclusiveLock
 } from '../core/evolution-store.mjs';
 import { resolvePluginDataDir } from '../core/friction-log.mjs';
@@ -254,7 +255,7 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
     }
 
     if (command === 'import-proposals') {
-      const { wsHash } = resolveRequiredWorkspace(flags);
+      const { normRoot, wsHash } = resolveRequiredWorkspace(flags);
       if (typeof flags.file !== 'string' || !flags.file.trim()) {
         throw new Error('缺少必需参数：--file <proposals.json>');
       }
@@ -306,6 +307,9 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
       );
 
       const totalOk = summary.accepted + summary.deduplicated;
+      if (totalOk > 0) {
+        recordWorkspaceMeta(wsHash, { workspaceRoot: normRoot, dataDir, now: nowMs });
+      }
       let exitCode = EVOLUTION_CLI_EXIT_CODES.OK;
       if (items.length > 0) {
         if (summary.rejected.length === 0) {

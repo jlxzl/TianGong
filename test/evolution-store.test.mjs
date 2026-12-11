@@ -51,17 +51,21 @@ import {
   getExclusiveLockPath,
   getMemoryIndexPath,
   getPendingOffsetPath,
+  getWorkspaceMetaPath,
   insertFrictionSignals,
   isExclusiveLockActive,
   listInboxProposals,
   listProjectMemories,
+  listRecordedWorkspaceMetas,
   mergePendingSignalsFile,
   openEvolutionDb,
   pruneEvolutionStore,
   rankWorkspacesByEvolvePending,
   readMemoryIndex,
+  readWorkspaceMeta,
   rebuildMemoryIndex,
   recordMemoryHits,
+  recordWorkspaceMeta,
   releaseExclusiveLock,
   updateMemoryStatus,
   upsertProjectMemory,
@@ -1873,4 +1877,86 @@ test('rebuildMemoryIndex (Minor-1): 80 条高优小记忆 + 20 条低优大记�
   for (let i = 0; i < 80; i++) {
     assert.equal(rebuilt.entries[i].title, `high-small-${String(i).padStart(2, '0')}`);
   }
+});
+
+test('evolution-store: workspace-meta 持久化映射（拒绝 BOM）与 listProjectMemories excludeArchived 过滤', () => {
+  const dataDir = makeTempDataDir('tg-evo-meta-');
+  const now = Date.parse('2026-12-11T09:00:00Z');
+
+  assert.equal(
+    recordWorkspaceMeta('ws-alpha-hash', {
+      workspaceRoot: '/work/project-alpha',
+      dataDir,
+      now: now - 1000
+    }),
+    true
+  );
+  assert.equal(
+    recordWorkspaceMeta('ws-beta-hash', {
+      workspaceRoot: '/work/project-beta',
+      name: 'BetaCustom',
+      dataDir,
+      now
+    }),
+    true
+  );
+
+  const metaAlpha = readWorkspaceMeta('ws-alpha-hash', { dataDir });
+  assert.equal(metaAlpha?.name, 'project-alpha');
+  assert.equal(metaAlpha?.workspaceRoot, '/work/project-alpha');
+
+  // 含 UTF-8 BOM 的 meta 文件须严格拒绝
+  const bomMetaPath = getWorkspaceMetaPath('ws-bom-hash', dataDir);
+  mkdirSync(dirname(bomMetaPath), { recursive: true });
+  writeFileSync(
+    bomMetaPath,
+    Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from(JSON.stringify({ workspaceHash: 'ws-bom-hash', workspaceRoot: '/work/bom', name: 'BomProj' }), 'utf8')
+    ])
+  );
+  assert.equal(readWorkspaceMeta('ws-bom-hash', { dataDir }), null);
+
+  const listed = listRecordedWorkspaceMetas({ dataDir });
+  assert.deepEqual(
+    listed.map((m) => [m.workspaceHash, m.name]),
+    [
+      ['ws-beta-hash', 'BetaCustom'],
+      ['ws-alpha-hash', 'project-alpha']
+    ]
+  );
+
+  upsertProjectMemory(
+    { workspaceHash: 'ws-alpha-hash', scope: 'project_private', title: 'mem-active', guidance: 'g1', status: 'active' },
+    { dataDir, now }
+  );
+  upsertProjectMemory(
+    { workspaceHash: 'ws-alpha-hash', scope: 'project_private', title: 'mem-stale', guidance: 'g2', status: 'stale' },
+    { dataDir, now }
+  );
+  upsertProjectMemory(
+    { workspaceHash: 'ws-alpha-hash', scope: 'project_private', title: 'mem-archived', guidance: 'g3', status: 'archived' },
+    { dataDir, now }
+  );
+
+  const nonArchived = listProjectMemories({ dataDir, excludeArchived: true });
+  assert.deepEqual(nonArchived.map((m) => m.title).sort(), ['mem-active', 'mem-stale']);
+
+  // 显式指定 status='archived' 时覆盖 excludeArchived
+  const onlyArchived = listProjectMemories({ dataDir, status: 'archived', excludeArchived: true });
+  assert.deepEqual(onlyArchived.map((m) => m.title), ['mem-archived']);
+
+  // 相对路径必须被拒绝，严禁污染 observedWorkspaces
+  assert.equal(recordWorkspaceMeta('ws-rel-hash', { workspaceRoot: '.', dataDir, now }), false);
+  assert.equal(readWorkspaceMeta('ws-rel-hash', { dataDir }), null);
+
+  // 同进程写入缓存命中前提下，若磁盘文件被外部破坏为带 BOM，再次 recordWorkspaceMeta 须自动覆写自愈
+  const alphaPath = getWorkspaceMetaPath('ws-alpha-hash', dataDir);
+  writeFileSync(alphaPath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{corrupted', 'utf8')]));
+  assert.equal(readWorkspaceMeta('ws-alpha-hash', { dataDir }), null);
+  assert.equal(
+    recordWorkspaceMeta('ws-alpha-hash', { workspaceRoot: '/work/project-alpha', dataDir, now: now + 5000 }),
+    true
+  );
+  assert.equal(readWorkspaceMeta('ws-alpha-hash', { dataDir })?.name, 'project-alpha');
 });

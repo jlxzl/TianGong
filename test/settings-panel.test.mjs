@@ -4621,8 +4621,12 @@ test('v0.21.0 P4 演进多工作区归属、回退确认焦点、新增记忆草
       );
       assert.equal(decideB.params.workspaceRoot, 'D:/WS-B', '不得错写入首个工作区 D:/WS-A');
 
-      // 6. Critical-3: memory_private + approve_shared 必须预弹确认；回退确认取消不丢焦点
+      // 6. Critical-3: memory_private 切换落地范围为 memory_shared 后点击必须预弹确认；回退确认取消不丢焦点
       const cardA = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="302"]');
+      const targetSelA = cardA.querySelector('[data-evo-target-select="302"]');
+      assert.equal(targetSelA.value, 'memory_private');
+      targetSelA.value = 'memory_shared';
+      targetSelA.dispatch('change');
       const shareBtnA = cardA.querySelector('[data-evo-action="approve_shared"]');
       shareBtnA.click();
       await waitFor(() => evoDlg.open === true);
@@ -4630,16 +4634,18 @@ test('v0.21.0 P4 演进多工作区归属、回退确认焦点、新增记忆草
       sr.getElementById('evo-confirm-cancel').click();
       await waitFor(() => evoDlg.open === false);
 
-      // 回退分支：对 checklist_item 点 approve_private，后端返回 requiresConfirmation: true，取消后归还焦点
-      const privBtnB = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="301"]').querySelector('[data-evo-action="approve_private"]');
-      privBtnB.focus();
-      privBtnB.click();
+      // 回退分支：将 memory_private 切回默认私有范围点击，后端意外返回 requiresConfirmation: true，取消后归还焦点
+      targetSelA.value = 'memory_private';
+      targetSelA.dispatch('change');
+      const privBtnA = cardA.querySelector('[data-evo-action="approve_private"]');
+      privBtnA.focus();
+      privBtnA.click();
       await waitFor(() => evoDlg.open === true);
-      assert.equal(sr.getElementById('evo-confirm-path').textContent, 'docs/review-checklist.md');
+      assert.equal(sr.getElementById('evo-confirm-path').textContent, '.claude/tiangong-memory.json');
       sr.getElementById('evo-confirm-cancel').click();
       await waitFor(() => evoDlg.open === false);
       await waitFor(() => {
-        const restored = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="301"]').querySelector('[data-evo-action="approve_private"]');
+        const restored = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="302"]').querySelector('[data-evo-action="approve_private"]');
         return sr.activeElement === restored;
       });
 
@@ -4886,6 +4892,415 @@ test('v0.21.0 P4 真实契约导出脱敏、导入防抖竞态与主导航 Arrow
       const finalSaved = loadSettings({ dataDir });
       assert.equal(finalSaved.modules.quotaGuard.cacheProtection.coldStartMinCtxTokens, 99000);
       assert.equal(finalSaved.modules.projectPolicy.defaultProfile, 'light_mode');
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('演进与记忆视图：默认隐藏已审批与已归档、提案推荐落地与改选范围、项目级记忆标注对应项目与卡片样式规则', async () => {
+  const cssText = readFileSync(join(ROOT_DIR, 'src/ui/styles.css'), 'utf8');
+  assert.match(cssText, /article\.card/, 'styles.css 必须覆盖 article.card 避免提案/记忆卡片失去边框与背景');
+  assert.match(cssText, /form\.card/, 'styles.css 必须覆盖 form.card 避免新增记忆表单失去卡片容器');
+  assert.match(cssText, /\.evo-recommend-line\s*\{/, 'styles.css 必须定义推荐落地样式');
+  assert.match(cssText, /\.evo-project-chip\s*\{/, 'styles.css 必须定义项目标注徽章样式');
+
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-evo-ux-'));
+  try {
+    const inboxFixtures = [
+      {
+        id: 501,
+        createdMs: Date.now() - 20_000,
+        workspaceHash: 'hash-tg',
+        workspaceName: 'TianGong',
+        workspaceRoot: 'D:/Projects/TianGong',
+        targetKind: 'memory_global',
+        title: 'Temp 目录 ESM 禁 bare import',
+        rationale: '跨多个仓库踩坑',
+        evidence: { sessions: ['s1', 's2'] },
+        draftPayload: {
+          category: 'esm',
+          guidance: '使用相对路径或项目内脚本',
+          scopeReason: '属于 Node ESM 通用规则，跨所有仓库生效'
+        },
+        dedupeKey: 'k-501',
+        estimatedTokenTax: 0,
+        status: 'pending',
+        decidedMs: null
+      },
+      {
+        id: 502,
+        createdMs: Date.now() - 30_000,
+        workspaceHash: 'hash-wcs',
+        workspaceName: 'WcsCore',
+        workspaceRoot: 'D:/Projects/WcsCore',
+        targetKind: 'memory_shared',
+        title: '时间敏感单测禁止硬编码旧时间戳',
+        rationale: '团队协作踩坑',
+        evidence: { files: ['test/time.test.mjs'] },
+        draftPayload: { category: 'testing', guidance: '使用相对测试基准时间' },
+        dedupeKey: 'k-502',
+        estimatedTokenTax: 0,
+        status: 'pending',
+        decidedMs: null
+      },
+      {
+        id: 503,
+        createdMs: Date.now() - 40_000,
+        workspaceHash: 'hash-tg',
+        workspaceName: 'TianGong',
+        workspaceRoot: 'D:/Projects/TianGong',
+        targetKind: 'memory_global',
+        title: '已采纳的历史提案',
+        rationale: '历史已处理',
+        evidence: {},
+        draftPayload: { guidance: '已采纳' },
+        dedupeKey: 'k-503',
+        estimatedTokenTax: 0,
+        status: 'approved',
+        decidedMs: Date.now() - 10_000
+      },
+      {
+        id: 504,
+        createdMs: Date.now() - 50_000,
+        workspaceHash: 'hash-tg',
+        workspaceName: 'TianGong',
+        workspaceRoot: 'D:/Projects/TianGong',
+        targetKind: 'skill_draft',
+        title: '固定落点技能草案',
+        rationale: '仅生成本机草案',
+        evidence: {},
+        draftPayload: { name: 'demo-skill', content: '# demo' },
+        dedupeKey: 'k-504',
+        estimatedTokenTax: 20,
+        status: 'pending',
+        decidedMs: null
+      },
+      {
+        id: 505,
+        createdMs: Date.now() - 60_000,
+        workspaceHash: 'orphan99887766',
+        targetKind: 'memory_global',
+        title: '无本地路径残留哈希提案',
+        rationale: '孤儿哈希不应暴露 memory_shared 选项',
+        evidence: {},
+        draftPayload: { category: 'general', guidance: '仅保留无需本地仓库路径的选项' },
+        dedupeKey: 'k-505',
+        estimatedTokenTax: 0,
+        status: 'pending',
+        decidedMs: null
+      }
+    ];
+    const memoryFixtures = [
+      {
+        id: 601,
+        scope: 'project_private',
+        workspaceHash: 'hash-wcs',
+        workspaceName: 'WcsCore',
+        workspaceRoot: 'D:/Projects/WcsCore',
+        stackTag: '',
+        sourceType: 'native',
+        category: 'plc',
+        title: 'WCS 私有避坑',
+        guidance: '仅 WcsCore 生效',
+        pathGlobs: ['src/plc/debounce.cs'],
+        errorSignatures: ['ERR_PLC_JITTER_901'],
+        keywords: [],
+        codeAnchors: [],
+        sourceEvidence: {},
+        status: 'active',
+        hitCount: 2,
+        lastHitMs: Date.now(),
+        createdMs: Date.now(),
+        updatedMs: Date.now()
+      },
+      {
+        id: 602,
+        scope: 'global',
+        workspaceHash: '',
+        workspaceName: '',
+        workspaceRoot: '',
+        stackTag: '',
+        sourceType: 'native',
+        category: 'shell',
+        title: '全局待复核记忆',
+        guidance: '跨项目通用',
+        pathGlobs: [],
+        errorSignatures: [],
+        keywords: [],
+        codeAnchors: [],
+        sourceEvidence: {},
+        status: 'stale',
+        hitCount: 0,
+        lastHitMs: null,
+        createdMs: Date.now(),
+        updatedMs: Date.now()
+      },
+      {
+        id: 603,
+        scope: 'project_shared',
+        workspaceHash: 'hash-tg',
+        workspaceName: 'TianGong',
+        workspaceRoot: 'D:/Projects/TianGong',
+        stackTag: '',
+        sourceType: 'native',
+        category: 'build',
+        title: '已归档历史记忆',
+        guidance: '默认应隐藏',
+        pathGlobs: [],
+        errorSignatures: [],
+        keywords: [],
+        codeAnchors: [],
+        sourceEvidence: {},
+        status: 'archived',
+        hitCount: 1,
+        lastHitMs: null,
+        createdMs: Date.now(),
+        updatedMs: Date.now()
+      }
+    ];
+
+    let inboxData = [...inboxFixtures];
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '0.22.1',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '0.22.1' },
+            evolutionSummary: {
+              dbExists: true,
+              signalsTotal: 5,
+              signalsUnprocessed: 0,
+              memoriesByStatus: { active: 1, stale: 1, archived: 1 },
+              inboxByStatus: {
+                pending: inboxData.filter((i) => i.status === 'pending').length,
+                approved: inboxData.filter((i) => i.status === 'approved').length,
+                rejected: 0
+              },
+              exclusiveLockActive: false,
+              observedWorkspaces: [
+                { workspaceRoot: 'D:/Projects/TianGong', workspaceHash: 'hash-tg', name: 'TianGong' },
+                { workspaceRoot: 'D:/Projects/WcsCore', workspaceHash: 'hash-wcs', name: 'WcsCore' }
+              ]
+            },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'evolution.getSummary') {
+          return {
+            dbExists: true,
+            signalsTotal: 5,
+            signalsUnprocessed: 0,
+            memoriesByStatus: { active: 1, stale: 1, archived: 1 },
+            inboxByStatus: {
+              pending: inboxData.filter((i) => i.status === 'pending').length,
+              approved: inboxData.filter((i) => i.status === 'approved').length,
+              rejected: 0
+            },
+            exclusiveLockActive: false,
+            observedWorkspaces: [
+              { workspaceRoot: 'D:/Projects/TianGong', workspaceHash: 'hash-tg', name: 'TianGong' },
+              { workspaceRoot: 'D:/Projects/WcsCore', workspaceHash: 'hash-wcs', name: 'WcsCore' }
+            ]
+          };
+        }
+        if (method === 'evolution.listInbox') {
+          const filtered = inboxData.filter((item) => (!params?.status || item.status === params.status));
+          return { items: filtered };
+        }
+        if (method === 'evolution.decideProposal') {
+          inboxData = inboxData.map((i) => (i.id === params.proposalId ? { ...i, status: 'approved', decidedMs: Date.now() } : i));
+          return { ok: true, targetKind: params.targetKind || 'memory_global' };
+        }
+        if (method === 'evolution.listMemories') {
+          const q = typeof params?.query === 'string' ? params.query.trim().toLowerCase() : '';
+          const filtered = memoryFixtures.filter((m) => {
+            if (params?.status && m.status !== params.status) return false;
+            if (!params?.status && params?.excludeArchived && m.status === 'archived') return false;
+            if (q) {
+              const hay = [
+                m.title,
+                m.guidance,
+                m.category,
+                m.stackTag,
+                m.workspaceName,
+                ...(m.keywords || []),
+                ...(m.pathGlobs || []),
+                ...(m.errorSignatures || [])
+              ].join('\n').toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          });
+          return { items: filtered };
+        }
+        if (method === 'evolution.upsertMemory') {
+          return { ok: true, id: 699 };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      session.panel.selectTab('evolution');
+      await waitFor(() => sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="501"]'));
+
+      // 1) 收件箱默认仅展示 pending，隐藏已采纳提案 503
+      assert.equal(sr.getElementById('evo-inbox-status').value, 'pending');
+      assert.equal(sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="503"]'), null, '默认必须隐藏已采纳提案');
+      const inboxRpc = session.rpcCalls.find((c) => c.method === 'evolution.listInbox');
+      assert.equal(inboxRpc.params.status, 'pending');
+
+      // 2) 每条提案展示推荐落地范围与理由；记忆类下拉默认预选推荐并支持动态切换按钮文案与落盘目标
+      const card501 = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="501"]');
+      assert.match(card501.textContent, /推荐落地：全局记忆/);
+      assert.match(card501.textContent, /属于 Node ESM 通用规则/);
+      assert.equal(card501.querySelector('[data-proposal-project="TianGong"]').textContent, '项目：TianGong');
+      const sel501 = card501.querySelector('[data-evo-target-select="501"]');
+      assert.equal(sel501.value, 'memory_global');
+      assert.equal(card501.querySelector('[data-evo-action="approve_private"]').textContent, '采纳为全局记忆');
+
+      // 切换 501 落地范围为 memory_private，主按钮同步更新且提交时透传 targetKind: 'memory_private'
+      sel501.value = 'memory_private';
+      sel501.dispatch('change');
+      const btn501 = card501.querySelector('[data-evo-action="approve_private"]');
+      assert.equal(btn501.textContent, '采纳为项目私有');
+      btn501.click();
+      const decide501 = await waitFor(() =>
+        session.rpcCalls.find((c) => c.method === 'evolution.decideProposal' && c.params.proposalId === 501)
+      );
+      assert.equal(decide501.params.targetKind, 'memory_private');
+
+      // 3) 仓库共享提案 502 默认推荐并主按钮为「写入仓库共享」；固定落点提案 504 不出现范围下拉且仅「生成私有草案」+「驳回」
+      const card502 = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="502"]');
+      assert.equal(card502.querySelector('[data-evo-target-select="502"]').value, 'memory_shared');
+      assert.equal(card502.querySelector('[data-evo-action="approve_shared"]').textContent, '写入仓库共享');
+
+      const card504 = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="504"]');
+      assert.equal(card504.querySelector('[data-evo-target-select="504"]'), null, '固定落点提案不应出现范围选择器');
+      const btns504 = card504.querySelectorAll('button').map((b) => b.textContent);
+      assert.deepEqual(btns504, ['生成私有草案', '驳回']);
+
+      // 3.5) 无本地路径的孤儿哈希提案 505 兜底标注短哈希且不暴露 memory_shared 选项
+      const card505 = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="505"]');
+      assert.equal(card505.querySelector('[data-proposal-project="项目 #orphan99"]').textContent, '项目：项目 #orphan99');
+      const opts505 = card505.querySelector('[data-evo-target-select="505"]').querySelectorAll('option').map((o) => o.value);
+      assert.equal(opts505.includes('memory_shared'), false, '无本地路径的残留哈希提案不得暴露 memory_shared');
+
+      // 3.6) 跨范围改选后经历 notifyEvolutionUpdated 重渲染，取消确认弹窗仍保持选中值与焦点归还
+      const sel502 = card502.querySelector('[data-evo-target-select="502"]');
+      sel502.value = 'memory_private';
+      sel502.dispatch('change');
+      session.panel.notifyEvolutionUpdated({ action: 'ping' });
+      await waitFor(() => sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="502"]'));
+      assert.equal(
+        sr.getElementById('evo-panel-inbox').querySelector('[data-evo-target-select="502"]').value,
+        'memory_private',
+        '重渲染后不得丢失已改选的落地范围'
+      );
+      const sel502After = sr.getElementById('evo-panel-inbox').querySelector('[data-evo-target-select="502"]');
+      sel502After.value = 'memory_shared';
+      sel502After.dispatch('change');
+      const btn502Shared = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="502"]').querySelector('[data-evo-action="approve_shared"]');
+      btn502Shared.focus();
+      btn502Shared.click();
+      const dlg502 = sr.getElementById('evo-confirm-dialog');
+      await waitFor(() => dlg502.open === true);
+      sr.getElementById('evo-confirm-cancel').click();
+      await waitFor(() => dlg502.open === false);
+      assert.equal(sr.getElementById('evo-panel-inbox').querySelector('[data-evo-target-select="502"]').value, 'memory_shared');
+
+      // 切到「全部状态」后可看到已采纳记录 503 且 503 无审批按钮
+      const inboxStatusSel = sr.getElementById('evo-inbox-status');
+      inboxStatusSel.value = '';
+      inboxStatusSel.dispatch('change');
+      await waitFor(() => sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="503"]'));
+      const card503 = sr.getElementById('evo-panel-inbox').querySelector('[data-proposal-id="503"]');
+      assert.equal(card503.querySelectorAll('button').length, 0, '已采纳提案不得包含审批按钮');
+
+      // 4) 记忆库默认排除已归档（显示 active 601 + stale 602，隐藏 archived 603），且项目私有记忆醒目标注对应项目
+      sr.getElementById('evo-subtab-memories').click();
+      await waitFor(() => sr.getElementById('evo-panel-memories').querySelector('[data-memory-id="601"]'));
+      assert.equal(sr.getElementById('evo-mem-status').value, 'not_archived');
+      const memRpc = session.rpcCalls.find((c) => c.method === 'evolution.listMemories');
+      assert.equal(memRpc.params.excludeArchived, true);
+      assert.ok(sr.getElementById('evo-panel-memories').querySelector('[data-memory-id="602"]'), '默认应保留待复核记忆');
+      assert.equal(sr.getElementById('evo-panel-memories').querySelector('[data-memory-id="603"]'), null, '默认必须隐藏已归档记忆');
+
+      const memCard601 = sr.getElementById('evo-panel-memories').querySelector('[data-memory-id="601"]');
+      assert.equal(memCard601.querySelector('[data-memory-project="WcsCore"]').textContent, '项目：WcsCore');
+      const memCard602 = sr.getElementById('evo-panel-memories').querySelector('[data-memory-id="602"]');
+      assert.equal(memCard602.querySelector('[data-memory-project]'), null, '全局记忆不应错误标注单一项目');
+
+      // 4.5) 关键词搜索命中 pathGlobs / errorSignatures 时，客户端二次过滤必须与后端一致保留命中条目
+      const memQueryInput = sr.getElementById('evo-mem-query');
+      memQueryInput.value = 'ERR_PLC_JITTER_901';
+      memQueryInput.dispatch('input');
+      memQueryInput.dispatch('change');
+      await waitFor(() => sr.getElementById('evo-panel-memories').querySelector('[data-memory-id="602"]') === null);
+      assert.ok(sr.getElementById('evo-panel-memories').querySelector('[data-memory-id="601"]'), 'errorSignatures 命中条目不得被客户端二次过滤误丢');
+      memQueryInput.value = '';
+      memQueryInput.dispatch('input');
+      memQueryInput.dispatch('change');
+      await waitFor(() => sr.getElementById('evo-panel-memories').querySelector('[data-memory-id="602"]'));
+
+      // 切换状态为「已归档」可查看 603 且同样标注所属项目 TianGong
+      const memStatusSel = sr.getElementById('evo-mem-status');
+      memStatusSel.value = 'archived';
+      memStatusSel.dispatch('change');
+      await waitFor(() => sr.getElementById('evo-panel-memories').querySelector('[data-memory-id="603"]'));
+      const memCard603 = sr.getElementById('evo-panel-memories').querySelector('[data-memory-id="603"]');
+      assert.equal(memCard603.querySelector('[data-memory-project="TianGong"]').textContent, '项目：TianGong');
+
+      // 展开新增记忆表单：验证 global 提交不脏绑工作区，project_private 改选 WcsCore 精确落向 WcsCore
+      sr.getElementById('btn-evo-toggle-add-memory').click();
+      const wsField = sr.getElementById('evo-new-mem-workspace-field');
+      assert.equal(wsField.hasAttribute('hidden'), false, 'project_private 应显示归属项目选择');
+      const newScopeSel = sr.getElementById('evo-new-mem-scope');
+      newScopeSel.value = 'global';
+      newScopeSel.dispatch('change');
+      assert.equal(wsField.hasAttribute('hidden'), true, 'global 应隐藏归属项目选择');
+
+      sr.getElementById('evo-new-mem-title').value = '全局记忆不绑项目验证';
+      sr.getElementById('evo-new-mem-title').dispatch('input');
+      sr.getElementById('evo-new-mem-guidance').value = '跨项目通用指引';
+      sr.getElementById('evo-new-mem-guidance').dispatch('input');
+      sr.getElementById('evo-add-memory-form').dispatch('submit');
+      const upsertGlobal = await waitFor(() =>
+        session.rpcCalls.find((c) => c.method === 'evolution.upsertMemory' && c.params.title === '全局记忆不绑项目验证')
+      );
+      assert.equal(upsertGlobal.params.workspaceRoot, undefined, 'global 记忆不得脏绑 workspaceRoot');
+      assert.equal(upsertGlobal.params.workspaceHash, undefined, 'global 记忆不得脏绑 workspaceHash');
+      await waitFor(() => !sr.getElementById('evo-add-memory-form'));
+
+      // 再次打开表单并显式改选 WcsCore 提交 project_private
+      sr.getElementById('btn-evo-toggle-add-memory').click();
+      await waitFor(() => sr.getElementById('evo-new-mem-workspace'));
+      sr.getElementById('evo-new-mem-workspace').value = 'D:/Projects/WcsCore';
+      sr.getElementById('evo-new-mem-workspace').dispatch('change');
+      sr.getElementById('evo-new-mem-title').value = '定向归属 WcsCore 记忆';
+      sr.getElementById('evo-new-mem-title').dispatch('input');
+      sr.getElementById('evo-new-mem-guidance').value = '精确归属项目测试';
+      sr.getElementById('evo-new-mem-guidance').dispatch('input');
+      sr.getElementById('evo-add-memory-form').dispatch('submit');
+      const upsertWcs = await waitFor(() =>
+        session.rpcCalls.find((c) => c.method === 'evolution.upsertMemory' && c.params.title === '定向归属 WcsCore 记忆')
+      );
+      assert.equal(upsertWcs.params.workspaceRoot, 'D:/Projects/WcsCore');
+      assert.equal(upsertWcs.params.workspaceHash, 'hash-wcs');
     } finally {
       session.panel.unmount();
     }

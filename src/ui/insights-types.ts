@@ -1208,6 +1208,8 @@ export interface EvolutionInboxItem {
   id: number;
   createdMs: number;
   workspaceHash: string;
+  workspaceName?: string;
+  workspaceRoot?: string;
   targetKind: EvolutionTargetKind;
   title: string;
   rationale: string;
@@ -1223,6 +1225,8 @@ export interface EvolutionMemoryItem {
   id: number;
   scope: EvolutionMemoryScope;
   workspaceHash: string;
+  workspaceName?: string;
+  workspaceRoot?: string;
   stackTag: string;
   sourceType: 'native' | 'claude_bridge' | 'checklist_bridge' | string;
   category: string;

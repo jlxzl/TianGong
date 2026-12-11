@@ -44,6 +44,7 @@ import {
   openEvolutionDb,
   readMemoryIndex,
   rebuildMemoryIndex,
+  recordWorkspaceMeta,
   upsertProjectMemory
 } from './evolution-store.mjs';
 import {
@@ -88,6 +89,13 @@ const MAX_TRANSCRIPT_SCAN_BYTES = 512 * 1024;
 const MAX_JSON_FILE_BYTES = 1024 * 1024;
 
 const VALID_INBOX_TARGET_SET = new Set(INBOX_TARGET_KINDS);
+const MEMORY_TARGET_KIND_SET = new Set([
+  'memory_private',
+  'memory_shared',
+  'memory_stack',
+  'memory_global'
+]);
+const MAX_SCOPE_REASON_CHARS = 200;
 const VALID_HYGIENE_SEVERITIES = new Set(['warn', 'block']);
 const SKILL_DRAFT_NAME_RE = /^[a-z0-9_-]{1,64}$/;
 const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -654,6 +662,12 @@ export function validateProposalInput(raw) {
       return { ok: false, reason: `stackTag 长度不能超过 ${MAX_STACK_TAG_LEN}` };
     }
 
+    const rawScopeReason = draft.scopeReason ?? draft.scope_reason ?? '';
+    if (rawScopeReason !== '' && typeof rawScopeReason !== 'string') {
+      return { ok: false, reason: 'draftPayload.scopeReason 必须为字符串' };
+    }
+    const scopeReason = safeTruncateChars(String(rawScopeReason || '').trim(), MAX_SCOPE_REASON_CHARS);
+
     validatedDraft = {
       category,
       title: memTitle,
@@ -662,7 +676,8 @@ export function validateProposalInput(raw) {
       errorSignatures: sigsCheck.value,
       keywords: kwCheck.value,
       ...(anchorsCheck.value.length > 0 ? { codeAnchors: anchorsCheck.value } : {}),
-      ...(stackTag ? { stackTag } : {})
+      ...(stackTag ? { stackTag } : {}),
+      ...(scopeReason ? { scopeReason } : {})
     };
   } else if (targetKind === 'hygiene_rule') {
     if (typeof draft.pattern !== 'string' || !draft.pattern.trim()) {
@@ -2383,6 +2398,8 @@ export function applyInboxProposalDecision({
   proposalId,
   decision,
   targetMode = '',
+  targetKind = '',
+  stackTag = '',
   workspaceRoot = '',
   stackTags = null,
   now = Date.now(),
@@ -2425,23 +2442,52 @@ export function applyInboxProposalDecision({
 
   // decision === 'approved'
   let effectiveKind = proposal.targetKind;
+  const cleanTargetKind = String(targetKind ?? '').trim();
   const cleanMode = String(targetMode ?? '').trim().toLowerCase();
-  if (cleanMode === 'shared' && proposal.targetKind === 'memory_private') {
+  if (cleanTargetKind) {
+    if (!VALID_INBOX_TARGET_SET.has(cleanTargetKind)) {
+      return {
+        ok: false,
+        skipped: false,
+        reason: 'invalid_target_override',
+        error: `无效的落地范围覆盖：${cleanTargetKind}`
+      };
+    }
+    if (cleanTargetKind !== proposal.targetKind) {
+      if (!MEMORY_TARGET_KIND_SET.has(proposal.targetKind) || !MEMORY_TARGET_KIND_SET.has(cleanTargetKind)) {
+        return {
+          ok: false,
+          skipped: false,
+          reason: 'invalid_target_override',
+          error: `提案类型 ${proposal.targetKind} 不支持切换为 ${cleanTargetKind}`
+        };
+      }
+      effectiveKind = cleanTargetKind;
+    }
+  } else if (cleanMode === 'shared' && proposal.targetKind === 'memory_private') {
     effectiveKind = 'memory_shared';
   } else if (cleanMode === 'private' && proposal.targetKind === 'memory_shared') {
     effectiveKind = 'memory_private';
   }
 
-  let derivedWsHash = proposal.workspaceHash || '';
-  if (!derivedWsHash && typeof workspaceRoot === 'string' && workspaceRoot.trim()) {
+  let normalizedWsRoot = '';
+  let normalizedWsHash = '';
+  if (typeof workspaceRoot === 'string' && workspaceRoot.trim()) {
     try {
-      derivedWsHash = computeWorkspaceHash(workspaceRoot, { requireExists: false });
+      normalizedWsRoot = normalizeWorkspaceRoot(workspaceRoot, { collapseWorktree: true, requireExists: false });
+      normalizedWsHash = computeWorkspaceHash(normalizedWsRoot, { requireExists: false });
     } catch {
-      derivedWsHash = '';
+      normalizedWsRoot = '';
+      normalizedWsHash = '';
     }
   }
+  const derivedWsHash = proposal.workspaceHash || normalizedWsHash || '';
 
-  const draft = proposal.draftPayload || {};
+  const rawDraft = proposal.draftPayload || {};
+  const cleanStackTagOverride = typeof stackTag === 'string' ? stackTag.trim() : '';
+  const draft = cleanStackTagOverride
+    ? { ...rawDraft, stackTag: cleanStackTagOverride }
+    : rawDraft;
 
   if (
     effectiveKind === 'memory_private' ||
@@ -2460,7 +2506,10 @@ export function applyInboxProposalDecision({
     const scope = effectiveKind === 'memory_stack'
       ? 'stack'
       : (effectiveKind === 'memory_global' ? 'global' : 'project_private');
-    const memWsHash = scope === 'project_private' ? derivedWsHash : '';
+    // 显式指定有效 workspaceRoot 时，project_private 与 memory_shared 保持一致，优先绑定归一化后的目标工作区哈希，避免跨项目覆盖造成哈希/元信息错位
+    const memWsHash = scope === 'project_private'
+      ? (normalizedWsHash || derivedWsHash)
+      : '';
     if (scope === 'project_private' && !memWsHash) {
       return {
         ok: false,
@@ -2474,7 +2523,7 @@ export function applyInboxProposalDecision({
       {
         workspaceHash: memWsHash,
         scope,
-        stackTag: vd.stackTag || '',
+        stackTag: scope === 'stack' ? (vd.stackTag || '') : '',
         sourceType: 'native',
         category: vd.category,
         title: vd.title,
@@ -2496,11 +2545,19 @@ export function applyInboxProposalDecision({
       return { ok: false, skipped: false, reason: 'decide_failed', error: '更新提案为 approved 失败' };
     }
 
+    if (scope === 'project_private' && memWsHash && normalizedWsRoot && normalizedWsHash === memWsHash) {
+      recordWorkspaceMeta(memWsHash, { workspaceRoot: normalizedWsRoot, dataDir: resolvedDataDir, now: nowMs });
+    }
+
+    const rebuildWsHash = scope === 'project_private'
+      ? memWsHash
+      : (normalizedWsHash || derivedWsHash);
+    const rebuildWsRoot = normalizedWsRoot && rebuildWsHash === normalizedWsHash ? normalizedWsRoot : '';
     const rebuilt = rebuildAffectedWorkspaceIndexes({
       dataDir: resolvedDataDir,
-      workspaceHash: derivedWsHash,
-      workspaceRoot,
-      stackTags,
+      workspaceHash: rebuildWsHash,
+      workspaceRoot: rebuildWsRoot,
+      stackTags: rebuildWsHash === (normalizedWsHash || derivedWsHash) ? stackTags : null,
       includeAllIndexed: scope === 'global' || scope === 'stack',
       now: nowMs
     });
@@ -2530,8 +2587,10 @@ export function applyInboxProposalDecision({
     }
 
     let wsHashForShared = derivedWsHash;
+    let normalizedSharedRoot = normalizedWsRoot;
     try {
-      wsHashForShared = computeWorkspaceHash(workspaceRoot, { requireExists: true });
+      normalizedSharedRoot = normalizeWorkspaceRoot(workspaceRoot, { collapseWorktree: true, requireExists: true });
+      wsHashForShared = computeWorkspaceHash(normalizedSharedRoot, { requireExists: false });
     } catch (err) {
       return { ok: false, skipped: false, reason: 'invalid_workspace_root', error: err?.message || '无效的 workspaceRoot' };
     }
@@ -2603,10 +2662,14 @@ export function applyInboxProposalDecision({
     const rebuilt = rebuildAffectedWorkspaceIndexes({
       dataDir: resolvedDataDir,
       workspaceHash: wsHashForShared,
-      workspaceRoot,
+      workspaceRoot: normalizedSharedRoot || workspaceRoot,
       stackTags,
       now: nowMs
     });
+
+    if (normalizedSharedRoot) {
+      recordWorkspaceMeta(wsHashForShared, { workspaceRoot: normalizedSharedRoot, dataDir: resolvedDataDir, now: nowMs });
+    }
 
     return {
       ok: true,
@@ -2799,13 +2862,15 @@ export function applyInboxProposalDecision({
     }
 
     const rebuilt = [];
+    const rootMatchedHash = normalizedWsHash || derivedWsHash;
+    if (normalizedWsHash) affectedWorkspaces.add(normalizedWsHash);
     for (const ws of affectedWorkspaces) {
       if (!ws) continue;
       rebuilt.push(...rebuildAffectedWorkspaceIndexes({
         dataDir: resolvedDataDir,
         workspaceHash: ws,
-        workspaceRoot: ws === derivedWsHash ? workspaceRoot : '',
-        stackTags: ws === derivedWsHash ? stackTags : null,
+        workspaceRoot: ws === normalizedWsHash ? normalizedWsRoot : '',
+        stackTags: ws === rootMatchedHash ? stackTags : null,
         now: nowMs
       }));
     }

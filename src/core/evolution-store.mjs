@@ -19,7 +19,7 @@ import {
   unlinkSync,
   writeFileSync
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   atomicWriteFileSync,
@@ -69,6 +69,10 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const lastExclusiveSkipEventByDir = new Map();
 // memory-index.json 进程内读缓存（按文件规范路径 + mtime/size/ino 缓存）
 const memoryIndexCache = new Map();
+// workspace-meta.json 进程内写去重缓存（键为 metaPath，值为 `${workspaceRoot}\0${name}`）
+const workspaceMetaWriteCache = new Map();
+const MAX_WORKSPACE_META_BYTES = 16 * 1024;
+const MAX_WORKSPACE_META_CACHE_ENTRIES = 256;
 
 function resolveDataDirArg(dataDirOrOpts) {
   if (typeof dataDirOrOpts === 'string' && dataDirOrOpts.trim()) {
@@ -312,6 +316,128 @@ export function getPendingOffsetPath(dataDir) {
 export function getMemoryIndexPath(workspaceHash, dataDir) {
   const safeWs = sanitizeWorkspaceSegment(workspaceHash);
   return join(resolveDataDirArg(dataDir), 'projects', safeWs, 'memory-index.json');
+}
+
+/**
+ * 获取工作区元信息文件路径：${PLUGIN_DATA}/projects/<workspaceHash>/workspace-meta.json（仅存本机私有目录）
+ */
+export function getWorkspaceMetaPath(workspaceHash, dataDir) {
+  const safeWs = sanitizeWorkspaceSegment(workspaceHash);
+  return join(resolveDataDirArg(dataDir), 'projects', safeWs, 'workspace-meta.json');
+}
+
+/**
+ * 记录工作区哈希与项目名/根路径的本机私有映射（幂等原子写、零 BOM、仅接受绝对路径、磁盘被破坏时自动自愈，Fail-Open）
+ */
+export function recordWorkspaceMeta(
+  workspaceHash,
+  { workspaceRoot = '', name = '', dataDir, now = Date.now() } = {}
+) {
+  try {
+    const wsHash = String(workspaceHash ?? '').trim();
+    const cleanRoot = String(workspaceRoot ?? '').trim();
+    if (!wsHash || !cleanRoot || !isAbsolute(cleanRoot)) return false;
+    const cleanName = String(name ?? '').trim() || basename(cleanRoot.replace(/[\\/]+$/, '')) || cleanRoot;
+    const metaPath = getWorkspaceMetaPath(wsHash, dataDir);
+    const sig = `${cleanRoot}\0${cleanName}`;
+    const cached = workspaceMetaWriteCache.get(metaPath);
+    if (cached && cached.sig === sig) {
+      try {
+        const st = statSync(metaPath, { bigint: true });
+        if (st.isFile() && st.size > 0n && `${st.mtimeNs}:${st.size}:${st.ino}` === cached.stamp) {
+          return true;
+        }
+      } catch {
+        // 文件缺失或不可读取时继续重写自愈
+      }
+    }
+
+    const payload = {
+      schemaVersion: EVOLUTION_SCHEMA_VERSION,
+      workspaceHash: wsHash,
+      workspaceRoot: cleanRoot,
+      name: cleanName,
+      updatedMs: normalizeNowMs(now)
+    };
+    atomicWriteFileSync(metaPath, JSON.stringify(payload, null, 2) + '\n');
+    try {
+      const st = statSync(metaPath, { bigint: true });
+      const stamp = st.isFile() && st.size > 0n ? `${st.mtimeNs}:${st.size}:${st.ino}` : '';
+      if (!workspaceMetaWriteCache.has(metaPath) && workspaceMetaWriteCache.size >= MAX_WORKSPACE_META_CACHE_ENTRIES) {
+        const oldestKey = workspaceMetaWriteCache.keys().next().value;
+        if (oldestKey !== undefined) workspaceMetaWriteCache.delete(oldestKey);
+      }
+      workspaceMetaWriteCache.set(metaPath, { sig, stamp });
+    } catch {
+      workspaceMetaWriteCache.delete(metaPath);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 只读读取单个工作区的本机元信息（拒绝 BOM 与超限文件，Fail-Open 返回 null）
+ */
+export function readWorkspaceMeta(workspaceHash, { dataDir } = {}) {
+  try {
+    const wsHash = String(workspaceHash ?? '').trim();
+    if (!wsHash) return null;
+    const metaPath = getWorkspaceMetaPath(wsHash, dataDir);
+    let st;
+    try {
+      st = statSync(metaPath);
+    } catch {
+      return null;
+    }
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_WORKSPACE_META_BYTES) {
+      return null;
+    }
+    const buf = readFileSyncWithRetry(metaPath, { encoding: null });
+    if (!Buffer.isBuffer(buf) || buf.length === 0 || buf.length > MAX_WORKSPACE_META_BYTES) {
+      return null;
+    }
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+      return null;
+    }
+    const parsed = JSON.parse(buf.toString('utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const root = typeof parsed.workspaceRoot === 'string' ? parsed.workspaceRoot.trim() : '';
+    const name = typeof parsed.name === 'string' ? parsed.name.trim() : '';
+    const storedHash = typeof parsed.workspaceHash === 'string' ? parsed.workspaceHash.trim() : '';
+    const effectiveHash = storedHash || wsHash;
+    if (!effectiveHash || (!root && !name)) return null;
+    return {
+      workspaceHash: effectiveHash,
+      workspaceRoot: root,
+      name: name || basename(root.replace(/[\\/]+$/, '')) || effectiveHash.slice(0, 8),
+      updatedMs: Number(parsed.updatedMs || 0)
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 只读列出本机 projects 目录下已登记的全部工作区元信息（按最近更新时间降序，Fail-Open）
+ */
+export function listRecordedWorkspaceMetas({ dataDir } = {}) {
+  try {
+    const projectsDir = join(resolveDataDirArg(dataDir), 'projects');
+    if (!existsSync(projectsDir)) return [];
+    const entries = readdirSync(projectsDir, { withFileTypes: true });
+    const out = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const meta = readWorkspaceMeta(entry.name, { dataDir });
+      if (meta) out.push(meta);
+    }
+    out.sort((a, b) => (b.updatedMs - a.updatedMs) || a.workspaceHash.localeCompare(b.workspaceHash));
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 // =============================================================================
@@ -1220,7 +1346,15 @@ export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now 
 /**
  * 查询项目记忆列表（只读 Fail-Open）
  */
-export function listProjectMemories({ dataDir, workspaceHash, scope, status, stackTag, limit } = {}) {
+export function listProjectMemories({
+  dataDir,
+  workspaceHash,
+  scope,
+  status,
+  excludeArchived = false,
+  stackTag,
+  limit
+} = {}) {
   let db = null;
   try {
     db = openEvolutionDb({ dataDir, readOnly: true });
@@ -1239,6 +1373,8 @@ export function listProjectMemories({ dataDir, workspaceHash, scope, status, sta
     if (typeof status === 'string' && status.trim()) {
       clauses.push('status = ?');
       params.push(status.trim());
+    } else if (excludeArchived === true) {
+      clauses.push("status <> 'archived'");
     }
     if (typeof stackTag === 'string' && stackTag.trim()) {
       clauses.push('stack_tag = ?');

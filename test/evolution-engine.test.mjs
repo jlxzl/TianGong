@@ -27,6 +27,7 @@ import {
   listProjectMemories,
   openEvolutionDb,
   readMemoryIndex,
+  readWorkspaceMeta,
   rebuildMemoryIndex,
   releaseExclusiveLock,
   upsertProjectMemory
@@ -42,7 +43,7 @@ import {
   validateProposalInput
 } from '../src/core/evolution-engine.mjs';
 import { loadProjectHygieneConfig, auditWorkspaceHygiene } from '../src/core/repo-hygiene-audit.mjs';
-import { workspaceHash as computeWorkspaceHash } from '../src/core/workspace-key.mjs';
+import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from '../src/core/workspace-key.mjs';
 
 const tempDirs = [];
 
@@ -1509,4 +1510,190 @@ test('triggerSemanticEvolveSession: 正常拉起 flash 隔离会话、运行中�
   // buildSemanticEvolvePrompt 单独校验
   const builtPrompt = buildSemanticEvolvePrompt({ workspaceRoot: wsDir, sinceDays: 14 });
   assert.match(builtPrompt, /--since-days 14/);
+});
+
+test('validateProposalInput & applyInboxProposalDecision: scopeReason 保留、4 类记忆跨范围切换与非记忆覆盖拦截', () => {
+  const dataDir = makeTempDir('tg-evo-scope-override-data-');
+  const wsDir = makeTempDir('tg-evo-scope-override-ws-');
+  const wsHash = computeWorkspaceHash(wsDir, { requireExists: true });
+  const now = Date.parse('2026-12-11T09:10:00Z');
+
+  // 1) validateProposalInput 保留合法 scopeReason 并拒绝非字符串 scopeReason
+  const validWithReason = validateProposalInput({
+    targetKind: 'memory_global',
+    title: 'Windows PowerShell 避免内联复杂正则',
+    rationale: '跨多个项目反复踩坑',
+    draftPayload: {
+      category: 'shell',
+      guidance: '改用单引号 here-string 或临时 .mjs 执行',
+      scopeReason: '属于 Windows 本机 Shell 通用坑点，跨所有项目生效'
+    }
+  });
+  assert.equal(validWithReason.ok, true);
+  assert.equal(validWithReason.value.draftPayload.scopeReason, '属于 Windows 本机 Shell 通用坑点，跨所有项目生效');
+
+  const badReason = validateProposalInput({
+    targetKind: 'memory_global',
+    title: '非法理由类型',
+    draftPayload: { guidance: '内容', scopeReason: 123 }
+  });
+  assert.equal(badReason.ok, false);
+
+  // 2) memory_global -> 覆盖落盘为 memory_private（绑定 workspaceHash 并记录 workspace-meta）
+  const propGlobalToPriv = createInboxProposal(
+    {
+      workspaceHash: wsHash,
+      targetKind: 'memory_global',
+      title: '全局降级为项目私有测试',
+      rationale: '用户改选仅当前项目私有生效',
+      draftPayload: { category: 'pitfall', guidance: '仅对当前项目生效的指引' }
+    },
+    { dataDir, now }
+  );
+  const resPriv = applyInboxProposalDecision({
+    dataDir,
+    proposalId: propGlobalToPriv.id,
+    decision: 'approved',
+    targetKind: 'memory_private',
+    workspaceRoot: wsDir,
+    now
+  });
+  assert.equal(resPriv.ok, true);
+  assert.equal(resPriv.targetKind, 'memory_private');
+  const privMems = listProjectMemories({ dataDir, scope: 'project_private', workspaceHash: wsHash });
+  assert.equal(privMems.some((m) => m.title === '全局降级为项目私有测试'), true);
+  assert.equal(
+    readWorkspaceMeta(wsHash, { dataDir })?.workspaceRoot,
+    normalizeWorkspaceRoot(wsDir, { collapseWorktree: true, requireExists: true })
+  );
+
+  // 3) memory_global -> 覆盖落盘为 memory_shared（双写仓库 .claude/tiangong-memory.json）
+  const propGlobalToShared = createInboxProposal(
+    {
+      workspaceHash: wsHash,
+      targetKind: 'memory_global',
+      title: '全局改选写入仓库共享测试',
+      rationale: '用户决定共享给团队',
+      draftPayload: { category: 'pitfall', guidance: '写入仓库共享镜像' }
+    },
+    { dataDir, now: now + 1000 }
+  );
+  const resShared = applyInboxProposalDecision({
+    dataDir,
+    proposalId: propGlobalToShared.id,
+    decision: 'approved',
+    targetKind: 'memory_shared',
+    workspaceRoot: wsDir,
+    now: now + 1000
+  });
+  assert.equal(resShared.ok, true);
+  assert.equal(resShared.targetKind, 'memory_shared');
+  assert.equal(existsSync(join(wsDir, '.claude', 'tiangong-memory.json')), true);
+
+  // 4) memory_private -> 升级落盘为 memory_global（workspace_hash 置空）
+  const propPrivToGlobal = createInboxProposal(
+    {
+      workspaceHash: wsHash,
+      targetKind: 'memory_private',
+      title: '项目私有升格为全局记忆测试',
+      rationale: '跨仓通用经验',
+      draftPayload: { category: 'tooling', guidance: '全局生效指引' }
+    },
+    { dataDir, now: now + 2000 }
+  );
+  const resGlobal = applyInboxProposalDecision({
+    dataDir,
+    proposalId: propPrivToGlobal.id,
+    decision: 'approved',
+    targetKind: 'memory_global',
+    workspaceRoot: wsDir,
+    now: now + 2000
+  });
+  assert.equal(resGlobal.ok, true);
+  assert.equal(resGlobal.targetKind, 'memory_global');
+  const globalMems = listProjectMemories({ dataDir, scope: 'global' });
+  const savedGlobal = globalMems.find((m) => m.title === '项目私有升格为全局记忆测试');
+  assert.ok(savedGlobal);
+  assert.equal(savedGlobal.workspaceHash, '');
+
+  // 5) 非记忆类提案严禁覆盖为记忆类
+  const propChecklist = createInboxProposal(
+    {
+      workspaceHash: wsHash,
+      targetKind: 'checklist_item',
+      title: '不可覆写类型的检查项',
+      rationale: '测试非法覆盖拦截',
+      draftPayload: { heading: '常规检查', item: '核对边界条件' }
+    },
+    { dataDir, now: now + 3000 }
+  );
+  const badOverride = applyInboxProposalDecision({
+    dataDir,
+    proposalId: propChecklist.id,
+    decision: 'approved',
+    targetKind: 'memory_global',
+    workspaceRoot: wsDir,
+    now: now + 3000
+  });
+  assert.equal(badOverride.ok, false);
+  assert.equal(badOverride.reason, 'invalid_target_override');
+
+  // 6) memory_stack 改选为 memory_private / memory_global 时必须清零残留 stackTag
+  const propStackToPriv = createInboxProposal(
+    {
+      workspaceHash: wsHash,
+      targetKind: 'memory_stack',
+      title: '栈记忆降级为项目私有清零标签',
+      rationale: '测试 stackTag 清零',
+      draftPayload: { category: 'pitfall', stackTag: 'dotnet', guidance: '仅当前项目私有生效' }
+    },
+    { dataDir, now: now + 4000 }
+  );
+  const resStackToPriv = applyInboxProposalDecision({
+    dataDir,
+    proposalId: propStackToPriv.id,
+    decision: 'approved',
+    targetKind: 'memory_private',
+    workspaceRoot: wsDir,
+    now: now + 4000
+  });
+  assert.equal(resStackToPriv.ok, true);
+  const savedPrivClean = listProjectMemories({ dataDir, scope: 'project_private', workspaceHash: wsHash })
+    .find((m) => m.title === '栈记忆降级为项目私有清零标签');
+  assert.ok(savedPrivClean);
+  assert.equal(savedPrivClean.stackTag, '', '从 memory_stack 降级后不得残留 stackTag');
+
+  // 7) 跨工作区覆盖：原提案带 hashA，审批传 wsB，应落盘 hashB 且绝不污染 hashA 的 workspace-meta.json
+  const wsDirB = makeTempDir('tg-evo-scope-override-ws-b-');
+  const wsHashB = computeWorkspaceHash(wsDirB, { requireExists: true });
+  const propCrossWs = createInboxProposal(
+    {
+      workspaceHash: wsHash,
+      targetKind: 'memory_global',
+      title: '跨工作区定向落盘私有测试',
+      rationale: '测试显式 workspaceRoot 优先级与元信息隔离',
+      draftPayload: { category: 'pitfall', guidance: '应精确归属 wsDirB' }
+    },
+    { dataDir, now: now + 5000 }
+  );
+  const resCrossWs = applyInboxProposalDecision({
+    dataDir,
+    proposalId: propCrossWs.id,
+    decision: 'approved',
+    targetKind: 'memory_private',
+    workspaceRoot: wsDirB,
+    now: now + 5000
+  });
+  assert.equal(resCrossWs.ok, true);
+  assert.equal(
+    listProjectMemories({ dataDir, scope: 'project_private', workspaceHash: wsHashB }).some((m) => m.title === '跨工作区定向落盘私有测试'),
+    true
+  );
+  assert.equal(
+    listProjectMemories({ dataDir, scope: 'project_private', workspaceHash: wsHash }).some((m) => m.title === '跨工作区定向落盘私有测试'),
+    false
+  );
+  const normWsDirB = normalizeWorkspaceRoot(wsDirB, { collapseWorktree: true, requireExists: true });
+  assert.notEqual(readWorkspaceMeta(wsHash, { dataDir })?.workspaceRoot, normWsDirB, '不得污染原 hashA 的 workspace-meta');
+  assert.equal(readWorkspaceMeta(wsHashB, { dataDir })?.workspaceRoot, normWsDirB);
 });
