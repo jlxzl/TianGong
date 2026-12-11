@@ -31,6 +31,7 @@ import {
 import { appendEvent } from './events.mjs';
 import {
   EVOLUTION_SCHEMA_VERSION,
+  EVOLVE_SIGNAL_TYPES,
   INBOX_STATUSES,
   INBOX_TARGET_KINDS,
   MAX_INDEX_GUIDANCE_CHARS,
@@ -331,7 +332,7 @@ export function getWorkspaceMetaPath(workspaceHash, dataDir) {
  */
 export function recordWorkspaceMeta(
   workspaceHash,
-  { workspaceRoot = '', name = '', dataDir, now = Date.now() } = {}
+  { workspaceRoot = '', name = '', lastEvolveReviewMs, dataDir, now = Date.now() } = {}
 ) {
   try {
     const wsHash = String(workspaceHash ?? '').trim();
@@ -339,9 +340,10 @@ export function recordWorkspaceMeta(
     if (!wsHash || !cleanRoot || !isAbsolute(cleanRoot)) return false;
     const cleanName = String(name ?? '').trim() || basename(cleanRoot.replace(/[\\/]+$/, '')) || cleanRoot;
     const metaPath = getWorkspaceMetaPath(wsHash, dataDir);
-    const sig = `${cleanRoot}\0${cleanName}`;
+    const sigBase = `${cleanRoot}\0${cleanName}`;
+    const hasReviewUpdate = lastEvolveReviewMs !== undefined && lastEvolveReviewMs !== null;
     const cached = workspaceMetaWriteCache.get(metaPath);
-    if (cached && cached.sig === sig) {
+    if (cached && cached.sigBase === sigBase && !hasReviewUpdate) {
       try {
         const st = statSync(metaPath, { bigint: true });
         if (st.isFile() && st.size > 0n && `${st.mtimeNs}:${st.size}:${st.ino}` === cached.stamp) {
@@ -352,12 +354,18 @@ export function recordWorkspaceMeta(
       }
     }
 
+    // 未显式更新审阅时间时保留既有值，避免常规登记覆盖掉上次语义提炼审阅记录
+    const reviewMs = hasReviewUpdate
+      ? normalizeNowMs(lastEvolveReviewMs)
+      : Number(readWorkspaceMeta(wsHash, { dataDir })?.lastEvolveReviewMs || 0);
+
     const payload = {
       schemaVersion: EVOLUTION_SCHEMA_VERSION,
       workspaceHash: wsHash,
       workspaceRoot: cleanRoot,
       name: cleanName,
-      updatedMs: normalizeNowMs(now)
+      updatedMs: normalizeNowMs(now),
+      ...(reviewMs > 0 ? { lastEvolveReviewMs: reviewMs } : {})
     };
     atomicWriteFileSync(metaPath, JSON.stringify(payload, null, 2) + '\n');
     try {
@@ -367,7 +375,7 @@ export function recordWorkspaceMeta(
         const oldestKey = workspaceMetaWriteCache.keys().next().value;
         if (oldestKey !== undefined) workspaceMetaWriteCache.delete(oldestKey);
       }
-      workspaceMetaWriteCache.set(metaPath, { sig, stamp });
+      workspaceMetaWriteCache.set(metaPath, { sigBase, stamp });
     } catch {
       workspaceMetaWriteCache.delete(metaPath);
     }
@@ -412,7 +420,10 @@ export function readWorkspaceMeta(workspaceHash, { dataDir } = {}) {
       workspaceHash: effectiveHash,
       workspaceRoot: root,
       name: name || basename(root.replace(/[\\/]+$/, '')) || effectiveHash.slice(0, 8),
-      updatedMs: Number(parsed.updatedMs || 0)
+      updatedMs: Number(parsed.updatedMs || 0),
+      lastEvolveReviewMs: Number.isFinite(Number(parsed.lastEvolveReviewMs)) && Number(parsed.lastEvolveReviewMs) > 0
+        ? Math.trunc(Number(parsed.lastEvolveReviewMs))
+        : 0
     };
   } catch {
     return null;
@@ -1912,12 +1923,7 @@ const DETERMINISTIC_SIGNAL_TYPES = new Set([
   'inject_outcome',
   'escape_hatch'
 ]);
-const EVOLVE_SIGNAL_TYPES = new Set([
-  'cmd_fail',
-  'repeat_file_edit',
-  'gate_intercept',
-  'review_defect'
-]);
+const EVOLVE_SIGNAL_TYPE_SET = new Set(EVOLVE_SIGNAL_TYPES);
 
 function createEmptySignalsBreakdown() {
   return {
@@ -1979,7 +1985,7 @@ export function getEvolutionSummary({ dataDir, workspaceHash = '' } = {}) {
         signalsUnprocessed += cnt;
         if (DETERMINISTIC_SIGNAL_TYPES.has(sigType)) {
           signalsBreakdown.deterministicPending += cnt;
-        } else if (EVOLVE_SIGNAL_TYPES.has(sigType)) {
+        } else if (EVOLVE_SIGNAL_TYPE_SET.has(sigType)) {
           signalsBreakdown.evolvePending += cnt;
         }
         if (Object.prototype.hasOwnProperty.call(signalsBreakdown.byTypeUnprocessed, sigType)) {
@@ -2037,7 +2043,7 @@ export function rankWorkspacesByEvolvePending({ dataDir } = {}) {
     db = openEvolutionDb({ dataDir, readOnly: true });
     if (!db) return [];
 
-    const types = Array.from(EVOLVE_SIGNAL_TYPES);
+    const types = [...EVOLVE_SIGNAL_TYPES];
     const placeholders = types.map(() => '?').join(', ');
     const rows = db.prepare(`
       SELECT workspace_hash, COUNT(*) AS c, MAX(ts) AS last_ts
@@ -2058,6 +2064,60 @@ export function rankWorkspacesByEvolvePending({ dataDir } = {}) {
     return [];
   } finally {
     try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 列出仍缺工作区归属（workspace_hash 为空）的会话 ID（按最近信号时间降序，只读 Fail-Open）
+ */
+export function listConversationsMissingWorkspace({ dataDir, limit = 20 } = {}) {
+  let db = null;
+  try {
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return [];
+    const safeLimit = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Math.min(200, Math.trunc(Number(limit))) : 20;
+    const rows = db.prepare(`
+      SELECT conversation_id AS cid, MAX(ts) AS last_ts
+      FROM friction_signals
+      WHERE workspace_hash = '' AND conversation_id <> ''
+      GROUP BY conversation_id
+      ORDER BY last_ts DESC
+      LIMIT ?
+    `).all(safeLimit);
+    return rows.map((r) => String(r.cid || '').trim()).filter(Boolean);
+  } catch {
+    return [];
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 为缺失工作区归属的会话信号批量回填 workspace_hash（仅更新原本为空的行，遇独占锁跳过，Fail-Open）
+ * @param {Map<string,string>|Record<string,string>} mapping 会话 ID -> 工作区哈希
+ */
+export function backfillSignalWorkspaces(mapping, { dataDir, skipIfLocked = true, now = Date.now() } = {}) {
+  try {
+    const entries = mapping instanceof Map ? [...mapping.entries()] : Object.entries(mapping || {});
+    const clean = entries
+      .map(([cid, ws]) => [String(cid || '').trim(), String(ws || '').trim()])
+      .filter(([cid, ws]) => cid && ws);
+    if (clean.length === 0) return { skipped: false, updated: 0 };
+    if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
+      return { skipped: true, updated: 0, reason: 'exclusive_lock' };
+    }
+    if (!existsSync(getEvolutionDbPath(dataDir))) return { skipped: false, updated: 0 };
+    const updated = runWriteTransaction(dataDir, (db) => {
+      const stmt = db.prepare("UPDATE friction_signals SET workspace_hash = ? WHERE workspace_hash = '' AND conversation_id = ?");
+      let changed = 0;
+      for (const [cid, ws] of clean) {
+        changed += Number(stmt.run(ws, cid)?.changes || 0);
+      }
+      return changed;
+    });
+    return { skipped: false, updated };
+  } catch {
+    return { skipped: false, updated: 0 };
   }
 }
 

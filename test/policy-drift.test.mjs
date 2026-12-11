@@ -735,6 +735,8 @@ test('编码与跨平台脚本规范回归：ps1 保留 UTF-8 BOM、sh 无 BOM �
   assert.equal(evolveSkillText.includes('staleAnchorCount === 0'), true, 'skills/evolve/SKILL.md 应检查 staleAnchorCount === 0');
   assert.equal(evolveSkillText.includes('不执行任何文件写入'), true, 'skills/evolve/SKILL.md 必须明确只读子代理不执行任何文件写入');
   assert.equal(evolveSkillText.includes('由主会话将子代理返回的提案'), true, 'skills/evolve/SKILL.md 必须明确由主会话写临时 JSON 文件');
+  assert.equal(evolveSkillText.includes('review.command'), true, 'skills/evolve/SKILL.md 必须要求执行 scan 输出的审阅标记命令');
+  assert.equal(evolveSkillText.includes('不要执行第 4 步'), true, 'skills/evolve/SKILL.md 必须明确导入致命失败时不标记已审阅');
 
   for (const relPath of JSON_CONFIG_FILES) {
     const absPath = join(REPO_ROOT, ...relPath.split('/'));

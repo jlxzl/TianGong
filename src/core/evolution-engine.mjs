@@ -20,6 +20,8 @@ import { getAntigravityRoot, readQuotaSamples } from './antigravity-db.mjs';
 import { appendEvent } from './events.mjs';
 import {
   ANCHOR_MATCH_PREFIX_CHARS,
+  EVOLVE_CONVERSATION_TITLE_PREFIX,
+  EVOLVE_PROMPT_MARKER,
   INBOX_TARGET_KINDS,
   MAX_ANCHOR_SNIPPET_CHARS,
   MAX_FULL_GUIDANCE_CHARS,
@@ -1765,7 +1767,10 @@ function readPackageJsonDeps(absRoot) {
   }
 }
 
-function evaluateSingleMemoryAnchors(mem, absRoot, pkgDepsCache) {
+/**
+ * 评估单条记忆代码锚点是否失效（供防腐审计与 /evolve 扫描共用）
+ */
+export function evaluateSingleMemoryAnchors(mem, absRoot, pkgDepsCache) {
   const anchors = Array.isArray(mem.codeAnchors) ? mem.codeAnchors : [];
   if (anchors.length === 0) {
     return { stale: false, updatedAnchors: null, reasons: [] };
@@ -2902,104 +2907,6 @@ export function applyInboxProposalDecision({
 }
 
 // =============================================================================
-// 5. CLI / /evolve 只读扫描入口（D3）
-// =============================================================================
-
-/**
- * 只读扫描工作区近 N 天摩擦信号汇总与代码锚点健康度（绝不建库、绝不写库）
- */
-export function scanWorkspaceEvolution({
-  dataDir,
-  workspaceRoot,
-  sinceDays = 7,
-  now = Date.now()
-} = {}) {
-  const normRoot = normalizeWorkspaceRoot(workspaceRoot, { collapseWorktree: true, requireExists: true });
-  const wsHash = computeWorkspaceHash(normRoot, { requireExists: false });
-  const safeSinceDays = Number.isFinite(Number(sinceDays)) && Number(sinceDays) > 0
-    ? Number(sinceDays)
-    : 7;
-  const nowMs = normalizeNowMs(now);
-  const cutoffTs = nowMs - safeSinceDays * DAY_MS;
-  const resolvedDataDir = resolvePluginDataDir(dataDir);
-
-  let db = null;
-  try {
-    db = openEvolutionDb({ dataDir: resolvedDataDir, readOnly: true });
-    if (!db) {
-      return {
-        workspaceHash: wsHash,
-        workspaceRoot: normRoot,
-        sinceDays: safeSinceDays,
-        dbExists: false,
-        sessions: 0,
-        signals: [],
-        anchorsChecked: 0,
-        staleAnchors: [],
-        staleAnchorCount: 0
-      };
-    }
-
-    const sessionRow = db.prepare(`
-      SELECT COUNT(DISTINCT conversation_id) AS c
-      FROM friction_signals
-      WHERE workspace_hash = ? AND ts >= ? AND conversation_id <> ''
-    `).get(wsHash, cutoffTs);
-
-    const signalRows = db.prepare(`
-      SELECT signal_type AS type, fingerprint, COUNT(*) AS count, MAX(ts) AS lastTs
-      FROM friction_signals
-      WHERE workspace_hash = ? AND ts >= ?
-      GROUP BY signal_type, fingerprint
-      ORDER BY count DESC, lastTs DESC
-    `).all(wsHash, cutoffTs);
-
-    const memRows = db.prepare(`
-      SELECT id, title, code_anchors_json
-      FROM project_memories
-      WHERE workspace_hash = ? AND status = 'active'
-    `).all(wsHash);
-
-    let anchorsChecked = 0;
-    const staleAnchors = [];
-    const absRoot = resolve(normRoot);
-    const pkgDepsCache = { value: undefined };
-    for (const m of memRows) {
-      const anchors = safeParseJsonArray(m.code_anchors_json);
-      if (anchors.length === 0) continue;
-      anchorsChecked += anchors.length;
-      const evalRes = evaluateSingleMemoryAnchors({ codeAnchors: anchors }, absRoot, pkgDepsCache);
-      if (evalRes.stale) {
-        staleAnchors.push({
-          memoryId: Number(m.id),
-          title: String(m.title || ''),
-          reasons: evalRes.reasons
-        });
-      }
-    }
-
-    return {
-      workspaceHash: wsHash,
-      workspaceRoot: normRoot,
-      sinceDays: safeSinceDays,
-      dbExists: true,
-      sessions: Number(sessionRow?.c || 0),
-      signals: signalRows.map((r) => ({
-        type: String(r.type || ''),
-        count: Number(r.count || 0),
-        fingerprint: String(r.fingerprint || ''),
-        lastTs: Number(r.lastTs || 0)
-      })),
-      anchorsChecked,
-      staleAnchors,
-      staleAnchorCount: staleAnchors.length
-    };
-  } finally {
-    try { db?.close(); } catch { /* noop */ }
-  }
-}
-
-// =============================================================================
 // 6. 一键语义提炼（经本机 ConversationService 拉起隔离轻量 /evolve 会话）
 // =============================================================================
 
@@ -3041,7 +2948,7 @@ export function buildSemanticEvolvePrompt({
   const safeDays = Number.isFinite(Number(sinceDays)) && Number(sinceDays) > 0 ? Math.trunc(Number(sinceDays)) : 7;
 
   return [
-    '请对目标工作区执行一次天工主动演进语义提炼（/evolve），仅将提炼出的高置信提案写入天工演进收件箱，严禁直接修改任何源码、规则、技能或仓库文件。',
+    `请对目标工作区执行一次${EVOLVE_PROMPT_MARKER}（/evolve），仅将提炼出的高置信提案写入天工演进收件箱，严禁直接修改任何源码、规则、技能或仓库文件。`,
     '',
     '【必读协议（HTTP CreateConversation 不会自动展开斜杠技能，首步必须 read_file）】',
     `- ${resolvedSkill}`,
@@ -3049,12 +2956,16 @@ export function buildSemanticEvolvePrompt({
     '【本次提炼参数】',
     `- 目标工作区路径：${normWs}`,
     `- 扫描命令：node "${resolvedCli}" scan --workspace "${normWs}" --since-days ${safeDays} --json`,
+    `- 取证命令：node "${resolvedCli}" evidence --workspace "${normWs}" --since-days ${safeDays} --cluster "<聚类键>" --json`,
     `- 导入命令：node "${resolvedCli}" import-proposals --workspace "${normWs}" --file "<系统临时JSON路径>" --json`,
+    '- 审阅标记命令：scan 输出中 review.command 字段给出的完整命令（原样执行，不要改参数）',
     '',
     '【执行纪律】',
-    '- 严格按协议四步执行：scan 获取高摩擦指纹锚点 -> 派只读子代理（TypeName: "research", Model: "flash"）按锚点抽查并仅返回纯 JSON 数组 -> 写入 UTF-8 无 BOM 临时 JSON 并调用 import-proposals 导入演进收件箱。',
-    '- 剔除一次性网络抖动、环境故障与低置信猜测；若近期无值得沉淀的候选，直接如实汇报并结束，不硬凑提案。',
-    '- 完成后简要列出新增/累加提案标题与类型并结束，无需等待人工确认。'
+    '- 按协议五步执行：scan 读取主题聚类与已覆盖清单 -> 按主题分组派 1 至 3 个只读子代理（TypeName: "research", Model: "flash"）并行核实 -> 汇总提案写入 UTF-8 无 BOM 临时 JSON 并 import-proposals -> 执行 review.command 标记本轮已审阅线索 -> 汇报。',
+    '- scan 已给出命令、报错样本、涉及会话与已修复示例；子代理只用取证命令与 transcript 定点核实，不要自行查库、阅读天工源码或用内联 node -e 写脚本。',
+    '- 每个聚类都要给出处置结论（采纳为提案 / 并入其他提案 / 剔除并说明理由）；所有达标主题全部提炼，不设条数上限，也不硬凑。',
+    '- 剔除一次性网络抖动、环境故障、开发迭代中的正常测试失败与低置信猜测；与 coverage 已覆盖清单重复的主题不再提炼。',
+    '- 完成后列出新增提案标题与类型，并附聚类处置统计（采纳/并入/剔除数量），无需等待人工确认。'
   ].join('\n');
 }
 
@@ -3129,6 +3040,14 @@ async function callLocalConversationService(origin, csrfToken, method, body, {
 export function resetSemanticEvolveLaunchState() {
   semanticEvolveLaunchingWorkspaces.clear();
   recentSemanticEvolveLaunches.clear();
+}
+
+/**
+ * 读取本进程内指定工作区最近一次拉起语义提炼的时间（未拉起过返回 0，供目标工作区轮转）
+ */
+export function getRecentSemanticEvolveLaunchMs(workspaceHash) {
+  const rec = recentSemanticEvolveLaunches.get(String(workspaceHash || '').trim());
+  return Number(rec?.startedAt || 0);
 }
 
 /**
@@ -3355,7 +3274,7 @@ export async function triggerSemanticEvolveSession({
       sinceDays
     });
     const createBody = {
-      title: `天工语义提炼：${wsLabel}`,
+      title: `${EVOLVE_CONVERSATION_TITLE_PREFIX}${wsLabel}`,
       model: 'flash',
       tags: [EVOLVE_CONVERSATION_TAG, wsTag],
       prompt: [{ text: promptText }]

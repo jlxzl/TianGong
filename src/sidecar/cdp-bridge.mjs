@@ -30,9 +30,11 @@ import {
   applyInboxProposalDecision,
   auditMemoryAnchors,
   formatDeterministicMiningSummary,
+  getRecentSemanticEvolveLaunchMs,
   runDeterministicMining,
   triggerSemanticEvolveSession
 } from '../core/evolution-engine.mjs';
+import { orderSemanticEvolveCandidates } from '../core/evolution-scan.mjs';
 import {
   checkExclusiveLockSkip,
   getEvolutionSummary,
@@ -139,7 +141,7 @@ import {
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.22.2';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '0.22.3';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -1062,7 +1064,10 @@ export function createCdpBridge(options = {}) {
         byHash.set(item.workspaceHash, item);
       }
     }
-    const ranked = rankWorkspacesByEvolvePending({ dataDir });
+    const ranked = orderSemanticEvolveCandidates(
+      rankWorkspacesByEvolvePending({ dataDir }).filter((r) => byHash.has(r.workspaceHash)),
+      { getLastLaunchMs: getRecentSemanticEvolveLaunchMs }
+    );
     for (const r of ranked) {
       const match = byHash.get(r.workspaceHash);
       if (match) {

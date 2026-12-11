@@ -17,6 +17,22 @@ export const SIGNAL_TYPES = Object.freeze([
   'user_correction'
 ]);
 
+/**
+ * 需经 /evolve 语义提炼审阅消化的原始摩擦信号类型（确定性挖掘不会消费）
+ */
+export const EVOLVE_SIGNAL_TYPES = Object.freeze([
+  'cmd_fail',
+  'repeat_file_edit',
+  'gate_intercept',
+  'review_defect'
+]);
+
+/**
+ * 一键语义提炼会话的标题前缀与首条提示词特征串（采集器据此排除提炼会话自身产生的摩擦）
+ */
+export const EVOLVE_CONVERSATION_TITLE_PREFIX = '天工语义提炼：';
+export const EVOLVE_PROMPT_MARKER = '天工主动演进语义提炼';
+
 export const MEMORY_SCOPES = Object.freeze([
   'project_private',
   'project_shared',

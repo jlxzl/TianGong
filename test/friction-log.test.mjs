@@ -32,10 +32,12 @@ import {
   acquireExclusiveLock,
   getEvolutionDbPath,
   getPendingOffsetPath,
+  insertFrictionSignals,
   listProjectMemories,
   openEvolutionDb,
   readMemoryIndex,
   rebuildMemoryIndex,
+  recordWorkspaceMeta,
   releaseExclusiveLock,
   upsertProjectMemory
 } from '../src/core/evolution-store.mjs';
@@ -47,6 +49,7 @@ import {
   isSameCommandTarget
 } from '../src/core/friction-collector.mjs';
 import { computeErrorFingerprint } from '../src/core/error-fingerprint.mjs';
+import { workspaceHash as computeWorkspaceHash } from '../src/core/workspace-key.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const tempDirs = [];
@@ -834,4 +837,227 @@ test('friction-collector: 新版后台任务输出不误报 cmd_fail，多行测
     sigs[0].payload.errorSummary.includes('AssertionError') && !sigs[0].payload.errorSummary.includes('npm notice'),
     'errorSummary 应聚焦到真实报错内容而非前导 npm notice'
   );
+});
+
+// =============================================================================
+// 6. 噪声降噪、提炼会话排除与缺失工作区回填
+// =============================================================================
+
+test('friction-collector: 钩子拦截与错配工具输出不计 cmd_fail，会话产物路径不计反复编辑', () => {
+  assert.equal(
+    extractCommandOutcome('Encountered error in step execution: tool call denied by pre-tool hook: 【天工日常代码审查门禁】').kind,
+    'neutral'
+  );
+  assert.equal(
+    extractCommandOutcome('Partial read (lines 1-200 of 400).\n1: Command exited with code 1.\n2: Error: boom').kind,
+    'neutral',
+    'read_file 正文中恰好含命令结果字样时不得判为失败'
+  );
+  assert.equal(
+    extractCommandOutcome('Showing lines 1-20 of 50\n12: Command exited with code 0.').kind,
+    'neutral',
+    '错配输出也不得被当成成功修复'
+  );
+  assert.equal(extractCommandOutcome('Command exited with code 1.\nCommand output:\nError: boom').kind, 'fail');
+
+  const state = {
+    offset: 0,
+    lastMtimeMs: 0,
+    lastSeenMs: 0,
+    workspaceHash: '',
+    pendingToolCalls: [],
+    lastCommand: null,
+    recentFailedCmds: [],
+    editCounts: {},
+    emittedRepeats: []
+  };
+  const now = Date.parse('2026-12-11T08:00:00Z');
+  const planPath = 'C:/Users/u/.gemini/antigravity/brain/conv-x/.system_generated/swarm/plan.json';
+  const sigs = extractTranscriptFrictionSignals(
+    [
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 10_000).toISOString(),
+        tool_calls: [1, 2, 3, 4, 5].map(() => ({ name: 'write_file', args: { Path: planPath } }))
+      },
+      {
+        type: 'PLANNER_RESPONSE',
+        created_at: new Date(now - 9_000).toISOString(),
+        tool_calls: [{ name: 'run_command', args: { CommandLine: '"git commit -m x"' } }]
+      },
+      {
+        type: 'GENERIC',
+        created_at: new Date(now - 8_000).toISOString(),
+        content: 'Encountered error in step execution: tool call denied by pre-tool hook: 拦截直接 git commit'
+      }
+    ],
+    state,
+    { conversationId: 'conv-x', workspaceHash: 'ws-x', now }
+  );
+  assert.deepEqual(sigs, [], '会话产物反复编辑与钩子拦截均不应产生信号');
+});
+
+test('friction-collector: 一键提炼会话及其子代理的摩擦与门禁事件不回流为项目线索', () => {
+  const dataDir = makeTempDir('tg-fc-evo-data-');
+  const appDataDir = makeTempDir('tg-fc-evo-app-');
+  const now = Date.parse('2026-12-11T09:00:00Z');
+  const mainId = 'aaaaaaaa-1111-2222-3333-444444444444';
+  const subId = 'bbbbbbbb-1111-2222-3333-444444444444';
+  const normalId = 'cccccccc-1111-2222-3333-444444444444';
+  const failSteps = (base) => [
+    {
+      type: 'PLANNER_RESPONSE',
+      created_at: new Date(base).toISOString(),
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"node -e \\"[x]\\""' } }]
+    },
+    {
+      type: 'GENERIC',
+      created_at: new Date(base + 1000).toISOString(),
+      content: "Command exited with code 1.\nCommand output:\nParserError: Missing type name after '['."
+    }
+  ];
+
+  writeTranscriptLines(appDataDir, mainId, [
+    { type: 'USER_INPUT', created_at: new Date(now - 60_000).toISOString(), content: '<USER_REQUEST>\n请对目标工作区执行一次天工主动演进语义提炼（/evolve）\n</USER_REQUEST>' },
+    ...failSteps(now - 50_000)
+  ]);
+  writeTranscriptLines(appDataDir, subId, [
+    { type: 'SYSTEM_MESSAGE', created_at: new Date(now - 40_000).toISOString(), content: `[Message] timestamp=x sender=${mainId} priority=MESSAGE_PRIORITY_HIGH content=请只读核实` },
+    ...failSteps(now - 30_000)
+  ]);
+  writeTranscriptLines(appDataDir, normalId, [
+    { type: 'USER_INPUT', created_at: new Date(now - 20_000).toISOString(), content: '修一下构建' },
+    ...failSteps(now - 15_000)
+  ]);
+  appendEvent(
+    { id: 'ev-evo-sub', ts: now - 25_000, event: 'PreToolUse', rule: 'safety_fence_fs', action: 'deny', conversationId: subId, target: 'Remove-Item', reason: '拦截' },
+    { dataDir }
+  );
+
+  const res = collectFrictionSignalsOnce({
+    dataDir,
+    appDataDir,
+    now,
+    workspaceByConversation: { [mainId]: 'ws-e', [subId]: 'ws-e', [normalId]: 'ws-e' }
+  });
+  assert.equal(res.signalsByType.cmd_fail, 1, '仅普通会话的失败命令计入');
+  assert.equal(res.signalsByType.gate_intercept, 0, '提炼子代理的门禁拦截不计入');
+
+  const db = openEvolutionDb({ dataDir, readOnly: true });
+  try {
+    const convs = db.prepare('SELECT DISTINCT conversation_id AS c FROM friction_signals').all().map((r) => r.c);
+    assert.deepEqual(convs, [normalId]);
+  } finally {
+    db.close();
+  }
+  const state = JSON.parse(readFileSync(getFrictionCollectorStatePath(dataDir), 'utf8'));
+  assert.equal(state.sessions[mainId].evolveExcluded, true);
+  assert.equal(state.sessions[subId].evolveExcluded, true);
+  assert.equal(state.sessions[normalId].evolveExcluded, false);
+});
+
+test('friction-collector: 缺失工作区归属的历史信号按 transcript 工作目录回填，失败会话限频重试', () => {
+  const dataDir = makeTempDir('tg-fc-bf-data-');
+  const appDataDir = makeTempDir('tg-fc-bf-app-');
+  const wsRoot = makeTempDir('tg-fc-bf-ws-');
+  const wsHash = computeWorkspaceHash(wsRoot);
+  const now = Date.parse('2026-12-11T10:00:00Z');
+  const convKnown = 'dddddddd-1111-2222-3333-444444444444';
+  const convUnknown = 'eeeeeeee-1111-2222-3333-444444444444';
+
+  recordWorkspaceMeta(wsHash, { workspaceRoot: wsRoot, dataDir, now });
+  insertFrictionSignals([
+    { uid: 'bf-1', ts: now - 3 * 24 * 3600_000, workspaceHash: '', conversationId: convKnown, signalType: 'gate_intercept', target: 'daily_review_before_commit', fingerprint: 'daily_review_before_commit' },
+    { uid: 'bf-2', ts: now - 3 * 24 * 3600_000, workspaceHash: '', conversationId: convUnknown, signalType: 'gate_intercept', target: 'cold_start_breaker', fingerprint: 'cold_start_breaker' }
+  ], { dataDir, now });
+
+  const transcriptPath = writeTranscriptLines(appDataDir, convKnown, [
+    { type: 'USER_INPUT', created_at: new Date(now - 4 * 24 * 3600_000).toISOString(), content: 'hi' },
+    {
+      type: 'PLANNER_RESPONSE',
+      created_at: new Date(now - 4 * 24 * 3600_000).toISOString(),
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"git status"', Cwd: `"${join(wsRoot, 'src').replace(/\\/g, '/')}"` } }]
+    }
+  ]);
+  const oldTime = new Date(now - 4 * 24 * 3600_000);
+  utimesSync(transcriptPath, oldTime, oldTime);
+
+  const res = collectFrictionSignalsOnce({ dataDir, appDataDir, now });
+  assert.equal(res.backfilledWorkspaceSignals, 1);
+  const db = openEvolutionDb({ dataDir, readOnly: true });
+  try {
+    const rows = new Map(db.prepare('SELECT uid, workspace_hash FROM friction_signals').all().map((r) => [r.uid, r.workspace_hash]));
+    assert.equal(rows.get('bf-1'), wsHash, '子目录工作目录应归属到已登记的工作区根');
+    assert.equal(rows.get('bf-2'), '', '无法推断的会话保持为空');
+  } finally {
+    db.close();
+  }
+  const state = JSON.parse(readFileSync(getFrictionCollectorStatePath(dataDir), 'utf8'));
+  assert.ok(state.wsBackfillTried[convUnknown] > 0);
+
+  const res2 = collectFrictionSignalsOnce({ dataDir, appDataDir, now: now + 60_000 });
+  assert.equal(res2.backfilledWorkspaceSignals, 0, '6 小时内不重复尝试已失败的会话');
+});
+
+test('friction-collector: 回填不被最近 20 个不可解析会话饿死；首条消息超长的提炼子代理与窗口外提炼会话的门禁事件仍被排除', () => {
+  const dataDir = makeTempDir('tg-fc-bf2-data-');
+  const appDataDir = makeTempDir('tg-fc-bf2-app-');
+  const wsRoot = makeTempDir('tg-fc-bf2-ws-');
+  const wsHash = computeWorkspaceHash(wsRoot);
+  const now = Date.parse('2026-12-11T11:00:00Z');
+  const uuid = (n) => `${String(n).padStart(8, '0')}-aaaa-bbbb-cccc-dddddddddddd`;
+
+  // 1) 20 个较新的无 transcript 会话 + 1 个较旧但可解析的会话
+  recordWorkspaceMeta(wsHash, { workspaceRoot: wsRoot, dataDir, now });
+  const rows = [];
+  for (let i = 1; i <= 20; i += 1) {
+    rows.push({ uid: `nb-${i}`, ts: now - i * 60_000, workspaceHash: '', conversationId: uuid(i), signalType: 'gate_intercept', target: 'r', fingerprint: 'r' });
+  }
+  const oldConv = uuid(99);
+  rows.push({ uid: 'nb-old', ts: now - 2 * 24 * 3600_000, workspaceHash: '', conversationId: oldConv, signalType: 'gate_intercept', target: 'r', fingerprint: 'r' });
+  insertFrictionSignals(rows, { dataDir, now });
+  const oldTranscript = writeTranscriptLines(appDataDir, oldConv, [
+    {
+      type: 'PLANNER_RESPONSE',
+      created_at: new Date(now - 2 * 24 * 3600_000).toISOString(),
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"git status"', Cwd: `"${wsRoot.replace(/\\/g, '/')}"` } }]
+    }
+  ]);
+  const old = new Date(now - 2 * 24 * 3600_000);
+  utimesSync(oldTranscript, old, old);
+
+  // 2) 首条 SYSTEM_MESSAGE 超过 64KB 的提炼子代理 + mtime 在窗口外的提炼主会话（仅产生门禁事件）
+  const mainId = 'ffffffff-1111-2222-3333-444444444444';
+  const subId = 'ffffffff-5555-6666-7777-888888888888';
+  const mainTranscript = writeTranscriptLines(appDataDir, mainId, [
+    { type: 'USER_INPUT', created_at: new Date(now - 3 * 24 * 3600_000).toISOString(), content: '请对目标工作区执行一次天工主动演进语义提炼（/evolve）' }
+  ]);
+  utimesSync(mainTranscript, old, old);
+  writeTranscriptLines(appDataDir, subId, [
+    { type: 'SYSTEM_MESSAGE', created_at: new Date(now - 30_000).toISOString(), content: `[Message] timestamp=x sender=${mainId} priority=HIGH content=${'聚类'.repeat(40_000)}` },
+    {
+      type: 'PLANNER_RESPONSE',
+      created_at: new Date(now - 20_000).toISOString(),
+      tool_calls: [{ name: 'run_command', args: { CommandLine: '"node -e \\"[x]\\""' } }]
+    },
+    { type: 'GENERIC', created_at: new Date(now - 19_000).toISOString(), content: "Command exited with code 1.\nParserError: Missing type name after '['." }
+  ]);
+  appendEvent(
+    { id: 'ev-evo-main', ts: now - 10_000, event: 'PreToolUse', rule: 'safety_fence_fs', action: 'deny', conversationId: mainId, target: 'x', reason: 'y' },
+    { dataDir }
+  );
+
+  const run1 = collectFrictionSignalsOnce({ dataDir, appDataDir, now, workspaceByConversation: { [subId]: wsHash } });
+  assert.equal(run1.signalsByType.cmd_fail, 0, '首条消息超长的提炼子代理仍应被识别并排除');
+  assert.equal(run1.signalsByType.gate_intercept, 0, '窗口外提炼会话的门禁事件也应被排除');
+  assert.equal(run1.backfilledWorkspaceSignals, 0, '首轮只尝试最近 20 个不可解析会话');
+
+  const run2 = collectFrictionSignalsOnce({ dataDir, appDataDir, now: now + 60_000 });
+  assert.equal(run2.backfilledWorkspaceSignals, 1, '冷却中的会话跳过后，第 21 个可解析会话得以回填');
+  const db = openEvolutionDb({ dataDir, readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT workspace_hash AS w FROM friction_signals WHERE uid = 'nb-old'").get().w, wsHash);
+  } finally {
+    db.close();
+  }
 });

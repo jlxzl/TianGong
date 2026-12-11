@@ -36,6 +36,7 @@ import {
   applyInboxProposalDecision,
   auditMemoryAnchors,
   buildSemanticEvolvePrompt,
+  getRecentSemanticEvolveLaunchMs,
   formatDeterministicMiningSummary,
   resetSemanticEvolveLaunchState,
   runDeterministicMining,
@@ -1473,6 +1474,12 @@ test('triggerSemanticEvolveSession: 正常拉起 flash 隔离会话、运行中�
   const promptText = createCall.body.prompt?.[0]?.text || '';
   assert.match(promptText, /skills\/evolve\/SKILL\.md/);
   assert.match(promptText, /dist\/evolution-cli\.mjs/);
+  assert.match(promptText, /天工主动演进语义提炼/);
+  assert.match(promptText, / evidence --workspace ".+" --since-days 7 --cluster "<聚类键>" --json/);
+  assert.match(promptText, /review\.command/);
+  assert.equal(createCall.body.title, '天工语义提炼：DemoRepo');
+  assert.equal(getRecentSemanticEvolveLaunchMs(launchRes.workspaceHash), now, '拉起时间供目标工作区轮转使用');
+  assert.equal(getRecentSemanticEvolveLaunchMs('ws-never-launched'), 0);
 
   // 5) 已有 RUN_STATE_RUNNING 同工作区会话时防重入，不再调用 CreateConversation
   runningConvs = [{ id: 'conv-evolve-12345678', state: { runState: 'RUN_STATE_RUNNING' } }];

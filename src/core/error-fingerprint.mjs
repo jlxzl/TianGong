@@ -270,3 +270,74 @@ export function computeErrorFingerprint(rawText) {
     return '';
   }
 }
+
+// =============================================================================
+// 报错类别粗聚类：把同一根因、但因代码行/路径不同而拆散的指纹归并为同一主题
+// =============================================================================
+
+/**
+ * 不代表真实命令失败的采集噪声类别（扫描时不作为提炼主题呈现）
+ */
+export const NOISE_ERROR_CATEGORIES = Object.freeze([
+  'noise_background',
+  'noise_misattributed_output',
+  'noise_hook_denied'
+]);
+
+/**
+ * 由外层 Shell 引起、与被调用程序无关的类别（聚类时不区分程序名）
+ */
+export const SHELL_LEVEL_ERROR_CATEGORIES = Object.freeze(['pwsh_parser_error']);
+
+const NOISE_CATEGORY_SET = new Set(NOISE_ERROR_CATEGORIES);
+
+// 仅匹配输出开头的噪声特征（剥离外层命令包装后判断）
+const HEAD_NOISE_RULES = [
+  ['noise_background', /^(?:tool is running as a background task|command running in background|started background command|background command id)/i],
+  ['noise_misattributed_output', /^(?:showing lines \d+(?:\s*-\s*\d+)? of \d+|partial read \(lines \d+|\d{1,6}:\s)/i]
+];
+
+// 按优先级排列：先识别 Shell 层与模块解析问题，再识别通用失败形态
+const ERROR_CATEGORY_RULES = [
+  ['noise_hook_denied', /tool call denied by pre-tool hook/i],
+  ['pwsh_parser_error', /\bparsererror\b|in expression or statement|missing type name after '\['|the string is missing the terminator|missing closing '[)}\]]'/i],
+  ['module_not_found', /err_module_not_found|cannot find module|cannot find package|modulenotfounderror|no module named/i],
+  ['test_failure', /(?:^|\s)[\u2716\u00d7]\s|failing tests|not ok \d+|assertionerror/i],
+  ['inline_script_syntax', /\[eval\d*\]|file "<string>", line|syntaxerror\b/i],
+  ['regex_parse_error', /regex parse error|invalid regular expression|unterminated character class|unclosed group/i],
+  ['unknown_cli_option', /unknown (?:option|command|argument|flag|subcommand)|unknown --cli command|unrecognized (?:option|argument|arguments|command)|invalid option|unexpected argument|未知参数|未知子命令/i],
+  ['path_not_found', /\benoent\b|no such file or directory|系统找不到指定的(?:路径|文件)|os error [23]\b|cannot find path|file does not exist|could not find (?:a part of )?the path/i],
+  ['permission_denied', /\beacces\b|\beperm\b|access is denied|拒绝访问|permission denied/i],
+  ['build_error', /\berror ts\d{4,5}\b|\berror cs\d{4,5}\b|build failed/i],
+  ['runtime_error', /\btypeerror\b|\breferenceerror\b|\brangeerror\b|nullreferenceexception|invalidoperationexception/i],
+  ['network_error', /econnrefused|enotfound|etimedout|econnreset|could not resolve host|network error|socket hang up/i],
+  ['timeout', /timed out|timeout of \d+ms|超时/i],
+  ['git_error', /(?:^|\s)fatal:|error: pathspec|not a git repository|merge conflict/i]
+];
+
+/**
+ * 将命令失败文本粗分为稳定的报错类别（未命中任何规则返回 'other'）
+ */
+export function classifyErrorCategory(rawText) {
+  try {
+    const source = stripAnsiAndControl(coerceToText(rawText)).trim();
+    if (!source) return 'other';
+    const head = source.replace(CMD_OUTPUT_WRAPPER_PREFIX_RE, '').trim();
+    for (const [category, re] of HEAD_NOISE_RULES) {
+      if (re.test(head)) return category;
+    }
+    for (const [category, re] of ERROR_CATEGORY_RULES) {
+      if (re.test(source)) return category;
+    }
+    return 'other';
+  } catch {
+    return 'other';
+  }
+}
+
+/**
+ * 判断报错类别是否属于采集噪声
+ */
+export function isNoiseErrorCategory(category) {
+  return NOISE_CATEGORY_SET.has(String(category || ''));
+}

@@ -78,7 +78,8 @@ test('evolution-cli scan: 未建库时严格只读零创建；有数据时准确
   assert.equal(emptyScan.json.workspaceHash, wsHash);
   assert.equal(emptyScan.json.sinceDays, 7);
   assert.equal(emptyScan.json.sessions, 0);
-  assert.deepEqual(emptyScan.json.signals, []);
+  assert.deepEqual(emptyScan.json.clusters, []);
+  assert.equal(emptyScan.json.review, null);
   assert.equal(emptyScan.json.anchorsChecked, 0);
   assert.equal(emptyScan.json.staleAnchorCount, 0);
   assert.deepEqual(emptyScan.json.staleAnchors, []);
@@ -135,13 +136,17 @@ test('evolution-cli scan: 未建库时严格只读零创建；有数据时准确
   );
   assert.equal(populatedScan.exitCode, 0);
   assert.equal(populatedScan.json.sessions, 2);
-  assert.equal(populatedScan.json.signals.length, 1);
-  assert.deepEqual(populatedScan.json.signals[0], {
-    type: 'cmd_fail',
-    count: 2,
-    fingerprint: 'fp-err-1',
-    lastTs: now - 1 * dayMs
-  });
+  assert.equal(populatedScan.json.clusters.length, 1);
+  assert.equal(populatedScan.json.clusters[0].key, 'cmd_fail:npm:fp:fp-err-1');
+  assert.equal(populatedScan.json.clusters[0].count, 2);
+  assert.equal(populatedScan.json.clusters[0].sessions, 2);
+  assert.equal(populatedScan.json.totals.expiredSignals, 1);
+  assert.match(populatedScan.json.review.command, /mark-reviewed --workspace ".+" --until-id \d+ --cutoff-ts \d+ --data-dir ".+" --json$/);
+  assert.match(populatedScan.json.evidenceCommand, /evidence --workspace ".+" --since-days 7 --cluster "<聚类键>" --data-dir ".+" --json$/);
+  assert.ok(
+    populatedScan.stdout.split('\n').every((line) => Buffer.byteLength(line, 'utf8') < 8192),
+    'scan 输出必须逐行可读，不产生超长单行'
+  );
   assert.equal(populatedScan.json.anchorsChecked, 1);
   assert.equal(populatedScan.json.staleAnchorCount, 1);
   assert.equal(populatedScan.json.staleAnchors.length, 1);
@@ -152,6 +157,72 @@ test('evolution-cli scan: 未建库时严格只读零创建；有数据时准确
     1,
     'scan 只读模式不得把 active 记忆改为 stale'
   );
+
+  // 3) evidence：未知聚类返回退出码 1 与可用键；已知聚类返回 0（无 transcript 时如实标注）
+  const appDataDir = makeTempDir('tg-cli-scan-app-');
+  const evMissing = await execCliCapture(
+    ['evidence', '--workspace', wsRoot, '--cluster', 'cmd_fail:none', '--data-dir', dataDir, '--app-data-dir', appDataDir, '--json'],
+    { now }
+  );
+  assert.equal(evMissing.exitCode, 1);
+  assert.ok(evMissing.json.availableKeys.includes('cmd_fail:npm:fp:fp-err-1'));
+  const evFound = await execCliCapture(
+    ['evidence', '--workspace', wsRoot, '--cluster', 'cmd_fail:npm:fp:fp-err-1', '--limit', '1', '--data-dir', dataDir, '--app-data-dir', appDataDir, '--json'],
+    { now }
+  );
+  assert.equal(evFound.exitCode, 0);
+  assert.equal(evFound.json.items.length, 1);
+  assert.equal(evFound.json.items[0].transcriptFound, false);
+
+  // 4) mark-reviewed：缺参数报错；原样执行审阅参数后窗口内与过期线索均被消费，重新扫描为空
+  const markMissing = await execCliCapture(
+    ['mark-reviewed', '--workspace', wsRoot, '--data-dir', dataDir, '--json'],
+    { now }
+  );
+  assert.equal(markMissing.exitCode, 1);
+  assert.match(markMissing.json.error, /until-id/);
+  assert.match(populatedScan.json.review.command, /--data-dir "/, '显式 --data-dir 时审阅命令必须透传同一数据目录');
+  assert.match(populatedScan.json.evidenceCommand, /--data-dir "/);
+  const markBadCutoff = await execCliCapture(
+    ['mark-reviewed', '--workspace', wsRoot, '--until-id', '1', '--cutoff-ts', '0', '--data-dir', dataDir, '--json'],
+    { now }
+  );
+  assert.equal(markBadCutoff.exitCode, 1);
+  assert.match(markBadCutoff.json.error, /cutoff-ts/);
+  const lockHeld = acquireExclusiveLock({ dataDir, pid: process.pid, now });
+  try {
+    const markLocked = await execCliCapture(
+      [
+        'mark-reviewed', '--workspace', wsRoot,
+        '--until-id', String(populatedScan.json.review.untilId),
+        '--cutoff-ts', String(populatedScan.json.review.cutoffTs),
+        '--data-dir', dataDir, '--json'
+      ],
+      { now }
+    );
+    assert.equal(markLocked.exitCode, 1, '已有独占锁时 mark-reviewed 必须失败且不改库');
+  } finally {
+    releaseExclusiveLock(lockHeld);
+  }
+  const markRes = await execCliCapture(
+    [
+      'mark-reviewed', '--workspace', wsRoot,
+      '--until-id', String(populatedScan.json.review.untilId),
+      '--cutoff-ts', String(populatedScan.json.review.cutoffTs),
+      '--data-dir', dataDir, '--json'
+    ],
+    { now: now + 1000 }
+  );
+  assert.equal(markRes.exitCode, 0);
+  assert.equal(markRes.json.marked, 3);
+  assert.equal(isExclusiveLockActive({ dataDir, now: now + 1000 }).active, false, '标记完成后必须释放独占锁');
+  const afterScan = await execCliCapture(
+    ['scan', '--workspace', wsRoot, '--data-dir', dataDir, '--json'],
+    { now: now + 2000 }
+  );
+  assert.deepEqual(afterScan.json.clusters, []);
+  assert.equal(afterScan.json.totals.pendingSignals, 0);
+  assert.ok(afterScan.json.lastReviewAt);
 });
 
 test('evolution-cli import-proposals: 全接受(0)/重复去重/部分接受(2)/全拒绝或锁冲突(1)/list与status', async () => {

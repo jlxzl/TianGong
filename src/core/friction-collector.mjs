@@ -26,15 +26,23 @@ import {
 } from './antigravity-db.mjs';
 import {
   ERROR_SIGNAL_RE,
+  classifyErrorCategory,
   computeErrorFingerprint,
   extractErrorFocusText,
   normalizeErrorText
 } from './error-fingerprint.mjs';
 import { getEventsPath } from './events.mjs';
 import {
+  EVOLVE_CONVERSATION_TITLE_PREFIX,
+  EVOLVE_PROMPT_MARKER
+} from './evolution-contract.mjs';
+import {
+  backfillSignalWorkspaces,
   checkExclusiveLockSkip,
   consumeMemoryFeedbackSignals,
   insertFrictionSignals,
+  listConversationsMissingWorkspace,
+  listRecordedWorkspaceMetas,
   mergePendingSignalsFile
 } from './evolution-store.mjs';
 import {
@@ -59,6 +67,14 @@ const FAILED_CMD_TTL_MS = 2 * 3600 * 1000;
 const MAX_PENDING_TOOL_CALLS = 32;
 const MAX_RECENT_FAILED_CMDS = 16;
 const MAX_EDIT_TRACKED_FILES = 120;
+const TRANSCRIPT_HEAD_BYTES = 64 * 1024;
+const BACKFILL_SCAN_BYTES = 2 * 1024 * 1024;
+const BACKFILL_BATCH = 20;
+const BACKFILL_LIST_LIMIT = 200;
+const BACKFILL_RETRY_MS = 6 * 3600 * 1000;
+const BACKFILL_TRIED_TTL_MS = 7 * 24 * 3600 * 1000;
+const MAX_BACKFILL_TRIED = 200;
+const GIT_ROOT_MAX_DEPTH = 12;
 
 const COMMAND_TOOLS = new Set([
   'run_command',
@@ -89,6 +105,7 @@ const BATCH_EDIT_TOOLS = new Set([
 ]);
 
 const COMMAND_EXIT_CODE_RE = /Command exited with code (\d+)/i;
+const COMMAND_EXIT_CODE_HEAD_RE = /^Command exited with code \d+/i;
 const COMMAND_BACKGROUND_RE = /^(?:Command running in background|Started background command|Background command ID|Tool is running as a background task)/i;
 const ESCAPE_TAG_RE = /(?:^|[^a-z0-9_-])(#(?:skip-[a-z0-9-]+|force|allow-danger|allow-3p|continue|memory-stale))(?![a-z0-9_-])/i;
 const HEADER_PREFIX_RE = /^(?:Created At|Completed At):\s*[^\r\n]*\r?\n?/gim;
@@ -157,10 +174,22 @@ function resolveFilePathWithCwd(rawPath, cwd) {
   return `${base}/${cleaned.replace(/^\.\//, '')}`;
 }
 
-function canonicalEditFileKey(filePath) {
+export function canonicalEditFileKey(filePath) {
   const norm = String(filePath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
   if (!norm) return '';
   return (/^[A-Za-z]:\//.test(norm) || process.platform === 'win32') ? norm.toLowerCase() : norm;
+}
+
+/**
+ * 判断路径是否属于代理自身的会话产物或临时目录（不计入项目反复编辑摩擦）
+ */
+export function isAgentScratchPath(rawPath) {
+  const p = String(rawPath || '').trim().replace(/\\/g, '/').toLowerCase();
+  if (!p) return false;
+  return p.includes('/.gemini/antigravity/brain/') ||
+    p.includes('/.system_generated/') ||
+    p.includes('/appdata/local/temp/') ||
+    p.startsWith('/tmp/');
 }
 
 function extractPathsFromTruncatedEdits(rawEdits, cwd) {
@@ -443,6 +472,14 @@ export function extractCommandOutcome(content) {
   const cleanText = multilineText.replace(/\s+/g, ' ').trim();
   if (!cleanText) return { kind: 'neutral', exitCode: null, cleanText: '', multilineText: '' };
 
+  if (!COMMAND_EXIT_CODE_HEAD_RE.test(withoutHeaders)) {
+    // 钩子拦截（已由 gate_intercept 记录）与错配到命令的其他工具输出（如 read_file 正文）均不是命令失败
+    const category = classifyErrorCategory(multilineText);
+    if (category === 'noise_hook_denied' || category === 'noise_misattributed_output') {
+      return { kind: 'neutral', exitCode: null, cleanText, multilineText };
+    }
+  }
+
   const exitMatch = COMMAND_EXIT_CODE_RE.exec(withoutHeaders);
   const exitCode = exitMatch ? Number(exitMatch[1]) : null;
   if (exitCode === 0) {
@@ -475,7 +512,9 @@ function createEmptySessionState(convId) {
     lastCommand: null,
     recentFailedCmds: [],
     editCounts: {},
-    emittedRepeats: []
+    emittedRepeats: [],
+    evolveChecked: false,
+    evolveExcluded: false
   };
 }
 
@@ -500,6 +539,8 @@ function sanitizeSessionState(raw, convId) {
   if (Array.isArray(raw.emittedRepeats)) {
     base.emittedRepeats = raw.emittedRepeats.map((s) => String(s)).filter(Boolean).slice(-MAX_EDIT_TRACKED_FILES);
   }
+  base.evolveChecked = raw.evolveChecked === true;
+  base.evolveExcluded = raw.evolveExcluded === true;
   return base;
 }
 
@@ -526,6 +567,7 @@ export function extractTranscriptFrictionSignals(
   const failedList = Array.isArray(sessionState.recentFailedCmds) ? sessionState.recentFailedCmds : [];
 
   const recordFileEdit = (rawFilePath, entryTs, toolName) => {
+    if (isAgentScratchPath(rawFilePath)) return;
     const key = canonicalEditFileKey(rawFilePath);
     if (!key) return;
     if (Object.keys(sessionState.editCounts).length >= MAX_EDIT_TRACKED_FILES && !(key in sessionState.editCounts)) {
@@ -616,8 +658,9 @@ export function extractTranscriptFrictionSignals(
       }
 
       const contentNoHeaders = entry.content.replace(HEADER_PREFIX_RE, '').trim();
+      // 仅在输出以命令结果头开头时才视为命令输出，避免 read_file 等工具返回的文件正文中恰好含有该字样时被错配
       const looksLikeCommandOutput =
-        COMMAND_EXIT_CODE_RE.test(contentNoHeaders) || COMMAND_BACKGROUND_RE.test(contentNoHeaders);
+        COMMAND_EXIT_CODE_HEAD_RE.test(contentNoHeaders) || COMMAND_BACKGROUND_RE.test(contentNoHeaders);
       if (matchedCall && matchedCall.kind !== 'command') {
         if (looksLikeCommandOutput) {
           const cmdIdx = pendingQueue.findIndex((item) => item.kind === 'command');
@@ -1085,7 +1128,8 @@ function readCollectorState(statePath) {
     updatedAt: 0,
     eventsOffset: 0,
     eventsHeadId: '',
-    sessions: {}
+    sessions: {},
+    wsBackfillTried: {}
   };
   try {
     const raw = readFileSyncWithRetry(statePath);
@@ -1099,6 +1143,13 @@ function readCollectorState(statePath) {
         sessions[cid] = sanitizeSessionState(s, cid);
       }
     }
+    const wsBackfillTried = {};
+    if (parsed.wsBackfillTried && typeof parsed.wsBackfillTried === 'object' && !Array.isArray(parsed.wsBackfillTried)) {
+      for (const [cid, ts] of Object.entries(parsed.wsBackfillTried)) {
+        const n = Number(ts);
+        if (cid && Number.isFinite(n) && n > 0) wsBackfillTried[cid] = Math.trunc(n);
+      }
+    }
     return {
       version: 1,
       updatedAt: Number.isFinite(Number(parsed.updatedAt)) ? Math.trunc(Number(parsed.updatedAt)) : 0,
@@ -1106,7 +1157,8 @@ function readCollectorState(statePath) {
         ? Math.trunc(Number(parsed.eventsOffset))
         : 0,
       eventsHeadId: typeof parsed.eventsHeadId === 'string' ? parsed.eventsHeadId : '',
-      sessions
+      sessions,
+      wsBackfillTried
     };
   } catch {
     return empty;
@@ -1132,7 +1184,7 @@ function pruneCollectorSessions(sessions, nowMs) {
   return out;
 }
 
-function buildConversationWorkspaceMap(convIds, { appDataDir, workspaceByConversation } = {}) {
+function buildConversationWorkspaceMap(convIds, { appDataDir, workspaceByConversation, summaries = null } = {}) {
   const map = new Map();
   if (workspaceByConversation) {
     const entries = workspaceByConversation instanceof Map
@@ -1147,9 +1199,11 @@ function buildConversationWorkspaceMap(convIds, { appDataDir, workspaceByConvers
   if (!Array.isArray(convIds) || convIds.length === 0) return map;
 
   try {
-    const summaries = readConversationSummaries({ appDataDir, conversationIds: convIds });
+    const summaryList = Array.isArray(summaries)
+      ? summaries
+      : readConversationSummaries({ appDataDir, conversationIds: convIds });
     const byId = new Map();
-    for (const s of summaries) {
+    for (const s of summaryList) {
       if (s?.conversationId) byId.set(s.conversationId, s);
     }
 
@@ -1213,6 +1267,184 @@ function discoverRecentSessionTranscripts({ appDataDir, nowMs, windowMs, maxSess
 
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || a.convId.localeCompare(b.convId));
   return candidates.slice(0, maxSessions);
+}
+
+/**
+ * 读取 transcript 首条记录（用于识别会话类型，永不整文件读取）：
+ * 首行超过读取上限无法完整解析时，退回用原始前缀文本提取 type 与开头内容
+ */
+function readTranscriptFirstEntry(transcriptPath, maxBytes = TRANSCRIPT_HEAD_BYTES) {
+  let fd = null;
+  try {
+    if (!existsSync(transcriptPath)) return null;
+    const st = statSync(transcriptPath);
+    if (!st.isFile() || st.size <= 0) return null;
+    const toRead = Math.min(Number(st.size), maxBytes);
+    const buf = Buffer.allocUnsafe(toRead);
+    fd = openSync(transcriptPath, 'r');
+    const n = readSync(fd, buf, 0, toRead, 0);
+    const text = buf.subarray(0, n).toString('utf8');
+    const nl = text.indexOf('\n');
+    const firstLine = (nl >= 0 ? text.slice(0, nl) : text).trim();
+    if (!firstLine) return null;
+    try {
+      const obj = JSON.parse(firstLine);
+      if (obj && typeof obj === 'object') return obj;
+    } catch {
+      // 首行被截断：用前缀文本兜底
+    }
+    const typeMatch = /"type"\s*:\s*"([A-Z_]+)"/.exec(firstLine);
+    const contentIdx = firstLine.indexOf('"content"');
+    return {
+      type: typeMatch ? typeMatch[1] : '',
+      content: contentIdx >= 0 ? firstLine.slice(contentIdx) : firstLine
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* noop */ }
+    }
+  }
+}
+
+function transcriptPathFor(brainDir, convId) {
+  return join(brainDir, convId, '.system_generated', 'logs', 'transcript.jsonl');
+}
+
+/**
+ * 判断会话是否为一键语义提炼会话或其子代理（提炼过程自身的尝试不应回流为项目摩擦）
+ * 识别依据：会话标题前缀、父会话链、首条用户输入特征串、子代理首条消息的 sender
+ */
+function isEvolveConversation(convId, ctx, depth = 0) {
+  const cid = String(convId || '').trim();
+  if (!cid || depth > 3 || !isSafeConversationId(cid)) return false;
+  const known = ctx.state.sessions[cid];
+  if (known?.evolveChecked) return known.evolveExcluded === true;
+  if (ctx.memo.has(cid)) return ctx.memo.get(cid);
+  ctx.memo.set(cid, false);
+
+  let result = false;
+  const sum = ctx.summaryById.get(cid);
+  if (sum && String(sum.title || '').startsWith(EVOLVE_CONVERSATION_TITLE_PREFIX)) {
+    result = true;
+  } else if (sum?.parentConversationId && isEvolveConversation(sum.parentConversationId, ctx, depth + 1)) {
+    result = true;
+  } else {
+    const first = readTranscriptFirstEntry(transcriptPathFor(ctx.brainDir, cid));
+    const firstType = String(first?.type || '').toUpperCase();
+    const firstContent = typeof first?.content === 'string' ? first.content : '';
+    if (firstType === 'USER_INPUT' && firstContent.includes(EVOLVE_PROMPT_MARKER)) {
+      result = true;
+    } else if (firstType === 'SYSTEM_MESSAGE') {
+      const m = /\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(firstContent);
+      if (m && m[1] !== cid && isEvolveConversation(m[1], ctx, depth + 1)) {
+        result = true;
+      }
+    }
+  }
+  ctx.memo.set(cid, result);
+  return result;
+}
+
+function findGitRoot(startPath) {
+  let dir = String(startPath || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  for (let i = 0; dir && i < GIT_ROOT_MAX_DEPTH; i += 1) {
+    if (existsSync(join(dir, '.git'))) return dir;
+    const idx = dir.lastIndexOf('/');
+    if (idx <= 0) break;
+    const parent = dir.slice(0, idx);
+    if (parent === dir || /^[A-Za-z]:$/.test(parent)) break;
+    dir = parent;
+  }
+  return '';
+}
+
+/**
+ * 从 transcript 开头的工具调用 cwd / 编辑路径推断会话所属工作区（优先匹配已登记工作区，其次回退 Git 根目录）
+ */
+function deriveWorkspaceFromTranscript(transcriptPath, knownRoots) {
+  const chunk = readTranscriptIncrementalChunk(transcriptPath, 0, BACKFILL_SCAN_BYTES);
+  const candidates = [];
+  for (const entry of chunk.entries) {
+    for (const call of extractToolCallsFromEntry(entry)) {
+      if (call.cwd) candidates.push(call.cwd);
+      for (const p of call.editPaths) candidates.push(p);
+    }
+    if (candidates.length >= 40) break;
+  }
+  for (const raw of candidates) {
+    const p = String(raw || '').trim().replace(/\\/g, '/').toLowerCase();
+    if (!/^(?:[a-z]:)?\//.test(p)) continue;
+    let best = null;
+    for (const known of knownRoots) {
+      if ((p === known.root || p.startsWith(`${known.root}/`)) && (!best || known.root.length > best.root.length)) {
+        best = known;
+      }
+    }
+    if (best) return best.workspaceHash;
+  }
+  for (const raw of candidates) {
+    const p = String(raw || '').trim().replace(/\\/g, '/');
+    if (!/^(?:[A-Za-z]:)?\//.test(p) || isAgentScratchPath(p)) continue;
+    const gitRoot = findGitRoot(p);
+    if (!gitRoot) continue;
+    try {
+      return computeWorkspaceHash(gitRoot, { requireExists: false });
+    } catch {
+      // 忽略无法归一化的路径
+    }
+  }
+  return '';
+}
+
+/**
+ * 为历史上未解析出工作区归属的信号回填 workspace_hash（每个会话失败后 6 小时内不重试）
+ */
+function backfillMissingWorkspaces({ dataDir, appDataDir, state, nowMs, skipIfLocked }) {
+  const tried = state.wsBackfillTried || {};
+  state.wsBackfillTried = tried;
+  let changed = false;
+  for (const [cid, ts] of Object.entries(tried)) {
+    if (nowMs - Number(ts || 0) > BACKFILL_TRIED_TTL_MS) {
+      delete tried[cid];
+      changed = true;
+    }
+  }
+
+  const missing = listConversationsMissingWorkspace({ dataDir, limit: BACKFILL_LIST_LIMIT });
+  const candidates = missing
+    .filter((cid) => isSafeConversationId(cid) && !(tried[cid] && nowMs - tried[cid] < BACKFILL_RETRY_MS))
+    .slice(0, BACKFILL_BATCH);
+  if (candidates.length === 0) return { updated: 0, changed };
+
+  const mapping = buildConversationWorkspaceMap(candidates, { appDataDir });
+  const brainDir = join(getAntigravityRoot(appDataDir), 'brain');
+  const knownRoots = listRecordedWorkspaceMetas({ dataDir })
+    .filter((m) => m.workspaceRoot && m.workspaceHash)
+    .map((m) => ({
+      root: String(m.workspaceRoot).trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase(),
+      workspaceHash: m.workspaceHash
+    }));
+  for (const cid of candidates) {
+    if (!mapping.has(cid)) {
+      const ws = deriveWorkspaceFromTranscript(transcriptPathFor(brainDir, cid), knownRoots);
+      if (ws) mapping.set(cid, ws);
+    }
+  }
+  const res = backfillSignalWorkspaces(mapping, { dataDir, skipIfLocked, now: nowMs });
+  if (res.skipped) {
+    // 遇独占锁让步未写库：不记入冷却，下一轮立即重试
+    return { updated: 0, changed };
+  }
+  for (const cid of candidates) {
+    tried[cid] = nowMs;
+  }
+  const entries = Object.entries(tried).sort((a, b) => b[1] - a[1]);
+  if (entries.length > MAX_BACKFILL_TRIED) {
+    state.wsBackfillTried = Object.fromEntries(entries.slice(0, MAX_BACKFILL_TRIED));
+  }
+  return { updated: Number(res.updated || 0), changed: true };
 }
 
 /**
@@ -1283,10 +1515,23 @@ export function collectFrictionSignalsOnce({
     });
 
     const convIds = sessions.map((s) => s.convId);
+    let summaries = [];
+    try {
+      summaries = convIds.length > 0 ? readConversationSummaries({ appDataDir, conversationIds: convIds }) : [];
+    } catch {
+      summaries = [];
+    }
     const convWorkspaceMap = buildConversationWorkspaceMap(convIds, {
       appDataDir,
-      workspaceByConversation
+      workspaceByConversation,
+      summaries
     });
+    const evolveCtx = {
+      state,
+      memo: new Map(),
+      summaryById: new Map(summaries.filter((s) => s?.conversationId).map((s) => [s.conversationId, s])),
+      brainDir: join(getAntigravityRoot(appDataDir), 'brain')
+    };
 
     const collectedSignals = [];
     let scannedSessions = 0;
@@ -1296,6 +1541,21 @@ export function collectFrictionSignalsOnce({
       const wsHash = convWorkspaceMap.get(item.convId) || prev.workspaceHash || '';
 
       if (item.size === prev.offset && item.mtimeMs === prev.lastMtimeMs) {
+        continue;
+      }
+
+      if (!prev.evolveChecked) {
+        prev.evolveExcluded = isEvolveConversation(item.convId, evolveCtx);
+        prev.evolveChecked = true;
+        stateDirty = true;
+      }
+      if (prev.evolveExcluded) {
+        // 提炼会话自身产生的尝试不计入项目摩擦，仅推进游标
+        prev.offset = item.size;
+        prev.lastMtimeMs = item.mtimeMs;
+        prev.lastSeenMs = nowMs;
+        state.sessions[item.convId] = prev;
+        stateDirty = true;
         continue;
       }
 
@@ -1329,7 +1589,14 @@ export function collectFrictionSignalsOnce({
       now: nowMs
     });
     if (eventsRes.changed) stateDirty = true;
-    collectedSignals.push(...eventsRes.signals);
+    collectedSignals.push(...eventsRes.signals.filter((sig) => {
+      const cid = String(sig?.conversationId || '').trim();
+      if (!cid) return true;
+      const known = state.sessions[cid];
+      if (known?.evolveChecked) return known.evolveExcluded !== true;
+      // 未进入本轮会话窗口的会话按标题/父会话链/transcript 开头补查，结果仅缓存在本轮 memo
+      return !isEvolveConversation(cid, evolveCtx);
+    }));
 
     let inserted = 0;
     if (collectedSignals.length > 0) {
@@ -1362,6 +1629,14 @@ export function collectFrictionSignalsOnce({
       return { ...baseResult, skipped: true, reason: 'exclusive_lock', mergedPending };
     }
 
+    let backfill = { updated: 0, changed: false };
+    try {
+      backfill = backfillMissingWorkspaces({ dataDir, appDataDir, state, nowMs, skipIfLocked });
+    } catch {
+      backfill = { updated: 0, changed: false };
+    }
+    if (backfill.changed) stateDirty = true;
+
     if (stateDirty) {
       state.updatedAt = nowMs;
       state.sessions = pruneCollectorSessions(state.sessions, nowMs);
@@ -1374,7 +1649,8 @@ export function collectFrictionSignalsOnce({
       inserted,
       signalsByType: baseResult.signalsByType,
       mergedPending,
-      feedback
+      feedback,
+      backfilledWorkspaceSignals: backfill.updated
     };
   } catch {
     return baseResult;

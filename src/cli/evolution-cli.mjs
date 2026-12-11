@@ -1,7 +1,7 @@
 /**
  * 天工（TianGong）主动演进与记忆 CLI（打包至 dist/evolution-cli.mjs）
  * - 零第三方运行时依赖，UTF-8 无 BOM
- * - 子命令：scan（只读）/ import-proposals（独占锁直写）/ list（只读）/ status（只读）
+ * - 子命令：scan（只读）/ evidence（只读）/ import-proposals（独占锁直写）/ mark-reviewed（独占锁直写）/ list（只读）/ status（只读）
  * - 退出码：0=成功 | 1=致命错误或全量拒绝 | 2=部分接受（既有成功也有被拒提案）
  */
 
@@ -10,10 +10,12 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSyncWithRetry } from '../core/atomic-fs.mjs';
 import { INBOX_STATUSES } from '../core/evolution-contract.mjs';
+import { validateProposalInput } from '../core/evolution-engine.mjs';
 import {
-  scanWorkspaceEvolution,
-  validateProposalInput
-} from '../core/evolution-engine.mjs';
+  collectClusterEvidence,
+  markWorkspaceEvolveReviewed,
+  scanWorkspaceEvolution
+} from '../core/evolution-scan.mjs';
 import {
   createInboxProposal,
   getEvolutionDbPath,
@@ -34,7 +36,18 @@ export const EVOLUTION_CLI_EXIT_CODES = Object.freeze({
 });
 
 const VALID_STATUS_SET = new Set(INBOX_STATUSES);
-const VALUE_FLAGS = new Set(['workspace', 'since-days', 'file', 'status', 'data-dir']);
+const VALUE_FLAGS = new Set([
+  'workspace',
+  'since-days',
+  'file',
+  'status',
+  'data-dir',
+  'app-data-dir',
+  'cluster',
+  'limit',
+  'until-id',
+  'cutoff-ts'
+]);
 const BOOL_FLAGS = new Set(['json', 'help']);
 const MAX_PROPOSALS_FILE_BYTES = 8 * 1024 * 1024;
 
@@ -121,6 +134,47 @@ function emitJson(writeOut, payload) {
   writeOut(`${JSON.stringify(payload, null, 2)}\n`);
 }
 
+/**
+ * 输出顶层缩进、指定数组逐项单行的 JSON（控制体积，同时保证逐行可读、不产生超长单行）
+ */
+function emitJsonCompactArrays(writeOut, payload, compactKeys) {
+  const keys = Object.keys(payload);
+  const lines = ['{'];
+  keys.forEach((key, idx) => {
+    const value = payload[key];
+    const tail = idx < keys.length - 1 ? ',' : '';
+    if (compactKeys.has(key) && Array.isArray(value) && value.length > 0) {
+      lines.push(`  ${JSON.stringify(key)}: [`);
+      value.forEach((item, i) => {
+        lines.push(`    ${JSON.stringify(item)}${i < value.length - 1 ? ',' : ''}`);
+      });
+      lines.push(`  ]${tail}`);
+    } else {
+      const body = JSON.stringify(value, null, 2).split('\n').join('\n  ');
+      lines.push(`  ${JSON.stringify(key)}: ${body}${tail}`);
+    }
+  });
+  lines.push('}');
+  writeOut(`${lines.join('\n')}\n`);
+}
+
+function resolveSelfCliPath() {
+  try {
+    return fileURLToPath(import.meta.url).replace(/\\/g, '/');
+  } catch {
+    return 'dist/evolution-cli.mjs';
+  }
+}
+
+function parseSinceDaysFlag(flags) {
+  if (flags['since-days'] === undefined) return 7;
+  const parsedDays = Number(flags['since-days']);
+  if (!Number.isFinite(parsedDays) || parsedDays <= 0) {
+    throw new Error(`--since-days 必须为正数，收到：${String(flags['since-days'])}`);
+  }
+  return parsedDays;
+}
+
 function emitUsage(writeOut) {
   const lines = [
     '天工（TianGong）主动演进与记忆 CLI',
@@ -128,7 +182,9 @@ function emitUsage(writeOut) {
     '',
     '子命令：',
     '  scan              --workspace <abs> [--since-days 7] [--data-dir <dir>] [--json]',
+    '  evidence          --workspace <abs> --cluster <聚类键> [--since-days 7] [--limit 4] [--app-data-dir <dir>] [--data-dir <dir>] [--json]',
     '  import-proposals  --workspace <abs> --file <proposals.json> [--data-dir <dir>] [--json]',
+    '  mark-reviewed     --workspace <abs> --until-id <n> --cutoff-ts <ms> [--data-dir <dir>] [--json]',
     '  list              --workspace <abs> [--status pending] [--data-dir <dir>] [--json]',
     '  status            [--data-dir <dir>] [--json]',
     '',
@@ -220,7 +276,7 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
     return EVOLUTION_CLI_EXIT_CODES.ERROR;
   }
   if (!command) {
-    emitJson(writeOut, { ok: false, command: '', error: '缺少子命令（scan | import-proposals | list | status）' });
+    emitJson(writeOut, { ok: false, command: '', error: '缺少子命令（scan | evidence | import-proposals | mark-reviewed | list | status）' });
     return EVOLUTION_CLI_EXIT_CODES.ERROR;
   }
 
@@ -232,25 +288,84 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
   try {
     if (command === 'scan') {
       const { normRoot } = resolveRequiredWorkspace(flags);
-      let sinceDays = 7;
-      if (flags['since-days'] !== undefined) {
-        const parsedDays = Number(flags['since-days']);
-        if (!Number.isFinite(parsedDays) || parsedDays <= 0) {
-          throw new Error(`--since-days 必须为正数，收到：${String(flags['since-days'])}`);
-        }
-        sinceDays = parsedDays;
-      }
-
+      const sinceDays = parseSinceDaysFlag(flags);
       const scanRes = scanWorkspaceEvolution({
         dataDir,
         workspaceRoot: normRoot,
         sinceDays,
         now: nowMs
       });
-      emitJson(writeOut, {
-        ok: true,
-        ...scanRes
+      const cliPath = resolveSelfCliPath();
+      const dataDirArg = typeof flags['data-dir'] === 'string' && flags['data-dir'].trim()
+        ? ` --data-dir "${dataDir.replace(/\\/g, '/')}"`
+        : '';
+      const review = scanRes.review
+        ? {
+            ...scanRes.review,
+            command: `node "${cliPath}" mark-reviewed --workspace "${scanRes.workspaceRoot}" --until-id ${scanRes.review.untilId} --cutoff-ts ${scanRes.review.cutoffTs}${dataDirArg} --json`
+          }
+        : null;
+      emitJsonCompactArrays(
+        writeOut,
+        {
+          ok: true,
+          ...scanRes,
+          review,
+          evidenceCommand: `node "${cliPath}" evidence --workspace "${scanRes.workspaceRoot}" --since-days ${scanRes.sinceDays} --cluster "<聚类键>"${dataDirArg} --json`
+        },
+        new Set(['clusters', 'coverage', 'staleAnchors'])
+      );
+      return EVOLUTION_CLI_EXIT_CODES.OK;
+    }
+
+    if (command === 'evidence') {
+      const { normRoot } = resolveRequiredWorkspace(flags);
+      const sinceDays = parseSinceDaysFlag(flags);
+      const clusterKey = typeof flags.cluster === 'string' ? flags.cluster.trim() : '';
+      if (!clusterKey) {
+        throw new Error('缺少必需参数：--cluster <聚类键>');
+      }
+      let limit = 4;
+      if (flags.limit !== undefined) {
+        limit = Number(flags.limit);
+        if (!Number.isInteger(limit) || limit <= 0) {
+          throw new Error(`--limit 必须为正整数，收到：${String(flags.limit)}`);
+        }
+      }
+      const appDataDir = typeof flags['app-data-dir'] === 'string' && flags['app-data-dir'].trim()
+        ? resolve(flags['app-data-dir'].trim())
+        : (typeof opts?.appDataDir === 'string' && opts.appDataDir.trim() ? resolve(opts.appDataDir.trim()) : undefined);
+      const evidence = collectClusterEvidence({
+        dataDir,
+        appDataDir,
+        workspaceRoot: normRoot,
+        clusterKey,
+        sinceDays,
+        limit,
+        now: nowMs
       });
+      emitJsonCompactArrays(writeOut, { ok: evidence.found, ...evidence }, new Set(['items', 'availableKeys']));
+      return evidence.found ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
+    }
+
+    if (command === 'mark-reviewed') {
+      const { normRoot } = resolveRequiredWorkspace(flags);
+      if (flags['until-id'] === undefined || flags['cutoff-ts'] === undefined) {
+        throw new Error('缺少必需参数：--until-id <n> 与 --cutoff-ts <ms>（请原样执行 scan 输出的 review.command）');
+      }
+      const untilId = Number(flags['until-id']);
+      const cutoffTs = Number(flags['cutoff-ts']);
+      const summary = withExclusiveLock(
+        () => markWorkspaceEvolveReviewed({
+          dataDir,
+          workspaceRoot: normRoot,
+          untilId,
+          cutoffTs,
+          now: nowMs
+        }),
+        { dataDir, now: nowMs }
+      );
+      emitJson(writeOut, { ok: true, ...summary });
       return EVOLUTION_CLI_EXIT_CODES.OK;
     }
 
