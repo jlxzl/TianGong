@@ -30,6 +30,8 @@ import { loadSettings } from '../src/core/settings.mjs';
 import {
   applyMemoryDeliveryPreToolUse, collectLastStepCommandErrors, evaluateMemoryDeliveryPreInvocation
 } from '../src/modules/quota-guard/memory-delivery.mjs';
+// Antigravity 宿主事实：脚本路径下的记忆归因同样需要真实会话摘要
+import '../src/core/host-facts-antigravity.mjs';
 
 const DAY = 86400000;
 const decode = bytes => new TextDecoder('utf-8', { fatal: true }).decode(bytes);

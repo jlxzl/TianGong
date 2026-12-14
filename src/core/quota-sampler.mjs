@@ -84,7 +84,10 @@ import {
 
 export { analyzeQuotaCycle };
 
-export const DEFAULT_LS_ADDRESS = 'localhost:5387';
+// LS 地址校验已抽为纯函数模块（见 ls-loopback.mjs），这里保留同名导出以维持既有调用方不变。
+import { DEFAULT_LS_ADDRESS, resolveSafeLsOrigin } from './ls-loopback.mjs';
+
+export { DEFAULT_LS_ADDRESS, resolveSafeLsOrigin } from './ls-loopback.mjs';
 export const DEFAULT_POLL_INTERVAL_MS = 60 * 1000;
 export const MCP_FALLBACK_POLL_INTERVAL_MS = 90 * 1000;
 export const MCP_FALLBACK_MIN_INTERVAL_MS = 85 * 1000;
@@ -97,7 +100,6 @@ const RESET_TIME_TOLERANCE_MS = 60 * 1000;
 const MAX_OBSERVER_CACHED_CONVS = 1600;
 const MAX_OBSERVER_SCAN_FILES = 1500;
 const RHYTHM_LOOKBACK_MS = (DAILY_RHYTHM_WINDOW_DAYS + 1) * 24 * 3600 * 1000;
-const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const LS_SERVICE_PREFIX = '/exa.language_server_pb.LanguageServerService';
 const CATALOG_FALLBACK_EMPTY_THRESHOLD = 3;
 
@@ -367,27 +369,6 @@ function getMaxCheckpointsForRecord(windowName, bucketId = '') {
   return getWindowDurationMs(windowName, bucketId) === SEVEN_DAYS_MS
     ? MAX_CHECKPOINTS_WEEKLY
     : MAX_CHECKPOINTS_5H;
-}
-
-/**
- * 校验并标准化 Antigravity Language Server 本机环回地址（防 SSRF / 畸形环境变量）
- */
-export function resolveSafeLsOrigin(rawAddress = DEFAULT_LS_ADDRESS) {
-  const trimmed = String(rawAddress || '').trim() || DEFAULT_LS_ADDRESS;
-  const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
-  let parsed;
-  try {
-    parsed = new URL(candidate);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-  if (parsed.username || parsed.password) return null;
-  const host = parsed.hostname.toLowerCase();
-  if (!ALLOWED_LOOPBACK_HOSTS.has(host)) return null;
-  const portNum = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
-  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) return null;
-  return `${parsed.protocol}//${parsed.host}`;
 }
 
 function parseResetTimeMs(raw) {

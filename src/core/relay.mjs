@@ -17,11 +17,12 @@ import { cleanPlanRecord, readPlanJson, requirePlanTarget, withPlanFileLock } fr
 import { safeSignalIdentifier } from './friction-log.mjs';
 import { detectCredentialLabel, redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 import {
-  getAntigravityRoot,
-  isSwarmSystemRoleName,
-  readLatestGeneration,
-  readQuotaSamples
-} from './antigravity-db.mjs';
+  emptyHostQuota,
+  hostLatestGeneration,
+  hostQuotaSamples,
+  hostRoot,
+  isSwarmSystemRoleName
+} from './host-facts.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
 import { appendEvent } from './events.mjs';
 import { loadSettings } from './settings.mjs';
@@ -405,7 +406,7 @@ export function markRelayStageCompleted({
 export function countTranscriptCompactions(conversationId, { appDataDir, dataDir, now = Date.now() } = {}) {
   if (!isSafeConversationId(conversationId)) return 0;
   const transcriptPath = join(
-    getAntigravityRoot(appDataDir),
+    hostRoot(appDataDir),
     'brain',
     conversationId,
     '.system_generated',
@@ -501,7 +502,7 @@ export function inspectSwarmBusinessWorkers(conversationId, { appDataDir } = {})
     return { hasSwarm: false, totalWorkers: 0, activeWorkers: [] };
   }
   const membersPath = join(
-    getAntigravityRoot(appDataDir),
+    hostRoot(appDataDir),
     'brain',
     conversationId,
     '.system_generated',
@@ -551,14 +552,14 @@ export function getTargetNextStage(state) {
 function checkQuotaBlockedForRelay(settings, { quotaSamplesPath, dataDir, appDataDir, now }) {
   const qg = settings?.modules?.quotaGuard;
   if (!qg?.quota?.enabled) return { blocked: false, reason: '' };
-  const quota = readQuotaSamples({
+  const quota = hostQuotaSamples({
     quotaSamplesPath,
     dataDir,
     appDataDir,
     forProtection: true,
     freshnessMinutes: qg.quota.freshnessMinutes,
     now
-  });
+  }) || emptyHostQuota();
   if (quota?.byok?.active) return { blocked: false, reason: '' };
   const reasons = [];
   if (quota.fiveHour?.fresh && quota.fiveHour.remainingPct <= qg.quota.swarm5hSoftFreezePct) {
@@ -625,7 +626,7 @@ export function evaluateRelayReadiness(conversationId, {
   const lastCompletedStage = completedStages.length > 0 ? completedStages[completedStages.length - 1] : null;
   const remainingCount = incompleteStages.length;
 
-  const latestGen = effectiveConvId ? readLatestGeneration(effectiveConvId, { appDataDir }) : null;
+  const latestGen = effectiveConvId ? hostLatestGeneration(effectiveConvId, { appDataDir }) : null;
   const ctxTokens = Number(latestGen?.ctxTokens || 0);
   const idleMinutes = latestGen?.lastRequestMs ? Math.max(0, (now - latestGen.lastRequestMs) / 60000) : 0;
   const compactionCount = effectiveConvId ? countTranscriptCompactions(effectiveConvId, { appDataDir, dataDir, now }) : 0;
@@ -830,7 +831,7 @@ export function buildRelayPrompt(state, {
   const cliCmd = cliPath
     ? `node "${normalizeSlashPath(cliPath)}"`
     : 'node "<天工插件目录>/dist/relay-cli.mjs"';
-  const agyRoot = normalizeSlashPath(getAntigravityRoot(appDataDir));
+  const agyRoot = normalizeSlashPath(hostRoot(appDataDir));
   const nativeSwarmSkillPath = `${agyRoot}/builtin/skills/native_swarm/SKILL.md`;
   const swarmPaneSkillPath = `${agyRoot}/builtin/skills/swarm_pane/SKILL.md`;
   const blueprintAbs = state.workspaceRoot ? getRepoTiangongPath(state.workspaceRoot, 'blueprint') : '';
@@ -1047,7 +1048,7 @@ export async function executeRelayHandoff({
   }
 
   // 8) 推断目标模型与标题
-  const latestGen = effectiveConvId ? readLatestGeneration(effectiveConvId, { appDataDir }) : null;
+  const latestGen = effectiveConvId ? hostLatestGeneration(effectiveConvId, { appDataDir }) : null;
   const targetModel = String(
     modelOverride ||
     state.model ||

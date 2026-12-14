@@ -9,7 +9,13 @@
  */
 
 import { existsSync } from 'node:fs';
-import { getConversationHierarchy, getSwarmChildren, readQuotaSamples } from '../../core/antigravity-db.mjs';
+import {
+  emptyHostHierarchy,
+  emptyHostQuota,
+  hostHierarchy,
+  hostQuotaSamples,
+  hostSwarmChildren
+} from '../../core/host-facts.mjs';
 import {
   getActiveBlueprintPhase,
   getBlueprintBinding,
@@ -83,10 +89,10 @@ export function handleStop(payload, ctx) {
   let cachedHierarchy = null;
   const getHierarchy = () => {
     if (!cachedHierarchy) {
-      cachedHierarchy = getConversationHierarchy(conversationId, {
+      cachedHierarchy = hostHierarchy(conversationId, {
         appDataDir,
         resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
-      });
+      }) || emptyHostHierarchy(conversationId);
     }
     return cachedHierarchy;
   };
@@ -94,14 +100,14 @@ export function handleStop(payload, ctx) {
 
   // 低配额收尾或 Swarm 5% 只收不发态下不再强行续跑审改或接力，避免与禁新派工冲突；BYOK 生效时自动豁免低配额跳过，完整保留 Stop 审改与实机验证门禁
   if (qg.quota.enabled) {
-    const quota = readQuotaSamples({
+    const quota = hostQuotaSamples({
       quotaSamplesPath,
       dataDir,
       appDataDir,
       forProtection: true,
       freshnessMinutes: qg.quota.freshnessMinutes,
       now
-    });
+    }) || emptyHostQuota();
     if (!quota?.byok?.active && isConversationInWindDown(conversationId, quota, qg, { dataDir, now, includeSoftFreeze: true })) {
       return {};
     }
@@ -112,7 +118,7 @@ export function handleStop(payload, ctx) {
   const getChildren = () => {
     if (!cachedSwarmChildren) {
       const customSubagentNames = getCustomSubagentTypes([conversationId], { dataDir, now });
-      cachedSwarmChildren = getSwarmChildren(conversationId, { appDataDir, customSubagentNames });
+      cachedSwarmChildren = hostSwarmChildren(conversationId, { appDataDir, customSubagentNames });
     }
     return cachedSwarmChildren;
   };

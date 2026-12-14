@@ -12,7 +12,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { readFileSyncWithRetry } from '../../core/atomic-fs.mjs';
-import { getAntigravityRoot, isSwarmSystemRoleName } from '../../core/antigravity-db.mjs';
+import { hostRoot, isSwarmSystemRoleName } from '../../core/host-facts.mjs';
 import { isSafeConversationId } from '../../core/insights-contract.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
@@ -45,7 +45,7 @@ function extractMembersMap(parsed) {
 export function inspectSwarmPlanDrift(conversationId, { appDataDir } = {}) {
   if (!isSafeConversationId(conversationId)) return null;
 
-  const swarmDir = join(getAntigravityRoot(appDataDir), 'brain', conversationId, '.system_generated', 'swarm');
+  const swarmDir = join(hostRoot(appDataDir), 'brain', conversationId, '.system_generated', 'swarm');
   const membersPath = join(swarmDir, 'members.json');
   if (!existsSync(membersPath)) return null;
 

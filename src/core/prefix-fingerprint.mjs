@@ -27,7 +27,7 @@ import {
   readFileSyncWithRetry,
   withFileLockSync
 } from './atomic-fs.mjs';
-import { readConversationSummaries } from './antigravity-db.mjs';
+import { hostConversationSummaries } from './host-facts.mjs';
 import {
   CACHE_DROP_CAUSES,
   CACHE_DROP_LABELS,
@@ -1319,7 +1319,7 @@ function readRawPrefixState(filePath, nowTs, { throwOnIoError = false, skipPrune
 
 function resolveAutoWorkspaceRoots(appDataDir) {
   try {
-    const summaries = readConversationSummaries({ appDataDir, limit: 30 });
+    const summaries = hostConversationSummaries({ appDataDir, limit: 30 });
     const roots = [];
     const seen = new Set();
     for (const item of summaries) {

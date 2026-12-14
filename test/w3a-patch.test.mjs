@@ -73,14 +73,17 @@ function memory(opts) {
 // 独立线程无共享模块缓存，仍使用同一组明确传入的隔离目录。
 function separateCall(action, opts) {
   const module = new URL('../src/core/rule-patch.mjs', import.meta.url).href;
+  // 新线程没有主线程的模块副作用：与真实 AG 进程一样先注册宿主事实提供者，再跑待处理补丁。
+  const hostFactsModule = new URL('../src/core/host-facts-antigravity.mjs', import.meta.url).href;
   const code = [
     "import { parentPort, workerData } from 'node:worker_threads';",
+    'await import(workerData.hostFactsModule);',
     'const api = await import(workerData.module);',
     'parentPort.postMessage(api[workerData.action](workerData.opts));'
   ].join('\n');
   return new Promise((resolve, reject) => {
     const worker = new Worker(new URL('data:text/javascript,' + encodeURIComponent(code)), {
-      workerData: { action, opts, module }, execArgv: []
+      workerData: { action, opts, module, hostFactsModule }, execArgv: []
     });
     worker.once('error', reject);
     worker.once('message', resolve);

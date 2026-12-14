@@ -263,14 +263,17 @@ test('并发恢复同一任务，只登记一次回退，文件和档位均不�
   const { mem, opts, read, path } = interruptApply(ctx);
   edit(ctx, mem.id);
   const module = new URL('../src/core/rule-patch.mjs', import.meta.url).href;
+  // 新线程没有主线程的模块副作用：与真实 AG 进程一样先注册宿主事实提供者，再跑待处理补丁。
+  const hostFactsModule = new URL('../src/core/host-facts-antigravity.mjs', import.meta.url).href;
   const code = [
     "import { parentPort, workerData } from 'node:worker_threads';",
+    'await import(workerData.hostFactsModule);',
     'const api = await import(workerData.module);',
     'parentPort.postMessage(api.processPendingRulePatches(workerData.ctx));'
   ].join('\n');
   const recover = () => new Promise((resolve, reject) => {
     const w = new Worker(new URL('data:text/javascript,' + encodeURIComponent(code)), {
-      workerData: { module, ctx }, execArgv: []
+      workerData: { module, ctx, hostFactsModule }, execArgv: []
     });
     w.once('error', reject);
     w.once('message', resolve);

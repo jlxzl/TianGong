@@ -17,7 +17,7 @@ import {
   sleepSyncMs,
   withFileLockSync
 } from './atomic-fs.mjs';
-import { getAntigravityRoot, readQuotaSamples } from './antigravity-db.mjs';
+import { hostQuotaSamples, hostRoot } from './host-facts.mjs';
 import { appendEvent } from './events.mjs';
 import { applyMemoryHealthProposal } from './memory-health.mjs';
 import { draftSkillName, installSkillFromDraft } from './skill-library.mjs';
@@ -88,7 +88,7 @@ import { redactCredentialsDeep, redactCredentialText } from './privacy-redact.mj
 import { unsafeMemoryPath } from './tiangong-home.mjs';
 import { resolveEffectivePolicy } from './project-policy.mjs';
 import { REPO_REL, ensureRepoTiangongMigrated, resolveReviewChecklistPath } from './repo-tiangong.mjs';
-import { resolveSafeLsOrigin } from './quota-sampler.mjs';
+import { resolveSafeLsOrigin } from './ls-loopback.mjs';
 import { loadSettings } from './settings.mjs';
 import { decodeTextFile, decodeUtf8Text, describeEncoding, encodeText, splitLinesWithByteRanges, textEol } from './text-file-encoding.mjs';
 import {
@@ -1041,7 +1041,7 @@ function runD6InjectOutcomeCollection(db, {
     if (diskTranscriptCache.has(convId)) return diskTranscriptCache.get(convId);
     let entries = [];
     if (isSafeConversationId(convId)) {
-      const tPath = join(getAntigravityRoot(appDataDir), 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+      const tPath = join(hostRoot(appDataDir), 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
       if (existsSync(tPath)) {
         try {
           entries = readTranscriptIncrementalChunk(tPath, 0, MAX_TRANSCRIPT_SCAN_BYTES).entries || [];
@@ -3127,14 +3127,16 @@ export function resolvePluginRootForEvolve(env = process.env) {
 function checkQuotaBlockedForSemanticEvolve(settings, { quotaSamplesPath, dataDir, appDataDir, now }) {
   const qg = settings?.modules?.quotaGuard;
   if (!qg?.quota?.enabled) return { blocked: false, reason: '' };
-  const quota = readQuotaSamples({
+  // 额度快照同样经宿主事实层读取：AG 入口注册 AG 提供者，行为与直接读取一致；
+  // 未注册提供者时按「不可核实」处理，不会误判为额度充足。
+  const quota = hostQuotaSamples({
     quotaSamplesPath,
     dataDir,
     appDataDir,
     forProtection: true,
     freshnessMinutes: qg.quota.freshnessMinutes,
     now
-  });
+  }) || { available: false };
   if (quota?.byok?.active) return { blocked: false, reason: '' };
   const reasons = [];
   if (quota.fiveHour?.fresh && quota.fiveHour.fraction <= qg.quota.swarm5hSoftFreezePct / 100) {

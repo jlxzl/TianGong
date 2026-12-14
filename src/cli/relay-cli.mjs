@@ -13,6 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-redact.mjs';
 import { resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
+// Antigravity 入口：注册宿主事实提供者，保证接力评估能读到真实会话层级、上下文与额度采样
+import '../core/host-facts-antigravity.mjs';
 import {
   evaluateRelayReadiness,
   executeRelayHandoff,

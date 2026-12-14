@@ -13,7 +13,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { isSwarmSystemRoleName } from '../../core/antigravity-db.mjs';
+import { isSwarmSystemRoleName } from '../../core/host-facts.mjs';
 import {
   BLUEPRINT_REL_PATH,
   findBlueprintSliceConflictsForAdd,

@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
-import { getAntigravityRoot, readConversationSummaries } from './antigravity-db.mjs';
+import { hostConversationSummaries, hostRoot } from './host-facts.mjs';
 import { readConversationEvolveVerdicts, readConversationWorkspaceScopes, readEvolveSignalScope } from './friction-collector.mjs';
 import { safeSignalIdentifier } from './friction-log.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
@@ -235,7 +235,7 @@ function metadata(root, ids, collected) {
     const missing = ids.filter(cid => !collected.has(cid));
     if (missing.length) {
       for (const cid of missing) collected.set(cid, null);
-      for (const s of readConversationSummaries({ appDataDir: root, conversationIds: missing })) {
+      for (const s of hostConversationSummaries({ appDataDir: root, conversationIds: missing })) {
         collected.set(s.conversationId, s);
       }
     }
@@ -479,7 +479,7 @@ export function runMemoryAttribution({ dataDir, appDataDir, now = Date.now(), sk
     const version = () => reader.prepare('PRAGMA data_version').get().data_version;
     const initial = version();
     reader.exec('BEGIN');
-    const plan = collectPlan(reader, { root: getAntigravityRoot(appDataDir), dataDir, nowMs, workspaceRoots });
+    const plan = collectPlan(reader, { root: hostRoot(appDataDir), dataDir, nowMs, workspaceRoots });
     reader.exec('COMMIT');
     if (!plan.pending.size && !plan.remove.size && !plan.mark.size && !plan.exclude.size) return { ...empty, ok: true };
     const result = withEvolutionWriteTransaction(db => {

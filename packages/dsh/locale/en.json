@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "TianGong for DeepSeek Harness",
+    "description": "Cross-host project memory, skills and guards for DeepSeek Harness: native memory tools, dev-server control, resident protocol and project experience shared with the Antigravity edition.",
+    "detail": "docs/DETAIL.md"
+  }
+}

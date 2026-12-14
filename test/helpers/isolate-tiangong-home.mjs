@@ -7,6 +7,8 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+// 单测默认按 Antigravity 宿主运行：显式注册本地数据库读取能力，保证直调路径（不经过调度器）行为与重构前一致
+import '../../src/core/host-facts-antigravity.mjs';
 
 if (!globalThis.__tiangongTestHomeIsolated) {
   globalThis.__tiangongTestHomeIsolated = true;

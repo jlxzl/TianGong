@@ -18,7 +18,7 @@ import { createHash } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { getAntigravityRoot, isAutomationHookPayload, readQuotaSamples } from '../../core/antigravity-db.mjs';
+import { emptyHostQuota, hostQuotaSamples, hostRoot, isAutomationHookPayload } from '../../core/host-facts.mjs';
 import {
   getBlueprintBinding,
   readBlueprint,
@@ -277,7 +277,7 @@ function loadKnownReviewSubagentIds(transcriptPath, conversationId, appDataDir) 
     }
   }
   if (!brainConvDir && conversationId) {
-    brainConvDir = join(getAntigravityRoot(appDataDir), 'brain', conversationId);
+    brainConvDir = join(hostRoot(appDataDir), 'brain', conversationId);
   }
   if (!brainConvDir) return ids;
 
@@ -802,14 +802,14 @@ function isLowQuotaProtected(conversationId, ctx) {
   const { settings, dataDir, appDataDir, quotaSamplesPath, now = Date.now() } = ctx;
   const qg = settings?.modules?.quotaGuard;
   if (!qg?.quota?.enabled) return false;
-  const quota = readQuotaSamples({
+  const quota = hostQuotaSamples({
     quotaSamplesPath,
     dataDir,
     appDataDir,
     forProtection: true,
     freshnessMinutes: qg.quota.freshnessMinutes,
     now
-  });
+  }) || emptyHostQuota();
   if (quota?.byok?.active) return false;
   return isConversationInWindDown(conversationId, quota, qg, { dataDir, now, includeSoftFreeze: true });
 }

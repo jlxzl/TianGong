@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, sleepSyncMs } from './atomic-fs.mjs';
-import { getAntigravityRoot, readConversationSummaries } from './antigravity-db.mjs';
+import { hostConversationSummaries, hostRoot } from './host-facts.mjs';
 import {
   SHELL_LEVEL_ERROR_CATEGORIES,
   classifyErrorCategory,
@@ -300,7 +300,7 @@ export function restrictBlueprintContext(inputs, wsHash, appDataDir) {
   }
   let scopes;
   try {
-    const root = getAntigravityRoot(appDataDir);
+    const root = hostRoot(appDataDir);
     if (ids.size && assertManagedFile(root, join(root, 'conversation_summaries.db'))) {
       scopes = readConversationWorkspaceScopes([...ids], { appDataDir: root, summaryOnly: true });
     }
@@ -1397,7 +1397,7 @@ function gateTranscriptAllowed(root, conv, wsHash, payload) {
   try {
     const file = join(root, 'conversation_summaries.db');
     const summary = assertManagedFile(root, file)
-      ? readConversationSummaries({ appDataDir: root, conversationIds: [conv] })[0] : null;
+      ? hostConversationSummaries({ appDataDir: root, conversationIds: [conv] })[0] : null;
     if (summary?.workspaceUris?.length) {
       return summary.workspaces.some(ws => ws.path && computeWorkspaceHash(ws.path, { requireExists: false }) === wsHash);
     }
@@ -1466,7 +1466,7 @@ function buildEvidenceItem({ row, payload }, cluster, root, transcriptCache, nor
 }
 
 function evidenceItems(cluster, appDataDir, normRoot, limit) {
-  const root = getAntigravityRoot(appDataDir);
+  const root = hostRoot(appDataDir);
   const transcriptCache = new Map();
   const wsHash = cluster.type === 'gate_intercept' ? computeWorkspaceHash(normRoot, { requireExists: false }) : '';
   return pickSampleRows(cluster.rows, limit)

@@ -52,59 +52,37 @@ import {
   normalizeByokState,
   readByokStateJsonFile
 } from './host-byok.mjs';
+import {
+  BUILTIN_SUBAGENT_NAMES,
+  MONITOR_NAME_REGEX,
+  NARRATOR_NAME_REGEX,
+  emptyHostHierarchy,
+  isAutomationSourceString,
+  isAutomationTagText,
+  isReviewWorkerName,
+  isSwarmSystemRoleName,
+  resolveSwarmTargetMemberFromHierarchy,
+  setHostFactsProvider
+} from './host-facts.mjs';
 
-export const BUILTIN_SUBAGENT_NAMES = Object.freeze(new Set([
-  'research',
-  'browser',
-  'self',
-  'image-generator'
-]));
+// 纯判定与常量统一由宿主事实层维护，此处按原导出名转出以保持对外 API 不变
+export {
+  BUILTIN_SUBAGENT_NAMES,
+  MONITOR_NAME_REGEX,
+  NARRATOR_NAME_REGEX,
+  REVIEW_WORKER_NAME_REGEX,
+  hasAutomationTag,
+  isAutomationHookPayload,
+  isAutomationSourceString,
+  isReviewWorkerName,
+  isSwarmSystemRoleName
+} from './host-facts.mjs';
 
 export const READ_ONLY_OR_SANDBOX_SUBAGENTS = Object.freeze(new Set([
   'research',
   'browser',
   'image-generator'
 ]));
-
-export const MONITOR_NAME_REGEX = /^(?:swarm[-_])?monitor(?:[-_]?\d+)?$/i;
-
-export const NARRATOR_NAME_REGEX = /^(?:swarm[-_])?narrator(?:[-_]?\d+)?$/i;
-
-const AUTOMATION_SOURCE_REGEX = /(?:^|[^a-z])(?:automation|scheduled|schedule|cron)(?:$|[^a-z])/i;
-const AUTOMATION_EXACT_TAGS = Object.freeze(new Set([
-  'automation',
-  'scheduled',
-  'scheduled-automation',
-  'schedule',
-  'cron'
-]));
-
-export function isAutomationSourceString(raw) {
-  const clean = String(raw || '').trim();
-  if (!clean) return false;
-  return AUTOMATION_SOURCE_REGEX.test(clean);
-}
-
-export function hasAutomationTag(tags) {
-  if (!Array.isArray(tags) || tags.length === 0) return false;
-  for (const tag of tags) {
-    const clean = String(tag || '').trim().toLowerCase();
-    if (clean && AUTOMATION_EXACT_TAGS.has(clean)) return true;
-  }
-  return false;
-}
-
-export function isAutomationHookPayload(payload) {
-  if (!payload || typeof payload !== 'object') return false;
-  if (payload.isAutomation === true || payload.isScheduledAutomation === true) return true;
-  for (const field of ['source', 'conversationSource', 'triggerSource', 'origin']) {
-    if (isAutomationSourceString(payload[field])) return true;
-  }
-  if (hasAutomationTag(payload.tags)) return true;
-  if (hasAutomationTag(payload.metadata?.tags)) return true;
-  if (hasAutomationTag(payload.annotations?.tags)) return true;
-  return false;
-}
 
 function hasAutomationTagInAnnotationFile(conversationId, appDataDir) {
   if (!isSafeConversationId(conversationId)) return false;
@@ -121,22 +99,13 @@ function hasAutomationTagInAnnotationFile(conversationId, appDataDir) {
       for (const val of values) {
         if (!Buffer.isBuffer(val) || val.length === 0 || val.length > 64) continue;
         const text = val.toString('utf8').trim().toLowerCase();
-        if (AUTOMATION_EXACT_TAGS.has(text)) return true;
+        if (isAutomationTagText(text)) return true;
       }
     }
   } catch {
     return false;
   }
   return false;
-}
-
-/**
- * 判定 Swarm 成员名是否属于官方系统观察角色（monitor 看门狗 / narrator 叙事观察员）
- */
-export function isSwarmSystemRoleName(agentName) {
-  const name = String(agentName || '').trim();
-  if (!name) return false;
-  return MONITOR_NAME_REGEX.test(name) || NARRATOR_NAME_REGEX.test(name);
 }
 
 /**
@@ -1572,31 +1541,7 @@ export function getConversationHierarchy(
   conversationId,
   { appDataDir, customSubagentNames = null, resolveCustomSubagentNames = null } = {}
 ) {
-  const fallback = {
-    self: {
-      conversationId: String(conversationId || ''),
-      agentName: '',
-      parentConversationId: '',
-      forkParentConversationId: '',
-      isForked: false,
-      rootConversationId: String(conversationId || ''),
-      isChild: false,
-      kind: 'root',
-      isMonitor: false,
-      isNarrator: false,
-      isReadOnlyOrSandboxed: false,
-      source: '',
-      isAutomation: false
-    },
-    ancestors: [],
-    allSwarmWorkers: [],
-    activeSwarmWorkers: [],
-    activeNonMonitorSwarmWorkers: [],
-    allSubagents: [],
-    activeSubagents: [],
-    hasActiveMultiAgent: false,
-    treeHasActiveSwarm: false
-  };
+  const fallback = emptyHostHierarchy(conversationId);
   if (!conversationId) return fallback;
 
   const dbPath = join(getAntigravityRoot(appDataDir), 'conversation_summaries.db');
@@ -1899,25 +1844,6 @@ export function getConversationHierarchy(
   }
 }
 
-const FIXER_WORKER_NAME_REGEX = /(?:^|[-_])fix(?:er)?(?:$|[-_\d])/i;
-export const REVIEW_WORKER_NAME_REGEX = /(?:^|[-_])(?:reviewer|auditor)(?:$|[-_\d])|(?:^|[-_])audit(?:[-_]?\d+)?$/i;
-const REVIEW_WORD_NAME_REGEX = /(?:^|[-_])review(?:$|[-_\d])/i;
-const REVIEW_IMPL_QUALIFIER_REGEX = /(?:^|[-_])(?:page|panel|form|view|ui|impl|cli|writer|component|modal|drawer)(?:$|[-_\d])/i;
-
-/**
- * 统一判定 Swarm 成员名称是否属于独立审查/终审员（先排除 fix/fixer，防 preview-panel / review-ui-page / review-fixer 误判，兼容 review-core）
- */
-export function isReviewWorkerName(agentName) {
-  const name = String(agentName || '').trim();
-  if (!name) return false;
-  if (FIXER_WORKER_NAME_REGEX.test(name)) return false;
-  if (REVIEW_WORKER_NAME_REGEX.test(name)) return true;
-  if (REVIEW_WORD_NAME_REGEX.test(name)) {
-    return !REVIEW_IMPL_QUALIFIER_REGEX.test(name);
-  }
-  return false;
-}
-
 /**
  * 查询某主会话派出的全部 Swarm worker 状态（已排除内置及已登记自定义子代理）
  */
@@ -2074,36 +2000,12 @@ export function resolveSwarmTargetMember(
   memberName,
   { appDataDir, customSubagentNames = null, resolveCustomSubagentNames = null } = {}
 ) {
-  const name = String(memberName || '').trim();
-  const lower = name.toLowerCase();
   const hierarchy = getConversationHierarchy(callerConversationId, {
     appDataDir,
     customSubagentNames,
     resolveCustomSubagentNames
   });
-
-  if (!name || lower === 'coordinator') {
-    return {
-      conversationId: callerConversationId || null,
-      agentName: hierarchy.self.agentName || 'coordinator',
-      isSelf: true
-    };
-  }
-
-  if (hierarchy.self.agentName && hierarchy.self.agentName.toLowerCase() === lower) {
-    return {
-      conversationId: callerConversationId || null,
-      agentName: hierarchy.self.agentName,
-      isSelf: true
-    };
-  }
-
-  const aliveMatch = hierarchy.activeSwarmWorkers.find((w) => !w.killed && w.agentName.toLowerCase() === lower);
-  return {
-    conversationId: aliveMatch ? aliveMatch.conversationId : null,
-    agentName: aliveMatch ? aliveMatch.agentName : name,
-    isSelf: false
-  };
+  return resolveSwarmTargetMemberFromHierarchy(callerConversationId, memberName, hierarchy);
 }
 
 /**
@@ -2573,3 +2475,22 @@ export function readQuotaCycleDetail({
     return { available: false, cycleKey: key, cycle: null, checkpoints: [] };
   }
 }
+
+/**
+ * 构造 Antigravity 宿主事实提供者：把本地数据库读取能力按统一接口暴露给宿主无关模块
+ * 所有方法均为本模块原有导出的直接委托，参数语义与返回值结构保持完全一致
+ */
+export function createAntigravityHostFactsProvider() {
+  return Object.freeze({
+    getHierarchy: (conversationId, opts) => getConversationHierarchy(conversationId, opts || {}),
+    getSwarmChildren: (conversationId, opts) => getSwarmChildren(conversationId, opts || {}),
+    readQuotaSamples: (opts) => readQuotaSamples(opts || {}),
+    readLatestGeneration: (conversationId, opts) => readLatestGeneration(conversationId, opts || {}),
+    getHostRoot: (opts) => getAntigravityRoot(opts),
+    hasRunningConversations: (opts) => hasRunningConversations(opts || {}),
+    readConversationSummaries: (opts) => readConversationSummaries(opts || {})
+  });
+}
+
+// 本模块即 Antigravity 数据库访问层：加载即注册默认提供者，保证非钩子入口（Sidecar / MCP / 脚本）行为一致
+setHostFactsProvider(createAntigravityHostFactsProvider());

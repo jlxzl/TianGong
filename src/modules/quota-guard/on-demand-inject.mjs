@@ -18,7 +18,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readQuotaSamples } from '../../core/antigravity-db.mjs';
+import { emptyHostQuota, hostQuotaSamples } from '../../core/host-facts.mjs';
 import { appendPendingSignal } from '../../core/friction-log.mjs';
 import { isThirdPartyModel } from '../../core/models.mjs';
 import { workspaceHash } from '../../core/workspace-key.mjs';
@@ -592,14 +592,14 @@ function isLowQuotaProtectedForUiCraft(conversationId, ctx, lastUserInput, quota
     const qg = settings?.modules?.quotaGuard;
     if (!qg?.quota?.enabled) return false;
     if (hasEscapeHatch(lastUserInput, '#continue')) return false;
-    const quota = quotaSnapshot ?? readQuotaSamples({
+    const quota = quotaSnapshot ?? (hostQuotaSamples({
       quotaSamplesPath,
       dataDir,
       appDataDir,
       forProtection: true,
       freshnessMinutes: qg.quota.freshnessMinutes,
       now
-    });
+    }) || emptyHostQuota());
     const isByokExempt = Boolean(quota?.byok?.active) && !isThirdPartyModel(String(modelName || ''));
     if (isByokExempt) return false;
     return isConversationInWindDown(conversationId, quota, qg, { dataDir, now, includeSoftFreeze: true });

@@ -15,7 +15,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatModelLabel } from '../../core/models.mjs';
-import { BUILTIN_SUBAGENT_NAMES, isReviewWorkerName } from '../../core/antigravity-db.mjs';
+import { BUILTIN_SUBAGENT_NAMES, isReviewWorkerName } from '../../core/host-facts.mjs';
 import { atomicWriteFileSync, withFileLockSync } from '../../core/atomic-fs.mjs';
 import { readEvents } from '../../core/events.mjs';
 import { resolveEffectiveSettings } from '../../core/project-policy.mjs';

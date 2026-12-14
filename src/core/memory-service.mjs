@@ -178,7 +178,7 @@ function normalizeTitleKey(title) {
  * 标题相同或综合相似度 >= 0.6 记为疑似重复，>= 0.35 记为相关（可能冲突）
  */
 export function findSimilarMemories({ title, body, workspaceHash = '', excludeId = 0 }, ctx = {}) {
-  const candidates = listProjectMemories({ dataDir: ctx.dataDir, excludeArchived: true })
+  const candidates = listProjectMemories({ dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), excludeArchived: true })
     .filter((m) => m.id !== excludeId)
     .filter((m) => m.scope === 'global' || m.scope === 'stack' ||
       (workspaceHash && m.workspaceHash === workspaceHash));
@@ -347,7 +347,7 @@ function finishRetiredFile(snap, ctx, archiveOnly = false) {
 export function flushMemoryHealthIndexes(ctx) {
   let db;
   try {
-    db = openEvolutionDb({ dataDir: ctx.dataDir, readOnly: true });
+    db = openEvolutionDb({ dataDir: ctx.dataDir, readOnly: true, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
     if (!db) return false;
     const pending = db.prepare(`
       SELECT s.key, s.value, m.scope, m.workspace_hash, m.file_path, m.status
@@ -371,7 +371,7 @@ export function flushMemoryHealthIndexes(ctx) {
     }
     let complete = true;
     rebuildAllMemoryIndexes({
-      dataDir: ctx.dataDir, now: ctx.now, extraTargets: [...targets],
+      dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), now: ctx.now, extraTargets: [...targets],
       onIncomplete() { complete = false; }
     });
     for (const ref of dirs.values()) if (!regenerateMemoryDirIndex(ref, ctx).ok) complete = false;
@@ -416,18 +416,18 @@ function persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot = '',
 export function regenerateMemoryDirIndex({ scope, workspaceHash = '' }, ctx = {}) {
   const tiangongHome = homeOf(ctx);
   if (scope === 'global' || scope === 'stack') {
-    const rows = listProjectMemories({ dataDir: ctx.dataDir, status: 'active', sourceType: 'native' })
+    const rows = listProjectMemories({ dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), status: 'active', sourceType: 'native' })
       .filter((m) => (m.scope === 'global' || m.scope === 'stack') && m.filePath);
     rows.sort(compareMemoryDeliveryPriority);
     return writeMemoryIndexFile(getGlobalMemoryDir({ tiangongHome }), rows, { heading: '全局记忆索引', tiangongHome });
   }
   if (scope === 'project_private' && workspaceHash) {
-    const rows = listProjectMemories({ dataDir: ctx.dataDir, workspaceHash, scope: 'project_private', status: 'active', sourceType: 'native' })
+    const rows = listProjectMemories({ dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), workspaceHash, scope: 'project_private', status: 'active', sourceType: 'native' })
       .filter((m) => m.filePath);
     const dir = rows[0]?.filePath ? dirname(rows[0].filePath) : resolveMemoryFileDir({ scope, workspaceHash, tiangongHome, create: false });
     if (!dir) return { ok: false, reason: 'no_memory_dir' };
     rows.sort(compareMemoryDeliveryPriority);
-    const meta = readWorkspaceMeta(workspaceHash, { dataDir: ctx.dataDir });
+    const meta = readWorkspaceMeta(workspaceHash, { dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
     const heading = meta?.name ? `${meta.name} 项目记忆索引` : '项目记忆索引';
     return writeMemoryIndexFile(dir, rows, { heading, tiangongHome });
   }
@@ -450,10 +450,10 @@ function refreshAfterWrite({ scope, workspaceHash = '' }, ctx = {}) {
   if (!ctx.dataDir) return;
   try {
     if (workspaceHash && (scope === 'project_private' || scope === 'project_shared')) {
-      rebuildMemoryIndex(workspaceHash, { dataDir: ctx.dataDir, stackTags: collectStackTagsFromIndex(workspaceHash, ctx.dataDir) });
+      rebuildMemoryIndex(workspaceHash, { dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), stackTags: collectStackTagsFromIndex(workspaceHash, ctx.dataDir) });
     } else if (scope === 'global' || scope === 'stack') {
       // 全局与技术栈记忆出现在所有工作区的送达索引里（含无工作区会话用的全局索引）
-      rebuildAllMemoryIndexes({ dataDir: ctx.dataDir });
+      rebuildAllMemoryIndexes({ dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
     }
   } catch {
     // 送达索引刷新 Fail-Open
@@ -662,7 +662,7 @@ export function saveMemory(input = {}, ctx = {}) {
           ...(ws ? { workspaceRoot: ws.normRoot } : {})
         },
         draftPayload: buildProposalDraft(value, route)
-      }, { dataDir: ctx.dataDir, now: nowMs });
+      }, { dataDir: ctx.dataDir, now: nowMs, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
       if (proposal.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
       if (proposal.rejected) {
         if (proposal.reason === 'dedupe_conflict') return fail('CONFLICT', '同名待审提案的内容不同，请先核对原提案。');
@@ -685,7 +685,7 @@ export function saveMemory(input = {}, ctx = {}) {
 
     // 项目记忆：当场生效
     const wsHash = ws.wsHash;
-    recordWorkspaceMeta(wsHash, { workspaceRoot: ws.normRoot, dataDir: ctx.dataDir, now: nowMs });
+    recordWorkspaceMeta(wsHash, { workspaceRoot: ws.normRoot, dataDir: ctx.dataDir, now: nowMs, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
     const outcome = withMemoryTransaction((db, defer) => {
       const filesToDelete = [];
       const existing = db.prepare(
@@ -794,7 +794,7 @@ export function saveMemory(input = {}, ctx = {}) {
         superseded.push(oldId);
       }
       return { memoryId, action, revisionId, filePath: after.filePath, superseded, filesToDelete, reactivated };
-    }, { dataDir: ctx.dataDir, now: nowMs });
+    }, { dataDir: ctx.dataDir, now: nowMs, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
 
     if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
     const res = outcome.value;
@@ -831,7 +831,7 @@ export function saveMemory(input = {}, ctx = {}) {
 function loadMemoryOrFail(id, ctx) {
   const numId = Math.trunc(Number(id));
   if (!Number.isInteger(numId) || numId <= 0) return { error: fail('INVALID_PARAMS', 'id 必须为正整数') };
-  const list = listProjectMemories({ dataDir: ctx.dataDir, ids: [numId] });
+  const list = listProjectMemories({ dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), ids: [numId] });
   const mem = list[0];
   if (!mem) return { error: fail('NOT_FOUND', `未找到记忆 #${numId}`) };
   if (mem.sourceType === 'external') {
@@ -859,7 +859,7 @@ function proposeMemoryChange(mem, { action, patch = {}, reason }, ctx) {
     draftPayload: { memoryId: mem.id, action, patch, reason },
     dedupeKey: `memory_update:${mem.id}:${action}:${computeMemoryContentHash(JSON.stringify(patch))}` +
       (sharedVersion ? ':' + sharedVersion : '')
-  }, { dataDir: ctx.dataDir, now: nowOf(ctx.now) });
+  }, { dataDir: ctx.dataDir, now: nowOf(ctx.now), ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
   if (proposal.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
   if (proposal.reason === 'dedupe_conflict') return fail('CONFLICT', '已有不同的待审修订，请先核对原提案。');
   if (proposal.rejected) return fail('INBOX_FULL', '演进收件箱已满，请先在面板处理待审提案');
@@ -966,7 +966,7 @@ export function applyMemoryPatch(memoryId, patch, {
     }
     scope = applied.after.scope;
     wsHash = applied.after.workspaceHash;
-    const meta = wsHash ? readWorkspaceMeta(wsHash, { dataDir: ctx.dataDir }) : null;
+    const meta = wsHash ? readWorkspaceMeta(wsHash, { dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) }) : null;
     const after = isHardTier(currentTier) ? readMemorySnapshotInTx(db, memoryId) :
       persistMemoryFileInTx(db, memoryId, { tiangongHome, workspaceRoot: meta?.workspaceRoot || '', original, defer });
     const revisionId = insertMemoryRevisionInTx(db, {
@@ -998,7 +998,7 @@ export function applyMemoryPatch(memoryId, patch, {
     }, { now: nowMs });
     if (approvalId) approvePendingInTx(db, approvalId, nowMs);
     return { ok: true, revisionId, filePath: after.filePath, before: applied.before, after, contentHash: original?.contentHash, reactivated };
-  }, { dataDir: ctx.dataDir, now: nowMs });
+  }, { dataDir: ctx.dataDir, now: nowMs, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
   if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
   const res = outcome.value;
   if (!res.ok) return res.owner ? titleConflictFailure(res.owner) : fail(res.code || 'UPDATE_FAILED', res.message || '修订失败');
@@ -1056,7 +1056,7 @@ export function applyMemoryForget(memoryId, {
     }, { now: nowMs });
     if (approvalId) approvePendingInTx(db, approvalId, nowMs);
     return { ok: true, revisionId, before, contentHash: original?.contentHash };
-  }, { dataDir: ctx.dataDir, now: nowMs });
+  }, { dataDir: ctx.dataDir, now: nowMs, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
   if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
   const res = outcome.value;
   if (!res.ok) return fail(res.code || 'FORGET_FAILED', res.message || '删除失败');
@@ -1286,7 +1286,7 @@ export function getMemories(input = {}, ctx = {}) {
     const ids = [...new Set(rawIds.map((v) => Math.trunc(Number(v))).filter((v) => Number.isInteger(v) && v > 0))];
     if (ids.length === 0) return fail('INVALID_PARAMS', 'ids 至少包含一个正整数编号');
     if (ids.length > MAX_GET_IDS) return fail('TOO_MANY', `一次最多取 ${MAX_GET_IDS} 条`);
-    const rows = listProjectMemories({ dataDir: ctx.dataDir, ids });
+    const rows = listProjectMemories({ dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), ids });
     // 开关可能已经关闭而数据库仍在等独占锁。面板保留原文，模型按缺失处理，不记送达。
     const disabled = rows.some(m => m.sourceType === 'external' && m.sourceEvidence?.importer === 'claude') &&
       readImportEnabledForDelivery('claude', ctx) === false;
@@ -1343,7 +1343,7 @@ export function getMemories(input = {}, ctx = {}) {
         channel: 'memory_get',
         conversationId: String(ctx.conversationId || ''),
         workspaceHash: byId.get(it.id)?.workspaceHash || ''
-      })), { dataDir: ctx.dataDir, now: nowOf(ctx.now) });
+      })), { dataDir: ctx.dataDir, now: nowOf(ctx.now), ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
     }
     return { ok: true, items: redactCredentialsDeep(items).value, missing };
   } catch (err) {
@@ -1370,7 +1370,7 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
     if (type && !MEMORY_TYPES.includes(type)) return fail('INVALID_TYPE', `type 必须为 ${MEMORY_TYPES.join(' / ')} 之一`);
     const limit = Math.max(1, Math.min(MAX_SEARCH_RESULTS, Math.trunc(Number(input.limit) || 8)));
     const res = searchMemories({
-      dataDir: ctx.dataDir, query, workspaceHash: wsHash, memoryType: type, limit,
+      dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), query, workspaceHash: wsHash, memoryType: type, limit,
       excludedImporter: readImportEnabledForDelivery('claude', ctx) === false ? 'claude' : ''
     });
     return {
@@ -1460,7 +1460,7 @@ export function materializeMemoryFile(id, {
       }, { now: nowMs });
       if (proposalId) approvePendingInTx(db, proposalId, nowMs);
       return { ok: true, filePath: after.filePath, id: memoryId, created: !isUpdate, updated: isUpdate, reactivated };
-    }, { dataDir: ctx.dataDir, now: nowMs, skipIfLocked: ctx.skipIfLocked !== false });
+    }, { dataDir: ctx.dataDir, now: nowMs, skipIfLocked: ctx.skipIfLocked !== false, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
     if (outcome.skipped) return { ...outcome, ok: false };
     if (!outcome.value?.ok) return outcome.value;
     const { reactivated, ...result } = outcome.value;
@@ -1567,7 +1567,7 @@ export function discardMemoryFileEdit(id, hash, ctx = {}) {
     if (snap.status === 'archived') return fail('CONFLICT', '记忆已归档，请在文件中手工恢复');
     const after = persistMemoryFileInTx(db, id, { tiangongHome, original, defer });
     return { ok: true, after };
-  }, { dataDir: ctx.dataDir, now });
+  }, { dataDir: ctx.dataDir, now, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
   if (outcome.skipped) return fail('LOCKED', '记忆库正忙，请稍后重试');
   if (!outcome.value.ok) return outcome.value;
   const { after } = outcome.value;
@@ -1603,7 +1603,7 @@ function rollbackAnchorRevision(rev, ctx) {
       detail: { action: 'anchor_rollback', rollbackOf: rev.id, revisionId, reason }
     }, { now });
     return { ok: true, memoryId: current.id, revisionId };
-  }, { dataDir: ctx.dataDir, now });
+  }, { dataDir: ctx.dataDir, now, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
   return outcome.skipped ? fail('LOCKED', '演进库正被独占，请稍后再试') : outcome.value;
 }
 
@@ -1650,7 +1650,7 @@ function rollbackHealthRevision(rev, ctx) {
           db.prepare('UPDATE project_memories SET file_path = ? WHERE id = ?').run(path, current.id);
         } else original = null;
       }
-      const meta = readWorkspaceMeta(current.workspaceHash, { dataDir: ctx.dataDir });
+      const meta = readWorkspaceMeta(current.workspaceHash, { dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
       after = persistMemoryFileInTx(db, current.id, {
         tiangongHome: home, workspaceRoot: meta?.workspaceRoot || '', original, defer
       });
@@ -1666,7 +1666,7 @@ function rollbackHealthRevision(rev, ctx) {
     }, { now });
     return { ok: true, memoryId: current.id, revisionId, archiveFile: archiving ? current : null,
       ...(target.filePath && target.filePath !== after.filePath ? { relocatedFrom: target.filePath } : {}) };
-  }, { dataDir: ctx.dataDir, now });
+  }, { dataDir: ctx.dataDir, now, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
   if (outcome.skipped) return fail('LOCKED', '演进库正被独占，请稍后再试');
   const { archiveFile, ...result } = outcome.value;
   if (!result.ok) return result;
@@ -1679,7 +1679,7 @@ function rollbackHealthRevision(rev, ctx) {
  */
 export function rollbackMemoryRevision(revisionId, ctx = {}) {
   try {
-    const rev = getMemoryRevision(revisionId, { dataDir: ctx.dataDir });
+    const rev = getMemoryRevision(revisionId, { dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
     if (!rev) return fail('NOT_FOUND', `未找到修订 #${revisionId}`);
     if (rev.rolledBackMs) return fail('ALREADY_ROLLED_BACK', `修订 #${revisionId} 已撤销过`);
     if (rev.action === 'review') return reviewTransaction({ ...ctx, now: nowOf(ctx.now) }, rev);
@@ -1697,7 +1697,7 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
         (rev.action === 'update' && rev.actor === 'auto' &&
           !isDeepStrictEqual(rev.before?.codeAnchors, rev.after?.codeAnchors))) return rollbackAnchorRevision(rev, ctx);
     if (rev.action === 'health_adjust' || rev.action === 'health_rollback') return rollbackHealthRevision(rev, ctx);
-    const current = listProjectMemories({ dataDir: ctx.dataDir, ids: [rev.memoryId] })[0] || null;
+    const current = listProjectMemories({ dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), ids: [rev.memoryId] })[0] || null;
     if (current?.sourceType === 'external' || rev.actor === 'import') {
       return fail('READ_ONLY', '外部记忆跟随来源文件，不能撤销导入修订；需要修改时先「转为天工记忆」');
     }
@@ -1713,7 +1713,7 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
       res = applyMemoryForget(rev.memoryId, { reason, actor, source: 'rollback', rollbackOf: rev.id }, ctx);
     } else if (!rev.after) {
       const snap = rev.before;
-      const meta = snap.workspaceHash ? readWorkspaceMeta(snap.workspaceHash, { dataDir: ctx.dataDir }) : null;
+      const meta = snap.workspaceHash ? readWorkspaceMeta(snap.workspaceHash, { dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) }) : null;
       const outcome = withMemoryTransaction((db, defer) => {
         if (newerReviewInTx(db, snap.id, rev.id)) return reviewConflict();
         if (readMemorySnapshotInTx(db, snap.id)) return { ok: false, code: 'CONFLICT' };
@@ -1776,7 +1776,7 @@ export function rollbackMemoryRevision(revisionId, ctx = {}) {
           memoryId: snap.id, eventType: 'restored', workspaceHash: snap.workspaceHash, channel: 'rollback', detail: { rollbackOf: rev.id }
         }, { now: nowMs });
         return { ok: true, revisionId: revisionIdNew, relocatedFrom: snap.filePath && after.filePath !== snap.filePath ? snap.filePath : '' };
-      }, { dataDir: ctx.dataDir, now: nowMs });
+      }, { dataDir: ctx.dataDir, now: nowMs, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
       if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
       res = outcome.value.ok
         ? outcome.value
@@ -1831,7 +1831,7 @@ export function markMemoryDuplicate(input = {}, ctx = {}) {
   try {
     const id = Math.trunc(Number(input.id));
     if (!Number.isInteger(id) || id <= 0) return fail('INVALID_PARAMS', 'id 必须为正整数');
-    const mem = listProjectMemories({ dataDir: ctx.dataDir, ids: [id] })[0];
+    const mem = listProjectMemories({ dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), ids: [id] })[0];
     if (!mem) return fail('NOT_FOUND', `未找到记忆 #${id}`);
     if (mem.sourceType === 'external') return fail('READ_ONLY', '外部记忆本身不做重复标注；请标注对应的天工记忆');
     let duplicateOf = null;
@@ -1839,7 +1839,7 @@ export function markMemoryDuplicate(input = {}, ctx = {}) {
       const t = input.target;
       const memoryId = Math.trunc(Number(t.memoryId));
       if (Number.isInteger(memoryId) && memoryId > 0) {
-        const ext = listProjectMemories({ dataDir: ctx.dataDir, ids: [memoryId] })[0];
+        const ext = listProjectMemories({ dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), ids: [memoryId] })[0];
         if (!ext) return fail('NOT_FOUND', `未找到外部记忆 #${memoryId}`);
         if (ext.sourceType !== 'external') return fail('NOT_EXTERNAL', `#${memoryId} 不是外部记忆`);
         duplicateOf = { memoryId, ...(t.note ? { note: String(t.note) } : {}) };
@@ -1884,7 +1884,7 @@ export function convertExternalMemory(input = {}, ctx = {}) {
   try {
     const id = Math.trunc(Number(input.id));
     if (!Number.isInteger(id) || id <= 0) return fail('INVALID_PARAMS', 'id 必须为正整数');
-    const mem = listProjectMemories({ dataDir: ctx.dataDir, ids: [id] })[0];
+    const mem = listProjectMemories({ dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), ids: [id] })[0];
     if (!mem) return fail('NOT_FOUND', `未找到记忆 #${id}`);
     if (mem.sourceType !== 'external') return fail('NOT_EXTERNAL', `#${id} 已是天工记忆`);
     const toGlobal = String(input.scope || '') === 'global';
@@ -1894,7 +1894,7 @@ export function convertExternalMemory(input = {}, ctx = {}) {
         ws = resolveWorkspace(input.workspaceRoot);
         if (!ws) return fail('INVALID_WORKSPACE', `工作区路径不存在或无法访问：${input.workspaceRoot}`);
       } else if (mem.workspaceHash) {
-        const meta = readWorkspaceMeta(mem.workspaceHash, { dataDir: ctx.dataDir });
+        const meta = readWorkspaceMeta(mem.workspaceHash, { dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
         ws = { normRoot: meta?.workspaceRoot || '', wsHash: mem.workspaceHash };
       } else {
         return fail('MISSING_WORKSPACE', '这条外部记忆还没有关联工作区：请先在导入设置里指定工作区，或选择转为全局记忆');
@@ -1904,7 +1904,7 @@ export function convertExternalMemory(input = {}, ctx = {}) {
     const tiangongHome = homeOf(ctx);
     const scope = toGlobal ? 'global' : 'project_private';
     const wsHash = toGlobal ? '' : ws.wsHash;
-    if (ws?.normRoot) recordWorkspaceMeta(wsHash, { workspaceRoot: ws.normRoot, dataDir: ctx.dataDir, now: nowMs });
+    if (ws?.normRoot) recordWorkspaceMeta(wsHash, { workspaceRoot: ws.normRoot, dataDir: ctx.dataDir, now: nowMs, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
     const importer = String(mem.sourceEvidence?.importer || '');
     const label = IMPORTER_LABELS[importer] || '外部';
     const outcome = withMemoryTransaction((db, defer) => {
@@ -1956,7 +1956,7 @@ export function convertExternalMemory(input = {}, ctx = {}) {
         detail: { revisionId, importer }
       }, { now: nowMs });
       return { ok: true, revisionId, filePath: after.filePath, title };
-    }, { dataDir: ctx.dataDir, now: nowMs });
+    }, { dataDir: ctx.dataDir, now: nowMs, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
     if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
     if (!outcome.value?.ok) return fail(outcome.value?.code || 'CONVERT_FAILED', '转为天工记忆失败');
     refreshAfterWrite({ scope, workspaceHash: wsHash }, ctx);
@@ -2021,7 +2021,7 @@ export function reconcileMemoryFiles(ctx = {}) {
       if (parsed && issues.length) clearMemoryFileIssue(tiangongHome, path);
       return parsed;
     };
-    const rows = listProjectMemories({ dataDir: ctx.dataDir, sourceType: 'native' })
+    const rows = listProjectMemories({ dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), sourceType: 'native' })
       .filter((m) => m.filePath && m.scope !== 'project_shared');
     const referenced = new Map(rows.map((m) => [pathKey(m.filePath), m]));
     // 删除时没删掉的文件先重试（路径已被在用的记忆重新引用、或之后被改过的只移出清单）
@@ -2099,7 +2099,7 @@ export function reconcileMemoryFiles(ctx = {}) {
                 hashMemoryFileBytes(relinkFile) !== parsed.contentHash || existsSync(m.filePath)) return false;
             return db.prepare('UPDATE project_memories SET file_path = ? WHERE id = ? AND file_path = ? AND content_hash = ?')
               .run(relinkFile, m.id, m.filePath, m.contentHash).changes > 0;
-          }, { dataDir: ctx.dataDir, now: nowMs });
+          }, { dataDir: ctx.dataDir, now: nowMs, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
           if (!linked.value) {
             stats.skipped += 1;
             continue;
@@ -2134,7 +2134,7 @@ export function reconcileMemoryFiles(ctx = {}) {
     }
 
     const orphanIds = [...parsedUnref.values()].map((p) => p.id).filter((id) => Number.isInteger(id) && id > 0);
-    const fileHistory = orphanIds.length > 0 ? listMemoryFileHistory(orphanIds, { dataDir: ctx.dataDir }) : new Map();
+    const fileHistory = orphanIds.length > 0 ? listMemoryFileHistory(orphanIds, { dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) }) : new Map();
     for (const [file, parsed] of parsedUnref.entries()) {
       // 还在待删清单里的（删除时被占用、内容核对过）：本轮跳过，下轮重试，不当成手工新增的记忆以新编号复活
       if (queuedDeletes.has(pathKey(file))) {
@@ -2186,7 +2186,7 @@ export function reconcileMemoryFiles(ctx = {}) {
           memoryId: id, action: 'create', actor: 'file', reason: '手工新增的记忆文件', before: null, after, evidence: {}, now: nowMs
         });
         return { ok: true };
-      }, { dataDir: ctx.dataDir, now: nowMs });
+      }, { dataDir: ctx.dataDir, now: nowMs, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
       if (outcome.value?.ok) {
         stats.added += 1;
         touch(owner.scope, owner.workspaceHash);
@@ -2247,7 +2247,7 @@ function applyFileEdit(m, parsed, ctx) {
         current.contentHash !== m.contentHash || !isInsideMemoryDir(parsed.filePath, homeOf(ctx)) ||
         hashMemoryFileBytes(parsed.filePath) !== parsed.contentHash) return 'skipped';
     return applyFileEditInTx(db, current, parsed, nowMs, '记忆文件被手工修改');
-  }, { dataDir: ctx.dataDir, now: nowMs });
+  }, { dataDir: ctx.dataDir, now: nowMs, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
   if (outcome.value === 'updated') refreshAfterWrite({ scope: m.scope, workspaceHash: m.workspaceHash }, ctx);
   return outcome.value || 'skipped';
 }
@@ -2343,7 +2343,7 @@ export function redactMemoryFileSecrets(ctx = {}) {
   const out = { ok: true, files: 0, redacted: 0, failed: 0, failures: [], items: [] };
   try {
     const rowsByPath = new Map(
-      listProjectMemories({ dataDir: ctx.dataDir, sourceType: 'native' })
+      listProjectMemories({ dataDir: ctx.dataDir, ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}), sourceType: 'native' })
         .filter((m) => m.filePath)
         .map((m) => [pathKey(m.filePath), m])
     );
@@ -2364,7 +2364,7 @@ export function redactMemoryFileSecrets(ctx = {}) {
       const result = withEvolutionWriteTransaction((db) => {
         const stmt = db.prepare('UPDATE project_memories SET content_hash = ? WHERE id = ? AND content_hash = ?');
         for (const u of hashUpdates) stmt.run(u.hash, u.id, u.before);
-      }, { dataDir: ctx.dataDir, skipIfLocked: ctx.skipIfLocked !== false, now: nowOf(ctx.now) });
+      }, { dataDir: ctx.dataDir, skipIfLocked: ctx.skipIfLocked !== false, now: nowOf(ctx.now), ...(ctx.tiangongHome ? { tiangongHome: ctx.tiangongHome } : {}) });
       if (result.skipped) throw new Error('索引哈希未同步');
     }
   } catch {

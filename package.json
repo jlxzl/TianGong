@@ -8,10 +8,13 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:release": "node scripts/build-release.mjs",
+    "build:dsh": "node scripts/build-dsh.mjs",
     "test": "node scripts/test.mjs",
     "test:quick": "node scripts/test.mjs --quick",
     "test:related": "node scripts/test.mjs --related",
-    "install:plugin": "node -e \"const {spawnSync}=require('child_process');const args=['-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/install.ps1'];let r=spawnSync('pwsh',args,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'){r=spawnSync('powershell',args,{stdio:'inherit'});}process.exit(r.status??1);\""
+    "install:plugin": "node -e \"const {spawnSync}=require('child_process');const args=['-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/install.ps1'];let r=spawnSync('pwsh',args,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'){r=spawnSync('powershell',args,{stdio:'inherit'});}process.exit(r.status??1);\"",
+    "build:dsh:release": "node scripts/build-dsh-release.mjs",
+    "check:dsh": "node scripts/dsh-delivery-check.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",

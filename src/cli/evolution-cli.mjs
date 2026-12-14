@@ -12,6 +12,9 @@ import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readFileSyncWithRetry } from '../core/atomic-fs.mjs';
 import { parseLosslessJson } from '../core/checked-json.mjs';
+// CLI 属于 Antigravity 侧入口：显式注册 AG 宿主事实提供者，保证 scan / evidence 读取的
+// 宿主根目录与会话摘要与以往一致（提炼核心已改为经 host-facts 读取，不再静态依赖 AG 数据库层）。
+import '../core/host-facts-antigravity.mjs';
 import { INBOX_STATUSES } from '../core/evolution-contract.mjs';
 import { formatEvolveAppDirArgument, validateProposalInput } from '../core/evolution-engine.mjs';
 import {

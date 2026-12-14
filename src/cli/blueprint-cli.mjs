@@ -16,6 +16,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+// Antigravity 入口：注册宿主事实提供者，保证 advance 的接力评估能读到真实会话事实（与 relay-cli / evolution-cli 一致）
+import '../core/host-facts-antigravity.mjs';
 import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-redact.mjs';
 import { decodeUtf8Text } from '../core/text-file-encoding.mjs';
 import {

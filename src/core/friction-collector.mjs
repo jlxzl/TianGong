@@ -23,10 +23,10 @@ import {
   readFileSyncWithRetry
 } from './atomic-fs.mjs';
 import {
-  getAntigravityRoot,
-  getSwarmChildren,
-  readConversationSummaries
-} from './antigravity-db.mjs';
+  hostConversationSummaries,
+  hostRoot,
+  hostSwarmChildren
+} from './host-facts.mjs';
 import {
   ERROR_SIGNAL_RE,
   classifyErrorCategory,
@@ -1749,8 +1749,8 @@ function createWorkspaceContext(convIds, appDataDir, workspaceByConversation) {
   const ctx = {
     summaryById: new Map(),
     senderById: new Map(),
-    brainDir: join(getAntigravityRoot(appDataDir), 'brain'),
-    loadSummary: (cid) => readConversationSummaries({ appDataDir, conversationIds: [cid] })[0] || null
+    brainDir: join(hostRoot(appDataDir), 'brain'),
+    loadSummary: (cid) => hostConversationSummaries({ appDataDir, conversationIds: [cid] })[0] || null
   };
   prefetchSummaries(ctx.summaryById, convIds, appDataDir);
   const hashes = new Map();
@@ -1783,7 +1783,7 @@ export function readConversationWorkspaceScopes(convIds, { appDataDir, summaryOn
 }
 
 function discoverRecentSessionTranscripts({ appDataDir, nowMs, windowMs, maxSessions, sessions }) {
-  const brainDir = join(getAntigravityRoot(appDataDir), 'brain');
+  const brainDir = join(hostRoot(appDataDir), 'brain');
   if (!existsSync(brainDir)) return [];
 
   const cutoffMs = nowMs - windowMs;
@@ -1876,7 +1876,7 @@ function transcriptPathFor(brainDir, convId) {
 
 // 摘要只有最后修改时间，用它排序会把持续较久的前一批放到后一批之后。
 function dispatchWorkers(parentId, names, appDataDir, brainDir) {
-  const workers = getSwarmChildren(parentId, { appDataDir }).allWorkers;
+  const workers = hostSwarmChildren(parentId, { appDataDir }).allWorkers;
   const matches = [];
   for (const worker of workers) {
     const cid = worker.conversationId;
@@ -1916,7 +1916,7 @@ function prefetchSummaries(summaryById, cids, appDataDir) {
     for (const c of need) summaryById.set(c, null);
     layer = new Set();
     try {
-      for (const row of readConversationSummaries({ appDataDir, conversationIds: need })) {
+      for (const row of hostConversationSummaries({ appDataDir, conversationIds: need })) {
         summaryById.set(row.conversationId, row);
         if (row.parentConversationId && (!row.projectId || !row.workspaces?.length)) layer.add(row.parentConversationId);
       }
@@ -2065,7 +2065,7 @@ export function readEvolveSignalScope(convIds, { dataDir, appDataDir, parents, u
       } else ids.push(cid);
     }
     if (!ids.length) return scope;
-    const root = getAntigravityRoot(appDataDir);
+    const root = hostRoot(appDataDir);
     if (!assertManagedFile(root, join(root, 'conversation_summaries.db'))) return scope;
     const ctx = { ...createWorkspaceContext(ids, root), ...project, state };
     if (parents) {
@@ -2388,7 +2388,7 @@ function backfillMissingWorkspaces({ dataDir, appDataDir, state, nowMs, skipIfLo
   for (const [cid, scope] of scopes) {
     if (scope.workspaceHash) mapping.set(cid, scope.workspaceHash);
   }
-  const brainDir = join(getAntigravityRoot(appDataDir), 'brain');
+  const brainDir = join(hostRoot(appDataDir), 'brain');
   const knownRoots = listRecordedWorkspaceMetas({ dataDir })
     .filter((m) => m.workspaceRoot && m.workspaceHash)
     .map((m) => ({

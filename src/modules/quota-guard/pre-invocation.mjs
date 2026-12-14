@@ -14,11 +14,13 @@ import {
   isThirdPartyModel
 } from '../../core/models.mjs';
 import {
-  getConversationHierarchy,
-  isAutomationHookPayload,
-  readLatestGeneration,
-  readQuotaSamples
-} from '../../core/antigravity-db.mjs';
+  emptyHostHierarchy,
+  emptyHostQuota,
+  hostHierarchy,
+  hostLatestGeneration,
+  hostQuotaSamples,
+  isAutomationHookPayload
+} from '../../core/host-facts.mjs';
 import { resolveWorkspaceHintFromPayload } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { appendPendingSignal } from '../../core/friction-log.mjs';
@@ -57,10 +59,10 @@ export function handlePreInvocation(payload, ctx) {
   let cachedHierarchy = null;
   const getHierarchy = () => {
     if (!cachedHierarchy) {
-      cachedHierarchy = getConversationHierarchy(conversationId, {
+      cachedHierarchy = hostHierarchy(conversationId, {
         appDataDir,
         resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
-      });
+      }) || emptyHostHierarchy(conversationId);
     }
     return cachedHierarchy;
   };
@@ -110,7 +112,7 @@ export function handlePreInvocation(payload, ctx) {
     !hasEscapeHatch(lastUserInput, '#force') &&
     conversationId
   ) {
-    const latestGen = readLatestGeneration(conversationId, {
+    const latestGen = hostLatestGeneration(conversationId, {
       appDataDir,
       targetModel: payload.modelName
     });
@@ -269,14 +271,14 @@ export function handlePreInvocation(payload, ctx) {
     !hasEscapeHatch(lastUserInput, '#continue') &&
     conversationId
   ) {
-    quotaSnapshot = readQuotaSamples({
+    quotaSnapshot = hostQuotaSamples({
       quotaSamplesPath,
       dataDir,
       appDataDir,
       forProtection: true,
       freshnessMinutes: qg.quota.freshnessMinutes,
       now
-    });
+    }) || emptyHostQuota();
     const quota = quotaSnapshot;
 
     // 个人 Gemini API Key（BYOK）生效的本地会话自动豁免订阅低配额收尾，规则 8/10/11 保持启用

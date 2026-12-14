@@ -3,7 +3,7 @@
  * 借用这条关联。送达另查实际账本，当前触发器能命中不等于当时已经送达。
  */
 import { join } from 'node:path';
-import { getAntigravityRoot, readConversationSummaries } from './antigravity-db.mjs';
+import { hostConversationSummaries, hostRoot } from './host-facts.mjs';
 import { dispatchCandidateKey, readMemoryIndex, readMemorySnapshotInTx } from './evolution-store.mjs';
 import { hostAllows, matchCommandPattern } from './memory-delivery-format.mjs';
 import { matchGlob } from './path-glob.mjs';
@@ -253,9 +253,11 @@ export function readSignalHistory(db, memories, conversationIds, { untilId, nowM
 function addChildSessions(children, ids, appDataDir) {
   if (!ids.length) return;
   try {
-    const root = getAntigravityRoot(appDataDir);
+    // 宿主数据根与会话摘要都经宿主事实层读取：AG 入口注册 AG 提供者，DSH 入口不注册，
+    // 因此共享判定逻辑不再静态依赖 Antigravity 数据库访问层。
+    const root = hostRoot(appDataDir);
     if (!assertManagedFile(root, join(root, 'conversation_summaries.db'))) return;
-    for (const summary of readConversationSummaries({ appDataDir, conversationIds: ids })) {
+    for (const summary of hostConversationSummaries({ appDataDir, conversationIds: ids })) {
       if (summary.parentConversationId && summary.parentConversationId !== summary.conversationId) {
         children.add(summary.conversationId);
       }

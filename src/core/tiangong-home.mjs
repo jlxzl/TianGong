@@ -105,8 +105,40 @@ export function resolveTiangongHome(opts) {
   return join(homedir(), TIANGONG_HOME_DIRNAME);
 }
 
+// 宿主（如 DSH 插件配置）显式指定的 dataDir → 天工共享根绑定。
+// 只影响显式登记的数据目录；未登记时仍走 显式 tiangongHome > 隔离开关嵌套目录 > 环境变量/默认 的旧解析。
+const DATA_DIR_HOME_OVERRIDES = new Map();
+
+function dataDirHomeOverrideKey(dir) {
+  const resolved = resolve(String(dir).trim());
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 /**
- * 供接收插件数据目录参数的数据模块解析天工目录：显式 tiangongHome > 隔离开关下的嵌套目录 > resolveTiangongHome()
+ * 为一个插件数据目录登记显式的天工共享根，让后续只传 dataDir 的共享函数也命中同一共享库。
+ * 供宿主配置了自定义 tiangongHome 的入口调用；返回注销函数。
+ * @param {string} dataDir 插件数据目录
+ * @param {string} tiangongHome 天工共享根
+ */
+export function registerTiangongHomeForData(dataDir, tiangongHome) {
+  const dir = typeof dataDir === 'string' ? dataDir.trim() : '';
+  const home = typeof tiangongHome === 'string' ? tiangongHome.trim() : '';
+  if (!dir) return () => {};
+  // 传空串表示显式注销：同一数据目录重新加载为「未配置 tiangongHome」时不得残留旧绑定。
+  if (!home) {
+    DATA_DIR_HOME_OVERRIDES.delete(dataDirHomeOverrideKey(dir));
+    return () => {};
+  }
+  const key = dataDirHomeOverrideKey(dir);
+  const resolvedHome = resolve(home);
+  DATA_DIR_HOME_OVERRIDES.set(key, resolvedHome);
+  return () => {
+    if (DATA_DIR_HOME_OVERRIDES.get(key) === resolvedHome) DATA_DIR_HOME_OVERRIDES.delete(key);
+  };
+}
+
+/**
+ * 供接收插件数据目录参数的数据模块解析天工目录：显式 tiangongHome > 数据目录登记的共享根 > 隔离开关下的嵌套目录 > resolveTiangongHome()
  * @param {string | { dataDir?: string, appDataDir?: string, tiangongHome?: string }} [dataDirOrOpts]
  */
 export function resolveTiangongHomeForData(dataDirOrOpts) {
@@ -116,16 +148,20 @@ export function resolveTiangongHomeForData(dataDirOrOpts) {
   if (typeof opts.tiangongHome === 'string' && opts.tiangongHome.trim()) {
     return resolve(opts.tiangongHome.trim());
   }
-  if (process.env[TIANGONG_HOME_PER_DATA_DIR_ENV] === '1') {
-    let explicitDir = '';
-    if (typeof opts.dataDir === 'string' && opts.dataDir.trim()) {
-      explicitDir = opts.dataDir.trim();
-    } else if (typeof opts.appDataDir === 'string' && opts.appDataDir.trim()) {
-      explicitDir = join(opts.appDataDir.trim(), 'plugin_data', 'tiangong');
-    } else if (typeof process.env.PLUGIN_DATA === 'string' && process.env.PLUGIN_DATA.trim()) {
-      explicitDir = process.env.PLUGIN_DATA.trim();
-    }
-    if (explicitDir) return join(resolve(explicitDir), NESTED_TIANGONG_HOME_DIRNAME);
+  let explicitDir = '';
+  if (typeof opts.dataDir === 'string' && opts.dataDir.trim()) {
+    explicitDir = opts.dataDir.trim();
+  } else if (typeof opts.appDataDir === 'string' && opts.appDataDir.trim()) {
+    explicitDir = join(opts.appDataDir.trim(), 'plugin_data', 'tiangong');
+  } else if (typeof process.env.PLUGIN_DATA === 'string' && process.env.PLUGIN_DATA.trim()) {
+    explicitDir = process.env.PLUGIN_DATA.trim();
+  }
+  if (explicitDir) {
+    const mapped = DATA_DIR_HOME_OVERRIDES.get(dataDirHomeOverrideKey(explicitDir));
+    if (mapped) return mapped;
+  }
+  if (process.env[TIANGONG_HOME_PER_DATA_DIR_ENV] === '1' && explicitDir) {
+    return join(resolve(explicitDir), NESTED_TIANGONG_HOME_DIRNAME);
   }
   return resolveTiangongHome();
 }

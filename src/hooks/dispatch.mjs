@@ -6,9 +6,14 @@
 
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
+import { ensureAntigravityHostFacts } from '../core/host-facts-antigravity.mjs';
 import { loadSettings, getPluginDataDir } from '../core/settings.mjs';
 import { quotaGuardModule } from '../modules/quota-guard/index.mjs';
 import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-redact.mjs';
+import { collectResidentCorpus } from '../core/resident-rules.mjs';
+
+// Antigravity 入口：模块初始化即注册宿主事实提供者，把本地数据库读取能力注入宿主无关模块（幂等，可重复调用）
+ensureAntigravityHostFacts();
 
 export const REGISTERED_MODULES = Object.freeze([
   quotaGuardModule
@@ -108,6 +113,8 @@ export function dispatchHookEvent(eventName, payload, options = {}) {
       dataDir,
       appDataDir: options.appDataDir,
       quotaSamplesPath: options.quotaSamplesPath,
+      // 常驻规则来源由 AG 入口注入；共享送达逻辑不静态依赖 AG 目录读取。
+      collectResidentCorpus: options.collectResidentCorpus || collectResidentCorpus,
       now: options.now ?? Date.now(),
       // 可注入的单调时钟与 AG 配置目录（单测与回放用；线上缺省为 performance.now 与 ~/.gemini/config）
       ...(typeof options.perfNow === 'function' ? { perfNow: options.perfNow } : {}),

@@ -15,14 +15,16 @@ import {
 } from '../../core/models.mjs';
 import { redactCredentialText } from '../../core/privacy-redact.mjs';
 import {
-  getConversationHierarchy,
-  getSwarmChildren,
+  emptyHostHierarchy,
+  emptyHostQuota,
+  hostHierarchy,
+  hostLatestGeneration,
+  hostQuotaSamples,
+  hostSwarmChildren,
   isSwarmSystemRoleName,
   MONITOR_NAME_REGEX,
-  readLatestGeneration,
-  readQuotaSamples,
-  resolveSwarmTargetMember
-} from '../../core/antigravity-db.mjs';
+  resolveSwarmTargetMemberFromHierarchy
+} from '../../core/host-facts.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { recordLightweightRoute } from '../../core/routing-stats.mjs';
 import { evaluateBlueprintPreToolSpawnGate } from './blueprint-guard.mjs';
@@ -112,13 +114,13 @@ function handleSwarmModelSwitch(payload, args, ctx) {
   );
   if (!needMemberLookup) return {};
 
-  const targetInfo = resolveSwarmTargetMember(
+  const targetInfo = resolveSwarmTargetMemberFromHierarchy(
     payload.conversationId,
     explicitName,
-    {
+    hostHierarchy(payload.conversationId, {
       appDataDir,
       resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
-    }
+    }) || emptyHostHierarchy(payload.conversationId)
   );
   const targetMember = explicitName || targetInfo.agentName || 'coordinator';
 
@@ -155,7 +157,7 @@ function handleSwarmModelSwitch(payload, args, ctx) {
   if (!needDbCheck) return {};
 
   const targetConvId = targetInfo.conversationId;
-  const latestGen = targetConvId ? readLatestGeneration(targetConvId, { appDataDir }) : null;
+  const latestGen = targetConvId ? hostLatestGeneration(targetConvId, { appDataDir }) : null;
   if (!latestGen) return {};
 
   // 规则 2：防同模型二次清缓存（swarm status 花名册重启滞后陷阱）
@@ -227,22 +229,22 @@ function checkLowQuotaSpawnBlock(
   const lastUserInput = String(payload.lastUserInput || '');
   if (!qg.quota.enabled || hasEscapeHatch(lastUserInput, '#continue')) return null;
 
-  const quota = readQuotaSamples({
+  const quota = hostQuotaSamples({
     quotaSamplesPath,
     dataDir,
     appDataDir,
     forProtection: true,
     freshnessMinutes: qg.quota.freshnessMinutes,
     now
-  });
+  }) || emptyHostQuota();
   // 个人 Gemini API Key（BYOK）生效时豁免订阅低配额禁新派拦截，规则 1-7 与防切 3P 仍完整生效
   if (quota?.byok?.active) return null;
   if (!quota.fiveHour?.fresh && !quota.weekly?.fresh) return null;
 
-  const hierarchy = getConversationHierarchy(payload.conversationId, {
+  const hierarchy = hostHierarchy(payload.conversationId, {
     appDataDir,
     resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
-  });
+  }) || emptyHostHierarchy(payload.conversationId);
   const useMultiAgentThresholds = forceMultiAgentThreshold || shouldUseMultiAgentQuotaThresholds(hierarchy);
 
   const hard5hThreshold = useMultiAgentThresholds
@@ -354,10 +356,10 @@ function handleSwarmAdd(payload, args, ctx) {
   let cachedHierarchy = null;
   const getHierarchy = () => {
     if (!cachedHierarchy) {
-      cachedHierarchy = getConversationHierarchy(payload.conversationId, {
+      cachedHierarchy = hostHierarchy(payload.conversationId, {
         appDataDir: ctx.appDataDir,
         resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
-      });
+      }) || emptyHostHierarchy(payload.conversationId);
     }
     return cachedHierarchy;
   };
@@ -554,7 +556,8 @@ export function handlePreToolUse(payload, ctx) {
     silent = false;
   }
   const getHierarchy = String(payload?.toolCall?.name || '').trim().toLowerCase() === 'run_command'
-    ? () => getConversationHierarchy(payload.conversationId, { appDataDir: effectiveCtx.appDataDir })
+    ? () => (hostHierarchy(payload.conversationId, { appDataDir: effectiveCtx.appDataDir })
+      || emptyHostHierarchy(payload.conversationId))
     : null;
   return applyMemoryDeliveryPreToolUse(payload, effectiveCtx, base || {}, { silent, getHierarchy });
 }
@@ -593,10 +596,10 @@ function handlePreToolUseGates(payload, effectiveCtx) {
     let cachedHierarchy = null;
     const getHierarchy = () => {
       if (!cachedHierarchy) {
-        cachedHierarchy = getConversationHierarchy(conversationId, {
+        cachedHierarchy = hostHierarchy(conversationId, {
           appDataDir,
           resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
-        });
+        }) || emptyHostHierarchy(conversationId);
       }
       return cachedHierarchy;
     };
@@ -604,7 +607,7 @@ function handlePreToolUseGates(payload, effectiveCtx) {
     const getChildren = () => {
       if (!cachedChildren) {
         const customSubagentNames = getCustomSubagentTypes([conversationId], { dataDir, now });
-        cachedChildren = getSwarmChildren(conversationId, { appDataDir, customSubagentNames });
+        cachedChildren = hostSwarmChildren(conversationId, { appDataDir, customSubagentNames });
       }
       return cachedChildren;
     };

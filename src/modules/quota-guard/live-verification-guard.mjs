@@ -14,7 +14,7 @@
 import { redactCredentialText } from '../../core/privacy-redact.mjs';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { basename, dirname, extname, join } from 'node:path';
-import { getAntigravityRoot, isAutomationHookPayload, isSwarmSystemRoleName } from '../../core/antigravity-db.mjs';
+import { hostRoot, isAutomationHookPayload, isSwarmSystemRoleName } from '../../core/host-facts.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { unwrapJsonString } from '../../core/insights-contract.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
@@ -1059,7 +1059,7 @@ function defaultTranscriptPath(payload, appDataDir) {
   if (!conversationId) return '';
 
   return join(
-    getAntigravityRoot(appDataDir),
+    hostRoot(appDataDir),
     'brain',
     conversationId,
     '.system_generated',
@@ -1233,7 +1233,7 @@ function resolveBrainConversationDir(transcriptPath, conversationId, appDataDir)
     }
   }
   if (conversationId) {
-    return join(getAntigravityRoot(appDataDir), 'brain', conversationId);
+    return join(hostRoot(appDataDir), 'brain', conversationId);
   }
   return '';
 }

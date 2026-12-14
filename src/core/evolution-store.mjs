@@ -423,12 +423,12 @@ export function getMemoryIndexPath(workspaceHash, dataDir) {
 /**
  * 获取工作区元信息文件路径：<天工目录>/memory/projects/<名称>-<哈希8位>/workspace.json（不存在时返回预期路径）
  */
-export function getWorkspaceMetaPath(workspaceHash, dataDir, { workspaceRoot = '', name = '' } = {}) {
+export function getWorkspaceMetaPath(workspaceHash, dataDir, { workspaceRoot = '', name = '', tiangongHome = '' } = {}) {
   const dir = resolveProjectMemoryDir(workspaceHash, {
     workspaceRoot,
     name,
     create: false,
-    tiangongHome: resolveTiangongHomeForData(dataDir)
+    tiangongHome: resolveTiangongHomeForData({ dataDir, tiangongHome })
   });
   return dir ? join(dir, 'workspace.json') : '';
 }
@@ -438,7 +438,7 @@ export function getWorkspaceMetaPath(workspaceHash, dataDir, { workspaceRoot = '
  */
 export function recordWorkspaceMeta(
   workspaceHash,
-  { workspaceRoot = '', name = '', lastEvolveReviewMs, dataDir, now = Date.now() } = {}
+  { workspaceRoot = '', name = '', lastEvolveReviewMs, dataDir, now = Date.now(), tiangongHome = '' } = {}
 ) {
   try {
     const wsHash = safeIdentifier(workspaceHash);
@@ -447,11 +447,11 @@ export function recordWorkspaceMeta(
     const cleanRoot = unsafeMemoryPath(rawRoot) ? '' : rawRoot;
     const rawName = String(name ?? '').trim() || basename(cleanRoot.replace(/[\\/]+$/, '')) || cleanRoot;
     const cleanName = !cleanRoot || unsafeMemoryPath(rawName) ? 'workspace' : rawName;
-    const tiangongHome = resolveTiangongHomeForData(dataDir);
-    const dir = resolveProjectMemoryDir(wsHash, { workspaceRoot: cleanRoot, name: cleanName, create: true, tiangongHome });
+    const home = resolveTiangongHomeForData({ dataDir, tiangongHome });
+    const dir = resolveProjectMemoryDir(wsHash, { workspaceRoot: cleanRoot, name: cleanName, create: true, tiangongHome: home });
     if (!dir || unsafeMemoryPath(dir)) return false;
     const metaPath = join(dir, 'workspace.json');
-    const checkMeta = () => assertManagedFile(tiangongHome, metaPath);
+    const checkMeta = () => assertManagedFile(home, metaPath);
     checkMeta();
     const sigBase = `${cleanRoot}\0${cleanName}`;
     const hasReviewUpdate = lastEvolveReviewMs !== undefined && lastEvolveReviewMs !== null;
@@ -470,7 +470,7 @@ export function recordWorkspaceMeta(
     // 未显式更新审阅时间时保留既有值，避免常规登记覆盖掉上次语义提炼审阅记录
     const reviewMs = hasReviewUpdate
       ? normalizeNowMs(lastEvolveReviewMs)
-      : Number(readWorkspaceMeta(wsHash, { dataDir })?.lastEvolveReviewMs || 0);
+      : Number(readWorkspaceMeta(wsHash, { dataDir, tiangongHome: home })?.lastEvolveReviewMs || 0);
 
     const payload = {
       schemaVersion: EVOLUTION_SCHEMA_VERSION,
@@ -498,10 +498,10 @@ export function recordWorkspaceMeta(
   }
 }
 
-function readWorkspaceMetaFile(metaPath, fallbackHash, dataDir) {
+function readWorkspaceMetaFile(metaPath, fallbackHash, dataDir, tiangongHome = '') {
   let st;
   try {
-    assertManagedFile(resolveTiangongHomeForData(dataDir), metaPath);
+    assertManagedFile(tiangongHome || resolveTiangongHomeForData(dataDir), metaPath);
     st = statSync(metaPath);
   } catch {
     return null;
@@ -538,13 +538,14 @@ function readWorkspaceMetaFile(metaPath, fallbackHash, dataDir) {
 /**
  * 只读读取单个工作区的元信息（拒绝 BOM 与超限文件，Fail-Open 返回 null）
  */
-export function readWorkspaceMeta(workspaceHash, { dataDir } = {}) {
+export function readWorkspaceMeta(workspaceHash, { dataDir, tiangongHome = '' } = {}) {
   try {
     const wsHash = String(workspaceHash ?? '').trim();
     if (!wsHash) return null;
-    const dir = findProjectMemoryDir(wsHash, { tiangongHome: resolveTiangongHomeForData(dataDir) });
+    const home = resolveTiangongHomeForData({ dataDir, tiangongHome });
+    const dir = findProjectMemoryDir(wsHash, { tiangongHome: home });
     if (!dir) return null;
-    return readWorkspaceMetaFile(join(dir, 'workspace.json'), wsHash, dataDir);
+    return readWorkspaceMetaFile(join(dir, 'workspace.json'), wsHash, dataDir, home);
   } catch {
     return null;
   }
@@ -553,13 +554,14 @@ export function readWorkspaceMeta(workspaceHash, { dataDir } = {}) {
 /**
  * 只读列出天工目录下已登记的全部工作区元信息（按最近更新时间降序，Fail-Open）
  */
-export function listRecordedWorkspaceMetas({ dataDir } = {}) {
+export function listRecordedWorkspaceMetas({ dataDir, tiangongHome = '' } = {}) {
   try {
     const out = [];
-    for (const dir of listProjectMemoryDirs({ tiangongHome: resolveTiangongHomeForData(dataDir) })) {
+    const home = resolveTiangongHomeForData({ dataDir, tiangongHome });
+    for (const dir of listProjectMemoryDirs({ tiangongHome: home })) {
       let meta = null;
       try {
-        meta = readWorkspaceMetaFile(join(dir, 'workspace.json'), '', dataDir);
+        meta = readWorkspaceMetaFile(join(dir, 'workspace.json'), '', dataDir, home);
       } catch {
         meta = null;
       }
@@ -1210,8 +1212,9 @@ function openReadOnlyConnection(dbPath) {
  * 打开 evolution.db（PRAGMA 打开顺序严格对齐 quota-store.mjs；只读模式未建库返回 null，库结构落后时先以写模式升级）
  * 注意：调用方必须在 finally 中执行 db.close()
  */
-export function openEvolutionDb({ dataDir, readOnly = false } = {}) {
-  const location = resolveEvolutionDbLocation(dataDir);
+export function openEvolutionDb({ dataDir, readOnly = false, tiangongHome = '' } = {}) {
+  // tiangongHome 显式给出时按它解析共享库；缺省与旧行为完全一致（按 dataDir/环境变量）。
+  const location = resolveEvolutionDbLocation(tiangongHome ? { dataDir, tiangongHome } : dataDir);
   if (location.state === 'legacy_fallback') {
     // 旧库还没迁进天工目录（迁移失败、冷却中）：本版本不读写旧库，也不在原地把旧库升级到新库结构
     // （否则仍在运行的旧版进程会读到被改过的库），等新库就位后再读写；待归并线索留在队列里不丢
@@ -1230,7 +1233,7 @@ export function openEvolutionDb({ dataDir, readOnly = false } = {}) {
       if (readSchemaVersion(db) !== String(EVOLUTION_DB_SCHEMA_VERSION)) {
         try { db.close(); } catch { /* noop */ }
         try {
-          const upgradeDb = openEvolutionDb({ dataDir });
+          const upgradeDb = openEvolutionDb({ dataDir, ...(tiangongHome ? { tiangongHome } : {}) });
           upgradeDb.close();
         } catch {
           return null;
@@ -1245,7 +1248,8 @@ export function openEvolutionDb({ dataDir, readOnly = false } = {}) {
 
   mkdirSync(dirname(dbPath), { recursive: true });
   const isNew = !checkDatabasePaths(dbPath, { optional: true });
-  if (isNew && resolveEvolutionDbLocation(dataDir, { migrate: false }).state === 'legacy_fallback') {
+  const locationOpts = tiangongHome ? { dataDir, tiangongHome } : dataDir;
+  if (isNew && resolveEvolutionDbLocation(locationOpts, { migrate: false }).state === 'legacy_fallback') {
     throw Object.assign(new Error('原库尚待核验，暂不新建空库'), { code: 'EVOLUTION_DB_DEFERRED' });
   }
   const db = new DatabaseSync(dbPath);
@@ -1271,8 +1275,9 @@ export function openEvolutionDb({ dataDir, readOnly = false } = {}) {
   }
 }
 
-function runWriteTransaction(dataDir, fn, onRollback) {
-  const db = openEvolutionDb({ dataDir });
+function runWriteTransaction(dataDir, fn, onRollback, tiangongHome = '') {
+  // 显式共享库根必须一路透传，否则写入会落到环境变量解析出的默认库。
+  const db = openEvolutionDb({ dataDir, ...(tiangongHome ? { tiangongHome } : {}) });
   try {
     return runWithBusyRetry(() => {
       db.exec('BEGIN IMMEDIATE;');
@@ -2262,6 +2267,7 @@ export function insertMemoryRowInTx(db, memory, { now = Date.now(), restoreId = 
  */
 export function listProjectMemories({
   dataDir,
+  tiangongHome = '',
   workspaceHash,
   scope,
   status,
@@ -2274,7 +2280,7 @@ export function listProjectMemories({
 } = {}) {
   let db = null;
   try {
-    db = openEvolutionDb({ dataDir, readOnly: true });
+    db = openEvolutionDb({ dataDir, readOnly: true, ...(tiangongHome ? { tiangongHome } : {}) });
     if (!db) return [];
 
     const clauses = [];
@@ -3328,7 +3334,7 @@ export function pruneEvolutionStore({
  * - 按需检索档（T0）不进送达索引，裁剪前使用与送达一致的 §6.1 排序
  * - 预算：<= 200 条、guidance <= 120 字、整体序列化 UTF-8 <= 96KB（原子落盘无 BOM）
  */
-export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now = Date.now(), onPublished } = {}) {
+export function rebuildMemoryIndex(workspaceHash, { dataDir, tiangongHome = '', stackTags = [], now = Date.now(), onPublished } = {}) {
   const wsHash = safeIdentifier(workspaceHash);
   const nowMs = normalizeNowMs(now);
   const tagSet = new Set(
@@ -3344,7 +3350,8 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
   let revision;
   let pending = false;
   try {
-    db = openEvolutionDb({ dataDir, readOnly: true });
+    // 显式传入共享库根时按它定位 evolution.db；缺省仍按 dataDir/环境变量解析（与旧行为一致）。
+    db = openEvolutionDb({ dataDir, readOnly: true, ...(tiangongHome ? { tiangongHome } : {}) });
     if (db) {
       // 在读取候选前记下来源版本，避免较早启动的重建覆盖较新的停送决定。
       revision = deliveryRevision(db);
@@ -3385,7 +3392,7 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
     if (!repoMemoryFileByHash.has(hash)) {
       let filePath = '';
       try {
-        const meta = readWorkspaceMeta(hash, { dataDir });
+        const meta = readWorkspaceMeta(hash, { dataDir, tiangongHome });
         filePath = meta?.workspaceRoot ? getRepoTiangongPath(meta.workspaceRoot, 'memory').replace(/\\/g, '/') : '';
       } catch {
         filePath = '';
@@ -3490,7 +3497,7 @@ export function rebuildMemoryIndex(workspaceHash, { dataDir, stackTags = [], now
         if (pending || externalIds.length) publishExternalDeliveryIds(indexPath, root, externalIds);
         if (pending) writer.prepare('DELETE FROM schema_meta WHERE key = ?').run(EXTERNAL_PENDING_PREFIX + wsHash);
         return true;
-      });
+      }, undefined, tiangongHome);
       if (!published) return payload;
     } else {
       checkIndex();
@@ -3722,13 +3729,13 @@ export function markRevisionRolledBackInTx(db, revisionId, now = Date.now()) {
  * 返回 Map<编号, { exists, status, filePath, latestAction, latestActor, files: [{ filePath, contentHash }] }>，
  * files 为修订快照里天工写过的文件路径与内容哈希；没有记录的编号不出现在结果里
  */
-export function listMemoryFileHistory(ids, { dataDir } = {}) {
+export function listMemoryFileHistory(ids, { dataDir, tiangongHome = '' } = {}) {
   const out = new Map();
   const clean = [...new Set((Array.isArray(ids) ? ids : []).map((v) => Math.trunc(Number(v))).filter((v) => Number.isInteger(v) && v > 0))];
   if (clean.length === 0) return out;
   let db = null;
   try {
-    db = openEvolutionDb({ dataDir, readOnly: true });
+    db = openEvolutionDb({ dataDir, readOnly: true, ...(tiangongHome ? { tiangongHome } : {}) });
     if (!db) return out;
     const entry = (id) => {
       if (!out.has(id)) out.set(id, { exists: false, status: '', filePath: '', latestAction: '', latestActor: '', files: [] });
@@ -3897,10 +3904,10 @@ export function listRecentMemoryRevisions({ dataDir, kind = 'saved', sinceMs = 0
 /**
  * 读取单条修订（只读 Fail-Open）
  */
-export function getMemoryRevision(revisionId, { dataDir } = {}) {
+export function getMemoryRevision(revisionId, { dataDir, tiangongHome = '' } = {}) {
   let db = null;
   try {
-    db = openEvolutionDb({ dataDir, readOnly: true });
+    db = openEvolutionDb({ dataDir, readOnly: true, ...(tiangongHome ? { tiangongHome } : {}) });
     if (!db) return null;
     return mapRevisionRow(db.prepare('SELECT * FROM memory_revisions WHERE id = ?').get(Math.trunc(Number(revisionId))));
   } catch {
@@ -3913,7 +3920,7 @@ export function getMemoryRevision(revisionId, { dataDir } = {}) {
 /**
  * 批量写入证据账本事件（送达、用到、守住、失守、漏送、误送、修订等；detail 入库前脱敏并限长）
  */
-export function recordMemoryEvents(events, { dataDir, skipIfLocked = true, now = Date.now() } = {}) {
+export function recordMemoryEvents(events, { dataDir, tiangongHome = '', skipIfLocked = true, now = Date.now() } = {}) {
   try {
     if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
       return { skipped: true, reason: 'exclusive_lock', inserted: 0 };
@@ -3927,7 +3934,7 @@ export function recordMemoryEvents(events, { dataDir, skipIfLocked = true, now =
         if (insertMemoryEventInTx(db, e, { now: nowMs }) > 0) count += 1;
       }
       return count;
-    });
+    }, undefined, tiangongHome);
     return { skipped: false, inserted };
   } catch {
     return { skipped: false, inserted: 0 };
@@ -3937,10 +3944,10 @@ export function recordMemoryEvents(events, { dataDir, skipIfLocked = true, now =
 /**
  * 查询某条记忆的证据账本（新到旧，只读 Fail-Open）
  */
-export function listMemoryEvents(memoryId, { dataDir, limit = 100 } = {}) {
+export function listMemoryEvents(memoryId, { dataDir, tiangongHome = '', limit = 100 } = {}) {
   let db = null;
   try {
-    db = openEvolutionDb({ dataDir, readOnly: true });
+    db = openEvolutionDb({ dataDir, readOnly: true, ...(tiangongHome ? { tiangongHome } : {}) });
     if (!db) return [];
     const safeLimit = Math.max(1, Math.min(1000, Math.trunc(Number(limit) || 100)));
     return db.prepare(`SELECT *, ${EVOLVE_MEMORY_EVENT_SQL} AS evolve_excluded
@@ -4258,7 +4265,7 @@ export function backfillMemoryGetConversations(calls, {
  * 重建插件数据目录里全部已有的送达索引（含无工作区会话用的全局索引），供产品迁移后与全局记忆变化后刷新
  */
 export function rebuildAllMemoryIndexes({
-  dataDir, now = Date.now(), resolveStackTags = null, includeGlobal = true, extraTargets = [], onIncomplete
+  dataDir, tiangongHome = '', now = Date.now(), resolveStackTags = null, includeGlobal = true, extraTargets = [], onIncomplete
 } = {}) {
   const targets = new Set(extraTargets);
   const projectsDir = join(resolveDataDirArg(dataDir), 'projects');
@@ -4284,7 +4291,10 @@ export function rebuildAllMemoryIndexes({
       stackTags = memoryIndexStackTags(prevIdx);
     }
     let published = false;
-    rebuildMemoryIndex(wsHash, { dataDir, stackTags, now, onPublished: onIncomplete ? () => { published = true; } : undefined });
+    rebuildMemoryIndex(wsHash, {
+      dataDir, ...(tiangongHome ? { tiangongHome } : {}), stackTags, now,
+      onPublished: onIncomplete ? () => { published = true; } : undefined
+    });
     if (!published) onIncomplete?.(wsHash);
     rebuilt.push(wsHash);
   }
@@ -4508,11 +4518,11 @@ export function updateMemoryContent(memoryId, patch = {}, {
 /**
  * 在一个写事务内执行回调（遇 CLI 独占锁返回 { skipped: true }）；供记忆服务组合多步写入
  */
-export function withEvolutionWriteTransaction(fn, { dataDir, skipIfLocked = true, now = Date.now(), onRollback } = {}) {
+export function withEvolutionWriteTransaction(fn, { dataDir, tiangongHome = '', skipIfLocked = true, now = Date.now(), onRollback } = {}) {
   if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
     return { skipped: true, reason: 'exclusive_lock' };
   }
-  return { skipped: false, value: runWriteTransaction(dataDir, fn, onRollback) };
+  return { skipped: false, value: runWriteTransaction(dataDir, fn, onRollback, tiangongHome) };
 }
 
 // =============================================================================
@@ -4830,6 +4840,7 @@ function buildSearchSnippet(row, query) {
  */
 export function searchMemories({
   dataDir,
+  tiangongHome = '',
   query = '',
   workspaceHash = '',
   memoryType = '',
@@ -4845,7 +4856,7 @@ export function searchMemories({
   if (!q) return empty;
   let db = null;
   try {
-    db = openEvolutionDb({ dataDir, readOnly: true });
+    db = openEvolutionDb({ dataDir, readOnly: true, ...(tiangongHome ? { tiangongHome } : {}) });
     if (!db) return empty;
     const safeLimit = Math.max(1, Math.min(MAX_SEARCH_LIMIT, Math.trunc(Number(limit) || 10)));
     const ws = String(workspaceHash || '').trim();

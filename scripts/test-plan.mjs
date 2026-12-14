@@ -6,7 +6,8 @@ import { join, relative, resolve } from 'node:path';
 const quick = [
   'core', 'settings-schema', 'hooks', 'mcp-and-bundle', 'dev-servers-config',
   'memory-model', 'memory-delivery-guards', 'secret-redaction', 'untrusted-fence',
-  'ui-safety', 'test-plan'
+  'ui-safety', 'host-facts', 'dsh-host', 'dsh-client-materialize', 'dsh-version-matrix',
+  'dsh-memory-delivery', 'test-plan'
 ].map(name => 'test/' + name + '.test.mjs');
 
 const timing = 'test/fresh-env-e2e.test.mjs';
@@ -37,7 +38,8 @@ async function importers(root, files) {
   const { build } = await import('esbuild');
   // 这些入口由构建脚本读取，测试模块不会直接 import。保留其到共享层的依赖边。
   const entries = files.concat([
-    'src/ui/app.ts', 'src/sidecar/sidebar-panel.js', 'src/sidecar/session-tabs.js'
+    'src/ui/app.ts', 'src/sidecar/sidebar-panel.js', 'src/sidecar/session-tabs.js',
+    'src/hosts/dsh/client/index.js', 'src/hosts/dsh/index.mjs'
   ].filter(file => existsSync(join(root, file))));
   const { metafile } = await build({
     absWorkingDir: root,
@@ -58,14 +60,18 @@ async function importers(root, files) {
 // 产物、浏览器脚本和静态资源主要经子进程、文件读取或内联加载，需要额外映射。
 const indirect = [
   [/^src\/ui\/|^src\/sidecar\/.*\.js$/, /^(ui-|context-|session-|settings-panel|fleet-ui|insights-overview|sidecar-bridge|mcp-and-bundle|w3a-build-sidecar)/],
+  [/^src\/hosts\/dsh\/client\//, /^dsh-(client-|bundle|composer-tools|context-|fleet|file-activity|policy-diagnostics)/],
+  [/^(packages\/dsh\/|scripts\/(?:build-dsh|dsh-)|src\/hosts\/dsh\/(?:index|prompt)\.mjs)/, /^dsh-/],
+  [/^src\/hosts\/dsh\//, /^dsh-(host|bundle)\./],
   [/^src\/hooks\/|^src\/modules\/quota-guard\//, /^(hooks|fresh-env-e2e)\./],
-  [/^src\/mcp\//, /^mcp-and-bundle\./],
+  [/^src\/mcp\/|^src\/operations\//, /^(mcp-and-bundle|dev-server-tools|operations-memory-tools)\./],
   [/^src\/sidecar\/.*\.mjs$/, /^(sidecar-bridge|w3a-build-sidecar)\./],
   [/^src\/cli\//, /^(cli-contract-and-output|evolution-cli|blueprint|relay|fresh-env-e2e)\./],
   [/^scripts\/replay-memory-evolution\.mjs$/, /^w2b-replay\./],
   [/^scripts\/replay-evolution-labels\.mjs$/, /^w2a-rules-replay\./],
   [/^scripts\/replay-command-guard\.mjs$/, /^w3a-replay\./],
   [/^scripts\/replay-memory\.mjs$/, /^memory-replay\./],
+  [/^docs\/plans\/dsh-/, /^dsh-igroup\./],
   [/^(README\.md|AGENTS\.md|CHANGELOG\.md|docs\/)/, /^(policy-drift|encoding-guard|mcp-and-bundle)\./]
 ];
 

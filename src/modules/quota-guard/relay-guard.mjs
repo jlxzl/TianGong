@@ -12,7 +12,7 @@ import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { isSwarmSystemRoleName } from '../../core/antigravity-db.mjs';
+import { isSwarmSystemRoleName } from '../../core/host-facts.mjs';
 import { getActiveBlueprintPhase, readBlueprint, resolveBlueprintPath } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { evaluateRelayReadiness, getRelayBinding } from '../../core/relay.mjs';

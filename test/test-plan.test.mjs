@@ -51,9 +51,9 @@ test('首批失败仍执行第二批，两个进程均有预载，最终退出�
   }
 });
 
-test('快速回归覆盖钩子和记忆，排除大型回放和进程树', async () => {
+test('快速回归覆盖两个宿主和共享记忆，排除大型回放和进程树', async () => {
   const { files } = await planTests({ mode: 'quick' });
-  for (const name of ['hooks', 'memory-model']) assert.ok(files.includes('test/' + name + '.test.mjs'));
+  for (const name of ['hooks', 'dsh-host', 'memory-model']) assert.ok(files.includes('test/' + name + '.test.mjs'));
   assert.equal(new Set(files).size, files.length);
   assert.ok(!files.some(file => /fresh-env-e2e|w2b-replay|dev-servers-(supervisor|topo)/.test(file)));
 });
@@ -71,11 +71,13 @@ test('关联测试沿静态导入、再导出和动态导入反查，合并多�
 
 test('关联测试补足产物与 UI 入口，未知路径、删除文件和解析错误都回退全量', async t => {
   const { root, write, related } = fixture(t);
+  write('src/hosts/dsh/client/index.js');
+  write('test/dsh-client-materialize.test.mjs');
   write('src/ui/app.ts', "import '../core/format.mjs';");
   write('src/core/format.mjs');
   write('test/settings-panel.test.mjs');
-  const paths = ['src/ui/app.ts'];
-  assert.deepEqual((await related(...paths)).files, ['test/settings-panel.test.mjs']);
+  const paths = ['src/ui/app.ts', 'src/hosts/dsh/client/index.js'];
+  assert.deepEqual((await related(...paths)).files, ['test/dsh-client-materialize.test.mjs', 'test/settings-panel.test.mjs']);
   assert.deepEqual((await related('src/core/format.mjs')).files, ['test/settings-panel.test.mjs']);
   const all = (await planTests({ root })).files;
   write('unknown.txt');

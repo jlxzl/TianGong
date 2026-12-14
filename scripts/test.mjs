@@ -17,6 +17,8 @@ if (args.includes('--list')) {
   const started = performance.now();
   // 全量发版流程已先构建 AG。局部回归自行刷新产物，防止读到上次开发的旧包。
   if (mode !== 'full' || !existsSync('dist/hook-dispatch.mjs')) build('scripts/build.mjs');
+  // build-dsh 会清空产物目录，统一在并发读者启动前构建一次。
+  if (files.some(file => file.startsWith('test/dsh-'))) build('scripts/build-dsh.mjs');
 
   // 大型回放和服务测试同时占用多个子进程，仅在并行余量充足时增加两个工作进程。
   const cpus = availableParallelism();

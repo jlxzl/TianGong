@@ -12,7 +12,7 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { getAntigravityRoot, hasRunningConversations, readConversationSummaries } from './antigravity-db.mjs';
+import { hostConversationSummaries, hostHasRunning, hostRoot } from './host-facts.mjs';
 
 export const DEFAULT_CACHE_EXPIRY_MINUTES = 60;
 
@@ -46,8 +46,8 @@ export function evaluateHostCacheState({
   settings = null,
   expiryMinutes,
   now = Date.now(),
-  hasRunningFn = hasRunningConversations,
-  readSummariesFn = readConversationSummaries,
+  hasRunningFn = hostHasRunning,
+  readSummariesFn = hostConversationSummaries,
   summariesEmptyFn = isConversationSummariesEmpty
 } = {}) {
   const nowMs = Number(now) || Date.now();
@@ -56,7 +56,10 @@ export function evaluateHostCacheState({
     : resolveCacheExpiryMinutes(settings);
   const base = { cold: false, reason: '', lastActivityMs: 0, coolAt: 0, expiryMinutes: minutes };
   try {
-    const dbPath = join(getAntigravityRoot(appDataDir), 'conversation_summaries.db');
+    const root = String(hostRoot(appDataDir) || '').trim();
+    // 宿主没有会话库根（如 DSH 没有 AG 的 conversation_summaries.db）时不能把相对路径的文件不存在当成冷缓存。
+    if (!root) return { ...base, reason: 'read_failed' };
+    const dbPath = join(root, 'conversation_summaries.db');
     if (!existsSync(dbPath)) return { ...base, cold: true };
     if (hasRunningFn({ appDataDir, now: nowMs })) return { ...base, reason: 'running' };
     const latest = readSummariesFn({ appDataDir, limit: 1 });
