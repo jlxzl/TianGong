@@ -5,7 +5,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { decodeGenerationMetadata, getAntigravityRoot } from './antigravity-db.mjs';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
-import { collectBlueprintReceipts } from './blueprint-evidence.mjs';
+import { collectBlueprintReceipts, swarmCreation } from './blueprint-evidence.mjs';
 import { hasAcceptedSlice } from './blueprint-graph.mjs';
 import { readTranscriptIncrementalChunk } from './transcript-chunk.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
@@ -13,7 +13,7 @@ import { cleanUserInputText, detectCorrections } from './memory-intent.mjs';
 import { getWorkspaceRelayStatePath, readRelayState } from './relay.mjs';
 import { getPluginDataDir } from './settings.mjs';
 import { assertManagedFile } from './tiangong-home.mjs';
-import { classifyToolResult, pendingToolBatch, toolCallKey, resultHeader } from './tool-result.mjs';
+import { classifyToolResult, pendingToolBatch, toolCallKey } from './tool-result.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
@@ -123,17 +123,8 @@ function recentContexts(root, id) {
 
 // 只认宿主完整响应；AG 会在替换 brief 后附一行固定说明，不能在自由文本里搜索成功片段。
 export function addedMemberReceipt(entry, name, expectedId = '') {
-  if (entry?.type !== 'GENERIC' || entry.status !== 'DONE' || classifyToolResult(entry) !== 'completed') return false;
-  const data = entry.structuredContent ?? entry.structured_content;
-  if (expectedId && (!name || !isSafeConversationId(expectedId))) return false;
-  if (data?.ok === true) return expectedId ? data.name === name && data.conversation_id === expectedId : !data.name || data.name === name;
-  if (!name) return false;
-  try {
-    const body = resultHeader(entry.content).body.replace(/^A pre-tool hook changed the arguments of this tool call before it ran\. Changed: [\w, ]+\.\r?\n\r?\n/, '');
-    const parsed = JSON.parse(body);
-    return parsed?.status === 'added' && parsed.name === name && isSafeConversationId(parsed.conversation_id) &&
-      (!expectedId || parsed.conversation_id === expectedId);
-  } catch { return false; }
+  const result = swarmCreation(entry, name);
+  return Boolean(result && (!expectedId || (name && isSafeConversationId(expectedId) && result.name === name && result.conversation_id === expectedId)));
 }
 
 // 只在宿主实际派工的那一步核上下文。不能用后来某轮的当前水位、调用次数或字符数代替。

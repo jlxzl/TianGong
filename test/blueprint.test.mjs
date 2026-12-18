@@ -917,7 +917,9 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       lastUserInput: '收尾验证',
       toolCall: { name: 'swarm', args: { action: 'add', name: 'final-p1', model: 'gemini-4-neon-xhigh', brief: '[readonly]\nTG-TASK final P1\n独立核对 P1 契约' } }
     }, { ...env, now: boundaryAt + 2 });
-    assert.deepEqual(verifierPass, { decision: 'allow' });
+    assert.equal(verifierPass.decision, 'allow', verifierPass.reason);
+    assert.deepEqual(Object.keys(verifierPass.overwrite), ['brief']);
+    assert.match(verifierPass.overwrite.brief, /^\[readonly\]\nTG-TASK final P1\n独立核对 P1 契约\n【天工独立审查】P1：.*TG-FINAL/);
 
     // 用户在边界明确要求继续，P2 实际存在在途切片后，后续派工不再需要逃生口。
     proof.advance({ phaseId: 'P2', stage: 'freeze', now: boundaryAt + 4 });

@@ -289,12 +289,14 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
     let bytes = 0;
     const stamps = new Map();
     const revisions = new Map();
+    const deletedFiles = [];
     const lineCounts = new Map();
 
     for (const [name, required] of first.paths) {
       const filePath = join(root, name);
       const before = assertManagedFile(root, filePath, { bigint: true });
       if (required && !before) throw new Error();
+      if (!before) deletedFiles.push(name);
       stamps.set(filePath, stamp(before));
       bytes += Number(before?.size || 0);
       if (bytes > MAX_BYTES || Date.now() > deadline) throw new Error();
@@ -345,7 +347,7 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
       ok: true, head: first.head,
       digest: scopedDigest,
       scopedDigest,
-      files: first.relevantChanged,
+      files: first.relevantChanged, deletedFiles,
       scopedFiles,
       versions: Object.fromEntries(revisions.entries()),
       inputVersions: Object.fromEntries(inputVersions),
@@ -385,11 +387,13 @@ export function captureBlueprintSnapshot(workspaceRoot, { environment = '', comm
     let bytes = 0;
     const stamps = new Map();
     const revisions = [];
+    const deletedFiles = [];
     const lineCounts = new Map();
     for (const [name, required] of first.paths) {
       const path = join(root, name);
       const before = assertManagedFile(root, path, { bigint: true });
       if (required && !before) throw new Error();
+      if (!before) deletedFiles.push(name);
       stamps.set(path, stamp(before));
       bytes += Number(before?.size || 0);
       if (bytes > MAX_BYTES || Date.now() > deadline) throw new Error();
@@ -415,7 +419,7 @@ export function captureBlueprintSnapshot(workspaceRoot, { environment = '', comm
       }
     }
     const versions = Object.fromEntries(first.paths.map(([name], i) => [name, revisions[i]]));
-    return { ok: true, head: first.head, digest: hash.digest('hex'), files: first.files, versions, lineCounts: Object.fromEntries(lineCounts) };
+    return { ok: true, head: first.head, digest: hash.digest('hex'), files: first.files, deletedFiles, versions, lineCounts: Object.fromEntries(lineCounts) };
   } catch {
     // 不回传异常正文：Git、系统错误和路径都可能夹带敏感输入。
     return { ok: false, reason: '无法取得完整、稳定的 Git 工作树证据，请重新核验' };

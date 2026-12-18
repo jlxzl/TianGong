@@ -1246,6 +1246,29 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
   const toReview1 = advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-e2e', sliceId: 'K', status: 'in_review', dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 4000 });
   assert.equal(toReview1.ok, true, toReview1.message);
 
+  // 只读派审不追加实施租约；同一入口列出所有缺项而不推进工程。
+  const beforeReview = readFileSync(initRes.blueprintPath, 'utf8');
+  const reviewHook = dispatchHookEvent('PreToolUse', {
+    conversationId: 'root-e2e', workspacePaths: [env.workspaceRoot],
+    toolCall: { id: 'review-k', name: 'swarm', args: { action: 'add', name: 'reviewer-8',
+      model: 'gemini-4-neon-xhigh', brief: '[readonly]\nTG-TASK review K\n独立审查。' } }
+  }, { ...env, now: now + 4100 });
+  assert.equal(reviewHook.decision, 'allow', reviewHook.reason);
+  assert.match(reviewHook.overwrite?.brief || '', /TG-TASK review K[\s\S]+天工独立审查[\s\S]+不编译/);
+  const rawWrite = process.stdout.write;
+  let output = '';
+  const clock = t.mock.method(Date, 'now', () => now + 4100);
+  try {
+    process.stdout.write = text => { output += text; return true; };
+    assert.equal(await runBlueprintCli(['check-acceptance', '--workspace', env.workspaceRoot, '--conversation', 'root-e2e',
+      '--data-dir', env.dataDir, '--app-data-dir', env.appDataDir, '--slice', 'K']), 1);
+  } finally { process.stdout.write = rawWrite; clock.mock.restore(); }
+  const preview = JSON.parse(output);
+  assert.ok(preview.preflight && preview.review, output);
+  assert.deepEqual(preview.review.required, ['src/contract.js']);
+  assert.match(preview.message, /独立复核[\s\S]+验证回执/);
+  assert.equal(readFileSync(initRes.blueprintPath, 'utf8'), beforeReview);
+
   // 编排态严禁绕过 grant-repair 直接把 in_review 退回 in_progress
   const illegalDowngrade = advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-e2e', sliceId: 'K', status: 'in_progress', dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 4500 });
   assert.equal(illegalDowngrade.ok, false);

@@ -72,13 +72,15 @@ export function compareReview(candidate, previous, checkpoint, snapshot, bp, sli
 }
 
 // 文件名和标识也可能夹带指令、路径或凭据。提示只允许普通相对片段，不插入命令、报文和异常原文。
-function displayName(value) {
+export function displayName(value) {
   if (typeof value !== 'string' || value.length > 160 || !/^[\p{L}\p{N}._ /-]+$/u.test(value) ||
       value.split('/').some(p => !p || p === '.' || p === '..') || detectCredentialLabel(value)) return '〔已隐藏〕';
   return value;
 }
 
 const preview = list => list.slice(0, 5).join('、') + (list.length > 5 ? `等 ${list.length} 项` : '');
+
+export const REVIEW_GUIDANCE = '逐个 read_file 读完整文件；删除项在工程根目录逐个执行 git diff --no-ext-diff --no-textconv --no-renames HEAD -- 相对路径，须有完整补丁。只读审查不编译、不运行脚本或测试，机检另由主规划执行。';
 
 export function describeReview(phase, slice, snapshot, checkpoint, plan) {
   const final = checkpoint && sliceNeedsFinal(phase, snapshot, checkpoint);
@@ -90,6 +92,8 @@ export function describeReview(phase, slice, snapshot, checkpoint, plan) {
     })];
   const item = {
     phaseId: displayName(phase.id), sliceId: displayName(slice.id), mode: plan ? 'incremental' : 'full',
+    requireFinal: Boolean(final), ...(stale ? {} : { digest: checkpoint.digest }),
+    deleted: (snapshot.deletedFiles || []).filter(f => snapshot.scopedFiles?.includes(f)).map(displayName),
     required: (plan?.required || snapshot.scopedFiles || []).map(displayName), dependencies,
     reusable: (plan?.reusable || []).map(displayName),
     ...(plan ? { evidence: plan.previous.receiptRef } : {})
@@ -97,6 +101,8 @@ export function describeReview(phase, slice, snapshot, checkpoint, plan) {
   const action = stale ? '重新交回并完整审查' : final ? '完整初审及全新独立终审' : plan ? '增量独立复核' : '完整独立审查';
   const line = `- ${item.sliceId} ${action}：${preview(item.required) || '待核实范围'}` +
     (dependencies.length ? `；核对依赖 ${preview(dependencies)}` : '') +
-    (plan ? `；可复用已审 ${preview(item.reusable)}（${item.evidence.slice(0, 12)}）；新成员读回，主规划重跑机检` : '');
+    (plan ? `；可复用已审 ${preview(item.reusable)}（${item.evidence.slice(0, 12)}）；新成员读回，主规划重跑机检` : '') +
+    (item.deleted.length ? `；删除 ${item.deleted.length} 项须读完整差异` : '') +
+    (stale ? '' : `；派审前 check-acceptance --slice ${item.sliceId} 查必读清单及机检`);
   return { item, line };
 }

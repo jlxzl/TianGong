@@ -131,7 +131,7 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
       }
       const expected = observer ? roles.monitor : (role?.[1] === 'visual' || /^visual[-_]?\d+$/i.test(name)) ? roles.visualReviewer : roles.codeReviewer;
       if (!isSameNormalizedModel(model, expected)) return { error: `只读角色模型档位须为 ${expected}。` };
-      return { claims: [] };
+      return { claims: [], review: role && ['review', 'final'].includes(role[1]) ? role[2] : '' };
     }
     if (bp.orchestration !== 'hybrid' && bp.orchestration !== (direct ? 'subagent' : 'swarm')) {
       return { error: `当前蓝图编排为 ${bp.orchestration}，不允许通过该工具派发实施切片。` };
@@ -519,6 +519,7 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
     const check = current => checkDispatch(current, members, args, direct, hierarchy, checking);
     const initial = check(bp);
     if (initial.error) return deny(initial.error);
+    if (initial.review && prepareReservation) ctx.onReview?.(initial.review);
     if (!initial.claims.length || !prepareReservation) return null;
     const isRepairBatch = isV2 && initial.claims.every(c => c.mode === 'repair');
     prepareReservation(() => {

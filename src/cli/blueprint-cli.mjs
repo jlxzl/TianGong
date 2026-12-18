@@ -20,9 +20,10 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-redact.mjs';
 import { decodeUtf8Text } from '../core/text-file-encoding.mjs';
-import { checkBlueprintDelivery } from '../core/blueprint-evidence.mjs';
+import { REVIEW_GUIDANCE } from '../core/engineering-review.mjs';
+import { checkBlueprintDelivery, checkSliceDelivery } from '../core/blueprint-evidence.mjs';
 import {
-  advanceBlueprintStage, computeBlueprintHash, matchPathToScopes,
+  advanceBlueprintStage, computeBlueprintHash, findBlueprintSlice, matchPathToScopes,
   approveBlueprint,
   checkBlueprintWorkspaceScope,
   closeBlueprint,
@@ -300,6 +301,7 @@ function printUsage() {
     '  --phase <ID>                advance / check-scope 指定阶段 ID（v2 切片推进自动按全图定位）',
     '  --stage <freeze|build|review|verify|land>  advance 要推进的阶段门',
     '  --slice <ID>                advance / grant-repair / confirm / invalidate 指定切片 ID',
+    '  check-acceptance --slice <ID>  只读核对待审切片的写入归属、复核、终审及机检，暂停期间也可用',
     '  --status <pending|in_progress|in_review|accepted|blocked|completed|skipped> 目标状态',
     '  --member / --owner <名字>   reassign / grant-repair 指定目标工程师',
     '  --model <模型ID>            grant-repair 指定目标工程师模型档位',
@@ -636,7 +638,8 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       }
       const textLines = [];
       if (!res.ok) {
-        textLines.push(`! ${res.message || res.code || '推进阶段失败'}`);
+        if (res.issues?.length) textLines.push(...res.issues.map(issue => `! ${issue}`));
+        else textLines.push(`! ${res.message || res.code || '推进阶段失败'}`);
       } else {
         if (res.relaySync?.shouldRelay) {
           textLines.push(`[换棒告警 · 免截断] 阶段已完成且触达换棒红线：${(res.relaySync.reasons || []).join('；')}`);
@@ -693,6 +696,22 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
 
     if (command === 'check-acceptance') {
       const bp = readBlueprint(resolveBlueprintPath(conversationId, {workspaceRoot,blueprintPath,dataDir}));
+      if (flags.slice) {
+        const found = findBlueprintSlice(bp, flags.slice);
+        if (!found || bp.version !== 3 || !bp.orchestration || bp.approvalHash !== computeBlueprintHash(bp) ||
+            !validateBlueprint(bp).ok || found.slice.status !== 'in_review' || flags.scope ||
+            (flags.phase && flags.phase !== found.phase.id)) throw new CliUsageError('请指定已批准工程中待复核的 --slice，不能与 --scope 混用');
+        const result = checkSliceDelivery(bp, found.phase, found.slice, 'preflight',
+          { dataDir, appDataDir, now: Date.now(), match: matchPathToScopes });
+        const review = result.review;
+        const lines = review ? [result.summary, `当前快照：${review.digest}`, REVIEW_GUIDANCE,
+          ...review.required.map(name => `${review.deleted.includes(name) ? '读删除补丁' : '必读'}：${name}`),
+          ...(result.verifyCmd ? [`快照后主规划机检：${result.verifyCmd}`] : [])] : [];
+        if (result.ok) lines.push('预检通过，尚未验收；实际放行时重新核实。');
+        else lines.push(...(result.issues || [result.message]).map(issue => `! ${issue}`));
+        return emitBlueprintOutput({ command, sliceId: found.slice.id, preflight: true, ...result },
+          result.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, { compact, textLines: lines, doneFields: { code: result.code || '' } });
+      }
       const phase = bp?.phases.find(p => p.id === flags.phase);
       if (!phase || bp.version !== 3 || bp.approvalHash !== computeBlueprintHash(bp) || !validateBlueprint(bp).ok ||
           !['local','production'].includes(flags.scope || 'local')) throw new CliUsageError('请核实已批准的工程、--phase 与 --scope local|production');

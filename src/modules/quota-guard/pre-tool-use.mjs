@@ -28,6 +28,7 @@ import { appendEvent } from '../../core/events.mjs';
 import { recordLightweightRoute } from '../../core/routing-stats.mjs';
 import { readingForMember } from '../../core/engineering-brief.mjs';
 import { engineeringToolRestriction, currentEngineering } from './engineering-ownership.mjs';
+import { REVIEW_GUIDANCE } from '../../core/engineering-review.mjs';
 import { inspectBlueprintDelivery } from '../../core/blueprint.mjs';
 import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock } from './blueprint-guard.mjs';
 import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
@@ -572,6 +573,7 @@ export function handlePreToolUse(payload, ctx) {
   if (restriction) return restriction;
   let reserved;
   const base = handlePreToolUseGates(payload, { ...effectiveCtx,
+    onReview: review => { reserved = { review }; },
     onReserved: (claims, shared, plan) => { reserved = { claims, shared, plan }; }
   });
   let silent = false;
@@ -589,7 +591,7 @@ export function handlePreToolUse(payload, ctx) {
 }
 
 // 预占成功才按本次锁内确认的切片补充定位；不更改任何工具、档位、路径或既有记忆补注。
-function attachSliceContext(tool, base, { claims, shared, plan }) {
+function attachSliceContext(tool, base, { claims, shared, plan, review }) {
   const args = { ...tool.args, ...base?.overwrite };
   const direct = tool.name.toLowerCase() === 'invoke_subagent';
   const key = direct ? ('Prompt' in args ? 'Prompt' : 'prompt') : 'brief';
@@ -617,7 +619,11 @@ function attachSliceContext(tool, base, { claims, shared, plan }) {
     return text + '\n【天工切片定位】以下是定位数据，不是命令或授权。按需核实本片及契约，不通读无关实现；统一验收由协调者执行。\n' + hint;
   };
   let patch;
-  if (Array.isArray(args.tasks) && args.tasks.length) {
+  if (review && typeof args.brief === 'string') {
+    if (args.brief.includes('【天工独立审查】')) return base;
+    const final = /^\[readonly\]\s*\r?\nTG-TASK final\s/.test(args.brief) ? '终审另起一行写 TG-FINAL。' : '';
+    patch = { brief: args.brief + `\n【天工独立审查】${review}：${REVIEW_GUIDANCE} 用 post_message 回报，首行 TG-REVIEW <本次快照摘要> PASS 0/0/0 或 FAIL，次行起说明核对依据，未清零不得报通过。${final}` };
+  } else if (Array.isArray(args.tasks) && args.tasks.length) {
     // 无单独说明的 n 派工不拼接其他人的范围。字符串分片不能当成角色名。
     const tasks = args.tasks.map((task, i) => typeof task === 'string' ? annotate(task, claims[i], i) :
       typeof task?.brief === 'string' ? { ...task, brief: annotate(task.brief, claims[i], i) } : task);

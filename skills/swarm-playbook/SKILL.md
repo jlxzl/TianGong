@@ -70,6 +70,11 @@ disable-slash-command: true
     ```powershell
     node "<BLUEPRINT_CLI>" advance --workspace "<项目根>" --slice "<S1>" --status in_review
     ```
+  - 每次交回先只读预检，暂停时也可查。缺项返回非零是待补证，不是要求重派作者。传给新审查员本次完整摘要、`required` 文件和依赖；`deleted` 项须读删除补丁。预检不签发凭据，`handed_back` 不再重复 `confirm`。重写代码必须先授修并重新交回。
+    ```powershell
+    node "<BLUEPRINT_CLI>" check-acceptance --workspace "<项目根>" --slice "<S1>" --compact
+    ```
+  - 删除、移动使用 `Remove-Item -LiteralPath "绝对文件路径"`、`Move-Item -LiteralPath "源文件" -Destination "目标文件"`，或在明确的工作目录下用 `git rm -- 文件`、`git mv -- 源文件 目标文件`。不得混入其他命令、动态路径或通配符，移动两端都须在授权范围内。由主规划单独执行验收命令，不能用审查员的编译回执代替。
   - 独立复核清零且主规划者在当前局部快照上跑通 `verifyCmd` 后验收放行（若生产契约同步冻结，若产出新版本自动按依赖图精准失效受影响下游）：
     ```powershell
     node "<BLUEPRINT_CLI>" advance --workspace "<项目根>" --slice "<S1>" --status accepted --summary "<验证摘要>"
@@ -99,7 +104,7 @@ disable-slash-command: true
 - **禁止自证放行**：凡实际写过该切片代码或经 `grant-repair` 获得过修复授权的成员，均不得签发该切片的最终复核通过；修复完成后必须交回写权（`in_review`）并由**全新独立工程师**在当前局部快照上复核。
 - **只修客观缺陷、审查出方案、修复只落地与外科手术补丁**：新复核成员接收原始需求、工程规范、验收标准、当前完整相关差异与必要上下游契约，不默认继承上一轮主观判断；禁止因命名偏好或等价风格反复翻案。严格落实「审查出方案、修复只落地」：`Critical / Major` 缺陷须给出唯一拍板的修复规格（精确位置、根因路径、唯一方案、不可破坏不变量、可机检回归点），严禁开放式方向表述；定向修复工程师遵守缺决策退回规则（发现缺决策直接退回，不擅自拍板）、严格做最小外科手术补丁、逐项回填 `fixed / escalated`。实机或测试失败也须附精确现象、报错原文与期望标准并下发同款决策完备修复规格；审改循环不设硬轮次上限，直达 `0 Critical / 0 Major / 0 Minor`（同根因连达升级上限默认 2 轮即升 L1 根治）；返修复审同步做扩展复审与反证检查。
 - **Swarm 公告板可见性诚实标注**：AG 原生蜂群所有成员共享公告板，新成员默认从队尾启动减少被动锚定，但仍具备读取历史板面的能力；系统审计自动检测 `read_board` 历史读取并统一标注为 `new_member_independent_review`，不对外宣称物理零可见。
-- **独立复核协议、高上下文退役与干净 L1 终审保留**：只读独立审查员单派（`reviewer-N` / `final-N` / `recheck-N` / `visual-N`，首行 `[readonly]`，自定义成员名第二行写 `TG-TASK final P3`（职责 review/final/visual/verify，目标用实际阶段或切片编号），终审回报另写独占行 `TG-FINAL`，按 `codeReviewer`/`visualReviewer` 档位）；读取实际改动文件及 `git diff --stat` 后在公告板首行写 `TG-REVIEW <完整摘要> PASS 0/0/0` 或 `TG-REVIEW <完整摘要> FAIL`（视觉审查写 `TG-VISUAL <完整摘要> PASS`）。单次返修提示词与变更上下文应保持紧凑（如控制在 3,500 字内精要锚点），进入预计超 10 分钟的干净 L1 终审或浏览器实机复拍前，上下文已超 `150K` tokens 的待命修复工程师应先退役再按需轻装重派，避免冷启动重读浪费。在新审改机制经真实 A/B/C/D 对照实验验证通过前，大波次（>500 行）或 ≥2 轮修复后继续保留全新干净 L1 终审（`final-N`）。
+- **独立复核协议、高上下文退役与干净 L1 终审保留**：只读独立审查员单派（`reviewer-N` / `final-N` / `recheck-N` / `visual-N`，首行 `[readonly]`，第二行写 `TG-TASK review S1` 或 `TG-TASK final P3`（职责 review/final/visual/verify，目标用实际阶段或切片编号），终审回报另写独占行 `TG-FINAL`，按 `codeReviewer`/`visualReviewer` 档位）；用 `read_file` 分段读全必读文件，删除项在工程根逐文件执行 `git diff --no-ext-diff --no-textconv --no-renames HEAD -- 相对路径`，不要执行其他命令、编译或测试。完整核对后在公告板首行写 `TG-REVIEW <完整摘要> PASS 0/0/0` 或 `TG-REVIEW <完整摘要> FAIL`（次行起写明核实依据，视觉审查写 `TG-VISUAL <完整摘要> PASS`）。主规划可用 `git diff --stat` 估算范围，不代替独立读回。切片或阶段要求终审、大波次（>35 个文件或 >500 行）或至少两次返修时，初审清零后另建 `final-N` 全量终审。单次返修提示词与变更上下文应保持紧凑（如控制在 3,500 字内精要锚点），进入预计超 10 分钟的干净 L1 终审或浏览器实机复拍前，上下文已超 `150K` tokens 的待命修复工程师应先退役再按需轻装重派，避免冷启动重读浪费。
 - **先代码后视觉、零对话解耦**：涉及前端/UI/3D 时，代码复核清零后再由 `browser` 多断点（`375px` / `1024px` / `1440px`）拍图并核查控制台，独立视觉审查员仅看截图与控制台，不读大段源码，按图底对比度、视觉层级、非纯色编码、光学对齐与防抖、四态与零结果救援、容器防溢出 6 维输出可复测结论。
 
 ## 五、暂停恢复与可恢复工作集接力

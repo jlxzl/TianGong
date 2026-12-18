@@ -124,7 +124,7 @@ export function engineeringReport(bp, schedule) {
   if (schedule.policy?.lines) lines.push(...schedule.policy.lines);
   const assignments = batch.filter(s => s.slice.autoTier && s.slice.tierReason).map(s => s.id + '=' + s.tier + '（' + s.slice.tierReason + '）');
   if (assignments.length) lines.push('已定档：' + assignments.join('、'));
-  if (inReview.length && !legacy) lines.push('派审前查 status 的 review：逐片核实必读文件及可复用凭据，终审不能省。');
+  if (inReview.length && !legacy) lines.push('派审前查 status 的 review，再用 check-acceptance --slice <编号> 核实必读、终审和主规划机检。缺项时补证，不重复确认交回。');
   const revision = bp.runtime?.revisions?.at(-1);
   if (revision) lines.push('最近调度修订：' + list(revision.targets) + ' · ' + revision.reason + '，按当前批准图执行。');
   if (gaps.length) lines.push(list(gaps, 4));
