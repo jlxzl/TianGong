@@ -1279,6 +1279,11 @@ export interface EvolutionInboxItem {
   evidence: Record<string, unknown>;
   draftPayload: Record<string, unknown>;
   commandReminders?: string[];
+  preflight?: {
+    state: 'ready' | 'revalidated' | 'stale' | 'superseded' | 'unavailable';
+    message: string;
+    route?: 'global' | 'review' | 'semantic';
+  };
   dedupeKey: string;
   estimatedTokenTax: number | null;
   status: EvolutionInboxStatus;

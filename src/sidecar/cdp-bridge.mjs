@@ -32,7 +32,7 @@ import {
 } from '../core/evolution-contract.mjs';
 import {
   EVOLVE_SUGGEST_THRESHOLD,
-  applyInboxProposalDecision,
+  applyInboxProposalDecision, preflightInbox,
   validateProposalInput,
   recentlyChangedMemoryIds,
   auditMemoryAnchors,
@@ -166,7 +166,7 @@ import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.0.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.0.2';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -2656,6 +2656,7 @@ export function createCdpBridge(options = {}) {
           ...(rawKind ? { targetKind: rawKind } : {}),
           limit
         });
+        const preflight = preflightInbox(rawItems, { dataDir });
         // 记忆修订提案附上目标记忆的当前内容，供收件箱显示 diff
         const updateIds = [...new Set(rawItems
           .filter((p) => p.targetKind === 'memory_update')
@@ -2666,6 +2667,7 @@ export function createCdpBridge(options = {}) {
           : []);
         const items = rawItems.map((item) => {
           const enriched = enrichEvolutionWorkspaceMeta(item, wsLookup);
+          if (preflight.has(item.id)) enriched.preflight = preflight.get(item.id);
           const cur = currentById.get(Number(item.draftPayload?.memoryId));
           const commands = proposedCommands(item, cur);
           if (commands.length) enriched.commandReminders = commands;

@@ -162,7 +162,7 @@ function matchesTierScope(db, m, item, proof) {
     AND json_extract(nullif(before_json,''),'$.scope')='project_private' LIMIT 1`).get(m.id, item.created_ms);
 }
 
-function inspect(db, proposalId) {
+export function inspectTierChangeInTx(db, proposalId) {
   if (!validId(proposalId)) return conflict();
   const item = db.prepare("SELECT * FROM evolution_inbox WHERE id=? AND status='pending' AND target_kind='tier_change'").get(proposalId);
   if (!item) return conflict();
@@ -207,7 +207,7 @@ export function previewTierChange({ dataDir, proposalId }) {
   try {
     db = openEvolutionDb({ dataDir, readOnly: true });
     if (!db) return conflict();
-    const result = inspect(db, proposalId);
+    const result = inspectTierChangeInTx(db, proposalId);
     return result.ok ? result.preview : result;
   } catch { return conflict(); }
   finally { db?.close(); }
@@ -317,7 +317,7 @@ function tierSource(db, m, tier, ctx, isCurrent) {
 export function approveTierChange({ dataDir, proposalId, approvalHash, now = Date.now(), skipIfLocked = true, checkReviewPromotionInTx }, isCurrent) {
   const ctx = { dataDir, now, skipIfLocked };
   return change(ctx, (db, io) => {
-    const check = inspect(db, proposalId);
+    const check = inspectTierChangeInTx(db, proposalId);
     if (!check.ok) return check;
     const { memory: m, draft, preview, proof } = check;
     if (approvalHash !== preview.approvalHash) return conflict();

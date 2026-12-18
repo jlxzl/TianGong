@@ -5090,6 +5090,48 @@ dialog::backdrop {
   color: var(--danger);
 }
 
+.evo-item-note,
+.evo-batch-results {
+  margin: 0;
+  padding: 0.5rem 0.7rem;
+  font-size: 0.82rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  background: var(--bg-primary);
+  border-inline-start: 3px solid var(--accent);
+}
+
+.evo-item-note.is-warn {
+  border-color: var(--warning);
+  background: color-mix(in srgb, var(--warning) 8%, var(--bg-primary));
+}
+
+.evo-item-note.is-error {
+  border-color: var(--danger);
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 6%, var(--bg-primary));
+}
+
+.evo-batch-results {
+  margin-block-end: 0.75rem;
+}
+
+.evo-batch-results ul {
+  margin: 0.25rem 0 0;
+  padding-inline-start: 1.25rem;
+  max-block-size: 14rem;
+  overflow-y: auto;
+}
+
+.evo-root dialog:modal,
+.evo-root dialog::backdrop {
+  overscroll-behavior: contain;
+}
+
+.evo-root dialog::backdrop {
+  overflow: hidden;
+}
+
 .evo-root .btn.is-suggested {
   border-color: var(--warning, var(--tg-warn));
   color: var(--warning, var(--tg-warn));

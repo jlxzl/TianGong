@@ -3,12 +3,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { applyInboxProposalDecision } from '../src/core/evolution-engine.mjs';
+import { applyInboxProposalDecision, preflightInbox } from '../src/core/evolution-engine.mjs';
 import { attachEvolutionRun, checkProposalEvidenceInTx, importEvolutionReport, startEvolutionRun } from '../src/core/evolution-reports.mjs';
 import { getEvolveRunsRoot } from '../src/core/evolve-workspace.mjs';
 import {
   createInboxProposal, getProjectMemoryById, listInboxProposals, listMemoryRevisions,
-  recordMemoryEvents, upsertProjectMemory, withEvolutionWriteTransaction
+  recordMemoryEvents, upsertProjectMemory, withEvolutionWriteTransaction, insertMemoryRevisionInTx, readMemorySnapshotInTx, writeMemoryHealthInTx
 } from '../src/core/evolution-store.mjs';
 import { applyMemoryHealthProposal, runMemoryHealthAdjustment } from '../src/core/memory-health.mjs';
 import { reviewMemories } from '../src/core/memory-review.mjs';
@@ -196,4 +196,137 @@ test('闲置提案不因仍满足闲置天数而放行已改写的原事件', t 
   assert.equal(result.ok, false);
   assert.match(result.reason, /重新核验/);
   assert.equal(inbox(p.id).status, 'pending');
+});
+
+function checkPending(f) {
+  return preflightInbox(listInboxProposals({ ...f.ctx, status: 'pending' }), f.ctx);
+}
+
+function afterReport(f, eventType = 'failed', detail = {}) {
+  f.ctx.now += 100;
+  const recorded = recordMemoryEvents([{ memoryId: f.id, workspaceHash: f.hash, eventType, ts: f.ctx.now - 1,
+    conversationId: 'later-' + f.ctx.now, detail: { source: 'attribution', signalType: 'cmd_fail',
+      reportedExitCode: 1, deliveredMs: f.ctx.now - 2, ...detail } }], f.ctx);
+  assert.equal(recorded.inserted, 1);
+}
+
+function adjust(f, fields) {
+  f.ctx.now += 100;
+  f.write(db => {
+    const before = readMemorySnapshotInTx(db, f.id);
+    const after = writeMemoryHealthInTx(db, before, { ...before, health: before.health === 'observing' ? 'not_holding' : 'observing', ...fields }, f.ctx);
+    insertMemoryRevisionInTx(db, { memoryId: f.id, actor:'auto', action:'health_adjust', before, after,
+      now:f.ctx.now - 1, reason:'自动维护', evidence:{ source:'memory_health' } });
+  });
+}
+
+test('待审预检只读：同向新增失守可重核，旧事件被改动时最终审批仍拒绝', t => {
+  const f = review(t);
+  const before = readFileSync(f.filePath);
+  const original = f.inbox(f.rewrite);
+  const checks = checkPending(f);
+  assert.equal(checks.get(f.rewrite).state, 'ready');
+  assert.match(checks.get(f.rewrite).message, new RegExp('#' + f.guard));
+  afterReport(f);
+  for (const id of [f.guard,f.rewrite]) assert.equal(checkPending(f).get(id).state, 'revalidated');
+  assert.deepEqual(f.inbox(f.rewrite), original);
+  assert.deepEqual(readFileSync(f.filePath), before);
+  f.correct();
+  assert.equal(f.decide(f.rewrite).ok, false);
+  assert.equal(checkPending(f).get(f.rewrite).state, 'stale');
+  assert.equal(f.inbox(f.rewrite).status,'pending');
+});
+
+test('同向新增不改变原授权，采纳一个提案后同一记忆旧版提案被替代', t => {
+  const f = review(t);
+  afterReport(f);
+  const result = f.decide(f.rewrite);
+  assert.ok(result.ok, result.error);
+  assert.equal(checkPending(f).get(f.guard).state, 'superseded');
+  assert.equal(f.decide(f.guard).ok, false);
+  assert.ok(f.decide(f.guard,'rejected').ok);
+});
+
+for (const type of ['corrected','held','guard_false_block','anchor_verified','misdelivered','different','zero']) {
+  test('出现新反证或无法确认同源时保留待审：' + type, t => {
+    const f = review(t);
+    afterReport(f, ['different','zero'].includes(type) ? 'failed' : type,
+      type === 'different' ? { category:'different' } : type === 'zero' ? { reportedExitCode:0 } : {});
+    for (const id of [f.guard,f.rewrite]) {
+      const check = checkPending(f).get(id);
+      assert.equal(check.state, 'stale');
+      assert.equal(check.route, 'review');
+      assert.equal(f.decide(id).ok, false);
+      assert.equal(f.inbox(id).status, 'pending');
+    }
+  });
+}
+
+test('只有健康字段的自动维护不影响原提案；原始摘要仍须完全匹配', t => {
+  const f = review(t);
+  adjust(f, {});
+  const check = checkPending(f).get(f.rewrite);
+  assert.equal(check.state, 'revalidated', check.message);
+  const result = f.decide(f.rewrite);
+  assert.ok(result.ok, result.error);
+});
+
+test('后台同时更改档位不算纯健康维护，不能借同向失守放行', t => {
+  const f = review(t);
+  adjust(f, {tier:'T2'});
+  afterReport(f);
+  assert.equal(checkPending(f).get(f.rewrite).state, 'superseded');
+  assert.equal(f.decide(f.rewrite).ok, false);
+});
+
+test('旧项目回合不能跨域写全局，预检给全局提炼入口而不是反复重试', t => {
+  const f = review(t);
+  f.write(db => db.prepare(`UPDATE evolution_inbox SET target_kind='memory_global',
+    evidence_json=json_set(evidence_json, '$.sourceKind', 'semantic') WHERE id=?`).run(f.rewrite));
+  const check = checkPending(f).get(f.rewrite);
+  assert.equal(check.state, 'stale');
+  assert.equal(check.route, 'global');
+  assert.match(check.message, /全局提炼/);
+  assert.equal(f.decide(f.rewrite).ok, false);
+  assert.equal(f.inbox(f.rewrite).status, 'pending');
+});
+
+test('同向失守和纯健康维护共存时先还原原许可，再重新核对当前守卫条件', t => {
+  const f = review(t);
+  adjust(f, {});
+  afterReport(f);
+  const check = checkPending(f).get(f.guard);
+  assert.equal(check.state, 'revalidated', check.message);
+  assert.ok(f.decide(f.guard).ok);
+  assert.equal(getProjectMemoryById(f.id, f.ctx).tier, 'T3');
+});
+
+test('原件被手动改写时，预检提示恢复而不写入文件', t => {
+  const f = review(t);
+  writeFileSync(f.filePath, '尚未同步的文件');
+  const check = checkPending(f).get(f.rewrite);
+  assert.equal(check.state, 'stale');
+  assert.match(check.message, /原件/);
+  assert.equal(readFileSync(f.filePath,'utf8'), '尚未同步的文件');
+});
+
+test('新一轮同名提案与失效旧稿分开，不能合并旧许可或偷改待审状态', t => {
+  const f = review(t);
+  const original = f.inbox(f.rewrite);
+  afterReport(f, 'held');
+  const [topic] = reviewMemories(f.ctx).topics;
+  const runDir = join(getEvolveRunsRoot(f.ctx), 'new-evidence');
+  mkdirSync(runDir, { recursive:true });
+  const { runId } = startEvolutionRun({ ...f.ctx, runDir, kind:'review', topics:[topic] });
+  assert.ok(attachEvolutionRun({ ...f.ctx, runId, conversationId:'new-report' }).ok);
+  const file = join(runDir, 'proposals.json');
+  writeFileSync(file, JSON.stringify({ runId, proposals:[{...topic.snapshot.candidates[0],title:original.title}],
+    decisions:[{topicKey:topic.topicKey,verdict:'accepted',reason:'重新核验',proposalIndexes:[0]}] }));
+  const result = importEvolutionReport({ ...f.ctx, runId, file });
+  assert.equal(result.accepted,1,JSON.stringify(result));
+  const fresh = listInboxProposals(f.ctx).find(p => p.evidence.runId === runId);
+  assert.notEqual(fresh.id, original.id);
+  assert.deepEqual(f.inbox(f.rewrite), original);
+  assert.equal(checkPending(f).get(fresh.id).state,'ready');
+  assert.equal(checkPending(f).get(f.rewrite).state,'stale');
 });

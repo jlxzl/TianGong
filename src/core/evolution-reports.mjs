@@ -11,7 +11,7 @@ import { validateProposalInput } from './evolution-engine.mjs';
 import { deriveSignalCluster } from './evolution-scan.mjs';
 import { readVerificationScope } from './verification-scope.mjs';
 import { verificationEvidenceFilter } from './evolution-policy.mjs';
-import { canRetireInTx, reviewEvidenceDigestInTx } from './memory-review.mjs';
+import { canRetireInTx, reviewEvidenceDigestInTx, supportsReviewDeltaInTx } from './memory-review.mjs';
 import {
   reminderPatchIssue, createInboxProposalInTx, findMemoryUniqueKeyOwnerInTx, openEvolutionDb,
   readMemorySnapshotInTx, withEvolutionWriteTransaction, withExclusiveLock
@@ -115,7 +115,26 @@ function normalizeTopic(input, kind, workspaceHash) {
 }
 
 // 只比较影响判断或授权的内容。审阅位、命中次数等运行统计变化不应使同一份真实证据失效。
-function liveEvidence(db, topic, kind, verification) {
+// 只在审批中回看自动健康日调。逐版比对前后快照，回退的是验签输入，不回写库、不回退当前审批条件。
+function originalMemory(db, current, after) {
+  const rows = db.prepare('SELECT id,actor,action,before_json,after_json,evidence_json,rolled_back_ms FROM memory_revisions WHERE memory_id=? AND ts>? ORDER BY id DESC LIMIT 65').all(current.id, after);
+  if (!rows.length) return current;
+  const replaced = () => { throw new ReportError('superseded', '关联记忆已有实质修订，原提案已被替代，请重新核验后再提炼。'); };
+  if (rows.length > 64 || rows[0].id !== current.revision) replaced();
+  let health = current.health;
+  for (const row of rows) {
+    if (row.actor !== 'auto' || row.action !== 'health_adjust' || row.rolled_back_ms != null ||
+        JSON.parse(row.evidence_json)?.source !== 'memory_health') replaced();
+    const before = JSON.parse(row.before_json), next = JSON.parse(row.after_json);
+    if (!before || !next || before.id !== current.id || next.health !== health || before.health === next.health ||
+        ['conflicted','outdated'].includes(next.health) || !isDeepStrictEqual({ ...before, health: next.health }, next)) replaced();
+    health = before.health;
+  }
+  const revision = db.prepare('SELECT MAX(id) AS id FROM memory_revisions WHERE memory_id=? AND id<?').get(current.id, rows.at(-1).id).id;
+  return { ...current, revision, health };
+}
+
+function liveEvidence(db, topic, kind, verification, approval = null) {
   const { workspaceHash, signalIds, memoryIds, eventIds } = topic;
   evidence(!verification.excludes(workspaceHash));
   const signals = db.prepare('SELECT id,uid,ts,workspace_hash,conversation_id,signal_type,target,fingerprint,payload_json ' +
@@ -127,15 +146,22 @@ function liveEvidence(db, topic, kind, verification) {
     "FROM project_memories WHERE status='active' AND id IN (SELECT value FROM json_each(?)) ORDER BY id")
     .all(JSON.stringify(memoryIds));
   evidence(signals.length === signalIds.length && events.length === eventIds.length && memories.length === memoryIds.length);
+  const delta = approval ? { after: approval.after, ids: [] } : null;
   const basis = [signals, events, memories];
   // 全局回合也须核对每件原始证据。补登记不改变原件摘要，却会使旧许可失效。
   evidence(!basis.some(rows => rows.some(row => verification.excludes(row.workspace_hash, row.conversation_id))));
   if (kind === 'review' && topic.snapshot.evidenceDigest !== undefined) {
-    evidence(reviewEvidenceDigestInTx(db, topic, verification) === topic.snapshot.evidenceDigest);
+    evidence(reviewEvidenceDigestInTx(db, topic, verification, delta) === topic.snapshot.evidenceDigest);
     basis.push(topic.snapshot.evidenceDigest);
   }
+  // 首先核对原摘要。即使当前又满足某一门槛，也不能忽略丢失或被篡改的历史证据。
+  let healthOnly = false;
+  if (approval && hash(basis) !== approval.digest) {
+    basis[2] = memories.map(m => originalMemory(db, m, approval.after));
+    healthOnly = basis[2].some((m,i) => m !== memories[i]);
+  }
   if (kind === 'review' && topic.snapshot.revisionIds !== undefined) {
-    const revisions = new Map(memories.map(m => [m.id, m.revision]));
+    const revisions = new Map(basis[2].map(m => [m.id, m.revision]));
     evidence(isDeepStrictEqual(topic.snapshot.revisionIds, memoryIds.map(id => revisions.get(id))));
   }
   for (const signal of signals) {
@@ -152,7 +178,12 @@ function liveEvidence(db, topic, kind, verification) {
   }
   const sessions = [...new Set([...signals, ...events].map(row => row.conversation_id)
     .filter(s => s && redactCredentialText(s) === s))];
-  return { digest: hash(basis), memories, events, sessions,
+  const digest = hash(basis);
+  if (approval) evidence(digest === approval.digest);
+  if (delta?.ids.length && !supportsReviewDeltaInTx(db, topic, events, delta.ids, approval.targetKind, approval.draftPayload, approval.now, verification)) {
+    throw new ReportError('counter_evidence', '原报告后出现纠正、反例或无法确认方向的新记录，请重新核验并发起复审。');
+  }
+  return { digest, memories, events, sessions, healthOnly, additions: delta?.ids.length || 0,
     projects: new Set(signals.map(s => s.workspace_hash).filter(Boolean)) };
 }
 
@@ -471,11 +502,15 @@ export function checkProposalEvidenceInTx(db, proposalId, {
     const targetKind = item.target_kind;
     evidence(rows.length && proof.source === 'evolve_report' && ['semantic', 'global', 'review'].includes(kind) &&
       (!requireReview || kind === 'review') && rows.at(-1).run_id === proof.runId);
+    if (kind === 'semantic' && (targetKind === 'memory_global' || targetKind === 'rule_patch' && draftPayload.target === 'global')) {
+      return { ok: false, reason: 'scope_mismatch', route: 'global', error: '项目提炼不能直接写入全局。请用全局提炼重新核验适用范围。' };
+    }
     if (kind === 'review') {
       evidence(['memory_update', 'tier_change', 'rule_patch'].includes(targetKind) && validId(draftPayload.memoryId) &&
         (targetKind !== 'memory_update' || draftPayload.operation));
     }
     const runs = new Map();
+    let revalidated = false;
     for (const row of rows) {
       const { topic, digest, proposalIds, approvals } = JSON.parse(row.evidence_json);
       evidence(['accepted', 'merged'].includes(row.verdict) && row.overturned_ms === null &&
@@ -492,8 +527,18 @@ export function checkProposalEvidenceInTx(db, proposalId, {
         evidence(approvals?.[proposalIds.indexOf(proposalId)] === proposalStamp(item));
         if (run.summary.projectId) evidence(run.summary.confirmedModel === MODEL && run.summary.generations > 0);
       }
-      const live = liveEvidence(db, topic, kind, verification);
+      const approval = status === 'pending' && run.summary.approvalVersion === 1 && validId(run.finished_ms) && run.finished_ms <= now
+        ? { after: run.finished_ms, targetKind, draftPayload, digest, now } : null;
+      if (!approval && kind === 'review' && topic.snapshot?.revisionIds) {
+        const version = topic.snapshot.revisionIds[topic.memoryIds.indexOf(draftPayload.memoryId)];
+        if (validId(version) && db.prepare('SELECT 1 FROM memory_revisions WHERE memory_id=? AND id>? LIMIT 1')
+          .get(draftPayload.memoryId, version)) {
+          throw new ReportError('superseded', '关联记忆已有修订，旧版提案无法重建许可，请重新核验后再提炼。');
+        }
+      }
+      const live = liveEvidence(db, topic, kind, verification, approval);
       evidence(live.digest === digest);
+      revalidated ||= live.healthOnly || live.additions > 0;
       // 后来出现的失守可供下轮复审，不能补签本轮原本不具备升档条件的建议。
       if (kind === 'review' && (targetKind === 'tier_change' && draftPayload.guard || targetKind === 'rule_patch')) {
         const original = topic.snapshot.promotion;
@@ -522,8 +567,11 @@ export function checkProposalEvidenceInTx(db, proposalId, {
       }
       evidence(isDeepStrictEqual(values, proof[key]));
     }
-    return { ok: true };
-  } catch {
+    return revalidated ? { ok: true, revalidated: true } : { ok: true };
+  } catch (err) {
+    if (err instanceof ReportError && ['superseded', 'counter_evidence'].includes(err.reason)) {
+      return { ok: false, reason: 'insufficient_evidence', state: err.reason === 'superseded' ? 'superseded' : 'stale', error: err.message };
+    }
     return { ok: false, reason: 'insufficient_evidence', error: '原提案的事件、改写修订或证据摘要已变化或缺失，请重新核验后再提案。' };
   }
 }
@@ -620,7 +668,9 @@ function submit(db, opts, run, record, generation) {
   }
   const inserted = proposals.map((proposal, index) => {
     if (alreadyRejected(db, proposal, owners[index])) return null;
-    const result = createInboxProposalInTx(db, proposal, { inboxSoftCap: opts.inboxSoftCap, now });
+    // 同名新报告不能并入已经失效的许可。保留旧项与历史关联，另给本次已核验的草案分配去重键。
+    const result = createInboxProposalInTx(db, proposal, { inboxSoftCap: opts.inboxSoftCap, now,
+      staleReport: id => !checkProposalEvidenceInTx(db, id, { dataDir: opts.dataDir, now }).ok });
     check(!result.rejected && validId(result.id), result.reason || 'insert_failed', '提案无法入库，本轮判断与提案已全部回滚。');
     return result;
   });

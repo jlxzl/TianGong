@@ -6107,6 +6107,174 @@ function reviewInbox() {
   ].map(item => ({ ...item, status: 'pending', title: '提案 ' + item.id, createdMs: Date.now() }));
 }
 
+function checkedProposal(id, state, message, route = 'semantic') {
+  return {
+    id, title: `提案 ${id}`, targetKind: 'memory_private', status: 'pending', workspaceHash: 'demo',
+    evidence: { source: 'evolve_report', sourceKind: route }, draftPayload: {}, preflight: { state, message, route }
+  };
+}
+
+test('收件箱单条失败就地显示原因，保留筛选和展开证据重核，采纳后更新同一记忆的竞争提案', async () => {
+  let decided = false;
+  let attempts = 0;
+  await withChangePanel(async (sr, calls) => {
+    const card = id => sr.querySelector(`[data-proposal-id="${id}"]`);
+    const approve = () => card(11)?.querySelector('[data-evo-action="approve_private"]');
+    const kind = sr.getElementById('evo-inbox-kind');
+    kind.value = 'memory_private';
+    kind.dispatch('change');
+    await waitFor(approve);
+    assert.match(card(11).textContent, /与提案 #12 涉及同一记忆/);
+    assert.match(card(12).textContent, /与提案 #11 涉及同一记忆/);
+    card(11).querySelector('details').open = true;
+    approve().click();
+    await waitFor(() => card(11).querySelector('[data-evo-feedback="11"]'));
+    assert.match(card(11).textContent, /提案处理失败：原件已变更/);
+    assert.equal(approve().disabled, false);
+    sr.getElementById('evo-recheck-11').click();
+    await waitFor(() => card(11).textContent.includes('已核对新原件'));
+    assert.equal(card(11).querySelector('details').open, true);
+    assert.equal(sr.getElementById('evo-inbox-kind').value, 'memory_private');
+    assert.equal(calls('listInbox').at(-1).targetKind, 'memory_private');
+    assert.doesNotMatch(card(11).textContent, /原件已变更/);
+    assert.equal(calls('decideProposal').length, 1);
+    approve().click();
+    await waitFor(() => !card(11) && card(12)?.textContent.includes('已应用其他版本'));
+    assert.ok(!card(12).querySelector('[data-evo-action="approve_private"]'));
+    assert.ok(card(12).querySelector('[data-evo-action="reject"]'));
+    assert.equal(calls('decideProposal').length, 2);
+  }, {
+    'evolution.listInbox': () => ({ items: decided ? [checkedProposal(12, 'superseded', '已应用其他版本')] : [
+      checkedProposal(11, attempts ? 'revalidated' : 'ready', attempts ? '已核对新原件' : '与提案 #12 涉及同一记忆'),
+      checkedProposal(12, 'revalidated', '与提案 #11 涉及同一记忆')
+    ] }),
+    'evolution.decideProposal': () => {
+      if (++attempts === 1) return { ok: false, error: '原件已变更' };
+      decided = true;
+      return { ok: true };
+    }
+  });
+});
+
+test('收件箱过期与替代项按来源确认重新提炼，原项目缺失不借用当前项目，未核验项仍可驳回', async () => {
+  const items = [
+    { ...checkedProposal(11, 'stale', '原项目已更新'), workspaceHash: 'original', workspaceRoot: 'D:/original' },
+    checkedProposal(12, 'superseded', '全局提案已被替代', 'global'),
+    checkedProposal(13, 'stale', '复审依据已变更', 'review'),
+    { ...checkedProposal(14, 'stale', '原项目已变化'), workspaceHash: 'unknown' },
+    checkedProposal(15, 'unavailable', '证据库暂不可读')
+  ];
+  await withChangePanel(async (sr, calls) => {
+    const byId = id => sr.getElementById(`evo-${id}`);
+    const card = id => sr.querySelector(`[data-proposal-id="${id}"]`);
+    const picker = byId('workspace-select');
+    picker.value = 'D:/demo';
+    picker.dispatch('change');
+    await waitFor(() => byId('relaunch-11'));
+    for (const { id, preflight } of items) {
+      assert.ok(card(id).textContent.includes(preflight.message));
+      assert.ok(byId(`recheck-${id}`));
+      assert.ok(card(id).querySelector('[data-evo-action="reject"]'));
+      assert.ok(!card(id).querySelector('[data-evo-action="approve_private"], [data-evo-select]'));
+    }
+    assert.ok(!byId('relaunch-14') && !byId('relaunch-15'));
+    assert.match(card(14).textContent, /找不到原项目/);
+    byId('relaunch-11').click();
+    assert.match(byId('choice-dialog').textContent, /消耗模型配额.*D:\/original/);
+    byId('choice-cancel').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(calls('runSemanticEvolveNow').length, 0);
+    for (const [id, name] of [[11, '语义提炼'], [12, '全局提炼'], [13, '记忆复审']]) {
+      byId(`relaunch-${id}`).click();
+      assert.equal(byId('choice-dialog').open, true);
+      assert.ok(byId('choice-dialog').textContent.includes(name));
+      byId('choice-ok').click();
+      await waitFor(() => card(id).textContent.includes(id === 12 ? '额度暂不可用' : `已启动${name}`));
+    }
+    assert.deepEqual(calls('runSemanticEvolveNow'), [{ kind: 'semantic', workspaceRoot: 'D:/original' }, { kind: 'global' }, { kind: 'review' }]);
+    assert.equal(calls('decideProposal').length, 0);
+    card(15).querySelector('[data-evo-action="reject"]').click();
+    await waitFor(() => calls('decideProposal').length === 1);
+    assert.equal(calls('decideProposal')[0].action, 'reject');
+  }, {
+    'evolution.listInbox': () => ({ items }),
+    'evolution.runSemanticEvolveNow': ({ kind }) => kind === 'global' ? { ok: false, error: '额度暂不可用' } : { ok: true, runId: 71 },
+    'evolution.decideProposal': () => ({ ok: true })
+  });
+});
+
+test('收件箱重核失败和缺失结果不放行，广播刷新覆盖迟到结果，卸载后不再更新', async () => {
+  let state = 'unavailable';
+  let release;
+  await withChangePanel(async (sr, calls, session) => {
+    const recheck = () => sr.getElementById('evo-recheck-11');
+    const pane = sr.getElementById('evo-panel-inbox');
+    state = 'failure';
+    recheck().click();
+    await waitFor(() => pane.textContent.includes('重连失败'));
+    assert.equal(recheck().disabled, false);
+    state = 'missing';
+    recheck().click();
+    await waitFor(() => pane.textContent.includes('未返回核验结果'));
+    assert.ok(!pane.querySelector('[data-evo-action="approve_private"]'));
+    state = 'delayed';
+    recheck().click();
+    await waitFor(() => release);
+    assert.equal(recheck().disabled, true);
+    state = 'superseded';
+    session.panel.notifyEvolutionUpdated({ action: 'ping' });
+    await waitFor(() => pane.textContent.includes('已被替代') && !recheck().disabled);
+    release({ items: [checkedProposal(11, 'ready', '迟到的通过结果')] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.doesNotMatch(pane.textContent, /迟到的通过结果/);
+    assert.ok(!pane.querySelector('[data-evo-action="approve_private"]'));
+    state = 'delayed';
+    recheck().click();
+    const count = calls('listInbox').length;
+    session.panel.unmount();
+    release({ items: [checkedProposal(11, 'ready', '卸载后的结果')] });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.doesNotMatch(pane.textContent, /卸载后的结果/);
+    assert.equal(calls('listInbox').length, count);
+    assert.equal(calls('decideProposal').length, 0);
+  }, {
+    'evolution.listInbox': () => {
+      if (state === 'failure') throw new Error('重连失败');
+      if (state === 'missing') return { items: [{ ...checkedProposal(11), preflight: undefined }] };
+      if (state === 'delayed') return new Promise(resolve => { release = resolve; });
+      return { items: [checkedProposal(11, state, '请核对当前依据')] };
+    }
+  });
+});
+
+test('收件箱批量采纳逐条展示全部结果，四个失败不阻塞后续，排除未通过核验项', async () => {
+  const items = [11, 12, 13, 14, 15, 16].map(id => checkedProposal(id, id === 16 ? 'stale' : 'ready', '核验说明'));
+  await withChangePanel(async (sr, calls) => {
+    const all = sr.getElementById('evo-batch-select-all');
+    all.checked = true;
+    all.dispatch('change');
+    assert.ok(!sr.querySelector('[data-evo-select="16"]'));
+    sr.getElementById('btn-evo-batch-approve').click();
+    await waitFor(() => sr.querySelector('.evo-batch-results')?.textContent.includes('成功 1 条，失败 4 条'));
+    const rows = sr.querySelector('.evo-batch-results').querySelectorAll('li');
+    assert.equal(rows.length, 5);
+    for (const [i, reason] of ['已冲突', '读取失败', '单独确认', '版本变化', '已采纳'].entries()) {
+      assert.ok(rows[i].textContent.includes(`#${11 + i}`) && rows[i].textContent.includes(reason));
+    }
+    assert.deepEqual(calls('decideProposal').map(p => p.id), [11, 12, 13, 14, 15]);
+    assert.match(sr.querySelector('[data-evo-feedback="14"]').textContent, /版本变化/);
+  }, {
+    'evolution.listInbox': () => ({ items }),
+    'evolution.decideProposal': ({ id }) => {
+      if (id === 11) return { ok: false, error: '已冲突' };
+      if (id === 12) throw new Error('读取失败');
+      if (id === 13) return { ok: true, requiresConfirmation: true };
+      if (id === 14) return { ok: false, error: '版本变化' };
+      return { ok: true };
+    }
+  });
+});
+
 test('具名提案锁定落地范围，复审操作逐项确认，批量操作不包含复审', async () => {
   const inbox = reviewInbox();
   await withChangePanel(async (sr, calls) => {
@@ -6304,8 +6472,10 @@ test('审批面板拒绝过期预览和未达标的严格模式，写入冲突�
     const feedback = () => sr.getElementById('evo-task-feedback').textContent;
     button(11).click();
     await waitFor(() => feedback().includes('预览已失效') && !button(11).disabled);
+    assert.match(sr.querySelector('[data-evo-feedback="11"]').textContent, /预览已失效/);
     button(12).click();
     await waitFor(() => feedback().includes('零误拦') && !button(12).disabled);
+    assert.match(sr.querySelector('[data-evo-feedback="12"]').textContent, /零误拦/);
     assert.equal(calls('decideProposal').length, 0);
     assert.equal(sr.getElementById('evo-choice-dialog').open, false);
     stale = false;

@@ -159,22 +159,22 @@ export function createChangeReview(deps: ReviewDeps) {
   let busy = false;
 
   // 以最终状态为准。补丁可能已获批准，随后落盘遇到冲突或重新转热。
-  async function run(task: () => Promise<string | null>) {
-    if (dialog.isOpen() || deps.disposed()) return;
-    if (busy) {
-      deps.feedback('上一项操作仍在处理中，请稍后再试。', true);
+  async function run(task: () => Promise<string | null>, feedback = deps.feedback) {
+    if (deps.disposed()) return;
+    if (busy || dialog.isOpen()) {
+      feedback('上一项操作仍在处理中，请稍后再试。', true);
       return;
     }
     busy = true;
     try {
       const message = await task();
       if (message && !deps.disposed()) {
-        deps.feedback(message);
+        feedback(message);
         await deps.refresh();
       }
     } catch (err) {
       if (!deps.disposed()) {
-        deps.feedback(errorMessage(err, '操作未完成，请刷新核对最新记录'), true);
+        feedback(errorMessage(err, '操作未完成，请刷新核对最新记录'), true);
         await deps.refresh();
       }
     } finally {
@@ -223,7 +223,7 @@ export function createChangeReview(deps: ReviewDeps) {
     };
   }
 
-  function approve(item: EvolutionInboxItem, workspaceRoot?: string) {
+  function approve(item: EvolutionInboxItem, workspaceRoot: string, feedback: ReviewDeps['feedback'], current: () => boolean) {
     return run(async () => {
       const proposalId = item.id;
       const params = { proposalId, workspaceRoot: workspaceRoot || undefined };
@@ -242,7 +242,8 @@ export function createChangeReview(deps: ReviewDeps) {
         approval = answer.ok ? {} : null;
       } else {
         const p = await callHost('evolution.previewChange', params);
-        if (deps.disposed() || dialog.isOpen()) return null;
+        if (deps.disposed() || !current()) return null;
+        if (dialog.isOpen()) throw new Error('请先完成当前确认，再重新预览');
         if (!p?.ok || p.proposalId !== proposalId || !p.approvalHash ||
             (item.draftPayload.memoryId && p.memoryId !== item.draftPayload.memoryId) ||
             (item.targetKind === 'rule_patch' && p.target !== item.draftPayload.target) ||
@@ -262,14 +263,14 @@ export function createChangeReview(deps: ReviewDeps) {
           approval = answer.ok ? { approvalHash: p.approvalHash } : null;
         }
       }
-      if (!approval || deps.disposed()) return null;
+      if (!approval || deps.disposed() || !current()) return null;
       const result = await callHost('evolution.decideProposal', { ...params, ...approval, action: 'approve_private' });
-      if (!result?.ok) throw new Error(result?.error || '未能确认审批结果，请核对记录');
+      if (result?.ok !== true || result.requiresConfirmation) throw new Error(result?.error || '未能确认审批结果，请核对记录');
       const suffix = (result.permitPending ? ' · 守卫许可待同步' : '') + (result.indexPending ? ' · 索引待更新' : '');
       if (item.targetKind === 'rule_patch') return `规则 #${proposalId} · ${patchStatus(result)}${suffix}`;
       if (item.targetKind === 'tier_change') return `记忆 #${item.draftPayload.memoryId} 已调整至 ${result.tier}${suffix}`;
       return result.before === result.after && result.id === null ? '已批准，设置值相同，无需修改。' : '已应用本机单项设置，可在校准记录中撤销。';
-    });
+    }, feedback);
   }
 
   function patchRow(p: Patch) {

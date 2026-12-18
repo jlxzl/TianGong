@@ -49,7 +49,7 @@ import {
   createInboxProposal,
   insertMemoryEventInTx,
   insertMemoryRevisionInTx,
-  readMemorySnapshotInTx,
+  readMemorySnapshotInTx, memoryProposalBaseInTx,
   decideInboxProposal,
   getEvolutionDbPath,
   isExclusiveLockActive,
@@ -66,13 +66,14 @@ import {
   extractToolCallsFromEntry,
   readTranscriptIncrementalChunk
 } from './friction-collector.mjs';
+import { isDeepStrictEqual } from 'node:util';
 import { engineeringDrafts } from './engineering-experience.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { extractCommandProgram, isSafeConversationId } from './insights-contract.mjs';
 import { buildEvolveRoundPrompt, ensureEvolveProject, getEvolveRulesPath } from './evolve-workspace.mjs';
 import { prepareEvolveAgentApi } from './evolve-agent-api.mjs';
 import {
-  attachEvolutionRun, checkProposalEvidence, checkReviewGrantInTx, failEvolutionRun, getEvolutionDecision, startEvolutionRun,
+  attachEvolutionRun, checkProposalEvidence, checkProposalEvidenceInTx, checkReviewGrantInTx, failEvolutionRun, getEvolutionDecision, startEvolutionRun,
   validEvolutionConversationId
 } from './evolution-reports.mjs';
 import {
@@ -80,7 +81,7 @@ import {
 } from './memory-service.mjs';
 import { checkReviewDuplicateInTx, checkReviewExpansionInTx, checkReviewPromotionInTx } from './memory-review.mjs';
 import { approveSettingCalibration, validateSettingCalibration } from './evolution-calibration.mjs';
-import { approveTierChange, validateTierDraft } from './memory-tier-change.mjs';
+import { approveTierChange, inspectTierChangeInTx, validateTierDraft } from './memory-tier-change.mjs';
 import { approveRulePatch, validateRulePatchDraft } from './rule-patch.mjs';
 import { checkRepositoryText } from './rule-patch-files.mjs';
 import { approveFiles, publishChecked, recoverInboxFileApprovals as recoverFileDecisions } from './inbox-file-approval.mjs';
@@ -2660,6 +2661,78 @@ export function recoverInboxFileApprovals({ dataDir, proposalId, workspaceRoot, 
     rebuildAffectedWorkspaceIndexes({ dataDir: dir, workspaceHash: hash, now });
   }
   return recovery;
+}
+
+// 与最终审批共用原始证据校验。列表仅做只读预判，不消费提案或生成写入凭据。
+export function preflightInbox(items, { dataDir, now = Date.now() } = {}) {
+  const checks = new Map();
+  const pending = items.filter(p => p.status === 'pending');
+  if (!pending.length) return checks;
+  const unavailable = { state: 'unavailable', message: '暂时无法核验，请稍后重新核验。' };
+  for (const p of pending) checks.set(p.id, unavailable);
+  let db;
+  try {
+    if (checkExclusiveLockSkip({ dataDir, skipIfLocked: true, now })) return checks;
+    db = openEvolutionDb({ dataDir, readOnly: true });
+    if (!db) return checks;
+    db.exec('BEGIN');
+    const draftVersion = db.prepare("SELECT workspace_hash,title,rationale,target_kind,draft_payload_json,evidence_json FROM evolution_inbox WHERE id=? AND status='pending'");
+    const siblings = new Map();
+    for (const p of pending) {
+      const target = p.draftPayload?.memoryId;
+      if (target) siblings.set(target, [...(siblings.get(target) || []), p.id]);
+    }
+    for (const p of pending) {
+      try {
+        const current = draftVersion.get(p.id);
+        const draft = p.draftPayload || {};
+        if (!current || current.workspace_hash !== p.workspaceHash || current.title !== p.title || current.rationale !== p.rationale ||
+            current.target_kind !== p.targetKind || !isDeepStrictEqual(JSON.parse(current.draft_payload_json), draft) ||
+            !isDeepStrictEqual(JSON.parse(current.evidence_json), p.evidence)) continue;
+        const proof = p.evidence || {};
+        const review = proof.source === 'evolve_report' && proof.sourceKind === 'review';
+        const route = review ? 'review' : proof.sourceKind === 'global' || p.targetKind === 'memory_global' ? 'global'
+          : proof.sourceKind === 'semantic' && p.workspaceHash ? 'semantic' : undefined;
+        const fail = (message, state = 'stale') => checks.set(p.id, { state, message, ...(route ? { route } : {}) });
+        const grant = checkProposalEvidenceInTx(db, p.id, { dataDir, now, requireReview: review });
+        if (!grant.ok) {
+          fail(grant.error, grant.state || 'stale');
+          if (grant.route) checks.get(p.id).route = grant.route;
+          continue;
+        }
+        if (p.targetKind === 'tier_change') {
+          const check = inspectTierChangeInTx(db, p.id);
+          if (!check.ok) { fail(check.error, check.reason === 'conflict' ? 'superseded' : 'stale'); continue; }
+        }
+        const shared = p.targetKind === 'memory_update' && readMemorySnapshotInTx(db, draft.memoryId)?.scope === 'project_shared';
+        if (!shared && proof.memoryBase && proof.memoryBase !== memoryProposalBaseInTx(db, p.targetKind, p.workspaceHash, p.title, draft)) {
+          fail('原记忆或同名目标已有变化，不能按旧版本写入。', 'superseded');
+          continue;
+        }
+        if (review) {
+          const originals = [draft.memoryId, ...(draft.mergeIds || [])].map(id => readMemorySnapshotInTx(db, id));
+          if (originals.some(m => !m || m.status !== 'active' || m.workspaceHash !== p.workspaceHash)) {
+            fail('原记忆已归档、移除或不再属于此项目。', 'superseded');
+            continue;
+          }
+          if (originals.some(m => !isMemoryHealthFileCurrent(db, m, { dataDir, now }))) {
+            fail('记忆原件缺失、被手动修改或归属不符。先同步或恢复原件，再重新核验。');
+            continue;
+          }
+          if (p.targetKind === 'rule_patch' || (p.targetKind === 'tier_change' && draft.guard)) {
+            const promotion = checkReviewPromotionInTx(db, draft.memoryId, { now });
+            if (!promotion.eligible) { fail(promotion.reason || '改写后的独立失守证据不足。'); continue; }
+          }
+        }
+        const related = (siblings.get(draft.memoryId) || []).filter(id => id !== p.id);
+        const note = related.length ? ` 与提案 ${related.map(id => '#' + id).join('、')} 涉及同一记忆，处理后须重新核验。` : '';
+        checks.set(p.id, { state: grant.revalidated ? 'revalidated' : 'ready',
+          message: (grant.revalidated ? '原证据完整，新增同向记录或仅健康度变化已核验。' : '证据预检通过，采纳时会再核验。') + note });
+      } catch { /* 单条损坏不影响其余项；保持不可核验。 */ }
+    }
+  } catch { /* 数据库不可用不抬高许可。 */ }
+  finally { db?.close(); }
+  return checks;
 }
 
 /** 幂等执行演进收件箱提案审批动作（D4：四类落盘 + 驳回） */

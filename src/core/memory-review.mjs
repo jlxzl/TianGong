@@ -396,7 +396,7 @@ function reviewTopic(m, peers, duplicates, context, now, guardRevision) {
 }
 
 // 出题即固定原件，避免登记回合时把迟到的改判误认作当时依据。升档和扩域另有不在本地事件页内的反例。
-export function reviewEvidenceDigestInTx(db, { eventIds, snapshot, workspaceHash }, verification = readVerificationScope(db)) {
+export function reviewEvidenceDigestInTx(db, { eventIds, snapshot, workspaceHash }, verification = readVerificationScope(db), delta = null) {
   const { revisionIds = [], promotion, expansion } = snapshot;
   const events = new Set([...eventIds, ...(promotion?.eventIds || []), ...(expansion?.eventIds || [])]);
   const revisions = new Set([...revisionIds, promotion?.revisionId].filter(validId));
@@ -423,12 +423,15 @@ export function reviewEvidenceDigestInTx(db, { eventIds, snapshot, workspaceHash
       .all(JSON.stringify(expansion?.eventIds || []));
     const ids = new Set([snapshot.memory.id, ...snapshot.merge.map(m => m.id), ...sources.map(r => r.memory_id)]);
     const excluded = readEvolveDeliveryConversationsInTx(db);
-    const rows = db.prepare(`SELECT id,workspace_hash,conversation_id,parent_conversation_id FROM memory_events
+    const rows = db.prepare(`SELECT id,ts,workspace_hash,conversation_id,parent_conversation_id FROM memory_events
       WHERE memory_id IN (SELECT value FROM json_each(?)) AND ts>=? AND event_type IN
       ('corrected','held','anchor_broken','anchor_verified','guard_false_block','failed','missed','misdelivered')`);
     for (const e of rows.iterate(JSON.stringify([...ids]), snapshot.contentMs)) {
-      if (!excluded.has(e.conversation_id) && !verification.excludes(e.workspace_hash, e.conversation_id) &&
-          !verification.conversations.has(e.parent_conversation_id)) events.add(e.id);
+      if (excluded.has(e.conversation_id) || verification.excludes(e.workspace_hash, e.conversation_id) ||
+          verification.conversations.has(e.parent_conversation_id)) continue;
+      // 只有审批时才分开复算入箱原件和后来追加的记录；原件编号永不进入增量集。
+      if (delta && e.ts > delta.after && !events.has(e.id)) delta.ids.push(e.id);
+      else events.add(e.id);
     }
     for (const { memory_id } of sources) {
       const latest = db.prepare('SELECT MAX(id) AS id FROM memory_revisions WHERE memory_id=?').get(memory_id);
@@ -436,6 +439,34 @@ export function reviewEvidenceDigestInTx(db, { eventIds, snapshot, workspaceHash
     }
   }
   return memoryEvidenceDigestInTx(db, [...events], [...revisions]);
+}
+
+// 新增同类失守不补签原提案。用当前健康判定和原有归因过滤器复算，只允许原主题、原动作仍有依据的情形。
+export function supportsReviewDeltaInTx(db, topic, original, additions, target, draft, now, verification) {
+  const id = topic.snapshot.memory?.id;
+  if (!id || draft.memoryId !== id || !additions.length || additions.length > 512) return false;
+  const m = readMemorySnapshotInTx(db, id);
+  if (!native(m, now, verification) || !soft(m)) return false;
+  const ctx = projections(db, now, verification, readEvolutionPolicyInTx(db))(m);
+  if ([m.health, ...ctx.decision.conditions].some(c => c === 'conflicted' || c === 'outdated')) return false;
+  const guard = target === 'tier_change' && draft.toTier === 'T3' && draft.guard;
+  const split = target === 'memory_update' && draft.operation === 'split';
+  if (!guard && !split && !(target === 'memory_update' && draft.operation === 'rewrite')) return false;
+  if (guard && !promotionFor(m, ctx).eligible) return false;
+  if (split && !ctx.decision.conditions.includes('over_delivered')) return false;
+  const key = (type, detail) => {
+    if (detail.source !== 'attribution' || detail.correction || detail.deliveryPending) return null;
+    if (split) return type === 'misdelivered' && detail.trigger ? JSON.stringify(['misdelivered', detail.trigger]) : null;
+    if (type !== 'failed' && (type !== 'missed' || guard)) return null;
+    if (typeof detail.signalType !== 'string' || !detail.signalType || detail.exitCode === 0 || detail.reportedExitCode === 0) return null;
+    return JSON.stringify([detail.signalType, detail.category || '']);
+  };
+  const prior = new Set(original.filter(e => e.memory_id === id).map(e => key(e.event_type, json(e.detail_json))).filter(Boolean));
+  const local = new Map(ctx.local.map(e => [e.id, e]));
+  return additions.every(eventId => {
+    const event = local.get(eventId);
+    return event && prior.has(key(event.eventType, event.detail));
+  });
 }
 
 export function reviewMemories({

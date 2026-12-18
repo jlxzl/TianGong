@@ -232,8 +232,18 @@ function missingSharedVersion(item: EvolutionInboxItem) {
     !item.evidence?.sharedVersion;
 }
 
+function blocked(item: EvolutionInboxItem) {
+  const check = item.preflight;
+  return !!check && check.state !== 'ready' && check.state !== 'revalidated';
+}
+
+function preflightText(check: NonNullable<EvolutionInboxItem['preflight']>) {
+  const label = { ready: '核验通过', revalidated: '证据已复核', stale: '证据已过期', superseded: '提案已被替代', unavailable: '暂时无法核验' }[check.state];
+  return [label, check.message].filter(Boolean).join(' · ');
+}
+
 function batchEligible(item: EvolutionInboxItem) {
-  return item.status === 'pending' && !item.commandReminders?.length && !missingSharedVersion(item) && !INDIVIDUAL_CHANGES.has(item.targetKind) && !requiresReview(item) &&
+  return item.status === 'pending' && !blocked(item) && !item.commandReminders?.length && !missingSharedVersion(item) && !INDIVIDUAL_CHANGES.has(item.targetKind) && !requiresReview(item) &&
     item.evidence?.sourceKind !== 'review' && !(item.targetKind === 'stale_cleanup' && item.draftPayload?.action !== 'downgrade') &&
     !(item.targetKind === 'memory_update' && item.draftPayload?.action === 'forget');
 }
@@ -438,6 +448,15 @@ export function mountEvolutionView(
 
   const decidingBatch = { active: false };
   const batchSelected = new Set<number>();
+  const proposalFeedback = new Map<number, { text: string; error: boolean }>();
+  const batchResults = createEl('section', 'evo-batch-results');
+  batchResults.setAttribute('aria-label', '批量处理结果');
+  let inboxContext = 0;
+  let recheckingId = 0;
+  let relaunchingId = 0;
+  let latestDecisionId = 0;
+  let feedbackVersion = 0;
+  let inboxFeedbackVersion = 0;
 
   // 画像与策略状态
   let policyData: WorkspacePolicySnapshot | null = null;
@@ -822,6 +841,9 @@ export function mountEvolutionView(
       }
     }
 
+    panelInbox.querySelectorAll<HTMLButtonElement>('[data-evo-relaunch]').forEach(button => {
+      button.disabled = busy || decidingBatch.active || !!recheckingId || decidingIds.size > 0;
+    });
     const emptyEvolveBtn = panelInbox.querySelector('#btn-evo-empty-semantic-evolve') as HTMLButtonElement | null;
     if (emptyEvolveBtn) {
       emptyEvolveBtn.disabled = busy;
@@ -950,7 +972,51 @@ export function mountEvolutionView(
   }
 
   // ---------------- 收件箱渲染与请求 ----------------
+  function resetInboxContext() {
+    inboxContext++;
+    inboxSeq++;
+    clearLoadingTimer('inbox');
+    inboxLoading = inboxShowLoading = inboxLoadedOnce = false;
+    inboxError = '';
+    inboxItems = [];
+    recheckingId = 0;
+    proposalFeedback.clear();
+    batchSelected.clear();
+    batchResults.textContent = '';
+    if (inboxFeedbackVersion && inboxFeedbackVersion === feedbackVersion) setTaskFeedback('');
+    renderInbox();
+  }
+
+  function inboxFeedback(text: string, error = false, id?: number) {
+    if (disposed || activeSubtab !== 'inbox') return;
+    if (id) proposalFeedback.set(id, { text, error });
+    setTaskFeedback(text, error);
+    inboxFeedbackVersion = feedbackVersion;
+    options.onStatus?.(text, error);
+  }
+
   function renderInbox() {
+    if (disposed) return;
+    // 保留正在查看的证据和外层面板滚动位置，避免整列表重绘时折叠、跳顶。
+    const surface = container.closest?.<HTMLElement>('.tg-panel-surface');
+    const scroll = surface?.scrollTop;
+    const open = Array.from(panelInbox.querySelectorAll<HTMLDetailsElement>('[data-proposal-evidence]'))
+      .filter(el => el.open).map(el => el.getAttribute('data-proposal-evidence'));
+    const active = getDeepActiveElement(document);
+    const focusId = active && panelInbox.contains(active) ? active.id : '';
+    renderInboxContent();
+    for (const id of open) {
+      const details = panelInbox.querySelector<HTMLDetailsElement>(`[data-proposal-evidence="${id}"]`);
+      if (details) details.open = true;
+    }
+    if (surface && scroll) surface.scrollTop = scroll;
+    if (focusId) {
+      const target = panelInbox.querySelector<HTMLElement>(`#${focusId}`);
+      if (isElementFocusableSafe(target)) target.focus({ preventScroll: true });
+    }
+  }
+
+  function renderInboxContent() {
     panelInbox.textContent = '';
 
     const hasFilters = Boolean(linkedProposalId || inboxStatusFilter !== 'pending' || inboxKindFilter);
@@ -985,6 +1051,7 @@ export function mountEvolutionView(
     statusSel.addEventListener('change', () => {
       linkedProposalId = 0;
       inboxStatusFilter = statusSel.value;
+      resetInboxContext();
       void loadInbox();
     });
     statusItem.append(statusLabel, statusSel);
@@ -1008,6 +1075,7 @@ export function mountEvolutionView(
     kindSel.addEventListener('change', () => {
       linkedProposalId = 0;
       inboxKindFilter = kindSel.value;
+      resetInboxContext();
       void loadInbox();
     });
     kindItem.append(kindLabel, kindSel);
@@ -1019,6 +1087,7 @@ export function mountEvolutionView(
     for (const id of [...batchSelected]) {
       if (!pendingVisible.some((i) => i.id === id)) batchSelected.delete(id);
     }
+    const busy = decidingBatch.active || decidingIds.size > 0 || !!recheckingId || !!relaunchingId;
     if (pendingVisible.length > 1) {
       const selectedCount = batchSelected.size;
       const batchBox = createEl('div', 'evo-batch-bar');
@@ -1027,7 +1096,7 @@ export function mountEvolutionView(
       selAll.type = 'checkbox';
       selAll.id = 'evo-batch-select-all';
       selAll.checked = selectedCount > 0 && selectedCount === pendingVisible.length;
-      selAll.disabled = decidingBatch.active;
+      selAll.disabled = busy;
       const selAllLabel = createEl('label', 'evo-inline-label', '全选可批量项');
       selAllLabel.setAttribute('for', 'evo-batch-select-all');
       selAll.addEventListener('change', () => {
@@ -1040,23 +1109,25 @@ export function mountEvolutionView(
       const btnBatchApprove = createEl('button', 'btn btn-sm btn-accent', '批量采纳') as HTMLButtonElement;
       btnBatchApprove.id = 'btn-evo-batch-approve';
       btnBatchApprove.type = 'button';
-      btnBatchApprove.disabled = selectedCount === 0 || decidingBatch.active;
+      btnBatchApprove.disabled = selectedCount === 0 || busy;
       btnBatchApprove.addEventListener('click', () => { void handleBatchDecision('approve'); });
       const btnBatchReject = createEl('button', 'btn btn-sm btn-danger', '批量驳回') as HTMLButtonElement;
       btnBatchReject.id = 'btn-evo-batch-reject';
       btnBatchReject.type = 'button';
-      btnBatchReject.disabled = selectedCount === 0 || decidingBatch.active;
+      btnBatchReject.disabled = selectedCount === 0 || busy;
       btnBatchReject.addEventListener('click', () => { void handleBatchDecision('reject'); });
       batchBox.append(selAll, selAllLabel, countEl, btnBatchApprove, btnBatchReject);
       metaRight.appendChild(batchBox);
     }
     toolbar.append(filterGroup, metaRight);
     panelInbox.append(toolbar);
+    if (batchResults.firstChild) panelInbox.appendChild(batchResults);
     if (linkedProposalId) {
       const leave = createButton(`正在查看提案 #${linkedProposalId} · 返回待审列表`, 'btn btn-sm', 'btn-evo-leave-proposal');
       leave.addEventListener('click', () => {
         linkedProposalId = 0;
         inboxStatusFilter = 'pending';
+        resetInboxContext();
         void loadInbox();
       });
       toolbar.appendChild(leave);
@@ -1155,7 +1226,7 @@ export function mountEvolutionView(
         pick.setAttribute('data-evo-select', String(item.id));
         pick.setAttribute('aria-label', `选中提案「${item.title || item.id}」`);
         pick.checked = batchSelected.has(item.id);
-        pick.disabled = decidingBatch.active;
+        pick.disabled = busy;
         pick.addEventListener('change', () => {
           if (pick.checked) batchSelected.add(item.id);
           else batchSelected.delete(item.id);
@@ -1257,9 +1328,48 @@ export function mountEvolutionView(
 
       if (item.status === 'pending') {
         const actions = createEl('div', 'evo-item-actions');
-        const busy = decidingIds.has(item.id);
-
-        if (MEMORY_TARGET_KINDS.has(item.targetKind) && !isReport(item)) {
+        const busy = decidingBatch.active || decidingIds.has(item.id) || !!recheckingId || !!relaunchingId;
+        const check = item.preflight;
+        const feedback = proposalFeedback.get(item.id);
+        if (check) {
+          card.appendChild(createEl('p', `evo-item-note${blocked(item) ? ' is-warn' : ''}`, preflightText(check)));
+        }
+        if (feedback) {
+          const note = createEl('p', `evo-item-note${feedback.error ? ' is-error' : ''}`, feedback.text);
+          note.setAttribute('data-evo-feedback', String(item.id));
+          card.appendChild(note);
+        }
+        if (blocked(item) || feedback?.error) {
+          const recheck = createButton(recheckingId === item.id ? '核验中…' : '重新核验', 'btn btn-sm', `evo-recheck-${item.id}`);
+          recheck.disabled = busy || decidingIds.size > 0;
+          recheck.addEventListener('click', () => {
+            if (busy || decidingIds.size || disposed || !inboxItems.includes(item)) return;
+            recheckingId = item.id;
+            proposalFeedback.delete(item.id);
+            batchResults.textContent = '';
+            inboxFeedback(`正在重新核验提案 #${item.id}…`);
+            renderInbox();
+            void loadInbox();
+          });
+          actions.appendChild(recheck);
+        }
+        if (blocked(item)) {
+          if (check?.state === 'stale' || check?.state === 'superseded') {
+            const route = check.route ?? item.evidence?.sourceKind;
+            const originalRoot = wsInfo?.root.trim() || '';
+            if (route === 'semantic' && !originalRoot) {
+              actions.appendChild(createEl('span', 'hint', '找不到原项目路径，请打开原项目后重新核验。'));
+            } else if (route === 'semantic' || route === 'global' || route === 'review') {
+              const retry = createButton('重新提炼', 'btn btn-sm btn-accent', `evo-relaunch-${item.id}`);
+              retry.disabled = busy || decidingIds.size > 0 || activeQuickTaskKind !== null;
+              retry.setAttribute('data-evo-relaunch', route);
+              retry.addEventListener('click', () => { void confirmRelaunch(item, route, originalRoot); });
+              actions.appendChild(retry);
+            } else {
+              actions.appendChild(createEl('span', 'hint', '无法确定原提炼范围，请核对提炼报告。'));
+            }
+          }
+        } else if (MEMORY_TARGET_KINDS.has(item.targetKind) && !isReport(item)) {
           const draft = item.draftPayload && typeof item.draftPayload === 'object' ? item.draftPayload : {};
           const draftStackTag = typeof draft.stackTag === 'string' ? draft.stackTag.trim() : '';
           const canTargetProjectPrivate = Boolean(wsInfo || selectedWorkspaceRoot);
@@ -1321,7 +1431,7 @@ export function mountEvolutionView(
           btnApprove.setAttribute('data-evo-action', initApproveMeta.action);
           btnApprove.setAttribute('data-evo-target-kind', chosenKind);
           btnApprove.disabled = busy;
-          if (busy) btnApprove.setAttribute('aria-busy', 'true');
+          if (decidingIds.has(item.id)) btnApprove.setAttribute('aria-busy', 'true');
 
           targetSel.addEventListener('change', () => {
             const nextKind = targetSel.value as EvolutionTargetKind;
@@ -1339,16 +1449,7 @@ export function mountEvolutionView(
             void handleDecideProposal(item, meta.action, btnApprove, activeKind);
           });
 
-          const btnReject = createEl('button', 'btn btn-sm btn-danger', '驳回') as HTMLButtonElement;
-          btnReject.type = 'button';
-          btnReject.setAttribute('data-evo-action', 'reject');
-          btnReject.disabled = busy;
-          if (busy) btnReject.setAttribute('aria-busy', 'true');
-          btnReject.addEventListener('click', () => {
-            void handleDecideProposal(item, 'reject', btnReject);
-          });
-
-          actions.append(pickerWrap, btnApprove, btnReject);
+          actions.append(pickerWrap, btnApprove);
         } else {
           const approveMeta = getApproveButtonMeta(item.targetKind, item.draftPayload);
           if (requiresReview(item)) approveMeta.label = '核对' + reviewDescription(item).label;
@@ -1357,28 +1458,25 @@ export function mountEvolutionView(
           btnApprove.setAttribute('data-evo-action', approveMeta.action);
           btnApprove.setAttribute('data-evo-target-kind', item.targetKind);
           btnApprove.disabled = busy;
-          if (busy) btnApprove.setAttribute('aria-busy', 'true');
+          if (decidingIds.has(item.id)) btnApprove.setAttribute('aria-busy', 'true');
           btnApprove.addEventListener('click', () => {
             void handleDecideProposal(item, approveMeta.action, btnApprove, item.targetKind);
           });
 
-          const btnReject = createEl('button', 'btn btn-sm btn-danger', '驳回') as HTMLButtonElement;
-          btnReject.type = 'button';
-          btnReject.setAttribute('data-evo-action', 'reject');
-          btnReject.disabled = busy;
-          if (busy) btnReject.setAttribute('aria-busy', 'true');
-          btnReject.addEventListener('click', () => {
-            void handleDecideProposal(item, 'reject', btnReject);
-          });
-
           if (missingSharedVersion(item)) {
             actions.appendChild(createEl('span', 'hint', '旧提案缺少共享原件版本。请同步仓库，在记忆台核对后重新提交。'));
-          } else if (!isLegacyCleanup(item) && (!requiresReview(item) || item.memoryBefore)) {
+          } else if (requiresReview(item) && !item.memoryBefore) {
+            actions.appendChild(createEl('span', 'hint', '无法读取待复审的原记忆，请刷新核对。'));
+          } else if (!isLegacyCleanup(item)) {
             actions.appendChild(btnApprove);
           }
-          actions.appendChild(btnReject);
         }
-
+        const btnReject = createButton('驳回', 'btn btn-sm btn-danger');
+        btnReject.setAttribute('data-evo-action', 'reject');
+        btnReject.disabled = busy;
+        btnReject.addEventListener('click', () => { void handleDecideProposal(item, 'reject', btnReject); });
+        actions.appendChild(btnReject);
+        if (decidingIds.has(item.id)) actions.appendChild(createEl('span', 'hint', '处理中…'));
         metaFoot.appendChild(actions);
       }
 
@@ -1433,7 +1531,8 @@ export function mountEvolutionView(
   }
 
   async function handleBatchDecision(kind: 'approve' | 'reject') {
-    if (decidingBatch.active) return;
+    if (disposed || decidingBatch.active || decidingIds.size || recheckingId || relaunchingId) return;
+    const context = inboxContext;
     const targets = inboxItems.filter((i) => batchSelected.has(i.id) && batchEligible(i));
     if (targets.length === 0) return;
     const plan = targets.map((item) => {
@@ -1449,6 +1548,8 @@ export function mountEvolutionView(
         item,
         effectiveKind,
         repoWrite,
+        workspaceRoot: resolveWorkspaceDisplay(item.workspaceHash, item.workspaceName, item.workspaceRoot)?.root ||
+          (!isReport(item) && selectedWorkspaceRoot) || undefined,
         action: kind === 'reject' ? 'reject' : (repoWrite && REPO_SHARED_WRITE_KINDS.has(effectiveKind) ? 'approve_shared' : meta.action),
         path: repoWrite ? (effectiveKind === 'memory_update' ? '.tiangong/memory.json' : resolveProposalSharedPath(item, effectiveKind)) : ''
       };
@@ -1470,54 +1571,65 @@ export function mountEvolutionView(
       );
       if (disposed || !confirmed) return;
     }
+    if (disposed || context !== inboxContext) return;
     decidingBatch.active = true;
+    const verb = kind === 'reject' ? '驳回' : '采纳';
+    const progress = createEl('strong', '', `正在批量${verb} ${plan.length} 条提案…`);
+    const results = createEl('ul');
+    batchResults.textContent = '';
+    batchResults.append(progress, results);
+    for (const { item } of plan) proposalFeedback.delete(item.id);
     renderInbox();
     let ok = 0;
-    const failed: string[] = [];
-    for (const p of plan) {
-      if (kind === 'approve' && isLegacyCleanup(p.item)) {
-        failed.push(`${p.item.title}（旧提案已失效，请驳回）`);
-        continue;
-      }
-      const matchedWs = p.item.workspaceHash
-        ? (observedWorkspaces.find((w) => w.workspaceHash === p.item.workspaceHash)?.workspaceRoot || p.item.workspaceRoot || '')
-        : '';
-      try {
-        const res = await options.callHost('evolution.decideProposal', {
-          id: p.item.id,
-          proposalId: p.item.id,
-          action: p.action,
-          workspaceRoot: (matchedWs || (!isReport(p.item) && selectedWorkspaceRoot)) || undefined,
-          ...(kind === 'approve' && MEMORY_TARGET_KINDS.has(p.item.targetKind) ? { targetKind: p.effectiveKind } : {}),
-          ...(p.repoWrite ? { confirmSharedWrite: true } : {})
-        }) as Record<string, unknown> | null;
-        if (res && res.requiresConfirmation === true) {
-          failed.push(`${p.item.title}（需要单独确认写入路径）`);
-        } else if (res?.ok !== true) {
-          failed.push(`${p.item.title}（${res?.error || '未确认审批结果'}）`);
-        } else {
-          ok += 1;
-          selectedProposalTargets.delete(p.item.id);
+    let failed = 0;
+    try {
+      for (const p of plan) {
+        const { id, title } = p.item;
+        let reason = '';
+        try {
+          if (kind === 'approve' && isLegacyCleanup(p.item)) throw new Error('旧提案已失效，请驳回');
+          const latest = inboxItems.find(i => i.id === id);
+          if (latest && !batchEligible(latest)) throw new Error(latest.preflight?.message || '已不适合批量处理，请单独核对');
+          const res = await options.callHost('evolution.decideProposal', {
+            id, proposalId: id, action: p.action, workspaceRoot: p.workspaceRoot,
+            ...(kind === 'approve' && MEMORY_TARGET_KINDS.has(p.item.targetKind) ? { targetKind: p.effectiveKind } : {}),
+            ...(p.repoWrite ? { confirmSharedWrite: true } : {})
+          });
+          if (res?.requiresConfirmation) throw new Error(res.error || '需要单独确认写入路径');
+          if (res?.ok !== true) throw new Error(res?.error || res?.message || '未确认审批结果');
+        } catch (err: any) {
+          reason = err?.message || String(err || '处理失败');
         }
-      } catch (err: any) {
-        failed.push(`${p.item.title}（${err?.message || '处理失败'}）`);
+        if (disposed) return;
+        if (reason) failed++;
+        else ok++;
+        if (context !== inboxContext) continue;
+        if (reason) proposalFeedback.set(id, { text: `${verb}失败：${reason}`, error: true });
+        else selectedProposalTargets.delete(id);
+        results.appendChild(createEl('li', reason ? 'evo-error-text' : '',
+          `#${id} ${title || ''} · ${reason ? `${verb}失败：${reason}` : `已${verb}`}`));
+        progress.textContent = `批量${verb} ${ok + failed}/${plan.length} · 成功 ${ok} 条，失败 ${failed} 条`;
       }
-      if (disposed) return;
+      if (context === inboxContext) {
+        batchSelected.clear();
+        inboxFeedback(progress.textContent || '', failed > 0);
+      }
+      memoryConsole.markStale();
+      skillLibrary.markStale();
+      await Promise.all([loadSummary(), loadInbox()]);
+    } finally {
+      decidingBatch.active = false;
+      if (!disposed) renderInbox();
     }
-    decidingBatch.active = false;
-    batchSelected.clear();
-    const verb = kind === 'reject' ? '驳回' : '采纳';
-    const message = failed.length > 0 ? `批量${verb}：成功 ${ok} 条，失败 ${failed.length} 条：${failed.slice(0, 3).join('；')}` : `已批量${verb} ${ok} 条提案`;
-    options.onStatus?.(message, failed.length > 0);
-    setTaskFeedback(message, failed.length > 0);
-    memoryConsole.markStale();
-    skillLibrary.markStale();
-    await Promise.all([loadSummary(), loadInbox()]);
   }
 
   async function loadInbox() {
+    if (disposed || activeSubtab !== 'inbox') {
+      inboxLoadedOnce = false;
+      return;
+    }
     const seq = ++inboxSeq;
-    void changeReview.load();
+    if (!recheckingId) void changeReview.load();
     inboxLoading = true;
     inboxError = '';
     clearLoadingTimer('inbox');
@@ -1538,16 +1650,35 @@ export function mountEvolutionView(
         limit: 100
       });
       if (disposed || seq !== inboxSeq) return;
-      if (res?.ok === false) throw new Error(res.error || '未能读取提案');
+      if (res?.ok === false || !(Array.isArray(res) || Array.isArray(res?.items) || Array.isArray(res?.proposals))) {
+        throw new Error(res?.error || '未能读取提案');
+      }
+      const checkedIds = new Set(inboxItems.filter(i => i.preflight).map(i => i.id));
       inboxItems = normalizeListResponse<EvolutionInboxItem>(res, ['items', 'proposals'])
-        .filter(i => !linkedProposalId || i.id === linkedProposalId);
+        .filter(i => !linkedProposalId || i.id === linkedProposalId)
+        .map(i => i.status === 'pending' && !i.preflight && checkedIds.has(i.id)
+          ? { ...i, preflight: { state: 'unavailable', message: '未返回核验结果，请重新核验。' } } : i);
       inboxLoadedOnce = true;
       inboxError = '';
+      for (const id of proposalFeedback.keys()) {
+        if (!inboxItems.some(i => i.id === id && i.status === 'pending')) proposalFeedback.delete(id);
+      }
+      // 广播刷新也可能抢先返回；只由最新一次列表请求结算重核，不让迟到响应覆盖结果。
+      if (recheckingId) {
+        const item = inboxItems.find(i => i.id === recheckingId);
+        const outcome = !item ? '已不在当前列表，请查看审批记录' : item.status !== 'pending'
+          ? INBOX_STATUS_META[item.status].label : item.preflight ? preflightText(item.preflight) : '未返回核验结果，请刷新核对';
+        inboxFeedback(`提案 #${recheckingId} 重新核验：${outcome}`, !item || (item.status === 'pending' && (blocked(item) || !item.preflight)),
+          item?.status === 'pending' && !item.preflight ? recheckingId : undefined);
+      }
     } catch (err: any) {
       if (disposed || seq !== inboxSeq) return;
-      inboxError = err?.message || '读取收件箱失败';
+      const reason = err?.message || '读取收件箱失败';
+      if (recheckingId) inboxFeedback(`重新核验失败：${reason}`, true, recheckingId);
+      else inboxError = reason;
     } finally {
       if (!disposed && seq === inboxSeq) {
+        recheckingId = 0;
         clearLoadingTimer('inbox');
         inboxLoading = false;
         inboxShowLoading = false;
@@ -1562,16 +1693,38 @@ export function mountEvolutionView(
     triggerBtn: HTMLButtonElement,
     chosenTargetKind?: EvolutionTargetKind
   ) {
-    if (decidingIds.has(item.id)) return;
-    const matchedWs = item.workspaceHash
-      ? (observedWorkspaces.find((w) => w.workspaceHash === item.workspaceHash)?.workspaceRoot || item.workspaceRoot || '')
-      : '';
-    const wsRoot = matchedWs || (!isReport(item) && selectedWorkspaceRoot) || '';
-    if (action !== 'reject' && INDIVIDUAL_CHANGES.has(item.targetKind)) {
+    if (disposed || decidingIds.has(item.id) || decidingBatch.active || recheckingId || relaunchingId || !inboxItems.includes(item)) return;
+    const context = inboxContext;
+    const current = () => !disposed && context === inboxContext && activeSubtab === 'inbox';
+    const canSubmit = () => {
+      if (!current()) return false;
+      const latest = inboxItems.find(i => i.id === item.id);
+      if (!latest || latest.status !== 'pending' || (action !== 'reject' && blocked(latest))) {
+        throw new Error(latest?.preflight?.message || '提案状态已变化，请重新核对');
+      }
+      return true;
+    };
+    const feedback = (text: string, error = false) => {
+      if (!current()) return;
+      // 多条独立审批可以并行，迟到的回执仅更新自己的卡片。
+      if (latestDecisionId === item.id) inboxFeedback(text, error, item.id);
+      else proposalFeedback.set(item.id, { text, error });
+    };
+    const begin = () => {
+      latestDecisionId = item.id;
       decidingIds.add(item.id);
-      triggerBtn.disabled = true;
+      proposalFeedback.delete(item.id);
+      if (inboxFeedbackVersion === feedbackVersion) setTaskFeedback('');
+      batchResults.textContent = '';
+      renderInbox();
+    };
+    const matchedWs = resolveWorkspaceDisplay(item.workspaceHash, item.workspaceName, item.workspaceRoot)?.root || '';
+    const wsRoot = matchedWs || (!isReport(item) && selectedWorkspaceRoot) || '';
+    if (action !== 'reject' && blocked(item)) return;
+    if (action !== 'reject' && INDIVIDUAL_CHANGES.has(item.targetKind)) {
+      begin();
       try {
-        await changeReview.approve(item, matchedWs);
+        await changeReview.approve(item, matchedWs, feedback, canSubmit);
       } finally {
         decidingIds.delete(item.id);
         if (!disposed) renderInbox();
@@ -1620,12 +1773,14 @@ export function mountEvolutionView(
       ...(hasSharedWriteConfirm ? { confirmSharedWrite: true } : {})
     };
 
-    decidingIds.add(item.id);
-    renderInbox();
+    if (!current()) return;
+    begin();
     try {
       if (effectiveAction !== 'reject' && item.commandReminders?.length) {
         const result = await options.callHost('evolution.previewReminders', { proposalId: item.id, targetKind: effectiveKind });
-        if (disposed || choiceDialog.isOpen()) return;
+        if (!current()) return;
+        if (choiceDialog.isOpen()) throw new Error('请先完成当前确认，再重新预览');
+        if (result?.ok === false) throw new Error(result.error || '无法预览命令提醒');
         if (JSON.stringify(result?.patterns) !== JSON.stringify(item.commandReminders)) {
           throw new Error('命令条件已变化，请刷新收件箱');
         }
@@ -1635,10 +1790,12 @@ export function mountEvolutionView(
         });
         if (!answer.ok || disposed) return;
       }
+      if (!canSubmit()) return;
       let firstRes: any = await options.callHost('evolution.decideProposal', requestPayload);
       if (disposed) return;
 
       if (firstRes && firstRes.requiresConfirmation === true && !hasSharedWriteConfirm) {
+        if (!current()) return;
         const targetPath = typeof firstRes.targetPath === 'string' && firstRes.targetPath.trim()
           ? firstRes.targetPath.trim()
           : predictedPath;
@@ -1647,11 +1804,12 @@ export function mountEvolutionView(
           `后端要求显式确认将提案「${item.title}」写入以下仓库相对路径：`,
           targetPath
         );
-        if (disposed) return;
+        if (!current()) return;
         if (!confirmed) {
           restoreActionFocusOnCancel = true;
           return;
         }
+        if (!canSubmit()) return;
         firstRes = await options.callHost('evolution.decideProposal', {
           ...requestPayload,
           confirmSharedWrite: true
@@ -1660,22 +1818,18 @@ export function mountEvolutionView(
       }
 
       if (firstRes?.ok !== true || firstRes.requiresConfirmation) {
-        throw new Error(firstRes?.error || '未确认审批结果，请刷新核对');
+        throw new Error(firstRes?.error || firstRes?.message || '未确认审批结果，请刷新核对');
       }
       selectedProposalTargets.delete(item.id);
       const label = effectiveAction === 'reject'
         ? '已驳回提案'
         : `已按「${TARGET_KIND_META[effectiveKind]?.label || effectiveKind}」采纳提案`;
-      options.onStatus?.(`${label}：${item.title}`);
-      setTaskFeedback(`${label}：${item.title}${firstRes.indexPending ? ' · 索引待更新' : ''}`);
+      feedback(`${label}：${item.title}${firstRes.indexPending ? ' · 索引待更新' : ''}`);
       memoryConsole.markStale();
       skillLibrary.markStale();
       await Promise.all([loadSummary(), loadInbox()]);
     } catch (err: any) {
-      if (!disposed) {
-        options.onStatus?.(`提案处理失败：${err?.message || '请重试'}`, true);
-        setTaskFeedback(`提案处理失败：${err?.message || '请重试'}`, true);
-      }
+      feedback(`提案处理失败：${err?.message || String(err || '请重试')}`, true);
     } finally {
       decidingIds.delete(item.id);
       if (!disposed) {
@@ -2106,6 +2260,7 @@ export function mountEvolutionView(
   }
 
   function setTaskFeedback(text: string, isError = false) {
+    feedbackVersion++;
     const clean = text.trim();
     taskFeedbackEl.textContent = clean;
     taskFeedbackEl.classList.toggle('is-error', isError);
@@ -2131,8 +2286,31 @@ export function mountEvolutionView(
     if (answer.ok && !disposed) await runQuickTask(kind, decisionId);
   }
 
-  async function runQuickTask(kind: QuickTask, decisionId?: number) {
-    if (activeQuickTaskKind !== null) return;
+  async function confirmRelaunch(item: EvolutionInboxItem, kind: 'semantic' | 'global' | 'review', originalRoot: string) {
+    if (disposed || activeQuickTaskKind || decidingBatch.active || decidingIds.size || recheckingId || choiceDialog.isOpen() || !inboxItems.includes(item)) return;
+    if (kind === 'semantic' && !originalRoot) return;
+    const context = inboxContext;
+    const scope = kind === 'semantic' ? `语义提炼 · 原项目：${originalRoot}` :
+      kind === 'global' ? '全局提炼 · 全部工作区及项目外证据' : '记忆复审 · 全部工作区与全局记忆';
+    const answer = await choiceDialog.ask({
+      title: `重新提炼 · 提案 #${item.id}`,
+      message: '将发起强模型会话，消耗模型配额。不会自动采纳或驳回原提案，新提案仍需审批。',
+      lines: [item.title, scope], okLabel: '确认发起'
+    });
+    if (!answer.ok || disposed || context !== inboxContext) return;
+    const latest = inboxItems.find(i => i.id === item.id);
+    if (!latest || latest.status !== 'pending' || latest.preflight?.state !== item.preflight?.state ||
+        (latest.preflight?.route ?? latest.evidence?.sourceKind) !== kind || latest.workspaceHash !== item.workspaceHash ||
+        (kind === 'semantic' && resolveWorkspaceDisplay(latest.workspaceHash, latest.workspaceName, latest.workspaceRoot)?.root.trim() !== originalRoot)) {
+      inboxFeedback('提案已刷新，请核对最新状态后再发起。', true, item.id);
+      renderInbox();
+      return;
+    }
+    await runQuickTask(kind, undefined, { id: item.id, originalRoot, context });
+  }
+
+  async function runQuickTask(kind: QuickTask, decisionId?: number, origin?: { id: number; originalRoot: string; context: number }) {
+    if (disposed || activeQuickTaskKind !== null) return;
     const seq = ++quickTaskSeq;
     const launch = kind !== 'mining' && kind !== 'bridge';
     const method = kind === 'mining' ? 'evolution.runMiningNow' : kind === 'bridge' ? 'evolution.syncMemoriesNow' :
@@ -2140,30 +2318,47 @@ export function mountEvolutionView(
     const label = { mining: '演进挖掘', bridge: '记忆同步', semantic: '语义提炼',
       global: '全局提炼', review: '记忆复审', reconsider: '定点重审' }[kind];
     activeQuickTaskKind = kind;
+    const report = (text: string, error = false, status = text) => {
+      if (origin) {
+        if (origin.context !== inboxContext) return;
+        proposalFeedback.set(origin.id, { text, error });
+      }
+      setTaskFeedback(text, error);
+      if (origin) inboxFeedbackVersion = feedbackVersion;
+      options.onStatus?.(status, error);
+    };
+    report(`正在执行${label}…`);
+    const version = feedbackVersion;
+    if (origin) {
+      relaunchingId = origin.id;
+      renderInbox();
+    }
     syncQuickTaskButtons();
-    setTaskFeedback(`正在执行${label}…`, false);
-    options.onStatus?.(`正在执行${label}…`);
     try {
-      const wsRoot = selectedWorkspaceRoot;
+      const wsRoot = origin ? origin.originalRoot : selectedWorkspaceRoot;
       const params = kind === 'reconsider' ? { decisionId } : kind === 'global' || kind === 'review' ? { kind } :
         { ...(kind === 'semantic' ? { kind } : {}), workspaceRoot: wsRoot || undefined };
       const res = await options.callHost(method, params, launch ? 90_000 : undefined) as Record<string, unknown> | null;
       if (disposed) return;
-      if (seq === quickTaskSeq) {
+      if (seq === quickTaskSeq && version === feedbackVersion && (!origin || origin.context === inboxContext)) {
         const customSummary = typeof res?.summary === 'string' ? res.summary.trim() : '';
         const isSkipped = Boolean(res?.skipped);
         const isFailed = !isSkipped && (res?.ok === false || (launch && res?.ok !== true));
         const success = !launch ? `已完成${label}` : res?.alreadyRunning ? `${label}会话已在运行` :
           res?.runId || res?.conversationId ? `已启动${label}，等待报告` : `尚未确认${label}进度，请刷新报告`;
         let feedbackText = isFailed
-          ? `${label}失败（${String(res?.reason || res?.code || '内部异常').trim() || '内部异常'}）`
+          ? `${label}失败（${String(res?.error || res?.message || res?.reason || res?.code || '内部异常').trim() || '内部异常'}）`
           : success;
         if (customSummary) {
           feedbackText = customSummary;
         } else if (isSkipped) {
           feedbackText = `${label}已跳过（${formatSkippedReason(res?.reason || res?.code)}）`;
         }
-        setTaskFeedback(feedbackText, isFailed);
+        const fallbackShort = isFailed ? `${label}失败` : (isSkipped ? `${label}已跳过` : success);
+        const problem = launch && LAUNCH_PROBLEMS[String(res?.code)];
+        const shortStatus = problem ? problem + (res?.httpStatus ? `（HTTP ${res.httpStatus}）` : '')
+          : feedbackText.length > 36 ? fallbackShort : feedbackText;
+        report(feedbackText, isFailed, shortStatus);
         if (launch && Number.isSafeInteger(res?.runId) && Number(res?.runId) > 0) {
           const id = Number(res?.runId);
           const link = createButton(`查看报告 #${id}`, 'btn btn-sm', 'btn-evo-launched-report');
@@ -2176,25 +2371,20 @@ export function mountEvolutionView(
           link.addEventListener('click', () => options.onNavigateConversation?.(id));
           taskFeedbackEl.appendChild(link);
         }
-        const fallbackShort = isFailed ? `${label}失败` : (isSkipped ? `${label}已跳过` : success);
-        const problem = launch && LAUNCH_PROBLEMS[String(res?.code)];
-        const shortStatus = problem ? problem + (res?.httpStatus ? `（HTTP ${res.httpStatus}）` : '')
-          : feedbackText.length > 36 ? fallbackShort : feedbackText;
-        options.onStatus?.(shortStatus, isFailed);
       }
       if (!launch) await refreshAllData();
       else if (activeSubtab === 'reports' || activeSubtab === 'dashboard') await activity.load(activeSubtab);
     } catch (err: any) {
-      if (!disposed && seq === quickTaskSeq) {
-        const errMsg = `${label}失败：${err?.message || '请重试'}`;
-        setTaskFeedback(errMsg, true);
-        options.onStatus?.(errMsg, true);
+      if (!disposed && seq === quickTaskSeq && version === feedbackVersion) {
+        report(`${label}失败：${err?.message || '请重试'}`, true);
       }
     } finally {
       activeQuickTaskKind = null;
-      if (!disposed) {
-        syncQuickTaskButtons();
+      if (origin) {
+        relaunchingId = 0;
+        renderInbox();
       }
+      if (!disposed) syncQuickTaskButtons();
     }
   }
 
@@ -2218,11 +2408,14 @@ export function mountEvolutionView(
   }
 
   async function refreshAllData() {
+    const context = inboxContext;
     await loadSummary();
-    await loadActiveSubview();
+    if (!disposed && context === inboxContext) await loadActiveSubview();
   }
 
   function setActiveSubtab(tab: EvolutionSubtabId) {
+    if (disposed) return;
+    if (activeSubtab === 'inbox' && tab !== 'inbox') resetInboxContext();
     activeSubtab = tab;
     const pairs: Array<[EvolutionSubtabId, HTMLButtonElement, HTMLElement]> = [
       ['inbox', btnSubInbox, panelInbox],
@@ -2297,7 +2490,7 @@ export function mountEvolutionView(
     if (linkedProposalId) inboxStatusFilter = 'pending';
     linkedProposalId = 0;
     selectedProposalTargets.clear();
-    batchSelected.clear();
+    resetInboxContext();
     markAllSubviewsStale();
     void refreshAllData();
   });

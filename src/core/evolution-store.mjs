@@ -2365,9 +2365,9 @@ export function createInboxProposal(
 }
 
 /** 提炼报告与收件箱共用调用方事务，出错交给调用方回滚，提交前不写外部日志。 */
-export function createInboxProposalInTx(db, proposal, { inboxSoftCap = 100, now = Date.now() } = {}) {
+export function createInboxProposalInTx(db, proposal, { inboxSoftCap = 100, now = Date.now(), staleReport } = {}) {
   if (!db?.isTransaction) throw new Error('提案必须与提炼报告在同一事务内写入');
-  return writeInboxProposal(proposal, { dbInTx: db, inboxSoftCap, now });
+  return writeInboxProposal(proposal, { dbInTx: db, inboxSoftCap, now, staleReport });
 }
 
 // 即时提案必须绑定出题时的原件与修订。不能仅按标题或编号，在用户确认旧稿后写到新版本上。
@@ -2388,7 +2388,7 @@ export function memoryProposalBaseInTx(db, targetKind, workspaceHash, title, dra
   return createHash('sha256').update(JSON.stringify([targetKind, workspaceHash, title, draft, target, basis])).digest('hex');
 }
 
-function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLocked, now }) {
+function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLocked, now, staleReport }) {
   try {
     if (!dbInTx && shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
       return { skipped: true, rejected: false, reason: 'exclusive_lock' };
@@ -2407,7 +2407,7 @@ function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLoc
 
     const workspaceHash = safeIdentifier(proposal.workspaceHash ?? proposal.workspace_hash);
     const rationale = redactCredentials(String(proposal.rationale ?? '').trim()).text;
-    const dedupeKey = safeIdentifier(proposal.dedupeKey ?? proposal.dedupe_key) ||
+    let dedupeKey = safeIdentifier(proposal.dedupeKey ?? proposal.dedupe_key) ||
       computeDefaultProposalDedupeKey(workspaceHash, targetKind, title);
     // 提案证据与草案入库前统一脱敏（密钥、令牌、口令、连接串）
     const inEvidence = redactCredentialsDeep(sanitizePlainObject(proposal.evidence)).value;
@@ -2456,9 +2456,20 @@ function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLoc
               old.conversationId === inEvidence.conversationId) return { rejected: true, reason: 'unchanged_evidence' };
         }
       }
-      const existing = db.prepare(
-        "SELECT * FROM evolution_inbox WHERE dedupe_key = ? AND status = 'pending'"
-      ).get(dedupeKey);
+      const pendingByKey = db.prepare("SELECT * FROM evolution_inbox WHERE dedupe_key = ? AND status = 'pending'");
+      let existing = pendingByKey.get(dedupeKey);
+      if (fromReport && staleReport) {
+        while (existing && existing.workspace_hash === workspaceHash && existing.target_kind === targetKind) {
+          const previous = safeParseJsonObject(existing.evidence_json);
+          if (previous.source !== 'evolve_report' || previous.sourceKind !== inEvidence.sourceKind ||
+              previous.runId === inEvidence.runId || !staleReport(existing.id)) break;
+          if (db.prepare('SELECT 1 FROM schema_meta WHERE key=?').get('inbox_file_intent:' + existing.id)) {
+            return { rejected: true, reason: 'recovery_required' };
+          }
+          dedupeKey = createHash('sha256').update(JSON.stringify([dedupeKey, existing.id])).digest('hex').slice(0,24);
+          existing = pendingByKey.get(dedupeKey);
+        }
+      }
 
       if (existing) {
         if (db.prepare('SELECT 1 FROM schema_meta WHERE key=?').get('inbox_file_intent:' + existing.id)) {
