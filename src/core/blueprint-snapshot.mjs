@@ -264,12 +264,14 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
         commands, baseHead
       });
       if (!full.ok) return full;
+      const restrict = typeof match === 'function' && allMatchers.length > 0;
+      const inputs = [...cleanInputs, ...cleanContracts];
       return {
         ...full,
         scopedDigest: full.digest,
-        scopedFiles: full.files,
-        inputVersions: {},
-        unrelatedChangedFiles: [],
+        scopedFiles: restrict ? full.files.filter(name => match(name, cleanScopes)) : full.files,
+        inputVersions: restrict ? Object.fromEntries(Object.entries(full.versions).filter(([name]) => match(name, inputs))) : {},
+        unrelatedChangedFiles: restrict ? full.files.filter(name => !match(name, allMatchers)) : [],
         isFullFallback: true
       };
     }
@@ -338,9 +340,9 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
       }
     }
 
-    const writeMatchers = [...new Set([...cleanScopes, ...cleanContracts])];
+    // 依赖契约参与稳定性指纹和只读索引，不能因此成为本片作者需要再次认领的变更。
     const inputMatchers = [...new Set([...cleanInputs, ...cleanContracts])];
-    const scopedFiles = first.relevantChanged.filter((name) => writeMatchers.length === 0 || match(name, writeMatchers));
+    const scopedFiles = first.relevantChanged.filter(name => match(name, cleanScopes));
     const inputVersions = new Map();
     const dependencies = [];
     const reviewVersions = new Map();

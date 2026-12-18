@@ -37,7 +37,7 @@ function sample() {
   const review = report('reviewer-1', 9000, files.slice(0, 34));
   review.tools.push('run_command', 'manage_task');
   review.receipts.push(...command('dotnet build'), ...pair('manage_task', { Action: 'status', TaskId: '1' }, 'Done'));
-  const slice = { id: 'S', owner: writer.name, tier: 'L1', writeScopes: ['src/'], verifyCmd: 'git status --short' };
+  const slice = { id: 'S', owner: writer.name, tier: 'L1', writeScopes: ['src/'], verifyCmd: 'node verify.mjs' };
   return { root: 'root', members: [root, writer, review], match, workspaceRoot, slice, roles: { codeReviewer: 'core', l1Core: 'core' },
     phase: { stages: { build: { waves: [{ slices: [slice] }] }, review: { requireCleanFinalAudit: true }, verify: {}, land: {} } },
     attempts: [{ sliceId: 'S', rootConversationId: 'root', mode: 'freeze', memberName: writer.name, memberIdentity: writer.id,

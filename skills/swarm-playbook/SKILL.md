@@ -36,7 +36,7 @@ disable-slash-command: true
   - `dependsOn`：上游切片 ID（等价 `accepted:<sliceId>`）；
   - `requires`：显式条件令牌数组，支持 `contract:<id>`、`accepted:<sliceId>`、`landed:<phaseId>`；无依赖时显式声明 `requires: []`、`dependsOn: []`（禁止隐式依赖或手工清依赖抢跑）；
   - `resources`：独占互斥资源键（如 `test-db:main`、`port:3000`、`build:dist`），全量满足才一次性预占，避免部分持有死锁；
-  - `verifyCmd`：可机检的切片验收命令（由主规划者在当前快照上执行）。
+  - `verifyCmd`：指定当前片可执行的真实验证入口，不能是 Git 查询、打印、空成功或仅列用例。主规划在本片快照后执行；输出截断时亲自读完本步骤 `output.txt`，按完整输出核对退出码、失败和跳过。
 - **顶层字段**：多人实施声明 `version: 3`、`kind: engineering`、`orchestration: swarm | hybrid | subagent`、`routingReason` 与 `acceptanceVersion: 1`。纯只读调研声明 `kind: research`，不使用 v3 工程验收协议。
 - 计划同时登记 `charterFiles` 与 `readingPlan`，例如 `[{"file":"总纲.md","required":true},{"file":"设计.md","targets":["P2","S3"],"section":"§4"}]`。用户指定的全文、仓库与宿主规范始终优先，主规划只查断点、依赖和验收，局部实现交成员按需读。
 - 原始 `acceptanceCriteria` 不删减。每个锚点至少对应一个 `requirements` 项，例如 `{"id":"R1","criterionIndex":0,"source":"规范 §1","phaseId":"P1","sliceId":"S1","scope":"local","kind":"test","environment":"isolated","command":"node verify.mjs","reportPath":"reports/result.json","cases":[{"id":"T1","assertions":["readback"]}]}`。单列生产授权，不能挪用本地结果。
@@ -64,7 +64,9 @@ disable-slash-command: true
   - 首次规划就检查全部剩余阶段。`deferred` 是同批暂缓，`blocked` 是未解锁，`suggestions` 只供评估。按独立输入、互斥写点、验收和合流责任判断是否有收益，绝不为凑满并发清空依赖。`slice_split` 的 `revision` 是草案，先补齐 `needs`，核实验证参数真正覆盖该子集；`phase_wall` 只提示复查阶段依赖。
   - 确需拆分或调整正式依赖时，用 `revise --dry-run --file <修订文件>`，输入 `{"base":"当前批准指纹","reason":"原因","changes":[{"sliceId":"S2","requires":["contract:api"]}]}`。展示差异，用户在当前根单独输入“批准调度修订 完整摘要”后才可去掉 `--dry-run` 应用。仍须满足所有未变前置。拆分时在变更项填 `split`（id、title、owner、inputs、writeScopes、requires、dependsOn、verifyCmd），只移交原写点子集，原片负责合流。
   - 最终按 `schedule.report` 区分已交回、已验收、阶段终审、验证与落地；有缺口时核对 `check-acceptance` 的原始结果与处置。不以效率指标或提交推断成功。
+  - 旧图若仅查询状态，先用 `status --compact` 查全图缺项。交回全部写权、释放资源并 `pause` 后，以 `{"base":"当前批准指纹","reason":"替换无效机检","changes":[{"sliceId":"S1","verifyCmd":"npm test"}]}` 同批列全尚未验收的无效命令，使用各片真实可运行的验证入口。只预演 `revise --dry-run --file <修订文件>`，展示差异与签名；当前持棒根用户单独输入“批准调度修订 完整摘要”后按原文件应用，仍保持暂停。`resume` 后已交回目标重新执行 `in_review` 取新快照再派审，不重派实施，不替用户批准。
 - **切片流转与局部快照**：
+  - 上游契约和只读输入核版本，不是下游写入责任。临时脚本不提供业务写入证明；使用原生编辑工具记录写入。仓外辅助脚本须路径明确、同成员创建执行并清理，不能借临时目录越界。
   - 交回后查 `status`。仅 `review.items[].mode=incremental` 可复用 `reusable` 的旧完整凭据，新独立成员仍须读完 `required` 并核对 `dependencies`，按当前快照回报。无旧证明、变更扩散、复核次数超限或需要终审时按 `full` 完整执行。
   - 工程师完工交回写权并采集局部快照（写范围 ∪ `inputs` ∪ 依赖契约 ∪ 仓锁，无关切片并发改动不误失效）：
     ```powershell

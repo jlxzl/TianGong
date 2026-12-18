@@ -302,6 +302,7 @@ function printUsage() {
     '  --stage <freeze|build|review|verify|land>  advance 要推进的阶段门',
     '  --slice <ID>                advance / grant-repair / confirm / invalidate 指定切片 ID',
     '  check-acceptance --slice <ID>  只读核对待审切片的写入归属、复核、终审及机检，暂停期间也可用',
+    '  revise --dry-run --file <JSON>  暂停后用 changes 中的 sliceId、verifyCmd 批量替换未验收切片的无效查询，应用前须根会话用户批准',
     '  --status <pending|in_progress|in_review|accepted|blocked|completed|skipped> 目标状态',
     '  --member / --owner <名字>   reassign / grant-repair 指定目标工程师',
     '  --model <模型ID>            grant-repair 指定目标工程师模型档位',
@@ -383,7 +384,8 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       const res = reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, dataDir, appDataDir, revision, dryRun: Boolean(flags['dry-run']) });
       return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, {
         compact, textLines: !res.ok ? ['! ' + (res.message || res.code)] : [res.before + ' → ' + res.after + '：' + res.reason,
-          ...res.changes.map(c => JSON.stringify(c)), res.dryRun ? '待根会话用户单独输入：批准调度修订 ' + res.signature : '调度修订已应用。']
+          ...res.changes.map(c => JSON.stringify(c)), res.dryRun ? '待根会话用户单独输入：批准调度修订 ' + res.signature : '调度修订已应用。',
+          ...(res.changes.some(c => c.needsCheckpoint) ? ['机检修订生效后，恢复工程并对已交回切片重新执行 in_review，按新快照复核和机检。'] : [])]
       });
     }
     if (command === 'migrate') {
@@ -699,14 +701,14 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       if (flags.slice) {
         const found = findBlueprintSlice(bp, flags.slice);
         if (!found || bp.version !== 3 || !bp.orchestration || bp.approvalHash !== computeBlueprintHash(bp) ||
-            !validateBlueprint(bp).ok || found.slice.status !== 'in_review' || flags.scope ||
+            !validateBlueprint(bp, { preflight: true }).ok || found.slice.status !== 'in_review' || flags.scope ||
             (flags.phase && flags.phase !== found.phase.id)) throw new CliUsageError('请指定已批准工程中待复核的 --slice，不能与 --scope 混用');
         const result = checkSliceDelivery(bp, found.phase, found.slice, 'preflight',
           { dataDir, appDataDir, now: Date.now(), match: matchPathToScopes });
         const review = result.review;
         const lines = review ? [result.summary, `当前快照：${review.digest}`, REVIEW_GUIDANCE,
           ...review.required.map(name => `${review.deleted.includes(name) ? '读删除补丁' : '必读'}：${name}`),
-          ...(result.verifyCmd ? [`快照后主规划机检：${result.verifyCmd}`] : [])] : [];
+          ...(result.verifyCmd ? [`${result.requiresCommandRevision ? '待修订的查询命令（不要重跑）' : '快照后主规划机检'}：${result.verifyCmd}`] : [])] : [];
         if (result.ok) lines.push('预检通过，尚未验收；实际放行时重新核实。');
         else lines.push(...(result.issues || [result.message]).map(issue => `! ${issue}`));
         return emitBlueprintOutput({ command, sliceId: found.slice.id, preflight: true, ...result },
@@ -742,6 +744,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       const textLines = [
         `蓝图状态：${bp.status}（v${bp.version || 1} ${bp.kind}），活跃阶段：${activeIdsText}，未闭环门禁：${incompleteGates.length}`
       ];
+      if (!validation.ok) textLines.push(...validation.errors.map(issue => '! ' + issue));
       const metrics = schedule.report ? readEngineeringMetrics(bp, { dataDir, appDataDir }) : null;
       if (schedule.report) {
         textLines.push('批准指纹：' + (bp.approvalHash || '未批准'), ...schedule.report.lines, ...metrics.lines,

@@ -34,9 +34,24 @@ function validReportPath(path) {
     !/^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(part));
 }
 
+// 切片、回归与报告入口共享查询判定。Git 全局参数（包括 -C）和可执行文件路径不改变命令性质。
+export function onlyInspection(command) {
+  if (typeof command !== 'string' || !command.trim()) return true;
+  return command.split(/\s*&&\s*/).every(part => {
+    const text = part.trim().replace(/^&\s*/, '');
+    const first = /^(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(text);
+    if (!first) return true;
+    const exe = (first[1] || first[2] || first[3]).split(/[\\/]/).at(-1).replace(/\.(exe|cmd|bat)$/i, '').toLowerCase();
+    const args = text.slice(first[0].length).trim();
+    if (/^(?:git|echo|printf|cat|type|write-output|write-host|ls|dir|pwd|get-item|get-content|true|false|exit|cd|set-location|status|preflight)$/.test(exe)) return true;
+    if (/^(?:node|python[\d.]*|py)$/.test(exe) && /^(?:(?:-I|-u)\s+)*(?:-e|-c|--eval)(?:\s|=)/i.test(args)) return true;
+    return /(?:^|\s)--(?:dry-run|version|help|list-tests|collect-only)(?:\s|=|$)/i.test(args);
+  });
+}
+
 // 入口按批准原文精确匹配，不把查询、构建、预检、拼命令或打印报告摘要本身当作业务测试。
-function validCommand(command) {
-  return isText(command) && !/[;&|<>`$]/.test(command) &&
+export function validCommand(command) {
+  return isText(command) && !onlyInspection(command) && !/[;&|<>`$]/.test(command) &&
     !/^(?:git|echo|printf|cat|type|write-output|true|false|ls|dir|pwd|status|build|preflight)(?:\.exe)?(?:\s|$)/i.test(command) &&
     !/(?:^|\s)(?:--?(?:dry-run|version|help|list-tests|collect-only|eval|e)|status|preflight|build)(?:\s|$|=)/i.test(command);
 }

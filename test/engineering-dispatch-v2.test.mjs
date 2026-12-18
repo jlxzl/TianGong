@@ -309,8 +309,15 @@ test('v2 全图依赖调度（K/A/B/C/D/E/S）：跨阶段并行、契约释放�
   // 4) S accepted -> 释放 P2 切片 C，同时 P1 的 A、B 并行执行
   graphReceipt('S');
   assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'A', status: 'in_progress', dataDir: env.dataDir, now: now + 21 }).ok, true);
-  assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'B', status: 'in_review', dataDir: env.dataDir, now: now + 22 }).ok, true);
+  // 图层夹具的 K 只有调度标记、没有本机验收原件，不能以此通过生产交回入口。
+  const rejected = advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'B', status: 'in_review', dataDir: env.dataDir, now: now + 22 });
+  assert.equal(rejected.code, 'EVIDENCE_INCOMPLETE');
+  assert.match(rejected.message, /验收凭据：K/);
   bp = readBlueprint(initRes.blueprintPath);
+  const b = bp.phases[0].stages.build.waves.flatMap(w => w.slices).find(s => s.id === 'B');
+  assert.equal(b.status, 'pending');
+  b.status = 'in_review';
+  writeFileSync(initRes.blueprintPath, JSON.stringify(bp));
   sch = getBlueprintSchedule(bp);
   // B 仅在 in_review（未 accepted）时，D 仍必须阻塞；C 已就绪
   assert.deepEqual(sch.ready.map(s => s.id), ['C']);

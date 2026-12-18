@@ -37,6 +37,10 @@ export function resultHeader(content) {
   return { created: match[1]?.trim(), completed: match[2]?.trim(), body };
 }
 
+export function commandSkipped(body) {
+  return /(?:\b[1-9]\d*\s+(?:skipped|pending)\b|\bskipped\s*[:=]?\s*[1-9]|跳过\s*[1-9])/i.test(body);
+}
+
 export function commandExitCode(body) {
   const match = /^Command exited with code (-?\d+)(?:\.(?=\s|$)|\s|$)/i.exec(body);
   return match ? Number(match[1]) : null;
@@ -108,7 +112,7 @@ export function parseBatchCheckReceipts({ args, header, entry, model, at, comple
     !entry.truncated_fields?.includes('content') && !/The tool's output was truncated/.test(body) &&
     (!summary || (+summary[1] === size && +summary[2] === size)) &&
     !/^(?:##\s*)?(?:\[(?:FAIL|SKIP|TIMEOUT)\]|FAIL\b|NOT RUN\b|TIMED OUT\b|TIMEOUT\b|ERROR\b|✗|✘|exit(?: code)?\s*[:=]\s*[1-9])/im.test(body);
-  const skipped = /(?:\b[1-9]\d*\s+(?:skipped|pending)\b|\bskipped\s*[:=]?\s*[1-9]|跳过\s*[1-9])/i.test(body);
+  const skipped = commandSkipped(body);
   const specs = commands.map(raw => {
     const item = typeof raw === 'string' ? { command: raw } : raw;
     return { command: String(unwrapJsonString(item?.command ?? item?.CommandLine ?? item?.cmd ?? '')).trim(),

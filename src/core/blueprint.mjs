@@ -40,7 +40,7 @@ import {
 } from './blueprint-graph.mjs';
 import { applyDispatchPolicy, resolvePlannedTiers } from './engineering-policy.mjs';
 import { engineeringReport, validateReadingPlan } from './engineering-brief.mjs';
-import { validateAcceptanceRequirements } from './blueprint-acceptance.mjs';
+import { onlyInspection, validCommand, validateAcceptanceRequirements } from './blueprint-acceptance.mjs';
 import { blueprintDegradeEvent } from './blueprint-degrade.mjs';
 import { appendEvent } from './events.mjs';
 import { workspaceHash } from './workspace-key.mjs';
@@ -768,12 +768,7 @@ export function computeBlueprintHash(bp) {
  * 4. 工程模式 5 段（Freeze/Build/Review/Verify/Land）完整性与非空验收检查
  * 5. 自动识别需要人工拍板的条件（需求歧义/未决问题/真机环境缺口）
  */
-function onlyInspection(command) {
-  return /^(?:git(?:\.exe)?\s+(?:status|diff|log|show|rev-parse)|echo|printf|ls|pwd|true|write-output|get-item)(?:\s|$)/i.test(command) && !/&&/.test(command) ||
-    /^(?:node|python|py)\s+(?:-e|-c|--eval)\s+["']?\s*(?:0|(?:process\.)?exit\(0\)|pass|true)[;"' ]*$/i.test(command);
-}
-
-export function validateBlueprint(rawBp) {
+export function validateBlueprint(rawBp, { preflight = false } = {}) {
   if (rawBp && typeof rawBp === 'object' && !Array.isArray(rawBp) && rawBp.version !== undefined && rawBp.version !== null) {
     const vNum = Number(rawBp.version);
     if (!Number.isInteger(vNum) || !SUPPORTED_BLUEPRINT_VERSIONS.includes(vNum)) {
@@ -856,7 +851,12 @@ export function validateBlueprint(rawBp) {
           if (slice.writeScopes.length === 0) {
             errors.push(`阶段 ${phase.id} 切片 ${slice.id} 缺少文件所有权 writeScopes`);
           }
-          if (bp.version === 3 && onlyInspection(slice.verifyCmd)) errors.push('切片 ' + slice.id + ' 的验收命令只查询状态或空成功，请指定实际验证入口');
+          if (bp.version === 3 && slice.verifyCmd && onlyInspection(slice.verifyCmd)) {
+            // 旧图已完成的切片保留历史凭据；阶段仍须独立复核原凭据并执行真正的回归，不允许据此签发新切片。
+            const historical = hasAcceptedSlice(bp, slice) && bp.runtime.sliceEvidence[slice.id].receiptRef;
+            if (historical) warnings.push(`切片 ${slice.id} 已验收，原查询只作为历史记录，不能替代阶段回归`);
+            else (preflight ? warnings : errors).push(`切片 ${slice.id} 的验收命令只查询状态或空成功，请用 revise 修订 verifyCmd`);
+          }
           if (!slice.verifyCmd) {
             errors.push(`阶段 ${phase.id} 切片 ${slice.id} 缺少可机检验收标准 verifyCmd`);
           }
@@ -1888,7 +1888,7 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
   const only = (obj, keys) => obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).every(k => keys.includes(k));
   const strings = xs => Array.isArray(xs) && xs.every(x => typeof x === 'string' && x.trim() && x === x.trim());
   const result = updateBlueprint(path, bp => {
-    if (bp?.kind !== 'engineering' || bp.activeConversationId !== conversationId || bp.paused ||
+    if (bp?.kind !== 'engineering' || bp.activeConversationId !== conversationId ||
         !['ready','executing'].includes(bp.status) || bp.approvalHash !== computeBlueprintHash(bp) ||
         (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot)))) return { meta: ownerError() };
     if (!only(revision, ['base', 'reason', 'changes']) || revision.base !== bp.approvalHash ||
@@ -1896,7 +1896,37 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
         !Array.isArray(revision.changes) || !revision.changes.length) return fail('须提供当前批准指纹 base、修订原因 reason 和 changes');
     const before = bp.approvalHash;
     const changes = [], touched = new Set();
+    const commandsOnly = revision.changes.every(c => only(c, ['sliceId', 'verifyCmd']) && typeof c.verifyCmd === 'string');
+    if (bp.paused && !commandsOnly) return { meta: ownerError() };
+    if (commandsOnly && (bp.version !== 3 || !bp.paused || !bp.orchestration ||
+        Object.keys(bp.runtime.activeResources).length || bp.runtime.attempts.some(a => a.needsReconciliation ||
+          !['handed_back', 'retired', 'aborted'].includes(a.status)) ||
+        collectBlueprintGraph(bp).allSlices.some(x => x.slice.status === 'in_progress'))) {
+      return fail('修订机检前请交回全部写权、释放资源并暂停工程，不能同时调整依赖');
+    }
     for (const change of revision.changes) {
+      if (commandsOnly) {
+        const found = findBlueprintSlice(bp, change.sliceId);
+        if (!found || found.slice.id !== change.sliceId || touched.has(change.sliceId) || found.phase.checkpoint ||
+            bp.runtime.phaseEvidence[found.phase.id] || !['pending','in_review'].includes(found.slice.status)) {
+          return fail('只允许修订未开工或已交回待审、尚未进入阶段验收的切片');
+        }
+        const { slice, phase } = found;
+        if (!onlyInspection(slice.verifyCmd) || !validCommand(change.verifyCmd) || change.verifyCmd !== change.verifyCmd.trim()) {
+          return fail('仅可将查询或空成功命令替换为独立、可实际验证的机检入口：' + slice.id);
+        }
+        const ev = bp.runtime.sliceEvidence[slice.id];
+        if (slice.status === 'in_review') {
+          const original = checkSliceDelivery(bp, phase, slice, 'preflight', { ...ctx, match: matchPathToScopes });
+          if (!ev?.outputDigest || ev.invalidated || original.review?.digest !== ev.outputDigest) return fail('原交回快照失效，请先对账：' + slice.id);
+        } else if (bp.runtime.attempts.some(a => a.sliceId === slice.id) || ev?.receiptRef) return fail('原委托尚未核清：' + slice.id);
+        touched.add(slice.id);
+        changes.push({ phaseId: phase.id, sliceId: slice.id, before: slice.verifyCmd, after: change.verifyCmd,
+          previousDigest: ev?.outputDigest || '', needsCheckpoint: slice.status === 'in_review' });
+        slice.verifyCmd = change.verifyCmd;
+        if (ev) Object.assign(ev, { verifyCmd: slice.verifyCmd, verifyAt: 0, verifyPassed: false, receiptRef: '', reviewers: [], outputDigest: '' });
+        continue;
+      }
       if (!only(change, ['sliceId', 'requires', 'dependsOn', 'split']) || touched.has(change.sliceId)) return fail('修订字段错误或重复修订同一切片');
       const found = findBlueprintSlice(bp, change.sliceId);
       if (!found || found.slice.status !== 'pending' || found.slice.transfer || found.phase.checkpoint ||
@@ -1942,7 +1972,7 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
     const validation = validateBlueprint(bp);
     if (!validation.ok || validation.needsConfirmation) return fail(validation.errors[0] || '仍有待确认项');
     const after = computeBlueprintHash(bp);
-    if (before === after) return fail('没有实际依赖或切片变化');
+    if (before === after) return fail('没有实际依赖、切片或机检变化');
     const signature = createHash('sha256').update(JSON.stringify([bp.id, bp.createdAt, conversationId,
       bp.runtime.generation, before, after, revision.reason, changes, bp.runtime.revisions?.at(-1)?.signature])).digest('hex');
     const meta = { ok: true, dryRun, before, after, changes, signature, reason: redactCredentialText(revision.reason) };

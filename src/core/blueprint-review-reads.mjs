@@ -1,11 +1,12 @@
-// 宿主长回执只补充独立审查的读回范围，不改命令成功状态，也不能替代验收命令。
+// 审查和机检共用宿主原件与连续读回核验；原始回执不改，只有根会话批准的验证入口可补证。
 import { readFileSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deletionPatchReader } from './blueprint-snapshot.mjs';
 import { displayName } from './engineering-review.mjs';
 import { requirePlainPath } from './secret-scan.mjs';
-import { rawResultBody } from './tool-result.mjs';
+import { rawResultBody, commandExitCode, commandSkipped } from './tool-result.mjs';
+import { acceptanceReceiptFields } from './blueprint-acceptance.mjs';
 
 // 只在同一次取证中保留对原始宿主步骤的引用。不能向状态文件、CLI 或日志复制源码、补丁及绝对路径。
 const details = new WeakMap();
@@ -25,8 +26,8 @@ export function trackReviewRead(receipt, entry, args, memberDir, diff, completed
     const partial = PART.exec(body);
     if (partial || LINES.test(body)) details.set(receipt, { step, body, args, partial });
   }
-  if (diff && !receipt.passed && diff.paths.length === 1) {
-    details.set(receipt, { step, memberDir, diff, entry, completed });
+  if (receipt.name === 'run_command' && !receipt.passed && SAVED.test(rawResultBody(entry.content))) {
+    details.set(receipt, { step, memberDir, diff: diff && diff.paths.length === 1 ? diff : null, entry, completed });
   }
 }
 
@@ -81,6 +82,38 @@ function checkOutput(info, file, text) {
     Buffer.byteLength(prefix) + Number(marker[1]) + Buffer.byteLength(suffix) === Number(marker[2]);
 }
 
+function savedOutput(r, meta, reads) {
+  const { memberDir, step } = meta;
+  // 只访问由可信会话目录与步骤号确定的宿主原件，不按输出中的 URL 打开文件。
+  const file = join(memberDir, 'steps', String(step), 'output.txt');
+  const text = fileText(file);
+  if (!checkOutput(meta, file, text) || commandExitCode(text) !== 0) return { error: '退出码、路径或截断预览与落盘原件不符' };
+  const parts = reads.filter(x => x.meta.step > step && x.r.at >= r.completedAt && samePath(file, x.meta.args.Path)).map(x => x.meta);
+  const gap = coverage(text, parts);
+  return gap ? { error: `output.txt ${gap}` } : { text };
+}
+
+// 只补同一根自己的验证回执，保留原调用时序、工作目录和终态；失败重试、跳过和业务报告仍由原门禁核对。
+export function verificationReceipts(member, commands, checkpoint) {
+  const reads = [];
+  for (const r of member.receipts) {
+    const meta = details.get(r);
+    if (meta?.body && r.completedAt >= r.at && r.at >= checkpoint.at) reads.push({ r, meta });
+  }
+  return member.receipts.map(r => {
+    if (r.name !== 'run_command' || !commands.has(r.command) || r.at < checkpoint.at || r.passed || r.started) return r;
+    const info = details.get(r);
+    if (!info?.entry || !(r.completedAt >= r.at)) return r;
+    const gap = reason => ({ ...r, verificationGap: `步骤 ${info.step}：${reason}` });
+    try {
+      const { text, error } = savedOutput(r, info, reads);
+      if (error) return gap(error);
+      const skipped = commandSkipped(text);
+      return { ...r, ...acceptanceReceiptFields(text), passed: !skipped, skipped };
+    } catch { return gap('缺少可核实的本会话输出原件'); }
+  });
+}
+
 // 仅使用当前成员、同版检查点之后且签发之前的回执；时间戳仅到秒，步骤序号也要同向。
 export function reviewReadbacks(member, checkpoint, report, root, targets, deleted, norm) {
   const paths = [], gaps = [], verified = new Set();
@@ -108,18 +141,13 @@ export function reviewReadbacks(member, checkpoint, report, root, targets, delet
   }
   let gitDiff;
   for (const { r, meta } of commands) {
-    const { step, memberDir, diff } = meta;
+    const { step, diff } = meta;
     const target = diff.paths[0], key = norm(target);
     const prefix = `${displayName(target)}（命令步骤 ${step}）`;
     try {
       if (!deleted.has(key) || !targets.has(key)) { gaps.push(`${prefix}：不是本次删除项`); continue; }
-      // 路径从可信会话目录和数字步骤构造，绝不按远端正文给出的 URL 打开文件。
-      const file = join(memberDir, 'steps', String(step), 'output.txt');
-      const text = fileText(file);
-      if (!checkOutput(meta, file, text)) { gaps.push(`${prefix}：退出码、落盘路径或预览与完整补丁不符`); continue; }
-      const parts = reads.filter(x => x.meta.step > step && x.r.at >= r.completedAt && samePath(file, x.meta.args.Path)).map(x => x.meta);
-      const gap = coverage(text, parts);
-      if (gap) { gaps.push(`${prefix}：output.txt ${gap}`); continue; }
+      const { text, error } = savedOutput(r, meta, reads);
+      if (error) { gaps.push(`${prefix}：${error}`); continue; }
       gitDiff ??= deletionPatchReader(root);
       const patch = gitDiff(target, diff.fromHead);
       if (!/^deleted file mode /m.test(patch) || !/^\+\+\+ \/dev\/null\r?\n@@ /m.test(patch) ||
