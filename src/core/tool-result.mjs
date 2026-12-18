@@ -18,10 +18,17 @@ export function isTimerNotificationBody(body) {
   return typeof body === 'string' && TIMER_WAKEUP_RE.test(body.trim());
 }
 
+const RESULT_TIMES = /^(?:Created At:([^\r\n]*)\r?\n)?(?:Completed At:([^\r\n]*)\r?\n)?/i;
+
+// 分页正文的尾空格、回车和换行都计入 ByteOffset。只剥离宿主时间头，保留原始截断提示。
+export function rawResultBody(content) {
+  return typeof content === 'string' ? content.replace(RESULT_TIMES, '') : '';
+}
+
 // 只读宿主前缀。正文中引用别的命令、完成时间或退出码不构成回执。
 export function resultHeader(content) {
   const text = typeof content === 'string' ? content.trim() : '';
-  const match = /^(?:Created At:([^\r\n]*)\r?\n)?(?:Completed At:([^\r\n]*)\r?\n)?/i.exec(text);
+  const match = RESULT_TIMES.exec(text);
   // AG 对长输出另包一层文件提示，并对后台任务终态包一层固定 Task id 头。只跳过完整固定头，不查找正文里的退出码。
   const body = text.slice(match[0].length).trimStart()
     .replace(TASK_COMPLETION_HEADER_RE, '')

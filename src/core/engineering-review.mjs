@@ -80,7 +80,7 @@ export function displayName(value) {
 
 const preview = list => list.slice(0, 5).join('、') + (list.length > 5 ? `等 ${list.length} 项` : '');
 
-export const REVIEW_GUIDANCE = '逐个 read_file 读完整文件；删除项在工程根目录逐个执行 git diff --no-ext-diff --no-textconv --no-renames HEAD -- 相对路径，须有完整补丁。只读审查不编译、不运行脚本或测试，机检另由主规划执行。';
+export const REVIEW_GUIDANCE = '逐个 read_file 读完整文件；删除项在工程根目录逐个执行 git diff --no-ext-diff --no-textconv --no-renames HEAD -- 相对路径，须有完整补丁。若输出截断，签发前用 read_file 读全本步骤的 output.txt；遇 Partial read，按相同行区间和返回的 ByteOffset 续读至末尾。只读审查不编译、不运行脚本或测试，机检另由主规划执行。';
 
 export function describeReview(phase, slice, snapshot, checkpoint, plan) {
   const final = checkpoint && sliceNeedsFinal(phase, snapshot, checkpoint);

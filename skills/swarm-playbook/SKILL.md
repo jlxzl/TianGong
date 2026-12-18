@@ -74,6 +74,7 @@ disable-slash-command: true
     ```powershell
     node "<BLUEPRINT_CLI>" check-acceptance --workspace "<项目根>" --slice "<S1>" --compact
     ```
+  - `read_file` 返回 `Partial read` 时，保持同一文件和原行区间，按宿主给出的 `ByteOffset` 续读至该区间末尾，再读下一段。删除补丁被截断时，由原审查员在签发前读完该命令步骤的 `output.txt`，不要只读预览或把文件拷到工作区。预检 `review.initialVerified=true` 表示已核实独立复核；若仅缺终审，直接新派 `final-N` 完整终审，不重复派初审。
   - 删除、移动使用 `Remove-Item -LiteralPath "绝对文件路径"`、`Move-Item -LiteralPath "源文件" -Destination "目标文件"`，或在明确的工作目录下用 `git rm -- 文件`、`git mv -- 源文件 目标文件`。不得混入其他命令、动态路径或通配符，移动两端都须在授权范围内。由主规划单独执行验收命令，不能用审查员的编译回执代替。
   - 独立复核清零且主规划者在当前局部快照上跑通 `verifyCmd` 后验收放行（若生产契约同步冻结，若产出新版本自动按依赖图精准失效受影响下游）：
     ```powershell

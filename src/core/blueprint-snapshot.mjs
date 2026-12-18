@@ -14,7 +14,7 @@ const MAX_PATHS = 10000;
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 // 普通卫生审计允许回退到局部路径清单，验收不能。保留 NUL 边界和原始拼写，禁止使用外部索引和可写刷新。
-function gitReader(root, deadline) {
+function gitReader(root, deadline, { raw = false } = {}) {
   if (!lstatSync(root).isDirectory()) throw new Error();
   const marker = lstatSync(join(root, '.git'));
   if (!marker.isFile() && !marker.isDirectory()) throw new Error();
@@ -40,11 +40,22 @@ function gitReader(root, deadline) {
   // status 可能调用本地配置的 clean/process 过滤器；不调用工作区指定的外部程序。
   const keys = git('config', '--name-only', '--null', '--list');
   if (/(?:^|\0)filter\.[^\0]+\.(?:clean|process)\0/i.test(keys)) throw new Error();
+  if (raw) return git;
   return (...args) => {
     const output = git(...args);
     if (!output) return [];
     if (!output.endsWith('\0')) throw new Error();
     return output.slice(0, -1).split('\0');
+  };
+}
+
+// 仅为落盘补丁复算本仓库的删除差异，不回放成员命令。多份补丁共用只读检查和时间预算。
+export function deletionPatchReader(root) {
+  const git = gitReader(root, Date.now() + 5000, { raw: true });
+  return (file, fromHead) => {
+    checkPath(file);
+    return git('--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames',
+      ...(fromHead ? ['HEAD'] : []), '--', file);
   };
 }
 

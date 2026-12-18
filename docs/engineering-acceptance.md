@@ -11,6 +11,8 @@
 - 删除和移动只接受完整成功、路径确定的文件操作，并同 Git 快照对照。支持 `Remove-Item -LiteralPath`、`Move-Item -LiteralPath … -Destination …`、`git rm --` 和 `git mv --`，一次一组源/目标文件。用绝对路径或显式指定工作目录。移动两端都要在授权范围内。脚本、通配符、命令失败、截断、原文件仍在或目标缺失均不能作为归属证明。
 - `check-acceptance --slice <编号>` 只读重放当前切片，支持暂停状态。`review.digest` 是本次快照，`required`、`deleted`、`dependencies`、`requireFinal` 在 `review` 下。`issues` 列出缺项，`missingWrites`、`missingReview`、`missingFinal` 标出缺证文件。缺证返回非零；快照变化先重新交回。预检通过不改变蓝图，正式验收重新核验。
 - 独立成员用 `read_file` 读全文件。删除文件在工程根逐个执行 `git diff --no-ext-diff --no-textconv --no-renames HEAD -- 相对路径` 获取完整补丁。任务查询只认 `manage_task` 的 `status`。审查员不运行构建、测试、脚本或其他命令。主规划在当前快照上另跑 `verifyCmd`。只有该快照的完整回执有效。
+- `read_file` 的 `Partial read` 回执按同一成员、文件、行区间与 UTF-8 字节偏移核实，续读使用宿主提示的 `ByteOffset`，不能把字符数当字节数。行区间和字节必须连续、内容与当前文件一致。删除差异被宿主截断时，签发前由同一审查员完整读取该步骤的 `output.txt`，可分段。仅在原命令成功、预览与步骤原件一致、读回完整且与仓库删除差异相符时计入审查；不把截断命令记为机检通过。
+- 原快照可直接重跑预检，历史回执按同一标准重核。`review.initialVerified=true` 表示已核实独立复核，若只缺终审则不重派初审。缺件或内容不一致时按提示核对文件、字节区间或命令步骤，不采信晚于签发的补读。
 - 如果旧通过结论因工具越界或无读回而不被采信，原快照不变时由之后新建的独立成员重新完整审查；同版明确失败不能靠换人覆盖。要求终审时，在初审清零后另建 `final-N` 完整核对。补证后再执行 `advance --slice <编号> --status accepted`。
 
 ## 原始验收要求
