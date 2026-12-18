@@ -3,7 +3,7 @@
  *
  * 职责与护栏：
  * 1. 极速短路：非 git commit 命令（<0.1ms）直接放行，零文件 IO；支持识别 pwsh/cmd/bash 外壳与 git -C <path> commit。
- * 2. 分级拦截：仅当改动文件（优先 staged，无 staged 回退 git diff + untracked）命中 severity='block' 高置信硬伤时拦截提交；
+ * 2. 分级拦截：仅当本次提交候选内容（暂存版本及命令明确收录的工作区版本）命中 severity='block' 高置信硬伤时拦截提交；
  *    纯 warn 项不阻断 git commit，改由 collectReviewHygieneSummary 并轨附带至日常代码审查。
  * 3. 防死锁与精准避让：同一会话 + 工作区 + 阻断缺陷指纹按 maxInterceptsPerBatch（默认 1 次）上限去重放行；
  *    支持 #skip-hygiene 逃生口，自动豁免子会话与定时自动化任务；全链路 try/catch Fail-Open。
@@ -21,7 +21,7 @@ import { appendEvent } from '../../core/events.mjs';
 import {
   HYGIENE_SEVERITIES,
   auditWorkspaceHygiene,
-  collectGitChangedFiles,
+  collectGitCommitFiles,
   formatHygieneFindings
 } from '../../core/repo-hygiene-audit.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
@@ -40,9 +40,9 @@ const GIT_VALUE_FLAGS = new Set([
 ]);
 
 const GIT_COMMIT_VALUE_FLAGS = new Set([
-  '-m', '--message', '-f', '--file', '-c', '--reedit-message', '-t', '--template',
+  '-m', '--message', '-F', '--file', '-c', '-C', '--reedit-message', '-t', '--template',
   '--reuse-message', '--author', '--date', '--cleanup', '--fixup', '--squash',
-  '--pathspec-from-file', '--trailer'
+  '--trailer'
 ]);
 
 const NON_COMMIT_FLAGS = new Set(['--help', '-h', '--dry-run', '--short', '--porcelain']);
@@ -149,25 +149,55 @@ function extractCdTarget(program, rest) {
   return '';
 }
 
-/**
- * 解析命令中全部真实执行的 `git commit` 目标仓库与是否包含未暂存改动（支持多层壳解包与多仓合并）
- * @param {string} commandText
- * @param {string} [baseDir]
- * @param {number} [depth]
- * @returns {Array<{ repoPath: string, includesUnstaged: boolean }>}
- */
-export function inspectGitCommitTargets(commandText, baseDir = '', depth = 0) {
-  const raw = String(commandText || '');
-  if (!raw || depth > 3 || !/\bgit\b/i.test(raw) || !/\bcommit\b/i.test(raw)) {
-    return [];
+// 只解析参数，不执行原命令。路径保留 Git 路径规格语义，交给目标仓库匹配。
+function parseSelection(args, adding) {
+  const paths = [];
+  let all = false, update = false, include = false, force = false, pathFile = '', nul = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') { paths.push(...args.slice(i + 1)); break; }
+    if (arg === '--pathspec-from-file') { pathFile = args[++i] || '-'; continue; }
+    if (arg.startsWith('--pathspec-from-file=')) { pathFile = arg.slice(arg.indexOf('=') + 1); continue; }
+    if (arg === '--pathspec-file-nul') { nul = true; continue; }
+    if (!adding && GIT_COMMIT_VALUE_FLAGS.has(arg)) { i++; continue; }
+    if (NON_COMMIT_FLAGS.has(arg) || (adding && ['--intent-to-add', '--refresh'].includes(arg))) return null;
+    if (arg === '--all') all = true;
+    if (adding && (arg === '--update' || arg === '--renormalize')) update = true;
+    if (adding && arg === '--force') force = true;
+    if (!adding && arg === '--include') include = true;
+    if (arg.startsWith('--')) continue;
+    if (!arg.startsWith('-')) { paths.push(arg); continue; }
+    for (let k = 1; k < arg.length; k++) {
+      const ch = arg[k];
+      if (ch === 'h') return null;
+      if (adding) {
+        if (ch === 'n' || ch === 'N') return null;
+        if (ch === 'A') all = true;
+        if (ch === 'u') update = true;
+        if (ch === 'f') force = true;
+      } else {
+        if (ch === 'a') all = true;
+        if (ch === 'i') include = true;
+        if ('mFtcCS'.includes(ch)) {
+          if (ch !== 'S' && k === arg.length - 1) i++;
+          break;
+        }
+      }
+    }
   }
+  if (adding && !paths.length && !pathFile && !all && !update) return null;
+  return { paths, pathFile, nul, all, update, include, force };
+}
 
-  const resolveRepoKey = (repo) => (repo ? resolve(repo).toLowerCase() : '');
+/** 每次提交保留当时之前的 add，外壳之间共享暂存意图，工作目录仍各自隔离。 */
+export function inspectGitCommitTargets(commandText, baseDir = '', depth = 0, adds = []) {
+  const raw = String(commandText || '');
+  if (!raw || depth > 3 || !/\bgit\b/i.test(raw) || (!depth && !/\bcommit\b/i.test(raw))) return [];
+
   const targets = [];
   let currentDir = baseDir;
   let prevDir = '';
   const dirStack = [];
-  const priorGitAddKeys = new Set();
   const segments = splitShellSegments(raw);
   for (const seg of segments) {
     const stages = splitPipelineStages(seg);
@@ -216,15 +246,7 @@ export function inspectGitCommitTargets(commandText, baseDir = '', depth = 0) {
       ) {
         const inner = extractWrappedShellInnerCommand(program, rest);
         if (inner) {
-          const subTargets = inspectGitCommitTargets(inner, currentDir, depth + 1);
-          for (const sub of subTargets) {
-            const effRepo = sub.repoPath || (currentDir && currentDir !== baseDir ? currentDir : '');
-            const subKey = resolveRepoKey(effRepo || currentDir || baseDir);
-            targets.push({
-              repoPath: effRepo,
-              includesUnstaged: Boolean(sub.includesUnstaged || priorGitAddKeys.has(subKey))
-            });
-          }
+          targets.push(...inspectGitCommitTargets(inner, currentDir, depth + 1, adds));
         }
         continue;
       }
@@ -234,6 +256,7 @@ export function inspectGitCommitTargets(commandText, baseDir = '', depth = 0) {
       let subCmd = '';
       let subIdx = -1;
       let effectiveRepo = '';
+      const pathFlags = [];
       for (let i = 0; i < tokens.length; i += 1) {
         const t = tokens[i];
         if (!t) continue;
@@ -252,6 +275,7 @@ export function inspectGitCommitTargets(commandText, baseDir = '', depth = 0) {
             : resolve(effectiveRepo || currentDir || process.cwd(), dirArg);
           continue;
         }
+        if (/^--(?:literal|glob|noglob|icase)-pathspecs$/.test(t)) pathFlags.push(t);
         if (GIT_VALUE_FLAGS.has(t)) {
           i += 1;
           continue;
@@ -261,72 +285,14 @@ export function inspectGitCommitTargets(commandText, baseDir = '', depth = 0) {
         subIdx = i;
         break;
       }
-      if (subCmd === 'add' || subCmd === 'stage') {
-        priorGitAddKeys.add(resolveRepoKey(effectiveRepo || currentDir || baseDir));
-        continue;
-      }
-      if (subCmd !== 'commit') continue;
-
-      let isNonExecuting = false;
-      let afterDoubleDash = false;
-      let commitIncludesUnstaged = false;
-      for (let j = subIdx + 1; j < tokens.length; j += 1) {
-        const rawArg = tokens[j];
-        if (!rawArg) continue;
-        if (!afterDoubleDash && rawArg === '--') {
-          afterDoubleDash = true;
-          continue;
-        }
-        if (afterDoubleDash) {
-          commitIncludesUnstaged = true;
-          continue;
-        }
-        const arg = rawArg.toLowerCase();
-        if (GIT_COMMIT_VALUE_FLAGS.has(arg)) {
-          j += 1;
-          continue;
-        }
-        if (NON_COMMIT_FLAGS.has(arg)) {
-          isNonExecuting = true;
-          break;
-        }
-        if (arg === '--all' || arg === '--include' || arg === '--only') {
-          commitIncludesUnstaged = true;
-          continue;
-        }
-        if (rawArg.startsWith('-') && !rawArg.startsWith('--') && rawArg.length > 1) {
-          for (let k = 1; k < rawArg.length; k += 1) {
-            const ch = rawArg[k];
-            if (ch === 'h') {
-              isNonExecuting = true;
-              break;
-            }
-            if (ch === 'a' || ch === 'i' || ch === 'o') {
-              commitIncludesUnstaged = true;
-            }
-            if (ch === 'm' || ch === 'F' || ch === 't' || ch === 'c' || ch === 'C') {
-              if (k === rawArg.length - 1) j += 1;
-              break;
-            }
-          }
-          if (isNonExecuting) break;
-          continue;
-        }
-        if (!rawArg.startsWith('-')) {
-          commitIncludesUnstaged = true;
-        }
-      }
-      if (isNonExecuting) continue;
-
-      let resolvedRepo = effectiveRepo;
-      if (!resolvedRepo && currentDir && currentDir !== baseDir) {
-        resolvedRepo = currentDir;
-      }
-      const commitKey = resolveRepoKey(resolvedRepo || currentDir || baseDir);
-      targets.push({
-        repoPath: resolvedRepo,
-        includesUnstaged: priorGitAddKeys.has(commitKey) || commitIncludesUnstaged
-      });
+      const adding = subCmd === 'add' || subCmd === 'stage';
+      if (!adding && subCmd !== 'commit') continue;
+      const selection = parseSelection(tokens.slice(subIdx + 1), adding);
+      if (!selection) continue;
+      const repoPath = effectiveRepo || currentDir;
+      const intent = { repoPath, pathFlags, ...selection };
+      if (adding) adds.push(intent);
+      else targets.push({ ...intent, adds: adds.slice() });
     }
   }
 
@@ -376,8 +342,8 @@ export function evaluateRepoHygieneCommitGate(payload, args, ctx, { getHierarchy
     if (!commandText) return null;
 
     const fallbackWs = getPayloadFallbackWorkspace(payload);
-    const fallbackRoot = fallbackWs ? resolve(fallbackWs) : '';
-    const targets = inspectGitCommitTargets(commandText, fallbackRoot || process.cwd());
+    const cwd = unwrapString(args?.Cwd ?? args?.cwd);
+    const targets = inspectGitCommitTargets(commandText, resolve(fallbackWs || process.cwd(), cwd || '.'));
     if (targets.length === 0) return null;
 
     const { settings, dataDir, now = Date.now() } = ctx || {};
@@ -394,47 +360,21 @@ export function evaluateRepoHygieneCommitGate(payload, args, ctx, { getHierarchy
     if (hierarchy?.self?.isChild) return null;
     if (hierarchy?.self?.isAutomation || isAutomationHookPayload(payload)) return null;
 
-    const mergedTargets = new Map();
-    for (const target of targets) {
-      const targetRoot = target.repoPath || fallbackRoot;
-      if (!targetRoot) continue;
-      const resolvedRoot = resolve(targetRoot);
-      const dedupKey = resolvedRoot.toLowerCase();
-      const existing = mergedTargets.get(dedupKey);
-      if (existing) {
-        existing.includesUnstaged = existing.includesUnstaged || Boolean(target.includesUnstaged);
-      } else {
-        mergedTargets.set(dedupKey, {
-          workspaceRoot: resolvedRoot,
-          includesUnstaged: Boolean(target.includesUnstaged)
-        });
-      }
-    }
-    if (mergedTargets.size === 0) return null;
-
     const conversationId = String(payload?.conversationId || '').trim();
     const convScope = conversationId || 'anon';
     const maxIntercepts = clampInt(rh?.maxInterceptsPerBatch, 1, 5, 1);
 
-    for (const { workspaceRoot, includesUnstaged } of mergedTargets.values()) {
-      if (!existsSync(workspaceRoot)) continue;
-
-      let files;
-      let usedStaged;
-      if (includesUnstaged) {
-        const stagedRes = collectGitChangedFiles(workspaceRoot, { stagedOnly: true });
-        const unstagedRes = collectGitChangedFiles(workspaceRoot, { stagedOnly: false });
-        files = [...new Set([...stagedRes.files, ...unstagedRes.files])];
-        usedStaged = false;
-      } else {
-        ({ files, usedStaged } = collectGitChangedFiles(workspaceRoot, { stagedOnly: true }));
-        if (files.length === 0) {
-          ({ files, usedStaged } = collectGitChangedFiles(workspaceRoot, { stagedOnly: false }));
-        }
-      }
-      if (files.length === 0) continue;
-
-      const report = auditWorkspaceHygiene(files, { workspaceRoot, settings });
+    const roots = new Map();
+    const seen = new Set();
+    for (const target of targets) {
+      if (!target.repoPath || !existsSync(target.repoPath)) continue;
+      // 同仓不同次提交可能选择不同路径，不能把暂存版与工作区版合并为一次全仓扫描。
+      const signature = JSON.stringify(target);
+      if (seen.has(signature)) continue;
+      seen.add(signature);
+      const { workspaceRoot, files, stagedBlobs, usedStaged } = collectGitCommitFiles(target, roots);
+      if (!files.length) continue;
+      const report = auditWorkspaceHygiene(files, { workspaceRoot, settings, stagedBlobs });
       if (!report || report.blockCount === 0) continue;
 
       const blockFindings = report.findings.filter((f) => f.severity === HYGIENE_SEVERITIES.BLOCK);
@@ -471,7 +411,7 @@ export function evaluateRepoHygieneCommitGate(payload, args, ctx, { getHierarchy
       const reasonLines = [
         `【天工仓库卫生门禁·提交前拦截】检测到 ${report.blockCount} 项高置信阻塞缺陷${report.warnCount > 0 ? `（另含 ${report.warnCount} 项警告）` : ''}，已拦截本次 git commit（第 ${nextCount}/${maxIntercepts} 次拦截）：`,
         blockText,
-        `- 一键复测命令：${recheckCmd}`,
+        `- ${usedStaged ? '暂存区复测' : '工作区全量排查（范围可能大于本次提交）'}：${recheckCmd}`,
         '- 请修复上述阻塞项并重新暂存后再提交；如确认为误报需单次放行，请在用户消息中附带 #skip-hygiene。'
       ].filter(Boolean);
 

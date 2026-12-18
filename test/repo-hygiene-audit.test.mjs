@@ -487,6 +487,127 @@ test('collectGitChangedFiles: 支持无 HEAD 新仓库、中文路径防转义�
   assert.deepEqual(allRes.files.slice().sort(), ['docs/中文指南.md', 'untracked.txt']);
 });
 
+function commitFixture(initialCommit = true) {
+  const ws = makeTempDir('tg-hygiene-commit-');
+  initGitRepo(ws, { initialCommit, remoteUrl: 'https://example.invalid/demo.git' });
+  mkdirSync(join(ws, '.tiangong'));
+  const ctx = { settings: sanitizeSettings({}), dataDir: makeTempDir('tg-hygiene-state-') };
+  const git = (...args) => execFileSync('git', ['-C', ws, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const write = (name, text = '{}') => writeFileSync(join(ws, name), text + '\n');
+  const bp = '.tiangong/swarm-blueprint.json';
+  const dirty = JSON.stringify({ workspaceRoot: ['C:', 'Users', 'tester_34', 'repo'].join('/') });
+  let seq = 0;
+  const check = (cmd, blockedFile = '', Cwd = '') => {
+    const result = evaluateRepoHygieneCommitGate(
+      { conversationId: `c-scope-${++seq}`, workspacePaths: [ws], lastUserInput: '提交' },
+      { CommandLine: cmd, Cwd }, ctx
+    );
+    if (!blockedFile) assert.equal(result, null, `${cmd} 不应包含无关文件：${result?.reason}`);
+    else {
+      assert.equal(result?.decision, 'deny', cmd);
+      assert.ok(result.reason.includes(blockedFile + ':1'), `${cmd} 应命中 ${blockedFile}：${result.reason}`);
+    }
+  };
+  return { ws, git, write, check, bp, dirty };
+}
+
+test('提交范围：空暂存区、指定源码和 -a 不收录未跟踪蓝图；显式添加与全量添加仍拦截', () => {
+  const { git, write, check, bp, dirty } = commitFixture(false);
+  write(bp, dirty);
+  write('src.txt');
+  check('git commit -m test');
+  check('git add src.txt && git commit -m test');
+  check(`git add ${bp} && git commit -m test`, bp);
+  check('git add -A && git commit -m test', bp);
+  check('git add -u && git commit -m test');
+  check('git add . && git commit -m test', bp);
+  check('git add . && git commit -m test -- src.txt');
+  check(`git add . && git commit -m test -- ${bp}`, bp);
+  check('git add -A -- . ":(exclude).tiangong/**" && git commit -m test');
+  check('git add --dry-run . && git commit -m test');
+  assert.equal(git('ls-files', '--stage'), '', '门禁不能写入真实索引');
+  git('add', 'src.txt');
+  check('git commit -m test');
+  check('git commit -am test');
+  check('git commit -m test -- src.txt');
+  git('add', bp);
+  check('git commit -m test', bp);
+  check('git commit -m test -- src.txt');
+  check('git commit --include src.txt -m test', bp);
+});
+
+test('提交版本：同名工作区内容不能代替暂存内容，文件删除后仍查暂存对象，CLI 与门禁一致', () => {
+  const { ws, git, write, check, bp, dirty } = commitFixture();
+  const cli = (cwd = ws) => spawnSync(process.execPath, [resolve('src/cli/hygiene-audit-cli.mjs'), '--workspace', cwd, '--staged', '--text'], { encoding: 'utf8' });
+  write(bp, dirty);
+  git('add', bp);
+  const before = git('ls-files', '--stage');
+  write(bp);
+  check('git commit -m test', bp);
+  check('git commit -am test');
+  check(`git add ${bp} && git commit -m test`);
+  check('git commit -m test && git commit -am next', bp);
+  rmSync(join(ws, bp));
+  check('git commit -m test', bp);
+  check('git commit -am test');
+  const blocked = cli();
+  assert.equal(blocked.status, 4, blocked.stdout + blocked.stderr);
+  assert.match(blocked.stdout, /personal_abs_path/);
+  assert.equal(cli(join(ws, '.tiangong')).status, 4);
+  assert.equal(git('ls-files', '--stage'), before);
+  write(bp);
+  git('add', bp);
+  write(bp, dirty);
+  check('git commit -m test');
+  check(`git add ${bp} && git commit -m test`, bp);
+  check('git commit -am test', bp);
+  check(`git commit -m test -- ${bp}`, bp);
+  assert.equal(cli().status, 0);
+});
+
+test('路径选择：已跟踪蓝图、带空格中文、子目录、路径文件、嵌套外壳与跨仓 add', () => {
+  const { ws, git, write, check, bp, dirty } = commitFixture();
+  const name = '项目 方案.txt';
+  write(bp); write(name); git('add', bp, name); git('commit', '-m', 'base');
+  write(bp, dirty); write(name, 'clean');
+  check(`git add "${name}" && git commit -m test`);
+  check(`git commit -m test -- "${name}"`);
+  check(`git commit -am test`, bp);
+  check('git add -u && git commit -m test', bp);
+  check(`git -C .tiangong add . && git commit -m test`, bp);
+  check('git -C .tiangong commit -m test -- swarm-blueprint.json', bp);
+  check('git commit -m test -- swarm-blueprint.json', bp, join(ws, '.tiangong'));
+  check(`pwsh -Command "git add ${bp}" && git commit -m test`, bp);
+  check(`git add ${bp} && pwsh -Command "git commit -m test"`, bp);
+  check(`git add ${bp} && git commit -m test -- "${name}"`);
+  const other = commitFixture();
+  check(`git -C "${other.ws}" add . && git commit -m test`);
+  write('paths', name);
+  check('git add --pathspec-from-file=paths && git commit -m test');
+  writeFileSync(join(ws, 'paths'), bp + '\0');
+  check('git commit --pathspec-from-file paths --pathspec-file-nul -m test', bp);
+  write(name, dirty);
+  check(`git commit -m test -- "${name}"`, name);
+});
+
+test('暂存批读：分组同步不读未选文件或同名工作区，超大对象不影响其他文件', () => {
+  const { ws, git, write, check } = commitFixture();
+  write('a.md', 'SYNC_OK'); write('b.md', 'missing'); write('large.txt', 'a'.repeat(1024 * 1024 + 1));
+  write('.tiangong/hygiene.json', JSON.stringify({ syncTokens: [
+    { name: '同步', files: ['a.md', 'b.md'], tokens: ['SYNC_OK'], severity: 'block' }
+  ] }));
+  git('add', 'large.txt', 'a.md');
+  write('a.md', 'missing');
+  check('git commit -m test');
+  git('add', 'a.md');
+  write('a.md', 'SYNC_OK');
+  check('git commit -m test', 'a.md');
+  const { files, stagedBlobs } = collectGitChangedFiles(ws, { stagedOnly: true });
+  const report = auditWorkspaceHygiene(files, { workspaceRoot: ws, stagedBlobs });
+  assert.deepEqual(report.scannedFiles, ['a.md']);
+  assert.deepEqual(report.findings.map(x => x.code), ['sync_token_missing']);
+});
+
 test('repo-hygiene-guard: extractGitCommitWorkspace、拦截、防死锁、开关/逃生口/子会话豁免与审查并轨', () => {
   const root = makeTempDir('tg-hygiene-guard-');
   const wsMain = join(root, 'ws-main');

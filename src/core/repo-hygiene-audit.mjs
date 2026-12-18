@@ -6,8 +6,8 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { normalizePositiveInt } from './cli-contract.mjs';
 import { auditDisplayText, displayFinding } from './audit-display.mjs';
 import { ensureRepoTiangongMigrated, getRepoTiangongPath } from './repo-tiangong.mjs';
@@ -300,11 +300,139 @@ function parsePorcelainLine(line) {
   return body.replace(/^"(.*)"$/, '$1');
 }
 
+// 只调用只读 Git 子命令；不执行用户给出的命令、不创建临时索引或写入对象库。
+function readGit(cwd, args, input) {
+  return execFileSync('git', ['--no-optional-locks', '-C', cwd, ...args], {
+    input, stdio: ['pipe', 'pipe', 'ignore'], timeout: GIT_EXEC_TIMEOUT_MS,
+    maxBuffer: GIT_EXEC_MAX_BUFFER, windowsHide: true
+  });
+}
+
+function selectionPaths({ repoPath, paths = [], pathFile, nul }) {
+  if (!pathFile) return paths;
+  // 标准输入与外部动态文件在工具执行前不可见，不能将未知限定条件当成全仓。
+  if (pathFile === '-') return null;
+  const file = resolve(repoPath, pathFile);
+  const st = lstatSync(file);
+  if (!st.isFile() || st.size > MAX_SCAN_FILE_BYTES) return null;
+  const entries = readFileSync(file, 'utf8').split(nul ? '\0' : /\r?\n/).filter(Boolean);
+  if (!nul) {
+    for (const [i, item] of entries.entries()) {
+      if (item.startsWith('"')) entries[i] = JSON.parse(item);
+    }
+  }
+  return entries.length ? entries : null;
+}
+
+// --raw 配合 -z 同时取得阶段 0 的对象编号与原始路径。禁用重命名配对，直接扫描目标端。
+function stagedObjects(cwd, flags = [], paths = []) {
+  const rows = readGit(cwd, [...flags, 'diff', '--cached', '--raw', '--no-abbrev', '--no-renames',
+    '--no-ext-diff', '--no-relative', '-z', '--', ...paths]).toString().split('\0');
+  const objects = new Map();
+  for (let i = 0; i + 1 < rows.length; i += 2) {
+    const [, mode, , oid] = rows[i].split(' ');
+    if (/^100[0-7]{3}$/.test(mode) && /^[a-f0-9]+$/.test(oid) && !/^0+$/.test(oid)) objects.set(rows[i + 1], oid);
+  }
+  return objects;
+}
+
+/** 从暂存快照出发，只用命令选中的工作区改动覆盖它。普通路径提交排除其余暂存项。 */
+export function collectGitCommitFiles(target, roots = new Map()) {
+  const rootFor = cwd => {
+    if (!roots.has(cwd)) {
+      let root = '';
+      try { root = resolve(readGit(cwd, ['rev-parse', '--show-toplevel']).toString().trimEnd()); } catch { /* 非仓库 */ }
+      roots.set(cwd, root);
+    }
+    return roots.get(cwd);
+  };
+  const workspaceRoot = rootFor(target.repoPath);
+  const empty = { workspaceRoot, files: [], stagedBlobs: new Map(), usedStaged: true };
+  if (!workspaceRoot) return empty;
+  try {
+    const paths = selectionPaths(target);
+    if (!paths) return empty;
+    const only = paths.length > 0 && !target.include;
+    const stagedBlobs = stagedObjects(target.repoPath, target.pathFlags, only ? paths : []);
+    const worktree = new Set();
+    const adds = (target.adds || []).filter(add => rootFor(add.repoPath) === workspaceRoot);
+    const names = (cwd, args) => readGit(cwd, args).toString().split('\0').filter(Boolean);
+    const others = (cwd, flags, specs, force) => names(cwd, [...flags, 'ls-files', '--others',
+      '--full-name', '-z', ...(force ? [] : ['--exclude-standard']), '--', ...specs]);
+    const diffArgs = ['diff', '--name-only', '--no-relative', '--no-renames', '--no-ext-diff', '-z'];
+    // -a 和 -u 只取已跟踪改动。暂存后又修改的文件，以这次是否会重新收录为准。
+    const overlay = (cwd, flags, specs) => {
+      const changed = names(cwd, [...flags, ...diffArgs, '--', ...specs]);
+      let againstHead;
+      if (changed.some(path => stagedBlobs.has(path))) {
+        try { againstHead = new Set(names(cwd, [...flags, ...diffArgs, 'HEAD', '--', ...specs])); }
+        catch { /* 无首个提交时没有 HEAD */ }
+      }
+      for (const path of changed) {
+        stagedBlobs.delete(path);
+        if (!againstHead || againstHead.has(path)) worktree.add(path);
+      }
+    };
+    let selectedNew;
+    for (const add of adds) {
+      const specs = selectionPaths(add);
+      if (!specs) continue;
+      const cwd = specs.length ? add.repoPath : workspaceRoot;
+      if (!only && !target.all) overlay(cwd, add.pathFlags, specs);
+      if (add.update) continue;
+      const added = others(cwd, add.pathFlags, specs, add.force);
+      if (only && added.length) selectedNew ??= new Set(others(target.repoPath, target.pathFlags, paths, true));
+      for (const path of added) if (!only || selectedNew.has(path)) worktree.add(path);
+    }
+    if (target.all || paths.length) overlay(target.repoPath, target.pathFlags, paths);
+    return { workspaceRoot, files: [...stagedBlobs.keys(), ...worktree], stagedBlobs, usedStaged: !worktree.size };
+  } catch { return empty; }
+}
+
+// 先取大小再按批读 blob，避免每个文件都启动 Git，且大文件不会挤掉同批的小文件。
+function stagedReader(root, objects) {
+  const sizes = new Map();
+  const ids = [...new Set(objects.values())];
+  if (ids.length) {
+    const info = readGit(root, ['cat-file', '--batch-check'], ids.join('\n') + '\n');
+    for (const row of info.toString().split('\n')) {
+      const [id, type, size] = row.split(' ');
+      if (type === 'blob' && Number(size) <= MAX_SCAN_FILE_BYTES) sizes.set(id, Number(size));
+    }
+  }
+  const batches = new Map();
+  let batch = [], bytes = 0;
+  for (const [id, size] of sizes) {
+    if (bytes + size + 128 > GIT_EXEC_MAX_BUFFER) { batch = []; bytes = 0; }
+    batch.push(id);
+    batches.set(id, batch);
+    bytes += size + 128;
+  }
+  const cache = new Map();
+  return id => {
+    if (!batches.has(id)) return null;
+    if (!cache.has(id)) {
+      cache.clear();
+      const group = batches.get(id);
+      const data = readGit(root, ['cat-file', '--batch'], group.join('\n') + '\n');
+      let pos = 0;
+      for (const key of group) {
+        const end = data.indexOf(10, pos);
+        if (end < 0 || data.toString('ascii', pos, end) !== `${key} blob ${sizes.get(key)}`) break;
+        pos = end + 1 + sizes.get(key);
+        cache.set(key, data.subarray(end + 1, pos));
+        pos++;
+      }
+    }
+    return cache.get(id);
+  };
+}
+
 /**
  * 采集 git 工作区待检文件列表（防中文路径转义，全链路 Fail-Open）
  * @param {string} workspaceRoot
  * @param {{ stagedOnly?: boolean }} [opts]
- * @returns {{ files: string[], usedStaged: boolean }}
+ * @returns {{ files: string[], usedStaged: boolean, workspaceRoot?: string, stagedBlobs?: Map<string,string> }}
  */
 export function collectGitChangedFiles(workspaceRoot, { stagedOnly = false } = {}) {
   const usedStaged = Boolean(stagedOnly);
@@ -328,24 +456,7 @@ export function collectGitChangedFiles(workspaceRoot, { stagedOnly = false } = {
     }
 
     if (usedStaged) {
-      try {
-        const out = execFileSync(
-          'git',
-          ['-c', 'core.quotepath=false', '-C', absRoot, 'diff', '--cached', '--name-only', '--diff-filter=ACMR'],
-          {
-            encoding: 'utf8',
-            stdio: ['ignore', 'pipe', 'ignore'],
-            timeout: GIT_EXEC_TIMEOUT_MS,
-            maxBuffer: GIT_EXEC_MAX_BUFFER
-          }
-        );
-        for (const line of out.split(/\r?\n/)) {
-          pushFile(line);
-        }
-      } catch {
-        // Fail-Open
-      }
-      return { files, usedStaged: true };
+      return collectGitCommitFiles({ repoPath: absRoot });
     }
 
     let headDiffOk = false;
@@ -1003,11 +1114,12 @@ function checkCustomRules({ lines, relFile, customRules, findings }) {
 
 function checkSyncTokens({
   syncTokens,
-  workspaceRoot,
+  readCandidate,
+  selected,
   isIgnored,
   findings
 }) {
-  if (!Array.isArray(syncTokens) || syncTokens.length === 0 || !workspaceRoot) return;
+  if (!Array.isArray(syncTokens) || syncTokens.length === 0) return;
 
   for (const group of syncTokens) {
     const groupSeverity = group.severity === HYGIENE_SEVERITIES.BLOCK
@@ -1022,13 +1134,10 @@ function checkSyncTokens({
       seenGroupFiles.add(relFile.toLowerCase());
       if (isIgnored(relFile)) continue;
 
-      const absPath = resolve(workspaceRoot, relFile);
-      if (!isPathInsideWorkspace(workspaceRoot, absPath)) continue;
+      if (selected && !selected.has(relFile)) continue;
       try {
-        if (!existsSync(absPath)) continue;
-        const st = statSync(absPath);
-        if (!st.isFile() || st.size > MAX_SCAN_FILE_BYTES) continue;
-        const buf = readFileSync(absPath);
+        const buf = readCandidate(relFile);
+        if (!buf) continue;
         if (isBinaryBuffer(buf, extname(relFile).toLowerCase())) continue;
         const text = buf.toString('utf8').replace(/^\uFEFF/, '');
         const missingTokens = group.tokens.filter((tok) => !text.includes(tok));
@@ -1055,6 +1164,7 @@ function checkSyncTokens({
  * @param {{
  *   workspaceRoot?: string,
  *   settings?: object,
+ *   stagedBlobs?: Map<string,string>,
  *   projectConfig?: object | null,
  *   hasRemote?: boolean,
  *   currentUserName?: string
@@ -1126,9 +1236,23 @@ export function auditWorkspaceHygiene(files, opts = {}) {
   }
 
   const baseRoot = workspaceRoot || process.cwd();
+  const staged = opts.stagedBlobs;
+  let readBlob;
+  const readCandidate = (relFile, explicitPath) => {
+    const abs = explicitPath || resolve(baseRoot, relFile);
+    // 暂存对象与工作区文件可能内容不同，甚至已从磁盘删除。读不到对象时禁止换版本。
+    if (staged?.has(relFile)) {
+      readBlob ??= stagedReader(baseRoot, staged);
+      return readBlob(staged.get(relFile));
+    }
+    if ((workspaceRoot || !explicitPath) && !isPathInsideWorkspace(baseRoot, abs)) return null;
+    const st = staged ? lstatSync(abs) : statSync(abs);
+    if (!st.isFile() || st.size > MAX_SCAN_FILE_BYTES) return null;
+    return readFileSync(abs);
+  };
 
   for (const rawFile of files) {
-    const cleanInput = String(rawFile || '').trim();
+    const cleanInput = staged ? String(rawFile || '') : String(rawFile || '').trim();
     if (!cleanInput) continue;
 
     let absPath;
@@ -1142,21 +1266,14 @@ export function auditWorkspaceHygiene(files, opts = {}) {
     if (seenAbs.has(dedupKey)) continue;
     seenAbs.add(dedupKey);
 
-    let relFile = normalizeSlashes(cleanInput);
-    if (workspaceRoot) {
-      if (!isPathInsideWorkspace(workspaceRoot, absPath)) continue;
-      relFile = normalizeSlashes(relative(workspaceRoot, absPath));
-    }
-
+    if (workspaceRoot && !isInsideDir(baseRoot, absPath)) continue;
+    const relFile = workspaceRoot ? relative(baseRoot, absPath).split(sep).join('/') : normalizeSlashes(cleanInput);
     if (isIgnored(relFile)) continue;
 
     try {
-      if (!existsSync(absPath)) continue;
-      const st = statSync(absPath);
-      if (!st.isFile() || st.size > MAX_SCAN_FILE_BYTES) continue;
-
       const ext = extname(relFile).toLowerCase();
-      const buf = readFileSync(absPath);
+      const buf = readCandidate(relFile, absPath);
+      if (!buf) continue;
       if (isBinaryBuffer(buf, ext)) continue;
 
       scannedFiles.push(relFile);
@@ -1261,7 +1378,8 @@ export function auditWorkspaceHygiene(files, opts = {}) {
   if (scannedFiles.length > 0 && Array.isArray(projectConfig?.syncTokens) && projectConfig.syncTokens.length > 0) {
     checkSyncTokens({
       syncTokens: projectConfig.syncTokens,
-      workspaceRoot: baseRoot,
+      readCandidate,
+      selected: staged ? new Set(scannedFiles) : null,
       isIgnored,
       findings
     });

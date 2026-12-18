@@ -96,7 +96,7 @@ function printUsage(errorMsg = '') {
     '  --workspace <dir>      工作区根目录（默认当前目录）',
     '  --files <path1,path2>  待扫描文件列表（支持逗号分隔或重复传入，亦可传位置参数）',
     '  --git-diff             自动采集 git diff --diff-filter=ACMR HEAD 与未追踪文件',
-    '  --staged               仅采集 git diff --cached --diff-filter=ACMR 已暂存文件',
+    '  --staged               按 Git 暂存版本扫描待提交文件，不读取同名工作区改动',
     '  --json                 输出 JSON 结果（默认）',
     '  --text                 输出阻塞置顶清单与末尾 tg-done 状态行',
     '  --max-items <n>        formatted 与文本模式最多展示条数（默认 8；block 项免截断置顶）',
@@ -134,7 +134,7 @@ export async function runHygieneAuditCli(argv = process.argv.slice(2)) {
     maxItems = parsed;
   }
 
-  const workspaceRoot = typeof flags.workspace === 'string' && flags.workspace.trim()
+  let workspaceRoot = typeof flags.workspace === 'string' && flags.workspace.trim()
     ? resolve(flags.workspace.trim())
     : process.cwd();
 
@@ -151,8 +151,15 @@ export async function runHygieneAuditCli(argv = process.argv.slice(2)) {
     const clean = String(pos || '').trim();
     if (clean) candidateFiles.push(clean);
   }
+  let stagedBlobs;
   if (flags.staged) {
     const gitRes = collectGitChangedFiles(workspaceRoot, { stagedOnly: true });
+    // Git 返回仓库根相对路径；手工指定的额外文件仍相对调用目录。
+    if (gitRes.workspaceRoot && gitRes.workspaceRoot !== workspaceRoot) {
+      for (const [i, file] of candidateFiles.entries()) candidateFiles[i] = resolve(workspaceRoot, file);
+      workspaceRoot = gitRes.workspaceRoot;
+    }
+    stagedBlobs = gitRes.stagedBlobs;
     candidateFiles.push(...gitRes.files);
   } else if (flags['git-diff']) {
     const gitRes = collectGitChangedFiles(workspaceRoot, { stagedOnly: false });
@@ -164,7 +171,7 @@ export async function runHygieneAuditCli(argv = process.argv.slice(2)) {
   let scanFailed = false;
   let scanError = '';
   try {
-    report = auditWorkspaceHygiene(candidateFiles, { workspaceRoot });
+    report = auditWorkspaceHygiene(candidateFiles, { workspaceRoot, stagedBlobs });
     formatted = formatHygieneFindings(report, { maxItems, includeWarnings: true });
   } catch (err) {
     scanFailed = true;
