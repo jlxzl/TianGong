@@ -241,6 +241,18 @@ export function readManagedRecord(root, path, { maxBytes = 1024 * 1024, allowBom
   return { value, check, write, fingerprint };
 }
 
+/** 对受管目录下的原始文件（不要求为合法 JSON）计算与 readManagedRecord 同口径的指纹，用于绑定导入失败原件。 */
+export function digestManagedFile(root, path, { maxBytes = 1024 * 1024 } = {}) {
+  assertManagedFile(root, path);
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat || !stat.isFile()) return '';
+  if (stat.size > maxBytes) throw new Error('配置文件超过大小上限，已保留原件');
+  const buf = readFileSyncWithRetry(path, { encoding: null });
+  if (!buf || stat.size !== buf.length) throw new Error('配置文件读取不完整，已保留原件');
+  const { dev, ino, birthtimeMs, mtimeMs } = stat;
+  return createHash('sha256').update(JSON.stringify([dev, ino, birthtimeMs, mtimeMs])).update(buf).digest('hex');
+}
+
 export function getGlobalMemoryDir(opts) {
   return join(getTiangongMemoryDir(opts), 'global');
 }

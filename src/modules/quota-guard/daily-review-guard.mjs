@@ -13,7 +13,7 @@
  */
 
 import { redactCredentialText } from '../../core/privacy-redact.mjs';
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -31,13 +31,16 @@ import { recordDailyReviewIntercept, recordDailyReviewOutcome } from '../../core
 import { readInstalledVersion } from '../../core/updater.mjs';
 import { REPO_REL, resolveReviewChecklistPath } from '../../core/repo-tiangong.mjs';
 import { getStateKey, loadState, updateStateKey } from '../../core/state.mjs';
-import { readManagedRecord, resolveTiangongHomeForData } from '../../core/tiangong-home.mjs';
-import { EVOLVE_RUNS_DIRNAME } from '../../core/evolution-contract.mjs';
-import { parseWorkspaceUri } from '../../core/insights-contract.mjs';
 import { auditFrontendFiles, formatUiAuditFindings } from '../../core/ui-static-audit.mjs';
 import { hasEscapeHatch, isConversationInWindDown, isFrontendUiPath } from './helpers.mjs';
 import { inspectSubagentPromptMode, isDelegateHeader, isReadonlyReviewPrompt } from './blueprint-guard.mjs';
 import { collectReviewHygieneSummary, inspectGitCommitTargets } from './repo-hygiene-guard.mjs';
+import {
+  blockedEvolveProposalPath,
+  confirmedProposalPath,
+  hasBlockedFinalReply,
+  isProposalPathMatch
+} from '../../core/evolve-proposal-exemption.mjs';
 import {
   extractAppliedEditPathsFromGeneric,
   extractPathsFromTruncatedEdits,
@@ -631,25 +634,7 @@ function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
   return actions;
 }
 
-/** 仅在专用项目的绑定会话内认领提交成功且仍未改变的产物。 */
-export function confirmedProposalPath(conversationId, projectId, ctx) {
-  if (!projectId || !conversationId) return '';
-  try {
-    const item = getStateKey(conversationId + '::evolveSubmitted', ctx);
-    if (!item || item.conversationId !== conversationId || item.projectId !== projectId ||
-        !Number.isSafeInteger(item.runId) || item.runId < 1 || !/^[a-z0-9_-]{1,120}$/i.test(item.dir?.name)) return '';
-    const home = resolveTiangongHomeForData(ctx);
-    const dir = join(home, EVOLVE_RUNS_DIRNAME, item.dir.name);
-    const file = join(dir, 'proposals.json');
-    const { value, fingerprint } = readManagedRecord(home, file, { maxBytes: 8 * 1024 * 1024, allowBom: false });
-    const st = lstatSync(dir);
-    const digest = obj => createHash('sha256').update(JSON.stringify(obj)).digest('hex');
-    return value?.runId === item.runId && digest([st.dev, st.ino, st.birthtimeMs]) === item.dir.identity &&
-      fingerprint() === item.fingerprint ? file : '';
-  } catch {
-    return '';
-  }
-}
+export { confirmedProposalPath } from '../../core/evolve-proposal-exemption.mjs';
 
 /** 分析当前轮轨迹，判断是否达到日常代码审查门槛及最后改动后是否已完成有效独立盲审。 */
 export function analyzeCurrentTurnDailyReview(entries, {
@@ -679,19 +664,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
 
   let seq = 0;
   const writes = [];
-  const isProposal = path => {
-    if (!proposalPath) return false;
-    const raw = normalizeRawFilePath(path);
-    if (raw.split('/').includes('..')) return false;
-    // AG 文件工具的相对路径以专用项目根目录为基准，不依赖 Hook 进程的 cwd。
-    const root = dirname(dirname(dirname(proposalPath)));
-    if (!isAbsolute(raw) && workspaceRoots.some(hint => {
-      if (!hint) return false;
-      const base = typeof hint === 'string' && /^file:\/\//i.test(hint) ? parseWorkspaceUri(hint).path : hint;
-      return typeof base !== 'string' || !isAbsolute(base) || relative(root, base) !== '';
-    })) return false;
-    return !relative(proposalPath, resolve(root, raw));
-  };
+  const isProposal = path => isProposalPathMatch(path, proposalPath, workspaceRoots);
   const reviews = [];
   const allWrittenFileMap = new Map();
   let pendingTruncatedBatchEdits = 0;
@@ -1257,7 +1230,7 @@ function buildDailyReviewGateReason({
     const gapText = formatGapItems(analysis.missingGaps, analysis.missingFiles);
     const gaps = gapText ? `仅补查以下文件/改动行段：${gapText}。` : '未能核实覆盖范围，请先核对本轮业务变更。';
     return header + '：仅有委托不能证明完成。先核对在途成员、实际读取和回报，禁止重复派工。' + gaps +
-      '优先请原审查员对上述漏审行段用 read_file（超 46KB 按 ByteOffset 续读）或 fast_batch_search(type="git", pattern="diff -- <path>") 补证并向主会话回报；确需终端完整 git diff 时，可单派首行带 [readonly] 的 self 只读审查员；无法确认时列出未验证项，不要宣称通过。';
+      '优先请原审查员对上述漏审行段用 read_file（超 46KB 按 ByteOffset 续读）或 fast_batch_search(type="git", pattern="diff -- <path>") 补证并向主会话回报；审查员严禁调用 run_command 执行 node/脚本/单测（否则整轮只读证据作废，复现命令交主会话执行）；确需终端完整 git diff 时，可单派首行带 [readonly] 的 self 只读审查员；无法确认时列出未验证项，不要宣称通过。';
   }
   const fileList = analysis.substantiveFiles.join('、') || '实质源码';
   const deltaSummary = analysis.reasonCode === 'modified_after_review'
@@ -1305,11 +1278,11 @@ function buildDailyReviewGateReason({
 
   if (analysis.reasonCode === 'modified_after_review') {
     lines.push(
-      '- 审后复核指引：优先通过 send_message 唤醒原审查员，仅针对上述审后改动文件（及如有首轮漏覆行段）用 read_file 或 fast_batch_search(type="git", pattern="diff -- <path>") 定向复核补证并回报，无需重审未动大文件；确需终端完整 git diff 时，可单派首行带 [readonly] 的 self 只读审查员。'
+      '- 审后复核指引：优先通过 send_message 唤醒原审查员，仅针对上述审后改动文件（及如有首轮漏覆行段）用 read_file 或 fast_batch_search(type="git", pattern="diff -- <path>") 定向复核补证并回报，无需重审未动大文件；审查员严禁调用 run_command 执行 node/脚本/单测（否则整轮只读证据作废，复现命令交主会话执行）；确需终端完整 git diff 时，可单派首行带 [readonly] 的 self 只读审查员。'
     );
   } else {
     lines.push(
-      '- 按变动类型派出 1–3 名正交对抗只读审查子代理（invoke_subagent, TypeName: "research", Model: "flash"，Role 含 Reviewer/Auditor/审查，Prompt 给每人对应的变更路径、符号、公共契约和自检清单路径；合计覆盖全部变更，不重复整仓摸底，跨界风险交叉取证），重点交叉核查：状态机/并发/静默失败、与未改既有文件的耦合与宿主边界、规格符合度与测试反证。'
+      '- 按变动类型派出 1–3 名正交对抗只读审查子代理（invoke_subagent, TypeName: "research", Model: "flash"，Role 含 Reviewer/Auditor/审查，Prompt 给每人对应的变更路径、符号、公共契约和自检清单路径；合计覆盖全部变更，不重复整仓摸底，跨界风险交叉取证），审查员严禁调用 run_command 执行 node/脚本/单测（仅用 read_file/fast_batch_search/白名单只读 git 取证，复现命令交主会话执行），重点交叉核查：状态机/并发/静默失败、与未改既有文件的耦合与宿主边界、规格符合度与测试反证。'
     );
   }
   lines.push(
@@ -1363,10 +1336,23 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
   const maxIntercepts = clampInt(dr.maxInterceptsPerBatch, 1, 5, 2);
 
   let batch;
+  const projectId = hierarchy?.self?.projectId;
+  const workspaceRoots = [
+    payload.cwd,
+    payload.workspaceRoot,
+    ...(Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [])
+  ];
+  let stopProposalPath = '';
+  if (exitKind === 'stop') {
+    stopProposalPath = confirmedProposalPath(conversationId, projectId, { dataDir, now });
+    if (!stopProposalPath && hasBlockedFinalReply(entries)) {
+      stopProposalPath = blockedEvolveProposalPath(conversationId, projectId, { dataDir, now });
+    }
+  }
   const analysis = analyzeCurrentTurnDailyReview(entries, {
     onReviewBatch: value => { batch = value; },
-    proposalPath: exitKind === 'stop' ? confirmedProposalPath(conversationId, hierarchy?.self?.projectId, { dataDir, now }) : '',
-    workspaceRoots: [payload.cwd, payload.workspaceRoot, ...(Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [])],
+    proposalPath: stopProposalPath,
+    workspaceRoots,
     minSubstantiveFiles,
     minChangedLines,
     knownReviewSubagentIds,

@@ -77,7 +77,7 @@ import {
   isSafeConversationId,
   unwrapJsonString
 } from './insights-contract.mjs';
-import { workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
+import { isEphemeralWorkspacePath, normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 import {
   buildCorrectionProposal,
   buildIntentProposal,
@@ -2872,11 +2872,26 @@ export function collectFrictionSignalsOnce({
     const replies = new Map();
     let scannedSessions = 0;
 
+    const tiangongHomePath = resolveTiangongHomeForData(dataDir);
+    const shouldFilterEphemeral = !isEphemeralWorkspacePath(tiangongHomePath);
     for (const item of sessions) {
       const prev = state.sessions[item.convId] || createEmptySessionState(item.convId);
       const summary = summaryById.get(item.convId);
       const directProject = summary?.projectId;
-      const { workspaceHash: workspace, pending } = scopeFor(item.convId);
+      const { workspaceHash: workspace, workspaceRoot: resolvedWsRoot, pending } = scopeFor(item.convId);
+      // 生产态忽略系统临时/草稿工作区会话（先折叠 worktree 与主仓口径一致，且不写死 evolveExcluded 以防环境恢复后被永久跳过）
+      if (shouldFilterEphemeral && resolvedWsRoot) {
+        let foldedRoot = resolvedWsRoot;
+        try {
+          foldedRoot = normalizeWorkspaceRoot(resolvedWsRoot, { collapseWorktree: true, requireExists: false });
+        } catch {
+          foldedRoot = resolvedWsRoot;
+        }
+        if (isEphemeralWorkspacePath(foldedRoot)) {
+          // 直接跳过且不推进游标，避免临时目录配置异常恢复后丢失已跳过段落
+          continue;
+        }
+      }
       const outside = directProject === OUTSIDE_PROJECT_ID && !pending && !workspace;
       // 尚未创建提炼项目时，缺少摘要不阻塞转录解析。归属未明的线索分别入待判区。
       const missingSummaryOnly = !summary && !evolveCtx.evolveProjectId && !evolveCtx.evolveProjectUnknown;

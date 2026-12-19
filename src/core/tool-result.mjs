@@ -21,22 +21,27 @@ export function isTimerNotificationBody(body) {
 }
 
 const RESULT_TIMES = /^(?:Created At:([^\r\n]*)\r?\n)?(?:Completed At:([^\r\n]*)\r?\n)?/i;
+const PRE_TOOL_HOOK_CHANGED_RE = /^A pre-tool hook changed the arguments of this tool call before it ran\. Changed: [\w, -]+\.\r?\n\r?\n/;
+const TRUNCATED_HEADER_RE = /^The tool's output was truncated due to being too long\. You can find the full output in a file at [^\r\n]+\r?\n\r?\nHere is a preview with the middle of the output truncated:\r?\n(?:\r?\n)?/;
 
-// 分页正文的尾空格、回车和换行都计入 ByteOffset。只剥离宿主时间头，保留原始截断提示。
+// 分页正文的尾空格、回车和换行都计入 ByteOffset。仅剥离宿主时间头与固定改参头，保留原始截断提示与正文空白。
 export function rawResultBody(content) {
-  return typeof content === 'string' ? content.replace(RESULT_TIMES, '') : '';
+  return typeof content === 'string'
+    ? content.replace(RESULT_TIMES, '').replace(PRE_TOOL_HOOK_CHANGED_RE, '')
+    : '';
 }
 
 // 只读宿主前缀。正文中引用别的命令、完成时间或退出码不构成回执。
 export function resultHeader(content) {
   const text = typeof content === 'string' ? content.trim() : '';
   const match = RESULT_TIMES.exec(text);
-  // AG 对长输出另包一层文件提示，并对后台任务终态包一层固定 Task id 头。只跳过完整固定头，不查找正文里的退出码。
-  const body = text.slice(match[0].length).trimStart()
-    .replace(TASK_COMPLETION_HEADER_RE, '')
-    .replace(
-      /^The tool's output was truncated due to being too long\. You can find the full output in a file at [^\r\n]+\r?\n\r?\nHere is a preview with the middle of the output truncated:\r?\n(?:\r?\n)?/, '');
-  return { created: match[1]?.trim(), completed: match[2]?.trim(), body };
+  // AG 对长输出另包一层文件提示，并对后台任务终态及 PreToolUse 改参包一层固定头。仅在宿主封套位剥离一次，不查找正文里的退出码。
+  let body = text.slice(match[0].length).trimStart().replace(TASK_COMPLETION_HEADER_RE, '');
+  const strippedHook = body.replace(PRE_TOOL_HOOK_CHANGED_RE, '');
+  const hookChanged = strippedHook !== body;
+  const strippedTrunc = strippedHook.replace(TRUNCATED_HEADER_RE, '');
+  const truncated = strippedTrunc !== strippedHook;
+  return { created: match[1]?.trim(), completed: match[2]?.trim(), body: strippedTrunc, hookChanged, truncated };
 }
 
 // 命令退出码只描述进程；跳过门禁还需挡住退出码为零但测试终态不合格的回执。
@@ -125,7 +130,7 @@ export function parseBatchCheckReceipts({ args, header, entry, model, at, comple
   const sections = [...body.matchAll(/^(?:##\s*)?\[(PASS|FAIL|SKIP|TIMEOUT)\][ \t]+([^\r\n]+)(?:\r?\n\$ ([^\r\n]+))?/gm)];
   const size = specs.length;
   const outerOk = entry.status === 'DONE' && classifyToolResult(entry) === 'completed' &&
-    !entry.truncated_fields?.includes('content') && !/The tool's output was truncated/.test(body) &&
+    !entry.truncated_fields?.includes('content') && !header.truncated &&
     (!summary || (+summary[1] === size && +summary[2] === size)) &&
     !/^(?:##\s*)?(?:\[(?:FAIL|SKIP|TIMEOUT)\]|FAIL\b|NOT RUN\b|TIMED OUT\b|TIMEOUT\b|ERROR\b|✗|✘|exit(?: code)?\s*[:=]\s*[1-9])/im.test(body);
   const skipped = commandSkipped(body);

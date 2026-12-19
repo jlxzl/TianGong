@@ -55,6 +55,8 @@ import {
 } from '../core/external-sources.mjs';
 import { reconcileMemoryFiles } from '../core/memory-service.mjs';
 import { runProductMigration } from '../core/product-migration.mjs';
+import { runEvolutionDirtyDataRemediation } from '../core/evolution-dirty-data-remediation.mjs';
+import { isManagedHomePath, resolveTiangongHomeForData } from '../core/tiangong-home.mjs';
 import { hasLegacyDataToRelocate, relocateTiangongData } from '../core/data-relocation.mjs';
 import { ensureRepoTiangongMigrated } from '../core/repo-tiangong.mjs';
 import { evaluateLightModeSuggestion, resolveEffectivePolicy } from '../core/project-policy.mjs';
@@ -69,13 +71,17 @@ import { startCacheMonitor } from '../core/cache-monitor.mjs';
 import { startContextLedgerMonitor } from '../core/context-ledger.mjs';
 import { scanPrefixFingerprintsOnce } from '../core/prefix-fingerprint.mjs';
 import { startSessionSearchIndexer } from '../core/session-search-fts.mjs';
-import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from '../core/workspace-key.mjs';
+import {
+  isEphemeralWorkspacePath,
+  normalizeWorkspaceRoot,
+  workspaceHash as computeWorkspaceHash
+} from '../core/workspace-key.mjs';
 import { createServerSupervisor } from '../modules/dev-servers/supervisor.mjs';
 import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.3.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.3.1';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 const DEFAULT_EVOLUTION_MERGE_INTERVAL_MS = 60 * 1000;
 const DEFAULT_EVOLUTION_COLLECT_INTERVAL_MS = 5 * 60 * 1000;
@@ -222,8 +228,10 @@ function createEvolutionMaintainer({
   let lastLedgerFingerprint = '0:0';
   let cachedLedgerRoots = [];
   let productMigrationDone = false;
+  let dirtyDataRemediationDone = false;
   let globalIndexReady = false;
   let lastProductMigration = null;
+  let lastDirtyDataRemediation = null;
   // 数据归位（旧库与旧草案移入天工目录备份）：完成前每 10 分钟最多重试一次（文件被占用等情况）
   let relocationDone = false;
   let lastRelocationAttemptAt = 0;
@@ -243,6 +251,14 @@ function createEvolutionMaintainer({
   const lastBridgeWallByHash = new Map();
   const lightModeSuggestions = new Map();
   const pendingWorkspaceTargets = new Set();
+  const tiangongHomePath = resolveTiangongHomeForData(dataDir);
+  const shouldFilterEphemeralWorkspace = !isEphemeralWorkspacePath(tiangongHomePath);
+  let tiangongHomeHash = '';
+  try {
+    tiangongHomeHash = computeWorkspaceHash(tiangongHomePath, { requireExists: false });
+  } catch {
+    tiangongHomeHash = '';
+  }
 
   function safeGetSettings() {
     if (typeof getSettings !== 'function') return loadSettings({ dataDir });
@@ -276,6 +292,14 @@ function createEvolutionMaintainer({
     try {
       const normRoot = normalizeWorkspaceRoot(decoded, { collapseWorktree: true, requireExists: true });
       const wsHash = computeWorkspaceHash(normRoot, { requireExists: false });
+      // 跳过天工自有目录及其子目录（如 evolve-runs）；生产态（天工目录不在 Temp 内）再跳过系统临时/草稿目录
+      if (
+        (tiangongHomeHash && wsHash === tiangongHomeHash) ||
+        isManagedHomePath(tiangongHomePath, normRoot, { directory: true })
+      ) {
+        return null;
+      }
+      if (shouldFilterEphemeralWorkspace && isEphemeralWorkspacePath(normRoot)) return null;
       if (!allowNew && !observedWorkspaces.has(wsHash)) return null;
       observedWorkspaces.set(wsHash, normRoot);
       const prevTs = observedWorkspaceLastSeen.get(wsHash) || 0;
@@ -567,6 +591,32 @@ function createEvolutionMaintainer({
     }
   }
 
+  // 临时用户端脏数据自动修正（3 个版本后随 evolution-dirty-data-remediation.mjs 一并移除）
+  function ensureDirtyDataRemediation(now) {
+    if (!productMigrationDone || dirtyDataRemediationDone) return;
+    try {
+      lastDirtyDataRemediation = runEvolutionDirtyDataRemediation({ dataDir, appDataDir, now, skipIfLocked: true });
+      if (lastDirtyDataRemediation?.ok && !lastDirtyDataRemediation.partial &&
+          lastDirtyDataRemediation.reason !== 'exclusive_lock' &&
+          lastDirtyDataRemediation.reason !== 'no_db') {
+        dirtyDataRemediationDone = true;
+      }
+      if (!lastDirtyDataRemediation?.skipped &&
+          (lastDirtyDataRemediation.recoveredRuns > 0 ||
+            lastDirtyDataRemediation.cleanedSignals > 0 ||
+            lastDirtyDataRemediation.cleanedProjectDirs > 0)) {
+        emitUpdated({
+          action: 'dirtyDataRemediation',
+          recoveredRuns: lastDirtyDataRemediation.recoveredRuns,
+          cleanedSignals: lastDirtyDataRemediation.cleanedSignals,
+          cleanedProjectDirs: lastDirtyDataRemediation.cleanedProjectDirs
+        });
+      }
+    } catch (err) {
+      lastDirtyDataRemediation = { ok: false, skipped: true, error: String(err?.message || err) };
+    }
+  }
+
   // 后台与手动触发共用同一条路径。只对确认采集成功的快照归因，归因失败时
   // 不以缺少证据推断闲置，也不把应归给旧记忆的反例继续当成新提案处理。
   function attributeCollected(friction, now, roots) {
@@ -633,6 +683,7 @@ function createEvolutionMaintainer({
     }
 
     ensureProductMigration(now);
+    ensureDirtyDataRemediation(now);
 
     const recovery = recoverInboxFileApprovals({ dataDir, now });
     if (recovery.recovered) emitUpdated({ action: 'fileApprovalRecovered', count: recovery.recovered });
@@ -1188,6 +1239,7 @@ function createEvolutionMaintainer({
       }
 
       ensureProductMigration(now);
+      ensureDirtyDataRemediation(now);
       const merge = mergePendingSignalsFile({ dataDir, now, skipIfLocked: true });
       if (merge?.skipped && merge.reason === 'exclusive_lock') {
         return { ok: true, skipped: true, reason: 'exclusive_lock', merge };
@@ -1486,6 +1538,16 @@ function createEvolutionMaintainer({
       lightModeSuggestionsCount: lightModeSuggestions.size,
       productMigration: lastProductMigration
         ? { ok: lastProductMigration.ok !== false, state: lastProductMigration.state || '' }
+        : null,
+      dirtyDataRemediation: lastDirtyDataRemediation
+        ? {
+            ok: lastDirtyDataRemediation.ok !== false,
+            skipped: Boolean(lastDirtyDataRemediation.skipped),
+            reason: lastDirtyDataRemediation.reason || '',
+            recoveredRuns: Number(lastDirtyDataRemediation.recoveredRuns || 0),
+            cleanedSignals: Number(lastDirtyDataRemediation.cleanedSignals || 0),
+            cleanedProjectDirs: Number(lastDirtyDataRemediation.cleanedProjectDirs || 0)
+          }
         : null,
       relocation: lastRelocation
         ? { done: Boolean(lastRelocation.done), evolutionDb: lastRelocation.report?.evolutionDb?.state || '' }

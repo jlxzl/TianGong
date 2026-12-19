@@ -5,6 +5,7 @@
 
 import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { basename, dirname, join, posix, resolve } from 'node:path';
 
 const MAX_DOT_GIT_FILE_BYTES = 64 * 1024;
@@ -249,4 +250,53 @@ export function workspaceHash(workspaceRoot, opts) {
     ? normalized.toLowerCase()
     : normalized;
   return createHash('sha256').update(hashInput, 'utf8').digest('hex').slice(0, 16);
+}
+
+function normalizeSlashesAndDotSegments(rawPath) {
+  const s = String(rawPath || '').trim().replace(/\\/g, '/').toLowerCase();
+  if (!s) return '';
+  const drive = /^([a-z]:)(\/.*|$)/.exec(s);
+  if (drive) {
+    const rest = drive[2] ? posix.normalize(drive[2]) : '';
+    return `${drive[1]}${rest}`.replace(/\/+$/, '');
+  }
+  return posix.normalize(s).replace(/\/+$/, '');
+}
+
+/**
+ * 判断路径是否位于系统临时目录或代理会话草稿目录（生产态不应登记为业务观察工作区）
+ */
+export function isEphemeralWorkspacePath(rawPath) {
+  let trimmed = String(rawPath || '').trim();
+  if (!trimmed) return false;
+  // Windows 扩展长度本地盘符前缀（\\?\C:\... 或 \\.\C:\...）剥离后按本地路径判定；
+  // 真正 UNC 网络路径（\\server\share、//tmp/project-a、\/tmp/a、/\tmp\a、\\?\UNC\...）绝不折叠为 POSIX /tmp
+  if (/^\\\\[?.]\\[a-z]:[\\/]/i.test(trimmed)) {
+    trimmed = trimmed.slice(4);
+  } else if (/^[\\/]{2}/.test(trimmed)) {
+    return false;
+  }
+  const norm = normalizeSlashesAndDotSegments(trimmed);
+  if (!norm) return false;
+  if (
+    /(?:^|\/)\.gemini\/antigravity\/brain(?:\/|$)/.test(norm) ||
+    /(?:^|\/)\.system_generated(?:\/|$)/.test(norm) ||
+    /(?:^|\/)appdata\/local\/temp(?:\/|$)/.test(norm) ||
+    /^(?:\/private)?\/tmp(?:\/|$)/.test(norm) ||
+    /^(?:\/private)?\/var\/folders(?:\/|$)/.test(norm)
+  ) {
+    return true;
+  }
+  try {
+    const osTmp = normalizeSlashesAndDotSegments(tmpdir());
+    // 防止被污染的 TMP/TEMP 指向根目录（如 "/" 或 "c:"）而吞掉整盘工作区
+    const tmpSegments = osTmp.split('/').filter(Boolean);
+    const safeOsTmp = Boolean(osTmp) && osTmp !== '/' && !/^[a-z]:$/.test(osTmp) && tmpSegments.length >= 2;
+    if (safeOsTmp && (norm === osTmp || norm.startsWith(osTmp + '/'))) {
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }

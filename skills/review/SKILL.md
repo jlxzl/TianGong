@@ -34,6 +34,7 @@ description: 天工统一代码审查技能（手动 /review、日常非 Swarm �
 
 - **按改动体量裁剪**：3–4 个文件的单模块中改可只派最对口的 **1–2 名**专家；跨模块或触及并发/UI/Hook/热更新的高风险改动派齐 **2–3 名**并行盲审。
 - **Prompt 附带信息**：改动文件清单、关键 diff 摘要（或让子代理读 `git diff`）、以及工作区项目自检清单路径（见第 6 节）。
+- **只读审查红线（严禁执行脚本/单测）**：日常盲审子代理（`research` 或首行带 `[readonly]` 的 `self`）仅使用 `read_file`、`fast_batch_search`、`codegraph_explore` 或白名单只读 `git diff/status/show/log` 取证，**严禁调用 `run_command` 执行 `node -e` / `node --test` / PowerShell 脚本或任何写操作**（否则整轮只读审查证据会被门禁判定非只读并作废；需实跑复现或验证的命令交回主会话执行）。
 
 ### 可选模式：编码前设计文档 / 规格盲审（Goldfish 模式，零自动门禁）
 

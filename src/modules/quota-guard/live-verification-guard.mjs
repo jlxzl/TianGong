@@ -22,6 +22,13 @@ import { requirePlainPath } from '../../core/secret-scan.mjs';
 import { classifyToolResult, parseBatchCheckReceipts, pendingToolBatch, resultHeader, toolCallKey } from '../../core/tool-result.mjs';
 import { hasEscapeHatch } from './helpers.mjs';
 import { inspectSubagentPromptMode } from './blueprint-guard.mjs';
+import {
+  activeEvolveProposalPath,
+  blockedEvolveProposalPath,
+  confirmedProposalPath,
+  hasBlockedFinalReply,
+  isProposalPathMatch
+} from '../../core/evolve-proposal-exemption.mjs';
 
 const MAX_TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
 const MAX_FULL_TRANSCRIPT_TAIL_BYTES = 6 * 1024 * 1024;
@@ -1604,7 +1611,11 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
   const browsers = new Map();
   let batch = pendingToolBatch([]);
 
+  const proposalPath = String(options?.proposalPath || '');
+  const workspaceRoots = Array.isArray(options?.workspaceRoots) ? options.workspaceRoots : [];
+
   function recordWrite(path, call, actionSeq) {
+    if (isProposalPathMatch(path, proposalPath, workspaceRoots)) return;
     if (!isSubstantiveCodePath(path)) return;
     // 写入仍保守地按原请求锚定；截断参数由对应回执补路径，不能因回执晚到改变先后关系。
     if (!lastDirectWrite || actionSeq > lastDirectWrite.seq) {
@@ -1866,7 +1877,21 @@ export function evaluateLiveVerificationStopGate(payload, ctx, { getHierarchy } 
     lastUserTsMs
   });
 
-  const analysis = analyzeCurrentTurnVerification(entries, { swarmWriteSummary, brainConvDir });
+  const projectId = hierarchy?.self?.projectId;
+  const proposalPath = confirmedProposalPath(conversationId, projectId, { dataDir, now }) ||
+    activeEvolveProposalPath(conversationId, projectId, { dataDir, now }) ||
+    (hasBlockedFinalReply(entries) ? blockedEvolveProposalPath(conversationId, projectId, { dataDir, now }) : '');
+  const workspaceRoots = [
+    payload.cwd,
+    payload.workspaceRoot,
+    ...(Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [])
+  ];
+  const analysis = analyzeCurrentTurnVerification(entries, {
+    swarmWriteSummary,
+    brainConvDir,
+    proposalPath,
+    workspaceRoots
+  });
   if (!analysis.hasSubstantiveWrite || analysis.hasLiveAfterWrite) {
     return null;
   }

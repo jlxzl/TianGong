@@ -3,10 +3,12 @@
  * 不在事务中等待网络；临门核验之后即便网络超时，也无法证明宿主没有创建会话，保留当日额度。
  */
 import { randomUUID, createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import { getAntigravityRoot } from './antigravity-db.mjs';
+import { hasBlockedFinalReply, readBlockedEvolveAttachment } from './evolve-proposal-exemption.mjs';
 import { getEvolveRunsRoot, readEvolveProjectId } from './evolve-workspace.mjs';
 import { assertManagedFile } from './tiangong-home.mjs';
 import { checkDatabasePaths } from './secret-scan.mjs';
@@ -25,6 +27,8 @@ export { getEvolutionDashboard } from './evolution-scheduler-dashboard.mjs';
 const DAY = 86_400_000;
 const WEEK = 7 * DAY;
 const PREPARATION = 15 * 60_000;
+const BLOCKED_GRACE_MS = 2 * 60_000;
+const IDLE_TIMEOUT_MS = 30 * 60_000;
 const MODEL = 'gemini-4-neon-xhigh';
 const LEASE = 'evolution_schedule_lease';
 const CURSOR = 'evolution_schedule_cursor';
@@ -50,56 +54,142 @@ function write(ctx, fn) {
   return tx.skipped ? denied(tx.reason) : tx.value;
 }
 
-// 宿主可在未载入工作区协议时立即停下。只认专用项目本轮的明确终止回复，
-// 不能因暂时空闲、等待工具或未能读到结果就断言失败，也不能重发已计费的调用。
-function stoppedForMissingProtocol(ctx, row) {
+// 仅检查「天工演进」专用项目中已绑定本轮的会话状态：
+// 1) killed=1（会话已被终止）：满 1 分钟即回收，避免阻塞其余项目 24 小时
+// 2) CASCADE_RUN_STATUS_IDLE 且 not_fully_idle=0（仅采信完整 transcript_full.jsonl，防止截断误判）：
+//    - 协议未加载（原逻辑，未写入 proposals.json 且满 1 分钟）→ protocol_unavailable（暂停调度）
+//    - 明确回报 BLOCKED / 导入受阻且存在 CLI 落盘且原件指纹未变的 ::evolveImportFailed 失败回执（满 2 分钟）→ session_blocked
+//    - 仅自动回合（automatic=true）彻底空闲且无在途工具调用满 30 分钟 → session_idle_timeout（不误伤手动会话）
+// 其余情况（未匹配专用项目、仍活跃或存在子代理、转录不完整/有截断、刚发完回复未过冷静期）均维持 running，等 24 小时兜底。
+function inspectStaleRunningConversation(ctx, row) {
   let host;
   try {
-    if (!isSafeConversationId(row.conversation_id)) return false;
+    if (!isSafeConversationId(row.conversation_id)) return null;
     const project = readEvolveProjectId(ctx);
-    const name = JSON.parse(row.summary_json)?.directory?.name;
-    if (!project.ok || !project.projectId || !/^[a-z0-9_-]{1,120}$/i.test(name || '')) return false;
+    const summary = JSON.parse(row.summary_json || '{}');
+    const name = summary?.directory?.name;
+    if (!project.ok || !project.projectId || !/^[a-z0-9_-]{1,120}$/i.test(name || '')) return null;
     const runs = getEvolveRunsRoot(ctx);
-    if (assertManagedFile(runs, join(runs, name, 'proposals.json'))) return false;
+    const proposalsFile = join(runs, name, 'proposals.json');
+    const hasProposals = Boolean(assertManagedFile(runs, proposalsFile));
     const root = getAntigravityRoot(ctx.appDataDir);
     const file = join(root, 'conversation_summaries.db');
-    checkDatabasePaths(file);
-    host = new DatabaseSync(file, { readOnly: true });
-    const idle = host.prepare(`SELECT 1 FROM conversation_summaries WHERE conversation_id=? AND project_id=?
-      AND status='CASCADE_RUN_STATUS_IDLE' AND killed=0 AND not_fully_idle=0`).get(row.conversation_id, project.projectId);
-    if (!idle) return false;
-    const path = join(root, 'brain', row.conversation_id, '.system_generated', 'logs', 'transcript_full.jsonl');
-    const entries = readTranscriptEntries(root, path);
+    const hostDbExists = existsSync(file);
+    let conv;
+    try {
+      checkDatabasePaths(file);
+      host = new DatabaseSync(file, { readOnly: true });
+      host.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=250;');
+      conv = host.prepare(
+        'SELECT status, killed, not_fully_idle FROM conversation_summaries WHERE conversation_id=? AND project_id=?'
+      ).get(row.conversation_id, project.projectId);
+    } catch {
+      return hostDbExists ? { transientError: true } : null;
+    }
+    if (!conv) return null;
+    if (Number(conv.killed) === 1) {
+      return row.started_ms <= ctx.now - 60_000 ? { reason: 'session_killed', pauseSchedule: false } : null;
+    }
+    if (conv.status !== 'CASCADE_RUN_STATUS_IDLE' || Number(conv.killed) !== 0 || Number(conv.not_fully_idle) !== 0) {
+      return null;
+    }
+    const logsDir = join(root, 'brain', row.conversation_id, '.system_generated', 'logs');
+    const proof = { complete: false };
+    const entries = readTranscriptEntries(root, join(logsDir, 'transcript_full.jsonl'), proof);
+    if (!proof.complete || !entries.length) {
+      return null;
+    }
+    let lastUserIdx = -1;
+    for (let i = entries.length - 1; i >= 0; i -= 1) {
+      if (String(entries[i]?.type || '').toUpperCase() === 'USER_INPUT') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const turnEntries = lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries;
+    if (turnEntries.some(e =>
+      e?.type === 'TRANSCRIPT_GAP' ||
+      (Array.isArray(e?.truncated_fields) && e.truncated_fields.length > 0)
+    )) {
+      return null;
+    }
     const last = entries.at(-1);
     const ts = entryTsMs(last);
     const text = String(last?.content || '');
-    const matchesRun = s => Number(/\brunId\s*=\s*([0-9]+)\b/i.exec(s)?.[1]) === row.id;
-    return last?.type === 'PLANNER_RESPONSE' && !last.tool_calls?.length && !last.toolCalls?.length &&
-      ts >= row.started_ms && ts <= ctx.now - 60_000 &&
-      matchesRun(entries.find(e => e?.type === 'USER_INPUT')?.content) && matchesRun(text) &&
-      /^(?:\s|[*_#>`]|【|】)*已停止执行/.test(text) && text.includes('未加载') &&
-      text.includes('tiangong-evolve.md') && /未.{0,5}写入.{0,8}proposals\.json/.test(text) &&
-      /未.{0,4}执行.{0,8}import-proposals/.test(text);
-  } catch { return false; }
+    const calls = Array.isArray(last?.tool_calls) ? last.tool_calls
+      : (Array.isArray(last?.toolCalls) ? last.toolCalls : []);
+    const matchesRun = s => Number(/\brunId\s*=\s*([0-9]+)\b/i.exec(String(s || ''))?.[1]) === row.id;
+    if (last?.type !== 'PLANNER_RESPONSE' || ts < row.started_ms || !matchesRun(entries.find(e => e?.type === 'USER_INPUT')?.content)) {
+      return null;
+    }
+    if (!calls.length && !hasProposals && ts <= ctx.now - 60_000 && matchesRun(text) &&
+        /^(?:\s|[*_#>`]|【|】)*已停止执行/.test(text) && text.includes('未加载') &&
+        text.includes('tiangong-evolve.md') && /未.{0,5}写入.{0,8}proposals\.json/.test(text) &&
+        /未.{0,4}执行.{0,8}import-proposals/.test(text)) {
+      return { reason: 'protocol_unavailable', pauseSchedule: true };
+    }
+    const failed = readBlockedEvolveAttachment(
+      row.conversation_id,
+      project.projectId,
+      { dataDir: ctx.dataDir, now: ctx.now },
+      { expectedRunId: row.id }
+    );
+    const rawLastTs = typeof last?.ts === 'number' ? null : String(last?.created_at || last?.timestamp || '');
+    const isSecondPrecisionTs = Boolean(rawLastTs && !/\.\d+/.test(rawLastTs));
+    const minReplyTs = failed ? (isSecondPrecisionTs ? Math.floor(failed.ts / 1000) * 1000 : failed.ts) : Infinity;
+    if (!calls.length && failed && failed.ts >= row.started_ms &&
+        failed.ts <= ctx.now - BLOCKED_GRACE_MS &&
+        ts >= minReplyTs && ts <= ctx.now - BLOCKED_GRACE_MS &&
+        matchesRun(text) && hasBlockedFinalReply(entries, { requireCleanTurn: true })) {
+      return { reason: 'session_blocked', pauseSchedule: false };
+    }
+    if (summary?.automatic === true && ts <= ctx.now - IDLE_TIMEOUT_MS) {
+      const onlyUnansweredAutoQuestion = calls.length > 0 &&
+        calls.every(tc => String(tc?.name || '').trim().toLowerCase() === 'ask_question');
+      if (!calls.length || onlyUnansweredAutoQuestion) {
+        return { reason: 'session_idle_timeout', pauseSchedule: false };
+      }
+    }
+    return null;
+  } catch { return null; }
   finally { host?.close(); }
 }
 
-function expireRuns(ctx) {
+export function expireStaleEvolutionRuns(ctx, { reasonOverride = '' } = {}) {
   const expired = read(ctx, db => db.prepare(
     "SELECT id,conversation_id,started_ms,summary_json FROM evolve_runs WHERE status='running' AND model=? " +
     "AND started_ms <= CASE WHEN conversation_id='' THEN ? ELSE ? END ORDER BY id"
   ).all(MODEL, ctx.now - PREPARATION, ctx.now - 60_000));
   let stopped = false;
+  let incomplete = false;
+  const recovered = [];
   for (const row of expired) {
-    const missing = row.conversation_id && stoppedForMissingProtocol(ctx, row);
-    if (!missing && row.conversation_id && row.started_ms > ctx.now - DAY) continue;
+    const inspected = row.conversation_id ? inspectStaleRunningConversation(ctx, row) : null;
+    if (inspected?.transientError) {
+      incomplete = true;
+      // 未满 24h 时保留待重试；满 24h 仍走硬超时兜底，防止宿主库长期损坏永久锁死队列
+      if (row.started_ms > ctx.now - DAY) continue;
+    }
+    const validInspected = inspected && !inspected.transientError ? inspected : null;
+    if (!validInspected && row.conversation_id && row.started_ms > ctx.now - DAY) continue;
+    const reason = validInspected
+      ? (validInspected.pauseSchedule ? validInspected.reason : (reasonOverride || validInspected.reason))
+      : (row.conversation_id ? (reasonOverride || 'report_timeout') : (reasonOverride || 'preparation_timeout'));
     const result = failEvolutionRun({
-      dataDir: ctx.dataDir, now: ctx.now, runId: row.id,
-      reason: missing ? 'protocol_unavailable' : row.conversation_id ? 'report_timeout' : 'preparation_timeout'
+      dataDir: ctx.dataDir, now: ctx.now, runId: row.id, reason
     });
-    if (missing && result.ok) stopped = true;
+    if (result.ok) {
+      recovered.push({ runId: row.id, reason });
+      if (validInspected?.pauseSchedule) stopped = true;
+    } else {
+      incomplete = true;
+    }
   }
-  return stopped;
+  return { stopped, recovered, incomplete };
+}
+
+function expireRuns(ctx) {
+  return expireStaleEvolutionRuns(ctx).stopped;
 }
 
 function availability(db, settings, except = 0) {

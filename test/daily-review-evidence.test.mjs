@@ -19,7 +19,7 @@ import {
   verifyFileReviewCoverage
 } from '../src/core/daily-review-evidence.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
-import { evaluateSliceEvidence } from '../src/core/blueprint-evidence.mjs';
+import { collectBlueprintReceipts, evaluateSliceEvidence } from '../src/core/blueprint-evidence.mjs';
 import { matchPathToScopes } from '../src/core/blueprint.mjs';
 
 function createGitDailyReviewEnv(t) {
@@ -868,4 +868,176 @@ test('Swarm 工程终审零放宽：fast_batch_search 不得替代 Swarm reviewR
     ]
   });
   assert.equal(result.ok, false, 'Swarm 工程终审绝不得采信 fast_batch_search 作为只读证据');
+});
+
+test('P0/P1 回归：PreToolUse 改参头下的 R1 增量覆盖保留（含同 hunk 局部重读）与只读禁令文案', (t) => {
+  const env = createGitDailyReviewEnv(t);
+  const convId = 'conv-p0-inc';
+  const subId = 'sub-p0-inc';
+  const fileA = 'src/ModA.cs';
+  const fileB = 'src/ModB.cs';
+  const absA = join(env.workspaceRoot, fileA);
+  const absB = join(env.workspaceRoot, fileB);
+  mkdirSync(join(env.workspaceRoot, 'src'), { recursive: true });
+
+  // 基线各 120 行并提交
+  const baseA = Array.from({ length: 120 }, (_, i) => `// a-base-${i + 1}`);
+  const baseB = Array.from({ length: 120 }, (_, i) => `// b-base-${i + 1}`);
+  writeFileSync(absA, baseA.join('\n') + '\n', 'utf8');
+  writeFileSync(absB, baseB.join('\n') + '\n', 'utf8');
+  env.git('add', '.');
+  env.git('commit', '-m', 'add ModA and ModB');
+
+  // R1 前改动：ModA 连改 L30..L80（形成单一 51 行大 hunk），ModB 改 L50..L70（21 行）
+  const v1A = [...baseA];
+  for (let i = 29; i < 80; i += 1) v1A[i] = `// a-v1-${i + 1}`;
+  const v1B = [...baseB];
+  for (let i = 49; i < 70; i += 1) v1B[i] = `// b-v1-${i + 1}`;
+  const v1AText = v1A.join('\n') + '\n';
+  const v1BText = v1B.join('\n') + '\n';
+
+  // R1 后仅微调 ModA 的 L70（仍落在原 L30..L80 大 hunk 内，另加 >=60 行估算触发 modified_after_review -> 需 R2），ModB 完全未动
+  const v2A = [...v1A];
+  v2A[69] = '// a-v2-70-fixed';
+  const v2AText = v2A.join('\n') + '\n';
+  writeFileSync(absA, v2AText, 'utf8');
+  writeFileSync(absB, v1BText, 'utf8');
+
+  // 关键：模拟 Antigravity PreToolUse 模型路由 Hook 改参后的真实 GENERIC 前缀
+  const hookPrefix = 'A pre-tool hook changed the arguments of this tool call before it ran. Changed: Model.\n\n';
+  env.addConv(convId);
+  env.writeMainTranscript(convId, [
+    { step_index: 0, type: 'USER_INPUT', created_at: ts(1), content: '修改 ModA 与 ModB' },
+    makeToolTurn(1, 2, [
+      { name: 'edit_file', args: { Path: fileA, Target: baseA.slice(29, 80).join('\n'), Replacement: v1A.slice(29, 80).join('\n') } },
+      { name: 'edit_file', args: { Path: fileB, Target: baseB.slice(49, 70).join('\n'), Replacement: v1B.slice(49, 70).join('\n') } }
+    ]),
+    makeToolTurn(2, 10, [{
+      name: 'invoke_subagent',
+      args: { TypeName: 'research', Role: 'Incremental Reviewer', Prompt: '请独立盲审 ModA.cs 与 ModB.cs 本次全部改动与边界', Model: 'flash' }
+    }]),
+    makeGeneric(3, 11, `${hookPrefix}Created the following subagent:\n${JSON.stringify({ conversationId: subId }, null, 2)}\nThe subagent will send you a message when it has completed its task.`),
+    // R1 后仅改 ModA L70（大块重排锚点满足 >=60 行需 R2），ModB 未触碰
+    makeToolTurn(4, 30, [
+      { name: 'edit_file', args: { Path: fileA, Target: '// a-v1-70', Replacement: '// a-v2-70-fixed' } }
+    ]),
+    makeToolTurn(5, 40, [{
+      name: 'send_message',
+      args: { Recipient: subId, Message: '请针对 ModA.cs 审后改动 L70 区间做复核代码并回报' }
+    }]),
+    makeGeneric(6, 41, 'Sent message.')
+  ]);
+
+  // R1 读完 ModA L25..L90 与 ModB L45..L75；R2 仅重读 ModA L60..L85（未重读 ModB，也未重读同 hunk 上半段 ModA L30..L59）
+  env.registerReviewer(convId, subId, {
+    role: 'Incremental Reviewer',
+    entries: [
+      makeToolTurn(1, 15, [
+        { name: 'read_file', args: { Path: absA, StartLine: 25, EndLine: 90 } },
+        { name: 'read_file', args: { Path: absB, StartLine: 45, EndLine: 75 } }
+      ]),
+      makeGeneric(2, 16, makeReadLinesOutput(v1AText, 25, 90)),
+      makeGeneric(3, 17, makeReadLinesOutput(v1BText, 45, 75)),
+      makeToolTurn(4, 20, [{ name: 'send_message', args: { Recipient: convId, Message: 'R1 已审，建议修复 ModA L70' } }]),
+      makeGeneric(5, 21, 'Sent message.'),
+      makeToolTurn(6, 45, [{ name: 'read_file', args: { Path: absA, StartLine: 60, EndLine: 85 } }]),
+      makeGeneric(7, 46, makeReadLinesOutput(v2AText, 60, 85)),
+      makeToolTurn(8, 50, [{ name: 'send_message', args: { Recipient: convId, Message: 'R2 定向复核 ModA L70 通过，0/0/0' } }]),
+      makeGeneric(9, 51, 'Sent message.')
+    ]
+  });
+
+  const passRes = dispatchHookEvent('Stop', {
+    conversationId: convId,
+    workspacePaths: [env.workspaceRoot],
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+    executionNum: 0,
+    lastUserInput: '#skip-verify'
+  }, { ...env, now: Date.parse('2026-12-19T07:02:00Z') });
+  assert.deepEqual(passRes, {}, 'PreToolUse 改参头下的 R1 应被识别，未动文件与同 hunk 未改上半段免重读直接放行');
+
+  // 反向：若 R2 漏读 ModA L70（仅读 L75..L85），仍必须拦截并提示禁止审查员调用 run_command
+  env.registerReviewer(convId, subId, {
+    role: 'Incremental Reviewer',
+    entries: [
+      makeToolTurn(1, 15, [
+        { name: 'read_file', args: { Path: absA, StartLine: 25, EndLine: 90 } },
+        { name: 'read_file', args: { Path: absB, StartLine: 45, EndLine: 75 } }
+      ]),
+      makeGeneric(2, 16, makeReadLinesOutput(v1AText, 25, 90)),
+      makeGeneric(3, 17, makeReadLinesOutput(v1BText, 45, 75)),
+      makeToolTurn(4, 20, [{ name: 'send_message', args: { Recipient: convId, Message: 'R1 已审' } }]),
+      makeGeneric(5, 21, 'Sent message.'),
+      makeToolTurn(6, 45, [{ name: 'read_file', args: { Path: absA, StartLine: 75, EndLine: 85 } }]),
+      makeGeneric(7, 46, makeReadLinesOutput(v2AText, 75, 85)),
+      makeToolTurn(8, 50, [{ name: 'send_message', args: { Recipient: convId, Message: 'R2 已复核' } }]),
+      makeGeneric(9, 51, 'Sent message.')
+    ]
+  });
+  const failRes = dispatchHookEvent('Stop', {
+    conversationId: convId,
+    workspacePaths: [env.workspaceRoot],
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+    executionNum: 0,
+    lastUserInput: '#skip-verify'
+  }, { ...env, now: Date.parse('2026-12-19T07:02:10Z') });
+  assert.equal(failRes.decision, 'continue');
+  assert.match(failRes.reason, /ModA\.cs \(L70\)/);
+  assert.doesNotMatch(failRes.reason, /ModB\.cs/, '未改动的 ModB 已由 R1 覆盖，不应出现在漏审清单中');
+  assert.match(failRes.reason, /审查员严禁调用 run_command 执行 node\/脚本\/单测/);
+
+  // Major #1 反证：同回合并发写入（净 delta=0）+ 审查员 B 看到 V2 绝不可与看见 V1 的审查员 A 拼凑全文件覆盖
+  const crossVerDir = mkdtempSync(join(tmpdir(), 'tg-cross-ver-'));
+  t.after(() => rmSync(crossVerDir, { recursive: true, force: true }));
+  const v2Lines = [];
+  for (let i = 1; i <= 4; i += 1) v2Lines.push(`orig-${i}`);
+  for (let i = 1; i <= 5; i += 1) v2Lines.push(`ins-${i}`);
+  for (let i = 5; i <= 84; i += 1) v2Lines.push(`orig-${i}`);
+  // 原 L85..89 删除 5 行
+  for (let i = 90; i <= 94; i += 1) v2Lines.push(`orig-${i}`);
+  v2Lines.push('orig-95-changed');
+  for (let i = 96; i <= 100; i += 1) v2Lines.push(`orig-${i}`);
+  assert.equal(v2Lines.length, 100);
+  writeFileSync(join(crossVerDir, 'cross.cs'), v2Lines.join('\n') + '\n', 'utf8');
+  const crossCheck = verifyFileReviewCoverage({
+    workspaceRoot: crossVerDir,
+    relPath: 'cross.cs',
+    fileWrites: [
+      { turnIndex: 1, isCreate: true, opaque: false, editSpans: [] },
+      {
+        turnIndex: 5,
+        isCreate: false,
+        opaque: false,
+        editSpans: [
+          { target: 'orig-4\norig-5', replacement: 'orig-4\nins-1\nins-2\nins-3\nins-4\nins-5\norig-5' },
+          { target: 'orig-84\norig-85\norig-86\norig-87\norig-88\norig-89\norig-90', replacement: 'orig-84\norig-90' }
+        ]
+      },
+      { turnIndex: 7, isCreate: false, opaque: false, editSpans: [{ target: 'orig-95', replacement: 'orig-95-changed' }] }
+    ],
+    targetInfo: { mode: 'full_file', isNewFile: true, diskTotalLines: 100 },
+    reviewRecords: [
+      { turnIndex: 3, fullFiles: new Set(), lineRangesByFile: new Map([['cross.cs', [[1, 49], [55, 100]]]]), totalLinesByFile: new Map([['cross.cs', 100]]), deletedFiles: new Set() },
+      { turnIndex: 5, fullFiles: new Set(), lineRangesByFile: new Map([['cross.cs', [[50, 54]]]]), totalLinesByFile: new Map([['cross.cs', 100]]), deletedFiles: new Set() },
+      { turnIndex: 9, fullFiles: new Set(), lineRangesByFile: new Map([['cross.cs', [[5, 10], [84, 86], [95, 95]]]]), totalLinesByFile: new Map([['cross.cs', 100]]), deletedFiles: new Set() }
+    ]
+  });
+  assert.equal(crossCheck.verified, false, '同回合写入并发的先序审查绝不可跨版本拼凑全文件覆盖');
+
+  // 源码正文含字面 "The tool's output was truncated" 的文件被 read_file 读取时不得误判为输出截断
+  const litFile = 'src/LiteralTrunc.mjs';
+  const litAbs = join(env.workspaceRoot, litFile);
+  writeFileSync(litAbs, "export const RE = /The tool's output was truncated/;\n", 'utf8');
+  const litReceipts = collectBlueprintReceipts([
+    makeToolTurn(1, 5, [{ name: 'read_file', args: { Path: litAbs, StartLine: 1, EndLine: 1 } }]),
+    makeGeneric(2, 6, "Showing lines 1-1 of 1\n1: export const RE = /The tool's output was truncated/;")
+  ], env.workspaceRoot);
+  assert.equal(litReceipts[0].passed, true, 'read_file 正文包含截断字面量不应误判为 contentTruncated');
+  const realTruncReceipts = collectBlueprintReceipts([
+    makeToolTurn(1, 5, [{ name: 'read_file', args: { Path: litAbs, StartLine: 1, EndLine: 1 } }]),
+    makeGeneric(2, 6, "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/x.txt\n\nHere is a preview with the middle of the output truncated:\nShowing lines 1-1 of 1\n1: x")
+  ], env.workspaceRoot);
+  assert.equal(realTruncReceipts[0].passed, false, '真实宿主截断头仍必须判为 contentTruncated');
 });

@@ -20,7 +20,7 @@ import { getEvolveRunsRoot } from './evolve-workspace.mjs';
 import { redactCredentialText, redactCredentialsDeep } from './privacy-redact.mjs';
 import { requirePlainPath } from './secret-scan.mjs';
 import { updateStateKey } from './state.mjs';
-import { readManagedRecord, resolveTiangongHomeForData, unsafeMemoryPath } from './tiangong-home.mjs';
+import { digestManagedFile, readManagedRecord, resolveTiangongHomeForData, unsafeMemoryPath } from './tiangong-home.mjs';
 
 const MODEL = 'gemini-4-neon-xhigh';
 const KINDS = ['semantic', 'global', 'review', 'reconsider'];
@@ -273,21 +273,54 @@ export function validEvolutionConversationId(id) {
   return typeof id === 'string' && /^[a-z0-9_-]{1,128}$/i.test(id) && redactCredentialText(id) === id;
 }
 
+function writeStateWithRetry(key, updater, opts = {}) {
+  const stateOpts = { dataDir: opts.dataDir, now: nowMs(opts) };
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      if (updateStateKey(key, updater, stateOpts)) return true;
+    } catch {
+      // 状态文件锁短暂竞争时重试一次
+    }
+  }
+  return false;
+}
+
 export function attachEvolutionRun(opts = {}) {
   const { runId, conversationId } = opts;
-  return write(opts, db => {
+  let attached;
+  const res = write(opts, db => {
     const run = loadRun(db, runId);
     running(run);
     check(validEvolutionConversationId(conversationId) && (!run.conversation_id || run.conversation_id === conversationId) &&
       !db.prepare('SELECT 1 FROM evolve_runs WHERE conversation_id=? AND id<>?').get(conversationId, runId),
     'invalid_conversation', '每轮提炼都必须绑定独立创建的强模型会话。');
     db.prepare('UPDATE evolve_runs SET conversation_id=? WHERE id=?').run(conversationId, runId);
+    if (run.summary.projectId && run.summary.directory?.name && run.summary.directory?.identity) {
+      attached = {
+        active: true,
+        closed: false,
+        projectId: run.summary.projectId,
+        conversationId,
+        runId: run.id,
+        dir: run.summary.directory
+      };
+    }
     return { ok: true, runId };
   });
+  if (res?.ok && attached) {
+    writeStateWithRetry(attached.conversationId + '::evolveAttached', () => attached, opts);
+    writeStateWithRetry(
+      attached.conversationId + '::evolveImportFailed',
+      () => ({ active: false, cleared: true, runId: attached.runId }),
+      opts
+    );
+  }
+  return res;
 }
 
 export function failEvolutionRun(opts = {}) {
-  return write(opts, db => {
+  let closedConv = null;
+  const res = write(opts, db => {
     const run = loadRun(db, opts.runId);
     if (run.status !== 'failed') {
       running(run);
@@ -296,8 +329,24 @@ export function failEvolutionRun(opts = {}) {
       db.prepare("UPDATE evolve_runs SET status='failed', finished_ms=?, summary_json=? WHERE id=?")
         .run(nowMs(opts), JSON.stringify(summary), run.id);
     }
+    if (run.conversation_id) {
+      closedConv = { conversationId: run.conversation_id, runId: run.id };
+    }
     return { ok: true, runId: run.id };
   });
+  if (res?.ok && closedConv) {
+    writeStateWithRetry(
+      closedConv.conversationId + '::evolveAttached',
+      () => ({ active: false, closed: true, status: 'failed', runId: closedConv.runId }),
+      opts
+    );
+    writeStateWithRetry(
+      closedConv.conversationId + '::evolveImportFailed',
+      () => ({ active: false, cleared: true, runId: closedConv.runId }),
+      opts
+    );
+  }
+  return res;
 }
 
 function readResultFile(opts, dir) {
@@ -687,10 +736,58 @@ function submit(db, opts, run, record, generation) {
 }
 
 export function importEvolutionReport(opts = {}) {
+  let failedContext = null;
+  const recordImportFailure = (reason) => {
+    if (!failedContext || reason === 'run_closed' || reason === 'run_not_found') return;
+    const { conversationId, projectId, runId, dir } = failedContext;
+    // 复查数据库最新状态，防止在并发 failEvolutionRun / 另路提交成功后将已终态回合的失败回执写回 active=true
+    try {
+      const latest = read(opts, db => loadRun(db, runId));
+      if (!latest || latest.ok === false || latest.status !== 'running') return;
+    } catch {
+      return;
+    }
+    let fingerprint = failedContext.fingerprint || '';
+    if (!fingerprint) {
+      try {
+        const home = resolveTiangongHomeForData(opts);
+        const expected = join(getEvolveRunsRoot(opts), dir.name, 'proposals.json');
+        // 仅当调用方传入的 --file 确实指向本轮受管 proposals.json 且目录身份未变时才计算失败原件指纹
+        if (typeof opts.file === 'string' && opts.file && !relative(expected, resolve(opts.file)) &&
+            isDeepStrictEqual(directory(opts, dir.name), dir)) {
+          fingerprint = digestManagedFile(home, expected, { maxBytes: MAX_BYTES });
+        }
+      } catch {
+        fingerprint = '';
+      }
+    }
+    if (!fingerprint) return;
+    const payload = {
+      active: true,
+      cleared: false,
+      projectId,
+      conversationId,
+      runId,
+      dir,
+      fingerprint,
+      reason: redactCredentialText(String(reason || 'report_unavailable')).slice(0, 120)
+    };
+    writeStateWithRetry(conversationId + '::evolveImportFailed', () => payload, opts);
+  };
   try {
     const initial = read(opts, db => loadRun(db, opts.runId));
     if (initial?.ok === false) return initial;
     const dir = initial.summary.directory;
+    if (initial.status === 'running' && initial.summary.projectId && validEvolutionConversationId(initial.conversation_id) &&
+        dir?.name && dir?.identity) {
+      failedContext = {
+        conversationId: initial.conversation_id,
+        projectId: initial.summary.projectId,
+        runId: initial.id,
+        dir,
+        fingerprint: ''
+      };
+    }
     let generation;
     // 宿主读取放在写锁之外。独立会话内混用了其他档位、无法读取或损坏的记录都不能凭请求模型补齐。
     if (initial.status === 'running' && initial.summary.projectId && initial.conversation_id) {
@@ -700,21 +797,59 @@ export function importEvolutionReport(opts = {}) {
       }
     }
     const record = readResultFile(opts, dir);
+    if (failedContext) {
+      failedContext.fingerprint = record.fingerprint();
+    }
     let receipt;
+    let replayClose = null;
     const result = withExclusiveLock(() => write({ ...opts, skipIfLocked: false }, db => {
       const run = loadRun(db, opts.runId);
+      if (run.status !== 'running') failedContext = null;
       scope(isDeepStrictEqual(run.summary.directory, dir));
       const submitted = submit(db, opts, run, record, generation);
       if (run.summary.projectId && !submitted.replayed) {
         receipt = { projectId: run.summary.projectId, conversationId: run.conversation_id,
           runId: run.id, dir, fingerprint: record.fingerprint() };
+      } else if (run.summary.projectId && submitted.replayed && run.conversation_id) {
+        replayClose = { conversationId: run.conversation_id, runId: run.id };
       }
       return submitted;
     }), opts);
-    // 提交后只发摘要。Hook 不接触演进数据库，回执写入失败仍按原门禁审查。
-    if (result?.ok && receipt) updateStateKey(receipt.conversationId + '::evolveSubmitted', () => receipt, opts);
+    // 提交后只发摘要，并关闭进行中绑定与失败回执防止后续改写回退豁免。Hook 不接触演进数据库。
+    if (result?.ok) {
+      if (receipt) {
+        writeStateWithRetry(receipt.conversationId + '::evolveSubmitted', () => receipt, opts);
+        writeStateWithRetry(
+          receipt.conversationId + '::evolveAttached',
+          () => ({ active: false, closed: true, status: 'completed', runId: receipt.runId }),
+          opts
+        );
+        writeStateWithRetry(
+          receipt.conversationId + '::evolveImportFailed',
+          () => ({ active: false, cleared: true, runId: receipt.runId }),
+          opts
+        );
+      } else if (replayClose) {
+        writeStateWithRetry(
+          replayClose.conversationId + '::evolveAttached',
+          () => ({ active: false, closed: true, status: 'completed', runId: replayClose.runId }),
+          opts
+        );
+        writeStateWithRetry(
+          replayClose.conversationId + '::evolveImportFailed',
+          () => ({ active: false, cleared: true, runId: replayClose.runId }),
+          opts
+        );
+      }
+    } else if (result?.ok === false) {
+      recordImportFailure(result.reason);
+    }
     return result;
-  } catch (err) { return failure(err); }
+  } catch (err) {
+    const out = failure(err);
+    recordImportFailure(out.reason);
+    return out;
+  }
 }
 
 function reportView(row) {
@@ -758,7 +893,8 @@ function decisionView(db, original, verification = readVerificationScope(db)) {
 // 诊断包不读取整份证据、会话编号或工作区。历史 reason 可能是自由文本，只导出已知原因。
 export function recentRunDiagnostics({ dataDir } = {}) {
   const reasons = ['launch_failed', 'create_failed', 'create_unconfirmed', 'attach_failed', 'protocol_unavailable',
-    'preparation_timeout', 'report_timeout', 'low_quota', 'auto_paused', 'host_busy', 'evidence_changed'];
+    'preparation_timeout', 'report_timeout', 'session_killed', 'session_blocked', 'session_idle_timeout',
+    'legacy_stale_run_recovered', 'low_quota', 'auto_paused', 'host_busy', 'evidence_changed'];
   const result = read({ dataDir }, db => db?.prepare(`
     SELECT id, kind, status, started_ms, conversation_id <> '' AS bound,
       json_extract(summary_json, '$.agentApi') AS agentApi,

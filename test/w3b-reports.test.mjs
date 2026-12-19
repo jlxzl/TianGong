@@ -1,3 +1,4 @@
+import './helpers/isolate-tiangong-home.mjs';
 import assert from 'node:assert/strict';
 import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';

@@ -944,8 +944,11 @@ function tryIncrementalVerification({
     const postWrites = fileWrites.filter((w) => w.turnIndex >= splitTurn);
     if (preWrites.length === 0 || postWrites.length === 0) continue;
 
-    // 同一波并行的先序审查（turnIndex === splitTurn 且晚于全部 preWrites）
-    const r1List = priorReviews.filter((r) => r.turnIndex === splitTurn);
+    // 仅合并严格夹在 preWrites 之后与 postWrites 之间、确定观察到同一静止审前版本的先序审查（禁止同回合跨版本拼凑）
+    const lastPreWriteTurn = preWrites[preWrites.length - 1].turnIndex;
+    const firstPostWriteTurn = postWrites[0].turnIndex;
+    const r1List = priorReviews.filter((r) => r.turnIndex > lastPreWriteTurn && r.turnIndex < firstPostWriteTurn);
+    if (r1List.length === 0) continue;
     const r1Full = r1List.some((r) => r.fullFiles.has(key));
     const r1Ranges = mergeLineRanges(r1List.flatMap((r) => r.lineRangesByFile.get(key) || []));
     const r1Totals = [...new Set(r1List.map((r) => r.totalLinesByFile.get(key)).filter((n) => Number.isInteger(n) && n > 0))];
@@ -970,25 +973,28 @@ function tryIncrementalVerification({
       return { verified: true };
     }
 
-    // 情况 2：已跟踪修改文件，R1 未全文件通读但覆盖了全部未再改动的旧 hunk（须全部审后编辑唯一锚定才能反推旧行号）
+    // 情况 2：已跟踪修改文件，R1 未全文件通读但覆盖了全部未被 R2 重读且未再改动的旧 hunk 子段（须全部审后编辑唯一锚定才能反推旧行号）
     if (targetInfo?.mode === 'hunks' && Array.isArray(targetInfo.hunks) && located.allUniquelyAnchored) {
       const uncovered = [];
       for (const hunk of targetInfo.hunks) {
-        if (findUncoveredRanges([hunk], postLastRanges).length === 0) continue;
-        // 与审后编辑重叠的 hunk 必须由 R2 覆盖，不可借 R1
-        if (located.anchoredEdits.some((ed) => rangesOverlap(hunk, [ed.start, ed.end]))) {
-          uncovered.push(hunk);
-          continue;
-        }
-        // 反推至 R1 时刻的精确旧行号：减去严格位于 hunk 上方的审后编辑净行数变化
-        let deltaAbove = 0;
-        for (const ed of located.anchoredEdits) {
-          if (ed.end < hunk[0]) deltaAbove += ed.delta;
-        }
-        const oldStart = hunk[0] - deltaAbove;
-        const oldEnd = hunk[1] - deltaAbove;
-        if (oldStart < 1 || oldEnd > oldTotal || findUncoveredRanges([[oldStart, oldEnd]], r1Ranges).length > 0) {
-          uncovered.push(hunk);
+        const notInR2 = findUncoveredRanges([hunk], postLastRanges);
+        if (notInR2.length === 0) continue;
+        for (const part of notInR2) {
+          // 防御不变量：审后编辑区间已由 postMissing === 0 保证被 R2 覆尽，若仍重叠则拒绝借 R1
+          if (located.anchoredEdits.some((ed) => rangesOverlap(part, [ed.start, ed.end]))) {
+            uncovered.push(part);
+            continue;
+          }
+          // 反推至 R1 时刻的精确旧行号：减去严格位于 part 上方的审后编辑净行数变化
+          let deltaAbove = 0;
+          for (const ed of located.anchoredEdits) {
+            if (ed.end < part[0]) deltaAbove += ed.delta;
+          }
+          const oldStart = part[0] - deltaAbove;
+          const oldEnd = part[1] - deltaAbove;
+          if (oldStart < 1 || oldEnd > oldTotal || findUncoveredRanges([[oldStart, oldEnd]], r1Ranges).length > 0) {
+            uncovered.push(part);
+          }
         }
       }
       if (uncovered.length === 0) return { verified: true };

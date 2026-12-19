@@ -63,7 +63,11 @@ const failures: Record<string, string> = {
   quota_unknown: '无法核实可用配额', auto_paused: '自动提炼条件已变化', disabled: '自动提炼已关闭',
   insufficient_evidence: '原始证据已变化或不足，无法定点重审', already_reconsidered: '已发起定点重审',
   exclusive_lock: '演进库正在维护', inbox_full: '收件箱已满', report_timeout: '等待报告超时',
-  preparation_timeout: '准备时间过长，已停止等待'
+  preparation_timeout: '准备时间过长，已停止等待',
+  session_killed: '提炼会话已被手动终止，未提交任何提案',
+  session_blocked: '提炼会话因导入受阻已停止，未提交任何提案',
+  session_idle_timeout: '提炼会话长时间空闲未提交，已自动释放队列',
+  legacy_stale_run_recovered: '已自动回收旧版本遗留的停滞提炼回合'
 };
 const kindLabel = (k: string) => kinds[k] || k;
 const reason = (key = '') => failures[key] || key || '暂无详情';

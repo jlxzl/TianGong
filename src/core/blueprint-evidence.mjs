@@ -224,13 +224,14 @@ function unverifiedReviewTools(member, verified) {
 // 统计可以接受不带身份的成功回执；恢复与验收必须能核到原始会话号。
 export function swarmCreation(entry, name) {
   if (entry?.type !== 'GENERIC' || entry.status !== 'DONE' || entry.truncated_fields?.length ||
-      classifyToolResult(entry) !== 'completed' || /The tool's output was truncated/.test(entry.content)) return null;
+      classifyToolResult(entry) !== 'completed') return null;
+  const header = resultHeader(entry.content);
+  if (header.truncated) return null;
   const data = entry.structuredContent ?? entry.structured_content;
   if (data?.ok === true) return !data.name || data.name === name ? data : null;
   if (!name) return null;
   try {
-    const body = resultHeader(entry.content).body.replace(/^A pre-tool hook changed the arguments of this tool call before it ran\. Changed: [\w, ]+\.\r?\n\r?\n/, '');
-    const result = JSON.parse(body);
+    const result = JSON.parse(header.body);
     return result?.status === 'added' && result.name === name && isSafeConversationId(result.conversation_id) ? result : null;
   } catch { return null; }
 }
@@ -320,7 +321,7 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
       if (tracked) {
         const cls = classifyToolResult(entry.hostEnvelope ? { ...entry, content: taskBody(resultHeader(entry.content).body) } : entry, { command: true });
         const explicitCode = entry.exit_code ?? entry.exitCode ?? commandExitCode(header.body);
-        const isTruncated = Boolean(entry.truncated_fields?.includes('content') || /The tool's output was truncated/.test(entry.content || ''));
+        const isTruncated = Boolean(entry.truncated_fields?.includes('content') || header.truncated);
         const passed = cls === 'completed' && explicitCode === 0 && !isTruncated;
         out.push({
           name: 'run_command',
@@ -366,7 +367,7 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
     const cls = classifyToolResult(entry, { command });
     const range = lowerName === 'read_file' && /^Showing lines (\d+)-(\d+) of (\d+)\b/.exec(header.body);
     const explicitExit = entry.exit_code ?? entry.exitCode ?? (command ? commandExitCode(header.body) : null);
-    const contentTruncated = Boolean(entry.truncated_fields?.includes('content') || /The tool's output was truncated/.test(entry.content || ''));
+    const contentTruncated = Boolean(entry.truncated_fields?.includes('content') || header.truncated);
     const partialRange = lowerName === 'read_file' && !range && entry.status === 'DONE' && cls === 'completed' && !contentTruncated
       ? parsePartialReadDeliveredRange(rawResultBody(entry.content), args)
       : null;
