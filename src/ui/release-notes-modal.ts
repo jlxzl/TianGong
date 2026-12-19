@@ -3,7 +3,7 @@
  * - 严格遵循原生 <dialog> showModal()、closedby="any"（附非原生轻触退回）、overscroll-behavior: contain
  * - 同时服务两类场景：
  *   1) whats-new：静默/手动/外部更新完成后直接在 Antigravity 主窗口顶层弹出，关闭时标记已读
- *   2) history：从面板「系统与关于 › 更新说明」或顶栏版本号随时查阅近期版本完整记录
+ *   2) history：从面板「系统与关于 › 更新说明」随时查阅近期版本完整记录
  */
 
 export interface ReleaseNotesEntry {

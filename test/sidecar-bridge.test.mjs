@@ -2817,20 +2817,26 @@ test('release-notes-modal & bridge: 更新后主窗口自动弹出、多版本�
         rnDlg.close = origClose;
       }
 
-      // 6. Minor-3 回归：弹窗打开期间按 Escape 不得误关底层 fallbackOverlay；顶栏 #header-version 点击按有无新版分流
+      // 6. Minor-3 回归：顶栏 #header-version 无论有无新版均直跳设置 › 系统与关于；关于页点击「更新说明」打开浮层期间按 Escape 不得误关底层 fallbackOverlay
       assert.ok(dom.body.querySelector('[data-tiangong-root="panel-overlay"]'), '此时面板覆层应保持打开');
       const headerVerBtn = overlay.shadowRoot.getElementById('header-version');
       assert.ok(headerVerBtn);
-      // 6a. 无待装新版时点击顶栏版本号 -> 直接打开更新说明浮层
+      // 6a. 无待装新版时点击顶栏版本号 -> 直接跳转设置 › 系统与关于，不自动弹出更新说明浮层
       for (const fn of headerVerBtn.listeners.get('click') || []) fn({});
+      assert.equal(modalShadow.querySelector('dialog').open, false, '无待装新版时点击顶栏版本号应直跳系统与关于而非直接弹更新说明');
+      assert.equal(overlay.shadowRoot.getElementById('tab-settings').getAttribute('aria-selected'), 'true');
+      assert.equal(overlay.shadowRoot.getElementById('sec-settings-about').hasAttribute('hidden'), false);
+      // 在系统与关于页点击「更新说明」可打开历史记录浮层，且弹窗打开期间按 Escape 不得误关底层 panel-overlay
+      for (const fn of viewChangelogBtn.listeners.get('click') || []) fn({});
       await waitFor(() => modalShadow.querySelector('dialog').open);
-      // 按 Escape 不得关闭底层 panel-overlay
       for (const fn of dom.winListeners.get('keydown') || []) fn({ key: 'Escape' });
       assert.ok(dom.body.querySelector('[data-tiangong-root="panel-overlay"]'), '更新说明浮层打开时按 Escape 不得误关底层面板覆层');
       for (const fn of modalShadow.querySelector('.tg-rn-btn-primary').listeners.get('click') || []) fn({});
       assert.equal(modalShadow.querySelector('dialog').open, false);
 
-      // 6b. 有待装新版时点击顶栏版本号 -> 跳转设置 › 系统与关于，不打开更新说明浮层
+      // 6b. 切回用量洞察并收到待装新版广播后，点击顶栏版本号同样直跳设置 › 系统与关于且不弹历史说明
+      for (const fn of overlay.shadowRoot.getElementById('tab-insights').listeners.get('click') || []) fn({});
+      assert.equal(overlay.shadowRoot.getElementById('tab-insights').getAttribute('aria-selected'), 'true');
       for (const fn of eventListeners) {
         fn('update-state-changed', {
           updateState: {

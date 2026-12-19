@@ -481,7 +481,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.1.3';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.1.4';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -692,13 +692,15 @@ let pendingSaveChain: Promise<void> = Promise.resolve();
 let stateEpoch = 0;
 let isRendering = false;
 
+type SettingsSectionId = 'ui' | 'services' | 'orchestration' | 'guards' | 'evolution' | 'about';
 const VALID_TABS = new Set(['insights', 'dev-servers', 'guard', 'evolution', 'services', 'settings']);
-const VALID_SETTINGS_SECTIONS = new Set(['ui', 'services', 'agent', 'about']);
+const VALID_SETTINGS_SECTIONS = new Set<SettingsSectionId>(['ui', 'services', 'orchestration', 'guards', 'evolution', 'about']);
 let isAppConnected = false;
 let currentActiveTab = 'insights';
 let currentInsightsSubtab: 'overview' | 'quota' | 'search' = 'overview';
 let currentGuardSubtab: 'audit' | 'capabilities' = 'audit';
-let currentSettingsSection: 'ui' | 'services' | 'agent' | 'about' = 'ui';
+let currentSettingsSection: SettingsSectionId = 'ui';
+const currentSettingsSubtabs = new Map<SettingsSectionId, string>();
 let insightsView: InsightsOverviewViewHandle | null = null;
 let sessionSearchView: SessionSearchViewHandle | null = null;
 let evolutionView: EvolutionViewController | null = null;
@@ -1459,9 +1461,19 @@ function getSavedModalShortcut(): string {
   return sanitizeModalShortcut(currentSettings?.modules?.insights?.contextModalShortcut, DEFAULT_MODAL_SHORTCUT);
 }
 
-function openSettingsSection(section: 'ui' | 'services' | 'agent' | 'about') {
+function openSettingsSection(section: SettingsSectionId, subtab?: string) {
   selectTab('settings');
-  selectSettingsSection(section);
+  selectSettingsSection(section, subtab);
+  if (section === 'about') {
+    const aboutEl = shadowRoot.getElementById('sec-settings-about');
+    if (aboutEl && typeof aboutEl.scrollIntoView === 'function') {
+      try {
+        aboutEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      } catch {
+        aboutEl.scrollIntoView();
+      }
+    }
+  }
 }
 
 function openInsightsSettingsSection() {
@@ -1560,7 +1572,7 @@ function ensureEvolutionMounted() {
     onStatus: setStatus,
     onOpenSettingsSection: openSettingsSection,
     onOpenEvolutionSettings: () => {
-      openSettingsSection('agent');
+      openSettingsSection('evolution');
       shadowRoot.getElementById('evo-auto-enabled')?.focus();
     },
     onNavigateConversation: options.onNavigateConversation
@@ -2025,10 +2037,11 @@ function applySettingsSearchFilter(rawQuery: string) {
   if (!qLower) {
     if (emptyBox) emptyBox.setAttribute('hidden', '');
     for (const g of groups) {
-      for (const el of Array.from(g.querySelectorAll('fieldset, .field-row, .field-col, .about-row, .module-banner')) as HTMLElement[]) {
+      for (const el of Array.from(g.querySelectorAll('fieldset, .field-row, .field-col, .about-row, .module-banner, .settings-subbar')) as HTMLElement[]) {
         el.removeAttribute('hidden');
       }
     }
+    syncDisabledAreasFromForm();
     selectSettingsSection(currentSettingsSection);
     return;
   }
@@ -2036,6 +2049,13 @@ function applySettingsSearchFilter(rawQuery: string) {
   let matchedGroups = 0;
   for (const g of groups) {
     let groupMatched = false;
+
+    for (const bar of Array.from(g.querySelectorAll('.settings-subbar')) as HTMLElement[]) {
+      bar.setAttribute('hidden', '');
+    }
+    for (const notice of Array.from(g.querySelectorAll('[data-qg-disabled-notice="true"]')) as HTMLElement[]) {
+      notice.setAttribute('hidden', '');
+    }
 
     const banners = Array.from(g.querySelectorAll('.module-banner')) as HTMLElement[];
     for (const banner of banners) {
@@ -2051,10 +2071,19 @@ function applySettingsSearchFilter(rawQuery: string) {
     for (const fs of fieldsets) {
       const legendEl = fs.querySelector('legend') as HTMLElement | null;
       const legendHit = Boolean(legendEl && (legendEl.textContent || '').toLowerCase().includes(qLower));
+      const nestedBanners = Array.from(fs.querySelectorAll('.module-banner')) as HTMLElement[];
+      let nestedBannerMatched = false;
+      for (const nb of nestedBanners) {
+        if (legendHit) {
+          nb.removeAttribute('hidden');
+        } else if (!nb.hasAttribute('hidden')) {
+          nestedBannerMatched = true;
+        }
+      }
       const leafItems = Array.from(fs.querySelectorAll('.field-row, .field-col')) as HTMLElement[];
-      let fsMatched = legendHit;
+      let fsMatched = legendHit || nestedBannerMatched;
       if (leafItems.length === 0) {
-        fsMatched = legendHit || getFieldSearchText(fs).includes(qLower);
+        fsMatched = fsMatched || getFieldSearchText(fs).includes(qLower);
       } else {
         for (const item of leafItems) {
           const itemHit = legendHit || getFieldSearchText(item).includes(qLower);
@@ -2070,6 +2099,12 @@ function applySettingsSearchFilter(rawQuery: string) {
       }
       fs.toggleAttribute('hidden', !fsMatched);
       if (fsMatched) groupMatched = true;
+    }
+
+    const subpanels = Array.from(g.querySelectorAll('.settings-subpanel')) as HTMLElement[];
+    for (const subpanel of subpanels) {
+      const subMatched = Array.from(subpanel.querySelectorAll('fieldset')).some((fs) => !fs.hasAttribute('hidden'));
+      subpanel.toggleAttribute('hidden', !subMatched);
     }
 
     const aboutRows = Array.from(g.querySelectorAll('.about-row')) as HTMLElement[];
@@ -2141,10 +2176,7 @@ function renderSettings(settings: any) {
     ($('qg-enabled') as HTMLInputElement).checked = Boolean(qg.enabled);
 
     // 视觉上反馈各模块启用态（不禁用交互以便随时切换）
-    shadowRoot.getElementById('quota-guard-fields-area')?.classList.toggle(
-      'is-disabled-area',
-      !settings.enabled || !qg.enabled
-    );
+    syncQuotaGuardDisabledVisual(Boolean(settings.enabled), Boolean(qg.enabled));
 
     ($('quota-enabled') as HTMLInputElement).checked = Boolean(qg.quota.enabled);
     ($('block-3p') as HTMLInputElement).checked = Boolean(qg.quota.blockThirdPartyPool);
@@ -2415,7 +2447,7 @@ function renderUpdateState(updateState: any, fallbackVersion = '', notifyHost = 
     headerVer.classList.toggle('is-update-available', hasUpdate);
     headerVer.title = hasUpdate
       ? `发现新版本 v${updateState.latestVersion}，点击前往「设置 › 系统与关于」更新`
-      : '点击查看近期版本更新说明';
+      : '点击前往「设置 › 系统与关于」检查更新或查看更新说明';
   }
 
   const btn = $('btn-update-action') as HTMLButtonElement;
@@ -2820,9 +2852,9 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
         currentSettings = sc.settings;
         const autoEvolve = $('evo-auto-enabled') as HTMLInputElement;
         if (!autoEvolve.disabled) autoEvolve.checked = sc.settings.modules.quotaGuard.evolution?.autoEvolveEnabled !== false;
-        shadowRoot.getElementById('quota-guard-fields-area')?.classList.toggle(
-          'is-disabled-area',
-          !sc.settings.enabled || !sc.settings.modules.quotaGuard.enabled
+        syncQuotaGuardDisabledVisual(
+          Boolean(sc.settings.enabled),
+          Boolean(sc.settings.modules.quotaGuard.enabled)
         );
         shadowRoot.getElementById('ui-craft-fields-area')?.classList.toggle(
           'is-disabled-area',
@@ -3250,12 +3282,56 @@ const guardSubtabs = [
   { id: 'capabilities' as const, btn: $('subtab-guard-capabilities'), panel: $('subpanel-guard-capabilities') }
 ];
 
-const settingsSections = [
-  { id: 'ui' as const, btn: $('snav-ui'), panel: $('sec-settings-ui') },
-  { id: 'services' as const, btn: $('snav-services'), panel: $('sec-settings-services') },
-  { id: 'agent' as const, btn: $('snav-agent'), panel: $('sec-settings-agent') },
-  { id: 'about' as const, btn: $('snav-about'), panel: $('sec-settings-about') }
+interface SettingsSubtabEntry {
+  id: string;
+  btn: HTMLButtonElement;
+  panel: HTMLElement;
+}
+
+const settingsSections: Array<{ id: SettingsSectionId; btn: HTMLElement; panel: HTMLElement }> = [
+  { id: 'ui', btn: $('snav-ui'), panel: $('sec-settings-ui') },
+  { id: 'services', btn: $('snav-services'), panel: $('sec-settings-services') },
+  { id: 'orchestration', btn: $('snav-orchestration'), panel: $('sec-settings-orchestration') },
+  { id: 'guards', btn: $('snav-guards'), panel: $('sec-settings-guards') },
+  { id: 'evolution', btn: $('snav-evolution'), panel: $('sec-settings-evolution') },
+  { id: 'about', btn: $('snav-about'), panel: $('sec-settings-about') }
 ];
+
+const settingsSubtabGroups = new Map<SettingsSectionId, SettingsSubtabEntry[]>();
+for (const section of settingsSections) {
+  const tablist = section.panel.querySelector('[data-settings-subtabs]') as HTMLElement | null;
+  if (!tablist) continue;
+  const entries: SettingsSubtabEntry[] = [];
+  for (const btn of Array.from(tablist.querySelectorAll('[data-settings-subtab]')) as HTMLButtonElement[]) {
+    const subId = btn.getAttribute('data-settings-subtab') || '';
+    if (!subId) continue;
+    const panel = section.panel.querySelector(`[data-settings-subpanel="${subId}"]`) as HTMLElement | null;
+    if (!panel) continue;
+    entries.push({ id: subId, btn, panel });
+  }
+  if (entries.length > 0) {
+    settingsSubtabGroups.set(section.id, entries);
+    currentSettingsSubtabs.set(section.id, entries[0].id);
+  }
+}
+
+function selectSettingsSubtab(section: SettingsSectionId, targetSubtab?: string) {
+  const entries = settingsSubtabGroups.get(section);
+  if (!entries || entries.length === 0) return;
+  const fallbackId = currentSettingsSubtabs.get(section) || entries[0].id;
+  const nextId = targetSubtab && entries.some((e) => e.id === targetSubtab) ? targetSubtab : fallbackId;
+  currentSettingsSubtabs.set(section, nextId);
+  for (const item of entries) {
+    const active = item.id === nextId;
+    item.btn.setAttribute('aria-selected', String(active));
+    item.btn.setAttribute('tabindex', active ? '0' : '-1');
+    if (active) {
+      item.panel.removeAttribute('hidden');
+    } else {
+      item.panel.setAttribute('hidden', '');
+    }
+  }
+}
 
 function selectInsightsSubtab(target: 'overview' | 'quota' | 'search') {
   currentInsightsSubtab = target;
@@ -3300,23 +3376,38 @@ function selectGuardSubtab(target: 'audit' | 'capabilities', opts: { skipRefresh
   }
 }
 
-function selectSettingsSection(target: 'ui' | 'services' | 'agent' | 'about') {
+function selectSettingsSection(target: SettingsSectionId, subtab?: string) {
   if (!VALID_SETTINGS_SECTIONS.has(target)) return;
+  currentSettingsSection = target;
+  if (subtab) {
+    const entries = settingsSubtabGroups.get(target);
+    if (entries && entries.some((e) => e.id === subtab)) {
+      currentSettingsSubtabs.set(target, subtab);
+    }
+  }
   if (currentSettingsSearch.trim()) {
     clearSettingsSearch({ focusInput: false });
+    return;
   }
-  currentSettingsSection = target;
   for (const item of settingsSections) {
     const active = item.id === target;
     item.btn.classList.toggle('is-active', active);
     if (active) {
       item.btn.setAttribute('aria-current', 'true');
       item.panel.removeAttribute('hidden');
+      if (typeof item.btn.scrollIntoView === 'function') {
+        try {
+          item.btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        } catch {
+          item.btn.scrollIntoView();
+        }
+      }
     } else {
       item.btn.removeAttribute('aria-current');
       item.panel.setAttribute('hidden', '');
     }
   }
+  selectSettingsSubtab(target, subtab);
 }
 
 function stopDevServersPolling() {
@@ -3342,9 +3433,9 @@ function startActiveRuntimePolling() {
   }, 4000);
 }
 
-function normalizeLegacyTabId(raw: string): { tabId: string; settingsSection?: 'agent'; guardSubtab?: 'audit' } | null {
+function normalizeLegacyTabId(raw: string): { tabId: string; settingsSection?: 'orchestration'; guardSubtab?: 'audit' } | null {
   if (VALID_TABS.has(raw)) return { tabId: raw };
-  if (raw === 'quota-guard') return { tabId: 'settings', settingsSection: 'agent' };
+  if (raw === 'quota-guard') return { tabId: 'settings', settingsSection: 'orchestration' };
   if (raw === 'events') return { tabId: 'guard', guardSubtab: 'audit' };
   return null;
 }
@@ -3487,6 +3578,35 @@ for (let i = 0; i < guardSubtabs.length; i++) {
 
 for (const item of settingsSections) {
   item.btn.addEventListener('click', () => selectSettingsSection(item.id));
+}
+
+for (const [sectionId, entries] of settingsSubtabGroups.entries()) {
+  for (let i = 0; i < entries.length; i++) {
+    const item = entries[i];
+    item.btn.addEventListener('click', () => selectSettingsSubtab(sectionId, item.id));
+    item.btn.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
+        e.preventDefault();
+        let nextIdx = i;
+        if (e.key === 'ArrowRight') nextIdx = (i + 1) % entries.length;
+        else if (e.key === 'ArrowLeft') nextIdx = (i - 1 + entries.length) % entries.length;
+        else if (e.key === 'Home') nextIdx = 0;
+        else if (e.key === 'End') nextIdx = entries.length - 1;
+        selectSettingsSubtab(sectionId, entries[nextIdx].id);
+        entries[nextIdx].btn.focus();
+      }
+    });
+  }
+}
+
+for (const btn of Array.from(shadowRoot.querySelectorAll('[data-action="enable-qg"]')) as HTMLButtonElement[]) {
+  btn.addEventListener('click', () => {
+    const qgEl = shadowRoot.getElementById('qg-enabled') as HTMLInputElement | null;
+    if (!qgEl) return;
+    qgEl.checked = true;
+    syncDisabledAreasFromForm();
+    scheduleSave(0);
+  });
 }
 
 const onVisibilityChange = () => {
@@ -3683,6 +3803,17 @@ function bindSettingsFormEvents(formEl: HTMLElement) {
   });
 }
 
+function syncQuotaGuardDisabledVisual(globalOn: boolean, qgOn: boolean) {
+  const qgDisabled = !globalOn || !qgOn;
+  for (const el of Array.from(shadowRoot.querySelectorAll('[data-qg-controlled="true"]')) as HTMLElement[]) {
+    el.classList.toggle('is-disabled-area', qgDisabled);
+  }
+  const showNotice = globalOn && !qgOn && !currentSettingsSearch.trim();
+  for (const notice of Array.from(shadowRoot.querySelectorAll('[data-qg-disabled-notice="true"]')) as HTMLElement[]) {
+    notice.toggleAttribute('hidden', !showNotice);
+  }
+}
+
 function syncDisabledAreasFromForm() {
   const globalOn = Boolean((shadowRoot.getElementById('global-enabled') as HTMLInputElement | null)?.checked ?? true);
   const qgOn = Boolean((shadowRoot.getElementById('qg-enabled') as HTMLInputElement | null)?.checked ?? true);
@@ -3690,7 +3821,7 @@ function syncDisabledAreasFromForm() {
   const s3dOn = Boolean((shadowRoot.getElementById('sculta-3d-enabled') as HTMLInputElement | null)?.checked ?? true);
   const rhOn = Boolean((shadowRoot.getElementById('repo-hygiene-enabled') as HTMLInputElement | null)?.checked ?? true);
   const dsOn = Boolean((shadowRoot.getElementById('ds-enabled') as HTMLInputElement | null)?.checked ?? true);
-  shadowRoot.getElementById('quota-guard-fields-area')?.classList.toggle('is-disabled-area', !globalOn || !qgOn);
+  syncQuotaGuardDisabledVisual(globalOn, qgOn);
   shadowRoot.getElementById('ui-craft-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !ucOn);
   shadowRoot.getElementById('sculta-3d-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !s3dOn);
   shadowRoot.getElementById('repo-hygiene-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !rhOn);
@@ -5620,21 +5751,7 @@ function openReleaseNotesModal(opts: OpenReleaseNotesOptions = {}) {
 }
 
 $('header-version').addEventListener('click', () => {
-  const st = currentUpdateState?.status || 'idle';
-  const shouldOpenAbout =
-    (st === 'available' && Boolean(currentUpdateState?.latestVersion)) ||
-    st === 'failed' ||
-    st === 'rolled-back' ||
-    st === 'rate-limited' ||
-    st === 'checking' ||
-    st === 'downloading' ||
-    st === 'verifying' ||
-    st === 'installing';
-  if (shouldOpenAbout) {
-    openSettingsSection('about');
-    return;
-  }
-  openReleaseNotesModal({ mode: 'history' });
+  openSettingsSection('about');
 });
 $('btn-view-changelog').addEventListener('click', () => {
   openReleaseNotesModal({ mode: 'history' });
@@ -5646,7 +5763,7 @@ $('btn-ds-goto-settings').addEventListener('click', () => {
   openSettingsSection('services');
 });
 $('btn-guard-goto-settings').addEventListener('click', () => {
-  openSettingsSection('agent');
+  openSettingsSection('orchestration');
 });
 $('btn-services-goto-settings').addEventListener('click', () => {
   openSettingsSection('services');

@@ -1320,10 +1320,16 @@ dialog:focus-visible {
   color: var(--text-secondary);
   cursor: pointer;
   white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
 .subtab-btn:hover {
   color: var(--text-primary);
+}
+
+.subtab-btn:focus-visible {
+  outline: 3px solid var(--ring);
+  outline-offset: 2px;
 }
 
 .subtab-btn[aria-selected="true"] {
@@ -2795,6 +2801,45 @@ dialog::backdrop {
   margin: 0;
 }
 
+.settings-subbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  min-inline-size: 0;
+}
+
+.settings-subbar .subtab-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.settings-subbar[hidden],
+.settings-subpanel[hidden],
+.settings-dep-notice[hidden],
+.module-banner[hidden],
+fieldset.card[hidden],
+.field-row[hidden],
+.field-col[hidden],
+.about-row[hidden] {
+  display: none;
+}
+
+.settings-dep-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.58rem 0.8rem;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--warning) 42%, var(--border-primary));
+  background: color-mix(in srgb, var(--warning) 10%, var(--bg-secondary));
+}
+
 .compact-banner {
   padding: 0.6rem 0.8rem;
 }
@@ -2814,6 +2859,8 @@ dialog::backdrop {
     position: static;
     flex-direction: row;
     overflow-x: auto;
+    padding-block-end: 0.55rem;
+    scroll-padding-inline: 0.45rem;
   }
 
   .settings-nav-btn {

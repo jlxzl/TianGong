@@ -46,7 +46,7 @@ export interface EvolutionViewOptions {
   getRoot?: () => Document | ShadowRoot;
   onPendingCountChange?: (pendingCount: number) => void;
   onStatus?: (text: string, isError?: boolean) => void;
-  onOpenSettingsSection?: (section: 'ui' | 'services' | 'agent' | 'about') => void;
+  onOpenSettingsSection?: (section: 'ui' | 'services' | 'orchestration' | 'guards' | 'evolution' | 'about') => void;
   onNavigateConversation?: (conversationId: string) => void;
   onOpenEvolutionSettings?: () => void;
 }

@@ -900,17 +900,26 @@ test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、
   assert.ok(fsRepoHygiene, '模板缺少 #fs-repo-hygiene 设置卡片');
   const fsSculta3d = findAstNodeById(panelTemplateAst, 'fs-sculta-3d');
   assert.ok(fsSculta3d, '模板缺少 #fs-sculta-3d 设置卡片');
-  const qgFieldsArea = findAstNodeById(panelTemplateAst, 'quota-guard-fields-area');
-  const qgCardIds = (qgFieldsArea?.[2] || []).filter((n) => Array.isArray(n) && n[1]?.id).map((n) => n[1].id);
-  const dailyIdx = qgCardIds.indexOf('fs-daily-review');
-  const uiCraftIdx = qgCardIds.indexOf('fs-ui-craft');
-  const repoHygieneIdx = qgCardIds.indexOf('fs-repo-hygiene');
-  const scultaIdx = qgCardIds.indexOf('fs-sculta-3d');
-  const workflowIdx = qgCardIds.indexOf('fs-workflow');
-  assert.ok(
-    dailyIdx >= 0 && uiCraftIdx === dailyIdx + 1 && repoHygieneIdx === uiCraftIdx + 1 && scultaIdx === repoHygieneIdx + 1 && workflowIdx === scultaIdx + 1,
-    '#fs-ui-craft、#fs-repo-hygiene 与 #fs-sculta-3d 必须依次紧邻于 #fs-daily-review 后、#fs-workflow 前'
-  );
+
+  const collectDirectFieldsetIds = (containerNode) =>
+    (containerNode?.[2] || []).filter((n) => Array.isArray(n) && n[0]?.toLowerCase() === 'fieldset' && n[1]?.id).map((n) => n[1].id);
+  const subQuotaCache = findAstNodeById(panelTemplateAst, 'settings-subpanel-orchestration-quota-cache');
+  const subRoutingSwarm = findAstNodeById(panelTemplateAst, 'settings-subpanel-orchestration-routing-swarm');
+  const subQualitySafety = findAstNodeById(panelTemplateAst, 'settings-subpanel-guards-quality-safety');
+  const subSkills = findAstNodeById(panelTemplateAst, 'settings-subpanel-guards-skills');
+  assert.deepEqual(collectDirectFieldsetIds(subQuotaCache), ['fs-quota', 'fs-cache']);
+  assert.deepEqual(collectDirectFieldsetIds(subRoutingSwarm), ['fs-routing', 'fs-workflow', 'fs-session-relay']);
+  assert.deepEqual(collectDirectFieldsetIds(subQualitySafety), ['fs-daily-review', 'fs-live-verification', 'fs-safety-fence', 'fs-repo-hygiene']);
+  assert.deepEqual(collectDirectFieldsetIds(subSkills), ['fs-ui-craft', 'fs-sculta-3d']);
+  assert.equal(findAstNodeById(panelTemplateAst, 'fs-evolution')?.[1]?.['data-qg-controlled'], 'true');
+  assert.equal(findAstNodeById(panelTemplateAst, 'fs-project-policy')?.[1]?.['data-qg-controlled'], undefined);
+  assert.equal(findAstNodeById(panelTemplateAst, 'fs-agent-mcp')?.[1]?.['data-qg-controlled'], undefined);
+  assert.ok(findAstNodeById(findAstNodeById(panelTemplateAst, 'sec-settings-services')?.[2] || [], 'fs-agent-mcp'), '#fs-agent-mcp 应归入后台服务与托管分组');
+  assert.ok(findAstNodeById(findAstNodeById(panelTemplateAst, 'sec-settings-evolution')?.[2] || [], 'fs-evolution'), '#fs-evolution 应归入演进与记忆分组');
+  assert.ok(findAstNodeById(findAstNodeById(panelTemplateAst, 'sec-settings-evolution')?.[2] || [], 'fs-project-policy'), '#fs-project-policy 应归入演进与记忆分组');
+  for (const sel of ['.settings-subbar[hidden]', '.settings-subpanel[hidden]', '.settings-dep-notice[hidden]', '.module-banner[hidden]', 'fieldset.card[hidden]', '.field-row[hidden]', '.field-col[hidden]', '.about-row[hidden]']) {
+    assert.ok(cssText.includes(sel), `styles.css 必须显式为 ${sel} 声明 display: none 以避免被 flex/grid 覆盖`);
+  }
 
   for (const spec of [
     { id: 'sculta-3d-enabled', name: 'sculta3d.enabled' },
@@ -4271,7 +4280,10 @@ test('v0.21.0 设置搜索高亮/零结果清除、v5 双向绑定、运维工�
       searchInput.dispatch('input');
       const marks = sr.getElementById('settings-form').querySelectorAll('mark.tg-search-mark');
       assert.ok(marks.length > 0, '搜索匹配词必须用纯 DOM <mark class="tg-search-mark"> 高亮');
-      assert.equal(sr.getElementById('sec-settings-agent').hidden, false);
+      assert.equal(sr.getElementById('sec-settings-guards').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-guards-quality-safety').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-guards-skills').hasAttribute('hidden'), true);
+      assert.equal(sr.querySelector('[data-settings-subbar="guards"]').hasAttribute('hidden'), true);
 
       searchInput.value = 'zzzz-not-found-xyz';
       searchInput.dispatch('input');
@@ -5942,7 +5954,7 @@ test('看板按项目显示守不住、漏送与候选，周校准保留全局�
     tab.click();
     await waitFor(() => sr.getElementById('btn-evo-auto-settings'));
     sr.getElementById('btn-evo-auto-settings').click();
-    assert.equal(sr.getElementById('sec-settings-agent').hidden, false);
+    assert.equal(sr.getElementById('sec-settings-evolution').hasAttribute('hidden'), false);
   }, { 'evolution.getDashboard': () => fail ? { ok: false, reason: 'dashboard_unavailable' } : data });
 });
 
@@ -6838,6 +6850,191 @@ test('迁移与导入、技能库：config.json 读不出时提示原因与备�
       assert.equal(sr.getElementById('btn-evo-skills-generate').disabled, true);
       assert.ok(sr.getElementById('evo-panel-skills').querySelector('[data-skill-host-state="claude:unknown"]'));
       assert.equal(sr.getElementById('evo-panel-skills').querySelector('[data-skill-scan]'), null, '配置读不出时不给扫描入口');
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('设置中心两级导航（6 一级分组 + 头部二级 Tab）、跨子分类搜索、总开关跨区提示与顶栏版本号直跳系统关于', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-two-level-settings-'));
+  try {
+    let updateStatus = 'current';
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '1.1.3',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
+            cacheStats: null,
+            updateState: { status: updateStatus, currentVersion: '1.1.3', latestVersion: updateStatus === 'available' ? '1.2.0' : null },
+            catalog: {
+              models: [{ id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] }],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
+              researchSubagentModels: [{ id: 'flash', label: 'flash' }]
+            }
+          };
+        }
+        if (method === 'panel.saveSettings') {
+          const saved = saveSettings(params.patch, { dataDir });
+          return { settings: saved };
+        }
+        if (method === 'panel.getReleaseNotes') {
+          return {
+            currentVersion: '1.1.3',
+            repositoryUrl: 'https://github.com/jlxzl/TianGong',
+            releasesUrl: 'https://github.com/jlxzl/TianGong/releases',
+            entries: [{ version: '1.1.3', tag: 'v1.1.3', date: '2026-12-19', body: '- 测试更新说明' }]
+          };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      session.panel.selectTab('settings');
+
+      // 1) 一级 6 分组切换 + 二级头部 Tab 点击与键盘导航 + 跨一级切换记忆二级 Tab
+      sr.getElementById('snav-orchestration').click();
+      assert.equal(sr.getElementById('sec-settings-orchestration').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-orchestration-quota-cache').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-orchestration-routing-swarm').hasAttribute('hidden'), true);
+
+      const tabQuotaCache = sr.getElementById('settings-subtab-orchestration-quota-cache');
+      const tabRoutingSwarm = sr.getElementById('settings-subtab-orchestration-routing-swarm');
+      tabQuotaCache.dispatch('keydown', { key: 'ArrowRight' });
+      assert.equal(tabRoutingSwarm.getAttribute('aria-selected'), 'true');
+      assert.equal(sr.getElementById('settings-subpanel-orchestration-routing-swarm').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-orchestration-quota-cache').hasAttribute('hidden'), true);
+      assert.equal(sr.activeElement, tabRoutingSwarm, '方向键切二级 Tab 后应移动焦点至目标按钮');
+
+      // 切到「质量与安全护卫」并切到「领域技能」子 Tab
+      sr.getElementById('snav-guards').click();
+      assert.equal(sr.getElementById('sec-settings-guards').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-guards-quality-safety').hasAttribute('hidden'), false);
+      sr.getElementById('settings-subtab-guards-skills').click();
+      assert.equal(sr.getElementById('settings-subpanel-guards-skills').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-guards-quality-safety').hasAttribute('hidden'), true);
+
+      // 切回「配额与编排」，应记住上次选中的「模型与编排」二级 Tab
+      sr.getElementById('snav-orchestration').click();
+      assert.equal(sr.getElementById('settings-subpanel-orchestration-routing-swarm').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-orchestration-quota-cache').hasAttribute('hidden'), true);
+
+      // 2) 跨一级与跨二级 Tab 实时搜索，清空后精准还原原一级与记忆的二级 Tab
+      const searchInput = sr.getElementById('settings-search-input');
+      searchInput.value = 'Sculta';
+      searchInput.dispatch('input');
+      assert.equal(sr.getElementById('sec-settings-guards').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-guards-skills').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-guards-quality-safety').hasAttribute('hidden'), true);
+      assert.equal(sr.querySelector('[data-settings-subbar="guards"]').hasAttribute('hidden'), true);
+      assert.equal(sr.getElementById('sec-settings-orchestration').hasAttribute('hidden'), true);
+
+      searchInput.value = 'dev_server_*';
+      searchInput.dispatch('input');
+      assert.equal(sr.getElementById('sec-settings-services').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('fs-agent-mcp').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('fs-bg-collect').hasAttribute('hidden'), true);
+
+      // 搜索同时命中同一分组下两个二级子面板（模型 -> fs-cache 与 fs-routing）
+      searchInput.value = '模型';
+      searchInput.dispatch('input');
+      assert.equal(sr.getElementById('sec-settings-orchestration').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-orchestration-quota-cache').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-orchestration-routing-swarm').hasAttribute('hidden'), false);
+
+      // 搜索 #fs-ds-policy 内嵌 .module-banner 关键词时，父级 fieldset 不得被误隐
+      searchInput.value = '本地开发服务器管理模块';
+      searchInput.dispatch('input');
+      assert.equal(sr.getElementById('sec-settings-services').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('fs-ds-policy').hasAttribute('hidden'), false);
+
+      sr.getElementById('btn-settings-search-clear').click();
+      assert.equal(sr.getElementById('sec-settings-orchestration').hasAttribute('hidden'), false);
+      assert.equal(sr.querySelector('[data-settings-subbar="orchestration"]').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-orchestration-routing-swarm').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('settings-subpanel-orchestration-quota-cache').hasAttribute('hidden'), true);
+
+      // 3) 关闭钩子守卫总开关：12 张受控卡片灰显，独立卡片不受影响，跨分组提示条出现且可一键开启
+      const qgToggle = sr.getElementById('qg-enabled');
+      qgToggle.checked = false;
+      qgToggle.dispatch('change');
+      await waitFor(() => loadSettings({ dataDir }).modules.quotaGuard.enabled === false);
+
+      assert.equal(sr.getElementById('fs-quota').classList.contains('is-disabled-area'), true);
+      assert.equal(sr.getElementById('fs-daily-review').classList.contains('is-disabled-area'), true);
+      assert.equal(sr.getElementById('fs-evolution').classList.contains('is-disabled-area'), true);
+      assert.equal(sr.getElementById('fs-project-policy').classList.contains('is-disabled-area'), false);
+      assert.equal(sr.getElementById('fs-agent-mcp').classList.contains('is-disabled-area'), false);
+
+      sr.getElementById('snav-guards').click();
+      const guardsNotice = sr.getElementById('sec-settings-guards').querySelector('[data-qg-disabled-notice="true"]');
+      assert.equal(guardsNotice.hasAttribute('hidden'), false, '总开关关闭时质量与安全护卫页必须显示提示条');
+      sr.getElementById('snav-evolution').click();
+      const evoNotice = sr.getElementById('sec-settings-evolution').querySelector('[data-qg-disabled-notice="true"]');
+      assert.equal(evoNotice.hasAttribute('hidden'), false, '总开关关闭时演进与记忆页必须显示提示条');
+
+      // 总开关关闭态下搜索期间提示条自动隐藏，清除搜索后恢复显示且灰显态保留
+      searchInput.value = '安全围栏';
+      searchInput.dispatch('input');
+      assert.equal(guardsNotice.hasAttribute('hidden'), true, '搜索期间跨区提示条应隐藏');
+      assert.equal(evoNotice.hasAttribute('hidden'), true, '搜索期间跨区提示条应隐藏');
+      sr.getElementById('btn-settings-search-clear').click();
+      assert.equal(evoNotice.hasAttribute('hidden'), false, '清空搜索后总开关关闭提示条应恢复显示');
+      assert.equal(sr.getElementById('fs-evolution').classList.contains('is-disabled-area'), true);
+
+      // 点击「开启钩子守卫」一键恢复并持久化
+      evoNotice.querySelector('[data-action="enable-qg"]').click();
+      await waitFor(() => loadSettings({ dataDir }).modules.quotaGuard.enabled === true);
+      assert.equal(qgToggle.checked, true);
+      assert.equal(evoNotice.hasAttribute('hidden'), true);
+      assert.equal(guardsNotice.hasAttribute('hidden'), true);
+      assert.equal(sr.getElementById('fs-evolution').classList.contains('is-disabled-area'), false);
+
+      // 4) 顶栏 #header-version 在任意更新状态下点击一律直跳「设置 › 系统与关于」，清除残留搜索且不自动触发远端查新
+      const headerVerBtn = sr.getElementById('header-version');
+      const checkUpdateBefore = session.rpcCalls.filter((c) => c.method === 'panel.checkUpdate').length;
+      for (const st of ['idle', 'current', 'completed', 'available', 'failed']) {
+        session.panel.updateUpdateState({
+          status: st,
+          currentVersion: '1.1.3',
+          latestVersion: st === 'available' ? '1.2.0' : null,
+          canInstall: st === 'available'
+        });
+        session.panel.selectTab('settings');
+        searchInput.value = 'Sculta';
+        searchInput.dispatch('input');
+        session.panel.selectTab('insights');
+        headerVerBtn.click();
+        assert.equal(sr.getElementById('tab-settings').getAttribute('aria-selected'), 'true', `status=${st} 应切至设置页`);
+        assert.equal(sr.getElementById('sec-settings-about').hasAttribute('hidden'), false, `status=${st} 应展示系统与关于`);
+        assert.equal(sr.getElementById('snav-about').classList.contains('is-active'), true);
+        assert.equal(searchInput.value, '', `status=${st} 跳至系统与关于时应清空残留搜索词`);
+        assert.equal(sr.getElementById('settings-form').querySelectorAll('mark.tg-search-mark').length, 0);
+        const rnHost = sr.querySelector('[data-tiangong-root="release-notes-modal"]');
+        assert.equal(Boolean(rnHost?.shadowRoot?.querySelector('dialog')?.open), false, `status=${st} 不得直接弹出更新说明浮层`);
+      }
+      assert.equal(
+        session.rpcCalls.filter((c) => c.method === 'panel.checkUpdate').length,
+        checkUpdateBefore,
+        '点击顶栏版本号直跳系统与关于时不得自动触发远端查新请求'
+      );
+
+      // 在「系统与关于」页仍可通过「更新说明」按钮正常打开更新说明浮层
+      const changelogBtn = sr.getElementById('btn-view-changelog');
+      changelogBtn.click();
+      await waitFor(() => Boolean(sr.querySelector('[data-tiangong-root="release-notes-modal"]')?.shadowRoot?.querySelector('dialog')?.open));
+      const rnHost = sr.querySelector('[data-tiangong-root="release-notes-modal"]');
+      rnHost.shadowRoot.querySelector('.tg-rn-close-btn').click();
+      assert.equal(rnHost.shadowRoot.querySelector('dialog').open, false);
     } finally {
       session.panel.unmount();
     }

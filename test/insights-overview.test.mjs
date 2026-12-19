@@ -1397,7 +1397,9 @@ test('insights-overview 挂载为 /tiangong 默认页签、筛选联动、Router
   assert.equal(sr.getElementById('tab-settings').getAttribute('aria-selected'), 'true');
   assert.equal(sr.getElementById('snav-ui').classList.contains('is-active'), true);
   assert.equal(sr.getElementById('sec-settings-ui').hasAttribute('hidden'), false);
-  assert.equal(sr.getElementById('sec-settings-agent').hasAttribute('hidden'), true);
+  assert.equal(sr.getElementById('sec-settings-orchestration').hasAttribute('hidden'), true);
+  assert.equal(sr.getElementById('sec-settings-guards').hasAttribute('hidden'), true);
+  assert.equal(sr.getElementById('sec-settings-evolution').hasAttribute('hidden'), true);
   const fsInsights = sr.getElementById('fs-insights');
   assert.ok(fsInsights);
 
