@@ -234,7 +234,7 @@ test('CodeGraph 通道 F：无索引零写盘、SQLite 魔数与 hop 边界、UN
 test('调研隔离通道 G：无前缀 call_mcp_tool、路径规范化去重、超 512KB 锚点稳定与指令剥离', (t) => {
   const env = createEnv(t);
 
-  // 1) 直接单测 analyzeTurnResearchExploration：无前缀 quick_outline/read_slices/view_file 与 ./ 相对路径规范化去重
+  // 1) 直接单测 analyzeTurnResearchExploration：无前缀 quick_outline/read_slices/view_file 与 ./ 相对路径规范化去重（覆盖 Windows 盘符与 POSIX 路径）
   const statsMcp = analyzeTurnResearchExploration([
     makeToolTurn(1, 1, [
       { name: 'call_mcp_tool', args: { ToolName: 'quick_outline', Arguments: { cwd: 'd:/repo', paths: ['./src/a.ts', 'src/b.ts'] } } },
@@ -244,6 +244,17 @@ test('调研隔离通道 G：无前缀 call_mcp_tool、路径规范化去重、�
   ]);
   assert.equal(statsMcp.exploreCallCount, 3);
   assert.equal(statsMcp.uniqueFileCount, 3, '同文件的 ./ 与绝对路径必须折叠为同一文件');
+
+  const statsPosix = analyzeTurnResearchExploration([
+    makeToolTurn(1, 1, [
+      { name: 'call_mcp_tool', args: { ToolName: 'quick_outline', Arguments: { cwd: '/workspace/repo', paths: ['./src/a.ts', 'src/../src/b.ts'] } } },
+      { name: 'read_file', args: { Path: '/workspace/repo/src/a.ts' } },
+      { name: 'call_mcp_tool', args: { ToolName: 'quick_outline', Arguments: { cwd: '/', paths: ['./etc/hosts'] } } },
+      { name: 'read_file', args: { Path: '/etc/hosts' } }
+    ])
+  ]);
+  assert.equal(statsPosix.exploreCallCount, 4);
+  assert.equal(statsPosix.uniqueFileCount, 3);
 
   // 2) 仅读 3 个不同文件（混合 ./ 与绝对路径 6 次调用 < 8）：不误触发
   const convLow = 'conv-ri-low';

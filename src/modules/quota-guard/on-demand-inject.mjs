@@ -18,7 +18,7 @@ import { redactCredentialsDeep } from '../../core/privacy-redact.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, normalize, relative, resolve } from 'node:path';
+import { dirname, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readQuotaSamples } from '../../core/antigravity-db.mjs';
 import { detectCodegraphWorkspace, formatCodegraphInjectMessage } from '../../core/codegraph-detect.mjs';
@@ -448,12 +448,20 @@ export function detectUiCraftPreset({ workspaceRoots = [], lastUserInput = '', m
 }
 
 function resolveMaybeRelativePath(rawPath, cwd) {
-  const p = String(rawPath || '').trim();
+  const p = String(rawPath || '').trim().replace(/\\/g, '/');
   if (!p) return '';
-  if (cwd && !/^[A-Za-z]:[\\/]|^\//.test(p)) {
-    return resolve(cwd, p).replace(/\\/g, '/');
+  const rawCwd = String(cwd || '').trim().replace(/\\/g, '/');
+  const cleanCwd = rawCwd === '/' ? '/' : rawCwd.replace(/\/+$/, '');
+  const isAbs = /^[A-Za-z]:\/|^\//.test(p);
+  const joined = cleanCwd && !isAbs ? (cleanCwd === '/' ? `/${p}` : `${cleanCwd}/${p}`) : p;
+  if (joined.startsWith('//')) {
+    return '//' + posix.normalize(joined.slice(2)).replace(/^\/+/, '');
   }
-  return normalize(p).replace(/\\/g, '/');
+  const driveMatch = /^([A-Za-z]:)(\/.*|$)/.exec(joined);
+  if (driveMatch) {
+    return `${driveMatch[1]}${posix.normalize(driveMatch[2] || '/')}`;
+  }
+  return posix.normalize(joined);
 }
 
 function collectPathsFromMultiReadArgs(args) {
