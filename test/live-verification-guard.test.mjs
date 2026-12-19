@@ -107,6 +107,11 @@ test('isSubstantiveCodePath: 精准区分业务源码/工程配置与文档/测�
   assert.equal(isSubstantiveCodePath('src/ui/index.html'), true);
   assert.equal(isSubstantiveCodePath('src/ui/styles.css'), true);
   assert.equal(isSubstantiveCodePath('backend/Services/OrderService.cs'), true);
+  assert.equal(isSubstantiveCodePath('backend/Domain/Contest.cs'), true);
+  assert.equal(isSubstantiveCodePath('backend/Domain/Latest.cs'), true);
+  assert.equal(isSubstantiveCodePath('backend/Domain/Attest.cs'), true);
+  assert.equal(isSubstantiveCodePath('backend/Domain/ABTest.cs'), true);
+  assert.equal(isSubstantiveCodePath('backend/Services/TestService.cs'), true);
   assert.equal(isSubstantiveCodePath('scripts/sync.py'), true);
   assert.equal(isSubstantiveCodePath('hooks.json'), true);
   assert.equal(isSubstantiveCodePath('package.json'), true);
@@ -123,6 +128,12 @@ test('isSubstantiveCodePath: 精准区分业务源码/工程配置与文档/测�
   assert.equal(isSubstantiveCodePath('test/live-verification-guard.test.mjs'), false);
   assert.equal(isSubstantiveCodePath('src/utils/calc.spec.ts'), false);
   assert.equal(isSubstantiveCodePath('backend/tests/test_order.py'), false);
+  assert.equal(isSubstantiveCodePath('tools/aftersales-dt/backend/BozhonDt.Tests/TestSchemaSlotPool.cs'), false);
+  assert.equal(isSubstantiveCodePath('tools/aftersales-dt/backend/BozhonDt.Tests/V3Fixtures/V3DualStackScope.cs'), false);
+  assert.equal(isSubstantiveCodePath('backend/MyApp.UnitTests/Helper.cs'), false);
+  assert.equal(isSubstantiveCodePath('backend/MyApp.IntegrationTests/DbScope.cs'), false);
+  assert.equal(isSubstantiveCodePath('backend/ProjectShiftPolicyAndGuardTests.cs'), false);
+  assert.equal(isSubstantiveCodePath('java/OrderServiceTests.java'), false);
   assert.equal(isSubstantiveCodePath('C:\\Users\\demo\\.gemini\\antigravity\\brain\\abc\\scratch\\probe.mjs'), false);
   assert.equal(isSubstantiveCodePath('C:\\Users\\demo\\AppData\\Local\\Temp\\verify.mjs'), false);
   assert.equal(isSubstantiveCodePath('.tiangong/execution-board.md'), false);

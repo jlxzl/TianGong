@@ -128,9 +128,17 @@ test('W2 预研不建图；单个只读助手显式声明而非按角色名推�
   deny(sub('reviewer-1'), /蓝图/);
   ctx.settings.modules.quotaGuard.modelRouting.readOnlySubagentTypes.push('self');
   deny(sub('self'), /蓝图/);
-  init(plan(), { requireApproval: true });
+  const bpPath = init(plan(), { requireApproval: true });
   allow(research);
   deny(sub('核对', { Prompt: '[readonly]\n核对现状' }), /待确认/);
+  // 工作区仅剩历史 completed / abandoned 终态蓝图时，恢复单派显式只读 self 豁免，可写 self 仍严拦
+  for (const terminal of ['completed', 'abandoned']) {
+    setStatus(bpPath, bp => { bp.status = terminal; });
+    allow(sub('盲审', { Prompt: '[readonly]\n对差异执行只读盲审' }));
+    allow(sub('盲审', { Prompt: '只读审查：检查本次提交差异' }));
+    deny(sub('job-1'), /蓝图/);
+    deny(sub('盲审', { Prompt: '[readonly]\n带写范围越界', writeScopes: ['src/a.js'] }), /蓝图/);
+  }
 });
 
 test('W2 整批先查 owner、档位和依赖，拒绝无残留，已在途不可跨工具重派', t => {

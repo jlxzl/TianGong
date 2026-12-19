@@ -431,7 +431,15 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
   const playbookPath = resolveSwarmPlaybookPath();
 
   const bp = readBlueprint(bpPath);
-  if (!bp && !binding && !existsSync(bpPath) && direct && args.typeName === 'self' && !hasScope(args) &&
+  const terminalHistoryBp = Boolean(bp && ['completed', 'abandoned'].includes(bp.status));
+  const hasActiveEngineeringBinding = Boolean(
+    binding && (
+      !terminalHistoryBp ||
+      (binding.blueprintPath && Boolean(relative(resolve(binding.blueprintPath), resolve(bpPath))))
+    )
+  );
+  const noActiveBlueprint = (!bp && !binding && !existsSync(bpPath)) || (terminalHistoryBp && !hasActiveEngineeringBinding);
+  if (noActiveBlueprint && direct && args.typeName === 'self' && !hasScope(args) &&
       !(hierarchy?.activeSwarmWorkers?.length || hierarchy?.activeSubagents?.some(s => !READ_ONLY_OR_SANDBOX_SUBAGENTS.has(s.agentName.toLowerCase()))) &&
       (readonlyHeader(args.brief) || /^只读(?:代码)?(?:审查|复核|盲审)[：:\s]/.test(args.brief))) return null;
   if (!bp || ['completed', 'abandoned'].includes(bp.status)) {

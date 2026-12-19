@@ -1,0 +1,1011 @@
+/**
+ * 日常非 Swarm 代码审查的确定性宿主证据核验模块（零第三方依赖）
+ *
+ * 职责边界：
+ * - 仅服务于日常审查门禁（daily-review-guard -> unverifiedReviewFiles），绝不放松 Swarm 工程终审原有 100% 整文件契约；
+ * - 严格采信宿主真实回执与工作区确定性 git diff / 磁盘原文，绝不采信模型自述；
+ * - 在真实 git 工作区内校验全部改动 hunk（含纯删除锚点行）100% 覆盖；新建/未跟踪文件与非 git 环境退回整文件 1..total 覆盖；
+ * - 支持 Partial read 完整送达行（及多页 ByteOffset 连续合并）、fast_batch_search(type="git") 防截断逐 hunk 校验、以及带行数不变量的审后增量复核。
+ */
+
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import { unwrapJsonString } from './insights-contract.mjs';
+
+const PARTIAL_READ_RE = /^Partial read \(lines (\d+)-(\d+) of (\d+)\)\. Showing bytes (\d+)-(\d+) of (\d+) in this line range(?:\.|, truncated at the \d+-byte limit\. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset=(\d+)\.)\r?\n/;
+const SHELL_META_RE = /[\r\n;|&<>`$]/;
+const SAFE_DIFF_BOOL_FLAGS = new Set([
+  '--no-ext-diff',
+  '--no-textconv',
+  '--no-renames',
+  '--no-color',
+  '--minimal',
+  '--patience',
+  '--histogram',
+  '--patch',
+  '-p'
+]);
+const GIT_TIMEOUT_MS = 5000;
+const GIT_MAX_BUFFER = 16 * 1024 * 1024;
+const GIT_BATCH_PATHS = 50;
+const MAX_DISK_FILE_BYTES = 16 * 1024 * 1024;
+
+const normKey = (p) => (process.platform === 'win32' ? String(p || '').toLowerCase() : String(p || ''));
+
+function splitLinesLf(text) {
+  return String(text || '').replace(/\r\n/g, '\n').split('\n');
+}
+
+// 与宿主 read_file 的总行数口径严格一致：剥离文件末尾单个换行符，防止 1 行偏差破坏行数不变量
+function splitFileLines(text) {
+  const s = String(text || '').replace(/\r\n/g, '\n');
+  if (!s) return [];
+  return s.replace(/\n$/, '').split('\n');
+}
+
+function countFileLines(text) {
+  return splitFileLines(text).length;
+}
+
+/**
+ * 合并闭区间列表 [start, end]（相邻行 e+1 === nextStart 自动并拢）
+ */
+export function mergeLineRanges(ranges) {
+  if (!Array.isArray(ranges) || ranges.length === 0) return [];
+  const valid = [];
+  for (const r of ranges) {
+    if (!Array.isArray(r) || r.length < 2) continue;
+    const s = Number(r[0]);
+    const e = Number(r[1]);
+    if (Number.isInteger(s) && Number.isInteger(e) && s >= 1 && e >= s) {
+      valid.push([s, e]);
+    }
+  }
+  if (!valid.length) return [];
+  valid.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged = [valid[0].slice()];
+  for (let i = 1; i < valid.length; i += 1) {
+    const [s, e] = valid[i];
+    const last = merged[merged.length - 1];
+    if (s <= last[1] + 1) {
+      if (e > last[1]) last[1] = e;
+    } else {
+      merged.push([s, e]);
+    }
+  }
+  return merged;
+}
+
+/**
+ * 判断 requiredRanges 中的每一行是否均已被 coveredRanges 覆盖，返回未覆盖的子区间列表
+ */
+export function findUncoveredRanges(requiredRanges, coveredRanges) {
+  const req = mergeLineRanges(requiredRanges);
+  if (!req.length) return [];
+  const cov = mergeLineRanges(coveredRanges);
+  if (!cov.length) return req;
+
+  const missing = [];
+  let ci = 0;
+  for (const [rs, re] of req) {
+    let cur = rs;
+    while (ci < cov.length && cov[ci][1] < cur) ci += 1;
+    let scan = ci;
+    while (scan < cov.length && cov[scan][0] <= re) {
+      const [cs, ce] = cov[scan];
+      if (cs > cur) {
+        missing.push([cur, Math.min(re, cs - 1)]);
+      }
+      if (ce >= re) {
+        cur = re + 1;
+        break;
+      }
+      cur = Math.max(cur, ce + 1);
+      scan += 1;
+    }
+    if (cur <= re) {
+      missing.push([cur, re]);
+    }
+  }
+  return missing;
+}
+
+/**
+ * 从 read_file 的 Partial read 宿主回执中精确提取完整送达的行号区间，绝不把截断半行或未送达行算作已读。
+ */
+export function parsePartialReadDeliveredRange(rawBody, args = {}) {
+  if (typeof rawBody !== 'string' || !rawBody) return null;
+  const m = PARTIAL_READ_RE.exec(rawBody);
+  if (!m) return null;
+
+  const first = Number(m[1]);
+  const last = Number(m[2]);
+  const total = Number(m[3]);
+  const byteStart = Number(m[4]);
+  const byteEnd = Number(m[5]);
+  const byteTotal = Number(m[6]);
+  const nextOffset = m[7] !== undefined ? Number(m[7]) : null;
+
+  if (
+    !Number.isInteger(first) || !Number.isInteger(last) || !Number.isInteger(total) ||
+    first < 1 || last < first || last > total ||
+    !Number.isInteger(byteStart) || !Number.isInteger(byteEnd) || !Number.isInteger(byteTotal) ||
+    byteStart < 0 || byteEnd <= byteStart || byteEnd > byteTotal
+  ) {
+    return null;
+  }
+  if (nextOffset !== null && nextOffset !== byteEnd) return null;
+  if (Number(args?.StartLine ?? 1) !== first) return null;
+  if (args?.EndLine != null && Math.min(Number(args.EndLine), total) !== last) return null;
+  if (Number(args?.ByteOffset ?? 0) !== byteStart) return null;
+
+  const payload = rawBody.slice(m[0].length);
+  if (!payload) return null;
+
+  const rawLines = payload.split(/\r?\n/);
+  const endsWithNewline = /\n$/.test(payload);
+  if (endsWithNewline) {
+    rawLines.pop();
+  } else if (byteEnd < byteTotal) {
+    // 非行块末尾且末尾无换行：最后一行被字节截断，必须丢弃
+    rawLines.pop();
+  }
+  if (byteStart > 0 && rawLines.length > 0) {
+    // 续页起点可能落在行号或正文中间：丢弃首行防半行误判
+    rawLines.shift();
+  }
+
+  let startLine = 0;
+  let endLine = 0;
+  for (const line of rawLines) {
+    const lm = /^(\d+): /.exec(line);
+    if (!lm) break;
+    const num = Number(lm[1]);
+    if (!Number.isInteger(num) || num < first || num > last) break;
+    if (startLine === 0) {
+      startLine = num;
+      endLine = num;
+    } else if (num === endLine + 1) {
+      endLine = num;
+    } else {
+      break;
+    }
+  }
+
+  return {
+    first,
+    last,
+    total,
+    byteStart,
+    byteEnd,
+    byteTotal,
+    deliveredRange: startLine > 0 ? [startLine, endLine] : null
+  };
+}
+
+/**
+ * 合并同一文件的 Partial read 分页：
+ * - 单页完整送达行进入 ranges；
+ * - 若同一 (first, last, total, byteTotal) 块经 ByteOffset 从 0 连续覆盖至 byteTotal，整块 [first, last] 全部生效。
+ */
+export function resolvePartialReadCoverage(partialRecords) {
+  const ranges = [];
+  let totalLines = 0;
+  const blocks = new Map();
+
+  for (const rec of partialRecords || []) {
+    if (!rec) continue;
+    if (!totalLines && rec.total > 0) totalLines = rec.total;
+    else if (totalLines && rec.total > 0 && rec.total !== totalLines) {
+      // 文件在同次审查窗口内总行数发生变化，只保留最新总行数对应的记录
+      totalLines = rec.total;
+      ranges.length = 0;
+      blocks.clear();
+    }
+    if (rec.deliveredRange) ranges.push(rec.deliveredRange);
+    const key = `${rec.first}:${rec.last}:${rec.total}:${rec.byteTotal}`;
+    if (!blocks.has(key)) blocks.set(key, { first: rec.first, last: rec.last, byteTotal: rec.byteTotal, spans: [] });
+    blocks.get(key).spans.push([rec.byteStart, rec.byteEnd]);
+  }
+
+  for (const block of blocks.values()) {
+    const sorted = block.spans.sort((a, b) => a[0] - b[0]);
+    let through = 0;
+    for (const [bs, be] of sorted) {
+      if (bs > through) break;
+      if (be > through) through = be;
+    }
+    if (through === block.byteTotal) {
+      ranges.push([block.first, block.last]);
+    }
+  }
+
+  return { ranges: mergeLineRanges(ranges), totalLines };
+}
+
+function tokenizeSimpleArgs(text) {
+  const tokens = [];
+  const src = String(text || '').trim();
+  let i = 0;
+  while (i < src.length) {
+    while (i < src.length && /\s/.test(src[i])) i += 1;
+    if (i >= src.length) break;
+    const quote = src[i] === '"' || src[i] === "'" ? src[i] : '';
+    if (quote) {
+      i += 1;
+      const start = i;
+      while (i < src.length && src[i] !== quote) i += 1;
+      if (i >= src.length) return null; // 未闭合引号拒绝
+      tokens.push(src.slice(start, i));
+      i += 1;
+    } else {
+      const start = i;
+      while (i < src.length && !/\s/.test(src[i])) i += 1;
+      tokens.push(src.slice(start, i));
+    }
+  }
+  return tokens;
+}
+
+/**
+ * 严格白名单校验 git diff 子命令参数（去除前导 `git` / `-C <dir>` 后从 `diff` 开始）：
+ * - 仅允许不改写路径前缀、不反转增删、不按关键字/行段过滤的只读工作树 diff 选项；
+ * - 拒绝 --cached/--staged/-S/-G/-R/-L/--no-index/--relative/--dst-prefix 等一切非白名单选项；
+ * - `--` 前至多允许 0 个 ref 或单个 `HEAD`，防用历史 commit diff 冒充当前工作树修改。
+ */
+export function isSafeWorkingTreeDiffPattern(pattern) {
+  const text = String(pattern || '').trim();
+  if (!text || SHELL_META_RE.test(text)) return false;
+  const tokens = tokenizeSimpleArgs(text);
+  if (!tokens || tokens[0] !== 'diff') return false;
+
+  const refs = [];
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === '--') break;
+    if (tok.startsWith('-')) {
+      if (SAFE_DIFF_BOOL_FLAGS.has(tok)) continue;
+      if (tok === '-U' || tok === '--unified') {
+        const next = tokens[i + 1];
+        if (!next || !/^\d+$/.test(next)) return false;
+        i += 1;
+        continue;
+      }
+      if (/^(?:-U\d+|--unified=\d+)$/.test(tok)) continue;
+      // 非白名单选项一律拒绝
+      return false;
+    }
+    refs.push(tok);
+  }
+  if (refs.length === 0) return true;
+  if (refs.length === 1 && refs[0] === 'HEAD') return true;
+  return false;
+}
+
+/**
+ * 校验 run_command 中的 git diff 命令是否严格作用于当前 workspaceRoot（禁止经 cwd 或 -C 指向跨仓或子目录伪造 diff）。
+ */
+export function validateWorkingTreeGitDiffCommand(commandText, cwd, workspaceRoot) {
+  if (!workspaceRoot || typeof commandText !== 'string') return false;
+  const text = commandText.trim();
+  if (!text || SHELL_META_RE.test(text)) return false;
+  const tokens = tokenizeSimpleArgs(text);
+  if (!tokens || tokens.length < 2 || tokens[0] !== 'git') return false;
+
+  const absRoot = resolve(workspaceRoot);
+  let effectiveDir = absRoot;
+  if (cwd) {
+    try {
+      const absCwd = resolve(absRoot, cwd);
+      if (relative(absRoot, absCwd)) return false;
+      effectiveDir = absCwd;
+    } catch {
+      return false;
+    }
+  }
+
+  let idx = 1;
+  let sawDashC = false;
+  while (idx < tokens.length && tokens[idx] === '-C') {
+    if (sawDashC) return false;
+    sawDashC = true;
+    const dirArg = tokens[idx + 1];
+    if (!dirArg) return false;
+    try {
+      const targetDir = resolve(effectiveDir, dirArg);
+      if (relative(absRoot, targetDir)) return false;
+    } catch {
+      return false;
+    }
+    idx += 2;
+  }
+
+  if (tokens[idx] !== 'diff') return false;
+  const diffPattern = tokens
+    .slice(idx)
+    .map((t) => (/\s/.test(t) ? `"${t}"` : t))
+    .join(' ');
+  return isSafeWorkingTreeDiffPattern(diffPattern);
+}
+
+/**
+ * 解析标准 Unified Diff 文本，严格逐 hunk 核对正文中实际呈现的 old/new 行数是否完整（防截断伪造）。
+ * 返回：
+ * - hunksByFile: Map<normKey, [start, end][]>（仅收录完整送达的新侧行区间）
+ * - deletedFiles: Set<normKey>（仅收录 +++ /dev/null 且全部删除行完整呈现的文件）
+ */
+export function parseUnifiedDiffHunks(diffText, workspaceRoot, localFn) {
+  const hunksByFile = new Map();
+  const deletedFiles = new Set();
+  if (typeof diffText !== 'string' || !diffText) return { hunksByFile, deletedFiles };
+
+  const lines = diffText.split(/\r?\n/);
+  let currentFile = '';
+  let currentIsDeleted = false;
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // 检测文件补丁头：--- a/... 或 --- /dev/null 紧跟 +++ b/... 或 +++ /dev/null
+    const mOld = /^--- (?:a\/(.+)|(\/dev\/null))$/.exec(line);
+    if (mOld && i + 1 < lines.length) {
+      const mNew = /^\+\+\+ (?:b\/(.+)|(\/dev\/null))$/.exec(lines[i + 1]);
+      if (mNew) {
+        const oldPath = mOld[1] ? mOld[1].replace(/\t.*$/, '').trimEnd() : '';
+        const newPath = mNew[1] ? mNew[1].replace(/\t.*$/, '').trimEnd() : '';
+        currentIsDeleted = Boolean(mNew[2]);
+        const target = currentIsDeleted ? oldPath : newPath;
+        const rel = target && workspaceRoot && localFn ? localFn(workspaceRoot, target) : target;
+        currentFile = rel ? normKey(rel) : '';
+        i += 2;
+        continue;
+      }
+    }
+
+    const mHunk = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (mHunk && currentFile) {
+      const oldCount = mHunk[2] === undefined ? 1 : Number(mHunk[2]);
+      const newStart = Number(mHunk[3]);
+      const newCount = mHunk[4] === undefined ? 1 : Number(mHunk[4]);
+
+      let oldSeen = 0;
+      let newSeen = 0;
+      i += 1;
+      while (i < lines.length && (oldSeen < oldCount || newSeen < newCount)) {
+        const hl = lines[i];
+        if (hl.startsWith(' ')) {
+          oldSeen += 1;
+          newSeen += 1;
+          i += 1;
+        } else if (hl.startsWith('+')) {
+          newSeen += 1;
+          i += 1;
+        } else if (hl.startsWith('-')) {
+          oldSeen += 1;
+          i += 1;
+        } else if (hl.startsWith('\\ No newline at end of file')) {
+          i += 1;
+        } else {
+          // 遇到截断提示或下一节头，当前 hunk 不完整，立即中止计数
+          break;
+        }
+      }
+
+      if (oldSeen === oldCount && newSeen === newCount) {
+        if (currentIsDeleted) {
+          if (newCount === 0 && oldCount > 0) deletedFiles.add(currentFile);
+        } else {
+          const span = newCount === 0
+            ? [Math.max(1, newStart), Math.max(1, newStart + 1)]
+            : [Math.max(1, newStart), Math.max(1, newStart + newCount - 1)];
+          if (!hunksByFile.has(currentFile)) hunksByFile.set(currentFile, []);
+          hunksByFile.get(currentFile).push(span);
+        }
+      }
+      continue;
+    }
+
+    if (line.startsWith('diff --git ') || line.startsWith('## Query ')) {
+      currentFile = '';
+      currentIsDeleted = false;
+    }
+    i += 1;
+  }
+
+  for (const [k, list] of hunksByFile) {
+    hunksByFile.set(k, mergeLineRanges(list));
+  }
+  return { hunksByFile, deletedFiles };
+}
+
+/**
+ * 从 mcp_agy-fast_fast_batch_search 回执中提取受校验的 git diff 证据。
+ * 仅采信 args.queries[idx-1] 确为合法工作树 git diff 查询的分节，且逐 hunk 核对完整性。
+ */
+export function extractBatchSearchDiffEvidence(args, body, workspaceRoot, localFn) {
+  const empty = { hunksByFile: new Map(), deletedFiles: new Set() };
+  if (!workspaceRoot || typeof body !== 'string' || !body) return empty;
+
+  const queries = unwrapJsonString(args?.queries);
+  if (!Array.isArray(queries) || queries.length === 0) return empty;
+
+  const absRoot = resolve(workspaceRoot);
+  const rawCwd = String(unwrapJsonString(args?.cwd ?? '') || '').trim();
+  if (rawCwd) {
+    try {
+      const absCwd = resolve(absRoot, rawCwd);
+      // 严禁指向跨仓或子目录（防止嵌套 git 仓库或 diff.relative 错位归算）
+      if (relative(absRoot, absCwd)) return empty;
+    } catch {
+      return empty;
+    }
+  }
+
+  const sectionHeaders = [...body.matchAll(/^## Query (\d+) \[([^\]]+)\] ([^\r\n]+)$/gm)];
+  if (!sectionHeaders.length) return empty;
+
+  const hunksByFile = new Map();
+  const deletedFiles = new Set();
+
+  for (let idx = 0; idx < sectionHeaders.length; idx += 1) {
+    const match = sectionHeaders[idx];
+    const queryNum = Number(match[1]);
+    const kind = String(match[2] || '').trim().toLowerCase();
+    const headerPattern = String(match[3] || '').trim();
+    if (kind !== 'git' || !Number.isInteger(queryNum) || queryNum < 1 || queryNum > queries.length) continue;
+
+    const spec = queries[queryNum - 1];
+    if (!spec || typeof spec !== 'object') continue;
+    const specType = String(unwrapJsonString(spec.type ?? '') || '').trim().toLowerCase();
+    const specPattern = String(unwrapJsonString(spec.pattern ?? '') || '').trim();
+    const specPath = String(unwrapJsonString(spec.path ?? '') || '').trim();
+    if (specType !== 'git' || !specPattern) continue;
+    // 校验单条查询的 path：agy-fast 会把 path 作为 git -C 目标，必须严格等于当前工作区根
+    if (specPath) {
+      try {
+        const absSpecPath = resolve(absRoot, specPath);
+        if (relative(absRoot, absSpecPath)) continue;
+      } catch {
+        continue;
+      }
+      if (headerPattern !== specPattern && !headerPattern.startsWith(`${specPattern} (`)) continue;
+    } else if (headerPattern !== specPattern) {
+      continue;
+    }
+    if (!isSafeWorkingTreeDiffPattern(specPattern)) continue;
+
+    const startOffset = match.index + match[0].length;
+    const endOffset = idx + 1 < sectionHeaders.length ? sectionHeaders[idx + 1].index : body.length;
+    let sectionBody = body.slice(startOffset, endOffset);
+    // 截断标记之后的内容直接裁去，避免残尾误解析
+    const truncIdx = sectionBody.search(/\r?\n\.\.\. \[truncated\b|\r?\nFull output saved:/);
+    if (truncIdx >= 0) {
+      sectionBody = sectionBody.slice(0, truncIdx);
+    }
+
+    const parsed = parseUnifiedDiffHunks(sectionBody, workspaceRoot, localFn);
+    for (const [k, ranges] of parsed.hunksByFile) {
+      if (!hunksByFile.has(k)) hunksByFile.set(k, []);
+      hunksByFile.get(k).push(...ranges);
+    }
+    for (const del of parsed.deletedFiles) {
+      deletedFiles.add(del);
+    }
+  }
+
+  for (const [k, list] of hunksByFile) {
+    hunksByFile.set(k, mergeLineRanges(list));
+  }
+  return { hunksByFile, deletedFiles };
+}
+
+function runGitSafe(workspaceRoot, gitArgs) {
+  try {
+    return {
+      ok: true,
+      stdout: execFileSync('git', ['-C', workspaceRoot, '-c', 'core.quotepath=false', '-c', 'diff.noprefix=false', ...gitArgs], {
+        encoding: 'utf8',
+        maxBuffer: GIT_MAX_BUFFER,
+        timeout: GIT_TIMEOUT_MS,
+        stdio: ['ignore', 'pipe', 'ignore']
+      })
+    };
+  } catch {
+    return { ok: false, stdout: '' };
+  }
+}
+
+function readDiskFileSafe(workspaceRoot, relPath) {
+  try {
+    const abs = join(workspaceRoot, relPath);
+    if (!existsSync(abs)) return null;
+    const st = statSync(abs);
+    if (!st.isFile() || st.size > MAX_DISK_FILE_BYTES) return null;
+    return readFileSync(abs, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 定向批量查询工作区 git status 与 git diff --unified=0 HEAD，绝不全局扫描 -uall。
+ * 返回 Map<normKey, { mode: 'hunks'|'full_file'|'deleted', hunks?: [number, number][], diskTotalLines?: number }>
+ */
+export function inspectWorkspaceDiffTargets(workspaceRoot, relPaths, localFn) {
+  const targets = new Map();
+  if (!workspaceRoot || !Array.isArray(relPaths) || relPaths.length === 0) {
+    return { isGitRepo: false, targets };
+  }
+
+  const headCheck = runGitSafe(workspaceRoot, ['rev-parse', '--verify', 'HEAD']);
+  if (!headCheck.ok) {
+    for (const p of relPaths) {
+      targets.set(normKey(p), { mode: 'full_file', path: p });
+    }
+    return { isGitRepo: false, targets };
+  }
+
+  const uniquePaths = [];
+  const seen = new Set();
+  for (const p of relPaths) {
+    const k = normKey(p);
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    uniquePaths.push(p);
+  }
+
+  // 分批定向 status（禁止全局 -uall），精确区分未跟踪/新增/删除/已跟踪修改
+  const untrackedOrAdded = new Set();
+  const deletedSet = new Set();
+  const hunksByFile = new Map();
+
+  for (let offset = 0; offset < uniquePaths.length; offset += GIT_BATCH_PATHS) {
+    const chunk = uniquePaths.slice(offset, offset + GIT_BATCH_PATHS);
+
+    const statusRes = runGitSafe(workspaceRoot, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', ...chunk]);
+    if (statusRes.ok && statusRes.stdout) {
+      const records = statusRes.stdout.split('\0');
+      for (let r = 0; r < records.length; r += 1) {
+        const rec = records[r];
+        if (rec.length < 4) continue;
+        const xy = rec.slice(0, 2);
+        const rawP = rec.slice(3);
+        const rel = localFn ? localFn(workspaceRoot, rawP) : rawP;
+        const k = normKey(rel);
+        if (!k) continue;
+        if (xy === '??' || xy[0] === 'A') {
+          untrackedOrAdded.add(k);
+        }
+        if (xy[0] === 'D' || xy[1] === 'D') {
+          deletedSet.add(k);
+        }
+        // 重命名/复制记录在 -z 下会紧跟一条旧路径，跳过它
+        if (xy[0] === 'R' || xy[0] === 'C') r += 1;
+      }
+    }
+
+    const diffRes = runGitSafe(workspaceRoot, [
+      'diff', '--unified=0', '--no-ext-diff', '--no-textconv', '--no-renames', 'HEAD', '--', ...chunk
+    ]);
+    if (diffRes.ok && diffRes.stdout) {
+      const parsed = parseUnifiedDiffHunks(diffRes.stdout, workspaceRoot, localFn);
+      for (const [k, ranges] of parsed.hunksByFile) {
+        if (!hunksByFile.has(k)) hunksByFile.set(k, []);
+        hunksByFile.get(k).push(...ranges);
+      }
+      for (const del of parsed.deletedFiles) {
+        deletedSet.add(del);
+      }
+    }
+  }
+
+  for (const p of uniquePaths) {
+    const k = normKey(p);
+    const abs = join(workspaceRoot, p);
+    const onDisk = existsSync(abs);
+
+    if (!onDisk && deletedSet.has(k)) {
+      targets.set(k, { mode: 'deleted', path: p });
+      continue;
+    }
+
+    const diskText = onDisk ? readDiskFileSafe(workspaceRoot, p) : null;
+    const diskTotalLines = diskText !== null ? countFileLines(diskText) : 0;
+
+    if (untrackedOrAdded.has(k)) {
+      targets.set(k, { mode: 'full_file', path: p, isNewFile: true, diskTotalLines });
+      continue;
+    }
+
+    const rawHunks = mergeLineRanges(hunksByFile.get(k) || []);
+    if (rawHunks.length > 0 && diskTotalLines > 0) {
+      const clamped = rawHunks.map(([s, e]) => [
+        Math.max(1, Math.min(diskTotalLines, s)),
+        Math.max(1, Math.min(diskTotalLines, e))
+      ]);
+      targets.set(k, { mode: 'hunks', path: p, hunks: mergeLineRanges(clamped), diskTotalLines });
+    } else {
+      // 无 git diff（例如已提前提交或非工作树差异）时 Fail-Closed 退回整文件覆盖
+      targets.set(k, { mode: 'full_file', path: p, isNewFile: false, diskTotalLines });
+    }
+  }
+
+  return { isGitRepo: true, targets };
+}
+
+/**
+ * 将审后编辑动作（Target/Replacement）精确定位到当前磁盘文件行号，并计算净行数变化 delta。
+ * 只要存在新建覆盖、不透明编辑或任意编辑无法定位到磁盘，返回 { ok: false }（Fail-Closed）。
+ */
+export function locatePostReviewEditSpans(diskText, postWrites) {
+  if (typeof diskText !== 'string' || !Array.isArray(postWrites) || postWrites.length === 0) {
+    return { ok: false, requiredRanges: [], anchoredEdits: [], totalDelta: 0 };
+  }
+
+  const fileLines = splitFileLines(diskText);
+  const diskEndsWithNewline = /\r?\n$/.test(diskText);
+  const currentTotal = fileLines.length;
+  const requiredRanges = [];
+  const anchoredEdits = [];
+  let totalDelta = 0;
+  let allUniquelyAnchored = true;
+
+  const findBlockMatches = (linesToMatch) => {
+    const out = [];
+    if (!linesToMatch.length) return out;
+    for (let i = 0; i <= fileLines.length - linesToMatch.length; i += 1) {
+      let matched = true;
+      for (let j = 0; j < linesToMatch.length; j += 1) {
+        if (fileLines[i + j] !== linesToMatch[j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (matched) out.push(i);
+    }
+    return out;
+  };
+
+  for (const w of postWrites) {
+    if (!w || w.isCreate || w.opaque || !Array.isArray(w.editSpans) || w.editSpans.length === 0) {
+      return { ok: false, requiredRanges: [], anchoredEdits: [], totalDelta: 0 };
+    }
+    for (const span of w.editSpans) {
+      let normTarget = String(span.target || '').replace(/\r\n/g, '\n');
+      let normRepl = String(span.replacement || '').replace(/\r\n/g, '\n');
+      // 兼容 edit_file 带尾换行符的场景：双边同带尾换行直接剥离；或单边 replacement 带尾换行且文件自身以换行结尾时，仅允许在文件末尾匹配时剥离
+      const bothTrailingNl = normTarget.endsWith('\n') && normRepl.endsWith('\n');
+      if (bothTrailingNl) {
+        normTarget = normTarget.slice(0, -1);
+        normRepl = normRepl.slice(0, -1);
+      }
+      let aLines = splitLinesLf(normTarget);
+      let bLines = splitLinesLf(normRepl);
+
+      if (bLines.length === 0 || (bLines.length === 1 && bLines[0] === '' && normRepl === '')) {
+        // 纯删空块无法靠 replacement 锚定
+        return { ok: false, requiredRanges: [], anchoredEdits: [], totalDelta: 0 };
+      }
+
+      let rawIndices = findBlockMatches(bLines);
+      if (rawIndices.length === 0 && !bothTrailingNl && diskEndsWithNewline && normRepl.endsWith('\n')) {
+        const trimmedRepl = normRepl.slice(0, -1);
+        const trimmedBLines = splitLinesLf(trimmedRepl);
+        const trimmedTarget = normTarget.endsWith('\n') ? normTarget.slice(0, -1) : normTarget;
+        const eofIdx = fileLines.length - trimmedBLines.length;
+        const eofMatches = findBlockMatches(trimmedBLines).filter((pos) => pos === eofIdx);
+        if (eofMatches.length === 1) {
+          aLines = splitLinesLf(trimmedTarget);
+          bLines = trimmedBLines;
+          rawIndices = eofMatches;
+        }
+      }
+
+      if (rawIndices.length === 0) {
+        return { ok: false, requiredRanges: [], anchoredEdits: [], totalDelta: 0 };
+      }
+
+      const delta = bLines.length - aLines.length;
+      totalDelta += delta;
+
+      let prefix = 0;
+      const minLen = Math.min(aLines.length, bLines.length);
+      while (prefix < minLen && aLines[prefix] === bLines[prefix]) prefix += 1;
+      let suffix = 0;
+      const maxSuf = minLen - prefix;
+      while (
+        suffix < maxSuf &&
+        aLines[aLines.length - 1 - suffix] === bLines[bLines.length - 1 - suffix]
+      ) {
+        suffix += 1;
+      }
+      const coreLen = bLines.length - prefix - suffix;
+
+      const matches = rawIndices.map((i) => {
+        const s = Math.max(1, Math.min(currentTotal, i + prefix + 1));
+        const e = coreLen > 0
+          ? Math.max(s, Math.min(currentTotal, s + coreLen - 1))
+          : Math.min(currentTotal, s + 1);
+        return [s, e];
+      });
+
+      if (matches.length > 1) {
+        allUniquelyAnchored = false;
+      } else {
+        anchoredEdits.push({ start: matches[0][0], end: matches[0][1], delta });
+      }
+      requiredRanges.push(...matches);
+    }
+  }
+
+  return {
+    ok: true,
+    allUniquelyAnchored,
+    currentTotal,
+    requiredRanges: mergeLineRanges(requiredRanges),
+    anchoredEdits: anchoredEdits.sort((a, b) => a.start - b.start),
+    totalDelta
+  };
+}
+
+function rangesOverlap(a, b) {
+  return a[0] <= b[1] && b[0] <= a[1];
+}
+
+/**
+ * 校验单个文件在多轮审查（支持审后二次定向复核）下的覆盖情况。
+ * 返回：{ verified: boolean, missingRanges?: [number, number][], mode: string }
+ */
+export function verifyFileReviewCoverage({
+  workspaceRoot,
+  relPath,
+  fileWrites,
+  exemptPostWrites = [],
+  targetInfo,
+  reviewRecords
+}) {
+  const mode = targetInfo?.mode || 'full_file';
+  if (!Array.isArray(fileWrites) || fileWrites.length === 0 || !Array.isArray(reviewRecords) || reviewRecords.length === 0) {
+    return { verified: false, missingRanges: targetInfo?.hunks, mode };
+  }
+
+  const key = normKey(relPath);
+  const lastWrite = fileWrites[fileWrites.length - 1];
+
+  // 合并所有晚于该文件最后一次写入的合法审查证据
+  const postLastReviews = reviewRecords.filter((r) => r.turnIndex > lastWrite.turnIndex);
+  if (postLastReviews.length === 0) {
+    return { verified: false, missingRanges: targetInfo?.hunks, mode };
+  }
+
+  const mergedFull = postLastReviews.some((r) => r.fullFiles.has(key));
+  const mergedDeleted = postLastReviews.some((r) => r.deletedFiles.has(key));
+  const mergedRanges = mergeLineRanges(postLastReviews.flatMap((r) => r.lineRangesByFile.get(key) || []));
+
+  if (mode === 'deleted') {
+    return { verified: mergedDeleted, mode };
+  }
+
+  if (mergedFull) {
+    return { verified: true, mode };
+  }
+
+  // 若处于 targeted_fix_after_review（末轮已审文件定向小修豁免），剥离审后小修行段并核验全部审前改动已被原审查覆盖
+  if (Array.isArray(exemptPostWrites) && exemptPostWrites.length > 0) {
+    const exemptCheck = verifyWithExemptTargetedFix({
+      workspaceRoot,
+      relPath,
+      key,
+      exemptPostWrites,
+      targetInfo,
+      postLastReviews,
+      postLastRanges: mergedRanges
+    });
+    if (exemptCheck.verified) return { verified: true, mode };
+    if (exemptCheck.missingRanges?.length) {
+      return { verified: false, missingRanges: exemptCheck.missingRanges, mode };
+    }
+  }
+
+  if (mode === 'hunks' && Array.isArray(targetInfo?.hunks) && targetInfo.hunks.length > 0) {
+    const missingByLatest = findUncoveredRanges(targetInfo.hunks, mergedRanges);
+    if (missingByLatest.length === 0) {
+      return { verified: true, mode };
+    }
+    // 尝试审后增量复核：检查是否存在早于最后写入、晚于首批写入的旧审查覆盖了未改旧 hunk
+    const inc = tryIncrementalVerification({
+      workspaceRoot,
+      relPath,
+      key,
+      fileWrites,
+      targetInfo,
+      reviewRecords,
+      postLastRanges: mergedRanges
+    });
+    if (inc.verified) return { verified: true, mode };
+    return { verified: false, missingRanges: inc.missingRanges || missingByLatest, mode };
+  }
+
+  // mode === 'full_file'（未跟踪新建文件或无 git diff）
+  const diskTotal = targetInfo?.diskTotalLines || 0;
+  if (diskTotal > 0 && findUncoveredRanges([[1, diskTotal]], mergedRanges).length === 0) {
+    return { verified: true, mode };
+  }
+
+  if (targetInfo?.isNewFile && diskTotal > 0) {
+    const inc = tryIncrementalVerification({
+      workspaceRoot,
+      relPath,
+      key,
+      fileWrites,
+      targetInfo,
+      reviewRecords,
+      postLastRanges: mergedRanges
+    });
+    if (inc.verified) return { verified: true, mode };
+    return { verified: false, missingRanges: inc.missingRanges, mode };
+  }
+
+  return { verified: false, mode };
+}
+
+/**
+ * 针对 targeted_fix_after_review：末轮审后定向小修（< minChangedLines 且无新文件）对应的行段免再审，
+ * 但仍严格按行数不变量核验全部审前改动已被原审查员 100% 覆盖。
+ */
+function verifyWithExemptTargetedFix({
+  workspaceRoot,
+  relPath,
+  key,
+  exemptPostWrites,
+  targetInfo,
+  postLastReviews,
+  postLastRanges
+}) {
+  const diskText = workspaceRoot ? readDiskFileSafe(workspaceRoot, relPath) : null;
+  if (diskText === null) return { verified: false };
+
+  const located = locatePostReviewEditSpans(diskText, exemptPostWrites);
+  if (!located.ok) return { verified: false };
+
+  const totals = [...new Set(postLastReviews.map((r) => r.totalLinesByFile.get(key)).filter((n) => Number.isInteger(n) && n > 0))];
+  if (totals.length !== 1) return { verified: false };
+  const oldTotal = totals[0];
+  if (oldTotal + located.totalDelta !== located.currentTotal) return { verified: false };
+
+  // 原审查员曾完整通读审前整文件（涵盖新建文件与大文件全读）
+  if (findUncoveredRanges([[1, oldTotal]], postLastRanges).length === 0) {
+    return { verified: true };
+  }
+
+  // 已跟踪大文件：排除被审后小修覆盖的 hunk，其余审前旧 hunk 反推旧行号后必须全部被原审查覆盖
+  if (targetInfo?.mode === 'hunks' && Array.isArray(targetInfo.hunks) && located.allUniquelyAnchored) {
+    const uncovered = [];
+    for (const hunk of targetInfo.hunks) {
+      if (located.anchoredEdits.some((ed) => rangesOverlap(hunk, [ed.start, ed.end]))) {
+        // 若审后小修只覆盖了 hunk 的一部分，剥离审后小修区间，仅豁免小修部分、剩余部分仍须原审查覆盖
+        const nonExemptParts = findUncoveredRanges([hunk], located.requiredRanges);
+        if (nonExemptParts.length === 0) continue;
+        for (const part of nonExemptParts) {
+          let deltaAbove = 0;
+          for (const ed of located.anchoredEdits) {
+            if (ed.end < part[0]) deltaAbove += ed.delta;
+          }
+          const oldStart = part[0] - deltaAbove;
+          const oldEnd = part[1] - deltaAbove;
+          if (oldStart < 1 || oldEnd > oldTotal || findUncoveredRanges([[oldStart, oldEnd]], postLastRanges).length > 0) {
+            uncovered.push(part);
+          }
+        }
+        continue;
+      }
+      let deltaAbove = 0;
+      for (const ed of located.anchoredEdits) {
+        if (ed.end < hunk[0]) deltaAbove += ed.delta;
+      }
+      const oldStart = hunk[0] - deltaAbove;
+      const oldEnd = hunk[1] - deltaAbove;
+      if (oldStart < 1 || oldEnd > oldTotal || findUncoveredRanges([[oldStart, oldEnd]], postLastRanges).length > 0) {
+        uncovered.push(hunk);
+      }
+    }
+    if (uncovered.length === 0) return { verified: true };
+    return { verified: false, missingRanges: mergeLineRanges(uncovered) };
+  }
+
+  return { verified: false };
+}
+
+function tryIncrementalVerification({
+  workspaceRoot,
+  relPath,
+  key,
+  fileWrites,
+  targetInfo,
+  reviewRecords,
+  postLastRanges
+}) {
+  // 寻找最近的“夹在审前写入与审后写入之间”的历史审查分界点
+  const lastWrite = fileWrites[fileWrites.length - 1];
+  const priorReviews = reviewRecords.filter((r) => r.turnIndex < lastWrite.turnIndex);
+  if (priorReviews.length === 0) return { verified: false };
+
+  const diskText = workspaceRoot ? readDiskFileSafe(workspaceRoot, relPath) : null;
+  if (diskText === null) return { verified: false };
+
+  // 从最近的先序审查向早序尝试，任一较新切点未成立时不提前中断，继续回溯更早的全量审查切点
+  const uniquePriorTurns = [...new Set(priorReviews.map((r) => r.turnIndex))].sort((a, b) => b - a);
+  let bestMissing = null;
+  for (const splitTurn of uniquePriorTurns) {
+    // 严格把同回合（turnIndex === splitTurn）写入归入 postWrites，禁止并行同回合写入被静默丢弃
+    const preWrites = fileWrites.filter((w) => w.turnIndex < splitTurn);
+    const postWrites = fileWrites.filter((w) => w.turnIndex >= splitTurn);
+    if (preWrites.length === 0 || postWrites.length === 0) continue;
+
+    // 同一波并行的先序审查（turnIndex === splitTurn 且晚于全部 preWrites）
+    const r1List = priorReviews.filter((r) => r.turnIndex === splitTurn);
+    const r1Full = r1List.some((r) => r.fullFiles.has(key));
+    const r1Ranges = mergeLineRanges(r1List.flatMap((r) => r.lineRangesByFile.get(key) || []));
+    const r1Totals = [...new Set(r1List.map((r) => r.totalLinesByFile.get(key)).filter((n) => Number.isInteger(n) && n > 0))];
+    if (r1Totals.length !== 1) continue;
+    const oldTotal = r1Totals[0];
+
+    const located = locatePostReviewEditSpans(diskText, postWrites);
+    if (!located.ok) continue;
+
+    // 严格数学不变量：oldTotal + sum(deltas) === currentTotal
+    if (oldTotal + located.totalDelta !== located.currentTotal) continue;
+
+    // 审后所有改动区间必须 100% 被 R2（晚于最后写入的审查员）覆盖
+    const postMissing = findUncoveredRanges(located.requiredRanges, postLastRanges);
+    if (postMissing.length > 0) {
+      if (!bestMissing) bestMissing = postMissing;
+      continue;
+    }
+
+    // 情况 1：R1 曾完整读完旧版整文件（1..oldTotal）-> 新建文件和大文件均可直接成立
+    if (r1Full || findUncoveredRanges([[1, oldTotal]], r1Ranges).length === 0) {
+      return { verified: true };
+    }
+
+    // 情况 2：已跟踪修改文件，R1 未全文件通读但覆盖了全部未再改动的旧 hunk（须全部审后编辑唯一锚定才能反推旧行号）
+    if (targetInfo?.mode === 'hunks' && Array.isArray(targetInfo.hunks) && located.allUniquelyAnchored) {
+      const uncovered = [];
+      for (const hunk of targetInfo.hunks) {
+        if (findUncoveredRanges([hunk], postLastRanges).length === 0) continue;
+        // 与审后编辑重叠的 hunk 必须由 R2 覆盖，不可借 R1
+        if (located.anchoredEdits.some((ed) => rangesOverlap(hunk, [ed.start, ed.end]))) {
+          uncovered.push(hunk);
+          continue;
+        }
+        // 反推至 R1 时刻的精确旧行号：减去严格位于 hunk 上方的审后编辑净行数变化
+        let deltaAbove = 0;
+        for (const ed of located.anchoredEdits) {
+          if (ed.end < hunk[0]) deltaAbove += ed.delta;
+        }
+        const oldStart = hunk[0] - deltaAbove;
+        const oldEnd = hunk[1] - deltaAbove;
+        if (oldStart < 1 || oldEnd > oldTotal || findUncoveredRanges([[oldStart, oldEnd]], r1Ranges).length > 0) {
+          uncovered.push(hunk);
+        }
+      }
+      if (uncovered.length === 0) return { verified: true };
+      if (!bestMissing) bestMissing = mergeLineRanges(uncovered);
+    }
+  }
+
+  return bestMissing ? { verified: false, missingRanges: bestMissing } : { verified: false };
+}
+
+/**
+ * 格式化单个文件的缺口提示标签，如 `Foo.cs (L120-135, L480)`
+ */
+export function formatUncoveredGapLabel(path, missingRanges) {
+  const ranges = mergeLineRanges(missingRanges || []);
+  if (!ranges.length) return path;
+  const shown = ranges.slice(0, 3).map(([s, e]) => (s === e ? `L${s}` : `L${s}-${e}`));
+  const suffix = ranges.length > 3 ? ` 等 ${ranges.length} 处` : '';
+  return `${path} (${shown.join(', ')}${suffix})`;
+}

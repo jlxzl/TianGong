@@ -1024,3 +1024,35 @@ test('countChangedLines 剥离上下文锚点防放大，审后对已审文件�
   assert.equal(analysis.reasonCode, 'targeted_fix_after_review');
   assert.equal(analysis.postReviewChangedLines, 9);
 });
+
+test('审后新增修改未二次复核时保留 modified_after_review 语义并分列审后文件与首轮漏审，不被覆盖为仅有委托', (t) => {
+  const env = createDailyReviewEnv();
+  t.after(env.cleanup);
+  const convId = 'c-mod-after-rev-semantics';
+  env.addConv(convId);
+  const firstReview = attachReviewMember(env, convId, makeSubagentEntry(4), { path: 'src/a.mjs' });
+  // 首轮修改 src/a.mjs（已审）与 src/b.mjs（首轮漏读），审后又新增改动 src/c.mjs（未复核）
+  env.writeTranscript(convId, [
+    { type: 'USER_INPUT', step_index: 1 },
+    makeEditEntry(2, 'src/a.mjs', 40),
+    makeEditEntry(3, 'src/b.mjs', 30),
+    ...firstReview,
+    makeEditEntry(6, 'src/c.mjs', 15)
+  ]);
+
+  const stopRes = dispatchHookEvent('Stop', {
+    conversationId: convId,
+    workspacePaths: [env.workspaceRoot],
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+    executionNum: 0,
+    lastUserInput: '#skip-verify'
+  }, { ...env, now: Date.parse('2026-12-19T06:10:00Z') });
+
+  assert.equal(stopRes.decision, 'continue');
+  assert.match(stopRes.reason, /上次审查后又新增修改了未审文件/);
+  assert.match(stopRes.reason, /审后变动待复核文件.*src\/c\.mjs/);
+  assert.match(stopRes.reason, /首轮审查漏覆行段.*src\/b\.mjs/);
+  assert.doesNotMatch(stopRes.reason, /仅有委托不能证明完成/);
+  assert.doesNotMatch(stopRes.reason, /首轮审查漏覆行段.*src\/a\.mjs/);
+});

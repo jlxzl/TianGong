@@ -17,6 +17,7 @@ import {
   isTimerNotificationBody,
   parseBatchCheckReceipts,
   pendingToolBatch,
+  rawResultBody,
   resultHeader,
   toolCallKey
 } from './tool-result.mjs';
@@ -29,6 +30,16 @@ import { loadSettings } from './settings.mjs';
 import { captureBlueprintSnapshot, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
 import { compareReview, describeReview, displayName, reviewCandidate, sliceNeedsFinal } from './engineering-review.mjs';
 import { reviewReadbacks, trackReviewRead, verificationReceipts } from './blueprint-review-reads.mjs';
+import {
+  extractBatchSearchDiffEvidence,
+  inspectWorkspaceDiffTargets,
+  mergeLineRanges,
+  parsePartialReadDeliveredRange,
+  parseUnifiedDiffHunks,
+  resolvePartialReadCoverage,
+  validateWorkingTreeGitDiffCommand,
+  verifyFileReviewCoverage
+} from './daily-review-evidence.mjs';
 import { qualifies, receiptKey, verificationStamp } from './verification-policy.mjs';
 import { hostTaskResult, testOutcome, taskProgress, summarizeRuns, taskBody } from './verification-tasks.mjs';
 import { scratchTargets, trackScratch } from './blueprint-scratch.mjs';
@@ -62,6 +73,7 @@ function unwrapJsonObject(raw) {
 
 const BATCH_CHECK_TOOLS = new Set(['mcp_agy-fast_fast_run_checks', 'fast_run_checks', 'mcp__agy-fast__fast_run_checks']);
 const BATCH_EDIT_TOOLS = new Set(['mcp_agy-fast_fast_apply_edits', 'fast_apply_edits', 'mcp__agy-fast__fast_apply_edits']);
+const BATCH_SEARCH_TOOLS = new Set(['mcp_agy-fast_fast_batch_search', 'fast_batch_search', 'mcp__agy-fast__fast_batch_search']);
 const ALL_WRITE_TOOLS = new Set([
   'edit_file', 'write_file', 'replace_file_content', 'multi_replace_file_content',
   'write_to_file', 'patch_file', 'apply_patch', ...BATCH_EDIT_TOOLS
@@ -252,6 +264,14 @@ function batchCheckArgs(name, args = {}) {
   return null;
 }
 
+function batchSearchArgs(name, args = {}) {
+  if (BATCH_SEARCH_TOOLS.has(name)) return args;
+  if (name === 'call_mcp_tool' && /^(?:fast_)?batch_search$/i.test(String(unwrapJsonString(args.ToolName ?? args.toolName ?? '')))) {
+    return unwrapJsonObject(args.Arguments ?? args.arguments ?? {});
+  }
+  return null;
+}
+
 // 多工具无编号时只接受宿主的连续、有序、等长批次。缺项不把下一轮成功借给上一轮。
 export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
   const out = [];
@@ -347,6 +367,9 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
     const range = lowerName === 'read_file' && /^Showing lines (\d+)-(\d+) of (\d+)\b/.exec(header.body);
     const explicitExit = entry.exit_code ?? entry.exitCode ?? (command ? commandExitCode(header.body) : null);
     const contentTruncated = Boolean(entry.truncated_fields?.includes('content') || /The tool's output was truncated/.test(entry.content || ''));
+    const partialRange = lowerName === 'read_file' && !range && entry.status === 'DONE' && cls === 'completed' && !contentTruncated
+      ? parsePartialReadDeliveredRange(rawResultBody(entry.content), args)
+      : null;
     const passed = entry.status === 'DONE' && cls === 'completed' &&
       (!command || (explicitExit === 0 && !contentTruncated)) &&
       (lowerName !== 'read_file' || Boolean(range && !contentTruncated));
@@ -369,16 +392,25 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
       ? String(unwrapJsonString(args.channel ?? args.Channel ?? '')).trim()
       : '';
 
-    // 只收命令实际返回的补丁文件头。--stat、空差异、截断或管道中的任意文本都不能替代覆盖。
+    // 只收命令实际返回的补丁文件头。--stat、空差异、截断、跨仓 -C 或非白名单选项均不可替代覆盖。
     const diff = command && reviewDiff(cmd, cwd, root);
     const reviewRead = passed && !contentTruncated && !entry.truncated_fields?.length &&
       ((diff && commandExitCode(header.body) === 0) ||
        (name === 'manage_task' && (args.Action ?? args.action) === 'status'));
-    const patches = passed && (reviewRead || /^git\s+diff(?:\s|$)/.test(cmd)) && !/[\r\n;|&<>`$]/.test(cmd) &&
-      !/--(?:stat|numstat|name-only|name-status|output|ext-diff|textconv|word-diff|irreversible-delete)\b/.test(cmd) &&
-      !/The tool's output was truncated/.test(entry.content)
+    const isWorkingTreeGitDiffCmd = passed && !contentTruncated &&
+      (reviewRead || validateWorkingTreeGitDiffCommand(cmd, cwd, root));
+    const patches = isWorkingTreeGitDiffCmd
       ? [...header.body.matchAll(/^--- (?:a\/(.+)|\/dev\/null)\r?\n\+\+\+ (?:b\/(.+)|\/dev\/null)\r?\n@@ /gm)]
         .map(m => local(root, (m[2] || m[1]).trimEnd())).filter(Boolean) : [];
+    const cmdDiffEvidence = isWorkingTreeGitDiffCmd && root
+      ? parseUnifiedDiffHunks(header.body, root, local)
+      : null;
+
+    // 仅服务于日常审查：提取 fast_batch_search(type="git") 完整送达的 hunk，绝不设置 reviewRead，不影响 Swarm 工程终审。
+    const searchArgs = batchSearchArgs(lowerName, args);
+    const batchDiffEvidence = searchArgs && root && entry.status === 'DONE' && cls === 'completed' && !contentTruncated
+      ? extractBatchSearchDiffEvidence(searchArgs, header.body, root, local)
+      : null;
 
     const operations = command && passed && !entry.truncated_fields?.length && !entry.is_error && !entry.isError &&
       commandExitCode(header.body) === 0 && !/^(?:.*\b(?:error|failed|denied)\b|.*错误)/im.test(header.body)
@@ -409,6 +441,11 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
         ...(readBoardChannel ? { readBoardChannel } : {}),
         completedAt,
         ...(range ? { range: range.slice(1).map(Number) } : {}),
+        ...(partialRange ? { partialRange } : {}),
+        ...(cmdDiffEvidence?.hunksByFile?.size ? { diffHunks: cmdDiffEvidence.hunksByFile } : {}),
+        ...(cmdDiffEvidence?.deletedFiles?.size ? { diffDeleted: cmdDiffEvidence.deletedFiles } : {}),
+        ...(batchDiffEvidence?.hunksByFile?.size ? { batchDiffHunks: batchDiffEvidence.hunksByFile } : {}),
+        ...(batchDiffEvidence?.deletedFiles?.size ? { batchDiffDeleted: batchDiffEvidence.deletedFiles } : {}),
         path: writePaths[0] ?? local(root, args.Path ?? args.TargetFile ?? args.path ?? args.filePath),
         command: cmd,
         ...(operations.length ? { operations } : {}),
@@ -524,15 +561,25 @@ function coordinatorWroteBusinessFile(coordinator, frozenAt) {
 }
 
 // 日常代理不是工程终审。核验本轮真实委托已被独立成员执行、取证并回报，不用角色名或启动回执代替交付。
-export function unverifiedReviewFiles({ entries, requests, conversationId, appDataDir, workspaceRoot, writes }) {
+export function unverifiedReviewFiles({ entries, requests, conversationId, appDataDir, workspaceRoot, writes, exemptPostWrites = [], detailed = false }) {
   if (!requests.length || !conversationId || !workspaceRoot || !writes.length) return null;
   try {
     // 与 read_file 和 git diff 共用同一个工作区相对键。只在 Windows 折叠大小写。
-    const remaining = new Map();
+    const writesByFile = new Map();
     for (const write of writes) {
       const path = local(workspaceRoot, write.rawPath);
       if (!path) return null;
-      remaining.set(normPathKey(path), { path, turnIndex: write.turnIndex });
+      const key = normPathKey(path);
+      if (!writesByFile.has(key)) writesByFile.set(key, { path, writes: [] });
+      writesByFile.get(key).writes.push(write);
+    }
+    const exemptByFile = new Map();
+    for (const write of exemptPostWrites || []) {
+      const path = local(workspaceRoot, write.rawPath);
+      if (!path) continue;
+      const key = normPathKey(path);
+      if (!exemptByFile.has(key)) exemptByFile.set(key, []);
+      exemptByFile.get(key).push(write);
     }
     const receipts = collectBlueprintReceipts(entries, workspaceRoot);
     const family = readConversationFamilySummaries(conversationId, { appDataDir, maxAncestorHops: 0, maxDescendantDepth: 1 });
@@ -542,17 +589,31 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
       .map(r => [digest(r.conversationId), r]));
     const members = new Map();
     const used = new Set();
-    // 先核实最近的委托，缺口再由前一批补齐；无效委托不能提供证据，也不抹掉其他人的有效回报。
-    for (const request of requests.slice().reverse()) {
-      if (!remaining.size) break;
+    const reviewRecords = [];
+
+    // 先配对每笔请求的实际子代理，以便为同一子代理的多轮复核划定互不串台的时间窗
+    const matchedRequests = [];
+    for (const request of requests) {
       const candidates = receipts.filter(r => r.at === request.at && r.passed && !used.has(r) && (request.recipient ?
         r.name === 'send_message' && r.recipient === digest(request.recipient) :
         r.created?.role === request.role && r.created.typeName === request.type));
       if (candidates.length !== 1) continue;
       const receipt = candidates[0];
       used.add(receipt);
-      const child = children.get(receipt.created?.id || receipt.recipient);
+      const childKey = receipt.created?.id || receipt.recipient;
+      const child = children.get(childKey);
       if (!child || child.isRunning || child.status !== 'CASCADE_RUN_STATUS_IDLE') continue;
+      matchedRequests.push({ request, receipt, child, childKey });
+    }
+
+    const relPaths = [...writesByFile.values()].map(v => v.path);
+    const { isGitRepo, targets } = inspectWorkspaceDiffTargets(workspaceRoot, relPaths, local);
+    // 同一子代理多轮请求按其自身回执数组下标顺序隔离，即使两轮请求与回报落在同一秒也绝不串台
+    const childReceiptCursor = new Map();
+
+    // 按请求时间顺序汇总每笔有效独立审查的只读证据；无效委托不能提供证据，也不抹掉其他人的有效回报。
+    for (let idx = 0; idx < matchedRequests.length; idx += 1) {
+      const { request, receipt, child, childKey } = matchedRequests[idx];
       if (!members.has(child)) {
         try { members.set(child, readMember(child, getAntigravityRoot(appDataDir), workspaceRoot)); }
         catch { members.set(child, null); }
@@ -561,20 +622,138 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
       if (!member?.descriptor || !member.models.length || member.models.some(m => !m) ||
           (receipt.created && (member.descriptor.role !== request.role || member.descriptor.typeName !== request.type)) ||
           member.tools.some(name => isWriteToolName(name) || /(?:apply_edits|apply_patch|patch_file|write_to_file|invoke_subagent|run_workflow|^swarm$)/.test(name))) continue;
-      const actions = member.receipts.filter(r => r.passed && r.at >= request.at);
-      const report = actions.findLast(r => r.name === 'send_message' && r.recipient === digest(conversationId));
-      if (!report) continue;
-      const paths = reviewedFiles(actions, report.at);
-      for (const r of actions) {
-        if (r.patches?.length && r.completedAt <= report.at &&
-            (!r.cwd || !relative(workspaceRoot, resolve(workspaceRoot, r.cwd)))) paths.push(...r.patches.map(normPathKey));
+
+      let nextSameChildAt = Infinity;
+      for (let j = idx + 1; j < matchedRequests.length; j += 1) {
+        if (matchedRequests[j].childKey === childKey && matchedRequests[j].request.at >= request.at) {
+          nextSameChildAt = matchedRequests[j].request.at;
+          break;
+        }
       }
-      for (const path of paths) {
-        // 同一条并行工具请求内无法保证先改后审。
-        if (remaining.get(path)?.turnIndex < request.turnIndex) remaining.delete(path);
+      const minCursor = childReceiptCursor.get(childKey) || 0;
+      const isReportToParent = (r) => r.passed && r.name === 'send_message' && r.recipient === digest(conversationId);
+
+      // 当同一子代理存在后续轮次时，在 [minCursor, ...] 内取首个不晚于 nextSameChildAt（含同秒）的回报并推进游标，绝不退化到 Infinity 吞并 R2
+      let reportIdx = -1;
+      if (Number.isFinite(nextSameChildAt)) {
+        for (let k = minCursor; k < member.receipts.length; k += 1) {
+          const r = member.receipts[k];
+          if (r.at >= request.at && r.at <= nextSameChildAt && isReportToParent(r)) {
+            reportIdx = k;
+            break;
+          }
+        }
+        if (reportIdx < 0) continue;
+        childReceiptCursor.set(childKey, reportIdx + 1);
+      } else {
+        for (let k = member.receipts.length - 1; k >= minCursor; k -= 1) {
+          const r = member.receipts[k];
+          if (r.at >= request.at && isReportToParent(r)) {
+            reportIdx = k;
+            break;
+          }
+        }
+        if (reportIdx < 0) continue;
+        childReceiptCursor.set(childKey, reportIdx + 1);
+      }
+
+      const report = member.receipts[reportIdx];
+      // 既取 passed 动作，也取同时间窗内含 partialRange 的 read_file（仅完整送达行，绝不放宽 Swarm 工程终审）
+      const windowActions = [];
+      for (let k = minCursor; k <= reportIdx; k += 1) {
+        const r = member.receipts[k];
+        if (r.at >= request.at && (r.passed || r.partialRange)) windowActions.push(r);
+      }
+      const passedActions = windowActions.filter(r => r.passed);
+
+      const fullFiles = new Set(reviewedFiles(passedActions, report.at));
+      const lineRangesByFile = new Map();
+      const totalLinesByFile = new Map();
+      const partialsByFile = new Map();
+      const deletedFiles = new Set();
+      const addRanges = (fileKey, ranges) => {
+        if (!fileKey || !ranges?.length) return;
+        if (!lineRangesByFile.has(fileKey)) lineRangesByFile.set(fileKey, []);
+        lineRangesByFile.get(fileKey).push(...ranges);
+      };
+
+      for (const r of windowActions) {
+        const doneAt = r.completedAt ?? r.at;
+        if (!(r.at <= report.at && doneAt <= report.at)) continue;
+
+        if (r.name === 'read_file' && r.path) {
+          const fk = normPathKey(r.path);
+          if (r.passed && Array.isArray(r.range)) {
+            addRanges(fk, [[r.range[0], r.range[1]]]);
+            if (r.range[2] > 0) totalLinesByFile.set(fk, r.range[2]);
+          } else if (r.partialRange) {
+            if (!partialsByFile.has(fk)) partialsByFile.set(fk, []);
+            partialsByFile.get(fk).push(r.partialRange);
+          }
+        }
+
+        // 真实 git 仓一律按 diffHunks / diffDeleted 逐 hunk 核验（防半暂存无 HEAD diff 绕过）；仅非 git 兼容环境沿用 patches -> fullFiles
+        if (r.passed && r.patches?.length && !isGitRepo && (!r.cwd || !relative(workspaceRoot, resolve(workspaceRoot, r.cwd)))) {
+          for (const p of r.patches) fullFiles.add(normPathKey(p));
+        }
+        if (r.passed && r.diffHunks?.size && (!r.cwd || !relative(workspaceRoot, resolve(workspaceRoot, r.cwd)))) {
+          for (const [fk, ranges] of r.diffHunks) addRanges(fk, ranges);
+        }
+        if (r.passed && r.diffDeleted?.size && (!r.cwd || !relative(workspaceRoot, resolve(workspaceRoot, r.cwd)))) {
+          for (const fk of r.diffDeleted) deletedFiles.add(fk);
+        }
+        if (r.passed && r.batchDiffHunks?.size) {
+          for (const [fk, ranges] of r.batchDiffHunks) addRanges(fk, ranges);
+        }
+        if (r.passed && r.batchDiffDeleted?.size) {
+          for (const fk of r.batchDiffDeleted) deletedFiles.add(fk);
+        }
+      }
+
+      for (const [fk, partialList] of partialsByFile) {
+        const resolved = resolvePartialReadCoverage(partialList);
+        if (resolved.ranges.length) addRanges(fk, resolved.ranges);
+        if (resolved.totalLines > 0 && !totalLinesByFile.has(fk)) totalLinesByFile.set(fk, resolved.totalLines);
+      }
+
+      for (const [fk, rawRanges] of lineRangesByFile) {
+        const merged = mergeLineRanges(rawRanges);
+        lineRangesByFile.set(fk, merged);
+        const total = totalLinesByFile.get(fk);
+        if (total > 0 && merged.length === 1 && merged[0][0] === 1 && merged[0][1] === total) {
+          fullFiles.add(fk);
+        }
+      }
+
+      reviewRecords.push({
+        turnIndex: request.turnIndex,
+        fullFiles,
+        lineRangesByFile,
+        totalLinesByFile,
+        deletedFiles
+      });
+    }
+
+    const missingFiles = [];
+    const gaps = [];
+
+    for (const [key, { path, writes: fileWrites }] of writesByFile) {
+      const targetInfo = targets.get(key) || { mode: 'full_file', path };
+      const check = verifyFileReviewCoverage({
+        workspaceRoot,
+        relPath: path,
+        fileWrites,
+        exemptPostWrites: exemptByFile.get(key) || [],
+        targetInfo,
+        reviewRecords
+      });
+      if (!check.verified) {
+        missingFiles.push(path);
+        gaps.push({ path, ranges: check.missingRanges || [], mode: check.mode });
       }
     }
-    return [...remaining.values()].map(item => item.path);
+
+    return detailed ? { missingFiles, gaps } : missingFiles;
   } catch { return null; }
 }
 

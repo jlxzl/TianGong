@@ -26,6 +26,7 @@ import {
   validateBlueprint
 } from '../../core/blueprint.mjs';
 import { unverifiedReviewFiles } from '../../core/blueprint-evidence.mjs';
+import { formatUncoveredGapLabel } from '../../core/daily-review-evidence.mjs';
 import { recordDailyReviewIntercept, recordDailyReviewOutcome } from '../../core/daily-review-stats.mjs';
 import { readInstalledVersion } from '../../core/updater.mjs';
 import { REPO_REL, resolveReviewChecklistPath } from '../../core/repo-tiangong.mjs';
@@ -340,49 +341,58 @@ function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
     if (!p) return actions;
 
     let lines = 0;
+    let isCreate = false;
+    let opaque = false;
+    const editSpans = [];
     if (lower === 'edit_file') {
       const edits = unwrapArray(args.Edits ?? args.edits);
       if (edits.length > 0) {
         for (const item of edits) {
-          lines += countChangedLines(
-            unwrapString(item?.Target ?? item?.target),
-            unwrapString(item?.Replacement ?? item?.replacement)
-          );
+          const target = unwrapString(item?.Target ?? item?.target);
+          const replacement = unwrapString(item?.Replacement ?? item?.replacement);
+          const delta = countChangedLines(target, replacement);
+          lines += delta;
+          if (delta > 0) editSpans.push({ target, replacement });
         }
       } else {
-        lines = countChangedLines(
-          unwrapString(args.Target ?? args.target),
-          unwrapString(args.Replacement ?? args.replacement)
-        );
+        const target = unwrapString(args.Target ?? args.target);
+        const replacement = unwrapString(args.Replacement ?? args.replacement);
+        lines = countChangedLines(target, replacement);
+        if (lines > 0) editSpans.push({ target, replacement });
       }
     } else if (lower === 'write_file' || lower === 'write_to_file') {
+      isCreate = true;
       lines = Math.max(1, countTextLines(unwrapString(args.Content ?? args.content ?? args.CodeContent)));
     } else if (lower === 'replace_file_content') {
-      lines = countChangedLines(
-        unwrapString(args.TargetContent ?? args.targetContent),
-        unwrapString(args.ReplacementContent ?? args.replacementContent)
-      );
+      const target = unwrapString(args.TargetContent ?? args.targetContent);
+      const replacement = unwrapString(args.ReplacementContent ?? args.replacementContent);
+      lines = countChangedLines(target, replacement);
+      if (lines > 0) editSpans.push({ target, replacement });
     } else if (lower === 'multi_replace_file_content') {
       const chunks = unwrapArray(args.ReplacementChunks ?? args.replacementChunks);
       if (chunks.length > 0) {
         for (const ch of chunks) {
-          lines += countChangedLines(
-            unwrapString(ch?.TargetContent ?? ch?.targetContent),
-            unwrapString(ch?.ReplacementContent ?? ch?.replacementContent)
-          );
+          const target = unwrapString(ch?.TargetContent ?? ch?.targetContent);
+          const replacement = unwrapString(ch?.ReplacementContent ?? ch?.replacementContent);
+          const delta = countChangedLines(target, replacement);
+          lines += delta;
+          if (delta > 0) editSpans.push({ target, replacement });
         }
       } else {
+        opaque = true;
         lines = 10;
       }
     } else if (lower === 'apply_patch' || lower === 'patch_file') {
+      opaque = true;
       lines = countPatchChangedLines(unwrapString(args.Patch ?? args.patch ?? args.Content ?? args.content));
     } else {
+      opaque = true;
       lines = 10;
     }
 
     const safeLines = Math.max(0, lines);
     if (safeLines > 0) {
-      actions.push({ type: 'write', path: p, lines: safeLines });
+      actions.push({ type: 'write', path: p, lines: safeLines, isCreate, opaque, editSpans });
     }
     return actions;
   }
@@ -400,23 +410,32 @@ function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
         sawPath = true;
         const fullPath = cwd && !/^[A-Za-z]:[\\/]|^\//.test(rawP) ? `${cwd}/${rawP}` : rawP;
         let lines = 0;
+        let isCreate = false;
+        let opaque = false;
+        const editSpans = [];
         if (typeof item.create === 'string') {
+          isCreate = true;
           lines = Math.max(1, countTextLines(item.create));
         } else if (Array.isArray(item.hunks) && item.hunks.length > 0) {
           for (const h of item.hunks) {
-            lines += countChangedLines(unwrapString(h?.target), unwrapString(h?.replacement));
+            const target = unwrapString(h?.target);
+            const replacement = unwrapString(h?.replacement);
+            const delta = countChangedLines(target, replacement);
+            lines += delta;
+            if (delta > 0) editSpans.push({ target, replacement });
           }
         } else {
+          opaque = true;
           lines = 10;
         }
         if (lines > 0) {
-          actions.push({ type: 'write', path: fullPath, lines });
+          actions.push({ type: 'write', path: fullPath, lines, isCreate, opaque, editSpans });
         }
       }
     } else if (typeof args.edits === 'string' && args.edits.trim()) {
       for (const p of extractPathsFromTruncatedEdits(args.edits, cwd)) {
         sawPath = true;
-        actions.push({ type: 'write', path: p, lines: 12 });
+        actions.push({ type: 'write', path: p, lines: 12, isCreate: false, opaque: true, editSpans: [] });
       }
       if (!sawPath) {
         actions.push({ type: 'truncated_batch_edit' });
@@ -436,17 +455,26 @@ function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
           if (!rawP) continue;
           const fullPath = cwd && !/^[A-Za-z]:[\\/]|^\//.test(rawP) ? `${cwd}/${rawP}` : rawP;
           let lines = 0;
+          let isCreate = false;
+          let opaque = false;
+          const editSpans = [];
           if (typeof item?.create === 'string') {
+            isCreate = true;
             lines = Math.max(1, countTextLines(item.create));
           } else if (Array.isArray(item?.hunks) && item.hunks.length > 0) {
             for (const h of item.hunks) {
-              lines += countChangedLines(unwrapString(h?.target), unwrapString(h?.replacement));
+              const target = unwrapString(h?.target);
+              const replacement = unwrapString(h?.replacement);
+              const delta = countChangedLines(target, replacement);
+              lines += delta;
+              if (delta > 0) editSpans.push({ target, replacement });
             }
           } else {
+            opaque = true;
             lines = 10;
           }
           if (lines > 0) {
-            actions.push({ type: 'write', path: fullPath, lines });
+            actions.push({ type: 'write', path: fullPath, lines, isCreate, opaque, editSpans });
           }
         }
       }
@@ -591,7 +619,10 @@ export function analyzeCurrentTurnDailyReview(entries, {
             fileKey: normalizeFileKey(p),
             rawPath: normalizeRawFilePath(p),
             displayPath: toDisplayFileLabel(p),
-            lines: 12
+            lines: 12,
+            isCreate: false,
+            opaque: true,
+            editSpans: []
           });
         }
       }
@@ -618,7 +649,10 @@ export function analyzeCurrentTurnDailyReview(entries, {
               fileKey: normalizeFileKey(act.path),
               rawPath: normalizeRawFilePath(act.path),
               displayPath: toDisplayFileLabel(act.path),
-              lines: act.lines
+              lines: act.lines,
+              isCreate: Boolean(act.isCreate),
+              opaque: Boolean(act.opaque),
+              editSpans: Array.isArray(act.editSpans) ? act.editSpans : []
             });
           }
         } else if (act.type === 'review') {
@@ -735,10 +769,14 @@ export function analyzeCurrentTurnDailyReview(entries, {
     if (w.seq < latestReview.seq) reviewedKeys.add(w.fileKey);
   }
   const postReviewNewFileMap = new Map();
+  const postReviewModifiedFileMap = new Map();
   let postReviewChangedLines = 0;
   for (const w of writes) {
     if (w.seq > latestReview.seq) {
       postReviewChangedLines += w.lines;
+      if (!postReviewModifiedFileMap.has(w.fileKey)) {
+        postReviewModifiedFileMap.set(w.fileKey, w.displayPath);
+      }
       if (!reviewedKeys.has(w.fileKey) && !postReviewNewFileMap.has(w.fileKey)) {
         postReviewNewFileMap.set(w.fileKey, w.displayPath);
       }
@@ -746,6 +784,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
   }
 
   const postReviewNewFiles = [...postReviewNewFileMap.values()];
+  const postReviewModifiedFiles = [...postReviewModifiedFileMap.values()];
   if (postReviewNewFiles.length === 0 && postReviewChangedLines < minChangedLines) {
     return {
       hasSubstantiveWrite: true,
@@ -759,6 +798,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
       changedLines: totalChangedLines,
       writeAnchor,
       postReviewNewFiles: [],
+      postReviewModifiedFiles,
       postReviewChangedLines,
       reviewCount: postStartReviews.length
     };
@@ -777,6 +817,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
     changedLines: totalChangedLines,
     writeAnchor,
     postReviewNewFiles,
+    postReviewModifiedFiles,
     postReviewChangedLines,
     reviewCount: postStartReviews.length
   };
@@ -892,6 +933,15 @@ function resolveAuditTargetsFromPayload(frontendFiles, payload) {
   return targets;
 }
 
+function formatGapItems(gaps, fallbackFiles = [], maxShow = 12) {
+  const items = Array.isArray(gaps) && gaps.length > 0
+    ? gaps.map((g) => formatUncoveredGapLabel(g.path, g.ranges))
+    : (Array.isArray(fallbackFiles) ? fallbackFiles : []);
+  if (!items.length) return '';
+  if (items.length <= maxShow) return items.join('、');
+  return `${items.slice(0, maxShow).join('、')} 等共 ${items.length} 个文件`;
+}
+
 function buildDailyReviewGateReason({
   exitKind,
   analysis,
@@ -912,9 +962,10 @@ function buildDailyReviewGateReason({
     : '【天工日常代码审查门禁·收尾兜底】拦截未经独立盲审直接收尾';
 
   if (analysis.reasonCode === 'unverified_delegation') {
-    const gaps = analysis.missingFiles?.length ? '仅补查以下文件：' + analysis.missingFiles.join('、') + '。' : '未能核实覆盖范围，请先核对本轮业务变更。';
+    const gapText = formatGapItems(analysis.missingGaps, analysis.missingFiles);
+    const gaps = gapText ? `仅补查以下文件/改动行段：${gapText}。` : '未能核实覆盖范围，请先核对本轮业务变更。';
     return header + '：仅有委托不能证明完成。先核对在途成员、实际读取和回报，禁止重复派工。' + gaps +
-      '优先请原审查员用 read_file 或 git diff 补证并向主会话回报；无法确认时列出未验证项，不要宣称通过。';
+      '优先请原审查员对上述漏审行段用 read_file（超 46KB 按 ByteOffset 续读）或 fast_batch_search(type="git", pattern="diff -- <path>") 补证并向主会话回报；确需终端完整 git diff 时，可单派首行带 [readonly] 的 self 只读审查员；无法确认时列出未验证项，不要宣称通过。';
   }
   const fileList = analysis.substantiveFiles.join('、') || '实质源码';
   const deltaSummary = analysis.reasonCode === 'modified_after_review'
@@ -928,6 +979,17 @@ function buildDailyReviewGateReason({
     `- 本轮实质改动文件：${fileList}`,
     `- 审查规范（按需 read_file，不以自审或探索子代理替代独立盲审）：${reviewSkillPath}`
   ];
+
+  if (analysis.reasonCode === 'modified_after_review') {
+    const postMod = Array.isArray(analysis.postReviewModifiedFiles) ? analysis.postReviewModifiedFiles : [];
+    if (postMod.length > 0) {
+      lines.push(`- 审后变动待复核文件（共 ${postMod.length} 个）：${postMod.slice(0, 12).join('、')}${postMod.length > 12 ? ` 等` : ''}`);
+    }
+    const priorMissedText = formatGapItems(analysis.priorMissedGaps, []);
+    if (priorMissedText) {
+      lines.push(`- 首轮审查漏覆行段（请一并补查）：${priorMissedText}`);
+    }
+  }
 
   if (checklistPaths.length > 0) {
     lines.push(`- 项目自检清单（传给审查专家逐条核对）：${checklistPaths.join('、')}`);
@@ -949,8 +1011,16 @@ function buildDailyReviewGateReason({
     lines.push(`- 仓库卫生静态线索（请审查员对照核实 file:line，确认属实一并纳入修复清单）：\n${hygieneAuditText}`);
   }
 
+  if (analysis.reasonCode === 'modified_after_review') {
+    lines.push(
+      '- 审后复核指引：优先通过 send_message 唤醒原审查员，仅针对上述审后改动文件（及如有首轮漏覆行段）用 read_file 或 fast_batch_search(type="git", pattern="diff -- <path>") 定向复核补证并回报，无需重审未动大文件；确需终端完整 git diff 时，可单派首行带 [readonly] 的 self 只读审查员。'
+    );
+  } else {
+    lines.push(
+      '- 按变动类型派出 1–3 名正交对抗只读审查子代理（invoke_subagent, TypeName: "research", Model: "flash"，Role 含 Reviewer/Auditor/审查，Prompt 给每人对应的变更路径、符号、公共契约和自检清单路径；合计覆盖全部变更，不重复整仓摸底，跨界风险交叉取证），重点交叉核查：状态机/并发/静默失败、与未改既有文件的耦合与宿主边界、规格符合度与测试反证。'
+    );
+  }
   lines.push(
-    '- 按变动类型派出 1–3 名正交对抗只读审查子代理（invoke_subagent, TypeName: "research", Model: "flash"，Role 含 Reviewer/Auditor/审查，Prompt 给每人对应的变更路径、符号、公共契约和自检清单路径；合计覆盖全部变更，不重复整仓摸底，跨界风险交叉取证），重点交叉核查：状态机/并发/静默失败、与未改既有文件的耦合与宿主边界、规格符合度与测试反证。',
     '- 收到报告后由主会话逐条 read_file 核实并修复确认问题，重跑构建/单测后即可正常提交或收尾（单次跳过请在用户消息中附带 #skip-review）。'
   );
 
@@ -1010,16 +1080,47 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
   });
 
   if (!skippedByTag && batch) {
-    // 仅保留既有的末轮定向小修豁免。出现新的审查委托后，逐文件重新计算所需版本。
     const latest = batch.requests.at(-1);
-    const writes = analysis.reasonCode === 'targeted_fix_after_review'
-      ? batch.writes.filter(w => w.seq < latest.seq) : batch.writes;
-    const missing = unverifiedReviewFiles({ ...batch, writes, conversationId, appDataDir,
-      workspaceRoot: resolveWorkspaceHintFromPayload(payload) });
-    if (!missing || missing.length) {
-      analysis.needsReview = true;
-      analysis.reasonCode = 'unverified_delegation';
-      analysis.missingFiles = missing;
+    const wsRoot = resolveWorkspaceHintFromPayload(payload);
+    if (analysis.reasonCode === 'modified_after_review') {
+      // 保留 modified_after_review 主因语义，仅补充检查“审前已改且审后未动文件”是否仍有首轮漏审行段
+      const postKeys = new Set(batch.writes.filter(w => w.seq > latest.seq).map(w => w.fileKey));
+      const untouchedPriorWrites = batch.writes.filter(w => w.seq < latest.seq && !postKeys.has(w.fileKey));
+      if (untouchedPriorWrites.length > 0) {
+        const priorCheck = unverifiedReviewFiles({
+          ...batch,
+          writes: untouchedPriorWrites,
+          conversationId,
+          appDataDir,
+          workspaceRoot: wsRoot,
+          detailed: true
+        });
+        if (priorCheck?.gaps?.length) {
+          analysis.priorMissedGaps = priorCheck.gaps;
+        }
+      }
+    } else {
+      // 仅保留既有的末轮定向小修豁免。出现新的审查委托后，逐文件核验改动覆盖。
+      const isTargetedFix = analysis.reasonCode === 'targeted_fix_after_review';
+      const writes = isTargetedFix
+        ? batch.writes.filter(w => w.seq < latest.seq) : batch.writes;
+      const exemptPostWrites = isTargetedFix
+        ? batch.writes.filter(w => w.seq > latest.seq) : [];
+      const verified = unverifiedReviewFiles({
+        ...batch,
+        writes,
+        exemptPostWrites,
+        conversationId,
+        appDataDir,
+        workspaceRoot: wsRoot,
+        detailed: true
+      });
+      if (!verified || verified.missingFiles.length) {
+        analysis.needsReview = true;
+        analysis.reasonCode = 'unverified_delegation';
+        analysis.missingFiles = verified ? verified.missingFiles : null;
+        analysis.missingGaps = verified ? verified.gaps : [];
+      }
     }
   }
 

@@ -243,7 +243,8 @@ export function isSubstantiveCodePath(rawPath) {
   if (/(?:^|\/)(?:\.tiangong\/(?:execution-board\.md|relay-state\.json|swarm-blueprint\.json|pause-checkpoint\.md)|\.claude\/plans\/)/.test(lower)) return false;
   if (/(?:^|\/)release\/release-notes-[^/]+\.md$/.test(lower)) return false;
 
-  const base = basename(lower);
+  const rawBase = basename(normalized);
+  const base = rawBase.toLowerCase();
   if (!base) return false;
   if (IGNORED_BASENAMES.has(base)) return false;
 
@@ -252,9 +253,13 @@ export function isSubstantiveCodePath(rawPath) {
 
   // 排除纯测试/夹具目录及测试文件本身（若仅修改测试，单测运行本身即等价于目标验证）
   if (/(?:^|\/)(?:test|tests|__tests__|__mocks__|spec|specs|fixtures)\//.test(lower)) return false;
+  // .NET / 跨语言测试项目目录（如 BozhonDt.Tests/、Foo.UnitTests/、Bar.IntegrationTests/、App.Test/、Core.Specs/）
+  if (/(?:^|\/)[^/]+\.(?:(?:unit|integration|functional|e2e)?tests?|specs?|fixtures)\//.test(lower)) return false;
   if (/\.(?:test|spec)\.[a-z0-9]+$/.test(base)) return false;
   if (/_test\.(?:go|py|rs|js|mjs|cjs|ts|tsx)$/.test(base)) return false;
   if (/^test_[^/]+\.py$/.test(base)) return false;
+  // PascalCase 复数测试类（如 ProjectShiftPolicyAndGuardTests.cs、OrderServiceTests.java），避开 Contest/Latest/ABTest 等业务词
+  if (/^.+Tests\.(?:cs|fs|vb|java|kt|kts)$/.test(rawBase)) return false;
 
   if (CODE_BASENAMES.has(base)) return true;
   if (ext && CODE_EXTS.has(ext)) return true;
