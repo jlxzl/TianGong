@@ -80,7 +80,6 @@ import { applyMemoryPatch, materializeMemoryFile } from '../core/memory-service.
 import {
   EFFORT_LABELS,
   MODEL_CATALOG,
-  RESEARCH_SUBAGENT_MODELS,
   getEffectiveCatalogInfo
 } from '../core/models.mjs';
 import { buildPluginContextTaxReport, scanPrefixFingerprintsOnce } from '../core/prefix-fingerprint.mjs';
@@ -166,7 +165,7 @@ import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.1.5';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.2.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -234,7 +233,8 @@ const POLICY_KEY_LABELS = Object.freeze({
   'modelRouting.autoFillModelByRoleName': '漏填模型按角色名自动补填',
   'modelRouting.enforceMonitorModel': '强制锁定 monitor 模型',
   'modelRouting.enforceResearchSubagentFlash': '只读子代理自动降档',
-  'modelRouting.researchSubagentModel': 'research 子代理目标模型',
+  'modelRouting.overrideSubagentFlash': '接管主会话 flash 子代理为固定模型',
+  'modelRouting.researchSubagentModel': '子代理轻量 / flash 目标模型',
   'modelRouting.readOnlySubagentTypes': '只读子代理类型白名单',
   'modelRouting.roles.l1Core': 'L1 攻坚默认模型',
   'modelRouting.roles.codeReviewer': '代码审查员默认模型',
@@ -1244,7 +1244,6 @@ export function createCdpBridge(options = {}) {
       return {
         models: Array.isArray(info?.models) ? info.models : MODEL_CATALOG,
         effortLabels: EFFORT_LABELS,
-        researchSubagentModels: RESEARCH_SUBAGENT_MODELS,
         source: info?.source || 'builtin',
         fetchedAt: Number(info?.fetchedAt) || 0
       };
@@ -1252,7 +1251,6 @@ export function createCdpBridge(options = {}) {
       return {
         models: MODEL_CATALOG,
         effortLabels: EFFORT_LABELS,
-        researchSubagentModels: RESEARCH_SUBAGENT_MODELS,
         source: 'builtin',
         fetchedAt: 0
       };

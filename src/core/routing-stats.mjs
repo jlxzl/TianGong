@@ -14,7 +14,7 @@ import {
 import { getPluginDataDir } from './settings.mjs';
 
 export const ROUTING_STATS_VERSION = 1;
-const VALID_FAMILIES = new Set(['hydrogen', 'flash']);
+const VALID_FAMILIES = new Set(['hydrogen', 'helium', 'flash']);
 const VALID_TOOLS = new Set(['swarmAdd', 'invokeSubagent']);
 
 export function getRoutingStatsPath(dataDir) {
@@ -27,6 +27,7 @@ export function createDefaultRoutingStats() {
     lightweightRoutes: 0,
     byFamily: {
       hydrogen: 0,
+      helium: 0,
       flash: 0
     },
     byTool: {
@@ -64,17 +65,19 @@ export function sanitizeRoutingStats(raw) {
   const byFamily = raw.byFamily && typeof raw.byFamily === 'object' && !Array.isArray(raw.byFamily) ? raw.byFamily : {};
   const byTool = raw.byTool && typeof raw.byTool === 'object' && !Array.isArray(raw.byTool) ? raw.byTool : {};
   const hydrogen = toNonNegInt(byFamily.hydrogen);
+  const helium = toNonNegInt(byFamily.helium);
   const flash = toNonNegInt(byFamily.flash);
   const swarmAdd = toNonNegInt(byTool.swarmAdd);
   const invokeSubagent = toNonNegInt(byTool.invokeSubagent);
   const rawTotal = toNonNegInt(raw.lightweightRoutes);
-  const lightweightRoutes = Math.max(rawTotal, hydrogen + flash);
+  const lightweightRoutes = Math.max(rawTotal, hydrogen + helium + flash);
 
   return {
     version: ROUTING_STATS_VERSION,
     lightweightRoutes,
     byFamily: {
       hydrogen,
+      helium,
       flash
     },
     byTool: {
@@ -133,6 +136,7 @@ export function recordLightweightRoute(
         lightweightRoutes: current.lightweightRoutes + safeCount,
         byFamily: {
           hydrogen: current.byFamily.hydrogen + (family === 'hydrogen' ? safeCount : 0),
+          helium: current.byFamily.helium + (family === 'helium' ? safeCount : 0),
           flash: current.byFamily.flash + (family === 'flash' ? safeCount : 0)
         },
         byTool: {

@@ -7042,3 +7042,180 @@ test('设置中心两级导航（6 一级分组 + 头部二级 Tab）、跨子�
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('设置面板子代理固定模型双级联动（过滤 Orchestrator）、接管 flash 开关与 Helium 分流展示', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-subagent-model-'));
+  try {
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '1.1.5',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: {
+              lightweightRoutes: 7,
+              byFamily: { hydrogen: 2, helium: 4, flash: 1 },
+              byTool: { swarmAdd: 2, invokeSubagent: 5 },
+              estimatedSavedUsd: 0.42
+            },
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '1.1.5', latestVersion: null },
+            catalog: {
+              models: [
+                { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+                { id: 'gemini-helium', label: 'Gemini Helium', efforts: ['low', 'medium', 'high', 'xhigh'] },
+                { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', efforts: ['low', 'medium', 'high'] },
+                { id: 'gemini-pro-orchestrator-neon', label: 'Orchestrator (Neon)', efforts: ['low', 'medium', 'high', 'xhigh'] }
+              ],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' }
+            }
+          };
+        }
+        if (method === 'panel.saveSettings') {
+          const saved = saveSettings(params.patch, { dataDir });
+          return { settings: saved };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      // 1) 概览分流明细完整渲染 Helium / Hydrogen / Flash
+      assert.equal(sr.getElementById('stat-lightweight-count').textContent, '7 次');
+      assert.equal(sr.getElementById('stat-lightweight-breakdown').textContent, 'Helium 4 / Hydrogen 2 / Flash 1');
+
+      // 2) 子代理模型下拉只列具名非 Orchestrator 模型，不再含 flash/pro/inherit 抽象档位
+      const modelSel = sr.getElementById('research-model');
+      const effortSel = sr.getElementById('research-model-effort');
+      const overrideToggle = sr.getElementById('override-subagent-flash');
+      const optionIds = Array.from(modelSel.children).map((opt) => opt.value);
+      assert.deepEqual(optionIds, ['gemini-4-neon', 'gemini-helium', 'gemini-4-carbon']);
+      assert.equal(modelSel.value, 'gemini-helium');
+      assert.equal(effortSel.value, 'high');
+      assert.equal(overrideToggle.checked, true);
+
+      // 3) 切换为 Gemini Helium (XHigh) 并持久化
+      effortSel.value = 'xhigh';
+      effortSel.dispatch('change');
+      await waitFor(() => loadSettings({ dataDir }).modules.quotaGuard.modelRouting.researchSubagentModel === 'gemini-helium-xhigh');
+
+      // 4) 切换至仅有 low/medium/high 的 Gemini 4 Carbon 时自动回落思考强度至 high
+      modelSel.value = 'gemini-4-carbon';
+      modelSel.dispatch('change');
+      assert.equal(effortSel.value, 'high');
+      await waitFor(() => loadSettings({ dataDir }).modules.quotaGuard.modelRouting.researchSubagentModel === 'gemini-4-carbon-high');
+
+      // 5) 关闭「接管 flash 为固定模型」开关并验证持久化
+      overrideToggle.checked = false;
+      overrideToggle.dispatch('change');
+      await waitFor(() => loadSettings({ dataDir }).modules.quotaGuard.modelRouting.overrideSubagentFlash === false);
+
+      // 6) 搜索「接管」精确命中子代理卡片与开关行，不误隐卡片标题
+      session.panel.selectTab('settings');
+      const searchInput = sr.getElementById('settings-search-input');
+      searchInput.value = '接管主会话';
+      searchInput.dispatch('input');
+      assert.equal(sr.getElementById('fs-routing').hasAttribute('hidden'), false);
+      assert.equal(sr.getElementById('subagent-target-card').hasAttribute('hidden'), true);
+      searchInput.value = '子代理固定模型';
+      searchInput.dispatch('input');
+      const subagentCard = sr.getElementById('subagent-target-card');
+      assert.equal(subagentCard.hasAttribute('hidden'), false);
+      const subagentCols = subagentCard.querySelectorAll('.field-col');
+      assert.equal(subagentCols.length, 2);
+      assert.ok(subagentCols.every((col) => !col.hasAttribute('hidden')));
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('设置面板空模型目录不降级已保存 xhigh，且搜索态刷新模型目录保持过滤结果', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-empty-cat-'));
+  try {
+    saveSettings({
+      modules: {
+        quotaGuard: {
+          modelRouting: {
+            researchSubagentModel: 'gemini-helium-xhigh'
+          }
+        }
+      }
+    }, { dataDir });
+
+    let refreshed = false;
+    const session = await mountPanelInMockSandbox({
+      initialSettings: loadSettings({ dataDir }),
+      callHostImpl: async (method, params) => {
+        if (method === 'panel.getState') {
+          return {
+            version: '1.2.0',
+            settings: loadSettings({ dataDir }),
+            quota: { available: false, fiveHour: null, weekly: null },
+            events: [],
+            routingStats: null,
+            cacheStats: null,
+            updateState: { status: 'current', currentVersion: '1.2.0', latestVersion: null },
+            catalog: {
+              models: [],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' }
+            }
+          };
+        }
+        if (method === 'panel.refreshModelCatalog') {
+          refreshed = true;
+          return {
+            catalog: {
+              models: [
+                { id: 'gemini-4-neon', label: 'Gemini 4 Neon', efforts: ['low', 'medium', 'high', 'xhigh'] },
+                { id: 'gemini-helium', label: 'Gemini Helium', efforts: ['low', 'medium', 'high', 'xhigh'] }
+              ],
+              effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' }
+            }
+          };
+        }
+        if (method === 'panel.saveSettings') {
+          const saved = saveSettings(params.patch, { dataDir });
+          return { settings: saved };
+        }
+        return {};
+      }
+    });
+
+    try {
+      const sr = session.shadowRoot;
+      const modelSel = sr.getElementById('research-model');
+      const effortSel = sr.getElementById('research-model-effort');
+      assert.equal(modelSel.value, 'gemini-helium');
+      assert.equal(effortSel.value, 'xhigh');
+
+      // 切换无关开关并保存，不应把已存 gemini-helium-xhigh 脏写成 high
+      const overrideToggle = sr.getElementById('override-subagent-flash');
+      overrideToggle.checked = false;
+      overrideToggle.dispatch('change');
+      await waitFor(() => loadSettings({ dataDir }).modules.quotaGuard.modelRouting.overrideSubagentFlash === false);
+      assert.equal(loadSettings({ dataDir }).modules.quotaGuard.modelRouting.researchSubagentModel, 'gemini-helium-xhigh');
+
+      // 在搜索态点击刷新目录后，重绘的 roles-list 与搜索过滤仍保持生效
+      session.panel.selectTab('settings');
+      const searchInput = sr.getElementById('settings-search-input');
+      searchInput.value = '接管主会话';
+      searchInput.dispatch('input');
+      assert.equal(sr.getElementById('subagent-target-card').hasAttribute('hidden'), true);
+      sr.getElementById('btn-refresh-model-catalog').click();
+      await waitFor(() => refreshed);
+      assert.equal(sr.getElementById('subagent-target-card').hasAttribute('hidden'), true);
+      assert.equal(sr.getElementById('fs-routing').hasAttribute('hidden'), false);
+    } finally {
+      session.panel.unmount();
+    }
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});

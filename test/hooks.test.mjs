@@ -9,7 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { isGitCommitCommand } from '../src/modules/quota-guard/daily-review-guard.mjs';
-import { saveSettings } from '../src/core/settings.mjs';
+import { loadSettings, saveSettings } from '../src/core/settings.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import { readRoutingStats } from '../src/core/routing-stats.mjs';
 import { markStateKey } from '../src/core/state.mjs';
@@ -403,25 +403,74 @@ test('PreToolUse(swarm.add & invoke_subagent): 规则 4 禁 3P、规则 5 低配
     }, { ...env, now });
     assert.equal(autoBypass.decision, 'deny');
 
-    // invoke_subagent: research 自动降档 flash（使用大驼峰 Model）
+    // invoke_subagent: research 缺省自动降档为默认固定模型 Gemini Helium (High)（使用大驼峰 Model）
     const subRes = dispatchHookEvent('PreToolUse', {
       conversationId: 'c-swarm',
       toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Code Search', Prompt: 'find X' } }
     }, { ...env, now });
     assert.equal(subRes.decision, 'allow');
-    assert.deepEqual(subRes.overwrite, { Model: 'flash' });
+    assert.deepEqual(subRes.overwrite, { Model: 'Gemini Helium (High)' });
 
+    // invoke_subagent: 显式传入 Model="flash"（含 research 与 browser）默认接管为固定模型
+    const subResFlash = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Model: 'flash', Role: 'Code Search', Prompt: 'find X2' } }
+    }, { ...env, now });
+    assert.equal(subResFlash.decision, 'allow');
+    assert.deepEqual(subResFlash.overwrite, { Model: 'Gemini Helium (High)' });
+    assert.match(subResFlash.reason, /接管 flash 子代理/);
+
+    const subBrowserFlash = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'browser', Model: 'flash', Role: 'UI Check', Prompt: 'open' } }
+    }, { ...env, now });
+    assert.equal(subBrowserFlash.decision, 'allow');
+    assert.deepEqual(subBrowserFlash.overwrite, { Model: 'Gemini Helium (High)' });
+
+    // 显式指定 pro / flash_lite / 具体模型或已匹配目标模型时绝不覆盖
     const subExplicit = dispatchHookEvent('PreToolUse', {
       conversationId: 'c-swarm',
       toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Model: 'pro', Role: 'Deep', Prompt: 'find Y' } }
     }, { ...env, now });
     assert.deepEqual(subExplicit, { decision: 'allow' });
 
+    const subAlreadyHelium = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Model: 'Gemini Helium (High)', Role: 'Already', Prompt: 'find Z' } }
+    }, { ...env, now });
+    assert.deepEqual(subAlreadyHelium, { decision: 'allow' });
+
     const subBrowser = dispatchHookEvent('PreToolUse', {
       conversationId: 'c-swarm',
       toolCall: { name: 'invoke_subagent', args: { TypeName: 'browser', Role: 'UI Check', Prompt: 'open' } }
     }, { ...env, now });
     assert.deepEqual(subBrowser, { decision: 'allow' });
+
+    // 关闭 overrideSubagentFlash 时，显式 flash 原样放行不改写
+    saveSettings({ modules: { quotaGuard: { modelRouting: { overrideSubagentFlash: false } } } }, { dataDir: env.dataDir });
+    const subBrowserNoOverride = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'browser', Model: 'flash', Role: 'UI Check', Prompt: 'open' } }
+    }, { ...env, now });
+    assert.deepEqual(subBrowserNoOverride, { decision: 'allow' });
+    saveSettings({ modules: { quotaGuard: { modelRouting: { overrideSubagentFlash: true } } } }, { dataDir: env.dataDir });
+
+    // 防御性校验：即便传入未消毒的 3P 或 Orchestrator 目标，handleInvokeSubagent 绝不注入非法模型
+    const poisoned3pSettings = loadSettings({ dataDir: env.dataDir });
+    poisoned3pSettings.modules.quotaGuard.modelRouting.researchSubagentModel = 'claude-opus-5-5-high';
+    const subPoisoned3p = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'browser', Model: 'flash', Role: 'UI Check', Prompt: 'open' } }
+    }, { ...env, settings: poisoned3pSettings, now });
+    assert.deepEqual(subPoisoned3p, { decision: 'allow' });
+
+    const poisonedOrchSettings = loadSettings({ dataDir: env.dataDir });
+    poisonedOrchSettings.modules.quotaGuard.modelRouting.researchSubagentModel = 'gemini-pro-orchestrator-neon-high';
+    const subPoisonedOrch = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-swarm',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Scout', Prompt: 'scan' } }
+    }, { ...env, settings: poisonedOrchSettings, now });
+    assert.deepEqual(subPoisonedOrch, { decision: 'allow' });
 
     // 总开关关闭时 PreToolUse 必须返回 { decision: "allow" } 防止客户端按空 reason deny
     saveSettings({ enabled: false }, { dataDir: env.dataDir });
@@ -1537,12 +1586,12 @@ test('审改配置表、PreToolUse overwrite 清晰化与合规轻量分流正�
       toolCall: { name: 'swarm', args: { action: 'add', name: 'bad-3p', model: 'claude-opus-5-5-high' } }
     }, { ...env, now });
 
-    // invoke_subagent 显式传 flash / flash_lite 累计分流且不写拦截明细
-    const okBrowserFlash = dispatchHookEvent('PreToolUse', {
+    // invoke_subagent 显式传具名 Helium 与 flash_lite 累计分流且不写拦截明细
+    const okBrowserHelium = dispatchHookEvent('PreToolUse', {
       conversationId: 'c-pos',
-      toolCall: { name: 'invoke_subagent', args: { TypeName: 'browser', Model: 'flash', Prompt: 'open' } }
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'browser', Model: 'Gemini Helium (High)', Prompt: 'open' } }
     }, { ...env, now });
-    assert.deepEqual(okBrowserFlash, { decision: 'allow' });
+    assert.deepEqual(okBrowserHelium, { decision: 'allow' });
 
     const okSubFlashLite = dispatchHookEvent('PreToolUse', {
       conversationId: 'c-pos',
@@ -1550,18 +1599,19 @@ test('审改配置表、PreToolUse overwrite 清晰化与合规轻量分流正�
     }, { ...env, now });
     assert.deepEqual(okSubFlashLite, { decision: 'allow' });
 
-    // 验证只有那 1 条 3P deny 进入了 events.jsonl，4 次正常轻量放行零污染
+    // 验证只有那 1 条 3P deny 进入了 events.jsonl，正常轻量放行零污染
     const eventsAfterNormal = readEvents({ dataDir: env.dataDir });
     assert.equal(eventsAfterNormal.length, 1);
     assert.equal(eventsAfterNormal[0].rule, 'block_3p_swarm_add');
 
     const statsAfterNormal = readRoutingStats({ dataDir: env.dataDir });
-    assert.equal(statsAfterNormal.lightweightRoutes, 6); // 1 hydrogen + 3 flash + 1 browser flash + 1 research flash_lite
+    assert.equal(statsAfterNormal.lightweightRoutes, 6); // 1 hydrogen + 3 flash + 1 browser helium + 1 research flash_lite
     assert.equal(statsAfterNormal.byFamily.hydrogen, 1);
-    assert.equal(statsAfterNormal.byFamily.flash, 5);
+    assert.equal(statsAfterNormal.byFamily.helium, 1);
+    assert.equal(statsAfterNormal.byFamily.flash, 4);
     assert.equal(statsAfterNormal.byTool.swarmAdd, 4);
     assert.equal(statsAfterNormal.byTool.invokeSubagent, 2);
-    assert.ok(statsAfterNormal.estimatedSavedUsd > 0.8);
+    assert.ok(statsAfterNormal.estimatedSavedUsd > 0.7);
 
     // 3) 规则 6 / 规则 7 / research 自动降档 overwrite：提示与日志均清晰可读，且同步计入轻量分流（events.estimatedSavedUsd 保持 0 避免重复计算）
     saveSettings({ modules: { quotaGuard: { modelRouting: { autoFillModelByRoleName: true } } } }, { dataDir: env.dataDir });
@@ -1602,18 +1652,28 @@ test('审改配置表、PreToolUse overwrite 清晰化与合规轻量分流正�
       toolCall: { name: 'invoke_subagent', args: { TypeName: 'research', Model: 'inherit', Prompt: 'search' } }
     }, { ...env, now: now + 300 });
     assert.equal(resDowngrade.decision, 'allow');
-    assert.deepEqual(resDowngrade.overwrite, { Model: 'flash' });
+    assert.deepEqual(resDowngrade.overwrite, { Model: 'Gemini Helium (High)' });
     assert.match(resDowngrade.reason, /只读子代理降档/);
     assert.match(resDowngrade.reason, /research/);
 
+    const flashTakeover = dispatchHookEvent('PreToolUse', {
+      conversationId: 'c-pos',
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'browser', Model: 'flash', Prompt: 'verify ui' } }
+    }, { ...env, now: now + 350 });
+    assert.equal(flashTakeover.decision, 'allow');
+    assert.deepEqual(flashTakeover.overwrite, { Model: 'Gemini Helium (High)' });
+    assert.match(flashTakeover.reason, /接管 flash 子代理/);
+
     const overwriteEvents = readEvents({ dataDir: env.dataDir, action: 'overwrite' });
-    assert.equal(overwriteEvents.length, 3);
+    assert.equal(overwriteEvents.length, 4);
+    assert.ok(overwriteEvents.some((e) => e.rule === 'override_subagent_flash'));
     assert.ok(overwriteEvents.every((e) => e.estimatedSavedUsd === 0), 'overwrite 事件不重复计入缓存节省，统一计入独立分流统计');
 
     const statsAfterOverwrites = readRoutingStats({ dataDir: env.dataDir });
-    assert.equal(statsAfterOverwrites.lightweightRoutes, 9); // +1 monitor hydrogen +1 fixer hydrogen +1 research flash
+    assert.equal(statsAfterOverwrites.lightweightRoutes, 10); // +1 monitor hydrogen +1 fixer hydrogen +1 research helium +1 browser flash->helium
     assert.equal(statsAfterOverwrites.byFamily.hydrogen, 3);
-    assert.equal(statsAfterOverwrites.byFamily.flash, 6);
+    assert.equal(statsAfterOverwrites.byFamily.helium, 3);
+    assert.equal(statsAfterOverwrites.byFamily.flash, 4);
   } finally {
     env.cleanup();
   }

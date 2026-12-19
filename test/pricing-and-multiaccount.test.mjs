@@ -1406,8 +1406,10 @@ test('models + pricing-store: gemini-helium 内置快照与无版本号短显示
       { model: 'gemini-4-neon', input: 3.2, cache: 0.16, output: 16.0, source: OFFICIAL_PRICING_SOURCE, verifiedAt: '2026-12-19' },
       { model: 'gemini-4-hydrogen', input: 1.6, cache: 0.08, output: 8.0, source: OFFICIAL_PRICING_SOURCE, verifiedAt: '2026-12-19' },
       { model: 'gemini-helium', input: 1.7, cache: 0.085, output: 8.5, source: OFFICIAL_PRICING_SOURCE, verifiedAt: '2026-12-19' },
+      { model: 'gemini-2.5-pro', input: 1.25, cache: 0.125, output: 10.0, source: OFFICIAL_PRICING_SOURCE, verifiedAt: '2026-12-19' },
       { model: 'gpt-5.2', provider: 'openai', input: 1.75, cache: 0.175, output: 14.0, source: MODELS_DEV_PRICING_SOURCE, verifiedAt: '2026-12-19' },
-      { model: 'openrouter/gemini-carbon', provider: 'openrouter', input: 9.0, cache: 0.9, output: 45.0, source: MODELS_DEV_PRICING_SOURCE, verifiedAt: '2026-12-19' }
+      { model: 'openrouter/gemini-carbon', provider: 'openrouter', input: 9.0, cache: 0.9, output: 45.0, source: MODELS_DEV_PRICING_SOURCE, verifiedAt: '2026-12-19' },
+      { model: 'openrouter/gemini-2.5-pro', provider: 'openrouter', input: 6.0, cache: 0.6, output: 30.0, source: MODELS_DEV_PRICING_SOURCE, verifiedAt: '2026-12-19' }
     ]);
 
     const liveCarbon = resolveModelPricingInfo('Gemini Carbon (High)');
@@ -1430,10 +1432,17 @@ test('models + pricing-store: gemini-helium 内置快照与无版本号短显示
     assert.equal(liveHelium.source, OFFICIAL_PRICING_SOURCE);
     assert.deepEqual(liveHelium.pricing, { input: 1.7, cache: 0.085, output: 8.5 });
 
-    // 非 Google 网关/供应商不得被 Google 短别名抢占
+    // 非 Google 网关/供应商不得被 Google 短别名或无 org 权威价抢占（即使调用方未显式传 provider）
     const openrouterCarbon = resolveModelPricingInfo('openrouter/gemini-carbon', { provider: 'openrouter' });
     assert.equal(openrouterCarbon.source, MODELS_DEV_PRICING_SOURCE);
     assert.deepEqual(openrouterCarbon.pricing, { input: 9.0, cache: 0.9, output: 45.0 });
+
+    const openrouterImplicitProv = resolveModelPricingInfo('openrouter/gemini-2.5-pro');
+    assert.equal(openrouterImplicitProv.source, MODELS_DEV_PRICING_SOURCE);
+    assert.deepEqual(openrouterImplicitProv.pricing, { input: 6.0, cache: 0.6, output: 30.0 });
+
+    const openrouterUnlistedHelium = resolveModelPricingInfo('openrouter/gemini-helium');
+    assert.equal(openrouterUnlistedHelium.known, false);
 
     const crossProviderCarbon = resolveModelPricingInfo('gemini-carbon', { provider: 'openai' });
     assert.equal(crossProviderCarbon.known, false);

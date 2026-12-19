@@ -177,6 +177,7 @@ interface RoutingStats {
   lightweightRoutes: number;
   byFamily: {
     hydrogen: number;
+    helium?: number;
     flash: number;
   };
   byTool: {
@@ -481,7 +482,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.1.5';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.2.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -495,6 +496,7 @@ const RULE_LABELS: Record<string, string> = {
   autofill_swarm_model: '按角色名补填模型',
   require_explicit_swarm_model: '强制显式声明模型',
   enforce_research_subagent_model: '只读子代理自动降档',
+  override_subagent_flash: '接管子代理 flash 模型',
   cold_start_breaker: '首轮冷启动熔断',
   quota_hard_wind_down: '主会话低配额强收尾',
   quota_swarm_soft_freeze: '多代理低配额只收不发',
@@ -651,18 +653,11 @@ let currentSettings: any = null;
 let currentCatalog: {
   models: ModelCatalogItem[];
   effortLabels: Record<string, string>;
-  researchSubagentModels: Array<{ id: string; label: string }>;
   source?: string;
   fetchedAt?: number | string | null;
 } = {
   models: [],
   effortLabels: { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh' },
-  researchSubagentModels: [
-    { id: 'flash_lite', label: 'flash_lite' },
-    { id: 'flash', label: 'flash' },
-    { id: 'pro', label: 'pro' },
-    { id: 'inherit', label: 'inherit' }
-  ],
   source: 'builtin',
   fetchedAt: null
 };
@@ -670,7 +665,7 @@ let currentEvents: EventRecord[] = [];
 let currentRoutingStats: RoutingStats = {
   version: 1,
   lightweightRoutes: 0,
-  byFamily: { hydrogen: 0, flash: 0 },
+  byFamily: { hydrogen: 0, helium: 0, flash: 0 },
   byTool: { swarmAdd: 0, invokeSubagent: 0 },
   estimatedSavedUsd: 0,
   updatedAt: 0
@@ -1010,7 +1005,46 @@ function applyTheme(theme: 'light' | 'dark') {
 function splitModelId(fullId: string): { baseId: string; effort: string } {
   const m = String(fullId || '').match(/^(.*)-(low|medium|high|xhigh)$/);
   if (m) return { baseId: m[1], effort: m[2] };
-  return { baseId: fullId || 'gemini-4-hydrogen', effort: 'high' };
+  return { baseId: fullId || 'gemini-helium', effort: 'high' };
+}
+
+const INVALID_SUBAGENT_MODEL_RE = /^(?:flash|flash_lite|pro|inherit|auto)$|orchestrator|claude|gpt|opus|sonnet|haiku|3p/i;
+
+function getSubagentModelOptions(selectedBaseId: string): ModelCatalogItem[] {
+  const list = (Array.isArray(currentCatalog.models) ? currentCatalog.models : []).filter(
+    (m) => m && typeof m.id === 'string' && m.id && !INVALID_SUBAGENT_MODEL_RE.test(m.id.trim())
+  );
+  if (list.length > 0) return list;
+  const cleanSelected = String(selectedBaseId || '').trim();
+  const fallbackBase = cleanSelected && !INVALID_SUBAGENT_MODEL_RE.test(cleanSelected)
+    ? cleanSelected
+    : 'gemini-helium';
+  return [{
+    id: fallbackBase,
+    label: fallbackBase === 'gemini-helium' ? 'Gemini Helium' : fallbackBase,
+    efforts: ['low', 'medium', 'high', 'xhigh']
+  }];
+}
+
+function renderSubagentTargetControls(rawModelId: string) {
+  const modelSel = shadowRoot.getElementById('research-model') as HTMLSelectElement | null;
+  const effortSel = shadowRoot.getElementById('research-model-effort') as HTMLSelectElement | null;
+  if (!modelSel || !effortSel) return;
+  const { baseId, effort } = splitModelId(rawModelId || 'gemini-helium-high');
+  const candidates = getSubagentModelOptions(baseId);
+  modelSel.textContent = '';
+  for (const m of candidates) {
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.textContent = m.label;
+    modelSel.appendChild(opt);
+  }
+  if (candidates.some((m) => m.id === baseId)) {
+    modelSel.value = baseId;
+  } else if (candidates.length > 0) {
+    modelSel.value = candidates[0].id;
+  }
+  populateEffortOptions(effortSel, modelSel.value, effort, candidates);
 }
 
 function sanitizeAccountEmailPrivacy(raw: unknown): 'auto' | 'mask' | 'show' {
@@ -1251,9 +1285,17 @@ function renderQuota(quota: QuotaSnapshot | null) {
   );
 }
 
-function populateEffortOptions(effortSelect: HTMLSelectElement, baseId: string, selectedEffort: string) {
-  const model = currentCatalog.models.find((m) => m.id === baseId) || currentCatalog.models[0];
-  const efforts = model?.efforts || ['low', 'medium', 'high'];
+function populateEffortOptions(
+  effortSelect: HTMLSelectElement,
+  baseId: string,
+  selectedEffort: string,
+  catalogModels: ModelCatalogItem[] = currentCatalog.models
+) {
+  const sourceModels = Array.isArray(catalogModels) && catalogModels.length > 0
+    ? catalogModels
+    : currentCatalog.models;
+  const model = sourceModels.find((m) => m.id === baseId) || sourceModels[0];
+  const efforts = model?.efforts || ['low', 'medium', 'high', 'xhigh'];
   effortSelect.textContent = '';
   for (const eff of efforts) {
     const opt = document.createElement('option');
@@ -2020,6 +2062,15 @@ function getFieldSearchText(el: Element): string {
   return parts.join(' ').toLowerCase();
 }
 
+function hasAncestorClass(el: Element | null, cls: string): boolean {
+  let cur = el ? el.parentElement : null;
+  while (cur) {
+    if (cur.classList && cur.classList.contains(cls)) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
 function applySettingsSearchFilter(rawQuery: string) {
   currentSettingsSearch = rawQuery;
   const qLower = rawQuery.trim().toLowerCase();
@@ -2037,7 +2088,7 @@ function applySettingsSearchFilter(rawQuery: string) {
   if (!qLower) {
     if (emptyBox) emptyBox.setAttribute('hidden', '');
     for (const g of groups) {
-      for (const el of Array.from(g.querySelectorAll('fieldset, .field-row, .field-col, .about-row, .module-banner, .settings-subbar')) as HTMLElement[]) {
+      for (const el of Array.from(g.querySelectorAll('fieldset, .field-row, .role-item, .field-col, .about-row, .module-banner, .settings-subbar')) as HTMLElement[]) {
         el.removeAttribute('hidden');
       }
     }
@@ -2080,7 +2131,9 @@ function applySettingsSearchFilter(rawQuery: string) {
           nestedBannerMatched = true;
         }
       }
-      const leafItems = Array.from(fs.querySelectorAll('.field-row, .field-col')) as HTMLElement[];
+      const leafItems = Array.from(fs.querySelectorAll('.field-row, .role-item, .field-col')).filter(
+        (el) => !(el.classList.contains('field-col') && hasAncestorClass(el, 'role-item'))
+      ) as HTMLElement[];
       let fsMatched = legendHit || nestedBannerMatched;
       if (leafItems.length === 0) {
         fsMatched = fsMatched || getFieldSearchText(fs).includes(qLower);
@@ -2212,16 +2265,11 @@ function renderSettings(settings: any) {
     ($('autofill-role-model') as HTMLInputElement).checked = Boolean(qg.modelRouting.autoFillModelByRoleName);
     ($('enforce-monitor') as HTMLInputElement).checked = Boolean(qg.modelRouting.enforceMonitorModel);
     ($('enforce-research') as HTMLInputElement).checked = Boolean(qg.modelRouting.enforceResearchSubagentFlash);
-
-    const researchSel = $('research-model') as HTMLSelectElement;
-    researchSel.textContent = '';
-    for (const optItem of currentCatalog.researchSubagentModels) {
-      const opt = document.createElement('option');
-      opt.value = optItem.id;
-      opt.textContent = optItem.label;
-      researchSel.appendChild(opt);
+    const overrideFlashEl = shadowRoot.getElementById('override-subagent-flash') as HTMLInputElement | null;
+    if (overrideFlashEl) {
+      overrideFlashEl.checked = qg.modelRouting.overrideSubagentFlash !== false;
     }
-    researchSel.value = qg.modelRouting.researchSubagentModel;
+    renderSubagentTargetControls(qg.modelRouting.researchSubagentModel || 'gemini-helium-high');
 
     const lv = qg.liveVerification || {};
     ($('live-verify-enabled') as HTMLInputElement).checked = lv.enabled !== false;
@@ -2414,6 +2462,9 @@ function renderSettings(settings: any) {
     }
     if (currentQuotaHistory !== null) {
       quotaHistoryView?.render();
+    }
+    if (currentSettingsSearch.trim()) {
+      applySettingsSearchFilter(currentSettingsSearch);
     }
   } finally {
     isRendering = false;
@@ -2644,7 +2695,13 @@ function collectPatchFromForm() {
           autoFillModelByRoleName: checked('autofill-role-model'),
           enforceMonitorModel: checked('enforce-monitor'),
           enforceResearchSubagentFlash: checked('enforce-research'),
-          researchSubagentModel: val('research-model'),
+          overrideSubagentFlash: (shadowRoot.getElementById('override-subagent-flash') as HTMLInputElement | null)?.checked ?? true,
+          researchSubagentModel: (() => {
+            const base = val('research-model');
+            const eff = val('research-model-effort');
+            if (base && eff) return `${base}-${eff}`;
+            return curQg?.modelRouting?.researchSubagentModel || 'gemini-helium-high';
+          })(),
           roles
         },
         swarmWorkflow: {
@@ -2971,6 +3028,7 @@ function renderCacheStatsTile() {
 
 function renderEventStats() {
   const routes = Number(currentRoutingStats?.lightweightRoutes) || 0;
+  const heliumCount = Number(currentRoutingStats?.byFamily?.helium) || 0;
   const hydrogenCount = Number(currentRoutingStats?.byFamily?.hydrogen) || 0;
   const flashCount = Number(currentRoutingStats?.byFamily?.flash) || 0;
   const routeSavedUsd = Number(currentRoutingStats?.estimatedSavedUsd) || 0;
@@ -2994,7 +3052,7 @@ function renderEventStats() {
 
   const totalSavedUsd = routeSavedUsd + guardSavedUsd;
   $('stat-lightweight-count').textContent = `${routes} 次`;
-  $('stat-lightweight-breakdown').textContent = `Hydrogen ${hydrogenCount} / Flash ${flashCount}`;
+  $('stat-lightweight-breakdown').textContent = `Helium ${heliumCount} / Hydrogen ${hydrogenCount} / Flash ${flashCount}`;
   $('stat-blocked-count').textContent = `${blockedCount} 次`;
   $('stat-blocked-breakdown').textContent = `改写 ${overwriteCount} / 提醒 ${noticeCount}`;
   $('stat-total-saved').textContent = `$${totalSavedUsd.toFixed(2)}`;
@@ -3834,6 +3892,24 @@ $('global-enabled').addEventListener('change', () => {
   scheduleSave(0);
 });
 bindSettingsFormEvents($('settings-form'));
+const researchModelEl = shadowRoot.getElementById('research-model') as HTMLSelectElement | null;
+const researchEffortEl = shadowRoot.getElementById('research-model-effort') as HTMLSelectElement | null;
+if (researchModelEl && researchEffortEl) {
+  researchModelEl.addEventListener('change', (ev) => {
+    ev.stopPropagation();
+    populateEffortOptions(
+      researchEffortEl,
+      researchModelEl.value,
+      researchEffortEl.value,
+      getSubagentModelOptions(researchModelEl.value)
+    );
+    scheduleSave(0);
+  });
+  researchEffortEl.addEventListener('change', (ev) => {
+    ev.stopPropagation();
+    scheduleSave(0);
+  });
+}
 $('settings-form').addEventListener('change', (e) => {
   const target = e.target as HTMLElement | null;
   if (

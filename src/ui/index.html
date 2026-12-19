@@ -254,7 +254,7 @@
               <div class="stat-tile">
                 <span class="stat-label">轻量角色分流</span>
                 <strong id="stat-lightweight-count" class="stat-value">0 次</strong>
-                <span id="stat-lightweight-breakdown" class="stat-meta">Hydrogen 0 / Flash 0</span>
+                <span id="stat-lightweight-breakdown" class="stat-meta">Helium 0 / Hydrogen 0 / Flash 0</span>
               </div>
               <div class="stat-tile">
                 <span class="stat-label">拦截 / 熔断</span>
@@ -1082,16 +1082,37 @@
                             <input id="enforce-monitor" name="modelRouting.enforceMonitorModel" type="checkbox" switch>
                           </div>
 
+                        <div class="role-item subagent-target-card" id="subagent-target-card">
+                          <div class="role-header">
+                            <span class="role-title">子代理固定模型（接管 <code>flash</code> / 只读降档）</span>
+                            <span class="role-code">统一指定具名模型与思考强度，覆盖 <code>research</code> / <code>browser</code> 等子代理</span>
+                          </div>
+                          <div class="role-selects">
+                            <div class="field-col">
+                              <label for="research-model">模型</label>
+                              <select id="research-model" name="modelRouting.researchSubagentModel.model"></select>
+                            </div>
+                            <div class="field-col">
+                              <label for="research-model-effort">思考强度</label>
+                              <select id="research-model-effort" name="modelRouting.researchSubagentModel.effort"></select>
+                            </div>
+                          </div>
+                        </div>
+
                         <div class="field-row switch-row">
                             <div class="field-meta">
-                              <label for="enforce-research">只读子代理（<code>research</code>）自动降档</label>
-                              <span class="hint">缺省或 <code>inherit</code> 时自动覆写为所选轻量档位</span>
+                              <label for="override-subagent-flash">接管主会话派出的 <code>flash</code> 为上方固定模型</label>
+                              <span class="hint">调用 <code>invoke_subagent</code> 传入 <code>Model: "flash"</code>（含 <code>research</code> / <code>browser</code> 等）时自动改写为上方模型；显式 <code>pro</code> / <code>flash_lite</code> 或具名模型不受影响</span>
                             </div>
-                            <div class="inline-pair">
-                              <label class="visually-hidden" for="research-model">research 子代理目标模型</label>
-                              <select id="research-model" name="modelRouting.researchSubagentModel"></select>
-                              <input id="enforce-research" name="modelRouting.enforceResearchSubagentFlash" type="checkbox" switch>
+                            <input id="override-subagent-flash" name="modelRouting.overrideSubagentFlash" type="checkbox" switch>
+                          </div>
+
+                        <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="enforce-research">只读子代理（<code>research</code>）缺省或 <code>inherit</code> 自动降档</label>
+                              <span class="hint">未指定模型或传入 <code>inherit</code> 时自动覆写为上方固定模型，防止继承高价主会话</span>
                             </div>
+                            <input id="enforce-research" name="modelRouting.enforceResearchSubagentFlash" type="checkbox" switch>
                           </div>
                         </div>
                       </fieldset>

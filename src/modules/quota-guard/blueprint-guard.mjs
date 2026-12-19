@@ -68,14 +68,19 @@ function collectDispatchMembers(args, direct) {
   return members;
 }
 
-function subagentModel(args, conversationId, appDataDir) {
+function subagentModel(args, conversationId, appDataDir, modelRouting) {
   const model = String(args.model || '').trim().toLowerCase();
   if (model === 'inherit' && args.typeName === 'self') {
     return readLatestGeneration(conversationId, { appDataDir })?.modelName || '';
   }
   // 仅用于检查 AG 请求档位，不代表成员实际使用过该模型；合流仍须核对其生成记录。
   if (model === 'pro') return 'gemini-4-hydrogen-xhigh';
-  if (model === 'flash') return 'gemini-4-hydrogen-high';
+  if (model === 'flash') {
+    if (modelRouting?.overrideSubagentFlash && modelRouting?.researchSubagentModel) {
+      return modelRouting.researchSubagentModel;
+    }
+    return 'gemini-4-hydrogen-high';
+  }
   return model;
 }
 
@@ -153,7 +158,7 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
       if (claims.some(c => c.slice.id === found.slice.id)) {
         return { error: `切片 ${found.slice.id} 在同批中重复派工。` };
       }
-      const requested = direct ? subagentModel(args, bp.activeConversationId, ctx.appDataDir) : model;
+      const requested = direct ? subagentModel(args, bp.activeConversationId, ctx.appDataDir, ctx.settings?.modules?.quotaGuard?.modelRouting) : model;
       if (matchedRepair.model && !isSameNormalizedModel(requested, matchedRepair.model)) {
         return { error: `修复切片 ${found.slice.id} 要求模型档位 ${matchedRepair.model}，请求档位不符。` };
       }
@@ -185,7 +190,7 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
       return { error: `切片 ${slice.id} 已在途、结束或重复。请先核对实际成员与工作树，未确认撤销前禁止重派。` };
     }
     const expected = slice.tier === 'L1' ? roles.l1Core : slice.transfer ? roles.fixer : roles.l2Worker;
-    const requested = direct ? subagentModel(args, bp.activeConversationId, ctx.appDataDir) : model;
+    const requested = direct ? subagentModel(args, bp.activeConversationId, ctx.appDataDir, ctx.settings?.modules?.quotaGuard?.modelRouting) : model;
     if (!isSameNormalizedModel(requested, expected)) {
       return { error: `切片 ${slice.id} 要求 ${slice.tier} 模型档位 ${expected}，请求档位不符或无法核实；pro 不等于 Neon。` };
     }
@@ -262,7 +267,7 @@ function checkDispatch(bp, members, args, direct, hierarchy, ctx) {
     }
     if (hasScope(args) || hasScope(task)) return { error: `切片 ${slice.id} 写范围由蓝图 writeScopes 唯一指定，禁止另传范围。` };
     const expected = slice.tier === 'L1' ? roles.l1Core : slice.transfer ? roles.fixer : roles.l2Worker;
-    const requested = direct ? subagentModel(args, bp.activeConversationId, ctx.appDataDir) : model;
+    const requested = direct ? subagentModel(args, bp.activeConversationId, ctx.appDataDir, ctx.settings?.modules?.quotaGuard?.modelRouting) : model;
     if (!isSameNormalizedModel(requested, expected)) {
       return { error: `切片 ${slice.id} 要求 ${slice.tier} 模型档位 ${expected}，请求档位不符或无法核实；pro 不等于 Neon。` };
     }

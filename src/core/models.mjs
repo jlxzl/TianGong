@@ -12,6 +12,12 @@ export const MODEL_CATALOG = Object.freeze([
     pricing: { input: 3.0, cache: 0.15, output: 15.0 }
   },
   {
+    id: 'gemini-helium',
+    label: 'Gemini Helium',
+    efforts: ['low', 'medium', 'high', 'xhigh'],
+    pricing: { input: 1.5, cache: 0.075, output: 7.5 }
+  },
+  {
     id: 'gemini-4-hydrogen',
     label: 'Gemini 4 Hydrogen',
     efforts: ['low', 'medium', 'high', 'xhigh'],
@@ -32,12 +38,12 @@ export const EFFORT_LABELS = Object.freeze({
   xhigh: 'XHigh（极高）'
 });
 
-export const RESEARCH_SUBAGENT_MODELS = Object.freeze([
-  { id: 'flash_lite', label: 'flash_lite（极速最省）' },
-  { id: 'flash', label: 'flash（推荐默认）' },
-  { id: 'pro', label: 'pro（高能力）' },
-  { id: 'inherit', label: 'inherit（继承主会话）' }
-]);
+const HOST_SUBAGENT_LABELS = Object.freeze(Object.assign(Object.create(null), {
+  'gemini-4-neon': 'Gemini Neon',
+  'gemini-helium': 'Gemini Helium',
+  'gemini-4-hydrogen': 'Gemini Hydrogen',
+  'gemini-4-carbon': 'Gemini Carbon'
+}));
 
 export const THIRD_PARTY_MODEL_REGEX = /claude|gpt|\b3p\b|\b(?:opus|sonnet|haiku|o[134](?:-[a-z0-9]+)?|anthropic|openai)\b/i;
 
@@ -109,10 +115,6 @@ function findEffectiveCatalogEntry(baseId, opts) {
   const effective = getEffectiveCatalog(opts);
   return effective.find((m) => m.id === baseId) || null;
 }
-
-const SUPPLEMENTAL_PRICING = new Map([
-  ['gemini-helium', { input: 1.5, cache: 0.075, output: 7.5 }]
-]);
 
 const AUTHORITATIVE_MODEL_ALIASES = Object.freeze(Object.assign(Object.create(null), {
   'gemini-carbon': 'gemini-4-carbon',
@@ -512,7 +514,10 @@ function lookupAuthoritativeInIndex(modelRaw, index, opts) {
   const bareBaseId = bareModelOf(baseId);
   const normBaseId = normalizePricingModelId(baseId);
   const normBareBaseId = normalizePricingModelId(bareBaseId);
-  const allowGoogleAlias = isGoogleScopedOrg(orgOf(baseId)) && isGoogleScopedProvider(opts?.provider);
+  const googleScopeOk = isGoogleScopedOrg(orgOf(baseId)) && isGoogleScopedProvider(opts?.provider);
+  const allowGoogleAlias = googleScopeOk;
+  const isItemAllowedForProvider = (item) =>
+    googleScopeOk || !(item.model.startsWith('gemini-') || item.model.startsWith('gemma-'));
   const aliasBaseId = allowGoogleAlias ? (AUTHORITATIVE_MODEL_ALIASES[baseId] || '') : '';
   const aliasBareId = allowGoogleAlias ? (AUTHORITATIVE_MODEL_ALIASES[bareBaseId] || '') : '';
   const aliasNormBaseId = allowGoogleAlias ? (AUTHORITATIVE_MODEL_ALIASES[normBaseId] || '') : '';
@@ -521,26 +526,31 @@ function lookupAuthoritativeInIndex(modelRaw, index, opts) {
   // 1. 精确匹配（含去 org 前缀与限定 Google 域内的官方无版本号短显示名别名，如 Gemini Carbon -> gemini-4-carbon）
   let matched = index.authoritative.find(
     (item) =>
-      item.model === baseId ||
-      (bareBaseId !== baseId && item.model === bareBaseId) ||
-      (aliasBaseId && item.model === aliasBaseId) ||
-      (aliasBareId && item.model === aliasBareId)
+      isItemAllowedForProvider(item) && (
+        item.model === baseId ||
+        (bareBaseId !== baseId && item.model === bareBaseId) ||
+        (aliasBaseId && item.model === aliasBaseId) ||
+        (aliasBareId && item.model === aliasBareId)
+      )
   );
   // 2. 规范化匹配（兼容日期后缀、区域前缀与点号变体，同时映射 Google 域短别名）
   if (!matched && normBareBaseId) {
     matched = index.authoritative.find(
       (item) =>
-        (normBaseId && (item.model === normBaseId || item.normModel === normBaseId)) ||
-        item.model === normBareBaseId ||
-        item.normModel === normBareBaseId ||
-        (aliasNormBaseId && (item.model === aliasNormBaseId || item.normModel === aliasNormBaseId)) ||
-        (aliasNormBareId && (item.model === aliasNormBareId || item.normModel === aliasNormBareId))
+        isItemAllowedForProvider(item) && (
+          (normBaseId && (item.model === normBaseId || item.normModel === normBaseId)) ||
+          item.model === normBareBaseId ||
+          item.normModel === normBareBaseId ||
+          (aliasNormBaseId && (item.model === aliasNormBaseId || item.normModel === aliasNormBaseId)) ||
+          (aliasNormBareId && (item.model === aliasNormBareId || item.normModel === aliasNormBareId))
+        )
     );
   }
   // 3. 家族/版本前缀匹配（优先最长模型 ID，保持既有兼容性）
   if (!matched) {
     let best = null;
     for (const item of index.authoritative) {
+      if (!isItemAllowedForProvider(item)) continue;
       if (
         baseId.startsWith(`${item.model}-`) ||
         (bareBaseId !== baseId && bareBaseId.startsWith(`${item.model}-`))
@@ -820,6 +830,11 @@ export function normalizeModelId(raw) {
     }
   }
 
+  // 仅对无斜杠与外部前缀的裸 Google 短别名归并至权威目录 ID（绝不误伤 openrouter/gemini-carbon 等外部网关）
+  if (!text.includes('/') && !text.includes('.') && AUTHORITATIVE_MODEL_ALIASES[text]) {
+    text = AUTHORITATIVE_MODEL_ALIASES[text];
+  }
+
   return effort ? `${text}-${effort}` : text;
 }
 
@@ -853,6 +868,50 @@ export function isValidCatalogModelId(raw, opts) {
   const entry = findEffectiveCatalogEntry(baseId, opts);
   if (!entry || !Array.isArray(entry.efforts)) return false;
   return entry.efforts.includes(effort);
+}
+
+/**
+ * 判定模型 ID 是否属于 Orchestrator 编排器系列（不可作为子代理固定接管模型）
+ */
+export function isOrchestratorModelId(raw) {
+  const { baseId } = splitModelId(raw);
+  if (!baseId) return false;
+  return baseId.includes('orchestrator');
+}
+
+/**
+ * 校验子代理固定目标模型是否合法（必须为目录内非 3P、非 Orchestrator 的具名模型+合法思考强度）
+ */
+export function isValidSubagentTargetModel(raw, opts) {
+  if (typeof raw !== 'string' || !raw.trim()) return false;
+  const normalized = normalizeModelId(raw);
+  if (!normalized || isThirdPartyModel(normalized) || isOrchestratorModelId(normalized)) {
+    return false;
+  }
+  return isValidCatalogModelId(normalized, opts);
+}
+
+/**
+ * 将配置中的 canonical 模型 ID 格式化为 Antigravity invoke_subagent.Model 严格枚举串
+ * 优先使用动态缓存中的实时宿主显示名（如 "Gemini Helium (High)"），无缓存时回退内置映射
+ */
+export function formatHostSubagentModelArg(raw, opts = {}) {
+  const { baseId, effort } = splitModelId(raw);
+  if (!baseId) return String(raw || '').trim();
+  const cache = readModelCatalogCache(opts);
+  const cachedEntry = Array.isArray(cache?.models)
+    ? cache.models.find((m) => m && m.id === baseId && typeof m.label === 'string' && m.label.trim())
+    : null;
+  const fallbackEntry = findEffectiveCatalogEntry(baseId, opts);
+  const baseLabel = (cachedEntry?.label?.trim()) || HOST_SUBAGENT_LABELS[baseId] || fallbackEntry?.label || baseId;
+  const hasTrailingEffortLabel = /\(\s*(?:low|medium|high|xhigh|extra[- ]?high|min(?:imal)?|max)\s*\)\s*$/i.test(baseLabel);
+  if (!effort || isOrchestratorModelId(baseId) || hasTrailingEffortLabel) {
+    return baseLabel;
+  }
+  const effortName = effort === 'xhigh'
+    ? 'XHigh'
+    : `${effort[0].toUpperCase()}${effort.slice(1)}`;
+  return `${baseLabel} (${effortName})`;
 }
 
 /**
@@ -919,11 +978,12 @@ export function resolveModelPricingInfo(raw, opts = {}) {
     }
   }
 
-  // 2. 内置官方目录 / 历史兼容目录 / Partner 合作目录
+  // 2. 内置官方目录 / 历史兼容目录 / Partner 合作目录（仅限定无外部供应商或 Google 域）
   const bareBaseId = bareModelOf(baseId);
   const org = orgOf(baseId);
   const isGoogleOrg = isGoogleScopedOrg(org);
-  if (CATALOG_BY_ID.has(baseId) || (isGoogleOrg && bareBaseId !== baseId && CATALOG_BY_ID.has(bareBaseId))) {
+  const isGoogleProvider = isGoogleScopedProvider(provider);
+  if (isGoogleProvider && (CATALOG_BY_ID.has(baseId) || (isGoogleOrg && bareBaseId !== baseId && CATALOG_BY_ID.has(bareBaseId)))) {
     const entry = CATALOG_BY_ID.get(baseId) || CATALOG_BY_ID.get(bareBaseId);
     return {
       pricing: { ...entry.pricing },
@@ -932,16 +992,7 @@ export function resolveModelPricingInfo(raw, opts = {}) {
       isFallback: false
     };
   }
-  if (SUPPLEMENTAL_PRICING.has(baseId) || (isGoogleOrg && bareBaseId !== baseId && SUPPLEMENTAL_PRICING.has(bareBaseId))) {
-    const rate = SUPPLEMENTAL_PRICING.get(baseId) || SUPPLEMENTAL_PRICING.get(bareBaseId);
-    return {
-      pricing: { ...rate },
-      known: true,
-      source: 'catalog',
-      isFallback: false
-    };
-  }
-  if (LEGACY_PRICING.has(baseId) || (isGoogleOrg && bareBaseId !== baseId && LEGACY_PRICING.has(bareBaseId))) {
+  if (isGoogleProvider && (LEGACY_PRICING.has(baseId) || (isGoogleOrg && bareBaseId !== baseId && LEGACY_PRICING.has(bareBaseId)))) {
     const rate = LEGACY_PRICING.get(baseId) || LEGACY_PRICING.get(bareBaseId);
     return {
       pricing: { ...rate },
@@ -980,7 +1031,6 @@ export function resolveModelPricingInfo(raw, opts = {}) {
   }
 
   // 4. 已知 Gemini 家族关键词兜底（限定无外部 org/provider 或 Google 系，并排除 3P 前缀模型）
-  const isGoogleProvider = isGoogleScopedProvider(provider);
   const isNonGemini3P = isThirdPartyModel(baseId) || KNOWN_3P_PREFIX_RE.test(bareBaseId);
   if (isGoogleOrg && isGoogleProvider && !isNonGemini3P) {
     if (baseId.includes('neon')) {
@@ -990,7 +1040,7 @@ export function resolveModelPricingInfo(raw, opts = {}) {
       return { pricing: { ...CATALOG_BY_ID.get('gemini-4-hydrogen').pricing }, known: true, source: 'gemini_family', isFallback: false };
     }
     if (baseId.includes('helium')) {
-      return { pricing: { ...SUPPLEMENTAL_PRICING.get('gemini-helium') }, known: true, source: 'gemini_family', isFallback: false };
+      return { pricing: { ...CATALOG_BY_ID.get('gemini-helium').pricing }, known: true, source: 'gemini_family', isFallback: false };
     }
     if (baseId.includes('flash')) {
       return { pricing: { ...LEGACY_PRICING.get('gemini-3.8-flash') }, known: true, source: 'gemini_family', isFallback: false };
@@ -1106,7 +1156,7 @@ export function estimateUsageCostUsd({
 }
 
 /**
- * 识别放行目标模型是否属于合规轻量档位（Hydrogen / Flash），用于正反馈分流统计
+ * 识别放行目标模型是否属于合规轻量档位（Helium / Hydrogen / Flash），用于正反馈分流统计
  */
 export function classifyLightweightModel(raw) {
   if (typeof raw !== 'string') return null;
@@ -1120,6 +1170,7 @@ export function classifyLightweightModel(raw) {
   }
   const { baseId } = splitModelId(trimmed);
   if (!baseId) return null;
+  if (baseId === 'gemini-helium' || baseId.includes('helium')) return 'helium';
   if (baseId === 'gemini-4-hydrogen' || baseId.includes('hydrogen')) return 'hydrogen';
   if (baseId === 'gemini-3.8-flash' || baseId.includes('flash')) return 'flash';
   return null;
@@ -1138,9 +1189,11 @@ export function estimateLightweightRouteSavedUsd(
   family,
   { source = 'swarm_add', count = 1, isMonitor = false } = {}
 ) {
-  const targetId = family === 'hydrogen'
-    ? 'gemini-4-hydrogen'
-    : (family === 'flash' ? 'gemini-3.8-flash' : '');
+  const targetId = family === 'helium'
+    ? 'gemini-helium'
+    : (family === 'hydrogen'
+      ? 'gemini-4-hydrogen'
+      : (family === 'flash' ? 'gemini-3.8-flash' : ''));
   if (!targetId) return 0;
 
   const neonPricing = CATALOG_BY_ID.get('gemini-4-neon')?.pricing;

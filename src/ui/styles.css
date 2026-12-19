@@ -1616,13 +1616,19 @@ input[type="checkbox"][switch] {
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
+  min-inline-size: 0;
+}
+
+.role-item[hidden] {
+  display: none;
 }
 
 .role-header {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 0.5rem;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.5rem;
 }
 
 .role-title {

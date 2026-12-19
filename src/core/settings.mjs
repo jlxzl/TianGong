@@ -9,7 +9,7 @@ import {
   readFileSyncWithRetry,
   withFileLockSync
 } from './atomic-fs.mjs';
-import { isValidCatalogModelId, normalizeModelId } from './models.mjs';
+import { isValidCatalogModelId, isValidSubagentTargetModel, normalizeModelId } from './models.mjs';
 import {
   ACCOUNT_EMAIL_PRIVACY_MODES,
   AUTO_OVERVIEW_STEPS_OPTIONS,
@@ -65,7 +65,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
         autoFillModelByRoleName: false,
         enforceMonitorModel: true,
         enforceResearchSubagentFlash: true,
-        researchSubagentModel: 'flash',
+        overrideSubagentFlash: true,
+        researchSubagentModel: 'gemini-helium-high',
         readOnlySubagentTypes: ['research'],
         roles: {
           l1Core: 'gemini-4-neon-xhigh',
@@ -191,7 +192,6 @@ const VALID_LARGE_CTX_ACTIONS = new Set(['deny', 'force_ask']);
 const VALID_COLD_START_MODEL_SWITCH_ACTIONS = new Set(['terminate', 'warn']);
 const VALID_COLD_START_IDLE_ACTIONS = new Set(['terminate', 'warn', 'off']);
 const VALID_PROJECT_PROFILES = new Set(PROJECT_PROFILES);
-const VALID_RESEARCH_MODELS = new Set(['flash_lite', 'flash', 'pro', 'inherit']);
 const VALID_PERSONAL_PATH_POLICIES = new Set(['remote_only', 'always', 'warn_only']);
 const VALID_FLEET_TAB_VISIBILITY = new Set(['always', 'when-children', 'hidden']);
 const VALID_INSIGHTS_RANGES = new Set(INSIGHTS_RANGES);
@@ -300,6 +300,11 @@ function toBool(val, fallback) {
 function sanitizeRoleModel(val, fallback, catalogOpts) {
   const normalized = normalizeModelId(String(val || ''));
   return isValidCatalogModelId(normalized, catalogOpts) ? normalized : fallback;
+}
+
+function sanitizeSubagentTargetModel(val, fallback, catalogOpts) {
+  const normalized = normalizeModelId(String(val || ''));
+  return isValidSubagentTargetModel(normalized, catalogOpts) ? normalized : fallback;
 }
 
 /**
@@ -446,9 +451,12 @@ export function sanitizeSettings(raw, opts = {}) {
           autoFillModelByRoleName: toBool(mr.autoFillModelByRoleName, dqg.modelRouting.autoFillModelByRoleName),
           enforceMonitorModel: toBool(mr.enforceMonitorModel, dqg.modelRouting.enforceMonitorModel),
           enforceResearchSubagentFlash: toBool(mr.enforceResearchSubagentFlash, dqg.modelRouting.enforceResearchSubagentFlash),
-          researchSubagentModel: VALID_RESEARCH_MODELS.has(mr.researchSubagentModel)
-            ? mr.researchSubagentModel
-            : dqg.modelRouting.researchSubagentModel,
+          overrideSubagentFlash: toBool(mr.overrideSubagentFlash, dqg.modelRouting.overrideSubagentFlash),
+          researchSubagentModel: sanitizeSubagentTargetModel(
+            mr.researchSubagentModel,
+            dqg.modelRouting.researchSubagentModel,
+            catalogOpts
+          ),
           readOnlySubagentTypes: readOnlyTypes.length > 0 ? readOnlyTypes : [...dqg.modelRouting.readOnlySubagentTypes],
           roles: {
             l1Core: sanitizeRoleModel(roles.l1Core, dqg.modelRouting.roles.l1Core, catalogOpts),

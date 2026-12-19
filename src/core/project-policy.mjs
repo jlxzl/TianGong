@@ -892,7 +892,7 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot, { dataDir, n
       const defVal = getSettingByKey(DEFAULT_SETTINGS, key);
       if (typeof defVal !== 'string') continue;
       const sanitizedVal = getSettingByKey(effective, key);
-      const isRoleModel = key.startsWith('modelRouting.roles.');
+      const isRoleModel = key.startsWith('modelRouting.roles.') || key === 'modelRouting.researchSubagentModel';
       if (
         sanitizedVal === defVal &&
         privVal.trim().toLowerCase() !== String(defVal).toLowerCase() &&

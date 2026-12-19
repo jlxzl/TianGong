@@ -122,7 +122,7 @@ for (const [label, tool] of [['self', sub('job-1')], ['自定义', sub('job-1', 
 test('W2 预研不建图；单个只读助手显式声明而非按角色名推断', t => {
   const { allow, deny, ctx, init } = fixture(t);
   const research = sub('调研', { TypeName: 'research', Model: 'inherit' });
-  assert.equal(allow(research).overwrite.Model, 'flash');
+  assert.equal(allow(research).overwrite.Model, 'Gemini Helium (High)');
   allow(sub('浏览器', { TypeName: 'browser' }));
   allow(sub('核对', { Prompt: '[readonly]\n核对现状' }));
   deny(sub('reviewer-1'), /蓝图/);
@@ -310,7 +310,15 @@ test('W2 直接委派校验继承的父模型和当前工程配置，不修改�
   allow(sub('core', { Model: 'inherit' }), { workspacePaths: [other, opts.workspaceRoot] });
   ctx.settings.modules.quotaGuard.modelRouting.roles.l2Worker = 'gemini-4-hydrogen-high';
   deny(sub('job-1'), /档位|模型/);
-  allow(sub('job-1', { Model: 'flash' }));
+  // 开启 flash 固定模型接管（默认 gemini-helium-high）时，与 l2Worker=gemini-4-hydrogen-high 不符须拦截
+  deny(sub('job-1', { Model: 'flash' }), /档位|模型/);
+  // 当接管目标与 l2Worker 一致时放行并改写为宿主枚举串
+  ctx.settings.modules.quotaGuard.modelRouting.roles.l2Worker = 'gemini-helium-high';
+  assert.equal(allow(sub('job-1', { Model: 'flash' })).overwrite.Model, 'Gemini Helium (High)');
+  // 关闭 flash 接管后，回退宿主默认 flash -> gemini-4-hydrogen-high 校验
+  ctx.settings.modules.quotaGuard.modelRouting.overrideSubagentFlash = false;
+  ctx.settings.modules.quotaGuard.modelRouting.roles.l2Worker = 'gemini-4-hydrogen-high';
+  allow(sub('job-2', { Model: 'flash' }));
 });
 
 test('W2 在途成员、低额度和未通过审批的结构修改均不得预占', t => {

@@ -1469,6 +1469,7 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
     const stateMsg = await invokeRpc('p-state-1', 'panel.getState', {});
     assert.equal(stateMsg.ok, true);
     assert.equal(stateMsg.result.settings.autoUpdate.autoCheckOnStart, true);
+    assert.equal('researchSubagentModels' in stateMsg.result.catalog, false);
     assert.equal(stateMsg.result.routingStats.lightweightRoutes, 2);
     assert.equal(stateMsg.result.cacheStats.version, 1);
     assert.equal(stateMsg.result.cacheStats.summary24h.calls, 0);

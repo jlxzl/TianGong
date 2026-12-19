@@ -9,8 +9,10 @@ import {
   classifyLightweightModel,
   estimateColdStartCostUsd,
   estimateLightweightRouteSavedUsd,
+  formatHostSubagentModelArg,
   isSameNormalizedModel,
   isThirdPartyModel,
+  isValidSubagentTargetModel,
   normalizeModelId
 } from '../../core/models.mjs';
 import { redactCredentialText, redactCredentialsDeep } from '../../core/privacy-redact.mjs';
@@ -498,53 +500,78 @@ function handleInvokeSubagent(payload, args, ctx) {
   });
   if (lowQuotaDeny) return lowQuotaDeny;
 
-  const currentModel = String(args.Model ?? args.model ?? '').trim().toLowerCase();
-  const targetModel = qg.modelRouting.researchSubagentModel;
+  const rawModel = String(args.Model ?? args.model ?? '').trim();
+  const currentModel = rawModel.toLowerCase();
+  const rawTargetModel = qg.modelRouting.researchSubagentModel;
+  const targetModel = isValidSubagentTargetModel(rawTargetModel, { dataDir })
+    ? normalizeModelId(rawTargetModel)
+    : '';
   const allowedTypes = new Set(
     (qg.modelRouting.readOnlySubagentTypes || ['research']).map((t) => String(t).trim().toLowerCase())
   );
   // 只读降档白名单管路由，不能给 self 或自定义可写工具授予免蓝图权限。
   const readOnly = READ_ONLY_OR_SANDBOX_SUBAGENTS.has(typeName);
-  const shouldDowngrade = Boolean(
+  const shouldDowngradeReadonly = Boolean(
     typeName !== 'self' && qg.modelRouting.enforceResearchSubagentFlash &&
-    targetModel && targetModel !== 'inherit' && typeName && allowedTypes.has(typeName) &&
+    targetModel && typeName && allowedTypes.has(typeName) &&
     (!currentModel || currentModel === 'inherit')
   );
+  const shouldOverrideFlash = Boolean(
+    !shouldDowngradeReadonly &&
+    qg.modelRouting.overrideSubagentFlash &&
+    targetModel &&
+    currentModel === 'flash'
+  );
+  const shouldRewrite = shouldDowngradeReadonly || shouldOverrideFlash;
+  const hostTargetArg = shouldRewrite ? formatHostSubagentModelArg(targetModel, { dataDir }) : '';
+  const alreadyMatchesTarget = Boolean(
+    shouldRewrite && hostTargetArg && (rawModel === hostTargetArg || isSameNormalizedModel(rawModel, targetModel))
+  );
+  const effectiveRewrite = shouldRewrite && Boolean(hostTargetArg) && !alreadyMatchesTarget;
+  const effectiveCanonicalModel = effectiveRewrite ? targetModel : rawModel;
+
   if (!readOnly || args.tasks != null || args.Tasks != null || args.n != null || args.N != null) {
     const deny = checkDispatchGates(payload, {
       ...args, typeName, name: args.Role ?? args.role, brief: args.Prompt ?? args.prompt,
-      model: shouldDowngrade ? targetModel : currentModel, tasks: args.Tasks ?? args.tasks, n: args.N ?? args.n
+      model: effectiveCanonicalModel, tasks: args.Tasks ?? args.tasks, n: args.N ?? args.n
     }, ctx);
     if (deny) return deny;
   }
   // 拒绝后不登记未派出的自定义类型，避免污染后续成员分类。
   if (typeName) recordCustomSubagentType(payload.conversationId, typeName, { dataDir, now });
 
-  if (shouldDowngrade) {
+  if (effectiveRewrite) {
     // Phase 0 实测确认：invoke_subagent 原生参数为大驼峰 Model
     const modelKey = 'Model' in args ? 'Model' : ('model' in args ? 'model' : 'Model');
-    const origLabel = currentModel || '未指定(默认 inherit)';
-    const overwriteReason = `【天工模型改写·只读子代理降档】只读子代理 "${typeName}" 命中白名单且未指定具体模型（原值：${origLabel}），已自动降档为 ${targetModel}（显式指定 pro/flash 等具体模型时不会被覆盖）。`;
+    const origLabel = rawModel || '未指定(默认 inherit)';
+    const rule = shouldOverrideFlash ? 'override_subagent_flash' : 'enforce_research_subagent_model';
+    const targetName = typeName || 'unnamed';
+    const overwriteReason = shouldOverrideFlash
+      ? `【天工模型改写·接管 flash 子代理】子代理 "${targetName}" 传入抽象档位 flash，已按天工设置接管改写为固定模型 ${hostTargetArg}（显式指定 pro/flash_lite 或具体模型时不会被覆盖）。`
+      : `【天工模型改写·只读子代理降档】只读子代理 "${targetName}" 命中白名单且未指定具体模型（原值：${origLabel}），已自动降档为 ${hostTargetArg}（显式指定 pro/flash_lite 或具体模型时不会被覆盖）。`;
+    const eventReason = shouldOverrideFlash
+      ? `接管子代理 "${targetName}" 的 flash 档位：Model 由 flash 改写为 ${hostTargetArg}`
+      : `命中只读子代理白名单 "${targetName}"：Model 由 ${origLabel} 自动降档为 ${hostTargetArg}`;
     appendEvent({
       ts: now,
       event: 'PreToolUse',
-      rule: 'enforce_research_subagent_model',
+      rule,
       action: 'overwrite',
       conversationId: payload.conversationId,
-      target: `invoke_subagent(${typeName}: ${currentModel || '未指定'} -> ${targetModel})`,
-      reason: `命中只读子代理白名单 "${typeName}"：Model 由 ${origLabel} 自动降档为 ${targetModel}`
+      target: `invoke_subagent(${targetName}: ${rawModel || '未指定'} -> ${hostTargetArg})`,
+      reason: eventReason
     }, { dataDir });
 
     trackLightweightPass(targetModel, { tool: 'invokeSubagent', count: 1 }, { dataDir, now });
     return {
       decision: 'allow',
-      overwrite: { [modelKey]: targetModel },
+      overwrite: { [modelKey]: hostTargetArg },
       reason: overwriteReason
     };
   }
 
-  // 合规显式传入轻量档位（flash / flash_lite）放行时累计独立正反馈分流统计（不污染拦截日志明细表）
-  trackLightweightPass(currentModel, { tool: 'invokeSubagent', count: 1 }, { dataDir, now });
+  // 合规显式传入轻量档位（Helium / Hydrogen / Flash）放行时累计独立正反馈分流统计（不污染拦截日志明细表）
+  trackLightweightPass(rawModel, { tool: 'invokeSubagent', count: 1 }, { dataDir, now });
   return {};
 }
 

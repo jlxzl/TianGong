@@ -13,11 +13,14 @@ import {
   estimateColdStartCostUsd,
   estimateLightweightRouteSavedUsd,
   estimateUsageCostUsd,
+  formatHostSubagentModelArg,
   getModelPricing,
   isDifferentNormalizedModel,
+  isOrchestratorModelId,
   isSameNormalizedModel,
   isThirdPartyModel,
   isValidCatalogModelId,
+  isValidSubagentTargetModel,
   normalizeModelId
 } from '../src/core/models.mjs';
 import {
@@ -151,9 +154,12 @@ test('models: 归一化、-tiered- 处理、3P 判定与思考强度校验', () 
   assert.equal(cost.cachedUsd, 0.03);
   assert.equal(cost.extraWasteUsd, 0.57);
 
-  // 轻量角色分流分类与相对 Neon 节省额估算
+  // 轻量角色分流分类与相对 Neon 节省额估算（含 Helium）
   assert.equal(classifyLightweightModel('gemini-4-hydrogen-xhigh'), 'hydrogen');
   assert.equal(classifyLightweightModel('Gemini 4 Hydrogen (Low)'), 'hydrogen');
+  assert.equal(classifyLightweightModel('Gemini Hydrogen (High)'), 'hydrogen');
+  assert.equal(classifyLightweightModel('gemini-helium-high'), 'helium');
+  assert.equal(classifyLightweightModel('Gemini Helium (XHigh)'), 'helium');
   assert.equal(classifyLightweightModel('gemini-3.8-flash-high'), 'flash');
   assert.equal(classifyLightweightModel('flash'), 'flash');
   assert.equal(classifyLightweightModel('flash_lite'), 'flash');
@@ -165,11 +171,54 @@ test('models: 归一化、-tiered- 处理、3P 判定与思考强度校验', () 
   assert.equal(classifyLightweightModel('auto'), null);
   assert.equal(classifyLightweightModel(''), null);
 
+  // 无版本号短名归一、子代理目标校验（拒绝抽象档位/3P/Orchestrator）与宿主枚举串格式化
+  assert.equal(normalizeModelId('Gemini Neon (High)'), 'gemini-4-neon-high');
+  assert.equal(normalizeModelId('Gemini Hydrogen (Low)'), 'gemini-4-hydrogen-low');
+  assert.equal(normalizeModelId('Gemini Carbon (Medium)'), 'gemini-4-carbon-medium');
+  assert.equal(normalizeModelId('Gemini Helium (High)'), 'gemini-helium-high');
+  assert.equal(normalizeModelId('Gemini 4 Helium (XHigh)'), 'gemini-helium-xhigh');
+  assert.equal(normalizeModelId('openrouter/gemini-carbon'), 'openrouter/gemini-carbon');
+  assert.equal(isOrchestratorModelId('gemini-pro-orchestrator-neon-high'), true);
+  assert.equal(isOrchestratorModelId('gemini-helium-high'), false);
+  assert.equal(isValidSubagentTargetModel('gemini-helium-high'), true);
+  assert.equal(isValidSubagentTargetModel('Gemini Helium (XHigh)'), true);
+  assert.equal(isValidSubagentTargetModel('gemini-4-neon-high'), true);
+  assert.equal(isValidSubagentTargetModel('flash'), false);
+  assert.equal(isValidSubagentTargetModel('pro'), false);
+  assert.equal(isValidSubagentTargetModel('inherit'), false);
+  assert.equal(isValidSubagentTargetModel('claude-opus-5-5-high'), false);
+  assert.equal(isValidSubagentTargetModel('gemini-pro-orchestrator-high'), false);
+  assert.equal(formatHostSubagentModelArg('gemini-helium-high'), 'Gemini Helium (High)');
+  assert.equal(formatHostSubagentModelArg('gemini-helium-xhigh'), 'Gemini Helium (XHigh)');
+  assert.equal(formatHostSubagentModelArg('gemini-4-neon-high'), 'Gemini Neon (High)');
+  assert.equal(formatHostSubagentModelArg('gemini-4-hydrogen-low'), 'Gemini Hydrogen (Low)');
+  assert.equal(formatHostSubagentModelArg('gemini-4-carbon-medium'), 'Gemini Carbon (Medium)');
+
+  // 动态目录缓存带非强度括号（如 Preview）仍须正确拼接思考强度，已带强度括号不重复拼接
+  const dynCatDir = mkdtempSync(join(tmpdir(), 'tg-host-arg-cat-'));
+  try {
+    writeFileSync(join(dynCatDir, 'model-catalog-cache.json'), JSON.stringify({
+      schemaVersion: 1,
+      fetchedAt: Date.now(),
+      source: 'ls',
+      models: [
+        { id: 'gemini-4-neon', label: 'Gemini 4 Neon (Preview)', efforts: ['low', 'medium', 'high', 'xhigh'] },
+        { id: 'gemini-helium', label: 'Gemini Helium (High)', efforts: ['low', 'medium', 'high', 'xhigh'] }
+      ]
+    }), 'utf8');
+    assert.equal(formatHostSubagentModelArg('gemini-4-neon-high', { dataDir: dynCatDir }), 'Gemini 4 Neon (Preview) (High)');
+    assert.equal(formatHostSubagentModelArg('gemini-helium-high', { dataDir: dynCatDir }), 'Gemini Helium (High)');
+  } finally {
+    rmSync(dynCatDir, { recursive: true, force: true });
+  }
+
+  const savedHelium = estimateLightweightRouteSavedUsd('helium', { source: 'invoke_subagent' });
   const savedHydrogen = estimateLightweightRouteSavedUsd('hydrogen', { source: 'swarm_add' });
   const savedFlash = estimateLightweightRouteSavedUsd('flash', { source: 'swarm_add' });
   const savedSubagent = estimateLightweightRouteSavedUsd('flash', { source: 'invoke_subagent' });
   const savedMonitor = estimateLightweightRouteSavedUsd('hydrogen', { source: 'swarm_add', isMonitor: true });
   const savedBatch3 = estimateLightweightRouteSavedUsd('hydrogen', { source: 'swarm_add', count: 3 });
+  assert.ok(savedHelium > 0);
   assert.ok(savedHydrogen > 0 && savedFlash > savedHydrogen);
   assert.ok(savedSubagent > 0 && savedMonitor > 0 && savedMonitor < savedHydrogen);
   assert.equal(savedBatch3, Number((savedHydrogen * 3).toFixed(4)));
@@ -238,7 +287,18 @@ test('settings: 深度合并、边界消毒、坏 JSON 回退与无 BOM 原子�
     assert.equal(sanitized.modules.quotaGuard.quota.freshnessMinutes, 1);
     assert.equal(sanitized.modules.quotaGuard.cacheProtection.largeCtxSwitchAction, 'deny');
     assert.equal(sanitized.modules.quotaGuard.cacheProtection.coldStartMinCtxTokens, 10000);
-    assert.equal(sanitized.modules.quotaGuard.modelRouting.researchSubagentModel, 'flash');
+    assert.equal(sanitized.modules.quotaGuard.modelRouting.researchSubagentModel, 'gemini-helium-high');
+    assert.equal(sanitized.modules.quotaGuard.modelRouting.overrideSubagentFlash, true);
+    // 旧配置中遗留的抽象档位 flash/pro/inherit 自动迁移至默认具名模型，3P 与 Orchestrator 同样拒绝并回落
+    for (const legacyOrBad of ['flash', 'flash_lite', 'pro', 'inherit', 'claude-sonnet-5-5-high', 'gemini-pro-orchestrator-high']) {
+      const s = sanitizeSettings({ modules: { quotaGuard: { modelRouting: { researchSubagentModel: legacyOrBad } } } });
+      assert.equal(s.modules.quotaGuard.modelRouting.researchSubagentModel, 'gemini-helium-high');
+    }
+    const validSubModel = sanitizeSettings({
+      modules: { quotaGuard: { modelRouting: { researchSubagentModel: 'Gemini Helium (XHigh)', overrideSubagentFlash: false } } }
+    });
+    assert.equal(validSubModel.modules.quotaGuard.modelRouting.researchSubagentModel, 'gemini-helium-xhigh');
+    assert.equal(validSubModel.modules.quotaGuard.modelRouting.overrideSubagentFlash, false);
     assert.equal(sanitized.modules.quotaGuard.modelRouting.roles.monitor, 'gemini-4-hydrogen-low');
     assert.equal(sanitized.modules.quotaGuard.modelRouting.roles.codeReviewer, 'gemini-4-neon-xhigh');
     assert.equal(sanitized.modules.quotaGuard.modelRouting.roles.l1Core, 'gemini-4-neon-xhigh');
@@ -629,6 +689,7 @@ test('routing-stats: 原子累计、坏 JSON Fail-Open、重置与 6 路并发�
     assert.equal(empty.estimatedSavedUsd, 0);
 
     recordLightweightRoute({ family: 'hydrogen', tool: 'swarmAdd', count: 2, estimatedSavedUsd: 0.27, now: 1000 }, { dataDir: dir });
+    recordLightweightRoute({ family: 'helium', tool: 'invokeSubagent', count: 2, estimatedSavedUsd: 0.15, now: 1500 }, { dataDir: dir });
     recordLightweightRoute({ family: 'flash', tool: 'invokeSubagent', count: 1, estimatedSavedUsd: 0.1105, now: 2000 }, { dataDir: dir });
     // 非法家族、工具与非法 count（0 / 负数 / NaN / Infinity / boolean / null / 数组 / 对象 / Symbol）均严格拒绝且不抛错不污染计数
     assert.equal(recordLightweightRoute({ family: 'neon', tool: 'swarmAdd', count: 1, estimatedSavedUsd: 1 }, { dataDir: dir }), null);
@@ -641,23 +702,25 @@ test('routing-stats: 原子累计、坏 JSON Fail-Open、重置与 6 路并发�
     }
 
     const afterBasic = readRoutingStats({ dataDir: dir });
-    assert.equal(afterBasic.lightweightRoutes, 3);
+    assert.equal(afterBasic.lightweightRoutes, 5);
     assert.equal(afterBasic.byFamily.hydrogen, 2);
+    assert.equal(afterBasic.byFamily.helium, 2);
     assert.equal(afterBasic.byFamily.flash, 1);
     assert.equal(afterBasic.byTool.swarmAdd, 2);
-    assert.equal(afterBasic.byTool.invokeSubagent, 1);
-    assert.equal(afterBasic.estimatedSavedUsd, 0.3805);
+    assert.equal(afterBasic.byTool.invokeSubagent, 3);
+    assert.equal(afterBasic.estimatedSavedUsd, 0.5305);
 
-    // 消毒拒绝 boolean、单元素数组与非对象强转
+    // 消毒拒绝 boolean、单元素数组与非对象强转（兼容缺 helium 字段的旧档）
     const badSanitized = sanitizeRoutingStats({
       lightweightRoutes: [5],
-      byFamily: { hydrogen: [2], flash: true },
+      byFamily: { hydrogen: [2], helium: 'x', flash: true },
       byTool: [],
       estimatedSavedUsd: [1.5],
       updatedAt: true
     });
     assert.equal(badSanitized.lightweightRoutes, 0);
     assert.equal(badSanitized.byFamily.hydrogen, 0);
+    assert.equal(badSanitized.byFamily.helium, 0);
     assert.equal(badSanitized.byFamily.flash, 0);
     assert.equal(badSanitized.byTool.swarmAdd, 0);
     assert.equal(badSanitized.estimatedSavedUsd, 0);
