@@ -13,7 +13,7 @@
  */
 
 import { redactCredentialText } from '../../core/privacy-redact.mjs';
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -36,6 +36,7 @@ import { EVOLVE_RUNS_DIRNAME } from '../../core/evolution-contract.mjs';
 import { parseWorkspaceUri } from '../../core/insights-contract.mjs';
 import { auditFrontendFiles, formatUiAuditFindings } from '../../core/ui-static-audit.mjs';
 import { hasEscapeHatch, isConversationInWindDown, isFrontendUiPath } from './helpers.mjs';
+import { inspectSubagentPromptMode, isDelegateHeader, isReadonlyReviewPrompt } from './blueprint-guard.mjs';
 import { collectReviewHygieneSummary, inspectGitCommitTargets } from './repo-hygiene-guard.mjs';
 import {
   extractAppliedEditPathsFromGeneric,
@@ -275,23 +276,28 @@ function toDisplayFileLabel(rawPath) {
   return parts.slice(-2).join('/');
 }
 
-function loadKnownReviewSubagentIds(transcriptPath, conversationId, appDataDir) {
-  const ids = new Set();
-  let brainConvDir = '';
+function resolveBrainConversationDirForReview(transcriptPath, conversationId, appDataDir) {
   if (transcriptPath) {
     const logsDir = dirname(transcriptPath);
     const sysGenDir = dirname(logsDir);
     if (basename(logsDir) === 'logs' && basename(sysGenDir) === '.system_generated') {
-      brainConvDir = dirname(sysGenDir);
+      return dirname(sysGenDir);
     }
   }
-  if (!brainConvDir && conversationId) {
-    brainConvDir = join(getAntigravityRoot(appDataDir), 'brain', conversationId);
+  if (conversationId) {
+    return join(getAntigravityRoot(appDataDir), 'brain', conversationId);
   }
+  return '';
+}
+
+function loadKnownReviewSubagentIds(transcriptPath, conversationId, appDataDir) {
+  const ids = new Set();
+  const brainConvDir = resolveBrainConversationDirForReview(transcriptPath, conversationId, appDataDir);
   if (!brainConvDir) return ids;
 
   const subDir = join(brainConvDir, '.system_generated', 'subagents');
   if (!existsSync(subDir)) return ids;
+  const brainRoot = dirname(brainConvDir);
   let files = [];
   try {
     files = readdirSync(subDir).filter((f) => f.endsWith('.json'));
@@ -309,6 +315,9 @@ function loadKnownReviewSubagentIds(transcriptPath, conversationId, appDataDir) 
       const typeName = String(desc.typeName || parsed?.typeName || parsed?.type || '').trim().toLowerCase();
       const role = String(desc.role || parsed?.role || '').trim();
       if (EXCLUDED_REVIEW_SUBAGENT_TYPES.has(typeName) || typeName === 'worker') continue;
+      const promptMode = inspectSubagentPromptMode(brainRoot, cid);
+      if (promptMode === 'delegate') continue;
+      if (typeName === 'self' && promptMode !== 'readonly') continue;
       if (REVIEW_ROLE_RE.test(role) || REVIEW_ROLE_RE.test(typeName)) {
         ids.add(cid);
       }
@@ -325,8 +334,114 @@ function isQualifyingReviewSubagentCall(args) {
 
   const role = unwrapString(args.Role ?? args.role).trim();
   const prompt = unwrapString(args.Prompt ?? args.prompt).trim();
-  if (prompt.length < 20 || !hasReviewAssignment(prompt)) return false;
-  return typeName === 'research' || typeName === 'self' || REVIEW_ROLE_RE.test(typeName) || REVIEW_ROLE_RE.test(role);
+  if (prompt.length < 20 || isDelegateHeader(prompt) || !hasReviewAssignment(prompt)) return false;
+  if (typeName === 'self') {
+    return isReadonlyReviewPrompt(prompt);
+  }
+  return typeName === 'research' || REVIEW_ROLE_RE.test(typeName) || REVIEW_ROLE_RE.test(role);
+}
+
+const CREATED_SUBAGENT_ID_RE = /Created the following subagent:\s*\{\s*"conversationId"\s*:\s*"([\w-]+)"/;
+const PARENT_MESSAGE_SENDER_RE = /\[Message\][\s\S]*?\bsender=([\w-]+)/;
+
+function readChildWriteActions(brainRoot, cid) {
+  if (!brainRoot || !cid || !/^[\w-]+$/.test(cid)) return [];
+  const childTranscript = join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
+  if (!existsSync(childTranscript)) return [];
+  try {
+    const raw = readTranscriptTailEntries(childTranscript);
+    if (!raw.length) return [];
+    const hydrated = hydrateTruncatedTurnEntries(raw, childTranscript);
+    const out = [];
+    let pendingTruncated = 0;
+    for (const entry of hydrated) {
+      if (!entry || typeof entry !== 'object') continue;
+      const typeUpper = String(entry.type || '').toUpperCase();
+      const at = Date.parse(entry.created_at || '');
+      if (
+        pendingTruncated > 0 &&
+        typeUpper === 'GENERIC' &&
+        typeof entry.content === 'string' &&
+        entry.content.includes('Applied edits to ')
+      ) {
+        pendingTruncated -= 1;
+        for (const p of extractAppliedEditPathsFromGeneric(entry.content)) {
+          out.push({ path: p, lines: 12, isCreate: false, opaque: true, editSpans: [], at: Number.isFinite(at) ? at : 0 });
+        }
+        continue;
+      }
+      if (typeUpper !== 'PLANNER_RESPONSE' || !Array.isArray(entry.tool_calls)) continue;
+      for (const tc of entry.tool_calls) {
+        if (!tc || typeof tc !== 'object' || !tc.name) continue;
+        const acts = extractDailyReviewActions(tc.name, tc.args ?? tc.arguments ?? tc.input, new Set());
+        for (const act of acts) {
+          if (act.type === 'truncated_batch_edit') {
+            pendingTruncated += 1;
+          } else if (act.type === 'write') {
+            out.push({ ...act, at: Number.isFinite(at) ? at : 0 });
+          }
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function discoverSubagentDelegatesFromMetadata(brainConvDir, minStepIndex, lastUserTsMs = 0) {
+  const out = [];
+  if (!brainConvDir) return out;
+  const subDir = join(brainConvDir, '.system_generated', 'subagents');
+  if (!existsSync(subDir)) return out;
+  const brainRoot = dirname(brainConvDir);
+  try {
+    for (const file of readdirSync(subDir).filter((f) => f.endsWith('.json'))) {
+      let parsed = null;
+      try { parsed = JSON.parse(readFileSync(join(subDir, file), 'utf8').replace(/^\uFEFF/, '')); } catch { continue; }
+      const cid = String(parsed?.conversationId || parsed?.conversation_id || file.slice(0, -5)).trim();
+      if (!cid) continue;
+      const desc = parsed?.subagentDescriptor && typeof parsed.subagentDescriptor === 'object' ? parsed.subagentDescriptor : {};
+      const typeName = String(desc.typeName || parsed?.typeName || parsed?.type || '').trim().toLowerCase();
+      if (typeName !== 'self') continue;
+      if (inspectSubagentPromptMode(brainRoot, cid) === 'readonly') continue;
+      const spawnStep = parsed?.spawnStepIndex != null && Number.isFinite(Number(parsed.spawnStepIndex))
+        ? Number(parsed.spawnStepIndex)
+        : null;
+      const spawnedEarlier = spawnStep !== null && Number.isFinite(minStepIndex) && spawnStep < minStepIndex;
+      if (spawnedEarlier) {
+        // 跨轮唤醒的历史 [delegate] 子代理：仅当其转录在本轮有新增修改时才纳入，并按 lastUserTsMs 过滤旧写入
+        const childTranscript = join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
+        if (!lastUserTsMs || !existsSync(childTranscript)) continue;
+        try {
+          if (statSync(childTranscript).mtimeMs < lastUserTsMs) continue;
+        } catch {
+          continue;
+        }
+        out.push({ cid, spawnStep, minWriteAt: lastUserTsMs });
+        continue;
+      }
+      out.push({ cid, spawnStep, minWriteAt: 0 });
+    }
+  } catch {
+    // Fail-Open
+  }
+  return out;
+}
+
+function isKnownDelegateSelfMetadata(brainConvDir, brainRoot, cid) {
+  if (!brainConvDir || !brainRoot || !cid || !/^[\w-]+$/.test(cid)) return false;
+  const metaPath = join(brainConvDir, '.system_generated', 'subagents', `${cid}.json`);
+  if (!existsSync(metaPath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(metaPath, 'utf8').replace(/^\uFEFF/, ''));
+    const desc = parsed?.subagentDescriptor && typeof parsed.subagentDescriptor === 'object' ? parsed.subagentDescriptor : {};
+    const typeName = String(desc.typeName || parsed?.typeName || parsed?.type || '').trim().toLowerCase();
+    if (typeName !== 'self') return false;
+    return inspectSubagentPromptMode(brainRoot, cid) !== 'readonly';
+  } catch {
+    return false;
+  }
 }
 
 function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
@@ -543,6 +658,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
   minSubstantiveFiles = 3,
   minChangedLines = 60,
   knownReviewSubagentIds = new Set(),
+  brainConvDir = '',
   onReviewBatch
 } = {}) {
   const list = Array.isArray(entries) ? entries : [];
@@ -553,6 +669,12 @@ export function analyzeCurrentTurnDailyReview(entries, {
       break;
     }
   }
+  const lastUserStepIndex = lastUserIdx >= 0 && list[lastUserIdx]?.step_index != null && Number.isFinite(Number(list[lastUserIdx].step_index))
+    ? Number(list[lastUserIdx].step_index)
+    : -1;
+  const lastUserTsMs = lastUserIdx >= 0 && Number.isFinite(Date.parse(list[lastUserIdx]?.created_at || ''))
+    ? Date.parse(list[lastUserIdx].created_at)
+    : 0;
   const turnEntries = lastUserIdx >= 0 ? list.slice(lastUserIdx + 1) : list;
 
   let seq = 0;
@@ -573,6 +695,10 @@ export function analyzeCurrentTurnDailyReview(entries, {
   const reviews = [];
   const allWrittenFileMap = new Map();
   let pendingTruncatedBatchEdits = 0;
+  const brainRoot = brainConvDir ? dirname(brainConvDir) : '';
+  const pendingDelegateSpawns = [];
+  const delegateChildren = new Map();
+  const childWritesCache = new Map();
 
   const recordWrittenFile = (rawPath) => {
     const fileKey = normalizeFileKey(rawPath);
@@ -589,6 +715,45 @@ export function analyzeCurrentTurnDailyReview(entries, {
     }
   };
 
+  const ingestDelegateChildWrites = (cid, { turnIndex, stepIndex, anchored, seqValue, maxAt = Infinity }) => {
+    if (!brainRoot || !cid) return;
+    const meta = delegateChildren.get(cid);
+    if (!meta) return;
+    if (!childWritesCache.has(cid)) {
+      childWritesCache.set(cid, readChildWriteActions(brainRoot, cid));
+    }
+    const actions = childWritesCache.get(cid) || [];
+    const minWriteAt = Number(meta.minWriteAt || 0);
+    let localWriteIndex = meta.ingestedCount;
+    while (meta.ingestedCount < actions.length) {
+      const act = actions[meta.ingestedCount];
+      if (Number.isFinite(maxAt) && act.at > 0 && act.at > maxAt) break;
+      meta.ingestedCount += 1;
+      if (minWriteAt > 0 && act.at > 0 && act.at < minWriteAt) continue;
+      if (isProposal(act.path)) continue;
+      recordWrittenFile(act.path);
+      if (isSubstantiveCodePath(act.path)) {
+        localWriteIndex += 1;
+        const nextSeq = seqValue != null ? seqValue : ++seq;
+        writes.push({
+          turnIndex,
+          seq: nextSeq,
+          stepIndex,
+          writeIndex: localWriteIndex,
+          anchored,
+          fileKey: normalizeFileKey(act.path),
+          rawPath: normalizeRawFilePath(act.path),
+          displayPath: toDisplayFileLabel(act.path),
+          lines: act.lines,
+          isCreate: Boolean(act.isCreate),
+          opaque: Boolean(act.opaque),
+          editSpans: Array.isArray(act.editSpans) ? act.editSpans : [],
+          source: 'delegate'
+        });
+      }
+    }
+  };
+
   for (let i = 0; i < turnEntries.length; i += 1) {
     const entry = turnEntries[i];
     if (!entry || typeof entry !== 'object') continue;
@@ -598,6 +763,59 @@ export function analyzeCurrentTurnDailyReview(entries, {
     const anchored = /^\d+$/.test(String(entry.step_index)) && Number.isSafeInteger(stepIndex);
     // 单步内的写入序号不随尾窗滑动；全局 seq 只用于本次分析中的审查先后判断。
     let writeIndex = 0;
+
+    if (
+      brainRoot &&
+      typeUpper === 'GENERIC' &&
+      typeof entry.content === 'string' &&
+      pendingDelegateSpawns.length > 0
+    ) {
+      const m = CREATED_SUBAGENT_ID_RE.exec(entry.content);
+      if (m && m[1]) {
+        const spawn = pendingDelegateSpawns.shift();
+        if (spawn?.isDelegate && !delegateChildren.has(m[1])) {
+          delegateChildren.set(m[1], {
+            spawnSeq: spawn.seq,
+            spawnTurnIndex: spawn.turnIndex,
+            spawnStepIndex: spawn.stepIndex,
+            spawnAnchored: spawn.anchored,
+            minWriteAt: 0,
+            ingestedCount: 0
+          });
+        }
+      }
+    }
+
+    if (
+      brainRoot &&
+      typeUpper === 'SYSTEM_MESSAGE' &&
+      typeof entry.content === 'string'
+    ) {
+      const m = PARENT_MESSAGE_SENDER_RE.exec(entry.content);
+      if (m && m[1]) {
+        const senderCid = m[1];
+        if (!delegateChildren.has(senderCid) && isKnownDelegateSelfMetadata(brainConvDir, brainRoot, senderCid)) {
+          delegateChildren.set(senderCid, {
+            spawnSeq: ++seq,
+            spawnTurnIndex: i,
+            spawnStepIndex: stepIndex,
+            spawnAnchored: anchored,
+            minWriteAt: lastUserTsMs,
+            ingestedCount: 0
+          });
+        }
+        if (delegateChildren.has(senderCid)) {
+          const msgAt = Date.parse(entry.created_at || '');
+          ingestDelegateChildWrites(senderCid, {
+            turnIndex: i,
+            stepIndex,
+            anchored,
+            seqValue: null,
+            maxAt: Number.isFinite(msgAt) ? msgAt : Infinity
+          });
+        }
+      }
+    }
 
     if (
       pendingTruncatedBatchEdits > 0 &&
@@ -630,8 +848,40 @@ export function analyzeCurrentTurnDailyReview(entries, {
     }
 
     if (typeUpper !== 'PLANNER_RESPONSE' || !Array.isArray(entry.tool_calls)) continue;
+    // 新一轮模型规划开始，清空上一轮未产生 Created 回执的失败派工占位，避免错配后续子代理
+    pendingDelegateSpawns.length = 0;
     for (const tc of entry.tool_calls) {
       if (!tc || typeof tc !== 'object' || !tc.name) continue;
+      const tcLower = String(tc.name).trim().toLowerCase();
+      if (brainRoot && tcLower === 'invoke_subagent') {
+        const tcArgs = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
+        const subType = unwrapString(tcArgs.TypeName ?? tcArgs.typeName).trim().toLowerCase();
+        const subPrompt = unwrapString(tcArgs.Prompt ?? tcArgs.prompt).trim();
+        const isDelegate = subType === 'self' && !isReadonlyReviewPrompt(subPrompt);
+        seq += 1;
+        pendingDelegateSpawns.push({ isDelegate, seq, turnIndex: i, stepIndex, anchored });
+      } else if (brainRoot && tcLower === 'send_message') {
+        const tcArgs = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
+        const recip = unwrapString(tcArgs.Recipient ?? tcArgs.recipient).trim();
+        if (recip && !delegateChildren.has(recip) && isKnownDelegateSelfMetadata(brainConvDir, brainRoot, recip)) {
+          seq += 1;
+          delegateChildren.set(recip, {
+            spawnSeq: seq,
+            spawnTurnIndex: i,
+            spawnStepIndex: stepIndex,
+            spawnAnchored: anchored,
+            minWriteAt: lastUserTsMs,
+            ingestedCount: 0
+          });
+        } else if (recip && delegateChildren.has(recip)) {
+          seq += 1;
+          const meta = delegateChildren.get(recip);
+          meta.spawnSeq = seq;
+          meta.spawnTurnIndex = i;
+          meta.spawnStepIndex = stepIndex;
+          meta.spawnAnchored = anchored;
+        }
+      }
       const actions = extractDailyReviewActions(tc.name, tc.args ?? tc.arguments ?? tc.input, knownReviewSubagentIds);
       for (const act of actions) {
         seq += 1;
@@ -662,6 +912,48 @@ export function analyzeCurrentTurnDailyReview(entries, {
             recipient: tc.name === 'send_message' ? unwrapString(args.Recipient ?? args.recipient) : '' });
         }
       }
+    }
+  }
+
+  // 兜底补采尚未经 [Message] 回收或仅存在于 subagents 元数据中的本轮及跨轮唤醒 [delegate] 子代理写入
+  if (brainConvDir && brainRoot) {
+    for (const extra of discoverSubagentDelegatesFromMetadata(brainConvDir, lastUserStepIndex >= 0 ? lastUserStepIndex : 0, lastUserTsMs)) {
+      if (!delegateChildren.has(extra.cid)) {
+        delegateChildren.set(extra.cid, {
+          spawnSeq: ++seq,
+          spawnTurnIndex: turnEntries.length - 1,
+          spawnStepIndex: extra.spawnStep ?? (lastUserStepIndex >= 0 ? lastUserStepIndex : 0),
+          spawnAnchored: extra.spawnStep != null && Number.isSafeInteger(extra.spawnStep),
+          minWriteAt: extra.minWriteAt || 0,
+          ingestedCount: 0
+        });
+      }
+    }
+    for (const [cid, meta] of delegateChildren.entries()) {
+      const actions = childWritesCache.get(cid) ?? readChildWriteActions(brainRoot, cid);
+      childWritesCache.set(cid, actions);
+      if (meta.ingestedCount >= actions.length) continue;
+      const latestRev = reviews.at(-1);
+      const remaining = actions.slice(meta.ingestedCount);
+      const hasPostReviewWrite = Boolean(
+        latestRev && (
+          meta.spawnSeq > latestRev.seq ||
+          (!Number.isFinite(latestRev.at) && remaining.length > 0) ||
+          (Number.isFinite(latestRev.at) && remaining.some((a) => a.at > 0 && a.at > latestRev.at)) ||
+          remaining.some((a) => !a.at)
+        )
+      );
+      const fallbackSeq = hasPostReviewWrite ? ++seq : meta.spawnSeq + 0.001;
+      ingestDelegateChildWrites(cid, {
+        turnIndex: meta.spawnTurnIndex,
+        stepIndex: meta.spawnStepIndex,
+        anchored: meta.spawnAnchored,
+        seqValue: fallbackSeq,
+        maxAt: Infinity
+      });
+    }
+    if (writes.length > 1) {
+      writes.sort((a, b) => a.seq - b.seq);
     }
   }
 
@@ -1064,6 +1356,7 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
 
   const entries = hydrateTruncatedTurnEntries(rawEntries, transcriptPath);
   const knownReviewSubagentIds = loadKnownReviewSubagentIds(transcriptPath, conversationId, appDataDir);
+  const brainConvDir = resolveBrainConversationDirForReview(transcriptPath, conversationId, appDataDir);
 
   const minSubstantiveFiles = clampInt(dr.minSubstantiveFiles, 1, 50, 3);
   const minChangedLines = clampInt(dr.minChangedLines, 10, 5000, 60);
@@ -1076,7 +1369,8 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
     workspaceRoots: [payload.cwd, payload.workspaceRoot, ...(Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [])],
     minSubstantiveFiles,
     minChangedLines,
-    knownReviewSubagentIds
+    knownReviewSubagentIds,
+    brainConvDir
   });
 
   if (!skippedByTag && batch) {

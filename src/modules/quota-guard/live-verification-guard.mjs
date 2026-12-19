@@ -21,6 +21,7 @@ import { hasStateKey, markStateKey } from '../../core/state.mjs';
 import { requirePlainPath } from '../../core/secret-scan.mjs';
 import { classifyToolResult, parseBatchCheckReceipts, pendingToolBatch, resultHeader, toolCallKey } from '../../core/tool-result.mjs';
 import { hasEscapeHatch } from './helpers.mjs';
+import { inspectSubagentPromptMode } from './blueprint-guard.mjs';
 
 const MAX_TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
 const MAX_FULL_TRANSCRIPT_TAIL_BYTES = 6 * 1024 * 1024;
@@ -1305,11 +1306,16 @@ function loadConversationWorkers(brainConvDir) {
       ? parsed.subagentDescriptor
       : {};
     const typeName = String(desc.typeName || parsed.typeName || parsed.type || '').trim().toLowerCase();
-    const spawnStep = Number.isFinite(Number(parsed.spawnStepIndex)) ? Number(parsed.spawnStepIndex) : null;
+    const spawnStep = parsed.spawnStepIndex != null && Number.isFinite(Number(parsed.spawnStepIndex))
+      ? Number(parsed.spawnStepIndex)
+      : null;
 
-    if (typeName === 'worker') {
+    if (typeName === 'worker' || typeName === 'self') {
       const name = extractWorkerNameFromDescriptor(parsed);
-      if (!isSwarmSystemRoleName(name)) {
+      if (typeName === 'self') {
+        if (inspectSubagentPromptMode(dirname(brainConvDir), cid) === 'readonly') continue;
+        workers.push({ conversationId: cid, name: name || typeName, spawnStepIndex: spawnStep });
+      } else if (!isSwarmSystemRoleName(name)) {
         workers.push({ conversationId: cid, name, spawnStepIndex: spawnStep });
       }
     }
@@ -1330,16 +1336,25 @@ function inspectSwarmWorkerSubstantiveWrites(brainConvDir, workers, { lastUserSt
     const workerTranscript = join(brainRoot, w.conversationId, '.system_generated', 'logs', 'transcript.jsonl');
     if (!existsSync(workerTranscript)) continue;
 
-    if (Number.isFinite(w.spawnStepIndex) && lastUserStepIndex >= 0) {
-      if (w.spawnStepIndex < lastUserStepIndex) continue;
-    } else if (lastUserTsMs > 0) {
+    let minEntryTsMs = 0;
+    if (Number.isFinite(w.spawnStepIndex) && lastUserStepIndex >= 0 && w.spawnStepIndex < lastUserStepIndex) {
+      // 跨轮通过 send_message 唤醒的历史可写子代理：仅当其转录在本轮有更新时纳入，并过滤本轮之前的历史写入
+      if (lastUserTsMs <= 0) continue;
       try {
         if (statSync(workerTranscript).mtimeMs < lastUserTsMs) continue;
       } catch {
         continue;
       }
+      minEntryTsMs = lastUserTsMs;
+    } else if (!Number.isFinite(w.spawnStepIndex) && lastUserTsMs > 0) {
+      try {
+        if (statSync(workerTranscript).mtimeMs < lastUserTsMs) continue;
+      } catch {
+        continue;
+      }
+      minEntryTsMs = lastUserTsMs;
     }
-    candidates.push({ ...w, transcriptPath: workerTranscript });
+    candidates.push({ ...w, transcriptPath: workerTranscript, minEntryTsMs });
   }
   if (candidates.length === 0) return null;
 
@@ -1359,6 +1374,7 @@ function inspectSwarmWorkerSubstantiveWrites(brainConvDir, workers, { lastUserSt
       if (!entry || typeof entry !== 'object') continue;
       const typeUpper = String(entry.type || '').toUpperCase();
       const tsMs = parseEntryTimestampMs(entry.created_at);
+      if (w.minEntryTsMs > 0 && tsMs > 0 && tsMs < w.minEntryTsMs) continue;
 
       if (
         pendingTruncated > 0 &&

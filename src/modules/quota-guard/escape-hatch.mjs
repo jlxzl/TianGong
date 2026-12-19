@@ -62,6 +62,10 @@ export function hasUserDirective(lastUserInput, token, { veto } = {}) {
   return false;
 }
 
+export function extractUserRequestPlainText(text) {
+  return typeof text === 'string' ? currentRequest(text) : '';
+}
+
 export function hasEscapeHatch(lastUserInput, tag) {
   return hasUserDirective(lastUserInput, String(tag || ''));
 }

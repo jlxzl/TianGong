@@ -10,11 +10,11 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { isSwarmSystemRoleName, readLatestGeneration, READ_ONLY_OR_SANDBOX_SUBAGENTS } from '../../core/antigravity-db.mjs';
+import { getAntigravityRoot, isSwarmSystemRoleName, readLatestGeneration, READ_ONLY_OR_SANDBOX_SUBAGENTS } from '../../core/antigravity-db.mjs';
 import { isSameNormalizedModel, normalizeModelId } from '../../core/models.mjs';
 import { engineeringReminderKey, currentEngineering } from './engineering-ownership.mjs';
 import { capacityError, dispatchInputs } from '../../core/engineering-runtime.mjs';
@@ -43,7 +43,7 @@ import {
   validateBlueprint
 } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
-import { hasStateKey, markStateKey } from '../../core/state.mjs';
+import { getStateKey, hasStateKey, markStateKey } from '../../core/state.mjs';
 import { hasEscapeHatch } from './helpers.mjs';
 
 const WAVE0_WORKER_NAME_RE = /^(?:wave[-_]?0|freeze|contract|bootstrap|shared|base(?:line)?)(?:$|[-_\d])/i;
@@ -85,6 +85,116 @@ function subagentModel(args, conversationId, appDataDir, modelRouting) {
 }
 
 const readonlyHeader = text => typeof text === 'string' && /^\[readonly\][ \t]*\r?\n\S/.test(text.trim());
+const READONLY_REVIEW_PREFIX_RE = /^只读(?:代码)?(?:审查|复核|盲审)[：:\s]/;
+const DELEGATE_HEADER_RE = /^\[delegate\][ \t]*\r?\n\S/;
+const DELEGATE_SCOPE_RE = /(?:^|\r?\n)\s*(?:[-*]\s*)?(?:写范围|修改范围|范围|writeScopes|scope)\s*[：:]\s*\S/i;
+const ENVELOPE_MESSAGE_RE = /^(?:(?:The following is a <SYSTEM_MESSAGE>[\s\S]*?)?<SYSTEM_MESSAGE>\s*)?\[Message\][^\r\n]*?\bsender=[\w-]+[^\r\n]*?\bcontent=([\s\S]*)/;
+const DELEGATE_PENDING_TTL_MS = 15_000;
+
+export function isReadonlyReviewPrompt(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed || DELEGATE_HEADER_RE.test(trimmed)) return false;
+  return readonlyHeader(trimmed) || READONLY_REVIEW_PREFIX_RE.test(trimmed);
+}
+
+export function isDelegateHeader(text) {
+  return typeof text === 'string' && DELEGATE_HEADER_RE.test(text.trim());
+}
+
+export function isValidSingleSessionDelegatePrompt(text) {
+  if (!isDelegateHeader(text)) return false;
+  if (/^\[readonly\](?:\s|$)/im.test(text)) return false;
+  return DELEGATE_SCOPE_RE.test(text);
+}
+
+function readTranscriptHeadText(filePath, maxBytes = 8192) {
+  if (!filePath || !existsSync(filePath)) return '';
+  let fd = null;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.alloc(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytesRead).toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* 忽略关闭异常 */ }
+    }
+  }
+}
+
+/**
+ * 仅从首条宿主任务信封（<USER_REQUEST> 或首行 [Message] ... sender=... content=）识别子代理模式，绝不误匹配正文中的 content= 字段
+ */
+export function inspectSubagentPromptMode(brainRoot, cid) {
+  if (!brainRoot || !cid || !/^[\w-]+$/.test(cid)) return 'unknown';
+  try {
+    const transcriptPath = join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
+    const head = readTranscriptHeadText(transcriptPath, 16384);
+    if (!head) return 'unknown';
+    for (const line of head.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let row = null;
+      try { row = JSON.parse(line); } catch { continue; }
+      const content = String(row?.content || '').trim();
+      if (!content) continue;
+      const reqMatch = /^\s*<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(content);
+      if (reqMatch && reqMatch[1]) {
+        if (isDelegateHeader(reqMatch[1])) return 'delegate';
+        if (isReadonlyReviewPrompt(reqMatch[1])) return 'readonly';
+        return 'other';
+      }
+      const envMatch = ENVELOPE_MESSAGE_RE.exec(content);
+      if (envMatch && envMatch[1]) {
+        const body = envMatch[1].replace(/\s*<\/SYSTEM_MESSAGE>\s*$/, '').trim();
+        if (isDelegateHeader(body)) return 'delegate';
+        if (isReadonlyReviewPrompt(body)) return 'readonly';
+        return 'other';
+      }
+    }
+  } catch {
+    return 'unknown';
+  }
+  return 'unknown';
+}
+
+/**
+ * 判定正在运行的非沙箱子代理是否为已证实的只读审查子代理（Fail-Closed：未证实一律视为潜在可写成员）
+ */
+function isSubagentReadOnlyReview(subagent, { appDataDir } = {}) {
+  const cid = String(subagent?.conversationId || '').trim();
+  if (!cid || !/^[\w-]+$/.test(cid)) return false;
+  const brainRoot = join(getAntigravityRoot(appDataDir), 'brain');
+  return inspectSubagentPromptMode(brainRoot, cid) === 'readonly';
+}
+
+function listActiveWritableSubagents(hierarchy, { appDataDir } = {}) {
+  return (hierarchy?.activeSubagents || []).filter((s) => {
+    if (!s || !s.isRunning) return false;
+    const lower = String(s.agentName || '').trim().toLowerCase();
+    if (READ_ONLY_OR_SANDBOX_SUBAGENTS.has(lower)) return false;
+    if (isSubagentReadOnlyReview(s, { appDataDir })) return false;
+    return true;
+  });
+}
+
+function hasFreshPendingDelegate(conversationId, { dataDir, now, hierarchy }) {
+  if (!conversationId) return null;
+  const rec = getStateKey(`${conversationId}::delegatePending`, { dataDir, now });
+  if (!rec || !Number.isFinite(rec.ts) || now - rec.ts > DELEGATE_PENDING_TTL_MS || now < rec.ts) return null;
+  const known = new Set(Array.isArray(rec.knownSelfIds) ? rec.knownSelfIds : []);
+  const newSelf = (hierarchy?.allSubagents || []).filter(
+    (s) => String(s?.agentName || '').trim().toLowerCase() === 'self' && !known.has(s.conversationId)
+  );
+  // 若新派出的 self 子代理已入库且全部转为 IDLE/killed，立即释放预占租约
+  if (newSelf.length > 0 && newSelf.every((s) => !s.isRunning)) {
+    return null;
+  }
+  return rec;
+}
+
 const hasScope = arg => arg && (arg.writeScopes != null || arg.WriteScopes != null || arg.files != null);
 const REVIEW_ONLY_NAME_RE = /^(?:reviewer|final|visual|audit|recheck|verify)[-_]?\d+$/i;
 
@@ -436,6 +546,20 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
   const playbookPath = resolveSwarmPlaybookPath();
 
   const bp = readBlueprint(bpPath);
+  const unverifiedCompletedEngineeringBp = Boolean(
+    bp &&
+    bp.kind === 'engineering' &&
+    bp.status === 'completed' &&
+    bp.activeConversationId === conversationId &&
+    binding?.engineeringId &&
+    (
+      requiresMigration(bp) ||
+      !Array.isArray(bp.phases) ||
+      !bp.phases.length ||
+      bp.phases.some((p) => !bp.runtime?.phaseEvidence?.[p.id]?.landed) ||
+      !verifyStoredDelivery(bp, { dataDir, now, match: matchPathToScopes }).ok
+    )
+  );
   const terminalHistoryBp = Boolean(bp && ['completed', 'abandoned'].includes(bp.status));
   const hasActiveEngineeringBinding = Boolean(
     binding && (
@@ -446,7 +570,40 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
   const noActiveBlueprint = (!bp && !binding && !existsSync(bpPath)) || (terminalHistoryBp && !hasActiveEngineeringBinding);
   if (noActiveBlueprint && direct && args.typeName === 'self' && !hasScope(args) &&
       !(hierarchy?.activeSwarmWorkers?.length || hierarchy?.activeSubagents?.some(s => !READ_ONLY_OR_SANDBOX_SUBAGENTS.has(s.agentName.toLowerCase()))) &&
-      (readonlyHeader(args.brief) || /^只读(?:代码)?(?:审查|复核|盲审)[：:\s]/.test(args.brief))) return null;
+      isReadonlyReviewPrompt(args.brief)) return null;
+  if (noActiveBlueprint && !unverifiedCompletedEngineeringBp && direct && args.typeName === 'self' && isDelegateHeader(args.brief)) {
+    if (hasScope(args)) {
+      return deny('单会话轻量胶水委派请将写范围写入 Prompt 正文的「写范围: ...」，禁止另传 writeScopes/files 参数。', 'single_session_delegate_guard');
+    }
+    if (!isValidSingleSessionDelegatePrompt(args.brief)) {
+      return deny('单会话轻量胶水委派 [delegate] 须在 Prompt 中明确写明「写范围: <文件或目录清单>」，且不得混入 [readonly]。', 'single_session_delegate_guard');
+    }
+    if (hierarchy?.activeSwarmWorkers?.length) {
+      return deny('当前会话存在活跃 Swarm 成员，请按工程蓝图统一调度，禁止混用单会话 [delegate]。', 'single_session_delegate_guard');
+    }
+    const activeWritable = listActiveWritableSubagents(hierarchy, { appDataDir: ctx.appDataDir });
+    const pendingDelegate = hasFreshPendingDelegate(conversationId, { dataDir, now, hierarchy });
+    if (activeWritable.length > 0 || pendingDelegate) {
+      const names = activeWritable.length > 0
+        ? activeWritable.map((s) => s.agentName || s.conversationId).slice(0, 3).join('、')
+        : (pendingDelegate.role || '待就绪胶水子代理');
+      return deny(`单会话轻量胶水委派仅允许串行单在途（当前已有在途可写子代理：${names}）；请待其回报交回后再派，或按 swarm-playbook 建立工程蓝图并行。`, 'single_session_delegate_guard');
+    }
+    const knownSelfIds = (hierarchy?.allSubagents || [])
+      .filter((s) => String(s?.agentName || '').trim().toLowerCase() === 'self')
+      .map((s) => s.conversationId);
+    markStateKey(`${conversationId}::delegatePending`, { ts: now, role: workerName || 'self', knownSelfIds }, { dataDir, now });
+    appendEvent({
+      ts: now,
+      event: 'PreToolUse',
+      rule: 'single_session_delegate_allow',
+      action: 'allow',
+      conversationId,
+      target,
+      reason: '放行单会话串行轻量胶水委派（[delegate]，在途期间主会话暂防并发写，改动并入收尾盲审与实机验证）'
+    }, { dataDir });
+    return null;
+  }
   if (!bp || ['completed', 'abandoned'].includes(bp.status)) {
     const state = bp ? `蓝图状态为 ${bp.status}` : `工作区缺少有效 ${BLUEPRINT_REL_PATH}`;
     return deny([
@@ -915,7 +1072,56 @@ export function evaluateCoordinatorWriteLock(payload, args, ctx, { getHierarchy 
   if (binding?.engineeringId && (!bp || bp.kind !== 'engineering' || binding.engineeringId !== bp.id)) {
     return { decision:'deny', reason:'工程蓝图与绑定不一致，不能解除主规划写锁。' };
   }
-  if (!bp || bp.kind !== 'engineering') return null;
+  const checkDelegateInflightGuard = () => {
+    if (hasEscapeHatch(String(payload?.lastUserInput || ''), '#skip-plan')) return null;
+    const activeWritable = listActiveWritableSubagents(hierarchy, { appDataDir: ctx.appDataDir });
+    const pendingDelegate = activeWritable.length === 0
+      ? hasFreshPendingDelegate(conversationId, { dataDir, now, hierarchy })
+      : null;
+    if (activeWritable.length === 0 && !pendingDelegate) return null;
+
+    const allGuardRoots = [
+      ...(Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : []),
+      payload?.workspaceRoot,
+      payload?.cwd,
+      wsHint,
+      binding?.workspaceRoot
+    ].filter((r) => typeof r === 'string' && r.trim());
+    const primaryRoot = allGuardRoots[0] || '';
+    const targets = extractWriteTargetPaths(toolName, args, primaryRoot);
+    const blocked = [];
+    if (targets.length === 0) {
+      blocked.push('<unspecified-write-target>');
+    } else {
+      for (const absPath of targets) {
+        const hitRoot = allGuardRoots.find((root) => !isCoordinatorAllowedPlanPath(absPath, root));
+        if (hitRoot) {
+          blocked.push(relative(resolve(hitRoot), resolve(absPath)).replace(/\\/g, '/'));
+        }
+      }
+    }
+    if (blocked.length === 0) return null;
+    const activeLabel = activeWritable.length > 0
+      ? activeWritable.map((s) => s.agentName || s.conversationId).slice(0, 2).join('、')
+      : (pendingDelegate.role || '待就绪胶水子代理');
+    const sample = blocked.slice(0, 4).join('、') + (blocked.length > 4 ? ` 等 ${blocked.length} 处` : '');
+    const reason = [
+      `【天工单会话胶水防冲突】当前有可写子代理（${activeLabel}）仍在途执行，为防止同仓写写冲突，主会话在子代理交回前暂禁修改业务文件（命中：${sample}）。`,
+      '请待该胶水子代理完成回报（进入 IDLE）后再继续修改业务代码（此为临时防冲突保护，不锁长期写权；单次跳过附 #skip-plan）。'
+    ].join('\n');
+    appendEvent({
+      ts: now,
+      event: 'PreToolUse',
+      rule: 'delegate_inflight_write_guard',
+      action: 'deny',
+      conversationId,
+      target: `${toolName}(${sample})`,
+      reason: `在途胶水子代理（${activeLabel}）尚未交回，临时拦截主会话并发写入：${sample}`
+    }, { dataDir });
+    return { decision: 'deny', reason };
+  };
+
+  if (!bp || bp.kind !== 'engineering') return checkDelegateInflightGuard();
   if (bp.status === 'completed' && bp.activeConversationId === conversationId && binding?.engineeringId) {
     if (requiresMigration(bp) || !bp.phases.length || bp.phases.some(p => !bp.runtime.phaseEvidence[p.id]?.landed)) {
       return { decision:'deny', reason:'工程完成标记未核实，不解除主规划写锁。' };
@@ -923,7 +1129,7 @@ export function evaluateCoordinatorWriteLock(payload, args, ctx, { getHierarchy 
     const confirmed = verifyStoredDelivery(bp, {dataDir, now, match:matchPathToScopes});
     if (!confirmed.ok) return {decision:'deny', reason:'工程验收凭据不符：' + confirmed.message};
   }
-  if (bp.status === 'completed' || bp.status === 'abandoned' || bp.status === 'draft') return null;
+  if (bp.status === 'completed' || bp.status === 'abandoned' || bp.status === 'draft') return checkDelegateInflightGuard();
   const isOwnerOrPrevRoot = bp.activeConversationId === conversationId ||
     (Array.isArray(bp.runtime?.previousRoots) && bp.runtime.previousRoots.includes(conversationId));
   if (!isOwnerOrPrevRoot) return null;

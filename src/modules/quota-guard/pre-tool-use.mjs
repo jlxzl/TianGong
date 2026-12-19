@@ -32,7 +32,7 @@ import { readingForMember } from '../../core/engineering-brief.mjs';
 import { engineeringToolRestriction, currentEngineering } from './engineering-ownership.mjs';
 import { REVIEW_GUIDANCE } from '../../core/engineering-review.mjs';
 import { inspectBlueprintDelivery } from '../../core/blueprint.mjs';
-import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock } from './blueprint-guard.mjs';
+import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock, isDelegateHeader } from './blueprint-guard.mjs';
 import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
 import { evaluateRelayPreToolSpawnGate } from './relay-guard.mjs';
 import { evaluateRepoHygieneCommitGate } from './repo-hygiene-guard.mjs';
@@ -502,10 +502,16 @@ function handleInvokeSubagent(payload, args, ctx) {
 
   const rawModel = String(args.Model ?? args.model ?? '').trim();
   const currentModel = rawModel.toLowerCase();
+  const rawPrompt = String(args.Prompt ?? args.prompt ?? '');
+  const isDelegateCall = typeName === 'self' && isDelegateHeader(rawPrompt);
   const rawTargetModel = qg.modelRouting.researchSubagentModel;
   const targetModel = isValidSubagentTargetModel(rawTargetModel, { dataDir })
     ? normalizeModelId(rawTargetModel)
     : '';
+  const rawDelegateTarget = qg.modelRouting.roles?.l2Worker || rawTargetModel;
+  const delegateTargetModel = isValidSubagentTargetModel(rawDelegateTarget, { dataDir })
+    ? normalizeModelId(rawDelegateTarget)
+    : targetModel;
   const allowedTypes = new Set(
     (qg.modelRouting.readOnlySubagentTypes || ['research']).map((t) => String(t).trim().toLowerCase())
   );
@@ -516,23 +522,30 @@ function handleInvokeSubagent(payload, args, ctx) {
     targetModel && typeName && allowedTypes.has(typeName) &&
     (!currentModel || currentModel === 'inherit')
   );
+  const shouldRouteDelegate = Boolean(
+    isDelegateCall &&
+    delegateTargetModel &&
+    (!currentModel || currentModel === 'inherit' || (qg.modelRouting.overrideSubagentFlash && currentModel === 'flash'))
+  );
   const shouldOverrideFlash = Boolean(
     !shouldDowngradeReadonly &&
+    !shouldRouteDelegate &&
     qg.modelRouting.overrideSubagentFlash &&
     targetModel &&
     currentModel === 'flash'
   );
-  const shouldRewrite = shouldDowngradeReadonly || shouldOverrideFlash;
-  const hostTargetArg = shouldRewrite ? formatHostSubagentModelArg(targetModel, { dataDir }) : '';
+  const activeTargetModel = shouldRouteDelegate ? delegateTargetModel : targetModel;
+  const shouldRewrite = shouldDowngradeReadonly || shouldRouteDelegate || shouldOverrideFlash;
+  const hostTargetArg = shouldRewrite ? formatHostSubagentModelArg(activeTargetModel, { dataDir }) : '';
   const alreadyMatchesTarget = Boolean(
-    shouldRewrite && hostTargetArg && (rawModel === hostTargetArg || isSameNormalizedModel(rawModel, targetModel))
+    shouldRewrite && hostTargetArg && (rawModel === hostTargetArg || isSameNormalizedModel(rawModel, activeTargetModel))
   );
   const effectiveRewrite = shouldRewrite && Boolean(hostTargetArg) && !alreadyMatchesTarget;
-  const effectiveCanonicalModel = effectiveRewrite ? targetModel : rawModel;
+  const effectiveCanonicalModel = effectiveRewrite ? activeTargetModel : rawModel;
 
   if (!readOnly || args.tasks != null || args.Tasks != null || args.n != null || args.N != null) {
     const deny = checkDispatchGates(payload, {
-      ...args, typeName, name: args.Role ?? args.role, brief: args.Prompt ?? args.prompt,
+      ...args, typeName, name: args.Role ?? args.role, brief: rawPrompt,
       model: effectiveCanonicalModel, tasks: args.Tasks ?? args.tasks, n: args.N ?? args.n
     }, ctx);
     if (deny) return deny;
@@ -540,18 +553,28 @@ function handleInvokeSubagent(payload, args, ctx) {
   // 拒绝后不登记未派出的自定义类型，避免污染后续成员分类。
   if (typeName) recordCustomSubagentType(payload.conversationId, typeName, { dataDir, now });
 
+  const DELEGATE_FOOTER = '\n【天工胶水委派】仅修改约定写范围，严禁执行 git add/commit 或再派可写子代理，不得自审放行；完成后仅回报改动文件、最小验证结果与未决风险。';
+  const promptKey = 'Prompt' in args ? 'Prompt' : ('prompt' in args ? 'prompt' : 'Prompt');
+  const needsDelegateFooter = Boolean(isDelegateCall && rawPrompt && !rawPrompt.includes('【天工胶水委派】'));
+
   if (effectiveRewrite) {
     // Phase 0 实测确认：invoke_subagent 原生参数为大驼峰 Model
     const modelKey = 'Model' in args ? 'Model' : ('model' in args ? 'model' : 'Model');
     const origLabel = rawModel || '未指定(默认 inherit)';
-    const rule = shouldOverrideFlash ? 'override_subagent_flash' : 'enforce_research_subagent_model';
+    const rule = shouldRouteDelegate
+      ? 'route_delegate_subagent_model'
+      : (shouldOverrideFlash ? 'override_subagent_flash' : 'enforce_research_subagent_model');
     const targetName = typeName || 'unnamed';
-    const overwriteReason = shouldOverrideFlash
-      ? `【天工模型改写·接管 flash 子代理】子代理 "${targetName}" 传入抽象档位 flash，已按天工设置接管改写为固定模型 ${hostTargetArg}（显式指定 pro/flash_lite 或具体模型时不会被覆盖）。`
-      : `【天工模型改写·只读子代理降档】只读子代理 "${targetName}" 命中白名单且未指定具体模型（原值：${origLabel}），已自动降档为 ${hostTargetArg}（显式指定 pro/flash_lite 或具体模型时不会被覆盖）。`;
-    const eventReason = shouldOverrideFlash
-      ? `接管子代理 "${targetName}" 的 flash 档位：Model 由 flash 改写为 ${hostTargetArg}`
-      : `命中只读子代理白名单 "${targetName}"：Model 由 ${origLabel} 自动降档为 ${hostTargetArg}`;
+    const overwriteReason = shouldRouteDelegate
+      ? `【天工模型改写·胶水子代理路由】单会话轻量胶水委派 "${targetName}"（原值：${origLabel}）已自动路由至 L2 固定模型 ${hostTargetArg}（显式指定 pro/flash_lite 或具名模型时不会被覆盖）。`
+      : (shouldOverrideFlash
+        ? `【天工模型改写·接管 flash 子代理】子代理 "${targetName}" 传入抽象档位 flash，已按天工设置接管改写为固定模型 ${hostTargetArg}（显式指定 pro/flash_lite 或具体模型时不会被覆盖）。`
+        : `【天工模型改写·只读子代理降档】只读子代理 "${targetName}" 命中白名单且未指定具体模型（原值：${origLabel}），已自动降档为 ${hostTargetArg}（显式指定 pro/flash_lite 或具体模型时不会被覆盖）。`);
+    const eventReason = shouldRouteDelegate
+      ? `单会话胶水委派 "${targetName}"：Model 由 ${origLabel} 自动路由为 ${hostTargetArg}`
+      : (shouldOverrideFlash
+        ? `接管子代理 "${targetName}" 的 flash 档位：Model 由 flash 改写为 ${hostTargetArg}`
+        : `命中只读子代理白名单 "${targetName}"：Model 由 ${origLabel} 自动降档为 ${hostTargetArg}`);
     appendEvent({
       ts: now,
       event: 'PreToolUse',
@@ -562,11 +585,23 @@ function handleInvokeSubagent(payload, args, ctx) {
       reason: eventReason
     }, { dataDir });
 
-    trackLightweightPass(targetModel, { tool: 'invokeSubagent', count: 1 }, { dataDir, now });
+    trackLightweightPass(activeTargetModel, { tool: 'invokeSubagent', count: 1 }, { dataDir, now });
+    const overwrite = { [modelKey]: hostTargetArg };
+    if (needsDelegateFooter) {
+      overwrite[promptKey] = rawPrompt + DELEGATE_FOOTER;
+    }
     return {
       decision: 'allow',
-      overwrite: { [modelKey]: hostTargetArg },
+      overwrite,
       reason: overwriteReason
+    };
+  }
+
+  if (needsDelegateFooter) {
+    trackLightweightPass(rawModel, { tool: 'invokeSubagent', count: 1 }, { dataDir, now });
+    return {
+      decision: 'allow',
+      overwrite: { [promptKey]: rawPrompt + DELEGATE_FOOTER }
     };
   }
 

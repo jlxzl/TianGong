@@ -10,17 +10,20 @@
  *    通过显式 /ui-craft、首轮前端意图（信号 A）或工具循环前端文件轨迹（信号 B）静默唤醒
  * 5. 通道 E（Sculta 3D 建模自触发）：仅顶层主会话生效；非 3D 会话零注入零写盘，
  *    通过显式 /sculta-3d、首轮硬表面/CAD 3D 建模意图（信号 A）或 .sculta 文件轨迹（信号 B）静默唤醒
+ * 6. 通道 F（CodeGraph 索引自动感知）：仅工作区存在 .codegraph/codegraph.db 时向主会话与非系统子代理注入精确 projectPath 与工具分工边界
+ * 7. 通道 G（调研隔离防膨胀轻提醒）：顶层主会话单轮直读/检索高频且未派 research 子代理时去重轻提醒 1 次
  */
 
 import { redactCredentialsDeep } from '../../core/privacy-redact.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, normalize, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readQuotaSamples } from '../../core/antigravity-db.mjs';
+import { detectCodegraphWorkspace, formatCodegraphInjectMessage } from '../../core/codegraph-detect.mjs';
 import { appendPendingSignal } from '../../core/friction-log.mjs';
-import { isThirdPartyModel } from '../../core/models.mjs';
+import { formatHostSubagentModelArg, isThirdPartyModel } from '../../core/models.mjs';
 import { workspaceHash } from '../../core/workspace-key.mjs';
 import {
   BLUEPRINT_STAGES,
@@ -35,7 +38,7 @@ import {
 import { isV2Blueprint } from '../../core/blueprint-graph.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
 import { countTranscriptCompactions, getRelayBinding, getTargetNextStage, readRelayState } from '../../core/relay.mjs';
-import { hasUserDirective } from './escape-hatch.mjs';
+import { extractUserRequestPlainText, hasUserDirective } from './escape-hatch.mjs';
 import { liveSchedule } from '../../core/engineering-runtime.mjs';
 import { observeEngineeringMetrics } from '../../core/engineering-metrics.mjs';
 import { buildSwarmPlaybookAnchor } from './blueprint-guard.mjs';
@@ -101,6 +104,36 @@ const UI_BATCH_EDIT_TOOLS = new Set([
   'fast_apply_edits',
   'mcp__agy-fast__fast_apply_edits'
 ]);
+
+const RESEARCH_EXPLORE_TOOLS = new Set([
+  'read_file',
+  'view_file',
+  'view_file_outline',
+  'view_code_item',
+  'read_files',
+  'read_multiple_files',
+  'grep_search',
+  'find_by_name',
+  'list_dir',
+  'search_files',
+  'mcp_agy-fast_fast_batch_search',
+  'fast_batch_search',
+  'mcp__agy-fast__fast_batch_search',
+  'mcp_agy-fast_fast_quick_outline',
+  'fast_quick_outline',
+  'mcp__agy-fast__fast_quick_outline',
+  'mcp_agy-fast_fast_read_slices',
+  'fast_read_slices',
+  'mcp__agy-fast__fast_read_slices',
+  'mcp_agy-fast_fast_read_files',
+  'fast_read_files',
+  'mcp__agy-fast__fast_read_files'
+]);
+
+const RESEARCH_EXPLORE_CALL_THRESHOLD = 8;
+const RESEARCH_UNIQUE_FILE_THRESHOLD = 6;
+const CODEGRAPH_EXCLUDED_SUBAGENTS = new Set(['browser', 'image-generator', 'image_generator']);
+const RESEARCH_NO_DELEGATION_RE = /(?:(?:仅|只|用|按|走|坚持)\s*单会话|单会话(?:完成|实现|推进|直接做|自己做|搞定|处理)|单人完成|(?:禁(?:止)?|不要|不许|不得|不|别|勿|无需)\s*(?:派工|派人|分工|委派|开蜂群|(?:使用|用|开|启用|调用)?(?:子代理|子会话|蜂群|\s*\/swarm\b))|\b(?:no\s+(?:delegation|subagents?|swarm)|single[- ]session\s+only|do not delegate)\b)/i;
 
 const UI_INTENT_ACTION_RE = /(?:做|改|修改|改造|重构|重写|加|新增|添加|写|编写|开发|实现|搭建|打造|优化|重做|修|修复|完善|打磨|升级|调整|美化|排版|设计|体检|精修|补齐|补全|换肤|适配|对齐|落地|\b(?:build|create|make|add|edit|update|fix|refactor|redesign|polish|optimize|style|implement|design|adjust|improve)\b)/i;
 const UI_STRONG_OBJECT_RE = /(?:页面|界面|前端|组件|弹窗|模态框|对话框|抽屉|看板|大屏|样式|布局|交互|手感|丝滑|模板味|侧边栏|导航栏|动效|动画|暗黑模式|深色模式|主题色|企微|(?<![A-Za-z0-9_])(?:HUD|CSS|SCSS|Less|Vue|React|Svelte|Astro|Tailwind|PWA)(?![A-Za-z0-9_])|\.(?:tsx|jsx|vue|svelte|css|scss|sass|less)\b|\b(?:frontend|ui|ux|component|modal|drawer|dialog|sidebar|navbar|layout|styling|webpage)\b)/i;
@@ -418,9 +451,9 @@ function resolveMaybeRelativePath(rawPath, cwd) {
   const p = String(rawPath || '').trim();
   if (!p) return '';
   if (cwd && !/^[A-Za-z]:[\\/]|^\//.test(p)) {
-    return `${cwd.replace(/[\\/]+$/, '')}/${p}`;
+    return resolve(cwd, p).replace(/\\/g, '/');
   }
-  return p;
+  return normalize(p).replace(/\\/g, '/');
 }
 
 function collectPathsFromMultiReadArgs(args) {
@@ -517,12 +550,12 @@ export function extractMatchedPathsFromToolCall(toolName, rawArgs, pathPredicate
   return { matched, hasWrite, hasTruncatedBatchEdit };
 }
 
-function readCurrentTurnEntries(payload, ctx) {
+function readCurrentTurnContext(payload, ctx) {
   try {
     const transcriptPath = resolveTranscriptPath(payload, { appDataDir: ctx?.appDataDir });
-    if (!transcriptPath) return [];
+    if (!transcriptPath) return { entries: [], turnAnchor: '' };
     const entries = readTranscriptTailEntries(transcriptPath, UI_CRAFT_TRANSCRIPT_TAIL_BYTES);
-    if (entries.length === 0) return [];
+    if (entries.length === 0) return { entries: [], turnAnchor: '' };
     let lastUserIdx = -1;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       if (String(entries[i]?.type || '').toUpperCase() === 'USER_INPUT') {
@@ -530,10 +563,145 @@ function readCurrentTurnEntries(payload, ctx) {
         break;
       }
     }
-    return lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries;
+    // 仅当 USER_INPUT 仍在尾窗内时用其步骤+时间锚定；超出 512KB 尾窗时改为基于 lastUserInput 的稳定指纹，防 entries[0] 随滑窗漂移导致每步重复提醒
+    const turnAnchor = lastUserIdx >= 0
+      ? `${entries[lastUserIdx].step_index ?? lastUserIdx}:${entries[lastUserIdx].created_at || ''}`
+      : `tail:${hashText(String(payload?.lastUserInput || '').trim())}`;
+    return {
+      entries: lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries,
+      turnAnchor
+    };
   } catch {
-    return [];
+    return { entries: [], turnAnchor: '' };
   }
+}
+
+function collectResearchExplorePaths(toolName, rawArgs) {
+  const lower = String(toolName || '').trim().toLowerCase();
+  const args = parseToolArgsObject(rawArgs);
+  const paths = [];
+  const cwd = unwrapString(args.cwd);
+
+  if (UI_READ_SINGLE_TOOLS.has(lower)) {
+    const p = unwrapString(
+      args.Path ?? args.path ?? args.AbsolutePath ?? args.TargetFile ?? args.File ?? args.file ?? args.file_path ?? args.filePath
+    );
+    const full = resolveMaybeRelativePath(p, cwd);
+    if (full) paths.push(full);
+    return paths;
+  }
+
+  if (
+    UI_READ_MULTI_TOOLS.has(lower) ||
+    lower === 'quick_outline' ||
+    lower === 'mcp_agy-fast_fast_quick_outline' ||
+    lower === 'fast_quick_outline' ||
+    lower === 'mcp__agy-fast__fast_quick_outline'
+  ) {
+    return collectPathsFromMultiReadArgs(args);
+  }
+
+  if (
+    lower === 'read_slices' ||
+    lower === 'mcp_agy-fast_fast_read_slices' ||
+    lower === 'fast_read_slices' ||
+    lower === 'mcp__agy-fast__fast_read_slices'
+  ) {
+    for (const p of unwrapArray(args.outlines)) {
+      const full = resolveMaybeRelativePath(unwrapString(p), cwd);
+      if (full) paths.push(full);
+    }
+    for (const item of unwrapArray(args.slices)) {
+      const full = resolveMaybeRelativePath(unwrapString(item?.path ?? item?.Path), cwd);
+      if (full) paths.push(full);
+    }
+    for (const rangeSpec of unwrapArray(args.lineRanges)) {
+      const raw = unwrapString(rangeSpec);
+      const colonIdx = raw.lastIndexOf(':');
+      const p = colonIdx > 1 ? raw.slice(0, colonIdx) : raw;
+      const full = resolveMaybeRelativePath(p, cwd);
+      if (full) paths.push(full);
+    }
+    return paths;
+  }
+
+  if (lower === 'call_mcp_tool') {
+    const innerTool = unwrapString(args.ToolName ?? args.toolName).toLowerCase();
+    const innerArgs = parseToolArgsObject(args.Arguments ?? args.arguments);
+    if (/^(?:(?:fast_)?(?:read_files?|quick_outline|read_slices)|read_file|view_file)$/.test(innerTool)) {
+      return collectResearchExplorePaths(innerTool, innerArgs);
+    }
+  }
+
+  return paths;
+}
+
+/**
+ * 统计主会话本轮的只读探索强度，用于通道 G 调研隔离防膨胀轻提醒
+ */
+export function analyzeTurnResearchExploration(turnEntries) {
+  const uniqueFiles = new Set();
+  let exploreCallCount = 0;
+  let hasResearchSubagent = false;
+  let hasCodegraphCall = false;
+
+  if (!Array.isArray(turnEntries) || turnEntries.length === 0) {
+    return { exploreCallCount: 0, uniqueFileCount: 0, hasResearchSubagent: false, hasCodegraphCall: false };
+  }
+
+  for (const entry of turnEntries) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (String(entry.type || '').toUpperCase() !== 'PLANNER_RESPONSE' || !Array.isArray(entry.tool_calls)) continue;
+    for (const tc of entry.tool_calls) {
+      if (!tc || typeof tc !== 'object' || !tc.name) continue;
+      const lower = String(tc.name).trim().toLowerCase();
+      const args = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
+
+      if (lower === 'invoke_subagent') {
+        const t = unwrapString(args.TypeName ?? args.typeName).trim().toLowerCase();
+        const prompt = unwrapString(args.Prompt ?? args.prompt).trim();
+        if (t === 'research' || (t === 'self' && /^\[readonly\][ \t]*\r?\n\S/.test(prompt))) {
+          hasResearchSubagent = true;
+        }
+        continue;
+      }
+
+      if (lower.includes('codegraph')) {
+        hasCodegraphCall = true;
+        continue;
+      }
+
+      if (lower === 'call_mcp_tool') {
+        const srv = unwrapString(args.ServerName ?? args.serverName).toLowerCase();
+        const inner = unwrapString(args.ToolName ?? args.toolName).toLowerCase();
+        if (srv === 'codegraph' || inner.startsWith('codegraph_')) {
+          hasCodegraphCall = true;
+          continue;
+        }
+        if (/^(?:(?:fast_)?(?:batch_search|quick_outline|read_slices|read_files?)|read_file|view_file)$/.test(inner)) {
+          exploreCallCount += 1;
+          for (const p of collectResearchExplorePaths(lower, args)) {
+            uniqueFiles.add(p.replace(/\\/g, '/').toLowerCase());
+          }
+        }
+        continue;
+      }
+
+      if (RESEARCH_EXPLORE_TOOLS.has(lower)) {
+        exploreCallCount += 1;
+        for (const p of collectResearchExplorePaths(lower, args)) {
+          uniqueFiles.add(p.replace(/\\/g, '/').toLowerCase());
+        }
+      }
+    }
+  }
+
+  return {
+    exploreCallCount,
+    uniqueFileCount: uniqueFiles.size,
+    hasResearchSubagent,
+    hasCodegraphCall
+  };
 }
 
 /**
@@ -793,13 +961,14 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
       now
     });
   };
-  let cachedTurnEntries = null;
-  const getTurnEntries = () => {
-    if (cachedTurnEntries === null) {
-      cachedTurnEntries = readCurrentTurnEntries(payload, ctx);
+  let cachedTurnCtx = null;
+  const getTurnContext = () => {
+    if (cachedTurnCtx === null) {
+      cachedTurnCtx = readCurrentTurnContext(payload, ctx);
     }
-    return cachedTurnEntries;
+    return cachedTurnCtx;
   };
+  const getTurnEntries = () => getTurnContext().entries;
   let cachedLowQuotaUiExempt = null;
   const isLowQuotaUiExempt = () => {
     if (cachedLowQuotaUiExempt === null) {
@@ -1199,6 +1368,108 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
           }
         });
         emitInjectSignal('sculta_3d', signal);
+      }
+    }
+  }
+
+  // 通道 F：CodeGraph 索引自动感知与精确 projectPath 锚点（覆盖顶层主会话 + 非系统/非浏览器子代理；无 .codegraph/ 零注入零写盘）
+  let detectedCodegraph = null;
+  const selfAgentLower = String(hierarchy?.self?.agentName || '').trim().toLowerCase();
+  const eligibleForCodegraph =
+    !isMonitor &&
+    !isNarrator &&
+    !CODEGRAPH_EXCLUDED_SUBAGENTS.has(selfAgentLower) &&
+    !hasEscapeHatch(lastUserInput, '#skip-codegraph');
+  if (eligibleForCodegraph) {
+    const wsCandidates = [
+      ...(Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : []),
+      payload?.workspaceRoot,
+      payload?.cwd
+    ].filter((p) => typeof p === 'string' && p.trim());
+    detectedCodegraph = detectCodegraphWorkspace(wsCandidates);
+    if (detectedCodegraph?.found) {
+      const cgKey = `${conversationId}::onDemandCodegraph`;
+      const prevCg = getStateKey(cgKey, { dataDir, now });
+      const compactionCount = prevCg
+        ? countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now })
+        : 0;
+      const shouldInjectCg =
+        !prevCg ||
+        prevCg.projectPath !== detectedCodegraph.projectPath ||
+        compactionCount > Number(prevCg.compactionCount || 0);
+      if (shouldInjectCg) {
+        const compacted = Boolean(prevCg && compactionCount > Number(prevCg.compactionCount || 0));
+        const finalCompactionCount = prevCg
+          ? compactionCount
+          : countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
+        const isSwarmWorker = Boolean(isChild && selfKind === 'swarm_worker');
+        const msg = formatCodegraphInjectMessage(detectedCodegraph.projectPath, { isSwarmWorker, compacted });
+        if (msg) {
+          markStateKey(cgKey, {
+            projectPath: detectedCodegraph.projectPath,
+            compactionCount: finalCompactionCount,
+            injectedAt: now
+          }, { dataDir, now });
+          injectSteps.push({
+            systemMessage: {
+              systemMessage: msg
+            }
+          });
+          emitInjectSignal('codegraph', compacted ? 'compaction' : (isSwarmWorker ? 'swarm_worker' : 'workspace_index'));
+        }
+      }
+    }
+  }
+
+  // 通道 G：顶层主会话调研隔离防膨胀轻提醒（零 PostToolUse 开销，按本轮探索强度去重提醒 1 次，纯建议不拦截）
+  const invNumForG = Number(payload?.invocationNum);
+  const plainUserTextForG = extractUserRequestPlainText(lastUserInput);
+  if (
+    !isChild &&
+    !treeHasActiveSwarm &&
+    Number.isFinite(invNumForG) &&
+    invNumForG >= 1 &&
+    !hasEscapeHatch(lastUserInput, '#skip-research-remind') &&
+    !RESEARCH_NO_DELEGATION_RE.test(plainUserTextForG) &&
+    !isLowQuotaUiExempt()
+  ) {
+    const turnCtx = getTurnContext();
+    const exploreStats = analyzeTurnResearchExploration(turnCtx.entries);
+    const overExploreThreshold =
+      exploreStats.exploreCallCount >= RESEARCH_EXPLORE_CALL_THRESHOLD ||
+      exploreStats.uniqueFileCount >= RESEARCH_UNIQUE_FILE_THRESHOLD;
+    if (!exploreStats.hasResearchSubagent && overExploreThreshold) {
+      const riKey = `${conversationId}::onDemandResearchIsolation`;
+      const prevRi = getStateKey(riKey, { dataDir, now });
+      const compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
+      const turnAnchor = turnCtx.turnAnchor || `inv:${invNumForG}`;
+      const alreadyRemindedThisTurn = Boolean(
+        prevRi &&
+        prevRi.turnAnchor === turnAnchor &&
+        compactionCount <= Number(prevRi.compactionCount || 0)
+      );
+      if (!alreadyRemindedThisTurn) {
+        const targetResearchModel = formatHostSubagentModelArg(qg?.modelRouting?.researchSubagentModel, { dataDir }) || 'Gemini Helium (High)';
+        const cgHint = detectedCodegraph?.found && !exploreStats.hasCodegraphCall
+          ? `；本工作区已有 .codegraph/，跨文件调用链也可先调 codegraph_explore(projectPath="${detectedCodegraph.projectPath}")`
+          : '';
+        const remindText = [
+          `【天工调研隔离提醒】主会话本轮已连续只读探索 ${exploreStats.exploreCallCount} 次（涉及 ${exploreStats.uniqueFileCount} 个不同文件），尚未派发调研子代理。`,
+          `- 若仍需跨链路摸底、影响面扫描或查库/日志，建议派 \`invoke_subagent(TypeName="research", Model="flash")\`（自动接管为 ${targetResearchModel}）隔离消化大上下文并仅回 \`file:line\` 摘要${cgHint}（单次跳过 #skip-research-remind）。`
+        ].join('\n');
+        markStateKey(riKey, {
+          turnAnchor,
+          compactionCount,
+          exploreCallCount: exploreStats.exploreCallCount,
+          uniqueFileCount: exploreStats.uniqueFileCount,
+          remindedAt: now
+        }, { dataDir, now });
+        injectSteps.push({
+          systemMessage: {
+            systemMessage: remindText
+          }
+        });
+        emitInjectSignal('research_isolation', 'high_read_trail');
       }
     }
   }

@@ -508,6 +508,101 @@ function readDescriptor(row, dir) {
   return descriptor.subagentDescriptor;
 }
 
+const READ_ONLY_MCP_TOOL_RE = /^(?:(?:fast_)?(?:batch_search|quick_outline|read_slices|read_files?)|codegraph_(?:explore|search|callers|callees|impact|node|status|files)|memory_(?:get|search)|dev_server_(?:list|logs)|microsoft_docs_(?:search|fetch)|microsoft_code_sample_search)$/i;
+const READ_ONLY_DIRECT_MCP_TOOL_RE = /^mcp_+(?:agy-fast_fast_(?:batch_search|quick_outline|read_slices|read_files?)|codegraph_codegraph_(?:explore|search|callers|callees|impact|node|status|files)|tiangong_tiangong_(?:memory_(?:get|search)|dev_server_(?:list|logs))|microsoft-docs_microsoft-learn_microsoft_(?:docs_(?:search|fetch)|code_sample_search))$/i;
+const SAFE_SHELL_META_RE = /[><|;&`\r\n]|\$\(/;
+const READ_ONLY_GIT_SUBCMDS = new Set(['diff', 'status', 'show', 'log', 'rev-parse']);
+const UNSAFE_GIT_TOKEN_RE = /^(?:-c(?:=.*)?|--output(?:=.*)?|--ext-diff|--exec-path(?:=.*)?|--config-env(?:=.*)?|--textconv|--git-dir(?:=.*)?|--work-tree(?:=.*)?)$/i;
+
+function tokenizeSimpleShellArgs(rawCmd) {
+  const tokens = [];
+  const re = /"([^"]*)"|'([^']*)'|([^\s"']+)/g;
+  let match;
+  let lastEnd = 0;
+  let current = '';
+  while ((match = re.exec(rawCmd)) !== null) {
+    const gap = rawCmd.slice(lastEnd, match.index);
+    if (gap.length > 0 && /\s/.test(gap)) {
+      if (current) {
+        tokens.push(current);
+        current = '';
+      }
+    }
+    current += match[1] ?? match[2] ?? match[3] ?? '';
+    lastEnd = match.index + match[0].length;
+  }
+  if (current) tokens.push(current);
+  // 未闭合引号直接判不安全
+  const strippedEscaped = rawCmd.replace(/\\["']/g, '');
+  let inSingle = false;
+  let inDouble = false;
+  for (const ch of strippedEscaped) {
+    if (ch === "'" && !inDouble) inSingle = !inSingle;
+    else if (ch === '"' && !inSingle) inDouble = !inDouble;
+  }
+  if (inSingle || inDouble) return null;
+  return tokens;
+}
+
+function isSafeReadOnlyShellCommand(rawCmd) {
+  const cmd = String(rawCmd || '').trim();
+  if (!cmd) return false;
+  if (SAFE_SHELL_META_RE.test(cmd)) return false;
+  const tokens = tokenizeSimpleShellArgs(cmd);
+  if (!tokens || tokens.length < 2) return false;
+  if (tokens[0].toLowerCase() !== 'git') return false;
+  let idx = 1;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (tok === '-C') {
+      idx += 2;
+      continue;
+    }
+    break;
+  }
+  const subcmd = String(tokens[idx] || '').toLowerCase();
+  if (!READ_ONLY_GIT_SUBCMDS.has(subcmd)) return false;
+  for (let i = 1; i < tokens.length; i += 1) {
+    if (UNSAFE_GIT_TOKEN_RE.test(tokens[i])) return false;
+  }
+  return true;
+}
+
+function hasMutatingReviewToolCall(replies, receipts) {
+  if (Array.isArray(receipts) && receipts.some((r) => isWriteReceipt(r))) return true;
+  for (const e of replies || []) {
+    for (const c of (e?.tool_calls || [])) {
+      const name = String(c?.name || '').trim();
+      const lower = name.toLowerCase();
+      if (
+        isWriteToolName(lower) ||
+        /(?:apply_edits|apply_patch|patch_file|write_to_file|run_checks|invoke_subagent|run_workflow|^swarm$)/i.test(lower)
+      ) {
+        return true;
+      }
+      if (lower === 'call_mcp_tool') {
+        const args = unwrapJsonObject(c?.args ?? c?.arguments ?? c?.input ?? {});
+        const innerTool = String(unwrapJsonString(args.ToolName ?? args.toolName ?? '')).trim();
+        if (!innerTool || !READ_ONLY_MCP_TOOL_RE.test(innerTool)) {
+          return true;
+        }
+      } else if (lower.startsWith('mcp_')) {
+        const normalizedMcp = lower.replace(/__/g, '_');
+        if (!READ_ONLY_DIRECT_MCP_TOOL_RE.test(normalizedMcp)) {
+          return true;
+        }
+      } else if (lower === 'run_command') {
+        const args = unwrapJsonObject(c?.args ?? c?.arguments ?? c?.input ?? {});
+        const cmd = String(unwrapJsonString(args.CommandLine ?? args.command ?? args.cmd ?? '')).trim();
+        if (!isSafeReadOnlyShellCommand(cmd)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function readMember(row, dir, root) {
   if (!/^[\w-]+$/.test(row.conversationId)) throw Error();
   const memberDir = join(dir, 'brain', row.conversationId, '.system_generated');
@@ -534,6 +629,7 @@ function readMember(row, dir, root) {
     idle: row.status === 'CASCADE_RUN_STATUS_IDLE' && !row.notFullyIdle, killed: row.killed,
     descriptor: readDescriptor(row, dir), signoffs, authorizations, revisions,
     models: [...new Set(replies.map(e => e.model))], receipts,
+    hasMutatingActivity: hasMutatingReviewToolCall(replies, receipts),
     tools: replies.flatMap(e => (e.tool_calls || []).map(c => c.name)), first: Date.parse(entries[0]?.created_at) };
 }
 
@@ -621,6 +717,7 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
       const member = members.get(child);
       if (!member?.descriptor || !member.models.length || member.models.some(m => !m) ||
           (receipt.created && (member.descriptor.role !== request.role || member.descriptor.typeName !== request.type)) ||
+          member.hasMutatingActivity ||
           member.tools.some(name => isWriteToolName(name) || /(?:apply_edits|apply_patch|patch_file|write_to_file|invoke_subagent|run_workflow|^swarm$)/.test(name))) continue;
 
       let nextSameChildAt = Infinity;

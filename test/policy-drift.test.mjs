@@ -23,6 +23,8 @@ const CORE_ESCAPE_HATCHES = Object.freeze([
   '#skip-plan-drift',
   '#skip-relay',
   '#skip-hygiene',
+  '#skip-codegraph',
+  '#skip-research-remind',
   '#allow-danger',
   '#skip-memory',
   '#memory-stale'
