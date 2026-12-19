@@ -164,27 +164,64 @@ function readReport(root, path, budget) {
   }
 }
 
-function validReport(report, req, receipt) {
+// 附加信息仍随整份原文做摘要和凭据检查，不展开到验收事实或诊断中。
+const REPORT_KEYS = ['version', 'scope', 'kind', 'target', 'environment', 'startedAt', 'completedAt', 'cases', 'recovery', 'interaction', 'summary'];
+const CASE_KEYS = ['id', 'status', 'disposition', 'assertions'];
+const ASSERTION_KEYS = ['id', 'status', 'detail'];
+
+function fieldIssue(value, keys, path) {
+  if (!isRecord(value)) return `${path} 须为对象`;
+  const key = Object.keys(value).find(k => !keys.includes(k));
+  if (key === undefined) return '';
+  // 仅定位常规字段名，禁止把任意键、报告值或日志拼入错误信息。
+  const suffix = /^[a-zA-Z_][a-zA-Z0-9_]{0,31}$/.test(key) ? `.${key}` : ' 中的额外字段';
+  return `${path}${suffix} 不支持；允许字段：${keys.join('、')}`;
+}
+
+function reportIssue(report, req, receipt) {
+  const issue = fieldIssue(report, REPORT_KEYS, '报告');
+  if (issue) return issue;
+  if (report.version !== 1) return '报告.version 须为数字 1';
+  for (const key of ['kind', 'scope', 'target', 'environment']) {
+    if (report[key] !== req[key]) return `报告.${key} 与批准要求不一致`;
+  }
   // 秒级宿主终态可能早于同秒报告的毫秒时间，不放宽授权窗口和其它时间边界。
   const upper = receipt.completedAt + (receipt.completedAt % 1000 === 0 ? 999 : 0);
-  if (!onlyKeys(report, ['version', 'scope', 'kind', 'target', 'environment', 'startedAt', 'completedAt', 'cases', 'recovery', 'interaction']) ||
-      report.version !== 1 || report.kind !== req.kind || report.scope !== req.scope || report.target !== req.target ||
-      report.environment !== req.environment || !isTime(report.startedAt) || !isTime(report.completedAt) ||
-      report.startedAt < receipt.at || report.completedAt < report.startedAt || report.completedAt > upper ||
-      !list(report.cases).length || !uniqueIds(report.cases.map(c => c?.id))) return false;
+  if (!isTime(report.startedAt) || report.startedAt < receipt.at) return '报告.startedAt 须为不早于命令发起的 Unix 毫秒时间';
+  if (!isTime(report.completedAt) || report.completedAt < report.startedAt || report.completedAt > upper) {
+    return '报告.completedAt 须为开始时间至命令终态之间的 Unix 毫秒时间';
+  }
   if (req.kind === 'recovery') {
     const r = report.recovery;
-    if (![r?.sourceId, r?.targetId, r?.backupId, r?.watermark].every(isId) ||
-        r.sourceId.toLowerCase() === r.targetId.toLowerCase() || (req.target && r.targetId !== req.target)) return false;
+    if (![r?.sourceId, r?.targetId, r?.backupId, r?.watermark].every(isId)) return '报告.recovery 的来源、目标、备份或水位编号缺失或无效';
+    if (r.sourceId.toLowerCase() === r.targetId.toLowerCase() || (req.target && r.targetId !== req.target)) {
+      return '报告.recovery.targetId 须独立于来源并匹配批准目标';
+    }
   }
   if (req.kind === 'interaction') {
     const i = report.interaction;
-    if (![i?.role, i?.entry, i?.action, i?.request].every(isId)) return false;
+    if (![i?.role, i?.entry, i?.action, i?.request].every(isId)) return '报告.interaction 的角色、入口、操作或请求编号缺失或无效';
   }
-  return report.cases.every(c => onlyKeys(c, ['id', 'status', 'disposition', 'assertions']) && RAW_STATUSES.includes(c.status) &&
-    (c.disposition === undefined || (c.status !== 'passed' && ['missing_sample', 'blocked'].includes(c.disposition))) &&
-    Array.isArray(c.assertions) && uniqueIds(c.assertions.map(a => a?.id)) &&
-    c.assertions.every(a => onlyKeys(a, ['id', 'status']) && RAW_STATUSES.includes(a.status)));
+  if (!list(report.cases).length) return '报告.cases 须为非空数组';
+  if (!uniqueIds(report.cases.map(c => c?.id))) return '报告.cases 的 id 缺失、无效或重复';
+  for (const [index, c] of report.cases.entries()) {
+    const path = `报告.cases[${index}]`;
+    const caseIssue = fieldIssue(c, CASE_KEYS, path);
+    if (caseIssue) return caseIssue;
+    if (!RAW_STATUSES.includes(c.status)) return `${path}.status 缺失或无效`;
+    if (c.disposition !== undefined && (c.status === 'passed' || !['missing_sample', 'blocked'].includes(c.disposition))) {
+      return `${path}.disposition 不适用于该状态或取值无效`;
+    }
+    if (!Array.isArray(c.assertions)) return `${path}.assertions 须为数组`;
+    if (!uniqueIds(c.assertions.map(a => a?.id))) return `${path}.assertions 的 id 缺失、无效或重复`;
+    for (const [j, a] of c.assertions.entries()) {
+      const assertionPath = `${path}.assertions[${j}]`;
+      const assertionIssue = fieldIssue(a, ASSERTION_KEYS, assertionPath);
+      if (assertionIssue) return assertionIssue;
+      if (!RAW_STATUSES.includes(a.status)) return `${assertionPath}.status 缺失或无效`;
+    }
+  }
+  return '';
 }
 
 const worst = statuses => RAW_STATUSES.find(s => statuses.includes(s)) ?? 'unverified';
@@ -239,12 +276,17 @@ function evaluateOne(req, ctx, reports, budget) {
   if (req.scope === 'production' && !authorized(req, ctx, receipt)) return { ...item, status: 'unauthorized' };
   if (!reports.has(req.reportPath)) {
     try { reports.set(req.reportPath, readReport(workspaceRoot, req.reportPath, budget)); }
-    catch { reports.set(req.reportPath, null); }
+    catch (error) {
+      const reason = error.code === 'SECRET_DETECTED' ? '报告含疑似凭据或凭据检查失败' : '报告读取失败，请核对文件路径、UTF-8 编码、JSON 格式、重复键和数值精度';
+      reports.set(req.reportPath, { reason });
+    }
   }
   const report = reports.get(req.reportPath);
-  if (!report) return item;
+  if (!report) return { ...item, reason: '报告为空、超出读取限制或读取期间文件发生变化' };
+  if (report.reason) return { ...item, reason: report.reason };
   if (report.digest !== receipt.reportDigest) return { ...item, status: 'stale' };
-  if (!validReport(report.data, req, receipt)) return item;
+  const reason = reportIssue(report.data, req, receipt);
+  if (reason) return { ...item, reason };
   const { startedAt, completedAt } = report.data;
   // 秒级终态的精度补偿不能允许提前签认、越过授权窗口。
   const execution = { ...receipt, completedAt: Math.max(completedAt, receipt.completedAt) };

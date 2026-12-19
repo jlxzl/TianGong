@@ -42,7 +42,7 @@ disable-slash-command: true
 - 原始 `acceptanceCriteria` 不删减。每个锚点至少对应一个 `requirements` 项，例如 `{"id":"R1","criterionIndex":0,"source":"规范 §1","phaseId":"P1","sliceId":"S1","scope":"local","kind":"test","environment":"isolated","command":"node verify.mjs","reportPath":"reports/result.json","cases":[{"id":"T1","assertions":["readback"]}]}`。单列生产授权，不能挪用本地结果。
 - 阶段审查快照建立后，主规划按批准原文核对本阶段所有切片的 `verifyCmd`、`land.regressionCmd` 与当前范围 `requirements[].command`。除预检明确可复用的回执，均在阶段快照后执行；完全相同的命令只跑一次。不能用全仓检查替代指定文件检查，也不能改写路径后覆盖同一份报告。
 - 验收命令显式指定工作区根目录的绝对 `Cwd`。原生 `run_command` 无该参数时用 `fast_run_checks`，设 `cwd` 为绝对根目录、`outputMode` 为 `full`，每项用唯一 `name` 和批准的 `command`；有依赖或共享写入时分批顺序执行。保留逐项命令和完整输出，整批成功不代替单项证据。
-- 项目报告为 UTF-8 JSON，须包含 version:1、scope、kind、environment、startedAt/completedAt（毫秒）、cases（id、status、assertions 列表，断言含 id 和 status）。每个报告入口独占一行输出 `TG-ACCEPTANCE-V1 <报告原始字节 SHA256>`。以 `check-acceptance --phase <ID> --scope local` 核实；按缺口补跑，缺报告、缺样本、跳过及过期均不能写通过。不能由模型编造报告。需要签认时请用户单独发送“验收签认 要求编号 候选摘要 报告摘要”。
+- 项目报告为 UTF-8 JSON，须包含 version:1、scope、kind、environment、startedAt/completedAt（毫秒）、cases（id、status、assertions 列表，断言含 id 和 status）。可选的 `summary` 只放报告顶层，`detail` 只放单条断言内；均须脱敏，不代替实际结果。每个报告入口独占一行输出 `TG-ACCEPTANCE-V1 <报告原始字节 SHA256>`。以 `check-acceptance --phase <ID> --scope local` 核实；按缺口补跑，缺报告、缺样本、跳过及过期均不能写通过。不能由模型编造报告。需要签认时请用户单独发送“验收签认 要求编号 候选摘要 报告摘要”。
 
 ### 3. 确定性命令流
 - **初始化与体检**（写 JSON 到临时文件后导入；`phases.length >= 2` 时自动生成并联动 `.tiangong/relay-state.json`）：

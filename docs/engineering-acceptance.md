@@ -110,6 +110,7 @@ node "<入口>" check-acceptance --phase P1 --scope local
 
 - 项目测试负责业务语义，天工核对批准入口、宿主命令、候选窗口、工作区、环境、时序、原始字节 SHA-256、用例和断言。报告必须由可信的项目验证程序产生；哈希只能证明内容一致，不能判断程序是否诚实。最近一次失败、缺回执或跳过不能借旧成功放行。
 - 报告用 UTF-8 JSON，单份不超过 1 MiB，每次合计 16 MiB，路径为工作区内普通相对文件，禁链接。摘要在命令输出中独占一行，只出现一次。起止为 Unix 毫秒，须在宿主回执区间内（结束秒被截断时允许该秒内误差）。原始日志、凭据、截图、真实客户信息不进入蓝图和发布包。
+- 仅在报告顶层可附 `summary`，仅在 `cases[].assertions[]` 内可附 `detail`，例如统计对象、路由映射、数组或简短文字。附加内容与整份报告一起参与字节摘要、大小、重复键、数值精度和凭据检查；不作为通过、授权或签认依据，不写入蓝图。用例本身只允许 `id`、`status`、`disposition`、`assertions`。预检会指出结构错误的位置和原因，不回显报告值；未改原件可直接复查，改动原件须按批准命令重新生成回执。
 - 原始状态 `passed/failed/skipped/missing_sample/blocked/not_run/not_applicable`。用例可带 `disposition: "missing_sample"` 或 `"blocked"`，不可覆盖原始失败。结果中 `rawStatus/status/disposition/evidence` 分别表示原始结论、核验结论、处置、报告引用及用例索引。缺样本、未核实、待签认均不可标通过。
 - `kind: interaction` 报告另含 `interaction: {role,entry,action,request}` 标识；视觉复核仍独立进行。`kind: recovery` 报告另含 `recovery: {sourceId,targetId,backupId,watermark}`，源目标必须不同，要求内断言须覆盖 `restore/readback/reconcile/switch/failback`。单表重放和预检不能代替完整恢复。
 - `requiresSignoff: true` 时，用户在当前工程根会话中单独发送 `验收签认 R1 <候选摘要> <报告摘要>`。摘要均为完整小写 SHA-256；签认须晚于对应命令，必须是独立的宿主用户输入，模型转述、引文和项目报告不算。该机制确认的是宿主用户意愿，不是企业实名电子签章。

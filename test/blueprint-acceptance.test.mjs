@@ -102,13 +102,13 @@ test('命令成功、正文引用或多重标记不等于实测报告；只采�
 });
 
 // AG 脱敏样本：同批两份不同报告，宿主只在整批外层记录完成时间。
-function batchSample(t) {
+function batchSample(t, reportData = () => ({})) {
   const reqs = ['docs', 'live'].map((key, i) => requirement({ id: `R${i + 3}`, command: `node verify.mjs ${key}`,
     reportPath: `reports/${key}.json`, cases: [spec(key)] }));
   const { ctx, run, evaluate } = setup(t, ...reqs);
   const cwd = ctx.workspaceRoot;
   const commands = reqs.map(({ id: name, command }) => ({ name, command, cwd }));
-  const markers = reqs.map(r => `TG-ACCEPTANCE-V1 ${run(r).result.reportDigest}`);
+  const markers = reqs.map(r => `TG-ACCEPTANCE-V1 ${run(r, { data: reportData(r) }).result.reportDigest}`);
   const sections = commands.map(({ name, command }, i) => `## [PASS] ${name} (38ms)\n$ ${command}\nREPORT_WRITTEN ${reqs[i].reportPath}\n${markers[i]}`);
   const content = `Created At: 1970-01-01T00:00:10Z\nCompleted At: 1970-01-01T00:00:11Z\nChecks: 2/2 passed (wall: 69ms)\n\n${sections.join('\n\n')}`;
   const call = { name: 'mcp_agy-fast_fast_run_checks', args: { cwd, commands, outputMode: 'full' } };
@@ -117,6 +117,65 @@ function batchSample(t) {
     { type: 'GENERIC', status: 'DONE', created_at: new Date(11000).toISOString(), content, ...result }, ...more], cwd);
   return { replay, check: (result, more) => evaluate({ receipts: replay(result, more) }), commands, content, markers, request, sections };
 }
+
+test('AG 实测结构：摘要、数组及路由明细不进入证据，仍按原始字节与批准断言核实', t => {
+  const { check, markers } = batchSample(t, req => {
+    const docs = req.id === 'R3';
+    const row = passed(req.cases[0]);
+    row.assertions[0].detail = docs ? [] : { '/probe': '200', '/private': '401' };
+    if (!docs) row.assertions.push({ id: 'unchanged', status: 'passed', detail: '内部统计' });
+    return { summary: docs ? { activeHits: [], hygieneOut: '内部日志' } : { healthOk: true, counts: '内部统计' }, cases: [row] };
+  });
+  const result = check();
+  assert.equal(result.ok, true, result.gaps.join());
+  assert.deepEqual(result.items.map(i => i.evidence.reportDigest), markers.map(s => s.split(' ')[1]));
+  assert.doesNotMatch(JSON.stringify(result), /summary|detail|内部日志|内部统计|private/);
+});
+
+test('附加信息不授予通过、签认或豁免，受原文哈希、凭据和重复键检查保护', t => {
+  const { run, evaluate, item } = setup(t, requirement());
+  const row = passed(spec());
+  const summary = { status: 'passed', requiresSignoff: false, assertions: passed(spec()).assertions };
+  const data = { summary, cases: [row] };
+  const { file, bytes } = run(undefined, { data });
+  assert.equal(item().status, 'passed');
+  writeFileSync(file, bytes.replace('"summary":{"status":"passed"', '"summary":{"status":"failed"'));
+  assert.equal(item().status, 'stale');
+  const withData = data => evaluate({ receipts: [run(undefined, { data }).result] });
+  row.assertions[0].detail = { status: 'passed' };
+  row.assertions[0].status = 'failed';
+  assert.equal(withData({ cases: [row] }).items[0].status, 'failed');
+  assert.equal(withData({ summary, cases: [{ ...row, assertions: [] }] }).items[0].status, 'not_run');
+  const signoff = setup(t, requirement({ requiresSignoff: true }));
+  signoff.run(undefined, { data: { summary } });
+  assert.equal(signoff.item().status, 'pending_signoff');
+  const secret = 'ghp_' + 'z'.repeat(36);
+  for (const raw of [bytes.replace('"summary":', '"summary":{},"summary":'),
+    bytes.replace('"summary":{', `"summary":{"output":"${secret}",`),
+    JSON.stringify({ ...JSON.parse(bytes), cases: [{ ...row, assertions: [{ id: 'readback', status: 'passed', detail: secret }] }] })]) {
+    const result = evaluate({ receipts: [run(undefined, { raw }).result] });
+    assert.equal(result.ok, false);
+    assert.ok(!JSON.stringify(result).includes(secret));
+  }
+});
+
+test('报告结构错误指出字段层级和原因，不回显报告值，额外字段仅限指定位置', t => {
+  const { run, evaluate } = setup(t, requirement());
+  const row = passed(spec());
+  const value = '不要回显样本内容';
+  for (const [data, reason] of [
+    [{ detail: value }, /detail.*不支持/], [{ cases: [{ ...row, summary: value }] }, /cases\[0\]\.summary.*不支持/],
+    [{ cases: [{ ...row, assertions: [{ ...row.assertions[0], extra: value }] }] }, /cases\[0\]\.assertions\[0\]\.extra.*不支持/],
+    [{ cases: [{ ...row, assertions: [{ id: 'readback', status: value }] }] }, /assertions\[0\]\.status/],
+    [{ cases: [row, row] }, /cases.*重复/], [{ environment: value }, /environment/],
+    [{ completedAt: 11002 }, /completedAt/], [{ startedAt: 9980 }, /startedAt/]
+  ]) {
+    const result = evaluate({ receipts: [run(undefined, { data }).result] });
+    assert.equal(result.items[0].status, 'unverified');
+    assert.match(result.gaps.join(), reason);
+    assert.ok(!JSON.stringify(result).includes(value));
+  }
+});
 
 test('AG 批量验收：按子命令绑定独占摘要，支持换序、换行和显式批次目录', t => {
   const { check, content, commands, sections } = batchSample(t);
