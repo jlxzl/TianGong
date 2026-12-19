@@ -282,7 +282,9 @@ export function buildServicesSnapshot({
   let persistedPricingSummary = '内置官方快照';
   try {
     const pSnap = readPricingCache({ dataDir });
-    persistedPricingAt = parseIsoMs(pSnap.checkedAt);
+    persistedPricingAt = pSnap.status === 'live'
+      ? (pSnap.checkedAtMs > 0 ? pSnap.checkedAtMs : parseIsoMs(pSnap.checkedAt))
+      : 0;
     persistedPricingSummary = pSnap.status === 'live'
       ? `实时同步（${pSnap.rates.length} 项费率）`
       : `内置快照（${pSnap.rates.length} 项费率）`;

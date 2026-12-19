@@ -110,6 +110,18 @@ function findEffectiveCatalogEntry(baseId, opts) {
   return effective.find((m) => m.id === baseId) || null;
 }
 
+const SUPPLEMENTAL_PRICING = new Map([
+  ['gemini-helium', { input: 1.5, cache: 0.075, output: 7.5 }]
+]);
+
+const AUTHORITATIVE_MODEL_ALIASES = Object.freeze(Object.assign(Object.create(null), {
+  'gemini-carbon': 'gemini-4-carbon',
+  'gemini-neon': 'gemini-4-neon',
+  'gemini-hydrogen': 'gemini-4-hydrogen',
+  'gemini-argon': 'gemini-4-argon',
+  'gemini-4-helium': 'gemini-helium'
+}));
+
 const LEGACY_PRICING = new Map([
   ['gemini-3.8-flash', { input: 0.5, cache: 0.15, output: 3.0 }],
   ['gemini-4-argon', { input: 4.0, cache: 0.2, output: 20.0 }]
@@ -476,6 +488,23 @@ function getRateIndex(list) {
   return index;
 }
 
+function isGoogleScopedOrg(org) {
+  return !org || org === 'google' || org === 'google-vertex' || org === 'aistudio' || org === 'gemini';
+}
+
+function isGoogleScopedProvider(provider) {
+  const explicitProv = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
+  return (
+    !explicitProv ||
+    explicitProv === 'google' ||
+    explicitProv === 'google-vertex' ||
+    explicitProv === 'google-ai-studio' ||
+    explicitProv === 'gemini' ||
+    explicitProv === 'aistudio' ||
+    explicitProv === 'vertex'
+  );
+}
+
 function lookupAuthoritativeInIndex(modelRaw, index, opts) {
   if (!index || index.authoritative.length === 0) return null;
   const { baseId } = splitModelId(modelRaw);
@@ -483,18 +512,29 @@ function lookupAuthoritativeInIndex(modelRaw, index, opts) {
   const bareBaseId = bareModelOf(baseId);
   const normBaseId = normalizePricingModelId(baseId);
   const normBareBaseId = normalizePricingModelId(bareBaseId);
+  const allowGoogleAlias = isGoogleScopedOrg(orgOf(baseId)) && isGoogleScopedProvider(opts?.provider);
+  const aliasBaseId = allowGoogleAlias ? (AUTHORITATIVE_MODEL_ALIASES[baseId] || '') : '';
+  const aliasBareId = allowGoogleAlias ? (AUTHORITATIVE_MODEL_ALIASES[bareBaseId] || '') : '';
+  const aliasNormBaseId = allowGoogleAlias ? (AUTHORITATIVE_MODEL_ALIASES[normBaseId] || '') : '';
+  const aliasNormBareId = allowGoogleAlias ? (AUTHORITATIVE_MODEL_ALIASES[normBareBaseId] || '') : '';
 
-  // 1. 精确匹配（含去 org 前缀）
+  // 1. 精确匹配（含去 org 前缀与限定 Google 域内的官方无版本号短显示名别名，如 Gemini Carbon -> gemini-4-carbon）
   let matched = index.authoritative.find(
-    (item) => item.model === baseId || (bareBaseId !== baseId && item.model === bareBaseId)
+    (item) =>
+      item.model === baseId ||
+      (bareBaseId !== baseId && item.model === bareBaseId) ||
+      (aliasBaseId && item.model === aliasBaseId) ||
+      (aliasBareId && item.model === aliasBareId)
   );
-  // 2. 规范化匹配（兼容日期后缀与点号变体）
+  // 2. 规范化匹配（兼容日期后缀、区域前缀与点号变体，同时映射 Google 域短别名）
   if (!matched && normBareBaseId) {
     matched = index.authoritative.find(
       (item) =>
         (normBaseId && (item.model === normBaseId || item.normModel === normBaseId)) ||
         item.model === normBareBaseId ||
-        item.normModel === normBareBaseId
+        item.normModel === normBareBaseId ||
+        (aliasNormBaseId && (item.model === aliasNormBaseId || item.normModel === aliasNormBaseId)) ||
+        (aliasNormBareId && (item.model === aliasNormBareId || item.normModel === aliasNormBareId))
     );
   }
   // 3. 家族/版本前缀匹配（优先最长模型 ID，保持既有兼容性）
@@ -868,7 +908,7 @@ export function resolveModelPricingInfo(raw, opts = {}) {
 
   // 1. 权威动态价目表（Google AI Studio 官方 / Vertex Partner / 本地非 models.dev 覆盖项）
   if (index) {
-    const authMatch = lookupAuthoritativeInIndex(raw, index, { pricingMode, date });
+    const authMatch = lookupAuthoritativeInIndex(raw, index, { pricingMode, date, provider });
     if (authMatch) {
       return {
         pricing: { ...authMatch.rate },
@@ -882,11 +922,20 @@ export function resolveModelPricingInfo(raw, opts = {}) {
   // 2. 内置官方目录 / 历史兼容目录 / Partner 合作目录
   const bareBaseId = bareModelOf(baseId);
   const org = orgOf(baseId);
-  const isGoogleOrg = !org || org === 'google' || org === 'google-vertex' || org === 'aistudio' || org === 'gemini';
+  const isGoogleOrg = isGoogleScopedOrg(org);
   if (CATALOG_BY_ID.has(baseId) || (isGoogleOrg && bareBaseId !== baseId && CATALOG_BY_ID.has(bareBaseId))) {
     const entry = CATALOG_BY_ID.get(baseId) || CATALOG_BY_ID.get(bareBaseId);
     return {
       pricing: { ...entry.pricing },
+      known: true,
+      source: 'catalog',
+      isFallback: false
+    };
+  }
+  if (SUPPLEMENTAL_PRICING.has(baseId) || (isGoogleOrg && bareBaseId !== baseId && SUPPLEMENTAL_PRICING.has(bareBaseId))) {
+    const rate = SUPPLEMENTAL_PRICING.get(baseId) || SUPPLEMENTAL_PRICING.get(bareBaseId);
+    return {
+      pricing: { ...rate },
       known: true,
       source: 'catalog',
       isFallback: false
@@ -931,15 +980,7 @@ export function resolveModelPricingInfo(raw, opts = {}) {
   }
 
   // 4. 已知 Gemini 家族关键词兜底（限定无外部 org/provider 或 Google 系，并排除 3P 前缀模型）
-  const explicitProv = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
-  const isGoogleProvider =
-    !explicitProv ||
-    explicitProv === 'google' ||
-    explicitProv === 'google-vertex' ||
-    explicitProv === 'google-ai-studio' ||
-    explicitProv === 'gemini' ||
-    explicitProv === 'aistudio' ||
-    explicitProv === 'vertex';
+  const isGoogleProvider = isGoogleScopedProvider(provider);
   const isNonGemini3P = isThirdPartyModel(baseId) || KNOWN_3P_PREFIX_RE.test(bareBaseId);
   if (isGoogleOrg && isGoogleProvider && !isNonGemini3P) {
     if (baseId.includes('neon')) {
@@ -947,6 +988,9 @@ export function resolveModelPricingInfo(raw, opts = {}) {
     }
     if (baseId.includes('hydrogen')) {
       return { pricing: { ...CATALOG_BY_ID.get('gemini-4-hydrogen').pricing }, known: true, source: 'gemini_family', isFallback: false };
+    }
+    if (baseId.includes('helium')) {
+      return { pricing: { ...SUPPLEMENTAL_PRICING.get('gemini-helium') }, known: true, source: 'gemini_family', isFallback: false };
     }
     if (baseId.includes('flash')) {
       return { pricing: { ...LEGACY_PRICING.get('gemini-3.8-flash') }, known: true, source: 'gemini_family', isFallback: false };

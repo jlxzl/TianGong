@@ -28,10 +28,13 @@ export const OFFICIAL_PRICING_SOURCE = 'https://aistudio.google.com/docs/pricing
 export const PARTNER_PRICING_SOURCE = 'https://cloud.google.com/model-garden/partner-models/pricing';
 export { MODELS_DEV_PRICING_SOURCE, resolveEffectiveRate };
 export const DEFAULT_PRICING_TTL_MS = 24 * 3600 * 1000;
-const SNAPSHOT_VERIFIED_AT = '2026-12-01';
+const SNAPSHOT_VERIFIED_AT = '2026-12-19';
 const OFFICIAL_FETCH_TIMEOUT_MS = 10_000;
 const PARTNER_FETCH_TIMEOUT_MS = 8_000;
 const MODELS_DEV_FETCH_TIMEOUT_MS = 8_000;
+const NON_CHAT_OFFICIAL_MODEL_RE = /image|live|tts|transcribe|embedding|robotics|decision|omni/i;
+const STORAGE_OR_NON_TOKEN_RATE_RE = /storage\s+price|per\s+hour|per\s+image|per\s+second|per\s+minute|per\s+\d+s\b|\/min\b/i;
+const TIERED_CONTEXT_RATE_RE = /prompts?\s*(?:<=|>=|<|>|≤|≥)\s*\d+k|(?:<=|>=|≤|≥)\s*\d+k/i;
 
 const UNSAFE_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -59,6 +62,7 @@ const PRIMARY_MAKER_PRIORITY = new Map([
 export const DEFAULT_PRICING_RATES = Object.freeze([
   Object.freeze({ model: 'gemini-4-neon', input: 3.0, cache: 0.15, output: 15.0, source: OFFICIAL_PRICING_SOURCE, verifiedAt: SNAPSHOT_VERIFIED_AT }),
   Object.freeze({ model: 'gemini-4-hydrogen', input: 1.5, cache: 0.075, output: 7.5, source: OFFICIAL_PRICING_SOURCE, verifiedAt: SNAPSHOT_VERIFIED_AT }),
+  Object.freeze({ model: 'gemini-helium', input: 1.5, cache: 0.075, output: 7.5, source: OFFICIAL_PRICING_SOURCE, verifiedAt: SNAPSHOT_VERIFIED_AT }),
   Object.freeze({ model: 'gemini-4-carbon', input: 2.0, cache: 0.1, output: 10.0, until: '2026-12-01', next: Object.freeze({ input: 4.0, cache: 0.2, output: 20.0 }), source: OFFICIAL_PRICING_SOURCE, verifiedAt: SNAPSHOT_VERIFIED_AT }),
   Object.freeze({ model: 'gemini-4-argon', input: 2.0, cache: 0.1, output: 10.0, until: '2026-12-01', next: Object.freeze({ input: 4.0, cache: 0.2, output: 20.0 }), source: OFFICIAL_PRICING_SOURCE, verifiedAt: SNAPSHOT_VERIFIED_AT }),
   Object.freeze({ model: 'gemini-3.8-flash', input: 0.5, cache: 0.15, output: 3.0, source: OFFICIAL_PRICING_SOURCE, verifiedAt: SNAPSHOT_VERIFIED_AT }),
@@ -116,49 +120,234 @@ function sanitizeRateEntry(raw) {
   return out;
 }
 
+function decodeHtmlEntities(text) {
+  return String(text || '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&le;/gi, '<=')
+    .replace(/&ge;/gi, '>=')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&amp;/gi, '&');
+}
+
+function cleanHtmlCellLines(rawCellHtml) {
+  const withNewlines = String(rawCellHtml || '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li)>/gi, '\n')
+    // 仅剥离合法 HTML 标签，避免把 "prompts <= 200k ... prompts > 200k" 误当成标签吞掉
+    .replace(/<\/?[a-z][a-z0-9-]*(?:\s+[^<>]*)?\/?>/gi, ' ');
+  return decodeHtmlEntities(withNewlines)
+    .split(/\r?\n|\\\\/)
+    .map((line) => line.replace(/[ \t]+/g, ' ').trim())
+    .filter(Boolean);
+}
+
+function extractOfficialSectionModelIds(section) {
+  const seen = new Set();
+  const addId = (raw) => {
+    if (typeof raw !== 'string') return;
+    const cleaned = raw.trim().toLowerCase();
+    if (!cleaned || !cleaned.startsWith('gemini-') || UNSAFE_OBJECT_KEYS.has(cleaned)) return;
+    if (detectCredentialLabel(cleaned) || seen.has(cleaned)) return;
+    seen.add(cleaned);
+  };
+
+  // 1) 兼容旧版 Google DevSite 标题锚点：{#id="gemini-..."}
+  const legacyIdMatch = section.match(/id="(gemini-[^"]+)"/i);
+  if (legacyIdMatch) {
+    addId(legacyIdMatch[1]);
+    return [...seen];
+  }
+
+  // 2) 新版 AI Studio 文档：优先从标题下方紧邻的 /docs/models/ 模型代码链接提取全部模型 ID
+  const firstTableIdx = section.search(/<table\b|\n(?:#{2,4}\s+)?Standard[ \t]*(?:\r?\n|$)/i);
+  const intro = (firstTableIdx > 0 ? section.slice(0, firstTableIdx) : section.slice(0, 800));
+  const headingEnd = intro.indexOf('\n');
+  const headingLine = headingEnd >= 0 ? intro.slice(0, headingEnd) : intro;
+  const subIntro = headingEnd >= 0 ? intro.slice(headingEnd + 1) : '';
+  const firstParagraph = subIntro.trimStart().split(/\r?\n\s*\r?\n/)[0] || '';
+
+  const modelLinkRe = /\[`(gemini-[a-z0-9.-]+)`\]\(\/docs\/models\/[^)]+\)/gi;
+  let linkMatch;
+  while ((linkMatch = modelLinkRe.exec(firstParagraph)) !== null) {
+    addId(linkMatch[1]);
+  }
+  if (seen.size > 0) return [...seen];
+
+  // 3) 回退新版标题 Markdown 锚点：## Gemini Carbon {#gemini-4-carbon}
+  const modernAnchorMatch = headingLine.match(/\{#(gemini-[a-z0-9.-]+)\}/i);
+  if (modernAnchorMatch) {
+    addId(modernAnchorMatch[1]);
+  }
+  return [...seen];
+}
+
+function parsePaidRateCell(rawCellHtml) {
+  const rawLines = cleanHtmlCellLines(rawCellHtml);
+  const filteredLines = rawLines.filter((line) => !STORAGE_OR_NON_TOKEN_RATE_RE.test(line));
+  if (filteredLines.length === 0) {
+    return { prices: [], tiered: false, futureDateStr: '' };
+  }
+
+  // 多模态并列单价（如 "$0.25 (text / image / video)" 与 "$0.50 (audio)"）优先选取文本/默认对话费率行
+  const textModalityLines = filteredLines.filter((line) => /\btext\b/i.test(line));
+  const nonTextOnlyModalityLines = filteredLines.filter(
+    (line) => !/\btext\b/i.test(line) && /\(\s*(?:audio|video|images?|image\s*\/\s*video|video\s*\/\s*audio)\s*\)/i.test(line)
+  );
+  const effectiveLines = textModalityLines.length > 0 && nonTextOnlyModalityLines.length > 0
+    ? textModalityLines
+    : filteredLines;
+
+  const joined = effectiveLines.join('\n');
+  const tiered = TIERED_CONTEXT_RATE_RE.test(joined);
+  const futureMatch = joined.match(/starting ([A-Z][a-z]+ \d{1,2}, \d{4})/i);
+  const prices = joined.match(/\$(\d+(?:\.\d+)?)/g)
+    ?.map((s) => Number(s.slice(1)))
+    .filter(isPositiveRateNumber) || [];
+
+  return {
+    prices,
+    tiered,
+    futureDateStr: futureMatch ? futureMatch[1] : ''
+  };
+}
+
+function extractModernStandardPricing(section) {
+  const stdMatch = /(?:^|\r?\n)(?:#{2,4}\s+)?Standard[ \t]*(?:\r?\n|$)/i.exec(section);
+  if (!stdMatch) return null;
+  const afterStd = section.slice(stdMatch.index + stdMatch[0].length);
+  const nextTabIdx = afterStd.search(/(?:^|\r?\n)(?:#{2,4}\s+)?(?:Batch|Flex|Priority)\b[ \t]*(?:\r?\n|$)/i);
+  const scope = nextTabIdx >= 0 ? afterStd.slice(0, nextTabIdx) : afterStd;
+  const tableMatch = scope.match(/<table\b[^>]*>([\s\S]*?)<\/table>/i);
+  if (!tableMatch) return null;
+
+  const rows = [];
+  const trRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  let trMatch;
+  while ((trMatch = trRe.exec(tableMatch[1])) !== null) {
+    const cells = [];
+    const cellRe = /<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi;
+    let cellMatch;
+    while ((cellMatch = cellRe.exec(trMatch[1])) !== null) {
+      cells.push(cellMatch[1]);
+    }
+    if (cells.length >= 2) rows.push(cells);
+  }
+  if (rows.length === 0) return null;
+
+  let paidColIdx = -1;
+  const headerTexts = rows[0].map((c) => cleanHtmlCellLines(c).join(' '));
+  for (let i = 0; i < headerTexts.length; i += 1) {
+    if (/paid\s+tier/i.test(headerTexts[i])) {
+      // 非按 1M tokens 计费的模型表（如 per request / per song）跳过
+      if (/per\s+(?:request|song|image|minute|second)/i.test(headerTexts[i])) {
+        return null;
+      }
+      paidColIdx = i;
+      break;
+    }
+  }
+  if (paidColIdx < 0) {
+    paidColIdx = rows[0].length >= 3 ? 2 : 1;
+  }
+
+  let inputCell = null;
+  let outputCell = null;
+  let cacheCell = null;
+  for (const row of rows.slice(1)) {
+    if (row.length <= paidColIdx) continue;
+    const label = cleanHtmlCellLines(row[0]).join(' ');
+    if (!inputCell && /^Input price\b/i.test(label)) {
+      inputCell = parsePaidRateCell(row[paidColIdx]);
+    } else if (!outputCell && /^Output price\b/i.test(label)) {
+      outputCell = parsePaidRateCell(row[paidColIdx]);
+    } else if (!cacheCell && /^Context caching price\b/i.test(label)) {
+      cacheCell = parsePaidRateCell(row[paidColIdx]);
+    }
+  }
+  if (!inputCell || !outputCell || !cacheCell) return null;
+
+  return {
+    input: inputCell.prices,
+    output: outputCell.prices,
+    cache: cacheCell.prices,
+    tiered: inputCell.tiered || outputCell.tiered || cacheCell.tiered,
+    futureDateStr: inputCell.futureDateStr || outputCell.futureDateStr || cacheCell.futureDateStr
+  };
+}
+
+function extractLegacyStandardPricing(section) {
+  const standard = section.split(/tab title="Standard"/)[1]?.split(/\{% \/tab %\}/)[0];
+  if (!standard) return null;
+
+  const extractPrices = (label) => {
+    const chunk = standard.split(new RegExp(`\\* ${label}[^\\n]*\\n`, 'i'))[1]?.split(/\n\s*---/)[0];
+    return chunk?.match(/\$(\d+(?:\.\d+)?)/g)?.map((s) => Number(s.slice(1))).filter(isPositiveRateNumber) || [];
+  };
+
+  const future = standard.match(/starting ([A-Z][a-z]+ \d{1,2}, \d{4})/i);
+  return {
+    input: extractPrices('Input price'),
+    output: extractPrices('Output price'),
+    cache: extractPrices('Context caching price'),
+    tiered: TIERED_CONTEXT_RATE_RE.test(standard),
+    futureDateStr: future ? future[1] : ''
+  };
+}
+
 /**
- * 解析 Google AI Studio 官方定价 Markdown（支持 starting <Month DD, YYYY> 计划调价）
+ * 解析 Google AI Studio 官方定价 Markdown（兼容新版 HTML 表格与旧版 DevSite 格式，支持 starting <Month DD, YYYY> 计划调价）
  */
 export function parseOfficialPricingMarkdown(markdown, date = new Date().toISOString().slice(0, 10)) {
   if (typeof markdown !== 'string' || !markdown) return [];
   const rates = [];
+  const seenModels = new Set();
+
   for (const section of markdown.split(/^## /m).slice(1)) {
-    const idMatch = section.match(/id="(gemini-[^"]+)"/i);
-    const id = idMatch && !detectCredentialLabel(idMatch[1]) ? idMatch[1].trim().toLowerCase() : '';
-    if (!id || /image|live|tts|embedding|robotics/.test(id)) continue;
-    const standard = section.split(/tab title="Standard"/)[1]?.split(/\{% \/tab %\}/)[0];
-    if (!standard) continue;
+    const modelIds = extractOfficialSectionModelIds(section).filter((id) => !NON_CHAT_OFFICIAL_MODEL_RE.test(id));
+    if (modelIds.length === 0) continue;
 
-    const extractPrices = (label) => {
-      const chunk = standard.split(new RegExp(`\\* ${label}[^\\n]*\\n`, 'i'))[1]?.split(/\n\s*---/)[0];
-      return chunk?.match(/\$([\d.]+)/g)?.map((s) => Number(s.slice(1))).filter(isPositiveRateNumber) || [];
-    };
+    const extracted = section.includes('tab title="Standard"')
+      ? extractLegacyStandardPricing(section)
+      : extractModernStandardPricing(section);
+    if (!extracted) continue;
 
-    const input = extractPrices('Input price');
-    const output = extractPrices('Output price');
-    const cache = extractPrices('Context caching price');
+    const { input, output, cache, tiered, futureDateStr } = extracted;
     if (!input.length || !output.length || !cache.length) continue;
+    // 上下文长度阶梯定价（<= 200k / > 200k）无论是否附带调价日期均留待细分，避免将高档价误写为调价后单价
+    if (tiered) continue;
 
-    const entry = {
-      model: id,
-      input: input[0],
-      cache: cache[0],
-      output: output[0],
-      source: OFFICIAL_PRICING_SOURCE,
-      verifiedAt: date
-    };
-
-    const future = standard.match(/starting ([A-Z][a-z]+ \d{1,2}, \d{4})/i);
-    if (future && input[1] != null && output[1] != null && cache[1] != null) {
-      const parsedDate = new Date(`${future[1]} 00:00:00 UTC`);
+    let until = '';
+    let next = null;
+    if (futureDateStr && input.length === 2 && output.length === 2 && cache.length === 2) {
+      const parsedDate = new Date(`${futureDateStr} 00:00:00 UTC`);
       if (!Number.isNaN(parsedDate.getTime())) {
-        entry.until = parsedDate.toISOString().slice(0, 10);
-        entry.next = { input: input[1], cache: cache[1], output: output[1] };
+        until = parsedDate.toISOString().slice(0, 10);
+        next = { input: input[1], cache: cache[1], output: output[1] };
       }
     }
-    // 含多档位价格但无计划调价日期的模型留待细分，避免错误归价
-    if (!entry.until && [input, output, cache].some((arr) => arr.length > 1)) continue;
-    rates.push(entry);
+    // 无计划调价日期但含多价、或含计划调价但价目数量异常（非 2 项）的模型均跳过，避免错误归价
+    if (!until && [input, output, cache].some((arr) => arr.length > 1)) continue;
+
+    for (const id of modelIds) {
+      if (seenModels.has(id)) continue;
+      seenModels.add(id);
+      const entry = {
+        model: id,
+        input: input[0],
+        cache: cache[0],
+        output: output[0],
+        source: OFFICIAL_PRICING_SOURCE,
+        verifiedAt: date
+      };
+      if (until && next) {
+        entry.until = until;
+        entry.next = { ...next };
+      }
+      rates.push(entry);
+    }
   }
   return rates;
 }
@@ -324,11 +513,18 @@ export function readPricingCache({ dataDir } = {}) {
       if (raw !== null) {
         const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
         if (parsed && Array.isArray(parsed.rates) && parsed.rates.length > 0) {
+          const rawCheckedAtMs = parsed.checkedAtMs;
+          const hasExplicitCheckedAtMs =
+            rawCheckedAtMs !== undefined &&
+            rawCheckedAtMs !== null &&
+            rawCheckedAtMs !== '' &&
+            Number.isFinite(Number(rawCheckedAtMs)) &&
+            Number(rawCheckedAtMs) >= 0;
           return {
             path: filePath,
             status: parsed.status === 'live' ? 'live' : 'snapshot',
             checkedAt: typeof parsed.checkedAt === 'string' ? redactCredentialText(parsed.checkedAt) : SNAPSHOT_VERIFIED_AT,
-            checkedAtMs: Number(parsed.checkedAtMs) || Date.parse(parsed.checkedAt || '') || 0,
+            checkedAtMs: hasExplicitCheckedAtMs ? Number(rawCheckedAtMs) : (Date.parse(parsed.checkedAt || '') || 0),
             source: typeof parsed.source === 'string' && !detectCredentialLabel(parsed.source) ? parsed.source : OFFICIAL_PRICING_SOURCE,
             rates: mergeWithDefaults(parsed.rates)
           };
@@ -394,21 +590,20 @@ export async function refreshPricingCache({
       }))
     ]);
 
+    let officialRates = [];
+    let officialError = '';
     if (mainRes.status !== 'fulfilled' || !mainRes.value?.ok) {
-      setRuntimePricingRates(current.rates);
-      return {
-        ok: false,
-        skipped: false,
-        reason: mainRes.status === 'fulfilled' ? `http_${mainRes.value?.status || 0}` : 'network_error',
-        cache: current
-      };
-    }
-
-    const officialText = await mainRes.value.text();
-    const officialRates = parseOfficialPricingMarkdown(officialText, today);
-    if (officialRates.length === 0) {
-      setRuntimePricingRates(current.rates);
-      return { ok: false, skipped: false, reason: 'parse_empty', cache: current };
+      officialError = mainRes.status === 'fulfilled' ? `http_${mainRes.value?.status || 0}` : 'network_error';
+    } else {
+      try {
+        const officialText = await mainRes.value.text();
+        officialRates = parseOfficialPricingMarkdown(officialText, today);
+        if (officialRates.length === 0) {
+          officialError = 'parse_empty';
+        }
+      } catch (err) {
+        officialError = redactCredentialText(err?.name === 'TimeoutError' ? 'timeout' : (err?.message || 'official_read_failed')).slice(0, 120);
+      }
     }
 
     let partnerRates = [];
@@ -433,6 +628,59 @@ export async function refreshPricingCache({
       }
     } catch {
       modelsDevRates = [];
+    }
+
+    if (officialRates.length === 0) {
+      const hasSecondaryUpdate = partnerRates.length > 0 || modelsDevRates.length > 0;
+      if (!hasSecondaryUpdate) {
+        setRuntimePricingRates(current.rates);
+        return {
+          ok: false,
+          skipped: false,
+          reason: officialError || 'parse_empty',
+          cache: current
+        };
+      }
+
+      // 主源失败但副源（Partner / models.dev）拉取正常时，保留原主源条目并更新副源，不伪造主源 live 状态也不推进主源 TTL
+      const isPartnerEntry = (r) =>
+        r.source !== MODELS_DEV_PRICING_SOURCE &&
+        !r.provider &&
+        (r.source === PARTNER_PRICING_SOURCE || r.model.startsWith('claude-'));
+      const prevOfficial = current.rates.filter(
+        (r) => r.source !== MODELS_DEV_PRICING_SOURCE && !r.provider && !isPartnerEntry(r)
+      );
+      const nextPartner = partnerRates.length > 0
+        ? partnerRates
+        : current.rates.filter(isPartnerEntry);
+      const nextModelsDev = modelsDevRates.length > 0
+        ? modelsDevRates
+        : current.rates.filter((r) => r.source === MODELS_DEV_PRICING_SOURCE || Boolean(r.provider));
+      const mergedPartialRates = mergeWithDefaults([...prevOfficial, ...nextPartner, ...nextModelsDev]);
+      const hasLiveOfficialHistory = current.status === 'live' && current.checkedAtMs > 0;
+      const partialPayload = {
+        status: hasLiveOfficialHistory ? 'live' : 'snapshot',
+        checkedAt: hasLiveOfficialHistory ? current.checkedAt : SNAPSHOT_VERIFIED_AT,
+        checkedAtMs: hasLiveOfficialHistory ? current.checkedAtMs : 0,
+        source: OFFICIAL_PRICING_SOURCE,
+        rates: mergedPartialRates
+      };
+
+      const filePath = getPricingCachePath(dataDir);
+      if (filePath) {
+        withFileLockSync(`${filePath}.lock`, () => {
+          atomicWriteFileSync(filePath, JSON.stringify(partialPayload, null, 2) + '\n');
+        });
+      }
+
+      setRuntimePricingRates(mergedPartialRates);
+      return {
+        ok: false,
+        partial: true,
+        skipped: false,
+        reason: officialError || 'parse_empty',
+        cache: { path: filePath, ...partialPayload }
+      };
     }
 
     const prevPartner = partnerRates.length > 0
@@ -516,9 +764,11 @@ export function startPricingSync({
             : `实时同步 ${rateCount} 项官方费率`;
         } else {
           lastError = String(res?.reason || '同步失败');
-          lastSummary = `回退内置快照（${lastError}）`;
+          lastSummary = res?.partial
+            ? `主源异常（${lastError}），已更新副源（${rateCount} 项）`
+            : `回退内置快照（${lastError}）`;
         }
-        if (!stopped && res?.ok && !res.skipped && typeof onUpdated === 'function') {
+        if (!stopped && (res?.ok || res?.partial) && !res.skipped && typeof onUpdated === 'function') {
           try {
             onUpdated(res.cache);
           } catch {

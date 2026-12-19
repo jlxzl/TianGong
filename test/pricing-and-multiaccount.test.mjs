@@ -42,6 +42,7 @@ import {
   sampleQuotaOnce
 } from '../src/core/quota-sampler.mjs';
 import { readQuotaHistory, readQuotaSamples } from '../src/core/antigravity-db.mjs';
+import { buildServicesSnapshot } from '../src/core/runtime-overview.mjs';
 import { buildGenMetadataBlob, buildStepMetadataBlob } from './helpers/protobuf-fixture.mjs';
 
 test('pricing-store: 解析官方 Markdown（含计划调价与多档位跳过）与 Vertex Partner HTML', () => {
@@ -1081,4 +1082,363 @@ test('pricing-store & models 终审回归: Major-1 org+effort / Major-2 双区�
     }, '2026-12-02'),
     []
   );
+});
+
+test('pricing-store: 解析新版 AI Studio Markdown HTML 表格（含计划调价、存储费剥离、多模态文本优先与 200k 阶梯跳过）', () => {
+  const modernMarkdown = [
+    '> ## AI Agent Context',
+    '> - Full documentation index: https://aistudio.google.com/llms.txt',
+    '',
+    '# Gemini Developer API pricing',
+    '',
+    '## Gemini Carbon {#gemini-4-carbon}',
+    '',
+    '*[`gemini-4-carbon`](/docs/models/gemini-4-carbon)*',
+    '',
+    'Standard',
+    '',
+    '<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>',
+    '<tbody>',
+    '<tr><th>Input price</th><th>Not available</th><th>$4.00</th></tr>',
+    '<tr><td>Output price (including thinking tokens)</td><td>Not available</td><td>$20.00</td></tr>',
+    '<tr><td>Context caching price</td><td>Not available</td><td>$0.20   \nImplicit caching only.</td></tr>',
+    '</tbody></table>',
+    '',
+    'Batch',
+    '',
+    '<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>',
+    '<tbody>',
+    '<tr><th>Input price</th><th>Not available</th><th>$2.00</th></tr>',
+    '<tr><td>Output price</td><td>Not available</td><td>$10.00</td></tr>',
+    '<tr><td>Context caching price</td><td>Not available</td><td>$0.10</td></tr>',
+    '</tbody></table>',
+    '',
+    '## Gemini Helium {#gemini-helium}',
+    '',
+    '*[`gemini-helium`](/docs/models/gemini-helium)*',
+    '',
+    'Standard',
+    '',
+    '<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>',
+    '<tbody>',
+    '<tr><th>Input price</th><th>Free of charge</th><th>$1.50</th></tr>',
+    '<tr><td>Output price (including thinking tokens)</td><td>Free of charge</td><td>$7.50</td></tr>',
+    '<tr><td>Context caching price</td><td>Free of charge</td><td>$0.075 Implicit caching only.</td></tr>',
+    '</tbody></table>',
+    '',
+    '## Gemini 3.8 Flash {#gemini-3.8-flash}',
+    '',
+    '*[`gemini-3.8-flash`](/docs/models/gemini-3.8-flash)*',
+    '',
+    'Standard',
+    '',
+    '<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>',
+    '<tbody>',
+    '<tr><th>Input price</th><th>Free of charge</th><th>$0.75 through December 31, 2026.\n$1.50 starting January 1, 2027.</th></tr>',
+    '<tr><td>Output price (including thinking tokens)</td><td>Free of charge</td><td>$3.75 through December 31, 2026.\n$7.50 starting January 1, 2027.</td></tr>',
+    '<tr><td>Context caching price</td><td>Free of charge</td><td>$0.075 through December 31, 2026.\n$0.15 starting January 1, 2027.\n$0.50 / 1,000,000 tokens per hour (storage price) through December 31, 2026.\n$1.00 / 1,000,000 tokens per hour (storage price) starting January 1, 2027.</td></tr>',
+    '</tbody></table>',
+    '',
+    '## Gemini 3.1 Flash-Lite {#gemini-3.1-flash-lite}',
+    '',
+    '*[`gemini-3.1-flash-lite`](/docs/models/gemini-3.1-flash-lite)*',
+    '',
+    'Standard',
+    '',
+    '<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>',
+    '<tbody>',
+    '<tr><th>Input price</th><th>Free of charge</th><th>$0.25 (text / image / video)\n$0.50 (audio)</th></tr>',
+    '<tr><td>Output price (including thinking tokens)</td><td>Free of charge</td><td>$1.50</td></tr>',
+    '<tr><td>Context caching price</td><td>Not available</td><td>$0.025 (text / image / video)\n$0.05 (audio)\n$1.00 / 1,000,000 tokens per hour (storage price)</td></tr>',
+    '</tbody></table>',
+    '',
+    '## Gemini 3.1 Pro Preview {#gemini-3.1-pro-preview}',
+    '',
+    '*[`gemini-3.1-pro-preview`](/docs/models/gemini-3.1-pro-preview) and [`gemini-3.1-pro-preview-customtools`](/docs/models/gemini-3.1-pro-preview#customtools)*',
+    '',
+    'Standard',
+    '',
+    '<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>',
+    '<tbody>',
+    '<tr><th>Input price</th><th>Not available</th><th>$2.00, prompts <= 200k tokens\n$4.00, prompts > 200k tokens</th></tr>',
+    '<tr><td>Output price</td><td>Not available</td><td>$12.00, prompts <= 200k tokens\n$18.00, prompts > 200k</td></tr>',
+    '<tr><td>Context caching price</td><td>Not available</td><td>$0.20, prompts <= 200k tokens\n$0.40, prompts > 200k\n$4.50 / 1,000,000 tokens per hour (storage price)</td></tr>',
+    '</tbody></table>',
+    '',
+    '## Gemini Dual Preview {#gemini-dual-preview}',
+    '',
+    '*[`gemini-dual-a`](/docs/models/gemini-dual-a) and [`gemini-dual-b`](/docs/models/gemini-dual-b)*',
+    '',
+    'Standard',
+    '',
+    '<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>',
+    '<tbody>',
+    '<tr><th>Input price</th><th>Free</th><th>$1.10.</th></tr>',
+    '<tr><td>Output price</td><td>Free</td><td>$5.50.</td></tr>',
+    '<tr><td>Context caching price</td><td>Free</td><td>$0.11.</td></tr>',
+    '</tbody></table>',
+    '',
+    '## Gemini Spaced Modality {#gemini-spaced-modality}',
+    '',
+    '*[`gemini-spaced-modality`](/docs/models/gemini-spaced-modality)*',
+    '',
+    'Standard',
+    '',
+    '<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>',
+    '<tbody>',
+    '<tr><th>Input price</th><th>Free</th><th>$0.25 (text)\n$0.50 (image / video)</th></tr>',
+    '<tr><td>Output price</td><td>Free</td><td>$1.50</td></tr>',
+    '<tr><td>Context caching price</td><td>Free</td><td>$0.025 (text)\n$0.05 (image / video)</td></tr>',
+    '</tbody></table>',
+    '',
+    '## Gemini Tiered Scheduled {#gemini-tiered-scheduled}',
+    '',
+    '*[`gemini-tiered-scheduled`](/docs/models/gemini-tiered-scheduled)*',
+    '',
+    'Standard',
+    '',
+    '<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>',
+    '<tbody>',
+    '<tr><th>Input price</th><th>Not available</th><th>$2.00, prompts <= 200k tokens\n$4.00, prompts > 200k tokens</th></tr>',
+    '<tr><td>Output price</td><td>Not available</td><td>$12.00, prompts <= 200k tokens\n$18.00, prompts > 200k tokens</td></tr>',
+    '<tr><td>Context caching price</td><td>Not available</td><td>$0.20 through December 31, 2026.\n$0.40 starting January 1, 2027.</td></tr>',
+    '</tbody></table>',
+    '',
+    '## Gemini Transcribe 1 {#gemini-transcribe-1}',
+    '',
+    '*[`gemini-transcribe-1`](/docs/models/gemini-transcribe-1)*',
+    '',
+    'Standard',
+    '',
+    '<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>',
+    '<tbody>',
+    '<tr><th>Input price</th><th>Free</th><th>$1.25 or $0.0019/min (audio)</th></tr>',
+    '<tr><td>Output price</td><td>Free</td><td>$7.50 or $0.0013/min (text)</td></tr>',
+    '<tr><td>Context caching price</td><td>Free</td><td>$0.12</td></tr>',
+    '</tbody></table>',
+    '',
+    '## Gemini Decision 2 {#gemini-decision-2}',
+    '',
+    '*[`gemini-decision-2`](/docs/models/gemini-decision-2)*',
+    '',
+    'Standard',
+    '',
+    '<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per 1M tokens in USD</th></tr></thead>',
+    '<tbody>',
+    '<tr><th>Input price</th><th>Free</th><th>$0.10</th></tr>',
+    '<tr><td>Output price</td><td>Not applicable</td><td>Not applicable</td></tr>',
+    '<tr><td>Context caching price</td><td>Not available</td><td>Not available</td></tr>',
+    '</tbody></table>',
+    '',
+    '## Lyria 4 {#lyria-4}',
+    '',
+    '*[`lyria-4`](/docs/models/lyria-4)*',
+    '',
+    'Standard',
+    '',
+    '<table><thead><tr><th>Feature</th><th>Free Tier</th><th>Paid Tier, per request in USD</th></tr></thead>',
+    '<tbody>',
+    '<tr><th>Input price</th><th>Not available</th><th>$0.10 per song</th></tr>',
+    '<tr><td>Output price</td><td>Not available</td><td>$0.10 per song</td></tr>',
+    '<tr><td>Context caching price</td><td>Not available</td><td>$0.01 per song</td></tr>',
+    '</tbody></table>'
+  ].join('\n');
+
+  const rates = parseOfficialPricingMarkdown(modernMarkdown, '2026-12-19');
+  const byModel = new Map(rates.map((r) => [r.model, r]));
+
+  assert.deepEqual(
+    [...byModel.keys()].sort(),
+    ['gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-4-carbon', 'gemini-dual-a', 'gemini-dual-b', 'gemini-helium', 'gemini-spaced-modality']
+  );
+
+  // 句末句号 ($1.10.) 与带空格的 (image / video) 模态标注应准确解析
+  assert.deepEqual(
+    { input: byModel.get('gemini-dual-a').input, cache: byModel.get('gemini-dual-a').cache, output: byModel.get('gemini-dual-a').output },
+    { input: 1.1, cache: 0.11, output: 5.5 }
+  );
+  assert.deepEqual(
+    { input: byModel.get('gemini-spaced-modality').input, cache: byModel.get('gemini-spaced-modality').cache, output: byModel.get('gemini-spaced-modality').output },
+    { input: 0.25, cache: 0.025, output: 1.5 }
+  );
+  // 同时含 <= 200k 阶梯与 starting 调价日期的模型必须跳过，绝不可把 > 200k 阶梯价错写为 next
+  assert.equal(byModel.has('gemini-tiered-scheduled'), false);
+
+  // Carbon 应取 Standard ($4/$20/$0.2)，而非 Batch ($2/$10/$0.1)
+  assert.deepEqual(
+    { input: byModel.get('gemini-4-carbon').input, cache: byModel.get('gemini-4-carbon').cache, output: byModel.get('gemini-4-carbon').output },
+    { input: 4, cache: 0.2, output: 20 }
+  );
+  assert.deepEqual(
+    { input: byModel.get('gemini-helium').input, cache: byModel.get('gemini-helium').cache, output: byModel.get('gemini-helium').output },
+    { input: 1.5, cache: 0.075, output: 7.5 }
+  );
+  // 3.8 Flash 应正确剥离 per hour 存储价并解析 2027-01-01 计划调价
+  const flash38 = byModel.get('gemini-3.8-flash');
+  assert.equal(flash38.until, '2027-01-01');
+  assert.deepEqual({ input: flash38.input, cache: flash38.cache, output: flash38.output }, { input: 0.75, cache: 0.075, output: 3.75 });
+  assert.deepEqual(flash38.next, { input: 1.5, cache: 0.15, output: 7.5 });
+
+  // 3.1 Flash-Lite 应优先提取 text 模态价格且剥离存储价
+  const lite31 = byModel.get('gemini-3.1-flash-lite');
+  assert.deepEqual({ input: lite31.input, cache: lite31.cache, output: lite31.output }, { input: 0.25, cache: 0.025, output: 1.5 });
+
+  // 3.1 Pro Preview 的 prompts <= 200k / > 200k 应被识别为无日期阶梯并跳过（<= 不可被误剥为标签）
+  assert.equal(byModel.has('gemini-3.1-pro-preview'), false);
+  assert.equal(byModel.has('gemini-3.1-pro-preview-customtools'), false);
+  // 非文本对话模型（transcribe/decision/lyria）应跳过
+  assert.equal(byModel.has('gemini-transcribe-1'), false);
+  assert.equal(byModel.has('gemini-decision-2'), false);
+  assert.equal(byModel.has('lyria-4'), false);
+});
+
+test('pricing-store: 主源 parse_empty 时降级落盘副源、不推进主源 TTL 且准确上报主源告警', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-pricing-partial-'));
+  try {
+    setRuntimePricingRates(null);
+    const t0 = Date.parse('2026-12-19T04:00:00Z');
+    const partialFetcher = async (url) => {
+      if (String(url).includes('aistudio.google.com')) {
+        return { ok: true, status: 200, text: async () => '<h1>Unexpected layout without model tables</h1>' };
+      }
+      if (String(url).includes('models.dev')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            openai: {
+              models: {
+                'gpt-5.4-demo': {
+                  canonical_model_id: 'openai/gpt-5.4-demo',
+                  cost: { input: 2.25, cache_read: 0.225, output: 18.0 }
+                }
+              }
+            }
+          })
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        text: async () => '<h3>Claude Opus 5.5</h3> Input $5.50 Output $27.50 Cache Hit $0.275'
+      };
+    };
+
+    const res = await refreshPricingCache({ dataDir, fetcher: partialFetcher, now: t0 });
+    assert.equal(res.ok, false);
+    assert.equal(res.partial, true);
+    assert.equal(res.reason, 'parse_empty');
+    assert.equal(res.cache.checkedAtMs, 0, '主源失败时不得推进主源 checkedAtMs，确保下次非强制刷新仍重试主源');
+
+    // 副源费率已持久化并注入运行期；但空白缓存下不得伪造主源 status='live' 或非零 lastOkAt
+    const saved = JSON.parse(readFileSync(getPricingCachePath(dataDir), 'utf8'));
+    assert.equal(saved.status, 'snapshot');
+    assert.equal(saved.checkedAtMs, 0);
+    assert.deepEqual(getModelPricing('GPT-5.4-Demo'), { input: 2.25, cache: 0.225, output: 18 });
+    assert.deepEqual(getModelPricing('Claude Opus 5.5 (High)'), { input: 5.5, cache: 0.275, output: 27.5 });
+
+    // 下次非强制刷新不会因为副源落盘而触发 fresh_cache 跳过主源，且 runtime-overview 不伪造 lastOkAt
+    let officialRetryCount = 0;
+    const retryFetcher = async (url) => {
+      if (String(url).includes('aistudio.google.com')) {
+        officialRetryCount += 1;
+      }
+      return partialFetcher(url);
+    };
+    const syncer = startPricingSync({
+      dataDir,
+      initialDelayMs: 60_000,
+      fetcher: retryFetcher
+    });
+    try {
+      const retryRes = await syncer.syncNow({ force: false, now: t0 + 60_000 });
+      assert.equal(officialRetryCount, 1);
+      assert.equal(retryRes.ok, false);
+      assert.equal(retryRes.partial, true);
+      const st = syncer.getStatus();
+      assert.equal(st.lastError, 'parse_empty');
+      assert.match(st.lastSummary, /主源异常（parse_empty），已更新副源/);
+
+      const snap = buildServicesSnapshot({
+        dataDir,
+        workers: { pricingSync: syncer },
+        now: t0 + 61_000
+      });
+      const pricingTask = snap.tasks.find((t) => t.id === 'pricingSync');
+      assert.equal(pricingTask.status, 'error');
+      assert.equal(pricingTask.lastOkAt, 0, '主源从未成功时不得借快照日期伪造 lastOkAt');
+    } finally {
+      syncer.stop();
+    }
+  } finally {
+    setRuntimePricingRates(null);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('models + pricing-store: gemini-helium 内置快照与无版本号短显示名优先命中动态权威价目', () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-pricing-helium-'));
+  try {
+    setRuntimePricingRates(null);
+    // 直接校验 DEFAULT_PRICING_RATES 与 hydrateRuntimePricing 中内置 gemini-helium 快照
+    assert.deepEqual(
+      lookupRateInList('Gemini Helium (High)', DEFAULT_PRICING_RATES),
+      { input: 1.5, cache: 0.075, output: 7.5 }
+    );
+    const hydrated = hydrateRuntimePricing({ dataDir });
+    assert.ok(hydrated.rates.some((r) => r.model === 'gemini-helium'));
+    const hydratedHelium = resolveModelPricingInfo('Gemini 4 Helium (High)');
+    assert.equal(hydratedHelium.source, OFFICIAL_PRICING_SOURCE);
+    assert.deepEqual(hydratedHelium.pricing, { input: 1.5, cache: 0.075, output: 7.5 });
+
+    setRuntimePricingRates(null);
+    const offlineHelium = resolveModelPricingInfo('Gemini Helium (High)');
+    assert.equal(offlineHelium.known, true);
+    assert.deepEqual(offlineHelium.pricing, { input: 1.5, cache: 0.075, output: 7.5 });
+
+    const offlineCarbonShort = resolveModelPricingInfo('Gemini Carbon (High)');
+    assert.equal(offlineCarbonShort.known, true);
+    assert.deepEqual(offlineCarbonShort.pricing, { input: 4, cache: 0.2, output: 20 });
+
+    // 动态权威价更新后，无版本号短显示名及带日期/区域前后缀变体优先命中动态价；非 Google 网关/供应商隔离不误抢
+    setRuntimePricingRates([
+      { model: 'gemini-4-carbon', input: 4.5, cache: 0.25, output: 22.5, source: OFFICIAL_PRICING_SOURCE, verifiedAt: '2026-12-19' },
+      { model: 'gemini-4-neon', input: 3.2, cache: 0.16, output: 16.0, source: OFFICIAL_PRICING_SOURCE, verifiedAt: '2026-12-19' },
+      { model: 'gemini-4-hydrogen', input: 1.6, cache: 0.08, output: 8.0, source: OFFICIAL_PRICING_SOURCE, verifiedAt: '2026-12-19' },
+      { model: 'gemini-helium', input: 1.7, cache: 0.085, output: 8.5, source: OFFICIAL_PRICING_SOURCE, verifiedAt: '2026-12-19' },
+      { model: 'gpt-5.2', provider: 'openai', input: 1.75, cache: 0.175, output: 14.0, source: MODELS_DEV_PRICING_SOURCE, verifiedAt: '2026-12-19' },
+      { model: 'openrouter/gemini-carbon', provider: 'openrouter', input: 9.0, cache: 0.9, output: 45.0, source: MODELS_DEV_PRICING_SOURCE, verifiedAt: '2026-12-19' }
+    ]);
+
+    const liveCarbon = resolveModelPricingInfo('Gemini Carbon (High)');
+    assert.equal(liveCarbon.source, OFFICIAL_PRICING_SOURCE);
+    assert.deepEqual(liveCarbon.pricing, { input: 4.5, cache: 0.25, output: 22.5 });
+
+    const liveCarbonDated = resolveModelPricingInfo('global.gemini-carbon-2026-12-01');
+    assert.equal(liveCarbonDated.source, OFFICIAL_PRICING_SOURCE);
+    assert.deepEqual(liveCarbonDated.pricing, { input: 4.5, cache: 0.25, output: 22.5 });
+
+    const liveNeon = resolveModelPricingInfo('Gemini Neon (XHigh)');
+    assert.equal(liveNeon.source, OFFICIAL_PRICING_SOURCE);
+    assert.deepEqual(liveNeon.pricing, { input: 3.2, cache: 0.16, output: 16.0 });
+
+    const liveHydrogen = resolveModelPricingInfo('Gemini Hydrogen (Low)');
+    assert.equal(liveHydrogen.source, OFFICIAL_PRICING_SOURCE);
+    assert.deepEqual(liveHydrogen.pricing, { input: 1.6, cache: 0.08, output: 8.0 });
+
+    const liveHelium = resolveModelPricingInfo('gemini-4-helium@default');
+    assert.equal(liveHelium.source, OFFICIAL_PRICING_SOURCE);
+    assert.deepEqual(liveHelium.pricing, { input: 1.7, cache: 0.085, output: 8.5 });
+
+    // 非 Google 网关/供应商不得被 Google 短别名抢占
+    const openrouterCarbon = resolveModelPricingInfo('openrouter/gemini-carbon', { provider: 'openrouter' });
+    assert.equal(openrouterCarbon.source, MODELS_DEV_PRICING_SOURCE);
+    assert.deepEqual(openrouterCarbon.pricing, { input: 9.0, cache: 0.9, output: 45.0 });
+
+    const crossProviderCarbon = resolveModelPricingInfo('gemini-carbon', { provider: 'openai' });
+    assert.equal(crossProviderCarbon.known, false);
+  } finally {
+    setRuntimePricingRates(null);
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });
