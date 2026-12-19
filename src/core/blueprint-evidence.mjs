@@ -10,8 +10,9 @@ import {
   READ_ONLY_OR_SANDBOX_SUBAGENTS
 } from './antigravity-db.mjs';
 import {
+  batchCheckSpecs,
   classifyToolResult,
-  commandExitCode, commandSkipped,
+  commandExitCode,
   extractBackgroundTaskId,
   isTimerNotificationBody,
   parseBatchCheckReceipts,
@@ -28,7 +29,10 @@ import { loadSettings } from './settings.mjs';
 import { captureBlueprintSnapshot, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
 import { compareReview, describeReview, displayName, reviewCandidate, sliceNeedsFinal } from './engineering-review.mjs';
 import { reviewReadbacks, trackReviewRead, verificationReceipts } from './blueprint-review-reads.mjs';
+import { qualifies, receiptKey, verificationStamp } from './verification-policy.mjs';
+import { hostTaskResult, testOutcome, taskProgress, summarizeRuns, taskBody } from './verification-tasks.mjs';
 import { scratchTargets, trackScratch } from './blueprint-scratch.mjs';
+import { redactCredentialText } from './privacy-redact.mjs';
 import { REPO_PROCESS_FILE_REL_PATHS } from './repo-tiangong.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -240,6 +244,14 @@ function creationReceipt(body, args) {
   } catch { return null; }
 }
 
+function batchCheckArgs(name, args = {}) {
+  if (BATCH_CHECK_TOOLS.has(name)) return args;
+  if (name === 'call_mcp_tool' && /^(?:fast_)?run_checks$/i.test(String(unwrapJsonString(args.ToolName ?? args.toolName ?? '')))) {
+    return unwrapJsonObject(args.Arguments ?? args.arguments ?? {});
+  }
+  return null;
+}
+
 // 多工具无编号时只接受宿主的连续、有序、等长批次。缺项不把下一轮成功借给上一轮。
 export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
   const out = [];
@@ -253,18 +265,23 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
       if (call.name === 'run_command') {
         const command = String(call.args?.CommandLine || '').trim();
         if (out.some(r => r.command === command)) out.push({ name: call.name, command, cwd: call.args?.Cwd || call.args?.WorkingDirectory || '', at: call.at, passed: false });
-      } else if (BATCH_CHECK_TOOLS.has(String(call.name || '').toLowerCase())) {
-        for (const spec of (Array.isArray(call.args?.commands) ? call.args.commands : [])) {
-          const command = String(spec?.command || '').trim();
+      } else {
+        const args = batchCheckArgs(String(call.name || '').trim().toLowerCase(), call.args);
+        if (!args) continue;
+        for (const { command, cwd } of batchCheckSpecs(args)) {
           if (command && out.some(r => r.command === command)) {
-            out.push({ name: 'run_command', fromBatchTool: true, command, cwd: spec?.cwd || call.args?.cwd || '', at: call.at, passed: false });
+            out.push({ name: 'run_command', fromBatchTool: true, command, cwd, at: call.at, passed: false });
           }
         }
       }
     }
   };
 
-  for (const entry of entries) {
+  for (let entry of entries) {
+    if (entry.type === 'SYSTEM_MESSAGE') {
+      entry = hostTaskResult(entry, memberDir, bgCommandsByTaskId);
+      if (!entry) continue;
+    }
     if (entry.type === 'PLANNER_RESPONSE') {
       incomplete();
       pending = [];
@@ -281,11 +298,10 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
       const taskId = String(entry.task_id ?? entry.taskId ?? (extractBackgroundTaskId(rawBody) || extractBackgroundTaskId(header.body))).trim();
       const tracked = taskId ? bgCommandsByTaskId.get(taskId) : null;
       if (tracked) {
-        const cls = classifyToolResult(entry, { command: true });
+        const cls = classifyToolResult(entry.hostEnvelope ? { ...entry, content: taskBody(resultHeader(entry.content).body) } : entry, { command: true });
         const explicitCode = entry.exit_code ?? entry.exitCode ?? commandExitCode(header.body);
         const isTruncated = Boolean(entry.truncated_fields?.includes('content') || /The tool's output was truncated/.test(entry.content || ''));
         const passed = cls === 'completed' && explicitCode === 0 && !isTruncated;
-        const skipped = commandSkipped(entry.content);
         out.push({
           name: 'run_command',
           taskId,
@@ -293,7 +309,7 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
           at: tracked.at,
           completedAt: Date.parse(header.completed || entry.created_at),
           passed,
-          skipped,
+          ...testOutcome(header.body),
           patches: [],
           path: '',
           ...(!isTruncated ? acceptanceReceiptFields(header.body) : {}),
@@ -314,9 +330,10 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
     const header = resultHeader(entry.content);
     const completedAt = Date.parse(header.completed || entry.created_at);
 
-    if (BATCH_CHECK_TOOLS.has(lowerName) || (lowerName === 'call_mcp_tool' && /^(?:fast_)?run_checks$/i.test(String(unwrapJsonString(args.ToolName ?? args.toolName ?? ''))))) {
-      const innerArgs = lowerName === 'call_mcp_tool' ? unwrapJsonObject(args.Arguments ?? args.arguments ?? {}) : args;
-      pending.push(...parseBatchCheckReceipts({ args: innerArgs, header, entry, model, at, completedAt }));
+    const innerArgs = batchCheckArgs(lowerName, args);
+    if (innerArgs) {
+      pending.push(...parseBatchCheckReceipts({ args: innerArgs, header, entry, model, at, completedAt,
+        readFields: text => ({ ...acceptanceReceiptFields(text), ...testOutcome(text) }) }));
       if (!batch.remaining.size) {
         out.push(...pending);
         pending = [];
@@ -339,7 +356,7 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
     if (command && cls === 'started') {
       const taskId = String(entry.task_id ?? entry.taskId ?? extractBackgroundTaskId(header.body)).trim();
       if (taskId) {
-        bgCommandsByTaskId.set(taskId, { command: cmd, cwd, model, at });
+        bgCommandsByTaskId.set(taskId, { command: cmd, cwd, model, at, step: entry.step_index });
         batch.remaining.delete(call);
       }
     }
@@ -396,10 +413,10 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
         command: cmd,
         ...(operations.length ? { operations } : {}),
         ...(reviewRead ? { reviewRead: true } : {}),
-        ...(command && cls === 'started' ? { started: true } : {}),
+        ...(command && cls === 'started' ? { started: true, taskId: String(entry.task_id ?? entry.taskId ?? extractBackgroundTaskId(header.body)).trim() } : {}),
         ...(command && !contentTruncated ? acceptanceReceiptFields(header.body) : {}),
         cwd,
-        skipped: command && commandSkipped(entry.content),
+        ...(command ? testOutcome(header.body) : { skipped: false }),
         report: name === 'post_message' ? String(args.text || '').trim() : ''
       });
       if (memberDir) {
@@ -415,6 +432,9 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
     }
   }
   incomplete();
+  if (bgCommandsByTaskId.size) for (const r of out) {
+    if (r.started && bgCommandsByTaskId.has(r.taskId)) r.progressAt = taskProgress(memberDir, r.taskId);
+  }
   return out;
 }
 
@@ -725,8 +745,75 @@ function latestVerification(receipts, cmd, checkpoint) {
   const latest = matches.reduce((at, r) => Math.max(at, r.at), 0);
   const last = matches.filter(r => r.at === latest);
   const terminal = last.filter(r => !r.started);
-  if (terminal.length !== 1 || last.length > 2 || (last.length === 2 && !terminal[0].taskId)) return null;
+  if (terminal.length !== 1 || last.length > 2 || (last.length === 2 && (!terminal[0].taskId ||
+      last.some(r => r.started && r.taskId && r.taskId !== terminal[0].taskId)))) return null;
   return terminal[0];
+}
+
+// 旧回执必须来自当前或历史持棒根。每次按真实记录重放最后一次尝试，不允许成功缓存盖过失败或在途任务。
+function verificationContext(bp, members, roles, stored, options, commands) {
+  const rules = new Map(), reusable = new Map(), issued = new Map();
+  const context = { rules, reusable, issued };
+  if (!bp.verification?.length || bp.version !== 3) return context;
+  const roots = new Set([bp.activeConversationId, ...bp.runtime.previousRoots].map(digest));
+  const coordinators = members.filter(m => roots.has(m.id));
+  let stamp;
+  for (const rule of bp.verification) {
+    const cmd = rule.command;
+    if (!commands.includes(cmd)) continue;
+    rules.set(cmd, rule);
+    stamp ??= verificationStamp(bp, roles);
+    if (!stamp || stamp !== stored.verificationStamp) continue;
+    const from = { at: bp.createdAt };
+    const attempts = coordinators.flatMap(m => verificationReceipts(m, new Set([cmd]), from)
+      .filter(r => r.command === cmd).map(r => ({ ...r, rootHash: m.id })));
+    const last = latestVerification(attempts, cmd, from);
+    if (!qualifies(rule, last, bp.workspaceRoot) || !(last.completedAt <= options.now)) continue;
+    const key = receiptKey(last);
+    if (last.at >= stored.checkpoint.at) {
+      issued.set(cmd, { key, stamp });
+      continue;
+    }
+    for (const phase of bp.phases) for (const wave of phase.stages.build.waves) for (const s of wave.slices) {
+      if (s.verifyCmd !== cmd || !hasAcceptedSlice(bp, s)) continue;
+      const prior = getStateKey(sliceEvidenceKey(bp,s), options);
+      if (prior?.verification?.key !== key || prior.verification.stamp !== stamp || prior.verificationStamp !== stamp ||
+          !(last.at >= prior.checkpoint?.at) || prior.verification.receiptRef !== prior.receiptRef) continue;
+      if (!verifyStoredDelivery(bp, { ...options, sliceIds: new Set([s.id]) }).ok) continue;
+      reusable.set(cmd, { receipt: last, source: s.id });
+      break;
+    }
+  }
+  return context;
+}
+
+function verifiedRun(receipts, cmd, checkpoint, verification, workspaceRoot) {
+  const hasCurrent = receipts.some(r => r.name === 'run_command' && r.command === cmd && r.at >= checkpoint.at);
+  const run = hasCurrent ? latestVerification(receipts, cmd, checkpoint) : verification?.reusable.get(cmd)?.receipt;
+  const rule = verification?.rules.get(cmd);
+  if (!rule) return run;
+  if (!verification.issued.has(cmd) && !verification.reusable.has(cmd)) {
+    return { passed: false, verificationGap: '需同环境的完整测试统计（预期 ' + rule.expectedTests + ' 项）、明确工作目录及有效候选；环境变化须重新建立检查点' };
+  }
+  return qualifies(rule, run, workspaceRoot) ? run : null;
+}
+
+// 从现有宿主资料重建计时和在途任务，不启动进程、不复制原始输出。热路径只查已声明验证约定的持棒根。
+export function readVerificationRuns(bp, { appDataDir, now = Date.now(), includeWorkers = false } = {}) {
+  if (bp?.version !== 3 || !bp.orchestration) return null;
+  try {
+    const family = collectBlueprintFamilyRows(bp, { appDataDir });
+    if (!family) return null;
+    const dir = getAntigravityRoot(appDataDir);
+    const roots = new Set([family.root, ...family.previousRoots]);
+    const members = [];
+    for (const row of family.rows) {
+      if (!roots.has(row.conversationId) && !includeWorkers) continue;
+      try { members.push(readMember(row, dir, bp.workspaceRoot)); }
+      catch { if (roots.has(row.conversationId)) return null; }
+    }
+    return summarizeRuns(bp, members, now);
+  } catch { return null; }
 }
 
 function coversFiles(reports, files) {
@@ -765,7 +852,7 @@ export function evaluateSliceEvidence({
   match,
   workspaceRoot,
   requireFinal = false,
-  reviewPlan = null
+  reviewPlan = null, verification
 }) {
   const targetFiles = Array.isArray(snapshot?.scopedFiles) ? snapshot.scopedFiles : (snapshot?.files || []);
   if (!snapshot?.ok || !targetFiles.length) return missing('本切片没有可核实的范围变更：' + slice.id);
@@ -882,7 +969,7 @@ export function evaluateSliceEvidence({
   // 验证切片机检命令（必须由当前或前代主规划在当前快照后真实执行完成，不采信作者或审改者自测替代）
   if (slice.verifyCmd) {
     const commands = new Set([slice.verifyCmd]);
-    const last = latestVerification(allCoordinators.flatMap(c => verificationReceipts(c, commands, checkpoint)), slice.verifyCmd, checkpoint);
+    const last = verifiedRun(allCoordinators.flatMap(c => verificationReceipts(c, commands, checkpoint)), slice.verifyCmd, checkpoint, verification, workspaceRoot);
     if (onlyInspection(slice.verifyCmd)) {
       const state = !last ? '快照后未执行' : last.passed && !last.skipped ? '已收到完整回执' : '缺少完整成功回执';
       issues.push(`切片 ${slice.id} 仅查询状态或空成功（${state}），不能作为机检。暂停后用 revise --dry-run 修订 verifyCmd，用户批准后重新交回并验证`);
@@ -928,7 +1015,7 @@ export function evaluateBlueprintEvidence({
   repairAuthorized = [],
   attempts = [],
   otherPhaseMemberNames = null,
-  phaseScopes = null
+  phaseScopes = null, verification
 }) {
   const { build, review, verify, land } = phase.stages;
   const slices = build.waves.flatMap(w => w.slices);
@@ -1043,12 +1130,28 @@ export function evaluateBlueprintEvidence({
     if (onlyInspection(land.regressionCmd)) return missing('阶段回归必须执行实际验证，查询或空成功不算通过');
     const commands = new Set([...slices.map(s => s.verifyCmd), land.regressionCmd]);
     const receipts = allCoordinators.flatMap(c => verificationReceipts(c, commands, checkpoint));
+    const gaps = [];
     for (const cmd of commands) {
-      const last = latestVerification(receipts, cmd, checkpoint);
-      if (!cmd || !last?.passed || last.skipped || (last.cwd && relative(workspaceRoot, resolve(workspaceRoot, last.cwd)))) {
-        return missing('需要当前工作区、当前版本对应的完整验证回执（失败、跳过或仅启动均不通过）' + (last?.verificationGap || ''));
+      const last = verifiedRun(receipts, cmd, checkpoint, verification, workspaceRoot);
+      if (cmd && last?.passed && !last.skipped && (!last.cwd || !relative(workspaceRoot, resolve(workspaceRoot, last.cwd)))) continue;
+      const owners = slices.filter(s => s.verifyCmd === cmd).map(s => `切片 ${s.id}`);
+      if (land.regressionCmd === cmd) owners.push('阶段回归');
+      let reason = last?.verificationGap;
+      if (!cmd) reason = '未登记验证命令';
+      else if (!last) {
+        const attempts = receipts.filter(r => r.name === 'run_command' && r.command === cmd);
+        const latest = attempts.reduce((at, r) => r.at > at ? r.at : at, 0);
+        if (!latest) reason = '未找到批准原文对应的主规划回执';
+        else if (latest < checkpoint.at) reason = '仅有快照前的回执，请在阶段快照后重跑';
+        else reason = attempts.some(r => r.at === latest && !r.started) ? '最新回执无法唯一配对或不符合验证约定' : '仅启动，尚无终态';
+      } else if (!reason) {
+        if (last.skipped) reason = '验证有跳过或测试统计未通过';
+        else if (!last.passed) reason = '执行失败或回执不完整';
+        else reason = '工作目录与工作区根目录不符';
       }
+      gaps.push(`${owners.join('、')}：${reason}：${cmd || ''}`);
     }
+    if (gaps.length) return missing(redactCredentialText('需要当前工作区、当前版本对应的完整验证回执：\n' + gaps.join('\n')));
   }
   // 系统观察者（monitor/narrator）与闲置 browser 不占业务写权，宿主要求保留时不得阻断 land 收口；
   // 跨阶段并行期间（存在其他未完成阶段），严格属于其他未完成阶段且未碰本阶段写范围的在途工程师不阻断当前阶段提前 land。
@@ -1194,7 +1297,8 @@ function slicePlanVersion(bp, phase, slice) {
   return digest([bp.id, bp.createdAt, bp.goal, bp.nonGoals, bp.orchestration, bp.acceptanceCriteria,
     bp.requirements.filter(r => r.sliceId === slice.id), phase.id, phase.requires, phase.stages.review.invariants,
     phase.stages.review.strategy, phase.stages.review.requireCleanFinalAudit, slice.id, slice.owner, slice.tier,
-    slice.kind, slice.writeScopes, slice.inputs, slice.requires, slice.dependsOn, slice.producesContracts, slice.resources, slice.verifyCmd]);
+    slice.kind, slice.writeScopes, slice.inputs, slice.requires, slice.dependsOn, slice.producesContracts, slice.resources, slice.verifyCmd,
+    ...(bp.verification ? [bp.verification.filter(r => r.command === slice.verifyCmd)] : [])]);
 }
 
 // 依赖文件只作输入。范围取自批准图而非运行时声明，交回与放行前另查生产方真实验收凭据。
@@ -1357,12 +1461,13 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
 
     if (stage === 'checkpoint') {
       const prevCp = stored.checkpoint;
-      const nextCp = prevCp?.digest === snapshot.scopedDigest
+      const stamp = bp.verification?.some(r => r.command === slice.verifyCmd) ? verificationStamp(bp, roles) : '';
+      const nextCp = prevCp?.digest === snapshot.scopedDigest && (stored.verificationStamp || '') === stamp
         ? prevCp
         : { digest: snapshot.scopedDigest, at: now, repairs: prevCp ? prevCp.repairs + 1 : 0 };
       const previousReview = phaseStored?.baseline && bp.version === 3
         ? checkpointReview(bp, phase, slice, snapshot, nextCp, stored, roles, { dataDir, appDataDir, now, match }) : null;
-      if (!markStateKey(key, { frozenAt, checkpoint: nextCp, previousReview }, { dataDir, now })) {
+      if (!markStateKey(key, { frozenAt, checkpoint: nextCp, previousReview, verificationStamp: stamp }, { dataDir, now })) {
         return missing('无法保存切片局部审查快照');
       }
       return {
@@ -1387,8 +1492,9 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
     const sliceEv = bp.runtime?.sliceEvidence?.[slice.id];
     const reviewPlan = phaseStored?.baseline && !sliceEv?.invalidated && sliceEv?.outputDigest === checkpoint.digest
       ? incrementalPlan(bp, phase, slice, snapshot, checkpoint, stored.previousReview, { dataDir, now, match }) : null;
+    const verification = verificationContext(bp, members, roles, stored, { dataDir, now, match }, [slice.verifyCmd]);
     const proof = evaluateSliceEvidence({
-      slice,
+      verification, slice,
       phase,
       members,
       root: family.root,
@@ -1408,6 +1514,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
       const initialVerified = proof.ok || proof.initialVerified === true;
       const summary = initialVerified ? `切片 ${item.sliceId} 的独立复核已核实，无需重复派初审。` : line;
       return { ...(proof.ok ? { ok: true } : proof), review: { ...item, initialVerified }, summary, verifyCmd: slice.verifyCmd,
+        reusedFrom: verification.reusable.get(slice.verifyCmd)?.source,
         requiresCommandRevision: onlyInspection(slice.verifyCmd) };
     }
     if (!proof.ok) return proof;
@@ -1418,7 +1525,9 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
         checkpoint, acceptedAt: now, receiptRef: proof.receiptRef, authors: proof.authors, reviewers: proof.reviewers,
         context: candidate.context, files: candidate.files
       } : null;
-      if (!markStateKey(key, { ...stored, receiptRef: proof.receiptRef, writerTiers: proof.writerTiers, acceptedReview }, { dataDir, now })) {
+      const issued = verification.issued.get(slice.verifyCmd);
+      if (!markStateKey(key, { ...stored, receiptRef: proof.receiptRef, writerTiers: proof.writerTiers, acceptedReview,
+        verification: issued ? { ...issued, receiptRef: proof.receiptRef } : null }, { dataDir, now })) {
         return missing('切片凭据未写入');
       }
     }
@@ -1499,9 +1608,10 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
     snapshot.accepted = bp.envCheck.userAcceptedDegradation;
     const checkpoint = stored.checkpoint;
     if (stage === 'checkpoint') {
-      if (checkpoint?.digest !== snapshot.digest) {
+      const stamp = bp.verification?.some(r => commands.includes(r.command)) ? verificationStamp(bp, roles) : '';
+      if (checkpoint?.digest !== snapshot.digest || (stored.verificationStamp || '') !== stamp) {
         phase.checkpoint = { digest: snapshot.digest, at: now, repairs: checkpoint ? checkpoint.repairs + 1 : 0 };
-        if (!markStateKey(key, { ...stored, receiptRef: '', checkpoint: phase.checkpoint }, { dataDir, now })) return missing('无法保存审查快照');
+        if (!markStateKey(key, { ...stored, receiptRef: '', checkpoint: phase.checkpoint, verificationStamp: stamp }, { dataDir, now })) return missing('无法保存审查快照');
         phase.stages.review.cleanZero = false;
         phase.stages.verify.status = 'pending';
         phase.stages.verify.evidence = '';
@@ -1534,8 +1644,9 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
         }
       }
     }
+    const verification = verificationContext(bp, members, roles, stored, { dataDir, now, match }, commands);
     const proof = evaluateBlueprintEvidence({
-      phase, members, root: family.root, previousRoots: family.previousRoots, roles, snapshot, checkpoint, stage: stage === 'production' ? 'verify' : stage, match, workspaceRoot: bp.workspaceRoot,
+      verification, phase, members, root: family.root, previousRoots: family.previousRoots, roles, snapshot, checkpoint, stage: stage === 'production' ? 'verify' : stage, match, workspaceRoot: bp.workspaceRoot,
       repairAuthorized, attempts: phaseAttempts, otherPhaseMemberNames, phaseScopes
     });
     if (!proof.ok || stage === 'review' || bp.version !== 3) return proof;
@@ -1543,6 +1654,11 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
     const roots = members.filter(m => allowed.has(m.id));
     const requiredCommands = new Set((bp.requirements || []).filter(r => r.phaseId === phase.id).map(r => r.command));
     const receipts = roots.flatMap(m => verificationReceipts(m, requiredCommands, checkpoint)).filter(r => r.at >= checkpoint.at);
+    proof.reused = [...verification.reusable.values()].map(v => v.source);
+    // 仅相同的本地测试入口复用原件；结构化报告摘要、业务断言、用户签认仍在当前候选逐项验真。
+    if (stage !== 'production') for (const [cmd, item] of verification.reusable) {
+      if (requiredCommands.has(cmd) && item.receipt.reportDigest && !receipts.some(r => r.command === cmd)) receipts.push(item.receipt);
+    }
     const acceptance = evaluateAcceptanceRequirements(bp, { phaseId: phase.id, workspaceRoot: bp.workspaceRoot,
       candidateDigest: snapshot.digest, receipts, authorIds: proof.authors,
       signoffs: roots.flatMap(m => m.signoffs), authorizations: roots.flatMap(m => m.authorizations),

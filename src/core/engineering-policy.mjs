@@ -1,4 +1,5 @@
 // 工程调度策略只收窄图已经允许的候选，不生成写权。模型仅在批准前解析为既有 L1/L2。
+import { verificationConflict } from './verification-policy.mjs';
 import { hasLandedPhase, recommendBatch } from './blueprint-graph.mjs';
 
 const finite = n => Number.isFinite(n) && n >= 0;
@@ -120,9 +121,18 @@ export function applyDispatchPolicy(bp, schedule, inputs, checkWriteScopesConfli
   const lines = [];
   const held = new Set(inputs.recovery?.deferredSliceIds || []);
   const priority = new Set(inputs.recovery?.prioritySliceIds || []);
-  const eligible = schedule.ready.filter(s => !held.has(s.id) && (!capacity.finishId || s.id === capacity.finishId));
   const deferred = schedule.ready.filter(s => held.has(s.id)).map(s => ({ id: s.id, phaseId:s.phaseId,
     reason:'异常待对账', nextTrigger:'核实成员、写权和现有产物后重算' }));
+  for (const s of schedule.ready) {
+    if (held.has(s.id)) continue;
+    const reason = verificationConflict(bp, inputs.testRuns?.pending, s, checkWriteScopesConflict);
+    if (reason) {
+      held.add(s.id);
+      deferred.push({ id: s.id, phaseId: s.phaseId, reason, nextTrigger: '后台任务终态后重核资源与快照' });
+    }
+  }
+  const eligible = schedule.ready.filter(s => !held.has(s.id) && (!capacity.finishId || s.id === capacity.finishId));
+  if (inputs.testRuns?.pending.size) lines.push('后台验证期间只补独立切片或只读复核；任务结束后再核对候选和回执。');
   if (capacity.finishId) for (const s of schedule.ready) {
     if (!held.has(s.id) && s.id !== capacity.finishId) deferred.push({ id:s.id, phaseId:s.phaseId,
       reason:'水位已达，仅补在途阶段最后一路', nextTrigger:'当前阶段交回后核对安全点' });

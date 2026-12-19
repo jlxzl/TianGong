@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
+import { isAbsolute, relative } from 'node:path';
 import { unwrapJsonString } from './insights-contract.mjs';
+import { parseTestReport } from './test-results.mjs';
 
 const STARTED = /^(?:Command running in background|Started background command|Background command ID|Tool is running as a background task|(?:Command|Task) (?:has been )?started (?:in (?:the )?background|with (?:task )?id))\b/i;
 const DENIED = /^(?:Encountered error in step execution:|tool call denied\b|permission denied\b|access denied\b|not authorized\b|error(?:\b|:)|failed\b|拒绝访问|权限不足|无权访问|工具调用失败|记忆读取失败)/i;
@@ -37,8 +39,12 @@ export function resultHeader(content) {
   return { created: match[1]?.trim(), completed: match[2]?.trim(), body };
 }
 
-export function commandSkipped(body) {
-  return /(?:\b[1-9]\d*\s+(?:skipped|pending)\b|\bskipped\s*[:=]?\s*[1-9]|跳过\s*[1-9])/i.test(body);
+// 命令退出码只描述进程；跳过门禁还需挡住退出码为零但测试终态不合格的回执。
+export function commandSkipped(body, report = parseTestReport(resultHeader(body).body)) {
+  if (report.recognized) return !report.ok;
+  // 明细里的名称可能以数字开头，不能把它当成跳过计数。
+  if (report.cases.length) return false;
+  return /(?:\b[1-9]\d*[ \t]+(?:skipped|pending)\b|(?:\bskipped|跳过数?)[ \t]*[:：=]?[ \t]*0*[1-9])/i.test(body);
 }
 
 export function commandExitCode(body) {
@@ -99,45 +105,71 @@ export function pendingToolBatch(calls) {
   };
 }
 
-// 工程交付和日常实测共用一份逐项回执。整批 DONE 或正文里孤立的一行 PASS 不能代替子项。
-export function parseBatchCheckReceipts({ args, header, entry, model, at, completedAt }) {
+export function batchCheckSpecs(args) {
   const commands = unwrapJsonString(args?.commands);
-  if (!Array.isArray(commands) || !commands.length) return [];
+  if (!Array.isArray(commands)) return [];
+  return commands.map(raw => {
+    const item = typeof raw === 'string' ? { command: raw } : raw;
+    return { command: String(unwrapJsonString(item?.command ?? item?.CommandLine ?? item?.cmd ?? '')).trim(),
+      label: String(unwrapJsonString(item?.name ?? '')).trim(), cwd: String(unwrapJsonString(item?.cwd ?? args.cwd ?? '')).trim() };
+  });
+}
+
+// 工程交付和日常实测共用一份逐项回执。整批 DONE 或正文里孤立的一行 PASS 不能代替子项。
+export function parseBatchCheckReceipts({ args, header, entry, model, at, completedAt, readFields }) {
+  const specs = batchCheckSpecs(args);
+  if (!specs.length) return [];
   const body = header.body;
   const structured = (entry.structuredContent ?? entry.structured_content)?.results;
   const summary = /^Checks: (\d+)\/(\d+) passed\b/i.exec(body);
   const sections = [...body.matchAll(/^(?:##\s*)?\[(PASS|FAIL|SKIP|TIMEOUT)\][ \t]+([^\r\n]+)(?:\r?\n\$ ([^\r\n]+))?/gm)];
-  const size = commands.length;
+  const size = specs.length;
   const outerOk = entry.status === 'DONE' && classifyToolResult(entry) === 'completed' &&
     !entry.truncated_fields?.includes('content') && !/The tool's output was truncated/.test(body) &&
     (!summary || (+summary[1] === size && +summary[2] === size)) &&
     !/^(?:##\s*)?(?:\[(?:FAIL|SKIP|TIMEOUT)\]|FAIL\b|NOT RUN\b|TIMED OUT\b|TIMEOUT\b|ERROR\b|✗|✘|exit(?: code)?\s*[:=]\s*[1-9])/im.test(body);
   const skipped = commandSkipped(body);
-  const specs = commands.map(raw => {
-    const item = typeof raw === 'string' ? { command: raw } : raw;
-    return { command: String(unwrapJsonString(item?.command ?? item?.CommandLine ?? item?.cmd ?? '')).trim(),
-      label: String(unwrapJsonString(item?.name ?? '')).trim(), cwd: String(unwrapJsonString(item?.cwd ?? args.cwd ?? '')).trim() };
-  });
   const unique = new Set(specs.map(s => s.label || s.command)).size === size;
+  // 先按原始顺序切出正文，再按名称和命令配对。并行结果可乱序，不能按请求下标取摘要。
+  const parts = sections.map((match, i) => {
+    const [, status, title, cmd] = match;
+    const name = title.replace(/\s+\((?:\d+ms|(?:exit(?: code)?[:= ]+)?0)\)\s*$/i, '');
+    return { status, name, timed: name !== title, cmd: cmd?.trim(),
+      output: body.slice(match.index + match[0].length, sections[i + 1]?.index ?? body.length) };
+  });
   return specs.map(({ command, label, cwd }) => {
     const result = { name: 'run_command', fromBatchTool: true, model, at, completedAt, passed: false,
       skipped, patches: [], path: '', command, cwd, report: '' };
     if (!outerOk || !unique || !command) return result;
+    const outputs = [];
     if (Array.isArray(structured)) {
       const matches = structured.filter(r => r && ((label && r.name === label) || r.command === command));
       if (structured.length !== size || matches.length !== 1) return result;
       const row = matches[0];
       result.skipped ||= Boolean(row.skipped);
-      result.passed = (!row.command || row.command === command) && (!label || !row.name || row.name === label) &&
-        row.ok === true && [0, '0'].includes(row.exitCode ?? row.exit_code) && !row.timedOut && !result.skipped;
-    } else if (sections.length === size) {
-      const matches = sections.filter(([, status, title, cmd]) => {
-        const name = title.replace(/\s+\((?:\d+ms|(?:exit(?: code)?[:= ]+)?0)\)\s*$/i, '');
-        return status === 'PASS' && name === (label || command) && (name !== title || !label) &&
-          (cmd ? cmd.trim() === command : !summary);
-      });
-      result.passed = matches.length === 1 && !skipped;
+      if ((row.command && row.command !== command) || (label && row.name && row.name !== label) ||
+          row.ok !== true || ![0, '0'].includes(row.exitCode ?? row.exit_code) || row.timedOut || row.truncated || result.skipped ||
+          (row.cwd != null && (typeof row.cwd !== 'string' || !isAbsolute(row.cwd) || !isAbsolute(cwd) || relative(cwd, row.cwd)))) return result;
+      if (row.command === command) {
+        for (const output of [row.stdout, row.output]) if (typeof output === 'string' && output) outputs.push(output);
+      }
     }
+    if (parts.length || !Array.isArray(structured)) {
+      const matches = parts.filter(p => p.name === (label || command));
+      if (parts.length !== size || matches.length !== 1) return result;
+      const part = matches[0];
+      if (part.status !== 'PASS' || (label && !part.timed) || (part.cmd ? part.cmd !== command : summary)) return result;
+      if (part.cmd === command) outputs.push(part.output);
+    }
+    // 只把可唯一归属的完整子输出交给蓝图。结构化输出和文本同时出现时，不挑选有利的摘要。
+    if (readFields && outputs.length && !entry.truncated_fields?.length) {
+      const fields = outputs.map(readFields);
+      result.skipped ||= fields.some(f => f.skipped);
+      const first = fields[0];
+      if (first.reportDigest && fields.every(f => f.reportDigest === first.reportDigest)) result.reportDigest = first.reportDigest;
+      if (first.tests && fields.every(f => JSON.stringify(f.tests) === JSON.stringify(first.tests))) result.tests = first.tests;
+    }
+    result.passed = !result.skipped;
     return result;
   });
 }

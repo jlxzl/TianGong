@@ -19,7 +19,8 @@ import { isSameNormalizedModel, normalizeModelId } from '../../core/models.mjs';
 import { engineeringReminderKey, currentEngineering } from './engineering-ownership.mjs';
 import { capacityError, dispatchInputs } from '../../core/engineering-runtime.mjs';
 import { readingBrief } from '../../core/engineering-brief.mjs';
-import { verifyStoredDelivery } from '../../core/blueprint-evidence.mjs';
+import { verificationConflict } from '../../core/verification-policy.mjs';
+import { verifyStoredDelivery, readVerificationRuns } from '../../core/blueprint-evidence.mjs';
 import { checkBatchDispatchConflicts, isV2Blueprint, requiresMigration, collectBlueprintGraph } from '../../core/blueprint-graph.mjs';
 import {
   BLUEPRINT_REL_PATH,
@@ -521,6 +522,13 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
     if (initial.error) return deny(initial.error);
     if (initial.review && prepareReservation) ctx.onReview?.(initial.review);
     if (!initial.claims.length || !prepareReservation) return null;
+    if (bp.verification?.length) {
+      const runs = readVerificationRuns(bp, ctx);
+      for (const claim of initial.claims) {
+        const conflict = verificationConflict(bp, runs?.pending, claim.slice, checkWriteScopesConflict);
+        if (conflict) return deny(conflict + '。请先核实任务终态，或处理无交叉的独立工作。');
+      }
+    }
     const isRepairBatch = isV2 && initial.claims.every(c => c.mode === 'repair');
     prepareReservation(() => {
       const result = updateBlueprint(bpPath, current => {

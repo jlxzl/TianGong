@@ -62,7 +62,7 @@ export function createBlueprintProof({ workspaceRoot, conversationId, dataDir, a
     const body = entries.map(e => JSON.stringify(e)).join('\n') + '\n';
     for (const file of ['transcript.jsonl', 'transcript_full.jsonl']) appendFileSync(join(dir, file), body);
   }
-  const verify = CommandLine => receipt(conversationId, 'run_command', { CommandLine }, 'Command exited with code 0.\n');
+  const verify = (CommandLine, content = 'Command exited with code 0.\n') => receipt(conversationId, 'run_command', { CommandLine, Cwd: workspaceRoot }, content);
   const fileFor = slice => {
     const scope = slice.writeScopes[0].replace(/\/\*\*$/, '/');
     return join(workspaceRoot, scope, /\.[a-z]+$/i.test(scope) ? '' : 'index.mjs');
@@ -77,7 +77,7 @@ export function createBlueprintProof({ workspaceRoot, conversationId, dataDir, a
     }
     receipt(id, 'post_message', { text: `TG-REVIEW ${digest} PASS 0/0/0\n已逐项核对导出值与写入范围，无遗漏。` }, 'Posted message.');
   }
-  function accept(sliceId) {
+  function accept(sliceId, verifyOutput) {
     const bp = current();
     const { slice } = findBlueprintSlice(bp, sliceId);
     const repair = bp.runtime.attempts.find(a => a.sliceId === sliceId && a.mode === 'repair' && a.status === 'reserved');
@@ -96,7 +96,7 @@ export function createBlueprintProof({ workspaceRoot, conversationId, dataDir, a
     receipt(member(writer), 'write_file', { Path }, 'Wrote file.', actualModel);
     advance({ sliceId, status: 'in_review' });
     review(current().runtime.sliceEvidence[sliceId].outputDigest, [slice]);
-    verify(slice.verifyCmd);
+    verify(slice.verifyCmd, verifyOutput);
     advance({ sliceId, status: 'accepted' });
   }
   function land(phaseId) {
@@ -111,5 +111,5 @@ export function createBlueprintProof({ workspaceRoot, conversationId, dataDir, a
     advance({ phaseId, stage: 'verify' });
     return advance({ phaseId, stage: 'land' });
   }
-  return { advance, accept, land, opts };
+  return { advance, accept, land, opts, review, verify };
 }

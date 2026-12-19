@@ -39,6 +39,7 @@ export function onlyInspection(command) {
   if (typeof command !== 'string' || !command.trim()) return true;
   return command.split(/\s*&&\s*/).every(part => {
     const text = part.trim().replace(/^&\s*/, '');
+    if (/(?:^|\s)(?:test-plan|test-report|test:first|test:profile|--list)(?:\s|$)/i.test(text)) return true;
     const first = /^(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(text);
     if (!first) return true;
     const exe = (first[1] || first[2] || first[3]).split(/[\\/]/).at(-1).replace(/\.(exe|cmd|bat)$/i, '').toLowerCase();
@@ -225,11 +226,14 @@ function evaluateOne(req, ctx, reports, budget) {
   const terminal = latest.filter(r => r.started !== true);
   if (terminal.length !== 1 || latest.length > 2) return item;
   const receipt = terminal[0];
-  if ((latest.length === 2 && !receipt.taskId) || !isTime(receipt.completedAt) || receipt.completedAt < receipt.at ||
-      typeof receipt.cwd !== 'string' || !isAbsolute(receipt.cwd) || relative(workspaceRoot, receipt.cwd)) return item;
+  if ((latest.length === 2 && !receipt.taskId) || !isTime(receipt.completedAt) || receipt.completedAt < receipt.at) return item;
+  if (typeof receipt.cwd !== 'string' || !isAbsolute(receipt.cwd) || relative(workspaceRoot, receipt.cwd)) {
+    return { ...item, reason: '工作目录须显式指定为工作区绝对根目录；无 Cwd 时用 fast_run_checks 的 cwd 和 full 输出' };
+  }
   if (!isDigest(receipt.reportDigest)) {
     if (receipt.skipped === true) item.status = item.rawStatus = 'skipped';
     else if (receipt.passed === false) item.status = item.rawStatus = 'failed';
+    else item.reason = '对应命令的完整输出缺少唯一有效的 TG-ACCEPTANCE-V1 报告摘要';
     return item;
   }
   if (req.scope === 'production' && !authorized(req, ctx, receipt)) return { ...item, status: 'unauthorized' };
@@ -287,7 +291,7 @@ export function evaluateAcceptanceRequirements(bp, options = {}) {
       return dep?.status !== 'passed' || dep.evidence.completedAt > item.evidence.startedAt;
     })) item.status = 'blocked';
     results.set(req.id, item);
-    if (item.status !== 'passed') gaps.push(`验收要求 ${req.id}：${GAP[item.status]}${item.disposition ? `（处置：${GAP[item.disposition]}）` : ''}`);
+    if (item.status !== 'passed') gaps.push(`验收要求 ${req.id}：${item.reason || GAP[item.status]}${item.disposition ? `（处置：${GAP[item.disposition]}）` : ''}`);
   }
   return { ok: !gaps.length, items: [...results.values()], gaps };
 }

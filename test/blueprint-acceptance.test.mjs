@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { collectBlueprintReceipts } from '../src/core/blueprint-evidence.mjs';
 import {
   acceptanceReceiptFields, evaluateAcceptanceRequirements, validateAcceptanceRequirements
 } from '../src/core/blueprint-acceptance.mjs';
@@ -98,6 +99,63 @@ test('命令成功、正文引用或多重标记不等于实测报告；只采�
   assert.equal(evaluate({ receipts: [{ ...result, completedAt: 14000 }, bad] }).ok, false);
   assert.equal(evaluate({ receipts: [result, { ...result, passed: false }] }).ok, false);
   assert.equal(evaluate({ receipts: [result, bad, run(undefined, { at: 15000 }).result] }).ok, true);
+});
+
+// AG 脱敏样本：同批两份不同报告，宿主只在整批外层记录完成时间。
+function batchSample(t) {
+  const reqs = ['docs', 'live'].map((key, i) => requirement({ id: `R${i + 3}`, command: `node verify.mjs ${key}`,
+    reportPath: `reports/${key}.json`, cases: [spec(key)] }));
+  const { ctx, run, evaluate } = setup(t, ...reqs);
+  const cwd = ctx.workspaceRoot;
+  const commands = reqs.map(({ id: name, command }) => ({ name, command, cwd }));
+  const markers = reqs.map(r => `TG-ACCEPTANCE-V1 ${run(r).result.reportDigest}`);
+  const sections = commands.map(({ name, command }, i) => `## [PASS] ${name} (38ms)\n$ ${command}\nREPORT_WRITTEN ${reqs[i].reportPath}\n${markers[i]}`);
+  const content = `Created At: 1970-01-01T00:00:10Z\nCompleted At: 1970-01-01T00:00:11Z\nChecks: 2/2 passed (wall: 69ms)\n\n${sections.join('\n\n')}`;
+  const call = { name: 'mcp_agy-fast_fast_run_checks', args: { cwd, commands, outputMode: 'full' } };
+  const request = { type: 'PLANNER_RESPONSE', created_at: new Date(10000).toISOString(), tool_calls: [call] };
+  const replay = (result = {}, more = []) => collectBlueprintReceipts([request,
+    { type: 'GENERIC', status: 'DONE', created_at: new Date(11000).toISOString(), content, ...result }, ...more], cwd);
+  return { replay, check: (result, more) => evaluate({ receipts: replay(result, more) }), commands, content, markers, request, sections };
+}
+
+test('AG 批量验收：按子命令绑定独占摘要，支持换序、换行和显式批次目录', t => {
+  const { check, content, commands, sections } = batchSample(t);
+  assert.equal(check().ok, true);
+  delete commands[1].cwd;
+  const swapped = content.slice(0, content.indexOf('##')) + [...sections].reverse().join('\n\n');
+  assert.equal(check({ content: swapped.replaceAll('\n', '\r\n') }).ok, true);
+  commands[1].cwd = join(commands[0].cwd, 'other');
+  assert.match(check().gaps.join(), /R4.*工作目录/);
+});
+
+test('AG 批量验收：错配、重复、缺项、截断、失败或只有整批摘要均不得放行', t => {
+  const { check, content, markers: [a, b], request } = batchSample(t);
+  for (const result of [{ truncated_fields: ['content'] }, { status: 'FAILED' }, ...[
+    content.replace(a, 'TG-ACCEPTANCE-V1 bad'),
+    content.replace(a, a + '\n' + a), content.replace(a, '').replace(b, a + '\n' + b),
+    content.replace('2/2', '1/2'), content.replace('[PASS]', '[FAIL]'), content.replace('[PASS]', '[SKIP]'),
+    content.replace('R4 (', 'R3 ('), content.replace('$ node verify.mjs docs', '$ node verify.mjs other'),
+    content.replace('$ node verify.mjs docs\n', ''), content.replace(a, '').replace('##', a + '\n##'),
+    content.replace(a, 'placeholder').replace(b, a).replace('placeholder', b)
+  ].map(content => ({ content }))]) assert.equal(check(result).ok, false, JSON.stringify(result));
+  const missing = check({ content: content.replace(a, '') });
+  assert.match(missing.gaps.join(), /R3.*摘要/);
+  assert.equal(missing.items[1].status, 'passed');
+  const wrapped = { name: 'call_mcp_tool', args: { ToolName: 'run_checks', Arguments: JSON.stringify(request.tool_calls[0].args) } };
+  const retry = { ...request, created_at: new Date(12000).toISOString(), tool_calls: [wrapped] };
+  assert.equal(check({}, [retry]).ok, false);
+});
+
+test('结构化批量验收：只读对应成功行的输出，拒绝冲突与冒用外层标记', t => {
+  const { check, commands, markers, content } = batchSample(t);
+  const results = commands.map((spec, i) => ({ ...spec, ok: true, exitCode: 0, stdout: markers[i] }));
+  const run = (patch, text = 'OK') => check({ content: text, structuredContent: { results: [{ ...results[0], ...patch }, results[1]] } });
+  assert.equal(run({}).ok, true);
+  for (const patch of [{ command: 'node other.mjs' }, { timedOut: true }, { exitCode: 1 }, { truncated: true },
+    { cwd: join(commands[0].cwd, 'other') }, { stdout: markers[1] }, { stdout: undefined, reportDigest: markers[0].split(' ')[1] }]) {
+    assert.equal(run(patch).ok, false);
+  }
+  assert.equal(run({ stdout: markers[1] }, content).ok, false);
 });
 
 test('后台启动不是终态，重名同秒且有失败回执时不可挑选成功项', t => {

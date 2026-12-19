@@ -72,6 +72,39 @@ for (const [name, change] of Object.entries({
   assert.equal(evaluateBlueprintEvidence(input).ok, false);
 });
 
+test('阶段验证一次给全缺口：快照前两条文件审计不被全仓审计替代，共用的回归只列一次', () => {
+  const s = sample();
+  const slices = s.phase.stages.build.waves[0].slices;
+  const runs = s.members[0].receipts;
+  for (const slice of slices) {
+    slice.verifyCmd = 'node audit.mjs --files ' + slice.writeScopes[0];
+    runs.push({ ...runs[0], command: slice.verifyCmd, at: 9 });
+  }
+  runs.push({ ...runs[0], command: 'node audit.mjs --git-diff' });
+  const check = () => evaluateBlueprintEvidence(s);
+  const proof = check();
+  assert.equal(proof.code, 'EVIDENCE_INCOMPLETE');
+  for (const slice of slices) {
+    const line = proof.message.split('\n').find(line => line.includes(slice.id) && line.includes(slice.verifyCmd));
+    assert.match(line || '', /快照前/);
+    runs.push({ ...runs[0], command: slice.verifyCmd });
+  }
+  assert.equal(check().ok, true);
+  runs.push({ ...runs[0], at: 18, started: true, passed: false });
+  assert.match(check().message, /阶段回归.*仅启动/);
+  runs.at(-1).started = false;
+  assert.match(check().message, /阶段回归.*失败/);
+  Object.assign(runs.at(-1), { passed: true, cwd: 'other' });
+  assert.match(check().message, /工作目录/);
+  runs.at(-1).cwd = workspaceRoot;
+  runs.at(-1).skipped = true;
+  slices[0].verifyCmd = command;
+  assert.match(check().message, /s0.*阶段回归.*跳过/);
+  assert.equal(check().message.split(command).length, 2);
+  slices[0].verifyCmd = 'node missing.mjs';
+  assert.match(check().message, /s0.*未找到.*node missing.mjs/);
+});
+
 test('允许按范围取证，发现行号缺口、总长变化或回执未完成不能放行', () => {
   const s = sample();
   const receipts = s.members[3].receipts;

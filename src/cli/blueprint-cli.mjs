@@ -20,6 +20,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-redact.mjs';
 import { decodeUtf8Text } from '../core/text-file-encoding.mjs';
+import { verificationDiagnostic } from './verification-cli.mjs';
 import { REVIEW_GUIDANCE } from '../core/engineering-review.mjs';
 import { checkBlueprintDelivery, checkSliceDelivery } from '../core/blueprint-evidence.mjs';
 import {
@@ -75,6 +76,7 @@ const BOOL_FLAGS = new Set([
 
 const VALUE_FLAGS = new Set([
   'workspace',
+  'paths',
   'file',
   'kind',
   'title',
@@ -289,7 +291,7 @@ function outputBlueprint(payload, exitCode, { compact = false, outcome = '', tex
 function printUsage() {
   process.stdout.write([
     '天工（TianGong）依赖驱动工程施工蓝图 CLI（v3 / v1、v2 只读迁移）',
-    '用法：node dist/blueprint-cli.mjs <init|validate|approve|migrate|revise|pause|resume|reassign|grant-repair|confirm|resource|invalidate|advance|check-scope|check-acceptance|status|render-board|close> [选项]',
+    '用法：node dist/blueprint-cli.mjs <init|validate|approve|migrate|revise|pause|resume|reassign|grant-repair|confirm|resource|invalidate|advance|check-scope|check-acceptance|test-plan|test-report|status|render-board|close> [选项]',
     '',
     '常用选项：',
     '  --workspace <路径>          项目根目录（默认当前目录）',
@@ -301,6 +303,8 @@ function printUsage() {
     '  --phase <ID>                advance / check-scope 指定阶段 ID（v2 切片推进自动按全图定位）',
     '  --stage <freeze|build|review|verify|land>  advance 要推进的阶段门',
     '  --slice <ID>                advance / grant-repair / confirm / invalidate 指定切片 ID',
+    '  test-plan [--paths <相对路径逗号列表或 JSON 数组>] [--file <耗时 JSON>]  只读分析变更关联、分级及专项测试',
+    '  test-report --file <工作区相对路径>  核对既有测试报告及慢用例，不签发凭据',
     '  check-acceptance --slice <ID>  只读核对待审切片的写入归属、复核、终审及机检，暂停期间也可用',
     '  revise --dry-run --file <JSON>  暂停后用 changes 中的 sliceId、verifyCmd 批量替换未验收切片的无效查询，应用前须根会话用户批准',
     '  --status <pending|in_progress|in_review|accepted|blocked|completed|skipped> 目标状态',
@@ -379,6 +383,10 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
   try {
     if (process.env.ANTIGRAVITY_CONVERSATION_ID && conversationId !== process.env.ANTIGRAVITY_CONVERSATION_ID &&
         !['status','validate','check-scope'].includes(command)) throw new CliUsageError('禁止代其他会话修改工程');
+    if (command === 'test-plan' || command === 'test-report') {
+      const { data, lines } = verificationDiagnostic(command, workspaceRoot, flags);
+      return emitBlueprintOutput({ command, ...data }, data.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, { compact, textLines: lines });
+    }
     if (command === 'revise') {
       const revision = await readBlueprintInputFromFlags(flags);
       const res = reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, dataDir, appDataDir, revision, dryRun: Boolean(flags['dry-run']) });
@@ -708,7 +716,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         const review = result.review;
         const lines = review ? [result.summary, `当前快照：${review.digest}`, REVIEW_GUIDANCE,
           ...review.required.map(name => `${review.deleted.includes(name) ? '读删除补丁' : '必读'}：${name}`),
-          ...(result.verifyCmd ? [`${result.requiresCommandRevision ? '待修订的查询命令（不要重跑）' : '快照后主规划机检'}：${result.verifyCmd}`] : [])] : [];
+          ...(result.reusedFrom ? ['已重放主规划机检，原验收切片：' + result.reusedFrom] : result.verifyCmd ? [`${result.requiresCommandRevision ? '待修订的查询命令（不要重跑）' : '快照后主规划机检'}：${result.verifyCmd}`] : [])] : [];
         if (result.ok) lines.push('预检通过，尚未验收；实际放行时重新核实。');
         else lines.push(...(result.issues || [result.message]).map(issue => `! ${issue}`));
         return emitBlueprintOutput({ command, sliceId: found.slice.id, preflight: true, ...result },
@@ -721,6 +729,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         {dataDir,appDataDir,now:Date.now(),match:matchPathToScopes});
       const checks = result.checks || result.acceptance?.items || [];
       const lines = checks.map(x => x.id + '：' + x.status + '（原始 ' + x.rawStatus + '）' + (x.evidence ? ' ' + x.evidence.reportDigest : ''));
+      if (result.reused?.length) lines.push('已重放主规划机检：' + result.reused.join('、'));
       return emitBlueprintOutput({command,scope:flags.scope || 'local',candidateDigest:phase.checkpoint?.digest, ...result},
         result.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, {compact,textLines:[result.message || '当前候选核实通过',...lines]});
     }
@@ -767,7 +776,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       const publicSchedule = {
         ...(schedule.report ? { batch: schedule.batch.map(s => s.id), deferred: schedule.deferred,
           suggestions: schedule.suggestions, report: schedule.report, metrics, policy: schedule.policy,
-          recovery: schedule.recovery, review: schedule.review, experience: schedule.experience, reading: schedule.reading } : {}),
+          recovery: schedule.recovery, review: schedule.review, tests: schedule.tests, experience: schedule.experience, reading: schedule.reading } : {}),
         ready: schedule.ready.map(({ slice, ...rest }) => rest),
         inProgress: schedule.inProgress.map(({ slice, ...rest }) => rest),
         inReview: schedule.inReview.map(({ slice, ...rest }) => rest),

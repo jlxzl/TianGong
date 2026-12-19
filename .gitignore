@@ -3,6 +3,7 @@ dist/
 release/
 /references/
 coverage/
+/.test-profile/
 .tmp/
 *.log
 *.tmp

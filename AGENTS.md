@@ -35,7 +35,8 @@
 ## 常用命令与代码门禁
 
 - **构建**：`npm run build`（经 `esbuild` 输出自包含的 `dist/*.mjs`；插件最终分发包零 `node_modules` 运行依赖）
-- **日常验证**用 `npm run test:quick`，覆盖记忆、钩子、MCP 和界面等核心路径。
+- **日常首轮**用 `npm run test:first`，可追加 `-- src/core/number-format.mjs` 等变更路径。优先直接关联，按本机历史估算，含选测、构建和启动目标 30 秒。首轮不是验收，按待补清单继续关联或全量。`npm run test:profile` 查看最近耗时、趋势和慢项，Node 24+ 默认运行记录保存在忽略的 `.test-profile/`，不纳入分发。
+- **快速回归**用 `npm run test:quick`，覆盖记忆、钩子、MCP 和界面等核心路径。
 - **关联验证**用 `npm run test:related`，默认读取相对 HEAD 的工作区变动和未跟踪文件。可用 `npm run test:related -- src/core/number-format.mjs` 指定一个或多个文件，覆盖自动选择范围。加 `--list` 可预览，例如 `npm run test:related -- --list`，不构建也不跑测试。
   - 关联验证沿本地导入关系反查，并补充产物和界面的映射。无改动时跑快速回归，遇到全局配置变动、删除、无法解析或没有映射的文件时回退全量。动态加载可能无法完整推断。
   - 单个文件可用 `npm run test:related -- test/core.test.mjs`。快速及关联验证会刷新 AG 产物。

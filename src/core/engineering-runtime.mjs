@@ -3,7 +3,7 @@ import { readLatestGeneration, readQuotaSamples } from './antigravity-db.mjs';
 import { getPluginDataDir, loadSettings } from './settings.mjs';
 import { resolveEffectiveSettings } from './project-policy.mjs';
 import { computeBlueprintHash, getBlueprintSchedule, matchPathToScopes } from './blueprint.mjs';
-import { readIncrementalReview } from './blueprint-evidence.mjs';
+import { readIncrementalReview, readVerificationRuns } from './blueprint-evidence.mjs';
 import { readEngineeringExperience } from './engineering-experience.mjs';
 import { observeEngineeringRecovery, readEngineeringRecovery } from './engineering-recovery.mjs';
 import { readingWindow } from './engineering-brief.mjs';
@@ -28,6 +28,8 @@ export function dispatchInputs(bp, ctx = {}) {
 
 export function liveSchedule(bp, ctx, { observe = false, review = false, inspectRecovery = true } = {}) {
   const inputs = dispatchInputs(bp, ctx);
+  const runs = inputs && (review || bp.verification?.length) && readVerificationRuns(bp, { ...ctx, includeWorkers: review });
+  if (runs) inputs.testRuns = runs;
   let schedule = getBlueprintSchedule(bp, inputs);
   if (!inputs || !schedule.report) return schedule;
   const options = { ...ctx, dataDir: getPluginDataDir(ctx.dataDir), now: inputs.now };
@@ -42,6 +44,10 @@ export function liveSchedule(bp, ctx, { observe = false, review = false, inspect
   }
   if (review && bp.approvalHash && bp.approvalHash === computeBlueprintHash(bp)) {
     schedule.review = readIncrementalReview(bp, { ...options, match: matchPathToScopes });
+  }
+  if (runs) {
+    schedule.tests = runs.items;
+    schedule.report.lines.push(...runs.lines.slice(0, 8));
   }
   schedule.experience = inputs.experience?.lines || [];
   schedule.reading = readingWindow(bp, schedule, schedule.activePhaseIds[0]);

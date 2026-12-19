@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { deletionPatchReader } from './blueprint-snapshot.mjs';
 import { displayName } from './engineering-review.mjs';
 import { requirePlainPath } from './secret-scan.mjs';
-import { rawResultBody, commandExitCode, commandSkipped } from './tool-result.mjs';
+import { taskBody, testOutcome } from './verification-tasks.mjs';
+import { rawResultBody, commandExitCode } from './tool-result.mjs';
 import { acceptanceReceiptFields } from './blueprint-acceptance.mjs';
 
 // 只在同一次取证中保留对原始宿主步骤的引用。不能向状态文件、CLI 或日志复制源码、补丁及绝对路径。
@@ -87,7 +88,7 @@ function savedOutput(r, meta, reads) {
   // 只访问由可信会话目录与步骤号确定的宿主原件，不按输出中的 URL 打开文件。
   const file = join(memberDir, 'steps', String(step), 'output.txt');
   const text = fileText(file);
-  if (!checkOutput(meta, file, text) || commandExitCode(text) !== 0) return { error: '退出码、路径或截断预览与落盘原件不符' };
+  if (!checkOutput(meta, file, text) || commandExitCode(meta.entry.hostEnvelope ? taskBody(text) : text) !== 0) return { error: '退出码、路径或截断预览与落盘原件不符' };
   const parts = reads.filter(x => x.meta.step > step && x.r.at >= r.completedAt && samePath(file, x.meta.args.Path)).map(x => x.meta);
   const gap = coverage(text, parts);
   return gap ? { error: `output.txt ${gap}` } : { text };
@@ -108,8 +109,8 @@ export function verificationReceipts(member, commands, checkpoint) {
     try {
       const { text, error } = savedOutput(r, info, reads);
       if (error) return gap(error);
-      const skipped = commandSkipped(text);
-      return { ...r, ...acceptanceReceiptFields(text), passed: !skipped, skipped };
+      const outcome = testOutcome(text);
+      return { ...r, ...acceptanceReceiptFields(text), passed: !outcome.skipped, ...outcome };
     } catch { return gap('缺少可核实的本会话输出原件'); }
   });
 }

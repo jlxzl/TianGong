@@ -40,7 +40,9 @@ disable-slash-command: true
 - **顶层字段**：多人实施声明 `version: 3`、`kind: engineering`、`orchestration: swarm | hybrid | subagent`、`routingReason` 与 `acceptanceVersion: 1`。纯只读调研声明 `kind: research`，不使用 v3 工程验收协议。
 - 计划同时登记 `charterFiles` 与 `readingPlan`，例如 `[{"file":"总纲.md","required":true},{"file":"设计.md","targets":["P2","S3"],"section":"§4"}]`。用户指定的全文、仓库与宿主规范始终优先，主规划只查断点、依赖和验收，局部实现交成员按需读。
 - 原始 `acceptanceCriteria` 不删减。每个锚点至少对应一个 `requirements` 项，例如 `{"id":"R1","criterionIndex":0,"source":"规范 §1","phaseId":"P1","sliceId":"S1","scope":"local","kind":"test","environment":"isolated","command":"node verify.mjs","reportPath":"reports/result.json","cases":[{"id":"T1","assertions":["readback"]}]}`。单列生产授权，不能挪用本地结果。
-- 阶段快照建立后，由主规划在工作区根目录以显式绝对 Cwd 执行批准入口。项目报告为 UTF-8 JSON，须包含 version:1、scope、kind、environment、startedAt/completedAt（毫秒）、cases（id、status、assertions 列表，断言含 id 和 status）。命令输出一行 `TG-ACCEPTANCE-V1 <报告原始字节 SHA256>`。以 `check-acceptance --phase <ID> --scope local` 核实；缺报告、缺样本、跳过及过期均不能写通过。不能由模型编造报告。需要签认时请用户单独发送“验收签认 要求编号 候选摘要 报告摘要”。
+- 阶段审查快照建立后，主规划按批准原文核对本阶段所有切片的 `verifyCmd`、`land.regressionCmd` 与当前范围 `requirements[].command`。除预检明确可复用的回执，均在阶段快照后执行；完全相同的命令只跑一次。不能用全仓检查替代指定文件检查，也不能改写路径后覆盖同一份报告。
+- 验收命令显式指定工作区根目录的绝对 `Cwd`。原生 `run_command` 无该参数时用 `fast_run_checks`，设 `cwd` 为绝对根目录、`outputMode` 为 `full`，每项用唯一 `name` 和批准的 `command`；有依赖或共享写入时分批顺序执行。保留逐项命令和完整输出，整批成功不代替单项证据。
+- 项目报告为 UTF-8 JSON，须包含 version:1、scope、kind、environment、startedAt/completedAt（毫秒）、cases（id、status、assertions 列表，断言含 id 和 status）。每个报告入口独占一行输出 `TG-ACCEPTANCE-V1 <报告原始字节 SHA256>`。以 `check-acceptance --phase <ID> --scope local` 核实；按缺口补跑，缺报告、缺样本、跳过及过期均不能写通过。不能由模型编造报告。需要签认时请用户单独发送“验收签认 要求编号 候选摘要 报告摘要”。
 
 ### 3. 确定性命令流
 - **初始化与体检**（写 JSON 到临时文件后导入；`phases.length >= 2` 时自动生成并联动 `.tiangong/relay-state.json`）：
@@ -65,6 +67,10 @@ disable-slash-command: true
   - 确需拆分或调整正式依赖时，用 `revise --dry-run --file <修订文件>`，输入 `{"base":"当前批准指纹","reason":"原因","changes":[{"sliceId":"S2","requires":["contract:api"]}]}`。展示差异，用户在当前根单独输入“批准调度修订 完整摘要”后才可去掉 `--dry-run` 应用。仍须满足所有未变前置。拆分时在变更项填 `split`（id、title、owner、inputs、writeScopes、requires、dependsOn、verifyCmd），只移交原写点子集，原片负责合流。
   - 最终按 `schedule.report` 区分已交回、已验收、阶段终审、验证与落地；有缺口时核对 `check-acceptance` 的原始结果与处置。不以效率指标或提交推断成功。
   - 旧图若仅查询状态，先用 `status --compact` 查全图缺项。交回全部写权、释放资源并 `pause` 后，以 `{"base":"当前批准指纹","reason":"替换无效机检","changes":[{"sliceId":"S1","verifyCmd":"npm test"}]}` 同批列全尚未验收的无效命令，使用各片真实可运行的验证入口。只预演 `revise --dry-run --file <修订文件>`，展示差异与签名；当前持棒根用户单独输入“批准调度修订 完整摘要”后按原文件应用，仍保持暂停。`resume` 后已交回目标重新执行 `in_review` 取新快照再派审，不重派实施，不替用户批准。
+- **验证预算与复用**（测试层级与模型档位无关）：
+  - 规划前用 `blueprint-cli test-plan --paths <拟改路径> --compact` 核对存量慢测和混合套件。L0 静态检查、L1 直接单测先反馈，L2 模块与契约检查交片，L3 合流回归、L4 发布全量、L5 大样本/性能/迁移/灾备专项分开。首轮含构建目标 30 秒，未覆盖项目必须列出并补齐；禁止用抽测、卫生检查或空成功代替业务验收。
+  - 纯本地、可复现的隔离测试才可在新蓝图顶层申请 `verification`，示例 `[{"command":"npm test","level":"L2","isolated":true,"expectedTests":42,"reads":["src/**","test/**","package.json"],"resources":["build:dist"],"environmentFiles":["package-lock.json"]}]`。用实际预期数，列全依赖和环境文件。先展示并等用户批准。依赖外部服务、环境不可核实或覆盖不同，不申请复用。重叠的业务断言应由同一批准入口输出完整测试统计和业务报告，不拆成多个重复跑全套的包装命令。
+  - 执行时显式给出工作区根绝对 `Cwd` 或批量工具的 `cwd`。先 `check-acceptance --slice <编号>` 或 `check-acceptance --phase <编号>`，核实 `reusedFrom` / `reused`，不借自检。`status` 的 `schedule.tests` 为计时观察；静默先查 `manage_task`，无终态不重复启动。独占资源或读写交叉时只做只读复核、规划，不能在同一工作树并发构建。用 `test-report --file <相对报告>` 查跳过、取消和慢项；它不能签发验收。
 - **切片流转与局部快照**：
   - 上游契约和只读输入核版本，不是下游写入责任。临时脚本不提供业务写入证明；使用原生编辑工具记录写入。仓外辅助脚本须路径明确、同成员创建执行并清理，不能借临时目录越界。
   - 交回后查 `status`。仅 `review.items[].mode=incremental` 可复用 `reusable` 的旧完整凭据，新独立成员仍须读完 `required` 并核对 `dependencies`，按当前快照回报。无旧证明、变更扩散、复核次数超限或需要终审时按 `full` 完整执行。

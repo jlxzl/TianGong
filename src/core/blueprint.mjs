@@ -40,6 +40,7 @@ import {
 } from './blueprint-graph.mjs';
 import { applyDispatchPolicy, resolvePlannedTiers } from './engineering-policy.mjs';
 import { engineeringReport, validateReadingPlan } from './engineering-brief.mjs';
+import { checkVerificationPolicy } from './verification-policy.mjs';
 import { onlyInspection, validCommand, validateAcceptanceRequirements } from './blueprint-acceptance.mjs';
 import { blueprintDegradeEvent } from './blueprint-degrade.mjs';
 import { appendEvent } from './events.mjs';
@@ -668,6 +669,7 @@ export function sanitizeBlueprint(raw) {
     goal: String(raw.goal || '').trim(),
     nonGoals: dedupeStrings(raw.nonGoals),
     acceptanceCriteria: dedupeStrings(raw.acceptanceCriteria),
+    ...(raw.verification !== undefined ? { verification: structuredClone(raw.verification) } : {}),
     ...(version === 3 ? { acceptanceVersion: raw.acceptanceVersion,
       requirements: Array.isArray(raw.requirements) ? structuredClone(raw.requirements) : [] } : {}),
     charterFiles: dedupeStrings(raw.charterFiles),
@@ -702,7 +704,7 @@ export function computeBlueprintHash(bp) {
   const v2 = isV2Blueprint(bp);
   const canonical = {
     ...(v2 ? { version: bp.version } : {}),
-    ...(bp.version === 3 ? { acceptanceVersion: bp.acceptanceVersion, requirements: bp.requirements } : {}),
+    ...(bp.version === 3 ? { acceptanceVersion: bp.acceptanceVersion, requirements: bp.requirements, verification: bp.verification } : {}),
     kind: bp.kind,
     ...(bp.orchestration ? {
       orchestration: bp.orchestration, routingReason: bp.routingReason,
@@ -798,7 +800,7 @@ export function validateBlueprint(rawBp, { preflight = false } = {}) {
 
   if (bp.version === 3) {
     if (bp.kind !== 'engineering' || requiresMigration(bp)) errors.push('v3 工程必须声明有效派工模式与验收协议版本 1');
-    errors.push(...validateReadingPlan(bp));
+    errors.push(...validateReadingPlan(bp), ...checkVerificationPolicy(bp));
     if (bp.acceptanceCriteria.length || bp.requirements.length) errors.push(...validateAcceptanceRequirements(bp));
   }
   if (!bp.goal) {
@@ -1726,7 +1728,8 @@ function initializeOwnedBlueprint(base, prevBp, write, { resolvedWorkspace, targ
   }
 
   base.confirmationReasons = validation.confirmationReasons;
-  if (validation.needsConfirmation || requireApproval) {
+  if (base.verification) base.confirmationReasons.push('核实隔离验证范围、环境清单、预期测试数与跨阶段复用权限');
+  if (base.verification || validation.needsConfirmation || requireApproval) {
     base.status = 'needs_confirmation';
     base.approvalHash = '';
   } else {

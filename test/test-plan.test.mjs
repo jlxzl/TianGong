@@ -6,7 +6,8 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { batches, gitChanges, planTests } from '../scripts/test-plan.mjs';
+import { batches, gitChanges, planTests, pools, workers } from '../scripts/test-plan.mjs';
+import { estimates, readHistory, report, saveProfile } from '../scripts/test-profile.mjs';
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'tg-plan-'));
@@ -38,6 +39,7 @@ test('首批失败仍执行第二批，两个进程均有预载，最终退出�
   const prefix = "import test from 'node:test'; import assert from 'node:assert/strict';";
   write('test/fresh-env-e2e.test.mjs', prefix + "test('first', () => { assert.ok(globalThis.preloaded); assert.fail('first-batch-error'); });");
   write('test/other.test.mjs', prefix + "test('second', () => { assert.ok(globalThis.preloaded); console.log('second-batch-done'); });");
+  write('test/w2b-replay.test.mjs', prefix + "test('heavy', () => assert.ok(globalThis.preloaded));");
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
   delete env.NODE_OPTIONS;
@@ -47,7 +49,12 @@ test('首批失败仍执行第二批，两个进程均有预载，最终退出�
   assert.match(result.stdout, /first-batch-error/);
   assert.match(result.stdout, /second-batch-done/);
   if (Number(process.versions.node.split('.')[0]) >= 24) {
-    assert.match(result.stdout, /合计 2 条，通过 1，失败 1/);
+    assert.match(result.stdout, /合计 3 条，通过 2，失败 1/);
+    const [profile] = readHistory(root);
+    assert.equal(profile.success, false);
+    assert.deepEqual(Object.keys(profile.files).sort(), ['test/fresh-env-e2e.test.mjs', 'test/other.test.mjs', 'test/w2b-replay.test.mjs']);
+    assert.deepEqual(profile.cases.map(item => item.name).sort(), ['first', 'heavy', 'second']);
+    for (const item of profile.cases) assert.ok(profile.files[item.file] >= item.ms && item.ms >= 0);
   }
 });
 
@@ -87,6 +94,99 @@ test('关联测试补足产物与 UI 入口，未知路径、删除文件和解�
   assert.deepEqual((await related(...paths)).files, all);
 });
 
+test('首轮在共享层保留直接命中，多路径不互相挤掉，剩余清单与关联全集无重无漏', async t => {
+  const { root, write, related } = fixture(t);
+  write('src/shared.mjs');
+  write('src/wrapper.mjs', "import './shared.mjs';");
+  write('test/z-direct.test.mjs', "import '../src/shared.mjs';");
+  for (let i = 0; i < 20; i++) write(`test/indirect-${i}.test.mjs`, "import '../src/wrapper.mjs';");
+  const paths = ['src\\shared.mjs', 'test/other.test.mjs'];
+  const { files, remaining, reason } = await planTests({ mode: 'first', root, paths });
+  assert.match(reason, /覆盖不足/);
+  assert.deepEqual(files.slice(0, 2), ['test/other.test.mjs', 'test/z-direct.test.mjs']);
+  assert.ok(files.length <= 8 && remaining.length > 0);
+  assert.deepEqual([...files, ...remaining].sort(), (await related(...paths)).files);
+  assert.deepEqual((await planTests({ mode: 'first', root, paths: ['test/other.test.mjs'] })).remaining, []);
+});
+
+test('产物间接命中优先测实际功能，独占计时成本独立计算', async t => {
+  const { root, write } = fixture(t);
+  write('src/hooks/dispatch.mjs');
+  write('test/hooks.test.mjs');
+  const plan = await planTests({ root, mode: 'first', paths: ['src/hooks/dispatch.mjs'] });
+  assert.deepEqual(plan.files, ['test/hooks.test.mjs']);
+  assert.deepEqual(plan.remaining, ['test/fresh-env-e2e.test.mjs']);
+});
+
+test('首轮回退保留已知路径并明确要求全量，删除、未知、全局配置、Git 缺失和解析失败不伪装成全绿', async t => {
+  const { root, write } = fixture(t);
+  for (const file of (await planTests({ mode: 'quick' })).files) write(file);
+  write('package.json', '{}');
+  write('missing-mapping.txt');
+  write('src/feature.mjs');
+  write('test/feature.test.mjs', "import '../src/feature.mjs';");
+  const all = (await planTests({ root })).files;
+  for (const path of ['missing-mapping.txt', 'package.json', 'src/deleted.mjs', null, 'broken']) {
+    if (path === 'broken') write('test/other.test.mjs', 'import (');
+    const paths = !path ? [] : path === 'broken' ? ['test/feature.test.mjs'] : [path, 'src/feature.mjs'];
+    const plan = await planTests({ mode: 'first', root, paths });
+    if (path) assert.ok(plan.files.includes('test/feature.test.mjs'));
+    assert.match(plan.reason, /需全量验证/);
+    assert.ok(plan.remaining.length > 0 && plan.files.length > 0);
+    assert.deepEqual(plan.files.concat(plan.remaining).sort(), all);
+  }
+});
+
+test('首轮使用有效历史避开超预算文件，只有单个慢目标时仍执行并预警', async t => {
+  const { root, write } = fixture(t);
+  write('src/a.mjs');
+  write('test/a.test.mjs', "import '../src/a.mjs';");
+  write('test/b.test.mjs', "import '../src/a.mjs';");
+  const row = { mode: 'first', count: 2, elapsedMs: 36_000, buildMs: 2_000, success: true,
+    files: { 'test/a.test.mjs': 33_000, 'test/b.test.mjs': 450 }, cases: [{ name: '耗时项', file: 'test/a.test.mjs', line: 12, ms: 30_000 }] };
+  saveProfile(row, root);
+  write('.test-profile/9999999999999-123.json', '{');
+  const history = readHistory(root);
+  assert.equal(history.length, 1);
+  assert.deepEqual((await planTests({ root, mode: 'first', paths: ['src/a.mjs'] })).files, ['test/b.test.mjs']);
+  const slow = await planTests({ root, mode: 'first', paths: ['test/a.test.mjs'] });
+  assert.deepEqual(slow.files, ['test/a.test.mjs']);
+  assert.match(slow.reason, /可能超预算/);
+  const text = report([row, { ...row, files: { 'test/a.test.mjs': 16_500 } }]);
+  for (const field of ['趋势', '超预算 6.00s', '构建 2.00s', '耗时项', '+100%']) assert.ok(text.includes(field));
+  assert.deepEqual(estimates([{ ...row, success: false }]), new Map());
+});
+
+test('全量从历史学习慢文件优先级，重任务限流且不遗漏普通文件和独占计时文件', async () => {
+  const { files } = await planTests();
+  const cost = estimates([90_000, 1_000, 100_000].map(ms => ({ success: true, files: { 'test/core.test.mjs': ms } })));
+  assert.equal(cost.get('test/core.test.mjs'), 90_000);
+  const [timing, regular] = batches(files, cost);
+  assert.equal(regular[0], 'test/core.test.mjs');
+  const queues = pools(regular);
+  assert.ok(queues[0].concurrency <= 4);
+  assert.ok(queues.reduce((n, queue) => n + queue.concurrency, 0) <= workers);
+  assert.deepEqual([...timing, ...queues.flatMap(queue => queue.files)].sort(), files);
+  if (workers > 1) {
+    assert.equal(queues[1].files[0], 'test/core.test.mjs');
+    const balanced = pools(regular, new Map(regular.map(file => [file, 1000])));
+    assert.ok(balanced[0].files.length > 7);
+    assert.deepEqual(balanced.flatMap(queue => queue.files).sort(), [...regular].sort());
+  }
+});
+
+test('首轮预览与画像命令只读，预览不触发构建、测试或历史生成', t => {
+  const { root } = fixture(t);
+  const script = fileURLToPath(new URL('../scripts/test.mjs', import.meta.url));
+  const invoke = (...args) => execFileSync(process.execPath, [script, ...args], { cwd: root, encoding: 'utf8' });
+  const preview = invoke('--first', '--list', 'test/other.test.mjs');
+  assert.match(preview, /首轮范围：\r?\ntest\/other\.test\.mjs/);
+  assert.match(preview, /待补验清单/);
+  assert.match(preview, /npm run build && npm test/);
+  assert.match(invoke('--profile'), /暂无测试耗时记录/);
+  assert.deepEqual(readdirSync(root), ['test']);
+});
+
 test('自动选测包括暂存、未暂存、删除和未跟踪文件，保留含空格和中文的文件名', async t => {
   const { root, write, related } = fixture(t);
   const git = (...args) => execFileSync('git', ['-c', 'core.hooksPath=disabled-hooks', ...args], {
@@ -99,6 +199,9 @@ test('自动选测包括暂存、未暂存、删除和未跟踪文件，保留�
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture');
   assert.deepEqual(gitChanges(root), []);
   assert.deepEqual((await related()).files, quick.files);
+  const first = await planTests({ root, mode: 'first' });
+  assert.ok(first.files.length > 0 && first.remaining.length > 0);
+  assert.deepEqual(first.files.concat(first.remaining).sort(), [...quick.files].sort());
   write('new file.mjs');
   git('add', 'new file.mjs');
   write('test/other.test.mjs', 'export {};');
