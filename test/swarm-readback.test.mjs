@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { collectBlueprintReceipts, evaluateSliceEvidence, evaluateBlueprintEvidence } from '../src/core/blueprint-evidence.mjs';
 import { matchPathToScopes } from '../src/core/blueprint.mjs';
+import { captureBlueprintSnapshot, captureScopedBlueprintSnapshot } from '../src/core/blueprint-snapshot.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const digest = hash('snapshot');
@@ -33,6 +34,7 @@ function fixture(t) {
   const old = 'deleted.cs', live = 'current.cs', path = join(ws, live);
   writeFileSync(join(ws, old), 'old data\n'.repeat(1400));
   git('add', '--', old); git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'baseline');
+  const baseHead = git('rev-parse', 'HEAD').trim();
   rmSync(join(ws, old));
   const source = '第一行数据\r\n' + 'x'.repeat(46057) + ' 后续内容\r\n末行\r\n';
   writeFileSync(path, source);
@@ -45,7 +47,7 @@ function fixture(t) {
   const read = ['read_file', { Path: output }, show(numbered(full))];
   const reads = pages(path, numbered(source), 46070);
   const post = ['post_message', { text: `TG-REVIEW ${digest} PASS 0/0/0\n逐项核对删除和现存文件，无遗漏。` }, 'Posted.'];
-  function evaluate(calls, check = evaluateSliceEvidence) {
+  function evaluate(calls, check = evaluateSliceEvidence, snapshot = { ok: true, files: [live, old], deletedFiles: [old], digest, baseHead }) {
     const entries = calls.flatMap(([name, args, content, patch], i) => {
       const step = 62 + i * 2;
       return [{ type: 'PLANNER_RESPONSE', step_index: step - 1, created_at: new Date(step * 1000).toISOString(), tool_calls: [{ name, args }] },
@@ -61,13 +63,46 @@ function fixture(t) {
       { type: 'GENERIC', created_at: new Date(4000).toISOString(), status: 'DONE', content: 'Command exited with code 0.' }], ws);
     const member = (name, actions, tools) => ({ name, id: hash(name), idle: true, parent: 'root', models: ['core'], first: 61000, receipts: actions, tools });
     return check({ stage: 'review', root: 'root', workspaceRoot: ws, roles: { l1Core: 'core', codeReviewer: 'core' },
-      snapshot: { ok: true, files: [live, old], deletedFiles: [old], digest, frozenAt: 1 }, checkpoint: { digest, at: 5000 }, slice,
+      snapshot: { ...snapshot, frozenAt: 1 }, checkpoint: { digest: snapshot.digest, at: 5000 }, slice,
       phase: { stages: { build: { waves: [{ slices: [slice] }] }, review: {}, verify: {}, land: {} } }, match: matchPathToScopes,
       members: [member('eng', [...writer, { name: 'edit_file', passed: true, at: 4000, path: live }], ['edit_file','run_command']),
         member('reviewer', receipts, calls.map(c => c[0]))] });
   }
-  return { evaluate, request, read, reads, post, path, output, full };
+  return { evaluate, request, read, reads, post, path, output, full, git, ws, old, baseHead };
 }
+
+for (const [name, capture, check] of [
+  ['切片', captureScopedBlueprintSnapshot, evaluateSliceEvidence],
+  ['阶段', captureBlueprintSnapshot, evaluateBlueprintEvidence]
+]) test(`${name}删除补丁按冻结基线重放，暂存和提交不使原审查失效`, t => {
+  const { evaluate, request, read, reads, post, git, ws, old, baseHead } = fixture(t);
+  const take = () => capture(ws, { baseHead, scopes: ['*.cs'], match: matchPathToScopes });
+  const first = take();
+  assert.ok(first.ok, first.reason);
+  const verdict = [post[0], { text: post[1].text.replace(digest, first.digest) }, post[2]];
+  const calls = [request, ...reads, read, verdict];
+  const replay = snapshot => {
+    assert.ok(snapshot.ok, snapshot.reason);
+    assert.equal(snapshot.digest, first.digest);
+    assert.deepEqual(snapshot.deletedFiles, [old]);
+    const result = evaluate(calls, check, snapshot);
+    assert.ok(result.ok, result.message);
+  };
+  replay(first);
+  git('add', '--', old);
+  replay(take());
+  git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'delete');
+  assert.equal(git('diff', 'HEAD', '--', old), '');
+  const committed = take();
+  assert.notEqual(committed.head, baseHead);
+  replay(committed);
+  assert.equal(committed.baseHead, baseHead);
+  for (const wrong of [committed.head, 'HEAD', 'HEAD~1', '--cached', '(initial)']) {
+    assert.equal(evaluate(calls, check, { ...committed, baseHead: wrong }).ok, false, wrong);
+  }
+  writeFileSync(join(ws, old), 'restored\n');
+  assert.equal(evaluate(calls, check, committed).ok, false, '重新出现的文件不能沿用原删除补丁');
+});
 
 test('真实形态：同成员截断补丁读回和 UTF-8 字节续读可共同证明切片与阶段复核', t => {
   const { evaluate, request, read, reads, post, output, full } = fixture(t);

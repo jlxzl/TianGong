@@ -116,7 +116,7 @@ export function verificationReceipts(member, commands, checkpoint) {
 }
 
 // 仅使用当前成员、同版检查点之后且签发之前的回执；时间戳仅到秒，步骤序号也要同向。
-export function reviewReadbacks(member, checkpoint, report, root, targets, deleted, norm) {
+export function reviewReadbacks(member, checkpoint, report, root, targets, deleted, norm, baseHead) {
   const paths = [], gaps = [], verified = new Set();
   const end = details.get(report)?.step;
   if (!root || end == null) return { paths, gaps, verified };
@@ -149,7 +149,7 @@ export function reviewReadbacks(member, checkpoint, report, root, targets, delet
       if (!deleted.has(key) || !targets.has(key)) { gaps.push(`${prefix}：不是本次删除项`); continue; }
       const { text, error } = savedOutput(r, meta, reads);
       if (error) { gaps.push(`${prefix}：${error}`); continue; }
-      gitDiff ??= deletionPatchReader(root);
+      gitDiff ??= deletionPatchReader(root, baseHead);
       const patch = gitDiff(target, diff.fromHead);
       if (!/^deleted file mode /m.test(patch) || !/^\+\+\+ \/dev\/null\r?\n@@ /m.test(patch) ||
           newline(text) !== 'Command exited with code 0.\n\nCommand output:\n' + newline(patch)) {

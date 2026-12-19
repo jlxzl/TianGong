@@ -685,11 +685,11 @@ function resolveMemberIdentityMatcher(members, root, previousRoots = []) {
   return { coordinator, allCoordinators, allowedRoots, allowedRootHashes, created, owns };
 }
 
-function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRootHashes, checkpoint, digestId, changedSet, disallowedIds, disallowedNames, roles, deletedFiles = [], workspaceRoot }) {
+function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRootHashes, checkpoint, digestId, changedSet, disallowedIds, disallowedNames, roles, snapshot, workspaceRoot }) {
   const rootSet = allowedRoots || new Set([root]);
   const rootHashSet = allowedRootHashes || new Set([digest(root)]);
   const changedKeySet = new Set([...changedSet].map(normPathKey));
-  const deleted = new Set(deletedFiles.map(normPathKey));
+  const deleted = new Set((snapshot.deletedFiles || []).map(normPathKey));
   const reports = [], excluded = [], gaps = [];
   for (const m of members) {
     if (rootHashSet.has(m.id) || !rootSet.has(m.parent) || !m.idle) continue;
@@ -710,7 +710,7 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
       if (r.reviewRead && r.patches?.length && (r.completedAt ?? r.at) <= report.at) paths.push(...r.patches.map(normPathKey));
     }
     // 不合规的 PASS 不算证据。只能由此后新建的独立成员重新覆盖，不能抹去同版 FAIL。
-    const readback = reviewReadbacks(m, checkpoint, report, workspaceRoot, changedKeySet, deleted, normPathKey);
+    const readback = reviewReadbacks(m, checkpoint, report, workspaceRoot, changedKeySet, deleted, normPathKey, snapshot.baseHead);
     paths.push(...readback.paths);
     gaps.push(...readback.gaps.map(gap => `${displayName(m.name)}：${gap}`));
     const unsafe = unverifiedReviewTools(m, readback.verified);
@@ -943,7 +943,7 @@ export function evaluateSliceEvidence({
   if (!checkpoint || checkpoint.digest !== digestId) return missing(`切片 ${slice.id} 需要在当前局部快照重新开始独立审查`);
 
   const disallowedIds = new Set([...authors, ...repairers, ...allowedRootHashes]);
-  const context = { members, root, allowedRoots, allowedRootHashes, disallowedIds, disallowedNames, roles, workspaceRoot, deletedFiles: snapshot.deletedFiles };
+  const context = { members, root, allowedRoots, allowedRootHashes, disallowedIds, disallowedNames, roles, workspaceRoot, snapshot };
   const { reports, error, excluded, gaps } = collectVerifiedReviewReports({ ...context, checkpoint, digestId, changedSet: new Set(targetFiles) });
   if (error) issues.push(error);
 
@@ -1110,7 +1110,7 @@ export function evaluateBlueprintEvidence({
     allowedRootHashes,
     checkpoint,
     digestId: id,
-    changedSet: changed, deletedFiles: snapshot.deletedFiles,
+    changedSet: changed, snapshot,
     disallowedIds: new Set([...authors, ...allowedRootHashes]),
     disallowedNames,
     roles
@@ -1405,7 +1405,7 @@ function checkpointReview(bp, phase, slice, snapshot, checkpoint, stored, roles,
     const members = family.rows.map(row => readMember(row, getAntigravityRoot(options.appDataDir), bp.workspaceRoot));
     const { allowedRoots, allowedRootHashes } = resolveMemberIdentityMatcher(members, family.root, family.previousRoots);
     const blocked = bp.runtime.sliceEvidence[slice.id]?.repairAuthorized || [];
-    const context = { members, allowedRoots, allowedRootHashes, roles, workspaceRoot: bp.workspaceRoot, disallowedIds: new Set(blocked),
+    const context = { members, allowedRoots, allowedRootHashes, roles, snapshot, workspaceRoot: bp.workspaceRoot, disallowedIds: new Set(blocked),
       disallowedNames: new Set(blocked.map(name => name.toLowerCase())) };
     return verifiedPreviousReview(plan, context, phase.stages.review.strategy === 'dual' ? 2 : 1) ? previous : null;
   } catch { return null; }

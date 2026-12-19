@@ -50,12 +50,16 @@ function gitReader(root, deadline, { raw = false } = {}) {
 }
 
 // 仅为落盘补丁复算本仓库的删除差异，不回放成员命令。多份补丁共用只读检查和时间预算。
-export function deletionPatchReader(root) {
+export function deletionPatchReader(root, baseHead) {
   const git = gitReader(root, Date.now() + 5000, { raw: true });
   return (file, fromHead) => {
     checkPath(file);
+    // 审查时的 HEAD 已随阶段冻结；提交后不能拿移动过的 HEAD 复算。无 HEAD 的命令仍只比较索引。
+    if (fromHead && (typeof baseHead !== 'string' || !OID.test(baseHead))) throw new Error('缺少有效的删除基线');
+    // 已提交删除后重新出现的未跟踪同名文件不会反映在 git diff 中。
+    if (assertManagedFile(root, join(root, file))) throw new Error('删除目标已重新出现');
     return git('--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-renames',
-      ...(fromHead ? ['HEAD'] : []), '--', file);
+      ...(fromHead ? [baseHead] : []), '--', file);
   };
 }
 
@@ -357,7 +361,7 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
     const scopedDigest = hash.digest('hex');
     const targets = new Set(scopedFiles);
     return {
-      ok: true, head: first.head,
+      ok: true, head: first.head, baseHead: baseHead || first.head,
       digest: scopedDigest,
       scopedDigest,
       files: first.relevantChanged, deletedFiles,
@@ -432,7 +436,7 @@ export function captureBlueprintSnapshot(workspaceRoot, { environment = '', comm
       }
     }
     const versions = Object.fromEntries(first.paths.map(([name], i) => [name, revisions[i]]));
-    return { ok: true, head: first.head, digest: hash.digest('hex'), files: first.files, deletedFiles, versions, lineCounts: Object.fromEntries(lineCounts) };
+    return { ok: true, head: first.head, baseHead: baseHead || first.head, digest: hash.digest('hex'), files: first.files, deletedFiles, versions, lineCounts: Object.fromEntries(lineCounts) };
   } catch {
     // 不回传异常正文：Git、系统错误和路径都可能夹带敏感输入。
     return { ok: false, reason: '无法取得完整、稳定的 Git 工作树证据，请重新核验' };
