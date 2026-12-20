@@ -30,7 +30,7 @@ disable-slash-command: true
 - **关键切片字段**：
   - `kind`：`freeze`（契约/基线冻结切片；涉前端改版时同步锁定项目设计真相源 `.tiangong/design-system.md` / `DESIGN.md` 与 `skills/ui-craft/SKILL.md` 场景 Preset）| `implementation`（默认）| `integration`（合流/集成）| `verification`（专项验证）；
   - `tier`：未指定时用 `auto`，初始化按结构风险与本项目已验收记录解析为 L1/L2，按批准结果和实时角色配表显式传模型；用户指定 L1/L2 则保留，绝不把 `auto` 当作模型名。
-  - `writeScopes`：互斥可写范围（同批及在途写写互斥）；
+  - `writeScopes`：互斥可写范围（同阶段内每个文件由唯一切片独占，公共装配/解决方案/配置文件严禁同时划入 Wave 0 与后续切片；跨阶段演进同一文件时后切片须显式声明 `landed:<前阶段>`）；
   - `inputs`：显式只读输入（与在途写范围构成读写互斥，纳入局部快照关联集）；
   - `producesContracts`：本切片 `accepted` 后冻结产出的契约 ID（全局唯一生产方）；
   - `dependsOn`：上游切片 ID（等价 `accepted:<sliceId>`）；
@@ -64,7 +64,7 @@ disable-slash-command: true
   - `schedule.recovery` 列出身份冲突、派工失败、成员异常和长期受阻的核查动作。只有同一请求的创建回执和直属身份都核实才自动补确认。原成员仍在途时保留写权，先推进其他独立项。
   - 预占即记录 `attempt` 与 `resources`；**切勿在派工前手动执行 `advance --slice <ID> --status in_progress`**（v2/v3 编排切片一律直接调用 `swarm.add` / `invoke_subagent` 由前置钩子原子预占）；拒绝或超时**绝不自动重派或释放**，先核实宿主成员与工作树再用 `confirm --attempt <ID> --status <confirmed|unconfirmed_timeout|aborted|retired>` 对账（仅历史遗留无 `attempt` 且宿主零成员的孤儿在途切片支持 `confirm --slice <ID> --status aborted` 安全回退）。
   - 首次规划就检查全部剩余阶段。`deferred` 是同批暂缓，`blocked` 是未解锁，`suggestions` 只供评估。按独立输入、互斥写点、验收和合流责任判断是否有收益，绝不为凑满并发清空依赖。`slice_split` 的 `revision` 是草案，先补齐 `needs`，核实验证参数真正覆盖该子集；`phase_wall` 只提示复查阶段依赖。
-  - 确需拆分或调整正式依赖时，用 `revise --dry-run --file <修订文件>`，输入 `{"base":"当前批准指纹","reason":"原因","changes":[{"sliceId":"S2","requires":["contract:api"]}]}`。展示差异，用户在当前根单独输入“批准调度修订 完整摘要”后才可去掉 `--dry-run` 应用。仍须满足所有未变前置。拆分时在变更项填 `split`（id、title、owner、inputs、writeScopes、requires、dependsOn、verifyCmd），只移交原写点子集，原片负责合流。
+  - 确需拆分或调整正式依赖/未开工切片范围时，用 `revise --dry-run --file <修订文件>`，输入 `{"base":"当前批准指纹","reason":"原因","changes":[{"sliceId":"S2","requires":["contract:api"],"writeScopes":["src/b/**"],"inputs":["src/a/**"]}]}`。展示差异，用户在当前根单独输入“批准调度修订 完整摘要”后才可去掉 `--dry-run` 应用。仍须满足所有未变前置。拆分时在变更项填 `split`（id、title、owner、inputs、writeScopes、requires、dependsOn、verifyCmd），只移交原写点子集，原片负责合流。
   - 最终按 `schedule.report` 区分已交回、已验收、阶段终审、验证与落地；有缺口时核对 `check-acceptance` 的原始结果与处置。不以效率指标或提交推断成功。
   - 旧图若仅查询状态，先用 `status --compact` 查全图缺项。交回全部写权、释放资源并 `pause` 后，以 `{"base":"当前批准指纹","reason":"替换无效机检","changes":[{"sliceId":"S1","verifyCmd":"npm test"}]}` 同批列全尚未验收的无效命令，使用各片真实可运行的验证入口。只预演 `revise --dry-run --file <修订文件>`，展示差异与签名；当前持棒根用户单独输入“批准调度修订 完整摘要”后按原文件应用，仍保持暂停。`resume` 后已交回目标重新执行 `in_review` 取新快照再派审，不重派实施，不替用户批准。
 - **验证预算与复用**（测试层级与模型档位无关）：

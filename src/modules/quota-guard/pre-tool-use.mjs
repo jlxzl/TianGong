@@ -32,7 +32,7 @@ import { readingForMember } from '../../core/engineering-brief.mjs';
 import { engineeringToolRestriction, currentEngineering } from './engineering-ownership.mjs';
 import { REVIEW_GUIDANCE } from '../../core/engineering-review.mjs';
 import { inspectBlueprintDelivery } from '../../core/blueprint.mjs';
-import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock, isDelegateHeader } from './blueprint-guard.mjs';
+import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock, findPausedBlueprintForMonitor, isDelegateHeader } from './blueprint-guard.mjs';
 import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
 import { evaluateRelayPreToolSpawnGate } from './relay-guard.mjs';
 import { evaluateRepoHygieneCommitGate } from './repo-hygiene-guard.mjs';
@@ -734,6 +734,35 @@ function handlePreToolUseGates(payload, effectiveCtx) {
 
   if (toolName === 'run_workflow') {
     return handleRunWorkflow(payload, args, effectiveCtx);
+  }
+
+  if (toolName === 'post_message') {
+    const msgText = [args.text, args.message, args.content, args.Text, args.Message, args.Content]
+      .find((v) => typeof v === 'string' && v.trim()) || '';
+    if (!/\[stall\]/i.test(msgText)) return {};
+    const { dataDir, appDataDir, now } = effectiveCtx;
+    const conversationId = String(payload.conversationId || '');
+    if (!conversationId) return {};
+    const hierarchy = getConversationHierarchy(conversationId, {
+      appDataDir,
+      resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
+    });
+    const pausedBp = findPausedBlueprintForMonitor(payload, effectiveCtx, hierarchy);
+    if (!pausedBp) return {};
+    const reason = [
+      `【天工暂停静默保护】当前工程蓝图（${pausedBp.id}）已由主规划者合规暂停（paused），正在等待用户人工决策。`,
+      '暂停期间无需向 @coordinator 发送 [stall] 提醒，避免重复唤醒高上下文主规划者；请静默等待蓝图 resume 复工或用户指令。'
+    ].join('\n');
+    appendEvent({
+      ts: now,
+      event: 'PreToolUse',
+      rule: 'monitor_paused_suppress',
+      action: 'deny',
+      conversationId,
+      target: `post_message([stall] -> ${pausedBp.id})`,
+      reason: `蓝图 ${pausedBp.id} 处于合规暂停态（paused），已静默拦截 monitor 的 [stall] 唤醒`
+    }, { dataDir });
+    return { decision: 'deny', reason };
   }
 
   if (COORDINATOR_WRITE_TOOLS.has(toolName)) {

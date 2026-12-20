@@ -496,7 +496,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
     if (command === 'pause' || command === 'resume') {
       const res = setBlueprintPaused({ workspaceRoot, blueprintPath, conversationId, paused: command === 'pause', dataDir });
       return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR,
-        { compact, textLines: [res.ok ? (res.paused ? '暂停新派工' : '恢复前请对账在途成员') : res.message] });
+        { compact, textLines: [res.ok ? (res.paused ? '暂停新派工（暂停期间自动静默看门狗 [stall] 提醒，复工请执行 resume）' : '恢复前请对账在途成员') : res.message] });
     }
     if (command === 'init') {
       const input = await readBlueprintInputFromFlags(flags);
@@ -772,7 +772,8 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         textLines.push(`就绪切片（${schedule.ready.length}）：${schedule.ready.slice(0, 8).map((s) => `${s.id}[${s.phaseId}]->${s.owner}`).join('、')}`);
       }
       if (schedule.inProgress.length > 0 || schedule.inReview.length > 0) {
-        textLines.push(`执行态：在途 ${schedule.inProgress.length}（${schedule.inProgress.map((s) => s.id).join('、') || '-'}） | 待复核 ${schedule.inReview.length}（${schedule.inReview.map((s) => s.id).join('、') || '-'}）`);
+        const inRevText = schedule.inReview.map((s) => `${s.id}${bp.runtime?.sliceEvidence?.[s.id]?.invalidated ? '(已失效)' : ''}`).join('、') || '-';
+        textLines.push(`执行态：在途 ${schedule.inProgress.length}（${schedule.inProgress.map((s) => s.id).join('、') || '-'}） | 待复核 ${schedule.inReview.length}（${inRevText}）`);
       }
       if (schedule.blocked.length > 0) {
         const topBlocked = schedule.blocked.slice(0, 4).map((b) => `${b.id}(${(b.blockedBy || []).map((x) => x.reason).slice(0, 1).join('')})`).join('；');

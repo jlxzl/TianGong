@@ -36,6 +36,7 @@ import {
   collectBlueprintGraph,
   computeDownstreamInvalidation,
   evaluateBlueprintSchedule,
+  evaluateCondition,
   hasAcceptedSlice, hasLandedPhase, requiresMigration,
   isV2Blueprint,
   parseRequirementToken,
@@ -113,9 +114,59 @@ const MAX_RECOMMENDED_SLICES_PER_WAVE = 6;
 export function normalizeScopePath(rawPath) {
   let p = String(rawPath || '').trim().replace(/\\/g, '/');
   if (!p) return '';
-  p = p.replace(/^\.\/+/, '').replace(/\/+$/, '');
+  while (p.startsWith('./')) p = p.slice(2);
+  while (p.includes('/./')) p = p.replace(/\/\.\//g, '/');
+  p = p.replace(/\/+$/, '');
   if (p === '.' || p === '') return '.';
   return p;
+}
+
+function validateAndNormalizeScopeList(rawList, { allowEmpty = false, fieldName = 'writeScopes' } = {}) {
+  if (!Array.isArray(rawList)) return { ok: false, error: `${fieldName} 必须为字符串数组` };
+  if (!allowEmpty && rawList.length === 0) return { ok: false, error: `${fieldName} 必须为非空字符串数组` };
+  const normalized = [];
+  for (const item of rawList) {
+    if (typeof item !== 'string' || !item.trim() || item !== item.trim()) {
+      return { ok: false, error: `${fieldName} 含无效或带首尾空白的路径项` };
+    }
+    try {
+      requirePlanTarget(item, fieldName);
+    } catch (err) {
+      return { ok: false, error: err?.message || `${fieldName} 包含非法路径` };
+    }
+    const slashNorm = item.replace(/\\/g, '/');
+    if (isAbsolute(item) || /^[a-zA-Z]:[\\/]/.test(item) || slashNorm.startsWith('/')) {
+      return { ok: false, error: `${fieldName} 禁止绝对路径：${item}` };
+    }
+    if (slashNorm.split('/').includes('..')) {
+      return { ok: false, error: `${fieldName} 禁止父目录穿越（..）：${item}` };
+    }
+    const clean = normalizeScopePath(item);
+    const segs = clean.split('/').filter(Boolean);
+    if (!clean || clean === '.' || (segs.length > 0 && segs.every((s) => /^\*+$/.test(s)))) {
+      return { ok: false, error: `${fieldName} 禁止全仓通配模式：${item}` };
+    }
+    normalized.push(clean);
+  }
+  return { ok: true, scopes: dedupeStrings(normalized) };
+}
+
+function collectUnmetSlicePrerequisites(bp, phase, slice) {
+  const graph = collectBlueprintGraph(bp);
+  const unmet = [];
+  for (const depId of (slice.dependsOn || [])) {
+    const cond = evaluateCondition(bp, graph, `accepted:${depId}`);
+    if (!cond.satisfied) unmet.push(cond.target || depId);
+  }
+  const effectiveReqs = [
+    ...(slice.requires || []),
+    ...(slice.kind !== 'freeze' && Array.isArray(phase?.requires) ? phase.requires : [])
+  ];
+  for (const req of effectiveReqs) {
+    const cond = evaluateCondition(bp, graph, req);
+    if (!cond.satisfied) unmet.push(cond.target || req);
+  }
+  return dedupeStrings(unmet);
 }
 
 function isGlobPattern(str) {
@@ -1435,7 +1486,7 @@ export function renderExecutionBoardMarkdown(bp) {
       lines.push('- 正在实施/修复：' + schedule.inProgress.map(s => `${s.id} (${s.owner}, ${s.phaseId})`).join('；'));
     }
     if (schedule.inReview.length) {
-      lines.push('- 待独立审改/复核：' + schedule.inReview.map(s => `${s.id} (${s.phaseId})`).join('；'));
+      lines.push('- 待独立审改/复核：' + schedule.inReview.map(s => `${s.id}${bp.runtime?.sliceEvidence?.[s.id]?.invalidated ? '[已失效待重审]' : ''} (${s.phaseId})`).join('；'));
     }
     const blockedPreview = schedule.blocked.slice(0, 6);
     if (blockedPreview.length) {
@@ -1954,7 +2005,7 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
         if (ev) Object.assign(ev, { verifyCmd: slice.verifyCmd, verifyAt: 0, verifyPassed: false, receiptRef: '', reviewers: [], outputDigest: '' });
         continue;
       }
-      if (!only(change, ['sliceId', 'requires', 'dependsOn', 'split']) || touched.has(change.sliceId)) return fail('修订字段错误或重复修订同一切片');
+      if (!only(change, ['sliceId', 'requires', 'dependsOn', 'writeScopes', 'inputs', 'split']) || touched.has(change.sliceId)) return fail('修订字段错误或重复修订同一切片');
       const found = findBlueprintSlice(bp, change.sliceId);
       if (!found || found.slice.status !== 'pending' || found.slice.transfer || found.phase.checkpoint ||
           bp.runtime.attempts.some(a => a.sliceId === change.sliceId) || bp.runtime.sliceEvidence[change.sliceId] ||
@@ -1966,6 +2017,16 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
       for (const key of ['requires', 'dependsOn']) if (Object.hasOwn(change, key)) {
         if (!strings(change[key])) return fail('依赖必须为字符串数组');
         slice[key] = dedupeStrings(change[key]);
+      }
+      if (Object.hasOwn(change, 'writeScopes')) {
+        const checked = validateAndNormalizeScopeList(change.writeScopes, { allowEmpty: false, fieldName: 'writeScopes' });
+        if (!checked.ok) return fail(checked.error);
+        slice.writeScopes = checked.scopes;
+      }
+      if (Object.hasOwn(change, 'inputs')) {
+        const checked = validateAndNormalizeScopeList(change.inputs, { allowEmpty: true, fieldName: 'inputs' });
+        if (!checked.ok) return fail(checked.error);
+        slice.inputs = checked.scopes;
       }
       // 将阶段墙等价下沉到其余未开工切片；不改变冻结任务、其他成员和已开工定义。
       const released = (phase.requires || []).filter(t => t.startsWith('landed:') &&
@@ -2131,7 +2192,12 @@ export function grantSliceRepair({
       return { blueprint: null, meta: { ok: false, code: 'SLICE_NOT_FOUND', message: `未找到切片 "${safeSignalIdentifier(sliceId)}"` } };
     }
     const { phase, slice } = found;
-    if (!['in_review', 'accepted', 'completed'].includes(slice.status)) {
+    const sliceAttempts = (bp.runtime?.attempts || []).filter(a => a && a.sliceId === slice.id && ['implement', 'freeze', 'repair'].includes(a.mode));
+    const hasHandedBackInvalidated = slice.status === 'pending' &&
+      Boolean(bp.runtime?.sliceEvidence?.[slice.id]?.invalidated) &&
+      sliceAttempts.some(a => ['handed_back', 'retired'].includes(a.status)) &&
+      !sliceAttempts.some(a => ['reserved', 'confirmed', 'unconfirmed_timeout'].includes(a.status));
+    if (!['in_review', 'accepted', 'completed'].includes(slice.status) && !hasHandedBackInvalidated) {
       return { blueprint: null, meta: { ok: false, code: 'SLICE_NOT_HANDED_BACK', message: `切片 ${slice.id} 当前状态为 ${slice.status}，须先交回写权后才可授予修复权。` } };
     }
     // 检查与冲突在途切片互斥（写写、读写、资源）
@@ -2963,6 +3029,20 @@ export function advanceBlueprintStage({
         if (nextStatus === 'in_review') {
           let snapDigest = '';
           if (cur.orchestration) {
+            const wasInvalidated = Boolean(cur.runtime.sliceEvidence[foundSlice.id]?.invalidated);
+            if (wasInvalidated) {
+              const unmet = collectUnmetSlicePrerequisites(cur, targetPhase, foundSlice);
+              if (unmet.length > 0) {
+                return {
+                  blueprint: null,
+                  meta: {
+                    ok: false,
+                    code: 'UPSTREAM_UNSATISFIED',
+                    message: `切片 ${foundSlice.id} 因上游变更已失效，且前置依赖尚未重新满足（${unmet.join('、')}），暂不可重建审查快照。`
+                  }
+                };
+              }
+            }
             // 交回前先尝试从宿主回执为尚未确认的活跃可写租约自动补齐成员身份，避免空身份静默落入 handed_back 死锁
             for (const att of cur.runtime.attempts) {
               if (att.sliceId !== foundSlice.id || !['reserved', 'unconfirmed_timeout'].includes(att.status) ||
@@ -2993,7 +3073,7 @@ export function advanceBlueprintStage({
                 };
               }
             }
-            const cp = checkSliceDelivery(cur, targetPhase, foundSlice, 'checkpoint', { dataDir, appDataDir, match: matchPathToScopes, now });
+            const cp = checkSliceDelivery(cur, targetPhase, foundSlice, 'checkpoint', { dataDir, appDataDir, match: matchPathToScopes, now, forceRefresh: wasInvalidated });
             if (!cp.ok) return { blueprint: null, meta: cp };
             snapDigest = cp.scopedDigest;
             cur.runtime.sliceEvidence[foundSlice.id] = {
@@ -3024,6 +3104,29 @@ export function advanceBlueprintStage({
           foundSlice.status = 'in_review';
         } else if (nextStatus === 'accepted') {
           // accepted（切片独立审查与验收通过，释放下游依赖及契约）
+          if (cur.runtime?.sliceEvidence?.[foundSlice.id]?.invalidated) {
+            return {
+              blueprint: null,
+              meta: {
+                ok: false,
+                code: 'SLICE_INVALIDATED',
+                message: `切片 ${foundSlice.id} 因上游变更已失效，请待上游重新验收后通过 advance --slice ${foundSlice.id} --status in_review 重建快照并复核，或先通过 grant-repair 授修。`
+              }
+            };
+          }
+          if (cur.orchestration) {
+            const unmet = collectUnmetSlicePrerequisites(cur, targetPhase, foundSlice);
+            if (unmet.length > 0) {
+              return {
+                blueprint: null,
+                meta: {
+                  ok: false,
+                  code: 'UPSTREAM_UNSATISFIED',
+                  message: `切片 ${foundSlice.id} 存在未满足的前置依赖（${unmet.join('、')}），暂不可验收放行。`
+                }
+              };
+            }
+          }
           const proof = checkSliceDelivery(cur, targetPhase, foundSlice, 'accept', { dataDir, appDataDir, match: matchPathToScopes, now });
           if (!proof.ok) return { blueprint: null, meta: proof };
           const outDigest = proof.scopedDigest;

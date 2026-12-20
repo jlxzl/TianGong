@@ -183,15 +183,65 @@ function hashFile(path, before, buffer, deadline) {
 
 const WILDCARD_ALL_SCOPES = new Set(['.', '*', '**', './', './*']);
 
+function normalizeScopePattern(raw) {
+  let clean = String(raw || '').trim().replace(/\\/g, '/');
+  while (clean.startsWith('./')) clean = clean.slice(2);
+  while (clean.includes('/./')) clean = clean.replace(/\/\.\//g, '/');
+  clean = clean.replace(/\/+$/, '');
+  return clean;
+}
+
 function hasWildcardAllScope(list) {
   if (!Array.isArray(list)) return false;
   return list.some((raw) => {
-    const clean = String(raw || '').trim().replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/\/+$/, '');
-    return !clean || WILDCARD_ALL_SCOPES.has(clean);
+    const clean = normalizeScopePattern(raw);
+    if (!clean || WILDCARD_ALL_SCOPES.has(clean)) return true;
+    const parts = clean.split('/').filter(Boolean);
+    return parts.length > 0 && parts.every((seg) => /^\*+$/.test(seg));
   });
 }
 
-function buildScopedManifestSlice(m, match, allMatchers) {
+function literalScopePrefix(scope) {
+  const norm = normalizeScopePattern(scope);
+  if (!norm || norm === '.') return '';
+  const parts = norm.split('/');
+  const prefix = [];
+  for (const seg of parts) {
+    if (!seg || /[*?[\]{}]/.test(seg)) break;
+    prefix.push(seg);
+  }
+  return prefix.join('/');
+}
+
+/**
+ * 判定依赖锁文件是否与当前切片目录作用域相关：
+ * - 仓库根目录锁文件始终纳入；
+ * - 子目录锁文件仅当被本切片直接匹配、位于本切片任一相关文件的祖先目录、或位于本切片目录子树内时才纳入，
+ *   避免多语言 monorepo 中无关子项目的锁文件（如前端 pnpm-lock.yaml）误伤后端切片局部快照。
+ */
+function isLockRelevantToSlice(lockPath, allMatchers, relevantFiles, match) {
+  const slash = lockPath.lastIndexOf('/');
+  const lockDir = slash >= 0 ? lockPath.slice(0, slash) : '';
+  if (!lockDir) return true;
+  if (typeof match === 'function' && match(lockPath, allMatchers)) return true;
+  const lockLower = lockPath.toLowerCase();
+  const lockDirLower = lockDir.toLowerCase();
+  const dirPrefixLower = lockDirLower + '/';
+  if (relevantFiles.some((f) => {
+    const fl = String(f || '').toLowerCase();
+    return fl === lockLower || fl.startsWith(dirPrefixLower);
+  })) return true;
+  for (const raw of allMatchers) {
+    const prefixLower = literalScopePrefix(raw).toLowerCase();
+    if (!prefixLower) return true;
+    if (prefixLower === lockDirLower || prefixLower.startsWith(dirPrefixLower) || lockDirLower.startsWith(prefixLower + '/')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildScopedManifestSlice(m, match, allMatchers, { includeAllLocks = false } = {}) {
   const relevantChanged = [];
   const relevantEntries = [];
   const lockPaths = [];
@@ -208,8 +258,9 @@ function buildScopedManifestSlice(m, match, allMatchers) {
     }
   }
   const relevantTracked = m.tracked.filter((name) => match(name, allMatchers));
+  const relevantFiles = [...relevantChanged, ...relevantTracked];
   for (const [name, required] of m.paths) {
-    if (LOCK.test(name) && !RUNTIME.has(name)) {
+    if (LOCK.test(name) && !RUNTIME.has(name) && (includeAllLocks || isLockRelevantToSlice(name, allMatchers, relevantFiles, match))) {
       lockPaths.push([name, required]);
       const entry = m.entryByPath.get(name);
       if (entry) lockEntries.push(entry);
@@ -246,6 +297,7 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
   approvalHash = '',
   coverageRequirements = [],
   baseHead = '',
+  includeAllLocks = false,
   match
 } = {}) {
   try {
@@ -284,7 +336,7 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
     const deadline = Date.now() + 5000;
     const git = gitReader(root, deadline);
     const rawFirst = manifest(git, { collectTracked: true, baseHead });
-    const first = buildScopedManifestSlice(rawFirst, match, allMatchers);
+    const first = buildScopedManifestSlice(rawFirst, match, allMatchers, { includeAllLocks });
     if (first.paths.length > MAX_PATHS) throw new Error();
     for (const [name] of first.paths) checkPath(name);
 
@@ -326,7 +378,7 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
     }
 
     const rawSecond = manifest(git, { collectTracked: true, baseHead });
-    const second = buildScopedManifestSlice(rawSecond, match, allMatchers);
+    const second = buildScopedManifestSlice(rawSecond, match, allMatchers, { includeAllLocks });
     if (JSON.stringify([second.head, second.relevantEntries, second.lockEntries, second.relevantTracked]) !==
         JSON.stringify([first.head, first.relevantEntries, first.lockEntries, first.relevantTracked])) {
       throw new Error();
@@ -359,14 +411,26 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
       reviewVersions.set(name, entry ? createHash('sha256').update(JSON.stringify([rev, entry])).digest('hex') : rev);
     }
     const scopedDigest = hash.digest('hex');
+    const scopedContext = createHash('sha256').update(JSON.stringify([
+      baseHead || first.head,
+      approvalHash,
+      cleanScopes,
+      cleanInputs,
+      cleanContracts,
+      environment,
+      commands,
+      coverageRequirements
+    ])).digest('hex');
     const targets = new Set(scopedFiles);
     return {
       ok: true, head: first.head, baseHead: baseHead || first.head,
       digest: scopedDigest,
       scopedDigest,
+      scopedContext,
       files: first.relevantChanged, deletedFiles,
       scopedFiles,
       versions: Object.fromEntries(revisions.entries()),
+      layeredVersions: Object.fromEntries(reviewVersions.entries()),
       inputVersions: Object.fromEntries(inputVersions),
       review: {
         dependencies,

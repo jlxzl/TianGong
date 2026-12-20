@@ -94,7 +94,7 @@ export function engineeringReport(bp, schedule) {
   const { accepted, inReview, inProgress, ready, blocked, skipped, batch, suggestions } = schedule;
   const phases = bp.phases.length;
   const total = accepted.length + inReview.length + inProgress.length + ready.length + blocked.length + skipped.length;
-  const counts = { total, implemented: accepted.length + inReview.filter(x => x.status === 'in_review').length,
+  const counts = { total, implemented: accepted.length + inReview.filter(x => x.status === 'in_review' && !x.evidence?.invalidated).length,
     accepted: accepted.length, reviewed: 0, verified: 0, landed: 0, phases };
   const gaps = [], requirements = [], phaseStates = [];
   const legacy = requiresMigration(bp);

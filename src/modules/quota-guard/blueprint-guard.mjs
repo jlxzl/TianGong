@@ -1169,6 +1169,34 @@ export function evaluateCoordinatorWriteLock(payload, args, ctx, { getHierarchy 
 }
 
 /**
+ * 查找看门狗（monitor）所属根会话/工作区当前处于合规暂停态（paused）的工程蓝图，
+ * 用于暂停等待人工决策期间静默 [stall] 提醒，避免空耗高上下文主规划额度。
+ */
+export function findPausedBlueprintForMonitor(payload, ctx, hierarchy) {
+  if (!hierarchy?.self?.isMonitor) return null;
+  const { dataDir, now } = ctx || {};
+  const rootId = String(hierarchy.self?.rootConversationId || '').trim();
+  if (!rootId) return null;
+  const wsHint = resolveWorkspaceHintFromPayload(payload);
+  const bpPath = resolveBlueprintPath(rootId, {
+    workspaceRoot: wsHint,
+    workspacePaths: payload?.workspacePaths,
+    cwd: payload?.cwd,
+    dataDir,
+    now
+  });
+  if (!bpPath || !existsSync(bpPath)) return null;
+  const bp = readBlueprint(bpPath);
+  if (!bp || bp.kind !== 'engineering' || !bp.paused) return null;
+  if (['completed', 'abandoned', 'draft'].includes(bp.status)) return null;
+  const belongsToRoot =
+    bp.activeConversationId === rootId ||
+    (Array.isArray(bp.runtime?.previousRoots) && bp.runtime.previousRoots.includes(rootId));
+  if (!belongsToRoot) return null;
+  return bp;
+}
+
+/**
  * Stop 蓝图闭环门禁：当顶层主会话绑定了活跃工程蓝图且尚有未闭环门禁时，精准提醒 1 次（v2 覆盖所有活跃阶段）
  */
 export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
@@ -1254,7 +1282,8 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
     : `当前活跃阶段 ${phaseId}（${activePhase?.title || ''}）`;
 
   const outstanding = bp.phases.flatMap(p => p.stages.build.waves.flatMap(w => w.slices
-    .filter(s => ['in_review','blocked'].includes(s.status)).map(s => s.id + (s.status === 'blocked' ? ' 受阻' : ' 待复核'))));
+    .filter(s => ['in_review','blocked'].includes(s.status))
+    .map(s => s.id + (s.status === 'blocked' ? ' 受阻' : (bp.runtime?.sliceEvidence?.[s.id]?.invalidated ? ' 待重审(已失效)' : ' 待复核')))));
   const reason = [
     ...getBlueprintSchedule(bp).report.lines,
     ...(outstanding.length ? ['未决责任：' + outstanding.join('、')] : []),

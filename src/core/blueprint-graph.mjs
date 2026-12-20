@@ -179,9 +179,12 @@ function buildUnifiedDependencyEdges(bp, graph) {
         else if (parsed.kind === 'landed' && phasesById.has(parsed.target)) deps.add(`phase:${parsed.target}`);
       }
       const freeze = phase?.stages?.freeze;
+      const hasPhaseFreezeSlice = allSlices.some((x) => x.phaseId === phaseId && x.slice.kind === 'freeze');
       const hasPhaseFreeze = Boolean(
-        freeze &&
-        (freeze.contracts || []).some((cid) => (contractProducers.get(cid) || []).some((p) => p.type === 'phase_freeze'))
+        freeze && (
+          (freeze.contracts || []).some((cid) => (contractProducers.get(cid) || []).some((p) => p.type === 'phase_freeze')) ||
+          (!hasPhaseFreezeSlice && (freeze.sharedFiles || []).length > 0)
+        )
       );
       if (hasPhaseFreeze && (slice.producesContracts || []).length === 0) {
         deps.add(`freeze:${phaseId}`);
@@ -352,7 +355,7 @@ export function validateBlueprintGraphV2(bp, { checkWriteScopesConflict }) {
     if (!color.get(node)) visit(node);
   }
 
-  // 5) 可并发切片对的同名多重认领 & 未声明共享写点检查
+  // 5) 写范围重叠 & 潜在并发切片同名多重认领检查
   if (bp.kind === 'engineering' && errors.length === 0) {
     for (let i = 0; i < allSlices.length; i += 1) {
       for (let j = i + 1; j < allSlices.length; j += 1) {
@@ -361,18 +364,54 @@ export function validateBlueprintGraphV2(bp, { checkWriteScopesConflict }) {
         const nodeA = `slice:${a.slice.id}`;
         const nodeB = `slice:${b.slice.id}`;
         const ordered = isReachable(adj, nodeA, nodeB) || isReachable(adj, nodeB, nodeA);
-        if (ordered) continue;
 
         // 潜在并发的两切片：禁止同名 owner 多重认领
-        if (bp.orchestration && a.slice.owner && b.slice.owner && a.slice.owner.toLowerCase() === b.slice.owner.toLowerCase()) {
+        if (!ordered && bp.orchestration && a.slice.owner && b.slice.owner && a.slice.owner.toLowerCase() === b.slice.owner.toLowerCase()) {
           errors.push(`切片 ${a.slice.id}（${a.phaseId}）与 ${b.slice.id}（${b.phaseId}）无先后依赖却同名认领负责人 "${a.slice.owner}"`);
         }
 
-        // 潜在并发的两切片：禁止 writeScopes 未声明重叠
+        // 写范围重叠检测：
+        // - 同阶段内任意两切片（即使有先后依赖）共享 writeScopes 会导致后切片改写破坏前切片局部快照并引发归属互锁，一律禁止；
+        // - 跨阶段两切片仅在后切片显式/传递依赖前阶段 landed:<phaseId> 时允许演进同一文件，否则一律禁止。
         const overlaps = checkWriteScopesConflict(a.slice.writeScopes, b.slice.writeScopes);
         if (overlaps.length > 0) {
           const detail = overlaps.slice(0, 2).map((o) => `${o.scopeA} ∩ ${o.scopeB}`).join('，');
-          errors.push(`未声明共享写点：切片 ${a.slice.id}（${a.phaseId}）与 ${b.slice.id}（${b.phaseId}）无先后依赖但存在重叠写范围 ${detail}`);
+          if (a.phaseId === b.phaseId) {
+            errors.push(`同阶段写范围重叠：切片 ${a.slice.id} 与 ${b.slice.id}（${a.phaseId}）存在重叠写范围 ${detail}；请确保同阶段内每个文件由唯一切片独占（如公共装配/配置归最后集成片或按具体路径拆分），避免后切片改写导致前切片验收快照失效互锁`);
+          } else {
+            const landedOrdered =
+              isReachable(adj, nodeA, `phase:${b.phaseId}`) ||
+              isReachable(adj, nodeB, `phase:${a.phaseId}`);
+            if (!landedOrdered) {
+              errors.push(`未声明共享写点：切片 ${a.slice.id}（${a.phaseId}）与 ${b.slice.id}（${b.phaseId}）存在跨阶段重叠写范围 ${detail}；请拆分为互斥写范围，或在后阶段显式依赖 landed:${a.phaseId} 待前阶段落地后再演进`);
+            }
+          }
+        }
+      }
+    }
+
+    // 检查阶段级 freeze.sharedFiles（未被本阶段 kind:'freeze' 切片认领的基线文件）与切片的写范围重叠
+    for (const [phaseId, phaseMeta] of phasesById.entries()) {
+      const sharedFiles = Array.isArray(phaseMeta.phase?.stages?.freeze?.sharedFiles)
+        ? phaseMeta.phase.stages.freeze.sharedFiles.filter(Boolean)
+        : [];
+      if (!sharedFiles.length) continue;
+      const freezeSliceScopes = allSlices
+        .filter((x) => x.phaseId === phaseId && x.slice.kind === 'freeze')
+        .flatMap((x) => x.slice.writeScopes || []);
+      const unclaimedShared = freezeSliceScopes.length > 0
+        ? sharedFiles.filter((sf) => !freezeSliceScopes.some((fs) => scopeCoversTarget(fs, sf)))
+        : sharedFiles;
+      if (!unclaimedShared.length) continue;
+      for (const entry of allSlices) {
+        if (entry.phaseId === phaseId && entry.slice.kind === 'freeze') continue;
+        const overlaps = checkWriteScopesConflict(unclaimedShared, entry.slice.writeScopes);
+        if (!overlaps.length) continue;
+        const detail = overlaps.slice(0, 2).map((o) => `${o.scopeA} ∩ ${o.scopeB}`).join('，');
+        if (entry.phaseId === phaseId) {
+          errors.push(`同阶段写范围重叠：阶段 ${phaseId} 的 freeze.sharedFiles 与切片 ${entry.slice.id} 存在重叠写范围 ${detail}；请将冻结基线文件归属到唯一 freeze 切片或拆分为互斥路径`);
+        } else if (!isReachable(adj, `slice:${entry.slice.id}`, `phase:${phaseId}`)) {
+          errors.push(`未声明共享写点：阶段 ${phaseId} 的 freeze.sharedFiles 与跨阶段切片 ${entry.slice.id}（${entry.phaseId}）存在重叠写范围 ${detail}；请拆分为互斥写范围，或在后阶段显式依赖 landed:${phaseId} 待前阶段落地后再演进`);
         }
       }
     }
@@ -1200,8 +1239,85 @@ export function computeDownstreamInvalidation(bp, { changedSliceId = '', changed
   };
 }
 
+function scopeCoversTarget(holderScope, targetScope) {
+  const norm = (s) => {
+    let p = String(s || '').trim().replace(/\\/g, '/');
+    while (p.startsWith('./')) p = p.slice(2);
+    while (p.includes('/./')) p = p.replace(/\/\.\//g, '/');
+    return p.replace(/\/+$/, '').toLowerCase();
+  };
+  const holderRaw = String(holderScope || '').trim().replace(/\\/g, '/');
+  const targetRaw = String(targetScope || '').trim().replace(/\\/g, '/');
+  const h = norm(holderScope);
+  const t = norm(targetScope);
+  if (!h || !t) return false;
+  if (h.split('/').includes('..') || t.split('/').includes('..')) return false;
+  if (h === '.' || h === '*' || h === '**') return true;
+  const hBase = h.endsWith('/**') ? h.slice(0, -3) : h;
+  if (!hBase) return false;
+  const lastSeg = hBase.split('/').pop() || '';
+  const hasExt = /\.[a-z0-9_-]+$/i.test(lastSeg) && !lastSeg.startsWith('.');
+  const holderIsDir = holderRaw.endsWith('/') || holderRaw.endsWith('/**') || !hasExt;
+  if (h === t) {
+    if (targetRaw.endsWith('/') && !holderIsDir) return false;
+    return true;
+  }
+  if (!/[*?[\]{}]/.test(hBase) && (t === hBase || t.startsWith(hBase + '/')) && holderIsDir) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * 应用精确失效到蓝图运行时状态（不自动回滚工作区文件；在途成员标为待对账，已验收/在审切片标为失效待复核）
+ * 收集已合法启动/交回/验收且传递依赖 landed:<phaseId> 的跨阶段后继切片写范围，
+ * 供已落地阶段校验跨阶段文件演进时使用。
+ */
+export function collectPostLandSuccessorScopes(bp, phaseId) {
+  if (!bp || !phaseId) return [];
+  const graph = collectBlueprintGraph(bp);
+  if (!graph.phasesById.has(phaseId)) return [];
+  const adj = buildUnifiedDependencyEdges(bp, graph);
+  const attempts = Array.isArray(bp.runtime?.attempts) ? bp.runtime.attempts : [];
+  const activeSliceIds = new Set(
+    attempts
+      .filter((a) => a && a.sliceId && ['implement', 'freeze', 'repair'].includes(a.mode) && a.status !== 'aborted')
+      .map((a) => a.sliceId)
+  );
+  const scopes = [];
+  for (const entry of graph.allSlices) {
+    if (entry.phaseId === phaseId) continue;
+    const authorized = activeSliceIds.has(entry.slice.id) || hasAcceptedSlice(bp, entry.slice);
+    if (!authorized) continue;
+    if (isReachable(adj, `slice:${entry.slice.id}`, `phase:${phaseId}`)) {
+      scopes.push(...(entry.slice.writeScopes || []));
+    }
+  }
+  return [...new Set(scopes)];
+}
+
+function hasPriorSliceWork(bp, sid) {
+  const ev = bp.runtime?.sliceEvidence?.[sid];
+  const reviewStatus = String(ev?.reviewStatus || '').trim().toLowerCase();
+  const hasEv = Boolean(
+    ev && (
+      ev.outputDigest || ev.receiptRef ||
+      (Array.isArray(ev.authors) && ev.authors.length > 0) ||
+      (Array.isArray(ev.repairers) && ev.repairers.length > 0) ||
+      (Array.isArray(ev.repairAuthorized) && ev.repairAuthorized.length > 0) ||
+      Number(ev.reviewRound) > 0 ||
+      Number(ev.repairs) > 0 ||
+      (reviewStatus && reviewStatus !== 'pending')
+    )
+  );
+  if (hasEv) return true;
+  return (Array.isArray(bp.runtime?.attempts) ? bp.runtime.attempts : []).some(
+    (a) => a && a.sliceId === sid && a.status !== 'aborted'
+  );
+}
+
+/**
+ * 应用精确失效到蓝图运行时状态（不自动回滚工作区文件；在途成员标为待对账，已验收切片回退待重审，
+ * 已交回的 in_review 切片保持交回态并标记失效以便继续授修或重建快照，从未开工的 pending 切片不写空壳证据）
  */
 export function applyDownstreamInvalidation(bp, { changedSliceId = '', changedContractId = '', reason = '', now = Date.now() } = {}) {
   const impact = computeDownstreamInvalidation(bp, { changedSliceId, changedContractId });
@@ -1227,6 +1343,7 @@ export function applyDownstreamInvalidation(bp, { changedSliceId = '', changedCo
   for (const sid of impact.affectedSliceIds) {
     const meta = graph.slicesById.get(sid);
     if (!meta) continue;
+    if (meta.slice.status === 'pending' && !hasPriorSliceWork(bp, sid)) continue;
     const prevEv = bp.runtime.sliceEvidence[sid] || {};
     bp.runtime.sliceEvidence[sid] = {
       ...prevEv,
@@ -1234,7 +1351,7 @@ export function applyDownstreamInvalidation(bp, { changedSliceId = '', changedCo
       invalidatedAt: now,
       invalidationReason: invReason
     };
-    if (meta.slice.status === 'accepted' || meta.slice.status === 'in_review') {
+    if (meta.slice.status === 'accepted') {
       meta.slice.status = 'pending';
     } else if (meta.slice.status === 'in_progress') {
       for (const att of bp.runtime.attempts) {

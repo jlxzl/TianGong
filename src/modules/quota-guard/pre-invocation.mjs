@@ -43,6 +43,7 @@ import {
 } from './helpers.mjs';
 import { evaluateSwarmPlanDriftReminder } from './swarm-plan-drift.mjs';
 import { evaluateRelayPreInvocation } from './relay-guard.mjs';
+import { findPausedBlueprintForMonitor } from './blueprint-guard.mjs';
 import { evaluateOnDemandConfigInject } from './on-demand-inject.mjs';
 import { evaluateMemoryDeliveryPreInvocation } from './memory-delivery.mjs';
 
@@ -103,6 +104,30 @@ export function handlePreInvocation(payload, ctx) {
   }
 
   const earlyInjectSteps = [];
+  if (conversationId) {
+    const monitorHierarchy = getHierarchy();
+    const pausedBp = findPausedBlueprintForMonitor(payload, effectiveCtx, monitorHierarchy);
+    if (pausedBp) {
+      const noticeKey = `${conversationId}::monitorBpPaused::${pausedBp.id}::${pausedBp.updatedAt || 0}`;
+      if (!hasStateKey(noticeKey, { dataDir, now })) {
+        markStateKey(noticeKey, { blueprintId: pausedBp.id, paused: true }, { dataDir, now });
+        earlyInjectSteps.push({
+          systemMessage: {
+            systemMessage: `【天工暂停静默提示】当前工程蓝图（${pausedBp.id}）已由主规划者合规暂停（paused），正在等待用户人工决策；暂停期间勿发送 @coordinator [stall] 提醒，静默等待复工或用户指令即可。`
+          }
+        });
+        appendEvent({
+          ts: now,
+          event: 'PreInvocation',
+          rule: 'monitor_paused_notice',
+          action: 'inject',
+          conversationId,
+          target: `monitor 暂停静默提示 (${pausedBp.id})`,
+          reason: `蓝图 ${pausedBp.id} 处于合规暂停态，已提示看门狗暂停期间免发 [stall]`
+        }, { dataDir });
+      }
+    }
+  }
   if (conversationId && qg.sessionRelay?.enabled) {
     const ownership = engineeringOwnership(payload, effectiveCtx, true);
     const late = getStateKey(conversationId + '::lateWriteNotice', effectiveCtx);
@@ -300,7 +325,7 @@ export function handlePreInvocation(payload, ctx) {
       const isMonitor = Boolean(hierarchy.self.isMonitor);
       const isNarrator = Boolean(hierarchy.self.isNarrator);
       if ((isMonitor || isNarrator) && !hierarchy.treeHasActiveSwarm && !hierarchy.hasActiveMultiAgent) {
-        return {};
+        return earlyInjectSteps.length > 0 ? { injectSteps: earlyInjectSteps } : {};
       }
       const isSwarm = (hierarchy.activeNonMonitorSwarmWorkers || []).length > 0;
       const hasActiveSubagents = hierarchy.activeSubagents.length > 0;

@@ -23,7 +23,7 @@ import {
   toolCallKey
 } from './tool-result.mjs';
 import { acceptanceReceiptFields, evaluateAcceptanceRequirements, onlyInspection } from './blueprint-acceptance.mjs';
-import { collectBlueprintGraph, evaluateCondition, hasAcceptedSlice, hasLandedPhase } from './blueprint-graph.mjs';
+import { collectBlueprintGraph, collectPostLandSuccessorScopes, evaluateCondition, hasAcceptedSlice, hasLandedPhase } from './blueprint-graph.mjs';
 import { isSafeConversationId, unwrapJsonString } from './insights-contract.mjs';
 import { checkDatabasePaths, requirePlainPath } from './secret-scan.mjs';
 import { getStateKey, markStateKey } from './state.mjs';
@@ -1915,7 +1915,7 @@ function contractInputs(bp, phase, slices) {
   return { files, producers };
 }
 
-function sliceSnapshot(bp, phase, slice, phaseStored, roles, match, contracts = contractInputs(bp, phase, [slice])) {
+function sliceSnapshot(bp, phase, slice, phaseStored, roles, match, contracts = contractInputs(bp, phase, [slice]), { includeAllLocks = false } = {}) {
   if (contracts.error) return { ok: false, reason: contracts.error };
   const version = slicePlanVersion(bp, phase, slice);
   const commands = slice.verifyCmd ? [slice.verifyCmd] : [];
@@ -1927,6 +1927,7 @@ function sliceSnapshot(bp, phase, slice, phaseStored, roles, match, contracts = 
     commands,
     approvalHash: version || '',
     coverageRequirements: slice.writeScopes || [],
+    includeAllLocks,
     match
   });
 }
@@ -1952,7 +1953,54 @@ export function recoverMigratedSlice(before, bp, phase, slice, options) {
   return migration;
 }
 
-export function verifyStoredDelivery(bp, { dataDir, now, phaseId, match, sliceIds } = {}) {
+function isAuthorizedPostLandEvolution(bp, phase, slice, record, snapshot, match, { forContract = false } = {}) {
+  if (phase?.status !== 'completed' || !snapshot?.ok || snapshot.isFullFallback || typeof match !== 'function') {
+    return false;
+  }
+  // 必须具备分层版本与完整上下文摘要，缺失时严格 Fail-Closed，杜绝借历史兼容分支或环境/索引漂移绕过
+  if (!record?.scopedContext || !snapshot.scopedContext || record.scopedContext !== snapshot.scopedContext) {
+    return false;
+  }
+  if (!record?.scopedVersions || typeof record.scopedVersions !== 'object') {
+    return false;
+  }
+  const successorScopes = collectPostLandSuccessorScopes(bp, phase.id);
+  if (!successorScopes.length) return false;
+
+  const prevVersions = {
+    ...record.scopedVersions,
+    ...(record.dependencyVersions && typeof record.dependencyVersions === 'object' ? record.dependencyVersions : {})
+  };
+  const layered = snapshot.layeredVersions || snapshot.versions || {};
+  const curVersions = {};
+  for (const f of (snapshot.scopedFiles || [])) {
+    curVersions[f] = layered[f];
+  }
+  for (const f of (snapshot.review?.dependencies || [])) {
+    curVersions[f] = layered[f];
+  }
+  const allKeys = new Set([...Object.keys(prevVersions), ...Object.keys(curVersions)]);
+  const changedFiles = [];
+  for (const key of allKeys) {
+    if (prevVersions[key] !== curVersions[key]) changedFiles.push(key);
+  }
+  if (!changedFiles.length) return false;
+  if (!changedFiles.every((f) => match(f, successorScopes))) return false;
+
+  // 契约消费校验路径下，若演进改动命中了本切片仍标为 frozen 的契约文件，不得静默放行，要求先重新冻结或切换新契约
+  if (forContract) {
+    const contracts = bp.runtime?.contracts || {};
+    for (const cid of (slice.producesContracts || [])) {
+      const rec = contracts[cid];
+      if (rec?.status === 'frozen' && !rec.invalidated && Array.isArray(rec.files) && rec.files.length > 0) {
+        if (changedFiles.some((f) => match(f, rec.files))) return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function verifyStoredDelivery(bp, { dataDir, now, phaseId, match, sliceIds, forContract = false } = {}) {
   if (bp.version !== 3) return missing('旧工程须先安全迁移');
   const roles = loadSettings({ dataDir }).modules.quotaGuard.modelRouting.roles;
   for (const phase of bp.phases) {
@@ -1969,7 +2017,16 @@ export function verifyStoredDelivery(bp, { dataDir, now, phaseId, match, sliceId
       if (!hasAcceptedSlice(bp,slice) || !record?.receiptRef || record.receiptRef !== ev.receiptRef || record.checkpoint?.digest !== ev.outputDigest ||
           record.receiptRef !== digest([bp.id, slice.id, ev.outputDigest, ev.authors, ev.reviewers, slice.verifyCmd])) return missing('切片缺少当前批准版本的验收凭据：' + slice.id);
       const snapshot = sliceSnapshot(bp,phase,slice,phaseStored,roles,match);
-      if (!snapshot.ok || snapshot.scopedDigest !== ev.outputDigest) return missing('切片证据过期，重新交回并复核：' + slice.id);
+      if (!snapshot.ok || snapshot.scopedDigest !== ev.outputDigest) {
+        // 兼容升级至锁收敛版本前（无 scopedContext）已验收的历史切片凭据：仅当全仓锁旧口径 SHA-256 逐比特精确匹配时放行
+        const legacyMatch = !record?.scopedContext && (() => {
+          const legacySnap = sliceSnapshot(bp, phase, slice, phaseStored, roles, match, undefined, { includeAllLocks: true });
+          return Boolean(legacySnap.ok && legacySnap.scopedDigest === ev.outputDigest);
+        })();
+        const evolved = !legacyMatch && phase.status === 'completed' && snapshot.ok &&
+          isAuthorizedPostLandEvolution(bp, phase, slice, record, snapshot, match, { forContract });
+        if (!legacyMatch && !evolved) return missing('切片证据过期，重新交回并复核：' + slice.id);
+      }
     }
   }
   return {ok:true};
@@ -1983,7 +2040,7 @@ function incrementalPlan(bp, phase, slice, snapshot, checkpoint, previous, optio
     if (!plan) return null;
     const excluded = new Set(bp.runtime.sliceEvidence[slice.id]?.repairAuthorized || []);
     if (previous.reviewers.some(id => excluded.has(id))) return null;
-    if (candidate.upstream.size && !verifyStoredDelivery(bp, { ...options, sliceIds: candidate.upstream }).ok) return null;
+    if (candidate.upstream.size && !verifyStoredDelivery(bp, { ...options, sliceIds: candidate.upstream, forContract: true }).ok) return null;
     return plan;
   } catch { return null; }
 }
@@ -2035,7 +2092,7 @@ export function readIncrementalReview(bp, { dataDir, now = Date.now(), match } =
   return { lines, items };
 }
 
-export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDir, match, now }) {
+export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDir, match, now, forceRefresh = false }) {
   try {
     const root = bp.activeConversationId;
     const roles = loadSettings({ dataDir }).modules.quotaGuard.modelRouting.roles;
@@ -2045,7 +2102,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
     const contracts = contractInputs(bp, phase, [slice]);
     if (contracts.error) return missing(contracts.error);
     if (bp.version === 3 && contracts.producers.size) {
-      const upstream = verifyStoredDelivery(bp, { dataDir, now, match, sliceIds: contracts.producers });
+      const upstream = verifyStoredDelivery(bp, { dataDir, now, match, sliceIds: contracts.producers, forContract: true });
       if (!upstream.ok) return upstream;
     }
     const snapshot = sliceSnapshot(bp, phase, slice, phaseStored, roles, match, contracts);
@@ -2057,10 +2114,10 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
     if (stage === 'checkpoint') {
       const prevCp = stored.checkpoint;
       const stamp = bp.verification?.some(r => r.command === slice.verifyCmd) ? verificationStamp(bp, roles) : '';
-      const nextCp = prevCp?.digest === snapshot.scopedDigest && (stored.verificationStamp || '') === stamp
+      const nextCp = !forceRefresh && prevCp?.digest === snapshot.scopedDigest && (stored.verificationStamp || '') === stamp
         ? prevCp
         : { digest: snapshot.scopedDigest, at: now, repairs: prevCp ? prevCp.repairs + 1 : 0 };
-      const previousReview = phaseStored?.baseline && bp.version === 3
+      const previousReview = !forceRefresh && phaseStored?.baseline && bp.version === 3
         ? checkpointReview(bp, phase, slice, snapshot, nextCp, stored, roles, { dataDir, appDataDir, now, match }) : null;
       if (!markStateKey(key, { frozenAt, checkpoint: nextCp, previousReview, verificationStamp: stamp }, { dataDir, now })) {
         return missing('无法保存切片局部审查快照');
@@ -2121,7 +2178,11 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
         context: candidate.context, files: candidate.files
       } : null;
       const issued = verification.issued.get(slice.verifyCmd);
+      const layered = snapshot.layeredVersions || snapshot.versions || {};
+      const scopedVersions = Object.fromEntries((snapshot.scopedFiles || []).map(f => [f, layered[f]]));
+      const dependencyVersions = Object.fromEntries((snapshot.review?.dependencies || []).map(f => [f, layered[f]]));
       if (!markStateKey(key, { ...stored, receiptRef: proof.receiptRef, writerTiers: proof.writerTiers, acceptedReview,
+        scopedContext: snapshot.scopedContext || '', scopedVersions, dependencyVersions,
         verification: issued ? { ...issued, receiptRef: proof.receiptRef } : null }, { dataDir, now })) {
         return missing('切片凭据未写入');
       }
@@ -2158,7 +2219,7 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
       if (inputs.error) return missing(inputs.error);
       const upstreamIds = new Set([...inputs.producers].filter(id => !phaseSlices.some(s => s.id === id)));
       if (bp.version === 3 && upstreamIds.size) {
-        const upstream = verifyStoredDelivery(bp, { dataDir, now, match, sliceIds: upstreamIds });
+        const upstream = verifyStoredDelivery(bp, { dataDir, now, match, sliceIds: upstreamIds, forContract: true });
         if (!upstream.ok) return upstream;
       }
       snapshot = captureScopedBlueprintSnapshot(bp.workspaceRoot, {
