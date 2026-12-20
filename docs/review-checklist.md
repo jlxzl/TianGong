@@ -39,6 +39,11 @@
 - **演进数据三方读写隔离与并发回归**：Hook 进程写演进数据只允许追加 `pending-signals.jsonl`，严禁打开 `evolution.db`（Hook 仅只读 `memory-index.json`）；Sidecar 写 `evolution.db` 前须校验 `evolution.db.exclusive` 独占锁并让步跳过；新增 SQLite / 数据库模块必须附带并发写入与幂等单测。
 - **新增 SQLite 模块声明单写者、预算与降级测试**：凡新增 SQLite 存储模块，必须明确声明单写者边界、分片/容量预算与自动裁剪策略，并为特性降级路径（如 FTS5 不可用降级）提供确定性自动化测试。
 
+- **蓝图证据时间界、真机无 `tool_call_id` 转录与孤儿蓝图安全废弃**：
+  - 宿主转录扫描优先读取完整转录 `transcript_full.jsonl` 再回退 `transcript.jsonl`（防精简版长 `brief` 触发 `truncated_fields: ["tool_calls"]`），并适配真机 Antigravity `tool_calls` 不含 `id`/`tool_call_id` 及整秒时间戳截断（无 `.SSS` 时按 `+999ms` 上界判断，保留带毫秒精确测试行为）；
+  - `evaluateSliceEvidence` / `evaluateBlueprintEvidence` 检查未授权写入与作者越界写入均必须带 `snapshot.frozenAt`（兜底 `bp.createdAt`）时间下限过滤，防止同根废弃重建蓝图时被旧蓝图退役成员的历史写入污染，且越界报错必须输出脱敏后的具体越界路径；
+  - `advance --status in_review` 在关闭 `reserved`/`unconfirmed_timeout` 租约前须先尝试从宿主回执自动核实补确认，歧义时阻断交回；跨会话 `close --abandoned` 仅在蓝图已 `paused`、关联接力已 `hardStopped` 且无在途切片/租约/资源且原根家族无运行中成员时才放行，严禁放宽至活跃蓝图。
+
 ## 4. Schema 演进、分发白名单与编码规范
 
 - **新增分发文件同步三处**：凡新增随插件分发的文件（`skills/`、`rules/`、`dist/` 等），必须同步核对 `scripts/build.mjs`（如属 `dist/*.mjs` 产物）、`src/core/release-package.mjs`（`DEPLOY_FILES` 与路径白名单）、`scripts/install.ps1`（`$files`）与防漂移单测（`test/policy-drift.test.mjs`）；特别注意 `dist/hygiene-audit-cli.mjs` 在接入发版打包时须确保三端同步且 `REQUIRED_CORE_FILES` 完整登记。

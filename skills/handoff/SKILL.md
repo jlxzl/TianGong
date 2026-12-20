@@ -40,6 +40,10 @@ description: >-
   - 闲置的 `browser` 子代理不占额度且保留页面状态，保持 `idle` 即可，无需 `kill`；
   - 对使用了 `branch` / `share` 独立工作区且已确认合并或无未提交改动的其他在途子代理再按需清理，有未合改动的先保留并在交接板记明。
 
+- **活跃工程蓝图收口（若存在 `.tiangong/swarm-blueprint.json`）**：
+  - 若计划**彻底放弃旧蓝图**并由全新独立根会话重新 `blueprint-cli init`，须在**当前原根会话收尾前**先执行 `blueprint-cli close --workspace "<项目根>" --conversation "<当前根会话ID>" --abandoned --reason "<原因>"`（严禁只跑 `pause` + `relay-cli stop --hard-stop` 后让新根去碰壁；若旧根已暂停且硬停接力链、且原根与子成员均已空闲无在途租约，新根会话也可直接执行 `blueprint-cli close --workspace "<项目根>" --conversation "<新根会话ID>" --abandoned --reason "<原因>"` 安全废弃孤儿蓝图再重建）；
+  - 若需**沿用同一蓝图跨会话接棒**，请走 `/relay`（`relay-cli handoff` + 新根 `relay-cli reconcile`），不要关闭蓝图。
+
 ## 步骤 4：主会话统一汇总、输出新会话提示词与结尾提醒
 
 1. **写入交接板（仅由主会话执行）**：在项目根目录写入或更新 `.tiangong/execution-board.md`（若父目录不存在则创建），包含以下 4 块精简事实：

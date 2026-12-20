@@ -295,6 +295,7 @@ function printUsage() {
     '',
     '常用选项：',
     '  --workspace <路径>          项目根目录（默认当前目录）',
+    '  --conversation <会话ID>     当前宿主根会话 ID（未注入环境变量时显式传入，写操作必填）',
     '  --file <JSON路径>           init / validate 读取的蓝图 JSON 文件（亦可用 --stdin）',
     '  --kind <engineering|research> 快捷覆盖蓝图类型',
     '  --require-approval          强制进入 needs_confirmation 等用户拍板',
@@ -318,7 +319,7 @@ function printUsage() {
     '  --commit <SHA>              land 阶段的基线提交号（默认自动读取 HEAD）',
     '  --rounds <N>                review 阶段累计审查轮次',
     '  --base <SHA>                check-scope 对比基准提交号',
-    '  --abandoned --reason <原因> close / invalidate / grant-repair 说明原因',
+    '  --abandoned --reason <原因> close / invalidate / grant-repair 说明原因（已暂停且硬停的孤儿蓝图允许新根会话安全废弃）',
     '  --text / --compact          输出防刷屏紧凑文本与单行 tg-done 机器状态（默认 JSON）',
     '',
     '统一退出码：0=成功 | 1=运行错误或体检失败 | 2=参数/用法错误 | 3=带告警完成（如越界或建议换棒） | 4=需人工决策门禁（禁盲目重试）'
@@ -853,12 +854,14 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       });
       const exitCode = res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR;
       const textLines = res.ok
-        ? [`蓝图已收口：status=${res.blueprint?.status || 'completed'}`]
+        ? [res.takeoverAbandoned
+            ? `已安全废弃原会话暂停且已硬停的孤儿蓝图：status=${res.blueprint?.status || 'abandoned'}`
+            : `蓝图已收口：status=${res.blueprint?.status || 'completed'}`]
         : [`! ${res.message || res.code || '关闭蓝图失败'}`];
       return emitBlueprintOutput({ command: 'close', ...res }, exitCode, {
         compact,
         textLines,
-        doneFields: { status: res.blueprint?.status || '', code: res.code || '' }
+        doneFields: { status: res.blueprint?.status || '', code: res.code || '', ...(res.takeoverAbandoned ? { takeoverAbandoned: true } : {}) }
       });
     }
 

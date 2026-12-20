@@ -16,7 +16,8 @@ import { readTranscriptIncrementalChunk } from './transcript-chunk.mjs';
 const hash = v => createHash('sha256').update(JSON.stringify(v)).digest('hex');
 const empty = () => ({ lines: [], items: [], deferredSliceIds: [], prioritySliceIds: [], changed: false });
 const LONG_BLOCK = 15 * 60_000;
-const PAGE = 32 * 1024;
+const PAGE = 256 * 1024;
+const MAX_DISPATCH_WINDOW_MS = 300_000;
 const MAX_MEMBERS = 6;
 const writable = a => ['implement', 'freeze', 'repair'].includes(a.mode);
 const active = a => writable(a) && ['reserved', 'confirmed', 'unconfirmed_timeout'].includes(a.status);
@@ -34,16 +35,17 @@ function eligible(bp, ctx) {
     !relative(bp.workspaceRoot, relay.workspaceRoot);
 }
 
-// 一次仅取完整尾页。半行、断点和截断均不能充当终态或将旧失败串入下一轮。
-function tail(appDataDir, id) {
+// 一次仅取完整尾页。优先读完整转录避免精简版 tool_calls 截断，半行、断点和截断均不能充当终态或将旧失败串入下一轮。
+function tail(appDataDir, id, { sliceAtUserInput = true } = {}) {
   if (!isSafeConversationId(id)) return [];
   const dir = join(getAntigravityRoot(appDataDir), 'brain', id, '.system_generated', 'logs');
-  for (const name of ['transcript.jsonl', 'transcript_full.jsonl']) {
+  for (const name of ['transcript_full.jsonl', 'transcript.jsonl']) {
     const file = join(dir, name);
     if (!requirePlainPath(file, { optional: true })) continue;
     const page = readTranscriptIncrementalChunk(file, 0, PAGE);
     if (page.catchingUp || page.nextOffset !== page.fileSize) return [];
-    return page.entries.slice(page.entries.findLastIndex(e => e.type === 'TRANSCRIPT_GAP' || e.type === 'USER_INPUT') + 1);
+    const cut = page.entries.findLastIndex(e => e.type === 'TRANSCRIPT_GAP' || (sliceAtUserInput && e.type === 'USER_INPUT'));
+    return page.entries.slice(cut + 1);
   }
   return [];
 }
@@ -56,11 +58,20 @@ function dispatchName(call) {
 
 // 复用请求/回执配对；未完成批次、用户取消、不同参数或其间有其它操作，都打断连续失败。
 function inspectTail(entries, since, now) {
-  const dispatch = new Map(), seen = new Set();
+  const dispatch = new Map(), dispatchByName = new Map(), seen = new Set();
+  const dropUnkeyed = (key) => {
+    for (const [name, list] of dispatchByName) {
+      const next = list.filter(item => item.unkeyedKey !== key);
+      if (next.length) dispatchByName.set(name, next);
+      else dispatchByName.delete(name);
+    }
+  };
   let failures = 0, signature = '', retryOwner = '', memberError = false;
   for (let i = 0; i < entries.length; i++) {
-    const e = entries[i], at = Date.parse(e.created_at);
-    if (!(at >= since && at <= now)) { failures = 0; continue; }
+    const e = entries[i], rawAt = e.created_at || '', at = Date.parse(rawAt);
+    const atTruncated = typeof rawAt === 'string' && rawAt.trim() !== '' && !/\.\d+/.test(rawAt);
+    const atBound = atTruncated ? at + 999 : at;
+    if (!(atBound >= since && at <= now)) { failures = 0; continue; }
     if (e.type === 'ERROR_MESSAGE') { memberError = true; failures = 0; continue; }
     if (e.type !== 'PLANNER_RESPONSE') {
       if (e.type !== 'SYSTEM_NOTIFICATION') failures = 0;
@@ -73,19 +84,49 @@ function inspectTail(entries, since, now) {
     for (const call of calls) {
       // 日志重放不增加重试次数；同一编号即使后一次没有终态，也不能再凭前一次回执确认。
       const key = call.callKey || hash([e.step_index, at, call.name, call.args]);
-      if (seen.has(key)) { complete = false; dispatch.delete(key); }
+      if (seen.has(key)) {
+        complete = false;
+        dispatch.delete(key);
+        if (!call.callKey) dropUnkeyed(key);
+      }
       seen.add(key);
     }
     while (i + 1 < entries.length && entries[i + 1].type === 'GENERIC') {
       const result = entries[++i], call = batch.take(result);
-      const end = Date.parse(resultHeader(result.content).completed || result.created_at);
+      const rawEnd = resultHeader(result.content).completed || result.created_at || '';
+      const end = Date.parse(rawEnd);
+      const endTruncatedToSecond = typeof rawEnd === 'string' && rawEnd.trim() !== '' && !/\.\d+/.test(rawEnd);
+      const endBound = endTruncatedToSecond ? end + 999 : end;
       if (!call || result.truncated_fields?.length || !(end >= at && end <= now)) { complete = false; continue; }
       const status = classifyToolResult(result, { command: call.name === 'run_command' });
-      if (status !== 'request' && status !== 'started') pairs.push({ call, result, status, at, end });
+      const unkeyedKey = call.callKey ? '' : hash([e.step_index, at, call.name, call.args]);
+      if (status !== 'request' && status !== 'started') pairs.push({ call, result, status, at, end, endBound, unkeyedKey });
     }
-    if (!complete || batch.remaining.size || pairs.length !== calls.length || !pairs.length) { failures = 0; continue; }
+    if (!complete || batch.remaining.size || pairs.length !== calls.length || !pairs.length) {
+      // 未完成、截断或缺失回执的批次：名称受损或 tool_calls 截断时清空全部无编号候选，否则清除对应同名无编号候选
+      const toolCallsTruncated = Boolean(e.truncated_fields?.includes('tool_calls'));
+      const hasUnnamedDispatch = calls.some(c => !c.callKey && !dispatchName(c) && (c.name === 'swarm' || c.name === 'invoke_subagent'));
+      if (toolCallsTruncated || hasUnnamedDispatch) {
+        dispatchByName.clear();
+      } else {
+        for (const call of calls) {
+          if (call.callKey) continue;
+          const name = dispatchName(call);
+          if (name) dispatchByName.delete(name);
+        }
+      }
+      failures = 0;
+      continue;
+    }
     for (const pair of pairs) {
-      if (pair.call.callKey && dispatchName(pair.call)) dispatch.set(pair.call.callKey, pair);
+      const name = dispatchName(pair.call);
+      if (!name) continue;
+      if (pair.call.callKey) {
+        dispatch.set(pair.call.callKey, pair);
+      } else {
+        if (!dispatchByName.has(name)) dispatchByName.set(name, []);
+        dispatchByName.get(name).push(pair);
+      }
     }
     const { call, status, result } = pairs[0];
     if (pairs.length !== 1 || status !== 'failed' || !call.args ||
@@ -99,13 +140,25 @@ function inspectTail(entries, since, now) {
     signature = key;
     retryOwner = dispatchName(call);
   }
-  return { dispatch, memberError, retry: failures >= 3, retryOwner };
+  return { dispatch, dispatchByName, memberError, retry: failures >= 3, retryOwner };
+}
+
+function findDispatchPair(host, att) {
+  const keyed = host.dispatch.get(toolCallKey(att.requestId));
+  if (keyed) return keyed;
+  // 真机 AG 转录的 tool_calls 可能不写 id/tool_call_id；仅当无编号记录在派工时间窗内恰好唯一命中时采用。
+  const unkeyed = (host.dispatchByName?.get(att.memberName) || []).filter(pair => {
+    const endBound = pair.endBound ?? pair.end;
+    return pair.at <= att.requestedAt && endBound >= att.requestedAt && att.requestedAt - pair.at <= MAX_DISPATCH_WINDOW_MS;
+  });
+  return unkeyed.length === 1 ? unkeyed[0] : undefined;
 }
 
 // 名称只用于排歧，不能单独证明身份。尤其不能把旧同名成员或同批别人的回执写入作者表。
 function dispatchProof(bp, att, row, pair) {
+  const endBound = pair?.endBound ?? pair?.end;
   if (!pair || dispatchName(pair.call) !== att.memberName || pair.at > att.requestedAt ||
-      pair.end < att.requestedAt || att.requestedAt - pair.at > 60_000) return '';
+      endBound < att.requestedAt || att.requestedAt - pair.at > MAX_DISPATCH_WINDOW_MS) return '';
   if (['failed', 'cancelled'].includes(pair.status)) return 'failed';
   if (!row || pair.status !== 'completed' || pair.result.status !== 'DONE') return '';
   if (pair.call.name === 'swarm') return addedMemberReceipt(pair.result, att.memberName, row.conversationId) ? 'created' : '';
@@ -136,7 +189,7 @@ function inspectMembers(bp, schedule, ctx, write, out, add) {
     a.rootConversationId === root && a.generation === bp.runtime.generation && a.requestId && a.requestId !== a.attemptId &&
     a.requestedAt >= bp.createdAt && a.requestedAt <= now && a.memberName && !isSwarmSystemRoleName(a.memberName));
   if (!current.length && !schedule.ready.length) return;
-  const host = inspectTail(tail(appDataDir, root), bp.createdAt, now);
+  const host = inspectTail(tail(appDataDir, root, { sliceAtUserInput: false }), bp.createdAt, now);
   if (host.retry && host.retryOwner) {
     const ready = schedule.ready.filter(s => s.owner === host.retryOwner);
     if (ready.length === 1) add(ready[0].id, 'retry_loop', '同一派工连续失败，暂停原样重试；先核对宿主名单、权限和派工参数。');
@@ -170,7 +223,7 @@ function inspectMembers(bp, schedule, ctx, write, out, add) {
       continue;
     }
     const row = matches.find(r => att.memberIdentity === hash(r.conversationId)) || live[0] || (matches.length === 1 && matches[0]);
-    const proof = dispatchProof(bp, att, row, host.dispatch.get(toolCallKey(att.requestId)));
+    const proof = dispatchProof(bp, att, row, findDispatchPair(host, att));
     const id = row && hash(row.conversationId);
     if (att.memberIdentity && live.length && hash(live[0].conversationId) !== att.memberIdentity) {
       issue('identity_conflict', '同名成员与租约身份冲突；核查原成员和工作树，禁止按名称交权。');
@@ -198,9 +251,10 @@ function inspectMembers(bp, schedule, ctx, write, out, add) {
       }
     }
     if (write && !candidate && proof === 'created' && ['reserved', 'unconfirmed_timeout'].includes(att.status) &&
-        att.mode !== 'repair' && !att.endedAt && !att.confirmedAt && att.plannedOwner === att.memberName &&
+        !att.endedAt && !att.confirmedAt && !att.memberIdentity &&
+        (att.mode === 'repair' || att.plannedOwner === att.memberName) &&
         ['CASCADE_RUN_STATUS_RUNNING', 'CASCADE_RUN_STATUS_IDLE'].includes(row.status) &&
-        schedule.inProgress.some(s => s.id === att.sliceId && s.owner === att.memberName && s.attemptId === att.attemptId)) {
+        schedule.inProgress.some(s => s.id === att.sliceId && (att.mode === 'repair' || s.owner === att.memberName) && s.attemptId === att.attemptId)) {
       candidate = { att, id };
     } else if (att.status === 'unconfirmed_timeout') {
       issue('unconfirmed', '租约仍待核实；对照创建回执和当前写权，再用 confirm 对账。');

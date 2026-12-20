@@ -24,6 +24,8 @@ import {
   checkSliceDelivery,
   confirmRetiredAuthor, hasRevisionApproval,
   confirmSliceWriteHandover,
+  inspectBlueprintRootIdle,
+  resolveAttemptHostIdentity,
   transferBlueprintBaseline
 } from './blueprint-evidence.mjs';
 import { captureBlueprintSnapshot, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
@@ -61,6 +63,7 @@ import { getStateKey, markStateKey } from './state.mjs';
 import {
   DEFAULT_BOARD_REL_PATH,
   bindRelayConversation,
+  clearRelayBinding,
   evaluateRelayReadiness,
   getWorkspaceRelayStatePath,
   initRelayState,
@@ -619,6 +622,14 @@ function sanitizeRuntime(raw) {
     ...(Array.isArray(rt.revisions) && rt.revisions.length ? { revisions: rt.revisions.filter(r =>
       /^[a-f0-9]{64}$/.test(r?.signature) && Array.isArray(r.targets)).map(r => ({ signature:r.signature, before:r.before,
         after:r.after, reason:String(r.reason || '').slice(0,240), at:Number(r.at), generation:Number(r.generation), targets:dedupeStrings(r.targets) })) } : {}),
+    ...(rt.abandonedAudit && typeof rt.abandonedAudit === 'object' && !Array.isArray(rt.abandonedAudit) ? {
+      abandonedAudit: {
+        by: String(rt.abandonedAudit.by || '').trim(),
+        reason: String(rt.abandonedAudit.reason || '').trim().slice(0, 240),
+        at: Number(rt.abandonedAudit.at || 0) || 0,
+        takeover: Boolean(rt.abandonedAudit.takeover)
+      }
+    } : {}),
     baseline,
     contracts,
     attempts,
@@ -1584,6 +1595,7 @@ export function initBlueprint(rawInput, {
 
   if (!base) return { ok: false, code: 'VALIDATION_FAILED', message: '无效蓝图' };
   if (base.kind === 'engineering') {
+    if (!conversationId) return missingConversationError();
     if (!isSafeConversationId(conversationId)) return ownerError();
     if (rawInput?.acceptanceVersion !== undefined && rawInput.acceptanceVersion !== 1) return migrationRequired();
     if (base.version === 1) expandLegacyDependencies(base);
@@ -1703,6 +1715,14 @@ function expandLegacyDependencies(bp) {
 
 function ownerError() {
   return { ok: false, code: 'BLUEPRINT_OWNER_MISMATCH', message: '请核对当前根会话、工程与已有蓝图归属，禁止覆盖或接管。' };
+}
+
+function missingConversationError() {
+  return {
+    ok: false,
+    code: 'MISSING_CONVERSATION_ID',
+    message: '未检测到当前宿主根会话标识（例如在 MCP 批量检查子进程中运行），请显式传入 --conversation <当前根会话ID> 后重试。'
+  };
 }
 
 function initializeOwnedBlueprint(base, prevBp, write, { resolvedWorkspace, targetPath, conversationId, requireApproval, saveDraftOnError, dataDir, now }) {
@@ -1886,14 +1906,17 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
   revision, dryRun = false, now = Date.now() }) {
   const ctx = { workspaceRoot, blueprintPath, dataDir, appDataDir, now };
   const path = resolveBlueprintPath(conversationId, ctx);
-  if (!path || !existsSync(path) || !conversationId) return ownerError();
+  if (!path || !existsSync(path)) return ownerError();
   const fail = message => ({ meta: { ok: false, code: 'INVALID_REVISION', message } });
   const only = (obj, keys) => obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).every(k => keys.includes(k));
   const strings = xs => Array.isArray(xs) && xs.every(x => typeof x === 'string' && x.trim() && x === x.trim());
   const result = updateBlueprint(path, bp => {
-    if (bp?.kind !== 'engineering' || bp.activeConversationId !== conversationId ||
-        !['ready','executing'].includes(bp.status) || bp.approvalHash !== computeBlueprintHash(bp) ||
-        (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot)))) return { meta: ownerError() };
+    if (bp?.kind !== 'engineering' || (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot)))) {
+      return { meta: ownerError() };
+    }
+    if (!conversationId) return { meta: missingConversationError() };
+    if (bp.activeConversationId !== conversationId ||
+        !['ready','executing'].includes(bp.status) || bp.approvalHash !== computeBlueprintHash(bp)) return { meta: ownerError() };
     if (!only(revision, ['base', 'reason', 'changes']) || revision.base !== bp.approvalHash ||
         typeof revision.reason !== 'string' || !revision.reason.trim() || revision.reason.length > 240 ||
         !Array.isArray(revision.changes) || !revision.changes.length) return fail('须提供当前批准指纹 base、修订原因 reason 和 changes');
@@ -2003,8 +2026,9 @@ export function reassignBlueprintSlice({ workspaceRoot, blueprintPath, conversat
   const path = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
   if (!path || !existsSync(path) || !/^[a-z][a-z0-9-]{1,47}$/i.test(owner || '') || !reason?.trim()) return ownerError();
   const result = updateBlueprint(path, bp => {
-    if (!bp?.orchestration || bp.paused || bp.status !== 'executing' || bp.activeConversationId !== conversationId ||
-        !conversationId || (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot))) ||
+    if (!bp?.orchestration || (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot)))) return null;
+    if (!conversationId) return { blueprint: null, meta: missingConversationError() };
+    if (bp.paused || bp.status !== 'executing' || bp.activeConversationId !== conversationId ||
         computeBlueprintHash(bp) !== bp.approvalHash) return null;
     const found = isV2Blueprint(bp)
       ? findBlueprintSlice(bp, sliceId)
@@ -2060,7 +2084,7 @@ export function reassignBlueprintSlice({ workspaceRoot, blueprintPath, conversat
   });
   if (result.updated) refreshBlueprintExperience(result.blueprint, {dataDir, now});
   return result.updated ? { ok: true, boardPath: syncExecutionBoardFile(result.blueprint) }
-    : { ok: false, code: 'HANDOVER_UNPROVEN', message: '请核对当前切片、原作者退役、工作树基线与冲突在途成员，未授予替补写权。' };
+    : (result.meta || { ok: false, code: 'HANDOVER_UNPROVEN', message: '请核对当前切片、原作者退役、工作树基线与冲突在途成员，未授予替补写权。' });
 }
 
 /**
@@ -2089,8 +2113,13 @@ export function grantSliceRepair({
     if (!bp || !isV2Blueprint(bp)) {
       return { blueprint: null, meta: { ok: false, code: 'V2_REQUIRED', message: '受控审改转修权仅适用于 v2 工程蓝图。' } };
     }
-    if (bp.orchestration && (bp.activeConversationId !== conversationId ||
-        (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot))))) {
+    if (bp.orchestration && workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot))) {
+      return { blueprint: null, meta: ownerError() };
+    }
+    if (bp.orchestration && !conversationId) {
+      return { blueprint: null, meta: missingConversationError() };
+    }
+    if (bp.orchestration && bp.activeConversationId !== conversationId) {
       return { blueprint: null, meta: ownerError() };
     }
     if (bp.paused || !['ready', 'executing'].includes(bp.status) || (bp.approvalHash && bp.approvalHash !== computeBlueprintHash(bp))) {
@@ -2229,6 +2258,10 @@ export function confirmBlueprintAttempt({
     if (!bp || !isV2Blueprint(bp)) {
       return { blueprint: null, meta: { ok: false, code: 'V2_REQUIRED', message: 'attempt 核实仅适用于 v2 蓝图。' } };
     }
+    if (bp.orchestration && workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot))) {
+      return { blueprint: null, meta: ownerError() };
+    }
+    if (bp.orchestration && !conversationId) return { blueprint: null, meta: missingConversationError() };
     if (bp.orchestration && bp.activeConversationId !== conversationId) return { blueprint: null, meta: ownerError() };
     const attempts = bp.runtime?.attempts || [];
     const att = attemptId
@@ -2240,34 +2273,57 @@ export function confirmBlueprintAttempt({
     if (guard && !guard(bp, att)) {
       return { blueprint: null, meta: { ok: false, code: 'STALE_ATTEMPT', message: '当前代际、审批或派工身份已变化，取消自动对账。' } };
     }
-    // 迟到结果不得覆盖新一轮已推进或已结束的尝试
-    if (['handed_back', 'retired', 'aborted'].includes(att.status) && targetStatus !== att.status) {
-      return { blueprint: null, meta: { ok: false, code: 'STALE_ATTEMPT', message: `尝试 ${att.attemptId} 已终态（${att.status}），忽略迟到状态更新。` } };
+    const normalizedIdentity = resolvedIdentity
+      ? (/^[a-f0-9]{64}$/.test(resolvedIdentity)
+          ? resolvedIdentity
+          : createHash('sha256').update(JSON.stringify(resolvedIdentity)).digest('hex'))
+      : '';
+    // 迟到结果不得覆盖新一轮已推进或已结束的尝试；仅允许对同世代、尚无身份绑定且仍在待审（in_review）的 handed_back 记录单次补录成员身份（不重开租约）
+    const foundSliceForBackfill = att.sliceId ? findBlueprintSlice(bp, att.sliceId)?.slice : null;
+    const sameGeneration = !att.generation || !bp.runtime?.generation || att.generation === bp.runtime.generation;
+    const allowIdentityBackfill = Boolean(
+      att.status === 'handed_back' &&
+      !att.memberIdentity &&
+      normalizedIdentity &&
+      ['confirmed', 'handed_back'].includes(targetStatus) &&
+      foundSliceForBackfill?.status === 'in_review' &&
+      sameGeneration
+    );
+    const isTerminal = ['handed_back', 'retired', 'aborted'].includes(att.status);
+    if (isTerminal && !allowIdentityBackfill) {
+      if (targetStatus !== att.status || (normalizedIdentity && normalizedIdentity !== att.memberIdentity)) {
+        return { blueprint: null, meta: { ok: false, code: 'STALE_ATTEMPT', message: `尝试 ${att.attemptId} 已终态（${att.status}），忽略迟到状态更新。` } };
+      }
+      // 终态幂等重发不改写 endedAt、身份或活跃资源锁
+      return { blueprint: bp, meta: { ok: true, attempt: { ...att } } };
     }
-    if (att.generation && bp.runtime?.generation && att.generation !== bp.runtime.generation && targetStatus === 'confirmed') {
+    if (!sameGeneration && (targetStatus === 'confirmed' || allowIdentityBackfill)) {
       return { blueprint: null, meta: { ok: false, code: 'STALE_GENERATION', message: '旧世代派工不能在新根世代确认。' } };
     }
-    att.status = targetStatus;
-    if (resolvedIdentity) {
-      const cleanId = /^[a-f0-9]{64}$/.test(resolvedIdentity)
-        ? resolvedIdentity
-        : createHash('sha256').update(JSON.stringify(resolvedIdentity)).digest('hex');
-      att.memberIdentity = cleanId;
+    if (!allowIdentityBackfill) {
+      att.status = targetStatus;
+    }
+    if (normalizedIdentity) {
+      att.memberIdentity = normalizedIdentity;
       if (att.sliceId && ['implement', 'freeze', 'repair'].includes(att.mode)) {
         const ev = bp.runtime.sliceEvidence[att.sliceId] || {};
         bp.runtime.sliceEvidence[att.sliceId] = {
           ...ev,
-          authors: dedupeStrings([...(ev.authors || []), cleanId]),
+          authors: dedupeStrings([...(ev.authors || []), normalizedIdentity]),
           ...(att.mode === 'repair' ? {
-            repairers: dedupeStrings([...(ev.repairers || []), cleanId]),
-            repairAuthorized: dedupeStrings([...(ev.repairAuthorized || []), cleanId])
+            repairers: dedupeStrings([...(ev.repairers || []), normalizedIdentity]),
+            repairAuthorized: dedupeStrings([...(ev.repairAuthorized || []), normalizedIdentity])
           } : {})
         };
       }
     }
-    if (targetStatus === 'confirmed' && !att.confirmedAt) att.confirmedAt = now;
+    if ((targetStatus === 'confirmed' || allowIdentityBackfill) && !att.confirmedAt) {
+      att.confirmedAt = allowIdentityBackfill
+        ? Math.max(att.requestedAt || 0, att.endedAt || now)
+        : now;
+    }
     if (reason) att.handoverReason = redactCredentialText(reason).slice(0, 240);
-    if (targetStatus === 'aborted' || targetStatus === 'retired' || targetStatus === 'handed_back') {
+    if (!allowIdentityBackfill && (targetStatus === 'aborted' || targetStatus === 'retired' || targetStatus === 'handed_back')) {
       att.endedAt = now;
       if (att.sliceId) {
         const found = findBlueprintSlice(bp, att.sliceId);
@@ -2314,6 +2370,8 @@ export function manageBlueprintResource({
   }
   const res = updateBlueprint(targetPath, (bp) => {
     if (!bp || !isV2Blueprint(bp)) return { blueprint: null, meta: { ok: false, code: 'V2_REQUIRED', message: '资源锁仅适用于 v2 蓝图。' } };
+    if (bp.orchestration && workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot))) return { blueprint: null, meta: ownerError() };
+    if (bp.orchestration && !conversationId) return { blueprint: null, meta: missingConversationError() };
     if (bp.orchestration && bp.activeConversationId !== conversationId) return { blueprint: null, meta: ownerError() };
     if (!bp.runtime) bp.runtime = sanitizeRuntime({});
     const schedule = evaluateBlueprintSchedule(bp, { checkWriteScopesConflict });
@@ -2361,6 +2419,8 @@ export function invalidateBlueprintTarget({
   }
   const res = updateBlueprint(targetPath, (bp) => {
     if (!bp || !isV2Blueprint(bp)) return { blueprint: null, meta: { ok: false, code: 'V2_REQUIRED', message: '精确失效传播仅适用于 v2 蓝图。' } };
+    if (bp.orchestration && workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot))) return { blueprint: null, meta: ownerError() };
+    if (bp.orchestration && !conversationId) return { blueprint: null, meta: missingConversationError() };
     if (bp.orchestration && bp.activeConversationId !== conversationId) return { blueprint: null, meta: ownerError() };
     const impact = applyDownstreamInvalidation(bp, { changedSliceId: sliceId, changedContractId: contractId, reason, now });
     bp.updatedAt = now;
@@ -2384,8 +2444,9 @@ export function migrateBlueprint({ workspaceRoot = '', blueprintPath = '', conve
     if (!before || (before.version === 3 && before.acceptanceVersion !== 1)) return { ok: false, code: 'UNSUPPORTED_VERSION' };
     if (before.kind !== 'engineering') return { ok: false, code: 'NOT_ENGINEERING' };
     if (before.version === 3) return requiresMigration(before) ? migrationRequired() : { ok: true, alreadyCurrent: true, blueprint: before };
-    if (!isSafeConversationId(conversationId) || (before.activeConversationId && conversationId !== before.activeConversationId) ||
-        !before.workspaceRoot || (workspaceRoot && relative(resolve(workspaceRoot), resolve(before.workspaceRoot)))) return ownerError();
+    if (!before.workspaceRoot || (workspaceRoot && relative(resolve(workspaceRoot), resolve(before.workspaceRoot)))) return ownerError();
+    if (!conversationId) return missingConversationError();
+    if (!isSafeConversationId(conversationId) || (before.activeConversationId && conversationId !== before.activeConversationId)) return ownerError();
     if (before.approvalHash && before.approvalHash !== computeBlueprintHash(before)) return { ok: false, code: 'APPROVAL_MISMATCH', message: '旧图批准版本与当前定义不一致' };
     const archived = ['completed', 'abandoned'].includes(before.status);
     if (archived && !dryRun) return unsafe('已结束工程只允许预演，不重写历史；复验时另建工程并关联原始证据。');
@@ -2475,15 +2536,16 @@ export function setBlueprintPaused({ workspaceRoot, blueprintPath, conversationI
   const path = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
   if (!path || !existsSync(path)) return ownerError();
   const result = updateBlueprint(path, bp => {
-    if (!bp?.orchestration || !conversationId || bp.activeConversationId !== conversationId ||
-        (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot))) ||
-        !['ready', 'executing'].includes(bp.status) || bp.approvalHash !== computeBlueprintHash(bp)) return null;
+    if (!bp?.orchestration || (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot)))) return { blueprint: null, meta: ownerError() };
+    if (!conversationId) return { blueprint: null, meta: missingConversationError() };
+    if (bp.activeConversationId !== conversationId ||
+        !['ready', 'executing'].includes(bp.status) || bp.approvalHash !== computeBlueprintHash(bp)) return { blueprint: null, meta: ownerError() };
     if (bp.paused && !paused && bp.runtime) bp.runtime.resumedAt = now;
     bp.paused = paused === true;
     bp.updatedAt = now;
     return { blueprint: bp };
   }, { allowPause: true });
-  if (!result.updated) return ownerError();
+  if (!result.updated) return result.meta || ownerError();
   return { ok: true, paused: result.blueprint.paused, boardPath: syncExecutionBoardFile(result.blueprint) };
 }
 
@@ -2505,8 +2567,13 @@ export function approveBlueprint({
     if (!cur) {
       return { blueprint: null, meta: { ok: false, code: 'BLUEPRINT_CORRUPTED', message: '蓝图文件损坏无法解析' } };
     }
-    if (cur.orchestration && (cur.activeConversationId !== conversationId ||
-        (workspaceRoot && relative(resolve(workspaceRoot), resolve(cur.workspaceRoot))))) {
+    if (cur.orchestration && workspaceRoot && relative(resolve(workspaceRoot), resolve(cur.workspaceRoot))) {
+      return { blueprint: null, meta: ownerError() };
+    }
+    if (cur.orchestration && !conversationId) {
+      return { blueprint: null, meta: missingConversationError() };
+    }
+    if (cur.orchestration && cur.activeConversationId !== conversationId) {
       return { blueprint: null, meta: ownerError() };
     }
     if (cur.orchestration && cur.status !== 'needs_confirmation') return { blueprint: null, meta: { ok: false, code: 'NOT_WAITING' } };
@@ -2610,8 +2677,13 @@ export function advanceBlueprintStage({
     const v2 = isV2Blueprint(cur);
     const nextStatus = sliceId ? sanitizeSliceStatus(status, cur.version || 1, 'completed') : sanitizeStageStatus(status, 'completed');
 
-    if (cur.orchestration && (cur.activeConversationId !== conversationId ||
-        (workspaceRoot && relative(resolve(workspaceRoot), resolve(cur.workspaceRoot))))) {
+    if (cur.orchestration && workspaceRoot && relative(resolve(workspaceRoot), resolve(cur.workspaceRoot))) {
+      return { blueprint: null, meta: ownerError() };
+    }
+    if (cur.orchestration && !conversationId) {
+      return { blueprint: null, meta: missingConversationError() };
+    }
+    if (cur.orchestration && cur.activeConversationId !== conversationId) {
       return { blueprint: null, meta: ownerError() };
     }
     if (cur.status === 'draft' || cur.status === 'needs_confirmation' || cur.status === 'abandoned') {
@@ -2770,6 +2842,36 @@ export function advanceBlueprintStage({
         if (nextStatus === 'in_review') {
           let snapDigest = '';
           if (cur.orchestration) {
+            // 交回前先尝试从宿主回执为尚未确认的活跃可写租约自动补齐成员身份，避免空身份静默落入 handed_back 死锁
+            for (const att of cur.runtime.attempts) {
+              if (att.sliceId !== foundSlice.id || !['reserved', 'unconfirmed_timeout'].includes(att.status) ||
+                  !['implement', 'freeze', 'repair'].includes(att.mode) || (att.memberIdentity && att.confirmedAt)) {
+                continue;
+              }
+              const resolved = resolveAttemptHostIdentity(cur, att, { appDataDir, now });
+              if (resolved.ok) {
+                att.memberIdentity = resolved.memberIdentity;
+                att.confirmedAt = resolved.confirmedAt;
+                const prevEv = cur.runtime.sliceEvidence[foundSlice.id] || {};
+                cur.runtime.sliceEvidence[foundSlice.id] = {
+                  ...prevEv,
+                  authors: dedupeStrings([...(prevEv.authors || []), resolved.memberIdentity]),
+                  ...(att.mode === 'repair' ? {
+                    repairers: dedupeStrings([...(prevEv.repairers || []), resolved.memberIdentity]),
+                    repairAuthorized: dedupeStrings([...(prevEv.repairAuthorized || []), resolved.memberIdentity])
+                  } : {})
+                };
+              } else if (resolved.ambiguous || att.status === 'unconfirmed_timeout') {
+                return {
+                  blueprint: null,
+                  meta: {
+                    ok: false,
+                    code: 'ATTEMPT_UNCONFIRMED',
+                    message: `${resolved.reason || `切片 ${foundSlice.id} 存在未核实的超时派工（${att.attemptId}）`}，请先运行 blueprint-cli confirm 对账后再交回 in_review。`
+                  }
+                };
+              }
+            }
             const cp = checkSliceDelivery(cur, targetPhase, foundSlice, 'checkpoint', { dataDir, appDataDir, match: matchPathToScopes, now });
             if (!cp.ok) return { blueprint: null, meta: cp };
             snapDigest = cp.scopedDigest;
@@ -2785,7 +2887,7 @@ export function advanceBlueprintStage({
           }
           // 释放本切片的活跃可写租约与资源锁
           for (const att of cur.runtime.attempts) {
-            if (att.sliceId === foundSlice.id && ['reserved', 'confirmed'].includes(att.status) && ['implement', 'freeze', 'repair'].includes(att.mode)) {
+            if (att.sliceId === foundSlice.id && ['reserved', 'confirmed', 'unconfirmed_timeout'].includes(att.status) && ['implement', 'freeze', 'repair'].includes(att.mode)) {
               att.status = 'handed_back';
               att.endedAt = now;
               if (snapDigest) att.snapshotAfter = snapDigest;
@@ -3329,13 +3431,52 @@ export function closeBlueprint({
     if (conversationId) clearBlueprintBinding(conversationId, { dataDir, now });
     return { ok: true, blueprintPath: targetPath, blueprint: null };
   }
+  let takeoverAbandoned = false;
+  let prevOwnerId = '';
   const rmw = updateBlueprint(targetPath, (cur) => {
     if (!cur) {
       return { blueprint: null, meta: { ok: false, code: 'BLUEPRINT_CORRUPTED', message: '蓝图文件损坏无法解析' } };
     }
-    if (cur.orchestration && (cur.activeConversationId !== conversationId ||
-        (workspaceRoot && relative(resolve(workspaceRoot), resolve(cur.workspaceRoot))))) {
+    if (cur.orchestration && workspaceRoot && relative(resolve(workspaceRoot), resolve(cur.workspaceRoot))) {
       return { blueprint: null, meta: ownerError() };
+    }
+    if (cur.orchestration && !conversationId) {
+      return { blueprint: null, meta: missingConversationError() };
+    }
+    if (cur.orchestration && cur.activeConversationId !== conversationId) {
+      // 仅允许新根会话安全废弃「已暂停 + 关联接力链已硬停且同工作区 + 无在途切片/租约/资源 + 本地 DB 实证原根家族无运行中成员」的孤儿蓝图
+      const relayPath = getWorkspaceRelayStatePath(cur.workspaceRoot);
+      const relay = relayPath && existsSync(relayPath) ? readRelayState(relayPath) : null;
+      const hasInProgressSlice = (cur.phases || []).some(p =>
+        (p.stages?.build?.waves || []).some(w => (w.slices || []).some(s => s.status === 'in_progress'))
+      );
+      const hasActiveLease = (cur.runtime?.attempts || []).some(a =>
+        ['implement', 'freeze', 'repair'].includes(a.mode) && ['reserved', 'confirmed', 'unconfirmed_timeout'].includes(a.status)
+      );
+      const hasActiveResources = Boolean(cur.runtime?.activeResources && Object.keys(cur.runtime.activeResources).length > 0);
+      const relayHardStopped = Boolean(
+        relay && relay.hardStopped && !relay.enabled && !relay.pendingHandoff &&
+        relay.workspaceRoot && !relative(resolve(cur.workspaceRoot), resolve(relay.workspaceRoot)) &&
+        (!relay.activeConversationId || relay.activeConversationId === cur.activeConversationId)
+      );
+      const rootIdle = inspectBlueprintRootIdle(cur, { appDataDir });
+      const canSafelyAbandonOrphan = Boolean(
+        abandoned &&
+        isSafeConversationId(conversationId) &&
+        !['completed', 'abandoned'].includes(cur.status) &&
+        cur.paused &&
+        relayHardStopped &&
+        !hasInProgressSlice &&
+        !hasActiveLease &&
+        !hasActiveResources &&
+        rootIdle.ok &&
+        rootIdle.checked
+      );
+      if (!canSafelyAbandonOrphan) {
+        return { blueprint: null, meta: ownerError() };
+      }
+      takeoverAbandoned = true;
+      prevOwnerId = cur.activeConversationId;
     }
     if (cur.orchestration && !abandoned && cur.status === 'completed') {
       const current = verifyStoredDelivery(cur, {dataDir,now,match:matchPathToScopes});
@@ -3359,6 +3500,14 @@ export function closeBlueprint({
     cur.status = abandoned ? 'abandoned' : 'completed';
     if (isV2Blueprint(cur) && cur.runtime) {
       cur.runtime.coordinatorWriteLocked = false;
+      if (takeoverAbandoned) {
+        cur.runtime.abandonedAudit = {
+          by: conversationId,
+          reason: redactCredentialText(reason || '').slice(0, 240),
+          at: now,
+          takeover: true
+        };
+      }
     }
     cur.updatedAt = now;
     return { blueprint: cur, meta: { ok: true } };
@@ -3371,7 +3520,11 @@ export function closeBlueprint({
   const boardPath = syncExecutionBoardFile(saved);
 
   if (conversationId) clearBlueprintBinding(conversationId, { dataDir, now });
-  if (stopRelay && saved.relay.linked) {
+  if (prevOwnerId && prevOwnerId !== conversationId) {
+    clearBlueprintBinding(prevOwnerId, { dataDir, now });
+    clearRelayBinding(prevOwnerId, { dataDir, now });
+  }
+  if (stopRelay && saved.relay.linked && !takeoverAbandoned) {
     try {
       stopRelayChain({
         workspaceRoot: saved.workspaceRoot,
@@ -3385,7 +3538,7 @@ export function closeBlueprint({
       // Fail-Open
     }
   }
-  return { ok: true, blueprintPath: targetPath, boardPath, blueprint: saved };
+  return { ok: true, blueprintPath: targetPath, boardPath, blueprint: saved, ...(takeoverAbandoned ? { takeoverAbandoned: true } : {}) };
 }
 
 /**

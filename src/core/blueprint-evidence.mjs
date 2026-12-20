@@ -1,6 +1,7 @@
 // 只从宿主的根/成员关系和配对回执生成事实，不接收 CLI 提交的成员名单、测试结论或源码。
 import { readFileSync, statSync } from 'node:fs';
-import { relative, resolve, join, isAbsolute } from 'node:path';
+import { tmpdir } from 'node:os';
+import { relative, resolve, join, isAbsolute, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
@@ -58,6 +59,45 @@ const local = (root, file) => {
 };
 const isWorkspaceBusinessPath = (rel) => Boolean(rel && !PROCESS_FILES.has(rel) && !rel.startsWith('.tiangong/'));
 
+function formatOutOfWorkspaceTarget(rawPath) {
+  const raw = String(rawPath || '').trim();
+  if (!raw) return '(未知路径)';
+  try {
+    const target = raw.startsWith('file:') ? fileURLToPath(raw) : raw;
+    const abs = resolve(target);
+    const tmpRoot = resolve(tmpdir());
+    const relTmp = relative(tmpRoot, abs).replaceAll('\\', '/');
+    if (relTmp && !isAbsolute(relTmp) && !relTmp.startsWith('../') && relTmp !== '..') {
+      return `<Temp>/${redactCredentialText(relTmp).slice(0, 80)}`;
+    }
+    const name = basename(abs) || 'unknown';
+    return `<仓外>/${redactCredentialText(name).slice(0, 80)}`;
+  } catch {
+    return '<仓外>/(无效路径)';
+  }
+}
+
+function atOrAfterFrozen(r, frozenAt, { missingAsAfter = true } = {}) {
+  if (!frozenAt) return true;
+  if (!Number.isFinite(r?.at) || r.at <= 0) return missingAsAfter;
+  const bound = r.atTruncatedToSecond ? r.at + 999 : r.at;
+  return bound >= frozenAt;
+}
+
+function describeOutOfScopeWrites(receipts, scopes, match) {
+  const targets = [];
+  const seen = new Set();
+  for (const r of receipts) {
+    if (r.path && match(r.path, scopes)) continue;
+    const label = r.path ? displayName(r.path) : (r.outOfWorkspaceTarget || '(仓外路径)');
+    if (!seen.has(label)) {
+      seen.add(label);
+      targets.push(label);
+    }
+  }
+  return targets;
+}
+
 function unwrapJsonObject(raw) {
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
   if (typeof raw !== 'string') return {};
@@ -79,7 +119,7 @@ const ALL_WRITE_TOOLS = new Set([
   'write_to_file', 'patch_file', 'apply_patch', ...BATCH_EDIT_TOOLS
 ]);
 
-function extractWritePathsFromArgs(name, rawArgs, root) {
+function extractWriteEntriesFromArgs(name, rawArgs, root) {
   const lower = String(name || '').trim().toLowerCase();
   const args = unwrapJsonObject(rawArgs);
   const out = [];
@@ -99,13 +139,14 @@ function extractWritePathsFromArgs(name, rawArgs, root) {
       if (!raw) continue;
       const full = cwd && !isAbsolute(raw) ? join(cwd, raw) : raw;
       const rel = local(root, full);
-      if (rel) out.push(rel);
+      out.push({ path: rel, outOfWorkspaceTarget: rel ? '' : formatOutOfWorkspaceTarget(full) });
     }
     return out;
   }
   const raw = unwrapJsonString(args?.Path ?? args?.TargetFile ?? args?.path ?? args?.filePath ?? args?.AbsolutePath ?? '');
+  if (!raw) return out;
   const rel = local(root, raw);
-  if (rel) out.push(rel);
+  out.push({ path: rel, outOfWorkspaceTarget: rel ? '' : formatOutOfWorkspaceTarget(raw) });
   return out;
 }
 
@@ -170,7 +211,7 @@ function withFileOperations(members, snapshot, targets) {
           for (const path of targets) writes.push({ ...r, path, fileOperation: true, confirmed: false });
         }
       }
-      if (r.name !== 'run_command' || !r.passed || !r.operations || !(r.at >= (snapshot.frozenAt || 0))) continue;
+      if (r.name !== 'run_command' || !r.passed || !r.operations || !atOrAfterFrozen(r, snapshot.frozenAt, { missingAsAfter: false })) continue;
       for (const { from, to } of r.operations) {
         const confirmed = changed.has(normPathKey(from)) && deleted.has(normPathKey(from)) &&
           (!to || (changed.has(normPathKey(to)) && !deleted.has(normPathKey(to))));
@@ -188,7 +229,7 @@ function isWriteReceipt(r) {
 }
 
 function provesFile(r, key, snapshot) {
-  return isWriteReceipt(r) && (!snapshot.frozenAt || r.at >= snapshot.frozenAt) &&
+  return isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt, { missingAsAfter: false }) &&
     normPathKey(r.path) === key && (r.fileOperation ? r.confirmed : !snapshot.deletedFiles?.some(f => normPathKey(f) === key));
 }
 
@@ -306,8 +347,10 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
     if (entry.type === 'PLANNER_RESPONSE') {
       incomplete();
       pending = [];
+      const rawCreatedAt = typeof entry.created_at === 'string' ? entry.created_at : '';
+      const atTruncatedToSecond = rawCreatedAt.trim() !== '' && !/\.\d+/.test(rawCreatedAt);
       requests = (entry.tool_calls || []).map(call => ({ ...call, model: entry.model,
-        at: Date.parse(entry.created_at), callKey: toolCallKey(call.id ?? call.tool_call_id) }));
+        at: Date.parse(rawCreatedAt), atTruncatedToSecond, callKey: toolCallKey(call.id ?? call.tool_call_id) }));
       batch = pendingToolBatch(requests);
       continue;
     }
@@ -349,7 +392,9 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
     const { name, args = {}, model, at } = call;
     const lowerName = String(name || '').trim().toLowerCase();
     const header = resultHeader(entry.content);
-    const completedAt = Date.parse(header.completed || entry.created_at);
+    const rawCompleted = header.completed || entry.created_at || '';
+    const completedAt = Date.parse(rawCompleted);
+    const completedAtTruncatedToSecond = typeof rawCompleted === 'string' && rawCompleted.trim() !== '' && !/\.\d+/.test(rawCompleted);
 
     const innerArgs = batchCheckArgs(lowerName, args);
     if (innerArgs) {
@@ -416,38 +461,43 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
     const operations = command && passed && !entry.truncated_fields?.length && !entry.is_error && !entry.isError &&
       commandExitCode(header.body) === 0 && !/^(?:.*\b(?:error|failed|denied)\b|.*错误)/im.test(header.body)
       ? fileOperations(cmd, cwd, root) : [];
-    const writePaths = ALL_WRITE_TOOLS.has(lowerName)
-      ? extractWritePathsFromArgs(lowerName, args, root)
+    const writeEntries = ALL_WRITE_TOOLS.has(lowerName)
+      ? extractWriteEntriesFromArgs(lowerName, args, root)
       : (lowerName === 'call_mcp_tool' && /^(?:fast_)?apply_edits$/i.test(String(unwrapJsonString(args.ToolName ?? args.toolName ?? '')))
-          ? extractWritePathsFromArgs('fast_apply_edits', unwrapJsonObject(args.Arguments ?? args.arguments ?? {}), root)
+          ? extractWriteEntriesFromArgs('fast_apply_edits', unwrapJsonObject(args.Arguments ?? args.arguments ?? {}), root)
           : []);
 
-    if (writePaths.length > 1) {
-      for (const wp of writePaths) {
+    if (writeEntries.length > 1) {
+      for (const we of writeEntries) {
         pending.push({
           name: lowerName === 'call_mcp_tool' ? 'fast_apply_edits' : name,
-          model, at, completedAt, passed, patches: [], path: wp,
+          model, at, completedAt, passed, patches: [], path: we.path,
+          ...(we.outOfWorkspaceTarget ? { outOfWorkspaceTarget: we.outOfWorkspaceTarget } : {}),
+          ...(call.atTruncatedToSecond ? { atTruncatedToSecond: true } : {}),
           command: '', cwd: '', skipped: false, report: ''
         });
       }
     } else {
       pending.push({
-        name: lowerName === 'call_mcp_tool' && writePaths.length === 1 ? 'fast_apply_edits' : name,
+        name: lowerName === 'call_mcp_tool' && writeEntries.length === 1 ? 'fast_apply_edits' : name,
         model, at, passed, patches,
+        ...(call.atTruncatedToSecond ? { atTruncatedToSecond: true } : {}),
         ...(name === 'swarm' && passed ? { swarm: swarmReceipt(entry, call) } : {}),
-        ...(name === 'invoke_subagent' && passed ? { created: creationReceipt(header.body, args) } : {}),
+        ...(name === 'invoke_subagent' && passed ? { created: (() => { const c = creationReceipt(header.body, args); return c ? { ...c, request: call.callKey } : null; })() } : {}),
         ...(name === 'send_message' && passed && typeof args.Message === 'string' && args.Message.trim()
           ? { recipient: digest(String(unwrapJsonString(args.Recipient || ''))) } : {}),
         ...(Number.isFinite(readBoardSince) ? { readBoardSince } : {}),
         ...(readBoardChannel ? { readBoardChannel } : {}),
         completedAt,
+        ...(completedAtTruncatedToSecond ? { completedAtTruncatedToSecond: true } : {}),
         ...(range ? { range: range.slice(1).map(Number) } : {}),
         ...(partialRange ? { partialRange } : {}),
         ...(cmdDiffEvidence?.hunksByFile?.size ? { diffHunks: cmdDiffEvidence.hunksByFile } : {}),
         ...(cmdDiffEvidence?.deletedFiles?.size ? { diffDeleted: cmdDiffEvidence.deletedFiles } : {}),
         ...(batchDiffEvidence?.hunksByFile?.size ? { batchDiffHunks: batchDiffEvidence.hunksByFile } : {}),
         ...(batchDiffEvidence?.deletedFiles?.size ? { batchDiffDeleted: batchDiffEvidence.deletedFiles } : {}),
-        path: writePaths[0] ?? local(root, args.Path ?? args.TargetFile ?? args.path ?? args.filePath),
+        path: writeEntries[0] ? writeEntries[0].path : local(root, args.Path ?? args.TargetFile ?? args.path ?? args.filePath),
+        ...(writeEntries[0]?.outOfWorkspaceTarget ? { outOfWorkspaceTarget: writeEntries[0].outOfWorkspaceTarget } : {}),
         command: cmd,
         ...(operations.length ? { operations } : {}),
         ...(reviewRead ? { reviewRead: true } : {}),
@@ -653,7 +703,7 @@ function coordinatorWroteBusinessFile(coordinator, frozenAt) {
   return coordinator.receipts.some((r) =>
     isWriteReceipt(r) &&
     isWorkspaceBusinessPath(r.path) &&
-    (!frozenAt || !r.at || r.at >= frozenAt)
+    atOrAfterFrozen(r, frozenAt)
   );
 }
 
@@ -919,6 +969,162 @@ export function confirmSliceWriteHandover(bp, slice, memberName, { appDataDir, d
   };
 }
 
+const MAX_DISPATCH_MATCH_WINDOW_MS = 300_000;
+
+/**
+ * 仅从宿主数据库与根会话完整转录核实单条未确认派工的唯一成员身份，供 advance in_review 在交回前自动补确认。
+ */
+export function resolveAttemptHostIdentity(bp, att, { appDataDir, now = Date.now() } = {}) {
+  if (!bp?.activeConversationId || !att?.memberName || !att?.requestedAt || !isSafeConversationId(bp.activeConversationId)) {
+    return { ok: false, ambiguous: false };
+  }
+  if (att.generation && bp.runtime?.generation && att.generation !== bp.runtime.generation) {
+    return { ok: false, ambiguous: true, reason: `切片 ${att.sliceId} 尝试世代与当前蓝图世代不符` };
+  }
+  let sawLiveHostWorker = false;
+  try {
+    const agRoot = getAntigravityRoot(appDataDir);
+    if (!requirePlainPath(join(agRoot, 'conversation_summaries.db'), { optional: true })) {
+      return { ok: false, ambiguous: false };
+    }
+    const rootId = att.rootConversationId || bp.activeConversationId;
+    if (!isSafeConversationId(rootId)) return { ok: false, ambiguous: false };
+    const family = readConversationFamilySummaries(rootId, { appDataDir, maxAncestorHops: 0, maxDescendantDepth: 1 });
+    const anchor = family.find(r => r.conversationId === rootId);
+    if (!anchor || anchor.parentConversationId || !anchor.projectId) {
+      return { ok: false, ambiguous: false };
+    }
+    const wsMatches = (anchor.workspaceUris || []).length === 0 || (anchor.workspaceUris || []).some(uri => {
+      try { return !relative(resolve(bp.workspaceRoot), fileURLToPath(uri)); } catch { return false; }
+    });
+    if (!wsMatches) return { ok: false, ambiguous: false };
+
+    const candidates = family.filter(row =>
+      row.parentConversationId === rootId && !row.isForked && row.projectId === anchor.projectId &&
+      row.agentName === att.memberName
+    );
+    const descriptorById = new Map();
+    for (const row of candidates) {
+      if (!isSafeConversationId(row.conversationId)) continue;
+      let desc = null;
+      try { desc = readDescriptor(row, agRoot); } catch { /* ignore */ }
+      descriptorById.set(row.conversationId, desc);
+      if (!row.killed && desc?.typeName === 'worker' && desc.role === `Swarm Worker (${att.memberName})`) {
+        sawLiveHostWorker = true;
+      }
+    }
+
+    const rootLogsDir = join(agRoot, 'brain', rootId, '.system_generated', 'logs');
+    let rootLogFile = '';
+    for (const fname of ['transcript_full.jsonl', 'transcript.jsonl']) {
+      const cand = join(rootLogsDir, fname);
+      if (requirePlainPath(cand, { optional: true })) { rootLogFile = cand; break; }
+    }
+    if (!rootLogFile || statSync(rootLogFile).size > 32 * 1024 * 1024) {
+      return sawLiveHostWorker
+        ? { ok: false, ambiguous: true, reason: `切片 ${att.sliceId} 成员 ${displayName(att.memberName)} 根会话转录缺失或超限，无法自动核实身份` }
+        : { ok: false, ambiguous: false };
+    }
+
+    const rawLines = readFileSync(rootLogFile, 'utf8').split(/\r?\n/);
+    const entries = [];
+    let hadMalformedNonTail = false;
+    for (let i = 0; i < rawLines.length; i++) {
+      const line = rawLines[i].trim();
+      if (!line) continue;
+      try {
+        entries.push(JSON.parse(line));
+      } catch {
+        // 仅忽略文件尾未落完半行；中间坏行记为受损
+        if (i < rawLines.length - 1) hadMalformedNonTail = true;
+      }
+    }
+    const receipts = collectBlueprintReceipts(entries, bp.workspaceRoot, { memberDir: join(agRoot, 'brain', rootId, '.system_generated') });
+    const swarms = receipts.filter(r => r.passed && r.swarm)
+      .map(r => ({ ...r.swarm, at: r.at, end: r.completedAt, endTruncatedToSecond: Boolean(r.completedAtTruncatedToSecond) }));
+    const created = receipts.filter(r => r.name === 'invoke_subagent' && r.passed && r.created)
+      .map(r => ({ ...r.created, at: r.at, end: r.completedAt, endTruncatedToSecond: Boolean(r.completedAtTruncatedToSecond) }));
+    const reqKey = toolCallKey(att.requestId);
+    const inWindow = (c) => {
+      const endBound = c.endTruncatedToSecond ? c.end + 999 : c.end;
+      return (!c.request || c.request === reqKey) &&
+        c.at <= att.requestedAt &&
+        endBound >= att.requestedAt &&
+        att.requestedAt - c.at <= MAX_DISPATCH_MATCH_WINDOW_MS;
+    };
+
+    const matches = [];
+    for (const row of candidates) {
+      if (!isSafeConversationId(row.conversationId)) continue;
+      const rowId = digest(row.conversationId);
+      const desc = descriptorById.get(row.conversationId) || null;
+      const swarmHits = swarms.filter(c => c.id === rowId && c.name === att.memberName && inWindow(c));
+      if (swarmHits.length === 1) {
+        matches.push({ rowId, end: swarmHits[0].end });
+        continue;
+      }
+      const subHits = created.filter(c =>
+        c.id === rowId && c.role === att.memberName &&
+        !READ_ONLY_OR_SANDBOX_SUBAGENTS.has(c.typeName) &&
+        inWindow(c)
+      );
+      if (subHits.length === 1 && (!desc || (desc.role === att.memberName && desc.typeName === subHits[0].typeName))) {
+        matches.push({ rowId, end: subHits[0].end });
+      }
+    }
+    const windowSwarmHits = swarms.filter(c => c.name === att.memberName && inWindow(c));
+    const windowSubHits = created.filter(c => c.role === att.memberName && !READ_ONLY_OR_SANDBOX_SUBAGENTS.has(c.typeName) && inWindow(c));
+    const totalWindowHits = windowSwarmHits.length + windowSubHits.length;
+    if (matches.length === 1 && totalWindowHits === 1) {
+      const confirmedAt = Math.max(att.requestedAt, Number.isFinite(matches[0].end) ? matches[0].end : now);
+      return { ok: true, memberIdentity: matches[0].rowId, confirmedAt };
+    }
+    if (matches.length > 1 || totalWindowHits > 1 || sawLiveHostWorker || totalWindowHits > 0 || (hadMalformedNonTail && candidates.some(r => !r.killed))) {
+      return {
+        ok: false,
+        ambiguous: true,
+        reason: (matches.length > 1 || totalWindowHits > 1)
+          ? `切片 ${att.sliceId} 成员 ${displayName(att.memberName)} 匹配到多个宿主派工回执（${Math.max(matches.length, totalWindowHits)}）`
+          : `切片 ${att.sliceId} 成员 ${displayName(att.memberName)} 存在未确认的宿主派工，但无法唯一匹配创建回执与成员身份`
+      };
+    }
+    return { ok: false, ambiguous: false };
+  } catch {
+    return sawLiveHostWorker
+      ? { ok: false, ambiguous: true, reason: `读取切片 ${att.sliceId} 宿主派工转录失败，请先核实后确认` }
+      : { ok: false, ambiguous: false };
+  }
+}
+
+/**
+ * 核查蓝图原根会话及其全部非系统子成员是否已空闲或退役，供跨会话安全废弃孤儿硬停蓝图前做防并发核验（DB 缺失或不可读一律 Fail-Closed）。
+ */
+export function inspectBlueprintRootIdle(bp, { appDataDir } = {}) {
+  if (!bp?.activeConversationId || !isSafeConversationId(bp.activeConversationId)) {
+    return { ok: false, checked: false, activeMembers: [] };
+  }
+  try {
+    const agRoot = getAntigravityRoot(appDataDir);
+    if (!requirePlainPath(join(agRoot, 'conversation_summaries.db'), { optional: true })) {
+      return { ok: false, checked: false, activeMembers: [] };
+    }
+    const rows = readConversationFamilySummaries(bp.activeConversationId, {
+      appDataDir,
+      maxAncestorHops: 0,
+      maxDescendantDepth: 32
+    });
+    if (!rows.some(row => row.conversationId === bp.activeConversationId)) {
+      return { ok: false, checked: false, activeMembers: [] };
+    }
+    const activeMembers = rows
+      .filter(row => !row.killed && !isSwarmSystemRoleName(row.agentName) && (row.isRunning || row.notFullyIdle))
+      .map(row => row.conversationId === bp.activeConversationId ? 'root' : displayName(row.agentName || row.conversationId));
+    return { ok: activeMembers.length === 0, checked: true, activeMembers };
+  } catch {
+    return { ok: false, checked: false, activeMembers: [] };
+  }
+}
+
 function resolveMemberIdentityMatcher(members, root, previousRoots = []) {
   const allowedRoots = new Set([root, ...(Array.isArray(previousRoots) ? previousRoots : [])].filter(Boolean));
   const allowedRootHashes = new Set([...allowedRoots].map(r => digest(r)));
@@ -1171,7 +1377,8 @@ export function evaluateSliceEvidence({
   for (const m of members) {
     if (allowedRootHashes.has(m.id)) continue;
     const isOwner = [...authorizedNames].some(name => owns(m, name, sliceAttempts));
-    const wroteInSlice = m.receipts.some(r => isWriteReceipt(r) && r.path && match(r.path, slice.writeScopes));
+    // 过滤冻结基线/当前蓝图创建之前的历史写入，避免同根废弃旧蓝图的退役成员污染新蓝图验收
+    const wroteInSlice = m.receipts.some(r => isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt) && r.path && match(r.path, slice.writeScopes));
     if (!isOwner && !wroteInSlice) continue;
     if (!isOwner && wroteInSlice) {
       authors.add(m.id);
@@ -1199,9 +1406,12 @@ export function evaluateSliceEvidence({
     if (m.models.length !== 1 || !expectedModels.has(String(m.models[0] || '').toLowerCase())) {
       issues.push(`切片 ${slice.id} 实施/修复成员 ${displayName(m.name)} 实际模型档位不符`);
     }
-    const writeReceipts = m.receipts.filter(r => isWriteReceipt(r) && (!snapshot.frozenAt || !r.at || r.at >= snapshot.frozenAt));
-    if (writeReceipts.some(r => !r.path || !match(r.path, slice.writeScopes))) {
-      issues.push(`切片 ${slice.id} 成员 ${displayName(m.name)} 越界写入了范围外文件`);
+    const writeReceipts = m.receipts.filter(r => isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt));
+    const outOfScope = describeOutOfScopeWrites(writeReceipts, slice.writeScopes, match);
+    if (outOfScope.length) {
+      const hasExternal = writeReceipts.some(r => !r.path);
+      const tip = hasExternal ? '（Swarm 切片内禁止用写文件工具在仓外 Temp 建脚本或临时工程，请仅用官方构建/测试命令验证）' : '';
+      issues.push(`切片 ${slice.id} 成员 ${displayName(m.name)} 越界写入了范围外文件（${outOfScope.length}）：${outOfScope.slice(0, 5).join('、')}${tip}`);
     }
     if (writeReceipts.length > 0) {
       authors.add(m.id);
@@ -1336,7 +1546,7 @@ export function evaluateBlueprintEvidence({
     if (slice.transfer) {
       const retired = members.find(m => m.id === slice.transfer.retired);
       if (!retired?.idle || !retired.killed || !allowedRoots.has(retired.parent) || retired.name !== slice.transfer.from ||
-          retired.receipts.some(r => isWriteReceipt(r) && (!r.path || !match(r.path, slice.writeScopes)))) return missing('替补交接证据不符');
+          retired.receipts.some(r => isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt) && (!r.path || !match(r.path, slice.writeScopes)))) return missing('替补交接证据不符');
       authors.add(retired.id);
     }
     if (owners.length !== 1 || !owners[0].idle || !expectedModels.size || owners[0].models.length !== 1 || !expectedModels.has(owners[0].models[0])) {
@@ -1344,8 +1554,13 @@ export function evaluateBlueprintEvidence({
     }
     const owner = owners[0];
     if (allowedRootHashes.has(owner.id)) return missing('协调者不能冒充独立成员');
-    const files = owner.receipts.filter(r => isWriteReceipt(r));
-    if (!files.length || files.some(r => !r.path || !match(r.path, slice.writeScopes))) return missing('写入范围未确认：' + slice.id);
+    const files = owner.receipts.filter(r => isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt));
+    const ownerOutOfScope = describeOutOfScopeWrites(files, slice.writeScopes, match);
+    if (!files.length || ownerOutOfScope.length) {
+      return missing(ownerOutOfScope.length
+        ? `写入范围未确认：${slice.id}（越界：${ownerOutOfScope.slice(0, 5).join('、')}）`
+        : '写入范围未确认：' + slice.id);
+    }
     authors.add(owner.id);
 
     // 若存在受控审改修复成员，同样核验模型档位与范围并计入 authors（不得自证）
@@ -1359,8 +1574,11 @@ export function evaluateBlueprintEvidence({
         if (rm.models.length !== 1 || !allowedRepairModels.has(rm.models[0])) {
           return missing('受控审改修复成员模型档位不符：' + slice.id);
         }
-        const rFiles = rm.receipts.filter(r => isWriteReceipt(r));
-        if (rFiles.some(r => !r.path || !match(r.path, slice.writeScopes))) return missing('受控审改修复成员越界写入：' + slice.id);
+        const rFiles = rm.receipts.filter(r => isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt));
+        const repairOutOfScope = describeOutOfScopeWrites(rFiles, slice.writeScopes, match);
+        if (repairOutOfScope.length) {
+          return missing(`受控审改修复成员越界写入：${slice.id}（${repairOutOfScope.slice(0, 5).join('、')}）`);
+        }
         authors.add(rm.id);
       }
     }
@@ -1369,7 +1587,7 @@ export function evaluateBlueprintEvidence({
   const changedKeys = new Set(snapshot.files.map(normPathKey));
   for (const m of members) {
     if (!authors.has(m.id) && m.receipts.some(r => isWriteReceipt(r) && changedKeys.has(normPathKey(r.path)) &&
-        (!snapshot.frozenAt || !r.at || r.at >= snapshot.frozenAt))) return missing('成员归属异常：非作者写入了交付范围');
+        atOrAfterFrozen(r, snapshot.frozenAt))) return missing('成员归属异常：非作者写入了交付范围');
   }
   for (const path of snapshot.files) {
     const key = normPathKey(path);
@@ -1733,7 +1951,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
     const snapshot = sliceSnapshot(bp, phase, slice, phaseStored, roles, match, contracts);
     if (!snapshot.ok) return missing('切片局部快照不可用：' + slice.id);
 
-    const frozenAt = stored.frozenAt || phaseStored?.frozenAt || bp.runtime?.baseline?.frozenAt || 0;
+    const frozenAt = stored.frozenAt || phaseStored?.frozenAt || bp.runtime?.baseline?.frozenAt || bp.createdAt || 0;
     snapshot.frozenAt = frozenAt;
 
     if (stage === 'checkpoint') {

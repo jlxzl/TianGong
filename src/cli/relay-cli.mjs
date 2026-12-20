@@ -23,6 +23,8 @@ import {
   stopRelayChain
 } from '../core/relay.mjs';
 import { loadSettings } from '../core/settings.mjs';
+import { readPlanJson } from '../core/plan-file.mjs';
+import { getRepoTiangongPath } from '../core/repo-tiangong.mjs';
 import {
   CLI_EXIT_CODES,
   exitCodeToOutcome,
@@ -439,19 +441,30 @@ export async function runRelayCli(argv = process.argv.slice(2)) {
     }
 
     if (command === 'stop' || command === 'clear') {
+      const hardStop = Boolean(flags['hard-stop']);
       const res = stopRelayChain({
         workspaceRoot,
         statePath,
         conversationId,
-        hardStop: Boolean(flags['hard-stop']),
+        hardStop,
         reason: typeof flags.reason === 'string' ? flags.reason : '',
         dataDir
       });
       const exitCode = res.ok === false ? CLI_EXIT_CODES.ERROR : CLI_EXIT_CODES.OK;
-      return emitRelayOutput({ command: 'stop', ...res }, exitCode, {
+      const textLines = [res.ok === false ? `! ${res.message || '停止接力失败'}` : '已关闭接力链并解除绑定。'];
+      let hint = '';
+      if (res.ok !== false && hardStop && workspaceRoot) {
+        const bp = readPlanJson(getRepoTiangongPath(workspaceRoot, 'blueprint'));
+        if (bp && bp.kind !== 'research' && !['completed', 'abandoned'].includes(bp.status)) {
+          const wsDisplay = workspaceRoot.replaceAll('\\', '/');
+          hint = `提示：当前工作区仍有未关闭蓝图（status=${bp.status}${bp.paused ? ', paused' : ''}）；若确认放弃请同步执行 blueprint-cli close --workspace "${wsDisplay}" --conversation "${conversationId || '<当前根会话ID>'}" --abandoned --reason "..."（若已暂停且无在途成员，新根会话也可直接执行 blueprint-cli close --workspace "${wsDisplay}" --conversation "<新根会话ID>" --abandoned --reason "..." 废弃旧蓝图）。`;
+          textLines.push(hint);
+        }
+      }
+      return emitRelayOutput({ command: 'stop', ...res, ...(hint ? { hint } : {}) }, exitCode, {
         compact,
-        textLines: [res.ok === false ? `! ${res.message || '停止接力失败'}` : '已关闭接力链并解除绑定。'],
-        doneFields: { hardStop: Boolean(flags['hard-stop']) }
+        textLines,
+        doneFields: { hardStop }
       });
     }
 
