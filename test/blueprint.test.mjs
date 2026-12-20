@@ -217,7 +217,13 @@ test('自主编排：暂停、重启仍保留预占，未确认退役禁止转�
   const first = initBlueprint(makeSampleEngineeringBlueprint({ orchestration: 'swarm' }), ctx);
   assert.equal(first.ok, true);
   assert.equal(advanceBlueprintStage({ ...ctx, stage: 'freeze' }).ok, true);
-  assert.equal(advanceBlueprintStage({ ...ctx, sliceId: 'S1', status: 'in_progress' }).ok, true);
+  assert.equal(advanceBlueprintStage({ ...ctx, sliceId: 'S1', status: 'in_progress' }).code, 'DISPATCH_CLAIM_REQUIRED');
+  assert.equal(dispatchHookEvent('PreToolUse', {
+    conversationId: ctx.conversationId,
+    workspacePaths: [env.workspaceRoot],
+    lastUserInput: '开始实施 S1',
+    toolCall: { id: 'req-swap-s1', name: 'swarm', args: { action: 'add', name: 'worker-a', model: 'gemini-4-hydrogen-xhigh', brief: '做 A' } }
+  }, { ...env }).decision, 'allow');
   assert.equal(setBlueprintPaused({ ...ctx, paused: true }).ok, true);
   assert.equal(advanceBlueprintStage({ ...ctx, sliceId: 'S1' }).ok, false);
   assert.equal(setBlueprintPaused({ ...ctx, paused: false, conversationId: 'other' }).ok, false);

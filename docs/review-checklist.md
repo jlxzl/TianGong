@@ -42,7 +42,8 @@
 - **蓝图证据时间界、真机无 `tool_call_id` 转录与孤儿蓝图安全废弃**：
   - 宿主转录扫描优先读取完整转录 `transcript_full.jsonl` 再回退 `transcript.jsonl`（防精简版长 `brief` 触发 `truncated_fields: ["tool_calls"]`），并适配真机 Antigravity `tool_calls` 不含 `id`/`tool_call_id` 及整秒时间戳截断（无 `.SSS` 时按 `+999ms` 上界判断，保留带毫秒精确测试行为）；
   - `evaluateSliceEvidence` / `evaluateBlueprintEvidence` 检查未授权写入与作者越界写入均必须带 `snapshot.frozenAt`（兜底 `bp.createdAt`）时间下限过滤，防止同根废弃重建蓝图时被旧蓝图退役成员的历史写入污染，且越界报错必须输出脱敏后的具体越界路径；
-  - `advance --status in_review` 在关闭 `reserved`/`unconfirmed_timeout` 租约前须先尝试从宿主回执自动核实补确认，歧义时阻断交回；跨会话 `close --abandoned` 仅在蓝图已 `paused`、关联接力已 `hardStopped` 且无在途切片/租约/资源且原根家族无运行中成员时才放行，严禁放宽至活跃蓝图。
+  - `advance --status in_review` 在关闭 `reserved`/`unconfirmed_timeout` 租约前须先尝试从宿主回执自动核实补确认，歧义时阻断交回；跨会话 `close --abandoned` 仅在蓝图已 `paused`、关联接力已 `hardStopped` 且无在途切片/租约/资源且原根家族无运行中成员时才放行，严禁放宽至活跃蓝图；
+  - v2/v3 编排蓝图禁止手工 `advance --slice <ID> --status in_progress`（入口须拒绝防制造无 `attempt` 幽灵在途态），且 `confirm --slice <ID> --status aborted` 对历史孤儿在途切片的回退必须同时核验零非撤销可写租约、零实质交付证据、零独占资源锁及宿主数据库 Fail-Closed 零同名成员，回退后零施工阶段须同步恢复为 `pending`。
 
 ## 4. Schema 演进、分发白名单与编码规范
 

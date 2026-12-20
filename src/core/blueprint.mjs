@@ -25,6 +25,7 @@ import {
   confirmRetiredAuthor, hasRevisionApproval,
   confirmSliceWriteHandover,
   inspectBlueprintRootIdle,
+  inspectOrphanSliceUnclaimed,
   resolveAttemptHostIdentity,
   transferBlueprintBaseline
 } from './blueprint-evidence.mjs';
@@ -2228,6 +2229,44 @@ export function grantSliceRepair({
   return { ...res.meta, boardPath: syncExecutionBoardFile(res.blueprint), blueprint: res.blueprint };
 }
 
+function hasSubstantiveSliceEvidence(ev) {
+  if (!ev || typeof ev !== 'object') return false;
+  const reviewStatus = String(ev.reviewStatus || '').trim().toLowerCase();
+  return Boolean(
+    ev.outputDigest || ev.receiptRef ||
+    (Array.isArray(ev.authors) && ev.authors.length > 0) ||
+    (Array.isArray(ev.repairers) && ev.repairers.length > 0) ||
+    (Array.isArray(ev.repairAuthorized) && ev.repairAuthorized.length > 0) ||
+    Number(ev.reviewRound) > 0 ||
+    Number(ev.repairs) > 0 ||
+    (reviewStatus && reviewStatus !== 'pending')
+  );
+}
+
+function reconcilePhasePendingAfterAbort(bp, phase) {
+  if (!phase) return;
+  const phaseSlices = (phase.stages?.build?.waves || []).flatMap(w => w.slices || []);
+  if (phaseSlices.some(s => s.status !== 'pending')) return;
+  const attempts = Array.isArray(bp.runtime?.attempts) ? bp.runtime.attempts : [];
+  const sliceIds = new Set(phaseSlices.map(s => s.id));
+  const hasPhaseHistory =
+    phaseSlices.some(s => hasSubstantiveSliceEvidence(bp.runtime?.sliceEvidence?.[s.id])) ||
+    attempts.some(a => sliceIds.has(a?.sliceId) && ['implement', 'freeze', 'repair'].includes(a.mode) && a.status !== 'aborted');
+  if (hasPhaseHistory) return;
+  if (phase.stages?.build) phase.stages.build.status = 'pending';
+  if (
+    phase.status === 'in_progress' &&
+    !phase.checkpoint &&
+    !bp.runtime?.phaseEvidence?.[phase.id] &&
+    phase.stages?.freeze?.status === 'pending' &&
+    phase.stages?.review?.status === 'pending' &&
+    phase.stages?.verify?.status === 'pending' &&
+    phase.stages?.land?.status === 'pending'
+  ) {
+    phase.status = 'pending';
+  }
+}
+
 /**
  * 确认派工回执、超时标记或安全撤销（超时默认保留占用，仅明确确认未创建/已安全退役后才释放）
  */
@@ -2243,6 +2282,7 @@ export function confirmBlueprintAttempt({
   status = 'confirmed',
   reason = '',
   dataDir,
+  appDataDir,
   now = Date.now()
 } = {}) {
   const resolvedIdentity = String(memberIdentity || identity || '').trim();
@@ -2268,7 +2308,87 @@ export function confirmBlueprintAttempt({
       ? attempts.find(a => a.attemptId === attemptId)
       : attempts.findLast(a => a.sliceId === safeSignalIdentifier(sliceId) && ['reserved', 'confirmed', 'unconfirmed_timeout'].includes(a.status));
     if (!att) {
-      return { blueprint: null, meta: { ok: false, code: 'ATTEMPT_NOT_FOUND', message: '未找到对应的派工尝试记录。' } };
+      const cleanSliceId = safeSignalIdentifier(sliceId);
+      const foundOrphan = (!attemptId && cleanSliceId && targetStatus === 'aborted' && !guard && !resolvedIdentity)
+        ? findBlueprintSlice(bp, cleanSliceId)
+        : null;
+      if (!foundOrphan || foundOrphan.slice.status !== 'in_progress') {
+        return { blueprint: null, meta: { ok: false, code: 'ATTEMPT_NOT_FOUND', message: '未找到对应的派工尝试记录。' } };
+      }
+      if (!['ready', 'executing'].includes(bp.status) ||
+          !bp.approvalHash || bp.approvalHash !== computeBlueprintHash(bp)) {
+        return { blueprint: null, meta: { ok: false, code: 'PLAN_NOT_CURRENT', message: '蓝图未批准、已结束或审批指纹不符，拒绝回退孤儿在途切片。' } };
+      }
+      const orphanSlice = foundOrphan.slice;
+      const hasNonAbortedWritableAttempt = attempts.some(
+        a => a?.sliceId === orphanSlice.id &&
+          ['implement', 'freeze', 'repair'].includes(a.mode) &&
+          a.status !== 'aborted'
+      );
+      if (hasNonAbortedWritableAttempt) {
+        return {
+          blueprint: null,
+          meta: {
+            ok: false,
+            code: 'ORPHAN_RESET_DENIED',
+            message: `切片 ${orphanSlice.id} 存在既有可写派工记录，不能按无派工孤儿切片直接回退，请按 attempt 对账。`
+          }
+        };
+      }
+      if (hasSubstantiveSliceEvidence(bp.runtime?.sliceEvidence?.[orphanSlice.id])) {
+        return {
+          blueprint: null,
+          meta: {
+            ok: false,
+            code: 'ORPHAN_RESET_DENIED',
+            message: `切片 ${orphanSlice.id} 已存在交回或作者证据，不能直接回退为 pending。`
+          }
+        };
+      }
+      const hasHeldResource = Object.values(bp.runtime?.activeResources || {}).some(
+        h => h?.holderId === orphanSlice.id
+      );
+      if (hasHeldResource) {
+        return {
+          blueprint: null,
+          meta: {
+            ok: false,
+            code: 'ORPHAN_RESET_DENIED',
+            message: `切片 ${orphanSlice.id} 仍持有独占资源锁，请先核实并释放资源后再对账。`
+          }
+        };
+      }
+      if (bp.orchestration) {
+        const hostCheck = inspectOrphanSliceUnclaimed(bp, orphanSlice, { appDataDir });
+        if (!hostCheck.ok) {
+          return {
+            blueprint: null,
+            meta: {
+              ok: false,
+              code: 'ORPHAN_RESET_DENIED',
+              message: hostCheck.reason
+            }
+          };
+        }
+      }
+      orphanSlice.status = 'pending';
+      reconcilePhasePendingAfterAbort(bp, foundOrphan.phase);
+      bp.updatedAt = now;
+      return {
+        blueprint: bp,
+        meta: {
+          ok: true,
+          orphanReset: true,
+          sliceId: orphanSlice.id,
+          attempt: {
+            attemptId: '',
+            sliceId: orphanSlice.id,
+            phaseId: foundOrphan.phase.id,
+            status: 'aborted',
+            handoverReason: reason ? redactCredentialText(reason).slice(0, 240) : '核实无派工记录与宿主成员后回退孤儿在途切片'
+          }
+        }
+      };
     }
     if (guard && !guard(bp, att)) {
       return { blueprint: null, meta: { ok: false, code: 'STALE_ATTEMPT', message: '当前代际、审批或派工身份已变化，取消自动对账。' } };
@@ -2329,6 +2449,7 @@ export function confirmBlueprintAttempt({
         const found = findBlueprintSlice(bp, att.sliceId);
         if (found && targetStatus === 'aborted' && found.slice.status === 'in_progress') {
           found.slice.status = 'pending';
+          reconcilePhasePendingAfterAbort(bp, found.phase);
         }
         // 释放该切片持有的互斥资源锁（仅当没有其他活跃尝试持有同一资源时）
         if (bp.runtime?.activeResources) {
@@ -2974,13 +3095,23 @@ export function advanceBlueprintStage({
           }
         } else {
           const wasAccepted = foundSlice.status === 'accepted' || foundSlice.status === 'in_review';
-          if (cur.orchestration && wasAccepted && nextStatus === 'in_progress') {
+          if (cur.orchestration && nextStatus === 'in_progress') {
+            if (wasAccepted) {
+              return {
+                blueprint: null,
+                meta: {
+                  ok: false,
+                  code: 'REPAIR_GRANT_REQUIRED',
+                  message: `编排切片 ${foundSlice.id} 已处于 ${foundSlice.status}，重新修改必须通过 grant-repair 授予受控修复权并登记不可自证名单。`
+                }
+              };
+            }
             return {
               blueprint: null,
               meta: {
                 ok: false,
-                code: 'REPAIR_GRANT_REQUIRED',
-                message: `编排切片 ${foundSlice.id} 已处于 ${foundSlice.status}，重新修改必须通过 grant-repair 授予受控修复权并登记不可自证名单。`
+                code: 'DISPATCH_CLAIM_REQUIRED',
+                message: `编排切片 ${foundSlice.id} 不可手工 advance 为 in_progress；请直接调用 swarm.add 或 invoke_subagent 由钩子自动原子预占并生成派工记录。`
               }
             };
           }

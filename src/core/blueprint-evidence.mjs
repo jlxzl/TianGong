@@ -25,7 +25,7 @@ import {
 import { acceptanceReceiptFields, evaluateAcceptanceRequirements, onlyInspection } from './blueprint-acceptance.mjs';
 import { collectBlueprintGraph, evaluateCondition, hasAcceptedSlice, hasLandedPhase } from './blueprint-graph.mjs';
 import { isSafeConversationId, unwrapJsonString } from './insights-contract.mjs';
-import { requirePlainPath } from './secret-scan.mjs';
+import { checkDatabasePaths, requirePlainPath } from './secret-scan.mjs';
 import { getStateKey, markStateKey } from './state.mjs';
 import { loadSettings } from './settings.mjs';
 import { captureBlueprintSnapshot, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
@@ -1122,6 +1122,106 @@ export function inspectBlueprintRootIdle(bp, { appDataDir } = {}) {
     return { ok: activeMembers.length === 0, checked: true, activeMembers };
   } catch {
     return { ok: false, checked: false, activeMembers: [] };
+  }
+}
+
+/**
+ * 核查孤儿在途切片在宿主数据库中确实从未创建过对应成员（DB 缺失/伴随文件异常/工作区或前棒不可核/子代理描述符受损/存在同名成员一律 Fail-Closed）。
+ */
+export function inspectOrphanSliceUnclaimed(bp, slice, { appDataDir } = {}) {
+  if (!bp?.activeConversationId || !isSafeConversationId(bp.activeConversationId)) {
+    return { ok: false, checked: false, reason: '蓝图缺少合法根会话标识，无法核实宿主成员状态。' };
+  }
+  const workspaceRoot = String(bp.workspaceRoot || '').trim();
+  if (!workspaceRoot || !isAbsolute(resolve(workspaceRoot))) {
+    return { ok: false, checked: false, reason: '蓝图缺少合法工作区路径，无法核实宿主成员状态。' };
+  }
+  const ownerNames = new Set(
+    [slice?.owner, slice?.transfer?.from]
+      .map(name => String(name || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  for (const att of (bp.runtime?.attempts || [])) {
+    if (att?.sliceId === slice?.id && ['implement', 'freeze', 'repair'].includes(att.mode)) {
+      for (const candidate of [att.memberName, att.plannedOwner]) {
+        const clean = String(candidate || '').trim().toLowerCase();
+        if (clean) ownerNames.add(clean);
+      }
+    }
+  }
+  if (ownerNames.size === 0) {
+    return { ok: false, checked: false, reason: '切片缺少合法负责人名称，无法核实宿主成员状态。' };
+  }
+  try {
+    const agRoot = getAntigravityRoot(appDataDir);
+    if (!checkDatabasePaths(join(agRoot, 'conversation_summaries.db'), { optional: true })) {
+      return { ok: false, checked: false, reason: '宿主会话数据库不可读，无法核实该切片是否确实未创建成员。' };
+    }
+    const rootId = bp.activeConversationId;
+    const rawPrevRoots = Array.isArray(bp.runtime?.previousRoots) ? bp.runtime.previousRoots : [];
+    if (rawPrevRoots.some(id => !isSafeConversationId(id))) {
+      return { ok: false, checked: false, reason: '蓝图历史根会话标识异常，拒绝回退孤儿在途状态。' };
+    }
+    const rootIds = [...new Set([rootId, ...rawPrevRoots])];
+    const byId = new Map();
+    let anchor = null;
+    for (const rid of rootIds) {
+      const rows = readConversationFamilySummaries(rid, { appDataDir, maxAncestorHops: 0, maxDescendantDepth: 32 });
+      for (const row of rows) {
+        if (!byId.has(row.conversationId)) byId.set(row.conversationId, row);
+        if (row.conversationId === rootId) anchor = row;
+      }
+    }
+    if (!anchor || anchor.parentConversationId || !anchor.projectId) {
+      return { ok: false, checked: false, reason: '宿主会话数据库中未找到当前蓝图根会话记录，拒绝回退孤儿在途状态。' };
+    }
+    if (rootIds.some(rid => !byId.has(rid))) {
+      return { ok: false, checked: false, reason: '宿主会话数据库缺少历史根会话记录，无法完整核实前棒成员，拒绝回退孤儿在途状态。' };
+    }
+    const resolvedWs = resolve(workspaceRoot);
+    const anchorUris = Array.isArray(anchor.workspaceUris) ? anchor.workspaceUris : [];
+    const wsMatches = anchorUris.length > 0 && anchorUris.some(uri => {
+      try { return !relative(resolvedWs, fileURLToPath(uri)); } catch { return false; }
+    });
+    if (!wsMatches) {
+      return { ok: false, checked: false, reason: '当前根会话工作区与蓝图不匹配或缺失工作区记录，拒绝回退孤儿在途状态。' };
+    }
+    const allRows = [...byId.values()];
+    if (allRows.some(row => !row.projectId || row.projectId !== anchor.projectId)) {
+      return { ok: false, checked: false, reason: '宿主家族存在项目归属不一致记录，已按 Fail-Closed 拒绝回退。' };
+    }
+    const rootSet = new Set(rootIds);
+    const matchedLabels = [];
+    for (const row of allRows) {
+      if (rootSet.has(row.conversationId)) continue;
+      if (!isSafeConversationId(row.conversationId)) {
+        return { ok: false, checked: false, reason: '宿主家族存在非法子会话标识，已按 Fail-Closed 拒绝回退。' };
+      }
+      if (row.parentConversationId && !/^[\w-]+$/.test(row.parentConversationId)) {
+        return { ok: false, checked: false, reason: '宿主家族存在无法读取子代理描述符的父会话标识，已按 Fail-Closed 拒绝回退。' };
+      }
+      const name = String(row.agentName || '').trim().toLowerCase();
+      // 同步检查 invoke_subagent 创建的 subagentDescriptor.role（其 DB agentName 通常为 typeName 如 self）
+      const desc = row.parentConversationId ? readDescriptor(row, agRoot) : null;
+      const descRoleRaw = String(desc?.role || '').trim();
+      const descRole = descRoleRaw.toLowerCase();
+      const swarmRoleMatch = /^swarm worker\s*\((.+)\)$/i.exec(descRole);
+      const swarmRoleName = swarmRoleMatch ? swarmRoleMatch[1].trim() : '';
+      if (ownerNames.has(name) || (descRole && ownerNames.has(descRole)) || (swarmRoleName && ownerNames.has(swarmRoleName))) {
+        matchedLabels.push(displayName(descRoleRaw || row.agentName || row.conversationId));
+      }
+    }
+    if (matchedLabels.length > 0) {
+      const names = [...new Set(matchedLabels)].join('、');
+      return {
+        ok: false,
+        checked: true,
+        reason: `宿主会话库已存在成员 ${names}，不能按无派工孤儿切片直接回退，请核查成员与工作树后再处理。`
+      };
+    }
+    return { ok: true, checked: true };
+  } catch {
+    return { ok: false, checked: false, reason: '核实宿主成员状态时发生异常，已按 Fail-Closed 拒绝回退。' };
   }
 }
 

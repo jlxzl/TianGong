@@ -62,7 +62,7 @@ disable-slash-command: true
   - 看全图 `schedule.ready`，按互斥筛选后的 `schedule.batch` 跨阶段派工。接管、冻结、失败、验收、资源释放后按最新事实补位，不等慢线；`swarm.name` / `invoke_subagent.Role` 精确匹配切片 `owner`，不在工具参数另传 `writeScopes`。
   - `status` 的 `schedule.policy` 给出新增名额和原因，`schedule.reading` 区分全文与本轮优先索引，待办切片按 `schedule.review` 指定范围新派独立复核。读写范围和冲突仍以蓝图为准；不要把吞吐预估当成授权。
   - `schedule.recovery` 列出身份冲突、派工失败、成员异常和长期受阻的核查动作。只有同一请求的创建回执和直属身份都核实才自动补确认。原成员仍在途时保留写权，先推进其他独立项。
-  - 预占即记录 `attempt` 与 `resources`；拒绝或超时**绝不自动重派或释放**，先核实宿主成员与工作树再用 `confirm --attempt <ID> --status <confirmed|unconfirmed_timeout|aborted|retired>` 对账。
+  - 预占即记录 `attempt` 与 `resources`；**切勿在派工前手动执行 `advance --slice <ID> --status in_progress`**（v2/v3 编排切片一律直接调用 `swarm.add` / `invoke_subagent` 由前置钩子原子预占）；拒绝或超时**绝不自动重派或释放**，先核实宿主成员与工作树再用 `confirm --attempt <ID> --status <confirmed|unconfirmed_timeout|aborted|retired>` 对账（仅历史遗留无 `attempt` 且宿主零成员的孤儿在途切片支持 `confirm --slice <ID> --status aborted` 安全回退）。
   - 首次规划就检查全部剩余阶段。`deferred` 是同批暂缓，`blocked` 是未解锁，`suggestions` 只供评估。按独立输入、互斥写点、验收和合流责任判断是否有收益，绝不为凑满并发清空依赖。`slice_split` 的 `revision` 是草案，先补齐 `needs`，核实验证参数真正覆盖该子集；`phase_wall` 只提示复查阶段依赖。
   - 确需拆分或调整正式依赖时，用 `revise --dry-run --file <修订文件>`，输入 `{"base":"当前批准指纹","reason":"原因","changes":[{"sliceId":"S2","requires":["contract:api"]}]}`。展示差异，用户在当前根单独输入“批准调度修订 完整摘要”后才可去掉 `--dry-run` 应用。仍须满足所有未变前置。拆分时在变更项填 `split`（id、title、owner、inputs、writeScopes、requires、dependsOn、verifyCmd），只移交原写点子集，原片负责合流。
   - 最终按 `schedule.report` 区分已交回、已验收、阶段终审、验证与落地；有缺口时核对 `check-acceptance` 的原始结果与处置。不以效率指标或提交推断成功。

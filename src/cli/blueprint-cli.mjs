@@ -308,10 +308,10 @@ function printUsage() {
     '  test-report --file <工作区相对路径>  核对既有测试报告及慢用例，不签发凭据',
     '  check-acceptance --slice <ID>  只读核对待审切片的写入归属、复核、终审及机检，暂停期间也可用',
     '  revise --dry-run --file <JSON>  暂停后用 changes 中的 sliceId、verifyCmd 批量替换未验收切片的无效查询，应用前须根会话用户批准',
-    '  --status <pending|in_progress|in_review|accepted|blocked|completed|skipped> 目标状态',
+    '  --status <pending|in_progress|in_review|accepted|blocked|completed|skipped> 目标状态（v2/v3 编排切片开工由 swarm.add/invoke_subagent 自动预占，禁手工 --slice ... --status in_progress）',
     '  --member / --owner <名字>   reassign / grant-repair 指定目标工程师',
     '  --model <模型ID>            grant-repair 指定目标工程师模型档位',
-    '  --attempt <ID> --identity <标识> confirm 确认派工回执/超时/撤销',
+    '  --attempt <ID> --identity <标识> confirm 确认派工回执/超时/撤销（孤儿无 attempt 在途切片可用 --slice <ID> --status aborted 核实回退）',
     '  --action <acquire|release> --resource <键> --holder <ID> resource 管理独占资源锁',
     '  --contract <ID>             invalidate 按契约 ID 失效下游证据',
     '  --summary <摘要>            本段完成摘要或说明',
@@ -442,12 +442,17 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         memberIdentity: typeof flags.identity === 'string' ? flags.identity : '',
         status: typeof flags.status === 'string' ? flags.status : 'confirmed',
         reason: typeof flags.reason === 'string' ? flags.reason : '',
-        dataDir
+        dataDir,
+        appDataDir
       });
       return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, {
         compact,
-        textLines: [res.ok ? `已更新派工记录 ${res.attempt?.attemptId || ''} -> ${res.attempt?.status || ''}` : `! ${res.message || res.code}`],
-        doneFields: { attemptId: res.attempt?.attemptId || '', status: res.attempt?.status || '', code: res.code || '' }
+        textLines: [res.ok
+          ? (res.orphanReset
+              ? `已核实无宿主成员与派工记录，回退孤儿在途切片 ${res.sliceId || res.attempt?.sliceId || ''} -> pending`
+              : `已更新派工记录 ${res.attempt?.attemptId || ''} -> ${res.attempt?.status || ''}`)
+          : `! ${res.message || res.code}`],
+        doneFields: { attemptId: res.attempt?.attemptId || '', sliceId: res.sliceId || res.attempt?.sliceId || '', status: res.attempt?.status || '', code: res.code || '' }
       });
     }
     if (command === 'resource') {

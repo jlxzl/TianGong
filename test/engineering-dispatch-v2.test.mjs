@@ -283,6 +283,16 @@ test('v2 全图依赖调度（K/A/B/C/D/E/S）：跨阶段并行、契约释放�
     writeFileSync(initRes.blueprintPath, JSON.stringify(state));
   }
 
+  function graphInProgress(id) {
+    const state = readBlueprint(initRes.blueprintPath);
+    const phase = state.phases.find(p => p.stages.build.waves.some(w => w.slices.some(s => s.id === id)));
+    const slice = phase.stages.build.waves.flatMap(w => w.slices).find(s => s.id === id);
+    phase.status = 'in_progress';
+    phase.stages.build.status = 'in_progress';
+    slice.status = 'in_progress';
+    writeFileSync(initRes.blueprintPath, JSON.stringify(state));
+  }
+
   // 1) 初始就绪集：P1 的 K 与 P2 的 S 同时就绪，跨阶段并行！
   let bp = readBlueprint(initRes.blueprintPath);
   let sch = getBlueprintSchedule(bp);
@@ -292,9 +302,10 @@ test('v2 全图依赖调度（K/A/B/C/D/E/S）：跨阶段并行、契约释放�
   assert.ok(blockedMap.get('C').some(b => b.targets.includes('accepted:S')));
   assert.ok(blockedMap.get('D').some(b => b.targets.includes('accepted:B')));
 
-  // 2) K 与 S 同时在途 -> P1 与 P2 均为活跃阶段
-  assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'K', status: 'in_progress', dataDir: env.dataDir, now }).ok, true);
-  assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'S', status: 'in_progress', dataDir: env.dataDir, now }).ok, true);
+  // 2) K 与 S 同时在途 -> P1 与 P2 均为活跃阶段（生产 advance 入口禁止手工置 in_progress，图层夹具用 graphInProgress 驱动）
+  assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'K', status: 'in_progress', dataDir: env.dataDir, now }).code, 'DISPATCH_CLAIM_REQUIRED');
+  graphInProgress('K');
+  graphInProgress('S');
   bp = readBlueprint(initRes.blueprintPath);
   assert.deepEqual(getActiveBlueprintPhases(bp).map(p => p.id), ['P1', 'P2']);
 
@@ -308,7 +319,7 @@ test('v2 全图依赖调度（K/A/B/C/D/E/S）：跨阶段并行、契约释放�
 
   // 4) S accepted -> 释放 P2 切片 C，同时 P1 的 A、B 并行执行
   graphReceipt('S');
-  assert.equal(advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'A', status: 'in_progress', dataDir: env.dataDir, now: now + 21 }).ok, true);
+  graphInProgress('A');
   // 图层夹具的 K 只有调度标记、没有本机验收原件，不能以此通过生产交回入口。
   const rejected = advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-graph', sliceId: 'B', status: 'in_review', dataDir: env.dataDir, now: now + 22 });
   assert.equal(rejected.code, 'EVIDENCE_INCOMPLETE');

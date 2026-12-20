@@ -317,7 +317,7 @@ test('天工演进本轮导出与 evidence 先脱敏再截断：evidence.json、
   const ws = join(base, 'workspace');
   for (const d of [dataDir, appDataDir, ws]) mkdirSync(d, { recursive: true });
   const wsHash = workspaceHash(ws);
-  const now = Date.parse('2026-12-13T04:00:00Z');
+  const now = Date.now();
   const iso = (ms) => new Date(ms).toISOString();
   const all = [];
   for (let k = 0; k < 3; k += 1) {

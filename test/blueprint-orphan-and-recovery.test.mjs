@@ -801,3 +801,389 @@ test('孤儿硬停蓝图跨会话安全废弃：活跃/未硬停/有在途成员
   // 确保 stopRelayChain 直接调用也不受影响
   assert.equal(stopRelayChain({ workspaceRoot: env.workspaceRoot, conversationId: newRoot, hardStop: true, dataDir: env.dataDir, now: t0 + 6000 }).ok, true);
 });
+
+test('v3 编排蓝图禁止手工 advance --slice --status in_progress，防止制造无 attempt 幽灵在途态', async t => {
+  const env = createEnv(t, 'tg-block-manual-inprog-');
+  const root = '77777777-7777-4777-8777-777777777777';
+  const t0 = 1_797_760_000_000;
+  const ctx = { ...env, conversationId: root };
+  const init = initBlueprint(makeTwoPhaseBlueprint(), { ...ctx, now: t0 });
+  assert.ok(init.ok, JSON.stringify(init));
+
+  // 1) pending 切片禁止手工 advance 为 in_progress（必须走 swarm.add / invoke_subagent 自动预占）
+  const blockedPending = advanceBlueprintStage({ ...ctx, sliceId: 'S1', status: 'in_progress', now: t0 + 100 });
+  assert.equal(blockedPending.ok, false);
+  assert.equal(blockedPending.code, 'DISPATCH_CLAIM_REQUIRED');
+  assert.match(blockedPending.message, /swarm\.add/);
+  const blockedP2 = advanceBlueprintStage({ ...ctx, sliceId: 'S2', status: 'in_progress', now: t0 + 110 });
+  assert.equal(blockedP2.ok, false);
+  assert.equal(blockedP2.code, 'DISPATCH_CLAIM_REQUIRED');
+  let bp = readBlueprint(init.blueprintPath);
+  assert.equal(bp.phases[0].stages.build.status, 'pending');
+  assert.equal(bp.phases[0].stages.build.waves[0].slices[0].status, 'pending');
+  assert.equal(bp.phases[1].status, 'pending');
+  assert.equal(bp.phases[1].stages.build.status, 'pending');
+  assert.equal(bp.phases[1].stages.build.waves[0].slices[0].status, 'pending');
+  assert.equal(bp.runtime.attempts.length, 0);
+
+  // 2) CLI 入口同样拦截并返回非零，--help 明确提示禁手工 in_progress
+  const cliBlocked = await captureStdout(() => runBlueprintCli([
+    'advance', '--workspace', env.workspaceRoot, '--conversation', root, '--data-dir', env.dataDir, '--app-data-dir', env.appDataDir,
+    '--slice', 'S1', '--status', 'in_progress', '--compact'
+  ]));
+  assert.equal(cliBlocked.code, 1);
+  assert.match(cliBlocked.out, /DISPATCH_CLAIM_REQUIRED/);
+
+  const helpOut = await captureStdout(() => runBlueprintCli(['--help']));
+  assert.equal(helpOut.code, 0);
+  assert.match(helpOut.out, /禁手工 --slice \.\.\. --status in_progress/);
+  assert.match(helpOut.out, /孤儿无 attempt 在途切片/);
+
+  // 3) blocked 切片同样不可手工 advance 为 in_progress
+  assert.equal(advanceBlueprintStage({ ...ctx, sliceId: 'S1', status: 'blocked', summary: '等待依赖', now: t0 + 200 }).ok, true);
+  const blockedToInProg = advanceBlueprintStage({ ...ctx, sliceId: 'S1', status: 'in_progress', now: t0 + 300 });
+  assert.equal(blockedToInProg.ok, false);
+  assert.equal(blockedToInProg.code, 'DISPATCH_CLAIM_REQUIRED');
+
+  // 4) 合法 swarm.add 预占后交回 in_review，再尝试手工 advance in_progress 仍保持 REPAIR_GRANT_REQUIRED
+  const env2 = createEnv(t, 'tg-block-inrev-inprog-');
+  const ctx2 = { ...env2, conversationId: root };
+  const init2 = initBlueprint(makeTwoPhaseBlueprint(), { ...ctx2, now: t0 });
+  assert.ok(init2.ok);
+  assert.equal(dispatchHookEvent('PreToolUse', {
+    conversationId: root,
+    workspacePaths: [env2.workspaceRoot],
+    lastUserInput: '开始',
+    toolCall: { id: 'req-m1', name: 'swarm', args: { action: 'add', name: 'freeze-s1', model: MODEL, brief: '冻结 S1' } }
+  }, { ...ctx2, now: t0 + 1000 }).decision, 'allow');
+  mkdirSync(join(env2.workspaceRoot, 'src/s1'), { recursive: true });
+  writeFileSync(join(env2.workspaceRoot, 'src/s1/a.js'), 'export const ok = true;\n', 'utf8');
+  assert.equal(advanceBlueprintStage({ ...ctx2, sliceId: 'S1', status: 'in_review', now: t0 + 2000 }).ok, true);
+  const inReviewBack = advanceBlueprintStage({ ...ctx2, sliceId: 'S1', status: 'in_progress', now: t0 + 3000 });
+  assert.equal(inReviewBack.ok, false);
+  assert.equal(inReviewBack.code, 'REPAIR_GRANT_REQUIRED');
+
+  // 已 accepted 的切片尝试手工退回 in_progress 也必须维持 REPAIR_GRANT_REQUIRED
+  const bp2 = readBlueprint(init2.blueprintPath);
+  bp2.phases[0].stages.build.waves[0].slices[0].status = 'accepted';
+  writeFileSync(init2.blueprintPath, JSON.stringify(bp2, null, 2), 'utf8');
+  const acceptedBack = advanceBlueprintStage({ ...ctx2, sliceId: 'S1', status: 'in_progress', now: t0 + 3100 });
+  assert.equal(acceptedBack.ok, false);
+  assert.equal(acceptedBack.code, 'REPAIR_GRANT_REQUIRED');
+
+  // 5) 非编排蓝图（kind: research，无 orchestration）保持兼容，不误拦只读调研流转
+  const env3 = createEnv(t, 'tg-non-orch-inprog-');
+  const init3 = initBlueprint({
+    version: 2,
+    kind: 'research',
+    projectTitle: '调研只读蓝图',
+    goal: '仅做跨模块只读调研',
+    envCheck: { checked: true, available: ['node'], gaps: [] },
+    acceptanceCriteria: ['输出调研摘要'],
+    phases: [{
+      id: 'P1',
+      title: '调研',
+      stages: {
+        freeze: { sharedFiles: [], contracts: [] },
+        build: {
+          waves: [{
+            id: 'W1',
+            title: '调研波次',
+            slices: [{ id: 'R1', title: '读代码', owner: 'researcher-1', tier: 'L2', writeScopes: [], verifyCmd: 'node -e "process.exit(0)"' }]
+          }]
+        },
+        review: { strategy: 'single', invariants: [] },
+        verify: { mode: 'not_applicable', entryPoints: [] },
+        land: { regressionCmd: '' }
+      }
+    }]
+  }, { ...env3, conversationId: root, now: t0 });
+  assert.ok(init3.ok, JSON.stringify(init3));
+  assert.equal(advanceBlueprintStage({ ...env3, conversationId: root, sliceId: 'R1', status: 'in_progress', now: t0 + 100 }).ok, true);
+});
+
+test('孤儿无 attempt 在途切片可通过 confirm --slice --status aborted 按 Fail-Closed 核验后安全回退', async t => {
+  const env = createEnv(t, 'tg-orphan-slice-abort-');
+  const root = '88888888-8888-4888-8888-888888888888';
+  const prevRoot = '99999999-9999-4999-8999-999999999999';
+  const t0 = 1_797_770_000_000;
+  const ctx = { ...env, conversationId: root };
+  const raw = makeTwoPhaseBlueprint();
+  // 给 P1 增加第 2 个切片 S1B，验证有其他非 pending 切片时不会误回退阶段状态
+  raw.phases[0].stages.build.waves[0].slices.push({
+    id: 'S1B',
+    kind: 'implementation',
+    title: '实施 S1B',
+    owner: 'eng-s1b',
+    tier: 'L1',
+    writeScopes: ['src/s1b/**'],
+    inputs: [],
+    dependsOn: [],
+    requires: [],
+    producesContracts: [],
+    resources: [],
+    verifyCmd: 'node check.mjs'
+  });
+  const init = initBlueprint(raw, { ...ctx, now: t0 });
+  assert.ok(init.ok, JSON.stringify(init));
+
+  // 模拟历史遗留/误操作造成的孤儿 in_progress 状态（无 runtime.attempts，且 S2 带上游失效产生的空壳 sliceEvidence）
+  const mutateBp = (fn) => {
+    const cur = readBlueprint(init.blueprintPath);
+    fn(cur);
+    writeFileSync(init.blueprintPath, JSON.stringify(cur, null, 2), 'utf8');
+  };
+  mutateBp(bp => {
+    bp.status = 'executing';
+    bp.paused = true;
+    bp.runtime.previousRoots = [prevRoot];
+    bp.phases[0].status = 'in_progress';
+    bp.phases[0].stages.freeze.status = 'completed';
+    bp.phases[0].stages.build.status = 'in_progress';
+    bp.phases[0].stages.build.waves[0].slices[0].status = 'accepted'; // S1 已验收
+    bp.phases[0].stages.build.waves[0].slices[1].status = 'in_progress'; // S1B 孤儿在途
+    bp.phases[1].status = 'in_progress';
+    bp.phases[1].stages.build.status = 'in_progress';
+    bp.phases[1].stages.build.waves[0].slices[0].status = 'in_progress'; // S2 孤儿在途
+    bp.runtime.sliceEvidence.S2 = {
+      inputDigest: '', outputDigest: '', verifyCmd: '', verifyPassed: false, verifyAt: 0,
+      reviewStatus: 'pending', reviewRound: 0, repairs: 0,
+      authors: [], repairers: [], repairAuthorized: [], reviewers: [],
+      boardHistoryRead: false, independenceLevel: '', receiptRef: '', generation: 1,
+      invalidated: true, invalidatedAt: t0 + 10, invalidationReason: '上游修复触发下游失效占位'
+    };
+  });
+  const origHash = readBlueprint(init.blueprintPath).approvalHash;
+
+  // 反例 1：DB 缺失（无 conversation_summaries.db）必须 Fail-Closed 拒绝
+  const noDbRes = confirmBlueprintAttempt({ ...ctx, sliceId: 'S2', status: 'aborted', now: t0 + 100 });
+  assert.equal(noDbRes.ok, false);
+  assert.equal(noDbRes.code, 'ORPHAN_RESET_DENIED');
+
+  // 反例 2：空工作区 URI 与错误工作区 URI 均必须 Fail-Closed 拒绝
+  upsertConv(env.appDataDir, { id: root, status: 'CASCADE_RUN_STATUS_RUNNING', workspaceUri: '' });
+  assert.equal(confirmBlueprintAttempt({ ...ctx, sliceId: 'S2', status: 'aborted', now: t0 + 115 }).code, 'ORPHAN_RESET_DENIED');
+  const wrongWsUri = pathToFileURL(join(env.base, 'other-ws')).href;
+  upsertConv(env.appDataDir, { id: root, status: 'CASCADE_RUN_STATUS_RUNNING', workspaceUri: wrongWsUri });
+  assert.equal(confirmBlueprintAttempt({ ...ctx, sliceId: 'S2', status: 'aborted', now: t0 + 120 }).code, 'ORPHAN_RESET_DENIED');
+
+  // 修正根会话工作区为匹配路径，但前棒 prevRoot 尚未写入 DB -> 反例 2B：历史根缺失必须 Fail-Closed 拒绝
+  const okWsUri = pathToFileURL(env.workspaceRoot).href;
+  upsertConv(env.appDataDir, { id: root, status: 'CASCADE_RUN_STATUS_RUNNING', workspaceUri: okWsUri });
+  assert.equal(confirmBlueprintAttempt({ ...ctx, sliceId: 'S2', status: 'aborted', now: t0 + 125 }).code, 'ORPHAN_RESET_DENIED');
+
+  // 写入匹配的 prevRoot
+  upsertConv(env.appDataDir, { id: prevRoot, status: 'CASCADE_RUN_STATUS_IDLE', workspaceUri: okWsUri });
+
+  // 反例 3：指定 --attempt / --identity / guard / 非 aborted 状态，严禁误入孤儿回退路径
+  assert.equal(confirmBlueprintAttempt({ ...ctx, attemptId: 'att-missing', sliceId: 'S2', status: 'aborted', now: t0 + 140 }).code, 'ATTEMPT_NOT_FOUND');
+  assert.equal(confirmBlueprintAttempt({ ...ctx, sliceId: 'S2', memberIdentity: 'some-id', status: 'aborted', now: t0 + 150 }).code, 'ATTEMPT_NOT_FOUND');
+  assert.equal(confirmBlueprintAttempt({ ...ctx, sliceId: 'S2', status: 'aborted', guard: () => true, now: t0 + 155 }).code, 'ATTEMPT_NOT_FOUND');
+  assert.equal(confirmBlueprintAttempt({ ...ctx, sliceId: 'S2', status: 'confirmed', now: t0 + 160 }).code, 'ATTEMPT_NOT_FOUND');
+
+  // 反例 4：宿主库当前根下已存在同名成员（无论运行中还是已 killed），均必须拒绝
+  const memberAg = join(env.base, 'ag-member');
+  mkdirSync(memberAg, { recursive: true });
+  upsertConv(memberAg, { id: root, status: 'CASCADE_RUN_STATUS_RUNNING', workspaceUri: okWsUri });
+  upsertConv(memberAg, { id: prevRoot, status: 'CASCADE_RUN_STATUS_IDLE', workspaceUri: okWsUri });
+  upsertConv(memberAg, { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', agentName: 'eng-s2', parentId: root, status: 'CASCADE_RUN_STATUS_RUNNING', workspaceUri: okWsUri });
+  assert.equal(confirmBlueprintAttempt({ ...ctx, appDataDir: memberAg, sliceId: 'S2', status: 'aborted', now: t0 + 180 }).code, 'ORPHAN_RESET_DENIED');
+  upsertConv(memberAg, { id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', agentName: 'eng-s2', parentId: root, status: 'CASCADE_RUN_STATUS_IDLE', killed: 1, workspaceUri: okWsUri });
+  assert.equal(confirmBlueprintAttempt({ ...ctx, appDataDir: memberAg, sliceId: 'S2', status: 'aborted', now: t0 + 190 }).code, 'ORPHAN_RESET_DENIED');
+
+  // 反例 4B：invoke_subagent 创建的成员（DB agentName 为 self，真实 owner 在 subagentDescriptor.role）必须命中拒绝；损坏描述符也必须 Fail-Closed 拒绝
+  const subAg = join(env.base, 'ag-subagent');
+  mkdirSync(subAg, { recursive: true });
+  upsertConv(subAg, { id: root, status: 'CASCADE_RUN_STATUS_RUNNING', workspaceUri: okWsUri });
+  upsertConv(subAg, { id: prevRoot, status: 'CASCADE_RUN_STATUS_IDLE', workspaceUri: okWsUri });
+  const subChildId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  upsertConv(subAg, { id: subChildId, agentName: 'self', parentId: root, status: 'CASCADE_RUN_STATUS_RUNNING', workspaceUri: okWsUri });
+  const subDescDir = join(subAg, 'brain', root, '.system_generated', 'subagents');
+  mkdirSync(subDescDir, { recursive: true });
+  writeFileSync(join(subDescDir, `${subChildId}.json`), JSON.stringify({
+    conversationId: subChildId,
+    subagentDescriptor: { typeName: 'self', role: 'eng-s2' }
+  }), 'utf8');
+  assert.equal(confirmBlueprintAttempt({ ...ctx, appDataDir: subAg, sliceId: 'S2', status: 'aborted', now: t0 + 192 }).code, 'ORPHAN_RESET_DENIED');
+  writeFileSync(join(subDescDir, `${subChildId}.json`), '{not-valid-json', 'utf8');
+  assert.equal(confirmBlueprintAttempt({ ...ctx, appDataDir: subAg, sliceId: 'S2', status: 'aborted', now: t0 + 194 }).code, 'ORPHAN_RESET_DENIED');
+
+  // 非 UUID 合法父会话 ID（含点号，被 readDescriptor 的 /^[\w-]+$/ 跳过）也必须 Fail-Closed 拒绝
+  const dottedRoot = 'root.dotted.1';
+  const dottedEnv = createEnv(t, 'tg-orphan-dotted-');
+  const dottedInit = initBlueprint(makeTwoPhaseBlueprint(), { ...dottedEnv, conversationId: dottedRoot, now: t0 });
+  assert.ok(dottedInit.ok);
+  const dottedBp = readBlueprint(dottedInit.blueprintPath);
+  dottedBp.status = 'executing';
+  dottedBp.phases[0].stages.build.waves[0].slices[0].status = 'in_progress';
+  writeFileSync(dottedInit.blueprintPath, JSON.stringify(dottedBp, null, 2), 'utf8');
+  const dottedWsUri = pathToFileURL(dottedEnv.workspaceRoot).href;
+  upsertConv(dottedEnv.appDataDir, { id: dottedRoot, status: 'CASCADE_RUN_STATUS_RUNNING', workspaceUri: dottedWsUri });
+  upsertConv(dottedEnv.appDataDir, { id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', agentName: 'self', parentId: dottedRoot, status: 'CASCADE_RUN_STATUS_IDLE', workspaceUri: dottedWsUri });
+  assert.equal(confirmBlueprintAttempt({ ...dottedEnv, conversationId: dottedRoot, sliceId: 'S1', status: 'aborted', now: t0 + 195 }).code, 'ORPHAN_RESET_DENIED');
+
+  // 反例 4C：历史已 aborted 尝试中的不同 memberName 若在宿主库残留同名成员，也必须拒绝
+  const fixerAg = join(env.base, 'ag-aborted-fixer');
+  mkdirSync(fixerAg, { recursive: true });
+  upsertConv(fixerAg, { id: root, status: 'CASCADE_RUN_STATUS_RUNNING', workspaceUri: okWsUri });
+  upsertConv(fixerAg, { id: prevRoot, status: 'CASCADE_RUN_STATUS_IDLE', workspaceUri: okWsUri });
+  upsertConv(fixerAg, { id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd', agentName: 'fixer-legacy', parentId: root, status: 'CASCADE_RUN_STATUS_IDLE', killed: 1, workspaceUri: okWsUri });
+  mutateBp(bp => {
+    bp.runtime.attempts.push({
+      attemptId: 'att-aborted-fixer', sliceId: 'S2', phaseId: 'P2', rootConversationId: root, generation: 1,
+      plannedOwner: 'eng-s2', memberName: 'fixer-legacy', memberIdentity: '', model: MODEL, mode: 'repair',
+      writeScopes: ['src/s2/**'], inputs: [], resources: [], status: 'aborted',
+      requestId: 'req-aborted-fixer', requestedAt: t0 + 1, confirmedAt: 0, endedAt: t0 + 2,
+      handoverReason: '', snapshotBefore: '', snapshotAfter: ''
+    });
+  });
+  assert.equal(confirmBlueprintAttempt({ ...ctx, appDataDir: fixerAg, sliceId: 'S2', status: 'aborted', now: t0 + 196 }).code, 'ORPHAN_RESET_DENIED');
+  mutateBp(bp => { bp.runtime.attempts = []; });
+
+  // 反例 5：前棒 previousRoots 下存在同名成员，也必须拒绝
+  const prevMemberAg = join(env.base, 'ag-prev-member');
+  mkdirSync(prevMemberAg, { recursive: true });
+  upsertConv(prevMemberAg, { id: root, status: 'CASCADE_RUN_STATUS_RUNNING', workspaceUri: okWsUri });
+  upsertConv(prevMemberAg, { id: prevRoot, status: 'CASCADE_RUN_STATUS_IDLE', workspaceUri: okWsUri });
+  upsertConv(prevMemberAg, { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', agentName: 'eng-s2', parentId: prevRoot, status: 'CASCADE_RUN_STATUS_IDLE', killed: 1, workspaceUri: okWsUri });
+  assert.equal(confirmBlueprintAttempt({ ...ctx, appDataDir: prevMemberAg, sliceId: 'S2', status: 'aborted', now: t0 + 200 }).code, 'ORPHAN_RESET_DENIED');
+
+  // 反例 6：切片存在历史非撤销可写 attempt（handed_back）必须拒绝
+  mutateBp(bp => {
+    bp.runtime.attempts.push({
+      attemptId: 'att-old-1', sliceId: 'S2', phaseId: 'P2', rootConversationId: root, generation: 1,
+      plannedOwner: 'eng-s2', memberName: 'eng-s2', memberIdentity: '', model: MODEL, mode: 'implement',
+      writeScopes: ['src/s2/**'], inputs: [], resources: [], status: 'handed_back',
+      requestId: 'req-old-1', requestedAt: t0 + 1, confirmedAt: t0 + 2, endedAt: t0 + 3,
+      handoverReason: '', snapshotBefore: '', snapshotAfter: ''
+    });
+  });
+  assert.equal(confirmBlueprintAttempt({ ...ctx, sliceId: 'S2', status: 'aborted', now: t0 + 220 }).code, 'ORPHAN_RESET_DENIED');
+  mutateBp(bp => { bp.runtime.attempts = []; });
+
+  // 反例 7：切片存在任一实质交回/作者证据（outputDigest / receiptRef / authors / repairers / repairAuthorized）均必须拒绝
+  for (const patch of [
+    ev => { ev.outputDigest = 'a'.repeat(64); },
+    ev => { ev.receiptRef = 'b'.repeat(64); },
+    ev => { ev.authors = ['c'.repeat(64)]; },
+    ev => { ev.repairers = ['d'.repeat(64)]; },
+    ev => { ev.repairAuthorized = ['fixer-x']; }
+  ]) {
+    mutateBp(bp => { patch(bp.runtime.sliceEvidence.S2); });
+    assert.equal(confirmBlueprintAttempt({ ...ctx, sliceId: 'S2', status: 'aborted', now: t0 + 240 }).code, 'ORPHAN_RESET_DENIED');
+    mutateBp(bp => {
+      Object.assign(bp.runtime.sliceEvidence.S2, { outputDigest: '', receiptRef: '', authors: [], repairers: [], repairAuthorized: [] });
+    });
+  }
+
+  // 反例 8：切片仍持有独占资源锁必须拒绝
+  mutateBp(bp => { bp.runtime.activeResources = { 'db:test': { holderId: 'S2', owner: 'eng-s2' } }; });
+  assert.equal(confirmBlueprintAttempt({ ...ctx, sliceId: 'S2', status: 'aborted', now: t0 + 260 }).code, 'ORPHAN_RESET_DENIED');
+  mutateBp(bp => { bp.runtime.activeResources = {}; });
+
+  // 反例 9：非可执行状态（draft / needs_confirmation / completed）与空/篡改审批指纹均必须拒绝
+  for (const mutateInvalid of [
+    bp => { bp.status = 'draft'; },
+    bp => { bp.status = 'needs_confirmation'; },
+    bp => { bp.status = 'completed'; },
+    bp => { bp.approvalHash = ''; },
+    bp => { bp.approvalHash = '0000000000000000'; }
+  ]) {
+    mutateBp(mutateInvalid);
+    assert.equal(confirmBlueprintAttempt({ ...ctx, sliceId: 'S2', status: 'aborted', now: t0 + 280 }).code, 'PLAN_NOT_CURRENT');
+    mutateBp(bp => { bp.status = 'executing'; bp.approvalHash = origHash; });
+  }
+
+  // 正例 1：通过 CLI 对真孤儿 S2（含上游空壳 invalidated 记录）执行 confirm --slice S2 --status aborted
+  const cliResetS2 = await captureStdout(() => runBlueprintCli([
+    'confirm', '--workspace', env.workspaceRoot, '--conversation', root, '--data-dir', env.dataDir, '--app-data-dir', env.appDataDir,
+    '--slice', 'S2', '--status', 'aborted', '--reason', '核实未派工，撤销孤儿在途状态', '--compact'
+  ]));
+  assert.equal(cliResetS2.code, 0, cliResetS2.out);
+  assert.match(cliResetS2.out, /回退孤儿在途切片 S2 -> pending/);
+  let afterS2 = readBlueprint(init.blueprintPath);
+  assert.equal(afterS2.phases[1].stages.build.waves[0].slices[0].status, 'pending');
+  assert.equal(afterS2.phases[1].stages.build.status, 'pending', 'P2 全部切片回退 pending 后 build 门应同步恢复 pending');
+  assert.equal(afterS2.phases[1].status, 'pending', '零施工的 P2 阶段应同步恢复 pending');
+  assert.equal(afterS2.approvalHash, origHash);
+
+  // 正例 2：对 P1 中的 S1B（且允许存在已 aborted 历史尝试）回退：P1 因 S1 已 accepted，不得误把 P1 改回 pending
+  mutateBp(bp => {
+    bp.runtime.attempts.push({
+      attemptId: 'att-aborted-0', sliceId: 'S1B', phaseId: 'P1', rootConversationId: root, generation: 1,
+      plannedOwner: 'eng-s1b', memberName: 'eng-s1b', memberIdentity: '', model: MODEL, mode: 'implement',
+      writeScopes: ['src/s1b/**'], inputs: [], resources: [], status: 'aborted',
+      requestId: 'req-aborted-0', requestedAt: t0 + 1, confirmedAt: 0, endedAt: t0 + 2,
+      handoverReason: '先前已撤销', snapshotBefore: '', snapshotAfter: ''
+    });
+  });
+  const resetS1B = confirmBlueprintAttempt({ ...ctx, sliceId: 'S1B', status: 'aborted', now: t0 + 320 });
+  assert.equal(resetS1B.ok, true, JSON.stringify(resetS1B));
+  assert.equal(resetS1B.orphanReset, true);
+  const afterS1B = readBlueprint(init.blueprintPath);
+  assert.equal(afterS1B.phases[0].stages.build.waves[0].slices[1].status, 'pending');
+  assert.equal(afterS1B.phases[0].status, 'in_progress', 'P1 仍有已验收切片 S1，阶段状态保持 in_progress');
+  assert.equal(afterS1B.phases[0].stages.build.status, 'in_progress');
+
+  // 正例 3：解除暂停后，原被死锁阻塞的 S1B 立即可通过 swarm.add 正常原子预占，且常规 attempt abort 对零施工阶段可还原、对已有证据的返修阶段绝不误退回 pending
+  assert.equal(setBlueprintPaused({ ...ctx, paused: false, now: t0 + 400 }).ok, true);
+  const dispatchS1B = dispatchHookEvent('PreToolUse', {
+    conversationId: root,
+    workspacePaths: [env.workspaceRoot],
+    lastUserInput: '继续派工',
+    toolCall: { id: 'req-s1b-new', name: 'swarm', args: { action: 'add', name: 'eng-s1b', model: MODEL, brief: '实施 S1B' } }
+  }, { ...ctx, now: t0 + 500 });
+  assert.equal(dispatchS1B.decision, 'allow', JSON.stringify(dispatchS1B));
+  const afterDispatch = readBlueprint(init.blueprintPath);
+  assert.equal(afterDispatch.phases[0].stages.build.waves[0].slices[1].status, 'in_progress');
+  const s1bAtt = afterDispatch.runtime.attempts.find(a => a.sliceId === 'S1B' && a.status === 'reserved');
+  assert.ok(s1bAtt);
+
+  // 常规 attempt abort：对零施工的 P2 新派工 attempt 撤销后，P2 与 P2.stages.build 同步还原 pending
+  mutateBp(bp => {
+    bp.phases[1].status = 'in_progress';
+    bp.phases[1].stages.build.status = 'in_progress';
+    bp.phases[1].stages.build.waves[0].slices[0].status = 'in_progress';
+    bp.runtime.attempts.push({
+      attemptId: 'att-p2-fresh', sliceId: 'S2', phaseId: 'P2', rootConversationId: root, generation: 1,
+      plannedOwner: 'eng-s2', memberName: 'eng-s2', memberIdentity: '', model: MODEL, mode: 'implement',
+      writeScopes: ['src/s2/**'], inputs: [], resources: [], status: 'reserved',
+      requestId: 'req-p2-fresh', requestedAt: t0 + 510, confirmedAt: 0, endedAt: 0,
+      handoverReason: '', snapshotBefore: '', snapshotAfter: ''
+    });
+  });
+  const abortFreshP2 = confirmBlueprintAttempt({ ...ctx, attemptId: 'att-p2-fresh', status: 'aborted', reason: '未拉起撤销', now: t0 + 520 });
+  assert.equal(abortFreshP2.ok, true, JSON.stringify(abortFreshP2));
+  const afterAbortFreshP2 = readBlueprint(init.blueprintPath);
+  assert.equal(afterAbortFreshP2.phases[1].stages.build.waves[0].slices[0].status, 'pending');
+  assert.equal(afterAbortFreshP2.phases[1].stages.build.status, 'pending');
+  assert.equal(afterAbortFreshP2.phases[1].status, 'pending');
+
+  // 常规 attempt abort 反例：对已产出实现并进入 grant-repair 的单切片阶段，撤销修复 attempt 不得把阶段退回 pending（防止接力工作集丢失待修责任）
+  mutateBp(bp => {
+    bp.phases[1].status = 'in_progress';
+    bp.phases[1].stages.build.status = 'in_progress';
+    bp.phases[1].stages.build.waves[0].slices[0].status = 'in_progress';
+    bp.runtime.sliceEvidence.S2 = {
+      ...bp.runtime.sliceEvidence.S2,
+      outputDigest: 'e'.repeat(64),
+      reviewStatus: 'repairing',
+      repairs: 1,
+      authors: ['f'.repeat(64)],
+      invalidated: false
+    };
+    bp.runtime.attempts.push({
+      attemptId: 'att-p2-repair', sliceId: 'S2', phaseId: 'P2', rootConversationId: root, generation: 1,
+      plannedOwner: 'eng-s2', memberName: 'fixer-s2', memberIdentity: '', model: MODEL, mode: 'repair',
+      writeScopes: ['src/s2/**'], inputs: [], resources: [], status: 'reserved',
+      requestId: 'req-p2-repair', requestedAt: t0 + 530, confirmedAt: 0, endedAt: 0,
+      handoverReason: '', snapshotBefore: 'e'.repeat(64), snapshotAfter: ''
+    });
+  });
+  const abortRepairP2 = confirmBlueprintAttempt({ ...ctx, attemptId: 'att-p2-repair', status: 'aborted', reason: '修复成员未启动', now: t0 + 540 });
+  assert.equal(abortRepairP2.ok, true, JSON.stringify(abortRepairP2));
+  const afterAbortRepairP2 = readBlueprint(init.blueprintPath);
+  assert.equal(afterAbortRepairP2.phases[1].stages.build.waves[0].slices[0].status, 'pending');
+  assert.equal(afterAbortRepairP2.phases[1].status, 'in_progress', '已有实质交付与返修证据的阶段严禁被退回 pending');
+  assert.equal(afterAbortRepairP2.phases[1].stages.build.status, 'in_progress');
+});
