@@ -60,6 +60,8 @@ import { getStateKey } from './state.mjs';
 const MAX_ANCESTOR_HOPS = 8;
 const MAX_DESCENDANT_DEPTH = 6;
 const MAX_MEMBER_DB_READS = 200;
+const MAX_MEMBER_GEN_METRICS = 600;
+const LARGE_FLEET_TRANSCRIPT_THRESHOLD = 40;
 const JSONL_CHUNK_BYTES = 64 * 1024;
 const MAX_JSONL_LINE_BYTES = 4 * 1024 * 1024;
 const DEFAULT_FLEET_MESSAGES = 400;
@@ -521,7 +523,7 @@ function collectTranscriptSignalsForStepRange(resetSignals, prevStepIdx, curStep
   return signals;
 }
 
-function computeMemberDbMetrics(rawNode, { dataDir, appDataDir, transcriptSummary, readDb }) {
+function computeMemberDbMetrics(rawNode, { dataDir, appDataDir, transcriptSummary, readDb, readGenerationsOnly = false }) {
   const convId = rawNode.conversationId;
   const summarySteps = Math.max(0, Number(rawNode.stepCount) || 0);
   const summaryLastMs = rawNode.lastModifiedMs > 0 ? rawNode.lastModifiedMs : null;
@@ -533,6 +535,9 @@ function computeMemberDbMetrics(rawNode, { dataDir, appDataDir, transcriptSummar
     forkInfo = readConversationForkInfo(convId, { appDataDir });
     generations = readConversationGenerations(convId, { appDataDir });
     steps = readConversationSteps(convId, { appDataDir });
+  } else if (readGenerationsOnly && isSafeConversationId(convId)) {
+    // 超出完整扫描上限（200）时仍轻量读取 gen_metadata，保障大工作流的费用与 Token 汇总不归零
+    generations = readConversationGenerations(convId, { appDataDir });
   }
 
   const stepTsMap = new Map();
@@ -773,10 +778,16 @@ function classifyMemberKind(node, rootConversationId, customSubagentNames) {
   const agentName = String(node.agentName || '').trim();
   const isRoot = node.conversationId === rootConversationId;
   if (isRoot) {
+    if (!node.parentConversationId && node.isWorkflowAgent) {
+      return 'workflow';
+    }
     if (!node.parentConversationId && agentName && BUILTIN_SUBAGENT_NAMES.has(agentName.toLowerCase())) {
       return 'subagent';
     }
     return 'root';
+  }
+  if (node.isWorkflowAgent) {
+    return 'workflow';
   }
   if (MONITOR_NAME_REGEX.test(agentName)) {
     return 'monitor';
@@ -835,8 +846,9 @@ function appendMapList(map, key, val) {
 function extractCollaborationFromTranscripts(members, memberMetaById, rootId, now, maxMessages) {
   const membersByName = new Map();
   for (const m of members) {
+    if (m.kind === 'workflow') continue;
     const key = String(m.agentName || '').trim().toLowerCase();
-    if (!key) continue;
+    if (!key || key === 'self') continue;
     if (!membersByName.has(key)) membersByName.set(key, []);
     membersByName.get(key).push(m);
   }
@@ -963,7 +975,7 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
           if (!member.isRoot && /^@?coordinator\b/i.test(text) && !targetInfo.toId) {
             targetInfo = resolveMemberTarget('coordinator', fromId, members, membersByName, rootId);
           }
-          if (/\[done\]/i.test(text) && member.agentName) {
+          if (/\[done\]/i.test(text) && member.agentName && member.kind !== 'workflow' && member.agentName.toLowerCase() !== 'self') {
             doneSenders.add(member.agentName.toLowerCase());
           }
           messages.push({
@@ -1047,7 +1059,7 @@ function extractCollaborationFromTranscripts(members, memberMetaById, rootId, no
             fromName,
             toId: '',
             toName: desc || 'workflow',
-            kind: 'invoke_subagent',
+            kind: 'workflow',
             summary: truncateText(`启动工作流${desc ? `：${truncateText(desc, 120)}` : ''}`, 300),
             stepIndex
           });
@@ -1110,6 +1122,7 @@ function buildFleetEdges(members, messages) {
     if (m.kind === 'monitor') label = 'monitor';
     else if (m.kind === 'narrator') label = 'narrator';
     else if (m.kind === 'swarm_worker') label = 'swarm';
+    else if (m.kind === 'workflow') label = 'workflow';
     edges.push({
       fromId: m.parentConversationId,
       toId: m.conversationId,
@@ -1308,8 +1321,9 @@ function buildFleetTasks(plan, members, memberMetaById, delegations, doneSenders
   const membersById = new Map(members.map((m) => [m.conversationId, m]));
   const membersByName = new Map();
   for (const m of members) {
+    if (m.kind === 'workflow') continue;
     const k = String(m.agentName || '').trim().toLowerCase();
-    if (k && !membersByName.has(k)) membersByName.set(k, m);
+    if (k && k !== 'self' && !membersByName.has(k)) membersByName.set(k, m);
   }
 
   if (plan) {
@@ -1418,8 +1432,125 @@ function buildFleetTasks(plan, members, memberMetaById, delegations, doneSenders
     });
   }
 
+  // 将工作流成员按（parentConversationId, workflowStepIndex）归组，便于与 run_workflow 委派批次精确对齐
+  const workflowBatchesByParent = new Map();
+  for (const m of members) {
+    if (m.kind !== 'workflow') continue;
+    const pid = m.parentConversationId || '';
+    const stepKey = Number.isInteger(m.workflowStepIndex) ? m.workflowStepIndex : null;
+    const batchKey = `${pid}::${stepKey === null ? 'unknown' : stepKey}`;
+    let parentList = workflowBatchesByParent.get(pid);
+    if (!parentList) {
+      parentList = [];
+      workflowBatchesByParent.set(pid, parentList);
+    }
+    let batch = parentList.find((b) => b.batchKey === batchKey);
+    if (!batch) {
+      batch = { batchKey, parentId: pid, stepIndex: stepKey, members: [], used: false };
+      parentList.push(batch);
+    }
+    batch.members.push(m);
+  }
+  for (const list of workflowBatchesByParent.values()) {
+    list.sort((a, b) => {
+      const sa = a.stepIndex === null ? Number.MAX_SAFE_INTEGER : a.stepIndex;
+      const sb = b.stepIndex === null ? Number.MAX_SAFE_INTEGER : b.stepIndex;
+      return sa - sb;
+    });
+  }
+
+  const summarizeWorkflowBatchCounts = (batchMembers) => {
+    let runningCnt = 0;
+    let completedCnt = 0;
+    let killedCnt = 0;
+    let pendingCnt = 0;
+    for (const m of batchMembers || []) {
+      if (m.killed) {
+        killedCnt += 1;
+      } else if (m.isRunning) {
+        runningCnt += 1;
+      } else if (memberMetaById.get(m.conversationId)?.hasCompletedStep || m.stepsCount > 0) {
+        completedCnt += 1;
+      } else {
+        pendingCnt += 1;
+      }
+    }
+    return { runningCnt, completedCnt, killedCnt, pendingCnt };
+  };
+
+  const resolveWorkflowBatchStatus = (batchMembers) => {
+    if (!Array.isArray(batchMembers) || batchMembers.length === 0) return 'pending';
+    const { runningCnt, completedCnt, killedCnt, pendingCnt } = summarizeWorkflowBatchCounts(batchMembers);
+    if (runningCnt > 0) return 'in_progress';
+    if (pendingCnt === 0 && (completedCnt > 0 || killedCnt > 0)) return 'completed';
+    if (completedCnt > 0 || killedCnt > 0) return 'in_progress';
+    return 'pending';
+  };
+
+  const formatWorkflowBatchCountsLabel = (counts) => {
+    const parts = [];
+    if (counts.completedCnt > 0) parts.push(`已完成 ${counts.completedCnt}`);
+    if (counts.runningCnt > 0) parts.push(`运行中 ${counts.runningCnt}`);
+    if (counts.pendingCnt > 0) parts.push(`待启动 ${counts.pendingCnt}`);
+    if (counts.killedCnt > 0) parts.push(`已终止 ${counts.killedCnt}`);
+    return parts.join(' / ') || '待启动';
+  };
+
   for (const d of delegations) {
     if (d.used) continue;
+    if (d.tool === 'run_workflow') {
+      const parentBatches = workflowBatchesByParent.get(d.parentId) || [];
+      let matchedBatch = null;
+      if (Number.isInteger(d.stepIndex)) {
+        matchedBatch = parentBatches.find((b) => {
+          if (b.used || b.stepIndex === null) return false;
+          if (b.stepIndex < d.stepIndex || b.stepIndex > d.stepIndex + 10) return false;
+          // 防止前序 10 步内失败的 run_workflow 抢占更贴近后序成功调用的工作流批次
+          const hasCloserLaterDelegation = delegations.some(
+            (other) =>
+              other !== d &&
+              !other.used &&
+              other.tool === 'run_workflow' &&
+              other.parentId === d.parentId &&
+              Number.isInteger(other.stepIndex) &&
+              other.stepIndex > d.stepIndex &&
+              other.stepIndex <= b.stepIndex
+          );
+          return !hasCloserLaterDelegation;
+        }) || null;
+      } else if (parentBatches.length === 1 && !parentBatches[0].used) {
+        matchedBatch = parentBatches[0];
+      }
+      if (matchedBatch) {
+        matchedBatch.used = true;
+        for (const bm of matchedBatch.members) matchedMemberIds.add(bm.conversationId);
+        const batchMembers = matchedBatch.members;
+        const counts = summarizeWorkflowBatchCounts(batchMembers);
+        const status = resolveWorkflowBatchStatus(batchMembers);
+        const title = d.role || d.typeName || '批量工作流';
+        const rolePreview = batchMembers.slice(0, 4).map((m) => m.displayName).filter(Boolean).join('、');
+        const detail = truncateText(
+          `${d.prompt ? `${d.prompt} · ` : ''}共 ${batchMembers.length} 个工作流代理（${formatWorkflowBatchCountsLabel(counts)}）${rolePreview ? `：${rolePreview}${batchMembers.length > 4 ? '…' : ''}` : ''}`,
+          600
+        );
+        tasks.push({
+          id: d.id,
+          title,
+          status,
+          owner: `workflow (${batchMembers.length})`,
+          group: '工作流编排',
+          dependencies: [],
+          source: 'delegation',
+          stepIndex: matchedBatch.stepIndex ?? d.stepIndex ?? null,
+          workflowStepIndex: matchedBatch.stepIndex,
+          parentConversationId: matchedBatch.parentId,
+          memberCount: batchMembers.length,
+          memberIds: batchMembers.map((m) => m.conversationId),
+          ...(detail ? { detail } : {})
+        });
+        continue;
+      }
+    }
     let matchedMember = d.matchedId ? (membersById.get(d.matchedId) || null) : null;
     if (!matchedMember && d.tool === 'run_workflow') {
       matchedMember = findMatchingWorkflowMember(d, members, matchedMemberIds);
@@ -1439,6 +1570,33 @@ function buildFleetTasks(plan, members, memberMetaById, delegations, doneSenders
       stepIndex: d.stepIndex ?? null,
       ...(detail ? { detail } : {})
     });
+  }
+
+  // 未能与主会话 transcript 配对的孤立工作流批次（如 transcript 缺失）补建分组任务项
+  for (const list of workflowBatchesByParent.values()) {
+    for (const batch of list) {
+      if (batch.used || batch.members.length === 0) continue;
+      const batchMembers = batch.members;
+      const counts = summarizeWorkflowBatchCounts(batchMembers);
+      const status = resolveWorkflowBatchStatus(batchMembers);
+      const stepTag = batch.stepIndex !== null ? `步骤 #${batch.stepIndex}` : '工作流批次';
+      const rolePreview = batchMembers.slice(0, 4).map((m) => m.displayName).filter(Boolean).join('、');
+      tasks.push({
+        id: `workflow-batch-${batch.parentId.slice(0, 8)}-${batch.stepIndex ?? 'na'}`,
+        title: `批量工作流 · ${stepTag}（${batchMembers.length} 代理）`,
+        status,
+        owner: `workflow (${batchMembers.length})`,
+        group: '工作流编排',
+        dependencies: [],
+        source: 'delegation',
+        stepIndex: batch.stepIndex,
+        workflowStepIndex: batch.stepIndex,
+        parentConversationId: batch.parentId,
+        memberCount: batchMembers.length,
+        memberIds: batchMembers.map((m) => m.conversationId),
+        detail: truncateText(`共 ${batchMembers.length} 个工作流代理（${formatWorkflowBatchCountsLabel(counts)}）${rolePreview ? `：${rolePreview}${batchMembers.length > 4 ? '…' : ''}` : ''}`, 600)
+      });
+    }
   }
 
   return tasks;
@@ -1673,6 +1831,9 @@ function enforceFleetResponseBudget(payload, maxResponseBytes) {
         const keptSet = new Set(payload.members.map((m) => m.conversationId));
         payload.edges = payload.edges.filter((e) => keptSet.has(e?.fromId) && keptSet.has(e?.toId));
       }
+    }
+    if (payload.summary) {
+      payload.summary.renderedMembers = payload.members.length;
     }
   }
   return payload;
@@ -2033,14 +2194,17 @@ export function readSessionFleet(
       treeEntries.push({ row: anchorRow, depth: hops });
     }
 
-    // 3. 选取最多 200 个成员读取 DB 与 transcript（优先 root、anchor 与运行中成员）
+    // 3. 选取最多 200 个成员完整读取 DB 与 transcript（优先 root、anchor、非工作流成员与运行中成员）；
+    //    超出 200 但在 600 以内的成员轻量读取 gen_metadata，保障大工作流汇总费用/Token 完整不归零
     const prioritizedForIo = [...treeEntries].sort((a, b) => {
-      const aPri = (a.row.conversationId === rootId ? 4 : 0) +
-        (a.row.conversationId === anchorId ? 3 : 0) +
-        (a.row.isRunning ? 2 : 0);
-      const bPri = (b.row.conversationId === rootId ? 4 : 0) +
-        (b.row.conversationId === anchorId ? 3 : 0) +
-        (b.row.isRunning ? 2 : 0);
+      const aPri = (a.row.conversationId === rootId ? 8 : 0) +
+        (a.row.conversationId === anchorId ? 6 : 0) +
+        (a.row.isRunning ? 4 : 0) +
+        (a.row.isWorkflowAgent ? 0 : 2);
+      const bPri = (b.row.conversationId === rootId ? 8 : 0) +
+        (b.row.conversationId === anchorId ? 6 : 0) +
+        (b.row.isRunning ? 4 : 0) +
+        (b.row.isWorkflowAgent ? 0 : 2);
       if (aPri !== bPri) return bPri - aPri;
       if (a.depth !== b.depth) return a.depth - b.depth;
       return (b.row.lastModifiedMs || 0) - (a.row.lastModifiedMs || 0);
@@ -2048,6 +2212,10 @@ export function readSessionFleet(
     const allowedIoIds = new Set(
       prioritizedForIo.slice(0, MAX_MEMBER_DB_READS).map((item) => item.row.conversationId)
     );
+    const allowedGenOnlyIds = new Set(
+      prioritizedForIo.slice(MAX_MEMBER_DB_READS, MAX_MEMBER_GEN_METRICS).map((item) => item.row.conversationId)
+    );
+    const skipIdleWorkflowTranscript = treeEntries.length > LARGE_FLEET_TRANSCRIPT_THRESHOLD;
 
     const allTreeIds = treeEntries.map((item) => item.row.conversationId);
     const customSubagentNames = loadStateCustomSubagentNames(allTreeIds, { dataDir, now: safeNow });
@@ -2056,7 +2224,9 @@ export function readSessionFleet(
     for (const { row } of treeEntries) {
       const cid = row.conversationId;
       const allowIo = allowedIoIds.has(cid);
-      const transcriptSummary = allowIo
+      const allowGenOnly = !allowIo && allowedGenOnlyIds.has(cid);
+      const shouldScanTranscript = allowIo && !(skipIdleWorkflowTranscript && row.isWorkflowAgent && !row.isRunning && cid !== anchorId && cid !== rootId);
+      const transcriptSummary = shouldScanTranscript
         ? scanMemberTranscript(cid, appDataDir)
         : createEmptyTranscriptSummary();
 
@@ -2068,14 +2238,15 @@ export function readSessionFleet(
         dataDir,
         appDataDir,
         transcriptSummary,
-        readDb: allowIo
+        readDb: allowIo,
+        readGenerationsOnly: allowGenOnly
       });
       memberMetaById.set(cid, {
         ...metrics,
         collabEntries: transcriptSummary.collabEntries,
         initialPromptPreview: truncateText(transcriptSummary.initialPromptPreview, 240),
         lastReplyPreview: truncateText(transcriptSummary.lastReplyPreview, 240),
-        dataTruncated: Boolean(!allowIo || transcriptSummary.hadOversizedLine)
+        dataTruncated: Boolean(!allowIo || !shouldScanTranscript || transcriptSummary.hadOversizedLine)
       });
     }
 
@@ -2088,8 +2259,13 @@ export function readSessionFleet(
       const isSelf = cid === anchorId;
       const agentName = String(row.agentName || '').trim();
       const title = String(row.title || '').trim();
+      const workflowRole = String(row.workflowRole || '').trim();
+      const workflowStepIndex = Number.isInteger(row.workflowStepIndex) ? row.workflowStepIndex : null;
+      const isWorkflowAgent = Boolean(row.isWorkflowAgent);
       const kind = classifyMemberKind(row, rootId, effectiveCustomSet);
-      const displayName = agentName || (isRoot ? (title || '主会话') : cid.slice(0, 8));
+      const displayName = isWorkflowAgent
+        ? (workflowRole || title || (agentName && agentName.toLowerCase() !== 'self' ? agentName : '') || cid.slice(0, 8))
+        : (agentName || (isRoot ? (title || '主会话') : cid.slice(0, 8)));
 
       return {
         conversationId: cid,
@@ -2098,6 +2274,9 @@ export function readSessionFleet(
         displayName,
         title,
         kind,
+        isWorkflowAgent,
+        workflowRole,
+        workflowStepIndex,
         depth,
         isSelf,
         isRoot,

@@ -14,7 +14,12 @@
 import { redactCredentialText } from '../../core/privacy-redact.mjs';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { basename, dirname, extname, join, relative } from 'node:path';
-import { getAntigravityRoot, isAutomationHookPayload, isSwarmSystemRoleName } from '../../core/antigravity-db.mjs';
+import {
+  getAntigravityRoot,
+  isAutomationHookPayload,
+  isSwarmSystemRoleName,
+  readWorkflowChildrenFromParentSteps
+} from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { unwrapJsonString } from '../../core/insights-contract.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
@@ -1285,47 +1290,93 @@ function extractWorkerNameFromDescriptor(obj) {
 }
 
 // 只读取 Swarm 业务 worker 元数据；browser 子代理的登记、派工与消息回执均不能证明实测。
-function loadConversationWorkers(brainConvDir) {
+function loadConversationWorkers(brainConvDir, { lastUserStepIndex = -1, lastUserTsMs = 0 } = {}) {
   const workers = [];
   if (!brainConvDir) return workers;
+  const brainRoot = dirname(brainConvDir);
+  const seenIds = new Set();
 
   const subDir = join(brainConvDir, '.system_generated', 'subagents');
-  if (!existsSync(subDir)) return workers;
-
-  let files = [];
-  try {
-    files = readdirSync(subDir).filter((f) => f.endsWith('.json'));
-  } catch {
-    return workers;
-  }
-
-  for (const file of files) {
-    let parsed = null;
+  if (existsSync(subDir)) {
+    let files = [];
     try {
-      parsed = JSON.parse(readFileSync(join(subDir, file), 'utf8').replace(/^\uFEFF/, ''));
+      files = readdirSync(subDir).filter((f) => f.endsWith('.json'));
     } catch {
-      continue;
+      files = [];
     }
-    if (!parsed || typeof parsed !== 'object') continue;
-    const cid = String(parsed.conversationId || parsed.conversation_id || file.slice(0, -5)).trim();
-    if (!cid) continue;
-    const desc = parsed.subagentDescriptor && typeof parsed.subagentDescriptor === 'object'
-      ? parsed.subagentDescriptor
-      : {};
-    const typeName = String(desc.typeName || parsed.typeName || parsed.type || '').trim().toLowerCase();
-    const spawnStep = parsed.spawnStepIndex != null && Number.isFinite(Number(parsed.spawnStepIndex))
-      ? Number(parsed.spawnStepIndex)
-      : null;
 
-    if (typeName === 'worker' || typeName === 'self') {
-      const name = extractWorkerNameFromDescriptor(parsed);
-      if (typeName === 'self') {
-        if (inspectSubagentPromptMode(dirname(brainConvDir), cid) === 'readonly') continue;
-        workers.push({ conversationId: cid, name: name || typeName, spawnStepIndex: spawnStep });
-      } else if (!isSwarmSystemRoleName(name)) {
-        workers.push({ conversationId: cid, name, spawnStepIndex: spawnStep });
+    for (const file of files) {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(readFileSync(join(subDir, file), 'utf8').replace(/^\uFEFF/, ''));
+      } catch {
+        continue;
+      }
+      if (!parsed || typeof parsed !== 'object') continue;
+      const cid = String(parsed.conversationId || parsed.conversation_id || file.slice(0, -5)).trim();
+      if (!cid || seenIds.has(cid)) continue;
+      const desc = parsed.subagentDescriptor && typeof parsed.subagentDescriptor === 'object'
+        ? parsed.subagentDescriptor
+        : {};
+      const typeName = String(desc.typeName || parsed.typeName || parsed.type || '').trim().toLowerCase();
+      const spawnStep = parsed.spawnStepIndex != null && Number.isFinite(Number(parsed.spawnStepIndex))
+        ? Number(parsed.spawnStepIndex)
+        : null;
+
+      if (typeName === 'worker' || typeName === 'self') {
+        const name = extractWorkerNameFromDescriptor(parsed);
+        if (typeName === 'self') {
+          if (inspectSubagentPromptMode(brainRoot, cid) === 'readonly') continue;
+          seenIds.add(cid);
+          workers.push({ conversationId: cid, name: name || typeName, spawnStepIndex: spawnStep });
+        } else if (!isSwarmSystemRoleName(name)) {
+          seenIds.add(cid);
+          workers.push({ conversationId: cid, name, spawnStepIndex: spawnStep });
+        }
       }
     }
+  }
+
+  // 补充纳入本轮 run_workflow 派生的可写工作流子代理（先按轮次/mtime 预过滤，严防历史百人批次同步读盘触及 8s Stop 超时）
+  try {
+    const parentConvId = basename(brainConvDir);
+    const derivedAppDataDir = dirname(brainRoot);
+    const wfChildren = readWorkflowChildrenFromParentSteps(parentConvId, { appDataDir: derivedAppDataDir });
+    const eligibleWf = [];
+    for (const w of wfChildren) {
+      if (!w?.conversationId || seenIds.has(w.conversationId)) continue;
+      if (Number.isFinite(w.stepIndex) && lastUserStepIndex >= 0 && w.stepIndex < lastUserStepIndex) {
+        continue;
+      }
+      const wfTranscript = join(brainRoot, w.conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+      if (!existsSync(wfTranscript)) continue;
+      let mtimeMs = 0;
+      try {
+        mtimeMs = statSync(wfTranscript).mtimeMs;
+      } catch {
+        continue;
+      }
+      if (!Number.isFinite(w.stepIndex) && lastUserTsMs > 0 && mtimeMs < lastUserTsMs - 2000) {
+        continue;
+      }
+      eligibleWf.push({ w, mtimeMs });
+    }
+    eligibleWf.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const deadline = Date.now() + 1200;
+    for (const { w, mtimeMs } of eligibleWf.slice(0, 120)) {
+      if (Date.now() > deadline) break;
+      if (inspectSubagentPromptMode(brainRoot, w.conversationId) === 'readonly') continue;
+      seenIds.add(w.conversationId);
+      workers.push({
+        conversationId: w.conversationId,
+        name: w.role || w.typeName || 'workflow',
+        spawnStepIndex: w.stepIndex,
+        isWorkflow: true,
+        mtimeMs
+      });
+    }
+  } catch {
+    // Fail-Open
   }
   return workers;
 }
@@ -1354,27 +1405,36 @@ function inspectSwarmWorkerSubstantiveWrites(brainConvDir, workers, { lastUserSt
       }
       minEntryTsMs = lastUserTsMs;
     } else if (!Number.isFinite(w.spawnStepIndex) && lastUserTsMs > 0) {
+      const floorTs = Math.max(0, lastUserTsMs - 2000);
       try {
-        if (statSync(workerTranscript).mtimeMs < lastUserTsMs) continue;
+        if (statSync(workerTranscript).mtimeMs < floorTs) continue;
       } catch {
         continue;
       }
-      minEntryTsMs = lastUserTsMs;
+      minEntryTsMs = floorTs;
     }
     candidates.push({ ...w, transcriptPath: workerTranscript, minEntryTsMs });
   }
   if (candidates.length === 0) return null;
 
-  candidates.sort((a, b) => (b.spawnStepIndex ?? -1) - (a.spawnStepIndex ?? -1));
-  const selected = candidates.slice(0, MAX_SWARM_WORKERS_SCAN);
+  const nonWfCandidates = candidates.filter((c) => !c.isWorkflow);
+  const wfCandidates = candidates.filter((c) => c.isWorkflow);
+  nonWfCandidates.sort((a, b) => (b.spawnStepIndex ?? -1) - (a.spawnStepIndex ?? -1));
+  wfCandidates.sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0));
+  const selected = [
+    ...nonWfCandidates.slice(0, MAX_SWARM_WORKERS_SCAN),
+    ...wfCandidates.slice(0, 120)
+  ];
 
   const files = [];
   const fileSet = new Set();
   let lastWriteTsMs = 0;
   let lastSpawnStep = -1;
   let hasSubstantiveWrite = false;
+  const scanDeadline = Date.now() + 1500;
 
   for (const w of selected) {
+    if (w.isWorkflow && Date.now() > scanDeadline) break;
     const entries = readTranscriptTailEntries(w.transcriptPath, MAX_WORKER_TRANSCRIPT_TAIL_BYTES);
     let pendingTruncated = 0;
     for (const entry of entries) {
@@ -1860,7 +1920,6 @@ export function evaluateLiveVerificationStopGate(payload, ctx, { getHierarchy } 
 
   const entries = hydrateTruncatedTurnEntries(rawEntries, transcriptPath);
   const brainConvDir = resolveBrainConversationDir(transcriptPath, conversationId, appDataDir);
-  const workers = loadConversationWorkers(brainConvDir);
 
   let lastUserStepIndex = -1;
   let lastUserTsMs = 0;
@@ -1871,6 +1930,8 @@ export function evaluateLiveVerificationStopGate(payload, ctx, { getHierarchy } 
       break;
     }
   }
+
+  const workers = loadConversationWorkers(brainConvDir, { lastUserStepIndex, lastUserTsMs });
 
   const swarmWriteSummary = inspectSwarmWorkerSubstantiveWrites(brainConvDir, workers, {
     lastUserStepIndex,

@@ -141,6 +141,7 @@ function sanitizeConversationsMap(rawConvs, now) {
         forkCutoffStepIdx: Number.isInteger(item.forkCutoffStepIdx) ? item.forkCutoffStepIdx : -1,
         forkMigrated: Boolean(item.forkMigrated),
         postForkCalls: toNonNegInt(item.postForkCalls),
+        isWorkflowAgent: Boolean(item.isWorkflowAgent),
         models: cleanModels
       },
       touchMs
@@ -148,8 +149,18 @@ function sanitizeConversationsMap(rawConvs, now) {
   }
 
   if (kept.length > MAX_STORED_CONVERSATIONS) {
-    kept.sort((a, b) => b[2] - a[2]);
-    kept.length = MAX_STORED_CONVERSATIONS;
+    // 至少保护 75% 非工作流主会话水位不被百级工作流挤出；其余席位按最近活跃时间竞争，绝不用更旧的工作流挤出更新的主会话
+    const nonWf = kept.filter((entry) => !entry[1].isWorkflowAgent);
+    const wf = kept.filter((entry) => entry[1].isWorkflowAgent);
+    const byRecency = (a, b) => b[2] - a[2] || a[0].localeCompare(b[0]);
+    nonWf.sort(byRecency);
+    wf.sort(byRecency);
+    const minNonWfProtect = Math.ceil(MAX_STORED_CONVERSATIONS * 0.75);
+    const protectedNonWf = nonWf.slice(0, minNonWfProtect);
+    const remainingSlots = Math.max(0, MAX_STORED_CONVERSATIONS - protectedNonWf.length);
+    const candidates = [...nonWf.slice(protectedNonWf.length), ...wf].sort(byRecency);
+    kept.length = 0;
+    kept.push(...protectedNonWf, ...candidates.slice(0, remainingSlots));
   }
 
   const out = {};
@@ -483,6 +494,7 @@ export function scanCacheTelemetryOnce({
 
       // 检查是否存在升级前已入账、尚未完成分叉截断的存量分叉会话；若存在则一次性回洗近 7 天小时桶
       const workspaceUriByConvId = new Map();
+      const isWorkflowByConvId = new Map();
       const fetchedSummaryIds = new Set();
       let needsForkBackwash = false;
       const unmigratedConvIds = Object.entries(state.conversations)
@@ -493,8 +505,9 @@ export function scanCacheTelemetryOnce({
         for (const id of unmigratedConvIds) fetchedSummaryIds.add(id);
         for (const s of readConversationSummaries({ appDataDir, conversationIds: unmigratedConvIds })) {
           const firstUri = Array.isArray(s?.workspaceUris) && s.workspaceUris.length > 0 ? s.workspaceUris[0] : '';
-          if (s?.conversationId && firstUri) {
-            workspaceUriByConvId.set(s.conversationId, firstUri);
+          if (s?.conversationId) {
+            if (firstUri) workspaceUriByConvId.set(s.conversationId, firstUri);
+            if (s.isWorkflowAgent) isWorkflowByConvId.set(s.conversationId, true);
           }
           if (s?.isForked) {
             needsForkBackwash = true;
@@ -571,8 +584,9 @@ export function scanCacheTelemetryOnce({
         if (missingSummaryIds.length > 0) {
           for (const s of readConversationSummaries({ appDataDir, conversationIds: missingSummaryIds })) {
             const firstUri = Array.isArray(s?.workspaceUris) && s.workspaceUris.length > 0 ? s.workspaceUris[0] : '';
-            if (s?.conversationId && firstUri) {
-              workspaceUriByConvId.set(s.conversationId, firstUri);
+            if (s?.conversationId) {
+              if (firstUri) workspaceUriByConvId.set(s.conversationId, firstUri);
+              if (s.isWorkflowAgent) isWorkflowByConvId.set(s.conversationId, true);
             }
           }
         }
@@ -594,10 +608,13 @@ export function scanCacheTelemetryOnce({
             .all(afterIdx);
 
           if (rows.length === 0) {
-            if (existingConv && (item.mtimeMs > existingConv.lastMtimeMs || item.fingerprint !== existingConv.lastDbFingerprint || !existingConv.forkMigrated)) {
+            const summaryIsWf = Boolean(isWorkflowByConvId.get(item.convId));
+            const needsWfBackfill = Boolean(existingConv && summaryIsWf && !existingConv.isWorkflowAgent);
+            if (existingConv && (item.mtimeMs > existingConv.lastMtimeMs || item.fingerprint !== existingConv.lastDbFingerprint || !existingConv.forkMigrated || needsWfBackfill)) {
               existingConv.lastMtimeMs = Math.max(existingConv.lastMtimeMs || 0, item.mtimeMs);
               existingConv.lastDbFingerprint = item.fingerprint;
               existingConv.forkMigrated = true;
+              if (needsWfBackfill) existingConv.isWorkflowAgent = true;
               stateChanged = true;
             }
             continue;
@@ -609,6 +626,7 @@ export function scanCacheTelemetryOnce({
                 forkCutoffStepIdx: Number.isInteger(existingConv.forkCutoffStepIdx) ? existingConv.forkCutoffStepIdx : -1,
                 forkMigrated: true,
                 postForkCalls: toNonNegInt(existingConv.postForkCalls),
+                isWorkflowAgent: Boolean(isWorkflowByConvId.get(item.convId) ?? existingConv.isWorkflowAgent),
                 models: { ...(existingConv.models || {}) }
               }
             : {
@@ -621,6 +639,7 @@ export function scanCacheTelemetryOnce({
                 forkCutoffStepIdx: -1,
                 forkMigrated: true,
                 postForkCalls: 0,
+                isWorkflowAgent: Boolean(isWorkflowByConvId.get(item.convId)),
                 models: {}
               };
 

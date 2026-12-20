@@ -1179,7 +1179,8 @@ export function classifyLightweightModel(raw) {
 const LIGHTWEIGHT_BASELINE_PROFILES = Object.freeze({
   swarm_add: Object.freeze({ input: 40_000, cache: 200_000, output: 8_000 }),
   swarm_monitor: Object.freeze({ input: 15_000, cache: 80_000, output: 3_000 }),
-  invoke_subagent: Object.freeze({ input: 25_000, cache: 100_000, output: 4_000 })
+  invoke_subagent: Object.freeze({ input: 25_000, cache: 100_000, output: 4_000 }),
+  run_workflow: Object.freeze({ input: 20_000, cache: 80_000, output: 3_000 })
 });
 
 /**
@@ -1202,14 +1203,16 @@ export function estimateLightweightRouteSavedUsd(
 
   const profileKey = source === 'invoke_subagent'
     ? 'invoke_subagent'
-    : (isMonitor ? 'swarm_monitor' : 'swarm_add');
+    : (source === 'run_workflow'
+      ? 'run_workflow'
+      : (isMonitor ? 'swarm_monitor' : 'swarm_add'));
   const profile = LIGHTWEIGHT_BASELINE_PROFILES[profileKey];
   const rawCount = (
     (typeof count !== 'number' && typeof count !== 'string') ||
     (typeof count === 'string' && count.trim() === '')
   ) ? NaN : Number(count);
   if (!Number.isFinite(rawCount) || Math.floor(rawCount) <= 0) return 0;
-  const safeCount = Math.min(50, Math.floor(rawCount));
+  const safeCount = Math.min(500, Math.floor(rawCount));
 
   const calcCost = (p) =>
     (profile.input / 1e6) * p.input +

@@ -2168,7 +2168,10 @@ export function mountInsightsOverview(
       statusTags.appendChild(archivedBadge);
     }
     if (cardData.isChild) {
-      statusTags.appendChild(createEl(doc, 'span', 'tg-ov-badge is-primary', cardData.agentName || '子代理'));
+      const childTagLabel = cardData.isWorkflowAgent
+        ? (cardData.workflowRole ? `工作流 · ${cardData.workflowRole}` : '工作流')
+        : (cardData.agentName || '子代理');
+      statusTags.appendChild(createEl(doc, 'span', 'tg-ov-badge is-primary', childTagLabel));
     }
     const childCount = Math.max(0, Math.round(toSafeNum(cardData.childCount, 0)));
     if (childCount > 0) {

@@ -1032,6 +1032,93 @@ function isCoordinatorAllowedPlanPath(absPath, workspaceRoot) {
 }
 
 /**
+ * 防止顶层主规划者在活跃多人工程编排或单会话胶水子代理在途期间，通过 run_workflow 绕过主规划者写锁与切片原子预占
+ */
+export function evaluateWorkflowBlueprintGate(payload, args, ctx, { getHierarchy } = {}) {
+  const { settings, dataDir, now = Date.now() } = ctx;
+  const sw = settings?.modules?.quotaGuard?.swarmWorkflow;
+  if ((!sw || sw.requireBlueprintGate === false) && !currentEngineering(payload, ctx)) return null;
+
+  const conversationId = String(payload?.conversationId || '');
+  if (!conversationId) return null;
+
+  // 子代理/工作流自身不受顶层主规划写锁限制
+  if (payload?.rootConversationId && payload.rootConversationId !== conversationId) return null;
+  const hierarchy = getHierarchy?.();
+  if (hierarchy?.self?.isChild) return null;
+
+  const wsHint = resolveWorkspaceHintFromPayload(payload);
+  const binding = getBlueprintBinding(conversationId, { dataDir, now });
+  if (!wsHint && !binding) return null;
+
+  const bpPath = resolveBlueprintPath(conversationId, {
+    workspaceRoot: wsHint,
+    workspacePaths: payload?.workspacePaths,
+    cwd: payload?.cwd,
+    dataDir,
+    now
+  });
+  const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
+  if (binding?.engineeringId && (!bp || bp.kind !== 'engineering' || binding.engineeringId !== bp.id)) {
+    return { decision: 'deny', reason: '【天工主规划者写锁】工程蓝图与绑定不一致，禁止以 run_workflow 绕过主规划写锁。' };
+  }
+
+  const checkDelegateInflight = () => {
+    if (hasEscapeHatch(String(payload?.lastUserInput || ''), '#skip-plan')) return null;
+    const activeWritable = listActiveWritableSubagents(hierarchy, { appDataDir: ctx.appDataDir });
+    const pendingDelegate = activeWritable.length === 0
+      ? hasFreshPendingDelegate(conversationId, { dataDir, now, hierarchy })
+      : null;
+    if (activeWritable.length === 0 && !pendingDelegate) return null;
+    const activeLabel = activeWritable.length > 0
+      ? activeWritable.map((s) => s.workflowRole || s.agentName || s.conversationId).slice(0, 2).join('、')
+      : (pendingDelegate.role || '待就绪胶水子代理');
+    const reason = [
+      `【天工单会话胶水防冲突】当前有可写子代理（${activeLabel}）仍在途执行，禁止并发启动 run_workflow 以防同仓写冲突。`,
+      '请待在途子代理完成回报后再执行工作流（单次跳过附 #skip-plan）。'
+    ].join('\n');
+    appendEvent({
+      ts: now,
+      event: 'PreToolUse',
+      rule: 'workflow_delegate_inflight_guard',
+      action: 'deny',
+      conversationId,
+      target: 'run_workflow',
+      reason: `在途可写子代理（${activeLabel}）尚未交回，拦截并发启动 run_workflow`
+    }, { dataDir });
+    return { decision: 'deny', reason };
+  };
+
+  if (!bp || bp.kind !== 'engineering') return checkDelegateInflight();
+  if (bp.status === 'completed' || bp.status === 'abandoned' || bp.status === 'draft') return checkDelegateInflight();
+
+  const isOwnerOrPrevRoot = bp.activeConversationId === conversationId ||
+    (Array.isArray(bp.runtime?.previousRoots) && bp.runtime.previousRoots.includes(conversationId));
+  if (!isOwnerOrPrevRoot) return null;
+  if (requiresMigration(bp)) {
+    return { decision: 'deny', reason: '【天工主规划者写锁】旧工程待迁移，禁止以 run_workflow 绕过原写权与验收记录。' };
+  }
+  if (bp.orchestration || bp.runtime?.coordinatorWriteLocked || bp.paused) {
+    const stateLabel = bp.paused ? 'paused' : bp.status;
+    const reason = [
+      `【天工主规划者写锁·禁工作流绕过】当前处于活跃多人工程编排蓝图（${bp.id}，状态：${stateLabel}），禁止顶层主规划者调用 run_workflow 绕过主规划写锁与切片原子预占。`,
+      '请按蓝图切片依赖通过 swarm.add / invoke_subagent 派工，或在工程收口/放弃后再使用 run_workflow。'
+    ].join('\n');
+    appendEvent({
+      ts: now,
+      event: 'PreToolUse',
+      rule: 'workflow_blueprint_write_lock',
+      action: 'deny',
+      conversationId,
+      target: `run_workflow(${bp.id})`,
+      reason: `活跃工程蓝图 ${bp.id}（${stateLabel}）写锁生效期拦截 run_workflow 绕过`
+    }, { dataDir });
+    return { decision: 'deny', reason };
+  }
+  return checkDelegateInflight();
+}
+
+/**
  * 主规划者零业务代码写锁（PreToolUse）：
  * 进入多人可写工程编排（v2 + orchestration）后，顶层主规划者（含接力交棒后的旧根）禁止直接写入/修改工作区业务代码、测试、脚本或修补补丁；
  * 即使暂停、接力换棒后或仅剩 1 处缺陷也保持生效，直到工程蓝图完结或放弃。

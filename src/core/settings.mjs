@@ -67,6 +67,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
         enforceResearchSubagentFlash: true,
         overrideSubagentFlash: true,
         researchSubagentModel: 'gemini-helium-high',
+        workflowModel: '',
         readOnlySubagentTypes: ['research'],
         roles: {
           l1Core: 'gemini-4-neon-xhigh',
@@ -457,6 +458,9 @@ export function sanitizeSettings(raw, opts = {}) {
             dqg.modelRouting.researchSubagentModel,
             catalogOpts
           ),
+          workflowModel: typeof mr.workflowModel === 'string' && mr.workflowModel.trim()
+            ? sanitizeSubagentTargetModel(mr.workflowModel, '', catalogOpts)
+            : '',
           readOnlySubagentTypes: readOnlyTypes.length > 0 ? readOnlyTypes : [...dqg.modelRouting.readOnlySubagentTypes],
           roles: {
             l1Core: sanitizeRoleModel(roles.l1Core, dqg.modelRouting.roles.l1Core, catalogOpts),

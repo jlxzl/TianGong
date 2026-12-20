@@ -183,6 +183,7 @@ interface RoutingStats {
   byTool: {
     swarmAdd: number;
     invokeSubagent: number;
+    runWorkflow?: number;
   };
   estimatedSavedUsd: number;
   updatedAt: number;
@@ -482,7 +483,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.3.4';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.4.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -3051,8 +3052,13 @@ function renderEventStats() {
   }
 
   const totalSavedUsd = routeSavedUsd + guardSavedUsd;
+  const swarmToolCount = Number(currentRoutingStats?.byTool?.swarmAdd) || 0;
+  const subagentToolCount = Number(currentRoutingStats?.byTool?.invokeSubagent) || 0;
+  const workflowToolCount = Number(currentRoutingStats?.byTool?.runWorkflow) || 0;
   $('stat-lightweight-count').textContent = `${routes} 次`;
-  $('stat-lightweight-breakdown').textContent = `Helium ${heliumCount} / Hydrogen ${hydrogenCount} / Flash ${flashCount}`;
+  const lwBreakdownEl = $('stat-lightweight-breakdown');
+  lwBreakdownEl.textContent = `Helium ${heliumCount} / Hydrogen ${hydrogenCount} / Flash ${flashCount}`;
+  lwBreakdownEl.title = `来源分布：Swarm ${swarmToolCount} / 子代理 ${subagentToolCount} / 工作流 ${workflowToolCount}`;
   $('stat-blocked-count').textContent = `${blockedCount} 次`;
   $('stat-blocked-breakdown').textContent = `改写 ${overwriteCount} / 提醒 ${noticeCount}`;
   $('stat-total-saved').textContent = `$${totalSavedUsd.toFixed(2)}`;

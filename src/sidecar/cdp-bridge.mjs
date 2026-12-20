@@ -165,7 +165,7 @@ import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.3.4';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.4.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -235,6 +235,7 @@ const POLICY_KEY_LABELS = Object.freeze({
   'modelRouting.enforceResearchSubagentFlash': '只读子代理自动降档',
   'modelRouting.overrideSubagentFlash': '接管主会话 flash 子代理为固定模型',
   'modelRouting.researchSubagentModel': '子代理轻量 / flash 目标模型',
+  'modelRouting.workflowModel': '批量工作流（run_workflow）独立覆盖模型',
   'modelRouting.readOnlySubagentTypes': '只读子代理类型白名单',
   'modelRouting.roles.l1Core': 'L1 攻坚默认模型',
   'modelRouting.roles.codeReviewer': '代码审查员默认模型',

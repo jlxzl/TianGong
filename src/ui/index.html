@@ -1102,7 +1102,7 @@
                         <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="override-subagent-flash">接管主会话派出的 <code>flash</code> 为上方固定模型</label>
-                              <span class="hint">调用 <code>invoke_subagent</code> 传入 <code>Model: "flash"</code>（含 <code>research</code> / <code>browser</code> 等）时自动改写为上方模型；显式 <code>pro</code> / <code>flash_lite</code> 或具名模型不受影响</span>
+                              <span class="hint">调用 <code>invoke_subagent</code> 或 <code>run_workflow</code> 传入 <code>flash</code>（含 <code>research</code> / <code>browser</code> 及工作流 <code>Args.model</code> / 内联脚本）时自动改写为上方具名模型；显式 <code>pro</code> / <code>flash_lite</code> 或具名模型不受影响</span>
                             </div>
                             <input id="override-subagent-flash" name="modelRouting.overrideSubagentFlash" type="checkbox" switch>
                           </div>

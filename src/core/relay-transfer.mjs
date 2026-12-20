@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isSwarmSystemRoleName, readConversationFamilySummaries, readConversationSummaries } from './antigravity-db.mjs';
+import { getConversationHierarchy, isSwarmSystemRoleName, readConversationFamilySummaries, readConversationSummaries } from './antigravity-db.mjs';
 import { bindBlueprintConversation, computeBlueprintHash, getBlueprintBinding } from './blueprint.mjs';
 import { collectBlueprintGraph, evaluateCondition, hasAcceptedSlice, hasLandedPhase, requiresMigration } from './blueprint-graph.mjs';
 import { captureBlueprintSnapshot } from './blueprint-snapshot.mjs';
@@ -333,6 +333,7 @@ export function reconcileRelayOwnership(payload, ctx = {}, { acknowledge = false
     const workspaceRoot = resolve(root);
     const state = readRelayState(getRepoTiangongPath(workspaceRoot, 'relayState'));
     if (!state || !same(state.workspaceRoot, workspaceRoot)) return unbound;
+    if (getConversationHierarchy(id, { appDataDir: ctx.appDataDir }).self.isChild) return unbound;
     const ticket = state.pendingHandoff;
     const pending = { role: 'pending', workspaceRoot, sourceId: ticket?.source, successorId: ticket?.toConversationId, message: waiting };
     if (ticket?.transfer && [ticket.source, ticket.toConversationId].includes(id)) fallback = pending;

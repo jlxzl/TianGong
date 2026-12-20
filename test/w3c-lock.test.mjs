@@ -99,7 +99,7 @@ test('读旧锁后持有者退出，新持有者正在更新时不得误夺锁�
   const result = readRoutingStats({ dataDir });
   assert.equal(result.lightweightRoutes, 60);
   assert.deepEqual(result.byFamily, { flash: 59, helium: 0, hydrogen: 1 });
-  assert.deepEqual(result.byTool, { swarmAdd: 59, invokeSubagent: 1 });
+  assert.deepEqual(result.byTool, { swarmAdd: 59, invokeSubagent: 1, runWorkflow: 0 });
 });
 
 test('活 PID 或 PID 权限不足时即使超过 staleMs 也不夺锁', t => {

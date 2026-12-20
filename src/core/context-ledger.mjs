@@ -519,6 +519,9 @@ function sanitizeConversationRecord(convId, raw, cutoffDateKey) {
     isChild: Boolean(raw.isChild),
     agentName: redactCredentialText(raw.agentName),
     parentConversationId: safeLocator(raw.parentConversationId),
+    isWorkflowAgent: Boolean(raw.isWorkflowAgent),
+    workflowRole: redactCredentialText(raw.workflowRole),
+    workflowStepIndex: Number.isInteger(raw.workflowStepIndex) ? raw.workflowStepIndex : null,
     isForked: Boolean(raw.isForked),
     forkParentConversationId: safeLocator(raw.forkParentConversationId),
     forkCutoffStepIdx: Number.isInteger(raw.forkCutoffStepIdx) ? raw.forkCutoffStepIdx : -1,
@@ -642,9 +645,23 @@ function pruneConversationsWithWatermarks(
     kept.push([convId, clean, touchMs]);
   }
   if (kept.length > maxKeep) {
-    kept.sort((a, b) => b[2] - a[2] || a[0].localeCompare(b[0]));
-    for (let i = maxKeep; i < kept.length; i++) {
-      const [evictedId, evictedConv] = kept[i];
+    // 至少保护 75% 的非工作流主会话不被百级工作流子代理挤出；超出 75% 的剩余席位由剩余主会话与工作流按最近活跃时间公平竞争，绝不用更旧的工作流挤出更新的主会话
+    const nonWf = [];
+    const wf = [];
+    for (const item of kept) {
+      if (item[1].isWorkflowAgent) wf.push(item);
+      else nonWf.push(item);
+    }
+    const byRecency = (a, b) => b[2] - a[2] || a[0].localeCompare(b[0]);
+    nonWf.sort(byRecency);
+    wf.sort(byRecency);
+    const minNonWfProtect = Math.ceil(maxKeep * 0.75);
+    const protectedNonWf = nonWf.slice(0, minNonWfProtect);
+    const remainingSlots = Math.max(0, maxKeep - protectedNonWf.length);
+    const candidates = [...nonWf.slice(protectedNonWf.length), ...wf].sort(byRecency);
+    const keptFinal = [...protectedNonWf, ...candidates.slice(0, remainingSlots)];
+    const evicted = candidates.slice(remainingSlots);
+    for (const [evictedId, evictedConv] of evicted) {
       watermarks[evictedId] = {
         m: evictedConv.lastMtimeMs,
         g: evictedConv.lastGenIdx,
@@ -653,7 +670,8 @@ function pruneConversationsWithWatermarks(
         f: evictedConv.lastDbFingerprint || ''
       };
     }
-    kept.length = maxKeep;
+    kept.length = 0;
+    kept.push(...keptFinal);
   }
   const conversations = {};
   for (const [convId, clean] of kept) {
@@ -1480,7 +1498,7 @@ function syncSummaryIntoConv(convState, summary, childCount) {
     convState.isRunning = Boolean(summary.isRunning);
     changed = true;
   }
-  const isChild = Boolean(summary.parentConversationId || summary.agentName);
+  const isChild = Boolean(summary.parentConversationId || summary.agentName || summary.isWorkflowAgent);
   if (isChild !== convState.isChild) {
     convState.isChild = isChild;
     changed = true;
@@ -1493,6 +1511,21 @@ function syncSummaryIntoConv(convState, summary, childCount) {
   const parentId = safeLocator(summary.parentConversationId);
   if (parentId !== convState.parentConversationId) {
     convState.parentConversationId = parentId;
+    changed = true;
+  }
+  const isWorkflowAgent = Boolean(summary.isWorkflowAgent);
+  if (isWorkflowAgent !== Boolean(convState.isWorkflowAgent)) {
+    convState.isWorkflowAgent = isWorkflowAgent;
+    changed = true;
+  }
+  const workflowRole = redactCredentialText(summary.workflowRole);
+  if (workflowRole !== (convState.workflowRole || '')) {
+    convState.workflowRole = workflowRole;
+    changed = true;
+  }
+  const workflowStepIndex = Number.isInteger(summary.workflowStepIndex) ? summary.workflowStepIndex : null;
+  if (workflowStepIndex !== (Number.isInteger(convState.workflowStepIndex) ? convState.workflowStepIndex : null)) {
+    convState.workflowStepIndex = workflowStepIndex;
     changed = true;
   }
   if (summary.isForked && !convState.isForked) {
@@ -1537,6 +1570,9 @@ function createEmptyConvState(convId) {
     isChild: false,
     agentName: '',
     parentConversationId: '',
+    isWorkflowAgent: false,
+    workflowRole: '',
+    workflowStepIndex: null,
     isForked: false,
     forkParentConversationId: '',
     forkCutoffStepIdx: -1,
@@ -2276,6 +2312,7 @@ function sessionMatchesQuery(conv, queryLower, targetDateKeys, overrideSlicesByD
   if (conv.model.toLowerCase().includes(queryLower)) return true;
   if (conv.modelLabel.toLowerCase().includes(queryLower)) return true;
   if (conv.agentName.toLowerCase().includes(queryLower)) return true;
+  if (conv.workflowRole && conv.workflowRole.toLowerCase().includes(queryLower)) return true;
   if (conv.lastUserMessage && conv.lastUserMessage.toLowerCase().includes(queryLower)) return true;
 
   if (!overrideSlicesByDate) {
@@ -3290,7 +3327,9 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
       workspaceGroupsMap.set(key, wg);
     }
     const sl = winRes.slice;
-    wg.sessionsCount += 1;
+    if (!(conv.isWorkflowAgent && conv.parentConversationId)) {
+      wg.sessionsCount += 1;
+    }
     wg.totalTokens += sl.inputTokens + sl.cacheReadTokens + sl.outputTokens;
     wg.estimatedCostUsd = toNonNegFloat(wg.estimatedCostUsd + sl.estimatedCostUsd, 6);
     wg.lastActiveMs = Math.max(wg.lastActiveMs, conv.lastActiveMs || conv.lastMtimeMs);
@@ -3587,8 +3626,11 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
     };
   };
 
-  // 会话卡片映射、排序与分页
-  const sessionCards = filteredConversations.map(({ conv, winRes, archived }) => {
+  // 会话卡片映射、排序与分页（默认折叠归属于父会话的工作流子代理，避免百张 self 卡片刷屏；用户显式搜索时可按 ID/角色命中）
+  const visibleConversations = queryLower
+    ? filteredConversations
+    : filteredConversations.filter(({ conv }) => !(conv.isWorkflowAgent && conv.parentConversationId));
+  const sessionCards = visibleConversations.map(({ conv, winRes, archived }) => {
     const sl = winRes.slice;
     const cardTotalIn = sl.inputTokens + sl.cacheReadTokens;
     const ctxMax = conv.contextMaxTokens;
@@ -3603,7 +3645,7 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
 
     return {
       conversationId: conv.conversationId,
-      title: conv.title || conv.conversationId,
+      title: conv.title || conv.workflowRole || conv.conversationId,
       workspaceName: conv.workspaceName,
       workspacePath: conv.workspacePath,
       model: conv.model,
@@ -3611,6 +3653,8 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
       status: conv.status,
       isRunning: conv.isRunning,
       isChild: conv.isChild,
+      isWorkflowAgent: Boolean(conv.isWorkflowAgent),
+      workflowRole: conv.workflowRole || '',
       agentName: conv.agentName,
       parentConversationId: conv.parentConversationId,
       childCount: conv.childCount,

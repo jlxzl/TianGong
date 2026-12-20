@@ -15,7 +15,7 @@ import { getPluginDataDir } from './settings.mjs';
 
 export const ROUTING_STATS_VERSION = 1;
 const VALID_FAMILIES = new Set(['hydrogen', 'helium', 'flash']);
-const VALID_TOOLS = new Set(['swarmAdd', 'invokeSubagent']);
+const VALID_TOOLS = new Set(['swarmAdd', 'invokeSubagent', 'runWorkflow']);
 
 export function getRoutingStatsPath(dataDir) {
   return join(getPluginDataDir(dataDir), 'routing-stats.json');
@@ -32,7 +32,8 @@ export function createDefaultRoutingStats() {
     },
     byTool: {
       swarmAdd: 0,
-      invokeSubagent: 0
+      invokeSubagent: 0,
+      runWorkflow: 0
     },
     estimatedSavedUsd: 0,
     updatedAt: 0
@@ -69,6 +70,7 @@ export function sanitizeRoutingStats(raw) {
   const flash = toNonNegInt(byFamily.flash);
   const swarmAdd = toNonNegInt(byTool.swarmAdd);
   const invokeSubagent = toNonNegInt(byTool.invokeSubagent);
+  const runWorkflow = toNonNegInt(byTool.runWorkflow);
   const rawTotal = toNonNegInt(raw.lightweightRoutes);
   const lightweightRoutes = Math.max(rawTotal, hydrogen + helium + flash);
 
@@ -82,7 +84,8 @@ export function sanitizeRoutingStats(raw) {
     },
     byTool: {
       swarmAdd,
-      invokeSubagent
+      invokeSubagent,
+      runWorkflow
     },
     estimatedSavedUsd: toNonNegUsd(raw.estimatedSavedUsd),
     updatedAt: toNonNegInt(raw.updatedAt)
@@ -122,7 +125,7 @@ export function recordLightweightRoute(
   if (!VALID_FAMILIES.has(family) || !VALID_TOOLS.has(tool)) return null;
   const rawCount = parseFiniteNumber(count);
   if (!Number.isFinite(rawCount) || Math.floor(rawCount) <= 0) return null;
-  const safeCount = Math.min(50, Math.floor(rawCount));
+  const safeCount = Math.min(500, Math.floor(rawCount));
   const safeSaved = toNonNegUsd(estimatedSavedUsd);
   const rawNow = parseFiniteNumber(now);
   const safeNow = Number.isFinite(rawNow) && rawNow > 0 ? Math.floor(rawNow) : Date.now();
@@ -141,7 +144,8 @@ export function recordLightweightRoute(
         },
         byTool: {
           swarmAdd: current.byTool.swarmAdd + (tool === 'swarmAdd' ? safeCount : 0),
-          invokeSubagent: current.byTool.invokeSubagent + (tool === 'invokeSubagent' ? safeCount : 0)
+          invokeSubagent: current.byTool.invokeSubagent + (tool === 'invokeSubagent' ? safeCount : 0),
+          runWorkflow: current.byTool.runWorkflow + (tool === 'runWorkflow' ? safeCount : 0)
         },
         estimatedSavedUsd: Number((current.estimatedSavedUsd + safeSaved).toFixed(4)),
         updatedAt: Math.max(current.updatedAt, safeNow)

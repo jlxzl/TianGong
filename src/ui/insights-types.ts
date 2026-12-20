@@ -309,6 +309,8 @@ export interface OverviewSessionCard {
   status: string;
   isRunning: boolean;
   isChild: boolean;
+  isWorkflowAgent?: boolean;
+  workflowRole?: string;
   agentName: string;
   parentConversationId: string;
   childCount: number;
@@ -416,6 +418,9 @@ export interface SessionHeaderMeta {
   status: string;
   isRunning: boolean;
   isChild: boolean;
+  isWorkflowAgent?: boolean;
+  workflowRole?: string;
+  workflowStepIndex?: number | null;
   agentName: string;
   parentConversationId: string;
   createdAtMs: number | null;
@@ -805,7 +810,7 @@ export interface InsightsFleetRequest {
   forceRefresh?: boolean;
 }
 
-export type FleetMemberKind = 'root' | 'swarm_worker' | 'subagent' | 'monitor' | 'narrator';
+export type FleetMemberKind = 'root' | 'swarm_worker' | 'subagent' | 'workflow' | 'monitor' | 'narrator';
 
 export interface FleetMemberNode {
   conversationId: string;
@@ -814,6 +819,9 @@ export interface FleetMemberNode {
   displayName: string;
   title: string;
   kind: FleetMemberKind;
+  isWorkflowAgent?: boolean;
+  workflowRole?: string;
+  workflowStepIndex?: number | null;
   depth: number;
   isSelf: boolean;
   isRoot: boolean;
@@ -858,6 +866,10 @@ export interface FleetTaskItem {
   writeScopes?: string[];
   source?: 'swarm_plan' | 'delegation';
   stepIndex?: number | null;
+  workflowStepIndex?: number | null;
+  parentConversationId?: string;
+  memberCount?: number;
+  memberIds?: string[];
 }
 
 export interface FleetSwimlaneSpan {
@@ -876,13 +888,14 @@ export interface FleetMessageEvent {
   fromName: string;
   toId: string;
   toName: string;
-  kind: 'swarm_add' | 'swarm_post' | 'invoke_subagent' | 'send_message' | 'status';
+  kind: 'swarm_add' | 'swarm_post' | 'invoke_subagent' | 'workflow' | 'send_message' | 'status';
   summary: string;
   stepIndex: number | null;
 }
 
 export interface FleetSummaryMetrics {
   totalMembers: number;
+  renderedMembers?: number;
   runningCount: number;
   idleCount: number;
   killedCount: number;
@@ -1017,6 +1030,9 @@ export interface LiveConversationSummary {
   stepCount: number;
   agentName: string;
   parentConversationId: string;
+  isWorkflowAgent?: boolean;
+  workflowRole?: string;
+  workflowStepIndex?: number | null;
   workspaceUris: string[];
   lastModifiedMs: number;
   unread: boolean;

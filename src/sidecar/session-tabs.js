@@ -1733,11 +1733,38 @@ import {
     ).trim();
     const trajectoryType = Number(raw.trajectoryType ?? meta.trajectoryType ?? 0);
 
+    const rawWorkflowParentId = String(
+      (meta.workflowOrigin && meta.workflowOrigin.parentConversationId) ||
+      (meta.origin && meta.origin.workflow && meta.origin.workflow.parentConversationId) ||
+      (meta.origin && meta.origin.parentConversationId) ||
+      (raw.origin && raw.origin.workflow && raw.origin.workflow.parentConversationId) ||
+      ''
+    ).trim();
+    const workflowRole = String(
+      (meta.workflowOrigin && meta.workflowOrigin.role) ||
+      (meta.origin && meta.origin.workflow && meta.origin.workflow.role) ||
+      (raw.origin && raw.origin.workflow && raw.origin.workflow.role) ||
+      ''
+    ).trim();
+    const rawWorkflowStep =
+      (meta.workflowOrigin && meta.workflowOrigin.stepIndex) ??
+      (meta.origin && meta.origin.workflow && meta.origin.workflow.stepIndex) ??
+      (raw.origin && raw.origin.workflow && raw.origin.workflow.stepIndex) ??
+      null;
+    const workflowStepIndex =
+      typeof rawWorkflowStep === 'number' && Number.isFinite(rawWorkflowStep) && rawWorkflowStep >= 0
+        ? Math.trunc(rawWorkflowStep)
+        : null;
+    const rawRootFallbackId = agentName
+      ? String(meta.rootConversationId || raw.rootConversationId || '').trim()
+      : '';
     const rawParentId = String(
       meta.parentConversationId ||
       raw.parentConversationId ||
       meta.parentCascadeId ||
       raw.parentCascadeId ||
+      rawWorkflowParentId ||
+      (rawRootFallbackId && rawRootFallbackId !== conversationId ? rawRootFallbackId : '') ||
       (raw.baseTrajectoryIdentifier && raw.baseTrajectoryIdentifier.identifier && raw.baseTrajectoryIdentifier.identifier.value) ||
       (meta.baseTrajectoryIdentifier && meta.baseTrajectoryIdentifier.identifier && meta.baseTrajectoryIdentifier.identifier.value) ||
       ''
@@ -1750,6 +1777,7 @@ import {
       )
     );
     const parentConversationId = isTopLevelFork ? '' : rawParentId;
+    const isWorkflowAgent = Boolean(rawWorkflowParentId && !isTopLevelFork);
 
     const title = String(
       (raw.annotations && raw.annotations.title) ||
@@ -1768,6 +1796,9 @@ import {
       stepCount: Math.max(0, Number(raw.stepCount ?? raw.stepsCount ?? 0) || 0),
       agentName,
       parentConversationId,
+      isWorkflowAgent,
+      workflowRole,
+      workflowStepIndex,
       forkParentConversationId,
       cloud: Boolean(raw.cloud === true || meta.cloud === true),
       offlineRemoteControlCache: Boolean(
@@ -2015,6 +2046,26 @@ import {
     const stats = computeFamilyLiveStats(liveMap, currentConversationId);
     badgeState.liveFamilyCount = stats.familyCount;
     badgeState.liveRunningCount = stats.runningCount;
+    if (
+      activeTab !== 'fleet' &&
+      badgeState.rpcFleetRunningCount > 0 &&
+      fleetHandle &&
+      fleetMountedConvId === currentConversationId &&
+      typeof fleetHandle.syncLiveBadge === 'function'
+    ) {
+      try {
+        fleetHandle.syncLiveBadge(new Map(liveMap));
+      } catch {
+        // Fail-Open：忽略离页角标同步异常
+      }
+    }
+    if (
+      badgeState.rpcFleetRunningCount > 0 &&
+      stats.runningCount === 0 &&
+      stats.familyCount >= Math.max(1, badgeState.rpcFleetMemberCount)
+    ) {
+      badgeState.rpcFleetRunningCount = 0;
+    }
 
     const ws = resolveLiveWorkspaceRoot(currentConversationId);
     if (ws) currentWorkspaceRoot = ws;
@@ -2210,7 +2261,7 @@ import {
 
   function effectiveFleetRunningCount() {
     if (liveMap.size > 0) {
-      return badgeState.liveRunningCount;
+      return Math.max(badgeState.liveRunningCount, badgeState.rpcFleetRunningCount);
     }
     return badgeState.rpcFleetRunningCount;
   }

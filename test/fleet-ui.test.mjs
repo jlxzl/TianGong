@@ -2545,3 +2545,251 @@ test('Fleet 视图全链路 5 段蓝图卡片渲染与片外改动预警', async
   handle.unmount();
   void doc;
 });
+
+test('工作流批次折叠、持久搜索框免重建、notifyLiveUpdate 原地更新、批次任务聚焦与 setConversation 状态重置', async () => {
+  const { mountSessionFleetView } = await loadCompiledFleetModule();
+  const { container } = createMockDom();
+  const baseTs = Date.now() - 60_000;
+  const wfMembers = Array.from({ length: 14 }, (_, idx) => ({
+    conversationId: `conv-wf-${idx}`,
+    parentConversationId: 'conv-root-wf',
+    agentName: 'self',
+    displayName: `LocalePart_${idx}`,
+    title: '',
+    kind: 'workflow',
+    isWorkflowAgent: true,
+    workflowRole: `LocalePart_${idx}`,
+    workflowStepIndex: 10,
+    depth: 1,
+    isSelf: false,
+    isRoot: false,
+    status: 'CASCADE_RUN_STATUS_IDLE',
+    isRunning: false,
+    killed: false,
+    model: 'gemini-helium-xhigh',
+    modelLabel: 'Gemini Helium (XHigh)',
+    stepsCount: 4,
+    turnsCount: 1,
+    ctxTokens: 5000,
+    contextMaxTokens: 512000,
+    contextFillPct: 1,
+    cacheHitRatePct: 80,
+    estimatedCostUsd: 0.05,
+    unexpectedDrops: 0,
+    startedAtMs: baseTs + idx * 100,
+    lastActiveMs: baseTs + 5000 + idx * 100,
+    activeDurationMs: 5000
+  }));
+  const rootMember = {
+    conversationId: 'conv-root-wf',
+    parentConversationId: '',
+    agentName: '',
+    displayName: '主翻译会话',
+    title: '主翻译会话',
+    kind: 'root',
+    depth: 0,
+    isSelf: true,
+    isRoot: true,
+    status: 'CASCADE_RUN_STATUS_IDLE',
+    isRunning: false,
+    killed: false,
+    model: 'gemini-4-neon-xhigh',
+    modelLabel: 'Gemini 4 Neon (XHigh)',
+    stepsCount: 20,
+    turnsCount: 2,
+    ctxTokens: 40000,
+    contextMaxTokens: 1000000,
+    contextFillPct: 4,
+    cacheHitRatePct: 90,
+    estimatedCostUsd: 0.4,
+    unexpectedDrops: 0,
+    startedAtMs: baseTs,
+    lastActiveMs: baseTs + 10000,
+    activeDurationMs: 10000
+  };
+
+  const makeFixture = (convId) => convId === 'conv-root-wf'
+    ? {
+        found: true,
+        conversationId: 'conv-root-wf',
+        rootConversationId: 'conv-root-wf',
+        anchorConversationId: 'conv-root-wf',
+        summary: {
+          totalMembers: 15,
+          renderedMembers: 15,
+          runningCount: 0,
+          idleCount: 15,
+          killedCount: 0,
+          totalCostUsd: 1.1,
+          totalTokens: 110000,
+          maxDepth: 1
+        },
+        members: [rootMember, ...wfMembers],
+        edges: wfMembers.map((m) => ({ fromId: 'conv-root-wf', toId: m.conversationId, kind: 'spawn', label: 'workflow' })),
+        tasks: [{
+          id: 'wf-task-10',
+          title: '批量翻译 14 份语言文件',
+          status: 'completed',
+          owner: 'workflow (14)',
+          group: '工作流编排',
+          dependencies: [],
+          source: 'delegation',
+          stepIndex: 10,
+          workflowStepIndex: 10,
+          parentConversationId: 'conv-root-wf',
+          memberCount: 14,
+          memberIds: wfMembers.map((m) => m.conversationId),
+          detail: '共 14 个工作流代理'
+        }],
+        swimlanes: [rootMember, ...wfMembers].map((m) => ({
+          conversationId: m.conversationId,
+          agentName: m.displayName,
+          startMs: m.startedAtMs,
+          endMs: m.lastActiveMs,
+          status: 'idle',
+          label: m.modelLabel
+        })),
+        messages: [{
+          id: 'msg-wf-1',
+          kind: 'workflow',
+          fromId: 'conv-root-wf',
+          fromName: '主翻译会话',
+          toId: 'conv-wf-0',
+          toName: 'LocalePart_0',
+          summary: '派生工作流批次',
+          stepIndex: 10,
+          atMs: baseTs + 50
+        }]
+      }
+    : {
+        found: true,
+        conversationId: 'conv-small-b',
+        rootConversationId: 'conv-small-b',
+        anchorConversationId: 'conv-small-b',
+        summary: { totalMembers: 2, runningCount: 0, idleCount: 2, killedCount: 0, totalCostUsd: 0.1, totalTokens: 5000, maxDepth: 1 },
+        members: [
+          { ...rootMember, conversationId: 'conv-small-b', displayName: '会话 B' },
+          { ...wfMembers[0], conversationId: 'conv-b-sub', parentConversationId: 'conv-small-b', kind: 'subagent', isWorkflowAgent: false, agentName: 'research', displayName: 'Researcher' }
+        ],
+        edges: [{ fromId: 'conv-small-b', toId: 'conv-b-sub', kind: 'spawn' }],
+        tasks: [],
+        swimlanes: [],
+        messages: []
+      };
+
+  const badges = [];
+  const handle = mountSessionFleetView(container, {
+    conversationId: 'conv-root-wf',
+    callHost: async (_method, params) => makeFixture(params.conversationId),
+    onBadgeUpdate: (b) => badges.push(b)
+  });
+
+  await waitFor(() => container.querySelector('.tg-fleet-wf-group'));
+  assert.equal(container.querySelectorAll('.tg-fleet-card').length, 1);
+  assert.equal(container.querySelectorAll('.tg-fleet-edge').length, 0);
+
+  const netInputBefore = container.querySelector('[data-tg-fleet-control="network-search"]');
+  assert.ok(netInputBefore);
+  handle.notifyLiveUpdate({
+    conversationId: 'conv-wf-0',
+    title: '',
+    status: 'CASCADE_RUN_STATUS_RUNNING',
+    isRunning: true,
+    notFullyIdle: true,
+    killed: false,
+    stepCount: 7,
+    agentName: 'self',
+    parentConversationId: 'conv-root-wf',
+    isWorkflowAgent: true,
+    workflowRole: 'LocalePart_0',
+    workflowStepIndex: 10,
+    workspaceUris: [],
+    lastModifiedMs: Date.now(),
+    unread: false
+  });
+  assert.strictEqual(
+    container.querySelector('[data-tg-fleet-control="network-search"]'),
+    netInputBefore,
+    '同拓扑实时推送不得销毁重建 network-search 输入框'
+  );
+  const wfGroupEl = container.querySelector('.tg-fleet-wf-group');
+  const runBadge = wfGroupEl ? wfGroupEl.querySelector('.is-running') : null;
+  assert.ok(runBadge && !runBadge.hidden && runBadge.textContent.includes('1 运行中'));
+
+  handle.syncLiveBadge({
+    conversationId: 'conv-wf-0',
+    title: '',
+    status: 'CASCADE_RUN_STATUS_IDLE',
+    isRunning: false,
+    notFullyIdle: false,
+    killed: false,
+    stepCount: 8,
+    agentName: 'self',
+    parentConversationId: 'conv-root-wf',
+    isWorkflowAgent: true,
+    workflowRole: 'LocalePart_0',
+    workflowStepIndex: 10,
+    workspaceUris: [],
+    lastModifiedMs: Date.now(),
+    unread: false
+  });
+  assert.equal(badges.at(-1).fleetRunningCount, 0);
+
+  const focusTaskBtn = container.querySelector('[data-tg-fleet-action="focus-task"]');
+  assert.ok(focusTaskBtn);
+  focusTaskBtn.click();
+  assert.equal(container.querySelectorAll('.tg-fleet-lane-row').length, 14);
+
+  netInputBefore.value = 'LocalePart_9';
+  netInputBefore.dispatch('input');
+  assert.equal(container.querySelectorAll('.tg-fleet-card').length, 2);
+
+  // 第 2 轮盲审回归：过滤态下同拓扑 notifyLiveUpdate 不得把未命中的运行成员算进批次头运行角标；新成员入列拓扑重建亦保留持久 network-search 输入框
+  handle.notifyLiveUpdate({
+    conversationId: 'conv-wf-0',
+    title: '',
+    status: 'CASCADE_RUN_STATUS_RUNNING',
+    isRunning: true,
+    notFullyIdle: true,
+    killed: false,
+    stepCount: 9,
+    agentName: 'self',
+    parentConversationId: 'conv-root-wf',
+    isWorkflowAgent: true,
+    workflowRole: 'LocalePart_0',
+    workflowStepIndex: 10,
+    workspaceUris: [],
+    lastModifiedMs: Date.now(),
+    unread: false
+  });
+  const filteredRunBadge = container.querySelector('.tg-fleet-wf-group').querySelector('.is-running');
+  assert.ok(filteredRunBadge && filteredRunBadge.hidden, '过滤仅剩 LocalePart_9 时未命中的 LocalePart_0 不得抬高批次运行角标');
+
+  handle.notifyLiveUpdate({
+    conversationId: 'conv-wf-new-14',
+    title: '',
+    status: 'CASCADE_RUN_STATUS_RUNNING',
+    isRunning: true,
+    notFullyIdle: true,
+    killed: false,
+    stepCount: 1,
+    agentName: 'self',
+    parentConversationId: 'conv-root-wf',
+    isWorkflowAgent: true,
+    workflowRole: 'LocalePart_14',
+    workflowStepIndex: 10,
+    workspaceUris: [],
+    lastModifiedMs: Date.now(),
+    unread: false
+  });
+  assert.strictEqual(
+    container.querySelector('[data-tg-fleet-control="network-search"]'),
+    netInputBefore,
+    '新工作流成员流式入列触发 renderFull 时仍必须保留原 network-search 输入框节点不打断 IME'
+  );
+
+  handle.setConversation('conv-small-b');
+  await waitFor(() => container.textContent.includes('会话 B'));
+  assert.equal(container.querySelectorAll('.tg-fleet-card').length, 2);
+  handle.unmount();
+});

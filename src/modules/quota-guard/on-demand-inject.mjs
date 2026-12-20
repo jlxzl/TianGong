@@ -1380,12 +1380,13 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
     }
   }
 
-  // 通道 F：CodeGraph 索引自动感知与精确 projectPath 锚点（覆盖顶层主会话 + 非系统/非浏览器子代理；无 .codegraph/ 零注入零写盘）
+  // 通道 F：CodeGraph 索引自动感知与精确 projectPath 锚点（覆盖顶层主会话 + 非系统/非浏览器/非批量工作流子代理；无 .codegraph/ 零注入零写盘）
   let detectedCodegraph = null;
   const selfAgentLower = String(hierarchy?.self?.agentName || '').trim().toLowerCase();
   const eligibleForCodegraph =
     !isMonitor &&
     !isNarrator &&
+    !hierarchy?.self?.isWorkflowAgent &&
     !CODEGRAPH_EXCLUDED_SUBAGENTS.has(selfAgentLower) &&
     !hasEscapeHatch(lastUserInput, '#skip-codegraph');
   if (eligibleForCodegraph) {

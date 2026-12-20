@@ -30,10 +30,12 @@ import {
   isInheritedGeneration,
   isInheritedStepIndex,
   readConversationChildCounts,
+  readConversationFamilySummaries,
   readConversationForkInfo,
   readConversationGenerations,
   readConversationSteps,
   readConversationSummaries,
+  readWorkflowChildrenFromParentSteps,
   statSqliteWatermark
 } from './antigravity-db.mjs';
 import {
@@ -927,10 +929,22 @@ function extractToolEffects(tc, { localWorkspacePath }) {
       model: String(args.model || '')
     };
   } else if (name === 'run_workflow') {
+    let wfModel = '';
+    const rawArgs = args.Args ?? args.args;
+    if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      wfModel = String(rawArgs.model ?? rawArgs.Model ?? '').trim();
+    } else if (typeof rawArgs === 'string' && rawArgs.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawArgs);
+        if (parsed && typeof parsed === 'object') {
+          wfModel = String(parsed.model ?? parsed.Model ?? '').trim();
+        }
+      } catch { /* noop */ }
+    }
     subagentSpawn = {
       tool: 'run_workflow',
       target: String(args.Description || args.ScriptPath || 'workflow'),
-      model: ''
+      model: wfModel
     };
   }
 
@@ -2316,6 +2330,21 @@ function buildSessionDetailFromTranscript({
   }
 
   // 将工具调用与后续 GENERIC 步骤配对（优先 tool_call_id / call_id / id，缺失回退顺序），抽取文件活动、命令执行与工具摘要
+  let wfStepChildrenByStep = null;
+  const ensureWfStepChildrenByStep = () => {
+    if (wfStepChildrenByStep) return wfStepChildrenByStep;
+    wfStepChildrenByStep = new Map();
+    for (const sc of readWorkflowChildrenFromParentSteps(conversationId, { appDataDir })) {
+      const key = Number.isInteger(sc.stepIndex) ? sc.stepIndex : -1;
+      let arr = wfStepChildrenByStep.get(key);
+      if (!arr) {
+        arr = [];
+        wfStepChildrenByStep.set(key, arr);
+      }
+      arr.push(sc);
+    }
+    return wfStepChildrenByStep;
+  };
   let activePlannerGenIdx = null;
   for (let i = 0; i < mergedSteps.length; i++) {
     const st = mergedSteps[i];
@@ -2387,6 +2416,22 @@ function buildSessionDetailFromTranscript({
         }
 
         if (tc.subagentSpawn) {
+          const isWorkflowSpawn = tc.subagentSpawn.tool === 'run_workflow';
+          let wfChildren = [];
+          if (isWorkflowSpawn) {
+            const byStep = ensureWfStepChildrenByStep();
+            if (matchedGeneric && Number.isInteger(matchedGeneric.stepIndex) && byStep.has(matchedGeneric.stepIndex)) {
+              wfChildren = byStep.get(matchedGeneric.stepIndex);
+            } else if (Number.isInteger(st.stepIndex)) {
+              const candStep = [...byStep.keys()]
+                .filter((k) => k >= st.stepIndex && k <= st.stepIndex + 10)
+                .sort((a, b) => a - b)[0];
+              if (candStep !== undefined) wfChildren = byStep.get(candStep) || [];
+            }
+          }
+          const spawnSummary = isWorkflowSpawn
+            ? `启动工作流 ${tc.subagentSpawn.target}${wfChildren.length > 0 ? `（${wfChildren.length} 个代理）` : ''}${tc.subagentSpawn.model ? ` (${tc.subagentSpawn.model})` : ''}`
+            : `派生子代理 ${tc.subagentSpawn.target}${tc.subagentSpawn.model ? ` (${tc.subagentSpawn.model})` : ''}`;
           stepEvents.push({
             id: `subagent-${st.stepIndex}-${stepEvents.length}`,
             type: 'subagent_spawn',
@@ -2396,11 +2441,19 @@ function buildSessionDetailFromTranscript({
             generationIdx: st.generationIdx,
             turnIndex: st.turnIndex,
             severity: 'info',
-            summary: `派生子代理 ${tc.subagentSpawn.target}${tc.subagentSpawn.model ? ` (${tc.subagentSpawn.model})` : ''}`,
+            summary: spawnSummary,
             meta: {
               tool: tc.subagentSpawn.tool,
               target: tc.subagentSpawn.target,
-              model: tc.subagentSpawn.model || null
+              model: tc.subagentSpawn.model || null,
+              ...(isWorkflowSpawn ? {
+                childCount: wfChildren.length,
+                children: wfChildren.slice(0, 200).map((c) => ({
+                  conversationId: c.conversationId,
+                  role: c.role || '',
+                  typeName: c.typeName || 'self'
+                }))
+              } : {})
             }
           });
         }
@@ -3297,7 +3350,7 @@ function buildSessionDetailFromTranscript({
 
   const meta = {
     conversationId,
-    title: summary?.title || mergedSteps.find((s) => s.stepType === 'USER_INPUT')?.tr?.summaryLine || conversationId,
+    title: summary?.title || summary?.workflowRole || mergedSteps.find((s) => s.stepType === 'USER_INPUT')?.tr?.summaryLine || conversationId,
     workspaceName: wsInfo.name,
     workspacePath: wsInfo.path,
     workspaceUris: summary?.workspaceUris || [],
@@ -3305,7 +3358,10 @@ function buildSessionDetailFromTranscript({
     modelLabel: latestModelLabel,
     status: summary?.status || (mergedSteps[mergedSteps.length - 1]?.status || 'IDLE'),
     isRunning: Boolean(summary?.isRunning),
-    isChild: Boolean(summary && (summary.parentConversationId || summary.agentName)),
+    isChild: Boolean(summary && (summary.parentConversationId || summary.agentName || summary.isWorkflowAgent)),
+    isWorkflowAgent: Boolean(summary?.isWorkflowAgent),
+    workflowRole: summary?.workflowRole || '',
+    workflowStepIndex: Number.isInteger(summary?.workflowStepIndex) ? summary.workflowStepIndex : null,
     agentName: summary?.agentName || '',
     parentConversationId: summary?.parentConversationId || '',
     createdAtMs: firstTs,
@@ -4539,7 +4595,7 @@ function collectAllowedLocalRoots({
   const roots = [];
   const seen = new Set();
 
-  const summaries = readConversationSummaries({ appDataDir });
+  const summaries = readConversationFamilySummaries(conversationId, { appDataDir, maxDescendantDepth: 0 });
   const summaryById = new Map();
   for (const s of summaries) {
     if (s?.conversationId) summaryById.set(s.conversationId, s);

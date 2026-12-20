@@ -18,7 +18,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { getAntigravityRoot, isAutomationHookPayload, readQuotaSamples } from '../../core/antigravity-db.mjs';
+import {
+  getAntigravityRoot,
+  isAutomationHookPayload,
+  readQuotaSamples,
+  readWorkflowChildrenFromParentSteps
+} from '../../core/antigravity-db.mjs';
 import {
   computeBlueprintHash,
   getActiveBlueprintPhases,
@@ -395,36 +400,68 @@ function readChildWriteActions(brainRoot, cid) {
 function discoverSubagentDelegatesFromMetadata(brainConvDir, minStepIndex, lastUserTsMs = 0) {
   const out = [];
   if (!brainConvDir) return out;
-  const subDir = join(brainConvDir, '.system_generated', 'subagents');
-  if (!existsSync(subDir)) return out;
   const brainRoot = dirname(brainConvDir);
-  try {
-    for (const file of readdirSync(subDir).filter((f) => f.endsWith('.json'))) {
-      let parsed = null;
-      try { parsed = JSON.parse(readFileSync(join(subDir, file), 'utf8').replace(/^\uFEFF/, '')); } catch { continue; }
-      const cid = String(parsed?.conversationId || parsed?.conversation_id || file.slice(0, -5)).trim();
-      if (!cid) continue;
-      const desc = parsed?.subagentDescriptor && typeof parsed.subagentDescriptor === 'object' ? parsed.subagentDescriptor : {};
-      const typeName = String(desc.typeName || parsed?.typeName || parsed?.type || '').trim().toLowerCase();
-      if (typeName !== 'self') continue;
-      if (inspectSubagentPromptMode(brainRoot, cid) === 'readonly') continue;
-      const spawnStep = parsed?.spawnStepIndex != null && Number.isFinite(Number(parsed.spawnStepIndex))
-        ? Number(parsed.spawnStepIndex)
-        : null;
-      const spawnedEarlier = spawnStep !== null && Number.isFinite(minStepIndex) && spawnStep < minStepIndex;
-      if (spawnedEarlier) {
-        // 跨轮唤醒的历史 [delegate] 子代理：仅当其转录在本轮有新增修改时才纳入，并按 lastUserTsMs 过滤旧写入
-        const childTranscript = join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
-        if (!lastUserTsMs || !existsSync(childTranscript)) continue;
-        try {
-          if (statSync(childTranscript).mtimeMs < lastUserTsMs) continue;
-        } catch {
+  const seenIds = new Set();
+  const subDir = join(brainConvDir, '.system_generated', 'subagents');
+  if (existsSync(subDir)) {
+    try {
+      for (const file of readdirSync(subDir).filter((f) => f.endsWith('.json'))) {
+        let parsed = null;
+        try { parsed = JSON.parse(readFileSync(join(subDir, file), 'utf8').replace(/^\uFEFF/, '')); } catch { continue; }
+        const cid = String(parsed?.conversationId || parsed?.conversation_id || file.slice(0, -5)).trim();
+        if (!cid || seenIds.has(cid)) continue;
+        const desc = parsed?.subagentDescriptor && typeof parsed.subagentDescriptor === 'object' ? parsed.subagentDescriptor : {};
+        const typeName = String(desc.typeName || parsed?.typeName || parsed?.type || '').trim().toLowerCase();
+        if (typeName !== 'self') continue;
+        if (inspectSubagentPromptMode(brainRoot, cid) === 'readonly') continue;
+        seenIds.add(cid);
+        const spawnStep = parsed?.spawnStepIndex != null && Number.isFinite(Number(parsed.spawnStepIndex))
+          ? Number(parsed.spawnStepIndex)
+          : null;
+        const spawnedEarlier = spawnStep !== null && Number.isFinite(minStepIndex) && spawnStep < minStepIndex;
+        if (spawnedEarlier) {
+          // 跨轮唤醒的历史 [delegate] 子代理：仅当其转录在本轮有新增修改时才纳入，并按 lastUserTsMs 过滤旧写入
+          const childTranscript = join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
+          if (!lastUserTsMs || !existsSync(childTranscript)) continue;
+          try {
+            if (statSync(childTranscript).mtimeMs < lastUserTsMs) continue;
+          } catch {
+            continue;
+          }
+          out.push({ cid, spawnStep, minWriteAt: lastUserTsMs });
           continue;
         }
-        out.push({ cid, spawnStep, minWriteAt: lastUserTsMs });
-        continue;
+        out.push({ cid, spawnStep, minWriteAt: 0 });
       }
-      out.push({ cid, spawnStep, minWriteAt: 0 });
+    } catch {
+      // Fail-Open
+    }
+  }
+
+  // 补充扫描本轮通过 run_workflow 派生的可写工作流子代理，避免经工作流修改业务源码绕过日常盲审
+  try {
+    const parentConvId = basename(brainConvDir);
+    const derivedAppDataDir = dirname(brainRoot);
+    const wfChildren = readWorkflowChildrenFromParentSteps(parentConvId, { appDataDir: derivedAppDataDir });
+    const recentWf = wfChildren
+      .filter((w) => {
+        if (!w?.conversationId || seenIds.has(w.conversationId)) return false;
+        if (w.stepIndex !== null && Number.isFinite(minStepIndex) && w.stepIndex < minStepIndex) return false;
+        return true;
+      })
+      .slice(-120);
+    const scanDeadline = Date.now() + 1500;
+    for (const w of recentWf) {
+      if (Date.now() > scanDeadline) break;
+      if (inspectSubagentPromptMode(brainRoot, w.conversationId) === 'readonly') continue;
+      seenIds.add(w.conversationId);
+      const isConfirmedCurrentTurn = w.stepIndex !== null && Number.isFinite(minStepIndex) && w.stepIndex >= minStepIndex;
+      out.push({
+        cid: w.conversationId,
+        spawnStep: w.stepIndex,
+        minWriteAt: isConfirmedCurrentTurn ? 0 : Math.max(0, (lastUserTsMs || 0) - 1500),
+        isWorkflow: true
+      });
     }
   } catch {
     // Fail-Open
@@ -623,11 +660,7 @@ function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
   }
 
   if (lower === 'run_workflow') {
-    const desc = unwrapString(args.Description ?? args.description).trim();
-    const script = unwrapString(args.Script ?? args.script).trim();
-    if ((REVIEW_ROLE_RE.test(desc) || REVIEW_STRONG_PROMPT_RE.test(desc)) && /\bagent\s*\(/.test(script)) {
-      actions.push({ type: 'review', label: `workflow:${redactCredentialText(desc).slice(0, 32)}` });
-    }
+    // 独立代码盲审统一走 invoke_subagent(TypeName="research") 或 Swarm 独立审查员，不把 run_workflow 当作盲审完成凭证
     return actions;
   }
 
@@ -670,6 +703,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
   let pendingTruncatedBatchEdits = 0;
   const brainRoot = brainConvDir ? dirname(brainConvDir) : '';
   const pendingDelegateSpawns = [];
+  const workflowSpawns = [];
   const delegateChildren = new Map();
   const childWritesCache = new Map();
 
@@ -826,7 +860,10 @@ export function analyzeCurrentTurnDailyReview(entries, {
     for (const tc of entry.tool_calls) {
       if (!tc || typeof tc !== 'object' || !tc.name) continue;
       const tcLower = String(tc.name).trim().toLowerCase();
-      if (brainRoot && tcLower === 'invoke_subagent') {
+      if (tcLower === 'run_workflow') {
+        seq += 1;
+        workflowSpawns.push({ seq, turnIndex: i, stepIndex, anchored });
+      } else if (brainRoot && tcLower === 'invoke_subagent') {
         const tcArgs = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
         const subType = unwrapString(tcArgs.TypeName ?? tcArgs.typeName).trim().toLowerCase();
         const subPrompt = unwrapString(tcArgs.Prompt ?? tcArgs.prompt).trim();
@@ -888,15 +925,52 @@ export function analyzeCurrentTurnDailyReview(entries, {
     }
   }
 
-  // 兜底补采尚未经 [Message] 回收或仅存在于 subagents 元数据中的本轮及跨轮唤醒 [delegate] 子代理写入
+  // 兜底补采尚未经 [Message] 回收或仅存在于 subagents / run_workflow 步骤中的本轮及跨轮唤醒可写子代理写入
   if (brainConvDir && brainRoot) {
     for (const extra of discoverSubagentDelegatesFromMetadata(brainConvDir, lastUserStepIndex >= 0 ? lastUserStepIndex : 0, lastUserTsMs)) {
       if (!delegateChildren.has(extra.cid)) {
+        let resolvedSpawnSeq = null;
+        let resolvedTurnIndex = turnEntries.length - 1;
+        let resolvedAnchored = extra.spawnStep != null && Number.isSafeInteger(extra.spawnStep);
+        if (extra.isWorkflow) {
+          // 按真实 run_workflow 调用步序定位 spawnSeq，避免赋在独立盲审之后导致误判合法盲审失效
+          let matchedWf = null;
+          if (extra.spawnStep != null && workflowSpawns.length > 0) {
+            for (let k = workflowSpawns.length - 1; k >= 0; k -= 1) {
+              const ws = workflowSpawns[k];
+              if (Number.isFinite(ws.stepIndex) && extra.spawnStep >= ws.stepIndex && extra.spawnStep <= ws.stepIndex + 10) {
+                matchedWf = ws;
+                break;
+              }
+            }
+            if (!matchedWf) {
+              for (let k = workflowSpawns.length - 1; k >= 0; k -= 1) {
+                if (Number.isFinite(workflowSpawns[k].stepIndex) && workflowSpawns[k].stepIndex <= extra.spawnStep) {
+                  matchedWf = workflowSpawns[k];
+                  break;
+                }
+              }
+            }
+          } else if (workflowSpawns.length > 0) {
+            matchedWf = workflowSpawns[workflowSpawns.length - 1];
+          }
+          if (matchedWf) {
+            resolvedSpawnSeq = matchedWf.seq;
+            resolvedTurnIndex = matchedWf.turnIndex;
+            resolvedAnchored = matchedWf.anchored || resolvedAnchored;
+          } else if (extra.spawnStep != null && reviews.length > 0) {
+            const firstLaterRev = reviews.find((r) => Number.isFinite(r.stepIndex) && extra.spawnStep < r.stepIndex);
+            if (firstLaterRev) {
+              resolvedSpawnSeq = Math.max(0.1, firstLaterRev.seq - 0.5);
+              resolvedTurnIndex = Math.max(0, firstLaterRev.turnIndex - 1);
+            }
+          }
+        }
         delegateChildren.set(extra.cid, {
-          spawnSeq: ++seq,
-          spawnTurnIndex: turnEntries.length - 1,
+          spawnSeq: resolvedSpawnSeq != null ? resolvedSpawnSeq : ++seq,
+          spawnTurnIndex: resolvedTurnIndex,
           spawnStepIndex: extra.spawnStep ?? (lastUserStepIndex >= 0 ? lastUserStepIndex : 0),
-          spawnAnchored: extra.spawnStep != null && Number.isSafeInteger(extra.spawnStep),
+          spawnAnchored: resolvedAnchored,
           minWriteAt: extra.minWriteAt || 0,
           ingestedCount: 0
         });

@@ -424,6 +424,242 @@ export function decodeSummaryForkParentId(rawSummaryBytes, selfConversationId = 
   }
 }
 
+const EMPTY_WORKFLOW_ORIGIN = Object.freeze({
+  isWorkflowAgent: false,
+  workflowParentId: '',
+  workflowStepIndex: null,
+  workflowRole: '',
+  parentConversationId: '',
+  rootConversationId: '',
+  agentName: ''
+});
+
+function safeNestedFields(fields, fieldNumber) {
+  try {
+    return nestedFields(fields, fieldNumber);
+  } catch {
+    return new Map();
+  }
+}
+
+function decodeTrajectoryMetadataFields(metaFields, selfConversationId = '') {
+  if (!metaFields || metaFields.size === 0) return EMPTY_WORKFLOW_ORIGIN;
+  const selfId = String(selfConversationId || '').trim();
+  const agentName = stringField(safeNestedFields(metaFields, 4), 1).trim();
+  const rawDirectParent = stringField(metaFields, 5).trim();
+  const directParentId =
+    rawDirectParent && rawDirectParent !== selfId && isSafeConversationId(rawDirectParent)
+      ? rawDirectParent
+      : '';
+  const rawRoot = stringField(metaFields, 6).trim();
+  const rootConversationId = rawRoot && isSafeConversationId(rawRoot) ? rawRoot : '';
+
+  let isWorkflowAgent = false;
+  let workflowParentId = '';
+  let workflowStepIndex = null;
+  let workflowRole = '';
+
+  const originMsg = safeNestedFields(metaFields, 12);
+  // field 12 为联合体：f1 为 run_workflow 派生来源，f2 为定时自动化（严禁误判定时自动化为工作流子代理）
+  if (originMsg && originMsg.size > 0 && !originMsg.has(2)) {
+    const wfMsg = safeNestedFields(originMsg, 1);
+    const rawWfParent = stringField(wfMsg, 1).trim();
+    if (rawWfParent && rawWfParent !== selfId && isSafeConversationId(rawWfParent)) {
+      isWorkflowAgent = true;
+      workflowParentId = rawWfParent;
+      const rawStep = firstField(wfMsg, 2, null);
+      if (typeof rawStep === 'number' && Number.isFinite(rawStep) && rawStep >= 0) {
+        workflowStepIndex = Math.trunc(rawStep);
+      }
+      workflowRole = stringField(wfMsg, 4).trim();
+    }
+  }
+
+  return {
+    isWorkflowAgent,
+    workflowParentId,
+    workflowStepIndex,
+    workflowRole,
+    parentConversationId: workflowParentId || directParentId,
+    rootConversationId,
+    agentName
+  };
+}
+
+/**
+ * 解码 conversation_summaries.raw_summary（field 17）中记录的 run_workflow 工作流子代理溯源信息
+ * 实机核验：工作流子代理 parent_conversation_id=""、nesting_depth=0、agent_name="self"，
+ * 真实父子关系与 role 写在 raw_summary.f17.f12.f1（f1=父会话ID, f2=stepIndex, f4=role）
+ */
+export function decodeSummaryWorkflowOrigin(rawSummaryBytes, selfConversationId = '') {
+  if (!rawSummaryBytes) return EMPTY_WORKFLOW_ORIGIN;
+  try {
+    const f = decodeFields(rawSummaryBytes);
+    const meta = nestedFields(f, 17);
+    if (!meta || meta.size === 0) return EMPTY_WORKFLOW_ORIGIN;
+    return decodeTrajectoryMetadataFields(meta, selfConversationId);
+  } catch {
+    return EMPTY_WORKFLOW_ORIGIN;
+  }
+}
+
+/**
+ * 从单会话 conversations/<id>.db 的 trajectory_metadata_blob 读取父子/工作流溯源（用于首轮尚未落入 conversation_summaries.db 的竞态回退）
+ */
+export function readConversationTrajectoryOrigin(conversationId, { appDataDir } = {}) {
+  if (!isSafeConversationId(conversationId)) return EMPTY_WORKFLOW_ORIGIN;
+  const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
+  let db = null;
+  try {
+    db = openReadOnlyDb(dbPath);
+    if (!db) return EMPTY_WORKFLOW_ORIGIN;
+    for (const tableName of ['trajectory_metadata_blob', 'trajectory_metadata']) {
+      try {
+        const cols = getTableColumns(db, tableName);
+        if (!cols.has('data')) continue;
+        const row = db.prepare(`SELECT data FROM ${tableName} LIMIT 1`).get();
+        if (!row?.data) continue;
+        const origin = decodeTrajectoryMetadataFields(decodeFields(row.data), conversationId);
+        if (origin.isWorkflowAgent || origin.parentConversationId || origin.agentName || origin.rootConversationId) {
+          return origin;
+        }
+      } catch {
+        // 单表损坏或字段截断时继续尝试备表
+      }
+    }
+    return EMPTY_WORKFLOW_ORIGIN;
+  } catch {
+    return EMPTY_WORKFLOW_ORIGIN;
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 解码父会话 run_workflow 步骤（step_type=132, field 140.f2.f3.f10[].f4）中记录的工作流子代理清单
+ */
+export function decodeWorkflowStepAgents(stepPayloadBytes) {
+  if (!stepPayloadBytes) return [];
+  try {
+    const f = decodeFields(stepPayloadBytes);
+    // 仅识别工具名明确为 run_workflow 的步骤，严禁误把 manage_subagents / invoke_subagent 或匿名卡片步骤当作工作流派生
+    const toolName = stringField(safeNestedFields(safeNestedFields(f, 5), 4), 2).trim().toLowerCase();
+    if (toolName !== 'run_workflow') return [];
+    const f140 = nestedFields(f, 140);
+    if (!f140 || f140.size === 0) return [];
+    const f2 = nestedFields(f140, 2);
+    const f3 = nestedFields(f2, 3);
+    if (!f3 || f3.size === 0) return [];
+    const out = [];
+    const seen = new Set();
+    for (const item of repeatedNestedFields(f3, 10)) {
+      const agentMsg = nestedFields(item, 4);
+      if (!agentMsg || agentMsg.size === 0) continue;
+      const cid = stringField(agentMsg, 1).trim();
+      if (!cid || !isSafeConversationId(cid) || seen.has(cid)) continue;
+      seen.add(cid);
+      out.push({
+        conversationId: cid,
+        role: stringField(agentMsg, 2).trim(),
+        typeName: stringField(agentMsg, 3).trim()
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+const MAX_WORKFLOW_STEP_PAYLOAD_BYTES = 4 * 1024 * 1024;
+
+/**
+ * 从父会话 conversations/<parentId>.db 的 run_workflow 步骤提取已派生工作流子代理列表（Fail-Open）
+ */
+export function readWorkflowChildrenFromParentSteps(parentConversationId, { appDataDir } = {}) {
+  if (!isSafeConversationId(parentConversationId)) return [];
+  const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${parentConversationId}.db`);
+  let db = null;
+  try {
+    db = openReadOnlyDb(dbPath);
+    if (!db) return [];
+    const cols = getTableColumns(db, 'steps');
+    if (!cols.has('idx') || !cols.has('step_payload')) return [];
+    const hasStepType = cols.has('step_type');
+    const hasStatus = cols.has('status');
+    const whereClause = hasStepType
+      ? `WHERE (step_type = 132 OR step_type = '132' OR step_type = 'CORTEX_STEP_TYPE_GENERIC') AND step_payload IS NOT NULL AND length(step_payload) <= ${MAX_WORKFLOW_STEP_PAYLOAD_BYTES}`
+      : `WHERE step_payload IS NOT NULL AND length(step_payload) <= ${MAX_WORKFLOW_STEP_PAYLOAD_BYTES}`;
+    const statusExpr = hasStatus ? 'status' : "'' AS status";
+    const rows = db.prepare(
+      `SELECT idx, ${statusExpr}, step_payload FROM steps ${whereClause} ORDER BY idx ASC`
+    ).all();
+    const out = [];
+    const seen = new Set();
+    for (const r of rows) {
+      if (!r?.step_payload) continue;
+      const agents = decodeWorkflowStepAgents(r.step_payload);
+      if (agents.length === 0) continue;
+      const stepIndex = Number.isInteger(Number(r.idx)) ? Math.trunc(Number(r.idx)) : null;
+      const stepStatus = String(r.status ?? '');
+      for (const a of agents) {
+        if (a.conversationId === parentConversationId || seen.has(a.conversationId)) continue;
+        seen.add(a.conversationId);
+        out.push({
+          conversationId: a.conversationId,
+          parentConversationId,
+          stepIndex,
+          stepStatus,
+          role: a.role,
+          typeName: a.typeName || 'self'
+        });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 定向查询挂在指定父会话集合下的工作流子代理摘要行（避免全表解码：仅筛选 parent_conversation_id='' 且 agent_name!='' 的极小候选集）
+ */
+function queryWorkflowChildSummaryRows(db, cols, selectSql, parentIds) {
+  if (!db || !cols?.has('raw_summary') || !cols?.has('agent_name') || !cols?.has('parent_conversation_id')) {
+    return [];
+  }
+  const cleanParents = [...new Set((parentIds || []).map((id) => String(id || '').trim()).filter(Boolean))];
+  if (cleanParents.length === 0) return [];
+  const parentSet = new Set(cleanParents);
+
+  try {
+    const matched = [];
+    const seenCids = new Set();
+    const CHUNK_SIZE = 16;
+    for (let offset = 0; offset < cleanParents.length; offset += CHUNK_SIZE) {
+      const chunk = cleanParents.slice(offset, offset + CHUNK_SIZE);
+      const instrClauses = chunk.map(() => 'instr(raw_summary, ?) > 0').join(' OR ');
+      const pidBufs = chunk.map((id) => Buffer.from(id, 'utf8'));
+      const rows = db.prepare(
+        `SELECT ${selectSql} FROM conversation_summaries WHERE (parent_conversation_id IS NULL OR parent_conversation_id = '') AND agent_name IS NOT NULL AND agent_name != '' AND raw_summary IS NOT NULL AND (${instrClauses})`
+      ).all(...pidBufs);
+      for (const r of rows) {
+        const cid = String(r?.conversation_id || '').trim();
+        if (!cid || seenCids.has(cid) || !r?.raw_summary) continue;
+        const origin = decodeSummaryWorkflowOrigin(r.raw_summary, cid);
+        if (origin.isWorkflowAgent && parentSet.has(origin.workflowParentId)) {
+          seenCids.add(cid);
+          matched.push({ row: r, origin });
+        }
+      }
+    }
+    return matched;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * 解码 steps.step_payload 中的会话分叉系统提示（step_type=101, field 114, field 114.3 === 'fork_notice'）
  */
@@ -717,12 +953,13 @@ function buildSummarySelectSql(cols) {
 function enrichAndFormatSummaryRows(
   db,
   rows,
-  { hasParentsTable = false, preloadedParentMap = null, appDataDir = undefined, forkCheckCache = null } = {}
+  { hasParentsTable = false, preloadedParentMap = null, preloadedWorkflowMap = null, appDataDir = undefined, forkCheckCache = null } = {}
 ) {
   const parentFallbackById = preloadedParentMap ? new Map(preloadedParentMap) : new Map();
   const localForkCache = forkCheckCache || new Map();
   const rowById = new Map();
   const forkParentById = new Map();
+  const workflowOriginById = new Map();
 
   for (const r of rows) {
     const cid = String(r?.conversation_id || '').trim();
@@ -730,6 +967,24 @@ function enrichAndFormatSummaryRows(
     rowById.set(cid, r);
     const forkParent = decodeSummaryForkParentId(r.raw_summary, cid);
     if (forkParent) forkParentById.set(cid, forkParent);
+    const decodedWf = decodeSummaryWorkflowOrigin(r.raw_summary, cid);
+    const preWf = preloadedWorkflowMap?.get(cid) || null;
+    const hasDirectParent = Boolean(String(r.parent_conversation_id || '').trim());
+    if (decodedWf.isWorkflowAgent) {
+      workflowOriginById.set(cid, {
+        isWorkflowAgent: true,
+        workflowParentId: decodedWf.workflowParentId,
+        workflowStepIndex: decodedWf.workflowStepIndex ?? preWf?.workflowStepIndex ?? null,
+        workflowRole: decodedWf.workflowRole || preWf?.workflowRole || ''
+      });
+    } else if (!hasDirectParent && preWf?.isWorkflowAgent && preWf.workflowParentId) {
+      workflowOriginById.set(cid, {
+        isWorkflowAgent: true,
+        workflowParentId: preWf.workflowParentId,
+        workflowStepIndex: preWf.workflowStepIndex ?? null,
+        workflowRole: preWf.workflowRole || ''
+      });
+    }
   }
 
   if (hasParentsTable && rows.length > 0) {
@@ -738,7 +993,7 @@ function enrichAndFormatSummaryRows(
     for (const r of rows) {
       const cid = String(r?.conversation_id || '').trim();
       const directParent = String(r?.parent_conversation_id || '').trim();
-      if (!cid || directParent || parentFallbackById.has(cid) || missingSeen.has(cid)) continue;
+      if (!cid || directParent || workflowOriginById.has(cid) || parentFallbackById.has(cid) || missingSeen.has(cid)) continue;
       // 已知为顶层分叉会话时，不从 conversation_parents 回填 parentConversationId
       if (isTopLevelForkSummaryRow(r, { appDataDir, forkCheckCache: localForkCache, checkDbIfAmbiguous: false })) {
         continue;
@@ -792,12 +1047,13 @@ function enrichAndFormatSummaryRows(
       Number.isFinite(Number(rawStepIdx))
     ) ? Math.trunc(Number(rawStepIdx)) : null;
     const directParent = String(r.parent_conversation_id || '').trim();
-    const isTopFork = !directParent && isTopLevelForkSummaryRow(r, {
+    const wfOrigin = workflowOriginById.get(conversationId) || null;
+    const isTopFork = !directParent && !wfOrigin?.isWorkflowAgent && isTopLevelForkSummaryRow(r, {
       appDataDir,
       forkCheckCache: localForkCache,
       checkDbIfAmbiguous: parentFallbackById.has(conversationId)
     });
-    const parentConversationId = directParent || (isTopFork ? '' : (parentFallbackById.get(conversationId) || ''));
+    const parentConversationId = directParent || (wfOrigin?.workflowParentId || '') || (isTopFork ? '' : (parentFallbackById.get(conversationId) || ''));
     const forkParentConversationId = forkParentById.get(conversationId) || '';
 
     out.push({
@@ -816,7 +1072,10 @@ function enrichAndFormatSummaryRows(
       parentConversationId,
       forkParentConversationId,
       isForked: Boolean(forkParentConversationId || isTopFork),
-      nestingDepth: Math.max(0, Number(r.nesting_depth) || 0),
+      isWorkflowAgent: Boolean(wfOrigin?.isWorkflowAgent),
+      workflowStepIndex: wfOrigin?.isWorkflowAgent ? (wfOrigin.workflowStepIndex ?? null) : null,
+      workflowRole: wfOrigin?.isWorkflowAgent ? (wfOrigin.workflowRole || '') : '',
+      nestingDepth: Math.max(0, Number(r.nesting_depth) || (wfOrigin?.isWorkflowAgent ? 1 : 0)),
       notFullyIdle,
       killed,
       isRunning: !killed && (status === 'CASCADE_RUN_STATUS_RUNNING' || notFullyIdle),
@@ -1071,6 +1330,17 @@ export function readConversationChildCounts(parentIds, { appDataDir } = {}) {
       }
     }
 
+    // 补充统计 run_workflow 工作流子代理（parent_conversation_id=""，溯源在 raw_summary.f17.f12.f1）
+    const wfMatches = queryWorkflowChildSummaryRows(
+      db,
+      cols,
+      'conversation_id, raw_summary',
+      cleanIds
+    );
+    for (const { row, origin } of wfMatches) {
+      recordPair(origin.workflowParentId, String(row?.conversation_id || '').trim());
+    }
+
     for (const [pid, childSet] of childrenByParent.entries()) {
       counts.set(pid, childSet.size);
     }
@@ -1115,7 +1385,22 @@ export function readConversationFamilySummaries(
     const rowById = new Map();
     const fetchedIds = new Set();
     const parentByChild = new Map();
+    const workflowMetaById = new Map();
     const forkCheckCache = new Map();
+
+    const recordWorkflowMeta = (cid, origin) => {
+      if (!cid || !origin?.isWorkflowAgent || !origin.workflowParentId) return;
+      const prev = workflowMetaById.get(cid);
+      workflowMetaById.set(cid, {
+        isWorkflowAgent: true,
+        workflowParentId: origin.workflowParentId,
+        workflowStepIndex: origin.workflowStepIndex ?? prev?.workflowStepIndex ?? null,
+        workflowRole: origin.workflowRole || prev?.workflowRole || ''
+      });
+      if (!parentByChild.has(cid)) {
+        parentByChild.set(cid, origin.workflowParentId);
+      }
+    };
 
     const fetchRowsByIds = (ids) => {
       const pending = [];
@@ -1136,14 +1421,19 @@ export function readConversationFamilySummaries(
           .all(...chunk);
         for (const r of fetched) {
           const cid = String(r?.conversation_id || '').trim();
-          if (cid) rowById.set(cid, r);
+          if (!cid) continue;
+          rowById.set(cid, r);
+          const wfOrigin = decodeSummaryWorkflowOrigin(r.raw_summary, cid);
+          if (wfOrigin.isWorkflowAgent) {
+            recordWorkflowMeta(cid, wfOrigin);
+          }
         }
 
         if (hasParentsTable) {
           const needParentLookup = chunk.filter((cid) => {
             const existing = rowById.get(cid);
             const direct = String(existing?.parent_conversation_id || '').trim();
-            if (direct || parentByChild.has(cid)) return false;
+            if (direct || workflowMetaById.has(cid) || parentByChild.has(cid)) return false;
             if (existing && isTopLevelForkSummaryRow(existing, { appDataDir, forkCheckCache, checkDbIfAmbiguous: false })) {
               return false;
             }
@@ -1177,7 +1467,24 @@ export function readConversationFamilySummaries(
       const existing = rowById.get(cid);
       const direct = String(existing?.parent_conversation_id || '').trim();
       if (direct) return direct;
-      if (existing && isTopLevelForkSummaryRow(existing, { appDataDir, forkCheckCache, checkDbIfAmbiguous: parentByChild.has(cid) })) {
+      const wfMeta = workflowMetaById.get(cid);
+      if (wfMeta?.workflowParentId) return wfMeta.workflowParentId;
+      const existingIsFork = Boolean(
+        existing && isTopLevelForkSummaryRow(existing, { appDataDir, forkCheckCache, checkDbIfAmbiguous: false })
+      );
+      if (!existing || !existingIsFork) {
+        // 首轮尚未写入 summaries 或仅存在骨架行（缺 parent 且 raw_summary 未含 f12.f1）时，回退读取 trajectory_metadata_blob
+        const blobOrigin = readConversationTrajectoryOrigin(cid, { appDataDir });
+        if (blobOrigin.isWorkflowAgent) {
+          recordWorkflowMeta(cid, blobOrigin);
+          return blobOrigin.workflowParentId;
+        }
+        if (blobOrigin.parentConversationId && !existing) {
+          parentByChild.set(cid, blobOrigin.parentConversationId);
+          return blobOrigin.parentConversationId;
+        }
+      }
+      if (existing && (existingIsFork || isTopLevelForkSummaryRow(existing, { appDataDir, forkCheckCache, checkDbIfAmbiguous: parentByChild.has(cid) }))) {
         return '';
       }
       return parentByChild.get(cid) || '';
@@ -1197,7 +1504,7 @@ export function readConversationFamilySummaries(
       hops += 1;
     }
 
-    // 2. 从 rootId 按层向下定向批量查询后代（合并 conversation_summaries 与 conversation_parents，严格排除顶层分叉会话）
+    // 2. 从 rootId 按层向下定向批量查询后代（合并 conversation_summaries、conversation_parents、raw_summary.f17.f12.f1 与父 steps f140）
     const visitedDown = new Set([rootId]);
     let frontier = [rootId];
     for (let depth = 1; depth <= safeMaxDown && frontier.length > 0; depth++) {
@@ -1282,12 +1589,88 @@ export function readConversationFamilySummaries(
         }
       }
 
+      // 补查挂在本层父节点下的 run_workflow 工作流子代理（raw_summary.f17.f12.f1）
+      const wfSummaryMatches = queryWorkflowChildSummaryRows(db, cols, selectSql, frontier);
+      for (const { row, origin } of wfSummaryMatches) {
+        const cid = String(row?.conversation_id || '').trim();
+        if (!cid) continue;
+        rowById.set(cid, row);
+        fetchedIds.add(cid);
+        recordWorkflowMeta(cid, origin);
+        if (!visitedDown.has(cid)) {
+          visitedDown.add(cid);
+          nextFrontier.push(cid);
+        }
+      }
+
+      // 兜底补读父会话 steps(step_type=132, f140)：补齐尚未写入 summaries 或缺失 role 的工作流成员（仅对非工作流叶子父节点执行，避免百级扇出）
+      if (depth <= 2) {
+        const stepMissingIds = [];
+        const stepMetaByChild = new Map();
+        for (const pid of frontier) {
+          if (workflowMetaById.has(pid)) continue;
+          const stepChildren = readWorkflowChildrenFromParentSteps(pid, { appDataDir });
+          for (const sc of stepChildren) {
+            recordWorkflowMeta(sc.conversationId, {
+              isWorkflowAgent: true,
+              workflowParentId: pid,
+              workflowStepIndex: sc.stepIndex,
+              workflowRole: sc.role
+            });
+            stepMetaByChild.set(sc.conversationId, sc);
+            if (!visitedDown.has(sc.conversationId)) {
+              if (!rowById.has(sc.conversationId)) {
+                stepMissingIds.push(sc.conversationId);
+              }
+              visitedDown.add(sc.conversationId);
+              nextFrontier.push(sc.conversationId);
+            }
+          }
+        }
+        if (stepMissingIds.length > 0) {
+          fetchRowsByIds(stepMissingIds);
+          for (const cid of stepMissingIds) {
+            if (rowById.has(cid)) continue;
+            const sc = stepMetaByChild.get(cid);
+            if (!sc) continue;
+            const rawStatus = String(sc.stepStatus || '').trim();
+            const stepActivelyRunning =
+              rawStatus === '1' ||
+              rawStatus === '2' ||
+              rawStatus === '9' ||
+              /RUNNING|IN_PROGRESS|PENDING|WAITING|GENERATING/i.test(rawStatus);
+            rowById.set(cid, {
+              conversation_id: cid,
+              title: '',
+              preview: '',
+              step_count: 0,
+              last_modified_time: '',
+              workspace_uris: '',
+              status: stepActivelyRunning ? 'CASCADE_RUN_STATUS_RUNNING' : 'CASCADE_RUN_STATUS_IDLE',
+              source: '',
+              project_id: '',
+              agent_name: sc.typeName || 'self',
+              parent_conversation_id: sc.parentConversationId,
+              nesting_depth: 1,
+              not_fully_idle: 0,
+              killed: 0,
+              last_user_input_time: '',
+              last_user_input_step_index: null,
+              group_id: '',
+              raw_summary: null,
+              trajectory_type: 0
+            });
+          }
+        }
+      }
+
       frontier = nextFrontier;
     }
 
     const formatted = enrichAndFormatSummaryRows(db, Array.from(rowById.values()), {
       hasParentsTable,
       preloadedParentMap: parentByChild,
+      preloadedWorkflowMap: workflowMetaById,
       appDataDir,
       forkCheckCache
     });
@@ -1339,7 +1722,7 @@ export function readConversationGenerations(conversationId, { appDataDir, afterI
 /**
  * 按 idx 升序只读会话步骤。可限定索引范围；请求载荷时，超过单条字节上限的载荷返回 null。
  */
-export function readConversationSteps(conversationId, { appDataDir, includePayload = false, afterIdx = null, throughIdx = null, maxPayloadBytes = null, includeMetadata = false } = {}) {
+export function readConversationSteps(conversationId, { appDataDir, includePayload = false, afterIdx = null, throughIdx = null, maxPayloadBytes = null, includeMetadata = false, stepTypes = null } = {}) {
   if (!isSafeConversationId(conversationId)) return [];
   const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
   let db = null;
@@ -1369,6 +1752,13 @@ export function readConversationSteps(conversationId, { appDataDir, includePaylo
     const filters = [], args = [];
     if (Number.isInteger(afterIdx)) { filters.push('idx > ?'); args.push(afterIdx); }
     if (Number.isInteger(throughIdx)) { filters.push('idx <= ?'); args.push(throughIdx); }
+    if (Array.isArray(stepTypes) && stepTypes.length > 0 && cols.has('step_type')) {
+      const cleanTypes = stepTypes.filter((v) => v !== null && v !== undefined && String(v).trim() !== '');
+      if (cleanTypes.length > 0) {
+        filters.push(`step_type IN (${cleanTypes.map(() => '?').join(', ')})`);
+        args.push(...cleanTypes);
+      }
+    }
     const where = filters.length ? ` WHERE ${filters.join(' AND ')}` : '';
     const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM steps${where} ORDER BY idx ASC`).all(...args);
 
@@ -1583,6 +1973,9 @@ export function getConversationHierarchy(
       parentConversationId: '',
       forkParentConversationId: '',
       isForked: false,
+      isWorkflowAgent: false,
+      workflowRole: '',
+      workflowStepIndex: null,
       rootConversationId: String(conversationId || ''),
       isChild: false,
       kind: 'root',
@@ -1607,7 +2000,30 @@ export function getConversationHierarchy(
   let db = null;
   try {
     db = openReadOnlyDb(dbPath);
-    if (!db) return fallback;
+    if (!db) {
+      // summaries 不可用时，仍尝试从单会话 .db 的 trajectory_metadata_blob 识别首轮子代理/工作流身份
+      const blobOrigin = readConversationTrajectoryOrigin(conversationId, { appDataDir });
+      if (blobOrigin.isWorkflowAgent || blobOrigin.parentConversationId || blobOrigin.agentName) {
+        const isChild = true;
+        const rootId = blobOrigin.rootConversationId || blobOrigin.parentConversationId || String(conversationId);
+        return {
+          ...fallback,
+          self: {
+            ...fallback.self,
+            agentName: blobOrigin.agentName,
+            parentConversationId: blobOrigin.parentConversationId,
+            isWorkflowAgent: blobOrigin.isWorkflowAgent,
+            workflowRole: blobOrigin.workflowRole,
+            workflowStepIndex: blobOrigin.workflowStepIndex,
+            rootConversationId: rootId,
+            isChild,
+            kind: 'subagent',
+            isReadOnlyOrSandboxed: !blobOrigin.isWorkflowAgent && READ_ONLY_OR_SANDBOX_SUBAGENTS.has(blobOrigin.agentName.toLowerCase())
+          }
+        };
+      }
+      return fallback;
+    }
 
     const cols = getSummaryColumns(db);
     if (!cols.has('conversation_id')) return fallback;
@@ -1635,10 +2051,22 @@ export function getConversationHierarchy(
       ? db.prepare('SELECT parent_id FROM conversation_parents WHERE conversation_id = ?')
       : null;
     const forkCheckCache = new Map();
+    const wfOriginCache = new Map();
+    const getWfOrigin = (row, cid) => {
+      if (!cid) return EMPTY_WORKFLOW_ORIGIN;
+      if (wfOriginCache.has(cid)) return wfOriginCache.get(cid);
+      const decoded = row?.raw_summary ? decodeSummaryWorkflowOrigin(row.raw_summary, cid) : EMPTY_WORKFLOW_ORIGIN;
+      wfOriginCache.set(cid, decoded);
+      return decoded;
+    };
 
     const lookupParentId = (row, cid) => {
       const direct = String(row?.parent_conversation_id || '').trim();
       if (direct) return direct;
+      const wfOrigin = getWfOrigin(row, cid);
+      if (wfOrigin.isWorkflowAgent && wfOrigin.workflowParentId) {
+        return wfOrigin.workflowParentId;
+      }
       if (!parentFallbackStmt || !cid) return '';
       if (row && isTopLevelForkSummaryRow(row, { appDataDir, forkCheckCache, checkDbIfAmbiguous: false })) {
         return '';
@@ -1656,26 +2084,41 @@ export function getConversationHierarchy(
     };
 
     const selfRow = byIdStmt.get(conversationId);
-    const selfAgentName = String(selfRow?.agent_name || '').trim();
+    const selfRowDirectParent = String(selfRow?.parent_conversation_id || '').trim();
+    const selfSummaryWfOrigin = selfRow ? getWfOrigin(selfRow, conversationId) : EMPTY_WORKFLOW_ORIGIN;
+    // 首轮尚未写入 conversation_summaries.db，或仅插入骨架行（缺 parent 且 raw_summary 尚未带 f12.f1）时，回退读取 trajectory_metadata_blob 防误判主会话
+    const needsSelfBlobFallback = !selfRow || (!selfRowDirectParent && !selfSummaryWfOrigin.isWorkflowAgent);
+    const selfBlobOrigin = needsSelfBlobFallback ? readConversationTrajectoryOrigin(conversationId, { appDataDir }) : EMPTY_WORKFLOW_ORIGIN;
+    const selfWfOrigin = selfSummaryWfOrigin.isWorkflowAgent ? selfSummaryWfOrigin : selfBlobOrigin;
+    const selfAgentName = String(selfRow?.agent_name || '').trim() || selfBlobOrigin.agentName || '';
     const selfSource = String(selfRow?.source || '').trim();
     const selfForkParentId = decodeSummaryForkParentId(selfRow?.raw_summary, conversationId);
     const selfIsForked = Boolean(
       selfForkParentId ||
-      (selfRow && isTopLevelForkSummaryRow(selfRow, { appDataDir, forkCheckCache, checkDbIfAmbiguous: false }))
+      (!selfWfOrigin.isWorkflowAgent && selfRow && isTopLevelForkSummaryRow(selfRow, { appDataDir, forkCheckCache, checkDbIfAmbiguous: false }))
     );
-    const immediateParentId = lookupParentId(selfRow, conversationId);
+    const immediateParentId = lookupParentId(selfRow, conversationId) || selfBlobOrigin.parentConversationId || '';
+    const selfIsWorkflowAgent = Boolean(selfWfOrigin.isWorkflowAgent);
+    const selfWorkflowRole = selfWfOrigin.workflowRole || '';
+    const selfWorkflowStepIndex = selfWfOrigin.workflowStepIndex ?? null;
 
-    // 向上回溯祖先链，定位顶层主会话 rootConversationId
+    // 向上回溯祖先链，定位顶层主会话 rootConversationId（中间节点在 summaries 缺行或骨架行时同样回退 trajectory_metadata_blob）
     const ancestors = [];
     const seenUp = new Set([conversationId]);
     let cursorParent = immediateParentId;
     while (cursorParent && ancestors.length < 8 && !seenUp.has(cursorParent)) {
       seenUp.add(cursorParent);
       const pRow = byIdStmt.get(cursorParent);
-      const nextParent = lookupParentId(pRow, cursorParent);
+      let nextParent = lookupParentId(pRow, cursorParent);
+      let pAgentName = String(pRow?.agent_name || '').trim();
+      if (!nextParent && (!pRow || !getWfOrigin(pRow, cursorParent).isWorkflowAgent)) {
+        const pBlob = readConversationTrajectoryOrigin(cursorParent, { appDataDir });
+        if (pBlob.parentConversationId) nextParent = pBlob.parentConversationId;
+        if (!pAgentName && pBlob.agentName) pAgentName = pBlob.agentName;
+      }
       ancestors.push({
         conversationId: cursorParent,
-        agentName: String(pRow?.agent_name || '').trim(),
+        agentName: pAgentName,
         parentConversationId: nextParent,
         killed: Boolean(pRow?.killed),
         status: String(pRow?.status || '')
@@ -1685,7 +2128,9 @@ export function getConversationHierarchy(
 
     const rootConversationId = ancestors.length > 0
       ? ancestors[ancestors.length - 1].conversationId
-      : conversationId;
+      : (selfBlobOrigin.rootConversationId && selfBlobOrigin.rootConversationId !== conversationId
+        ? selfBlobOrigin.rootConversationId
+        : conversationId);
 
     // 合并自定义子代理名称集合，并在 BFS 向下展开时对中间子会话继续增量解析
     const mergedCustom = normalizeCustomNameSet(customSubagentNames) || new Set();
@@ -1710,15 +2155,15 @@ export function getConversationHierarchy(
     loadCustomNamesForIds([conversationId, ...ancestors.map((a) => a.conversationId)]);
     const getCustomSet = () => (mergedCustom.size > 0 ? mergedCustom : null);
 
-    // 实机验证：顶层用户会话 agent_name 恒为 ""；run_workflow 子智能体 parent_conversation_id 为 "" 但 agent_name 非空（如 "self"）
-    const isChild = Boolean(immediateParentId || selfAgentName);
+    // 实机验证：顶层用户会话 agent_name 恒为 ""；run_workflow 子智能体 parent_conversation_id 为 "" 但 agent_name 非空且 raw_summary.f17.f12.f1 指向父会话
+    const isChild = Boolean(immediateParentId || selfAgentName || selfIsWorkflowAgent);
     let selfKind = 'root';
     if (isChild) {
-      selfKind = immediateParentId && isSwarmWorkerName(selfAgentName, getCustomSet())
+      selfKind = (!selfIsWorkflowAgent && immediateParentId && isSwarmWorkerName(selfAgentName, getCustomSet()))
         ? 'swarm_worker'
         : 'subagent';
     }
-    const isReadOnlyOrSandboxed = isChild && READ_ONLY_OR_SANDBOX_SUBAGENTS.has(selfAgentName.toLowerCase());
+    const isReadOnlyOrSandboxed = isChild && !selfIsWorkflowAgent && READ_ONLY_OR_SANDBOX_SUBAGENTS.has(selfAgentName.toLowerCase());
 
     // 按层级定向批量查询子会话并缓存，避免在无限历史库上把全部无关历史子会话一次性加载进内存排序
     const orderClause = hasLastModified ? ' ORDER BY last_modified_time DESC' : '';
@@ -1778,9 +2223,20 @@ export function getConversationHierarchy(
           }
         }
       }
+
+      // 补齐挂在 missing 父节点下的 run_workflow 工作流子代理（raw_summary.f17.f12.f1）
+      const wfMatches = queryWorkflowChildSummaryRows(db, cols, selectCols, missing);
+      for (const { row, origin } of wfMatches) {
+        const cid = String(row?.conversation_id || '').trim();
+        const pid = origin.workflowParentId;
+        if (!pid || !cid || matchedIds.has(`${pid}::${cid}`)) continue;
+        wfOriginCache.set(cid, origin);
+        childrenByParent.get(pid)?.push(row);
+        matchedIds.add(`${pid}::${cid}`);
+      }
     };
 
-    // 向下广度遍历收集全部直接与多层后代（涵盖 worker -> helper、子代理嵌套）
+    // 向下广度遍历收集全部直接与多层后代（涵盖 worker -> helper、子代理与工作流代理）
     const allSwarmWorkers = [];
     const allSubagents = [];
     const visitedDown = new Set([conversationId]);
@@ -1800,6 +2256,7 @@ export function getConversationHierarchy(
           nextFrontier.push(cid);
 
           const agentName = String(r.agent_name || '').trim();
+          const wfOrigin = getWfOrigin(r, cid);
           const killed = Boolean(r.killed);
           const status = String(r.status || '');
           const notFullyIdle = Boolean(r.not_fully_idle);
@@ -1812,10 +2269,13 @@ export function getConversationHierarchy(
             killed,
             status,
             isRunning,
+            isWorkflowAgent: Boolean(wfOrigin.isWorkflowAgent),
+            workflowRole: wfOrigin.workflowRole || '',
+            workflowStepIndex: wfOrigin.workflowStepIndex ?? null,
             lastModifiedTime: String(r.last_modified_time || '')
           };
 
-          if (isSwarmWorkerName(agentName, currentCustomSet)) {
+          if (!wfOrigin.isWorkflowAgent && isSwarmWorkerName(agentName, currentCustomSet)) {
             allSwarmWorkers.push(entry);
           } else {
             allSubagents.push(entry);
@@ -1852,7 +2312,8 @@ export function getConversationHierarchy(
             seenTree.add(cid);
             nextTree.push(cid);
             const childAgentName = String(r.agent_name || '').trim();
-            if (!r.killed && isSwarmWorkerName(childAgentName, currentCustomSet) && !isSwarmSystemRoleName(childAgentName)) {
+            const childWfOrigin = getWfOrigin(r, cid);
+            if (!r.killed && !childWfOrigin.isWorkflowAgent && isSwarmWorkerName(childAgentName, currentCustomSet) && !isSwarmSystemRoleName(childAgentName)) {
               treeHasActiveSwarm = true;
               break;
             }
@@ -1878,6 +2339,9 @@ export function getConversationHierarchy(
         parentConversationId: immediateParentId,
         forkParentConversationId: selfForkParentId,
         isForked: selfIsForked,
+        isWorkflowAgent: selfIsWorkflowAgent,
+        workflowRole: selfWorkflowRole,
+        workflowStepIndex: selfWorkflowStepIndex,
         rootConversationId,
         isChild,
         kind: selfKind,
@@ -2011,6 +2475,8 @@ export function getSwarmChildren(parentConversationId, { appDataDir, customSubag
     const allWorkers = [];
     for (const r of rowById.values()) {
       const agentName = String(r.agent_name || '').trim();
+      const cid = String(r.conversation_id || '').trim();
+      if (decodeSummaryWorkflowOrigin(r.raw_summary, cid).isWorkflowAgent) continue;
       if (!isSwarmWorkerName(agentName, customSet)) continue;
       const killed = Boolean(r.killed);
       const status = String(r.status || '');

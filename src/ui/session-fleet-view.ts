@@ -52,6 +52,7 @@ export interface SessionFleetViewHandle {
   refresh: (opts?: { forceRefresh?: boolean }) => Promise<void>;
   setConversation: (conversationId: string) => void;
   notifyLiveUpdate?: (live: FleetLiveUpdatePayload) => void;
+  syncLiveBadge?: (live: FleetLiveUpdatePayload) => void;
   rerender?: () => void;
   unmount: () => void;
 }
@@ -209,6 +210,7 @@ const MESSAGE_KIND_DEFS: ReadonlyArray<{ key: MessageFilterKind; label: string }
   { key: 'swarm_add', label: 'Swarm 派生' },
   { key: 'swarm_post', label: '公告板消息' },
   { key: 'invoke_subagent', label: '子代理委派' },
+  { key: 'workflow', label: '批量工作流' },
   { key: 'send_message', label: '定向消息' },
   { key: 'status', label: '状态变更' }
 ];
@@ -350,6 +352,7 @@ function formatDateTime(tsMs: number | null | undefined): string {
 function roleInfo(kind: FleetMemberKind): { label: string; cls: string } {
   if (kind === 'root') return { label: '主协调者', cls: 'is-root' };
   if (kind === 'swarm_worker') return { label: 'Swarm Worker', cls: 'is-worker' };
+  if (kind === 'workflow') return { label: '工作流代理', cls: 'is-workflow' };
   if (kind === 'monitor') return { label: '看门狗', cls: 'is-monitor' };
   if (kind === 'narrator') return { label: '叙事观察员', cls: 'is-narrator' };
   return { label: '子代理', cls: 'is-subagent' };
@@ -393,6 +396,7 @@ function messageKindInfo(kind: FleetMessageEvent['kind']): { label: string; cls:
   if (kind === 'swarm_add') return { label: 'Swarm 派生', cls: 'is-worker' };
   if (kind === 'swarm_post') return { label: '公告板消息', cls: 'is-primary' };
   if (kind === 'invoke_subagent') return { label: '子代理委派', cls: 'is-subagent' };
+  if (kind === 'workflow') return { label: '批量工作流', cls: 'is-workflow' };
   if (kind === 'send_message') return { label: '定向消息', cls: 'is-message' };
   return { label: '状态变更', cls: 'is-status' };
 }
@@ -402,10 +406,11 @@ function memberDisplayName(member: Pick<FleetMemberNode, 'displayName' | 'agentN
 }
 
 function inferLiveMemberKind(live: LiveConversationSummary): FleetMemberKind {
+  if ((live as { isWorkflowAgent?: boolean }).isWorkflowAgent) return 'workflow';
   const name = String(live.agentName || live.title || '').trim().toLowerCase();
   if (name === 'monitor' || /monitor|watchdog|看门狗/.test(name)) return 'monitor';
   if (/^(?:swarm[-_])?narrator(?:[-_]?\d+)?$/i.test(name)) return 'narrator';
-  if (name && !/^(research|explore|planner|plan|coder|reviewer|tester)$/.test(name)) {
+  if (name && !/^(self|browser|image-generator|research|explore|planner|plan|coder|reviewer|tester)$/.test(name)) {
     return 'swarm_worker';
   }
   return 'subagent';
@@ -500,6 +505,8 @@ function computeLiveOnlyFamilyStats(
   return { familyCount: seenDown.size, runningCount };
 }
 
+const GENERIC_AGENT_TOKENS = new Set(['self', 'workflow', 'subagent']);
+
 function findMemberByOwnerOrId(
   owner: string,
   members: FleetMemberNode[]
@@ -513,10 +520,13 @@ function findMemberByOwnerOrId(
     const root = members.find((m) => m.isRoot);
     if (root) return root;
   }
-  const byAgent = members.find((m) => m.agentName && m.agentName.toLowerCase() === lower);
-  if (byAgent) return byAgent;
-  const byDisplay = members.find((m) => m.displayName && m.displayName.toLowerCase() === lower);
-  return byDisplay || null;
+  if (!GENERIC_AGENT_TOKENS.has(lower)) {
+    const byAgent = members.find((m) => m.kind !== 'workflow' && m.agentName && m.agentName.toLowerCase() === lower);
+    if (byAgent) return byAgent;
+    const byDisplay = members.find((m) => m.displayName && m.displayName.toLowerCase() === lower);
+    if (byDisplay) return byDisplay;
+  }
+  return null;
 }
 
 function doesTaskMatchMember(
@@ -525,14 +535,15 @@ function doesTaskMatchMember(
   allMembers: FleetMemberNode[]
 ): boolean {
   if (task.id === `subagent-${focusedMember.conversationId}`) return true;
+  if (Array.isArray(task.memberIds) && task.memberIds.includes(focusedMember.conversationId)) return true;
   const ownerMatched = findMemberByOwnerOrId(task.owner, allMembers);
   if (ownerMatched) {
     return ownerMatched.conversationId === focusedMember.conversationId;
   }
   const ownerLower = String(task.owner || '').trim().toLowerCase();
-  if (!ownerLower) return false;
+  if (!ownerLower || GENERIC_AGENT_TOKENS.has(ownerLower)) return false;
   return (
-    String(focusedMember.agentName || '').trim().toLowerCase() === ownerLower ||
+    (focusedMember.kind !== 'workflow' && String(focusedMember.agentName || '').trim().toLowerCase() === ownerLower) ||
     String(focusedMember.displayName || '').trim().toLowerCase() === ownerLower ||
     (focusedMember.isRoot && ownerLower === 'coordinator')
   );
@@ -548,9 +559,11 @@ function doesMessageMatchMember(
   const dispLower = String(focusedMember.displayName || '').trim().toLowerCase();
   const fromLower = String(msg.fromName || '').trim().toLowerCase();
   const toLower = String(msg.toName || '').trim().toLowerCase();
-  if (agentLower && (fromLower === agentLower || toLower === agentLower)) return true;
-  if (!msg.fromId && dispLower && fromLower === dispLower) return true;
-  if (!msg.toId && dispLower && toLower === dispLower) return true;
+  if (focusedMember.kind !== 'workflow' && agentLower && !GENERIC_AGENT_TOKENS.has(agentLower) && (fromLower === agentLower || toLower === agentLower)) {
+    return true;
+  }
+  if (!msg.fromId && dispLower && !GENERIC_AGENT_TOKENS.has(dispLower) && fromLower === dispLower) return true;
+  if (!msg.toId && dispLower && !GENERIC_AGENT_TOKENS.has(dispLower) && toLower === dispLower) return true;
   if (focusedMember.isRoot && (fromLower === 'coordinator' || toLower === 'coordinator')) {
     return true;
   }
@@ -868,13 +881,25 @@ function resolveTaskFocusScope(
   if (ownerMember) {
     memberIds.add(ownerMember.conversationId);
   }
+  if (Array.isArray(task.memberIds)) {
+    for (const mid of task.memberIds) {
+      const cleanMid = String(mid || '').trim();
+      if (cleanMid && model.memberMap.has(cleanMid)) {
+        memberIds.add(cleanMid);
+      }
+    }
+  }
+  const hasExplicitBatchMembers = Array.isArray(task.memberIds) && task.memberIds.length > 0;
 
   const taskIdClean = String(task.id || '').trim();
   const taskStep = parseStepIndex(task.stepIndex);
+  const wfStep = parseStepIndex(task.workflowStepIndex);
 
   for (const msg of model.messages) {
     let matched = false;
     if (ownerMember && doesMessageMatchMember(msg, ownerMember)) {
+      matched = true;
+    } else if (hasExplicitBatchMembers && ((msg.fromId && memberIds.has(msg.fromId)) || (msg.toId && memberIds.has(msg.toId)))) {
       matched = true;
     } else if (
       ownerMember &&
@@ -892,9 +917,8 @@ function resolveTaskFocusScope(
       }
     } else if (
       !ownerMember &&
-      taskStep !== null &&
-      msg.stepIndex === taskStep &&
-      (msg.kind === 'invoke_subagent' || (rootConversationId && msg.fromId === rootConversationId))
+      ((taskStep !== null && msg.stepIndex === taskStep) || (wfStep !== null && msg.stepIndex === wfStep)) &&
+      (msg.kind === 'invoke_subagent' || msg.kind === 'workflow' || (rootConversationId && msg.fromId === rootConversationId))
     ) {
       matched = true;
     } else if (!ownerMember && taskIdClean && msg.summary && msg.summary.includes(taskIdClean)) {
@@ -903,10 +927,12 @@ function resolveTaskFocusScope(
     if (!matched) continue;
 
     messageIds.add(msg.id);
-    const fromMember = resolveMemberMatchForMessageEnd(msg.fromId, msg.fromName, model.members);
-    const toMember = resolveMemberMatchForMessageEnd(msg.toId, msg.toName, model.members);
-    if (fromMember) memberIds.add(fromMember.conversationId);
-    if (toMember) memberIds.add(toMember.conversationId);
+    if (!hasExplicitBatchMembers) {
+      const fromMember = resolveMemberMatchForMessageEnd(msg.fromId, msg.fromName, model.members);
+      const toMember = resolveMemberMatchForMessageEnd(msg.toId, msg.toName, model.members);
+      if (fromMember) memberIds.add(fromMember.conversationId);
+      if (toMember) memberIds.add(toMember.conversationId);
+    }
   }
 
   return {
@@ -929,8 +955,8 @@ function resolveMessageDirection(
 
   const matchesEnd = (endId: string, endLower: string): boolean => {
     if (endId && endId === cid) return true;
-    if (agentLower && endLower === agentLower) return true;
-    if (!endId && dispLower && endLower === dispLower) return true;
+    if (member.kind !== 'workflow' && agentLower && !GENERIC_AGENT_TOKENS.has(agentLower) && endLower === agentLower) return true;
+    if (!endId && dispLower && !GENERIC_AGENT_TOKENS.has(dispLower) && endLower === dispLower) return true;
     if (member.isRoot && endLower === 'coordinator') return true;
     return false;
   };
@@ -1011,6 +1037,7 @@ function createAgentCollapsibleSection(
 function inspectorRoleCls(kind: FleetMemberKind): string {
   if (kind === 'root') return 'tg-ctx-agent-role-root';
   if (kind === 'swarm_worker') return 'tg-ctx-agent-role-worker';
+  if (kind === 'workflow') return 'tg-ctx-agent-role-workflow';
   if (kind === 'monitor') return 'tg-ctx-agent-role-monitor';
   if (kind === 'narrator') return 'tg-ctx-agent-role-narrator';
   return 'tg-ctx-agent-role-subagent';
@@ -1026,6 +1053,7 @@ function inspectorMsgKindCls(kind: FleetMessageEvent['kind']): string {
   if (kind === 'swarm_add') return 'tg-ctx-badge-primary';
   if (kind === 'swarm_post') return 'tg-ctx-badge-ok';
   if (kind === 'invoke_subagent') return 'tg-ctx-badge-violet';
+  if (kind === 'workflow') return 'tg-ctx-badge-cyan';
   if (kind === 'send_message') return 'tg-ctx-badge-cyan';
   return 'tg-ctx-badge-warn';
 }
@@ -1458,6 +1486,10 @@ export function mountSessionFleetView(
   let laneSortOrder: LaneSortOrder = 'asc';
   let laneSearchQuery = '';
   let hideQuietLanes = false;
+  let networkSearchQuery = '';
+  const wfBatchExpanded = new Map<string, boolean>();
+  const wfBatchVisibleLimits = new Map<string, number>();
+  let swimlaneVisibleLimit = 40;
   let taskGroupFilter = 'all';
   let taskStatusFilter: TaskStatusFilter = 'all';
   let selectedTaskId = '';
@@ -1470,9 +1502,16 @@ export function mountSessionFleetView(
   const laneRefs = new Map<string, LaneDomRef>();
   const edgeRefs: EdgeDomRef[] = [];
   let summaryRefs: SummaryDomRef | null = null;
+  let lastRenderedTopologyKey = '';
   let activeTreeEl: HTMLElement | null = null;
   let activeEdgeSvg: Element | null = null;
   let inlineInspectorSlot: HTMLElement | null = null;
+  let networkSectionEl: HTMLElement | null = null;
+  let networkSearchWrapEl: HTMLElement | null = null;
+  let networkSearchInputEl: HTMLInputElement | null = null;
+  let networkCountSubEl: HTMLElement | null = null;
+  let networkBodySlotEl: HTMLElement | null = null;
+  const wfBatchHeadRunningRefs = new Map<string, { summaryEl: HTMLElement; badgeEl: HTMLElement | null; memberIds: Set<string> }>();
   let activeMemberMap = new Map<string, FleetMemberNode>();
   let activeChildrenById = new Map<string, string[]>();
   let activeParentById = new Map<string, string>();
@@ -1549,7 +1588,8 @@ export function mountSessionFleetView(
           ? Math.max(raw.lastActiveMs || 0, lv.lastModifiedMs)
           : raw.lastActiveMs;
       const agentName = lv.agentName || raw.agentName;
-      const displayName = raw.displayName || lv.agentName || lv.title || raw.conversationId;
+      const safeLiveAgent = lv.agentName && !GENERIC_AGENT_TOKENS.has(lv.agentName.trim().toLowerCase()) ? lv.agentName : '';
+      const displayName = raw.displayName || lv.workflowRole || safeLiveAgent || lv.title || raw.conversationId.slice(0, 8);
       return {
         ...raw,
         agentName,
@@ -1580,13 +1620,18 @@ export function mountSessionFleetView(
           const parent = memberMap.get(pid)!;
           const killed = Boolean(lv.killed);
           const isRunning = killed ? false : Boolean(lv.isRunning);
+          const synthKind = inferLiveMemberKind(lv);
+          const safeLiveAgent = lv.agentName && !GENERIC_AGENT_TOKENS.has(lv.agentName.trim().toLowerCase()) ? lv.agentName : '';
           const synth: FleetMemberNode = {
             conversationId: cid,
             parentConversationId: pid,
             agentName: lv.agentName || '',
-            displayName: lv.agentName || lv.title || cid.slice(0, 8),
+            displayName: lv.workflowRole || safeLiveAgent || lv.title || cid.slice(0, 8),
             title: lv.title || '',
-            kind: inferLiveMemberKind(lv),
+            kind: synthKind,
+            isWorkflowAgent: synthKind === 'workflow',
+            workflowRole: lv.workflowRole || '',
+            workflowStepIndex: typeof lv.workflowStepIndex === 'number' ? lv.workflowStepIndex : null,
             depth: Math.max(1, (parent.depth || 0) + 1),
             isSelf: cid === currentConvId,
             isRoot: false,
@@ -1624,6 +1669,7 @@ export function mountSessionFleetView(
     const killedCount = members.filter((m) => m.killed).length + extraKilled;
     const summary: FleetSummaryMetrics = {
       totalMembers: members.length + extraTotal,
+      renderedMembers: members.length,
       runningCount,
       idleCount,
       killedCount,
@@ -1677,7 +1723,7 @@ export function mountSessionFleetView(
           kind: 'spawn',
           label: m.kind === 'monitor'
             ? 'monitor'
-            : (m.kind === 'narrator' ? 'narrator' : (m.kind === 'swarm_worker' ? 'swarm' : 'subagent')),
+            : (m.kind === 'narrator' ? 'narrator' : (m.kind === 'workflow' ? 'workflow' : (m.kind === 'swarm_worker' ? 'swarm' : 'subagent'))),
           count: 1
         });
       }
@@ -1858,7 +1904,7 @@ export function mountSessionFleetView(
     }
     edgeRefs.length = 0;
 
-    if (activeTiers.length === 0 || activeEdges.length === 0) return;
+    if (activeTiers.length === 0 || activeEdges.length === 0 || cardRefs.size <= 1) return;
 
     // 优先检测真实浏览器渲染后的像素坐标（Mock DOM 全部返回相同矩形时跳过以保留规范拓扑路径）
     let useMeasuredCoords = false;
@@ -1921,6 +1967,7 @@ export function mountSessionFleetView(
 
     for (const edge of activeEdges) {
       if (!activeMemberMap.has(edge.fromId) || !activeMemberMap.has(edge.toId)) continue;
+      if (!cardRefs.has(edge.fromId) || !cardRefs.has(edge.toId)) continue;
       let d = '';
       if (useMeasuredCoords) {
         const fromBox = measuredBoxes.get(edge.fromId);
@@ -2815,33 +2862,111 @@ export function mountSessionFleetView(
   }
 
   function renderNetworkSection(model: EffectiveModel): void {
-    clearNode(networkSlot);
+    const totalNodeCount = Math.max(model.members.length, model.summary.totalMembers);
+    const countLabel = totalNodeCount > model.members.length
+      ? `共 ${totalNodeCount} 个节点（已渲染 ${model.members.length}）· 点击卡片聚焦`
+      : `共 ${model.members.length} 个节点 · 点击卡片聚焦，悬停高亮谱系`;
+
+    // 持久化网络区头部与搜索输入框，避免每次按键或切换折叠重建 <input> 破坏中文 IME 组词与光标位置
+    if (!networkSectionEl || networkSectionEl.parentNode !== networkSlot) {
+      clearNode(networkSlot);
+      const section = makeEl(doc, 'section', 'tg-fleet-section');
+      const secHead = makeEl(doc, 'div', 'tg-fleet-section-head');
+      const secTitleWrap = makeEl(doc, 'div', 'tg-fleet-section-title-wrap');
+      secTitleWrap.appendChild(makeIconSpan(doc, 'network', 14));
+      secTitleWrap.appendChild(makeEl(doc, 'h3', 'tg-fleet-section-title', 'Agent 网络（家族全景）'));
+      secHead.appendChild(secTitleWrap);
+
+      const netControls = makeEl(doc, 'div', 'tg-fleet-controls');
+      const searchWrap = makeEl(doc, 'div', 'tg-fleet-search-wrap');
+      searchWrap.appendChild(makeIconSpan(doc, 'search', 12));
+      const netInput = makeEl(doc, 'input', 'tg-fleet-input') as HTMLInputElement;
+      netInput.type = 'search';
+      netInput.placeholder = '按名称 / 工作流角色 / 模型筛选节点...';
+      netInput.value = networkSearchQuery;
+      netInput.setAttribute('data-tg-fleet-control', 'network-search');
+      netInput.addEventListener('input', (e) => {
+        const tgt = e.target as HTMLInputElement | null;
+        networkSearchQuery = String(tgt ? tgt.value : netInput.value || '');
+        const latest = computeEffectiveModel();
+        if (latest) {
+          renderNetworkBody(latest);
+        }
+      });
+      searchWrap.appendChild(netInput);
+      netControls.appendChild(searchWrap);
+
+      const subEl = makeEl(doc, 'span', 'tg-fleet-section-sub', countLabel);
+      netControls.appendChild(subEl);
+      secHead.appendChild(netControls);
+      section.appendChild(secHead);
+
+      const bodySlot = makeEl(doc, 'div', 'tg-fleet-network-body');
+      section.appendChild(bodySlot);
+      networkSlot.appendChild(section);
+
+      networkSectionEl = section;
+      networkSearchWrapEl = searchWrap;
+      networkSearchInputEl = netInput;
+      networkCountSubEl = subEl;
+      networkBodySlotEl = bodySlot;
+    }
+
+    if (networkSearchWrapEl) {
+      networkSearchWrapEl.hidden = !(model.members.length > 12 || Boolean(networkSearchQuery.trim()));
+    }
+    if (networkSearchInputEl && networkSearchInputEl.value !== networkSearchQuery) {
+      networkSearchInputEl.value = networkSearchQuery;
+    }
+    if (networkCountSubEl) {
+      networkCountSubEl.textContent = countLabel;
+    }
+
+    renderNetworkBody(model);
+  }
+
+  function renderNetworkBody(model: EffectiveModel): void {
+    if (!networkBodySlotEl) return;
+    detachGeometryObservers();
+    clearNode(networkBodySlotEl);
     cardRefs.clear();
     edgeRefs.length = 0;
+    wfBatchHeadRunningRefs.clear();
     activeTreeEl = null;
     activeEdgeSvg = null;
     inlineInspectorSlot = null;
     activeTiers = [];
 
-    const section = makeEl(doc, 'section', 'tg-fleet-section');
-    const secHead = makeEl(doc, 'div', 'tg-fleet-section-head');
-    const secTitleWrap = makeEl(doc, 'div', 'tg-fleet-section-title-wrap');
-    secTitleWrap.appendChild(makeIconSpan(doc, 'network', 14));
-    secTitleWrap.appendChild(makeEl(doc, 'h3', 'tg-fleet-section-title', 'Agent 网络（家族全景）'));
-    secHead.appendChild(secTitleWrap);
-    secHead.appendChild(
-      makeEl(
-        doc,
-        'span',
-        'tg-fleet-section-sub',
-        `共 ${model.members.length} 个节点 · 点击卡片聚焦，悬停高亮谱系`
-      )
-    );
-    section.appendChild(secHead);
+    const netQueryLower = networkSearchQuery.trim().toLowerCase();
+    const matchesNetQuery = (m: FleetMemberNode): boolean => {
+      if (!netQueryLower) return true;
+      const hay = `${m.displayName} ${m.workflowRole || ''} ${m.agentName} ${m.title} ${m.modelLabel} ${m.model} ${m.conversationId}`.toLowerCase();
+      return hay.includes(netQueryLower);
+    };
+
+    const totalWorkflowMembers = model.members.filter((m) => m.kind === 'workflow').length;
+    const collapseWorkflowByDefault = totalWorkflowMembers > 12;
+    const wfTaskTitleByKey = new Map<string, string>();
+    const wfTaskTitleByStepUnique = new Map<number, string | null>();
+    for (const t of model.tasks) {
+      if (t.group !== '工作流编排' || typeof t.workflowStepIndex !== 'number') continue;
+      const tParent = String(t.parentConversationId || '').trim();
+      if (tParent) {
+        const k = `${tParent}::${t.workflowStepIndex}`;
+        if (!wfTaskTitleByKey.has(k)) wfTaskTitleByKey.set(k, t.title);
+      } else if (!wfTaskTitleByStepUnique.has(t.workflowStepIndex)) {
+        wfTaskTitleByStepUnique.set(t.workflowStepIndex, t.title);
+      } else {
+        wfTaskTitleByStepUnique.set(t.workflowStepIndex, null);
+      }
+    }
 
     // 按 depth 分组，保持同父节点子代相邻以减少连线交叉
     const tierMap = new Map<number, FleetMemberNode[]>();
+    let matchedNodeCount = 0;
     for (const m of model.members) {
+      if (netQueryLower && !m.isRoot && !matchesNetQuery(m)) continue;
+      if (!netQueryLower || matchesNetQuery(m)) matchedNodeCount += 1;
       const d = Math.max(0, Math.round(toSafeNum(m.depth, 0)));
       let arr = tierMap.get(d);
       if (!arr) {
@@ -2872,6 +2997,22 @@ export function mountSessionFleetView(
     }
     activeTiers = tiers;
 
+    if (netQueryLower && matchedNodeCount === 0) {
+      const emptyBox = makeEl(doc, 'div', 'tg-fleet-inline-empty');
+      emptyBox.appendChild(makeEl(doc, 'span', '', `当前筛选「${networkSearchQuery.trim()}」下暂无匹配节点。`));
+      const resetBtn = makeEl(doc, 'button', 'tg-fleet-pill', '清除筛选') as HTMLButtonElement;
+      resetBtn.type = 'button';
+      resetBtn.addEventListener('click', () => {
+        networkSearchQuery = '';
+        if (networkSearchInputEl) networkSearchInputEl.value = '';
+        const latest = computeEffectiveModel();
+        if (latest) renderNetworkSection(latest);
+      });
+      emptyBox.appendChild(resetBtn);
+      networkBodySlotEl.appendChild(emptyBox);
+      return;
+    }
+
     const treeScroll = makeEl(doc, 'div', 'tg-fleet-tree-scroll');
     const treeEl = makeEl(doc, 'div', 'tg-fleet-tree');
     const edgeSvg = createSvgEl(doc, 'svg', {
@@ -2887,27 +3028,137 @@ export function mountSessionFleetView(
       tierEl.setAttribute('data-depth', String(tier.depth));
       const tierLabel = tier.depth === 0
         ? '层级 0 · 主协调者'
-        : (tier.depth === 1 ? '层级 1 · 一级 Worker / 子代理' : `层级 ${tier.depth} · 派生 Helper / 子代理`);
+        : (tier.depth === 1 ? '层级 1 · 一级 Worker / 子代理 / 工作流' : `层级 ${tier.depth} · 派生 Helper / 子代理`);
       const tierHead = makeEl(doc, 'div', 'tg-fleet-tier-head');
       tierHead.appendChild(makeEl(doc, 'span', 'tg-fleet-tier-label', tierLabel));
       tierHead.appendChild(makeEl(doc, 'span', 'tg-fleet-badge', `${tier.members.length} 个节点`));
       tierEl.appendChild(tierHead);
 
-      const grid = makeEl(doc, 'div', 'tg-fleet-tier-grid');
-      for (const m of tier.members) {
-        grid.appendChild(buildMemberCard(m, cardOrder));
-        cardOrder += 1;
+      const nonWorkflow = tier.members.filter((m) => m.kind !== 'workflow');
+      const workflowMembers = tier.members.filter((m) => m.kind === 'workflow');
+
+      if (nonWorkflow.length > 0) {
+        const grid = makeEl(doc, 'div', 'tg-fleet-tier-grid');
+        for (const m of nonWorkflow) {
+          grid.appendChild(buildMemberCard(m, cardOrder));
+          cardOrder += 1;
+        }
+        tierEl.appendChild(grid);
       }
-      tierEl.appendChild(grid);
+
+      if (workflowMembers.length > 0) {
+        // 按（parentConversationId, workflowStepIndex）批次分组折叠展示，避免百级工作流卡片铺开卡顿
+        const wfBatches = new Map<string, { key: string; parentId: string; stepIndex: number | null; members: FleetMemberNode[] }>();
+        for (const wm of workflowMembers) {
+          const stepIdx = typeof wm.workflowStepIndex === 'number' ? wm.workflowStepIndex : null;
+          const pid = wm.parentConversationId || 'root';
+          const bKey = `${pid}::${stepIdx ?? 'na'}`;
+          let bucket = wfBatches.get(bKey);
+          if (!bucket) {
+            bucket = { key: bKey, parentId: pid, stepIndex: stepIdx, members: [] };
+            wfBatches.set(bKey, bucket);
+          }
+          bucket.members.push(wm);
+        }
+        const sortedBatches = [...wfBatches.values()].sort((a, b) => {
+          const sa = a.stepIndex ?? Number.MAX_SAFE_INTEGER;
+          const sb = b.stepIndex ?? Number.MAX_SAFE_INTEGER;
+          return sa - sb;
+        });
+
+        const wfStack = makeEl(doc, 'div', 'tg-fleet-wf-stack');
+        for (const batch of sortedBatches) {
+          const hasFocusOrRunning = batch.members.some(
+            (m) => m.isRunning || m.isSelf || m.conversationId === focusedMemberId
+          );
+          const defaultOpen = Boolean(netQueryLower) || !collapseWorkflowByDefault || hasFocusOrRunning;
+          const isExpanded = wfBatchExpanded.has(batch.key)
+            ? Boolean(wfBatchExpanded.get(batch.key))
+            : defaultOpen;
+
+          const batchRunning = batch.members.filter((m) => !m.killed && m.isRunning).length;
+          const batchCost = batch.members.reduce((acc, m) => acc + toSafeNum(m.estimatedCostUsd, 0), 0);
+          const modelSet = [...new Set(batch.members.map((m) => m.modelLabel || m.model).filter(Boolean))];
+          const modelSummary = modelSet.length === 1
+            ? modelSet[0]
+            : (modelSet.length > 1 ? `${modelSet[0]} 等 ${modelSet.length} 模型` : '');
+          const batchTitle = (batch.stepIndex !== null && (wfTaskTitleByKey.get(`${batch.parentId}::${batch.stepIndex}`) || wfTaskTitleByStepUnique.get(batch.stepIndex)))
+            || (batch.stepIndex !== null ? `批量工作流 · 步骤 #${batch.stepIndex}` : '批量工作流');
+
+          const groupEl = makeEl(doc, 'div', `tg-fleet-wf-group ${isExpanded ? 'is-expanded' : ''}`.trim());
+          groupEl.setAttribute('data-wf-batch', batch.key);
+
+          const toggleBtn = makeEl(doc, 'button', 'tg-fleet-wf-head') as HTMLButtonElement;
+          toggleBtn.type = 'button';
+          toggleBtn.setAttribute('aria-expanded', isExpanded ? 'true' : 'false');
+
+          const headLeft = makeEl(doc, 'span', 'tg-fleet-wf-head-left');
+          headLeft.appendChild(makeEl(doc, 'span', 'tg-fleet-badge is-workflow', `工作流 ${batch.members.length}`));
+          headLeft.appendChild(makeEl(doc, 'span', 'tg-fleet-wf-title', batchTitle));
+          toggleBtn.appendChild(headLeft);
+
+          const headRight = makeEl(doc, 'span', 'tg-fleet-wf-summary');
+          if (modelSummary) {
+            headRight.appendChild(makeEl(doc, 'span', 'tg-fleet-badge', modelSummary));
+          }
+          const runBadgeEl = makeEl(doc, 'span', 'tg-fleet-badge is-running', `${batchRunning} 运行中`);
+          runBadgeEl.hidden = batchRunning <= 0;
+          headRight.appendChild(runBadgeEl);
+          wfBatchHeadRunningRefs.set(batch.key, {
+            summaryEl: headRight,
+            badgeEl: runBadgeEl,
+            memberIds: new Set(batch.members.map((m) => m.conversationId))
+          });
+          headRight.appendChild(makeEl(doc, 'span', 'tg-fleet-badge', formatUsd(batchCost)));
+          headRight.appendChild(makeEl(doc, 'span', 'tg-fleet-wf-toggle-txt', isExpanded ? '收起' : '展开'));
+          toggleBtn.appendChild(headRight);
+
+          toggleBtn.addEventListener('click', () => {
+            wfBatchExpanded.set(batch.key, !isExpanded);
+            const latest = computeEffectiveModel();
+            if (latest) renderNetworkBody(latest);
+          });
+          groupEl.appendChild(toggleBtn);
+
+          if (isExpanded) {
+            const visibleLimit = wfBatchVisibleLimits.get(batch.key) || 36;
+            const visibleSlice = batch.members.slice(0, visibleLimit);
+            const wfGrid = makeEl(doc, 'div', 'tg-fleet-tier-grid tg-fleet-wf-grid');
+            for (const m of visibleSlice) {
+              wfGrid.appendChild(buildMemberCard(m, cardOrder));
+              cardOrder += 1;
+            }
+            groupEl.appendChild(wfGrid);
+            if (batch.members.length > visibleSlice.length) {
+              const remain = batch.members.length - visibleSlice.length;
+              const moreBtn = makeEl(
+                doc,
+                'button',
+                'tg-fleet-wf-more-btn',
+                `展开更多工作流代理（已显示 ${visibleSlice.length} / ${batch.members.length}，剩余 ${remain}）`
+              ) as HTMLButtonElement;
+              moreBtn.type = 'button';
+              moreBtn.addEventListener('click', () => {
+                wfBatchVisibleLimits.set(batch.key, visibleLimit + 48);
+                const latest = computeEffectiveModel();
+                if (latest) renderNetworkBody(latest);
+              });
+              groupEl.appendChild(moreBtn);
+            }
+          }
+          wfStack.appendChild(groupEl);
+        }
+        tierEl.appendChild(wfStack);
+      }
+
       tiersContainer.appendChild(tierEl);
     }
 
     treeEl.appendChild(tiersContainer);
     treeScroll.appendChild(treeEl);
-    section.appendChild(treeScroll);
+    networkBodySlotEl.appendChild(treeScroll);
     inlineInspectorSlot = makeEl(doc, 'div', 'tg-ctx-fleet-inline-slot');
-    section.appendChild(inlineInspectorSlot);
-    networkSlot.appendChild(section);
+    networkBodySlotEl.appendChild(inlineInspectorSlot);
 
     activeTreeEl = treeEl;
     activeEdgeSvg = edgeSvg;
@@ -3074,6 +3325,19 @@ export function mountSessionFleetView(
     return true;
   }
 
+  function sortVisibleLanes(lanes: FleetSwimlaneSpan[]): FleetSwimlaneSpan[] {
+    return lanes.sort((a, b) => {
+      if (laneSortOrder === 'asc') {
+        if (a.startMs !== b.startMs) return a.startMs - b.startMs;
+        if (a.endMs !== b.endMs) return a.endMs - b.endMs;
+      } else {
+        if (a.startMs !== b.startMs) return b.startMs - a.startMs;
+        if (a.endMs !== b.endMs) return b.endMs - a.endMs;
+      }
+      return a.conversationId.localeCompare(b.conversationId);
+    });
+  }
+
   function renderSwimlanesBody(model: EffectiveModel): void {
     if (!swimlaneBodyEl) return;
     clearNode(swimlaneBodyEl);
@@ -3107,20 +3371,11 @@ export function mountSessionFleetView(
     const spanMs = maxMs - minMs;
 
     // 过滤与排序泳道
-    const visibleLanes = model.swimlanes.filter((lane) =>
-      isSwimlaneVisible(lane, model, msgsByMember, taskScope)
+    const visibleLanes = sortVisibleLanes(
+      model.swimlanes.filter((lane) =>
+        isSwimlaneVisible(lane, model, msgsByMember, taskScope)
+      )
     );
-
-    visibleLanes.sort((a, b) => {
-      if (laneSortOrder === 'asc') {
-        if (a.startMs !== b.startMs) return a.startMs - b.startMs;
-        if (a.endMs !== b.endMs) return a.endMs - b.endMs;
-      } else {
-        if (a.startMs !== b.startMs) return b.startMs - a.startMs;
-        if (a.endMs !== b.endMs) return b.endMs - a.endMs;
-      }
-      return a.conversationId.localeCompare(b.conversationId);
-    });
 
     // 顶部时间刻度尺
     const axisRow = makeEl(doc, 'div', 'tg-fleet-lane-axis');
@@ -3136,13 +3391,27 @@ export function mountSessionFleetView(
     swimlaneBodyEl.appendChild(axisRow);
 
     if (visibleLanes.length === 0) {
-      swimlaneBodyEl.appendChild(
-        makeEl(doc, 'div', 'tg-fleet-inline-empty', '当前筛选条件下暂无匹配的协作泳道。')
-      );
+      const emptyLane = makeEl(doc, 'div', 'tg-fleet-inline-empty');
+      emptyLane.appendChild(makeEl(doc, 'span', '', '当前筛选条件下暂无匹配的协作泳道。'));
+      if (laneSearchQuery.trim() || hideQuietLanes) {
+        const resetBtn = makeEl(doc, 'button', 'tg-fleet-pill', '清除筛选') as HTMLButtonElement;
+        resetBtn.type = 'button';
+        resetBtn.addEventListener('click', () => {
+          laneSearchQuery = '';
+          hideQuietLanes = false;
+          if (laneSearchInput) laneSearchInput.value = '';
+          syncSwimlaneToolbarState();
+          const latest = computeEffectiveModel();
+          if (latest) renderSwimlanesBody(latest);
+        });
+        emptyLane.appendChild(resetBtn);
+      }
+      swimlaneBodyEl.appendChild(emptyLane);
       return;
     }
 
-    for (const lane of visibleLanes) {
+    const renderedLanes = visibleLanes.slice(0, swimlaneVisibleLimit);
+    for (const lane of renderedLanes) {
       const member = model.memberMap.get(lane.conversationId);
       const rawLaneMsgs = msgsByMember.get(lane.conversationId) || [];
       const laneMsgs = taskScope
@@ -3228,6 +3497,23 @@ export function mountSessionFleetView(
         barEl: bar,
         statusBadgeEl: laneStatus
       });
+    }
+
+    if (visibleLanes.length > renderedLanes.length) {
+      const remainLanes = visibleLanes.length - renderedLanes.length;
+      const moreLanesBtn = makeEl(
+        doc,
+        'button',
+        'tg-fleet-wf-more-btn',
+        `展开更多泳道（已显示 ${renderedLanes.length} / ${visibleLanes.length}，剩余 ${remainLanes}）`
+      ) as HTMLButtonElement;
+      moreLanesBtn.type = 'button';
+      moreLanesBtn.addEventListener('click', () => {
+        swimlaneVisibleLimit += 60;
+        const latest = computeEffectiveModel();
+        if (latest) renderSwimlanesBody(latest);
+      });
+      swimlaneBodyEl.appendChild(moreLanesBtn);
     }
   }
 
@@ -3661,6 +3947,7 @@ export function mountSessionFleetView(
       swarm_add: 0,
       swarm_post: 0,
       invoke_subagent: 0,
+      workflow: 0,
       send_message: 0,
       status: 0
     };
@@ -3957,6 +4244,13 @@ export function mountSessionFleetView(
     laneDescBtn = null;
     laneSearchInput = null;
     laneQuietBtn = null;
+    networkSectionEl = null;
+    networkSearchWrapEl = null;
+    networkSearchInputEl = null;
+    networkCountSubEl = null;
+    networkBodySlotEl = null;
+    wfBatchHeadRunningRefs.clear();
+    lastRenderedTopologyKey = '';
     tasksToolbarEl = null;
     tasksBodyEl = null;
     inspectorPillsEl = null;
@@ -4029,6 +4323,7 @@ export function mountSessionFleetView(
     activeChildrenById = model.childrenById;
     activeParentById = model.parentById;
     activeEdges = model.edges;
+    lastRenderedTopologyKey = model.members.map((m) => m.conversationId).sort().join('\0');
 
     renderBlueprintSection();
     renderNetworkSection(model);
@@ -4063,21 +4358,33 @@ export function mountSessionFleetView(
       ref.stepsEl.textContent = `步数：${String(member.stepsCount || 0)}`;
     }
 
+    // 2B. 原地刷新折叠/展开工作流批次头的运行中数量角标（严格沿用当前批次已筛选成员集合，保证与全渲染口径一致）
+    if (wfBatchHeadRunningRefs.size > 0) {
+      for (const ref of wfBatchHeadRunningRefs.values()) {
+        if (!ref.badgeEl) continue;
+        let cnt = 0;
+        for (const cid of ref.memberIds) {
+          const m = model.memberMap.get(cid);
+          if (m && !m.killed && m.isRunning) cnt += 1;
+        }
+        ref.badgeEl.hidden = cnt <= 0;
+        if (cnt > 0) ref.badgeEl.textContent = `${cnt} 运行中`;
+      }
+    }
+
     if (focusedMemberId && !inlineInspectorCollapsed) {
       renderInlineInspector(model);
     }
 
-    // 3. 原地刷新泳道状态条与状态徽标
+    // 3. 原地刷新泳道状态条与状态徽标（按相同 laneSortOrder 排序后截取当前分页集合，防止 desc 排序下反复重建）
     const taskScope = computeActiveTaskScope(model);
     activeTaskScope = taskScope;
     if (hideQuietLanes && swimlaneBodyEl) {
       const msgsByMember = buildMsgsByMember(model);
-      const expectedIds = new Set<string>();
-      for (const lane of model.swimlanes) {
-        if (isSwimlaneVisible(lane, model, msgsByMember, taskScope)) {
-          expectedIds.add(lane.conversationId);
-        }
-      }
+      const sortedVisible = sortVisibleLanes(
+        model.swimlanes.filter((lane) => isSwimlaneVisible(lane, model, msgsByMember, taskScope))
+      );
+      const expectedIds = new Set(sortedVisible.slice(0, swimlaneVisibleLimit).map((l) => l.conversationId));
       const needRebuild =
         expectedIds.size !== laneRefs.size ||
         Array.from(expectedIds).some((id) => !laneRefs.has(id));
@@ -4182,6 +4489,12 @@ export function mountSessionFleetView(
     laneSortOrder = 'asc';
     laneSearchQuery = '';
     hideQuietLanes = false;
+    networkSearchQuery = '';
+    wfBatchExpanded.clear();
+    wfBatchVisibleLimits.clear();
+    swimlaneVisibleLimit = 40;
+    lastRenderedTopologyKey = '';
+    if (networkSearchInputEl) networkSearchInputEl.value = '';
     msgSearchQuery = '';
     liveById.clear();
     void refresh();
@@ -4200,10 +4513,9 @@ export function mountSessionFleetView(
 
     emitBadgeUpdate(model);
 
-    // 若家族成员数量或 ID 集合有新增变化，完整重建一次视图；否则原地零闪烁刷新
-    const topologyChanged =
-      model.members.length !== cardRefs.size ||
-      model.members.some((m) => !cardRefs.has(m.conversationId));
+    // 仅在全量家族成员 ID 集合真正变化时重建拓扑（避免折叠、分页或搜索过滤导致 cardRefs.size 偏小而误触发全量重建）
+    const nextTopologyKey = model.members.map((m) => m.conversationId).sort().join('\0');
+    const topologyChanged = nextTopologyKey !== lastRenderedTopologyKey;
 
     if (topologyChanged) {
       renderFull();
@@ -4211,6 +4523,14 @@ export function mountSessionFleetView(
     }
 
     applyLiveUpdateInPlace(model);
+  }
+
+  function syncLiveBadge(live: FleetLiveUpdatePayload): void {
+    if (unmounted) return;
+    const normalized = normalizeLiveInputToMap(live, liveById);
+    liveById = normalized.nextMap;
+    const model = computeEffectiveModel();
+    emitBadgeUpdate(model);
   }
 
   function unmount(): void {
@@ -4244,6 +4564,7 @@ export function mountSessionFleetView(
     refresh,
     setConversation,
     notifyLiveUpdate,
+    syncLiveBadge,
     rerender() {
       if (!unmounted) renderFull();
     },

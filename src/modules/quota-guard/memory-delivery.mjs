@@ -351,17 +351,19 @@ function resolvePathRoots(workspaceRoots) {
 export function resolveSessionIdentity(payload, getHierarchy = null) {
   const conversationId = String(payload?.conversationId || '').trim();
   const root = String(payload?.rootConversationId || '').trim();
-  if (root) return { conversationId, rootConversationId: root, isSubsession: root !== conversationId };
+  if (root && root !== conversationId) {
+    return { conversationId, rootConversationId: root, isSubsession: true };
+  }
   let isChild = false;
   let parent = '';
   try {
     const self = typeof getHierarchy === 'function' ? getHierarchy()?.self : null;
-    isChild = Boolean(self?.isChild);
+    isChild = Boolean(self?.isChild || self?.isWorkflowAgent);
     if (isChild) parent = String(self.rootConversationId || self.parentConversationId || '');
   } catch {
     isChild = false;
   }
-  return { conversationId, rootConversationId: isChild ? parent : conversationId, isSubsession: isChild };
+  return { conversationId, rootConversationId: isChild ? (parent || root || conversationId) : (root || conversationId), isSubsession: isChild };
 }
 
 function isDeliveryEnabled(ctx) {

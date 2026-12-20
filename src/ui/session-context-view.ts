@@ -1299,7 +1299,14 @@ export function mountSessionContextView(
       );
     }
     if (meta?.isChild) {
-      addKv('角色', meta.agentName ? `子代理: ${meta.agentName}` : '子代理会话');
+      if (meta.isWorkflowAgent) {
+        addKv('角色', meta.workflowRole ? `工作流代理: ${meta.workflowRole}` : '工作流代理');
+      } else {
+        addKv('角色', meta.agentName ? `子代理: ${meta.agentName}` : '子代理会话');
+      }
+      if (meta.parentConversationId) {
+        addKv('所属父会话', meta.parentConversationId.slice(0, 8), 'tg-ctx-mono', meta.parentConversationId);
+      }
     }
     if (meta?.isForked) {
       const parentTag = meta.forkParentConversationId ? meta.forkParentConversationId.slice(0, 8) : '父会话';
@@ -1842,7 +1849,7 @@ export function mountSessionContextView(
         doc,
         'span',
         'tg-ctx-mini-chip',
-        childCount > 0 ? `子会话 ${childCount}` : (meta?.isChild ? '子代理成员' : '独立会话')
+        childCount > 0 ? `子会话 ${childCount}` : (meta?.isWorkflowAgent ? '工作流代理' : (meta?.isChild ? '子代理成员' : '独立会话'))
       )
     );
     teamLane.appendChild(createEl(doc, 'span', 'tg-ctx-mini-chip tg-ctx-num', `Input ${formatUsd(stats.costBreakdown?.inputUsd)}`));

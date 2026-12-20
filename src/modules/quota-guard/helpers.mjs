@@ -359,7 +359,7 @@ export function buildSwarmSoftFreezeMessage(arg1, arg2, arg3) {
     reasons = [`Gemini 5h 窗口剩余约 ${arg1}%（已触达多代理只收不发软冻结线 ≤ ${arg2}%）`];
     hasActiveSubagents = Boolean(arg3?.hasActiveSubagents);
   }
-  const scope = hasActiveSubagents ? 'Swarm worker / 子代理 / 工作流' : 'Swarm worker';
+  const scope = 'Swarm worker / 子代理 / 工作流';
   const summary = reasons.length > 0 ? reasons.join('，') : 'Gemini 配额已触达多代理只收不发软冻结线';
   return [
     `【天工低配额预警·只收不发】${summary}。`,

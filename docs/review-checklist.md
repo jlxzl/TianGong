@@ -45,6 +45,7 @@
   - `advance --status in_review` 在关闭 `reserved`/`unconfirmed_timeout` 租约前须先尝试从宿主回执自动核实补确认，歧义时阻断交回；跨会话 `close --abandoned` 仅在蓝图已 `paused`、关联接力已 `hardStopped` 且无在途切片/租约/资源且原根家族无运行中成员时才放行，严禁放宽至活跃蓝图；
   - v2/v3 编排蓝图禁止手工 `advance --slice <ID> --status in_progress`（入口须拒绝防制造无 `attempt` 幽灵在途态），且 `confirm --slice <ID> --status aborted` 对历史孤儿在途切片的回退必须同时核验零非撤销可写租约、零实质交付证据、零独占资源锁及宿主数据库 Fail-Closed 零同名成员，回退后零施工阶段须同步恢复为 `pending`；
   - 蓝图同阶段任意两切片（含存在先后依赖与未认领 `freeze.sharedFiles`）一律静态禁止 `writeScopes` 重叠，跨阶段重叠须经 `landed:<前阶段>` 排序；已落地跨阶段演进校验须同时绑定 Git 索引分层版本与完整 `scopedContext`（缺省 Fail-Closed、契约消费路径禁止静默改动冻结契约文件）；局部快照仅纳入与本片目录祖先/子树相关的锁文件；级联失效保留 `in_review` 状态且不为未开工 `pending` 切片写空壳证据，重建 `in_review` 快照时强制刷新 `checkpoint.at`；看门狗暂停静默须严格绑定 `hierarchy.self.rootConversationId` 并在配额早退前注入。
+- **`run_workflow` 代理溯源、模型接管与防碰撞边界**：Antigravity 工作流子代理在 `conversation_summaries.db` 中 `parent_conversation_id=""`、`nesting_depth=0`、`agent_name="self"`，溯源必须严格限定 `raw_summary.f17.f12.f1`（排除 `f17.f12.f2` 定时自动化）与父步骤 `step_type=132` 且工具名严格等于 `run_workflow` 的 `f140`（排除空工具名与 `manage_subagents`）；首轮缺行或骨架行由 `trajectory_metadata_blob` 回退防误判顶层主会话，未落盘步骤仅在明确运行态合成 `RUNNING` 防死锁接力；账本与缓存裁剪至少保护 75% 非工作流主会话、其余席位按最近活跃竞争（绝不用旧工作流挤出新主会话）；Python 脚本扫描与尾随逗号判断必须先等长掩码 `#` 注释防 3P/围栏/语法改写绕过；工作流后独立盲审按真实 `run_workflow` 步序定位 `spawnSeq` 防误废合法盲审；前端 `notifyLiveUpdate` 按全量成员 ID 拓扑指纹而非 `cardRefs.size` 判变，且持久化网络搜索框防打断中文 IME。
 
 ## 4. Schema 演进、分发白名单与编码规范
 

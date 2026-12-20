@@ -4295,9 +4295,15 @@ mark.tg-ctx-find-mark.is-current {
 .tg-fleet-seg-btn:focus-visible,
 .tg-fleet-card:focus-visible,
 .tg-fleet-msg-item:focus-visible,
-.tg-fleet-lane-dot:focus-visible {
+.tg-fleet-lane-dot:focus-visible,
+.tg-fleet-wf-more-btn:focus-visible {
   outline: 2px solid var(--tg-v-ring);
   outline-offset: 1px;
+}
+
+.tg-fleet-wf-head:focus-visible {
+  outline: 2px solid var(--tg-v-ring);
+  outline-offset: -2px;
 }
 
 .tg-fleet-kpis {
@@ -4754,6 +4760,96 @@ mark.tg-ctx-find-mark.is-current {
   border-color: color-mix(in srgb, var(--tg-tone-violet) 45%, var(--tg-v-border));
 }
 
+.tg-fleet-badge.is-workflow {
+  color: var(--tg-tone-cyan);
+  border-color: color-mix(in srgb, var(--tg-tone-cyan) 48%, var(--tg-v-border));
+}
+
+.tg-fleet-wf-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-block-start: 8px;
+}
+
+.tg-fleet-wf-group {
+  border: 1px solid var(--tg-v-border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--tg-tone-cyan) 4%, transparent);
+  overflow: hidden;
+}
+
+.tg-fleet-wf-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 8px 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tg-fleet-wf-head:hover {
+  background: color-mix(in srgb, var(--tg-tone-cyan) 8%, transparent);
+}
+
+.tg-fleet-wf-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+
+.tg-fleet-wf-title {
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tg-fleet-wf-summary {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.tg-fleet-wf-toggle-txt {
+  font-size: 11px;
+  color: var(--tg-v-muted);
+}
+
+.tg-fleet-wf-grid {
+  padding: 0 10px 10px;
+}
+
+.tg-fleet-wf-more-btn {
+  display: block;
+  width: calc(100% - 20px);
+  margin: 0 10px 10px;
+  padding: 6px 10px;
+  border: 1px dashed var(--tg-v-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--tg-v-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.tg-fleet-wf-more-btn:hover {
+  color: var(--tg-v-primary);
+  border-color: var(--tg-v-primary);
+}
+
 .tg-fleet-badge.is-monitor {
   color: var(--tg-tone-amber);
   border-color: color-mix(in srgb, var(--tg-tone-amber) 45%, var(--tg-v-border));
@@ -4988,6 +5084,10 @@ mark.tg-ctx-find-mark.is-current {
 }
 
 .tg-fleet-lane-dot.is-kind-send_message {
+  background: var(--tg-tone-cyan);
+}
+
+.tg-fleet-lane-dot.is-kind-workflow {
   background: var(--tg-tone-cyan);
 }
 
@@ -6016,6 +6116,11 @@ mark.tg-ctx-find-mark.is-current {
 .tg-ctx-agent-role-subagent {
   color: var(--tg-tone-violet);
   border-color: color-mix(in srgb, var(--tg-tone-violet) 45%, var(--tg-v-border));
+}
+
+.tg-ctx-agent-role-workflow {
+  color: var(--tg-tone-cyan);
+  border-color: color-mix(in srgb, var(--tg-tone-cyan) 48%, var(--tg-v-border));
 }
 
 .tg-ctx-agent-role-monitor {

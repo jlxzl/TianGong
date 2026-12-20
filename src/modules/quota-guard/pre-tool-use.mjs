@@ -32,11 +32,12 @@ import { readingForMember } from '../../core/engineering-brief.mjs';
 import { engineeringToolRestriction, currentEngineering } from './engineering-ownership.mjs';
 import { REVIEW_GUIDANCE } from '../../core/engineering-review.mjs';
 import { inspectBlueprintDelivery } from '../../core/blueprint.mjs';
-import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock, findPausedBlueprintForMonitor, isDelegateHeader } from './blueprint-guard.mjs';
+import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock, evaluateWorkflowBlueprintGate, findPausedBlueprintForMonitor, isDelegateHeader } from './blueprint-guard.mjs';
 import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
 import { evaluateRelayPreToolSpawnGate } from './relay-guard.mjs';
 import { evaluateRepoHygieneCommitGate } from './repo-hygiene-guard.mjs';
 import { evaluateSafetyFence } from './safety-fence.mjs';
+import { evaluateWorkflowGuard } from './workflow-guard.mjs';
 import {
   buildThirdPartyWindDownReason,
   formatRoleTableText,
@@ -69,8 +70,11 @@ function resolveSwarmAddCount(args) {
 function trackLightweightPass(effectiveModel, { tool, count = 1, isMonitor = false }, { dataDir, now }) {
   const family = classifyLightweightModel(effectiveModel);
   if (!family) return;
+  const source = tool === 'swarmAdd'
+    ? 'swarm_add'
+    : (tool === 'runWorkflow' ? 'run_workflow' : 'invoke_subagent');
   const estimatedSavedUsd = estimateLightweightRouteSavedUsd(family, {
-    source: tool === 'swarmAdd' ? 'swarm_add' : 'invoke_subagent',
+    source,
     count,
     isMonitor
   });
@@ -611,8 +615,11 @@ function handleInvokeSubagent(payload, args, ctx) {
 }
 
 function handleRunWorkflow(payload, args, ctx) {
+  const { dataDir, appDataDir, now } = ctx;
+  const conversationId = String(payload?.conversationId || '');
   const desc = redactCredentialText(args.Description ?? args.description).trim().slice(0, 48);
-  // run_workflow 本身属于批量多代理编排，直接适用多代理 5% 只收不发阈值
+
+  // 1. 低配额保护区内禁止启动批量工作流（直接适用多代理 5% 只收不发阈值）
   const lowQuotaDeny = checkLowQuotaSpawnBlock(payload, ctx, {
     ruleName: 'quota_workflow_block_run',
     actionDesc: `run_workflow 启动批量工作流${desc ? ` "${desc}"` : ''}`,
@@ -620,6 +627,63 @@ function handleRunWorkflow(payload, args, ctx) {
     forceMultiAgentThreshold: true
   });
   if (lowQuotaDeny) return lowQuotaDeny;
+
+  // 2. 活跃工程蓝图主规划者写锁与单会话胶水防冲突 + 接力换棒红线拦截
+  let cachedHierarchy = null;
+  const getHierarchy = () => {
+    if (!cachedHierarchy) {
+      cachedHierarchy = getConversationHierarchy(conversationId, {
+        appDataDir,
+        resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
+      });
+    }
+    return cachedHierarchy;
+  };
+  if (isSilentActive(now, { dataDir }) && !currentEngineering(payload, ctx)) {
+    const probe = runWithSilentProbeDataDir(ctx, conversationId, (probeCtx) =>
+      evaluateWorkflowBlueprintGate(payload, args, probeCtx, { getHierarchy })
+    );
+    if (probe?.result) {
+      appendEvent({
+        ts: now,
+        event: 'PreToolUse',
+        rule: probe.events?.[0]?.rule || 'workflow_blueprint_write_lock',
+        action: 'silent_skip',
+        conversationId,
+        target: probe.events?.[0]?.target || 'run_workflow',
+        reason: '临时静默期内已跳过工作流蓝图写锁门禁'
+      }, { dataDir });
+    }
+  } else {
+    const bpDeny = evaluateWorkflowBlueprintGate(payload, args, ctx, { getHierarchy });
+    if (bpDeny) return bpDeny;
+  }
+
+  const relayDeny = evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy });
+  if (relayDeny) return relayDeny;
+
+  // 3. 3P 模型禁切、内嵌 run_command 安全围栏与工作流模型路由/flash 接管
+  const guardRes = evaluateWorkflowGuard(payload, args, ctx);
+  if (guardRes?.decision === 'deny' || guardRes?.decision === 'force_ask') {
+    return guardRes;
+  }
+
+  // 4. 合规放行轻量模型（Helium / Hydrogen / Flash）时累计独立正反馈分流统计
+  if (guardRes?.effectiveModel) {
+    trackLightweightPass(
+      guardRes.effectiveModel,
+      { tool: 'runWorkflow', count: guardRes.fanoutCount || 1 },
+      { dataDir, now }
+    );
+  }
+
+  if (guardRes?.overwrite && Object.keys(guardRes.overwrite).length > 0) {
+    return {
+      decision: 'allow',
+      overwrite: guardRes.overwrite,
+      reason: guardRes.reason
+    };
+  }
   return {};
 }
 
@@ -644,9 +708,13 @@ export function handlePreToolUse(payload, ctx) {
   } catch {
     silent = false;
   }
-  const getHierarchy = String(payload?.toolCall?.name || '').trim().toLowerCase() === 'run_command'
-    ? () => getConversationHierarchy(payload.conversationId, { appDataDir: effectiveCtx.appDataDir })
-    : null;
+  let cachedHierarchy = null;
+  const getHierarchy = () => {
+    if (!cachedHierarchy && payload?.conversationId) {
+      cachedHierarchy = getConversationHierarchy(payload.conversationId, { appDataDir: effectiveCtx.appDataDir });
+    }
+    return cachedHierarchy;
+  };
   const delivered = applyMemoryDeliveryPreToolUse(payload, effectiveCtx, base || {}, { silent, getHierarchy });
   if (!reserved || (delivered?.decision && delivered.decision !== 'allow')) return delivered;
   return attachSliceContext(payload.toolCall, delivered, reserved);
