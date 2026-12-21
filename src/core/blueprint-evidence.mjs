@@ -52,7 +52,7 @@ import {
   validateWorkingTreeGitDiffCommand,
   verifyFileReviewCoverage
 } from './daily-review-evidence.mjs';
-import { qualifies, receiptKey, verificationStamp } from './verification-policy.mjs';
+import { combineVerificationStamps, qualifies, receiptKey, verificationRuleStamp } from './verification-policy.mjs';
 import { hostTaskResult, testOutcome, taskProgress, summarizeRuns, taskBody } from './verification-tasks.mjs';
 import { scratchTargets, trackScratch } from './blueprint-scratch.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
@@ -1487,13 +1487,13 @@ function verificationContext(bp, members, roles, stored, options, commands) {
   if (!bp.verification?.length || bp.version !== 3) return context;
   const roots = new Set([bp.activeConversationId, ...bp.runtime.previousRoots].map(digest));
   const coordinators = members.filter(m => roots.has(m.id));
-  let stamp;
   for (const rule of bp.verification) {
     const cmd = rule.command;
     if (!commands.includes(cmd)) continue;
     rules.set(cmd, rule);
-    stamp ??= verificationStamp(bp, roles);
-    if (!stamp || stamp !== stored.verificationStamp) continue;
+    const stamp = verificationRuleStamp(bp, rule, roles, { match: options.match });
+    const storedRuleStamp = stored.verificationStamps?.[cmd] ?? stored.verificationStamp;
+    if (!stamp || stamp !== storedRuleStamp) continue;
     const from = { at: bp.createdAt };
     const attempts = coordinators.flatMap(m => verificationReceipts(m, new Set([cmd]), from)
       .filter(r => r.command === cmd).map(r => ({ ...r, rootHash: m.id })));
@@ -1507,7 +1507,8 @@ function verificationContext(bp, members, roles, stored, options, commands) {
     for (const phase of bp.phases) for (const wave of phase.stages.build.waves) for (const s of wave.slices) {
       if (s.verifyCmd !== cmd || !hasAcceptedSlice(bp, s)) continue;
       const prior = getStateKey(sliceEvidenceKey(bp,s), options);
-      if (prior?.verification?.key !== key || prior.verification.stamp !== stamp || prior.verificationStamp !== stamp ||
+      const priorRuleStamp = prior?.verificationStamps?.[cmd] ?? prior?.verificationStamp;
+      if (prior?.verification?.key !== key || prior.verification.stamp !== stamp || priorRuleStamp !== stamp ||
           !(last.at >= prior.checkpoint?.at) || prior.verification.receiptRef !== prior.receiptRef) continue;
       if (!verifyStoredDelivery(bp, { ...options, sliceIds: new Set([s.id]) }).ok) continue;
       reusable.set(cmd, { receipt: last, source: s.id });
@@ -3124,7 +3125,9 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
 
     if (stage === 'checkpoint') {
       const prevCp = stored.checkpoint;
-      const stamp = bp.verification?.some(r => r.command === slice.verifyCmd) ? verificationStamp(bp, roles) : '';
+      const sliceRule = bp.verification?.find(r => r.command === slice.verifyCmd);
+      const stamp = sliceRule ? verificationRuleStamp(bp, sliceRule, roles, { match }) : '';
+      const verificationStamps = stamp ? { [slice.verifyCmd]: stamp } : {};
       const sameCp = !forceRefresh && prevCp?.digest === snapshot.scopedDigest && (stored.verificationStamp || '') === stamp;
       const nextCp = sameCp
         ? prevCp
@@ -3167,7 +3170,8 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
         checkpointScopedFiles: snapshot.scopedFiles || [],
         checkpointDeletedFiles: snapshot.deletedFiles || [],
         checkpointBaseHead: snapshot.baseHead || '',
-        verificationStamp: stamp
+        verificationStamp: stamp,
+        verificationStamps
       }, { dataDir, now })) {
         return missing('无法保存切片局部审查快照');
       }
@@ -3351,10 +3355,16 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
     snapshot.accepted = bp.envCheck.userAcceptedDegradation;
     const checkpoint = stored.checkpoint;
     if (stage === 'checkpoint') {
-      const stamp = bp.verification?.some(r => commands.includes(r.command)) ? verificationStamp(bp, roles) : '';
+      const matchedRules = (bp.verification || []).filter(r => commands.includes(r.command));
+      const verificationStamps = {};
+      for (const r of matchedRules) {
+        const rs = verificationRuleStamp(bp, r, roles, { match });
+        if (rs) verificationStamps[r.command] = rs;
+      }
+      const stamp = matchedRules.length ? combineVerificationStamps(matchedRules, verificationStamps) : '';
       if (checkpoint?.digest !== snapshot.digest || (stored.verificationStamp || '') !== stamp) {
         phase.checkpoint = { digest: snapshot.digest, at: now, repairs: checkpoint ? checkpoint.repairs + 1 : 0 };
-        if (!markStateKey(key, { ...stored, receiptRef: '', checkpoint: phase.checkpoint, verificationStamp: stamp }, { dataDir, now })) return missing('无法保存审查快照');
+        if (!markStateKey(key, { ...stored, receiptRef: '', checkpoint: phase.checkpoint, verificationStamp: stamp, verificationStamps }, { dataDir, now })) return missing('无法保存审查快照');
         phase.stages.review.cleanZero = false;
         phase.stages.verify.status = 'pending';
         phase.stages.verify.evidence = '';

@@ -35,6 +35,7 @@ import { formatUncoveredGapLabel } from '../../core/daily-review-evidence.mjs';
 import { recordDailyReviewIntercept, recordDailyReviewOutcome } from '../../core/daily-review-stats.mjs';
 import { readInstalledVersion } from '../../core/updater.mjs';
 import { REPO_REL, resolveReviewChecklistPath } from '../../core/repo-tiangong.mjs';
+import { resolveTestTiersPath } from '../../core/test-tiers.mjs';
 import { getStateKey, loadState, updateStateKey } from '../../core/state.mjs';
 import { auditFrontendFiles, formatUiAuditFindings } from '../../core/ui-static-audit.mjs';
 import { hasEscapeHatch, isConversationInWindDown, isFrontendUiPath } from './helpers.mjs';
@@ -115,6 +116,64 @@ export function resolveReviewSkillPath() {
   const candidate = `${root}/skills/review/SKILL.md`;
   if (existsSync(candidate)) return candidate;
   return join(homedir(), '.gemini', 'config', 'plugins', 'tiangong', 'skills', 'review', 'SKILL.md').replace(/\\/g, '/');
+}
+
+function resolveTargetWorkspaceForReview(payload, analysis) {
+  const candidates = [];
+  if (typeof payload?.cwd === 'string' && payload.cwd.trim()) candidates.push(resolve(payload.cwd.trim()));
+  if (Array.isArray(payload?.workspacePaths)) {
+    for (const p of payload.workspacePaths) {
+      if (typeof p === 'string' && p.trim()) candidates.push(resolve(p.trim()));
+    }
+  }
+  const wsHint = resolveWorkspaceHintFromPayload(payload);
+  if (wsHint) candidates.push(resolve(wsHint));
+
+  const written = Array.isArray(analysis?.substantiveFiles) ? analysis.substantiveFiles : [];
+  for (const file of written) {
+    const s = String(file || '').trim();
+    if (!s || (!/^[A-Za-z]:[\\/]|^\//.test(s) && !isAbsolute(s))) continue;
+    const absFile = resolve(s);
+    for (const root of candidates) {
+      const rel = relative(root, absFile);
+      if (rel && !rel.startsWith('..') && !isAbsolute(rel)) return root;
+    }
+  }
+  return candidates[0] || '';
+}
+function resolveVerificationCliPath() {
+  const root = resolvePluginRootDir();
+  for (const rel of ['dist/blueprint-cli.mjs', 'dist/verification-cli.mjs']) {
+    const candidate = `${root}/${rel}`;
+    if (existsSync(candidate)) return candidate;
+  }
+  return '';
+}
+
+function resolveProjectTestTiersPaths(payload) {
+  const dirs = [];
+  if (Array.isArray(payload?.workspacePaths)) {
+    for (const p of payload.workspacePaths) {
+      if (typeof p === 'string' && p.trim()) dirs.push(p.trim());
+    }
+  }
+  const wsHint = resolveWorkspaceHintFromPayload(payload);
+  if (wsHint) dirs.push(wsHint);
+  if (typeof payload?.cwd === 'string' && payload.cwd.trim()) dirs.push(payload.cwd.trim());
+
+  const found = [];
+  const seen = new Set();
+  for (const dir of dirs) {
+    const res = resolveTestTiersPath(resolve(dir));
+    if (res.exists && res.path) {
+      const norm = res.path.replace(/\\/g, '/');
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        found.push(norm);
+      }
+    }
+  }
+  return found;
 }
 
 /**
@@ -1290,6 +1349,8 @@ function buildDailyReviewGateReason({
   maxIntercepts,
   reviewSkillPath,
   checklistPaths,
+  testTiersPaths = [],
+  verificationCliHint = '',
   frontendFiles = [],
   uiCraftSkillPath = '',
   uiAuditText = '',
@@ -1334,6 +1395,13 @@ function buildDailyReviewGateReason({
     lines.push(`- 项目自检清单（传给审查专家逐条核对）：${checklistPaths.join('、')}`);
   } else {
     lines.push('- 项目自检清单：当前未发现 .tiangong/review-checklist.md 或 docs/review-checklist.md（如审出新类型架构暗病，修完建议沉淀）。');
+  }
+
+  if (testTiersPaths.length > 0) {
+    lines.push(`- 项目测试契约（核对变更测试是否遵守分层与复用底座）：${testTiersPaths.join('、')}`);
+  }
+  if (verificationCliHint) {
+    lines.push(`- 关联选测参考（主会话按需执行，审查员禁跑命令）：${verificationCliHint}`);
   }
 
   if (uiCraftSkillPath && frontendFiles.length > 0) {
@@ -1549,6 +1617,12 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
 
   const reviewSkillPath = resolveReviewSkillPath();
   const checklistPaths = resolveProjectChecklistPaths(payload);
+  const testTiersPaths = resolveProjectTestTiersPaths(payload);
+  const wsHintForVerify = resolveTargetWorkspaceForReview(payload, analysis);
+  const verificationCliPath = resolveVerificationCliPath();
+  const verificationCliHint = verificationCliPath && wsHintForVerify
+    ? `node "${verificationCliPath}" test-plan --workspace "${wsHintForVerify.replace(/\\/g, '/')}" --compact`
+    : '';
   const uc = qg?.uiCraft;
   const frontendFiles = Array.isArray(analysis.frontendFiles) ? analysis.frontendFiles : [];
   const shouldAttachUiCraft = Boolean(
@@ -1610,6 +1684,8 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
     maxIntercepts,
     reviewSkillPath,
     checklistPaths,
+    testTiersPaths,
+    verificationCliHint,
     frontendFiles,
     uiCraftSkillPath,
     uiAuditText,

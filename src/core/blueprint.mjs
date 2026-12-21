@@ -34,6 +34,8 @@ import {
   transferBlueprintBaseline
 } from './blueprint-evidence.mjs';
 import { captureBlueprintSnapshot, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
+import { loadTestTiers } from './test-tiers.mjs';
+import { unsafeMemoryPath } from './tiangong-home.mjs';
 import {
   applyDownstreamInvalidation,
   checkBatchDispatchConflicts,
@@ -1049,6 +1051,172 @@ function inspectRawPhaseReviewConfigs(phases, rawPhases) {
   return { errors, warnings };
 }
 
+const DOTNET_TEST_HEAD_RE = /\bdotnet\s+test\b/i;
+const DOTNET_TEST_FILTER_RE = /--filter(?:\s+|=)(?:"([^"]+)"|'([^']+)'|([^\s;&|]+))/i;
+const DOTNET_VALUE_FLAGS = new Set([
+  '-c', '--configuration', '-f', '--framework', '-r', '--runtime', '-o', '--output',
+  '--filter', '-v', '--verbosity', '-l', '--logger', '-s', '--settings',
+  '-a', '--test-adapter-path', '--results-directory', '--diag', '--collect', '--blame-hang-timeout'
+]);
+const BROAD_DOTNET_FILTER_RE = /^Category!=(?:RealStack|Benchmark|Slow)(?:&Category!=(?:RealStack|Benchmark|Slow))*$/i;
+const NON_DOTNET_SCOPE_RE = /(?:^|\/)(?:docs|frontend|apps|packages|web|ui|public|assets)\/|\.(?:md|txt|vue|tsx?|jsx?|mjs|cjs|css|scss|less|html?|svg|png|json|ya?ml)$/i;
+const BACKEND_DIR_SCOPE_RE = /(?:^|\/)(?:backend|server|libs)\//i;
+
+function extractUnquotedSegment(text, startIdx) {
+  let quote = '';
+  for (let i = startIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === ';' || ch === '|' || ch === '\r' || ch === '\n') return text.slice(startIdx, i);
+    if (ch === '&' && text[i + 1] === '&') return text.slice(startIdx, i);
+  }
+  return text.slice(startIdx);
+}
+
+function tokenizeShellArgs(tail) {
+  const tokens = [];
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(String(tail || ''))) !== null) {
+    tokens.push(m[1] ?? m[2] ?? m[3] ?? '');
+  }
+  return tokens;
+}
+
+function extractDotnetPositionalTarget(tail) {
+  const tokens = tokenizeShellArgs(tail);
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (!tok || tok === '--') break;
+    if (tok.startsWith('-')) {
+      const lower = tok.toLowerCase();
+      if (!lower.includes('=') && DOTNET_VALUE_FLAGS.has(lower)) {
+        i += 1; // 跳过该选项对应的参数值
+      }
+      continue;
+    }
+    return tok.replace(/\\/g, '/').replace(/^\.\//, '');
+  }
+  return '';
+}
+
+function extractTestCommandMeta(cmd) {
+  const trimmed = String(cmd || '').trim();
+  if (!trimmed) return null;
+  const dm = DOTNET_TEST_HEAD_RE.exec(trimmed);
+  if (dm) {
+    const tail = extractUnquotedSegment(trimmed, dm.index + dm[0].length);
+    const rawTarget = extractDotnetPositionalTarget(tail);
+    const target = rawTarget ? `dotnet:${rawTarget.toLowerCase()}` : 'dotnet:default';
+    const fm = DOTNET_TEST_FILTER_RE.exec(tail);
+    const filterVal = fm ? (fm[1] || fm[2] || fm[3] || '').trim() : '';
+    const isNarrow = Boolean(filterVal) && !BROAD_DOTNET_FILTER_RE.test(filterVal);
+    return { runner: 'dotnet', target, rawTarget, isSln: /\.slnx?$/i.test(rawTarget), hasFilter: Boolean(filterVal), isNarrow, cmd: trimmed };
+  }
+  const jsM = /\b(?:npm|pnpm|yarn)\s+(?:--dir\s+(?:"([^"]+)"|'([^']+)'|(\S+))\s+)?(?:run\s+)?(test(?::[^\s;&|]+)?)(?=$|[\s;&|])/i.exec(trimmed);
+  if (jsM) {
+    const dir = (jsM[1] || jsM[2] || jsM[3] || '.').replace(/\\/g, '/').toLowerCase();
+    const scriptName = String(jsM[4] || 'test').toLowerCase();
+    const filterM = /--filter\s+(?:"([^"]+)"|'([^']+)'|(\S+))/i.exec(trimmed);
+    const hasPassThroughArgs = /\s--\s+\S/.test(trimmed);
+    const isNarrow = Boolean(filterM) || scriptName.includes(':') || hasPassThroughArgs;
+    return { runner: 'js', target: `js-test:${dir}:${scriptName}`, rawTarget: `${dir}:${scriptName}`, isSln: false, hasFilter: isNarrow, isNarrow, cmd: trimmed };
+  }
+  return null;
+}
+
+function validatePhaseTestCommands(phase, phaseSlices, bp, testTiersConfig, warnings) {
+  const landCmd = String(phase?.stages?.land?.regressionCmd || '').trim();
+  const landMeta = extractTestCommandMeta(landCmd);
+  const allWriteScopes = phaseSlices.flatMap((s) => Array.isArray(s.writeScopes) ? s.writeScopes : []);
+
+  // (1) 同阶段命令字面分叉检测（指向同一重型测试目标却命令字面不同，导致无法复用同快照回执）
+  if (landCmd && landMeta && !landMeta.isNarrow) {
+    const seenDivergent = new Set();
+    const candidates = [
+      ...phaseSlices.map((s) => ({ label: `切片 ${s.id} verifyCmd`, cmd: String(s.verifyCmd || '').trim() })),
+      ...(phase?.stages?.verify?.entryPoints || []).map((cmd) => ({ label: 'verify.entryPoints', cmd: String(cmd || '').trim() })),
+      ...(Array.isArray(bp?.requirements) ? bp.requirements.filter((r) => r?.phaseId === phase.id).map((r) => ({ label: `需求 ${r.id}`, cmd: String(r.command || '').trim() })) : [])
+    ];
+    for (const item of candidates) {
+      if (!item.cmd || item.cmd === landCmd) continue;
+      const meta = extractTestCommandMeta(item.cmd);
+      if (meta && meta.target === landMeta.target && !meta.isNarrow) {
+        const key = `${item.cmd}=>${landCmd}`;
+        if (seenDivergent.has(key)) continue;
+        seenDivergent.add(key);
+        warnings.push(
+          `阶段 ${phase.id} 的 ${item.label} 与 land.regressionCmd 指向同一测试目标（${landMeta.target}）但命令字面不同，无法命中同快照回执复用并将触发重复全量运行；建议统一字面命令或将切片 verifyCmd 收窄为 T0 定向测试`
+        );
+      }
+    }
+  }
+
+  // (2) 跨阶段无关域全量检测（本阶段全部写范围未触及某域，land.regressionCmd 却挂载该域全量）
+  if (landCmd && allWriteScopes.length > 0) {
+    const t1Domains = testTiersConfig?.tiers?.t1?.domains || [];
+    let matchedDomainWarn = false;
+    for (const domain of t1Domains) {
+      if (domain.command && (landCmd === domain.command || landCmd.includes(domain.command))) {
+        const overlaps = checkWriteScopesConflict(allWriteScopes, domain.paths);
+        if (overlaps.length === 0) {
+          matchedDomainWarn = true;
+          warnings.push(
+            `阶段 ${phase.id} 全部切片写范围未触及「${domain.id}」域，但 land.regressionCmd 仍挂载该域全量测试（${domain.command}）；建议按本阶段实际改动域裁剪`
+          );
+        }
+      }
+    }
+    if (!matchedDomainWarn && landMeta?.runner === 'dotnet' && !landMeta.isNarrow) {
+      const touchesDotnet = allWriteScopes.some((scope) => {
+        const norm = String(scope || '').replace(/\\/g, '/');
+        if (/\.(?:cs|csproj|slnx?|props|targets|sql)$/i.test(norm)) return true;
+        if (BACKEND_DIR_SCOPE_RE.test(norm)) return true;
+        return !NON_DOTNET_SCOPE_RE.test(norm);
+      });
+      if (!touchesDotnet) {
+        warnings.push(
+          `阶段 ${phase.id} 写范围均未触及 .NET/后端代码，但 land.regressionCmd 仍执行 ${landMeta.target} 全量测试；若无后端变动，建议裁剪为本阶段受影响域验证以防重复空跑`
+        );
+      }
+    }
+  }
+
+  // (3) 重型全量/专项命令越级挂到切片 verifyCmd 检测
+  const t0Exists = Boolean(testTiersConfig?.tiers?.t0?.command || testTiersConfig?.tiers?.t0?.filterTemplate);
+  const t1Cmd = testTiersConfig?.tiers?.t1?.command || '';
+  const t2Cmds = Object.values(testTiersConfig?.tiers?.t2 || {}).map((x) => x.command).filter(Boolean);
+  for (const slice of phaseSlices) {
+    const vCmd = String(slice.verifyCmd || '').trim();
+    if (!vCmd) continue;
+    if (t2Cmds.includes(vCmd)) {
+      warnings.push(
+        `阶段 ${phase.id} 切片 ${slice.id} 的 verifyCmd 直接挂载了契约 T2 重型专项命令，建议下沉至阶段合流或按需专项验证，切片级保留 T0 定向测试`
+      );
+      continue;
+    }
+    if (t1Cmd && vCmd === t1Cmd && t0Exists && (phaseSlices.length > 1 || (landCmd && landCmd !== vCmd))) {
+      warnings.push(
+        `阶段 ${phase.id} 切片 ${slice.id} 的 verifyCmd 直接挂载了契约 T1 全量回归命令，建议切片级收窄为 T0 定向测试，全量回归统一收口至阶段 land.regressionCmd`
+      );
+      continue;
+    }
+    const vMeta = extractTestCommandMeta(vCmd);
+    if (vMeta?.runner === 'dotnet' && vMeta.isSln && !vMeta.hasFilter && phaseSlices.length > 1) {
+      warnings.push(
+        `阶段 ${phase.id} 含 ${phaseSlices.length} 个切片，切片 ${slice.id} 的 verifyCmd 直接执行无过滤的解决方案全量测试（${vMeta.rawTarget}）；建议切片级改为 --filter 定向单测，全量收口至 land.regressionCmd`
+      );
+    }
+  }
+}
+
 export function validateBlueprint(rawBp, { preflight = false, rawSource = null } = {}) {
   if (rawBp && typeof rawBp === 'object' && !Array.isArray(rawBp) && rawBp.version !== undefined && rawBp.version !== null) {
     const vNum = Number(rawBp.version);
@@ -1096,6 +1264,8 @@ export function validateBlueprint(rawBp, { preflight = false, rawSource = null }
   const phaseIdSet = new Set();
   const allSlicesById = new Map();
   const phaseOrder = new Map(bp.phases.map((p, i) => [p.id, i]));
+  const testTiersLoaded = bp.workspaceRoot ? loadTestTiers(bp.workspaceRoot) : { valid: false, config: null };
+  const testTiersConfig = testTiersLoaded.valid ? testTiersLoaded.config : null;
   const rawPhases = Array.isArray(rawSource?.phases) ? rawSource.phases : (Array.isArray(rawBp?.phases) ? rawBp.phases : []);
   const rawReviewDiag = inspectRawPhaseReviewConfigs(bp.phases, rawPhases);
   errors.push(...rawReviewDiag.errors);
@@ -1234,6 +1404,9 @@ export function validateBlueprint(rawBp, { preflight = false, rawSource = null }
       if (land.status !== 'skipped' && !land.regressionCmd) {
         errors.push(`阶段 ${phase.id} 的 land 段缺少全量回归验收命令（regressionCmd）`);
       }
+
+      const phaseSlices = (phase.stages.build.waves || []).flatMap((w) => w.slices || []);
+      validatePhaseTestCommands(phase, phaseSlices, bp, testTiersConfig, warnings);
     }
   }
 
@@ -2210,7 +2383,10 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
         !Array.isArray(revision.changes) || !revision.changes.length) return fail('须提供当前批准指纹 base、修订原因 reason 和 changes');
     const before = bp.approvalHash;
     const changes = [], touched = new Set();
-    const commandsOnly = revision.changes.every(c => only(c, ['sliceId', 'verifyCmd']) && typeof c.verifyCmd === 'string');
+    const commandsOnly = revision.changes.every(c =>
+      (only(c, ['sliceId', 'verifyCmd']) && typeof c.verifyCmd === 'string') ||
+      (only(c, ['phaseId', 'regressionCmd']) && typeof c.regressionCmd === 'string')
+    );
     if (bp.paused && !commandsOnly) return { meta: ownerError() };
     if (commandsOnly && (bp.version !== 3 || !bp.paused || !bp.orchestration ||
         Object.keys(bp.runtime.activeResources).length || bp.runtime.attempts.some(a => a.needsReconciliation ||
@@ -2220,14 +2396,31 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
     }
     for (const change of revision.changes) {
       if (commandsOnly) {
+        if (Object.hasOwn(change, 'phaseId')) {
+          const phase = bp.phases.find(p => p.id === change.phaseId);
+          const phaseKey = `phase:${change.phaseId}`;
+          if (!phase || touched.has(phaseKey) || phase.checkpoint || bp.runtime.phaseEvidence[phase.id] || phase.stages?.land?.status !== 'pending') {
+            return fail('只允许修订尚未进入阶段验收与合流的阶段回归命令');
+          }
+          if (typeof change.regressionCmd !== 'string' || !change.regressionCmd.trim() || change.regressionCmd !== change.regressionCmd.trim() ||
+              change.regressionCmd.length > 1024 || /[\x00-\x1f\x7f]/.test(change.regressionCmd) || unsafeMemoryPath(change.regressionCmd) ||
+              onlyInspection(change.regressionCmd)) {
+            return fail('阶段回归命令必须为独立、可实际验证的机检入口：' + phase.id);
+          }
+          touched.add(phaseKey);
+          changes.push({ phaseId: phase.id, before: phase.stages.land.regressionCmd, after: change.regressionCmd });
+          phase.stages.land.regressionCmd = change.regressionCmd;
+          continue;
+        }
         const found = findBlueprintSlice(bp, change.sliceId);
         if (!found || found.slice.id !== change.sliceId || touched.has(change.sliceId) || found.phase.checkpoint ||
             bp.runtime.phaseEvidence[found.phase.id] || !['pending','in_review'].includes(found.slice.status)) {
           return fail('只允许修订未开工或已交回待审、尚未进入阶段验收的切片');
         }
         const { slice, phase } = found;
-        if (!onlyInspection(slice.verifyCmd) || !validCommand(change.verifyCmd) || change.verifyCmd !== change.verifyCmd.trim()) {
-          return fail('仅可将查询或空成功命令替换为独立、可实际验证的机检入口：' + slice.id);
+        const allowTightenPending = slice.status === 'pending' && !bp.runtime.attempts.some(a => a.sliceId === slice.id) && !bp.runtime.sliceEvidence[slice.id]?.receiptRef;
+        if ((!allowTightenPending && !onlyInspection(slice.verifyCmd)) || !validCommand(change.verifyCmd) || change.verifyCmd !== change.verifyCmd.trim()) {
+          return fail('仅可将查询或空成功命令（或尚未开工的切片命令）替换为独立、可实际验证的机检入口：' + slice.id);
         }
         const ev = bp.runtime.sliceEvidence[slice.id];
         if (slice.status === 'in_review') {

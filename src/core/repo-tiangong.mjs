@@ -41,6 +41,7 @@ export const REPO_FILE_NAMES = Object.freeze({
   hygiene: 'hygiene.json',
   reviewChecklist: 'review-checklist.md',
   designSystem: 'design-system.md',
+  testTiers: 'test-tiers.json',
   blueprint: 'swarm-blueprint.json',
   board: 'execution-board.md',
   relayState: 'relay-state.json',

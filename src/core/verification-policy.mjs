@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, isAbsolute, relative } from 'node:path';
 import { requirePlainPath } from './secret-scan.mjs';
-import { captureBlueprintSnapshot } from './blueprint-snapshot.mjs';
+import { captureBlueprintSnapshot, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
 import { validCommand } from './blueprint-acceptance.mjs';
 
 const hash = data => createHash('sha256').update(JSON.stringify(data)).digest('hex');
@@ -34,12 +34,13 @@ export function checkVerificationPolicy(bp) {
   return [];
 }
 
-// 在候选建立、签发和消费时独立重算。未跟踪/暂存/删除、HEAD、锁文件、忽略的环境清单及进程环境都参与；不持久化原值。
-export function verificationStamp(bp, roles) {
-  if (!bp.verification?.length || bp.version !== 3 || !bp.approvalHash) return '';
+// 单条验证规则的独立局部快照指纹：按 rule.reads ∪ 绑定切片写/输入范围 ∪ environmentFiles ∪ 锁文件计算，
+// 确保无关领域（如纯前端/文档阶段）改动不会误废已通过的后端隔离回执；缺少 match 时回退全仓快照保持兼容。
+export function verificationRuleStamp(bp, rule, roles, { match } = {}) {
+  if (!bp?.verification?.length || bp.version !== 3 || !bp.approvalHash || !rule) return '';
   try {
     if (checkVerificationPolicy(bp).length) return '';
-    const files = new Set(bp.verification.flatMap(r => r.environmentFiles));
+    const files = new Set(rule.environmentFiles || []);
     let budget = 4 * 1024 * 1024;
     const dependencies = [];
     for (const f of files) {
@@ -51,11 +52,49 @@ export function verificationStamp(bp, roles) {
       if (before.ino !== after.ino || before.size !== after.size || before.ctimeMs !== after.ctimeMs) return '';
       dependencies.push([f, content]);
     }
-    const env = Object.keys(process.env).filter(k => !/^(?:ANTIGRAVITY_CONVERSATION_ID|PWD|OLDPWD|SHLVL|_)$/i.test(k)).sort().map(k => [k,process.env[k]]);
-    const environment = hash([bp.id, bp.createdAt, bp.workspaceRoot, bp.approvalHash, bp.verification, dependencies,
+    const env = Object.keys(process.env).filter(k => !/^(?:ANTIGRAVITY_CONVERSATION_ID|PWD|OLDPWD|SHLVL|_)$/i.test(k)).sort().map(k => [k, process.env[k]]);
+    const environment = hash([bp.id, bp.createdAt, bp.workspaceRoot, bp.approvalHash, rule, dependencies,
       roles, process.version, process.arch, process.platform, process.execPath, env]);
+    if (typeof match === 'function') {
+      const bound = allSlices(bp).filter(s => s.verifyCmd === rule.command);
+      const scopes = [...(rule.reads || []), ...bound.flatMap(s => [...(s.writeScopes || []), ...(s.inputs || [])])];
+      const tree = captureScopedBlueprintSnapshot(bp.workspaceRoot, { scopes, environment, match });
+      return tree.ok ? tree.scopedDigest : '';
+    }
     const tree = captureBlueprintSnapshot(bp.workspaceRoot, { environment });
     return tree.ok ? tree.digest : '';
+  } catch { return ''; }
+}
+
+// 基于单次采集的 per-command 指纹字典聚合阶段验证指纹，避免重复快照与撕裂写窗口。
+export function combineVerificationStamps(rules, stampsByCommand) {
+  if (!Array.isArray(rules) || rules.length === 0 || !stampsByCommand || typeof stampsByCommand !== 'object') return '';
+  if (rules.length === 1) return stampsByCommand[rules[0].command] || '';
+  const perRule = [];
+  for (const r of rules) {
+    const s = stampsByCommand[r.command];
+    if (!s) return '';
+    perRule.push([r.command, s]);
+  }
+  return hash(perRule);
+}
+
+// 在候选建立、签发和消费时独立重算。未跟踪/暂存/删除、HEAD、锁文件、忽略的环境清单及进程环境都参与；不持久化原值。
+export function verificationStamp(bp, roles, { commands = null, match } = {}) {
+  if (!bp?.verification?.length || bp.version !== 3 || !bp.approvalHash) return '';
+  try {
+    if (checkVerificationPolicy(bp).length) return '';
+    const activeRules = Array.isArray(commands)
+      ? bp.verification.filter(r => commands.includes(r.command))
+      : bp.verification;
+    if (!activeRules.length) return '';
+    const stampsByCommand = {};
+    for (const r of activeRules) {
+      const s = verificationRuleStamp(bp, r, roles, { match });
+      if (!s) return '';
+      stampsByCommand[r.command] = s;
+    }
+    return combineVerificationStamps(activeRules, stampsByCommand);
   } catch { return ''; }
 }
 

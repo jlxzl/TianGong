@@ -1,0 +1,62 @@
+{
+  "version": 1,
+  "tiers": {
+    "t0": {
+      "command": "npm run test:first",
+      "filterTemplate": "npm run test:related -- {Path}",
+      "budgetMs": 30000
+    },
+    "t1": {
+      "command": "npm run test:quick",
+      "budgetMs": 90000,
+      "domains": [
+        {
+          "id": "core-and-hooks",
+          "paths": ["src/**", "rules/**", "skills/**"],
+          "command": "npm run test:related",
+          "budgetMs": 120000
+        },
+        {
+          "id": "portable-targets",
+          "paths": ["src/adapters/**", "src/portable/**", "scripts/build-targets.mjs"],
+          "command": "npm run build:targets && node --import ./test/helpers/isolate-tiangong-home.mjs --test test/portable-guard.test.mjs",
+          "budgetMs": 60000
+        }
+      ]
+    },
+    "t2": {
+      "fullSuite": {
+        "command": "npm run build && npm test",
+        "paths": ["package.json", "scripts/build.mjs", "src/core/release-package.mjs"],
+        "note": "阶段验收与正式发版前全量回归（含 fresh-env-e2e 隔离计时批）"
+      }
+    },
+    "t3": {
+      "entryPoints": [
+        "node dist/hygiene-audit-cli.mjs --git-diff --workspace . --text",
+        "node dist/blueprint-cli.mjs test-plan --workspace . --compact"
+      ],
+      "note": "改动 Hook、CLI 或核心逻辑后须使用仓库 dist 编译入口配隔离临时 PLUGIN_DATA 走通真实主链路"
+    }
+  },
+  "harness": {
+    "sharedPool": "test/helpers/isolate-tiangong-home.mjs",
+    "isolatedAllowPatterns": [],
+    "notes": "所有单测必须通过 isolate-tiangong-home.mjs 与独立临时 dataDir 隔离，严禁污染本机真实插件数据目录"
+  },
+  "construction": {
+    "exemptGlobalSerialPaths": [],
+    "exemptLargeDataPaths": [],
+    "exemptMixedPaths": [],
+    "exemptSkipPaths": [],
+    "exemptIsolatedSchemaPaths": [],
+    "maxIsolatedSchemaPerFile": 5
+  },
+  "budgets": {
+    "slowCaseMs": 15000,
+    "t1MaxMs": 180000
+  },
+  "retirement": {
+    "archiveTag": "legacy-archived"
+  }
+}

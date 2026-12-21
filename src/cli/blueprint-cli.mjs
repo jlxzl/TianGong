@@ -20,7 +20,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-redact.mjs';
 import { decodeUtf8Text } from '../core/text-file-encoding.mjs';
-import { verificationDiagnostic } from './verification-cli.mjs';
+import { verificationDiagnostic } from '../core/verification-diagnostic.mjs';
 import { REVIEW_GUIDANCE } from '../core/engineering-review.mjs';
 import { checkBlueprintDelivery, checkSliceDelivery } from '../core/blueprint-evidence.mjs';
 import {

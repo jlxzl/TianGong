@@ -32,6 +32,7 @@ import { readingForMember } from '../../core/engineering-brief.mjs';
 import { engineeringToolRestriction, currentEngineering } from './engineering-ownership.mjs';
 import { REVIEW_GUIDANCE } from '../../core/engineering-review.mjs';
 import { inspectBlueprintDelivery } from '../../core/blueprint.mjs';
+import { resolveTestTiersPath } from '../../core/test-tiers.mjs';
 import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock, evaluateWorkflowBlueprintGate, findInactiveBlueprintForMonitor, isDelegateHeader } from './blueprint-guard.mjs';
 import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
 import { evaluateRelayPreToolSpawnGate } from './relay-guard.mjs';
@@ -717,15 +718,17 @@ export function handlePreToolUse(payload, ctx) {
   };
   const delivered = applyMemoryDeliveryPreToolUse(payload, effectiveCtx, base || {}, { silent, getHierarchy });
   if (!reserved || (delivered?.decision && delivered.decision !== 'allow')) return delivered;
-  return attachSliceContext(payload.toolCall, delivered, reserved);
+  const wsHint = reserved?.plan?.workspaceRoot || payload?.workspaceRoot || (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : '') || effectiveCtx?.workspaceRoot || '';
+  return attachSliceContext(payload.toolCall, delivered, reserved, wsHint);
 }
 
 // 预占成功才按本次锁内确认的切片补充定位；不更改任何工具、档位、路径或既有记忆补注。
-function attachSliceContext(tool, base, { claims, shared, plan, review }) {
+function attachSliceContext(tool, base, { claims, shared, plan, review }, workspaceRoot = '') {
   const args = { ...tool.args, ...base?.overwrite };
   const direct = tool.name.toLowerCase() === 'invoke_subagent';
   const key = direct ? ('Prompt' in args ? 'Prompt' : 'prompt') : 'brief';
   const isPerSliceShared = Array.isArray(shared) && shared.length > 0 && Array.isArray(shared[0]);
+  const testTiersRel = workspaceRoot ? resolveTestTiersPath(workspaceRoot).rel : '';
   const annotate = (text, slice, idx) => {
     if (typeof text !== 'string' || !text.trim() || text.includes('【天工切片定位】')) return text;
     const sharedList = isPerSliceShared ? (shared[idx] || []) : (Array.isArray(shared) ? shared : []);
@@ -744,6 +747,9 @@ function attachSliceContext(tool, base, { claims, shared, plan, review }) {
       const section = JSON.stringify(reading);
       data.按任务查 = section.length <= 300 && JSON.stringify(data).length + section.length < 720
         ? reading : '按蓝图 readingPlan 中本阶段与本切片定位';
+    }
+    if (testTiersRel && !/[\r\n]/.test(testTiersRel) && JSON.stringify({ ...data, 测试契约: testTiersRel }).length <= 750) {
+      data.测试契约 = testTiersRel;
     }
     const hint = JSON.stringify(data);
     if (hint.length > 760 || /[\r\n]/.test(Object.values(data).join(''))) return text;

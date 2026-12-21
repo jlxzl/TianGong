@@ -11,6 +11,13 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { normalizePositiveInt } from './cli-contract.mjs';
 import { auditDisplayText, displayFinding } from './audit-display.mjs';
 import { ensureRepoTiangongMigrated, getRepoTiangongPath } from './repo-tiangong.mjs';
+import { loadTestTiers } from './test-tiers.mjs';
+import {
+  TEST_CASE_SPLIT_RE,
+  TEST_CONSTRUCTION_RULES,
+  TEST_SPECIAL_RULES,
+  isTestFile
+} from './test-rules.mjs';
 import {
   matchGlob,
   matchPathGlob,
@@ -1158,6 +1165,193 @@ function checkSyncTokens({
   }
 }
 
+const TEST_CODE_EXTS = new Set(['.cs', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.mts', '.cts']);
+const TEST_FIXTURE_PATH_RE = /(?:^|\/)(?:fixtures?|__fixtures__|testdata|samples)\//i;
+const TEST_SPECIALTY_PATH_RE = /(?:^|[/._-])(?:benchmark|benchmarks|perf|load|stress|migration|migrations|realstack|slow|e2e)(?:[/._-]|$)|(?:Benchmark|Perf|Load|Stress|Migration|RealStack|Slow|E2E)(?:Tests?|Specs?)\./;
+const TEST_SPECIALTY_TAG_RE = /(?:\[\s*Trait\s*\(\s*"Category"\s*,\s*"(?:Benchmark|Slow|LargeData|Perf|Performance|RealStack|Migration|MigrationDrill)"|@(?:benchmark|slow|perf|heavy)\b|\[\s*(?:Category|TestCategory)\s*\(\s*"(?:Benchmark|Slow|LargeData|Perf|RealStack|Migration)")/i;
+const CS_GLOBAL_SERIAL_LINE_RE = /^\s*\[\s*assembly:\s*(?:CollectionBehavior\s*\([^)]*DisableTestParallelization\s*=\s*true|DoNotParallelize\b)/i;
+const JS_GLOBAL_SERIAL_LINE_RE = /(?:^|[\s{,])fileParallelism\s*:\s*false\b/;
+const CS_SKIP_LINE_RE = /^\s*\[\s*(?:Fact|Theory|Test|TestCase|TestMethod)\s*\([^)]*\bSkip\s*=\s*"/i;
+const JS_SKIP_LINE_RE = /^\s*(?:(?:test|it|describe)\.skip\s*\(|(?:test|it)\s*\([^,\n]+,\s*\{\s*skip\s*:\s*true\b)/;
+const ISOLATED_SCHEMA_CALL_RE = /\bisolatedSchema\s*:\s*true\b|\bCREATE\s+SCHEMA\b/gi;
+const BENCHMARK_PROJECT_PATH_RE = /(?:^|\/)[^/]*Benchmark[^/]*\//i;
+const TEST_CONFIG_FILE_RE = /(?:^|\/)(?:vitest|jest)\.config\.[cm]?[jt]s$/i;
+
+function isTestCodeCommentLine(trimmed) {
+  return trimmed.startsWith('//') || trimmed.startsWith('/*') || trimmed.startsWith('*') || trimmed.startsWith('#');
+}
+
+function isNoiseFixtureOrRegexLine(trimmed) {
+  return /\bnew\s+RegExp\b/.test(trimmed) || /^\/.+\/[gimsuy]*[,;]?$/.test(trimmed) || /^['"`].*['"`][,;\]]*$/.test(trimmed);
+}
+
+function stripTestCommentsAndFixtureLines(sourceText) {
+  return String(sourceText || '')
+    .split(/\r?\n/)
+    .filter((line) => {
+      const trimmed = line.trim();
+      return trimmed && !isTestCodeCommentLine(trimmed) && !isNoiseFixtureOrRegexLine(trimmed);
+    })
+    .join('\n');
+}
+
+function matchesAnyGlob(relFile, patterns) {
+  if (!Array.isArray(patterns) || patterns.length === 0) return false;
+  return patterns.some((p) => matchGlob(p, relFile));
+}
+
+function checkTestConstructionRules({ textNoBom, lines, relFile, ext, testTiersConfig, findings }) {
+  if (!TEST_CODE_EXTS.has(ext) || TEST_FIXTURE_PATH_RE.test(relFile)) return;
+  const construction = testTiersConfig?.construction || {};
+  const harness = testTiersConfig?.harness || {};
+
+  // (1) test_global_serial_lock：扫描所有 .cs 与测试配置文件（含 AssemblyInfo / Orderer 等无 [Fact] 文件）
+  const checkGlobalSerial = ext === '.cs' || TEST_CONFIG_FILE_RE.test(relFile);
+  if (
+    checkGlobalSerial &&
+    !BENCHMARK_PROJECT_PATH_RE.test(relFile) &&
+    !matchesAnyGlob(relFile, construction.exemptGlobalSerialPaths)
+  ) {
+    const lineRe = ext === '.cs' ? CS_GLOBAL_SERIAL_LINE_RE : JS_GLOBAL_SERIAL_LINE_RE;
+    for (let i = 0; i < lines.length; i += 1) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || isTestCodeCommentLine(trimmed)) continue;
+      if (lineRe.test(lines[i])) {
+        findings.push({
+          severity: HYGIENE_SEVERITIES.BLOCK,
+          code: 'test_global_serial_lock',
+          file: relFile,
+          line: i + 1,
+          message: '禁止在主测试集添加全局禁并行开关（会锁死全量单线程）；请移入独立 Benchmark 工程或仅对单个测试类标记串行集合',
+          snippet: makeSnippet(lines[i])
+        });
+        break;
+      }
+    }
+  }
+
+  // 其余 4 项仅作用于实际测试文件
+  if (!isTestFile(relFile, textNoBom)) return;
+
+  const nonCommentText = lines
+    .filter((line) => {
+      const trimmed = line.trim();
+      return trimmed && !isTestCodeCommentLine(trimmed);
+    })
+    .join('\n');
+  const isSpecialtyFile = TEST_SPECIALTY_PATH_RE.test(relFile) || TEST_SPECIALTY_TAG_RE.test(nonCommentText);
+
+  // (2) test_heavy_untagged：未标专项标签的常规测试文件混入万级大数据导入或外部 Python/openpyxl 压测
+  if (!isSpecialtyFile && !matchesAnyGlob(relFile, construction.exemptLargeDataPaths)) {
+    const largeDataRe = TEST_SPECIAL_RULES['large-data'];
+    let heavyLine = 0;
+    let heavySnippet = '';
+    for (let i = 0; i < lines.length; i += 1) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || isTestCodeCommentLine(trimmed) || isNoiseFixtureOrRegexLine(trimmed)) continue;
+      if (largeDataRe.test(lines[i]) || (ext === '.cs' && /\bopenpyxl\b/i.test(lines[i]))) {
+        heavyLine = i + 1;
+        heavySnippet = lines[i];
+        break;
+      }
+    }
+    if (heavyLine > 0) {
+      findings.push({
+        severity: HYGIENE_SEVERITIES.WARN,
+        code: 'test_heavy_untagged',
+        file: relFile,
+        line: heavyLine,
+        message: '常规测试文件疑似混入大批量数据导入或重型压测且未标注专项标签，请打标归入 T2 专项或拆出独立文件',
+        snippet: makeSnippet(heavySnippet)
+      });
+    }
+  }
+
+  // (3) test_mixed_fast_slow：同测试文件同时混写纯快例与大数据/压测重例（与 heavy 保持同一去注释/去夹具口径）
+  if (!isSpecialtyFile && !matchesAnyGlob(relFile, construction.exemptMixedPaths)) {
+    const cleanedForMix = stripTestCommentsAndFixtureLines(textNoBom);
+    const parts = cleanedForMix.split(TEST_CASE_SPLIT_RE).slice(1);
+    if (parts.length >= 2) {
+      let hasHeavy = false;
+      let hasLight = false;
+      for (const part of parts) {
+        if (TEST_SPECIAL_RULES['large-data'].test(part) || (ext === '.cs' && /\bopenpyxl\b/i.test(part))) {
+          hasHeavy = true;
+        } else if (!Object.values(TEST_CONSTRUCTION_RULES).some((re) => re.test(part))) {
+          hasLight = true;
+        }
+        if (hasHeavy && hasLight) break;
+      }
+      if (hasHeavy && hasLight) {
+        findings.push({
+          severity: HYGIENE_SEVERITIES.WARN,
+          code: 'test_mixed_fast_slow',
+          file: relFile,
+          line: 1,
+          message: '同一测试文件混写轻快用例与大批量/重型用例，易拖慢日常 T0/T1 回归，建议拆分为独立文件或为重例打专项标签',
+          snippet: `${parts.length} cases mixed`
+        });
+      }
+    }
+  }
+
+  // (4) test_excessive_isolated_schema：单文件高频绕过复用池暴力建删 Schema
+  const exemptIso = matchesAnyGlob(relFile, construction.exemptIsolatedSchemaPaths) ||
+    matchesAnyGlob(relFile, harness.isolatedAllowPatterns);
+  if (!exemptIso) {
+    const maxIso = Number.isSafeInteger(construction.maxIsolatedSchemaPerFile) && construction.maxIsolatedSchemaPerFile > 0
+      ? construction.maxIsolatedSchemaPerFile
+      : 5;
+    let isoCount = 0;
+    let firstIsoLine = 0;
+    let firstIsoSnippet = '';
+    for (let i = 0; i < lines.length; i += 1) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || isTestCodeCommentLine(trimmed)) continue;
+      if (/\bnew\s+RegExp\b/.test(trimmed) || /^['"`].*['"`][,;\]]*$/.test(trimmed)) continue;
+      const matches = lines[i].match(ISOLATED_SCHEMA_CALL_RE);
+      if (matches && matches.length > 0) {
+        isoCount += matches.length;
+        if (!firstIsoLine) {
+          firstIsoLine = i + 1;
+          firstIsoSnippet = lines[i];
+        }
+      }
+    }
+    if (isoCount > maxIso) {
+      const poolHint = harness.sharedPool ? `请优先复用项目共享底座 ${harness.sharedPool}` : '请优先复用共享隔离底座（如 SlotPool / 零新文件重置）';
+      findings.push({
+        severity: HYGIENE_SEVERITIES.WARN,
+        code: 'test_excessive_isolated_schema',
+        file: relFile,
+        line: firstIsoLine,
+        message: `单测试文件出现 ${isoCount} 处独立建删 Schema（阈值 > ${maxIso}），易触发磁盘与迁移瓶颈；${poolHint}，仅迁移升/降级用例保留独立隔离`,
+        snippet: makeSnippet(firstIsoSnippet)
+      });
+    }
+  }
+
+  // (5) test_unconditional_skip：无条件 Skip 会触发验收零跳过红线
+  if (!matchesAnyGlob(relFile, construction.exemptSkipPaths)) {
+    const skipRe = ext === '.cs' ? CS_SKIP_LINE_RE : JS_SKIP_LINE_RE;
+    for (let i = 0; i < lines.length; i += 1) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || isTestCodeCommentLine(trimmed)) continue;
+      if (skipRe.test(lines[i])) {
+        findings.push({
+          severity: HYGIENE_SEVERITIES.WARN,
+          code: 'test_unconditional_skip',
+          file: relFile,
+          line: i + 1,
+          message: '测试包含无条件跳过（Skip），会产生 Skipped > 0 并触发验收零跳过红线；请改用运行器过滤（--filter）或 T2 专项分层隔离',
+          snippet: makeSnippet(lines[i])
+        });
+        break;
+      }
+    }
+  }
+}
+
 /**
  * 对指定文件列表执行确定性仓库卫生扫描（全链路 Fail-Open）
  * @param {string[]} files
@@ -1219,6 +1413,8 @@ export function auditWorkspaceHygiene(files, opts = {}) {
   const isIgnored = compileIgnoreMatcher(projectConfig?.ignorePaths);
   const compiledCustomRules = normalizeCustomRules(projectConfig?.customRules, { compileRegex: true });
   const wsInPersonalConfigDir = isWorkspaceInsidePersonalConfigDir(workspaceRoot);
+  const testTiersLoaded = workspaceRoot ? loadTestTiers(workspaceRoot) : { valid: false, config: null };
+  const testTiersConfig = testTiersLoaded.valid ? testTiersLoaded.config : null;
 
   const scannedFiles = [];
   const findings = [];
@@ -1369,6 +1565,16 @@ export function auditWorkspaceHygiene(files, opts = {}) {
           findings
         });
       }
+
+      // (m) 增量测试构造反模式静态体检（复用 verification-plan 单源判定与项目 test-tiers.json 豁免）
+      checkTestConstructionRules({
+        textNoBom,
+        lines,
+        relFile,
+        ext,
+        testTiersConfig,
+        findings
+      });
     } catch {
       // Fail-Open：单文件读取异常跳过
     }

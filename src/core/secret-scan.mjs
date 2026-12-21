@@ -17,6 +17,7 @@ import { countLegacyClaudeTriggers, invalidateLegacyClaudeTriggers } from './cla
 import { inspectServerPayload } from '../modules/dev-servers/credentials.mjs';
 import { decodeTextFile } from './text-file-encoding.mjs';
 import { checkJsonSource } from './checked-json.mjs';
+import { requirePlainPath } from './plain-path.mjs';
 import { unsafeToBackupBytes } from './tiangong-home.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
@@ -382,22 +383,7 @@ export function optimizeFtsTable(db, table = FTS_TABLE) {
   }
 }
 
-/** 从叶子到祖先逐级核对，拒绝链接与硬链接，SQLite 打开前连同伴随文件核对。 */
-export function requirePlainPath(path, { directory = false, optional = false } = {}) {
-  const target = resolve(path);
-  const chain = [];
-  for (let p = target; dirname(p) !== p; p = dirname(p)) chain.push(p);
-  for (const p of chain.reverse()) {
-    const st = lstatSync(p, { throwIfNoEntry: false });
-    if (optional && !st) return undefined;
-    const dir = p !== target || directory;
-    if (!st || st.isSymbolicLink() || (dir ? !st.isDirectory() : !st.isFile() || st.nlink !== 1)) {
-      throw new Error('文件或目录不可安全访问');
-    }
-    if (p === target) return st;
-  }
-  throw new Error('不处理文件系统根目录');
-}
+export { requirePlainPath };
 
 export function checkDatabasePaths(dbPath, { optional = false } = {}) {
   const main = requirePlainPath(dbPath, { optional });

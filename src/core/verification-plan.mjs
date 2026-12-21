@@ -1,7 +1,14 @@
 // 只读选测建议，不加载项目配置、执行构建或把建议当成验收证据。
 import { closeSync, constants, fstatSync, opendirSync, openSync, readSync } from 'node:fs';
 import { isAbsolute, join, posix } from 'node:path';
-import { requirePlainPath } from './secret-scan.mjs';
+import { requirePlainPath } from './plain-path.mjs';
+import {
+  TEST_CASE_SPLIT_RE,
+  TEST_CONSTRUCTION_RULES,
+  TEST_SPECIAL_RULES,
+  isTestFile
+} from './test-rules.mjs';
+import { loadTestTiers, matchTestTiersForPaths } from './test-tiers.mjs';
 
 const LEVELS = [
   ['语法、静态检查与局部编译', 5000], ['影响单测', 30000], ['模块集成与契约', 120000],
@@ -66,29 +73,17 @@ function source(path, remaining) {
   } finally { closeSync(fd); }
 }
 
-function isTest(file, text) {
-  if (CS.test(file)) return /(?:Tests?|Specs?|Benchmarks?)\.cs$/i.test(file) ||
-    /\[\s*(?:\w+\.)*(?:Fact|Theory|Test|TestCase|TestMethod|DataTestMethod|TestCaseSource|Benchmark)(?:Attribute)?\b/.test(text);
-  return /(?:[._-](?:test|spec|bench|e2e)|^(?:test|spec))\.[cm]?[jt]sx?$/i.test(file) ||
-    /(?:^|\/)__tests__\//.test(file) || (/(?:^|\/)tests?\//i.test(file) && /(?:^|\n)\s*(?:test|it|describe)\s*\(/.test(text));
-}
+export {
+  isTestFile,
+  TEST_SPECIAL_RULES,
+  TEST_CONSTRUCTION_RULES,
+  TEST_CASE_SPLIT_RE
+};
 
-// 各专项独立触发，避免一次性能变更把无关的灾备和迁移都塞进首轮。
-const SPECIAL = {
-  'large-data': /大数据|海量|百万|大批量|(?:full|baseline|dataset|import|export)[_ -]?[1-9](?:_?\d){4,}(?!\d)|large[._ -]?(?:data|volume|batch)|big[._ -]?data|million|(?:\b(?:count|size|length|rows|limit|batchSize)\s*[:=]|\bRange\(\s*\d+\s*,|\b(?:Array|Repeat)\(|\b\w+\s*<=?)\s*[1-9](?:_?\d){4,}\b/i,
-  performance: /性能|压测|吞吐|benchmark|load[._ -]?test|stress(?:test|\b)|throughput|performance(?:test|spec|\b(?!\.now))|(?:^|[./_-])perf(?:test|[./_-])|\bStopwatch\.(?:StartNew|GetTimestamp)/i,
-  disaster: /灾备|容灾|故障转移|备份恢复|disaster|fail[._ -]?over|backup|restore(?:database|from|test)|chaos(?:test|\b)/i,
-  migration: /迁移|migrat(?:e|ion)|schema[._ -]?upgrade|\bALTER\s+TABLE\b/i
-};
-const RULES = {
-  ...SPECIAL,
-  serial: /串行|(?:^|[^a-z])serial(?:tests?|collection|\b)|(?:NonParallelizable|DoNotParallelize|DisableParallelization|DisableTestParallelization)|concurrency\s*:\s*(?:false|1\b)/i,
-  database: /数据库|(?:sql(?:ite|server|sugar|connection|client)|DbContext|DbConnection|DatabaseSync|UseInMemoryDatabase|EntityFramework|postgres|mysql|mongodb|redis|database|(?:^|[./_"'-])db(?:tests?|[./_"'-]))/i,
-  integration: /集成|契约|integration|contract|WebApplicationFactory|TestServer|HttpClient/i,
-  'cross-module': /跨模块|端到端|e2e|end[._ -]?to[._ -]?end|playwright|testcontainers|child_process|Process\.Start|docker|cross[._ -]?module/i,
-  slow: /慢测|\b(?:sleep|delay|setTimeout|setInterval|waitFor\w*|SpinUntil|pollUntil)\s*\(|TimeSpan\.From(?:Seconds|Minutes)|(?:^|[./_-])slow(?:test|[./_-])/i
-};
-const CASE = /\[\s*(?:\w+\.)*(?:Fact|Theory|Test|TestCase|TestMethod|DataTestMethod|Benchmark)\b|\b(?:test|it)(?:\.\w+)?\s*\(/g;
+const SPECIAL = TEST_SPECIAL_RULES;
+const RULES = TEST_CONSTRUCTION_RULES;
+const CASE = TEST_CASE_SPLIT_RE;
+const isTest = isTestFile;
 
 function classify(file, text, durationMs) {
   const risks = new Set();
@@ -295,8 +290,29 @@ export function planVerification({ workspaceRoot, paths, history = [] } = {}) {
     remaining -= estimate(file);
   }
   const first = new Set(firstRound);
+  const loadedContract = loadTestTiers(workspaceRoot);
+  let tiersContract = null;
+  let tiersContractError = null;
+  if (loadedContract.exists && loadedContract.valid && loadedContract.config) {
+    const matched = matchTestTiersForPaths(loadedContract.config, [...changes]);
+    tiersContract = {
+      rel: loadedContract.rel,
+      source: loadedContract.source,
+      t0: loadedContract.config.tiers.t0,
+      t1: loadedContract.config.tiers.t1,
+      matchedT0Domains: matched.t0Domains,
+      matchedT1Domains: matched.t1Domains,
+      t2Triggered: matched.t2Triggered,
+      harness: loadedContract.config.harness,
+      budgets: loadedContract.config.budgets
+    };
+  } else if (loadedContract.exists && !loadedContract.valid) {
+    tiersContractError = { rel: loadedContract.rel, error: loadedContract.error || '格式无效' };
+  }
   return {
     levels, impacted, fallback, incomplete, reasons: [...reasons], firstRound,
-    requiredLater: impacted.filter(file => !first.has(file)), specialties, tests: [...tests.values()]
+    requiredLater: impacted.filter(file => !first.has(file)), specialties, tests: [...tests.values()],
+    ...(tiersContract ? { tiersContract } : {}),
+    ...(tiersContractError ? { tiersContractError } : {})
   };
 }

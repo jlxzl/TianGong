@@ -32,6 +32,7 @@ export const DEPLOY_FILES = Object.freeze([
   'skills/review/SKILL.md',
   'skills/sculta-3d/SKILL.md',
   'skills/swarm-playbook/SKILL.md',
+  'skills/test-craft/SKILL.md',
   'skills/ui-craft/SKILL.md',
   'skills/ui-craft/references/lexicon.md',
   'skills/evolve/SKILL.md',

@@ -28,7 +28,7 @@ disable-slash-command: true
 ### 2. v3 工程蓝图结构（`.tiangong/swarm-blueprint.json`）
 - **阶段组织交付，依赖决定开工**：保留 `phases` / `waves` 作为交付里程碑与汇报分组，但调度器按全图显式依赖求值，**允许不同阶段、不同波次的独立切片同时并行**，不等无关慢线。
 - **关键切片字段**：
-  - `kind`：`freeze`（契约/基线冻结切片；涉前端改版时同步锁定项目设计真相源 `.tiangong/design-system.md` / `DESIGN.md` 与 `skills/ui-craft/SKILL.md` 场景 Preset）| `implementation`（默认）| `integration`（合流/集成）| `verification`（专项验证）；
+  - `kind`：`freeze`（契约/基线冻结切片；涉前端改版时同步锁定项目设计真相源 `.tiangong/design-system.md` / `DESIGN.md` 与 `skills/ui-craft/SKILL.md` 场景 Preset；涉测试分层或重型仓库时同步锁定项目测试契约 `docs/test-tiers.json` 与 `skills/test-craft/SKILL.md` 档位命令）| `implementation`（默认）| `integration`（合流/集成）| `verification`（专项验证）；
   - `tier`：未指定时用 `auto`，初始化按结构风险与本项目已验收记录解析为 L1/L2，按批准结果和实时角色配表显式传模型；用户指定 L1/L2 则保留，绝不把 `auto` 当作模型名。
   - `owner`：Swarm / Hybrid 编排下须满足 AG 宿主成员名约束（1–24 字符 ASCII 字母/数字/连字符/下划线，以字母或数字开头，推荐全小写——含大写字母体检告警；禁止 `coordinator` / `coordinator-*` / `all` / 系统与审查保留名），初始化、修订与授修均前置强校验；
   - `writeScopes`：互斥可写范围（同阶段内每个文件由唯一切片独占，公共装配/解决方案/配置文件严禁同时划入 Wave 0 与后续切片；跨阶段演进同一文件时后切片须显式声明 `landed:<前阶段>`；单切片写范围展开建议控制在 4–8 个文件，超过 12 个现有文件会触发胖切片拆分告警）；
@@ -70,8 +70,8 @@ disable-slash-command: true
   - 最终按 `schedule.report` 区分已交回、已验收、阶段终审、验证与落地；有缺口时核对 `check-acceptance` 的原始结果与处置。不以效率指标或提交推断成功。
   - 旧图若仅查询状态，先用 `status --compact` 查全图缺项。交回全部写权、释放资源并 `pause` 后，以 `{"base":"当前批准指纹","reason":"替换无效机检","changes":[{"sliceId":"S1","verifyCmd":"npm test"}]}` 同批列全尚未验收的无效命令，使用各片真实可运行的验证入口。只预演 `revise --dry-run --file <修订文件>`，展示差异与签名；当前持棒根用户单独输入“批准调度修订 完整摘要”后按原文件应用，仍保持暂停。`resume` 后已交回目标重新执行 `in_review` 取新快照再派审，不重派实施，不替用户批准。
 - **验证预算与复用**（测试层级与模型档位无关）：
-  - 规划前用 `blueprint-cli test-plan --paths <拟改路径> --compact` 核对存量慢测和混合套件。L0 静态检查、L1 直接单测先反馈，L2 模块与契约检查交片，L3 合流回归、L4 发布全量、L5 大样本/性能/迁移/灾备专项分开。首轮含构建目标 30 秒，未覆盖项目必须列出并补齐；禁止用抽测、卫生检查或空成功代替业务验收。
-  - 纯本地、可复现的隔离测试才可在新蓝图顶层申请 `verification`，示例 `[{"command":"npm test","level":"L2","isolated":true,"expectedTests":42,"reads":["src/**","test/**","package.json"],"resources":["build:dist"],"environmentFiles":["package-lock.json"]}]`。用实际预期数，列全依赖和环境文件。先展示并等用户批准。依赖外部服务、环境不可核实或覆盖不同，不申请复用。重叠的业务断言应由同一批准入口输出完整测试统计和业务报告，不拆成多个重复跑全套的包装命令。
+  - 规划前先查项目 `docs/test-tiers.json`（若有）并用 `blueprint-cli test-plan --paths <拟改路径> --compact` 核对存量慢测和混合套件。遵循 `skills/test-craft/SKILL.md`：实施与返修工程师日常及切片 `verifyCmd` 只跑 T0（<=30 秒定向单测），阶段合流 `land.regressionCmd` 按本阶段受影响域仅跑 1 次 T1（未改后端的阶段禁挂后端全量），大数据/压测/迁移/全栈等 T2 专项分开；同阶段若复用同一测试集必须保持命令字面完全一致，中途收紧测试策略须暂停修订并立即在公告板广播在途成员覆盖旧指令。禁止用抽测、卫生检查或空成功代替业务验收。
+  - 纯本地、可复现的隔离测试才可在新蓝图顶层申请 `verification`，示例 `[{"command":"npm test","level":"L2","isolated":true,"expectedTests":42,"reads":["src/**","test/**","package.json"],"resources":["build:dist"],"environmentFiles":["package-lock.json"]}]`。用实际预期数，列全依赖和环境文件（`verificationStamp` 按 `reads` 局部快照计算，无关领域改动不误废已过回执）。先展示并等用户批准。依赖外部服务、环境不可核实或覆盖不同，不申请复用。重叠的业务断言应由同一批准入口输出完整测试统计和业务报告，不拆成多个重复跑全套的包装命令。
   - 执行时显式给出工作区根绝对 `Cwd` 或批量工具的 `cwd`。先 `check-acceptance --slice <编号>` 或 `check-acceptance --phase <编号>`，核实 `reusedFrom` / `reused`，不借自检。`status` 的 `schedule.tests` 为计时观察；静默先查 `manage_task`，无终态不重复启动。独占资源或读写交叉时只做只读复核、规划，不能在同一工作树并发构建。用 `test-report --file <相对报告>` 查跳过、取消和慢项；它不能签发验收。
 - **切片流转与局部快照**：
   - 上游契约和只读输入核版本，不是下游写入责任。临时脚本不提供业务写入证明；使用原生编辑工具记录写入。仓外辅助脚本须路径明确、同成员创建执行并清理，不能借临时目录越界。

@@ -3,7 +3,7 @@
   天工（TianGong Guard）OpenAI Codex 桌面端一键幂等安装、更新与卸载脚本
 .DESCRIPTION
   1. 将自包含运行时（codex-hook.mjs + 3 个静态/选测 CLI）部署到 ~/.tiangong/adapters/codex/
-  2. 将 tiangong-ui-craft 与 tiangong-review 技能部署到 ~/.codex/skills/
+  2. 将 tiangong-ui-craft、tiangong-review 与 tiangong-test-craft 技能部署到 ~/.codex/skills/
   3. 幂等更新 ~/.codex/AGENTS.md 托管块（保留用户原有内容，首次修改前自动备份）
   4. 幂等合并 5 类天工钩子进 ~/.codex/hooks.json（保留用户其他钩子，JSON 严格无 BOM）
   - 支持 -Uninstall 干净移除所有天工条目与文件，不伤用户其他配置。
@@ -190,7 +190,7 @@ function Merge-CodexHooksJson([string]$FilePath, [string]$TemplatePath, [string]
 if ($Uninstall) {
   Update-AgentsManagedBlock $AgentsMdPath '' $true
   Merge-CodexHooksJson $HooksJsonPath '' '' $true
-  foreach ($skillName in @('tiangong-ui-craft', 'tiangong-review')) {
+  foreach ($skillName in @('tiangong-ui-craft', 'tiangong-review', 'tiangong-test-craft')) {
     $p = Join-Path $SkillsRoot $skillName
     if (Test-Path $p) { Remove-Item -LiteralPath $p -Recurse -Force }
   }
@@ -227,7 +227,7 @@ Copy-Item -LiteralPath (Join-Path $SourceBundleDir 'manifest.json') -Destination
 # 2. 部署跨宿主技能至 ~/.codex/skills/（并替换自定义运行时路径）
 $runtimePosix = ($RuntimeDir -replace '\\', '/')
 New-Item -ItemType Directory -Force -Path $SkillsRoot | Out-Null
-foreach ($skillName in @('tiangong-ui-craft', 'tiangong-review')) {
+foreach ($skillName in @('tiangong-ui-craft', 'tiangong-review', 'tiangong-test-craft')) {
   $dstSkill = Join-Path $SkillsRoot $skillName
   Copy-DirectoryClean (Join-Path $SourceBundleDir "skills\$skillName") $dstSkill
   $skillMd = Join-Path $dstSkill 'SKILL.md'
@@ -247,7 +247,7 @@ Merge-CodexHooksJson $HooksJsonPath (Join-Path $SourceBundleDir 'hooks-template.
 
 Write-Host "[tiangong-codex] 安装完成（v$($manifest.version)）："
 Write-Host "  - 运行时与 CLI：$RuntimeDir"
-Write-Host "  - 技能目录：$SkillsRoot\tiangong-ui-craft, tiangong-review"
+Write-Host "  - 技能目录：$SkillsRoot\tiangong-ui-craft, tiangong-review, tiangong-test-craft"
 Write-Host "  - 全局约束托管块：$AgentsMdPath"
 Write-Host "  - 钩子配置：$HooksJsonPath"
 Write-Host '[tiangong-codex] 提示：请重启 Codex 桌面端或开启新会话；若首次弹窗提示信任新钩子，同意信任 tiangong-guard 一次即可永久生效。'

@@ -1,7 +1,7 @@
 /**
  * 天工（TianGong）跨宿主桌面端单源构建脚本
  *
- * 从同一份核心源码、规则源（rules/portable-core.md）与技能源（skills/ui-craft、skills/review）
+ * 从同一份核心源码、规则源（rules/portable-core.md）与技能源（skills/ui-craft、skills/review、skills/test-craft）
  * 编译产出零第三方依赖的独立桌面端目标产物，不修改任何 AG 既有构建产物与缓存敏感项：
  *   1. dist/targets/claude-plugin/  — Claude 桌面端（内置 Claude Code 2.1.x）标准插件包
  *   2. dist/targets/codex-bundle/   — OpenAI Codex 桌面端安装包（规则托管块 + 技能 + 钩子 + 运行时 CLI）
@@ -47,6 +47,24 @@ function writeUtf8(filePath, content) {
 
 function writeJson(filePath, obj) {
   writeUtf8(filePath, JSON.stringify(obj, null, 2) + '\n');
+}
+
+/**
+ * 从 skills/test-craft/SKILL.md 单源编译宿主版 Test Craft 技能（剥离 AG 专属蓝图字段）
+ */
+export function compileTestCraftSkill(rawText, host) {
+  let out = String(rawText || '');
+  out = out.replaceAll('dist/blueprint-cli.mjs', 'dist/verification-cli.mjs');
+  out = out.replace(/（多成员编排下由 `freeze` 切片冻结并登记至蓝图 `charterFiles` \/ `readingPlan`）/g, '（团队共享并纳入版本控制）');
+  out = out.replace(/、切片级 `verifyCmd`/g, '');
+  out = out.replace(/阶段合流 `land\.regressionCmd`、/g, '阶段合流、');
+  out = out.replace(/或挂到多切片 `verifyCmd`/g, '');
+  out = out.replace(/同一阶段内 `verifyCmd`、`verify\.entryPoints`、`requirements\[\]\.command` 与 `land\.regressionCmd` 若指向同一测试集，必须保持字面命令完全一致（或切片降级为 T0、阶段关门跑 1 次 T1），杜绝因字面差异无法复用回执而重复空跑/g, '同一变更在同一快照下不应反复用不同参数包装运行同一套重型全量测试，应保持命令口径一致并在合流关门统一跑 1 次 T1');
+  if (host === 'codex') {
+    out = out.replace(/^name:\s*test-craft\s*$/m, 'name: tiangong-test-craft');
+    out = out.replaceAll('<PLUGIN_ROOT>', '~/.tiangong/adapters/codex');
+  }
+  return out;
 }
 
 /**
@@ -362,6 +380,7 @@ export async function buildAllTargets(options = {}) {
   const uiCraftRaw = readFileSync(join(rootDir, 'skills', 'ui-craft', 'SKILL.md'), 'utf8').replace(/^\uFEFF/, '');
   const lexiconSrc = join(rootDir, 'skills', 'ui-craft', 'references', 'lexicon.md');
   const reviewRaw = readFileSync(join(rootDir, 'skills', 'review', 'SKILL.md'), 'utf8').replace(/^\uFEFF/, '');
+  const testCraftRaw = readFileSync(join(rootDir, 'skills', 'test-craft', 'SKILL.md'), 'utf8').replace(/^\uFEFF/, '');
 
   // === 1. 构建 Claude 桌面端插件产物 ===
   writeJson(join(targetClaudeOut, '.claude-plugin', 'plugin.json'), {
@@ -379,6 +398,7 @@ export async function buildAllTargets(options = {}) {
   ensureDir(join(targetClaudeOut, 'skills', 'ui-craft', 'references'));
   copyFileSync(lexiconSrc, join(targetClaudeOut, 'skills', 'ui-craft', 'references', 'lexicon.md'));
   writeUtf8(join(targetClaudeOut, 'skills', 'review', 'SKILL.md'), compileReviewSkill(reviewRaw, 'claude'));
+  writeUtf8(join(targetClaudeOut, 'skills', 'test-craft', 'SKILL.md'), compileTestCraftSkill(testCraftRaw, 'claude'));
 
   // === 2. 构建 Codex 桌面端安装包产物 ===
   const codexAgentsBlock = [
@@ -399,6 +419,7 @@ export async function buildAllTargets(options = {}) {
   ensureDir(join(targetCodexOut, 'skills', 'tiangong-ui-craft', 'references'));
   copyFileSync(lexiconSrc, join(targetCodexOut, 'skills', 'tiangong-ui-craft', 'references', 'lexicon.md'));
   writeUtf8(join(targetCodexOut, 'skills', 'tiangong-review', 'SKILL.md'), compileReviewSkill(reviewRaw, 'codex'));
+  writeUtf8(join(targetCodexOut, 'skills', 'tiangong-test-craft', 'SKILL.md'), compileTestCraftSkill(testCraftRaw, 'codex'));
 
   // === 3. 打包自包含运行时入口与 3 个零依赖静态/选测 CLI ===
   await bundleNodeEsm(

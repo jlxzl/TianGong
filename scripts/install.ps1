@@ -32,6 +32,7 @@ $files = @(
     @('skills\review\SKILL.md', 'skills\review\SKILL.md'),
     @('skills\sculta-3d\SKILL.md', 'skills\sculta-3d\SKILL.md'),
     @('skills\swarm-playbook\SKILL.md', 'skills\swarm-playbook\SKILL.md'),
+    @('skills\test-craft\SKILL.md', 'skills\test-craft\SKILL.md'),
     @('skills\ui-craft\SKILL.md', 'skills\ui-craft\SKILL.md'),
     @('skills\ui-craft\references\lexicon.md', 'skills\ui-craft\references\lexicon.md'),
     @('skills\evolve\SKILL.md', 'skills\evolve\SKILL.md'),
@@ -73,6 +74,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\relay') 
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\review') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\sculta-3d') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\swarm-playbook') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\test-craft') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\ui-craft') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\ui-craft\references') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\evolve') | Out-Null
