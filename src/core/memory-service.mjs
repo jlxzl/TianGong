@@ -45,6 +45,7 @@ import {
   rebuildMemoryIndex,
   recordMemoryEvents,
   recordWorkspaceMeta,
+  refreshMemoryFtsInTx,
   searchMemories,
   upsertNormalizedMemoryInTx,
   writeMemoryHealthInTx,
@@ -2444,4 +2445,475 @@ export function scanMemoryFileSecrets(ctx = {}) {
     result.files.push({ file, count: scan.count, labels: scan.labels });
   }, { readOnly: true });
   return { ...result, clean: result.ok && result.total === 0 };
+}
+
+const WORKSPACE_HASH_HEX_RE = /^[0-9a-f]{16}$/i;
+
+function resolveWorkspaceRef(raw, { requireExists = false, label = '--from' } = {}) {
+  const text = String(raw ?? '').trim();
+  if (!text) return fail('INVALID_WORKSPACE', `缺少必需参数：${label}`);
+  if (WORKSPACE_HASH_HEX_RE.test(text)) {
+    if (requireExists) return fail('INVALID_WORKSPACE', `${label} 必须为现存工作区绝对路径`);
+    return { ok: true, wsHash: text.toLowerCase(), workspaceRoot: '' };
+  }
+  if (unsafeMemoryPath(text)) return fail('UNSAFE_PATH', `${label} 路径含疑似凭据或不可安全访问，已取消操作`);
+  try {
+    const normRoot = normalizeWorkspaceRoot(text, { collapseWorktree: true, requireExists });
+    if (unsafeMemoryPath(normRoot)) return fail('UNSAFE_PATH', `${label} 路径含疑似凭据或不可安全访问，已取消操作`);
+    const wsHash = computeWorkspaceHash(normRoot, { requireExists: false });
+    return { ok: true, wsHash, workspaceRoot: normRoot };
+  } catch (err) {
+    return fail('INVALID_WORKSPACE', `${label} 工作区路径无效：${err?.message || '无法解析'}`);
+  }
+}
+
+function readActiveRulePatchMemoryIdsInTx(db) {
+  const ids = new Set();
+  const hasTable = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rule_patch_jobs'").get();
+  if (!hasTable) return ids;
+  const rows = db.prepare(`
+    SELECT DISTINCT CAST(json_extract(plan_json, '$.memoryId') AS INTEGER) AS mid
+    FROM rule_patch_jobs
+    WHERE status IN ('queued', 'applied', 'undo_queued', 'rollback_queued', 'conflict', 'undo_conflict')
+      AND json_valid(plan_json)
+  `).all();
+  for (const row of rows) {
+    const mid = Number(row?.mid);
+    if (Number.isSafeInteger(mid) && mid > 0) ids.add(mid);
+  }
+  return ids;
+}
+
+function pickMigratedTitleInTx(db, { workspaceHash, baseTitle, externalRef = '', fromHash = '', reservedKeys = null }) {
+  const shortTag = String(fromHash || '').slice(0, 8) || 'old';
+  const base = String(baseTitle || '').trim();
+  const makeTitle = (suffix) => {
+    const maxBase = Math.max(8, 120 - suffix.length);
+    return `${Array.from(base).slice(0, maxBase).join('')}${suffix}`;
+  };
+  const isTaken = (title) => {
+    const key = `${String(externalRef || '')}\0${title.toLowerCase()}`;
+    return Boolean(reservedKeys?.has(key)) ||
+      Boolean(findMemoryUniqueKeyOwnerInTx(db, { workspaceHash, scope: 'project_private', title, externalRef }));
+  };
+  let candidate = makeTitle(`（迁移自 ${shortTag}）`);
+  let seq = 2;
+  while (isTaken(candidate)) {
+    candidate = makeTitle(`（迁移自 ${shortTag} #${seq}）`);
+    seq += 1;
+    if (seq > 100) return '';
+  }
+  return candidate;
+}
+
+/**
+ * 按需将旧工作区（已删目录/改名目录，可用路径或 16 位哈希指定）的普通项目私有记忆迁入目标现存工作区。
+ * - 跳过活跃规则补丁与硬档守卫（T3/T4），避免破坏已签发的命令守卫凭据与常驻规则绑定；
+ * - 保持文件层（~/.tiangong/memory/projects/）、DB（project_memories / memories_fts）、
+ *   修订/事件审计与双端 MEMORY.md + memory-index.json 完全一致。
+ */
+export function migrateWorkspaceMemories({
+  fromWorkspace,
+  toWorkspaceRoot,
+  dryRun = false,
+  onConflict = 'skip',
+  reason = ''
+} = {}, ctx = {}) {
+  const fromRef = resolveWorkspaceRef(fromWorkspace, { requireExists: false, label: '--from' });
+  if (!fromRef.ok) return fromRef;
+  const toRef = resolveWorkspaceRef(toWorkspaceRoot, { requireExists: true, label: '--to' });
+  if (!toRef.ok) return toRef;
+  if (fromRef.wsHash === toRef.wsHash) {
+    return fail('SAME_WORKSPACE', '来源工作区与目标工作区哈希相同，无需迁移');
+  }
+  const conflictMode = String(onConflict || 'skip').trim().toLowerCase();
+  if (conflictMode !== 'skip' && conflictMode !== 'rename') {
+    return fail('INVALID_ARGUMENT', '--on-conflict 仅允许 skip 或 rename');
+  }
+
+  const nowMs = nowOf(ctx.now);
+  const tiangongHome = homeOf(ctx);
+  const cleanReason = String(reason || '').trim() || `CLI 工作区迁移：${fromRef.wsHash} -> ${toRef.wsHash}`;
+  const isDryRun = dryRun === true;
+
+  if (isDryRun) {
+    let db = null;
+    try {
+      db = openEvolutionDb({ dataDir: ctx.dataDir, readOnly: true });
+      if (!db) {
+        return {
+          ok: true, dryRun: true, fromWorkspaceHash: fromRef.wsHash, toWorkspaceHash: toRef.wsHash,
+          toWorkspaceRoot: toRef.workspaceRoot, migrated: [], skipped: [], counts: { migrated: 0, skipped: 0 }
+        };
+      }
+      const blockedPatchIds = readActiveRulePatchMemoryIdsInTx(db);
+      const rows = db.prepare(`
+        SELECT id, title, external_ref, tier, status, file_path
+        FROM project_memories
+        WHERE workspace_hash = ? AND scope = 'project_private' AND source_type = 'native'
+          AND status IN ('active', 'stale')
+        ORDER BY id ASC
+      `).all(fromRef.wsHash);
+      const migrated = [];
+      const skipped = [];
+      const reservedKeys = new Set();
+      for (const r of rows) {
+        const id = Number(r.id);
+        if (blockedPatchIds.has(id)) {
+          skipped.push({ id, title: r.title, tier: r.tier, reason: 'active_rule_patch' });
+          continue;
+        }
+        if (isHardTier(r.tier)) {
+          skipped.push({ id, title: r.title, tier: r.tier, reason: 'hard_tier_guard' });
+          continue;
+        }
+        const extRef = String(r.external_ref || '');
+        const rawKey = `${extRef}\0${String(r.title || '').toLowerCase()}`;
+        const conflict = reservedKeys.has(rawKey)
+          ? { id: 0 }
+          : findMemoryUniqueKeyOwnerInTx(db, {
+            workspaceHash: toRef.wsHash,
+            scope: 'project_private',
+            title: r.title,
+            externalRef: extRef
+          });
+        if (conflict) {
+          if (conflictMode === 'skip') {
+            skipped.push({ id, title: r.title, reason: 'title_conflict', ...(conflict.id ? { conflictMemoryId: conflict.id } : {}) });
+            continue;
+          }
+          const renamed = pickMigratedTitleInTx(db, {
+            workspaceHash: toRef.wsHash,
+            baseTitle: r.title,
+            externalRef: extRef,
+            fromHash: fromRef.wsHash,
+            reservedKeys
+          });
+          if (!renamed) {
+            skipped.push({ id, title: r.title, reason: 'title_conflict', ...(conflict.id ? { conflictMemoryId: conflict.id } : {}) });
+            continue;
+          }
+          reservedKeys.add(`${extRef}\0${renamed.toLowerCase()}`);
+          migrated.push({ id, title: r.title, newTitle: renamed, renamed: true, tier: r.tier });
+          continue;
+        }
+        reservedKeys.add(rawKey);
+        migrated.push({ id, title: r.title, newTitle: r.title, renamed: false, tier: r.tier });
+      }
+      return {
+        ok: true,
+        dryRun: true,
+        fromWorkspaceHash: fromRef.wsHash,
+        toWorkspaceHash: toRef.wsHash,
+        toWorkspaceRoot: toRef.workspaceRoot,
+        migrated,
+        skipped,
+        counts: { migrated: migrated.length, skipped: skipped.length }
+      };
+    } catch (err) {
+      return fail('MIGRATE_PREVIEW_FAILED', String(err?.message || '预览迁移失败'));
+    } finally {
+      try { db?.close(); } catch { /* noop */ }
+    }
+  }
+
+  const outcome = withMemoryTransaction((db, defer) => {
+    const blockedPatchIds = readActiveRulePatchMemoryIdsInTx(db);
+    const rows = db.prepare(`
+      SELECT id, title, external_ref, tier, status, file_path
+      FROM project_memories
+      WHERE workspace_hash = ? AND scope = 'project_private' AND source_type = 'native'
+        AND status IN ('active', 'stale')
+      ORDER BY id ASC
+    `).all(fromRef.wsHash);
+    const migrated = [];
+    const skipped = [];
+    const oldFilesToRemove = [];
+    const unremovedOldFiles = [];
+
+    for (const r of rows) {
+      const id = Number(r.id);
+      if (blockedPatchIds.has(id)) {
+        skipped.push({ id, title: r.title, tier: r.tier, reason: 'active_rule_patch' });
+        continue;
+      }
+      if (isHardTier(r.tier)) {
+        skipped.push({ id, title: r.title, tier: r.tier, reason: 'hard_tier_guard' });
+        continue;
+      }
+      let nextTitle = String(r.title || '');
+      let renamed = false;
+      const conflict = findMemoryUniqueKeyOwnerInTx(db, {
+        workspaceHash: toRef.wsHash,
+        scope: 'project_private',
+        title: nextTitle,
+        externalRef: String(r.external_ref || '')
+      });
+      if (conflict) {
+        if (conflictMode === 'skip') {
+          skipped.push({ id, title: nextTitle, reason: 'title_conflict', conflictMemoryId: conflict.id });
+          continue;
+        }
+        const candidateTitle = pickMigratedTitleInTx(db, {
+          workspaceHash: toRef.wsHash,
+          baseTitle: nextTitle,
+          externalRef: String(r.external_ref || ''),
+          fromHash: fromRef.wsHash
+        });
+        if (!candidateTitle) {
+          skipped.push({ id, title: nextTitle, reason: 'title_conflict', conflictMemoryId: conflict.id });
+          continue;
+        }
+        nextTitle = candidateTitle;
+        renamed = true;
+      }
+
+      const before = readMemorySnapshotInTx(db, id);
+      if (!before) continue;
+      const oldFilePath = before.filePath || '';
+      const oldFileExists = Boolean(oldFilePath && existsSync(oldFilePath));
+      const oldFileHash = oldFileExists ? hashMemoryFileBytes(oldFilePath) : '';
+
+      db.prepare("UPDATE project_memories SET workspace_hash = ?, title = ?, file_path = '', content_hash = '', updated_ms = ? WHERE id = ?")
+        .run(toRef.wsHash, nextTitle, nowMs, id);
+      refreshMemoryFtsInTx(db, id);
+
+      const after = persistMemoryFileInTx(db, id, {
+        tiangongHome,
+        workspaceRoot: toRef.workspaceRoot,
+        defer
+      });
+      const revisionId = insertMemoryRevisionInTx(db, {
+        memoryId: id,
+        action: 'workspace_migrate',
+        actor: 'cli',
+        reason: cleanReason,
+        before,
+        after,
+        evidence: {
+          source: 'workspace_migrate',
+          fromWorkspaceHash: fromRef.wsHash,
+          toWorkspaceHash: toRef.wsHash
+        },
+        now: nowMs
+      });
+      insertMemoryEventInTx(db, {
+        memoryId: id,
+        eventType: 'migrated',
+        workspaceHash: toRef.wsHash,
+        channel: 'cli',
+        detail: {
+          revisionId,
+          fromWorkspaceHash: fromRef.wsHash,
+          toWorkspaceHash: toRef.wsHash,
+          renamed,
+          reason: cleanReason
+        }
+      }, { now: nowMs });
+
+      const movedPathChanged = !after?.filePath || resolve(oldFilePath) !== resolve(after.filePath);
+      if (oldFileExists && movedPathChanged) {
+        if (oldFileHash) {
+          oldFilesToRemove.push({ memoryId: id, filePath: oldFilePath, contentHash: oldFileHash });
+        } else {
+          unremovedOldFiles.push({ memoryId: id, filePath: oldFilePath, reason: 'unreadable_or_oversize' });
+        }
+      }
+      migrated.push({
+        id,
+        title: before.title,
+        newTitle: after.title,
+        renamed,
+        filePath: after.filePath,
+        revisionId
+      });
+    }
+
+    return { migrated, skipped, oldFilesToRemove, unremovedOldFiles };
+  }, { dataDir: ctx.dataDir, skipIfLocked: ctx.skipIfLocked !== false, now: nowMs });
+
+  if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+  if (outcome.value?.ok === false) return outcome.value;
+  const res = outcome.value;
+  for (const item of res.oldFilesToRemove) {
+    removeMemoryFileOrQueue(item.filePath, {
+      memoryId: item.memoryId,
+      tiangongHome,
+      now: nowMs,
+      contentHash: item.contentHash
+    });
+  }
+  if (res.migrated.length > 0) {
+    recordWorkspaceMeta(toRef.wsHash, { workspaceRoot: toRef.workspaceRoot, dataDir: ctx.dataDir, now: nowMs });
+    refreshAfterWrite({ scope: 'project_private', workspaceHash: fromRef.wsHash }, ctx);
+    refreshAfterWrite({ scope: 'project_private', workspaceHash: toRef.wsHash }, ctx);
+  }
+
+  return {
+    ok: true,
+    dryRun: false,
+    fromWorkspaceHash: fromRef.wsHash,
+    toWorkspaceHash: toRef.wsHash,
+    toWorkspaceRoot: toRef.workspaceRoot,
+    migrated: res.migrated,
+    skipped: res.skipped,
+    ...(res.unremovedOldFiles.length > 0 ? { unremovedOldFiles: res.unremovedOldFiles } : {}),
+    counts: { migrated: res.migrated.length, skipped: res.skipped.length }
+  };
+}
+
+/**
+ * 按需归档废弃旧工作区的全部普通项目私有记忆（支持路径或 16 位哈希；跳过硬档 T3/T4 与活跃规则补丁，避免破坏常驻守卫）。
+ */
+export function archiveWorkspaceMemories({
+  fromWorkspace,
+  dryRun = false,
+  reason = ''
+} = {}, ctx = {}) {
+  const fromRef = resolveWorkspaceRef(fromWorkspace, { requireExists: false, label: '--from' });
+  if (!fromRef.ok) return fromRef;
+  const nowMs = nowOf(ctx.now);
+  const tiangongHome = homeOf(ctx);
+  const cleanReason = String(reason || '').trim() || `CLI 归档废弃工作区记忆：${fromRef.wsHash}`;
+  const isDryRun = dryRun === true;
+
+  if (isDryRun) {
+    let db = null;
+    try {
+      db = openEvolutionDb({ dataDir: ctx.dataDir, readOnly: true });
+      if (!db) {
+        return {
+          ok: true, dryRun: true, fromWorkspaceHash: fromRef.wsHash,
+          archived: [], skipped: [], counts: { archived: 0, skipped: 0 }
+        };
+      }
+      const blockedPatchIds = readActiveRulePatchMemoryIdsInTx(db);
+      const rows = db.prepare(`
+        SELECT id, title, tier, status, file_path
+        FROM project_memories
+        WHERE workspace_hash = ? AND scope = 'project_private' AND source_type = 'native'
+          AND status IN ('active', 'stale')
+        ORDER BY id ASC
+      `).all(fromRef.wsHash);
+      const archived = [];
+      const skipped = [];
+      for (const r of rows) {
+        const id = Number(r.id);
+        if (blockedPatchIds.has(id)) {
+          skipped.push({ id, title: r.title, tier: r.tier, reason: 'active_rule_patch' });
+          continue;
+        }
+        if (isHardTier(r.tier)) {
+          skipped.push({ id, title: r.title, tier: r.tier, reason: 'hard_tier_guard' });
+          continue;
+        }
+        archived.push({ id, title: r.title, tier: r.tier });
+      }
+      return {
+        ok: true,
+        dryRun: true,
+        fromWorkspaceHash: fromRef.wsHash,
+        archived,
+        skipped,
+        counts: { archived: archived.length, skipped: skipped.length }
+      };
+    } catch (err) {
+      return fail('ARCHIVE_PREVIEW_FAILED', String(err?.message || '预览归档失败'));
+    } finally {
+      try { db?.close(); } catch { /* noop */ }
+    }
+  }
+
+  const outcome = withEvolutionWriteTransaction((db) => {
+    const blockedPatchIds = readActiveRulePatchMemoryIdsInTx(db);
+    const rows = db.prepare(`
+      SELECT id, title, tier, status, file_path
+      FROM project_memories
+      WHERE workspace_hash = ? AND scope = 'project_private' AND source_type = 'native'
+        AND status IN ('active', 'stale')
+      ORDER BY id ASC
+    `).all(fromRef.wsHash);
+    const archived = [];
+    const skipped = [];
+    const oldFilesToRemove = [];
+    const unremovedOldFiles = [];
+
+    for (const r of rows) {
+      const id = Number(r.id);
+      if (blockedPatchIds.has(id)) {
+        skipped.push({ id, title: r.title, tier: r.tier, reason: 'active_rule_patch' });
+        continue;
+      }
+      if (isHardTier(r.tier)) {
+        skipped.push({ id, title: r.title, tier: r.tier, reason: 'hard_tier_guard' });
+        continue;
+      }
+      const before = readMemorySnapshotInTx(db, id);
+      if (!before) continue;
+      const oldFilePath = before.filePath || '';
+      const oldFileExists = Boolean(oldFilePath && existsSync(oldFilePath));
+      const oldFileHash = oldFileExists ? hashMemoryFileBytes(oldFilePath) : '';
+
+      db.prepare("UPDATE project_memories SET status = 'archived', file_path = '', content_hash = '', updated_ms = ? WHERE id = ?")
+        .run(nowMs, id);
+      refreshMemoryFtsInTx(db, id);
+      const after = readMemorySnapshotInTx(db, id);
+
+      const revisionId = insertMemoryRevisionInTx(db, {
+        memoryId: id,
+        action: 'workspace_archive',
+        actor: 'cli',
+        reason: cleanReason,
+        before,
+        after,
+        evidence: {
+          source: 'workspace_archive',
+          fromWorkspaceHash: fromRef.wsHash
+        },
+        now: nowMs
+      });
+      insertMemoryEventInTx(db, {
+        memoryId: id,
+        eventType: 'archived',
+        workspaceHash: fromRef.wsHash,
+        channel: 'cli',
+        detail: { revisionId, reason: cleanReason }
+      }, { now: nowMs });
+
+      if (oldFileExists) {
+        if (oldFileHash) {
+          oldFilesToRemove.push({ memoryId: id, filePath: oldFilePath, contentHash: oldFileHash });
+        } else {
+          unremovedOldFiles.push({ memoryId: id, filePath: oldFilePath, reason: 'unreadable_or_oversize' });
+        }
+      }
+      archived.push({ id, title: before.title, revisionId });
+    }
+
+    return { archived, skipped, oldFilesToRemove, unremovedOldFiles };
+  }, { dataDir: ctx.dataDir, skipIfLocked: ctx.skipIfLocked !== false, now: nowMs });
+
+  if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+  const res = outcome.value;
+  for (const item of res.oldFilesToRemove) {
+    removeMemoryFileOrQueue(item.filePath, {
+      memoryId: item.memoryId,
+      tiangongHome,
+      now: nowMs,
+      contentHash: item.contentHash
+    });
+  }
+  if (res.archived.length > 0) {
+    refreshAfterWrite({ scope: 'project_private', workspaceHash: fromRef.wsHash }, ctx);
+  }
+
+  return {
+    ok: true,
+    dryRun: false,
+    fromWorkspaceHash: fromRef.wsHash,
+    archived: res.archived,
+    skipped: res.skipped,
+    ...(res.unremovedOldFiles.length > 0 ? { unremovedOldFiles: res.unremovedOldFiles } : {}),
+    counts: { archived: res.archived.length, skipped: res.skipped.length }
+  };
 }

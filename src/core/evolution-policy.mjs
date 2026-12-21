@@ -35,7 +35,7 @@ const PREFIX = 'evolution_policy_v1:';
 const LIMITS = {
   projectSignals: [10, 5, 30],
   globalSignals: [10, 5, 30],
-  minEvidenceSessions: [2, 1, 4],
+  minEvidenceSessions: [2, 2, 4],
   missedSessions: [2, 2, 4],
   reminderCount: [5, 5, 10]
 };

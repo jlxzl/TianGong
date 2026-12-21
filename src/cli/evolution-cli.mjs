@@ -38,8 +38,10 @@ import {
   withExclusiveLock
 } from '../core/evolution-store.mjs';
 import {
+  archiveWorkspaceMemories,
   convertExternalMemory,
   markMemoryDuplicate,
+  migrateWorkspaceMemories,
   reconcileMemoryFiles
 } from '../core/memory-service.mjs';
 import { redactAllSecrets, scanAllSecrets } from '../core/secret-maintenance.mjs';
@@ -108,9 +110,13 @@ const VALUE_FLAGS = new Set([
   'name',
   'primary',
   'overwrite',
-  'scan'
+  'scan',
+  'from',
+  'to',
+  'on-conflict',
+  'reason'
 ]);
-const BOOL_FLAGS = new Set(['json', 'help', 'force', 'clear', 'now', 'enable', 'disable', 'yes']);
+const BOOL_FLAGS = new Set(['json', 'help', 'force', 'clear', 'now', 'enable', 'disable', 'yes', 'dry-run']);
 const MAX_PROPOSALS_FILE_BYTES = 8 * 1024 * 1024;
 
 function hasBomPrefix(buf) {
@@ -275,6 +281,10 @@ function emitUsage(writeOut) {
     '  redact-search-cache --data-dir <abs> --id <正整数> --expected-sha256 <原字段摘要> [--json]',
     '                    只清洗指定搜索文档的命令或报错字段并同步全文索引。操作前请备份，校验摘要须与原字段的 UTF-8 字节一致。',
     '  reconcile         [--data-dir <dir>] [--json]                  记忆文件与索引对账',
+    '  migrate-workspace --from <旧目录或16位哈希> --to <现存工作区abs> [--on-conflict skip|rename] [--dry-run] [--reason <说明>] [--data-dir <dir>] [--json]',
+    '                    将废弃或改名旧工作区的普通项目私有记忆迁入现存目标工作区（同步文件、索引与审计，自动跳过硬档 T3/T4 守卫与活跃规则补丁）',
+    '  archive-workspace --from <旧目录或16位哈希> [--dry-run] [--reason <说明>] [--data-dir <dir>] [--json]',
+    '                    归档废弃旧工作区的普通项目私有记忆（自动跳过硬档 T3/T4 与活跃规则补丁）',
     '  import-status     [--source claude] [--data-dir <dir>] [--json]  外部来源导入状态（已导入、已跳过、未关联、读取失败）',
     '  import-enable     [--source claude] [--workspace <abs>] [--data-dir <dir>] [--json]  开启导入并立即同步一轮',
     '  import-disable    [--source claude] [--data-dir <dir>] [--json]  关闭导入（已导入的外部记忆停止送达）',
@@ -866,6 +876,46 @@ export async function runEvolutionCli(argv = process.argv.slice(2), opts = {}) {
       const res = markMemoryDuplicate({ id, target }, { dataDir, now: nowMs, actor: 'cli' });
       emitJson(writeOut, res);
       return res.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
+    }
+
+    if (command === 'migrate-workspace') {
+      const fromWorkspace = typeof flags.from === 'string' ? flags.from.trim() : '';
+      const toWorkspaceRoot = typeof flags.to === 'string' ? flags.to.trim() : '';
+      if (!fromWorkspace || !toWorkspaceRoot) {
+        throw new Error('缺少必需参数：--from <旧目录或16位哈希> 与 --to <现存工作区abs>');
+      }
+      const dryRun = Boolean(flags['dry-run']);
+      const onConflict = typeof flags['on-conflict'] === 'string' && flags['on-conflict'].trim()
+        ? flags['on-conflict'].trim()
+        : 'skip';
+      const reason = typeof flags.reason === 'string' ? flags.reason.trim() : '';
+      const runOp = () => migrateWorkspaceMemories(
+        { fromWorkspace, toWorkspaceRoot, dryRun, onConflict, reason },
+        { dataDir, now: nowMs, skipIfLocked: false }
+      );
+      const res = dryRun
+        ? runOp()
+        : await withExclusiveLock(runOp, { dataDir, now: nowMs });
+      emitJson(writeOut, { command, ...res });
+      return res?.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
+    }
+
+    if (command === 'archive-workspace') {
+      const fromWorkspace = typeof flags.from === 'string' ? flags.from.trim() : '';
+      if (!fromWorkspace) {
+        throw new Error('缺少必需参数：--from <旧目录或16位哈希>');
+      }
+      const dryRun = Boolean(flags['dry-run']);
+      const reason = typeof flags.reason === 'string' ? flags.reason.trim() : '';
+      const runOp = () => archiveWorkspaceMemories(
+        { fromWorkspace, dryRun, reason },
+        { dataDir, now: nowMs, skipIfLocked: false }
+      );
+      const res = dryRun
+        ? runOp()
+        : await withExclusiveLock(runOp, { dataDir, now: nowMs });
+      emitJson(writeOut, { command, ...res });
+      return res?.ok ? EVOLUTION_CLI_EXIT_CODES.OK : EVOLUTION_CLI_EXIT_CODES.ERROR;
     }
 
     emitJson(writeOut, { ok: false, command, error: `未知子命令：${command}` });

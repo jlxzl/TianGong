@@ -1299,6 +1299,9 @@ export interface EvolutionInboxItem {
     state: 'ready' | 'revalidated' | 'stale' | 'superseded' | 'unavailable';
     message: string;
     route?: 'global' | 'review' | 'semantic';
+    pluginUpgradeNotice?: string;
+    discoveredPluginVersion?: string;
+    currentPluginVersion?: string;
   };
   dedupeKey: string;
   estimatedTokenTax: number | null;

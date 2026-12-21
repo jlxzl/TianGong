@@ -244,6 +244,7 @@ function preflightText(check: NonNullable<EvolutionInboxItem['preflight']>) {
 
 function batchEligible(item: EvolutionInboxItem) {
   return item.status === 'pending' && !blocked(item) && !item.commandReminders?.length && !missingSharedVersion(item) && !INDIVIDUAL_CHANGES.has(item.targetKind) && !requiresReview(item) &&
+    !hasReportGlobalScopeHint(item) &&
     item.evidence?.sourceKind !== 'review' && !(item.targetKind === 'stale_cleanup' && item.draftPayload?.action !== 'downgrade') &&
     !(item.targetKind === 'memory_update' && item.draftPayload?.action === 'forget');
 }
@@ -280,6 +281,44 @@ function getApproveButtonMeta(kind: EvolutionTargetKind, draft?: EvolutionInboxI
   }
 }
 
+export type InboxSourceLayer = 'semantic' | 'calibration' | 'fallback' | 'other';
+
+const INBOX_SOURCE_ORDER: readonly InboxSourceLayer[] = ['semantic', 'calibration', 'fallback', 'other'];
+
+const INBOX_SOURCE_META: Record<InboxSourceLayer, { label: string; tone: string }> = {
+  semantic: { label: '语义提炼', tone: 'is-accent' },
+  calibration: { label: '门禁校准', tone: 'is-warn' },
+  fallback: { label: '兜底草稿', tone: 'is-muted' },
+  other: { label: '其他来源', tone: 'is-muted' }
+};
+
+export function classifyInboxSource(item: EvolutionInboxItem): InboxSourceLayer {
+  const src = typeof item?.evidence?.source === 'string' ? item.evidence.source : '';
+  if (src === 'evolve_report' || src === 'engineering_experience') return 'semantic';
+  if (src === 'correction_fallback' || src === 'memory_intent_fallback') {
+    return 'fallback';
+  }
+  if (
+    item?.targetKind === 'tiangong_calibration' ||
+    item?.targetKind === 'tier_change' ||
+    item?.targetKind === 'stale_cleanup' ||
+    src === 'memory_health' ||
+    src === 'panel'
+  ) {
+    return 'calibration';
+  }
+  return 'other';
+}
+
+function hasReportGlobalScopeHint(item: EvolutionInboxItem): boolean {
+  return Boolean(
+    isReport(item) &&
+    item.targetKind === 'memory_private' &&
+    item.draftPayload &&
+    item.draftPayload.scopeHint === 'global'
+  );
+}
+
 function buildRecommendationInfo(
   item: EvolutionInboxItem,
   projectName: string
@@ -306,6 +345,12 @@ function buildRecommendationInfo(
         reason: rawReason
       };
     case 'memory_private':
+      if (draft.scopeHint === 'global') {
+        return {
+          summary: `推荐升格为全局记忆（发现于 ${projectLabel} · 属跨项目工具/宿主通用经验 · 仅存本机 · 不改 Git）`,
+          reason: rawReason
+        };
+      }
       return {
         summary: `项目私有记忆（${projectLabel} · 仅存本机 · 仅当前项目生效 · 不改 Git）`,
         reason: rawReason
@@ -436,6 +481,7 @@ export function mountEvolutionView(
   let inboxItems: EvolutionInboxItem[] = [];
   let inboxStatusFilter = 'pending';
   let inboxKindFilter = '';
+  let inboxSourceFilter: '' | InboxSourceLayer = '';
   let linkedProposalId = 0;
   let inboxLoading = false;
   let inboxShowLoading = false;
@@ -939,7 +985,7 @@ export function mountEvolutionView(
       wsSelect.value = '';
     }
 
-    if (!inboxLoading && !inboxError && inboxItems.length === 0 && inboxStatusFilter === 'pending' && !inboxKindFilter) {
+    if (!inboxLoading && !inboxError && inboxItems.length === 0 && inboxStatusFilter === 'pending' && !inboxKindFilter && !inboxSourceFilter) {
       const existingEmptyHint = panelInbox.querySelector('#evo-inbox-empty-hint');
       if (existingEmptyHint) {
         existingEmptyHint.textContent = buildInboxEmptyHint();
@@ -1019,12 +1065,24 @@ export function mountEvolutionView(
   function renderInboxContent() {
     panelInbox.textContent = '';
 
-    const hasFilters = Boolean(linkedProposalId || inboxStatusFilter !== 'pending' || inboxKindFilter);
-    const visibleItems = inboxItems.filter((item) => {
+    const hasFilters = Boolean(linkedProposalId || inboxStatusFilter !== 'pending' || inboxKindFilter || inboxSourceFilter);
+    const statusAndKindItems = inboxItems.filter((item) => {
       if (inboxStatusFilter && item.status !== inboxStatusFilter) return false;
       if (inboxKindFilter && item.targetKind !== inboxKindFilter) return false;
       return true;
     });
+    const sourceCounts: Record<InboxSourceLayer, number> = {
+      semantic: 0,
+      calibration: 0,
+      fallback: 0,
+      other: 0
+    };
+    for (const item of statusAndKindItems) {
+      sourceCounts[classifyInboxSource(item)] += 1;
+    }
+    const visibleItems = inboxSourceFilter
+      ? statusAndKindItems.filter((item) => classifyInboxSource(item) === inboxSourceFilter)
+      : statusAndKindItems;
 
     const toolbar = createEl('search', 'evo-toolbar');
     toolbar.setAttribute('aria-label', '筛选演进提案收件箱');
@@ -1080,7 +1138,37 @@ export function mountEvolutionView(
     });
     kindItem.append(kindLabel, kindSel);
 
-    filterGroup.append(statusItem, kindItem);
+    const sourceItem = createEl('div', 'filter-item');
+    const sourceLabel = createEl('label', '', '信号来源');
+    sourceLabel.setAttribute('for', 'evo-inbox-source');
+    const sourceSel = createEl('select', 'evo-select') as HTMLSelectElement;
+    sourceSel.id = 'evo-inbox-source';
+    const allSrcOpt = document.createElement('option');
+    allSrcOpt.value = '';
+    allSrcOpt.textContent = '全部来源';
+    sourceSel.appendChild(allSrcOpt);
+    for (const layer of INBOX_SOURCE_ORDER) {
+      const opt = document.createElement('option');
+      opt.value = layer;
+      const cnt = sourceCounts[layer];
+      opt.textContent = cnt > 0 ? `${INBOX_SOURCE_META[layer].label} (${cnt})` : INBOX_SOURCE_META[layer].label;
+      sourceSel.appendChild(opt);
+    }
+    sourceSel.value = inboxSourceFilter;
+    sourceSel.addEventListener('change', () => {
+      const wasLinked = linkedProposalId !== 0;
+      linkedProposalId = 0;
+      inboxSourceFilter = (sourceSel.value as '' | InboxSourceLayer) || '';
+      if (wasLinked) {
+        resetInboxContext();
+        void loadInbox();
+      } else {
+        renderInbox();
+      }
+    });
+    sourceItem.append(sourceLabel, sourceSel);
+
+    filterGroup.append(statusItem, kindItem, sourceItem);
     const metaRight = createEl('div', 'toolbar-right');
     metaRight.appendChild(createEl('span', 'events-summary evo-tabular', `当前展示 ${visibleItems.length} 条提案`));
     const pendingVisible = visibleItems.filter(batchEligible);
@@ -1127,6 +1215,8 @@ export function mountEvolutionView(
       leave.addEventListener('click', () => {
         linkedProposalId = 0;
         inboxStatusFilter = 'pending';
+        inboxKindFilter = '';
+        inboxSourceFilter = '';
         resetInboxContext();
         void loadInbox();
       });
@@ -1167,6 +1257,8 @@ export function mountEvolutionView(
           linkedProposalId = 0;
           inboxStatusFilter = 'pending';
           inboxKindFilter = '';
+          inboxSourceFilter = '';
+          resetInboxContext();
           void loadInbox().then(() => {
             const firstSel = panelInbox.querySelector('#evo-inbox-status') as HTMLElement | null;
             if (firstSel && isElementFocusableSafe(firstSel)) firstSel.focus();
@@ -1213,9 +1305,32 @@ export function mountEvolutionView(
     }
 
     const list = createEl('div', 'evo-cards-list');
+    const groupedBuckets = new Map<InboxSourceLayer, EvolutionInboxItem[]>();
+    for (const layer of INBOX_SOURCE_ORDER) groupedBuckets.set(layer, []);
     for (const item of visibleItems) {
+      groupedBuckets.get(classifyInboxSource(item))?.push(item);
+    }
+    const activeLayers = INBOX_SOURCE_ORDER.filter((layer) => (groupedBuckets.get(layer)?.length || 0) > 0);
+    const shouldShowSourceSections = !inboxSourceFilter && activeLayers.length >= 2;
+    const orderedItems = shouldShowSourceSections
+      ? activeLayers.flatMap((layer) => groupedBuckets.get(layer) || [])
+      : visibleItems;
+    let renderedSectionLayer: InboxSourceLayer | '' = '';
+
+    for (const item of orderedItems) {
+      const sourceLayer = classifyInboxSource(item);
+      if (shouldShowSourceSections && sourceLayer !== renderedSectionLayer) {
+        renderedSectionLayer = sourceLayer;
+        const bucketCount = groupedBuckets.get(sourceLayer)?.length || 0;
+        const secHead = createEl('div', 'evo-source-group-head');
+        secHead.setAttribute('data-evo-source-group', sourceLayer);
+        secHead.appendChild(createEl('span', `status-pill ${INBOX_SOURCE_META[sourceLayer].tone}`, INBOX_SOURCE_META[sourceLayer].label));
+        secHead.appendChild(createEl('span', 'hint evo-tabular', `${bucketCount} 条`));
+        list.appendChild(secHead);
+      }
       const card = createEl('article', 'card evo-item-card');
       card.setAttribute('data-proposal-id', String(item.id));
+      card.setAttribute('data-proposal-source', sourceLayer);
       const wsInfo = resolveWorkspaceDisplay(item.workspaceHash, item.workspaceName, item.workspaceRoot);
 
       const head = createEl('div', 'evo-item-head');
@@ -1239,6 +1354,14 @@ export function mountEvolutionView(
       const badges = createEl('div', 'evo-badges');
       const kindMeta = TARGET_KIND_META[item.targetKind] || { label: item.targetKind, tone: 'is-muted' };
       badges.appendChild(createEl('span', `status-pill ${kindMeta.tone}`, kindMeta.label));
+
+      const srcBadge = createEl('span', 'inline-metric-chip evo-source-chip', INBOX_SOURCE_META[sourceLayer].label);
+      srcBadge.setAttribute('data-evo-source-badge', sourceLayer);
+      badges.appendChild(srcBadge);
+
+      if (item.targetKind === 'rule_patch' && item.draftPayload?.target === 'plugin' && typeof item.draftPayload?.pluginVersion === 'string' && item.draftPayload.pluginVersion) {
+        badges.appendChild(createEl('span', 'inline-metric-chip evo-tabular', `发现于 v${item.draftPayload.pluginVersion}`));
+      }
 
       if (wsInfo) {
         const wsBadge = createEl('span', 'inline-metric-chip evo-project-chip', `项目：${wsInfo.name}`);
@@ -1273,7 +1396,7 @@ export function mountEvolutionView(
           report.addEventListener('click', () => openReport(runId));
           links.appendChild(report);
         }
-        links.appendChild(createEl('span', 'hint', '绑定原项目与落地范围'));
+        links.appendChild(createEl('span', 'hint', hasReportGlobalScopeHint(item) ? '绑定原项目 · 建议升格全局' : '绑定原项目与落地范围'));
         const related = new Set([item.draftPayload?.memoryId, ...(Array.isArray(item.evidence.memoryIds) ? item.evidence.memoryIds : [])]);
         for (const id of related) {
           if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) continue;
@@ -1332,7 +1455,7 @@ export function mountEvolutionView(
         const check = item.preflight;
         const feedback = proposalFeedback.get(item.id);
         if (check) {
-          card.appendChild(createEl('p', `evo-item-note${blocked(item) ? ' is-warn' : ''}`, preflightText(check)));
+          card.appendChild(createEl('p', `evo-item-note${blocked(item) || check.pluginUpgradeNotice ? ' is-warn' : ''}`, preflightText(check)));
         }
         if (feedback) {
           const note = createEl('p', `evo-item-note${feedback.error ? ' is-error' : ''}`, feedback.text);
@@ -1369,7 +1492,8 @@ export function mountEvolutionView(
               actions.appendChild(createEl('span', 'hint', '无法确定原提炼范围，请核对提炼报告。'));
             }
           }
-        } else if (MEMORY_TARGET_KINDS.has(item.targetKind) && !isReport(item)) {
+        } else if (MEMORY_TARGET_KINDS.has(item.targetKind) && (!isReport(item) || hasReportGlobalScopeHint(item))) {
+          const reportGlobalHint = hasReportGlobalScopeHint(item);
           const draft = item.draftPayload && typeof item.draftPayload === 'object' ? item.draftPayload : {};
           const draftStackTag = typeof draft.stackTag === 'string' ? draft.stackTag.trim() : '';
           const canTargetProjectPrivate = Boolean(wsInfo || selectedWorkspaceRoot);
@@ -1377,33 +1501,45 @@ export function mountEvolutionView(
           const projectDisplay = wsInfo?.name || extractPathTailName(selectedWorkspaceRoot) || '当前项目';
           const optionsList: Array<{ value: EvolutionTargetKind; label: string }> = [];
 
-          if (canTargetProjectPrivate || item.targetKind === 'memory_private') {
+          if (reportGlobalHint) {
+            optionsList.push({
+              value: 'memory_global',
+              label: `${MEMORY_TARGET_SHORT_LABELS.memory_global}（跨项目）`
+            });
             optionsList.push({
               value: 'memory_private',
               label: `${MEMORY_TARGET_SHORT_LABELS.memory_private}（${projectDisplay}）`
             });
-          }
-          if (canTargetProjectShared || item.targetKind === 'memory_shared') {
+          } else {
+            if (canTargetProjectPrivate || item.targetKind === 'memory_private') {
+              optionsList.push({
+                value: 'memory_private',
+                label: `${MEMORY_TARGET_SHORT_LABELS.memory_private}（${projectDisplay}）`
+              });
+            }
+            if (canTargetProjectShared || item.targetKind === 'memory_shared') {
+              optionsList.push({
+                value: 'memory_shared',
+                label: `${MEMORY_TARGET_SHORT_LABELS.memory_shared}（${projectDisplay}）`
+              });
+            }
+            if (draftStackTag || item.targetKind === 'memory_stack') {
+              optionsList.push({
+                value: 'memory_stack',
+                label: `${MEMORY_TARGET_SHORT_LABELS.memory_stack}（${draftStackTag || 'stack'}）`
+              });
+            }
             optionsList.push({
-              value: 'memory_shared',
-              label: `${MEMORY_TARGET_SHORT_LABELS.memory_shared}（${projectDisplay}）`
+              value: 'memory_global',
+              label: `${MEMORY_TARGET_SHORT_LABELS.memory_global}（跨项目）`
             });
           }
-          if (draftStackTag || item.targetKind === 'memory_stack') {
-            optionsList.push({
-              value: 'memory_stack',
-              label: `${MEMORY_TARGET_SHORT_LABELS.memory_stack}（${draftStackTag || 'stack'}）`
-            });
-          }
-          optionsList.push({
-            value: 'memory_global',
-            label: `${MEMORY_TARGET_SHORT_LABELS.memory_global}（跨项目）`
-          });
 
+          const recommendedKind: EvolutionTargetKind = reportGlobalHint ? 'memory_global' : item.targetKind;
           const savedChoice = selectedProposalTargets.get(item.id);
           let chosenKind: EvolutionTargetKind = savedChoice && optionsList.some((o) => o.value === savedChoice)
             ? savedChoice
-            : item.targetKind;
+            : recommendedKind;
           if (!optionsList.some((o) => o.value === chosenKind)) {
             chosenKind = optionsList[0].value;
           }
@@ -1419,7 +1555,7 @@ export function mountEvolutionView(
           for (const optDef of optionsList) {
             const opt = document.createElement('option');
             opt.value = optDef.value;
-            opt.textContent = optDef.value === item.targetKind ? `${optDef.label} · 推荐` : optDef.label;
+            opt.textContent = optDef.value === recommendedKind ? `${optDef.label} · 推荐` : optDef.label;
             targetSel.appendChild(opt);
           }
           targetSel.value = chosenKind;
@@ -1536,9 +1672,13 @@ export function mountEvolutionView(
     const targets = inboxItems.filter((i) => batchSelected.has(i.id) && batchEligible(i));
     if (targets.length === 0) return;
     const plan = targets.map((item) => {
-      const effectiveKind: EvolutionTargetKind = kind === 'reject' || isReport(item)
+      const reportGlobalHint = hasReportGlobalScopeHint(item);
+      const selectedHintKind = selectedProposalTargets.get(item.id);
+      const effectiveKind: EvolutionTargetKind = kind === 'reject'
         ? item.targetKind
-        : (selectedProposalTargets.get(item.id) || item.targetKind);
+        : (reportGlobalHint
+          ? (selectedHintKind === 'memory_private' ? 'memory_private' : 'memory_global')
+          : (isReport(item) ? item.targetKind : (selectedHintKind || item.targetKind)));
       const repoWrite = kind === 'approve' && (
         REPO_SHARED_WRITE_KINDS.has(effectiveKind) ||
         (effectiveKind === 'memory_update' && item.memoryBefore?.scope === 'project_shared')
@@ -1731,9 +1871,13 @@ export function mountEvolutionView(
       }
       return;
     }
-    const effectiveKind: EvolutionTargetKind = action === 'reject' || isReport(item)
+    const reportGlobalHint = hasReportGlobalScopeHint(item);
+    const chosenReportKind = chosenTargetKind || selectedProposalTargets.get(item.id);
+    const effectiveKind: EvolutionTargetKind = action === 'reject'
       ? item.targetKind
-      : (chosenTargetKind || selectedProposalTargets.get(item.id) || item.targetKind);
+      : (reportGlobalHint
+        ? (chosenReportKind === 'memory_private' ? 'memory_private' : 'memory_global')
+        : (isReport(item) ? item.targetKind : (chosenReportKind || item.targetKind)));
     const effectiveAction: 'approve_private' | 'approve_shared' | 'reject' = action === 'reject'
       ? 'reject'
       : (REPO_SHARED_WRITE_KINDS.has(effectiveKind) ? 'approve_shared' : action);
@@ -1872,6 +2016,7 @@ export function mountEvolutionView(
       else {
         inboxStatusFilter = 'pending';
         inboxKindFilter = '';
+        inboxSourceFilter = '';
       }
       inboxLoadedOnce = false;
       setActiveSubtab('inbox');
@@ -1901,6 +2046,7 @@ export function mountEvolutionView(
       linkedProposalId = id;
       inboxStatusFilter = '';
       inboxKindFilter = '';
+      inboxSourceFilter = '';
       batchSelected.clear();
       inboxLoadedOnce = false;
       inboxItems = [];

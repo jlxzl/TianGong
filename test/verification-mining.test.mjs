@@ -80,12 +80,12 @@ test('确定性挖掘在批次截断、命令配对及校准前排除验收会�
   assert.equal(mine({ workspaceRoot: repo }).d6.processedInjects, 0);
   const result = mine();
   assert.equal(result.d6.noEdit, 5);
-  assert.equal(result.r1.proposalsCreated, 1);
+  assert.equal('r1' in result, false);
   assert.equal(result.r2.proposalsCreated, 2);
   assert.equal(visits.length, 5);
   assert.ok(visits.every(cid => cid.startsWith('normal-')));
   assert.equal(read("SELECT COUNT(*) AS n FROM friction_signals WHERE conversation_id LIKE 'fake-%' AND processed=0")[0].n, 60);
-  assert.equal(listInboxProposals(ctx).length, 3);
+  assert.equal(listInboxProposals(ctx).length, 2);
 });
 
 test('全局回合在登记后禁止补交、定点改判和批准，历史报告可查、原提案可驳回', t => {

@@ -12,7 +12,7 @@ export const INDIVIDUAL_CHANGES = new Set<EvolutionTargetKind>(['rule_patch', 't
 
 const PATCH_TARGETS: Record<string, string> = {
   global: '天工全局规则', project: '项目专用规则', project_suggestion: '手写项目规则建议',
-  host: '宿主规则建议', plugin: '插件规则开发待办'
+  host: '宿主规则建议', plugin: '插件开发待办'
 };
 const PATCH_STATUS: Record<string, string> = {
   rollback_queued: '升档未提交，已写入的规则等待回退',
@@ -38,6 +38,10 @@ interface Patch {
   diff: string;
   approvalHash: string;
   requiresProjectConfirmation: boolean;
+  pluginVersion?: string;
+  currentPluginVersion?: string;
+  versionOutdated?: boolean;
+  pluginUpgradeNotice?: string;
   memoryId?: number;
   fromTier?: string;
   status: string;
@@ -192,15 +196,20 @@ export function createChangeReview(deps: ReviewDeps) {
       : action === 'now' ? (undo ? '立即撤销' : '立即生效')
       : undo ? '撤销补丁' : !p.outputPath ? '采纳建议' : p.target === 'plugin' ? '导出开发待办' : '批准补丁';
     if (!p.approvalHash || !p.diff || !p.path || !Object.hasOwn(PATCH_TARGETS, p.target) ||
-        (managed && p.outputPath !== p.path)) throw new Error('规则预览不完整，请刷新后重试');
+        ((managed || p.target === 'plugin') && p.outputPath !== p.path)) throw new Error('规则预览不完整，请刷新后重试');
     const answer = await dialog.ask({
       title: `${verb} · ${PATCH_TARGETS[p.target]} #${p.proposalId}`,
       message: [cancel ? '仅取消本次排队。' : p.notice, !cancel && managed ? CACHE_NOTE : ''].filter(Boolean).join('\n'),
       lines: [
-        reviewGate, p.path, p.outputPath && p.outputPath !== p.path ? `仅导出至 ${p.outputPath}` : '',
+        reviewGate,
+        p.target === 'plugin' && p.pluginVersion ? `发现版本：v${p.pluginVersion}` : '',
+        p.target === 'plugin' && p.versionOutdated && p.pluginUpgradeNotice ? p.pluginUpgradeNotice : '',
+        p.path, p.outputPath && p.outputPath !== p.path ? `仅导出至 ${p.outputPath}` : '',
         rollback ? '只回退已写入的补丁，保留当前记忆和档位。' :
           p.memoryId ? `记忆 #${p.memoryId} · ${undo ? 'T4 → ' + p.fromTier : p.fromTier + ' → T4'}` : '',
-        undo ? '原审批差异（撤销将还原下列修改）' : '审批差异', p.diff
+        undo
+          ? (p.target === 'plugin' ? '已导出开发待办（撤销将删除该待办文件）' : '原审批差异（撤销将还原下列修改）')
+          : (p.target === 'plugin' ? '开发待办内容' : '审批差异'), p.diff
       ],
       choices: managed && !cancel && action !== 'now' ? [
         { value: 'auto', label: '无热缓存时执行（推荐）' },

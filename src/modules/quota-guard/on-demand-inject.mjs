@@ -143,6 +143,9 @@ const UI_PURE_QUESTION_LEAD_RE = /^(?:请问|想问|问下|问一下|请教|为�
 const UI_IMPERATIVE_DO_RE = /(?:帮我|给我|请帮|请直接|直接|动手|落地|立刻|马上|顺便帮我|帮着)/;
 const UI_DOCS_HTML_RE = /(?:^|[\s`'"(（【\[/\\])docs[\\/][^\s`'"]*\.html?(?=$|[\s`'",.;:!?，。；：！？)）】\]])/i;
 const UI_BACKEND_TECH_RE = /(?:后端|服务端|数据库|建表|存储过程|迁移脚本|后台服务|定时任务|单元测试|命令行|SqlSugar|EF\s*Core|Dapper|Controller|Repository|BackgroundService|OPC\s*UA|Modbus|\b(?:sql|plc|api|cli|tcp|udp|grpc|orm|redis|mysql|postgres|sqlite|dotnet)\b)/i;
+// 游戏 MOD 汉化、文本本地化词条与语言包任务：常含泛词“UI/界面”，但无具体 Web 前端/组件/交互/HUD 信号时不应唤醒 UI Craft
+const UI_NON_WEB_LOCALIZATION_RE = /(?:UI\s*词条|界面词条|本地化词条|词条(?:汉化|翻译|校对|润色|批量|提取)|(?:游戏|创意工坊|(?<![A-Za-z0-9_])mod(?![A-Za-z0-9_]))[^\r\n，。！？]{0,14}(?:汉化|本地化|翻译|语言包|词条|词典|补丁)|(?:汉化|本地化|翻译)[^\r\n，。！？]{0,14}(?:词条|词典|语言包|补丁|底图|贴图|游戏|(?<![A-Za-z0-9_])mod(?![A-Za-z0-9_]))|\bmod\.json\b)/i;
+const UI_WEB_CONCRETE_SIGNAL_RE = /(?:页面|前端|组件|弹窗|模态框|对话框|抽屉|看板|大屏|样式|布局|侧边栏|导航栏|动效|动画|交互|手感|丝滑|模板味|暗黑模式|深色模式|主题色|企微|表格|表单|筛选|控制台|工作台|仪表盘|菜单|按钮|面板|页签|标签页|(?<![A-Za-z0-9_])(?:HUD|CSS|SCSS|Less|Vue|React|Svelte|Astro|Tailwind|PWA)(?![A-Za-z0-9_])|\b(?:frontend|component|modal|drawer|dialog|sidebar|navbar|layout|styling|webpage)\b)/i;
 
 const SCULTA_ACTION_RE = /(?:做|建|生成|建模|设计|修改|改造|调整|导出|渲染|出图|打样|画一个|画个|建一个|建个|做个|做一个|拼一个|转成|转换为|输出|切片|校验|检查|\b(?:build|create|make|model|generate|export|render|draw|design|edit|modify|inspect|lint|extrude|bevel)\b)/i;
 const SCULTA_STRONG_OBJECT_RE = /(?:3D\s*模型|三维模型|3D\s*建模|三维建模|CAD\s*建模|参数化建模|实体建模|硬表面|机械件|结构件|机构件|法兰|齿轮|螺纹|水密网格|布尔运算|四视图|工程蓝图|\bsculta(?:-3d|-pipe)?\b|\.(?:sculta|forma)\b)/i;
@@ -274,6 +277,11 @@ export function hasFrontendUiIntent(lastUserInput) {
 
   // 含明显后端/PLC/SQL 词且缺少强前端词（如"优化订单列表查询 SQL"）时，排除不误唤醒
   if (!hasStrongUi && !hasFrontendPath && UI_BACKEND_TECH_RE.test(strippedBody)) return false;
+
+  // 非前端游戏 MOD / 汉化 / 文本词条类请求仅含泛词“UI/界面”而无明确 Web 前端/交互/HUD/文件路径信号时，排除不误唤醒（两正则统一基于 body 对称匹配）
+  if (!hasFrontendPath && UI_NON_WEB_LOCALIZATION_RE.test(body) && !UI_WEB_CONCRETE_SIGNAL_RE.test(body)) {
+    return false;
+  }
 
   return true;
 }

@@ -30,7 +30,8 @@ import {
   getEvolutionDbPath,
   openEvolutionDb,
   readWorkspaceMeta,
-  recordWorkspaceMeta
+  recordWorkspaceMeta,
+  searchMemoryIdsByFtsInTx
 } from './evolution-store.mjs';
 import {
   canonicalEditFileKey,
@@ -564,6 +565,169 @@ function renderCluster(cluster, fixIndex, normRoot) {
   return out;
 }
 
+const MAX_SEMANTIC_RELATED_MEMORIES = 3;
+const RECALL_STOP_WORDS = new Set([
+  'node', 'npm', 'pnpm', 'yarn', 'bun', 'npx', 'git', 'cmd', 'pwsh', 'powershell', 'bash', 'sh',
+  'python', 'python3', 'dotnet', 'cargo', 'test', 'tests', 'run', 'exec', 'build', 'check', 'src',
+  'dist', 'lib', 'app', 'file', 'files', 'error', 'errors', 'fail', 'failed', 'failure', 'warn',
+  'warning', 'info', 'true', 'false', 'null', 'undefined', 'other', 'unknown', 'command', 'output',
+  'exit', 'code', 'line', 'http', 'https', 'json', 'mjs', 'cjs', 'tsx', 'jsx', 'user', 'tool',
+  'workspace', 'compact', 'strict', 'status', 'index', 'main', 'core', 'utils', 'helper', 'helpers',
+  '这个', '那个', '怎么', '什么', '不是', '没有', '一下', '还是', '因为', '所以', '但是', '然后',
+  '需要', '可以', '应该', '问题', '情况', '现在', '目前', '已经', '刚才', '继续', '一下吧'
+]);
+const GATE_RECALL_HINTS = new Map([
+  ['daily_review_before_commit', ['日常审查', '提交前审查', '只读审查']],
+  ['stop_require_daily_review', ['日常审查', '只读审查', 'PARTIAL']],
+  ['stop_require_live_verification', ['实机验证', '实机流程验证']],
+  ['third_party_model', ['第三方模型', '禁切 3P']],
+  ['plan_drift', ['plan.json', '漂移']]
+]);
+const ERROR_CODE_TOKEN_RE = /\b(?:TS\d{4,5}|CS\d{4,5}|MSB\d{4}|ERR_[A-Z0-9_]{3,}|[A-Z]{2,}(?:_[A-Z0-9]{2,}){1,4})\b/g;
+const CLI_SCRIPT_NAME_RE = /\b([a-z0-9][a-z0-9_-]{3,40}\.(?:mjs|cjs|js|ts|py|ps1|sh))\b/gi;
+const ASCII_IDENT_RE = /\b([a-zA-Z][a-zA-Z0-9_.-]{4,40})\b/g;
+const CJK_PHRASE_RE = /[\u4e00-\u9fff]{3,8}/g;
+
+function extractTopicRecallQueries(topic) {
+  const queries = [];
+  const seen = new Set();
+  const add = (raw) => {
+    const q = String(raw || '').trim();
+    if (!q) return;
+    const len = Array.from(q).length;
+    if (len < 3 || len > 48) return;
+    const lower = q.toLowerCase();
+    if (RECALL_STOP_WORDS.has(lower) || seen.has(lower)) return;
+    seen.add(lower);
+    queries.push(q);
+  };
+
+  if (topic.type === 'gate_intercept') {
+    const tool = String(topic.tool || '').trim();
+    if (tool) {
+      add(tool);
+      const exactHints = GATE_RECALL_HINTS.get(tool);
+      if (exactHints) exactHints.forEach(add);
+      for (const [prefix, hints] of GATE_RECALL_HINTS.entries()) {
+        if (tool.includes(prefix)) hints.forEach(add);
+      }
+      if (/review/i.test(tool)) {
+        add('只读审查');
+        add('日常审查');
+      } else if (/live_verification|verify/i.test(tool)) {
+        add('实机验证');
+      } else if (/blueprint|swarm/i.test(tool)) {
+        add('工程编排');
+      }
+    }
+  }
+
+  if (topic.type === 'repeat_file_edit') {
+    for (const input of (topic.rows || []).slice(0, 3)) {
+      const rel = String(input.relativePath || input.payload?.filePath || input.row?.target || '').trim();
+      const base = rel ? basename(rel.replace(/\\/g, '/')) : '';
+      if (base && Array.from(base).length >= 5) add(base);
+    }
+  }
+
+  const sampleRows = (topic.rows || []).slice(-3);
+  for (const input of sampleRows) {
+    const p = input.payload || {};
+    const cmdText = String(p.command || p.failedCommand || '').trim();
+    const errText = String(p.errorSummary || p.normalizedError || p.reason || '').trim();
+    const textPool = [cmdText, errText].filter(Boolean).join('\n');
+
+    if (topic.type === 'cmd_fail') {
+      if (p.testFile) {
+        const base = basename(String(p.testFile).replace(/\\/g, '/'));
+        if (Array.from(base).length >= 5) add(base);
+      }
+      for (const m of cmdText.matchAll(CLI_SCRIPT_NAME_RE)) {
+        const stem = m[1].replace(/\.(?:mjs|cjs|js|ts|py|ps1|sh)$/i, '');
+        add(stem);
+      }
+      for (const m of textPool.matchAll(ERROR_CODE_TOKEN_RE)) {
+        add(m[0]);
+      }
+    }
+
+    if (topic.type === 'user_feedback' || topic.type === 'memory_intent' || topic.type === 'degrade_event') {
+      const userText = String(p.quote || p.note || p.reason || '').trim();
+      for (const m of userText.matchAll(ASCII_IDENT_RE)) {
+        add(m[1]);
+        if (queries.length >= 6) break;
+      }
+      if (queries.length < 6) {
+        for (const m of userText.matchAll(CJK_PHRASE_RE)) {
+          add(m[0]);
+          if (queries.length >= 6) break;
+        }
+      }
+    }
+    if (queries.length >= 6) break;
+  }
+
+  return queries.slice(0, 6);
+}
+
+function annotateSemanticRelatedMemories(db, topicList, memories, opts) {
+  if (!db || !memories || memories.size === 0) return;
+  const wsHash = String(opts?.wsHash || '').trim();
+  for (const topic of topicList) {
+    const queries = extractTopicRecallQueries(topic);
+    if (!queries.length) continue;
+    const existingIds = new Set((topic.relatedMemories || []).map((m) => Number(m.memoryId)));
+    const topicAllowedIds = [];
+    for (const [id, candidate] of memories.entries()) {
+      if (existingIds.has(id)) continue;
+      if (topic.type === 'user_feedback') {
+        const boundFeedbackTopics = candidate?.topics instanceof Set
+          ? [...candidate.topics].filter((k) => k.startsWith('user_feedback:'))
+          : [];
+        if (boundFeedbackTopics.length > 0 && !boundFeedbackTopics.includes(topic.key)) continue;
+      }
+      topicAllowedIds.push(id);
+    }
+    if (!topicAllowedIds.length) continue;
+    const scores = new Map();
+    for (const q of queries) {
+      const hits = searchMemoryIdsByFtsInTx(db, {
+        workspaceHash: wsHash,
+        query: q,
+        limit: 6,
+        allowedIds: topicAllowedIds
+      });
+      for (const hit of hits) {
+        if (existingIds.has(hit.id) || !memories.has(hit.id)) continue;
+        const prev = scores.get(hit.id) || { id: hit.id, hits: 0, bestRank: hit.rank };
+        prev.hits += 1;
+        if (hit.rank < prev.bestRank) prev.bestRank = hit.rank;
+        scores.set(hit.id, prev);
+      }
+    }
+    if (!scores.size) continue;
+    const ranked = [...scores.values()]
+      .sort((a, b) => b.hits - a.hits || a.bestRank - b.bestRank || a.id - b.id)
+      .slice(0, MAX_SEMANTIC_RELATED_MEMORIES);
+    for (const item of ranked) {
+      const mem = memories.get(item.id);
+      if (!mem) continue;
+      topic.relatedMemories.push({
+        memoryId: mem.memoryId,
+        title: mem.title,
+        scope: mem.scope,
+        adoptedMs: mem.adoptedMs,
+        recurrenceCount: 0,
+        sessionCount: 0,
+        childSessionCount: 0,
+        deliveredCount: 0,
+        recurrences: [],
+        matchKind: 'semantic_fts'
+      });
+    }
+  }
+}
+
 // 仅同一窗口的类别频数能跨工作区流转。角色核验后，其他工作区不传递对话编号、不暴露样本。
 // 本工作区已审阅的行只参与复发统计，不进入样本、排序或审阅票据。
 function annotateTopics(db, presented, attributed, memories, opts) {
@@ -616,6 +780,7 @@ function annotateTopics(db, presented, attributed, memories, opts) {
     }
   }
   annotateRecurrences(db, combined, memories, opts);
+  annotateSemanticRelatedMemories(db, topics.values(), memories, opts);
   for (const c of all) c.crossWorkspace = counts.get(categoryKey(c));
   for (const c of presented) c.relatedMemories = topics.get(c.key).relatedMemories;
 }
@@ -1377,7 +1542,8 @@ function dialogueText(entry, maxChars) {
   const type = String(entry.type || '').toUpperCase();
   if (type === 'USER_INPUT' && (!entry.source || String(entry.source).toUpperCase() === 'USER_EXPLICIT')) {
     const clean = cleanUserInputText(original);
-    if (/<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/i.test(clean)) return '';
+    const stripped = clean.replace(/`[^`\r\n]*`/g, ' ');
+    if (/<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|talker_agent_context)(?:\s[^>]*)?>/i.test(stripped)) return '';
     return clip(clean, maxChars);
   }
   if (type === 'PLANNER_RESPONSE') return clip(original, maxChars);

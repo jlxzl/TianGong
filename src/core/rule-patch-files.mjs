@@ -21,7 +21,7 @@ export const PATCH_NOTICE = Object.freeze({
   project: '仅写入天工专用的项目常驻规则片段。不会修改手写规则或自动操作 Git。',
   project_suggestion: '仅提供项目手写规则修订建议，批准后也不修改文件。',
   host: '仅提供宿主手写规则修订建议，批准后也不修改文件。',
-  plugin: '仅导出开发待办。插件规则须随正式版本发布。'
+  plugin: '仅导出结构化开发待办（记录发现时的插件版本），不会修改插件文件。'
 });
 
 // 与 W1 接入模块生成的初始文件逐字节一致。仅凭文件名、标题或注释不能认领手写内容。
@@ -62,10 +62,12 @@ export function checkRepositoryText(text) {
 }
 const checkText = checkRepositoryText;
 
+const PLUGIN_VERSION_RE = /^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
 export function validateRulePatchDraft(draft) {
   try {
     check(draft && typeof draft === 'object' && !Array.isArray(draft) &&
-      Object.keys(draft).every(k => ['target', 'text', 'memoryId'].includes(k)) &&
+      Object.keys(draft).every(k => ['target', 'text', 'memoryId', 'pluginVersion'].includes(k)) &&
       Object.hasOwn(draft, 'target') && Object.hasOwn(draft, 'text') &&
       typeof draft.target === 'string' && Object.hasOwn(PATCH_NOTICE, draft.target) &&
       typeof draft.text === 'string' && draft.text.trim() && Buffer.byteLength(draft.text) <= 8192,
@@ -73,10 +75,30 @@ export function validateRulePatchDraft(draft) {
     const { target, memoryId } = draft;
     check(memoryId === undefined || (['global', 'project'].includes(target) &&
       Number.isSafeInteger(memoryId) && memoryId > 0), 'invalid_memory', '只有天工受管规则能关联有效的记忆编号。');
+    let pluginVersion = '';
+    if (draft.pluginVersion !== undefined && draft.pluginVersion !== '') {
+      check(
+        target === 'plugin' &&
+        typeof draft.pluginVersion === 'string' &&
+        draft.pluginVersion.trim().length <= 32 &&
+        PLUGIN_VERSION_RE.test(draft.pluginVersion.trim().replace(/^v/i, '')),
+        'invalid_plugin_version',
+        'pluginVersion 仅允许在插件开发待办中填写合法版本号（如 1.5.0）。'
+      );
+      pluginVersion = draft.pluginVersion.trim().replace(/^v/i, '');
+    }
     checkText(draft.text);
     check(!draft.text.includes('@['), 'invalid_reference', '常驻补丁不能引入其他文件的引用。');
     const text = draft.text.trim().replace(/\r\n?/g, '\n');
-    return { ok: true, value: { target, text, ...(memoryId ? { memoryId } : {}) } };
+    return {
+      ok: true,
+      value: {
+        target,
+        text,
+        ...(memoryId ? { memoryId } : {}),
+        ...(pluginVersion ? { pluginVersion } : {})
+      }
+    };
   } catch (err) {
     return { ok: false, reason: err instanceof PatchError ? err.message : '规则补丁参数无效。' };
   }
@@ -133,14 +155,12 @@ export function destinations(target, proposalId, expected, opts) {
     path = getHostUserRulesPath(opts);
   } else {
     check(target === 'plugin', 'invalid_target', '未知的规则补丁目标。');
-    const pluginRoot = opts.pluginRoot || process.env.PLUGIN_ROOT || process.env.AGY_PLUGIN_ROOT;
-    checkPath(pluginRoot);
-    label = 'rules/AGENTS.md';
-    path = join(pluginRoot, label);
+    label = 'development-todos/rule-patch-' + proposalId + '.md';
+    path = join(resolveTiangongHomeForData(opts), 'development-todos', 'rule-patch-' + proposalId + '.md');
   }
   checkPath(path);
   const outputPath = target === 'plugin'
-    ? join(resolveTiangongHomeForData(opts), 'development-todos', 'rule-patch-' + proposalId + '.md')
+    ? path
     : ['global', 'project'].includes(target) ? path : '';
   if (outputPath) checkPath(outputPath);
   return { root, path, outputPath, label };
@@ -177,15 +197,38 @@ function appendDiff(label, source, next) {
   return diff;
 }
 
-export function buildPatch(draft, location) {
+export function buildPatch(draft, location, { proposalId = 0 } = {}) {
   const { target, text } = draft;
   const { path, label, outputPath } = location;
   const limit = target.startsWith('project') ? MAX_PROJECT_RULE_BYTES : MAX_HOST_RULE_BYTES;
-  const source = readPatchFile(path, limit, path === outputPath);
   if (target === 'plugin') {
-    check(source.hash, 'missing_plugin_rules', '找不到当前插件规则，无法生成真实差异。');
     check(!guardFile(outputPath), 'unmanaged_file', '开发待办位置已被占用。');
+    const discoveredVersion = draft.pluginVersion ? `v${draft.pluginVersion}` : '未记录';
+    const idLine = Number.isSafeInteger(proposalId) && proposalId > 0 ? `- 提案编号：#${proposalId}` : '';
+    const output = [
+      '# 天工插件开发待办',
+      '',
+      ...(idLine ? [idLine] : []),
+      `- 发现时插件版本：${discoveredVersion}`,
+      '- 落地说明：本文件为结构化插件开发待办，须在源码仓库核实并随正式版本发布。',
+      '',
+      '## 待办内容',
+      '',
+      text,
+      ''
+    ].join('\n');
+    checkText(output);
+    check(Buffer.byteLength(output) <= limit, 'too_large', '开发待办超出文件大小上限。');
+    return {
+      source: { text: '', hash: '' },
+      output,
+      diff: output,
+      sourceHash: '',
+      beforeHash: '',
+      afterHash: digest(output)
+    };
   }
+  const source = readPatchFile(path, limit, path === outputPath);
   const template = target === 'global' ? GLOBAL_TEMPLATE : target === 'project' ? PROJECT_TEMPLATE : '';
   const base = source.hash ? source.text : template;
   const block = '- ' + text.replaceAll('\n', '\n  ') + '\n';
@@ -193,9 +236,7 @@ export function buildPatch(draft, location) {
   const next = base + (base && !base.endsWith('\n') ? '\n' : '') + block;
   checkText(next);
   const diff = appendDiff(label, source, next);
-  const output = target === 'plugin'
-    ? '# 天工插件规则开发待办\n\n请审阅下列差异并随正式版本发布。\n\n' + diff
-    : next;
+  const output = next;
   checkText(output);
   check(Buffer.byteLength(output) <= limit, 'too_large', '规则补丁超出文件大小上限。');
   return {

@@ -14,24 +14,98 @@ const MAX_QUOTE_CHARS = 300;
 // 触发词也会持久化。不要把「下次」和「注意」之间任意一段用户原文作为触发词。
 export const MEMORY_INTENT_RE = /(?:帮我)?(?:记一下|记下来|记住|记下吧|记到(?:项目|全局|个人)?记忆)|帮我记(?!录)|(?:存|写|加|放)到(?:项目|全局|个人)?记忆|免得下次|避免以后再犯|下次(?:你|要|请|务必|一定|也|记得|可|千万|再){0,4}(?:注意|别|不要)|(?:以后|今后)都/;
 
+const METADATA_TAG_NAMES = ['additional_metadata', 'user_settings_change', 'talker_agent_context'];
+const MAX_OPEN_TAG_ATTR_SCAN = 200;
+
+function matchMetadataOpenTag(lower, pos) {
+  for (const tag of METADATA_TAG_NAMES) {
+    if (!lower.startsWith(tag, pos + 1)) continue;
+    const afterName = pos + 1 + tag.length;
+    const ch = lower.charAt(afterName);
+    if (ch === '>' || ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      return { tag, afterName };
+    }
+  }
+  return null;
+}
+
+function findMetadataCloseTagEnd(lower, tag, from) {
+  const prefix = `</${tag}`;
+  let idx = lower.indexOf(prefix, from);
+  while (idx >= 0) {
+    let p = idx + prefix.length;
+    while (p < lower.length && (lower[p] === ' ' || lower[p] === '\t' || lower[p] === '\r' || lower[p] === '\n')) {
+      p += 1;
+    }
+    if (lower[p] === '>') return p + 1;
+    idx = lower.indexOf(prefix, idx + prefix.length);
+  }
+  return -1;
+}
+
 /**
- * 先移除宿主元数据，再按原行检查凭据。缺失结束标签时忽略后续元数据，
- * 避免重复开标签导致非贪婪匹配反复扫描余下全文。
+ * 先移除宿主元数据与实时语音转写上下文标签，再按原行检查凭据。
+ * - O(N) 单趟线性扫描，避免未闭合属性触发正则回溯退化；
+ * - 跳过单行行内反引号片段（`...`），防止讨论标签名时截断后续正文；
+ * - 合法开标签缺少结束标签时忽略后续元数据块，与历史语义一致。
  */
 export function cleanUserInputText(content) {
-  if (typeof content !== 'string') return '';
-  const metadata = /<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/g;
+  if (typeof content !== 'string' || !content) return '';
+  const lower = content.toLowerCase();
+  const len = content.length;
   const parts = [];
   let start = 0;
-  for (let match; (match = metadata.exec(content));) {
-    parts.push(content.slice(start, match.index));
-    const endTag = '</' + match[1] + '>';
-    const end = content.indexOf(endTag, metadata.lastIndex);
-    if (end < 0) {
-      start = content.length;
+  let i = 0;
+  let inInlineCode = false;
+  let noMoreGt = false;
+  let nextGt = -1;
+
+  while (i < len) {
+    const ch = content[i];
+    if (ch === '\n' || ch === '\r') {
+      inInlineCode = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      inInlineCode = !inInlineCode;
+      i += 1;
+      continue;
+    }
+    if (inInlineCode || ch !== '<' || noMoreGt) {
+      i += 1;
+      continue;
+    }
+    const prev = i > 0 ? content[i - 1] : '';
+    if (prev === '"' || prev === "'") {
+      i += 1;
+      continue;
+    }
+    const hit = matchMetadataOpenTag(lower, i);
+    if (!hit) {
+      i += 1;
+      continue;
+    }
+    // 单调缓存最近一次找到的 '>' 位置，避免尾部远距离 '>' 导致重复全扫退化为 O(N^2)
+    if (nextGt < hit.afterName) {
+      nextGt = content.indexOf('>', hit.afterName);
+      if (nextGt < 0) {
+        noMoreGt = true;
+        break;
+      }
+    }
+    if (nextGt - hit.afterName > MAX_OPEN_TAG_ATTR_SCAN) {
+      i = hit.afterName;
+      continue;
+    }
+    const gt = nextGt;
+    parts.push(content.slice(start, i));
+    const closeEnd = findMetadataCloseTagEnd(lower, hit.tag, gt + 1);
+    if (closeEnd < 0) {
+      start = len;
       break;
     }
-    start = metadata.lastIndex = end + endTag.length;
+    start = i = closeEnd;
   }
   parts.push(content.slice(start));
   const raw = parts.join('\n').replace(/<\/?USER_REQUEST>/g, '');
@@ -320,6 +394,8 @@ export function intentTurnKey(ts, turn) {
  */
 export function buildCorrectionProposal({ conversationId = '', workspaceHash = '', ts = 0, category = '', quote = '', contextSummary = '' }) {
   const label = correctionLabel(category);
+  const safeCid = conversationId && redactCredentialText(conversationId) === conversationId ? conversationId : '';
+  const tsNum = Number(ts) || 0;
   return redactCredentialsDeep({
     targetKind: workspaceHash ? 'memory_private' : 'memory_global',
     workspaceHash,
@@ -331,6 +407,7 @@ export function buildCorrectionProposal({ conversationId = '', workspaceHash = '
       conversationIds: [conversationId].filter(Boolean),
       quotes: [quote].filter(Boolean),
       ...(contextSummary ? { contextSummaries: [contextSummary] } : {}),
+      ...(safeCid && tsNum > 0 ? { sessionLastAt: { [safeCid]: tsNum } } : {}),
       lastAt: ts
     },
     draftPayload: {

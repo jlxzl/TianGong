@@ -7219,3 +7219,115 @@ test('设置面板空模型目录不降级已保存 xhigh，且搜索态刷新�
     rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test('演进收件箱：来源分层筛选与分组、semantic scopeHint:"global" 推荐升格全局、plugin 升级提醒', async () => {
+  const items = [
+    {
+      id: 11,
+      createdMs: Date.now() - 3000,
+      workspaceHash: 'ws-fde',
+      workspaceName: 'FDE',
+      workspaceRoot: 'D:/demo/FDE',
+      targetKind: 'memory_private',
+      title: '天工会话敏感 CLI 禁经 fast_run_checks',
+      rationale: '跨项目通用工具坑',
+      evidence: { source: 'evolve_report', sourceKind: 'semantic', runId: 23, count: 3, sessions: ['s1', 's2'] },
+      draftPayload: {
+        title: '天工会话敏感 CLI 禁经 fast_run_checks',
+        guidance: '一律用原生 run_command 执行 relay-cli 与 blueprint-cli。',
+        scopeHint: 'global',
+        scopeReason: '跨项目通用'
+      },
+      preflight: { state: 'ready', message: '证据预检通过，采纳时会再核验。' },
+      dedupeKey: 'dk-701',
+      estimatedTokenTax: 0,
+      status: 'pending',
+      decidedMs: null
+    },
+    {
+      id: 12,
+      createdMs: Date.now() - 2000,
+      workspaceHash: 'ws-fde',
+      workspaceName: 'FDE',
+      workspaceRoot: 'D:/demo/FDE',
+      targetKind: 'memory_private',
+      title: '用户纠正：理解偏差',
+      rationale: '原始兜底草稿',
+      evidence: { source: 'correction_fallback', category: 'misunderstood', conversationIds: ['s1'] },
+      draftPayload: { title: '用户纠正：理解偏差', guidance: '原话' },
+      preflight: { state: 'ready', message: '证据预检通过，采纳时会再核验。' },
+      dedupeKey: 'dk-702',
+      estimatedTokenTax: 0,
+      status: 'pending',
+      decidedMs: null
+    },
+    {
+      id: 13,
+      createdMs: Date.now() - 1000,
+      workspaceHash: '',
+      targetKind: 'rule_patch',
+      title: '插件采集器预检降噪待办',
+      rationale: '过滤 check-acceptance',
+      evidence: { source: 'panel' },
+      draftPayload: { target: 'plugin', text: '过滤 check-acceptance 常规预检噪声。', pluginVersion: '1.4.0' },
+      preflight: {
+        state: 'ready',
+        message: '证据预检通过，采纳时会再核验。 插件已从 v1.4.0 升级至 v1.6.0，请核实是否仍需处理。',
+        pluginUpgradeNotice: '插件已从 v1.4.0 升级至 v1.6.0，请核实是否仍需处理。',
+        discoveredPluginVersion: '1.4.0',
+        currentPluginVersion: '1.6.0'
+      },
+      dedupeKey: 'dk-703',
+      estimatedTokenTax: 0,
+      status: 'pending',
+      decidedMs: null
+    }
+  ];
+
+  await withChangePanel(async (sr, calls) => {
+    const card = (id) => sr.querySelector(`[data-proposal-id="${id}"]`);
+    // 1) 存在多个来源层时自动按 semantic -> calibration -> fallback 渲染分组头与来源徽标
+    const groupHeads = sr.querySelectorAll('[data-evo-source-group]').map((el) => el.getAttribute('data-evo-source-group'));
+    assert.deepEqual(groupHeads, ['semantic', 'calibration', 'fallback']);
+    assert.ok(card(11).querySelector('[data-evo-source-badge="semantic"]'));
+    assert.ok(card(12).querySelector('[data-evo-source-badge="fallback"]'));
+    assert.ok(card(13).querySelector('[data-evo-source-badge="calibration"]'));
+
+    // 2) plugin 待办展示发现版本号徽标与非阻断升级警示
+    const card13 = card(13);
+    assert.match(card13.textContent, /发现于 v1\.4\.0/);
+    assert.match(card13.querySelector('.evo-item-note.is-warn')?.textContent || '', /1\.4\.0.*1\.6\.0/);
+
+    // 3) 带 scopeHint:'global' 的报告卡片不进入批量审批，开放仅含全局/私有两项的下拉框并默认推荐 memory_global
+    assert.equal(sr.getElementById('evo-batch-select-all'), null, '带 scopeHint:"global" 的语义报告须单卡确认，不得并入批量审批');
+    const sel11 = card(11).querySelector('[data-evo-target-select="11"]');
+    assert.ok(sel11, '带 scopeHint:"global" 的语义报告卡片应展示落地范围下拉框');
+    assert.equal(sel11.value, 'memory_global');
+    const optValues = sel11.querySelectorAll('option').map((o) => o.value);
+    assert.deepEqual(optValues, ['memory_global', 'memory_private']);
+    card(11).querySelector('[data-evo-action="approve_private"]').click();
+    await waitFor(() => calls('decideProposal').length === 1);
+    assert.equal(calls('decideProposal')[0].proposalId, 11);
+    assert.equal(calls('decideProposal')[0].targetKind, 'memory_global');
+
+    // 4) 按来源筛选为 fallback 时仅显示兜底草稿且收起多分组标题；选 other 无结果时点清除筛选可恢复待审列表
+    const sourceSel = sr.getElementById('evo-inbox-source');
+    sourceSel.value = 'fallback';
+    sourceSel.dispatch('change');
+    assert.equal(sr.querySelectorAll('[data-proposal-id]').length, 1);
+    assert.ok(card(12));
+    assert.equal(sr.querySelectorAll('[data-evo-source-group]').length, 0);
+
+    sourceSel.value = 'other';
+    sourceSel.dispatch('change');
+    assert.equal(sr.querySelectorAll('[data-proposal-id]').length, 0);
+    const resetBtn = sr.getElementById('btn-evo-reset-inbox-filter');
+    assert.ok(resetBtn, '来源筛选为空时应展示清除筛选按钮');
+    resetBtn.click();
+    await waitFor(() => sr.querySelectorAll('[data-proposal-id]').length === 3);
+    assert.equal(sr.getElementById('evo-inbox-source').value, '');
+  }, {
+    'evolution.listInbox': () => ({ items }),
+    'evolution.decideProposal': () => ({ ok: true, decision: 'approved', targetKind: 'memory_global' })
+  });
+});

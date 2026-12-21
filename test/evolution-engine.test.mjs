@@ -178,12 +178,11 @@ test('validateProposalInput: 覆盖 D3 合法提案 token 税估算与各类非�
   );
 });
 
-test('R1 黄金命令对：阈值达成生成提案、单会话不达标保留、黑名单丢弃、重复挖掘去重累加', () => {
-  const dataDir = makeTempDir('tg-r1-data-');
+test('确定性挖掘不再从 cmd_fail_then_fix 直出机械命令避坑提案，保留原始记录供 /evolve 语义提炼', () => {
+  const dataDir = makeTempDir('tg-r1-removed-data-');
   const now = Date.parse('2026-12-10T10:00:00Z');
   const wsHash = 'ws-r1-001';
 
-  // 1) 初始仅 2 次（不达 3 次阈值），不应生成提案也不应标为 processed=1
   insertFrictionSignals(
     [
       {
@@ -206,92 +205,9 @@ test('R1 黄金命令对：阈值达成生成提案、单会话不达标保留�
         fingerprint: 'fp-build-miss',
         payload: { failedCommand: 'npm test', successCommand: 'npm run build && npm test', program: 'npm', errorSummary: 'Missing build output' }
       },
-      // 2) 单会话 3 次（uniqueSessions = 1 < 2），不应生成提案
-      {
-        uid: 'r1-single-1',
-        ts: now - 3000,
-        workspaceHash: wsHash,
-        conversationId: 'conv-only-1',
-        signalType: 'cmd_fail_then_fix',
-        target: 'node app.mjs | port busy',
-        fingerprint: 'fp-single-sess',
-        payload: { failedCommand: 'node app.mjs', successCommand: 'node app.mjs --port 0', program: 'node' }
-      },
-      {
-        uid: 'r1-single-2',
-        ts: now - 2000,
-        workspaceHash: wsHash,
-        conversationId: 'conv-only-1',
-        signalType: 'cmd_fail_then_fix',
-        target: 'node app.mjs | port busy',
-        fingerprint: 'fp-single-sess',
-        payload: { failedCommand: 'node app.mjs', successCommand: 'node app.mjs --port 0', program: 'node' }
-      },
-      {
-        uid: 'r1-single-3',
-        ts: now - 1000,
-        workspaceHash: wsHash,
-        conversationId: 'conv-only-1',
-        signalType: 'cmd_fail_then_fix',
-        target: 'node app.mjs | port busy',
-        fingerprint: 'fp-single-sess',
-        payload: { failedCommand: 'node app.mjs', successCommand: 'node app.mjs --port 0', program: 'node' }
-      },
-      // 3) 命中黑名单 ECONNREFUSED（3 次 3 会话），应直接丢弃并标 processed=1
-      {
-        uid: 'r1-net-1',
-        ts: now - 3000,
-        workspaceHash: wsHash,
-        conversationId: 'conv-n1',
-        signalType: 'cmd_fail_then_fix',
-        target: 'curl http://localhost:3000 | ECONNREFUSED 127.0.0.1:3000',
-        fingerprint: 'fp-econnrefused'
-      },
-      {
-        uid: 'r1-net-2',
-        ts: now - 2000,
-        workspaceHash: wsHash,
-        conversationId: 'conv-n2',
-        signalType: 'cmd_fail_then_fix',
-        target: 'curl http://localhost:3000 | ECONNREFUSED 127.0.0.1:3000',
-        fingerprint: 'fp-econnrefused'
-      },
-      {
-        uid: 'r1-net-3',
-        ts: now - 1000,
-        workspaceHash: wsHash,
-        conversationId: 'conv-n3',
-        signalType: 'cmd_fail_then_fix',
-        target: 'curl http://localhost:3000 | ECONNREFUSED 127.0.0.1:3000',
-        fingerprint: 'fp-econnrefused'
-      }
-    ],
-    { dataDir, now }
-  );
-
-  const round1 = runDeterministicMining({ dataDir, workspaceHash: wsHash, now });
-  assert.equal(round1.skipped, false);
-  assert.equal(round1.r1.proposalsCreated, 0);
-  assert.equal(round1.r1.blacklisted, 3);
-  assert.equal(listInboxProposals({ dataDir, workspaceHash: wsHash }).length, 0);
-
-  // 验证黑名单行已标 processed=1，未达标行仍为 processed=0
-  const dbCheck = openEvolutionDb({ dataDir, readOnly: true });
-  try {
-    const netRows = dbCheck.prepare("SELECT processed FROM friction_signals WHERE fingerprint = 'fp-econnrefused'").all();
-    assert.ok(netRows.every((r) => r.processed === 1), '黑名单信号应立即标记 processed=1');
-    const pendingRows = dbCheck.prepare("SELECT processed FROM friction_signals WHERE fingerprint = 'fp-build-miss'").all();
-    assert.ok(pendingRows.every((r) => r.processed === 0), '未达标信号应保留 processed=0 等待累积');
-  } finally {
-    dbCheck.close();
-  }
-
-  // 4) 补齐第 3 次（conv-3），达到阈值并生成提案
-  insertFrictionSignals(
-    [
       {
         uid: 'r1-a-3',
-        ts: now + 1000,
+        ts: now - 3000,
         workspaceHash: wsHash,
         conversationId: 'conv-3',
         signalType: 'cmd_fail_then_fix',
@@ -300,38 +216,24 @@ test('R1 黄金命令对：阈值达成生成提案、单会话不达标保留�
         payload: { failedCommand: 'npm test', successCommand: 'npm run build && npm test', program: 'npm', errorSummary: 'Missing build output' }
       }
     ],
-    { dataDir, now: now + 1000 }
+    { dataDir, now }
   );
 
-  const round2 = runDeterministicMining({ dataDir, workspaceHash: wsHash, now: now + 2000 });
-  assert.equal(round2.r1.proposalsCreated, 1);
-  assert.equal(round2.r1.consumedSignals, 3);
+  const res = runDeterministicMining({ dataDir, workspaceHash: wsHash, now });
+  assert.equal(res.ok, true);
+  assert.equal(res.skipped, false);
+  assert.equal('r1' in res, false);
+  assert.equal(res.r2.proposalsCreated, 0);
+  assert.equal(listInboxProposals({ dataDir, workspaceHash: wsHash }).length, 0);
 
-  const proposals = listInboxProposals({ dataDir, workspaceHash: wsHash, status: 'pending' });
-  assert.equal(proposals.length, 1);
-  assert.equal(proposals[0].targetKind, 'memory_private');
-  assert.equal(proposals[0].estimatedTokenTax, 0);
-  assert.equal(proposals[0].draftPayload.category, 'cmd_pattern');
-  assert.deepEqual(proposals[0].draftPayload.errorSignatures, ['fp-build-miss']);
-  assert.match(proposals[0].draftPayload.guidance, /症状/);
-  assert.match(proposals[0].draftPayload.guidance, /成功做法/);
-  assert.equal(proposals[0].evidence.count, 3);
-
-  // 5) 再次出现同指纹 3 次（2 会话），应命中 pending 去重并累加 evidence.count=6
-  insertFrictionSignals(
-    [
-      { uid: 'r1-b-1', ts: now + 5000, workspaceHash: wsHash, conversationId: 'conv-4', signalType: 'cmd_fail_then_fix', target: 'npm test | Missing build output', fingerprint: 'fp-build-miss' },
-      { uid: 'r1-b-2', ts: now + 6000, workspaceHash: wsHash, conversationId: 'conv-5', signalType: 'cmd_fail_then_fix', target: 'npm test | Missing build output', fingerprint: 'fp-build-miss' },
-      { uid: 'r1-b-3', ts: now + 7000, workspaceHash: wsHash, conversationId: 'conv-5', signalType: 'cmd_fail_then_fix', target: 'npm test | Missing build output', fingerprint: 'fp-build-miss' }
-    ],
-    { dataDir, now: now + 7000 }
-  );
-
-  const round3 = runDeterministicMining({ dataDir, workspaceHash: wsHash, now: now + 8000 });
-  assert.equal(round3.r1.deduplicated, 1);
-  const proposalsAfterDup = listInboxProposals({ dataDir, workspaceHash: wsHash, status: 'pending' });
-  assert.equal(proposalsAfterDup.length, 1, '同工作区+同指纹提案 pending 态应去重而不新增行');
-  assert.equal(proposalsAfterDup[0].evidence.count, 6);
+  const dbCheck = openEvolutionDb({ dataDir, readOnly: true });
+  try {
+    const rows = dbCheck.prepare("SELECT processed FROM friction_signals WHERE fingerprint = 'fp-build-miss'").all();
+    assert.equal(rows.length, 3);
+    assert.ok(rows.every((r) => r.processed === 0), 'cmd_fail_then_fix 应保留供 /evolve 作为 fixes 证据');
+  } finally {
+    dbCheck.close();
+  }
 });
 
 test('D6+R2 门禁校准：UI Craft 无编辑 >=5 与 skip-review >=5 生成校准提案（含 30m 边界与 review_defect 抑制）', () => {
@@ -1284,31 +1186,49 @@ test('Minor-1 挖掘中途出现 CLI 独占锁：R1/R2/R3 写库节点前复查�
         target: 'ui_craft'
       },
       {
-        uid: 'mid-cmd-1',
-        ts: now - 4000,
+        uid: 'mid-esc-1',
+        ts: now - 5000,
         workspaceHash: wsHash,
         conversationId: 'conv-mid-1',
-        signalType: 'cmd_fail_then_fix',
-        target: 'npm test | miss',
-        fingerprint: 'fp-mid-1'
+        signalType: 'escape_hatch',
+        target: '#skip-review',
+        payload: { tag: '#skip-review' }
       },
       {
-        uid: 'mid-cmd-2',
+        uid: 'mid-esc-2',
+        ts: now - 4000,
+        workspaceHash: wsHash,
+        conversationId: 'conv-mid-2',
+        signalType: 'escape_hatch',
+        target: '#skip-review',
+        payload: { tag: '#skip-review' }
+      },
+      {
+        uid: 'mid-esc-3',
         ts: now - 3000,
         workspaceHash: wsHash,
-        conversationId: 'conv-mid-2',
-        signalType: 'cmd_fail_then_fix',
-        target: 'npm test | miss',
-        fingerprint: 'fp-mid-1'
+        conversationId: 'conv-mid-3',
+        signalType: 'escape_hatch',
+        target: '#skip-review',
+        payload: { tag: '#skip-review' }
       },
       {
-        uid: 'mid-cmd-3',
+        uid: 'mid-esc-4',
         ts: now - 2000,
         workspaceHash: wsHash,
-        conversationId: 'conv-mid-2',
-        signalType: 'cmd_fail_then_fix',
-        target: 'npm test | miss',
-        fingerprint: 'fp-mid-1'
+        conversationId: 'conv-mid-4',
+        signalType: 'escape_hatch',
+        target: '#skip-review',
+        payload: { tag: '#skip-review' }
+      },
+      {
+        uid: 'mid-esc-5',
+        ts: now - 1000,
+        workspaceHash: wsHash,
+        conversationId: 'conv-mid-5',
+        signalType: 'escape_hatch',
+        target: '#skip-review',
+        payload: { tag: '#skip-review' }
       }
     ],
     { dataDir, now }
@@ -1343,22 +1263,22 @@ test('formatDeterministicMiningSummary: 未达门槛与 /evolve 原始线索给�
   insertFrictionSignals(
     [
       {
-        uid: 'ms-r1-1',
+        uid: 'ms-esc-1',
         ts: now - 5000,
         workspaceHash: wsHash,
         conversationId: 'conv-a',
-        signalType: 'cmd_fail_then_fix',
-        target: 'npm test | fail A',
-        fingerprint: 'fp-under-1'
+        signalType: 'escape_hatch',
+        target: '#skip-review',
+        payload: { tag: '#skip-review' }
       },
       {
-        uid: 'ms-r1-2',
+        uid: 'ms-esc-2',
         ts: now - 4000,
         workspaceHash: wsHash,
         conversationId: 'conv-b',
-        signalType: 'cmd_fail_then_fix',
-        target: 'npm test | fail A',
-        fingerprint: 'fp-under-1'
+        signalType: 'escape_hatch',
+        target: '#skip-review',
+        payload: { tag: '#skip-review' }
       },
       {
         uid: 'ms-inj-1',
@@ -1386,8 +1306,7 @@ test('formatDeterministicMiningSummary: 未达门槛与 /evolve 原始线索给�
     now,
     readTranscriptEntries: () => []
   });
-  assert.equal(mining.r1.belowThresholdGroups, 1);
-  assert.equal(mining.r1.maxGroupOccurrences, 2);
+  assert.equal(mining.r2.pendingCalibrationSignals, 2);
   assert.equal(mining.d6.deferred, 1);
 
   const zeroMsg = formatDeterministicMiningSummary({
@@ -1395,16 +1314,14 @@ test('formatDeterministicMiningSummary: 未达门槛与 /evolve 原始线索给�
     summary: { signalsBreakdown: { deterministicPending: 3, evolvePending: 12 } }
   });
   assert.match(zeroMsg, /暂无新增提案/);
-  assert.match(zeroMsg, /1 组命令修复未达 >=3 次且跨 >=2 会话门槛/);
+  assert.match(zeroMsg, /2 条校准信号未达 >=5 次门槛/);
   assert.match(zeroMsg, /1 条注入观测未满 30 分钟窗口/);
   assert.match(zeroMsg, /12 条原始摩擦线索需在会话运行 \/evolve/);
 
   const hitMsg = formatDeterministicMiningSummary({
     mining: {
       skipped: false,
-      r1: { proposalsCreated: 2, deduplicated: 1 },
-      r2: { proposalsCreated: 0, deduplicated: 0 },
-      r3: { proposalsCreated: 0, deduplicated: 0 }
+      r2: { proposalsCreated: 2, deduplicated: 1 }
     },
     summary: { signalsBreakdown: { deterministicPending: 0, evolvePending: 5 } }
   });

@@ -165,7 +165,7 @@ import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.5.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.6.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -2655,7 +2655,7 @@ export function createCdpBridge(options = {}) {
           ...(rawKind ? { targetKind: rawKind } : {}),
           limit
         });
-        const preflight = preflightInbox(rawItems, { dataDir });
+        const preflight = preflightInbox(rawItems, { dataDir, pluginRoot });
         // 记忆修订提案附上目标记忆的当前内容，供收件箱显示 diff
         const updateIds = [...new Set(rawItems
           .filter((p) => p.targetKind === 'memory_update')

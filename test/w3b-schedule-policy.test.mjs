@@ -125,7 +125,7 @@ test('跨周只计实际改变的原剔除项；校准明确上下限，忽略�
   assert.equal(next.entry.feedback.discarded, 3);
   assert.equal(next.entry.feedback.overturnRate, 2 / 3);
   assert.equal(next.entry.extraction, 'overturned');
-  assert.equal(next.policy.minEvidenceSessions, 1);
+  assert.equal(next.policy.minEvidenceSessions, 2);
   assert.equal(next.policy.globalSignals, 9);
   assert.equal(next.policy.missedSessions, 2);
   ctx.now += DAY * 7;
@@ -134,6 +134,7 @@ test('跨周只计实际改变的原剔除项；校准明确上下限，忽略�
     missedSessions: 0, minEvidenceSessions: 99, projectSignals: -1, globalSignals: 1000, reminderCount: 1000,
     guard: false, idleDays: 1, failedSessions: 1, quota: 0
   }), { missedSessions: 2, minEvidenceSessions: 4, projectSignals: 5, globalSignals: 30, reminderCount: 10 });
+  assert.equal(normalizeEvolutionPolicy({ minEvidenceSessions: 1 }).minEvidenceSessions, 2);
 });
 
 test('合并或拆分后的整组撤销按同一份复审提案只计一次', t => {

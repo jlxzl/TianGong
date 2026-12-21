@@ -29,7 +29,7 @@ import {
 import { stopSidecarInstances } from './sidecar-client.mjs';
 
 const DEFAULT_REPO = 'jlxzl/TianGong';
-const DEFAULT_FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.5.0';
+const DEFAULT_FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.6.0';
 const REPO_SLUG_REGEX = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
 const SEMVER_PARSE_REGEX = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
@@ -106,6 +106,14 @@ export function readInstalledVersion(pluginRoot, fallbackVersion = '0.0.0') {
     // Fail-Open 回退默认版本
   }
   return fallbackVersion;
+}
+
+/**
+ * 读取当前插件安装版本（优先显式 pluginRoot，次选环境变量，兜底内建版本号）
+ */
+export function getCurrentPluginVersion(pluginRoot = '') {
+  const root = String(pluginRoot || process.env.PLUGIN_ROOT || process.env.AGY_PLUGIN_ROOT || '').trim();
+  return readInstalledVersion(root, DEFAULT_FALLBACK_VERSION);
 }
 
 function normalizePendingReleaseNotes(raw) {

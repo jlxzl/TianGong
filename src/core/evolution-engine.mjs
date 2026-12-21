@@ -94,6 +94,7 @@ import { REPO_REL, ensureRepoTiangongMigrated, resolveReviewChecklistPath } from
 import { resolveSafeLsOrigin } from './quota-sampler.mjs';
 import { loadSettings } from './settings.mjs';
 import { decodeTextFile, decodeUtf8Text, describeEncoding, encodeText, splitLinesWithByteRanges, textEol } from './text-file-encoding.mjs';
+import { compareVersions, getCurrentPluginVersion } from './updater.mjs';
 import {
   normalizeWorkspaceRoot,
   realpathWithNearestAncestor,
@@ -110,17 +111,15 @@ const SEMANTIC_EVOLVE_CREATE_TIMEOUT_MS = 10000;
 const semanticEvolveLaunchingWorkspaces = new Set();
 const recentSemanticEvolveLaunches = new Map();
 
-export const R1_BLACKLIST_RE =
-  /ECONNREFUSED|ENOTFOUND|ETIMEDOUT|404 Not Found|ERESOLVE|Could not resolve host|network error|timeout of \d+ms exceeded/i;
-
 export const INJECT_OUTCOME_WINDOW_MS = 30 * 60 * 1000;
 export const DEFAULT_ANCHOR_THROTTLE_MS = 10 * 60 * 1000;
 
 const DAY_MS = 24 * 3600 * 1000;
 const SEVEN_DAYS_MS = 7 * DAY_MS;
+const R2_ADOPTION_LOOKBACK_DAYS = 30;
+const R2_OTHER_WS_ADOPTION_SUPPRESS_RATE = 0.6;
+const R2_GLOBAL_ADOPTION_SUPPRESS_RATE = 0.7;
 const D6_BATCH_LIMIT = 50;
-const R1_MIN_OCCURRENCES = 3;
-const R1_MIN_UNIQUE_SESSIONS = 2;
 const R2_MIN_SIGNALS = 5;
 const MAX_TRANSCRIPT_SCAN_BYTES = 512 * 1024;
 const MAX_JSON_FILE_BYTES = 1024 * 1024;
@@ -817,6 +816,15 @@ export function validateProposalInput(raw) {
     }
     const scopeReason = safeTruncateChars(String(rawScopeReason || '').trim(), MAX_SCOPE_REASON_CHARS);
 
+    const rawScopeHint = draft.scopeHint ?? draft.scope_hint ?? '';
+    if (rawScopeHint !== '' && typeof rawScopeHint !== 'string') {
+      return { ok: false, reason: 'draftPayload.scopeHint 必须为字符串' };
+    }
+    const scopeHint = String(rawScopeHint || '').trim();
+    if (scopeHint && (scopeHint !== 'global' || targetKind !== 'memory_private')) {
+      return { ok: false, reason: "draftPayload.scopeHint 仅在 memory_private 提案中允许为 'global'" };
+    }
+
     const memFields = validateMemoryDraftExtras({ ...draft, title: memTitle });
     if (!memFields.ok) return memFields;
 
@@ -830,7 +838,8 @@ export function validateProposalInput(raw) {
       keywords: kwCheck.value,
       ...(anchorsCheck.value.length > 0 ? { codeAnchors: anchorsCheck.value } : {}),
       ...(stackTag ? { stackTag } : {}),
-      ...(scopeReason ? { scopeReason } : {})
+      ...(scopeReason ? { scopeReason } : {}),
+      ...(scopeHint ? { scopeHint } : {})
     };
   } else if (targetKind === 'tier_change' || targetKind === 'rule_patch') {
     const checked = targetKind === 'tier_change' ? validateTierDraft(draft) : validateRulePatchDraft(draft);
@@ -1177,88 +1186,73 @@ function markSignalIdsProcessed(dataDir, ids) {
   }
 }
 
-function buildCommandPairProposal({ wsHash, fingerprint, rows }) {
-  const sessions = [];
-  const sessionSeen = new Set();
-  const commands = [];
-  const cmdSeen = new Set();
-  const keywords = [];
-  const kwSeen = new Set();
+/**
+ * 评估某通道的全局关闭校准提案是否应被跨工作区正向采纳率抑制。
+ * - uiCraft.autoInjectEnabled / sculta3d.autoInjectEnabled 均为本机全局开关；
+ * - 若其他工作区在近 30 天内已有稳定高编辑采纳（otherEdited >= minSignals 且采纳率 >= 60%），
+ *   或全机整体长期高采纳（totalEdited >= minSignals 且总采纳率 >= 70%），
+ *   说明误唤醒仅集中在单一异常工作区或偶发噪音，不得提议关闭全机自动注入。
+ */
+export function shouldSuppressGlobalCalibrationByAdoption(channelAdoption, targetWsHash, minSignals = R2_MIN_SIGNALS) {
+  const byWs = channelAdoption?.byWs instanceof Map ? channelAdoption.byWs : new Map();
+  const totalEdited = Math.max(0, Number(channelAdoption?.totalEdited) || 0);
+  const totalNoEdit = Math.max(0, Number(channelAdoption?.totalNoEdit) || 0);
+  const wsKey = String(targetWsHash || '').trim();
+  // 其他工作区统计仅计入已知非空 workspace_hash，避免未归属记录（''）误充其他工作区证据
+  let otherEdited = 0;
+  let otherNoEdit = 0;
+  for (const [k, rec] of byWs.entries()) {
+    if (!k || k === wsKey) continue;
+    otherEdited += Math.max(0, Number(rec?.edited) || 0);
+    otherNoEdit += Math.max(0, Number(rec?.noEdit) || 0);
+  }
+  const otherTotal = otherEdited + otherNoEdit;
+  const total = totalEdited + totalNoEdit;
+  const otherRate = otherTotal > 0 ? otherEdited / otherTotal : 0;
+  const totalRate = total > 0 ? totalEdited / total : 0;
 
-  let sampleFailedCmd = '';
-  let sampleSuccessCmd = '';
-  let sampleError = '';
-  let sampleProgram = '';
+  if (otherEdited >= minSignals && otherRate >= R2_OTHER_WS_ADOPTION_SUPPRESS_RATE) {
+    return { suppress: true, reason: 'other_workspaces_high_adoption', otherEdited, otherNoEdit, totalEdited, totalNoEdit };
+  }
+  if (totalEdited >= minSignals && totalRate >= R2_GLOBAL_ADOPTION_SUPPRESS_RATE) {
+    return { suppress: true, reason: 'global_high_adoption', otherEdited, otherNoEdit, totalEdited, totalNoEdit };
+  }
+  return { suppress: false, reason: '', otherEdited, otherNoEdit, totalEdited, totalNoEdit };
+}
 
-  for (const row of rows) {
-    const convId = String(row.conversation_id || '').trim();
-    if (convId && !sessionSeen.has(convId)) {
-      sessionSeen.add(convId);
-      sessions.push(convId);
-    }
-
+function summarizeChannelAdoption(rows) {
+  const createBucket = () => ({ byWs: new Map(), totalEdited: 0, totalNoEdit: 0 });
+  const summary = {
+    ui_craft: createBucket(),
+    sculta_3d: createBucket()
+  };
+  for (const row of Array.isArray(rows) ? rows : []) {
     const payload = safeParseJsonObject(row.payload_json);
-    const targetParts = String(row.target || '').split('|');
-    const failedCmd = String(payload.failedCommand || payload.command || targetParts[0] || '').trim();
-    const successCmd = String(payload.successCommand || payload.fix || payload.fixCommand || failedCmd).trim();
-    const errSummary = String(payload.errorSummary || payload.error || targetParts.slice(1).join('|') || '').trim();
-    const prog = String(payload.program || extractCommandProgram(failedCmd || successCmd || '') || '').trim();
-
-    if (!sampleFailedCmd && failedCmd) sampleFailedCmd = failedCmd;
-    if (!sampleSuccessCmd && successCmd) sampleSuccessCmd = successCmd;
-    if (!sampleError && errSummary) sampleError = errSummary;
-    if (!sampleProgram && prog) sampleProgram = prog;
-
-    for (const c of [failedCmd, successCmd]) {
-      if (c && !cmdSeen.has(c) && commands.length < 10) {
-        cmdSeen.add(c);
-        commands.push(c);
-      }
+    const rawChannel = String(payload.channel || row.target || '').trim();
+    const channel = rawChannel === 'sculta3d' ? 'sculta_3d' : rawChannel;
+    if (channel !== 'ui_craft' && channel !== 'sculta_3d') continue;
+    const outcome = String(payload.outcome || row.fingerprint || '').trim();
+    if (outcome !== 'edited' && outcome !== 'no_edit') continue;
+    const ws = String(row.workspace_hash || '').trim();
+    const bucket = summary[channel];
+    let rec = bucket.byWs.get(ws);
+    if (!rec) {
+      rec = { edited: 0, noEdit: 0 };
+      bucket.byWs.set(ws, rec);
     }
-    if (prog && !kwSeen.has(prog) && keywords.length < MAX_MEMORY_KEYWORDS) {
-      kwSeen.add(prog);
-      keywords.push(prog);
+    if (outcome === 'edited') {
+      rec.edited += 1;
+      bucket.totalEdited += 1;
+    } else {
+      rec.noEdit += 1;
+      bucket.totalNoEdit += 1;
     }
   }
-
-  const cmdLabel = sampleProgram || sampleFailedCmd.split(/\s+/)[0] || 'command';
-  const fpTag = fingerprint ? safeTruncateChars(fingerprint, 8) : 'pattern';
-  const title = safeTruncateChars(`命令避坑：${cmdLabel} (${fpTag})`, MAX_MEMORY_TITLE_CHARS);
-  const rationale = safeTruncateChars(
-    `在 ${sessions.length} 个会话中累计出现 ${rows.length} 次失败后修复模式（指纹 ${fingerprint || fpTag}），建议沉淀为项目私有避坑记忆。`,
-    MAX_PROPOSAL_RATIONALE_CHARS
-  );
-
-  const symptomLine = `症状：执行 \`${safeTruncateChars(sampleFailedCmd || cmdLabel, 140)}\` 报错（${safeTruncateChars(sampleError || fingerprint, 200)}）。`;
-  const fixLine = `成功做法：按正确前提或参数执行 \`${safeTruncateChars(sampleSuccessCmd || sampleFailedCmd || cmdLabel, 140)}\` 通过验证。`;
-  const guidance = safeTruncateChars(`${symptomLine}\n${fixLine}`, MAX_FULL_GUIDANCE_CHARS);
-
-  return {
-    workspaceHash: wsHash,
-    targetKind: 'memory_private',
-    title,
-    rationale,
-    dedupeKey: computeProposalDedupeKey(wsHash, 'memory_private', title),
-    evidence: {
-      count: rows.length,
-      sessions,
-      commands,
-      fingerprint
-    },
-    draftPayload: {
-      category: 'cmd_pattern',
-      title,
-      guidance,
-      pathGlobs: [],
-      errorSignatures: fingerprint ? [fingerprint] : [],
-      keywords
-    },
-    estimatedTokenTax: 0
-  };
+  return summary;
 }
 
 /**
- * 执行一次确定性双环挖掘（D6 注入效果回采 -> R1 黄金命令对 -> R2 门禁校准）
+ * 执行一次确定性挖掘（D6 注入效果回采 -> R2 门禁校准；cmd_fail_then_fix 统一交由 /evolve 语义提炼作为 fixes 证据消费）
  */
 export function runDeterministicMining({
   dataDir,
@@ -1275,16 +1269,13 @@ export function runDeterministicMining({
     skipped: false,
     reason: '',
     d6: { processedInjects: 0, edited: 0, noEdit: 0, deferred: 0 },
-    r1: {
-      groupsEvaluated: 0,
-      belowThresholdGroups: 0,
-      maxGroupOccurrences: 0,
+    r2: {
       proposalsCreated: 0,
       deduplicated: 0,
-      blacklisted: 0,
-      consumedSignals: 0
-    },
-    r2: { proposalsCreated: 0, deduplicated: 0, consumedSignals: 0, pendingCalibrationSignals: 0 }
+      consumedSignals: 0,
+      pendingCalibrationSignals: 0,
+      suppressedByGlobalAdoption: 0
+    }
   };
 
   if (miningRunning) {
@@ -1333,9 +1324,9 @@ export function runDeterministicMining({
       dbD6.close();
     }
 
-    // 2) 读取 R1、R2 候选数据（只读快照，随后释放连接再独立调用 createInboxProposal）
-    let cmdPairRows = [];
+    // 2) 读取 R2 候选数据（只读快照，随后释放连接再独立调用 createInboxProposal）
     let injectOutcomeRows = [];
+    let adoptionOutcomeRows = [];
     let escapeRows = [];
 
     const dbRead = openEvolutionDb({ dataDir: resolvedDataDir, readOnly: true });
@@ -1345,107 +1336,33 @@ export function runDeterministicMining({
         const pending = dbRead.prepare(`SELECT * FROM friction_signals WHERE signal_type = ? AND processed = 0
           ${wsFilter ? 'AND workspace_hash = ?' : ''} AND NOT ${verificationSql()} ORDER BY ts ASC, id ASC`);
         const rows = type => wsFilter ? pending.all(type, wsFilter) : pending.all(type);
-        cmdPairRows = rows('cmd_fail_then_fix');
         injectOutcomeRows = rows('inject_outcome');
         escapeRows = rows('escape_hatch');
+        // 跨工作区核验近 30 天全库 inject_outcome 采纳率（不受 wsFilter 与 processed 限制），防止单一非前端项目误关全局开关
+        const adoptionSinceMs = nowMs - R2_ADOPTION_LOOKBACK_DAYS * DAY_MS;
+        adoptionOutcomeRows = dbRead.prepare(`
+          SELECT workspace_hash, target, fingerprint, payload_json
+          FROM friction_signals
+          WHERE signal_type = 'inject_outcome'
+            AND ts >= ?
+            AND NOT ${verificationSql()}
+        `).all(adoptionSinceMs);
       }
     } finally {
       try { dbRead?.close(); } catch { /* noop */ }
     }
 
-    // 3) R1 黄金命令对聚合与黑名单过滤
-    const r1Stats = {
-      groupsEvaluated: 0,
-      belowThresholdGroups: 0,
-      maxGroupOccurrences: 0,
+    // 3) R2 门禁校准（仅生成提案，绝不自动改配置）
+    const r2Stats = {
       proposalsCreated: 0,
       deduplicated: 0,
-      blacklisted: 0,
-      consumedSignals: 0
+      consumedSignals: 0,
+      pendingCalibrationSignals: 0,
+      suppressedByGlobalAdoption: 0
     };
-    const blacklistedIds = [];
-    const r1Groups = new Map();
-
-    for (const row of cmdPairRows) {
-      const payload = safeParseJsonObject(row.payload_json);
-      const inspectText = [
-        row.target,
-        payload.errorSummary,
-        payload.normalizedError,
-        payload.failedCommand,
-        payload.successCommand
-      ].filter(Boolean).join('\n');
-
-      if (R1_BLACKLIST_RE.test(inspectText)) {
-        blacklistedIds.push(row.id);
-        r1Stats.blacklisted += 1;
-        continue;
-      }
-
-      const ws = String(row.workspace_hash || '').trim();
-      const fp = String(row.fingerprint || '').trim();
-      const groupKey = `${ws}\u0000${fp || String(row.target || '')}`;
-      let grp = r1Groups.get(groupKey);
-      if (!grp) {
-        grp = { wsHash: ws, fingerprint: fp, rows: [], sessions: new Set() };
-        r1Groups.set(groupKey, grp);
-      }
-      grp.rows.push(row);
-      const convId = String(row.conversation_id || '').trim();
-      if (convId) grp.sessions.add(convId);
-    }
-
+    const adoptionByChannel = summarizeChannelAdoption(adoptionOutcomeRows);
     if (shouldYieldForLock()) {
-      return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats };
-    }
-
-    if (blacklistedIds.length > 0) {
-      markSignalIdsProcessed(resolvedDataDir, blacklistedIds);
-    }
-
-    const r1ConsumedIds = [];
-    for (const grp of r1Groups.values()) {
-      r1Stats.groupsEvaluated += 1;
-      if (grp.rows.length < R1_MIN_OCCURRENCES || grp.sessions.size < R1_MIN_UNIQUE_SESSIONS) {
-        r1Stats.belowThresholdGroups += 1;
-        if (grp.rows.length > r1Stats.maxGroupOccurrences) {
-          r1Stats.maxGroupOccurrences = grp.rows.length;
-        }
-        continue;
-      }
-      if (shouldYieldForLock()) {
-        return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats };
-      }
-      const proposal = buildCommandPairProposal({
-        wsHash: grp.wsHash,
-        fingerprint: grp.fingerprint,
-        rows: grp.rows
-      });
-      const createRes = createInboxProposal(proposal, {
-        dataDir: resolvedDataDir,
-        inboxSoftCap,
-        skipIfLocked: false,
-        now: nowMs
-      });
-      if (!createRes.rejected && !createRes.skipped && createRes.id) {
-        if (createRes.deduplicated) r1Stats.deduplicated += 1;
-        else r1Stats.proposalsCreated += 1;
-        for (const r of grp.rows) {
-          r1ConsumedIds.push(r.id);
-        }
-      }
-    }
-    if (r1ConsumedIds.length > 0) {
-      if (shouldYieldForLock()) {
-        return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats };
-      }
-      r1Stats.consumedSignals = markSignalIdsProcessed(resolvedDataDir, r1ConsumedIds);
-    }
-
-    // 4) R2 门禁校准（仅生成提案，绝不自动改配置）
-    const r2Stats = { proposalsCreated: 0, deduplicated: 0, consumedSignals: 0, pendingCalibrationSignals: 0 };
-    if (shouldYieldForLock()) {
-      return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats, r2: r2Stats };
+      return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r2: r2Stats };
     }
     const r2ConsumedIds = [];
     const uiNoEditByWs = new Map();
@@ -1508,8 +1425,14 @@ export function runDeterministicMining({
           r2Stats.pendingCalibrationSignals += rows.length;
           continue;
         }
+        const adoptionCheck = shouldSuppressGlobalCalibrationByAdoption(adoptionByChannel[spec.channel], ws, R2_MIN_SIGNALS);
+        if (adoptionCheck.suppress) {
+          r2Stats.suppressedByGlobalAdoption += 1;
+          for (const r of rows) r2ConsumedIds.push(r.id);
+          continue;
+        }
         if (shouldYieldForLock()) {
-          return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats, r2: r2Stats };
+          return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r2: r2Stats };
         }
         const sessions = [...new Set(rows.map((r) => String(r.conversation_id || '').trim()).filter(Boolean))];
         const createRes = createInboxProposal(
@@ -1522,7 +1445,9 @@ export function runDeterministicMining({
             evidence: {
               count: rows.length,
               sessions,
-              channel: spec.channel
+              channel: spec.channel,
+              globalEdited: adoptionCheck.totalEdited,
+              globalNoEdit: adoptionCheck.totalNoEdit
             },
             draftPayload: spec.buildDraftPayload(rows.length),
             estimatedTokenTax: 0
@@ -1570,7 +1495,7 @@ export function runDeterministicMining({
 
       if (recentDefectCount > 0) continue;
       if (shouldYieldForLock()) {
-        return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats, r2: r2Stats };
+        return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r2: r2Stats };
       }
 
       const sessions = [...new Set(rows.map((r) => String(r.conversation_id || '').trim()).filter(Boolean))];
@@ -1610,7 +1535,7 @@ export function runDeterministicMining({
 
     if (r2ConsumedIds.length > 0) {
       if (shouldYieldForLock()) {
-        return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r1: r1Stats, r2: r2Stats };
+        return { ...emptyResult, skipped: true, reason: 'exclusive_lock', d6: d6Res, r2: r2Stats };
       }
       r2Stats.consumedSignals = markSignalIdsProcessed(resolvedDataDir, r2ConsumedIds);
     }
@@ -1620,7 +1545,6 @@ export function runDeterministicMining({
       skipped: false,
       reason: '',
       d6: d6Res,
-      r1: r1Stats,
       r2: r2Stats
     };
   } catch (err) {
@@ -1651,16 +1575,11 @@ export function formatDeterministicMiningSummary({ mining = null, anchorAudit = 
     return `演进挖掘已跳过（${mining.reason || '未就绪'}）`;
   }
 
-  const r1 = mining?.r1 || {};
   const r2 = mining?.r2 || {};
   const d6 = mining?.d6 || {};
 
-  const createdCount =
-    Number(r1.proposalsCreated || 0) +
-    Number(r2.proposalsCreated || 0);
-  const deduplicatedCount =
-    Number(r1.deduplicated || 0) +
-    Number(r2.deduplicated || 0);
+  const createdCount = Number(r2.proposalsCreated || 0);
+  const deduplicatedCount = Number(r2.deduplicated || 0);
 
   const audits = Array.isArray(anchorAudit) ? anchorAudit : [];
   let anchorStaled = 0;
@@ -1690,12 +1609,6 @@ export function formatDeterministicMiningSummary({ mining = null, anchorAudit = 
   }
 
   const reasons = [];
-  const belowThreshold = Number(r1.belowThresholdGroups || 0);
-  if (belowThreshold > 0) {
-    const maxOcc = Number(r1.maxGroupOccurrences || 0);
-    const maxHint = maxOcc > 0 ? `，最高 ${maxOcc} 次` : '';
-    reasons.push(`${belowThreshold} 组命令修复未达 >=${R1_MIN_OCCURRENCES} 次且跨 >=${R1_MIN_UNIQUE_SESSIONS} 会话门槛${maxHint}`);
-  }
   const deferredInjects = Number(d6.deferred || 0);
   if (deferredInjects > 0) {
     reasons.push(`${deferredInjects} 条注入观测未满 30 分钟窗口`);
@@ -1703,6 +1616,10 @@ export function formatDeterministicMiningSummary({ mining = null, anchorAudit = 
   const pendingCal = Number(r2.pendingCalibrationSignals || 0);
   if (pendingCal > 0) {
     reasons.push(`${pendingCal} 条校准信号未达 >=${R2_MIN_SIGNALS} 次门槛`);
+  }
+  const suppressedCal = Number(r2.suppressedByGlobalAdoption || 0);
+  if (suppressedCal > 0) {
+    reasons.push(`${suppressedCal} 组全局校准因跨工作区高采纳已抑制`);
   }
   if (evolvePending > 0) {
     reasons.push(`另有 ${evolvePending} 条原始摩擦线索需在会话运行 /evolve 语义提炼`);
@@ -2664,10 +2581,11 @@ export function recoverInboxFileApprovals({ dataDir, proposalId, workspaceRoot, 
 }
 
 // 与最终审批共用原始证据校验。列表仅做只读预判，不消费提案或生成写入凭据。
-export function preflightInbox(items, { dataDir, now = Date.now() } = {}) {
+export function preflightInbox(items, { dataDir, pluginRoot = '', currentPluginVersion = '', now = Date.now() } = {}) {
   const checks = new Map();
   const pending = items.filter(p => p.status === 'pending');
   if (!pending.length) return checks;
+  const installedPluginVersion = String(currentPluginVersion || getCurrentPluginVersion(pluginRoot)).trim();
   const unavailable = { state: 'unavailable', message: '暂时无法核验，请稍后重新核验。' };
   for (const p of pending) checks.set(p.id, unavailable);
   let db;
@@ -2726,8 +2644,19 @@ export function preflightInbox(items, { dataDir, now = Date.now() } = {}) {
         }
         const related = (siblings.get(draft.memoryId) || []).filter(id => id !== p.id);
         const note = related.length ? ` 与提案 ${related.map(id => '#' + id).join('、')} 涉及同一记忆，处理后须重新核验。` : '';
-        checks.set(p.id, { state: grant.revalidated ? 'revalidated' : 'ready',
-          message: (grant.revalidated ? '原证据完整，新增同向记录或仅健康度变化已核验。' : '证据预检通过，采纳时会再核验。') + note });
+        let pluginUpgradeNotice = '';
+        if (p.targetKind === 'rule_patch' && draft.target === 'plugin' && draft.pluginVersion && installedPluginVersion) {
+          const cmp = compareVersions(installedPluginVersion, draft.pluginVersion);
+          if (cmp !== null && cmp > 0) {
+            pluginUpgradeNotice = `插件已从 v${draft.pluginVersion} 升级至 v${installedPluginVersion}，请核实是否仍需处理。`;
+          }
+        }
+        const upgradeTail = pluginUpgradeNotice ? ` ${pluginUpgradeNotice}` : '';
+        checks.set(p.id, {
+          state: grant.revalidated ? 'revalidated' : 'ready',
+          message: (grant.revalidated ? '原证据完整，新增同向记录或仅健康度变化已核验。' : '证据预检通过，采纳时会再核验。') + note + upgradeTail,
+          ...(pluginUpgradeNotice ? { pluginUpgradeNotice, discoveredPluginVersion: draft.pluginVersion, currentPluginVersion: installedPluginVersion } : {})
+        });
       } catch { /* 单条损坏不影响其余项；保持不可核验。 */ }
     }
   } catch { /* 数据库不可用不抬高许可。 */ }
@@ -2777,11 +2706,21 @@ export function applyInboxProposalDecision({
   }
 
   if (proposal.status !== 'pending') {
+    const canRetryPromotedGlobal = Boolean(
+      cleanDecision === 'approved' &&
+      targetKind === 'memory_global' &&
+      proposal.targetKind === 'memory_private' &&
+      proposal.evidence?.source === 'evolve_report' &&
+      proposal.evidence?.sourceKind === 'semantic' &&
+      proposal.draftPayload?.scopeHint === 'global' &&
+      listProjectMemories({ dataDir: resolvedDataDir, scope: 'global', status: 'active' })
+        .some((m) => Number(m.sourceEvidence?.proposalId) === Number(proposal.id))
+    );
     // 旧入口的同意重发只确认已经完成，不能再次写入共享文件或改变落地类型。
     if (proposal.targetKind !== 'stale_cleanup' && proposal.status === cleanDecision &&
-        !targetMode && (!targetKind || targetKind === proposal.targetKind)) {
+        !targetMode && (!targetKind || targetKind === proposal.targetKind || canRetryPromotedGlobal)) {
       return { ok: true, skipped: true, reason: 'already_decided', decision: cleanDecision,
-        proposalId: proposal.id, targetKind: proposal.targetKind };
+        proposalId: proposal.id, targetKind: canRetryPromotedGlobal ? 'memory_global' : proposal.targetKind };
     }
     return { ok: false, skipped: false, reason: 'proposal_changed', error: '提案已处理，请刷新收件箱。' };
   }
@@ -2869,7 +2808,12 @@ export function applyInboxProposalDecision({
       return { ok: false, reason: 'insufficient_evidence', error: '当前工程样本不能复核原提案，请等待下次采集。' };
     }
   }
-  if (fromReport && (effectiveKind !== proposal.targetKind || cleanStackTagOverride ||
+  const allowReportGlobalHint =
+    proposal.evidence?.sourceKind === 'semantic' &&
+    proposal.targetKind === 'memory_private' &&
+    effectiveKind === 'memory_global' &&
+    rawDraft.scopeHint === 'global';
+  if (fromReport && ((effectiveKind !== proposal.targetKind && !allowReportGlobalHint) || cleanStackTagOverride ||
       (proposal.workspaceHash && workspaceRoot && normalizedWsHash !== proposal.workspaceHash))) {
     return { ok: false, reason: 'scope_mismatch', error: '提炼报告绑定了原项目和写入范围，请按原提案审批。' };
   }
@@ -2907,10 +2851,13 @@ export function applyInboxProposalDecision({
     effectiveKind === 'memory_stack' ||
     effectiveKind === 'memory_global'
   ) {
+    const draftForValidation = effectiveKind === 'memory_global' && draft.scopeHint === 'global'
+      ? Object.fromEntries(Object.entries(draft).filter(([k]) => k !== 'scopeHint' && k !== 'scope_hint'))
+      : draft;
     const validation = validateProposalInput({
       ...proposal,
       targetKind: effectiveKind,
-      draftPayload: draft
+      draftPayload: draftForValidation
     });
     if (!validation.ok) {
       return { ok: false, skipped: false, reason: 'invalid_proposal', error: validation.reason };

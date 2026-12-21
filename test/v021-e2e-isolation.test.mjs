@@ -15,6 +15,7 @@ import { buildReleaseNotes } from '../scripts/extract-release-notes.mjs';
 import { computeErrorFingerprint } from '../src/core/error-fingerprint.mjs';
 import {
   acquireExclusiveLock,
+  createInboxProposal,
   getEvolutionSummary,
   getExclusiveLockPath,
   getMemoryIndexPath,
@@ -228,64 +229,40 @@ test('用例 A：隔离 Sidecar 全链路（采集 -> 归并 -> 挖掘 -> 收件
     assert.equal(healthRes.json?.cdp?.attachedWindows, 0);
     assert.equal(healthRes.json?.cdp?.everConnected, false);
 
-    // 通过 appendPendingSignal 写入 3 条相同报错指纹、跨 2 个会话的 cmd_fail_then_fix 信号（非黑名单 target）
+    // 通过 appendPendingSignal 写入 5 条 #skip-review 信号（验证归并 + R2 挖掘）与记忆提案（验证审批 + 召回链路）
     const errText = 'Error: MSB3021 Unable to copy file bin/Debug/TianGongDemo.dll to target';
     const errFp = computeErrorFingerprint(errText);
     assert.ok(errFp, '应生成非空报错指纹');
     const baseTs = Date.now() - 10_000;
 
-    appendPendingSignal({
-      type: 'cmd_fail_then_fix',
-      signalType: 'cmd_fail_then_fix',
-      conversationId: 'conv-e2e-1',
-      workspaceHash: env.wsHash,
-      target: 'dotnet build | MSB3021',
-      fingerprint: errFp,
-      ts: baseTs + 1,
-      payload: {
-        failedCommand: 'dotnet build',
-        successCommand: 'dotnet build --no-incremental',
-        errorSummary: errText,
-        program: 'dotnet'
-      }
-    }, { dataDir: env.dataDir });
+    for (let i = 1; i <= 4; i += 1) {
+      appendPendingSignal({
+        type: 'escape_hatch',
+        signalType: 'escape_hatch',
+        conversationId: `conv-e2e-${i}`,
+        workspaceHash: env.wsHash,
+        target: '#skip-review',
+        fingerprint: '#skip-review',
+        ts: baseTs + i,
+        payload: { tag: '#skip-review' }
+      }, { dataDir: env.dataDir });
+    }
 
-    appendPendingSignal({
-      type: 'cmd_fail_then_fix',
-      signalType: 'cmd_fail_then_fix',
-      conversationId: 'conv-e2e-2',
-      workspaceHash: env.wsHash,
-      target: 'dotnet build | MSB3021',
-      fingerprint: errFp,
-      ts: baseTs + 2,
-      payload: {
-        failedCommand: 'dotnet build',
-        successCommand: 'dotnet build --no-incremental',
-        errorSummary: errText,
-        program: 'msbuild'
-      }
-    }, { dataDir: env.dataDir });
-
-    // 先归并前 2 条信号（不足 3 条不会触发挖掘成案，同时推进 lastMiningAt 基线）
+    // 先归并前 4 条信号（不足 5 条不会触发 R2 挖掘成案，同时推进 lastMiningAt 基线）
     const firstMaint = await handle.runEvolutionMaintenanceOnce();
     assert.equal(firstMaint.ok, true);
     assert.equal(firstMaint.skipped, false);
 
-    // 写入第 3 条信号后再次归并入库，验证待归并文件被完全消费且尚未经定时触发成案
+    // 写入第 5 条信号后再次归并入库，验证待归并文件被完全消费且尚未经定时触发成案
     appendPendingSignal({
-      type: 'cmd_fail_then_fix',
-      signalType: 'cmd_fail_then_fix',
-      conversationId: 'conv-e2e-1',
+      type: 'escape_hatch',
+      signalType: 'escape_hatch',
+      conversationId: 'conv-e2e-5',
       workspaceHash: env.wsHash,
-      target: 'dotnet build | MSB3021',
-      fingerprint: errFp,
-      ts: baseTs + 3,
-      payload: {
-        failedCommand: 'dotnet build',
-        successCommand: 'dotnet build --no-incremental',
-        errorSummary: errText,
-        program: 'dotnet'
-      }
+      target: '#skip-review',
+      fingerprint: '#skip-review',
+      ts: baseTs + 5,
+      payload: { tag: '#skip-review' }
     }, { dataDir: env.dataDir });
 
     const secondMaint = await handle.runEvolutionMaintenanceOnce();
@@ -295,7 +272,7 @@ test('用例 A：隔离 Sidecar 全链路（采集 -> 归并 -> 挖掘 -> 收件
     const pendingBytes = readFileSync(getPendingSignalsPath(env.dataDir)).length;
     const offsetDoc = JSON.parse(readFileSync(getPendingOffsetPath(env.dataDir), 'utf8'));
     assert.equal(offsetDoc.offset, pendingBytes, '归并后 pending offset 应推进到队列文件末尾');
-    assert.ok(getEvolutionSummary({ dataDir: env.dataDir }).signalsTotal >= 3);
+    assert.ok(getEvolutionSummary({ dataDir: env.dataDir }).signalsTotal >= 5);
 
     const preMiningInbox = await callRpc(handle, 'evolution.listInbox', {
       workspaceRoot: env.wsDir,
@@ -304,7 +281,7 @@ test('用例 A：隔离 Sidecar 全链路（采集 -> 归并 -> 挖掘 -> 收件
     assert.equal(preMiningInbox.status, 200);
     assert.equal(preMiningInbox.json?.result?.items?.length, 0, '手动调用挖掘 RPC 前收件箱应为空');
 
-    // 通过真实 HTTP POST /rpc 触发挖掘，再查询收件箱确认产生 pending 提案
+    // 通过真实 HTTP POST /rpc 触发 R2 挖掘，再写入一条 memory_private 提案校验完整审批与记忆召回闭环
     const miningRes = await callRpc(handle, 'evolution.runMiningNow', {
       workspaceRoot: env.wsDir
     });
@@ -312,7 +289,24 @@ test('用例 A：隔离 Sidecar 全链路（采集 -> 归并 -> 挖掘 -> 收件
     assert.equal(miningRes.json?.ok, true);
     assert.equal(miningRes.json?.result?.ok, true);
     assert.equal(miningRes.json?.result?.skipped, false);
-    assert.equal(miningRes.json?.result?.mining?.r1?.proposalsCreated, 1);
+    assert.equal(miningRes.json?.result?.mining?.r2?.proposalsCreated, 1);
+
+    const seededMemProp = createInboxProposal({
+      workspaceHash: env.wsHash,
+      targetKind: 'memory_private',
+      title: 'dotnet build 遇 MSB3021 改用 --no-incremental',
+      rationale: '隔离 E2E 验证审批落盘与错误指纹召回闭环',
+      dedupeKey: `e2e-mem-${errFp}`,
+      evidence: { count: 3, sessions: ['conv-e2e-1', 'conv-e2e-2'], fingerprint: errFp },
+      draftPayload: {
+        category: 'build',
+        title: 'dotnet build 遇 MSB3021 改用 --no-incremental',
+        guidance: '遇到 MSB3021 无法复制目标 DLL 时改用 dotnet build --no-incremental。',
+        errorSignatures: [errFp],
+        keywords: ['dotnet', 'msbuild']
+      }
+    }, { dataDir: env.dataDir, skipIfLocked: false });
+    assert.ok(seededMemProp.id > 0);
 
     const inboxRes = await callRpc(handle, 'evolution.listInbox', {
       workspaceRoot: env.wsDir,
@@ -320,7 +314,7 @@ test('用例 A：隔离 Sidecar 全链路（采集 -> 归并 -> 挖掘 -> 收件
     });
     assert.equal(inboxRes.status, 200);
     const pendingItems = inboxRes.json?.result?.items || [];
-    assert.ok(pendingItems.length >= 1, '挖掘后收件箱应出现 pending 提案');
+    assert.ok(pendingItems.length >= 2, '挖掘与投递后收件箱应出现校准与记忆 pending 提案');
     const proposal = pendingItems.find(
       (item) => item.targetKind === 'memory_private' && item.evidence?.fingerprint === errFp
     );
@@ -473,59 +467,20 @@ test('用例 B：CLI 独占锁共存避让与释放后恢复', async () => {
     assert.equal(baseMaint.ok, true);
     assert.equal(baseMaint.skipped, false);
 
-    // 持独占锁前先写入 3 条跨会话信号并触发一次挖掘产生 1 条 pending 提案
-    const lockErrText = 'Error: TS2345 Argument of type string is not assignable to parameter of type number';
-    const lockErrFp = computeErrorFingerprint(lockErrText);
-    assert.ok(lockErrFp, '应生成非空报错指纹');
+    // 持独占锁前先写入 5 条 #skip-review 信号并触发一次 R2 挖掘产生 1 条 pending 提案
     const lockBaseTs = Date.now() - 5000;
-
-    appendPendingSignal({
-      type: 'cmd_fail_then_fix',
-      signalType: 'cmd_fail_then_fix',
-      conversationId: 'conv-lock-base-1',
-      workspaceHash: env.wsHash,
-      target: 'tsc --noEmit | TS2345',
-      fingerprint: lockErrFp,
-      ts: lockBaseTs + 1,
-      payload: {
-        failedCommand: 'tsc --noEmit',
-        successCommand: 'tsc --noEmit --strict',
-        errorSummary: lockErrText,
-        program: 'tsc'
-      }
-    }, { dataDir: env.dataDir });
-
-    appendPendingSignal({
-      type: 'cmd_fail_then_fix',
-      signalType: 'cmd_fail_then_fix',
-      conversationId: 'conv-lock-base-2',
-      workspaceHash: env.wsHash,
-      target: 'tsc --noEmit | TS2345',
-      fingerprint: lockErrFp,
-      ts: lockBaseTs + 2,
-      payload: {
-        failedCommand: 'tsc --noEmit',
-        successCommand: 'tsc --noEmit --strict',
-        errorSummary: lockErrText,
-        program: 'tsc'
-      }
-    }, { dataDir: env.dataDir });
-
-    appendPendingSignal({
-      type: 'cmd_fail_then_fix',
-      signalType: 'cmd_fail_then_fix',
-      conversationId: 'conv-lock-base-1',
-      workspaceHash: env.wsHash,
-      target: 'tsc --noEmit | TS2345',
-      fingerprint: lockErrFp,
-      ts: lockBaseTs + 3,
-      payload: {
-        failedCommand: 'tsc --noEmit',
-        successCommand: 'tsc --noEmit --strict',
-        errorSummary: lockErrText,
-        program: 'tsc'
-      }
-    }, { dataDir: env.dataDir });
+    for (let i = 1; i <= 5; i += 1) {
+      appendPendingSignal({
+        type: 'escape_hatch',
+        signalType: 'escape_hatch',
+        conversationId: `conv-lock-base-${i}`,
+        workspaceHash: env.wsHash,
+        target: '#skip-review',
+        fingerprint: '#skip-review',
+        ts: lockBaseTs + i,
+        payload: { tag: '#skip-review' }
+      }, { dataDir: env.dataDir });
+    }
 
     const preLockMining = await callRpc(handle, 'evolution.runMiningNow', {
       workspaceRoot: env.wsDir
@@ -534,7 +489,7 @@ test('用例 B：CLI 独占锁共存避让与释放后恢复', async () => {
     assert.equal(preLockMining.json?.ok, true);
     assert.equal(preLockMining.json?.result?.ok, true);
     assert.equal(preLockMining.json?.result?.skipped, false);
-    assert.equal(preLockMining.json?.result?.mining?.r1?.proposalsCreated, 1);
+    assert.equal(preLockMining.json?.result?.mining?.r2?.proposalsCreated, 1);
 
     const offsetPath = getPendingOffsetPath(env.dataDir);
     assert.equal(existsSync(offsetPath), true);
@@ -547,7 +502,7 @@ test('用例 B：CLI 独占锁共存避让与释放后恢复', async () => {
     });
     assert.equal(preLockInbox.status, 200);
     const pendingProposal = (preLockInbox.json?.result?.items || []).find(
-      (item) => item.targetKind === 'memory_private' && item.evidence?.fingerprint === lockErrFp
+      (item) => item.targetKind === 'tiangong_calibration'
     );
     assert.ok(pendingProposal?.id > 0, '持独占锁前应先挖掘产生 1 条 pending 提案');
 

@@ -193,12 +193,12 @@ test('项目受管片段须二次确认。写入和撤销最后一刻转热时�
   assert.equal(existsSync(join(ctx.workspaceRoot, '.git')), false);
 });
 
-test('手写规则只读，既有原文、无末行换行、真实行号在差异中可见，插件只导出可撤销待办', t => {
+test('手写规则只读，既有原文、无末行换行、真实行号在差异中可见；插件导出结构化版本待办不依赖 rules/AGENTS.md', t => {
   const ctx = env(t);
   const content = '第一行\n第二行\n第三行\n原有规则';
   for (const [target, path] of [
     ['project_suggestion', join(ctx.workspaceRoot, '.agents', 'AGENTS.md')],
-    ['host', join(ctx.configRoot, 'AGENTS.md')], ['plugin', join(ctx.pluginRoot, 'rules', 'AGENTS.md')]
+    ['host', join(ctx.configRoot, 'AGENTS.md')]
   ]) {
     setFile(path, content);
     const opts = submit(ctx, target);
@@ -207,17 +207,29 @@ test('手写规则只读，既有原文、无末行换行、真实行号在差�
     assert.match(p.diff, /@@ -1,4 \+1,5 @@/);
     assert.ok(p.diff.includes('-原有规则\n\\ No newline at end of file\n+原有规则\n+- ' + text));
     const res = approve(opts, { cacheStateFn: warm });
-    assert.equal(res.status, target === 'plugin' ? 'exported' : 'suggested');
-    if (target === 'plugin') {
-      assert.ok(readFileSync(res.outputPath, 'utf8').includes(p.diff));
-      assert.equal(undoRulePatch(opts).status, 'undone');
-      assert.equal(existsSync(res.outputPath), false);
-    } else {
-      assert.equal(res.outputPath, '');
-      assert.equal(undoRulePatch(opts).ok, false);
-    }
+    assert.equal(res.status, 'suggested');
+    assert.equal(res.outputPath, '');
+    assert.equal(undoRulePatch(opts).ok, false);
     assert.equal(readFileSync(path, 'utf8'), content);
   }
+
+  // 插件待办脱离 rules/AGENTS.md 假 diff，记录发现版本并在升级后提示核实
+  setFile(join(ctx.pluginRoot, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '1.6.0' }));
+  const pluginOpts = submit(ctx, 'plugin', { pluginVersion: '1.4.0' });
+  const p = preview(pluginOpts);
+  assert.equal(p.path, p.outputPath);
+  assert.match(p.diff, /# 天工插件开发待办/);
+  assert.match(p.diff, /发现时插件版本：v1\.4\.0/);
+  assert.equal(p.diff.includes('@@ -'), false, '插件待办不得生成针对 rules/AGENTS.md 的假 unified diff');
+  assert.equal(p.pluginVersion, '1.4.0');
+  assert.equal(p.currentPluginVersion, '1.6.0');
+  assert.equal(p.versionOutdated, true);
+  assert.match(p.pluginUpgradeNotice, /1\.4\.0.*1\.6\.0/);
+  const res = approve(pluginOpts, { cacheStateFn: warm });
+  assert.equal(res.status, 'exported');
+  assert.equal(readFileSync(res.outputPath, 'utf8'), p.diff);
+  assert.equal(undoRulePatch(pluginOpts).status, 'undone');
+  assert.equal(existsSync(res.outputPath), false);
 });
 
 test('预览哈希绑定收件箱行和原件，拒绝改目标、改草案、串项目、用旧差异批准及驳回后重放', t => {

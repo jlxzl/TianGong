@@ -41,6 +41,7 @@ import {
   classifyErrorCategory,
   computeErrorFingerprint,
   extractErrorFocusText,
+  isBlueprintCheckAcceptancePreflight,
   normalizeErrorText
 } from './error-fingerprint.mjs';
 import { getEventsPath } from './events.mjs';
@@ -591,11 +592,16 @@ export function extractToolCallsFromEntry(entry, { traceWrites = false, traceRea
 
     if (BATCH_CHECK_TOOLS.has(lower)) {
       const cmds = [];
+      const batchCommands = [];
       for (const item of unwrapArray(args.commands)) {
         const c = typeof item === 'string'
           ? item.trim()
           : unwrapText(item?.command ?? item?.CommandLine ?? item?.cmd);
-        if (c) cmds.push(c);
+        const name = typeof item === 'object' && item ? unwrapText(item.name ?? item.label) : '';
+        if (c) {
+          cmds.push(c);
+          batchCommands.push({ name, command: c });
+        }
       }
       const joined = cmds.join(' && ');
       addCall({
@@ -603,6 +609,8 @@ export function extractToolCallsFromEntry(entry, { traceWrites = false, traceRea
         toolName: rawName,
         command: joined,
         program: cmds[0] ? extractCommandProgram(cmds[0]) : '',
+        isBatchCheck: true,
+        batchCommands,
         cwd,
         editPaths: []
       });
@@ -761,10 +769,26 @@ function stripLeadingCommandPrefix(rawCmd) {
   return text;
 }
 
+const SCRIPT_RUNNERS = new Set([
+  'node', 'python', 'python3', 'py', 'tsx', 'ts-node', 'deno', 'bun',
+  'pwsh', 'powershell', 'bash', 'sh', 'ruby', 'perl', 'php'
+]);
+const FILE_TARGET_RUNNERS = new Set([
+  'pwsh', 'powershell', 'bash', 'sh', 'make', 'docker-compose', 'compose'
+]);
+const VALUE_TAKING_OPTIONS = new Set([
+  '-c', '--cwd', '--prefix', '--manifest-path', '-w', '--workspace', '--repo',
+  '--dir', '--config', '-m', '-p', '--print', '-e', '--eval', '-command', '--project',
+  '--solution', '--configuration', '--framework', '--runtime', '--filter', '--output',
+  '-o', '--target', '-r', '--require', '--import', '--loader', '--conditions',
+  '--env-file', '--slice', '--phase', '--conversation', '--data-dir', '--app-data-dir'
+]);
+const SUBCOMMAND_TOKEN_RE = /^[a-z][a-z0-9:_-]{1,40}$/i;
+
 function extractTargetTokens(rawCmd) {
   const prog = extractCommandProgram(rawCmd);
   const cleaned = stripLeadingCommandPrefix(unwrapJsonString(rawCmd)).replace(/\s+/g, ' ').trim();
-  if (!cleaned) return { prog, tokens: [] };
+  if (!cleaned) return { prog, tokens: [], firstFlag: '' };
 
   const parts = cleaned.match(/"[^"]*"|'[^']*'|\S+/g) || [];
   const rawTokens = parts.map((p) => p.replace(/^['"]|['"]$/g, ''));
@@ -776,7 +800,10 @@ function extractTargetTokens(rawCmd) {
   }
   if (startIdx < rawTokens.length) startIdx += 1;
 
+  const isScriptRunner = SCRIPT_RUNNERS.has(prog);
   const nonFlags = [];
+  let firstFlag = '';
+  let sawFlagAfterScript = false;
   for (let i = startIdx; i < rawTokens.length; i += 1) {
     const tok = rawTokens[i];
     if (!tok || tok === '--') {
@@ -784,18 +811,38 @@ function extractTargetTokens(rawCmd) {
       continue;
     }
     if (tok.startsWith('-')) {
-      // 跳过典型带值选项的参数（如 -File foo.ps1 不跳过目标文件名，-Filter / -k 仅保留有意义的脚本路径）
-      if (/^-(?:file|f)$/i.test(tok) && i + 1 < rawTokens.length) {
+      const lowerTok = tok.toLowerCase();
+      if (!firstFlag) firstFlag = lowerTok;
+      // 仅对脚本/构建运行器的 -File / -f 保留脚本目标名；其余已知带值选项跳过其参数值，避免目录/配置值污染目标识别
+      if (/^-(?:file|f)$/i.test(tok) && FILE_TARGET_RUNNERS.has(prog) && i + 1 < rawTokens.length) {
         nonFlags.push(rawTokens[i + 1].replace(/\\/g, '/').toLowerCase());
         i += 1;
+        if (nonFlags.length >= 2) break;
+        continue;
+      }
+      if (!lowerTok.includes('=') && (VALUE_TAKING_OPTIONS.has(lowerTok) || tok === '-C') && i + 1 < rawTokens.length) {
+        i += 1;
+        continue;
+      }
+      // 仅在脚本路径之后遇到未知非内联选项时阻断后续裸词作为子命令（已知 --workspace/--data-dir 等带值选项后置子命令仍可识别）
+      if (isScriptRunner && nonFlags.length === 1 && !lowerTok.includes('=') && !VALUE_TAKING_OPTIONS.has(lowerTok) && tok !== '-C') {
+        sawFlagAfterScript = true;
       }
       continue;
     }
-    nonFlags.push(tok.replace(/\\/g, '/').toLowerCase());
+    const normalized = tok.replace(/\\/g, '/').toLowerCase();
+    if (isScriptRunner && nonFlags.length === 1) {
+      // 脚本运行器仅把紧跟脚本路径之后的裸子命令词纳入目标（排除 --flag 后的值、版本号或文件路径参数）
+      if (!sawFlagAfterScript && SUBCOMMAND_TOKEN_RE.test(tok)) {
+        nonFlags.push(normalized);
+      }
+      break;
+    }
+    nonFlags.push(normalized);
     if (nonFlags.length >= 2) break;
   }
 
-  return { prog, tokens: nonFlags };
+  return { prog, tokens: nonFlags, firstFlag };
 }
 
 /**
@@ -811,11 +858,9 @@ export function isSameCommandTarget(failedCmd, successCmd) {
   const parsedB = extractTargetTokens(successCmd);
   if (!parsedA.prog || parsedA.prog !== parsedB.prog) return false;
 
-  if (parsedA.tokens.length === 0) {
-    return true;
-  }
-  if (parsedB.tokens.length === 0) {
-    return false;
+  if (parsedA.tokens.length === 0 || parsedB.tokens.length === 0) {
+    if (parsedA.tokens.length !== parsedB.tokens.length) return false;
+    return Boolean(parsedA.firstFlag && parsedA.firstFlag === parsedB.firstFlag);
   }
 
   if (COMMAND_SUBRUNNERS.has(parsedA.prog) && (parsedA.tokens[0] === 'run' || parsedA.tokens[0] === 'exec')) {
@@ -831,7 +876,126 @@ export function isSameCommandTarget(failedCmd, successCmd) {
     return Boolean(scriptB && parsedA.tokens[0] === scriptB);
   }
 
-  return parsedA.tokens[0] === parsedB.tokens[0];
+  if (parsedA.tokens[0] !== parsedB.tokens[0]) return false;
+
+  // 脚本类 CLI（node/python/pwsh 等）若任意一方带显式子命令，必须子命令一致才允许配对
+  if (SCRIPT_RUNNERS.has(parsedA.prog) && (parsedA.tokens[1] || parsedB.tokens[1])) {
+    return parsedA.tokens[1] === parsedB.tokens[1];
+  }
+
+  return true;
+}
+
+const BATCH_MD_SECTION_HEADER_RE = /^##\s+\[(PASS|FAIL|TIMEOUT)(?:\s+([^\]]*))?\]\s*(.*)$/i;
+const BATCH_BULLET_SECTION_HEADER_RE = /^-\s+\[(PASS|FAIL|TIMEOUT)(?:\s+([^\]]*))?\]\s*(.*)$/i;
+const BATCH_SUMMARY_HEADER_RE = /^Checks:\s*\d+\/\d+\s+passed\b/im;
+
+function matchBatchCommandByName(rawLabel, batchCommands = []) {
+  const cleanLabel = String(rawLabel || '')
+    .replace(/\s*\(\s*\d+\s*ms\s*\)\s*$/i, '')
+    .replace(/\s*\(\s*exit(?: code)?[:=\s]+-?\d+\s*\)\s*$/i, '')
+    .replace(/\s*\(`[^`]*`\)\s*:?.*$/, '')
+    .trim();
+  if (!cleanLabel || !Array.isArray(batchCommands) || batchCommands.length === 0) return '';
+  const exact = batchCommands.find((b) => b && b.name && b.name.trim() === cleanLabel);
+  if (exact?.command) return exact.command;
+  const ci = batchCommands.find((b) => b && b.name && b.name.trim().toLowerCase() === cleanLabel.toLowerCase());
+  return ci?.command || '';
+}
+
+/**
+ * 切分 fast_run_checks 批量回执中的子检查块，隔离 [PASS] 与 [FAIL]/[TIMEOUT] 子命令和子输出，
+ * 避免前面通过的测试/命令日志污染失败指纹、报错摘要或测试文件归因。
+ */
+export function extractBatchCheckSubBlocks(multilineText, batchCommands = []) {
+  const raw = String(multilineText || '');
+  if (!raw.trim()) return { isBatchFormat: false, failedBlocks: [], passedBlocks: [] };
+
+  const lines = raw.split(/\r?\n/);
+  const sections = [];
+  let current = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const mdMatch = BATCH_MD_SECTION_HEADER_RE.exec(line);
+    // 已进入 ## [FAIL]/[TIMEOUT] 详情块时，仅接受下一个 ## [...] 标题切块，避免子命令 stdout 内的 "- [PASS]" / "- [FAIL]" 行误拆块
+    const bulletMatch = !mdMatch && current?.kind !== 'md' ? BATCH_BULLET_SECTION_HEADER_RE.exec(line) : null;
+    const m = mdMatch || bulletMatch;
+    if (m) {
+      if (current) sections.push(current);
+      const kind = mdMatch ? 'md' : 'bullet';
+      const status = m[1].toLowerCase();
+      const bracketMeta = String(m[2] || '').trim();
+      const headerRest = String(m[3] || '').trim();
+      const exitMatch = /\bexit(?: code)?[:=\s]+(-?\d+)\b/i.exec(`${bracketMeta} ${headerRest}`);
+      const inlineCmdMatch = /\(`([^`]+)`\)/.exec(headerRest);
+      current = {
+        kind,
+        status,
+        exitCode: exitMatch ? Number(exitMatch[1]) : (status === 'pass' ? 0 : null),
+        headerRest,
+        inlineCmd: inlineCmdMatch ? inlineCmdMatch[1].trim() : '',
+        rawLines: [line],
+        bodyLines: []
+      };
+      continue;
+    }
+    if (current) {
+      current.rawLines.push(line);
+      current.bodyLines.push(line);
+    }
+  }
+  if (current) sections.push(current);
+
+  const hasSummary = BATCH_SUMMARY_HEADER_RE.test(raw);
+  const hasMarkdownSection = /^##\s+\[(?:PASS|FAIL|TIMEOUT)/im.test(raw);
+  const isBatchFormat = sections.length > 0 && (hasSummary || hasMarkdownSection);
+  if (!isBatchFormat) {
+    return { isBatchFormat: false, failedBlocks: [], passedBlocks: [] };
+  }
+
+  const failedBlocks = [];
+  const passedBlocks = [];
+  for (const sec of sections) {
+    let cmdFromBody = '';
+    const outputLines = [];
+    let consumedCmdLine = sec.kind !== 'md';
+    for (const bLine of sec.bodyLines) {
+      if (!consumedCmdLine && !cmdFromBody) {
+        const trimmed = bLine.trim();
+        if (!trimmed) continue;
+        if (trimmed.startsWith('$ ')) {
+          cmdFromBody = trimmed.slice(2).trim();
+          consumedCmdLine = true;
+          continue;
+        }
+        consumedCmdLine = true;
+      }
+      outputLines.push(bLine);
+    }
+    const command = cmdFromBody || sec.inlineCmd || matchBatchCommandByName(sec.headerRest, batchCommands);
+    let output = outputLines.join('\n').trim();
+    if (sec.status === 'timeout') {
+      const timeoutTag = `[TIMEOUT] ${sec.headerRest}`.trim();
+      output = output ? `${timeoutTag}\n${output}` : timeoutTag;
+    } else if (!output) {
+      output = sec.rawLines.join('\n').trim();
+    }
+    const block = {
+      status: sec.status,
+      exitCode: sec.exitCode,
+      command,
+      output,
+      raw: sec.rawLines.join('\n').trim()
+    };
+    if (sec.status === 'pass') {
+      passedBlocks.push(block);
+    } else {
+      failedBlocks.push(block);
+    }
+  }
+
+  return { isBatchFormat: true, failedBlocks, passedBlocks };
 }
 
 /**
@@ -1248,12 +1412,20 @@ export function extractTranscriptFrictionSignals(
         // 命令原文入状态与线索前统一脱敏（密钥、令牌、口令、连接串）
         const safeCommand = call.command ? redactCredentialText(call.command) : '';
         const program = safeCommand ? extractCommandProgram(safeCommand) : '';
+        const safeBatchCommands = Array.isArray(call.batchCommands) && call.batchCommands.length > 0
+          ? call.batchCommands.map((b) => ({
+              name: redactCredentialText(String(b?.name || '')),
+              command: redactCredentialText(String(b?.command || ''))
+            }))
+          : undefined;
         pendingQueue.push({
           kind: call.kind,
           callKey: call.callKey,
           toolName: redactCredentialText(call.toolName),
           command: safeCommand,
           program,
+          ...(call.isBatchCheck ? { isBatchCheck: true } : {}),
+          ...(safeBatchCommands ? { batchCommands: safeBatchCommands } : {}),
           truncatedBatchEdit: Boolean(call.truncatedBatchEdit),
           ts: entryTs
         });
@@ -1306,22 +1478,32 @@ export function extractTranscriptFrictionSignals(
         continue;
       }
 
-      const outcome = extractCommandOutcome(entry.content, entry);
-      if (outcome.kind === 'fail' || (outcome.kind === 'neutral' && outcome.exitCode > 0)) {
-        const cmdTarget = matchedCall.command.slice(0, 240);
-        const rawForFingerprint = outcome.multilineText || outcome.cleanText;
+      const recordCommandFailure = ({
+        command,
+        program,
+        exitCode,
+        rawText,
+        cleanFallback = '',
+        neutralOnlyIfTest = false
+      }) => {
+        if (!command || !rawText) return;
+        // blueprint-cli check-acceptance 常规预检缺证返回 exit=1 属于正常编排诊断，不计入命令失败或失败后修复配对
+        if (isBlueprintCheckAcceptancePreflight(command, rawText, { exitCode })) {
+          return;
+        }
+        const cmdTarget = command.slice(0, 240);
         // 指纹沿用报错原文（不可逆哈希，与历史指纹保持一致）；入线索与采集状态的报错文本先脱敏，再截断与归一化，
         // 避免截断后的令牌残片、转小写后的前缀类密钥漏检
-        const safeErrorText = redactCredentialText(rawForFingerprint);
+        const safeErrorText = redactCredentialText(rawText);
         const normalizedErr = normalizeErrorText(safeErrorText);
         const focusedSummary = extractErrorFocusText(safeErrorText).replace(/\s+/g, ' ').trim();
-        const errorSummary = (focusedSummary || redactCredentialText(outcome.cleanText)).slice(0, 300);
+        const errorSummary = (focusedSummary || redactCredentialText(cleanFallback || rawText.replace(/\s+/g, ' ').trim())).slice(0, 300);
         // 非测试命令沿用 scan 的聚焦口径，避免无关堆栈改变历史主题。
         const errorCategory = classifyErrorCategory([errorSummary, normalizedErr].filter(Boolean).join('\n') || cmdTarget);
-        const testFile = failedTestFile(matchedCall.command, safeErrorText, errorCategory);
-        if (outcome.kind === 'neutral' && testFile === null) continue;
-        const fingerprint = computeErrorFingerprint(rawForFingerprint);
-        if (!fingerprint) continue;
+        const testFile = failedTestFile(command, safeErrorText, errorCategory);
+        if (neutralOnlyIfTest && testFile === null) return;
+        const fingerprint = computeErrorFingerprint(rawText);
+        if (!fingerprint) return;
         sessionState.failureCount++;
         const classification = testFile === null ? { category: errorCategory } : { category: 'test_failure', testFile };
 
@@ -1343,9 +1525,9 @@ export function extractTranscriptFrictionSignals(
             ...classification,
             commandTs: matchedCall.ts,
             entryHash: transcriptEntryHash(entry),
-            command: matchedCall.command,
-            program: matchedCall.program,
-            exitCode: outcome.exitCode,
+            command,
+            program,
+            exitCode,
             errorSummary,
             normalizedError: normalizedErr
           }
@@ -1353,8 +1535,9 @@ export function extractTranscriptFrictionSignals(
 
         failedList.push({
           ...classification,
-          command: matchedCall.command,
-          program: matchedCall.program,
+          command,
+          program,
+          exitCode,
           fingerprint,
           errorSummary,
           ts: entryTs
@@ -1362,17 +1545,17 @@ export function extractTranscriptFrictionSignals(
         while (failedList.length > MAX_RECENT_FAILED_CMDS) {
           failedList.shift();
         }
-        continue;
-      }
+      };
 
-      if (outcome.kind === 'success') {
+      const recordCommandSuccess = (successCmd, successProg) => {
+        if (!successCmd) return;
         // 清理过旧失败记录，仅在合理时间窗口内配对失败与后续同命令修复
         const minTs = entryTs - FAILED_CMD_TTL_MS;
         let matchedIdx = -1;
         for (let i = failedList.length - 1; i >= 0; i -= 1) {
           const item = failedList[i];
           if (!item || item.ts < minTs) continue;
-          if (isSameCommandTarget(item.command, matchedCall.command)) {
+          if (isSameCommandTarget(item.command, successCmd)) {
             matchedIdx = i;
             break;
           }
@@ -1381,7 +1564,7 @@ export function extractTranscriptFrictionSignals(
           const failedItem = failedList[matchedIdx];
           // 同时移除与该命令/指纹已配对解决的旧失败记录，避免重复产出 pair
           for (let i = failedList.length - 1; i >= 0; i -= 1) {
-            if (failedList[i].ts < minTs || isSameCommandTarget(failedList[i].command, matchedCall.command)) {
+            if (failedList[i].ts < minTs || isSameCommandTarget(failedList[i].command, successCmd)) {
               failedList.splice(i, 1);
             }
           }
@@ -1403,15 +1586,60 @@ export function extractTranscriptFrictionSignals(
             payload: {
               ...(failedItem.category ? { category: failedItem.category } : {}),
               ...(failedItem.testFile ? { testFile: failedItem.testFile } : {}),
+              ...(failedItem.exitCode != null ? { exitCode: failedItem.exitCode } : {}),
               failedCommand: failedItem.command,
-              successCommand: matchedCall.command,
-              program: failedItem.program || matchedCall.program,
+              successCommand: successCmd,
+              program: failedItem.program || successProg,
               errorSummary: failedItem.errorSummary,
               failedTs: failedItem.ts,
               fixedTs: entryTs
             }
           });
         }
+      };
+
+      const outcome = extractCommandOutcome(entry.content, entry);
+
+      // fast_run_checks 批量回执优先按子检查块拆解，仅对 [FAIL]/[TIMEOUT] 子块计失败与指纹，彻底丢弃 [PASS] 噪声
+      if (matchedCall.isBatchCheck) {
+        const batchRaw = outcome.multilineText || outcome.cleanText;
+        const sub = extractBatchCheckSubBlocks(batchRaw, matchedCall.batchCommands);
+        if (sub.isBatchFormat && (sub.failedBlocks.length > 0 || sub.passedBlocks.length > 0)) {
+          for (const passed of sub.passedBlocks) {
+            if (passed.command) {
+              recordCommandSuccess(passed.command, extractCommandProgram(passed.command) || matchedCall.program);
+            }
+          }
+          for (const failed of sub.failedBlocks) {
+            const subCmd = failed.command || matchedCall.command;
+            const subProg = extractCommandProgram(subCmd) || matchedCall.program;
+            recordCommandFailure({
+              command: subCmd,
+              program: subProg,
+              exitCode: failed.exitCode ?? outcome.exitCode,
+              rawText: failed.output || failed.raw,
+              cleanFallback: (failed.output || failed.raw).replace(/\s+/g, ' ').trim(),
+              neutralOnlyIfTest: false
+            });
+          }
+          continue;
+        }
+      }
+
+      if (outcome.kind === 'fail' || (outcome.kind === 'neutral' && outcome.exitCode > 0)) {
+        recordCommandFailure({
+          command: matchedCall.command,
+          program: matchedCall.program,
+          exitCode: outcome.exitCode,
+          rawText: outcome.multilineText || outcome.cleanText,
+          cleanFallback: outcome.cleanText,
+          neutralOnlyIfTest: outcome.kind === 'neutral'
+        });
+        continue;
+      }
+
+      if (outcome.kind === 'success') {
+        recordCommandSuccess(matchedCall.command, matchedCall.program);
       }
     }
   }
@@ -2722,10 +2950,11 @@ function recheckPendingFallbacks(ctx, { dataDir, appDataDir, skipIfLocked, now }
       if (!rows.length || (!correction && rows.length !== 1) ||
           rows.some((r) => r.payload.writes?.length || ![p.workspaceHash, workspaceHash].includes(r.workspace_hash))) continue;
       const first = rows[0].payload;
-      const build = (hash) => {
+      const build = (hash, { omitSessionLastAt = false } = {}) => {
         const base = { conversationId: cid, ts, workspaceHash: hash, quote: first.quote, contextSummary: first.contextSummary };
         if (!correction) return buildIntentProposal({ ...base, turn: first.turn });
         const proposal = buildCorrectionProposal({ ...base, category: first.category });
+        if (omitSessionLastAt) delete proposal.evidence.sessionLastAt;
         proposal.evidence.quotes = [...new Set(rows.map((r) => r.payload.quote))];
         const summaries = [...new Set(rows.map((r) => r.payload.contextSummary).filter(Boolean))];
         if (summaries.length) proposal.evidence.contextSummaries = summaries;
@@ -2733,8 +2962,10 @@ function recheckPendingFallbacks(ctx, { dataDir, appDataDir, skipIfLocked, now }
       };
       const fields = (v) => [v.workspaceHash, v.targetKind, v.dedupeKey, v.title, v.rationale,
         JSON.stringify(v.evidence), JSON.stringify(v.draftPayload)];
+      // 兼容升级前遗留的不含 sessionLastAt 的历史 correction_fallback 待审项，迁移后补齐新格式字段
+      const before = build(p.workspaceHash, { omitSessionLastAt: correction && !p.evidence?.sessionLastAt });
       const next = build(workspaceHash);
-      if (!update.run(...fields(next), p.id, ...fields(build(p.workspaceHash)), next.dedupeKey, p.id).changes) continue;
+      if (!update.run(...fields(next), p.id, ...fields(before), next.dedupeKey, p.id).changes) continue;
       for (const row of rows) move.run(workspaceHash, row.id, p.workspaceHash);
       updated++;
     }

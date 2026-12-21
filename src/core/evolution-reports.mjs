@@ -12,6 +12,7 @@ import { deriveSignalCluster } from './evolution-scan.mjs';
 import { readVerificationScope } from './verification-scope.mjs';
 import { verificationEvidenceFilter } from './evolution-policy.mjs';
 import { canRetireInTx, reviewEvidenceDigestInTx, supportsReviewDeltaInTx } from './memory-review.mjs';
+import { getCurrentPluginVersion } from './updater.mjs';
 import {
   reminderPatchIssue, createInboxProposalInTx, findMemoryUniqueKeyOwnerInTx, openEvolutionDb,
   readMemorySnapshotInTx, withEvolutionWriteTransaction, withExclusiveLock
@@ -183,8 +184,22 @@ function liveEvidence(db, topic, kind, verification, approval = null) {
   if (delta?.ids.length && !supportsReviewDeltaInTx(db, topic, events, delta.ids, approval.targetKind, approval.draftPayload, approval.now, verification)) {
     throw new ReportError('counter_evidence', '原报告后出现纠正、反例或无法确认方向的新记录，请重新核验并发起复审。');
   }
+  const signalCoverage = new Map();
+  for (const s of signals) {
+    const sWs = String(s.workspace_hash || '');
+    const cid = String(s.conversation_id || '');
+    const tsVal = Number(s.ts) || 0;
+    if (!cid || redactCredentialText(cid) !== cid || tsVal <= 0) continue;
+    let bySession = signalCoverage.get(sWs);
+    if (!bySession) {
+      bySession = new Map();
+      signalCoverage.set(sWs, bySession);
+    }
+    const prevTs = bySession.get(cid) || 0;
+    if (tsVal > prevTs) bySession.set(cid, tsVal);
+  }
   return { digest, memories, events, sessions, healthOnly, additions: delta?.ids.length || 0,
-    projects: new Set(signals.map(s => s.workspace_hash).filter(Boolean)) };
+    projects: new Set(signals.map(s => s.workspace_hash).filter(Boolean)), signalCoverage };
 }
 
 // 一份导出目录只能交给一个回合。库里仅保存相对名称和目录身份，不保存绝对个人路径。
@@ -490,13 +505,22 @@ function validateProposal(db, run, raw, refs, ctx, index) {
   // 兼容字段只供旧库及非具名提案使用，强模型不能用 errorSignatures 绕过内部指纹保护。
   if (TARGET_SCOPES.has(raw.targetKind) && !only(raw.draftPayload, [
     'title', 'guidance', 'memoryType', 'category', 'why', 'howToApply', 'hosts', 'triggers', 'scopeReason',
-    'description', 'supersedes'
+    'scopeHint', 'description', 'supersedes'
   ])) {
     throw new ReportError('invalid_proposal', '请核对 proposals[' + index + '].draftPayload 中的字段。' + NEW_TRIGGER_GUIDE);
   }
-  const normalized = review && raw.targetKind === 'memory_update' && raw.draftPayload?.operation === undefined
+  if (raw.draftPayload?.scopeHint !== undefined && (raw.targetKind !== 'memory_private' || raw.draftPayload.scopeHint !== 'global')) {
+    throw new ReportError('invalid_proposal', 'proposals[' + index + '].draftPayload.scopeHint 仅允许在 memory_private 提案中设为 "global"。');
+  }
+  let normalized = review && raw.targetKind === 'memory_update' && raw.draftPayload?.operation === undefined
     ? { ...raw, draftPayload: { ...raw.draftPayload, operation: raw.draftPayload?.action === 'forget' ? 'retire' : 'rewrite' } }
     : raw;
+  if (normalized.targetKind === 'rule_patch' && normalized.draftPayload?.target === 'plugin' && !normalized.draftPayload.pluginVersion) {
+    normalized = {
+      ...normalized,
+      draftPayload: { ...normalized.draftPayload, pluginVersion: getCurrentPluginVersion(ctx?.pluginRoot) }
+    };
+  }
   const result = validateProposalInput(normalized);
   if (!result.ok) {
     // 只显示固定格式和数组位置，不回显未经验证的原文、命令、字段名或凭据。
@@ -638,6 +662,86 @@ function proposalStamp(item) {
   return hash([item.workspace_hash, item.target_kind, item.title, item.rationale, JSON.parse(item.draft_payload_json)]);
 }
 
+/**
+ * 语义/全局提炼回合对 user_feedback:<category> 给出明确裁决（非 pending）后，
+ * 在同一事务内按 Fail-Closed 口径安全清理同工作区同类别已被逐会话完全覆盖的 pending correction_fallback 兜底草稿：
+ * - global 回合的 discarded 仅允许清理无工作区全局兜底（''），严禁删除项目级草稿；
+ * - 任一兜底草稿若缺 conversationIds / lastAt <= 0 / 发生 conversationIdsTruncated 截断，或任一会话存在晚于本轮快照时间戳的新纠正，均保留不删。
+ */
+function cleanupCoveredCorrectionFallbacksInTx(db, topic, live, sourceKind, verdict) {
+  if (!['semantic', 'global'].includes(sourceKind)) return 0;
+  if (!['accepted', 'merged', 'discarded'].includes(verdict)) return 0;
+  const key = String(topic?.topicKey || '');
+  if (!key.startsWith('user_feedback:')) return 0;
+  const category = key.slice('user_feedback:'.length).trim();
+  if (!category) return 0;
+  const coverage = live?.signalCoverage instanceof Map ? live.signalCoverage : null;
+  if (!coverage || coverage.size === 0) return 0;
+
+  let targetWorkspaces;
+  if (sourceKind === 'semantic') {
+    targetWorkspaces = [String(topic.workspaceHash || '')];
+  } else if (verdict === 'discarded') {
+    // 全局回合判“无跨项目共性”而 discarded 时，项目级兜底应留给项目级 semantic 回合，仅清理无工作区全局草稿
+    targetWorkspaces = coverage.has('') ? [''] : [];
+  } else {
+    targetWorkspaces = [...coverage.keys()];
+  }
+
+  const selectFallback = db.prepare(`
+    SELECT id, evidence_json FROM evolution_inbox
+    WHERE status = 'pending'
+      AND workspace_hash = ?
+      AND dedupe_key = ?
+      AND json_valid(evidence_json)
+      AND json_extract(evidence_json, '$.source') = 'correction_fallback'
+      AND NOT EXISTS (SELECT 1 FROM schema_meta WHERE key = 'inbox_file_intent:' || evolution_inbox.id)
+  `);
+  const deleteFallback = db.prepare("DELETE FROM evolution_inbox WHERE id = ? AND status = 'pending'");
+  let removed = 0;
+
+  for (const wsHash of targetWorkspaces) {
+    const bySession = coverage.get(wsHash);
+    if (!(bySession instanceof Map) || bySession.size === 0) continue;
+    const dedupeKey = `correction:${wsHash || 'global'}:${category}`;
+    const pendingRows = selectFallback.all(wsHash, dedupeKey);
+    for (const pending of pendingRows) {
+      let ev;
+      try {
+        ev = JSON.parse(pending.evidence_json);
+      } catch {
+        continue;
+      }
+      if (!ev || ev.source !== 'correction_fallback') continue;
+      if (ev.conversationIdsTruncated === true) continue;
+      const convIds = Array.isArray(ev.conversationIds) ? ev.conversationIds.filter(Boolean) : [];
+      const lastAt = Number(ev.lastAt) || 0;
+      if (convIds.length === 0 || lastAt <= 0) continue;
+      if (!convIds.every(cid => bySession.has(cid))) continue;
+
+      const sessionLastAt = ev.sessionLastAt && typeof ev.sessionLastAt === 'object' && !Array.isArray(ev.sessionLastAt)
+        ? ev.sessionLastAt
+        : null;
+      let fullyCovered = false;
+      if (sessionLastAt && convIds.every(cid => Number(sessionLastAt[cid]) > 0)) {
+        fullyCovered = convIds.every(cid => Number(sessionLastAt[cid]) <= bySession.get(cid));
+      } else {
+        // 兼容历史不含 sessionLastAt 的旧草稿：用各涉及会话快照覆盖时间的最小值作为保守上界，防同会话夹层新纠正被误删
+        let minCoveredTs = Infinity;
+        for (const cid of convIds) {
+          const ts = bySession.get(cid);
+          if (ts < minCoveredTs) minCoveredTs = ts;
+        }
+        fullyCovered = Number.isFinite(minCoveredTs) && lastAt <= minCoveredTs;
+      }
+      if (fullyCovered) {
+        removed += deleteFallback.run(pending.id).changes;
+      }
+    }
+  }
+  return removed;
+}
+
 function persistDecisions(db, run, rows, proposals, now) {
   const insert = db.prepare('INSERT INTO evolve_decisions ' +
     '(run_id,topic_key,verdict,reason,model,proposal_id,memory_id,evidence_json,created_ms) VALUES(?,?,?,?,?,?,?,?,?)');
@@ -645,6 +749,7 @@ function persistDecisions(db, run, rows, proposals, now) {
   Object.assign(summary, { approvalVersion: 1, accepted: 0, merged: 0, discarded: 0, pending: 0,
     proposalCount: proposals.filter(Boolean).length });
   const item = db.prepare('SELECT * FROM evolution_inbox WHERE id=?');
+  let cleanedFallbacks = 0;
   for (const row of rows) {
     const { topic, digest, proposalIndexes } = row;
     let { verdict, memoryId, reason } = row;
@@ -659,7 +764,11 @@ function persistDecisions(db, run, rows, proposals, now) {
     insert.run(run.id, topic.topicKey, verdict, reason, run.model, proposalIds[0] ?? null,
       memoryId, JSON.stringify(record), now);
     summary[verdict]++;
+    if (verdict !== 'pending') {
+      cleanedFallbacks += cleanupCoveredCorrectionFallbacksInTx(db, topic, row.live, run.summary.sourceKind, verdict);
+    }
   }
+  if (cleanedFallbacks > 0) summary.cleanedFallbacks = cleanedFallbacks;
   // 发起、未完成及维持原判都不计入改判。只有本次结论确实改变才更新原记录。
   if (run.kind === 'reconsider' && !summary.discarded && !summary.pending) {
     const changed = db.prepare("UPDATE evolve_decisions SET overturned_ms=? WHERE id=? AND topic_key=? " +
@@ -706,7 +815,9 @@ function submit(db, opts, run, record, generation) {
   }
   const { rows, owners } = bindDecisions(db, run, input);
   const now = nowMs(opts);
-  const proposals = input.proposals.map((raw, i) => validateProposal(db, run, raw, owners[i], { dataDir: opts.dataDir, now }, i));
+  const proposals = input.proposals.map((raw, i) => validateProposal(db, run, raw, owners[i], {
+    dataDir: opts.dataDir, now, pluginRoot: opts.pluginRoot
+  }, i));
   for (const row of rows) {
     if (row.memoryId && row.proposalIndexes.length) {
       decision(row.proposalIndexes.some(index => {
@@ -718,7 +829,7 @@ function submit(db, opts, run, record, generation) {
   const inserted = proposals.map((proposal, index) => {
     if (alreadyRejected(db, proposal, owners[index])) return null;
     // 同名新报告不能并入已经失效的许可。保留旧项与历史关联，另给本次已核验的草案分配去重键。
-    const result = createInboxProposalInTx(db, proposal, { inboxSoftCap: opts.inboxSoftCap, now,
+    const result = createInboxProposalInTx(db, proposal, { inboxSoftCap: opts.inboxSoftCap, now, pluginRoot: opts.pluginRoot,
       staleReport: id => !checkProposalEvidenceInTx(db, id, { dataDir: opts.dataDir, now }).ok });
     check(!result.rejected && validId(result.id), result.reason || 'insert_failed', '提案无法入库，本轮判断与提案已全部回滚。');
     return result;

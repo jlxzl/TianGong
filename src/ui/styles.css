@@ -5314,6 +5314,22 @@ fieldset.card[hidden],
   gap: 0.35rem;
 }
 
+.evo-source-group-head {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.2rem 0.1rem;
+  margin-top: 0.25rem;
+}
+
+.evo-source-group-head:first-child {
+  margin-top: 0;
+}
+
+.evo-source-chip {
+  font-size: 0.72rem;
+}
+
 .evo-project-chip {
   border-color: color-mix(in srgb, var(--accent) 34%, var(--border-primary));
   background: color-mix(in srgb, var(--accent) 8%, var(--bg-tertiary));

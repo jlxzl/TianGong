@@ -15,6 +15,7 @@ import {
 import { evaluateHostCacheState } from './host-cache-state.mjs';
 import { flushMemoryHealthIndexes, isMemoryHealthFileCurrent } from './memory-service.mjs';
 import { getResidentRuleStatus } from './resident-rule-link.mjs';
+import { compareVersions, getCurrentPluginVersion } from './updater.mjs';
 import {
   GLOBAL_TEMPLATE, PATCH_NOTICE, PatchError, backupOriginal, backupPath, buildPatch, changeFile, check,
   destinations, digest, guardFile, readPatchFile, validateRulePatchDraft
@@ -119,22 +120,37 @@ function job(db, opts, fromPanel = false) {
   return { row, plan: decode(row) };
 }
 
-function view(plan, approvalHash) {
-  const { proposalId, target, path, outputPath, diff, memoryId, workspaceHash } = plan;
+function pluginVersionStatus(pluginVersion, opts = {}) {
+  const discovered = String(pluginVersion || '').trim();
+  if (!discovered) return {};
+  const current = String(opts.currentPluginVersion || getCurrentPluginVersion(opts.pluginRoot)).trim();
+  const cmp = current ? compareVersions(current, discovered) : null;
+  const outdated = cmp !== null && cmp > 0;
+  return {
+    pluginVersion: discovered,
+    currentPluginVersion: current,
+    versionOutdated: outdated,
+    ...(outdated ? { pluginUpgradeNotice: `本机天工已从 v${discovered} 升级至 v${current}，请先核实该开发待办是否仍需处理。` } : {})
+  };
+}
+
+function view(plan, approvalHash, opts = {}) {
+  const { proposalId, target, path, outputPath, diff, memoryId, workspaceHash, pluginVersion } = plan;
   return {
     ok: true, proposalId, target, path, outputPath, diff, approvalHash, memoryId, workspaceHash,
+    ...(target === 'plugin' && pluginVersion ? pluginVersionStatus(pluginVersion, opts) : {}),
     ...(memoryId ? { fromTier: plan.priorTier, toTier: 'T4' } : {}),
     requiresProjectConfirmation: target === 'project', notice: PATCH_NOTICE[target]
   };
 }
 
-function describe(db, row) {
+function describe(db, row, opts = {}) {
   const plan = decode(row);
   const history = db.prepare(
     'SELECT ts, status, reason, immediate FROM rule_patch_events WHERE proposal_id=? ORDER BY id DESC LIMIT 50'
   ).all(row.proposal_id).reverse();
   return {
-    ...view(plan, row.approval_hash), seq: row.seq, status: row.status, reason: row.reason, history,
+    ...view(plan, row.approval_hash, opts), seq: row.seq, status: row.status, reason: row.reason, history,
     createdMs: row.created_ms, updatedMs: row.updated_ms, revisionId: row.revision_id, undoRevisionId: row.undo_revision_id,
     queued: pending(row)
   };
@@ -151,7 +167,7 @@ function transition(db, row, status, reason, opts, intent = 0) {
   if (status !== row.status || reason !== row.reason || intent !== row.intent) {
     event(db, row.proposal_id, status, reason, opts);
   }
-  return describe(db, job(db, opts).row);
+  return describe(db, job(db, opts).row, opts);
 }
 
 function assertOwner(db, path, source, target, undoId = 0) {
@@ -172,11 +188,12 @@ function makePlan(db, opts) {
   const { draft, workspaceHash, stamp } = proposal(db, opts, 'pending');
   const proposalId = idOf(opts);
   const location = destinations(draft.target, proposalId, workspaceHash, opts);
-  const patch = buildPatch(draft, location);
+  const patch = buildPatch(draft, location, { proposalId });
   if (location.outputPath === location.path) assertOwner(db, location.path, patch.source, draft.target);
   const mem = memoryFor(db, { ...draft, workspaceHash }, opts);
   return {
     proposalId, target: draft.target, ...location, workspaceHash, stamp,
+    ...(draft.pluginVersion ? { pluginVersion: draft.pluginVersion } : {}),
     sourceHash: patch.sourceHash, beforeHash: patch.beforeHash, afterHash: patch.afterHash, diff: patch.diff,
     memoryId: draft.memoryId || 0, memoryStamp: memoryStamp(mem), priorTier: mem?.tier || '', memoryCreatedMs: mem?.createdMs || 0
   };
@@ -197,7 +214,7 @@ export function previewRulePatch(opts = {}) {
   try {
     return read(opts, db => {
       const plan = makePlan(db, opts);
-      return view(plan, hashOf(plan));
+      return view(plan, hashOf(plan), opts);
     });
   } catch (err) { return failure(err); }
 }
@@ -221,7 +238,7 @@ export function listRulePatches(opts = {}) {
       const limit = Number.isSafeInteger(opts.limit) && opts.limit > 0 ? Math.min(500, opts.limit) : 100;
       const rows = db.prepare('SELECT * FROM rule_patch_jobs' + filter + ' ORDER BY seq DESC LIMIT ?').all(...params, limit);
       return rows.map(row => {
-        try { return describe(db, row); }
+        try { return describe(db, row, opts); }
         catch { return { ok: false, seq: row.seq, proposalId: row.proposal_id, status: 'conflict', reason: 'plan_changed' }; }
       });
     });
@@ -258,7 +275,7 @@ export function approveRulePatch(opts = {}) {
       db.prepare('INSERT INTO rule_patch_jobs(proposal_id,target_hash,status,approval_hash,plan_json,created_ms,updated_ms) VALUES (?,?,?,?,?,?,?)')
         .run(plan.proposalId, keyFor(plan.outputPath || plan.path), status, hash, JSON.stringify(plan), ts, ts);
       event(db, plan.proposalId, status, '', opts);
-      return describe(db, job(db, opts).row);
+      return describe(db, job(db, opts).row, opts);
     });
     return accepted.queued ? execute(opts, 'queued') : accepted;
   } catch (err) { return failure(err); }
@@ -414,7 +431,7 @@ function prepareChange(db, row, plan, opts, file, restoring) {
   }
   checkOwner(db, row, plan, file);
   if (restoring) return;
-  const built = buildPatch(draft, location);
+  const built = buildPatch(draft, location, { proposalId: plan.proposalId });
   check(built.sourceHash === plan.sourceHash && built.afterHash === plan.afterHash && built.diff === plan.diff,
     'file_changed', '实际差异与已批准版本不一致。');
   backupOriginal(plan, row.approval_hash, current.text, opts);
@@ -439,7 +456,7 @@ function execute(opts, status) {
   try {
     const prepared = write(opts, db => {
       const { row, plan } = job(db, opts);
-      if (row.status !== status) return { result: describe(db, row) };
+      if (row.status !== status) return { result: describe(db, row, opts) };
       observed = row.intent;
       unresolved = !!row.intent;
       if (!row.intent && !rollback) ensureCold(opts, plan);
@@ -469,7 +486,7 @@ function execute(opts, status) {
     const { file, plan } = prepared;
     const finish = () => write(opts, db => {
       const { row } = job(db, opts);
-      if (row.status !== status || row.intent !== attempt) return describe(db, row);
+      if (row.status !== status || row.intent !== attempt) return describe(db, row, opts);
       check(row.approval_hash === hashOf(plan), 'plan_changed', '批准的补丁记录已变化。');
       verifyLocation(plan, opts);
       check(proposal(db, opts, 'approved').stamp === plan.stamp, 'proposal_changed', '提案已变化。');
@@ -492,9 +509,6 @@ function execute(opts, status) {
       if (!recovered) {
         changeFile(plan.outputPath, file.expected, replacement(plan, file, opts), () => {
           if (mem) check(isMemoryHealthFileCurrent(db, mem, opts), 'memory_changed', '记忆文件有未同步的变化。');
-          if (plan.target === 'plugin' && !undo) {
-            check(readPatchFile(plan.path, undefined, false).hash === plan.sourceHash, 'file_changed', '插件规则已变化。');
-          }
           ensureCold(opts, plan);
         });
         published = true;
@@ -519,8 +533,8 @@ function execute(opts, status) {
     try {
       const result = write(opts, db => {
         const { row } = job(db, opts);
-        if (row.status !== status) return describe(db, row);
-        if (row.intent !== (attempt || observed)) return describe(db, row);
+        if (row.status !== status) return describe(db, row, opts);
+        if (row.intent !== (attempt || observed)) return describe(db, row, opts);
         if (published && status === 'queued' && error.reason === 'memory_changed') {
           // 先持久化独立的回退意图。此后就算进程中断或记忆再次变化，也不会重新套用原档位。
           return transition(db, row, 'rollback_queued', error.reason, opts);

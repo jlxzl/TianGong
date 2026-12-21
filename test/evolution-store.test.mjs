@@ -1505,7 +1505,7 @@ test('evolution-store: recordMemoryHits、updateMemoryStatus、decideInboxPropos
   assert.equal(sum.dbExists, true);
   assert.equal(sum.signalsTotal, 6);
   assert.equal(sum.signalsUnprocessed, 5);
-  assert.equal(sum.signalsBreakdown.deterministicPending, 2);
+  assert.equal(sum.signalsBreakdown.deterministicPending, 1);
   assert.equal(sum.signalsBreakdown.evolvePending, 3);
   assert.equal(sum.signalsBreakdown.byTypeUnprocessed.cmd_fail, 1);
   assert.equal(sum.signalsBreakdown.byTypeUnprocessed.cmd_fail_then_fix, 1);
@@ -1518,7 +1518,7 @@ test('evolution-store: recordMemoryHits、updateMemoryStatus、decideInboxPropos
   const wsSum = getEvolutionSummary({ dataDir, workspaceHash: 'ws-ex' });
   assert.equal(wsSum.signalsTotal, 5);
   assert.equal(wsSum.signalsUnprocessed, 4);
-  assert.equal(wsSum.signalsBreakdown.deterministicPending, 2);
+  assert.equal(wsSum.signalsBreakdown.deterministicPending, 1);
   assert.equal(wsSum.signalsBreakdown.evolvePending, 2);
 
   const ranked = rankWorkspacesByEvolvePending({ dataDir });

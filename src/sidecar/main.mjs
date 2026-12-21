@@ -81,7 +81,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.5.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.6.0';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 const DEFAULT_EVOLUTION_MERGE_INTERVAL_MS = 60 * 1000;
 const DEFAULT_EVOLUTION_COLLECT_INTERVAL_MS = 5 * 60 * 1000;
@@ -817,9 +817,7 @@ function createEvolutionMaintainer({
         if (schedule?.runId) emitUpdated({ action: 'evolveRun', runId: schedule.runId });
       } catch { /* 自动提炼故障不阻断已有的维护、开关和采集。 */ }
     }
-    const miningCreated =
-      Number(mining?.r1?.proposalsCreated || 0) +
-      Number(mining?.r2?.proposalsCreated || 0);
+    const miningCreated = Number(mining?.r2?.proposalsCreated || 0);
     const feedbackStaled = Number(feedback?.staledMemories || 0);
     const anchorStaled = Array.isArray(anchorAudits)
       ? anchorAudits.reduce((sum, item) => sum + Number(item?.staled || 0), 0)

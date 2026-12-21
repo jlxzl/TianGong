@@ -40,6 +40,7 @@ import { noiseEditSql } from './evolution-noise.mjs';
 import { normalizeApprovedGuard } from './command-guard-permit.mjs';
 import { normalizeGuardPatterns } from './command-guard.mjs';
 import { validateRulePatchDraft } from './rule-patch-files.mjs';
+import { getCurrentPluginVersion } from './updater.mjs';
 import {
   CLAUDE_TRIGGER_VERSION, hasLegacyClaudeTriggers, invalidateLegacyClaudeTriggers, isClaudeDerivedTrigger
 } from './claude-trigger-migration.mjs';
@@ -287,8 +288,41 @@ function mergeEvidenceObjects(prevRaw, nextRaw) {
   for (const [k, v] of Object.entries(next)) {
     if (k === 'count') continue;
     if (Array.isArray(v)) {
-      // 待审提案反复合并时证据数组只保留最近 50 项，防止无限增长
-      merged[k] = mergeStringArraysUnique(Array.isArray(prev[k]) ? prev[k] : [], v).slice(-50);
+      // 待审提案反复合并时证据数组只保留最近 50 项，防止无限增长；conversationIds 发生截断时打标防后续误判全覆盖
+      const combined = mergeStringArraysUnique(Array.isArray(prev[k]) ? prev[k] : [], v);
+      if (k === 'conversationIds' && combined.length > 50) {
+        merged.conversationIdsTruncated = true;
+      }
+      merged[k] = combined.slice(-50);
+    } else if (k === 'sessionLastAt' && v && typeof v === 'object') {
+      // 按会话单调取最大时间戳，避免乱序合入导致时间戳回退；超过 50 个会话截断时同步打标
+      const prevMap = prev[k] && typeof prev[k] === 'object' && !Array.isArray(prev[k]) ? prev[k] : {};
+      const nextMap = sanitizePlainObject(v);
+      const outMap = {};
+      for (const [cid, tsVal] of Object.entries(prevMap)) {
+        const n = Number(tsVal);
+        if (Number.isFinite(n) && n > 0) outMap[cid] = n;
+      }
+      for (const [cid, tsVal] of Object.entries(nextMap)) {
+        const n = Number(tsVal);
+        if (Number.isFinite(n) && n > 0) outMap[cid] = Math.max(outMap[cid] || 0, n);
+      }
+      const entries = Object.entries(outMap);
+      if (entries.length > 50) {
+        merged.conversationIdsTruncated = true;
+        entries.sort((a, b) => a[1] - b[1]);
+        merged[k] = Object.fromEntries(entries.slice(-50));
+      } else {
+        merged[k] = outMap;
+      }
+    } else if (k === 'lastAt') {
+      const prevTs = Number(prev.lastAt);
+      const nextTs = Number(v);
+      if (Number.isFinite(prevTs) && prevTs > 0 && Number.isFinite(nextTs) && nextTs > 0) {
+        merged.lastAt = Math.max(prevTs, nextTs);
+      } else {
+        merged.lastAt = v;
+      }
     } else if (v && typeof v === 'object') {
       const prevSub = prev[k] && typeof prev[k] === 'object' && !Array.isArray(prev[k]) ? prev[k] : {};
       merged[k] = { ...prevSub, ...sanitizePlainObject(v) };
@@ -1955,7 +1989,7 @@ function buildFtsExtra(row, triggers) {
 /**
  * 同步单条记忆的全文检索行（FTS5 不可用时静默跳过）
  */
-function refreshMemoryFtsInTx(db, memoryId) {
+export function refreshMemoryFtsInTx(db, memoryId) {
   if (!tableExists(db, 'memories_fts')) return;
   const id = Math.trunc(Number(memoryId));
   if (!Number.isInteger(id) || id <= 0) return;
@@ -2359,15 +2393,15 @@ function computeDefaultProposalDedupeKey(workspaceHash, targetKind, title) {
  */
 export function createInboxProposal(
   proposal,
-  { dataDir, inboxSoftCap = 100, skipIfLocked = true, now = Date.now() } = {}
+  { dataDir, inboxSoftCap = 100, skipIfLocked = true, now = Date.now(), pluginRoot = '' } = {}
 ) {
-  return writeInboxProposal(proposal, { dataDir, inboxSoftCap, skipIfLocked, now });
+  return writeInboxProposal(proposal, { dataDir, inboxSoftCap, skipIfLocked, now, pluginRoot });
 }
 
 /** 提炼报告与收件箱共用调用方事务，出错交给调用方回滚，提交前不写外部日志。 */
-export function createInboxProposalInTx(db, proposal, { inboxSoftCap = 100, now = Date.now(), staleReport } = {}) {
+export function createInboxProposalInTx(db, proposal, { inboxSoftCap = 100, now = Date.now(), staleReport, pluginRoot = '' } = {}) {
   if (!db?.isTransaction) throw new Error('提案必须与提炼报告在同一事务内写入');
-  return writeInboxProposal(proposal, { dbInTx: db, inboxSoftCap, now, staleReport });
+  return writeInboxProposal(proposal, { dbInTx: db, inboxSoftCap, now, staleReport, pluginRoot });
 }
 
 // 即时提案必须绑定出题时的原件与修订。不能仅按标题或编号，在用户确认旧稿后写到新版本上。
@@ -2388,7 +2422,7 @@ export function memoryProposalBaseInTx(db, targetKind, workspaceHash, title, dra
   return createHash('sha256').update(JSON.stringify([targetKind, workspaceHash, title, draft, target, basis])).digest('hex');
 }
 
-function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLocked, now, staleReport }) {
+function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLocked, now, staleReport, pluginRoot = '' }) {
   try {
     if (!dbInTx && shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
       return { skipped: true, rejected: false, reason: 'exclusive_lock' };
@@ -2413,9 +2447,14 @@ function writeInboxProposal(proposal, { dbInTx, dataDir, inboxSoftCap, skipIfLoc
     const inEvidence = redactCredentialsDeep(sanitizePlainObject(proposal.evidence)).value;
     const fromReport = inEvidence?.source === 'evolve_report';
     if (fromReport && !dbInTx) return { skipped: false, rejected: true, reason: 'invalid_source' };
-    const rawDraft = proposal.draftPayload ?? proposal.draft_payload ?? {};
-    if (targetKind === 'rule_patch' && !validateRulePatchDraft(rawDraft).ok) {
-      return { skipped: false, rejected: true, reason: 'invalid_rule_patch' };
+    let rawDraft = proposal.draftPayload ?? proposal.draft_payload ?? {};
+    if (targetKind === 'rule_patch') {
+      if (rawDraft && typeof rawDraft === 'object' && !Array.isArray(rawDraft) && rawDraft.target === 'plugin' && !rawDraft.pluginVersion) {
+        rawDraft = { ...rawDraft, pluginVersion: getCurrentPluginVersion(pluginRoot) };
+      }
+      if (!validateRulePatchDraft(rawDraft).ok) {
+        return { skipped: false, rejected: true, reason: 'invalid_rule_patch' };
+      }
     }
     let draftPayloadJson;
     if (typeof rawDraft === 'string') {
@@ -3028,7 +3067,6 @@ export function consumeMemoryFeedbackSignals({
 }
 
 const DETERMINISTIC_SIGNAL_TYPES = new Set([
-  'cmd_fail_then_fix',
   'inject',
   'inject_outcome',
   'escape_hatch'
@@ -5071,6 +5109,63 @@ export function searchMemories({
     return empty;
   } finally {
     try { db?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 在已有只读事务快照内通过 memories_fts（trigram）检索同工作区 + 全局 active 记忆编号。
+ * 供 scan.json 补充 relatedMemories 语义召回使用；调用方仍须按已过滤的 memories Map 做可见性与权限二次校验。
+ */
+export function searchMemoryIdsByFtsInTx(db, { workspaceHash = '', query = '', limit = 6, allowedIds = null } = {}) {
+  const q = String(query ?? '').trim();
+  if (!db || Array.from(q).length < 3) return [];
+  const safeLimit = Math.max(1, Math.min(20, Math.trunc(Number(limit) || 6)));
+  const ws = String(workspaceHash || '').trim();
+  const hasAllowed = Array.isArray(allowedIds);
+  const cleanAllowedIds = hasAllowed
+    ? [...new Set(allowedIds.map((v) => Number(v)).filter((n) => Number.isSafeInteger(n) && n > 0))]
+    : null;
+  if (hasAllowed && cleanAllowedIds.length === 0) return [];
+  const scopeClause = hasAllowed
+    ? 'm.id IN (SELECT value FROM json_each(?))'
+    : `(
+    m.scope IN ('global', 'stack')
+    OR (m.scope IN ('project_private', 'project_shared') AND ? <> '' AND m.workspace_hash = ?)
+  )`;
+  const scopeParams = hasAllowed ? [JSON.stringify(cleanAllowedIds)] : [ws, ws];
+  try {
+    if (isMemoriesFtsReady(db)) {
+      const ftsExpr = `"${q.replace(/"/g, '""')}"`;
+      return db.prepare(`
+        SELECT m.id, bm25(memories_fts) AS rank
+        FROM memories_fts f
+        JOIN project_memories m ON m.id = f.rowid
+        WHERE memories_fts MATCH ?
+          AND m.status = 'active'
+          AND (m.source_type <> 'external' OR m.external_state = 'active')
+          AND ${scopeClause}
+        ORDER BY bm25(memories_fts) ASC, m.pinned DESC, m.updated_ms DESC
+        LIMIT ?
+      `).all(ftsExpr, ...scopeParams, safeLimit).map((r) => ({ id: Number(r.id), rank: Number(r.rank ?? 0) }));
+    }
+    const like = `%${escapeLikePattern(q.toLowerCase())}%`;
+    return db.prepare(`
+      SELECT m.id, 0 AS rank
+      FROM project_memories m
+      WHERE (
+        LOWER(m.title) LIKE ? ESCAPE '\\'
+        OR LOWER(m.guidance) LIKE ? ESCAPE '\\'
+        OR LOWER(m.why) LIKE ? ESCAPE '\\'
+        OR LOWER(m.how_to_apply) LIKE ? ESCAPE '\\'
+      )
+        AND m.status = 'active'
+        AND (m.source_type <> 'external' OR m.external_state = 'active')
+        AND ${scopeClause}
+      ORDER BY m.pinned DESC, m.updated_ms DESC
+      LIMIT ?
+    `).all(like, like, like, like, ...scopeParams, safeLimit).map((r) => ({ id: Number(r.id), rank: 0 }));
+  } catch {
+    return [];
   }
 }
 
