@@ -770,7 +770,7 @@ test('工具与边界增强：hygiene --all-tests CLI 互斥与退出码、词�
   const stagedDepPlan = await planTests({ root: workspaceRoot, mode: 'related' });
   assert.match(stagedDepPlan.reason, /全量/);
 
-  // 6) pools() 排序溢出验证：动态慢文件（40s）排在较短 heavy 文件（15s）前面，溢出时先弹出较短项而非动态慢文件
+  // 6) pools() 排序溢出验证：显式传入并发上限，消除宿主 vCPU 核数差异（同时覆盖 8 核宽池、4 核 CI 窄池与单核退化）
   const hist = new Map([
     ['test/dev-servers-supervisor.test.mjs', 50_000],
     ['test/hooks-cli-git.test.mjs', 15_000],
@@ -782,8 +782,22 @@ test('工具与边界增强：hygiene --all-tests CLI 互斥与退出码、词�
     ['test/fast-4.test.mjs', 2_000],
     ['test/fast-5.test.mjs', 2_000]
   ]);
-  const resPools = pools([...hist.keys()], hist);
-  if (resPools.length === 2) {
-    assert.ok(resPools[0].files.includes('test/dyn-slow-a.test.mjs'));
-  }
+  const widePools = pools([...hist.keys()], hist, { maxWorkers: 8, maxHeavy: 3 });
+  assert.equal(widePools.length, 2);
+  assert.ok(widePools[0].files.includes('test/dev-servers-supervisor.test.mjs'));
+  assert.ok(widePools[0].files.includes('test/dyn-slow-a.test.mjs'));
+  assert.ok(!widePools[0].files.includes('test/dyn-slow-b.test.mjs'));
+  assert.equal(widePools[0].concurrency + widePools[1].concurrency, 8);
+  assert.equal(widePools[0].files.length + widePools[1].files.length, hist.size);
+
+  const ciPools = pools([...hist.keys()], hist, { maxWorkers: 3, maxHeavy: 1 });
+  assert.equal(ciPools.length, 2);
+  assert.equal(ciPools[0].concurrency, 1);
+  assert.equal(ciPools[1].concurrency, 2);
+  assert.equal(ciPools[0].files.length + ciPools[1].files.length, hist.size);
+  assert.ok(ciPools[0].files.includes('test/dev-servers-supervisor.test.mjs'));
+
+  const singlePool = pools([...hist.keys()], hist, { maxWorkers: 1 });
+  assert.equal(singlePool.length, 1);
+  assert.equal(singlePool[0].concurrency, 1);
 });

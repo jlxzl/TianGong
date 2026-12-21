@@ -58,12 +58,16 @@ export function batches(files, history = new Map()) {
   ].filter(batch => batch.length);
 }
 
-export function pools(batch, history = new Map()) {
-  if (workers === 1) return [{ files: batch, concurrency: 1 }];
+export function pools(batch, history = new Map(), { maxWorkers = workers, maxHeavy } = {}) {
+  const w = Number.isSafeInteger(maxWorkers) && maxWorkers >= 1 ? maxWorkers : workers;
+  const hLimit = Number.isSafeInteger(maxHeavy) && maxHeavy >= 1
+    ? Math.min(maxHeavy, Math.max(1, w - 1))
+    : (w === workers ? heavyLimit : Math.max(1, Math.min(process.platform === 'win32' ? 3 : 4, Math.floor(w / 2))));
+  if (w === 1) return [{ files: batch, concurrency: 1 }];
   const cost = file => history.get(file) ?? cold.get(file) ?? 5_000;
   const sum = list => list.reduce((n, f) => n + cost(f), 0);
   const total = sum(batch);
-  const maxIntensiveWork = total * (heavyLimit / workers);
+  const maxIntensiveWork = total * (hLimit / w);
   const intensive = batch.filter(file => heavy.has(file));
   const regular = [];
   let work = sum(intensive);
@@ -71,17 +75,17 @@ export function pools(batch, history = new Map()) {
   for (const file of batch) {
     if (heavy.has(file)) continue;
     const fileCost = history.get(file) ?? 0;
-    if (fileCost >= DYNAMIC_HEAVY_MS && (intensive.length < heavyLimit || work + fileCost <= maxIntensiveWork)) {
+    if (fileCost >= DYNAMIC_HEAVY_MS && (intensive.length < hLimit || work + fileCost <= maxIntensiveWork)) {
       intensive.push(file);
       work += fileCost;
     } else {
       regular.push(file);
     }
   }
-  if (!intensive.length) return [{ files: batch, concurrency: workers }];
+  if (!intensive.length) return [{ files: batch, concurrency: w }];
   // 以累计文件耗时分配名额；溢出时总弹出重池中最短项，回流时总优先挑常规池中最短项，同时保留常规池既有的传入优先级顺序。
-  const slots = Math.min(heavyLimit, intensive.length, Math.max(1, Math.ceil(work * workers / (total || 1))));
-  const maxSlotWork = total * (slots / workers);
+  const slots = Math.min(hLimit, intensive.length, Math.max(1, Math.ceil(work * w / (total || 1))));
+  const maxSlotWork = total * (slots / w);
   intensive.sort((a, b) => cost(b) - cost(a));
   while (intensive.length > slots && work > maxSlotWork) {
     const overflow = intensive.pop();
@@ -89,7 +93,7 @@ export function pools(batch, history = new Map()) {
     regular.push(overflow);
   }
   let slack = maxSlotWork - work;
-  while (regular.length > workers - slots) {
+  while (regular.length > w - slots) {
     let minIdx = -1;
     let minCost = Infinity;
     for (let i = regular.length - 1; i >= 0; i -= 1) {
@@ -106,7 +110,7 @@ export function pools(batch, history = new Map()) {
   }
   return [
     { files: intensive, concurrency: slots },
-    { files: regular, concurrency: workers - slots }
+    { files: regular, concurrency: w - slots }
   ].filter(pool => pool.files.length);
 }
 

@@ -175,43 +175,363 @@ function literalArgs(text) {
   return args;
 }
 
+const SAFE_ERROR_ACTION_VALUES = new Set(['silentlycontinue', 'ignore', 'continue', 'stop']);
+const READONLY_FS_CHECK_CMDS = new Set(['get-childitem', 'gci', 'test-path', 'ls', 'dir']);
+const READONLY_FS_BOOL_FLAGS = new Set(['-force', '-name', '-file', '-directory', '-l', '-a', '-la', '-al', '-1']);
+const TEST_PATH_TYPES = new Set(['any', 'leaf', 'container']);
+
+function isWorkspaceSafePath(value, base, root, { allowRoot = false } = {}) {
+  if (!value || value.startsWith('-') || /(?:^|[\\/])(?:\.\.|\.git)(?:[\\/]|$)|:(?![\\/])/i.test(value)) return null;
+  const abs = resolve(base, value);
+  if (relative(root, abs) === '') return allowRoot ? '' : null;
+  const rel = local(root, abs);
+  return rel ? rel : null;
+}
+
+function isReadOnlyFsCheckSegment(exe, args, base, root) {
+  if (!READONLY_FS_CHECK_CMDS.has(exe)) return false;
+  let pathCount = 0;
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    const lower = token.toLowerCase();
+    if (lower === '-literalpath' || lower === '-path') {
+      const val = args[++i];
+      if (isWorkspaceSafePath(val, base, root, { allowRoot: true }) === null) return false;
+      pathCount += 1;
+      continue;
+    }
+    if (lower === '-erroraction' || lower === '-ea') {
+      const val = String(args[++i] || '').toLowerCase();
+      if (!SAFE_ERROR_ACTION_VALUES.has(val)) return false;
+      continue;
+    }
+    if (exe === 'test-path' && lower === '-pathtype') {
+      const val = String(args[++i] || '').toLowerCase();
+      if (!TEST_PATH_TYPES.has(val)) return false;
+      continue;
+    }
+    if (exe !== 'test-path' && READONLY_FS_BOOL_FLAGS.has(lower)) {
+      continue;
+    }
+    if (token.startsWith('-')) return false;
+    if (isWorkspaceSafePath(token, base, root, { allowRoot: true }) === null) return false;
+    pathCount += 1;
+  }
+  return exe === 'test-path' ? pathCount >= 1 : true;
+}
+
+function parseFileMutationSegment(exe, args, base, root) {
+  if (exe === 'git') {
+    let gitBase = base;
+    let i = 0;
+    if (args[i] === '-C') {
+      const dir = args[i + 1];
+      if (isWorkspaceSafePath(dir, base, root, { allowRoot: true }) === null) return null;
+      gitBase = resolve(base, dir);
+      i += 2;
+    }
+    const op = args[i++];
+    if (op !== 'rm' && op !== 'mv') return null;
+    while (i < args.length && (args[i] === '-f' || args[i] === '--force')) i += 1;
+    if (args[i] === '--') i += 1;
+    const rest = args.slice(i);
+    if (!rest.length || rest.some(a => a.startsWith('-'))) return null;
+    if (op === 'mv') {
+      if (rest.length !== 2) return null;
+      const from = isWorkspaceSafePath(rest[0], gitBase, root);
+      const to = isWorkspaceSafePath(rest[1], gitBase, root);
+      if (!from || !to || normPathKey(from) === normPathKey(to)) return null;
+      return [{ from, to }];
+    }
+    const ops = [];
+    for (const raw of rest) {
+      const from = isWorkspaceSafePath(raw, gitBase, root);
+      if (!from) return null;
+      ops.push({ from, to: '' });
+    }
+    return ops;
+  }
+  if (exe === 'remove-item' || exe === 'ri' || exe === 'del' || exe === 'rm') {
+    const targets = [];
+    for (let i = 0; i < args.length; i += 1) {
+      const token = args[i];
+      const lower = token.toLowerCase();
+      if (lower === '-literalpath' || lower === '-path') {
+        const val = args[++i];
+        const rel = isWorkspaceSafePath(val, base, root);
+        if (!rel) return null;
+        targets.push(rel);
+        continue;
+      }
+      if (lower === '-force' || lower === '-f') continue;
+      if (lower === '-erroraction' || lower === '-ea') {
+        const val = String(args[++i] || '').toLowerCase();
+        if (!SAFE_ERROR_ACTION_VALUES.has(val)) return null;
+        continue;
+      }
+      if (token === '--') {
+        for (let j = i + 1; j < args.length; j += 1) {
+          const rel = isWorkspaceSafePath(args[j], base, root);
+          if (!rel) return null;
+          targets.push(rel);
+        }
+        break;
+      }
+      if (token.startsWith('-')) return null;
+      const rel = isWorkspaceSafePath(token, base, root);
+      if (!rel) return null;
+      targets.push(rel);
+    }
+    if (!targets.length) return null;
+    return targets.map(from => ({ from, to: '' }));
+  }
+  if (exe === 'move-item' || exe === 'mi' || exe === 'mv') {
+    let fromRaw = '';
+    let toRaw = '';
+    const positional = [];
+    for (let i = 0; i < args.length; i += 1) {
+      const token = args[i];
+      const lower = token.toLowerCase();
+      if (lower === '-literalpath' || lower === '-path') {
+        if (fromRaw || i + 1 >= args.length) return null;
+        fromRaw = args[++i];
+        continue;
+      }
+      if (lower === '-destination') {
+        if (toRaw || i + 1 >= args.length) return null;
+        toRaw = args[++i];
+        continue;
+      }
+      if (lower === '-force' || lower === '-f') continue;
+      if (lower === '-erroraction' || lower === '-ea') {
+        const val = String(args[++i] || '').toLowerCase();
+        if (!SAFE_ERROR_ACTION_VALUES.has(val)) return null;
+        continue;
+      }
+      if (token === '--') {
+        for (let j = i + 1; j < args.length; j += 1) positional.push(args[j]);
+        break;
+      }
+      if (token.startsWith('-')) return null;
+      positional.push(token);
+    }
+    if (!fromRaw && positional.length) fromRaw = positional.shift();
+    if (!toRaw && positional.length) toRaw = positional.shift();
+    if (positional.length || !fromRaw || !toRaw) return null;
+    const from = isWorkspaceSafePath(fromRaw, base, root);
+    const to = isWorkspaceSafePath(toRaw, base, root);
+    if (!from || !to || normPathKey(from) === normPathKey(to)) return null;
+    return [{ from, to }];
+  }
+  return null;
+}
+
 function fileOperations(command, cwd, root) {
-  if (!root || !/^(?:Remove-Item|Move-Item|git\s+(?:rm|mv))\s/i.test(command) || command.length > 65536) return [];
+  if (!root || typeof command !== 'string' || !command.trim() || command.length > 65536) return [];
+  if (!/\b(?:Remove-Item|Move-Item|ri|mi|del|rm|mv)\s/i.test(command)) return [];
   const base = resolve(root, cwd || '.');
   if (relative(root, base) && !local(root, base)) return [];
-  const pathOf = value => {
-    if (!value || value.startsWith('-') || /(?:^|[\\/])(?:\.\.|\.git)(?:[\\/]|$)|:(?![\\/])/i.test(value) ||
-        (!isAbsolute(value) && !cwd)) return '';
-    return local(root, resolve(base, value));
-  };
+  const trimmed = command.trim().replace(/;\s*$/, '');
+  const segments = trimmed.split(/(?:[ \t]*;[ \t]*(?:\r?\n[ \t]*)?|[ \t]*&&[ \t]*(?:\r?\n[ \t]*)?|[ \t]*\r?\n[ \t]*)/);
   const operations = [];
-  for (const line of command.replace(/;\s*$/, '').split(/;\s*/)) {
-    const args = literalArgs(line.trim());
+  for (const segment of segments) {
+    const args = literalArgs(segment.trim());
     if (!args?.length) return [];
     const exe = args.shift().toLowerCase();
-    let move;
-    if (exe === 'git') {
-      const op = args.shift();
-      if (!['rm','mv'].includes(op) || args.shift() !== '--') return [];
-      move = op === 'mv';
-    } else {
-      if (!['remove-item','move-item'].includes(exe) || args.shift()?.toLowerCase() !== '-literalpath') return [];
-      move = exe === 'move-item';
-      if (args.at(-1)?.toLowerCase() === '-force') args.pop();
-      if (move && args.splice(1, 1)[0]?.toLowerCase() !== '-destination') return [];
+    const mutated = parseFileMutationSegment(exe, args, base, root);
+    if (mutated) {
+      operations.push(...mutated);
+      continue;
     }
-    if (args.length !== (move ? 2 : 1)) return [];
-    const from = pathOf(args[0]), to = move ? pathOf(args[1]) : '';
-    if (!from || (move && (!to || normPathKey(from) === normPathKey(to)))) return [];
-    operations.push({ from, to });
+    if (isReadOnlyFsCheckSegment(exe, args, base, root)) continue;
+    return [];
   }
   return operations;
 }
 
-// 命令退出 0 不是文件已删除的证明。绑定本次 Git 变更和稳定快照，移动两端必须同时成立。
+// 仅用于单条干净的包管理器依赖变更命令，禁止任何 shell 元字符、管道、重定向、通配符、波浪号展开或 PowerShell splatting。
+function lockfileArgs(text) {
+  const args = [];
+  const token = /[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([\p{L}\p{N}._:/\\=@^~+-]+))(?=[ \t]|$)/uy;
+  while (token.lastIndex < text.length) {
+    const m = token.exec(text);
+    if (!m || args.length >= 64) return null;
+    const unquoted = m[3] !== undefined;
+    const arg = m[1] ?? m[2] ?? m[3];
+    if (!/^[\p{L}\p{N}._ :/\\=@^~+-]+$/u.test(arg) || arg.trim() !== arg) return null;
+    if (unquoted && (arg.startsWith('~') || /^@[\p{L}_][\p{L}\p{N}_]*$/u.test(arg))) return null;
+    args.push(arg);
+  }
+  return args;
+}
+
+const PACKAGE_MANAGER_LOCKFILES = {
+  pnpm: {
+    subcommands: new Set(['install', 'i', 'add', 'remove', 'rm', 'uninstall', 'un', 'update', 'up', 'dedupe', 'prune']),
+    allowBare: false,
+    dirFlags: new Set(['--dir', '-C']),
+    valueFlags: new Set([
+      '--dir', '-C', '--filter', '-F', '--loglevel', '--reporter', '--store-dir', '--registry',
+      '--workspace-concurrency', '--network-concurrency', '--fetch-retries', '--resolution-mode', '--node-linker'
+    ]),
+    disallowedFlags: new Set(['--global', '-g', '--lockfile-dir', '--no-lockfile', '--dry-run', '--help', '-h', '--version', '-v', '--config', '--userconfig']),
+    frozenFlags: new Set(['--frozen-lockfile']),
+    unfrozenFlags: new Set(['--no-frozen-lockfile']),
+    falseDisablesLockfile: new Set(['--lockfile']),
+    lockfiles: ['pnpm-lock.yaml']
+  },
+  npm: {
+    subcommands: new Set(['install', 'i', 'add', 'update', 'up', 'uninstall', 'remove', 'rm', 'un', 'dedupe', 'prune']),
+    allowBare: false,
+    dirFlags: new Set(['--prefix']),
+    valueFlags: new Set(['--prefix', '--loglevel', '--registry', '--cache', '--workspace', '-w', '--omit', '--include', '--tag', '--save-prefix']),
+    disallowedFlags: new Set(['--global', '-g', '--dry-run', '--no-package-lock', '--help', '-h', '--version', '-v', '--userconfig']),
+    frozenFlags: new Set([]),
+    unfrozenFlags: new Set([]),
+    falseDisablesLockfile: new Set(['--package-lock']),
+    lockfiles: ['package-lock.json', 'npm-shrinkwrap.json']
+  },
+  yarn: {
+    subcommands: new Set(['install', 'add', 'remove', 'up', 'upgrade', 'dedupe']),
+    allowBare: true,
+    bareSafeFlags: new Set([
+      '--cwd', '--offline', '--prefer-offline', '--ignore-scripts', '--silent', '--non-interactive',
+      '--production', '--prod', '--registry', '--cache-folder', '--modules-folder',
+      '--network-concurrency', '--network-timeout', '--no-frozen-lockfile', '--no-immutable'
+    ]),
+    dirFlags: new Set(['--cwd']),
+    valueFlags: new Set(['--cwd', '--registry', '--cache-folder', '--modules-folder', '--network-concurrency', '--network-timeout']),
+    disallowedFlags: new Set(['--global', '-g', '--no-lockfile', '--pure-lockfile', '--dry-run', '--help', '-h', '--version', '-v', '--use-yarnrc']),
+    frozenFlags: new Set(['--frozen-lockfile', '--immutable']),
+    unfrozenFlags: new Set(['--no-frozen-lockfile', '--no-immutable']),
+    falseDisablesLockfile: new Set([]),
+    lockfiles: ['yarn.lock']
+  },
+  bun: {
+    subcommands: new Set(['install', 'i', 'add', 'a', 'remove', 'rm', 'update']),
+    allowBare: false,
+    dirFlags: new Set(['--cwd']),
+    valueFlags: new Set(['--cwd', '--registry', '--backend', '--filter']),
+    disallowedFlags: new Set(['--global', '-g', '--dry-run', '--help', '-h', '--version', '-v', '--config', '-c']),
+    frozenFlags: new Set(['--frozen-lockfile']),
+    unfrozenFlags: new Set(['--no-frozen-lockfile']),
+    falseDisablesLockfile: new Set([]),
+    lockfiles: ['bun.lock', 'bun.lockb']
+  }
+};
+
+function lockfileOperations(command, cwd, root) {
+  if (!root || typeof command !== 'string' || !command.trim() || command.length > 65536) return [];
+  const trimmed = command.trim();
+  if (!/^(?:pnpm|npm|yarn|bun)(?:\.(?:cmd|exe))?(?:\s|$)/i.test(trimmed)) return [];
+  const args = lockfileArgs(trimmed);
+  if (!args?.length) return [];
+  const exe = args.shift().toLowerCase().replace(/\.(?:cmd|exe)$/i, '');
+  const spec = PACKAGE_MANAGER_LOCKFILES[exe];
+  if (!spec) return [];
+  const base = resolve(root, cwd || '.');
+  if (relative(root, base) && !local(root, base)) return [];
+
+  let dirArg = null;
+  let subcommand = '';
+  let frozen = false;
+  const seenFlags = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const token = args[i];
+    if (token.startsWith('-')) {
+      const eqIdx = token.indexOf('=');
+      const rawFlag = eqIdx >= 0 ? token.slice(0, eqIdx) : token;
+      const inlineVal = eqIdx >= 0 ? token.slice(eqIdx + 1) : null;
+      const flag = rawFlag.startsWith('--') ? rawFlag.toLowerCase() : rawFlag;
+      seenFlags.push(flag);
+      if (spec.disallowedFlags.has(flag) || (exe === 'pnpm' && flag.startsWith('--config.'))) return [];
+      if (spec.falseDisablesLockfile.has(flag)) {
+        if (inlineVal !== null) {
+          if (/^(?:false|0)$/i.test(inlineVal)) return [];
+        } else if (i + 1 < args.length && /^(?:true|false|1|0)$/i.test(args[i + 1])) {
+          const nextVal = args[++i];
+          if (/^(?:false|0)$/i.test(nextVal)) return [];
+        }
+        continue;
+      }
+      if (spec.frozenFlags.has(flag)) {
+        frozen = inlineVal === null ? true : !/^(?:false|0)$/i.test(inlineVal);
+        continue;
+      }
+      if (spec.unfrozenFlags.has(flag)) {
+        frozen = inlineVal === null ? false : /^(?:false|0)$/i.test(inlineVal);
+        continue;
+      }
+      if (spec.dirFlags.has(flag)) {
+        if (dirArg !== null) return [];
+        const val = inlineVal !== null ? inlineVal : args[++i];
+        if (!val) return [];
+        dirArg = val;
+        continue;
+      }
+      if (inlineVal === null && spec.valueFlags.has(flag)) {
+        i += 1;
+        if (i >= args.length) return [];
+      }
+      continue;
+    }
+    if (!subcommand) {
+      const lower = token.toLowerCase();
+      if (!spec.subcommands.has(lower)) return [];
+      subcommand = lower;
+    }
+  }
+  if (!subcommand) {
+    if (!spec.allowBare) return [];
+    if (spec.bareSafeFlags && seenFlags.some(f => !spec.bareSafeFlags.has(f))) return [];
+  }
+  if (frozen) return [];
+  let targetDir = base;
+  if (dirArg !== null) {
+    if (isWorkspaceSafePath(dirArg, base, root, { allowRoot: true }) === null) return [];
+    targetDir = resolve(base, dirArg);
+  }
+  return spec.lockfiles
+    .map(name => local(root, join(targetDir, name)))
+    .filter(Boolean)
+    .map(from => ({ from, to: '', kind: 'lockfile' }));
+}
+
+function hasFileOpCommandError(body) {
+  for (const line of String(body || '').split(/\r?\n/)) {
+    const trimmed = line.trim();
+    // 仅跳过 PowerShell Get-ChildItem 固定模式日期列与 POSIX ls -l 权限位列，避免目录内 error.ts / access-denied.vue 文件名误杀合法删除，同时防止普通英文报错被伪装跳过。
+    const isPsListingRow = /^[-d][arhsl-]{4,5}\s+(?:\d{4}[\/\-]\d{1,2}[\/\-]\d{1,2}|\d{1,2}[\/\-]\d{1,2}[\/\-]\d{4})\s+/i.test(trimmed);
+    const isPosixListingRow = /^[-dlcbps][rwxstST-]{9}[.+@]?\s+\d+\s+/.test(trimmed);
+    const isListingRow = (isPsListingRow || isPosixListingRow) &&
+      !/(?:Remove-Item|Move-Item|CategoryInfo|FullyQualifiedErrorId|Access is denied|Permission denied|fatal:|error:)/i.test(trimmed);
+    if (isListingRow) continue;
+    if (/\b(?:error|failed|denied)\b|错误/i.test(line)) return true;
+  }
+  return false;
+}
+
+function extractCommandOperations(cmd, cwd, root, { passed, explicitExit, entry, body }) {
+  if (!cmd || !root || !passed || explicitExit !== 0 || entry?.truncated_fields?.length || entry?.is_error || entry?.isError) {
+    return [];
+  }
+  const ops = [];
+  if (!hasFileOpCommandError(body)) {
+    ops.push(...fileOperations(cmd, cwd, root));
+  }
+  ops.push(...lockfileOperations(cmd, cwd, root));
+  return ops;
+}
+
+// 命令退出 0 不是文件已删除的证明。绑定本次 Git 变更和稳定快照，移动两端必须同时成立；锁文件仅在实际变动且未删除时生效。
 function withFileOperations(members, snapshot, targets) {
   const deleted = new Set((snapshot.deletedFiles || []).map(normPathKey));
   const changed = new Set(targets.map(normPathKey));
+  const allChanged = new Set([
+    ...(snapshot.files || []),
+    ...(snapshot.unrelatedChangedFiles || []),
+    ...targets
+  ].map(normPathKey));
   return members.map(m => {
     const writes = [], carriers = new Set();
     for (const r of m.receipts) {
@@ -223,7 +543,21 @@ function withFileOperations(members, snapshot, targets) {
         }
       }
       if (r.name !== 'run_command' || !r.passed || !r.operations || !atOrAfterFrozen(r, snapshot.frozenAt, { missingAsAfter: false })) continue;
-      for (const { from, to } of r.operations) {
+      for (const { from, to, kind } of r.operations) {
+        if (kind === 'lockfile') {
+          const key = normPathKey(from);
+          if (!allChanged.has(key) || deleted.has(key)) continue;
+          writes.push({
+            name: 'run_command',
+            fileOperation: true,
+            at: r.at,
+            completedAt: r.completedAt,
+            path: from,
+            passed: true,
+            confirmed: changed.has(key) && !deleted.has(key)
+          });
+          continue;
+        }
         const confirmed = changed.has(normPathKey(from)) && deleted.has(normPathKey(from)) &&
           (!to || (changed.has(normPathKey(to)) && !deleted.has(normPathKey(to))));
         // 两端均参与越界判定，无法印证的操作不能给文件背书。
@@ -377,6 +711,12 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
         const explicitCode = entry.exit_code ?? entry.exitCode ?? commandExitCode(header.body);
         const isTruncated = Boolean(entry.truncated_fields?.includes('content') || header.truncated);
         const passed = cls === 'completed' && explicitCode === 0 && !isTruncated;
+        const bgOperations = extractCommandOperations(tracked.command, tracked.cwd, root, {
+          passed,
+          explicitExit: explicitCode,
+          entry,
+          body: header.body
+        });
         out.push({
           name: 'run_command',
           taskId,
@@ -389,6 +729,7 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
           path: '',
           ...(!isTruncated ? acceptanceReceiptFields(header.body) : {}),
           command: tracked.command,
+          ...(bgOperations.length ? { operations: bgOperations } : {}),
           cwd: tracked.cwd,
           report: ''
         });
@@ -469,9 +810,9 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
       ? extractBatchSearchDiffEvidence(searchArgs, header.body, root, local)
       : null;
 
-    const operations = command && passed && !entry.truncated_fields?.length && !entry.is_error && !entry.isError &&
-      commandExitCode(header.body) === 0 && !/^(?:.*\b(?:error|failed|denied)\b|.*错误)/im.test(header.body)
-      ? fileOperations(cmd, cwd, root) : [];
+    const operations = command
+      ? extractCommandOperations(cmd, cwd, root, { passed, explicitExit, entry, body: header.body })
+      : [];
     const writeEntries = ALL_WRITE_TOOLS.has(lowerName)
       ? extractWriteEntriesFromArgs(lowerName, args, root)
       : (lowerName === 'call_mcp_tool' && /^(?:fast_)?apply_edits$/i.test(String(unwrapJsonString(args.ToolName ?? args.toolName ?? '')))
