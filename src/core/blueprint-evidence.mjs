@@ -26,7 +26,7 @@ import { acceptanceReceiptFields, evaluateAcceptanceRequirements, onlyInspection
 import { collectBlueprintGraph, collectPostLandSuccessorScopes, evaluateCondition, hasAcceptedSlice, hasLandedPhase } from './blueprint-graph.mjs';
 import { isSafeConversationId, unwrapJsonString } from './insights-contract.mjs';
 import { checkDatabasePaths, requirePlainPath } from './secret-scan.mjs';
-import { getStateKey, markStateKey } from './state.mjs';
+import { getStateKey, markStateKey, updateStateKey } from './state.mjs';
 import { loadSettings } from './settings.mjs';
 import { captureBlueprintSnapshot, captureReviewDiffAnchors, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
 import {
@@ -162,14 +162,19 @@ function extractWriteEntriesFromArgs(name, rawArgs, root) {
 }
 
 // 只识别完整的字面路径语法，绝不执行、展开变量、通配符或从混合脚本中摘取成功片段。
-function literalArgs(text) {
+function literalArgs(text, { allowDiffChars = false } = {}) {
   const args = [];
-  const token = /[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([\p{L}\p{N}._:/\\-]+))(?=[ \t]|$)/uy;
+  const token = allowDiffChars
+    ? /[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([\p{L}\p{N}._:@=/\\-]+))(?=[ \t]|$)/uy
+    : /[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([\p{L}\p{N}._:/\\-]+))(?=[ \t]|$)/uy;
+  const allowRe = allowDiffChars
+    ? /^[\p{L}\p{N}._ :@=/\\-]+$/u
+    : /^[\p{L}\p{N}._ :/\\-]+$/u;
   while (token.lastIndex < text.length) {
     const m = token.exec(text);
     if (!m || args.length >= 128) return null;
     const arg = m[1] ?? m[2] ?? m[3];
-    if (!/^[\p{L}\p{N}._ :/\\-]+$/u.test(arg) || arg.trim() !== arg) return null;
+    if (!allowRe.test(arg) || arg.trim() !== arg) return null;
     args.push(arg);
   }
   return args;
@@ -598,12 +603,78 @@ function reviewDiff(command, cwd, root) {
   return { paths: args, fromHead };
 }
 
-function unverifiedReviewTools(member, verified) {
+const SAFE_REVIEW_DIFF_BOOL_FLAGS = new Set([
+  '--no-ext-diff', '--no-textconv', '--no-renames', '--no-color',
+  '--minimal', '--patience', '--histogram', '--patch', '-p',
+  '--stat', '--numstat', '--shortstat', '--name-only', '--name-status',
+  '--ignore-cr-at-eol', '-w', '--ignore-all-space', '-b', '--ignore-space-change'
+]);
+
+// 严格白名单校验只读工作树 git diff（必须携带 --no-ext-diff 与 --no-textconv 禁用外部驱动，且必须显式列出本仓路径；
+// 仅用于豁免对本切片现存修改文件查 diff 的非只读工具误判，绝不替代 read_file 全文读回，亦绝不豁免删除文件或切片外路径）。
+function isSafeReadOnlyGitDiff(command, cwd, root) {
+  const args = literalArgs(command, { allowDiffChars: true });
+  if (!root || !args || args.shift() !== 'git' || (cwd && relative(root, resolve(root, cwd)))) return null;
+  if (args[0] === '-C') {
+    args.shift();
+    const dir = args.shift();
+    if (!dir || relative(root, resolve(root, dir))) return null;
+  }
+  if (args.shift() !== 'diff') return null;
+  let sawDashDash = false;
+  let sawNoExtDiff = false;
+  let sawNoTextconv = false;
+  let refCount = 0;
+  const paths = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const tok = args[i];
+    if (!sawDashDash && tok === '--') {
+      sawDashDash = true;
+      continue;
+    }
+    if (!sawDashDash && tok.startsWith('-')) {
+      if (tok === '--no-ext-diff') { sawNoExtDiff = true; continue; }
+      if (tok === '--no-textconv') { sawNoTextconv = true; continue; }
+      if (SAFE_REVIEW_DIFF_BOOL_FLAGS.has(tok)) continue;
+      if (tok === '-U' || tok === '--unified') {
+        const next = args[i + 1];
+        if (!next || !/^\d+$/.test(next)) return null;
+        i += 1;
+        continue;
+      }
+      if (/^(?:-U\d+|--unified=\d+)$/.test(tok)) continue;
+      return null;
+    }
+    if (!sawDashDash) {
+      if (refCount === 0 && (tok === 'HEAD' || /^[a-f0-9]{7,64}$/i.test(tok))) {
+        refCount += 1;
+        continue;
+      }
+    }
+    if (tok.startsWith('-') || tok.includes(':') || tok.includes('=') || isAbsolute(tok)) return null;
+    const rel = local(root, tok);
+    if (!rel) return null;
+    paths.push(rel);
+  }
+  if (!sawNoExtDiff || !sawNoTextconv || !paths.length) return null;
+  return { paths };
+}
+
+function isExemptExistingTargetDiffReceipt(r, targets, deleted) {
+  if (!targets || !deleted || !Array.isArray(r?.safeReadOnlyDiffPaths) || !r.safeReadOnlyDiffPaths.length) return false;
+  return r.safeReadOnlyDiffPaths.every(p => {
+    const key = normPathKey(p);
+    return targets.has(key) && !deleted.has(key);
+  });
+}
+
+function unverifiedReviewTools(member, verified, targets = null, deleted = null) {
   const tools = (member.tools || []).filter(t => !readOnly.has(t));
   return [...new Set(tools)].filter(t => {
     if (!['run_command','manage_task'].includes(t)) return true;
     const receipts = member.receipts.filter(r => r.name === t && !r.fileOperation);
-    return receipts.length !== tools.filter(tool => tool === t).length || receipts.some(r => !r.reviewRead && !verified.has(r));
+    return receipts.length !== tools.filter(tool => tool === t).length ||
+      receipts.some(r => !r.reviewRead && !verified.has(r) && !isExemptExistingTargetDiffReceipt(r, targets, deleted));
   });
 }
 
@@ -813,6 +884,14 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
     const operations = command
       ? extractCommandOperations(cmd, cwd, root, { passed, explicitExit, entry, body: header.body })
       : [];
+    // 严格只读工作树 git diff（必须带 --no-ext-diff --no-textconv 且无 fatal/error 预览），仅记录目标路径供现存目标文件豁免，绝不替代 read_file 全文读回。
+    const safeDiff = command && !operations.length && entry.status === 'DONE' &&
+      (cls === 'completed' || (cls === 'unknown' && contentTruncated && explicitExit == null)) &&
+      (explicitExit === 0 || (contentTruncated && explicitExit == null)) &&
+      !/^(?:fatal:|error:)/im.test(header.body)
+      ? (diff || isSafeReadOnlyGitDiff(cmd, cwd, root))
+      : null;
+    const safeReadOnlyDiffPaths = safeDiff?.paths?.length ? safeDiff.paths : null;
     const writeEntries = ALL_WRITE_TOOLS.has(lowerName)
       ? extractWriteEntriesFromArgs(lowerName, args, root)
       : (lowerName === 'call_mcp_tool' && /^(?:fast_)?apply_edits$/i.test(String(unwrapJsonString(args.ToolName ?? args.toolName ?? '')))
@@ -853,6 +932,7 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
         command: cmd,
         ...(operations.length ? { operations } : {}),
         ...(reviewRead ? { reviewRead: true } : {}),
+        ...(safeReadOnlyDiffPaths ? { safeReadOnlyDiffPaths } : {}),
         ...(command && cls === 'started' ? { started: true, taskId: String(entry.task_id ?? entry.taskId ?? extractBackgroundTaskId(header.body)).trim() } : {}),
         ...(command && !contentTruncated ? acceptanceReceiptFields(header.body) : {}),
         cwd,
@@ -1766,18 +1846,21 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
     if (!report) continue;
     const paths = reviewedFiles(current, report.at).filter(path => !deleted.has(path));
     for (const r of current) {
-      if (r.reviewRead && r.patches?.length && (r.completedAt ?? r.at) <= report.at) paths.push(...r.patches.map(normPathKey));
+      // 删除补丁仅证明已删除文件，绝不允许用 git diff 替代现存修改文件的 read_file 全文读回。
+      if (r.reviewRead && r.patches?.length && (r.completedAt ?? r.at) <= report.at) {
+        paths.push(...r.patches.map(normPathKey).filter(pk => deleted.has(pk)));
+      }
     }
     // 不合规的 PASS 不算证据。只能由此后新建的独立成员重新覆盖，不能抹去同版 FAIL。
     const readback = reviewReadbacks(m, checkpoint, report, workspaceRoot, changedKeySet, deleted, normPathKey, snapshot.baseHead);
     paths.push(...readback.paths);
     gaps.push(...readback.gaps.map(gap => `${displayName(m.name)}：${gap}`));
-    const unsafe = unverifiedReviewTools(m, readback.verified);
+    const unsafe = unverifiedReviewTools(m, readback.verified, changedKeySet, deleted);
     if (unsafe.length || !paths.some(path => changedKeySet.has(path))) {
       const uncovered = [...changedSet].filter(path => !paths.includes(normPathKey(path)));
       const reason = unsafe.length ? `使用了非只读或未核实工具 ${unsafe.map(displayName).join('、')}` : '未完整读回变更';
       const names = uncovered.length ? `（${uncovered.slice(0, 5).map(displayName).join('、')}${uncovered.length > 5 ? '等' : ''}）` : '';
-      excluded.push({ at: report.at, message: `${displayName(m.name)} 的通过结论不采信：${reason}；未核实读回 ${uncovered.length} 项${names}，请新派独立复核` });
+      excluded.push({ at: report.at, hasUnsafeTool: unsafe.length > 0, message: `${displayName(m.name)} 的通过结论不采信：${reason}；未核实读回 ${uncovered.length} 项${names}，请新派独立复核` });
       continue;
     }
     const cleanPaths = allowPartialPass
@@ -1801,9 +1884,11 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
       independenceLevel: 'new_member_independent_review'
     });
   }
-  const lastExcluded = Math.max(0, ...excluded.map(x => x.at));
+  // 仅当存在可能污染工作树的非只读/未核实工具违规时，才对早于该违规启动的同轮报告执行污染隔离；
+  // 单纯的只读覆盖缺口不连坐抹杀同批并行已完成且完全合规的其他分片审查员。
+  const lastUnsafeExcluded = Math.max(0, ...excluded.filter(x => x.hasUnsafeTool).map(x => x.at));
   return {
-    reports: excluded.length ? reports.filter(r => r.first > lastExcluded) : reports,
+    reports: lastUnsafeExcluded > 0 ? reports.filter(r => r.first > lastUnsafeExcluded) : reports,
     excluded,
     gaps,
     ...(allowPartialPass ? { untargetedFail, failedFileKeys } : {})
@@ -1932,6 +2017,7 @@ function verifiedInReviewLedger(plan, context, { allowedReviewModels = null, req
     return { ok: false, reviewerIds: [] };
   }
   const needCount = Math.max(1, Math.floor(Number(count) || 1));
+  const perFileNeedCount = plan.shardedUnion ? 1 : needCount;
   const reusableFiles = Array.isArray(plan.reusable) ? plan.reusable : [];
   if (!reusableFiles.length) return { ok: false, reviewerIds: [] };
 
@@ -2011,7 +2097,7 @@ function verifiedInReviewLedger(plan, context, { allowedReviewModels = null, req
   }
 
   for (const f of reusableFiles) {
-    if ((verifiedByFile.get(f)?.size || 0) < needCount) return { ok: false, reviewerIds: [] };
+    if ((verifiedByFile.get(f)?.size || 0) < perFileNeedCount) return { ok: false, reviewerIds: [] };
     if (requireCoreCoverage && !coreCoveredFiles.has(f)) return { ok: false, reviewerIds: [] };
   }
   return { ok: true, reviewerIds: [...reviewerIds] };
@@ -2219,10 +2305,12 @@ export function evaluateSliceEvidence({
     if (reviewPlan?.kind === 'in_review_ledger' && !requireFinal) {
       const fresh = initial.filter(r => r.first >= checkpoint.at &&
         reviewPlan.required.some(path => r.paths.includes(normPathKey(path))));
-      const ledgerCheck = fresh.length >= count && coversFiles(fresh, reviewPlan.required) && coreCovers(fresh, reviewPlan.required)
+      const freshMinCount = reviewPlan.shardedUnion ? 1 : count;
+      const ledgerCheck = fresh.length >= freshMinCount && coversFiles(fresh, reviewPlan.required) && coreCovers(fresh, reviewPlan.required)
         ? verifiedInReviewLedger(reviewPlan, context, reviewPolicy)
         : { ok: false, reviewerIds: [] };
-      if (ledgerCheck.ok) {
+      const combinedDistinct = new Set([...fresh.map(r => r.id), ...(ledgerCheck.reviewerIds || [])]).size;
+      if (ledgerCheck.ok && combinedDistinct >= count) {
         initialVerified = true;
         usedLedger = true;
         ledgerReviewerIds = ledgerCheck.reviewerIds;
@@ -2754,7 +2842,12 @@ export function hasRelayStagnationApproval(workspaceRoot, conversationId, stageI
   }
 }
 
-function evaluateRepairUnlocksFromCoordinators(coordinators, sliceId, { minAt = 0, now = Date.now(), recordedSignatures = [] } = {}) {
+function evaluateRepairUnlocksFromCoordinators(coordinators, sliceId, {
+  minAt = 0,
+  now = Date.now(),
+  recordedSignatures = [],
+  phaseReviewSignatures = []
+} = {}) {
   const bySig = new Map();
   for (const c of (coordinators || [])) {
     for (const a of (c.repairApprovals || [])) {
@@ -2770,19 +2863,23 @@ function evaluateRepairUnlocksFromCoordinators(coordinators, sliceId, { minAt = 
     }
   }
   const recordedSet = new Set((Array.isArray(recordedSignatures) ? recordedSignatures : []).filter(s => /^[a-f0-9]{64}$/.test(s || '')));
+  const phaseReviewSigSet = new Set((Array.isArray(phaseReviewSignatures) ? phaseReviewSignatures : []).filter(s => /^[a-f0-9]{64}$/.test(s || '')));
   let extraRounds = 0;
+  let phaseReviewExtraRounds = 0;
   let hasVerifiedConverge = false;
   const verifiedSignatures = [];
   for (const sig of recordedSet) {
     const rec = bySig.get(sig);
     if (rec) {
       extraRounds += rec.extraRounds;
+      if (phaseReviewSigSet.has(sig)) phaseReviewExtraRounds += rec.extraRounds;
       if (rec.mode === 'converge_critical_only') hasVerifiedConverge = true;
       verifiedSignatures.push(sig);
     }
   }
   return {
     extraRounds,
+    phaseReviewExtraRounds,
     convergeMode: hasVerifiedConverge ? 'critical_only' : '',
     verifiedSignatures
   };
@@ -2792,13 +2889,18 @@ function evaluateRepairUnlocksFromCoordinators(coordinators, sliceId, { minAt = 
  * 实时从根会话（含历史接力根）转录中核验某切片已获批的返修硬熔断解锁记录与收敛口径，
  * 杜绝直接编辑 .tiangong/swarm-blueprint.json 伪造 extraRepairBudget 或 convergeMode。
  */
-export function resolveVerifiedRepairUnlocks(bp, sliceId, { appDataDir, now = Date.now(), recordedSignatures = [] } = {}) {
+export function resolveVerifiedRepairUnlocks(bp, sliceId, {
+  appDataDir,
+  now = Date.now(),
+  recordedSignatures = [],
+  phaseReviewSignatures = []
+} = {}) {
   try {
     if (!bp?.activeConversationId || !sliceId) {
-      return { verified: false, extraRounds: 0, convergeMode: '', verifiedSignatures: [] };
+      return { verified: false, extraRounds: 0, phaseReviewExtraRounds: 0, convergeMode: '', verifiedSignatures: [] };
     }
     const family = collectBlueprintFamilyRows(bp, { appDataDir });
-    if (!family) return { verified: false, extraRounds: 0, convergeMode: '', verifiedSignatures: [] };
+    if (!family) return { verified: false, extraRounds: 0, phaseReviewExtraRounds: 0, convergeMode: '', verifiedSignatures: [] };
     const dir = getAntigravityRoot(appDataDir);
     const roots = new Set([family.root, ...family.previousRoots]);
     const coordinators = [];
@@ -2808,14 +2910,14 @@ export function resolveVerifiedRepairUnlocks(bp, sliceId, { appDataDir, now = Da
       if (!existsSync(logPath)) continue;
       try { coordinators.push(readMember(row, dir, bp.workspaceRoot)); } catch { /* skip unreadable */ }
     }
-    if (!coordinators.length) return { verified: false, extraRounds: 0, convergeMode: '', verifiedSignatures: [] };
+    if (!coordinators.length) return { verified: false, extraRounds: 0, phaseReviewExtraRounds: 0, convergeMode: '', verifiedSignatures: [] };
     const minAt = (Number(bp.createdAt) || 0) - 999;
     return {
       verified: true,
-      ...evaluateRepairUnlocksFromCoordinators(coordinators, sliceId, { minAt, now, recordedSignatures })
+      ...evaluateRepairUnlocksFromCoordinators(coordinators, sliceId, { minAt, now, recordedSignatures, phaseReviewSignatures })
     };
   } catch {
-    return { verified: false, extraRounds: 0, convergeMode: '', verifiedSignatures: [] };
+    return { verified: false, extraRounds: 0, phaseReviewExtraRounds: 0, convergeMode: '', verifiedSignatures: [] };
   }
 }
 
@@ -3375,6 +3477,8 @@ function resolveSliceReviewPlan(bp, phase, slice, snapshot, checkpoint, stored, 
   const acceptedPlan = incrementalPlan(bp, phase, slice, snapshot, checkpoint, stored?.previousReview, options);
   if (acceptedPlan) return acceptedPlan;
   if (!Array.isArray(stored?.inReviewLedger) || !stored.inReviewLedger.length) return null;
+  // 与 evaluateSliceEvidence (!requireFinal) 口径保持严格一致：需切片级终审时不输出分片增量复用计划
+  if (sliceNeedsFinal(phase, snapshot, checkpoint, slice, stored?.lastAcceptedBaseline || null)) return null;
   const sliceEv = bp.runtime?.sliceEvidence?.[slice.id] || {};
   const disallowedIds = new Set([...(sliceEv.authors || []), ...(sliceEv.repairers || [])]);
   for (const item of (sliceEv.repairAuthorized || [])) {
@@ -3443,6 +3547,58 @@ export function readIncrementalReview(bp, { dataDir, appDataDir, now = Date.now(
     }
   }
   return { lines, items };
+}
+
+/**
+ * 核实阶段是否已通过合法流程在私密 dataDir 建立过阶段级终审检查点（防工作区手改 JSON 伪造 review.status 骗取返修余量），
+ * 并返回首次建立阶段终审检查点的锚定时间戳 firstCheckpointAt（用于兼容旧版未记录 repairStage 的历史账本归类）。
+ */
+export function getVerifiedPhaseReviewCheckpoint(bp, phase, { dataDir, now = Date.now() } = {}) {
+  if (!bp || !phase?.id) return { verified: false, checkpointAt: 0 };
+  const phaseStored = getStateKey(evidenceKey(bp, phase), { dataDir, now });
+  const verified = Boolean(phaseStored?.checkpoint?.digest);
+  const checkpointAt = verified
+    ? (Number(phaseStored?.firstCheckpointAt || phaseStored?.checkpoint?.at || 0) || 0)
+    : 0;
+  return { verified, checkpointAt };
+}
+
+export function hasVerifiedPhaseReviewCheckpoint(bp, phase, { dataDir, now = Date.now() } = {}) {
+  return getVerifiedPhaseReviewCheckpoint(bp, phase, { dataDir, now }).verified;
+}
+
+/**
+ * 授修放权前（工作树仍处于待审检查点未改动时），仅在旧版检查点**缺失** checkpointReviewContext 且当前快照
+ * scopedDigest 与已存检查点逐比特一致时，通过带文件锁的原子 updateStateKey 补写缺失上下文；
+ * 严禁覆写已存在的非空 checkpointReviewContext（防旧规范 V1 下的 PASS 被冒充新版上下文 V2 复用）。
+ */
+export function refreshSliceReviewContextBeforeRepair(bp, phase, slice, { dataDir, now = Date.now(), match } = {}) {
+  try {
+    if (bp?.version !== 3 || !bp.orchestration || !slice?.id || typeof match !== 'function') return false;
+    const key = sliceEvidenceKey(bp, slice);
+    const stored = getStateKey(key, { dataDir, now });
+    const phaseStored = getStateKey(evidenceKey(bp, phase), { dataDir, now });
+    if (!stored?.checkpoint?.digest || stored.checkpointReviewContext || !phaseStored?.baseline) return false;
+    const roles = loadSettings({ dataDir }).modules.quotaGuard.modelRouting.roles;
+    const snapshot = sliceSnapshot(bp, phase, slice, phaseStored, roles, match);
+    if (!snapshot.ok || snapshot.scopedDigest !== stored.checkpoint.digest) return false;
+    const ctxNow = computeReviewContext(bp, phase, slice, snapshot);
+    if (!ctxNow?.context) return false;
+    return Boolean(updateStateKey(key, (latest) => {
+      if (!latest?.checkpoint?.digest || latest.checkpointReviewContext) return null;
+      if (latest.checkpoint.digest !== snapshot.scopedDigest || latest.checkpoint.at !== stored.checkpoint.at) return null;
+      return {
+        ...latest,
+        checkpointReviewContext: ctxNow.context,
+        checkpointReviewVersions: snapshot.review?.versions || latest.checkpointReviewVersions || {},
+        checkpointScopedFiles: snapshot.scopedFiles || latest.checkpointScopedFiles || [],
+        checkpointDeletedFiles: snapshot.deletedFiles || latest.checkpointDeletedFiles || [],
+        checkpointBaseHead: snapshot.baseHead || latest.checkpointBaseHead || ''
+      };
+    }, { dataDir, now }));
+  } catch {
+    return false;
+  }
 }
 
 export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDir, match, now, forceRefresh = false }) {
@@ -3704,8 +3860,9 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
       }
       const stamp = matchedRules.length ? combineVerificationStamps(matchedRules, verificationStamps) : '';
       if (checkpoint?.digest !== snapshot.digest || (stored.verificationStamp || '') !== stamp) {
-        phase.checkpoint = { digest: snapshot.digest, at: now, repairs: checkpoint ? checkpoint.repairs + 1 : 0 };
-        if (!markStateKey(key, { ...stored, receiptRef: '', checkpoint: phase.checkpoint, verificationStamp: stamp, verificationStamps }, { dataDir, now })) return missing('无法保存审查快照');
+        const firstCheckpointAt = Number(stored.firstCheckpointAt || checkpoint?.at || now) || now;
+        phase.checkpoint = { digest: snapshot.digest, at: now, firstAt: firstCheckpointAt, repairs: checkpoint ? checkpoint.repairs + 1 : 0 };
+        if (!markStateKey(key, { ...stored, receiptRef: '', checkpoint: phase.checkpoint, firstCheckpointAt, verificationStamp: stamp, verificationStamps }, { dataDir, now })) return missing('无法保存审查快照');
         phase.stages.review.cleanZero = false;
         phase.stages.verify.status = 'pending';
         phase.stages.verify.evidence = '';

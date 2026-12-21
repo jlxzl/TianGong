@@ -24,12 +24,14 @@ import {
   checkSliceDelivery,
   confirmRetiredAuthor, hasRevisionApproval,
   hasRepairHardStopApproval,
+  getVerifiedPhaseReviewCheckpoint,
   inspectBuildRepairEligibility,
   resolveVerifiedRepairUnlocks,
   confirmSliceWriteHandover,
   inspectBlueprintRootIdle,
   inspectOrphanSliceUnclaimed,
   inspectSliceStructuralBlockers,
+  refreshSliceReviewContextBeforeRepair,
   resolveAttemptHostIdentity,
   transferBlueprintBaseline
 } from './blueprint-evidence.mjs';
@@ -50,7 +52,14 @@ import {
   validateSwarmOwnerName
 } from './blueprint-graph.mjs';
 import { applyDispatchPolicy, resolvePlannedTiers } from './engineering-policy.mjs';
-import { engineeringReport, validateReadingPlan } from './engineering-brief.mjs';
+import {
+  DEFAULT_HARD_REPAIR_ROUNDS,
+  DEFAULT_MAX_REPAIR_ROUNDS,
+  DEFAULT_TOTAL_REPAIR_HARD_LIMIT,
+  engineeringReport,
+  resolveSliceRepairLimits,
+  validateReadingPlan
+} from './engineering-brief.mjs';
 import { checkVerificationPolicy } from './verification-policy.mjs';
 import { onlyInspection, validCommand, validateAcceptanceRequirements } from './blueprint-acceptance.mjs';
 import { blueprintDegradeEvent } from './blueprint-degrade.mjs';
@@ -119,9 +128,6 @@ const IGNORED_SCOPE_PREFIXES = REPO_PROCESS_FILE_REL_PATHS;
 const MAX_RECOMMENDED_FILES_PER_SLICE = 8;
 const MAX_RECOMMENDED_EXPANDED_FILES_PER_SLICE = 12;
 const MAX_RECOMMENDED_SLICES_PER_WAVE = 6;
-const DEFAULT_MAX_REPAIR_ROUNDS = 3;
-const DEFAULT_HARD_REPAIR_ROUNDS = 5;
-const DEFAULT_TOTAL_REPAIR_HARD_LIMIT = 8;
 const VALID_REPAIR_KINDS = new Set(['review', 'build']);
 const VALID_CONVERGE_MODES = new Set(['', 'critical_only']);
 const EXPAND_SKIP_DIRS = new Set(['.git', 'node_modules', 'bin', 'obj', 'dist', 'build', '.vs', 'target', 'coverage', '.tiangong']);
@@ -687,6 +693,7 @@ function sanitizePhase(raw, idx, kind, version = 1) {
     ...(/^[a-f0-9]{64}$/.test(raw.checkpoint?.digest) && Number.isSafeInteger(raw.checkpoint.at) ? {
       checkpoint: {
         digest: raw.checkpoint.digest, at: raw.checkpoint.at,
+        ...(Number.isSafeInteger(raw.checkpoint.firstAt) && raw.checkpoint.firstAt > 0 ? { firstAt: raw.checkpoint.firstAt } : {}),
         repairs: Math.max(0, Math.floor(Number(raw.checkpoint.repairs) || 0)),
         authors: dedupeStrings(raw.checkpoint.authors).filter(x => /^[a-f0-9]{64}$/.test(x)),
         reviewers: dedupeStrings(raw.checkpoint.reviewers).filter(x => /^[a-f0-9]{64}$/.test(x))
@@ -755,6 +762,7 @@ function sanitizeRuntime(raw) {
         endedAt: Number(att.endedAt || 0) || 0,
         handoverReason: String(att.handoverReason || '').trim().slice(0, 240),
         ...(att.repairKind === 'build' ? { repairKind: 'build' } : {}),
+        ...(att.repairStage === 'phase_review' ? { repairStage: 'phase_review' } : {}),
         ...(att.designReviewNote ? { designReviewNote: String(att.designReviewNote).trim().slice(0, 240) } : {}),
         snapshotBefore: String(att.snapshotBefore || '').trim(),
         snapshotAfter: String(att.snapshotAfter || '').trim(),
@@ -800,6 +808,7 @@ function sanitizeRuntime(raw) {
         receiptRef: String(ev.receiptRef || '').trim(),
         generation: Math.max(1, Math.floor(Number(ev.generation || 1) || 1)),
         ...(Number.isSafeInteger(ev.extraRepairBudget) && ev.extraRepairBudget > 0 ? { extraRepairBudget: ev.extraRepairBudget } : {}),
+        ...(Number.isSafeInteger(ev.phaseReviewExtraRepairBudget) && ev.phaseReviewExtraRepairBudget > 0 ? { phaseReviewExtraRepairBudget: ev.phaseReviewExtraRepairBudget } : {}),
         ...(Array.isArray(ev.repairUnlockSignatures) && ev.repairUnlockSignatures.length ? { repairUnlockSignatures: dedupeStrings(ev.repairUnlockSignatures) } : {}),
         ...(VALID_CONVERGE_MODES.has(String(ev.convergeMode || '')) && ev.convergeMode ? { convergeMode: String(ev.convergeMode) } : {}),
         ...(ev.writeAck && typeof ev.writeAck === 'object' && /^[a-f0-9]{64}$/.test(ev.writeAck.signature || '') ? {
@@ -2719,49 +2728,84 @@ export function grantSliceRepair({
     for (const a of validRepairs) {
       const id = a.attemptId || `legacy-${mergedRepairs.size}`;
       const audited = privateById.get(id);
-      mergedRepairs.set(id, audited ? audited.repairKind : (a.repairKind === 'build' ? 'build' : 'review'));
+      mergedRepairs.set(id, {
+        repairKind: audited ? (audited.repairKind === 'build' ? 'build' : 'review') : (a.repairKind === 'build' ? 'build' : 'review'),
+        repairStage: audited
+          ? (audited.repairStage === 'phase_review' ? 'phase_review' : (audited.repairStage === 'slice' ? 'slice' : ''))
+          : (!bp.orchestration && a.repairStage === 'phase_review' ? 'phase_review' : ''),
+        at: audited ? (Number(audited.at) || 0) : (Number(a.requestedAt) || 0)
+      });
     }
     for (const [id, audited] of privateById) {
       if (!mergedRepairs.has(id)) {
-        mergedRepairs.set(id, audited.repairKind === 'build' ? 'build' : 'review');
+        mergedRepairs.set(id, {
+          repairKind: audited.repairKind === 'build' ? 'build' : 'review',
+          repairStage: audited.repairStage === 'phase_review' ? 'phase_review' : (audited.repairStage === 'slice' ? 'slice' : ''),
+          at: Number(audited.at) || 0
+        });
       }
     }
-    const mergedKinds = [...mergedRepairs.values()];
-    const priorAllRepairs = mergedKinds.length;
-    const priorReviewRepairs = mergedKinds.filter(k => k !== 'build').length;
+    const mergedItems = [...mergedRepairs.values()];
+    const priorAllRepairs = mergedItems.length;
+    const priorReviewRepairs = mergedItems.filter(item => item.repairKind !== 'build').length;
     const priorBuildRepairs = priorAllRepairs - priorReviewRepairs;
-    const softLimit = Number.isSafeInteger(phase.stages?.review?.maxRepairRounds)
-      ? phase.stages.review.maxRepairRounds
-      : DEFAULT_MAX_REPAIR_ROUNDS;
-    const baseHardReviewLimit = Number.isSafeInteger(phase.stages?.review?.hardRepairRounds)
-      ? Math.max(softLimit + 1, phase.stages.review.hardRepairRounds)
-      : Math.max(DEFAULT_HARD_REPAIR_ROUNDS, softLimit + 2);
-    const baseTotalHardLimit = Math.max(DEFAULT_TOTAL_REPAIR_HARD_LIMIT, baseHardReviewLimit + 3);
     const liveUnlocks = resolveVerifiedRepairUnlocks(bp, slice.id, {
       appDataDir,
       now,
-      recordedSignatures: prevEv.repairUnlockSignatures || []
+      recordedSignatures: prevEv.repairUnlockSignatures || [],
+      phaseReviewSignatures: Array.isArray(privateAudit?.phaseReviewUnlockSignatures) ? privateAudit.phaseReviewUnlockSignatures : []
     });
     let extraBudget = liveUnlocks.verified ? liveUnlocks.extraRounds : 0;
+    let phaseReviewExtraBudget = liveUnlocks.verified ? liveUnlocks.phaseReviewExtraRounds : 0;
     let unlockSignatures = liveUnlocks.verified ? [...liveUnlocks.verifiedSignatures] : [];
     let convergeMode = liveUnlocks.verified ? liveUnlocks.convergeMode : '';
 
-    const effectiveHardReviewLimit = baseHardReviewLimit + extraBudget;
-    const effectiveTotalHardLimit = baseTotalHardLimit + extraBudget;
-    // 一旦审查返修已达硬熔断上限，即便是 build 类型也不可绕过用户拍板门禁
+    const privateEntries = Array.isArray(privateAudit?.entries) ? privateAudit.entries : [];
+    const phaseReviewInfo = bp.orchestration
+      ? getVerifiedPhaseReviewCheckpoint(bp, phase, { dataDir, now })
+      : { verified: phase?.stages?.review?.status === 'in_progress', checkpointAt: Number(phase?.checkpoint?.at || 0) || 0 };
+    const repairLimits = resolveSliceRepairLimits(phase, slice, validRepairs, {
+      extraBudget,
+      phaseReviewExtraBudget,
+      privateEntries,
+      verifiedPhaseReview: phaseReviewInfo.verified
+    });
+    const {
+      softLimit,
+      inPhaseReview,
+      phaseReviewBonus,
+      effectiveHardReviewLimit,
+      effectivePhaseReviewLimit,
+      effectiveTotalHardLimit
+    } = repairLimits;
+    const repairStage = inPhaseReview ? 'phase_review' : 'slice';
+    const priorPhaseReviewRepairs = inPhaseReview
+      ? mergedItems.filter(item => item.repairKind !== 'build' && (
+        item.repairStage === 'phase_review' ||
+        (!item.repairStage && phaseReviewInfo.checkpointAt > 0 && item.at >= phaseReviewInfo.checkpointAt)
+      )).length
+      : 0;
+    // 二维独立硬熔断：切片期审查上限 5 / 阶段终审独立上限 3 / 总计上限 8(含终审11)；
+    // 一旦任一审查硬熔断触达，即便是 build 类型也不可绕过用户拍板门禁。
     const hitHardReview = priorReviewRepairs >= effectiveHardReviewLimit;
+    const hitHardPhaseReview = inPhaseReview && priorPhaseReviewRepairs >= effectivePhaseReviewLimit;
     const hitHardTotal = priorAllRepairs >= effectiveTotalHardLimit;
     let hardStopUnlocked = null;
-    if (hitHardReview || hitHardTotal) {
-      const hardStopSignature = createHash('sha256').update(JSON.stringify([
-        'repair-hard-stop-v1', bp.id, slice.id, priorReviewRepairs, priorAllRepairs, effectiveHardReviewLimit, effectiveTotalHardLimit
-      ])).digest('hex');
+    if (hitHardReview || hitHardPhaseReview || hitHardTotal) {
+      const hardStopSignature = createHash('sha256').update(JSON.stringify(
+        inPhaseReview
+          ? ['repair-hard-stop-v1', bp.id, slice.id, priorReviewRepairs, priorAllRepairs, effectiveHardReviewLimit, effectiveTotalHardLimit, 'phase_review', priorPhaseReviewRepairs, effectivePhaseReviewLimit]
+          : ['repair-hard-stop-v1', bp.id, slice.id, priorReviewRepairs, priorAllRepairs, effectiveHardReviewLimit, effectiveTotalHardLimit]
+      )).digest('hex');
       const approval = !unlockSignatures.includes(hardStopSignature)
         ? hasRepairHardStopApproval(bp, slice.id, hardStopSignature, { appDataDir, now })
         : { ok: false, mode: '', extraRounds: 0 };
       if (!approval.ok) {
         const extendPrompt = `批准续修 ${slice.id} 2 ${hardStopSignature}`;
         const convergePrompt = `收敛放行 ${slice.id} ${hardStopSignature}`;
+        const phaseDetail = inPhaseReview
+          ? `，其中阶段终审独立返修 ${priorPhaseReviewRepairs}/${effectivePhaseReviewLimit} 轮`
+          : '';
         return {
           blueprint: null,
           meta: {
@@ -2774,14 +2818,19 @@ export function grantSliceRepair({
             totalRepairs: priorAllRepairs,
             reviewLimit: effectiveHardReviewLimit,
             totalLimit: effectiveTotalHardLimit,
+            ...(inPhaseReview ? {
+              phaseReviewRepairs: priorPhaseReviewRepairs,
+              phaseReviewLimit: effectivePhaseReviewLimit
+            } : {}),
             signature: hardStopSignature,
             extendPrompt,
             convergePrompt,
-            message: `切片 ${slice.id} 已触达返修硬熔断（审查返修 ${priorReviewRepairs}/${effectiveHardReviewLimit} 轮，编译修复 ${priorBuildRepairs} 轮，累计 ${priorAllRepairs}/${effectiveTotalHardLimit} 轮），不可仅靠 --design-reviewed 或改传 --repair-kind build 继续自解。请停手并向用户提交收敛决策包（区分 [INTRODUCED] 与 [PRE-EXISTING] 剩余项），由用户在当前根会话单独输入「${extendPrompt}」（追加 1-5 轮）或「${convergePrompt}」（切入仅拦 Critical/越权/崩溃/数据损坏收敛口径）后方可继续。`
+            message: `切片 ${slice.id} 已触达返修硬熔断（审查返修 ${priorReviewRepairs}/${effectiveHardReviewLimit} 轮${phaseDetail}，编译修复 ${priorBuildRepairs} 轮，累计 ${priorAllRepairs}/${effectiveTotalHardLimit} 轮），不可仅靠 --design-reviewed 或改传 --repair-kind build 继续自解。请停手并向用户提交收敛决策包（区分 [INTRODUCED] 与 [PRE-EXISTING] 剩余项），由用户在当前根会话单独输入「${extendPrompt}」（追加 1-5 轮）或「${convergePrompt}」（切入仅拦 Critical/越权/崩溃/数据损坏收敛口径）后方可继续。`
           }
         };
       }
       extraBudget += approval.extraRounds;
+      if (inPhaseReview) phaseReviewExtraBudget += approval.extraRounds;
       unlockSignatures = dedupeStrings([...unlockSignatures, hardStopSignature]);
       if (approval.mode === 'converge_critical_only') convergeMode = 'critical_only';
       hardStopUnlocked = { mode: approval.mode, extraRounds: approval.extraRounds, signature: hardStopSignature };
@@ -2841,6 +2890,7 @@ export function grantSliceRepair({
       if (!handover) {
         return { blueprint: null, meta: { ok: false, code: 'HANDOVER_UNPROVEN', message: '无法核实原写作者已空闲交回或局部快照不可用，未授予修复权。' } };
       }
+      refreshSliceReviewContextBeforeRepair(bp, phase, slice, { dataDir, now, match: matchPathToScopes });
     }
     if (!bp.runtime) bp.runtime = sanitizeRuntime({});
     // 撤回该切片任何残留可写租约
@@ -2878,6 +2928,7 @@ export function grantSliceRepair({
       model: String(model || '').trim(),
       mode: 'repair',
       ...(cleanRepairKind === 'build' ? { repairKind: 'build' } : {}),
+      ...(repairStage === 'phase_review' ? { repairStage } : {}),
       writeScopes: [...slice.writeScopes],
       inputs: [...(slice.inputs || [])],
       resources: [...(slice.resources || [])],
@@ -2899,9 +2950,10 @@ export function grantSliceRepair({
       authors,
       repairers,
       repairAuthorized,
-      ...(extraBudget > 0 ? { extraRepairBudget: extraBudget } : {}),
-      ...(unlockSignatures.length ? { repairUnlockSignatures: unlockSignatures } : {}),
-      ...(convergeMode ? { convergeMode } : {}),
+      extraRepairBudget: extraBudget,
+      phaseReviewExtraRepairBudget: phaseReviewExtraBudget,
+      repairUnlockSignatures: unlockSignatures,
+      convergeMode,
       generation: bp.runtime.generation || 1
     };
 
@@ -2919,6 +2971,11 @@ export function grantSliceRepair({
         sliceId: slice.id,
         phaseId: phase.id,
         repairKind: cleanRepairKind,
+        repairStage,
+        ...(phaseReviewBonus > 0 ? {
+          phaseReviewBonus,
+          phaseReviewLimit: effectivePhaseReviewLimit + (hardStopUnlocked?.extraRounds || 0)
+        } : {}),
         ...(hardStopUnlocked ? { hardStopUnlocked } : {}),
         ...(convergeMode ? { convergeMode } : {}),
         impact,
@@ -2932,8 +2989,20 @@ export function grantSliceRepair({
     const auditKey = `blueprintRepairAudit::${res.blueprint.id}::${res.meta.sliceId}`;
     const existingAudit = getStateKey(auditKey, { dataDir, now });
     const entries = Array.isArray(existingAudit?.entries) ? [...existingAudit.entries] : [];
-    entries.push({ attemptId: res.meta.attemptId, repairKind: cleanRepairKind, at: now });
-    markStateKey(auditKey, { entries: entries.slice(-64) }, { dataDir, now });
+    entries.push({
+      attemptId: res.meta.attemptId,
+      repairKind: cleanRepairKind,
+      repairStage: res.meta.repairStage === 'phase_review' ? 'phase_review' : 'slice',
+      at: now
+    });
+    const phaseReviewUnlockSignatures = dedupeStrings([
+      ...(Array.isArray(existingAudit?.phaseReviewUnlockSignatures) ? existingAudit.phaseReviewUnlockSignatures : []),
+      ...(res.meta.hardStopUnlocked?.signature && res.meta.repairStage === 'phase_review' ? [res.meta.hardStopUnlocked.signature] : [])
+    ]);
+    markStateKey(auditKey, {
+      entries: entries.slice(-64),
+      ...(phaseReviewUnlockSignatures.length ? { phaseReviewUnlockSignatures: phaseReviewUnlockSignatures.slice(-32) } : {})
+    }, { dataDir, now });
     refreshBlueprintExperience(res.blueprint, {dataDir, now});
   }
   if (!res.updated) {

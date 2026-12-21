@@ -146,7 +146,15 @@ export function reviewReadbacks(member, checkpoint, report, root, targets, delet
     const target = diff.paths[0], key = norm(target);
     const prefix = `${displayName(target)}（命令步骤 ${step}）`;
     try {
-      if (!deleted.has(key) || !targets.has(key)) { gaps.push(`${prefix}：不是本次删除项`); continue; }
+      if (!deleted.has(key) || !targets.has(key)) {
+        // 仅当严格只读 git diff 的全部目标均为本切片现存修改文件（非删除项且在 targets 内）时静默豁免，不报缺口亦不计入覆盖
+        if (!deleted.has(key) && targets.has(key) && Array.isArray(r.safeReadOnlyDiffPaths) && r.safeReadOnlyDiffPaths.length > 0 &&
+            r.safeReadOnlyDiffPaths.every(p => targets.has(norm(p)) && !deleted.has(norm(p)))) {
+          continue;
+        }
+        gaps.push(`${prefix}：不是本次删除项`);
+        continue;
+      }
       const { text, error } = savedOutput(r, meta, reads);
       if (error) { gaps.push(`${prefix}：${error}`); continue; }
       gitDiff ??= deletionPatchReader(root, baseHead);

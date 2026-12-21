@@ -380,6 +380,55 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
       revisions.set(name, createHash('sha256').update(record).digest('hex'));
     }
 
+    // 补采声明在 inputs/contractFiles 中、但被 .gitignore 忽略的字面只读参考文件（如 .tiangong/design-system.md）：
+    // 它们不并入 scopedDigest（保持与历史已验收切片的字节级兼容），但仍做双遍稳定性哈希并纳入 dependencies 与 review.context，
+    // 防止因被 Git 忽略导致 snapshot.review.complete 恒为 false 而彻底废掉全切片增量复审。
+    const normCase = (s) => (process.platform === 'win32' ? String(s || '').toLowerCase() : String(s || ''));
+    const runtimeNormSet = new Set([...RUNTIME].map(normCase));
+    const revisionsNormSet = new Set([...revisions.keys()].map(normCase));
+    const seenIgnoredNormSet = new Set();
+    const inputMatchers = [...new Set([...cleanInputs, ...cleanContracts])];
+    const ignoredInputFiles = [];
+    for (const spec of inputMatchers) {
+      const specNorm = normCase(spec);
+      if (/[*?[{]/.test(spec) || isAbsolute(spec) || runtimeNormSet.has(specNorm) || revisionsNormSet.has(specNorm) || seenIgnoredNormSet.has(specNorm)) continue;
+      try { checkPath(spec); } catch { continue; }
+      const filePath = join(root, spec);
+      let lst;
+      try {
+        lst = lstatSync(filePath);
+      } catch {
+        continue;
+      }
+      // 跳过目录、符号链接等非普通文件，避免字面目录 inputs（如 "docs/specs"）触发 assertManagedFile 抛错阻断快照
+      if (!lst.isFile()) continue;
+      let before;
+      try {
+        before = assertManagedFile(root, filePath, { bigint: true });
+      } catch {
+        continue;
+      }
+      if (!before) continue;
+      seenIgnoredNormSet.add(specNorm);
+      const sizeBytes = Number(before.size || 0);
+      bytes += sizeBytes;
+      if (bytes > MAX_BYTES || Date.now() > deadline) throw new Error();
+      let info;
+      try {
+        info = hashFile(filePath, before, buffer, deadline);
+      } catch (err) {
+        if (err && ['EACCES', 'EPERM', 'ENOENT'].includes(err.code)) {
+          bytes -= sizeBytes;
+          continue;
+        }
+        throw err;
+      }
+      stamps.set(filePath, stamp(before));
+      const record = JSON.stringify([spec, Number(before.mode || 0), info?.content ?? null]);
+      const rev = createHash('sha256').update(record).digest('hex');
+      ignoredInputFiles.push([spec, rev]);
+    }
+
     const rawSecond = manifest(git, { collectTracked: true, baseHead });
     const second = buildScopedManifestSlice(rawSecond, match, allMatchers, { includeAllLocks });
     if (JSON.stringify([second.head, second.relevantEntries, second.lockEntries, second.relevantTracked]) !==
@@ -393,14 +442,13 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
     }
 
     if (first.head !== '(initial)') {
-      for (const row of git('diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', baseHead || 'HEAD', '--')) {
+      for (const row of git('diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-cr-at-eol', baseHead || 'HEAD', '--')) {
         const [added, removed, file] = row.split('\t');
         if (lineCounts.has(file)) lineCounts.set(file, added === '-' ? 501 : Math.max(0, Number(added) - Number(removed)));
       }
     }
 
     // 依赖契约参与稳定性指纹和只读索引，不能因此成为本片作者需要再次认领的变更。
-    const inputMatchers = [...new Set([...cleanInputs, ...cleanContracts])];
     const scopedFiles = first.relevantChanged.filter(name => match(name, cleanScopes));
     const inputVersions = new Map();
     const dependencies = [];
@@ -412,6 +460,11 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
       // 读回磁盘文件无法证明暂存区的另一版。逐文件比较须包含与局部摘要相同的 Git 层次。
       const entry = rawFirst.entryByPath.get(name);
       reviewVersions.set(name, entry ? createHash('sha256').update(JSON.stringify([rev, entry])).digest('hex') : rev);
+    }
+    for (const [name, rev] of ignoredInputFiles) {
+      inputVersions.set(name, rev);
+      dependencies.push(name);
+      reviewVersions.set(name, rev);
     }
     const scopedDigest = hash.digest('hex');
     const scopedContext = createHash('sha256').update(JSON.stringify([
@@ -501,7 +554,7 @@ export function captureBlueprintSnapshot(workspaceRoot, { environment = '', comm
     }
     // 有基线时按 Git 增量计数；新文件、二进制和初始仓库采用保守上界，不放过应终审的大波次。
     if (first.head !== '(initial)') {
-      for (const row of git('diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', baseHead || 'HEAD', '--')) {
+      for (const row of git('diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-cr-at-eol', baseHead || 'HEAD', '--')) {
         const [added, removed, file] = row.split('\t');
         if (lineCounts.has(file)) lineCounts.set(file, added === '-' ? 501 : Math.max(0, Number(added) - Number(removed)));
       }
@@ -535,27 +588,39 @@ export function captureReviewDiffAnchors(workspaceRoot, files = [], { baseHead =
     const head = git('rev-parse', '--verify', 'HEAD').replace(/\r?\n$/, '');
     const compareBase = (typeof baseHead === 'string' && OID.test(baseHead)) ? baseHead : (OID.test(head) ? 'HEAD' : '');
     const anchors = {};
+    const trackedSet = new Set();
     if (compareBase) {
-      const numstatRaw = git('-c', 'core.quotepath=false', '--literal-pathspecs', 'diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', compareBase, '--', ...list);
+      const trackedRaw = git('-c', 'core.quotepath=false', '--literal-pathspecs', 'ls-files', '-z', '--', ...list);
+      for (const item of trackedRaw.split('\0').filter(Boolean)) trackedSet.add(item);
+      const numstatRaw = git('-c', 'core.quotepath=false', '--literal-pathspecs', 'diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-cr-at-eol', compareBase, '--', ...list);
       for (const row of numstatRaw.split('\0').filter(Boolean)) {
         const parts = row.split('\t');
         if (parts.length < 3) continue;
-        const added = parts[0] === '-' ? 0 : Math.max(0, Number(parts[0]) || 0);
-        const removed = parts[1] === '-' ? 0 : Math.max(0, Number(parts[1]) || 0);
+        const isBinary = parts[0] === '-';
+        const added = isBinary ? 0 : Math.max(0, Number(parts[0]) || 0);
+        const removed = isBinary ? 0 : Math.max(0, Number(parts[1]) || 0);
         const file = parts.slice(2).join('\t');
-        anchors[file] = { added, removed, hunks: [], moreHunks: 0, isNewFile: false };
+        anchors[file] = { added, removed, hunks: [], moreHunks: 0, isNewFile: false, ...(isBinary ? { isBinary: true } : {}) };
       }
-      const patchRaw = git('-c', 'core.quotepath=false', '--literal-pathspecs', 'diff', '--unified=0', '--no-renames', '--no-ext-diff', '--no-textconv', compareBase, '--', ...list);
+      const patchRaw = git('-c', 'core.quotepath=false', '--literal-pathspecs', 'diff', '--unified=0', '--no-renames', '--no-ext-diff', '--no-textconv', '--ignore-cr-at-eol', compareBase, '--', ...list);
+      const anchorKeys = Object.keys(anchors);
       let currentFile = '';
+      let headerFile = '';
       let pendingNewFile = false;
       let pendingOldFile = '';
       let currentIsDeleted = false;
       for (const line of patchRaw.split(/\r?\n/)) {
         if (line.startsWith('diff --git ')) {
           currentFile = '';
+          headerFile = anchorKeys.find(f => line === `diff --git a/${f} b/${f}`) || '';
           pendingNewFile = false;
           pendingOldFile = '';
           currentIsDeleted = false;
+          continue;
+        }
+        if (line.startsWith('new file mode ')) {
+          pendingNewFile = true;
+          if (headerFile && anchors[headerFile]) anchors[headerFile].isNewFile = true;
           continue;
         }
         if (line === '--- /dev/null') {
@@ -614,9 +679,20 @@ export function captureReviewDiffAnchors(workspaceRoot, files = [], { baseHead =
         }
       }
     }
+    // 对 --ignore-cr-at-eol 下内容零增删的已跟踪文本文件标注为纯行尾/模式变化，防止误判为未跟踪新建文件全量翻红
+    for (const rec of Object.values(anchors)) {
+      if (!rec.isBinary && !rec.isNewFile && !rec.isDeletedFile && rec.added === 0 && rec.removed === 0 && rec.hunks.length === 0) {
+        rec.hunks = ['仅行尾/模式变化'];
+      }
+      delete rec.isBinary;
+    }
     // 未跟踪新建文件不出现在 git diff 中，按磁盘总行数标记为全文件新增锚点
     for (const file of list) {
       if (anchors[file]) continue;
+      if (trackedSet.has(file)) {
+        anchors[file] = { added: 0, removed: 0, hunks: ['仅行尾/模式变化'], moreHunks: 0, isNewFile: false };
+        continue;
+      }
       const abs = join(root, file);
       const st = assertManagedFile(root, abs, { bigint: true });
       if (!st) continue;

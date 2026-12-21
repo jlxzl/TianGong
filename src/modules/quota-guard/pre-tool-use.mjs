@@ -31,7 +31,7 @@ import { recordLightweightRoute } from '../../core/routing-stats.mjs';
 import { readingForMember } from '../../core/engineering-brief.mjs';
 import { engineeringToolRestriction, currentEngineering } from './engineering-ownership.mjs';
 import { REVIEW_GUIDANCE } from '../../core/engineering-review.mjs';
-import { inspectBlueprintDelivery } from '../../core/blueprint.mjs';
+import { inspectBlueprintDelivery, readBlueprint, resolveBlueprintPath } from '../../core/blueprint.mjs';
 import { resolveTestTiersPath } from '../../core/test-tiers.mjs';
 import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock, evaluateWorkflowBlueprintGate, findInactiveBlueprintForMonitor, isDelegateHeader } from './blueprint-guard.mjs';
 import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
@@ -718,9 +718,51 @@ export function handlePreToolUse(payload, ctx) {
     return cachedHierarchy;
   };
   const delivered = applyMemoryDeliveryPreToolUse(payload, effectiveCtx, base || {}, { silent, getHierarchy });
-  if (!reserved || (delivered?.decision && delivered.decision !== 'allow')) return delivered;
+  if (delivered?.decision && delivered.decision !== 'allow') return delivered;
+  const monitorGuarded = attachMonitorPauseGuard(payload, delivered, effectiveCtx);
+  if (!reserved) return monitorGuarded;
   const wsHint = reserved?.plan?.workspaceRoot || payload?.workspaceRoot || (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : '') || effectiveCtx?.workspaceRoot || '';
-  return attachSliceContext(payload.toolCall, delivered, reserved, wsHint);
+  return attachSliceContext(payload.toolCall, monitorGuarded, reserved, wsHint);
+}
+
+// Antigravity 宿主不向 native Swarm worker 触发插件 Hook；在主规划创建 monitor 时把蓝图暂停自检写进 brief，
+// 严格校验当前活跃根会话归属（防同工作区遗留旧蓝图劫持新会话 monitor），并指导读取执行板前 30 行或蓝图前 200 行防漏读 paused/status。
+function attachMonitorPauseGuard(payload, base, effectiveCtx) {
+  const toolName = String(payload?.toolCall?.name || '').trim().toLowerCase();
+  const rawArgs = payload?.toolCall?.args && typeof payload.toolCall.args === 'object' ? payload.toolCall.args : {};
+  if (toolName !== 'swarm' || String(rawArgs.action || '').trim().toLowerCase() !== 'add') return base;
+  const workerName = String(rawArgs.name || '').trim();
+  if (!MONITOR_NAME_REGEX.test(workerName)) return base;
+  const convId = String(payload?.conversationId || '').trim();
+  if (!convId) return base;
+  const mergedArgs = { ...rawArgs, ...base?.overwrite };
+  const brief = typeof mergedArgs.brief === 'string' ? mergedArgs.brief : '';
+  if (!brief || brief.includes('【天工看门狗暂停守卫】')) return base;
+  const { dataDir, now } = effectiveCtx || {};
+  const wsHint = payload?.workspaceRoot || (Array.isArray(payload?.workspacePaths) ? payload.workspacePaths[0] : '') || payload?.cwd || effectiveCtx?.workspaceRoot || '';
+  const bpPath = resolveBlueprintPath(convId, {
+    workspaceRoot: wsHint,
+    workspacePaths: payload?.workspacePaths,
+    cwd: payload?.cwd,
+    dataDir,
+    now
+  });
+  if (!bpPath) return base;
+  const bp = readBlueprint(bpPath);
+  if (!bp || bp.kind !== 'engineering' || !bp.orchestration || !['ready', 'executing'].includes(bp.status)) return base;
+  if (bp.activeConversationId !== convId) return base;
+  const normBpPath = String(bpPath).replace(/\\/g, '/');
+  const normBoardPath = bp.boardFile && bp.workspaceRoot
+    ? String(bp.boardFile.includes(':') || bp.boardFile.startsWith('/') ? bp.boardFile : `${bp.workspaceRoot}/${bp.boardFile}`).replace(/\\/g, '/')
+    : '';
+  const checkTarget = normBoardPath
+    ? `优先用 read_file 读取 "${normBoardPath}" 前 30 行（检查「蓝图已暂停派工（paused）」或终态）或读取 "${normBpPath}" 前 200 行`
+    : `先用 read_file 读取 "${normBpPath}" 前 200 行`;
+  const guardNote = `\n【天工看门狗暂停守卫】每次准备发送 [stall] 或续定定时器前，${checkTarget}：若其中显示暂停（"paused": true / 蓝图已暂停派工）或终态（"status": "completed"/"abandoned"），或看板已有 [done]/[paused] 停机声明，立即取消你的定时任务（manage_task kill）并停止发送 [stall] 直接休眠，避免空耗高上下文主规划额度。`;
+  const overwrite = { ...base?.overwrite, brief: brief + guardNote };
+  const checked = redactCredentialsDeep(overwrite);
+  if (checked.failed || checked.count || JSON.stringify(checked.value) !== JSON.stringify(overwrite)) return base;
+  return { ...base, decision: 'allow', overwrite };
 }
 
 // 预占成功才按本次锁内确认的切片补充定位；不更改任何工具、档位、路径或既有记忆补注。

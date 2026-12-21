@@ -1,6 +1,57 @@
 // 只投影已有事实，不发放写权，不从文件名猜测重要性或权限。
 import { hasLandedPhase, requiresMigration } from './blueprint-graph.mjs';
 
+export const DEFAULT_MAX_REPAIR_ROUNDS = 3;
+export const DEFAULT_HARD_REPAIR_ROUNDS = 5;
+export const DEFAULT_TOTAL_REPAIR_HARD_LIMIT = 8;
+export const DEFAULT_PHASE_REVIEW_EXTRA_REPAIR_ROUNDS = 3;
+export const DEFAULT_PHASE_REVIEW_HARD_REPAIR_ROUNDS = DEFAULT_PHASE_REVIEW_EXTRA_REPAIR_ROUNDS;
+
+/**
+ * 统一计算切片软/硬返修上限（二维独立硬熔断）：
+ * - 普通切片初审/建测期：严格维持软熔断（默认 3）与硬熔断（审查 5 / 累计 8）；
+ * - 切片经合法阶段级独立终审检查点（verifiedPhaseReview，由私密 dataDir 核实，防手改工作区 JSON 伪造）被打回返修时，
+ *   授予阶段终审独立返修上限（默认 3 轮，总审查上限 5+3=8、累计 8+3=11）：
+ *   既避免切片前期已耗轮次导致阶段终审首次打回即触发硬停，又严防切片期 0 返修的切片在阶段终审死循环白烧 8 轮；
+ * - 切片期用户追加的 extraBudget 不得顺延赠送给阶段终审独立上限，阶段终审仅计入 phaseReviewExtraBudget。
+ */
+export function resolveSliceRepairLimits(phase, slice, sliceAttempts = [], {
+  extraBudget = 0,
+  phaseReviewExtraBudget = 0,
+  privateEntries = [],
+  verifiedPhaseReview = null
+} = {}) {
+  const softLimit = Number.isSafeInteger(phase?.stages?.review?.maxRepairRounds)
+    ? phase.stages.review.maxRepairRounds
+    : DEFAULT_MAX_REPAIR_ROUNDS;
+  const baseHardReviewLimit = Number.isSafeInteger(phase?.stages?.review?.hardRepairRounds)
+    ? Math.max(softLimit + 1, phase.stages.review.hardRepairRounds)
+    : Math.max(DEFAULT_HARD_REPAIR_ROUNDS, softLimit + 2);
+  const baseTotalHardLimit = Math.max(DEFAULT_TOTAL_REPAIR_HARD_LIMIT, baseHardReviewLimit + 3);
+  const hasPrivatePhaseReview = Array.isArray(privateEntries) && privateEntries.some(e => e && e.repairStage === 'phase_review');
+  const hasAttemptPhaseReview = Array.isArray(sliceAttempts) && sliceAttempts.some(a => a && a.repairStage === 'phase_review' && a.status !== 'aborted');
+  // 当调用方提供私密 dataDir 真源 verifiedPhaseReview（布尔值）时严格防篡改：不信任工作区 JSON 单方伪造的 review.status 或 attempts[].repairStage；
+  // 仅纯只读展示层（verifiedPhaseReview === null）回落至 phase.checkpoint.digest + attempts[].repairStage。
+  const inPhaseReview = typeof verifiedPhaseReview === 'boolean'
+    ? ((verifiedPhaseReview && phase?.stages?.review?.status === 'in_progress') || hasPrivatePhaseReview)
+    : ((Boolean(phase?.checkpoint?.digest) && phase?.stages?.review?.status === 'in_progress') || hasPrivatePhaseReview || hasAttemptPhaseReview);
+  const phaseReviewBonus = inPhaseReview ? DEFAULT_PHASE_REVIEW_EXTRA_REPAIR_ROUNDS : 0;
+  const basePhaseReviewLimit = inPhaseReview ? DEFAULT_PHASE_REVIEW_HARD_REPAIR_ROUNDS : 0;
+  const extra = Math.max(0, Math.floor(Number(extraBudget) || 0));
+  const phaseExtra = Math.max(0, Math.floor(Number(phaseReviewExtraBudget) || 0));
+  return {
+    softLimit,
+    baseHardReviewLimit,
+    baseTotalHardLimit,
+    basePhaseReviewLimit,
+    inPhaseReview,
+    phaseReviewBonus,
+    effectiveHardReviewLimit: baseHardReviewLimit + phaseReviewBonus + extra,
+    effectivePhaseReviewLimit: inPhaseReview ? (basePhaseReviewLimit + phaseExtra) : 0,
+    effectiveTotalHardLimit: baseTotalHardLimit + phaseReviewBonus + extra
+  };
+}
+
 export function validateReadingPlan(bp) {
   if (bp.readingPlan === undefined) return [];
   if (!Array.isArray(bp.readingPlan)) return ['readingPlan 须为资料索引数组'];
@@ -135,25 +186,34 @@ export function engineeringReport(bp, schedule) {
   const repairAlerts = [];
   const hardStopAlerts = [];
   for (const phase of bp.phases) {
-    const softLimit = Number.isSafeInteger(phase.stages?.review?.maxRepairRounds) ? phase.stages.review.maxRepairRounds : 3;
-    const baseHardLimit = Number.isSafeInteger(phase.stages?.review?.hardRepairRounds)
-      ? Math.max(softLimit + 1, phase.stages.review.hardRepairRounds)
-      : Math.max(5, softLimit + 2);
-    const baseTotalLimit = Math.max(8, baseHardLimit + 3);
+    const phaseCpAt = Number(phase?.checkpoint?.firstAt || phase?.checkpoint?.at || 0) || 0;
     for (const s of phase.stages.build.waves.flatMap(w => w.slices)) {
       if (s.status === 'accepted' || s.status === 'skipped' || s.status === 'in_progress') continue;
       const valid = attempts.filter(a => a && a.sliceId === s.id && a.mode === 'repair' && a.status !== 'aborted');
       const reviewCount = valid.filter(a => a.repairKind !== 'build').length;
       const buildCount = valid.length - reviewCount;
       const ev = bp.runtime?.sliceEvidence?.[s.id] || {};
-      const extra = Math.max(0, Math.floor(Number(ev.extraRepairBudget || 0) || 0));
-      const hardLimit = baseHardLimit + extra;
-      const totalLimit = baseTotalLimit + extra;
+      const limits = resolveSliceRepairLimits(phase, s, valid, {
+        extraBudget: ev.extraRepairBudget || 0,
+        phaseReviewExtraBudget: ev.phaseReviewExtraRepairBudget || 0
+      });
+      const phaseReviewCount = limits.inPhaseReview
+        ? valid.filter(a => a.repairKind !== 'build' && (
+          a.repairStage === 'phase_review' ||
+          (!a.repairStage && phaseCpAt > 0 && (Number(a.requestedAt) || 0) >= phaseCpAt)
+        )).length
+        : 0;
+      const hardLimit = limits.effectiveHardReviewLimit;
+      const phaseHardLimit = limits.effectivePhaseReviewLimit;
+      const totalLimit = limits.effectiveTotalHardLimit;
       const suffix = buildCount > 0 ? `+编译${buildCount}` : '';
+      const phaseTag = limits.phaseReviewBonus > 0 ? '·含终审+3' : '';
       if (reviewCount >= hardLimit || valid.length >= totalLimit) {
-        hardStopAlerts.push(`${s.id}(审改${reviewCount}/${hardLimit}${suffix})`);
-      } else if (reviewCount >= softLimit) {
-        repairAlerts.push(`${s.id}(审改${reviewCount}/${softLimit}${suffix})`);
+        hardStopAlerts.push(`${s.id}(审改${reviewCount}/${hardLimit}${suffix}${phaseTag})`);
+      } else if (limits.inPhaseReview && phaseReviewCount >= phaseHardLimit) {
+        hardStopAlerts.push(`${s.id}(终审返修${phaseReviewCount}/${phaseHardLimit}·总${reviewCount}/${hardLimit}${suffix})`);
+      } else if (reviewCount >= limits.softLimit) {
+        repairAlerts.push(`${s.id}(审改${reviewCount}/${limits.softLimit}${suffix})`);
       }
     }
   }

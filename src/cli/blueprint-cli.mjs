@@ -544,7 +544,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
     if (command === 'pause' || command === 'resume') {
       const res = setBlueprintPaused({ workspaceRoot, blueprintPath, conversationId, paused: command === 'pause', dataDir });
       return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR,
-        { compact, textLines: [res.ok ? (res.paused ? '暂停新派工（暂停期间自动静默看门狗 [stall] 与 schedule 定时轮询，复工请执行 resume）' : '恢复前请对账在途成员') : res.message] });
+        { compact, textLines: [res.ok ? (res.paused ? '暂停新派工（注意：Antigravity 宿主不会对 Swarm worker 触发插件钩子，请立即在看板发一条 [done] 休眠声明或取消/退役 monitor，避免 paused 期间每 3–9 分钟被 [stall] 反复唤醒空耗额度；复工请执行 resume）' : '恢复前请对账在途成员') : res.message] });
     }
     if (command === 'init') {
       const input = await readBlueprintInputFromFlags(flags);

@@ -57,8 +57,10 @@ export function computeReviewContext(bp, phase, slice, snapshot) {
     }
   }
   if ([...upstream].some(id => !graph.slicesById.has(id))) return null;
+  // 仅绑定不可变的审查契约与不变量（绝不绑定动态进度摘要 phase.stages.review.note，防止进入阶段终审更新 summary 时作废全部已验收切片复用凭据）
   const context = digest([detail.context, versions, bp.envCheck, phase.stages.freeze?.versionDigest,
-    phase.stages.review.note, phase.stages.verify?.mode, phase.stages.verify?.visualCheck,
+    Array.isArray(phase.stages.review.invariants) ? phase.stages.review.invariants : [],
+    phase.stages.verify?.mode, phase.stages.verify?.visualCheck,
     ...(phase.stages.review.finalAuditScope && phase.stages.review.finalAuditScope !== 'slice_and_phase' ? [phase.stages.review.finalAuditScope] : []),
     ...(slice.requireFinalAudit ? ['slice_final'] : [])]);
   const files = Object.fromEntries(snapshot.scopedFiles.map(name => [digest(name), detail.versions[name]]));
@@ -466,6 +468,15 @@ export function buildInReviewLedgerPlan({
   if (!ctx) return null;
   const needCount = Math.max(1, Math.floor(Number(requiredCount) || 1));
   const blocked = disallowedIds instanceof Set ? disallowedIds : new Set(disallowedIds || []);
+  const fullSharding = planReviewShards(snapshot.scopedFiles, {
+    fileBytes: snapshot.fileBytes,
+    lineCounts: snapshot.lineCounts
+  });
+  // 多分片大切片（>18 文件或 >160K tokens）与 fullInitialVerified 保持一致的并集覆盖模型：
+  // 每个未改分片由 1 名独立审查员（L1 必为核心模型）完整读回即可复用，验收端仍强校验复用+新增独立审查员总数 >= needCount。
+  // 小切片（单片）维持原有每文件 >= needCount 严格双审复用语义。
+  const shardedUnion = fullSharding.shards.length > 1;
+  const perFileNeedCount = shardedUnion ? 1 : needCount;
 
   // 从最新到最旧挑选匹配当前上下文且身份独立的账本记录（双审/正交 L1 允许 1 核心 + 1 轻量，核心覆盖在逐文件层强校验）
   const eligibleEntries = ledger
@@ -477,7 +488,7 @@ export function buildInReviewLedgerPlan({
       !blocked.has(e.reviewerId) &&
       Number.isFinite(e.checkpointAt) && Number.isFinite(e.reportAt) &&
       e.reportAt < checkpoint.at &&
-      (needCount > 1 || !requireCoreCoverage || e.isCoreReviewer === true) &&
+      (perFileNeedCount > 1 || !requireCoreCoverage || e.isCoreReviewer === true) &&
       e.files && typeof e.files === 'object'
     )
     .sort((a, b) => (b.reportAt || 0) - (a.reportAt || 0));
@@ -535,15 +546,15 @@ export function buildInReviewLedgerPlan({
     }
     const entries = [...byReviewer.values()];
     const hasCore = !requireCoreCoverage || entries.some(e => e.isCoreReviewer === true);
-    if (entries.length >= needCount && hasCore) {
-      // 优先保留核心审查员 + 最新异构/独立审查员，凑满 needCount
+    if (entries.length >= perFileNeedCount && hasCore) {
+      // 优先保留核心审查员 + 最新异构/独立审查员，凑满 perFileNeedCount
       const selected = [];
       if (requireCoreCoverage) {
         const core = entries.find(e => e.isCoreReviewer === true);
         if (core) selected.push(core);
       }
       for (const e of entries) {
-        if (selected.length >= needCount) break;
+        if (selected.length >= perFileNeedCount) break;
         if (!selected.includes(e)) selected.push(e);
       }
       passesByFile.set(name, selected);
@@ -558,12 +569,8 @@ export function buildInReviewLedgerPlan({
   ])];
 
   // 分片级复用单元：多片场景沿用 planReviewShards 确定的分片；单大片内按审查员组合分片
-  const fullSharding = planReviewShards(snapshot.scopedFiles, {
-    fileBytes: snapshot.fileBytes,
-    lineCounts: snapshot.lineCounts
-  });
   let units;
-  if (fullSharding.shards.length > 1) {
+  if (shardedUnion) {
     units = fullSharding.shards;
   } else {
     const byGroup = new Map();
@@ -627,6 +634,7 @@ export function buildInReviewLedgerPlan({
     context: ctx.context,
     upstream: ctx.upstream,
     requiredCount: needCount,
+    shardedUnion,
     required: required.sort(),
     reusable: reusable.sort(),
     coupledByHighFanout,
@@ -690,9 +698,10 @@ export function describeReview(phase, slice, snapshot, checkpoint, plan, accepte
   const item = {
     phaseId: displayName(phase.id), sliceId: displayName(slice.id), mode: plan ? 'incremental' : 'full',
     ...(plan ? { reuseKind: isLedgerReuse ? 'in_review_ledger' : 'accepted_baseline' } : {}),
+    ...(isLedgerReuse && plan.shardedUnion ? { shardedUnion: true } : {}),
     ...(strategy === 'orthogonal' ? { strategy } : {}),
     requireFinal: Boolean(final), ...(stale ? {} : { digest: checkpoint.digest }),
-    deleted: (snapshot.deletedFiles || []).filter(f => snapshot.scopedFiles?.includes(f)).map(displayName),
+    deleted: (snapshot.deletedFiles || []).filter(f => rawRequired.includes(f)).map(displayName),
     required: rawRequired.map(displayName), dependencies,
     reusable: (plan?.reusable || []).map(displayName),
     ...(isLedgerReuse && plan.highFanoutChanged?.length ? { highFanoutChanged: plan.highFanoutChanged.map(displayName) } : {}),
@@ -713,7 +722,11 @@ export function describeReview(phase, slice, snapshot, checkpoint, plan, accepte
       : plan
         ? (isLedgerReuse ? '返修分片增量复核' : '增量独立复核')
         : '完整独立审查';
-  const orthogonalHint = !stale && strategy === 'orthogonal' ? '（建议并行派 2–3 名正交视角审查员首轮扫清）' : '';
+  const orthogonalHint = !stale && strategy === 'orthogonal'
+    ? (isLedgerReuse && plan.shardedUnion
+        ? '（分片账本已复用已过分片，本轮仅需新派独立成员覆盖剩余待审分片即可满足正交并集覆盖）'
+        : '（建议并行派 2–3 名正交视角审查员首轮扫清）')
+    : '';
   const shardHint = !stale && rawSharding.sharded
     ? `；建议拆为 ${sanitizedShards.length} 个分片并行派审（约 ${Math.round(rawSharding.totalEstTokens / 1000)}K tokens，每片 ≤${Math.round(rawSharding.maxTokens / 1000)}K 防爆压缩，并集覆盖 100% 即可签发）`
     : '';
