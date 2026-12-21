@@ -1,9 +1,10 @@
 // 仅供本仓库开发选测。全量入口直接枚举文件，不依赖 Git 或依赖图。
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { basename, join, relative, resolve } from 'node:path';
 import { availableParallelism } from 'node:os';
 import { estimates, firstBudget, readHistory } from './test-profile.mjs';
+import { normalizeVersionStrippedContent } from '../src/core/test-receipts.mjs';
 
 const quick = [
   'core', 'settings-schema', 'hooks', 'mcp-and-bundle', 'dev-servers-config',
@@ -12,17 +13,42 @@ const quick = [
 ].map(name => 'test/' + name + '.test.mjs');
 
 const timing = 'test/fresh-env-e2e.test.mjs';
+// 离线回放与 v0.22.3 历史旧库迁移专项：npm test 全量照跑，npm run test:t2 按需单跑，日常 related 未直触时自动剥离。
+export const t2Specialties = [
+  'w2b-replay', 'w2a-rules-replay', 'memory-replay', 'relay-replay',
+  'w1-r3-r3db', 'legacy-db-relocation', 'migration-boundaries'
+].map(name => `test/${name}.test.mjs`);
+const t2Set = new Set(t2Specialties);
+const t2DirectSources = [
+  /^scripts\/(?:replay-.*|lib\/memory-replay)\.mjs$/,
+  /^src\/core\/(?:data-relocation|evolution-db-location|migration-status|product-migration|repo-tiangong)\.mjs$/,
+  /^test\/helpers\/legacy-0223-db\.mjs$/
+];
+
 // 冷启动按近期日志分档，采到真实文件时间后由本机历史替代。重任务另限并发，避免同时拉起多棵进程树。
-const heavy = new Set(['dev-servers-supervisor', 'dev-servers-topo', 'w2b-replay', 'engineering-dispatch-v2',
-  'blueprint', 'blueprint-wave', 'repo-hygiene-audit'].map(name => `test/${name}.test.mjs`));
-const cold = new Map([...heavy].map((file, i) => [file, i < 3 ? 50_000 : 45_000]));
+const heavy = new Set([
+  'dev-servers-supervisor', 'dev-servers-topo', 'w2b-replay', 'engineering-dispatch-v2',
+  'blueprint-flow', 'blueprint-regressions', 'blueprint-wave', 'repo-hygiene-audit',
+  'review-convergence-v18', 'hooks-cli-git'
+].map(name => `test/${name}.test.mjs`));
+const DYNAMIC_HEAVY_MS = 25_000;
+const cold = new Map([...heavy].map((file, i) => [file, i < 3 ? 50_000 : 35_000]));
 cold.set(timing, 9_000);
-cold.set('test/hooks.test.mjs', 15_000);
-cold.set('test/settings-panel.test.mjs', 20_000);
-cold.set('test/sidecar-bridge.test.mjs', 24_000);
+cold.set('test/hooks.test.mjs', 4_000);
+cold.set('test/hooks-cli-git.test.mjs', 15_000);
+cold.set('test/blueprint.test.mjs', 3_000);
+cold.set('test/settings-panel.test.mjs', 15_000);
+cold.set('test/sidecar-bridge.test.mjs', 18_000);
 const cpus = availableParallelism();
-export const workers = Math.max(1, Math.min(cpus >= 24 ? 16 : cpus >= 16 ? 12 : 8, cpus - 1));
-const heavyLimit = Math.max(1, Math.min(4, Math.floor(workers / 3)));
+const envWorkers = Number(process.env.TIANGONG_TEST_WORKERS);
+// Windows NTFS + SQLite/子进程高并发会触发 I/O 与进程创建雪崩，默认收敛至甜点并发（可用 TIANGONG_TEST_WORKERS 覆盖）。
+const defaultMaxWorkers = process.platform === 'win32'
+  ? (cpus >= 24 ? 8 : cpus >= 16 ? 6 : 4)
+  : (cpus >= 24 ? 12 : cpus >= 16 ? 10 : 8);
+export const workers = Number.isSafeInteger(envWorkers) && envWorkers >= 1
+  ? Math.min(envWorkers, Math.max(1, cpus))
+  : Math.max(1, Math.min(defaultMaxWorkers, cpus - 1));
+const heavyLimit = Math.max(1, Math.min(process.platform === 'win32' ? 3 : 4, Math.floor(workers / 2)));
 
 export function batches(files, history = new Map()) {
   const cost = file => history.get(file) ?? cold.get(file) ?? 0;
@@ -33,19 +59,49 @@ export function batches(files, history = new Map()) {
 }
 
 export function pools(batch, history = new Map()) {
-  const intensive = batch.filter(file => heavy.has(file));
-  const regular = batch.filter(file => !heavy.has(file));
-  if (workers === 1 || !intensive.length) return [{ files: batch, concurrency: workers }];
-  // 以累计文件耗时分配名额。重任务提前结束时，同一队列已排入的普通任务自动接棒。
+  if (workers === 1) return [{ files: batch, concurrency: 1 }];
   const cost = file => history.get(file) ?? cold.get(file) ?? 5_000;
-  const sum = list => list.reduce((n,f) => n + cost(f), 0);
-  const work = sum(intensive);
-  const total = work + sum(regular);
+  const sum = list => list.reduce((n, f) => n + cost(f), 0);
+  const total = sum(batch);
+  const maxIntensiveWork = total * (heavyLimit / workers);
+  const intensive = batch.filter(file => heavy.has(file));
+  const regular = [];
+  let work = sum(intensive);
+  // 仅在不超出重池并发占比配额（或重池尚未填满槽位）时动态纳入慢文件，防止过期高并发历史把几十份文件塞入窄重池导致普通池空转。
+  for (const file of batch) {
+    if (heavy.has(file)) continue;
+    const fileCost = history.get(file) ?? 0;
+    if (fileCost >= DYNAMIC_HEAVY_MS && (intensive.length < heavyLimit || work + fileCost <= maxIntensiveWork)) {
+      intensive.push(file);
+      work += fileCost;
+    } else {
+      regular.push(file);
+    }
+  }
+  if (!intensive.length) return [{ files: batch, concurrency: workers }];
+  // 以累计文件耗时分配名额；溢出时总弹出重池中最短项，回流时总优先挑常规池中最短项，同时保留常规池既有的传入优先级顺序。
   const slots = Math.min(heavyLimit, intensive.length, Math.max(1, Math.ceil(work * workers / (total || 1))));
-  let slack = total * slots / workers - work;
-  while (regular.length > workers - slots && slack >= cost(regular.at(-1))) {
-    const file = regular.pop();
-    slack -= cost(file);
+  const maxSlotWork = total * (slots / workers);
+  intensive.sort((a, b) => cost(b) - cost(a));
+  while (intensive.length > slots && work > maxSlotWork) {
+    const overflow = intensive.pop();
+    work -= cost(overflow);
+    regular.push(overflow);
+  }
+  let slack = maxSlotWork - work;
+  while (regular.length > workers - slots) {
+    let minIdx = -1;
+    let minCost = Infinity;
+    for (let i = regular.length - 1; i >= 0; i -= 1) {
+      const c = cost(regular[i]);
+      if (c < minCost) {
+        minCost = c;
+        minIdx = i;
+      }
+    }
+    if (minIdx < 0 || slack < minCost) break;
+    const [file] = regular.splice(minIdx, 1);
+    slack -= minCost;
     intensive.push(file);
   }
   return [
@@ -90,10 +146,10 @@ async function importers(root, files) {
 // 产物、浏览器脚本和静态资源主要经子进程、文件读取或内联加载，需要额外映射。
 const indirect = [
   [/^src\/ui\/|^src\/sidecar\/.*\.js$/, /^(ui-|context-|session-|settings-panel|fleet-ui|insights-overview|sidecar-bridge|mcp-and-bundle|w3a-build-sidecar)/],
-  [/^src\/hooks\/|^src\/modules\/quota-guard\//, /^(hooks|fresh-env-e2e)\./],
+  [/^src\/hooks\/|^src\/modules\/quota-guard\//, /^(hooks|hooks-cli-git|fresh-env-e2e)\./],
   [/^src\/mcp\//, /^mcp-and-bundle\./],
   [/^src\/sidecar\/.*\.mjs$/, /^(sidecar-bridge|w3a-build-sidecar)\./],
-  [/^src\/cli\//, /^(cli-contract-and-output|evolution-cli|blueprint|relay|fresh-env-e2e)\./],
+  [/^src\/cli\//, /^(cli-contract-and-output|evolution-cli|blueprint|blueprint-flow|blueprint-regressions|relay|fresh-env-e2e)\./],
   [/^scripts\/replay-memory-evolution\.mjs$/, /^w2b-replay\./],
   [/^scripts\/replay-evolution-labels\.mjs$/, /^w2a-rules-replay\./],
   [/^scripts\/replay-command-guard\.mjs$/, /^w3a-replay\./],
@@ -116,8 +172,9 @@ function affectedTests(file, reverse, all) {
     if (distance.get(test) === 1) return test === sameName ? 1 : 2;
     if (test === sameName) return 3;
     if (distance.has(test)) return distance.get(test) + 2;
-    // 同为产物间接命中时，优先测对应功能，不让独占的全新环境基准挤掉钩子、CLI 等用例。
-    return test === timing ? Infinity : Number.MAX_SAFE_INTEGER;
+    // 同为产物间接命中时，优先测轻量功能，其次重型集成，不让独占的全新环境基准挤掉钩子、CLI 等用例。
+    if (test === timing) return Infinity;
+    return heavy.has(test) ? Number.MAX_SAFE_INTEGER - 1 : Number.MAX_SAFE_INTEGER - 2;
   };
   return matches.sort((a, b) => rank(a) - rank(b));
 }
@@ -160,6 +217,41 @@ function firstRound(scope, queues, costs, reason) {
   return { files, remaining, reason: `首轮抽测（非全量，覆盖不足）· ${reason} · 待补验 ${remaining.length} 个文件` };
 }
 
+function isVersionOnlyPackageJsonChange(root) {
+  try {
+    const curText = readFileSync(join(root, 'package.json'), 'utf8');
+    const headText = execFileSync('git', ['-C', root, 'show', 'HEAD:package.json'], {
+      encoding: 'utf8',
+      timeout: 2000,
+      stdio: ['ignore', 'pipe', 'ignore']
+    });
+    const a = normalizeVersionStrippedContent('package.json', headText);
+    const b = normalizeVersionStrippedContent('package.json', curText);
+    if (!(a.kind === 'manifest' && b.kind === 'manifest' && Boolean(a.strippedHash) && a.strippedHash === b.strippedHash)) {
+      return false;
+    }
+    // 若暂存区与 HEAD 存在差异（如暂存了依赖变更又在工作区还原），暂存版本也必须同样满足仅版本号变动，否则 Fail-Closed 回退全量
+    try {
+      const stagedText = execFileSync('git', ['-C', root, 'show', ':package.json'], {
+        encoding: 'utf8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore']
+      });
+      if (stagedText !== headText) {
+        const s = normalizeVersionStrippedContent('package.json', stagedText);
+        if (!(s.kind === 'manifest' && Boolean(s.strippedHash) && s.strippedHash === a.strippedHash)) {
+          return false;
+        }
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function planTests({ root = process.cwd(), mode = 'full', paths = [], history } = {}) {
   const all = readdirSync(join(root, 'test')).filter(name => name.endsWith('.test.mjs')).sort().map(name => 'test/' + name);
   if (!all.includes(timing)) throw new Error('缺少全新环境端到端测试');
@@ -169,9 +261,13 @@ export async function planTests({ root = process.cwd(), mode = 'full', paths = [
     return { files: quick, reason };
   };
   if (mode === 'quick') return smoke('快速回归');
+  if (mode === 't2') {
+    const specialty = all.filter(file => t2Set.has(file));
+    return { files: specialty, reason: 'T2 专项（离线回放与历史迁移）' };
+  }
   if (mode !== 'first' && mode !== 'related') throw new Error('未知测试模式：' + mode);
   const first = mode === 'first';
-  const costs = first ? estimates(history ?? readHistory(root)) : null;
+  const costs = first ? estimates(history ?? readHistory(root), { targetWorkers: workers }) : null;
   const queues = [];
   const fallback = reason => {
     if (!first) return { files: all, reason: reason + '，执行全量' };
@@ -192,9 +288,17 @@ export async function planTests({ root = process.cwd(), mode = 'full', paths = [
   }
   const explicit = all.filter(file => changes.includes(file));
   if (explicit.length) queues.push(explicit);
+  const keptT2 = new Set(explicit.filter(file => t2Set.has(file)));
   let unmapped;
   const sources = [];
   for (const file of changes) {
+    if (file === 'package.json' && !paths.length && existsSync(join(root, file)) && isVersionOnlyPackageJsonChange(root)) {
+      const drift = all.filter(test => test === 'test/policy-drift.test.mjs');
+      if (drift.length) {
+        queues.push(drift);
+        continue;
+      }
+    }
     if (!file || file === '..' || file.startsWith('../') || !existsSync(join(root, file)) ||
         /^(package(-lock)?\.json|scripts\/(?:test[^/]*|build)\.mjs|test\/helpers\/isolate-tiangong-home\.mjs)$/.test(file)) {
       unmapped ??= '全局配置、删除或未知路径：' + file;
@@ -209,12 +313,28 @@ export async function planTests({ root = process.cwd(), mode = 'full', paths = [
     for (const file of sources) {
       const matches = affectedTests(file, reverse, all);
       if (!matches.length) unmapped ??= '没有可靠映射：' + file;
-      else queues.push(matches);
+      else {
+        queues.push(matches);
+        if (t2DirectSources.some(re => re.test(file))) {
+          for (const test of matches) if (t2Set.has(test)) keptT2.add(test);
+        }
+      }
     }
   }
   if (unmapped) return fallback(unmapped);
-  const selected = new Set(queues.flat());
-  const files = all.filter(file => selected.has(file));
-  const reason = '关联测试（' + changes.length + ' 个改动路径）';
-  return first ? firstRound(files, queues, costs, reason) : { files, reason };
+  const rawSelected = new Set(queues.flat());
+  const excludedT2 = all.filter(file => rawSelected.has(file) && t2Set.has(file) && !keptT2.has(file));
+  // 极端兜底：仅当剔除 T2 专项后仍有常驻关联测试时才剥离，绝不导致关联回归空跑。
+  const canPruneT2 = excludedT2.length > 0 && excludedT2.length < rawSelected.size;
+  const excludedSet = canPruneT2 ? new Set(excludedT2) : new Set();
+  const prunedQueues = canPruneT2
+    ? queues.map(queue => queue.filter(file => !excludedSet.has(file))).filter(queue => queue.length)
+    : queues;
+  const files = all.filter(file => rawSelected.has(file) && !excludedSet.has(file));
+  const t2Note = canPruneT2 ? `，已剥离 ${excludedT2.length} 份 T2 专项（按需运行 npm run test:t2）` : '';
+  const reason = `关联测试（${changes.length} 个改动路径${t2Note}）`;
+  if (first) {
+    return { ...firstRound(files, prunedQueues, costs, reason), excludedT2: canPruneT2 ? excludedT2 : [] };
+  }
+  return { files, reason, excludedT2: canPruneT2 ? excludedT2 : [] };
 }

@@ -1,4 +1,5 @@
 import './helpers/isolate-tiangong-home.mjs';
+process.env.TIANGONG_TEST_SQLITE_SYNC = 'NORMAL';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {

@@ -53,6 +53,7 @@ import {
   shouldUseMultiAgentQuotaThresholds
 } from './helpers.mjs';
 import { applyMemoryDeliveryPreToolUse } from './memory-delivery.mjs';
+import { evaluateTestCommandPreToolUse, sealBeforeWorkspaceWrite } from './test-craft-guard.mjs';
 
 function resolveSwarmAddCount(args) {
   if (Array.isArray(args?.tasks) && args.tasks.length > 0) {
@@ -907,10 +908,20 @@ function handlePreToolUseGates(payload, effectiveCtx) {
           reason: '临时静默期内已跳过主规划者代码写锁'
         }, { dataDir });
       }
+      sealBeforeWorkspaceWrite(payload, toolName, args, effectiveCtx);
+      if (toolName === 'call_mcp_tool') {
+        const testCraftDecision = evaluateTestCommandPreToolUse(payload, toolName, args, effectiveCtx, { getHierarchy });
+        if (testCraftDecision) return testCraftDecision;
+      }
       return {};
     }
     const lockDeny = evaluateCoordinatorWriteLock(payload, args, effectiveCtx, { getHierarchy });
     if (lockDeny) return lockDeny;
+    sealBeforeWorkspaceWrite(payload, toolName, args, effectiveCtx);
+    if (toolName === 'call_mcp_tool') {
+      const testCraftDecision = evaluateTestCommandPreToolUse(payload, toolName, args, effectiveCtx, { getHierarchy });
+      if (testCraftDecision) return testCraftDecision;
+    }
     return {};
   }
 
@@ -918,7 +929,6 @@ function handlePreToolUseGates(payload, effectiveCtx) {
     const fenceDecision = evaluateSafetyFence(payload, args, effectiveCtx);
     if (fenceDecision) return fenceDecision;
     const cmdText = String(args.CommandLine ?? args.command ?? args.cmd ?? '');
-    if (!isGitCommitCommand(cmdText)) return {};
     const { dataDir, appDataDir, now } = effectiveCtx;
     const conversationId = String(payload.conversationId || '');
     let cachedHierarchy = null;
@@ -931,6 +941,11 @@ function handlePreToolUseGates(payload, effectiveCtx) {
       }
       return cachedHierarchy;
     };
+    if (!isGitCommitCommand(cmdText)) {
+      const testCraftDecision = evaluateTestCommandPreToolUse(payload, toolName, args, effectiveCtx, { getHierarchy });
+      if (testCraftDecision) return testCraftDecision;
+      return {};
+    }
     let cachedChildren = null;
     const getChildren = () => {
       if (!cachedChildren) {
@@ -969,6 +984,8 @@ function handlePreToolUseGates(payload, effectiveCtx) {
           reason: '临时静默期内已跳过提交前日常代码审查门禁'
         }, { dataDir });
       }
+      const testCraftDecision = evaluateTestCommandPreToolUse(payload, toolName, args, effectiveCtx, { getHierarchy });
+      if (testCraftDecision) return testCraftDecision;
       return {};
     }
 
@@ -980,6 +997,31 @@ function handlePreToolUseGates(payload, effectiveCtx) {
     }
     const commitDeny = !delivery?.ok && evaluateDailyReviewCommitGate(payload, args, effectiveCtx, { getHierarchy, getChildren });
     if (commitDeny) return commitDeny;
+    const testCraftDecision = evaluateTestCommandPreToolUse(payload, toolName, args, effectiveCtx, { getHierarchy });
+    if (testCraftDecision) return testCraftDecision;
+    return {};
+  }
+
+  if (
+    toolName === 'mcp_agy-fast_fast_run_checks' ||
+    toolName === 'fast_run_checks' ||
+    toolName === 'mcp__agy-fast__fast_run_checks'
+  ) {
+    const { dataDir, appDataDir, now } = effectiveCtx;
+    const conversationId = String(payload.conversationId || '');
+    let cachedHierarchy = null;
+    const getHierarchy = () => {
+      if (!cachedHierarchy) {
+        cachedHierarchy = getConversationHierarchy(conversationId, {
+          appDataDir,
+          resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
+        });
+      }
+      return cachedHierarchy;
+    };
+    sealBeforeWorkspaceWrite(payload, toolName, args, effectiveCtx);
+    const testCraftDecision = evaluateTestCommandPreToolUse(payload, toolName, args, effectiveCtx, { getHierarchy });
+    if (testCraftDecision) return testCraftDecision;
     return {};
   }
 

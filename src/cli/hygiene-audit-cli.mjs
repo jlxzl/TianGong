@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import {
   auditWorkspaceHygiene,
   collectGitChangedFiles,
+  collectWorkspaceTestFiles,
   formatHygieneFindings
 } from '../core/repo-hygiene-audit.mjs';
 import {
@@ -19,7 +20,7 @@ import {
 } from '../core/cli-contract.mjs';
 
 const KNOWN_VALUE_FLAGS = new Set(['files', 'workspace', 'max-items']);
-const KNOWN_BOOL_FLAGS = new Set(['git-diff', 'staged', 'json', 'text', 'help']);
+const KNOWN_BOOL_FLAGS = new Set(['git-diff', 'staged', 'all-tests', 'json', 'text', 'help']);
 
 function parseCliArgs(argv) {
   const flags = {};
@@ -97,6 +98,7 @@ function printUsage(errorMsg = '') {
     '  --files <path1,path2>  待扫描文件列表（支持逗号分隔或重复传入，亦可传位置参数）',
     '  --git-diff             自动采集 git diff --diff-filter=ACMR HEAD 与未追踪文件',
     '  --staged               按 Git 暂存版本扫描待提交文件，不读取同名工作区改动',
+    '  --all-tests            全仓扫描所有测试与测试配置文件的构造反模式（适用于干净工作区 /test-craft organize 体检）',
     '  --json                 输出 JSON 结果（默认）',
     '  --text                 输出阻塞置顶清单与末尾 tg-done 状态行',
     '  --max-items <n>        formatted 与文本模式最多展示条数（默认 8；block 项免截断置顶）',
@@ -151,7 +153,14 @@ export async function runHygieneAuditCli(argv = process.argv.slice(2)) {
     const clean = String(pos || '').trim();
     if (clean) candidateFiles.push(clean);
   }
+  const explicitCount = candidateFiles.length;
+  if (flags['all-tests'] && (flags['git-diff'] || flags.staged || explicitCount > 0)) {
+    printUsage('--all-tests 与 --git-diff / --staged / 显式文件列表互斥，请单独使用 --all-tests');
+    return CLI_EXIT_CODES.USAGE;
+  }
+
   let stagedBlobs;
+  let allTestsTruncated = false;
   if (flags.staged) {
     const gitRes = collectGitChangedFiles(workspaceRoot, { stagedOnly: true });
     // Git 返回仓库根相对路径；手工指定的额外文件仍相对调用目录。
@@ -164,14 +173,20 @@ export async function runHygieneAuditCli(argv = process.argv.slice(2)) {
   } else if (flags['git-diff']) {
     const gitRes = collectGitChangedFiles(workspaceRoot, { stagedOnly: false });
     candidateFiles.push(...gitRes.files);
+  } else if (flags['all-tests']) {
+    const collected = collectWorkspaceTestFiles(workspaceRoot);
+    candidateFiles.push(...collected.files);
+    allTestsTruncated = Boolean(collected.truncated);
   }
+
+  const testOnly = Boolean(flags['all-tests']);
 
   let report;
   let formatted = '';
   let scanFailed = false;
   let scanError = '';
   try {
-    report = auditWorkspaceHygiene(candidateFiles, { workspaceRoot, stagedBlobs });
+    report = auditWorkspaceHygiene(candidateFiles, { workspaceRoot, stagedBlobs, testOnly });
     formatted = formatHygieneFindings(report, { maxItems, includeWarnings: true });
   } catch (err) {
     scanFailed = true;
@@ -207,9 +222,10 @@ export async function runHygieneAuditCli(argv = process.argv.slice(2)) {
   }
 
   if (flags.text && !flags.json) {
+    const truncHint = allTestsTruncated ? '\n[提示] 仓库测试文件数超过单次扫描上限，结果已截断，请按子目录分域复检。' : '';
     const body = scanFailed
       ? `仓库卫生扫描异常：${scanError || '未知错误'}`
-      : (formatted || `仓库卫生扫描：已扫描 ${report.scannedFiles.length} 个文件，未发现阻塞或告警问题。`);
+      : ((formatted || `仓库卫生扫描：已扫描 ${report.scannedFiles.length} 个文件，未发现阻塞或告警问题。`) + truncHint);
     const doneLine = formatDoneLine('hygiene-audit', {
       ok: !scanFailed && report.blockCount === 0,
       exit: exitCode,
@@ -226,6 +242,7 @@ export async function runHygieneAuditCli(argv = process.argv.slice(2)) {
       exitCode,
       outcome,
       ...(scanError ? { error: scanError } : {}),
+      ...(allTestsTruncated ? { truncated: true } : {}),
       workspaceRoot: auditDisplayText(workspaceRoot),
       hasRemote: report.hasRemote,
       projectConfigLoaded: report.projectConfigLoaded,

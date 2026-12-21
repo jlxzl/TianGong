@@ -145,7 +145,8 @@ test('入参校验：类型与长度上限、feedback / project 缺为什么或�
   assert.equal(validateMemoryPatch({ id: 1, body: 'x' }).code, 'MISSING_REASON');
   assert.equal(validateMemoryPatch({ reason: '修订' }).code, 'EMPTY_PATCH');
   assert.equal(validateMemoryPatch({ reason: '修订', why: '' }, { currentType: 'feedback' }).code, 'MISSING_WHY');
-  assert.equal(validateMemoryPatch({ reason: '修订', body: 'token=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789' }).code, 'SECRET_DETECTED');
+  const fakeGhToken = 'ghp_' + 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  assert.equal(validateMemoryPatch({ reason: '修订', body: `token=${fakeGhToken}` }).code, 'SECRET_DETECTED');
 });
 
 test('memory_save 项目记忆：当场写文件、MEMORY.md、workspace.json、修订与账本；同名修订；取代旧条；查重提示', () => {

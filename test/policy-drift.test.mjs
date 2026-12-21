@@ -27,7 +27,10 @@ const CORE_ESCAPE_HATCHES = Object.freeze([
   '#skip-research-remind',
   '#allow-danger',
   '#skip-memory',
-  '#memory-stale'
+  '#memory-stale',
+  '#force-test',
+  '#full-test',
+  '#skip-test-craft'
 ]);
 
 const VERSION_FALLBACK_SOURCES = Object.freeze([

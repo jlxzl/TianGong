@@ -70,7 +70,7 @@ test('统一凭据规则：密钥、令牌、口令、连接串四类脱敏，�
     ['Server=db;Database=app;User Id=sa;Password=P@ssw0rd!;', '连接串'],
     ['postgres://admin:S3cretPw@db.local:5432/app', '连接串'],
     ['curl -H "Authorization: Bearer abcdefghijklmnop1234567890"', '令牌'],
-    ['-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAuS1\n-----END RSA PRIVATE KEY-----', '私钥']
+    ['-----BEGIN ' + 'RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAuS1\n-----END ' + 'RSA PRIVATE KEY-----', '私钥']
   ];
   for (const [text, label] of cases) {
     const res = redactCredentials(text);

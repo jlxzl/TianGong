@@ -38,9 +38,10 @@
 - **日常首轮**用 `npm run test:first`，可追加 `-- src/core/number-format.mjs` 等变更路径。优先直接关联，按本机历史估算，含选测、构建和启动目标 30 秒。首轮不是验收，按待补清单继续关联或全量。`npm run test:profile` 查看最近耗时、趋势和慢项，Node 24+ 默认运行记录保存在忽略的 `.test-profile/`，不纳入分发。
 - **快速回归**用 `npm run test:quick`，覆盖记忆、钩子、MCP 和界面等核心路径。
 - **关联验证**用 `npm run test:related`，默认读取相对 HEAD 的工作区变动和未跟踪文件。可用 `npm run test:related -- src/core/number-format.mjs` 指定一个或多个文件，覆盖自动选择范围。加 `--list` 可预览，例如 `npm run test:related -- --list`，不构建也不跑测试。
-  - 关联验证沿本地导入关系反查，并补充产物和界面的映射。无改动时跑快速回归，遇到全局配置变动、删除、无法解析或没有映射的文件时回退全量。动态加载可能无法完整推断。
-  - 单个文件可用 `npm run test:related -- test/core.test.mjs`。快速及关联验证会刷新 AG 产物。
-- **阶段验收与发版**仍须先 `npm run build` 再 `npm test`。全量自动纳入所有 `test/*.test.mjs`，全新环境计时单独运行，两批均须通过。所有入口均预载测试目录隔离脚本。
+  - 关联验证沿本地导入关系反查，并补充产物和界面的映射。无改动时跑快速回归；常规改动默认剥离离线回放与历史迁移等 T2 专项（直接改动对应脚本/迁移模块时照常命中，亦可按需单跑 `npm run test:t2`），遇到全局配置变动、删除、无法解析或没有映射的文件时回退全量。动态加载可能无法完整推断。
+  - 单个文件可用 `npm run test:related -- test/core.test.mjs`。快速、关联与专项验证均会刷新 AG 产物。
+- **专项验证（T2）**用 `npm run test:t2`，集中执行离线回放与 v0.22.3 历史迁移回归专项。
+- **阶段验收与发版**：实质代码、构建脚本或依赖变更须先 `npm run build` 再 `npm test`。全量自动纳入所有 `test/*.test.mjs`（含全部 T2 专项），全新环境计时单独运行，两批均须通过；Windows 默认采用低抖动并发甜点（可通过 `TIANGONG_TEST_WORKERS` 覆写）。若同快照下近期已通过全量 `npm test`（零代码改动），或仅修改 `CHANGELOG.md` / `package.json` / `plugin.json` / `FALLBACK_VERSION` 等纯发版版本号元数据（依赖与业务零变动），发版时可直接复用该全量回执，仅补跑 `npm run build && npm run build:targets && npm run test:quick && npm run build:release` 及受影响版本一致性校验（如 `test/policy-drift.test.mjs`），不必机械重跑全量。所有入口均预载测试目录隔离脚本。
 - **发版打包**：`npm run build:release`
 - **本地测试部署**：`npm run install:plugin`（仅限明确测试性质验证、且不涉及缓存敏感项差异时使用；正式更新统一走发版与天工正常更新渠道）
 - **实现约束**：

@@ -34,6 +34,7 @@ import { evaluateLiveVerificationStopGate } from './live-verification-guard.mjs'
 import { engineeringOwnership, currentEngineering, engineeringReminderKey, recordLateWrites } from './engineering-ownership.mjs';
 import { requiresMigration } from '../../core/blueprint-graph.mjs';
 import { evaluateRelayStopGate } from './relay-guard.mjs';
+import { sealWorkspaceTestReceipts } from './test-craft-guard.mjs';
 
 const STOP_DRAFT_RETENTION_NOTICE =
   '- 收尾回复完整性提醒：被 Stop 门禁拦截的前一条草稿回复可能已被折叠进过程日志；完成门禁要求最终收尾时，请务必将对用户原问题的核心解答与结论完整呈现在最终回复中，勿仅简写「补审/验证已完成」。';
@@ -58,6 +59,12 @@ export function handleStop(payload, ctx) {
   const qg = settings?.modules?.quotaGuard;
   if (!settings?.enabled || !qg?.enabled) return {};
 
+  const conversationId = String(payload.conversationId || '');
+  if (!conversationId) return {};
+
+  // 先行 Fail-Open 封存本轮或子会话已通过的测试回执（早于门禁开关、fullyIdle/isChild/低配额等早退，且无在途测试时 <1ms 空返）
+  sealWorkspaceTestReceipts(payload, effectiveCtx);
+
   const blueprintGateEnabled = Boolean(qg.swarmWorkflow?.requireBlueprintGate !== false);
   const reviewGateEnabled = Boolean(qg.swarmWorkflow?.autoReviewLoopEnabled && qg.swarmWorkflow?.stopGateRequireReview);
   const dailyReviewGateEnabled = Boolean(qg.dailyReview?.enabled !== false && qg.dailyReview?.stopGateEnabled !== false);
@@ -66,9 +73,6 @@ export function handleStop(payload, ctx) {
   if (!blueprintGateEnabled && !reviewGateEnabled && !dailyReviewGateEnabled && !liveVerifyGateEnabled && !relayGateEnabled) {
     return {};
   }
-
-  const conversationId = String(payload.conversationId || '');
-  if (!conversationId) return {};
 
   // 仅在模型正常无工具结束时介入
   if (payload.terminationReason !== 'NO_TOOL_CALL') return {};

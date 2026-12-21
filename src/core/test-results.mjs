@@ -164,8 +164,140 @@ function parseConsole(text, out, format) {
     verbose = null;
   };
   let previousIndent = 0;
+  let goCounts = null;
+  const finishGo = () => {
+    if (!goCounts || !goCounts.total) return;
+    batch(out, goCounts, start);
+    start = out.cases.length;
+    goCounts = null;
+  };
   for (const [raw] of text.matchAll(/[^\r\n]+/g)) {
     const line = raw.trim();
+    if (format === 'auto') {
+      // Vitest: Test Files / Errors / Tests summary lines
+      if (/^Test Files\s+.+\(\d+\)$/i.test(line)) {
+        if (/\b[1-9]\d*\s+(?:failed|errors?|skipped|todo|cancelled|canceled)\b/i.test(line)) out.reason ||= failed;
+        continue;
+      }
+      if (/^Errors\s+[1-9]\d*\s+errors?\b/i.test(line)) {
+        out.reason ||= failed;
+        continue;
+      }
+      const vitestTests = /^Tests\s+(.+?)\s*\((\d+)\)$/.exec(line);
+      if (vitestTests) {
+        const expectedTotal = number(vitestTests[2]);
+        const counts = empty();
+        let matchedAny = false;
+        for (const seg of vitestTests[1].split('|')) {
+          const m = /^\s*(\d+)\s+(passed|failed|skipped|todo|cancelled|canceled|pending)\s*$/i.exec(seg);
+          if (!m) { matchedAny = false; break; }
+          matchedAny = true;
+          const k = m[2].toLowerCase();
+          const field = k === 'todo' ? 'pending' : k === 'canceled' ? 'cancelled' : k;
+          counts[field] += number(m[1]);
+        }
+        if (matchedAny) {
+          finishNode();
+          finishVerbose();
+          finishGo();
+          counts.total = expectedTotal;
+          batch(out, counts, start);
+          start = out.cases.length;
+          continue;
+        }
+      }
+      // Jest: Test Suites summary check + Tests summary
+      const jestSuites = /^Test Suites:\s+(.+),\s*(\d+)\s+total$/i.exec(line);
+      if (jestSuites) {
+        if (/\b[1-9]\d*\s+(?:failed|skipped|pending|todo)\b/i.test(jestSuites[1])) out.reason ||= failed;
+        const passedM = /\b(\d+)\s+passed\b/i.exec(jestSuites[1]);
+        if (!passedM || number(passedM[1]) !== number(jestSuites[2])) out.reason ||= failed;
+        continue;
+      }
+      const jestTests = /^Tests:\s+(.+),\s*(\d+)\s+total$/i.exec(line);
+      if (jestTests) {
+        const expectedTotal = number(jestTests[2]);
+        const counts = empty();
+        let validJest = true;
+        let matchedAny = false;
+        for (const seg of jestTests[1].split(',')) {
+          const m = /^\s*(\d+)\s+(passed|failed|skipped|pending|todo|obsolete)\s*$/i.exec(seg);
+          if (!m) { validJest = false; break; }
+          matchedAny = true;
+          const k = m[2].toLowerCase();
+          if (k === 'obsolete') { out.reason ||= failed; continue; }
+          const field = k === 'todo' ? 'pending' : k;
+          counts[field] += number(m[1]);
+        }
+        if (validJest && matchedAny) {
+          finishNode();
+          finishVerbose();
+          finishGo();
+          counts.total = expectedTotal;
+          batch(out, counts, start);
+          start = out.cases.length;
+          continue;
+        }
+      }
+      // pytest: === 42 passed in 1.23s === / === 1 failed, 41 passed, 2 skipped in 2.10s ===
+      const pytestLine = /^={3,}\s+(.+?)\s+in\s+\d+(?:\.\d+)?s(?:\s+\([^)]+\))?\s+={3,}$/i.exec(line);
+      if (pytestLine) {
+        const counts = empty();
+        let matchedCases = false;
+        let validPytest = true;
+        for (const seg of pytestLine[1].split(',')) {
+          const m = /^\s*(\d+)\s+(passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?|rerun)\s*$/i.exec(seg);
+          if (!m) { validPytest = false; break; }
+          const n = number(m[1]);
+          const k = m[2].toLowerCase();
+          if (k === 'warnings' || k === 'warning' || k === 'rerun') continue;
+          if (k === 'deselected') {
+            if (n > 0) out.reason ||= failed;
+            continue;
+          }
+          matchedCases = true;
+          if (k === 'passed') counts.passed += n;
+          else if (k === 'failed' || k === 'error' || k === 'errors' || k === 'xpassed') counts.failed += n;
+          else if (k === 'skipped' || k === 'xfailed') counts.skipped += n;
+        }
+        if (validPytest && matchedCases) {
+          finishNode();
+          finishVerbose();
+          finishGo();
+          counts.total = counts.passed + counts.failed + counts.skipped;
+          batch(out, counts, start);
+          start = out.cases.length;
+          continue;
+        }
+      }
+      // Go test: 捕获逐例 SKIP / FAIL / panic / [no tests to run] 及包级 ok/FAIL（拒绝 (cached) 当成本次实跑通过）
+      if (/^---\s+(?:SKIP|FAIL):\s+\S+/.test(line) || /^panic:\s/.test(line)) {
+        out.reason ||= failed;
+        continue;
+      }
+      if (/\[no tests to run\]/i.test(line)) {
+        out.recognized = true;
+        out.reason ||= '未运行测试';
+        continue;
+      }
+      const goPkg = /^(ok|FAIL)\s*\t(\S+)\t(?:([\d.]+s)(?:\s+.*)?|(\(cached\))(?:\s+.*)?|coverage:.*)$/.exec(raw.trimEnd());
+      const goBuildFail = /^FAIL\t(\S+)\s+\[(?:build|setup) failed\]/.exec(raw.trimEnd());
+      if (goPkg || goBuildFail) {
+        finishNode();
+        finishVerbose();
+        goCounts ??= empty();
+        goCounts.total += 1;
+        if (goPkg && goPkg[4]) {
+          out.reason ||= failed;
+          goCounts.skipped += 1;
+        } else if (goPkg && goPkg[1] === 'ok') {
+          goCounts.passed += 1;
+        } else {
+          goCounts.failed += 1;
+        }
+        continue;
+      }
+    }
     if (format !== 'dotnet') {
       const detail = /^(✔|✖|﹣|✗|✓) (.+) \(([\d.]+)(ms|s|m|μs|µs)\)(?: # (SKIP|TODO)\b.*)?$/.exec(line);
       if (detail) {
@@ -260,6 +392,7 @@ function parseConsole(text, out, format) {
   }
   finishNode();
   finishVerbose();
+  finishGo();
   if (awaitingTotal || out.cases.length !== start) out.reason ||= incomplete;
 }
 

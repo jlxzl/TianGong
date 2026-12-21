@@ -125,7 +125,8 @@ function normalizeT2Map(rawT2) {
     out[cleanKey] = {
       command,
       paths: normalizeStringList(spec.paths, 32),
-      note: typeof spec.note === 'string' ? spec.note.trim().slice(0, 240) : ''
+      note: typeof spec.note === 'string' ? spec.note.trim().slice(0, 240) : '',
+      ...(typeof spec.reusable === 'boolean' ? { reusable: spec.reusable } : {})
     };
   }
   return out;
@@ -196,6 +197,7 @@ export function loadTestTiers(workspaceRoot) {
   const rawConstruction = isPlainObject(raw.construction) ? raw.construction : {};
   const rawBudgets = isPlainObject(raw.budgets) ? raw.budgets : {};
   const rawRetirement = isPlainObject(raw.retirement) ? raw.retirement : {};
+  const rawRelease = isPlainObject(raw.release) ? raw.release : {};
 
   const t1BudgetMs = normalizePositiveBudget(rawBudgets.t1MaxMs ?? rawT1.budgetMs, DEFAULT_T1_MAX_MS);
   const config = {
@@ -237,6 +239,13 @@ export function loadTestTiers(workspaceRoot) {
     },
     retirement: {
       archiveTag: typeof rawRetirement.archiveTag === 'string' ? rawRetirement.archiveTag.trim().slice(0, 120) : ''
+    },
+    release: {
+      verifyCommand: normalizeCommand(rawRelease.verifyCommand),
+      metadataFiles: normalizeStringList(rawRelease.metadataFiles, 32),
+      maxLocalDeltaFiles: Number.isSafeInteger(rawRelease.maxLocalDeltaFiles) && rawRelease.maxLocalDeltaFiles >= 0
+        ? rawRelease.maxLocalDeltaFiles
+        : 3
     }
   };
 

@@ -1294,7 +1294,10 @@ export function openEvolutionDb({ dataDir, readOnly = false } = {}) {
     runWithBusyRetry(() => {
       db.exec('PRAGMA journal_mode = WAL;');
     });
-    db.exec('PRAGMA synchronous = NORMAL;');
+    const syncMode = process.env.TIANGONG_HOME_PER_DATA_DIR === '1' && process.env.TIANGONG_TEST_SQLITE_SYNC === 'OFF'
+      ? 'OFF'
+      : 'NORMAL';
+    db.exec(`PRAGMA synchronous = ${syncMode};`);
     db.exec('PRAGMA temp_store = MEMORY;');
     db.exec('PRAGMA cache_size = -4000;');
     db.exec('PRAGMA wal_autocheckpoint = 200;');

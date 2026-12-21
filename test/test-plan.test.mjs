@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { batches, gitChanges, planTests, pools, workers } from '../scripts/test-plan.mjs';
+import { batches, gitChanges, planTests, pools, t2Specialties, workers } from '../scripts/test-plan.mjs';
 import { estimates, readHistory, report, saveProfile } from '../scripts/test-profile.mjs';
 
 function fixture(t) {
@@ -113,8 +113,9 @@ test('产物间接命中优先测实际功能，独占计时成本独立计算',
   const { root, write } = fixture(t);
   write('src/hooks/dispatch.mjs');
   write('test/hooks.test.mjs');
+  write('test/hooks-cli-git.test.mjs');
   const plan = await planTests({ root, mode: 'first', paths: ['src/hooks/dispatch.mjs'] });
-  assert.deepEqual(plan.files, ['test/hooks.test.mjs']);
+  assert.deepEqual(plan.files, ['test/hooks.test.mjs', 'test/hooks-cli-git.test.mjs']);
   assert.deepEqual(plan.remaining, ['test/fresh-env-e2e.test.mjs']);
 });
 
@@ -210,4 +211,90 @@ test('自动选测包括暂存、未暂存、删除和未跟踪文件，保留�
   assert.deepEqual(gitChanges(root).sort(), [
     'new file.mjs', 'test/fresh-env-e2e.test.mjs', 'test/other.test.mjs', '中文.mjs'
   ]);
+});
+
+test('T2 专项模式单跑离线回放与旧迁移，日常 related 自动剥离但直触专项源时照常命中', async t => {
+  const { root, write, related } = fixture(t);
+  write('src/core/shared.mjs', 'export const ok = true;');
+  write('src/core/data-relocation.mjs', "import './shared.mjs'; export const move = () => 1;");
+  write('test/regular.test.mjs', "import '../src/core/shared.mjs';");
+  write('test/w2b-replay.test.mjs', "import '../src/core/shared.mjs';");
+  write('test/legacy-db-relocation.test.mjs', "import '../src/core/data-relocation.mjs';");
+
+  // t2 模式只选存在的 T2 专项
+  const t2Plan = await planTests({ root, mode: 't2' });
+  assert.deepEqual(t2Plan.files, ['test/legacy-db-relocation.test.mjs', 'test/w2b-replay.test.mjs']);
+  assert.ok(t2Specialties.includes('test/w2b-replay.test.mjs'));
+
+  // 改动普通共享模块：剥离间接牵连的 T2 专项，仅保留常驻测试
+  const regularPlan = await related('src/core/shared.mjs');
+  assert.deepEqual(regularPlan.files, ['test/regular.test.mjs']);
+  assert.deepEqual(regularPlan.excludedT2, ['test/legacy-db-relocation.test.mjs', 'test/w2b-replay.test.mjs']);
+  assert.match(regularPlan.reason, /已剥离 2 份 T2 专项/);
+
+  // 直接改动迁移模块：照常命中对应的旧迁移专项（不漏测）
+  const migPlan = await related('src/core/data-relocation.mjs');
+  assert.deepEqual(migPlan.files, ['test/legacy-db-relocation.test.mjs']);
+  assert.deepEqual(migPlan.excludedT2, []);
+
+  // 显式指定 T2 测试文件：照常运行
+  const explicitT2 = await related('test/w2b-replay.test.mjs');
+  assert.deepEqual(explicitT2.files, ['test/w2b-replay.test.mjs']);
+
+  // 反向边界 1：改动模块仅被 T2 测试引用且不在 t2DirectSources 内时，兜底保留防空跑
+  write('src/core/t2-only-helper.mjs', 'export const v = 1;');
+  write('test/w2b-replay.test.mjs', "import '../src/core/shared.mjs'; import '../src/core/t2-only-helper.mjs';");
+  const t2OnlyPlan = await related('src/core/t2-only-helper.mjs');
+  assert.deepEqual(t2OnlyPlan.files, ['test/w2b-replay.test.mjs']);
+  assert.deepEqual(t2OnlyPlan.excludedT2, []);
+
+  // 反向边界 2：混合改动（迁移模块 + 普通共享模块），保留命中的迁移 T2 并剥离无关回放 T2
+  const mixedPlan = await related('src/core/shared.mjs', 'src/core/data-relocation.mjs');
+  assert.deepEqual(mixedPlan.files, ['test/legacy-db-relocation.test.mjs', 'test/regular.test.mjs']);
+  assert.deepEqual(mixedPlan.excludedT2, ['test/w2b-replay.test.mjs']);
+});
+
+test('T2 模式在缺失全部专项文件时拒绝空跑假绿（非零退出）', t => {
+  const { root } = fixture(t);
+  const script = fileURLToPath(new URL('../scripts/test.mjs', import.meta.url));
+  const res = spawnSync(process.execPath, [script, '--t2'], { cwd: root, encoding: 'utf8', timeout: 15000 });
+  assert.equal(res.status, 1);
+  assert.match(res.stderr, /未匹配到任何可执行测试文件/);
+});
+
+test('同并发档校准样本优先于跨档或旧高并发失真记录，动态重任务池自动限流慢文件', () => {
+  const mixed = [
+    { success: false, workers: 6, files: { 'test/fleet-view.test.mjs': 100 } },
+    { success: true, workers: 6, files: { 'test/fleet-view.test.mjs': 2_500 } },
+    { success: true, workers: 12, files: { 'test/fleet-view.test.mjs': 4_000, 'test/linux-only.test.mjs': 3_000 } },
+    { success: true, workers: 16, files: { 'test/fleet-view.test.mjs': 91_000, 'test/old-only.test.mjs': 8_000 } },
+    { success: true, workers: 0, files: { 'test/fleet-view.test.mjs': 99_000 } },
+    { success: true, workers: NaN, files: { 'test/fleet-view.test.mjs': 98_000 } },
+    { success: true, files: { 'test/fleet-view.test.mjs': 88_000 } }
+  ];
+  const estWin = estimates(mixed, { targetWorkers: 6 });
+  assert.equal(estWin.get('test/fleet-view.test.mjs'), 2_500, '目标并发 6 时应精准匹配 workers=6 样本且忽略失败记录');
+  assert.equal(estWin.get('test/old-only.test.mjs'), 8_000, '缺同档样本时平滑回退旧样本');
+  const estLinux = estimates(mixed, { targetWorkers: 12 });
+  assert.equal(estLinux.get('test/fleet-view.test.mjs'), 4_000, '非 Windows 目标并发 12 时不被旧低并发 6 遮蔽');
+
+  if (workers > 1) {
+    const batch = ['test/slow-dynamic.test.mjs', 'test/fast-a.test.mjs', 'test/fast-b.test.mjs', 'test/fast-c.test.mjs'];
+    const queues = pools(batch, new Map([['test/slow-dynamic.test.mjs', 30_000], ['test/fast-a.test.mjs', 500]]));
+    assert.ok(queues[0].files.includes('test/slow-dynamic.test.mjs'), '历史耗时 >= 25s 的文件应自动归入重任务限流池');
+
+    // 防过载回归：即使 40 份文件历史均被旧高并发污染为 >= 25s，重池也不得无界膨胀导致普通池饿死空转
+    const inflated = Array.from({ length: 40 }, (_, i) => `test/inflated-${i}.test.mjs`);
+    const light = Array.from({ length: 40 }, (_, i) => `test/light-${i}.test.mjs`);
+    const bloatedHistory = new Map([
+      ...inflated.map(f => [f, 40_000]),
+      ...light.map(f => [f, 2_000])
+    ]);
+    const balancedQueues = pools([...inflated, ...light], bloatedHistory);
+    assert.equal(balancedQueues.length, 2);
+    const heavyWork = balancedQueues[0].files.reduce((s, f) => s + bloatedHistory.get(f), 0);
+    const totalWork = [...bloatedHistory.values()].reduce((s, n) => s + n, 0);
+    assert.ok(heavyWork <= totalWork * (balancedQueues[0].concurrency / workers) + 40_000, '重池工作量必须受槽位占比配额约束');
+    assert.ok(balancedQueues[1].files.length > light.length, '超配额慢文件应留给普通池分摊');
+  }
 });

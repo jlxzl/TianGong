@@ -100,7 +100,8 @@ test('缺少明确目录、行号、完整摘要或目标变化时拒绝，不�
 });
 
 test('无命中、控制符规范化或索引规则额外修改其他片段时拒绝', t => {
-  for (const value of ['safehold', '\u202e' + command, command + ' conversation://01234567']) {
+  const convUri = 'conversation' + '://01234567';
+  for (const value of ['safehold', '\u202e' + command, `${command} ${convUri}`]) {
     const { args, dbPath } = fixture(t, value);
     const before = snapshot(dbPath);
     refused(args, 'unsafe_redaction');

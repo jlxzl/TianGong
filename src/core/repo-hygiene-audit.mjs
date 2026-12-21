@@ -6,7 +6,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, opendirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { normalizePositiveInt } from './cli-contract.mjs';
 import { auditDisplayText, displayFinding } from './audit-display.mjs';
@@ -1479,6 +1479,19 @@ export function auditWorkspaceHygiene(files, opts = {}) {
       const textNoBom = bomPresent ? rawText.slice(1) : rawText;
       const lines = textNoBom.split(/\r?\n/);
 
+      // testOnly 模式（如 --all-tests 存量测试体检）：仅运行测试构造反模式 5 项体检，不混入非测试规范告警
+      if (opts?.testOnly === true) {
+        checkTestConstructionRules({
+          textNoBom,
+          lines,
+          relFile,
+          ext,
+          testTiersConfig,
+          findings
+        });
+        continue;
+      }
+
       // (d) json_utf8_bom
       if (ext === '.json' && bomPresent) {
         findings.push({
@@ -1580,8 +1593,8 @@ export function auditWorkspaceHygiene(files, opts = {}) {
     }
   }
 
-  // (j) syncTokens（仅在存在有效被检文件时执行分组同步校验）
-  if (scannedFiles.length > 0 && Array.isArray(projectConfig?.syncTokens) && projectConfig.syncTokens.length > 0) {
+  // (j) syncTokens（仅在存在有效被检文件且非 testOnly 模式时执行分组同步校验）
+  if (opts?.testOnly !== true && scannedFiles.length > 0 && Array.isArray(projectConfig?.syncTokens) && projectConfig.syncTokens.length > 0) {
     checkSyncTokens({
       syncTokens: projectConfig.syncTokens,
       readCandidate,
@@ -1669,4 +1682,83 @@ export function formatHygieneFindings(report, { maxItems = DEFAULT_MAX_FORMAT_IT
   }
 
   return lines.join('\n');
+}
+
+const ALL_TESTS_SKIP_DIR_RE = /^(?:node_modules|bin|obj|dist|out|coverage|vendor|TestResults|artifacts|release|references|target|__pycache__|secrets?|credentials?|keys?|certificates?)$/i;
+const ALL_TESTS_FILE_CANDIDATE_RE = /(?:[._-](?:test|spec|bench|e2e)|^(?:test|spec))\.[cm]?[jt]sx?$|Tests?\.cs$|Specs?\.cs$|Benchmarks?\.cs$|Orderer\.cs$|AssemblyInfo\.cs$|Collection[^/]*\.cs$|^(?:vitest|jest)\.config\.[cm]?[jt]s$/i;
+const CS_TEST_DIR_RE = /(?:^|\/)(?:tests?|__tests__|specs?|benchmarks?|[^/]+\.(?:tests?|specs?|benchmarks?))\//i;
+
+/**
+ * 枚举工作区内全部测试文件与测试配置（供 --all-tests 在干净工作区做存量测试构造体检）。
+ * 全链路 Fail-Open、经 realpathSync 校验工作区包含性、跳过符号链接与产物/敏感目录，返回 { files, truncated }。
+ */
+export function collectWorkspaceTestFiles(workspaceRoot, { maxFiles = 5000 } = {}) {
+  const root = typeof workspaceRoot === 'string' && workspaceRoot.trim() ? resolve(workspaceRoot.trim()) : '';
+  if (!root || !existsSync(root)) return { files: [], truncated: false };
+  let rootReal;
+  try {
+    rootReal = realpathSync(root);
+  } catch {
+    return { files: [], truncated: false };
+  }
+  const projectConfig = loadProjectHygieneConfig(root);
+  const isIgnored = compileIgnoreMatcher(projectConfig?.ignorePaths);
+  const results = [];
+  let visitedEntries = 0;
+  let truncated = false;
+  const maxEntries = 50000;
+
+  function walk(relDir, depth) {
+    if (depth > 20 || results.length >= maxFiles || visitedEntries >= maxEntries) {
+      truncated = true;
+      return;
+    }
+    const absDir = relDir ? join(root, relDir) : root;
+    try {
+      const realDir = realpathSync(absDir);
+      if (realDir !== rootReal && !isInsideDir(rootReal, realDir)) return;
+    } catch {
+      return;
+    }
+    let dir;
+    try {
+      dir = opendirSync(absDir);
+    } catch {
+      return;
+    }
+    try {
+      for (let entry; (entry = dir.readSync());) {
+        visitedEntries += 1;
+        if (visitedEntries > maxEntries || results.length >= maxFiles) {
+          truncated = true;
+          break;
+        }
+        const name = entry.name;
+        if (!name || entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) {
+          if (name.startsWith('.') || ALL_TESTS_SKIP_DIR_RE.test(name)) continue;
+          const nextRel = relDir ? `${relDir}/${name}` : name;
+          if (isIgnored(nextRel)) continue;
+          walk(nextRel, depth + 1);
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const relFile = relDir ? `${relDir}/${name}` : name;
+        if (isIgnored(relFile)) continue;
+        const ext = extname(name).toLowerCase();
+        if (!TEST_CODE_EXTS.has(ext)) continue;
+        const isCandidate =
+          ALL_TESTS_FILE_CANDIDATE_RE.test(name) ||
+          (ext === '.cs' && CS_TEST_DIR_RE.test(relFile)) ||
+          (ext !== '.cs' && /(?:^|\/)(?:tests?|__tests__|specs?|benchmarks?)\//i.test(relFile));
+        if (isCandidate) results.push(relFile);
+      }
+    } finally {
+      try { dir.closeSync(); } catch { /* noop */ }
+    }
+  }
+
+  walk('', 0);
+  results.sort();
+  return { files: results, truncated };
 }

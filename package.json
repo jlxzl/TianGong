@@ -1,6 +1,6 @@
 {
   "name": "tiangong",
-  "version": "1.9.0",
+  "version": "1.10.0",
   "private": true,
   "type": "module",
   "license": "GPL-3.0-only",
@@ -14,6 +14,7 @@
     "test:profile": "node scripts/test.mjs --profile",
     "test:quick": "node scripts/test.mjs --quick",
     "test:related": "node scripts/test.mjs --related",
+    "test:t2": "node scripts/test.mjs --t2",
     "install:plugin": "node -e \"const {spawnSync}=require('child_process');const args=['-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/install.ps1'];let r=spawnSync('pwsh',args,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'){r=spawnSync('powershell',args,{stdio:'inherit'});}process.exit(r.status??1);\"",
     "install:claude": "node -e \"const {spawnSync}=require('child_process');const args=['-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/install-claude.ps1',...process.argv.slice(1)];let r=spawnSync('pwsh',args,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'){r=spawnSync('powershell',args,{stdio:'inherit'});}process.exit(r.status??1);\"",
     "install:codex": "node -e \"const {spawnSync}=require('child_process');const args=['-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/install-codex.ps1',...process.argv.slice(1)];let r=spawnSync('pwsh',args,{stdio:'inherit'});if(r.error&&r.error.code==='ENOENT'){r=spawnSync('powershell',args,{stdio:'inherit'});}process.exit(r.status??1);\""

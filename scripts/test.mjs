@@ -4,7 +4,7 @@ import { run } from 'node:test';
 import { spec } from 'node:test/reporters';
 import { pipeline } from 'node:stream/promises';
 import { PassThrough } from 'node:stream';
-import { batches, planTests, pools } from './test-plan.mjs';
+import { batches, planTests, pools, workers } from './test-plan.mjs';
 import { estimates, observeTests, readHistory, report, saveProfile } from './test-profile.mjs';
 
 const args = process.argv.slice(2);
@@ -12,8 +12,12 @@ const history = readHistory();
 if (args.includes('--profile')) {
   console.log(report(history));
 } else {
-  const mode = args.includes('--first') ? 'first' : args.includes('--related') ? 'related' : args.includes('--quick') ? 'quick' : 'full';
-  const rest = args.filter(arg => !['--quick', '--related', '--first', '--list'].includes(arg));
+  const mode = args.includes('--first') ? 'first'
+    : args.includes('--related') ? 'related'
+      : args.includes('--quick') ? 'quick'
+        : args.includes('--t2') ? 't2'
+          : 'full';
+  const rest = args.filter(arg => !['--quick', '--related', '--first', '--t2', '--list'].includes(arg));
   const byPath = mode === 'related' || mode === 'first';
   const { files, reason, remaining } = await planTests({ mode, paths: byPath ? rest : [], history });
   console.log('[TianGong test] ' + reason + ' · ' + files.length + ' 个文件');
@@ -26,8 +30,13 @@ if (args.includes('--profile')) {
 }
 
 async function execute(mode, files, options) {
+  if (!files.length) {
+    process.exitCode = 1;
+    console.error('[TianGong test] 未匹配到任何可执行测试文件，拒绝空跑通过。');
+    return;
+  }
   // performance.now() 从当前 Node 启动计时，包括模块加载、Git 扫描、选测、构建和测试进程启动。
-  const profile = { mode, count: files.length, buildMs: 0, files: {}, cases: [] };
+  const profile = { mode, count: files.length, workers, buildMs: 0, files: {}, cases: [] };
   // 全量发版流程已先构建 AG。局部回归自行刷新产物，防止读到上次开发的旧包。
   if (mode !== 'full' || !existsSync('dist/hook-dispatch.mjs')) {
     const started = performance.now();
@@ -39,7 +48,7 @@ async function execute(mode, files, options) {
       return finish(profile);
     }
   }
-  const costs = estimates(history);
+  const costs = estimates(history, { targetWorkers: workers });
   const groups = batches(files, costs);
   const preload = ['--import', './test/helpers/isolate-tiangong-home.mjs'];
   // 自定义 Node 选项、报告器和旧版 Node 保留原生 CLI 行为，不能将其局部结果计入历史。

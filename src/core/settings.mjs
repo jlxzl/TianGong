@@ -141,6 +141,14 @@ export const DEFAULT_SETTINGS = Object.freeze({
       safetyFence: {
         enabled: true,
         maxForceAskPerTurn: 1
+      },
+      testCraft: {
+        enabled: true,
+        injectGuidance: true,
+        receiptReuseEnabled: true,
+        receiptTtlHours: 24,
+        maxLocalDeltaFiles: 3,
+        dailyFullGuardEnabled: true
       }
     },
     projectPolicy: {
@@ -347,6 +355,7 @@ export function sanitizeSettings(raw, opts = {}) {
   const sr = isPlainObject(qg.sessionRelay) ? qg.sessionRelay : dqg.sessionRelay;
   const ev = isPlainObject(qg.evolution) ? qg.evolution : dqg.evolution;
   const sf = isPlainObject(qg.safetyFence) ? qg.safetyFence : dqg.safetyFence;
+  const tc = isPlainObject(qg.testCraft) ? qg.testCraft : dqg.testCraft;
 
   const readOnlyTypes = Array.isArray(mr.readOnlySubagentTypes)
     ? [...new Set(mr.readOnlySubagentTypes.map((s) => String(s || '').trim()).filter((s) => s && !unsafeMemoryPath(s)))]
@@ -545,6 +554,14 @@ export function sanitizeSettings(raw, opts = {}) {
         safetyFence: {
           enabled: toBool(sf.enabled, dqg.safetyFence.enabled),
           maxForceAskPerTurn: clampNumber(sf.maxForceAskPerTurn, dqg.safetyFence.maxForceAskPerTurn, 0, 3, true)
+        },
+        testCraft: {
+          enabled: toBool(tc.enabled, dqg.testCraft.enabled),
+          injectGuidance: toBool(tc.injectGuidance, dqg.testCraft.injectGuidance),
+          receiptReuseEnabled: toBool(tc.receiptReuseEnabled, dqg.testCraft.receiptReuseEnabled),
+          receiptTtlHours: clampNumber(tc.receiptTtlHours, dqg.testCraft.receiptTtlHours, 1, 168, true),
+          maxLocalDeltaFiles: clampNumber(tc.maxLocalDeltaFiles, dqg.testCraft.maxLocalDeltaFiles, 0, 12, true),
+          dailyFullGuardEnabled: toBool(tc.dailyFullGuardEnabled, dqg.testCraft.dailyFullGuardEnabled)
         }
       },
       projectPolicy: {

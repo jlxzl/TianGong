@@ -1,22 +1,42 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { advanceBlueprintStage, findBlueprintSlice, getWorkspaceBlueprintPath, readBlueprint } from '../../src/core/blueprint.mjs';
 import { dispatchHookEvent } from '../../src/hooks/dispatch.mjs';
 
+// 进程内缓存一次预初始化的空 .git 模板，避免每条蓝图用例反复派生 git init 子进程
+let emptyGitTemplateRoot = '';
+export function initEmptyGitRepo(workspaceRoot) {
+  const targetGit = join(workspaceRoot, '.git');
+  if (existsSync(targetGit)) return;
+  if (!emptyGitTemplateRoot || !existsSync(join(emptyGitTemplateRoot, '.git'))) {
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'tg-git-tpl-'));
+    try {
+      execFileSync('git', ['-C', tmpRoot, 'init', '-q'], {
+        windowsHide: true, env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
+      });
+    } catch (err) {
+      try { rmSync(tmpRoot, { recursive: true, force: true }); } catch { /* noop */ }
+      throw err;
+    }
+    emptyGitTemplateRoot = tmpRoot;
+    process.once('exit', () => {
+      try { rmSync(tmpRoot, { recursive: true, force: true }); } catch { /* noop */ }
+    });
+  }
+  cpSync(join(emptyGitTemplateRoot, '.git'), targetGit, { recursive: true });
+}
+
 // 与工程依赖图端到端回归使用相同的宿主回执格式。只生成隔离的宿主事实，
 // 租约、快照、验收结果和阶段联动都由生产入口生成，不写蓝图状态或本地证明。
 export function createBlueprintProof({ workspaceRoot, conversationId, dataDir, appDataDir, now: start }) {
   let now = start ?? Date.now();
   assert.ok(workspaceRoot && conversationId && dataDir && appDataDir);
-  if (!existsSync(join(workspaceRoot, '.git'))) {
-    execFileSync('git', ['-C', workspaceRoot, 'init', '-q'], {
-      windowsHide: true, env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
-    });
-  }
+  initEmptyGitRepo(workspaceRoot);
   const dbPath = join(appDataDir, 'conversation_summaries.db');
   const db = new DatabaseSync(dbPath);
   try {

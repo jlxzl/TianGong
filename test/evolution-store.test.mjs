@@ -347,7 +347,17 @@ test('evolution-store: 路径辅助函数、DDL 核心表与索引、PRAGMA 顺�
   // 未建库时只读打开返回 null
   assert.equal(openEvolutionDb({ dataDir, readOnly: true }), null);
 
-  const db = openEvolutionDb({ dataDir });
+  // 校验生产默认路径（无测试免刷盘覆写时 synchronous 必须为 NORMAL）与双保险门控
+  const prevSync = process.env.TIANGONG_TEST_SQLITE_SYNC;
+  const prevPerDir = process.env.TIANGONG_HOME_PER_DATA_DIR;
+  delete process.env.TIANGONG_TEST_SQLITE_SYNC;
+  let db;
+  try {
+    db = openEvolutionDb({ dataDir });
+  } finally {
+    if (prevSync === undefined) delete process.env.TIANGONG_TEST_SQLITE_SYNC;
+    else process.env.TIANGONG_TEST_SQLITE_SYNC = prevSync;
+  }
   try {
     assert.ok(db, '可写模式应成功打开并初始化 evolution.db');
 
@@ -361,9 +371,35 @@ test('evolution-store: 路径辅助函数、DDL 核心表与索引、PRAGMA 顺�
     assert.equal(journalMode, 'wal', 'journal_mode 必须为 WAL');
     assert.equal(busyTimeout, 3000, 'busy_timeout 必须为 3000');
     assert.equal(autoVacuum, 2, '新建库 auto_vacuum 必须为 INCREMENTAL (2)');
-    assert.equal(synchronous, 1, 'synchronous 必须为 NORMAL (1)');
+    assert.equal(synchronous, 1, '生产默认 synchronous 必须为 NORMAL (1)');
     assert.equal(tempStore, 2, 'temp_store 必须为 MEMORY (2)');
     assert.equal(cacheSize, -4000, 'cache_size 必须为 -4000');
+
+    // 双保险校验：仅设 TIANGONG_TEST_SQLITE_SYNC=OFF 但无隔离标志时必须回落 NORMAL；双标志齐备才启用 OFF
+    let probeDb = null;
+    try {
+      process.env.TIANGONG_TEST_SQLITE_SYNC = 'OFF';
+      delete process.env.TIANGONG_HOME_PER_DATA_DIR;
+      probeDb = openEvolutionDb({ dataDir });
+      assert.equal(Number(probeDb.prepare('PRAGMA synchronous').get()?.synchronous), 1, '缺隔离标志时不得降级 synchronous');
+      probeDb.close();
+      probeDb = null;
+      process.env.TIANGONG_HOME_PER_DATA_DIR = '1';
+      process.env.TIANGONG_TEST_SQLITE_SYNC = 'off';
+      probeDb = openEvolutionDb({ dataDir });
+      assert.equal(Number(probeDb.prepare('PRAGMA synchronous').get()?.synchronous), 1, '小写或非法 sync 值必须回落 NORMAL');
+      probeDb.close();
+      probeDb = null;
+      process.env.TIANGONG_TEST_SQLITE_SYNC = 'OFF';
+      probeDb = openEvolutionDb({ dataDir });
+      assert.equal(Number(probeDb.prepare('PRAGMA synchronous').get()?.synchronous), 0, '测试隔离双标志齐备时应启用 OFF');
+    } finally {
+      try { probeDb?.close(); } catch { /* noop */ }
+      if (prevSync === undefined) delete process.env.TIANGONG_TEST_SQLITE_SYNC;
+      else process.env.TIANGONG_TEST_SQLITE_SYNC = prevSync;
+      if (prevPerDir === undefined) delete process.env.TIANGONG_HOME_PER_DATA_DIR;
+      else process.env.TIANGONG_HOME_PER_DATA_DIR = prevPerDir;
+    }
 
     const tables = new Set(
       db

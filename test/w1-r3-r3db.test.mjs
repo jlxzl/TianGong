@@ -2,6 +2,7 @@
  * W1 第三轮 · 旧库归位与末次提交。文件钩子只安排时序和跨卷故障，旧版用独立进程实际提交。
  */
 import './helpers/isolate-tiangong-home.mjs';
+process.env.TIANGONG_TEST_SQLITE_SYNC = 'NORMAL';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';

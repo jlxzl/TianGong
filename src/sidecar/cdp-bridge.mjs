@@ -165,7 +165,7 @@ import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.9.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.10.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -289,6 +289,12 @@ const POLICY_KEY_LABELS = Object.freeze({
   'evolution.inboxSoftCap': '演进收件箱待审批软上限',
   'safetyFence.enabled': '启用事中安全围栏',
   'safetyFence.maxForceAskPerTurn': '单轮最多强制确认次数',
+  'testCraft.enabled': '启用跨项目测试治理与防重跑护栏',
+  'testCraft.injectGuidance': '首轮注入项目分层测试速查',
+  'testCraft.receiptReuseEnabled': '启用跨轮与发版测试通过回执复用',
+  'testCraft.receiptTtlHours': '测试通过回执有效期（小时）',
+  'testCraft.maxLocalDeltaFiles': '状态 C 局部增量允许非核心文件上限',
+  'testCraft.dailyFullGuardEnabled': '日常开发误跑全量时引导改用 T0/T1',
   'projectPolicy.enabled': '启用四层项目策略引擎',
   'projectPolicy.defaultProfile': '默认项目画像',
   'projectPolicy.allowRepoOverride': '允许仓库共享配置覆盖白名单',
@@ -343,6 +349,9 @@ const POLICY_PRIORITY_KEYS = [
   'repoHygiene.reviewAttachEnabled',
   'safetyFence.enabled',
   'safetyFence.maxForceAskPerTurn',
+  'testCraft.enabled',
+  'testCraft.receiptReuseEnabled',
+  'testCraft.dailyFullGuardEnabled',
   'quota.blockThirdPartyPool',
   'evolution.enabled',
   'evolution.memoryRecallEnabled'

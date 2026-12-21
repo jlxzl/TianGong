@@ -14,7 +14,7 @@ export function isTestFile(file, text) {
 
 // 各专项独立触发，避免一次性能变更把无关的灾备和迁移都塞进首轮。
 export const TEST_SPECIAL_RULES = Object.freeze({
-  'large-data': /大数据|海量|百万|大批量|(?:full|baseline|dataset|import|export)[_ -]?[1-9](?:_?\d){4,}(?!\d)|large[._ -]?(?:data|volume|batch)|big[._ -]?data|million|(?:\b(?:count|size|length|rows|limit|batchSize)\s*[:=]|\bRange\(\s*\d+\s*,|\b(?:Array|Repeat)\(|\b\w+\s*<=?)\s*[1-9](?:_?\d){4,}\b/i,
+  'large-data': /大数据|海量|百万|大批量|(?:full|baseline|dataset|import|export)[_ -]?[1-9](?:_?\d){4,}(?!\d)|large[._ -]?(?:data|volume|batch)|big[._ -]?data|million|\b(?:count|size|limit|rows|rowCount|records|recordCount|items|itemCount|batchSize|entityCount)\s*[:=]\s*[1-9](?:_?\d){4,}\b|\bRange\s*\(\s*\d+\s*,\s*[1-9](?:_?\d){4,}\b|(?:\bEnumerable\.Repeat|(?<!\.)\bRepeat)\s*\((?:[^()\n]|\([^()\n]*\)){1,120},\s*[1-9](?:_?\d){4,}\b|(?<!\.)\bArray(?:\.from)?\s*\(\s*(?:\{\s*length\s*:\s*)?[1-9](?:_?\d){4,}\b|\b(?:for\s*\([^;\n]*;|while\s*\()\s*\w+\s*<=?\s*[1-9](?:_?\d){4,}\b|\b(?:i|j|k|idx|index|row)\s*<=?\s*[1-9](?:_?\d){4,}\b/i,
   performance: /性能|压测|吞吐|benchmark|load[._ -]?test|stress(?:test|\b)|throughput|performance(?:test|spec|\b(?!\.now))|(?:^|[./_-])perf(?:test|[./_-])|\bStopwatch\.(?:StartNew|GetTimestamp)/i,
   disaster: /灾备|容灾|故障转移|备份恢复|disaster|fail[._ -]?over|backup|restore(?:database|from|test)|chaos(?:test|\b)/i,
   migration: /迁移|migrat(?:e|ion)|schema[._ -]?upgrade|\bALTER\s+TABLE\b/i

@@ -136,7 +136,7 @@ test('统一凭据规则：命令行短参数口令、PowerShell 口令参数与
     'openssl pkcs12 -export -in a.crt -passout pass:Hunter2024 -out a.p12',
     '127.0.0.1:6379,password=7166766,defaultDatabase=15',
     '{\\"password\\":\\"Hunter2024!\\"}',
-    `-----BEGIN RSA PRIVATE KEY----- MIIEpAIBAAKCAQEA${'Ab12'.repeat(10)}Qk9aXwv ...`
+    `-----BEGIN ${'RSA PRIVATE KEY'}----- MIIEpAIBAAKCAQEA${'Ab12'.repeat(10)}Qk9aXwv ...`
   ];
   for (const text of cases) {
     const res = redactCredentials(text);

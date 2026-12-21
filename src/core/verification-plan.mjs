@@ -85,13 +85,152 @@ const RULES = TEST_CONSTRUCTION_RULES;
 const CASE = TEST_CASE_SPLIT_RE;
 const isTest = isTestFile;
 
+// 引号、模板字符串、正则与 C# 原生/逐字字符串感知的轻量词法注释剥离器，绝不吞掉字面量内的 // 或 /*。
+function stripSourceComments(text, isCs = false) {
+  const src = String(text || '');
+  const out = [];
+  const len = src.length;
+  let i = 0;
+  let prevSignificant = '';
+  const regexAllowedAfter = new Set(['', '(', '[', '{', ',', ';', ':', '=', '!', '&', '|', '?', '+', '-', '*', '%', '^', '~', '<', '>', '\n']);
+
+  while (i < len) {
+    const ch = src[i];
+    const next = src[i + 1];
+
+    // 行注释 //
+    if (ch === '/' && next === '/') {
+      i += 2;
+      while (i < len && src[i] !== '\n' && src[i] !== '\r') i += 1;
+      out.push(' ');
+      continue;
+    }
+
+    // 块注释 /* ... */
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < len && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') out.push('\n');
+        i += 1;
+      }
+      if (i < len) i += 2;
+      out.push(' ');
+      continue;
+    }
+
+    // C# 逐字字符串 @"..." / $@"..." 与原始三引号 """..."""
+    if (isCs && ch === '"' && next === '"' && src[i + 2] === '"') {
+      let quotes = 0;
+      while (i < len && src[i] === '"') { out.push(src[i]); quotes += 1; i += 1; }
+      const delim = '"'.repeat(quotes);
+      const end = src.indexOf(delim, i);
+      if (end < 0) { out.push(src.slice(i)); break; }
+      out.push(src.slice(i, end + quotes));
+      i = end + quotes;
+      prevSignificant = '"';
+      continue;
+    }
+    if (isCs && ((ch === '@' && next === '"') || (ch === '$' && next === '@' && src[i + 2] === '"') || (ch === '@' && next === '$' && src[i + 2] === '"'))) {
+      const startQuote = ch === '@' && next === '"' ? i + 1 : i + 2;
+      out.push(src.slice(i, startQuote + 1));
+      i = startQuote + 1;
+      while (i < len) {
+        out.push(src[i]);
+        if (src[i] === '"') {
+          if (src[i + 1] === '"') { out.push('"'); i += 2; continue; }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      prevSignificant = '"';
+      continue;
+    }
+
+    // 普通字符串 '...' / "..."
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out.push(ch);
+      i += 1;
+      while (i < len) {
+        const c = src[i];
+        out.push(c);
+        i += 1;
+        if (c === '\\' && i < len) { out.push(src[i]); i += 1; continue; }
+        if (c === quote) break;
+      }
+      prevSignificant = quote;
+      continue;
+    }
+
+    // JS 模板字符串 `...`（不进入复杂嵌套，仅保留完整字面量免误删内部 // 或 /*）
+    if (!isCs && ch === '`') {
+      out.push(ch);
+      i += 1;
+      while (i < len) {
+        const c = src[i];
+        out.push(c);
+        i += 1;
+        if (c === '\\' && i < len) { out.push(src[i]); i += 1; continue; }
+        if (c === '`') break;
+      }
+      prevSignificant = '`';
+      continue;
+    }
+
+    // JS 正则字面量 /.../flags
+    if (!isCs && ch === '/' && next !== '/' && next !== '*' && regexAllowedAfter.has(prevSignificant)) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < len) {
+        const c = src[j];
+        if (c === '\n' || c === '\r') break;
+        if (c === '\\') { j += 2; continue; }
+        if (c === '[') inClass = true;
+        else if (c === ']') inClass = false;
+        else if (c === '/' && !inClass) { closed = true; j += 1; break; }
+        j += 1;
+      }
+      if (closed) {
+        while (j < len && /[a-z]/i.test(src[j])) j += 1;
+        out.push(src.slice(i, j));
+        i = j;
+        prevSignificant = '/';
+        continue;
+      }
+    }
+
+    out.push(ch);
+    if (!/[ \t\r]/.test(ch)) {
+      if (/[A-Za-z0-9_$]/.test(ch)) {
+        // 识别 return / case / throw 等后可接正则字面量的关键字
+        const wordStart = i;
+        while (i + 1 < len && /[A-Za-z0-9_$]/.test(src[i + 1])) {
+          i += 1;
+          out.push(src[i]);
+        }
+        const word = src.slice(wordStart, i + 1);
+        prevSignificant = /^(?:return|case|throw|in|of|typeof|instanceof|void|delete|new|yield|await)$/.test(word) ? '=' : 'id';
+      } else {
+        prevSignificant = ch;
+      }
+    }
+    i += 1;
+  }
+  return out.join('');
+}
+
 function classify(file, text, durationMs) {
   const risks = new Set();
-  for (const [risk, pattern] of Object.entries(RULES)) if (pattern.test(file) || pattern.test(text)) risks.add(risk);
+  const codeText = stripSourceComments(text, CS.test(file));
+  for (const [risk, pattern] of Object.entries(RULES)) {
+    if (pattern.test(file) || pattern.test(codeText)) risks.add(risk);
+  }
   // 同一文件有轻重两种用例时，文件级调度按较重者处理，不能以其中的快例代表整份文件。
   if (risks.size) {
     let heavy = false, light = false;
-    for (const part of text.split(CASE).slice(1)) {
+    for (const part of codeText.split(CASE).slice(1)) {
       if (Object.values(RULES).some(pattern => pattern.test(part))) heavy = true;
       else light = true;
       if (heavy && light) { risks.add('mixed'); break; }

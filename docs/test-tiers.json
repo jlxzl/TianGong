@@ -8,13 +8,13 @@
     },
     "t1": {
       "command": "npm run test:quick",
-      "budgetMs": 90000,
+      "budgetMs": 60000,
       "domains": [
         {
           "id": "core-and-hooks",
           "paths": ["src/**", "rules/**", "skills/**"],
           "command": "npm run test:related",
-          "budgetMs": 120000
+          "budgetMs": 90000
         },
         {
           "id": "portable-targets",
@@ -25,10 +25,27 @@
       ]
     },
     "t2": {
+      "replay": {
+        "command": "npm run test:t2",
+        "paths": ["scripts/replay-*.mjs", "scripts/lib/memory-replay.mjs"],
+        "note": "离线回放分析脚本回归专项（含 w2b-replay/w2a-rules-replay/memory-replay/relay-replay，日常 related 默认剥离，npm test 全量照跑）"
+      },
+      "legacyMigration": {
+        "command": "npm run test:t2",
+        "paths": [
+          "src/core/data-relocation.mjs",
+          "src/core/evolution-db-location.mjs",
+          "src/core/migration-status.mjs",
+          "src/core/product-migration.mjs",
+          "src/core/repo-tiangong.mjs",
+          "test/helpers/legacy-0223-db.mjs"
+        ],
+        "note": "v0.22.3 旧库归位与旧迁移边界专项（w1-r3-r3db/legacy-db-relocation/migration-boundaries，日常 related 未直触迁移模块时默认剥离，npm test 全量照跑）"
+      },
       "fullSuite": {
         "command": "npm run build && npm test",
         "paths": ["package.json", "scripts/build.mjs", "src/core/release-package.mjs"],
-        "note": "阶段验收与正式发版前全量回归（含 fresh-env-e2e 隔离计时批）"
+        "note": "阶段验收与正式发版前全量回归（含全部 T2 专项与 fresh-env-e2e 隔离计时批）"
       }
     },
     "t3": {
@@ -42,21 +59,31 @@
   "harness": {
     "sharedPool": "test/helpers/isolate-tiangong-home.mjs",
     "isolatedAllowPatterns": [],
-    "notes": "所有单测必须通过 isolate-tiangong-home.mjs 与独立临时 dataDir 隔离，严禁污染本机真实插件数据目录"
+    "notes": "所有单测必须通过 isolate-tiangong-home.mjs 与独立临时 dataDir 隔离（默认设双保险 TIANGONG_TEST_SQLITE_SYNC=OFF 降 NTFS 刷盘抖动；核心备份/归位/旧库迁移持久化测试显式覆写为 NORMAL 保真；construction 豁免的两份文件分别为 12000 层纯内存深嵌套防栈溢出单测与 large-data 规则自测夹具），严禁污染本机真实插件数据目录"
   },
   "construction": {
     "exemptGlobalSerialPaths": [],
-    "exemptLargeDataPaths": [],
-    "exemptMixedPaths": [],
+    "exemptLargeDataPaths": [
+      "test/secret-rules-structured.test.mjs",
+      "test/verification-plan.test.mjs"
+    ],
+    "exemptMixedPaths": [
+      "test/secret-rules-structured.test.mjs",
+      "test/verification-plan.test.mjs"
+    ],
     "exemptSkipPaths": [],
     "exemptIsolatedSchemaPaths": [],
     "maxIsolatedSchemaPerFile": 5
   },
   "budgets": {
     "slowCaseMs": 15000,
-    "t1MaxMs": 180000
+    "t1MaxMs": 120000
   },
   "retirement": {
     "archiveTag": "legacy-archived"
+  },
+  "release": {
+    "verifyCommand": "npm run build && npm run build:targets && npm run test:quick && node --import ./test/helpers/isolate-tiangong-home.mjs --test test/policy-drift.test.mjs && npm run build:release",
+    "maxLocalDeltaFiles": 3
   }
 }

@@ -18,6 +18,7 @@ import {
   getQuotaHotDbPath,
   listQuotaArchiveFiles,
   migrateLegacyQuotaStoreIfNeeded,
+  resolveQuotaSqliteSynchronousMode,
   rolloverColdQuotaCycles
 } from '../src/core/quota-store.mjs';
 import { mergeAndSaveQuotaSamples } from '../src/core/quota-sampler.mjs';
@@ -1011,6 +1012,48 @@ test('活跃时长燃尽与个人作息基线: 剔除休眠空档、跨端缺口
     assert.equal(hist.usageRhythm['alice@example.com::gemini'].dailyActiveHours, 9.6);
     assert.equal(hist.usageRhythm['::gemini'].observedDays, 14);
   } finally {
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('quota-store: SQLite synchronous 双保险门控仅在隔离双标志齐备且精确 OFF 时生效', () => {
+  const prevSync = process.env.TIANGONG_TEST_SQLITE_SYNC;
+  const prevPerDir = process.env.TIANGONG_HOME_PER_DATA_DIR;
+  const dataDir = mkdtempSync(join(tmpdir(), 'tg-quota-sync-'));
+  try {
+    delete process.env.TIANGONG_TEST_SQLITE_SYNC;
+    assert.equal(resolveQuotaSqliteSynchronousMode(), 'NORMAL', '默认必须为 NORMAL');
+
+    process.env.TIANGONG_TEST_SQLITE_SYNC = 'OFF';
+    delete process.env.TIANGONG_HOME_PER_DATA_DIR;
+    assert.equal(resolveQuotaSqliteSynchronousMode(), 'NORMAL', '缺隔离标志时禁止降级为 OFF');
+
+    process.env.TIANGONG_HOME_PER_DATA_DIR = '1';
+    for (const bad of ['off', '0', 'INVALID', '']) {
+      process.env.TIANGONG_TEST_SQLITE_SYNC = bad;
+      assert.equal(resolveQuotaSqliteSynchronousMode(), 'NORMAL', `非法值 ${bad} 必须回落 NORMAL`);
+    }
+
+    process.env.TIANGONG_TEST_SQLITE_SYNC = 'OFF';
+    assert.equal(resolveQuotaSqliteSynchronousMode(), 'OFF', '测试隔离双标志齐备时应启用 OFF');
+
+    const now = Date.UTC(2026, 11, 21, 10, 0, 0);
+    mergeAndSaveQuotaSamples([{
+      id: 'sync@example.com::gemini-5h',
+      bucketId: 'gemini-5h',
+      group: 'Gemini Models',
+      window: '5h',
+      fraction: 0.8,
+      resetTimeMs: now + 5 * 3600_000,
+      atMs: now
+    }], { dataDir, accountEmail: 'sync@example.com', now });
+    assert.equal(existsSync(getQuotaHotDbPath({ dataDir })), true);
+    assert.equal(readQuotaHistory({ dataDir, rangeDays: 7, now: now + 1000 }).cycles.length, 1);
+  } finally {
+    if (prevSync === undefined) delete process.env.TIANGONG_TEST_SQLITE_SYNC;
+    else process.env.TIANGONG_TEST_SQLITE_SYNC = prevSync;
+    if (prevPerDir === undefined) delete process.env.TIANGONG_HOME_PER_DATA_DIR;
+    else process.env.TIANGONG_HOME_PER_DATA_DIR = prevPerDir;
     rmSync(dataDir, { recursive: true, force: true });
   }
 });

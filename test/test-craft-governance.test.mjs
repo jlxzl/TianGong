@@ -231,11 +231,50 @@ test('repo-hygiene-audit 精准捕获 5 类测试构造反模式并支持契约�
   writeFileSync(join(root, pureFastOnly), [
     "import test from 'node:test';",
     "test('a', () => 1 + 1);",
-    "test('b', () => 2 + 2);"
+    "test('b', () => { const pad = 'x'.repeat(65537); const pid = 777778; const len = 100; const ok = pad.length <= 70000 && pid <= 777779 && len < 65536; return ok; });"
+  ].join('\n'), 'utf8');
+
+  const realLoopHeavy = 'tests/loop-heavy.test.mjs';
+  writeFileSync(join(root, realLoopHeavy), [
+    "import test from 'node:test';",
+    "test('fast', () => 1 + 1);",
+    "test('big loop', () => { let s = 0; for (let i = 0; i < 50_000; i++) s += i; return s; });"
+  ].join('\n'), 'utf8');
+
+  const whileAndCountHeavy = 'tests/while-count-heavy.test.mjs';
+  writeFileSync(join(root, whileAndCountHeavy), [
+    "import test from 'node:test';",
+    "test('while loop', () => { let n = 0; while (n < 50_000) n++; return n; });"
+  ].join('\n'), 'utf8');
+
+  const multilineForHeavy = 'tests/multiline-for-heavy.test.mjs';
+  writeFileSync(join(root, multilineForHeavy), [
+    "import test from 'node:test';",
+    "test('multiline for', () => {",
+    '  for (',
+    '    let i = 0;',
+    '    i < 50_000;',
+    '    i++',
+    '  ) {}',
+    '});'
+  ].join('\n'), 'utf8');
+
+  const countParamHeavy = 'tests/count-param-heavy.test.mjs';
+  writeFileSync(join(root, countParamHeavy), [
+    "import test from 'node:test';",
+    "test('seed', () => { const cfg = { count: 50_000 }; return cfg; });"
+  ].join('\n'), 'utf8');
+
+  const csRepeatHeavy = 'tests/RepeatHeavyTests.cs';
+  writeFileSync(join(root, csRepeatHeavy), [
+    'using Xunit;',
+    'public class RepeatHeavyTests {',
+    '  [Fact] public void Seed() { var xs = System.Linq.Enumerable.Repeat(new Item(1, 2), 50_000); }',
+    '}'
   ].join('\n'), 'utf8');
 
   const report = auditWorkspaceHygiene(
-    [ordererPath, exemptOrderer, badTestPath, taggedBench, allowedMig, safeJsTest, vitestMts, jsSkipAndCommented, pureFastOnly],
+    [ordererPath, exemptOrderer, badTestPath, taggedBench, allowedMig, safeJsTest, vitestMts, jsSkipAndCommented, pureFastOnly, realLoopHeavy, whileAndCountHeavy, multilineForHeavy, countParamHeavy, csRepeatHeavy],
     { workspaceRoot: root, hasRemote: false }
   );
 
@@ -250,6 +289,12 @@ test('repo-hygiene-audit 精准捕获 5 类测试构造反模式并支持契约�
   assert.equal(byCode.get(`${badTestPath}:test_unconditional_skip`)?.severity, HYGIENE_SEVERITIES.WARN);
   assert.equal(byCode.get(`${jsSkipAndCommented}:test_unconditional_skip`)?.severity, HYGIENE_SEVERITIES.WARN);
   assert.equal(byCode.get(`${jsSkipAndCommented}:test_heavy_untagged`)?.severity, HYGIENE_SEVERITIES.WARN);
+  assert.equal(byCode.get(`${realLoopHeavy}:test_heavy_untagged`)?.severity, HYGIENE_SEVERITIES.WARN);
+  assert.equal(byCode.get(`${realLoopHeavy}:test_mixed_fast_slow`)?.severity, HYGIENE_SEVERITIES.WARN);
+  assert.equal(byCode.get(`${whileAndCountHeavy}:test_heavy_untagged`)?.severity, HYGIENE_SEVERITIES.WARN);
+  assert.equal(byCode.get(`${multilineForHeavy}:test_heavy_untagged`)?.severity, HYGIENE_SEVERITIES.WARN);
+  assert.equal(byCode.get(`${countParamHeavy}:test_heavy_untagged`)?.severity, HYGIENE_SEVERITIES.WARN);
+  assert.equal(byCode.get(`${csRepeatHeavy}:test_heavy_untagged`)?.severity, HYGIENE_SEVERITIES.WARN);
 
   assert.equal(byCode.has(`${taggedBench}:test_heavy_untagged`), false);
   assert.equal(byCode.has(`${allowedMig}:test_excessive_isolated_schema`), false);

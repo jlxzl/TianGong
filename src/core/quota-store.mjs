@@ -218,6 +218,12 @@ function initQuotaSchema(db, { includeTimeline = true } = {}) {
   ).run('schema_version', String(QUOTA_STORE_SCHEMA_VERSION));
 }
 
+export function resolveQuotaSqliteSynchronousMode() {
+  return process.env.TIANGONG_HOME_PER_DATA_DIR === '1' && process.env.TIANGONG_TEST_SQLITE_SYNC === 'OFF'
+    ? 'OFF'
+    : 'NORMAL';
+}
+
 function openWritableDb(dbPath, { journalMode = 'WAL', includeTimeline = true } = {}) {
   mkdirSync(dirname(dbPath), { recursive: true });
   const isNew = !existsSync(dbPath);
@@ -229,7 +235,7 @@ function openWritableDb(dbPath, { journalMode = 'WAL', includeTimeline = true } 
       db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
     }
     db.exec(`PRAGMA journal_mode = ${journalMode};`);
-    db.exec('PRAGMA synchronous = NORMAL;');
+    db.exec(`PRAGMA synchronous = ${resolveQuotaSqliteSynchronousMode()};`);
     db.exec('PRAGMA temp_store = MEMORY;');
     db.exec('PRAGMA cache_size = -4000;');
     if (journalMode === 'WAL') {

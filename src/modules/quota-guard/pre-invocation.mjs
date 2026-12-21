@@ -47,6 +47,7 @@ import { evaluateRelayPreInvocation } from './relay-guard.mjs';
 import { findInactiveBlueprintForMonitor } from './blueprint-guard.mjs';
 import { evaluateOnDemandConfigInject } from './on-demand-inject.mjs';
 import { evaluateMemoryDeliveryPreInvocation } from './memory-delivery.mjs';
+import { evaluateTestCraftPreInvocation, sealWorkspaceTestReceipts } from './test-craft-guard.mjs';
 
 export function handlePreInvocation(payload, ctx) {
   const effectiveCtx = resolveEffectiveHookCtx(payload, ctx);
@@ -56,6 +57,9 @@ export function handlePreInvocation(payload, ctx) {
 
   const conversationId = String(payload.conversationId || '');
   const lastUserInput = String(payload.lastUserInput || '');
+
+  // 惰性封存上一轮或后台刚结束的测试通过回执（无在途记录时 <1ms 空返，确保后续注入看到最新回执）
+  sealWorkspaceTestReceipts(payload, effectiveCtx);
 
   let cachedHierarchy = null;
   const getHierarchy = () => {
@@ -601,6 +605,11 @@ export function handlePreInvocation(payload, ctx) {
       const driftResult = evaluateSwarmPlanDriftReminder(payload, effectiveCtx, { getHierarchy });
       if (Array.isArray(driftResult?.injectSteps)) {
         injectSteps.push(...driftResult.injectSteps);
+      }
+
+      const testCraftResult = evaluateTestCraftPreInvocation(payload, effectiveCtx, { getHierarchy });
+      if (Array.isArray(testCraftResult?.injectSteps)) {
+        injectSteps.push(...testCraftResult.injectSteps);
       }
     }
 

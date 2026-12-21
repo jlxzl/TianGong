@@ -18,7 +18,7 @@ export function readHistory(root = process.cwd()) {
     try {
       const row = JSON.parse(readFileSync(join(root, directory, name), 'utf8'));
       if (row.version === 1 && validMs(row.elapsedMs) && validMs(row.buildMs) &&
-          ['full', 'quick', 'related', 'first'].includes(row.mode) && row.files &&
+          ['full', 'quick', 'related', 'first', 't2'].includes(row.mode) && row.files &&
           Object.values(row.files).every(validMs) && Array.isArray(row.cases) &&
           row.cases.every(item => validMs(item.ms))) records.push(row);
     } catch { /* 不让残缺历史影响本轮选测。 */ }
@@ -37,18 +37,27 @@ export function saveProfile(row, root = process.cwd()) {
   }
 }
 
-// 近期三次通过记录的中位数。失败早退、缺样、一次异常抖动不能把长任务误判为短任务。
-export function estimates(history) {
-  const samples = new Map();
+// 近期三次通过记录的中位数。传 targetWorkers 时优先同并发档校准样本，防高并发旧记录或跨平台档位互相遮蔽。
+export function estimates(history, { targetWorkers = null, maxWorkers = 8 } = {}) {
+  const calibrated = new Map();
+  const fallback = new Map();
+  const hasTarget = Number.isSafeInteger(targetWorkers) && targetWorkers >= 1;
   for (const row of history) {
-    if (!row.success) continue;
+    if (!row.success || !row.files) continue;
+    const validWorkers = Number.isSafeInteger(row.workers) && row.workers >= 1;
+    const isCalibrated = validWorkers && (hasTarget ? row.workers === targetWorkers : row.workers <= maxWorkers);
+    const target = isCalibrated ? calibrated : fallback;
     for (const [file, ms] of Object.entries(row.files)) {
-      if (!samples.has(file)) samples.set(file, []);
-      const list = samples.get(file);
+      if (!target.has(file)) target.set(file, []);
+      const list = target.get(file);
       if (list.length < 3) list.push(ms);
     }
   }
-  return new Map([...samples].map(([file, list]) => [file, list.sort((a, b) => a - b)[Math.floor(list.length / 2)]]));
+  const merged = new Map();
+  const median = list => [...list].sort((a, b) => a - b)[Math.floor(list.length / 2)];
+  for (const [file, list] of fallback) merged.set(file, median(list));
+  for (const [file, list] of calibrated) merged.set(file, median(list));
+  return merged;
 }
 
 export function observeTests(stream, batch, profile) {
@@ -78,7 +87,7 @@ export function observeTests(stream, batch, profile) {
 export function report(history, limit = 10) {
   const [row, ...prior] = history;
   if (!row) return '暂无测试耗时记录。请先用 Node 24+ 运行测试（不附加自定义报告器）。';
-  const baseline = estimates(prior);
+  const baseline = estimates(prior, Number.isSafeInteger(row.workers) ? { targetWorkers: row.workers } : {});
   const files = Object.entries(row.files).sort((a, b) => b[1] - a[1]);
   const lines = [`[测试画像] ${row.mode} ${row.success ? '通过' : '失败'} · 总计 ${seconds(row.elapsedMs)}（含构建 ${seconds(row.buildMs)} 和启动）· 文件计时 ${files.length}/${row.count}`];
   if (files.length < row.count) lines.push('文件计时不完整，仅使用收到的 Node 事件。');
