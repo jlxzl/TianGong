@@ -8,7 +8,7 @@
  * 4. 下游投影联动：自动渲染 .tiangong/execution-board.md；多 Phase 工程蓝图自动联动初始化/推进 .tiangong/relay-state.json
  */
 
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { execFile, execFileSync } from 'node:child_process';
@@ -40,7 +40,8 @@ import {
   hasAcceptedSlice, hasLandedPhase, requiresMigration,
   isV2Blueprint,
   parseRequirementToken,
-  validateBlueprintGraphV2
+  validateBlueprintGraphV2,
+  validateSwarmOwnerName
 } from './blueprint-graph.mjs';
 import { applyDispatchPolicy, resolvePlannedTiers } from './engineering-policy.mjs';
 import { engineeringReport, validateReadingPlan } from './engineering-brief.mjs';
@@ -103,13 +104,151 @@ const VALID_ATTEMPT_MODES = new Set(['implement', 'freeze', 'review', 'repair', 
 const VALID_ATTEMPT_STATUS = new Set(['reserved', 'confirmed', 'unconfirmed_timeout', 'handed_back', 'retired', 'aborted']);
 const VALID_TIERS = new Set(['L1', 'L2']);
 const VALID_WORKSPACE_MODES = new Set(['inherit', 'share', 'branch']);
-const VALID_REVIEW_STRATEGIES = new Set(['single', 'dual']);
+const VALID_REVIEW_STRATEGIES = new Set(['single', 'dual', 'orthogonal']);
+const VALID_FINAL_AUDIT_SCOPES = new Set(['slice_and_phase', 'phase_only']);
 const VALID_VERIFY_MODES = new Set(['live', 'degraded', 'not_applicable']);
 
 const IGNORED_SCOPE_PREFIXES = REPO_PROCESS_FILE_REL_PATHS;
 
 const MAX_RECOMMENDED_FILES_PER_SLICE = 8;
+const MAX_RECOMMENDED_EXPANDED_FILES_PER_SLICE = 12;
 const MAX_RECOMMENDED_SLICES_PER_WAVE = 6;
+const DEFAULT_MAX_REPAIR_ROUNDS = 3;
+const EXPAND_SKIP_DIRS = new Set(['.git', 'node_modules', 'bin', 'obj', 'dist', 'build', '.vs', 'target', 'coverage', '.tiangong']);
+const COMPILE_ONLY_VERIFY_RE = /(?:^|&&\s*)(?:dotnet\s+build\b|tsc\b|(?:pnpm|npm|yarn|bun)\b[^\n&]*\b(?:typecheck|tsc|build(?::[\w-]+)?)\b|cargo\s+(?:check|build)\b|go\s+build\b|mvn\s+compile\b|gradle\s+compile\b)/i;
+const TEST_RUNNER_VERIFY_RE = /\b(?:test|tests|vitest|jest|pytest|mocha|ava|playwright|cypress|verify|spec|check-acceptance|nunit|xunit|mstest)\b|node\s+--test\b/i;
+
+function isCompileOnlyVerifyCmd(cmd) {
+  const clean = String(cmd || '').trim();
+  if (!clean) return false;
+  return COMPILE_ONLY_VERIFY_RE.test(clean) && !TEST_RUNNER_VERIFY_RE.test(clean);
+}
+
+function parseStrictInt(raw) {
+  if (typeof raw === 'number') return Number.isSafeInteger(raw) ? raw : NaN;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!/^-?\d+$/.test(trimmed)) return NaN;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) ? parsed : NaN;
+  }
+  return NaN;
+}
+
+function countExpandedScopeFiles(workspaceRoot, scopes, limit = 500) {
+  if (!workspaceRoot || !existsSync(workspaceRoot) || !Array.isArray(scopes) || !scopes.length) {
+    return { count: 0, capped: false };
+  }
+  const rootAbs = resolve(workspaceRoot);
+  let rootReal;
+  try {
+    rootReal = realpathSync(rootAbs);
+  } catch {
+    return { count: 0, capped: false };
+  }
+  const safeResolveInside = (rel) => {
+    const abs = rel ? resolve(rootAbs, rel) : rootAbs;
+    const relCheck = relative(rootAbs, abs);
+    if (relCheck.startsWith('..') || isAbsolute(relCheck)) return '';
+    return abs;
+  };
+  const hasNoSymlinkAncestor = (absPath) => {
+    const rel = relative(rootAbs, absPath);
+    if (rel.startsWith('..') || isAbsolute(rel)) return false;
+    if (rel) {
+      const parts = rel.split(/[\\/]+/).filter(Boolean);
+      let cur = rootAbs;
+      for (const part of parts) {
+        cur = join(cur, part);
+        try {
+          if (lstatSync(cur).isSymbolicLink()) return false;
+        } catch {
+          return false;
+        }
+      }
+    }
+    try {
+      const real = realpathSync(absPath);
+      const relReal = relative(rootReal, real);
+      return !relReal.startsWith('..') && !isAbsolute(relReal);
+    } catch {
+      return false;
+    }
+  };
+  const isPlainDir = (absPath) => {
+    if (!hasNoSymlinkAncestor(absPath)) return false;
+    try {
+      const st = lstatSync(absPath);
+      return st.isDirectory() && !st.isSymbolicLink();
+    } catch {
+      return false;
+    }
+  };
+  const hasWildcardOrDir = scopes.some(s => {
+    if (/[*?]/.test(s)) return true;
+    const abs = safeResolveInside(normalizeScopePath(s));
+    return Boolean(abs && isPlainDir(abs));
+  });
+  if (!hasWildcardOrDir) return { count: 0, capped: false };
+  const roots = new Set();
+  for (const raw of scopes) {
+    const norm = normalizeScopePath(raw);
+    if (!norm || norm === '.') { roots.add(''); continue; }
+    const wildcardIdx = norm.search(/[*?]/);
+    if (wildcardIdx === -1) {
+      roots.add(norm);
+    } else {
+      const before = norm.slice(0, wildcardIdx);
+      const slash = before.lastIndexOf('/');
+      const prefix = slash === -1 ? '' : before.slice(0, slash).replace(/\/+$/, '');
+      roots.add(prefix);
+    }
+  }
+  const matched = new Set();
+  let scanned = 0;
+  let capped = false;
+  const walk = (relDir) => {
+    if (capped) return;
+    const absDir = safeResolveInside(relDir);
+    if (!absDir || !isPlainDir(absDir)) return;
+    let entries;
+    try {
+      entries = readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (capped) return;
+      scanned += 1;
+      if (scanned > limit) { capped = true; return; }
+      if (ent.isSymbolicLink()) continue;
+      if (ent.isDirectory()) {
+        if (EXPAND_SKIP_DIRS.has(ent.name)) continue;
+        walk(relDir ? `${relDir}/${ent.name}` : ent.name);
+      } else if (ent.isFile()) {
+        const relPath = relDir ? `${relDir}/${ent.name}` : ent.name;
+        if (matchPathToScopes(relPath, scopes)) {
+          matched.add(relPath);
+          if (matched.size > MAX_RECOMMENDED_EXPANDED_FILES_PER_SLICE * 3) {
+            capped = true;
+            return;
+          }
+        }
+      }
+    }
+  };
+  for (const r of roots) {
+    if (capped) break;
+    const abs = safeResolveInside(r);
+    if (!abs || !existsSync(abs) || !hasNoSymlinkAncestor(abs)) continue;
+    let st;
+    try { st = lstatSync(abs); } catch { continue; }
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) walk(r);
+    else if (st.isFile() && r && matchPathToScopes(r, scopes)) matched.add(r);
+  }
+  return { count: matched.size, capped };
+}
 
 export function normalizeScopePath(rawPath) {
   let p = String(rawPath || '').trim().replace(/\\/g, '/');
@@ -418,6 +557,7 @@ function sanitizeSlice(raw, waveIdx, sliceIdx, version = 1) {
   const producesContracts = dedupeStrings(raw.producesContracts);
   const requires = dedupeStrings(raw.requires);
   const resources = dedupeStrings(raw.resources);
+  const verifyResources = dedupeStrings(raw.verifyResources);
   const dependenciesDeclared = raw.dependenciesDeclared !== undefined
     ? Boolean(raw.dependenciesDeclared)
     : (Array.isArray(raw.dependsOn) || Array.isArray(raw.requires));
@@ -428,6 +568,8 @@ function sanitizeSlice(raw, waveIdx, sliceIdx, version = 1) {
     producesContracts,
     requires,
     resources,
+    ...(verifyResources.length ? { verifyResources } : {}),
+    ...(raw.requireFinalAudit === true ? { requireFinalAudit: true } : {}),
     dependenciesDeclared,
     ...(raw.blockedReason ? { blockedReason: String(raw.blockedReason).trim().slice(0, 240) } : {}),
     ...(Number.isSafeInteger(Number(raw.readySince)) && Number(raw.readySince) > 0 ? { readySince: Number(raw.readySince) } : {})
@@ -486,11 +628,15 @@ function sanitizePhase(raw, idx, kind, version = 1) {
   // Review (审改 LOOP)
   const rr = stagesRaw.review && typeof stagesRaw.review === 'object' ? stagesRaw.review : {};
   const stratRaw = String(rr.strategy || 'single').trim().toLowerCase();
+  const auditScopeRaw = String(rr.finalAuditScope || '').trim().toLowerCase();
+  const maxRepairRaw = parseStrictInt(rr.maxRepairRounds);
   const review = {
     status: sanitizeStageStatus(rr.status, kind === 'research' ? 'skipped' : 'pending'),
     strategy: VALID_REVIEW_STRATEGIES.has(stratRaw) ? stratRaw : 'single',
     invariants: dedupeStrings(rr.invariants),
     requireCleanFinalAudit: Boolean(rr.requireCleanFinalAudit),
+    ...(VALID_FINAL_AUDIT_SCOPES.has(auditScopeRaw) && auditScopeRaw !== 'slice_and_phase' ? { finalAuditScope: auditScopeRaw } : {}),
+    ...(Number.isSafeInteger(maxRepairRaw) && maxRepairRaw >= 1 && maxRepairRaw <= 20 && maxRepairRaw !== DEFAULT_MAX_REPAIR_ROUNDS ? { maxRepairRounds: maxRepairRaw } : {}),
     rounds: Math.max(0, Math.floor(Number(rr.rounds || 0) || 0)),
     cleanZero: Boolean(rr.cleanZero),
     note: String(rr.note || '').trim()
@@ -596,6 +742,7 @@ function sanitizeRuntime(raw) {
         confirmedAt: Number(att.confirmedAt || 0) || 0,
         endedAt: Number(att.endedAt || 0) || 0,
         handoverReason: String(att.handoverReason || '').trim().slice(0, 240),
+        ...(att.designReviewNote ? { designReviewNote: String(att.designReviewNote).trim().slice(0, 240) } : {}),
         snapshotBefore: String(att.snapshotBefore || '').trim(),
         snapshotAfter: String(att.snapshotAfter || '').trim(),
         ...(att.needsReconciliation ? { needsReconciliation: true, reconciliationReason: String(att.reconciliationReason || '').slice(0, 240) } : {})
@@ -800,7 +947,9 @@ export function computeBlueprintHash(bp) {
             inputs: s.inputs || [],
             producesContracts: s.producesContracts || [],
             requires: s.requires || [],
-            resources: s.resources || []
+            resources: s.resources || [],
+            ...(s.verifyResources?.length ? { verifyResources: s.verifyResources } : {}),
+            ...(s.requireFinalAudit ? { requireFinalAudit: true } : {})
           } : {}),
           dependsOn: s.dependsOn,
           verifyCmd: s.verifyCmd
@@ -809,7 +958,9 @@ export function computeBlueprintHash(bp) {
       review: {
         strategy: p.stages?.review?.strategy,
         invariants: p.stages?.review?.invariants || [],
-        requireCleanFinalAudit: Boolean(p.stages?.review?.requireCleanFinalAudit)
+        requireCleanFinalAudit: Boolean(p.stages?.review?.requireCleanFinalAudit),
+        ...(p.stages?.review?.finalAuditScope && p.stages.review.finalAuditScope !== 'slice_and_phase' ? { finalAuditScope: p.stages.review.finalAuditScope } : {}),
+        ...(Number.isSafeInteger(p.stages?.review?.maxRepairRounds) && p.stages.review.maxRepairRounds !== DEFAULT_MAX_REPAIR_ROUNDS ? { maxRepairRounds: p.stages.review.maxRepairRounds } : {})
       },
       verify: {
         mode: p.stages?.verify?.mode,
@@ -833,7 +984,37 @@ export function computeBlueprintHash(bp) {
  * 4. 工程模式 5 段（Freeze/Build/Review/Verify/Land）完整性与非空验收检查
  * 5. 自动识别需要人工拍板的条件（需求歧义/未决问题/真机环境缺口）
  */
-export function validateBlueprint(rawBp, { preflight = false } = {}) {
+function inspectRawPhaseReviewConfigs(phases, rawPhases) {
+  const errors = [];
+  const warnings = [];
+  const validRawPhases = Array.isArray(rawPhases) ? rawPhases.filter((p) => p && typeof p === 'object') : [];
+  for (let pIdx = 0; pIdx < phases.length; pIdx += 1) {
+    const phase = phases[pIdx];
+    const rawRev = validRawPhases[pIdx]?.stages?.review;
+    if (!rawRev || typeof rawRev !== 'object') continue;
+    if (rawRev.strategy !== undefined && rawRev.strategy !== null && String(rawRev.strategy).trim() !== '') {
+      const sRaw = String(rawRev.strategy).trim().toLowerCase();
+      if (!VALID_REVIEW_STRATEGIES.has(sRaw)) {
+        warnings.push(`阶段 ${phase.id} 的 review.strategy "${String(rawRev.strategy).trim()}" 不被识别（合法值：single / dual / orthogonal），已回退 single`);
+      }
+    }
+    if (rawRev.finalAuditScope !== undefined && rawRev.finalAuditScope !== null && String(rawRev.finalAuditScope).trim() !== '') {
+      const aRaw = String(rawRev.finalAuditScope).trim().toLowerCase();
+      if (!VALID_FINAL_AUDIT_SCOPES.has(aRaw)) {
+        errors.push(`阶段 ${phase.id} 的 review.finalAuditScope 非法："${String(rawRev.finalAuditScope).trim()}"（合法值：slice_and_phase / phase_only）`);
+      }
+    }
+    if (rawRev.maxRepairRounds !== undefined && rawRev.maxRepairRounds !== null && rawRev.maxRepairRounds !== '') {
+      const mRaw = parseStrictInt(rawRev.maxRepairRounds);
+      if (!Number.isSafeInteger(mRaw) || mRaw < 1 || mRaw > 20) {
+        errors.push(`阶段 ${phase.id} 的 review.maxRepairRounds 须为 1–20 的整数（当前：${String(rawRev.maxRepairRounds)}）`);
+      }
+    }
+  }
+  return { errors, warnings };
+}
+
+export function validateBlueprint(rawBp, { preflight = false, rawSource = null } = {}) {
   if (rawBp && typeof rawBp === 'object' && !Array.isArray(rawBp) && rawBp.version !== undefined && rawBp.version !== null) {
     const vNum = Number(rawBp.version);
     if (!Number.isInteger(vNum) || !SUPPORTED_BLUEPRINT_VERSIONS.includes(vNum)) {
@@ -880,8 +1061,13 @@ export function validateBlueprint(rawBp, { preflight = false } = {}) {
   const phaseIdSet = new Set();
   const allSlicesById = new Map();
   const phaseOrder = new Map(bp.phases.map((p, i) => [p.id, i]));
+  const rawPhases = Array.isArray(rawSource?.phases) ? rawSource.phases : (Array.isArray(rawBp?.phases) ? rawBp.phases : []);
+  const rawReviewDiag = inspectRawPhaseReviewConfigs(bp.phases, rawPhases);
+  errors.push(...rawReviewDiag.errors);
+  warnings.push(...rawReviewDiag.warnings);
 
-  for (const phase of bp.phases) {
+  for (let pIdx = 0; pIdx < bp.phases.length; pIdx += 1) {
+    const phase = bp.phases[pIdx];
     if (phaseIdSet.has(phase.id)) {
       errors.push(`存在重复的阶段 ID：${phase.id}`);
     }
@@ -901,8 +1087,11 @@ export function validateBlueprint(rawBp, { preflight = false } = {}) {
       for (const slice of slices) {
         if (bp.orchestration && !v2) {
           const name = slice.owner.toLowerCase();
-          if (!name || owners.has(name) || /^(?:reviewer-\d+|final-\d+|visual-\d+|monitor|narrator)$/.test(name)) {
-            errors.push('同波实施者须唯一且不得与审查或系统角色重名：' + slice.id);
+          const ownerCheck = validateSwarmOwnerName(slice.owner, { orchestration: bp.orchestration });
+          if (!ownerCheck.ok || owners.has(name)) {
+            errors.push('同波实施者须唯一且符合命名规范：' + slice.id + (ownerCheck.error ? `（${ownerCheck.error}）` : ''));
+          } else if (ownerCheck.warning) {
+            warnings.push(`切片 ${slice.id} 的计划负责人 owner：${ownerCheck.warning}`);
           }
           owners.add(name);
         }
@@ -927,6 +1116,14 @@ export function validateBlueprint(rawBp, { preflight = false } = {}) {
           }
           if (slice.writeScopes.length > MAX_RECOMMENDED_FILES_PER_SLICE) {
             warnings.push(`阶段 ${phase.id} 切片 ${slice.id} 包含 ${slice.writeScopes.length} 条写入路径（建议拆分，避免单 worker 过载）`);
+          } else if (bp.workspaceRoot) {
+            const expanded = countExpandedScopeFiles(bp.workspaceRoot, slice.writeScopes);
+            if (expanded.count > MAX_RECOMMENDED_EXPANDED_FILES_PER_SLICE) {
+              warnings.push(`阶段 ${phase.id} 切片 ${slice.id} 的写范围实际覆盖 ${expanded.count}${expanded.capped ? '+' : ''} 个现有文件（超过建议上限 ${MAX_RECOMMENDED_EXPANDED_FILES_PER_SLICE}，建议按子域拆分为 4–8 文件的小切片以提升并行度与审查检出率）`);
+            }
+          }
+          if (slice.kind !== 'freeze' && slice.verifyCmd && isCompileOnlyVerifyCmd(slice.verifyCmd)) {
+            warnings.push(`阶段 ${phase.id} 切片 ${slice.id} 的 verifyCmd 仅执行编译/类型检查（无自动化测试）；高危业务/权限/状态机切片建议配套不变量单测或集成测试矩阵，避免过度依赖多轮静态人眼审查`);
           }
         }
         if (slice.writeScopes.length > 0) {
@@ -979,6 +1176,9 @@ export function validateBlueprint(rawBp, { preflight = false } = {}) {
       const rev = phase.stages.review;
       if (rev.status !== 'skipped' && rev.invariants.length === 0 && !rev.note) {
         errors.push(`阶段 ${phase.id} 的 review 段未声明必查不变量（invariants）或审查要点（note）`);
+      }
+      if (rev.status !== 'skipped' && rev.strategy === 'single' && (rev.requireCleanFinalAudit || totalSlices >= 3)) {
+        warnings.push(`阶段 ${phase.id} 含高风险终审要求或 ${totalSlices} 个切片但 review.strategy=single；建议设为 orthogonal（首轮 2–3 正交专家并行盲审）并配合 finalAuditScope: "phase_only"，一次挖全缺陷并避免每片重复终审`);
       }
 
       const ver = phase.stages.verify;
@@ -1581,7 +1781,7 @@ export function renderExecutionBoardMarkdown(bp) {
       }
       lines.push('');
     }
-    lines.push(`- **Review** ${formatStageTag(st.review.status)}：策略 \`${st.review.strategy}\`，已审 ${st.review.rounds} 轮，清零=${st.review.cleanZero ? '是' : '否'}${st.review.invariants.length ? `；必查不变量：${st.review.invariants.join('；')}` : ''}`);
+    lines.push(`- **Review** ${formatStageTag(st.review.status)}：策略 \`${st.review.strategy}\`${st.review.finalAuditScope === 'phase_only' ? '，终审作用域 `phase_only`' : ''}${Number.isSafeInteger(st.review.maxRepairRounds) ? `，返修熔断 ${st.review.maxRepairRounds} 轮` : ''}，已审 ${st.review.rounds} 轮，清零=${st.review.cleanZero ? '是' : '否'}${st.review.invariants.length ? `；必查不变量：${st.review.invariants.join('；')}` : ''}`);
     lines.push(`- **Verify** ${formatStageTag(st.verify.status)}：模式 \`${st.verify.mode}\`${st.verify.entryPoints.length ? `，入口：${st.verify.entryPoints.join('、')}` : ''}${st.verify.scenarios.length ? `，场景：${st.verify.scenarios.join('；')}` : ''}${st.verify.degradedReason ? `，降级说明：${st.verify.degradedReason}` : ''}${st.verify.evidence ? `，实证：${st.verify.evidence}` : ''}`);
     lines.push(`- **Land** ${formatStageTag(st.land.status)}：全量回归 \`${st.land.regressionCmd || '-'}\`${st.land.commitHash ? `，基线 \`${st.land.commitHash}\`` : ''}`);
     lines.push('');
@@ -1682,11 +1882,12 @@ export function initBlueprint(rawInput, {
       if (prev.relay.linked && readRelayState(getWorkspaceRelayStatePath(resolvedWorkspace))?.pendingHandoff) return ownerError();
       if (prev.orchestration && prev.status !== 'draft') {
         const previousHash = computeBlueprintHash(prev);
+        const rawReviewErrs = inspectRawPhaseReviewConfigs(base.phases, Array.isArray(rawInput?.phases) ? rawInput.phases : []).errors;
         if (base.openQuestions.join('\0') !== prev.openQuestions.join('\0')) return ownerError();
-        if (computeBlueprintHash(base) === previousHash) {
+        if (rawReviewErrs.length === 0 && computeBlueprintHash(base) === previousHash) {
           return { ok: true, status: prev.status, blueprint: prev, blueprintPath: targetPath,
             boardPath: syncExecutionBoardFile(prev), needsConfirmation: prev.status === 'needs_confirmation',
-            validation: validateBlueprint(prev), relayLinked: prev.relay.linked, resumed: true };
+            validation: validateBlueprint(prev, { rawSource: rawInput }), relayLinked: prev.relay.linked, resumed: true };
         }
         // 仅开工前允许同根追加验收锚点，不能借重新初始化降级、撤销审批或覆盖在途人员。
         const amended = { ...base, orchestration: base.orchestration || prev.orchestration,
@@ -1737,7 +1938,7 @@ export function initBlueprint(rawInput, {
         });
       }
     }
-    return initializeOwnedBlueprint(base, prev, write, { resolvedWorkspace, targetPath, conversationId, requireApproval, saveDraftOnError, dataDir, now });
+    return initializeOwnedBlueprint(base, prev, write, { resolvedWorkspace, targetPath, conversationId, requireApproval, saveDraftOnError, dataDir, now, rawInput });
   });
 }
 
@@ -1777,8 +1978,8 @@ function missingConversationError() {
   };
 }
 
-function initializeOwnedBlueprint(base, prevBp, write, { resolvedWorkspace, targetPath, conversationId, requireApproval, saveDraftOnError, dataDir, now }) {
-  const validation = validateBlueprint(base);
+function initializeOwnedBlueprint(base, prevBp, write, { resolvedWorkspace, targetPath, conversationId, requireApproval, saveDraftOnError, dataDir, now, rawInput = null }) {
+  const validation = validateBlueprint(base, { rawSource: rawInput });
   if (!validation.ok) {
     if (saveDraftOnError && base) {
       base.status = 'draft';
@@ -2005,7 +2206,7 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
         if (ev) Object.assign(ev, { verifyCmd: slice.verifyCmd, verifyAt: 0, verifyPassed: false, receiptRef: '', reviewers: [], outputDigest: '' });
         continue;
       }
-      if (!only(change, ['sliceId', 'requires', 'dependsOn', 'writeScopes', 'inputs', 'split']) || touched.has(change.sliceId)) return fail('修订字段错误或重复修订同一切片');
+      if (!only(change, ['sliceId', 'owner', 'requires', 'dependsOn', 'writeScopes', 'inputs', 'verifyResources', 'split']) || touched.has(change.sliceId)) return fail('修订字段错误或重复修订同一切片');
       const found = findBlueprintSlice(bp, change.sliceId);
       if (!found || found.slice.status !== 'pending' || found.slice.transfer || found.phase.checkpoint ||
           bp.runtime.attempts.some(a => a.sliceId === change.sliceId) || bp.runtime.sliceEvidence[change.sliceId] ||
@@ -2014,6 +2215,16 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
       touched.add(slice.id);
       const original = structuredClone(slice);
       const split = change.split;
+      if (Object.hasOwn(change, 'owner')) {
+        if (typeof change.owner !== 'string' || !change.owner.trim() || change.owner !== change.owner.trim()) return fail('owner 必须为非空字符串');
+        slice.owner = change.owner;
+      }
+      if (Object.hasOwn(change, 'verifyResources')) {
+        if (!strings(change.verifyResources)) return fail('verifyResources 必须为字符串数组');
+        const vr = dedupeStrings(change.verifyResources);
+        if (vr.length) slice.verifyResources = vr;
+        else delete slice.verifyResources;
+      }
       for (const key of ['requires', 'dependsOn']) if (Object.hasOwn(change, key)) {
         if (!strings(change[key])) return fail('依赖必须为字符串数组');
         slice[key] = dedupeStrings(change[key]);
@@ -2048,7 +2259,14 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
         }
         slice.writeScopes = slice.writeScopes.filter(s => !split.writeScopes.includes(s));
         if (!slice.writeScopes.length) return fail('原切片须保留写点和合流责任');
-        addition = sanitizeSlice({ ...split, resources: slice.resources, tier: slice.tier, workspaceMode: slice.workspaceMode }, 0, 0, 3);
+        addition = sanitizeSlice({
+          ...split,
+          resources: slice.resources,
+          ...(slice.verifyResources?.length ? { verifyResources: slice.verifyResources } : {}),
+          ...(slice.requireFinalAudit ? { requireFinalAudit: true } : {}),
+          tier: slice.tier,
+          workspaceMode: slice.workspaceMode
+        }, 0, 0, 3);
         if (!addition.inputs.length || checkWriteScopesConflict(addition.writeScopes, slice.writeScopes).length) return fail('拆分输入缺失或写范围重叠');
         touched.add(addition.id);
         slice.dependsOn = dedupeStrings([...slice.dependsOn, addition.id]);
@@ -2086,9 +2304,14 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
  */
 export function reassignBlueprintSlice({ workspaceRoot, blueprintPath, conversationId, sliceId, owner, reason, dataDir, appDataDir, now = Date.now() }) {
   const path = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
-  if (!path || !existsSync(path) || !/^[a-z][a-z0-9-]{1,47}$/i.test(owner || '') || !reason?.trim()) return ownerError();
+  const cleanOwner = String(owner || '').trim();
+  if (!path || !existsSync(path) || !cleanOwner || !reason?.trim()) return ownerError();
   const result = updateBlueprint(path, bp => {
     if (!bp?.orchestration || (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot)))) return null;
+    const ownerCheck = validateSwarmOwnerName(cleanOwner, { orchestration: bp.orchestration });
+    if (!ownerCheck.ok) {
+      return { blueprint: null, meta: { ok: false, code: 'INVALID_OWNER', message: `替补负责人 owner ${ownerCheck.error}` } };
+    }
     if (!conversationId) return { blueprint: null, meta: missingConversationError() };
     if (bp.paused || bp.status !== 'executing' || bp.activeConversationId !== conversationId ||
         computeBlueprintHash(bp) !== bp.approvalHash) return null;
@@ -2108,8 +2331,9 @@ export function reassignBlueprintSlice({ workspaceRoot, blueprintPath, conversat
       const otherActive = collectBlueprintGraph(bp).allSlices
         .map(x => x.slice)
         .filter(s => s.id !== slice.id && s.status === 'in_progress');
+      const cleanOwnerLower = cleanOwner.toLowerCase();
       const hasConflict = otherActive.some(other =>
-        other.owner === owner ||
+        String(other.owner || '').trim().toLowerCase() === cleanOwnerLower ||
         checkWriteScopesConflict(other.writeScopes, slice.writeScopes).length > 0 ||
         checkWriteScopesConflict(other.inputs || [], slice.writeScopes).length > 0 ||
         checkWriteScopesConflict(other.writeScopes, slice.inputs || []).length > 0 ||
@@ -2120,11 +2344,11 @@ export function reassignBlueprintSlice({ workspaceRoot, blueprintPath, conversat
       const slices = phase.stages.build.waves.flatMap(w => w.slices);
       if (slices.some(s => s !== slice && s.status === 'in_progress')) return null;
     }
-    const proof = confirmRetiredAuthor(bp, slice, owner, { dataDir, appDataDir });
+    const proof = confirmRetiredAuthor(bp, slice, cleanOwner, { dataDir, appDataDir });
     if (!proof) return null;
     const previous = bp.approvalHash;
     slice.transfer = { from: slice.owner, retired: proof.retired, before: proof.before, reason: redactCredentialText(reason).slice(0, 160) };
-    slice.owner = owner;
+    slice.owner = cleanOwner;
     if ((phase.checkpoint?.repairs || 0) >= proof.limit) {
       slice.tier = 'L1';
       if (slice.autoTier) slice.tierReason = '返修达到升级线';
@@ -2138,7 +2362,7 @@ export function reassignBlueprintSlice({ workspaceRoot, blueprintPath, conversat
     if (!isV2Blueprint(bp) && !transferBlueprintBaseline(bp, phase, previous, { dataDir, now })) return null;
     if (isV2Blueprint(bp)) {
       for (const item of bp.phases) transferBlueprintBaseline(bp, item, previous, { dataDir, now });
-      applyDownstreamInvalidation(bp, { changedSliceId: slice.id, reason: `切片交接至 ${owner}：${reason}`, now });
+      applyDownstreamInvalidation(bp, { changedSliceId: slice.id, reason: `切片交接至 ${cleanOwner}：${reason}`, now });
     }
     delete phase.checkpoint;
     bp.updatedAt = now;
@@ -2161,6 +2385,7 @@ export function grantSliceRepair({
   memberName = '',
   model = '',
   reason = '',
+  designReviewed = '',
   dataDir,
   appDataDir,
   now = Date.now()
@@ -2168,12 +2393,21 @@ export function grantSliceRepair({
   const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
   const cleanMember = String(memberName || '').trim();
   const cleanReason = String(reason || '').trim();
+  const cleanDesignReviewed = String(designReviewed || '').trim();
   if (!targetPath || !existsSync(targetPath) || !cleanMember || !cleanReason) {
     return { ok: false, code: 'INVALID_REPAIR_GRANT', message: '受控转修权须指定有效切片、目标工程师与客观缺陷理由。' };
   }
   const res = updateBlueprint(targetPath, (bp) => {
     if (!bp || !isV2Blueprint(bp)) {
       return { blueprint: null, meta: { ok: false, code: 'V2_REQUIRED', message: '受控审改转修权仅适用于 v2 工程蓝图。' } };
+    }
+    let memberWarning = '';
+    if (bp.orchestration) {
+      const memberCheck = validateSwarmOwnerName(cleanMember, { orchestration: bp.orchestration, allowReviewerNames: true });
+      if (!memberCheck.ok) {
+        return { blueprint: null, meta: { ok: false, code: 'INVALID_REPAIR_MEMBER', message: `受控修复成员名 ${memberCheck.error}` } };
+      }
+      memberWarning = memberCheck.warning || '';
     }
     if (bp.orchestration && workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot))) {
       return { blueprint: null, meta: ownerError() };
@@ -2199,6 +2433,25 @@ export function grantSliceRepair({
       !sliceAttempts.some(a => ['reserved', 'confirmed', 'unconfirmed_timeout'].includes(a.status));
     if (!['in_review', 'accepted', 'completed'].includes(slice.status) && !hasHandedBackInvalidated) {
       return { blueprint: null, meta: { ok: false, code: 'SLICE_NOT_HANDED_BACK', message: `切片 ${slice.id} 当前状态为 ${slice.status}，须先交回写权后才可授予修复权。` } };
+    }
+    // 返修熔断门禁：同切片累计有效返修达上限（默认 3 轮）禁止继续盲目叠补丁，须先回设计层收敛并显式传入 --design-reviewed
+    const priorRepairs = sliceAttempts.filter(a => a.mode === 'repair' && a.status !== 'aborted').length;
+    const repairLimit = Number.isSafeInteger(phase.stages?.review?.maxRepairRounds)
+      ? phase.stages.review.maxRepairRounds
+      : DEFAULT_MAX_REPAIR_ROUNDS;
+    if (priorRepairs >= repairLimit && cleanDesignReviewed.length < 8) {
+      return {
+        blueprint: null,
+        meta: {
+          ok: false,
+          code: 'REPAIR_CIRCUIT_BREAKER',
+          needsDecision: true,
+          sliceId: slice.id,
+          repairs: priorRepairs,
+          limit: repairLimit,
+          message: `切片 ${slice.id} 已累计返修 ${priorRepairs} 轮（触达熔断阈值 ${repairLimit} 轮），禁止继续盲目叠补丁。请先停下修补、回设计层冻结状态机与不变量规格（必要时拆分切片或请用户拍板）；完成设计收敛后，传 --design-reviewed "<至少 8 字架构/不变量收敛说明>" 方可继续授修。`
+        }
+      };
     }
     // 检查与冲突在途切片互斥（写写、读写、资源）
     const schedule = evaluateBlueprintSchedule(bp, { checkWriteScopesConflict });
@@ -2265,6 +2518,7 @@ export function grantSliceRepair({
       confirmedAt: handover?.targetIdentity ? now : 0,
       endedAt: 0,
       handoverReason: redactCredentialText(cleanReason).slice(0, 240),
+      ...(cleanDesignReviewed ? { designReviewNote: redactCredentialText(cleanDesignReviewed).slice(0, 240) } : {}),
       snapshotBefore: handover?.before || '',
       snapshotAfter: ''
     });
@@ -2285,7 +2539,7 @@ export function grantSliceRepair({
     bp.status = 'executing';
     const impact = applyDownstreamInvalidation(bp, { changedSliceId: slice.id, reason: `切片 ${slice.id} 触发受控缺陷修复：${cleanReason}`, now });
     bp.updatedAt = now;
-    return { blueprint: bp, meta: { ok: true, attemptId, sliceId: slice.id, phaseId: phase.id, impact } };
+    return { blueprint: bp, meta: { ok: true, attemptId, sliceId: slice.id, phaseId: phase.id, impact, ...(memberWarning ? { warning: memberWarning } : {}) } };
   });
 
   if (res.updated) refreshBlueprintExperience(res.blueprint, {dataDir, now});

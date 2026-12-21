@@ -103,7 +103,8 @@ const VALUE_FLAGS = new Set([
   'resource',
   'scope',
   'holder',
-  'contract'
+  'contract',
+  'design-reviewed'
 ]);
 
 const NON_EMPTY_VALUE_FLAGS = new Set([
@@ -118,7 +119,8 @@ const NON_EMPTY_VALUE_FLAGS = new Set([
   'base',
   'attempt',
   'resource',
-  'action'
+  'action',
+  'design-reviewed'
 ]);
 
 function parseBoolLiteral(rawVal) {
@@ -309,8 +311,9 @@ function printUsage() {
     '  check-acceptance --slice <ID>  只读核对待审切片的写入归属、复核、终审及机检，暂停期间也可用',
     '  revise --dry-run --file <JSON>  暂停后用 changes 中的 sliceId、verifyCmd 批量替换未验收切片的无效查询，应用前须根会话用户批准',
     '  --status <pending|in_progress|in_review|accepted|blocked|completed|skipped> 目标状态（v2/v3 编排切片开工由 swarm.add/invoke_subagent 自动预占，禁手工 --slice ... --status in_progress）',
-    '  --member / --owner <名字>   reassign / grant-repair 指定目标工程师',
+    '  --member / --owner <名字>   reassign / grant-repair 指定目标工程师（Swarm 限 1–24 字符）',
     '  --model <模型ID>            grant-repair 指定目标工程师模型档位',
+    '  --design-reviewed <说明>    grant-repair 触达返修熔断线（默认 3 轮）后，附 ≥8 字架构/不变量收敛说明才可续修',
     '  --attempt <ID> --identity <标识> confirm 确认派工回执/超时/撤销（孤儿无 attempt 在途切片可用 --slice <ID> --status aborted 核实回退）',
     '  --action <acquire|release> --resource <键> --holder <ID> resource 管理独占资源锁',
     '  --contract <ID>             invalidate 按契约 ID 失效下游证据',
@@ -423,10 +426,14 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         memberName: typeof flags.member === 'string' ? flags.member : (typeof flags.owner === 'string' ? flags.owner : ''),
         model: typeof flags.model === 'string' ? flags.model : '',
         reason: typeof flags.reason === 'string' ? flags.reason : '',
+        designReviewed: typeof flags['design-reviewed'] === 'string' ? flags['design-reviewed'] : '',
         dataDir,
         appDataDir
       });
-      return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, {
+      const exitCode = res.ok
+        ? CLI_EXIT_CODES.OK
+        : (res.code === 'REPAIR_CIRCUIT_BREAKER' ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.ERROR);
+      return emitBlueprintOutput({ command, ...res }, exitCode, {
         compact,
         textLines: [res.ok ? `已向 ${flags.member || flags.owner} 授予切片 ${res.sliceId} 受控修复权（${res.attemptId}）` : `! ${res.message || res.code}`],
         doneFields: { attemptId: res.attemptId || '', sliceId: res.sliceId || '', code: res.code || '' }
@@ -496,7 +503,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
     if (command === 'pause' || command === 'resume') {
       const res = setBlueprintPaused({ workspaceRoot, blueprintPath, conversationId, paused: command === 'pause', dataDir });
       return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR,
-        { compact, textLines: [res.ok ? (res.paused ? '暂停新派工（暂停期间自动静默看门狗 [stall] 提醒，复工请执行 resume）' : '恢复前请对账在途成员') : res.message] });
+        { compact, textLines: [res.ok ? (res.paused ? '暂停新派工（暂停期间自动静默看门狗 [stall] 与 schedule 定时轮询，复工请执行 resume）' : '恢复前请对账在途成员') : res.message] });
     }
     if (command === 'init') {
       const input = await readBlueprintInputFromFlags(flags);

@@ -6,8 +6,12 @@ import { detectCredentialLabel } from './privacy-redact.mjs';
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const hash = /^[a-f0-9]{64}$/;
 
-export function sliceNeedsFinal(phase, snapshot, checkpoint) {
+export function sliceNeedsFinal(phase, snapshot, checkpoint, slice = null) {
   const files = snapshot.scopedFiles || [];
+  if (slice?.requireFinalAudit === true) return true;
+  if (phase?.stages?.review?.finalAuditScope === 'phase_only') {
+    return Boolean(checkpoint?.repairs >= 2 || files.length > 35);
+  }
   return Boolean(phase.stages.review.requireCleanFinalAudit || checkpoint.repairs >= 2 || files.length > 35 ||
     files.reduce((n, f) => n + (snapshot.lineCounts?.[f] ?? 501), 0) > 500);
 }
@@ -21,7 +25,7 @@ function requirements(phase, slice) {
 export function reviewCandidate(bp, phase, slice, snapshot, checkpoint) {
   const detail = snapshot.review;
   if (bp.version !== 3 || !bp.orchestration || !detail?.complete || snapshot.isFullFallback ||
-      !snapshot.scopedFiles.length || sliceNeedsFinal(phase, snapshot, checkpoint) ||
+      !snapshot.scopedFiles.length || sliceNeedsFinal(phase, snapshot, checkpoint, slice) ||
       checkpoint.digest !== snapshot.scopedDigest || !bp.approvalHash) return null;
   const graph = collectBlueprintGraph(bp);
   const versions = [];
@@ -47,7 +51,9 @@ export function reviewCandidate(bp, phase, slice, snapshot, checkpoint) {
   }
   if ([...upstream].some(id => !graph.slicesById.has(id))) return null;
   const context = digest([detail.context, versions, bp.envCheck, phase.stages.freeze?.versionDigest,
-    phase.stages.review.note, phase.stages.verify?.mode, phase.stages.verify?.visualCheck]);
+    phase.stages.review.note, phase.stages.verify?.mode, phase.stages.verify?.visualCheck,
+    ...(phase.stages.review.finalAuditScope && phase.stages.review.finalAuditScope !== 'slice_and_phase' ? [phase.stages.review.finalAuditScope] : []),
+    ...(slice.requireFinalAudit ? ['slice_final'] : [])]);
   const files = Object.fromEntries(snapshot.scopedFiles.map(name => [digest(name), detail.versions[name]]));
   return { context, files, upstream };
 }
@@ -83,8 +89,9 @@ const preview = list => list.slice(0, 5).join('、') + (list.length > 5 ? `等 $
 export const REVIEW_GUIDANCE = '逐个 read_file 读完整文件；删除项在工程根目录逐个执行 git diff --no-ext-diff --no-textconv --no-renames HEAD -- 相对路径，须有完整补丁。若输出截断，签发前用 read_file 读全本步骤的 output.txt；遇 Partial read，按相同行区间和返回的 ByteOffset 续读至末尾。只读审查不编译、不运行脚本或测试，机检另由主规划执行。';
 
 export function describeReview(phase, slice, snapshot, checkpoint, plan) {
-  const final = checkpoint && sliceNeedsFinal(phase, snapshot, checkpoint);
+  const final = checkpoint && sliceNeedsFinal(phase, snapshot, checkpoint, slice);
   const stale = !snapshot.ok || !checkpoint || checkpoint.digest !== snapshot.scopedDigest;
+  const strategy = phase?.stages?.review?.strategy || 'single';
   const dependencies = [...(snapshot.review?.dependencies || []).map(displayName),
     ...requirements(phase, slice).map(req => {
       const [kind, id] = req.split(':');
@@ -92,6 +99,7 @@ export function describeReview(phase, slice, snapshot, checkpoint, plan) {
     })];
   const item = {
     phaseId: displayName(phase.id), sliceId: displayName(slice.id), mode: plan ? 'incremental' : 'full',
+    ...(strategy === 'orthogonal' ? { strategy } : {}),
     requireFinal: Boolean(final), ...(stale ? {} : { digest: checkpoint.digest }),
     deleted: (snapshot.deletedFiles || []).filter(f => snapshot.scopedFiles?.includes(f)).map(displayName),
     required: (plan?.required || snapshot.scopedFiles || []).map(displayName), dependencies,
@@ -99,7 +107,8 @@ export function describeReview(phase, slice, snapshot, checkpoint, plan) {
     ...(plan ? { evidence: plan.previous.receiptRef } : {})
   };
   const action = stale ? '重新交回并完整审查' : final ? '完整初审及全新独立终审' : plan ? '增量独立复核' : '完整独立审查';
-  const line = `- ${item.sliceId} ${action}：${preview(item.required) || '待核实范围'}` +
+  const orthogonalHint = !stale && strategy === 'orthogonal' ? '（建议并行派 2–3 名正交视角审查员首轮扫清）' : '';
+  const line = `- ${item.sliceId} ${action}${orthogonalHint}：${preview(item.required) || '待核实范围'}` +
     (dependencies.length ? `；核对依赖 ${preview(dependencies)}` : '') +
     (plan ? `；可复用已审 ${preview(item.reusable)}（${item.evidence.slice(0, 12)}）；新成员读回，主规划重跑机检` : '') +
     (item.deleted.length ? `；删除 ${item.deleted.length} 项须读完整差异` : '') +

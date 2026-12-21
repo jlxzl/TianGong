@@ -1256,14 +1256,15 @@ export function evaluateCoordinatorWriteLock(payload, args, ctx, { getHierarchy 
 }
 
 /**
- * 查找看门狗（monitor）所属根会话/工作区当前处于合规暂停态（paused）的工程蓝图，
- * 用于暂停等待人工决策期间静默 [stall] 提醒，避免空耗高上下文主规划额度。
+ * 查找看门狗（monitor）所属根会话/工作区当前处于非活跃态（paused / completed / abandoned / 已交棒 retired）的工程蓝图，
+ * 用于在暂停、收口或换棒后静默 [stall] 并阻断 schedule 周期轮询空转。
  */
-export function findPausedBlueprintForMonitor(payload, ctx, hierarchy) {
+export function findInactiveBlueprintForMonitor(payload, ctx, hierarchy) {
   if (!hierarchy?.self?.isMonitor) return null;
   const { dataDir, now } = ctx || {};
   const rootId = String(hierarchy.self?.rootConversationId || '').trim();
   if (!rootId) return null;
+  const binding = getBlueprintBinding(rootId, { dataDir, now });
   const wsHint = resolveWorkspaceHintFromPayload(payload);
   const bpPath = resolveBlueprintPath(rootId, {
     workspaceRoot: wsHint,
@@ -1272,15 +1273,43 @@ export function findPausedBlueprintForMonitor(payload, ctx, hierarchy) {
     dataDir,
     now
   });
-  if (!bpPath || !existsSync(bpPath)) return null;
+  if (!bpPath || !existsSync(bpPath)) {
+    return binding?.engineeringId
+      ? { bp: { id: binding.engineeringId }, reasonKind: 'retired' }
+      : null;
+  }
   const bp = readBlueprint(bpPath);
-  if (!bp || bp.kind !== 'engineering' || !bp.paused) return null;
-  if (['completed', 'abandoned', 'draft'].includes(bp.status)) return null;
-  const belongsToRoot =
-    bp.activeConversationId === rootId ||
-    (Array.isArray(bp.runtime?.previousRoots) && bp.runtime.previousRoots.includes(rootId));
-  if (!belongsToRoot) return null;
-  return bp;
+  if (!bp || bp.kind !== 'engineering') {
+    return binding?.engineeringId
+      ? { bp: { id: binding.engineeringId }, reasonKind: 'retired' }
+      : null;
+  }
+  const isCurrentRoot = bp.activeConversationId === rootId;
+  const isPreviousRoot = Array.isArray(bp.runtime?.previousRoots) && bp.runtime.previousRoots.includes(rootId);
+  // 若该根曾绑定其他工程蓝图且工作区已被新蓝图覆盖，原根已彻底退役
+  if (binding?.engineeringId && binding.engineeringId !== bp.id && !isCurrentRoot) {
+    return { bp: { id: binding.engineeringId }, reasonKind: 'retired' };
+  }
+  if (!isCurrentRoot && !isPreviousRoot) return null;
+  if (bp.status === 'completed' || bp.status === 'abandoned') {
+    return { bp, reasonKind: bp.status };
+  }
+  if (!isCurrentRoot && isPreviousRoot) {
+    return { bp, reasonKind: 'retired' };
+  }
+  if (bp.paused && bp.status !== 'draft') {
+    return { bp, reasonKind: 'paused' };
+  }
+  return null;
+}
+
+/**
+ * 查找看门狗（monitor）所属根会话/工作区当前处于合规暂停态（paused）的工程蓝图，
+ * 用于暂停等待人工决策期间静默 [stall] 提醒，避免空耗高上下文主规划额度。
+ */
+export function findPausedBlueprintForMonitor(payload, ctx, hierarchy) {
+  const found = findInactiveBlueprintForMonitor(payload, ctx, hierarchy);
+  return found?.reasonKind === 'paused' ? found.bp : null;
 }
 
 /**

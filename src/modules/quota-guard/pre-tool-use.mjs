@@ -32,7 +32,7 @@ import { readingForMember } from '../../core/engineering-brief.mjs';
 import { engineeringToolRestriction, currentEngineering } from './engineering-ownership.mjs';
 import { REVIEW_GUIDANCE } from '../../core/engineering-review.mjs';
 import { inspectBlueprintDelivery } from '../../core/blueprint.mjs';
-import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock, evaluateWorkflowBlueprintGate, findPausedBlueprintForMonitor, isDelegateHeader } from './blueprint-guard.mjs';
+import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock, evaluateWorkflowBlueprintGate, findInactiveBlueprintForMonitor, isDelegateHeader } from './blueprint-guard.mjs';
 import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
 import { evaluateRelayPreToolSpawnGate } from './relay-guard.mjs';
 import { evaluateRepoHygieneCommitGate } from './repo-hygiene-guard.mjs';
@@ -736,6 +736,7 @@ function attachSliceContext(tool, base, { claims, shared, plan, review }) {
       共享只读: sharedList.slice(0, 5),
       上游: slice.dependsOn,
       ...(Array.isArray(slice.resources) && slice.resources.length > 0 ? { 独占资源: slice.resources.slice(0, 4) } : {}),
+      ...(Array.isArray(slice.verifyResources) && slice.verifyResources.length > 0 ? { 构测互斥: slice.verifyResources.slice(0, 4) } : {}),
       验收入口: slice.verifyCmd
     };
     const reading = plan && readingForMember(plan, slice.id);
@@ -804,6 +805,40 @@ function handlePreToolUseGates(payload, effectiveCtx) {
     return handleRunWorkflow(payload, args, effectiveCtx);
   }
 
+  if (toolName === 'schedule') {
+    const { dataDir, appDataDir, now } = effectiveCtx;
+    const conversationId = String(payload.conversationId || '');
+    if (conversationId) {
+      const hierarchy = getConversationHierarchy(conversationId, {
+        appDataDir,
+        resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
+      });
+      const inactive = findInactiveBlueprintForMonitor(payload, effectiveCtx, hierarchy);
+      if (inactive) {
+        const isPaused = inactive.reasonKind === 'paused';
+        const stateLabel = isPaused ? '已合规暂停（paused）' : inactive.reasonKind === 'retired' ? '已交棒至新会话' : `已收口（${inactive.reasonKind}）`;
+        const rule = isPaused ? 'monitor_paused_schedule_suppress' : 'monitor_inactive_schedule_suppress';
+        const reason = [
+          `【天工看门狗休眠保护】当前工程蓝图（${inactive.bp.id}）${stateLabel}，禁止看门狗继续注册 schedule 定时轮询。`,
+          isPaused
+            ? '请取消已有周期定时器并直接结束本轮进入休眠，等待蓝图 resume 复工后由主规划重新唤醒。'
+            : '请取消已有周期定时器并直接结束本轮静默休眠，不再轮询或唤醒旧会话。'
+        ].join('\n');
+        appendEvent({
+          ts: now,
+          event: 'PreToolUse',
+          rule,
+          action: 'deny',
+          conversationId,
+          target: `schedule(${inactive.bp.id}:${inactive.reasonKind})`,
+          reason: `蓝图 ${inactive.bp.id} ${stateLabel}，已阻断 monitor 续定 schedule 轮询防止空转`
+        }, { dataDir });
+        return { decision: 'deny', reason };
+      }
+    }
+    return {};
+  }
+
   if (toolName === 'post_message') {
     const msgText = [args.text, args.message, args.content, args.Text, args.Message, args.Content]
       .find((v) => typeof v === 'string' && v.trim()) || '';
@@ -815,20 +850,25 @@ function handlePreToolUseGates(payload, effectiveCtx) {
       appDataDir,
       resolveCustomSubagentNames: (ids) => getCustomSubagentTypes(ids, { dataDir, now })
     });
-    const pausedBp = findPausedBlueprintForMonitor(payload, effectiveCtx, hierarchy);
-    if (!pausedBp) return {};
+    const inactive = findInactiveBlueprintForMonitor(payload, effectiveCtx, hierarchy);
+    if (!inactive) return {};
+    const isPaused = inactive.reasonKind === 'paused';
+    const stateLabel = isPaused ? '已由主规划者合规暂停（paused），正在等待用户人工决策' : inactive.reasonKind === 'retired' ? '已交棒至新会话' : `已收口（${inactive.reasonKind}）`;
+    const rule = isPaused ? 'monitor_paused_suppress' : 'monitor_inactive_suppress';
     const reason = [
-      `【天工暂停静默保护】当前工程蓝图（${pausedBp.id}）已由主规划者合规暂停（paused），正在等待用户人工决策。`,
-      '暂停期间无需向 @coordinator 发送 [stall] 提醒，避免重复唤醒高上下文主规划者；请静默等待蓝图 resume 复工或用户指令。'
+      `【天工暂停静默保护】当前工程蓝图（${inactive.bp.id}）${stateLabel}。`,
+      isPaused
+        ? '暂停期间无需向 @coordinator 发送 [stall] 提醒，避免重复唤醒高上下文主规划者；请静默等待蓝图 resume 复工或用户指令。'
+        : '旧会话已不再承担调度权，请勿发送 [stall] 唤醒，直接结束本轮静默休眠。'
     ].join('\n');
     appendEvent({
       ts: now,
       event: 'PreToolUse',
-      rule: 'monitor_paused_suppress',
+      rule,
       action: 'deny',
       conversationId,
-      target: `post_message([stall] -> ${pausedBp.id})`,
-      reason: `蓝图 ${pausedBp.id} 处于合规暂停态（paused），已静默拦截 monitor 的 [stall] 唤醒`
+      target: `post_message([stall] -> ${inactive.bp.id})`,
+      reason: `蓝图 ${inactive.bp.id} ${stateLabel}，已静默拦截 monitor 的 [stall] 唤醒`
     }, { dataDir });
     return { decision: 'deny', reason };
   }

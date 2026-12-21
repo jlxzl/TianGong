@@ -1535,7 +1535,7 @@ export function evaluateSliceEvidence({
   if (error) issues.push(error);
 
   const initial = reports.filter(r => !r.final);
-  const count = phase?.stages?.review?.strategy === 'dual' ? 2 : 1;
+  const count = ['dual', 'orthogonal'].includes(phase?.stages?.review?.strategy) ? 2 : 1;
   let initialVerified = initial.length >= count && coversFiles(initial, targetFiles);
   if (!initialVerified) {
     const fresh = reviewPlan && !requireFinal && initial.filter(r => r.first >= checkpoint.at &&
@@ -1714,7 +1714,8 @@ export function evaluateBlueprintEvidence({
 
   const initial = reports.filter(r => !r.final);
   const covers = list => snapshot.files.every(path => list.some(r => r.paths.includes(normPathKey(path))));
-  if (initial.length < (review.strategy === 'dual' ? 2 : 1) || !covers(initial)) return missing([...excluded.map(x => x.message), ...gaps, '独立审查覆盖或实际模型档位不足'].join('\n'));
+  const minInitial = ['dual', 'orthogonal'].includes(review.strategy) ? 2 : 1;
+  if (initial.length < minInitial || !covers(initial)) return missing([...excluded.map(x => x.message), ...gaps, '独立审查覆盖或实际模型档位不足'].join('\n'));
   const finalRequired = review.requireCleanFinalAudit || checkpoint.repairs >= 2 || snapshot.files.length > 35 || snapshot.lineCount > 500;
   const finals = reports.filter(r => r.final && r.first > Math.max(...initial.map(i => i.at)));
   if (finalRequired && !covers(finals)) return missing([...gaps, '需要清零后新建的独立终审，且须覆盖本次变更'].join('\n'));
@@ -1893,6 +1894,9 @@ function slicePlanVersion(bp, phase, slice) {
     bp.requirements.filter(r => r.sliceId === slice.id), phase.id, phase.requires, phase.stages.review.invariants,
     phase.stages.review.strategy, phase.stages.review.requireCleanFinalAudit, slice.id, slice.owner, slice.tier,
     slice.kind, slice.writeScopes, slice.inputs, slice.requires, slice.dependsOn, slice.producesContracts, slice.resources, slice.verifyCmd,
+    ...(slice.verifyResources?.length ? [slice.verifyResources] : []),
+    ...(slice.requireFinalAudit ? ['slice_final'] : []),
+    ...(phase.stages.review.finalAuditScope && phase.stages.review.finalAuditScope !== 'slice_and_phase' ? [phase.stages.review.finalAuditScope] : []),
     ...(bp.verification ? [bp.verification.filter(r => r.command === slice.verifyCmd)] : [])]);
 }
 
@@ -2059,7 +2063,7 @@ function checkpointReview(bp, phase, slice, snapshot, checkpoint, stored, roles,
     const blocked = bp.runtime.sliceEvidence[slice.id]?.repairAuthorized || [];
     const context = { members, allowedRoots, allowedRootHashes, roles, snapshot, workspaceRoot: bp.workspaceRoot, disallowedIds: new Set(blocked),
       disallowedNames: new Set(blocked.map(name => name.toLowerCase())) };
-    return verifiedPreviousReview(plan, context, phase.stages.review.strategy === 'dual' ? 2 : 1) ? previous : null;
+    return verifiedPreviousReview(plan, context, ['dual', 'orthogonal'].includes(phase.stages.review.strategy) ? 2 : 1) ? previous : null;
   } catch { return null; }
 }
 
@@ -2159,7 +2163,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
       match,
       workspaceRoot: bp.workspaceRoot,
       reviewPlan,
-      requireFinal: sliceNeedsFinal(phase, snapshot, checkpoint)
+      requireFinal: sliceNeedsFinal(phase, snapshot, checkpoint, slice)
     });
     if (stage === 'preflight') {
       const { line, item } = describeReview(phase, slice, snapshot, checkpoint, reviewPlan);

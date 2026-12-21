@@ -7,8 +7,42 @@
  */
 
 export const VALID_REQUIREMENT_KINDS = Object.freeze(['contract', 'accepted', 'landed']);
+export const MAX_SWARM_OWNER_LENGTH = 24;
 const REQUIREMENT_RE = /^(contract|accepted|landed):([A-Za-z0-9._-]+)$/;
-const RESERVED_OWNER_RE = /^(?:coordinator|all|reviewer-\d+|final-\d+|visual-\d+|monitor(?:[-_]?\d+)?|narrator(?:[-_]?\d+)?)$/i;
+const RESERVED_OWNER_RE = /^(?:coordinator(?:[-_].*)?|all|(?:swarm[-_])?monitor(?:[-_]?\d+)?|(?:swarm[-_])?narrator(?:[-_]?\d+)?|(?:reviewer|final|visual|audit|recheck|verify)[-_]?\d+)$/i;
+const RESERVED_SYSTEM_ONLY_RE = /^(?:coordinator(?:[-_].*)?|all|(?:swarm[-_])?monitor(?:[-_]?\d+)?|(?:swarm[-_])?narrator(?:[-_]?\d+)?)$/i;
+const SWARM_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/i;
+const BUILD_RESOURCE_RE = /^(?:dotnet|pnpm|npm|yarn|bun|cargo|gradle|maven|mvn|go|pytest|tsc|vite|webpack|build|compile|test-build)[:/]/i;
+
+export function validateSwarmOwnerName(rawOwner, { orchestration = '', allowReviewerNames = false } = {}) {
+  const clean = String(rawOwner || '').trim();
+  const lower = clean.toLowerCase();
+  const reservedRe = allowReviewerNames ? RESERVED_SYSTEM_ONLY_RE : RESERVED_OWNER_RE;
+  if (!lower || reservedRe.test(lower)) {
+    return {
+      ok: false,
+      error: `非法或与系统/审查角色冲突：${clean || '(空)'}`,
+      warning: ''
+    };
+  }
+  if (orchestration === 'swarm' || orchestration === 'hybrid') {
+    if (clean.length > MAX_SWARM_OWNER_LENGTH || !SWARM_OWNER_RE.test(clean)) {
+      return {
+        ok: false,
+        error: `"${clean}" 不符合 AG 蜂群成员命名上限（须为 1–${MAX_SWARM_OWNER_LENGTH} 字符的 ASCII 字母/数字/连字符/下划线，且以字母或数字开头）`,
+        warning: ''
+      };
+    }
+    if (/[A-Z]/.test(clean)) {
+      return {
+        ok: true,
+        error: '',
+        warning: `成员名 "${clean}" 包含大写字母，AG 蜂群成员名要求全小写（建议改为 "${lower}" 以免宿主拒绝）`
+      };
+    }
+  }
+  return { ok: true, error: '', warning: '' };
+}
 
 export function isV2Blueprint(bp) {
   return Boolean(bp && typeof bp === 'object' && [2, 3].includes(Number(bp.version)));
@@ -268,9 +302,17 @@ export function validateBlueprintGraphV2(bp, { checkWriteScopesConflict }) {
       errors.push(`阶段 ${phaseId} 切片 ${slice.id} 未显式声明依赖（无上游时请显式写 dependsOn: [] 或 requires: []）`);
     }
     if (bp.orchestration) {
-      const ownerLower = String(slice.owner || '').trim().toLowerCase();
-      if (!ownerLower || RESERVED_OWNER_RE.test(ownerLower)) {
-        errors.push(`切片 ${slice.id} 的计划负责人 owner 非法或与系统/审查角色冲突：${slice.owner || '(空)'}`);
+      const ownerCheck = validateSwarmOwnerName(slice.owner, { orchestration: bp.orchestration });
+      if (!ownerCheck.ok) {
+        errors.push(`切片 ${slice.id} 的计划负责人 owner ${ownerCheck.error}`);
+      } else if (ownerCheck.warning) {
+        warnings.push(`切片 ${slice.id} 的计划负责人 owner：${ownerCheck.warning}`);
+      }
+    }
+    if (Array.isArray(slice.verifyResources) && slice.verifyResources.length > 0 && Array.isArray(slice.resources) && slice.resources.length > 0) {
+      const dupRes = slice.verifyResources.filter(r => slice.resources.includes(r));
+      if (dupRes.length > 0) {
+        warnings.push(`切片 ${slice.id} 将资源 ${dupRes.join('、')} 同时声明在 resources 与 verifyResources（编码期仍会被独占锁死，建议仅保留在 verifyResources）`);
       }
     }
     const depSet = new Set();
@@ -385,6 +427,16 @@ export function validateBlueprintGraphV2(bp, { checkWriteScopesConflict }) {
             if (!landedOrdered) {
               errors.push(`未声明共享写点：切片 ${a.slice.id}（${a.phaseId}）与 ${b.slice.id}（${b.phaseId}）存在跨阶段重叠写范围 ${detail}；请拆分为互斥写范围，或在后阶段显式依赖 landed:${a.phaseId} 待前阶段落地后再演进`);
             }
+          }
+        }
+
+        // 潜在并发且写范围/输入完全互斥的两切片：若在 resources 中共享构测类资源，提示迁移至 verifyResources 释放并行编码
+        if (!ordered && overlaps.length === 0 &&
+            checkWriteScopesConflict(a.slice.inputs || [], b.slice.writeScopes).length === 0 &&
+            checkWriteScopesConflict(a.slice.writeScopes, b.slice.inputs || []).length === 0) {
+          const sharedBuildRes = (a.slice.resources || []).filter(r => (b.slice.resources || []).includes(r) && BUILD_RESOURCE_RE.test(r));
+          if (sharedBuildRes.length > 0) {
+            warnings.push(`切片 ${a.slice.id} 与 ${b.slice.id} 写范围互斥却共享构测类资源 ${sharedBuildRes.join('、')}，会在编码阶段强行串行；建议移至 verifyResources 仅在构测窗口互斥`);
           }
         }
       }
@@ -724,6 +776,7 @@ export function evaluateBlueprintSchedule(bp, { checkWriteScopesConflict }) {
       writeScopes: slice.writeScopes || [],
       inputs: slice.inputs || [],
       resources: slice.resources || [],
+      verifyResources: slice.verifyResources || [],
       producesContracts: slice.producesContracts || [],
       verifyCmd: slice.verifyCmd || '',
       status: slice.status,

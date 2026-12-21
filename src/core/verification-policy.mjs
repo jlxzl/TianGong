@@ -78,9 +78,10 @@ export function verificationConflict(bp, pending, item, overlaps) {
     const spec = bp.verification?.find(r => r.command === cmd);
     if (!spec || !spec.isolated) return '后台验证范围未声明，仅继续只读工作';
     const bound = allSlices(bp).filter(s => s.verifyCmd === cmd);
-    const scopes = [...spec.reads, ...bound.flatMap(s => [...s.inputs, ...s.writeScopes])];
-    const resources = new Set([...spec.resources, ...bound.flatMap(s => s.resources)]);
-    if (cmd === item.verifyCmd || overlaps(scopes, item.writeScopes).length || item.resources.some(key => resources.has(key))) {
+    const scopes = [...spec.reads, ...bound.flatMap(s => [...(s.inputs || []), ...(s.writeScopes || [])])];
+    const resources = new Set([...spec.resources, ...bound.flatMap(s => [...(s.resources || []), ...(s.verifyResources || [])])]);
+    const itemResources = [...(item.resources || []), ...(item.verifyResources || [])];
+    if (cmd === item.verifyCmd || overlaps(scopes, item.writeScopes).length || itemResources.some(key => resources.has(key))) {
       return '后台验证占用同一范围或资源';
     }
   }

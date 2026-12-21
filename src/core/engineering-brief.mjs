@@ -131,6 +131,19 @@ export function engineeringReport(bp, schedule) {
   if (schedule.globalBlockReason) lines.push(schedule.globalBlockReason);
   else if (batch.length) lines.push(`全图就绪：${list(batch.map(s => `${s.id}[${s.phaseId}]→${s.owner}`), 6)}（建议同批，派工前复核写权）。`);
   if (inReview.length) lines.push(`待独立复核：${list(inReview.map(s => s.id))}`);
+  const attempts = Array.isArray(bp.runtime?.attempts) ? bp.runtime.attempts : [];
+  const repairAlerts = [];
+  for (const phase of bp.phases) {
+    const limit = Number.isSafeInteger(phase.stages?.review?.maxRepairRounds) ? phase.stages.review.maxRepairRounds : 3;
+    for (const s of phase.stages.build.waves.flatMap(w => w.slices)) {
+      if (s.status === 'accepted' || s.status === 'skipped' || s.status === 'in_progress') continue;
+      const count = attempts.filter(a => a && a.sliceId === s.id && a.mode === 'repair' && a.status !== 'aborted').length;
+      if (count >= limit) repairAlerts.push(`${s.id}(已返修${count}/${limit})`);
+    }
+  }
+  if (repairAlerts.length) {
+    lines.push(`返修熔断提醒：${list(repairAlerts, 4)} 须先回设计层冻结不变量，grant-repair 带 --design-reviewed（≥8字）方可继续授修。`);
+  }
   const triggers = [...new Set(blocked.flatMap(s => s.blockedBy.map(b => b.nextTrigger)).filter(Boolean))];
   if (triggers.length && !schedule.globalBlockReason) lines.push(`阻塞 ${blocked.length} 项，解锁：${list(triggers, 3)}`);
   if (suggestions.length) lines.push(`拆分建议 ${suggestions.length} 项（未授权）：${list(suggestions.map(s => s.id))}，详见 status。`);

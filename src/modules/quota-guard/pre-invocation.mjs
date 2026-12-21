@@ -43,7 +43,7 @@ import {
 } from './helpers.mjs';
 import { evaluateSwarmPlanDriftReminder } from './swarm-plan-drift.mjs';
 import { evaluateRelayPreInvocation } from './relay-guard.mjs';
-import { findPausedBlueprintForMonitor } from './blueprint-guard.mjs';
+import { findInactiveBlueprintForMonitor } from './blueprint-guard.mjs';
 import { evaluateOnDemandConfigInject } from './on-demand-inject.mjs';
 import { evaluateMemoryDeliveryPreInvocation } from './memory-delivery.mjs';
 
@@ -106,24 +106,31 @@ export function handlePreInvocation(payload, ctx) {
   const earlyInjectSteps = [];
   if (conversationId) {
     const monitorHierarchy = getHierarchy();
-    const pausedBp = findPausedBlueprintForMonitor(payload, effectiveCtx, monitorHierarchy);
-    if (pausedBp) {
-      const noticeKey = `${conversationId}::monitorBpPaused::${pausedBp.id}::${pausedBp.updatedAt || 0}`;
+    const inactive = findInactiveBlueprintForMonitor(payload, effectiveCtx, monitorHierarchy);
+    if (inactive) {
+      const { bp: targetBp, reasonKind } = inactive;
+      const isPaused = reasonKind === 'paused';
+      const noticeKey = `${conversationId}::monitorBpInactive::${reasonKind}::${targetBp.id}::${targetBp.updatedAt || 0}`;
       if (!hasStateKey(noticeKey, { dataDir, now })) {
-        markStateKey(noticeKey, { blueprintId: pausedBp.id, paused: true }, { dataDir, now });
+        markStateKey(noticeKey, { blueprintId: targetBp.id, reasonKind, paused: isPaused }, { dataDir, now });
+        const stateText = isPaused
+          ? `已由主规划者合规暂停（paused），正在等待用户人工决策；暂停期间勿发送 @coordinator [stall] 提醒，勿调用 schedule 续定轮询定时器，并取消已有周期定时器后直接结束本轮静默休眠，等待复工或用户指令。`
+          : reasonKind === 'retired'
+            ? `已交棒至新会话（旧根已退役）；请取消已有周期定时器，勿发送 [stall] 或调用 schedule，直接结束本轮静默休眠。`
+            : `已收口（${reasonKind}）；请取消已有周期定时器，勿发送 [stall] 或调用 schedule，直接结束本轮静默休眠。`;
         earlyInjectSteps.push({
           systemMessage: {
-            systemMessage: `【天工暂停静默提示】当前工程蓝图（${pausedBp.id}）已由主规划者合规暂停（paused），正在等待用户人工决策；暂停期间勿发送 @coordinator [stall] 提醒，静默等待复工或用户指令即可。`
+            systemMessage: `【天工暂停静默提示】当前工程蓝图（${targetBp.id}）${stateText}`
           }
         });
         appendEvent({
           ts: now,
           event: 'PreInvocation',
-          rule: 'monitor_paused_notice',
+          rule: isPaused ? 'monitor_paused_notice' : 'monitor_inactive_notice',
           action: 'inject',
           conversationId,
-          target: `monitor 暂停静默提示 (${pausedBp.id})`,
-          reason: `蓝图 ${pausedBp.id} 处于合规暂停态，已提示看门狗暂停期间免发 [stall]`
+          target: `monitor ${isPaused ? '暂停' : '休眠'}静默提示 (${targetBp.id})`,
+          reason: `蓝图 ${targetBp.id} 处于 ${reasonKind} 态，已提示看门狗取消定时轮询并静默休眠`
         }, { dataDir });
       }
     }
