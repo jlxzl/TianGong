@@ -1,5 +1,11 @@
 // 实时采样在图求值和计划锁之外完成。面板和 CLI 只读，只有当前根的 PreInvocation 可补确认。
-import { readLatestGeneration, readQuotaSamples } from './antigravity-db.mjs';
+import {
+  getSwarmChildren,
+  isReviewWorkerName,
+  isSwarmSystemRoleName,
+  readLatestGeneration,
+  readQuotaSamples
+} from './antigravity-db.mjs';
 import { getPluginDataDir, loadSettings } from './settings.mjs';
 import { resolveEffectiveSettings } from './project-policy.mjs';
 import { computeBlueprintHash, getBlueprintSchedule, matchPathToScopes } from './blueprint.mjs';
@@ -8,6 +14,80 @@ import { readEngineeringExperience } from './engineering-experience.mjs';
 import { observeEngineeringRecovery, readEngineeringRecovery } from './engineering-recovery.mjs';
 import { readingWindow } from './engineering-brief.mjs';
 import { dispatchBudget } from './engineering-policy.mjs';
+
+const WARM_WORKER_MAX_CTX_TOKENS = 200000;
+const WARM_WORKER_MAX_IDLE_MS = 45 * 60 * 1000;
+const WARM_WORKER_SCAN_CAP = 16;
+const NON_IMPL_WORKER_RE = /^(?:reviewer|final|visual|audit|recheck|verify|(?:light|l2)[-_]?review(?:er)?)(?:[-_]?\d+)?$/i;
+
+function readWarmIdleWorkers(bp, { appDataDir, now = Date.now() } = {}) {
+  if (!bp?.activeConversationId || !['swarm', 'hybrid'].includes(bp.orchestration)) return [];
+  try {
+    const swarm = getSwarmChildren(bp.activeConversationId, { appDataDir });
+    const attempts = Array.isArray(bp.runtime?.attempts) ? bp.runtime.attempts : [];
+    const activeAttemptOwners = new Set();
+    for (const att of attempts) {
+      if (!att || !['reserved', 'confirmed', 'unconfirmed_timeout'].includes(att.status)) continue;
+      if (att.memberName) activeAttemptOwners.add(String(att.memberName).trim().toLowerCase());
+      if (att.plannedOwner) activeAttemptOwners.add(String(att.plannedOwner).trim().toLowerCase());
+    }
+    const idleImpl = (swarm.activeWorkers || [])
+      .filter(w => !w.isRunning && !w.killed && w.agentName &&
+        !isSwarmSystemRoleName(w.agentName) &&
+        !isReviewWorkerName(w.agentName) &&
+        !NON_IMPL_WORKER_RE.test(w.agentName) &&
+        !activeAttemptOwners.has(w.agentName.toLowerCase()))
+      .slice(0, WARM_WORKER_SCAN_CAP);
+    if (!idleImpl.length) return [];
+
+    // 从蓝图历史交回记录反查每位空闲工程师最后承接的阶段、切片与写范围
+    const sliceById = new Map();
+    for (const p of (bp.phases || [])) {
+      for (const w of (p.stages?.build?.waves || [])) {
+        for (const s of (w.slices || [])) sliceById.set(s.id, { phaseId: p.id, slice: s });
+      }
+    }
+    const lastByOwner = new Map();
+    for (const att of attempts) {
+      if (!att || !['implement', 'freeze'].includes(att.mode) || att.status !== 'handed_back') continue;
+      const key = String(att.memberName || att.plannedOwner || '').trim().toLowerCase();
+      if (!key) continue;
+      const prev = lastByOwner.get(key);
+      const ts = Number(att.endedAt || att.confirmedAt || att.requestedAt || 0);
+      if (!prev || ts >= prev.ts) {
+        const meta = sliceById.get(att.sliceId);
+        lastByOwner.set(key, {
+          ts,
+          phaseId: att.phaseId || meta?.phaseId || '',
+          sliceId: att.sliceId || '',
+          writeScopes: Array.isArray(meta?.slice?.writeScopes) ? meta.slice.writeScopes : [],
+          model: String(att.model || '').trim().toLowerCase()
+        });
+      }
+    }
+
+    const warm = [];
+    for (const worker of idleImpl) {
+      if (worker.modifiedMs > 0 && now - worker.modifiedMs > WARM_WORKER_MAX_IDLE_MS) continue;
+      const gen = readLatestGeneration(worker.conversationId, { appDataDir });
+      const ctxTokens = Number(gen?.ctxTokens || 0);
+      if (!(ctxTokens > 0 && ctxTokens < WARM_WORKER_MAX_CTX_TOKENS)) continue;
+      const last = lastByOwner.get(worker.agentName.toLowerCase()) || null;
+      const model = String(gen?.normalizedModel || last?.model || '').trim().toLowerCase();
+      warm.push({
+        name: worker.agentName,
+        model,
+        ctxTokens,
+        lastPhaseId: last?.phaseId || '',
+        lastSliceId: last?.sliceId || '',
+        lastWriteScopes: last?.writeScopes || []
+      });
+    }
+    return warm;
+  } catch {
+    return [];
+  }
+}
 
 export function dispatchInputs(bp, ctx = {}) {
   if (bp?.kind !== 'engineering' || bp.version !== 3) return undefined;
@@ -22,7 +102,10 @@ export function dispatchInputs(bp, ctx = {}) {
       ? readLatestGeneration(bp.activeConversationId, { appDataDir })?.ctxTokens : null;
     const quota = Object.hasOwn(ctx,'quotaSnapshot') ? ctx.quotaSnapshot : qg.quota?.enabled ?
       readQuotaSamples({ dataDir, appDataDir, quotaSamplesPath, now, freshnessMinutes: qg.quota.freshnessMinutes, forProtection: true }) : null;
-    return { qg, tokens, quota, experience, now };
+    const warmWorkers = Array.isArray(ctx.warmWorkers)
+      ? ctx.warmWorkers
+      : readWarmIdleWorkers(bp, { appDataDir, now });
+    return { qg, tokens, quota, experience, warmWorkers, now };
   } catch { return undefined; }
 }
 

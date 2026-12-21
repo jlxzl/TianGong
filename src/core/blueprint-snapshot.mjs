@@ -360,6 +360,7 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
     const revisions = new Map();
     const deletedFiles = [];
     const lineCounts = new Map();
+    const fileBytes = new Map();
 
     for (const [name, required] of first.paths) {
       const filePath = join(root, name);
@@ -367,7 +368,9 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
       if (required && !before) throw new Error();
       if (!before) deletedFiles.push(name);
       stamps.set(filePath, stamp(before));
-      bytes += Number(before?.size || 0);
+      const sizeBytes = Number(before?.size || 0);
+      fileBytes.set(name, sizeBytes);
+      bytes += sizeBytes;
       if (bytes > MAX_BYTES || Date.now() > deadline) throw new Error();
       const info = before ? hashFile(filePath, before, buffer, deadline) : null;
       const content = info?.content ?? null;
@@ -445,6 +448,7 @@ export function captureScopedBlueprintSnapshot(workspaceRoot, {
       },
       unrelatedChangedFiles: first.unrelatedChanged,
       lineCounts: Object.fromEntries(lineCounts.entries()),
+      fileBytes: Object.fromEntries(fileBytes.entries()),
       isFullFallback: false
     };
   } catch {
@@ -470,13 +474,16 @@ export function captureBlueprintSnapshot(workspaceRoot, { environment = '', comm
     const revisions = [];
     const deletedFiles = [];
     const lineCounts = new Map();
+    const fileBytes = new Map();
     for (const [name, required] of first.paths) {
       const path = join(root, name);
       const before = assertManagedFile(root, path, { bigint: true });
       if (required && !before) throw new Error();
       if (!before) deletedFiles.push(name);
       stamps.set(path, stamp(before));
-      bytes += Number(before?.size || 0);
+      const sizeBytes = Number(before?.size || 0);
+      fileBytes.set(name, sizeBytes);
+      bytes += sizeBytes;
       if (bytes > MAX_BYTES || Date.now() > deadline) throw new Error();
       // 删除也要明确编码；暂存删除后同名重建时，索引删除和磁盘内容均不可丢。
       const info = before ? hashFile(path, before, buffer, deadline) : null;
@@ -500,7 +507,12 @@ export function captureBlueprintSnapshot(workspaceRoot, { environment = '', comm
       }
     }
     const versions = Object.fromEntries(first.paths.map(([name], i) => [name, revisions[i]]));
-    return { ok: true, head: first.head, baseHead: baseHead || first.head, digest: hash.digest('hex'), files: first.files, deletedFiles, versions, lineCounts: Object.fromEntries(lineCounts) };
+    return {
+      ok: true, head: first.head, baseHead: baseHead || first.head, digest: hash.digest('hex'),
+      files: first.files, deletedFiles, versions,
+      lineCounts: Object.fromEntries(lineCounts),
+      fileBytes: Object.fromEntries(fileBytes)
+    };
   } catch {
     // 不回传异常正文：Git、系统错误和路径都可能夹带敏感输入。
     return { ok: false, reason: '无法取得完整、稳定的 Git 工作树证据，请重新核验' };

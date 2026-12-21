@@ -236,12 +236,13 @@ test('models: 归一化、-tiered- 处理、3P 判定与思考强度校验', () 
 test('settings: 深度合并、边界消毒、坏 JSON 回退与无 BOM 原子保存', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tg-settings-'));
   try {
-    // 缺失文件返回默认值，并核对全部 6 个默认角色推荐模型
+    // 缺失文件返回默认值，并核对全部 7 个默认角色推荐模型
     const init = loadSettings({ dataDir: dir });
     assert.deepEqual(init, DEFAULT_SETTINGS);
     assert.deepEqual(init.modules.quotaGuard.modelRouting.roles, {
       l1Core: 'gemini-4-neon-xhigh',
       codeReviewer: 'gemini-4-neon-xhigh',
+      lightReviewer: 'gemini-helium-xhigh',
       visualReviewer: 'gemini-4-neon-xhigh',
       l2Worker: 'gemini-4-hydrogen-xhigh',
       fixer: 'gemini-4-hydrogen-xhigh',

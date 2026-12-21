@@ -114,6 +114,75 @@ export function dispatchBudget(bp, schedule, { qg, quota, tokens, now = Date.now
   return { limit, running, available, reasons, budget, throughput, quotaCap, finishId };
 }
 
+function scopeDirPrefix(scope) {
+  const parts = String(scope || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').split('/').filter(Boolean);
+  if (!parts.length) return '';
+  if (parts.length === 1) return parts[0].toLowerCase();
+  return `${parts[0]}/${parts[1]}`.toLowerCase();
+}
+
+function sharesScopeNeighborhood(scopesA, scopesB) {
+  if (!Array.isArray(scopesA) || !Array.isArray(scopesB) || !scopesA.length || !scopesB.length) return false;
+  const setA = new Set(scopesA.map(scopeDirPrefix).filter(Boolean));
+  return scopesB.some(s => setA.has(scopeDirPrefix(s)));
+}
+
+function computeWarmWorkerReuse(bp, schedule, inputs) {
+  const warmList = Array.isArray(inputs?.warmWorkers) ? inputs.warmWorkers : [];
+  if (!warmList.length || !Array.isArray(schedule?.batch) || !schedule.batch.length) {
+    return { direct: [], candidates: [] };
+  }
+  const roles = inputs?.qg?.modelRouting?.roles || {};
+  const busyOwners = new Set([
+    ...(schedule.inProgress || []).map(s => String(s.owner || '').trim().toLowerCase()),
+    ...(schedule.batch || []).map(s => String(s.owner || '').trim().toLowerCase())
+  ].filter(Boolean));
+  for (const att of (Array.isArray(bp?.runtime?.attempts) ? bp.runtime.attempts : [])) {
+    if (!att || !['reserved', 'confirmed', 'unconfirmed_timeout'].includes(att.status)) continue;
+    if (att.memberName) busyOwners.add(String(att.memberName).trim().toLowerCase());
+    if (att.plannedOwner) busyOwners.add(String(att.plannedOwner).trim().toLowerCase());
+  }
+  const warmByName = new Map(warmList.map(w => [String(w.name || '').trim().toLowerCase(), w]));
+  const direct = [];
+  const candidates = [];
+  const claimedWarm = new Set();
+
+  for (const item of schedule.batch) {
+    const ownerLower = String(item.owner || '').trim().toLowerCase();
+    const expectedModel = String(
+      item.tier === 'L1' ? roles.l1Core : (item.slice?.transfer ? roles.fixer : roles.l2Worker)
+    ).trim().toLowerCase();
+    const directHit = warmByName.get(ownerLower);
+    if (directHit && (!expectedModel || !directHit.model || directHit.model === expectedModel)) {
+      direct.push({
+        sliceId: item.id,
+        owner: directHit.name,
+        ctxTokens: directHit.ctxTokens
+      });
+      claimedWarm.add(ownerLower);
+      continue;
+    }
+    const candidate = warmList.find(w => {
+      const wLower = String(w.name || '').trim().toLowerCase();
+      if (!wLower || busyOwners.has(wLower) || claimedWarm.has(wLower)) return false;
+      if (w.lastPhaseId && w.lastPhaseId !== item.phaseId) return false;
+      if (expectedModel && w.model && w.model !== expectedModel) return false;
+      return sharesScopeNeighborhood(item.writeScopes, w.lastWriteScopes);
+    });
+    if (candidate) {
+      claimedWarm.add(String(candidate.name || '').trim().toLowerCase());
+      candidates.push({
+        sliceId: item.id,
+        plannedOwner: item.owner,
+        warmOwner: candidate.name,
+        ctxTokens: candidate.ctxTokens,
+        lastSliceId: candidate.lastSliceId || ''
+      });
+    }
+  }
+  return { direct, candidates };
+}
+
 export function applyDispatchPolicy(bp, schedule, inputs, checkWriteScopesConflict) {
   if (bp.kind !== 'engineering' || bp.version !== 3 || schedule.globalBlockReason || bp.paused) return;
   const capacity = dispatchBudget(bp, schedule, inputs);
@@ -160,7 +229,16 @@ export function applyDispatchPolicy(bp, schedule, inputs, checkWriteScopesConfli
     return h?.splitProjects >= 2 && h.successfulSplits >= 3;
   });
   if (learned.length) lines.push('同类拆分曾经通过验收，优先核对：' + learned.slice(0, 4).map(s => s.id).join('、') + '，仍须预演批准。');
+  const warmReuse = computeWarmWorkerReuse(bp, schedule, inputs);
+  if (warmReuse.direct.length) {
+    lines.push('热缓存直续（勿 kill 重开）：' + warmReuse.direct.slice(0, 4).map(d => `${d.sliceId}→${d.owner}(~${Math.round(d.ctxTokens / 1000)}K)`).join('、') + '。');
+  }
+  if (warmReuse.candidates.length) {
+    lines.push('热缓存复用建议（可选 reassign 减冷启动，审改仍独立）：' +
+      warmReuse.candidates.slice(0, 3).map(c => `${c.sliceId} 可复用同阶段空闲成员 ${c.warmOwner}(~${Math.round(c.ctxTokens / 1000)}K)`).join('、') + '。');
+  }
   schedule.policy = { ...capacity, lines, deferredForRecovery: deferred.map(d => d.id),
+    ...(warmReuse.direct.length || warmReuse.candidates.length ? { warmReuse } : {}),
     routing: schedule.batch.map(({id, tier, slice}) => ({ id, tier, automatic: !!slice.autoTier,
       reason: slice.autoTier ? slice.tierReason : '按批准档位' })) };
 }

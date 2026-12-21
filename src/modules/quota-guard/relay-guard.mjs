@@ -38,11 +38,12 @@ function isWindDownOrReviewWorkerName(workerName) {
   if (WIND_DOWN_EXTRA_ROLE_RE.test(name)) return true;
   const role = inferRoleMatchByName(name, {
     codeReviewer: 'review',
+    lightReviewer: 'light_review',
     visualReviewer: 'visual',
     fixer: 'fixer',
     l2Worker: 'l2'
   });
-  return Boolean(role && (role.roleKey === 'codeReviewer' || role.roleKey === 'visualReviewer' || role.roleKey === 'fixer'));
+  return Boolean(role && (role.roleKey === 'codeReviewer' || role.roleKey === 'lightReviewer' || role.roleKey === 'visualReviewer' || role.roleKey === 'fixer'));
 }
 
 function areAllWindDownOrReviewWorkers(args) {

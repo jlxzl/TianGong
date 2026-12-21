@@ -87,6 +87,10 @@ export function inferRoleMatchByName(workerName, roles) {
   if (/^visual(?:$|[-_\d])|(?:^|[-_])visual[-_]?review(?:er)?(?:$|[-_\d])/i.test(name)) {
     return roles.visualReviewer ? { roleKey: 'visualReviewer', roleLabel: '视觉审查员', model: roles.visualReviewer } : null;
   }
+  if (/^(?:light|l2)[-_]?review(?:er)?(?:$|[-_\d])/i.test(name)) {
+    const model = roles.lightReviewer || roles.codeReviewer;
+    return model ? { roleKey: 'lightReviewer', roleLabel: '轻量代码初审员', model } : null;
+  }
   if (isReviewWorkerName(name)) {
     return roles.codeReviewer ? { roleKey: 'codeReviewer', roleLabel: '代码审查员', model: roles.codeReviewer } : null;
   }
@@ -214,7 +218,7 @@ export function formatSwarmRoleTableText(settings) {
   const sw = qg.swarmWorkflow;
   return [
     '【天工实时配置表】工程编排模型分层（主规划者禁写业务代码，工程师按能力档位承接，勿硬编码）：',
-    `- L1攻坚: ${r.l1Core} | 独立代码复核: ${r.codeReviewer} | 独立视觉审查: ${r.visualReviewer}`,
+    `- L1攻坚: ${r.l1Core} | 核心/终审复核: ${r.codeReviewer}${r.lightReviewer ? ` | 轻量初审(L2/异构): ${r.lightReviewer}` : ''} | 独立视觉审查: ${r.visualReviewer}`,
     `- L2实施: ${r.l2Worker} | 替补接管(Fixer): ${r.fixer} | monitor: ${r.monitor}`,
     `- 独立审改清零: ${sw.autoReviewLoopEnabled ? '开启（清零退出·不限轮数·不自证）' : '关闭'} | 同根因升级L1上限: ${sw.escalationRetryLimit} 轮`
   ].join('\n');

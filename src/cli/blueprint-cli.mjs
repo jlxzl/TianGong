@@ -727,7 +727,14 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         const result = checkSliceDelivery(bp, found.phase, found.slice, 'preflight',
           { dataDir, appDataDir, now: Date.now(), match: matchPathToScopes });
         const review = result.review;
+        const shardLines = review?.sharded && Array.isArray(review.shards)
+          ? [
+            `建议分片派审（共 ${review.shards.length} 片，预估 ~${Math.round((review.totalEstTokens || 0) / 1000)}K tokens，并集覆盖 100% 即可签发）：`,
+            ...review.shards.map(s => `  [${s.id}] (${s.group}, ${s.fileCount} 文件, ~${Math.round((s.estTokens || 0) / 1000)}K): ${s.files.join(', ')}`)
+          ]
+          : [];
         const lines = review ? [result.summary, `当前快照：${review.digest}`, REVIEW_GUIDANCE,
+          ...shardLines,
           ...review.required.map(name => `${review.deleted.includes(name) ? '读删除补丁' : '必读'}：${name}`),
           ...(result.reusedFrom ? ['已重放主规划机检，原验收切片：' + result.reusedFrom] : result.verifyCmd ? [`${result.requiresCommandRevision ? '待修订的查询命令（不要重跑）' : '快照后主规划机检'}：${result.verifyCmd}`] : [])] : [];
         if (result.ok) lines.push('预检通过，尚未验收；实际放行时重新核实。');

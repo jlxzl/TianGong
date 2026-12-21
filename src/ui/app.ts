@@ -468,14 +468,15 @@ interface CapabilitiesSnapshot {
 }
 
 interface RoleDef {
-  key: 'l1Core' | 'codeReviewer' | 'visualReviewer' | 'l2Worker' | 'fixer' | 'monitor';
+  key: 'l1Core' | 'codeReviewer' | 'lightReviewer' | 'visualReviewer' | 'l2Worker' | 'fixer' | 'monitor';
   title: string;
   hint: string;
 }
 
 const ROLE_DEFS: RoleDef[] = [
   { key: 'l1Core', title: 'L1 攻坚工程师', hint: '复杂架构、核心契约与高难攻坚' },
-  { key: 'codeReviewer', title: '独立代码复核', hint: '独立只读审查或受控审改复核' },
+  { key: 'codeReviewer', title: '独立代码复核（核心/终审）', hint: 'L1 核心审查、阶段合流终审与高危独立复核' },
+  { key: 'lightReviewer', title: '独立代码初审（L2/异构）', hint: 'L2 切片初审与正交双审第二异构视角（终审仍锁核心复核）' },
   { key: 'visualReviewer', title: '独立视觉审查', hint: '多断点截图与控制台审查' },
   { key: 'l2Worker', title: 'L2 实施工程师', hint: '契约冻结后的独立切片实施' },
   { key: 'fixer', title: '替补接管（Fixer）', hint: '失联或反复不收敛时接替修复（实验验证前保留）' },
@@ -483,7 +484,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.6.0';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.7.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -499,6 +500,7 @@ const RULE_LABELS: Record<string, string> = {
   enforce_research_subagent_model: '只读子代理自动降档',
   override_subagent_flash: '接管子代理 flash 模型',
   cold_start_breaker: '首轮冷启动熔断',
+  child_context_compaction_guard: '子会话防爆压缩预警',
   quota_hard_wind_down: '主会话低配额强收尾',
   quota_swarm_soft_freeze: '多代理低配额只收不发',
   quota_child_brake: '子会话低配额紧急刹车',

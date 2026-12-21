@@ -36,7 +36,8 @@ const MCP_DEV_SERVER_TOOLS = Object.freeze([
 
 const ROLE_META = Object.freeze([
   { key: 'l1Core', label: 'L1 攻坚工程师' },
-  { key: 'codeReviewer', label: '独立代码复核' },
+  { key: 'codeReviewer', label: '独立代码复核（核心/终审）' },
+  { key: 'lightReviewer', label: '独立代码初审（L2/异构）' },
   { key: 'visualReviewer', label: '独立视觉审查' },
   { key: 'l2Worker', label: 'L2 实施工程师' },
   { key: 'fixer', label: '替补接管（Fixer）' },

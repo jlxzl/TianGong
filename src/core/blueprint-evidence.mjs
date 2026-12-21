@@ -29,7 +29,7 @@ import { checkDatabasePaths, requirePlainPath } from './secret-scan.mjs';
 import { getStateKey, markStateKey } from './state.mjs';
 import { loadSettings } from './settings.mjs';
 import { captureBlueprintSnapshot, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
-import { compareReview, describeReview, displayName, reviewCandidate, sliceNeedsFinal } from './engineering-review.mjs';
+import { buildAcceptedReviewRecord, compareReview, describeReview, displayName, planReviewShards, reviewCandidate, sliceNeedsFinal } from './engineering-review.mjs';
 import { reviewReadbacks, trackReviewRead, verificationReceipts } from './blueprint-review-reads.mjs';
 import {
   extractBatchSearchDiffEvidence,
@@ -1268,11 +1268,49 @@ function resolveMemberIdentityMatcher(members, root, previousRoots = []) {
   return { coordinator, allCoordinators, allowedRoots, allowedRootHashes, created, owns };
 }
 
-function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRootHashes, checkpoint, digestId, changedSet, disallowedIds, disallowedNames, roles, snapshot, workspaceRoot }) {
+function resolveSliceReviewPolicy(phase, slice, roles) {
+  const core = String(roles?.codeReviewer || '').trim().toLowerCase();
+  const light = String(roles?.lightReviewer || '').trim().toLowerCase();
+  const strategy = phase?.stages?.review?.strategy || 'single';
+  const isMulti = ['dual', 'orthogonal'].includes(strategy);
+  const isL1 = slice?.tier === 'L1';
+  const allowed = new Set();
+  if (core) allowed.add(core);
+  // L2 切片初审可直接由 lightReviewer 承接；L1 切片仅在双审/正交审查时允许 lightReviewer 担任第二异构视角，
+  // 且全部 L1 目标文件仍强制由 codeReviewer 完整覆盖，终审 100% 锁定 codeReviewer。
+  if (light && (!isL1 || isMulti)) allowed.add(light);
+  return {
+    allowedReviewModels: allowed,
+    requireCoreCoverage: isL1,
+    count: isMulti ? 2 : 1
+  };
+}
+
+function resolvePhaseReviewPolicy(phase, roles) {
+  const core = String(roles?.codeReviewer || '').trim().toLowerCase();
+  const light = String(roles?.lightReviewer || '').trim().toLowerCase();
+  const strategy = phase?.stages?.review?.strategy || 'single';
+  const isMulti = ['dual', 'orthogonal'].includes(strategy);
+  const allowed = new Set();
+  if (core) allowed.add(core);
+  if (light && isMulti) allowed.add(light);
+  return {
+    allowedReviewModels: allowed,
+    requireCoreCoverage: true,
+    count: isMulti ? 2 : 1
+  };
+}
+
+function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRootHashes, checkpoint, digestId, changedSet, disallowedIds, disallowedNames, roles, snapshot, workspaceRoot, allowedReviewModels = null }) {
   const rootSet = allowedRoots || new Set([root]);
   const rootHashSet = allowedRootHashes || new Set([digest(root)]);
   const changedKeySet = new Set([...changedSet].map(normPathKey));
   const deleted = new Set((snapshot.deletedFiles || []).map(normPathKey));
+  const coreModel = String(roles?.codeReviewer || '').trim().toLowerCase();
+  const lightModel = String(roles?.lightReviewer || '').trim().toLowerCase();
+  const allowedModelSet = allowedReviewModels instanceof Set && allowedReviewModels.size
+    ? new Set([...allowedReviewModels].map(x => String(x || '').trim().toLowerCase()).filter(Boolean))
+    : new Set(coreModel ? [coreModel] : []);
   const reports = [], excluded = [], gaps = [];
   for (const m of members) {
     if (rootHashSet.has(m.id) || !rootSet.has(m.parent) || !m.idle) continue;
@@ -1281,7 +1319,14 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
     const verdicts = current.filter(r => r.name === 'post_message' && typeof r.report === 'string' && r.report.startsWith('TG-REVIEW ' + digestId + ' '));
     // 仅对当前快照（digestId）实际发表过审查结论的成员执行只读与模型核验，避免跨切片受控转修过的旧 reviewer-N 污染无关切片
     if (!verdicts.length) continue;
-    if (m.models.length !== 1 || m.models[0] !== roles.codeReviewer) continue;
+    if (m.models.length !== 1) continue;
+    const memberModel = String(m.models[0] || '').trim().toLowerCase();
+    const isFinalMember = /^final-\d+$/.test(m.name) || verdicts.some(r => /^TG-FINAL(?:\r?\n|$)/m.test(r.report));
+    if (isFinalMember) {
+      if (!coreModel || memberModel !== coreModel) continue;
+    } else if (!allowedModelSet.has(memberModel)) {
+      continue;
+    }
     if (verdicts.some(r => !r.report.startsWith('TG-REVIEW ' + digestId + ' PASS 0/0/0\n') ||
         r.report.split('\n').slice(1).join('').trim().length < 10)) {
       return { reports: [], excluded, gaps, error: '独立审查尚未清零，请修复缺陷并在新快照由全新独立成员复核' };
@@ -1310,6 +1355,9 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
     reports.push({
       id: m.id,
       name: m.name,
+      model: m.models[0],
+      isCoreReviewer: Boolean(coreModel && memberModel === coreModel),
+      isLightReviewer: Boolean(lightModel && memberModel === lightModel && memberModel !== coreModel),
       final: /^final-\d+$/.test(m.name) || /^TG-FINAL(?:\r?\n|$)/m.test(report.report),
       first: m.first,
       at: report.at,
@@ -1403,18 +1451,35 @@ function coversFiles(reports, files) {
   return files.every(path => reports.some(r => r.paths.includes(normPathKey(path))));
 }
 
-// 旧的通过记录只负责定位回执。仍按本轮作者、修复授权、模型和根会话关系重放，
+// 旧的通过记录只负责定位回执。仍按本轮作者、修复授权、模型和根会话关系逐组重放，
 // 不把旧审查者计入新版本的人数，也不接纳旧验收以后补写的读回或结论。
-function verifiedPreviousReview(plan, context, count) {
-  const { previous, priorFiles } = plan;
-  const { reports, error } = collectVerifiedReviewReports({
-    ...context, checkpoint: previous.checkpoint, digestId: previous.checkpoint.digest,
-    changedSet: new Set(priorFiles), disallowedIds: new Set([...context.disallowedIds, ...previous.authors])
-  });
-  if (error || reports.length !== previous.reviewers.length || reports.some(r =>
-    !previous.reviewers.includes(r.id) || r.at > previous.acceptedAt)) return false;
-  const initial = reports.filter(r => !r.final);
-  return initial.length >= count && coversFiles(initial, priorFiles);
+function verifiedPreviousReview(plan, context, count, { allowedReviewModels = null, requireCoreCoverage = false } = {}) {
+  const groups = Array.isArray(plan.proofGroups) && plan.proofGroups.length
+    ? plan.proofGroups
+    : [{ proof: plan.previous, files: plan.priorFiles }];
+  const priorUniverse = new Set(Array.isArray(plan.priorFiles) && plan.priorFiles.length ? plan.priorFiles : []);
+  for (const group of groups) {
+    const proof = group?.proof;
+    const files = group?.files || [];
+    if (!proof || !files.length) return false;
+    // 历史分片并集审查中，某成员可能只负责当轮其他分片；重放历史证明时以当轮全量基线文件集判交集，
+    // 避免误将合法分片成员判入 excluded，随后仍严格校验 group.files 子集的完整覆盖与核心模型覆盖。
+    const replayUniverse = priorUniverse.size ? priorUniverse : new Set(files);
+    const { reports, error } = collectVerifiedReviewReports({
+      ...context,
+      checkpoint: proof.checkpoint,
+      digestId: proof.checkpoint.digest,
+      changedSet: replayUniverse,
+      disallowedIds: new Set([...context.disallowedIds, ...proof.authors]),
+      allowedReviewModels
+    });
+    if (error || reports.length !== proof.reviewers.length || reports.some(r =>
+      !proof.reviewers.includes(r.id) || r.at > proof.acceptedAt)) return false;
+    const initial = reports.filter(r => !r.final);
+    if (initial.length < count || !coversFiles(initial, files)) return false;
+    if (requireCoreCoverage && !coversFiles(initial.filter(r => r.isCoreReviewer), files)) return false;
+  }
+  return true;
 }
 
 /**
@@ -1492,6 +1557,7 @@ export function evaluateSliceEvidence({
     const addModel = (val) => { if (typeof val === 'string' && val.trim()) expectedModels.add(val.trim().toLowerCase()); };
     if (isRepairMember) {
       addModel(roles.codeReviewer);
+      addModel(roles.lightReviewer);
       addModel(roles.l1Core);
       addModel(roles.l2Worker);
       addModel(roles.fixer);
@@ -1530,27 +1596,41 @@ export function evaluateSliceEvidence({
   if (!checkpoint || checkpoint.digest !== digestId) return missing(`切片 ${slice.id} 需要在当前局部快照重新开始独立审查`);
 
   const disallowedIds = new Set([...authors, ...repairers, ...allowedRootHashes]);
+  const reviewPolicy = resolveSliceReviewPolicy(phase, slice, roles);
   const context = { members, root, allowedRoots, allowedRootHashes, disallowedIds, disallowedNames, roles, workspaceRoot, snapshot };
-  const { reports, error, excluded, gaps } = collectVerifiedReviewReports({ ...context, checkpoint, digestId, changedSet: new Set(targetFiles) });
+  const { reports, error, excluded, gaps } = collectVerifiedReviewReports({
+    ...context,
+    checkpoint,
+    digestId,
+    changedSet: new Set(targetFiles),
+    allowedReviewModels: reviewPolicy.allowedReviewModels
+  });
   if (error) issues.push(error);
 
   const initial = reports.filter(r => !r.final);
-  const count = ['dual', 'orthogonal'].includes(phase?.stages?.review?.strategy) ? 2 : 1;
-  let initialVerified = initial.length >= count && coversFiles(initial, targetFiles);
+  const count = reviewPolicy.count;
+  const coreCovers = (list, files) => !reviewPolicy.requireCoreCoverage || coversFiles(list.filter(r => r.isCoreReviewer), files);
+  const fullInitialVerified = initial.length >= count && coversFiles(initial, targetFiles) && coreCovers(initial, targetFiles);
+  let initialVerified = fullInitialVerified;
   if (!initialVerified) {
+    const priorReviewerIds = new Set([
+      ...(reviewPlan?.previous?.reviewers || []),
+      ...((reviewPlan?.proofGroups || []).flatMap(g => g?.proof?.reviewers || []))
+    ]);
     const fresh = reviewPlan && !requireFinal && initial.filter(r => r.first >= checkpoint.at &&
-      !reviewPlan.previous.reviewers.includes(r.id) && reviewPlan.required.some(path => r.paths.includes(normPathKey(path))));
+      !priorReviewerIds.has(r.id) && reviewPlan.required.some(path => r.paths.includes(normPathKey(path))));
     initialVerified = Boolean(fresh && fresh.length >= count && coversFiles(fresh, reviewPlan.required) &&
-      verifiedPreviousReview(reviewPlan, context, count));
+      coreCovers(fresh, reviewPlan.required) &&
+      verifiedPreviousReview(reviewPlan, context, count, reviewPolicy));
     if (!initialVerified) {
       issues.push(...excluded.map(x => x.message));
-      issues.push(`切片 ${slice.id} 缺少独立复核覆盖或复核成员身份不独立（改过代码或取得修复权者不得自证），缺证时须完整审查`);
+      issues.push(`切片 ${slice.id} 缺少独立复核覆盖或复核成员身份不独立（改过代码或取得修复权者不得自证${reviewPolicy.requireCoreCoverage ? '；L1 切片必经核心审查模型覆盖' : ''}），缺证时须完整审查`);
     }
   }
   const finals = reports.filter(r => r.final && initial.length >= count && r.first > Math.max(...initial.map(i => i.at)));
   const finalMissing = requireFinal && (!initialVerified || !coversFiles(finals, targetFiles));
   if (finalMissing) {
-    issues.push(`切片 ${slice.id} 需要初审清零后新建的独立终审（final-N），完整覆盖本片`);
+    issues.push(`切片 ${slice.id} 需要初审清零后新建的独立终审（final-N，须为核心审查模型），完整覆盖本片`);
   }
 
   // 验证切片机检命令（必须由当前或前代主规划在当前快照后真实执行完成，不采信作者或审改者自测替代）
@@ -1583,6 +1663,7 @@ export function evaluateSliceEvidence({
     })),
     repairers: [...repairers],
     reviewers: reports.map(r => r.id),
+    usedIncremental: Boolean(!fullInitialVerified && initialVerified),
     boardHistoryRead: reports.some(r => r.boardHistoryRead),
     independenceLevel: 'new_member_independent_review'
   };
@@ -1634,7 +1715,11 @@ export function evaluateBlueprintEvidence({
     }
   }
 
-  const allowedRepairModels = new Set([roles.codeReviewer, roles.l1Core, roles.l2Worker, roles.fixer].filter(Boolean));
+  const allowedRepairModels = new Set(
+    [roles.codeReviewer, roles.lightReviewer, roles.l1Core, roles.l2Worker, roles.fixer]
+      .filter(Boolean)
+      .map(m => String(m).trim().toLowerCase())
+  );
   for (const slice of slices) {
     const sliceAttempts = attempts.filter(a => a?.sliceId === slice.id);
     const owners = members.filter(m => owns(m, slice.owner, sliceAttempts));
@@ -1671,7 +1756,7 @@ export function evaluateBlueprintEvidence({
       if (matchedRepairMembers.length === 0) return missing('受控审改修复成员状态未确认：' + slice.id);
       for (const rm of matchedRepairMembers) {
         if (!rm.idle) return missing('受控审改修复成员状态未确认：' + slice.id);
-        if (rm.models.length !== 1 || !allowedRepairModels.has(rm.models[0])) {
+        if (rm.models.length !== 1 || !allowedRepairModels.has(String(rm.models[0] || '').trim().toLowerCase())) {
           return missing('受控审改修复成员模型档位不符：' + slice.id);
         }
         const rFiles = rm.receipts.filter(r => isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt));
@@ -1698,6 +1783,7 @@ export function evaluateBlueprintEvidence({
   const id = snapshot.digest;
   if (!checkpoint || checkpoint.digest !== id) return missing('需要在当前快照重新开始审查');
 
+  const phaseReviewPolicy = resolvePhaseReviewPolicy(phase, roles);
   const { reports, error, excluded, gaps } = collectVerifiedReviewReports({
     members, workspaceRoot,
     root,
@@ -1708,17 +1794,25 @@ export function evaluateBlueprintEvidence({
     changedSet: changed, snapshot,
     disallowedIds: new Set([...authors, ...allowedRootHashes]),
     disallowedNames,
-    roles
+    roles,
+    allowedReviewModels: phaseReviewPolicy.allowedReviewModels
   });
   if (error) return missing(error);
 
   const initial = reports.filter(r => !r.final);
   const covers = list => snapshot.files.every(path => list.some(r => r.paths.includes(normPathKey(path))));
-  const minInitial = ['dual', 'orthogonal'].includes(review.strategy) ? 2 : 1;
-  if (initial.length < minInitial || !covers(initial)) return missing([...excluded.map(x => x.message), ...gaps, '独立审查覆盖或实际模型档位不足'].join('\n'));
+  const minInitial = phaseReviewPolicy.count;
+  const phaseCoreCovers = covers(initial.filter(r => r.isCoreReviewer));
+  if (initial.length < minInitial || !covers(initial) || !phaseCoreCovers) {
+    const sharding = planReviewShards(snapshot.files, { fileBytes: snapshot.fileBytes, lineCounts: snapshot.lineCounts });
+    const shardTip = sharding.sharded
+      ? [`阶段变更体量较大（约 ${Math.round(sharding.totalEstTokens / 1000)}K tokens / ${sharding.totalFiles} 文件），建议拆分为 ${sharding.shards.length} 个分片并行派审（并集覆盖 100% 且全覆盖核心审查模型即可签发）`]
+      : [];
+    return missing([...excluded.map(x => x.message), ...gaps, ...shardTip, '独立审查覆盖或实际模型档位不足'].join('\n'));
+  }
   const finalRequired = review.requireCleanFinalAudit || checkpoint.repairs >= 2 || snapshot.files.length > 35 || snapshot.lineCount > 500;
   const finals = reports.filter(r => r.final && r.first > Math.max(...initial.map(i => i.at)));
-  if (finalRequired && !covers(finals)) return missing([...gaps, '需要清零后新建的独立终审，且须覆盖本次变更'].join('\n'));
+  if (finalRequired && !covers(finals)) return missing([...gaps, '需要清零后新建的独立终审（须为核心审查模型），且须覆盖本次变更'].join('\n'));
   if (stage !== 'review') {
     if (verify.visualCheck && !hasVisualEvidence(members, authors, reports, roles, checkpoint, root, allowedRoots)) {
       return missing('缺少独立视觉验收：需要浏览器拍摄、独立视觉成员读取同图及控制台核对回执');
@@ -2037,13 +2131,19 @@ export function verifyStoredDelivery(bp, { dataDir, now, phaseId, match, sliceId
 }
 
 function incrementalPlan(bp, phase, slice, snapshot, checkpoint, previous, options) {
-  if (!previous || !checkpoint || checkpoint.repairs !== 1 || !snapshot.ok) return null;
+  if (!previous || !checkpoint || !Number.isSafeInteger(checkpoint.repairs) ||
+      !Number.isSafeInteger(previous.checkpoint?.repairs) ||
+      checkpoint.repairs !== previous.checkpoint.repairs + 1 || !snapshot.ok) return null;
   try {
-    const candidate = reviewCandidate(bp, phase, slice, snapshot, checkpoint);
+    const candidate = reviewCandidate(bp, phase, slice, snapshot, checkpoint, previous);
     const plan = compareReview(candidate, previous, checkpoint, snapshot, bp, slice);
     if (!plan) return null;
     const excluded = new Set(bp.runtime.sliceEvidence[slice.id]?.repairAuthorized || []);
-    if (previous.reviewers.some(id => excluded.has(id))) return null;
+    const usedReviewers = new Set([
+      ...(previous.reviewers || []),
+      ...((plan.proofGroups || []).flatMap(g => g?.proof?.reviewers || []))
+    ]);
+    if ([...usedReviewers].some(id => excluded.has(id))) return null;
     if (candidate.upstream.size && !verifyStoredDelivery(bp, { ...options, sliceIds: candidate.upstream, forContract: true }).ok) return null;
     return plan;
   } catch { return null; }
@@ -2061,9 +2161,10 @@ function checkpointReview(bp, phase, slice, snapshot, checkpoint, stored, roles,
     const members = family.rows.map(row => readMember(row, getAntigravityRoot(options.appDataDir), bp.workspaceRoot));
     const { allowedRoots, allowedRootHashes } = resolveMemberIdentityMatcher(members, family.root, family.previousRoots);
     const blocked = bp.runtime.sliceEvidence[slice.id]?.repairAuthorized || [];
+    const reviewPolicy = resolveSliceReviewPolicy(phase, slice, roles);
     const context = { members, allowedRoots, allowedRootHashes, roles, snapshot, workspaceRoot: bp.workspaceRoot, disallowedIds: new Set(blocked),
       disallowedNames: new Set(blocked.map(name => name.toLowerCase())) };
-    return verifiedPreviousReview(plan, context, ['dual', 'orthogonal'].includes(phase.stages.review.strategy) ? 2 : 1) ? previous : null;
+    return verifiedPreviousReview(plan, context, reviewPolicy.count, reviewPolicy) ? previous : null;
   } catch { return null; }
 }
 
@@ -2076,7 +2177,7 @@ export function readIncrementalReview(bp, { dataDir, now = Date.now(), match } =
   for (const phase of bp.phases || []) {
     for (const slice of phase.stages.build.waves.flatMap(w => w.slices)) {
       if (slice.status !== 'in_review') continue;
-      let snapshot = { ok: false }, checkpoint, plan;
+      let snapshot = { ok: false }, checkpoint, plan, acceptedBaseline = null;
       try {
         roles ??= loadSettings({ dataDir }).modules.quotaGuard.modelRouting.roles;
         const stored = getStateKey(sliceEvidenceKey(bp, slice), options);
@@ -2086,9 +2187,10 @@ export function readIncrementalReview(bp, { dataDir, now = Date.now(), match } =
         if (base?.baseline && !ev?.invalidated && ev?.outputDigest === stored?.checkpoint?.digest) {
           checkpoint = stored?.checkpoint;
           plan = incrementalPlan(bp, phase, slice, snapshot, checkpoint, stored?.previousReview, options);
+          acceptedBaseline = plan?.previous || stored?.lastAcceptedBaseline || null;
         }
       } catch { /* 不能核实则不提示任何复用项。 */ }
-      const { line, item } = describeReview(phase, slice, snapshot, checkpoint, plan);
+      const { line, item } = describeReview(phase, slice, snapshot, checkpoint, plan, acceptedBaseline);
       lines.push(line);
       items.push(item);
     }
@@ -2118,12 +2220,28 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
     if (stage === 'checkpoint') {
       const prevCp = stored.checkpoint;
       const stamp = bp.verification?.some(r => r.command === slice.verifyCmd) ? verificationStamp(bp, roles) : '';
-      const nextCp = !forceRefresh && prevCp?.digest === snapshot.scopedDigest && (stored.verificationStamp || '') === stamp
+      const sameCp = !forceRefresh && prevCp?.digest === snapshot.scopedDigest && (stored.verificationStamp || '') === stamp;
+      const nextCp = sameCp
         ? prevCp
         : { digest: snapshot.scopedDigest, at: now, repairs: prevCp ? prevCp.repairs + 1 : 0 };
       const previousReview = !forceRefresh && phaseStored?.baseline && bp.version === 3
         ? checkpointReview(bp, phase, slice, snapshot, nextCp, stored, roles, { dataDir, appDataDir, now, match }) : null;
-      if (!markStateKey(key, { frozenAt, checkpoint: nextCp, previousReview, verificationStamp: stamp }, { dataDir, now })) {
+      // 独立保留最近一次已验收基线（即使本轮全量改动文件导致 reusable 为空、previousReview 为 null），
+      // 供 phase_only 区分“已验收后单步续修”与“连环未验收返修 ≥2 轮”。
+      const lastAcceptedBaseline = !forceRefresh && phaseStored?.baseline && bp.version === 3
+        ? (sameCp
+            ? (stored.lastAcceptedBaseline || null)
+            : (stored.acceptedReview &&
+               stored.receiptRef === stored.acceptedReview.receiptRef &&
+               stored.checkpoint?.digest === stored.acceptedReview.checkpoint?.digest
+                ? {
+                    checkpoint: stored.acceptedReview.checkpoint,
+                    acceptedAt: stored.acceptedReview.acceptedAt,
+                    receiptRef: stored.acceptedReview.receiptRef
+                  }
+                : null))
+        : null;
+      if (!markStateKey(key, { frozenAt, checkpoint: nextCp, previousReview, lastAcceptedBaseline, verificationStamp: stamp }, { dataDir, now })) {
         return missing('无法保存切片局部审查快照');
       }
       return {
@@ -2148,6 +2266,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
     const sliceEv = bp.runtime?.sliceEvidence?.[slice.id];
     const reviewPlan = phaseStored?.baseline && !sliceEv?.invalidated && sliceEv?.outputDigest === checkpoint.digest
       ? incrementalPlan(bp, phase, slice, snapshot, checkpoint, stored.previousReview, { dataDir, now, match }) : null;
+    const acceptedBaseline = reviewPlan?.previous || (!sliceEv?.invalidated ? stored.lastAcceptedBaseline : null) || null;
     const verification = verificationContext(bp, members, roles, stored, { dataDir, now, match }, [slice.verifyCmd]);
     const proof = evaluateSliceEvidence({
       verification, slice,
@@ -2163,10 +2282,10 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
       match,
       workspaceRoot: bp.workspaceRoot,
       reviewPlan,
-      requireFinal: sliceNeedsFinal(phase, snapshot, checkpoint, slice)
+      requireFinal: sliceNeedsFinal(phase, snapshot, checkpoint, slice, acceptedBaseline)
     });
     if (stage === 'preflight') {
-      const { line, item } = describeReview(phase, slice, snapshot, checkpoint, reviewPlan);
+      const { line, item } = describeReview(phase, slice, snapshot, checkpoint, reviewPlan, acceptedBaseline);
       const initialVerified = proof.ok || proof.initialVerified === true;
       const summary = initialVerified ? `切片 ${item.sliceId} 的独立复核已核实，无需重复派初审。` : line;
       return { ...(proof.ok ? { ok: true } : proof), review: { ...item, initialVerified }, summary, verifyCmd: slice.verifyCmd,
@@ -2176,11 +2295,17 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
     if (!proof.ok) return proof;
     proof.receiptRef = digest([bp.id, slice.id, proof.scopedDigest, proof.authors, proof.reviewers, slice.verifyCmd]);
     if (stage === 'accept' && bp.version === 3) {
-      const candidate = checkpoint.repairs === 0 && reviewCandidate(bp, phase, slice, snapshot, checkpoint);
-      const acceptedReview = candidate ? {
-        checkpoint, acceptedAt: now, receiptRef: proof.receiptRef, authors: proof.authors, reviewers: proof.reviewers,
-        context: candidate.context, files: candidate.files
-      } : null;
+      const candidate = reviewCandidate(bp, phase, slice, snapshot, checkpoint, acceptedBaseline);
+      const acceptedReview = candidate ? buildAcceptedReviewRecord({
+        checkpoint,
+        acceptedAt: now,
+        receiptRef: proof.receiptRef,
+        authors: proof.authors,
+        reviewers: proof.reviewers,
+        candidate,
+        reviewPlan: proof.usedIncremental ? reviewPlan : null,
+        scopedFiles: snapshot.scopedFiles
+      }) : null;
       const issued = verification.issued.get(slice.verifyCmd);
       const layered = snapshot.layeredVersions || snapshot.versions || {};
       const scopedVersions = Object.fromEntries((snapshot.scopedFiles || []).map(f => [f, layered[f]]));

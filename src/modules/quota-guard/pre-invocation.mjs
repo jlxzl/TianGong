@@ -16,6 +16,7 @@ import {
 import {
   getConversationHierarchy,
   isAutomationHookPayload,
+  isSwarmSystemRoleName,
   readLatestGeneration,
   readQuotaSamples
 } from '../../core/antigravity-db.mjs';
@@ -144,6 +145,44 @@ export function handlePreInvocation(payload, ctx) {
       earlyInjectSteps.push(ctx.prepareSystemMessage(late.reason));
       markStateKey(conversationId + '::lateWriteSeen::' + late.at, { seen: true }, effectiveCtx);
     }
+  }
+
+  // 非主会话（子代理 / Swarm 审查员 / 实施工程师）防爆 510K 自动压缩软预警：
+  // 零额外 read_file 进程开销，按 320K / 380K / 440K 三档去重提醒收口，阻断 4 次连续压缩清缓存。
+  try {
+    if (conversationId) {
+      const childHierarchy = getHierarchy();
+      const selfName = String(childHierarchy?.self?.agentName || '');
+      if (childHierarchy?.self?.isChild && !isSwarmSystemRoleName(selfName)) {
+        const childGen = readLatestGeneration(conversationId, { appDataDir });
+        const childCtx = Number(childGen?.ctxTokens || 0);
+        if (childCtx >= 320000) {
+          const tier = childCtx >= 440000 ? 440 : childCtx >= 380000 ? 380 : 320;
+          const warnKey = `${conversationId}::childCtxGuard::${tier}`;
+          if (!hasStateKey(warnKey, { dataDir, now })) {
+            markStateKey(warnKey, { ctxTokens: childCtx, tier, at: now }, { dataDir, now });
+            const ctxK = Math.round(childCtx / 1000);
+            const remainK = Math.max(0, 510 - ctxK);
+            earlyInjectSteps.push({
+              systemMessage: {
+                systemMessage: `【天工子会话防爆压缩预警】当前子会话上下文已达 ${ctxK}K tokens（距 510K 自动压缩仅剩约 ${remainK}K）。请立即停止继续批量 read_file 扩大上下文，优先基于已完整读回的源码收口汇报当前结论或分片结果（切勿撞自动压缩清空缓存并遗忘前文）。`
+              }
+            });
+            appendEvent({
+              ts: now,
+              event: 'PreInvocation',
+              rule: 'child_context_compaction_guard',
+              action: 'inject',
+              conversationId,
+              target: `${selfName || 'child'} (${ctxK}K ctx)`,
+              reason: `子会话上下文达 ${ctxK}K（档位 ≥${tier}K），已提醒停止批量读文件并优先收口防爆自动压缩`
+            }, { dataDir });
+          }
+        }
+      }
+    }
+  } catch {
+    // Fail-Open：子会话防爆压缩监测异常绝不阻断调用
   }
 
   // 规则 8：冷启动分治熔断/提醒闸（严格仅在 invocationNum === 0 且顶层主会话触发；子会话豁免防切模型/收口死锁）

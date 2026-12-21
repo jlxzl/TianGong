@@ -753,7 +753,7 @@ function attachSliceContext(tool, base, { claims, shared, plan, review }) {
   if (review && typeof args.brief === 'string') {
     if (args.brief.includes('【天工独立审查】')) return base;
     const final = /^\[readonly\]\s*\r?\nTG-TASK final\s/.test(args.brief) ? '终审另起一行写 TG-FINAL。' : '';
-    patch = { brief: args.brief + `\n【天工独立审查】${review}：${REVIEW_GUIDANCE} 用 post_message 回报，首行 TG-REVIEW <本次快照摘要> PASS 0/0/0 或 FAIL，次行起说明核对依据，未清零不得报通过。${final}` };
+    patch = { brief: args.brief + `\n【天工独立审查】${review}：${REVIEW_GUIDANCE} 若任务已分片，仅完整读回本分片清单并汇报（单员勿强吞全仓撞 510K 自动压缩，多独立成员并集覆盖 100% 即签发）。用 post_message 回报，首行 TG-REVIEW <本次快照摘要> PASS 0/0/0 或 FAIL，次行起说明核对依据，未清零不得报通过。${final}` };
   } else if (Array.isArray(args.tasks) && args.tasks.length) {
     // 无单独说明的 n 派工不拼接其他人的范围。字符串分片不能当成角色名。
     const tasks = args.tasks.map((task, i) => typeof task === 'string' ? annotate(task, claims[i], i) :

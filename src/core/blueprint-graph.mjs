@@ -9,7 +9,7 @@
 export const VALID_REQUIREMENT_KINDS = Object.freeze(['contract', 'accepted', 'landed']);
 export const MAX_SWARM_OWNER_LENGTH = 24;
 const REQUIREMENT_RE = /^(contract|accepted|landed):([A-Za-z0-9._-]+)$/;
-const RESERVED_OWNER_RE = /^(?:coordinator(?:[-_].*)?|all|(?:swarm[-_])?monitor(?:[-_]?\d+)?|(?:swarm[-_])?narrator(?:[-_]?\d+)?|(?:reviewer|final|visual|audit|recheck|verify)[-_]?\d+)$/i;
+const RESERVED_OWNER_RE = /^(?:coordinator(?:[-_].*)?|all|(?:swarm[-_])?monitor(?:[-_]?\d+)?|(?:swarm[-_])?narrator(?:[-_]?\d+)?|(?:reviewer|final|visual|audit|recheck|verify|(?:light|l2)[-_]?review(?:er)?)[-_]?\d+)$/i;
 const RESERVED_SYSTEM_ONLY_RE = /^(?:coordinator(?:[-_].*)?|all|(?:swarm[-_])?monitor(?:[-_]?\d+)?|(?:swarm[-_])?narrator(?:[-_]?\d+)?)$/i;
 const SWARM_OWNER_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/i;
 const BUILD_RESOURCE_RE = /^(?:dotnet|pnpm|npm|yarn|bun|cargo|gradle|maven|mvn|go|pytest|tsc|vite|webpack|build|compile|test-build)[:/]/i;

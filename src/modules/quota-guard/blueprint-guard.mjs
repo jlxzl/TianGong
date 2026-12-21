@@ -196,7 +196,7 @@ function hasFreshPendingDelegate(conversationId, { dataDir, now, hierarchy }) {
 }
 
 const hasScope = arg => arg && (arg.writeScopes != null || arg.WriteScopes != null || arg.files != null);
-const REVIEW_ONLY_NAME_RE = /^(?:reviewer|final|visual|audit|recheck|verify)[-_]?\d+$/i;
+const REVIEW_ONLY_NAME_RE = /^(?:reviewer|final|visual|audit|recheck|verify|(?:light|l2)[-_]?review(?:er)?)[-_]?\d+$/i;
 
 function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
   const { roles, requireExplicitSwarmModel } = ctx.settings.modules.quotaGuard.modelRouting;
@@ -239,14 +239,41 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
     const observer = isSwarmSystemRoleName(name);
     const matchedRepair = repairAttempts.find(att => att.memberName.toLowerCase() === name.toLowerCase());
     const role = /^\[readonly\]\s*\r?\nTG-TASK (review|final|visual|verify) ([\w.-]+)(?:\s|$)/.exec(args.brief || '');
-    if (role && !slices.some(s => s.id === role[2]) && !bp.phases.some(p => p.id === role[2])) return { error:'只读任务未绑定本工程的阶段或切片' };
+    const matchedSlice = role ? slices.find(s => s.id === role[2]) : null;
+    const matchedPhase = role ? bp.phases.find(p => p.id === role[2]) : null;
+    if (role && !matchedSlice && !matchedPhase) return { error:'只读任务未绑定本工程的阶段或切片' };
     if (!direct && !matchedRepair && (role || observer || REVIEW_ONLY_NAME_RE.test(name))) {
       if (members.length !== 1 || task != null || !readonlyHeader(args.brief) || hasScope(args) ||
           writerNames.has(name.toLowerCase())) {
         return { error: '独立审查和系统观察员须只读单派，brief 首行 [readonly]，不得含写范围或与任意作者/修复者重名。' };
       }
-      const expected = observer ? roles.monitor : (role?.[1] === 'visual' || /^visual[-_]?\d+$/i.test(name)) ? roles.visualReviewer : roles.codeReviewer;
-      if (!isSameNormalizedModel(model, expected)) return { error: `只读角色模型档位须为 ${expected}。` };
+      if (observer) {
+        if (!isSameNormalizedModel(model, roles.monitor)) return { error: `只读角色模型档位须为 ${roles.monitor}。` };
+        return { claims: [], review: '' };
+      }
+      if (role?.[1] === 'visual' || /^visual[-_]?\d+$/i.test(name)) {
+        if (!isSameNormalizedModel(model, roles.visualReviewer)) return { error: `只读角色模型档位须为 ${roles.visualReviewer}。` };
+        return { claims: [], review: '' };
+      }
+      // 终审（final）与只读核验（verify）保持严格锁定 core codeReviewer，零放宽基线
+      const lockCoreReviewer = role?.[1] === 'final' || role?.[1] === 'verify' || /^final[-_]?\d+$/i.test(name);
+      const allowedModels = [roles.codeReviewer].filter(Boolean);
+      if (!lockCoreReviewer && roles.lightReviewer) {
+        if (matchedSlice) {
+          const ownerPhase = bp.phases.find(p => p.stages?.build?.waves?.some(w => w.slices?.some(s => s.id === matchedSlice.id)));
+          const isMulti = ['dual', 'orthogonal'].includes(ownerPhase?.stages?.review?.strategy);
+          if (matchedSlice.tier !== 'L1' || isMulti) allowedModels.push(roles.lightReviewer);
+        } else if (matchedPhase) {
+          const isMulti = ['dual', 'orthogonal'].includes(matchedPhase?.stages?.review?.strategy);
+          if (isMulti) allowedModels.push(roles.lightReviewer);
+        } else if (/^(?:light|l2)[-_]?review/i.test(name)) {
+          allowedModels.push(roles.lightReviewer);
+        }
+      }
+      const uniqueAllowed = [...new Set(allowedModels)];
+      if (!uniqueAllowed.some(expected => isSameNormalizedModel(model, expected))) {
+        return { error: `只读角色模型档位须为 ${uniqueAllowed.join(' 或 ')}。` };
+      }
       return { claims: [], review: role && ['review', 'final'].includes(role[1]) ? role[2] : '' };
     }
     if (bp.orchestration !== 'hybrid' && bp.orchestration !== (direct ? 'subagent' : 'swarm')) {

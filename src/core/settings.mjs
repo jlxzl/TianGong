@@ -72,6 +72,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
         roles: {
           l1Core: 'gemini-4-neon-xhigh',
           codeReviewer: 'gemini-4-neon-xhigh',
+          lightReviewer: 'gemini-helium-xhigh',
           visualReviewer: 'gemini-4-neon-xhigh',
           l2Worker: 'gemini-4-hydrogen-xhigh',
           fixer: 'gemini-4-hydrogen-xhigh',
@@ -465,6 +466,7 @@ export function sanitizeSettings(raw, opts = {}) {
           roles: {
             l1Core: sanitizeRoleModel(roles.l1Core, dqg.modelRouting.roles.l1Core, catalogOpts),
             codeReviewer: sanitizeRoleModel(roles.codeReviewer, dqg.modelRouting.roles.codeReviewer, catalogOpts),
+            lightReviewer: sanitizeRoleModel(roles.lightReviewer, dqg.modelRouting.roles.lightReviewer, catalogOpts),
             visualReviewer: sanitizeRoleModel(roles.visualReviewer, dqg.modelRouting.roles.visualReviewer, catalogOpts),
             l2Worker: sanitizeRoleModel(roles.l2Worker, dqg.modelRouting.roles.l2Worker, catalogOpts),
             fixer: sanitizeRoleModel(roles.fixer, dqg.modelRouting.roles.fixer, catalogOpts),
