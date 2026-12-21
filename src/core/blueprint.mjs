@@ -23,9 +23,13 @@ import {
   checkBlueprintDelivery,
   checkSliceDelivery,
   confirmRetiredAuthor, hasRevisionApproval,
+  hasRepairHardStopApproval,
+  inspectBuildRepairEligibility,
+  resolveVerifiedRepairUnlocks,
   confirmSliceWriteHandover,
   inspectBlueprintRootIdle,
   inspectOrphanSliceUnclaimed,
+  inspectSliceStructuralBlockers,
   resolveAttemptHostIdentity,
   transferBlueprintBaseline
 } from './blueprint-evidence.mjs';
@@ -114,6 +118,10 @@ const MAX_RECOMMENDED_FILES_PER_SLICE = 8;
 const MAX_RECOMMENDED_EXPANDED_FILES_PER_SLICE = 12;
 const MAX_RECOMMENDED_SLICES_PER_WAVE = 6;
 const DEFAULT_MAX_REPAIR_ROUNDS = 3;
+const DEFAULT_HARD_REPAIR_ROUNDS = 5;
+const DEFAULT_TOTAL_REPAIR_HARD_LIMIT = 8;
+const VALID_REPAIR_KINDS = new Set(['review', 'build']);
+const VALID_CONVERGE_MODES = new Set(['', 'critical_only']);
 const EXPAND_SKIP_DIRS = new Set(['.git', 'node_modules', 'bin', 'obj', 'dist', 'build', '.vs', 'target', 'coverage', '.tiangong']);
 const COMPILE_ONLY_VERIFY_RE = /(?:^|&&\s*)(?:dotnet\s+build\b|tsc\b|(?:pnpm|npm|yarn|bun)\b[^\n&]*\b(?:typecheck|tsc|build(?::[\w-]+)?)\b|cargo\s+(?:check|build)\b|go\s+build\b|mvn\s+compile\b|gradle\s+compile\b)/i;
 const TEST_RUNNER_VERIFY_RE = /\b(?:test|tests|vitest|jest|pytest|mocha|ava|playwright|cypress|verify|spec|check-acceptance|nunit|xunit|mstest)\b|node\s+--test\b/i;
@@ -630,6 +638,7 @@ function sanitizePhase(raw, idx, kind, version = 1) {
   const stratRaw = String(rr.strategy || 'single').trim().toLowerCase();
   const auditScopeRaw = String(rr.finalAuditScope || '').trim().toLowerCase();
   const maxRepairRaw = parseStrictInt(rr.maxRepairRounds);
+  const hardRepairRaw = parseStrictInt(rr.hardRepairRounds);
   const review = {
     status: sanitizeStageStatus(rr.status, kind === 'research' ? 'skipped' : 'pending'),
     strategy: VALID_REVIEW_STRATEGIES.has(stratRaw) ? stratRaw : 'single',
@@ -637,6 +646,7 @@ function sanitizePhase(raw, idx, kind, version = 1) {
     requireCleanFinalAudit: Boolean(rr.requireCleanFinalAudit),
     ...(VALID_FINAL_AUDIT_SCOPES.has(auditScopeRaw) && auditScopeRaw !== 'slice_and_phase' ? { finalAuditScope: auditScopeRaw } : {}),
     ...(Number.isSafeInteger(maxRepairRaw) && maxRepairRaw >= 1 && maxRepairRaw <= 20 && maxRepairRaw !== DEFAULT_MAX_REPAIR_ROUNDS ? { maxRepairRounds: maxRepairRaw } : {}),
+    ...(Number.isSafeInteger(hardRepairRaw) && hardRepairRaw >= 2 && hardRepairRaw <= 30 && hardRepairRaw !== DEFAULT_HARD_REPAIR_ROUNDS ? { hardRepairRounds: hardRepairRaw } : {}),
     rounds: Math.max(0, Math.floor(Number(rr.rounds || 0) || 0)),
     cleanZero: Boolean(rr.cleanZero),
     note: String(rr.note || '').trim()
@@ -742,6 +752,7 @@ function sanitizeRuntime(raw) {
         confirmedAt: Number(att.confirmedAt || 0) || 0,
         endedAt: Number(att.endedAt || 0) || 0,
         handoverReason: String(att.handoverReason || '').trim().slice(0, 240),
+        ...(att.repairKind === 'build' ? { repairKind: 'build' } : {}),
         ...(att.designReviewNote ? { designReviewNote: String(att.designReviewNote).trim().slice(0, 240) } : {}),
         snapshotBefore: String(att.snapshotBefore || '').trim(),
         snapshotAfter: String(att.snapshotAfter || '').trim(),
@@ -786,6 +797,23 @@ function sanitizeRuntime(raw) {
         independenceLevel: String(ev.independenceLevel || '').trim(),
         receiptRef: String(ev.receiptRef || '').trim(),
         generation: Math.max(1, Math.floor(Number(ev.generation || 1) || 1)),
+        ...(Number.isSafeInteger(ev.extraRepairBudget) && ev.extraRepairBudget > 0 ? { extraRepairBudget: ev.extraRepairBudget } : {}),
+        ...(Array.isArray(ev.repairUnlockSignatures) && ev.repairUnlockSignatures.length ? { repairUnlockSignatures: dedupeStrings(ev.repairUnlockSignatures) } : {}),
+        ...(VALID_CONVERGE_MODES.has(String(ev.convergeMode || '')) && ev.convergeMode ? { convergeMode: String(ev.convergeMode) } : {}),
+        ...(ev.writeAck && typeof ev.writeAck === 'object' && /^[a-f0-9]{64}$/.test(ev.writeAck.signature || '') ? {
+          writeAck: {
+            signature: ev.writeAck.signature,
+            at: Number(ev.writeAck.at || 0) || 0,
+            missingWritesCount: Math.max(0, Math.floor(Number(ev.writeAck.missingWritesCount || 0) || 0)),
+            unauthorizedWritersCount: Math.max(0, Math.floor(Number(ev.writeAck.unauthorizedWritersCount || 0) || 0)),
+            ...(ev.writeAck.files && typeof ev.writeAck.files === 'object' && !Array.isArray(ev.writeAck.files)
+              ? { files: Object.fromEntries(Object.entries(ev.writeAck.files).filter(([k, v]) => typeof k === 'string' && typeof v === 'string')) }
+              : {}),
+            ...(Array.isArray(ev.writeAck.unauthorizedWriterIds) && ev.writeAck.unauthorizedWriterIds.length
+              ? { unauthorizedWriterIds: dedupeStrings(ev.writeAck.unauthorizedWriterIds) }
+              : {})
+          }
+        } : {}),
         ...(ev.legacyVerified ? { legacyVerified: true } : {}),
         ...(ev.invalidated ? { invalidated: true, invalidatedAt: Number(ev.invalidatedAt || 0) || 0, invalidationReason: String(ev.invalidationReason || '').slice(0, 240) } : {})
       };
@@ -960,7 +988,8 @@ export function computeBlueprintHash(bp) {
         invariants: p.stages?.review?.invariants || [],
         requireCleanFinalAudit: Boolean(p.stages?.review?.requireCleanFinalAudit),
         ...(p.stages?.review?.finalAuditScope && p.stages.review.finalAuditScope !== 'slice_and_phase' ? { finalAuditScope: p.stages.review.finalAuditScope } : {}),
-        ...(Number.isSafeInteger(p.stages?.review?.maxRepairRounds) && p.stages.review.maxRepairRounds !== DEFAULT_MAX_REPAIR_ROUNDS ? { maxRepairRounds: p.stages.review.maxRepairRounds } : {})
+        ...(Number.isSafeInteger(p.stages?.review?.maxRepairRounds) && p.stages.review.maxRepairRounds !== DEFAULT_MAX_REPAIR_ROUNDS ? { maxRepairRounds: p.stages.review.maxRepairRounds } : {}),
+        ...(Number.isSafeInteger(p.stages?.review?.hardRepairRounds) && p.stages.review.hardRepairRounds !== DEFAULT_HARD_REPAIR_ROUNDS ? { hardRepairRounds: p.stages.review.hardRepairRounds } : {})
       },
       verify: {
         mode: p.stages?.verify?.mode,
@@ -1008,6 +1037,12 @@ function inspectRawPhaseReviewConfigs(phases, rawPhases) {
       const mRaw = parseStrictInt(rawRev.maxRepairRounds);
       if (!Number.isSafeInteger(mRaw) || mRaw < 1 || mRaw > 20) {
         errors.push(`阶段 ${phase.id} 的 review.maxRepairRounds 须为 1–20 的整数（当前：${String(rawRev.maxRepairRounds)}）`);
+      }
+    }
+    if (rawRev.hardRepairRounds !== undefined && rawRev.hardRepairRounds !== null && rawRev.hardRepairRounds !== '') {
+      const hRaw = parseStrictInt(rawRev.hardRepairRounds);
+      if (!Number.isSafeInteger(hRaw) || hRaw < 2 || hRaw > 30) {
+        errors.push(`阶段 ${phase.id} 的 review.hardRepairRounds 须为 2–30 的整数（当前：${String(rawRev.hardRepairRounds)}）`);
       }
     }
   }
@@ -2386,6 +2421,7 @@ export function grantSliceRepair({
   model = '',
   reason = '',
   designReviewed = '',
+  repairKind = 'review',
   dataDir,
   appDataDir,
   now = Date.now()
@@ -2394,6 +2430,11 @@ export function grantSliceRepair({
   const cleanMember = String(memberName || '').trim();
   const cleanReason = String(reason || '').trim();
   const cleanDesignReviewed = String(designReviewed || '').trim();
+  const kindRaw = String(repairKind || 'review').trim().toLowerCase();
+  if (!VALID_REPAIR_KINDS.has(kindRaw)) {
+    return { ok: false, code: 'INVALID_REPAIR_KIND', message: `非法的返修类型 "${kindRaw}"，仅支持 review 或 build。` };
+  }
+  const cleanRepairKind = kindRaw;
   if (!targetPath || !existsSync(targetPath) || !cleanMember || !cleanReason) {
     return { ok: false, code: 'INVALID_REPAIR_GRANT', message: '受控转修权须指定有效切片、目标工程师与客观缺陷理由。' };
   }
@@ -2434,12 +2475,145 @@ export function grantSliceRepair({
     if (!['in_review', 'accepted', 'completed'].includes(slice.status) && !hasHandedBackInvalidated) {
       return { blueprint: null, meta: { ok: false, code: 'SLICE_NOT_HANDED_BACK', message: `切片 ${slice.id} 当前状态为 ${slice.status}，须先交回写权后才可授予修复权。` } };
     }
-    // 返修熔断门禁：同切片累计有效返修达上限（默认 3 轮）禁止继续盲目叠补丁，须先回设计层收敛并显式传入 --design-reviewed
-    const priorRepairs = sliceAttempts.filter(a => a.mode === 'repair' && a.status !== 'aborted').length;
-    const repairLimit = Number.isSafeInteger(phase.stages?.review?.maxRepairRounds)
+
+    // 结构性审计硬阻塞前置拦截：存在历史归属不明文件或未授权写入时，禁止继续空转授修，必须先交用户签认或重建基线
+    if (bp.orchestration && bp.version === 3) {
+      const blocker = inspectSliceStructuralBlockers(bp, phase, slice, { dataDir, appDataDir, match: matchPathToScopes, now });
+      if (blocker.hasStructuralBlocker) {
+        const wsArg = bp.workspaceRoot ? ` --workspace "${bp.workspaceRoot}"` : '';
+        const convArg = bp.activeConversationId ? ` --conversation "${bp.activeConversationId}"` : '';
+        return {
+          blueprint: null,
+          meta: {
+            ok: false,
+            code: 'STRUCTURAL_BLOCKER',
+            needsDecision: true,
+            sliceId: slice.id,
+            structuralBlockers: blocker.structuralBlockers,
+            missingWrites: blocker.missingWrites,
+            unauthorizedWriters: blocker.unauthorizedWriters,
+            ownershipSignature: blocker.ownershipSignature,
+            acknowledgePrompt: blocker.acknowledgePrompt,
+            message: `切片 ${slice.id} 存在不可通过继续审改自愈的结构性写归属阻塞（${blocker.structuralBlockers.join('；')}），严禁继续授修空转。请立即向用户汇报，由用户在当前根会话单独输入「${blocker.acknowledgePrompt}」后执行 blueprint-cli acknowledge-writes --slice ${slice.id}${wsArg}${convArg}，或由用户决定废弃旧蓝图重建基线。`
+          }
+        };
+      }
+      if (!blocker.ok && !blocker.unavailable) {
+        return {
+          blueprint: null,
+          meta: {
+            ok: false,
+            code: 'STRUCTURAL_CHECK_FAILED',
+            sliceId: slice.id,
+            message: blocker.error || `无法核实切片 ${slice.id} 的写入归属状态，已按 Fail-Closed 拒绝继续授修。`
+          }
+        };
+      }
+    }
+
+    // 两级返修熔断门禁：区分审查返修（review）与编译修复（build），软熔断须 --design-reviewed，硬熔断须根会话用户显式拍板；
+    // 历史返修计数与私密 dataDir 审计账本取严格上界，extraRepairBudget 与 convergeMode 须实时回查根会话用户输入，防篡改 JSON 绕过。
+    const prevEv = bp.runtime?.sliceEvidence?.[slice.id] || {};
+    const validRepairs = sliceAttempts.filter(a => a.mode === 'repair' && a.status !== 'aborted');
+    const auditKey = `blueprintRepairAudit::${bp.id}::${slice.id}`;
+    const privateAudit = getStateKey(auditKey, { dataDir, now });
+    const privateById = new Map(
+      (Array.isArray(privateAudit?.entries) ? privateAudit.entries : [])
+        .filter(e => e && typeof e.attemptId === 'string')
+        .map(e => [e.attemptId, e])
+    );
+    const mergedRepairs = new Map();
+    for (const a of validRepairs) {
+      const id = a.attemptId || `legacy-${mergedRepairs.size}`;
+      const audited = privateById.get(id);
+      mergedRepairs.set(id, audited ? audited.repairKind : (a.repairKind === 'build' ? 'build' : 'review'));
+    }
+    for (const [id, audited] of privateById) {
+      if (!mergedRepairs.has(id)) {
+        mergedRepairs.set(id, audited.repairKind === 'build' ? 'build' : 'review');
+      }
+    }
+    const mergedKinds = [...mergedRepairs.values()];
+    const priorAllRepairs = mergedKinds.length;
+    const priorReviewRepairs = mergedKinds.filter(k => k !== 'build').length;
+    const priorBuildRepairs = priorAllRepairs - priorReviewRepairs;
+    const softLimit = Number.isSafeInteger(phase.stages?.review?.maxRepairRounds)
       ? phase.stages.review.maxRepairRounds
       : DEFAULT_MAX_REPAIR_ROUNDS;
-    if (priorRepairs >= repairLimit && cleanDesignReviewed.length < 8) {
+    const baseHardReviewLimit = Number.isSafeInteger(phase.stages?.review?.hardRepairRounds)
+      ? Math.max(softLimit + 1, phase.stages.review.hardRepairRounds)
+      : Math.max(DEFAULT_HARD_REPAIR_ROUNDS, softLimit + 2);
+    const baseTotalHardLimit = Math.max(DEFAULT_TOTAL_REPAIR_HARD_LIMIT, baseHardReviewLimit + 3);
+    const liveUnlocks = resolveVerifiedRepairUnlocks(bp, slice.id, {
+      appDataDir,
+      now,
+      recordedSignatures: prevEv.repairUnlockSignatures || []
+    });
+    let extraBudget = liveUnlocks.verified ? liveUnlocks.extraRounds : 0;
+    let unlockSignatures = liveUnlocks.verified ? [...liveUnlocks.verifiedSignatures] : [];
+    let convergeMode = liveUnlocks.verified ? liveUnlocks.convergeMode : '';
+
+    const effectiveHardReviewLimit = baseHardReviewLimit + extraBudget;
+    const effectiveTotalHardLimit = baseTotalHardLimit + extraBudget;
+    // 一旦审查返修已达硬熔断上限，即便是 build 类型也不可绕过用户拍板门禁
+    const hitHardReview = priorReviewRepairs >= effectiveHardReviewLimit;
+    const hitHardTotal = priorAllRepairs >= effectiveTotalHardLimit;
+    let hardStopUnlocked = null;
+    if (hitHardReview || hitHardTotal) {
+      const hardStopSignature = createHash('sha256').update(JSON.stringify([
+        'repair-hard-stop-v1', bp.id, slice.id, priorReviewRepairs, priorAllRepairs, effectiveHardReviewLimit, effectiveTotalHardLimit
+      ])).digest('hex');
+      const approval = !unlockSignatures.includes(hardStopSignature)
+        ? hasRepairHardStopApproval(bp, slice.id, hardStopSignature, { appDataDir, now })
+        : { ok: false, mode: '', extraRounds: 0 };
+      if (!approval.ok) {
+        const extendPrompt = `批准续修 ${slice.id} 2 ${hardStopSignature}`;
+        const convergePrompt = `收敛放行 ${slice.id} ${hardStopSignature}`;
+        return {
+          blueprint: null,
+          meta: {
+            ok: false,
+            code: 'REPAIR_HARD_STOP',
+            needsDecision: true,
+            sliceId: slice.id,
+            reviewRepairs: priorReviewRepairs,
+            buildRepairs: priorBuildRepairs,
+            totalRepairs: priorAllRepairs,
+            reviewLimit: effectiveHardReviewLimit,
+            totalLimit: effectiveTotalHardLimit,
+            signature: hardStopSignature,
+            extendPrompt,
+            convergePrompt,
+            message: `切片 ${slice.id} 已触达返修硬熔断（审查返修 ${priorReviewRepairs}/${effectiveHardReviewLimit} 轮，编译修复 ${priorBuildRepairs} 轮，累计 ${priorAllRepairs}/${effectiveTotalHardLimit} 轮），不可仅靠 --design-reviewed 或改传 --repair-kind build 继续自解。请停手并向用户提交收敛决策包（区分 [INTRODUCED] 与 [PRE-EXISTING] 剩余项），由用户在当前根会话单独输入「${extendPrompt}」（追加 1-5 轮）或「${convergePrompt}」（切入仅拦 Critical/越权/崩溃/数据损坏收敛口径）后方可继续。`
+          }
+        };
+      }
+      extraBudget += approval.extraRounds;
+      unlockSignatures = dedupeStrings([...unlockSignatures, hardStopSignature]);
+      if (approval.mode === 'converge_critical_only') convergeMode = 'critical_only';
+      hardStopUnlocked = { mode: approval.mode, extraRounds: approval.extraRounds, signature: hardStopSignature };
+    }
+
+    // 编译修复须存在真实构建/测试失败回执（防止零失败证据或审查 FAIL 后借 build 逃避软/硬熔断）
+    if (cleanRepairKind === 'build' && bp.orchestration && bp.version === 3) {
+      const buildCheck = inspectBuildRepairEligibility(bp, phase, slice, { dataDir, appDataDir, now });
+      if (!buildCheck.ok) {
+        return {
+          blueprint: null,
+          meta: {
+            ok: false,
+            code: buildCheck.code || 'BUILD_FAILURE_EVIDENCE_REQUIRED',
+            needsDecision: true,
+            sliceId: slice.id,
+            message: buildCheck.message
+          }
+        };
+      }
+    }
+
+    const hitSoftReview = priorReviewRepairs >= softLimit;
+    const hitSoftBuild = cleanRepairKind === 'build' && priorBuildRepairs >= 3;
+    if ((hitSoftReview || hitSoftBuild) && cleanDesignReviewed.length < 8) {
       return {
         blueprint: null,
         meta: {
@@ -2447,9 +2621,11 @@ export function grantSliceRepair({
           code: 'REPAIR_CIRCUIT_BREAKER',
           needsDecision: true,
           sliceId: slice.id,
-          repairs: priorRepairs,
-          limit: repairLimit,
-          message: `切片 ${slice.id} 已累计返修 ${priorRepairs} 轮（触达熔断阈值 ${repairLimit} 轮），禁止继续盲目叠补丁。请先停下修补、回设计层冻结状态机与不变量规格（必要时拆分切片或请用户拍板）；完成设计收敛后，传 --design-reviewed "<至少 8 字架构/不变量收敛说明>" 方可继续授修。`
+          repairs: priorReviewRepairs,
+          buildRepairs: priorBuildRepairs,
+          limit: softLimit,
+          hardLimit: effectiveHardReviewLimit,
+          message: `切片 ${slice.id} 已累计审查返修 ${priorReviewRepairs} 轮、编译修复 ${priorBuildRepairs} 轮（软熔断阈值 ${softLimit} 轮，硬熔断上限 ${effectiveHardReviewLimit} 轮），禁止继续盲目叠补丁。请先停下修补、回设计层冻结状态机与不变量规格（必要时拆分切片或请用户拍板）；完成设计收敛后，传 --design-reviewed "<至少 8 字架构/不变量收敛说明>" 方可继续授修。`
         }
       };
     }
@@ -2482,7 +2658,6 @@ export function grantSliceRepair({
       }
     }
     const attemptId = `att-${randomUUID().slice(0, 12)}`;
-    const prevEv = bp.runtime.sliceEvidence[slice.id] || {};
     const repairAuthorized = dedupeStrings([
       ...(prevEv.repairAuthorized || []),
       cleanMember.toLowerCase(),
@@ -2509,6 +2684,7 @@ export function grantSliceRepair({
       memberIdentity: handover?.targetIdentity || '',
       model: String(model || '').trim(),
       mode: 'repair',
+      ...(cleanRepairKind === 'build' ? { repairKind: 'build' } : {}),
       writeScopes: [...slice.writeScopes],
       inputs: [...(slice.inputs || [])],
       resources: [...(slice.resources || [])],
@@ -2530,6 +2706,9 @@ export function grantSliceRepair({
       authors,
       repairers,
       repairAuthorized,
+      ...(extraBudget > 0 ? { extraRepairBudget: extraBudget } : {}),
+      ...(unlockSignatures.length ? { repairUnlockSignatures: unlockSignatures } : {}),
+      ...(convergeMode ? { convergeMode } : {}),
       generation: bp.runtime.generation || 1
     };
 
@@ -2539,14 +2718,147 @@ export function grantSliceRepair({
     bp.status = 'executing';
     const impact = applyDownstreamInvalidation(bp, { changedSliceId: slice.id, reason: `切片 ${slice.id} 触发受控缺陷修复：${cleanReason}`, now });
     bp.updatedAt = now;
-    return { blueprint: bp, meta: { ok: true, attemptId, sliceId: slice.id, phaseId: phase.id, impact, ...(memberWarning ? { warning: memberWarning } : {}) } };
+    return {
+      blueprint: bp,
+      meta: {
+        ok: true,
+        attemptId,
+        sliceId: slice.id,
+        phaseId: phase.id,
+        repairKind: cleanRepairKind,
+        ...(hardStopUnlocked ? { hardStopUnlocked } : {}),
+        ...(convergeMode ? { convergeMode } : {}),
+        impact,
+        ...(memberWarning ? { warning: memberWarning } : {})
+      }
+    };
   });
 
-  if (res.updated) refreshBlueprintExperience(res.blueprint, {dataDir, now});
+  if (res.updated) {
+    // 同步追加写回私密 dataDir 防篡改返修账本
+    const auditKey = `blueprintRepairAudit::${res.blueprint.id}::${res.meta.sliceId}`;
+    const existingAudit = getStateKey(auditKey, { dataDir, now });
+    const entries = Array.isArray(existingAudit?.entries) ? [...existingAudit.entries] : [];
+    entries.push({ attemptId: res.meta.attemptId, repairKind: cleanRepairKind, at: now });
+    markStateKey(auditKey, { entries: entries.slice(-64) }, { dataDir, now });
+    refreshBlueprintExperience(res.blueprint, {dataDir, now});
+  }
   if (!res.updated) {
     return res.meta || { ok: false, code: 'REPAIR_GRANT_FAILED', message: '授予修复写权失败。' };
   }
   return { ...res.meta, boardPath: syncExecutionBoardFile(res.blueprint), blueprint: res.blueprint };
+}
+
+/**
+ * 经根会话用户显式签认后，合规登记切片历史脏文件/未授权写入的归属确认记录（不篡改审计日志、永久禁止未授权写入者自证复核）。
+ */
+export function acknowledgeSliceWrites({
+  workspaceRoot = '',
+  blueprintPath = '',
+  conversationId = '',
+  sliceId = '',
+  dataDir,
+  appDataDir,
+  now = Date.now()
+} = {}) {
+  const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
+  if (!targetPath || !existsSync(targetPath) || !String(sliceId || '').trim()) {
+    return { ok: false, code: 'INVALID_WRITE_ACK', message: '须指定有效蓝图与目标切片 --slice。' };
+  }
+  const res = updateBlueprint(targetPath, (bp) => {
+    if (!bp || bp.version !== 3 || !bp.orchestration) {
+      return { blueprint: null, meta: { ok: false, code: 'V3_REQUIRED', message: '仅 v3 编排工程支持写入归属签认。' } };
+    }
+    if (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot))) {
+      return { blueprint: null, meta: ownerError() };
+    }
+    if (!conversationId) {
+      return { blueprint: null, meta: missingConversationError() };
+    }
+    if (bp.activeConversationId !== conversationId) {
+      return { blueprint: null, meta: ownerError() };
+    }
+    if (!['ready', 'executing'].includes(bp.status) || (bp.approvalHash && bp.approvalHash !== computeBlueprintHash(bp))) {
+      return { blueprint: null, meta: { ok: false, code: 'PLAN_NOT_CURRENT', message: '蓝图已结束或审批指纹不符。' } };
+    }
+    const found = findBlueprintSlice(bp, sliceId);
+    if (!found) {
+      return { blueprint: null, meta: { ok: false, code: 'SLICE_NOT_FOUND', message: `未找到切片 "${safeSignalIdentifier(sliceId)}"` } };
+    }
+    const { phase, slice } = found;
+    const blocker = inspectSliceStructuralBlockers(bp, phase, slice, { dataDir, appDataDir, match: matchPathToScopes, now });
+    if (!blocker.ok && !blocker.hasStructuralBlocker) {
+      return {
+        blueprint: null,
+        meta: {
+          ok: false,
+          code: 'STRUCTURAL_CHECK_FAILED',
+          sliceId: slice.id,
+          message: blocker.error || `无法核实切片 ${slice.id} 的写入归属状态，请检查宿主会话与工作区配置后重试。`
+        }
+      };
+    }
+    if (!blocker.hasStructuralBlocker && !blocker.acknowledged) {
+      return { blueprint: null, meta: { ok: true, alreadyClean: true, sliceId: slice.id, message: `切片 ${slice.id} 当前无归属不明文件或未授权成员写入，无需签认。` } };
+    }
+    if (blocker.hasStructuralBlocker) {
+      return {
+        blueprint: null,
+        meta: {
+          ok: false,
+          code: 'WRITE_ACK_REQUIRED',
+          needsDecision: true,
+          sliceId: slice.id,
+          ownershipSignature: blocker.ownershipSignature,
+          acknowledgePrompt: blocker.acknowledgePrompt,
+          missingWrites: blocker.missingWrites,
+          unauthorizedWriters: blocker.unauthorizedWriters,
+          message: `当前根会话缺少用户的显式归属签认输入，请在当前根会话单独输入：${blocker.acknowledgePrompt}`
+        }
+      };
+    }
+    if (!bp.runtime) bp.runtime = sanitizeRuntime({});
+    const prevEv = bp.runtime.sliceEvidence[slice.id] || {};
+    bp.runtime.sliceEvidence[slice.id] = {
+      ...prevEv,
+      authors: dedupeStrings([...(prevEv.authors || []), ...(blocker.unauthorizedWriterIds || [])]),
+      writeAck: {
+        signature: blocker.ownershipSignature,
+        at: blocker.acknowledgedAt || now,
+        missingWritesCount: (blocker.missingWrites || []).length,
+        unauthorizedWritersCount: (blocker.unauthorizedWriters || []).length,
+        ...(blocker.missingFileVersions ? { files: blocker.missingFileVersions } : {}),
+        ...(Array.isArray(blocker.unauthorizedWriterIds) && blocker.unauthorizedWriterIds.length
+          ? { unauthorizedWriterIds: blocker.unauthorizedWriterIds }
+          : {})
+      }
+    };
+    bp.updatedAt = now;
+    return {
+      blueprint: bp,
+      meta: {
+        ok: true,
+        sliceId: slice.id,
+        signature: blocker.ownershipSignature,
+        acknowledgedAt: blocker.acknowledgedAt || now,
+        missingWritesCount: (blocker.missingWrites || []).length,
+        unauthorizedWritersCount: (blocker.unauthorizedWriters || []).length
+      }
+    };
+  });
+  if (res.updated) {
+    appendEvent({
+      ts: now,
+      event: 'Blueprint',
+      rule: 'blueprint_write_acknowledged',
+      action: 'allow',
+      conversationId,
+      target: String(sliceId),
+      reason: `根会话用户已显式签认写入归属 ${String(res.meta?.signature || '').slice(0, 12)}`
+    }, { dataDir });
+    return { ...res.meta, boardPath: syncExecutionBoardFile(res.blueprint), blueprint: res.blueprint };
+  }
+  return res.meta || { ok: false, code: 'WRITE_ACK_FAILED', message: '写入归属签认失败。' };
 }
 
 function hasSubstantiveSliceEvidence(ev) {

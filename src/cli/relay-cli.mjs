@@ -83,7 +83,8 @@ const HANDOFF_DECISION_CODES = new Set([
   'RELAY_STOPPED',
   'HANDOFF_PENDING',
   'HANDOFF_BINDING_INCOMPLETE',
-  'BLUEPRINT_IN_PROGRESS'
+  'BLUEPRINT_IN_PROGRESS',
+  'RELAY_STAGE_STAGNATED'
 ]);
 
 function parseCliArgs(argv) {
@@ -317,6 +318,11 @@ export async function runRelayCli(argv = process.argv.slice(2)) {
       if (Array.isArray(evalRes.reasons) && evalRes.reasons.length > 0) {
         textLines.push(`原因：${evalRes.reasons.join('；')}`);
       }
+      if (evalRes.blockedBy === 'stage_stagnated' && evalRes.stagnation?.approvePrompt) {
+        textLines.push(`滞留放行口令（根会话用户输入）：${evalRes.stagnation.approvePrompt}`);
+      } else if (evalRes.stagnation?.stagnated && evalRes.stagnation?.approvePrompt) {
+        textLines.push(`滞留预警：阶段 ${evalRes.stagnation.stageId} 已连续 ${evalRes.stagnation.stagnantHops} 棒无新增已验收切片/已落地阶段（上限 ${evalRes.stagnation.limit} 棒），本棒若未产生新验收将在换棒时硬停；如需人工放行，请由用户在根会话输入：${evalRes.stagnation.approvePrompt}`);
+      }
       return emitRelayOutput({ ok: true, command: 'status', ...evalRes }, CLI_EXIT_CODES.OK, {
         compact,
         textLines,
@@ -418,6 +424,9 @@ export async function runRelayCli(argv = process.argv.slice(2)) {
         textLines.push(`${tag} ${res.code || 'ERROR'}：${res.message || res.error || '未知原因'}`);
         if (Array.isArray(res.dirtyFiles) && res.dirtyFiles.length > 0) {
           textLines.push(`未提交文件（${res.dirtyFiles.length}）：${res.dirtyFiles.slice(0, 8).join('、')}`);
+        }
+        if (res.approvePrompt) {
+          textLines.push(`滞留放行口令（根会话用户输入）：${res.approvePrompt}`);
         }
         if (Array.isArray(res.activeWorkers) && res.activeWorkers.length > 0) {
           textLines.push(`活跃 worker：${res.activeWorkers.slice(0, 8).join('、')}`);

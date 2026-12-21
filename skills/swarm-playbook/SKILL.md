@@ -38,7 +38,7 @@ disable-slash-command: true
   - `requires`：显式条件令牌数组，支持 `contract:<id>`、`accepted:<sliceId>`、`landed:<phaseId>`；无依赖时显式声明 `requires: []`、`dependsOn: []`（禁止隐式依赖或手工清依赖抢跑）；
   - `resources` 与 `verifyResources`：`resources` 仅声明**编码期也必须独占**的外部资源（如 `test-db:main`、`port:3000`），全量满足才一次性预占；仅在构建/测试期互斥的资源（如 `dotnet:*`、`pnpm:*`、`build:dist`）应声明在 **`verifyResources`**，不锁死互斥切片并行编码，在构测期须由主规划交回后串行执行 `verifyCmd`（或配顶层 `verification` 声明后台验证资源冲突隔离），不在途并发构建；
   - `verifyCmd`：指定当前片可执行的真实验证入口，不能是 Git 查询、打印、空成功或仅列用例；高危业务/权限/状态机切片不应仅用 `dotnet build` / `tsc --noEmit` 等纯编译命令，应配套不变量单测或集成测试矩阵（纯编译 `verifyCmd` 在体检时会输出告警）。主规划在本片快照后执行；输出截断时亲自读完本步骤 `output.txt`，按完整输出核对退出码、失败和跳过。
-  - 阶段 `review` 收敛配置：高危或多切片阶段推荐 `strategy: "orthogonal"`（首轮并行派 2–3 名正交视角审查员一次扫清缺陷，最低核验 2 人覆盖）、`requireCleanFinalAudit: true` 配合 **`finalAuditScope: "phase_only"`**（干净 L1 终审聚焦在阶段合流点执行，切片级仅对显式设 `requireFinalAudit: true`、返修 ≥2 轮或 >35 文件的切片叠加终审，同时释放 >500 行切片的增量复核）及 `maxRepairRounds: 3`（返修熔断阈值）。
+  - 阶段 `review` 收敛配置：高危或多切片阶段推荐 `strategy: "orthogonal"`（首轮并行派 2–3 名正交视角审查员一次扫清缺陷，最低核验 2 人覆盖）、`requireCleanFinalAudit: true` 配合 **`finalAuditScope: "phase_only"`**（干净 L1 终审统一收敛在阶段合流点执行一次，切片级仅对显式设 `requireFinalAudit: true` 触发切片终审，避免切片+阶段三重全量重审）及两级返修熔断配置（`maxRepairRounds: 3` 软熔断 / `hardRepairRounds: 5` 硬熔断）。
 - **顶层字段**：多人实施声明 `version: 3`、`kind: engineering`、`orchestration: swarm | hybrid | subagent`、`routingReason` 与 `acceptanceVersion: 1`。纯只读调研声明 `kind: research`，不使用 v3 工程验收协议。
 - 计划同时登记 `charterFiles` 与 `readingPlan`，例如 `[{"file":"总纲.md","required":true},{"file":"设计.md","targets":["P2","S3"],"section":"§4"}]`。用户指定的全文、仓库与宿主规范始终优先，主规划只查断点、依赖和验收，局部实现交成员按需读。
 - 原始 `acceptanceCriteria` 不删减。每个锚点至少对应一个 `requirements` 项，例如 `{"id":"R1","criterionIndex":0,"source":"规范 §1","phaseId":"P1","sliceId":"S1","scope":"local","kind":"test","environment":"isolated","command":"node verify.mjs","reportPath":"reports/result.json","cases":[{"id":"T1","assertions":["readback"]}]}`。单列生产授权，不能挪用本地结果。
@@ -75,7 +75,8 @@ disable-slash-command: true
   - 执行时显式给出工作区根绝对 `Cwd` 或批量工具的 `cwd`。先 `check-acceptance --slice <编号>` 或 `check-acceptance --phase <编号>`，核实 `reusedFrom` / `reused`，不借自检。`status` 的 `schedule.tests` 为计时观察；静默先查 `manage_task`，无终态不重复启动。独占资源或读写交叉时只做只读复核、规划，不能在同一工作树并发构建。用 `test-report --file <相对报告>` 查跳过、取消和慢项；它不能签发验收。
 - **切片流转与局部快照**：
   - 上游契约和只读输入核版本，不是下游写入责任。临时脚本不提供业务写入证明；使用原生编辑工具记录写入。仓外辅助脚本须路径明确、同成员创建执行并清理，不能借临时目录越界。
-  - 交回后查 `status`。仅 `review.items[].mode=incremental` 可复用 `reusable` 的旧完整凭据，新独立成员仍须读完 `required` 并核对 `dependencies`，按当前快照回报。无旧证明、变更扩散、复核次数超限或需要终审时按 `full` 完整执行。
+  - 交回后查 `status` 与 `check-acceptance --slice <S1> --compact`。支持两类机器核验增量复用（均直溯原始审查员完整读回回执，绝不盲信缓存）：① 已验收后单步续修（`accepted_baseline`）；② **未验收态返修分片账本（`in_review_ledger`）**——上轮已完整 `PASS 0/0/0` 且本轮 0 文件改动、未受高扇出共享文件（接口/上下文/公共 helper/清单）联动波及的分片自动进入 `reusable` 免重审，新独立成员仅读回 `required` 并对照输出中的「变更锚点（diff 行段）」聚焦审查。上下文/契约/锁变动时自动回退 `full`。
+  - **结构性写归属硬阻塞前置拦截（退出码 `4` / `STRUCTURAL_BLOCKER`）**：若 `check-acceptance` 或 `grant-repair` 报归属不明文件或未授权成员写入，严禁先空转多轮审改，必须立即停手回报用户；若用户核实认可，须由用户在当前根会话单独输入 `确认写入归属 <切片ID> <签名>`，随后执行 `node "<BLUEPRINT_CLI>" acknowledge-writes --workspace "<项目根>" --slice "<S1>"` 留痕登记（未授权写入者永久保留在作者名单中禁止自证），或由用户决定废弃重建。
   - 工程师完工交回写权并采集局部快照（写范围 ∪ `inputs` ∪ 依赖契约 ∪ 仓锁，无关切片并发改动不误失效）：
     ```powershell
     node "<BLUEPRINT_CLI>" advance --workspace "<项目根>" --slice "<S1>" --status in_review
@@ -90,12 +91,14 @@ disable-slash-command: true
     ```powershell
     node "<BLUEPRINT_CLI>" advance --workspace "<项目根>" --slice "<S1>" --status accepted --summary "<验证摘要>"
     ```
-- **受控审改转修权（`grant-repair`）、返修熔断与替补接管（`reassign`）**：
-  - 独立审查发现客观缺陷，需交由原工程师或另一名工程师定向修复时，先收回原写权并通过 `grant-repair` 授予限定在本切片 `writeScopes` 的修复权（自动触发受影响下游失效、并永久登记不可自证名单；目标成员名同样受 24 字符约束）：
+- **受控审改转修权（`grant-repair`）、两级返修熔断与替补接管（`reassign`）**：
+  - 独立审查发现客观缺陷，需交由原工程师或另一名工程师定向修复时，先收回原写权并通过 `grant-repair` 授予限定在本切片 `writeScopes` 的修复权（自动触发受影响下游失效、并永久登记不可自证名单；目标成员名同样受 24 字符约束；可用 `--repair-kind build` 区分纯编译修复与默认 `review` 审查返修）：
     ```powershell
-    node "<BLUEPRINT_CLI>" grant-repair --workspace "<项目根>" --slice "<S1>" --member "<工程师名>" --model "<模型ID>" --reason "<客观缺陷与file:line>"
+    node "<BLUEPRINT_CLI>" grant-repair --workspace "<项目根>" --slice "<S1>" --member "<工程师名>" --model "<模型ID>" --reason "<客观缺陷与file:line>" [--repair-kind review|build]
     ```
-  - **返修熔断闸（默认 3 轮）**：同切片累计有效返修达 `maxRepairRounds`（默认 3）后，`grant-repair` 返回退出码 `4`（`REPAIR_CIRCUIT_BREAKER`）禁止继续盲目叠补丁（绝不自动放行缺陷）。必须先停下补丁、复盘根因与架构/不变量是否漂移（必要时拆分切片或请用户拍板），完成设计收敛后再显式追加 `--design-reviewed "<至少 8 字架构/不变量收敛说明>"` 才可继续授修。
+  - **两级返修熔断闸**：
+    - **L1 软熔断（默认审查返修第 3 轮）**：返回退出码 `4`（`REPAIR_CIRCUIT_BREAKER`），须回设计层冻结不变量并显式追加 `--design-reviewed "<至少 8 字架构/不变量收敛说明>"` 方可继续授修；
+    - **L2 硬熔断（默认审查返修第 5 轮或含编译累计达 8 轮，不可模型自解）**：返回退出码 `4`（`REPAIR_HARD_STOP`），拒绝 `--design-reviewed` 绕过。必须立即停手向用户汇报收敛决策包（区分 `[INTRODUCED]` 与 `[PRE-EXISTING]` 剩余项），仅在当前根会话收到用户单独输入 `批准续修 <切片ID> <1-5> <签名>` 或 `收敛放行 <切片ID> <签名>`（切入仅拦 Critical/越权/崩溃/数据损坏口径）后方可继续。
   - 原成员确认退役失联时使用 `reassign --slice <S1> --owner <新成员> --reason <理由>`。
 - **显式外部资源锁与精准失效**：`resource --action <acquire|release> --resource <键> --holder <ID>`、`invalidate --slice <ID> | --contract <ID> --reason <理由>`。
 - **阶段收口与全工程闭环**：该阶段全部切片验收后，先执行 `advance --phase <P1> --stage review --status in_progress` 冻结阶段审查快照并完成独立终审/回归，再依次推进 `advance --phase <P1> --stage <review|verify|land> --status completed`（合流前跑 `check-scope` 核验越界），全工程结束后执行 `close`。
@@ -114,12 +117,12 @@ disable-slash-command: true
 审查方法论、高信噪比 4 项证据门槛、既有代码耦合检查、前端静态扫描与自检清单统一以 `skills/review/SKILL.md` 为唯一规范源，编排层额外执行以下硬约束：
 
 - **禁止自证放行**：凡实际写过该切片代码或经 `grant-repair` 获得过修复授权的成员，均不得签发该切片的最终复核通过；修复完成后必须交回写权（`in_review`）并由**全新独立工程师**在当前局部快照上复核。
-- **只修客观缺陷、正交并行首审、审查出方案与返修熔断**：新复核成员接收原始需求、工程规范、验收标准、当前完整相关差异与必要上下游契约，不默认继承上一轮主观判断；禁止因命名偏好或等价风格反复翻案。高危/大切片首轮优先采用 `strategy: "orthogonal"` 并行拉起 2–3 名正交视角专家（安全/越权、并发/状态机、规格/耦合），待本轮审查员全部回报后**汇总一次性授修**（同类 Minor 同轮批量清零，不因单条 Minor 零散反复重跑整轮）。严格落实「审查出方案、修复只落地」：`Critical / Major` 缺陷须给出唯一拍板的修复规格（精确位置、根因路径、唯一方案、不可破坏不变量、可机检回归点），严禁开放式方向表述；定向修复工程师遵守缺决策退回规则（发现缺决策直接退回，不擅自拍板）、严格做最小外科手术补丁、逐项回填 `fixed / escalated`。实机或测试失败也须附精确现象、报错原文与期望标准并下发同款决策完备修复规格；审改质量不设硬轮次上限以带病放行，直达 `0 Critical / 0 Major / 0 Minor`（同根因连达升级上限默认 2 轮即升 L1 根治；同切片累计返修达熔断线默认 3 轮时触发架构收敛闸，须先回设计层冻结不变量并显式传 `--design-reviewed` 后再继续授修）；返修复审同步做扩展复审与反证检查。
+- **只修客观缺陷、归属分级、审查出方案与两级熔断**：新复核成员接收原始需求、工程规范、验收标准、变更锚点（diff 行段）、当前完整相关差异与必要上下游契约，不默认继承上一轮主观判断；严格执行 `skills/review/SKILL.md` 的 `[INTRODUCED]` vs `[PRE-EXISTING]` 归属分级与复审收敛漏斗（存量非关键隐患与风格一致化登记技术债、不阻断本片）。高危/大切片首轮优先 `strategy: "orthogonal"` 并行拉起 2–3 名正交视角专家，待本轮全部回报后**汇总一次性授修**（同类 Minor 同轮批量清零）。严格落实「审查出方案、修复只落地」：`Critical / Major` 缺陷须给出唯一拍板的修复规格（精确位置、根因路径、唯一方案、不可破坏不变量、可机检回归点），严禁开放式方向表述；定向修复工程师遵守缺决策退回规则（发现缺决策直接退回，不擅自拍板）、最小外科手术补丁、逐项回填 `fixed / escalated`。实机或测试失败也须附精确现象、报错原文与期望标准并下发同款决策完备修复规格；审改质量不设硬轮次上限以带病放行，直达 `0 Critical / 0 Major / 0 Minor`，同时返修受两级熔断管控（L1 软熔断默认 3 轮须 `--design-reviewed`；L2 硬熔断默认审查 5 轮/总 8 轮不可自解，须停手交由用户根会话显式拍板 `批准续修` 或 `收敛放行`）；返修复审同步做扩展复审与反证检查。
 - **Swarm 公告板可见性诚实标注**：AG 原生蜂群所有成员共享公告板，新成员默认从队尾启动减少被动锚定，但仍具备读取历史板面的能力；系统审计自动检测 `read_board` 历史读取并统一标注为 `new_member_independent_review`，不对外宣称物理零可见。
-- **独立复核协议、高上下文退役与干净 L1 终审保留**：只读独立审查员单派（`reviewer-N` / `final-N` / `recheck-N` / `visual-N`，首行 `[readonly]`，第二行写 `TG-TASK review S1` 或 `TG-TASK final P3`（职责 review/final/visual/verify，目标用实际阶段或切片编号），终审回报另写独占行 `TG-FINAL`，按 `codeReviewer`/`visualReviewer` 档位）；用 `read_file` 分段读全必读文件，删除项在工程根逐文件执行 `git diff --no-ext-diff --no-textconv --no-renames HEAD -- 相对路径`，不要执行其他命令、编译或测试。完整核对后在公告板首行写 `TG-REVIEW <完整摘要> PASS 0/0/0` 或 `TG-REVIEW <完整摘要> FAIL`（次行起写明核实依据，视觉审查写 `TG-VISUAL <完整摘要> PASS`）。主规划可用 `git diff --stat` 估算范围，不代替独立读回。切片或阶段要求终审、大波次（默认 `slice_and_phase` 下 `>35` 个文件或 `>500` 行；`finalAuditScope: "phase_only"` 下切片级仅对显式 `requireFinalAudit: true`、`>35` 文件或返修 ≥2 轮触发，阶段合流仍按 `requireCleanFinalAudit` / `>500` 行 / `>35` 文件 / 返修 ≥2 轮强制全量终审）时，初审清零后另建 `final-N` 全量终审。单次返修提示词与变更上下文应保持紧凑（如控制在 3,500 字内精要锚点），进入预计超 10 分钟的干净 L1 终审或浏览器实机复拍前，上下文已超 `150K` tokens 的待命修复工程师应先退役再按需轻装重派，避免冷启动重读浪费。
+- **独立复核协议、高上下文退役与干净 L1 终审保留**：只读独立审查员单派（`reviewer-N` / `final-N` / `recheck-N` / `visual-N`，首行 `[readonly]`，第二行写 `TG-TASK review S1` 或 `TG-TASK final P3`（职责 review/final/visual/verify，目标用实际阶段或切片编号），终审回报另写独占行 `TG-FINAL`，按 `codeReviewer`/`visualReviewer` 档位）；用 `read_file` 分段读全必读文件，删除项在工程根逐文件执行 `git diff --no-ext-diff --no-textconv --no-renames HEAD -- 相对路径`，不要执行其他命令、编译或测试。完整核对后在公告板首行写 `TG-REVIEW <完整摘要> PASS 0/0/0` 或 `TG-REVIEW <完整摘要> FAIL`（次行起写明核实依据，视觉审查写 `TG-VISUAL <完整摘要> PASS`）。主规划可用 `git diff --stat` 估算范围，不代替独立读回。切片或阶段要求终审（默认 `slice_and_phase` 下 `>35` 文件、`>500 行` 或返修 ≥2 轮；`finalAuditScope: "phase_only"` 下切片级仅显式 `requireFinalAudit: true` 触发，阶段合流仍按 `requireCleanFinalAudit` / `>500 行` / `>35` 文件 / 返修 ≥2 轮强制全量 L1 终审）时，初审清零后另建 `final-N` 全量终审。单次返修提示词与变更上下文应保持紧凑（如控制在 3,500 字内精要锚点），进入预计超 10 分钟的干净 L1 终审或浏览器实机复拍前，上下文已超 `150K` tokens 的待命修复工程师应先退役再按需轻装重派，避免冷启动重读浪费。
 - **先代码后视觉、零对话解耦**：涉及前端/UI/3D 时，代码复核清零后再由 `browser` 多断点（`375px` / `1024px` / `1440px`）拍图并核查控制台，独立视觉审查员仅看截图与控制台，不读大段源码，按图底对比度、视觉层级、非纯色编码、光学对齐与防抖、四态与零结果救援、容器防溢出 6 维输出可复测结论。
 
 ## 五、暂停恢复与可恢复工作集接力
 
 - **暂停与恢复**：临时暂停执行 `blueprint-cli pause`，恢复执行 `blueprint-cli resume` + `status` 核对在途租约与差异；暂停/恢复均不解除主规划者代码写锁，不以超时自动退役成员；暂停期间钩子自动阻断 `monitor` 发 `[stall]` 与调用 `schedule` 续定定时器，防止空转。
-- **跨根自动接力（`/relay`）**：多阶段蓝图自动绑定 `.tiangong/relay-state.json`。仅当全图无 `in_progress` 切片、无在途/待核实可写尝试、本代际已有新增可恢复成果（含已交回待审）且触达换棒红线（默认 `300K` / 末项 `380K` / `1` 次压缩 / `35` worker）时，执行 `node "<RELAY_CLI>" handoff --workspace "<项目根>"`：先冻结新增派工，原票据确认后继接管后才递增 `generation`、保持主规划者写锁。未确认时在原后继内 `relay-cli reconcile`，严禁重发。新会话接收「可恢复工作集」（审批指纹、已冻结契约、已验收摘要、待复核/阻塞项与下一批全图就绪候选）。
+- **跨根自动接力（`/relay`）与跨棒滞留硬停**：多阶段蓝图自动绑定 `.tiangong/relay-state.json`。仅当全图无 `in_progress` 切片、无在途/待核实可写尝试、本代际已有新增可恢复成果（含已交回待审）且触达换棒红线（默认 `300K` / 末项 `380K` / `1` 次压缩 / `35` worker）时，执行 `node "<RELAY_CLI>" handoff --workspace "<项目根>"`：先冻结新增派工，原票据确认后继接管后才递增 `generation`、保持主规划者写锁。若连续 `2` 棒停留在同一阶段且新增已验收切片与已落地阶段均为 `0`，`handoff` 返回退出码 `4`（`RELAY_STAGE_STAGNATED`）硬停，禁止继续自动拉起下一棒，须原地汇报卡点并在根会话由用户单独输入 `批准继续接力 <阶段ID> <签名>` 后方可续接。未确认时在原后继内 `relay-cli reconcile`，严禁重发。新会话接收「可恢复工作集」（审批指纹、已冻结契约、已验收摘要、待复核/阻塞项与下一批全图就绪候选）。

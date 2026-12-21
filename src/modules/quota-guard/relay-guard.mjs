@@ -140,6 +140,34 @@ export function evaluateRelayPreInvocation(payload, ctx, { getHierarchy } = {}) 
   });
   if (!evalRes.active) return null;
   if (!evalRes.shouldRelay) {
+    if (evalRes.blockedBy === 'stage_stagnated' && evalRes.stagnation?.approvePrompt) {
+      if (typeof getHierarchy === 'function' && getHierarchy()?.self?.isChild) return null;
+      const stagKey = `${conversationId}::relayStagnated::${evalRes.metrics.hopCount}::${evalRes.stagnation.stageId}`;
+      if (!hasStateKey(stagKey, { dataDir, now })) {
+        markStateKey(stagKey, { stageId: evalRes.stagnation.stageId, stagnantHops: evalRes.stagnation.stagnantHops }, { dataDir, now });
+        appendEvent({
+          ts: now,
+          event: 'PreInvocation',
+          rule: 'relay_stage_stagnated',
+          action: 'inject',
+          conversationId,
+          target: `${evalRes.stagnation.stageId} (stagnant=${evalRes.stagnation.stagnantHops}/${evalRes.stagnation.limit})`,
+          reason: evalRes.reasons.join('；')
+        }, { dataDir });
+        return {
+          injectSteps: [{
+            systemMessage: {
+              systemMessage: [
+                `【天工跨棒滞留硬停】阶段 ${evalRes.stagnation.stageId} 已连续 ${evalRes.stagnation.stagnantHops} 棒无新增已验收切片/已落地阶段（上限 ${evalRes.stagnation.limit} 棒），自动换棒已被硬阻断。`,
+                `- 禁止再拉起下一棒原地空转；请立即收口并向用户汇报当前卡点、剩余缺陷归属（[INTRODUCED] vs [PRE-EXISTING]）及处置建议。`,
+                `- 若用户拍板确需继续换棒，须由用户在当前根会话单独输入：${evalRes.stagnation.approvePrompt}`
+              ].join('\n')
+            }
+          }]
+        };
+      }
+      return null;
+    }
     if (evalRes.blockedBy === 'blueprint_in_progress' && !evalRes.metrics?.activeBusinessWorkers?.length) {
       try {
         const hint = openingReadHint(currentEngineering(payload, ctx), payload, ctx, evalRes.metrics?.ctxTokens);

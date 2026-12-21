@@ -133,13 +133,32 @@ export function engineeringReport(bp, schedule) {
   if (inReview.length) lines.push(`待独立复核：${list(inReview.map(s => s.id))}`);
   const attempts = Array.isArray(bp.runtime?.attempts) ? bp.runtime.attempts : [];
   const repairAlerts = [];
+  const hardStopAlerts = [];
   for (const phase of bp.phases) {
-    const limit = Number.isSafeInteger(phase.stages?.review?.maxRepairRounds) ? phase.stages.review.maxRepairRounds : 3;
+    const softLimit = Number.isSafeInteger(phase.stages?.review?.maxRepairRounds) ? phase.stages.review.maxRepairRounds : 3;
+    const baseHardLimit = Number.isSafeInteger(phase.stages?.review?.hardRepairRounds)
+      ? Math.max(softLimit + 1, phase.stages.review.hardRepairRounds)
+      : Math.max(5, softLimit + 2);
+    const baseTotalLimit = Math.max(8, baseHardLimit + 3);
     for (const s of phase.stages.build.waves.flatMap(w => w.slices)) {
       if (s.status === 'accepted' || s.status === 'skipped' || s.status === 'in_progress') continue;
-      const count = attempts.filter(a => a && a.sliceId === s.id && a.mode === 'repair' && a.status !== 'aborted').length;
-      if (count >= limit) repairAlerts.push(`${s.id}(已返修${count}/${limit})`);
+      const valid = attempts.filter(a => a && a.sliceId === s.id && a.mode === 'repair' && a.status !== 'aborted');
+      const reviewCount = valid.filter(a => a.repairKind !== 'build').length;
+      const buildCount = valid.length - reviewCount;
+      const ev = bp.runtime?.sliceEvidence?.[s.id] || {};
+      const extra = Math.max(0, Math.floor(Number(ev.extraRepairBudget || 0) || 0));
+      const hardLimit = baseHardLimit + extra;
+      const totalLimit = baseTotalLimit + extra;
+      const suffix = buildCount > 0 ? `+编译${buildCount}` : '';
+      if (reviewCount >= hardLimit || valid.length >= totalLimit) {
+        hardStopAlerts.push(`${s.id}(审改${reviewCount}/${hardLimit}${suffix})`);
+      } else if (reviewCount >= softLimit) {
+        repairAlerts.push(`${s.id}(审改${reviewCount}/${softLimit}${suffix})`);
+      }
     }
+  }
+  if (hardStopAlerts.length) {
+    lines.push(`返修硬熔断拦截：${list(hardStopAlerts, 4)} 已达硬上限，禁止自填 --design-reviewed 继续叠补丁，须由当前根会话用户显式拍板（批准续修或收敛放行）。`);
   }
   if (repairAlerts.length) {
     lines.push(`返修熔断提醒：${list(repairAlerts, 4)} 须先回设计层冻结不变量，grant-repair 带 --design-reviewed（≥8字）方可继续授修。`);

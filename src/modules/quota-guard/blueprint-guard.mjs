@@ -1047,12 +1047,19 @@ function extractWriteTargetPaths(toolName, args, fallbackRoot) {
   return paths;
 }
 
+const CLI_MANAGED_STATE_FILES = new Set([
+  '.tiangong/swarm-blueprint.json',
+  '.tiangong/relay-state.json'
+]);
+
 function isCoordinatorAllowedPlanPath(absPath, workspaceRoot) {
   if (!workspaceRoot || !absPath) return true;
   const rel = relative(resolve(workspaceRoot), resolve(absPath)).replace(/\\/g, '/');
   // 工作区外部路径（如 scratch/tmp/artifact）不由主规划者写锁拦截
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) return true;
   const lower = process.platform === 'win32' ? rel.toLowerCase() : rel;
+  // 工程蓝图与接力状态文件仅允许经 blueprint-cli / relay-cli 写入，禁止主规划直改绕过熔断/滞留门禁
+  if (CLI_MANAGED_STATE_FILES.has(lower)) return false;
   if (lower === '.tiangong' || lower.startsWith('.tiangong/')) return true;
   if (lower === '.system_generated/swarm/plan.json' || lower.endsWith('/.system_generated/swarm/plan.json')) return true;
   return false;

@@ -261,15 +261,17 @@ test('finalAuditScope=phase_only 解耦切片重复终审且释放 >500 行增�
   assert.equal(sliceNeedsFinal(phase, snap600, { digest: snap600.scopedDigest, repairs: 1 }, slice), false);
   assert.ok(reviewCandidate(bp, phase, slice, snap600, { digest: snap600.scopedDigest, repairs: 1 }));
 
-  // 显式标注 slice.requireFinalAudit 或 repairs >= 2 仍触发切片终审（默认 slice_and_phase 下同样尊重 slice.requireFinalAudit）
+  // phase_only 下：切片级仅显式标注 slice.requireFinalAudit 才叠加切片终审（不再因 repairs >= 2 叠加三重终审）；
+  // 默认 slice_and_phase 下同样尊重 slice.requireFinalAudit 与 repairs >= 2
   assert.equal(sliceNeedsFinal(phase, snap600, { digest: snap600.scopedDigest, repairs: 0 }, { ...slice, requireFinalAudit: true }), true);
-  assert.equal(sliceNeedsFinal(phase, snap600, { digest: snap600.scopedDigest, repairs: 2 }, slice), true);
+  assert.equal(sliceNeedsFinal(phase, snap600, { digest: snap600.scopedDigest, repairs: 2 }, slice), false);
   const defaultPhaseSmall = {
     id: 'P1',
     stages: { review: { strategy: 'single', requireCleanFinalAudit: false } }
   };
   const smallSnap = { ok: true, scopedDigest: 'c'.repeat(64), scopedFiles: ['src/a.js'], lineCounts: { 'src/a.js': 20 } };
   assert.equal(sliceNeedsFinal(defaultPhaseSmall, smallSnap, { digest: smallSnap.scopedDigest, repairs: 0 }, slice), false);
+  assert.equal(sliceNeedsFinal(defaultPhaseSmall, smallSnap, { digest: smallSnap.scopedDigest, repairs: 2 }, slice), true);
   assert.equal(sliceNeedsFinal(defaultPhaseSmall, smallSnap, { digest: smallSnap.scopedDigest, repairs: 0 }, { ...slice, requireFinalAudit: true }), true);
 
   // describeReview 输出正交并行建议

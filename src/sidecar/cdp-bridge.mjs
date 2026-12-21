@@ -165,7 +165,7 @@ import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.7.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.8.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -276,6 +276,7 @@ const POLICY_KEY_LABELS = Object.freeze({
   'sessionRelay.maxCompactions': '被动压缩换棒阈值',
   'sessionRelay.maxWorkers': '单会话业务 Worker 上限',
   'sessionRelay.maxHops': '最大连续自动接力棒数',
+  'sessionRelay.maxStagnantHops': '同阶段滞留硬停连续棒数上限',
   'sessionRelay.confirmRunningTimeoutSec': '接力确认超时（秒）',
   'evolution.enabled': '启用主动演进与跨端记忆',
   'evolution.autoEvolveEnabled': '空闲且配额充足时自动提炼与复审',

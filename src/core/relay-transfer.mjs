@@ -17,7 +17,7 @@ import { loadSettings } from './settings.mjs';
 import { getStateDir, getStateKey, markStateKey } from './state.mjs';
 import { assertManagedFile } from './tiangong-home.mjs';
 import {
-  bindRelayConversation, checkQuotaBlockedForRelay, getRelayBinding, inspectSwarmBusinessWorkers, readRelayState, sanitizeRelayState
+  bindRelayConversation, checkQuotaBlockedForRelay, computeRelayStageWatermark, getRelayBinding, inspectSwarmBusinessWorkers, readRelayState, recordRelayHopLedger, sanitizeRelayState
 } from './relay.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -192,9 +192,11 @@ export function reserveTransfer(initial, ticket, boundary, { projectId, model, b
     if (!check.allowed || !check.engineering || sourceBusy(ticket.source, ctx)) return false;
     const snapshot = candidate(state.workspaceRoot);
     if (!snapshot || snapshot.branch !== branch) return false;
+    const wm = computeRelayStageWatermark(state, bp);
     ticket.transfer = { blueprintId: bp.id, createdAt: bp.createdAt, generation: bp.runtime.generation,
       approvalHash: bp.approvalHash, candidate: snapshot.digest, branch, workset: check.workset,
-      packageHash: packageHash(state, bp), projectId, model, baselineCommit };
+      packageHash: packageHash(state, bp), projectId, model, baselineCommit,
+      acceptedSlices: wm.acceptedSlices, landedPhases: wm.landedPhases, completedStages: wm.completedStages };
     const path = receiptPath(state.workspaceRoot, ticket.source, ctx);
     if (existsSync(path)) return false;
     state.pendingHandoff = ticket;
@@ -301,10 +303,15 @@ function acceptTransfer(initial, id, target, ctx, pending) {
     if (!bindOwner(target, state.workspaceRoot, ctx)) return pending;
     state.activeConversationId = target;
     state.hopCount++;
-    state.hops.push({ hopIndex: state.hopCount, fromConversationId: ticket.source, toConversationId: target,
+    const hopRecord = { hopIndex: state.hopCount, fromConversationId: ticket.source, toConversationId: target,
       stageId: ticket.stageId, baselineCommit: t.baselineCommit, model: t.model, spawnedAt: ticket.at,
+      ...(Number.isSafeInteger(t.acceptedSlices) ? { acceptedSlices: t.acceptedSlices } : {}),
+      ...(Number.isSafeInteger(t.landedPhases) ? { landedPhases: t.landedPhases } : {}),
+      ...(Number.isSafeInteger(t.completedStages) ? { completedStages: t.completedStages } : {}),
       handoffAt, blueprintId: t.blueprintId, createdAt: t.createdAt, sourceGeneration: t.generation,
-      workset: t.workset, ticketStamp: receipt.stamp });
+      workset: t.workset, ticketStamp: receipt.stamp };
+    state.hops.push(hopRecord);
+    recordRelayHopLedger(state, hopRecord, { dataDir: ctx.dataDir, now: handoffAt });
     const stage = state.stages.find(s => s.id === ticket.stageId);
     if (stage) stage.conversationId = target;
     state.updatedAt = handoffAt;

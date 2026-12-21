@@ -1,6 +1,8 @@
 // 增量只裁剪本片的读回范围。检查点、当前独立成员和机检仍须重新核实，阶段审查不走此路径。
 // 多轮已验收后再次单步返修时，每个未变文件均直溯其原始完整读回验收证明，绝不串接未读证明。
 import { createHash } from 'node:crypto';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { collectBlueprintGraph, evaluateCondition } from './blueprint-graph.mjs';
 import { detectCredentialLabel } from './privacy-redact.mjs';
 
@@ -10,25 +12,13 @@ const hash = /^[a-f0-9]{64}$/;
 export const DEFAULT_REVIEW_SHARD_MAX_TOKENS = 160000;
 export const DEFAULT_REVIEW_SHARD_MAX_FILES = 18;
 
-export function sliceNeedsFinal(phase, snapshot, checkpoint, slice = null, previous = null) {
+export function sliceNeedsFinal(phase, snapshot, checkpoint, slice = null) {
   const files = snapshot.scopedFiles || [];
   if (slice?.requireFinalAudit === true) return true;
   if (phase?.stages?.review?.finalAuditScope === 'phase_only') {
-    const prevRepairs = (
-      previous &&
-      Number.isSafeInteger(previous.checkpoint?.repairs) &&
-      Number(previous.acceptedAt) > 0 &&
-      Number(previous.checkpoint?.at) <= Number(previous.acceptedAt) &&
-      Number(previous.acceptedAt) < Number(checkpoint?.at || 0)
-    ) ? previous.checkpoint.repairs : -1;
-    // 仅针对已验收基线的单步续修放行增量；连环未验收返修 ≥2 轮或轮次异常回退仍强制单切片终审
-    if (prevRepairs >= 0 && Number.isSafeInteger(checkpoint?.repairs) && checkpoint.repairs < prevRepairs) {
-      return true;
-    }
-    const unacceptedRepairs = prevRepairs >= 0 && Number.isSafeInteger(checkpoint?.repairs)
-      ? checkpoint.repairs - prevRepairs
-      : Number(checkpoint?.repairs || 0);
-    return Boolean(unacceptedRepairs >= 2 || files.length > 35);
+    // phase_only 将干净 L1 终审统一收敛在阶段合流点执行一次；
+    // 切片级仅对显式声明 requireFinalAudit: true 触发切片终审，不再因返修轮次或文件数叠加三重全审。
+    return false;
   }
   return Boolean(phase.stages.review.requireCleanFinalAudit || checkpoint.repairs >= 2 || files.length > 35 ||
     files.reduce((n, f) => n + (snapshot.lineCounts?.[f] ?? 501), 0) > 500);
@@ -39,12 +29,11 @@ function requirements(phase, slice) {
     ...(slice.kind === 'freeze' ? [] : phase.requires || [])])];
 }
 
-// 构造当前候选快照的审查指纹。previous 仅在已验收且单步递增返修（phase_only）时用于判断是否豁免单切片终审。
-export function reviewCandidate(bp, phase, slice, snapshot, checkpoint, previous = null) {
-  const detail = snapshot.review;
-  if (bp.version !== 3 || !bp.orchestration || !detail?.complete || snapshot.isFullFallback ||
-      !snapshot.scopedFiles.length || sliceNeedsFinal(phase, snapshot, checkpoint, slice, previous) ||
-      checkpoint.digest !== snapshot.scopedDigest || !bp.approvalHash) return null;
+// 统一计算审查上下文指纹与上游依赖集合（已验收基线与未验收分片账本共享同一真相源）。
+export function computeReviewContext(bp, phase, slice, snapshot) {
+  const detail = snapshot?.review;
+  if (bp?.version !== 3 || !bp.orchestration || !detail?.complete || snapshot?.isFullFallback ||
+      !snapshot?.scopedFiles?.length || !bp.approvalHash) return null;
   const graph = collectBlueprintGraph(bp);
   const versions = [];
   const upstream = new Set();
@@ -74,6 +63,13 @@ export function reviewCandidate(bp, phase, slice, snapshot, checkpoint, previous
     ...(slice.requireFinalAudit ? ['slice_final'] : [])]);
   const files = Object.fromEntries(snapshot.scopedFiles.map(name => [digest(name), detail.versions[name]]));
   return { context, files, upstream };
+}
+
+// 构造当前候选快照的审查指纹。previous 仅在已验收且单步递增返修时用于判断是否豁免单切片终审。
+export function reviewCandidate(bp, phase, slice, snapshot, checkpoint, previous = null) {
+  if (!checkpoint || checkpoint.digest !== snapshot?.scopedDigest ||
+      sliceNeedsFinal(phase, snapshot, checkpoint, slice, previous)) return null;
+  return computeReviewContext(bp, phase, slice, snapshot);
 }
 
 function normalizeProofEntry(raw) {
@@ -316,6 +312,330 @@ export function planReviewShards(
   };
 }
 
+const MANIFEST_HIGH_FANOUT_RE = /(?:^|\/)(?:package\.json|tsconfig[^/]*\.json|[^/]+\.(?:csproj|sln|props|targets)|Cargo\.toml|go\.mod|pyproject\.toml)$/i;
+const SHARED_HIGH_FANOUT_RE = /(?:^|\/)(?:I[A-Z][A-Za-z0-9_]*\.cs|[^/]*(?:AuthContext|Context|Contracts?|Interfaces?|Helpers?|SqlHelper|Constants?|Options?|Models?|Entities|Dtos?|Extensions?|Registration|Shared|Common)\.cs|(?:index|types?|contracts?|constants?|schema|context|store|helpers?|utils?|shared|common)\.(?:[cm]?[jt]sx?|d\.ts)|(?:__init__|types|models|schemas|constants|context|helpers|utils|mod|lib)\.(?:py|go|rs))$/i;
+
+/**
+ * 判定切片内部某文件是否属于高扇出共享枢纽（接口、上下文、公共 helper、契约 DTO 或工程清单）。
+ * 该类文件在返修中被改动时，必须联动失效引用它的未改动分片，防跨分片契约/调用面暗病漏检。
+ */
+export function isHighFanoutSharedFile(filePath) {
+  const norm = String(filePath || '').trim().replace(/\\/g, '/');
+  if (!norm) return false;
+  return MANIFEST_HIGH_FANOUT_RE.test(norm) || SHARED_HIGH_FANOUT_RE.test(norm);
+}
+
+const BARREL_STEM_RE = /^(?:index|__init__|mod|lib)$/i;
+
+function rawFileStem(filePath) {
+  const norm = String(filePath || '').trim().replace(/\\/g, '/');
+  const base = norm.slice(norm.lastIndexOf('/') + 1);
+  return base.replace(/(?:\.d)?\.[A-Za-z0-9]+$/, '').split('.')[0];
+}
+
+function fileStemForCoupling(filePath) {
+  const stem = rawFileStem(filePath);
+  if (!stem || BARREL_STEM_RE.test(stem)) return '';
+  return stem.length >= 4 && /^[A-Za-z_][A-Za-z0-9_]*$/.test(stem) ? stem : '';
+}
+
+function parentDirToken(filePath) {
+  const norm = String(filePath || '').trim().replace(/\\/g, '/');
+  const parts = norm.split('/').filter(Boolean);
+  if (parts.length < 2) return '';
+  const dirName = parts[parts.length - 2];
+  return dirName.length >= 3 && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(dirName) ? dirName : '';
+}
+
+function dirSubtreePrefix(filePath) {
+  const norm = String(filePath || '').trim().replace(/\\/g, '/');
+  const idx = norm.lastIndexOf('/');
+  return idx >= 0 ? norm.slice(0, idx + 1) : '';
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 检查未改动分片是否引用了本轮改动的高扇出共享文件。
+ * - 清单/配置类高扇出改动保守联动全部候选分片；
+ * - 短名（mod.rs/lib.rs）与桶入口文件（index.* / __init__.py）逐文件独立联动同目录子树并扫描父目录模块名；
+ * - 其余源码类高扇出改动按标识符词边界快速扫描候选分片磁盘文本（单文件 <=4MB，无法读取时保守联动）。
+ */
+export function findCoupledShards(candidateShards, highFanoutFiles, { workspaceRoot = '' } = {}) {
+  const coupledIds = new Set();
+  if (!Array.isArray(candidateShards) || !candidateShards.length || !Array.isArray(highFanoutFiles) || !highFanoutFiles.length) {
+    return coupledIds;
+  }
+  const normalizedHf = highFanoutFiles.map(f => String(f || '').trim().replace(/\\/g, '/')).filter(Boolean);
+  if (normalizedHf.some(f => MANIFEST_HIGH_FANOUT_RE.test(f))) {
+    for (const s of candidateShards) coupledIds.add(s.id);
+    return coupledIds;
+  }
+
+  const root = workspaceRoot ? resolve(workspaceRoot) : '';
+  const scanTokens = new Set();
+  const fallbackGroups = new Set();
+
+  for (const hf of normalizedHf) {
+    const stem = fileStemForCoupling(hf);
+    if (!stem) {
+      // 短 stem 或桶/入口文件（mod.rs / lib.rs / index.ts / __init__.py）：
+      // 先保守联动同目录及子目录分片，再补充父目录名供跨目录模块导入扫描，绝不被其他改动文件吞掉兜底。
+      const prefix = dirSubtreePrefix(hf);
+      for (const s of candidateShards) {
+        if (coupledIds.has(s.id)) continue;
+        const hitSubtree = s.files.some(f => {
+          const nf = String(f || '').trim().replace(/\\/g, '/');
+          return prefix ? nf.startsWith(prefix) : !nf.includes('/');
+        });
+        if (hitSubtree) coupledIds.add(s.id);
+      }
+      const pTok = parentDirToken(hf);
+      if (pTok) scanTokens.add(pTok);
+      fallbackGroups.add(shardGroupKey(hf));
+    } else {
+      scanTokens.add(stem);
+      fallbackGroups.add(shardGroupKey(hf));
+    }
+  }
+
+  if (!root) {
+    for (const s of candidateShards) {
+      if (!coupledIds.has(s.id) && s.files.some(f => fallbackGroups.has(shardGroupKey(f)))) {
+        coupledIds.add(s.id);
+      }
+    }
+    return coupledIds;
+  }
+
+  const tokens = [...scanTokens];
+  if (!tokens.length) return coupledIds;
+  const stemRegex = new RegExp(`\\b(?:${tokens.map(escapeRegExp).join('|')})\\b`);
+  for (const shard of candidateShards) {
+    if (coupledIds.has(shard.id)) continue;
+    let matched = false;
+    for (const rel of shard.files) {
+      const abs = join(root, rel);
+      try {
+        if (!existsSync(abs)) {
+          matched = true;
+          break;
+        }
+        const st = statSync(abs);
+        if (st.size > 4 * 1024 * 1024) {
+          matched = true;
+          break;
+        }
+        const content = readFileSync(abs, 'utf8');
+        if (stemRegex.test(content)) {
+          matched = true;
+          break;
+        }
+      } catch {
+        matched = true;
+        break;
+      }
+    }
+    if (matched) coupledIds.add(shard.id);
+  }
+  return coupledIds;
+}
+
+/**
+ * 未验收态分片级审查账本复用规划（选项 A：按分片级复用 + 高扇出文件联动）：
+ * - 上轮已有足够独立审查员（单审 ≥1、双审/正交 ≥2；L1 必含核心模型）完整读回并 PASS 0/0/0 的文件，
+ *   若本轮未改动、所在分片 0 文件改动且未受高扇出共享文件变动（含回滚）联动波及，则整片自动复用；
+ * - 上下文/契约/输入/锁文件任意变动时全量失效，绝不错误复用。
+ */
+export function buildInReviewLedgerPlan({
+  bp,
+  phase,
+  slice,
+  snapshot,
+  checkpoint,
+  ledger = [],
+  disallowedIds = new Set(),
+  requireCoreCoverage = false,
+  requiredCount = 1,
+  workspaceRoot = ''
+} = {}) {
+  if (!checkpoint || checkpoint.digest !== snapshot?.scopedDigest || !Array.isArray(ledger) || !ledger.length) return null;
+  const ctx = computeReviewContext(bp, phase, slice, snapshot);
+  if (!ctx) return null;
+  const needCount = Math.max(1, Math.floor(Number(requiredCount) || 1));
+  const blocked = disallowedIds instanceof Set ? disallowedIds : new Set(disallowedIds || []);
+
+  // 从最新到最旧挑选匹配当前上下文且身份独立的账本记录（双审/正交 L1 允许 1 核心 + 1 轻量，核心覆盖在逐文件层强校验）
+  const eligibleEntries = ledger
+    .filter(e =>
+      e && typeof e === 'object' &&
+      e.context === ctx.context &&
+      hash.test(e.digest || '') &&
+      typeof e.reviewerId === 'string' && hash.test(e.reviewerId) &&
+      !blocked.has(e.reviewerId) &&
+      Number.isFinite(e.checkpointAt) && Number.isFinite(e.reportAt) &&
+      e.reportAt < checkpoint.at &&
+      (needCount > 1 || !requireCoreCoverage || e.isCoreReviewer === true) &&
+      e.files && typeof e.files === 'object'
+    )
+    .sort((a, b) => (b.reportAt || 0) - (a.reportAt || 0));
+  if (!eligibleEntries.length) return null;
+
+  // 逐账本条目核查高扇出共享文件相对该条目审查时的快照版本是否变化（防 v1 -> v2 -> v1 回滚漏联动）
+  const currentHighFanoutFiles = snapshot.scopedFiles.filter(isHighFanoutSharedFile);
+  const currentHfVersions = new Map(currentHighFanoutFiles.map(f => [f, ctx.files[digest(f)]]));
+  const entryCoupledFiles = new Map();
+  const detectedHighFanoutChanges = new Set();
+
+  for (const entry of eligibleEntries) {
+    const prevHfSnap = entry.highFanoutSnapshot && typeof entry.highFanoutSnapshot === 'object' && !Array.isArray(entry.highFanoutSnapshot)
+      ? entry.highFanoutSnapshot
+      : null;
+    const changedForEntry = [];
+    if (!prevHfSnap) {
+      // 缺少历史高扇出快照时保守将当前全部高扇出文件视为相对变化
+      if (currentHighFanoutFiles.length) changedForEntry.push(...currentHighFanoutFiles);
+    } else {
+      for (const [hf, curVer] of currentHfVersions) {
+        if (prevHfSnap[hf] !== curVer) changedForEntry.push(hf);
+      }
+      for (const prevHf of Object.keys(prevHfSnap)) {
+        if (!currentHfVersions.has(prevHf)) changedForEntry.push(prevHf);
+      }
+    }
+    if (changedForEntry.length) {
+      for (const f of changedForEntry) detectedHighFanoutChanges.add(f);
+      const entryFileCandidates = snapshot.scopedFiles
+        .filter(f => entry.files[digest(f)] === ctx.files[digest(f)] && !changedForEntry.includes(f))
+        .map(f => ({ id: f, files: [f] }));
+      const coupled = findCoupledShards(entryFileCandidates, changedForEntry, { workspaceRoot });
+      entryCoupledFiles.set(entry, coupled);
+    }
+  }
+
+  // 逐文件汇总经独立审查员 PASS 的有效记录（同一审查员取最新一条；且排除相对该条目受高扇出联动失效的文件）
+  const passesByFile = new Map();
+  const coupledFilesByEntry = new Set();
+  for (const name of snapshot.scopedFiles) {
+    const key = digest(name);
+    const curVer = ctx.files[key];
+    if (!hash.test(curVer || '')) return null;
+    const byReviewer = new Map();
+    for (const entry of eligibleEntries) {
+      if (entry.files[key] !== curVer) continue;
+      if (entryCoupledFiles.get(entry)?.has(name)) {
+        coupledFilesByEntry.add(name);
+        continue;
+      }
+      if (!byReviewer.has(entry.reviewerId)) {
+        byReviewer.set(entry.reviewerId, entry);
+      }
+    }
+    const entries = [...byReviewer.values()];
+    const hasCore = !requireCoreCoverage || entries.some(e => e.isCoreReviewer === true);
+    if (entries.length >= needCount && hasCore) {
+      // 优先保留核心审查员 + 最新异构/独立审查员，凑满 needCount
+      const selected = [];
+      if (requireCoreCoverage) {
+        const core = entries.find(e => e.isCoreReviewer === true);
+        if (core) selected.push(core);
+      }
+      for (const e of entries) {
+        if (selected.length >= needCount) break;
+        if (!selected.includes(e)) selected.push(e);
+      }
+      passesByFile.set(name, selected);
+    }
+  }
+  if (!passesByFile.size || passesByFile.size === snapshot.scopedFiles.length) return null;
+
+  const modifiedOrUncovered = snapshot.scopedFiles.filter(f => !passesByFile.has(f));
+  const highFanoutChanged = [...new Set([
+    ...modifiedOrUncovered.filter(isHighFanoutSharedFile),
+    ...detectedHighFanoutChanges
+  ])];
+
+  // 分片级复用单元：多片场景沿用 planReviewShards 确定的分片；单大片内按审查员组合分片
+  const fullSharding = planReviewShards(snapshot.scopedFiles, {
+    fileBytes: snapshot.fileBytes,
+    lineCounts: snapshot.lineCounts
+  });
+  let units;
+  if (fullSharding.shards.length > 1) {
+    units = fullSharding.shards;
+  } else {
+    const byGroup = new Map();
+    const unpassed = [];
+    for (const f of snapshot.scopedFiles) {
+      const selected = passesByFile.get(f);
+      if (!selected) {
+        unpassed.push(f);
+        continue;
+      }
+      const ek = selected.map(e => `${e.digest}:${e.reviewerId}`).sort().join('|');
+      if (!byGroup.has(ek)) byGroup.set(ek, { id: `passed-${byGroup.size + 1}`, files: [] });
+      byGroup.get(ek).files.push(f);
+    }
+    units = [...byGroup.values(), ...(unpassed.length ? [{ id: 'changed', files: unpassed }] : [])];
+  }
+
+  // 仅当整片内 100% 文件均满足 needCount + 核心模型覆盖时，该分片才具备复用候选资格
+  const candidateReusableUnits = [];
+  const baseRequiredFiles = [];
+  const coupledByHighFanout = [];
+  for (const unit of units) {
+    if (unit.files.length > 0 && unit.files.every(f => passesByFile.has(f))) {
+      candidateReusableUnits.push(unit);
+    } else {
+      baseRequiredFiles.push(...unit.files);
+      if (unit.files.some(f => coupledFilesByEntry.has(f))) {
+        coupledByHighFanout.push(unit.id);
+      }
+    }
+  }
+  if (!candidateReusableUnits.length) return null;
+
+  // 高扇出共享文件变动时联动失效引用它的候选分片
+  const coupledIds = findCoupledShards(candidateReusableUnits, highFanoutChanged, { workspaceRoot });
+  const reusable = [];
+  const required = [...baseRequiredFiles];
+  for (const unit of candidateReusableUnits) {
+    if (coupledIds.has(unit.id)) {
+      required.push(...unit.files);
+      if (!coupledByHighFanout.includes(unit.id)) coupledByHighFanout.push(unit.id);
+    } else {
+      reusable.push(...unit.files);
+    }
+  }
+  if (!reusable.length || !required.length) return null;
+
+  // 按原始账本条目归组，供验收阶段对宿主回执逐条实时重放核验（双审/正交保留全部 needCount 位独立审查员条目）
+  const entryGroupsMap = new Map();
+  for (const f of reusable) {
+    for (const entry of (passesByFile.get(f) || [])) {
+      const ek = `${entry.digest}:${entry.reviewerId}`;
+      if (!entryGroupsMap.has(ek)) entryGroupsMap.set(ek, { entry, files: [] });
+      entryGroupsMap.get(ek).files.push(f);
+    }
+  }
+  const ledgerEntries = [...entryGroupsMap.values()];
+  const evidence = digest(ledgerEntries.map(g => [g.entry.digest, g.entry.reviewerId, g.files.slice().sort()]));
+  return {
+    kind: 'in_review_ledger',
+    context: ctx.context,
+    upstream: ctx.upstream,
+    requiredCount: needCount,
+    required: required.sort(),
+    reusable: reusable.sort(),
+    coupledByHighFanout,
+    highFanoutChanged,
+    ledgerEntries,
+    evidence
+  };
+}
+
 // 文件名和标识也可能夹带指令、路径或凭据。提示只允许普通相对片段，不插入命令、报文和异常原文。
 export function displayName(value) {
   if (typeof value !== 'string' || value.length > 160 || !/^[\p{L}\p{N}._ /-]+$/u.test(value) ||
@@ -325,9 +645,9 @@ export function displayName(value) {
 
 const preview = list => list.slice(0, 5).join('、') + (list.length > 5 ? `等 ${list.length} 项` : '');
 
-export const REVIEW_GUIDANCE = '逐个 read_file 读完整文件；删除项在工程根目录逐个执行 git diff --no-ext-diff --no-textconv --no-renames HEAD -- 相对路径，须有完整补丁。若输出截断，签发前用 read_file 读全本步骤的 output.txt；遇 Partial read，按相同行区间和返回的 ByteOffset 续读至末尾。只读审查不编译、不运行脚本或测试，机检另由主规划执行。';
+export const REVIEW_GUIDANCE = '逐个 read_file 读完整文件；删除项在工程根目录逐个执行 git diff --no-ext-diff --no-textconv --no-renames HEAD -- 相对路径，须有完整补丁。若输出截断，签发前用 read_file 读全本步骤的 output.txt；遇 Partial read，按相同行区间和返回的 ByteOffset 续读至末尾。只读审查不编译、不运行脚本或测试，机检另由主规划执行。审查聚焦变更锚点与本阶段不变量，缺陷须标注 [INTRODUCED] 或 [PRE-EXISTING]；存量非关键项记入技术债不阻断本片。';
 
-export function describeReview(phase, slice, snapshot, checkpoint, plan, acceptedBaseline = null) {
+export function describeReview(phase, slice, snapshot, checkpoint, plan, acceptedBaseline = null, { diffAnchors = null, convergeMode = '' } = {}) {
   const final = checkpoint && sliceNeedsFinal(phase, snapshot, checkpoint, slice, acceptedBaseline || plan?.previous || null);
   const stale = !snapshot.ok || !checkpoint || checkpoint.digest !== snapshot.scopedDigest;
   const strategy = phase?.stages?.review?.strategy || 'single';
@@ -348,28 +668,66 @@ export function describeReview(phase, slice, snapshot, checkpoint, plan, accepte
     fileCount: s.fileCount,
     estTokens: s.estTokens
   }));
+  const isLedgerReuse = plan?.kind === 'in_review_ledger';
+  const evidenceRef = isLedgerReuse ? plan.evidence : plan?.previous?.receiptRef;
+  const sanitizedAnchors = {};
+  if (diffAnchors && typeof diffAnchors === 'object') {
+    for (const f of rawRequired) {
+      const info = diffAnchors[f];
+      if (!info) continue;
+      const safeName = displayName(f);
+      if (safeName === '〔已隐藏〕') continue;
+      sanitizedAnchors[safeName] = {
+        added: Number(info.added || 0),
+        removed: Number(info.removed || 0),
+        hunks: Array.isArray(info.hunks) ? info.hunks.slice(0, 8) : [],
+        ...(info.moreHunks > 0 ? { moreHunks: Number(info.moreHunks) } : {}),
+        ...(info.isNewFile ? { isNewFile: true } : {}),
+        ...(info.isDeletedFile ? { isDeletedFile: true } : {})
+      };
+    }
+  }
   const item = {
     phaseId: displayName(phase.id), sliceId: displayName(slice.id), mode: plan ? 'incremental' : 'full',
+    ...(plan ? { reuseKind: isLedgerReuse ? 'in_review_ledger' : 'accepted_baseline' } : {}),
     ...(strategy === 'orthogonal' ? { strategy } : {}),
     requireFinal: Boolean(final), ...(stale ? {} : { digest: checkpoint.digest }),
     deleted: (snapshot.deletedFiles || []).filter(f => snapshot.scopedFiles?.includes(f)).map(displayName),
     required: rawRequired.map(displayName), dependencies,
     reusable: (plan?.reusable || []).map(displayName),
+    ...(isLedgerReuse && plan.highFanoutChanged?.length ? { highFanoutChanged: plan.highFanoutChanged.map(displayName) } : {}),
+    ...(isLedgerReuse && plan.coupledByHighFanout?.length ? { coupledByHighFanout: plan.coupledByHighFanout } : {}),
+    ...(Object.keys(sanitizedAnchors).length ? { diffAnchors: sanitizedAnchors } : {}),
+    ...(convergeMode ? { convergeMode } : {}),
     ...(rawSharding.sharded ? {
       sharded: true,
       totalEstTokens: rawSharding.totalEstTokens,
       shards: sanitizedShards
     } : {}),
-    ...(plan ? { evidence: plan.previous.receiptRef } : {})
+    ...(evidenceRef ? { evidence: evidenceRef } : {})
   };
-  const action = stale ? '重新交回并完整审查' : final ? '完整初审及全新独立终审' : plan ? '增量独立复核' : '完整独立审查';
+  const action = stale
+    ? '重新交回并完整审查'
+    : final
+      ? (plan ? '分片增量复核后执行全新独立终审' : '完整初审及全新独立终审')
+      : plan
+        ? (isLedgerReuse ? '返修分片增量复核' : '增量独立复核')
+        : '完整独立审查';
   const orthogonalHint = !stale && strategy === 'orthogonal' ? '（建议并行派 2–3 名正交视角审查员首轮扫清）' : '';
   const shardHint = !stale && rawSharding.sharded
     ? `；建议拆为 ${sanitizedShards.length} 个分片并行派审（约 ${Math.round(rawSharding.totalEstTokens / 1000)}K tokens，每片 ≤${Math.round(rawSharding.maxTokens / 1000)}K 防爆压缩，并集覆盖 100% 即可签发）`
     : '';
+  const highFanoutHint = isLedgerReuse && plan.coupledByHighFanout?.length
+    ? `；高扇出共享文件改动（${preview(item.highFanoutChanged || [])}）已联动重审 ${plan.coupledByHighFanout.length} 个关联分片`
+    : '';
+  const convergeHint = convergeMode === 'critical_only'
+    ? '；已启用用户拍板收敛口径（仅阻断 Critical 与明确越权/崩溃/数据损坏，其余记技术债）'
+    : '';
   const line = `- ${item.sliceId} ${action}${orthogonalHint}：${preview(item.required) || '待核实范围'}` +
     (dependencies.length ? `；核对依赖 ${preview(dependencies)}` : '') +
-    (plan ? `；可复用已审 ${preview(item.reusable)}（${item.evidence.slice(0, 12)}）；新成员读回，主规划重跑机检` : '') +
+    (plan ? `；可复用已审 ${preview(item.reusable)}（${String(evidenceRef || '').slice(0, 12)}）；新成员读回，主规划重跑机检` : '') +
+    highFanoutHint +
+    convergeHint +
     shardHint +
     (item.deleted.length ? `；删除 ${item.deleted.length} 项须读完整差异` : '') +
     (stale ? '' : `；派审前 check-acceptance --slice ${item.sliceId} 查必读清单及机检`);

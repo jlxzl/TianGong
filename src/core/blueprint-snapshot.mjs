@@ -518,3 +518,126 @@ export function captureBlueprintSnapshot(workspaceRoot, { environment = '', comm
     return { ok: false, reason: '无法取得完整、稳定的 Git 工作树证据，请重新核验' };
   }
 }
+
+/**
+ * 采集只读变更锚点（仅返回行段与增删行数，绝不回传源码正文，防凭据泄露）。
+ * 供审查简报明确区分本次改动行（[INTRODUCED] 焦点）与存量上下文。
+ */
+export function captureReviewDiffAnchors(workspaceRoot, files = [], { baseHead = '' } = {}) {
+  try {
+    if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim() || !isAbsolute(workspaceRoot)) return {};
+    const list = Array.isArray(files) ? [...new Set(files.filter(f => typeof f === 'string' && f.trim()))].slice(0, 200) : [];
+    if (!list.length) return {};
+    for (const f of list) checkPath(f);
+    const root = resolve(workspaceRoot);
+    const deadline = Date.now() + 3000;
+    const git = gitReader(root, deadline, { raw: true });
+    const head = git('rev-parse', '--verify', 'HEAD').replace(/\r?\n$/, '');
+    const compareBase = (typeof baseHead === 'string' && OID.test(baseHead)) ? baseHead : (OID.test(head) ? 'HEAD' : '');
+    const anchors = {};
+    if (compareBase) {
+      const numstatRaw = git('-c', 'core.quotepath=false', '--literal-pathspecs', 'diff', '--numstat', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', compareBase, '--', ...list);
+      for (const row of numstatRaw.split('\0').filter(Boolean)) {
+        const parts = row.split('\t');
+        if (parts.length < 3) continue;
+        const added = parts[0] === '-' ? 0 : Math.max(0, Number(parts[0]) || 0);
+        const removed = parts[1] === '-' ? 0 : Math.max(0, Number(parts[1]) || 0);
+        const file = parts.slice(2).join('\t');
+        anchors[file] = { added, removed, hunks: [], moreHunks: 0, isNewFile: false };
+      }
+      const patchRaw = git('-c', 'core.quotepath=false', '--literal-pathspecs', 'diff', '--unified=0', '--no-renames', '--no-ext-diff', '--no-textconv', compareBase, '--', ...list);
+      let currentFile = '';
+      let pendingNewFile = false;
+      let pendingOldFile = '';
+      let currentIsDeleted = false;
+      for (const line of patchRaw.split(/\r?\n/)) {
+        if (line.startsWith('diff --git ')) {
+          currentFile = '';
+          pendingNewFile = false;
+          pendingOldFile = '';
+          currentIsDeleted = false;
+          continue;
+        }
+        if (line === '--- /dev/null') {
+          pendingNewFile = true;
+          pendingOldFile = '';
+          continue;
+        }
+        if (line.startsWith('--- a/')) {
+          pendingNewFile = false;
+          pendingOldFile = line.slice(6);
+          continue;
+        }
+        if (line === '+++ /dev/null') {
+          currentFile = pendingOldFile;
+          currentIsDeleted = Boolean(currentFile);
+          pendingNewFile = false;
+          if (currentFile) {
+            if (!anchors[currentFile]) {
+              anchors[currentFile] = { added: 0, removed: 0, hunks: [], moreHunks: 0, isNewFile: false, isDeletedFile: true };
+            } else {
+              anchors[currentFile].isDeletedFile = true;
+            }
+          }
+          continue;
+        }
+        if (line.startsWith('+++ b/')) {
+          currentFile = line.slice(6);
+          currentIsDeleted = false;
+          if (currentFile) {
+            if (!anchors[currentFile]) {
+              anchors[currentFile] = { added: 0, removed: 0, hunks: [], moreHunks: 0, isNewFile: pendingNewFile };
+            } else if (pendingNewFile) {
+              anchors[currentFile].isNewFile = true;
+            }
+          }
+          pendingNewFile = false;
+          continue;
+        }
+        if (currentFile && line.startsWith('@@ ')) {
+          const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+          if (!m) continue;
+          const oldStart = Number(m[1]);
+          const oldCount = m[2] === undefined ? 1 : Number(m[2]);
+          const newStart = Number(m[3]);
+          const newCount = m[4] === undefined ? 1 : Number(m[4]);
+          let range;
+          if (currentIsDeleted || newCount === 0) {
+            range = oldCount <= 1 ? `del@L${oldStart}` : `del@L${oldStart}-L${oldStart + oldCount - 1}`;
+          } else {
+            range = newCount === 1 ? `L${newStart}` : `L${newStart}-L${newStart + newCount - 1}`;
+          }
+          const rec = anchors[currentFile];
+          if (!rec) continue;
+          if (rec.hunks.length < 8) rec.hunks.push(range);
+          else rec.moreHunks += 1;
+        }
+      }
+    }
+    // 未跟踪新建文件不出现在 git diff 中，按磁盘总行数标记为全文件新增锚点
+    for (const file of list) {
+      if (anchors[file]) continue;
+      const abs = join(root, file);
+      const st = assertManagedFile(root, abs, { bigint: true });
+      if (!st) continue;
+      const size = Number(st.size || 0);
+      if (size > 4 * 1024 * 1024) {
+        anchors[file] = { added: 0, removed: 0, hunks: ['新文件'], moreHunks: 0, isNewFile: true };
+        continue;
+      }
+      const buf = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, size)));
+      const info = hashFile(abs, st, buf, Date.now() + 1000);
+      const total = info.lines || 0;
+      anchors[file] = {
+        added: total,
+        removed: 0,
+        hunks: total > 0 ? [`L1-L${total}`] : [],
+        moreHunks: 0,
+        isNewFile: true
+      };
+    }
+    return anchors;
+  } catch {
+    return {};
+  }
+}

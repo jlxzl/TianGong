@@ -24,6 +24,7 @@ import { verificationDiagnostic } from './verification-cli.mjs';
 import { REVIEW_GUIDANCE } from '../core/engineering-review.mjs';
 import { checkBlueprintDelivery, checkSliceDelivery } from '../core/blueprint-evidence.mjs';
 import {
+  acknowledgeSliceWrites,
   advanceBlueprintStage, computeBlueprintHash, findBlueprintSlice, matchPathToScopes,
   approveBlueprint,
   checkBlueprintWorkspaceScope,
@@ -104,7 +105,8 @@ const VALUE_FLAGS = new Set([
   'scope',
   'holder',
   'contract',
-  'design-reviewed'
+  'design-reviewed',
+  'repair-kind'
 ]);
 
 const NON_EMPTY_VALUE_FLAGS = new Set([
@@ -120,7 +122,8 @@ const NON_EMPTY_VALUE_FLAGS = new Set([
   'attempt',
   'resource',
   'action',
-  'design-reviewed'
+  'design-reviewed',
+  'repair-kind'
 ]);
 
 function parseBoolLiteral(rawVal) {
@@ -293,7 +296,7 @@ function outputBlueprint(payload, exitCode, { compact = false, outcome = '', tex
 function printUsage() {
   process.stdout.write([
     '天工（TianGong）依赖驱动工程施工蓝图 CLI（v3 / v1、v2 只读迁移）',
-    '用法：node dist/blueprint-cli.mjs <init|validate|approve|migrate|revise|pause|resume|reassign|grant-repair|confirm|resource|invalidate|advance|check-scope|check-acceptance|test-plan|test-report|status|render-board|close> [选项]',
+    '用法：node dist/blueprint-cli.mjs <init|validate|approve|migrate|revise|pause|resume|reassign|grant-repair|acknowledge-writes|confirm|resource|invalidate|advance|check-scope|check-acceptance|test-plan|test-report|status|render-board|close> [选项]',
     '',
     '常用选项：',
     '  --workspace <路径>          项目根目录（默认当前目录）',
@@ -313,7 +316,9 @@ function printUsage() {
     '  --status <pending|in_progress|in_review|accepted|blocked|completed|skipped> 目标状态（v2/v3 编排切片开工由 swarm.add/invoke_subagent 自动预占，禁手工 --slice ... --status in_progress）',
     '  --member / --owner <名字>   reassign / grant-repair 指定目标工程师（Swarm 限 1–24 字符）',
     '  --model <模型ID>            grant-repair 指定目标工程师模型档位',
-    '  --design-reviewed <说明>    grant-repair 触达返修熔断线（默认 3 轮）后，附 ≥8 字架构/不变量收敛说明才可续修',
+    '  --design-reviewed <说明>    grant-repair 触达软熔断（默认 3 轮）后，附 ≥8 字架构/不变量收敛说明才可续修；触达硬熔断（默认审查 5 轮或含编译累计 8 轮）须用户显式拍板',
+    '  --repair-kind <review|build> grant-repair 区分审查返修（默认 review）与编译修复（build，须存在真实构建/测试失败回执）',
+    '  acknowledge-writes --slice <ID> [--workspace <路径>] [--conversation <ID>] 经根会话用户发送「确认写入归属 <切片ID> <签名>」后合规登记历史脏文件/未授权写入归属',
     '  --attempt <ID> --identity <标识> confirm 确认派工回执/超时/撤销（孤儿无 attempt 在途切片可用 --slice <ID> --status aborted 核实回退）',
     '  --action <acquire|release> --resource <键> --holder <ID> resource 管理独占资源锁',
     '  --contract <ID>             invalidate 按契约 ID 失效下游证据',
@@ -427,16 +432,52 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         model: typeof flags.model === 'string' ? flags.model : '',
         reason: typeof flags.reason === 'string' ? flags.reason : '',
         designReviewed: typeof flags['design-reviewed'] === 'string' ? flags['design-reviewed'] : '',
+        repairKind: typeof flags['repair-kind'] === 'string' ? flags['repair-kind'] : 'review',
+        dataDir,
+        appDataDir
+      });
+      const decisionCodes = new Set(['REPAIR_CIRCUIT_BREAKER', 'REPAIR_HARD_STOP', 'STRUCTURAL_BLOCKER', 'BUILD_FAILURE_EVIDENCE_REQUIRED']);
+      const exitCode = res.ok
+        ? CLI_EXIT_CODES.OK
+        : (decisionCodes.has(res.code) ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.ERROR);
+      const textLines = res.ok
+        ? [`已向 ${flags.member || flags.owner} 授予切片 ${res.sliceId} 受控修复权（${res.attemptId}，类型=${res.repairKind || 'review'}）`]
+        : [
+            `! ${res.message || res.code}`,
+            ...(res.extendPrompt ? [`  追加轮次口令（根会话用户输入）：${res.extendPrompt}`] : []),
+            ...(res.convergePrompt ? [`  收敛放行口令（根会话用户输入）：${res.convergePrompt}`] : []),
+            ...(res.acknowledgePrompt ? [`  归属签认口令（根会话用户输入）：${res.acknowledgePrompt}`] : [])
+          ];
+      return emitBlueprintOutput({ command, ...res }, exitCode, {
+        compact,
+        textLines,
+        doneFields: { attemptId: res.attemptId || '', sliceId: res.sliceId || '', code: res.code || '' }
+      });
+    }
+    if (command === 'acknowledge-writes') {
+      const res = acknowledgeSliceWrites({
+        workspaceRoot,
+        blueprintPath,
+        conversationId,
+        sliceId: typeof flags.slice === 'string' ? flags.slice : '',
         dataDir,
         appDataDir
       });
       const exitCode = res.ok
         ? CLI_EXIT_CODES.OK
-        : (res.code === 'REPAIR_CIRCUIT_BREAKER' ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.ERROR);
+        : (res.code === 'WRITE_ACK_REQUIRED' ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.ERROR);
+      const textLines = res.ok
+        ? [res.alreadyClean
+            ? res.message
+            : `已核实根会话用户签认并登记切片 ${res.sliceId} 写入归属（签名 ${String(res.signature || '').slice(0, 12)}）`]
+        : [
+            `! ${res.message || res.code}`,
+            ...(res.acknowledgePrompt ? [`  根会话用户输入：${res.acknowledgePrompt}`] : [])
+          ];
       return emitBlueprintOutput({ command, ...res }, exitCode, {
         compact,
-        textLines: [res.ok ? `已向 ${flags.member || flags.owner} 授予切片 ${res.sliceId} 受控修复权（${res.attemptId}）` : `! ${res.message || res.code}`],
-        doneFields: { attemptId: res.attemptId || '', sliceId: res.sliceId || '', code: res.code || '' }
+        textLines,
+        doneFields: { sliceId: res.sliceId || '', code: res.code || '', signature: res.signature || '' }
       });
     }
     if (command === 'confirm') {
@@ -733,14 +774,43 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
             ...review.shards.map(s => `  [${s.id}] (${s.group}, ${s.fileCount} 文件, ~${Math.round((s.estTokens || 0) / 1000)}K): ${s.files.join(', ')}`)
           ]
           : [];
-        const lines = review ? [result.summary, `当前快照：${review.digest}`, REVIEW_GUIDANCE,
+        const formatRequiredLine = (name) => {
+          const base = `${review.deleted.includes(name) ? '读删除补丁' : '必读'}：${name}`;
+          const anchor = review.diffAnchors?.[name];
+          if (!anchor) return base;
+          const rangeText = anchor.hunks?.length
+            ? `: ${anchor.hunks.join(', ')}${anchor.moreHunks ? ` +${anchor.moreHunks}段` : ''}`
+            : '';
+          const tag = anchor.isDeletedFile
+            ? `删除文件 -${anchor.removed}`
+            : (anchor.isNewFile ? `新文件 +${anchor.added}` : `+${anchor.added}/-${anchor.removed}`);
+          return `${base} [变更锚点 ${tag}${rangeText}]`;
+        };
+        const ackWsArg = bp.workspaceRoot ? ` --workspace "${bp.workspaceRoot}"` : '';
+        const ackConvArg = bp.activeConversationId ? ` --conversation "${bp.activeConversationId}"` : '';
+        const structuralLines = result.hasStructuralBlocker
+          ? [
+            `[结构性硬阻塞 · 严禁先空转派审] 存在不可通过继续审改自愈的写入归属异常，请先向用户汇报并处置：`,
+            ...(result.structuralBlockers || []).map(b => `  - ${b}`),
+            ...(result.acknowledgePrompt ? [`  合规签认：请用户在当前根会话单独输入「${result.acknowledgePrompt}」，再执行 blueprint-cli acknowledge-writes --slice ${found.slice.id}${ackWsArg}${ackConvArg}`] : [])
+          ]
+          : [];
+        const lines = review ? [
+          ...structuralLines,
+          result.summary,
+          `当前快照：${review.digest}`,
+          REVIEW_GUIDANCE,
           ...shardLines,
-          ...review.required.map(name => `${review.deleted.includes(name) ? '读删除补丁' : '必读'}：${name}`),
-          ...(result.reusedFrom ? ['已重放主规划机检，原验收切片：' + result.reusedFrom] : result.verifyCmd ? [`${result.requiresCommandRevision ? '待修订的查询命令（不要重跑）' : '快照后主规划机检'}：${result.verifyCmd}`] : [])] : [];
+          ...review.required.map(formatRequiredLine),
+          ...(result.reusedFrom ? ['已重放主规划机检，原验收切片：' + result.reusedFrom] : result.verifyCmd ? [`${result.requiresCommandRevision ? '待修订的查询命令（不要重跑）' : '快照后主规划机检'}：${result.verifyCmd}`] : [])
+        ] : [...structuralLines];
         if (result.ok) lines.push('预检通过，尚未验收；实际放行时重新核实。');
         else lines.push(...(result.issues || [result.message]).map(issue => `! ${issue}`));
+        const checkExitCode = result.ok
+          ? CLI_EXIT_CODES.OK
+          : (result.hasStructuralBlocker ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.ERROR);
         return emitBlueprintOutput({ command, sliceId: found.slice.id, preflight: true, ...result },
-          result.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, { compact, textLines: lines, doneFields: { code: result.code || '' } });
+          checkExitCode, { compact, textLines: lines, doneFields: { code: result.code || '' } });
       }
       const phase = bp?.phases.find(p => p.id === flags.phase);
       if (!phase || bp.version !== 3 || bp.approvalHash !== computeBlueprintHash(bp) || !validateBlueprint(bp).ok ||

@@ -13,7 +13,7 @@
 
 ## 3. 日常独立代码审查（默认双出口开启，单次跳过 `#skip-review`）
 - **触发阈值**：单轮修改实质业务源码达 `>= 3` 个文件或 `>= 60` 行（排除纯文档/纯单测/锁文件）时，在 `git commit` 或最终收尾前，须派独立只读审查子代理盲审 `git diff` 与项目自检清单（`docs/review-checklist.md` 或 `.tiangong/review-checklist.md`），遵循天工审查技能协议（`review` / `tiangong-review`）。
-- **客观证据与零自签**：仅修复有客观证据（`file:line` + 触发序列 + 真实运行时后果）的缺陷；若审查后又修改实质代码，须重新复核并再次验证后再交付。
+- **客观证据、归属分级与零自签**：仅修复有客观证据（`file:line` + 触发序列 + 真实运行时后果）的缺陷，并标注 `[INTRODUCED]` 或 `[PRE-EXISTING]`（存量非关键隐患记入技术债清单，不阻断本轮收口）；若审查后又修改实质代码，须重新复核并再次验证后再交付。
 
 ## 4. 前端与交互工艺（`ui-craft` / `tiangong-ui-craft`，单次跳过 `#skip-ui-craft`）
 - 涉及产品前端页面、组件、样式或客户端交互时（不含 `docs/` 离线评审 HTML），遵循天工前端工艺技能（`ui-craft` / `tiangong-ui-craft`）：先输出 1 行白话 Design Read；已有项目严格读取并沿用 `.tiangong/design-system.md` / `DESIGN.md` 与既有样式体系，不擅自换色板或套用 AI 模板壳；交付前保证 Normal/Loading/Empty/Error 四态完备、竞态防护、合成层动效与无障碍底线，并运行前端静态体检 CLI 核验硬伤归零。

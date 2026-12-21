@@ -1,5 +1,5 @@
 // 只从宿主的根/成员关系和配对回执生成事实，不接收 CLI 提交的成员名单、测试结论或源码。
-import { readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { relative, resolve, join, isAbsolute, basename } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -28,8 +28,19 @@ import { isSafeConversationId, unwrapJsonString } from './insights-contract.mjs'
 import { checkDatabasePaths, requirePlainPath } from './secret-scan.mjs';
 import { getStateKey, markStateKey } from './state.mjs';
 import { loadSettings } from './settings.mjs';
-import { captureBlueprintSnapshot, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
-import { buildAcceptedReviewRecord, compareReview, describeReview, displayName, planReviewShards, reviewCandidate, sliceNeedsFinal } from './engineering-review.mjs';
+import { captureBlueprintSnapshot, captureReviewDiffAnchors, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
+import {
+  buildAcceptedReviewRecord,
+  buildInReviewLedgerPlan,
+  compareReview,
+  computeReviewContext,
+  describeReview,
+  displayName,
+  isHighFanoutSharedFile,
+  planReviewShards,
+  reviewCandidate,
+  sliceNeedsFinal
+} from './engineering-review.mjs';
 import { reviewReadbacks, trackReviewRead, verificationReceipts } from './blueprint-review-reads.mjs';
 import {
   extractBatchSearchDiffEvidence,
@@ -665,6 +676,7 @@ function readMember(row, dir, root) {
   const receipts = collectBlueprintReceipts(entries, root, { memberDir });
   // 只有根会话的完整、单独用户输入可以签认；引文、工具输出、子成员消息与重复转述均不算。
   const signoffs = [], authorizations = [], revisions = [];
+  const repairApprovals = [], convergeApprovals = [], writeAcks = [], relayApprovals = [];
   if (!row.parentConversationId) for (const e of entries) {
     if (e.type !== 'USER_INPUT' || e.truncated_fields?.length || e.status !== 'DONE') continue;
     const text = /^<USER_REQUEST>\s*([^<>\r\n]+?)\s*<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*<\/ADDITIONAL_METADATA>)?\s*$/.exec(String(e.content || '').trim())?.[1];
@@ -675,10 +687,25 @@ function readMember(row, dir, root) {
     if (action === '验收签认' && target && !startsAt) signoffs.push({ requirementId, candidateDigest, reportDigest: target, signerId: digest(['host-user',row.projectId]), at });
     if (action === '生产验收授权' && endsAt && !extra) authorizations.push({ requirementId, candidateDigest, target, authorizedAt: at,
       startsAt: Date.parse(startsAt), endsAt: Date.parse(endsAt) });
+    if (action === '批准续修' && requirementId && candidateDigest && target && !startsAt) {
+      if (/^[1-5]$/.test(candidateDigest) && /^[a-f0-9]{64}$/.test(target)) {
+        repairApprovals.push({ sliceId: requirementId, extraRounds: Number(candidateDigest), signature: target, at });
+      }
+    }
+    if (action === '收敛放行' && requirementId && candidateDigest && !target && /^[a-f0-9]{64}$/.test(candidateDigest)) {
+      convergeApprovals.push({ sliceId: requirementId, signature: candidateDigest, at });
+    }
+    if (action === '确认写入归属' && requirementId && candidateDigest && !target && /^[a-f0-9]{64}$/.test(candidateDigest)) {
+      writeAcks.push({ sliceId: requirementId, signature: candidateDigest, at });
+    }
+    if (action === '批准继续接力' && requirementId && candidateDigest && !target && /^[a-f0-9]{64}$/.test(candidateDigest)) {
+      relayApprovals.push({ stageId: requirementId, signature: candidateDigest, at });
+    }
   }
   return { id: digest(row.conversationId), name: row.agentName, parent: row.parentConversationId,
     idle: row.status === 'CASCADE_RUN_STATUS_IDLE' && !row.notFullyIdle, killed: row.killed,
     descriptor: readDescriptor(row, dir), signoffs, authorizations, revisions,
+    repairApprovals, convergeApprovals, writeAcks, relayApprovals,
     models: [...new Set(replies.map(e => e.model))], receipts,
     hasMutatingActivity: hasMutatingReviewToolCall(replies, receipts),
     tools: replies.flatMap(e => (e.tool_calls || []).map(c => c.name)), first: Date.parse(entries[0]?.created_at) };
@@ -1301,7 +1328,43 @@ function resolvePhaseReviewPolicy(phase, roles) {
   };
 }
 
-function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRootHashes, checkpoint, digestId, changedSet, disallowedIds, disallowedNames, roles, snapshot, workspaceRoot, allowedReviewModels = null }) {
+// 收集某位发表非 PASS 结论的审查员在结论前触及的目标范围文件（含完整/部分 read_file、删除补丁、diff hunk 与只读切片操作），
+// 且仅与本切片目标集合求交；若交集为空说明该 FAIL 未定位到具体目标文件（或仅读了无关文档），按全局无定向 FAIL 处理。
+function failTouchedTargetFiles(receipts, reportAt, targetKeySet) {
+  const touched = new Set();
+  const addIfTarget = (rawPath) => {
+    if (!rawPath || typeof rawPath !== 'string') return;
+    const key = normPathKey(rawPath);
+    if (targetKeySet.has(key)) touched.add(key);
+  };
+  for (const r of (receipts || [])) {
+    if (!(r.at <= reportAt && (r.completedAt ?? r.at) <= reportAt)) continue;
+    if (r.name === 'read_file' && r.path) addIfTarget(r.path);
+    if (Array.isArray(r.patches)) {
+      for (const p of r.patches) addIfTarget(p);
+    }
+    if (r.diffHunks instanceof Map) {
+      for (const p of r.diffHunks.keys()) addIfTarget(p);
+    }
+    if (r.batchDiffHunks instanceof Map) {
+      for (const p of r.batchDiffHunks.keys()) addIfTarget(p);
+    }
+    if (r.diffDeleted instanceof Set) {
+      for (const p of r.diffDeleted) addIfTarget(p);
+    }
+    if (r.batchDiffDeleted instanceof Set) {
+      for (const p of r.batchDiffDeleted) addIfTarget(p);
+    }
+    if (Array.isArray(r.operations)) {
+      for (const op of r.operations) {
+        if (op?.path) addIfTarget(op.path);
+      }
+    }
+  }
+  return [...touched];
+}
+
+function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRootHashes, checkpoint, digestId, changedSet, disallowedIds, disallowedNames, roles, snapshot, workspaceRoot, allowedReviewModels = null, allowPartialPass = false }) {
   const rootSet = allowedRoots || new Set([root]);
   const rootHashSet = allowedRootHashes || new Set([digest(root)]);
   const changedKeySet = new Set([...changedSet].map(normPathKey));
@@ -1312,6 +1375,32 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
     ? new Set([...allowedReviewModels].map(x => String(x || '').trim().toLowerCase()).filter(Boolean))
     : new Set(coreModel ? [coreModel] : []);
   const reports = [], excluded = [], gaps = [];
+  const failedFileKeys = new Set();
+  let untargetedFail = false;
+
+  if (allowPartialPass) {
+    // 部分通过采集（供未验收分片账本使用）：凡任何独立成员在同一快照上发表了非 PASS 结论，
+    // 其触及的目标范围文件（含完整/部分读回与删除补丁）一律视为受损不得入账；若无具体目标文件归属（含仅读无关文档）则整轮不可入账。
+    for (const m of members) {
+      if (rootHashSet.has(m.id) || !rootSet.has(m.parent) || !m.idle) continue;
+      if (disallowedIds.has(m.id) || disallowedNames.has(String(m.name || '').toLowerCase())) continue;
+      const current = (m.receipts || []).filter(r => r.at >= checkpoint.at && r.passed);
+      const verdicts = current.filter(r => r.name === 'post_message' && typeof r.report === 'string' && r.report.startsWith('TG-REVIEW ' + digestId + ' '));
+      if (!verdicts.length) continue;
+      const hasFail = verdicts.some(r => !r.report.startsWith('TG-REVIEW ' + digestId + ' PASS 0/0/0\n') ||
+        r.report.split('\n').slice(1).join('').trim().length < 10);
+      if (!hasFail) continue;
+      const failReport = verdicts.at(-1);
+      const touched = failTouchedTargetFiles(current, failReport.at, changedKeySet);
+      if (!touched.length) {
+        untargetedFail = true;
+        break;
+      }
+      for (const p of touched) failedFileKeys.add(p);
+    }
+    if (untargetedFail) return { reports: [], excluded, gaps, untargetedFail: true, failedFileKeys };
+  }
+
   for (const m of members) {
     if (rootHashSet.has(m.id) || !rootSet.has(m.parent) || !m.idle) continue;
     if (disallowedIds.has(m.id) || disallowedNames.has(String(m.name || '').toLowerCase())) continue;
@@ -1329,6 +1418,7 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
     }
     if (verdicts.some(r => !r.report.startsWith('TG-REVIEW ' + digestId + ' PASS 0/0/0\n') ||
         r.report.split('\n').slice(1).join('').trim().length < 10)) {
+      if (allowPartialPass) continue;
       return { reports: [], excluded, gaps, error: '独立审查尚未清零，请修复缺陷并在新快照由全新独立成员复核' };
     }
     const report = verdicts.at(-1);
@@ -1349,6 +1439,10 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
       excluded.push({ at: report.at, message: `${displayName(m.name)} 的通过结论不采信：${reason}；未核实读回 ${uncovered.length} 项${names}，请新派独立复核` });
       continue;
     }
+    const cleanPaths = allowPartialPass
+      ? [...new Set(paths)].filter(p => !failedFileKeys.has(p))
+      : [...new Set(paths)];
+    if (!cleanPaths.length) continue;
     const boardHistoryRead = (m.receipts || []).some(
       r => r.name === 'read_board' && (Number.isFinite(r.readBoardSince) || r.readBoardChannel === '*')
     );
@@ -1361,13 +1455,18 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
       final: /^final-\d+$/.test(m.name) || /^TG-FINAL(?:\r?\n|$)/m.test(report.report),
       first: m.first,
       at: report.at,
-      paths: [...new Set(paths)],
+      paths: cleanPaths,
       boardHistoryRead,
       independenceLevel: 'new_member_independent_review'
     });
   }
   const lastExcluded = Math.max(0, ...excluded.map(x => x.at));
-  return { reports: excluded.length ? reports.filter(r => r.first > lastExcluded) : reports, excluded, gaps };
+  return {
+    reports: excluded.length ? reports.filter(r => r.first > lastExcluded) : reports,
+    excluded,
+    gaps,
+    ...(allowPartialPass ? { untargetedFail, failedFileKeys } : {})
+  };
 }
 
 // 先按发起时刻选最后一次尝试，再查唯一终态，避免迟到的后台成功盖过新失败。
@@ -1482,11 +1581,128 @@ function verifiedPreviousReview(plan, context, count, { allowedReviewModels = nu
   return true;
 }
 
+// 实时重放核验未验收态分片账本：
+// 1. 逐条回到宿主原始轨迹重核历史 PASS 分片，严禁凭本地状态盲信放行；
+// 2. 强制核查所有后续检查点是否存在针对同文件（或本切片无定向）的 FAIL 结论，有则立即作废旧 PASS；
+// 3. 在双审/正交（count >= 2）与 L1 核心覆盖策略下，要求每个复用文件均独立满足 count 位审查员与核心模型覆盖。
+function verifiedInReviewLedger(plan, context, { allowedReviewModels = null, requireCoreCoverage = false, count = 1 } = {}) {
+  if (!plan || plan.kind !== 'in_review_ledger' || !Array.isArray(plan.ledgerEntries) || !plan.ledgerEntries.length) {
+    return { ok: false, reviewerIds: [] };
+  }
+  const needCount = Math.max(1, Math.floor(Number(count) || 1));
+  const reusableFiles = Array.isArray(plan.reusable) ? plan.reusable : [];
+  if (!reusableFiles.length) return { ok: false, reviewerIds: [] };
+
+  const rootSet = context.allowedRoots || new Set([context.root]);
+  const rootHashSet = context.allowedRootHashes || new Set([digest(context.root)]);
+  const reusableKeySet = new Set(reusableFiles.map(normPathKey));
+  // FAIL 文件归属必须相对全切片目标文件集计算（合并当前 scopedFiles 与历史账本 prevScopedFiles），
+  // 防止其他分片审查员仅读 modA 报 FAIL、未读 modB 时被误判为对整切片无定向 FAIL 而错误拒签 modB 复用。
+  const allSliceKeySet = new Set([
+    ...reusableKeySet,
+    ...(context.snapshot?.scopedFiles || []).map(normPathKey),
+    ...plan.ledgerEntries.flatMap(g => (g?.entry?.prevScopedFiles || []).map(normPathKey))
+  ]);
+  const knownSliceDigests = new Set([
+    ...(Array.isArray(plan.knownSliceDigests) ? plan.knownSliceDigests : []),
+    ...plan.ledgerEntries.map(g => g?.entry?.digest).filter(Boolean),
+    ...(context.snapshot?.scopedDigest ? [context.snapshot.scopedDigest] : [])
+  ]);
+
+  // 预先扫描所有独立成员在各轮快照中发表的 FAIL 结论，防止旧快照 PASS 在后续快照被判 FAIL 后仍被静默复用
+  const laterFails = [];
+  for (const m of (context.members || [])) {
+    if (rootHashSet.has(m.id) || !rootSet.has(m.parent) || !m.idle) continue;
+    if (context.disallowedIds.has(m.id) || context.disallowedNames?.has(String(m.name || '').toLowerCase())) continue;
+    const passedReceipts = (m.receipts || []).filter(r => r.passed);
+    for (const r of passedReceipts) {
+      if (r.name !== 'post_message' || typeof r.report !== 'string') continue;
+      const vm = /^TG-REVIEW ([a-f0-9]{64}) (.+)/.exec(r.report);
+      if (!vm) continue;
+      const vDigest = vm[1];
+      const isValidPass = r.report.startsWith('TG-REVIEW ' + vDigest + ' PASS 0/0/0\n') &&
+        r.report.split('\n').slice(1).join('').trim().length >= 10;
+      if (isValidPass) continue;
+      const touched = failTouchedTargetFiles(passedReceipts, r.at, allSliceKeySet);
+      laterFails.push({
+        at: r.at,
+        digest: vDigest,
+        touched: new Set(touched),
+        untargetedOnSlice: touched.length === 0 && knownSliceDigests.has(vDigest)
+      });
+    }
+  }
+
+  const reviewerIds = new Set();
+  const verifiedByFile = new Map(reusableFiles.map(f => [f, new Set()]));
+  const coreCoveredFiles = new Set();
+
+  for (const group of plan.ledgerEntries) {
+    const entry = group?.entry;
+    const files = group?.files || [];
+    if (!entry || !files.length || context.disallowedIds.has(entry.reviewerId)) {
+      return { ok: false, reviewerIds: [] };
+    }
+    const replayUniverse = new Set(Array.isArray(entry.prevScopedFiles) && entry.prevScopedFiles.length ? entry.prevScopedFiles : files);
+    const { reports } = collectVerifiedReviewReports({
+      ...context,
+      checkpoint: { digest: entry.digest, at: entry.checkpointAt },
+      digestId: entry.digest,
+      changedSet: replayUniverse,
+      disallowedIds: new Set([...context.disallowedIds, ...(entry.authorsAtHarvest || [])]),
+      allowedReviewModels,
+      allowPartialPass: true
+    });
+    const matched = reports.find(r => !r.final && r.id === entry.reviewerId && r.at <= entry.reportAt);
+    if (!matched) return { ok: false, reviewerIds: [] };
+    if (!coversFiles([matched], files)) return { ok: false, reviewerIds: [] };
+    // 若该条目中任一文件在 entry.reportAt 之后被其他独立成员判 FAIL（或同切片出现无定向 FAIL），立即拒绝复用
+    for (const f of files) {
+      const fk = normPathKey(f);
+      const taintedLater = laterFails.some(lf => lf.at > entry.reportAt && (lf.untargetedOnSlice || lf.touched.has(fk)));
+      if (taintedLater) return { ok: false, reviewerIds: [] };
+      const set = verifiedByFile.get(f);
+      if (set) set.add(matched.id);
+      if (matched.isCoreReviewer) coreCoveredFiles.add(f);
+    }
+    reviewerIds.add(matched.id);
+  }
+
+  for (const f of reusableFiles) {
+    if ((verifiedByFile.get(f)?.size || 0) < needCount) return { ok: false, reviewerIds: [] };
+    if (requireCoreCoverage && !coreCoveredFiles.has(f)) return { ok: false, reviewerIds: [] };
+  }
+  return { ok: true, reviewerIds: [...reviewerIds] };
+}
+
+export function computeWriteOwnershipSignature(bpId, sliceId, unownedFileVersions = [], unauthorizedWriterIds = []) {
+  return digest([
+    'write-ownership-ack-v1',
+    String(bpId || ''),
+    String(sliceId || ''),
+    [...unownedFileVersions].sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+    [...new Set(unauthorizedWriterIds)].sort()
+  ]);
+}
+
+function findVerifiedWriteAck(allCoordinators, sliceId, signature, bpCreatedAt, now) {
+  if (!signature || !Array.isArray(allCoordinators) || !allCoordinators.length) return null;
+  const minAt = (Number(bpCreatedAt) || 0) - 999;
+  for (const c of allCoordinators) {
+    const hit = (c.writeAcks || []).find(w =>
+      w.sliceId === sliceId && w.signature === signature && w.at <= now && w.at >= minAt
+    );
+    if (hit) return hit;
+  }
+  return null;
+}
+
 /**
  * 切片层独立证据评估（v2）：仅校对本切片局部快照、写权归属历史、审改受控转权、独立复核及本片验收命令；
  * 与本切片无关的其他切片变更不会破坏本切片证据。
  */
 export function evaluateSliceEvidence({
+  bp = null,
   slice,
   phase,
   members,
@@ -1500,7 +1716,9 @@ export function evaluateSliceEvidence({
   match,
   workspaceRoot,
   requireFinal = false,
-  reviewPlan = null, verification
+  reviewPlan = null,
+  verification,
+  now = Date.now()
 }) {
   const targetFiles = Array.isArray(snapshot?.scopedFiles) ? snapshot.scopedFiles : (snapshot?.files || []);
   if (!snapshot?.ok || !targetFiles.length) return missing('本切片没有可核实的范围变更：' + slice.id);
@@ -1508,6 +1726,7 @@ export function evaluateSliceEvidence({
   if (new Set(members.map(m => m.id)).size !== members.length || members.some(m => !m.id)) return missing('成员身份重复或缺失');
   const { allCoordinators, allowedRoots, allowedRootHashes, owns } = resolveMemberIdentityMatcher(members, root, previousRoots);
   const issues = [];
+  const structuralBlockers = [];
   if (allCoordinators.some(c => coordinatorWroteBusinessFile(c, snapshot.frozenAt))) {
     issues.push('主规划在多人工程期间直接修改了业务文件，违反主规划边界');
   }
@@ -1539,6 +1758,7 @@ export function evaluateSliceEvidence({
 
   // 核实写作者身份、实际模型档位与写入范围
   const matchedWriters = [];
+  const unauthorizedWriters = [];
   for (const m of members) {
     if (allowedRootHashes.has(m.id)) continue;
     const isOwner = [...authorizedNames].some(name => owns(m, name, sliceAttempts));
@@ -1546,8 +1766,9 @@ export function evaluateSliceEvidence({
     const wroteInSlice = m.receipts.some(r => isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt) && r.path && match(r.path, slice.writeScopes));
     if (!isOwner && !wroteInSlice) continue;
     if (!isOwner && wroteInSlice) {
+      // 无论后续用户是否签认归属，未授权写入者永久进入 authors 不得自证复核
       authors.add(m.id);
-      issues.push(`切片 ${slice.id} 存在未获授权成员写入：${displayName(m.name)}，核对派工回执、直属关系及确认身份`);
+      unauthorizedWriters.push({ id: m.id, name: displayName(m.name) });
       continue;
     }
     if (!m.idle) issues.push(`切片 ${slice.id} 写作者 ${displayName(m.name)} 尚未空闲交回`);
@@ -1585,12 +1806,50 @@ export function evaluateSliceEvidence({
       matchedWriters.push(m);
     }
   }
-  if (!matchedWriters.length) issues.push(`切片 ${slice.id} 缺少可核实的授权工程师写入回执`);
   const missingWrites = targetFiles.filter(path => {
     const key = normPathKey(path);
     return !matchedWriters.some(m => m.receipts.some(r => provesFile(r, key, snapshot)));
   });
-  if (missingWrites.length) issues.push(`切片 ${slice.id} 存在归属不明的变更文件（${missingWrites.length}）：${missingWrites.slice(0, 5).map(displayName).join('、')}`);
+
+  // 计算结构性写归属阻塞签名（统一使用 snapshot.versions，同时绑定所有归属不明文件与未授权写入者触及的切片文件，
+  // 确保未授权成员后续再次覆盖已被授权作者触及的文件时签名必变、旧签认立即失效）
+  const fileVersions = snapshot.versions || {};
+  const unauthorizedTouchedSet = new Set();
+  for (const uw of unauthorizedWriters) {
+    const memberObj = members.find(m => m.id === uw.id);
+    if (!memberObj) continue;
+    for (const r of (memberObj.receipts || [])) {
+      if (!isWriteReceipt(r) || !atOrAfterFrozen(r, snapshot.frozenAt) || !r.path) continue;
+      const rk = normPathKey(r.path);
+      const matchedTarget = targetFiles.find(tf => normPathKey(tf) === rk);
+      if (matchedTarget) unauthorizedTouchedSet.add(matchedTarget);
+    }
+  }
+  const boundFiles = [...new Set([...missingWrites, ...unauthorizedTouchedSet])].sort();
+  const boundFileVersions = boundFiles.map(p => [p, fileVersions[p] || '']);
+  const unauthorizedWriterIds = unauthorizedWriters.map(w => w.id);
+  const ownershipSignature = (boundFiles.length || unauthorizedWriters.length)
+    ? computeWriteOwnershipSignature(bp?.id || '', slice.id, boundFileVersions, unauthorizedWriterIds)
+    : '';
+  const verifiedWriteAck = ownershipSignature
+    ? findVerifiedWriteAck(allCoordinators, slice.id, ownershipSignature, bp?.createdAt || 0, now)
+    : null;
+
+  if (!matchedWriters.length && !verifiedWriteAck) {
+    issues.push(`切片 ${slice.id} 缺少可核实的授权工程师写入回执`);
+  }
+  if (!verifiedWriteAck) {
+    for (const uw of unauthorizedWriters) {
+      const msg = `切片 ${slice.id} 存在未获授权成员写入：${uw.name}，核对派工回执、直属关系及确认身份`;
+      issues.push(msg);
+      structuralBlockers.push(msg);
+    }
+    if (missingWrites.length) {
+      const msg = `切片 ${slice.id} 存在归属不明的变更文件（${missingWrites.length}）：${missingWrites.slice(0, 5).map(displayName).join('、')}`;
+      issues.push(msg);
+      structuralBlockers.push(msg);
+    }
+  }
 
   const digestId = snapshot.scopedDigest || snapshot.digest;
   if (!checkpoint || checkpoint.digest !== digestId) return missing(`切片 ${slice.id} 需要在当前局部快照重新开始独立审查`);
@@ -1612,22 +1871,40 @@ export function evaluateSliceEvidence({
   const coreCovers = (list, files) => !reviewPolicy.requireCoreCoverage || coversFiles(list.filter(r => r.isCoreReviewer), files);
   const fullInitialVerified = initial.length >= count && coversFiles(initial, targetFiles) && coreCovers(initial, targetFiles);
   let initialVerified = fullInitialVerified;
+  let usedLedger = false;
+  let ledgerReviewerIds = [];
   if (!initialVerified) {
-    const priorReviewerIds = new Set([
-      ...(reviewPlan?.previous?.reviewers || []),
-      ...((reviewPlan?.proofGroups || []).flatMap(g => g?.proof?.reviewers || []))
-    ]);
-    const fresh = reviewPlan && !requireFinal && initial.filter(r => r.first >= checkpoint.at &&
-      !priorReviewerIds.has(r.id) && reviewPlan.required.some(path => r.paths.includes(normPathKey(path))));
-    initialVerified = Boolean(fresh && fresh.length >= count && coversFiles(fresh, reviewPlan.required) &&
-      coreCovers(fresh, reviewPlan.required) &&
-      verifiedPreviousReview(reviewPlan, context, count, reviewPolicy));
+    if (reviewPlan?.kind === 'in_review_ledger' && !requireFinal) {
+      const fresh = initial.filter(r => r.first >= checkpoint.at &&
+        reviewPlan.required.some(path => r.paths.includes(normPathKey(path))));
+      const ledgerCheck = fresh.length >= count && coversFiles(fresh, reviewPlan.required) && coreCovers(fresh, reviewPlan.required)
+        ? verifiedInReviewLedger(reviewPlan, context, reviewPolicy)
+        : { ok: false, reviewerIds: [] };
+      if (ledgerCheck.ok) {
+        initialVerified = true;
+        usedLedger = true;
+        ledgerReviewerIds = ledgerCheck.reviewerIds;
+      }
+    } else {
+      const priorReviewerIds = new Set([
+        ...(reviewPlan?.previous?.reviewers || []),
+        ...((reviewPlan?.proofGroups || []).flatMap(g => g?.proof?.reviewers || []))
+      ]);
+      const fresh = reviewPlan && !requireFinal && initial.filter(r => r.first >= checkpoint.at &&
+        !priorReviewerIds.has(r.id) && reviewPlan.required.some(path => r.paths.includes(normPathKey(path))));
+      initialVerified = Boolean(fresh && fresh.length >= count && coversFiles(fresh, reviewPlan.required) &&
+        coreCovers(fresh, reviewPlan.required) &&
+        verifiedPreviousReview(reviewPlan, context, count, reviewPolicy));
+    }
     if (!initialVerified) {
       issues.push(...excluded.map(x => x.message));
       issues.push(`切片 ${slice.id} 缺少独立复核覆盖或复核成员身份不独立（改过代码或取得修复权者不得自证${reviewPolicy.requireCoreCoverage ? '；L1 切片必经核心审查模型覆盖' : ''}），缺证时须完整审查`);
     }
   }
-  const finals = reports.filter(r => r.final && initial.length >= count && r.first > Math.max(...initial.map(i => i.at)));
+  const allInitialReviewerCount = usedLedger
+    ? new Set([...initial.map(i => i.id), ...ledgerReviewerIds]).size
+    : initial.length;
+  const finals = reports.filter(r => r.final && allInitialReviewerCount >= count && initial.length > 0 && r.first > Math.max(...initial.map(i => i.at)));
   const finalMissing = requireFinal && (!initialVerified || !coversFiles(finals, targetFiles));
   if (finalMissing) {
     issues.push(`切片 ${slice.id} 需要初审清零后新建的独立终审（final-N，须为核心审查模型），完整覆盖本片`);
@@ -1648,8 +1925,24 @@ export function evaluateSliceEvidence({
   if (issues.length) {
     if (!initialVerified || finalMissing) issues.push(...new Set(gaps));
     const uncovered = list => targetFiles.filter(f => !list.some(r => r.paths.includes(normPathKey(f)))).map(displayName);
-    return { ...missing(issues.join('\n')), issues, missingWrites: missingWrites.map(displayName),
-      initialVerified, missingReview: initialVerified ? [] : uncovered(initial), missingFinal: finalMissing ? uncovered(finals) : [] };
+    const hasStructuralBlocker = structuralBlockers.length > 0;
+    return {
+      ...missing(issues.join('\n')),
+      ...(hasStructuralBlocker ? {
+        code: 'STRUCTURAL_BLOCKER',
+        needsDecision: true,
+        hasStructuralBlocker: true,
+        structuralBlockers,
+        ownershipSignature,
+        unauthorizedWriters: unauthorizedWriters.map(w => w.name),
+        acknowledgePrompt: `确认写入归属 ${slice.id} ${ownershipSignature}`
+      } : {}),
+      issues,
+      missingWrites: verifiedWriteAck ? [] : missingWrites.map(displayName),
+      initialVerified,
+      missingReview: initialVerified ? [] : uncovered(initial),
+      missingFinal: finalMissing ? uncovered(finals) : []
+    };
   }
   return {
     ok: true,
@@ -1662,14 +1955,17 @@ export function evaluateSliceEvidence({
       return [m.id, !model || l1 === l2 ? null : l1 ? 'L1' : 'L2'];
     })),
     repairers: [...repairers],
-    reviewers: reports.map(r => r.id),
+    reviewers: [...new Set([...reports.map(r => r.id), ...ledgerReviewerIds])],
     usedIncremental: Boolean(!fullInitialVerified && initialVerified),
+    usedLedger,
+    ...(verifiedWriteAck ? { writeAcknowledged: { signature: ownershipSignature, at: verifiedWriteAck.at } } : {}),
     boardHistoryRead: reports.some(r => r.boardHistoryRead),
     independenceLevel: 'new_member_independent_review'
   };
 }
 
 export function evaluateBlueprintEvidence({
+  bp = null,
   phase,
   members,
   root,
@@ -1683,7 +1979,9 @@ export function evaluateBlueprintEvidence({
   repairAuthorized = [],
   attempts = [],
   otherPhaseMemberNames = null,
-  phaseScopes = null, verification
+  phaseScopes = null,
+  verification,
+  now = Date.now()
 }) {
   const { build, review, verify, land } = phase.stages;
   const slices = build.waves.flatMap(w => w.slices);
@@ -1770,12 +2068,88 @@ export function evaluateBlueprintEvidence({
   }
   const changed = new Set(snapshot.files);
   const changedKeys = new Set(snapshot.files.map(normPathKey));
+  // 若某切片存在经根会话用户显式签认的写入归属（确认写入归属 <切片ID> <签名>），
+  // 阶段合流核验同样实时重验签名与逐文件内容哈希：
+  // 仅在 phaseVersions[filePath] === ackVer 精确匹配时采信该文件并豁免该文件上的已签认未授权写入者，
+  // 绝不把单切片未授权写入者提升为全阶段 authors（防止跨切片/改写漂白），且永久保留在 disallowedReviewers 禁止自证。
+  const ackedFileKeys = new Set();
+  const ackedUnauthorizedByFile = new Map();
+  const ackedDisallowedReviewers = new Set();
+  const grantFileAck = (filePath, writerIds) => {
+    const fk = normPathKey(filePath);
+    ackedFileKeys.add(fk);
+    if (!ackedUnauthorizedByFile.has(fk)) ackedUnauthorizedByFile.set(fk, new Set());
+    for (const uid of writerIds) {
+      ackedUnauthorizedByFile.get(fk).add(uid);
+      ackedDisallowedReviewers.add(uid);
+    }
+  };
+  if (bp?.id) {
+    const phaseVersions = snapshot.versions || {};
+    for (const slice of slices) {
+      const ack = bp.runtime?.sliceEvidence?.[slice.id]?.writeAck;
+      if (ack && /^[a-f0-9]{64}$/.test(ack.signature || '') && ack.files && typeof ack.files === 'object') {
+        const ackEntries = Object.entries(ack.files);
+        const ackWriterIds = Array.isArray(ack.unauthorizedWriterIds) ? ack.unauthorizedWriterIds : [];
+        const expectedSig = computeWriteOwnershipSignature(bp.id, slice.id, ackEntries, ackWriterIds);
+        if (expectedSig === ack.signature && findVerifiedWriteAck(allCoordinators, slice.id, ack.signature, bp.createdAt || 0, now)) {
+          for (const [filePath, ackVer] of ackEntries) {
+            if (phaseVersions[filePath] === ackVer) {
+              grantFileAck(filePath, ackWriterIds);
+            }
+          }
+          for (const uid of ackWriterIds) ackedDisallowedReviewers.add(uid);
+          continue;
+        }
+      }
+      // 兼容仅发过根会话签认口令、尚未显式运行 acknowledge-writes 落盘的场景
+      const sliceTargets = snapshot.files.filter(f => match(f, slice.writeScopes));
+      if (!sliceTargets.length) continue;
+      const sliceUnowned = sliceTargets.filter(path => {
+        const key = normPathKey(path);
+        return !members.some(m => authors.has(m.id) && m.receipts.some(r => provesFile(r, key, snapshot)));
+      });
+      const sliceUnauthorized = members.filter(m =>
+        !allowedRootHashes.has(m.id) && !authors.has(m.id) &&
+        m.receipts.some(r => isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt) && r.path && match(r.path, slice.writeScopes))
+      );
+      if (!sliceUnowned.length && !sliceUnauthorized.length) continue;
+      const sliceUnauthorizedTouched = new Set();
+      for (const m of sliceUnauthorized) {
+        for (const r of (m.receipts || [])) {
+          if (!isWriteReceipt(r) || !atOrAfterFrozen(r, snapshot.frozenAt) || !r.path) continue;
+          const rk = normPathKey(r.path);
+          const matchedTarget = sliceTargets.find(tf => normPathKey(tf) === rk);
+          if (matchedTarget) sliceUnauthorizedTouched.add(matchedTarget);
+        }
+      }
+      const boundSliceFiles = [...new Set([...sliceUnowned, ...sliceUnauthorizedTouched])].sort();
+      const sig = computeWriteOwnershipSignature(
+        bp.id,
+        slice.id,
+        boundSliceFiles.map(p => [p, phaseVersions[p] || '']),
+        sliceUnauthorized.map(m => m.id)
+      );
+      if (findVerifiedWriteAck(allCoordinators, slice.id, sig, bp.createdAt || 0, now)) {
+        const uIds = sliceUnauthorized.map(m => m.id);
+        for (const p of boundSliceFiles) grantFileAck(p, uIds);
+        for (const uid of uIds) ackedDisallowedReviewers.add(uid);
+      }
+    }
+  }
   for (const m of members) {
-    if (!authors.has(m.id) && m.receipts.some(r => isWriteReceipt(r) && changedKeys.has(normPathKey(r.path)) &&
-        atOrAfterFrozen(r, snapshot.frozenAt))) return missing('成员归属异常：非作者写入了交付范围');
+    if (authors.has(m.id)) continue;
+    const unackedWrite = (m.receipts || []).some(r => {
+      if (!isWriteReceipt(r) || !atOrAfterFrozen(r, snapshot.frozenAt) || !r.path) return false;
+      const rk = normPathKey(r.path);
+      if (!changedKeys.has(rk)) return false;
+      return !ackedUnauthorizedByFile.get(rk)?.has(m.id);
+    });
+    if (unackedWrite) return missing('成员归属异常：非作者写入了交付范围');
   }
   for (const path of snapshot.files) {
     const key = normPathKey(path);
+    if (ackedFileKeys.has(key)) continue;
     if (!members.some(m => authors.has(m.id) && m.receipts.some(r => provesFile(r, key, snapshot)))) {
       return missing('存在未合流或归属不明的变更');
     }
@@ -1792,7 +2166,7 @@ export function evaluateBlueprintEvidence({
     checkpoint,
     digestId: id,
     changedSet: changed, snapshot,
-    disallowedIds: new Set([...authors, ...allowedRootHashes]),
+    disallowedIds: new Set([...authors, ...ackedDisallowedReviewers, ...allowedRootHashes]),
     disallowedNames,
     roles,
     allowedReviewModels: phaseReviewPolicy.allowedReviewModels
@@ -1952,15 +2326,364 @@ function collectBlueprintFamilyRows(bp, { appDataDir }) {
 }
 
 // 只保存原有脏文件的路径摘要和内容摘要，不能把用户先前的改动归给新派出的成员。
+function readActiveRootActor(workspaceRoot, conversationId, { appDataDir }) {
+  if (!conversationId || !workspaceRoot) return null;
+  const row = readConversationFamilySummaries(conversationId, { appDataDir, maxAncestorHops: 0, maxDescendantDepth: 1 })
+    .find(r => r.conversationId === conversationId);
+  if (!row || row.parentConversationId || !row.projectId || row.workspaceUris.length !== 1 ||
+      relative(resolve(workspaceRoot), fileURLToPath(row.workspaceUris[0]))) return null;
+  return readMember(row, getAntigravityRoot(appDataDir), workspaceRoot);
+}
+
 export function hasRevisionApproval(bp, signature, { appDataDir, now }) {
   try {
-    const row = readConversationFamilySummaries(bp.activeConversationId, { appDataDir, maxAncestorHops: 0, maxDescendantDepth: 1 })
-      .find(r => r.conversationId === bp.activeConversationId);
-    if (!row || row.parentConversationId || !row.projectId || row.workspaceUris.length !== 1 ||
-        relative(resolve(bp.workspaceRoot), fileURLToPath(row.workspaceUris[0]))) return false;
-    const actor = readMember(row, getAntigravityRoot(appDataDir), bp.workspaceRoot);
+    const actor = readActiveRootActor(bp.workspaceRoot, bp.activeConversationId, { appDataDir });
+    if (!actor) return false;
     return actor.revisions.some(r => r.signature === signature && r.at <= now && r.at >= bp.createdAt - 999);
   } catch { return false; }
+}
+
+/**
+ * 核验根会话用户针对硬熔断切片发送的显式解锁指令：
+ * - `批准续修 <sliceId> <1-5> <signature64>`：追加 N 轮返修预算
+ * - `收敛放行 <sliceId> <signature64>`：切入仅拦 Critical/越权/崩溃/数据损坏收敛口径并追加 2 轮收口预算
+ */
+export function hasRepairHardStopApproval(bp, sliceId, signature, { appDataDir, now = Date.now() } = {}) {
+  try {
+    if (!bp?.activeConversationId || !sliceId || !/^[a-f0-9]{64}$/.test(signature || '')) {
+      return { ok: false, mode: '', extraRounds: 0, at: 0 };
+    }
+    const actor = readActiveRootActor(bp.workspaceRoot, bp.activeConversationId, { appDataDir });
+    if (!actor) return { ok: false, mode: '', extraRounds: 0, at: 0 };
+    const minAt = (Number(bp.createdAt) || 0) - 999;
+    const converge = (actor.convergeApprovals || [])
+      .filter(a => a.sliceId === sliceId && a.signature === signature && a.at <= now && a.at >= minAt)
+      .sort((a, b) => b.at - a.at)[0];
+    const extend = (actor.repairApprovals || [])
+      .filter(a => a.sliceId === sliceId && a.signature === signature && a.at <= now && a.at >= minAt)
+      .sort((a, b) => b.at - a.at)[0];
+    if (converge && (!extend || converge.at >= extend.at)) {
+      return { ok: true, mode: 'converge_critical_only', extraRounds: 2, at: converge.at };
+    }
+    if (extend) {
+      return { ok: true, mode: 'extend', extraRounds: extend.extraRounds, at: extend.at };
+    }
+    return { ok: false, mode: '', extraRounds: 0, at: 0 };
+  } catch {
+    return { ok: false, mode: '', extraRounds: 0, at: 0 };
+  }
+}
+
+/**
+ * 核验根会话用户针对历史脏文件/未授权写入发送的显式归属签认（确认写入归属 <sliceId> <signature64>）。
+ */
+export function hasWriteAcknowledgementApproval(bp, sliceId, signature, { appDataDir, now = Date.now() } = {}) {
+  try {
+    if (!bp?.activeConversationId || !sliceId || !/^[a-f0-9]{64}$/.test(signature || '')) return null;
+    const family = collectBlueprintFamilyRows(bp, { appDataDir });
+    if (!family) return null;
+    const roots = new Set([family.root, ...family.previousRoots]);
+    const dir = getAntigravityRoot(appDataDir);
+    const coordinators = [];
+    for (const row of family.rows) {
+      if (!roots.has(row.conversationId)) continue;
+      try { coordinators.push(readMember(row, dir, bp.workspaceRoot)); } catch { /* skip unreadable */ }
+    }
+    return findVerifiedWriteAck(coordinators, sliceId, signature, bp.createdAt || 0, now);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 核验根会话用户针对跨棒滞留硬停发送的显式放行指令（批准继续接力 <stageId> <signature64>）。
+ */
+export function hasRelayStagnationApproval(workspaceRoot, conversationId, stageId, signature, { appDataDir, now = Date.now(), minAt = 0 } = {}) {
+  try {
+    if (!workspaceRoot || !conversationId || !stageId || !/^[a-f0-9]{64}$/.test(signature || '')) return false;
+    const actor = readActiveRootActor(workspaceRoot, conversationId, { appDataDir });
+    if (!actor) return false;
+    const floor = Math.max(0, (Number(minAt) || 0) - 999);
+    return (actor.relayApprovals || []).some(a =>
+      a.stageId === stageId && a.signature === signature && a.at <= now && a.at >= floor
+    );
+  } catch {
+    return false;
+  }
+}
+
+function evaluateRepairUnlocksFromCoordinators(coordinators, sliceId, { minAt = 0, now = Date.now(), recordedSignatures = [] } = {}) {
+  const bySig = new Map();
+  for (const c of (coordinators || [])) {
+    for (const a of (c.repairApprovals || [])) {
+      if (a.sliceId !== sliceId || a.at > now || a.at < minAt) continue;
+      const prev = bySig.get(a.signature);
+      if (!prev || a.at > prev.at) bySig.set(a.signature, { mode: 'extend', extraRounds: a.extraRounds, at: a.at });
+    }
+    for (const a of (c.convergeApprovals || [])) {
+      if (a.sliceId !== sliceId || a.at > now || a.at < minAt) continue;
+      const prev = bySig.get(a.signature);
+      // 与 hasRepairHardStopApproval 对齐：同时间戳优先 converge，否则以最新时间戳为准
+      if (!prev || a.at >= prev.at) bySig.set(a.signature, { mode: 'converge_critical_only', extraRounds: 2, at: a.at });
+    }
+  }
+  const recordedSet = new Set((Array.isArray(recordedSignatures) ? recordedSignatures : []).filter(s => /^[a-f0-9]{64}$/.test(s || '')));
+  let extraRounds = 0;
+  let hasVerifiedConverge = false;
+  const verifiedSignatures = [];
+  for (const sig of recordedSet) {
+    const rec = bySig.get(sig);
+    if (rec) {
+      extraRounds += rec.extraRounds;
+      if (rec.mode === 'converge_critical_only') hasVerifiedConverge = true;
+      verifiedSignatures.push(sig);
+    }
+  }
+  return {
+    extraRounds,
+    convergeMode: hasVerifiedConverge ? 'critical_only' : '',
+    verifiedSignatures
+  };
+}
+
+/**
+ * 实时从根会话（含历史接力根）转录中核验某切片已获批的返修硬熔断解锁记录与收敛口径，
+ * 杜绝直接编辑 .tiangong/swarm-blueprint.json 伪造 extraRepairBudget 或 convergeMode。
+ */
+export function resolveVerifiedRepairUnlocks(bp, sliceId, { appDataDir, now = Date.now(), recordedSignatures = [] } = {}) {
+  try {
+    if (!bp?.activeConversationId || !sliceId) {
+      return { verified: false, extraRounds: 0, convergeMode: '', verifiedSignatures: [] };
+    }
+    const family = collectBlueprintFamilyRows(bp, { appDataDir });
+    if (!family) return { verified: false, extraRounds: 0, convergeMode: '', verifiedSignatures: [] };
+    const dir = getAntigravityRoot(appDataDir);
+    const roots = new Set([family.root, ...family.previousRoots]);
+    const coordinators = [];
+    for (const row of family.rows) {
+      if (!roots.has(row.conversationId)) continue;
+      const logPath = join(dir, 'brain', row.conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
+      if (!existsSync(logPath)) continue;
+      try { coordinators.push(readMember(row, dir, bp.workspaceRoot)); } catch { /* skip unreadable */ }
+    }
+    if (!coordinators.length) return { verified: false, extraRounds: 0, convergeMode: '', verifiedSignatures: [] };
+    const minAt = (Number(bp.createdAt) || 0) - 999;
+    return {
+      verified: true,
+      ...evaluateRepairUnlocksFromCoordinators(coordinators, sliceId, { minAt, now, recordedSignatures })
+    };
+  } catch {
+    return { verified: false, extraRounds: 0, convergeMode: '', verifiedSignatures: [] };
+  }
+}
+
+/**
+ * 核验 --repair-kind build 是否存在真实的构建/测试失败回执，
+ * 防止主规划在零编译失败证据（或当前快照实际为审查 FAIL）时借 build 类型绕过审查返修熔断。
+ */
+export function inspectBuildRepairEligibility(bp, phase, slice, { dataDir, appDataDir, now = Date.now() } = {}) {
+  try {
+    if (!bp?.orchestration || bp.version !== 3) return { ok: true, unavailable: true };
+    const family = collectBlueprintFamilyRows(bp, { appDataDir });
+    if (!family) return { ok: true, unavailable: true };
+    const dir = getAntigravityRoot(appDataDir);
+    const rootLogPath = join(dir, 'brain', family.root, '.system_generated', 'logs', 'transcript_full.jsonl');
+    if (!existsSync(rootLogPath)) return { ok: true, unavailable: true };
+    const rootSet = new Set([family.root, ...family.previousRoots]);
+    const members = [];
+    for (const row of family.rows) {
+      const logPath = join(dir, 'brain', row.conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
+      if (!existsSync(logPath)) continue;
+      try {
+        members.push(readMember(row, dir, bp.workspaceRoot));
+      } catch {
+        if (rootSet.has(row.conversationId)) {
+          return { ok: false, code: 'BUILD_CHECK_FAILED', message: '根会话转录不可读，无法核实构建失败证据。' };
+        }
+      }
+    }
+    const stored = getStateKey(sliceEvidenceKey(bp, slice), { dataDir, now }) || {};
+    const phaseStored = getStateKey(evidenceKey(bp, phase), { dataDir, now });
+    const frozenAt = stored.frozenAt || phaseStored?.frozenAt || bp.runtime?.baseline?.frozenAt || bp.createdAt || 0;
+    const sliceAttempts = (bp.runtime?.attempts || []).filter(a => a && a.sliceId === slice.id && a.status !== 'aborted');
+    const lastAttemptAt = Math.max(0, ...sliceAttempts.map(a => Number(a.requestedAt || 0)));
+    const floorAt = Math.max(frozenAt, lastAttemptAt) - 999;
+
+    const { allowedRoots, allowedRootHashes } = resolveMemberIdentityMatcher(members, family.root, family.previousRoots);
+    const sliceEv = bp.runtime?.sliceEvidence?.[slice.id] || {};
+    const disallowedIds = new Set([...(sliceEv.authors || []), ...(sliceEv.repairers || []), ...allowedRootHashes]);
+
+    let latestFailedCmdAt = 0;
+    let latestReviewFailAt = 0;
+    const curDigest = stored?.checkpoint?.digest || '';
+    const cpAt = Number(stored?.checkpoint?.at || 0);
+
+    for (const m of members) {
+      for (const r of (m.receipts || [])) {
+        if (r.command && !r.passed && r.at >= floorAt) {
+          const ts = Number.isFinite(r.completedAt) ? r.completedAt : r.at;
+          if (ts > latestFailedCmdAt) latestFailedCmdAt = ts;
+        }
+        if (curDigest && !allowedRootHashes.has(m.id) && allowedRoots.has(m.parent) && !disallowedIds.has(m.id) &&
+            r.passed && r.at >= cpAt && r.name === 'post_message' && typeof r.report === 'string' &&
+            r.report.startsWith('TG-REVIEW ' + curDigest + ' ')) {
+          const isPass = r.report.startsWith('TG-REVIEW ' + curDigest + ' PASS 0/0/0\n') &&
+            r.report.split('\n').slice(1).join('').trim().length >= 10;
+          if (!isPass && r.at > latestReviewFailAt) latestReviewFailAt = r.at;
+        }
+      }
+    }
+
+    if (latestFailedCmdAt <= 0) {
+      return {
+        ok: false,
+        code: 'BUILD_FAILURE_EVIDENCE_REQUIRED',
+        message: `切片 ${slice.id} 在当前轮次未检测到真实的构建或测试失败命令回执，禁止以 --repair-kind build 绕过审查熔断；若修复审查缺陷请使用 --repair-kind review。`
+      };
+    }
+    if (latestReviewFailAt > 0 && latestReviewFailAt >= latestFailedCmdAt) {
+      return {
+        ok: false,
+        code: 'BUILD_FAILURE_EVIDENCE_REQUIRED',
+        message: `切片 ${slice.id} 当前快照在最近失败命令之后存在独立审查 FAIL 结论，请使用 --repair-kind review 修复审查缺陷。`
+      };
+    }
+    return { ok: true, latestFailedCmdAt };
+  } catch {
+    return { ok: false, code: 'BUILD_CHECK_FAILED', message: '核验构建失败证据时发生异常，已按 Fail-Closed 拒绝使用 build 返修类型。' };
+  }
+}
+
+/**
+ * 快速检查切片是否存在不可通过继续审改解决的结构性写归属阻塞（归属不明文件 / 未授权成员写入），
+ * 供 grant-repair 前置拦截与 acknowledge-writes 合规签认复用。
+ * 发生异常、快照失败或根会话转录损坏时一律 Fail-Closed 返回 ok: false，绝不误报“干净无需签认”。
+ */
+export function inspectSliceStructuralBlockers(bp, phase, slice, { dataDir, appDataDir, match, now = Date.now() } = {}) {
+  try {
+    if (!bp?.orchestration || bp.version !== 3) return { ok: true, hasStructuralBlocker: false, structuralBlockers: [] };
+    const key = sliceEvidenceKey(bp, slice);
+    const stored = getStateKey(key, { dataDir, now }) || {};
+    const phaseStored = getStateKey(evidenceKey(bp, phase), { dataDir, now });
+    const roles = loadSettings({ dataDir }).modules.quotaGuard.modelRouting.roles;
+    const contracts = contractInputs(bp, phase, [slice]);
+    if (contracts.error) {
+      return { ok: false, error: contracts.error, hasStructuralBlocker: false, structuralBlockers: [] };
+    }
+    const snapshot = sliceSnapshot(bp, phase, slice, phaseStored, roles, match, contracts);
+    if (!snapshot.ok) {
+      return { ok: false, error: '切片局部快照不可用：' + slice.id, hasStructuralBlocker: false, structuralBlockers: [] };
+    }
+    if (!snapshot.scopedFiles?.length) {
+      return { ok: true, hasStructuralBlocker: false, structuralBlockers: [], missingWrites: [], unauthorizedWriters: [] };
+    }
+    const frozenAt = stored.frozenAt || phaseStored?.frozenAt || bp.runtime?.baseline?.frozenAt || bp.createdAt || 0;
+    snapshot.frozenAt = frozenAt;
+    const family = collectBlueprintFamilyRows(bp, { appDataDir });
+    if (!family) {
+      return { ok: false, unavailable: true, error: '宿主会话数据库不可用或工作区不匹配，无法核实写入归属', hasStructuralBlocker: false, structuralBlockers: [] };
+    }
+    const dir = getAntigravityRoot(appDataDir);
+    const rootSet = new Set([family.root, ...family.previousRoots]);
+    const activeRootLog = join(dir, 'brain', family.root, '.system_generated', 'logs', 'transcript_full.jsonl');
+    if (!existsSync(activeRootLog)) {
+      return { ok: false, unavailable: true, error: '当前根会话转录尚未落盘，无法核实写入归属', hasStructuralBlocker: false, structuralBlockers: [] };
+    }
+    const rawMembers = [];
+    for (const row of family.rows) {
+      try { rawMembers.push(readMember(row, dir, bp.workspaceRoot)); }
+      catch {
+        if (rootSet.has(row.conversationId)) {
+          return { ok: false, error: '根会话转录不可读或已损坏，无法核实写入归属', hasStructuralBlocker: false, structuralBlockers: [] };
+        }
+      }
+    }
+    const members = withFileOperations(
+      rawMembers,
+      snapshot,
+      snapshot.scopedFiles
+    );
+    const { allCoordinators, allowedRootHashes, owns } = resolveMemberIdentityMatcher(members, family.root, family.previousRoots);
+    const sliceAttempts = (bp.runtime?.attempts || []).filter(a => a && a.sliceId === slice.id);
+    const authorizedNames = new Set([slice.owner]);
+    for (const att of sliceAttempts) {
+      if (['implement', 'freeze', 'repair'].includes(att.mode)) {
+        if (att.memberName) authorizedNames.add(att.memberName);
+        if (att.plannedOwner) authorizedNames.add(att.plannedOwner);
+      }
+    }
+    const matchedWriters = [];
+    const unauthorizedWriters = [];
+    for (const m of members) {
+      if (allowedRootHashes.has(m.id)) continue;
+      const isOwner = [...authorizedNames].some(name => owns(m, name, sliceAttempts));
+      const wroteInSlice = m.receipts.some(r => isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt) && r.path && match(r.path, slice.writeScopes));
+      if (!isOwner && !wroteInSlice) continue;
+      if (!isOwner && wroteInSlice) {
+        unauthorizedWriters.push({ id: m.id, name: displayName(m.name), member: m });
+        continue;
+      }
+      if (m.receipts.some(r => isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt))) {
+        matchedWriters.push(m);
+      }
+    }
+    const missingWrites = snapshot.scopedFiles.filter(path => {
+      const pk = normPathKey(path);
+      return !matchedWriters.some(m => m.receipts.some(r => provesFile(r, pk, snapshot)));
+    });
+    if (!missingWrites.length && !unauthorizedWriters.length) {
+      return { ok: true, hasStructuralBlocker: false, structuralBlockers: [], missingWrites: [], unauthorizedWriters: [] };
+    }
+    const fileVersions = snapshot.versions || {};
+    const unauthorizedTouchedSet = new Set();
+    for (const uw of unauthorizedWriters) {
+      for (const r of (uw.member?.receipts || [])) {
+        if (!isWriteReceipt(r) || !atOrAfterFrozen(r, snapshot.frozenAt) || !r.path) continue;
+        const rk = normPathKey(r.path);
+        const matchedTarget = snapshot.scopedFiles.find(tf => normPathKey(tf) === rk);
+        if (matchedTarget) unauthorizedTouchedSet.add(matchedTarget);
+      }
+    }
+    const boundFiles = [...new Set([...missingWrites, ...unauthorizedTouchedSet])].sort();
+    const boundFileVersions = Object.fromEntries(boundFiles.map(p => [p, fileVersions[p] || '']));
+    const ownershipSignature = computeWriteOwnershipSignature(
+      bp.id,
+      slice.id,
+      Object.entries(boundFileVersions),
+      unauthorizedWriters.map(w => w.id)
+    );
+    const verifiedAck = findVerifiedWriteAck(allCoordinators, slice.id, ownershipSignature, bp.createdAt || 0, now);
+    if (verifiedAck) {
+      return {
+        ok: true,
+        hasStructuralBlocker: false,
+        structuralBlockers: [],
+        acknowledged: true,
+        ownershipSignature,
+        missingWrites: missingWrites.map(displayName),
+        missingFileVersions: boundFileVersions,
+        unauthorizedWriters: unauthorizedWriters.map(w => w.name),
+        unauthorizedWriterIds: unauthorizedWriters.map(w => w.id),
+        acknowledgedAt: verifiedAck.at
+      };
+    }
+    const structuralBlockers = [
+      ...unauthorizedWriters.map(w => `切片 ${slice.id} 存在未获授权成员写入：${w.name}`),
+      ...(missingWrites.length ? [`切片 ${slice.id} 存在归属不明的变更文件（${missingWrites.length}）：${missingWrites.slice(0, 5).map(displayName).join('、')}`] : [])
+    ];
+    return {
+      ok: false,
+      hasStructuralBlocker: true,
+      structuralBlockers,
+      ownershipSignature,
+      acknowledgePrompt: `确认写入归属 ${slice.id} ${ownershipSignature}`,
+      missingWrites: missingWrites.map(displayName),
+      unauthorizedWriters: unauthorizedWriters.map(w => w.name),
+      unauthorizedWriterIds: unauthorizedWriters.map(w => w.id)
+    };
+  } catch {
+    return { ok: false, error: '核验切片写入归属时发生异常，已按 Fail-Closed 拒绝放行', hasStructuralBlocker: false, structuralBlockers: [] };
+  }
 }
 
 export function transferBlueprintBaseline(bp, phase, oldHash, options) {
@@ -2168,29 +2891,211 @@ function checkpointReview(bp, phase, slice, snapshot, checkpoint, stored, roles,
   } catch { return null; }
 }
 
+/**
+ * 从上一个待审检查点收割经宿主轨迹核实的分片 PASS 0/0/0 账本条目（自动排除任何同版 FAIL 触及的文件），
+ * 供未验收态返修轮次按分片复用未改文件，绝不覆盖或篡改原始回执。
+ */
+function harvestInReviewLedger(bp, phase, slice, prevStored, roles, { appDataDir, now, match }) {
+  const existing = Array.isArray(prevStored?.inReviewLedger) ? prevStored.inReviewLedger : [];
+  try {
+    const prevCp = prevStored?.checkpoint;
+    const prevContext = prevStored?.checkpointReviewContext;
+    const prevVersions = prevStored?.checkpointReviewVersions;
+    const prevScopedFiles = prevStored?.checkpointScopedFiles;
+    if (!prevCp?.digest || !prevContext || !prevVersions || !Array.isArray(prevScopedFiles) || !prevScopedFiles.length) {
+      return existing;
+    }
+    const family = collectBlueprintFamilyRows(bp, { appDataDir });
+    if (!family) return existing;
+    const dir = getAntigravityRoot(appDataDir);
+    const rootSet = new Set([family.root, ...family.previousRoots]);
+    const members = [];
+    for (const row of family.rows) {
+      try { members.push(readMember(row, dir, bp.workspaceRoot)); }
+      catch { if (rootSet.has(row.conversationId)) return existing; }
+    }
+    const { allowedRoots, allowedRootHashes } = resolveMemberIdentityMatcher(members, family.root, family.previousRoots);
+    const sliceEv = bp.runtime?.sliceEvidence?.[slice.id] || {};
+    const disallowedIds = new Set([...(sliceEv.authors || []), ...(sliceEv.repairers || []), ...allowedRootHashes]);
+    const disallowedNames = new Set();
+    for (const item of (sliceEv.repairAuthorized || [])) {
+      if (typeof item === 'string' && item.trim()) {
+        if (/^[a-f0-9]{64}$/.test(item)) disallowedIds.add(item);
+        else disallowedNames.add(item.trim().toLowerCase());
+      }
+    }
+    for (const att of (bp.runtime?.attempts || [])) {
+      if (att?.sliceId === slice.id && ['implement', 'freeze', 'repair'].includes(att.mode)) {
+        if (att.memberIdentity) disallowedIds.add(att.memberIdentity);
+        if (att.mode === 'repair' && att.memberName) disallowedNames.add(att.memberName.toLowerCase());
+      }
+    }
+    const reviewPolicy = resolveSliceReviewPolicy(phase, slice, roles);
+    const syntheticSnapshot = {
+      scopedFiles: prevScopedFiles,
+      deletedFiles: prevStored.checkpointDeletedFiles || [],
+      baseHead: prevStored.checkpointBaseHead || ''
+    };
+    const { reports, untargetedFail, failedFileKeys } = collectVerifiedReviewReports({
+      members,
+      root: family.root,
+      allowedRoots,
+      allowedRootHashes,
+      checkpoint: prevCp,
+      digestId: prevCp.digest,
+      changedSet: new Set(prevScopedFiles),
+      disallowedIds,
+      disallowedNames,
+      roles,
+      snapshot: syntheticSnapshot,
+      workspaceRoot: bp.workspaceRoot,
+      allowedReviewModels: reviewPolicy.allowedReviewModels,
+      allowPartialPass: true
+    });
+
+    const scopedKeyToFile = new Map(prevScopedFiles.map(f => [normPathKey(f), f]));
+    // 剔除旧账本中在上一检查点被后续独立审查员判 FAIL 的同版本文件（防 D1 PASS -> D2 FAIL -> D3 静默复用 D1）
+    const taintedVersionMap = new Map();
+    if (untargetedFail) {
+      for (const f of prevScopedFiles) {
+        if (prevVersions[f]) taintedVersionMap.set(digest(f), prevVersions[f]);
+      }
+    } else if (failedFileKeys instanceof Set && failedFileKeys.size) {
+      for (const pk of failedFileKeys) {
+        const orig = scopedKeyToFile.get(pk);
+        if (orig && prevVersions[orig]) taintedVersionMap.set(digest(orig), prevVersions[orig]);
+      }
+    }
+
+    const byKey = new Map();
+    for (const item of existing) {
+      if (!item?.digest || !item?.reviewerId || !item.files || typeof item.files !== 'object') continue;
+      if (taintedVersionMap.size) {
+        const cleanedFiles = {};
+        const cleanedNames = [];
+        for (const [fk, fv] of Object.entries(item.files)) {
+          if (taintedVersionMap.get(fk) === fv) continue;
+          cleanedFiles[fk] = fv;
+        }
+        if (!Object.keys(cleanedFiles).length) continue;
+        for (const fn of (item.fileNames || [])) {
+          if (Object.hasOwn(cleanedFiles, digest(fn))) cleanedNames.push(fn);
+        }
+        byKey.set(`${item.digest}:${item.reviewerId}`, { ...item, files: cleanedFiles, fileNames: cleanedNames });
+      } else {
+        byKey.set(`${item.digest}:${item.reviewerId}`, item);
+      }
+    }
+    if (!reports.length) {
+      return [...byKey.values()].sort((a, b) => (b.reportAt || 0) - (a.reportAt || 0)).slice(0, 40);
+    }
+
+    const highFanoutSnapshot = Object.fromEntries(
+      prevScopedFiles.filter(isHighFanoutSharedFile).map(f => [f, prevVersions[f] || ''])
+    );
+    for (const r of reports) {
+      if (r.final) continue;
+      const filesObj = {};
+      const fileNames = [];
+      for (const pk of r.paths) {
+        const orig = scopedKeyToFile.get(pk);
+        if (!orig) continue;
+        const ver = prevVersions[orig];
+        if (!ver) continue;
+        filesObj[digest(orig)] = ver;
+        fileNames.push(orig);
+      }
+      if (!fileNames.length) continue;
+      const entry = {
+        digest: prevCp.digest,
+        checkpointAt: prevCp.at,
+        harvestedAt: now,
+        context: prevContext,
+        files: filesObj,
+        fileNames: fileNames.sort(),
+        highFanoutSnapshot,
+        prevScopedFiles: [...prevScopedFiles],
+        reviewerId: r.id,
+        isCoreReviewer: Boolean(r.isCoreReviewer),
+        model: r.model || '',
+        reportAt: r.at,
+        authorsAtHarvest: [...disallowedIds]
+      };
+      byKey.set(`${entry.digest}:${entry.reviewerId}`, entry);
+    }
+    return [...byKey.values()].sort((a, b) => (b.reportAt || 0) - (a.reportAt || 0)).slice(0, 40);
+  } catch {
+    return existing;
+  }
+}
+
+function resolveSliceReviewPlan(bp, phase, slice, snapshot, checkpoint, stored, roles, options) {
+  const acceptedPlan = incrementalPlan(bp, phase, slice, snapshot, checkpoint, stored?.previousReview, options);
+  if (acceptedPlan) return acceptedPlan;
+  if (!Array.isArray(stored?.inReviewLedger) || !stored.inReviewLedger.length) return null;
+  const sliceEv = bp.runtime?.sliceEvidence?.[slice.id] || {};
+  const disallowedIds = new Set([...(sliceEv.authors || []), ...(sliceEv.repairers || [])]);
+  for (const item of (sliceEv.repairAuthorized || [])) {
+    if (typeof item === 'string' && /^[a-f0-9]{64}$/.test(item)) disallowedIds.add(item);
+  }
+  for (const att of (bp.runtime?.attempts || [])) {
+    if (att?.sliceId === slice.id && ['implement', 'freeze', 'repair'].includes(att.mode) && att.memberIdentity) {
+      disallowedIds.add(att.memberIdentity);
+    }
+  }
+  const reviewPolicy = resolveSliceReviewPolicy(phase, slice, roles);
+  const ledgerPlan = buildInReviewLedgerPlan({
+    bp,
+    phase,
+    slice,
+    snapshot,
+    checkpoint,
+    ledger: stored.inReviewLedger,
+    disallowedIds,
+    requireCoreCoverage: reviewPolicy.requireCoreCoverage,
+    requiredCount: reviewPolicy.count,
+    workspaceRoot: bp.workspaceRoot
+  });
+  if (!ledgerPlan) return null;
+  if (ledgerPlan.upstream?.size && !verifyStoredDelivery(bp, { ...options, sliceIds: ledgerPlan.upstream, forContract: true }).ok) {
+    return null;
+  }
+  return {
+    ...ledgerPlan,
+    knownSliceDigests: [...new Set([
+      checkpoint.digest,
+      ...(stored.inReviewLedger || []).map(e => e?.digest).filter(Boolean)
+    ])]
+  };
+}
+
 // 只读待审切片，实际核验仍以 accept 重采的工作树和宿主回执为准。每片需同步读取 Git，不用于逐工具热路径。
-export function readIncrementalReview(bp, { dataDir, now = Date.now(), match } = {}) {
+export function readIncrementalReview(bp, { dataDir, appDataDir, now = Date.now(), match } = {}) {
   const lines = [], items = [];
   if (bp?.version !== 3 || !bp.orchestration) return { lines, items };
-  const options = { dataDir, now, match };
+  const options = { dataDir, appDataDir, now, match };
   let roles;
   for (const phase of bp.phases || []) {
     for (const slice of phase.stages.build.waves.flatMap(w => w.slices)) {
       if (slice.status !== 'in_review') continue;
-      let snapshot = { ok: false }, checkpoint, plan, acceptedBaseline = null;
+      let snapshot = { ok: false }, checkpoint, plan, acceptedBaseline = null, convergeMode = '';
       try {
         roles ??= loadSettings({ dataDir }).modules.quotaGuard.modelRouting.roles;
         const stored = getStateKey(sliceEvidenceKey(bp, slice), options);
         const base = getStateKey(evidenceKey(bp, phase), options);
         snapshot = sliceSnapshot(bp, phase, slice, base, roles, match);
         const ev = bp.runtime?.sliceEvidence?.[slice.id];
+        if (ev?.convergeMode === 'critical_only') {
+          const liveUnlocks = resolveVerifiedRepairUnlocks(bp, slice.id, { appDataDir, now, recordedSignatures: ev.repairUnlockSignatures || [] });
+          convergeMode = liveUnlocks.verified ? liveUnlocks.convergeMode : '';
+        }
         if (base?.baseline && !ev?.invalidated && ev?.outputDigest === stored?.checkpoint?.digest) {
           checkpoint = stored?.checkpoint;
-          plan = incrementalPlan(bp, phase, slice, snapshot, checkpoint, stored?.previousReview, options);
+          plan = resolveSliceReviewPlan(bp, phase, slice, snapshot, checkpoint, stored, roles, options);
           acceptedBaseline = plan?.previous || stored?.lastAcceptedBaseline || null;
         }
       } catch { /* 不能核实则不提示任何复用项。 */ }
-      const { line, item } = describeReview(phase, slice, snapshot, checkpoint, plan, acceptedBaseline);
+      const { line, item } = describeReview(phase, slice, snapshot, checkpoint, plan, acceptedBaseline, { convergeMode });
       lines.push(line);
       items.push(item);
     }
@@ -2226,8 +3131,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
         : { digest: snapshot.scopedDigest, at: now, repairs: prevCp ? prevCp.repairs + 1 : 0 };
       const previousReview = !forceRefresh && phaseStored?.baseline && bp.version === 3
         ? checkpointReview(bp, phase, slice, snapshot, nextCp, stored, roles, { dataDir, appDataDir, now, match }) : null;
-      // 独立保留最近一次已验收基线（即使本轮全量改动文件导致 reusable 为空、previousReview 为 null），
-      // 供 phase_only 区分“已验收后单步续修”与“连环未验收返修 ≥2 轮”。
+      // 独立保留最近一次已验收基线（含经分片账本验收的切片），供后续 post-accept 返修区分已验收态与未验收态。
       const lastAcceptedBaseline = !forceRefresh && phaseStored?.baseline && bp.version === 3
         ? (sameCp
             ? (stored.lastAcceptedBaseline || null)
@@ -2239,9 +3143,32 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
                     acceptedAt: stored.acceptedReview.acceptedAt,
                     receiptRef: stored.acceptedReview.receiptRef
                   }
-                : null))
+                : (stored.lastAcceptedBaseline &&
+                   stored.receiptRef === stored.lastAcceptedBaseline.receiptRef &&
+                   stored.checkpoint?.digest === stored.lastAcceptedBaseline.checkpoint?.digest
+                    ? stored.lastAcceptedBaseline
+                    : null)))
         : null;
-      if (!markStateKey(key, { frozenAt, checkpoint: nextCp, previousReview, lastAcceptedBaseline, verificationStamp: stamp }, { dataDir, now })) {
+      // 收割上一检查点中已完整通过的分片 PASS 账本，供返修轮次按分片复用
+      const inReviewLedger = !forceRefresh && phaseStored?.baseline && bp.version === 3
+        ? (sameCp
+            ? (stored.inReviewLedger || [])
+            : harvestInReviewLedger(bp, phase, slice, stored, roles, { appDataDir, now, match }))
+        : [];
+      const ctxNow = bp.version === 3 ? computeReviewContext(bp, phase, slice, snapshot) : null;
+      if (!markStateKey(key, {
+        frozenAt,
+        checkpoint: nextCp,
+        previousReview,
+        lastAcceptedBaseline,
+        inReviewLedger,
+        checkpointReviewContext: ctxNow?.context || '',
+        checkpointReviewVersions: snapshot.review?.versions || {},
+        checkpointScopedFiles: snapshot.scopedFiles || [],
+        checkpointDeletedFiles: snapshot.deletedFiles || [],
+        checkpointBaseHead: snapshot.baseHead || '',
+        verificationStamp: stamp
+      }, { dataDir, now })) {
         return missing('无法保存切片局部审查快照');
       }
       return {
@@ -2265,11 +3192,13 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
     const members = family.rows.map(row => readMember(row, getAntigravityRoot(appDataDir), bp.workspaceRoot));
     const sliceEv = bp.runtime?.sliceEvidence?.[slice.id];
     const reviewPlan = phaseStored?.baseline && !sliceEv?.invalidated && sliceEv?.outputDigest === checkpoint.digest
-      ? incrementalPlan(bp, phase, slice, snapshot, checkpoint, stored.previousReview, { dataDir, now, match }) : null;
+      ? resolveSliceReviewPlan(bp, phase, slice, snapshot, checkpoint, stored, roles, { dataDir, now, match }) : null;
     const acceptedBaseline = reviewPlan?.previous || (!sliceEv?.invalidated ? stored.lastAcceptedBaseline : null) || null;
     const verification = verificationContext(bp, members, roles, stored, { dataDir, now, match }, [slice.verifyCmd]);
     const proof = evaluateSliceEvidence({
-      verification, slice,
+      bp,
+      verification,
+      slice,
       phase,
       members,
       root: family.root,
@@ -2282,21 +3211,42 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
       match,
       workspaceRoot: bp.workspaceRoot,
       reviewPlan,
-      requireFinal: sliceNeedsFinal(phase, snapshot, checkpoint, slice, acceptedBaseline)
+      requireFinal: sliceNeedsFinal(phase, snapshot, checkpoint, slice, acceptedBaseline),
+      now
     });
     if (stage === 'preflight') {
-      const { line, item } = describeReview(phase, slice, snapshot, checkpoint, reviewPlan, acceptedBaseline);
+      const diffAnchors = captureReviewDiffAnchors(
+        bp.workspaceRoot,
+        reviewPlan?.required || snapshot.scopedFiles || [],
+        { baseHead: snapshot.baseHead }
+      );
+      const { allCoordinators } = resolveMemberIdentityMatcher(members, family.root, family.previousRoots);
+      const minAt = (Number(bp.createdAt) || 0) - 999;
+      const liveUnlock = evaluateRepairUnlocksFromCoordinators(allCoordinators, slice.id, {
+        minAt,
+        now,
+        recordedSignatures: sliceEv?.repairUnlockSignatures || []
+      });
+      const { line, item } = describeReview(phase, slice, snapshot, checkpoint, reviewPlan, acceptedBaseline, {
+        diffAnchors,
+        convergeMode: liveUnlock.convergeMode
+      });
       const initialVerified = proof.ok || proof.initialVerified === true;
       const summary = initialVerified ? `切片 ${item.sliceId} 的独立复核已核实，无需重复派初审。` : line;
-      return { ...(proof.ok ? { ok: true } : proof), review: { ...item, initialVerified }, summary, verifyCmd: slice.verifyCmd,
+      return {
+        ...(proof.ok ? { ok: true } : proof),
+        review: { ...item, initialVerified },
+        summary,
+        verifyCmd: slice.verifyCmd,
         reusedFrom: verification.reusable.get(slice.verifyCmd)?.source,
-        requiresCommandRevision: onlyInspection(slice.verifyCmd) };
+        requiresCommandRevision: onlyInspection(slice.verifyCmd)
+      };
     }
     if (!proof.ok) return proof;
     proof.receiptRef = digest([bp.id, slice.id, proof.scopedDigest, proof.authors, proof.reviewers, slice.verifyCmd]);
     if (stage === 'accept' && bp.version === 3) {
       const candidate = reviewCandidate(bp, phase, slice, snapshot, checkpoint, acceptedBaseline);
-      const acceptedReview = candidate ? buildAcceptedReviewRecord({
+      const acceptedReview = (candidate && !proof.usedLedger) ? buildAcceptedReviewRecord({
         checkpoint,
         acceptedAt: now,
         receiptRef: proof.receiptRef,
@@ -2306,11 +3256,19 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
         reviewPlan: proof.usedIncremental ? reviewPlan : null,
         scopedFiles: snapshot.scopedFiles
       }) : null;
+      const acceptedBaselineRecord = {
+        checkpoint,
+        acceptedAt: now,
+        receiptRef: proof.receiptRef
+      };
+      const updatedLedger = harvestInReviewLedger(bp, phase, slice, stored, roles, { appDataDir, now, match });
       const issued = verification.issued.get(slice.verifyCmd);
       const layered = snapshot.layeredVersions || snapshot.versions || {};
       const scopedVersions = Object.fromEntries((snapshot.scopedFiles || []).map(f => [f, layered[f]]));
       const dependencyVersions = Object.fromEntries((snapshot.review?.dependencies || []).map(f => [f, layered[f]]));
       if (!markStateKey(key, { ...stored, receiptRef: proof.receiptRef, writerTiers: proof.writerTiers, acceptedReview,
+        lastAcceptedBaseline: acceptedBaselineRecord,
+        inReviewLedger: updatedLedger,
         scopedContext: snapshot.scopedContext || '', scopedVersions, dependencyVersions,
         verification: issued ? { ...issued, receiptRef: proof.receiptRef } : null }, { dataDir, now })) {
         return missing('切片凭据未写入');
@@ -2431,8 +3389,9 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
     }
     const verification = verificationContext(bp, members, roles, stored, { dataDir, now, match }, commands);
     const proof = evaluateBlueprintEvidence({
+      bp,
       verification, phase, members, root: family.root, previousRoots: family.previousRoots, roles, snapshot, checkpoint, stage: stage === 'production' ? 'verify' : stage, match, workspaceRoot: bp.workspaceRoot,
-      repairAuthorized, attempts: phaseAttempts, otherPhaseMemberNames, phaseScopes
+      repairAuthorized, attempts: phaseAttempts, otherPhaseMemberNames, phaseScopes, now
     });
     if (!proof.ok || stage === 'review' || bp.version !== 3) return proof;
     const allowed = new Set([family.root, ...family.previousRoots].map(digest));

@@ -124,6 +124,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
         maxCompactions: 1,
         maxWorkers: 35,
         maxHops: 10,
+        maxStagnantHops: 2,
         confirmRunningTimeoutSec: 15
       },
       evolution: {
@@ -527,6 +528,7 @@ export function sanitizeSettings(raw, opts = {}) {
           maxCompactions: clampNumber(sr.maxCompactions, dqg.sessionRelay.maxCompactions, 1, 5, true),
           maxWorkers: clampNumber(migratedRelayWorkersRaw, dqg.sessionRelay.maxWorkers, 0, 200, true),
           maxHops: clampNumber(sr.maxHops, dqg.sessionRelay.maxHops, 1, 50, true),
+          maxStagnantHops: clampNumber(sr.maxStagnantHops, dqg.sessionRelay.maxStagnantHops, 1, 10, true),
           confirmRunningTimeoutSec: clampNumber(sr.confirmRunningTimeoutSec, dqg.sessionRelay.confirmRunningTimeoutSec, 3, 60, true)
         },
         evolution: {

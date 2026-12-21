@@ -31,7 +31,8 @@ import {
   readQuotaSamples
 } from './antigravity-db.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
-import { hasLandedPhase, isV2Blueprint } from './blueprint-graph.mjs';
+import { collectBlueprintGraph, hasAcceptedSlice, hasLandedPhase, isV2Blueprint } from './blueprint-graph.mjs';
+import { hasRelayStagnationApproval } from './blueprint-evidence.mjs';
 import { appendEvent } from './events.mjs';
 import { loadSettings } from './settings.mjs';
 import { getStateKey, markStateKey } from './state.mjs';
@@ -204,6 +205,9 @@ export function sanitizeRelayState(raw) {
         baselineCommit: String(h.baselineCommit || '').trim(),
         model: String(h.model || '').trim(),
         spawnedAt: Number(h.spawnedAt || 0) || 0,
+        ...(Number.isSafeInteger(h.acceptedSlices) ? { acceptedSlices: h.acceptedSlices } : {}),
+        ...(Number.isSafeInteger(h.landedPhases) ? { landedPhases: h.landedPhases } : {}),
+        ...(Number.isSafeInteger(h.completedStages) ? { completedStages: h.completedStages } : {}),
         ...(h.handoffAt ? {
           handoffAt: Number(h.handoffAt), blueprintId: String(h.blueprintId || ''), createdAt: Number(h.createdAt),
           sourceGeneration: Number(h.sourceGeneration), workset: String(h.workset || ''), ticketStamp: String(h.ticketStamp || '')
@@ -544,6 +548,145 @@ function getIncompleteStages(state) {
   return (state?.stages || []).filter((s) => s.status !== 'completed' && s.status !== 'skipped');
 }
 
+export function computeRelayStageWatermark(state, bp = null) {
+  let acceptedSlices = 0;
+  let landedPhases = 0;
+  if (bp && bp.kind === 'engineering' && Array.isArray(bp.phases)) {
+    try {
+      const graph = collectBlueprintGraph(bp);
+      acceptedSlices = graph.allSlices.filter(({ slice }) => hasAcceptedSlice(bp, slice)).length;
+      landedPhases = bp.phases.filter(p => hasLandedPhase(bp, p)).length;
+    } catch {
+      acceptedSlices = 0;
+      landedPhases = 0;
+    }
+  }
+  const completedStages = Array.isArray(state?.stages)
+    ? state.stages.filter(s => s?.status === 'completed').length
+    : 0;
+  return { acceptedSlices, landedPhases, completedStages };
+}
+
+function relayHopLedgerKey(state) {
+  const ws = state?.workspaceRoot ? resolve(state.workspaceRoot) : '';
+  const createdAt = Number(state?.createdAt || 0) || 0;
+  if (!ws) return '';
+  return 'relayHopLedger::' + createHash('sha256').update(JSON.stringify([ws, createdAt])).digest('hex').slice(0, 24);
+}
+
+/**
+ * 将已确认交棒的棒次水位同步镜像到私密 dataDir，防止直接编辑 .tiangong/relay-state.json 伪造推进绕过滞留硬停。
+ */
+export function recordRelayHopLedger(state, hopEntry, { dataDir, now = Date.now() } = {}) {
+  const key = relayHopLedgerKey(state);
+  if (!key || !hopEntry || typeof hopEntry !== 'object') return false;
+  const existing = getStateKey(key, { dataDir, now });
+  const list = Array.isArray(existing?.hops) ? [...existing.hops] : [];
+  list.push({
+    hopIndex: Number(hopEntry.hopIndex || list.length + 1),
+    stageId: String(hopEntry.stageId || ''),
+    blueprintId: String(hopEntry.blueprintId || ''),
+    spawnedAt: Number(hopEntry.spawnedAt || now),
+    ...(Number.isSafeInteger(hopEntry.acceptedSlices) ? { acceptedSlices: hopEntry.acceptedSlices } : {}),
+    ...(Number.isSafeInteger(hopEntry.landedPhases) ? { landedPhases: hopEntry.landedPhases } : {}),
+    ...(Number.isSafeInteger(hopEntry.completedStages) ? { completedStages: hopEntry.completedStages } : {})
+  });
+  return markStateKey(key, { hops: list.slice(-40) }, { dataDir, now });
+}
+
+function countTrailingStagnantHops(hops, targetStageId, watermark, bp) {
+  let stagnantHops = 0;
+  for (let i = hops.length - 1; i >= 0; i -= 1) {
+    const h = hops[i];
+    if (!h || h.stageId !== targetStageId) break;
+    const hasWatermark = Number.isSafeInteger(h.acceptedSlices) ||
+      Number.isSafeInteger(h.landedPhases) ||
+      Number.isSafeInteger(h.completedStages);
+    if (hasWatermark) {
+      const sameAccepted = (Number.isSafeInteger(h.acceptedSlices) ? h.acceptedSlices : 0) === watermark.acceptedSlices;
+      const sameLanded = (Number.isSafeInteger(h.landedPhases) ? h.landedPhases : 0) === watermark.landedPhases;
+      const sameCompleted = (Number.isSafeInteger(h.completedStages) ? h.completedStages : 0) === watermark.completedStages;
+      if (!sameAccepted || !sameLanded || !sameCompleted) break;
+      stagnantHops += 1;
+    } else if (bp?.id) {
+      // 兼容旧版未落水位字段的工程接力记录：当前已验收与落地数仍为 0 时，此前同蓝图同阶段各棒必同样为 0
+      if (h.blueprintId === bp.id && watermark.acceptedSlices === 0 && watermark.landedPhases === 0) {
+        stagnantHops += 1;
+      } else {
+        break;
+      }
+    } else {
+      // 旧版无水位字段的非工程接力记录不猜测计入滞留，避免升级误拦
+      break;
+    }
+  }
+  return stagnantHops;
+}
+
+/**
+ * 跨棒滞留检测：若连续 maxStagnantHops（默认 2）棒停留在同一阶段，且新增已验收切片数与已落地阶段数均为 0，
+ * 则触发硬闸门阻断继续自动换棒，仅在当前根会话收到用户显式输入「批准继续接力 <阶段ID> <签名>」后放行。
+ * 同步交叉核对私密 dataDir 中的接力水位镜像，防止篡改 .tiangong/relay-state.json 绕过。
+ */
+export function detectRelayStagnation(state, {
+  bp = null,
+  targetStage = null,
+  maxStagnantHops = 2,
+  conversationId = '',
+  dataDir,
+  appDataDir,
+  now = Date.now()
+} = {}) {
+  const limit = Math.max(1, Math.min(10, Math.floor(Number(maxStagnantHops) || 2)));
+  const watermark = computeRelayStageWatermark(state, bp);
+  const hops = Array.isArray(state?.hops) ? state.hops : [];
+  const ledgerKey = relayHopLedgerKey(state);
+  const privateLedger = ledgerKey ? getStateKey(ledgerKey, { dataDir, now }) : null;
+  const privateHops = Array.isArray(privateLedger?.hops) ? privateLedger.hops : [];
+  if (!targetStage?.id || (hops.length < limit && privateHops.length < limit)) {
+    return { stagnated: false, stagnantHops: 0, limit, stageId: targetStage?.id || '', watermark };
+  }
+  const stateCount = countTrailingStagnantHops(hops, targetStage.id, watermark, bp);
+  const privateCount = privateHops.length ? countTrailingStagnantHops(privateHops, targetStage.id, watermark, bp) : 0;
+  const stagnantHops = Math.max(stateCount, privateCount);
+  if (stagnantHops < limit) {
+    return { stagnated: false, stagnantHops, limit, stageId: targetStage.id, watermark };
+  }
+  const effectiveHopCount = Math.max(Number(state.hopCount || 0), hops.length, privateHops.length);
+  const signature = createHash('sha256').update(JSON.stringify([
+    'relay-stagnation-v1',
+    state.workspaceRoot || '',
+    bp?.id || '',
+    targetStage.id,
+    stagnantHops,
+    watermark.acceptedSlices,
+    watermark.landedPhases,
+    watermark.completedStages,
+    effectiveHopCount
+  ])).digest('hex');
+  const lastSpawnAt = Math.max(Number(hops.at(-1)?.spawnedAt || 0), Number(privateHops.at(-1)?.spawnedAt || 0));
+  const minAt = Math.max(Number(bp?.createdAt || 0), lastSpawnAt);
+  const approved = hasRelayStagnationApproval(
+    state.workspaceRoot,
+    conversationId || state.activeConversationId,
+    targetStage.id,
+    signature,
+    { appDataDir, now, minAt }
+  );
+  if (approved) {
+    return { stagnated: false, approved: true, stagnantHops, limit, stageId: targetStage.id, signature, watermark };
+  }
+  return {
+    stagnated: true,
+    stagnantHops,
+    limit,
+    stageId: targetStage.id,
+    signature,
+    approvePrompt: `批准继续接力 ${targetStage.id} ${signature}`,
+    watermark
+  };
+}
+
 export function getTargetNextStage(state) {
   const incomplete = getIncompleteStages(state);
   if (incomplete.length === 0) return null;
@@ -687,10 +830,20 @@ export function evaluateRelayReadiness(conversationId, {
   }
 
   const boundary = inspectBoundary(state, effectiveConvId, { dataDir, now });
-  if (!boundary.allowed || (boundary.engineering && (state.pendingHandoff || workersInfo.unknown))) {
+  if (!boundary.allowed || state.pendingHandoff || (boundary.engineering && workersInfo.unknown)) {
     return { active: true, shouldRelay: false, blockedBy: state.pendingHandoff ? 'handoff_pending' : 'blueprint_in_progress',
       reasons: boundary.message ? [boundary.message] : [], statePath: resolvedPath, state, targetStage, lastCompletedStage, metrics };
   }
+
+  const stagnation = detectRelayStagnation(state, {
+    bp: boundary.bp || null,
+    targetStage,
+    maxStagnantHops: sr.maxStagnantHops ?? 2,
+    conversationId: effectiveConvId,
+    dataDir,
+    appDataDir,
+    now
+  });
 
   if (includeQuotaCheck) {
     const quotaGate = checkQuotaBlockedForRelay(resolvedSettings, { quotaSamplesPath, dataDir, appDataDir, now });
@@ -700,6 +853,7 @@ export function evaluateRelayReadiness(conversationId, {
         shouldRelay: false,
         blockedBy: 'low_quota',
         quotaReason: quotaGate.reason,
+        stagnation,
         reasons: [],
         isFinalItem: remainingCount === 1,
         statePath: resolvedPath,
@@ -733,10 +887,30 @@ export function evaluateRelayReadiness(conversationId, {
     reasons.push(`缓存已闲置 ${Math.round(idleMinutes)} 分钟且上下文约 ${Math.round(ctxTokens / 1000)}K（冷启动重读不如新会话省钱）`);
   }
 
+  // 仅当本棒真正触达换棒水位准备拉起下一棒时，才返回 stage_stagnated 硬停，避免刚开局的第 N 棒在首轮被误劝停；
+  // 显式调用 executeRelayHandoff 时始终执行滞留硬闸门。
+  if (reasons.length > 0 && stagnation.stagnated) {
+    return {
+      active: true,
+      shouldRelay: false,
+      blockedBy: 'stage_stagnated',
+      stagnation,
+      reasons: [`已连续 ${stagnation.stagnantHops} 棒停留在阶段 ${targetStage.id} 且无新增已验收切片/已落地阶段（上限 ${stagnation.limit} 棒），已触发跨棒滞留硬停，禁止继续自动换棒`],
+      isFinalItem,
+      ctxLimit,
+      statePath: resolvedPath,
+      state,
+      targetStage,
+      lastCompletedStage,
+      metrics
+    };
+  }
+
   return {
     active: true,
     shouldRelay: reasons.length > 0,
     blockedBy: '',
+    stagnation,
     reasons,
     isFinalItem,
     ctxLimit,
@@ -1083,6 +1257,33 @@ export async function executeRelayHandoff({
     return { ok: false, code: 'BLUEPRINT_IN_PROGRESS', message: boundary.message || '请从原工程主会话及其绑定目录交接。' };
   }
 
+  // 3.5) 跨棒滞留硬闸门：连续 N 棒同阶段零新验收时禁止自动拉起新会话（已有在途票据对账不受影响）
+  if (!state.pendingHandoff) {
+    const stagnation = detectRelayStagnation(state, {
+      bp: boundary.bp || null,
+      targetStage,
+      maxStagnantHops: sr.maxStagnantHops ?? 2,
+      conversationId: effectiveConvId,
+      dataDir,
+      appDataDir,
+      now
+    });
+    if (stagnation.stagnated) {
+      return {
+        ok: false,
+        code: 'RELAY_STAGE_STAGNATED',
+        needsDecision: true,
+        stageId: targetStage.id,
+        stagnantHops: stagnation.stagnantHops,
+        limit: stagnation.limit,
+        signature: stagnation.signature,
+        approvePrompt: stagnation.approvePrompt,
+        watermark: stagnation.watermark,
+        message: `阶段 ${targetStage.id} 已连续 ${stagnation.stagnantHops} 棒无新增已验收切片或已落地阶段（滞留上限 ${stagnation.limit} 棒），已硬阻断继续自动换棒防原地空转。请停手向用户汇报当前卡点并请用户拍板；若确需继续接力，由用户在当前根会话单独输入「${stagnation.approvePrompt}」后再重试。`
+      };
+    }
+  }
+
   // 4) 配额硬门禁
   if (engineering || !forceQuota) {
     const quotaGate = checkQuotaBlockedForRelay(resolvedSettings, { quotaSamplesPath, dataDir, appDataDir, now });
@@ -1246,6 +1447,7 @@ export async function executeRelayHandoff({
     delete cur.pendingHandoff;
     cur.activeConversationId = newConvId;
     cur.hopCount = Number(cur.hopCount || 0) + 1;
+    const wm = computeRelayStageWatermark(cur, null);
     cur.hops.push({
       hopIndex: cur.hopCount,
       fromConversationId: effectiveConvId || '',
@@ -1253,7 +1455,10 @@ export async function executeRelayHandoff({
       stageId: targetStage.id,
       baselineCommit,
       model: targetModel,
-      spawnedAt: now
+      spawnedAt: now,
+      acceptedSlices: wm.acceptedSlices,
+      landedPhases: wm.landedPhases,
+      completedStages: wm.completedStages
     });
     const stg = cur.stages.find((s) => s.id === targetStage.id);
     if (stg) {
@@ -1264,6 +1469,8 @@ export async function executeRelayHandoff({
     return cur;
   });
   if (!adopted) return pending('交棒期间原计划已变化，保留投递记录，先核对状态和新成员。');
+  const latestHop = adopted.hops?.[adopted.hops.length - 1];
+  if (latestHop) recordRelayHopLedger(adopted, latestHop, { dataDir, now });
   bindRelayConversation(newConvId, state.workspaceRoot, { statePath: resolvedPath, dataDir, now });
 
   // 可选：归组到同一 conversationGroupId（若已配置）
