@@ -27,7 +27,8 @@ import {
   resolveSwarmTargetMember
 } from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
-import { unboundGateway } from '../../core/gateway-models.mjs';
+import { isExternalGeneration } from '../../core/gateway-catalog.mjs';
+import { projectRouting, unboundGateway } from '../../core/gateway-models.mjs';
 import { recordLightweightRoute } from '../../core/routing-stats.mjs';
 import { readingForMember } from '../../core/engineering-brief.mjs';
 import { engineeringToolRestriction, currentEngineering } from './engineering-ownership.mjs';
@@ -437,7 +438,7 @@ function handleSwarmAdd(payload, args, ctx) {
   const effectiveModel = qg.modelRouting.enforceMonitorModel && isSystemRoleWorker
     ? qg.modelRouting.roles.monitor : fill?.model || requestedModel;
   if (qg.modelRouting.gateway && effectiveModel === unboundGateway) {
-    const reason = '角色模型或思考强度未绑定，请在 Magpie 配置对应派工模型后刷新。';
+    const reason = '角色模型或思考强度未绑定，请在宿主网关配置对应派工模型后刷新。';
     appendEvent({ ts: now, event: 'PreToolUse', rule: 'gateway_model_unbound', action: 'deny', conversationId: payload.conversationId, target: 'swarm.add', reason }, { dataDir });
     return { decision: 'deny', reason };
   }
@@ -573,8 +574,8 @@ function handleInvokeSubagent(payload, args, ctx) {
   const activeTargetModel = shouldRouteDelegate ? delegateTargetModel : targetModel;
   const shouldRewrite = shouldDowngradeReadonly || shouldRouteDelegate || shouldOverrideFlash;
   if (qg.modelRouting.gateway && shouldRewrite && activeTargetModel === unboundGateway) {
-    const id = shouldRouteDelegate ? qg.gatewayRouting.roles.l2Worker : qg.gatewayRouting.researchSubagentModel;
-    const reason = `子代理模型 ${id || '未选择'} 未绑定，请在 Magpie 配置相同模型和思考强度后刷新。`;
+    const id = shouldRouteDelegate ? qg.routingSelection.roles.l2Worker : qg.routingSelection.researchSubagentModel;
+    const reason = `子代理模型 ${id || '未选择'} 未绑定，请在宿主网关配置相同模型和思考强度后刷新。`;
     appendEvent({ ts: now, event: 'PreToolUse', rule: 'gateway_model_unbound', action: 'deny', conversationId: payload.conversationId, target: 'invoke_subagent', reason }, { dataDir });
     return { decision: 'deny', reason };
   }
@@ -868,13 +869,22 @@ const COORDINATOR_WRITE_TOOLS = new Set([
 
 function handlePreToolUseGates(payload, effectiveCtx) {
   const { settings } = effectiveCtx;
-  const qg = settings?.modules?.quotaGuard;
+  let qg = settings?.modules?.quotaGuard;
 
   const toolName = String(payload?.toolCall?.name || '').trim().toLowerCase();
-  const args = payload?.toolCall?.args && typeof payload.toolCall.args === 'object'
-    ? payload.toolCall.args
-    : {};
-
+  const args = payload?.toolCall?.args && typeof payload.toolCall.args === 'object' ? payload.toolCall.args : {};
+  // 当次会话已有外部执行记录且没有可验证的映射，不能把原生显示名写进仅接受档位的工具。
+  if (qg && !qg.modelRouting.gateway && payload.conversationId && ['invoke_subagent', 'run_workflow', 'swarm'].includes(toolName)) {
+    const latest = readLatestGeneration(payload.conversationId, { appDataDir: effectiveCtx.appDataDir });
+    if (isExternalGeneration(latest?.modelName)) {
+      qg = { ...qg, modelRouting: { ...qg.modelRouting } };
+      // 外部会话不能按原生目标自动覆盖明确的只读工具档位；委派与工程角色仍须校验。
+      const type = String(args.TypeName ?? args.typeName ?? '').trim().toLowerCase();
+      if (toolName === 'invoke_subagent' && READ_ONLY_OR_SANDBOX_SUBAGENTS.has(type)) qg.modelRouting.overrideSubagentFlash = false;
+      const local = { ...settings, modules: { ...settings.modules, quotaGuard: qg } };
+      effectiveCtx = { ...effectiveCtx, settings: projectRouting(local, { sourceId: 'external', tiers: {} }) };
+    }
+  }
   if (toolName === 'swarm') {
     const action = String(args.action || '').trim().toLowerCase();
     if (action === 'model') return handleSwarmModelSwitch(payload, args, effectiveCtx);

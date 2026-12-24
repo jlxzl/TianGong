@@ -73,6 +73,10 @@ export function listHostCacheEntries(dataDir, {
   file(getPendingSignalsPath(dataDir));
   file(getLegacyMigrationMarkerPath(dataDir), true);
   for (const name of CACHE_NAMES) file(join(root, name));
+  each(root, (path, name) => {
+    if (/^model-catalog-cache-[a-f0-9]{24}\.json$/.test(name)) file(path);
+  });
+  file(join(root, 'model-account.json'), true);
   file(join(root, 'settings.json'), true);
   file(join(home, 'config.json'), true);
   each(join(root, 'projects'), (p) => {

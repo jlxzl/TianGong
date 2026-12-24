@@ -559,7 +559,7 @@
                   </search>
                   <div class="settings-ops-toolbar" role="group" aria-label="模型目录与配置运维操作">
                     <button type="button" id="btn-refresh-model-catalog" class="btn btn-sm">刷新模型目录</button>
-                    <span id="model-catalog-meta" class="inline-metric-chip">目录：内置快照</span>
+                    <span id="model-catalog-meta" aria-live="polite" class="inline-metric-chip">目录：内置快照</span>
                     <button type="button" id="btn-export-settings" class="btn btn-sm btn-ghost">导出配置 JSON</button>
                     <button type="button" id="btn-import-settings" class="btn btn-sm btn-ghost">导入配置 JSON</button>
                     <input id="import-settings-file" type="file" accept=".json,application/json" class="visually-hidden" aria-label="选择要导入的天工配置文件">
@@ -1051,7 +1051,11 @@
                       <!-- 模型与思考强度分配 -->
                       <fieldset class="card card-wide" id="fs-routing" data-qg-controlled="true">
                         <legend>模型与思考强度分配</legend>
-                        <p class="card-desc">为每个角色选择模型和思考强度。触发 <code>/swarm</code> 时由 <code>PreInvocation</code> 按需实时同步。</p>
+                        <p class="card-desc" id="routing-source" aria-live="polite">为每个角色选择模型和思考强度，按来源独立保存。</p>
+                        <div id="catalog-preview" hidden>
+                          <button type="button" id="btn-preview-catalog" class="btn btn-sm">查看本机网关目录</button>
+                          <p class="card-desc" id="preview-models" aria-live="polite"></p>
+                        </div>
 
                         <div class="roles-list" id="roles-list"></div>
 

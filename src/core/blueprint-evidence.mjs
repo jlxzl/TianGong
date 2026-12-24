@@ -28,6 +28,7 @@ import { isSafeConversationId, unwrapJsonString } from './insights-contract.mjs'
 import { checkDatabasePaths, requirePlainPath } from './secret-scan.mjs';
 import { getStateKey, markStateKey, updateStateKey } from './state.mjs';
 import { loadSettings } from './settings.mjs';
+import { cleanId } from './gateway-catalog.mjs';
 import { gatewayForRoles, gatewayTiers } from './gateway-models.mjs';
 import { captureBlueprintSnapshot, captureReviewDiffAnchors, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
 import {
@@ -1686,7 +1687,7 @@ export function verifiedMemberModel(member, members, roles) {
   const actual = member.models[0];
   const gateway = gatewayForRoles(roles);
   if (!gateway) return actual || '';
-  if (!member.parent || !actual || !/^[\w.-]+(?:\/[\w.+-]+)+(?::[\w-]+)?$/.test(actual)) return '';
+  if (!member.parent || !cleanId(actual)) return '';
   const parent = members.find(m => m.id === digest(member.parent));
   const matches = (parent?.receipts || []).filter(r => r.passed).map(r => r.created || r.swarm).filter(c => c?.id === member.id);
   if (matches.length !== 1) return '';

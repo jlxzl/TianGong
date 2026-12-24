@@ -9,6 +9,7 @@
  * - 全链路 Fail-Open：缺少凭据、离线、超时或接口异常绝不影响插件核心功能
  */
 
+import { observeModelAccount, withCurrentObservation } from './model-account.mjs';
 import { existsSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { digest, readDerived, writeDerived } from './derived-cache.mjs';
@@ -47,6 +48,7 @@ import {
 import {
   extractModelCatalogFromJson,
   getModelCatalogCachePath,
+  resolvePluginDataDir,
   maybeUpdateModelCatalog
 } from './model-catalog-cache.mjs';
 import {
@@ -131,7 +133,7 @@ function hasExplicitCatalogDataTarget({ dataDir, appDataDir } = {}) {
 
 function syncModelCatalogFromUserStatus(
   body,
-  { dataDir, appDataDir, now, persistCatalog = false } = {}
+  { dataDir, appDataDir, now, observation } = {}
 ) {
   if (!body || typeof body !== 'object') return 0;
   try {
@@ -139,15 +141,15 @@ function syncModelCatalogFromUserStatus(
       isThirdPartyFn: isThirdPartyModel,
       builtinCatalog: MODEL_CATALOG
     });
-    if (extracted.length > 0 && persistCatalog) {
-      maybeUpdateModelCatalog(extracted, {
+    if (extracted.length > 0 && observation) {
+      withCurrentObservation(resolvePluginDataDir({ dataDir, appDataDir }), observation, () => maybeUpdateModelCatalog(extracted, {
         dataDir,
         appDataDir,
-        source: 'ls',
+        accountKey: observation.key, source: 'ls',
         now,
         builtinCatalog: MODEL_CATALOG,
         isThirdPartyFn: isThirdPartyModel
-      });
+      }));
     }
     return extracted.length;
   } catch {
@@ -161,11 +163,12 @@ async function finalizeCatalogExtractionObservation({
   dataDir,
   appDataDir,
   now,
-  persistCatalog,
+  observation,
   onCatalogFallbackNeeded,
   catalogTracker
 }) {
-  const targetKey = getModelCatalogCachePath({ dataDir, appDataDir });
+  const accountKey = observation?.key;
+  const targetKey = getModelCatalogCachePath({ dataDir, appDataDir, accountKey });
   const state = getCatalogEmptyState(targetKey, catalogTracker);
   if (extractedCount > 0) {
     state.emptyCount = 0;
@@ -184,15 +187,15 @@ async function finalizeCatalogExtractionObservation({
       isThirdPartyFn: isThirdPartyModel,
       builtinCatalog: MODEL_CATALOG
     });
-    if (fallbackModels.length > 0 && persistCatalog) {
-      maybeUpdateModelCatalog(fallbackModels, {
+    if (fallbackModels.length > 0 && observation) {
+      withCurrentObservation(resolvePluginDataDir({ dataDir, appDataDir }), observation, () => maybeUpdateModelCatalog(fallbackModels, {
         dataDir,
         appDataDir,
-        source: 'redux',
+        accountKey, source: 'redux',
         now,
         builtinCatalog: MODEL_CATALOG,
         isThirdPartyFn: isThirdPartyModel
-      });
+      }));
     }
   } catch {
     // Fail-Open：兜底采样失败时保持内置目录
@@ -645,6 +648,7 @@ export async function fetchQuotaBucketsFromLs({
   dataDir,
   appDataDir,
   persistCatalog,
+  startedNs = process.hrtime.bigint(),
   onCatalogFallbackNeeded = null,
   catalogTracker = null,
   env = process.env,
@@ -670,6 +674,12 @@ export async function fetchQuotaBucketsFromLs({
   const fallbackEmail = normalizeAccountEmail(fallbackAccountEmail);
   let observedEmail = explicitEmail;
   const shouldPersistCatalog = persistCatalog ?? hasExplicitCatalogDataTarget({ dataDir, appDataDir });
+  const dir = resolvePluginDataDir({ dataDir, appDataDir });
+  let observation;
+  const observe = email => {
+    if (shouldPersistCatalog) observation = observeModelAccount(dir, email, now, startedNs);
+    return observation;
+  };
   let userStatusResponded = false;
   let extractedCount = 0;
   let result = null;
@@ -698,7 +708,7 @@ export async function fetchQuotaBucketsFromLs({
               dataDir,
               appDataDir,
               now,
-              persistCatalog: shouldPersistCatalog
+              observation: observe(parseUserStatusAccountEmail(userStatusRes.data) || resolvedEmail)
             });
             if (!resolvedEmail && resolveAccountEmail) {
               resolvedEmail = parseUserStatusAccountEmail(userStatusRes.data);
@@ -745,7 +755,7 @@ export async function fetchQuotaBucketsFromLs({
           dataDir,
           appDataDir,
           now,
-          persistCatalog: shouldPersistCatalog
+          observation: observe(parseUserStatusAccountEmail(statusRes.data) || explicitEmail)
         });
         const detectedEmail = resolveAccountEmail ? parseUserStatusAccountEmail(statusRes.data) : '';
         observedEmail = explicitEmail || detectedEmail || observedEmail;
@@ -791,13 +801,14 @@ export async function fetchQuotaBucketsFromLs({
     }
   }
 
+  if (!userStatusResponded) observe(observedEmail);
   await finalizeCatalogExtractionObservation({
     extractedCount,
     lsResponded: userStatusResponded,
     dataDir,
     appDataDir,
     now,
-    persistCatalog: shouldPersistCatalog,
+    observation,
     onCatalogFallbackNeeded,
     catalogTracker
   });
@@ -1854,6 +1865,7 @@ export async function sampleQuotaOnce({
 
   const startedNs = process.hrtime.bigint();
   const fetched = await fetchQuotaBucketsFromLs({
+    startedNs,
     lsAddress,
     csrfToken,
     accountEmail,

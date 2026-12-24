@@ -768,8 +768,9 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot, { dataDir, n
   const gateway = gatewayForRoles(safeBase.modules?.quotaGuard?.modelRouting?.roles);
   if (gateway) {
     const guard = effective.modules.quotaGuard;
-    guard.modelRouting = guard.nativeRouting;
-    delete guard.nativeRouting;
+    const { gateway: projected, roles, researchSubagentModel, workflowModel, ...shared } = guard.modelRouting;
+    guard.modelRouting = shared;
+    delete guard.routingSelection;
   }
   const allowRepoOverride = safeBase?.modules?.projectPolicy?.allowRepoOverride !== false;
 

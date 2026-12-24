@@ -6,9 +6,14 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createFixtureEnv } from './helpers/hooks-fixture.mjs';
-import { readGateway, parseMagpieModels, gatewayCatalog, gatewayForRoles } from '../src/core/gateway-models.mjs';
+import { readModelSource, gatewayForRoles } from '../src/core/gateway-models.mjs';
+import { parseMagpieModels, gatewayCatalog, localCatalogUrl, refreshGatewayCatalog } from '../src/core/gateway-catalog.mjs';
+import { observeModelAccount, withCurrentObservation } from '../src/core/model-account.mjs';
+import { getModelCatalogCachePath, maybeUpdateModelCatalog } from '../src/core/model-catalog-cache.mjs';
+const readGateway = () => { const state = readModelSource(); return state.tiers ? state : null; };
 import { loadSettings, saveSettings } from '../src/core/settings.mjs';
 import { resolveEffectivePolicy, getRepoPolicyPath, savePrivatePolicyOverlay } from '../src/core/project-policy.mjs';
+import { listHostCacheEntries } from '../src/core/secret-maintenance.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { verifiedMemberModel } from '../src/core/blueprint-evidence.mjs';
@@ -41,29 +46,172 @@ test('网关目录仅保留有效模型，派工与原生角色配置独立保�
   assert.deepEqual(catalog.gateway.bound, ['cloud/fast:max']);
   assert.equal(catalog.effortLabels.xhigh, 'Extra');
   const qg = () => loadSettings(env).modules.quotaGuard;
-  const native = qg().nativeRouting;
-  assert.equal(qg().gatewayRouting.roles.l1Core, '');
-  assert.equal(qg().gatewayRouting.roles.monitor, 'cloud/fast:max');
+  configure(false);
+  const native = qg().modelRouting;
+  configure(true);
+  assert.equal(qg().routingSelection.roles.l1Core, '');
+  assert.equal(qg().routingSelection.roles.monitor, 'cloud/fast:max');
   const save = patch => saveSettings({ modules: { quotaGuard: { modelRouting: { gateway: true, ...patch } } } }, env);
   save({ roles: { l1Core: 'cloud/core:high', monitor: 'cloud/fast:max' } });
   save({ workflowModel: 'cloud/fast:low' });
-  assert.equal(qg().gatewayRouting.roles.l1Core, 'cloud/core:high');
+  assert.equal(qg().routingSelection.roles.l1Core, 'cloud/core:high');
   assert.equal(qg().modelRouting.roles.monitor, 'flash');
   saveSettings(loadSettings(env), { ...env, replace: true });
   configure(false);
   assert.deepEqual(qg().modelRouting, native);
   configure(true);
-  assert.equal(qg().gatewayRouting.workflowModel, 'cloud/fast:low');
-  assert.equal(qg().gatewayRouting.roles.l1Core, 'cloud/core:high');
+  assert.equal(qg().routingSelection.workflowModel, 'cloud/fast:low');
+  assert.equal(qg().routingSelection.roles.l1Core, 'cloud/core:high');
   assert.equal(qg().modelRouting.workflowModel, '未绑定');
   writeFileSync(file, '{');
   assert.equal(readGateway(), null);
   assert.deepEqual(qg().modelRouting, native);
 });
 
+test('账号切换恢复模型，目录按摘要隔离，迟到的账号采样和面板写入无效', t => {
+  const { env, configure } = fixture(t);
+  configure(false);
+  const select = id => saveSettings({ modules: { quotaGuard: { modelRouting: { roles: { monitor: id } } } } }, env);
+  const monitor = () => loadSettings(env).modules.quotaGuard.modelRouting.roles.monitor;
+  observeModelAccount(env.dataDir, 'a@example.org', 10);
+  const first = readModelSource(env);
+  const path = getModelCatalogCachePath(env);
+  assert.notEqual(first.sourceId, 'native-unknown');
+  select('gemini-4-hydrogen-medium');
+  observeModelAccount(env.dataDir, 'b@example.org', 20);
+  observeModelAccount(env.dataDir, 'a@example.org', 15);
+  assert.notEqual(getModelCatalogCachePath(env), path);
+  assert.equal(monitor(), 'gemini-4-hydrogen-low');
+  assert.throws(() => saveSettings({}, { ...env, expectedSourceId: first.sourceId }), /来源已切换/);
+  select('gemini-4-hydrogen-high');
+  observeModelAccount(env.dataDir, 'A@example.org', 30);
+  assert.equal(getModelCatalogCachePath(env), path);
+  assert.equal(monitor(), 'gemini-4-hydrogen-medium');
+  const backup = loadSettings(env);
+  observeModelAccount(env.dataDir, 'b@example.org', 40, 11n);
+  observeModelAccount(env.dataDir, 'a@example.org', 40, 10n);
+  assert.notEqual(getModelCatalogCachePath(env), path);
+  saveSettings(backup, { ...env, replace: true });
+  assert.equal(monitor(), 'gemini-4-hydrogen-high');
+  const stale = observeModelAccount(env.dataDir, 'b@example.org', 41, 12n);
+  observeModelAccount(env.dataDir, 'b@example.org', 41, 13n);
+  withCurrentObservation(env.dataDir, stale, () => assert.fail('同账号的迟到目录不能覆盖新结果'));
+});
+
+test('目录读取中切换来源时不缓存跨源结果', async t => {
+  const { env } = fixture(t);
+  const source = { ...readModelSource(env), localList: 'http://localhost:1234/v1/models' };
+  let live = source;
+  t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ data: ['other/id'] })));
+  const pending = refreshGatewayCatalog(source, () => live);
+  live = { ...source, sourceId: 'other' };
+  await pending;
+  assert.equal(gatewayCatalog(source).fetchedAt, 0);
+  await refreshGatewayCatalog(source, () => source);
+  assert.equal(gatewayCatalog(source).models[0].id, 'other/id');
+});
+
+test('原生旧选择首次读取即归属，目录暂缺时保存开关不丢失动态模型', t => {
+  const { env, configure } = fixture(t);
+  configure(false);
+  const model = 'gemini-5-alpha-high';
+  writeFileSync(join(env.dataDir, 'settings.json'), JSON.stringify({ modules: { quotaGuard: { modelRouting: { roles: { monitor: model } } } } }));
+  const monitor = () => loadSettings(env).modules.quotaGuard.modelRouting.roles.monitor;
+  const catalog = () => maybeUpdateModelCatalog([{ id: 'gemini-5-alpha', label: 'Gemini 5 Alpha', efforts: ['high'] }], env);
+  observeModelAccount(env.dataDir, 'a@example.org', 10);
+  assert.notEqual(monitor(), model);
+  observeModelAccount(env.dataDir, 'b@example.org', 20);
+  catalog();
+  assert.notEqual(monitor(), model);
+  observeModelAccount(env.dataDir, 'a@example.org', 30);
+  saveSettings({ enabled: false, modules: { quotaGuard: { modelRouting: { roles: { monitor: monitor() } } } } }, env);
+  catalog();
+  assert.equal(monitor(), model);
+  assert.ok(listHostCacheEntries(env.dataDir).some(entry => entry.file === getModelCatalogCachePath(env)));
+});
+
+test('旧网关备份在首次采样前导入，原生和网关均只接续给首个明确账号', t => {
+  const { env, configure } = fixture(t);
+  const guard = () => loadSettings(env).modules.quotaGuard;
+  const nativeRouting = { roles: { monitor: 'gemini-4-hydrogen-high' } };
+  const gatewayRouting = { roles: { monitor: 'cloud/lite:high' } };
+  saveSettings({ modules: { quotaGuard: { nativeRouting, gatewayRouting, modelRouting: { gateway: true, roles: { monitor: 'flash' } } } } }, { ...env, replace: true });
+  assert.equal(guard().routingSelection.roles.monitor, 'cloud/lite:high');
+  saveSettings({}, env);
+  observeModelAccount(env.dataDir, 'a@example.org', 10);
+  assert.equal(guard().routingSelection.roles.monitor, 'cloud/lite:high');
+  configure(false);
+  assert.equal(guard().modelRouting.roles.monitor, 'gemini-4-hydrogen-high');
+  observeModelAccount(env.dataDir, 'b@example.org', 20);
+  assert.equal(guard().modelRouting.roles.monitor, 'gemini-4-hydrogen-low');
+  configure(true);
+  assert.equal(guard().routingSelection.roles.monitor, 'cloud/fast:max');
+});
+
+test('连续观测两个账号且中间不读设置，待接续的旧档仍归首个账号', t => {
+  const { env, configure } = fixture(t);
+  const guard = () => loadSettings(env).modules.quotaGuard;
+  saveSettings({ modules: { quotaGuard: {
+    modelRouting: { roles: { monitor: 'gemini-4-hydrogen-high' } },
+    gatewayRouting: { roles: { monitor: 'cloud/lite:high' } }
+  } } }, { ...env, replace: true });
+  assert.equal(guard().routingSelection.roles.monitor, 'cloud/lite:high');
+  observeModelAccount(env.dataDir, 'a@example.org', 10);
+  observeModelAccount(env.dataDir, 'b@example.org', 20);
+  assert.equal(guard().routingSelection.roles.monitor, 'cloud/fast:max');
+  configure(false);
+  assert.equal(guard().modelRouting.roles.monitor, 'gemini-4-hydrogen-low');
+  observeModelAccount(env.dataDir, 'a@example.org', 30);
+  assert.equal(guard().modelRouting.roles.monitor, 'gemini-4-hydrogen-high');
+  configure(true);
+  assert.equal(guard().routingSelection.roles.monitor, 'cloud/lite:high');
+});
+
+test('旧选择只迁移给一个网关，不同地址、受管来源与内联目录独立', t => {
+  const { env, file, configure } = fixture(t);
+  const choice = () => loadSettings(env).modules.quotaGuard.routingSelection.roles.monitor;
+  configure(false);
+  saveSettings({ modules: { quotaGuard: { gatewayRouting: { roles: { monitor: 'foo:max' } } } } }, env);
+  const set = (host, id, path = file) => writeFileSync(path, JSON.stringify({ gateway: { enabled: true, url: `https://${host}.example.org` },
+    models: { defaultModelId: id, list: [{ name: { replace: 1 } }, { modelId: 'foo:high' }, 'foo:max', 'https://bad', 'inherit'], tiers: { flash: [id] } } }));
+  set('alpha', 'foo:high');
+  assert.equal(choice(), 'foo:max');
+  const a = readModelSource(env);
+  assert.deepEqual(gatewayCatalog(a).models, [{ id: 'foo', label: 'foo', efforts: ['high', 'max'] }]);
+  set('beta', 'foo:high');
+  assert.equal(choice(), 'foo:high');
+  assert.throws(() => saveSettings({}, { ...env, expectedSourceId: a.sourceId }), /来源已切换/);
+  saveSettings({}, env);
+  set('alpha', 'foo:low');
+  assert.equal(choice(), 'foo:max');
+  assert.equal(loadSettings(env).modules.quotaGuard.modelRouting.roles.monitor, '未绑定');
+  const adminFile = join(env.root, 'admin.json');
+  set('alpha', 'foo:max', adminFile);
+  const admin = readModelSource({ ...env, adminFile });
+  assert.notEqual(admin.sourceId, a.sourceId);
+  assert.equal(admin.defaultId, 'foo:max');
+  assert.doesNotMatch(JSON.stringify(admin), /example/);
+  for (const listSource of ['http://localhost:80/private', 'https://example.org/v1/models', 'http://localhost:80/v1/models?key=x']) assert.equal(localCatalogUrl({ listSource }), '');
+});
+
+test('只有当前会话的外部执行记录时保留显式宿主档位，不注入原生显示名', t => {
+  const { env, hook, configure } = fixture(t);
+  configure(false);
+  const invoke = (TypeName, Model) => hook('invoke_subagent', { TypeName, Model, Prompt: '检查面板' });
+  assert.match(invoke('browser', 'flash').overwrite.Model, /Gemini/);
+  env.setConvGen('test-gateway', { modelName: 'gpt-6.3-astra（Codex） (High)', ctxTokens: 4000, lastRequestMs: Date.now() });
+  for (const role of ['browser', 'research']) {
+    const result = invoke(role, 'flash');
+    assert.equal(result.decision, 'allow');
+    assert.equal(result.overwrite?.Model, undefined);
+  }
+  assert.equal(invoke('research', 'inherit').decision, 'deny');
+  assert.equal(hook('run_workflow', { Script: 'agent("check")' }).decision, 'deny');
+});
+
 test('旧工作流迁移和显式留空经反复保存仍暂停派工，项目策略保留网关绑定', t => {
   const { env, hook } = fixture(t);
-  assert.equal(loadSettings(env).modules.quotaGuard.gatewayRouting.workflowModel, 'cloud/fast:max');
+  assert.equal(loadSettings(env).modules.quotaGuard.routingSelection.workflowModel, 'cloud/fast:max');
   mkdirSync(join(env.root, '.tiangong'), { recursive: true });
   writeFileSync(getRepoPolicyPath(env.root), JSON.stringify({ version: 1, profile: 'light_mode' }));
   for (const workflowModel of ['inherit', '']) {
@@ -72,7 +220,7 @@ test('旧工作流迁移和显式留空经反复保存仍暂停派工，项目�
     const merged = resolveEffectivePolicy(loadSettings(env), env.root, env);
     assert.ok(merged.hasRepoConfig);
     const guard = merged.settings.modules.quotaGuard;
-    assert.equal(guard.gatewayRouting.workflowModel, '');
+    assert.equal(guard.routingSelection.workflowModel, '');
     assert.equal(guard.modelRouting.workflowModel, '未绑定');
     assert.equal(guard.modelRouting.researchSubagentModel, 'flash');
     assert.deepEqual(gatewayForRoles(guard.modelRouting.roles), readGateway());
@@ -217,4 +365,10 @@ test('派工回执必须对应同一个成员、父会话、角色和实际模�
   created.tier = 'flash_lite';
   assert.equal(verify({ models: ['cloud/core:medium'] }), '');
   assert.equal(verifiedMemberModel(child, [], {}), 'cloud/fast:max');
+  created.tier = 'flash';
+  writeFileSync(join(homedir(), '.antigravity', 'settings.json'), JSON.stringify({ gateway: { enabled: true }, models: { tiers: { flash: ['foo:high'] } } }));
+  const nextRoles = loadSettings(env).modules.quotaGuard.modelRouting.roles;
+  const actual = model => verifiedMemberModel({ ...child, models: [model] }, [{ id, receipts: [receipt] }], nextRoles);
+  assert.equal(actual('foo:high'), 'flash');
+  assert.equal(actual('foo:low'), '');
 });

@@ -15,7 +15,8 @@ import { httpHubOrigin, httpHubProbe, httpPageOrigin, matchesLocalService, verif
 import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { readQuotaCycleDetail, readQuotaHistory, readQuotaSamples } from '../core/antigravity-db.mjs';
 import { readCacheStats, scanCacheTelemetryOnce } from '../core/cache-monitor.mjs';
-import { gatewayCatalog, readGateway, refreshGatewayCatalog } from '../core/gateway-models.mjs';
+import { gatewayCatalog, previewSourceLabel, previewGatewayModels, refreshGatewayCatalog } from '../core/gateway-catalog.mjs';
+import { readModelSource } from '../core/gateway-models.mjs';
 import { queryInsightsOverview, scanContextLedgerOnce } from '../core/context-ledger.mjs';
 import { appendEvent, clearEvents, readEvents } from '../core/events.mjs';
 import {
@@ -121,7 +122,6 @@ import {
   getPluginDataDir,
   loadSettings,
   resetSettings,
-  sanitizeSettings,
   saveSettings
 } from '../core/settings.mjs';
 import { parseCheckedJson, requireCredentialFree } from '../core/checked-json.mjs';
@@ -166,7 +166,7 @@ import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.11.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.12.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -1252,20 +1252,21 @@ export function createCdpBridge(options = {}) {
     };
   }
 
-  function buildCatalogPayload() {
+  function buildCatalogPayload(source) {
+    if (source.tiers) return gatewayCatalog(source, () => readModelSource({ dataDir }));
+    const { sourceId } = source;
+    const preview = source.managed ? undefined : previewSourceLabel;
     try {
-      const gateway = readGateway();
-      if (gateway) return gatewayCatalog(gateway);
-      const info = getEffectiveCatalogInfo({ dataDir });
+      const info = getEffectiveCatalogInfo({ dataDir, accountKey: source.account });
       return {
-        models: Array.isArray(info?.models) ? info.models : MODEL_CATALOG,
+        sourceId, preview, models: Array.isArray(info?.models) ? info.models : MODEL_CATALOG,
         effortLabels: EFFORT_LABELS,
         source: info?.source || 'builtin',
         fetchedAt: Number(info?.fetchedAt) || 0
       };
     } catch {
       return {
-        models: MODEL_CATALOG,
+        sourceId, preview, models: MODEL_CATALOG,
         effortLabels: EFFORT_LABELS,
         source: 'builtin',
         fetchedAt: 0
@@ -1274,7 +1275,8 @@ export function createCdpBridge(options = {}) {
   }
 
   function buildPanelStatePayload(now = Date.now()) {
-    const settings = loadSettings({ dataDir });
+    const source = readModelSource({ dataDir });
+    const settings = loadSettings({ dataDir, source });
     const installedVersion = readInstalledVersion(pluginRoot, version);
     const freshness = settings.modules.quotaGuard.quota.freshnessMinutes;
     const quota = readQuotaSamples({
@@ -1340,7 +1342,7 @@ export function createCdpBridge(options = {}) {
       routingStats,
       cacheStats,
       updateState,
-      catalog: buildCatalogPayload(),
+      catalog: buildCatalogPayload(source),
       silentMode,
       evolutionSummary,
       reminders
@@ -1797,7 +1799,7 @@ export function createCdpBridge(options = {}) {
         if (patch !== undefined && (!patch || typeof patch !== 'object' || Array.isArray(patch))) {
           throw new Error('保存配置参数 patch 必须为对象。');
         }
-        const saved = saveSettings(patch || {}, { dataDir, expectedCalibration: params?.expectedCalibration });
+        const saved = saveSettings(patch || {}, { dataDir, expectedCalibration: params?.expectedCalibration, expectedSourceId: params?.expectedSourceId });
         await notifySettingsChanged();
         const state = buildPanelStatePayload();
         return {
@@ -3523,17 +3525,26 @@ export function createCdpBridge(options = {}) {
       }
 
       case 'panel.refreshModelCatalog': {
-        if (readGateway()) await refreshGatewayCatalog();
-        else if (onRefreshQuota) {
+        const initial = readModelSource({ dataDir });
+        if (params?.preview === true) {
+          if (initial.tiers || initial.managed) throw new Error('当前来源不支持预览');
+          const models = await previewGatewayModels().catch(() => { throw new Error('本机目录不可用'); });
+          const live = readModelSource({ dataDir });
+          if (live.managed || live.sourceId !== initial.sourceId) throw new Error('模型来源已切换');
+          return { models };
+        }
+        if (initial.tiers) await refreshGatewayCatalog(initial, () => readModelSource({ dataDir }));
+        else if (!params?.checkSource && onRefreshQuota) {
           const result = await onRefreshQuota({ force: true });
           if (result?.ok === false) throw new Error('模型目录采样失败，请稍后重试');
         }
-        const catalog = buildCatalogPayload();
+        const source = readModelSource({ dataDir });
+        const catalog = buildCatalogPayload(source);
         return {
           ok: true,
           catalog,
           models: catalog.models,
-          settings: loadSettings({ dataDir }),
+          settings: loadSettings({ dataDir, source }),
           source: catalog.source,
           fetchedAt: catalog.fetchedAt
         };
@@ -3584,8 +3595,7 @@ export function createCdpBridge(options = {}) {
         }
 
         const cleaned = stripDangerousKeysDeep(parsedRaw);
-        const sanitized = sanitizeSettings(cleaned, { dataDir });
-        const saved = saveSettings(sanitized, { dataDir, replace: true });
+        const saved = saveSettings(cleaned, { dataDir, replace: true });
         await notifySettingsChanged();
         return {
           ok: true,
@@ -3620,6 +3630,7 @@ export function createCdpBridge(options = {}) {
           }))
           : [];
 
+        delete settings.modules.quotaGuard.routingProfiles;
         const rawDiagnostics = {
           schemaVersion: 1,
           generatedAt: now,

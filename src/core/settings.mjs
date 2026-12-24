@@ -5,7 +5,8 @@
 
 import { join } from 'node:path';
 import { homedir } from 'node:os';
-import { projectRouting, sanitizeGatewayRouting } from './gateway-models.mjs';
+import { projectRouting, gatewaySelection, readModelSource, gatewayTiers } from './gateway-models.mjs';
+import { cleanId } from './gateway-catalog.mjs';
 import {
   readFileSyncWithRetry,
   withFileLockSync
@@ -319,12 +320,75 @@ function sanitizeSubagentTargetModel(val, fallback, catalogOpts) {
   return isValidSubagentTargetModel(normalized, catalogOpts) ? normalized : fallback;
 }
 
-/**
- * 将任意输入对象与默认值深度合并并做完整范围/合法性消毒
- */
+function pickSelection({ roles, researchSubagentModel, workflowModel }) {
+  return { roles, researchSubagentModel, workflowModel };
+}
+
+// 非当前账号不套用当前目录。只保留具体选择，切回该来源时再校验能力和绑定。
+function routingProfiles(guard) {
+  const profiles = {};
+  const source = isPlainObject(guard.routingProfiles) ? { ...guard.routingProfiles } : {};
+  if (guard.gatewayRouting && !source.gateway) source.gateway = guard.gatewayRouting;
+  for (const [key, value] of Object.entries(source)) {
+    if (!/^(?:native-unknown|gateway|(?:native|gateway)-[a-f0-9]{24})$/.test(key) || !isPlainObject(value)) continue;
+    const clean = id => key === 'gateway' && gatewayTiers.includes(id) ? id : cleanId(id);
+    const roles = {};
+    for (const role of Object.keys(DEFAULT_SETTINGS.modules.quotaGuard.modelRouting.roles)) {
+      if (value.roles?.[role] != null) roles[role] = clean(value.roles[role]);
+    }
+    const choice = profiles[key] = { roles };
+    if (value.awaitingAccount === true) choice.awaitingAccount = true;
+    for (const field of ['researchSubagentModel', 'workflowModel']) {
+      if (value[field] != null) choice[field] = clean(value[field]);
+    }
+  }
+  return profiles;
+}
+
+// 原始档案与运行投影分开：旧选择在首次读取时归属，备份自带档案时不认导出窗口的投影。
+function bindLegacyRouting(guard, source) {
+  if (!isPlainObject(guard)) return false;
+  const mr = guard.modelRouting?.gateway && guard.nativeRouting ? guard.nativeRouting : guard.modelRouting;
+  const native = isPlainObject(mr) && (mr.roles || mr.researchSubagentModel || mr.workflowModel);
+  const claims = [['native-unknown', `native-${source.firstAccount || source.account}`]];
+  if (source.anonymousId) claims.push([source.anonymousId, source.firstSourceId || source.sourceId]);
+  const pending = source.account ? claims.filter(([id]) => guard.routingProfiles?.[id]?.awaitingAccount) : [];
+  if (!native && !pending.length && !(source.tiers && (guard.gatewayRouting || guard.routingProfiles?.gateway))) return false;
+  const profiles = routingProfiles(guard);
+  // 启动先读设置，后收到账号。仅旧档可由同一来源的首个已识别账号接续一次。
+  for (const [from, to] of pending) {
+    if (!profiles[from]) continue;
+    delete profiles[from].awaitingAccount;
+    profiles[to] ??= profiles[from];
+    delete profiles[from];
+  }
+  if (native) {
+    const { roles, researchSubagentModel, workflowModel, gateway, ...shared } = mr;
+    if (!gateway && !guard.routingProfiles) {
+      const id = `native-${source.account || 'unknown'}`;
+      const choice = deepMergeObjects(pickSelection(DEFAULT_SETTINGS.modules.quotaGuard.modelRouting), pickSelection(mr));
+      if (JSON.stringify(choice) !== JSON.stringify(pickSelection(DEFAULT_SETTINGS.modules.quotaGuard.modelRouting))) {
+        profiles[id] = source.account ? choice : { ...choice, awaitingAccount: true };
+      }
+    }
+    guard.modelRouting = shared;
+  }
+  if (profiles.gateway && source.tiers) {
+    profiles[source.sourceId] ??= gatewaySelection(profiles.gateway, source);
+    if (!source.account) profiles[source.sourceId].awaitingAccount = true;
+    delete profiles.gateway;
+  }
+  delete guard.nativeRouting;
+  delete guard.gatewayRouting;
+  guard.routingProfiles = routingProfiles({ routingProfiles: profiles });
+  delete guard.routingSelection;
+  return true;
+}
+
+/** 将输入与默认值合并，按当前目录校验运行时选择。 */
 export function sanitizeSettings(raw, opts = {}) {
   const catalogOpts = (opts && typeof opts === 'object' && (opts.dataDir || opts.appDataDir))
-    ? { dataDir: opts.dataDir, appDataDir: opts.appDataDir }
+    ? { dataDir: opts.dataDir, appDataDir: opts.appDataDir, accountKey: opts.source?.account }
     : undefined;
   const defaults = cloneDefaults();
   const merged = deepMergeObjects(defaults, isPlainObject(raw) ? raw : {});
@@ -346,8 +410,12 @@ export function sanitizeSettings(raw, opts = {}) {
   const q = isPlainObject(qg.quota) ? qg.quota : dqg.quota;
   const cp = isPlainObject(qg.cacheProtection) ? qg.cacheProtection : dqg.cacheProtection;
   const projected = qg.modelRouting?.gateway === true;
-  const native = projected ? qg.nativeRouting : qg.modelRouting;
-  const mr = isPlainObject(native) ? native : dqg.modelRouting;
+  const profiles = routingProfiles(qg);
+  const source = opts.source || (Object.keys(profiles).length ? readModelSource(opts) : null);
+  const active = profiles[`native-${source?.account || 'unknown'}`];
+  const mr = { ...dqg.modelRouting, ...(isPlainObject(qg.modelRouting) ? qg.modelRouting : {}) };
+  if (projected) Object.assign(mr, pickSelection(dqg.modelRouting), qg.nativeRouting);
+  if (active && (projected || !raw?.modules?.quotaGuard?.modelRouting?.roles)) Object.assign(mr, active);
   const roles = isPlainObject(mr.roles) ? mr.roles : dqg.modelRouting.roles;
   const sw = isPlainObject(qg.swarmWorkflow) ? qg.swarmWorkflow : dqg.swarmWorkflow;
   const lv = isPlainObject(qg.liveVerification) ? qg.liveVerification : dqg.liveVerification;
@@ -461,7 +529,7 @@ export function sanitizeSettings(raw, opts = {}) {
             ? cp.largeCtxSwitchAction
             : dqg.cacheProtection.largeCtxSwitchAction
         },
-        ...(projected || qg.gatewayRouting ? { gatewayRouting: sanitizeGatewayRouting(qg.gatewayRouting ?? qg.modelRouting) } : {}),
+        ...(Object.keys(profiles).length ? { routingProfiles: profiles } : {}),
         modelRouting: {
           requireExplicitSwarmModel: toBool(mr.requireExplicitSwarmModel, dqg.modelRouting.requireExplicitSwarmModel),
           autoFillModelByRoleName: toBool(mr.autoFillModelByRoleName, dqg.modelRouting.autoFillModelByRoleName),
@@ -642,10 +710,11 @@ export function sanitizeSettings(raw, opts = {}) {
  * 读取配置（不存在或 JSON 损坏时 Fail-Open 返回完整默认值；写路径可开启 throwOnIoError 避免瞬态锁重置配置）
  */
 export function loadSettings(opts = {}) {
-  return projectRouting(loadStoredSettings(opts));
+  const source = opts.source || readModelSource(opts);
+  return projectRouting(loadStoredSettings({ ...opts, source }), source);
 }
 
-function loadStoredSettings({ dataDir, throwOnIoError = false } = {}) {
+function loadStoredSettings({ dataDir, source, throwOnIoError = false } = {}) {
   const filePath = getSettingsPath(dataDir);
   let text;
   try {
@@ -657,7 +726,19 @@ function loadStoredSettings({ dataDir, throwOnIoError = false } = {}) {
   if (text === null) return cloneDefaults();
   try {
     const parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
-    return sanitizeSettings(parsed, { dataDir });
+    if (bindLegacyRouting(parsed?.modules?.quotaGuard, source)) {
+      // 锁内重读，不覆盖并发保存或校准修改；不可写时仍可读取原配置。
+      try {
+        const dir = getPluginDataDir(dataDir);
+        assertManagedFile(dir, filePath + '.lock');
+        return withFileLockSync(filePath + '.lock', () => {
+          const record = readManagedRecord(dir, filePath);
+          if (bindLegacyRouting(record.value?.modules?.quotaGuard, source)) record.write(record.value);
+          return sanitizeSettings(record.value, { dataDir, source });
+        });
+      } catch (err) { if (throwOnIoError) throw err; }
+    }
+    return sanitizeSettings(parsed, { dataDir, source });
   } catch {
     return cloneDefaults();
   }
@@ -666,14 +747,19 @@ function loadStoredSettings({ dataDir, throwOnIoError = false } = {}) {
 /**
  * 原子保存配置（锁内读改写，支持增量 patch 深度合并，避免并发读写或瞬态锁覆盖丢失配置）
  */
-export function saveSettings(patchOrFull, { dataDir, replace = false, expectedCalibration } = {}) {
+export function saveSettings(patchOrFull, { dataDir, replace = false, expectedCalibration, expectedSourceId } = {}) {
   const dir = getPluginDataDir(dataDir);
   const target = join(dir, 'settings.json');
   assertManagedFile(dir, target + '.lock');
   requireCredentialFree(patchOrFull);
   return withFileLockSync(`${target}.lock`, () => {
     const record = readManagedRecord(dir, target);
-    const base = replace || !record.value ? cloneDefaults() : sanitizeSettings(record.value, { dataDir: dir });
+    const source = readModelSource({ dataDir: dir });
+    const options = { dataDir: dir, source };
+    if (expectedSourceId && expectedSourceId !== source.sourceId) throw new Error('模型来源已切换，请刷新模型目录后再保存');
+    const raw = replace ? structuredClone(patchOrFull) : record.value;
+    bindLegacyRouting(raw?.modules?.quotaGuard, source);
+    const base = sanitizeSettings(raw, options);
     // 校准和面板用同一把锁。旧窗口的在途编辑不能覆盖刚审批或撤销的单项设置。
     if (!replace && expectedCalibration) {
       for (const group of ['uiCraft', 'sculta3d', 'dailyReview']) {
@@ -688,17 +774,42 @@ export function saveSettings(patchOrFull, { dataDir, replace = false, expectedCa
     }
     const patch = isPlainObject(patchOrFull) ? patchOrFull : {};
     const incoming = patch.modules?.quotaGuard?.modelRouting;
-    const merged = replace ? patch : deepMergeObjects(base, patch);
-    if (!replace && incoming?.gateway) {
-      const qg = merged.modules.quotaGuard;
+    const merged = replace ? raw : deepMergeObjects(base, patch);
+    if (!replace && incoming?.gateway && !source.tiers) throw new Error('模型来源已切换，请刷新模型目录后再保存');
+    if (!replace && source.tiers && incoming) {
       const { gateway, roles, researchSubagentModel, workflowModel, ...shared } = incoming;
-      qg.gatewayRouting = deepMergeObjects(sanitizeGatewayRouting(base.modules.quotaGuard.gatewayRouting),
-        patch.modules.quotaGuard.gatewayRouting ?? incoming);
-      qg.modelRouting = { ...base.modules.quotaGuard.modelRouting, ...shared };
+      merged.modules.quotaGuard.modelRouting = { ...base.modules.quotaGuard.modelRouting, ...shared };
     }
-    const next = sanitizeSettings(merged, { dataDir: dir });
+    const next = sanitizeSettings(merged, options);
+    const guard = next.modules.quotaGuard;
+    const profiles = guard.routingProfiles ||= {};
+    const { roles, researchSubagentModel, workflowModel, ...shared } = guard.modelRouting;
+    const nativeId = `native-${source.account || 'unknown'}`;
+    if (!replace && !source.tiers && incoming) {
+      const before = base.modules.quotaGuard.modelRouting;
+      const previous = profiles[nativeId];
+      // 完整表单可能带回目录暂缺时的默认值，不得拿它覆盖未编辑的原始选择。
+      const keep = (id, old, stored) => id === old ? stored ?? id : id;
+      const selection = {
+        roles: Object.fromEntries(Object.entries(roles).map(([key, id]) => [key, keep(id, before.roles[key], previous?.roles?.[key])])),
+        researchSubagentModel: keep(researchSubagentModel, before.researchSubagentModel, previous?.researchSubagentModel),
+        workflowModel: keep(workflowModel, before.workflowModel, previous?.workflowModel)
+      };
+      if (JSON.stringify(selection) === JSON.stringify(pickSelection(DEFAULT_SETTINGS.modules.quotaGuard.modelRouting))) delete profiles[nativeId];
+      else profiles[nativeId] = previous?.awaitingAccount ? { ...selection, awaitingAccount: true } : selection;
+    }
+    if (source.tiers && !replace && (incoming?.gateway || patch.modules?.quotaGuard?.routingSelection || profiles.gateway)) {
+      const previous = gatewaySelection(profiles[source.sourceId] ?? profiles.gateway, source);
+      const edit = patch.modules?.quotaGuard?.routingSelection ?? incoming;
+      const pending = profiles[source.sourceId]?.awaitingAccount || (!source.account && profiles.gateway);
+      profiles[source.sourceId] = gatewaySelection(deepMergeObjects(previous, edit), source);
+      if (pending) profiles[source.sourceId].awaitingAccount = true;
+      delete profiles.gateway;
+    }
+    if (!Object.keys(profiles).length) delete guard.routingProfiles;
+    guard.modelRouting = shared;
     record.write(next);
-    return projectRouting(next);
+    return projectRouting(sanitizeSettings(next, options), source);
   });
 }
 

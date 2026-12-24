@@ -7045,6 +7045,8 @@ test('设置中心两级导航（6 一级分组 + 头部二级 Tab）、跨子�
 
 test('设置面板子代理固定模型双级联动（过滤 Orchestrator）、接管 flash 开关与 Helium 分流展示', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-subagent-model-'));
+  const firstSave = Promise.withResolvers();
+  const writes = [];
   try {
     const session = await mountPanelInMockSandbox({
       initialSettings: loadSettings({ dataDir }),
@@ -7075,6 +7077,8 @@ test('设置面板子代理固定模型双级联动（过滤 Orchestrator）、�
           };
         }
         if (method === 'panel.saveSettings') {
+          writes.push(params.patch.modules.quotaGuard.modelRouting.researchSubagentModel);
+          if (writes.length === 1) await firstSave.promise;
           const saved = saveSettings(params.patch, { dataDir });
           return { settings: saved };
         }
@@ -7097,6 +7101,24 @@ test('设置面板子代理固定模型双级联动（过滤 Orchestrator）、�
       assert.equal(modelSel.value, 'gemini-helium');
       assert.equal(effortSel.value, 'high');
       assert.equal(overrideToggle.checked, true);
+
+      // 第一次保存还在途时改回初始值，手动触发防抖回调确保第二次已入队。
+      effortSel.value = 'xhigh';
+      effortSel.dispatch('change');
+      await waitFor(() => writes.length === 1);
+      const win = session.dom.windowObj;
+      const originalTimer = win.setTimeout;
+      let flush;
+      win.setTimeout = callback => { flush = callback; return 1; };
+      effortSel.value = 'high';
+      effortSel.dispatch('change');
+      win.setTimeout = originalTimer;
+      flush();
+      firstSave.resolve();
+      await waitFor(() => writes.length === 2);
+      assert.deepEqual(writes, ['gemini-helium-xhigh', 'gemini-helium-high']);
+      assert.equal(loadSettings({ dataDir }).modules.quotaGuard.modelRouting.researchSubagentModel, 'gemini-helium-high');
+      assert.equal(effortSel.value, 'high');
 
       // 3) 切换为 Gemini Helium (XHigh) 并持久化
       effortSel.value = 'xhigh';
@@ -7137,7 +7159,8 @@ test('设置面板子代理固定模型双级联动（过滤 Orchestrator）、�
 });
 
 test('网关目录按具体模型联动思考强度，刷新保留角色、工作流和子代理的独立选择', async t => {
-  const { gatewayCatalog, readGateway } = await import('../src/core/gateway-models.mjs');
+  const { readModelSource } = await import('../src/core/gateway-models.mjs');
+  const { gatewayCatalog } = await import('../src/core/gateway-catalog.mjs');
   const { writeFileSync } = await import('node:fs');
   const { createFixtureEnv } = await import('./helpers/hooks-fixture.mjs');
   const env = createFixtureEnv();
@@ -7149,8 +7172,9 @@ test('网关目录按具体模型联动思考强度，刷新保留角色、工�
   writeFileSync(file, JSON.stringify({ gateway: { enabled: true }, models: {
     defaultModelId: 'cloud/core', tiers: { flash: ['cloud/fast:max'], flashLite: ['cloud/lite:low'] }
   } }));
-  const catalog = gatewayCatalog(readGateway());
+  const catalog = gatewayCatalog(readModelSource(env));
   catalog.source = 'magpie';
+  catalog.sourceLabel = 'Magpie';
   catalog.fetchedAt = Date.now();
   catalog.models = ['core', 'fast', 'lite'].map(label => ({ id: `cloud/${label}`, label,
     efforts: label === 'core' ? ['medium', 'high', 'xhigh', 'max'] : ['low', 'max'] }));
@@ -7165,11 +7189,12 @@ test('网关目录按具体模型联动思考强度，刷新保留角色、工�
       if (method === 'panel.refreshModelCatalog') {
         if (firstRequest) { firstRequest = false; return initialRefresh; }
         refreshed = true;
-        return { catalog: readGateway() ? catalog : { models: [], effortLabels: {} }, settings: loadSettings(env) };
+        const source = readModelSource(env);
+        return { catalog: source.tiers ? { ...catalog, sourceId: source.sourceId } : { sourceId: source.sourceId, models: [], effortLabels: {} }, settings: loadSettings(env) };
       }
       if (method === 'panel.saveSettings') {
         saved = params.patch.modules.quotaGuard.modelRouting;
-        return { settings: saveSettings(params.patch, env) };
+        return { settings: saveSettings(params.patch, { ...env, expectedSourceId: params.expectedSourceId, expectedCalibration: params.expectedCalibration }) };
       }
       return {};
     }
@@ -7210,8 +7235,19 @@ test('网关目录按具体模型联动思考强度，刷新保留角色、工�
   assert.equal(saved.gateway, true);
   assert.equal(saved.workflowModel, 'cloud/fast:low');
   assert.equal(saved.roles.l1Core, 'cloud/core:xhigh');
-  assert.equal(loadSettings(env).modules.quotaGuard.gatewayRouting.roles.l1Core, 'cloud/core:xhigh');
-  assert.deepEqual(loadSettings(env).modules.quotaGuard.nativeRouting, original);
+  assert.equal(loadSettings(env).modules.quotaGuard.routingSelection.roles.l1Core, 'cloud/core:xhigh');
+  assert.equal(session.rpcCalls.find(c => c.method === 'panel.saveSettings')?.params?.expectedSourceId, catalog.sourceId);
+  saveSettings({ modules: { quotaGuard: { dailyReview: { minSubstantiveFiles: 7 } } } }, env);
+  const pending = get('ui-craft-static-audit');
+  pending.checked = !pending.checked;
+  pending.dispatch('change');
+  writeFileSync(file, JSON.stringify({ gateway: { enabled: true, url: 'https://second.example.org' }, models: { tiers: { pro: ['cloud/lite:low'] } } }));
+  get('btn-refresh-model-catalog').click();
+  await waitFor(() => get('role-model-l1Core').value === 'cloud/lite');
+  assert.equal(get('role-effort-l1Core').value, 'low');
+  await waitFor(() => loadSettings(env).modules.quotaGuard.uiCraft.staticAuditEnabled === pending.checked);
+  assert.equal(loadSettings(env).modules.quotaGuard.dailyReview.minSubstantiveFiles, 7);
+  assert.equal(loadSettings(env).modules.quotaGuard.routingSelection.roles.l1Core, 'cloud/lite:low');
   rmSync(file);
   refreshed = false;
   get('btn-refresh-model-catalog').click();
@@ -7221,6 +7257,7 @@ test('网关目录按具体模型联动思考强度，刷新保留角色、工�
   await new Promise(resolve => setImmediate(resolve));
   assert.ok(get('workflow-target-card').hasAttribute('hidden'));
   assert.notEqual(get('research-model').value, 'cloud/lite');
+  assert.deepEqual(loadSettings(env).modules.quotaGuard.modelRouting, original);
 });
 
 test('设置面板空模型目录不降级已保存 xhigh，且搜索态刷新模型目录保持过滤结果', async () => {

@@ -484,7 +484,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.11.1';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.12.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -655,7 +655,10 @@ export function mountTianGongPanel(
 let currentSettings: any = null;
 let catalogRequest = 0;
 let currentCatalog: {
-  gateway?: { defaultId: string; bound: string[]; desktop: string[] | null; stale?: boolean; failed?: boolean };
+  sourceId?: string;
+  sourceLabel?: string;
+  preview?: string;
+  gateway?: { configuredOnly?: boolean; defaultId: string; bound: string[]; desktop: string[] | null; stale?: boolean; failed?: boolean };
   models: ModelCatalogItem[];
   effortLabels: Record<string, string>;
   source?: string;
@@ -1055,15 +1058,26 @@ function populateModels(select: HTMLSelectElement, id: string, candidates: Model
   select.value = exists || currentCatalog.gateway ? id : candidates[0]?.id || '';
 }
 
-// 同模式刷新保留尚未保存的表单，切换连接时只读取新模式对应的选择。
+// 仅同一来源保留未提交编辑；切换后丢弃旧来源的迟到回包。
 function applyCatalogRefresh(res: any) {
   const cat = res?.catalog || res;
   if (!Array.isArray(cat?.models)) throw new Error('模型目录格式异常');
-  const sameMode = Boolean(cat.gateway) === Boolean(currentCatalog.gateway);
+  const sameSource = cat.sourceId === currentCatalog.sourceId && Boolean(cat.gateway) === Boolean(currentCatalog.gateway);
   const guard = res.settings?.modules?.quotaGuard;
-  const routing = sameMode ? collectPatchFromForm().modules.quotaGuard.modelRouting
-    : cat.gateway ? guard?.gatewayRouting : guard?.modelRouting;
+  const routing = sameSource ? collectPatchFromForm().modules.quotaGuard.modelRouting
+    : guard?.routingSelection ?? guard?.modelRouting;
   if (!routing) throw new Error('连接模式已变更，请重新加载设置');
+  if (!sameSource) {
+    stateEpoch += 1;
+    // 只置换模型字段；保留其他输入及对应的校准基线。尚未提交的编辑按新来源重新采集。
+    const snapshot = currentSettings.modules.quotaGuard;
+    snapshot.modelRouting = guard.modelRouting;
+    snapshot.routingSelection = guard.routingSelection;
+    snapshot.routingProfiles = guard.routingProfiles;
+    if (saveTimer !== null || pendingSaves > 0) scheduleSave();
+    $('preview-models').textContent = '';
+    setStatus('模型来源已切换，已载入该来源的选择');
+  }
   currentCatalog = cat;
   renderModelCatalogMeta();
   renderModelControls(routing);
@@ -2007,10 +2021,17 @@ function renderModelCatalogMeta() {
     ? currentCatalog.fetchedAt
     : (typeof currentCatalog.fetchedAt === 'string' ? Date.parse(currentCatalog.fetchedAt) : 0);
   const timeText = fetchedMs > 0 ? ` · 同步 ${formatTime(fetchedMs)}` : '';
+  const key = currentCatalog.sourceId;
+  const suffix = key && key !== 'native-unknown' ? ` · ${key.slice(-6)}` : '';
+  const source = currentCatalog.gateway ? (currentCatalog.sourceLabel || '网关') + suffix
+    : suffix ? `宿主账户${suffix}` : '未识别账户或网关，显示原生目录';
+  $('routing-source').textContent = `${source}。按来源保存模型和思考强度。${currentCatalog.gateway ? '未绑定的组合会暂停对应派工。' : '未检测到网关绑定，目录不代表当前会话的实际模型。'}`;
+  $('catalog-preview').toggleAttribute('hidden', !currentCatalog.preview);
+  $('btn-preview-catalog').textContent = `查看本机 ${currentCatalog.preview || '网关'} 目录`;
   if (currentCatalog.gateway) {
     const { bound, desktop, stale, failed } = currentCatalog.gateway;
     const status = stale ? '刷新失败，显示上次成功的目录' : failed ? '目录不可用，请刷新重试' : `${count} 个模型`;
-    metaEl.textContent = `${srcKey === 'magpie' ? 'Magpie' : '本机网关'} · ${status}${timeText}。派工已绑定 ${bound.join('、') || '0 项'}。未绑定的选择会保存并暂停对应派工，请在 Magpie 绑定相同模型和强度后刷新。${desktop ? '桌面未列出表示当前桌面格式目录缺少该强度。' : '未取得桌面目录，无法核对强度。'}`;
+    metaEl.textContent = `${source} · ${currentCatalog.gateway.configuredOnly ? '仅配置清单 · ' : ''}${status}${timeText}。派工已绑定 ${bound.join('、') || '0 项'}。未绑定的选择会保存并暂停对应派工，请在宿主网关绑定相同模型和强度后刷新。${desktop ? '桌面未列出表示当前桌面格式目录缺少该强度。' : '未取得桌面目录，无法核对强度。'}`;
     return;
   }
   metaEl.textContent = `目录来源：${srcLabel}（${count} 项）${timeText}`;
@@ -2324,7 +2345,7 @@ function renderSettings(settings: any) {
     ($('large-ctx-k') as HTMLInputElement).value = String(Math.round(qg.cacheProtection.largeCtxSwitchThresholdTokens / 1000));
     ($('large-ctx-action') as HTMLSelectElement).value = qg.cacheProtection.largeCtxSwitchAction;
 
-    renderModelControls(currentCatalog.gateway ? qg.gatewayRouting || qg.modelRouting : qg.nativeRouting || qg.modelRouting);
+    renderModelControls(qg.routingSelection ?? qg.modelRouting);
 
     ($('req-explicit-model') as HTMLInputElement).checked = Boolean(qg.modelRouting.requireExplicitSwarmModel);
     ($('autofill-role-model') as HTMLInputElement).checked = Boolean(qg.modelRouting.autoFillModelByRoleName);
@@ -2919,7 +2940,18 @@ function collectSaveRequest() {
     if (original === form[section][key]) delete form[section][key];
     else expectedCalibration[section] = { [key]: original };
   }
-  return { patch, expectedCalibration };
+  return { patch, expectedCalibration, expectedSourceId: currentCatalog.sourceId };
+}
+
+// 表单在入队时取快照，原生模型到出队时才与上次确认值比较，避免漏掉连续改回的选择。
+function filterNativeRouting(request: ReturnType<typeof collectSaveRequest>) {
+  if (currentCatalog.gateway) return;
+  const original = currentSettings.modules.quotaGuard.modelRouting;
+  const edit = request.patch.modules.quotaGuard.modelRouting;
+  for (const role of Object.keys(edit.roles)) {
+    if (edit.roles[role] === original.roles[role]) delete edit.roles[role];
+  }
+  if (edit.researchSubagentModel === original.researchSubagentModel) delete edit.researchSubagentModel;
 }
 
 let refreshSequence = 0;
@@ -2954,6 +2986,7 @@ function cancelPendingSaveTimer(): boolean {
   return false;
 }
 
+let pendingSaves = 0;
 function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
   if (disposed || isRendering || !currentSettings) return;
   cancelPendingSaveTimer();
@@ -2963,16 +2996,28 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
     saveTimer = null;
     if (disposed || capturedEpoch !== stateEpoch) return;
     const request = collectSaveRequest();
+    pendingSaves += 1;
     pendingSaveChain = pendingSaveChain.then(async () => {
-      if (disposed || capturedEpoch !== stateEpoch) return;
       try {
+        if (capturedEpoch !== stateEpoch) return;
+        filterNativeRouting(request);
         const res = await callAppTool('tg_save_settings', request);
-        if (disposed || capturedEpoch !== stateEpoch) return;
+        if (capturedEpoch !== stateEpoch) return;
         const sc = res?.structuredContent as any;
         if (!sc?.settings) {
           throw new Error('服务端未返回已保存的配置');
         }
+        if (!currentCatalog.gateway) {
+          const prior = currentSettings.modules.quotaGuard.modelRouting;
+          const sent = request.patch.modules.quotaGuard.modelRouting;
+          const saved = sc.settings.modules.quotaGuard.modelRouting;
+          for (const role of Object.keys(prior.roles)) {
+            if (!(role in sent.roles)) saved.roles[role] = prior.roles[role];
+          }
+          if (!('researchSubagentModel' in sent)) saved.researchSubagentModel = prior.researchSubagentModel;
+        }
         currentSettings = sc.settings;
+        if (disposed) return;
         const autoEvolve = $('evo-auto-enabled') as HTMLInputElement;
         if (!autoEvolve.disabled) autoEvolve.checked = sc.settings.modules.quotaGuard.evolution?.autoEvolveEnabled !== false;
         syncQuotaGuardDisabledVisual(
@@ -3036,6 +3081,8 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
           setStatus(`保存失败：${err?.message || '请重试'}`, true);
           if (err?.message?.includes('校准设置已变化')) refreshCalibratedSettings();
         }
+      } finally {
+        pendingSaves -= 1;
       }
     });
   }, delayMs);
@@ -3458,6 +3505,14 @@ function selectSettingsSubtab(section: SettingsSectionId, targetSubtab?: string)
   const fallbackId = currentSettingsSubtabs.get(section) || entries[0].id;
   const nextId = targetSubtab && entries.some((e) => e.id === targetSubtab) ? targetSubtab : fallbackId;
   currentSettingsSubtabs.set(section, nextId);
+  if (nextId === 'routing-swarm' && currentCatalog.sourceId && !isRendering) {
+    const request = ++catalogRequest;
+    void options.callHost('panel.refreshModelCatalog', { checkSource: true }).then((res: any) => {
+      if (!disposed && request === catalogRequest && res?.catalog) applyCatalogRefresh(res);
+    }).catch(() => {
+      if (!disposed && request === catalogRequest) setStatus('未能核对模型来源，请刷新目录', true);
+    });
+  }
   for (const item of entries) {
     const active = item.id === nextId;
     item.btn.setAttribute('aria-selected', String(active));
@@ -6179,6 +6234,23 @@ shadowRoot.getElementById('btn-request-notification-perm')?.addEventListener('cl
   }
 });
 
+$('btn-preview-catalog').addEventListener('click', async () => {
+  const btn = $('btn-preview-catalog') as HTMLButtonElement;
+  const result = $('preview-models');
+  const epoch = stateEpoch;
+  btn.disabled = true;
+  result.textContent = '正在读取本机目录…';
+  try {
+    const res = await options.callHost('panel.refreshModelCatalog', { preview: true });
+    if (disposed || epoch !== stateEpoch) return;
+    const rows = res?.models?.map((m: ModelCatalogItem) => `${m.label}：${m.efforts.join(' / ') || '无强度参数'}`);
+    if (!rows?.length) throw new Error();
+    result.textContent = `仅供查看，不能确认已连接或可派工。${rows.join('；')}`;
+  } catch {
+    if (!disposed && epoch === stateEpoch) result.textContent = '本机目录不可用，请核对网关客户端后重试。';
+  } finally { btn.disabled = false; }
+});
+
 shadowRoot.getElementById('btn-refresh-model-catalog')?.addEventListener('click', async () => {
   const btn = shadowRoot.getElementById('btn-refresh-model-catalog') as HTMLButtonElement | null;
   if (btn) {
@@ -6209,7 +6281,11 @@ shadowRoot.getElementById('btn-refresh-model-catalog')?.addEventListener('click'
 });
 
 shadowRoot.getElementById('btn-export-settings')?.addEventListener('click', () => {
-  const payload = currentSettings || collectPatchFromForm();
+  const payload = JSON.parse(JSON.stringify(currentSettings || collectPatchFromForm()));
+  const guard = payload.modules.quotaGuard;
+  const { roles, researchSubagentModel, workflowModel, gateway, ...shared } = guard.modelRouting;
+  guard.modelRouting = shared;
+  delete guard.routingSelection;
   const stamp = new Date().toISOString().slice(0, 10);
   const content = JSON.stringify(payload, null, 2);
   const triggered = triggerClientFileDownload(`tiangong-settings-${stamp}.json`, 'application/json;charset=utf-8', content);
@@ -6247,6 +6323,7 @@ importFileInput?.addEventListener('change', async () => {
     if (disposed || !ok) return;
     cancelPendingSaveTimer();
     stateEpoch += 1;
+    catalogRequest += 1;
     const importEpoch = stateEpoch;
     setStatus('正在校验并导入配置…');
     pendingSaveChain = pendingSaveChain.then(async () => {
@@ -6317,6 +6394,7 @@ $('btn-reset-defaults').addEventListener('click', async () => {
   // 取消未触发防抖并递增代次，串联至保存队列末尾彻底消除竞态覆盖
   cancelPendingSaveTimer();
   stateEpoch += 1;
+  catalogRequest += 1;
   const resetEpoch = stateEpoch;
   setStatus('正在恢复默认…');
   pendingSaveChain = pendingSaveChain.then(async () => {
@@ -6530,7 +6608,12 @@ function unmount() {
     window.clearTimeout(saveTimer);
     saveTimer = null;
     try {
-      void options.callHost('panel.saveSettings', collectSaveRequest()).catch(() => {});
+      const request = collectSaveRequest();
+      const flush = async () => {
+        filterNativeRouting(request);
+        await options.callHost('panel.saveSettings', request);
+      };
+      void (pendingSaves === 0 ? flush() : pendingSaveChain.then(flush)).catch(() => {});
     } catch {
       // 卸载时兜底 flush 失败忽略
     }

@@ -604,7 +604,7 @@ export function evaluateWorkflowGuard(payload, args, ctx) {
     const needsRoute = scan.agentCalls.some(({ modelArg: ma }) => !ma || ma.isNone ||
       (ma.readsArgs ? !rawArgsModel || shouldRewriteModelValue(rawArgsModel) : shouldRewriteModelValue(ma.literal)));
     if (needsRoute) {
-      const reason = `工作流模型 ${qg.gatewayRouting.workflowModel || '未选择'} 未绑定，请在 Magpie 配置相同模型和思考强度后刷新。`;
+      const reason = `工作流模型 ${qg.routingSelection.workflowModel || '未选择'} 未绑定，请在宿主网关配置相同模型和思考强度后刷新。`;
       appendEvent({ ts: now, event: 'PreToolUse', rule: 'gateway_model_unbound', action: 'deny', conversationId, target: 'run_workflow', reason }, { dataDir });
       return { decision: 'deny', reason };
     }

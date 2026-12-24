@@ -12,6 +12,8 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry } from './atomic-fs.mjs';
 
+import { readModelAccount } from './model-account.mjs';
+
 export const MODEL_CATALOG_CACHE_SCHEMA_VERSION = 1;
 export const MAX_CATALOG_CACHE_BYTES = 65536;
 export const MAX_CATALOG_MODELS = 64;
@@ -81,7 +83,9 @@ export function resolvePluginDataDir(opts = {}) {
  * 获取动态模型目录缓存文件路径：${PLUGIN_DATA}/model-catalog-cache.json
  */
 export function getModelCatalogCachePath(opts = {}) {
-  return join(resolvePluginDataDir(opts), 'model-catalog-cache.json');
+  const dir = resolvePluginDataDir(opts);
+  const account = /^[a-f0-9]{24}$/.test(opts?.accountKey) || opts?.accountKey === '' ? opts.accountKey : readModelAccount(dir);
+  return join(dir, account ? `model-catalog-cache-${account}.json` : 'model-catalog-cache.json');
 }
 
 /**
@@ -424,6 +428,7 @@ export function maybeUpdateModelCatalog(
   {
     dataDir,
     appDataDir,
+    accountKey = readModelAccount(resolvePluginDataDir({ dataDir, appDataDir })),
     source = 'ls',
     now = Date.now(),
     builtinCatalog = [],
@@ -436,7 +441,7 @@ export function maybeUpdateModelCatalog(
   }
 
   const safeSource = typeof source === 'string' && source.trim() ? redactCredentialText(source).trim() : 'ls';
-  const existing = readModelCatalogCache({ dataDir, appDataDir });
+  const existing = readModelCatalogCache({ dataDir, appDataDir, accountKey });
   if (existing && existing.source === safeSource && areCatalogModelsEqual(existing.models, normalized)) {
     return { updated: false, count: normalized.length };
   }
@@ -464,7 +469,7 @@ export function maybeUpdateModelCatalog(
     return { updated: false, count: 0 };
   }
 
-  const filePath = resolve(getModelCatalogCachePath({ dataDir, appDataDir }));
+  const filePath = resolve(getModelCatalogCachePath({ dataDir, appDataDir, accountKey }));
   try {
     atomicWriteFileSync(filePath, jsonText);
     const stat = statSync(filePath);

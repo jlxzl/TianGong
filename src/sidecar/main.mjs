@@ -70,7 +70,8 @@ import { startQuotaSampler } from '../core/quota-sampler.mjs';
 import { startCacheMonitor } from '../core/cache-monitor.mjs';
 import { startContextLedgerMonitor } from '../core/context-ledger.mjs';
 import { createStatistics, serveStatistics } from './statistics.mjs';
-import { refreshGatewayCatalog } from '../core/gateway-models.mjs';
+import { refreshGatewayCatalog } from '../core/gateway-catalog.mjs';
+import { readModelSource } from '../core/gateway-models.mjs';
 import { startSessionSearchIndexer } from '../core/session-search-fts.mjs';
 import {
   isEphemeralWorkspacePath,
@@ -82,7 +83,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.11.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.12.0';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 const DEFAULT_EVOLUTION_MERGE_INTERVAL_MS = 60 * 1000;
 const DEFAULT_EVOLUTION_COLLECT_INTERVAL_MS = 5 * 60 * 1000;
@@ -1687,7 +1688,7 @@ async function startOwnedSidecar(options, dataDir, release) {
   }
 
   const statistics = createStatistics({ entry: import.meta.url, dataDir, appDataDir: options.appDataDir });
-  void refreshGatewayCatalog();
+  void refreshGatewayCatalog(readModelSource({ dataDir }), () => readModelSource({ dataDir }));
   cdpBridge = createCdpBridge({
     queryOverview: params => statistics.run('overview', { params }),
     dataDir,
