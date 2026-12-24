@@ -5,6 +5,7 @@
 
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import { projectRouting, sanitizeGatewayRouting } from './gateway-models.mjs';
 import {
   readFileSyncWithRetry,
   withFileLockSync
@@ -344,7 +345,9 @@ export function sanitizeSettings(raw, opts = {}) {
 
   const q = isPlainObject(qg.quota) ? qg.quota : dqg.quota;
   const cp = isPlainObject(qg.cacheProtection) ? qg.cacheProtection : dqg.cacheProtection;
-  const mr = isPlainObject(qg.modelRouting) ? qg.modelRouting : dqg.modelRouting;
+  const projected = qg.modelRouting?.gateway === true;
+  const native = projected ? qg.nativeRouting : qg.modelRouting;
+  const mr = isPlainObject(native) ? native : dqg.modelRouting;
   const roles = isPlainObject(mr.roles) ? mr.roles : dqg.modelRouting.roles;
   const sw = isPlainObject(qg.swarmWorkflow) ? qg.swarmWorkflow : dqg.swarmWorkflow;
   const lv = isPlainObject(qg.liveVerification) ? qg.liveVerification : dqg.liveVerification;
@@ -458,6 +461,7 @@ export function sanitizeSettings(raw, opts = {}) {
             ? cp.largeCtxSwitchAction
             : dqg.cacheProtection.largeCtxSwitchAction
         },
+        ...(projected || qg.gatewayRouting ? { gatewayRouting: sanitizeGatewayRouting(projected ? qg.modelRouting : qg.gatewayRouting) } : {}),
         modelRouting: {
           requireExplicitSwarmModel: toBool(mr.requireExplicitSwarmModel, dqg.modelRouting.requireExplicitSwarmModel),
           autoFillModelByRoleName: toBool(mr.autoFillModelByRoleName, dqg.modelRouting.autoFillModelByRoleName),
@@ -637,7 +641,11 @@ export function sanitizeSettings(raw, opts = {}) {
 /**
  * 读取配置（不存在或 JSON 损坏时 Fail-Open 返回完整默认值；写路径可开启 throwOnIoError 避免瞬态锁重置配置）
  */
-export function loadSettings({ dataDir, throwOnIoError = false } = {}) {
+export function loadSettings(opts = {}) {
+  return projectRouting(loadStoredSettings(opts));
+}
+
+function loadStoredSettings({ dataDir, throwOnIoError = false } = {}) {
   const filePath = getSettingsPath(dataDir);
   let text;
   try {
@@ -678,12 +686,18 @@ export function saveSettings(patchOrFull, { dataDir, replace = false, expectedCa
         }
       }
     }
-    const next = sanitizeSettings(
-      replace ? patchOrFull : deepMergeObjects(base, isPlainObject(patchOrFull) ? patchOrFull : {}),
-      { dataDir: dir }
-    );
+    const patch = isPlainObject(patchOrFull) ? patchOrFull : {};
+    const incoming = patch.modules?.quotaGuard?.modelRouting;
+    const merged = replace ? patch : deepMergeObjects(base, patch);
+    if (!replace && incoming?.gateway) {
+      const qg = merged.modules.quotaGuard;
+      const { gateway, roles, researchSubagentModel, workflowModel, ...shared } = incoming;
+      qg.gatewayRouting = deepMergeObjects(sanitizeGatewayRouting(base.modules.quotaGuard.gatewayRouting), incoming);
+      qg.modelRouting = { ...base.modules.quotaGuard.modelRouting, ...shared };
+    }
+    const next = sanitizeSettings(merged, { dataDir: dir });
     record.write(next);
-    return next;
+    return projectRouting(next);
   });
 }
 

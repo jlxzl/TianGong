@@ -89,6 +89,16 @@ function trackLightweightPass(effectiveModel, { tool, count = 1, isMonitor = fal
   }, { dataDir });
 }
 
+function matchesRoutingModel(routing, model, expected) {
+  return routing.gateway ? Boolean(model && model === expected) : isSameNormalizedModel(model, expected);
+}
+
+function invalidTier(routing, model) {
+  if (routing.gateway && model && !['inherit', 'flash', 'flash_lite', 'pro'].includes(model)) {
+    return { decision: 'deny', reason: '网关派工仅接受宿主档位 inherit、flash、flash_lite、pro，请按当前角色表重试。' };
+  }
+}
+
 function handleSwarmModelSwitch(payload, args, ctx) {
   const { settings, dataDir, appDataDir, now } = ctx;
   const qg = settings.modules.quotaGuard;
@@ -118,6 +128,8 @@ function handleSwarmModelSwitch(payload, args, ctx) {
   }
 
   // 解析目标成员的真实会话 ID 与 agentName（支持 worker 切自身、切二级 helper、以及 monitor 省略 name 切自身）
+  const invalid = invalidTier(qg.modelRouting, targetModel);
+  if (invalid) return invalid;
   const needMemberLookup = Boolean(targetModel) && (
     qg.modelRouting.enforceMonitorModel ||
     qg.cacheProtection.blockDuplicateSameModelSwitch ||
@@ -142,7 +154,7 @@ function handleSwarmModelSwitch(payload, args, ctx) {
     (isSwarmSystemRoleName(targetMember) || isSwarmSystemRoleName(targetInfo.agentName))
   ) {
     const targetMonitorModel = qg.modelRouting.roles.monitor;
-    if (targetMonitorModel && !isSameNormalizedModel(targetModel, targetMonitorModel)) {
+    if (targetMonitorModel && !matchesRoutingModel(qg.modelRouting, targetModel, targetMonitorModel)) {
       const isMonitorTarget = MONITOR_NAME_REGEX.test(targetMember) || MONITOR_NAME_REGEX.test(targetInfo.agentName);
       const reason = isMonitorTarget
         ? `【天工 monitor 模型锁定】已拦截将看门狗 "${targetMember}" 切换为 "${targetModel}"，当前配置锁定为 ${targetMonitorModel}（可在天工设置面板修改）。`
@@ -399,6 +411,14 @@ function handleSwarmAdd(payload, args, ctx) {
   }
 
   // 规则 5：低配额只收不发（禁止新增 worker；单次批量拉起多个 worker 时直接适用多代理软冻结线）
+  const invalid = invalidTier(qg.modelRouting, requestedModel);
+  if (invalid) return invalid;
+  if (Array.isArray(args.tasks)) {
+    for (const task of args.tasks) {
+      const error = invalidTier(qg.modelRouting, task?.model);
+      if (error) return error;
+    }
+  }
   const workerCount = resolveSwarmAddCount(args);
   const isBatchAdd = workerCount > 1;
   const lowQuotaDeny = checkLowQuotaSpawnBlock(payload, ctx, {
@@ -411,7 +431,7 @@ function handleSwarmAdd(payload, args, ctx) {
 
   // 规则 5.5：按本次实际将下发的模型校验（含用户启用的角色补填），不提前写入分流统计。
   const isSystemRoleWorker = isSwarmSystemRoleName(workerName);
-  const fill = qg.modelRouting.requireExplicitSwarmModel && !normalizeModelId(requestedModel) && qg.modelRouting.autoFillModelByRoleName
+  const fill = qg.modelRouting.requireExplicitSwarmModel && !(qg.modelRouting.gateway ? requestedModel : normalizeModelId(requestedModel)) && qg.modelRouting.autoFillModelByRoleName
     ? inferRoleMatchByName(workerName, qg.modelRouting.roles) : null;
   const effectiveModel = qg.modelRouting.enforceMonitorModel && isSystemRoleWorker
     ? qg.modelRouting.roles.monitor : fill?.model || requestedModel;
@@ -421,7 +441,7 @@ function handleSwarmAdd(payload, args, ctx) {
   // 规则 6：系统角色（monitor 看门狗 / narrator 叙事观察员）强制锁定轻量模型
   if (qg.modelRouting.enforceMonitorModel && isSystemRoleWorker) {
     const targetMonitorModel = qg.modelRouting.roles.monitor;
-    if (targetMonitorModel && !isSameNormalizedModel(requestedModel, targetMonitorModel)) {
+    if (targetMonitorModel && !matchesRoutingModel(qg.modelRouting, requestedModel, targetMonitorModel)) {
       const origLabel = requestedModel || '未指定';
       const isMonitorName = MONITOR_NAME_REGEX.test(workerName);
       const overwriteReason = isMonitorName
@@ -448,7 +468,7 @@ function handleSwarmAdd(payload, args, ctx) {
   }
 
   // 规则 7：显式声明模型（空值以及 auto/inherit/default 均视作未显式指定具体模型）
-  if (qg.modelRouting.requireExplicitSwarmModel && !normalizeModelId(requestedModel)) {
+  if (qg.modelRouting.requireExplicitSwarmModel && !(qg.modelRouting.gateway ? requestedModel : normalizeModelId(requestedModel))) {
     if (qg.modelRouting.autoFillModelByRoleName) {
       const match = fill;
       if (match?.model) {
@@ -507,15 +527,17 @@ function handleInvokeSubagent(payload, args, ctx) {
   if (lowQuotaDeny) return lowQuotaDeny;
 
   const rawModel = String(args.Model ?? args.model ?? '').trim();
+  const invalid = invalidTier(qg.modelRouting, rawModel);
+  if (invalid) return invalid;
   const currentModel = rawModel.toLowerCase();
   const rawPrompt = String(args.Prompt ?? args.prompt ?? '');
   const isDelegateCall = typeName === 'self' && isDelegateHeader(rawPrompt);
   const rawTargetModel = qg.modelRouting.researchSubagentModel;
-  const targetModel = isValidSubagentTargetModel(rawTargetModel, { dataDir })
+  const targetModel = qg.modelRouting.gateway ? rawTargetModel : isValidSubagentTargetModel(rawTargetModel, { dataDir })
     ? normalizeModelId(rawTargetModel)
     : '';
   const rawDelegateTarget = qg.modelRouting.roles?.l2Worker || rawTargetModel;
-  const delegateTargetModel = isValidSubagentTargetModel(rawDelegateTarget, { dataDir })
+  const delegateTargetModel = qg.modelRouting.gateway ? rawDelegateTarget : isValidSubagentTargetModel(rawDelegateTarget, { dataDir })
     ? normalizeModelId(rawDelegateTarget)
     : targetModel;
   const allowedTypes = new Set(
@@ -542,9 +564,9 @@ function handleInvokeSubagent(payload, args, ctx) {
   );
   const activeTargetModel = shouldRouteDelegate ? delegateTargetModel : targetModel;
   const shouldRewrite = shouldDowngradeReadonly || shouldRouteDelegate || shouldOverrideFlash;
-  const hostTargetArg = shouldRewrite ? formatHostSubagentModelArg(activeTargetModel, { dataDir }) : '';
+  const hostTargetArg = qg.modelRouting.gateway ? activeTargetModel : shouldRewrite ? formatHostSubagentModelArg(activeTargetModel, { dataDir }) : '';
   const alreadyMatchesTarget = Boolean(
-    shouldRewrite && hostTargetArg && (rawModel === hostTargetArg || isSameNormalizedModel(rawModel, activeTargetModel))
+    shouldRewrite && hostTargetArg && (rawModel === hostTargetArg || matchesRoutingModel(qg.modelRouting, rawModel, activeTargetModel))
   );
   const effectiveRewrite = shouldRewrite && Boolean(hostTargetArg) && !alreadyMatchesTarget;
   const effectiveCanonicalModel = effectiveRewrite ? activeTargetModel : rawModel;

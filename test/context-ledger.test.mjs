@@ -1952,6 +1952,23 @@ test('context-ledger: 周限额当前周期与上一周期毫秒级边界精确�
     const curOv = queryInsightsOverview({ range: 'cycle' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
     assert.equal(curOv.quotaCycle.available, true);
     assert.equal(curOv.quotaCycle.mode, 'cycle');
+    const nextDay = () => queryInsightsOverview({ range: 'cycle' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + DAY_MS });
+    const boundary = `${getContextLedgerPath(env.dataDir)}.cycle.boundary`;
+    const cold = nextDay();
+    assert.equal(cold.kpi.totalTokens, curOv.kpi.totalTokens);
+    const cached = JSON.parse(readFileSync(boundary, 'utf8'));
+    assert.ok(Object.keys(cached.data).length > 0);
+    assert.deepEqual(nextDay(), cold);
+    try {
+      setRuntimePricingRates([{ model: 'gemini-4-carbon', input: 6, cache: 0.3, output: 30 }]);
+      nextDay();
+      assert.notDeepEqual(Object.keys(JSON.parse(readFileSync(boundary, 'utf8')).data), Object.keys(cached.data));
+    } finally {
+      setRuntimePricingRates(null);
+    }
+    writeFileSync(boundary, JSON.stringify({ ...cached, data: {} }));
+    assert.deepEqual(nextDay(), cold);
+    assert.ok(Object.keys(JSON.parse(readFileSync(boundary, 'utf8')).data).length > 0);
     assert.equal(curOv.quotaCycle.startMs, curStartMs);
     assert.equal(curOv.kpi.sessionsCount, 2, '当前周期只能包含 conv-straddle 与 conv-afternoon，绝不混入重置前 conv-morning');
     assert.equal(curOv.kpi.totalTokens, 320_000 + 215_000, '当前周期应仅计入重置后 Token（320k + 215k = 535k）');

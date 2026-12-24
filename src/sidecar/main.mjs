@@ -69,7 +69,8 @@ import { getRuntimeDir, listLiveRuntimeRecords, pruneStaleRuntimeRecords } from 
 import { startQuotaSampler } from '../core/quota-sampler.mjs';
 import { startCacheMonitor } from '../core/cache-monitor.mjs';
 import { startContextLedgerMonitor } from '../core/context-ledger.mjs';
-import { scanPrefixFingerprintsOnce } from '../core/prefix-fingerprint.mjs';
+import { createStatistics, serveStatistics } from './statistics.mjs';
+import { refreshGatewayCatalog } from '../core/gateway-models.mjs';
 import { startSessionSearchIndexer } from '../core/session-search-fts.mjs';
 import {
   isEphemeralWorkspacePath,
@@ -81,7 +82,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.10.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.11.0';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 const DEFAULT_EVOLUTION_MERGE_INTERVAL_MS = 60 * 1000;
 const DEFAULT_EVOLUTION_COLLECT_INTERVAL_MS = 5 * 60 * 1000;
@@ -1685,7 +1686,10 @@ async function startOwnedSidecar(options, dataDir, release) {
     return currentSettings;
   }
 
+  const statistics = createStatistics({ entry: import.meta.url, dataDir, appDataDir: options.appDataDir });
+  void refreshGatewayCatalog();
   cdpBridge = createCdpBridge({
+    queryOverview: params => statistics.run('overview', { params }),
     dataDir,
     appDataDir: options.appDataDir,
     searchAppDataDir: effectiveSearchAppDataDir,
@@ -1744,6 +1748,8 @@ async function startOwnedSidecar(options, dataDir, release) {
     const enableUsageObservation = options.enableUsageObservation ?? Boolean(options.appDataDir || !options.dataDir);
     const resolveAccountEmail = options.resolveAccountEmail ?? Boolean(options.appDataDir || !options.dataDir);
     quotaSampler = startQuotaSampler({
+      sample: options.quotaSamplerOptions ? undefined : ({ freshnessMinutes, minIntervalMs, fallbackAccountEmail, now }) =>
+        statistics.run('quota', { freshnessMinutes, minIntervalMs, fallbackAccountEmail, enableUsageObservation, resolveAccountEmail, now }),
       dataDir,
       appDataDir: options.appDataDir,
       enableUsageObservation,
@@ -1769,6 +1775,7 @@ async function startOwnedSidecar(options, dataDir, release) {
 
   if (!options.disableCacheMonitor && process.env.TIANGONG_DISABLE_CACHE_MONITOR !== '1') {
     cacheMonitor = startCacheMonitor({
+      scan: ({ now }) => statistics.run('cache', { now }),
       dataDir,
       appDataDir: options.appDataDir,
       getSettings: () => currentSettings,
@@ -1786,9 +1793,7 @@ async function startOwnedSidecar(options, dataDir, release) {
       dataDir,
       appDataDir: options.appDataDir,
       getSettings: () => currentSettings,
-      beforeScan: ({ now } = {}) => {
-        scanPrefixFingerprintsOnce({ dataDir, appDataDir: options.appDataDir, now });
-      },
+      scan: ({ now }) => statistics.run('ledger', { now }),
       onUpdate: (info) => {
         if (cdpBridge) {
           void cdpBridge.broadcastEvent('insights-updated', info ?? {});
@@ -2055,6 +2060,11 @@ async function startOwnedSidecar(options, dataDir, release) {
       }
 
       try {
+        await statistics.stop();
+      } catch (error) {
+        process.stderr.write(`[天工] 停止统计进程失败 ${error.code || 'IO'}\n`);
+      }
+      try {
         await cdpBridge.stop();
       } catch {
         // 忽略 CDP 停机异常
@@ -2154,7 +2164,9 @@ async function runSidecarEntry() {
   }
 }
 
-if (isDirectEntry()) {
+if (isDirectEntry() && process.send && process.argv[2] === '--tiangong-statistics') {
+  serveStatistics();
+} else if (isDirectEntry()) {
   runSidecarEntry().catch((err) => {
     process.stderr.write(`[TianGong Sidecar] 启动失败：${err?.message || String(err)}\n`);
     process.exit(1);

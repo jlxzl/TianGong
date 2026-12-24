@@ -203,7 +203,7 @@ function openReadOnlyDb(dbPath) {
   }
 }
 
-function getTableColumns(db, tableName) {
+function getTableColumns(db, tableName, onIncomplete) {
   const cols = new Set();
   try {
     const rows = db.prepare(`PRAGMA table_info(${tableName})`).all();
@@ -211,7 +211,7 @@ function getTableColumns(db, tableName) {
       if (r?.name) cols.add(String(r.name).toLowerCase());
     }
   } catch {
-    // ignore
+    onIncomplete?.();
   }
   return cols;
 }
@@ -636,22 +636,19 @@ function queryWorkflowChildSummaryRows(db, cols, selectSql, parentIds) {
   try {
     const matched = [];
     const seenCids = new Set();
-    const CHUNK_SIZE = 16;
-    for (let offset = 0; offset < cleanParents.length; offset += CHUNK_SIZE) {
-      const chunk = cleanParents.slice(offset, offset + CHUNK_SIZE);
-      const instrClauses = chunk.map(() => 'instr(raw_summary, ?) > 0').join(' OR ');
-      const pidBufs = chunk.map((id) => Buffer.from(id, 'utf8'));
-      const rows = db.prepare(
-        `SELECT ${selectSql} FROM conversation_summaries WHERE (parent_conversation_id IS NULL OR parent_conversation_id = '') AND agent_name IS NOT NULL AND agent_name != '' AND raw_summary IS NOT NULL AND (${instrClauses})`
-      ).all(...pidBufs);
-      for (const r of rows) {
-        const cid = String(r?.conversation_id || '').trim();
-        if (!cid || seenCids.has(cid) || !r?.raw_summary) continue;
-        const origin = decodeSummaryWorkflowOrigin(r.raw_summary, cid);
-        if (origin.isWorkflowAgent && parentSet.has(origin.workflowParentId)) {
-          seenCids.add(cid);
-          matched.push({ row: r, origin });
-        }
+    // 大批父会话只扫一遍候选摘要，再用集合匹配。单会话保留原有的字节预筛。
+    const narrow = cleanParents.length <= 4;
+    const clause = narrow ? ` AND (${cleanParents.map(() => 'instr(raw_summary, ?) > 0').join(' OR ')})` : '';
+    const rows = db.prepare(
+      `SELECT ${selectSql} FROM conversation_summaries WHERE (parent_conversation_id IS NULL OR parent_conversation_id = '') AND agent_name IS NOT NULL AND agent_name != '' AND raw_summary IS NOT NULL${clause}`
+    ).iterate(...(narrow ? cleanParents.map(id => Buffer.from(id)) : []));
+    for (const r of rows) {
+      const cid = String(r?.conversation_id || '').trim();
+      if (!cid || seenCids.has(cid) || !r?.raw_summary) continue;
+      const origin = decodeSummaryWorkflowOrigin(r.raw_summary, cid);
+      if (origin.isWorkflowAgent && parentSet.has(origin.workflowParentId)) {
+        seenCids.add(cid);
+        matched.push({ row: r, origin });
       }
     }
     return matched;
@@ -711,7 +708,7 @@ const EMPTY_FORK_INFO = Object.freeze({
 /**
  * 读取指定会话的 Conversation Forking 分叉元信息（自动过滤同会话 /compact 自引用，支持级联分叉取最大截断点）
  */
-export function readConversationForkInfo(conversationId, { appDataDir } = {}) {
+export function readConversationForkInfo(conversationId, { appDataDir, onIncomplete } = {}) {
   if (!isSafeConversationId(conversationId)) {
     return { ...EMPTY_FORK_INFO, references: [] };
   }
@@ -719,9 +716,12 @@ export function readConversationForkInfo(conversationId, { appDataDir } = {}) {
   let db = null;
   try {
     db = openReadOnlyDb(dbPath);
-    if (!db) return { ...EMPTY_FORK_INFO, references: [] };
+    if (!db) {
+      onIncomplete?.();
+      return { ...EMPTY_FORK_INFO, references: [] };
+    }
 
-    const refCols = getTableColumns(db, 'parent_references');
+    const refCols = getTableColumns(db, 'parent_references', onIncomplete);
     if (!refCols.has('data')) {
       return { ...EMPTY_FORK_INFO, references: [] };
     }
@@ -760,7 +760,7 @@ export function readConversationForkInfo(conversationId, { appDataDir } = {}) {
           refKind
         });
       } catch {
-        // 跳过单条损坏 Protobuf 记录
+        onIncomplete?.();
       }
     }
 
@@ -781,7 +781,7 @@ export function readConversationForkInfo(conversationId, { appDataDir } = {}) {
 
     let forkCreatedMs = null;
     try {
-      const metaCols = getTableColumns(db, 'trajectory_metadata');
+      const metaCols = getTableColumns(db, 'trajectory_metadata', onIncomplete);
       if (metaCols.has('data')) {
         const metaRow = db.prepare('SELECT data FROM trajectory_metadata LIMIT 1').get();
         if (metaRow?.data) {
@@ -793,12 +793,12 @@ export function readConversationForkInfo(conversationId, { appDataDir } = {}) {
         }
       }
     } catch {
-      // 忽略 trajectory_metadata 缺失或解析异常
+      onIncomplete?.();
     }
 
     let forkNoticeStepIndex = null;
     try {
-      const stepCols = getTableColumns(db, 'steps');
+      const stepCols = getTableColumns(db, 'steps', onIncomplete);
       if (stepCols.has('idx') && stepCols.has('step_payload')) {
         const minIdx = Math.max(0, inheritedCutoffStepIdx);
         const maxIdx = inheritedCutoffStepIdx >= 0 ? inheritedCutoffStepIdx + 8 : 8;
@@ -838,7 +838,7 @@ export function readConversationForkInfo(conversationId, { appDataDir } = {}) {
         }
       }
     } catch {
-      // 忽略 steps 探测异常
+      onIncomplete?.();
     }
 
     return {
@@ -850,6 +850,7 @@ export function readConversationForkInfo(conversationId, { appDataDir } = {}) {
       references
     };
   } catch {
+    onIncomplete?.();
     return { ...EMPTY_FORK_INFO, references: [] };
   } finally {
     try { db?.close(); } catch { /* noop */ }

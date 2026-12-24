@@ -15,6 +15,7 @@ import { httpHubOrigin, httpHubProbe, httpPageOrigin, matchesLocalService, verif
 import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { readQuotaCycleDetail, readQuotaHistory, readQuotaSamples } from '../core/antigravity-db.mjs';
 import { readCacheStats, scanCacheTelemetryOnce } from '../core/cache-monitor.mjs';
+import { gatewayCatalog, readGateway, refreshGatewayCatalog } from '../core/gateway-models.mjs';
 import { queryInsightsOverview, scanContextLedgerOnce } from '../core/context-ledger.mjs';
 import { appendEvent, clearEvents, readEvents } from '../core/events.mjs';
 import {
@@ -165,7 +166,7 @@ import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.10.1';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.11.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -802,6 +803,7 @@ export function createCdpBridge(options = {}) {
 
   let running = false;
   let pollTimer = null;
+  let startupTimer = null;
   let pollInFlight = false;
   let connected = false;
   let everConnected = false;
@@ -1252,6 +1254,8 @@ export function createCdpBridge(options = {}) {
 
   function buildCatalogPayload() {
     try {
+      const gateway = readGateway();
+      if (gateway) return gatewayCatalog(gateway);
       const info = getEffectiveCatalogInfo({ dataDir });
       return {
         models: Array.isArray(info?.models) ? info.models : MODEL_CATALOG,
@@ -1764,21 +1768,24 @@ export function createCdpBridge(options = {}) {
         if (params?.refreshQuota === true) {
           const tasks = [];
           if (onRefreshQuota) {
-            tasks.push(Promise.resolve(onRefreshQuota({ force: true })).catch(() => {}));
+            tasks.push(Promise.resolve(onRefreshQuota({ force: true })));
           }
           if (onRefreshCacheStats) {
-            tasks.push(Promise.resolve(onRefreshCacheStats()).catch(() => {}));
+            tasks.push(Promise.resolve(onRefreshCacheStats()));
           }
           if (tasks.length > 0) {
-            await Promise.all(tasks);
+            const results = await Promise.all(tasks);
+            if (results.some(r => r?.ok === false && !r.skipped)) throw new Error('部分采样未完成，请查看后台服务状态');
           }
           return buildPanelStatePayload();
         }
         if (onRefreshQuota) {
           const initial = buildPanelStatePayload();
           if (!initial.quota?.available) {
-            await Promise.resolve(onRefreshQuota({ force: false })).catch(() => {});
-            return buildPanelStatePayload();
+            // 首屏立即返回本地快照，采样结果通过 quota-updated 推送。
+            void Promise.resolve().then(() => onRefreshQuota({ force: false })).catch(() => {
+              process.stderr.write('[天工] 首次额度采样失败，将按周期重试\n');
+            });
           }
           return initial;
         }
@@ -2357,26 +2364,9 @@ export function createCdpBridge(options = {}) {
       }
 
       case INSIGHTS_RPC_METHODS.overview: {
-        if (params?.forceRefresh === true) {
-          try {
-            scanPrefixFingerprintsOnce({ dataDir, appDataDir });
-          } catch {
-            // Fail-Open：忽略前缀指纹刷新异常
-          }
-          try {
-            scanContextLedgerOnce({ dataDir, appDataDir });
-          } catch {
-            // Fail-Open：忽略账本刷新异常
-          }
-        }
-        const overviewParams = {
-          ...(params && typeof params === 'object' ? params : {}),
-          ...(params?.startDate !== undefined ? { startDate: params.startDate } : {}),
-          ...(params?.endDate !== undefined ? { endDate: params.endDate } : {}),
-          ...(params?.coverage !== undefined ? { coverage: params.coverage } : {}),
-          ...(params?.pick !== undefined ? { pick: params.pick } : {}),
-          ...(params?.forceRefresh === true ? { forceRefresh: false } : {})
-        };
+        const overviewParams = { ...params, forceRefresh: params?.forceRefresh === true };
+        if (options.queryOverview) return options.queryOverview(overviewParams);
+        if (overviewParams.forceRefresh) scanPrefixFingerprintsOnce({ dataDir, appDataDir });
         return await queryInsightsOverview(overviewParams, { dataDir, appDataDir });
       }
 
@@ -3533,14 +3523,17 @@ export function createCdpBridge(options = {}) {
       }
 
       case 'panel.refreshModelCatalog': {
-        if (onRefreshQuota) {
-          await Promise.resolve(onRefreshQuota({ force: true })).catch(() => {});
+        if (readGateway()) await refreshGatewayCatalog();
+        else if (onRefreshQuota) {
+          const result = await onRefreshQuota({ force: true });
+          if (result?.ok === false) throw new Error('模型目录采样失败，请稍后重试');
         }
         const catalog = buildCatalogPayload();
         return {
           ok: true,
           catalog,
           models: catalog.models,
+          settings: loadSettings({ dataDir }),
           source: catalog.source,
           fetchedAt: catalog.fetchedAt
         };
@@ -4186,14 +4179,14 @@ export function createCdpBridge(options = {}) {
     }
   }
 
-  async function pollOnce() {
+  async function pollOnce(startup = false) {
     if (!running || pollInFlight) return;
     pollInFlight = true;
     try {
       lastPortFile = resolvePortFile();
       const port = readDebugPortFromFile(lastPortFile);
       if (!port) {
-        await maybeHandleMissingPort('未检测到 DevToolsActivePort 调试端口文件');
+        if (!startup) await maybeHandleMissingPort('未检测到 DevToolsActivePort 调试端口文件');
         return;
       }
 
@@ -4201,7 +4194,7 @@ export function createCdpBridge(options = {}) {
       try {
         fetched = await fetchTargetList(port);
       } catch (err) {
-        await maybeHandleMissingPort(err?.message || '无法连接 CDP 调试端口');
+        if (!startup) await maybeHandleMissingPort(err?.message || '无法连接 CDP 调试端口');
         return;
       }
 
@@ -4270,6 +4263,18 @@ export function createCdpBridge(options = {}) {
     if (running) return;
     running = true;
     void pollOnce();
+    // 启动时宿主可能稍晚才提供端口或主窗口。仅加快首次挂载，不提前触发原有自动激活逻辑。
+    if (pollIntervalMs === DEFAULT_POLL_INTERVAL_MS) {
+      const deadline = Date.now() + pollIntervalMs;
+      const retry = () => {
+        if (!running || Date.now() >= deadline || [...sessions.values()].some(s => s.attached)) return;
+        void pollOnce(true);
+        startupTimer = setTimeout(retry, 350);
+        startupTimer.unref?.();
+      };
+      startupTimer = setTimeout(retry, 350);
+      startupTimer.unref?.();
+    }
     pollTimer = setInterval(() => {
       void pollOnce();
     }, pollIntervalMs);
@@ -4280,6 +4285,7 @@ export function createCdpBridge(options = {}) {
 
   async function stop() {
     running = false;
+    clearTimeout(startupTimer);
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;

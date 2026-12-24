@@ -11,6 +11,7 @@
 
 import { existsSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { digest, readDerived, writeDerived } from './derived-cache.mjs';
 import { detectCredentialLabel, redactCredentialText } from './privacy-redact.mjs';
 import {
   atomicWriteFileSync,
@@ -811,6 +812,7 @@ export async function fetchQuotaBucketsFromLs({
  * - 全链路 Fail-Open，目录缺失或单库损坏绝不中断额度采样
  */
 export function createLocalUsageObserver({
+  dataDir,
   appDataDir,
   getPricingRates = null,
   maxCachedConvs = MAX_OBSERVER_CACHED_CONVS,
@@ -820,6 +822,8 @@ export function createLocalUsageObserver({
   let lastRefreshMs = 0;
   let lastPricingKey = '';
   let lastMinWindowStartMs = Infinity;
+  const cachePath = dataDir && join(dataDir, 'usage-observer.cache');
+  let restored = false;
 
   function resolveCurrentRates() {
     if (typeof getPricingRates === 'function') {
@@ -843,10 +847,20 @@ export function createLocalUsageObserver({
     }
 
     const activeRates = resolveCurrentRates();
-    const pricingKey = activeRates.length > 0
-      ? activeRates.map((r) => `${r.model}:${r.input}:${r.cache}:${r.output}:${r.until || ''}`).join('|')
-      : '';
+    const pricingKey = digest(activeRates);
+    const source = digest([convDir, pricingKey, maxScanFiles, maxCachedConvs]);
+    if (cachePath && !restored) {
+      restored = true;
+      const saved = readDerived(cachePath);
+      if (saved?.source === source && saved.minMs <= safeMinMs && Array.isArray(saved.rows)) {
+        for (const [id, row] of saved.rows) convCache.set(id, row);
+        lastMinWindowStartMs = saved.minMs;
+        lastPricingKey = pricingKey;
+      }
+    }
+    let dirty = false;
     if (pricingKey !== lastPricingKey || safeMinMs < lastMinWindowStartMs) {
+      dirty = true;
       convCache.clear();
       lastPricingKey = pricingKey;
     }
@@ -883,13 +897,18 @@ export function createLocalUsageObserver({
         continue;
       }
       try {
-        const forkInfo = readConversationForkInfo(item.convId, { appDataDir });
+        dirty = true;
+        convCache.delete(item.convId);
+        let complete = true;
+        const forkInfo = readConversationForkInfo(item.convId, { appDataDir, onIncomplete: () => { complete = false; } });
+        if (!complete) continue;
         const gens = readConversationGenerations(item.convId, { appDataDir });
         if (!Array.isArray(gens) || gens.length === 0) {
-          convCache.set(item.convId, { fingerprint: item.fingerprint, mtimeMs: item.mtimeMs, entries: [] });
+          // 空库也可能是暂时读取失败，下轮重试。
           continue;
         }
         const steps = readConversationSteps(item.convId, { appDataDir });
+        if (!steps?.length) continue;
         const stepTs = new Map();
         if (Array.isArray(steps)) {
           for (const s of steps) {
@@ -954,6 +973,7 @@ export function createLocalUsageObserver({
     // 清理滑出窗口或超出容量上限的旧缓存
     for (const [cid, entry] of convCache.entries()) {
       if (!activeSet.has(cid) || entry.mtimeMs < safeMinMs) {
+        dirty = true;
         convCache.delete(cid);
       }
     }
@@ -963,6 +983,9 @@ export function createLocalUsageObserver({
       for (const [cid, entry] of sorted.slice(0, maxCachedConvs)) {
         convCache.set(cid, entry);
       }
+    }
+    if (cachePath && dirty) {
+      writeDerived(cachePath, { source, minMs: safeMinMs, rows: [...convCache].filter(([, row]) => row.entries.length) });
     }
     lastRefreshMs = now;
   }
@@ -1940,6 +1963,7 @@ export async function sampleQuotaOnce({
  * 启动后台定时额度采集器（Sidecar 主采集 60s；MCP 兜底 90s 且仅在文件陈旧时补采）
  */
 export function startQuotaSampler({
+  sample = sampleQuotaOnce,
   dataDir,
   appDataDir,
   quotaSamplesPath,
@@ -1968,7 +1992,7 @@ export function startQuotaSampler({
   let lastError = '';
   let lastSummary = '等待首次采样';
   const catalogTracker = { emptyCount: 0 };
-  const sharedUsageObserver = !observeUsage && (enableUsageObservation || Boolean(appDataDir))
+  const sharedUsageObserver = sample === sampleQuotaOnce && !observeUsage && (enableUsageObservation || Boolean(appDataDir))
     ? createLocalUsageObserver({ appDataDir })
     : null;
 
@@ -2005,7 +2029,7 @@ export function startQuotaSampler({
     }
     if (inFlight) return inFlight;
 
-    inFlight = sampleQuotaOnce({
+    inFlight = sample({
       dataDir,
       appDataDir,
       quotaSamplesPath,

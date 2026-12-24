@@ -1051,7 +1051,7 @@
                       <!-- 模型与思考强度分配 -->
                       <fieldset class="card card-wide" id="fs-routing" data-qg-controlled="true">
                         <legend>模型与思考强度分配</legend>
-                        <p class="card-desc">每个角色通过「模型 + 思考强度」双级联动配置，仅列出所选模型的合法强度，触发 <code>/swarm</code> 时由 <code>PreInvocation</code> 按需实时同步。</p>
+                        <p class="card-desc">原生模式按模型选择思考强度。网关模式按宿主档位派工，映射由网关提供。触发 <code>/swarm</code> 时由 <code>PreInvocation</code> 按需实时同步。</p>
 
                         <div class="roles-list" id="roles-list"></div>
 
@@ -1085,7 +1085,7 @@
                         <div class="role-item subagent-target-card" id="subagent-target-card">
                           <div class="role-header">
                             <span class="role-title">子代理固定模型（接管 <code>flash</code> / 只读降档）</span>
-                            <span class="role-code">统一指定具名模型与思考强度，覆盖 <code>research</code> / <code>browser</code> 等子代理</span>
+                            <span class="role-code">原生模式指定模型与思考强度，网关模式指定宿主档位，覆盖 <code>research</code> / <code>browser</code> 等子代理</span>
                           </div>
                           <div class="role-selects">
                             <div class="field-col">
@@ -1102,7 +1102,7 @@
                         <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="override-subagent-flash">接管主会话派出的 <code>flash</code> 为上方固定模型</label>
-                              <span class="hint">调用 <code>invoke_subagent</code> 或 <code>run_workflow</code> 传入 <code>flash</code>（含 <code>research</code> / <code>browser</code> 及工作流 <code>Args.model</code> / 内联脚本）时自动改写为上方具名模型；显式 <code>pro</code> / <code>flash_lite</code> 或具名模型不受影响</span>
+                              <span class="hint">调用 <code>invoke_subagent</code> 或 <code>run_workflow</code> 传入 <code>flash</code>（含 <code>research</code> / <code>browser</code> 及工作流 <code>Args.model</code> / 内联脚本）时使用上方选择的模型或档位。显式 <code>pro</code> / <code>flash_lite</code> 或原生模式的具名模型不受影响</span>
                             </div>
                             <input id="override-subagent-flash" name="modelRouting.overrideSubagentFlash" type="checkbox" switch>
                           </div>

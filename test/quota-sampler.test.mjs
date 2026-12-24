@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
+import { readDerived } from '../src/core/derived-cache.mjs';
 
 import {
   analyzeQuotaCycle,
@@ -877,7 +878,7 @@ test('createLocalUsageObserver + sampleQuotaOnce: 基于临时 SQLite 增量统�
     }));
     db.close();
 
-    const observer = createLocalUsageObserver({ appDataDir: appRoot });
+    const observer = createLocalUsageObserver({ appDataDir: appRoot, dataDir });
     const mockFetcher = async () => ({
       ok: true,
       status: 200,
@@ -932,6 +933,32 @@ test('createLocalUsageObserver + sampleQuotaOnce: 基于临时 SQLite 增量统�
     assert.equal(hist3p.cycles.length, 1);
     assert.equal(hist3p.cycles[0].observedRequests, 1);
     assert.equal(hist3p.cycles[0].observedCostUsd, 4);
+
+    const cache = join(dataDir, 'usage-observer.cache');
+    const restore = (start, options = {}) => {
+      const next = createLocalUsageObserver({ appDataDir: appRoot, dataDir, ...options });
+      next.refresh(now, start);
+      return next.measureRange('gemini', start, now);
+    };
+    const week = now - 7 * 86400000;
+    assert.equal(readDerived(cache).rows.length, 1);
+    assert.equal(restore(week).observedRequests, 5);
+    const priceKey = readDerived(cache).source;
+    restore(week, { getPricingRates: () => [] });
+    assert.notEqual(readDerived(cache).source, priceKey);
+    writeFileSync(cache, '{');
+    assert.equal(restore(now - 3600000).observedRequests, 4);
+    assert.equal(restore(week).observedRequests, 5);
+    const writer = new DatabaseSync(dbPath);
+    try {
+      writer.exec('PRAGMA journal_mode=WAL; DELETE FROM gen_metadata WHERE idx=1');
+      assert.equal(restore(week).observedRequests, 4);
+      writer.exec('DELETE FROM gen_metadata WHERE idx=10');
+      assert.equal(restore(week).observedRequests, 3);
+    } finally { writer.close(); }
+    rmSync(dbPath);
+    assert.equal(restore(week).observedRequests, 0);
+    assert.deepEqual(readDerived(cache).rows, []);
   } finally {
     rmSync(appRoot, { recursive: true, force: true });
     rmSync(dataDir, { recursive: true, force: true });

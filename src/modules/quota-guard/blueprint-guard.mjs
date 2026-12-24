@@ -70,6 +70,7 @@ function collectDispatchMembers(args, direct) {
 
 function subagentModel(args, conversationId, appDataDir, modelRouting) {
   const model = String(args.model || '').trim().toLowerCase();
+  if (modelRouting?.gateway) return model;
   if (model === 'inherit' && args.typeName === 'self') {
     return readLatestGeneration(conversationId, { appDataDir })?.modelName || '';
   }
@@ -199,8 +200,9 @@ const hasScope = arg => arg && (arg.writeScopes != null || arg.WriteScopes != nu
 const REVIEW_ONLY_NAME_RE = /^(?:reviewer|final|visual|audit|recheck|verify|(?:light|l2)[-_]?review(?:er)?)[-_]?\d+$/i;
 
 function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
-  const { roles, requireExplicitSwarmModel } = ctx.settings.modules.quotaGuard.modelRouting;
-  if (!direct && requireExplicitSwarmModel && !normalizeModelId(args.model)) {
+  const { roles, requireExplicitSwarmModel, gateway } = ctx.settings.modules.quotaGuard.modelRouting;
+  const matches = gateway ? (a, b) => Boolean(a) && a === b : isSameNormalizedModel;
+  if (!direct && requireExplicitSwarmModel && !(gateway ? args.model : normalizeModelId(args.model))) {
     return { error: '请显式指定顶层模型 model；不能仅在 tasks 内声明模型。' };
   }
   const validation = validateBlueprint(bp);
@@ -248,11 +250,11 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
         return { error: '独立审查和系统观察员须只读单派，brief 首行 [readonly]，不得含写范围或与任意作者/修复者重名。' };
       }
       if (observer) {
-        if (!isSameNormalizedModel(model, roles.monitor)) return { error: `只读角色模型档位须为 ${roles.monitor}。` };
+        if (!matches(model, roles.monitor)) return { error: `只读角色模型档位须为 ${roles.monitor}。` };
         return { claims: [], review: '' };
       }
       if (role?.[1] === 'visual' || /^visual[-_]?\d+$/i.test(name)) {
-        if (!isSameNormalizedModel(model, roles.visualReviewer)) return { error: `只读角色模型档位须为 ${roles.visualReviewer}。` };
+        if (!matches(model, roles.visualReviewer)) return { error: `只读角色模型档位须为 ${roles.visualReviewer}。` };
         return { claims: [], review: '' };
       }
       // 终审（final）与只读核验（verify）保持严格锁定 core codeReviewer，零放宽基线
@@ -271,7 +273,7 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
         }
       }
       const uniqueAllowed = [...new Set(allowedModels)];
-      if (!uniqueAllowed.some(expected => isSameNormalizedModel(model, expected))) {
+      if (!uniqueAllowed.some(expected => matches(model, expected))) {
         return { error: `只读角色模型档位须为 ${uniqueAllowed.join(' 或 ')}。` };
       }
       return { claims: [], review: role && ['review', 'final'].includes(role[1]) ? role[2] : '' };
@@ -296,7 +298,7 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
         return { error: `切片 ${found.slice.id} 在同批中重复派工。` };
       }
       const requested = direct ? subagentModel(args, bp.activeConversationId, ctx.appDataDir, ctx.settings?.modules?.quotaGuard?.modelRouting) : model;
-      if (matchedRepair.model && !isSameNormalizedModel(requested, matchedRepair.model)) {
+      if (matchedRepair.model && !matches(requested, matchedRepair.model)) {
         return { error: `修复切片 ${found.slice.id} 要求模型档位 ${matchedRepair.model}，请求档位不符。` };
       }
       claims.push({
@@ -328,7 +330,7 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
     }
     const expected = slice.tier === 'L1' ? roles.l1Core : slice.transfer ? roles.fixer : roles.l2Worker;
     const requested = direct ? subagentModel(args, bp.activeConversationId, ctx.appDataDir, ctx.settings?.modules?.quotaGuard?.modelRouting) : model;
-    if (!isSameNormalizedModel(requested, expected)) {
+    if (!matches(requested, expected)) {
       return { error: `切片 ${slice.id} 要求 ${slice.tier} 模型档位 ${expected}，请求档位不符或无法核实；pro 不等于 Neon。` };
     }
     const ownerPhase = bp.phases.find(p => p.id === readyItem.phaseId);
@@ -357,8 +359,9 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
 function checkDispatch(bp, members, args, direct, hierarchy, ctx) {
   if (isV2Blueprint(bp)) return checkDispatchV2(bp, members, args, direct, hierarchy, ctx);
   const phase = getActiveBlueprintPhase(bp);
-  const { roles, requireExplicitSwarmModel } = ctx.settings.modules.quotaGuard.modelRouting;
-  if (!direct && requireExplicitSwarmModel && !normalizeModelId(args.model)) {
+  const { roles, requireExplicitSwarmModel, gateway } = ctx.settings.modules.quotaGuard.modelRouting;
+  const matches = gateway ? (a, b) => Boolean(a) && a === b : isSameNormalizedModel;
+  if (!direct && requireExplicitSwarmModel && !(gateway ? args.model : normalizeModelId(args.model))) {
     return { error: '请显式指定顶层模型 model；不能仅在 tasks 内声明模型。' };
   }
   const validation = validateBlueprint(bp);
@@ -386,7 +389,7 @@ function checkDispatch(bp, members, args, direct, hierarchy, ctx) {
         return { error: '独立审查和系统观察员须只读单派，brief 首行 [readonly]，不得含写范围或与作者重名。' };
       }
       const expected = observer ? roles.monitor : name.startsWith('visual-') ? roles.visualReviewer : roles.codeReviewer;
-      if (!isSameNormalizedModel(model, expected)) return { error: `只读角色模型档位须为 ${expected}。` };
+      if (!matches(model, expected)) return { error: `只读角色模型档位须为 ${expected}。` };
       return { claims: [] };
     }
     if (bp.orchestration !== 'hybrid' && bp.orchestration !== (direct ? 'subagent' : 'swarm')) {
@@ -405,7 +408,7 @@ function checkDispatch(bp, members, args, direct, hierarchy, ctx) {
     if (hasScope(args) || hasScope(task)) return { error: `切片 ${slice.id} 写范围由蓝图 writeScopes 唯一指定，禁止另传范围。` };
     const expected = slice.tier === 'L1' ? roles.l1Core : slice.transfer ? roles.fixer : roles.l2Worker;
     const requested = direct ? subagentModel(args, bp.activeConversationId, ctx.appDataDir, ctx.settings?.modules?.quotaGuard?.modelRouting) : model;
-    if (!isSameNormalizedModel(requested, expected)) {
+    if (!matches(requested, expected)) {
       return { error: `切片 ${slice.id} 要求 ${slice.tier} 模型档位 ${expected}，请求档位不符或无法核实；pro 不等于 Neon。` };
     }
     claims.push(slice);

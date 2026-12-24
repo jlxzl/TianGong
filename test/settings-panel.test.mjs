@@ -7136,6 +7136,61 @@ test('设置面板子代理固定模型双级联动（过滤 Orchestrator）、�
   }
 });
 
+test('网关目录展示供应商模型，刷新与保存只保留有效宿主档位', async t => {
+  const { gatewayCatalog, readGateway } = await import('../src/core/gateway-models.mjs');
+  const { writeFileSync } = await import('node:fs');
+  const { createFixtureEnv } = await import('./helpers/hooks-fixture.mjs');
+  const env = createFixtureEnv();
+  const dir = join(process.env.TIANGONG_HOME, 'profile', '.antigravity');
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'settings.json');
+  t.after(() => { rmSync(file, { force: true }); env.cleanup(); });
+  const original = loadSettings(env).modules.quotaGuard.modelRouting;
+  writeFileSync(file, JSON.stringify({ gateway: { enabled: true }, models: { defaultModelId: 'cloud/core' } }));
+  const catalog = gatewayCatalog(readGateway());
+  catalog.source = 'magpie';
+  catalog.fetchedAt = Date.now();
+  catalog.gateway.available = ['core', 'fast', 'lite'].map(label => ({ id: `cloud/${label}`, label, efforts: ['low', 'max'] }));
+  let saved, refreshed = false;
+  const session = await mountPanelInMockSandbox({
+    initialSettings: loadSettings(env),
+    callHostImpl: async (method, params) => {
+      if (method === 'panel.getState') return { settings: loadSettings(env), quota: { available: false }, events: [], catalog };
+      if (method === 'panel.refreshModelCatalog') { refreshed = true; return { catalog }; }
+      if (method === 'panel.saveSettings') {
+        saved = params.patch.modules.quotaGuard.modelRouting;
+        return { settings: saveSettings(params.patch, env) };
+      }
+      return {};
+    }
+  });
+  t.after(() => session.panel.unmount());
+  const get = id => session.shadowRoot.getElementById(id);
+  session.panel.selectTab('settings');
+  assert.match(get('model-catalog-meta').textContent, /Magpie.*cloud\/core.*cloud\/fast.*cloud\/lite/);
+  assert.equal(get('role-model-l1Core').value, 'pro');
+  assert.equal(get('role-effort-l1Core').disabled, true);
+  assert.equal(get('research-model-effort').value, 'host');
+  assert.equal(get('research-model').value, 'flash');
+  get('role-model-l1Core').value = 'inherit';
+  get('btn-refresh-model-catalog').click();
+  await waitFor(() => refreshed && !get('btn-refresh-model-catalog').disabled);
+  assert.equal(get('role-model-l1Core').value, 'inherit');
+  catalog.gateway.stale = true;
+  refreshed = false;
+  get('btn-refresh-model-catalog').click();
+  await waitFor(() => refreshed && !get('btn-refresh-model-catalog').disabled);
+  assert.match(get('model-catalog-meta').textContent, /上次成功.*cloud\/fast/);
+  assert.match(get('save-status').textContent, /刷新失败/);
+  get('research-model').value = 'flash_lite';
+  get('research-model').dispatch('change');
+  await waitFor(() => saved);
+  assert.equal(saved.gateway, true);
+  assert.equal(saved.researchSubagentModel, 'flash_lite');
+  assert.equal(saved.roles.l1Core, 'inherit');
+  assert.deepEqual(loadSettings(env).modules.quotaGuard.nativeRouting, original);
+});
+
 test('设置面板空模型目录不降级已保存 xhigh，且搜索态刷新模型目录保持过滤结果', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'tg-panel-empty-cat-'));
   try {

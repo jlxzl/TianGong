@@ -1052,7 +1052,7 @@ function buildSynthesizedGenerations(transcriptEntries) {
       thinkingTokens: thinkingTok,
       answerTokens: answerTok,
       providerInputTokens: totalIn > 0 ? totalIn : null,
-      contextUsedTokens: totalIn,
+      contextUsedTokens: 0,
       contextMaxTokens: 0,
       ctxTokens: totalIn,
       ttftMs: null,
@@ -3538,17 +3538,20 @@ function buildSessionDetailFromTranscript({
     }
   }
 
-  const compactThresholdTokens = contextMaxTokens > 0 ? Math.round(contextMaxTokens * 0.8) : 0;
-  const reservedOutputTokens = contextMaxTokens > 0 ? Math.min(65536, Math.round(contextMaxTokens * 0.1)) : 0;
-  const headroomTokens = contextMaxTokens > 0
-    ? Math.max(0, compactThresholdTokens - authoritativeUsedTokens)
-    : 0;
+  // 宿主输入预算可能已扣除最大输出。仅缺少宿主水位的旧记录沿用估算。
+  const hostUsedTokens = toSafeNonNegInt(latestGen?.contextUsedTokens);
+  const estimate = !hostUsedTokens && contextMaxTokens > 0;
+  const compactThresholdTokens = estimate ? Math.round(contextMaxTokens * 0.8) : 0;
+  const reservedOutputTokens = estimate ? Math.min(65536, Math.round(contextMaxTokens * 0.1)) : 0;
+  const headroomTokens = Math.max(0, (hostUsedTokens ? contextMaxTokens : compactThresholdTokens) - (hostUsedTokens || authoritativeUsedTokens));
 
   const composition = {
+    hostUsedTokens,
+    providerInputTokens: latestGen?.providerInputTokens ?? null,
     authoritativeUsedTokens,
     contextMaxTokens,
     fillPct: contextMaxTokens > 0
-      ? Number(Math.min(100, Math.max(0, (authoritativeUsedTokens / contextMaxTokens) * 100)).toFixed(1))
+      ? Number(Math.min(100, Math.max(0, ((hostUsedTokens || authoritativeUsedTokens) / contextMaxTokens) * 100)).toFixed(1))
       : null,
     staticPrefixTotalTokens: effectiveStaticPrefixTotal,
     localPrefixTokens: effectiveLocalPrefix,
@@ -5445,6 +5448,8 @@ export function readSessionOverviewCard(
     conversationId,
     usedTokens,
     maxTokens,
+    hostUsedTokens: full.composition?.hostUsedTokens || 0,
+    providerInputTokens: full.composition?.providerInputTokens ?? null,
     freeTokens,
     fillPct: full.composition?.fillPct ?? null,
     cacheHitRatePct: full.stats?.cacheHitRatePct ?? null,

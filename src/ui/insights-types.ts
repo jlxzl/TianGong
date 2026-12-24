@@ -506,6 +506,8 @@ export interface ContextCompositionSegment {
 }
 
 export interface SessionComposition {
+  hostUsedTokens?: number;
+  providerInputTokens?: number | null;
   authoritativeUsedTokens: number;
   contextMaxTokens: number;
   fillPct: number | null;

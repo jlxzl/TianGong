@@ -4773,14 +4773,15 @@ import {
 
     const data = ovCardData;
     const found = Boolean(data && data.found);
-    const usedTokens = found ? Math.max(0, Number(data.usedTokens || 0)) : 0;
+    const hostEstimate = found && Number(data.hostUsedTokens) > 0;
+    const usedTokens = found ? Math.max(0, Number(hostEstimate ? data.hostUsedTokens : data.usedTokens || 0)) : 0;
     const maxTokens = found ? Math.max(0, Number(data.maxTokens || 0)) : 0;
     const freeTokens = found
-      ? (typeof data.freeTokens === 'number' && Number.isFinite(data.freeTokens)
+      ? (!hostEstimate && typeof data.freeTokens === 'number' && Number.isFinite(data.freeTokens)
           ? Math.max(0, Math.round(data.freeTokens))
           : (maxTokens > 0 ? Math.max(0, maxTokens - usedTokens) : 0))
       : 0;
-    let fillPct = found && typeof data.fillPct === 'number' && Number.isFinite(data.fillPct)
+    let fillPct = found && !hostEstimate && typeof data.fillPct === 'number' && Number.isFinite(data.fillPct)
       ? Math.min(100, Math.max(0, data.fillPct))
       : null;
     if (fillPct === null && found && maxTokens > 0) {
@@ -4877,21 +4878,28 @@ import {
             ? fillPct.toFixed(1).replace(/\.0$/, '')
             : fillPct.toFixed(1)) + '%'
         : '--';
-      meterRow.appendChild(makeEl('span', 'tg-ctx-ovcard-meter-label', '已使用 ' + pctDisplay));
+      meterRow.appendChild(makeEl('span', 'tg-ctx-ovcard-meter-label', (hostEstimate ? '宿主估算 ' : '已使用 ') + pctDisplay));
       const ratioText = maxTokens > 0
         ? formatOverviewTokens(usedTokens) + ' / ' + formatOverviewTokens(maxTokens)
         : formatOverviewTokens(usedTokens);
       meterRow.appendChild(makeEl('span', 'tg-ctx-ovcard-meter-val', ratioText));
       meter.appendChild(meterRow);
+      if (maxTokens > 0 && data.hostUsedTokens > 0 && data.providerInputTokens != null) {
+        const note = makeEl('div', 'tg-ctx-ovcard-meter-val', '供应商输入 ' + formatOverviewTokens(data.providerInputTokens) + (usedTokens >= maxTokens ? ' · 已达宿主输入预算' : ' · 以下为输入构成'));
+        note.title = '上限取自宿主输入预算。模型总窗口还可能包含输出预留。下方组成按供应商输入分摊，实际压缩时机由宿主决定。';
+        meter.appendChild(note);
+      }
 
       const track = makeEl('div', 'tg-ctx-ovcard-track');
+      const segmentTotal = segments.reduce((n, seg) => n + Number(seg.tokens), 0);
+      const share = seg => hostEstimate && segmentTotal > 0 ? Number(seg.tokens) * 100 / segmentTotal : Number(seg.sharePct || 0);
       if (segments.length > 0 && denom > 0) {
         for (const seg of segments) {
-          const widthPct = Math.min(100, Math.max(0.6, (Number(seg.tokens) / denom) * 100));
+          const widthPct = Math.min(100, Math.max(hostEstimate ? 0 : 0.6, (Number(seg.tokens) / segmentTotal) * (usedTokens / denom) * 100));
           const segBar = makeEl('span', 'tg-ctx-ovcard-seg tg-ctx-tone-' + sanitizeOverviewTone(seg.tone));
           segBar.style.width = widthPct.toFixed(2) + '%';
           const segTip = String(seg.label || seg.key || '') + '：' + formatOverviewTokens(seg.tokens) +
-            ' (' + Number(seg.sharePct || 0).toFixed(1) + '%)';
+            ' (' + share(seg).toFixed(1) + '%)';
           segBar.title = segTip;
           segBar.setAttribute('title', segTip);
           track.appendChild(segBar);
@@ -4901,7 +4909,7 @@ import {
           ? ' tg-ctx-is-danger'
           : (fillPct !== null && fillPct >= 72 ? ' tg-ctx-is-warn' : '');
         const fill = makeEl('div', 'tg-ctx-ovcard-fill' + fillTone);
-        fill.style.width = (fillPct !== null ? fillPct.toFixed(1) : '0') + '%';
+        fill.style.width = (fillPct !== null ? Math.min(100, fillPct).toFixed(1) : '0') + '%';
         track.appendChild(fill);
       }
       meter.appendChild(track);
@@ -4928,7 +4936,7 @@ import {
           rowBtn.appendChild(lbl);
           rowBtn.appendChild(makeEl('span', 'tg-ctx-ovcard-seg-tokens', formatOverviewTokens(seg.tokens)));
           const shareVal = Number.isFinite(Number(seg.sharePct))
-            ? Number(seg.sharePct).toFixed(1) + '%'
+            ? share(seg).toFixed(1) + '%'
             : '--';
           rowBtn.appendChild(makeEl('span', 'tg-ctx-ovcard-seg-pct', shareVal));
 
@@ -4963,7 +4971,7 @@ import {
 
       if (maxTokens > 0) {
         const freePct = ((freeTokens / denom) * 100).toFixed(1) + '%';
-        appendMetaRow('muted', '可用空间', formatOverviewTokens(freeTokens), freePct, '');
+        appendMetaRow('muted', hostEstimate ? '宿主输入余量' : '可用空间', formatOverviewTokens(freeTokens), freePct, '');
       }
       const cacheVal = typeof data.cacheHitRatePct === 'number' && Number.isFinite(data.cacheHitRatePct)
         ? data.cacheHitRatePct.toFixed(1) + '%'

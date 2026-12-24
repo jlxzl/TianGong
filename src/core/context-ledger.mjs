@@ -18,6 +18,7 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
+import { digest, readDerived, writeDerived, stamp } from './derived-cache.mjs';
 import {
   atomicWriteFileSync,
   readFileSyncWithRetry,
@@ -57,6 +58,7 @@ import {
   estimateColdStartCostUsd,
   estimateUsageCostUsd,
   formatModelLabel,
+  getRuntimePricingRates,
   normalizeModelId
 } from './models.mjs';
 import { DEFAULT_MAX_IDLE_MINUTES, classifyCacheDrop } from './prefix-fingerprint.mjs';
@@ -2677,7 +2679,7 @@ export function resolveWeeklyQuotaCycleWindow(mode = 'cycle', { dataDir, appData
 function sliceConversationOnBoundaryDay(
   conv,
   boundaryDateKey,
-  { startMs, endMs, inclusiveEnd, appDataDir, prefixChanges = [], now = Date.now() }
+  { startMs, endMs, inclusiveEnd, appDataDir, prefixChanges = [], now = Date.now(), onIncomplete }
 ) {
   const fullSlice = conv.dailySlices?.[boundaryDateKey] || null;
   const inWindow = (ts) => ts >= startMs && (inclusiveEnd ? ts <= endMs : ts < endMs);
@@ -2715,10 +2717,12 @@ function sliceConversationOnBoundaryDay(
   let gens = [];
   let forkInfo = { isForked: false, inheritedCutoffStepIdx: -1, forkCreatedMs: null };
   try {
-    forkInfo = readConversationForkInfo(conv.conversationId, { appDataDir });
+    forkInfo = readConversationForkInfo(conv.conversationId, { appDataDir, onIncomplete });
     steps = readConversationSteps(conv.conversationId, { appDataDir, afterIdx: -1 });
     gens = readConversationGenerations(conv.conversationId, { appDataDir, afterIdx: -1 });
+    if (!steps.length || !gens.length) onIncomplete?.();
   } catch {
+    onIncomplete?.();
     return fullSlice ? { slice: fullSlice, partial: false } : null;
   }
 
@@ -3041,6 +3045,7 @@ function sliceConversationOnBoundaryDay(
         }
       }
     } catch {
+      onIncomplete?.();
       // Fail-Open：transcript 读取异常不阻断基础 token 与费用统计
     } finally {
       if (fd !== null) {
@@ -3153,7 +3158,7 @@ function sortSessionCards(cards, sort) {
 /**
  * 查询跨会话洞察总览（支持 1d/7d/30d、单日/自定义日期范围、归档覆盖、精确反查 pick、工作区、搜索、排序与分页）
  */
-export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = Date.now() } = {}) {
+export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = Date.now(), readOnly = false } = {}) {
   const safeParams = params && typeof params === 'object' && !Array.isArray(params) ? params : {};
   const range = sanitizeInsightsRange(safeParams.range, 'cycle');
   const selectedDate = sanitizeDateKey(safeParams.date);
@@ -3172,7 +3177,8 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
   const ledgerPath = getContextLedgerPath(dataDir);
 
   if (forceRefresh) {
-    scanContextLedgerOnce({ dataDir, appDataDir, now });
+    const refreshed = scanContextLedgerOnce({ dataDir, appDataDir, now });
+    if (!refreshed.ok) throw new Error(`账本刷新失败，${refreshed.reason || '请重试'}`);
   }
 
   let loaded = readLedgerState(ledgerPath, now);
@@ -3187,8 +3193,10 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
     isLedgerEmpty &&
     existsSync(join(getAntigravityRoot(appDataDir), 'conversations'))
   ) {
-    // 首屏账本尚空且存在会话库时自动执行轻量增量扫描
-    scanContextLedgerOnce({ dataDir, appDataDir, now });
+    // 空快照转交串行写进程，避免与定时扫描争抢同一把锁。
+    if (readOnly) return { needsScan: true };
+    const initial = scanContextLedgerOnce({ dataDir, appDataDir, now });
+    if (!initial.ok) throw new Error(`账本初始化失败，${initial.reason || '请重试'}`);
     loaded = readLedgerState(ledgerPath, now);
   }
 
@@ -3255,6 +3263,31 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
   const useExactBoundary = Boolean(exactCycleWindow && exactCycleWindow.boundaryDateKeys.size > 0);
   const isDefaultUnfiltered = !selectedWorkspace && !queryLower && !pick && coverage === 'all' && !useExactBoundary;
   const prefixChangesForBoundary = useExactBoundary ? readPrefixFingerprintChanges(dataDir) : [];
+  const sliceCachePath = `${ledgerPath}.${range}.boundary`;
+  const prior = useExactBoundary && !forceRefresh ? readDerived(sliceCachePath) : null;
+  const entries = Object.create(null);
+  const root = getAntigravityRoot(appDataDir);
+  const dependency = useExactBoundary ? digest([root, prefixChangesForBoundary, getRuntimePricingRates(), Intl.DateTimeFormat().resolvedOptions().timeZone]) : '';
+  let changed = false;
+  function boundarySlice(conv, day, opts) {
+    const bounds = localDayBoundsMs(day);
+    // 已结束的边界日可复用，当前日仍按实时上界判断。所有归属、前缀和消费信息均纳入失效条件。
+    if (!bounds || opts.endMs < bounds.dayEndMs || !conv.lastMtimeMs) return sliceConversationOnBoundaryDay(conv, day, opts);
+    const id = conv.conversationId;
+    const db = join(root, 'conversations', `${id}.db`);
+    const signature = () => digest([dependency, opts.startMs, day, conv, stamp(db), stamp(db + '-wal'),
+      stamp(join(root, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'))]);
+    const key = signature();
+    if (prior?.[key]) {
+      entries[key] = prior[key];
+      return entries[key].value;
+    }
+    let complete = true;
+    const value = sliceConversationOnBoundaryDay(conv, day, { ...opts, onIncomplete: () => { complete = false; } });
+    if (complete && signature() === key) entries[key] = { value };
+    changed = true;
+    return value;
+  }
 
   const allConversations = Object.values(state.conversations);
   const scopedConversations = [];
@@ -3272,7 +3305,7 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
         const hasDaySlice = Boolean(conv.dailySlices?.[bdk]);
         const activeKey = formatLocalDateKey(conv.lastActiveMs || conv.lastMtimeMs);
         if (!hasDaySlice && activeKey !== bdk) continue;
-        const sliced = sliceConversationOnBoundaryDay(conv, bdk, {
+        const sliced = boundarySlice(conv, bdk, {
           startMs: exactCycleWindow.startMs,
           endMs: exactCycleWindow.endMs,
           inclusiveEnd: exactCycleWindow.inclusiveEnd,
@@ -3309,6 +3342,7 @@ export function queryInsightsOverview(params = {}, { dataDir, appDataDir, now = 
     }
   }
 
+  if (changed) writeDerived(sliceCachePath, entries);
   // 工作区分组统计（保留范围内可用工作区以支持 UI 切换）
   const workspaceGroupsMap = new Map();
   for (const { conv, winRes } of scopedConversations) {
@@ -3737,6 +3771,7 @@ export function startContextLedgerMonitor({
   intervalMs = DEFAULT_LEDGER_POLL_INTERVAL_MS,
   initialDelayMs = DEFAULT_LEDGER_INITIAL_DELAY_MS,
   beforeScan,
+  scan = scanContextLedgerOnce,
   onUpdate
 } = {}) {
   let stopped = false;
@@ -3784,7 +3819,7 @@ export function startContextLedgerMonitor({
             // Fail-Open：忽略扫描前回调异常
           }
         }
-        return scanContextLedgerOnce({ dataDir, appDataDir, now });
+        return scan({ dataDir, appDataDir, now });
       })
       .then((res) => {
         const finishedAt = Date.now();

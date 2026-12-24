@@ -246,7 +246,8 @@ test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断�
     }
   }, { dataDir });
 
-  let refreshQuotaForceCalls = [];
+  const refreshQuotaForceCalls = [];
+  let missingToken = false;
   let handle = null;
   try {
     handle = await startSidecar({
@@ -272,6 +273,7 @@ test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断�
         maybeActivateCdpFn: async () => ({ action: 'skipped', patched: [] }),
         onRefreshQuota: async (opts) => {
           refreshQuotaForceCalls.push(Boolean(opts?.force));
+          if (missingToken && opts?.force) return { ok: false, skipped: true, reason: 'missing_csrf_token' };
           if (opts?.force) {
             writeFileSync(
               join(dataDir, 'model-catalog-cache.json'),
@@ -325,6 +327,10 @@ test('POST /rpc 鉴权与 W4 全量控制面 RPC、挖掘防腐节流及诊断�
     assert.equal(refreshQuotaForceCalls.at(-1), true);
     assert.equal(refreshCatRes.catalog.source, 'quota_refreshed');
     assert.equal(refreshCatRes.catalog.fetchedAt, 1_760_000_000_000);
+    missingToken = true;
+    const unavailable = await postRpc(port, token, 'panel.refreshModelCatalog', {});
+    missingToken = false;
+    assert.equal(unavailable.data.ok, false);
 
     // 5. panel.getRuntimeHealth 包含 evolutionMaintainer 与 reminderEngine 两项新任务卡
     const healthRes = await postRpc(port, token, 'panel.getRuntimeHealth', {});

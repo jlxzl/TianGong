@@ -1954,8 +1954,11 @@ export function mountSessionContextView(
     const comp = sessionData?.composition;
     if (!comp) return;
 
-    const reserved = computeReservedZone(
-      comp.authoritativeUsedTokens,
+    const host = comp.hostUsedTokens || 0;
+    const used = host || comp.authoritativeUsedTokens;
+    const fillPct = comp.contextMaxTokens > 0 ? Math.min(100, 100 * used / comp.contextMaxTokens) : null;
+    const reserved = host ? null : computeReservedZone(
+      used,
       comp.contextMaxTokens,
       comp.compactThresholdTokens,
       comp.reservedOutputTokens
@@ -1971,10 +1974,10 @@ export function mountSessionContextView(
     const headBadges = createEl(doc, 'div', 'tg-ctx-pill-group');
     if (reserved) {
       if (reserved.overThreshold) {
-        const overBadge = createEl(doc, 'span', 'tg-ctx-badge is-danger tg-ctx-compact-badge', '已越自动压缩线');
+        const overBadge = createEl(doc, 'span', 'tg-ctx-badge is-danger tg-ctx-compact-badge', '已达压缩参考线（估算）');
         overBadge.setAttribute(
           'title',
-          `自动压缩阈值 ${formatExactInt(reserved.compactThresholdTokens)} tok · 预留输出 ${formatExactInt(reserved.reservedOutputTokens)} tok`
+          `压缩参考线（估算） ${formatExactInt(reserved.compactThresholdTokens)} tok · 预留输出估算 ${formatExactInt(reserved.reservedOutputTokens)} tok`
         );
         headBadges.appendChild(overBadge);
       } else {
@@ -1983,12 +1986,12 @@ export function mountSessionContextView(
           doc,
           'span',
           `tg-ctx-badge ${warnHeadroom ? 'is-warn' : 'is-ok'} tg-ctx-compact-badge`,
-          `距自动压缩余量 ${formatTokens(reserved.headroomTokens)} tok`
+          `距压缩参考线（估算） ${formatTokens(reserved.headroomTokens)} tok`
         );
         headBadges.appendChild(headroomBadge);
         headroomBadge.setAttribute(
           'title',
-          `自动压缩阈值 ${formatExactInt(reserved.compactThresholdTokens)} tok (${reserved.thresholdPct.toFixed(1)}%) · 输出预留 ${formatExactInt(reserved.reservedOutputTokens)} tok`
+          `压缩参考线（估算） ${formatExactInt(reserved.compactThresholdTokens)} tok (${reserved.thresholdPct.toFixed(1)}%) · 输出预留估算 ${formatExactInt(reserved.reservedOutputTokens)} tok`
         );
       }
     }
@@ -2004,19 +2007,27 @@ export function mountSessionContextView(
     const maxText = comp.contextMaxTokens > 0 ? formatTokens(comp.contextMaxTokens) : '未知上限';
     const bigRow = createEl(doc, 'div', 'tg-ctx-comp-bignum');
     const bigLeft = createEl(doc, 'div', 'tg-ctx-comp-big-left');
-    bigLeft.appendChild(createEl(doc, 'strong', 'tg-ctx-comp-used', formatTokens(comp.authoritativeUsedTokens)));
+    bigLeft.appendChild(createEl(doc, 'strong', 'tg-ctx-comp-used', formatTokens(used)));
     bigLeft.appendChild(createEl(doc, 'span', 'tg-ctx-card-sub', `/ ${maxText} tokens`));
     bigRow.appendChild(bigLeft);
-    const fillBadgeClass = comp.fillPct === null
-      ? ''
-      : (comp.fillPct >= 85 ? 'is-danger' : (comp.fillPct >= 70 ? 'is-warn' : ''));
-    const fillLabel = comp.fillPct !== null ? `${comp.fillPct.toFixed(1)}% 上下文已用` : '占用率未知';
+    const fillBadgeClass = fillPct === null ? '' : (fillPct >= 85 ? 'is-danger' : (fillPct >= 70 ? 'is-warn' : ''));
+    const fillLabel = fillPct !== null ? `${fillPct.toFixed(1)}% ${host ? '宿主估算占比' : '上下文已用'}` : '占用率未知';
     bigRow.appendChild(createEl(doc, 'span', `tg-ctx-comp-pct ${fillBadgeClass}`.trim(), fillLabel));
     card.appendChild(bigRow);
+    if (host) {
+      const provider = comp.providerInputTokens != null ? `供应商输入 ${formatExactInt(comp.providerInputTokens)} tok，以下占比按输入分摊。` : '';
+      const budget = comp.contextMaxTokens > 0 ? `宿主输入预算剩余 ${formatExactInt(Math.max(0, comp.contextMaxTokens - host))} tok，模型总窗口可能还含输出预留。` : '';
+      card.appendChild(createEl(doc, 'div', 'tg-ctx-card-sub', `${budget}实际压缩时机由宿主决定。${provider}`));
+    }
 
     // 堆叠条（支持双斜线预留区：headroom 琥珀斜线 + output 蓝斜线 + 2px 自动压缩线）
     const bar = createEl(doc, 'div', 'tg-ctx-comp-bar');
-    const visibleSegments = comp.segments.filter((s) => s.tokens > 0);
+    const segments = host ? comp.segments.map(s => {
+      const tokens = s.key === 'free' ? Math.max(0, comp.contextMaxTokens - host) : s.tokens;
+      const sharePct = s.key === 'free' ? Math.max(0, 100 - (fillPct ?? 100)) : 100 * tokens / Math.max(1, comp.authoritativeUsedTokens);
+      return { ...s, tokens, sharePct, label: s.key === 'free' ? '宿主预算余量' : s.label };
+    }) : comp.segments;
+    const visibleSegments = segments.filter((s) => s.tokens > 0);
     if (visibleSegments.length === 0) {
       const emptySeg = createEl(doc, 'div', 'tg-ctx-comp-seg tg-ctx-tone-muted');
       emptySeg.style.width = '100%';
@@ -2024,7 +2035,8 @@ export function mountSessionContextView(
     } else {
       for (const seg of visibleSegments) {
         const segEl = createEl(doc, 'div', `tg-ctx-comp-seg ${toneClass(seg.tone)}`);
-        const pct = Math.max(0.4, seg.sharePct);
+        const scale = host && seg.key !== 'free' ? Math.min(100, fillPct ?? 100) / 100 : 1;
+        const pct = host ? seg.sharePct * scale : Math.max(0.4, seg.sharePct);
         segEl.style.width = `${pct}%`;
         segEl.setAttribute(
           'title',
@@ -2038,7 +2050,7 @@ export function mountSessionContextView(
       const usedPct = Math.min(100, Math.max(0, reserved.thresholdPct - reserved.headroomPct));
       hrHatch.style.left = `${usedPct}%`;
       hrHatch.style.width = `${Math.max(0, reserved.headroomPct)}%`;
-      hrHatch.setAttribute('title', `距自动压缩余量: ${formatExactInt(reserved.headroomTokens)} tok`);
+      hrHatch.setAttribute('title', `距压缩参考线（估算）: ${formatExactInt(reserved.headroomTokens)} tok`);
       bar.appendChild(hrHatch);
     }
     if (reserved && reserved.outputReservePct > 0) {
@@ -2046,7 +2058,7 @@ export function mountSessionContextView(
       hatch.style.width = `${reserved.outputReservePct}%`;
       hatch.setAttribute(
         'title',
-        `输出预留区间: ${formatExactInt(reserved.reservedOutputTokens)} tok (${reserved.outputReservePct.toFixed(1)}%)`
+        `输出预留估算区间 ${formatExactInt(reserved.reservedOutputTokens)} tok (${reserved.outputReservePct.toFixed(1)}%)`
       );
       bar.appendChild(hatch);
     }
@@ -2055,7 +2067,7 @@ export function mountSessionContextView(
       line.style.left = `${Math.min(99.5, reserved.thresholdPct)}%`;
       line.setAttribute(
         'title',
-        `自动压缩阈值线: ${formatExactInt(reserved.compactThresholdTokens)} tok (${reserved.thresholdPct.toFixed(1)}%)`
+        `压缩参考线（估算）: ${formatExactInt(reserved.compactThresholdTokens)} tok (${reserved.thresholdPct.toFixed(1)}%)`
       );
       bar.appendChild(line);
     }
@@ -2063,7 +2075,8 @@ export function mountSessionContextView(
 
     // 紧凑图例
     const legend = createEl(doc, 'div', 'tg-ctx-legend');
-    for (const seg of comp.segments) {
+    for (const seg of segments) {
+      if (host && seg.key === 'free') continue;
       if (seg.tokens <= 0 && seg.key !== 'free') continue;
       const item = createEl(doc, 'span', `tg-ctx-legend-item ${toneClass(seg.tone)}`);
       item.appendChild(createEl(doc, 'span', 'tg-ctx-legend-dot'));
@@ -2076,7 +2089,7 @@ export function mountSessionContextView(
     if (reserved && reserved.reservedOutputTokens > 0) {
       const resItem = createEl(doc, 'span', 'tg-ctx-legend-item tg-ctx-legend-reserved');
       resItem.appendChild(createEl(doc, 'span', 'tg-ctx-legend-dot tg-ctx-legend-dot-hatch'));
-      resItem.appendChild(doc.createTextNode('输出预留 '));
+      resItem.appendChild(doc.createTextNode('输出预留估算 '));
       resItem.appendChild(createEl(doc, 'strong', '', formatTokens(reserved.reservedOutputTokens)));
       legend.appendChild(resItem);
     }
@@ -2626,7 +2639,7 @@ export function mountSessionContextView(
       const ribbonEl = renderTimelineRibbon(doc, {
         points,
         contextMaxTokens: comp?.contextMaxTokens,
-        compactThresholdTokens: comp?.compactThresholdTokens,
+        compactThresholdTokens: comp?.hostUsedTokens ? 0 : comp?.compactThresholdTokens,
         selectedIndex: pinnedPointIndex,
         overlayMetric,
         onSelectPoint: (idx) => {
@@ -2741,7 +2754,7 @@ export function mountSessionContextView(
           'span',
           '',
           currentMode === 'total'
-            ? (comp?.contextMaxTokens ? `模型窗口上限 ${formatTokens(comp.contextMaxTokens)} tok` : '悬停查看读数 · 点击固定检查')
+            ? (comp?.contextMaxTokens ? `宿主输入预算 ${formatTokens(comp.contextMaxTokens)} tok` : '悬停查看读数 · 点击固定检查')
             : (maxNegDelta > 0 ? `最大压缩回收 -${formatTokens(maxNegDelta)}` : '零基线双向增量（无压缩回收）')
         )
       );

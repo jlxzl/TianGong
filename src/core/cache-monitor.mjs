@@ -892,6 +892,7 @@ export function startCacheMonitor({
   getSettings,
   pollIntervalMs = DEFAULT_CACHE_POLL_INTERVAL_MS,
   initialDelayMs = DEFAULT_CACHE_INITIAL_DELAY_MS,
+  scan = scanCacheTelemetryOnce,
   onUpdated
 } = {}) {
   let stopped = false;
@@ -926,7 +927,7 @@ export function startCacheMonitor({
     if (inFlight) return inFlight;
 
     inFlight = Promise.resolve()
-      .then(() => scanCacheTelemetryOnce({ dataDir, appDataDir, now }))
+      .then(() => scan({ dataDir, appDataDir, now }))
       .then((res) => {
         const finishedAt = Date.now();
         lastRunAt = finishedAt;

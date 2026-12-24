@@ -483,9 +483,10 @@ test('session-detail: 完整解析 Stats / Composition / Step+Turn Timeline / Ca
     assert.ok(comp.localPrefixTokens > 0);
     assert.equal(comp.localPrefixTokens + comp.hostPrefixTokens, comp.staticPrefixTotalTokens);
     assert.equal(comp.prefixSnapshotSource, 'historical');
-    assert.equal(comp.compactThresholdTokens, 800_000);
-    assert.equal(comp.reservedOutputTokens, 65_536);
-    assert.equal(comp.headroomTokens, 745_000);
+    assert.equal(comp.hostUsedTokens, 55_000);
+    assert.equal(comp.compactThresholdTokens, 0);
+    assert.equal(comp.reservedOutputTokens, 0);
+    assert.equal(comp.headroomTokens, 945_000);
     assert.equal(comp.nativeBreakdown.length, 2);
     assert.equal(comp.segments.some((s) => s.key === 'free' && s.tokens === 945_000), true);
 
@@ -1651,7 +1652,7 @@ test('readSessionDelta / readSessionHistory / readSessionOverviewCard 新 API �
       generations: [
         { idx: 0, modelName: 'Gemini 4 Neon (High)', inputTokens: 60_000, cacheReadTokens: 0, outputTokens: 200, contextMaxTokens: 200_000, stepIndices: [1] },
         { idx: 1, modelName: 'Gemini 4 Neon (High)', inputTokens: 65_000, cacheReadTokens: 0, outputTokens: 300, contextMaxTokens: 200_000, stepIndices: [4] },
-        { idx: 2, modelName: 'Gemini 4 Neon (High)', inputTokens: 20_000, cacheReadTokens: 10_000, outputTokens: 150, contextMaxTokens: 200_000, stepIndices: [6] }
+        { idx: 2, modelName: 'Gemini 4 Neon (High)', inputTokens: 20_000, cacheReadTokens: 10_000, outputTokens: 150, contextUsedTokens: 197_400, contextMaxTokens: 200_000, stepIndices: [6] }
       ],
       steps: [
         { idx: 0, stepType: 14, status: 3, timings: { createdMs: baseTs, completedMs: baseTs + 50 } },
@@ -1740,7 +1741,9 @@ test('readSessionDelta / readSessionHistory / readSessionOverviewCard 新 API �
     assert.equal(card.usedTokens, 30_000);
     assert.equal(card.maxTokens, 200_000);
     assert.equal(card.freeTokens, 170_000);
-    assert.equal(card.fillPct, 15);
+    assert.equal(card.hostUsedTokens, 197_400);
+    assert.equal(card.fillPct, 98.7);
+    assert.equal(Math.round(card.fillPct), 99);
     assert.equal(card.unexpectedDrops, 1); // gen 1 无外部/本地诱因 -> upstream_eviction
     assert.equal(card.counts.tools, 2);
     assert.equal(card.counts.commands, 1);

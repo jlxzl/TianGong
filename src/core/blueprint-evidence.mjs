@@ -28,6 +28,7 @@ import { isSafeConversationId, unwrapJsonString } from './insights-contract.mjs'
 import { checkDatabasePaths, requirePlainPath } from './secret-scan.mjs';
 import { getStateKey, markStateKey, updateStateKey } from './state.mjs';
 import { loadSettings } from './settings.mjs';
+import { gatewayForRoles, gatewayTiers } from './gateway-models.mjs';
 import { captureBlueprintSnapshot, captureReviewDiffAnchors, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
 import {
   buildAcceptedReviewRecord,
@@ -698,11 +699,17 @@ function swarmReceipt(entry, call) {
   if (args?.action !== 'add' || typeof args.name !== 'string' || Array.isArray(args.tasks)) return null;
   const result = swarmCreation(entry, args.name);
   if (result?.name !== args.name || !isSafeConversationId(result.conversation_id)) return null;
-  return { id: digest(result.conversation_id), name: result.name, request: call.callKey };
+  return { id: digest(result.conversation_id), name: result.name, request: call.callKey, ...dispatchTier(args, call.model) };
 }
 
 // AG 同批直接派工可能同用最后一个 spawnStepIndex，不能据此把两个角色归给同一个人。
-function creationReceipt(body, args) {
+function dispatchTier(args, parentModel) {
+  const tier = unwrapJsonString(args.Model ?? args.model ?? 'inherit');
+  if (!gatewayTiers.includes(tier) || (args.model != null && args.Model != null && args.model !== args.Model)) return {};
+  return { tier, parentModel };
+}
+
+function creationReceipt(body, args, parentModel) {
   const match = /^Created the following subagent:\r?\n(\{[\s\S]*?\n\})(?:\r?\nThe subagent will send you a message[^\n]*)?$/.exec(body);
   if (!match) return null;
   try {
@@ -710,7 +717,7 @@ function creationReceipt(body, args) {
     const typeName = String(unwrapJsonString(args.TypeName || args.typeName || '')).toLowerCase();
     const role = String(unwrapJsonString(args.Role || args.role || '')).trim();
     if (!/^[a-z0-9_-]+$/i.test(id) || !role || !typeName) return null;
-    return { id: digest(id), typeName, role };
+    return { id: digest(id), typeName, role, ...dispatchTier(args, parentModel) };
   } catch { return null; }
 }
 
@@ -914,7 +921,7 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
         model, at, passed, patches,
         ...(call.atTruncatedToSecond ? { atTruncatedToSecond: true } : {}),
         ...(name === 'swarm' && passed ? { swarm: swarmReceipt(entry, call) } : {}),
-        ...(name === 'invoke_subagent' && passed ? { created: (() => { const c = creationReceipt(header.body, args); return c ? { ...c, request: call.callKey } : null; })() } : {}),
+        ...(name === 'invoke_subagent' && passed ? { created: (() => { const c = creationReceipt(header.body, args, call.model); return c ? { ...c, request: call.callKey } : null; })() } : {}),
         ...(name === 'send_message' && passed && typeof args.Message === 'string' && args.Message.trim()
           ? { recipient: digest(String(unwrapJsonString(args.Recipient || ''))) } : {}),
         ...(Number.isFinite(readBoardSince) ? { readBoardSince } : {}),
@@ -1673,6 +1680,29 @@ export function inspectOrphanSliceUnclaimed(bp, slice, { appDataDir } = {}) {
   }
 }
 
+// 保留成员的真实模型。只有同一父会话的唯一成功创建回执可以证明请求档位。
+export function verifiedMemberModel(member, members, roles) {
+  if (member.models.length !== 1) return '';
+  const actual = member.models[0];
+  const gateway = gatewayForRoles(roles);
+  if (!gateway) return actual || '';
+  if (!member.parent || !actual || !/^[\w.-]+(?:\/[\w.+-]+)+(?::[\w-]+)?$/.test(actual)) return '';
+  const parent = members.find(m => m.id === digest(member.parent));
+  const matches = (parent?.receipts || []).filter(r => r.passed).map(r => r.created || r.swarm).filter(c => c?.id === member.id);
+  if (matches.length !== 1) return '';
+  const c = matches[0];
+  if (!gatewayTiers.includes(c.tier)) return '';
+  if (c.name) {
+    if (member.name !== c.name || (member.descriptor && (member.descriptor.typeName !== 'worker' || member.descriptor.role !== `Swarm Worker (${c.name})`))) return '';
+  } else if (member.descriptor?.role !== c.role || member.descriptor?.typeName !== c.typeName || member.name !== c.typeName) return '';
+  const ids = gateway.tiers[c.tier];
+  // 未单独映射的 pro 只接受与创建时父会话同一模型的回执，宿主可调整思考强度。
+  if (c.tier === 'inherit' || (c.tier === 'pro' && !ids)) {
+    return c.parentModel && actual.split(':')[0] === c.parentModel.split(':')[0] ? c.tier : '';
+  }
+  return ids?.some(id => id === actual || (!id.includes(':') && id === actual.split(':')[0])) ? c.tier : '';
+}
+
 function resolveMemberIdentityMatcher(members, root, previousRoots = []) {
   const allowedRoots = new Set([root, ...(Array.isArray(previousRoots) ? previousRoots : [])].filter(Boolean));
   const allowedRootHashes = new Set([...allowedRoots].map(r => digest(r)));
@@ -1830,7 +1860,7 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
     // 仅对当前快照（digestId）实际发表过审查结论的成员执行只读与模型核验，避免跨切片受控转修过的旧 reviewer-N 污染无关切片
     if (!verdicts.length) continue;
     if (m.models.length !== 1) continue;
-    const memberModel = String(m.models[0] || '').trim().toLowerCase();
+    const memberModel = verifiedMemberModel(m, members, roles).trim().toLowerCase();
     const isFinalMember = /^final-\d+$/.test(m.name) || verdicts.some(r => /^TG-FINAL(?:\r?\n|$)/m.test(r.report));
     if (isFinalMember) {
       if (!coreModel || memberModel !== coreModel) continue;
@@ -2218,7 +2248,7 @@ export function evaluateSliceEvidence({
     } else {
       addModel(roles.l2Worker);
     }
-    if (m.models.length !== 1 || !expectedModels.has(String(m.models[0] || '').toLowerCase())) {
+    if (m.models.length !== 1 || !expectedModels.has(verifiedMemberModel(m, members, roles).toLowerCase())) {
       issues.push(`切片 ${slice.id} 实施/修复成员 ${displayName(m.name)} 实际模型档位不符`);
     }
     const writeReceipts = m.receipts.filter(r => isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt));
@@ -2379,7 +2409,7 @@ export function evaluateSliceEvidence({
     scopedDigest: digestId,
     authors: [...authors],
     writerTiers: Object.fromEntries(matchedWriters.filter(m => !repairers.has(m.id) && /^[a-f0-9]{64}$/.test(m.id)).map(m => {
-      const model = m.models[0]?.trim().toLowerCase();
+      const model = verifiedMemberModel(m, members, roles).trim().toLowerCase();
       const l1 = model === roles.l1Core?.trim().toLowerCase();
       const l2 = model === roles.l2Worker?.trim().toLowerCase();
       return [m.id, !model || l1 === l2 ? null : l1 ? 'L1' : 'L2'];
@@ -2462,7 +2492,7 @@ export function evaluateBlueprintEvidence({
           retired.receipts.some(r => isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt) && (!r.path || !match(r.path, slice.writeScopes)))) return missing('替补交接证据不符');
       authors.add(retired.id);
     }
-    if (owners.length !== 1 || !owners[0].idle || !expectedModels.size || owners[0].models.length !== 1 || !expectedModels.has(owners[0].models[0])) {
+    if (owners.length !== 1 || !owners[0].idle || !expectedModels.size || owners[0].models.length !== 1 || !expectedModels.has(verifiedMemberModel(owners[0], members, roles))) {
       return missing('实施者身份、档位或收口未确认：' + slice.id);
     }
     const owner = owners[0];
@@ -2484,7 +2514,7 @@ export function evaluateBlueprintEvidence({
       if (matchedRepairMembers.length === 0) return missing('受控审改修复成员状态未确认：' + slice.id);
       for (const rm of matchedRepairMembers) {
         if (!rm.idle) return missing('受控审改修复成员状态未确认：' + slice.id);
-        if (rm.models.length !== 1 || !allowedRepairModels.has(String(rm.models[0] || '').trim().toLowerCase())) {
+        if (rm.models.length !== 1 || !allowedRepairModels.has(verifiedMemberModel(rm, members, roles).trim().toLowerCase())) {
           return missing('受控审改修复成员模型档位不符：' + slice.id);
         }
         const rFiles = rm.receipts.filter(r => isWriteReceipt(r) && atOrAfterFrozen(r, snapshot.frozenAt));
@@ -2700,7 +2730,7 @@ function hasVisualEvidence(members, authors, reports, roles, checkpoint, root, a
   const clearedAt = Math.max(...reports.map(r => r.at));
   for (const observer of members) {
     if (!allowedRoots.has(observer.parent) || !/^visual-\d+$/.test(observer.name) || !observer.idle || authors.has(observer.id) ||
-        reports.some(r => r.id === observer.id) || observer.models.length !== 1 || observer.models[0] !== roles.visualReviewer ||
+        reports.some(r => r.id === observer.id) || observer.models.length !== 1 || verifiedMemberModel(observer, members, roles) !== roles.visualReviewer ||
         observer.tools.some(tool => !readOnly.has(tool))) continue;
     const viewed = observer.receipts.filter(r => r.passed && r.at >= clearedAt && r.name === 'read_file');
     const pass = observer.receipts.filter(r => r.passed && r.name === 'post_message' && r.report.startsWith('TG-VISUAL ' + checkpoint.digest + ' ')).at(-1);

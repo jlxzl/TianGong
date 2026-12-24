@@ -1466,7 +1466,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
         compactionCount <= Number(prevRi.compactionCount || 0)
       );
       if (!alreadyRemindedThisTurn) {
-        const targetResearchModel = formatHostSubagentModelArg(qg?.modelRouting?.researchSubagentModel, { dataDir }) || 'Gemini Helium (High)';
+        const targetResearchModel = qg?.modelRouting?.gateway ? qg.modelRouting.researchSubagentModel : formatHostSubagentModelArg(qg?.modelRouting?.researchSubagentModel, { dataDir }) || 'Gemini Helium (High)';
         const cgHint = detectedCodegraph?.found && !exploreStats.hasCodegraphCall
           ? `；本工作区已有 .codegraph/，跨文件调用链也可先调 codegraph_explore(projectPath="${detectedCodegraph.projectPath}")`
           : '';

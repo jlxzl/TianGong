@@ -132,6 +132,9 @@ function findMatchingDelim(src, openIdx, openCh, closeCh) {
 function extractArgsModelBindings(commentMaskedSrc) {
   const text = String(commentMaskedSrc || '');
   const varMap = new Map();
+  // 网关只认可可静态确认的只读取值。记录标识符位置，排除字符串与注释。
+  const references = new Map();
+  const argsToVerify = new Set();
   let usesArgsModelDirectly = false;
 
   const findAssignedVarBefore = (pos) => {
@@ -151,7 +154,10 @@ function extractArgsModelBindings(commentMaskedSrc) {
     if (isIdentChar(ch) && !/[0-9]/.test(ch)) {
       const start = i;
       while (i < text.length && isIdentChar(text[i])) i += 1;
-      if (text.slice(start, i) !== 'args') continue;
+      const name = text.slice(start, i);
+      if (!references.has(name)) references.set(name, []);
+      references.get(name).push(start);
+      if (name !== 'args') continue;
       let prev = start - 1;
       while (prev >= 0 && /[ \t]/.test(text[prev])) prev -= 1;
       if (prev >= 0 && text[prev] === '.') continue;
@@ -159,6 +165,7 @@ function extractArgsModelBindings(commentMaskedSrc) {
       let p = i;
       while (p < text.length && /\s/.test(text[p])) p += 1;
       if (text[p] === '.') {
+        if (!/^\.\s*(?:get|keys|items|values|copy)\s*\(/.test(text.slice(p))) argsToVerify.add(start);
         p += 1;
         while (p < text.length && /\s/.test(text[p])) p += 1;
         if (text.slice(p, p + 3) === 'get' && !isIdentChar(text[p + 3])) {
@@ -175,7 +182,8 @@ function extractArgsModelBindings(commentMaskedSrc) {
                   const defVal = callArgs.length >= 2 ? unquotePythonString(callArgs[1].text.trim()) : null;
                   const varName = findAssignedVarBefore(start);
                   if (varName) {
-                    varMap.set(varName, { key: keyLit, defaultLiteral: defVal });
+                    varMap.set(varName, { at: start, key: keyLit, defaultLiteral: defVal, exact: callArgs.length <= 2 &&
+                      (callArgs.length === 1 || defVal !== null || callArgs[1].text.trim() === 'None') && /^[ \t]*(?:$|\r?\n|;|#)/.test(text.slice(closeIdx + 1)) });
                   }
                 }
               }
@@ -188,23 +196,28 @@ function extractArgsModelBindings(commentMaskedSrc) {
         const closeIdx = findMatchingDelim(text, p, '[', ']');
         if (closeIdx > p) {
           const keyLit = unquotePythonString(text.slice(p + 1, closeIdx).trim());
+          // 动态键或模型键必须落在已解析的取值位置，不能靠 ] 后的单个符号推断读写。
+          if (keyLit == null || keyLit === 'model' || keyLit === 'Model') argsToVerify.add(start);
           if (keyLit === 'model' || keyLit === 'Model') {
             usesArgsModelDirectly = true;
             const varName = findAssignedVarBefore(start);
             if (varName) {
-              varMap.set(varName, { key: keyLit, defaultLiteral: null });
+              varMap.set(varName, { at: start, key: keyLit, defaultLiteral: null, exact: /^[ \t]*(?:$|\r?\n|;|#)/.test(text.slice(closeIdx + 1)) });
             }
           }
           i = closeIdx + 1;
           continue;
         }
+      } else {
+        argsToVerify.add(start);
       }
       continue;
     }
     i += 1;
   }
 
-  return { varMap, usesArgsModelDirectly };
+  for (const binding of varMap.values()) if (binding.exact) argsToVerify.delete(binding.at);
+  return { varMap, usesArgsModelDirectly, argsToVerify, references };
 }
 
 function splitTopLevelArgs(src, openIdx, closeIdx) {
@@ -253,7 +266,8 @@ export function scanWorkflowScript(src) {
   const rawText = String(src || '');
   // 注释等长替换为空格：严格保持字符偏移对齐，同时根除行尾 # 注释绕过字面量解析与尾随逗号误判
   const text = maskPythonComments(rawText);
-  const { varMap, usesArgsModelDirectly } = extractArgsModelBindings(text);
+  const { varMap, usesArgsModelDirectly, argsToVerify, references } = extractArgsModelBindings(text);
+  const modelPositions = new Set();
   const agentCalls = [];
   const runCommandCalls = [];
 
@@ -314,6 +328,8 @@ export function scanWorkflowScript(src) {
           const valOffset = arg.start + kw[1].length + 'model'.length + kw[2].length + 1 + kw[3].length;
           const rawVal = kw[4].trim();
           const valEnd = valOffset + rawVal.length;
+          modelPositions.add(arg.start + kw[1].length);
+          modelPositions.add(valOffset);
           const literal = unquotePythonString(rawVal);
           const isNone = rawVal === 'None';
           const directArgsMatch = /\bargs\s*(?:\.\s*get\s*\(\s*(['"])(model|Model)\1(?:\s*,\s*([^,)]+))?|\[\s*(['"])(model|Model)\4\s*\])/.exec(rawVal);
@@ -337,12 +353,14 @@ export function scanWorkflowScript(src) {
             literal,
             isNone,
             readsArgs,
+            exactBinding: Boolean((varBinding?.exact && varBinding.at < identStart) || /^args\s*(?:\.\s*get\s*\(\s*(['"])(?:model|Model)\1\s*(?:,\s*(?:None|(['"])[\w./:-]*\2)\s*)?\)|\[\s*(['"])(?:model|Model)\3\s*\])$/.test(rawVal)),
             argKey,
             defaultLiteral
           };
           break;
         }
 
+        if (modelArg?.exactBinding && /^args\s*\[/.test(modelArg.rawVal)) argsToVerify.delete(modelArg.valStart);
         agentCalls.push({
           line,
           openIdx,
@@ -352,6 +370,10 @@ export function scanWorkflowScript(src) {
           modelArg
         });
       } else if (ident === 'call_tool' && parsedArgs.length >= 1) {
+        for (const arg of parsedArgs) {
+          const keyword = /^(\s*)args\s*=(?!=)/.exec(arg.text);
+          if (keyword) argsToVerify.delete(arg.start + keyword[1].length);
+        }
         let firstTool = unquotePythonString(parsedArgs[0].text.trim());
         let cmdArgCandidates = parsedArgs.slice(1);
         if (!firstTool) {
@@ -389,6 +411,14 @@ export function scanWorkflowScript(src) {
     i += 1;
   }
 
+  // 仅允许模型变量的一次简单赋值和 agent 的 model 参数。循环、解构或形参同名均不能证明来源。
+  for (const { modelArg } of agentCalls) {
+    if (!modelArg?.readsArgs) continue;
+    const name = modelArg.rawVal;
+    const binding = varMap.get(name);
+    modelArg.exactBinding &&= !argsToVerify.size && (!binding || references.get(name).every(pos =>
+      modelPositions.has(pos) || (pos < binding.at && /^\s*=\s*$/.test(text.slice(pos + name.length, binding.at)))));
+  }
   return {
     agentCalls,
     runCommandCalls,
@@ -547,10 +577,22 @@ export function evaluateWorkflowGuard(payload, args, ctx) {
     qg.modelRouting.overrideSubagentFlash || qg.modelRouting.enforceResearchSubagentFlash
   );
   const rawWorkflowTarget = qg.modelRouting.workflowModel || qg.modelRouting.researchSubagentModel;
-  const targetModel = isValidSubagentTargetModel(rawWorkflowTarget, { dataDir })
+  if (qg.modelRouting.gateway) {
+    const { model, Model } = parsedArgs.obj;
+    if ((isExternalScript && !externalScriptReadable) || (model != null && Model != null && model !== Model) ||
+        (rawArgsModel && scan.argsModelKeys.some(key => parsedArgs.obj[key] !== rawArgsModel)) || scan.agentCalls.some(({ modelArg: ma }) =>
+      ma && !ma.isNone && ma.literal === null && !ma.exactBinding)) {
+      return { decision: 'deny', reason: '网关无法确认工作流模型，请统一使用 Args.model 或直接填写宿主档位。' };
+    }
+    const values = [model, Model, ...scan.agentCalls.flatMap(c => [c.modelArg?.literal, c.modelArg?.defaultLiteral])];
+    if (values.some(v => v && !['inherit', 'flash', 'flash_lite', 'pro'].includes(v))) {
+      return { decision: 'deny', reason: '网关工作流请使用宿主档位 inherit、flash、flash_lite、pro。' };
+    }
+  }
+  const targetModel = qg.modelRouting.gateway ? rawWorkflowTarget : isValidSubagentTargetModel(rawWorkflowTarget, { dataDir })
     ? normalizeModelId(rawWorkflowTarget)
     : '';
-  const hostTargetArg = targetModel ? formatHostSubagentModelArg(targetModel, { dataDir }) : '';
+  const hostTargetArg = qg.modelRouting.gateway ? targetModel : targetModel ? formatHostSubagentModelArg(targetModel, { dataDir }) : '';
 
   if (!routingEnabled || !hostTargetArg) {
     const effective = rawArgsModel || scan.agentCalls.find((c) => c.modelArg?.literal)?.modelArg?.literal || '';
@@ -567,7 +609,7 @@ export function evaluateWorkflowGuard(payload, args, ctx) {
     (rawArgsModel && shouldRewriteModelValue(rawArgsModel)) ||
     (!rawArgsModel && scan.usesArgsModel)
   );
-  if (argsNeedsRewrite && !isSameNormalizedModel(rawArgsModel, targetModel)) {
+  if (argsNeedsRewrite && !(qg.modelRouting.gateway ? rawArgsModel === targetModel : isSameNormalizedModel(rawArgsModel, targetModel))) {
     const nextArgsObj = { ...parsedArgs.obj };
     const targetKeys = scan.argsModelKeys.length > 0 ? scan.argsModelKeys : [argsModelKey];
     for (const k of targetKeys) {
@@ -606,6 +648,11 @@ export function evaluateWorkflowGuard(payload, args, ctx) {
         });
         if (targetIsLightweight) lightweightCallCount += 1;
       }
+      continue;
+    }
+    if (qg.modelRouting.gateway && ma.literal === targetModel) {
+      effectiveModel ||= targetModel;
+      if (targetIsLightweight) lightweightCallCount += 1;
       continue;
     }
     if (ma.isNone || (ma.literal !== null && shouldRewriteModelValue(ma.literal))) {

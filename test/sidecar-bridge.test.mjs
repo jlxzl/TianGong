@@ -1474,10 +1474,13 @@ test('cdp-bridge panel.* RPC 全量闭环：配置持久化、清空失败防谎
     assert.equal(stateMsg.result.cacheStats.version, 1);
     assert.equal(stateMsg.result.cacheStats.summary24h.calls, 0);
     assert.equal(stateMsg.result.events.length, 1);
-    assert.equal(stateMsg.result.quota.available, true);
-    assert.equal(stateMsg.result.quota.fiveHour.remainingPct, 62);
-    assert.equal(stateMsg.result.quotaHistory.available, true);
-    assert.ok(stateMsg.result.quotaHistory.cycles.length >= 1);
+    assert.equal(stateMsg.result.quota.available, false);
+    const sampled = await invokeRpc('p-state-sampled', 'panel.getState', {});
+    assert.equal(sampled.ok, true);
+    assert.equal(sampled.result.quota.available, true);
+    assert.equal(sampled.result.quota.fiveHour.remainingPct, 62);
+    assert.equal(sampled.result.quotaHistory.available, true);
+    assert.ok(sampled.result.quotaHistory.cycles.length >= 1);
     assert.equal(stateMsg.result.pricingInfo.status, 'snapshot');
     assert.ok(stateMsg.result.pricingInfo.rateCount >= 7);
     assert.deepEqual(quotaRefreshCalls, [false]);

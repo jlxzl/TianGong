@@ -1219,6 +1219,9 @@ test('Phase 2 增强：Stats 未定价/TPS/TimingStrip/工具来源排序 与 Co
           { name: 'zeta_tool', source: '内置', count: 8, errorCount: 0, estimatedTokens: 1200, sampleArgKeys: ['cmd'] },
           { name: 'beta_plugin', source: '插件:tg-ext', count: 4, errorCount: 0, estimatedTokens: 2000, sampleArgKeys: ['mode'] }
         ];
+        fx.composition.contextMaxTokens = 144000;
+        fx.composition.hostUsedTokens = 142124;
+        fx.composition.providerInputTokens = 100000;
         fx.composition.compactThresholdTokens = 800000;
         fx.composition.reservedOutputTokens = 65536;
         fx.composition.headroomTokens = 700000;
@@ -1286,10 +1289,13 @@ test('Phase 2 增强：Stats 未定价/TPS/TimingStrip/工具来源排序 与 Co
   container.querySelector('[data-tool-sort="name"]').click();
   assert.deepEqual(getToolOrder(), ['alpha_tool', 'beta_plugin', 'zeta_tool']);
 
-  // 4. 构成条压缩预留线、斜线预留区、历史快照徽章与前缀文件预览按钮
-  assert.ok(container.querySelector('.tg-ctx-compact-badge')?.textContent.includes('距自动压缩余量'));
-  assert.ok(container.querySelector('.tg-ctx-reserved-hatch'));
-  assert.ok(container.querySelector('.tg-ctx-compact-line'));
+  // 4. 宿主预算不再附加估算预留或压缩线，历史快照与前缀预览保留。
+  assert.match(container.querySelector('.tg-ctx-comp-pct').textContent, /98\.7% 宿主估算占比/);
+  assert.match(container.textContent, /宿主输入预算剩余 1,?876 tok/);
+  assert.match(container.textContent, /供应商输入 100,?000 tok/);
+  assert.ok(!container.querySelector('.tg-ctx-compact-badge'));
+  assert.ok(!container.querySelector('.tg-ctx-reserved-hatch'));
+  assert.ok(!container.querySelector('.tg-ctx-compact-line'));
   assert.ok(container.textContent.includes('历史快照'));
 
   const prefixToggleBtn = container.querySelectorAll('.tg-ctx-details-toggle').find((b) => b.textContent.includes('本机前缀文件明细'));

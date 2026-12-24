@@ -1687,11 +1687,12 @@
       ? Number(state.clientSettings.readyTimeoutSec) + 10
       : 40) * 1000;
     const longWaitMs = Math.max(60000, startWaitMs);
+    const statisticsRequest = method === 'insights.overview' || (method === 'panel.getState' && params?.refreshQuota === true);
     const waitMs = Number.isFinite(timeoutMs) && timeoutMs > 0
       ? timeoutMs
       : (method === 'servers.start'
         ? startWaitMs
-        : (method === 'servers.startGroup' || method === 'servers.killPortOwner' ? longWaitMs : 15000));
+        : (method === 'servers.startGroup' || method === 'servers.killPortOwner' ? longWaitMs : (statisticsRequest ? 305000 : 15000)));
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
