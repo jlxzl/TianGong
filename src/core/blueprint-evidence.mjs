@@ -1696,11 +1696,8 @@ export function verifiedMemberModel(member, members, roles) {
     if (member.name !== c.name || (member.descriptor && (member.descriptor.typeName !== 'worker' || member.descriptor.role !== `Swarm Worker (${c.name})`))) return '';
   } else if (member.descriptor?.role !== c.role || member.descriptor?.typeName !== c.typeName || member.name !== c.typeName) return '';
   const ids = gateway.tiers[c.tier];
-  // 未单独映射的 pro 只接受与创建时父会话同一模型的回执，宿主可调整思考强度。
-  if (c.tier === 'inherit' || (c.tier === 'pro' && !ids)) {
-    return c.parentModel && actual.split(':')[0] === c.parentModel.split(':')[0] ? c.tier : '';
-  }
-  return ids?.some(id => id === actual || (!id.includes(':') && id === actual.split(':')[0])) ? c.tier : '';
+  // 只认完整 ID。未映射、候选不唯一或仅强度不同，均不能证明选中的模型实际执行过。
+  return ids?.length === 1 && ids[0] === actual ? c.tier : '';
 }
 
 function resolveMemberIdentityMatcher(members, root, previousRoots = []) {

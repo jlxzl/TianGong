@@ -484,7 +484,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.11.0';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.11.1';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -653,8 +653,9 @@ export function mountTianGongPanel(
   }
 
 let currentSettings: any = null;
+let catalogRequest = 0;
 let currentCatalog: {
-  gateway?: { defaultId: string; available: ModelCatalogItem[]; stale?: boolean; failed?: boolean };
+  gateway?: { defaultId: string; bound: string[]; desktop: string[] | null; stale?: boolean; failed?: boolean };
   models: ModelCatalogItem[];
   effortLabels: Record<string, string>;
   source?: string;
@@ -1007,6 +1008,10 @@ function applyTheme(theme: 'light' | 'dark') {
 }
 
 function splitModelId(fullId: string): { baseId: string; effort: string } {
+  if (currentCatalog.gateway) {
+    const [baseId, effort = ''] = (fullId || '').split(':');
+    return { baseId, effort };
+  }
   const m = String(fullId || '').match(/^(.*)-(low|medium|high|xhigh)$/);
   if (m) return { baseId: m[1], effort: m[2] };
   return { baseId: fullId || 'gemini-helium', effort: 'high' };
@@ -1031,25 +1036,59 @@ function getSubagentModelOptions(selectedBaseId: string): ModelCatalogItem[] {
   }];
 }
 
-function renderSubagentTargetControls(rawModelId: string) {
-  const modelSel = shadowRoot.getElementById('research-model') as HTMLSelectElement | null;
-  const effortSel = shadowRoot.getElementById('research-model-effort') as HTMLSelectElement | null;
-  if (!modelSel || !effortSel) return;
-  const { baseId, effort } = splitModelId(rawModelId || 'gemini-helium-high');
-  const candidates = getSubagentModelOptions(baseId);
-  modelSel.textContent = '';
+function addModelOption(select: HTMLSelectElement, value: string, label: string, disabled = false) {
+  const option = document.createElement('option');
+  option.value = value;
+  option.textContent = label;
+  option.disabled = disabled;
+  select.appendChild(option);
+}
+
+function populateModels(select: HTMLSelectElement, id: string, candidates: ModelCatalogItem[]) {
+  select.textContent = '';
+  const exists = candidates.some(m => m.id === id);
+  if (currentCatalog.gateway && !exists) addModelOption(select, id, id ? `${id}（目录未列出）` : '请选择模型', true);
   for (const m of candidates) {
-    const opt = document.createElement('option');
-    opt.value = m.id;
-    opt.textContent = m.label;
-    modelSel.appendChild(opt);
+    const duplicate = candidates.some(other => other.id !== m.id && other.label === m.label);
+    addModelOption(select, m.id, duplicate ? `${m.label} · ${m.id}` : m.label);
   }
-  if (candidates.some((m) => m.id === baseId)) {
-    modelSel.value = baseId;
-  } else if (candidates.length > 0) {
-    modelSel.value = candidates[0].id;
+  select.value = exists || currentCatalog.gateway ? id : candidates[0]?.id || '';
+}
+
+// 同模式刷新保留尚未保存的表单，切换连接时只读取新模式对应的选择。
+function applyCatalogRefresh(res: any) {
+  const cat = res?.catalog || res;
+  if (!Array.isArray(cat?.models)) throw new Error('模型目录格式异常');
+  const sameMode = Boolean(cat.gateway) === Boolean(currentCatalog.gateway);
+  const guard = res.settings?.modules?.quotaGuard;
+  const routing = sameMode ? collectPatchFromForm().modules.quotaGuard.modelRouting
+    : cat.gateway ? guard?.gatewayRouting : guard?.modelRouting;
+  if (!routing) throw new Error('连接模式已变更，请重新加载设置');
+  currentCatalog = cat;
+  renderModelCatalogMeta();
+  renderModelControls(routing);
+  return cat;
+}
+
+function renderModelControls(routing: any) {
+  renderRolesList(routing.roles);
+  const workflow = $('workflow-target-card');
+  workflow.toggleAttribute('hidden', !currentCatalog.gateway);
+  for (const key of currentCatalog.gateway ? ['research', 'workflow'] : ['research']) {
+    const model = $(`${key}-model`) as HTMLSelectElement;
+    const intensity = $(`${key}-model-effort`) as HTMLSelectElement;
+    const { baseId, effort } = splitModelId(key === 'research' ? routing.researchSubagentModel : routing.workflowModel);
+    const candidates = getSubagentModelOptions(baseId);
+    populateModels(model, baseId, candidates);
+    populateEffortOptions(intensity, model.value, effort, candidates);
   }
-  populateEffortOptions(effortSel, modelSel.value, effort, candidates);
+  if (currentSettingsSearch) applySettingsSearchFilter(currentSettingsSearch);
+}
+
+function selectedModel(base: string, effort: string) {
+  if (!base) return '';
+  if (currentCatalog.gateway) return effort ? `${base}:${effort}` : base;
+  return effort ? `${base}-${effort}` : '';
 }
 
 function sanitizeAccountEmailPrivacy(raw: unknown): 'auto' | 'mask' | 'show' {
@@ -1294,8 +1333,29 @@ function populateEffortOptions(
   effortSelect: HTMLSelectElement,
   baseId: string,
   selectedEffort: string,
-  catalogModels: ModelCatalogItem[] = currentCatalog.models
+  catalogModels: ModelCatalogItem[] = currentCatalog.models,
+  changedModel = false
 ) {
+  const gateway = currentCatalog.gateway;
+  if (gateway) {
+    effortSelect.textContent = '';
+    const model = catalogModels.find(m => m.id === baseId);
+    const efforts = model?.efforts.length ? model.efforts : model ? [''] : [];
+    if (!changedModel && !efforts.includes(selectedEffort)) {
+      addModelOption(effortSelect, selectedEffort, baseId ? `${selectedEffort || '未指定'}（目录未列出）` : '请先选模型', true);
+    }
+    for (const effort of efforts) {
+      const id = selectedModel(baseId, effort);
+      const label = currentCatalog.effortLabels[effort] || effort || '无强度参数';
+      const state = gateway.bound.includes(id) ? '' : ' · 未绑定';
+      const desktop = gateway.desktop && !gateway.desktop.includes(id) ? ' · 桌面未列出' : '';
+      addModelOption(effortSelect, effort, label + state + desktop);
+    }
+    const bound = efforts.find(e => gateway.bound.includes(selectedModel(baseId, e)));
+    effortSelect.value = changedModel ? bound ?? (efforts.includes(selectedEffort) ? selectedEffort : efforts[0] || '') : selectedEffort;
+    effortSelect.disabled = !efforts.length || (efforts.length === 1 && !efforts[0] && !effortSelect.value);
+    return;
+  }
   const sourceModels = Array.isArray(catalogModels) && catalogModels.length > 0
     ? catalogModels
     : currentCatalog.models;
@@ -1312,7 +1372,7 @@ function populateEffortOptions(
     ? selectedEffort
     : (efforts.includes('high') ? 'high' : efforts[efforts.length - 1]);
   effortSelect.value = nextEffort;
-  effortSelect.disabled = nextEffort === 'host';
+  effortSelect.disabled = false;
 }
 
 function renderRolesList(roles: Record<string, string>) {
@@ -1348,15 +1408,7 @@ function renderRolesList(roles: Record<string, string>) {
     const modelSelect = document.createElement('select');
     modelSelect.id = modelId;
     modelSelect.name = `roles.${def.key}.model`;
-    for (const m of currentCatalog.models) {
-      const opt = document.createElement('option');
-      opt.value = m.id;
-      opt.textContent = m.label;
-      modelSelect.appendChild(opt);
-    }
-    if (currentCatalog.models.some((m) => m.id === baseId)) {
-      modelSelect.value = baseId;
-    }
+    populateModels(modelSelect, baseId, currentCatalog.models);
     modelWrap.append(modelLabel, modelSelect);
 
     const effortWrap = document.createElement('div');
@@ -1372,7 +1424,7 @@ function renderRolesList(roles: Record<string, string>) {
 
     modelSelect.addEventListener('change', (ev) => {
       ev.stopPropagation();
-      populateEffortOptions(effortSelect, modelSelect.value, effortSelect.value);
+      populateEffortOptions(effortSelect, modelSelect.value, effortSelect.value, currentCatalog.models, true);
       scheduleSave(0);
     });
     effortSelect.addEventListener('change', (ev) => {
@@ -1956,9 +2008,9 @@ function renderModelCatalogMeta() {
     : (typeof currentCatalog.fetchedAt === 'string' ? Date.parse(currentCatalog.fetchedAt) : 0);
   const timeText = fetchedMs > 0 ? ` · 同步 ${formatTime(fetchedMs)}` : '';
   if (currentCatalog.gateway) {
-    const { available, defaultId, stale } = currentCatalog.gateway;
-    const names = available.map(m => `${m.label}（${m.id} · ${m.efforts.join('/') || '默认'}）`).join('、');
-    metaEl.textContent = `${srcKey === 'magpie' ? 'Magpie' : '宿主网关'}${stale ? '（刷新失败，显示上次成功的目录）' : ''}${timeText} · 默认 ${defaultId || '由宿主指定'}。主会话可选模型：${names || '目录暂不可用，可点击刷新'}。派工仅传宿主档位，模型和思考强度由网关映射。`;
+    const { bound, desktop, stale, failed } = currentCatalog.gateway;
+    const status = stale ? '刷新失败，显示上次成功的目录' : failed ? '目录不可用，请刷新重试' : `${count} 个模型`;
+    metaEl.textContent = `${srcKey === 'magpie' ? 'Magpie' : '本机网关'} · ${status}${timeText}。派工已绑定 ${bound.join('、') || '0 项'}。未绑定的选择会保存并暂停对应派工，请在 Magpie 绑定相同模型和强度后刷新。${desktop ? '桌面未列出表示当前桌面格式目录缺少该强度。' : '未取得桌面目录，无法核对强度。'}`;
     return;
   }
   metaEl.textContent = `目录来源：${srcLabel}（${count} 项）${timeText}`;
@@ -2101,7 +2153,7 @@ function applySettingsSearchFilter(rawQuery: string) {
     if (emptyBox) emptyBox.setAttribute('hidden', '');
     for (const g of groups) {
       for (const el of Array.from(g.querySelectorAll('fieldset, .field-row, .role-item, .field-col, .about-row, .module-banner, .settings-subbar')) as HTMLElement[]) {
-        el.removeAttribute('hidden');
+        el.toggleAttribute('hidden', el.id === 'workflow-target-card' && !currentCatalog.gateway);
       }
     }
     syncDisabledAreasFromForm();
@@ -2151,7 +2203,8 @@ function applySettingsSearchFilter(rawQuery: string) {
         fsMatched = fsMatched || getFieldSearchText(fs).includes(qLower);
       } else {
         for (const item of leafItems) {
-          const itemHit = legendHit || getFieldSearchText(item).includes(qLower);
+          const applicable = item.id !== 'workflow-target-card' || Boolean(currentCatalog.gateway);
+          const itemHit = applicable && (legendHit || getFieldSearchText(item).includes(qLower));
           item.toggleAttribute('hidden', !itemHit);
           if (itemHit) {
             fsMatched = true;
@@ -2271,7 +2324,7 @@ function renderSettings(settings: any) {
     ($('large-ctx-k') as HTMLInputElement).value = String(Math.round(qg.cacheProtection.largeCtxSwitchThresholdTokens / 1000));
     ($('large-ctx-action') as HTMLSelectElement).value = qg.cacheProtection.largeCtxSwitchAction;
 
-    renderRolesList(qg.modelRouting.roles);
+    renderModelControls(currentCatalog.gateway ? qg.gatewayRouting || qg.modelRouting : qg.nativeRouting || qg.modelRouting);
 
     ($('req-explicit-model') as HTMLInputElement).checked = Boolean(qg.modelRouting.requireExplicitSwarmModel);
     ($('autofill-role-model') as HTMLInputElement).checked = Boolean(qg.modelRouting.autoFillModelByRoleName);
@@ -2281,7 +2334,7 @@ function renderSettings(settings: any) {
     if (overrideFlashEl) {
       overrideFlashEl.checked = qg.modelRouting.overrideSubagentFlash !== false;
     }
-    renderSubagentTargetControls(qg.modelRouting.researchSubagentModel || 'gemini-helium-high');
+
 
     const lv = qg.liveVerification || {};
     ($('live-verify-enabled') as HTMLInputElement).checked = lv.enabled !== false;
@@ -2658,7 +2711,7 @@ function collectPatchFromForm() {
   for (const def of ROLE_DEFS) {
     const m = (shadowRoot.getElementById(`role-model-${def.key}`) as HTMLSelectElement | null)?.value;
     const e = (shadowRoot.getElementById(`role-effort-${def.key}`) as HTMLSelectElement | null)?.value;
-    if (m && e) roles[def.key] = e === 'host' ? m : `${m}-${e}`;
+    if (m && (e || currentCatalog.gateway)) roles[def.key] = selectedModel(m, e || '');
   }
 
   return {
@@ -2703,7 +2756,7 @@ function collectPatchFromForm() {
           largeCtxSwitchAction: val('large-ctx-action')
         },
         modelRouting: {
-          ...(currentCatalog.gateway ? { gateway: true } : {}),
+          ...(currentCatalog.gateway ? { gateway: true, workflowModel: selectedModel(val('workflow-model'), val('workflow-model-effort')) } : {}),
           requireExplicitSwarmModel: checked('req-explicit-model'),
           autoFillModelByRoleName: checked('autofill-role-model'),
           enforceMonitorModel: checked('enforce-monitor'),
@@ -2712,7 +2765,7 @@ function collectPatchFromForm() {
           researchSubagentModel: (() => {
             const base = val('research-model');
             const eff = val('research-model-effort');
-            if (base && eff) return eff === 'host' ? base : `${base}-${eff}`;
+            if (currentCatalog.gateway || (base && eff)) return selectedModel(base, eff);
             return curQg?.modelRouting?.researchSubagentModel || 'gemini-helium-high';
           })(),
           roles
@@ -3229,16 +3282,14 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
     hostHideEmailFromBackend = Boolean(sc.hostPrivacy.hideAccountEmail);
   }
   if (sc.catalog) {
+    const request = ++catalogRequest;
     currentCatalog = sc.catalog;
     renderModelCatalogMeta();
     if (currentCatalog.gateway && !currentCatalog.fetchedAt && !currentCatalog.gateway.failed) {
-      const initial = currentCatalog;
       void options.callHost('panel.refreshModelCatalog', {}).then((res: any) => {
-        if (disposed || currentCatalog !== initial || !res?.catalog?.gateway) return;
-        currentCatalog = res.catalog;
-        renderModelCatalogMeta();
+        if (!disposed && request === catalogRequest) applyCatalogRefresh(res);
       }).catch(() => {
-        if (!disposed && currentCatalog === initial) setStatus('网关目录暂不可用，可手动刷新', true);
+        if (!disposed && request === catalogRequest) setStatus('网关目录暂不可用，可手动刷新', true);
       });
     }
   }
@@ -3920,20 +3971,15 @@ $('global-enabled').addEventListener('change', () => {
   scheduleSave(0);
 });
 bindSettingsFormEvents($('settings-form'));
-const researchModelEl = shadowRoot.getElementById('research-model') as HTMLSelectElement | null;
-const researchEffortEl = shadowRoot.getElementById('research-model-effort') as HTMLSelectElement | null;
-if (researchModelEl && researchEffortEl) {
-  researchModelEl.addEventListener('change', (ev) => {
+for (const key of ['research', 'workflow']) {
+  const model = $(`${key}-model`) as HTMLSelectElement;
+  const effort = $(`${key}-model-effort`) as HTMLSelectElement;
+  model.addEventListener('change', (ev) => {
     ev.stopPropagation();
-    populateEffortOptions(
-      researchEffortEl,
-      researchModelEl.value,
-      researchEffortEl.value,
-      getSubagentModelOptions(researchModelEl.value)
-    );
+    populateEffortOptions(effort, model.value, effort.value, getSubagentModelOptions(model.value), true);
     scheduleSave(0);
   });
-  researchEffortEl.addEventListener('change', (ev) => {
+  effort.addEventListener('change', (ev) => {
     ev.stopPropagation();
     scheduleSave(0);
   });
@@ -6139,30 +6185,19 @@ shadowRoot.getElementById('btn-refresh-model-catalog')?.addEventListener('click'
     btn.disabled = true;
     btn.setAttribute('aria-busy', 'true');
   }
-  const initialCatalog = currentCatalog;
+  const request = ++catalogRequest;
   setStatus('正在刷新模型目录…');
   try {
     const res: any = await options.callHost('panel.refreshModelCatalog', {});
-    if (disposed || currentCatalog !== initialCatalog) return;
-    const cat = res?.catalog || res;
-    if (cat && Array.isArray(cat.models)) {
-      const sameMode = Boolean(cat.gateway) === Boolean(initialCatalog.gateway);
-      const routing = sameMode ? collectPatchFromForm().modules.quotaGuard.modelRouting : res.settings?.modules?.quotaGuard?.modelRouting;
-      if (!sameMode && !routing) throw new Error('连接模式已变更，请重新加载设置');
-      currentCatalog = cat;
-      renderModelCatalogMeta();
-      if (routing) {
-        renderRolesList(routing.roles);
-        renderSubagentTargetControls(routing.researchSubagentModel);
-      }
-    }
+    if (disposed || request !== catalogRequest) return;
+    const cat = applyCatalogRefresh(res);
     if (cat?.gateway?.stale) {
       setStatus('模型目录刷新失败，已保留上次成功的目录', true);
-    } else if (!cat?.models?.length || (cat.gateway && !cat.gateway.available?.length)) {
+    } else if (!cat?.models?.length || cat.gateway?.failed) {
       setStatus('未取得主会话目录，可稍后重试', true);
     } else setStatus('已刷新模型目录');
   } catch (err: any) {
-    if (!disposed) {
+    if (!disposed && request === catalogRequest) {
       setStatus(`刷新模型目录失败：${err?.message || '请重试'}`, true);
     }
   } finally {

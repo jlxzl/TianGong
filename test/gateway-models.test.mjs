@@ -6,8 +6,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createFixtureEnv } from './helpers/hooks-fixture.mjs';
-import { readGateway, parseMagpieModels, gatewayCatalog } from '../src/core/gateway-models.mjs';
+import { readGateway, parseMagpieModels, gatewayCatalog, gatewayForRoles } from '../src/core/gateway-models.mjs';
 import { loadSettings, saveSettings } from '../src/core/settings.mjs';
+import { resolveEffectivePolicy, getRepoPolicyPath, savePrivatePolicyOverlay } from '../src/core/project-policy.mjs';
+import { readEvents } from '../src/core/events.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { verifiedMemberModel } from '../src/core/blueprint-evidence.mjs';
 
@@ -22,7 +24,9 @@ function fixture(t) {
     defaultModelId: 'cloud/core', tiers: { flash: ['cloud/fast:max'], flashLite: ['cloud/lite', 'https://invalid'] }
   } }));
   configure(true);
-  const hook = (name, args) => dispatchHookEvent('PreToolUse', { conversationId: 'test-gateway', lastUserInput: '检查', toolCall: { name, args } }, env);
+  const hook = (name, args, workspaceRoot) => dispatchHookEvent('PreToolUse', {
+    conversationId: 'test-gateway', workspaceRoot, lastUserInput: '检查', toolCall: { name, args }
+  }, env);
   return { env, hook, configure, file };
 }
 
@@ -31,25 +35,81 @@ test('网关目录仅保留有效模型，派工与原生角色配置独立保�
   assert.deepEqual(parseMagpieModels('  cloud/core  核心模型  low/high/max\ncloud/test  https://invalid\nother  invalid'), [
     { id: 'cloud/core', label: '核心模型', efforts: ['low', 'high', 'max'] }
   ]);
-  assert.deepEqual(readGateway().tiers.flash_lite, ['cloud/lite']);
-  assert.deepEqual(gatewayCatalog(readGateway()).models.map(m => m.id), ['pro', 'flash', 'flash_lite', 'inherit']);
+  assert.deepEqual(readGateway().tiers.flash_lite, []);
+  const catalog = gatewayCatalog(readGateway());
+  assert.deepEqual(catalog.models.map(m => m.id), ['cloud/core', 'cloud/fast']);
+  assert.deepEqual(catalog.gateway.bound, ['cloud/fast:max']);
+  assert.equal(catalog.effortLabels.xhigh, 'Extra');
   const qg = () => loadSettings(env).modules.quotaGuard;
   const native = qg().nativeRouting;
-  assert.equal(qg().modelRouting.roles.l1Core, 'pro');
+  assert.equal(qg().gatewayRouting.roles.l1Core, '');
+  assert.equal(qg().gatewayRouting.roles.monitor, 'cloud/fast:max');
   const save = patch => saveSettings({ modules: { quotaGuard: { modelRouting: { gateway: true, ...patch } } } }, env);
-  save({ roles: { l1Core: 'inherit', monitor: 'cloud/test' } });
-  save({ workflowModel: 'flash_lite' });
-  assert.equal(qg().modelRouting.roles.l1Core, 'inherit');
+  save({ roles: { l1Core: 'cloud/core:high', monitor: 'cloud/fast:max' } });
+  save({ workflowModel: 'cloud/fast:low' });
+  assert.equal(qg().gatewayRouting.roles.l1Core, 'cloud/core:high');
   assert.equal(qg().modelRouting.roles.monitor, 'flash');
   saveSettings(loadSettings(env), { ...env, replace: true });
   configure(false);
   assert.deepEqual(qg().modelRouting, native);
   configure(true);
-  assert.equal(qg().modelRouting.workflowModel, 'flash_lite');
+  assert.equal(qg().gatewayRouting.workflowModel, 'cloud/fast:low');
+  assert.equal(qg().gatewayRouting.roles.l1Core, 'cloud/core:high');
+  assert.equal(qg().modelRouting.workflowModel, '未绑定');
   writeFileSync(file, '{');
   assert.equal(readGateway(), null);
   assert.deepEqual(qg().modelRouting, native);
 });
+
+test('旧工作流迁移和显式留空经反复保存仍暂停派工，项目策略保留网关绑定', t => {
+  const { env, hook } = fixture(t);
+  assert.equal(loadSettings(env).modules.quotaGuard.gatewayRouting.workflowModel, 'cloud/fast:max');
+  mkdirSync(join(env.root, '.tiangong'), { recursive: true });
+  writeFileSync(getRepoPolicyPath(env.root), JSON.stringify({ version: 1, profile: 'light_mode' }));
+  for (const workflowModel of ['inherit', '']) {
+    saveSettings({ modules: { quotaGuard: { modelRouting: { gateway: true, workflowModel, researchSubagentModel: 'cloud/fast:max' } } } }, env);
+    saveSettings(loadSettings(env), { ...env, replace: true });
+    const merged = resolveEffectivePolicy(loadSettings(env), env.root, env);
+    assert.ok(merged.hasRepoConfig);
+    const guard = merged.settings.modules.quotaGuard;
+    assert.equal(guard.gatewayRouting.workflowModel, '');
+    assert.equal(guard.modelRouting.workflowModel, '未绑定');
+    assert.equal(guard.modelRouting.researchSubagentModel, 'flash');
+    assert.deepEqual(gatewayForRoles(guard.modelRouting.roles), readGateway());
+    assert.equal(hook('run_workflow', { Script: 'agent("check")' }, env.root).decision, 'deny');
+  }
+  assert.equal(readEvents({ ...env, rule: 'gateway_model_unbound' }).length, 2);
+});
+
+for (const source of ['本机私有', '仓库共享']) {
+  test(`浏览器派工在${source}策略下保留网关档位，强度失去绑定时拒绝派工`, t => {
+    const { env, hook, file, configure } = fixture(t);
+    const profile = 'heavy_engineering';
+    if (source === '本机私有') {
+      savePrivatePolicyOverlay(env.root, { profile, overrides: {} }, env);
+    } else {
+      mkdirSync(join(env.root, '.tiangong'), { recursive: true });
+      writeFileSync(getRepoPolicyPath(env.root), JSON.stringify({ version: 1, profile }));
+    }
+    const policy = resolveEffectivePolicy(loadSettings(env), env.root, env);
+    assert.ok(source === '本机私有' ? policy.hasPrivateOverlay : policy.hasRepoConfig);
+    const browser = () => hook('invoke_subagent', { TypeName: 'browser', Model: 'flash', Prompt: '检查面板' }, env.root);
+    const result = browser();
+    assert.equal(result.decision, 'allow');
+    assert.equal(result.overwrite?.Model ?? 'flash', 'flash');
+
+    // 验证实际执行了网关路由，排除 Hook 异常时默认放行造成的假通过。
+    writeFileSync(file, JSON.stringify({ gateway: { enabled: true }, models: {
+      tiers: { flash: ['cloud/fast:max'], flashLite: ['cloud/fast:low'] }
+    } }));
+    saveSettings({ modules: { quotaGuard: { modelRouting: { gateway: true, researchSubagentModel: 'cloud/fast:low' } } } }, env);
+    assert.equal(browser().overwrite?.Model, 'flash_lite');
+    configure(true);
+    const rejected = browser();
+    assert.equal(rejected.decision, 'deny');
+    assert.match(rejected.reason, /cloud\/fast:low.*未绑定/);
+  });
+}
 
 test('网关下研究、蜂群和工作流只使用宿主接受的档位', t => {
   const { hook, env } = fixture(t);
@@ -95,7 +155,39 @@ test('网关下研究、蜂群和工作流只使用宿主接受的档位', t => 
     `call_tool('read_file', args={'Path': args['path']})\n${bind}${invoke}`
   ]) assert.notEqual(workflow(script, { model: 'pro' }).decision, 'deny', script);
   saveSettings({ modules: { quotaGuard: { modelRouting: { gateway: true, researchSubagentModel: 'inherit' } } } }, env);
-  assert.notEqual(research('inherit').decision, 'deny');
+  assert.equal(research('inherit').decision, 'deny');
+});
+
+test('按完整模型区分子代理、工作流、角色，绑定漂移后不派给错误模型', t => {
+  const { env, hook, file } = fixture(t);
+  const bind = ids => writeFileSync(file, JSON.stringify({ gateway: { enabled: true }, models: {
+    tiers: { flash: ['cloud/fast:max'], flashLite: ids }
+  } }));
+  bind(['cloud/fast:low']);
+  saveSettings({ modules: { quotaGuard: { modelRouting: { gateway: true, researchSubagentModel: 'cloud/fast:low',
+    workflowModel: 'cloud/fast:max', roles: { monitor: 'cloud/fast:low' } } } } }, env);
+  const research = () => hook('invoke_subagent', { TypeName: 'research', Model: 'flash', Prompt: '检查' });
+  const monitor = () => hook('swarm', { action: 'add', name: 'monitor', model: 'flash' });
+  const workflow = () => hook('run_workflow', { Script: 'agent("check", model=args["model"])', Args: { model: 'inherit' } });
+  assert.equal(research().overwrite.Model, 'flash_lite');
+  assert.equal(monitor().overwrite.model, 'flash_lite');
+  assert.equal(workflow().overwrite.Args.model, 'flash');
+  for (const ids of [[], ['cloud/fast:high'], ['cloud/fast:low', 'cloud/other'], ['cloud/fast']]) {
+    bind(ids);
+    assert.equal(research().decision, 'deny');
+    assert.equal(monitor().decision, 'deny');
+    assert.equal(workflow().overwrite.Args.model, 'flash');
+  }
+  saveSettings({ modules: { quotaGuard: { modelRouting: { gateway: true, workflowModel: 'cloud/fast:low' } } } }, env);
+  assert.equal(workflow().decision, 'deny');
+  assert.equal(hook('run_workflow', { Script: 'agent("check")' }).decision, 'deny');
+  const rejected = readEvents({ ...env, rule: 'gateway_model_unbound', action: 'deny' });
+  assert.deepEqual(new Set(rejected.map(item => item.target)), new Set(['invoke_subagent', 'swarm.add', 'run_workflow']));
+  bind(Array.from({ length: 9 }, (_, i) => `cloud/model${i}:low`));
+  assert.equal(readGateway().tiers.flash_lite.length, 9);
+  assert.equal(workflow().decision, 'deny');
+  bind(['cloud/fast:low']);
+  assert.equal(workflow().overwrite.Args.model, 'flash_lite');
 });
 
 test('派工回执必须对应同一个成员、父会话、角色和实际模型', t => {
@@ -108,17 +200,19 @@ test('派工回执必须对应同一个成员、父会话、角色和实际模�
   const id = createHash('sha256').update(JSON.stringify(child.parent)).digest('hex');
   const verify = (patch, receipts = [receipt]) => verifiedMemberModel({ ...child, ...patch }, [{ id, receipts }], roles);
   assert.equal(verify({}), 'flash');
+  assert.equal(verify({ models: ['cloud/fast:medium'] }), '');
+  assert.equal(verify({ models: ['cloud/fast'] }), '');
   for (const patch of [{ parent: 'other' }, { id: 'other' }, { descriptor: {} }, { models: ['cloud/core'] }, { models: ['cloud/fast:max', 'cloud/core'] }]) assert.equal(verify(patch), '');
   assert.equal(verify({}, [receipt, receipt]), '');
   assert.equal(verify({}, [{ ...receipt, passed: false }]), '');
   created.tier = 'inherit';
   assert.equal(verify({}), '');
-  assert.equal(verify({ models: ['cloud/core'] }), 'inherit');
+  assert.equal(verify({ models: ['cloud/core'] }), '');
   created.tier = 'pro';
   assert.equal(verify({}), '');
-  assert.equal(verify({ models: ['cloud/core'] }), 'pro');
+  assert.equal(verify({ models: ['cloud/core'] }), '');
   created.parentModel = 'cloud/core:high';
-  assert.equal(verify({ models: ['cloud/core:medium'] }), 'pro');
+  assert.equal(verify({ models: ['cloud/core:medium'] }), '');
   assert.equal(verify({ models: ['cloud/other'] }), '');
   created.tier = 'flash_lite';
   assert.equal(verify({ models: ['cloud/core:medium'] }), '');

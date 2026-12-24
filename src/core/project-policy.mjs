@@ -26,6 +26,7 @@ import {
   sanitizeSettings
 } from './settings.mjs';
 import { normalizeModelId } from './models.mjs';
+import { gatewayForRoles, projectRouting } from './gateway-models.mjs';
 import { parseCheckedJson, requireCredentialFree } from './checked-json.mjs';
 import { isManagedHomePath, assertManagedFile, readManagedRecord } from './tiangong-home.mjs';
 import { workspaceHash } from './workspace-key.mjs';
@@ -763,6 +764,13 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot, { dataDir, n
 
   // 第 4 层：全局用户配置
   let effective = structuredClone(safeBase);
+  // 策略合并以原生配置为基准，结束后用本轮已验证的绑定恢复运行时角色和回执校验。
+  const gateway = gatewayForRoles(safeBase.modules?.quotaGuard?.modelRouting?.roles);
+  if (gateway) {
+    const guard = effective.modules.quotaGuard;
+    guard.modelRouting = guard.nativeRouting;
+    delete guard.nativeRouting;
+  }
   const allowRepoOverride = safeBase?.modules?.projectPolicy?.allowRepoOverride !== false;
 
   const repoConfig = loadRepoPolicyConfig(workspaceRoot, { dataDir, now, emitEvents });
@@ -928,6 +936,7 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot, { dataDir, n
     ignoredKeys
   };
 
+  if (gateway) projectRouting(effective, gateway);
   attachPolicyMeta(effective, meta);
 
   return {

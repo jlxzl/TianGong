@@ -27,6 +27,7 @@ import {
   resolveSwarmTargetMember
 } from '../../core/antigravity-db.mjs';
 import { appendEvent } from '../../core/events.mjs';
+import { unboundGateway } from '../../core/gateway-models.mjs';
 import { recordLightweightRoute } from '../../core/routing-stats.mjs';
 import { readingForMember } from '../../core/engineering-brief.mjs';
 import { engineeringToolRestriction, currentEngineering } from './engineering-ownership.mjs';
@@ -435,6 +436,11 @@ function handleSwarmAdd(payload, args, ctx) {
     ? inferRoleMatchByName(workerName, qg.modelRouting.roles) : null;
   const effectiveModel = qg.modelRouting.enforceMonitorModel && isSystemRoleWorker
     ? qg.modelRouting.roles.monitor : fill?.model || requestedModel;
+  if (qg.modelRouting.gateway && effectiveModel === unboundGateway) {
+    const reason = '角色模型或思考强度未绑定，请在 Magpie 配置对应派工模型后刷新。';
+    appendEvent({ ts: now, event: 'PreToolUse', rule: 'gateway_model_unbound', action: 'deny', conversationId: payload.conversationId, target: 'swarm.add', reason }, { dataDir });
+    return { decision: 'deny', reason };
+  }
   const deny = checkDispatchGates(payload, { ...args, model: effectiveModel }, ctx);
   if (deny) return deny;
 
@@ -560,10 +566,18 @@ function handleInvokeSubagent(payload, args, ctx) {
     !shouldRouteDelegate &&
     qg.modelRouting.overrideSubagentFlash &&
     targetModel &&
-    currentModel === 'flash'
+    currentModel === 'flash' &&
+    // 工程蓝图直派由切片角色校验档位，不能先按研究子代理的设置改写。
+    !(qg.modelRouting.gateway && !readOnly && !isDelegateCall && currentEngineering(payload, ctx))
   );
   const activeTargetModel = shouldRouteDelegate ? delegateTargetModel : targetModel;
   const shouldRewrite = shouldDowngradeReadonly || shouldRouteDelegate || shouldOverrideFlash;
+  if (qg.modelRouting.gateway && shouldRewrite && activeTargetModel === unboundGateway) {
+    const id = shouldRouteDelegate ? qg.gatewayRouting.roles.l2Worker : qg.gatewayRouting.researchSubagentModel;
+    const reason = `子代理模型 ${id || '未选择'} 未绑定，请在 Magpie 配置相同模型和思考强度后刷新。`;
+    appendEvent({ ts: now, event: 'PreToolUse', rule: 'gateway_model_unbound', action: 'deny', conversationId: payload.conversationId, target: 'invoke_subagent', reason }, { dataDir });
+    return { decision: 'deny', reason };
+  }
   const hostTargetArg = qg.modelRouting.gateway ? activeTargetModel : shouldRewrite ? formatHostSubagentModelArg(activeTargetModel, { dataDir }) : '';
   const alreadyMatchesTarget = Boolean(
     shouldRewrite && hostTargetArg && (rawModel === hostTargetArg || matchesRoutingModel(qg.modelRouting, rawModel, activeTargetModel))

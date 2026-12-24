@@ -6,6 +6,7 @@
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { basename, isAbsolute, resolve } from 'node:path';
+import { unboundGateway } from '../../core/gateway-models.mjs';
 import {
   classifyLightweightModel,
   formatHostSubagentModelArg,
@@ -599,6 +600,16 @@ export function evaluateWorkflowGuard(payload, args, ctx) {
     return { effectiveModel: effective, fanoutCount };
   }
 
+  if (qg.modelRouting.gateway && targetModel === unboundGateway) {
+    const needsRoute = scan.agentCalls.some(({ modelArg: ma }) => !ma || ma.isNone ||
+      (ma.readsArgs ? !rawArgsModel || shouldRewriteModelValue(rawArgsModel) : shouldRewriteModelValue(ma.literal)));
+    if (needsRoute) {
+      const reason = `工作流模型 ${qg.gatewayRouting.workflowModel || '未选择'} 未绑定，请在 Magpie 配置相同模型和思考强度后刷新。`;
+      appendEvent({ ts: now, event: 'PreToolUse', rule: 'gateway_model_unbound', action: 'deny', conversationId, target: 'run_workflow', reason }, { dataDir });
+      return { decision: 'deny', reason };
+    }
+    return { effectiveModel: rawArgsModel || scan.agentCalls[0]?.modelArg?.literal || '', fanoutCount };
+  }
   const overwrite = {};
   const rewriteNotes = [];
   let effectiveModel = rawArgsModel;

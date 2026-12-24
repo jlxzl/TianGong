@@ -13,6 +13,7 @@ import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join, relative, resolve } from 'node:path';
 import { recoveryBrief } from './engineering-brief.mjs';
+import { unboundGateway } from './gateway-models.mjs';
 import { getBlueprintSchedule } from './blueprint.mjs';
 import {
   findIssuedHandoff, isEngineeringRelay, reconcileRelayOwnership, recordTransferTarget, relayBoundary,
@@ -1342,6 +1343,9 @@ export async function executeRelayHandoff({
     'gemini-4-neon-xhigh'
   ).trim();
 
+  if (targetModel === unboundGateway) {
+    return { ok: false, code: 'UNBOUND_MODEL', message: '无法确认接力模型，请明确指定模型或绑定攻坚工程师模型后重试。' };
+  }
   const hopIndex = state.hopCount + 1;
   const title = redactCredentialText(String(titleOverride || '').trim() || `[${state.projectTitle}] ${targetStage.id} ${targetStage.title} (棒${hopIndex})`);
   const baselineCommit = gitInfo.headShort || state.stages.filter((s) => s.status === 'completed').slice(-1)[0]?.baselineCommit || '';

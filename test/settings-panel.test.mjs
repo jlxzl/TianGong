@@ -7136,7 +7136,7 @@ test('设置面板子代理固定模型双级联动（过滤 Orchestrator）、�
   }
 });
 
-test('网关目录展示供应商模型，刷新与保存只保留有效宿主档位', async t => {
+test('网关目录按具体模型联动思考强度，刷新保留角色、工作流和子代理的独立选择', async t => {
   const { gatewayCatalog, readGateway } = await import('../src/core/gateway-models.mjs');
   const { writeFileSync } = await import('node:fs');
   const { createFixtureEnv } = await import('./helpers/hooks-fixture.mjs');
@@ -7146,17 +7146,27 @@ test('网关目录展示供应商模型，刷新与保存只保留有效宿主�
   const file = join(dir, 'settings.json');
   t.after(() => { rmSync(file, { force: true }); env.cleanup(); });
   const original = loadSettings(env).modules.quotaGuard.modelRouting;
-  writeFileSync(file, JSON.stringify({ gateway: { enabled: true }, models: { defaultModelId: 'cloud/core' } }));
+  writeFileSync(file, JSON.stringify({ gateway: { enabled: true }, models: {
+    defaultModelId: 'cloud/core', tiers: { flash: ['cloud/fast:max'], flashLite: ['cloud/lite:low'] }
+  } }));
   const catalog = gatewayCatalog(readGateway());
   catalog.source = 'magpie';
   catalog.fetchedAt = Date.now();
-  catalog.gateway.available = ['core', 'fast', 'lite'].map(label => ({ id: `cloud/${label}`, label, efforts: ['low', 'max'] }));
-  let saved, refreshed = false;
+  catalog.models = ['core', 'fast', 'lite'].map(label => ({ id: `cloud/${label}`, label,
+    efforts: label === 'core' ? ['medium', 'high', 'xhigh', 'max'] : ['low', 'max'] }));
+  catalog.gateway.desktop = ['cloud/core:medium', 'cloud/core:high'];
+  let saved, refreshed = false, releaseInitial;
+  const initialRefresh = new Promise(resolve => { releaseInitial = resolve; });
+  let firstRequest = true;
   const session = await mountPanelInMockSandbox({
     initialSettings: loadSettings(env),
     callHostImpl: async (method, params) => {
-      if (method === 'panel.getState') return { settings: loadSettings(env), quota: { available: false }, events: [], catalog };
-      if (method === 'panel.refreshModelCatalog') { refreshed = true; return { catalog }; }
+      if (method === 'panel.getState') return { settings: loadSettings(env), quota: { available: false }, events: [], catalog: { ...catalog, fetchedAt: 0 } };
+      if (method === 'panel.refreshModelCatalog') {
+        if (firstRequest) { firstRequest = false; return initialRefresh; }
+        refreshed = true;
+        return { catalog: readGateway() ? catalog : { models: [], effortLabels: {} }, settings: loadSettings(env) };
+      }
       if (method === 'panel.saveSettings') {
         saved = params.patch.modules.quotaGuard.modelRouting;
         return { settings: saveSettings(params.patch, env) };
@@ -7167,28 +7177,50 @@ test('网关目录展示供应商模型，刷新与保存只保留有效宿主�
   t.after(() => session.panel.unmount());
   const get = id => session.shadowRoot.getElementById(id);
   session.panel.selectTab('settings');
-  assert.match(get('model-catalog-meta').textContent, /Magpie.*cloud\/core.*cloud\/fast.*cloud\/lite/);
-  assert.equal(get('role-model-l1Core').value, 'pro');
-  assert.equal(get('role-effort-l1Core').disabled, true);
-  assert.equal(get('research-model-effort').value, 'host');
-  assert.equal(get('research-model').value, 'flash');
-  get('role-model-l1Core').value = 'inherit';
+  assert.match(get('model-catalog-meta').textContent, /Magpie.*cloud\/fast:max.*cloud\/lite:low/);
+  assert.equal(get('role-model-l1Core').value, '');
+  assert.equal(get('research-model-effort').value, 'max');
+  assert.equal(get('research-model').value, 'cloud/fast');
+  assert.equal(get('workflow-model').value, 'cloud/fast');
+  const role = get('role-model-l1Core');
+  assert.deepEqual(Array.from(role.children, option => option.value), ['', 'cloud/core', 'cloud/fast', 'cloud/lite']);
+  role.value = 'cloud/core';
+  role.dispatch('change');
+  const effort = get('role-effort-l1Core');
+  assert.deepEqual(Array.from(effort.children, option => option.value), ['medium', 'high', 'xhigh', 'max']);
+  assert.match(effort.children[2].textContent, /Extra.*未绑定.*桌面未列出/);
+  effort.value = 'xhigh';
+  get('workflow-model-effort').value = 'low';
   get('btn-refresh-model-catalog').click();
   await waitFor(() => refreshed && !get('btn-refresh-model-catalog').disabled);
-  assert.equal(get('role-model-l1Core').value, 'inherit');
+  assert.equal(get('role-model-l1Core').value, 'cloud/core');
+  assert.equal(get('role-effort-l1Core').value, 'xhigh');
+  assert.equal(get('workflow-model-effort').value, 'low');
+  catalog.models[0].efforts = ['medium'];
   catalog.gateway.stale = true;
   refreshed = false;
   get('btn-refresh-model-catalog').click();
   await waitFor(() => refreshed && !get('btn-refresh-model-catalog').disabled);
   assert.match(get('model-catalog-meta').textContent, /上次成功.*cloud\/fast/);
   assert.match(get('save-status').textContent, /刷新失败/);
-  get('research-model').value = 'flash_lite';
+  assert.equal(get('role-effort-l1Core').value, 'xhigh');
+  get('research-model').value = 'cloud/lite';
   get('research-model').dispatch('change');
-  await waitFor(() => saved);
+  await waitFor(() => saved?.researchSubagentModel === 'cloud/lite:low');
   assert.equal(saved.gateway, true);
-  assert.equal(saved.researchSubagentModel, 'flash_lite');
-  assert.equal(saved.roles.l1Core, 'inherit');
+  assert.equal(saved.workflowModel, 'cloud/fast:low');
+  assert.equal(saved.roles.l1Core, 'cloud/core:xhigh');
+  assert.equal(loadSettings(env).modules.quotaGuard.gatewayRouting.roles.l1Core, 'cloud/core:xhigh');
   assert.deepEqual(loadSettings(env).modules.quotaGuard.nativeRouting, original);
+  rmSync(file);
+  refreshed = false;
+  get('btn-refresh-model-catalog').click();
+  await waitFor(() => refreshed && !get('btn-refresh-model-catalog').disabled);
+  assert.ok(get('workflow-target-card').hasAttribute('hidden'));
+  releaseInitial({ catalog });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(get('workflow-target-card').hasAttribute('hidden'));
+  assert.notEqual(get('research-model').value, 'cloud/lite');
 });
 
 test('设置面板空模型目录不降级已保存 xhigh，且搜索态刷新模型目录保持过滤结果', async () => {
@@ -7267,6 +7299,9 @@ test('设置面板空模型目录不降级已保存 xhigh，且搜索态刷新�
       await waitFor(() => refreshed);
       assert.equal(sr.getElementById('subagent-target-card').hasAttribute('hidden'), true);
       assert.equal(sr.getElementById('fs-routing').hasAttribute('hidden'), false);
+      searchInput.value = '';
+      searchInput.dispatch('input');
+      assert.equal(sr.getElementById('workflow-target-card').hasAttribute('hidden'), true);
     } finally {
       session.panel.unmount();
     }

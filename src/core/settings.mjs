@@ -461,7 +461,7 @@ export function sanitizeSettings(raw, opts = {}) {
             ? cp.largeCtxSwitchAction
             : dqg.cacheProtection.largeCtxSwitchAction
         },
-        ...(projected || qg.gatewayRouting ? { gatewayRouting: sanitizeGatewayRouting(projected ? qg.modelRouting : qg.gatewayRouting) } : {}),
+        ...(projected || qg.gatewayRouting ? { gatewayRouting: sanitizeGatewayRouting(qg.gatewayRouting ?? qg.modelRouting) } : {}),
         modelRouting: {
           requireExplicitSwarmModel: toBool(mr.requireExplicitSwarmModel, dqg.modelRouting.requireExplicitSwarmModel),
           autoFillModelByRoleName: toBool(mr.autoFillModelByRoleName, dqg.modelRouting.autoFillModelByRoleName),
@@ -692,7 +692,8 @@ export function saveSettings(patchOrFull, { dataDir, replace = false, expectedCa
     if (!replace && incoming?.gateway) {
       const qg = merged.modules.quotaGuard;
       const { gateway, roles, researchSubagentModel, workflowModel, ...shared } = incoming;
-      qg.gatewayRouting = deepMergeObjects(sanitizeGatewayRouting(base.modules.quotaGuard.gatewayRouting), incoming);
+      qg.gatewayRouting = deepMergeObjects(sanitizeGatewayRouting(base.modules.quotaGuard.gatewayRouting),
+        patch.modules.quotaGuard.gatewayRouting ?? incoming);
       qg.modelRouting = { ...base.modules.quotaGuard.modelRouting, ...shared };
     }
     const next = sanitizeSettings(merged, { dataDir: dir });
