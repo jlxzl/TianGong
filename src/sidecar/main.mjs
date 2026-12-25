@@ -73,6 +73,7 @@ import { createStatistics, serveStatistics } from './statistics.mjs';
 import { refreshGatewayCatalog } from '../core/gateway-catalog.mjs';
 import { readModelSource } from '../core/gateway-models.mjs';
 import { startSessionSearchIndexer } from '../core/session-search-fts.mjs';
+import { startBlueprintSupervisor } from '../core/blueprint-supervisor.mjs';
 import {
   isEphemeralWorkspacePath,
   normalizeWorkspaceRoot,
@@ -83,7 +84,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.12.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.13.0';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 const DEFAULT_EVOLUTION_MERGE_INTERVAL_MS = 60 * 1000;
 const DEFAULT_EVOLUTION_COLLECT_INTERVAL_MS = 5 * 60 * 1000;
@@ -1661,6 +1662,7 @@ async function startOwnedSidecar(options, dataDir, release) {
   let evolutionMaintainer = null;
   let reminderEngine = null;
   let sessionSearchIndexer = null;
+  let blueprintSupervisor = null;
 
   const supervisor = createServerSupervisor({
     dataDir,
@@ -1709,7 +1711,8 @@ async function startOwnedSidecar(options, dataDir, release) {
       pricingSync,
       evolutionMaintainer,
       reminderEngine,
-      sessionSearchIndexer
+      sessionSearchIndexer,
+      blueprintSupervisor
     }),
     onSettingsUpdated: () => reloadSettings(),
     onRefreshQuota: (opts) => (quotaSampler ? quotaSampler.sampleNow(opts) : null),
@@ -1726,148 +1729,6 @@ async function startOwnedSidecar(options, dataDir, release) {
     onRequestSelfRestart: () => shutdown('self-update'),
     ...(options.cdpBridgeOptions || {})
   });
-
-  hydrateRuntimePricing({ dataDir });
-  if (!options.disablePricingSync && process.env.TIANGONG_DISABLE_PRICING_SYNC !== '1') {
-    const enablePricingSync = options.enablePricingSync ?? Boolean(!options.dataDir);
-    if (enablePricingSync) {
-      pricingSync = startPricingSync({
-        dataDir,
-        ...(options.pricingSyncOptions || {})
-      });
-    }
-  }
-
-  // 启动时将历史 quota-samples.json 一次性静默迁移至冷热分库 SQLite（剔除空转幽灵并回算无偏校准）
-  try {
-    migrateLegacyQuotaStoreIfNeeded({ dataDir, appDataDir: options.appDataDir });
-  } catch {
-    // Fail-Open：忽略迁移异常
-  }
-
-  if (!options.disableQuotaSampler && process.env.TIANGONG_DISABLE_QUOTA_SAMPLER !== '1') {
-    const enableUsageObservation = options.enableUsageObservation ?? Boolean(options.appDataDir || !options.dataDir);
-    const resolveAccountEmail = options.resolveAccountEmail ?? Boolean(options.appDataDir || !options.dataDir);
-    quotaSampler = startQuotaSampler({
-      sample: options.quotaSamplerOptions ? undefined : ({ freshnessMinutes, minIntervalMs, fallbackAccountEmail, now }) =>
-        statistics.run('quota', { freshnessMinutes, minIntervalMs, fallbackAccountEmail, enableUsageObservation, resolveAccountEmail, now }),
-      dataDir,
-      appDataDir: options.appDataDir,
-      enableUsageObservation,
-      resolveAccountEmail,
-      getSettings: () => currentSettings,
-      onSampled: (quota) => {
-        if (cdpBridge && quota) {
-          const freshness = currentSettings?.modules?.quotaGuard?.quota?.freshnessMinutes ?? 10;
-          const history = readQuotaHistory({
-            dataDir,
-            appDataDir: options.appDataDir,
-            rangeDays: 30,
-            includeCheckpoints: false,
-            limit: 500,
-            freshnessMinutes: freshness
-          });
-          void cdpBridge.broadcastEvent('quota-updated', { ...quota, history });
-        }
-      },
-      ...(options.quotaSamplerOptions || {})
-    });
-  }
-
-  if (!options.disableCacheMonitor && process.env.TIANGONG_DISABLE_CACHE_MONITOR !== '1') {
-    cacheMonitor = startCacheMonitor({
-      scan: ({ now }) => statistics.run('cache', { now }),
-      dataDir,
-      appDataDir: options.appDataDir,
-      getSettings: () => currentSettings,
-      onUpdated: (stats) => {
-        if (cdpBridge && stats) {
-          void cdpBridge.broadcastEvent('cache-stats-updated', stats);
-        }
-      },
-      ...(options.cacheMonitorOptions || {})
-    });
-  }
-
-  if (!options.disableContextLedger && process.env.TIANGONG_DISABLE_CONTEXT_LEDGER !== '1') {
-    contextLedgerMonitor = startContextLedgerMonitor({
-      dataDir,
-      appDataDir: options.appDataDir,
-      getSettings: () => currentSettings,
-      scan: ({ now }) => statistics.run('ledger', { now }),
-      onUpdate: (info) => {
-        if (cdpBridge) {
-          void cdpBridge.broadcastEvent('insights-updated', info ?? {});
-        }
-      },
-      ...(options.contextLedgerOptions || {})
-    });
-  }
-
-  if (!options.disableEvolution && process.env.TIANGONG_DISABLE_EVOLUTION !== '1') {
-    evolutionMaintainer = createEvolutionMaintainer({
-      dataDir,
-      appDataDir: effectiveEvolutionAppDataDir,
-      quotaSamplesPath: options.quotaSamplesPath,
-      env: options.env || process.env,
-      fetchImpl: options.fetchImpl || globalThis.fetch,
-      claudeConfigDir: options.claudeConfigDir,
-      workspaceRoots: options.workspaceRoots,
-      workspaceRoot: options.workspaceRoot,
-      getSettings: getFreshSettingsForEvolution,
-      supervisor,
-      onUpdated: (info) => {
-        if (cdpBridge && info) {
-          if (typeof cdpBridge.broadcastEvolutionUpdated === 'function') {
-            cdpBridge.broadcastEvolutionUpdated(info);
-          } else {
-            void cdpBridge.broadcastEvent('evolution-updated', info);
-          }
-        }
-      },
-      mergeIntervalMs: options.evolutionMergeIntervalMs,
-      collectIntervalMs: options.evolutionCollectIntervalMs,
-      pruneIntervalMs: options.evolutionPruneIntervalMs,
-      bridgeIntervalMs: options.evolutionBridgeIntervalMs,
-      miningIntervalMs: options.evolutionMiningIntervalMs,
-      anchorThrottleMs: options.evolutionAnchorThrottleMs,
-      workspaceThrottleMs: options.evolutionWorkspaceThrottleMs,
-      initialDelayMs: options.evolutionInitialDelayMs,
-      ...(options.evolutionOptions || {})
-    });
-  }
-
-  if (!options.disableReminderEngine && process.env.TIANGONG_DISABLE_REMINDER_ENGINE !== '1') {
-    reminderEngine = createReminderEngine({
-      dataDir,
-      getSettings: () => currentSettings,
-      onReminder: (payload) => {
-        if (cdpBridge && payload) {
-          void cdpBridge.broadcastEvent('reminder', payload);
-        }
-      },
-      ...(options.reminderIntervalMs !== undefined ? { intervalMs: options.reminderIntervalMs } : {}),
-      ...(options.reminderEngineOptions || {})
-    });
-  }
-
-  if (!options.disableSessionSearch && process.env.TIANGONG_DISABLE_SESSION_SEARCH !== '1') {
-    sessionSearchIndexer = startSessionSearchIndexer({
-      dataDir,
-      appDataDir: effectiveSearchAppDataDir,
-      claudeConfigDir: options.claudeConfigDir,
-      getSettings: getFreshSettingsForEvolution,
-      initialDelayMs: options.searchInitialDelayMs ?? 60000,
-      intervalMs: options.searchIntervalMs ?? 5 * 60 * 1000,
-      catchupDelayMs: options.searchCatchupDelayMs ?? 1000,
-      onUpdate: (info) => {
-        if (cdpBridge && info?.indexedDocs > 0) {
-          void cdpBridge.broadcastEvent('session-search-updated', info);
-        }
-      },
-      ...(options.sessionSearchOptions || {})
-    });
-  }
 
   let reloadChain = Promise.resolve();
   function reloadSettings() {
@@ -1896,6 +1757,7 @@ async function startOwnedSidecar(options, dataDir, release) {
 
   let shutdownPromise = null;
   let settingsTimer = null;
+  let overviewWarmupTimer = null;
   let runtimeFile = '';
   let signalHandlers = null;
 
@@ -1926,6 +1788,7 @@ async function startOwnedSidecar(options, dataDir, release) {
 
   let startedControl;
   try {
+    // 优先监听控制面并立即启动 CDP 桥接挂载，外围定价/迁移/后台采集顺后启动，零阻塞首屏入口出现
     startedControl = await controlServer.start(options.port || 0);
     runtimeFile = join(runtimeDir, `${process.pid}-${randomUUID()}.json`);
     writeRuntimeRecord(runtimeFile, {
@@ -1938,11 +1801,198 @@ async function startOwnedSidecar(options, dataDir, release) {
     });
 
     cdpBridge.start();
+
+    if (!options.disablePricingSync && process.env.TIANGONG_DISABLE_PRICING_SYNC !== '1') {
+      const enablePricingSync = options.enablePricingSync ?? Boolean(!options.dataDir);
+      if (enablePricingSync) {
+        pricingSync = startPricingSync({
+          dataDir,
+          ...(options.pricingSyncOptions || {})
+        });
+      }
+    }
+    if (!pricingSync) {
+      hydrateRuntimePricing({ dataDir });
+    }
+
+    // 启动时将历史 quota-samples.json 一次性静默迁移至冷热分库 SQLite（无旧 JSON 时 0ms 早退）
+    try {
+      migrateLegacyQuotaStoreIfNeeded({ dataDir, appDataDir: options.appDataDir });
+    } catch {
+      // Fail-Open：忽略迁移异常
+    }
+
+    if (!options.disableQuotaSampler && process.env.TIANGONG_DISABLE_QUOTA_SAMPLER !== '1') {
+      const enableUsageObservation = options.enableUsageObservation ?? Boolean(options.appDataDir || !options.dataDir);
+      const resolveAccountEmail = options.resolveAccountEmail ?? Boolean(options.appDataDir || !options.dataDir);
+      quotaSampler = startQuotaSampler({
+        sample: options.quotaSamplerOptions ? undefined : ({ freshnessMinutes, minIntervalMs, fallbackAccountEmail, now }) =>
+          statistics.run('quota', { freshnessMinutes, minIntervalMs, fallbackAccountEmail, enableUsageObservation, resolveAccountEmail, now }),
+        dataDir,
+        appDataDir: options.appDataDir,
+        enableUsageObservation,
+        resolveAccountEmail,
+        // 默认顺延 1.8s 错开启动注入窗口，避免与主进程抢 CPU/IO（测试可通过 quotaSamplerOptions 覆盖）
+        initialDelayMs: 1800,
+        getSettings: () => currentSettings,
+        onSampled: (quota) => {
+          if (cdpBridge && quota) {
+            const freshness = currentSettings?.modules?.quotaGuard?.quota?.freshnessMinutes ?? 10;
+            const history = readQuotaHistory({
+              dataDir,
+              appDataDir: options.appDataDir,
+              rangeDays: 30,
+              includeCheckpoints: false,
+              limit: 500,
+              freshnessMinutes: freshness
+            });
+            void cdpBridge.broadcastEvent('quota-updated', { ...quota, history });
+          }
+        },
+        ...(options.quotaSamplerOptions || {})
+      });
+    }
+
+    if (!options.disableCacheMonitor && process.env.TIANGONG_DISABLE_CACHE_MONITOR !== '1') {
+      cacheMonitor = startCacheMonitor({
+        scan: ({ now }) => statistics.run('cache', { now }),
+        dataDir,
+        appDataDir: options.appDataDir,
+        getSettings: () => currentSettings,
+        onUpdated: (stats) => {
+          if (cdpBridge && stats) {
+            void cdpBridge.broadcastEvent('cache-stats-updated', stats);
+          }
+        },
+        ...(options.cacheMonitorOptions || {})
+      });
+    }
+
+    if (!options.disableContextLedger && process.env.TIANGONG_DISABLE_CONTEXT_LEDGER !== '1') {
+      contextLedgerMonitor = startContextLedgerMonitor({
+        dataDir,
+        appDataDir: options.appDataDir,
+        getSettings: () => currentSettings,
+        scan: ({ now }) => statistics.run('ledger', { now }),
+        onUpdate: (info) => {
+          if (cdpBridge) {
+            void cdpBridge.broadcastEvent('insights-updated', info ?? {});
+          }
+        },
+        ...(options.contextLedgerOptions || {})
+      });
+    }
+
+    if (!options.disableEvolution && process.env.TIANGONG_DISABLE_EVOLUTION !== '1') {
+      evolutionMaintainer = createEvolutionMaintainer({
+        dataDir,
+        appDataDir: effectiveEvolutionAppDataDir,
+        quotaSamplesPath: options.quotaSamplesPath,
+        env: options.env || process.env,
+        fetchImpl: options.fetchImpl || globalThis.fetch,
+        claudeConfigDir: options.claudeConfigDir,
+        workspaceRoots: options.workspaceRoots,
+        workspaceRoot: options.workspaceRoot,
+        getSettings: getFreshSettingsForEvolution,
+        supervisor,
+        onUpdated: (info) => {
+          if (cdpBridge && info) {
+            if (typeof cdpBridge.broadcastEvolutionUpdated === 'function') {
+              cdpBridge.broadcastEvolutionUpdated(info);
+            } else {
+              void cdpBridge.broadcastEvent('evolution-updated', info);
+            }
+          }
+        },
+        mergeIntervalMs: options.evolutionMergeIntervalMs,
+        collectIntervalMs: options.evolutionCollectIntervalMs,
+        pruneIntervalMs: options.evolutionPruneIntervalMs,
+        bridgeIntervalMs: options.evolutionBridgeIntervalMs,
+        miningIntervalMs: options.evolutionMiningIntervalMs,
+        anchorThrottleMs: options.evolutionAnchorThrottleMs,
+        workspaceThrottleMs: options.evolutionWorkspaceThrottleMs,
+        initialDelayMs: options.evolutionInitialDelayMs,
+        ...(options.evolutionOptions || {})
+      });
+    }
+
+    if (!options.disableReminderEngine && process.env.TIANGONG_DISABLE_REMINDER_ENGINE !== '1') {
+      reminderEngine = createReminderEngine({
+        dataDir,
+        getSettings: () => currentSettings,
+        onReminder: (payload) => {
+          if (cdpBridge && payload) {
+            void cdpBridge.broadcastEvent('reminder', payload);
+          }
+        },
+        ...(options.reminderIntervalMs !== undefined ? { intervalMs: options.reminderIntervalMs } : {}),
+        ...(options.reminderEngineOptions || {})
+      });
+    }
+
+    if (!options.disableSessionSearch && process.env.TIANGONG_DISABLE_SESSION_SEARCH !== '1') {
+      sessionSearchIndexer = startSessionSearchIndexer({
+        dataDir,
+        appDataDir: effectiveSearchAppDataDir,
+        claudeConfigDir: options.claudeConfigDir,
+        getSettings: getFreshSettingsForEvolution,
+        initialDelayMs: options.searchInitialDelayMs ?? 60000,
+        intervalMs: options.searchIntervalMs ?? 5 * 60 * 1000,
+        catchupDelayMs: options.searchCatchupDelayMs ?? 1000,
+        onUpdate: (info) => {
+          if (cdpBridge && info?.indexedDocs > 0) {
+            void cdpBridge.broadcastEvent('session-search-updated', info);
+          }
+        },
+        ...(options.sessionSearchOptions || {})
+      });
+    }
+
+    if (!options.disableBlueprintSupervisor && process.env.TIANGONG_DISABLE_BLUEPRINT_SUPERVISOR !== '1') {
+      const effectiveBlueprintAppDataDir = options.appDataDir || (options.dataDir ? join(dataDir, '.isolated-app') : undefined);
+      blueprintSupervisor = startBlueprintSupervisor({
+        dataDir,
+        appDataDir: effectiveBlueprintAppDataDir,
+        quotaSamplesPath: options.quotaSamplesPath,
+        getSettings: () => currentSettings,
+        env: options.env || process.env,
+        onStateChanged: (evt) => {
+          if (cdpBridge && evt) {
+            void cdpBridge.broadcastEvent('blueprint-cycle-changed', evt);
+          }
+        },
+        ...(options.blueprintSupervisorOptions || {})
+      });
+    }
+
     if (evolutionMaintainer) {
       evolutionMaintainer.start();
     }
     if (reminderEngine) {
       reminderEngine.start();
+    }
+
+    // 启动空闲期（默认 8s，位于首次账本扫描之后）轻量预热默认洞察视图，首开面板接近零等待，15 分钟无查询自动休眠释放内存
+    const warmupDelayMs = Number.isFinite(Number(options.overviewWarmupDelayMs))
+      ? Math.max(0, Number(options.overviewWarmupDelayMs))
+      : 8000;
+    const enableOverviewWarmup = options.enableOverviewWarmup ?? Boolean(!options.dataDir);
+    if (
+      enableOverviewWarmup &&
+      !options.disableOverviewWarmup &&
+      process.env.TIANGONG_DISABLE_OVERVIEW_WARMUP !== '1' &&
+      !options.disableContextLedger &&
+      process.env.TIANGONG_DISABLE_CONTEXT_LEDGER !== '1'
+    ) {
+      overviewWarmupTimer = setTimeout(() => {
+        overviewWarmupTimer = null;
+        if (currentSettings?.enabled === false || currentSettings?.modules?.insights?.enabled === false) return;
+        const range = currentSettings?.modules?.insights?.defaultOverviewRange || 'cycle';
+        void statistics.warmupOverview({ range });
+      }, warmupDelayMs);
+      if (typeof overviewWarmupTimer.unref === 'function') {
+        overviewWarmupTimer.unref();
+      }
     }
 
     settingsTimer = setInterval(() => {
@@ -1980,6 +2030,10 @@ async function startOwnedSidecar(options, dataDir, release) {
       if (settingsTimer) {
         clearInterval(settingsTimer);
         settingsTimer = null;
+      }
+      if (overviewWarmupTimer) {
+        clearTimeout(overviewWarmupTimer);
+        overviewWarmupTimer = null;
       }
 
       if (pricingSync) {
@@ -2043,6 +2097,15 @@ async function startOwnedSidecar(options, dataDir, release) {
           // 忽略跨会话全文检索索引器停机异常
         }
         sessionSearchIndexer = null;
+      }
+
+      if (blueprintSupervisor) {
+        try {
+          blueprintSupervisor.stop();
+        } catch {
+          // 忽略蓝图换脑驱动器停机异常
+        }
+        blueprintSupervisor = null;
       }
 
       if (signalHandlers) {

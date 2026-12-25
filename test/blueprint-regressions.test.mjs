@@ -20,7 +20,6 @@ import {
   resolveBlueprintPath,
   scopesOverlap
 } from '../src/core/blueprint.mjs';
-import { markRelayStageCompleted, readRelayState, updateRelayState } from '../src/core/relay.mjs';
 import { readSessionFleet, readSessionFleetAsync } from '../src/core/fleet-view.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { createBlueprintProof } from './helpers/blueprint-proof.mjs';
@@ -52,8 +51,9 @@ test('blueprint 盲审回归(Major-1..4 & Minor-1..5): 分段 glob、Wave0 in_pr
       invocationNum: 0,
       lastUserInput: '/swarm 首注检查'
     }, { ...env, now });
-    assert.equal(firstInject.injectSteps?.length, 1);
-    assert.equal(/压缩后锚点重注/.test(firstInject.injectSteps[0].systemMessage.systemMessage), false);
+    const playbookStep = (firstInject.injectSteps || []).find((s) => /swarm-playbook/.test(s.systemMessage?.systemMessage || ''));
+    assert.ok(playbookStep, '首次 /swarm 应注入 swarm-playbook 锚点');
+    assert.equal(/压缩后锚点重注/.test(playbookStep.systemMessage.systemMessage), false);
 
     // Minor-1 & Minor-3: boardFile 试图路径穿越越出工作区必须安全回退至工作区内默认路径；needs_confirmation 禁止直接 advance
     const bpInit = initBlueprint(makeSampleEngineeringBlueprint({
@@ -115,18 +115,17 @@ test('blueprint 盲审回归(Major-1..4 & Minor-1..5): 分段 glob、Wave0 in_pr
     assert.equal(repair.ok, true, repair.message);
     assert.equal(readBlueprint(bpInit.blueprintPath).phases[0].stages.build.status, 'in_progress');
 
-    // Major-1 & Minor-5: 推进全部 Phase 到 land 完成 -> 蓝图 completed、自动停用旧 relay-state.json、Fleet 不再扫描 scopeAudit
+    // Major-1 & Minor-5: 推进全部 Phase 到 land 完成 -> 蓝图 completed、Fleet 不再扫描 scopeAudit
     proof.land('P1');
     const finalLand = proof.land('P2');
     assert.equal(finalLand.blueprintStatus, 'completed');
-    assert.equal(finalLand.relaySync?.relayClosed, true);
-    assert.equal(readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json')).enabled, false);
+    assert.equal(finalLand.cycleCheck?.shouldYield, false);
 
     const fleetCompleted = readSessionFleet(conv1, { ...proof.opts(), forceRefresh: true });
     assert.equal(fleetCompleted.blueprint?.status, 'completed');
     assert.equal(fleetCompleted.blueprint?.scopeAudit, null, '已闭环蓝图不得继续触发 git 片外扫描');
 
-    // Major-1 续: 同工作区新会话启动新多 Phase 蓝图时必须自动重建 relay-state.json 并绑定到新会话
+    // Major-1 续: 同工作区新会话启动新多 Phase 蓝图时成功初始化并绑定到新会话
     const conv2 = 'c-bp-reg-2';
     env.addConv(conv2);
     const reinit = initBlueprint(makeSampleEngineeringBlueprint({
@@ -137,10 +136,8 @@ test('blueprint 盲审回归(Major-1..4 & Minor-1..5): 分段 glob、Wave0 in_pr
       ]
     }), { ...proof.opts(), conversationId: conv2 });
     assert.equal(reinit.ok, true, reinit.message || JSON.stringify(reinit.validation));
-    const newRelay = readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json'));
-    assert.equal(newRelay.enabled, true);
-    assert.equal(newRelay.activeConversationId, conv2);
-    assert.deepEqual(newRelay.stages.map((s) => s.id), ['N1', 'N2']);
+    assert.equal(reinit.blueprint.activeConversationId, conv2);
+    assert.deepEqual(reinit.blueprint.phases.map((p) => p.id), ['N1', 'N2']);
   } finally {
     env.cleanup();
   }
@@ -205,7 +202,6 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       ]
     }, { workspaceRoot: wsRes, conversationId: convResearch, dataDir: env.dataDir, now: now + 20 });
     assert.equal(resInit.ok, true);
-    assert.equal(resInit.relayLinked, false, 'research 蓝图不得自动联动接力');
     assert.equal(existsSync(join(wsRes, '.tiangong', 'relay-state.json')), false);
 
     // 模拟该 research 会话派出了非 monitor worker 后收尾 -> Stop Gate 1 不误拦要求代码审查
@@ -272,7 +268,6 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       now: now + 40
     });
     assert.equal(engBp.ok, true);
-    assert.equal(engBp.relayLinked, true);
 
     // 外来会话尝试直接复用 convEng 的蓝图 -> PreToolUse 拦截要求重新 init
     const convForeign = 'c-bp-foreign';
@@ -286,13 +281,6 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
     assert.equal(foreignDeny.decision, 'deny');
     assert.match(foreignDeny.reason, /归属其他会话/);
 
-    // 模拟接力链已有 1 棒历史，再重新 init 调整阶段 -> 增量合并不得清零 hopCount/hops
-    const relayPath = join(wsEng, '.tiangong', 'relay-state.json');
-    updateRelayState(relayPath, (cur) => {
-      cur.hopCount = 1;
-      cur.hops = [{ hopIndex: 1, fromConversationId: 'c-prev', toConversationId: convEng, stageId: 'P1', baselineCommit: 'abc', model: 'm', spawnedAt: now }];
-      return cur;
-    });
     const reInitMerge = initBlueprint({
       ...threePhaseBp,
       phases: [...threePhaseBp.phases, nextPhase('P4')]
@@ -301,27 +289,15 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
     assert.equal(reInitMerge.code, 'PLAN_IN_PROGRESS');
     const resumed = initBlueprint(threePhaseBp, proof.opts());
     assert.equal(resumed.resumed, true);
-    const mergedRelay = readRelayState(relayPath);
-    assert.equal(mergedRelay.hopCount, 1, '同活跃链重 init 不得清零 hopCount');
-    assert.equal(mergedRelay.hops.length, 1, '同活跃链重 init 不得清零 hops');
-    assert.deepEqual(mergedRelay.stages.map((s) => s.id), ['P1', 'P2', 'P3']);
 
-    // 接力状态只接受蓝图验收的正向同步，不得靠 baselineCommit 反向制造通过。
-    const beforeMark = readBlueprint(engBp.blueprintPath);
-    assert.throws(() => markRelayStageCompleted({
-      ...proof.opts(), stageId: 'P1', baselineCommit: 'deadbeef', summary: 'relay 侧收口 P1'
-    }), /工程蓝图.*验收/);
-    assert.deepEqual(readBlueprint(engBp.blueprintPath), beforeMark);
-    assert.deepEqual(readRelayState(relayPath), mergedRelay);
     proof.land('P1');
     const syncedBp = readBlueprint(engBp.blueprintPath);
     assert.equal(syncedBp.phases[0].stages.land.status, 'completed');
     assert.equal(syncedBp.phases[0].status, 'completed');
-    assert.equal(readRelayState(relayPath).stages[0].status, 'completed');
     assert.equal(syncedBp.phases[1].stages.build.status, 'pending');
     const boundaryAt = proof.opts().now;
 
-    // 此时处于 P1->P2 边界（P2 尚未开始）且 ctx=310K -> 接力硬闸应拦截新开实施 worker，但放行 verifier/final-audit
+    // 此时处于 P1->P2 边界（P2 尚未开始）且 ctx=310K -> 自动换脑硬闸应拦截新开实施 worker，但放行 verifier/final-audit
     const boundaryDeny = dispatchHookEvent('PreToolUse', {
       conversationId: convEng,
       workspacePaths: [wsEng],
@@ -329,7 +305,7 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
       toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-c', model: 'gemini-4-hydrogen-xhigh', brief: '开 P2' } }
     }, { ...env, now: boundaryAt });
     assert.equal(boundaryDeny.decision, 'deny');
-    assert.match(boundaryDeny.reason, /接力换棒硬闸/);
+    assert.match(boundaryDeny.reason, /自动换脑硬闸/);
     assert.match(boundaryDeny.reason, /--conversation/);
 
     const verifierPass = dispatchHookEvent('PreToolUse', {
@@ -345,7 +321,7 @@ test('blueprint & relay v0.17 暗病回归: 空ID隔离、research免接力/免G
     // 用户在边界明确要求继续，P2 实际存在在途切片后，后续派工不再需要逃生口。
     proof.advance({ phaseId: 'P2', stage: 'freeze', now: boundaryAt + 4 });
     const startP2 = dispatchHookEvent('PreToolUse', {
-      conversationId: convEng, workspacePaths: [wsEng], lastUserInput: '本棒继续 P2 #skip-relay',
+      conversationId: convEng, workspacePaths: [wsEng], lastUserInput: '本轮继续 P2 #skip-cycle',
       toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-d', model: 'gemini-4-hydrogen-xhigh', brief: '开 P2' } }
     }, { ...env, now: boundaryAt + 5 });
     assert.equal(startP2.decision, 'allow', startP2.reason);

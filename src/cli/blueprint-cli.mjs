@@ -2,14 +2,16 @@
  * 天工（TianGong）Swarm 全链路 5 段式施工蓝图确定性 CLI（打包至 dist/blueprint-cli.mjs）
  *
  * 子命令：
- * - init         读取蓝图 JSON（--file / --stdin）或参数，体检落盘 .tiangong/swarm-blueprint.json、渲染执行板并按需联动 /relay
+ * - init         读取蓝图 JSON（--file / --stdin）或参数，体检落盘 .tiangong/swarm-blueprint.json、渲染执行板并登记活跃工程
  * - validate     对已有或待导入蓝图运行确定性代码体检（writeScopes 重叠 / DAG 环 / 5 段完整性）
  * - approve      解除 needs_confirmation 锁，解锁 swarm.add 派工
- * - advance      推进指定 Phase 的 freeze/build/review/verify/land 或单切片状态（完成 land 时自动联动 /relay）
+ * - advance      推进指定 Phase 的 freeze/build/review/verify/land 或单切片状态（完成 land 时检测换脑红线）
+ * - yield        当前主调度会话在安全边界收口退场，释放租约并置 awaiting_fresh_session 等待 Sidecar 拉起新会话
+ * - claim        新会话从暂停/等待/阻塞态认领蓝图租约继续推进
  * - check-scope  对照 git 改动核查实际改动文件是否越出蓝图声明的 writeScopes
  * - status       查看蓝图当前状态、活跃 Phase 5 段进展与未闭环门禁
  * - render-board 按当前蓝图重新渲染 .tiangong/execution-board.md
- * - close        标记蓝图完结或放弃，并同步清理绑定与关联接力链
+ * - close        标记蓝图完结或放弃，并同步清理绑定与活跃工程登记
  */
 
 import { liveSchedule } from '../core/engineering-runtime.mjs';
@@ -28,6 +30,7 @@ import {
   advanceBlueprintStage, computeBlueprintHash, findBlueprintSlice, matchPathToScopes,
   approveBlueprint,
   checkBlueprintWorkspaceScope,
+  claimBlueprintSession,
   closeBlueprint,
   confirmBlueprintAttempt,
   getActiveBlueprintPhase,
@@ -45,7 +48,8 @@ import {
   sanitizeBlueprint,
   setBlueprintPaused,
   syncExecutionBoardFile,
-  validateBlueprint
+  validateBlueprint,
+  yieldBlueprintSession
 } from '../core/blueprint.mjs';
 import {
   CLI_EXIT_CODES,
@@ -69,7 +73,7 @@ const BOOL_FLAGS = new Set([
   'reject-degradation',
   'clean-zero',
   'abandoned',
-  'keep-relay',
+  'force',
   'stdin',
   'text',
   'compact'
@@ -98,6 +102,7 @@ const VALUE_FLAGS = new Set([
   'owner',
   'member',
   'model',
+  'project-id',
   'attempt',
   'identity',
   'action',
@@ -296,7 +301,7 @@ function outputBlueprint(payload, exitCode, { compact = false, outcome = '', tex
 function printUsage() {
   process.stdout.write([
     '天工（TianGong）依赖驱动工程施工蓝图 CLI（v3 / v1、v2 只读迁移）',
-    '用法：node dist/blueprint-cli.mjs <init|validate|approve|migrate|revise|pause|resume|reassign|grant-repair|acknowledge-writes|confirm|resource|invalidate|advance|check-scope|check-acceptance|test-plan|test-report|status|render-board|close> [选项]',
+    '用法：node dist/blueprint-cli.mjs <init|validate|approve|migrate|revise|pause|resume|yield|claim|reassign|grant-repair|acknowledge-writes|confirm|resource|invalidate|advance|check-scope|check-acceptance|test-plan|test-report|status|render-board|close> [选项]',
     '',
     '常用选项：',
     '  --workspace <路径>          项目根目录（默认当前目录）',
@@ -330,7 +335,7 @@ function printUsage() {
     '  --abandoned --reason <原因> close / invalidate / grant-repair 说明原因（已暂停且硬停的孤儿蓝图允许新根会话安全废弃）',
     '  --text / --compact          输出防刷屏紧凑文本与单行 tg-done 机器状态（默认 JSON）',
     '',
-    '统一退出码：0=成功 | 1=运行错误或体检失败 | 2=参数/用法错误 | 3=带告警完成（如越界或建议换棒） | 4=需人工决策门禁（禁盲目重试）'
+    '统一退出码：0=成功 | 1=运行错误或体检失败 | 2=参数/用法错误 | 3=带告警完成（如越界或建议换脑） | 4=需人工决策门禁（禁盲目重试）'
   ].join('\n') + '\n');
 }
 
@@ -542,9 +547,67 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         { compact, textLines: [res.ok ? '已收回原作者写权，替补只能接管原切片' : res.message] });
     }
     if (command === 'pause' || command === 'resume') {
-      const res = setBlueprintPaused({ workspaceRoot, blueprintPath, conversationId, paused: command === 'pause', dataDir });
+      const res = setBlueprintPaused({
+        workspaceRoot,
+        blueprintPath,
+        conversationId,
+        paused: command === 'pause',
+        reason: typeof flags.reason === 'string' ? flags.reason : '',
+        force: Boolean(flags.force),
+        dataDir
+      });
       return emitBlueprintOutput({ command, ...res }, res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR,
-        { compact, textLines: [res.ok ? (res.paused ? '暂停新派工（注意：Antigravity 宿主不会对 Swarm worker 触发插件钩子，请立即在看板发一条 [done] 休眠声明或取消/退役 monitor，避免 paused 期间每 3–9 分钟被 [stall] 反复唤醒空耗额度；复工请执行 resume）' : '恢复前请对账在途成员') : res.message] });
+        { compact, textLines: [res.ok ? (res.paused ? '暂停新派工（已挂起自动换脑；注意：Antigravity 宿主不会对 Swarm worker 触发插件钩子，请立即在看板发一条 [done] 休眠声明或取消/退役 monitor，避免 paused 期间每 3–9 分钟被 [stall] 反复唤醒空耗额度；复工请执行 resume）' : '恢复前请对账在途成员') : res.message] });
+    }
+    if (command === 'yield') {
+      const res = yieldBlueprintSession({
+        workspaceRoot,
+        blueprintPath,
+        conversationId,
+        reason: typeof flags.reason === 'string' && flags.reason.trim() ? flags.reason.trim() : 'watermark',
+        projectId: typeof flags['project-id'] === 'string' ? flags['project-id'] : '',
+        model: typeof flags.model === 'string' ? flags.model : '',
+        dataDir,
+        appDataDir
+      });
+      const needsDecisionCodes = new Set(['OUT_OF_SCOPE_DIRTY', 'LOW_QUOTA_PAUSED', 'CYCLE_HARD_STOPPED', 'BLUEPRINT_IN_PROGRESS', 'ACTIVE_WORKERS_REMAIN']);
+      const exitCode = res.ok
+        ? CLI_EXIT_CODES.OK
+        : (needsDecisionCodes.has(res.code) ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.ERROR);
+      const textLines = res.ok
+        ? ['已收口退场并释放租约（state=awaiting_fresh_session）：请直接结束本轮回复，天工 Sidecar 核验本会话彻底空闲后将自动拉起全新干净会话继续推进。']
+        : [`! ${res.message || res.code || '退场换脑失败'}`];
+      return emitBlueprintOutput({ command, ...res }, exitCode, {
+        compact,
+        textLines,
+        doneFields: {
+          cycleState: res.cycle?.state || res.blueprint?.runtime?.cycle?.state || '',
+          code: res.code || ''
+        }
+      });
+    }
+    if (command === 'claim') {
+      const res = claimBlueprintSession({
+        workspaceRoot,
+        blueprintPath,
+        conversationId,
+        projectId: typeof flags['project-id'] === 'string' ? flags['project-id'] : '',
+        model: typeof flags.model === 'string' ? flags.model : '',
+        force: Boolean(flags.force),
+        dataDir,
+        appDataDir
+      });
+      const exitCode = res.ok
+        ? CLI_EXIT_CODES.OK
+        : (res.code === 'ACTIVE_OWNER_RUNNING' ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.ERROR);
+      const textLines = res.ok
+        ? [`已认领蓝图租约（generation=${res.generation || 1}），请先执行 status 核对客观待办后继续推进。`]
+        : [`! ${res.message || res.code || '认领蓝图失败'}`];
+      return emitBlueprintOutput({ command, ...res }, exitCode, {
+        compact,
+        textLines,
+        doneFields: { generation: res.generation || 0, code: res.code || '' }
+      });
     }
     if (command === 'init') {
       const input = await readBlueprintInputFromFlags(flags);
@@ -590,7 +653,6 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         doneFields: {
           status: res.status || '',
           code: res.code || '',
-          relayLinked: res.relayLinked,
           acceptanceCriteriaCount: criteria.length
         }
       });
@@ -696,17 +758,17 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         if (res.code === 'INVALID_STAGE') exitCode = CLI_EXIT_CODES.USAGE;
         else if (res.code === 'BLUEPRINT_NOT_EXECUTABLE') exitCode = CLI_EXIT_CODES.NEEDS_DECISION;
         else exitCode = CLI_EXIT_CODES.ERROR;
-      } else if (res.relaySync?.shouldRelay) {
+      } else if (res.cycleCheck?.shouldYield) {
         exitCode = CLI_EXIT_CODES.OK_WITH_WARNINGS;
-        outcome = 'relay_recommended';
+        outcome = 'cycle_recommended';
       }
       const textLines = [];
       if (!res.ok) {
         if (res.issues?.length) textLines.push(...res.issues.map(issue => `! ${issue}`));
         else textLines.push(`! ${res.message || res.code || '推进阶段失败'}`);
       } else {
-        if (res.relaySync?.shouldRelay) {
-          textLines.push(`[换棒告警 · 免截断] 阶段已完成且触达换棒红线：${(res.relaySync.reasons || []).join('；')}`);
+        if (res.cycleCheck?.shouldYield) {
+          textLines.push(`[自动换脑提醒 · 免截断] 阶段已落地且触达换脑红线：${(res.cycleCheck.reasons || []).join('；')}。请执行 blueprint-cli yield 释放租约并结束本轮，由 Sidecar 自动拉起干净新会话。`);
         }
         textLines.push(`已推进阶段 ${res.phase?.id || ''}（蓝图状态：${res.blueprintStatus || ''}）`);
       }
@@ -717,7 +779,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         doneFields: {
           phase: res.phase?.id || '',
           blueprintStatus: res.blueprintStatus || '',
-          shouldRelay: res.relaySync?.shouldRelay,
+          shouldYield: res.cycleCheck?.shouldYield,
           code: res.code || ''
         }
       });
@@ -883,7 +945,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         version: bp.version || 1,
         status: bp.status,
         kind: bp.kind,
-        relayLinked: bp.relay.linked,
+        cycle: bp.runtime?.cycle || null,
         generation: bp.runtime?.generation || 1,
         coordinatorWriteLocked: Boolean(bp.runtime?.coordinatorWriteLocked),
         acceptanceCriteria: criteria,
@@ -939,13 +1001,12 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         conversationId,
         abandoned: Boolean(flags.abandoned),
         reason: typeof flags.reason === 'string' ? flags.reason : '',
-        stopRelay: flags['keep-relay'] ? false : true,
         dataDir
       });
       const exitCode = res.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR;
       const textLines = res.ok
         ? [res.takeoverAbandoned
-            ? `已安全废弃原会话暂停且已硬停的孤儿蓝图：status=${res.blueprint?.status || 'abandoned'}`
+            ? `已安全废弃原会话暂停的孤儿蓝图：status=${res.blueprint?.status || 'abandoned'}`
             : `蓝图已收口：status=${res.blueprint?.status || 'completed'}`]
         : [`! ${res.message || res.code || '关闭蓝图失败'}`];
       return emitBlueprintOutput({ command: 'close', ...res }, exitCode, {

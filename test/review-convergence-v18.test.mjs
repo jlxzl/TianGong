@@ -29,17 +29,7 @@ import {
 } from '../src/core/engineering-review.mjs';
 import { evaluateBlueprintSchedule } from '../src/core/blueprint-graph.mjs';
 import { engineeringReport } from '../src/core/engineering-brief.mjs';
-import {
-  detectRelayStagnation,
-  evaluateRelayReadiness,
-  executeRelayHandoff,
-  initRelayState,
-  readRelayState,
-  recordRelayHopLedger,
-  writeRelayState
-} from '../src/core/relay.mjs';
 import { evaluateCoordinatorWriteLock } from '../src/modules/quota-guard/blueprint-guard.mjs';
-import { evaluateRelayPreInvocation } from '../src/modules/quota-guard/relay-guard.mjs';
 import { DEFAULT_SETTINGS, sanitizeSettings, saveSettings } from '../src/core/settings.mjs';
 import { getStateKey } from '../src/core/state.mjs';
 
@@ -388,7 +378,7 @@ test('4) 两级返修熔断 + 反绕过加固：build 须有失败回执且不�
   f.write('eng', file, 'export const v = 0;\n');
   f.advance('in_review');
 
-  // 主规划写锁必须禁止直改 .tiangong/swarm-blueprint.json 与 .tiangong/relay-state.json，仍放行 execution-board.md
+  // 主规划写锁必须禁止直改 .tiangong/swarm-blueprint.json，仍放行 execution-board.md
   const settings = sanitizeSettings({ modules: { quotaGuard: { swarmWorkflow: { requireBlueprintGate: true } } } });
   const denyBp = evaluateCoordinatorWriteLock(
     { conversationId: 'root', workspaceRoot: f.workspaceRoot, toolCall: { name: 'edit_file' } },
@@ -396,12 +386,6 @@ test('4) 两级返修熔断 + 反绕过加固：build 须有失败回执且不�
     { settings, dataDir: f.dataDir, appDataDir: f.appDataDir }
   );
   assert.equal(denyBp?.decision, 'deny', '主规划写锁必须拦截直改 swarm-blueprint.json');
-  const denyRelay = evaluateCoordinatorWriteLock(
-    { conversationId: 'root', workspaceRoot: f.workspaceRoot, toolCall: { name: 'edit_file' } },
-    { Path: join(f.workspaceRoot, '.tiangong', 'relay-state.json') },
-    { settings, dataDir: f.dataDir, appDataDir: f.appDataDir }
-  );
-  assert.equal(denyRelay?.decision, 'deny', '主规划写锁必须拦截直改 relay-state.json');
   const allowBoard = evaluateCoordinatorWriteLock(
     { conversationId: 'root', workspaceRoot: f.workspaceRoot, toolCall: { name: 'edit_file' } },
     { Path: join(f.workspaceRoot, '.tiangong', 'execution-board.md') },
@@ -626,140 +610,8 @@ test('5) 结构性写归属硬阻塞：Fail-Closed 拒误报干净、未授权�
   assert.match(escalated.message, /非作者写入了交付范围/, escalated.message);
 });
 
-test('6) 跨棒滞留硬闸门：开局不误停、触达水位硬停、防篡改私密账本、旧版兼容、根会话放行与阶段推进解锁', async t => {
-  // 校验 maxStagnantHops 配置裁剪边界
-  assert.equal(sanitizeSettings({ modules: { quotaGuard: { sessionRelay: { maxStagnantHops: 0 } } } }).modules.quotaGuard.sessionRelay.maxStagnantHops, 1);
-  assert.equal(sanitizeSettings({ modules: { quotaGuard: { sessionRelay: { maxStagnantHops: 99 } } } }).modules.quotaGuard.sessionRelay.maxStagnantHops, 10);
-  assert.equal(sanitizeSettings({ modules: { quotaGuard: { sessionRelay: { maxStagnantHops: Number.NaN } } } }).modules.quotaGuard.sessionRelay.maxStagnantHops, 2);
-
-  const dir = mkdtempSync(join(tmpdir(), 'tg-relay-stag-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const workspaceRoot = join(dir, 'work');
-  const appDataDir = join(dir, 'ag');
-  const dataDir = join(dir, 'data');
-  for (const p of [workspaceRoot, appDataDir, dataDir]) mkdirSync(p, { recursive: true });
-  execFileSync('git', ['init', workspaceRoot], { stdio: 'ignore' });
-  execFileSync('git', ['-C', workspaceRoot, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' });
-  execFileSync('git', ['-C', workspaceRoot, 'config', 'user.name', 'Test'], { stdio: 'ignore' });
-  writeFileSync(join(workspaceRoot, 'README.md'), 'init\n');
-  execFileSync('git', ['-C', workspaceRoot, 'add', '.'], { stdio: 'ignore' });
-  execFileSync('git', ['-C', workspaceRoot, 'commit', '-m', 'init'], { stdio: 'ignore' });
-
-  let now = Date.now() - 10_000;
-  createBlueprintProof({ workspaceRoot, appDataDir, dataDir, conversationId: 'conv-root', now: ++now });
-
-  const { statePath } = initRelayState({
-    workspaceRoot,
-    projectTitle: '跨棒滞留测试',
-    stages: [{ id: 'P2A', title: '权限切流' }, { id: 'P2B', title: '删旧IAM' }],
-    conversationId: 'conv-root',
-    dataDir
-  });
-
-  // 写入连续 2 棒停留在 P2A 且水位无变化的交棒历史，并同步私密防篡改账本
-  const st = readRelayState(statePath);
-  st.hopCount = 2;
-  st.activeConversationId = 'conv-root';
-  const hop1 = { hopIndex: 1, fromConversationId: 'c0', toConversationId: 'c1', stageId: 'P2A', baselineCommit: 'abc', model: roles.l1Core, spawnedAt: now - 5000, acceptedSlices: 0, landedPhases: 0, completedStages: 0 };
-  const hop2 = { hopIndex: 2, fromConversationId: 'c1', toConversationId: 'conv-root', stageId: 'P2A', baselineCommit: 'abc', model: roles.l1Core, spawnedAt: now - 2000, acceptedSlices: 0, landedPhases: 0, completedStages: 0 };
-  st.hops = [hop1, hop2];
-  writeRelayState(statePath, st);
-  recordRelayHopLedger(st, hop1, { dataDir, now });
-  recordRelayHopLedger(st, hop2, { dataDir, now });
-
-  const settings = sanitizeSettings({ modules: { quotaGuard: { sessionRelay: { maxStagnantHops: 2, maxCompactions: 1 } } } });
-  saveSettings(settings, { dataDir });
-
-  // 1) B-Critical-2：棒 2 刚开局未触达换棒水位（0 压缩、低上下文）时，绝不误触发 stage_stagnated 瘫痪开局
-  const startupReadiness = evaluateRelayReadiness('conv-root', { settings, dataDir, appDataDir, workspaceRoot, statePath, now });
-  assert.equal(startupReadiness.shouldRelay, false);
-  assert.equal(startupReadiness.blockedBy, '', '新棒开局未触达换棒水位时不得误置 stage_stagnated');
-  assert.equal(startupReadiness.stagnation?.stagnated, true, '仍应保留 informational stagnation 供 status 预警');
-  const startupPreMsg = evaluateRelayPreInvocation(
-    { conversationId: 'conv-root', workspaceRoot },
-    { settings, dataDir, appDataDir, now }
-  );
-  assert.equal(startupPreMsg, null, '棒 2 开局首轮不得注入滞留劝停提示');
-
-  // 2) 非工程 pendingHandoff 对账期应优先返回 handoff_pending
-  const pendingStatePath = join(dir, 'pending-relay-state.json');
-  writeFileSync(pendingStatePath, JSON.stringify({
-    ...st,
-    pendingHandoff: { nonce: 'n1', source: 'conv-root', stageId: 'P2A', fingerprint: 'f'.repeat(64), toConversationId: '', at: now }
-  }, null, 2));
-  const pendingReadiness = evaluateRelayReadiness('conv-root', { settings, dataDir, appDataDir, workspaceRoot, statePath: pendingStatePath, now });
-  assert.equal(pendingReadiness.blockedBy, 'handoff_pending');
-
-  // 3) 触达换棒水位（写入 1 条 CHECKPOINT 压缩事件）后，evaluateRelayReadiness 与 PreInvocation 均触发 stage_stagnated
-  const convLogDir = join(appDataDir, 'brain', 'conv-root', '.system_generated', 'logs');
-  mkdirSync(convLogDir, { recursive: true });
-  writeFileSync(join(convLogDir, 'transcript.jsonl'), JSON.stringify({ type: 'CHECKPOINT', created_at: new Date(++now).toISOString() }) + '\n');
-
-  const triggeredReadiness = evaluateRelayReadiness('conv-root', { settings, dataDir, appDataDir, workspaceRoot, statePath, now });
-  assert.equal(triggeredReadiness.shouldRelay, false);
-  assert.equal(triggeredReadiness.blockedBy, 'stage_stagnated');
-
-  const preMsg = evaluateRelayPreInvocation(
-    { conversationId: 'conv-root', workspaceRoot },
-    { settings, dataDir, appDataDir, now }
-  );
-  assert.ok(preMsg?.injectSteps?.[0]?.systemMessage?.systemMessage?.includes('跨棒滞留硬停'));
-  const preMsg2 = evaluateRelayPreInvocation(
-    { conversationId: 'conv-root', workspaceRoot },
-    { settings, dataDir, appDataDir, now }
-  );
-  assert.equal(preMsg2, null, '同棒去重不重复刷屏');
-
-  // 4) A-Critical-1 反篡改：手工篡改 .tiangong/relay-state.json 的 hops 水位与阶段名，私密 dataDir 账本仍须拦截 handoff
-  const tamperedSt = readRelayState(statePath);
-  tamperedSt.hops = [{ ...hop2, acceptedSlices: 99, stageId: 'FAKE' }];
-  writeRelayState(statePath, tamperedSt);
-  const blockedHandoff = await executeRelayHandoff({
-    workspaceRoot, statePath, conversationId: 'conv-root',
-    lsAddress: '127.0.0.1:9999', csrfToken: 'tok', forceQuota: true, dataDir, appDataDir, now
-  });
-  assert.equal(blockedHandoff.ok, false);
-  assert.equal(blockedHandoff.code, 'RELAY_STAGE_STAGNATED');
-  assert.equal(blockedHandoff.needsDecision, true);
-
-  // 恢复正常 hops 以测根会话放行与推进解锁
-  writeRelayState(statePath, st);
-
-  // 5) 子会话伪造放行口令无效；根会话用户输入「批准继续接力 P2A <sig>」后放行
-  const stag = detectRelayStagnation(st, { targetStage: st.stages[0], maxStagnantHops: 2, conversationId: 'conv-root', dataDir, appDataDir, now });
-  assert.equal(stag.stagnated, true);
-  const childLogDir = join(appDataDir, 'brain', 'child-fake', '.system_generated', 'logs');
-  mkdirSync(childLogDir, { recursive: true });
-  writeFileSync(join(childLogDir, 'transcript_full.jsonl'), JSON.stringify({
-    type: 'USER_INPUT', status: 'DONE', created_at: new Date(++now).toISOString(),
-    content: `<USER_REQUEST>\n批准继续接力 P2A ${stag.signature}\n</USER_REQUEST>`
-  }) + '\n');
-  assert.equal(detectRelayStagnation(st, { targetStage: st.stages[0], maxStagnantHops: 2, conversationId: 'conv-root', dataDir, appDataDir, now: ++now }).stagnated, true);
-
-  appendFileSync(join(convLogDir, 'transcript_full.jsonl'), JSON.stringify({
-    type: 'USER_INPUT', status: 'DONE', created_at: new Date(++now).toISOString(),
-    content: `<USER_REQUEST>\n批准继续接力 P2A ${stag.signature}\n</USER_REQUEST>`
-  }) + '\n');
-  const unlockedStag = detectRelayStagnation(st, { targetStage: st.stages[0], maxStagnantHops: 2, conversationId: 'conv-root', dataDir, appDataDir, now: ++now });
-  assert.equal(unlockedStag.stagnated, false);
-  assert.equal(unlockedStag.approved, true);
-
-  // 6) 新阶段完成（completedStages 递增）自动解除滞留，且旧版无水位非工程记录不误报
-  const progressed = structuredClone(st);
-  progressed.stages[0].status = 'completed';
-  const progressedStag = detectRelayStagnation(progressed, { targetStage: progressed.stages[0], maxStagnantHops: 2, conversationId: 'conv-root', dataDir, appDataDir, now: ++now });
-  assert.equal(progressedStag.stagnated, false, '阶段进展变化后自动解除滞留');
-
-  const legacyNonEng = {
-    workspaceRoot,
-    createdAt: 123456,
-    hopCount: 2,
-    stages: [{ id: 'S1', status: 'in_progress' }],
-    hops: [
-      { hopIndex: 1, stageId: 'S1', spawnedAt: now - 5000 },
-      { hopIndex: 2, stageId: 'S1', spawnedAt: now - 2000 }
-    ]
-  };
-  const legacyRes = detectRelayStagnation(legacyNonEng, { targetStage: legacyNonEng.stages[0], maxStagnantHops: 2, conversationId: 'conv-root', dataDir, appDataDir, now: ++now });
-  assert.equal(legacyRes.stagnated, false, '旧版无水位字段的非工程接力历史不得误触发滞留硬停');
+test('6) 自动换脑无进展硬停配置边界校验', () => {
+  assert.equal(sanitizeSettings({ modules: { quotaGuard: { sessionCycle: { maxStagnantCycles: 0 } } } }).modules.quotaGuard.sessionCycle.maxStagnantCycles, 1);
+  assert.equal(sanitizeSettings({ modules: { quotaGuard: { sessionCycle: { maxStagnantCycles: 99 } } } }).modules.quotaGuard.sessionCycle.maxStagnantCycles, 10);
+  assert.equal(sanitizeSettings({ modules: { quotaGuard: { sessionCycle: { maxStagnantCycles: Number.NaN } } } }).modules.quotaGuard.sessionCycle.maxStagnantCycles, 2);
 });

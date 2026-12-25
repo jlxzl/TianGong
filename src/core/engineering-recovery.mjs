@@ -7,7 +7,6 @@ import { collectBlueprintReceipts } from './blueprint-evidence.mjs';
 import { collectActiveLeases, requiresMigration } from './blueprint-graph.mjs';
 import { addedMemberReceipt } from './engineering-metrics.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
-import { getWorkspaceRelayStatePath, readRelayState } from './relay.mjs';
 import { requirePlainPath } from './secret-scan.mjs';
 import { getStateKey, updateStateKey } from './state.mjs';
 import { classifyToolResult, pendingToolBatch, resultHeader, toolCallKey } from './tool-result.mjs';
@@ -25,14 +24,12 @@ const active = a => writable(a) && ['reserved', 'confirmed', 'unconfirmed_timeou
 function eligible(bp, ctx) {
   if (bp?.kind !== 'engineering' || !bp.runtime || requiresMigration(bp) || bp.paused || !['ready', 'executing'].includes(bp.status) ||
       !isSafeConversationId(bp.activeConversationId) || (ctx.conversationId && ctx.conversationId !== bp.activeConversationId) ||
-      ctx.inQuotaWindDown || ctx.quotaBlocked || ctx.safetyBlocked || ctx.pendingHandoff || ctx.retired || ctx.dryRun ||
+      ctx.inQuotaWindDown || ctx.quotaBlocked || ctx.safetyBlocked || ctx.dryRun ||
       ctx.parentConversationId || (ctx.rootConversationId && ctx.rootConversationId !== bp.activeConversationId) ||
       !isAbsolute(bp.workspaceRoot) || (ctx.workspaceRoot && relative(bp.workspaceRoot, ctx.workspaceRoot)) ||
       !bp.approvalHash || bp.approvalHash !== computeBlueprintHash(bp)) return false;
-  if (!bp.relay?.linked) return true;
-  const relay = readRelayState(getWorkspaceRelayStatePath(bp.workspaceRoot));
-  return relay?.enabled && !relay.hardStopped && !relay.pendingHandoff && relay.activeConversationId === bp.activeConversationId &&
-    !relative(bp.workspaceRoot, relay.workspaceRoot);
+  const cycleState = bp.runtime?.cycle?.state || 'running';
+  return cycleState === 'running';
 }
 
 // 一次仅取完整尾页。优先读完整转录避免精简版 tool_calls 截断，半行、断点和截断均不能充当终态或将旧失败串入下一轮。

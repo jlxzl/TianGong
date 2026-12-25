@@ -1519,7 +1519,7 @@ export function scanPrefixFingerprintsOnce({
       };
 
       if (diskNeedsWrite) {
-        atomicWriteFileSync(filePath, JSON.stringify(nextState, null, 2) + '\n');
+        atomicWriteFileSync(filePath, JSON.stringify(nextState));
       }
 
       return {

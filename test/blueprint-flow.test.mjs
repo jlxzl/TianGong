@@ -17,7 +17,6 @@ import {
   initBlueprint,
   readBlueprint
 } from '../src/core/blueprint.mjs';
-import { readRelayState } from '../src/core/relay.mjs';
 import { readSessionFleet } from '../src/core/fleet-view.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { readEvents } from '../src/core/events.mjs';
@@ -25,7 +24,7 @@ import { runBlueprintCli } from '../src/cli/blueprint-cli.mjs';
 import { createBlueprintProof } from './helpers/blueprint-proof.mjs';
 import { createBlueprintFixtureEnv, makeSampleEngineeringBlueprint } from './helpers/blueprint-fixture.mjs';
 
-test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、Wave 0 门禁、自动联动接力、Stop 闭环与压缩重注', () => {
+test('blueprint + sessionCycle + Hook 全链路闭环：前置拦截、确认解锁、Wave 0 门禁、换脑检测、Stop 闭环与压缩重注', () => {
   const env = createBlueprintFixtureEnv();
   try {
     const now = 1_796_900_000_000;
@@ -53,7 +52,7 @@ test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、W
     }, { ...env, now: now + 10 });
     assert.equal(skipBp.decision, 'allow');
 
-    // 2) 初始化含 2 个 Phase 且有真机环境缺口的蓝图 -> 进入 needs_confirmation 并自动联动生成 relay-state.json
+    // 2) 初始化含 2 个 Phase 且有真机环境缺口的蓝图 -> 进入 needs_confirmation
     const twoPhaseInput = makeSampleEngineeringBlueprint({
       envCheck: { checked: true, available: ['node'], gaps: ['缺少本地 Redis'], degradationPlan: '降级并按 4 项披露' },
       phases: [
@@ -80,12 +79,9 @@ test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、W
     });
     assert.equal(initRes.ok, true);
     assert.equal(initRes.status, 'needs_confirmation');
-    assert.equal(initRes.relayLinked, true);
     assert.equal(existsSync(join(env.workspaceRoot, BLUEPRINT_REL_PATH)), true);
     assert.equal(existsSync(join(env.workspaceRoot, '.tiangong', 'execution-board.md')), true);
-    const relayState = readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json'));
-    assert.ok(relayState, '多 Phase 蓝图必须自动初始化 .tiangong/relay-state.json');
-    assert.deepEqual(relayState.stages.map((s) => s.id), ['P1', 'P2']);
+    assert.equal(initRes.blueprint.runtime.cycle.state, 'running');
 
     // needs_confirmation 态仍拦截派工
     const waitConfirm = dispatchHookEvent('PreToolUse', {
@@ -203,7 +199,7 @@ test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、W
     assert.deepEqual(scopeRes.inScope, ['src/shared/types.mjs', 'src/mod-a/core.mjs']);
     assert.deepEqual(scopeRes.outOfScope, ['src/unauthorized/hack.mjs']);
 
-    // 8) 主规划的完成声明不能落地，独立取证通过后才同步 relay。
+    // 8) 主规划的完成声明不能落地，独立取证通过后返回自动换脑评估。
     for (const stage of ['build', 'review', 'verify', 'land']) {
       const claimed = advanceBlueprintStage({ ...proof.opts(), phaseId: 'P1', stage, status: 'completed',
         rounds: 2, cleanZero: true, evidence: '实机 CLI 跑通', commitHash: 'abc1234' });
@@ -211,8 +207,7 @@ test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、W
     }
     const landRes = proof.land('P1');
     assert.equal(landRes.ok, true);
-    assert.equal(landRes.relaySync?.synced, true);
-    assert.equal(landRes.relaySync?.shouldRelay, true, '已触发 1 次压缩且尚有 P2，应立即提示换棒');
+    assert.equal(landRes.cycleCheck?.shouldYield, true, '已触发 1 次压缩且尚有 P2，应立即提示换脑');
 
     // 9) Fleet 视图聚合包含完整 5 段蓝图摘要
     const fleet = readSessionFleet(convId, {
@@ -224,16 +219,14 @@ test('blueprint + relay + Hook 全链路闭环：前置拦截、确认解锁、W
     assert.equal(fleet.found, true);
     assert.ok(fleet.blueprint, 'Fleet 视图应返回已绑定的全链路蓝图');
     assert.equal(fleet.blueprint.activePhaseId, 'P2');
-    assert.equal(fleet.blueprint.relayLinked, true);
+    assert.equal(fleet.blueprint.cycleState, 'running');
     assert.equal(fleet.blueprint.phases[0].stages.land, 'completed');
 
-    // 10) 换棒提醒不等于交付；P2 未做时只能明确放弃并停用接力链。
+    // 10) 换脑提醒不等于交付；P2 未做时只能明确放弃。
     assert.equal(closeBlueprint(proof.opts()).ok, false);
-    assert.equal(readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json')).enabled, true);
     const closed = closeBlueprint({ ...proof.opts(), abandoned: true, reason: '明确放弃二期' });
     assert.equal(closed.ok, true);
     assert.equal(readBlueprint(join(env.workspaceRoot, BLUEPRINT_REL_PATH)).status, 'abandoned');
-    assert.equal(readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json')).enabled, false);
 
     // 审计事件已记录关键规则，新图冻结阻塞属于整批派工检查。
     const events = readEvents({ dataDir: env.dataDir, limit: 50 });

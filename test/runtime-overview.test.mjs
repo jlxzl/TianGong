@@ -169,7 +169,6 @@ test('runtime-overview: buildCapabilitiesSnapshot 读取真实插件规则、技
   assert.ok(cap.skills.some((s) => s.id === 'flow-image' && s.description.length > 10));
   assert.ok(cap.skills.some((s) => s.id === 'pause' && s.description.length > 10));
   assert.ok(cap.skills.some((s) => s.id === 'resume' && s.description.length > 10));
-  assert.ok(cap.skills.some((s) => s.id === 'relay' && s.description.length > 10));
   assert.ok(cap.skills.some((s) => s.id === 'ui-craft' && s.description.length > 10));
   assert.deepEqual(cap.guardSummary.uiCraft, {
     enabled: true,
@@ -213,18 +212,18 @@ test('runtime-overview: buildCapabilitiesSnapshot 读取真实插件规则、技
     true
   );
 
-  const reviewAndRelayOff = cloneDefaults();
-  reviewAndRelayOff.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
-  reviewAndRelayOff.modules.quotaGuard.sessionRelay.enabled = false;
+  const reviewAndCycleOff = cloneDefaults();
+  reviewAndCycleOff.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
+  reviewAndCycleOff.modules.quotaGuard.sessionCycle.enabled = false;
   assert.equal(
-    buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: reviewAndRelayOff }).hooks.find((h) => h.event === 'Stop').active,
+    buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: reviewAndCycleOff }).hooks.find((h) => h.event === 'Stop').active,
     true
   );
 
   const onlyLegacyThreeOff = cloneDefaults();
   onlyLegacyThreeOff.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
   onlyLegacyThreeOff.modules.quotaGuard.liveVerification.stopGateEnabled = false;
-  onlyLegacyThreeOff.modules.quotaGuard.sessionRelay.enabled = false;
+  onlyLegacyThreeOff.modules.quotaGuard.sessionCycle.enabled = false;
   assert.equal(
     buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: onlyLegacyThreeOff }).hooks.find((h) => h.event === 'Stop').active,
     true,
@@ -236,7 +235,7 @@ test('runtime-overview: buildCapabilitiesSnapshot 读取真实插件规则、技
   stopOffSettings.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
   stopOffSettings.modules.quotaGuard.dailyReview.stopGateEnabled = false;
   stopOffSettings.modules.quotaGuard.liveVerification.stopGateEnabled = false;
-  stopOffSettings.modules.quotaGuard.sessionRelay.enabled = false;
+  stopOffSettings.modules.quotaGuard.sessionCycle.enabled = false;
   const stopOffCap = buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: stopOffSettings });
   const stopHook = stopOffCap.hooks.find((h) => h.event === 'Stop');
   assert.equal(stopHook.active, false);

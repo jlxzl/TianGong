@@ -772,7 +772,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
     if (!fileKey || !raw) return;
     if (
       isScratchOrTempPath(raw) ||
-      /(?:^|\/)(?:\.tiangong\/(?:execution-board\.md|relay-state\.json|swarm-blueprint\.json|pause-checkpoint\.md)|\.claude\/plans\/)/i.test(raw.replace(/\\/g, '/'))
+      /(?:^|\/)(?:\.tiangong\/(?:execution-board\.md|swarm-blueprint\.json|pause-checkpoint\.md)|\.claude\/plans\/)/i.test(raw.replace(/\\/g, '/'))
     ) {
       return;
     }
@@ -1695,13 +1695,11 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
   const isCommit = exitKind === 'commit';
   try {
     const { keys } = loadState({ dataDir, key: conversationId, now });
-    const binding = keys[`${conversationId}::relayBinding`];
     recordDailyReviewIntercept(isCommit ? 'interceptedCommit' : 'interceptedStop', {
       dataDir, now: replay?.ts ?? now, conversationId, attemptId, retry: !stored,
       batchKey: [normalizeRawFilePath(resolveWorkspaceHintFromPayload(payload)), analysis.writeAnchor],
       anchored: analysis.anchored,
       version: typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : readInstalledVersion(resolvePluginRootDir(), ''),
-      relay: binding?.statePath && !binding.cleared,
       evolution: keys[`${conversationId}::evolveSubmitted`]?.conversationId === conversationId,
       target: `${analysis.substantiveFileCount} 文件 / 约 ${analysis.changedLines} 行`,
       reason: isCommit

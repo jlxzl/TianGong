@@ -21,7 +21,6 @@ import {
   scopesOverlap,
   validateBlueprint
 } from '../src/core/blueprint.mjs';
-import { buildRelayPrompt, readRelayState, updateRelayState } from '../src/core/relay.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { runBlueprintCli } from '../src/cli/blueprint-cli.mjs';
 import { initEmptyGitRepo } from './helpers/blueprint-proof.mjs';
@@ -303,7 +302,6 @@ test('blueprint acceptanceCriteria: 向后兼容、指纹感知、执行板渲�
     const initJson = JSON.parse(initJsonRes.stdout);
     assert.deepEqual(initJson.acceptanceCriteria, criteria);
     assert.equal(initJson.acceptanceCriteriaCount, 2);
-    assert.equal(initJson.relayLinked, true);
 
     const statusJsonRes = await captureCli(['status', '--workspace', env.workspaceRoot, '--conversation', convId, '--data-dir', env.dataDir]);
     assert.equal(statusJsonRes.code, 0);
@@ -325,29 +323,7 @@ test('blueprint acceptanceCriteria: 向后兼容、指纹感知、执行板渲�
     assert.ok(initTextRes.stdout.includes(`- [ ] ${criteria[0]}`));
     assert.match(initTextRes.stdout, /acceptanceCriteriaCount=2/);
 
-    // 4) 多 Phase 蓝图联动 relay-state 自动透传 acceptanceCriteria，且接力开场白原样包含全部验收锚点
-    const relayStatePath = join(env.workspaceRoot, '.tiangong', 'relay-state.json');
-    const relayState = readRelayState(relayStatePath);
-    assert.ok(relayState);
-    assert.deepEqual(relayState.acceptanceCriteria, criteria);
-
-    const handoffPrompt = buildRelayPrompt(relayState, {
-      targetStage: relayState.stages[1],
-      branch: 'main',
-      baselineCommit: 'abc1234',
-      appDataDir: env.appDataDir
-    });
-    assert.match(handoffPrompt, /【原始硬性验收锚点（严禁漂移或遗漏）】/);
-    for (const c of criteria) {
-      assert.ok(handoffPrompt.includes(`- [ ] ${c}`), `接力开场白必须原样包含验收锚点：${c}`);
-    }
-
-    // 5) 同活跃链重 init 更新 acceptanceCriteria 时，同步更新 relay-state.json 并保留既有 hop 历史
-    updateRelayState(relayStatePath, (cur) => {
-      cur.hopCount = 1;
-      cur.hops = [{ hopIndex: 1, fromConversationId: 'c-0', toConversationId: convId, stageId: 'P1', baselineCommit: 'abc', model: 'm', spawnedAt: now }];
-      return cur;
-    });
+    // 4) 同活跃蓝图开工前追加 acceptanceCriteria 时，必须重算 approvalHash 并保留原蓝图 ID
     const updatedCriteria = [...criteria, '新增第三条不可漂移硬约束'];
     const beforeUpdate = readBlueprint(join(env.workspaceRoot, BLUEPRINT_REL_PATH));
     const rewritten = mapRequirements(updatedCriteria);
@@ -360,9 +336,6 @@ test('blueprint acceptanceCriteria: 向后兼容、指纹感知、执行板渲�
     assert.equal(reInitRes.ok, true, reInitRes.message);
     assert.notEqual(reInitRes.blueprint.approvalHash, beforeUpdate.approvalHash);
     assert.deepEqual(reInitRes.blueprint.requirements, mapRequirements(updatedCriteria));
-    const syncedRelay = readRelayState(relayStatePath);
-    assert.equal(syncedRelay.hopCount, 1);
-    assert.deepEqual(syncedRelay.acceptanceCriteria, updatedCriteria);
 
     // 6) R1 回归(m1): 非字符串脏元素不得被强转混入 acceptanceCriteria 或其他字符串数组字段
     const dirtyBp = sanitizeBlueprint(makeSampleEngineeringBlueprint({

@@ -7,7 +7,7 @@ description: >-
 
 # 天工安全收工交接（/handoff）
 
-**核心职责边界**：本流程适用于**彻底收工换新会话或低配额强收尾**（若仅为临时合盖防截断、后续仍在当前会话继续，请用 `/pause` + `/resume`；若为已登记的多阶段无人值守长跑换棒，请用 `/relay`）。本流程由**顶层主会话**统一发起、分发通知并最终汇总；任何子会话（Swarm worker / helper、内置或自定义子代理、工作流子智能体）严禁自行写交接板或直接面向用户输出开场白，只负责落盘/整理已有成果并回报父会话。严禁跳过安全核对直接 `kill` 任何仍有未提交改动的成员。
+**核心职责边界**：本流程适用于**主动彻底收工换新会话或低配额强收尾**（若仅为临时合盖防截断、后续仍在当前会话继续，请用 `/pause` + `/resume`；若为无人值守工程蓝图在健康红线处换脑，直接用 `blueprint-cli yield` 交给 Sidecar 停旧启新）。本流程由**顶层主会话**统一发起、分发通知并最终汇总；任何子会话（Swarm worker / helper、内置或自定义子代理、工作流子智能体）严禁自行写交接板或直接面向用户输出开场白，只负责落盘/整理已有成果并回报父会话。严禁跳过安全核对直接 `kill` 任何仍有未提交改动的成员。
 
 ## 步骤 1：停新派工与全链路盘点
 
@@ -41,8 +41,8 @@ description: >-
   - 对使用了 `branch` / `share` 独立工作区且已确认合并或无未提交改动的其他在途子代理再按需清理，有未合改动的先保留并在交接板记明。
 
 - **活跃工程蓝图收口（若存在 `.tiangong/swarm-blueprint.json`）**：
-  - 若计划**彻底放弃旧蓝图**并由全新独立根会话重新 `blueprint-cli init`，须在**当前原根会话收尾前**先执行 `blueprint-cli close --workspace "<项目根>" --conversation "<当前根会话ID>" --abandoned --reason "<原因>"`（严禁只跑 `pause` + `relay-cli stop --hard-stop` 后让新根去碰壁；若旧根已暂停且硬停接力链、且原根与子成员均已空闲无在途租约，新根会话也可直接执行 `blueprint-cli close --workspace "<项目根>" --conversation "<新根会话ID>" --abandoned --reason "<原因>"` 安全废弃孤儿蓝图再重建）；
-  - 若需**沿用同一蓝图跨会话接棒**，请走 `/relay`（`relay-cli handoff` + 新根 `relay-cli reconcile`），不要关闭蓝图。
+  - 若计划**彻底放弃旧蓝图**并由全新独立根会话重新 `blueprint-cli init`，须在**当前原根会话收尾前**先执行 `blueprint-cli close --workspace "<项目根>" --conversation "<当前根会话ID>" --abandoned --reason "<原因>"`（若旧根已暂停且原根与子成员均已空闲无在途租约，新根会话也可直接执行 `blueprint-cli close --workspace "<项目根>" --conversation "<新根会话ID>" --abandoned --reason "<原因>"` 安全废弃孤儿蓝图再重建）；
+  - 若需**挂起无人值守自动换脑并留待下次手动新开窗口续跑**，请先执行 `blueprint-cli pause --reason handoff` 置为 `paused`（阻止 Sidecar 自动拉起），下次新会话执行 `blueprint-cli claim` 即可无缝接管。
 
 ## 步骤 4：主会话统一汇总、输出新会话提示词与结尾提醒
 

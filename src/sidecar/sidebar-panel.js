@@ -168,6 +168,50 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
   let mediaQueryList = null;
   let mediaQueryListener = null;
   let updateBadgeTimer = null;
+  let updateBadgeIdleId = null;
+  let receivedUpdateStateSignal = false;
+  let receivedReminderSignal = false;
+  let receivedSettingsSignal = false;
+  let lastQuotaAccountEmail = '';
+  let rememberedDefaultOverviewRange = null;
+
+  function syncObservedAccountEmail(rawEmail) {
+    const nextEmail = typeof rawEmail === 'string' ? rawEmail.trim().toLowerCase() : '';
+    if (!nextEmail) return;
+    if (lastQuotaAccountEmail && nextEmail !== lastQuotaAccountEmail) {
+      overviewSnapshotStore.clear();
+    }
+    lastQuotaAccountEmail = nextEmail;
+  }
+  const overviewSnapshotMap = new Map();
+  const OVERVIEW_SNAPSHOT_MAX = 4;
+  const overviewSnapshotStore = {
+    get(key) {
+      if (!overviewSnapshotMap.has(key)) return null;
+      const entry = overviewSnapshotMap.get(key);
+      overviewSnapshotMap.delete(key);
+      overviewSnapshotMap.set(key, entry);
+      return entry;
+    },
+    set(key, entry) {
+      if (!key || !entry || typeof entry !== 'object') return;
+      if (overviewSnapshotMap.has(key)) overviewSnapshotMap.delete(key);
+      overviewSnapshotMap.set(key, entry);
+      while (overviewSnapshotMap.size > OVERVIEW_SNAPSHOT_MAX) {
+        const oldest = overviewSnapshotMap.keys().next().value;
+        if (oldest === undefined) break;
+        overviewSnapshotMap.delete(oldest);
+      }
+    },
+    markAllStale() {
+      for (const entry of overviewSnapshotMap.values()) {
+        if (entry && typeof entry === 'object') entry.stale = true;
+      }
+    },
+    clear() {
+      overviewSnapshotMap.clear();
+    }
+  };
   let unsubHostEvents = null;
   let hasAvailableUpdate = false;
   let latestUpdateVersion = '';
@@ -652,8 +696,10 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
     }
   }
 
-  function handleUpdateStateSignal(updateState, { syncPanel = true } = {}) {
+  function handleUpdateStateSignal(updateState, { syncPanel = true, fromInitialPoll = false } = {}) {
     if (disposed || !updateState || typeof updateState !== 'object') return;
+    if (fromInitialPoll && receivedUpdateStateSignal) return;
+    if (!fromInitialPoll) receivedUpdateStateSignal = true;
     updateSidebarBadge(updateState);
     if (syncPanel && mountedPanel && typeof mountedPanel.updateUpdateState === 'function') {
       mountedPanel.updateUpdateState(updateState);
@@ -713,7 +759,20 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
     syncNavActiveClass();
   }
 
+  function cancelPendingInitialBadgeFetch() {
+    if (updateBadgeTimer) {
+      clearTimeout(updateBadgeTimer);
+      updateBadgeTimer = null;
+    }
+    if (updateBadgeIdleId !== null && typeof cancelIdleCallback === 'function') {
+      cancelIdleCallback(updateBadgeIdleId);
+      updateBadgeIdleId = null;
+    }
+  }
+
   function mountPanelInto(hostEl) {
+    // 面板挂载后 app.ts 会主动调用 panel.getState，取消尚未执行的侧栏首拉避免重复 RPC
+    cancelPendingInitialBadgeFetch();
     const instance = mountTianGongPanel(hostEl, {
       callHost: (method, params, timeoutMs) => native.callHost(method, params, timeoutMs),
       templateAst: TEMPLATE_AST,
@@ -721,6 +780,15 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
       version: VERSION,
       initialTheme: detectHostTheme(),
       initialHostHideEmail: detectHostHideAccountEmail(),
+      initialDefaultOverviewRange: rememberedDefaultOverviewRange || undefined,
+      overviewSnapshotStore,
+      onDefaultOverviewRangeChange: (nextRange) => {
+        if (typeof nextRange === 'string' && nextRange) {
+          receivedSettingsSignal = true;
+          rememberedDefaultOverviewRange = nextRange;
+        }
+      },
+      onQuotaAccountChange: syncObservedAccountEmail,
       onUpdateStateChange: (st) => handleUpdateStateSignal(st, { syncPanel: false }),
       onOpenReleaseNotes: (opts) => releaseNotesModal.open({ mode: 'history', ...(opts || {}) }),
       onNavigateConversation: navigateToConversation
@@ -1264,10 +1332,13 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
     if (disposed) return;
     disposed = true;
 
-    if (updateBadgeTimer) {
-      clearTimeout(updateBadgeTimer);
-      updateBadgeTimer = null;
-    }
+    cancelPendingInitialBadgeFetch();
+    overviewSnapshotStore.clear();
+    rememberedDefaultOverviewRange = null;
+    lastQuotaAccountEmail = '';
+    receivedUpdateStateSignal = false;
+    receivedReminderSignal = false;
+    receivedSettingsSignal = false;
     detachSidebarResizeObserver();
     if (themeObserver && typeof themeObserver.disconnect === 'function') {
       try {
@@ -1386,8 +1457,18 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
           ? payload
           : (eventName && typeof eventName === 'object' ? eventName.payload : null);
       if (name === 'quota-updated') {
+        syncObservedAccountEmail(data?.accountEmail);
         if (mountedPanel && typeof mountedPanel.updateQuota === 'function') {
           mountedPanel.updateQuota(data || null);
+        }
+        return;
+      }
+      if (name === 'settings-changed') {
+        // getClientPublicSettings() 广播扁平 insights 字段，兼容 modules.insights 嵌套结构
+        const savedRange = data?.insights?.defaultOverviewRange ?? data?.modules?.insights?.defaultOverviewRange;
+        if (typeof savedRange === 'string' && savedRange) {
+          receivedSettingsSignal = true;
+          rememberedDefaultOverviewRange = savedRange;
         }
         return;
       }
@@ -1397,7 +1478,8 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
         }
         return;
       }
-      if (name === 'insights-updated') {
+      if (name === 'insights-updated' || name === 'blueprint-cycle-changed') {
+        overviewSnapshotStore.markAllStale();
         if (mountedPanel && typeof mountedPanel.notifyInsightsUpdated === 'function') {
           mountedPanel.notifyInsightsUpdated();
         }
@@ -1409,6 +1491,7 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
         return;
       }
       if (name === 'reminder') {
+        receivedReminderSignal = true;
         const countFromPayload = data && typeof data === 'object' && typeof data.unreadCount === 'number'
           ? data.unreadCount
           : (reminderUnreadCount + 1);
@@ -1419,6 +1502,7 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
         return;
       }
       if (name === 'reminder-cleared') {
+        receivedReminderSignal = true;
         const nextCount = data && typeof data === 'object' && typeof data.unreadCount === 'number'
           ? data.unreadCount
           : 0;
@@ -1504,21 +1588,32 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
 
   syncSidebarAndRoute();
 
-  // 延迟读取本地缓存更新状态（零公网请求）：如有待装新版则展示「新版」徽章，如已完成更新则弹出更新说明
-  updateBadgeTimer = setTimeout(() => {
+  // 入口渲染完成后短暂让出主线程即拉取本地缓存更新与提醒状态（零公网请求，且不覆盖后到的实时事件）
+  const fetchInitialBadgeState = () => {
     updateBadgeTimer = null;
-    if (disposed) return;
+    updateBadgeIdleId = null;
+    if (disposed || mountedPanel) return;
     void native.callHost('panel.getState', {}).then((res) => {
       if (disposed || !res) return;
-      if (res.updateState) {
-        handleUpdateStateSignal(res.updateState);
+      const savedRange = res?.settings?.modules?.insights?.defaultOverviewRange;
+      if (!receivedSettingsSignal && typeof savedRange === 'string' && savedRange) {
+        rememberedDefaultOverviewRange = savedRange;
       }
-      if (res.reminders && typeof res.reminders.unreadCount === 'number') {
+      syncObservedAccountEmail(res?.quota?.accountEmail);
+      if (res.updateState && !receivedUpdateStateSignal) {
+        handleUpdateStateSignal(res.updateState, { fromInitialPoll: true });
+      }
+      if (!receivedReminderSignal && res.reminders && typeof res.reminders.unreadCount === 'number') {
         updateSidebarReminderBadge(res.reminders.unreadCount);
       }
     }).catch(() => {});
-  }, 1500);
-  if (updateBadgeTimer && typeof updateBadgeTimer.unref === 'function') {
-    updateBadgeTimer.unref();
+  };
+  if (typeof requestIdleCallback === 'function') {
+    updateBadgeIdleId = requestIdleCallback(fetchInitialBadgeState, { timeout: 250 });
+  } else {
+    updateBadgeTimer = setTimeout(fetchInitialBadgeState, 120);
+    if (updateBadgeTimer && typeof updateBadgeTimer.unref === 'function') {
+      updateBadgeTimer.unref();
+    }
   }
 })();

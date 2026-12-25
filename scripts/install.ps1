@@ -28,7 +28,6 @@ $files = @(
     @('skills\flow-image\SKILL.md', 'skills\flow-image\SKILL.md'),
     @('skills\pause\SKILL.md', 'skills\pause\SKILL.md'),
     @('skills\resume\SKILL.md', 'skills\resume\SKILL.md'),
-    @('skills\relay\SKILL.md', 'skills\relay\SKILL.md'),
     @('skills\review\SKILL.md', 'skills\review\SKILL.md'),
     @('skills\sculta-3d\SKILL.md', 'skills\sculta-3d\SKILL.md'),
     @('skills\swarm-playbook\SKILL.md', 'skills\swarm-playbook\SKILL.md'),
@@ -39,8 +38,8 @@ $files = @(
     @('dist\hook-dispatch.mjs', 'dist\hook-dispatch.mjs'),
     @('dist\mcp-server.mjs', 'dist\mcp-server.mjs'),
     @('dist\sidecar.mjs', 'dist\sidecar.mjs'),
+    @('dist\statistics-worker.mjs', 'dist\statistics-worker.mjs'),
     @('dist\relaunch-worker.mjs', 'dist\relaunch-worker.mjs'),
-    @('dist\relay-cli.mjs', 'dist\relay-cli.mjs'),
     @('dist\blueprint-cli.mjs', 'dist\blueprint-cli.mjs'),
     @('dist\ui-audit-cli.mjs', 'dist\ui-audit-cli.mjs'),
     @('dist\hygiene-audit-cli.mjs', 'dist\hygiene-audit-cli.mjs'),
@@ -70,7 +69,6 @@ New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\handoff'
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\flow-image') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\pause') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\resume') | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\relay') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\review') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\sculta-3d') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\swarm-playbook') | Out-Null
@@ -81,11 +79,15 @@ New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\evolve')
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'sidecars\native-bridge') | Out-Null
 
 # 清理遗留探针与已移除的旧版 MCP App HTML 产物（若存在）
-foreach ($legacy in @('probe-hook.mjs', 'probe-mcp.mjs', 'dist\app.html')) {
+foreach ($legacy in @('probe-hook.mjs', 'probe-mcp.mjs', 'dist\app.html', 'dist\relay-cli.mjs', 'skills\relay\SKILL.md')) {
     $legacyPath = Join-Path $TargetDir $legacy
     if (Test-Path -LiteralPath $legacyPath) {
         Remove-Item -Force -LiteralPath $legacyPath
     }
+}
+$legacyRelaySkillDir = Join-Path $TargetDir 'skills\relay'
+if ((Test-Path -LiteralPath $legacyRelaySkillDir) -and ((Get-ChildItem -Force -LiteralPath $legacyRelaySkillDir | Measure-Object).Count -eq 0)) {
+    Remove-Item -Force -LiteralPath $legacyRelaySkillDir
 }
 
 foreach ($pair in $files) {

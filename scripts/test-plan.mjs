@@ -15,7 +15,7 @@ const quick = [
 const timing = 'test/fresh-env-e2e.test.mjs';
 // 离线回放与 v0.22.3 历史旧库迁移专项：npm test 全量照跑，npm run test:t2 按需单跑，日常 related 未直触时自动剥离。
 export const t2Specialties = [
-  'w2b-replay', 'w2a-rules-replay', 'memory-replay', 'relay-replay',
+  'w2b-replay', 'w2a-rules-replay', 'memory-replay',
   'w1-r3-r3db', 'legacy-db-relocation', 'migration-boundaries'
 ].map(name => `test/${name}.test.mjs`);
 const t2Set = new Set(t2Specialties);
@@ -153,7 +153,7 @@ const indirect = [
   [/^src\/hooks\/|^src\/modules\/quota-guard\//, /^(hooks|hooks-cli-git|fresh-env-e2e)\./],
   [/^src\/mcp\//, /^mcp-and-bundle\./],
   [/^src\/sidecar\/.*\.mjs$/, /^(sidecar-bridge|w3a-build-sidecar)\./],
-  [/^src\/cli\//, /^(cli-contract-and-output|evolution-cli|blueprint|blueprint-flow|blueprint-regressions|relay|fresh-env-e2e)\./],
+  [/^src\/cli\//, /^(cli-contract-and-output|evolution-cli|blueprint|blueprint-flow|blueprint-regressions|blueprint-supervisor|fresh-env-e2e)\./],
   [/^scripts\/replay-memory-evolution\.mjs$/, /^w2b-replay\./],
   [/^scripts\/replay-evolution-labels\.mjs$/, /^w2a-rules-replay\./],
   [/^scripts\/replay-command-guard\.mjs$/, /^w3a-replay\./],

@@ -28,7 +28,7 @@
       "replay": {
         "command": "npm run test:t2",
         "paths": ["scripts/replay-*.mjs", "scripts/lib/memory-replay.mjs"],
-        "note": "离线回放分析脚本回归专项（含 w2b-replay/w2a-rules-replay/memory-replay/relay-replay，日常 related 默认剥离，npm test 全量照跑）"
+        "note": "离线回放分析脚本回归专项（含 w2b-replay/w2a-rules-replay/memory-replay，日常 related 默认剥离，npm test 全量照跑）"
       },
       "legacyMigration": {
         "command": "npm run test:t2",

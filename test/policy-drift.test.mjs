@@ -21,7 +21,7 @@ const CORE_ESCAPE_HATCHES = Object.freeze([
   '#skip-ui-craft',
   '#skip-3d',
   '#skip-plan-drift',
-  '#skip-relay',
+  '#skip-cycle',
   '#skip-hygiene',
   '#skip-codegraph',
   '#skip-research-remind',

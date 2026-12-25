@@ -15,7 +15,6 @@ test('历史宿主新增回执：识别固定改参头，拒绝同名引文、�
     assert.equal(addedMemberReceipt({ ...entry, ...patch }, 'worker-a'), false);
   }
 });
-import { getWorkspaceRelayStatePath } from '../src/core/relay.mjs';
 import { buildGenMetadataBlob } from './helpers/protobuf-fixture.mjs';
 
 const t0 = 1_800_000_000_000;
@@ -249,20 +248,11 @@ test('同候选新增独立审查轮才计重复，双审、验收复用、不�
   assert.equal(read().repeatedReviews, 1);
 });
 
-test('工程历史按同一蓝图相邻的已交权成果包核无进展棒，断链与缺摘要未知', t => {
+test('工程历史按蓝图 cycle.noProgressCycles 报告连续无进展换脑轮数', t => {
   const { bp, read } = fixture(t);
-  const roots = ['one', 'two', 'three', bp.activeConversationId];
-  bp.runtime.previousRoots = roots.slice(0, -1);
-  bp.runtime.generation = 4;
-  bp.relay = { linked: true };
-  const path = getWorkspaceRelayStatePath(bp.workspaceRoot);
-  mkdirSync(dirname(path), { recursive: true });
-  const hops = ['a', 'a', 'b'].map((c, i) => ({ fromConversationId: roots[i], toConversationId: roots[i + 1],
-    handoffAt: t0 + i + 1, blueprintId: bp.id, createdAt: bp.createdAt, sourceGeneration: i + 1, workset: digest(c) }));
-  const save = () => writeFileSync(path, JSON.stringify({ workspaceRoot: bp.workspaceRoot, activeConversationId: bp.activeConversationId, hops }));
-  save();
+  assert.equal(read().noProgressLegs, null);
+  bp.runtime.cycle = { ...(bp.runtime.cycle || {}), state: 'running', cycleCount: 2, noProgressCycles: 1 };
   assert.equal(read().noProgressLegs, 1);
-  hops[1].workset = '';
-  save();
+  bp.runtime.cycle.cycleCount = 0;
   assert.equal(read().noProgressLegs, null);
 });

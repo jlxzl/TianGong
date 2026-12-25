@@ -2193,9 +2193,10 @@ test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、�
       invocationNum: 0,
       lastUserInput: '继续优化表单样式'
     }, { ...env, now: now + 200 });
-    assert.equal(sigACompact.injectSteps?.length, 1);
-    assert.match(sigACompact.injectSteps[0].systemMessage.systemMessage, /压缩后锚点重注·UI Craft/);
-    assert.match(sigACompact.injectSteps[0].systemMessage.systemMessage, /skills\/ui-craft\/SKILL\.md/);
+    const uiCompactSteps = (sigACompact.injectSteps || []).filter((s) => /UI Craft/.test(s.systemMessage?.systemMessage || ''));
+    assert.equal(uiCompactSteps.length, 1);
+    assert.match(uiCompactSteps[0].systemMessage.systemMessage, /压缩后锚点重注·UI Craft/);
+    assert.match(uiCompactSteps[0].systemMessage.systemMessage, /skills\/ui-craft\/SKILL\.md/);
     assert.deepEqual(dispatchHookEvent('PreInvocation', {
       conversationId: 'c-uc-siga',
       workspacePaths: [wsB],
@@ -2363,11 +2364,15 @@ test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、�
       { type: 'USER_INPUT', step_index: 3 },
       { type: 'PLANNER_RESPONSE', step_index: 4, tool_calls: [{ name: 'read_file', args: { Path: 'src/ui/styles.css' } }] }
     ]);
-    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+    const roAfterCompact = dispatchHookEvent('PreInvocation', {
       conversationId: convReadOnlyEval,
       invocationNum: 1,
       lastUserInput: '仅评估当前控制台界面的样式问题，不要动手'
-    }, { ...env, now: now + 50 }), {});
+    }, { ...env, now: now + 50 });
+    assert.equal(
+      (roAfterCompact.injectSteps || []).some((s) => /UI Craft|ui-craft/.test(s.systemMessage?.systemMessage || '')),
+      false
+    );
 
     // 6) #skip-ui-craft 逃生口跳过（反引号引用 `#skip-ui-craft` 不跳过）、子会话豁免、低配额豁免
     assert.deepEqual(dispatchHookEvent('PreInvocation', {

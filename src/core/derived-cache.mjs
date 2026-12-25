@@ -6,9 +6,14 @@ import { atomicWriteFileSync, readFileSyncWithRetry } from './atomic-fs.mjs';
 export const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export function stamp(path) {
   try {
-    const stat = lstatSync(path);
-    return `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-  } catch { return ''; }
+    const stat = lstatSync(path, { bigint: true });
+    return `${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.ino}`;
+  } catch {
+    try {
+      const stat = lstatSync(path);
+      return `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    } catch { return ''; }
+  }
 }
 export function readDerived(path) {
   try {

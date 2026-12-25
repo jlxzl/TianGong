@@ -5,7 +5,7 @@
  * 1. 单一事实源：维护工作区 .tiangong/swarm-blueprint.json（零第三方依赖、原子锁写入）
  * 2. 确定性体检：路径包含/重叠检测、DAG 环与悬空依赖检测、5 段（Freeze/Build/Review/Verify/Land）完整性校验
  * 3. 自动双轨决策：无歧义且实机环境就绪时体检全绿直接置 ready 自动开干；有分叉或环境缺口自动置 needs_confirmation
- * 4. 下游投影联动：自动渲染 .tiangong/execution-board.md；多 Phase 工程蓝图自动联动初始化/推进 .tiangong/relay-state.json
+ * 4. 下游投影联动：自动渲染 .tiangong/execution-board.md；登记活跃工程供 Sidecar 停旧启新自动换脑
  */
 
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
@@ -65,10 +65,10 @@ import { onlyInspection, validCommand, validateAcceptanceRequirements } from './
 import { blueprintDegradeEvent } from './blueprint-degrade.mjs';
 import { appendEvent } from './events.mjs';
 import { workspaceHash } from './workspace-key.mjs';
-import { redactCredentialText } from './privacy-redact.mjs';
-import { readConversationFamilySummaries, readConversationSummaries, isSwarmSystemRoleName } from './antigravity-db.mjs';
+import { detectCredentialLabel, redactCredentialText } from './privacy-redact.mjs';
+import { readConversationFamilySummaries, readConversationSummaries, readLatestGeneration, isSwarmSystemRoleName } from './antigravity-db.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
-import { getPluginDataDir } from './settings.mjs';
+import { getPluginDataDir, loadSettings } from './settings.mjs';
 import { observeEngineeringExperience, readEngineeringExperience } from './engineering-experience.mjs';
 import {
   REPO_PROCESS_FILE_REL_PATHS,
@@ -78,18 +78,17 @@ import {
   getRepoTiangongPath
 } from './repo-tiangong.mjs';
 import { getStateKey, markStateKey } from './state.mjs';
+import { registerActiveBlueprint, unregisterActiveBlueprint } from './blueprint-registry.mjs';
 import {
-  DEFAULT_BOARD_REL_PATH,
-  bindRelayConversation,
-  clearRelayBinding,
-  evaluateRelayReadiness,
-  getWorkspaceRelayStatePath,
-  initRelayState,
-  markRelayStageCompleted,
-  readRelayState,
-  stopRelayChain,
-  updateRelayState
-} from './relay.mjs';
+  checkQuotaBlockedForCycle,
+  computeBlueprintWorkset,
+  evaluateSessionCycleReadiness,
+  inspectGitWorkspace,
+  inspectSwarmBusinessWorkers
+} from './session-health.mjs';
+
+const DEFAULT_BOARD_REL_PATH = REPO_REL.board;
+const VALID_CYCLE_STATES = new Set(['running', 'awaiting_fresh_session', 'paused', 'blocked', 'hard_stopped']);
 
 export {
   applyDownstreamInvalidation,
@@ -852,10 +851,36 @@ function sanitizeRuntime(raw) {
     }
   }
 
+  const cycleRaw = rt.cycle && typeof rt.cycle === 'object' && !Array.isArray(rt.cycle) ? rt.cycle : {};
+  const cycleStateRaw = String(cycleRaw.state || 'running').trim().toLowerCase();
+  const cycle = {
+    state: VALID_CYCLE_STATES.has(cycleStateRaw) ? cycleStateRaw : 'running',
+    cycleCount: Math.max(0, Math.floor(Number(cycleRaw.cycleCount || 0) || 0)),
+    noProgressCycles: Math.max(0, Math.floor(Number(cycleRaw.noProgressCycles || 0) || 0)),
+    lastYieldWorkset: String(cycleRaw.lastYieldWorkset || '').trim(),
+    lastYieldReason: String(cycleRaw.lastYieldReason || '').trim().slice(0, 120),
+    yieldedFromConversationId: String(cycleRaw.yieldedFromConversationId || '').trim(),
+    yieldedAt: Number(cycleRaw.yieldedAt || 0) || 0,
+    pauseReason: String(cycleRaw.pauseReason || '').trim().slice(0, 240),
+    hardStopReason: String(cycleRaw.hardStopReason || '').trim().slice(0, 240),
+    lastSpawnAttemptAt: Number(cycleRaw.lastSpawnAttemptAt || 0) || 0,
+    spawnFailCount: Math.max(0, Math.floor(Number(cycleRaw.spawnFailCount || 0) || 0)),
+    spawning: cycleRaw.spawning && typeof cycleRaw.spawning === 'object' && !Array.isArray(cycleRaw.spawning) && cycleRaw.spawning.nonce
+      ? {
+          nonce: String(cycleRaw.spawning.nonce || '').trim().slice(0, 64),
+          uniqueTag: String(cycleRaw.spawning.uniqueTag || '').trim().slice(0, 96),
+          startedAt: Number(cycleRaw.spawning.startedAt || 0) || 0
+        }
+      : null
+  };
+
   return {
     generation,
     coordinatorWriteLocked: Boolean(rt.coordinatorWriteLocked),
     previousRoots,
+    ...(rt.projectId ? { projectId: String(rt.projectId).trim().slice(0, 128) } : {}),
+    ...(rt.model ? { model: String(rt.model).trim().slice(0, 128) } : {}),
+    cycle,
     ...(Number.isSafeInteger(rt.resumedAt) && rt.resumedAt > 0 ? { resumedAt: rt.resumedAt } : {}),
     ...(Array.isArray(rt.revisions) && rt.revisions.length ? { revisions: rt.revisions.filter(r =>
       /^[a-f0-9]{64}$/.test(r?.signature) && Array.isArray(r.targets)).map(r => ({ signature:r.signature, before:r.before,
@@ -898,13 +923,6 @@ export function sanitizeBlueprint(raw) {
     userAcceptedDegradation: Boolean(envRaw.userAcceptedDegradation)
   };
 
-  const relayRaw = raw.relay && typeof raw.relay === 'object' ? raw.relay : {};
-  const relay = {
-    autoEnabled: relayRaw.autoEnabled !== false,
-    linked: Boolean(relayRaw.linked),
-    mode: String(relayRaw.mode || 'swarm').trim().toLowerCase() === 'single' ? 'single' : 'swarm'
-  };
-
   const phases = Array.isArray(raw.phases)
     ? raw.phases.map((p, idx) => sanitizePhase(p, idx, kind, version)).filter(Boolean)
     : [];
@@ -935,7 +953,6 @@ export function sanitizeBlueprint(raw) {
     openQuestions: dedupeStrings(raw.openQuestions),
     approvalHash: String(raw.approvalHash || '').trim(),
     envCheck,
-    relay,
     phases,
     ...(version >= 2 ? { runtime: sanitizeRuntime(raw.runtime) } : {}),
     ...(version >= 2 && raw.migratedFromVersion ? { migratedFromVersion: Number(raw.migratedFromVersion), migratedBackupRef: String(raw.migratedBackupRef || '').trim() } : {}),
@@ -958,8 +975,7 @@ export function computeBlueprintHash(bp) {
     ...(bp.orchestration ? {
       orchestration: bp.orchestration, routingReason: bp.routingReason,
       ...(bp.readingPlan !== undefined ? { readingPlan: bp.readingPlan } : {}),
-      charterFiles: bp.charterFiles, boardFile: bp.boardFile, relayMode: bp.relay.mode,
-      autoRelay: bp.relay.autoEnabled, available: bp.envCheck.available,
+      charterFiles: bp.charterFiles, boardFile: bp.boardFile, available: bp.envCheck.available,
       degradation: bp.envCheck.degradationPlan, accepted: bp.envCheck.userAcceptedDegradation
     } : {}),
     goal: bp.goal,
@@ -1625,10 +1641,6 @@ export function updateBlueprint(blueprintPath, updater, { allowPause = false } =
         out.meta = migrationRequired();
         return;
       }
-      if (!allowPause && current.relay.linked && readRelayState(getWorkspaceRelayStatePath(current.workspaceRoot))?.pendingHandoff) {
-        out.meta = { ok: false, code: 'HANDOFF_PENDING', message: '交接中，仅允许暂停、恢复和交接对账' };
-        return;
-      }
     }
     const res = updater(current);
     if (!res || !res.blueprint) {
@@ -1687,7 +1699,7 @@ export function findBlueprintSlice(bp, sliceId) {
 }
 
 /**
- * 统一全图调度计算入口（CLI / Hook / 执行板 / Fleet 视图 / Relay 消费同一份结果）
+ * 统一全图调度计算入口（CLI / Hook / 执行板 / Fleet 视图 / Sidecar 消费同一份结果）
  */
 export function getBlueprintSchedule(bp, inputs) {
   if (!bp || typeof bp !== 'object') {
@@ -1921,7 +1933,9 @@ export function renderExecutionBoardMarkdown(bp) {
   if (bp.nonGoals.length > 0) {
     lines.push(`- 明确不做：${bp.nonGoals.join('；')}`);
   }
-  lines.push(`- 工作区模式：\`${bp.workspaceMode}\`；多阶段自动接力：${bp.relay.linked ? '已联动（.tiangong/relay-state.json）' : '未启用'}`);
+  const cycleState = bp.runtime?.cycle?.state || (bp.paused ? 'paused' : 'running');
+  const cycleCount = Number(bp.runtime?.cycle?.cycleCount || 0);
+  lines.push(`- 工作区模式：\`${bp.workspaceMode}\`；自动换脑状态：\`${cycleState}\`（已换脑 ${cycleCount} 轮）`);
   if (bp.charterFiles.length > 0) {
     lines.push(`- 固定宪章：${bp.charterFiles.map((f) => `\`${f}\``).join('、')}`);
   }
@@ -2023,7 +2037,7 @@ export function syncExecutionBoardFile(bp) {
 }
 
 /**
- * 初始化全链路蓝图：体检 -> 决定 ready / needs_confirmation -> 落盘 -> 渲染执行板 -> 多 Phase 自动联动 /relay
+ * 初始化全链路蓝图：体检 -> 决定 ready / needs_confirmation -> 落盘 -> 渲染执行板 -> 登记活跃工程表
  */
 // 在计划锁释放后刷新整组证据，避免返修、放弃和迟到写入继续影响下次决策。
 export function refreshBlueprintExperience(bp, {dataDir, now = Date.now()} = {}) {
@@ -2096,7 +2110,7 @@ export function initBlueprint(rawInput, {
     if (prev && !['completed', 'abandoned'].includes(prev.status)) {
       if (prev.activeConversationId && prev.activeConversationId !== conversationId) return ownerError();
       if (requiresMigration(prev)) return migrationRequired();
-      if (prev.relay.linked && readRelayState(getWorkspaceRelayStatePath(resolvedWorkspace))?.pendingHandoff) return ownerError();
+      if (prev.runtime?.cycle?.state === 'awaiting_fresh_session' && prev.runtime?.cycle?.spawning) return ownerError();
       if (prev.orchestration && prev.status !== 'draft') {
         const previousHash = computeBlueprintHash(prev);
         const rawReviewErrs = inspectRawPhaseReviewConfigs(base.phases, Array.isArray(rawInput?.phases) ? rawInput.phases : []).errors;
@@ -2104,7 +2118,7 @@ export function initBlueprint(rawInput, {
         if (rawReviewErrs.length === 0 && computeBlueprintHash(base) === previousHash) {
           return { ok: true, status: prev.status, blueprint: prev, blueprintPath: targetPath,
             boardPath: syncExecutionBoardFile(prev), needsConfirmation: prev.status === 'needs_confirmation',
-            validation: validateBlueprint(prev, { rawSource: rawInput }), relayLinked: prev.relay.linked, resumed: true };
+            validation: validateBlueprint(prev, { rawSource: rawInput }), resumed: true };
         }
         // 仅开工前允许同根追加验收锚点，不能借重新初始化降级、撤销审批或覆盖在途人员。
         const amended = { ...base, orchestration: base.orchestration || prev.orchestration,
@@ -2142,10 +2156,14 @@ export function initBlueprint(rawInput, {
         }
       }
       if (isV2Blueprint(base)) {
+        const envProjectId = String(process.env.ANTIGRAVITY_PROJECT_ID || '').trim();
         base.runtime = sanitizeRuntime({
           generation: 1,
           coordinatorWriteLocked: true,
           previousRoots: [],
+          projectId: envProjectId,
+          model: '',
+          cycle: { state: 'running', cycleCount: 0, noProgressCycles: 0 },
           baseline: null,
           contracts: {},
           attempts: [],
@@ -2227,120 +2245,6 @@ function initializeOwnedBlueprint(base, prevBp, write, { resolvedWorkspace, targ
     base.approvalHash = computeBlueprintHash(base);
   }
 
-  // 仅多 Phase 工程蓝图自动联动初始化当前工作区的 .tiangong/relay-state.json（严禁跨仓库复用其他目录旧绑定；同一活跃接力链内重 init 增量合并 stages 保留历史 hops）
-
-  let relayInitResult = null;
-  if (base.kind === 'engineering' && base.phases.length >= 2 && base.relay.autoEnabled !== false) {
-    const existingRelayPath = getWorkspaceRelayStatePath(resolvedWorkspace);
-    const existingRelay = existingRelayPath && existsSync(existingRelayPath) ? readRelayState(existingRelayPath) : null;
-    if (base.orchestration && existingRelay?.enabled && !existingRelay.hardStopped &&
-        existingRelay.activeConversationId !== conversationId && existingRelay.stages.some(s => !['completed','skipped'].includes(s.status))) return ownerError();
-    const prevStageSig = existingRelay ? existingRelay.stages.map((s) => s.id).join('\0') : '';
-    const nextStageSig = base.phases.map((p) => p.id).join('\0');
-    const existingAllDone = Boolean(
-      existingRelay &&
-      existingRelay.stages.length > 0 &&
-      existingRelay.stages.every((s) => s.status === 'completed' || s.status === 'skipped')
-    );
-    const sameActiveChain = Boolean(
-      existingRelay &&
-      existingRelay.enabled &&
-      !existingRelay.hardStopped &&
-      !existingAllDone &&
-      prevBp?.status !== 'completed' &&
-      prevBp?.status !== 'abandoned' &&
-      (!conversationId || !existingRelay.activeConversationId || existingRelay.activeConversationId === conversationId)
-    );
-    const charterList = base.charterFiles.length > 0
-      ? [...new Set([...base.charterFiles, BLUEPRINT_REL_PATH])]
-      : [BLUEPRINT_REL_PATH];
-
-    if (!sameActiveChain) {
-      relayInitResult = initRelayState({
-        workspaceRoot: resolvedWorkspace,
-        projectTitle: base.projectTitle,
-        charterFiles: charterList,
-        acceptanceCriteria: base.acceptanceCriteria,
-        boardFile: base.boardFile,
-        stages: base.phases.map((p) => ({
-          id: p.id,
-          title: p.title,
-          status: p.status === 'completed'
-            ? 'completed'
-            : (p.status === 'skipped' ? 'skipped' : (p.status === 'in_progress' ? 'in_progress' : 'pending'))
-        })),
-        mode: base.relay.mode || 'swarm',
-        conversationId,
-        dataDir,
-        now
-      });
-    } else {
-      // 同活跃链重 init：反向同步已在 relay 中 completed/skipped 的阶段至蓝图防指针漂移，并按需合并 stages 或补绑 activeConversationId
-      const prevRelayById = new Map((existingRelay.stages || []).map((s) => [s.id, s]));
-      let syncedAnyCompleted = false;
-      for (const p of base.phases) {
-        const oldStage = prevRelayById.get(p.id);
-        if (oldStage && (oldStage.status === 'completed' || oldStage.status === 'skipped') && p.status !== oldStage.status) {
-          p.status = oldStage.status;
-          if (oldStage.baselineCommit && !p.baselineCommit) p.baselineCommit = oldStage.baselineCommit;
-          syncedAnyCompleted = true;
-        }
-      }
-      if (syncedAnyCompleted && !base.phases.some((p) => p.status === 'in_progress')) {
-        const nextPending = base.phases.find((p) => p.status === 'pending');
-        if (nextPending) nextPending.status = 'in_progress';
-      }
-
-      const needsConvBind = Boolean(conversationId && !existingRelay.activeConversationId);
-      const prevCriteriaSig = (existingRelay.acceptanceCriteria || []).join('\0');
-      const nextCriteriaSig = (base.acceptanceCriteria || []).join('\0');
-      if (
-        prevStageSig !== nextStageSig ||
-        existingRelay.projectTitle !== base.projectTitle ||
-        prevCriteriaSig !== nextCriteriaSig ||
-        needsConvBind
-      ) {
-        const merged = updateRelayState(existingRelayPath, (cur) => {
-          if (!cur) return null;
-          const prevById = new Map((cur.stages || []).map((s) => [s.id, s]));
-          cur.projectTitle = base.projectTitle;
-          cur.charterFiles = charterList;
-          cur.acceptanceCriteria = base.acceptanceCriteria;
-          cur.boardFile = base.boardFile;
-          if (needsConvBind) cur.activeConversationId = conversationId;
-          cur.stages = base.phases.map((p) => {
-            const old = prevById.get(p.id);
-            const mappedStatus = p.status === 'completed'
-              ? 'completed'
-              : (p.status === 'skipped' ? 'skipped' : (p.status === 'in_progress' ? 'in_progress' : 'pending'));
-            return {
-              id: p.id,
-              title: p.title,
-              status: old && (old.status === 'completed' || old.status === 'skipped') ? old.status : mappedStatus,
-              baselineCommit: old?.baselineCommit || p.baselineCommit || '',
-              summary: old?.summary || p.summary || '',
-              conversationId: old?.conversationId || '',
-              completedAt: Number(old?.completedAt || 0) || 0
-            };
-          });
-          cur.updatedAt = now;
-          return cur;
-        });
-        relayInitResult = { statePath: existingRelayPath, state: merged };
-      }
-      if (conversationId) {
-        bindRelayConversation(conversationId, resolvedWorkspace, {
-          statePath: existingRelayPath,
-          dataDir,
-          now
-        });
-      }
-    }
-    base.relay.linked = true;
-  } else if (base.kind !== 'engineering') {
-    base.relay.linked = false;
-  }
-
   const saved = sanitizeBlueprint(base);
   write(saved);
   if (conversationId) {
@@ -2349,6 +2253,20 @@ function initializeOwnedBlueprint(base, prevBp, write, { resolvedWorkspace, targ
       dataDir,
       now
     });
+  }
+  if (saved.kind === 'engineering' && !['completed', 'abandoned'].includes(saved.status)) {
+    registerActiveBlueprint({
+      workspaceRoot: resolvedWorkspace,
+      blueprintPath: targetPath,
+      blueprintId: saved.id,
+      title: saved.projectTitle || saved.goal || '',
+      projectId: saved.runtime?.projectId || String(process.env.ANTIGRAVITY_PROJECT_ID || '').trim(),
+      model: saved.runtime?.model || '',
+      activeConversationId: saved.activeConversationId,
+      cycleState: saved.runtime?.cycle?.state || 'running',
+      paused: Boolean(saved.paused),
+      now
+    }, { dataDir });
   }
   // v2 编排蓝图就绪时预采工作树基线，防止 freeze 切片完成后推进 review/verify/land 缺失基线死锁
   if (isV2Blueprint(saved) && saved.orchestration && saved.status === 'ready' && existsSync(join(resolvedWorkspace, '.git'))) {
@@ -2365,8 +2283,6 @@ function initializeOwnedBlueprint(base, prevBp, write, { resolvedWorkspace, targ
     status: saved.status,
     needsConfirmation: saved.status === 'needs_confirmation',
     validation,
-    relayLinked: saved.relay.linked,
-    relayStatePath: relayInitResult?.statePath || '',
     blueprint: saved
   };
 }
@@ -3465,8 +3381,7 @@ export function migrateBlueprint({ workspaceRoot = '', blueprintPath = '', conve
     if (before.approvalHash && before.approvalHash !== computeBlueprintHash(before)) return { ok: false, code: 'APPROVAL_MISMATCH', message: '旧图批准版本与当前定义不一致' };
     const archived = ['completed', 'abandoned'].includes(before.status);
     if (archived && !dryRun) return unsafe('已结束工程只允许预演，不重写历史；复验时另建工程并关联原始证据。');
-    const relay = readRelayState(getWorkspaceRelayStatePath(before.workspaceRoot));
-    if (relay?.pendingHandoff || (relay?.enabled && relay.activeConversationId !== conversationId)) return unsafe('接力投递未决或根会话不一致');
+    if (before.runtime?.cycle?.state === 'awaiting_fresh_session' && before.runtime?.cycle?.spawning) return unsafe('自动换脑正在拉起新会话，暂不可迁移');
     const allSlices = p => p.stages.build.waves.flatMap(w => w.slices);
     if (before.phases.flatMap(allSlices).some(s => s.status === 'in_progress') ||
         before.runtime?.attempts.some(a => ['reserved','confirmed','unconfirmed_timeout'].includes(a.status)) ||
@@ -3547,21 +3462,54 @@ export function migrateBlueprint({ workspaceRoot = '', blueprintPath = '', conve
   return res;
 }
 
-export function setBlueprintPaused({ workspaceRoot, blueprintPath, conversationId, paused, dataDir, now = Date.now() }) {
+export function setBlueprintPaused({ workspaceRoot, blueprintPath, conversationId, paused, reason = '', force = false, dataDir, now = Date.now() }) {
   const path = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
   if (!path || !existsSync(path)) return ownerError();
   const result = updateBlueprint(path, bp => {
     if (!bp?.orchestration || (workspaceRoot && relative(resolve(workspaceRoot), resolve(bp.workspaceRoot)))) return { blueprint: null, meta: ownerError() };
     if (!conversationId) return { blueprint: null, meta: missingConversationError() };
-    if (bp.activeConversationId !== conversationId ||
+    const isOwner = bp.activeConversationId === conversationId;
+    const canPauseWaiting = paused === true && !bp.activeConversationId && bp.runtime?.cycle?.state === 'awaiting_fresh_session';
+    if ((!isOwner && !canPauseWaiting) ||
         !['ready', 'executing'].includes(bp.status) || bp.approvalHash !== computeBlueprintHash(bp)) return { blueprint: null, meta: ownerError() };
+    if (!paused && bp.runtime?.cycle?.state === 'hard_stopped' && !force) {
+      return { blueprint: null, meta: { ok: false, code: 'HARD_STOPPED_REQUIRES_CONFIRM', message: '蓝图已触发无进展/上限硬停，须经用户确认后附 --force 恢复或由新会话 claim --force 接管' } };
+    }
     if (bp.paused && !paused && bp.runtime) bp.runtime.resumedAt = now;
     bp.paused = paused === true;
+    if (bp.runtime?.cycle) {
+      if (bp.paused) {
+        bp.runtime.cycle.state = 'paused';
+        bp.runtime.cycle.pauseReason = String(reason || 'user_pause').trim().slice(0, 240);
+        bp.runtime.cycle.spawning = null;
+      } else {
+        if (bp.runtime.cycle.state === 'hard_stopped') {
+          bp.runtime.cycle.noProgressCycles = 0;
+        }
+        bp.runtime.cycle.state = 'running';
+        bp.runtime.cycle.pauseReason = '';
+        bp.runtime.cycle.hardStopReason = '';
+        bp.runtime.cycle.spawnFailCount = 0;
+        bp.runtime.cycle.spawning = null;
+      }
+    }
     bp.updatedAt = now;
     return { blueprint: bp };
   }, { allowPause: true });
   if (!result.updated) return result.meta || ownerError();
-  return { ok: true, paused: result.blueprint.paused, boardPath: syncExecutionBoardFile(result.blueprint) };
+  registerActiveBlueprint({
+    workspaceRoot: result.blueprint.workspaceRoot,
+    blueprintPath: path,
+    blueprintId: result.blueprint.id,
+    title: result.blueprint.projectTitle || result.blueprint.goal || '',
+    projectId: result.blueprint.runtime?.projectId || '',
+    model: result.blueprint.runtime?.model || '',
+    activeConversationId: result.blueprint.activeConversationId,
+    cycleState: result.blueprint.runtime?.cycle?.state || (result.blueprint.paused ? 'paused' : 'running'),
+    paused: Boolean(result.blueprint.paused),
+    now
+  }, { dataDir });
+  return { ok: true, paused: result.blueprint.paused, cycle: result.blueprint.runtime?.cycle || null, boardPath: syncExecutionBoardFile(result.blueprint) };
 }
 
 /** 人工批准蓝图，未接受的降级不能自动解锁。 */
@@ -3654,7 +3602,7 @@ export function approveBlueprint({
 
 /**
  * 推进指定 Phase 的某一段（freeze / build / review / verify / land）或单个切片状态
- * - 若推进 land 为 completed 且已联动 relay，自动调用 markRelayStageCompleted 并返回换棒评估结果
+ * - 若推进 land 为 completed，自动评估自动换脑红线并返回 cycleCheck 结果
  * - 若全部 Phase 均已闭环，同步调用 stopRelayChain 结束接力链，防止旧接力态污染后续新任务
  */
 export function advanceBlueprintStage({
@@ -4180,59 +4128,28 @@ export function advanceBlueprintStage({
   }
   const boardPath = syncExecutionBoardFile(saved);
 
-  // 联动推进 .tiangong/relay-state.json（仅当完成某 Phase 的 land 段且已联动时）
-  let relaySync = null;
-  if (!sliceId && cleanStage === 'land' && rmw.meta?.nextStatus === 'completed' && saved.relay.linked) {
-    const effectiveConvId = conversationId || saved.activeConversationId || '';
-    try {
-      markRelayStageCompleted({
-        workspaceRoot: saved.workspaceRoot,
-        stageId: targetPhase.id,
-        baselineCommit: commitHash || targetPhase.baselineCommit || '',
-        summary: summary || targetPhase.summary || '',
-        conversationId: effectiveConvId,
-        syncBlueprint: false,
+  // 阶段落地后同步活跃登记表，并评估当前会话是否已达自动换脑红线
+  let cycleCheck = null;
+  if (!sliceId && cleanStage === 'land' && rmw.meta?.nextStatus === 'completed') {
+    if (saved.status === 'completed') {
+      unregisterActiveBlueprint(saved.workspaceRoot, { dataDir });
+      cycleCheck = { shouldYield: false, reasons: [], blockedBy: 'no_remaining_phases', targetPhase: null, metrics: null };
+    } else if (saved.kind === 'engineering') {
+      const effectiveConvId = conversationId || saved.activeConversationId || '';
+      const readiness = evaluateSessionCycleReadiness(saved, effectiveConvId, {
         dataDir,
+        appDataDir,
+        quotaSamplesPath,
         now
       });
-      if (saved.status === 'completed') {
-        stopRelayChain({
-          workspaceRoot: saved.workspaceRoot,
-          conversationId: effectiveConvId,
-          hardStop: false,
-          reason: 'blueprint_completed',
-          dataDir,
-          now
-        });
-        relaySync = {
-          synced: true,
-          relayClosed: true,
-          shouldRelay: false,
-          reasons: [],
-          blockedBy: 'no_remaining_stages',
-          nextStage: null,
-          metrics: null
-        };
-      } else {
-        const readiness = evaluateRelayReadiness(effectiveConvId, {
-          workspaceRoot: saved.workspaceRoot,
-          dataDir,
-          appDataDir,
-          quotaSamplesPath,
-          now
-        });
-        relaySync = {
-          synced: true,
-          relayClosed: false,
-          shouldRelay: Boolean(readiness.shouldRelay),
-          reasons: readiness.reasons || [],
-          blockedBy: readiness.blockedBy || '',
-          nextStage: readiness.targetStage || null,
-          metrics: readiness.metrics || null
-        };
-      }
-    } catch (err) {
-      relaySync = { synced: false, error: redactCredentialText(err?.message || String(err)) };
+      cycleCheck = {
+        shouldYield: Boolean(readiness.shouldYield),
+        primaryReason: readiness.primaryReason || '',
+        reasons: readiness.reasons || [],
+        blockedBy: readiness.blockedBy || '',
+        targetPhase: readiness.targetPhase ? { id: readiness.targetPhase.id, title: readiness.targetPhase.title } : null,
+        metrics: readiness.metrics || null
+      };
     }
   }
 
@@ -4242,7 +4159,7 @@ export function advanceBlueprintStage({
     boardPath,
     phase: targetPhase,
     blueprintStatus: saved.status,
-    relaySync,
+    cycleCheck,
     blueprint: saved
   };
 }
@@ -4484,13 +4401,13 @@ export function closeBlueprint({
   conversationId = '',
   abandoned = false,
   reason = '',
-  stopRelay = true,
   dataDir, appDataDir,
   now = Date.now()
 } = {}) {
   const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
   if (!targetPath || !existsSync(targetPath)) {
     if (conversationId) clearBlueprintBinding(conversationId, { dataDir, now });
+    if (workspaceRoot) unregisterActiveBlueprint(workspaceRoot, { dataDir });
     return { ok: true, blueprintPath: targetPath, blueprint: null };
   }
   let takeoverAbandoned = false;
@@ -4506,9 +4423,7 @@ export function closeBlueprint({
       return { blueprint: null, meta: missingConversationError() };
     }
     if (cur.orchestration && cur.activeConversationId !== conversationId) {
-      // 仅允许新根会话安全废弃「已暂停 + 关联接力链已硬停且同工作区 + 无在途切片/租约/资源 + 本地 DB 实证原根家族无运行中成员」的孤儿蓝图
-      const relayPath = getWorkspaceRelayStatePath(cur.workspaceRoot);
-      const relay = relayPath && existsSync(relayPath) ? readRelayState(relayPath) : null;
+      // 仅允许新根会话安全废弃「已暂停（或已释放租约/已硬停）+ 无在途切片/租约/资源 + 本地 DB 实证原根家族无运行中成员」的孤儿蓝图
       const hasInProgressSlice = (cur.phases || []).some(p =>
         (p.stages?.build?.waves || []).some(w => (w.slices || []).some(s => s.status === 'in_progress'))
       );
@@ -4516,18 +4431,19 @@ export function closeBlueprint({
         ['implement', 'freeze', 'repair'].includes(a.mode) && ['reserved', 'confirmed', 'unconfirmed_timeout'].includes(a.status)
       );
       const hasActiveResources = Boolean(cur.runtime?.activeResources && Object.keys(cur.runtime.activeResources).length > 0);
-      const relayHardStopped = Boolean(
-        relay && relay.hardStopped && !relay.enabled && !relay.pendingHandoff &&
-        relay.workspaceRoot && !relative(resolve(cur.workspaceRoot), resolve(relay.workspaceRoot)) &&
-        (!relay.activeConversationId || relay.activeConversationId === cur.activeConversationId)
-      );
-      const rootIdle = inspectBlueprintRootIdle(cur, { appDataDir });
+      const cycleState = cur.runtime?.cycle?.state || 'running';
+      const hasInFlightSpawn = Boolean(cur.runtime?.cycle?.spawning?.nonce);
+      const isPausedOrStopped = Boolean(cur.paused || ['paused', 'hard_stopped', 'blocked', 'awaiting_fresh_session'].includes(cycleState));
+      const ownerToCheck = cur.activeConversationId || cur.runtime?.cycle?.yieldedFromConversationId || '';
+      const rootIdle = ownerToCheck && ownerToCheck !== conversationId
+        ? inspectBlueprintRootIdle({ ...cur, activeConversationId: ownerToCheck }, { appDataDir })
+        : { ok: true, checked: true };
       const canSafelyAbandonOrphan = Boolean(
         abandoned &&
         isSafeConversationId(conversationId) &&
         !['completed', 'abandoned'].includes(cur.status) &&
-        cur.paused &&
-        relayHardStopped &&
+        isPausedOrStopped &&
+        !hasInFlightSpawn &&
         !hasInProgressSlice &&
         !hasActiveLease &&
         !hasActiveResources &&
@@ -4538,7 +4454,7 @@ export function closeBlueprint({
         return { blueprint: null, meta: ownerError() };
       }
       takeoverAbandoned = true;
-      prevOwnerId = cur.activeConversationId;
+      prevOwnerId = cur.activeConversationId || cur.runtime?.cycle?.yieldedFromConversationId || '';
     }
     if (cur.orchestration && !abandoned && cur.status === 'completed') {
       const current = verifyStoredDelivery(cur, {dataDir,now,match:matchPathToScopes});
@@ -4562,6 +4478,13 @@ export function closeBlueprint({
     cur.status = abandoned ? 'abandoned' : 'completed';
     if (isV2Blueprint(cur) && cur.runtime) {
       cur.runtime.coordinatorWriteLocked = false;
+      if (cur.runtime.cycle) {
+        cur.runtime.cycle.spawning = null;
+        if (abandoned) {
+          cur.runtime.cycle.state = 'paused';
+          cur.runtime.cycle.pauseReason = redactCredentialText(reason || 'abandoned').slice(0, 240);
+        }
+      }
       if (takeoverAbandoned) {
         cur.runtime.abandonedAudit = {
           by: conversationId,
@@ -4573,7 +4496,7 @@ export function closeBlueprint({
     }
     cur.updatedAt = now;
     return { blueprint: cur, meta: { ok: true } };
-  });
+  }, { allowPause: true });
   if (!rmw.updated) {
     return rmw.meta || { ok: false, code: 'BLUEPRINT_CORRUPTED', message: '蓝图文件损坏无法解析' };
   }
@@ -4584,22 +4507,8 @@ export function closeBlueprint({
   if (conversationId) clearBlueprintBinding(conversationId, { dataDir, now });
   if (prevOwnerId && prevOwnerId !== conversationId) {
     clearBlueprintBinding(prevOwnerId, { dataDir, now });
-    clearRelayBinding(prevOwnerId, { dataDir, now });
   }
-  if (stopRelay && saved.relay.linked && !takeoverAbandoned) {
-    try {
-      stopRelayChain({
-        workspaceRoot: saved.workspaceRoot,
-        conversationId,
-        hardStop: abandoned,
-        reason,
-        dataDir,
-        now
-      });
-    } catch {
-      // Fail-Open
-    }
-  }
+  unregisterActiveBlueprint(saved.workspaceRoot, { dataDir });
   return { ok: true, blueprintPath: targetPath, boardPath, blueprint: saved, ...(takeoverAbandoned ? { takeoverAbandoned: true } : {}) };
 }
 
@@ -4702,4 +4611,544 @@ export function getIncompleteBlueprintGates(bp) {
     }
   }
   return missing;
+}
+
+/**
+ * 主调度会话在安全边界主动收口退场（停旧），释放租约并置为 awaiting_fresh_session 等待 Sidecar 拉起新会话。
+ * - 触及低配额时绝不进入 awaiting_fresh_session，直接平稳置为 paused 等人恢复；
+ * - 存在蓝图写范围外的未知脏改动时拒绝退场并提示人工核验；
+ * - 连续无新增客观验收成果达到上限或达最大轮换次数时，直接置为 hard_stopped 熔断。
+ */
+export function yieldBlueprintSession({
+  workspaceRoot = '',
+  blueprintPath = '',
+  conversationId = '',
+  reason = 'watermark',
+  projectId = '',
+  model = '',
+  settings,
+  dataDir,
+  appDataDir,
+  quotaSamplesPath,
+  gitInspector = inspectGitWorkspace,
+  now = Date.now()
+} = {}) {
+  const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
+  if (!targetPath || !existsSync(targetPath)) {
+    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到工程蓝图 .tiangong/swarm-blueprint.json' };
+  }
+  const resolvedSettings = settings || loadSettings({ dataDir });
+  const sc = resolvedSettings?.modules?.quotaGuard?.sessionCycle || {};
+  const maxCycles = Math.max(1, Number(sc.maxCycles || 12));
+  const maxStagnant = Math.max(1, Number(sc.maxStagnantCycles || 2));
+
+  const rmw = updateBlueprint(targetPath, (cur) => {
+    if (!cur || cur.kind !== 'engineering') {
+      return { blueprint: null, meta: { ok: false, code: 'NOT_ENGINEERING', message: '仅工程蓝图支持自动换脑退场' } };
+    }
+    if (workspaceRoot && relative(resolve(workspaceRoot), resolve(cur.workspaceRoot))) {
+      return { blueprint: null, meta: ownerError() };
+    }
+    if (!conversationId) {
+      return { blueprint: null, meta: missingConversationError() };
+    }
+    if (!isSafeConversationId(conversationId) || cur.activeConversationId !== conversationId) {
+      return { blueprint: null, meta: ownerError() };
+    }
+    if (!['ready', 'executing'].includes(cur.status)) {
+      return { blueprint: null, meta: { ok: false, code: 'BLUEPRINT_NOT_EXECUTABLE', message: `蓝图当前状态为 ${cur.status}，无法退场换脑` } };
+    }
+    if (cur.paused) {
+      return { blueprint: null, meta: { ok: false, code: 'BLUEPRINT_PAUSED', message: '蓝图处于暂停态，请先 resume 或保持暂停' } };
+    }
+    if (cur.approvalHash && cur.approvalHash !== computeBlueprintHash(cur)) {
+      return { blueprint: null, meta: { ok: false, code: 'APPROVAL_MISMATCH', message: '蓝图定义已变更但未重新批准' } };
+    }
+
+    const unlandedPhases = (cur.phases || []).filter((p) => !hasLandedPhase(cur, p));
+    if (unlandedPhases.length === 0) {
+      return { blueprint: null, meta: { ok: false, code: 'NO_REMAINING_PHASES', message: '所有阶段均已验收落地，请直接 close 收官，无需换脑' } };
+    }
+
+    const graph = collectBlueprintGraph(cur);
+    const hasInProgressSlice = graph.allSlices.some(({ slice }) => slice.status === 'in_progress');
+    const hasActiveAttempt = (cur.runtime?.attempts || []).some((a) =>
+      a.needsReconciliation || ['reserved', 'confirmed', 'unconfirmed_timeout'].includes(a.status)
+    );
+    const hasActiveResources = Boolean(cur.runtime?.activeResources && Object.keys(cur.runtime.activeResources).length > 0);
+    if (hasInProgressSlice || hasActiveAttempt || hasActiveResources) {
+      return { blueprint: null, meta: { ok: false, code: 'BLUEPRINT_IN_PROGRESS', message: '仍有在途切片、未收口委托或资源锁，请先收回全部成员后再退场' } };
+    }
+    const workers = inspectSwarmBusinessWorkers(conversationId, { appDataDir });
+    if (workers.unknown || (workers.activeWorkers || []).length > 0) {
+      return { blueprint: null, meta: { ok: false, code: 'ACTIVE_WORKERS_REMAIN', message: `仍有在途业务 worker（${(workers.activeWorkers || []).join('、') || 'unknown'}），请先退役后再退场` } };
+    }
+
+    const declaredScopes = dedupeStrings(
+      (cur.phases || []).flatMap((p) => [
+        ...(p?.stages?.freeze?.sharedFiles || []),
+        ...(p?.stages?.build?.waves || []).flatMap((w) => (w.slices || []).flatMap((s) => s.writeScopes || []))
+      ])
+    );
+    const gitInfo = gitInspector(cur.workspaceRoot, {
+      scopeMatcher: (rel) => declaredScopes.length > 0 && matchPathToScopes(rel, declaredScopes),
+      shouldExpandDir: (dirRel) => {
+        const cleanDir = String(dirRel || '').replace(/\/+$/, '');
+        if (!cleanDir || declaredScopes.length === 0) return false;
+        return declaredScopes.some((sc) => {
+          const s = String(sc || '').replace(/\\/g, '/').replace(/^\.\//, '');
+          return s === cleanDir || s.startsWith(`${cleanDir}/`) || matchPathToScopes(`${cleanDir}/__probe__`, [s]);
+        });
+      }
+    });
+    if (gitInfo.statusFailed) {
+      return { blueprint: null, meta: { ok: false, code: 'GIT_STATUS_FAILED', message: '无法可靠读取 Git 工作区状态，禁止退场换脑' } };
+    }
+    if ((gitInfo.outOfScopeDirtyFiles || []).length > 0) {
+      return {
+        blueprint: null,
+        meta: {
+          ok: false,
+          code: 'OUT_OF_SCOPE_DIRTY',
+          outOfScopeDirtyFiles: gitInfo.outOfScopeDirtyFiles,
+          message: `工作区存在蓝图写范围外的未提交改动（${gitInfo.outOfScopeDirtyFiles.slice(0, 6).join('、')}），请先核实处理后再退场`
+        }
+      };
+    }
+
+    const quotaGate = checkQuotaBlockedForCycle(resolvedSettings, { quotaSamplesPath, dataDir, appDataDir, now });
+    if (quotaGate.blocked) {
+      cur.paused = true;
+      cur.runtime.cycle.state = 'paused';
+      cur.runtime.cycle.pauseReason = `low_quota:${quotaGate.reason}`;
+      cur.runtime.cycle.spawning = null;
+      cur.updatedAt = now;
+      return {
+        blueprint: cur,
+        meta: {
+          ok: false,
+          code: 'LOW_QUOTA_PAUSED',
+          paused: true,
+          message: `已触及低配额保护线（${quotaGate.reason}），已将蓝图平稳暂停，不再自动拉起新会话`
+        }
+      };
+    }
+
+    const workset = computeBlueprintWorkset(cur, graph);
+    const cycle = cur.runtime.cycle;
+    const prevDigest = String(cycle.lastYieldWorkset || '').trim();
+    const curDigest = String(workset.progressDigest || '').trim();
+    const hasPriorCycle = cycle.cycleCount > 0 || Boolean(prevDigest);
+    const madeProgress = Boolean(curDigest && curDigest !== prevDigest);
+    const nextNoProgress = !hasPriorCycle
+      ? (curDigest ? 0 : 1)
+      : (madeProgress ? 0 : Number(cycle.noProgressCycles || 0) + 1);
+
+    if (nextNoProgress >= maxStagnant || Number(cycle.cycleCount || 0) >= maxCycles) {
+      const hardReason = nextNoProgress >= maxStagnant
+        ? `连续 ${nextNoProgress} 轮换脑无新增客观验收成果（上限 ${maxStagnant}），已触发无进展硬停`
+        : `已达自动换脑轮次上限（${cycle.cycleCount}/${maxCycles}），已硬停交人工复核`;
+      cur.paused = true;
+      cycle.noProgressCycles = nextNoProgress;
+      cycle.state = 'hard_stopped';
+      cycle.hardStopReason = hardReason;
+      cycle.spawning = null;
+      cur.updatedAt = now;
+      return {
+        blueprint: cur,
+        meta: {
+          ok: false,
+          code: 'CYCLE_HARD_STOPPED',
+          hardStopped: true,
+          noProgressCycles: nextNoProgress,
+          message: hardReason
+        }
+      };
+    }
+
+    const rawProjectId = String(projectId || cur.runtime.projectId || process.env.ANTIGRAVITY_PROJECT_ID || '').trim();
+    const resolvedProjectId = rawProjectId && !detectCredentialLabel(rawProjectId) ? rawProjectId.slice(0, 128) : '';
+    let rawModel = String(model || cur.runtime.model || '').trim();
+    if (!rawModel) {
+      const latestGen = readLatestGeneration(conversationId, { appDataDir });
+      if (latestGen?.normalizedModel || latestGen?.modelName) {
+        rawModel = String(latestGen.normalizedModel || latestGen.modelName).trim();
+      }
+    }
+    const resolvedModel = rawModel && !detectCredentialLabel(rawModel) ? rawModel.slice(0, 128) : '';
+    if (resolvedProjectId) cur.runtime.projectId = resolvedProjectId;
+    if (resolvedModel) cur.runtime.model = resolvedModel;
+
+    cycle.yieldedFromConversationId = cur.activeConversationId;
+    cycle.yieldedAt = now;
+    cycle.lastYieldReason = String(reason || 'watermark').trim().slice(0, 120);
+    cycle.lastYieldWorkset = curDigest;
+    cycle.noProgressCycles = nextNoProgress;
+    cycle.state = 'awaiting_fresh_session';
+    cycle.pauseReason = '';
+    cycle.hardStopReason = '';
+    cycle.spawnFailCount = 0;
+    cycle.spawning = null;
+    cur.activeConversationId = '';
+    cur.updatedAt = now;
+    return {
+      blueprint: cur,
+      meta: {
+        ok: true,
+        yieldedFrom: cycle.yieldedFromConversationId,
+        scopedDirtyCount: (gitInfo.scopedDirtyFiles || []).length,
+        progressDigest: curDigest,
+        noProgressCycles: nextNoProgress
+      }
+    };
+  }, { allowPause: true });
+
+  if (!rmw.updated) {
+    return rmw.meta || { ok: false, code: 'YIELD_FAILED', message: '退场换脑失败' };
+  }
+  const saved = rmw.blueprint;
+  const boardPath = syncExecutionBoardFile(saved);
+  registerActiveBlueprint({
+    workspaceRoot: saved.workspaceRoot,
+    blueprintPath: targetPath,
+    blueprintId: saved.id,
+    title: saved.projectTitle || saved.goal || '',
+    projectId: saved.runtime?.projectId || '',
+    model: saved.runtime?.model || '',
+    activeConversationId: saved.activeConversationId,
+    cycleState: saved.runtime?.cycle?.state || 'awaiting_fresh_session',
+    paused: Boolean(saved.paused),
+    now
+  }, { dataDir });
+
+  if (!rmw.meta?.ok) {
+    return { ...rmw.meta, blueprintPath: targetPath, boardPath, blueprint: saved };
+  }
+  return {
+    ok: true,
+    blueprintPath: targetPath,
+    boardPath,
+    cycle: saved.runtime?.cycle,
+    scopedDirtyCount: rmw.meta.scopedDirtyCount || 0,
+    blueprint: saved
+  };
+}
+
+/**
+ * 极简租约认领：供人工新开会话从 paused / awaiting_fresh_session / blocked / hard_stopped 或原会话已离线态接管蓝图
+ */
+export function claimBlueprintSession({
+  workspaceRoot = '',
+  blueprintPath = '',
+  conversationId = '',
+  projectId = '',
+  model = '',
+  force = false,
+  dataDir,
+  appDataDir,
+  now = Date.now()
+} = {}) {
+  const targetPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir, now });
+  if (!targetPath || !existsSync(targetPath)) {
+    return { ok: false, code: 'BLUEPRINT_NOT_FOUND', message: '未找到工程蓝图 .tiangong/swarm-blueprint.json' };
+  }
+  if (!conversationId) return missingConversationError();
+  if (!isSafeConversationId(conversationId)) return ownerError();
+
+  let previousOwner = '';
+  const rmw = updateBlueprint(targetPath, (cur) => {
+    if (!cur || cur.kind !== 'engineering') {
+      return { blueprint: null, meta: { ok: false, code: 'NOT_ENGINEERING', message: '仅工程蓝图支持会话认领' } };
+    }
+    if (workspaceRoot && relative(resolve(workspaceRoot), resolve(cur.workspaceRoot))) {
+      return { blueprint: null, meta: ownerError() };
+    }
+    if (['completed', 'abandoned'].includes(cur.status)) {
+      return { blueprint: null, meta: { ok: false, code: 'BLUEPRINT_CLOSED', message: `蓝图已处于终态（${cur.status}），无法认领` } };
+    }
+    if (cur.activeConversationId === conversationId && !cur.paused && cur.runtime?.cycle?.state === 'running') {
+      return { blueprint: cur, meta: { ok: true, alreadyOwned: true } };
+    }
+    const cycleState = cur.runtime?.cycle?.state || 'running';
+    if (cycleState === 'awaiting_fresh_session' && cur.runtime?.cycle?.yieldedFromConversationId === conversationId) {
+      return {
+        blueprint: null,
+        meta: { ok: false, code: 'YIELDED_SESSION_CANNOT_RECLAIM', message: '原已退场会话不得自我夺回租约，请结束本轮等待 Sidecar 拉起新会话或由新会话接管' }
+      };
+    }
+    if (cycleState === 'hard_stopped' && !force) {
+      return {
+        blueprint: null,
+        meta: { ok: false, code: 'HARD_STOPPED_REQUIRES_FORCE', message: '蓝图已触发无进展/上限硬停，请向用户汇报卡点并确认后再带 --force 接管' }
+      };
+    }
+    const spawning = cur.runtime?.cycle?.spawning;
+    const sc = loadSettings({ dataDir })?.modules?.quotaGuard?.sessionCycle || {};
+    const spawnStaleWindowMs = Math.max(5, Number(sc.spawnCooldownSec || 30)) * 2 * 1000;
+    if (spawning?.nonce && (!force || now - Number(spawning.startedAt || 0) < spawnStaleWindowMs)) {
+      return {
+        blueprint: null,
+        meta: { ok: false, code: 'SPAWN_IN_FLIGHT', message: 'Sidecar 正在拉起或核实新会话，请稍候完成后再操作' }
+      };
+    }
+
+    const ownerToCheck = cur.activeConversationId || cur.runtime?.cycle?.yieldedFromConversationId || '';
+    if (ownerToCheck && ownerToCheck !== conversationId) {
+      const rootIdle = inspectBlueprintRootIdle({ ...cur, activeConversationId: ownerToCheck }, { appDataDir });
+      const canTakeover = Boolean(
+        cur.paused ||
+        ['paused', 'blocked', 'hard_stopped', 'awaiting_fresh_session'].includes(cycleState) ||
+        (force && rootIdle.checked && rootIdle.ok)
+      );
+      if (!canTakeover || !rootIdle.checked || !rootIdle.ok) {
+        return {
+          blueprint: null,
+          meta: {
+            ok: false,
+            code: 'ACTIVE_OWNER_RUNNING',
+            message: !rootIdle.checked
+              ? `无法可靠核实原主调度会话 ${ownerToCheck} 空闲状态（宿主数据库不可读或记录缺失），禁止并发抢占`
+              : `原主调度会话 ${ownerToCheck} 仍持有运行租约或尚有在途子成员，禁止并发抢占`
+          }
+        };
+      }
+      previousOwner = ownerToCheck;
+    }
+
+    if (previousOwner && !cur.runtime.previousRoots.includes(previousOwner)) {
+      cur.runtime.previousRoots.push(previousOwner);
+    }
+    if (previousOwner && previousOwner !== conversationId) {
+      cur.runtime.generation = Math.max(1, Number(cur.runtime.generation || 1)) + 1;
+    }
+    cur.activeConversationId = conversationId;
+    cur.paused = false;
+    cur.runtime.resumedAt = now;
+    const cleanPid = String(projectId || '').trim();
+    const cleanModel = String(model || '').trim();
+    if (cleanPid && !detectCredentialLabel(cleanPid)) cur.runtime.projectId = cleanPid.slice(0, 128);
+    if (cleanModel && !detectCredentialLabel(cleanModel)) cur.runtime.model = cleanModel.slice(0, 128);
+    cur.runtime.cycle.state = 'running';
+    cur.runtime.cycle.pauseReason = '';
+    cur.runtime.cycle.hardStopReason = '';
+    cur.runtime.cycle.noProgressCycles = 0;
+    cur.runtime.cycle.spawnFailCount = 0;
+    cur.runtime.cycle.spawning = null;
+    cur.updatedAt = now;
+    return { blueprint: cur, meta: { ok: true, previousOwner } };
+  }, { allowPause: true });
+
+  if (!rmw.updated) {
+    return rmw.meta || ownerError();
+  }
+  const saved = rmw.blueprint;
+  bindBlueprintConversation(conversationId, saved.workspaceRoot, { blueprintPath: targetPath, dataDir, now });
+  if (previousOwner && previousOwner !== conversationId) {
+    clearBlueprintBinding(previousOwner, { dataDir, now });
+  }
+  registerActiveBlueprint({
+    workspaceRoot: saved.workspaceRoot,
+    blueprintPath: targetPath,
+    blueprintId: saved.id,
+    title: saved.projectTitle || saved.goal || '',
+    projectId: saved.runtime?.projectId || '',
+    model: saved.runtime?.model || '',
+    activeConversationId: saved.activeConversationId,
+    cycleState: saved.runtime?.cycle?.state || 'running',
+    paused: false,
+    now
+  }, { dataDir });
+  const boardPath = syncExecutionBoardFile(saved);
+  return {
+    ok: true,
+    blueprintPath: targetPath,
+    boardPath,
+    previousOwner,
+    generation: saved.runtime?.generation || 1,
+    blueprint: saved
+  };
+}
+
+/**
+ * Sidecar Supervisor 专用：原子预占本轮新会话拉起权（写 spawning.nonce + lastSpawnAttemptAt）
+ */
+export function reserveBlueprintCycleSpawn(blueprintPath, { now = Date.now(), cooldownMs = 30_000 } = {}) {
+  if (!blueprintPath || !existsSync(blueprintPath)) return { ok: false, code: 'BLUEPRINT_NOT_FOUND' };
+  const nonce = randomUUID().replace(/-/g, '').slice(0, 12);
+  const rmw = updateBlueprint(blueprintPath, (cur) => {
+    if (!cur || cur.kind !== 'engineering' || cur.paused || !['ready', 'executing'].includes(cur.status)) {
+      return { blueprint: null, meta: { ok: false, code: 'NOT_AWAITING' } };
+    }
+    const cycle = cur.runtime?.cycle;
+    if (!cycle || cycle.state !== 'awaiting_fresh_session' || cur.activeConversationId) {
+      return { blueprint: null, meta: { ok: false, code: 'NOT_AWAITING' } };
+    }
+    if (cycle.spawning?.nonce) {
+      if (now - Number(cycle.spawning.startedAt || 0) < cooldownMs * 2) {
+        return { blueprint: null, meta: { ok: false, code: 'SPAWNING_IN_FLIGHT' } };
+      }
+      // 前次拉起在落盘前中断：严禁覆盖生成新 nonce 再发 CreateConversation，交由 Supervisor 按原 uniqueTag 只读核查或转 blocked
+      return {
+        blueprint: null,
+        meta: {
+          ok: false,
+          code: 'STALE_SPAWNING_NEEDS_RECOVERY',
+          staleSpawning: { ...cycle.spawning },
+          blueprint: cur
+        }
+      };
+    }
+    if (cycle.lastSpawnAttemptAt > 0 && now - cycle.lastSpawnAttemptAt < cooldownMs) {
+      return { blueprint: null, meta: { ok: false, code: 'COOLDOWN' } };
+    }
+    const uniqueTag = `tg-cycle-${String(cur.id || 'bp').slice(0, 12)}-${nonce}`;
+    cycle.spawning = { nonce, uniqueTag, startedAt: now };
+    cycle.lastSpawnAttemptAt = now;
+    cur.updatedAt = now;
+    return { blueprint: cur, meta: { ok: true, nonce, uniqueTag } };
+  }, { allowPause: true });
+
+  if (!rmw.updated) return rmw.meta || { ok: false, code: 'RESERVE_FAILED' };
+  return { ok: true, nonce: rmw.meta.nonce, uniqueTag: rmw.meta.uniqueTag, blueprint: rmw.blueprint };
+}
+
+/**
+ * Sidecar Supervisor 专用：新会话拉起成功后原子绑定新租约并切回 running
+ */
+export function completeBlueprintCycleSpawn(blueprintPath, { nonce, newConversationId, dataDir, now = Date.now() } = {}) {
+  if (!blueprintPath || !existsSync(blueprintPath) || !isSafeConversationId(newConversationId)) {
+    return { ok: false, code: 'INVALID_ARGS' };
+  }
+  let prevId = '';
+  const rmw = updateBlueprint(blueprintPath, (cur) => {
+    const cycle = cur?.runtime?.cycle;
+    if (!cur || !cycle || cycle.state !== 'awaiting_fresh_session' || cycle.spawning?.nonce !== nonce) {
+      return { blueprint: null, meta: { ok: false, code: 'STALE_SPAWN_NONCE' } };
+    }
+    prevId = String(cycle.yieldedFromConversationId || '').trim();
+    if (prevId && !cur.runtime.previousRoots.includes(prevId)) {
+      cur.runtime.previousRoots.push(prevId);
+    }
+    cur.runtime.generation = Math.max(1, Number(cur.runtime.generation || 1)) + 1;
+    cur.activeConversationId = newConversationId;
+    cur.paused = false;
+    cur.runtime.resumedAt = now;
+    cycle.state = 'running';
+    cycle.cycleCount = Math.max(0, Number(cycle.cycleCount || 0)) + 1;
+    cycle.spawnFailCount = 0;
+    cycle.spawning = null;
+    cur.updatedAt = now;
+    return { blueprint: cur, meta: { ok: true } };
+  }, { allowPause: true });
+
+  if (!rmw.updated) return rmw.meta || { ok: false, code: 'COMPLETE_FAILED' };
+  const saved = rmw.blueprint;
+  bindBlueprintConversation(newConversationId, saved.workspaceRoot, { blueprintPath, dataDir, now });
+  if (prevId && prevId !== newConversationId) {
+    clearBlueprintBinding(prevId, { dataDir, now });
+  }
+  registerActiveBlueprint({
+    workspaceRoot: saved.workspaceRoot,
+    blueprintPath,
+    blueprintId: saved.id,
+    title: saved.projectTitle || saved.goal || '',
+    projectId: saved.runtime?.projectId || '',
+    model: saved.runtime?.model || '',
+    activeConversationId: saved.activeConversationId,
+    cycleState: 'running',
+    paused: false,
+    now
+  }, { dataDir });
+  syncExecutionBoardFile(saved);
+  return { ok: true, blueprint: saved };
+}
+
+/**
+ * Sidecar Supervisor 专用：处理拉起失败（unconfirmed 立即转 blocked 严禁重试；明确拒收累计超限转 paused）
+ */
+export function failBlueprintCycleSpawn(blueprintPath, {
+  nonce,
+  unconfirmed = false,
+  code = 'SPAWN_FAILED',
+  message = '',
+  maxFailures = 3,
+  dataDir,
+  now = Date.now()
+} = {}) {
+  if (!blueprintPath || !existsSync(blueprintPath)) return { ok: false, code: 'BLUEPRINT_NOT_FOUND' };
+  const rmw = updateBlueprint(blueprintPath, (cur) => {
+    const cycle = cur?.runtime?.cycle;
+    if (!cur || !cycle || cycle.spawning?.nonce !== nonce) {
+      return { blueprint: null, meta: { ok: false, code: 'STALE_SPAWN_NONCE' } };
+    }
+    cycle.spawning = null;
+    if (unconfirmed) {
+      cur.paused = true;
+      cycle.state = 'blocked';
+      cycle.pauseReason = `${code}:${String(message || '').slice(0, 180)}`;
+    } else {
+      cycle.spawnFailCount = Math.max(0, Number(cycle.spawnFailCount || 0)) + 1;
+      if (cycle.spawnFailCount >= maxFailures) {
+        cur.paused = true;
+        cycle.state = 'paused';
+        cycle.pauseReason = `spawn_failed(${cycle.spawnFailCount}):${code}`;
+      }
+    }
+    cur.updatedAt = now;
+    return { blueprint: cur, meta: { ok: true, nextState: cycle.state } };
+  }, { allowPause: true });
+  if (!rmw.updated) return rmw.meta || { ok: false, code: 'UPDATE_FAILED' };
+  const saved = rmw.blueprint;
+  registerActiveBlueprint({
+    workspaceRoot: saved.workspaceRoot,
+    blueprintPath,
+    blueprintId: saved.id,
+    title: saved.projectTitle || saved.goal || '',
+    projectId: saved.runtime?.projectId || '',
+    model: saved.runtime?.model || '',
+    activeConversationId: saved.activeConversationId,
+    cycleState: saved.runtime?.cycle?.state || 'paused',
+    paused: Boolean(saved.paused),
+    now
+  }, { dataDir });
+  syncExecutionBoardFile(saved);
+  return { ok: true, nextState: rmw.meta.nextState, blueprint: saved };
+}
+
+/**
+ * Sidecar Supervisor 专用：低配额或无进展硬停时平稳停机
+ */
+export function pauseBlueprintForSupervisor(blueprintPath, { cycleState = 'paused', reason = '', dataDir, now = Date.now() } = {}) {
+  if (!blueprintPath || !existsSync(blueprintPath)) return { ok: false, code: 'BLUEPRINT_NOT_FOUND' };
+  const targetState = cycleState === 'hard_stopped' ? 'hard_stopped' : 'paused';
+  const rmw = updateBlueprint(blueprintPath, (cur) => {
+    const cycle = cur?.runtime?.cycle;
+    if (!cur || !cycle) return { blueprint: null, meta: { ok: false, code: 'INVALID_BLUEPRINT' } };
+    cur.paused = true;
+    cycle.state = targetState;
+    cycle.spawning = null;
+    if (targetState === 'hard_stopped') {
+      cycle.hardStopReason = String(reason || '').slice(0, 240);
+    } else {
+      cycle.pauseReason = String(reason || '').slice(0, 240);
+    }
+    cur.updatedAt = now;
+    return { blueprint: cur, meta: { ok: true } };
+  }, { allowPause: true });
+  if (!rmw.updated) return rmw.meta || { ok: false, code: 'UPDATE_FAILED' };
+  const saved = rmw.blueprint;
+  registerActiveBlueprint({
+    workspaceRoot: saved.workspaceRoot,
+    blueprintPath,
+    blueprintId: saved.id,
+    title: saved.projectTitle || saved.goal || '',
+    projectId: saved.runtime?.projectId || '',
+    model: saved.runtime?.model || '',
+    activeConversationId: saved.activeConversationId,
+    cycleState: targetState,
+    paused: true,
+    now
+  }, { dataDir });
+  syncExecutionBoardFile(saved);
+  return { ok: true, blueprint: saved };
 }

@@ -102,7 +102,7 @@ export function recordDailyReviewOutcome(outcome, { dataDir, now = Date.now(), o
 /** 一次真实决策共享事件号、批次号和时钟；每次新尝试独立计数，相同调用重送只补失败侧。 */
 export function recordDailyReviewIntercept(outcome, {
   dataDir, now = Date.now(), conversationId, batchKey, attemptId, version, target, reason,
-  retry = false, relay = false, evolution = false, anchored = true
+  retry = false, evolution = false, anchored = true
 } = {}) {
   if (!Object.hasOwn(INTERCEPTS, outcome) || !conversationId || !batchKey || !attemptId) return null;
   let attempted = false;
@@ -112,7 +112,7 @@ export function recordDailyReviewIntercept(outcome, {
     id: `dr-${hash([batchId, outcome, attemptId])}`, ts: timestamp(now) || Date.now(), outcome,
     session: hash(safeSignalIdentifier(conversationId)), batchId,
     version: validVersion(version) ? version : '', logged: false, anchored: Boolean(anchored),
-    relay: Boolean(relay), evolution: Boolean(evolution)
+    evolution: Boolean(evolution)
   };
   const log = (receipt, checkExisting) => {
     attempted = true;
@@ -187,7 +187,7 @@ function reconcile(current, { events, droppedThrough }, { startMs, endMs, groupC
     legacy: current.baseline.interceptedCommit + current.baseline.interceptedStop,
     unverified: 0, duplicate: 0, mismatched: 0, statsOnly: 0, eventsOnly: 0,
     matched: 0, attempts: 0, batches: 0, writeFailures: 0, versions: [],
-    groups: { main: 0, child: 0, relay: 0, evolution: 0, missing: 0 }
+    groups: { main: 0, child: 0, evolution: 0, missing: 0 }
   };
   const expected = new Map();
   const seen = new Set();

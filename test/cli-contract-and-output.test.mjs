@@ -23,9 +23,7 @@ import {
 import { formatUiAuditFindings } from '../src/core/ui-static-audit.mjs';
 import { createBlueprintProof } from './helpers/blueprint-proof.mjs';
 import { runBlueprintCli } from '../src/cli/blueprint-cli.mjs';
-import { runRelayCli } from '../src/cli/relay-cli.mjs';
 import { runUiAuditCli } from '../src/cli/ui-audit-cli.mjs';
-import { initRelayState } from '../src/core/relay.mjs';
 
 const tempDirs = [];
 function makeTempDir(prefix = 'tg-contract-') {
@@ -295,14 +293,14 @@ test('ui-static-audit & ui-audit-cli: 高危硬伤免截断置顶、--strict-exi
   assert.equal(rOverrideFalse.code, CLI_EXIT_CODES.OK);
 });
 
-test('blueprint-cli & relay-cli: 分层退出码 0/1/2/3/4、内联 --json+--text 组合与防刷屏 tg-done 契约', async () => {
+test('blueprint-cli: 分层退出码 0/1/2/3/4、内联 --json+--text 组合与防刷屏 tg-done 契约', async () => {
   const root = makeTempDir('tg-cli-exit-');
   const ws = join(root, 'workspace');
   const dataDir = join(root, 'data');
   mkdirSync(ws, { recursive: true });
   mkdirSync(dataDir, { recursive: true });
 
-  // 初始化真实临时 Git 仓库，测试 blueprint check-scope 与 relay DIRTY_WORKTREE
+  // 初始化真实临时 Git 仓库，测试 blueprint check-scope 与 yield 范围外脏改动拦退
   execFileSync('git', ['-C', ws, 'init'], { stdio: 'ignore' });
   execFileSync('git', ['-C', ws, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' });
   execFileSync('git', ['-C', ws, 'config', 'user.name', 'Tester'], { stdio: 'ignore' });
@@ -377,41 +375,18 @@ test('blueprint-cli & relay-cli: 分层退出码 0/1/2/3/4、内联 --json+--tex
   assert.match(bpOutScope.stdout, /\[越界告警 · 免截断 共 1 个片外文件\]/);
   assert.match(bpOutScope.stdout, /tg-done cli=blueprint cmd=check-scope ok=true exit=3 outcome=out_of_scope inScope=0 outOfScope=1/);
 
-  // 3) relay-cli 未知子命令 -> exit 2；DIRTY_WORKTREE 前置安全门 -> exit 4 (NEEDS_DECISION)
-  const relayUnknown = await captureStdout(() => runRelayCli(['badcmd', '--text']));
-  assert.equal(relayUnknown.code, CLI_EXIT_CODES.USAGE);
-  assert.match(relayUnknown.stdout, /tg-done cli=relay cmd=badcmd ok=false exit=2 outcome=usage/);
-
-  // 普通接力使用独立工作区，不能反向接管绑定的实施工程。
-  const ordinary = join(root,'ordinary');
-  mkdirSync(ordinary);
-  execFileSync('git',['-C',ordinary,'init','-q','-b','main']);
-  execFileSync('git',['-C',ordinary,'-c','user.email=test@example.com','-c','user.name=Tester','commit','--allow-empty','-qm','init']);
-  writeFileSync(join(ordinary,'dirty.js'),'const dirty = 1;');
-  initRelayState({
-    workspaceRoot: ordinary,
-    projectTitle: '接力退出码验证',
-    stages: ['P1:一', 'P2:二'],
-    conversationId: 'c-relay-exit',
-    dataDir
-  });
-  const relayDirty = await captureStdout(() => runRelayCli([
-    'handoff', '--workspace', ordinary, '--conversation', 'c-relay-exit', '--data-dir', dataDir, '--text'
+  // 3) 写入片外文件后 blueprint-cli yield 必须返回 exit 4 (NEEDS_DECISION / OUT_OF_SCOPE_DIRTY)
+  const bpDirtyYield = await captureStdout(() => runBlueprintCli([
+    'yield', ...identity, '--workspace', ws, '--data-dir', dataDir, '--text'
   ]));
-  assert.equal(relayDirty.code, CLI_EXIT_CODES.NEEDS_DECISION);
-  assert.match(relayDirty.stdout, /\[安全门拦截 · 禁止盲目重试\] DIRTY_WORKTREE/);
-  assert.match(relayDirty.stdout, /tg-done cli=relay cmd=handoff ok=false exit=4 outcome=needs_decision code=DIRTY_WORKTREE/);
+  assert.equal(bpDirtyYield.code, CLI_EXIT_CODES.NEEDS_DECISION);
+  assert.match(bpDirtyYield.stdout, /tg-done cli=blueprint cmd=yield ok=false exit=4 outcome=needs_decision.*code=OUT_OF_SCOPE_DIRTY/);
 
   // 4) 盲审回归 #2/#4/#5：--help/-h、--clean-zero=0、--json=true --text、缺值/空值严格报退出码 2
   for (const helpArgs of [['--help'], ['-h'], ['init', '-h']]) {
     const bpHelp = await captureStdout(() => runBlueprintCli(helpArgs));
     assert.equal(bpHelp.code, CLI_EXIT_CODES.OK, `blueprint-cli ${helpArgs.join(' ')} 必须返回 0`);
     assert.match(bpHelp.stdout, /用法：/);
-  }
-  for (const helpArgs of [['--help'], ['-h'], ['status', '-h']]) {
-    const rlHelp = await captureStdout(() => runRelayCli(helpArgs));
-    assert.equal(rlHelp.code, CLI_EXIT_CODES.OK, `relay-cli ${helpArgs.join(' ')} 必须返回 0`);
-    assert.match(rlHelp.stdout, /用法：/);
   }
 
   // --json=true --text 必须遵循显式 JSON 开关输出合法 JSON
@@ -441,12 +416,6 @@ test('blueprint-cli & relay-cli: 分层退出码 0/1/2/3/4、内联 --json+--tex
     const rBad = await captureStdout(() => runBlueprintCli(badRoundsArgs));
     assert.equal(rBad.code, CLI_EXIT_CODES.USAGE, `非法 --rounds 必须退出码 2：${badRoundsArgs.join(' ')}`);
   }
-
-  // relay-cli --state= 空值与 --stage 缺值 -> 退出码 2 (USAGE)
-  const relayEmptyState = await captureStdout(() => runRelayCli(['status', '--workspace', ws, '--state=']));
-  assert.equal(relayEmptyState.code, CLI_EXIT_CODES.USAGE);
-  const relayMissingStage = await captureStdout(() => runRelayCli(['complete-stage', '--workspace', ws, '--stage', '--text']));
-  assert.equal(relayMissingStage.code, CLI_EXIT_CODES.USAGE);
 
   // 5) 真实子进程实跑源码 CLI 验证实际 process.exitCode 透传
   const sub = spawnSync(

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { createBlueprintProof } from './helpers/blueprint-proof.mjs';
 import { computeBlueprintHash, getBlueprintSchedule, initBlueprint, readBlueprint, renderExecutionBoardMarkdown,
   reviseBlueprint, validateBlueprint } from '../src/core/blueprint.mjs';
-import { buildRelayPrompt, readRelayState } from '../src/core/relay.mjs';
+import { buildFreshSessionPrompt } from '../src/core/blueprint-supervisor.mjs';
 import { openingReadHint } from '../src/modules/quota-guard/engineering-ownership.mjs';
 import { DEFAULT_SETTINGS } from '../src/core/settings.mjs';
 import { DatabaseSync } from 'node:sqlite';
@@ -78,8 +78,7 @@ function fixture(t) {
     id: 'Prep', owner: 'worker-prep', title: '资料准备', writeScopes: ['src/B.md'], inputs: ['spec/B.md'],
     requires: [], dependsOn: [], verifyCmd: 'node check.mjs' } }] };
   const run = (dryRun = true, patch = revision) => reviseBlueprint({ ...opts, revision: patch, dryRun, now: Date.now() });
-  const prompt = () => buildRelayPrompt(readRelayState(join(opts.workspaceRoot,'.tiangong','relay-state.json')),
-    { targetStage: { id: 'P1', title: '第一阶段' }, appDataDir: opts.appDataDir });
+  const prompt = () => buildFreshSessionPrompt(readBlueprint(init.blueprintPath));
   const input = (signature, type = 'USER_INPUT') => appendFileSync(join(dir,'transcript_full.jsonl'), JSON.stringify({ type, status: 'DONE',
     created_at: new Date().toISOString(), content: `<USER_REQUEST>批准调度修订 ${signature}</USER_REQUEST>` }) + '\n');
   return { bp, opts, prompt, input, revision, run, dir, file: init.blueprintPath };
@@ -92,7 +91,7 @@ test('接班与执行板复用调度判定，全文不裁，按需索引随审�
   assert.match(text, /a.md §3/);
   assert.doesNotMatch(text, /b\.md|严格按顺序读完|读完上述/);
   assert.match(text, /不得操作生产/);
-  assert.match(text, /native_swarm\/SKILL.md/);
+  assert.match(text, /blueprint-cli\.mjs/);
   for (const s of schedule.report.lines) { assert.ok(board.includes(s)); assert.ok(text.includes(s)); }
   assert.deepEqual(schedule.batch.map(s => s.id), ['A']);
   assert.deepEqual(schedule.suggestions.map(s => s.id), ['B','C']);

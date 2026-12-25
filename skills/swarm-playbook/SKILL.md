@@ -3,7 +3,7 @@ name: swarm-playbook
 description: >-
   天工（TianGong）依赖驱动工程编排手册（次级按需协议）：涵盖 v2 依赖驱动蓝图（.tiangong/swarm-blueprint.json）、
   主规划者零业务代码写锁、确定性蓝图 CLI（dist/blueprint-cli.mjs）、局部快照与精准下游失效、
-  受控审改转修权（grant-repair）与不自证复核、AG 原生对齐（plan.json / monitor）、实机与视觉验收及可恢复工作集跨根接力。
+  受控审改转修权（grant-repair）与不自证复核、AG 原生对齐（plan.json / monitor）、实机与视觉验收及蓝图单真相停旧启新自动换脑。
 disable-slash-command: true
 ---
 
@@ -14,15 +14,15 @@ disable-slash-command: true
 ## 一、确定性 CLI 定位与统一退出码
 
 按优先级定位插件内置 CLI（Windows 传路径统一用正斜杠）：
-1. `%PLUGIN_ROOT%/dist/blueprint-cli.mjs` 与 `%PLUGIN_ROOT%/dist/relay-cli.mjs`；
-2. `~/.gemini/config/plugins/tiangong/dist/blueprint-cli.mjs` 与 `relay-cli.mjs`。
+1. `%PLUGIN_ROOT%/dist/blueprint-cli.mjs`；
+2. `~/.gemini/config/plugins/tiangong/dist/blueprint-cli.mjs`。
 
-下文简称 `<BLUEPRINT_CLI>` 与 `<RELAY_CLI>`。支持 `--text` / `--compact` 输出防刷屏紧凑视图与 `tg-done` 状态行；退出码：`0` 成功、`1` 错误/体检失败、`2` 用法错误、`3` 带告警完成（越界或建议换棒）、`4` 需人工决策门禁（禁原样盲目重试）。
+下文简称 `<BLUEPRINT_CLI>`。支持 `--text` / `--compact` 输出防刷屏紧凑视图与 `tg-done` 状态行；退出码：`0` 成功、`1` 错误/体检失败、`2` 用法错误、`3` 带告警完成（越界或建议换脑）、`4` 需人工决策门禁（禁原样盲目重试）。
 
 ## 二、核心角色边界与依赖驱动蓝图（v3 验收协议，沿用 v2 调度）
 
 ### 1. 两类核心角色
-- **主规划者（Coordinator）**：负责目标理解、只读摸底、蓝图拆解、契约与资源调度、冲突裁决、机检验收与合流交付。进入多人工程编排（`orchestration` 激活）后受**主规划者代码写锁**硬约束，**严禁直接修改任何工作区业务代码、测试、脚本或修补补丁，亦严禁调用 `run_workflow` 绕过切片原子预占与写锁**（即使仅剩 1 处缺陷、暂停或接力换棒后仍保持锁定，直到 `close` 收口；仅允许维护 `.tiangong/` 计划文件与 `plan.json`）。
+- **主规划者（Coordinator）**：负责目标理解、只读摸底、蓝图拆解、契约与资源调度、冲突裁决、机检验收与合流交付。进入多人工程编排（`orchestration` 激活）后受**主规划者代码写锁**硬约束，**严禁直接修改任何工作区业务代码、测试、脚本或修补补丁，亦严禁调用 `run_workflow` 绕过切片原子预占与写锁**（即使仅剩 1 处缺陷、暂停或自动换脑后仍保持锁定，直到 `close` 收口；仅允许维护 `.tiangong/` 计划文件与 `plan.json`）。
 - **工程师（Engineer）**：按能力档位（L1 / L2 / 独立复核）承接契约冻结、业务实施、受控缺陷修复、独立代码复核或专项视觉审查；`Research / Browser / Monitor` 按需调用，不作固定编制。
 
 ### 2. v3 工程蓝图结构（`.tiangong/swarm-blueprint.json`）
@@ -47,7 +47,7 @@ disable-slash-command: true
 - 项目报告为 UTF-8 JSON，须包含 version:1、scope、kind、environment、startedAt/completedAt（毫秒）、cases（id、status、assertions 列表，断言含 id 和 status）。可选的 `summary` 只放报告顶层，`detail` 只放单条断言内；均须脱敏，不代替实际结果。每个报告入口独占一行输出 `TG-ACCEPTANCE-V1 <报告原始字节 SHA256>`。以 `check-acceptance --phase <ID> --scope local` 核实；按缺口补跑，缺报告、缺样本、跳过及过期均不能写通过。不能由模型编造报告。需要签认时请用户单独发送“验收签认 要求编号 候选摘要 报告摘要”。
 
 ### 3. 确定性命令流
-- **初始化与体检**（写 JSON 到临时文件后导入；`phases.length >= 2` 时自动生成并联动 `.tiangong/relay-state.json`）：
+- **初始化与体检**（写 JSON 到临时文件后导入；工程蓝图自动登记活跃工程表并自带无人值守换脑能力）：
   ```powershell
   node "<BLUEPRINT_CLI>" init --workspace "<项目根>" --conversation "<根会话ID>" --file "<临时蓝图JSON>"
   ```
@@ -122,7 +122,7 @@ disable-slash-command: true
 - **独立复核协议、高上下文退役与干净 L1 终审保留**：只读独立审查员单派（`reviewer-N` / `final-N` / `recheck-N` / `visual-N`，首行 `[readonly]`，第二行写 `TG-TASK review S1` 或 `TG-TASK final P3`（职责 review/final/visual/verify，目标用实际阶段或切片编号），终审回报另写独占行 `TG-FINAL`，按 `codeReviewer`/`visualReviewer` 档位）；用 `read_file` 分段读全必读文件，删除项在工程根逐文件执行 `git diff --no-ext-diff --no-textconv --no-renames HEAD -- 相对路径`，不要执行其他命令、编译或测试。完整核对后在公告板首行写 `TG-REVIEW <完整摘要> PASS 0/0/0` 或 `TG-REVIEW <完整摘要> FAIL`（次行起写明核实依据，视觉审查写 `TG-VISUAL <完整摘要> PASS`）。主规划可用 `git diff --stat` 估算范围，不代替独立读回。切片或阶段要求终审（默认 `slice_and_phase` 下 `>35` 文件、`>500 行` 或返修 ≥2 轮；`finalAuditScope: "phase_only"` 下切片级仅显式 `requireFinalAudit: true` 触发，阶段合流仍按 `requireCleanFinalAudit` / `>500 行` / `>35` 文件 / 返修 ≥2 轮强制全量 L1 终审）时，初审清零后另建 `final-N` 全量终审。单次返修提示词与变更上下文应保持紧凑（如控制在 3,500 字内精要锚点），进入预计超 10 分钟的干净 L1 终审或浏览器实机复拍前，上下文已超 `150K` tokens 的待命修复工程师应先退役再按需轻装重派，避免冷启动重读浪费。
 - **先代码后视觉、零对话解耦**：涉及前端/UI/3D 时，代码复核清零后再由 `browser` 多断点（`375px` / `1024px` / `1440px`）拍图并核查控制台，独立视觉审查员仅看截图与控制台，不读大段源码，按图底对比度、视觉层级、非纯色编码、光学对齐与防抖、四态与零结果救援、容器防溢出 6 维输出可复测结论。
 
-## 五、暂停恢复与可恢复工作集接力
+## 五、暂停恢复与停旧启新自动换脑
 
-- **暂停与恢复**：临时暂停执行 `blueprint-cli pause`，恢复执行 `blueprint-cli resume` + `status` 核对在途租约与差异；暂停/恢复均不解除主规划者代码写锁，不以超时自动退役成员；暂停期间钩子自动阻断 `monitor` 发 `[stall]` 与调用 `schedule` 续定定时器，防止空转。
-- **跨根自动接力（`/relay`）与跨棒滞留硬停**：多阶段蓝图自动绑定 `.tiangong/relay-state.json`。仅当全图无 `in_progress` 切片、无在途/待核实可写尝试、本代际已有新增可恢复成果（含已交回待审）且触达换棒红线（默认 `300K` / 末项 `380K` / `1` 次压缩 / `35` worker）时，执行 `node "<RELAY_CLI>" handoff --workspace "<项目根>"`：先冻结新增派工，原票据确认后继接管后才递增 `generation`、保持主规划者写锁。若连续 `2` 棒停留在同一阶段且新增已验收切片与已落地阶段均为 `0`，`handoff` 返回退出码 `4`（`RELAY_STAGE_STAGNATED`）硬停，禁止继续自动拉起下一棒，须原地汇报卡点并在根会话由用户单独输入 `批准继续接力 <阶段ID> <签名>` 后方可续接。未确认时在原后继内 `relay-cli reconcile`，严禁重发。新会话接收「可恢复工作集」（审批指纹、已冻结契约、已验收摘要、待复核/阻塞项与下一批全图就绪候选）。
+- **暂停与恢复**：临时暂停执行 `blueprint-cli pause`（同时挂起 Sidecar 自动换脑，不解除主规划者代码写锁，不以超时自动退役成员；暂停期间钩子自动阻断 `monitor` 发 `[stall]` 与调用 `schedule` 续定定时器），恢复执行 `blueprint-cli resume`（或新会话 `blueprint-cli claim`）+ `status` 核对在途租约与差异再续跑。
+- **停旧启新自动换脑（`yield` / `claim`）**：工程蓝图天生无人值守，以 `.tiangong/swarm-blueprint.json` 为唯一真相源。当全图无 `in_progress` 切片、无在途可写委托/业务 worker、无蓝图写范围外未知脏改动且触达换脑红线（默认 `300K` / 末阶段 `380K` / `1` 次压缩 / `35` worker）时，当前主调度执行 `node "<BLUEPRINT_CLI>" yield --workspace "<项目根>"` 释放租约将状态置为 `awaiting_fresh_session` 并**直接结束本轮回复**；天工 Sidecar 核验旧会话彻底 `idle` 且无在途子代理后，自动拉起全新干净会话注入固定冷启动引导词并写入新租约续跑。触及低配额、旧会话意外崩溃/关闭或连续 `2` 轮无新增客观验收成果（`hard_stopped`）时一律停机等人介入，绝不盲目自动拉起；人工新开窗口接管可直接执行 `node "<BLUEPRINT_CLI>" claim --workspace "<项目根>"`。

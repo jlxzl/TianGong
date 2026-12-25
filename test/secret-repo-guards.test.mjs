@@ -60,7 +60,7 @@ function cleanTree(root) {
   }
 }
 
-test('SA-11 九类旧仓库文件迁移前检查，不删除相同原件，人工处理后可重试', (t) => {
+test('SA-11 八类旧仓库文件迁移前检查，不删除相同原件，人工处理后可重试', (t) => {
   const o = env(t);
   const sources = LEGACY_REPO_FILE_MOVES.map(({ legacy }) => {
     const bytes = legacy.endsWith('.json') ? Buffer.from('{"password":"' + PASS + '"}') : Buffer.from(SQL);
@@ -69,7 +69,7 @@ test('SA-11 九类旧仓库文件迁移前检查，不删除相同原件，人�
   const result = migrateRepoTiangongFiles(o.ws, o);
   assert.equal(result.state, 'partial');
   assert.equal(result.moved.length, 0);
-  assert.equal(result.skipped.length, 9);
+  assert.equal(result.skipped.length, 8);
   for (const [path, bytes] of sources) assert.deepEqual(readFileSync(path), bytes);
   cleanTree(o.tiangongHome);
   cleanTree(join(o.ws, '.tiangong'));

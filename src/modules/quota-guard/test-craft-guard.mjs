@@ -55,7 +55,7 @@ import {
   unwrapArray,
   unwrapString
 } from './live-verification-guard.mjs';
-import { countTranscriptCompactions } from '../../core/relay.mjs';
+import { countTranscriptCompactions } from '../../core/session-health.mjs';
 
 const RETRY_WINDOW_MS = 10 * 60 * 1000;
 const HOST_TRUNCATED_FILE_RE = /^The tool's output was truncated due to being too long\. You can find the full output in a file at (file:\/\/\/[^\s\r\n]+?)\.?(?:\s|$)/;

@@ -54,18 +54,18 @@ function initRepo(root) {
   git(root, ['config', 'user.name', 'test']);
 }
 
-test('仓库迁移：.claude/ 下天工文件移到 .tiangong/，被忽略的保持忽略、入库的留给用户提交，接力状态路径改写，空 .claude 删除', () => {
+test('仓库迁移：.claude/ 下天工文件移到 .tiangong/，被忽略的保持忽略、入库的留给用户提交，蓝图状态路径改写，空 .claude 删除', () => {
   const home = makeTempDir('tg-repo-home-');
   const root = join(makeTempDir('tg-repo-mig-'), 'repo');
   initRepo(root);
   mkdirSync(join(root, '.claude'), { recursive: true });
-  writeFileSync(join(root, '.gitignore'), '.claude/execution-board.md\n.claude/relay-state.json\n', 'utf8');
+  writeFileSync(join(root, '.gitignore'), '.claude/execution-board.md\n.claude/swarm-blueprint.json\n', 'utf8');
   writeFileSync(join(root, '.claude', 'tiangong.json'), JSON.stringify({ version: 1, profile: 'light_mode' }), 'utf8');
   writeFileSync(join(root, '.claude', 'execution-board.md'), '# 执行板\n', 'utf8');
-  writeFileSync(join(root, '.claude', 'relay-state.json'), JSON.stringify({
-    version: 1,
+  writeFileSync(join(root, '.claude', 'swarm-blueprint.json'), JSON.stringify({
+    version: 3,
     boardFile: '.claude/execution-board.md',
-    charterFiles: ['docs/plan.md', '.claude/swarm-blueprint.json']
+    charterFiles: ['docs/plan.md', '.claude/review-checklist.md']
   }), 'utf8');
   git(root, ['add', '.gitignore', '.claude/tiangong.json']);
   git(root, ['commit', '-q', '-m', 'init']);
@@ -73,20 +73,20 @@ test('仓库迁移：.claude/ 下天工文件移到 .tiangong/，被忽略的保
   const res = migrateRepoTiangongFiles(root, { tiangongHome: home, now: 1700000000000 });
   assert.equal(res.ok, true);
   assert.equal(res.state, 'migrated');
-  assert.deepEqual(res.moved.map((m) => m.to).sort(), [REPO_REL.board, REPO_REL.policy, REPO_REL.relayState].sort());
+  assert.deepEqual(res.moved.map((m) => m.to).sort(), [REPO_REL.board, REPO_REL.policy, REPO_REL.blueprint].sort());
   assert.equal(res.moved.find((m) => m.to === REPO_REL.policy).gitTracked, true);
   assert.equal(existsSync(join(root, '.claude')), false, '空的 .claude 目录应删除');
   assert.equal(existsSync(join(root, '.tiangong', 'policy.json')), true);
 
-  const relay = JSON.parse(readFileSync(join(root, '.tiangong', 'relay-state.json'), 'utf8'));
-  assert.equal(relay.boardFile, '.tiangong/execution-board.md');
-  assert.deepEqual(relay.charterFiles, ['docs/plan.md', '.tiangong/swarm-blueprint.json']);
+  const bp = JSON.parse(readFileSync(join(root, '.tiangong', 'swarm-blueprint.json'), 'utf8'));
+  assert.equal(bp.boardFile, '.tiangong/execution-board.md');
+  assert.deepEqual(bp.charterFiles, ['docs/plan.md', '.tiangong/review-checklist.md']);
 
   // 原本被忽略的过程文件继续被忽略；原本入库的策略文件显示为待提交的移动
   const status = git(root, ['status', '--porcelain', '-uall']);
   assert.match(status, /\.claude\/tiangong\.json/);
   assert.match(status, /\.tiangong\/policy\.json/);
-  assert.doesNotMatch(status, /execution-board|relay-state/);
+  assert.doesNotMatch(status, /execution-board|swarm-blueprint/);
   const exclude = readFileSync(join(root, '.git', 'info', 'exclude'), 'utf8');
   assert.match(exclude, /\/\.tiangong\/execution-board\.md/);
 
@@ -154,7 +154,7 @@ test('审查清单路径：policy.json 指定 > .tiangong/review-checklist.md > 
 
   assert.equal(isRepoProcessFile('.tiangong/execution-board.md'), true);
   assert.equal(isRepoProcessFile('.claude/execution-board.md'), false);
-  assert.equal(REPO_PROCESS_FILE_REL_PATHS.length, 4);
+  assert.equal(REPO_PROCESS_FILE_REL_PATHS.length, 3);
 });
 
 test('开发服务器配置：新写入 .tiangong/launch.json；.claude/launch.json 作为外部来源只读，同名按私密 > 天工 > 外部覆盖', () => {

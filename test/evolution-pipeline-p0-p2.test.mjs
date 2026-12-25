@@ -443,9 +443,9 @@ test('P1-5a: semantic 回合支持 scopeHint:"global" 审批升格为全局记�
       workspaceHash: wsHash,
       conversationId: 'conv-sh-1',
       signalType: 'cmd_fail',
-      target: 'node dist/relay-cli.mjs reconcile',
+      target: 'node dist/blueprint-cli.mjs claim',
       fingerprint: 'fp-mcp-identity',
-      payload: { command: 'node dist/relay-cli.mjs reconcile', errorSummary: 'BLUEPRINT_OWNER_MISMATCH' }
+      payload: { command: 'node dist/blueprint-cli.mjs claim', errorSummary: 'BLUEPRINT_OWNER_MISMATCH' }
     },
     {
       uid: 'sh-2',
@@ -453,9 +453,9 @@ test('P1-5a: semantic 回合支持 scopeHint:"global" 审批升格为全局记�
       workspaceHash: wsHash,
       conversationId: 'conv-sh-2',
       signalType: 'cmd_fail',
-      target: 'node dist/relay-cli.mjs reconcile',
+      target: 'node dist/blueprint-cli.mjs claim',
       fingerprint: 'fp-mcp-identity',
-      payload: { command: 'node dist/relay-cli.mjs reconcile', errorSummary: 'BLUEPRINT_OWNER_MISMATCH' }
+      payload: { command: 'node dist/blueprint-cli.mjs claim', errorSummary: 'BLUEPRINT_OWNER_MISMATCH' }
     },
     {
       uid: 'sh-3',
@@ -516,11 +516,11 @@ test('P1-5a: semantic 回合支持 scopeHint:"global" 审批升格为全局记�
         rationale: '宿主级 MCP 子进程不继承会话身份，跨项目通用',
         draftPayload: {
           title: '天工会话敏感 CLI 须用原生 run_command',
-          guidance: '调用依赖宿主会话身份的 relay-cli 或 blueprint-cli 时须用原生 run_command。',
+          guidance: '调用依赖宿主会话身份的 blueprint-cli 时须用原生 run_command。',
           memoryType: 'lesson',
           category: 'workflow',
           why: '2026-12-20 跨 2 会话验证 MCP 子进程缺失会话身份',
-          howToApply: '执行 relay-cli 或 blueprint-cli 写操作前改用原生 run_command',
+          howToApply: '执行 blueprint-cli 写操作前改用原生 run_command',
           scopeHint: 'global',
           scopeReason: '属 Antigravity 与天工通用工具约束，建议审批时升格为全局记忆'
         }

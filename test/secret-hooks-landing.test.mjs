@@ -16,7 +16,6 @@ import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { locateIntentWrites } from '../src/core/memory-intent.mjs';
 import { runWithSilentProbeDataDir } from '../src/modules/quota-guard/helpers.mjs';
 import { computeBlueprintHash, getWorkspaceBlueprintPath, readBlueprint, syncExecutionBoardFile, updateBlueprint, writeBlueprint } from '../src/core/blueprint.mjs';
-import { buildRelayPrompt, executeRelayHandoff, initRelayState, markRelayStageCompleted } from '../src/core/relay.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { applyMemoryDeliveryPreToolUse, evaluateMemoryDeliveryPreInvocation, getMemoryIndexPathForHook } from '../src/modules/quota-guard/memory-delivery.mjs';
 import { loadSettings } from '../src/core/settings.mjs';
@@ -391,40 +390,6 @@ test('SA-10 蓝图、执行板与 Stop 共用稳定阶段标识，保留审批�
   assert.equal(computeBlueprintHash(readBlueprint(path)), plain.approvalHash);
 });
 
-test('SA-10 接力推进时旧蓝图与接力状态同步保护，保留普通阶段与验收项', t => {
-  const ctx = env(t);
-  const path = getWorkspaceBlueprintPath(ctx.workspaceRoot);
-  const { statePath } = initRelayState({ ...ctx, projectTitle: token, stages: ['P1:检查 ' + other, 'P2:提交'], acceptanceCriteria: ['正常', '口令 ' + password] });
-  writeFileSync(path, JSON.stringify({ projectTitle: token, phases: [{ id: 'P1', stages: { land: {} } }] }));
-  const old = readFileSync(path, 'utf8');
-  const result = markRelayStageCompleted({ ...ctx, statePath, summary: '密码 ' + password });
-  assert.equal(result.state.stages[0].status, 'completed');
-  assert.equal(result.state.acceptanceCriteria[0], '正常');
-  assert.equal(readFileSync(path,'utf8'),old,'接力不能再改写无关旧蓝图');
-  clean(result, readBlueprint(path), readFileSync(statePath, 'utf8'));
-});
-
-test('SA-10 接力提示与异常工作树、会话标题和错误均受保护，不发网络请求', async t => {
-  const ctx = env(t);
-  const { statePath, state } = initRelayState({ ...ctx, projectTitle: '测试', stages: ['P1:检查'] });
-  const branch = 'feature/' + token;
-  const prompt = buildRelayPrompt({ ...state, acceptanceCriteria: ['密码 ' + password] }, { branch, appDataDir: ctx.appDataDir });
-  const dirty = await executeRelayHandoff({ ...ctx, statePath, forceQuota: true, gitInspector: () => ({ isGitRepo: true, dirtyFiles: ['src/' + other + '.js'] }) });
-  assert.equal(dirty.code, 'DIRTY_WORKTREE');
-  const calls = [];
-  const failed = await executeRelayHandoff({
-    ...ctx, statePath, forceQuota: true, lsAddress: 'fixture.invalid', csrfToken: 'fixture', titleOverride: '标题 ' + other,
-    gitInspector: () => ({ isGitRepo: false, branch }), sleepImpl: async () => {},
-    fetchImpl: async (_, req) => {
-      calls.push(JSON.parse(req.body));
-      return { ok: false, status: 500, text: async () => 'x'.repeat(180) + ' ' + token };
-    }
-  });
-  assert.equal(failed.code, 'CREATE_FAILED');
-  assert.equal(calls.length, 1, '失败后不得盲目重发非幂等创建');
-  clean(prompt, dirty, calls, failed, readFileSync(statePath, 'utf8'));
-});
-
 test('SA-10 蓝图改写保留 BOM 和换行，拒绝非法编码与执行板目录联接', t => {
   const ctx = env(t);
   const path = getWorkspaceBlueprintPath(ctx.workspaceRoot);
@@ -442,9 +407,9 @@ test('SA-10 蓝图改写保留 BOM 和换行，拒绝非法编码与执行板目
   assert.equal(existsSync(join(ctx.appDataDir, 'board.md')), false);
 });
 
-test('SA-10 蓝图和接力 CLI 的 JSON 与紧凑输出都不回显异常标识', t => {
+test('SA-10 蓝图 CLI 的 JSON 与紧凑输出都不回显异常标识', t => {
   const ctx = env(t);
-  for (const tool of ['blueprint', 'relay']) {
+  for (const tool of ['blueprint']) {
     const file = fileURLToPath(new URL('../src/cli/' + tool + '-cli.mjs', import.meta.url));
     for (const flag of ['--json', '--compact']) {
       const result = spawnSync(process.execPath, [file, token, flag], { cwd: ctx.workspaceRoot, encoding: 'utf8' });

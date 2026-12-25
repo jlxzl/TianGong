@@ -1105,7 +1105,7 @@ function readMember(row, dir, root) {
   const receipts = collectBlueprintReceipts(entries, root, { memberDir });
   // 只有根会话的完整、单独用户输入可以签认；引文、工具输出、子成员消息与重复转述均不算。
   const signoffs = [], authorizations = [], revisions = [];
-  const repairApprovals = [], convergeApprovals = [], writeAcks = [], relayApprovals = [];
+  const repairApprovals = [], convergeApprovals = [], writeAcks = [];
   if (!row.parentConversationId) for (const e of entries) {
     if (e.type !== 'USER_INPUT' || e.truncated_fields?.length || e.status !== 'DONE') continue;
     const text = /^<USER_REQUEST>\s*([^<>\r\n]+?)\s*<\/USER_REQUEST>(?:\s*<ADDITIONAL_METADATA>[\s\S]*<\/ADDITIONAL_METADATA>)?\s*$/.exec(String(e.content || '').trim())?.[1];
@@ -1127,14 +1127,11 @@ function readMember(row, dir, root) {
     if (action === '确认写入归属' && requirementId && candidateDigest && !target && /^[a-f0-9]{64}$/.test(candidateDigest)) {
       writeAcks.push({ sliceId: requirementId, signature: candidateDigest, at });
     }
-    if (action === '批准继续接力' && requirementId && candidateDigest && !target && /^[a-f0-9]{64}$/.test(candidateDigest)) {
-      relayApprovals.push({ stageId: requirementId, signature: candidateDigest, at });
-    }
   }
   return { id: digest(row.conversationId), name: row.agentName, parent: row.parentConversationId,
     idle: row.status === 'CASCADE_RUN_STATUS_IDLE' && !row.notFullyIdle, killed: row.killed,
     descriptor: readDescriptor(row, dir), signoffs, authorizations, revisions,
-    repairApprovals, convergeApprovals, writeAcks, relayApprovals,
+    repairApprovals, convergeApprovals, writeAcks,
     models: [...new Set(replies.map(e => e.model))], receipts,
     hasMutatingActivity: hasMutatingReviewToolCall(replies, receipts),
     tools: replies.flatMap(e => (e.tool_calls || []).map(c => c.name)), first: Date.parse(entries[0]?.created_at) };
@@ -2850,23 +2847,6 @@ export function hasWriteAcknowledgementApproval(bp, sliceId, signature, { appDat
     return findVerifiedWriteAck(coordinators, sliceId, signature, bp.createdAt || 0, now);
   } catch {
     return null;
-  }
-}
-
-/**
- * 核验根会话用户针对跨棒滞留硬停发送的显式放行指令（批准继续接力 <stageId> <signature64>）。
- */
-export function hasRelayStagnationApproval(workspaceRoot, conversationId, stageId, signature, { appDataDir, now = Date.now(), minAt = 0 } = {}) {
-  try {
-    if (!workspaceRoot || !conversationId || !stageId || !/^[a-f0-9]{64}$/.test(signature || '')) return false;
-    const actor = readActiveRootActor(workspaceRoot, conversationId, { appDataDir });
-    if (!actor) return false;
-    const floor = Math.max(0, (Number(minAt) || 0) - 999);
-    return (actor.relayApprovals || []).some(a =>
-      a.stageId === stageId && a.signature === signature && a.at <= now && a.at >= floor
-    );
-  } catch {
-    return false;
   }
 }
 

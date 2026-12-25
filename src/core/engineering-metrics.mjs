@@ -10,7 +10,6 @@ import { hasAcceptedSlice } from './blueprint-graph.mjs';
 import { readTranscriptIncrementalChunk } from './transcript-chunk.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
 import { cleanUserInputText, detectCorrections } from './memory-intent.mjs';
-import { getWorkspaceRelayStatePath, readRelayState } from './relay.mjs';
 import { getPluginDataDir } from './settings.mjs';
 import { assertManagedFile } from './tiangong-home.mjs';
 import { classifyToolResult, pendingToolBatch, toolCallKey } from './tool-result.mjs';
@@ -37,23 +36,11 @@ function load(file, dataDir) {
   return state?.version === 1 && state.reviews && typeof state.reviews === 'object' ? state : null;
 }
 
-// 只比较已交权的相邻成果包。新建会话、代际数字和当前尚未交棒的半棒都不是交接结果。
-function stalledLegs(bp) {
-  const previous = bp.runtime.previousRoots;
-  if (!previous?.length || !bp.relay?.linked) return null;
-  const relay = readRelayState(getWorkspaceRelayStatePath(bp.workspaceRoot));
-  if (!relay || relative(bp.workspaceRoot, relay.workspaceRoot) || relay.activeConversationId !== bp.activeConversationId) return null;
-  const hops = relay.hops.filter(h => h.blueprintId === bp.id && h.createdAt === bp.createdAt && h.handoffAt);
-  if (hops.length !== previous.length) return null;
-  let stalled = 0;
-  for (const [i, h] of hops.entries()) {
-    if (h.fromConversationId !== previous[i] || h.toConversationId !== (previous[i + 1] ?? bp.activeConversationId) ||
-        !digest(h.workset) || h.sourceGeneration !== bp.runtime.generation - hops.length + i ||
-        h.handoffAt < bp.createdAt || (i && h.handoffAt < hops[i - 1].handoffAt)) return null;
-    // 首棒从空成果包起步，已交接的非空包即有成果。
-    if (h.workset === hops[i - 1]?.workset) stalled++;
-  }
-  return stalled;
+// 直接读取蓝图客观记录的连续无进展换脑轮数。
+function stalledCycles(bp) {
+  const cycle = bp.runtime?.cycle;
+  if (!cycle || !cycle.cycleCount) return null;
+  return count(cycle.noProgressCycles);
 }
 
 // 同一候选的一组审查人视为一轮；双审、终审、复用原凭据做 verify/land 不按人数或调用次数累加。
@@ -264,7 +251,7 @@ export function readEngineeringMetrics(bp, ctx = {}) {
     const dataDir = ctx.dataDir ?? (ctx.appDataDir ? join(ctx.appDataDir, 'plugin_data', 'tiangong') : getPluginDataDir());
     const file = fileFor(bp, dataDir);
     if (file) {
-      result.noProgressLegs = stalledLegs(bp);
+      result.noProgressLegs = stalledCycles(bp);
       const state = load(file, dataDir);
       const leg = state?.root === hash([bp.activeConversationId, bp.runtime.generation]) ? state.leg : null;
       if (leg?.dispatched) result.firstDispatchContextTokens = count(leg.tokens);
@@ -275,8 +262,8 @@ export function readEngineeringMetrics(bp, ctx = {}) {
   } catch { /* 缺证与真实的零分开显示。 */ }
   const show = (value, unit = '') => value === null ? '暂无数据' : value + unit;
   result.lines = [
-    `本棒：首次有效派工前上下文 ${show(result.firstDispatchContextTokens, ' token')}，明确用户纠偏 ${show(result.userCorrections, ' 次')}`,
-    `工程：无进展棒数 ${show(result.noProgressLegs)}，可并行等待（采样）${show(result.parallelWaitMs, ' ms')}，同候选重复审查 ${show(result.repeatedReviews, ' 次')}`
+    `本轮：首次有效派工前上下文 ${show(result.firstDispatchContextTokens, ' token')}，明确用户纠偏 ${show(result.userCorrections, ' 次')}`,
+    `工程：连续无进展换脑 ${show(result.noProgressLegs)}，可并行等待（采样）${show(result.parallelWaitMs, ' ms')}，同候选重复审查 ${show(result.repeatedReviews, ' 次')}`
   ];
   return result;
 }

@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { clearBlueprintBinding, closeBlueprint, initBlueprint, writeBlueprint } from '../src/core/blueprint.mjs';
 import { createBlueprintProof } from './helpers/blueprint-proof.mjs';
-import { initRelayState, updateRelayState } from '../src/core/relay.mjs';
 import { DEFAULT_SETTINGS } from '../src/core/settings.mjs';
 import { hasEscapeHatch } from '../src/modules/quota-guard/escape-hatch.mjs';
 import { evaluateOnDemandConfigInject, hasSwarmSlashCommand } from '../src/modules/quota-guard/on-demand-inject.mjs';
@@ -127,20 +126,6 @@ test('仅活跃蜂群成员按根会话取阶段，角色变化补注；普通�
   assert.equal(member(), '');
   assert.ok(member({ agentName: 'worker-b' }));
   for (const patch of [{ kind: 'subagent' }, { isMonitor: true }, { isNarrator: true }]) assert.equal(member(patch), '');
-});
-
-test('接力仅对本棒按阶段补注，交接、停止及全阶段结束不再触发', t => {
-  const { inject, opts } = fixture(t);
-  const { statePath } = initRelayState({ ...opts, mode: 'swarm', stages: ['A:第一段', 'B:第二段'] });
-  assert.equal(inject(), '');
-  assert.match(inject({ lastUserInput: '/swarm 继续' }), /接力.*A/);
-  assert.equal(inject(), '');
-  updateRelayState(statePath, rs => { rs.stages[0].status = 'completed'; return rs; });
-  assert.match(inject(), /接力.*B/);
-  for (const patch of [{ activeConversationId: 'other' }, { activeConversationId: 'root', enabled: false }, { enabled: true, hardStopped: true }, { hardStopped: false, stages: [{ id: 'Z', status: 'completed' }] }]) {
-    updateRelayState(statePath, rs => ({ ...rs, ...patch, hopCount: rs.hopCount + 1 }));
-    assert.equal(inject(), '');
-  }
 });
 
 test('双出口只让位于当前根的有效工程接管；提到命令、历史成员、只读和残留计划不豁免', t => {

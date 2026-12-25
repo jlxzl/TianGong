@@ -11,7 +11,14 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { httpHubOrigin, httpHubProbe, httpPageOrigin, matchesLocalService, verifyDesktopListener } from './hub-origin.mjs';
+import {
+  clearVerifiedDesktopListenerCache,
+  httpHubOrigin,
+  httpHubProbe,
+  httpPageOrigin,
+  matchesLocalService,
+  verifyDesktopListener
+} from './hub-origin.mjs';
 import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { readQuotaCycleDetail, readQuotaHistory, readQuotaSamples } from '../core/antigravity-db.mjs';
 import { readCacheStats, scanCacheTelemetryOnce } from '../core/cache-monitor.mjs';
@@ -166,7 +173,7 @@ import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.12.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.13.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -271,14 +278,14 @@ const POLICY_KEY_LABELS = Object.freeze({
   'repoHygiene.maxRuleWarnBytes': '常驻规则警告阈值（字节）',
   'repoHygiene.maxRuleBlockBytes': '常驻规则阻断阈值（字节）',
   'repoHygiene.maxInterceptsPerBatch': '提交卫生拦截防死锁上限',
-  'sessionRelay.enabled': '启用长任务阶段自动接力',
-  'sessionRelay.ctxThresholdTokens': '预防换棒上下文水位（tokens）',
-  'sessionRelay.finalItemMaxCtxTokens': '末项质量保护上限（tokens）',
-  'sessionRelay.maxCompactions': '被动压缩换棒阈值',
-  'sessionRelay.maxWorkers': '单会话业务 Worker 上限',
-  'sessionRelay.maxHops': '最大连续自动接力棒数',
-  'sessionRelay.maxStagnantHops': '同阶段滞留硬停连续棒数上限',
-  'sessionRelay.confirmRunningTimeoutSec': '接力确认超时（秒）',
+  'sessionCycle.enabled': '启用蓝图自动换脑与上下文健康提醒',
+  'sessionCycle.ctxThresholdTokens': '预防换脑上下文水位（tokens）',
+  'sessionCycle.finalItemMaxCtxTokens': '末阶段质量保护上限（tokens）',
+  'sessionCycle.maxCompactions': '被动压缩换脑阈值',
+  'sessionCycle.maxWorkers': '单会话业务 Worker 上限',
+  'sessionCycle.maxCycles': '单工程最大自动换脑轮次',
+  'sessionCycle.maxStagnantCycles': '无进展硬停连续轮次上限',
+  'sessionCycle.spawnCooldownSec': '新会话拉起冷却间隔（秒）',
   'evolution.enabled': '启用主动演进与跨端记忆',
   'evolution.autoEvolveEnabled': '空闲且配额充足时自动提炼与复审',
   'evolution.frictionCollectionEnabled': '启用后台摩擦信号采集',
@@ -3898,7 +3905,11 @@ export function createCdpBridge(options = {}) {
     function close() {
       if (closed) return;
       closed = true;
+      const wasAttached = session.attached;
       session.attached = false;
+      if (wasAttached && session.origin) {
+        clearVerifiedDesktopListenerCache();
+      }
       rejectAllPending('CDP 会话已关闭');
       if (sessions.get(targetId) === session) {
         sessions.delete(targetId);
@@ -4238,9 +4249,18 @@ export function createCdpBridge(options = {}) {
         }
       }
 
-      for (const { target, origin } of candidates.values()) {
-        if (!running) break;
-        await attachToTarget(target, fetched.host, origin, port);
+      // 将 HTTP Hub 与高概率主窗体排到前面并受控并行挂载，避免次要页面慢连接拖慢首屏注入
+      const orderedCandidates = Array.from(candidates.values()).sort((a, b) => {
+        const aScore = (a.origin ? 2 : 0) + (isLikelyHubTarget(a.target) ? 1 : 0);
+        const bScore = (b.origin ? 2 : 0) + (isLikelyHubTarget(b.target) ? 1 : 0);
+        return bScore - aScore;
+      });
+      const ATTACH_CONCURRENCY = 4;
+      for (let idx = 0; idx < orderedCandidates.length && running; idx += ATTACH_CONCURRENCY) {
+        const slice = orderedCandidates.slice(idx, idx + ATTACH_CONCURRENCY);
+        await Promise.allSettled(
+          slice.map(({ target, origin }) => attachToTarget(target, fetched.host, origin, port))
+        );
       }
     } finally {
       pollInFlight = false;
@@ -4274,16 +4294,20 @@ export function createCdpBridge(options = {}) {
     if (running) return;
     running = true;
     void pollOnce();
-    // 启动时宿主可能稍晚才提供端口或主窗口。仅加快首次挂载，不提前触发原有自动激活逻辑。
+    // 启动时宿主可能稍晚才提供端口或主窗口：前 8s 每 250ms、8–20s 每 800ms 渐进探测，首次 attach 即停，避免错过窗口掉进 3.5s 慢轮询
     if (pollIntervalMs === DEFAULT_POLL_INTERVAL_MS) {
-      const deadline = Date.now() + pollIntervalMs;
+      const startedPollAt = Date.now();
+      const fastPhaseEnd = startedPollAt + 8000;
+      const warmPhaseEnd = startedPollAt + 20000;
       const retry = () => {
-        if (!running || Date.now() >= deadline || [...sessions.values()].some(s => s.attached)) return;
+        const nowMs = Date.now();
+        if (!running || nowMs >= warmPhaseEnd || [...sessions.values()].some(s => s.attached)) return;
         void pollOnce(true);
-        startupTimer = setTimeout(retry, 350);
+        const nextDelay = nowMs < fastPhaseEnd ? 250 : 800;
+        startupTimer = setTimeout(retry, nextDelay);
         startupTimer.unref?.();
       };
-      startupTimer = setTimeout(retry, 350);
+      startupTimer = setTimeout(retry, 250);
       startupTimer.unref?.();
     }
     pollTimer = setInterval(() => {
@@ -4301,6 +4325,7 @@ export function createCdpBridge(options = {}) {
       clearInterval(pollTimer);
       pollTimer = null;
     }
+    clearVerifiedDesktopListenerCache();
     await unmountAllSessions();
     connected = false;
   }

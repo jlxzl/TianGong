@@ -1,6 +1,6 @@
 /**
  * Quota Guard - PreInvocation 处理器
- * 覆盖：规则 8 冷启动熔断闸 + 规则 9 Gemini 双档低配额自动收尾 + 按需配置注入（Swarm 配表 / 非默认开关覆写）+ 规则 10 Swarm plan.json 漂移提醒 + 规则 11 长任务阶段接力换棒提醒
+ * 覆盖：规则 8 冷启动熔断闸 + 规则 9 Gemini 双档低配额自动收尾 + 按需配置注入（Swarm 配表 / 非默认开关覆写）+ 规则 10 Swarm plan.json 漂移提醒 + 规则 11 蓝图自动换脑与上下文健康提醒
  *
  * Phase 0 实测确认：
  * - 首轮调用的 payload.invocationNum 为 0（0-based），后续工具循环中为 1, 2...
@@ -23,7 +23,6 @@ import {
 import { resolveWorkspaceHintFromPayload } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { appendPendingSignal } from '../../core/friction-log.mjs';
-import { engineeringOwnership } from './engineering-ownership.mjs';
 import { getStateKey, hasStateKey, markStateKey } from '../../core/state.mjs';
 import { workspaceHash } from '../../core/workspace-key.mjs';
 import {
@@ -43,7 +42,7 @@ import {
   shouldUseMultiAgentQuotaThresholds
 } from './helpers.mjs';
 import { evaluateSwarmPlanDriftReminder } from './swarm-plan-drift.mjs';
-import { evaluateRelayPreInvocation } from './relay-guard.mjs';
+import { evaluateSessionCyclePreInvocation } from './session-cycle-guard.mjs';
 import { findInactiveBlueprintForMonitor } from './blueprint-guard.mjs';
 import { evaluateOnDemandConfigInject } from './on-demand-inject.mjs';
 import { evaluateMemoryDeliveryPreInvocation } from './memory-delivery.mjs';
@@ -138,16 +137,6 @@ export function handlePreInvocation(payload, ctx) {
           reason: `蓝图 ${targetBp.id} 处于 ${reasonKind} 态，已提示看门狗取消定时轮询并静默休眠`
         }, { dataDir });
       }
-    }
-  }
-  if (conversationId && qg.sessionRelay?.enabled) {
-    const ownership = engineeringOwnership(payload, effectiveCtx, true);
-    const late = getStateKey(conversationId + '::lateWriteNotice', effectiveCtx);
-    if (ownership.role === 'pending') earlyInjectSteps.push(ctx.prepareSystemMessage(ownership.message));
-    if (ownership.role === 'retired' && !ownership.newTurn) earlyInjectSteps.push(ctx.prepareSystemMessage('本工程已交出调度权。仅告知接班结果，不重做审查或重派。'));
-    if (late?.reason && !hasStateKey(conversationId + '::lateWriteSeen::' + late.at, effectiveCtx)) {
-      earlyInjectSteps.push(ctx.prepareSystemMessage(late.reason));
-      markStateKey(conversationId + '::lateWriteSeen::' + late.at, { seen: true }, effectiveCtx);
     }
   }
 
@@ -613,9 +602,9 @@ export function handlePreInvocation(payload, ctx) {
       }
     }
 
-    const relayResult = evaluateRelayPreInvocation(payload, effectiveCtx, { getHierarchy });
-    if (Array.isArray(relayResult?.injectSteps)) {
-      injectSteps.push(...relayResult.injectSteps);
+    const cycleResult = evaluateSessionCyclePreInvocation(payload, effectiveCtx, { getHierarchy });
+    if (Array.isArray(cycleResult?.injectSteps)) {
+      injectSteps.push(...cycleResult.injectSteps);
     }
 
     const deliveryResult = evaluateMemoryDeliveryPreInvocation(payload, effectiveCtx, { getHierarchy });

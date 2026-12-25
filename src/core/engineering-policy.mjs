@@ -44,13 +44,13 @@ export function resolvePlannedTiers(bp, experience, prior) {
 }
 
 export function contextBudget(bp, qg, tokens) {
-  const sr = qg?.sessionRelay;
+  const sc = qg?.sessionCycle;
   const last = bp.phases.filter(p => !hasLandedPhase(bp, p)).length === 1;
-  const ceiling = last ? sr?.finalItemMaxCtxTokens : sr?.ctxThresholdTokens;
-  if (sr?.enabled === false || !(ceiling > 0) || !finite(tokens) || tokens === 0) return null;
+  const ceiling = last ? sc?.finalItemMaxCtxTokens : sc?.ctxThresholdTokens;
+  if (sc?.enabled === false || !(ceiling > 0) || !finite(tokens) || tokens === 0) return null;
   const remaining = Math.max(0, ceiling - tokens);
   const ratio = remaining / ceiling;
-  // 是距换棒线的预算，不假设宿主的模型窗口，也不把字符换算成 token。
+  // 是距换脑线的预算，不假设宿主的模型窗口，也不把字符换算成 token。
   const level = ratio === 0 ? 'boundary' : ratio <= 0.1 ? 'tight' : ratio <= 0.25 ? 'limited' : 'normal';
   const maxLines = level === 'normal' ? null : level === 'limited' ? 160 : 80;
   return { ceiling, remaining, level, maxLines };
@@ -104,12 +104,11 @@ export function dispatchBudget(bp, schedule, { qg, quota, tokens, now = Date.now
   if (work.length && work.filter(h => h.repairRate >= 0.5).length * 2 >= schedule.ready.length) constrain(3, '同类任务返修集中');
   const running = schedule.inProgress.length;
   let available = Math.max(0, limit - running);
-  const maxWorkers = qg?.sessionRelay?.maxWorkers;
-  if (qg?.sessionRelay?.enabled && maxWorkers > 0 && bp.relay?.linked) {
+  const maxWorkers = qg?.sessionCycle?.maxWorkers;
+  if (qg?.sessionCycle?.enabled && maxWorkers > 0) {
     const used = (bp.runtime?.attempts || []).filter(a => a.generation === bp.runtime.generation &&
       ['implement','freeze','repair'].includes(a.mode) && !['aborted','unconfirmed_timeout'].includes(a.status)).length;
-    // 历史上限仅限制建议，新成员真实计数和硬闸仍由接力引擎负责。
-    if (maxWorkers - used < available) { available = Math.max(1, maxWorkers - used); reasons.push('接近本棒成员上限'); }
+    if (maxWorkers - used < available) { available = Math.max(1, maxWorkers - used); reasons.push('接近本轮成员上限'); }
   }
   return { limit, running, available, reasons, budget, throughput, quotaCap, finishId };
 }
@@ -223,7 +222,7 @@ export function applyDispatchPolicy(bp, schedule, inputs, checkWriteScopesConfli
   if (reasons.length || running + eligible.length > limit) {
     lines.push(`本轮可补 ${available} 路（在途 ${running}，并发上限 ${limit}）：${reasons.join('、') || '按在途占用补位'}。`);
   }
-  if (budget?.maxLines) lines.push(`接近换棒水位：非必读源码每次先取 ${budget.maxLines} 行，优先核验缺口，不截断指定全文。`);
+  if (budget?.maxLines) lines.push(`接近换脑水位：非必读源码每次先取 ${budget.maxLines} 行，优先核验缺口，不截断指定全文。`);
   const learned = schedule.suggestions.filter(s => {
     const h = inputs.experience?.bySlice?.[s.id];
     return h?.splitProjects >= 2 && h.successfulSplits >= 3;

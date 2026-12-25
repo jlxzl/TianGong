@@ -40,6 +40,7 @@ import { buildReleaseNotes, extractChangelogSection } from '../scripts/extract-r
 
 const SIDECAR_CORE_FILES = [
   'dist/sidecar.mjs',
+  'dist/statistics-worker.mjs',
   'dist/relaunch-worker.mjs',
   'sidecars/native-bridge/sidecar.json',
   'sidecars/native-bridge/main.mjs',
@@ -183,6 +184,7 @@ test('release-package: 打包/解包校验、安全路径演进白名单、末�
     assert.ok(sidecarJsonIdx >= 0, 'sidecars/native-bridge/sidecar.json 必须被写入');
     for (const preRel of [
       'dist/sidecar.mjs',
+      'dist/statistics-worker.mjs',
       'dist/relaunch-worker.mjs',
       'sidecars/native-bridge/main.mjs',
       'sidecars/native-bridge/relaunch-antigravity.cmd'
@@ -217,6 +219,7 @@ test('release-package: 打包/解包校验、安全路径演进白名单、末�
 
     // 模拟旧版目录布局（无 sidecar 相关产物与目录）升级至 0.2.1 时在 sidecar.json 失败，验证完整回滚与新建文件清理
     rmSync(join(tempPluginDir, 'dist', 'sidecar.mjs'), { force: true });
+    rmSync(join(tempPluginDir, 'dist', 'statistics-worker.mjs'), { force: true });
     rmSync(join(tempPluginDir, 'dist', 'relaunch-worker.mjs'), { force: true });
     rmSync(join(tempPluginDir, 'sidecars'), { recursive: true, force: true });
     writeFileSync(join(tempPluginDir, 'README.md'), Buffer.from('legacy-readme-v0.1.0\n', 'utf8'));

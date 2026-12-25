@@ -175,12 +175,17 @@ test('A2 压缩后重注规则: 非 command 纯只读/无显式信号不重注�
       { type: 'USER_INPUT', step_index: 3, content: '继续检查代码' },
       { type: 'PLANNER_RESPONSE', step_index: 4, tool_calls: [{ name: 'read_file', args: { Path: 'src/views/Modal.tsx' } }] }
     ]);
-    assert.deepEqual(dispatchHookEvent('PreInvocation', {
+    const afterCompactRo = dispatchHookEvent('PreInvocation', {
       conversationId: convIntent,
       workspacePaths: [env.workspaceRoot],
       invocationNum: 1,
       lastUserInput: '继续检查代码'
-    }, { ...env, now: now + 100 }), {}, '非 command 会话压缩后纯只读不得重注');
+    }, { ...env, now: now + 100 });
+    assert.equal(
+      (afterCompactRo.injectSteps || []).some((s) => /UI Craft|ui-craft/.test(s.systemMessage?.systemMessage || '')),
+      false,
+      '非 command 会话压缩后纯只读不得重注 UI Craft'
+    );
 
     // 若同一压缩后会话实际执行了前端写操作，则通过写轨迹重新唤醒锚点
     env.writeTranscript(convIntent, [
@@ -220,8 +225,9 @@ test('A2 压缩后重注规则: 非 command 纯只读/无显式信号不重注�
       invocationNum: 0,
       lastUserInput: '继续'
     }, { ...env, now: now + 400 });
-    assert.equal(cmdCompact1.injectSteps?.length, 1, 'command 会话压缩后应无条件重注一次');
-    assert.match(cmdCompact1.injectSteps[0].systemMessage.systemMessage, /压缩后锚点重注·UI Craft/);
+    const cmdUiCompactSteps = (cmdCompact1.injectSteps || []).filter((s) => /UI Craft/.test(s.systemMessage?.systemMessage || ''));
+    assert.equal(cmdUiCompactSteps.length, 1, 'command 会话压缩后应无条件重注一次');
+    assert.match(cmdUiCompactSteps[0].systemMessage.systemMessage, /压缩后锚点重注·UI Craft/);
 
     // 同压缩区间不再重复重注
     assert.deepEqual(dispatchHookEvent('PreInvocation', {

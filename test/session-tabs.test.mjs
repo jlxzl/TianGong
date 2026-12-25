@@ -4887,7 +4887,7 @@ test('v0.21.0 三客户端 Escape 捕获让权协同: 任意 Shadow DOM <dialog 
       if (msg.method === 'panel.getState') {
         return {
           version: '0.21.0',
-          settings: { enabled: true, modules: { quotaGuard: { enabled: true, quota: {}, cacheProtection: {}, modelRouting: { roles: {} }, swarmWorkflow: {}, sessionRelay: {} }, devServers: {}, insights: {} } },
+          settings: { enabled: true, modules: { quotaGuard: { enabled: true, quota: {}, cacheProtection: {}, modelRouting: { roles: {} }, swarmWorkflow: {}, sessionCycle: {} }, devServers: {}, insights: {} } },
           quota: { available: false },
           events: [],
           routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },
@@ -5313,7 +5313,7 @@ test('v0.21.0 P4 三端 Escape 捕获协同: 普通 ShadowRoot <dialog open> 让
       if (msg.method === 'panel.getState') {
         return {
           version: '0.21.0',
-          settings: { enabled: true, modules: { quotaGuard: { enabled: true, quota: {}, cacheProtection: {}, modelRouting: { roles: {} }, swarmWorkflow: {}, sessionRelay: {} }, devServers: {}, insights: {} } },
+          settings: { enabled: true, modules: { quotaGuard: { enabled: true, quota: {}, cacheProtection: {}, modelRouting: { roles: {} }, swarmWorkflow: {}, sessionCycle: {} }, devServers: {}, insights: {} } },
           quota: { available: false },
           events: [],
           routingStats: { lightweightRoutes: 0, byFamily: { hydrogen: 0, flash: 0 }, estimatedSavedUsd: 0 },

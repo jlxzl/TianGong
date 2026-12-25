@@ -259,20 +259,20 @@ test('滚动保留与时间边界取交集，清空日志不重置累计、不�
   assert.equal(readEvents({ dataDir }).length, 0);
 });
 
-test('复用上下文日切片，按已核实批次分主子、接力和提炼，错日及缺转录单列', t => {
+test('复用上下文日切片，按已核实批次分主子和提炼，错日及缺转录单列', t => {
   const dataDir = setup(t);
   const conversations = {};
-  for (let i = 1; i <= 6; i++) {
+  for (let i = 1; i <= 5; i++) {
     const conversationId = `private-${i}`;
-    intercept(dataDir, i, { conversationId, relay: i === 3 });
-    if (i === 4) appendEvent({ event: 'Sidecar', rule: 'evolution_semantic_evolve_launch', action: 'launch', conversationId, ts: time }, { dataDir });
-    const day = formatLocalDateKey(time - (i === 5 ? 86400000 : 0));
-    conversations[conversationId] = { conversationId, isChild: i === 2, lastTranscriptOffset: i === 6 ? 0 : 20, dailySlices: { [day]: { stepsCount: 1 } } };
+    intercept(dataDir, i, { conversationId });
+    if (i === 3) appendEvent({ event: 'Sidecar', rule: 'evolution_semantic_evolve_launch', action: 'launch', conversationId, ts: time }, { dataDir });
+    const day = formatLocalDateKey(time - (i === 4 ? 86400000 : 0));
+    conversations[conversationId] = { conversationId, isChild: i === 2, lastTranscriptOffset: i === 5 ? 0 : 20, dailySlices: { [day]: { stepsCount: 1 } } };
   }
   const file = getContextLedgerPath(dataDir);
-  assert.equal(snapshot(dataDir).reconciliation.groups.missing, 6);
+  assert.equal(snapshot(dataDir).reconciliation.groups.missing, 5);
   writeFileSync(file, JSON.stringify({ version: CONTEXT_LEDGER_VERSION, conversations }));
   const result = snapshot(dataDir);
-  assert.deepEqual(result.reconciliation.groups, { main: 1, child: 1, relay: 1, evolution: 1, missing: 2 });
+  assert.deepEqual(result.reconciliation.groups, { main: 1, child: 1, evolution: 1, missing: 2 });
   assert.doesNotMatch(JSON.stringify(result), /private/);
 });

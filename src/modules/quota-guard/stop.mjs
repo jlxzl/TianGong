@@ -31,9 +31,9 @@ import {
 import { evaluateBlueprintStopGate } from './blueprint-guard.mjs';
 import { evaluateDailyReviewStopGate } from './daily-review-guard.mjs';
 import { evaluateLiveVerificationStopGate } from './live-verification-guard.mjs';
-import { engineeringOwnership, currentEngineering, engineeringReminderKey, recordLateWrites } from './engineering-ownership.mjs';
+import { currentEngineering, engineeringReminderKey } from './engineering-ownership.mjs';
 import { requiresMigration } from '../../core/blueprint-graph.mjs';
-import { evaluateRelayStopGate } from './relay-guard.mjs';
+import { evaluateSessionCycleStopGate } from './session-cycle-guard.mjs';
 import { sealWorkspaceTestReceipts } from './test-craft-guard.mjs';
 
 const STOP_DRAFT_RETENTION_NOTICE =
@@ -69,8 +69,8 @@ export function handleStop(payload, ctx) {
   const reviewGateEnabled = Boolean(qg.swarmWorkflow?.autoReviewLoopEnabled && qg.swarmWorkflow?.stopGateRequireReview);
   const dailyReviewGateEnabled = Boolean(qg.dailyReview?.enabled !== false && qg.dailyReview?.stopGateEnabled !== false);
   const liveVerifyGateEnabled = Boolean(qg.liveVerification?.enabled !== false && qg.liveVerification?.stopGateEnabled !== false);
-  const relayGateEnabled = Boolean(qg.sessionRelay?.enabled);
-  if (!blueprintGateEnabled && !reviewGateEnabled && !dailyReviewGateEnabled && !liveVerifyGateEnabled && !relayGateEnabled) {
+  const cycleGateEnabled = Boolean(qg.sessionCycle?.enabled);
+  if (!blueprintGateEnabled && !reviewGateEnabled && !dailyReviewGateEnabled && !liveVerifyGateEnabled && !cycleGateEnabled) {
     return {};
   }
 
@@ -99,13 +99,7 @@ export function handleStop(payload, ctx) {
   };
   if (getHierarchy().self.isChild) return {};
 
-  const ownership = engineeringOwnership(payload, effectiveCtx);
-  if (ownership.role === 'pending') return {};
-  if (ownership.role === 'retired' && !ownership.newTurn) {
-    recordLateWrites(payload, effectiveCtx, ownership);
-    return {};
-  }
-  const engineering = blueprintGateEnabled && currentEngineering(payload, effectiveCtx);
+  const engineering = (blueprintGateEnabled || cycleGateEnabled) && currentEngineering(payload, effectiveCtx);
   if (engineering && (engineering.paused || /^\/pause(?:\s|$)/i.test(lastUserInput.trim()) ||
       /^(?:请)?(?:阶段性)?(?:汇报|报告)(?:一下)?(?:当前|整体|阶段性)*(?:进度|情况)(?:[，, ](?:给我|告诉我).{0,16}(?:完成比|百分比|进度))?[。？！? ]*$/u.test(lastUserInput.trim()))) return {};
 
@@ -137,11 +131,11 @@ export function handleStop(payload, ctx) {
   const silentActive = isSilentActive(now, { dataDir });
   let silentSkippedGate = false;
 
-  // 安全边界已到且有未决工作时，先交接责任而非逼旧根把所有阶段标成完成。
-  if (engineering && !requiresMigration(engineering) && relayGateEnabled && !getChildren().runningNonMonitorWorkers?.length) {
-    let atBoundary = false;
-    const handoff = evaluateRelayStopGate(payload, effectiveCtx, { getHierarchy, onBoundary: () => { atBoundary = true; } });
-    if (atBoundary) return handoff ? withStopDraftRetentionNotice(handoff) : {};
+  // 蓝图已达换脑边界且有未落地阶段时，优先促其执行 yield 退场释放租约，而非逼旧会话硬扛后续阶段；
+  // 仅当本轮实际发出 continue 提醒时短路，若已提醒过但旧会话仍选择留在本会话续作，绝不吞掉后续 Gate 0/1/1.5/2 质量门禁。
+  if (engineering && !requiresMigration(engineering) && cycleGateEnabled && !getChildren().runningNonMonitorWorkers?.length) {
+    const cycleStop = evaluateSessionCycleStopGate(payload, effectiveCtx, { getHierarchy });
+    if (cycleStop) return withStopDraftRetentionNotice(cycleStop);
   }
   // 门禁 0：活跃 5 段蓝图精准闭环门禁（若已绑定工程蓝图且当前 Phase 缺 review / verify / land 时优先精准提醒 1 次）
   if (blueprintGateEnabled) {
@@ -170,8 +164,8 @@ export function handleStop(payload, ctx) {
     }
   }
 
-  // 同一工程已按完整缺口提醒过时，不能再退回按成员名判断的普通 Swarm/日常门禁。
-  const governed = engineering && !requiresMigration(engineering) && !['abandoned','draft','needs_confirmation'].includes(engineering.status);
+  // 同一工程已按完整缺口提醒过时，不能再退回按成员名判断的普通 Swarm/日常门禁（仅当蓝图门禁开启时才接管下游门禁）。
+  const governed = blueprintGateEnabled && engineering && !requiresMigration(engineering) && !['abandoned','draft','needs_confirmation'].includes(engineering.status);
   if (governed && engineering.status !== 'completed' && getIncompleteBlueprintGates(engineering).length) {
     return {};
   }
@@ -292,12 +286,6 @@ export function handleStop(payload, ctx) {
       if (reasons.length > 1) reasons.unshift('本次收尾有两项缺口，请一次处理。若审查后又修改源码，请在最后一次修改后实测，再统一回复。');
       return withStopDraftRetentionNotice({ decision: 'continue', reason: reasons.join('\n\n') });
     }
-  }
-
-  // 门禁 3：长任务阶段接力防忘拉兜底（仅对显式绑定接力的会话生效；接力红线不受静默影响）
-  if (relayGateEnabled) {
-    const relayStop = evaluateRelayStopGate(payload, effectiveCtx, { getHierarchy });
-    if (relayStop) return withStopDraftRetentionNotice(relayStop);
   }
 
   return {};

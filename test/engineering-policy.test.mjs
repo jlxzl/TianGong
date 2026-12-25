@@ -41,7 +41,7 @@ test('预算区间随末项切换；在途占用计入并发，单项高压不�
   assert.equal(decide({tokens:285000}).batch.length,0);
   bp.phases.pop();assert.equal(contextBudget(bp,qg,285000).ceiling,380000);
   assert.equal(decide({tokens:285000}).batch.length,2);
-  assert.equal(decide({qg:{...qg,sessionRelay:{enabled:false}},tokens:285000}).batch.length,5);
+  assert.equal(decide({qg:{...qg,sessionCycle:{enabled:false}},tokens:285000}).batch.length,5);
 });
 
 test('预防水位同阶段末片补位不放行新阶段或触线额度',()=>{

@@ -43,7 +43,7 @@ import { requestSidecar } from '../src/core/sidecar-client.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
 import { buildInjectionScript, createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
-import { httpHubOrigin, httpHubProbe, matchesLocalService } from '../src/sidecar/hub-origin.mjs';
+import { httpHubOrigin, httpHubProbe, matchesLocalService, parseNetstatListeningPids } from '../src/sidecar/hub-origin.mjs';
 import { createControlServer } from '../src/sidecar/control-server.mjs';
 import { startSidecar } from '../src/sidecar/main.mjs';
 
@@ -1078,6 +1078,21 @@ test('v2.40 本机 Hub 来源必须和宿主端口、桌面主窗口、侧栏同
   const env = { electronNative: {}, nativeStorage: {}, agent: {}, location: new URL(page.url), document: { querySelector: () => ({}) } };
   assert.equal(vm.runInNewContext(httpHubProbe(origin), { ...env, top: {} }), false);
   assert.equal(vm.runInNewContext('globalThis.top = globalThis; ' + httpHubProbe('http://localhost:12345'), env), false);
+
+  // parseNetstatListeningPids 仅认本地回环 LISTENING 行并准确判别单/多 PID
+  const sampleNetstat = [
+    '  TCP    0.0.0.0:43111          0.0.0.0:0              LISTENING       9999',
+    '  TCP    127.0.0.1:43111        0.0.0.0:0              LISTENING       1234',
+    '  TCP    127.0.0.1:43111        127.0.0.1:59001        ESTABLISHED     8888',
+    '  TCP    [::1]:43210            [::]:0                 LISTENING       5678',
+    '  TCP    127.0.0.1:43211        0.0.0.0:0              LISTENING       1001',
+    '  TCP    [::1]:43211            [::]:0                 LISTENING       1002'
+  ].join('\r\n');
+  const parsed = parseNetstatListeningPids(sampleNetstat, [43111, 43210, 43211, 49999]);
+  assert.deepEqual([...parsed.get(43111)], [1234]);
+  assert.deepEqual([...parsed.get(43210)], [5678]);
+  assert.equal(parsed.get(43211).size, 2);
+  assert.equal(parsed.get(49999).size, 0);
 });
 
 test('v2.40 只给宿主声明的 HTTP 主窗口挂载天工，拒绝普通网页、嵌入窗口和跨来源导航', async t => {

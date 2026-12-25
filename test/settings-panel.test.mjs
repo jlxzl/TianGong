@@ -908,7 +908,7 @@ test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、
   const subQualitySafety = findAstNodeById(panelTemplateAst, 'settings-subpanel-guards-quality-safety');
   const subSkills = findAstNodeById(panelTemplateAst, 'settings-subpanel-guards-skills');
   assert.deepEqual(collectDirectFieldsetIds(subQuotaCache), ['fs-quota', 'fs-cache']);
-  assert.deepEqual(collectDirectFieldsetIds(subRoutingSwarm), ['fs-routing', 'fs-workflow', 'fs-session-relay']);
+  assert.deepEqual(collectDirectFieldsetIds(subRoutingSwarm), ['fs-routing', 'fs-workflow', 'fs-session-cycle']);
   assert.deepEqual(collectDirectFieldsetIds(subQualitySafety), ['fs-daily-review', 'fs-live-verification', 'fs-safety-fence', 'fs-repo-hygiene']);
   assert.deepEqual(collectDirectFieldsetIds(subSkills), ['fs-ui-craft', 'fs-sculta-3d']);
   assert.equal(findAstNodeById(panelTemplateAst, 'fs-evolution')?.[1]?.['data-qg-controlled'], 'true');
@@ -7361,7 +7361,7 @@ test('演进收件箱：来源分层筛选与分组、semantic scopeHint:"global
       evidence: { source: 'evolve_report', sourceKind: 'semantic', runId: 23, count: 3, sessions: ['s1', 's2'] },
       draftPayload: {
         title: '天工会话敏感 CLI 禁经 fast_run_checks',
-        guidance: '一律用原生 run_command 执行 relay-cli 与 blueprint-cli。',
+        guidance: '一律用原生 run_command 执行 blueprint-cli 等会话敏感 CLI。',
         scopeHint: 'global',
         scopeReason: '跨项目通用'
       },

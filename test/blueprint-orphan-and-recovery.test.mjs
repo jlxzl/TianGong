@@ -27,9 +27,7 @@ import {
   evaluateSliceEvidence
 } from '../src/core/blueprint-evidence.mjs';
 import { observeEngineeringRecovery } from '../src/core/engineering-recovery.mjs';
-import { stopRelayChain } from '../src/core/relay.mjs';
 import { runBlueprintCli } from '../src/cli/blueprint-cli.mjs';
-import { runRelayCli } from '../src/cli/relay-cli.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const MODEL = 'gemini-4-neon-xhigh';
@@ -741,18 +739,6 @@ test('孤儿硬停蓝图跨会话安全废弃：活跃/未硬停/有在途成员
   assert.equal(advanceBlueprintStage({ ...ctxOld, sliceId: 'S1', status: 'in_review', now: t0 + 2000 }).ok, true);
   assert.equal(setBlueprintPaused({ ...ctxOld, paused: true, now: t0 + 3000 }).ok, true);
 
-  // 反例 2：仅 paused 但未 hardStopped 时，异根仍禁止废弃
-  assert.equal(closeBlueprint({ ...env, conversationId: newRoot, abandoned: true, now: t0 + 3500 }).code, 'BLUEPRINT_OWNER_MISMATCH');
-
-  // 原根执行 relay-cli stop --hard-stop，compact 与默认 JSON 模式均输出未关蓝图收口/新根废弃提示
-  const stopCli = await captureStdout(() => runRelayCli([
-    'stop', '--workspace', env.workspaceRoot, '--conversation', oldRoot, '--data-dir', env.dataDir, '--hard-stop', '--reason', 'BLOCKED'
-  ]));
-  assert.equal(stopCli.code, 0, stopCli.out);
-  const stopJson = JSON.parse(stopCli.out);
-  assert.match(stopJson.hint || '', /仍有未关闭蓝图/);
-  assert.match(stopJson.hint || '', /--conversation/);
-
   // 反例 3：缺失 conversation_summaries.db 或空库/坏库（无原根行）均必须 Fail-Closed 拒绝跨会话废弃
   const emptyAg = join(env.base, 'empty-ag');
   mkdirSync(emptyAg, { recursive: true });
@@ -786,7 +772,7 @@ test('孤儿硬停蓝图跨会话安全废弃：活跃/未硬停/有在途成员
     '--abandoned', '--reason', '新根重建蓝图', '--compact'
   ]));
   assert.equal(closeCli.code, 0, closeCli.out);
-  assert.match(closeCli.out, /已安全废弃原会话暂停且已硬停的孤儿蓝图/);
+  assert.match(closeCli.out, /已安全废弃原会话暂停的孤儿蓝图/);
   assert.match(closeCli.out, /takeoverAbandoned=true/);
   const closedBp = readBlueprint(init.blueprintPath);
   assert.equal(closedBp.status, 'abandoned');
@@ -797,9 +783,6 @@ test('孤儿硬停蓝图跨会话安全废弃：活跃/未硬停/有在途成员
   const reinit = initBlueprint(makeTwoPhaseBlueprint(), { ...env, conversationId: newRoot, now: t0 + 5000 });
   assert.equal(reinit.ok, true, JSON.stringify(reinit));
   assert.equal(reinit.blueprint.activeConversationId, newRoot);
-
-  // 确保 stopRelayChain 直接调用也不受影响
-  assert.equal(stopRelayChain({ workspaceRoot: env.workspaceRoot, conversationId: newRoot, hardStop: true, dataDir: env.dataDir, now: t0 + 6000 }).ok, true);
 });
 
 test('v3 编排蓝图禁止手工 advance --slice --status in_progress，防止制造无 attempt 幽灵在途态', async t => {

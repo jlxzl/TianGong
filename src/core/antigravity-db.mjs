@@ -203,6 +203,25 @@ function openReadOnlyDb(dbPath) {
   }
 }
 
+/**
+ * 以单条只读 SQLite 连接包裹对同一会话库的多次查询，统一关闭句柄避免重复开关库
+ */
+export function withConversationReadOnlyDb(conversationId, appDataDir, fn) {
+  if (!isSafeConversationId(conversationId) || typeof fn !== 'function') return fn(null);
+  const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
+  let db = null;
+  try {
+    try {
+      db = openReadOnlyDb(dbPath);
+    } catch {
+      db = null;
+    }
+    return fn(db);
+  } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+}
+
 function getTableColumns(db, tableName, onIncomplete) {
   const cols = new Set();
   try {
@@ -708,19 +727,12 @@ const EMPTY_FORK_INFO = Object.freeze({
 /**
  * 读取指定会话的 Conversation Forking 分叉元信息（自动过滤同会话 /compact 自引用，支持级联分叉取最大截断点）
  */
-export function readConversationForkInfo(conversationId, { appDataDir, onIncomplete } = {}) {
-  if (!isSafeConversationId(conversationId)) {
+function readConversationForkInfoFromDb(db, conversationId, onIncomplete) {
+  if (!db) {
+    onIncomplete?.();
     return { ...EMPTY_FORK_INFO, references: [] };
   }
-  const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
-  let db = null;
   try {
-    db = openReadOnlyDb(dbPath);
-    if (!db) {
-      onIncomplete?.();
-      return { ...EMPTY_FORK_INFO, references: [] };
-    }
-
     const refCols = getTableColumns(db, 'parent_references', onIncomplete);
     if (!refCols.has('data')) {
       return { ...EMPTY_FORK_INFO, references: [] };
@@ -852,8 +864,24 @@ export function readConversationForkInfo(conversationId, { appDataDir, onIncompl
   } catch {
     onIncomplete?.();
     return { ...EMPTY_FORK_INFO, references: [] };
+  }
+}
+
+export function readConversationForkInfo(conversationId, { appDataDir, onIncomplete, db = null } = {}) {
+  if (!isSafeConversationId(conversationId)) {
+    return { ...EMPTY_FORK_INFO, references: [] };
+  }
+  if (db) return readConversationForkInfoFromDb(db, conversationId, onIncomplete);
+  const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
+  let ownedDb = null;
+  try {
+    ownedDb = openReadOnlyDb(dbPath);
+    return readConversationForkInfoFromDb(ownedDb, conversationId, onIncomplete);
+  } catch {
+    onIncomplete?.();
+    return { ...EMPTY_FORK_INFO, references: [] };
   } finally {
-    try { db?.close(); } catch { /* noop */ }
+    try { ownedDb?.close(); } catch { /* noop */ }
   }
 }
 
@@ -1687,14 +1715,9 @@ export function readConversationFamilySummaries(
 /**
  * 只读读取指定会话的全部 gen_metadata 记录（按 idx 升序，跳过损坏单行，全链路 Fail-Open）
  */
-export function readConversationGenerations(conversationId, { appDataDir, afterIdx = null } = {}) {
-  if (!isSafeConversationId(conversationId)) return [];
-  const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
-  let db = null;
+function readConversationGenerationsFromDb(db, { afterIdx = null } = {}) {
+  if (!db) return [];
   try {
-    db = openReadOnlyDb(dbPath);
-    if (!db) return [];
-
     const rows = Number.isInteger(afterIdx)
       ? db.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx ASC').all(afterIdx)
       : db.prepare('SELECT idx, data FROM gen_metadata ORDER BY idx ASC').all();
@@ -1715,36 +1738,43 @@ export function readConversationGenerations(conversationId, { appDataDir, afterI
     return out;
   } catch {
     return [];
-  } finally {
-    try { db?.close(); } catch { /* noop */ }
   }
 }
 
-/**
- * 按 idx 升序只读会话步骤。可限定索引范围；请求载荷时，超过单条字节上限的载荷返回 null。
- */
-export function readConversationSteps(conversationId, { appDataDir, includePayload = false, afterIdx = null, throughIdx = null, maxPayloadBytes = null, includeMetadata = false, stepTypes = null } = {}) {
+export function readConversationGenerations(conversationId, { appDataDir, afterIdx = null, db = null } = {}) {
   if (!isSafeConversationId(conversationId)) return [];
+  if (db) return readConversationGenerationsFromDb(db, { afterIdx });
   const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
-  let db = null;
+  let ownedDb = null;
   try {
-    db = openReadOnlyDb(dbPath);
-    if (!db) return [];
+    ownedDb = openReadOnlyDb(dbPath);
+    return readConversationGenerationsFromDb(ownedDb, { afterIdx });
+  } catch {
+    return [];
+  } finally {
+    try { ownedDb?.close(); } catch { /* noop */ }
+  }
+}
 
+function readConversationStepsFromDb(db, { includePayload = false, afterIdx = null, throughIdx = null, maxPayloadBytes = null, includeMetadata = false, stepTypes = null, minimal = false } = {}) {
+  if (!db) return [];
+  try {
     const cols = getTableColumns(db, 'steps');
     if (!cols.has('idx')) return [];
 
     const colExpr = (name, fallbackSql) => (cols.has(name) ? name : `${fallbackSql} AS ${name}`);
-    const selectCols = [
-      'idx',
-      colExpr('step_type', "''"),
-      colExpr('status', "''"),
-      colExpr('has_subtrajectory', '0'),
-      colExpr('metadata', 'NULL'),
-      colExpr('error_details', 'NULL'),
-      colExpr('step_format', "''")
-    ];
-    if (includePayload) {
+    const selectCols = minimal
+      ? ['idx', colExpr('metadata', 'NULL')]
+      : [
+          'idx',
+          colExpr('step_type', "''"),
+          colExpr('status', "''"),
+          colExpr('has_subtrajectory', '0'),
+          colExpr('metadata', 'NULL'),
+          colExpr('error_details', 'NULL'),
+          colExpr('step_format', "''")
+        ];
+    if (!minimal && includePayload) {
       selectCols.push(cols.has('step_payload') && Number.isSafeInteger(maxPayloadBytes) && maxPayloadBytes >= 0
         ? `CASE WHEN length(step_payload) <= ${maxPayloadBytes} THEN step_payload END AS step_payload`
         : colExpr('step_payload', 'NULL'));
@@ -1753,7 +1783,7 @@ export function readConversationSteps(conversationId, { appDataDir, includePaylo
     const filters = [], args = [];
     if (Number.isInteger(afterIdx)) { filters.push('idx > ?'); args.push(afterIdx); }
     if (Number.isInteger(throughIdx)) { filters.push('idx <= ?'); args.push(throughIdx); }
-    if (Array.isArray(stepTypes) && stepTypes.length > 0 && cols.has('step_type')) {
+    if (!minimal && Array.isArray(stepTypes) && stepTypes.length > 0 && cols.has('step_type')) {
       const cleanTypes = stepTypes.filter((v) => v !== null && v !== undefined && String(v).trim() !== '');
       if (cleanTypes.length > 0) {
         filters.push(`step_type IN (${cleanTypes.map(() => '?').join(', ')})`);
@@ -1762,6 +1792,17 @@ export function readConversationSteps(conversationId, { appDataDir, includePaylo
     }
     const where = filters.length ? ` WHERE ${filters.join(' AND ')}` : '';
     const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM steps${where} ORDER BY idx ASC`).all(...args);
+
+    if (minimal) {
+      return rows.map((r) => {
+        const timings = decodeStepTimings(r.metadata);
+        return {
+          idx: Number(r.idx),
+          timings,
+          timestampMs: timings.completedMs || timings.finishedMs || timings.createdMs || null
+        };
+      });
+    }
 
     return rows.map((r) => {
       const timings = decodeStepTimings(r.metadata);
@@ -1787,9 +1828,46 @@ export function readConversationSteps(conversationId, { appDataDir, includePaylo
     });
   } catch {
     return [];
-  } finally {
-    try { db?.close(); } catch { /* noop */ }
   }
+}
+
+/**
+ * 按 idx 升序只读会话步骤。可限定索引范围；请求载荷时，超过单条字节上限的载荷返回 null。
+ */
+export function readConversationSteps(conversationId, { appDataDir, includePayload = false, afterIdx = null, throughIdx = null, maxPayloadBytes = null, includeMetadata = false, stepTypes = null, minimal = false, db = null } = {}) {
+  if (!isSafeConversationId(conversationId)) return [];
+  if (db) {
+    return readConversationStepsFromDb(db, { includePayload, afterIdx, throughIdx, maxPayloadBytes, includeMetadata, stepTypes, minimal });
+  }
+  const dbPath = join(getAntigravityRoot(appDataDir), 'conversations', `${conversationId}.db`);
+  let ownedDb = null;
+  try {
+    ownedDb = openReadOnlyDb(dbPath);
+    return readConversationStepsFromDb(ownedDb, { includePayload, afterIdx, throughIdx, maxPayloadBytes, includeMetadata, stepTypes, minimal });
+  } catch {
+    return [];
+  } finally {
+    try { ownedDb?.close(); } catch { /* noop */ }
+  }
+}
+
+/**
+ * 复用单条只读 SQLite 连接一次性读取边界切片所需的分叉信息、最小步骤时间与生成记录
+ */
+export function readConversationBoundaryBundle(conversationId, { appDataDir, onIncomplete } = {}) {
+  if (!isSafeConversationId(conversationId)) {
+    return { forkInfo: { ...EMPTY_FORK_INFO, references: [] }, steps: [], gens: [] };
+  }
+  return withConversationReadOnlyDb(conversationId, appDataDir, (db) => {
+    if (!db) {
+      onIncomplete?.();
+      return { forkInfo: { ...EMPTY_FORK_INFO, references: [] }, steps: [], gens: [] };
+    }
+    const forkInfo = readConversationForkInfoFromDb(db, conversationId, onIncomplete);
+    const steps = readConversationStepsFromDb(db, { afterIdx: -1, minimal: true });
+    const gens = readConversationGenerationsFromDb(db, { afterIdx: -1 });
+    return { forkInfo, steps, gens };
+  });
 }
 
 /**

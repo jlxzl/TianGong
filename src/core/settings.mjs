@@ -119,15 +119,15 @@ export const DEFAULT_SETTINGS = Object.freeze({
         maxRuleBlockBytes: 24576,
         maxInterceptsPerBatch: 1
       },
-      sessionRelay: {
+      sessionCycle: {
         enabled: true,
         ctxThresholdTokens: 300000,
         finalItemMaxCtxTokens: 380000,
         maxCompactions: 1,
         maxWorkers: 35,
-        maxHops: 10,
-        maxStagnantHops: 2,
-        confirmRunningTimeoutSec: 15
+        maxCycles: 12,
+        maxStagnantCycles: 2,
+        spawnCooldownSec: 30
       },
       evolution: {
         enabled: true,
@@ -423,7 +423,7 @@ export function sanitizeSettings(raw, opts = {}) {
   const uc = isPlainObject(qg.uiCraft) ? qg.uiCraft : dqg.uiCraft;
   const s3d = isPlainObject(qg.sculta3d) ? qg.sculta3d : dqg.sculta3d;
   const rh = isPlainObject(qg.repoHygiene) ? qg.repoHygiene : dqg.repoHygiene;
-  const sr = isPlainObject(qg.sessionRelay) ? qg.sessionRelay : dqg.sessionRelay;
+  const sc = isPlainObject(qg.sessionCycle) ? qg.sessionCycle : dqg.sessionCycle;
   const ev = isPlainObject(qg.evolution) ? qg.evolution : dqg.evolution;
   const sf = isPlainObject(qg.safetyFence) ? qg.safetyFence : dqg.safetyFence;
   const tc = isPlainObject(qg.testCraft) ? qg.testCraft : dqg.testCraft;
@@ -443,29 +443,6 @@ export function sanitizeSettings(raw, opts = {}) {
     Number.isFinite(raw.schemaVersion)
   ) ? raw.schemaVersion : null;
 
-  // v2 时代 sessionRelay 默认为 200K / 280K / 20 worker；升至 v3 时仅对仍停留在旧默认值的字段平滑迁移至 300K / 380K / 35 worker
-  const migratedRelayCtxRaw = (
-    rawSchemaVersion !== null &&
-    rawSchemaVersion < 3 &&
-    Number(sr.ctxThresholdTokens) === 200000
-  )
-    ? dqg.sessionRelay.ctxThresholdTokens
-    : sr.ctxThresholdTokens;
-  const migratedRelayFinalRaw = (
-    rawSchemaVersion !== null &&
-    rawSchemaVersion < 3 &&
-    Number(sr.finalItemMaxCtxTokens) === 280000
-  )
-    ? dqg.sessionRelay.finalItemMaxCtxTokens
-    : sr.finalItemMaxCtxTokens;
-  const migratedRelayWorkersRaw = (
-    rawSchemaVersion !== null &&
-    rawSchemaVersion < 3 &&
-    Number(sr.maxWorkers) === 20
-  )
-    ? dqg.sessionRelay.maxWorkers
-    : sr.maxWorkers;
-
   // v6 时代 memoryRecallMaxChars 是召回短指引的总长度（默认 350）；v7 起改为情境提醒注入全文时的正文截断长度，仍停留在旧默认值的平滑迁移到新默认值
   const migratedRecallMaxCharsRaw = (
     rawSchemaVersion !== null &&
@@ -475,10 +452,10 @@ export function sanitizeSettings(raw, opts = {}) {
     ? dqg.evolution.memoryRecallMaxChars
     : ev.memoryRecallMaxChars;
 
-  const relayCtxThreshold = clampNumber(migratedRelayCtxRaw, dqg.sessionRelay.ctxThresholdTokens, 120000, 450000, true);
-  const relayFinalCtx = Math.max(
-    relayCtxThreshold,
-    clampNumber(migratedRelayFinalRaw, dqg.sessionRelay.finalItemMaxCtxTokens, 150000, 450000, true)
+  const cycleCtxThreshold = clampNumber(sc.ctxThresholdTokens, dqg.sessionCycle.ctxThresholdTokens, 120000, 450000, true);
+  const cycleFinalCtx = Math.max(
+    cycleCtxThreshold,
+    clampNumber(sc.finalItemMaxCtxTokens, dqg.sessionCycle.finalItemMaxCtxTokens, 150000, 450000, true)
   );
   // v1 时代 defaultOverviewRange 默认为 '7d'，历史保存过的旧配置文件会携带该旧默认值；升至 v2 时自动一次性迁移至 'cycle'
   const rawDefaultOverviewRange = (
@@ -602,15 +579,15 @@ export function sanitizeSettings(raw, opts = {}) {
             maxInterceptsPerBatch: clampNumber(rh.maxInterceptsPerBatch, dqg.repoHygiene.maxInterceptsPerBatch, 1, 5, true)
           };
         })(),
-        sessionRelay: {
-          enabled: toBool(sr.enabled, dqg.sessionRelay.enabled),
-          ctxThresholdTokens: relayCtxThreshold,
-          finalItemMaxCtxTokens: relayFinalCtx,
-          maxCompactions: clampNumber(sr.maxCompactions, dqg.sessionRelay.maxCompactions, 1, 5, true),
-          maxWorkers: clampNumber(migratedRelayWorkersRaw, dqg.sessionRelay.maxWorkers, 0, 200, true),
-          maxHops: clampNumber(sr.maxHops, dqg.sessionRelay.maxHops, 1, 50, true),
-          maxStagnantHops: clampNumber(sr.maxStagnantHops, dqg.sessionRelay.maxStagnantHops, 1, 10, true),
-          confirmRunningTimeoutSec: clampNumber(sr.confirmRunningTimeoutSec, dqg.sessionRelay.confirmRunningTimeoutSec, 3, 60, true)
+        sessionCycle: {
+          enabled: toBool(sc.enabled, dqg.sessionCycle.enabled),
+          ctxThresholdTokens: cycleCtxThreshold,
+          finalItemMaxCtxTokens: cycleFinalCtx,
+          maxCompactions: clampNumber(sc.maxCompactions, dqg.sessionCycle.maxCompactions, 1, 5, true),
+          maxWorkers: clampNumber(sc.maxWorkers, dqg.sessionCycle.maxWorkers, 0, 200, true),
+          maxCycles: clampNumber(sc.maxCycles, dqg.sessionCycle.maxCycles, 1, 50, true),
+          maxStagnantCycles: clampNumber(sc.maxStagnantCycles, dqg.sessionCycle.maxStagnantCycles, 1, 10, true),
+          spawnCooldownSec: clampNumber(sc.spawnCooldownSec, dqg.sessionCycle.spawnCooldownSec, 5, 300, true)
         },
         evolution: {
           enabled: toBool(ev.enabled, dqg.evolution.enabled),

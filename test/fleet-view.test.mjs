@@ -148,7 +148,7 @@ test('fleet-view: 工程摘要复用全图调度与效率，已结束、历史�
   const finished = (await readSessionFleetAsync(id, opts)).blueprint;
   assert.equal(finished.phases[0].completedSliceCount, 1);
   assert.equal(finished.phases[0].stages.land, 'completed');
-  assert.match(finished.scheduleSummary.lines.join(' '), /落地 1\/1.*无进展棒数/);
+  assert.match(finished.scheduleSummary.lines.join(' '), /落地 1\/1.*连续无进展换脑/);
   assert.doesNotMatch(JSON.stringify(finished), /private-dir|private-check|receiptRef|phaseEvidence|sliceEvidence/);
   for (const version of [1, 2, 3]) {
     writeBlueprint(target, { ...done, version, runtime: version === 3 ? {} : done.runtime });

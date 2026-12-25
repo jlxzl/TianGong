@@ -66,7 +66,7 @@ function safeMeta(key, meta) {
     }
   }
   const clean = redactCredentialsDeep(meta);
-  if (clean.count && /::(?:blueprint|relay)Binding$/.test(key)) return { ts: meta.ts, cleared: true };
+  if (clean.count && /::blueprintBinding$/.test(key)) return { ts: meta.ts, cleared: true };
   return clean.value;
 }
 

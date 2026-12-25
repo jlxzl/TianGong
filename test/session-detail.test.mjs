@@ -2717,7 +2717,7 @@ test('session-detail: guardContext 全链路聚合、逃生口剥离代码块、
       '#allow-3p',
       '```',
       '还有行内代码 `#skip-plan` 以及无关词汇 #forced #skip-planning 不要误报。',
-      '现在开始正式执行：#continue 然后 #skip-review 以及请继续#force 再重复 #continue，最后附带 #skip-ui-craft 和 #skip-verify 与 #skip-plan 以及 #allow-3p，补充 #skip-plan-drift 和 #skip-relay。'
+      '现在开始正式执行：#continue 然后 #skip-review 以及请继续#force 再重复 #continue，最后附带 #skip-ui-craft 和 #skip-verify 与 #skip-plan 以及 #allow-3p，补充 #skip-plan-drift 和 #skip-cycle。'
     ].join('\n');
 
     const richDbSteps = [];
@@ -2790,7 +2790,7 @@ test('session-detail: guardContext 全链路聚合、逃生口剥离代码块、
     );
     assert.deepEqual(
       gc.escapeHatches,
-      ['#continue', '#skip-review', '#force', '#skip-ui-craft', '#skip-verify', '#skip-plan', '#allow-3p', '#skip-plan-drift', '#skip-relay']
+      ['#continue', '#skip-review', '#force', '#skip-ui-craft', '#skip-verify', '#skip-plan', '#allow-3p', '#skip-plan-drift', '#skip-cycle']
     );
     assert.equal(gc.windDownState.level, 'hard_wind_down');
     assert.equal(gc.windDownState.active, true);
@@ -2906,7 +2906,7 @@ test('readSessionDetail/Async: 超 4MB transcript_full.jsonl 有界尾读逃生�
       type: 'USER_INPUT',
       status: 'DONE',
       created_at: new Date(baseTs + 20_000).toISOString(),
-      content: '请先审校代码，尾部逃生口：#skip-plan-drift #skip-relay'
+      content: '请先审校代码，尾部逃生口：#skip-plan-drift #skip-cycle'
     };
     const replyLine = {
       step_index: 191,
@@ -2941,7 +2941,7 @@ test('readSessionDetail/Async: 超 4MB transcript_full.jsonl 有界尾读逃生�
       now: baseTs + 30_000
     });
     assert.equal(tailAsync.found, true);
-    assert.deepEqual(tailAsync.guardContext.escapeHatches, ['#skip-plan-drift', '#skip-relay']);
+    assert.deepEqual(tailAsync.guardContext.escapeHatches, ['#skip-plan-drift', '#skip-cycle']);
 
     const tailSync = readSessionDetail(tailConv, {
       dataDir: env.dataDir,
@@ -2949,7 +2949,7 @@ test('readSessionDetail/Async: 超 4MB transcript_full.jsonl 有界尾读逃生�
       now: baseTs + 30_000
     });
     assert.equal(tailSync.found, true);
-    assert.deepEqual(tailSync.guardContext.escapeHatches, ['#skip-plan-drift', '#skip-relay']);
+    assert.deepEqual(tailSync.guardContext.escapeHatches, ['#skip-plan-drift', '#skip-cycle']);
 
     // 2. transcript_full.jsonl > 4MB 且目标 USER_INPUT 位于前部超出 2MB 尾窗 -> 不全扫且 Fail-Open 回退 compact 内容
     const headConv = 'conv-full-head-skip';
@@ -3230,7 +3230,7 @@ test('readSessionDetail/Async: 冷读门禁零尾读穿透、fullTranscriptPath 
         type: 'USER_INPUT',
         status: 'DONE',
         created_at: new Date(baseTs + 25_000).toISOString(),
-        content: `${'长提示前缀'.repeat(60)} 尾部逃生口 #skip-relay`
+        content: `${'长提示前缀'.repeat(60)} 尾部逃生口 #skip-cycle`
       },
       {
         type: 'PLANNER_RESPONSE',
@@ -3260,7 +3260,7 @@ test('readSessionDetail/Async: 冷读门禁零尾读穿透、fullTranscriptPath 
       now: baseTs + 30_000
     });
     assert.equal(noIdxRes.found, true);
-    assert.deepEqual(noIdxRes.guardContext.escapeHatches, ['#skip-relay']);
+    assert.deepEqual(noIdxRes.guardContext.escapeHatches, ['#skip-cycle']);
 
     // 4. Minor-2: !uiRec 时 onDemandUiCraftMode=default 恢复默认声明 + 双键共存 TTL 边界与零私有字段泄露
     const uiDefaultConv = 'conv-ui-craft-default-mode';

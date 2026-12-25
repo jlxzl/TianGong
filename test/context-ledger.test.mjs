@@ -16,6 +16,7 @@ import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 
 import {
+  clearInsightsReadCaches,
   getContextLedgerPath,
   queryInsightsOverview,
   resolveWeeklyQuotaCycleWindow,
@@ -1960,7 +1961,12 @@ test('context-ledger: 周限额当前周期与上一周期毫秒级边界精确�
     assert.ok(Object.keys(cached.data).length > 0);
     assert.deepEqual(nextDay(), cold);
     try {
+      // 无关模型费率变动不应击穿边界缓存
       setRuntimePricingRates([{ model: 'gemini-4-carbon', input: 6, cache: 0.3, output: 30 }]);
+      nextDay();
+      assert.deepEqual(Object.keys(JSON.parse(readFileSync(boundary, 'utf8')).data), Object.keys(cached.data));
+      // 边界会话实际使用模型费率变动时必须精准失效并重算
+      setRuntimePricingRates([{ model: 'gemini-4-neon', input: 6, cache: 0.3, output: 30 }]);
       nextDay();
       assert.notDeepEqual(Object.keys(JSON.parse(readFileSync(boundary, 'utf8')).data), Object.keys(cached.data));
     } finally {
@@ -2308,5 +2314,144 @@ test('context-ledger L1 审查回归(Major-1/2/3): 边界剔除禁复活与步�
     assert.equal(earlyPrev.remainingPct, 56.76);
   } finally {
     env4.cleanup();
+  }
+});
+
+test('context-ledger 性能与缓存回归: minTs/maxTs 零开库快路径、未来 prefix 零击穿、prev_cycle 边界持久化与 backfill 目录失效', () => {
+  const env = createLedgerEnv();
+  try {
+    // 避开午夜构造相对当前日期 2 天前的边界日，防止保留期裁剪
+    const base = new Date();
+    base.setHours(12, 0, 0, 0);
+    const boundaryDay = new Date(base.getTime() - 2 * DAY_MS);
+    const curStartMs = new Date(boundaryDay.getFullYear(), boundaryDay.getMonth(), boundaryDay.getDate(), 11, 0, 0, 0).getTime();
+    const curResetMs = curStartMs + 7 * DAY_MS;
+    const now = base.getTime();
+    const preTs = curStartMs - 60 * 60 * 1000;   // 10:00（重置前）
+    const postTs = curStartMs + 60 * 60 * 1000;  // 12:00（重置后）
+    const lateTs = curStartMs + 3 * 60 * 60 * 1000; // 14:00（纯重置后）
+
+    env.writeSummaries([
+      { conversationId: 'conv-post-only', title: '纯重置后会话', stepCount: 2, lastModifiedTime: new Date(lateTs).toISOString(), workspaceUris: ['file:///D:/work/app'] },
+      { conversationId: 'conv-cross', title: '跨边界会话', stepCount: 4, lastModifiedTime: new Date(postTs).toISOString(), workspaceUris: ['file:///D:/work/app'] }
+    ]);
+    env.writeConvDb('conv-post-only', {
+      gens: [{ idx: 0, modelName: 'gemini-4-neon', inputTokens: 120_000, cacheReadTokens: 0, outputTokens: 10_000, stepIndex: 1, ts: lateTs }],
+      mtimeMs: lateTs
+    });
+    env.writeConvDb('conv-cross', {
+      gens: [
+        { idx: 0, modelName: 'gemini-4-neon', inputTokens: 80_000, cacheReadTokens: 0, outputTokens: 5_000, stepIndex: 1, ts: preTs },
+        { idx: 1, modelName: 'gemini-4-neon', inputTokens: 150_000, cacheReadTokens: 0, outputTokens: 15_000, stepIndex: 2, ts: postTs }
+      ],
+      mtimeMs: postTs
+    });
+
+    scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+
+    // 1. 紧凑 JSON 落盘（无多行美化缩进）且记录 dailySlice.minTs / maxTs
+    const rawLedgerText = readFileSync(getContextLedgerPath(env.dataDir), 'utf8');
+    assert.equal(rawLedgerText.includes('\n  '), false, 'context-ledger.json 应以紧凑 JSON 落盘减少体积与解析耗时');
+    const parsedLedger = JSON.parse(rawLedgerText);
+    const bdk = formatLocalDateKey(curStartMs);
+    const postSlice = parsedLedger.conversations['conv-post-only'].dailySlices[bdk];
+    assert.equal(postSlice.minTs, lateTs);
+    assert.equal(postSlice.maxTs, lateTs);
+
+    mergeAndSaveQuotaSamples([{
+      id: 'alice@example.com::gemini-weekly',
+      bucketId: 'gemini-weekly',
+      group: 'Gemini Models',
+      window: 'weekly',
+      fraction: 0.9,
+      resetTimeMs: curResetMs,
+      atMs: now - 60_000
+    }], {
+      dataDir: env.dataDir,
+      accountEmail: 'alice@example.com',
+      now: now - 60_000
+    });
+
+    // 2. 删除纯重置后会话的原始 .db 后仍可走 minTs/maxTs 零 I/O 快路径精准纳入，且仅跨边界会话落入 .cycle.boundary
+    rmSync(join(env.appDataDir, 'conversations', 'conv-post-only.db'), { force: true });
+    clearInsightsReadCaches();
+    const ov1 = queryInsightsOverview({ range: 'cycle' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(ov1.kpi.totalTokens, 130_000 + 165_000);
+    const cycleBoundaryPath = `${getContextLedgerPath(env.dataDir)}.cycle.boundary`;
+    const boundaryBefore = JSON.parse(readFileSync(cycleBoundaryPath, 'utf8'));
+    assert.equal(Object.keys(boundaryBefore.data).length, 1, '仅真正横跨边界的会话应进入 .boundary 派生缓存');
+
+    // 3. 写入大量边界日之后的 prefix-fingerprints 变更不得击穿历史边界日缓存
+    writeFileSync(join(env.dataDir, 'prefix-fingerprints.json'), JSON.stringify({
+      version: 1,
+      updatedAt: now,
+      initialized: true,
+      files: {},
+      changes: [
+        {
+          path: 'C:/Users/demo/.gemini/config/config.json',
+          displayPath: '~/.gemini/config/config.json',
+          kind: 'global_config',
+          changeType: 'modified',
+          deltaBytes: 120,
+          deltaTokens: 30,
+          detectedAtMs: now - 1000
+        }
+      ],
+      snapshots: []
+    }));
+    clearInsightsReadCaches();
+    const ov2 = queryInsightsOverview({ range: 'cycle' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.deepEqual(ov2.kpi, ov1.kpi);
+    const boundaryAfter = JSON.parse(readFileSync(cycleBoundaryPath, 'utf8'));
+    assert.deepEqual(Object.keys(boundaryAfter.data), Object.keys(boundaryBefore.data), '未来日期前缀变更不得击穿历史边界日缓存');
+
+    // 4. prev_cycle 结束边界日应正常写入 .prev_cycle.boundary 派生缓存
+    const prevOv = queryInsightsOverview({ range: 'prev_cycle' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(prevOv.kpi.totalTokens, 85_000);
+    const prevBoundaryPath = `${getContextLedgerPath(env.dataDir)}.prev_cycle.boundary`;
+    const prevBoundary = JSON.parse(readFileSync(prevBoundaryPath, 'utf8'));
+    assert.equal(Object.keys(prevBoundary.data).length, 1, 'prev_cycle 固定历史结束边界日应持久化进派生缓存');
+
+    // 5. L2 缓存命中后，若 conversations 目录新增未扫描 .db，backfill 进度必须随目录 stamp 变动即时更新
+    const beforeNewDb = queryInsightsOverview({ range: '7d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(beforeNewDb.backfill.totalFiles, 1);
+    assert.equal(beforeNewDb.backfill.ready, true);
+    env.writeConvDb('conv-brand-new', {
+      gens: [{ idx: 0, modelName: 'gemini-4-neon', inputTokens: 10_000, cacheReadTokens: 0, outputTokens: 1_000, stepIndex: 1, ts: now - 10_000 }],
+      mtimeMs: now - 10_000
+    });
+    const afterNewDb = queryInsightsOverview({ range: '7d' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(afterNewDb.backfill.totalFiles, 2);
+    assert.equal(afterNewDb.backfill.scannedFiles, 1);
+    assert.equal(afterNewDb.backfill.ready, false);
+
+    // 6. 旧账本（缺 tsBoundsComplete）在边界日已有历史消费，升级后同日追加新消费绝不能写入残缺包络而漏切重置前消费
+    const legacyPath = getContextLedgerPath(env.dataDir);
+    const legacyRaw = JSON.parse(readFileSync(legacyPath, 'utf8'));
+    const crossSlice = legacyRaw.conversations['conv-cross'].dailySlices[bdk];
+    delete crossSlice.tsBoundsComplete;
+    delete crossSlice.minTs;
+    delete crossSlice.maxTs;
+    writeFileSync(legacyPath, JSON.stringify(legacyRaw));
+    const laterPostTs = postTs + 30 * 60 * 1000;
+    env.writeConvDb('conv-cross', {
+      gens: [
+        { idx: 0, modelName: 'gemini-4-neon', inputTokens: 80_000, cacheReadTokens: 0, outputTokens: 5_000, stepIndex: 1, ts: preTs },
+        { idx: 1, modelName: 'gemini-4-neon', inputTokens: 150_000, cacheReadTokens: 0, outputTokens: 15_000, stepIndex: 2, ts: postTs },
+        { idx: 2, modelName: 'gemini-4-neon', inputTokens: 40_000, cacheReadTokens: 0, outputTokens: 5_000, stepIndex: 3, ts: laterPostTs }
+      ],
+      mtimeMs: laterPostTs
+    });
+    scanContextLedgerOnce({ dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    const afterUpgrade = JSON.parse(readFileSync(legacyPath, 'utf8'));
+    assert.equal(afterUpgrade.conversations['conv-cross'].dailySlices[bdk].tsBoundsComplete, false, '旧账本存量切片追加后必须保持 tsBoundsComplete=false');
+    clearInsightsReadCaches();
+    const curAfterUpgrade = queryInsightsOverview({ range: 'cycle' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(curAfterUpgrade.kpi.totalTokens, 130_000 + 165_000 + 45_000 + 11_000, '旧账本升级追加后新周期应含 conv-brand-new 11k 并精确排除重置前 85k');
+    const prevAfterUpgrade = queryInsightsOverview({ range: 'prev_cycle' }, { dataDir: env.dataDir, appDataDir: env.appDataDir, now });
+    assert.equal(prevAfterUpgrade.kpi.totalTokens, 85_000, '旧账本升级追加后上一周期仍应完整保留重置前 85k');
+  } finally {
+    env.cleanup();
   }
 });

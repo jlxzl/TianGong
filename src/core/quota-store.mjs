@@ -885,7 +885,7 @@ export function migrateLegacyQuotaStoreIfNeeded({ dataDir, appDataDir, now = Dat
   const { samplesPath, timelinePath } = getLegacyQuotaJsonPaths({ dataDir, appDataDir });
   const hotPath = getQuotaHotDbPath({ dataDir, appDataDir });
   const hasLegacy = (samplesPath && existsSync(samplesPath)) || (timelinePath && existsSync(timelinePath));
-  if (!hasLegacy && !existsSync(hotPath)) {
+  if (!hasLegacy) {
     return { migrated: false, importedCycles: 0, skippedGhosts: 0, rolledOut: 0 };
   }
   let db = null;

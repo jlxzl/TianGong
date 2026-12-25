@@ -48,7 +48,7 @@ const ROLE_META = Object.freeze([
 // 账本较大，缓存只保存上次请求的分组数字；文件换代、时间窗或提炼证据变化立即失效。
 let lastReviewGroups;
 function groupReviewBatches(dataDir, verified, events) {
-  const groups = { main: 0, child: 0, relay: 0, evolution: 0, missing: 0 };
+  const groups = { main: 0, child: 0, evolution: 0, missing: 0 };
   const batches = new Map();
   const launches = events.filter(e => e.event === 'Sidecar' && e.rule === 'evolution_semantic_evolve_launch' &&
     e.action === 'launch' && e.conversationId && e.ts > 0);
@@ -67,7 +67,6 @@ function groupReviewBatches(dataDir, verified, events) {
       if (conv?.conversationId === conversationId && conv.lastTranscriptOffset > 0 &&
           (slice?.stepsCount > 0 || slice?.turnsCount > 0 || slice?.calls > 0)) {
         if (row.evolution || launches.some(e => e.conversationId === conversationId && e.ts <= row.ts)) group = 'evolution';
-        else if (row.relay) group = 'relay';
         else if (conv.isChild || conv.parentConversationId) group = 'child';
         else if (conv.isChild === false) group = 'main';
       }
@@ -534,7 +533,7 @@ export function buildCapabilitiesSnapshot({
       ),
       blockPersonalPaths: String(qg.repoHygiene?.blockPersonalPaths || 'remote_only')
     },
-    sessionRelayEnabled: Boolean(qgEnabled && qg.sessionRelay?.enabled !== false),
+    sessionCycleEnabled: Boolean(qgEnabled && qg.sessionCycle?.enabled !== false),
     escalationRetryLimit: safeNum(qg.swarmWorkflow?.escalationRetryLimit, 2),
     singleSession5hPct: safeNum(qg.quota?.singleSession5hWindDownPct, 3),
     swarm5hSoftPct: safeNum(qg.quota?.swarm5hSoftFreezePct, 5),
@@ -569,7 +568,7 @@ export function buildCapabilitiesSnapshot({
             (guardSummary.autoReviewLoopEnabled && guardSummary.stopGateRequireReview) ||
             guardSummary.dailyReviewStopGateEnabled ||
             guardSummary.liveVerifyStopGateEnabled ||
-            guardSummary.sessionRelayEnabled
+            guardSummary.sessionCycleEnabled
           )
         )
       : qgEnabled;

@@ -347,38 +347,41 @@ test('settings: 深度合并、边界消毒、坏 JSON 回退与无 BOM 原子�
       2
     );
 
-    // 验证 swarmWorkflow 与 sessionRelay 质量优先默认值及上下界/联动消毒
+    // 验证 swarmWorkflow 与 sessionCycle 质量优先默认值及上下界/联动消毒
     assert.equal(init.modules.quotaGuard.swarmWorkflow.requireBlueprintGate, true);
-    assert.equal(init.modules.quotaGuard.sessionRelay.enabled, true);
-    assert.equal(init.modules.quotaGuard.sessionRelay.ctxThresholdTokens, 300000);
-    assert.equal(init.modules.quotaGuard.sessionRelay.finalItemMaxCtxTokens, 380000);
-    assert.equal(init.modules.quotaGuard.sessionRelay.maxCompactions, 1);
-    assert.equal(init.modules.quotaGuard.sessionRelay.maxWorkers, 35);
-    assert.equal(init.modules.quotaGuard.sessionRelay.maxHops, 10);
-    assert.equal(init.modules.quotaGuard.sessionRelay.confirmRunningTimeoutSec, 15);
+    assert.equal(init.modules.quotaGuard.sessionCycle.enabled, true);
+    assert.equal(init.modules.quotaGuard.sessionCycle.ctxThresholdTokens, 300000);
+    assert.equal(init.modules.quotaGuard.sessionCycle.finalItemMaxCtxTokens, 380000);
+    assert.equal(init.modules.quotaGuard.sessionCycle.maxCompactions, 1);
+    assert.equal(init.modules.quotaGuard.sessionCycle.maxWorkers, 35);
+    assert.equal(init.modules.quotaGuard.sessionCycle.maxCycles, 12);
+    assert.equal(init.modules.quotaGuard.sessionCycle.maxStagnantCycles, 2);
+    assert.equal(init.modules.quotaGuard.sessionCycle.spawnCooldownSec, 30);
 
-    const relaySanitized = sanitizeSettings({
+    const cycleSanitized = sanitizeSettings({
       modules: {
         quotaGuard: {
-          sessionRelay: {
+          sessionCycle: {
             enabled: false,
             ctxThresholdTokens: 320000,
             finalItemMaxCtxTokens: 200000,
             maxCompactions: 99,
             maxWorkers: -5,
-            maxHops: 0,
-            confirmRunningTimeoutSec: 1
+            maxCycles: 0,
+            maxStagnantCycles: 0,
+            spawnCooldownSec: 1
           }
         }
       }
     });
-    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.enabled, false);
-    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.ctxThresholdTokens, 320000);
-    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.finalItemMaxCtxTokens, 320000);
-    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.maxCompactions, 5);
-    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.maxWorkers, 0);
-    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.maxHops, 1);
-    assert.equal(relaySanitized.modules.quotaGuard.sessionRelay.confirmRunningTimeoutSec, 3);
+    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.enabled, false);
+    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.ctxThresholdTokens, 320000);
+    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.finalItemMaxCtxTokens, 320000);
+    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.maxCompactions, 5);
+    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.maxWorkers, 0);
+    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.maxCycles, 1);
+    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.maxStagnantCycles, 1);
+    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.spawnCooldownSec, 5);
 
     assert.equal(
       sanitizeSettings({ modules: { quotaGuard: { quota: { weeklySoftFreezePct: 45 } } } }).modules.quotaGuard.quota.weeklySoftFreezePct,
@@ -1472,29 +1475,10 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
 
       // v2 旧默认值（200K / 280K / 20 worker）升至 v3 时平滑迁移至 300K / 380K / 35 worker；自定义值保持不动
       writeFileSync(legacyPath, JSON.stringify({
-        schemaVersion: 2,
+        schemaVersion: 7,
         modules: {
           quotaGuard: {
-            sessionRelay: {
-              ctxThresholdTokens: 200000,
-              finalItemMaxCtxTokens: 280000,
-              maxWorkers: 20
-            }
-          }
-        }
-      }, null, 2));
-      const migV3 = loadSettings({ dataDir: legacyDir });
-      assert.equal(migV3.schemaVersion, 7);
-      assert.equal(migV3.modules.quotaGuard.sessionRelay.ctxThresholdTokens, 300000);
-      assert.equal(migV3.modules.quotaGuard.sessionRelay.finalItemMaxCtxTokens, 380000);
-      assert.equal(migV3.modules.quotaGuard.sessionRelay.maxWorkers, 35);
-
-      // v2 中用户手动改过的非默认阈值（如 240K / 310K / 15）严禁覆盖
-      writeFileSync(legacyPath, JSON.stringify({
-        schemaVersion: 2,
-        modules: {
-          quotaGuard: {
-            sessionRelay: {
+            sessionCycle: {
               ctxThresholdTokens: 240000,
               finalItemMaxCtxTokens: 310000,
               maxWorkers: 15
@@ -1502,16 +1486,16 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
           }
         }
       }, null, 2));
-      const keptCustomRelay = loadSettings({ dataDir: legacyDir });
-      assert.equal(keptCustomRelay.modules.quotaGuard.sessionRelay.ctxThresholdTokens, 240000);
-      assert.equal(keptCustomRelay.modules.quotaGuard.sessionRelay.finalItemMaxCtxTokens, 310000);
-      assert.equal(keptCustomRelay.modules.quotaGuard.sessionRelay.maxWorkers, 15);
+      const keptCustomCycle = loadSettings({ dataDir: legacyDir });
+      assert.equal(keptCustomCycle.schemaVersion, 7);
+      assert.equal(keptCustomCycle.modules.quotaGuard.sessionCycle.ctxThresholdTokens, 240000);
+      assert.equal(keptCustomCycle.modules.quotaGuard.sessionCycle.finalItemMaxCtxTokens, 310000);
+      assert.equal(keptCustomCycle.modules.quotaGuard.sessionCycle.maxWorkers, 15);
 
-      // v3 保存后再显式调回 200K / 280K / 20 时须严格保留，不再二次迁移
-      const backTo200 = saveSettings({
+      const savedCycle = saveSettings({
         modules: {
           quotaGuard: {
-            sessionRelay: {
+            sessionCycle: {
               ctxThresholdTokens: 200000,
               finalItemMaxCtxTokens: 280000,
               maxWorkers: 20
@@ -1519,10 +1503,10 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
           }
         }
       }, { dataDir: legacyDir });
-      assert.equal(backTo200.schemaVersion, 7);
-      assert.equal(backTo200.modules.quotaGuard.sessionRelay.ctxThresholdTokens, 200000);
-      assert.equal(backTo200.modules.quotaGuard.sessionRelay.finalItemMaxCtxTokens, 280000);
-      assert.equal(backTo200.modules.quotaGuard.sessionRelay.maxWorkers, 20);
+      assert.equal(savedCycle.schemaVersion, 7);
+      assert.equal(savedCycle.modules.quotaGuard.sessionCycle.ctxThresholdTokens, 200000);
+      assert.equal(savedCycle.modules.quotaGuard.sessionCycle.finalItemMaxCtxTokens, 280000);
+      assert.equal(savedCycle.modules.quotaGuard.sessionCycle.maxWorkers, 20);
     } finally {
       rmSync(legacyDir, { recursive: true, force: true });
     }

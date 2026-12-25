@@ -669,7 +669,7 @@ export async function refreshPricingCache({
       const filePath = getPricingCachePath(dataDir);
       if (filePath) {
         withFileLockSync(`${filePath}.lock`, () => {
-          atomicWriteFileSync(filePath, JSON.stringify(partialPayload, null, 2) + '\n');
+          atomicWriteFileSync(filePath, JSON.stringify(partialPayload));
         });
       }
 
@@ -703,7 +703,7 @@ export async function refreshPricingCache({
     const filePath = getPricingCachePath(dataDir);
     if (filePath) {
       withFileLockSync(`${filePath}.lock`, () => {
-        atomicWriteFileSync(filePath, JSON.stringify(payload, null, 2) + '\n');
+        atomicWriteFileSync(filePath, JSON.stringify(payload));
       });
     }
 

@@ -211,7 +211,7 @@ test('暂停、交接、退役、软硬额度与安全守卫优先；锁外旧�
   member(); receipt();
   const bp = current();
   for (const extra of [{ conversationId: 'wrong' }, { parentConversationId: 'parent' }, { dataDir: undefined }, { inQuotaWindDown: true },
-    { quotaBlocked: true }, { safetyBlocked: true }, { pendingHandoff: true }, { retired: true }, { dryRun: true }]) {
+    { quotaBlocked: true }, { safetyBlocked: true }, { dryRun: true }]) {
     assert.equal(observe(bp, extra).changed, false);
   }
   assert.deepEqual(current(), bp);

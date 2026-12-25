@@ -1,7 +1,7 @@
 /**
  * 天工（TianGong）仓库级目录 <仓库>/.tiangong/ 契约与一次性迁移（方案 §2.2）
  * - 仓库共享经验 memory.json、仓库策略 policy.json、卫生规则 hygiene.json、审查清单 review-checklist.md、
- *   设计系统 design-system.md、蓝图 / 执行板 / 接力 / 暂停状态、开发服务器配置 launch.json
+ *   设计系统 design-system.md、蓝图 / 执行板 / 暂停状态、开发服务器配置 launch.json
  * - 天工首次在仓库运行时把 .claude/ 下的天工文件移到 .tiangong/：改动留在工作区由用户提交；
  *   源文件原本被 Git 忽略的，目标路径写入 .git/info/exclude，保持原有入库与忽略状态；写不进时记为待补写，下一轮补上
  * - 不越出仓库：.claude 或 .tiangong 是链接（含 Windows 目录联接）、真实路径不在仓库内时整体跳过；逐个文件再核对真实路径
@@ -44,7 +44,6 @@ export const REPO_FILE_NAMES = Object.freeze({
   testTiers: 'test-tiers.json',
   blueprint: 'swarm-blueprint.json',
   board: 'execution-board.md',
-  relayState: 'relay-state.json',
   pauseCheckpoint: 'pause-checkpoint.md',
   launch: 'launch.json'
 });
@@ -57,11 +56,10 @@ export const REPO_REL = Object.freeze(Object.fromEntries(
 ));
 
 /**
- * 蓝图、执行板、接力与暂停状态等过程文件（脏树判定与写入范围校验时忽略）
+ * 蓝图、执行板与暂停状态等过程文件（脏树判定与写入范围校验时忽略）
  */
 export const REPO_PROCESS_FILE_REL_PATHS = Object.freeze([
   REPO_REL.blueprint,
-  REPO_REL.relayState,
   REPO_REL.board,
   REPO_REL.pauseCheckpoint
 ]);
@@ -77,7 +75,6 @@ export const LEGACY_REPO_FILE_MOVES = Object.freeze([
   Object.freeze({ legacy: 'design-system.md', key: 'designSystem' }),
   Object.freeze({ legacy: 'swarm-blueprint.json', key: 'blueprint' }),
   Object.freeze({ legacy: 'execution-board.md', key: 'board' }),
-  Object.freeze({ legacy: 'relay-state.json', key: 'relayState' }),
   Object.freeze({ legacy: 'pause-checkpoint.md', key: 'pauseCheckpoint' })
 ]);
 
@@ -374,7 +371,7 @@ function legacyToNewRel(legacyRel) {
 }
 
 /**
- * 迁移后改写过程状态文件里记录的旧相对路径（接力状态的 boardFile / charterFiles 等字符串值）
+ * 迁移后改写过程状态文件里记录的旧相对路径（如蓝图的 boardFile / charterFiles 等字符串值）
  */
 function rewriteMovedPathsInJson(filePath, original) {
   const text = decodeUtf8Text(original);
@@ -617,7 +614,7 @@ function moveLegacyFilesLocked(absRoot) {
         }
         moved.push({ from: legacyRel, to: targetRel, gitTracked });
         if (gitTracked || visibleTarget) needsCommit = true;
-        if (c.key === 'relayState' || c.key === 'blueprint') {
+        if (c.key === 'blueprint') {
           try {
             rewriteMovedPathsInJson(target, original);
           } catch {

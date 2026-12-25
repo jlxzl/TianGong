@@ -3,7 +3,7 @@
  *
  * 核心原则：
  * - 阶段（Phase）组织交付里程碑，依赖（dependsOn / requires）决定开工，资源（resources）限制并发，证据决定完成
- * - 所有下游（CLI / Hook / 执行板 / Fleet 视图 / Relay）消费同一套计算结果，不维护第二份 DAG
+ * - 所有下游（CLI / Hook / 执行板 / Fleet 视图 / Sidecar 自动换脑）消费同一套计算结果，不维护第二份 DAG
  */
 
 export const VALID_REQUIREMENT_KINDS = Object.freeze(['contract', 'accepted', 'landed']);

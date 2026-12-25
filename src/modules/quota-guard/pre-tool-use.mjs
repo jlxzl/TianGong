@@ -31,13 +31,13 @@ import { isExternalGeneration } from '../../core/gateway-catalog.mjs';
 import { projectRouting, unboundGateway } from '../../core/gateway-models.mjs';
 import { recordLightweightRoute } from '../../core/routing-stats.mjs';
 import { readingForMember } from '../../core/engineering-brief.mjs';
-import { engineeringToolRestriction, currentEngineering } from './engineering-ownership.mjs';
+import { evaluateBlueprintLeaseGuard, currentEngineering } from './engineering-ownership.mjs';
 import { REVIEW_GUIDANCE } from '../../core/engineering-review.mjs';
 import { inspectBlueprintDelivery, readBlueprint, resolveBlueprintPath } from '../../core/blueprint.mjs';
 import { resolveTestTiersPath } from '../../core/test-tiers.mjs';
 import { evaluateBlueprintPreToolSpawnGate, evaluateCoordinatorWriteLock, evaluateWorkflowBlueprintGate, findInactiveBlueprintForMonitor, isDelegateHeader } from './blueprint-guard.mjs';
 import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
-import { evaluateRelayPreToolSpawnGate } from './relay-guard.mjs';
+import { evaluateSessionCyclePreToolSpawnGate } from './session-cycle-guard.mjs';
 import { evaluateRepoHygieneCommitGate } from './repo-hygiene-guard.mjs';
 import { evaluateSafetyFence } from './safety-fence.mjs';
 import { evaluateWorkflowGuard } from './workflow-guard.mjs';
@@ -376,10 +376,10 @@ function checkDispatchGates(payload, args, ctx) {
     });
     if (deny) return deny;
   }
-  // 严格图的实施者即使取名含 review/fix 也不能获得接力的收口豁免；仅受控修复权允许收口。
-  const relayDeny = evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy,
+  // 严格图的实施者即使取名含 review/fix 也不能获得换脑的收口豁免；仅受控修复权允许收口。
+  const cycleDeny = evaluateSessionCyclePreToolSpawnGate(payload, args, ctx, { getHierarchy,
     dispatchMode: reserve ? reserveMode : '' });
-  return relayDeny || reserve?.() || null;
+  return cycleDeny || reserve?.() || null;
 }
 
 function handleSwarmAdd(payload, args, ctx) {
@@ -698,8 +698,8 @@ function handleRunWorkflow(payload, args, ctx) {
     if (bpDeny) return bpDeny;
   }
 
-  const relayDeny = evaluateRelayPreToolSpawnGate(payload, args, ctx, { getHierarchy });
-  if (relayDeny) return relayDeny;
+  const cycleDeny = evaluateSessionCyclePreToolSpawnGate(payload, args, ctx, { getHierarchy });
+  if (cycleDeny) return cycleDeny;
 
   // 3. 3P 模型禁切、内嵌 run_command 安全围栏与工作流模型路由/flash 接管
   const guardRes = evaluateWorkflowGuard(payload, args, ctx);
@@ -734,7 +734,7 @@ export function handlePreToolUse(payload, ctx) {
   const { settings } = effectiveCtx;
   const qg = settings?.modules?.quotaGuard;
   if (!settings?.enabled || !qg?.enabled) return {};
-  const restriction = engineeringToolRestriction(payload, effectiveCtx, String(payload.toolCall?.name || '').toLowerCase(), payload.toolCall?.args || {});
+  const restriction = evaluateBlueprintLeaseGuard(payload, effectiveCtx, String(payload.toolCall?.name || '').toLowerCase(), payload.toolCall?.args || {});
   if (restriction) return restriction;
   let reserved;
   const base = handlePreToolUseGates(payload, { ...effectiveCtx,

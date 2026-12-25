@@ -953,7 +953,8 @@ export interface FleetBlueprintSummary {
   projectTitle: string;
   goal: string;
   workspaceMode: string;
-  relayLinked: boolean;
+  cycleState?: string;
+  cycleCount?: number;
   coordinatorWriteLocked?: boolean;
   generation?: number;
   confirmationReasons: string[];

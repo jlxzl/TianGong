@@ -1181,45 +1181,45 @@
                         </div>
                       </fieldset>
 
-                      <!-- 长任务阶段自动接力 -->
-                      <fieldset class="card card-wide" id="fs-session-relay" data-qg-controlled="true">
-                        <legend>长任务阶段自动接力（质量优先）</legend>
+                      <!-- 工程蓝图自动换脑与上下文健康提醒 -->
+                      <fieldset class="card card-wide" id="fs-session-cycle" data-qg-controlled="true">
+                        <legend>蓝图自动换脑与上下文健康（质量优先）</legend>
 
                         <div class="workflow-grid">
                         <div class="field-row switch-row">
                             <div class="field-meta">
-                              <label for="relay-enabled">启用长任务阶段自动接力护卫</label>
-                              <span class="hint">多阶段 Swarm 蓝图自动绑定 <code>.tiangong/relay-state.json</code>（亦支持手动 <code>/relay</code>）；触达红线时自动阻断老会话硬扛开下阶段并拉起全新干净会话，逃生口 <code>#skip-relay</code></span>
+                              <label for="cycle-enabled">启用自动换脑与上下文健康护卫</label>
+                              <span class="hint">工程蓝图触达红线时引导当前主调度收口执行 <code>blueprint-cli yield</code> 释放租约，由 Sidecar 核验空闲后自动拉起全新干净会话续跑；普通会话仅做轻量健康提醒，逃生口 <code>#skip-cycle</code></span>
                             </div>
-                            <input id="relay-enabled" name="sessionRelay.enabled" type="checkbox" switch>
+                            <input id="cycle-enabled" name="sessionCycle.enabled" type="checkbox" switch>
                           </div>
                         </div>
 
                         <div class="numeric-grid">
                           <div class="field-col">
-                            <label for="relay-ctx-k">预防换棒水位 (K tokens，120–450)</label>
-                            <input id="relay-ctx-k" name="sessionRelay.ctxThresholdTokens" type="number" min="120" max="450" step="1" inputmode="numeric" aria-describedby="relay-ctx-k-hint">
-                            <span id="relay-ctx-k-hint" class="hint">默认 300K：距 510K 自动压缩留足 ~210K 安全余量，兼顾高精度与热缓存红利</span>
+                            <label for="cycle-ctx-k">预防换脑水位 (K tokens，120–450)</label>
+                            <input id="cycle-ctx-k" name="sessionCycle.ctxThresholdTokens" type="number" min="120" max="450" step="1" inputmode="numeric" aria-describedby="cycle-ctx-k-hint">
+                            <span id="cycle-ctx-k-hint" class="hint">默认 300K：距 510K 自动压缩留足 ~210K 安全余量，兼顾高精度与热缓存红利</span>
                           </div>
                           <div class="field-col">
-                            <label for="relay-final-ctx-k">末项质量保护上限 (K tokens，150–450)</label>
-                            <input id="relay-final-ctx-k" name="sessionRelay.finalItemMaxCtxTokens" type="number" min="150" max="450" step="1" inputmode="numeric" aria-describedby="relay-final-ctx-k-hint">
-                            <span id="relay-final-ctx-k-hint" class="hint">默认 380K：仅剩最后 1 阶段且 0 压缩时低于此线直接收官，高于此线仍换棒保终审质量</span>
+                            <label for="cycle-final-ctx-k">末阶段质量保护上限 (K tokens，150–450)</label>
+                            <input id="cycle-final-ctx-k" name="sessionCycle.finalItemMaxCtxTokens" type="number" min="150" max="450" step="1" inputmode="numeric" aria-describedby="cycle-final-ctx-k-hint">
+                            <span id="cycle-final-ctx-k-hint" class="hint">默认 380K：仅剩最后 1 阶段且 0 压缩时低于此线直接收官，高于此线仍换脑保终审质量</span>
                           </div>
                           <div class="field-col">
-                            <label for="relay-max-compactions">被动压缩换棒阈值 (次，1–5)</label>
-                            <input id="relay-max-compactions" name="sessionRelay.maxCompactions" type="number" min="1" max="5" step="1" inputmode="numeric" aria-describedby="relay-max-compactions-hint">
-                            <span id="relay-max-compactions-hint" class="hint">默认 1 次：触发被动压缩后在当前阶段提交边界立即换棒，杜绝套娃摘要</span>
+                            <label for="cycle-max-compactions">被动压缩换脑阈值 (次，1–5)</label>
+                            <input id="cycle-max-compactions" name="sessionCycle.maxCompactions" type="number" min="1" max="5" step="1" inputmode="numeric" aria-describedby="cycle-max-compactions-hint">
+                            <span id="cycle-max-compactions-hint" class="hint">默认 1 次：触发被动压缩后在安全边界立即换脑，杜绝套娃摘要</span>
                           </div>
                           <div class="field-col">
-                            <label for="relay-max-workers">单会话业务 Worker 上限 (个，0 关闭)</label>
-                            <input id="relay-max-workers" name="sessionRelay.maxWorkers" type="number" min="0" max="200" step="1" inputmode="numeric" aria-describedby="relay-max-workers-hint">
-                            <span id="relay-max-workers-hint" class="hint">默认 35 个：覆盖正常 1–2 阶段完整审改闭环，防止超长会话蜂群失控膨胀</span>
+                            <label for="cycle-max-workers">单会话业务 Worker 上限 (个，0 关闭)</label>
+                            <input id="cycle-max-workers" name="sessionCycle.maxWorkers" type="number" min="0" max="200" step="1" inputmode="numeric" aria-describedby="cycle-max-workers-hint">
+                            <span id="cycle-max-workers-hint" class="hint">默认 35 个：覆盖正常 1–2 阶段完整审改闭环，防止超长会话蜂群失控膨胀</span>
                           </div>
                           <div class="field-col">
-                            <label for="relay-max-hops">最大连续自动接力棒数 (棒，1–50)</label>
-                            <input id="relay-max-hops" name="sessionRelay.maxHops" type="number" min="1" max="50" step="1" inputmode="numeric" aria-describedby="relay-max-hops-hint">
-                            <span id="relay-max-hops-hint" class="hint">默认 10 棒：配合单调阶段锁防异常死循环</span>
+                            <label for="cycle-max-cycles">单工程最大自动换脑轮次 (轮，1–50)</label>
+                            <input id="cycle-max-cycles" name="sessionCycle.maxCycles" type="number" min="1" max="50" step="1" inputmode="numeric" aria-describedby="cycle-max-cycles-hint">
+                            <span id="cycle-max-cycles-hint" class="hint">默认 12 轮：配合连续无进展硬停防半夜异常循环</span>
                           </div>
                         </div>
                       </fieldset>

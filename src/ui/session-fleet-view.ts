@@ -2327,8 +2327,18 @@ export function mountSessionFleetView(
     badges.appendChild(
       makeEl(doc, 'span', 'tg-fleet-badge tg-ctx-badge-muted', bp.kind === 'research' ? '只读调研' : `工程 (${bp.workspaceMode})`)
     );
-    if (bp.relayLinked) {
-      badges.appendChild(makeEl(doc, 'span', 'tg-fleet-badge tg-ctx-badge-violet', '自动接力已联动'));
+    if (bp.kind === 'engineering' && bp.cycleState) {
+      const cycleLabels: Record<string, { label: string; cls: string }> = {
+        running: { label: bp.cycleCount ? `自动换脑 · 第 ${bp.cycleCount + 1} 轮` : '无人值守', cls: 'tg-ctx-badge-violet' },
+        awaiting_fresh_session: { label: '等待拉起新会话', cls: 'tg-ctx-badge-cyan' },
+        paused: { label: '已暂停换脑', cls: 'tg-ctx-badge-muted' },
+        blocked: { label: '换脑受阻', cls: 'tg-ctx-badge-warn' },
+        hard_stopped: { label: '无进展硬停', cls: 'tg-ctx-badge-danger' }
+      };
+      const cm = cycleLabels[bp.cycleState];
+      if (cm) {
+        badges.appendChild(makeEl(doc, 'span', `tg-fleet-badge ${cm.cls}`, cm.label));
+      }
     }
     if (bp.coordinatorWriteLocked) {
       badges.appendChild(makeEl(doc, 'span', 'tg-fleet-badge tg-ctx-badge-primary', '主规划写锁生效'));

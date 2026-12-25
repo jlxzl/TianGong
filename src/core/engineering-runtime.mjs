@@ -98,7 +98,7 @@ export function dispatchInputs(bp, ctx = {}) {
     const qg = settings.modules.quotaGuard;
     if (!settings.enabled || !qg.enabled) return undefined;
     const experience = readEngineeringExperience(bp, { dataDir, now, settings });
-    const tokens = qg.sessionRelay?.enabled && bp.activeConversationId
+    const tokens = qg.sessionCycle?.enabled && bp.activeConversationId
       ? readLatestGeneration(bp.activeConversationId, { appDataDir })?.ctxTokens : null;
     const quota = Object.hasOwn(ctx,'quotaSnapshot') ? ctx.quotaSnapshot : qg.quota?.enabled ?
       readQuotaSamples({ dataDir, appDataDir, quotaSamplesPath, now, freshnessMinutes: qg.quota.freshnessMinutes, forProtection: true }) : null;

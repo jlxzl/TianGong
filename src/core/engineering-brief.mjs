@@ -91,7 +91,7 @@ export function readingWindow(bp, schedule, phaseId = '', extraFiles = []) {
   const resources = new Set(rows.filter(r => !r.required && !mandatory.has(r.file) && r.targets.some(t => focus.has(t)))
     .map(r => r.file + (r.section ? ` ${r.section}` : '')));
   for (const f of [...(bp.charterFiles || []), ...extraFiles]) {
-    if (!indexed.has(f) && !/(^|[\\/])\.tiangong[\\/](?:swarm-blueprint\.json|relay-state\.json|execution-board\.md)$/.test(f)) resources.add(f);
+    if (!indexed.has(f) && !/(^|[\\/])\.tiangong[\\/](?:swarm-blueprint\.json|execution-board\.md)$/.test(f)) resources.add(f);
   }
   for (const r of bp.requirements || []) if ((focus.has(r.phaseId) || focus.has(r.sliceId)) && r.source) resources.add(`${r.id}：${r.source}`);
   const level = schedule.policy?.budget?.level;
@@ -119,13 +119,13 @@ export function formatReadingIndex(full, scoped) {
   const lines = ['宿主规范、仓库规则和用户指定全文优先，不以摘要代替。'];
   if (full.length) lines.push(`全文必读：${full.join('、')}`);
   if (scoped.length) lines.push(`按任务查：${list(scoped, 8)}。其余按蓝图 readingPlan、charterFiles 与验收来源定位。`);
-  lines.push('主规划先查断点、缺证和接口，沿用未变证据；源码按写范围交成员读取，不在首次派工前通扫。版本变化或索引不全回查原文，必读超限报告冲突，不循环换棒。');
+  lines.push('主规划先查断点、缺证和接口，沿用未变证据；源码按写范围交成员读取，不在首次派工前通扫。版本变化或索引不全回查原文，必读超限报告冲突，不空转重试。');
   return lines;
 }
 
 // 首屏只给可行动的差异，完整缺口、原始要求和命令仍由蓝图、执行板与 CLI 持有。
 export function recoveryBrief(bp, schedule, pack, phaseId, extraFiles) {
-  const lines = [`【可恢复工作集】审批 ${bp.approvalHash || '未确认'} · 接班代际 ${(bp.runtime?.generation || 1) + 1} · 主规划不得直写业务代码`];
+  const lines = [`【可恢复工作集】审批 ${bp.approvalHash || '未确认'} · 换脑轮次 ${Number(bp.runtime?.cycle?.cycleCount || 0) + 1} · 主规划不得直写业务代码`];
   if (bp.nonGoals?.length) lines.push(`禁止越界：${bp.nonGoals.join('；')}`);
   return [...lines, ...formatRecovery(pack, schedule.report.lines, schedule.accepted.map(s => s.id)),
     ...readingBrief(bp, schedule, phaseId, extraFiles)];

@@ -2435,7 +2435,8 @@ test('Fleet 视图全链路 5 段蓝图卡片渲染与片外改动预警', async
     projectTitle: '蓝图看板测试',
     goal: '验证 5 段进度与越界预警',
     workspaceMode: 'inherit',
-    relayLinked: true,
+    cycleState: 'running',
+    cycleCount: 0,
     confirmationReasons: [],
     envGaps: [],
     activePhaseId: 'P1',
@@ -2499,7 +2500,7 @@ test('Fleet 视图全链路 5 段蓝图卡片渲染与片外改动预警', async
   assert.equal(bpEl.querySelectorAll('.tg-fleet-bp-phase-pill').length, 2, '多 Phase 时应渲染全部阶段胶囊');
   const alertText = bpEl.querySelector('.tg-fleet-bp-alert-text')?.textContent || '';
   assert.match(alertText, /src\/outside\/leak\.mjs/, '应提示片外越界改动文件');
-  assert.match(bpEl.textContent, /自动接力已联动/);
+  assert.match(bpEl.textContent, /无人值守/);
 
   const bp = fixture.blueprint;
   bp.version = 3;

@@ -495,8 +495,10 @@ export function buildSwarmPlaybookAnchor(payload, ctx, bp, { isChild = false, ag
       const frozenCids = Object.entries(bp.runtime?.contracts || {})
         .filter(([, c]) => c?.status === 'frozen' && !c?.invalidated)
         .map(([cid]) => cid);
+      const cycleState = bp.runtime?.cycle?.state || (bp.paused ? 'paused' : 'running');
+      const cycleCount = Number(bp.runtime?.cycle?.cycleCount || 0);
       lines.push(
-        `- 当前蓝图 (${BLUEPRINT_REL_PATH} v${bp.version}): 状态=${bp.status} | 活跃阶段=${phaseList} | 代际=${bp.runtime?.generation || 1} | 主规划写锁=${bp.runtime?.coordinatorWriteLocked ? '已锁(禁直写业务代码)' : '未锁'} | 自动接力=${bp.relay.linked ? '已联动' : '未启用'}`
+        `- 当前蓝图 (${BLUEPRINT_REL_PATH} v${bp.version}): 状态=${bp.status} | 活跃阶段=${phaseList} | 轮次=${cycleCount + 1} | 主规划写锁=${bp.runtime?.coordinatorWriteLocked ? '已锁(禁直写业务代码)' : '未锁'} | 自动换脑=${cycleState}`
       );
       if (frozenCids.length > 0) lines.push(`- 已冻结契约：${frozenCids.slice(0, 8).join('、')}`);
       if (bp.orchestration) {
@@ -515,8 +517,9 @@ export function buildSwarmPlaybookAnchor(payload, ctx, bp, { isChild = false, ag
       const stageSummary = st
         ? `freeze=${st.freeze.status}, build=${st.build.status}, review=${st.review.status}, verify=${st.verify.status}, land=${st.land.status}`
         : '无阶段';
+      const cycleState = bp.runtime?.cycle?.state || (bp.paused ? 'paused' : 'running');
       lines.push(
-        `- 当前工作区蓝图 (${BLUEPRINT_REL_PATH}): 状态=${bp.status} | 类型=${bp.kind} | 活跃阶段=${activePhase ? `${activePhase.id}(${activePhase.title})` : '-'} [${stageSummary}] | 自动接力=${bp.relay.linked ? '已联动' : '未启用'}`
+        `- 当前工作区蓝图 (${BLUEPRINT_REL_PATH}): 状态=${bp.status} | 类型=${bp.kind} | 活跃阶段=${activePhase ? `${activePhase.id}(${activePhase.title})` : '-'} [${stageSummary}] | 自动换脑=${cycleState}`
       );
       if (bp.orchestration) {
         const ready = getBlueprintDispatchWindow(bp);
@@ -1051,8 +1054,7 @@ function extractWriteTargetPaths(toolName, args, fallbackRoot) {
 }
 
 const CLI_MANAGED_STATE_FILES = new Set([
-  '.tiangong/swarm-blueprint.json',
-  '.tiangong/relay-state.json'
+  '.tiangong/swarm-blueprint.json'
 ]);
 
 function isCoordinatorAllowedPlanPath(absPath, workspaceRoot) {
@@ -1061,7 +1063,7 @@ function isCoordinatorAllowedPlanPath(absPath, workspaceRoot) {
   // 工作区外部路径（如 scratch/tmp/artifact）不由主规划者写锁拦截
   if (!rel || rel.startsWith('..') || isAbsolute(rel)) return true;
   const lower = process.platform === 'win32' ? rel.toLowerCase() : rel;
-  // 工程蓝图与接力状态文件仅允许经 blueprint-cli / relay-cli 写入，禁止主规划直改绕过熔断/滞留门禁
+  // 工程蓝图仅允许经 blueprint-cli 写入，禁止主规划直改绕过熔断/换脑门禁
   if (CLI_MANAGED_STATE_FILES.has(lower)) return false;
   if (lower === '.tiangong' || lower.startsWith('.tiangong/')) return true;
   if (lower === '.system_generated/swarm/plan.json' || lower.endsWith('/.system_generated/swarm/plan.json')) return true;

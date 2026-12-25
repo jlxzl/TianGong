@@ -2561,3 +2561,97 @@ test('Phase 3 Final 回归(Major-1 & Major-2): 日期输入框特异度防换行
   assert.match(cycleChipRule[1], /var\(--bg-secondary\)/);
   assert.equal(css.includes('var(--card-bg)'), false, 'styles.css 不得引用未定义的 CSS 自定义属性 var(--card-bg)');
 });
+
+test('insights-overview SWR 秒开回归: 卸载重开首帧同步渲染快照、无变化跳过 DOM 重建、静默刷新报错保留旧视图', async () => {
+  const ovCode = await buildOverviewModuleInMemory();
+  const ovDom = createMockDomSandbox();
+  const ovSandbox = {
+    document: ovDom.documentObj,
+    window: ovDom.windowObj,
+    setTimeout,
+    clearTimeout,
+    console
+  };
+  ovSandbox.globalThis = ovSandbox;
+  vm.createContext(ovSandbox);
+  vm.runInContext(ovCode, ovSandbox);
+
+  const backing = new Map();
+  const snapshotStore = {
+    get: (k) => backing.get(k) || null,
+    set: (k, v) => backing.set(k, v),
+    clear: () => backing.clear()
+  };
+
+  const hostEl = ovDom.documentObj.createElement('div');
+  ovDom.body.appendChild(hostEl);
+
+  const initialResp = makeMockOverviewResponse({ range: 'cycle' });
+  let rpcCount = 0;
+  const h1 = ovSandbox.TianGongOverviewMod.mountInsightsOverview(hostEl, {
+    defaultRange: 'cycle',
+    snapshotStore,
+    callHost: () => {
+      rpcCount += 1;
+      return Promise.resolve(structuredClone(initialResp));
+    }
+  });
+  await waitFor(() => rpcCount === 1 && hostEl.querySelectorAll('.tg-ov-session-card').length === 2);
+  h1.unmount();
+  assert.equal(hostEl.children.length, 0);
+
+  // 二次挂载：挂起 RPC，验证首帧直接用 SWR 快照渲染出卡片且无白屏 loading 卡片
+  let resolveSecond = null;
+  let rejectThird = null;
+  const h2 = ovSandbox.TianGongOverviewMod.mountInsightsOverview(hostEl, {
+    defaultRange: 'cycle',
+    snapshotStore,
+    callHost: () => {
+      rpcCount += 1;
+      if (rpcCount === 2) {
+        return new Promise((r) => { resolveSecond = r; });
+      }
+      return new Promise((_, rej) => { rejectThird = rej; });
+    }
+  });
+  assert.equal(hostEl.querySelector('.tg-ov-loading-card'), null, '命中 SWR 快照时重开面板首帧不得出现加载白屏卡');
+  assert.equal(hostEl.querySelectorAll('.tg-ov-session-card').length, 2, '命中 SWR 快照时重开面板首帧应同步渲染会话卡片');
+  const firstCardBefore = hostEl.querySelector('.tg-ov-session-card');
+
+  // 后台静默刷新返回等价数据时，跳过整页 DOM 重建（既有卡片节点引用保持不变，零闪烁）
+  resolveSecond(structuredClone(initialResp));
+  await waitFor(() => hostEl.querySelector('[data-action="force-refresh"]').disabled === false);
+  assert.equal(hostEl.querySelector('.tg-ov-session-card'), firstCardBefore, '静默刷新返回相同数据时不得重建 DOM');
+
+  // 再次刷新失败时保留既有视图并显示错误横幅，不得清空快照变空白
+  void h2.refresh({ forceRefresh: false });
+  await waitFor(() => typeof rejectThird === 'function');
+  rejectThird(new Error('模拟 Sidecar 短暂断连'));
+  await waitFor(() => hostEl.querySelector('.tg-ov-error-banner') !== null);
+  assert.equal(hostEl.querySelectorAll('.tg-ov-session-card').length, 2, '静默刷新失败时必须保留上次快照内容');
+
+  // 并发抢占重试：请求 #4 重试挂起期间请求 #5 抢占并返回等价数据时，必须清除残留错误横幅
+  let resolveReq4 = null;
+  let resolveReq5 = null;
+  const h3 = ovSandbox.TianGongOverviewMod.mountInsightsOverview(hostEl, {
+    defaultRange: 'cycle',
+    snapshotStore,
+    callHost: () => {
+      rpcCount += 1;
+      if (rpcCount === 4) return Promise.reject(new Error('临时抖动'));
+      if (rpcCount === 5) return new Promise((r) => { resolveReq4 = r; });
+      return new Promise((r) => { resolveReq5 = r; });
+    }
+  });
+  await waitFor(() => hostEl.querySelector('.tg-ov-error-banner') !== null);
+  void h3.refresh({ forceRefresh: false });
+  await waitFor(() => typeof resolveReq4 === 'function');
+  void h3.refresh({ forceRefresh: false });
+  await waitFor(() => typeof resolveReq5 === 'function');
+  resolveReq5(structuredClone(initialResp));
+  await waitFor(() => hostEl.querySelector('.tg-ov-error-banner') === null);
+  assert.equal(hostEl.querySelectorAll('.tg-ov-session-card').length, 2);
+  resolveReq4(structuredClone(initialResp));
+  h3.unmount();
+  h2.unmount();
+});

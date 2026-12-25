@@ -1,119 +1,178 @@
-// 接力身份只由宿主回执和代际决定。控制权检查先于静默、模型选择和一般质量提醒。
+/**
+ * Quota Guard - 工程蓝图单活租约守卫与开局读取提示
+ *
+ * 极简租约原则（彻底取代旧接棒两阶段票据与迟到写入回溯）：
+ * 1. 仅认蓝图文件中的 activeConversationId 与 cycle.state 为唯一真相源；
+ * 2. 当蓝图处于 awaiting_fresh_session 等待 Sidecar 停旧启新时，禁止旧会话继续派工或改码；
+ * 3. 当蓝图已由新租约会话接管时，若原淘汰会话被事后误唤醒，拦截其派工与工程修改，严防双主并发。
+ */
+
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
-import { reconcileRelayOwnership } from '../../core/relay.mjs';
-import { appendEvent } from '../../core/events.mjs';
+import { getBlueprintBinding, readBlueprint, resolveBlueprintPath } from '../../core/blueprint.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
-import { applyDownstreamInvalidation, getBlueprintBinding, matchPathToScopes, readBlueprint, resolveBlueprintPath,
-  syncExecutionBoardFile, updateBlueprint, refreshBlueprintExperience } from '../../core/blueprint.mjs';
-import { collectBlueprintReceipts } from '../../core/blueprint-evidence.mjs';
 import { readInvocationTranscriptTail } from './live-verification-guard.mjs';
 
-const hash = x => createHash('sha256').update(JSON.stringify(x)).digest('hex').slice(0, 24);
-const time = e => Date.parse(e.created_at) || 0;
+const hash = (x) => createHash('sha256').update(JSON.stringify(x)).digest('hex').slice(0, 24);
 
-export function engineeringOwnership(payload, ctx, acknowledge = false) {
-  const id = payload?.conversationId;
-  if (!id || payload.parentConversationId || (payload.rootConversationId && payload.rootConversationId !== id)) return { role: 'unbound' };
-  const status = reconcileRelayOwnership(payload, ctx, { acknowledge });
-  if (status.role !== 'retired') return status;
-  // 后来的普通对话不继承原工程的免审权。当前工程的实际写锁仍由蓝图按根与路径拦截。
-  const entries = readInvocationTranscriptTail(payload, ctx.appDataDir);
-  if (entries.some(e => e.type === 'USER_INPUT' && time(e) > status.handoffAt)) return { ...status, newTurn: true };
-  return status;
-}
+const READONLY_TOOLS = new Set([
+  'read_file',
+  'grep_search',
+  'list_dir',
+  'find_by_name',
+  'read_board',
+  'view_file',
+  'search_files',
+  'update_focus',
+  'update_steps'
+]);
 
-export function engineeringToolRestriction(payload, ctx, tool, args) {
-  const state = engineeringOwnership(payload, ctx);
-  if (state.role !== 'pending' && state.role !== 'retired') return null;
-  if (tool === 'swarm' && ['list', 'status', 'inspect'].includes(args.action)) return null;
-  if (['read_file', 'grep_search', 'list_dir', 'find_by_name', 'read_board'].includes(tool)) return null;
-  if (tool === 'run_command') {
-    const command = String(args.CommandLine ?? args.command ?? '').trim();
-    if (!/[\r\n;|&<>`$]/.test(command)) {
-      if (/^git\s+status(?:\s+--(?:short|branch|porcelain(?:=v[12])?))*$/i.test(command)) return null;
-      if (/^node\s+"?[^"\r\n]*[\\/](?:relay-cli\.mjs"?\s+(?:status|reconcile)|blueprint-cli\.mjs"?\s+(?:status|validate|pause|resume))(?:\s|$)/i.test(command)) return null;
-    }
-  }
-  if (state.newTurn && tool !== 'swarm' && tool !== 'invoke_subagent' && tool !== 'run_workflow') return null;
-  return { decision: 'deny', reason: state.message || '本工程已交由后继会话负责。旧会话不得继续派工、提交或修改交接成果。' };
-}
-
-// 迟到的真实写入不在旧根重启审改。将责任交还当前根；无法定位时保守扩大范围。
-export function recordLateWrites(payload, ctx, ownership) {
-  const { workspaceRoot, handoffAt, activeConversationId } = ownership;
-  const entries = readInvocationTranscriptTail(payload, ctx.appDataDir);
-  const paths = collectBlueprintReceipts(entries, workspaceRoot).filter(r => r.passed && (r.completedAt || r.at) > handoffAt &&
-    /(?:write_file|edit_file|write_to_file|patch_file|apply_patch|apply_edits|replace_file_content)/i.test(r.name))
-    .map(r => r.path).filter(p => !p || !p.startsWith('.tiangong/'));
-  if (!paths.length) return;
-  const key = `${payload.conversationId}::lateWrite::${hash([handoffAt, paths])}`;
-  if (getStateKey(key, ctx)) return;
-  const path = resolveBlueprintPath(activeConversationId, { ...ctx, workspaceRoot });
-  const reason = '交棒后发现旧会话迟到写入，须核实合流和受影响验收';
-  const changed = updateBlueprint(path, bp => {
-    if (!bp || bp.activeConversationId !== activeConversationId || !bp.runtime.previousRoots.includes(payload.conversationId)) return null;
-    const slices = bp.phases.flatMap(p => p.stages.build.waves.flatMap(w => w.slices));
-    const affected = new Set();
-    for (const p of paths) {
-      const hit = p && slices.filter(s => matchPathToScopes(p, [...s.writeScopes, ...s.inputs]));
-      for (const s of hit?.length ? hit : slices) affected.add(s);
-    }
-    for (const s of affected) {
-      const ev = bp.runtime.sliceEvidence[s.id];
-      if (ev) Object.assign(ev, { invalidated: true, invalidatedAt: ctx.now, invalidationReason: reason });
-      if (s.status === 'accepted') s.status = 'in_review';
-      applyDownstreamInvalidation(bp, { changedSliceId: s.id, now: ctx.now, reason });
-    }
-    bp.updatedAt = ctx.now;
-    return { blueprint: bp };
-  });
-  if (!changed.updated) return;
-  refreshBlueprintExperience(changed.blueprint, ctx);
-  syncExecutionBoardFile(changed.blueprint);
-  markStateKey(key, { recorded: true }, ctx);
-  markStateKey(`${activeConversationId}::lateWriteNotice`, { at: ctx.now, reason }, ctx);
-  appendEvent({ ts: ctx.now, event: 'Stop', rule: 'relay_late_write', action: 'inject', conversationId: activeConversationId,
-    target: '跨棒写入', reason }, ctx);
-}
-
+/**
+ * 解析当前顶层会话持有的活跃工程蓝图（仅匹配当前 activeConversationId 且同工作区）
+ */
 export function currentEngineering(payload, ctx) {
-  const id = payload.conversationId;
+  const id = payload?.conversationId;
+  if (!id || payload?.parentConversationId || (payload?.rootConversationId && payload.rootConversationId !== id)) {
+    return null;
+  }
   const binding = getBlueprintBinding(id, ctx);
   const root = binding?.workspaceRoot || payload.workspacePaths?.[0] || payload.workspaceRoot || payload.cwd;
   if (!root) return null;
-  const bp = readBlueprint(resolveBlueprintPath(id, { ...ctx, workspaceRoot: root }));
-  if (!bp || bp.kind !== 'engineering' || bp.activeConversationId !== id || relative(resolve(root), resolve(bp.workspaceRoot))) return null;
+  const bpPath = resolveBlueprintPath(id, { ...ctx, workspaceRoot: root });
+  const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
+  if (!bp || bp.kind !== 'engineering' || bp.activeConversationId !== id || relative(resolve(root), resolve(bp.workspaceRoot))) {
+    return null;
+  }
   return bp;
 }
 
-// 只在开局按已有会话尾部判断重复读取；分页、多段查阅和明确逐份阅读不触发拦截。
+/**
+ * 极简蓝图单活租约守卫：
+ * - 蓝图已退场等待 Sidecar 拉起新会话（awaiting_fresh_session）时，禁止继续派工或修改业务代码；
+ * - 若当前会话是已淘汰的旧主调度（previousRoots 中或与运行中的 activeConversationId 不符），禁止继续派工/委派。
+ */
+export function evaluateBlueprintLeaseGuard(payload, ctx, tool, args = {}) {
+  const id = String(payload?.conversationId || '').trim();
+  if (!id || payload?.parentConversationId || (payload?.rootConversationId && payload.rootConversationId !== id)) {
+    return null;
+  }
+  if (READONLY_TOOLS.has(tool)) return null;
+  if (tool === 'swarm' && ['list', 'status', 'inspect'].includes(args?.action)) return null;
+  const cmdStr = tool === 'run_command' ? String(args?.CommandLine ?? args?.command ?? '').trim() : '';
+  const isCleanSimpleCmd = Boolean(cmdStr && !/[\r\n;|&<>`$]/.test(cmdStr));
+  if (isCleanSimpleCmd) {
+    if (/^git\s+status(?:\s+--(?:short|branch|porcelain(?:=v[12])?))*$/i.test(cmdStr)) return null;
+    if (/^node\s+"?[^"\r\n]*[\\/]blueprint-cli\.mjs"?\s+(?:status|validate|pause|close)(?:\s|$)/i.test(cmdStr)) {
+      return null;
+    }
+  }
+
+  const binding = getBlueprintBinding(id, ctx);
+  const candidateRoots = [];
+  if (binding?.workspaceRoot) candidateRoots.push(binding.workspaceRoot);
+  if (Array.isArray(payload?.workspacePaths)) {
+    for (const p of payload.workspacePaths) {
+      if (typeof p === 'string' && p.trim()) candidateRoots.push(p.trim());
+    }
+  }
+  if (payload?.workspaceRoot) candidateRoots.push(payload.workspaceRoot);
+  if (payload?.cwd) candidateRoots.push(payload.cwd);
+  const primaryRoot = candidateRoots[0] || '';
+  if (!primaryRoot) return null;
+
+  const bpPath = resolveBlueprintPath(id, {
+    ...ctx,
+    workspaceRoot: primaryRoot,
+    workspacePaths: payload?.workspacePaths
+  });
+  const bp = bpPath && existsSync(bpPath) ? readBlueprint(bpPath) : null;
+  if (!bp || bp.kind !== 'engineering' || !['ready', 'executing'].includes(bp.status)) return null;
+  const belongsToWorkspace = candidateRoots.some((r) => {
+    try {
+      return !relative(resolve(r), resolve(bp.workspaceRoot));
+    } catch {
+      return false;
+    }
+  });
+  if (!belongsToWorkspace) return null;
+
+  const cycle = bp.runtime?.cycle || {};
+  const isPrevYielder = cycle.yieldedFromConversationId === id;
+  const isRetiredRoot = Array.isArray(bp.runtime?.previousRoots) && bp.runtime.previousRoots.includes(id);
+  const isClaimCmd = Boolean(
+    isCleanSimpleCmd && /^node\s+"?[^"\r\n]*[\\/]blueprint-cli\.mjs"?\s+claim(?:\s|$)/i.test(cmdStr)
+  );
+
+  // 非原退场会话且非历史淘汰根的新会话允许执行 blueprint-cli claim（人工接管）
+  if (isClaimCmd && !isPrevYielder && !isRetiredRoot) {
+    return null;
+  }
+  if (isClaimCmd && (isPrevYielder || isRetiredRoot)) {
+    return {
+      decision: 'deny',
+      reason: '已退场或历史淘汰会话禁止执行 blueprint-cli claim 自我夺回租约，请由人工新开的干净会话接管。'
+    };
+  }
+
+  // 场景 1：蓝图正处于 awaiting_fresh_session（已收口退场，等待 Sidecar 拉起新会话）
+  if (cycle.state === 'awaiting_fresh_session') {
+    if (isPrevYielder || ['swarm', 'invoke_subagent', 'run_workflow'].includes(tool)) {
+      return {
+        decision: 'deny',
+        reason: isPrevYielder
+          ? '本会话已执行 yield 释放蓝图租约，禁止继续派工、改码或自我夺回租约；请直接结束本轮回复，等待天工 Sidecar 确认空闲后自动拉起全新干净会话（若需取消自动换脑请先执行 blueprint-cli pause）。'
+          : '该工程蓝图正处于等待自动换脑状态（awaiting_fresh_session），禁止并发派工；如需手动接管请先运行 blueprint-cli claim。'
+      };
+    }
+  }
+
+  // 场景 2：本会话是已退场的历史根会话，且蓝图已有新的活跃租约持有者
+  if (isRetiredRoot && bp.activeConversationId && bp.activeConversationId !== id) {
+    if (['swarm', 'invoke_subagent', 'run_workflow'].includes(tool)) {
+      return {
+        decision: 'deny',
+        reason: `本工程已由新主调度会话（${bp.activeConversationId}）接管，旧会话不得再派工或驱动原工程。`
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * 只在开局按已有会话尾部判断重复读取；分页、多段查阅和明确逐份阅读不触发拦截。
+ */
 export function openingReadHint(bp, payload, ctx, tokens = 0) {
   if (!bp?.runtime || bp.paused || bp.activeConversationId !== payload.conversationId ||
-      !['ready','executing'].includes(bp.status) || bp.runtime.attempts.some(a => a.generation === bp.runtime.generation &&
-        ['confirmed','handed_back','retired'].includes(a.status))) return '';
+      !['ready', 'executing'].includes(bp.status) || bp.runtime.attempts.some((a) => a.generation === bp.runtime.generation &&
+        ['confirmed', 'handed_back', 'retired'].includes(a.status))) {
+    return '';
+  }
   const key = payload.conversationId + '::openingRead::' + hash([bp.id, bp.createdAt, bp.runtime.generation]);
-  const threshold = ctx.settings?.modules?.quotaGuard?.sessionRelay?.ctxThresholdTokens;
+  const threshold = ctx.settings?.modules?.quotaGuard?.sessionCycle?.ctxThresholdTokens;
   const high = threshold > 0 && tokens >= threshold;
   const state = getStateKey(key, ctx);
   if (state?.high || (state && !high)) return '';
   const entries = readInvocationTranscriptTail(payload, ctx.appDataDir);
   const seen = new Set();
   let repeat = 0;
-  for (const e of entries) for (const call of e.tool_calls || []) {
-    if (call.name !== 'read_file' || !call.args?.Path) continue;
-    const { toolSummary, ...args } = call.args;
-    const id = hash(args);
-    if (seen.has(id)) repeat++;
-    seen.add(id);
+  for (const e of entries) {
+    for (const call of e.tool_calls || []) {
+      if (call.name !== 'read_file' || !call.args?.Path) continue;
+      const { toolSummary, ...args } = call.args;
+      const id = hash(args);
+      if (seen.has(id)) repeat++;
+      seen.add(id);
+    }
   }
   if (!high && repeat < 2) return '';
   markStateKey(key, { high }, ctx);
-  return (high ? '首次有效派工前上下文已达预防水位。' : '开局存在相同范围的重复读取请求。') +
-    '核对必读范围和已有证据，停止无关通扫，按职责分配局部核实。必读无法容纳时明确报告冲突，禁止连续空换棒；不放宽配额、暂停或硬上限。';
+  return (high ? '首次有效派工前上下文已达换脑预防水位。' : '开局存在相同范围的重复读取请求。') +
+    '核对必读范围和已有证据，停止无关通扫，按职责分配局部核实。必读无法容纳时明确报告冲突，禁止无进展空转；不放宽配额、暂停或硬上限。';
 }
 
 export function engineeringReminderKey(bp, gaps) {
   return `${bp.activeConversationId}::blueprintStopGate::${hash([bp.id, bp.approvalHash, bp.runtime?.generation,
-    bp.phases.map(p => p.checkpoint?.digest), Object.values(bp.runtime?.sliceEvidence || {}).map(e => [e.outputDigest, e.reviewStatus, e.invalidated]), gaps])}`;
+    bp.phases.map((p) => p.checkpoint?.digest), Object.values(bp.runtime?.sliceEvidence || {}).map((e) => [e.outputDigest, e.reviewStatus, e.invalidated]), gaps])}`;
 }

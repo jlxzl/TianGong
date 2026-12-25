@@ -6,8 +6,8 @@
  *   - dist/sidebar-panel.js（左侧栏原生入口 + Shadow DOM 主面板前端 IIFE，供本地调试与单测验证，同时内联进 dist/sidecar.mjs）
  *   - dist/session-tabs.js（会话顶部三 Tab 注入前端 IIFE，供本地调试与单测验证，同时内联进 dist/sidecar.mjs）
  *   - dist/sidecar.mjs（零外部依赖，内联概览卡片、左侧栏主面板与会话三 Tab 注入脚本，供 sidecars/native-bridge/main.mjs 启动）
+ *   - dist/statistics-worker.mjs（零前端内联资产的轻量统计子进程，供额度/缓存/账本/洞察统计 worker 独立加载）
  *   - dist/relaunch-worker.mjs（零外部依赖纯 Node 静态重启执行器）
- *   - dist/relay-cli.mjs（零外部依赖多阶段自动接力确定性 CLI）
  *   - dist/blueprint-cli.mjs（零外部依赖 Swarm 5 段全链路施工蓝图确定性 CLI）
  *   - dist/ui-audit-cli.mjs（零外部依赖前端交互静态扫描确定性 CLI）
  *   - dist/hygiene-audit-cli.mjs（零外部依赖通用仓库卫生与防泄露静态扫描确定性 CLI）
@@ -413,6 +413,22 @@ await esbuild.build({
   keepNames: true
 });
 
+// 4.5 打包独立轻量统计子进程（剥离前端三件套、CDP 与 HTTP 控制服务，显著加速 worker fork 与内存占用）
+await esbuild.build({
+  entryPoints: [join(rootDir, 'src/sidecar/statistics-worker.mjs')],
+  charset: sidecarCharset,
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  packages: 'bundle',
+  external: ['node:*'],
+  define: versionDefine,
+  outfile: join(distDir, 'statistics-worker.mjs'),
+  minify: true,
+  keepNames: true
+});
+
 // 5. 打包静态独立 Antigravity 重启执行器
 await esbuild.build({
   entryPoints: [join(rootDir, 'src/sidecar/relaunch-worker.mjs')],
@@ -427,21 +443,7 @@ await esbuild.build({
   minify: false
 });
 
-// 6. 打包多阶段自动接力确定性 CLI（零外部依赖）
-await esbuild.build({
-  entryPoints: [join(rootDir, 'src/cli/relay-cli.mjs')],
-  bundle: true,
-  platform: 'node',
-  format: 'esm',
-  target: 'node22',
-  packages: 'bundle',
-  external: ['node:*'],
-  define: versionDefine,
-  outfile: join(distDir, 'relay-cli.mjs'),
-  minify: false
-});
-
-// 6.5 打包 Swarm 5 段全链路施工蓝图确定性 CLI（零外部依赖）
+// 6. 打包 Swarm 5 段全链路施工蓝图确定性 CLI（零外部依赖）
 await esbuild.build({
   entryPoints: [join(rootDir, 'src/cli/blueprint-cli.mjs')],
   bundle: true,
@@ -507,4 +509,4 @@ for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/nat
   JSON.parse(buf.toString('utf8'));
 }
 
-console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidebar-panel.js, dist/session-tabs.js, dist/sidecar.mjs, dist/relaunch-worker.mjs, dist/relay-cli.mjs, dist/blueprint-cli.mjs, dist/ui-audit-cli.mjs, dist/hygiene-audit-cli.mjs, dist/evolution-cli.mjs）`);
+console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidebar-panel.js, dist/session-tabs.js, dist/sidecar.mjs, dist/statistics-worker.mjs, dist/relaunch-worker.mjs, dist/blueprint-cli.mjs, dist/ui-audit-cli.mjs, dist/hygiene-audit-cli.mjs, dist/evolution-cli.mjs）`);

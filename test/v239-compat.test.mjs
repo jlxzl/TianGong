@@ -5,7 +5,7 @@
  * 2. Conversation Forking 全链路零双倍记账（context-ledger / cache-monitor / fleet-view / session-detail / createLocalUsageObserver）
  * 3. BYOK 个人 Gemini API Key 零凭据探测、SQLite/JSON 状态时间轴、Gemini 池校准隔离与 Hook 分层豁免
  * 4. 侧栏 456px+ 宽度与 ResizeObserver、CDP 路由探测与 BYOK 实时推送、Worktree 分叉双屏聚焦、云端 Remote Agents 静默隐藏、Forked from 横幅避让与 Fork Conversation 工具条兼容
- * 5. P1/P2 收口：Agent Plugins 1.1.0 归因、默认快捷键避让与老用户保留、relay-cli 沙箱网络隔离提示与技能正文同步
+ * 5. P1/P2 收口：Agent Plugins 1.1.0 归因、默认快捷键避让与老用户保留、blueprint-cli 沙箱提示与技能正文同步
  */
 
 import './helpers/isolate-tiangong-home.mjs';
@@ -61,10 +61,8 @@ import {
   recordByokStateInStore
 } from '../src/core/quota-store.mjs';
 import {
-  evaluateRelayReadiness,
-  initRelayState,
-  markRelayStageCompleted
-} from '../src/core/relay.mjs';
+  checkQuotaBlockedForCycle
+} from '../src/core/session-health.mjs';
 import {
   readSessionDetail,
   readSessionStepDetail
@@ -76,7 +74,6 @@ import {
 } from '../src/core/settings.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
-import { runRelayCli } from '../src/cli/relay-cli.mjs';
 
 const ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -839,32 +836,13 @@ test('v2.39.0 BYOK 探测、时间轴校准隔离与 Hook 分层豁免（豁免�
     assert.equal(stopRes.decision, 'continue', 'BYOK 下即使额度为 0% 仍须执行 Stop 实机验证门禁');
     assert.match(stopRes.reason || '', /实机|验证|降级/);
 
-    // (e) relay.mjs：BYOK 生效时豁免 LOW_QUOTA 换棒拦截
-    const charterPath = join(env.workspaceRoot, 'CHARTER.md');
-    writeFileSync(charterPath, '# Charter\n', 'utf8');
-    initRelayState({
-      workspaceRoot: env.workspaceRoot,
-      projectTitle: 'BYOK Relay Test',
-      charterFiles: ['CHARTER.md'],
-      stages: ['P0:底座', 'P1:核心'],
-      conversationId: coldConvId,
-      dataDir: env.dataDir
-    });
-    markRelayStageCompleted({
-      workspaceRoot: env.workspaceRoot,
-      stageId: 'P0',
-      summary: 'P0 done',
-      conversationId: coldConvId,
-      dataDir: env.dataDir
-    });
-    const relayEval = evaluateRelayReadiness(coldConvId, {
-      settings,
+    // (e) session-health.mjs：BYOK 生效时豁免低配额换脑拦截
+    const cycleQuota = checkQuotaBlockedForCycle(settings, {
       dataDir: env.dataDir,
       appDataDir: env.appDataDir,
-      workspaceRoot: env.workspaceRoot,
       now: tNow + 1000
     });
-    assert.notEqual(relayEval.blockedBy, 'LOW_QUOTA', 'BYOK 生效时接力评估应豁免 LOW_QUOTA 拦截');
+    assert.equal(cycleQuota.blocked, false, 'BYOK 生效时自动换脑配额检查应豁免低配额拦截');
   } finally {
     env.cleanup();
   }
@@ -1371,9 +1349,9 @@ test('v2.39.0 侧栏 456px+ / ResizeObserver / CDP BYOK 推送 / Worktree 双屏
 });
 
 // ============================================================================
-// 测试 5：P1/P2 收口（Plugins 1.1.0 归因、默认快捷键避让与旧配置保留、relay-cli 沙箱提示、技能正文同步）
+// 测试 5：P1/P2 收口（Plugins 1.1.0 归因、默认快捷键避让与旧配置保留、blueprint-cli 沙箱提示、技能正文同步）
 // ============================================================================
-test('v2.39.0 P1/P2 收口：Plugins 1.1.0 目录扫描、默认 Ctrl+Alt+K、relay-cli 沙箱提示与技能正文同步', async () => {
+test('v2.39.0 P1/P2 收口：Plugins 1.1.0 目录扫描、默认 Ctrl+Alt+K、blueprint-cli 沙箱提示与技能正文同步', async () => {
   const env = createIsolatedEnv('tg-v239-p1p2-');
   try {
     // 1. Agent Plugins 1.1.0：全局 .antigravity-plugin/.gemini-plugin 与工作区 .agents/plugins
@@ -1414,52 +1392,10 @@ test('v2.39.0 P1/P2 收口：Plugins 1.1.0 目录扫描、默认 Ctrl+Alt+K、re
     saveSettings({ modules: { insights: { contextModalShortcut: 'Ctrl+Shift+K' } } }, { dataDir: env.dataDir });
     assert.equal(loadSettings({ dataDir: env.dataDir }).modules.insights.contextModalShortcut, 'Ctrl+Shift+K');
 
-    // 3. relay-cli handoff 在缺少本机 LS 环境变量时给出 v2.39+ 终端沙箱网络隔离排查提示
-    const charterFile = join(env.workspaceRoot, 'DOC.md');
-    writeFileSync(charterFile, '# Doc\n', 'utf8');
-    initRelayState({
-      workspaceRoot: env.workspaceRoot,
-      projectTitle: 'Sandbox Hint Test',
-      charterFiles: ['DOC.md'],
-      stages: ['S1:第一阶段', 'S2:第二阶段'],
-      conversationId: 'conv-cli-sandbox',
-      dataDir: env.dataDir
-    });
-    const prevAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
-    const prevToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
-    delete process.env.ANTIGRAVITY_LS_ADDRESS;
-    delete process.env.ANTIGRAVITY_CSRF_TOKEN;
-    let capturedOut = '';
-    const origWrite = process.stdout.write.bind(process.stdout);
-    process.stdout.write = (chunk) => {
-      capturedOut += String(chunk);
-      return true;
-    };
-    try {
-      const code = await runRelayCli([
-        'handoff',
-        '--workspace', env.workspaceRoot,
-        '--conversation', 'conv-cli-sandbox',
-        '--data-dir', env.dataDir,
-        '--app-data-dir', env.appDataDir,
-        '--allow-dirty'
-      ]);
-      assert.equal(code, 1);
-      const parsed = JSON.parse(capturedOut);
-      assert.equal(parsed.ok, false);
-      assert.match(parsed.message || parsed.error || '', /沙箱|127\.0\.0\.1|回环|环回/);
-    } finally {
-      process.stdout.write = origWrite;
-      if (prevAddr !== undefined) process.env.ANTIGRAVITY_LS_ADDRESS = prevAddr;
-      if (prevToken !== undefined) process.env.ANTIGRAVITY_CSRF_TOKEN = prevToken;
-    }
-
-    // 4. 技能正文同步校验
+    // 3. 技能正文同步校验
     const flowSkill = readFileSync(join(ROOT_DIR, 'skills/flow-image/SKILL.md'), 'utf8');
-    const relaySkill = readFileSync(join(ROOT_DIR, 'skills/relay/SKILL.md'), 'utf8');
     assert.match(flowSkill, /Google Workspace/);
     assert.match(flowSkill, /Save Image/);
-    assert.match(relaySkill, /Conversation Forking|会话分叉/);
   } finally {
     env.cleanup();
   }

@@ -37,7 +37,7 @@ import {
 } from '../../core/blueprint.mjs';
 import { isV2Blueprint } from '../../core/blueprint-graph.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
-import { countTranscriptCompactions, getRelayBinding, getTargetNextStage, readRelayState } from '../../core/relay.mjs';
+import { countTranscriptCompactions } from '../../core/session-health.mjs';
 import { extractUserRequestPlainText, hasUserDirective } from './escape-hatch.mjs';
 import { liveSchedule } from '../../core/engineering-runtime.mjs';
 import { observeEngineeringMetrics } from '../../core/engineering-metrics.mjs';
@@ -826,21 +826,6 @@ export function resolveBoundActiveBlueprint(rootId, payload, ctx) {
   }
 }
 
-function resolveActiveSwarmRelay(rootId, payload, ctx) {
-  try {
-    if (ctx.settings.modules.quotaGuard.sessionRelay?.enabled === false) return null;
-    const binding = getRelayBinding(rootId, ctx);
-    if (!matchesWorkspace(binding, payload)) return null;
-    const rs = readRelayState(binding.statePath);
-    if (!ownsPlan(rs, binding, rootId) || !rs.enabled || rs.hardStopped || rs.mode !== 'swarm') return null;
-    const stage = getTargetNextStage(rs);
-    if (!stage || (stage.conversationId && stage.conversationId !== rootId)) return null;
-    return { path: binding.statePath, root: rs.rootConversationId, hop: rs.hopCount, id: stage.id, status: stage.status };
-  } catch {
-    return null;
-  }
-}
-
 function collectBlueprintFrontendScopes(bp) {
   const scopes = [];
   if (!bp || !Array.isArray(bp.phases)) return scopes;
@@ -1008,10 +993,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
     const stateKey = `${conversationId}::onDemandSwarmRoleTable`;
     const prev = getStateKey(stateKey, { dataDir, now });
     let activeBp = resolveBoundActiveBlueprint(rootId, payload, ctx);
-    // 接力默认模式也是 swarm，单独初始化不表示已选蜂群；只有已唤醒的会话才按接力阶段恢复。
-    const relay = !isChild && !activeBp && (prev || triggeredByCommand || treeHasActiveSwarm)
-      ? resolveActiveSwarmRelay(rootId, payload, ctx) : null;
-    const shouldInject = isChild ? treeHasActiveSwarm && activeBp : triggeredByCommand || treeHasActiveSwarm || activeBp || relay;
+    const shouldInject = isChild ? treeHasActiveSwarm && activeBp : triggeredByCommand || treeHasActiveSwarm || activeBp;
     if (shouldInject) {
       const tableText = formatSwarmRoleTableText(settings);
       const isV2 = Boolean(activeBp && isV2Blueprint(activeBp));
@@ -1041,14 +1023,14 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
             activeBp && [activeBp.workspaceRoot, activeBp.id, activeBp.paused, activeBp.status, activeBp.runtime?.generation || 1]
           ]))
         : hashText(JSON.stringify([
-            rootId, role, tableText, qg.swarmWorkflow, relay,
+            rootId, role, tableText, qg.swarmWorkflow,
             activeBp && [
               activeBp.workspaceRoot,
               activeBp.id,
               computeBlueprintHash(activeBp),
               activeBp.paused,
               activeBp.status,
-              activeBp.relay.linked,
+              activeBp.runtime?.cycle?.state || 'running',
               isV2 ? (activeBp.runtime?.generation || 1) : 1,
               isV2 ? Boolean(activeBp.runtime?.coordinatorWriteLocked) : false,
               isV2
@@ -1068,7 +1050,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
           isChild,
           agentName: hierarchy?.self?.agentName || '', schedule
         });
-        const roleLine = `- 当前角色：${role}${relay ? ` | 接力阶段：${relay.id} (${relay.status})` : ''}`;
+        const roleLine = `- 当前角色：${role}`;
         let uiHintLine = '';
         if (
           !isChild &&

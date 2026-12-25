@@ -33,9 +33,23 @@ import {
   formatTokensCompact
 } from '../core/number-format.mjs';
 
+export interface InsightsOverviewSnapshotEntry {
+  data: InsightsOverviewResponse;
+  savedAt: number;
+  stale?: boolean;
+}
+
+export interface InsightsOverviewSnapshotStore {
+  get: (key: string) => InsightsOverviewSnapshotEntry | null | undefined;
+  set: (key: string, entry: InsightsOverviewSnapshotEntry) => void;
+  markAllStale?: () => void;
+  clear?: () => void;
+}
+
 export interface InsightsOverviewViewOptions {
   callHost: InsightsHostCaller;
   defaultRange?: InsightsRange;
+  snapshotStore?: InsightsOverviewSnapshotStore;
   onNavigateConversation?: (conversationId: string) => void;
   onOpenSettings?: () => void;
 }
@@ -610,7 +624,87 @@ export function mountInsightsOverview(
   let isRefreshing = false;
   let lastError = '';
   let overviewData: InsightsOverviewResponse | null = null;
+  let lastRenderedDigest = '';
+  let hasRenderedErrorBanner = false;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function buildCurrentRequestParams(): Record<string, unknown> {
+    return {
+      range: currentRange,
+      date: selectedDate || undefined,
+      startDate: !selectedDate && startDate ? startDate : undefined,
+      endDate: !selectedDate && endDate ? endDate : undefined,
+      coverage,
+      pick: pick ? { field: pick.field, value: pick.value } : undefined,
+      workspace: selectedWorkspace || undefined,
+      query: query || undefined,
+      sort,
+      page,
+      pageSize
+    };
+  }
+
+  function buildSnapshotKey(params: Record<string, unknown>): string {
+    return JSON.stringify([
+      params.range || 'cycle',
+      params.date || '',
+      params.startDate || '',
+      params.endDate || '',
+      params.coverage || 'all',
+      params.pick && typeof params.pick === 'object'
+        ? `${(params.pick as OverviewPickFilter).field}:${(params.pick as OverviewPickFilter).value}`
+        : '',
+      params.workspace || '',
+      params.query || '',
+      params.sort || 'recent',
+      Number(params.page) || 1,
+      Number(params.pageSize) || DEFAULT_PAGE_SIZE
+    ]);
+  }
+
+  function computeOverviewRenderDigest(data: InsightsOverviewResponse | null): string {
+    if (!data) return '';
+    try {
+      const normalizedCycle = data.quotaCycle
+        ? {
+            ...data.quotaCycle,
+            endMs: data.quotaCycle.mode === 'cycle' && typeof data.quotaCycle.endMs === 'number'
+              ? Math.floor(data.quotaCycle.endMs / 60000)
+              : data.quotaCycle.endMs
+          }
+        : null;
+      return JSON.stringify({
+        updatedAt: data.updatedAt,
+        range: data.range,
+        selectedDate: data.selectedDate,
+        startDate: data.startDate,
+        endDate: data.endDate,
+        coverage: data.coverage,
+        pick: data.pick,
+        selectedWorkspace: data.selectedWorkspace,
+        query: data.query,
+        sort: data.sort,
+        page: data.page,
+        pageSize: data.pageSize,
+        totalSessions: data.totalSessions,
+        quotaCycle: normalizedCycle,
+        kpi: data.kpi,
+        dailySeries: data.dailySeries,
+        heatmapDays: data.heatmapDays,
+        topSkills: data.topSkills,
+        topTools: data.topTools,
+        topCommands: data.topCommands,
+        models: data.models,
+        composition: data.composition,
+        workspaces: data.workspaces,
+        sessions: data.sessions,
+        backfill: data.backfill,
+        pricingSummary: data.pricingSummary
+      });
+    } catch {
+      return '';
+    }
+  }
 
   clearElement(container);
 
@@ -2399,6 +2493,7 @@ export function mountInsightsOverview(
   function renderBody(): void {
     if (disposed) return;
     clearElement(bodyWrap);
+    hasRenderedErrorBanner = Boolean(lastError);
 
     if (lastError) {
       const errBanner = createEl(doc, 'div', 'tg-ov-error-banner');
@@ -2466,11 +2561,14 @@ export function mountInsightsOverview(
 
     // 4. 会话区内容渲染（持久筛选头不重建，保持搜索框焦点）
     renderSessionsSectionContent(data);
+    lastRenderedDigest = overviewData ? computeOverviewRenderDigest(overviewData) : '';
   }
 
   async function fetchOverview(opts: { forceRefresh?: boolean } = {}): Promise<void> {
     if (disposed) return;
     const seq = ++requestSeq;
+    const reqParams = buildCurrentRequestParams();
+    const snapshotKey = buildSnapshotKey(reqParams);
     const isInitial = !overviewData;
     isLoading = isInitial;
     isRefreshing = !isInitial;
@@ -2482,17 +2580,7 @@ export function mountInsightsOverview(
 
     try {
       const res = (await options.callHost('insights.overview', {
-        range: currentRange,
-        date: selectedDate || undefined,
-        startDate: !selectedDate && startDate ? startDate : undefined,
-        endDate: !selectedDate && endDate ? endDate : undefined,
-        coverage,
-        pick: pick ? { field: pick.field, value: pick.value } : undefined,
-        workspace: selectedWorkspace || undefined,
-        query: query || undefined,
-        sort,
-        page,
-        pageSize,
+        ...reqParams,
         forceRefresh: Boolean(opts.forceRefresh)
       })) as InsightsOverviewResponse | undefined;
 
@@ -2501,7 +2589,22 @@ export function mountInsightsOverview(
         throw new Error('服务端未返回有效洞察数据');
       }
 
+      const nextDigest = computeOverviewRenderDigest(res);
+      const canSkipDomRebuild = Boolean(
+        overviewData &&
+        !hasRenderedErrorBanner &&
+        nextDigest &&
+        nextDigest === lastRenderedDigest
+      );
+
       overviewData = res;
+      if (options.snapshotStore) {
+        try {
+          options.snapshotStore.set(snapshotKey, { data: res, savedAt: Date.now(), stale: false });
+        } catch {
+          // Fail-Open：忽略快照写入异常
+        }
+      }
       if (
         !selectedDate &&
         startDate &&
@@ -2523,7 +2626,9 @@ export function mountInsightsOverview(
       isRefreshing = false;
       lastError = '';
       syncToolbarControls();
-      renderBody();
+      if (!canSkipDomRebuild) {
+        renderBody();
+      }
     } catch (err: any) {
       if (disposed || seq !== requestSeq) return;
       isLoading = false;
@@ -2531,6 +2636,19 @@ export function mountInsightsOverview(
       lastError = String(err?.message || '请求异常');
       syncToolbarControls();
       renderBody();
+    }
+  }
+
+  // SWR 秒开：重开面板时如命中同参数快照，首帧直接同步渲染并后台静默校对，彻底消除白屏转圈
+  if (options.snapshotStore) {
+    try {
+      const initialKey = buildSnapshotKey(buildCurrentRequestParams());
+      const cachedEntry = options.snapshotStore.get(initialKey);
+      if (cachedEntry?.data && typeof cachedEntry.data === 'object' && cachedEntry.data.kpi) {
+        overviewData = cachedEntry.data;
+      }
+    } catch {
+      // Fail-Open：忽略快照读取异常
     }
   }
 
@@ -2562,6 +2680,8 @@ export function mountInsightsOverview(
       if (disposed) return;
       disposed = true;
       requestSeq += 1;
+      hasRenderedErrorBanner = false;
+      lastRenderedDigest = '';
       if (searchTimer !== null) {
         clearTimeout(searchTimer);
         searchTimer = null;

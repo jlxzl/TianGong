@@ -120,7 +120,7 @@ test('isSubstantiveCodePath: 精准区分业务源码/工程配置与文档/测�
   // 应排除（文档、图片、锁文件、测试文件、Artifact/Temp 目录）
   assert.equal(isSubstantiveCodePath('README.md'), false);
   assert.equal(isSubstantiveCodePath('CHANGELOG.md'), false);
-  assert.equal(isSubstantiveCodePath('skills/relay/SKILL.md'), false);
+  assert.equal(isSubstantiveCodePath('skills/handoff/SKILL.md'), false);
   assert.equal(isSubstantiveCodePath('docs/design.md'), false);
   assert.equal(isSubstantiveCodePath('package-lock.json'), false);
   assert.equal(isSubstantiveCodePath('pnpm-lock.yaml'), false);
@@ -137,7 +137,7 @@ test('isSubstantiveCodePath: 精准区分业务源码/工程配置与文档/测�
   assert.equal(isSubstantiveCodePath('C:\\Users\\demo\\.gemini\\antigravity\\brain\\abc\\scratch\\probe.mjs'), false);
   assert.equal(isSubstantiveCodePath('C:\\Users\\demo\\AppData\\Local\\Temp\\verify.mjs'), false);
   assert.equal(isSubstantiveCodePath('.tiangong/execution-board.md'), false);
-  assert.equal(isSubstantiveCodePath('.tiangong/relay-state.json'), false);
+  assert.equal(isSubstantiveCodePath('.tiangong/swarm-blueprint.json'), false);
 });
 
 test('classifyShellCommand: 准确区分日常非验证、纯构建/单测与真实入口实机运行', () => {

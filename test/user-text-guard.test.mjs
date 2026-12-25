@@ -265,13 +265,13 @@ test('SB-12 更新开发服务配置保留 UTF-8 BOM 与 CRLF', (t) => {
   assert.deepEqual(JSON.parse(updated.slice(1)).groups.demo, ['web']);
 });
 
-test('SB-12 仓库迁移不按替换字符重写非 UTF-8 接力状态', (t) => {
+test('SB-12 仓库迁移不按替换字符重写非 UTF-8 蓝图状态', (t) => {
   const { root, opts } = setup(t);
   mkdirSync(join(root, '.claude'));
   const bytes = gbk('{"boardFile":".claude/execution-board.md","说明":"原文"}');
-  writeFileSync(join(root, '.claude', 'relay-state.json'), bytes);
+  writeFileSync(join(root, '.claude', 'swarm-blueprint.json'), bytes);
   migrateRepoTiangongFiles(root, opts);
-  assert.deepEqual(readFileSync(join(root, '.tiangong', 'relay-state.json')), bytes);
+  assert.deepEqual(readFileSync(join(root, '.tiangong', 'swarm-blueprint.json')), bytes);
 });
 
 test('SB-12 迁移已有悬空链接或链接到相同内容时都不替换链接、不删除迁移源', (t) => {

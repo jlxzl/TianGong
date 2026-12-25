@@ -346,8 +346,8 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
   assert.ok(DEPLOY_FILES.includes('skills/flow-image/SKILL.md'), 'DEPLOY_FILES 必须包含 skills/flow-image/SKILL.md');
   assert.match(ps1.toString('utf8'), /skills\\flow-image\\SKILL\.md/, 'scripts/install.ps1 必须部署 skills\\flow-image\\SKILL.md');
 
-  // pause / resume / relay 三技能及 dist/relay-cli.mjs 编码、脱敏、打包与安装脚本一致性门禁
-  for (const skillName of ['pause', 'resume', 'relay']) {
+  // pause / resume 双技能编码、脱敏、打包与安装脚本一致性门禁
+  for (const skillName of ['pause', 'resume']) {
     const relPath = `skills/${skillName}/SKILL.md`;
     const buf = readFileSync(relPath);
     assert.notDeepEqual([...buf.subarray(0, 3)], [0xef, 0xbb, 0xbf], `${relPath} 不能带 UTF-8 BOM`);
@@ -357,8 +357,6 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
     assert.ok(DEPLOY_FILES.includes(relPath), `DEPLOY_FILES 必须包含 ${relPath}`);
     assert.ok(ps1.toString('utf8').includes(`skills\\${skillName}\\SKILL.md`), `scripts/install.ps1 必须部署 skills\\${skillName}\\SKILL.md`);
   }
-  assert.ok(DEPLOY_FILES.includes('dist/relay-cli.mjs'), 'DEPLOY_FILES 必须包含 dist/relay-cli.mjs');
-  assert.match(ps1.toString('utf8'), /dist\\relay-cli\.mjs/, 'scripts/install.ps1 必须部署 dist\\relay-cli.mjs');
 
   // ui-craft 技能、术语表及 dist/ui-audit-cli.mjs 编码、脱敏、打包与安装脚本一致性门禁
   for (const relPath of ['skills/ui-craft/SKILL.md', 'skills/ui-craft/references/lexicon.md']) {

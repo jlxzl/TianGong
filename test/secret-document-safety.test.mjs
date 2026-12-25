@@ -9,7 +9,6 @@ import { applyInboxProposalDecision } from '../src/core/evolution-engine.mjs';
 import { scanDirectorySecrets, redactDirectorySecrets } from '../src/core/secret-scan.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { updateBlueprint } from '../src/core/blueprint.mjs';
-import { updateRelayState } from '../src/core/relay.mjs';
 import { createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
 import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
 
@@ -75,7 +74,7 @@ test('共享记忆有无法理解的条目时不在批准其他提案时静默�
 });
 
 for (const [name, update, key] of [
-  ['swarm-blueprint.json', updateBlueprint, 'blueprint'], ['relay-state.json', updateRelayState, 'state']
+  ['swarm-blueprint.json', updateBlueprint, 'blueprint']
 ]) {
   test(name + ' 锁内拒绝有损 JSON，不能先改写再提示', (t) => {
     const ctx = setup(t);

@@ -40,7 +40,6 @@ import { DEFAULT_SETTINGS, cloneDefaults, saveSettings } from '../src/core/setti
 import { readEvents } from '../src/core/events.mjs';
 import { getPendingSignalsPath } from '../src/core/friction-log.mjs';
 import { advanceBlueprintStage, initBlueprint } from '../src/core/blueprint.mjs';
-import { initRelayState } from '../src/core/relay.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { handlePreInvocation } from '../src/modules/quota-guard/pre-invocation.mjs';
@@ -640,34 +639,6 @@ test('临时静默 1h: 激活/过期/取消/损坏容错、放行质量门禁并
       lastUserInput: '完成'
     }, { ...env, now });
     assert.deepEqual(silentStopLive, {});
-
-    // 9. Gate 3 接力红线硬闸在静默期内仍严格拦截
-    const convRelay = 'conv-s-relay';
-    const relayWs = join(env.root, 'ws-relay');
-    mkdirSync(relayWs, { recursive: true });
-    initRelayState({
-      workspaceRoot: relayWs,
-      conversationId: convRelay,
-      mode: 'single',
-      stages: [
-        { id: 'S1', title: '阶段一', status: 'completed' },
-        { id: 'S2', title: '阶段二', status: 'pending' },
-        { id: 'S3', title: '阶段三', status: 'pending' }
-      ],
-      dataDir: env.dataDir,
-      now
-    });
-    env.setConvGen(convRelay, { modelName: 'gemini-4-neon-xhigh', ctxTokens: 320_000, lastRequestMs: now });
-    const relayStop = dispatchHookEvent('Stop', {
-      conversationId: convRelay,
-      workspaceRoot: relayWs,
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      executionNum: 0,
-      lastUserInput: '结束'
-    }, { ...env, now });
-    assert.equal(relayStop.decision, 'continue');
-    assert.ok(relayStop.reason.includes('换棒'));
 
     // 核对全部 silent_skip 事件与保留的 rule 名
     const skipEvents = readEvents({ dataDir: env.dataDir, action: 'silent_skip', limit: 50 });

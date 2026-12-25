@@ -123,7 +123,7 @@ const GUARD_STATE_EXPIRES_AT = new WeakMap();
 const USER_INPUT_TAIL_SCAN_BYTES = 2 * 1024 * 1024;
 const MAX_SYNC_FALLBACK_SCAN_BYTES = 4 * 1024 * 1024;
 import { hasEscapeHatch } from '../modules/quota-guard/escape-hatch.mjs';
-const ESCAPE_HATCH_SCAN_RE = /(?<![a-z0-9_-])(#skip-plan-drift|#skip-review|#skip-verify|#skip-ui-craft|#skip-3d|#skip-hygiene|#skip-plan|#skip-relay|#continue|#allow-3p|#force)(?![a-z0-9_-])/gi;
+const ESCAPE_HATCH_SCAN_RE = /(?<![a-z0-9_-])(#skip-plan-drift|#skip-review|#skip-verify|#skip-ui-craft|#skip-3d|#skip-hygiene|#skip-plan|#skip-cycle|#continue|#allow-3p|#force)(?![a-z0-9_-])/gi;
 
 const DB_STEP_TYPE_MAP = new Map([
   [14, 'USER_INPUT'],

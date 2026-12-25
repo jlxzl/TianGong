@@ -55,11 +55,26 @@ export function createBlueprintFixtureEnv() {
       db.close();
     },
     setQuota({ fiveHourPct = 80, weeklyPct = 80, now = Date.now() }) {
-      writeFileSync(join(dataDir, 'quota-samples.json'), JSON.stringify({
-        updatedAt: now,
-        fiveHour: { remainingPct: fiveHourPct, ts: now, resetTimeMs: now + 3600_000 },
-        weekly: { remainingPct: weeklyPct, ts: now, resetTimeMs: now + 86400_000 }
-      }), 'utf8');
+      const items = [];
+      if (fiveHourPct !== null) {
+        items.push({
+          id: 'test::gemini-5h',
+          active: true,
+          lastAt: now - 60_000,
+          resetTimeMs: now + 3600_000,
+          checkpoints: [{ atMs: now - 60_000, fraction: fiveHourPct / 100 }]
+        });
+      }
+      if (weeklyPct !== null) {
+        items.push({
+          id: 'test::gemini-weekly',
+          active: true,
+          lastAt: now - 60_000,
+          resetTimeMs: now + 86400_000,
+          checkpoints: [{ atMs: now - 60_000, fraction: weeklyPct / 100 }]
+        });
+      }
+      writeFileSync(join(dataDir, 'quota-samples.json'), JSON.stringify(items), 'utf8');
     },
     writeTranscript(convId, entries) {
       const dir = join(appDataDir, 'brain', convId, '.system_generated', 'logs');

@@ -25,7 +25,11 @@ import type {
   SilentModeState,
   ToolSortMode
 } from './insights-types';
-import { mountInsightsOverview, type InsightsOverviewViewHandle } from './insights-overview';
+import {
+  mountInsightsOverview,
+  type InsightsOverviewSnapshotStore,
+  type InsightsOverviewViewHandle
+} from './insights-overview';
 import { mountSessionSearchView } from './session-search-view';
 import { mountEvolutionView, type EvolutionViewController } from './evolution-view';
 import {
@@ -58,6 +62,10 @@ export interface MountTianGongPanelOptions {
   initialTab?: string;
   initialTheme?: 'light' | 'dark';
   initialHostHideEmail?: boolean;
+  initialDefaultOverviewRange?: InsightsRange;
+  overviewSnapshotStore?: InsightsOverviewSnapshotStore;
+  onDefaultOverviewRangeChange?: (range: InsightsRange) => void;
+  onQuotaAccountChange?: (accountEmail: string) => void;
   onUpdateStateChange?: (updateState: any) => void;
   onOpenReleaseNotes?: (opts?: OpenReleaseNotesOptions) => Promise<void> | void;
   onNavigateConversation?: (conversationId: string) => void;
@@ -385,7 +393,7 @@ interface CapabilitiesSnapshot {
       legacy: number; beforeStart: number; silent: number; unverified: number;
       unsignedCommit: number; unsignedStop: number; missingAnchor: number; beforeTracking: number;
       mismatched: number; duplicate: number; writeFailures: number;
-      groups: { main: number; child: number; relay: number; evolution: number; missing: number };
+      groups: { main: number; child: number; evolution: number; missing: number };
     };
     interceptedCommit: number;
     interceptedStop: number;
@@ -484,7 +492,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.12.0';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.13.0';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -516,10 +524,13 @@ const RULE_LABELS: Record<string, string> = {
   block_blueprint_scope_conflict: '写范围与资源冲突拦截',
   stop_blueprint_incomplete: '蓝图多阶段闭环兜底',
   swarm_plan_drift_remind: 'Swarm 蜂巢计划漂移提醒',
-  relay_should_handoff: '阶段接力换棒提醒',
-  relay_block_next_phase_in_old_session: '老会话越线开下阶段拦截',
-  relay_stop_require_handoff: '阶段接力防忘拉兜底',
-  relay_session_spawned: '阶段接力拉起新会话',
+  cycle_should_yield: '自动换脑退场提醒',
+  cycle_block_next_phase_in_old_session: '老会话越线开下阶段拦截',
+  cycle_stop_require_yield: '自动换脑退场防忘兜底',
+  session_context_health_remind: '会话上下文健康提醒',
+  blueprint_session_cycled: 'Sidecar 自动换脑拉起新会话',
+  blueprint_cycle_hard_stopped: '自动换脑无进展硬停',
+  blueprint_cycle_paused_low_quota: '低配额暂停自动换脑',
   safety_fence_fs: '事中安全围栏 · 越界删除',
   safety_fence_secret: '事中安全围栏 · 凭据保护',
   safety_fence_sql: '事中安全围栏 · SQL 防毁',
@@ -710,7 +721,7 @@ let evolutionView: EvolutionViewController | null = null;
 let lastEvolutionSummary: EvolutionSummaryPayload | null = null;
 let pendingEvolutionRefresh = false;
 let evolutionHasLoaded = false;
-let lastSyncedOverviewRange: InsightsRange | null = null;
+let lastSyncedOverviewRange: InsightsRange | null = options.initialDefaultOverviewRange || null;
 let insightsPendingRefresh = false;
 let sessionSearchHasLoaded = false;
 let sessionSearchPendingRefresh = false;
@@ -1249,6 +1260,13 @@ function renderQuota(quota: QuotaSnapshot | null) {
   container.textContent = '';
 
   activeQuotaAccountEmail = typeof quota?.accountEmail === 'string' ? quota.accountEmail.trim() : '';
+  if (activeQuotaAccountEmail && typeof options.onQuotaAccountChange === 'function') {
+    try {
+      options.onQuotaAccountChange(activeQuotaAccountEmail);
+    } catch {
+      // Fail-Open：忽略宿主账号记录回调异常
+    }
+  }
 
   if (quota?.byok?.active) {
     const byokChip = document.createElement('span');
@@ -1617,6 +1635,7 @@ function ensureInsightsMounted() {
   insightsView = mountInsightsOverview(mountEl, {
     callHost: wrappedCallHost,
     defaultRange: lastSyncedOverviewRange || 'cycle',
+    snapshotStore: options.overviewSnapshotStore,
     onNavigateConversation: options.onNavigateConversation,
     onOpenSettings: openInsightsSettingsSection
   });
@@ -2278,6 +2297,13 @@ function syncInsightsRangeFromSettings(settings: any) {
   const nextRange = sanitizeOverviewRange(settings?.modules?.insights?.defaultOverviewRange);
   const prevRange = lastSyncedOverviewRange;
   lastSyncedOverviewRange = nextRange;
+  if (typeof options.onDefaultOverviewRangeChange === 'function') {
+    try {
+      options.onDefaultOverviewRangeChange(nextRange);
+    } catch {
+      // Fail-Open：忽略宿主默认周期记录回调异常
+    }
+  }
   if (insightsView && prevRange !== nextRange && !(prevRange === null && nextRange === 'cycle')) {
     insightsView.setDefaultRange(nextRange);
   }
@@ -2425,13 +2451,13 @@ function renderSettings(settings: any) {
     ($('escalation-limit') as HTMLInputElement).value = String(qg.swarmWorkflow.escalationRetryLimit);
     ($('plan-drift-min') as HTMLInputElement).value = String(qg.swarmWorkflow.planDriftMinMissingWorkers ?? 2);
 
-    const sr = qg.sessionRelay || {};
-    ($('relay-enabled') as HTMLInputElement).checked = sr.enabled !== false;
-    ($('relay-ctx-k') as HTMLInputElement).value = String(Math.round((sr.ctxThresholdTokens ?? 300000) / 1000));
-    ($('relay-final-ctx-k') as HTMLInputElement).value = String(Math.round((sr.finalItemMaxCtxTokens ?? 380000) / 1000));
-    ($('relay-max-compactions') as HTMLInputElement).value = String(sr.maxCompactions ?? 1);
-    ($('relay-max-workers') as HTMLInputElement).value = String(sr.maxWorkers ?? 35);
-    ($('relay-max-hops') as HTMLInputElement).value = String(sr.maxHops ?? 10);
+    const sc = qg.sessionCycle || {};
+    ($('cycle-enabled') as HTMLInputElement).checked = sc.enabled !== false;
+    ($('cycle-ctx-k') as HTMLInputElement).value = String(Math.round((sc.ctxThresholdTokens ?? 300000) / 1000));
+    ($('cycle-final-ctx-k') as HTMLInputElement).value = String(Math.round((sc.finalItemMaxCtxTokens ?? 380000) / 1000));
+    ($('cycle-max-compactions') as HTMLInputElement).value = String(sc.maxCompactions ?? 1);
+    ($('cycle-max-workers') as HTMLInputElement).value = String(sc.maxWorkers ?? 35);
+    ($('cycle-max-cycles') as HTMLInputElement).value = String(sc.maxCycles ?? 12);
 
     const au = settings.autoUpdate || {};
     ($('auto-check-start') as HTMLInputElement).checked = au.autoCheckOnStart !== false;
@@ -2659,11 +2685,11 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
       ['daily-review-min-lines', qg.dailyReview?.minChangedLines ?? 60],
       ['daily-review-max-intercepts', qg.dailyReview?.maxInterceptsPerBatch ?? 2],
       ['repo-hygiene-max-intercepts', sanitizeRepoHygieneMaxIntercepts(qg.repoHygiene?.maxInterceptsPerBatch)],
-      ['relay-ctx-k', Math.round((qg.sessionRelay?.ctxThresholdTokens ?? 300000) / 1000)],
-      ['relay-final-ctx-k', Math.round((qg.sessionRelay?.finalItemMaxCtxTokens ?? 380000) / 1000)],
-      ['relay-max-compactions', qg.sessionRelay?.maxCompactions ?? 1],
-      ['relay-max-workers', qg.sessionRelay?.maxWorkers ?? 35],
-      ['relay-max-hops', qg.sessionRelay?.maxHops ?? 10],
+      ['cycle-ctx-k', Math.round((qg.sessionCycle?.ctxThresholdTokens ?? 300000) / 1000)],
+      ['cycle-final-ctx-k', Math.round((qg.sessionCycle?.finalItemMaxCtxTokens ?? 380000) / 1000)],
+      ['cycle-max-compactions', qg.sessionCycle?.maxCompactions ?? 1],
+      ['cycle-max-workers', qg.sessionCycle?.maxWorkers ?? 35],
+      ['cycle-max-cycles', qg.sessionCycle?.maxCycles ?? 12],
       ['safety-fence-max-ask', qg.safetyFence?.maxForceAskPerTurn ?? 1],
       ['evo-recall-max-chars', qg.evolution?.memoryRecallMaxChars ?? 1200],
       ['evo-recall-max-turn', qg.evolution?.memoryRecallMaxPerTurn ?? 2],
@@ -2836,18 +2862,19 @@ function collectPatchFromForm() {
             return raw === '' ? fallback : sanitizeRepoHygieneMaxIntercepts(raw);
           })()
         },
-        sessionRelay: {
-          enabled: checked('relay-enabled'),
+        sessionCycle: {
+          enabled: checked('cycle-enabled'),
           ctxThresholdTokens: Math.round(
-            num('relay-ctx-k', Math.round((curQg?.sessionRelay?.ctxThresholdTokens ?? 300000) / 1000)) * 1000
+            num('cycle-ctx-k', Math.round((curQg?.sessionCycle?.ctxThresholdTokens ?? 300000) / 1000)) * 1000
           ),
           finalItemMaxCtxTokens: Math.round(
-            num('relay-final-ctx-k', Math.round((curQg?.sessionRelay?.finalItemMaxCtxTokens ?? 380000) / 1000)) * 1000
+            num('cycle-final-ctx-k', Math.round((curQg?.sessionCycle?.finalItemMaxCtxTokens ?? 380000) / 1000)) * 1000
           ),
-          maxCompactions: num('relay-max-compactions', curQg?.sessionRelay?.maxCompactions ?? 1),
-          maxWorkers: num('relay-max-workers', curQg?.sessionRelay?.maxWorkers ?? 35),
-          maxHops: num('relay-max-hops', curQg?.sessionRelay?.maxHops ?? 10),
-          confirmRunningTimeoutSec: curQg?.sessionRelay?.confirmRunningTimeoutSec ?? 15
+          maxCompactions: num('cycle-max-compactions', curQg?.sessionCycle?.maxCompactions ?? 1),
+          maxWorkers: num('cycle-max-workers', curQg?.sessionCycle?.maxWorkers ?? 35),
+          maxCycles: num('cycle-max-cycles', curQg?.sessionCycle?.maxCycles ?? 12),
+          maxStagnantCycles: curQg?.sessionCycle?.maxStagnantCycles ?? 2,
+          spawnCooldownSec: curQg?.sessionCycle?.spawnCooldownSec ?? 30
         },
         evolution: {
           enabled: checkedOr('evo-enabled', curQg?.evolution?.enabled !== false),
@@ -5065,7 +5092,7 @@ function renderCapabilities(cap: CapabilitiesSnapshot, opts: { preserveDirty?: b
       if (r.unsignedCommit || r.unsignedStop) text.push(`无批次标识的明细：提交 ${r.unsignedCommit}、收尾 ${r.unsignedStop}`);
       if (r.silent) text.push(`静默探测 ${r.silent} 次不计`);
       const g = r.groups;
-      if (r.matched && g) text.push(`核实批次：主会话 ${g.main}、子会话 ${g.child}、接力 ${g.relay}、提炼 ${g.evolution}、轨迹不足 ${g.missing}`);
+      if (r.matched && g) text.push(`核实批次：主会话 ${g.main}、子会话 ${g.child}、提炼 ${g.evolution}、轨迹不足 ${g.missing}`);
     }
     drSummaryEl.textContent = text.join(' · ');
   }

@@ -337,15 +337,15 @@ test('W1R2-28 .git/info/exclude 写不进：迁移记录如实标出该文件当
 test('W1R2-28 没再打开该仓库时，面板读取迁移状态前同样补写待补的排除；项目 CLAUDE.md 引用文件写不进排除时如实返回', () => {
   const base = makeTempDir('tg-mig-exclude-panel-');
   const root = join(base, 'repo');
-  initCommittedRepo(root, '.claude/relay-state.json\n');
+  initCommittedRepo(root, '.claude/swarm-blueprint.json\n');
   mkdirSync(join(root, '.claude'), { recursive: true });
-  writeFileSync(join(root, '.claude', 'relay-state.json'), '{"boardFile":".claude/execution-board.md"}\n', 'utf8');
+  writeFileSync(join(root, '.claude', 'swarm-blueprint.json'), '{"boardFile":".claude/execution-board.md"}\n', 'utf8');
   const home = join(base, 'home');
   const exclude = join(root, '.git', 'info', 'exclude');
   const throwFor = (fn) => (/^(appendFileSync|writeFileSync|openSync)$/.test(fn) ? simulated('EPERM') : null);
   let spy = spyFsPaths([exclude], { throwFor });
   try {
-    assert.deepEqual(migrateRepoTiangongFiles(root, { tiangongHome: home }).excludePending, ['.tiangong/relay-state.json']);
+    assert.deepEqual(migrateRepoTiangongFiles(root, { tiangongHome: home }).excludePending, ['.tiangong/swarm-blueprint.json']);
   } finally {
     spy.restore();
   }

@@ -24,11 +24,13 @@ import {
   migrateBlueprint,
   readBlueprint,
   setBlueprintPaused,
-  validateBlueprint
+  validateBlueprint,
+  yieldBlueprintSession
 } from '../src/core/blueprint.mjs';
 import { captureScopedBlueprintSnapshot } from '../src/core/blueprint-snapshot.mjs';
 import { checkSliceDelivery, collectBlueprintReceipts, evaluateBlueprintEvidence } from '../src/core/blueprint-evidence.mjs';
-import { buildRelayPrompt, executeRelayHandoff, readRelayState, reconcileRelayOwnership } from '../src/core/relay.mjs';
+import { buildFreshSessionPrompt, runBlueprintSupervisorTick } from '../src/core/blueprint-supervisor.mjs';
+import { createAntigravitySessionDriver } from '../src/core/host-session-driver.mjs';
 import { readSessionFleet } from '../src/core/fleet-view.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { runBlueprintCli } from '../src/cli/blueprint-cli.mjs';
@@ -1014,7 +1016,7 @@ test('v1 -> v3 安全迁移、不安全点拒绝、未知未来版本 Fail-Close
   assert.deepEqual(mOk.blueprint.phases[0].stages.build.waves[1].slices[0].dependsOn, ['S1']);
 });
 
-test('跨根接力可恢复工作集移交、代际递增保写锁、子成员按需注入瘦身与多活跃阶段编队视图', async (t) => {
+test('停旧启新自动换脑、租约轮换保写锁、子成员按需注入瘦身与多活跃阶段编队视图', async (t) => {
   const env = createV2Env();
   t.after(env.cleanup);
   const now = 1_796_250_000_000;
@@ -1024,7 +1026,6 @@ test('跨根接力可恢复工作集移交、代际递增保写锁、子成员�
 
   const initRes = initBlueprint(makeKABSCDEBlueprint(), { workspaceRoot: env.workspaceRoot, conversationId: 'root-r1', dataDir: env.dataDir, now });
   assert.equal(initRes.ok, true);
-  assert.equal(initRes.relayLinked, true);
 
   // 1) 子成员 Channel A 按需注入极简边界（不含完整角色配置表与协调者 CLI）
   const childInject = dispatchHookEvent('PreInvocation', {
@@ -1039,7 +1040,6 @@ test('跨根接力可恢复工作集移交、代际递增保写锁、子成员�
   assert.equal(childText.includes('dist/blueprint-cli.mjs'), false);
 
   // 2) 多活跃阶段编队视图（Fleet）暴露 activePhaseIds、scheduleSummary 与 coordinatorWriteLocked
-  // 先通过 PreToolUse 派发 K 与 S 激活写锁与双阶段活跃
   assert.equal(dispatchHookEvent('PreToolUse', {
     conversationId: 'root-r1',
     workspacePaths: [env.workspaceRoot],
@@ -1058,65 +1058,78 @@ test('跨根接力可恢复工作集移交、代际递增保写锁、子成员�
   assert.deepEqual(fleet.blueprint.activePhaseIds, ['P1', 'P2']);
   assert.equal(fleet.blueprint.scheduleSummary.inProgress.length, 2);
 
-  // 3) 存在在途切片 K/S 时，接力边界关闭（BLUEPRINT_IN_PROGRESS）；结清全部在途并产出一个已冻结契约后，边界打开并完成跨根接力
-  const mockFetch = async (url) => {
-    if (url.endsWith('/CreateConversation')) {
-      return { ok: true, status: 200, text: async () => JSON.stringify({ conversation: { id: 'root-r2', state: { runState: 'RUN_STATE_RUNNING' } } }) };
-    }
-    return { ok: true, status: 200, text: async () => JSON.stringify({ conversation: { id: 'root-r2', state: { runState: 'RUN_STATE_RUNNING' } } }) };
-  };
-  const blockedHandoff = await executeRelayHandoff({
+  // 3) 存在在途切片 K/S 时，yield 拒退（BLUEPRINT_IN_PROGRESS）；交回待审后可 yield 退场，再由 Sidecar 停旧启新拉起 root-r2
+  const blockedYield = yieldBlueprintSession({
     workspaceRoot: env.workspaceRoot,
     conversationId: 'root-r1',
-    lsAddress: '127.0.0.1:49999',
-    csrfToken: 'tok',
     dataDir: env.dataDir,
     appDataDir: env.appDataDir,
-    now: now + 40,
-    fetchImpl: mockFetch,
-    sleepImpl: async () => {}
+    now: now + 40
   });
-  assert.equal(blockedHandoff.ok, false);
-  assert.equal(blockedHandoff.code, 'BLUEPRINT_IN_PROGRESS');
+  assert.equal(blockedYield.ok, false);
+  assert.equal(blockedYield.code, 'BLUEPRINT_IN_PROGRESS');
 
-  env.addConv('eng-other-conv', { agentName: 'eng-other', parentId: 'root-r1', killed:1 });
-  // K/S 交回待审而未通过：可移交，不能借此解锁任意依赖。
-  for (const sliceId of ['K','S']) {
-    const back = advanceBlueprintStage({...env, conversationId:'root-r1', sliceId, status:'in_review', now:now+50});
+  env.addConv('eng-other-conv', { agentName: 'eng-other', parentId: 'root-r1', killed: 1 });
+  for (const sliceId of ['K', 'S']) {
+    const back = advanceBlueprintStage({ ...env, conversationId: 'root-r1', sliceId, status: 'in_review', now: now + 50 });
     assert.ok(back.ok, back.message);
   }
-  const relayState = readRelayState(join(env.workspaceRoot, '.tiangong', 'relay-state.json'));
-  const promptText = buildRelayPrompt(relayState, { targetStage: relayState.stages[0], appDataDir: env.appDataDir });
+  const promptText = buildFreshSessionPrompt(readBlueprint(initRes.blueprintPath));
   assert.match(promptText, /可恢复工作集/);
   assert.match(promptText, /待.*复核|待审/);
   assert.doesNotMatch(promptText, /K@deadbeef/);
 
-  const okHandoff = await executeRelayHandoff({
+  const okYield = yieldBlueprintSession({
     workspaceRoot: env.workspaceRoot,
     conversationId: 'root-r1',
-    lsAddress: '127.0.0.1:49999',
-    csrfToken: 'tok',
+    reason: 'watermark',
     dataDir: env.dataDir,
     appDataDir: env.appDataDir,
-    now: now + 60,
-    fetchImpl: mockFetch,
-    sleepImpl: async () => {}
+    now: now + 60
   });
-  assert.equal(okHandoff.code,'HANDOFF_PENDING',okHandoff.message);
-  for (const conversationId of ['root-r1','root-r2']) {
-    const pending = dispatchHookEvent('PreToolUse', {conversationId,workspacePaths:[env.workspaceRoot],lastUserInput:'#skip-plan',
-      toolCall:{name:'run_command',args:{CommandLine:'git commit -m bad'}}}, {...env,now:now+60});
-    assert.equal(pending.decision,'deny');
-  }
-  assert.equal(readBlueprint(initRes.blueprintPath).activeConversationId,'root-r1');
-  assert.equal(reconcileRelayOwnership({ conversationId:'root-r2',workspacePaths:[env.workspaceRoot] }, {...env, now:now+61}, {acknowledge:true}).role,'active');
-  assert.equal(okHandoff.conversationId, 'root-r2');
+  assert.equal(okYield.ok, true, okYield.message);
+  assert.equal(readBlueprint(initRes.blueprintPath).activeConversationId, '');
+  assert.equal(readBlueprint(initRes.blueprintPath).runtime.cycle.state, 'awaiting_fresh_session');
 
-  const bpAfterRelay = readBlueprint(initRes.blueprintPath);
-  assert.equal(bpAfterRelay.activeConversationId, 'root-r2');
-  assert.equal(bpAfterRelay.runtime.generation, 2);
-  assert.deepEqual(bpAfterRelay.runtime.previousRoots, ['root-r1']);
-  assert.equal(bpAfterRelay.runtime.coordinatorWriteLocked, true);
+  // awaiting_fresh_session 期间，旧根被极简租约守卫拦截，不得继续派工或改码
+  const blockedWhileWaiting = dispatchHookEvent('PreToolUse', {
+    conversationId: 'root-r1',
+    workspacePaths: [env.workspaceRoot],
+    lastUserInput: '#skip-plan',
+    toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m bad' } }
+  }, { ...env, now: now + 61 });
+  assert.equal(blockedWhileWaiting.decision, 'deny');
+
+  // Sidecar 停旧启新：核验 root-r1 已 idle 且无活跃子会话后自动拉起 root-r2 并绑定新租约
+  const mockFetch = async (url) => {
+    if (url.endsWith('/ListConversations')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ conversations: [] }) };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ conversation: { id: 'root-r2' } }) };
+  };
+  const driver = createAntigravitySessionDriver({
+    lsAddress: '127.0.0.1:49999',
+    csrfToken: 'tok',
+    fetchImpl: mockFetch,
+    appDataDir: env.appDataDir,
+    dataDir: env.dataDir
+  });
+  const tickRes = await runBlueprintSupervisorTick({
+    dataDir: env.dataDir,
+    appDataDir: env.appDataDir,
+    driver,
+    now: now + 65
+  });
+  assert.equal(tickRes.spawned.length, 1);
+  assert.equal(tickRes.spawned[0].newConversationId, 'root-r2');
+
+  const bpAfterCycle = readBlueprint(initRes.blueprintPath);
+  assert.equal(bpAfterCycle.activeConversationId, 'root-r2');
+  assert.equal(bpAfterCycle.runtime.generation, 2);
+  assert.deepEqual(bpAfterCycle.runtime.previousRoots, ['root-r1']);
+  assert.equal(bpAfterCycle.runtime.coordinatorWriteLocked, true);
+  assert.equal(bpAfterCycle.runtime.cycle.state, 'running');
+  assert.equal(bpAfterCycle.runtime.cycle.cycleCount, 1);
 
   // 旧根 root-r1 丧失派工权且仍受主规划写锁限制，新根 root-r2 继承写锁
   const oldRootDispatch = dispatchHookEvent('PreToolUse', {
@@ -1133,16 +1146,6 @@ test('跨根接力可恢复工作集移交、代际递增保写锁、子成员�
   }, { ...env, now: now + 75 });
   assert.equal(oldRootEdit.decision, 'deny');
   assert.match(oldRootEdit.reason, /旧会话不得|主规划者代码写锁/);
-  const stop = () => dispatchHookEvent('Stop', {conversationId:'root-r1',workspacePaths:[env.workspaceRoot],terminationReason:'NO_TOOL_CALL'}, {...env, now:now+3000});
-  env.addConv('eng-k-old', {agentName:'eng-k',parentId:'root-r1',killed:1});
-  assert.deepEqual(stop(), {}, '旧根交棒后不因缺名称匹配的 reviewer 再次唤醒');
-  env.writeTranscript('root-r1', [
-    {type:'PLANNER_RESPONSE', created_at:new Date(now+1000).toISOString(), tool_calls:[{name:'edit_file',args:{Path:join(env.workspaceRoot,'src/contract.js')}}]},
-    {type:'GENERIC',status:'DONE',created_at:new Date(now+2000).toISOString(),content:'Edited src/contract.js'}
-  ]);
-  assert.deepEqual(stop(), {});
-  assert.equal(readBlueprint(initRes.blueprintPath).runtime.sliceEvidence.K.invalidated,true);
-  assert.deepEqual(stop(), {}, '迟到写入重复事件不重派');
 
   env.addConv('root-r2');
   const newRootEdit = dispatchHookEvent('PreToolUse', {
@@ -1414,8 +1417,13 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
   const acceptK2 = advanceBlueprintStage({ workspaceRoot: env.workspaceRoot, conversationId: 'root-e2e', sliceId: 'K', status: 'accepted', dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 8700 });
   assert.equal(acceptK2.ok, true, acceptK2.message);
 
-  // 4) 跨根接力到 root-e2e-2，并在新根上完成 P1 的 review -> verify -> land（验证 v2bp:: 证据键跨根延续 + freeze 切片基线不死锁 + monitor/narrator/idle browser 豁免）
-  const mockFetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ conversation: { id: 'root-e2e-2', state: { runState: 'RUN_STATE_RUNNING' } } }) });
+  // 4) 停旧启新换脑到 root-e2e-2，并在新根上完成 P1 的 review -> verify -> land（验证 v2bp:: 证据键跨轮延续 + freeze 切片基线不死锁 + monitor/narrator/idle browser 豁免）
+  const mockFetch = async (url) => {
+    if (url.endsWith('/ListConversations')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({ conversations: [] }) };
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify({ conversation: { id: 'root-e2e-2' } }) };
+  };
   // 先退役原业务成员，保留 monitor/narrator/idle browser
   for (const [cid, name] of [['conv-eng-k', 'eng-k'], ['conv-rev-1', 'reviewer-1'], ['conv-recheck-1', 'recheck-1'], ['conv-rev-2', 'reviewer-2'], ['conv-recheck-2', 'recheck-2'], ['conv-final-1', 'final-1']]) {
     env.addConv(cid, { agentName: name, parentId: 'root-e2e', killed: 1, status: 'CASCADE_RUN_STATUS_IDLE' });
@@ -1425,12 +1433,19 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
   env.addConv('conv-nar', { agentName: 'narrator', parentId: 'root-e2e', killed: 0, status: 'CASCADE_RUN_STATUS_IDLE' });
   env.writeTranscript('conv-nar', [{ type: 'PLANNER_RESPONSE', model: 'gemini-4-hydrogen-low', created_at: new Date(now + 1000).toISOString(), tool_calls: [] }]);
 
-  const handoff = await executeRelayHandoff({
-    workspaceRoot: env.workspaceRoot, conversationId: 'root-e2e', lsAddress: '127.0.0.1:49999', csrfToken: 'tok',
-    allowDirty: true, dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 9000, fetchImpl: mockFetch, sleepImpl: async () => {}
+  const yieldRes = yieldBlueprintSession({
+    workspaceRoot: env.workspaceRoot, conversationId: 'root-e2e', reason: 'watermark',
+    dataDir: env.dataDir, appDataDir: env.appDataDir, now: now + 9000
   });
-  assert.equal(handoff.code,'HANDOFF_PENDING',handoff.message);
-  assert.equal(reconcileRelayOwnership({conversationId:'root-e2e-2',workspacePaths:[env.workspaceRoot]}, {...env,now:now+9050}, {acknowledge:true}).role, 'active');
+  assert.equal(yieldRes.ok, true, yieldRes.message);
+  const supDriver = createAntigravitySessionDriver({
+    lsAddress: '127.0.0.1:49999', csrfToken: 'tok', fetchImpl: mockFetch, appDataDir: env.appDataDir, dataDir: env.dataDir
+  });
+  const supTick = await runBlueprintSupervisorTick({
+    dataDir: env.dataDir, appDataDir: env.appDataDir, driver: supDriver, now: now + 9050
+  });
+  assert.equal(supTick.spawned.length, 1);
+  assert.equal(supTick.spawned[0].newConversationId, 'root-e2e-2');
   env.addConv('root-e2e-2');
   const root2Entries = [
     { type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-xhigh', created_at: new Date(now + 9500).toISOString(), tool_calls: [] }
