@@ -92,7 +92,7 @@ const BATCH_EDIT_TOOLS = new Set([
 ]);
 
 const EXCLUDED_REVIEW_SUBAGENT_TYPES = new Set(['browser', 'image-generator', 'image_generator']);
-const REVIEW_ROLE_RE = /(?:review(?:er)?|audit(?:or)?|bugbot|security[-_\s]?review|code[-_\s]?review|diff[-_\s]?review|审查|盲审|复核|暗病|隐患|体检|核验|自审)/i;
+const REVIEW_ROLE_RE = /(?:review(?:er)?|audit(?:or)?|verif(?:ier|ication)|recheck|bugbot|security[-_\s]?review|code[-_\s]?review|diff[-_\s]?review|审查|盲审|复核|复审|暗病|隐患|体检|核验|自审)/i;
 const REVIEW_STRONG_PROMPT_RE = /(?:code[-_\s]?review|diff[-_\s]?review|blind[-_\s]?review|adversarial[-_\s]?review|review[-_\s]?checklist|security[-_\s]?audit|\b(?:re-?review|review|audit)\b.{0,36}\b(?:code|changes?|patch|diff|implementation|fixes)\b|审查(?:本次|代码|改动|变更|隐患|暗病)|独立(?:审查|盲审)|盲审|复审|复核(?:改动|变更|代码)|排查(?:隐患|暗病))/i;
 
 // 严格白名单区分纯静态数据/清单/语言包元数据 JSON（不单独凑齐「文件数」代码审查门槛；行数仍计入 totalChangedLines，>= 60 行照常触发）：
@@ -125,9 +125,9 @@ export function isLowRiskMetadataJsonPath(rawPath, writes = null) {
 }
 
 function hasReviewAssignment(text) {
-  if (/(?:无需|不是|不必|不要|不做|不需要)\s*(?:代码|独立)?(?:审查|复核|复审|盲审)/.test(text)) return false;
+  if (/(?:无需|不是|不必|不要|不做|不需要)\s*(?:代码|独立)?(?:审查|复核|复审|盲审|核查|核对|核验|审计|补读|补证|补审|补查)/.test(text)) return false;
   return REVIEW_STRONG_PROMPT_RE.test(text) ||
-    (/(?:审查|复核|核查|审计|检查|review|audit)/i.test(text) && /(?:改动|变更|修改|修复|补丁|行段|代码|差异|回归|缺陷|漏洞|git\s+diff)/i.test(text));
+    (/(?:审查|复核|核查|核对|核验|审计|检查|补读|补证|补审|补查|review|audit|verify|recheck)/i.test(text) && /(?:改动|变更|修改|修复|补丁|行段|代码|差异|回归|缺陷|漏洞|git\s+diff)/i.test(text));
 }
 
 function clampInt(val, min, max, fallback) {
@@ -1514,7 +1514,7 @@ function resolveAuditTargetsFromPayload(frontendFiles, payload) {
   return targets;
 }
 
-function formatGapItems(gaps, fallbackFiles = [], maxShow = 12) {
+function formatGapItems(gaps, fallbackFiles = [], maxShow = 25) {
   const items = Array.isArray(gaps) && gaps.length > 0
     ? gaps.map((g) => formatUncoveredGapLabel(g.path, g.ranges))
     : (Array.isArray(fallbackFiles) ? fallbackFiles : []);
@@ -2015,9 +2015,145 @@ export function evaluateDailyReviewStopGate(payload, ctx, { getHierarchy } = {})
   return evaluateDailyReviewCore('stop', payload, ctx, { getHierarchy });
 }
 
+function extractUserRequestBody(rawContent) {
+  const s = String(rawContent || '').trim();
+  if (!s) return '';
+  const m = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(s);
+  return (m ? m[1] : s).trim();
+}
+
+function collectTurnReviewSubagentIds(turnEntries) {
+  const ids = new Set();
+  let callBatch = null;
+  for (const e of turnEntries || []) {
+    const t = String(e?.type || '').toUpperCase();
+    if (t === 'TRANSCRIPT_GAP') {
+      callBatch?.discardUnnumbered();
+      continue;
+    }
+    if (t === 'PLANNER_RESPONSE') {
+      callBatch = Array.isArray(e.tool_calls) && e.tool_calls.length > 0
+        ? pendingToolBatch(e.tool_calls.map((tc) => {
+            const lower = String(tc?.name || '').trim().toLowerCase();
+            const args = parseToolArgsObject(tc?.args ?? tc?.arguments ?? tc?.input);
+            return {
+              callKey: toolCallKey(tc?.id ?? tc?.tool_call_id ?? tc?.toolCallId),
+              isReviewSpawn: lower === 'invoke_subagent' && isQualifyingReviewSubagentCall(args)
+            };
+          }))
+        : null;
+      continue;
+    }
+    if (t === 'GENERIC' && callBatch && typeof e.content === 'string') {
+      const call = callBatch.take(e);
+      if (call?.isReviewSpawn) {
+        const m = CREATED_SUBAGENT_ID_RE.exec(e.content);
+        if (m && m[1]) ids.add(m[1]);
+      }
+    }
+  }
+  return ids;
+}
+
+function hasTailBuildOrTestCompletion(turnEntries, brainConvDir) {
+  const memberDir = brainConvDir ? join(brainConvDir, '.system_generated') : '';
+  const bgTasks = new Map();
+  let hydLastPlannerIdx = -1;
+  for (let i = turnEntries.length - 1; i >= 0; i -= 1) {
+    if (String(turnEntries[i]?.type || '').toUpperCase() === 'PLANNER_RESPONSE') {
+      hydLastPlannerIdx = i;
+      break;
+    }
+  }
+
+  const buildCallSpec = (tc, stepIndex, atMs) => {
+    const lower = String(tc?.name || '').trim().toLowerCase();
+    const args = parseToolArgsObject(tc?.args ?? tc?.arguments ?? tc?.input);
+    const callKey = toolCallKey(tc?.id ?? tc?.tool_call_id ?? tc?.toolCallId);
+    if (lower === 'run_command') {
+      return { callKey, kind: 'run_command', command: unwrapString(args.CommandLine ?? args.command ?? args.cmd), stepIndex, atMs };
+    }
+    if (/^(?:mcp_agy-fast_fast_run_checks|fast_run_checks|mcp__agy-fast__fast_run_checks)$/.test(lower)) {
+      return { callKey, kind: 'fast_run_checks', args, stepIndex, atMs };
+    }
+    if (lower === 'call_mcp_tool' && /^(?:fast_)?run_checks$/i.test(unwrapString(args.ToolName ?? args.toolName))) {
+      return { callKey, kind: 'fast_run_checks', args: parseToolArgsObject(args.Arguments ?? args.arguments), stepIndex, atMs };
+    }
+    return { callKey, kind: 'other', stepIndex, atMs };
+  };
+
+  let callBatch = null;
+  for (let i = 0; i < turnEntries.length; i += 1) {
+    const e = turnEntries[i];
+    const t = String(e?.type || '').toUpperCase();
+    if (t === 'TRANSCRIPT_GAP') {
+      callBatch?.discardUnnumbered();
+      continue;
+    }
+    if (t === 'PLANNER_RESPONSE') {
+      const explicitStep = parseExplicitStepIndex(e.step_index);
+      const stepIndex = explicitStep !== null ? explicitStep : i;
+      const atMs = Date.parse(e.created_at || '') || 0;
+      callBatch = Array.isArray(e.tool_calls) && e.tool_calls.length > 0
+        ? pendingToolBatch(e.tool_calls.map((tc) => buildCallSpec(tc, stepIndex, atMs)))
+        : null;
+      continue;
+    }
+    if (t === 'GENERIC' && callBatch) {
+      const call = callBatch.take(e);
+      if (!call) continue;
+      const entryTsMs = Date.parse(e.created_at || '');
+      if (Number.isFinite(entryTsMs) && call.atMs > 0 && entryTsMs < call.atMs) continue;
+      const header = resultHeader(e.content);
+      if (call.kind === 'run_command') {
+        const cls = classifyToolResult(e, { command: true });
+        if (cls === 'started' && call.command) {
+          const tid = String(e.task_id ?? e.taskId ?? extractBackgroundTaskId(header.body)).trim();
+          if (tid) {
+            const explicitStep = parseExplicitStepIndex(e.step_index);
+            const taskStepMatch = /\/task-(\d+)$/.exec(tid);
+            const taskStep = explicitStep !== null
+              ? explicitStep
+              : (taskStepMatch ? Number(taskStepMatch[1]) : call.stepIndex);
+            bgTasks.set(tid, { command: call.command, step: taskStep, at: call.atMs });
+          }
+        } else if (i > hydLastPlannerIdx && cls === 'completed' && commandExitCode(header.body) === 0) {
+          const cmdKind = classifyShellCommand(call.command);
+          if (cmdKind === 'build_or_unit' || cmdKind === 'live') {
+            return true;
+          }
+        }
+      } else if (i > hydLastPlannerIdx && call.kind === 'fast_run_checks') {
+        const checkReceipts = parseBatchCheckReceipts({ args: call.args, header, entry: e, at: call.atMs, completedAt: Date.parse(header.completed || e.created_at || '') || call.atMs });
+        if (
+          checkReceipts.length > 0 &&
+          checkReceipts.every((r) => r.passed) &&
+          checkReceipts.some((r) => {
+            const k = classifyShellCommand(r.command);
+            return k === 'build_or_unit' || k === 'live';
+          })
+        ) {
+          return true;
+        }
+      }
+    } else if (i > hydLastPlannerIdx && t === 'SYSTEM_MESSAGE' && bgTasks.size > 0 && memberDir) {
+      const done = hostTaskResult(e, memberDir, bgTasks);
+      if (done && done.exit_code === 0) {
+        const info = bgTasks.get(done.task_id);
+        const cmdKind = info?.command ? classifyShellCommand(info.command) : 'ignored';
+        if (cmdKind === 'build_or_unit' || cmdKind === 'live') {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * 出口 C：PreInvocation 事件驱动前置审前预检（把缺口发现左移到模型动笔写结项汇报之前）
- * - 仅在 invocationNum > 0 且紧邻上一批刚收到「独立审查员回报」或「审后大改后构测通过」时激活，常规改码步零干预；
+ * - 支持工具循环内（invocationNum > 0）及异步 [Message] / 后台任务唤醒首轮（invocationNum === 0）；
+ * - 仅在紧邻上一批刚收到「独立审查员回报」或「构测通过回执」时激活，新用户输入与常规改码步零干预；
  * - 绝不消耗 Stop 门禁的 maxInterceptsPerBatch 配额，仅作单次精准前置提醒。
  */
 export function evaluateDailyReviewPreInvocation(payload, ctx, { getHierarchy } = {}) {
@@ -2026,7 +2162,6 @@ export function evaluateDailyReviewPreInvocation(payload, ctx, { getHierarchy } 
     const qg = settings?.modules?.quotaGuard;
     const dr = qg?.dailyReview;
     if (!settings?.enabled || !qg?.enabled || !dr || dr.enabled === false || dr.stopGateEnabled === false) return null;
-    if (Number(payload?.invocationNum ?? 0) <= 0) return null;
 
     const conversationId = String(payload?.conversationId || '').trim();
     if (!conversationId) return null;
@@ -2053,6 +2188,18 @@ export function evaluateDailyReviewPreInvocation(payload, ctx, { getHierarchy } 
         break;
       }
     }
+    // 若宿主在 invocationNum === 0 携带了全新用户输入但尚未写入 transcript，直接放行避免错把上一轮尾巴当成当前唤醒
+    if (Number(payload?.invocationNum ?? 0) === 0 && lastUserIdx >= 0) {
+      const normCur = lastUserInput.replace(/\s+/g, ' ').trim();
+      const normRec = extractUserRequestBody(rawEntries[lastUserIdx]?.content).replace(/\s+/g, ' ').trim();
+      if (normCur && normRec) {
+        const sameTurnInput = normCur === normRec ||
+          (normCur.length >= 64 && normRec.startsWith(normCur)) ||
+          (normRec.length >= 64 && normCur.startsWith(normRec));
+        if (!sameTurnInput) return null;
+      }
+    }
+
     const rawTurn = lastUserIdx >= 0 ? rawEntries.slice(lastUserIdx + 1) : rawEntries;
     let lastPlannerIdx = -1;
     for (let i = rawTurn.length - 1; i >= 0; i -= 1) {
@@ -2064,6 +2211,9 @@ export function evaluateDailyReviewPreInvocation(payload, ctx, { getHierarchy } 
     if (lastPlannerIdx < 0 || lastPlannerIdx >= rawTurn.length - 1) return null;
 
     const knownReviewSubagentIds = loadKnownReviewSubagentIds(transcriptPath, conversationId, appDataDir);
+    for (const spawnedReviewId of collectTurnReviewSubagentIds(rawTurn)) {
+      knownReviewSubagentIds.add(spawnedReviewId);
+    }
     const lastPlannerRaw = rawTurn[lastPlannerIdx];
     const lastPlannerHasExecTool = Array.isArray(lastPlannerRaw?.tool_calls) && lastPlannerRaw.tool_calls.some((tc) => {
       const lower = String(tc?.name || '').trim().toLowerCase();
@@ -2118,8 +2268,31 @@ export function evaluateDailyReviewPreInvocation(payload, ctx, { getHierarchy } 
 
     const wsRoot = resolveWorkspaceHintFromPayload(payload);
 
-    // 场景 A：刚回收审查员回报且本轮已满足审查顺序 -> 在写结项汇报前提前校验覆盖账
-    if (justReceivedReviewReply && (analysis.reasonCode === 'reviewed' || analysis.reasonCode === 'targeted_fix_after_review')) {
+    // 收集本轮已知审查员最新向主会话发来 [Message] 的步序与时刻：
+    // 仅在某笔请求的对应审查员于该请求之后已发出最新回报时，才豁免其刚回报后 0.5–1s 尚未切回 IDLE 的短暂竞态（绝不用 R1 旧回报误豁免在途 R2）。
+    const reportedReviewLatestBySender = new Map();
+    for (let idx = 0; idx < batch.entries.length; idx += 1) {
+      const e = batch.entries[idx];
+      if (String(e?.type || '').toUpperCase() === 'SYSTEM_MESSAGE' && typeof e.content === 'string') {
+        const m = PARENT_MESSAGE_SENDER_RE.exec(e.content);
+        if (m && m[1] && knownReviewSubagentIds.has(m[1])) {
+          const tsMatch = /\[Message\][\s\S]*?\btimestamp=(\S+)/.exec(e.content);
+          const msgTs = tsMatch ? Date.parse(tsMatch[1]) : NaN;
+          const entryTs = Date.parse(e.created_at || '');
+          const atMs = Number.isFinite(entryTs) && Number.isFinite(msgTs)
+            ? Math.max(entryTs, msgTs)
+            : (Number.isFinite(entryTs) ? entryTs : (Number.isFinite(msgTs) ? msgTs : NaN));
+          reportedReviewLatestBySender.set(m[1], { turnIndex: idx, atMs });
+        }
+      }
+    }
+
+    // 场景 A：刚回收审查员回报（或审完后后台/同步构测刚通过）且本轮已满足审查顺序 -> 在写结项汇报前提前校验覆盖账
+    if (analysis.reasonCode === 'reviewed' || analysis.reasonCode === 'targeted_fix_after_review') {
+      const shouldCheckCoverage = justReceivedReviewReply ||
+        (mayHaveBuildOrTestCompletion && hasTailBuildOrTestCompletion(batch.entries, brainConvDir));
+      if (!shouldCheckCoverage) return null;
+
       const latest = batch.requests.at(-1);
       const isTargetedFix = analysis.reasonCode === 'targeted_fix_after_review';
       const writes = isTargetedFix ? batch.writes.filter(w => w.seq < latest.seq) : batch.writes;
@@ -2132,6 +2305,7 @@ export function evaluateDailyReviewPreInvocation(payload, ctx, { getHierarchy } 
         appDataDir,
         workspaceRoot: wsRoot,
         turnStartedAt: analysis.lastUserTsMs,
+        allowReportedRunningIds: reportedReviewLatestBySender,
         detailed: true
       });
       if (!verified || verified.diagnostics?.runningCount > 0 || verified.missingFiles.length === 0) {
@@ -2154,100 +2328,7 @@ export function evaluateDailyReviewPreInvocation(payload, ctx, { getHierarchy } 
 
     // 场景 B：审后又大改且刚跑完构测成功 -> 在写总结前提前给出精确复审行号清单（严格经 pendingToolBatch 与 parseBatchCheckReceipts 配对）
     if (mayHaveBuildOrTestCompletion && analysis.reasonCode === 'modified_after_review') {
-      const turnEntries = batch.entries;
-      const memberDir = brainConvDir ? join(brainConvDir, '.system_generated') : '';
-      let verifiedBuildOrTest = false;
-      const bgTasks = new Map();
-      let hydLastPlannerIdx = -1;
-      for (let i = turnEntries.length - 1; i >= 0; i -= 1) {
-        if (String(turnEntries[i]?.type || '').toUpperCase() === 'PLANNER_RESPONSE') {
-          hydLastPlannerIdx = i;
-          break;
-        }
-      }
-
-      const buildCallSpec = (tc, stepIndex, atMs) => {
-        const lower = String(tc?.name || '').trim().toLowerCase();
-        const args = parseToolArgsObject(tc?.args ?? tc?.arguments ?? tc?.input);
-        const callKey = toolCallKey(tc?.id ?? tc?.tool_call_id ?? tc?.toolCallId);
-        if (lower === 'run_command') {
-          return { callKey, kind: 'run_command', command: unwrapString(args.CommandLine ?? args.command ?? args.cmd), stepIndex, atMs };
-        }
-        if (/^(?:mcp_agy-fast_fast_run_checks|fast_run_checks|mcp__agy-fast__fast_run_checks)$/.test(lower)) {
-          return { callKey, kind: 'fast_run_checks', args, stepIndex, atMs };
-        }
-        if (lower === 'call_mcp_tool' && /^(?:fast_)?run_checks$/i.test(unwrapString(args.ToolName ?? args.toolName))) {
-          return { callKey, kind: 'fast_run_checks', args: parseToolArgsObject(args.Arguments ?? args.arguments), stepIndex, atMs };
-        }
-        return { callKey, kind: 'other', stepIndex, atMs };
-      };
-
-      let callBatch = null;
-      for (let i = 0; i < turnEntries.length; i += 1) {
-        const e = turnEntries[i];
-        const t = String(e?.type || '').toUpperCase();
-        if (t === 'TRANSCRIPT_GAP') {
-          callBatch?.discardUnnumbered();
-          continue;
-        }
-        if (t === 'PLANNER_RESPONSE') {
-          const explicitStep = parseExplicitStepIndex(e.step_index);
-          const stepIndex = explicitStep !== null ? explicitStep : i;
-          const atMs = Date.parse(e.created_at || '') || 0;
-          callBatch = Array.isArray(e.tool_calls) && e.tool_calls.length > 0
-            ? pendingToolBatch(e.tool_calls.map((tc) => buildCallSpec(tc, stepIndex, atMs)))
-            : null;
-          continue;
-        }
-        if (t === 'GENERIC' && callBatch) {
-          const call = callBatch.take(e);
-          if (!call) continue;
-          const entryTsMs = Date.parse(e.created_at || '');
-          if (Number.isFinite(entryTsMs) && call.atMs > 0 && entryTsMs < call.atMs) continue;
-          const header = resultHeader(e.content);
-          if (call.kind === 'run_command') {
-            const cls = classifyToolResult(e, { command: true });
-            if (cls === 'started' && call.command) {
-              const tid = String(e.task_id ?? e.taskId ?? extractBackgroundTaskId(header.body)).trim();
-              if (tid) {
-                const explicitStep = parseExplicitStepIndex(e.step_index);
-                const taskStepMatch = /\/task-(\d+)$/.exec(tid);
-                const taskStep = explicitStep !== null
-                  ? explicitStep
-                  : (taskStepMatch ? Number(taskStepMatch[1]) : call.stepIndex);
-                bgTasks.set(tid, { command: call.command, step: taskStep, at: call.atMs });
-              }
-            } else if (i > hydLastPlannerIdx && cls === 'completed' && commandExitCode(header.body) === 0) {
-              const cmdKind = classifyShellCommand(call.command);
-              if (cmdKind === 'build_or_unit' || cmdKind === 'live') {
-                verifiedBuildOrTest = true;
-              }
-            }
-          } else if (i > hydLastPlannerIdx && call.kind === 'fast_run_checks') {
-            const checkReceipts = parseBatchCheckReceipts({ args: call.args, header, entry: e, at: call.atMs, completedAt: Date.parse(header.completed || e.created_at || '') || call.atMs });
-            if (
-              checkReceipts.length > 0 &&
-              checkReceipts.every((r) => r.passed) &&
-              checkReceipts.some((r) => {
-                const k = classifyShellCommand(r.command);
-                return k === 'build_or_unit' || k === 'live';
-              })
-            ) {
-              verifiedBuildOrTest = true;
-            }
-          }
-        } else if (i > hydLastPlannerIdx && t === 'SYSTEM_MESSAGE' && bgTasks.size > 0 && memberDir) {
-          const done = hostTaskResult(e, memberDir, bgTasks);
-          if (done && done.exit_code === 0) {
-            const info = bgTasks.get(done.task_id);
-            const cmdKind = info?.command ? classifyShellCommand(info.command) : 'ignored';
-            if (cmdKind === 'build_or_unit' || cmdKind === 'live') {
-              verifiedBuildOrTest = true;
-            }
-          }
-        }
-      }
-      if (!verifiedBuildOrTest) return null;
+      if (!hasTailBuildOrTestCompletion(batch.entries, brainConvDir)) return null;
 
       const dedupeKey = `${conversationId}::prePostReviewRemind::${analysis.writeAnchor}`;
       if (hasStateKey(dedupeKey, { dataDir, now })) return null;
@@ -2272,6 +2353,7 @@ export function evaluateDailyReviewPreInvocation(payload, ctx, { getHierarchy } 
           appDataDir,
           workspaceRoot: wsRoot,
           turnStartedAt: analysis.lastUserTsMs,
+          allowReportedRunningIds: reportedReviewLatestBySender,
           detailed: true
         });
         if (priorCheck?.gaps?.length) {

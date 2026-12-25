@@ -16,6 +16,7 @@
 
 import { liveSchedule } from '../core/engineering-runtime.mjs';
 import { readEngineeringMetrics } from '../core/engineering-metrics.mjs';
+import { getBlueprintReviewScope, sliceRequiresReview } from '../core/blueprint-graph.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -611,17 +612,14 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
     }
     if (command === 'init') {
       const input = await readBlueprintInputFromFlags(flags);
-      if (conversationId && input.kind !== 'research' && !input.orchestration) {
-        const current = readBlueprint(resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir }));
-        if (!current || current.orchestration || ['completed', 'abandoned'].includes(current.status)) input.orchestration = 'swarm';
-      }
       const res = initBlueprint(input, {
         workspaceRoot,
         blueprintPath,
         conversationId,
         requireApproval: Boolean(flags['require-approval']),
         saveDraftOnError: Boolean(flags['save-draft']),
-        dataDir
+        dataDir,
+        appDataDir
       });
       const criteria = res.blueprint?.acceptanceCriteria || [];
       const exitCode = !res.ok
@@ -902,8 +900,13 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       const incompleteGates = getIncompleteBlueprintGates(bp);
       const criteria = bp.acceptanceCriteria || [];
       const activeIdsText = activePhases.length > 0 ? activePhases.map((p) => `${p.id}(${p.title})`).join('、') : '无';
+      const reviewScope = getBlueprintReviewScope(bp);
+      const orchText = bp.kind === 'engineering'
+        ? (bp.orchestration || (Number(bp.version || 1) < 3 ? 'swarm' : 'subagent'))
+        : '';
+      const modeDesc = orchText ? ` · ${orchText} · ${reviewScope}` : '';
       const textLines = [
-        `蓝图状态：${bp.status}（v${bp.version || 1} ${bp.kind}），活跃阶段：${activeIdsText}，未闭环门禁：${incompleteGates.length}`
+        `蓝图状态：${bp.status}（v${bp.version || 1} ${bp.kind}${modeDesc}），活跃阶段：${activeIdsText}，未闭环门禁：${incompleteGates.length}`
       ];
       if (!validation.ok) textLines.push(...validation.errors.map(issue => '! ' + issue));
       const metrics = schedule.report ? readEngineeringMetrics(bp, { dataDir, appDataDir }) : null;
@@ -918,8 +921,13 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         textLines.push(`就绪切片（${schedule.ready.length}）：${schedule.ready.slice(0, 8).map((s) => `${s.id}[${s.phaseId}]->${s.owner}`).join('、')}`);
       }
       if (schedule.inProgress.length > 0 || schedule.inReview.length > 0) {
-        const inRevText = schedule.inReview.map((s) => `${s.id}${bp.runtime?.sliceEvidence?.[s.id]?.invalidated ? '(已失效)' : ''}`).join('、') || '-';
-        textLines.push(`执行态：在途 ${schedule.inProgress.length}（${schedule.inProgress.map((s) => s.id).join('、') || '-'}） | 待复核 ${schedule.inReview.length}（${inRevText}）`);
+        const needRevItems = schedule.inReview.filter((s) => sliceRequiresReview(bp, s.slice));
+        const fastTrackItems = schedule.inReview.filter((s) => !sliceRequiresReview(bp, s.slice));
+        const needRevText = needRevItems.map((s) => `${s.id}${bp.runtime?.sliceEvidence?.[s.id]?.invalidated ? '(已失效)' : ''}`).join('、') || '-';
+        const fastTrackPart = fastTrackItems.length > 0
+          ? ` | 待机检验收（免逐片审） ${fastTrackItems.length}（${fastTrackItems.map((s) => `${s.id}${bp.runtime?.sliceEvidence?.[s.id]?.invalidated ? '(已失效)' : ''}`).join('、')}）`
+          : '';
+        textLines.push(`执行态：在途 ${schedule.inProgress.length}（${schedule.inProgress.map((s) => s.id).join('、') || '-'}） | 待独立复核 ${needRevItems.length}（${needRevText}）${fastTrackPart}`);
       }
       if (schedule.blocked.length > 0) {
         const topBlocked = schedule.blocked.slice(0, 4).map((b) => `${b.id}(${(b.blockedBy || []).map((x) => x.reason).slice(0, 1).join('')})`).join('；');
@@ -945,6 +953,8 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         version: bp.version || 1,
         status: bp.status,
         kind: bp.kind,
+        orchestration: orchText,
+        reviewScope,
         cycle: bp.runtime?.cycle || null,
         generation: bp.runtime?.generation || 1,
         coordinatorWriteLocked: Boolean(bp.runtime?.coordinatorWriteLocked),
@@ -963,6 +973,8 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
           version: bp.version || 1,
           status: bp.status,
           kind: bp.kind,
+          orchestration: orchText,
+          reviewScope,
           activePhase: activePhase?.id || '',
           activePhases: activePhases.map((p) => p.id).join(','),
           readySlices: schedule.ready.length,

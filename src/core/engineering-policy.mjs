@@ -1,6 +1,6 @@
 // 工程调度策略只收窄图已经允许的候选，不生成写权。模型仅在批准前解析为既有 L1/L2。
 import { verificationConflict } from './verification-policy.mjs';
-import { hasLandedPhase, recommendBatch } from './blueprint-graph.mjs';
+import { getBlueprintReviewScope, hasLandedPhase, recommendBatch } from './blueprint-graph.mjs';
 
 const finite = n => Number.isFinite(n) && n >= 0;
 const validRate = n => finite(n) && n <= 1;
@@ -45,20 +45,28 @@ export function resolvePlannedTiers(bp, experience, prior) {
 
 export function contextBudget(bp, qg, tokens) {
   const sc = qg?.sessionCycle;
+  const finalOnly = getBlueprintReviewScope(bp) === 'final_only';
   const last = bp.phases.filter(p => !hasLandedPhase(bp, p)).length === 1;
-  const ceiling = last ? sc?.finalItemMaxCtxTokens : sc?.ctxThresholdTokens;
+  const ceiling = (!finalOnly && last) ? sc?.finalItemMaxCtxTokens : sc?.ctxThresholdTokens;
   if (sc?.enabled === false || !(ceiling > 0) || !finite(tokens) || tokens === 0) return null;
   const remaining = Math.max(0, ceiling - tokens);
   const ratio = remaining / ceiling;
   // 是距换脑线的预算，不假设宿主的模型窗口，也不把字符换算成 token。
-  const level = ratio === 0 ? 'boundary' : ratio <= 0.1 ? 'tight' : ratio <= 0.25 ? 'limited' : 'normal';
+  // final_only 快车道实施期放缓过早限流（<=15% 温和收敛、<=8% 收紧），避免 225K 就腰斩并发。
+  const limitedRatio = finalOnly ? 0.15 : 0.25;
+  const tightRatio = finalOnly ? 0.08 : 0.10;
+  const level = ratio === 0 ? 'boundary' : ratio <= tightRatio ? 'tight' : ratio <= limitedRatio ? 'limited' : 'normal';
   const maxLines = level === 'normal' ? null : level === 'limited' ? 160 : 80;
-  return { ceiling, remaining, level, maxLines };
+  return { ceiling, remaining, level, maxLines, finalOnly };
 }
 
 function recentThroughput(bp, now) {
   // 使用已交回的有效快照估计本工程处理速度，不把预占超时、取消或暂停当成完成。
-  const samples = (bp.runtime?.attempts || []).filter(a => ['implement','freeze','repair'].includes(a.mode) &&
+  // final_only 下返修集中在最终总审，剔除 repair 以防总审返修误判实施期降速。
+  const allowedModes = getBlueprintReviewScope(bp) === 'final_only'
+    ? ['implement', 'freeze']
+    : ['implement', 'freeze', 'repair'];
+  const samples = (bp.runtime?.attempts || []).filter(a => allowedModes.includes(a.mode) &&
     a.status === 'handed_back' && /^[a-f0-9]{64}$/.test(a.snapshotAfter) && a.endedAt <= now &&
     a.endedAt > a.requestedAt && a.requestedAt >= Math.max(bp.createdAt, bp.runtime.resumedAt || 0) && a.generation === bp.runtime.generation)
     .sort((a,b) => b.endedAt - a.endedAt).slice(0, 8);
@@ -97,8 +105,12 @@ export function dispatchBudget(bp, schedule, { qg, quota, tokens, now = Date.now
   const runningPhase = schedule.inProgress.length === 1 && schedule.inProgress[0].phaseId;
   const finishing = runningPhase && schedule.ready.filter(s => s.phaseId === runningPhase);
   const finishId = budget?.level === 'boundary' && finishing?.length === 1 && quotaCap >= 2 ? finishing[0].id : null;
-  if (budget?.maxLines) constrain(budget.level === 'limited' ? 3 : finishId ? 2 : 1,
-    finishId ? '只补在途阶段最后一路' : '预留收尾上下文');
+  if (budget?.maxLines) {
+    const cap = budget.level === 'limited'
+      ? (budget.finalOnly ? 4 : 3)
+      : (budget.level === 'tight' && budget.finalOnly ? 2 : (finishId ? 2 : 1));
+    constrain(cap, finishId ? '只补在途阶段最后一路' : '预留收尾上下文');
+  }
   if (throughput?.slowing) constrain(3, '最近交回明显变慢');
   const work = schedule.ready.map(s => sampleFor(experience, s.id)).filter(h => h?.samples >= 3 && validRate(h.repairRate));
   if (work.length && work.filter(h => h.repairRate >= 0.5).length * 2 >= schedule.ready.length) constrain(3, '同类任务返修集中');

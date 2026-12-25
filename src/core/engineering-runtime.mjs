@@ -1,8 +1,13 @@
 // 实时采样在图求值和计划锁之外完成。面板和 CLI 只读，只有当前根的 PreInvocation 可补确认。
+import { existsSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { readFileSyncWithRetry } from './atomic-fs.mjs';
 import {
+  getAntigravityRoot,
   getSwarmChildren,
   isReviewWorkerName,
   isSwarmSystemRoleName,
+  READ_ONLY_OR_SANDBOX_SUBAGENTS,
   readLatestGeneration,
   readQuotaSamples
 } from './antigravity-db.mjs';
@@ -20,10 +25,51 @@ const WARM_WORKER_MAX_IDLE_MS = 45 * 60 * 1000;
 const WARM_WORKER_SCAN_CAP = 16;
 const NON_IMPL_WORKER_RE = /^(?:reviewer|final|visual|audit|recheck|verify|(?:light|l2)[-_]?review(?:er)?)(?:[-_]?\d+)?$/i;
 
+function readIdleSubagentWorkers(conversationId, { appDataDir, activeAttemptOwners }) {
+  const subagentsDir = join(getAntigravityRoot(appDataDir), 'brain', conversationId, '.system_generated', 'subagents');
+  if (!existsSync(subagentsDir)) return [];
+  const IDLE_STATES = new Set(['SUBAGENT_STATE_IDLE', 'SUBAGENT_STATE_WAITING', 'SUBAGENT_STATE_COMPLETED']);
+  const candidates = [];
+  for (const fn of readdirSync(subagentsDir)) {
+    if (!fn.endsWith('.json')) continue;
+    try {
+      const full = join(subagentsDir, fn);
+      const raw = readFileSyncWithRetry(full);
+      const desc = JSON.parse(raw?.replace(/^\uFEFF/, '') || 'null');
+      const sub = desc?.subagentDescriptor;
+      if (!sub) continue;
+      const typeLower = String(sub.typeName || '').trim().toLowerCase();
+      if (!typeLower || typeLower === 'worker' || READ_ONLY_OR_SANDBOX_SUBAGENTS.has(typeLower)) continue;
+      const roleName = String(sub.role || '').trim();
+      if (!roleName || isSwarmSystemRoleName(roleName) || isReviewWorkerName(roleName) || NON_IMPL_WORKER_RE.test(roleName)) continue;
+      const state = String(desc?.state || '').trim().toUpperCase();
+      if (!IDLE_STATES.has(state)) continue;
+      const cid = String(desc?.conversationId || desc?.id || fn.replace(/\.json$/i, '')).trim();
+      if (!cid || activeAttemptOwners.has(roleName.toLowerCase())) continue;
+      let modifiedMs = Number(desc?.updatedAt || desc?.lastModifiedMs || 0);
+      if (!(modifiedMs > 0)) {
+        try { modifiedMs = statSync(full).mtimeMs; } catch { modifiedMs = 0; }
+      }
+      candidates.push({ conversationId: cid, agentName: roleName, modifiedMs });
+    } catch { /* 忽略损坏记录 */ }
+  }
+  // 先按最近活跃时间倒序排列，再按 roleName 去重与截断，防止旧记录遮蔽最新热子代理
+  candidates.sort((a, b) => b.modifiedMs - a.modifiedMs);
+  const results = [];
+  const seen = new Set();
+  for (const item of candidates) {
+    const key = item.agentName.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    results.push(item);
+    if (results.length >= WARM_WORKER_SCAN_CAP) break;
+  }
+  return results;
+}
+
 function readWarmIdleWorkers(bp, { appDataDir, now = Date.now() } = {}) {
-  if (!bp?.activeConversationId || !['swarm', 'hybrid'].includes(bp.orchestration)) return [];
+  if (!bp?.activeConversationId || !['swarm', 'hybrid', 'subagent'].includes(bp.orchestration)) return [];
   try {
-    const swarm = getSwarmChildren(bp.activeConversationId, { appDataDir });
     const attempts = Array.isArray(bp.runtime?.attempts) ? bp.runtime.attempts : [];
     const activeAttemptOwners = new Set();
     for (const att of attempts) {
@@ -31,13 +77,26 @@ function readWarmIdleWorkers(bp, { appDataDir, now = Date.now() } = {}) {
       if (att.memberName) activeAttemptOwners.add(String(att.memberName).trim().toLowerCase());
       if (att.plannedOwner) activeAttemptOwners.add(String(att.plannedOwner).trim().toLowerCase());
     }
-    const idleImpl = (swarm.activeWorkers || [])
-      .filter(w => !w.isRunning && !w.killed && w.agentName &&
-        !isSwarmSystemRoleName(w.agentName) &&
-        !isReviewWorkerName(w.agentName) &&
-        !NON_IMPL_WORKER_RE.test(w.agentName) &&
-        !activeAttemptOwners.has(w.agentName.toLowerCase()))
-      .slice(0, WARM_WORKER_SCAN_CAP);
+    const idleImpl = [];
+    if (['swarm', 'hybrid'].includes(bp.orchestration)) {
+      const swarm = getSwarmChildren(bp.activeConversationId, { appDataDir });
+      idleImpl.push(...(swarm.activeWorkers || [])
+        .filter(w => !w.isRunning && !w.killed && w.agentName &&
+          !isSwarmSystemRoleName(w.agentName) &&
+          !isReviewWorkerName(w.agentName) &&
+          !NON_IMPL_WORKER_RE.test(w.agentName) &&
+          !activeAttemptOwners.has(w.agentName.toLowerCase()))
+        .slice(0, WARM_WORKER_SCAN_CAP));
+    }
+    if (['subagent', 'hybrid'].includes(bp.orchestration)) {
+      const seenNames = new Set(idleImpl.map(w => w.agentName.toLowerCase()));
+      for (const sub of readIdleSubagentWorkers(bp.activeConversationId, { appDataDir, activeAttemptOwners })) {
+        if (!seenNames.has(sub.agentName.toLowerCase())) {
+          seenNames.add(sub.agentName.toLowerCase());
+          idleImpl.push(sub);
+        }
+      }
+    }
     if (!idleImpl.length) return [];
 
     // 从蓝图历史交回记录反查每位空闲工程师最后承接的阶段、切片与写范围

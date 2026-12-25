@@ -6716,6 +6716,25 @@ import {
         syncSessionTabs(data);
         return;
       }
+      if (name === 'blueprint-cycle-changed') {
+        if (currentIsCloudRemote) return;
+        if (currentConversationId) {
+          sessionDataCache.delete(currentConversationId);
+        }
+        if (activeTab === 'fleet' && fleetHandle && typeof fleetHandle.refresh === 'function') {
+          void fleetHandle.refresh({ forceRefresh: true });
+        } else if (fleetHandle && fleetMountedConvId === currentConversationId) {
+          fleetPendingRefresh = true;
+        }
+        if (shouldShowOverviewCard() && ovCardEl && ovCardConvId === currentConversationId) {
+          ovCardDirty = true;
+          if (!ovCardLoading) {
+            ovCardDirty = false;
+            void refreshOverviewCard();
+          }
+        }
+        return;
+      }
       if (name === 'insights-updated') {
         if (currentIsCloudRemote) return;
         if (currentConversationId) {

@@ -75,10 +75,14 @@ function buildPreInvocationCycleMessage(bp, evalRes, conversationId = '') {
   const nextPhase = evalRes.targetPhase;
   const phaseDesc = nextPhase ? `${nextPhase.id}（${nextPhase.title}）` : '剩余阶段';
 
+  const guideLine = evalRes.atFinalOnlyGate
+    ? '- 操作指引（终审前自然交棒点）：全工程切片已验收，建议在开启最终聚合终审与分层实机 E2E 前先释放租约交棒，让全新干净会话专注把关最终质量与实机流程；'
+    : '- 操作指引（勿半路中断）：请专注把当前在途波次/阶段收口干净、确认无在途业务成员，切勿在当前老会话开启下一个大阶段；';
+
   return [
     `【天工自动换脑提醒】当前主调度会话已触达上下文/质量红线（${evalRes.reasons.join('；')}）。`,
     `- 剩余目标：${phaseDesc}（剩余 ${evalRes.metrics.remainingCount} 阶段，已换脑 ${evalRes.metrics.cycleCount} 轮）`,
-    '- 操作指引（勿半路中断）：请专注把当前在途波次/阶段收口干净、退役全部业务 worker，切勿在当前老会话开启下一个大阶段；',
+    guideLine,
     '- 收口完成后运行退场命令释放租约，并直接结束本轮回复，天工 Sidecar 确认本会话彻底空闲后会自动拉起全新干净会话续跑：',
     `  node "${cliPath}" yield --workspace "${ws}"${convArg}${reasonArg}`,
     '- 如本次确需留在当前会话收官，可在消息中附带 #skip-cycle 跳过；若已全部收官请运行 `close` 结束工程。'
@@ -95,7 +99,7 @@ function buildStopCycleGateReason(bp, evalRes, conversationId = '') {
 
   return [
     `【天工自动换脑退场兜底】当前工程蓝图尚有未完成阶段（下一步：${phaseDesc}），且本主调度会话已触达换脑红线（${evalRes.reasons.join('；')}），但尚未执行 yield 释放租约。`,
-    '请确认无在途业务 worker 且无蓝图写范围外未知脏改动，执行以下命令收口退场，然后结束本轮等待 Sidecar 自动拉起新会话：',
+    '请确认无在途业务成员且无蓝图写范围外未知脏改动，执行以下命令收口退场，然后结束本轮等待 Sidecar 自动拉起新会话：',
     `node "${cliPath}" yield --workspace "${ws}"${convArg}${reasonArg}`,
     '若计划人工暂停请运行 `pause`，若全部阶段已完成请运行 `close`，或附带 #skip-cycle 跳过。'
   ].join('\n');
@@ -313,10 +317,16 @@ export function evaluateSessionCyclePreToolSpawnGate(payload, args, ctx, { getHi
   const lastUserInput = String(payload?.lastUserInput || '');
   if (hasEscapeHatch(lastUserInput, '#skip-cycle')) return null;
 
+  const toolName = String(payload?.toolCall?.name || '').trim().toLowerCase();
+  const isDirect = toolName === 'invoke_subagent';
+  const isWorkflow = toolName === 'run_workflow';
+  const workerName = String(args?.name ?? args?.Role ?? args?.role ?? '').trim();
+  const dispatchText = String(args?.brief ?? args?.Prompt ?? args?.prompt ?? '');
+
   if (dispatchMode === 'repair') return null;
-  if (!dispatchMode && areAllWindDownOrReviewWorkers(args)) return null;
+  if (!dispatchMode && areAllWindDownOrReviewWorkers({ ...args, name: workerName })) return null;
   if (!dispatchMode && !args.tasks?.length && Number(args.n ?? 1) === 1 && !args.writeScopes && !args.files &&
-      /^\[readonly\]\s*\r?\nTG-TASK (?:review|final|visual|verify) [\w.-]+(?:\s|$)/.test(args.brief || '')) {
+      /^\[readonly\]\s*\r?\nTG-TASK (?:review|final|visual|verify) [\w.-]+(?:\s|$)/.test(dispatchText)) {
     return null;
   }
 
@@ -365,16 +375,18 @@ export function evaluateSessionCyclePreToolSpawnGate(payload, args, ctx, { getHi
     }
   }
 
-  const workerName = String(args?.name || '').trim();
   const ws = String(bp.workspaceRoot || '').replace(/\\/g, '/');
   const convArg = conversationId ? ` --conversation "${conversationId}"` : '';
   const reasonArg = evalRes.primaryReason ? ` --reason "${evalRes.primaryReason}"` : '';
   const cliPath = resolveBlueprintCliPath();
   const nextPhase = evalRes.targetPhase;
   const phaseDesc = nextPhase ? `${nextPhase.id}（${nextPhase.title}）` : '下一阶段';
+  const toolTarget = isWorkflow
+    ? 'run_workflow'
+    : (isDirect ? `invoke_subagent(${workerName || 'unnamed'})` : `swarm.add(${workerName || 'unnamed'})`);
 
   const reason = [
-    `【天工自动换脑硬闸】已拦截在当前老会话中继续 swarm.add("${workerName || 'unnamed'}") 开启新实施波次：`,
+    `【天工自动换脑硬闸】已拦截在当前老会话中继续 ${toolTarget} 开启新实施波次：`,
     `- 触发红线：${evalRes.reasons.join('；')}`,
     `- 剩余目标：${phaseDesc}（剩余 ${evalRes.metrics.remainingCount} 阶段，已换脑 ${evalRes.metrics.cycleCount} 轮）`,
     '- 请先确认当前波次已收口干净，执行退场命令释放租约并结束本轮，由天工 Sidecar 确认空闲后自动拉起全新干净会话：',
@@ -388,8 +400,8 @@ export function evaluateSessionCyclePreToolSpawnGate(payload, args, ctx, { getHi
     rule: 'cycle_block_next_phase_in_old_session',
     action: 'deny',
     conversationId,
-    target: `swarm.add(${workerName || 'unnamed'}) -> ${phaseDesc}`,
-    reason: `已越换脑红线且无在途 worker，拦截老会话硬扛开下阶段（${evalRes.reasons.join('；')}）`
+    target: `${toolTarget} -> ${phaseDesc}`,
+    reason: `已越换脑红线且无在途业务成员，拦截老会话硬扛开下阶段（${evalRes.reasons.join('；')}）`
   }, { dataDir });
 
   return { decision: 'deny', reason };

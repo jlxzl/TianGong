@@ -144,7 +144,7 @@ function captureDispatch(bp, entries, leg, root, file, now) {
       const at = Date.parse(entry.created_at);
       const candidates = c.callKey ? byRequest.get(c.callKey) || [] : attempts;
       const matches = candidates.filter(a => at >= bp.createdAt && at <= a.requestedAt && (c.callKey ||
-        (a.requestedAt - at <= MAX_INTERVAL && a.memberName && a.memberName === (c.args?.name || c.args?.Role))));
+        (a.requestedAt - at <= MAX_INTERVAL && a.memberName && a.memberName === (c.args?.name || c.args?.Role || c.args?.role))));
       if (!matches.length || (!c.callKey && matches.length !== 1)) continue;
       for (const a of matches) {
         const key = hash(a.attemptId);

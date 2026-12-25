@@ -1,9 +1,9 @@
 ---
 name: swarm-playbook
 description: >-
-  天工（TianGong）依赖驱动工程编排手册（次级按需协议）：涵盖 v2 依赖驱动蓝图（.tiangong/swarm-blueprint.json）、
-  主规划者零业务代码写锁、确定性蓝图 CLI（dist/blueprint-cli.mjs）、局部快照与精准下游失效、
-  受控审改转修权（grant-repair）与不自证复核、AG 原生对齐（plan.json / monitor）、实机与视觉验收及蓝图单真相停旧启新自动换脑。
+  天工（TianGong）依赖驱动工程编排手册（次级按需协议）：涵盖 v3 工程蓝图（.tiangong/swarm-blueprint.json，默认 subagent 编排与 final_only 聚合终审）、
+  主规划者零业务代码写锁、确定性蓝图 CLI（dist/blueprint-cli.mjs）、局部快照与跨阶段受控返修（grant-repair）、
+  分层实机 E2E（verify.flows/report.flows）、Swarm 原生对齐（plan.json/monitor）及停旧启新自动换脑。
 disable-slash-command: true
 ---
 
@@ -40,7 +40,7 @@ disable-slash-command: true
   - `verifyCmd`：指定当前片可执行的真实验证入口，不能是 Git 查询、打印、空成功或仅列用例；高危业务/权限/状态机切片不应仅用 `dotnet build` / `tsc --noEmit` 等纯编译命令，应配套不变量单测或集成测试矩阵（纯编译 `verifyCmd` 在体检时会输出告警）。主规划在本片快照后执行；输出截断时亲自读完本步骤 `output.txt`，按完整输出核对退出码、失败和跳过。
   - `reviewGate`（可选布尔）：在 `reviewScope: "final_only"` 下标记当前切片是否需要切片级独立契约审查（`kind: "freeze"` 默认 `true`，普通 `implementation` 默认 `false`）。
   - 阶段 `review` 收敛配置：顶层 `reviewScope` 新建工程默认 **`"final_only"`**（底座 `freeze` / `reviewGate: true` 切片做 1 次轻量契约审查 + 普通业务切片保留写归属/越界核查与主规划 `verifyCmd` 机检直通 + 中间阶段免全量审仅跑 1 次 T1 回归 + 最终交付阶段聚合全工程全部阶段变更与作者做分片正交总审，且允许在最终总审期通过 `grant-repair --slice <前序切片>` 定向返修而不推倒无关下游；确需每期独立上线的工程再显式设为 `"per_phase"`，存量旧蓝图兼容按 `"per_phase"` 解释）。最终总审推荐 `strategy: "orthogonal"`（首轮并行派 2–3 名正交视角审查员一次扫清缺陷，最低核验 2 人覆盖）、`requireCleanFinalAudit: true` 配合 **`finalAuditScope: "phase_only"`** 及两级返修熔断配置（`maxRepairRounds: 3` 软熔断 / `hardRepairRounds: 5` 硬熔断）。
-- **顶层字段**：多人实施声明 `version: 3`、`kind: engineering`、`reviewScope: final_only | per_phase`（默认 `final_only`）、`orchestration: swarm | hybrid | subagent`、`routingReason` 与 `acceptanceVersion: 1`。纯只读调研声明 `kind: research`，不使用 v3 工程验收协议。
+- **顶层字段**：多人实施声明 `version: 3`、`kind: engineering`、`reviewScope: final_only | per_phase`（默认 `final_only`）、`orchestration: subagent | swarm | hybrid`（新建 v3 默认 `subagent`，显式 `/swarm` 或延续旧蓝图用 `swarm`；无公告板协同需求优先 `subagent`，走 `invoke_subagent` / `send_message` / `manage_subagents`，免 `monitor`/`plan.json`）、`routingReason` 与 `acceptanceVersion: 1`。纯只读调研声明 `kind: research`，不使用 v3 工程验收协议。
 - 计划同时登记 `charterFiles` 与 `readingPlan`，例如 `[{"file":"总纲.md","required":true},{"file":"设计.md","targets":["P2","S3"],"section":"§4"}]`。用户指定的全文、仓库与宿主规范始终优先，主规划只查断点、依赖和验收，局部实现交成员按需读。
 - 原始 `acceptanceCriteria` 不删减。每个锚点至少对应一个 `requirements` 项，例如 `{"id":"R1","criterionIndex":0,"source":"规范 §1","phaseId":"P1","sliceId":"S1","scope":"local","kind":"test","environment":"isolated","command":"node verify.mjs","reportPath":"reports/result.json","cases":[{"id":"T1","assertions":["readback"]}]}`。单列生产授权，不能挪用本地结果。
 - 阶段审查快照建立后，主规划按批准原文核对本阶段所有切片的 `verifyCmd`、`land.regressionCmd` 与当前范围 `requirements[].command`。除预检明确可复用的回执，均在阶段快照后执行；完全相同的命令只跑一次。不能用全仓检查替代指定文件检查，也不能改写路径后覆盖同一份报告。
@@ -100,15 +100,19 @@ disable-slash-command: true
   - **两级返修熔断闸**：
     - **L1 软熔断（默认审查返修第 3 轮）**：返回退出码 `4`（`REPAIR_CIRCUIT_BREAKER`），须回设计层冻结不变量并显式追加 `--design-reviewed "<至少 8 字架构/不变量收敛说明>"` 方可继续授修；
     - **L2 硬熔断（默认审查返修第 5 轮或含编译累计达 8 轮，不可模型自解）**：返回退出码 `4`（`REPAIR_HARD_STOP`），拒绝 `--design-reviewed` 绕过。必须立即停手向用户汇报收敛决策包（区分 `[INTRODUCED]` 与 `[PRE-EXISTING]` 剩余项），仅在当前根会话收到用户单独输入 `批准续修 <切片ID> <1-5> <签名>` 或 `收敛放行 <切片ID> <签名>`（切入仅拦 Critical/越权/崩溃/数据损坏口径）后方可继续。
+  - **`final_only` 跨阶段定向返修**：最终聚合终审阶段（`review=in_progress` 且已冻结终审检查点）发现前序阶段非契约、非 `freeze` 切片缺陷时，可直接对该前序切片执行 `grant-repair --slice <前序切片>`：自动享受最终阶段的独立终审返修预算（+3 轮），不推倒前序阶段及无关下游，并在最终阶段 `verify`/`land` 时精准补验受波及切片的回归与验收要求（未波及项复用原有效回执）。
   - 原成员确认退役失联时使用 `reassign --slice <S1> --owner <新成员> --reason <理由>`。
 - **显式外部资源锁与精准失效**：`resource --action <acquire|release> --resource <键> --holder <ID>`、`invalidate --slice <ID> | --contract <ID> --reason <理由>`。
-- **阶段收口与全工程闭环**：该阶段全部切片验收后，先执行 `advance --phase <P1> --stage review --status in_progress` 冻结阶段审查快照并完成独立终审/回归，再依次推进 `advance --phase <P1> --stage <review|verify|land> --status completed`（合流前跑 `check-scope` 核验越界），全工程结束后执行 `close`。
+- **阶段收口与全工程闭环**：
+  - `reviewScope: "final_only"` 的**中间阶段**：初始化时 `review` 已默认置为 `skipped`，该阶段全部切片 `accepted` 后直接推进 `advance --phase <P1> --stage verify --status completed`（仅跑本阶段受影响域 T1 回归）与 `land` 落地；
+  - `final_only` 的**最终交付阶段**（或 `per_phase` 各阶段）：全部切片 `accepted` 后先执行 `advance --phase <Pn> --stage review --status in_progress` 冻结终审检查点并完成全工程聚合分片正交终审，再依次推进 `review` / `verify` / `land` 为 `completed`（合流前跑 `check-scope` 核验越界），全工程结束后执行 `close`。
 
-## 三、工作区双模式与 AG 原生协议对齐
+## 三、工作区双模式与编排工具对齐（`subagent` vs `swarm`）
 
+- **`orchestration: "subagent"`（新建工程默认）**：通过 `invoke_subagent(TypeName="self", Role="<slice.owner>")` 派发互斥实施切片、通过 `invoke_subagent(TypeName="self"|"research", Role="final-1", Prompt="[readonly]\nTG-TASK ...")` 派发独立只读审查员、通过 `send_message` 回报与续派热缓存空闲子代理、通过 `manage_subagents(Action="list"|"kill")` 盘点与清理；无公告板、`monitor` 与 `plan.json` 开销。
 - **`workspace: "inherit"`（Windows 默认优先）**：同在途切片写范围互斥、不并发 `build`/`test`/装依赖、工程师只落盘不动 Git 暂存区、共享契约由前置 `freeze` 切片先冻结。
 - **`workspace: "share"`（按需隔离）**：仅在确需并发构建/压测或高风险隔离试验时启用；各自工作分支提交或暂存，未合并确认前禁止 `kill`。
-- **AG 原生 `monitor` 与 `plan.json` 对齐**：
+- **AG 原生 `monitor` 与 `plan.json` 对齐（仅 `swarm` / `hybrid`）**：
   - `monitor` 仅在多路并行实施波次按需单派（`[readonly]` + 锁定轻量模型）；工程收口时在公告板发 `[done] <summary>` 使其自然休眠，**除非用户明确要求，不要主动 `kill` `monitor` / `narrator`**（与 AG `native_swarm/SKILL.md` 一致）。
   - 仅在增派、改派或目标变化时增量更新 `<appData>/brain/<conversation-id>/.system_generated/swarm/plan.json`，按 1–6 条成果主线归组、累加保留已退役成员，不写入 `monitor` / `narrator`。
   - **防误唤醒约束**：仅确需唤醒主规划者时才在公告板消息开头带 `@` 前缀点名，非点名语境正文改称「主规划者」或无 `@` 的「Coordinator」。
@@ -122,11 +126,11 @@ disable-slash-command: true
 - **Swarm 公告板可见性诚实标注**：AG 原生蜂群所有成员共享公告板，新成员默认从队尾启动减少被动锚定，但仍具备读取历史板面的能力；系统审计自动检测 `read_board` 历史读取并统一标注为 `new_member_independent_review`，不对外宣称物理零可见。
 - **独立复核协议、高上下文退役与干净 L1 终审保留**：只读独立审查员单派（`reviewer-N` / `final-N` / `recheck-N` / `visual-N`，首行 `[readonly]`，第二行写 `TG-TASK review S1` 或 `TG-TASK final P3`（职责 review/final/visual/verify，目标用实际阶段或切片编号），终审回报另写独占行 `TG-FINAL`，按 `codeReviewer`/`visualReviewer` 档位）；用 `read_file` 分段读全必读文件，删除项在工程根逐文件执行 `git diff --no-ext-diff --no-textconv --no-renames HEAD -- 相对路径`，不要执行其他命令、编译或测试。完整核对后在公告板（`post_message`）或 `subagent` 模式发往当前根会话的 `send_message` 首行写 `TG-REVIEW <完整摘要> PASS 0/0/0` 或 `TG-REVIEW <完整摘要> FAIL`（次行起写明核实依据，视觉审查写 `TG-VISUAL <完整摘要> PASS`）。主规划可用 `git diff --stat` 估算范围，不代替独立读回。切片或阶段要求终审（默认 `slice_and_phase` 下 `>35` 文件、`>500 行` 或返修 ≥2 轮；`finalAuditScope: "phase_only"` 下切片级仅显式 `requireFinalAudit: true` 触发，阶段合流仍按 `requireCleanFinalAudit` / `>500 行` / `>35` 文件 / 返修 ≥2 轮强制全量 L1 终审）时，初审清零后另建 `final-N` 全量终审。单次返修提示词与变更上下文应保持紧凑（如控制在 3,500 字内精要锚点），进入预计超 10 分钟的干净 L1 终审或浏览器实机复拍前，上下文已超 `150K` tokens 的待命修复工程师应先退役再按需轻装重派，避免冷启动重读浪费。
 - **先代码后视觉 + 分层 E2E 实机业务流验收（禁以只读巡检冒充完整实测）**：
-  - 涉及 Web 表单写入、状态流转或多角色权限的最终阶段，须在 `verify.flows` 声明结构化业务流清单（`[{ id, role, kind: "read" | "mutation" | "negative", steps, persistCheck }]`），并与本地验收要求的 `cases[].id` 对齐（缺项由 `blueprint-acceptance` 拦截；纯 CLI/类库/纯只读查询项目按真实入口验收，不硬造无意义用例）。
+  - 涉及 Web 表单写入、状态流转或多角色权限的最终阶段，须在 `verify.flows` 声明结构化业务流清单（`[{ id, role, kind: "read" | "mutation" | "negative", steps, persistCheck, note }]`），并与本地验收要求的 `cases[].id` 对齐；对应验收报告必须输出顶层 `report.flows: [{ id, role, kind, status, persistVerified }]`（`mutation` 且 `persistCheck: true` 通过时必须 `persistVerified: true`，缺项由 `blueprint-acceptance` 拦截；纯 CLI/类库/纯只读查询项目按真实入口验收或用 `note: "N/A ..."` 显式豁免）。
   - **双轨必验**：① 视觉与基础巡检（`375px` / `1024px` / `1440px` 多断点布局、零控制台报错、无意外 4xx/5xx，独立视觉审查员仅看截图与控制台输出 6 维可复测结论）；② 真实业务流 E2E（真实写入/状态流转 + **刷新或重登持久化回显**、按改动角色**清态重登**验证菜单/按钮显隐与后端越权拦截、核心反向防呆用例、空表主动种入带前缀示范数据走通全链路）。
   - **环境边界铁律**：本地开发/隔离测试机（`localhost` / `127.0.0.1` / 隔离库）**默认允许且要求真实写入**，测试数据统一打可识别前缀（如 `UAT-E2E-*`）并测后自动清理恢复，**严禁在本地测试机验收提示词中加「全程只读 / 禁止点击提交」的自我阉割指令**；生产/共享正式环境严格禁写仅做只读探活，并披露写链路已在本地测试机验证。`browser` 聚焦真实 UI 交互与显隐，大批量权限组合矩阵与并发锁由真实运行服务的 HTTP E2E 脚本补齐。
 
 ## 五、暂停恢复与停旧启新自动换脑
 
 - **暂停与恢复**：临时暂停执行 `blueprint-cli pause`（同时挂起 Sidecar 自动换脑，不解除主规划者代码写锁，不以超时自动退役成员；暂停期间钩子自动阻断 `monitor` 发 `[stall]` 与调用 `schedule` 续定定时器），恢复执行 `blueprint-cli resume`（或新会话 `blueprint-cli claim`）+ `status` 核对在途租约与差异再续跑。
-- **停旧启新自动换脑（`yield` / `claim`）**：工程蓝图天生无人值守，以 `.tiangong/swarm-blueprint.json` 为唯一真相源。当全图无 `in_progress` 切片、无在途可写委托/业务 worker、无蓝图写范围外未知脏改动且触达换脑红线（默认 `300K` / 末阶段 `380K` / `1` 次压缩 / `35` worker）时，当前主调度执行 `node "<BLUEPRINT_CLI>" yield --workspace "<项目根>"` 释放租约将状态置为 `awaiting_fresh_session` 并**直接结束本轮回复**；天工 Sidecar 核验旧会话彻底 `idle` 且无在途子代理后，自动拉起全新干净会话注入固定冷启动引导词并写入新租约续跑。触及低配额、旧会话意外崩溃/关闭或连续 `2` 轮无新增客观验收成果（`hard_stopped`）时一律停机等人介入，绝不盲目自动拉起；人工新开窗口接管可直接执行 `node "<BLUEPRINT_CLI>" claim --workspace "<项目根>"`。
+- **停旧启新自动换脑（`yield` / `claim`）**：工程蓝图天生无人值守，以 `.tiangong/swarm-blueprint.json` 为唯一真相源。当全图无 `in_progress` 切片、无在途可写委托/业务成员、无蓝图写范围外未知脏改动且触达换脑红线（默认 `300K` / `final_only` 终审前自然交棒 `240K` / `per_phase` 末阶段 `380K` / `1` 次压缩 / `35` 业务成员）时，当前主调度执行 `node "<BLUEPRINT_CLI>" yield --workspace "<项目根>"` 释放租约将状态置为 `awaiting_fresh_session` 并**直接结束本轮回复**；天工 Sidecar 核验旧会话彻底 `idle` 且无在途子代理后，自动拉起全新干净会话注入固定冷启动引导词并写入新租约续跑。触及低配额、旧会话意外崩溃/关闭或连续 `2` 轮无新增客观验收成果（`hard_stopped`）时一律停机等人介入，绝不盲目自动拉起；人工新开窗口接管可直接执行 `node "<BLUEPRINT_CLI>" claim --workspace "<项目根>"`。

@@ -4,7 +4,14 @@ import { lstatSync, readFileSync, readdirSync, unlinkSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import { sliceEvidenceKey } from './blueprint-evidence.mjs';
-import { collectBlueprintGraph, hasAcceptedSlice, requiresMigration } from './blueprint-graph.mjs';
+import {
+  collectBlueprintGraph,
+  getBlueprintReviewScope,
+  getFinalReviewPhase,
+  hasAcceptedSlice,
+  requiresMigration,
+  sliceRequiresReview
+} from './blueprint-graph.mjs';
 import { resolvePluginDataDir, safeSignalIdentifier } from './friction-log.mjs';
 import { readPrivatePolicyByHash } from './project-policy.mjs';
 import { loadSettings } from './settings.mjs';
@@ -161,6 +168,9 @@ export function observeEngineeringExperience(bp, ctx = {}) {
     }
     const current = new Map(), continuing = new Set();
     let keys;
+    const isFinalOnly = getBlueprintReviewScope(bp) === 'final_only';
+    const finalReviewCompleted = !isFinalOnly || bp.status === 'completed' ||
+      getFinalReviewPhase(bp)?.stages?.review?.status === 'completed';
     if (scope.enabled && bp.status !== 'abandoned') for (const { slice } of graph.allSlices) {
       const shape = feature(slice);
       if (!shape) continue;
@@ -169,6 +179,11 @@ export function observeEngineeringExperience(bp, ctx = {}) {
         continue;
       }
       const blocked = slice.status === 'blocked';
+      // final_only 下免逐片审切片须待最终聚合总审闭环后再固化返修率，防止未审 0 返修系统性拉低 L2 返修率。
+      if (!blocked && isFinalOnly && !finalReviewCompleted && !sliceRequiresReview(bp, slice)) {
+        continuing.add(hash([project, slice.id]));
+        continue;
+      }
       let result = { at, repairs: null, tier: null, ms: null };
       if (!blocked) {
         const key = sliceEvidenceKey(bp, slice);

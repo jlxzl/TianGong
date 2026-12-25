@@ -29,7 +29,7 @@ import {
 import { stopSidecarInstances } from './sidecar-client.mjs';
 
 const DEFAULT_REPO = 'jlxzl/TianGong';
-const DEFAULT_FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.15.0';
+const DEFAULT_FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.15.1';
 const REPO_SLUG_REGEX = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/;
 const SEMVER_PARSE_REGEX = /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
 const SHA256_REGEX = /^[a-f0-9]{64}$/;
@@ -699,6 +699,22 @@ async function fetchGitHubAssetBytes(url, { fetcher = globalThis.fetch, maxBytes
   throw lastErr;
 }
 
+function formatUpdaterError(err, fallback = '更新操作失败') {
+  const base = String(err?.message || '').trim() || fallback;
+  const cause = err?.cause;
+  let detail = '';
+  if (cause && typeof cause === 'object') {
+    const code = String(cause.code || '').trim();
+    const cmsg = String(cause.message || '').trim();
+    if (code && cmsg && !cmsg.includes(code)) detail = `${code}: ${cmsg}`;
+    else detail = code || cmsg;
+  } else if (typeof cause === 'string' && cause.trim()) {
+    detail = cause.trim();
+  }
+  const combined = detail && !base.includes(detail) ? `${base} (${detail})` : base;
+  return redactCredentialText(combined).slice(0, 240);
+}
+
 async function checkReleaseViaWebRedirect({ currentVersion, owner, repo, fetcher }) {
   const latestUrl = `https://github.com/${owner}/${repo}/releases/latest`;
   const res = await fetcher(latestUrl, {
@@ -706,20 +722,38 @@ async function checkReleaseViaWebRedirect({ currentVersion, owner, repo, fetcher
     redirect: 'manual',
     signal: AbortSignal.timeout(15000)
   });
+  await res?.body?.cancel?.().catch(() => {});
   const location = res?.headers?.get?.('location') || '';
-  const tagMatch = location.match(/\/releases\/tag\/([^/?#]+)$/);
-  if (!tagMatch) {
-    if (res.status >= 300 && res.status < 400 && location.endsWith('/releases')) {
+  let parsedLoc = null;
+  if (location) {
+    try {
+      parsedLoc = new URL(location, 'https://github.com');
+    } catch {
+      parsedLoc = null;
+    }
+  }
+  if (!parsedLoc || parsedLoc.protocol !== 'https:' || parsedLoc.hostname.toLowerCase() !== 'github.com') {
+    return null;
+  }
+  const expectedPrefix = `/${owner}/${repo}/releases/tag/`;
+  const expectedNoRelease = `/${owner}/${repo}/releases`;
+  const locPathLower = parsedLoc.pathname.toLowerCase();
+  if (!locPathLower.startsWith(expectedPrefix.toLowerCase())) {
+    if (res.status >= 300 && res.status < 400 && locPathLower === expectedNoRelease.toLowerCase()) {
       return { status: 'no-release', currentVersion, latestVersion: '', canInstall: false };
     }
+    return null;
+  }
+  const rawTagSeg = parsedLoc.pathname.slice(expectedPrefix.length);
+  if (!rawTagSeg || rawTagSeg.includes('/')) {
     return null;
   }
 
   let tag;
   try {
-    tag = decodeURIComponent(tagMatch[1]);
+    tag = decodeURIComponent(rawTagSeg);
   } catch {
-    tag = tagMatch[1];
+    tag = rawTagSeg;
   }
   const cmp = compareVersions(tag, currentVersion);
   if (cmp === null) {
@@ -742,7 +776,25 @@ async function checkReleaseViaWebRedirect({ currentVersion, owner, repo, fetcher
         redirect: 'follow',
         signal: AbortSignal.timeout(10000)
       });
-      canInstall = Boolean(probe?.ok);
+      if (probe?.url) assertAllowedDownloadUrl(probe.url, true);
+      await probe?.body?.cancel?.().catch(() => {});
+      if (probe?.ok) {
+        canInstall = true;
+      } else if (probe && (probe.status === 403 || probe.status === 405)) {
+        // 部分代理或 CDN 拒绝 HEAD 请求时回落 Range GET 探活，并及时取消未消费响应体释放连接
+        const rangeProbe = await fetcher(checksumUrl, {
+          method: 'GET',
+          headers: {
+            'User-Agent': `tiangong/${currentVersion || DEFAULT_FALLBACK_VERSION}`,
+            Range: 'bytes=0-0'
+          },
+          redirect: 'follow',
+          signal: AbortSignal.timeout(10000)
+        });
+        if (rangeProbe?.url) assertAllowedDownloadUrl(rangeProbe.url, true);
+        await rangeProbe?.body?.cancel?.().catch(() => {});
+        canInstall = Boolean(rangeProbe?.ok || rangeProbe?.status === 206);
+      }
     } catch {
       canInstall = false;
     }
@@ -761,12 +813,13 @@ async function checkReleaseViaWebRedirect({ currentVersion, owner, repo, fetcher
 }
 
 /**
- * 查询 GitHub Releases 最新稳定版（遇 API 403/429 限流时自动降级走 github.com 免限流 302 探测）
+ * 查询 GitHub Releases 最新稳定版（支持瞬态网络/5xx 短退避重试；遇 API 403/429 限流或 API 瞬断时自动降级走 github.com 免限流 302 探测）
  */
 export async function checkForRelease({
   currentVersion,
   repository = DEFAULT_REPO,
-  fetcher = globalThis.fetch
+  fetcher = globalThis.fetch,
+  retryDelayMs = 500
 } = {}) {
   const parsedRepo = parseRepositorySlug(repository);
   if (!parsedRepo) {
@@ -774,14 +827,57 @@ export async function checkForRelease({
   }
 
   const apiUrl = `https://api.github.com/repos/${parsedRepo.owner}/${parsedRepo.repo}/releases/latest`;
-  const response = await fetcher(apiUrl, {
-    headers: {
-      Accept: 'application/vnd.github+json',
-      'User-Agent': `tiangong/${currentVersion || DEFAULT_FALLBACK_VERSION}`
-    },
-    redirect: 'error',
-    signal: AbortSignal.timeout(15000)
-  });
+  let response = null;
+  let lastFetchErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetcher(apiUrl, {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': `tiangong/${currentVersion || DEFAULT_FALLBACK_VERSION}`
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(15000)
+      });
+      if (res.status >= 500 && attempt === 0) {
+        await res.body?.cancel?.().catch(() => {});
+        if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
+        continue;
+      }
+      response = res;
+      lastFetchErr = null;
+      break;
+    } catch (err) {
+      lastFetchErr = err;
+      if (attempt === 0) {
+        if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
+        continue;
+      }
+    }
+  }
+
+  if (!response || response.status >= 500) {
+    const failedStatus = response?.status || 0;
+    await response?.body?.cancel?.().catch(() => {});
+    // api.github.com 瞬态连接重置/超时或连续 5xx 时兜底尝试一次 github.com 302 探测
+    try {
+      const fallback = await checkReleaseViaWebRedirect({
+        currentVersion,
+        owner: parsedRepo.owner,
+        repo: parsedRepo.repo,
+        fetcher
+      });
+      if (fallback) return fallback;
+    } catch {
+      // 保留主 API 原始错误供上层诊断透出
+    }
+    if (failedStatus >= 500) {
+      throw new Error(`GitHub Releases 接口返回 HTTP ${failedStatus}`);
+    }
+    throw Object.assign(new Error(formatUpdaterError(lastFetchErr, 'GitHub Releases 网络请求失败')), {
+      cause: lastFetchErr?.cause || lastFetchErr
+    });
+  }
 
   if (response.status === 404) {
     return { status: 'no-release', currentVersion, latestVersion: '', canInstall: false };
@@ -974,7 +1070,7 @@ export async function runUpdateCheck({
         state: takenOver
       };
     }
-    const error = redactCredentialText(err?.message || '检查更新失败').slice(0, 240);
+    const error = formatUpdaterError(err, '检查更新失败');
     const state = writeUpdateState(dataDir, {
       status: 'failed',
       currentVersion: version,
@@ -1215,7 +1311,7 @@ export async function runUpdateInstall({
       }
     };
   } catch (err) {
-    const errorMsg = redactCredentialText(err?.message || '自动更新失败').slice(0, 240);
+    const errorMsg = formatUpdaterError(err, '自动更新失败');
     const status = err?.rolledBack ? 'rolled-back' : 'failed';
     const isIncompatible = Boolean(targetVersion && INCOMPATIBLE_BUNDLE_ERR_RE.test(errorMsg));
     writeUpdateState(dataDir, {

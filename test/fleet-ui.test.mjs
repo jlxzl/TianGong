@@ -2500,10 +2500,13 @@ test('Fleet 视图全链路 5 段蓝图卡片渲染与片外改动预警', async
   assert.equal(bpEl.querySelectorAll('.tg-fleet-bp-phase-pill').length, 2, '多 Phase 时应渲染全部阶段胶囊');
   const alertText = bpEl.querySelector('.tg-fleet-bp-alert-text')?.textContent || '';
   assert.match(alertText, /src\/outside\/leak\.mjs/, '应提示片外越界改动文件');
-  assert.match(bpEl.textContent, /无人值守/);
+  assert.doesNotMatch(bpEl.textContent, /无人值守/, '常态单会话 0 换脑时不再高调展示无人值守标签');
 
   const bp = fixture.blueprint;
   bp.version = 3;
+  bp.orchestration = 'subagent';
+  bp.reviewScope = 'final_only';
+  bp.cycleCount = 1;
   bp.scheduleSummary = {
     lines: ['切片：已交回 2/3，已验收 1/3。', '阶段：独立终审 0/2，验证 0/2，落地 0/2。',
       '建议同批：A、C', '阻塞 1 项，解锁：冻结契约', '跨片待核：<b>接口</b>', '工程：无进展棒数 暂无数据'],
@@ -2512,6 +2515,9 @@ test('Fleet 视图全链路 5 段蓝图卡片渲染与片外改动预警', async
   };
   await handle.refresh({ forceRefresh: true });
   const active = container.querySelector('.tg-fleet-blueprint');
+  assert.match(active.textContent, /子代理 subagent/, '应显示编排模式徽标');
+  assert.match(active.textContent, /聚合终审 \(final_only\)/, '应显示评审范围徽标');
+  assert.match(active.textContent, /自动换脑 · 第 2 轮/, '换脑轮次 >= 1 时应显示换脑轮次徽标');
   for (const line of bp.scheduleSummary.lines) assert.ok(active.textContent.includes(line));
   assert.equal(active.querySelector('b'), null, '摘要只能作为纯文本显示');
   assert.doesNotMatch(active.textContent, /可派就绪 3/);

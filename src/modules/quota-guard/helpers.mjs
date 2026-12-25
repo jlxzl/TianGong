@@ -212,15 +212,16 @@ export function getDailyReviewMode(settings) {
 /**
  * 格式化精简版「天工 Swarm 实时配置表」（用于 PreInvocation 按需注入与 PreToolUse 显式模型门禁兜底）
  */
-export function formatSwarmRoleTableText(settings) {
+export function formatSwarmRoleTableText(settings, { orchestration = '' } = {}) {
   const qg = settings.modules.quotaGuard;
   const r = qg.modelRouting.roles;
   const sw = qg.swarmWorkflow;
+  const monitorPart = orchestration === 'subagent' ? '' : ` | monitor: ${r.monitor}`;
   return [
     '【天工实时配置表】工程编排模型分层（主规划者禁写业务代码，工程师按能力档位承接，勿硬编码）：',
     ...(qg.modelRouting.gateway ? ['- 网关模式仅传 inherit、flash、flash_lite、pro，禁止拼接模型展示名和思考强度。'] : []),
     `- L1攻坚: ${r.l1Core} | 核心/终审复核: ${r.codeReviewer}${r.lightReviewer ? ` | 轻量初审(L2/异构): ${r.lightReviewer}` : ''} | 独立视觉审查: ${r.visualReviewer}`,
-    `- L2实施: ${r.l2Worker} | 替补接管(Fixer): ${r.fixer} | monitor: ${r.monitor}`,
+    `- L2实施: ${r.l2Worker} | 替补接管(Fixer): ${r.fixer}${monitorPart}`,
     `- 独立审改清零: ${sw.autoReviewLoopEnabled ? '开启（清零退出·不限轮数·不自证）' : '关闭'} | 同根因升级L1上限: ${sw.escalationRetryLimit} 轮`
   ].join('\n');
 }

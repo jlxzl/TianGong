@@ -22,7 +22,7 @@ import {
   readBlueprint,
   reserveBlueprintCycleSpawn
 } from './blueprint.mjs';
-import { hasLandedPhase } from './blueprint-graph.mjs';
+import { getBlueprintReviewScope, hasLandedPhase, isAtFinalOnlyGateBoundary } from './blueprint-graph.mjs';
 import { listActiveBlueprints, unregisterActiveBlueprint } from './blueprint-registry.mjs';
 import { recoveryBrief } from './engineering-brief.mjs';
 import { appendEvent } from './events.mjs';
@@ -67,21 +67,29 @@ export function buildFreshSessionPrompt(bp, { cliPath = '' } = {}) {
   const nextPhase = (bp.phases || []).find((p) => !hasLandedPhase(bp, p));
   const nextPhaseLabel = nextPhase ? `${nextPhase.id}（${nextPhase.title}）` : '剩余未落地阶段';
   const projectTitle = bp.projectTitle || bp.goal || '未命名工程';
+  const orchestration = bp.orchestration || 'subagent';
+  const reviewScope = getBlueprintReviewScope(bp);
+  const atFinalGate = isAtFinalOnlyGateBoundary(bp);
+  const flowLines = (nextPhase?.stages?.verify?.flows || [])
+    .filter(Boolean)
+    .map((f) => `${f.id}[${f.kind}/${f.role}${f.persistCheck ? '/persist' : ''}${f.note ? `·${f.note}` : ''}]`);
 
   const lines = [
     `【天工自动换脑续跑 · 第 ${nextCycle} 轮】项目「${projectTitle}」`,
     `- 工作区：${ws}`,
     `- 工程蓝图（唯一真相）：${bpRel}`,
     `- 交接看板：${boardRel}`,
+    `- 编排与评审：orchestration=${orchestration} | reviewScope=${reviewScope}${atFinalGate ? '（已全片验收，当前焦点：全工程聚合终审与分层实机 E2E）' : ''}`,
     `- 下一焦点阶段：${nextPhaseLabel}`,
     `- 换脑触发原因：${bp.runtime?.cycle?.lastYieldReason || 'watermark'}`,
+    ...(flowLines.length ? [`- 分层实机业务流（verify.flows）：${flowLines.join('；')}`] : []),
     '',
     '【必读与客观工作集】',
     ...recoveryBrief(bp, schedule, workset, nextPhase?.id || ''),
     '',
     '【执行要求】',
     `1. 首轮先执行 \`node "${resolvedCli}" status --workspace "${ws}" --compact\` 核对客观待办、待复核、待修与就绪批次；`,
-    '2. 主规划者严格遵守零业务代码写锁，所有编码与独立审查均派给对应工程师/审查员完成；',
+    `2. 主规划者严格遵守零业务代码写锁，所有编码与独立审查均按当前编排模式（${orchestration === 'subagent' ? 'invoke_subagent / send_message' : orchestration === 'swarm' ? 'swarm.add / post_message' : 'swarm / invoke_subagent'}）派给对应工程师/审查员完成；`,
     '3. 复用已核实且未失效的验收证据，严禁按旧对话印象或提交记录直接推断完工；',
     `4. 若后续再次触达上下文水位或压缩红线，收口当前波次后执行 \`node "${resolvedCli}" yield --workspace "${ws}"\` 释放租约并直接结束本轮，由天工 Sidecar 在确认空闲后自动拉起下一轮干净会话；`,
     '5. 读完蓝图与必要宪章后直接按就绪批次推进，无需复述计划，无需等待人工确认。'

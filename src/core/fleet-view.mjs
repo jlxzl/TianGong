@@ -40,7 +40,8 @@ import {
   readBlueprint,
   resolveBlueprintPath
 } from './blueprint.mjs';
-import { hasAcceptedSlice, isV2Blueprint, requiresMigration } from './blueprint-graph.mjs';
+import { getBlueprintReviewScope, hasAcceptedSlice, isFinalReviewPhase, isV2Blueprint, requiresMigration } from './blueprint-graph.mjs';
+import { readSubagentDescriptor } from './blueprint-evidence.mjs';
 import { liveSchedule } from './engineering-runtime.mjs';
 import { readEngineeringMetrics } from './engineering-metrics.mjs';
 import { redactSensitiveText } from './privacy-redact.mjs';
@@ -1842,15 +1843,35 @@ function enforceFleetResponseBudget(payload, maxResponseBytes) {
 const blueprintScopeMetaBySnapshot = new WeakMap();
 
 // 复用编队现有成员快照。静默等待、长命令和未确认的缺失均不是卡死证据（v2 覆盖全部活跃阶段）。
-export function observeBlueprintFleet(bp, members, schedule, activePhases = getActiveBlueprintPhases(bp)) {
+export function observeBlueprintFleet(bp, members, schedule, activePhases = getActiveBlueprintPhases(bp), { appDataDir } = {}) {
   const phasesToScan = activePhases.length > 0 ? activePhases : (getActiveBlueprintPhase(bp) ? [getActiveBlueprintPhase(bp)] : []);
   const waiting = bp.paused || bp.status === 'needs_confirmation';
   const observations = [];
+  const subRoleCache = new Map();
+  const agRoot = getAntigravityRoot(appDataDir);
+  const resolveMemberRole = (m) => {
+    const cid = String(m?.conversationId || '').trim();
+    if (!cid || !bp?.activeConversationId) return '';
+    if (!subRoleCache.has(cid)) {
+      const desc = readSubagentDescriptor(
+        { conversationId: cid, parentConversationId: m.parentConversationId || bp.activeConversationId },
+        agRoot
+      );
+      subRoleCache.set(cid, String(desc?.role || '').trim());
+    }
+    return subRoleCache.get(cid);
+  };
   for (const phase of phasesToScan) {
     for (const wave of phase?.stages?.build?.waves || []) {
       for (const slice of wave.slices) {
         if (slice.status !== 'in_progress') continue;
-        const matches = members.filter(m => !m.isRoot && m.depth === 1 && m.agentName === slice.owner);
+        const ownerLower = String(slice.owner || '').trim().toLowerCase();
+        const matches = members.filter((m) => {
+          if (m.isRoot || m.depth !== 1 || m.isWorkflowAgent || m.kind === 'workflow') return false;
+          if (String(m.agentName || '').trim().toLowerCase() === ownerLower) return true;
+          const subRole = resolveMemberRole(m);
+          return Boolean(subRole && subRole.toLowerCase() === ownerLower);
+        });
         const live = matches.filter(m => !m.killed);
         const state = waiting ? 'paused' : live.length > 1 ? 'duplicate' : !matches.length ? 'unconfirmed'
           : !live.length ? 'retired_before_merge' : live[0].isRunning ? 'running' : 'waiting';
@@ -1996,6 +2017,7 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, appDataDir, now
         id: blueprintText(p.id),
         title: blueprintText(p.title),
         status: engineering && p.status === 'completed' && !proof?.landed ? 'unverified' : p.status,
+        isFinalReview: isFinalReviewPhase(bp, p),
         baselineCommit: blueprintText(p.baselineCommit || p.stages?.land?.commitHash || ''),
         sliceCount: allSlices.length,
         completedSliceCount: completedSlices,
@@ -2003,6 +2025,15 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, appDataDir, now
         reviewRounds: Number(p.stages?.review?.rounds || 0),
         reviewCleanZero: Boolean(p.stages?.review?.cleanZero && (!engineering || proof?.reviewed)),
         verifyMode: p.stages?.verify?.mode || 'live',
+        verifyFlows: Array.isArray(p.stages?.verify?.flows)
+          ? p.stages.verify.flows.slice(0, 16).map((f) => ({
+              id: blueprintText(f?.id),
+              kind: blueprintText(f?.kind),
+              role: blueprintText(f?.role),
+              persistCheck: Boolean(f?.persistCheck),
+              note: blueprintText(f?.note || '', 120)
+            }))
+          : [],
         stages: stagesMap
       };
     });
@@ -2037,6 +2068,8 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, appDataDir, now
       version: bp.version || 1,
       id: blueprintText(bp.id),
       kind: bp.kind,
+      orchestration: blueprintText(bp.orchestration || ''),
+      reviewScope: getBlueprintReviewScope(bp),
       status: bp.status,
       projectTitle: blueprintText(bp.projectTitle),
       goal: blueprintText(bp.goal, 220),
@@ -2051,7 +2084,7 @@ function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, appDataDir, now
       activePhaseIds: activePhases.map(p => blueprintText(p.id)),
       incompleteGates: incompleteGates.map(s => blueprintText(s)),
       ...(scheduleSummary ? { scheduleSummary } : {}),
-      ...(bp.orchestration ? { coordination: observeBlueprintFleet(bp, members, sch, activePhases) } : {}),
+      ...(bp.orchestration ? { coordination: observeBlueprintFleet(bp, members, sch, activePhases, { appDataDir }) } : {}),
       scopeAudit,
       phases
     };

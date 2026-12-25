@@ -2041,8 +2041,8 @@ function buildStopLiveVerifyReason(analysis) {
 
   if (analysis.hasReadonlyBrowserOnlyAfterWrite) {
     return [
-      `【天工实机验证门禁】检测到本轮修改了前端交互或权限相关源码（${fileText}），但最后一次改动后仅向 browser 子代理下发了「全程只读 / 禁止提交」的界面巡检指令，尚未完成真实业务流 E2E 验证。`,
-      '本地开发/隔离测试机应执行真实写入、状态流转与刷新/重登持久化回显测试（测试数据统一打可识别前缀如 UAT-E2E-* 并测后清理），涉及角色权限改动须清态重登实测多角色显隐与越权拦截，以及核心反向防呆用例；严禁以单管理员只读看布局冒充完整端到端实测通过。',
+      `【天工实机验证门禁】检测到本轮修改了前端交互或权限相关源码（${fileText}），但最后一次改动后仅向 browser 子代理下发了「全程只读 / 禁止提交」的界面巡检指令，尚未完成分层真实业务流 E2E 验证。`,
+      '本地开发/隔离测试机应按分层 E2E 口径覆盖真实写入流（mutation + 刷新/重登 persistCheck 回显，测试数据统一打前缀如 UAT-E2E-* 并测后清理）、多角色清态重登显隐与后端越权拦截，以及核心反向防呆用例（negative）；严禁以单管理员只读（read）看布局冒充完整端到端实测通过。',
       DEGRADED_RISK_DISCLOSURE_REQUIREMENT
     ].join('\n');
   }

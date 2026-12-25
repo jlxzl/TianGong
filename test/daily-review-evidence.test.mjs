@@ -10,6 +10,8 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   extractBatchSearchDiffEvidence,
   extractBatchSearchHeadShowEvidence,
+  extractBatchSearchSpillInfo,
+  extractReadFileDeliveredSpillChunk,
   findUncoveredRanges,
   formatUncoveredGapLabel,
   inspectWorkspaceDiffTargets,
@@ -17,6 +19,7 @@ import {
   locatePostReviewEditSpans,
   parsePartialReadDeliveredRange,
   parseUnifiedDiffHunks,
+  reconstructSpillReadText,
   resolvePartialReadCoverage,
   validateCommittedHeadShowCommand,
   validateWorkingTreeGitDiffCommand,
@@ -512,7 +515,21 @@ test('工具函数边界：findUncoveredRanges、formatUncoveredGapLabel 与 loc
   assert.equal(formatUncoveredGapLabel('src/A.cs', [[12, 12], [30, 40]]), 'src/A.cs (L12, L30-40)');
   assert.equal(
     formatUncoveredGapLabel('src/A.cs', [[1, 2], [10, 12], [20, 22], [30, 32]]),
-    'src/A.cs (L1-2, L10-12, L20-22 等 4 处)'
+    'src/A.cs (L1-2, L10-12, L20-22, L30-32)'
+  );
+  // 超过 6 处时相邻行段（间隔 <= 30、跨度 <= 180）无损并拢，不隐藏尾部行号
+  assert.equal(
+    formatUncoveredGapLabel('src/session.mjs', [
+      [472, 473], [488, 488], [495, 503], [510, 515],
+      [652, 652], [654, 664], [674, 674], [682, 682], [695, 696], [698, 698]
+    ]),
+    'src/session.mjs (L472-515, L652-698)'
+  );
+  // 即使并拢后仍超过 8 段，也必须保留首尾行段，避免盲猜漏尾
+  const scattered = Array.from({ length: 10 }, (_, i) => [i * 300 + 10, i * 300 + 12]);
+  assert.equal(
+    formatUncoveredGapLabel('src/Big.mjs', scattered),
+    'src/Big.mjs (L10-12, L310-312, L610-612, L910-912, L1210-1212, ..., L2410-2412, L2710-2712 共 10 段)'
   );
   assert.equal(locatePostReviewEditSpans('a\nb\n', [{ isCreate: true, editSpans: [] }]).ok, false);
   assert.equal(locatePostReviewEditSpans('a\nb\n', [{ opaque: true, editSpans: [{ target: 'a', replacement: 'x' }] }]).ok, false);
@@ -1303,4 +1320,292 @@ test('已提交干净工作树按 --first-parent 跨多提交与合并提交精�
     }]]])
   });
   assert.equal(failedRangeInfo.targets.get(relKey)?.mode, 'full_file', 'rangeDiff 失败时必须 Fail-Closed 退化为 full_file，不可仅凭 editSpans 掩盖');
+});
+
+test('审后同文件多次重叠编辑逆序重放：精确还原审前基线与行号映射，未覆盖新改段仍 Fail-Closed', (t) => {
+  const env = createGitDailyReviewEnv(t);
+  mkdirSync(join(env.workspaceRoot, 'src'), { recursive: true });
+  const rel = 'src/Overlap.mjs';
+  const abs = join(env.workspaceRoot, rel);
+
+  const baseLines = Array.from({ length: 120 }, (_, i) => `export const v${i + 1} = ${i + 1};`);
+  writeFileSync(abs, baseLines.join('\n') + '\n', 'utf8');
+  env.git('add', '--', rel);
+  env.git('commit', '-qm', 'base-overlap');
+
+  // R1 审前：同时改 L20 与 L100
+  const r1Lines = baseLines.slice();
+  r1Lines[19] = 'export const v20 = "r1_v20";';
+  r1Lines[99] = 'export const v100 = "r1_v100";';
+
+  // R1 审后连续 3 次重叠编辑 L20 区域（后次编辑直接覆盖前次写入的块并改变总行数：120 -> 122 -> 123 -> 124）
+  const edit1Target = 'export const v19 = 19;\nexport const v20 = "r1_v20";\nexport const v21 = 21;';
+  const edit1Repl = 'export const v19 = 19;\nexport const v20 = "fix1";\nconst extra1 = 1;\nconst extra2 = 2;\nexport const v21 = 21;';
+  const edit2Target = 'export const v20 = "fix1";\nconst extra1 = 1;\nconst extra2 = 2;';
+  const edit2Repl = 'export const v20 = "fix2";\nconst extra1 = 10;\nconst extra1b = 11;\nconst extra2 = 2;';
+  const edit3Target = 'const extra1b = 11;\nconst extra2 = 2;';
+  const edit3Repl = 'const extra1b = 110;\nconst extra2 = 20;\nconst extra3 = 30;';
+
+  const finalText = (r1Lines.join('\n') + '\n')
+    .replace(edit1Target, edit1Repl)
+    .replace(edit2Target, edit2Repl)
+    .replace(edit3Target, edit3Repl);
+  writeFileSync(abs, finalText, 'utf8');
+
+  const postWrites = [
+    { turnIndex: 6, isCreate: false, opaque: false, editSpans: [{ target: edit1Target, replacement: edit1Repl }] },
+    { turnIndex: 8, isCreate: false, opaque: false, editSpans: [{ target: edit2Target, replacement: edit2Repl }] },
+    { turnIndex: 10, isCreate: false, opaque: false, editSpans: [{ target: edit3Target, replacement: edit3Repl }] }
+  ];
+  const loc = locatePostReviewEditSpans(finalText, postWrites);
+  assert.equal(loc.ok, true, '审后多次重叠编辑应按逆序重放成功定位');
+  assert.equal(loc.totalDelta, 4, '3 次重叠编辑累计净行数变化应为 +4');
+  assert.equal(loc.currentTotal, 124);
+  assert.equal(loc.allUniquelyAnchored, true);
+  assert.equal(loc.finalToOldLine.get(104), 100, 'L104 应精确映射回审前 L100');
+
+  const relKey = process.platform === 'win32' ? rel.toLowerCase() : rel;
+  const targetInfo = inspectWorkspaceDiffTargets(env.workspaceRoot, [rel]).targets.get(relKey);
+  const fileWrites = [
+    { turnIndex: 2, isCreate: false, opaque: false, editSpans: [{ target: 'export const v20 = 20;', replacement: 'export const v20 = "r1_v20";' }] },
+    ...postWrites
+  ];
+  const r1 = {
+    turnIndex: 4,
+    fullFiles: new Set(),
+    lineRangesByFile: new Map([[relKey, [[1, 30], [95, 110]]]]),
+    totalLinesByFile: new Map([[relKey, 120]]),
+    deletedFiles: new Set()
+  };
+  const r2Pass = {
+    turnIndex: 12,
+    fullFiles: new Set(),
+    lineRangesByFile: new Map([[relKey, [[18, 30]]]]),
+    totalLinesByFile: new Map([[relKey, 124]]),
+    deletedFiles: new Set()
+  };
+  const okCheck = verifyFileReviewCoverage({
+    workspaceRoot: env.workspaceRoot,
+    relPath: rel,
+    matchKey: relKey,
+    fileWrites,
+    targetInfo,
+    reviewRecords: [r1, r2Pass]
+  });
+  assert.equal(okCheck.verified, true, 'R1 覆盖旧 L100 且 R2 覆盖全部审后重叠编辑段时应放行');
+
+  // 反例：R2 漏读重叠编辑的最后一段（L23-24），必须拦截并指出精确缺口
+  const r2Miss = {
+    turnIndex: 12,
+    fullFiles: new Set(),
+    lineRangesByFile: new Map([[relKey, [[18, 21]]]]),
+    totalLinesByFile: new Map([[relKey, 124]]),
+    deletedFiles: new Set()
+  };
+  const missCheck = verifyFileReviewCoverage({
+    workspaceRoot: env.workspaceRoot,
+    relPath: rel,
+    matchKey: relKey,
+    fileWrites,
+    targetInfo,
+    reviewRecords: [r1, r2Miss]
+  });
+  assert.equal(missCheck.verified, false, 'R2 漏读审后重叠编辑尾段必须拦截');
+  assert.ok(missCheck.missingRanges?.length > 0);
+});
+
+test('端到端：fast_batch_search(git diff) Spill 落盘经 read_file 读回正常验真，跳过空洞或伪造路径 Fail-Closed', (t) => {
+  const env = createGitDailyReviewEnv(t);
+  mkdirSync(join(env.workspaceRoot, 'src'), { recursive: true });
+  const relA = 'src/SpillA.mjs';
+  const relB = 'src/SpillB.mjs';
+  const absA = join(env.workspaceRoot, relA);
+  const absB = join(env.workspaceRoot, relB);
+
+  const linesA = Array.from({ length: 80 }, (_, i) => `export const a${i + 1} = ${i + 1};`);
+  const linesB = Array.from({ length: 80 }, (_, i) => `export const b${i + 1} = ${i + 1};`);
+  writeFileSync(absA, linesA.join('\n') + '\n', 'utf8');
+  writeFileSync(absB, linesB.join('\n') + '\n', 'utf8');
+  env.git('add', '--', relA, relB);
+  env.git('commit', '-qm', 'base-spill');
+
+  const modA = linesA.slice();
+  modA[9] = 'export const a10 = 1000;';
+  modA[69] = 'export const a70 = 7000;';
+  writeFileSync(absA, modA.join('\n') + '\n', 'utf8');
+  const modB = linesB.slice();
+  modB[39] = 'export const b40 = 4000;';
+  writeFileSync(absB, modB.join('\n') + '\n', 'utf8');
+
+  const diffA = env.git('-c', 'core.quotepath=false', '-c', 'diff.noprefix=false', 'diff', '--', relA);
+  const diffB = env.git('-c', 'core.quotepath=false', '-c', 'diff.noprefix=false', 'diff', '--', relB);
+  const fullSpillText = `## Query 1 [git] diff -- ${relA}\n${diffA}\n## Query 2 [git] diff -- ${relB}\n${diffB}`;
+  const fullSpillLines = fullSpillText.replace(/\r\n/g, '\n').split('\n');
+  const spillPath = join(env.appDataDir, 'cache', 'agy-fast', 'spills', 'spill-1798210899999-batch_search-deadbeef.txt');
+  // 刻意不在磁盘创建 spillPath，验证完全基于 transcript_full.jsonl 内已送达内容核验
+  const inlineCutLine = 10;
+  const truncatedBatchOut =
+    fullSpillLines.slice(0, inlineCutLine).join('\n') +
+    '\n... [truncated: showed 300 of 3000 bytes]\n' +
+    `... [Full output saved: ${spillPath} (3.0 KB); inspect with read_file(StartLine, EndLine) or batch_search]`;
+
+  const spillInfo = extractBatchSearchSpillInfo(truncatedBatchOut);
+  assert.equal(spillInfo?.path, spillPath);
+  assert.equal(spillInfo?.inlineLines.length, inlineCutLine - 1);
+  // 反例：搜索结果正文中夹带非尾注的 "Full output saved: <absPath>" 文本不得被误识别为官方 spill
+  const bodySpoof = `## Query 1 [text] Full output saved\nFull output saved: ${spillPath}\nmore lines after it\n`;
+  assert.equal(extractBatchSearchSpillInfo(bodySpoof), null, '非尾部官方方括号格式的 Full output saved 行不可被误登为 spill');
+
+  const searchArgs = {
+    cwd: env.workspaceRoot,
+    queries: [
+      { type: 'git', pattern: `diff -- ${relA}` },
+      { type: 'git', pattern: `diff -- ${relB}` }
+    ]
+  };
+
+  // 1) 正向：内联前 9 行 + read_file 从第 8 行续读到末尾（无缝衔接）-> 覆盖 SpillA 与 SpillB 全量 hunk
+  const chunk1Body = `Showing lines 8-${fullSpillLines.length} of ${fullSpillLines.length}\n${fullSpillLines.slice(7).join('\n')}`;
+  const chunk1 = extractReadFileDeliveredSpillChunk(chunk1Body, { StartLine: 8, EndLine: fullSpillLines.length });
+  const stitched = reconstructSpillReadText(spillInfo.inlineLines, [chunk1]);
+  const parsed = extractBatchSearchDiffEvidence(searchArgs, stitched, env.workspaceRoot, (_r, p) => p);
+  const keyA = process.platform === 'win32' ? relA.toLowerCase() : relA;
+  const keyB = process.platform === 'win32' ? relB.toLowerCase() : relB;
+  assert.ok(parsed.hunksByFile.get(keyA)?.length >= 2, 'Spill 拼接后应覆盖 SpillA 全部 hunk');
+  assert.ok(parsed.hunksByFile.get(keyB)?.length >= 1, 'Spill 拼接后应覆盖 SpillB 全部 hunk');
+
+  // 2) 反例：中间存在未读空洞时插入截断哨兵，空洞后的未重新声明文件头的 hunk 不可错挂到前一个文件
+  const gapStart = fullSpillLines.findIndex((l) => l.startsWith('@@ -67,')) + 1;
+  assert.ok(gapStart > inlineCutLine);
+  const gappedChunk = extractReadFileDeliveredSpillChunk(
+    `Showing lines ${gapStart}-${fullSpillLines.length} of ${fullSpillLines.length}\n${fullSpillLines.slice(gapStart - 1).join('\n')}`,
+    { StartLine: gapStart, EndLine: fullSpillLines.length }
+  );
+  const gappedText = reconstructSpillReadText(spillInfo.inlineLines, [gappedChunk]);
+  const parsedGap = extractBatchSearchDiffEvidence(searchArgs, gappedText, env.workspaceRoot, (_r, p) => p);
+  const aRanges = parsedGap.hunksByFile.get(keyA) || [];
+  assert.equal(findUncoveredRanges([[70, 70]], aRanges).length, 1, '跨未读空洞后的孤立 hunk 不可错归 SpillA');
+
+  // 3) 端到端 Stop 放行 vs 伪造未登记 spill 文件拦截
+  const convOk = 'c-spill-ok';
+  const revOk = 'rev-spill-ok';
+  env.addConv(convOk);
+  env.registerReviewer(convOk, revOk, {
+    role: 'Code Reviewer',
+    typeName: 'research',
+    entries: [
+      { type: 'USER_INPUT', step_index: 0, created_at: '2026-12-25T15:00:05Z', content: 'review' },
+      {
+        type: 'PLANNER_RESPONSE', step_index: 1, model: 'gemini-4-helium-high', created_at: '2026-12-25T15:00:06Z',
+        tool_calls: [{ id: 's1', name: 'mcp_agy-fast_fast_batch_search', args: searchArgs }]
+      },
+      {
+        type: 'GENERIC', step_index: 2, tool_call_id: 's1', status: 'DONE', created_at: '2026-12-25T15:00:07Z',
+        content: `Created At: 2026-12-25T23:00:06+08:00\nCompleted At: 2026-12-25T23:00:07+08:00\n${truncatedBatchOut}`
+      },
+      {
+        type: 'PLANNER_RESPONSE', step_index: 3, model: 'gemini-4-helium-high', created_at: '2026-12-25T15:00:08Z',
+        tool_calls: [{ id: 'r1', name: 'read_file', args: { Path: spillPath, StartLine: 8, EndLine: fullSpillLines.length } }]
+      },
+      {
+        type: 'GENERIC', step_index: 4, tool_call_id: 'r1', status: 'DONE', created_at: '2026-12-25T15:00:09Z',
+        content: `Created At: 2026-12-25T23:00:08+08:00\nCompleted At: 2026-12-25T23:00:09+08:00\n${chunk1Body}`
+      },
+      {
+        type: 'PLANNER_RESPONSE', step_index: 5, model: 'gemini-4-helium-high', created_at: '2026-12-25T15:00:10Z',
+        tool_calls: [{ id: 'm1', name: 'send_message', args: { Recipient: convOk, Message: 'PASS 0/0/0' } }]
+      },
+      {
+        type: 'GENERIC', step_index: 6, tool_call_id: 'm1', status: 'DONE', created_at: '2026-12-25T15:00:11Z',
+        content: `Created At: 2026-12-25T23:00:10+08:00\nCompleted At: 2026-12-25T23:00:11+08:00\nMessage sent to "${convOk}".`
+      }
+    ]
+  });
+  env.writeMainTranscript(convOk, [
+    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T15:00:00Z', content: '改代码' },
+    {
+      type: 'PLANNER_RESPONSE', step_index: 2, created_at: '2026-12-25T15:00:01Z',
+      tool_calls: [
+        { id: 'w1', name: 'edit_file', args: { Path: relA, Target: 'a', Replacement: 'a\n'.repeat(35) } },
+        { id: 'w2', name: 'edit_file', args: { Path: relB, Target: 'b', Replacement: 'b\n'.repeat(35) } }
+      ]
+    },
+    { type: 'GENERIC', step_index: 3, tool_call_id: 'w1', status: 'DONE', created_at: '2026-12-25T15:00:02Z', content: 'Made 1 replacement' },
+    { type: 'GENERIC', step_index: 4, tool_call_id: 'w2', status: 'DONE', created_at: '2026-12-25T15:00:02Z', content: 'Made 1 replacement' },
+    {
+      type: 'PLANNER_RESPONSE', step_index: 5, created_at: '2026-12-25T15:00:04Z',
+      tool_calls: [{ id: 'inv1', name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Code Reviewer', Prompt: '请独立盲审本次改动的代码逻辑、边界条件与潜在回归风险' } }]
+    },
+    {
+      type: 'GENERIC', step_index: 6, tool_call_id: 'inv1', status: 'DONE', created_at: '2026-12-25T15:00:05Z',
+      content: `Created the following subagent:\n{"conversationId":"${revOk}"}`
+    }
+  ]);
+
+  const stopPass = dispatchHookEvent('Stop', {
+    conversationId: convOk,
+    workspacePaths: [env.workspaceRoot],
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+    executionNum: 0,
+    lastUserInput: '#skip-verify'
+  }, { ...env, now: Date.parse('2026-12-25T15:05:00Z') });
+  assert.deepEqual(stopPass, {}, '审查员经 fast_batch_search spill + read_file 完整读完 diff 后 Stop 应放行');
+
+  // 反例：审查员未执行 fast_batch_search，直接 read_file 读取伪造的同名 spill 文件 -> 必须拦截
+  const convFake = 'c-spill-fake';
+  const revFake = 'rev-spill-fake';
+  env.addConv(convFake);
+  env.registerReviewer(convFake, revFake, {
+    role: 'Code Reviewer',
+    typeName: 'research',
+    entries: [
+      { type: 'USER_INPUT', step_index: 0, created_at: '2026-12-25T15:00:05Z', content: 'review' },
+      {
+        type: 'PLANNER_RESPONSE', step_index: 1, model: 'gemini-4-helium-high', created_at: '2026-12-25T15:00:06Z',
+        tool_calls: [{ id: 'r1', name: 'read_file', args: { Path: spillPath, StartLine: 1, EndLine: fullSpillLines.length } }]
+      },
+      {
+        type: 'GENERIC', step_index: 2, tool_call_id: 'r1', status: 'DONE', created_at: '2026-12-25T15:00:07Z',
+        content: `Created At: 2026-12-25T23:00:06+08:00\nCompleted At: 2026-12-25T23:00:07+08:00\nShowing lines 1-${fullSpillLines.length} of ${fullSpillLines.length}\n${fullSpillText}`
+      },
+      {
+        type: 'PLANNER_RESPONSE', step_index: 3, model: 'gemini-4-helium-high', created_at: '2026-12-25T15:00:08Z',
+        tool_calls: [{ id: 'm1', name: 'send_message', args: { Recipient: convFake, Message: 'PASS 0/0/0' } }]
+      },
+      {
+        type: 'GENERIC', step_index: 4, tool_call_id: 'm1', status: 'DONE', created_at: '2026-12-25T15:00:09Z',
+        content: `Created At: 2026-12-25T23:00:08+08:00\nCompleted At: 2026-12-25T23:00:09+08:00\nMessage sent to "${convFake}".`
+      }
+    ]
+  });
+  env.writeMainTranscript(convFake, [
+    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T15:00:00Z', content: '改代码' },
+    {
+      type: 'PLANNER_RESPONSE', step_index: 2, created_at: '2026-12-25T15:00:01Z',
+      tool_calls: [
+        { id: 'w1', name: 'edit_file', args: { Path: relA, Target: 'a', Replacement: 'a\n'.repeat(35) } },
+        { id: 'w2', name: 'edit_file', args: { Path: relB, Target: 'b', Replacement: 'b\n'.repeat(35) } }
+      ]
+    },
+    { type: 'GENERIC', step_index: 3, tool_call_id: 'w1', status: 'DONE', created_at: '2026-12-25T15:00:02Z', content: 'Made 1 replacement' },
+    { type: 'GENERIC', step_index: 4, tool_call_id: 'w2', status: 'DONE', created_at: '2026-12-25T15:00:02Z', content: 'Made 1 replacement' },
+    {
+      type: 'PLANNER_RESPONSE', step_index: 5, created_at: '2026-12-25T15:00:04Z',
+      tool_calls: [{ id: 'inv1', name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Code Reviewer', Prompt: '请独立盲审本次改动的代码逻辑、边界条件与潜在回归风险' } }]
+    },
+    {
+      type: 'GENERIC', step_index: 6, tool_call_id: 'inv1', status: 'DONE', created_at: '2026-12-25T15:00:05Z',
+      content: `Created the following subagent:\n{"conversationId":"${revFake}"}`
+    }
+  ]);
+  const stopFake = dispatchHookEvent('Stop', {
+    conversationId: convFake,
+    workspacePaths: [env.workspaceRoot],
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+    executionNum: 0,
+    lastUserInput: '#skip-verify'
+  }, { ...env, now: Date.parse('2026-12-25T15:05:10Z') });
+  assert.equal(stopFake.decision, 'continue', '未经 fast_batch_search 声明的伪造 spill 读取不可放行');
 });

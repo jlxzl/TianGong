@@ -123,6 +123,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
         enabled: true,
         ctxThresholdTokens: 300000,
         finalItemMaxCtxTokens: 380000,
+        preFinalGateCtxTokens: 240000,
         maxCompactions: 1,
         maxWorkers: 35,
         maxCycles: 12,
@@ -457,6 +458,10 @@ export function sanitizeSettings(raw, opts = {}) {
     cycleCtxThreshold,
     clampNumber(sc.finalItemMaxCtxTokens, dqg.sessionCycle.finalItemMaxCtxTokens, 150000, 450000, true)
   );
+  const cyclePreFinalGateCtx = Math.min(
+    cycleCtxThreshold,
+    clampNumber(sc.preFinalGateCtxTokens, dqg.sessionCycle.preFinalGateCtxTokens, 120000, cycleCtxThreshold, true)
+  );
   // v1 时代 defaultOverviewRange 默认为 '7d'，历史保存过的旧配置文件会携带该旧默认值；升至 v2 时自动一次性迁移至 'cycle'
   const rawDefaultOverviewRange = (
     rawSchemaVersion !== null &&
@@ -583,6 +588,7 @@ export function sanitizeSettings(raw, opts = {}) {
           enabled: toBool(sc.enabled, dqg.sessionCycle.enabled),
           ctxThresholdTokens: cycleCtxThreshold,
           finalItemMaxCtxTokens: cycleFinalCtx,
+          preFinalGateCtxTokens: cyclePreFinalGateCtx,
           maxCompactions: clampNumber(sc.maxCompactions, dqg.sessionCycle.maxCompactions, 1, 5, true),
           maxWorkers: clampNumber(sc.maxWorkers, dqg.sessionCycle.maxWorkers, 0, 200, true),
           maxCycles: clampNumber(sc.maxCycles, dqg.sessionCycle.maxCycles, 1, 50, true),

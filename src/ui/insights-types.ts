@@ -915,10 +915,19 @@ export interface FleetBlueprintScopeAudit {
   outOfScope: string[];
 }
 
+export interface FleetBlueprintVerifyFlowSummary {
+  id: string;
+  kind: string;
+  role: string;
+  persistCheck?: boolean;
+  note?: string;
+}
+
 export interface FleetBlueprintPhaseSummary {
   id: string;
   title: string;
   status: string;
+  isFinalReview?: boolean;
   baselineCommit: string;
   sliceCount: number;
   completedSliceCount: number;
@@ -926,6 +935,7 @@ export interface FleetBlueprintPhaseSummary {
   reviewRounds: number;
   reviewCleanZero: boolean;
   verifyMode: string;
+  verifyFlows?: FleetBlueprintVerifyFlowSummary[];
   stages: {
     freeze: string;
     build: string;
@@ -933,6 +943,30 @@ export interface FleetBlueprintPhaseSummary {
     verify: string;
     land: string;
   };
+}
+
+export interface FleetBlueprintCoordinationObservation {
+  slice: string;
+  phaseId: string;
+  owner: string;
+  state: string;
+  needsReconciliation: boolean;
+}
+
+export interface FleetBlueprintCoordination {
+  mode: string;
+  paused: boolean;
+  observations: FleetBlueprintCoordinationObservation[];
+  verifiedAuthors: number;
+  verifiedReviewers: number;
+  repairs: number;
+  activePhaseIds?: string[];
+  coordinatorWriteLocked?: boolean;
+  generation?: number;
+  readyCount?: number;
+  inProgressCount?: number;
+  inReviewCount?: number;
+  blockedCount?: number;
 }
 
 export interface FleetBlueprintScheduleSummary {
@@ -949,6 +983,8 @@ export interface FleetBlueprintSummary {
   version?: number;
   id: string;
   kind: 'engineering' | 'research';
+  orchestration?: string;
+  reviewScope?: 'final_only' | 'per_phase' | string;
   status: string;
   projectTitle: string;
   goal: string;
@@ -963,6 +999,7 @@ export interface FleetBlueprintSummary {
   activePhaseIds?: string[];
   incompleteGates: string[];
   scheduleSummary?: FleetBlueprintScheduleSummary | null;
+  coordination?: FleetBlueprintCoordination | null;
   scopeAudit: FleetBlueprintScopeAudit | null;
   phases: FleetBlueprintPhaseSummary[];
 }

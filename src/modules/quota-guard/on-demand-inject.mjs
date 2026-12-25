@@ -20,7 +20,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, posix, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readQuotaSamples } from '../../core/antigravity-db.mjs';
+import { isReviewWorkerName, READ_ONLY_OR_SANDBOX_SUBAGENTS, readQuotaSamples } from '../../core/antigravity-db.mjs';
 import { detectCodegraphWorkspace, formatCodegraphInjectMessage } from '../../core/codegraph-detect.mjs';
 import { appendPendingSignal } from '../../core/friction-log.mjs';
 import { formatHostSubagentModelArg, isThirdPartyModel } from '../../core/models.mjs';
@@ -985,17 +985,35 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   };
   let uiInjectedByChannelA = false;
 
-  // 通道 A：只有主会话可以显式启动。成员按宿主给出的根会话找计划，不执行派工文本里的指令。
-  const eligibleForSwarmTable = !isMonitor && !isNarrator && (!isChild || selfKind === 'swarm_worker');
+  // 通道 A：只有主会话可以显式启动。成员（含 Swarm worker 与可写业务 subagent）按宿主给出的根会话找计划，不执行派工文本里的指令。
+  const selfAgentLower = String(hierarchy?.self?.agentName || '').trim().toLowerCase();
+  const isReadonlySubagentReview = Boolean(
+    isChild && selfKind === 'subagent' && (
+      /^\[readonly\]\s*\r?\nTG-TASK (?:review|final|visual|verify)\b/i.test(lastUserInput.trim()) ||
+      isReviewWorkerName(hierarchy?.self?.agentName || '') ||
+      /^(?:reviewer|final|visual|audit|recheck|verify|(?:light|l2)[-_]?review(?:er)?)(?:[-_]?\d+)?$/i.test(String(hierarchy?.self?.agentName || '').trim())
+    )
+  );
+  const isWritableBusinessSubagent = Boolean(
+    isChild && selfKind === 'subagent' && !READ_ONLY_OR_SANDBOX_SUBAGENTS.has(selfAgentLower) && !isReadonlySubagentReview
+  );
+  const eligibleForSwarmTable = !isMonitor && !isNarrator && (!isChild || selfKind === 'swarm_worker' || isWritableBusinessSubagent);
+  let activeEngineeringBpForRoot = null;
   if (eligibleForSwarmTable) {
     const rootId = isChild ? hierarchy.self.rootConversationId : conversationId;
     const triggeredByCommand = !isChild && hasSwarmSlashCommand(lastUserInput);
     const stateKey = `${conversationId}::onDemandSwarmRoleTable`;
     const prev = getStateKey(stateKey, { dataDir, now });
     let activeBp = resolveBoundActiveBlueprint(rootId, payload, ctx);
-    const shouldInject = isChild ? treeHasActiveSwarm && activeBp : triggeredByCommand || treeHasActiveSwarm || activeBp;
+    if (!isChild && activeBp && activeBp.kind === 'engineering' && ['ready', 'executing'].includes(activeBp.status)) {
+      activeEngineeringBpForRoot = activeBp;
+    }
+    const isSubagentOrchestrated = Boolean(activeBp && ['subagent', 'hybrid'].includes(activeBp.orchestration));
+    const shouldInject = isChild
+      ? Boolean(activeBp && (selfKind === 'swarm_worker' ? treeHasActiveSwarm : (isWritableBusinessSubagent && isSubagentOrchestrated)))
+      : Boolean(triggeredByCommand || treeHasActiveSwarm || activeBp);
     if (shouldInject) {
-      const tableText = formatSwarmRoleTableText(settings);
+      const tableText = formatSwarmRoleTableText(settings, { orchestration: activeBp?.orchestration || '' });
       const isV2 = Boolean(activeBp && isV2Blueprint(activeBp));
       const liveCtx = { ...ctx, conversationId, quotaSnapshot, parentConversationId: payload.parentConversationId,
         safetyBlocked: /^\/(?:pause|handoff)(?:\s|$)/i.test(lastUserInput.trim()),
@@ -1372,7 +1390,6 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
 
   // 通道 F：CodeGraph 索引自动感知与精确 projectPath 锚点（覆盖顶层主会话 + 非系统/非浏览器/非批量工作流子代理；无 .codegraph/ 零注入零写盘）
   let detectedCodegraph = null;
-  const selfAgentLower = String(hierarchy?.self?.agentName || '').trim().toLowerCase();
   const eligibleForCodegraph =
     !isMonitor &&
     !isNarrator &&
@@ -1426,6 +1443,7 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   if (
     !isChild &&
     !treeHasActiveSwarm &&
+    !activeEngineeringBpForRoot &&
     Number.isFinite(invNumForG) &&
     invNumForG >= 1 &&
     !hasEscapeHatch(lastUserInput, '#skip-research-remind') &&

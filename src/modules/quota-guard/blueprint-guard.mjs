@@ -49,6 +49,7 @@ import {
   validateBlueprint
 } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
+import { inspectSwarmBusinessWorkers } from '../../core/session-health.mjs';
 import { getStateKey, hasStateKey, markStateKey } from '../../core/state.mjs';
 import { hasEscapeHatch } from './helpers.mjs';
 
@@ -177,7 +178,7 @@ function isSubagentReadOnlyReview(subagent, { appDataDir } = {}) {
   return inspectSubagentPromptMode(brainRoot, cid) === 'readonly';
 }
 
-function listActiveWritableSubagents(hierarchy, { appDataDir } = {}) {
+export function listActiveWritableSubagents(hierarchy, { appDataDir } = {}) {
   return (hierarchy?.activeSubagents || []).filter((s) => {
     if (!s || !s.isRunning) return false;
     const lower = String(s.agentName || '').trim().toLowerCase();
@@ -262,21 +263,28 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
     if (live.has(name.toLowerCase())) return { error: `成员 ${name} 仍在途，请点名复用，禁止重派。` };
     const observer = isSwarmSystemRoleName(name);
     const matchedRepair = repairAttempts.find(att => att.memberName.toLowerCase() === name.toLowerCase());
-    const role = /^\[readonly\]\s*\r?\nTG-TASK (review|final|visual|verify) ([\w.-]+)(?:\s|$)/.exec(args.brief || '');
+    const dispatchText = String(args.brief ?? args.Prompt ?? args.prompt ?? '');
+    const role = /^\[readonly\]\s*\r?\nTG-TASK (review|final|visual|verify) ([\w.-]+)(?:\s|$)/.exec(dispatchText);
     const matchedSlice = role ? slices.find(s => s.id === role[2]) : null;
     const matchedPhase = role ? bp.phases.find(p => p.id === role[2]) : null;
     if (role && !matchedSlice && !matchedPhase) return { error:'只读任务未绑定本工程的阶段或切片' };
-    if (!direct && !matchedRepair && (role || observer || REVIEW_ONLY_NAME_RE.test(name))) {
-      if (members.length !== 1 || task != null || !readonlyHeader(args.brief) || hasScope(args) ||
-          writerNames.has(name.toLowerCase())) {
-        return { error: '独立审查和系统观察员须只读单派，brief 首行 [readonly]，不得含写范围或与任意作者/修复者重名。' };
+    if (!matchedRepair && (role || observer || REVIEW_ONLY_NAME_RE.test(name))) {
+      if (direct && observer) {
+        return { error: `系统观察员 ${name} 仅适用于 Swarm 编排，不可通过 invoke_subagent 派发。` };
       }
+      if (members.length !== 1 || task != null || !readonlyHeader(dispatchText) || hasScope(args) ||
+          writerNames.has(name.toLowerCase())) {
+        return { error: '独立审查和系统观察员须只读单派，brief / Prompt 首行 [readonly]，不得含写范围或与任意作者/修复者重名。' };
+      }
+      const reviewModel = direct
+        ? subagentModel(args, bp.activeConversationId, ctx.appDataDir, ctx.settings?.modules?.quotaGuard?.modelRouting)
+        : model;
       if (observer) {
-        if (!matches(model, roles.monitor)) return { error: `只读角色模型档位须为 ${roles.monitor}。` };
+        if (!matches(reviewModel, roles.monitor)) return { error: `只读角色模型档位须为 ${roles.monitor}。` };
         return { claims: [], review: '' };
       }
       if (role?.[1] === 'visual' || /^visual[-_]?\d+$/i.test(name)) {
-        if (!matches(model, roles.visualReviewer)) return { error: `只读角色模型档位须为 ${roles.visualReviewer}。` };
+        if (!matches(reviewModel, roles.visualReviewer)) return { error: `只读角色模型档位须为 ${roles.visualReviewer}。` };
         return { claims: [], review: '' };
       }
       // 终审（final）与只读核验（verify）保持严格锁定 core codeReviewer，零放宽基线
@@ -295,7 +303,7 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
         }
       }
       const uniqueAllowed = [...new Set(allowedModels)];
-      if (!uniqueAllowed.some(expected => matches(model, expected))) {
+      if (!uniqueAllowed.some(expected => matches(reviewModel, expected))) {
         return { error: `只读角色模型档位须为 ${uniqueAllowed.join(' 或 ')}。` };
       }
       return { claims: [], review: role && ['review', 'final'].includes(role[1]) ? role[2] : '' };
@@ -495,7 +503,7 @@ export function buildSwarmPlaybookAnchor(payload, ctx, bp, { isChild = false, ag
       ? (isV2Blueprint(bp) ? getActiveBlueprintPhases(bp).map(p => p.id) : [getActiveBlueprintPhase(bp)?.id].filter(Boolean))
       : [];
     const phaseTag = activeIds.length > 0 ? ` [${activeIds.join('/')}]` : '';
-    const v2Lock = bp && isV2Blueprint(bp) ? '；严禁越出本切片 writeScopes 或跳过独立复核自签放行' : '';
+    const v2Lock = bp && isV2Blueprint(bp) ? '；严禁越出本切片 writeScopes 或自签放行' : '';
     return [
       `【天工工程成员提醒${label}${phaseTag}】只改本切片授权范围内的文件与测试，完成核验后精简回报改了什么、测了什么、未解风险${v2Lock}。`,
       `- 遇缺环境/缺凭证/契约冲突时必须如实回报 BLOCKED/PARTIAL，禁止静默 Mock 或伪造通过。`
@@ -518,8 +526,9 @@ export function buildSwarmPlaybookAnchor(payload, ctx, bp, { isChild = false, ag
         .map(([cid]) => cid);
       const cycleState = bp.runtime?.cycle?.state || (bp.paused ? 'paused' : 'running');
       const cycleCount = Number(bp.runtime?.cycle?.cycleCount || 0);
+      const reviewScope = getBlueprintReviewScope(bp);
       lines.push(
-        `- 当前蓝图 (${BLUEPRINT_REL_PATH} v${bp.version}): 状态=${bp.status} | 活跃阶段=${phaseList} | 轮次=${cycleCount + 1} | 主规划写锁=${bp.runtime?.coordinatorWriteLocked ? '已锁(禁直写业务代码)' : '未锁'} | 自动换脑=${cycleState}`
+        `- 当前蓝图 (${BLUEPRINT_REL_PATH} v${bp.version}): 状态=${bp.status} | 评审=${reviewScope} | 活跃阶段=${phaseList} | 轮次=${cycleCount + 1} | 主规划写锁=${bp.runtime?.coordinatorWriteLocked ? '已锁(禁直写业务代码)' : '未锁'} | 自动换脑=${cycleState}`
       );
       if (frozenCids.length > 0) lines.push(`- 已冻结契约：${frozenCids.slice(0, 8).join('、')}`);
       if (bp.orchestration) {
@@ -569,7 +578,7 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
   const target = `${direct ? 'invoke_subagent' : 'swarm.add'}(${workerName || 'unnamed'})`;
   const deny = (detail, rule = 'require_swarm_blueprint') => {
     appendEvent({ ts: now, event: 'PreToolUse', rule, action: 'deny', conversationId, target, reason: detail }, { dataDir });
-    return { decision: 'deny', reason: `【天工 Swarm 蓝图前置门禁】${target} 整批未派工：${detail}` };
+    return { decision: 'deny', reason: `【天工工程蓝图前置门禁】${target} 整批未派工：${detail}` };
   };
   const wsHint = resolveWorkspaceHintFromPayload(payload);
   const binding = conversationId ? getBlueprintBinding(conversationId, { dataDir, now }) : null;
@@ -1422,7 +1431,9 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
   if (typeof getHierarchy === 'function') {
     const hierarchy = getHierarchy();
     if (hierarchy?.self?.isChild) return null;
+    if (listActiveWritableSubagents(hierarchy, { appDataDir: ctx.appDataDir }).length > 0) return null;
   }
+  if (inspectSwarmBusinessWorkers(conversationId, { appDataDir: ctx.appDataDir }).activeWorkers.length > 0) return null;
 
   if (bp.paused || requiresMigration(bp)) return null;
   const skipReview = hasEscapeHatch(lastUserInput, '#skip-review');
@@ -1463,10 +1474,11 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
   const wsDisplay = (bp.workspaceRoot || wsHint || '').replace(/\\/g, '/');
   const convArg = conversationId ? ` --conversation "${conversationId}"` : '';
   const cliPath = resolveBlueprintCliPath();
+  const isFinalOnly = getBlueprintReviewScope(bp) === 'final_only';
   const stageLabels = {
     freeze: '契约基线冻结（freeze）',
-    build: '切片实施与审改（build）',
-    review: '独立审改清零（review）',
+    build: isFinalOnly ? '切片实施与机检（build）' : '切片实施与审改（build）',
+    review: isFinalOnly ? '全工程聚合终审（review）' : '独立审改清零（review）',
     verify: '实机流程与视觉验证（verify）',
     land: '阶段收口与基线提交（land）'
   };

@@ -405,11 +405,17 @@ function memberDisplayName(member: Pick<FleetMemberNode, 'displayName' | 'agentN
   return member.displayName || member.agentName || member.title || member.conversationId;
 }
 
-function inferLiveMemberKind(live: LiveConversationSummary): FleetMemberKind {
+function inferLiveMemberKind(
+  live: LiveConversationSummary,
+  opts?: { orchestration?: string; hasSwarmPlan?: boolean }
+): FleetMemberKind {
   if ((live as { isWorkflowAgent?: boolean }).isWorkflowAgent) return 'workflow';
   const name = String(live.agentName || live.title || '').trim().toLowerCase();
   if (name === 'monitor' || /monitor|watchdog|看门狗/.test(name)) return 'monitor';
   if (/^(?:swarm[-_])?narrator(?:[-_]?\d+)?$/i.test(name)) return 'narrator';
+  if (!opts?.hasSwarmPlan && opts?.orchestration === 'subagent') {
+    return 'subagent';
+  }
   if (name && !/^(self|browser|image-generator|research|explore|planner|plan|coder|reviewer|tester)$/.test(name)) {
     return 'swarm_worker';
   }
@@ -1620,7 +1626,10 @@ export function mountSessionFleetView(
           const parent = memberMap.get(pid)!;
           const killed = Boolean(lv.killed);
           const isRunning = killed ? false : Boolean(lv.isRunning);
-          const synthKind = inferLiveMemberKind(lv);
+          const synthKind = inferLiveMemberKind(lv, {
+            orchestration: data?.blueprint?.orchestration,
+            hasSwarmPlan: Boolean(data?.hasSwarmPlan)
+          });
           const safeLiveAgent = lv.agentName && !GENERIC_AGENT_TOKENS.has(lv.agentName.trim().toLowerCase()) ? lv.agentName : '';
           const synth: FleetMemberNode = {
             conversationId: cid,
@@ -2124,12 +2133,12 @@ export function mountSessionFleetView(
     titleRow.appendChild(makeEl(doc, 'h2', 'tg-fleet-title', 'Agent 编队全景'));
 
     if (data && data.found) {
-      const planBadge = makeEl(
-        doc,
-        'span',
-        `tg-fleet-badge ${data.hasSwarmPlan ? 'is-plan-ready' : 'is-plan-none'}`,
-        data.hasSwarmPlan ? 'Swarm 计划已加载' : '无 Swarm 计划'
-      );
+      const isSubagentBp = !data.hasSwarmPlan && data.blueprint?.orchestration === 'subagent';
+      const badgeCls = data.hasSwarmPlan || isSubagentBp ? 'is-plan-ready' : 'is-plan-none';
+      const badgeLabel = data.hasSwarmPlan
+        ? 'Swarm 计划已加载'
+        : (isSubagentBp ? '子代理编排 (subagent)' : '无 Swarm 计划');
+      const planBadge = makeEl(doc, 'span', `tg-fleet-badge ${badgeCls}`, badgeLabel);
       if (data.swarmPlanPath) {
         planBadge.title = data.swarmPlanPath;
       }
@@ -2147,7 +2156,8 @@ export function mountSessionFleetView(
     metaRow.appendChild(makeEl(doc, 'span', 'tg-fleet-mono', anchorText + rootText));
     const hasSwarmFamily = Boolean(
       data?.hasSwarmPlan ||
-      model?.members.some((m) => m.kind === 'swarm_worker' || m.kind === 'monitor' || m.kind === 'narrator')
+      (data?.blueprint?.orchestration !== 'subagent' &&
+        model?.members.some((m) => m.kind === 'swarm_worker' || m.kind === 'monitor' || m.kind === 'narrator'))
     );
     const scopeHintText = hasSwarmFamily
       ? '聚焦全家族（含普通子代理）Token、成本与缓存透视；实时公告板与 @mention 图谱可配合右侧原生 Swarm 面板查看'
@@ -2304,7 +2314,7 @@ export function mountSessionFleetView(
     const lines = engineering && Array.isArray(sch?.lines) ? sch.lines : [];
     if (!bp.phases.length && !lines.length) return;
     const noProof = engineering && !lines.length;
-    const unverified = engineering && (noProof || !bp.phases.length || bp.phases.some(p => p.status !== 'completed'));
+    const unverified = engineering && (noProof || !bp.phases.length || bp.phases.some(p => !['completed', 'skipped'].includes(p.status)));
 
     const card = makeEl(doc, 'section', 'tg-fleet-section tg-fleet-blueprint');
     const head = makeEl(doc, 'div', 'tg-fleet-section-head tg-fleet-bp-head');
@@ -2327,9 +2337,21 @@ export function mountSessionFleetView(
     badges.appendChild(
       makeEl(doc, 'span', 'tg-fleet-badge tg-ctx-badge-muted', bp.kind === 'research' ? '只读调研' : `工程 (${bp.workspaceMode})`)
     );
-    if (bp.kind === 'engineering' && bp.cycleState) {
+    if (bp.kind === 'engineering' && bp.orchestration) {
+      const orchLabels: Record<string, string> = {
+        subagent: '子代理 subagent',
+        swarm: '蜂群 swarm',
+        hybrid: '混合 hybrid'
+      };
+      badges.appendChild(makeEl(doc, 'span', 'tg-fleet-badge tg-ctx-badge-muted', orchLabels[bp.orchestration] || bp.orchestration));
+    }
+    if (bp.kind === 'engineering' && bp.reviewScope) {
+      const scopeLabel = bp.reviewScope === 'final_only' ? '聚合终审 (final_only)' : '逐阶段审 (per_phase)';
+      badges.appendChild(makeEl(doc, 'span', 'tg-fleet-badge tg-ctx-badge-muted', scopeLabel));
+    }
+    if (bp.kind === 'engineering' && bp.cycleState && (bp.cycleState !== 'running' || (bp.cycleCount && bp.cycleCount > 0))) {
       const cycleLabels: Record<string, { label: string; cls: string }> = {
-        running: { label: bp.cycleCount ? `自动换脑 · 第 ${bp.cycleCount + 1} 轮` : '无人值守', cls: 'tg-ctx-badge-violet' },
+        running: { label: `自动换脑 · 第 ${(bp.cycleCount || 0) + 1} 轮`, cls: 'tg-ctx-badge-violet' },
         awaiting_fresh_session: { label: '等待拉起新会话', cls: 'tg-ctx-badge-cyan' },
         paused: { label: '已暂停换脑', cls: 'tg-ctx-badge-muted' },
         blocked: { label: '换脑受阻', cls: 'tg-ctx-badge-warn' },
@@ -2410,10 +2432,14 @@ export function mountSessionFleetView(
 
     if (activePhase) {
       const stageBar = makeEl(doc, 'div', 'tg-fleet-bp-stages');
+      const isFinalOnlyScope = bp.reviewScope === 'final_only';
+      const reviewLabel = isFinalOnlyScope
+        ? (activePhase.isFinalReview === false ? '3. 阶段复核' : '3. 全工程终审')
+        : '3. 独立终审';
       const stageDefs: Array<{ key: keyof typeof activePhase.stages; label: string }> = [
         { key: 'freeze', label: '1. 冻结' },
         { key: 'build', label: '2. 实施' },
-        { key: 'review', label: '3. 独立终审' },
+        { key: 'review', label: reviewLabel },
         { key: 'verify', label: '4. 验证' },
         { key: 'land', label: '5. 落地' }
       ];
@@ -2432,6 +2458,8 @@ export function mountSessionFleetView(
         let subText = stageStateLabel[stVal] || stVal;
         if (!noProof && stVal !== 'unverified' && def.key === 'build' && activePhase.sliceCount > 0) {
           subText = `${activePhase.completedSliceCount}/${activePhase.sliceCount} ${engineering ? '已验收' : '切片'}`;
+        } else if (def.key === 'review' && stVal === 'skipped' && isFinalOnlyScope && activePhase.isFinalReview === false) {
+          subText = '末阶段统一终审';
         } else if (!noProof && stVal !== 'unverified' && def.key === 'review' && activePhase.reviewRounds > 0) {
           subText = activePhase.reviewCleanZero ? `${activePhase.reviewRounds} 轮清零` : `第 ${activePhase.reviewRounds} 轮`;
         } else if (def.key === 'verify' && activePhase.verifyMode === 'degraded') {
@@ -2441,6 +2469,13 @@ export function mountSessionFleetView(
         stageBar.appendChild(step);
       }
       card.appendChild(stageBar);
+      if (Array.isArray(activePhase.verifyFlows) && activePhase.verifyFlows.length > 0) {
+        const flowsText = activePhase.verifyFlows
+          .slice(0, 8)
+          .map((f) => `${f.id}[${f.kind}/${f.role}${f.persistCheck ? '/persist' : ''}${f.note ? `·${f.note}` : ''}]`)
+          .join('；');
+        card.appendChild(makeEl(doc, 'div', 'tg-fleet-bp-goal', `分层实机业务流 (${activePhase.verifyFlows.length})：${flowsText}`));
+      }
     }
 
     const alerts: string[] = [];
@@ -2449,6 +2484,14 @@ export function mountSessionFleetView(
     }
     if (bp.envGaps.length > 0) {
       alerts.push(`真机环境缺口：${bp.envGaps.join('、')}`);
+    }
+    const coordAnomalies = (bp.coordination?.observations || []).filter((o) => o.needsReconciliation);
+    if (coordAnomalies.length > 0) {
+      const desc = coordAnomalies
+        .slice(0, 4)
+        .map((o) => `${o.slice}(${o.owner}: ${o.state === 'duplicate' ? '重复派发' : '未合流即退役'})`)
+        .join('、');
+      alerts.push(`编排异常待对账：${desc}`);
     }
     if (bp.scopeAudit && bp.scopeAudit.outOfScopeCount > 0) {
       alerts.push(

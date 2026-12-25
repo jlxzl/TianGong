@@ -50,12 +50,80 @@ export function getBlueprintReviewScope(bp) {
   return String(bp?.reviewScope || '').trim().toLowerCase() === 'final_only' ? 'final_only' : 'per_phase';
 }
 
+export function getFinalReviewPhase(bp) {
+  if (getBlueprintReviewScope(bp) !== 'final_only') return null;
+  if (!Array.isArray(bp?.phases) || bp.phases.length === 0) return null;
+  const activePhases = bp.phases.filter(p => p && p.status !== 'skipped');
+  return activePhases[activePhases.length - 1] || bp.phases[bp.phases.length - 1] || null;
+}
+
 export function isFinalReviewPhase(bp, phase) {
   if (getBlueprintReviewScope(bp) !== 'final_only') return true;
   if (!phase?.id || !Array.isArray(bp?.phases) || bp.phases.length === 0) return true;
-  const activePhases = bp.phases.filter(p => p && p.status !== 'skipped');
-  const lastPhase = activePhases[activePhases.length - 1] || bp.phases[bp.phases.length - 1];
+  const lastPhase = getFinalReviewPhase(bp);
   return Boolean(lastPhase && lastPhase.id === phase.id);
+}
+
+/**
+ * 解析切片在返修上限与终审检查点核验时对应的有效阶段：
+ * final_only 下前序阶段 review=skipped，当最终聚合阶段已进入 review=in_progress 且存在 checkpoint 时，
+ * 前序切片（含被总审打回的 freeze/契约切片，后者在 isFinalOnlyCrossPhaseRepair 中仍按契约规则触发下游失效）
+ * 均挂靠至最终阶段核验独立终审返修预算（+3 轮）。
+ */
+export function getEffectiveReviewPhaseForSlice(bp, slicePhase) {
+  if (getBlueprintReviewScope(bp) === 'final_only') {
+    const finalPhase = getFinalReviewPhase(bp);
+    if (finalPhase && finalPhase.id !== slicePhase?.id &&
+        finalPhase.stages?.review?.status === 'in_progress' && finalPhase.checkpoint) {
+      return finalPhase;
+    }
+  }
+  return slicePhase;
+}
+
+/**
+ * 判定切片是否处于 final_only 最终总审期的跨阶段定向返修（非契约/非 freeze 切片，不推倒前序阶段与无关下游）。
+ */
+export function isFinalOnlyCrossPhaseRepair(bp, slice, slicePhase) {
+  if (getBlueprintReviewScope(bp) !== 'final_only' || !slice || !slicePhase) return false;
+  const finalPhase = getFinalReviewPhase(bp);
+  return Boolean(
+    finalPhase &&
+    finalPhase.id !== slicePhase.id &&
+    finalPhase.stages?.review?.status === 'in_progress' &&
+    finalPhase.checkpoint &&
+    slice.kind !== 'freeze' &&
+    !(Array.isArray(slice.producesContracts) && slice.producesContracts.length > 0)
+  );
+}
+
+/**
+ * 判定 final_only 工程是否处于「全工程业务切片已验收、即将/正在进入最终聚合终审与分层实机 E2E」的自然交棒边界。
+ */
+export function isAtFinalOnlyGateBoundary(bp) {
+  if (!bp || bp.kind !== 'engineering' || getBlueprintReviewScope(bp) !== 'final_only') return false;
+  const finalPhase = getFinalReviewPhase(bp);
+  if (!finalPhase || hasLandedPhase(bp, finalPhase)) return false;
+  const activePhases = (bp.phases || []).filter(p => p && p.status !== 'skipped');
+  if (!activePhases.length) return false;
+  let sliceCount = 0;
+  for (const p of activePhases) {
+    for (const w of (p.stages?.build?.waves || [])) {
+      for (const s of (w?.slices || [])) {
+        if (!s || s.status === 'skipped') continue;
+        sliceCount += 1;
+        if (!hasAcceptedSlice(bp, s)) return false;
+      }
+    }
+  }
+  if (sliceCount === 0) return false;
+  const reviewStatus = finalPhase.stages?.review?.status || 'pending';
+  const verifyStatus = finalPhase.stages?.verify?.status || 'pending';
+  // 仅在尚未开启终审（review=pending 且无检查点）或终审已完尚未开启实机（review=completed && verify=pending）时判定为自然交棒边界，
+  // 避免主规划已选择在当前会话开启 review/verify=in_progress 后与 Stop 门禁信号打架。
+  const beforeFinalReview = reviewStatus === 'pending' && !finalPhase.checkpoint;
+  const beforeFinalVerify = reviewStatus === 'completed' && verifyStatus === 'pending';
+  return beforeFinalReview || beforeFinalVerify;
 }
 
 export function sliceRequiresReview(bp, slice) {

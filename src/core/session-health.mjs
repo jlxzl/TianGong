@@ -16,12 +16,24 @@ import { join } from 'node:path';
 import { readFileSyncWithRetry } from './atomic-fs.mjs';
 import {
   getAntigravityRoot,
+  isReviewWorkerName,
   isSwarmSystemRoleName,
   READ_ONLY_OR_SANDBOX_SUBAGENTS,
+  readConversationSummaries,
   readLatestGeneration,
   readQuotaSamples
 } from './antigravity-db.mjs';
-import { collectBlueprintGraph, evaluateCondition, getBlueprintReviewScope, hasAcceptedSlice, hasLandedPhase, isFinalReviewPhase } from './blueprint-graph.mjs';
+import {
+  collectBlueprintGraph,
+  evaluateCondition,
+  getBlueprintReviewScope,
+  getFinalReviewPhase,
+  hasAcceptedSlice,
+  hasLandedPhase,
+  isAtFinalOnlyGateBoundary,
+  isFinalReviewPhase,
+  sliceRequiresReview
+} from './blueprint-graph.mjs';
 import { safeSignalIdentifier } from './friction-log.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
 import { detectCredentialLabel, redactCredentialText } from './privacy-redact.mjs';
@@ -30,6 +42,7 @@ import { loadSettings } from './settings.mjs';
 import { getStateKey, markStateKey } from './state.mjs';
 
 const CHECKPOINT_LINE_RE = /"type"\s*:\s*"CHECKPOINT"/;
+const BLUEPRINT_READONLY_ROLE_RE = /^(?:reviewer|final|visual|audit|recheck|verify|(?:light|l2)[-_]?review(?:er)?)(?:[-_]?\d+)?$/i;
 
 function normalizeSlashPath(p) {
   return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '');
@@ -152,6 +165,7 @@ export function inspectSwarmBusinessWorkers(conversationId, { appDataDir } = {})
   );
   const membersPath = join(sysGenDir, 'swarm', 'members.json');
   let hasSwarm = false;
+  let swarmActiveWorkers = 0;
   let totalWorkers = 0;
   let unknown = false;
   const activeWorkers = [];
@@ -163,7 +177,7 @@ export function inspectSwarmBusinessWorkers(conversationId, { appDataDir } = {})
       const parsed = JSON.parse(raw?.replace(/^\uFEFF/, '') || 'null');
       const membersObj = parsed?.members;
       if (!membersObj || typeof membersObj !== 'object' || Array.isArray(membersObj)) {
-        return { hasSwarm: true, totalWorkers: 0, activeWorkers: [], unknown: true };
+        return { hasSwarm: true, swarmActiveWorkers: 0, totalWorkers: 0, activeWorkers: [], unknown: true };
       }
       for (const [name, info] of Object.entries(membersObj)) {
         const cleanName = String(name || '').trim();
@@ -173,20 +187,30 @@ export function inspectSwarmBusinessWorkers(conversationId, { appDataDir } = {})
         if (isSwarmSystemRoleName(cleanName)) continue;
         totalWorkers += 1;
         if (!info?.killed) {
+          swarmActiveWorkers += 1;
           activeWorkers.push(safeSignalIdentifier(cleanName));
         }
       }
     } catch {
-      return { hasSwarm: true, totalWorkers: 0, activeWorkers: [], unknown: true };
+      return { hasSwarm: true, swarmActiveWorkers: 0, totalWorkers: 0, activeWorkers: [], unknown: true };
     }
   }
 
-  // 同步核验 orchestration=subagent 下仍在运行中的非只读业务子代理（排除已空闲/已退役及 research/browser/系统观察员）
+  // 同步核验 orchestration=subagent 下仍在运行/排队中的非只读业务子代理（排除只读审查员并与宿主 DB 交叉核验防陈旧描述符假豁免）
+  const ACTIVE_SUBAGENT_STATES = new Set([
+    'SUBAGENT_STATE_RUNNING',
+    'SUBAGENT_STATE_QUEUED',
+    'SUBAGENT_STATE_STARTING',
+    'SUBAGENT_STATE_PENDING',
+    'SUBAGENT_STATE_INITIALIZING'
+  ]);
   const subagentsDir = join(sysGenDir, 'subagents');
   if (existsSync(subagentsDir)) {
     try {
       const files = readdirSync(subagentsDir).filter(f => f.endsWith('.json'));
       const seenActive = new Set(activeWorkers.map(n => n.toLowerCase()));
+      const seenSubagentIds = new Set();
+      const activeCandidates = [];
       for (const fn of files) {
         const raw = readFileSyncWithRetry(join(subagentsDir, fn));
         const desc = JSON.parse(raw?.replace(/^\uFEFF/, '') || 'null');
@@ -195,9 +219,37 @@ export function inspectSwarmBusinessWorkers(conversationId, { appDataDir } = {})
         const typeLower = String(sub.typeName || '').trim().toLowerCase();
         if (!typeLower || typeLower === 'worker' || READ_ONLY_OR_SANDBOX_SUBAGENTS.has(typeLower)) continue;
         const roleName = String(sub.role || typeLower).trim();
-        if (!roleName || isSwarmSystemRoleName(roleName)) continue;
+        if (!roleName || isSwarmSystemRoleName(roleName) || isReviewWorkerName(roleName) || BLUEPRINT_READONLY_ROLE_RE.test(roleName)) continue;
+        const cid = String(desc?.conversationId || desc?.id || fn.replace(/\.json$/i, '')).trim();
+        const subKey = cid.toLowerCase();
+        if (subKey && !seenSubagentIds.has(subKey)) {
+          seenSubagentIds.add(subKey);
+          totalWorkers += 1;
+        }
         const state = String(desc?.state || '').trim().toUpperCase();
-        if (state === 'SUBAGENT_STATE_RUNNING') {
+        if (ACTIVE_SUBAGENT_STATES.has(state)) {
+          activeCandidates.push({ cid, roleName });
+        }
+      }
+      if (activeCandidates.length > 0) {
+        const dbRowMap = new Map();
+        try {
+          const rows = readConversationSummaries({
+            appDataDir,
+            conversationIds: activeCandidates.map(c => c.cid).filter(Boolean)
+          });
+          for (const r of (Array.isArray(rows) ? rows : [])) {
+            if (r?.conversationId) dbRowMap.set(r.conversationId, r);
+          }
+        } catch {
+          // DB 不可读时保守沿用 JSON 状态
+        }
+        for (const { cid, roleName } of activeCandidates) {
+          const row = dbRowMap.get(cid);
+          // 若宿主 DB 已有该子代理记录且明确标记已结束/已杀死/非运行，说明 JSON 描述符陈旧滞留，不再误判为在途
+          if (row && (row.killed || row.isRunning === false || (row.status && row.status !== 'CASCADE_RUN_STATUS_RUNNING' && !row.notFullyIdle))) {
+            continue;
+          }
           const safe = safeSignalIdentifier(roleName);
           if (safe && !seenActive.has(safe.toLowerCase())) {
             seenActive.add(safe.toLowerCase());
@@ -211,8 +263,8 @@ export function inspectSwarmBusinessWorkers(conversationId, { appDataDir } = {})
   }
 
   return unknown
-    ? { hasSwarm, totalWorkers, activeWorkers, unknown: true }
-    : { hasSwarm, totalWorkers, activeWorkers };
+    ? { hasSwarm, swarmActiveWorkers, totalWorkers, activeWorkers, unknown: true }
+    : { hasSwarm, swarmActiveWorkers, totalWorkers, activeWorkers };
 }
 
 function parsePorcelainDirtyPaths(statusRaw) {
@@ -417,7 +469,8 @@ export function computeBlueprintWorkset(bp, graph = collectBlueprintGraph(bp)) {
       outstanding.push(`${key} 待修/受阻${reason ? '：' + reason : ''}`);
       if (hasSnapshot && reason) worksetFacts.push([key, 'repair', ev.outputDigest, reason]);
     } else if (slice.status === 'in_review' || slice.status === 'accepted' || slice.status === 'completed') {
-      outstanding.push(`${key} 待独立复核及验证${slice.verifyCmd ? '：' + slice.verifyCmd : ''}`);
+      const needReview = sliceRequiresReview(bp, slice);
+      outstanding.push(`${key} ${needReview ? '待独立复核及验证' : '待机检验收（免逐片审）'}${slice.verifyCmd ? '：' + slice.verifyCmd : ''}`);
       if (slice.status === 'in_review' && hasSnapshot) worksetFacts.push([key, 'review', ev.outputDigest]);
     }
   }
@@ -432,18 +485,34 @@ export function computeBlueprintWorkset(bp, graph = collectBlueprintGraph(bp)) {
     }
   }
 
+  const finalRepairedSet = new Set(Array.isArray(rt.finalReviewRepairedSlices) ? rt.finalReviewRepairedSlices : []);
   for (const phase of (bp?.phases || [])) {
     const evidence = rt.phaseEvidence?.[phase.id];
     if (hasLandedPhase(bp, phase)) {
       const fact = [phase.id, 'land', evidence.receiptRef];
       progressFacts.push(fact);
       worksetFacts.push(fact);
+      if (finalRepairedSet.size > 0) {
+        const repairedInPhase = (phase.stages?.build?.waves || [])
+          .flatMap(w => w?.slices || [])
+          .filter(s => finalRepairedSet.has(s.id))
+          .map(s => s.id);
+        if (repairedInPhase.length > 0) {
+          outstanding.push(`${phase.id} 含终审跨阶段返修切片（${repairedInPhase.join('、')}），待最终阶段汇总复验`);
+        }
+      }
       continue;
     }
     if (phase.status === 'pending' && !phase.checkpoint && !evidence) continue;
     if (phase.checkpoint?.digest) worksetFacts.push([phase.id, 'checkpoint', phase.checkpoint.digest]);
     if (evidence?.digest && !evidence.invalidated) {
       worksetFacts.push([phase.id, evidence.digest, evidence.finalAudited, evidence.visualVerified, evidence.regressionPassed]);
+      if (phase.stages?.review?.status === 'completed' || evidence.finalAudited) {
+        progressFacts.push([phase.id, 'review', evidence.digest, Boolean(evidence.finalAudited)]);
+      }
+      if (phase.stages?.verify?.status === 'completed' || evidence.regressionPassed || evidence.visualVerified) {
+        progressFacts.push([phase.id, 'verify', evidence.digest, Boolean(evidence.regressionPassed), Boolean(evidence.visualVerified)]);
+      }
     }
     const gaps = [];
     const reviewSkipped = getBlueprintReviewScope(bp) === 'final_only' && !isFinalReviewPhase(bp, phase) && phase.stages?.review?.status === 'skipped';
@@ -580,8 +649,19 @@ export function evaluateSessionCycleReadiness(bp, conversationId, {
   const coldMinCtx = Number(cp.coldStartMinCtxTokens || 150000);
   const coldIdleMin = Number(cp.coldStartIdleMinutes || 60);
 
+  const reviewScope = getBlueprintReviewScope(bp);
   const isFinalPhase = remainingCount === 1;
-  const ctxLimit = isFinalPhase ? sc.finalItemMaxCtxTokens : sc.ctxThresholdTokens;
+  const atFinalOnlyGate = reviewScope === 'final_only' && isAtFinalOnlyGateBoundary(bp);
+  const currentGenAttempts = (bp?.runtime?.attempts || []).filter(a =>
+    a && a.generation === (bp?.runtime?.generation || 1) &&
+    ['implement', 'freeze', 'repair'].includes(a.mode) &&
+    !['aborted', 'unconfirmed_timeout'].includes(a.status)
+  ).length;
+  const effectiveTotalWorkers = Math.max(workersInfo.totalWorkers, currentGenAttempts);
+  metrics.totalWorkers = effectiveTotalWorkers;
+
+  const ctxLimit = (reviewScope === 'per_phase' && isFinalPhase) ? sc.finalItemMaxCtxTokens : sc.ctxThresholdTokens;
+  const preFinalGateLimit = Math.min(ctxLimit, Number(sc.preFinalGateCtxTokens || 240000));
   const reasons = [];
   let primaryReason = '';
 
@@ -591,12 +671,15 @@ export function evaluateSessionCycleReadiness(bp, conversationId, {
   }
   if (ctxTokens >= ctxLimit) {
     primaryReason = primaryReason || 'watermark';
-    const label = isFinalPhase ? '末阶段质量保护上限' : '预防换脑水位';
+    const label = (reviewScope === 'per_phase' && isFinalPhase) ? '末阶段质量保护上限' : '预防换脑水位';
     reasons.push(`当前上下文约 ${Math.round(ctxTokens / 1000)}K tokens（已达${label} ≥ ${Math.round(ctxLimit / 1000)}K）`);
+  } else if (atFinalOnlyGate && ctxTokens >= preFinalGateLimit) {
+    primaryReason = primaryReason || 'pre_final_gate';
+    reasons.push(`全工程切片已验收、即将进入最终聚合终审与分层实机 E2E，当前上下文约 ${Math.round(ctxTokens / 1000)}K（≥ ${Math.round(preFinalGateLimit / 1000)}K），建议先交棒给全新干净会话专注终审验收`);
   }
-  if (!isFinalPhase && sc.maxWorkers > 0 && workersInfo.totalWorkers >= sc.maxWorkers) {
+  if (!isFinalPhase && sc.maxWorkers > 0 && effectiveTotalWorkers >= sc.maxWorkers) {
     primaryReason = primaryReason || 'workers';
-    reasons.push(`当前会话累计业务 worker ${workersInfo.totalWorkers} 个（已达蜂群规模上限 ≥ ${sc.maxWorkers} 个）`);
+    reasons.push(`当前会话累计业务成员 ${effectiveTotalWorkers} 个（已达单会话成员上限 ≥ ${sc.maxWorkers} 个）`);
   }
   if (idleMinutes > coldIdleMin && ctxTokens >= coldMinCtx) {
     primaryReason = primaryReason || 'cold_cache';
@@ -609,8 +692,10 @@ export function evaluateSessionCycleReadiness(bp, conversationId, {
     blockedBy: '',
     primaryReason,
     reasons,
+    reviewScope,
+    atFinalOnlyGate,
     isFinalPhase,
-    ctxLimit,
+    ctxLimit: atFinalOnlyGate ? preFinalGateLimit : ctxLimit,
     targetPhase,
     lastLandedPhase,
     metrics

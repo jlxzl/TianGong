@@ -379,12 +379,19 @@ const GAP = {
 /** receipts 必须来自已核实的当前候选，包含重试失败、未终态等负向事实。签认和授权不可由项目报告提供。 */
 export function evaluateAcceptanceRequirements(bp, options = {}) {
   const gaps = validateAcceptanceRequirements(bp);
-  const { phaseId, sliceId, scope = 'local' } = options;
+  const { phaseId, sliceId, onlySliceIds = null, scope = 'local' } = options;
   if (!SCOPES.includes(scope) || (phaseId && !list(bp?.phases).some(p => p?.id === phaseId)) ||
       (sliceId && (!owners(bp).get(sliceId) || (phaseId && owners(bp).get(sliceId) !== phaseId)))) gaps.push('验收范围或责任阶段、切片无效');
   if (gaps.length) return { ok: false, items: [], gaps };
+  const sliceFilterSet = onlySliceIds
+    ? new Set(onlySliceIds instanceof Set ? [...onlySliceIds] : Array.isArray(onlySliceIds) ? onlySliceIds : [])
+    : null;
   const order = orderedRequirements(bp.requirements.filter(r => r.scope === scope && (!phaseId || r.phaseId === phaseId)));
-  const selected = new Set(order.filter(r => !sliceId || r.sliceId === sliceId).map(r => r.id));
+  const selected = new Set(order.filter(r => {
+    if (sliceId && r.sliceId !== sliceId) return false;
+    if (sliceFilterSet && r.sliceId && !sliceFilterSet.has(r.sliceId)) return false;
+    return true;
+  }).map(r => r.id));
   for (let i = order.length - 1; i >= 0; i--) {
     if (selected.has(order[i].id)) for (const id of list(order[i].dependsOn)) selected.add(id);
   }

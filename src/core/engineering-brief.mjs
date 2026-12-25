@@ -1,6 +1,7 @@
 // 只投影已有事实，不发放写权，不从文件名猜测重要性或权限。
 import {
   getBlueprintReviewScope,
+  getEffectiveReviewPhaseForSlice,
   hasLandedPhase,
   isFinalReviewPhase,
   requiresMigration,
@@ -131,7 +132,7 @@ export function formatReadingIndex(full, scoped) {
 
 // 首屏只给可行动的差异，完整缺口、原始要求和命令仍由蓝图、执行板与 CLI 持有。
 export function recoveryBrief(bp, schedule, pack, phaseId, extraFiles) {
-  const lines = [`【可恢复工作集】审批 ${bp.approvalHash || '未确认'} · 换脑轮次 ${Number(bp.runtime?.cycle?.cycleCount || 0) + 1} · 主规划不得直写业务代码`];
+  const lines = [`【可恢复工作集】编排 ${bp.orchestration || 'subagent'} · 评审 ${getBlueprintReviewScope(bp)} · 审批 ${bp.approvalHash || '未确认'} · 换脑轮次 ${Number(bp.runtime?.cycle?.cycleCount || 0) + 1} · 主规划不得直写业务代码`];
   if (bp.nonGoals?.length) lines.push(`禁止越界：${bp.nonGoals.join('；')}`);
   return [...lines, ...formatRecovery(pack, schedule.report.lines, schedule.accepted.map(s => s.id)),
     ...readingBrief(bp, schedule, phaseId, extraFiles)];
@@ -182,28 +183,30 @@ export function engineeringReport(bp, schedule) {
   if (schedule.policy?.lines) lines.push(...schedule.policy.lines);
   const assignments = batch.filter(s => s.slice.autoTier && s.slice.tierReason).map(s => s.id + '=' + s.tier + '（' + s.slice.tierReason + '）');
   if (assignments.length) lines.push('已定档：' + assignments.join('、'));
-  if (inReview.length && !legacy) lines.push('派审前查 status 的 review，再用 check-acceptance --slice <编号> 核实必读、终审和主规划机检。缺项时补证，不重复确认交回。');
+  const needReviewSlices = inReview.filter(item => sliceRequiresReview(bp, item.slice));
+  const fastTrackSlices = inReview.filter(item => !sliceRequiresReview(bp, item.slice));
+  if (needReviewSlices.length && !legacy) lines.push('派审前查 status 的 review，再用 check-acceptance --slice <编号> 核实必读、终审和主规划机检。缺项时补证，不重复确认交回。');
+  else if (fastTrackSlices.length && !legacy) lines.push('免逐片审切片请主规划核对写归属并在当前快照跑通 verifyCmd 后，用 check-acceptance --slice <编号> 验真并直接 advance accepted。');
   const revision = bp.runtime?.revisions?.at(-1);
   if (revision) lines.push('最近调度修订：' + list(revision.targets) + ' · ' + revision.reason + '，按当前批准图执行。');
   if (gaps.length) lines.push(list(gaps, 4));
   if (schedule.globalBlockReason) lines.push(schedule.globalBlockReason);
   else if (batch.length) lines.push(`全图就绪：${list(batch.map(s => `${s.id}[${s.phaseId}]→${s.owner}`), 6)}（建议同批，派工前复核写权）。`);
-  const needReviewSlices = inReview.filter(item => sliceRequiresReview(bp, item.slice));
-  const fastTrackSlices = inReview.filter(item => !sliceRequiresReview(bp, item.slice));
   if (needReviewSlices.length) lines.push(`待独立复核：${list(needReviewSlices.map(s => s.id))}`);
   if (fastTrackSlices.length) lines.push(`待机检验收（免逐片审）：${list(fastTrackSlices.map(s => s.id))}`);
   const attempts = Array.isArray(bp.runtime?.attempts) ? bp.runtime.attempts : [];
   const repairAlerts = [];
   const hardStopAlerts = [];
   for (const phase of bp.phases) {
-    const phaseCpAt = Number(phase?.checkpoint?.firstAt || phase?.checkpoint?.at || 0) || 0;
+    const effectivePhase = getEffectiveReviewPhaseForSlice(bp, phase);
+    const phaseCpAt = Number(effectivePhase?.checkpoint?.firstAt || effectivePhase?.checkpoint?.at || 0) || 0;
     for (const s of phase.stages.build.waves.flatMap(w => w.slices)) {
       if (s.status === 'accepted' || s.status === 'skipped' || s.status === 'in_progress') continue;
       const valid = attempts.filter(a => a && a.sliceId === s.id && a.mode === 'repair' && a.status !== 'aborted');
       const reviewCount = valid.filter(a => a.repairKind !== 'build').length;
       const buildCount = valid.length - reviewCount;
       const ev = bp.runtime?.sliceEvidence?.[s.id] || {};
-      const limits = resolveSliceRepairLimits(phase, s, valid, {
+      const limits = resolveSliceRepairLimits(effectivePhase, s, valid, {
         extraBudget: ev.extraRepairBudget || 0,
         phaseReviewExtraBudget: ev.phaseReviewExtraRepairBudget || 0
       });

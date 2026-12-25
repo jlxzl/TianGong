@@ -559,7 +559,7 @@ export function parseUnifiedDiffHunks(diffText, workspaceRoot, localFn) {
       continue;
     }
 
-    if (line.startsWith('diff --git ') || line.startsWith('## Query ')) {
+    if (line.startsWith('diff --git ') || line.startsWith('## Query ') || line.startsWith('... [truncated')) {
       currentFile = '';
       currentIsDeleted = false;
     }
@@ -1037,9 +1037,213 @@ export function inspectExternalFileTarget(absPath, fileWrites = []) {
   }
 }
 
+const BATCH_SEARCH_SPILL_FOOTER_RE = /(?:\r?\n\.\.\.\s*\[truncated\b[^\r\n]*\])?\r?\n\.\.\.\s*\[Full output saved:\s*(.+?)(?:\s*\(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|bytes)\))?(?:\s*;\s*inspect with[^\r\n]*)?\]\s*$/i;
+const SHOWING_LINES_HEADER_RE = /^Showing lines (\d+)-(\d+) of (\d+)\r?\n/;
+
+/**
+ * 从 agy-fast fast_batch_search 截断回执尾部提取官方声明的 spill 落盘文件路径与内联完整前缀行。
+ * 严格锚定回执末尾的 `... [Full output saved: ...]` 尾注，拒绝正文中任意出现的文本行；内联前缀保守丢弃截断末行。
+ */
+export function extractBatchSearchSpillInfo(body) {
+  if (typeof body !== 'string' || !body) return null;
+  const m = BATCH_SEARCH_SPILL_FOOTER_RE.exec(body);
+  if (!m || !m[1]) return null;
+  const rawPath = m[1].trim().replace(/^['"]|['"]$/g, '');
+  if (!rawPath || (!isAbsolute(rawPath) && !/^[A-Za-z]:[\\/]/.test(rawPath))) return null;
+
+  const inlineRaw = m.index > 0 ? body.slice(0, m.index) : '';
+  const inlineLines = [];
+  if (inlineRaw) {
+    const split = inlineRaw.replace(/\r\n/g, '\n').split('\n');
+    // 截断前的最后一行可能被按字节截断，保守丢弃末行，仅保留 1..(K-1) 确定完整的内联前缀行
+    const safeCount = split.length > 1 ? split.length - 1 : 0;
+    for (let i = 0; i < safeCount; i += 1) {
+      inlineLines.push(split[i]);
+    }
+  }
+  return {
+    path: rawPath,
+    pathKey: absPathKey(rawPath),
+    inlineLines
+  };
+}
+
+/**
+ * 从审查员读取指定 spill 文件的 read_file 宿主回执中提取确定完整送达的行数据：
+ * - 常规 `Showing lines S-E of T`：直接映射 1-based 行号到正文行；
+ * - 字节分片 `Partial read`：支持带行号前缀的单页直取，以及同分块多页 `ByteOffset` 连续拼装后还原行文本。
+ */
+export function extractReadFileDeliveredSpillChunk(rawBody, args = {}) {
+  if (typeof rawBody !== 'string' || !rawBody) return null;
+  const showMatch = SHOWING_LINES_HEADER_RE.exec(rawBody);
+  if (showMatch) {
+    const first = Number(showMatch[1]);
+    const last = Number(showMatch[2]);
+    const total = Number(showMatch[3]);
+    if (
+      !Number.isInteger(first) || !Number.isInteger(last) || !Number.isInteger(total) ||
+      first < 1 || last < first || last > total
+    ) {
+      return null;
+    }
+    const payload = rawBody.slice(showMatch[0].length).replace(/\r\n/g, '\n');
+    const rawLines = payload.split('\n');
+    const expected = last - first + 1;
+    if (rawLines.length > expected && rawLines[rawLines.length - 1] === '') {
+      rawLines.pop();
+    }
+    if (rawLines.length < expected - 1) return null;
+    const count = Math.min(rawLines.length, expected);
+    const lines = new Map();
+    for (let i = 0; i < count; i += 1) {
+      lines.set(first + i, rawLines[i]);
+    }
+    return { kind: 'lines', first, last, total, lines };
+  }
+
+  const partialMatch = PARTIAL_READ_RE.exec(rawBody);
+  if (partialMatch) {
+    const first = Number(partialMatch[1]);
+    const last = Number(partialMatch[2]);
+    const total = Number(partialMatch[3]);
+    const byteStart = Number(partialMatch[4]);
+    const byteEnd = Number(partialMatch[5]);
+    const byteTotal = Number(partialMatch[6]);
+    const nextOffset = partialMatch[7] !== undefined ? Number(partialMatch[7]) : null;
+    if (
+      !Number.isInteger(first) || !Number.isInteger(last) || !Number.isInteger(total) ||
+      first < 1 || last < first || last > total ||
+      !Number.isInteger(byteStart) || !Number.isInteger(byteEnd) || !Number.isInteger(byteTotal) ||
+      byteStart < 0 || byteEnd <= byteStart || byteEnd > byteTotal
+    ) {
+      return null;
+    }
+    if (nextOffset !== null && nextOffset !== byteEnd) return null;
+    if (Number(args?.StartLine ?? 1) !== first) return null;
+    if (args?.EndLine != null && Math.min(Number(args.EndLine), total) !== last) return null;
+    if (Number(args?.ByteOffset ?? 0) !== byteStart) return null;
+
+    const payload = rawBody.slice(partialMatch[0].length);
+    if (!payload) return null;
+    const lines = new Map();
+    const rawLines = payload.replace(/\r\n/g, '\n').split('\n');
+    const endsWithNewline = /\n$/.test(payload);
+    if (endsWithNewline) {
+      rawLines.pop();
+    } else if (byteEnd < byteTotal) {
+      rawLines.pop();
+    }
+    if (byteStart > 0 && rawLines.length > 0) {
+      rawLines.shift();
+    }
+    let sawNumbered = false;
+    for (const line of rawLines) {
+      const lm = /^(\d+): (.*)$/.exec(line);
+      if (!lm) break;
+      const num = Number(lm[1]);
+      if (!Number.isInteger(num) || num < first || num > last) break;
+      sawNumbered = true;
+      lines.set(num, lm[2]);
+    }
+    if (!sawNumbered && byteStart === 0) {
+      for (let i = 0; i < rawLines.length && first + i <= last; i += 1) {
+        lines.set(first + i, rawLines[i]);
+      }
+    }
+    return {
+      kind: 'partial',
+      first,
+      last,
+      total,
+      byteStart,
+      byteEnd,
+      byteTotal,
+      payload,
+      lines
+    };
+  }
+
+  return null;
+}
+
+/**
+ * 将同一 fast_batch_search 调用的内联完整前缀与审查员后续对对应 spill 文件实际 read_file 读回的片段
+ * 按行号有序还原为连续文本；任何未读空洞处插入截断哨兵，防止跨空洞伪造 hunk 或错挂文件头。
+ */
+export function reconstructSpillReadText(inlineLines, spillChunks) {
+  const lineMap = new Map();
+  if (Array.isArray(inlineLines)) {
+    for (let i = 0; i < inlineLines.length; i += 1) {
+      lineMap.set(i + 1, inlineLines[i]);
+    }
+  }
+
+  const partialBlocks = new Map();
+  for (const chunk of spillChunks || []) {
+    if (!chunk) continue;
+    if (chunk.lines instanceof Map) {
+      for (const [ln, text] of chunk.lines) {
+        lineMap.set(ln, text);
+      }
+    }
+    if (chunk.kind === 'partial') {
+      const key = `${chunk.first}:${chunk.last}:${chunk.total}:${chunk.byteTotal}`;
+      if (!partialBlocks.has(key)) {
+        partialBlocks.set(key, { first: chunk.first, last: chunk.last, byteTotal: chunk.byteTotal, parts: [] });
+      }
+      partialBlocks.get(key).parts.push({ byteStart: chunk.byteStart, byteEnd: chunk.byteEnd, payload: chunk.payload });
+    }
+  }
+
+  // 若同一 Partial read 块经 ByteOffset 从 0 连续读至 byteTotal，按字节无缝拼回该块全部行
+  for (const block of partialBlocks.values()) {
+    const sorted = block.parts.slice().sort((a, b) => a.byteStart - b.byteStart || b.byteEnd - a.byteEnd);
+    let through = 0;
+    const buffers = [];
+    for (const part of sorted) {
+      if (part.byteStart > through) break;
+      if (part.byteEnd <= through) continue;
+      const partBuf = Buffer.from(String(part.payload || ''), 'utf8');
+      const skipBytes = through - part.byteStart;
+      if (skipBytes > partBuf.length) break;
+      const takeLen = Math.min(partBuf.length - skipBytes, part.byteEnd - through);
+      if (takeLen <= 0) break;
+      buffers.push(partBuf.subarray(skipBytes, skipBytes + takeLen));
+      through += takeLen;
+    }
+    if (through === block.byteTotal && buffers.length > 0) {
+      const fullText = Buffer.concat(buffers).toString('utf8').replace(/\r\n/g, '\n');
+      const rawLines = fullText.split('\n');
+      const expected = block.last - block.first + 1;
+      if (rawLines.length > expected && rawLines[rawLines.length - 1] === '') rawLines.pop();
+      const count = Math.min(rawLines.length, expected);
+      for (let i = 0; i < count; i += 1) {
+        const lineNum = block.first + i;
+        const m = /^(\d+): (.*)$/.exec(rawLines[i]);
+        lineMap.set(lineNum, m && Number(m[1]) === lineNum ? m[2] : rawLines[i]);
+      }
+    }
+  }
+
+  if (lineMap.size === 0) return '';
+  const sortedNums = [...lineMap.keys()].sort((a, b) => a - b);
+  const out = [];
+  if (sortedNums[0] > 1) {
+    out.push('... [truncated: unread gap]');
+  }
+  for (let i = 0; i < sortedNums.length; i += 1) {
+    if (i > 0 && sortedNums[i] > sortedNums[i - 1] + 1) {
+      out.push('... [truncated: unread gap]');
+    }
+    out.push(lineMap.get(sortedNums[i]));
+  }
+  return out.join('\n');
+}
+
 /**
  * 将审后编辑动作（Target/Replacement）精确定位到当前磁盘文件行号，并计算净行数变化 delta。
- * 只要存在新建覆盖、不透明编辑或任意编辑无法定位到磁盘，返回 { ok: false }（Fail-Closed）。
+ * 支持同一文件审后多次连续重叠编辑（按逆序重放还原至审前基线，同时产出 finalToOldLine 精确行映射）。
+ * 只要存在新建覆盖、不透明编辑或任意编辑无法逆序定位，返回 { ok: false }（Fail-Closed）。
  */
 export function locatePostReviewEditSpans(diskText, postWrites) {
   if (typeof diskText !== 'string' || !Array.isArray(postWrites) || postWrites.length === 0) {
@@ -1049,18 +1253,33 @@ export function locatePostReviewEditSpans(diskText, postWrites) {
   const fileLines = splitFileLines(diskText);
   const diskEndsWithNewline = /\r?\n$/.test(diskText);
   const currentTotal = fileLines.length;
-  const requiredRanges = [];
+  const flatSpans = [];
+  for (const w of postWrites) {
+    if (!w || w.isCreate || w.opaque || !Array.isArray(w.editSpans) || w.editSpans.length === 0) {
+      return { ok: false, requiredRanges: [], anchoredEdits: [], totalDelta: 0 };
+    }
+    for (const span of w.editSpans) {
+      flatSpans.push(span);
+    }
+  }
+  if (flatSpans.length === 0) {
+    return { ok: false, requiredRanges: [], anchoredEdits: [], totalDelta: 0 };
+  }
+
+  // 每条记录保留当前工作行文本与对应的最终磁盘 1-based 行号（被逆序还原出的旧行记 null）
+  let work = fileLines.map((text, idx) => ({ text, finalLine: idx + 1 }));
+  const dirtyFinalLines = new Set();
   const anchoredEdits = [];
   let totalDelta = 0;
   let allUniquelyAnchored = true;
 
-  const findBlockMatches = (linesToMatch) => {
+  const findBlockMatches = (arr, linesToMatch) => {
     const out = [];
     if (!linesToMatch.length) return out;
-    for (let i = 0; i <= fileLines.length - linesToMatch.length; i += 1) {
+    for (let i = 0; i <= arr.length - linesToMatch.length; i += 1) {
       let matched = true;
       for (let j = 0; j < linesToMatch.length; j += 1) {
-        if (fileLines[i + j] !== linesToMatch[j]) {
+        if (arr[i + j].text !== linesToMatch[j]) {
           matched = false;
           break;
         }
@@ -1070,75 +1289,125 @@ export function locatePostReviewEditSpans(diskText, postWrites) {
     return out;
   };
 
-  for (const w of postWrites) {
-    if (!w || w.isCreate || w.opaque || !Array.isArray(w.editSpans) || w.editSpans.length === 0) {
+  const markDirtyRange = (startIdx, endIdx) => {
+    for (let k = startIdx; k < endIdx; k += 1) {
+      const fl = work[k]?.finalLine;
+      if (Number.isInteger(fl) && fl >= 1) dirtyFinalLines.add(fl);
+    }
+  };
+
+  for (let sIdx = flatSpans.length - 1; sIdx >= 0; sIdx -= 1) {
+    const span = flatSpans[sIdx];
+    let normTarget = String(span.target || '').replace(/\r\n/g, '\n');
+    let normRepl = String(span.replacement || '').replace(/\r\n/g, '\n');
+    // 兼容 edit_file 带尾换行符的场景：双边同带尾换行直接剥离；或单边 replacement 带尾换行且文件自身以换行结尾时，仅允许在文件末尾匹配时剥离
+    const bothTrailingNl = normTarget.endsWith('\n') && normRepl.endsWith('\n');
+    if (bothTrailingNl) {
+      normTarget = normTarget.slice(0, -1);
+      normRepl = normRepl.slice(0, -1);
+    }
+    let aLines = splitLinesLf(normTarget);
+    let bLines = splitLinesLf(normRepl);
+
+    if (bLines.length === 0 || (bLines.length === 1 && bLines[0] === '' && normRepl === '')) {
+      // 纯删空块无法靠 replacement 锚定
       return { ok: false, requiredRanges: [], anchoredEdits: [], totalDelta: 0 };
     }
-    for (const span of w.editSpans) {
-      let normTarget = String(span.target || '').replace(/\r\n/g, '\n');
-      let normRepl = String(span.replacement || '').replace(/\r\n/g, '\n');
-      // 兼容 edit_file 带尾换行符的场景：双边同带尾换行直接剥离；或单边 replacement 带尾换行且文件自身以换行结尾时，仅允许在文件末尾匹配时剥离
-      const bothTrailingNl = normTarget.endsWith('\n') && normRepl.endsWith('\n');
-      if (bothTrailingNl) {
-        normTarget = normTarget.slice(0, -1);
-        normRepl = normRepl.slice(0, -1);
-      }
-      let aLines = splitLinesLf(normTarget);
-      let bLines = splitLinesLf(normRepl);
 
-      if (bLines.length === 0 || (bLines.length === 1 && bLines[0] === '' && normRepl === '')) {
-        // 纯删空块无法靠 replacement 锚定
-        return { ok: false, requiredRanges: [], anchoredEdits: [], totalDelta: 0 };
+    let rawIndices = findBlockMatches(work, bLines);
+    if (rawIndices.length === 0 && !bothTrailingNl && diskEndsWithNewline && normRepl.endsWith('\n')) {
+      const trimmedRepl = normRepl.slice(0, -1);
+      const trimmedBLines = splitLinesLf(trimmedRepl);
+      const trimmedTarget = normTarget.endsWith('\n') ? normTarget.slice(0, -1) : normTarget;
+      const eofIdx = work.length - trimmedBLines.length;
+      const eofMatches = findBlockMatches(work, trimmedBLines).filter((pos) => pos === eofIdx);
+      if (eofMatches.length === 1) {
+        aLines = splitLinesLf(trimmedTarget);
+        bLines = trimmedBLines;
+        rawIndices = eofMatches;
       }
+    }
 
-      let rawIndices = findBlockMatches(bLines);
-      if (rawIndices.length === 0 && !bothTrailingNl && diskEndsWithNewline && normRepl.endsWith('\n')) {
-        const trimmedRepl = normRepl.slice(0, -1);
-        const trimmedBLines = splitLinesLf(trimmedRepl);
-        const trimmedTarget = normTarget.endsWith('\n') ? normTarget.slice(0, -1) : normTarget;
-        const eofIdx = fileLines.length - trimmedBLines.length;
-        const eofMatches = findBlockMatches(trimmedBLines).filter((pos) => pos === eofIdx);
-        if (eofMatches.length === 1) {
-          aLines = splitLinesLf(trimmedTarget);
-          bLines = trimmedBLines;
-          rawIndices = eofMatches;
+    if (rawIndices.length === 0) {
+      return { ok: false, requiredRanges: [], anchoredEdits: [], totalDelta: 0 };
+    }
+
+    const delta = bLines.length - aLines.length;
+    totalDelta += delta;
+
+    let prefix = 0;
+    const minLen = Math.min(aLines.length, bLines.length);
+    while (prefix < minLen && aLines[prefix] === bLines[prefix]) prefix += 1;
+    let suffix = 0;
+    const maxSuf = minLen - prefix;
+    while (
+      suffix < maxSuf &&
+      aLines[aLines.length - 1 - suffix] === bLines[bLines.length - 1 - suffix]
+    ) {
+      suffix += 1;
+    }
+    const coreLen = bLines.length - prefix - suffix;
+
+    for (const pos of rawIndices) {
+      if (coreLen > 0) {
+        markDirtyRange(pos + prefix, pos + prefix + coreLen);
+      } else {
+        // 纯删行（夹在上下文 prefix/suffix 之间）：锚定紧邻的 1–2 个可见最终行
+        const anchorIdx = Math.min(work.length - 1, pos + prefix);
+        if (anchorIdx >= 0) {
+          const fl1 = work[anchorIdx]?.finalLine;
+          if (Number.isInteger(fl1) && fl1 >= 1) {
+            dirtyFinalLines.add(fl1);
+            if (fl1 + 1 <= currentTotal) dirtyFinalLines.add(fl1 + 1);
+          }
         }
       }
+    }
 
-      if (rawIndices.length === 0) {
+    if (rawIndices.length > 1) {
+      allUniquelyAnchored = false;
+      // 多处重复匹配时，若前面还有待逆序还原的更早编辑，无法唯一回退文本（Fail-Closed）
+      if (sIdx > 0) {
         return { ok: false, requiredRanges: [], anchoredEdits: [], totalDelta: 0 };
       }
+      continue;
+    }
 
-      const delta = bLines.length - aLines.length;
-      totalDelta += delta;
+    const pos = rawIndices[0];
+    const startFl = coreLen > 0
+      ? work[pos + prefix]?.finalLine
+      : work[Math.min(work.length - 1, pos + prefix)]?.finalLine;
+    const endFl = coreLen > 0
+      ? work[pos + prefix + coreLen - 1]?.finalLine
+      : (Number.isInteger(startFl) ? Math.min(currentTotal, startFl + 1) : null);
+    if (Number.isInteger(startFl) && Number.isInteger(endFl) && startFl <= endFl) {
+      anchoredEdits.push({ start: startFl, end: endFl, delta });
+    }
 
-      let prefix = 0;
-      const minLen = Math.min(aLines.length, bLines.length);
-      while (prefix < minLen && aLines[prefix] === bLines[prefix]) prefix += 1;
-      let suffix = 0;
-      const maxSuf = minLen - prefix;
-      while (
-        suffix < maxSuf &&
-        aLines[aLines.length - 1 - suffix] === bLines[bLines.length - 1 - suffix]
-      ) {
-        suffix += 1;
+    // 逆序还原 work[pos .. pos+bLines.length) -> aLines，保留未变前后缀的 finalLine 映射
+    const restored = new Array(aLines.length);
+    for (let k = 0; k < aLines.length; k += 1) {
+      let mappedFinal = null;
+      if (k < prefix) {
+        mappedFinal = work[pos + k]?.finalLine ?? null;
+      } else if (k >= aLines.length - suffix) {
+        const tailOffset = aLines.length - k;
+        mappedFinal = work[pos + bLines.length - tailOffset]?.finalLine ?? null;
       }
-      const coreLen = bLines.length - prefix - suffix;
+      restored[k] = { text: aLines[k], finalLine: mappedFinal };
+    }
+    work.splice(pos, bLines.length, ...restored);
+  }
 
-      const matches = rawIndices.map((i) => {
-        const s = Math.max(1, Math.min(currentTotal, i + prefix + 1));
-        const e = coreLen > 0
-          ? Math.max(s, Math.min(currentTotal, s + coreLen - 1))
-          : Math.min(currentTotal, s + 1);
-        return [s, e];
-      });
-
-      if (matches.length > 1) {
-        allUniquelyAnchored = false;
-      } else {
-        anchoredEdits.push({ start: matches[0][0], end: matches[0][1], delta });
+  const requiredRanges = mergeLineRanges([...dirtyFinalLines].map((ln) => [ln, ln]));
+  let finalToOldLine = null;
+  if (allUniquelyAnchored) {
+    finalToOldLine = new Map();
+    for (let i = 0; i < work.length; i += 1) {
+      const fl = work[i].finalLine;
+      if (Number.isInteger(fl) && fl >= 1 && !dirtyFinalLines.has(fl)) {
+        finalToOldLine.set(fl, i + 1);
       }
-      requiredRanges.push(...matches);
     }
   }
 
@@ -1146,9 +1415,10 @@ export function locatePostReviewEditSpans(diskText, postWrites) {
     ok: true,
     allUniquelyAnchored,
     currentTotal,
-    requiredRanges: mergeLineRanges(requiredRanges),
+    requiredRanges,
     anchoredEdits: anchoredEdits.sort((a, b) => a.start - b.start),
-    totalDelta
+    totalDelta,
+    finalToOldLine
   };
 }
 
@@ -1254,6 +1524,29 @@ export function verifyFileReviewCoverage({
   return { verified: false, mode };
 }
 
+function mapFinalSpanToOldRange(part, located, oldTotal) {
+  if (located.finalToOldLine instanceof Map) {
+    const oldStart = located.finalToOldLine.get(part[0]);
+    const oldEnd = located.finalToOldLine.get(part[1]);
+    if (
+      !Number.isInteger(oldStart) || !Number.isInteger(oldEnd) ||
+      oldStart < 1 || oldEnd > oldTotal ||
+      (oldEnd - oldStart) !== (part[1] - part[0])
+    ) {
+      return null;
+    }
+    return [oldStart, oldEnd];
+  }
+  let deltaAbove = 0;
+  for (const ed of located.anchoredEdits) {
+    if (ed.end < part[0]) deltaAbove += ed.delta;
+  }
+  const oldStart = part[0] - deltaAbove;
+  const oldEnd = part[1] - deltaAbove;
+  if (oldStart < 1 || oldEnd > oldTotal) return null;
+  return [oldStart, oldEnd];
+}
+
 /**
  * 针对 targeted_fix_after_review：末轮审后定向小修（< minChangedLines 且无新文件）对应的行段免再审，
  * 但仍严格按行数不变量核验全部审前改动已被原审查员 100% 覆盖。
@@ -1289,31 +1582,13 @@ function verifyWithExemptTargetedFix({
   if (targetInfo?.mode === 'hunks' && Array.isArray(targetInfo.hunks) && located.allUniquelyAnchored) {
     const uncovered = [];
     for (const hunk of targetInfo.hunks) {
-      if (located.anchoredEdits.some((ed) => rangesOverlap(hunk, [ed.start, ed.end]))) {
-        // 若审后小修只覆盖了 hunk 的一部分，剥离审后小修区间，仅豁免小修部分、剩余部分仍须原审查覆盖
-        const nonExemptParts = findUncoveredRanges([hunk], located.requiredRanges);
-        if (nonExemptParts.length === 0) continue;
-        for (const part of nonExemptParts) {
-          let deltaAbove = 0;
-          for (const ed of located.anchoredEdits) {
-            if (ed.end < part[0]) deltaAbove += ed.delta;
-          }
-          const oldStart = part[0] - deltaAbove;
-          const oldEnd = part[1] - deltaAbove;
-          if (oldStart < 1 || oldEnd > oldTotal || findUncoveredRanges([[oldStart, oldEnd]], postLastRanges).length > 0) {
-            uncovered.push(part);
-          }
+      const nonExemptParts = findUncoveredRanges([hunk], located.requiredRanges);
+      if (nonExemptParts.length === 0) continue;
+      for (const part of nonExemptParts) {
+        const mapped = mapFinalSpanToOldRange(part, located, oldTotal);
+        if (!mapped || findUncoveredRanges([mapped], postLastRanges).length > 0) {
+          uncovered.push(part);
         }
-        continue;
-      }
-      let deltaAbove = 0;
-      for (const ed of located.anchoredEdits) {
-        if (ed.end < hunk[0]) deltaAbove += ed.delta;
-      }
-      const oldStart = hunk[0] - deltaAbove;
-      const oldEnd = hunk[1] - deltaAbove;
-      if (oldStart < 1 || oldEnd > oldTotal || findUncoveredRanges([[oldStart, oldEnd]], postLastRanges).length > 0) {
-        uncovered.push(hunk);
       }
     }
     if (uncovered.length === 0) return { verified: true };
@@ -1388,18 +1663,13 @@ function tryIncrementalVerification({
         if (notInR2.length === 0) continue;
         for (const part of notInR2) {
           // 防御不变量：审后编辑区间已由 postMissing === 0 保证被 R2 覆尽，若仍重叠则拒绝借 R1
-          if (located.anchoredEdits.some((ed) => rangesOverlap(part, [ed.start, ed.end]))) {
+          if (located.requiredRanges.some((r) => rangesOverlap(part, r))) {
             uncovered.push(part);
             continue;
           }
-          // 反推至 R1 时刻的精确旧行号：减去严格位于 part 上方的审后编辑净行数变化
-          let deltaAbove = 0;
-          for (const ed of located.anchoredEdits) {
-            if (ed.end < part[0]) deltaAbove += ed.delta;
-          }
-          const oldStart = part[0] - deltaAbove;
-          const oldEnd = part[1] - deltaAbove;
-          if (oldStart < 1 || oldEnd > oldTotal || findUncoveredRanges([[oldStart, oldEnd]], r1Ranges).length > 0) {
+          // 反推至 R1 时刻的精确旧行号（支持审后多次重叠编辑后的精确行映射）
+          const mapped = mapFinalSpanToOldRange(part, located, oldTotal);
+          if (!mapped || findUncoveredRanges([mapped], r1Ranges).length > 0) {
             uncovered.push(part);
           }
         }
@@ -1412,13 +1682,38 @@ function tryIncrementalVerification({
   return bestMissing ? { verified: false, missingRanges: bestMissing } : { verified: false };
 }
 
+function coalesceDisplayRanges(ranges, { maxGap = 30, maxSpan = 180 } = {}) {
+  if (!Array.isArray(ranges) || ranges.length <= 1) return ranges || [];
+  const out = [ranges[0].slice()];
+  for (let i = 1; i < ranges.length; i += 1) {
+    const [s, e] = ranges[i];
+    const last = out[out.length - 1];
+    if (s - last[1] <= maxGap && e - last[0] + 1 <= maxSpan) {
+      if (e > last[1]) last[1] = e;
+    } else {
+      out.push([s, e]);
+    }
+  }
+  return out;
+}
+
 /**
- * 格式化单个文件的缺口提示标签，如 `Foo.cs (L120-135, L480)`
+ * 格式化单个文件的缺口提示标签，如 `Foo.cs (L120-135, L480)`。
+ * 缺口较多时先将相邻（间隔 <= 30 行、单段 <= 180 行）的零碎行段并拢为无损补读区间；
+ * 即使仍超 8 段也保留首尾行段（绝不隐藏文件末尾漏审行号导致二次盲猜拦截）。
  */
 export function formatUncoveredGapLabel(path, missingRanges) {
   const ranges = mergeLineRanges(missingRanges || []);
   if (!ranges.length) return path;
-  const shown = ranges.slice(0, 3).map(([s, e]) => (s === e ? `L${s}` : `L${s}-${e}`));
-  const suffix = ranges.length > 3 ? ` 等 ${ranges.length} 处` : '';
-  return `${path} (${shown.join(', ')}${suffix})`;
+  const fmt = ([s, e]) => (s === e ? `L${s}` : `L${s}-${e}`);
+  if (ranges.length <= 6) {
+    return `${path} (${ranges.map(fmt).join(', ')})`;
+  }
+  const coalesced = coalesceDisplayRanges(ranges);
+  if (coalesced.length <= 8) {
+    return `${path} (${coalesced.map(fmt).join(', ')})`;
+  }
+  const head = coalesced.slice(0, 5).map(fmt).join(', ');
+  const tail = coalesced.slice(-2).map(fmt).join(', ');
+  return `${path} (${head}, ..., ${tail} 共 ${coalesced.length} 段)`;
 }

@@ -492,7 +492,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.15.0';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.15.1';
 
 const RULE_LABELS: Record<string, string> = {
   block_3p_model_switch: '禁切 3P 池',
@@ -531,6 +531,12 @@ const RULE_LABELS: Record<string, string> = {
   blueprint_session_cycled: 'Sidecar 自动换脑拉起新会话',
   blueprint_cycle_hard_stopped: '自动换脑无进展硬停',
   blueprint_cycle_paused_low_quota: '低配额暂停自动换脑',
+  blueprint_cycle_orphan_spawn: '自动换脑孤儿会话待核查',
+  blueprint_cycle_spawn_unconfirmed: '自动换脑建会结果未确认',
+  blueprint_cycle_spawn_failed: '自动换脑拉起新会话失败',
+  single_session_delegate_allow: '单会话胶水委派放行',
+  single_session_delegate_guard: '单会话胶水委派串行拦截',
+  route_delegate_subagent_model: '胶水子代理 L2 模型路由',
   safety_fence_fs: '事中安全围栏 · 越界删除',
   safety_fence_secret: '事中安全围栏 · 凭据保护',
   safety_fence_sql: '事中安全围栏 · SQL 防毁',
@@ -543,12 +549,16 @@ const RULE_LABELS: Record<string, string> = {
 
 const ACTION_LABELS: Record<string, string> = {
   deny: '拦截',
+  allow: '放行',
   force_ask: '确认',
   overwrite: '改写',
   terminate: '熔断',
   inject: '提示',
   continue: '续跑',
   spawn: '拉起',
+  warn: '警告',
+  block: '阻断',
+  pause: '暂停',
   anomaly: '异常',
   updated: '已热更新',
   failed: '失败',

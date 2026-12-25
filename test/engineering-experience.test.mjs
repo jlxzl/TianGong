@@ -63,15 +63,24 @@ const records = ctx => join(ctx.dataDir, 'engineering-experience');
 const collect = ctx => assert.ok(collectFrictionSignalsOnce(ctx).deliveryBackfill);
 const pending = ctx => listInboxProposals({ ...ctx, status: 'pending' });
 
-test('真实派工、交回与独立验收：按宿主实测模型归档，未确认时间不作耗时', t => {
+test('真实派工、交回与独立验收：按宿主实测模型归档，未确认时间不作耗时；final_only 免逐片审待终审后固化', t => {
   const ctx = fixture(t), proof = createBlueprintProof(ctx);
-  const init = initBlueprint({ ...plan(ctx, 'real'), envCheck: { checked: true } }, ctx);
+  const init = initBlueprint({ ...plan(ctx, 'real'), reviewScope: 'per_phase', envCheck: { checked: true } }, ctx);
   assert.ok(init.ok, JSON.stringify(init.validation));
   proof.accept('private-slice');
   const now = proof.opts();
   assert.equal(stats(now).samples, 1);
   assert.equal(stats(now).l2Samples, 1);
   assert.equal(stats(now).medianMs, null);
+
+  // final_only 下免逐片审普通切片在最终总审完成前不提前写入 0 返修样本，防拉低 L2 返修率
+  const ctx2 = fixture(t), proof2 = createBlueprintProof(ctx2);
+  const init2 = initBlueprint({ ...plan(ctx2, 'final-only-exp'), reviewScope: 'final_only', envCheck: { checked: true } }, ctx2);
+  assert.ok(init2.ok, JSON.stringify(init2.validation));
+  proof2.accept('private-slice');
+  assert.equal(stats(proof2.opts()).samples, 0);
+  proof2.land('P');
+  assert.equal(stats(proof2.opts()).samples, 1);
 });
 
 test('新工程按跨工程的同类 L2 返修率固化自动档位，关闭自动演进后不采信', t => {

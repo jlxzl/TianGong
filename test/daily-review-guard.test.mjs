@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -1494,6 +1495,184 @@ test('send_message 唤醒已知审查员支持“复核修改行段/修复”表
 
   assert.equal(runCase('已针对上轮意见完成修复，请只用 read_file 复核以下修改行段并确认无问题').reasonCode, 'reviewed');
   assert.equal(runCase('请作为原审查员核查本次补丁修复点并回报结论').reasonCode, 'reviewed');
+  assert.equal(runCase('请补充 read_file 以下最后 2 处尾部行段并核对无误后回复 PASS').reasonCode, 'reviewed');
+  assert.equal(runCase('请补读上述改动行段并补证向主会话回报').reasonCode, 'reviewed');
   assert.equal(runCase('无需复核以下修改行段，直接结束即可').reasonCode, 'no_review_after_write');
+  assert.equal(runCase('无需补读上述改动行段，直接结束即可').reasonCode, 'no_review_after_write');
+  assert.equal(runCase('不需要核验本次改动，跳过即可').reasonCode, 'no_review_after_write');
   assert.equal(runCase('请帮我检查一下项目目录结构和 README 文档说明').reasonCode, 'no_review_after_write');
+});
+
+test('PreInvocation 审前预检：支持 invocationNum=0 异步消息唤醒、刚回报短暂 isRunning 竞态及后台构测兜底，且不误伤新用户输入或仍在途并行审查员', (t) => {
+  const env = createDailyReviewEnv();
+  t.after(env.cleanup);
+
+  // 1) invocationNum=0 异步唤醒 + 审查员 Role 为英文 Verifier + 审查员刚发 send_message 尚处 RUNNING 竞态
+  const convRace = 'c-pre-inv-reactive-race';
+  env.addConv(convRace);
+  const subId = `${convRace}-verifier`;
+  const spawnEntry = makeSubagentEntry(4, { role: 'Final Readonly Verifier A', prompt: '请独立核验本次改动代码逻辑与潜在回归风险' });
+  const reviewMsgs = attachReviewMember(env, convRace, spawnEntry, {
+    path: 'src/a.mjs',
+    id: subId,
+    role: 'Final Readonly Verifier A'
+  });
+  // 模拟审查员刚发出 send_message 后 0.5s 还在输出收尾一句：DB 状态仍为 RUNNING
+  env.addConv(subId, { parentId: convRace, agentName: 'research', status: 'CASCADE_RUN_STATUS_RUNNING' });
+  env.writeTranscript(convRace, [
+    { type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>\n请全量实施并收口\n</USER_REQUEST>' },
+    makeEditEntry(2, 'src/a.mjs', 40),
+    makeEditEntry(3, 'src/b.mjs', 30),
+    ...reviewMsgs,
+    { type: 'PLANNER_RESPONSE', step_index: 8, content: '已派出只读核验员，等待回报。' },
+    {
+      type: 'SYSTEM_MESSAGE',
+      step_index: 9,
+      created_at: '2026-12-10T01:00:10Z',
+      content: `[Message] timestamp=2026-12-10T01:00:10Z sender=${subId} priority=MESSAGE_PRIORITY_HIGH content=PASS 0/0/0`
+    }
+  ]);
+
+  // 1a) 若 invocationNum=0 且 lastUserInput 已是全新的用户提问（含短子串如「收口」，尚未落入 transcript），绝不误触发预检
+  const freshUserRes = dispatchHookEvent('PreInvocation', {
+    conversationId: convRace,
+    workspacePaths: [env.workspaceRoot],
+    invocationNum: 0,
+    lastUserInput: '另外帮我看看 README 怎么写'
+  }, env);
+  const freshUserText = (freshUserRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
+  assert.doesNotMatch(freshUserText, /天工审前预检/, '全新用户输入（invocationNum=0）不应误触发上一轮审前预检');
+
+  const shortSubstrUserRes = dispatchHookEvent('PreInvocation', {
+    conversationId: convRace,
+    workspacePaths: [env.workspaceRoot],
+    invocationNum: 0,
+    lastUserInput: '收口'
+  }, env);
+  const shortSubstrText = (shortSubstrUserRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
+  assert.doesNotMatch(shortSubstrText, /天工审前预检/, '短回复子串作为新用户指令时不应被上一轮包含关系误放行');
+
+  // 1b) 异步 [Message] 唤醒（invocationNum=0 且 lastUserInput 仍为当前轮指令）：即使审查员刚发完消息 DB 仍短暂 RUNNING，也必须提前捕获 src/b.mjs 漏覆
+  const reactiveRes = dispatchHookEvent('PreInvocation', {
+    conversationId: convRace,
+    workspacePaths: [env.workspaceRoot],
+    invocationNum: 0,
+    lastUserInput: '请全量实施并收口'
+  }, env);
+  const reactiveText = (reactiveRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
+  assert.match(reactiveText, /天工审前预检/, 'invocationNum=0 的审查回报异步唤醒必须触发审前预检');
+  assert.match(reactiveText, /src\/b\.mjs/, '应精准指出漏覆文件 src/b.mjs');
+
+  // 2) 并行两名审查员：A 已回报但 B 仍在运行且尚未发 [Message] -> 必须继续等待 B，不可过早注入缺口
+  const convParallel = 'c-pre-inv-parallel-wait';
+  env.addConv(convParallel);
+  const subA = `${convParallel}-rev-a`;
+  const subB = `${convParallel}-rev-b`;
+  const spawnA = makeSubagentEntry(4, { role: 'Reviewer A', prompt: '请独立审查 src/a.mjs 改动逻辑与风险' });
+  const spawnB = makeSubagentEntry(5, { role: 'Reviewer B', prompt: '请独立审查 src/b.mjs 改动逻辑与风险' });
+  const msgsA = attachReviewMember(env, convParallel, spawnA, { path: 'src/a.mjs', id: subA, role: 'Reviewer A' });
+  const msgsB = attachReviewMember(env, convParallel, spawnB, { path: 'src/b.mjs', id: subB, role: 'Reviewer B' });
+  env.addConv(subB, { parentId: convParallel, agentName: 'research', status: 'CASCADE_RUN_STATUS_RUNNING' });
+  env.writeTranscript(convParallel, [
+    { type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>\n双路并审\n</USER_REQUEST>' },
+    makeEditEntry(2, 'src/a.mjs', 40),
+    makeEditEntry(3, 'src/b.mjs', 30),
+    ...msgsA,
+    ...msgsB,
+    { type: 'PLANNER_RESPONSE', step_index: 10, content: '等待双路回报。' },
+    {
+      type: 'SYSTEM_MESSAGE',
+      step_index: 11,
+      created_at: '2026-12-10T01:00:10Z',
+      content: `[Message] timestamp=2026-12-10T01:00:10Z sender=${subA} priority=MESSAGE_PRIORITY_HIGH content=A 组完成`
+    }
+  ]);
+  const waitRes = dispatchHookEvent('PreInvocation', {
+    conversationId: convParallel,
+    workspacePaths: [env.workspaceRoot],
+    invocationNum: 0,
+    lastUserInput: '双路并审'
+  }, env);
+  const waitText = (waitRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
+  assert.doesNotMatch(waitText, /天工审前预检/, '另一名并行审查员仍在途且未回报时，预检应继续等待不误催');
+
+  // 3) 后台 npm test 完工唤醒（invocationNum=0，状态已为 reviewed 且存在漏覆）-> 兜底触发审前预检
+  const convBgTest = 'c-pre-inv-bg-test';
+  env.addConv(convBgTest);
+  const subBg = `${convBgTest}-rev`;
+  const msgsBg = attachReviewMember(env, convBgTest, makeSubagentEntry(4), { path: 'src/a.mjs', id: subBg });
+  const bgTaskLogUri = pathToFileURL(join(env.appDataDir, 'brain', convBgTest, '.system_generated', 'tasks', 'task-9.log')).href;
+  env.writeTranscript(convBgTest, [
+    { type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>\n跑完全量测试后收口\n</USER_REQUEST>' },
+    makeEditEntry(2, 'src/a.mjs', 40),
+    makeEditEntry(3, 'src/b.mjs', 30),
+    ...msgsBg,
+    {
+      type: 'PLANNER_RESPONSE', step_index: 8, created_at: '2026-12-10T01:00:08Z',
+      tool_calls: [{ id: 't1', name: 'run_command', args: { CommandLine: 'npm test' } }]
+    },
+    {
+      type: 'GENERIC', step_index: 9, tool_call_id: 't1', status: 'DONE', created_at: '2026-12-10T01:00:09Z',
+      content: `Created At: 2026-12-10T09:00:08+08:00\nTool is running as a background task with task id: ${convBgTest}/task-9`
+    },
+    { type: 'PLANNER_RESPONSE', step_index: 10, created_at: '2026-12-10T01:00:10Z', content: '等待全量测试完成。' },
+    {
+      type: 'SYSTEM_MESSAGE', step_index: 11, source: 'SYSTEM', status: 'DONE', created_at: '2026-12-10T01:01:10Z',
+      content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T01:01:10Z sender=${convBgTest}/task-9 priority=MESSAGE_PRIORITY_HIGH content=Task id "${convBgTest}/task-9" finished with result:\nDuration: 60s\nCommand exited with code 0.\nCommand output:\npass 10\nLog: ${bgTaskLogUri}\n</SYSTEM_MESSAGE>`
+    }
+  ]);
+  const bgRes = dispatchHookEvent('PreInvocation', {
+    conversationId: convBgTest,
+    workspacePaths: [env.workspaceRoot],
+    invocationNum: 0,
+    lastUserInput: '跑完全量测试后收口'
+  }, env);
+  const bgText = (bgRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
+  assert.match(bgText, /天工审前预检/, '后台 npm test 完工唤醒时若 reviewed 仍存覆盖缺口应兜底触发审前预检');
+  assert.match(bgText, /src\/b\.mjs/);
+
+  // 4) 同一审查员 R1 已回报后，被再次 send_message 唤醒执行 R2 且 R2 仍在 RUNNING -> 绝不可用 R1 旧回报误豁免 R2 的 runningCount 守卫
+  const convR2Wait = 'c-pre-inv-r2-in-flight';
+  env.addConv(convR2Wait);
+  const subReuse = `${convR2Wait}-rev`;
+  const msgsR1 = attachReviewMember(env, convR2Wait, makeSubagentEntry(4), { path: 'src/a.mjs', id: subReuse });
+  // R1 已完成并曾回报，此时主会话再次 send_message 派发 R2，subReuse 进入 RUNNING 尚未回报 R2
+  env.addConv(subReuse, { parentId: convR2Wait, agentName: 'research', status: 'CASCADE_RUN_STATUS_RUNNING' });
+  const r2TaskLogUri = pathToFileURL(join(env.appDataDir, 'brain', convR2Wait, '.system_generated', 'tasks', 'task-12.log')).href;
+  env.writeTranscript(convR2Wait, [
+    { type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>\n二次复审在途等待测试\n</USER_REQUEST>' },
+    makeEditEntry(2, 'src/a.mjs', 40),
+    makeEditEntry(3, 'src/b.mjs', 30),
+    ...msgsR1,
+    {
+      type: 'SYSTEM_MESSAGE', step_index: 8, created_at: '2026-12-10T01:00:10Z',
+      content: `[Message] timestamp=2026-12-10T01:00:10Z sender=${subReuse} priority=MESSAGE_PRIORITY_HIGH content=R1 完成`
+    },
+    {
+      type: 'PLANNER_RESPONSE', step_index: 9, created_at: '2026-12-10T01:00:20Z',
+      tool_calls: [{ id: 'sm2', name: 'send_message', args: { Recipient: subReuse, Message: '请补读 src/b.mjs 改动行段并复核回报结论' } }]
+    },
+    { type: 'GENERIC', step_index: 10, tool_call_id: 'sm2', status: 'DONE', created_at: '2026-12-10T01:00:21Z', content: `Message sent to "${subReuse}".` },
+    {
+      type: 'PLANNER_RESPONSE', step_index: 11, created_at: '2026-12-10T01:00:22Z',
+      tool_calls: [{ id: 't2', name: 'run_command', args: { CommandLine: 'npm test' } }]
+    },
+    {
+      type: 'GENERIC', step_index: 12, tool_call_id: 't2', status: 'DONE', created_at: '2026-12-10T01:00:23Z',
+      content: `Created At: 2026-12-10T09:00:22+08:00\nTool is running as a background task with task id: ${convR2Wait}/task-12`
+    },
+    { type: 'PLANNER_RESPONSE', step_index: 13, created_at: '2026-12-10T01:00:24Z', content: '等待 R2 补读与测试完成。' },
+    {
+      type: 'SYSTEM_MESSAGE', step_index: 14, source: 'SYSTEM', status: 'DONE', created_at: '2026-12-10T01:00:40Z',
+      content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T01:00:40Z sender=${convR2Wait}/task-12 priority=MESSAGE_PRIORITY_HIGH content=Task id "${convR2Wait}/task-12" finished with result:\nDuration: 15s\nCommand exited with code 0.\nCommand output:\npass 10\nLog: ${r2TaskLogUri}\n</SYSTEM_MESSAGE>`
+    }
+  ]);
+  const r2WaitRes = dispatchHookEvent('PreInvocation', {
+    conversationId: convR2Wait,
+    workspacePaths: [env.workspaceRoot],
+    invocationNum: 0,
+    lastUserInput: '二次复审在途等待测试'
+  }, env);
+  const r2WaitText = (r2WaitRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
+  assert.doesNotMatch(r2WaitText, /天工审前预检/, 'R2 仍在途运行时绝不可因 R1 旧回报误豁免 runningCount 而提前注入漏覆');
 });

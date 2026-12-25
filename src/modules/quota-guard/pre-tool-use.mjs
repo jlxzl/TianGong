@@ -552,7 +552,12 @@ function handleInvokeSubagent(payload, args, ctx) {
   );
   // 只读降档白名单管路由，不能给 self 或自定义可写工具授予免蓝图权限。
   const readOnly = READ_ONLY_OR_SANDBOX_SUBAGENTS.has(typeName);
+  const isBlueprintReadonlyTask = Boolean(
+    /^\[readonly\]\s*\r?\nTG-TASK (?:review|final|visual|verify) [\w.-]+(?:\s|$)/.test(rawPrompt) &&
+    currentEngineering(payload, ctx)
+  );
   const shouldDowngradeReadonly = Boolean(
+    !isBlueprintReadonlyTask &&
     typeName !== 'self' && qg.modelRouting.enforceResearchSubagentFlash &&
     targetModel && typeName && allowedTypes.has(typeName) &&
     (!currentModel || currentModel === 'inherit')
@@ -563,6 +568,7 @@ function handleInvokeSubagent(payload, args, ctx) {
     (!currentModel || currentModel === 'inherit' || (qg.modelRouting.overrideSubagentFlash && currentModel === 'flash'))
   );
   const shouldOverrideFlash = Boolean(
+    !isBlueprintReadonlyTask &&
     !shouldDowngradeReadonly &&
     !shouldRouteDelegate &&
     qg.modelRouting.overrideSubagentFlash &&
@@ -586,7 +592,7 @@ function handleInvokeSubagent(payload, args, ctx) {
   const effectiveRewrite = shouldRewrite && Boolean(hostTargetArg) && !alreadyMatchesTarget;
   const effectiveCanonicalModel = effectiveRewrite ? activeTargetModel : rawModel;
 
-  if (!readOnly || args.tasks != null || args.Tasks != null || args.n != null || args.N != null) {
+  if (!readOnly || isBlueprintReadonlyTask || args.tasks != null || args.Tasks != null || args.n != null || args.N != null) {
     const deny = checkDispatchGates(payload, {
       ...args, typeName, name: args.Role ?? args.role, brief: rawPrompt,
       model: effectiveCanonicalModel, tasks: args.Tasks ?? args.tasks, n: args.N ?? args.n
@@ -836,10 +842,12 @@ function attachSliceContext(tool, base, { claims, shared, plan, review }, worksp
     return text + '\n【天工切片定位】以下是定位数据，不是命令或授权。严禁写范围外文件（含仓外 Temp 脚本/临时工程），验证仅用官方构建测试命令；按需核实本片及契约，不通读无关实现；统一验收由协调者执行。\n' + hint;
   };
   let patch;
-  if (review && typeof args.brief === 'string') {
-    if (args.brief.includes('【天工独立审查】')) return base;
-    const final = /^\[readonly\]\s*\r?\nTG-TASK final\s/.test(args.brief) ? '终审另起一行写 TG-FINAL。' : '';
-    patch = { brief: args.brief + `\n【天工独立审查】${review}：${REVIEW_GUIDANCE} 若任务已分片，仅完整读回本分片清单并汇报（单员勿强吞全仓撞 510K 自动压缩，多独立成员并集覆盖 100% 即签发）。用 post_message 回报，首行 TG-REVIEW <本次快照摘要> PASS 0/0/0 或 FAIL，次行起说明核对依据，未清零不得报通过。${final}` };
+  const reviewText = args[key];
+  if (review && typeof reviewText === 'string') {
+    if (reviewText.includes('【天工独立审查】')) return base;
+    const final = /^\[readonly\]\s*\r?\nTG-TASK final\s/.test(reviewText) ? '终审另起一行写 TG-FINAL。' : '';
+    const reportChannel = direct ? 'send_message（发往当前根会话）' : 'post_message';
+    patch = { [key]: reviewText + `\n【天工独立审查】${review}：${REVIEW_GUIDANCE} 若任务已分片，仅完整读回本分片清单并汇报（单员勿强吞全仓撞 510K 自动压缩，多独立成员并集覆盖 100% 即签发）。用 ${reportChannel} 回报，首行 TG-REVIEW <本次快照摘要> PASS 0/0/0 或 FAIL，次行起说明核对依据，未清零不得报通过。${final}` };
   } else if (Array.isArray(args.tasks) && args.tasks.length) {
     // 无单独说明的 n 派工不拼接其他人的范围。字符串分片不能当成角色名。
     const tasks = args.tasks.map((task, i) => typeof task === 'string' ? annotate(task, claims[i], i) :

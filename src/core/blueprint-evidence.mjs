@@ -58,11 +58,14 @@ import {
   absPathKey,
   extractBatchSearchDiffEvidence,
   extractBatchSearchHeadShowEvidence,
+  extractBatchSearchSpillInfo,
+  extractReadFileDeliveredSpillChunk,
   inspectExternalFileTarget,
   inspectWorkspaceDiffTargets,
   mergeLineRanges,
   parsePartialReadDeliveredRange,
   parseUnifiedDiffHunks,
+  reconstructSpillReadText,
   resolveGitRepoRoot,
   resolvePartialReadCoverage,
   validateCommittedHeadShowCommand,
@@ -815,6 +818,7 @@ export function collectBlueprintReceipts(entries, root, { memberDir, extraRepoRo
   const out = [];
   let batch, pending = [], requests = [];
   const bgCommandsByTaskId = new Map(); // taskId -> { command, cwd, model, at }
+  const seenSpillPathKeys = new Set(); // 同一成员转录内由 fast_batch_search 官方声明的 spill 文件路径键
 
   const incomplete = () => {
     if (!batch?.remaining.size) return;
@@ -964,6 +968,12 @@ export function collectBlueprintReceipts(entries, root, { memberDir, extraRepoRo
     const batchDiffEvidence = searchArgs && root && entry.status === 'DONE' && cls === 'completed' && !contentTruncated
       ? extractBatchSearchDiffEvidence(searchArgs, header.body, root, local)
       : null;
+    const batchSpillInfo = searchArgs && entry.status === 'DONE' && cls === 'completed' && !contentTruncated
+      ? extractBatchSearchSpillInfo(header.body)
+      : null;
+    if (batchSpillInfo?.pathKey) {
+      seenSpillPathKeys.add(batchSpillInfo.pathKey);
+    }
 
     // 跨仓只读证据（仅日常多仓核验传入 extraRepoRoots 时启用，Swarm 零开销）
     let extraDiffHunks = null;
@@ -1057,6 +1067,11 @@ export function collectBlueprintReceipts(entries, root, { memberDir, extraRepoRo
           ? resolve(normalizedReadTarget)
           : (root ? resolve(root, normalizedReadTarget) : ''))
       : '';
+    const readAbsKey = lowerName === 'read_file' && rawAbsPath ? absPathKey(rawAbsPath) : '';
+    const spillReadChunk = readAbsKey && seenSpillPathKeys.has(readAbsKey) &&
+      entry.status === 'DONE' && cls === 'completed' && !contentTruncated
+      ? extractReadFileDeliveredSpillChunk(rawResultBody(entry.content), args)
+      : null;
 
     const operations = command
       ? extractCommandOperations(cmd, cwd, root, { passed, explicitExit, entry, body: header.body })
@@ -1148,6 +1163,8 @@ export function collectBlueprintReceipts(entries, root, { memberDir, extraRepoRo
         ...(cmdDiffEvidence?.deletedFiles?.size ? { diffDeleted: cmdDiffEvidence.deletedFiles } : {}),
         ...(batchDiffEvidence?.hunksByFile?.size ? { batchDiffHunks: batchDiffEvidence.hunksByFile } : {}),
         ...(batchDiffEvidence?.deletedFiles?.size ? { batchDiffDeleted: batchDiffEvidence.deletedFiles } : {}),
+        ...(batchSpillInfo ? { batchSpill: { pathKey: batchSpillInfo.pathKey, inlineLines: batchSpillInfo.inlineLines, searchArgs } } : {}),
+        ...(spillReadChunk ? { spillRead: { pathKey: readAbsKey, chunk: spillReadChunk } } : {}),
         ...(extraDiffHunks?.size ? { extraDiffHunks } : {}),
         ...(extraDiffDeleted?.size ? { extraDiffDeleted } : {}),
         ...(extraBatchDiffHunks?.size ? { extraBatchDiffHunks } : {}),
@@ -1576,7 +1593,7 @@ export function inspectDailyReviewFileGaps({ writes, workspaceRoot = '', turnSta
 }
 
 // 日常代理不是工程终审。核验本轮真实委托已被独立成员执行、取证并回报，不用角色名或启动回执代替交付。
-export function unverifiedReviewFiles({ entries, requests, conversationId, appDataDir, workspaceRoot, writes, exemptPostWrites = [], detailed = false, turnStartedAt = 0 }) {
+export function unverifiedReviewFiles({ entries, requests, conversationId, appDataDir, workspaceRoot, writes, exemptPostWrites = [], detailed = false, turnStartedAt = 0, allowReportedRunningIds = null }) {
   if (!requests.length || !conversationId || !writes.length) return null;
   try {
     const targetMap = buildDailyReviewTargetMap(writes, workspaceRoot || '', turnStartedAt);
@@ -1638,7 +1655,25 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
         diagnostics.unmatchedCount += 1;
         continue;
       }
-      if (child.isRunning || child.status !== 'CASCADE_RUN_STATUS_IDLE') {
+      const reportedMeta = allowReportedRunningIds instanceof Map
+        ? allowReportedRunningIds.get(child.conversationId)
+        : (allowReportedRunningIds instanceof Set && allowReportedRunningIds.has(child.conversationId) ? { always: true } : null);
+      const hasReportAnchor = Boolean(
+        reportedMeta && (
+          (Number.isInteger(reportedMeta.turnIndex) && Number.isInteger(request.turnIndex)) ||
+          (Number.isFinite(reportedMeta.atMs) && Number.isFinite(request.at))
+        )
+      );
+      const reportTurnOk = Number.isInteger(reportedMeta?.turnIndex) && Number.isInteger(request.turnIndex)
+        ? reportedMeta.turnIndex > request.turnIndex
+        : true;
+      const reportTimeOk = Number.isFinite(reportedMeta?.atMs) && Number.isFinite(request.at)
+        ? reportedMeta.atMs >= request.at
+        : true;
+      const allowRunningBecauseReported = Boolean(
+        reportedMeta && (reportedMeta.always || (hasReportAnchor && reportTurnOk && reportTimeOk))
+      );
+      if ((child.isRunning || child.status !== 'CASCADE_RUN_STATUS_IDLE') && !allowRunningBecauseReported) {
         diagnostics.runningCount += 1;
         continue;
       }
@@ -1718,7 +1753,7 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
       const windowActions = [];
       for (let k = minCursor; k <= reportIdx; k += 1) {
         const r = member.receipts[k];
-        if (r.at >= request.at && (r.passed || r.partialRange)) windowActions.push(r);
+        if (r.at >= request.at && (r.passed || r.partialRange || r.spillRead)) windowActions.push(r);
       }
 
       const fullFiles = new Set();
@@ -1728,6 +1763,7 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
       const deletedFiles = new Set();
       const committedShowRangesByFile = new Map();
       const committedShowDeletedFiles = new Set();
+      const windowSpills = new Map(); // spillPathKey -> { searchArgs, inlineLines, at, chunks: [] }
       const addRanges = (targetMap, fileKey, ranges) => {
         if (!fileKey || !ranges?.length) return;
         if (!targetMap.has(fileKey)) targetMap.set(fileKey, []);
@@ -1737,6 +1773,21 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
       for (const r of windowActions) {
         const doneAt = r.completedAt ?? r.at;
         if (!(r.at <= report.at && doneAt <= report.at)) continue;
+
+        if (r.passed && r.batchSpill?.pathKey) {
+          windowSpills.set(r.batchSpill.pathKey, {
+            searchArgs: r.batchSpill.searchArgs,
+            inlineLines: r.batchSpill.inlineLines,
+            at: r.at,
+            chunks: []
+          });
+        }
+        if (r.spillRead?.pathKey && r.spillRead.chunk) {
+          const spillRec = windowSpills.get(r.spillRead.pathKey);
+          if (spillRec && r.at >= spillRec.at) {
+            spillRec.chunks.push(r.spillRead.chunk);
+          }
+        }
 
         if (r.name === 'read_file') {
           const fk = r.rawAbsPath
@@ -1786,6 +1837,46 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
         }
         if (r.passed && r.committedShowDeleted?.size) {
           for (const ak of r.committedShowDeleted) committedShowDeletedFiles.add(ak);
+        }
+      }
+
+      // 还原审查员在同一审查窗内通过 read_file 实际读回的 fast_batch_search spill 完整 diff 证据
+      for (const spillRec of windowSpills.values()) {
+        if (!spillRec.chunks.length) continue;
+        const reconstructed = reconstructSpillReadText(spillRec.inlineLines, spillRec.chunks);
+        if (!reconstructed) continue;
+        if (primaryRoot) {
+          const parsedPrimary = extractBatchSearchDiffEvidence(spillRec.searchArgs, reconstructed, primaryRoot, local);
+          for (const [rk, ranges] of parsedPrimary.hunksByFile) {
+            addRanges(lineRangesByFile, absPathKey(join(primaryRoot, rk)), ranges);
+          }
+          for (const rk of parsedPrimary.deletedFiles) {
+            deletedFiles.add(absPathKey(join(primaryRoot, rk)));
+          }
+        }
+        if (Array.isArray(extraRepoRoots) && extraRepoRoots.length > 0) {
+          for (const extRoot of extraRepoRoots) {
+            if (!extRoot) continue;
+            const parsedExt = extractBatchSearchDiffEvidence(spillRec.searchArgs, reconstructed, extRoot, local, { requireExplicitRoot: true });
+            for (const [rk, ranges] of parsedExt.hunksByFile) {
+              addRanges(lineRangesByFile, absPathKey(join(extRoot, rk)), ranges);
+            }
+            for (const rk of parsedExt.deletedFiles) {
+              deletedFiles.add(absPathKey(join(extRoot, rk)));
+            }
+          }
+        }
+        if (committedHeadByRoot instanceof Map && committedHeadByRoot.size > 0) {
+          for (const [repoRoot, headSha] of committedHeadByRoot) {
+            const requireExplicitRoot = !primaryRootKey || absPathKey(repoRoot) !== primaryRootKey;
+            const parsedShow = extractBatchSearchHeadShowEvidence(spillRec.searchArgs, reconstructed, repoRoot, local, headSha, { requireExplicitRoot });
+            for (const [rk, ranges] of parsedShow.hunksByFile) {
+              addRanges(committedShowRangesByFile, absPathKey(join(repoRoot, rk)), ranges);
+            }
+            for (const rk of parsedShow.deletedFiles) {
+              committedShowDeletedFiles.add(absPathKey(join(repoRoot, rk)));
+            }
+          }
         }
       }
 
@@ -4508,8 +4599,32 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
       ? [...phaseSlices, ...allProjectSlices.filter(s => repairedAndDownstreamIds.has(s.id) && !phaseSlices.some(ps => ps.id === s.id))]
       : (skipPhaseReview ? [] : phaseSlices);
     const acceptancePhaseIds = new Set([phase.id, ...affectedPriorPhaseIds]);
+    // 与 evaluateAcceptanceRequirements 同源展开 dependsOn 传递闭包，避免跨阶段返修时漏采前序依赖要求的命令回执
+    const requiredReqIdsByScope = (scopeFilter) => {
+      const scopedReqs = (bp.requirements || []).filter(r => r && acceptancePhaseIds.has(r.phaseId) && (!scopeFilter || r.scope === scopeFilter));
+      const reqById = new Map(scopedReqs.map(r => [r.id, r]));
+      const selected = new Set();
+      for (const r of scopedReqs) {
+        if (r.phaseId === phase.id || !r.sliceId || repairedAndDownstreamIds.has(r.sliceId)) {
+          selected.add(r.id);
+        }
+      }
+      const queue = [...selected];
+      while (queue.length > 0) {
+        const curReq = reqById.get(queue.pop());
+        for (const depId of (Array.isArray(curReq?.dependsOn) ? curReq.dependsOn : [])) {
+          if (reqById.has(depId) && !selected.has(depId)) {
+            selected.add(depId);
+            queue.push(depId);
+          }
+        }
+      }
+      return selected;
+    };
+    const localRequiredIds = requiredReqIdsByScope('local');
+    const allStageRequiredIds = requiredReqIdsByScope(stage === 'production' ? 'production' : 'local');
     const commands = [...new Set(verifyCommandSlices.map(s => s.verifyCmd).concat(phase.stages.land.regressionCmd, extraRegressionCommands,
-      (bp.requirements || []).filter(r => acceptancePhaseIds.has(r.phaseId) && r.scope === 'local').map(r => r.command)))];
+      (bp.requirements || []).filter(r => localRequiredIds.has(r.id)).map(r => r.command)))];
     const otherPhases = isV2 ? (bp.phases || []).filter(p => p.id !== phase.id) : [];
     const otherUnfinishedPhases = otherPhases.filter(p => p.status !== 'completed' && p.status !== 'skipped');
     const useScopedPhaseSnapshot = isV2 && otherPhases.length > 0 && !isFinalOnlySummaryPhase;
@@ -4697,7 +4812,7 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
     if (!proof.ok || stage === 'review' || bp.version !== 3) return proof;
     const allowed = new Set([family.root, ...family.previousRoots].map(digest));
     const roots = members.filter(m => allowed.has(m.id));
-    const requiredCommands = new Set((bp.requirements || []).filter(r => acceptancePhaseIds.has(r.phaseId)).map(r => r.command));
+    const requiredCommands = new Set((bp.requirements || []).filter(r => allStageRequiredIds.has(r.id)).map(r => r.command));
     const receipts = roots.flatMap(m => verificationReceipts(m, requiredCommands, checkpoint)).filter(r => r.at >= checkpoint.at);
     proof.reused = [...verification.reusable.values()].map(v => v.source);
     // 仅相同的本地测试入口复用原件；结构化报告摘要、业务断言、用户签认仍在当前候选逐项验真。
@@ -4708,6 +4823,7 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
     const acceptanceItems = [];
     for (const accPid of acceptancePhaseIds) {
       const accRes = evaluateAcceptanceRequirements(bp, { phaseId: accPid, workspaceRoot: bp.workspaceRoot,
+        onlySliceIds: accPid === phase.id ? null : repairedAndDownstreamIds,
         candidateDigest: snapshot.digest, receipts, authorIds: proof.authors,
         signoffs: roots.flatMap(m => m.signoffs), authorizations: roots.flatMap(m => m.authorizations),
         scope: stage === 'production' ? 'production' : 'local' });

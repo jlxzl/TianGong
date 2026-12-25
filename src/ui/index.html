@@ -534,7 +534,7 @@
                 </button>
                 <button type="button" id="snav-orchestration" class="settings-nav-btn" data-settings-section="orchestration">
                   <span class="snav-title">配额与编排</span>
-                  <span class="snav-desc">配额 · 缓存 · 模型 · Swarm</span>
+                  <span class="snav-desc">配额 · 缓存 · 模型 · 编排</span>
                 </button>
                 <button type="button" id="snav-guards" class="settings-nav-btn" data-settings-section="guards">
                   <span class="snav-title">质量与安全护卫</span>
@@ -1137,7 +1137,7 @@
                         <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="require-blueprint-gate">启用依赖驱动工程蓝图门禁与主规划者代码写锁</label>
-                              <span class="hint">进入多人工程编排前须校验落盘 <code>.tiangong/swarm-blueprint.json</code>，按全图依赖与资源互斥调度（支持跨阶段并行），主规划者禁写业务代码；有歧义或环境缺口停下确认，逃生口 <code>#skip-plan</code></span>
+                              <span class="hint">支持 <code>subagent</code> / <code>swarm</code> / <code>hybrid</code> 编排；进入多人工程前须校验落盘 <code>.tiangong/swarm-blueprint.json</code>（新建默认 <code>final_only</code> 聚合终审），主规划者禁写业务代码，逃生口 <code>#skip-plan</code></span>
                             </div>
                             <input id="require-blueprint-gate" name="swarmWorkflow.requireBlueprintGate" type="checkbox" switch>
                           </div>
@@ -1145,7 +1145,7 @@
                         <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="auto-review-loop">启用独立审改清零闭环（改过代码不得自证）</label>
-                              <span class="hint">不设硬轮次上限，须当前快照独立复核 <code>0 Critical / 0 Major / 0 Minor</code> 且通过机检验收才放行（大波次或 ≥2 轮修复保留全新独立终审），逃生口 <code>#skip-review</code></span>
+                              <span class="hint"><code>final_only</code> 下契约/底座切片轻审、业务切片机检直通，最终阶段全工程分片正交总审并清零 <code>0 Critical / 0 Major / 0 Minor</code>，逃生口 <code>#skip-review</code></span>
                             </div>
                             <input id="auto-review-loop" name="swarmWorkflow.autoReviewLoopEnabled" type="checkbox" switch>
                           </div>
@@ -1153,7 +1153,7 @@
                         <div class="field-row switch-row">
                             <div class="field-meta">
                               <label for="stop-gate">启用 <code>Stop</code> 未审查防偷懒兜底门禁</label>
-                              <span class="hint">派出过实施 worker 却零审查员时仅提醒 1 次（纯调研/低配额收尾自动豁免）</span>
+                              <span class="hint">派出过实施成员却零审查员时仅提醒 1 次（纯调研/低配额收尾/在途子代理自动豁免）</span>
                             </div>
                             <input id="stop-gate" name="swarmWorkflow.stopGateRequireReview" type="checkbox" switch>
                           </div>
@@ -1212,9 +1212,9 @@
                             <span id="cycle-max-compactions-hint" class="hint">默认 1 次：触发被动压缩后在安全边界立即换脑，杜绝套娃摘要</span>
                           </div>
                           <div class="field-col">
-                            <label for="cycle-max-workers">单会话业务 Worker 上限 (个，0 关闭)</label>
+                            <label for="cycle-max-workers">单会话业务成员上限 (个，0 关闭)</label>
                             <input id="cycle-max-workers" name="sessionCycle.maxWorkers" type="number" min="0" max="200" step="1" inputmode="numeric" aria-describedby="cycle-max-workers-hint">
-                            <span id="cycle-max-workers-hint" class="hint">默认 35 个：覆盖正常 1–2 阶段完整审改闭环，防止超长会话蜂群失控膨胀</span>
+                            <span id="cycle-max-workers-hint" class="hint">默认 35 个：覆盖 <code>subagent</code> 与 Swarm 业务成员累计上限，防止超长会话失控膨胀</span>
                           </div>
                           <div class="field-col">
                             <label for="cycle-max-cycles">单工程最大自动换脑轮次 (轮，1–50)</label>

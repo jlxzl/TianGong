@@ -17,7 +17,7 @@ description: >-
    - 若存在在途 Swarm worker 或子代理，通知其立刻停止扩张新活、将当前最小原子改动落盘并回报（非点名语境正文严禁拼出 `@coordinator` 字面量）：
      - `workspace: "inherit"` 模式只落盘、不动 Git 暂存区、不擅自提交；
      - `workspace: "share"` / `"branch"` 模式保留各自工作分支，严禁在未核对 `git status` 前盲目 `kill`；
-   - 若存在在途 Swarm `monitor`，同步在公告板通知 `@monitor` 蓝图已暂停、取消周期定时器并静默休眠待 `/resume` 唤醒（非用户要求不强杀；天工钩子在暂停态也会自动阻断其 `[stall]` 与 `schedule` 轮询防止空转）；
+   - 若处于 `swarm`/`hybrid` 模式且存在在途 Swarm `monitor`，同步在公告板通知 `@monitor` 蓝图已暂停、取消周期定时器并静默休眠待 `/resume` 唤醒（非用户要求不强杀；天工钩子在暂停态也会自动阻断其 `[stall]` 与 `schedule` 轮询防止空转；`subagent` 模式无 `monitor`，通过 `manage_subagents(Action: "list")` 核清在途业务子代理即可）；
    - 若有非必要后台循环定时器、在途 `run_workflow` 后台任务或重型长跑进程（经 `manage_task` 核对），按需收口或停掉防止合盖断网后空转；本地开发服务器由天工 Sidecar 托管，无需强杀。
 3. **可选极简检查点（防休眠重启丢上下文）**：仅在工作区尚未提交改动或步骤易忘时，用不超过 10 行精简内容写入 `.tiangong/pause-checkpoint.md`（记录当前分支、未提交文件与下一步精确起点）；**不要**写长篇交接报告，也不要输出“请开新会话”的提示语。
 4. **5 行内收尾汇报并自动停手**：核对 `git status --short` 后，严格用 **5 行以内**向用户输出以下三项并立即停手等待 `/resume`：

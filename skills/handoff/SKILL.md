@@ -41,6 +41,8 @@ description: >-
   - 对使用了 `branch` / `share` 独立工作区且已确认合并或无未提交改动的其他在途子代理再按需清理，有未合改动的先保留并在交接板记明。
 
 - **活跃工程蓝图收口（若存在 `.tiangong/swarm-blueprint.json`）**：
+  - `orchestration: "subagent"` 模式在执行 `pause` / `close --abandoned` 前，须先调用 `manage_subagents(Action: "list")` 核清并收口全部在途可写业务子代理；
+  - 若当前蓝图采用 `reviewScope: "final_only"` 且尚未进入最终聚合总审阶段，须在交接板显式标注：**中间阶段 `review: skipped` 仅代表延后聚合，并不等于已独立审查，全部累积改动仍须在最终阶段由独立成员分片正交总审**；
   - 若计划**彻底放弃旧蓝图**并由全新独立根会话重新 `blueprint-cli init`，须在**当前原根会话收尾前**先执行 `blueprint-cli close --workspace "<项目根>" --conversation "<当前根会话ID>" --abandoned --reason "<原因>"`（若旧根已暂停且原根与子成员均已空闲无在途租约，新根会话也可直接执行 `blueprint-cli close --workspace "<项目根>" --conversation "<新根会话ID>" --abandoned --reason "<原因>"` 安全废弃孤儿蓝图再重建）；
   - 若需**挂起无人值守自动换脑并留待下次手动新开窗口续跑**，请先执行 `blueprint-cli pause --reason handoff` 置为 `paused`（阻止 Sidecar 自动拉起），下次新会话执行 `blueprint-cli claim` 即可无缝接管。
 

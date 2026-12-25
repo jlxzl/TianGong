@@ -9,7 +9,8 @@
  */
 
 import { existsSync } from 'node:fs';
-import { getConversationHierarchy, getSwarmChildren, readQuotaSamples } from '../../core/antigravity-db.mjs';
+import { getConversationHierarchy, getSwarmChildren, READ_ONLY_OR_SANDBOX_SUBAGENTS, readQuotaSamples } from '../../core/antigravity-db.mjs';
+import { inspectSwarmBusinessWorkers } from '../../core/session-health.mjs';
 import {
   getIncompleteBlueprintGates,
   inspectBlueprintDelivery,
@@ -28,7 +29,7 @@ import {
   resolveEffectiveHookCtx,
   runWithSilentProbeDataDir
 } from './helpers.mjs';
-import { evaluateBlueprintStopGate } from './blueprint-guard.mjs';
+import { evaluateBlueprintStopGate, listActiveWritableSubagents } from './blueprint-guard.mjs';
 import { evaluateDailyReviewStopGate } from './daily-review-guard.mjs';
 import { evaluateLiveVerificationStopGate } from './live-verification-guard.mjs';
 import { currentEngineering, engineeringReminderKey } from './engineering-ownership.mjs';
@@ -118,7 +119,7 @@ export function handleStop(payload, ctx) {
     }
   }
 
-  // 查询本会话派出的 Swarm worker（已自动排除内置及运行期登记的自定义子代理）
+  // 查询本会话派出的在途 Swarm worker 及非只读业务子代理（避免 subagent 异步等待态被 Stop 门禁误唤醒）
   let cachedSwarmChildren = null;
   const getChildren = () => {
     if (!cachedSwarmChildren) {
@@ -127,20 +128,34 @@ export function handleStop(payload, ctx) {
     }
     return cachedSwarmChildren;
   };
+  let cachedHasRunningBusinessWorkers = null;
+  const hasActiveBusinessWorkers = () => {
+    if (cachedHasRunningBusinessWorkers !== null) return cachedHasRunningBusinessWorkers;
+    if ((getChildren().runningNonMonitorWorkers || []).length > 0) {
+      cachedHasRunningBusinessWorkers = true;
+      return true;
+    }
+    if (inspectSwarmBusinessWorkers(conversationId, { appDataDir }).activeWorkers.length > 0) {
+      cachedHasRunningBusinessWorkers = true;
+      return true;
+    }
+    const activeWritableSubs = listActiveWritableSubagents(getHierarchy(), { appDataDir });
+    cachedHasRunningBusinessWorkers = activeWritableSubs.length > 0;
+    return cachedHasRunningBusinessWorkers;
+  };
 
   const silentActive = isSilentActive(now, { dataDir });
   let silentSkippedGate = false;
 
   // 蓝图已达换脑边界且有未落地阶段时，优先促其执行 yield 退场释放租约，而非逼旧会话硬扛后续阶段；
   // 仅当本轮实际发出 continue 提醒时短路，若已提醒过但旧会话仍选择留在本会话续作，绝不吞掉后续 Gate 0/1/1.5/2 质量门禁。
-  if (engineering && !requiresMigration(engineering) && cycleGateEnabled && !getChildren().runningNonMonitorWorkers?.length) {
+  if (engineering && !requiresMigration(engineering) && cycleGateEnabled && !hasActiveBusinessWorkers()) {
     const cycleStop = evaluateSessionCycleStopGate(payload, effectiveCtx, { getHierarchy });
     if (cycleStop) return withStopDraftRetentionNotice(cycleStop);
   }
   // 门禁 0：活跃 5 段蓝图精准闭环门禁（若已绑定工程蓝图且当前 Phase 缺 review / verify / land 时优先精准提醒 1 次）
   if (blueprintGateEnabled) {
-    const children = getChildren();
-    if ((children.runningNonMonitorWorkers || []).length === 0) {
+    if (!hasActiveBusinessWorkers()) {
       if (silentActive) {
         const probe = runWithSilentProbeDataDir(effectiveCtx, conversationId, (probeCtx) =>
           evaluateBlueprintStopGate(payload, probeCtx, { getHierarchy })
@@ -173,7 +188,7 @@ export function handleStop(payload, ctx) {
     !hasEscapeHatch(lastUserInput, '#skip-plan') &&
     !hasEscapeHatch(lastUserInput, '#skip-review') &&
     !hasEscapeHatch(lastUserInput, '#skip-verify') &&
-    (getChildren().runningNonMonitorWorkers || []).length === 0
+    !hasActiveBusinessWorkers()
     ? inspectBlueprintDelivery(payload, effectiveCtx, 'stop') : null;
   if (delivery && !delivery.ok) {
     const key = engineering ? engineeringReminderKey(engineering, delivery.message) : conversationId + '::blueprintUnverified::' + delivery.message;
@@ -264,10 +279,10 @@ export function handleStop(payload, ctx) {
   if (!delivery?.ok && dailyReviewGateEnabled) {
     qualityGates.push([evaluateDailyReviewStopGate, 'stop_require_daily_review', '日常代码审查']);
   }
-  if (liveVerifyGateEnabled) {
+  if (liveVerifyGateEnabled && !(governed && hasEscapeHatch(lastUserInput, '#skip-verify'))) {
     qualityGates.push([evaluateLiveVerificationStopGate, 'stop_require_live_verification', '实机流程验证']);
   }
-  if (!silentSkippedGate && qualityGates.length && !getChildren().runningNonMonitorWorkers?.length) {
+  if (!silentSkippedGate && qualityGates.length && !hasActiveBusinessWorkers()) {
     const reasons = [];
     for (const [evaluate, rule, label] of qualityGates) {
       const run = gateCtx => evaluate(payload, gateCtx, { getHierarchy, getChildren });

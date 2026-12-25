@@ -47,7 +47,10 @@ import {
   evaluateBlueprintSchedule,
   evaluateCondition,
   getBlueprintReviewScope,
+  getEffectiveReviewPhaseForSlice,
+  getFinalReviewPhase,
   hasAcceptedSlice, hasLandedPhase, requiresMigration,
+  isFinalOnlyCrossPhaseRepair,
   isFinalReviewPhase,
   isV2Blueprint,
   parseRequirementToken,
@@ -2084,7 +2087,14 @@ export function renderExecutionBoardMarkdown(bp) {
       lines.push('- 正在实施/修复：' + schedule.inProgress.map(s => `${s.id} (${s.owner}, ${s.phaseId})`).join('；'));
     }
     if (schedule.inReview.length) {
-      lines.push('- 待独立审改/复核：' + schedule.inReview.map(s => `${s.id}${bp.runtime?.sliceEvidence?.[s.id]?.invalidated ? '[已失效待重审]' : ''} (${s.phaseId})`).join('；'));
+      const needReviewItems = schedule.inReview.filter(s => sliceRequiresReview(bp, s.slice));
+      const fastTrackItems = schedule.inReview.filter(s => !sliceRequiresReview(bp, s.slice));
+      if (needReviewItems.length) {
+        lines.push('- 待独立审改/复核：' + needReviewItems.map(s => `${s.id}${bp.runtime?.sliceEvidence?.[s.id]?.invalidated ? '[已失效待重审]' : ''} (${s.phaseId})`).join('；'));
+      }
+      if (fastTrackItems.length) {
+        lines.push('- 待机检验收（免逐片审）：' + fastTrackItems.map(s => `${s.id}${bp.runtime?.sliceEvidence?.[s.id]?.invalidated ? '[已失效待重审]' : ''} (${s.phaseId})`).join('；'));
+      }
     }
     const blockedPreview = schedule.blocked.slice(0, 6);
     if (blockedPreview.length) {
@@ -2104,7 +2114,11 @@ export function renderExecutionBoardMarkdown(bp) {
   }
   const cycleState = bp.runtime?.cycle?.state || (bp.paused ? 'paused' : 'running');
   const cycleCount = Number(bp.runtime?.cycle?.cycleCount || 0);
-  lines.push(`- 工作区模式：\`${bp.workspaceMode}\`；自动换脑状态：\`${cycleState}\`（已换脑 ${cycleCount} 轮）`);
+  const reviewScope = getBlueprintReviewScope(bp);
+  const orchPrefix = bp.kind === 'engineering'
+    ? `编排模式：\`${bp.orchestration || (Number(bp.version || 1) < 3 ? 'swarm' : 'subagent')}\`；评审范围：\`${reviewScope}\`；`
+    : '';
+  lines.push(`- ${orchPrefix}工作区模式：\`${bp.workspaceMode}\`；自动换脑状态：\`${cycleState}\`（已换脑 ${cycleCount} 轮）`);
   if (bp.charterFiles.length > 0) {
     lines.push(`- 固定宪章：${bp.charterFiles.map((f) => `\`${f}\``).join('、')}`);
   }
@@ -2174,8 +2188,11 @@ export function renderExecutionBoardMarkdown(bp) {
       lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
       for (const w of st.build.waves) {
         for (const s of w.slices) {
+          const reviewTag = getBlueprintReviewScope(bp) === 'final_only'
+            ? (sliceRequiresReview(bp, s) ? '（契约轻审）' : '（免逐片审）')
+            : '';
           lines.push(
-            `| ${w.id} | ${s.id}: ${s.title} | ${s.owner || '-'}${s.transfer ? '（接替 ' + s.transfer.from + '）' : ''} | ${s.tier}${s.autoTier ? '（自动：' + s.tierReason + '）' : ''} | ${s.writeScopes.map((x) => `\`${x}\``).join(', ') || '-'} | ${[...s.dependsOn, ...(s.requires || []), ...(s.kind === 'freeze' ? [] : p.requires || [])].join(', ') || '-'} | ${s.verifyCmd ? `\`${s.verifyCmd}\`` : '-'} | ${s.status} |`
+            `| ${w.id} | ${s.id}: ${s.title}${reviewTag} | ${s.owner || '-'}${s.transfer ? '（接替 ' + s.transfer.from + '）' : ''} | ${s.tier}${s.autoTier ? '（自动：' + s.tierReason + '）' : ''} | ${s.writeScopes.map((x) => `\`${x}\``).join(', ') || '-'} | ${[...s.dependsOn, ...(s.requires || []), ...(s.kind === 'freeze' ? [] : p.requires || [])].join(', ') || '-'} | ${s.verifyCmd ? `\`${s.verifyCmd}\`` : '-'} | ${s.status} |`
           );
         }
       }
@@ -2184,7 +2201,7 @@ export function renderExecutionBoardMarkdown(bp) {
     lines.push(`- **Review** ${formatStageTag(st.review.status)}：策略 \`${st.review.strategy}\`${st.review.finalAuditScope === 'phase_only' ? '，终审作用域 `phase_only`' : ''}${Number.isSafeInteger(st.review.maxRepairRounds) ? `，返修熔断 ${st.review.maxRepairRounds} 轮` : ''}，已审 ${st.review.rounds} 轮，清零=${st.review.cleanZero ? '是' : '否'}${st.review.invariants.length ? `；必查不变量：${st.review.invariants.join('；')}` : ''}`);
     lines.push(`- **Verify** ${formatStageTag(st.verify.status)}：模式 \`${st.verify.mode}\`${st.verify.entryPoints.length ? `，入口：${st.verify.entryPoints.join('、')}` : ''}${st.verify.scenarios.length ? `，场景：${st.verify.scenarios.join('；')}` : ''}${st.verify.degradedReason ? `，降级说明：${st.verify.degradedReason}` : ''}${st.verify.evidence ? `，实证：${st.verify.evidence}` : ''}`);
     if (Array.isArray(st.verify.flows) && st.verify.flows.length > 0) {
-      lines.push(`  - 业务流清单（verify.flows）：${st.verify.flows.map((f) => `${f.id}[${f.kind}/${f.role}${f.persistCheck ? '/persist' : ''}]`).join('；')}`);
+      lines.push(`  - 业务流清单（verify.flows）：${st.verify.flows.map((f) => `${f.id}[${f.kind}/${f.role}${f.persistCheck ? '/persist' : ''}${f.note ? `·${f.note}` : ''}]`).join('；')}`);
     }
     lines.push(`- **Land** ${formatStageTag(st.land.status)}：全量回归 \`${st.land.regressionCmd || '-'}\`${st.land.commitHash ? `，基线 \`${st.land.commitHash}\`` : ''}`);
     lines.push('');
@@ -2223,6 +2240,7 @@ export function initBlueprint(rawInput, {
   requireApproval = false,
   saveDraftOnError = false,
   dataDir,
+  appDataDir,
   now = Date.now()
 } = {}) {
   const resolvedWorkspace = resolve(requirePlanTarget(workspaceRoot || rawInput?.workspaceRoot || process.cwd()));
@@ -2248,6 +2266,8 @@ export function initBlueprint(rawInput, {
     updatedAt: now
   });
 
+  const explicitOrchestration = Boolean(String(rawInput?.orchestration || '').trim());
+  const originalBaseVersion = Number(base?.version || 1);
   if (!base) return { ok: false, code: 'VALIDATION_FAILED', message: '无效蓝图' };
   if (base.kind === 'engineering') {
     if (!conversationId) return missingConversationError();
@@ -2257,7 +2277,6 @@ export function initBlueprint(rawInput, {
     base.version = BLUEPRINT_VERSION;
     base.acceptanceVersion = 1;
     base.requirements = Array.isArray(rawInput.requirements) ? structuredClone(rawInput.requirements) : [];
-    base.orchestration ||= 'swarm';
     base.routingReason ??= '';
     base.paused = false;
   }
@@ -2274,6 +2293,18 @@ export function initBlueprint(rawInput, {
     if (old && !prev) return { ok: false, code: 'BLUEPRINT_CORRUPTED' };
     if (base.kind === 'engineering') {
       const ongoing = prev && !['completed','abandoned','draft'].includes(prev.status) && prev.activeConversationId === conversationId;
+      // 未显式传 orchestration 时：同根续接保留原编排；旧 v1/v2 兼容落 swarm；新 v3 仅当前会话已处于活跃 Swarm 才落 swarm，否则默认 subagent
+      if (!explicitOrchestration) {
+        if (ongoing && prev?.orchestration) {
+          base.orchestration = prev.orchestration;
+        } else if (originalBaseVersion < 3) {
+          base.orchestration = 'swarm';
+        } else {
+          const swInfo = conversationId ? inspectSwarmBusinessWorkers(conversationId, { appDataDir }) : null;
+          const activeSwarm = Boolean(swInfo?.hasSwarm && !swInfo?.unknown && swInfo?.swarmActiveWorkers > 0);
+          base.orchestration = activeSwarm ? 'swarm' : 'subagent';
+        }
+      }
       resolvePlannedTiers(base, experience, ongoing ? prev : null);
       // 须在幂等哈希比对前确定默认 reviewScope：新建工程默认 final_only；同根续接既有 per_phase 蓝图保留既有口径
       if (!rawInput?.reviewScope) {
@@ -2860,10 +2891,11 @@ export function grantSliceRepair({
     let convergeMode = liveUnlocks.verified ? liveUnlocks.convergeMode : '';
 
     const privateEntries = Array.isArray(privateAudit?.entries) ? privateAudit.entries : [];
+    const effectiveReviewPhase = getEffectiveReviewPhaseForSlice(bp, phase);
     const phaseReviewInfo = bp.orchestration
-      ? getVerifiedPhaseReviewCheckpoint(bp, phase, { dataDir, now })
-      : { verified: phase?.stages?.review?.status === 'in_progress', checkpointAt: Number(phase?.checkpoint?.at || 0) || 0 };
-    const repairLimits = resolveSliceRepairLimits(phase, slice, validRepairs, {
+      ? getVerifiedPhaseReviewCheckpoint(bp, effectiveReviewPhase, { dataDir, now })
+      : { verified: effectiveReviewPhase?.stages?.review?.status === 'in_progress', checkpointAt: Number(effectiveReviewPhase?.checkpoint?.at || 0) || 0 };
+    const repairLimits = resolveSliceRepairLimits(effectiveReviewPhase, slice, validRepairs, {
       extraBudget,
       phaseReviewExtraBudget,
       privateEntries,
@@ -3056,28 +3088,18 @@ export function grantSliceRepair({
       generation: bp.runtime.generation || 1
     };
 
-    const finalPhaseForScope = getBlueprintReviewScope(bp) === 'final_only'
-      ? (bp.phases.filter(p => p && p.status !== 'skipped').at(-1) || null)
-      : null;
-    const isFinalOnlyCrossPhaseRepair = Boolean(
-      finalPhaseForScope &&
-      finalPhaseForScope.id !== phase.id &&
-      finalPhaseForScope.stages?.review?.status === 'in_progress' &&
-      finalPhaseForScope.checkpoint &&
-      slice.kind !== 'freeze' &&
-      !(Array.isArray(slice.producesContracts) && slice.producesContracts.length > 0)
-    );
+    const crossPhaseFinalRepair = isFinalOnlyCrossPhaseRepair(bp, slice, phase);
     slice.status = 'in_progress';
-    if (!isFinalOnlyCrossPhaseRepair) {
+    if (!crossPhaseFinalRepair) {
       phase.status = 'in_progress';
       phase.stages.build.status = 'in_progress';
     }
     bp.status = 'executing';
-    if (isFinalOnlyCrossPhaseRepair) {
+    if (crossPhaseFinalRepair) {
       if (!bp.runtime) bp.runtime = sanitizeRuntime({});
       bp.runtime.finalReviewRepairedSlices = dedupeStrings([...(bp.runtime.finalReviewRepairedSlices || []), slice.id]);
     }
-    const impact = isFinalOnlyCrossPhaseRepair
+    const impact = crossPhaseFinalRepair
       ? { invalidatedSlices: [], invalidatedContracts: [], invalidatedPhases: [], preservedForFinalReview: true }
       : applyDownstreamInvalidation(bp, { changedSliceId: slice.id, reason: `切片 ${slice.id} 触发受控缺陷修复：${cleanReason}`, now });
     bp.updatedAt = now;
@@ -3893,17 +3915,8 @@ export function advanceBlueprintStage({
     }
 
     if (cur.orchestration) {
-      const finalPhaseInFinalOnly = getBlueprintReviewScope(cur) === 'final_only'
-        ? (cur.phases.filter(p => p && p.status !== 'skipped').at(-1) || null)
-        : null;
       const inFinalOnlyReviewRepair = Boolean(
-        sliceId &&
-        finalPhaseInFinalOnly &&
-        foundSliceMeta?.phase.id !== finalPhaseInFinalOnly.id &&
-        finalPhaseInFinalOnly.stages?.review?.status === 'in_progress' &&
-        finalPhaseInFinalOnly.checkpoint &&
-        foundSliceMeta?.slice?.kind !== 'freeze' &&
-        !(Array.isArray(foundSliceMeta?.slice?.producesContracts) && foundSliceMeta.slice.producesContracts.length > 0)
+        sliceId && isFinalOnlyCrossPhaseRepair(cur, foundSliceMeta?.slice, foundSliceMeta?.phase)
       );
       if (sliceId && nextStatus === 'in_review' && foundSliceMeta?.slice.status === 'accepted' && !inFinalOnlyReviewRepair) {
         applyDownstreamInvalidation(cur, { changedSliceId:sliceId, reason:'已验收切片重新交回', now });
@@ -3925,8 +3938,20 @@ export function advanceBlueprintStage({
         }
         const missing = slicesToConfirm.filter(s => !hasAcceptedSlice(cur, s));
         if (missing.length) return { blueprint:null, meta:{ok:false,code:'PENDING_ACCEPTANCE',message:'未核实切片：' + missing.map(s=>s.id).join('、')} };
-        const current = verifyStoredDelivery(cur, { dataDir, now, match: matchPathToScopes, phaseId: targetPhase.id });
-        if (!current.ok) return { blueprint:null, meta:current };
+        const phasesToVerifyStored = [targetPhase.id];
+        if (getBlueprintReviewScope(cur) === 'final_only' && isFinalReviewPhase(cur, targetPhase) &&
+            Array.isArray(cur.runtime?.finalReviewRepairedSlices) && cur.runtime.finalReviewRepairedSlices.length > 0) {
+          for (const sid of cur.runtime.finalReviewRepairedSlices) {
+            const foundRepaired = findBlueprintSlice(cur, sid);
+            if (foundRepaired?.phase?.id && !phasesToVerifyStored.includes(foundRepaired.phase.id)) {
+              phasesToVerifyStored.push(foundRepaired.phase.id);
+            }
+          }
+        }
+        for (const verifyPid of phasesToVerifyStored) {
+          const current = verifyStoredDelivery(cur, { dataDir, now, match: matchPathToScopes, phaseId: verifyPid });
+          if (!current.ok) return { blueprint:null, meta:current };
+        }
       }
       if (v2) {
         if (nextStatus === 'skipped') {
