@@ -130,6 +130,33 @@ export function validateAcceptanceRequirements(bp) {
   }
   for (let i = 0; i < criteria.length; i++) if (!covered.has(i)) errors.push(`验收锚点[${i}]尚未映射，历史记录待核实`);
   if (errors.length) return errors;
+  // 若阶段在 verify.flows 声明了结构化业务流，且本阶段存在本地验收要求，则每条非 N/A 业务流须映射到本阶段本地验收 cases，防声明流于形式
+  for (const phase of list(bp?.phases)) {
+    const flows = list(phase?.stages?.verify?.flows).filter((f) => isRecord(f) && isId(f.id) && !/^n\/a\b/i.test(String(f.note || '').trim()));
+    if (!flows.length) continue;
+    const phaseLocalReqs = requirements.filter((r) => r.phaseId === phase.id && r.scope === 'local');
+    if (!phaseLocalReqs.length) continue;
+    const caseById = new Map();
+    for (const r of phaseLocalReqs) {
+      for (const c of list(r.cases)) {
+        if (isId(c?.id)) caseById.set(c.id, c);
+      }
+    }
+    for (const flow of flows) {
+      const mappedCase = caseById.get(flow.id);
+      if (!mappedCase) {
+        errors.push(`阶段 ${phase.id} 的 verify.flows 业务流 ${flow.id} 尚未映射到本阶段本地验收要求的 cases 中`);
+        continue;
+      }
+      if (flow.kind === 'mutation' && flow.persistCheck) {
+        const hasPersistAssertion = list(mappedCase.assertions).some((a) => /persist|reload|readback|relogin|echo|刷新|回显|持久/i.test(String(a)));
+        if (!hasPersistAssertion) {
+          errors.push(`阶段 ${phase.id} 的写入业务流 ${flow.id} 开启了 persistCheck，对应验收用例须包含持久化/刷新回显断言（如 persist / readback / reload）`);
+        }
+      }
+    }
+  }
+  if (errors.length) return errors;
   for (const r of requirements) {
     if (list(r.dependsOn).some(id => ids.get(id)?.phaseId !== r.phaseId || ids.get(id)?.scope !== r.scope)) {
       errors.push(`验收要求 ${r.id}：前置要求不存在或不在同阶段、同范围`);
@@ -165,9 +192,11 @@ function readReport(root, path, budget) {
 }
 
 // 附加信息仍随整份原文做摘要和凭据检查，不展开到验收事实或诊断中。
-const REPORT_KEYS = ['version', 'scope', 'kind', 'target', 'environment', 'startedAt', 'completedAt', 'cases', 'recovery', 'interaction', 'summary'];
+const REPORT_KEYS = ['version', 'scope', 'kind', 'target', 'environment', 'startedAt', 'completedAt', 'cases', 'recovery', 'interaction', 'flows', 'summary'];
 const CASE_KEYS = ['id', 'status', 'disposition', 'assertions'];
 const ASSERTION_KEYS = ['id', 'status', 'detail'];
+const FLOW_RESULT_KEYS = ['id', 'role', 'kind', 'status', 'persistVerified'];
+const FLOW_KINDS = ['read', 'mutation', 'negative'];
 
 function fieldIssue(value, keys, path) {
   if (!isRecord(value)) return `${path} 须为对象`;
@@ -178,7 +207,7 @@ function fieldIssue(value, keys, path) {
   return `${path}${suffix} 不支持；允许字段：${keys.join('、')}`;
 }
 
-function reportIssue(report, req, receipt) {
+function reportIssue(report, req, receipt, expectedFlows = []) {
   const issue = fieldIssue(report, REPORT_KEYS, '报告');
   if (issue) return issue;
   if (report.version !== 1) return '报告.version 须为数字 1';
@@ -201,6 +230,36 @@ function reportIssue(report, req, receipt) {
   if (req.kind === 'interaction') {
     const i = report.interaction;
     if (![i?.role, i?.entry, i?.action, i?.request].every(isId)) return '报告.interaction 的角色、入口、操作或请求编号缺失或无效';
+  }
+  if (report.flows !== undefined) {
+    if (!Array.isArray(report.flows) || !report.flows.length) return '报告.flows 须为非空数组';
+    if (!uniqueIds(report.flows.map(f => f?.id))) return '报告.flows 的 id 缺失、无效或重复';
+    for (const [index, f] of report.flows.entries()) {
+      const path = `报告.flows[${index}]`;
+      const flowIssue = fieldIssue(f, FLOW_RESULT_KEYS, path);
+      if (flowIssue) return flowIssue;
+      if (!isId(f.role)) return `${path}.role 缺失或无效`;
+      if (!FLOW_KINDS.includes(f.kind)) return `${path}.kind 缺失或无效`;
+      if (!RAW_STATUSES.includes(f.status)) return `${path}.status 缺失或无效`;
+      if (f.persistVerified !== undefined && typeof f.persistVerified !== 'boolean') return `${path}.persistVerified 须为布尔值`;
+      if (f.kind === 'mutation' && f.status === 'passed' && f.persistVerified === false) {
+        return `${path} 为通过状态的写入流但 persistVerified=false，未通过持久化回显核验`;
+      }
+    }
+  }
+  if (Array.isArray(expectedFlows) && expectedFlows.length > 0) {
+    if (!Array.isArray(report.flows) || !report.flows.length) {
+      return '阶段已声明 verify.flows，报告须包含对应的结构化 flows 实测明细';
+    }
+    const flowById = new Map(report.flows.map((f) => [f.id, f]));
+    for (const expected of expectedFlows) {
+      const actual = flowById.get(expected.id);
+      if (!actual) return `报告.flows 缺少已声明业务流 ${expected.id}`;
+      if (actual.kind !== expected.kind) return `报告.flows[${expected.id}].kind 与蓝图声明不一致`;
+      if (expected.kind === 'mutation' && expected.persistCheck && actual.status === 'passed' && actual.persistVerified !== true) {
+        return `报告.flows[${expected.id}] 开启了 persistCheck，通过态须显式标注 persistVerified=true`;
+      }
+    }
   }
   if (!list(report.cases).length) return '报告.cases 须为非空数组';
   if (!uniqueIds(report.cases.map(c => c?.id))) return '报告.cases 的 id 缺失、无效或重复';
@@ -249,7 +308,7 @@ function signed(req, ctx, receipt) {
     !authors.includes(s.signerId) && isTime(s.at) && s.at > receipt.completedAt);
 }
 
-function evaluateOne(req, ctx, reports, budget) {
+function evaluateOne(req, ctx, reports, budget, bp = null) {
   const { workspaceRoot, candidateDigest } = ctx;
   const item = { id: req.id, criterionIndex: req.criterionIndex, phaseId: req.phaseId, sliceId: req.sliceId, scope: req.scope,
     status: 'unverified', rawStatus: 'unverified', disposition: '', evidence: null };
@@ -285,7 +344,12 @@ function evaluateOne(req, ctx, reports, budget) {
   if (!report) return { ...item, reason: '报告为空、超出读取限制或读取期间文件发生变化' };
   if (report.reason) return { ...item, reason: report.reason };
   if (report.digest !== receipt.reportDigest) return { ...item, status: 'stale' };
-  const reason = reportIssue(report.data, req, receipt);
+  const phaseObj = list(bp?.phases).find(p => p?.id === req.phaseId);
+  const reqCaseIds = new Set(list(req.cases).map(c => c?.id));
+  const expectedFlows = req.scope === 'local'
+    ? list(phaseObj?.stages?.verify?.flows).filter(f => isRecord(f) && isId(f.id) && !/^n\/a\b/i.test(String(f.note || '').trim()) && reqCaseIds.has(f.id))
+    : [];
+  const reason = reportIssue(report.data, req, receipt, expectedFlows);
   if (reason) return { ...item, reason };
   const { startedAt, completedAt } = report.data;
   // 秒级终态的精度补偿不能允许提前签认、越过授权窗口。
@@ -293,10 +357,11 @@ function evaluateOne(req, ctx, reports, budget) {
   if (req.scope === 'production' && !authorized(req, ctx, execution)) return { ...item, status: 'unauthorized' };
   const rows = new Map(report.data.cases.map(c => [c.id, c]));
   const cases = req.cases.map(spec => caseSummary(spec, rows));
+  const flowStatuses = Array.isArray(report.data.flows) ? report.data.flows.map(f => f.status) : [];
   item.evidence = { reportPath: req.reportPath, reportDigest: report.digest, candidateDigest, startedAt, completedAt, cases };
-  item.rawStatus = worst(cases.map(c => c.rawStatus));
+  item.rawStatus = worst([...cases.map(c => c.rawStatus), ...flowStatuses]);
   item.disposition = cases.find(c => c.disposition)?.disposition ?? '';
-  item.status = worst(cases.map(c => c.status));
+  item.status = worst([...cases.map(c => c.status), ...flowStatuses]);
   if (item.status === 'passed') {
     if (receipt.skipped) item.status = 'skipped';
     else if (receipt.passed !== true) item.status = 'failed';
@@ -327,7 +392,7 @@ export function evaluateAcceptanceRequirements(bp, options = {}) {
   const results = new Map(), reports = new Map(), budget = { bytes: MAX_TOTAL_BYTES };
   for (const req of order) {
     if (!selected.has(req.id)) continue;
-    const item = evaluateOne(req, options, reports, budget);
+    const item = evaluateOne(req, options, reports, budget, bp);
     if (item.status === 'passed' && list(req.dependsOn).some(id => {
       const dep = results.get(id);
       return dep?.status !== 'passed' || dep.evidence.completedAt > item.evidence.startedAt;

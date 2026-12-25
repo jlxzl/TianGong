@@ -124,9 +124,15 @@ export function createBlueprintProof({ workspaceRoot, conversationId, dataDir, a
     if (phase().stages.freeze.status !== 'completed') advance({ phaseId, stage: 'freeze' });
     const slices = phase().stages.build.waves.flatMap(w => w.slices);
     for (const slice of slices) if (slice.status !== 'accepted') accept(slice.id);
-    advance({ phaseId, stage: 'review', status: 'in_progress' });
-    review(phase().checkpoint.digest, slices);
-    advance({ phaseId, stage: 'review' });
+    if (phase().stages.review.status !== 'skipped') {
+      advance({ phaseId, stage: 'review', status: 'in_progress' });
+      const bpNow = current();
+      const reviewSlices = bpNow.reviewScope === 'final_only' && bpNow.phases.length > 1
+        ? bpNow.phases.flatMap(p => p.stages.build.waves.flatMap(w => w.slices))
+        : slices;
+      review(phase().checkpoint.digest, reviewSlices);
+      advance({ phaseId, stage: 'review' });
+    }
     for (const cmd of new Set([...slices.map(s => s.verifyCmd), phase().stages.land.regressionCmd])) verify(cmd);
     advance({ phaseId, stage: 'verify' });
     return advance({ phaseId, stage: 'land' });

@@ -89,6 +89,7 @@ function createFixture(t, {
   const init = initBlueprint({
     version: 3,
     kind: 'engineering',
+    reviewScope: 'per_phase',
     projectTitle: '额度与熔断回归测试',
     goal: '验证 CRLF 锚点、只读 diff、分片账本与阶段终审返修分账',
     orchestration: 'swarm',

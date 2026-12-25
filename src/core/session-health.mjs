@@ -9,7 +9,7 @@
  * 5. 客观成果指纹：仅对已验收切片、已落地阶段与已冻结契约计算摘要，用于无进展熔断与冷启动简报
  */
 
-import { closeSync, existsSync, openSync, readSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -17,10 +17,11 @@ import { readFileSyncWithRetry } from './atomic-fs.mjs';
 import {
   getAntigravityRoot,
   isSwarmSystemRoleName,
+  READ_ONLY_OR_SANDBOX_SUBAGENTS,
   readLatestGeneration,
   readQuotaSamples
 } from './antigravity-db.mjs';
-import { collectBlueprintGraph, evaluateCondition, hasAcceptedSlice, hasLandedPhase } from './blueprint-graph.mjs';
+import { collectBlueprintGraph, evaluateCondition, getBlueprintReviewScope, hasAcceptedSlice, hasLandedPhase, isFinalReviewPhase } from './blueprint-graph.mjs';
 import { safeSignalIdentifier } from './friction-log.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
 import { detectCredentialLabel, redactCredentialText } from './privacy-redact.mjs';
@@ -143,41 +144,75 @@ export function inspectSwarmBusinessWorkers(conversationId, { appDataDir } = {})
   if (!isSafeConversationId(conversationId)) {
     return { hasSwarm: false, totalWorkers: 0, activeWorkers: [] };
   }
-  const membersPath = join(
+  const sysGenDir = join(
     getAntigravityRoot(appDataDir),
     'brain',
     conversationId,
-    '.system_generated',
-    'swarm',
-    'members.json'
+    '.system_generated'
   );
-  if (!existsSync(membersPath)) {
-    return { hasSwarm: false, totalWorkers: 0, activeWorkers: [] };
-  }
-  try {
-    const raw = readFileSyncWithRetry(membersPath);
-    const parsed = JSON.parse(raw?.replace(/^\uFEFF/, '') || 'null');
-    const membersObj = parsed?.members;
-    if (!membersObj || typeof membersObj !== 'object' || Array.isArray(membersObj)) {
+  const membersPath = join(sysGenDir, 'swarm', 'members.json');
+  let hasSwarm = false;
+  let totalWorkers = 0;
+  let unknown = false;
+  const activeWorkers = [];
+
+  if (existsSync(membersPath)) {
+    hasSwarm = true;
+    try {
+      const raw = readFileSyncWithRetry(membersPath);
+      const parsed = JSON.parse(raw?.replace(/^\uFEFF/, '') || 'null');
+      const membersObj = parsed?.members;
+      if (!membersObj || typeof membersObj !== 'object' || Array.isArray(membersObj)) {
+        return { hasSwarm: true, totalWorkers: 0, activeWorkers: [], unknown: true };
+      }
+      for (const [name, info] of Object.entries(membersObj)) {
+        const cleanName = String(name || '').trim();
+        if (!cleanName) continue;
+        const role = String(info?.role || '').trim().toLowerCase();
+        if (cleanName.toLowerCase() === 'coordinator' || role === 'coordinator') continue;
+        if (isSwarmSystemRoleName(cleanName)) continue;
+        totalWorkers += 1;
+        if (!info?.killed) {
+          activeWorkers.push(safeSignalIdentifier(cleanName));
+        }
+      }
+    } catch {
       return { hasSwarm: true, totalWorkers: 0, activeWorkers: [], unknown: true };
     }
-    let totalWorkers = 0;
-    const activeWorkers = [];
-    for (const [name, info] of Object.entries(membersObj)) {
-      const cleanName = String(name || '').trim();
-      if (!cleanName) continue;
-      const role = String(info?.role || '').trim().toLowerCase();
-      if (cleanName.toLowerCase() === 'coordinator' || role === 'coordinator') continue;
-      if (isSwarmSystemRoleName(cleanName)) continue;
-      totalWorkers += 1;
-      if (!info?.killed) {
-        activeWorkers.push(safeSignalIdentifier(cleanName));
-      }
-    }
-    return { hasSwarm: true, totalWorkers, activeWorkers };
-  } catch {
-    return { hasSwarm: true, totalWorkers: 0, activeWorkers: [], unknown: true };
   }
+
+  // 同步核验 orchestration=subagent 下仍在运行中的非只读业务子代理（排除已空闲/已退役及 research/browser/系统观察员）
+  const subagentsDir = join(sysGenDir, 'subagents');
+  if (existsSync(subagentsDir)) {
+    try {
+      const files = readdirSync(subagentsDir).filter(f => f.endsWith('.json'));
+      const seenActive = new Set(activeWorkers.map(n => n.toLowerCase()));
+      for (const fn of files) {
+        const raw = readFileSyncWithRetry(join(subagentsDir, fn));
+        const desc = JSON.parse(raw?.replace(/^\uFEFF/, '') || 'null');
+        const sub = desc?.subagentDescriptor;
+        if (!sub) continue;
+        const typeLower = String(sub.typeName || '').trim().toLowerCase();
+        if (!typeLower || typeLower === 'worker' || READ_ONLY_OR_SANDBOX_SUBAGENTS.has(typeLower)) continue;
+        const roleName = String(sub.role || typeLower).trim();
+        if (!roleName || isSwarmSystemRoleName(roleName)) continue;
+        const state = String(desc?.state || '').trim().toUpperCase();
+        if (state === 'SUBAGENT_STATE_RUNNING') {
+          const safe = safeSignalIdentifier(roleName);
+          if (safe && !seenActive.has(safe.toLowerCase())) {
+            seenActive.add(safe.toLowerCase());
+            activeWorkers.push(safe);
+          }
+        }
+      }
+    } catch {
+      unknown = true;
+    }
+  }
+
+  return unknown
+    ? { hasSwarm, totalWorkers, activeWorkers, unknown: true }
+    : { hasSwarm, totalWorkers, activeWorkers };
 }
 
 function parsePorcelainDirtyPaths(statusRaw) {
@@ -411,8 +446,9 @@ export function computeBlueprintWorkset(bp, graph = collectBlueprintGraph(bp)) {
       worksetFacts.push([phase.id, evidence.digest, evidence.finalAudited, evidence.visualVerified, evidence.regressionPassed]);
     }
     const gaps = [];
-    if (evidence?.invalidated || phase.stages?.review?.status !== 'completed' ||
-        (phase.stages?.review?.requireCleanFinalAudit && !evidence?.finalAudited)) {
+    const reviewSkipped = getBlueprintReviewScope(bp) === 'final_only' && !isFinalReviewPhase(bp, phase) && phase.stages?.review?.status === 'skipped';
+    if (!reviewSkipped && (evidence?.invalidated || phase.stages?.review?.status !== 'completed' ||
+        (phase.stages?.review?.requireCleanFinalAudit && !evidence?.finalAudited))) {
       gaps.push('跨片终审');
     }
     if (evidence?.invalidated || !evidence?.regressionPassed || (phase.stages?.verify?.visualCheck && !evidence?.visualVerified)) {

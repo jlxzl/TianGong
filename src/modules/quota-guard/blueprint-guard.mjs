@@ -20,8 +20,14 @@ import { engineeringReminderKey, currentEngineering } from './engineering-owners
 import { capacityError, dispatchInputs } from '../../core/engineering-runtime.mjs';
 import { readingBrief } from '../../core/engineering-brief.mjs';
 import { verificationConflict } from '../../core/verification-policy.mjs';
-import { verifyStoredDelivery, readVerificationRuns } from '../../core/blueprint-evidence.mjs';
-import { checkBatchDispatchConflicts, isV2Blueprint, requiresMigration, collectBlueprintGraph } from '../../core/blueprint-graph.mjs';
+import {
+  isReadOnlyOrSandboxMember,
+  readSubagentDescriptor,
+  readVerificationRuns,
+  resolveMemberRoleName,
+  verifyStoredDelivery
+} from '../../core/blueprint-evidence.mjs';
+import { checkBatchDispatchConflicts, getBlueprintReviewScope, isFinalReviewPhase, isV2Blueprint, requiresMigration, collectBlueprintGraph } from '../../core/blueprint-graph.mjs';
 import {
   BLUEPRINT_REL_PATH,
   checkWriteScopesConflict,
@@ -196,6 +202,23 @@ function hasFreshPendingDelegate(conversationId, { dataDir, now, hierarchy }) {
   return rec;
 }
 
+function collectLiveMemberNames(hierarchy, { appDataDir } = {}) {
+  const names = new Set();
+  for (const worker of (hierarchy?.activeSwarmWorkers || [])) {
+    const n = String(worker?.agentName || '').trim().toLowerCase();
+    if (n) names.add(n);
+  }
+  const agRoot = getAntigravityRoot(appDataDir);
+  for (const sub of (hierarchy?.activeSubagents || [])) {
+    if (!sub) continue;
+    const desc = sub.parentConversationId ? readSubagentDescriptor(sub, agRoot) : null;
+    if (isReadOnlyOrSandboxMember(sub, desc)) continue;
+    const roleName = resolveMemberRoleName(sub, desc).toLowerCase();
+    if (roleName && roleName !== 'self') names.add(roleName);
+  }
+  return names;
+}
+
 const hasScope = arg => arg && (arg.writeScopes != null || arg.WriteScopes != null || arg.files != null);
 const REVIEW_ONLY_NAME_RE = /^(?:reviewer|final|visual|audit|recheck|verify|(?:light|l2)[-_]?review(?:er)?)[-_]?\d+$/i;
 
@@ -214,8 +237,7 @@ function checkDispatchV2(bp, members, args, direct, hierarchy, ctx) {
   if (activePhases.length === 0 || !['ready', 'executing'].includes(bp.status)) {
     return { error: '蓝图全部阶段已结束或不可执行，无可用切片。' };
   }
-  const live = new Set([...(hierarchy?.activeSwarmWorkers || []), ...(hierarchy?.activeSubagents || [])]
-    .map(worker => worker.agentName.toLowerCase()));
+  const live = collectLiveMemberNames(hierarchy, { appDataDir: ctx.appDataDir });
   const slices = bp.phases.flatMap(p => p.stages.build.waves.flatMap(w => w.slices));
   const writerNames = new Set(slices.map(s => String(s.owner || '').toLowerCase()).filter(Boolean));
   for (const att of (bp.runtime?.attempts || [])) {
@@ -373,8 +395,7 @@ function checkDispatch(bp, members, args, direct, hierarchy, ctx) {
     return { error: '蓝图当前阶段已结束，无可执行切片。' };
   }
   if (phase.stages.freeze.status !== 'completed') return { error: 'Wave 0 冻结门禁：请先由主会话冻结共享契约并推进 freeze。' };
-  const live = new Set([...(hierarchy?.activeSwarmWorkers || []), ...(hierarchy?.activeSubagents || [])]
-    .map(worker => worker.agentName.toLowerCase()));
+  const live = collectLiveMemberNames(hierarchy, { appDataDir: ctx.appDataDir });
   const slices = bp.phases.flatMap(p => p.stages.build.waves.flatMap(w => w.slices));
   const build = phase.stages.build;
   const ready = getBlueprintDispatchWindow(bp);
@@ -638,6 +659,13 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
     return null;
   }
   if (!bp || ['completed', 'abandoned'].includes(bp.status)) {
+    if (bp?.status === 'abandoned') {
+      return deny([
+        '当前工程蓝图已放弃，已退出多人编排模式（单会话串行轻量委派请使用 [delegate]，只读预研请用 invoke_subagent research）。',
+        `如需恢复多路并行编排，请重新绑定蓝图：node "${cliPath}" init --workspace "${wsDisplay}"${convArg} --file "<蓝图JSON路径>"`,
+        '或由用户在指令中附带 #skip-plan 临时跳过蓝图门禁。'
+      ].join('\n'));
+    }
     const state = bp ? `蓝图状态为 ${bp.status}` : `工作区缺少有效 ${BLUEPRINT_REL_PATH}`;
     return deny([
       `${state}。先核对现有计划归属，只读预研用 invoke_subagent research。`,
@@ -800,7 +828,12 @@ export function evaluateBlueprintPreToolSpawnGate(payload, args, ctx, { getHiera
           for (const item of claims) {
             const targetPhase = current.phases.find(p => p.id === item.phaseId);
             item.slice.status = 'in_progress';
-            if (targetPhase) {
+            const isFinalOnlyCrossPhaseRepair = item.mode === 'repair' &&
+              getBlueprintReviewScope(current) === 'final_only' &&
+              targetPhase && !isFinalReviewPhase(current, targetPhase) &&
+              Array.isArray(current.runtime?.finalReviewRepairedSlices) &&
+              current.runtime.finalReviewRepairedSlices.includes(item.slice.id);
+            if (targetPhase && !isFinalOnlyCrossPhaseRepair) {
               targetPhase.status = 'in_progress';
               targetPhase.stages.build.status = 'in_progress';
             }
@@ -1410,8 +1443,17 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
   );
   if (!hasStartedWork || missing.length === 0) return null;
 
-  const stageNames = missing.map((m) => (activePhases.length > 1 ? `${m.phaseId}.${m.stage}` : m.stage));
-  const phaseIds = [...new Set(missing.map((m) => m.phaseId).filter(Boolean))];
+  const activePhaseIdSet = new Set(activePhases.map((p) => p?.id).filter(Boolean));
+  const focusedMissing = activePhaseIdSet.size > 0
+    ? missing.filter((m) => activePhaseIdSet.has(m.phaseId))
+    : missing;
+  const displayMissing = focusedMissing.length > 0 ? focusedMissing : missing;
+  const pendingLaterPhaseIds = [...new Set(
+    missing.filter((m) => !activePhaseIdSet.has(m.phaseId)).map((m) => m.phaseId).filter(Boolean)
+  )];
+
+  const stageNames = displayMissing.map((m) => (activePhases.length > 1 ? `${m.phaseId}.${m.stage}` : m.stage));
+  const phaseIds = [...new Set(displayMissing.map((m) => m.phaseId).filter(Boolean))];
   const phaseId = phaseIds[0] || activePhase?.id || 'phase';
   const dedupeKey = engineeringReminderKey(bp, [phaseIds, stageNames]);
   if (hasStateKey(dedupeKey, { dataDir, now })) return null;
@@ -1428,13 +1470,16 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
     verify: '实机流程与视觉验证（verify）',
     land: '阶段收口与基线提交（land）'
   };
-  const missingDesc = missing
+  const missingDesc = displayMissing
     .map((m) => (phaseIds.length > 1 ? `${m.phaseId}:${stageLabels[m.stage] || m.stage}` : (stageLabels[m.stage] || m.stage)))
     .join('、');
 
   const phaseTitleDesc = phaseIds.length > 1
     ? `多活跃阶段（${phaseIds.join('、')}）`
     : `当前活跃阶段 ${phaseId}（${activePhase?.title || ''}）`;
+  const laterPhaseNote = pendingLaterPhaseIds.length > 0
+    ? `（另有待开启后续阶段：${pendingLaterPhaseIds.join('、')}）`
+    : '';
 
   const outstanding = bp.phases.flatMap(p => p.stages.build.waves.flatMap(w => w.slices
     .filter(s => ['in_review','blocked'].includes(s.status))
@@ -1442,8 +1487,8 @@ export function evaluateBlueprintStopGate(payload, ctx, { getHierarchy } = {}) {
   const reason = [
     ...getBlueprintSchedule(bp).report.lines,
     ...(outstanding.length ? ['未决责任：' + outstanding.join('、')] : []),
-    `【天工蓝图闭环门禁】检测到${phaseTitleDesc}尚有未闭环门禁：${missingDesc}。`,
-    `请完成剩余环节并运行以下命令更新蓝图状态后再收尾：`,
+    `【天工蓝图闭环门禁】检测到${phaseTitleDesc}尚有未闭环门禁：${missingDesc}${laterPhaseNote}。`,
+    `请完成剩余环节并运行以下命令更新蓝图状态后再收尾（若当前需停手等待用户签认或决策，请先执行 blueprint-cli pause）：`,
     `  node "${cliPath}" advance --workspace "${wsDisplay}"${convArg} --phase "${phaseId}" --stage "<stage>" --status completed`,
     '交棒只移交责任，不代表验收通过。缺少证据请按缺口处理，受阻则明确标注 BLOCKED / PARTIAL 及未闭环清单（逃生口 #skip-plan）。'
   ].join('\n');

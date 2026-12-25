@@ -28,7 +28,7 @@ function fixture(t, { strategy = 'single' } = {}) {
   const put = (path, text) => writeFileSync(join(workspaceRoot, path), text);
   put('api.txt', 'version 1');
   put('package-lock.json', '{}');
-  const init = initBlueprint({ version: 3, kind: 'engineering', goal: '独立审查', orchestration: 'swarm', envCheck: { checked: true },
+  const init = initBlueprint({ version: 3, kind: 'engineering', reviewScope: 'per_phase', goal: '独立审查', orchestration: 'swarm', envCheck: { checked: true },
     phases: [{ id: 'P', title: '交付', stages: { freeze: { contracts: [] }, build: { waves: [{ id: 'W', slices: [
       { id: 'S', owner: 'eng', tier: 'L2', title: '切片', writeScopes: ['src/'], inputs: ['api.txt'],
         requires: [], dependsOn: [], verifyCmd: 'npm test' }] }] }, review: { strategy, invariants: ['不得跳过验证'] },

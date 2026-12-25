@@ -56,6 +56,7 @@ function createSliceFixture(t, { strategy = 'single', finalAuditScope = 'phase_o
   const init = initBlueprint({
     version: 3,
     kind: 'engineering',
+    reviewScope: 'per_phase',
     goal: '审查提效与双档验证',
     orchestration: 'swarm',
     envCheck: { checked: true },

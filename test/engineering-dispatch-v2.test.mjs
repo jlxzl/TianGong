@@ -1244,6 +1244,7 @@ test('真实 transcript_full 端到端闭环：freeze 切片基线不死锁、gr
   ];
   env.writeTranscript('root-e2e', coordEntries);
 
+  raw.reviewScope = 'per_phase';
   const initRes = initBlueprint(raw, { workspaceRoot: env.workspaceRoot, conversationId: 'root-e2e', dataDir: env.dataDir, now });
   assert.equal(initRes.ok, true);
 

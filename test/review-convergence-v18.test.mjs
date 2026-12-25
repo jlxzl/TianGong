@@ -99,6 +99,7 @@ function createConvergenceFixture(t, {
   const init = initBlueprint({
     version: 3,
     kind: 'engineering',
+    reviewScope: 'per_phase',
     goal: '审查收敛机制验证',
     orchestration: 'swarm',
     envCheck: { checked: true },

@@ -1601,6 +1601,16 @@ function hostMessage(entry) {
   return m && { at: parseEntryTimestampMs(m[1]), sender: m[2], body: m[3] };
 }
 
+const READONLY_BROWSER_PROMPT_RE = /(?:全程只读|仅(?:做|执行)?只读(?:巡检|走查|检查|验证)?|只读(?:巡检|检查|验证|模式)|禁止(?:点击|执行)?(?:提交|保存|新增|新建|编辑|修改|删除|写入)|不要(?:点击|执行)?(?:提交|保存|新增|新建|编辑|修改|删除|写入)|严禁(?:写入|提交|修改数据)|不(?:做|执行)(?:任何)?(?:写入|提交|修改)|read-?only\s+(?:only|walkthrough|check|inspection)|do\s+not\s+(?:click\s+)?(?:submit|save|mutate|write))/i;
+const UI_OR_AUTH_PATH_RE = /(?:^|\/)(?:src\/(?:ui|pages|views|components|web|frontend|client|app|auth|rbac|permission)|pages|views|components|wwwroot|controllers|endpoints|routes)\b|\.(?:tsx|jsx|vue|svelte|html|razor|cshtml)$/i;
+const UI_OR_AUTH_FILE_RE = /(?:form|modal|dialog|drawer|editor|create|submit|approve|auth|login|role|permission|rbac|policy|guard|user|tenant)/i;
+
+function isUiOrAuthCodePath(rawPath) {
+  const norm = redactCredentialText(String(rawPath || '')).replace(/\\/g, '/');
+  const base = basename(norm);
+  return UI_OR_AUTH_PATH_RE.test(norm) || UI_OR_AUTH_FILE_RE.test(base);
+}
+
 function browserDispatch(tc, call) {
   if (tc.name !== 'invoke_subagent' && tc.name !== 'send_message') return;
   const args = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
@@ -1612,14 +1622,21 @@ function browserDispatch(tc, call) {
   for (const url of text.match(/https?:\/\/[a-z0-9.\-\[\]:]+/ig) || []) {
     try { origins.add(new URL(url).origin); } catch { /* 无效地址不作为目标 */ }
   }
-  call.browser = { spawn, origins, id: unwrapString(args.Recipient ?? args.recipient) };
+  const targetsLocalHost = [...origins].some((o) => /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\]|0\.0\.0\.0)(?::\d+)?$/i.test(o));
+  const targetsExplicitProd = /(?:生产环境|线上环境|正式环境|\bproduction\b|\bprod\b)/i.test(text) && !targetsLocalHost;
+  const readonlyPrompt = READONLY_BROWSER_PROMPT_RE.test(text) && !targetsExplicitProd;
+  call.browser = { spawn, origins, id: unwrapString(args.Recipient ?? args.recipient), readonlyPrompt };
 }
 
 function dispatchedBrowserId(call, entry) {
   if (classifyToolResult(entry) !== 'completed') return '';
   const { body } = resultHeader(entry.content);
-  if (call.browser.spawn) return /^Created the following subagent:\r?\n\{\s*"conversationId":\s*"([\w-]+)"/.exec(body)?.[1] || '';
-  const id = /^Message sent to "([\w-]+)"\.?$/.exec(body)?.[1];
+  const cleanBody = String(body || '').replace(
+    /^A pre-tool hook changed the arguments of this tool call before it ran\.[^\r\n]*[\r\n \t]+/,
+    ''
+  );
+  if (call.browser.spawn) return /^Created the following subagent:\r?\n\{\s*"conversationId":\s*"([\w-]+)"/.exec(cleanBody)?.[1] || '';
+  const id = /^Message sent to "([\w-]+)"\.?$/.exec(cleanBody)?.[1];
   return id === call.browser.id ? id : '';
 }
 
@@ -1699,6 +1716,7 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
       seq: actionSeq,
       call,
       base: basename(redactCredentialText(path).replace(/\\/g, '/')),
+      uiOrAuth: isUiOrAuthCodePath(path),
       failed: false
     };
     directWrites.push(rec);
@@ -1882,10 +1900,12 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
   }
 
   let lastDirectWrite = null;
+  let hasUiOrAuthWrite = false;
   const substantiveFiles = [];
   const substantiveFileSet = new Set();
   for (const w of directWrites) {
     if (w.failed) continue;
+    if (w.uiOrAuth) hasUiOrAuthWrite = true;
     if (!lastDirectWrite || w.seq > lastDirectWrite.seq) {
       lastDirectWrite = w;
     }
@@ -1900,6 +1920,7 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
     : null;
   if (swarmSummary) {
     for (const f of swarmSummary.files || []) {
+      if (f && isUiOrAuthCodePath(f)) hasUiOrAuthWrite = true;
       if (f && !substantiveFileSet.has(f)) {
         substantiveFileSet.add(f);
         if (substantiveFiles.length < 5) substantiveFiles.push(f);
@@ -1933,6 +1954,8 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
   let hasBuildOrUnitAfterWrite = false;
   let hasSecondaryAfterWrite = false;
   let hasLiveAfterWrite = false;
+  let hasNonReadonlyLiveAfterWrite = false;
+  let hasReadonlyBrowserAfterWrite = false;
   const buildOrUnitSamples = [];
   const secondarySamples = [];
   const liveSamples = [];
@@ -1956,7 +1979,19 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
       }
 
       if (v.kind === 'live') {
-        if (v.browserId && (hasLiveAfterWrite || !browserObservation(options.brainConvDir, v.browserId, v.call, v.facts))) continue;
+        if (v.browserId) {
+          if (hasNonReadonlyLiveAfterWrite || !browserObservation(options.brainConvDir, v.browserId, v.call, v.facts)) continue;
+          if (v.call?.browser?.readonlyPrompt) {
+            hasReadonlyBrowserAfterWrite = true;
+            if (liveSamples.length < 3 && !liveSamples.includes('浏览器只读巡检')) liveSamples.push('浏览器只读巡检');
+          } else {
+            hasNonReadonlyLiveAfterWrite = true;
+            hasLiveAfterWrite = true;
+            if (liveSamples.length < 3 && !liveSamples.includes(v.label)) liveSamples.push(v.label);
+          }
+          continue;
+        }
+        hasNonReadonlyLiveAfterWrite = true;
         hasLiveAfterWrite = true;
         if (liveSamples.length < 3 && !liveSamples.includes(v.label)) liveSamples.push(v.label);
       } else if (v.kind === 'secondary') {
@@ -1969,13 +2004,23 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
     }
   }
 
+  // 非前端/非权限改动的只读浏览器验证仍照常放行；仅在改动触及前端交互/权限且本地测试下发了显式“全程只读/禁提交”指令、且无其他真实流程实测时提醒补测
+  const hasReadonlyBrowserOnlyAfterWrite = Boolean(
+    hasSubstantiveWrite && hasUiOrAuthWrite && hasReadonlyBrowserAfterWrite && !hasNonReadonlyLiveAfterWrite
+  );
+  if (hasReadonlyBrowserAfterWrite && !hasReadonlyBrowserOnlyAfterWrite) {
+    hasLiveAfterWrite = true;
+  }
+
   return {
     hasSubstantiveWrite,
     writeAnchor,
     substantiveFiles,
+    hasUiOrAuthWrite,
     hasBuildOrUnitAfterWrite,
     hasSecondaryAfterWrite,
     hasLiveAfterWrite,
+    hasReadonlyBrowserOnlyAfterWrite,
     buildOrUnitSamples,
     secondarySamples,
     liveSamples
@@ -1993,6 +2038,14 @@ function buildStopLiveVerifyReason(analysis) {
   const fileText = analysis.substantiveFiles.length > 0
     ? analysis.substantiveFiles.join('、')
     : '项目源码';
+
+  if (analysis.hasReadonlyBrowserOnlyAfterWrite) {
+    return [
+      `【天工实机验证门禁】检测到本轮修改了前端交互或权限相关源码（${fileText}），但最后一次改动后仅向 browser 子代理下发了「全程只读 / 禁止提交」的界面巡检指令，尚未完成真实业务流 E2E 验证。`,
+      '本地开发/隔离测试机应执行真实写入、状态流转与刷新/重登持久化回显测试（测试数据统一打可识别前缀如 UAT-E2E-* 并测后清理），涉及角色权限改动须清态重登实测多角色显隐与越权拦截，以及核心反向防呆用例；严禁以单管理员只读看布局冒充完整端到端实测通过。',
+      DEGRADED_RISK_DISCLOSURE_REQUIREMENT
+    ].join('\n');
+  }
 
   if (analysis.hasSecondaryAfterWrite) {
     const sampleText = analysis.secondarySamples.length > 0
@@ -2100,11 +2153,13 @@ export function evaluateLiveVerificationStopGate(payload, ctx, { getHierarchy } 
     hasSecondaryAfterWrite: analysis.hasSecondaryAfterWrite
   }, { dataDir, now });
 
-  const modeSummary = analysis.hasSecondaryAfterWrite
-    ? '仅跑临时次级验证脚手架，未走真实入口'
-    : (analysis.hasBuildOrUnitAfterWrite
-        ? '仅跑构建/单测，缺少真实入口实机验证'
-        : '修改源码后未见运行与实机验证');
+  const modeSummary = analysis.hasReadonlyBrowserOnlyAfterWrite
+    ? '仅下发浏览器只读界面巡检，缺少真实业务流写入/权限 E2E 实测'
+    : (analysis.hasSecondaryAfterWrite
+      ? '仅跑临时次级验证脚手架，未走真实入口'
+      : (analysis.hasBuildOrUnitAfterWrite
+          ? '仅跑构建/单测，缺少真实入口实机验证'
+          : '修改源码后未见运行与实机验证'));
 
   appendEvent({
     ts: now,

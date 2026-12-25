@@ -54,6 +54,7 @@ test('blueprint + sessionCycle + Hook 全链路闭环：前置拦截、确认解
 
     // 2) 初始化含 2 个 Phase 且有真机环境缺口的蓝图 -> 进入 needs_confirmation
     const twoPhaseInput = makeSampleEngineeringBlueprint({
+      reviewScope: 'per_phase',
       envCheck: { checked: true, available: ['node'], gaps: ['缺少本地 Redis'], degradationPlan: '降级并按 4 项披露' },
       phases: [
         ...makeSampleEngineeringBlueprint().phases,

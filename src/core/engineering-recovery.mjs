@@ -3,10 +3,10 @@ import { createHash } from 'node:crypto';
 import { isAbsolute, join, relative } from 'node:path';
 import { getAntigravityRoot, isSwarmSystemRoleName, readConversationFamilySummaries } from './antigravity-db.mjs';
 import { computeBlueprintHash, confirmBlueprintAttempt, findBlueprintSlice, getWorkspaceBlueprintPath } from './blueprint.mjs';
-import { collectBlueprintReceipts } from './blueprint-evidence.mjs';
+import { collectBlueprintReceipts, isReadOnlyOrSandboxMember, readSubagentDescriptor, resolveMemberRoleName } from './blueprint-evidence.mjs';
 import { collectActiveLeases, requiresMigration } from './blueprint-graph.mjs';
 import { addedMemberReceipt } from './engineering-metrics.mjs';
-import { isSafeConversationId } from './insights-contract.mjs';
+import { isSafeConversationId, unwrapJsonString } from './insights-contract.mjs';
 import { requirePlainPath } from './secret-scan.mjs';
 import { getStateKey, updateStateKey } from './state.mjs';
 import { classifyToolResult, pendingToolBatch, resultHeader, toolCallKey } from './tool-result.mjs';
@@ -48,7 +48,7 @@ function tail(appDataDir, id, { sliceAtUserInput = true } = {}) {
 }
 
 function dispatchName(call) {
-  if (call.name === 'invoke_subagent') return call.args?.Role;
+  if (call.name === 'invoke_subagent') return String(unwrapJsonString(call.args?.Role ?? call.args?.role ?? '')).trim();
   if (call.name === 'swarm' && call.args?.action === 'add' && !call.args.tasks && !(call.args.n > 1)) return call.args.name;
   return '';
 }
@@ -197,11 +197,16 @@ function inspectMembers(bp, schedule, ctx, write, out, add) {
   const anchor = family.find(r => r.conversationId === root);
   if (!anchor?.projectId || anchor.parentConversationId || anchor.killed ||
       (anchor.workspaces.some(w => w.path) && !anchor.workspaces.some(w => w.path && !relative(bp.workspaceRoot, w.path)))) return;
+  const agRoot = getAntigravityRoot(appDataDir);
   const children = new Map();
   for (const row of family) {
     if (row.parentConversationId !== root || row.isForked || row.projectId !== anchor.projectId) continue;
-    if (!children.has(row.agentName)) children.set(row.agentName, []);
-    children.get(row.agentName).push(row);
+    const desc = readSubagentDescriptor(row, agRoot);
+    if (isReadOnlyOrSandboxMember(row, desc)) continue;
+    const roleName = resolveMemberRoleName(row, desc);
+    if (!roleName) continue;
+    if (!children.has(roleName)) children.set(roleName, []);
+    children.get(roleName).push(row);
   }
   // 成员日志是补充证据，按窗口轮查；家族异常和创建回执每轮全查，遇到坏日志不做任何写入。
   let candidate;

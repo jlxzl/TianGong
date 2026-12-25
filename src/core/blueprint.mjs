@@ -28,6 +28,7 @@ import {
   inspectBuildRepairEligibility,
   resolveVerifiedRepairUnlocks,
   confirmSliceWriteHandover,
+  filterPreExistingBaselineDirtyFiles,
   inspectBlueprintRootIdle,
   inspectOrphanSliceUnclaimed,
   inspectSliceStructuralBlockers,
@@ -45,9 +46,13 @@ import {
   computeDownstreamInvalidation,
   evaluateBlueprintSchedule,
   evaluateCondition,
+  getBlueprintReviewScope,
   hasAcceptedSlice, hasLandedPhase, requiresMigration,
+  isFinalReviewPhase,
   isV2Blueprint,
   parseRequirementToken,
+  sliceRequiresReview,
+  VALID_REVIEW_SCOPES,
   validateBlueprintGraphV2,
   validateSwarmOwnerName
 } from './blueprint-graph.mjs';
@@ -121,6 +126,41 @@ const VALID_WORKSPACE_MODES = new Set(['inherit', 'share', 'branch']);
 const VALID_REVIEW_STRATEGIES = new Set(['single', 'dual', 'orthogonal']);
 const VALID_FINAL_AUDIT_SCOPES = new Set(['slice_and_phase', 'phase_only']);
 const VALID_VERIFY_MODES = new Set(['live', 'degraded', 'not_applicable']);
+const VALID_VERIFY_FLOW_KINDS = new Set(['read', 'mutation', 'negative']);
+const SAFE_VERIFY_FLOW_ID_RE = /^[\p{L}\p{N}][\p{L}\p{N}._:-]{0,95}$/u;
+const VERIFY_WEB_UI_SCOPE_RE = /(?:^|\/)(?:src\/(?:ui|pages|views|components|web|frontend|client|app)|pages|views|components|wwwroot)\b|\.(?:tsx|jsx|vue|svelte|html|razor|cshtml)$/i;
+const VERIFY_WEB_UI_ENTRY_RE = /^https?:\/\/|(?:localhost|127\.0\.0\.1|browser|浏览器|前端|页面)/i;
+const VERIFY_MUTATION_CONTEXT_RE = /(?:表单|新建|新增|创建|提交|编辑|修改|保存|审批|闭环|入库|出库|导入|导出|删除|状态流转|增删改|CRUD|\b(?:POST|PUT|PATCH|DELETE)\b|submit|create|update|approve)/i;
+const VERIFY_READONLY_EXPLICIT_RE = /(?:纯只读|仅只读|只读看板|只读查询|read-?only(?:\s+only)?)/i;
+const VERIFY_AUTH_ROLE_CONTEXT_RE = /(?:权限|角色|鉴权|越权|多角色|登录|账号|RBAC|租户|数据隔离|菜单显隐|按钮权限|permission|role|authz|authorize)/i;
+
+function sanitizeVerifyFlows(rawFlows) {
+  if (!Array.isArray(rawFlows)) return [];
+  const out = [];
+  for (const raw of rawFlows) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const id = String(raw.id || '').trim();
+    const role = String(raw.role || '').trim();
+    const kRaw = String(raw.kind || 'read').trim().toLowerCase();
+    const kind = VALID_VERIFY_FLOW_KINDS.has(kRaw) ? kRaw : 'read';
+    const steps = dedupeStrings(
+      Array.isArray(raw.steps)
+        ? raw.steps
+        : (typeof raw.steps === 'string' && raw.steps.trim() ? [raw.steps] : [])
+    );
+    const persistCheck = Boolean(raw.persistCheck);
+    const note = String(raw.note || '').trim();
+    out.push({
+      id,
+      role,
+      kind,
+      steps,
+      ...(persistCheck ? { persistCheck: true } : {}),
+      ...(note ? { note } : {})
+    });
+  }
+  return out;
+}
 
 const IGNORED_SCOPE_PREFIXES = REPO_PROCESS_FILE_REL_PATHS;
 
@@ -585,6 +625,7 @@ function sanitizeSlice(raw, waveIdx, sliceIdx, version = 1) {
     resources,
     ...(verifyResources.length ? { verifyResources } : {}),
     ...(raw.requireFinalAudit === true ? { requireFinalAudit: true } : {}),
+    ...(typeof raw.reviewGate === 'boolean' ? { reviewGate: raw.reviewGate } : {}),
     dependenciesDeclared,
     ...(raw.blockedReason ? { blockedReason: String(raw.blockedReason).trim().slice(0, 240) } : {}),
     ...(Number.isSafeInteger(Number(raw.readySince)) && Number(raw.readySince) > 0 ? { readySince: Number(raw.readySince) } : {})
@@ -662,11 +703,13 @@ function sanitizePhase(raw, idx, kind, version = 1) {
   // Verify (实机流程与视觉验证)
   const vr = stagesRaw.verify && typeof stagesRaw.verify === 'object' ? stagesRaw.verify : {};
   const modeRaw = String(vr.mode || (kind === 'research' ? 'not_applicable' : 'live')).trim().toLowerCase();
+  const verifyFlows = sanitizeVerifyFlows(vr.flows);
   const verify = {
     status: sanitizeStageStatus(vr.status, kind === 'research' ? 'skipped' : 'pending'),
     mode: VALID_VERIFY_MODES.has(modeRaw) ? modeRaw : 'live',
     entryPoints: dedupeStrings(vr.entryPoints),
     scenarios: dedupeStrings(vr.scenarios),
+    ...(verifyFlows.length > 0 ? { flows: verifyFlows } : {}),
     visualCheck: Boolean(vr.visualCheck),
     degradedReason: String(vr.degradedReason || '').trim(),
     evidence: String(vr.evidence || '').trim()
@@ -893,6 +936,8 @@ function sanitizeRuntime(raw) {
         takeover: Boolean(rt.abandonedAudit.takeover)
       }
     } : {}),
+    ...(Array.isArray(rt.finalReviewRepairedSlices) && rt.finalReviewRepairedSlices.length
+      ? { finalReviewRepairedSlices: dedupeStrings(rt.finalReviewRepairedSlices) } : {}),
     baseline,
     contracts,
     attempts,
@@ -927,10 +972,14 @@ export function sanitizeBlueprint(raw) {
     ? raw.phases.map((p, idx) => sanitizePhase(p, idx, kind, version)).filter(Boolean)
     : [];
 
+  const reviewScopeRaw = String(raw.reviewScope || '').trim().toLowerCase();
+  const reviewScope = VALID_REVIEW_SCOPES.has(reviewScopeRaw) ? reviewScopeRaw : '';
+
   return cleanPlanRecord({
     version,
     id: String(raw.id || '').trim() || `bp-${Date.now().toString(36)}`,
     kind,
+    ...(reviewScope ? { reviewScope } : {}),
     projectTitle: String(raw.projectTitle || '').trim(),
     workspaceRoot: String(raw.workspaceRoot || '').trim(),
     goal: String(raw.goal || '').trim(),
@@ -972,6 +1021,7 @@ export function computeBlueprintHash(bp) {
     ...(v2 ? { version: bp.version } : {}),
     ...(bp.version === 3 ? { acceptanceVersion: bp.acceptanceVersion, requirements: bp.requirements, verification: bp.verification } : {}),
     kind: bp.kind,
+    ...(bp.reviewScope === 'final_only' ? { reviewScope: 'final_only' } : {}),
     ...(bp.orchestration ? {
       orchestration: bp.orchestration, routingReason: bp.routingReason,
       ...(bp.readingPlan !== undefined ? { readingPlan: bp.readingPlan } : {}),
@@ -1004,7 +1054,8 @@ export function computeBlueprintHash(bp) {
             requires: s.requires || [],
             resources: s.resources || [],
             ...(s.verifyResources?.length ? { verifyResources: s.verifyResources } : {}),
-            ...(s.requireFinalAudit ? { requireFinalAudit: true } : {})
+            ...(s.requireFinalAudit ? { requireFinalAudit: true } : {}),
+            ...(typeof s.reviewGate === 'boolean' ? { reviewGate: s.reviewGate } : {})
           } : {}),
           dependsOn: s.dependsOn,
           verifyCmd: s.verifyCmd
@@ -1022,6 +1073,7 @@ export function computeBlueprintHash(bp) {
         mode: p.stages?.verify?.mode,
         entryPoints: p.stages?.verify?.entryPoints || [],
         scenarios: p.stages?.verify?.scenarios || [],
+        ...(Array.isArray(p.stages?.verify?.flows) && p.stages.verify.flows.length > 0 ? { flows: p.stages.verify.flows } : {}),
         visualCheck: Boolean(p.stages?.verify?.visualCheck)
       },
       land: {
@@ -1242,6 +1294,106 @@ function validatePhaseTestCommands(phase, phaseSlices, bp, testTiersConfig, warn
   }
 }
 
+function inspectRawPhaseVerifyFlows(bp, phases, rawPhases) {
+  const errors = [];
+  const warnings = [];
+  const validRawPhases = Array.isArray(rawPhases) ? rawPhases.filter((p) => p && typeof p === 'object') : [];
+  for (let pIdx = 0; pIdx < phases.length; pIdx += 1) {
+    const phase = phases[pIdx];
+    const ver = phase.stages?.verify;
+    const rawVer = validRawPhases[pIdx]?.stages?.verify;
+    if (rawVer && rawVer.flows !== undefined && rawVer.flows !== null) {
+      if (!Array.isArray(rawVer.flows)) {
+        errors.push(`阶段 ${phase.id} 的 verify.flows 须为数组`);
+        continue;
+      }
+      const seenIds = new Set();
+      for (let fIdx = 0; fIdx < rawVer.flows.length; fIdx += 1) {
+        const rf = rawVer.flows[fIdx];
+        if (!rf || typeof rf !== 'object' || Array.isArray(rf)) {
+          errors.push(`阶段 ${phase.id} 的 verify.flows[${fIdx}] 须为对象`);
+          continue;
+        }
+        const fid = String(rf.id || '').trim();
+        if (!fid || !SAFE_VERIFY_FLOW_ID_RE.test(fid)) {
+          errors.push(`阶段 ${phase.id} 的 verify.flows[${fIdx}] 缺少合法稳定编号 id`);
+        } else if (seenIds.has(fid)) {
+          errors.push(`阶段 ${phase.id} 的 verify.flows 存在重复编号：${fid}`);
+        } else {
+          seenIds.add(fid);
+        }
+        if (rf.kind !== undefined && rf.kind !== null && String(rf.kind).trim() !== '') {
+          const kRaw = String(rf.kind).trim().toLowerCase();
+          if (!VALID_VERIFY_FLOW_KINDS.has(kRaw)) {
+            errors.push(`阶段 ${phase.id} 的 verify.flows[${fid || fIdx}].kind 非法："${String(rf.kind).trim()}"（合法值：read / mutation / negative）`);
+          }
+        }
+        const role = String(rf.role || '').trim();
+        if (!role) {
+          errors.push(`阶段 ${phase.id} 的 verify.flows[${fid || fIdx}] 缺少执行角色 role`);
+        }
+        const steps = Array.isArray(rf.steps)
+          ? rf.steps.map((s) => String(s || '').trim()).filter(Boolean)
+          : (typeof rf.steps === 'string' && rf.steps.trim() ? [rf.steps.trim()] : []);
+        const note = String(rf.note || '').trim();
+        if (steps.length === 0 && !/^n\/a\b/i.test(note)) {
+          errors.push(`阶段 ${phase.id} 的 verify.flows[${fid || fIdx}] 缺少操作步骤 steps（不适用时须在 note 注明 N/A 及原因）`);
+        }
+        const kindNorm = String(rf.kind || 'read').trim().toLowerCase();
+        if (kindNorm === 'mutation' && !Boolean(rf.persistCheck)) {
+          warnings.push(`阶段 ${phase.id} 的写入业务流 ${fid || fIdx} 未开启 persistCheck；建议刷新或重登验证持久化回显（persistCheck: true）`);
+        }
+      }
+    }
+
+    if (bp.kind !== 'engineering' || !ver || ver.status === 'skipped' || ver.mode !== 'live') continue;
+    const isFinalPhase = isFinalReviewPhase(bp, phase);
+    if (!isFinalPhase && !ver.visualCheck) continue;
+
+    const flows = Array.isArray(ver.flows) ? ver.flows : [];
+    const scopePhases = (isFinalPhase && getBlueprintReviewScope(bp) === 'final_only') ? phases : [phase];
+    const scopePaths = scopePhases.flatMap((p) => [
+      ...(p.stages?.freeze?.sharedFiles || []),
+      ...(p.stages?.build?.waves || []).flatMap((w) => (w.slices || []).flatMap((s) => s.writeScopes || []))
+    ]);
+    const contextText = [
+      bp.goal,
+      ...(bp.acceptanceCriteria || []),
+      phase.title,
+      ...(ver.entryPoints || []),
+      ...(ver.scenarios || [])
+    ].join('\n');
+
+    const hasWebUiSurface = Boolean(ver.visualCheck) ||
+      scopePaths.some((p) => VERIFY_WEB_UI_SCOPE_RE.test(p)) ||
+      (ver.entryPoints || []).some((e) => VERIFY_WEB_UI_ENTRY_RE.test(e));
+    if (!hasWebUiSurface) continue;
+
+    const isReadOnlyExplicit = VERIFY_READONLY_EXPLICIT_RE.test(contextText) && !VERIFY_MUTATION_CONTEXT_RE.test(contextText);
+    const hasMutationScope = !isReadOnlyExplicit && VERIFY_MUTATION_CONTEXT_RE.test(contextText);
+    const hasAuthRoleScope = VERIFY_AUTH_ROLE_CONTEXT_RE.test(contextText);
+    if (!hasMutationScope && !hasAuthRoleScope) continue;
+
+    if (flows.length === 0) {
+      warnings.push(`阶段 ${phase.id} 涉及 Web 表单写入或角色权限（live 实机验证），但 verify.flows 未声明结构化业务流清单；建议补齐含写入回显（mutation + persistCheck）、多角色清态重登与反向防呆（negative）的 verify.flows，避免实机验收流于单管理员只读巡检`);
+      continue;
+    }
+    if (hasMutationScope && !flows.some((f) => f.kind === 'mutation')) {
+      warnings.push(`阶段 ${phase.id} 涉及表单写入/状态流转，但 verify.flows 缺少 kind="mutation" 真实写入与刷新持久化回显用例`);
+    }
+    if (hasAuthRoleScope) {
+      const distinctRoles = new Set(flows.map((f) => String(f.role || '').trim().toLowerCase()).filter(Boolean));
+      if (distinctRoles.size < 2) {
+        warnings.push(`阶段 ${phase.id} 涉及多角色权限/隔离，但 verify.flows 仅覆盖 ${distinctRoles.size} 个角色；建议至少覆盖高权管理与普通/受限角色清态重登对照`);
+      }
+    }
+    if (!flows.some((f) => f.kind === 'negative')) {
+      warnings.push(`阶段 ${phase.id} 的 verify.flows 缺少 kind="negative" 反向防呆/越权拦截用例，建议补充至少 1 条核心反向约束校验`);
+    }
+  }
+  return { errors, warnings };
+}
+
 export function validateBlueprint(rawBp, { preflight = false, rawSource = null } = {}) {
   if (rawBp && typeof rawBp === 'object' && !Array.isArray(rawBp) && rawBp.version !== undefined && rawBp.version !== null) {
     const vNum = Number(rawBp.version);
@@ -1291,10 +1443,19 @@ export function validateBlueprint(rawBp, { preflight = false, rawSource = null }
   const phaseOrder = new Map(bp.phases.map((p, i) => [p.id, i]));
   const testTiersLoaded = bp.workspaceRoot ? loadTestTiers(bp.workspaceRoot) : { valid: false, config: null };
   const testTiersConfig = testTiersLoaded.valid ? testTiersLoaded.config : null;
+  if (rawSource && rawSource.reviewScope !== undefined && rawSource.reviewScope !== null && String(rawSource.reviewScope).trim() !== '') {
+    const rs = String(rawSource.reviewScope).trim().toLowerCase();
+    if (!VALID_REVIEW_SCOPES.has(rs)) {
+      errors.push(`蓝图顶层 reviewScope 非法："${String(rawSource.reviewScope).trim()}"（合法值：final_only / per_phase）`);
+    }
+  }
   const rawPhases = Array.isArray(rawSource?.phases) ? rawSource.phases : (Array.isArray(rawBp?.phases) ? rawBp.phases : []);
   const rawReviewDiag = inspectRawPhaseReviewConfigs(bp.phases, rawPhases);
   errors.push(...rawReviewDiag.errors);
   warnings.push(...rawReviewDiag.warnings);
+  const rawVerifyFlowDiag = inspectRawPhaseVerifyFlows(bp, bp.phases, rawPhases);
+  errors.push(...rawVerifyFlowDiag.errors);
+  warnings.push(...rawVerifyFlowDiag.warnings);
 
   for (let pIdx = 0; pIdx < bp.phases.length; pIdx += 1) {
     const phase = bp.phases[pIdx];
@@ -1407,13 +1568,13 @@ export function validateBlueprint(rawBp, { preflight = false, rawSource = null }
       if (rev.status !== 'skipped' && rev.invariants.length === 0 && !rev.note) {
         errors.push(`阶段 ${phase.id} 的 review 段未声明必查不变量（invariants）或审查要点（note）`);
       }
-      if (rev.status !== 'skipped' && rev.strategy === 'single' && (rev.requireCleanFinalAudit || totalSlices >= 3)) {
+      if (isFinalReviewPhase(bp, phase) && rev.status !== 'skipped' && rev.strategy === 'single' && (rev.requireCleanFinalAudit || totalSlices >= 3)) {
         warnings.push(`阶段 ${phase.id} 含高风险终审要求或 ${totalSlices} 个切片但 review.strategy=single；建议设为 orthogonal（首轮 2–3 正交专家并行盲审）并配合 finalAuditScope: "phase_only"，一次挖全缺陷并避免每片重复终审`);
       }
 
       const ver = phase.stages.verify;
       if (ver.status !== 'skipped') {
-        if (ver.mode === 'live' && ver.entryPoints.length === 0 && ver.scenarios.length === 0) {
+        if (ver.mode === 'live' && ver.entryPoints.length === 0 && ver.scenarios.length === 0 && !(ver.flows?.length)) {
           errors.push(`阶段 ${phase.id} 的 verify 段为 live 模式，但缺少真实入口（entryPoints）与验收场景（scenarios）`);
         }
         if (ver.mode === 'degraded' && !ver.degradedReason && !bp.envCheck.degradationPlan) {
@@ -1814,9 +1975,12 @@ export function inspectBlueprintDelivery(payload, ctx, stage) {
             (p.status === 'in_progress' || p.stages.build.waves.some(w => w.slices.some(s => s.status !== 'pending')))
           );
           // 跨阶段并行期间执行 git commit 收口先验完阶段时，只核验已过 review+verify 待 land 的阶段，不因并发在途的另一阶段死锁
+          const phaseReviewDone = (p) =>
+            p.stages.review.status === 'completed' ||
+            (p.stages.review.status === 'skipped' && getBlueprintReviewScope(bp) === 'final_only' && !isFinalReviewPhase(bp, p));
           if (stage === 'land') {
             const readyToLand = active.filter(p =>
-              p.stages.review.status === 'completed' &&
+              phaseReviewDone(p) &&
               p.stages.verify.status === 'completed' &&
               p.stages.land.status !== 'completed'
             );
@@ -1827,7 +1991,9 @@ export function inspectBlueprintDelivery(payload, ctx, stage) {
     if (phasesToCheck.length === 0) return { ok: false, message: '工程尚未完成当前版本的独立审查和验证' };
     const checkStage = stage === 'stop' ? 'land' : stage;
     for (const phase of phasesToCheck) {
-      if (phase.stages.verify.status !== 'completed' || phase.stages.review.status !== 'completed') {
+      const reviewDone = phase.stages.review.status === 'completed' ||
+        (phase.stages.review.status === 'skipped' && getBlueprintReviewScope(bp) === 'final_only' && !isFinalReviewPhase(bp, phase));
+      if (phase.stages.verify.status !== 'completed' || !reviewDone) {
         return { ok: false, message: `阶段 ${phase.id} 尚未完成当前版本的独立审查和验证` };
       }
       if (phase.stages.build.waves.some(w => w.slices.some(s => !hasAcceptedSlice(bp,s)))) return {ok:false,message:'切片待复核：' + phase.id};
@@ -1842,7 +2008,9 @@ export function inspectBlueprintDelivery(payload, ctx, stage) {
     return { ok: false, message: '工程尚未完成当前版本的独立审查和验证' };
   }
   const phase = getActiveBlueprintPhase(bp);
-  if (!phase || phase.stages.verify.status !== 'completed' || phase.stages.review.status !== 'completed') {
+  const phaseReviewDone = phase && (phase.stages.review.status === 'completed' ||
+    (phase.stages.review.status === 'skipped' && getBlueprintReviewScope(bp) === 'final_only' && !isFinalReviewPhase(bp, phase)));
+  if (!phase || phase.stages.verify.status !== 'completed' || !phaseReviewDone) {
     return { ok: false, message: '工程尚未完成当前版本的独立审查和验证' };
   }
   return checkBlueprintDelivery(bp, phase, stage === 'stop' ? 'land' : stage, { ...ctx, match: matchPathToScopes });
@@ -1879,7 +2047,8 @@ export function renderExecutionBoardMarkdown(bp) {
   if (requiresMigration(bp)) lines.push('- 旧工程：状态仅作历史记录，迁移核实前不能作为验收依据。');
   if (bp.orchestration) {
     const lockTag = isV2Blueprint(bp) && bp.runtime?.coordinatorWriteLocked ? '，主规划禁写业务代码已锁定' : '';
-    lines.push(`- 编排：${bp.orchestration}（${bp.routingReason || '未说明'}）${bp.paused ? '，暂停派工' : ''}${lockTag}`);
+    const scopeTag = getBlueprintReviewScope(bp) === 'final_only' ? '，审查作用域：final_only（底座契约轻审 + 业务切片机检直通 + 最终分片总审）' : '';
+    lines.push(`- 编排：${bp.orchestration}（${bp.routingReason || '未说明'}）${bp.paused ? '，暂停派工' : ''}${lockTag}${scopeTag}`);
   }
   const schedule = getBlueprintSchedule(bp);
   if (schedule.report) {
@@ -2014,6 +2183,9 @@ export function renderExecutionBoardMarkdown(bp) {
     }
     lines.push(`- **Review** ${formatStageTag(st.review.status)}：策略 \`${st.review.strategy}\`${st.review.finalAuditScope === 'phase_only' ? '，终审作用域 `phase_only`' : ''}${Number.isSafeInteger(st.review.maxRepairRounds) ? `，返修熔断 ${st.review.maxRepairRounds} 轮` : ''}，已审 ${st.review.rounds} 轮，清零=${st.review.cleanZero ? '是' : '否'}${st.review.invariants.length ? `；必查不变量：${st.review.invariants.join('；')}` : ''}`);
     lines.push(`- **Verify** ${formatStageTag(st.verify.status)}：模式 \`${st.verify.mode}\`${st.verify.entryPoints.length ? `，入口：${st.verify.entryPoints.join('、')}` : ''}${st.verify.scenarios.length ? `，场景：${st.verify.scenarios.join('；')}` : ''}${st.verify.degradedReason ? `，降级说明：${st.verify.degradedReason}` : ''}${st.verify.evidence ? `，实证：${st.verify.evidence}` : ''}`);
+    if (Array.isArray(st.verify.flows) && st.verify.flows.length > 0) {
+      lines.push(`  - 业务流清单（verify.flows）：${st.verify.flows.map((f) => `${f.id}[${f.kind}/${f.role}${f.persistCheck ? '/persist' : ''}]`).join('；')}`);
+    }
     lines.push(`- **Land** ${formatStageTag(st.land.status)}：全量回归 \`${st.land.regressionCmd || '-'}\`${st.land.commitHash ? `，基线 \`${st.land.commitHash}\`` : ''}`);
     lines.push('');
   }
@@ -2103,6 +2275,14 @@ export function initBlueprint(rawInput, {
     if (base.kind === 'engineering') {
       const ongoing = prev && !['completed','abandoned','draft'].includes(prev.status) && prev.activeConversationId === conversationId;
       resolvePlannedTiers(base, experience, ongoing ? prev : null);
+      // 须在幂等哈希比对前确定默认 reviewScope：新建工程默认 final_only；同根续接既有 per_phase 蓝图保留既有口径
+      if (!rawInput?.reviewScope) {
+        if (ongoing && getBlueprintReviewScope(prev) === 'per_phase') {
+          delete base.reviewScope;
+        } else {
+          base.reviewScope = 'final_only';
+        }
+      }
     }
     const bound = getBlueprintBinding(conversationId, {dataDir,now});
     if (bound?.engineeringId && (!prev || prev.kind !== 'engineering' || prev.id !== bound.engineeringId ||
@@ -2149,6 +2329,9 @@ export function initBlueprint(rawInput, {
         phase.stages.review.rounds = 0;
         phase.status = 'pending';
         for (const stage of BLUEPRINT_STAGES) phase.stages[stage].status = 'pending';
+        if (getBlueprintReviewScope(base) === 'final_only' && !isFinalReviewPhase(base, phase)) {
+          phase.stages.review.status = 'skipped';
+        }
         phase.stages.review.cleanZero = false;
         for (const wave of phase.stages.build.waves) for (const slice of wave.slices) {
           delete slice.transfer;
@@ -2312,7 +2495,6 @@ export function reviseBlueprint({ workspaceRoot, blueprintPath, conversationId, 
       (only(c, ['sliceId', 'verifyCmd']) && typeof c.verifyCmd === 'string') ||
       (only(c, ['phaseId', 'regressionCmd']) && typeof c.regressionCmd === 'string')
     );
-    if (bp.paused && !commandsOnly) return { meta: ownerError() };
     if (commandsOnly && (bp.version !== 3 || !bp.paused || !bp.orchestration ||
         Object.keys(bp.runtime.activeResources).length || bp.runtime.attempts.some(a => a.needsReconciliation ||
           !['handed_back', 'retired', 'aborted'].includes(a.status)) ||
@@ -2508,7 +2690,8 @@ export function reassignBlueprintSlice({ workspaceRoot, blueprintPath, conversat
     }
     slice.status = 'pending';
     phase.stages.build.status = 'in_progress';
-    phase.stages.review.status = phase.stages.verify.status = 'pending';
+    phase.stages.review.status = (getBlueprintReviewScope(bp) === 'final_only' && !isFinalReviewPhase(bp, phase)) ? 'skipped' : 'pending';
+    phase.stages.verify.status = 'pending';
     phase.stages.review.cleanZero = false;
     if (!validateBlueprint(bp).ok) return null;
     bp.approvalHash = computeBlueprintHash(bp);
@@ -2873,11 +3056,30 @@ export function grantSliceRepair({
       generation: bp.runtime.generation || 1
     };
 
+    const finalPhaseForScope = getBlueprintReviewScope(bp) === 'final_only'
+      ? (bp.phases.filter(p => p && p.status !== 'skipped').at(-1) || null)
+      : null;
+    const isFinalOnlyCrossPhaseRepair = Boolean(
+      finalPhaseForScope &&
+      finalPhaseForScope.id !== phase.id &&
+      finalPhaseForScope.stages?.review?.status === 'in_progress' &&
+      finalPhaseForScope.checkpoint &&
+      slice.kind !== 'freeze' &&
+      !(Array.isArray(slice.producesContracts) && slice.producesContracts.length > 0)
+    );
     slice.status = 'in_progress';
-    phase.status = 'in_progress';
-    phase.stages.build.status = 'in_progress';
+    if (!isFinalOnlyCrossPhaseRepair) {
+      phase.status = 'in_progress';
+      phase.stages.build.status = 'in_progress';
+    }
     bp.status = 'executing';
-    const impact = applyDownstreamInvalidation(bp, { changedSliceId: slice.id, reason: `切片 ${slice.id} 触发受控缺陷修复：${cleanReason}`, now });
+    if (isFinalOnlyCrossPhaseRepair) {
+      if (!bp.runtime) bp.runtime = sanitizeRuntime({});
+      bp.runtime.finalReviewRepairedSlices = dedupeStrings([...(bp.runtime.finalReviewRepairedSlices || []), slice.id]);
+    }
+    const impact = isFinalOnlyCrossPhaseRepair
+      ? { invalidatedSlices: [], invalidatedContracts: [], invalidatedPhases: [], preservedForFinalReview: true }
+      : applyDownstreamInvalidation(bp, { changedSliceId: slice.id, reason: `切片 ${slice.id} 触发受控缺陷修复：${cleanReason}`, now });
     bp.updatedAt = now;
     return {
       blueprint: bp,
@@ -3068,8 +3270,8 @@ function reconcilePhasePendingAfterAbort(bp, phase) {
     phase.status === 'in_progress' &&
     !phase.checkpoint &&
     !bp.runtime?.phaseEvidence?.[phase.id] &&
-    phase.stages?.freeze?.status === 'pending' &&
-    phase.stages?.review?.status === 'pending' &&
+    (phase.stages?.freeze?.status === 'pending' || phase.stages?.freeze?.status === 'skipped') &&
+    (phase.stages?.review?.status === 'pending' || phase.stages?.review?.status === 'skipped') &&
     phase.stages?.verify?.status === 'pending' &&
     phase.stages?.land?.status === 'pending'
   ) {
@@ -3638,7 +3840,7 @@ export function advanceBlueprintStage({
       return { blueprint: null, meta: { ok: false, code: 'BLUEPRINT_CORRUPTED', message: '蓝图文件损坏无法解析' } };
     }
     const v2 = isV2Blueprint(cur);
-    const nextStatus = sliceId ? sanitizeSliceStatus(status, cur.version || 1, 'completed') : sanitizeStageStatus(status, 'completed');
+    let nextStatus = sliceId ? sanitizeSliceStatus(status, cur.version || 1, 'completed') : sanitizeStageStatus(status, 'completed');
 
     if (cur.orchestration && workspaceRoot && relative(resolve(workspaceRoot), resolve(cur.workspaceRoot))) {
       return { blueprint: null, meta: ownerError() };
@@ -3691,12 +3893,37 @@ export function advanceBlueprintStage({
     }
 
     if (cur.orchestration) {
-      if (sliceId && nextStatus === 'in_review' && foundSliceMeta?.slice.status === 'accepted') {
+      const finalPhaseInFinalOnly = getBlueprintReviewScope(cur) === 'final_only'
+        ? (cur.phases.filter(p => p && p.status !== 'skipped').at(-1) || null)
+        : null;
+      const inFinalOnlyReviewRepair = Boolean(
+        sliceId &&
+        finalPhaseInFinalOnly &&
+        foundSliceMeta?.phase.id !== finalPhaseInFinalOnly.id &&
+        finalPhaseInFinalOnly.stages?.review?.status === 'in_progress' &&
+        finalPhaseInFinalOnly.checkpoint &&
+        foundSliceMeta?.slice?.kind !== 'freeze' &&
+        !(Array.isArray(foundSliceMeta?.slice?.producesContracts) && foundSliceMeta.slice.producesContracts.length > 0)
+      );
+      if (sliceId && nextStatus === 'in_review' && foundSliceMeta?.slice.status === 'accepted' && !inFinalOnlyReviewRepair) {
         applyDownstreamInvalidation(cur, { changedSliceId:sliceId, reason:'已验收切片重新交回', now });
       }
       if (!sliceId && ['build','review','verify','land'].includes(cleanStage) &&
           (nextStatus === 'completed' || cleanStage !== 'build')) {
-        const missing = targetPhase.stages.build.waves.flatMap(w => w.slices).filter(s => !hasAcceptedSlice(cur, s));
+        const slicesToConfirm = [...targetPhase.stages.build.waves.flatMap(w => w.slices)];
+        if (getBlueprintReviewScope(cur) === 'final_only' && isFinalReviewPhase(cur, targetPhase) &&
+            Array.isArray(cur.runtime?.finalReviewRepairedSlices) && cur.runtime.finalReviewRepairedSlices.length > 0) {
+          const seenIds = new Set(slicesToConfirm.map(s => s.id));
+          for (const sid of cur.runtime.finalReviewRepairedSlices) {
+            if (seenIds.has(sid)) continue;
+            const foundRepaired = findBlueprintSlice(cur, sid);
+            if (foundRepaired?.slice) {
+              slicesToConfirm.push(foundRepaired.slice);
+              seenIds.add(sid);
+            }
+          }
+        }
+        const missing = slicesToConfirm.filter(s => !hasAcceptedSlice(cur, s));
         if (missing.length) return { blueprint:null, meta:{ok:false,code:'PENDING_ACCEPTANCE',message:'未核实切片：' + missing.map(s=>s.id).join('、')} };
         const current = verifyStoredDelivery(cur, { dataDir, now, match: matchPathToScopes, phaseId: targetPhase.id });
         if (!current.ok) return { blueprint:null, meta:current };
@@ -3709,7 +3936,7 @@ export function advanceBlueprintStage({
           const index = BLUEPRINT_STAGES.indexOf(cleanStage);
           const unmet = BLUEPRINT_STAGES.slice(0, index).filter(key => {
             const st = targetPhase.stages[key].status;
-            return st !== 'completed';
+            return st !== 'completed' && st !== 'skipped';
           });
           if (unmet.length) {
             return { blueprint: null, meta: { ok: false, code: 'STAGE_ORDER', message: `阶段 ${targetPhase.id} 不可跳过前置门：${unmet.join('、')}` } };
@@ -3717,7 +3944,7 @@ export function advanceBlueprintStage({
         }
       } else {
         const index = BLUEPRINT_STAGES.indexOf(sliceId ? 'build' : cleanStage);
-        const unmet = BLUEPRINT_STAGES.slice(0, index).filter(key => targetPhase.stages[key].status !== 'completed');
+        const unmet = BLUEPRINT_STAGES.slice(0, index).filter(key => targetPhase.stages[key].status !== 'completed' && targetPhase.stages[key].status !== 'skipped');
         if (targetPhase !== getActiveBlueprintPhase(cur) || unmet.length || nextStatus === 'skipped') {
           return { blueprint: null, meta: { ok: false, code: 'STAGE_ORDER', message: '不可跳过当前阶段或前置门：' + unmet.join('、') } };
         }
@@ -3731,32 +3958,45 @@ export function advanceBlueprintStage({
       return { blueprint: null, meta: { ok: false, code: 'BASELINE_UNAVAILABLE', message: '无法冻结工作树基线，禁止把未知变更归给新成员。' } };
     }
     if (cur.orchestration && !sliceId && ['review', 'verify', 'land'].includes(cleanStage)) {
-      const startReview = cleanStage === 'review' && nextStatus === 'in_progress';
-      if (startReview || nextStatus === 'completed') {
-        const proof = checkBlueprintDelivery(cur, targetPhase, startReview ? 'checkpoint' : cleanStage,
-          { dataDir, appDataDir, now, match: matchPathToScopes });
-        if (!proof.ok) return { blueprint: null, meta: proof };
-        if (!startReview) {
-          targetPhase.checkpoint.authors = proof.authors;
-          targetPhase.checkpoint.reviewers = proof.reviewers;
-          if (cleanStage === 'review') {
-            rounds = targetPhase.checkpoint.repairs + 1;
-            cleanZero = true;
+      const skipMidPhaseReview = getBlueprintReviewScope(cur) === 'final_only' && !isFinalReviewPhase(cur, targetPhase);
+      if (skipMidPhaseReview && cleanStage === 'review') {
+        targetPhase.stages.review.status = 'skipped';
+        targetPhase.stages.review.cleanZero = false;
+        nextStatus = 'skipped';
+      } else {
+        const startReview = cleanStage === 'review' && nextStatus === 'in_progress';
+        if (startReview || nextStatus === 'completed') {
+          if (skipMidPhaseReview && !targetPhase.checkpoint) {
+            const autoCp = checkBlueprintDelivery(cur, targetPhase, 'checkpoint', { dataDir, appDataDir, now, match: matchPathToScopes });
+            if (!autoCp.ok) return { blueprint: null, meta: autoCp };
           }
-          if (v2) {
-            if (!cur.runtime) cur.runtime = sanitizeRuntime({});
-            cur.runtime.phaseEvidence[targetPhase.id] = {
-              ...(cur.runtime.phaseEvidence[targetPhase.id] || {}),
-              digest: targetPhase.checkpoint.digest,
-              verifiedAt: now,
-              authors: proof.authors,
-              reviewers: proof.reviewers,
-              finalAudited: Boolean(proof.finalRequired),
-              visualVerified: Boolean(targetPhase.stages.verify.visualCheck && cleanStage !== 'review'),
-              regressionPassed: cleanStage !== 'review',
-              invalidated: false, landed: cleanStage === 'land', receiptRef: proof.receiptRef || '', checks: proof.checks || [],
-              generation: cur.runtime.generation || 1
-            };
+          const proof = checkBlueprintDelivery(cur, targetPhase, startReview ? 'checkpoint' : cleanStage,
+            { dataDir, appDataDir, now, match: matchPathToScopes });
+          if (!proof.ok) return { blueprint: null, meta: proof };
+          if (!startReview) {
+            if (targetPhase.checkpoint) {
+              targetPhase.checkpoint.authors = proof.authors;
+              targetPhase.checkpoint.reviewers = proof.reviewers;
+            }
+            if (cleanStage === 'review') {
+              rounds = (targetPhase.checkpoint?.repairs || 0) + 1;
+              cleanZero = true;
+            }
+            if (v2) {
+              if (!cur.runtime) cur.runtime = sanitizeRuntime({});
+              cur.runtime.phaseEvidence[targetPhase.id] = {
+                ...(cur.runtime.phaseEvidence[targetPhase.id] || {}),
+                digest: targetPhase.checkpoint?.digest || '',
+                verifiedAt: now,
+                authors: proof.authors,
+                reviewers: proof.reviewers,
+                finalAudited: Boolean(proof.finalRequired),
+                visualVerified: Boolean(targetPhase.stages.verify.visualCheck && cleanStage !== 'review'),
+                regressionPassed: cleanStage !== 'review',
+                invalidated: false, landed: cleanStage === 'land', receiptRef: proof.receiptRef || '', checks: proof.checks || [],
+                generation: cur.runtime.generation || 1
+              };
+            }
           }
         }
       }
@@ -4066,9 +4306,13 @@ export function advanceBlueprintStage({
       if (cleanStage === 'build' && summary) stObj.summary = summary;
       if (cleanStage === 'review') {
         if (summary) stObj.note = summary;
-        if (Number.isFinite(Number(rounds))) stObj.rounds = Math.max(0, Math.floor(Number(rounds)));
-        if (typeof cleanZero === 'boolean') stObj.cleanZero = cleanZero;
-        if (nextStatus === 'completed' && cleanZero === undefined) stObj.cleanZero = true;
+        if (nextStatus === 'skipped') {
+          stObj.cleanZero = false;
+        } else {
+          if (Number.isFinite(Number(rounds))) stObj.rounds = Math.max(0, Math.floor(Number(rounds)));
+          if (typeof cleanZero === 'boolean') stObj.cleanZero = cleanZero;
+          if (nextStatus === 'completed' && cleanZero === undefined) stObj.cleanZero = true;
+        }
       }
       if (cleanStage === 'verify') {
         if (evidence || summary) stObj.evidence = evidence || summary;
@@ -4090,9 +4334,15 @@ export function advanceBlueprintStage({
           }
           if (cur.phases.every((p) => p.status === 'completed' || p.status === 'skipped')) {
             if (cur.kind === 'engineering') {
+              const finalRepairedIds = Array.isArray(cur.runtime?.finalReviewRepairedSlices) ? cur.runtime.finalReviewRepairedSlices : [];
               for (const prior of cur.phases) {
                 if (!hasLandedPhase(cur, prior)) return {blueprint:null,meta:{ok:false,code:'PENDING_ACCEPTANCE',message:'未完成阶段验收：' + prior.id}};
                 if (prior === targetPhase) continue;
+                const supersededByFinalAgg = getBlueprintReviewScope(cur) === 'final_only' &&
+                  !isFinalReviewPhase(cur, prior) &&
+                  finalRepairedIds.length > 0 &&
+                  prior.stages.build.waves.some(w => w.slices.some(s => finalRepairedIds.includes(s.id)));
+                if (supersededByFinalAgg) continue;
                 const verified = checkBlueprintDelivery(cur, prior, 'land', { dataDir, appDataDir, now, match: matchPathToScopes });
                 if (!verified.ok) return { blueprint:null, meta:verified };
               }
@@ -4463,7 +4713,13 @@ export function closeBlueprint({
         return { blueprint:null, meta:{ok:false,code:'PENDING_ACCEPTANCE',message:'阶段已过期或未核实验收，不能关闭'} };
       }
       if (isV2Blueprint(cur)) {
+        const finalRepairedIds = Array.isArray(cur.runtime?.finalReviewRepairedSlices) ? cur.runtime.finalReviewRepairedSlices : [];
         for (const phase of cur.phases) {
+          const supersededByFinalAgg = getBlueprintReviewScope(cur) === 'final_only' &&
+            !isFinalReviewPhase(cur, phase) &&
+            finalRepairedIds.length > 0 &&
+            phase.stages.build.waves.some(w => w.slices.some(s => finalRepairedIds.includes(s.id)));
+          if (supersededByFinalAgg) continue;
           const proof = checkBlueprintDelivery(cur, phase, 'land', { dataDir, appDataDir, now, match: matchPathToScopes });
           if (!proof.ok) return { blueprint: null, meta: proof };
         }
@@ -4704,14 +4960,15 @@ export function yieldBlueprintSession({
     if (gitInfo.statusFailed) {
       return { blueprint: null, meta: { ok: false, code: 'GIT_STATUS_FAILED', message: '无法可靠读取 Git 工作区状态，禁止退场换脑' } };
     }
-    if ((gitInfo.outOfScopeDirtyFiles || []).length > 0) {
+    const effectiveOutOfScopeDirty = filterPreExistingBaselineDirtyFiles(cur, gitInfo.outOfScopeDirtyFiles || [], { dataDir, now });
+    if (effectiveOutOfScopeDirty.length > 0) {
       return {
         blueprint: null,
         meta: {
           ok: false,
           code: 'OUT_OF_SCOPE_DIRTY',
-          outOfScopeDirtyFiles: gitInfo.outOfScopeDirtyFiles,
-          message: `工作区存在蓝图写范围外的未提交改动（${gitInfo.outOfScopeDirtyFiles.slice(0, 6).join('、')}），请先核实处理后再退场`
+          outOfScopeDirtyFiles: effectiveOutOfScopeDirty,
+          message: `工作区存在蓝图写范围外的未提交改动（${effectiveOutOfScopeDirty.slice(0, 6).join('、')}），请先核实处理后再退场`
         }
       };
     }
@@ -4740,8 +4997,14 @@ export function yieldBlueprintSession({
     const curDigest = String(workset.progressDigest || '').trim();
     const hasPriorCycle = cycle.cycleCount > 0 || Boolean(prevDigest);
     const madeProgress = Boolean(curDigest && curDigest !== prevDigest);
+    const hasStartedAnyWork = (cur.runtime?.attempts || []).length > 0 ||
+      graph.allSlices.some(({ slice }) => slice.status !== 'pending');
+    const isInitialPlanningHandoff = !hasPriorCycle &&
+      Number(cur.runtime?.generation || 1) <= 1 &&
+      !hasStartedAnyWork &&
+      /^(?:watermark|compaction)$/i.test(String(reason || 'watermark').trim());
     const nextNoProgress = !hasPriorCycle
-      ? (curDigest ? 0 : 1)
+      ? ((curDigest || isInitialPlanningHandoff) ? 0 : 1)
       : (madeProgress ? 0 : Number(cycle.noProgressCycles || 0) + 1);
 
     if (nextNoProgress >= maxStagnant || Number(cycle.cycleCount || 0) >= maxCycles) {

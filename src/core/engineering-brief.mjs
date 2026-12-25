@@ -1,5 +1,11 @@
 // 只投影已有事实，不发放写权，不从文件名猜测重要性或权限。
-import { hasLandedPhase, requiresMigration } from './blueprint-graph.mjs';
+import {
+  getBlueprintReviewScope,
+  hasLandedPhase,
+  isFinalReviewPhase,
+  requiresMigration,
+  sliceRequiresReview
+} from './blueprint-graph.mjs';
 
 export const DEFAULT_MAX_REPAIR_ROUNDS = 3;
 export const DEFAULT_HARD_REPAIR_ROUNDS = 5;
@@ -153,7 +159,8 @@ export function engineeringReport(bp, schedule) {
     const ev = bp.runtime?.phaseEvidence?.[phase.id];
     const valid = !legacy && !ev?.invalidated && /^[a-f0-9]{64}$/.test(ev?.digest) && ev.digest === phase.checkpoint?.digest;
     const { review, verify } = phase.stages;
-    const reviewed = valid && review.status === 'completed' && (!review.requireCleanFinalAudit || ev.finalAudited);
+    const reviewSkipped = getBlueprintReviewScope(bp) === 'final_only' && !isFinalReviewPhase(bp, phase) && review.status === 'skipped';
+    const reviewed = reviewSkipped || (valid && review.status === 'completed' && (!review.requireCleanFinalAudit || ev.finalAudited));
     const verified = valid && verify.status === 'completed' && ev.regressionPassed && (!verify.visualCheck || ev.visualVerified);
     if (reviewed) counts.reviewed++;
     if (verified) counts.verified++;
@@ -181,7 +188,10 @@ export function engineeringReport(bp, schedule) {
   if (gaps.length) lines.push(list(gaps, 4));
   if (schedule.globalBlockReason) lines.push(schedule.globalBlockReason);
   else if (batch.length) lines.push(`全图就绪：${list(batch.map(s => `${s.id}[${s.phaseId}]→${s.owner}`), 6)}（建议同批，派工前复核写权）。`);
-  if (inReview.length) lines.push(`待独立复核：${list(inReview.map(s => s.id))}`);
+  const needReviewSlices = inReview.filter(item => sliceRequiresReview(bp, item.slice));
+  const fastTrackSlices = inReview.filter(item => !sliceRequiresReview(bp, item.slice));
+  if (needReviewSlices.length) lines.push(`待独立复核：${list(needReviewSlices.map(s => s.id))}`);
+  if (fastTrackSlices.length) lines.push(`待机检验收（免逐片审）：${list(fastTrackSlices.map(s => s.id))}`);
   const attempts = Array.isArray(bp.runtime?.attempts) ? bp.runtime.attempts : [];
   const repairAlerts = [];
   const hardStopAlerts = [];

@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { collectBlueprintGraph, evaluateCondition } from './blueprint-graph.mjs';
+import { collectBlueprintGraph, evaluateCondition, getBlueprintReviewScope } from './blueprint-graph.mjs';
 import { detectCredentialLabel } from './privacy-redact.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -12,11 +12,11 @@ const hash = /^[a-f0-9]{64}$/;
 export const DEFAULT_REVIEW_SHARD_MAX_TOKENS = 160000;
 export const DEFAULT_REVIEW_SHARD_MAX_FILES = 18;
 
-export function sliceNeedsFinal(phase, snapshot, checkpoint, slice = null) {
+export function sliceNeedsFinal(phase, snapshot, checkpoint, slice = null, _previous = null, reviewScope = '') {
   const files = snapshot.scopedFiles || [];
   if (slice?.requireFinalAudit === true) return true;
-  if (phase?.stages?.review?.finalAuditScope === 'phase_only') {
-    // phase_only 将干净 L1 终审统一收敛在阶段合流点执行一次；
+  if (phase?.stages?.review?.finalAuditScope === 'phase_only' || reviewScope === 'final_only') {
+    // phase_only 与 final_only 将干净 L1 终审统一收敛在合流点执行一次；
     // 切片级仅对显式声明 requireFinalAudit: true 触发切片终审，不再因返修轮次或文件数叠加三重全审。
     return false;
   }
@@ -70,7 +70,7 @@ export function computeReviewContext(bp, phase, slice, snapshot) {
 // 构造当前候选快照的审查指纹。previous 仅在已验收且单步递增返修时用于判断是否豁免单切片终审。
 export function reviewCandidate(bp, phase, slice, snapshot, checkpoint, previous = null) {
   if (!checkpoint || checkpoint.digest !== snapshot?.scopedDigest ||
-      sliceNeedsFinal(phase, snapshot, checkpoint, slice, previous)) return null;
+      sliceNeedsFinal(phase, snapshot, checkpoint, slice, previous, getBlueprintReviewScope(bp))) return null;
   return computeReviewContext(bp, phase, slice, snapshot);
 }
 
@@ -655,8 +655,8 @@ const preview = list => list.slice(0, 5).join('、') + (list.length > 5 ? `等 $
 
 export const REVIEW_GUIDANCE = '逐个 read_file 读完整文件；删除项在工程根目录逐个执行 git diff --no-ext-diff --no-textconv --no-renames HEAD -- 相对路径，须有完整补丁。若输出截断，签发前用 read_file 读全本步骤的 output.txt；遇 Partial read，按相同行区间和返回的 ByteOffset 续读至末尾。只读审查不编译、不运行脚本或测试，机检另由主规划执行。审查聚焦变更锚点与本阶段不变量，缺陷须标注 [INTRODUCED] 或 [PRE-EXISTING]；存量非关键项记入技术债不阻断本片。';
 
-export function describeReview(phase, slice, snapshot, checkpoint, plan, acceptedBaseline = null, { diffAnchors = null, convergeMode = '' } = {}) {
-  const final = checkpoint && sliceNeedsFinal(phase, snapshot, checkpoint, slice, acceptedBaseline || plan?.previous || null);
+export function describeReview(phase, slice, snapshot, checkpoint, plan, acceptedBaseline = null, { diffAnchors = null, convergeMode = '', reviewScope = '' } = {}) {
+  const final = checkpoint && sliceNeedsFinal(phase, snapshot, checkpoint, slice, acceptedBaseline || plan?.previous || null, reviewScope);
   const stale = !snapshot.ok || !checkpoint || checkpoint.digest !== snapshot.scopedDigest;
   const strategy = phase?.stages?.review?.strategy || 'single';
   const dependencies = [...(snapshot.review?.dependencies || []).map(displayName),

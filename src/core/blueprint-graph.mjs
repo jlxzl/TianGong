@@ -44,6 +44,27 @@ export function validateSwarmOwnerName(rawOwner, { orchestration = '', allowRevi
   return { ok: true, error: '', warning: '' };
 }
 
+export const VALID_REVIEW_SCOPES = new Set(['final_only', 'per_phase']);
+
+export function getBlueprintReviewScope(bp) {
+  return String(bp?.reviewScope || '').trim().toLowerCase() === 'final_only' ? 'final_only' : 'per_phase';
+}
+
+export function isFinalReviewPhase(bp, phase) {
+  if (getBlueprintReviewScope(bp) !== 'final_only') return true;
+  if (!phase?.id || !Array.isArray(bp?.phases) || bp.phases.length === 0) return true;
+  const activePhases = bp.phases.filter(p => p && p.status !== 'skipped');
+  const lastPhase = activePhases[activePhases.length - 1] || bp.phases[bp.phases.length - 1];
+  return Boolean(lastPhase && lastPhase.id === phase.id);
+}
+
+export function sliceRequiresReview(bp, slice) {
+  if (getBlueprintReviewScope(bp) !== 'final_only') return true;
+  if (!slice) return true;
+  if (typeof slice.reviewGate === 'boolean') return slice.reviewGate;
+  return slice.kind === 'freeze';
+}
+
 export function isV2Blueprint(bp) {
   return Boolean(bp && typeof bp === 'object' && [2, 3].includes(Number(bp.version)));
 }
@@ -59,9 +80,11 @@ export function hasAcceptedSlice(bp, slice) {
   const ev = bp.runtime?.sliceEvidence?.[slice.id];
   if (slice.status !== 'accepted' || ev?.invalidated) return false;
   if (bp.kind !== 'engineering') return true;
+  const needReview = sliceRequiresReview(bp, slice);
+  const reviewers = Array.isArray(ev?.reviewers) ? ev.reviewers : [];
   return !requiresMigration(bp) && ev?.reviewStatus === 'passed' && ev.verifyPassed === true && ev.verifyCmd === slice.verifyCmd &&
     ev.independenceLevel === 'new_member_independent_review' && digestPattern.test(ev.outputDigest) && digestPattern.test(ev.receiptRef) &&
-    ev.authors?.length > 0 && ev.reviewers?.length > 0 && ev.reviewers.every(id => digestPattern.test(id) &&
+    ev.authors?.length > 0 && (!needReview || reviewers.length > 0) && reviewers.every(id => digestPattern.test(id) &&
       !ev.authors.includes(id) && !ev.repairers?.includes(id));
 }
 
@@ -69,9 +92,12 @@ export function hasLandedPhase(bp, phase) {
   if (phase.status !== 'completed' || phase.stages?.land?.status !== 'completed') return false;
   if (bp.kind !== 'engineering') return true;
   const ev = bp.runtime?.phaseEvidence?.[phase.id];
+  const reviewOk = isFinalReviewPhase(bp, phase)
+    ? phase.stages.review.status === 'completed'
+    : ['completed', 'skipped'].includes(phase.stages.review.status);
   return !requiresMigration(bp) && !ev?.invalidated && ev?.regressionPassed === true && ev?.landed === true &&
     digestPattern.test(ev.receiptRef) && ev.digest === phase.checkpoint?.digest &&
-    phase.stages.review.status === 'completed' && phase.stages.verify.status === 'completed' &&
+    reviewOk && phase.stages.verify.status === 'completed' &&
     phase.stages.build.waves.every(w => w.slices.every(s => hasAcceptedSlice(bp, s)));
 
 }
