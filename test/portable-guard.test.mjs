@@ -615,6 +615,16 @@ test('隔离构建产物与 PS 5.1 安装脚本：含空格路径、无空行 AG
   assert.ok(existsSync(join(codexOut, 'dist', 'codex-hook.mjs')));
   assert.ok(existsSync(join(codexOut, 'skills', 'tiangong-ui-craft', 'SKILL.md')));
   assert.ok(existsSync(join(codexOut, 'skills', 'tiangong-review', 'SKILL.md')));
+  assert.ok(existsSync(join(codexOut, 'skills', 'tiangong-test-craft', 'SKILL.md')));
+  assert.ok(existsSync(join(codexOut, 'skills', 'tiangong-skill-craft', 'SKILL.md')));
+  assert.ok(existsSync(join(codexOut, 'skills', 'tiangong-skill-craft', 'references', 'eval-playbook.md')));
+  assert.ok(existsSync(join(codexOut, 'skills', 'tiangong-repo-watch', 'SKILL.md')));
+  assert.ok(existsSync(join(claudeOut, 'skills', 'skill-craft', 'SKILL.md')));
+  assert.ok(existsSync(join(claudeOut, 'skills', 'repo-watch', 'SKILL.md')));
+  assert.ok(existsSync(join(claudeOut, 'dist', 'skill-audit-cli.mjs')));
+  assert.ok(existsSync(join(claudeOut, 'dist', 'repo-watch-cli.mjs')));
+  assert.ok(existsSync(join(codexOut, 'dist', 'skill-audit-cli.mjs')));
+  assert.ok(existsSync(join(codexOut, 'dist', 'repo-watch-cli.mjs')));
   // 校验两个 .ps1 脚本均含 UTF-8 BOM
   for (const psRel of ['scripts/install-claude.ps1', 'scripts/install-codex.ps1']) {
     const buf = readFileSync(join(REPO_ROOT, psRel));

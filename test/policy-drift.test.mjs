@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync }
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { auditSkillDistributionManifest } from '../scripts/build-targets.mjs';
 import { DEPLOY_FILES, REQUIRED_CORE_FILES } from '../src/core/release-package.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -801,7 +802,18 @@ test('技能契约回归：全部 skills/*/SKILL.md 均具有合法 name 与 des
     assert.ok(fm.name.length > 0, `${relPath} frontmatter 缺少非空 name`);
     assert.equal(fm.name, entry.name, `${relPath} frontmatter name（${fm.name}）与目录名不一致`);
     assert.ok(fm.description.length > 0, `${relPath} frontmatter 缺少非空 description`);
+    assert.ok(
+      fm.description.length <= 1024,
+      `${relPath} frontmatter description 长度 ${fm.description.length} 超出 1024 字符预算红线`
+    );
   }
+
+  const distAudit = auditSkillDistributionManifest(REPO_ROOT);
+  assert.equal(
+    distAudit.ok,
+    true,
+    `SKILL_DISTRIBUTION_MANIFEST 未全量覆盖 skills/：未登记=${distAudit.undeclared.join(',')}，缺失=${distAudit.missingOnDisk.join(',')}`
+  );
 });
 
 test('站内文档链接回归：README.md 与 skills/*/SKILL.md 中的相对 Markdown 链接目标文件均存在', () => {

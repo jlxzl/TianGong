@@ -177,12 +177,102 @@ async function runIntents(flags) {
   return result;
 }
 
+function loadOosSamples(samplesPath) {
+  if (!samplesPath) return null;
+  const raw = readFileSync(samplesPath, 'utf8').replace(/^\uFEFF/, '').trim();
+  if (!raw) return [];
+  if (raw.startsWith('[') || raw.startsWith('{')) {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : (Array.isArray(parsed.samples) ? parsed.samples : []);
+  }
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+async function runOos(flags) {
+  const workDir = prepareWorkDir(flags, 'tg-replay-oos-');
+  const outDir = typeof flags.out === 'string' && flags.out.trim() ? resolve(flags.out.trim()) : '';
+  const samplesPath = typeof flags.samples === 'string' && flags.samples.trim() ? resolve(flags.samples.trim()) : '';
+  const maxFpr = flags['max-fpr'] !== undefined ? Number(flags['max-fpr']) : 0;
+  if (!Number.isFinite(maxFpr) || maxFpr < 0 || maxFpr > 1) {
+    throw new Error(`参数 --max-fpr 必须为 [0, 1] 区间内的合法数值，收到：${String(flags['max-fpr'])}`);
+  }
+
+  process.env.TIANGONG_HOME = join(workDir, 'tiangong-home');
+  delete process.env.TIANGONG_HOME_PER_DATA_DIR;
+  const dataDir = join(workDir, 'plugin-data');
+  mkdirSync(join(dataDir, 'db'), { recursive: true });
+
+  const { upsertProjectMemory } = await import('../src/core/evolution-store.mjs');
+  const { replayOosNegativeSamples } = await import('./lib/memory-replay.mjs');
+
+  let workspaceHash = 'ws-oos-bench';
+  if (typeof flags.snapshot === 'string' && flags.snapshot.trim()) {
+    copyFileSync(resolve(flags.snapshot.trim()), join(dataDir, 'db', 'evolution.db'));
+    workspaceHash = typeof flags['workspace-hash'] === 'string' ? flags['workspace-hash'].trim() : '';
+  } else {
+    // 零外部依赖内置隔离基线：写入 3 条典型工程记忆，测域外查询是否误召回
+    upsertProjectMemory({
+      workspaceHash,
+      memoryType: 'lesson',
+      title: 'skill-audit-cli 静态扫描与 BOM 检查',
+      guidance: '编写技能与脚本前核对 UTF-8 无 BOM 与相对路径链接。',
+      why: '避免发布包携带坏链接或 BOM 报错',
+      howToApply: '运行 node dist/skill-audit-cli.mjs --text 核验'
+    }, { dataDir, skipIfLocked: false });
+    upsertProjectMemory({
+      workspaceHash,
+      memoryType: 'project',
+      title: 'build-targets 跨宿主覆盖层构建规则',
+      guidance: '跨宿主技能差异维护在 scripts/target-overlays 目录并通过 renderSkillForHost 渲染。',
+      why: '避免长中文正则替换静默失效',
+      howToApply: '每次改完技能运行 npm run build:targets'
+    }, { dataDir, skipIfLocked: false });
+    upsertProjectMemory({
+      workspaceHash,
+      memoryType: 'feedback',
+      title: 'repo-watch 仅由用户手动触发',
+      guidance: '平时调研参考仓库绝不自动加入追踪，仅用户明确要求时登记。',
+      why: '避免无意义追踪列表膨胀',
+      howToApply: '仅手动执行 /repo-watch 或显式要求时调用 repo-watch-cli'
+    }, { dataDir, skipIfLocked: false });
+  }
+
+  const samples = loadOosSamples(samplesPath);
+  const result = replayOosNegativeSamples({
+    dataDir,
+    workspaceHash,
+    ...(samples ? { samples } : {}),
+    maxFpr
+  });
+  result.workDir = workDir;
+
+  const lines = [
+    '# 记忆检索域外（OOS）负样本误召回评测',
+    '',
+    `- 样本总数：${result.total}，通过（零误命中）：${result.passed}，误命中：${result.falsePositives}，FPR：${(result.fpr * 100).toFixed(1)}%（阈值 <= ${(result.maxFpr * 100).toFixed(1)}%）`,
+    '',
+    '| 查询词 | 说明 | 命中条数 | 命中编号 | 通过 |',
+    '| --- | --- | :-: | --- | :-: |',
+    ...result.results.map((r) => `| ${r.query} | ${r.note || '—'} | ${r.hitCount} | ${r.hitIds.join(', ') || '—'} | ${r.pass ? '是' : '否'} |`)
+  ];
+  const md = `${lines.join('\n')}\n`;
+  if (outDir) {
+    writeOutputs(outDir, 'w1b-replay-oos', result, md);
+  }
+  return result;
+}
+
 const { command, flags } = parseFlags(process.argv.slice(2));
 try {
   let res;
   if (command === 'recurrence') res = await runRecurrence(flags);
   else if (command === 'intents') res = await runIntents(flags);
-  else throw new Error('用法：replay-memory.mjs recurrence|intents --samples <样本> --out <输出目录> ...');
+  else if (command === 'oos') res = await runOos(flags);
+  else throw new Error('用法：replay-memory.mjs recurrence|intents|oos [--samples <样本>] [--out <输出目录>] ...');
   const passed = res.passedSessions ?? res.passed;
   const total = res.totalSessions ?? res.total;
   process.stdout.write(`${command}: ${passed}/${total} 通过${res.allPassed ? '' : '（未全部通过）'}\n`);

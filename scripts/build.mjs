@@ -13,6 +13,8 @@
  *   - dist/ui-audit-cli.mjs（零外部依赖前端交互静态扫描确定性 CLI）
  *   - dist/hygiene-audit-cli.mjs（零外部依赖通用仓库卫生与防泄露静态扫描确定性 CLI）
  *   - dist/evolution-cli.mjs（零外部依赖主动演进摩擦扫描与提案导入确定性 CLI）
+ *   - dist/skill-audit-cli.mjs（零外部依赖离线技能静态体检与跨源查重确定性 CLI）
+ *   - dist/repo-watch-cli.mjs（零外部依赖手动触发参考对标仓库增量追踪 CLI）
  */
 
 import { createHash } from 'node:crypto';
@@ -514,6 +516,34 @@ await esbuild.build({
   minify: false
 });
 
+// 6.9 打包离线技能静态体检与跨源查重确定性 CLI（零外部依赖）
+await esbuild.build({
+  entryPoints: [join(rootDir, 'src/cli/skill-audit-cli.mjs')],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  packages: 'bundle',
+  external: ['node:*'],
+  define: versionDefine,
+  outfile: join(distDir, 'skill-audit-cli.mjs'),
+  minify: false
+});
+
+// 6.10 打包参考对标仓库手动追踪确定性 CLI（零外部依赖）
+await esbuild.build({
+  entryPoints: [join(rootDir, 'src/cli/repo-watch-cli.mjs')],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  packages: 'bundle',
+  external: ['node:*'],
+  define: versionDefine,
+  outfile: join(distDir, 'repo-watch-cli.mjs'),
+  minify: false
+});
+
 // 7. 校验关键 JSON 文件无 UTF-8 BOM 且语法合法
 for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/native-bridge/sidecar.json']) {
   const full = join(rootDir, rel);
@@ -524,4 +554,4 @@ for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/nat
   JSON.parse(buf.toString('utf8'));
 }
 
-console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidebar-panel.js, dist/session-tabs.js, dist/sidecar.mjs, dist/statistics-worker.mjs, dist/relaunch-worker.mjs, dist/relay-cli.mjs, dist/blueprint-cli.mjs, dist/ui-audit-cli.mjs, dist/hygiene-audit-cli.mjs, dist/evolution-cli.mjs）`);
+console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidebar-panel.js, dist/session-tabs.js, dist/sidecar.mjs, dist/statistics-worker.mjs, dist/relaunch-worker.mjs, dist/relay-cli.mjs, dist/blueprint-cli.mjs, dist/ui-audit-cli.mjs, dist/hygiene-audit-cli.mjs, dist/evolution-cli.mjs, dist/skill-audit-cli.mjs, dist/repo-watch-cli.mjs）`);

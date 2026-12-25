@@ -16,7 +16,7 @@
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, unlinkSync, rmdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { readConversationSummaries } from '../../src/core/antigravity-db.mjs';
-import { listInboxProposals, listRecordedWorkspaceMetas } from '../../src/core/evolution-store.mjs';
+import { listInboxProposals, listRecordedWorkspaceMetas, searchMemories } from '../../src/core/evolution-store.mjs';
 import { createFallbackMemoryProposals, extractToolCallsFromEntry, extractTranscriptFrictionSignals, parseTranscriptLine, pendingToolBatch, readConversationWorkspaceScopes } from '../../src/core/friction-collector.mjs';
 import { getPendingSignalsPath } from '../../src/core/friction-log.mjs';
 import { isSafeConversationId, unwrapJsonString } from '../../src/core/insights-contract.mjs';
@@ -602,4 +602,79 @@ export function replayMemoryIntents({ sample, appDataDir, dataDir, now = Date.no
   }
   const passed = results.filter((r) => r.pass).length;
   return { total: results.length, passed, allPassed: passed === results.length && results.length > 0, results };
+}
+
+/**
+ * 默认域外（OOS）负样本集：覆盖生活闲聊、无关领域技术词与通用干扰查询，用于评估记忆召回误触发率（FPR）
+ */
+export const DEFAULT_OOS_NEGATIVE_SAMPLES = Object.freeze([
+  Object.freeze({ query: 'best pizza restaurant downtown', note: '英文生活域外查询' }),
+  Object.freeze({ query: '周末去哪家火锅店聚餐', note: '中文生活域外查询' }),
+  Object.freeze({ query: 'kubernetes helm chart ingress controller', note: '无关云原生领域词' }),
+  Object.freeze({ query: 'pytorch cuda tensor autograd backward', note: '无关深度学习框架词' }),
+  Object.freeze({ query: '量子纠缠双缝干涉实验原理', note: '无关科普查询' }),
+  Object.freeze({ query: 'flutter dart widget state management', note: '无关移动端框架词' }),
+  Object.freeze({ query: 'blender subdivision surface modifier uv unwrap', note: '无关三维雕刻词' }),
+  Object.freeze({ query: '如何制作手冲咖啡水温与研磨度', note: '中文无关步骤查询' })
+]);
+
+/**
+ * ⑤ 域外（OOS）负样本误召回评测：直接调用线上 searchMemories，统计误命中条数与假阳性率（FPR）
+ * @param {{ dataDir: string, workspaceHash?: string, samples?: Array<{ query: string, note?: string }>, maxFpr?: number, limit?: number }} params
+ */
+export function replayOosNegativeSamples({
+  dataDir,
+  workspaceHash = '',
+  allWorkspaces = false,
+  samples = DEFAULT_OOS_NEGATIVE_SAMPLES,
+  maxFpr = 0,
+  limit = 5
+} = {}) {
+  if (!dataDir) throw new Error('replayOosNegativeSamples 需要临时插件数据目录 dataDir');
+  const threshold = Number(maxFpr);
+  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+    throw new Error(`maxFpr 必须为 [0, 1] 区间内的合法数值，收到：${String(maxFpr)}`);
+  }
+  const list = Array.isArray(samples) && samples.length > 0 ? samples : DEFAULT_OOS_NEGATIVE_SAMPLES;
+  const cleanWs = String(workspaceHash || '').trim();
+  const effectiveAllWorkspaces = Boolean(allWorkspaces) || !cleanWs;
+  const results = [];
+
+  for (const item of list) {
+    const query = String(item?.query || '').trim();
+    if (!query) continue;
+    const found = searchMemories({
+      query,
+      workspaceHash: cleanWs || undefined,
+      allWorkspaces: effectiveAllWorkspaces,
+      limit,
+      dataDir
+    });
+    const hits = Array.isArray(found?.items) ? found.items : [];
+    const falsePositive = hits.length > 0;
+    results.push({
+      query,
+      note: String(item?.note || ''),
+      hitCount: hits.length,
+      hitIds: hits.map((h) => h.id),
+      degradedLike: Boolean(found?.degradedLike),
+      falsePositive,
+      pass: !falsePositive
+    });
+  }
+
+  const total = results.length;
+  const falsePositives = results.filter((r) => r.falsePositive).length;
+  const passed = total - falsePositives;
+  const fpr = total > 0 ? falsePositives / total : 0;
+
+  return {
+    total,
+    passed,
+    falsePositives,
+    fpr,
+    maxFpr: threshold,
+    allPassed: total > 0 && fpr <= threshold,
+    results
+  };
 }

@@ -25,56 +25,104 @@ export const UI_AUDIT_RULES = Object.freeze([
     severity: 'high',
     extensions: Object.freeze(['.css', '.vue', '.html', '.htm', '.svelte', '.astro']),
     summary: '移除焦点轮廓（outline: none/0）且文件内缺少 :focus-visible 替代样式',
-    hint: '补充 :focus-visible 焦点环（如 outline: 2px solid var(--accent); outline-offset: 2px）'
+    hint: '补充 :focus-visible 焦点环（如 outline: 2px solid var(--accent); outline-offset: 2px）',
+    keepWhen: Object.freeze([
+      '可交互元素（按钮、链接、输入、Tab）直接去掉默认焦点轮廓且未提供清晰的键盘焦点视觉指示'
+    ]),
+    dropWhen: Object.freeze([
+      '同项目全局基础样式表已统一定义 :focus-visible 焦点环，或改用高对比 box-shadow/border 作为键盘焦点态'
+    ])
   }),
   Object.freeze({
     id: 'css-transition-all',
     severity: 'medium',
     extensions: Object.freeze(['.css', '.scss', '.less', '.vue', '.html', '.htm', '.svelte', '.astro', '.tsx', '.jsx']),
     summary: '使用全属性过渡（transition: all / transition-property: all）',
-    hint: '改用 transform、opacity、color 等具体轻量或合成层属性'
+    hint: '改用 transform、opacity、color 等具体轻量或合成层属性',
+    keepWhen: Object.freeze([
+      '生产交互组件使用 transition: all 导致隐式触发布局属性重排或意外过渡'
+    ]),
+    dropWhen: Object.freeze([
+      '样式属于第三方依赖覆写且仅作用于极低频静态容器，改动会破坏外部动画契约'
+    ])
   }),
   Object.freeze({
     id: 'html-viewport-disable-zoom',
     severity: 'high',
     extensions: Object.freeze(['.html', '.htm', '.vue', '.svelte', '.astro', '.tsx', '.jsx']),
     summary: 'viewport meta 禁用用户缩放（user-scalable=no/0 或 maximum-scale<=1）',
-    hint: '移除 user-scalable=no/0 与 maximum-scale=1 限制，保留 width=device-width, initial-scale=1'
+    hint: '移除 user-scalable=no/0 与 maximum-scale=1 限制，保留 width=device-width, initial-scale=1',
+    keepWhen: Object.freeze([
+      '普通 Web 页面或移动 H5/PWA 阻止用户双指缩放，违反无障碍缩放底线'
+    ]),
+    dropWhen: Object.freeze([
+      '受控嵌入式工业大屏/全屏 Canvas 游戏外壳明确需要禁用浏览器级页面缩放并内置画布缩放手势'
+    ])
   }),
   Object.freeze({
     id: 'html-icon-button-no-label',
     severity: 'high',
     extensions: Object.freeze(['.html', '.htm', '.vue', '.svelte', '.astro', '.tsx', '.jsx']),
     summary: '纯图标 <button> 缺少无障碍名称（aria-label / aria-labelledby / title）',
-    hint: '为图标按钮补充有意义的 aria-label（或 title），并为装饰图标加 aria-hidden="true"'
+    hint: '为图标按钮补充有意义的 aria-label（或 title），并为装饰图标加 aria-hidden="true"',
+    keepWhen: Object.freeze([
+      '按钮内仅有图标/SVG 且无可见文本、sr-only 文本或 aria-label/title 属性'
+    ]),
+    dropWhen: Object.freeze([
+      '按钮通过运行时动态属性绑定（如展开 props）或内部隐藏无障碍文本节点提供名称'
+    ])
   }),
   Object.freeze({
     id: 'html-img-missing-alt',
     severity: 'medium',
     extensions: Object.freeze(['.html', '.htm', '.vue', '.svelte', '.astro', '.tsx', '.jsx']),
     summary: '<img> 标签缺少 alt 属性（含 :alt / v-bind:alt）',
-    hint: '补充描述性 alt="..."，纯装饰图显式设置 alt=""'
+    hint: '补充描述性 alt="..."，纯装饰图显式设置 alt=""',
+    keepWhen: Object.freeze([
+      '模板中静态 <img> 既无信息性 alt 也未显式声明装饰性 alt=""'
+    ]),
+    dropWhen: Object.freeze([
+      '图片标签通过框架对象展开（如 {...imgProps}）由调用方统一注入 alt'
+    ])
   }),
   Object.freeze({
     id: 'css-animation-no-reduced-motion',
     severity: 'medium',
     extensions: Object.freeze(['.css', '.scss', '.less']),
     summary: '定义 CSS 动画（@keyframes / animation）但缺少 prefers-reduced-motion 降级',
-    hint: '补充 @media (prefers-reduced-motion: reduce) 媒体查询减弱或关闭非必要动画'
+    hint: '补充 @media (prefers-reduced-motion: reduce) 媒体查询减弱或关闭非必要动画',
+    keepWhen: Object.freeze([
+      '样式表定义了显著位移、闪烁或持续循环动画，且整个应用缺少 reduced-motion 降级规则'
+    ]),
+    dropWhen: Object.freeze([
+      '全局根样式表已统一声明 @media (prefers-reduced-motion: reduce) 覆盖全部动画时长'
+    ])
   }),
   Object.freeze({
     id: 'css-modal-missing-overscroll',
     severity: 'medium',
     extensions: Object.freeze(['.css', '.scss', '.less']),
     summary: '弹层/抽屉滚动容器缺少 overscroll-behavior: contain/none 防穿透',
-    hint: '在对应滚动规则块内补充 overscroll-behavior: contain'
+    hint: '在对应滚动规则块内补充 overscroll-behavior: contain',
+    keepWhen: Object.freeze([
+      '模态弹窗、抽屉或浮层存在独立 overflow 滚动区，滚到底可能带动背后主页面滚动'
+    ]),
+    dropWhen: Object.freeze([
+      '该浮层本身无内部滚动条，或已由外层弹窗容器/组件库统一设置了 overscroll-behavior: contain'
+    ])
   }),
   Object.freeze({
     id: 'ui-ai-slop-pattern',
     severity: 'low',
     extensions: Object.freeze(['.html', '.htm', '.css', '.scss', '.less', '.vue', '.svelte', '.astro', '.tsx', '.jsx']),
     summary: '检测到无语义 CSS 变量的紫色渐变启发式特征（疑似未校准模板风格）',
-    hint: '核实是否沿用项目设计令牌（var(--*)）与克制中性色板，避免千篇一律紫渐变'
+    hint: '核实是否沿用项目设计令牌（var(--*)）与克制中性色板，避免千篇一律紫渐变',
+    keepWhen: Object.freeze([
+      '未建立设计令牌就硬编码装饰性蓝紫渐变作为默认背景或按钮套壳'
+    ]),
+    dropWhen: Object.freeze([
+      '项目品牌视觉规范明确采用紫色系且已记录在设计真相源（.tiangong/design-system.md 或 DESIGN.md）中'
+    ])
   })
 ]);
 
@@ -729,7 +777,9 @@ function makeFinding(ruleId, file, line, messageOverride, hintOverride) {
     file,
     line,
     message: messageOverride || meta?.summary || ruleId,
-    hint: hintOverride || meta?.hint || ''
+    hint: hintOverride || meta?.hint || '',
+    keepWhen: [...(meta?.keepWhen || [])],
+    dropWhen: [...(meta?.dropWhen || [])]
   };
 }
 
@@ -1531,6 +1581,19 @@ export function formatUiAuditFindings(report, opts = {}) {
         ? `... 其余 ${omitted} 条静态扫描线索已省略（共 ${items.length} 条，已免截断保底全部 ${highItems.length} 条高危）`
         : `... 其余 ${omitted} 条静态扫描线索已省略（共 ${items.length} 条）`
     );
+  }
+  if (opts?.withRubric) {
+    const hitRuleIds = [...new Set(shown.map((f) => f?.ruleId).filter(Boolean))];
+    if (hitRuleIds.length > 0) {
+      lines.push('', '复核准则（先剔除误报再修复，严禁为凑 0 告警修改合理代码）：');
+      for (const rid of hitRuleIds) {
+        const meta = RULE_META_MAP.get(rid);
+        if (!meta) continue;
+        lines.push(`* ${rid}`);
+        if (meta.keepWhen?.length) lines.push(`  - 保留条件 (keepWhen)：${meta.keepWhen.join('；')}`);
+        if (meta.dropWhen?.length) lines.push(`  - 误报排除 (dropWhen)：${meta.dropWhen.join('；')}`);
+      }
+    }
   }
   return lines.join('\n');
 }

@@ -1976,17 +1976,50 @@ export function reminderPatchIssue(before, patch) {
   return null;
 }
 
+const MEMORY_TYPE_FTS_LABELS = Object.freeze({
+  lesson: 'lesson 踩坑教训 避坑经验',
+  feedback: 'feedback 纠偏反馈 用户偏好',
+  project: 'project 项目决策 约束规范',
+  user: 'user 个人习惯 用户设置',
+  reference: 'reference 参考文档 外部指针'
+});
+
+function buildUnsluggedTokens(text) {
+  const s = String(text || '');
+  if (!s || !/[-_/\\]/.test(s)) return '';
+  const tokens = [];
+  const seen = new Set();
+  for (const m of s.matchAll(/[A-Za-z0-9]+(?:[-_/\\][A-Za-z0-9.]+)+/g)) {
+    const split = m[0].replace(/[-_/\\]+/g, ' ').trim();
+    if (split && split !== m[0] && !seen.has(split)) {
+      seen.add(split);
+      tokens.push(split);
+    }
+  }
+  return tokens.join(' ');
+}
+
 function buildFtsExtra(row, triggers) {
-  const parts = [
+  const rawParts = [
     row.description,
     row.why,
     row.how_to_apply,
     row.category,
-    row.memory_type,
+    MEMORY_TYPE_FTS_LABELS[row.memory_type] || row.memory_type,
     row.stack_tag,
     ...(Array.isArray(triggers) ? triggers.filter((t) => t.kind !== 'fingerprint').map((t) => t.value) : [])
   ];
-  return parts.map((p) => redactCredentials(String(p ?? '')).text.trim()).filter(Boolean).join('\n');
+  const safeParts = rawParts
+    .map((p) => redactCredentials(String(p ?? '')).text.trim())
+    .filter(Boolean);
+
+  // 索引头富化：先对原文脱敏，再为标题与触发器里的连字符/下划线/路径标识符补齐空格分词副本
+  const safeTitle = redactCredentials(String(row.title ?? '')).text.trim();
+  const unslugged = [safeTitle, ...safeParts]
+    .map((p) => buildUnsluggedTokens(p))
+    .filter(Boolean);
+
+  return [...safeParts, ...unslugged].join('\n');
 }
 
 /**

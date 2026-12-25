@@ -3,8 +3,15 @@
  * - 零第三方依赖，供 dist/mcp-server.mjs 与 dist/*-cli.mjs 共用
  * - 统一分层退出码（0 成功 / 1 错误 / 2 用法错误 / 3 带告警完成 / 4 需决策门禁禁盲目重试）
  * - 提供终端/机器状态行安全清洗（剥离 ANSI、控制字符与 Unicode Bidi 覆盖字符）
- * - 提供字符/Token 预算裁剪与预算外免截断告警格式化原语
+ * - 提供字符/Token 预算裁剪、预算外免截断告警与超长输出自动落盘防截断原语
  */
+
+import { randomBytes } from 'node:crypto';
+import { fstatSync, lstatSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+export const DEFAULT_CLI_SPILL_BYTES = 9500;
 
 export const CLI_EXIT_CODES = Object.freeze({
   OK: 0,
@@ -200,4 +207,85 @@ export function exitCodeToOutcome(exitCode) {
   if (exitCode === CLI_EXIT_CODES.NEEDS_DECISION) return CLI_OUTCOMES.NEEDS_DECISION;
   if (exitCode === CLI_EXIT_CODES.USAGE) return CLI_OUTCOMES.USAGE;
   return CLI_OUTCOMES.ERROR;
+}
+
+/**
+ * 判断输出流是否已重定向到普通文件（重定向到文件时应原样输出全文，不触发防截断落盘）
+ * @param {NodeJS.WriteStream | { fd?: number }} [stream]
+ * @returns {boolean}
+ */
+export function isStdoutFileRedirect(stream = process.stdout) {
+  try {
+    const fd = typeof stream?.fd === 'number' ? stream.fd : null;
+    if (fd === null || fd < 0) return false;
+    return fstatSync(fd).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * CLI 超长输出防截断落盘原语：
+ * - 当输出 <= maxInlineBytes、显式 --no-spill 或 stdout 已重定向至文件时，直接内联写出
+ * - 否则原子写入受控临时文件（UTF-8 无 BOM），stdout 仅打印 3 行路径读取指引（及可选 tg-done 尾行）
+ * - 落盘失败时 Fail-Open 回退直接输出原文，绝不阻断调用方
+ * @param {string} content
+ * @param {{
+ *   cliName?: string,
+ *   ext?: string,
+ *   maxInlineBytes?: number,
+ *   noSpill?: boolean,
+ *   spillDir?: string,
+ *   doneFields?: Record<string, unknown> | null,
+ *   stream?: { write: (s: string) => unknown, fd?: number },
+ *   forceSpillCheck?: boolean
+ * }} [opts]
+ * @returns {{ spilled: boolean, bytes: number, filePath: string }}
+ */
+export function emitCliOutputOrSpill(content, opts = {}) {
+  const text = String(content ?? '');
+  const stream = opts.stream || process.stdout;
+  const bytes = Buffer.byteLength(text, 'utf8');
+  const maxInlineBytes = normalizePositiveInt(opts.maxInlineBytes, DEFAULT_CLI_SPILL_BYTES);
+  const noSpill = Boolean(opts.noSpill);
+  const redirectedToFile = !opts.forceSpillCheck && isStdoutFileRedirect(stream);
+
+  if (noSpill || bytes <= maxInlineBytes || redirectedToFile) {
+    stream.write(text);
+    return { spilled: false, bytes, filePath: '' };
+  }
+
+  const safeCli = sanitizeTerminalText(opts.cliName || 'tiangong', { singleLine: true })
+    .replace(/[^a-zA-Z0-9._-]/g, '') || 'tiangong';
+  const safeExt = String(opts.ext || 'txt').replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'txt';
+  const dir = opts.spillDir || join(tmpdir(), 'tiangong-cli-spill');
+  const fileName = `${safeCli}-${process.pid}-${Date.now()}-${randomBytes(8).toString('hex')}.${safeExt}`;
+  const filePath = join(dir, fileName);
+
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const dirStat = lstatSync(dir);
+    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+      stream.write(text);
+      return { spilled: false, bytes, filePath: '' };
+    }
+    writeFileSync(filePath, text, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    const lines = [
+      `[tiangong ${safeCli}] 输出共 ${bytes} 字节，已超过终端安全阈值（${maxInlineBytes}B），完整内容已写入：`,
+      filePath,
+      '请使用文件读取工具按行段读取，避免终端输出被宿主静默截断。'
+    ];
+    if (opts.doneFields && typeof opts.doneFields === 'object') {
+      lines.push(formatDoneLine(safeCli, {
+        ...opts.doneFields,
+        spilled: true,
+        spillBytes: bytes
+      }));
+    }
+    stream.write(lines.join('\n') + '\n');
+    return { spilled: true, bytes, filePath };
+  } catch {
+    stream.write(text);
+    return { spilled: false, bytes, filePath: '' };
+  }
 }

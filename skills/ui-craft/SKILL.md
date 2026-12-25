@@ -26,6 +26,7 @@ description: >-
   3. **圆角与密度节拍**：`4px` 间距网格基数与同心圆角口径（`R_外 = R_内 + padding`）；
   4. **本项目视觉红线**：明确禁止的套路与 C 端花活清单。
 - **已有项目的局部修改或修 Bug**：严格读取并沿用工作区现有 `.tiangong/design-system.md`、`DESIGN.md` 或既有的 CSS 变量/组件样式体系，不擅自换色板、改圆角体系或另起一套平行样式。
+- **反应式浏览器支持基线发现**：平时不向用户抛兼容问卷；仅当识别到受限运行环境（如车间内网旧版浏览器、企微 WebView、Electron/Tauri 固定内核）或用户顾虑 polyfill 体积时，建议将 1 行浏览器支持基线写入 `.tiangong/design-system.md` 长期复用。
 
 ## 2. 4 大场景自动 Preset 与三旋钮默认值
 
@@ -129,11 +130,11 @@ description: >-
 3. **`harden`（边界加固 / 消除抖动闪烁穿透 / 多断点适配）**：
    - 专门补齐异步竞态（`AbortController` / `seq`）、`150–200ms` 防闪烁延迟、四态与零结果救援、超长文本与断网弱网、弹窗焦点陷阱与归还、`overscroll-behavior: contain`、以及 **375px（移动窄屏）/ 1024px（平板小窗）/ 1440px（桌面宽屏）** 无水平溢出与触控 `>= 44×44px` 校验。
 4. **`polish`（交付前终检精修与静态扫描）**：
-   - 精修像素对齐、同心圆角、等宽数字、`prefers-reduced-motion`、主动语态文案一致性，并运行天工内置静态扫描 CLI 核验 8 项确定性硬伤归零（将 `<PLUGIN_ROOT>` 替换为实际插件根目录，兜底 `~/.gemini/config/plugins/tiangong`）：
+   - 精修像素对齐、同心圆角、等宽数字、`prefers-reduced-motion`、主动语态文案一致性，并运行天工内置静态扫描 CLI 核验 8 项确定性硬伤（将 `<PLUGIN_ROOT>` 替换为实际插件根目录，兜底 `~/.gemini/config/plugins/tiangong`）：
      ```powershell
-     node "<PLUGIN_ROOT>/dist/ui-audit-cli.mjs" --git-diff --workspace "<项目根>" --text
+     node "<PLUGIN_ROOT>/dist/ui-audit-cli.mjs" --git-diff --workspace "<项目根>" --text --with-rubric
      ```
-     （定向扫描特定文件可改用 `--files "<文件1>,<文件2>" --text`，或省略 `--text` 输出结构化 JSON 供脚本核对。）
+     （定向扫描特定文件可改用 `--files "<文件1>,<文件2>" --text --with-rubric`，或省略 `--text` 输出结构化 JSON 供脚本核对；每条线索须先对照输出附带的 `keepWhen / dropWhen` 剔除误报再修复，严禁为凑 0 告警机械修改合理样式。）
 
 ## 6. 白话体验汇报铁律与跨技能协作边界
 

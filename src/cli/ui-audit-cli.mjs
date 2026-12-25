@@ -11,11 +11,12 @@ import { auditFrontendFiles, formatUiAuditFindings } from '../core/ui-static-aud
 import {
   CLI_EXIT_CODES,
   CLI_OUTCOMES,
+  emitCliOutputOrSpill,
   formatDoneLine
 } from '../core/cli-contract.mjs';
 
 const KNOWN_VALUE_FLAGS = new Set(['files', 'workspace', 'max-items']);
-const KNOWN_BOOL_FLAGS = new Set(['git-diff', 'json', 'text', 'strict-exit', 'help']);
+const KNOWN_BOOL_FLAGS = new Set(['git-diff', 'json', 'text', 'with-rubric', 'no-spill', 'strict-exit', 'help']);
 
 function parseCliArgs(argv) {
   const flags = {};
@@ -148,6 +149,8 @@ function printUsage(errorMsg = '') {
     '  --git-diff             自动采集 git diff --name-only HEAD 与未追踪文件（Fail-Open）',
     '  --json                 输出 JSON 结果（默认）',
     '  --text                 输出紧凑人类可读文本（高危免截断置顶 + 末尾 tg-done 状态行）',
+    '  --with-rubric          配合 --text 在末尾输出去重后的 keepWhen/dropWhen 误报复核准则',
+    '  --no-spill             禁用超过 9.5 KB 时的自动临时文件落盘',
     '  --max-items <n>        formatted 字段与文本模式最多展示条数（默认 8；高危硬伤免截断保底）',
     '  --strict-exit          启用统一分层退出码（0=无命中 / 1=异常 / 2=参数错误 / 3=命中线索；默认 Fail-Open 恒返回 0）',
     '  --help, -h             显示帮助'
@@ -224,7 +227,7 @@ export async function runUiAuditCli(argv = process.argv.slice(2)) {
   let scanError = '';
   try {
     report = auditFrontendFiles(candidateFiles, { cwd: workspaceRoot });
-    formatted = formatUiAuditFindings(report, { maxItems });
+    formatted = formatUiAuditFindings(report, { maxItems, withRubric: Boolean(flags['with-rubric']) });
   } catch (err) {
     scanFailed = true;
     scanError = auditDisplayText(err?.message || String(err), { singleLine: true });
@@ -247,7 +250,7 @@ export async function runUiAuditCli(argv = process.argv.slice(2)) {
     const body = scanFailed
       ? `静态前端扫描异常（Fail-Open）：${scanError || '未知错误'}`
       : (formatted || `静态前端扫描：已扫描 ${report.scannedFiles.length} 个前端文件，未命中高置信风险。`);
-    const doneLine = formatDoneLine('ui-audit', {
+    const doneFields = {
       ok: !scanFailed,
       exit: semanticExitCode,
       outcome,
@@ -256,9 +259,16 @@ export async function runUiAuditCli(argv = process.argv.slice(2)) {
       high: report.summary.high,
       medium: report.summary.medium,
       low: report.summary.low
+    };
+    const doneLine = formatDoneLine('ui-audit', doneFields);
+    emitCliOutputOrSpill(`${body}\n${doneLine}\n`, {
+      cliName: 'ui-audit',
+      ext: 'txt',
+      noSpill: Boolean(flags['no-spill']),
+      doneFields
     });
-    process.stdout.write(`${body}\n${doneLine}\n`);
   } else {
+    // JSON 模式始终向 stdout 输出合法完整 JSON，避免破坏下游 JSON.parse 契约
     process.stdout.write(JSON.stringify({
       ok: !scanFailed,
       exitCode: semanticExitCode,

@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "repos": [
+    {
+      "id": "modern-web-guidance-src",
+      "repo": "GoogleChrome/modern-web-guidance-src",
+      "branch": "main",
+      "kind": "skill",
+      "base_sha": "c51a67c728c91a5ae30a541af1c99cfc36ed8673",
+      "base_date": "2026-12-22T16:33:31Z",
+      "last_checked_at": "2026-12-25T05:52:56.990Z",
+      "tracked_paths": [
+        ".agents/skills/",
+        "src/rag/",
+        "src/legacy-scan/",
+        "src/build/",
+        "src/cli/",
+        "src/core/"
+      ],
+      "exclude_paths": [
+        "guides/",
+        "src/dashboard/",
+        "src/harness/base-apps/"
+      ],
+      "watch_focus": "技能创建/剪枝/评测流水线、静态扫描防误报、CLI 防截断与跨宿主构建",
+      "adopted": [
+        "skill-craft 4阶段与常识镜像减法",
+        "keepWhen/dropWhen 误报复核契约",
+        "CLI >9.5KB 自动安全落盘",
+        "记忆 FTS 索引头富化与 OOS 域外负样本评测"
+      ],
+      "origin_note": "2026-12-25 参考调研（GoogleChrome/modern-web-guidance 源码仓）"
+    }
+  ]
+}
