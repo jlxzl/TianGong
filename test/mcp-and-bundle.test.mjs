@@ -377,7 +377,7 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
     }
   }
   assert.ok(DEPLOY_FILES.includes('dist/ui-audit-cli.mjs'), 'DEPLOY_FILES 必须包含 dist/ui-audit-cli.mjs');
-  assert.ok(REQUIRED_CORE_FILES.includes('dist/ui-audit-cli.mjs'), 'REQUIRED_CORE_FILES 必须包含 dist/ui-audit-cli.mjs');
+  assert.equal(REQUIRED_CORE_FILES.includes('dist/ui-audit-cli.mjs'), false, '次级 CLI 不应写入 REQUIRED_CORE_FILES 以防未来退役锁死存量热更新');
   assert.match(ps1.toString('utf8'), /skills\\ui-craft\\SKILL\.md/, 'scripts/install.ps1 必须部署 skills\\ui-craft\\SKILL.md');
   assert.match(ps1.toString('utf8'), /skills\\ui-craft\\references\\lexicon\.md/, 'scripts/install.ps1 必须部署 skills\\ui-craft\\references\\lexicon.md');
   assert.match(ps1.toString('utf8'), /dist\\ui-audit-cli\.mjs/, 'scripts/install.ps1 必须部署 dist\\ui-audit-cli.mjs');
@@ -385,7 +385,7 @@ test('仓库编码与合规门禁：.ps1 UTF-8 带 BOM、JSON 无 BOM、plugin.j
 
   // hygiene-audit-cli 打包白名单与安装脚本一致性门禁
   assert.ok(DEPLOY_FILES.includes('dist/hygiene-audit-cli.mjs'), 'DEPLOY_FILES 必须包含 dist/hygiene-audit-cli.mjs');
-  assert.ok(REQUIRED_CORE_FILES.includes('dist/hygiene-audit-cli.mjs'), 'REQUIRED_CORE_FILES 必须包含 dist/hygiene-audit-cli.mjs');
+  assert.equal(REQUIRED_CORE_FILES.includes('dist/hygiene-audit-cli.mjs'), false, '次级 CLI 不应写入 REQUIRED_CORE_FILES 以防未来退役锁死存量热更新');
   assert.match(ps1.toString('utf8'), /dist\\hygiene-audit-cli\.mjs/, 'scripts/install.ps1 必须部署 dist\\hygiene-audit-cli.mjs');
   const buildScript = readFileSync('scripts/build.mjs', 'utf8');
   assert.match(buildScript, /src\/cli\/hygiene-audit-cli\.mjs/, 'scripts/build.mjs 必须打包 src/cli/hygiene-audit-cli.mjs');

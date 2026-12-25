@@ -40,6 +40,7 @@ export const DEPLOY_FILES = Object.freeze([
   'dist/sidecar.mjs',
   'dist/statistics-worker.mjs',
   'dist/relaunch-worker.mjs',
+  'dist/relay-cli.mjs',
   'dist/blueprint-cli.mjs',
   'dist/ui-audit-cli.mjs',
   'dist/hygiene-audit-cli.mjs',
@@ -80,6 +81,11 @@ const ALLOWED_SUBDIR_EXTS = new Set([
   '.cmd'
 ]);
 
+/**
+ * 最小不可缺失宿主核心文件清单（热更新兜底校验）：
+ * 仅保留插件清单、宿主挂接配置与主引擎入口；次级 CLI 与独立 worker 留在 DEPLOY_FILES 受逐文件 SHA256 校验，
+ * 不写入此处，避免未来退役或合并次级产物时令存量客户端热更新自锁。
+ */
 export const REQUIRED_CORE_FILES = Object.freeze([
   'plugin.json',
   'hooks.json',
@@ -87,22 +93,15 @@ export const REQUIRED_CORE_FILES = Object.freeze([
   'dist/hook-dispatch.mjs',
   'dist/mcp-server.mjs',
   'dist/sidecar.mjs',
-  'dist/statistics-worker.mjs',
-  'dist/relaunch-worker.mjs',
-  'dist/blueprint-cli.mjs',
-  'dist/ui-audit-cli.mjs',
-  'dist/hygiene-audit-cli.mjs',
-  'dist/evolution-cli.mjs',
   'sidecars/native-bridge/sidecar.json',
-  'sidecars/native-bridge/main.mjs',
-  'sidecars/native-bridge/relaunch-antigravity.cmd'
+  'sidecars/native-bridge/main.mjs'
 ]);
 
 /**
  * 热更新升级时自动安全清理的历史已废弃文件清单（带原子回滚）
+ * 注：dist/relay-cli.mjs 为兼容 v1.12.0 及更早客户端热更新暂以退役桩随包保留，不列入此处以免触发旧版冲突校验。
  */
 export const OBSOLETE_DEPLOY_FILES = Object.freeze([
-  'dist/relay-cli.mjs',
   'skills/relay/SKILL.md'
 ]);
 

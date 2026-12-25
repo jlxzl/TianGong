@@ -40,6 +40,7 @@ $files = @(
     @('dist\sidecar.mjs', 'dist\sidecar.mjs'),
     @('dist\statistics-worker.mjs', 'dist\statistics-worker.mjs'),
     @('dist\relaunch-worker.mjs', 'dist\relaunch-worker.mjs'),
+    @('dist\relay-cli.mjs', 'dist\relay-cli.mjs'),
     @('dist\blueprint-cli.mjs', 'dist\blueprint-cli.mjs'),
     @('dist\ui-audit-cli.mjs', 'dist\ui-audit-cli.mjs'),
     @('dist\hygiene-audit-cli.mjs', 'dist\hygiene-audit-cli.mjs'),
@@ -79,7 +80,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\evolve')
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'sidecars\native-bridge') | Out-Null
 
 # 清理遗留探针与已移除的旧版 MCP App HTML 产物（若存在）
-foreach ($legacy in @('probe-hook.mjs', 'probe-mcp.mjs', 'dist\app.html', 'dist\relay-cli.mjs', 'skills\relay\SKILL.md')) {
+foreach ($legacy in @('probe-hook.mjs', 'probe-mcp.mjs', 'dist\app.html', 'skills\relay\SKILL.md')) {
     $legacyPath = Join-Path $TargetDir $legacy
     if (Test-Path -LiteralPath $legacyPath) {
         Remove-Item -Force -LiteralPath $legacyPath

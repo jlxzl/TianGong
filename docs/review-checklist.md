@@ -51,7 +51,7 @@
 
 ## 4. Schema 演进、分发白名单与编码规范
 
-- **新增分发文件同步四处**：凡新增随插件分发的文件（`skills/`、`rules/`、`dist/` 等），必须同步核对 `scripts/build.mjs`（如属 `dist/*.mjs` 产物）、`src/core/release-package.mjs`（`DEPLOY_FILES`、`OBSOLETE_DEPLOY_FILES` 与路径白名单）、`scripts/install.ps1`（`$files` 与旧产物清理）、`scripts/install.sh`（`DEPLOY_FILES` 与旧产物清理）与防漂移单测（`test/policy-drift.test.mjs`）；特别注意 `dist/hygiene-audit-cli.mjs` 在接入发版打包时须确保多端同步且 `REQUIRED_CORE_FILES` 完整登记。
+- **新增分发文件同步四处与热更新防自锁**：凡新增或调整随插件分发的文件（`skills/`、`rules/`、`dist/` 等），必须同步核对 `scripts/build.mjs`（如属 `dist/*.mjs` 产物）、`src/core/release-package.mjs`（`DEPLOY_FILES`、`OBSOLETE_DEPLOY_FILES` 与路径白名单）、`scripts/install.ps1`（`$files` 与旧产物清理）、`scripts/install.sh`（`DEPLOY_FILES` 与旧产物清理）与防漂移单测（`test/policy-drift.test.mjs`）；`REQUIRED_CORE_FILES` 仅保留最小不可缺失宿主核心骨架（严禁把次级 CLI 或独立 worker 如 `dist/hygiene-audit-cli.mjs` 写入其中），且退役曾被存量版本强校验的产物时须提供轻量兼容桩、不可同步列入 `OBSOLETE_DEPLOY_FILES`，防止存量客户端热更新自锁。
 - **Sidecar 外部换脑防双主与幂等硬约束**：`blueprint-supervisor` 仅响应 `awaiting_fresh_session`，严禁对低配额或崩溃自动拉起；旧会话及子会话空闲核验（`getSessionHealth` / `listActiveChildren` / `claim` / `close --abandoned`）对宿主 DB 缺失、锁忙或锚点行缺席必须严格 Fail-Closed，且 `claim`/`close` 须核验 `yieldedFromConversationId` 与在途 `cycle.spawning`；`cycle.spawning` 超期后严禁覆盖生成新 `nonce` 发起第二次 `CreateConversation`，只能按持久化 `uniqueTag` 只读回查或转 `blocked`；`ListConversations` 预检失败或命中多条会话绝不穿透创建；`countTranscriptCompactions` 缓存命中必须含无换行尾行 `tailCount`，`parsePorcelainDirtyPaths` 须保留 rename 源路径与目标路径双端，且 `git status` 仅对 `.tiangong/` 与命中写范围的未跟踪目录做定向 `-uall` 展开。
 - **Windows 编码硬红线**：`scripts/install.ps1` 必须保留 UTF-8 带 BOM；所有 JSON、`.mjs`、`.ts`、`.js`、`.md` 必须 UTF-8 无 BOM；提交、文档与测试零本机绝对路径与隐私信息。
 - **缓存敏感项准确披露**：凡触及 `rules/AGENTS.md`、`skills/*/SKILL.md` frontmatter 或 `mcp_config.json`/MCP 工具清单的改动，汇报与发版说明必须如实声明缓存影响，且禁止用 `npm run install:plugin` 直接覆盖本机运行目录。

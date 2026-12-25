@@ -72,6 +72,7 @@ DEPLOY_FILES=(
   "dist/sidecar.mjs"
   "dist/statistics-worker.mjs"
   "dist/relaunch-worker.mjs"
+  "dist/relay-cli.mjs"
   "dist/blueprint-cli.mjs"
   "dist/ui-audit-cli.mjs"
   "dist/hygiene-audit-cli.mjs"
@@ -94,7 +95,7 @@ echo "[天工] 正在部署至 ${TARGET_DIR} ..."
 mkdir -p "${TARGET_DIR}"
 
 # 清理遗留探针与已移除的旧版 MCP App HTML 产物（若存在）
-for legacy in "probe-hook.mjs" "probe-mcp.mjs" "dist/app.html" "dist/relay-cli.mjs" "skills/relay/SKILL.md"; do
+for legacy in "probe-hook.mjs" "probe-mcp.mjs" "dist/app.html" "skills/relay/SKILL.md"; do
   legacy_path="${TARGET_DIR}/${legacy}"
   if [ -e "${legacy_path}" ] || [ -L "${legacy_path}" ]; then
     rm -f "${legacy_path}"

@@ -1,6 +1,7 @@
 import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -15,6 +16,7 @@ import {
   DEPLOY_FILES,
   encodeReleaseBundle,
   isSafePackagePath,
+  OBSOLETE_DEPLOY_FILES,
   releaseBundleFilename,
   REQUIRED_CORE_FILES,
   sha256Hex,
@@ -967,4 +969,89 @@ test('updater v0.17 暗病回归: >512KB CHANGELOG 头部读取、obsoleteFiles 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('跨版本热更新兼容回归：当前安装包兼容 v1.12.0 硬校验且未来移除次级 CLI 不自锁', () => {
+  const realBundle = collectReleaseBundle(process.cwd());
+  const gz = encodeReleaseBundle(realBundle);
+  const decoded = decodeReleaseBundle(gz, realBundle.version);
+  const pathSet = new Set(decoded.files.map((f) => f.path));
+  const lowerPathSet = new Set(decoded.files.map((f) => f.path.toLowerCase()));
+
+  // 1) 严格模拟 v1.12.0 存量客户端的 REQUIRED_CORE_FILES 与 obsoleteFiles 冲突规则
+  const V1_12_0_REQUIRED_CORE_FILES = [
+    'plugin.json',
+    'hooks.json',
+    'mcp_config.json',
+    'dist/hook-dispatch.mjs',
+    'dist/mcp-server.mjs',
+    'dist/sidecar.mjs',
+    'dist/relaunch-worker.mjs',
+    'dist/relay-cli.mjs',
+    'dist/blueprint-cli.mjs',
+    'dist/ui-audit-cli.mjs',
+    'dist/hygiene-audit-cli.mjs',
+    'dist/evolution-cli.mjs',
+    'sidecars/native-bridge/sidecar.json',
+    'sidecars/native-bridge/main.mjs',
+    'sidecars/native-bridge/relaunch-antigravity.cmd'
+  ];
+  const v112ReqSet = new Set(V1_12_0_REQUIRED_CORE_FILES);
+  for (const req of V1_12_0_REQUIRED_CORE_FILES) {
+    assert.ok(pathSet.has(req), `当前安装包缺少 v1.12.0 存量热更新器强校验文件：${req}`);
+  }
+  assert.ok(Array.isArray(decoded.obsoleteFiles) && decoded.obsoleteFiles.includes('skills/relay/SKILL.md'));
+  for (const obs of decoded.obsoleteFiles) {
+    assert.equal(v112ReqSet.has(obs), false, `obsoleteFiles 不得与 v1.12.0 REQUIRED_CORE_FILES 冲突：${obs}`);
+    assert.equal(lowerPathSet.has(obs.toLowerCase()), false, `obsoleteFiles 不得与本次写入文件冲突：${obs}`);
+  }
+  assert.deepEqual([...OBSOLETE_DEPLOY_FILES], ['skills/relay/SKILL.md']);
+
+  // 2) 在隔离目录模拟 v1.12.0 安装目录热更：自动清理旧 /relay 技能，并落盘可执行的退役兼容桩 dist/relay-cli.mjs
+  const root = mkdtempSync(join(tmpdir(), 'tiangong-upgrade-v112-'));
+  try {
+    const pluginDir = join(root, 'plugin');
+    mkdirSync(join(pluginDir, 'skills', 'relay'), { recursive: true });
+    mkdirSync(join(pluginDir, 'dist'), { recursive: true });
+    writeFileSync(join(pluginDir, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '1.12.0' }), 'utf8');
+    writeFileSync(join(pluginDir, 'skills', 'relay', 'SKILL.md'), '# legacy relay skill\n', 'utf8');
+    writeFileSync(join(pluginDir, 'dist', 'relay-cli.mjs'), '// legacy v1.12.0 relay-cli\n', 'utf8');
+
+    const applyRes = applyBundleToPluginDir(decoded, pluginDir);
+    assert.equal(applyRes.version, realBundle.version);
+    assert.equal(applyRes.filesRemoved, 1);
+    assert.equal(existsSync(join(pluginDir, 'skills', 'relay', 'SKILL.md')), false, '升级后应自动清理旧 skills/relay/SKILL.md');
+    assert.equal(existsSync(join(pluginDir, 'dist', 'relay-cli.mjs')), true, '过渡版应保留 dist/relay-cli.mjs 兼容桩');
+
+    const stubRun = spawnSync(process.execPath, [join(pluginDir, 'dist', 'relay-cli.mjs'), '--json'], {
+      encoding: 'utf8',
+      timeout: 10_000
+    });
+    assert.equal(stubRun.status, 1);
+    const stubPayload = JSON.parse(stubRun.stdout.trim());
+    assert.equal(stubPayload.ok, false);
+    assert.equal(stubPayload.deprecated, true);
+    assert.equal(stubPayload.code, 'RELAY_CLI_RETIRED');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // 3) 治本回归：当前 validateReleaseBundle 仅强校验最小宿主核心，未来版本移除 dist/relay-cli.mjs 并放入 obsoleteFiles 可顺利通过
+  assert.equal(REQUIRED_CORE_FILES.includes('dist/relay-cli.mjs'), false);
+  const futureFiles = decoded.files
+    .filter((f) => f.path !== 'dist/relay-cli.mjs')
+    .map((f) => {
+      if (f.path !== 'plugin.json') return f;
+      const buf = Buffer.from(JSON.stringify({ name: 'tiangong', version: '1.14.0' }), 'utf8');
+      return { path: f.path, sha256: sha256Hex(buf), data: buf.toString('base64') };
+    });
+  const futureValidated = validateReleaseBundle({
+    format: 1,
+    id: 'tiangong',
+    version: '1.14.0',
+    files: futureFiles,
+    obsoleteFiles: ['dist/relay-cli.mjs', 'skills/relay/SKILL.md']
+  }, '1.14.0');
+  assert.equal(futureValidated.version, '1.14.0');
+  assert.equal(futureValidated.files.some((f) => f.path === 'dist/relay-cli.mjs'), false);
 });
