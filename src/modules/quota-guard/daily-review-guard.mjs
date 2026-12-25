@@ -127,7 +127,7 @@ export function isLowRiskMetadataJsonPath(rawPath, writes = null) {
 function hasReviewAssignment(text) {
   if (/(?:无需|不是|不必|不要|不做|不需要)\s*(?:代码|独立)?(?:审查|复核|复审|盲审)/.test(text)) return false;
   return REVIEW_STRONG_PROMPT_RE.test(text) ||
-    (/(?:审查|复核|核查|审计|检查|review|audit)/i.test(text) && /(?:改动|变更|代码|差异|回归|缺陷|漏洞|git\s+diff)/i.test(text));
+    (/(?:审查|复核|核查|审计|检查|review|audit)/i.test(text) && /(?:改动|变更|修改|修复|补丁|行段|代码|差异|回归|缺陷|漏洞|git\s+diff)/i.test(text));
 }
 
 function clampInt(val, min, max, fallback) {
@@ -2202,6 +2202,8 @@ export function evaluateDailyReviewPreInvocation(payload, ctx, { getHierarchy } 
         if (t === 'GENERIC' && callBatch) {
           const call = callBatch.take(e);
           if (!call) continue;
+          const entryTsMs = Date.parse(e.created_at || '');
+          if (Number.isFinite(entryTsMs) && call.atMs > 0 && entryTsMs < call.atMs) continue;
           const header = resultHeader(e.content);
           if (call.kind === 'run_command') {
             const cls = classifyToolResult(e, { command: true });

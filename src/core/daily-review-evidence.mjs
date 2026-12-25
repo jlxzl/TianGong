@@ -929,7 +929,11 @@ export function inspectWorkspaceDiffTargets(workspaceRoot, relPaths, localFn, op
             const rangeDiffRes = runGitSafe(workspaceRoot, [
               'diff', '--unified=0', '--no-ext-diff', '--no-textconv', '--no-renames', baseSha, 'HEAD', '--', ...chunk
             ]);
-            if (rangeDiffRes.ok && rangeDiffRes.stdout) {
+            if (!rangeDiffRes.ok) {
+              for (const p of chunk) gitFailedKeys.add(normKey(p));
+              continue;
+            }
+            if (rangeDiffRes.stdout) {
               const parsed = parseUnifiedDiffHunks(rangeDiffRes.stdout, workspaceRoot, localFn);
               for (const [k, ranges] of parsed.hunksByFile) {
                 if (!turnCommittedHunks.has(k)) turnCommittedHunks.set(k, []);

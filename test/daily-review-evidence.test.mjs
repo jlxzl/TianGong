@@ -1285,4 +1285,18 @@ test('已提交干净工作树按 --first-parent 跨多提交与合并提交精�
     }]]])
   });
   assert.deepEqual(mergedInfo.targets.get('src/spine.ts')?.hunks, [[10, 10], [95, 95]], 'editSpans 与 baseSha..HEAD 提交区间必须取并集，不漏同文件额外提交行段');
+
+  // 真反例：删除 baseSha 的 tree 对象使 rev-parse baseSha 成功但 git diff baseSha HEAD 失败 -> 必须 Fail-Closed 退化为 full_file，绝不可被 editSpans 放行
+  const baseTreeSha = execFileSync('git', ['-C', env.workspaceRoot, 'rev-parse', 'HEAD~2^{tree}'], { encoding: 'utf8' }).trim();
+  const baseTreeObj = join(env.workspaceRoot, '.git', 'objects', baseTreeSha.slice(0, 2), baseTreeSha.slice(2));
+  rmSync(baseTreeObj, { force: true });
+  const failedRangeInfo = inspectWorkspaceDiffTargets(env.workspaceRoot, [rel], (_r, p) => p, {
+    turnStartedAt: turnStartMs,
+    writesByKey: new Map([['src/spine.ts', [{
+      isCreate: false,
+      opaque: false,
+      editSpans: [{ target: 'export const s10 = 10;', replacement: 'export const s10 = 100;' }]
+    }]]])
+  });
+  assert.equal(failedRangeInfo.targets.get('src/spine.ts')?.mode, 'full_file', 'rangeDiff 失败时必须 Fail-Closed 退化为 full_file，不可仅凭 editSpans 掩盖');
 });

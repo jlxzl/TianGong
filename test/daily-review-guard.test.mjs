@@ -1472,3 +1472,28 @@ test('失败或原子中止的写工具调用不重复累加 editSpans 与行数
   ], { minChangedLines: 1 });
   assert.equal(resGap.hasSubstantiveWrite, false, 'TRANSCRIPT_GAP 后的无关 GENERIC 不应继承截断批量写槽位');
 });
+
+test('send_message 唤醒已知审查员支持“复核修改行段/修复”表述，且仍拦截否定或无关探索消息', () => {
+  const knownIds = new Set(['rev-sub-001']);
+  const runCase = (msg) => analyzeCurrentTurnDailyReview([
+    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      created_at: '2026-12-25T06:00:01Z',
+      tool_calls: [{ name: 'write_file', args: { Path: 'd:/proj/src/mod.mjs', Content: 'export const x = 1;\n'.repeat(70) } }]
+    },
+    { type: 'GENERIC', step_index: 3, status: 'DONE', created_at: '2026-12-25T06:00:02Z', content: 'Wrote file' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 4,
+      created_at: '2026-12-25T06:00:03Z',
+      tool_calls: [{ name: 'send_message', args: { Recipient: 'rev-sub-001', Message: msg } }]
+    }
+  ], { knownReviewSubagentIds: knownIds });
+
+  assert.equal(runCase('已针对上轮意见完成修复，请只用 read_file 复核以下修改行段并确认无问题').reasonCode, 'reviewed');
+  assert.equal(runCase('请作为原审查员核查本次补丁修复点并回报结论').reasonCode, 'reviewed');
+  assert.equal(runCase('无需复核以下修改行段，直接结束即可').reasonCode, 'no_review_after_write');
+  assert.equal(runCase('请帮我检查一下项目目录结构和 README 文档说明').reasonCode, 'no_review_after_write');
+});
