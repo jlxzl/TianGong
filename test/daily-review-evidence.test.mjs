@@ -2,7 +2,7 @@ import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
@@ -1091,13 +1091,15 @@ test('已提交干净工作树按 editSpans/HEAD hunk 精准核验（不逼通�
     (_r, p) => p,
     { requireExplicitRoot: true }
   ).hunksByFile.size, 0, '跨仓核验下缺 cwd/spec.path 的 batch_search diff 严禁串台放行');
-  assert.equal(extractBatchSearchHeadShowEvidence(
+  const dupQueryRes = extractBatchSearchHeadShowEvidence(
     { cwd: env.workspaceRoot, queries: [{ type: 'git', pattern: 'show HEAD -- src/BigApp.ts' }] },
     '## Query 1 [git] show HEAD -- src/BigApp.ts\n--- a/src/BigApp.ts\n+++ b/src/BigApp.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n## Query 1 [git] show HEAD -- src/BigApp.ts\n--- a/src/Other.ts\n+++ b/src/Other.ts\n@@ -5,1 +5,1 @@\n-x\n+y\n',
     env.workspaceRoot,
     (_r, p) => p,
     headSha
-  ).hunksByFile.has('src/other.ts'), false, '重复 Query 编号的伪造分节必须被忽略');
+  );
+  assert.equal(dupQueryRes.hunksByFile.size, 1, '重复 Query 编号的伪造分节必须被忽略');
+  assert.equal(dupQueryRes.hunksByFile.has(process.platform === 'win32' ? 'src/other.ts' : 'src/Other.ts'), false, '重复 Query 编号的伪造分节必须被忽略');
 
   const convCommitted = 'c-clean-committed';
   const subCommitted = 'sub-clean-committed';
@@ -1270,33 +1272,35 @@ test('已提交干净工作树按 --first-parent 跨多提交与合并提交精�
     env: { ...process.env, GIT_AUTHOR_DATE: '2026-12-19T06:02:00Z', GIT_COMMITTER_DATE: '2026-12-19T06:02:00Z' }
   });
 
+  const relKey = process.platform === 'win32' ? rel.toLowerCase() : rel;
   const info = inspectWorkspaceDiffTargets(env.workspaceRoot, [rel], (_r, p) => p, { turnStartedAt: turnStartMs });
-  const target = info.targets.get('src/spine.ts');
+  const target = info.targets.get(relKey);
   assert.equal(target?.mode, 'hunks', '多提交干净树应通过 baseSha..HEAD 精确恢复为 hunks');
   assert.deepEqual(target?.hunks, [[10, 10], [95, 95]], '应完整包含本轮 2 次提交的改动行段，不漏第一次提交');
 
   // 同文件同时有 editSpans(仅记录 L10) 与后续脚本/二次提交改动的 L95：必须合并并集，不得因 editSpans 掩盖 L95
   const mergedInfo = inspectWorkspaceDiffTargets(env.workspaceRoot, [rel], (_r, p) => p, {
     turnStartedAt: turnStartMs,
-    writesByKey: new Map([['src/spine.ts', [{
+    writesByKey: new Map([[relKey, [{
       isCreate: false,
       opaque: false,
       editSpans: [{ target: 'export const s10 = 10;', replacement: 'export const s10 = 100;' }]
     }]]])
   });
-  assert.deepEqual(mergedInfo.targets.get('src/spine.ts')?.hunks, [[10, 10], [95, 95]], 'editSpans 与 baseSha..HEAD 提交区间必须取并集，不漏同文件额外提交行段');
+  assert.deepEqual(mergedInfo.targets.get(relKey)?.hunks, [[10, 10], [95, 95]], 'editSpans 与 baseSha..HEAD 提交区间必须取并集，不漏同文件额外提交行段');
 
   // 真反例：删除 baseSha 的 tree 对象使 rev-parse baseSha 成功但 git diff baseSha HEAD 失败 -> 必须 Fail-Closed 退化为 full_file，绝不可被 editSpans 放行
   const baseTreeSha = execFileSync('git', ['-C', env.workspaceRoot, 'rev-parse', 'HEAD~2^{tree}'], { encoding: 'utf8' }).trim();
   const baseTreeObj = join(env.workspaceRoot, '.git', 'objects', baseTreeSha.slice(0, 2), baseTreeSha.slice(2));
+  assert.equal(existsSync(baseTreeObj), true, '基线提交 tree 松散对象应存在以便构造 diff 失败反例');
   rmSync(baseTreeObj, { force: true });
   const failedRangeInfo = inspectWorkspaceDiffTargets(env.workspaceRoot, [rel], (_r, p) => p, {
     turnStartedAt: turnStartMs,
-    writesByKey: new Map([['src/spine.ts', [{
+    writesByKey: new Map([[relKey, [{
       isCreate: false,
       opaque: false,
       editSpans: [{ target: 'export const s10 = 10;', replacement: 'export const s10 = 100;' }]
     }]]])
   });
-  assert.equal(failedRangeInfo.targets.get('src/spine.ts')?.mode, 'full_file', 'rangeDiff 失败时必须 Fail-Closed 退化为 full_file，不可仅凭 editSpans 掩盖');
+  assert.equal(failedRangeInfo.targets.get(relKey)?.mode, 'full_file', 'rangeDiff 失败时必须 Fail-Closed 退化为 full_file，不可仅凭 editSpans 掩盖');
 });
