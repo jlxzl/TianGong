@@ -47,6 +47,7 @@ import { findInactiveBlueprintForMonitor } from './blueprint-guard.mjs';
 import { evaluateOnDemandConfigInject } from './on-demand-inject.mjs';
 import { evaluateMemoryDeliveryPreInvocation } from './memory-delivery.mjs';
 import { evaluateTestCraftPreInvocation, sealWorkspaceTestReceipts } from './test-craft-guard.mjs';
+import { evaluateDailyReviewPreInvocation } from './daily-review-guard.mjs';
 
 export function handlePreInvocation(payload, ctx) {
   const effectiveCtx = resolveEffectiveHookCtx(payload, ctx);
@@ -599,6 +600,11 @@ export function handlePreInvocation(payload, ctx) {
       const testCraftResult = evaluateTestCraftPreInvocation(payload, effectiveCtx, { getHierarchy });
       if (Array.isArray(testCraftResult?.injectSteps)) {
         injectSteps.push(...testCraftResult.injectSteps);
+      }
+
+      const dailyReviewPreResult = evaluateDailyReviewPreInvocation(payload, effectiveCtx, { getHierarchy });
+      if (Array.isArray(dailyReviewPreResult?.injectSteps)) {
+        injectSteps.push(...dailyReviewPreResult.injectSteps);
       }
     }
 

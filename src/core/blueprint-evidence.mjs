@@ -45,12 +45,17 @@ import {
 } from './engineering-review.mjs';
 import { reviewReadbacks, trackReviewRead, verificationReceipts } from './blueprint-review-reads.mjs';
 import {
+  absPathKey,
   extractBatchSearchDiffEvidence,
+  extractBatchSearchHeadShowEvidence,
+  inspectExternalFileTarget,
   inspectWorkspaceDiffTargets,
   mergeLineRanges,
   parsePartialReadDeliveredRange,
   parseUnifiedDiffHunks,
+  resolveGitRepoRoot,
   resolvePartialReadCoverage,
+  validateCommittedHeadShowCommand,
   validateWorkingTreeGitDiffCommand,
   verifyFileReviewCoverage
 } from './daily-review-evidence.mjs';
@@ -739,7 +744,7 @@ function batchSearchArgs(name, args = {}) {
 }
 
 // 多工具无编号时只接受宿主的连续、有序、等长批次。缺项不把下一轮成功借给上一轮。
-export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
+export function collectBlueprintReceipts(entries, root, { memberDir, extraRepoRoots = [], committedHeadByRoot = null } = {}) {
   const out = [];
   let batch, pending = [], requests = [];
   const bgCommandsByTaskId = new Map(); // taskId -> { command, cwd, model, at }
@@ -889,6 +894,99 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
       ? extractBatchSearchDiffEvidence(searchArgs, header.body, root, local)
       : null;
 
+    // 跨仓只读证据（仅日常多仓核验传入 extraRepoRoots 时启用，Swarm 零开销）
+    let extraDiffHunks = null;
+    let extraDiffDeleted = null;
+    let extraBatchDiffHunks = null;
+    let extraBatchDiffDeleted = null;
+    if (Array.isArray(extraRepoRoots) && extraRepoRoots.length > 0 && entry.status === 'DONE' && cls === 'completed' && !contentTruncated) {
+      const mergeToAbsMap = (targetMap, parsedMap, repoRoot) => {
+        for (const [rk, ranges] of parsedMap) {
+          const ak = absPathKey(join(repoRoot, rk));
+          if (!ak) continue;
+          if (!targetMap.has(ak)) targetMap.set(ak, []);
+          targetMap.get(ak).push(...ranges);
+        }
+      };
+      if (command && passed) {
+        for (const extRoot of extraRepoRoots) {
+          // 跨仓必须显式指定 cwd 或 -C <extRoot>，绝不拿主仓默认 cwd 冒充跨仓同名相对路径
+          if (!extRoot || !validateWorkingTreeGitDiffCommand(cmd, cwd, extRoot, { requireExplicitRoot: true })) continue;
+          const parsed = parseUnifiedDiffHunks(header.body, extRoot, local);
+          if (parsed.hunksByFile.size) {
+            if (!extraDiffHunks) extraDiffHunks = new Map();
+            mergeToAbsMap(extraDiffHunks, parsed.hunksByFile, extRoot);
+          }
+          if (parsed.deletedFiles.size) {
+            if (!extraDiffDeleted) extraDiffDeleted = new Set();
+            for (const rk of parsed.deletedFiles) extraDiffDeleted.add(absPathKey(join(extRoot, rk)));
+          }
+        }
+      }
+      if (searchArgs) {
+        for (const extRoot of extraRepoRoots) {
+          if (!extRoot) continue;
+          const parsed = extractBatchSearchDiffEvidence(searchArgs, header.body, extRoot, local, { requireExplicitRoot: true });
+          if (parsed.hunksByFile.size) {
+            if (!extraBatchDiffHunks) extraBatchDiffHunks = new Map();
+            mergeToAbsMap(extraBatchDiffHunks, parsed.hunksByFile, extRoot);
+          }
+          if (parsed.deletedFiles.size) {
+            if (!extraBatchDiffDeleted) extraBatchDiffDeleted = new Set();
+            for (const rk of parsed.deletedFiles) extraBatchDiffDeleted.add(absPathKey(join(extRoot, rk)));
+          }
+        }
+      }
+    }
+
+    // 已提交干净工作树的 HEAD `git show` 精准证据（仅日常核验传入 committedHeadByRoot 时启用，且绝不混入脏树 diffHunks）
+    let committedShowHunks = null;
+    let committedShowDeleted = null;
+    if (committedHeadByRoot instanceof Map && committedHeadByRoot.size > 0 && entry.status === 'DONE' && cls === 'completed' && !contentTruncated) {
+      const primaryKeyForShow = root ? absPathKey(root) : '';
+      const mergeShowToAbs = (parsed, repoRoot) => {
+        if (parsed.hunksByFile.size) {
+          if (!committedShowHunks) committedShowHunks = new Map();
+          for (const [rk, ranges] of parsed.hunksByFile) {
+            const ak = absPathKey(join(repoRoot, rk));
+            if (!ak) continue;
+            if (!committedShowHunks.has(ak)) committedShowHunks.set(ak, []);
+            committedShowHunks.get(ak).push(...ranges);
+          }
+        }
+        if (parsed.deletedFiles.size) {
+          if (!committedShowDeleted) committedShowDeleted = new Set();
+          for (const rk of parsed.deletedFiles) committedShowDeleted.add(absPathKey(join(repoRoot, rk)));
+        }
+      };
+      if (command && passed) {
+        for (const [repoRoot, headSha] of committedHeadByRoot) {
+          const requireExplicitRoot = !primaryKeyForShow || absPathKey(repoRoot) !== primaryKeyForShow;
+          if (!validateCommittedHeadShowCommand(cmd, cwd, repoRoot, headSha, { requireExplicitRoot })) continue;
+          mergeShowToAbs(parseUnifiedDiffHunks(header.body, repoRoot, local), repoRoot);
+        }
+      }
+      if (searchArgs) {
+        for (const [repoRoot, headSha] of committedHeadByRoot) {
+          const requireExplicitRoot = !primaryKeyForShow || absPathKey(repoRoot) !== primaryKeyForShow;
+          mergeShowToAbs(extractBatchSearchHeadShowEvidence(searchArgs, header.body, repoRoot, local, headSha, { requireExplicitRoot }), repoRoot);
+        }
+      }
+    }
+
+    const rawReadTarget = lowerName === 'read_file'
+      ? String(unwrapJsonString(args.Path ?? args.TargetFile ?? args.path ?? args.filePath ?? '')).trim()
+      : '';
+    let normalizedReadTarget = rawReadTarget;
+    if (normalizedReadTarget.startsWith('file:')) {
+      try { normalizedReadTarget = fileURLToPath(normalizedReadTarget); } catch { normalizedReadTarget = ''; }
+    }
+    const rawAbsPath = normalizedReadTarget
+      ? (isAbsolute(normalizedReadTarget) || /^[A-Za-z]:[\\/]/.test(normalizedReadTarget)
+          ? resolve(normalizedReadTarget)
+          : (root ? resolve(root, normalizedReadTarget) : ''))
+      : '';
+
     const operations = command
       ? extractCommandOperations(cmd, cwd, root, { passed, explicitExit, entry, body: header.body })
       : [];
@@ -935,6 +1033,13 @@ export function collectBlueprintReceipts(entries, root, { memberDir } = {}) {
         ...(cmdDiffEvidence?.deletedFiles?.size ? { diffDeleted: cmdDiffEvidence.deletedFiles } : {}),
         ...(batchDiffEvidence?.hunksByFile?.size ? { batchDiffHunks: batchDiffEvidence.hunksByFile } : {}),
         ...(batchDiffEvidence?.deletedFiles?.size ? { batchDiffDeleted: batchDiffEvidence.deletedFiles } : {}),
+        ...(extraDiffHunks?.size ? { extraDiffHunks } : {}),
+        ...(extraDiffDeleted?.size ? { extraDiffDeleted } : {}),
+        ...(extraBatchDiffHunks?.size ? { extraBatchDiffHunks } : {}),
+        ...(extraBatchDiffDeleted?.size ? { extraBatchDiffDeleted } : {}),
+        ...(committedShowHunks?.size ? { committedShowHunks } : {}),
+        ...(committedShowDeleted?.size ? { committedShowDeleted } : {}),
+        ...(rawAbsPath ? { rawAbsPath } : {}),
         path: writeEntries[0] ? writeEntries[0].path : local(root, args.Path ?? args.TargetFile ?? args.path ?? args.filePath),
         ...(writeEntries[0]?.outOfWorkspaceTarget ? { outOfWorkspaceTarget: writeEntries[0].outOfWorkspaceTarget } : {}),
         command: cmd,
@@ -1094,7 +1199,7 @@ function hasMutatingReviewToolCall(replies, receipts) {
   return false;
 }
 
-function readMember(row, dir, root) {
+function readMember(row, dir, root, receiptOpts = {}) {
   if (!/^[\w-]+$/.test(row.conversationId)) throw Error();
   const memberDir = join(dir, 'brain', row.conversationId, '.system_generated');
   const file = join(memberDir, 'logs', 'transcript_full.jsonl');
@@ -1102,7 +1207,7 @@ function readMember(row, dir, root) {
   if (statSync(file).size > 32 * 1024 * 1024) throw Error();
   const entries = readFileSync(file, 'utf8').trim().split(/\r?\n/).map(JSON.parse);
   const replies = entries.filter(e => e.type === 'PLANNER_RESPONSE');
-  const receipts = collectBlueprintReceipts(entries, root, { memberDir });
+  const receipts = collectBlueprintReceipts(entries, root, { memberDir, ...receiptOpts });
   // 只有根会话的完整、单独用户输入可以签认；引文、工具输出、子成员消息与重复转述均不算。
   const signoffs = [], authorizations = [], revisions = [];
   const repairApprovals = [], convergeApprovals = [], writeAcks = [];
@@ -1160,28 +1265,155 @@ function coordinatorWroteBusinessFile(coordinator, frozenAt) {
   );
 }
 
-// 日常代理不是工程终审。核验本轮真实委托已被独立成员执行、取证并回报，不用角色名或启动回执代替交付。
-export function unverifiedReviewFiles({ entries, requests, conversationId, appDataDir, workspaceRoot, writes, exemptPostWrites = [], detailed = false }) {
-  if (!requests.length || !conversationId || !workspaceRoot || !writes.length) return null;
+/**
+ * 将本轮写入按真实归属分桶（主工作区 Git 仓 / 跨仓 Git 仓 / 非 Git 外部文件），
+ * 并分别采集精准改动行段目标（支持工作区已干净提交的 editSpans / HEAD hunk 还原）。
+ */
+function buildDailyReviewTargetMap(writes, workspaceRoot, turnStartedAt = 0) {
+  const primaryRoot = workspaceRoot ? resolve(workspaceRoot) : '';
+  const primaryRootKey = primaryRoot ? absPathKey(primaryRoot) : '';
+  const filesByAbsKey = new Map();
+  const repoBuckets = new Map(); // repoRootKey -> { repoRoot, entries: Map<normRelKey, { absKey, relPath, writes }> }
+
+  for (const write of writes || []) {
+    const raw = String(write?.rawPath || '').trim();
+    if (!raw) continue;
+    let absPath = '';
+    try {
+      absPath = (isAbsolute(raw) || /^[A-Za-z]:[\\/]/.test(raw))
+        ? resolve(raw)
+        : (primaryRoot ? resolve(primaryRoot, raw) : resolve(raw));
+    } catch {
+      continue;
+    }
+    const absKey = absPathKey(absPath);
+    if (!absKey) continue;
+
+    if (!filesByAbsKey.has(absKey)) {
+      const inPrimaryRel = primaryRoot ? local(primaryRoot, absPath) : '';
+      const detectedRepo = resolveGitRepoRoot(absPath);
+      const detectedRepoKey = detectedRepo ? absPathKey(detectedRepo) : '';
+      let bucketRoot = '';
+      let relPath = absPath;
+      let displayPath = absPath.replace(/\\/g, '/');
+      if (detectedRepo && (!primaryRootKey || detectedRepoKey !== primaryRootKey)) {
+        // 含跨仓与主仓内嵌套独立 Git 子仓，均按其真实仓根分桶
+        const extRel = local(detectedRepo, absPath);
+        if (extRel) {
+          bucketRoot = detectedRepo;
+          relPath = extRel;
+          if (inPrimaryRel) displayPath = inPrimaryRel;
+        }
+      } else if (inPrimaryRel) {
+        bucketRoot = primaryRoot;
+        relPath = inPrimaryRel;
+        displayPath = inPrimaryRel;
+      }
+      filesByAbsKey.set(absKey, { absPath, absKey, bucketRoot, relPath, displayPath, writes: [] });
+    }
+    filesByAbsKey.get(absKey).writes.push(write);
+  }
+
+  for (const meta of filesByAbsKey.values()) {
+    if (!meta.bucketRoot) continue;
+    const rk = absPathKey(meta.bucketRoot);
+    if (!repoBuckets.has(rk)) {
+      repoBuckets.set(rk, { repoRoot: meta.bucketRoot, entries: new Map() });
+    }
+    repoBuckets.get(rk).entries.set(normPathKey(meta.relPath), meta);
+  }
+
+  const targetsByAbsKey = new Map();
+  const isGitByRootKey = new Map();
+  const extraRepoRoots = [];
+  const committedHeadByRoot = new Map();
+
+  for (const [rk, bucket] of repoBuckets) {
+    if (rk !== primaryRootKey) extraRepoRoots.push(bucket.repoRoot);
+    const relPaths = [...bucket.entries.values()].map((m) => m.relPath);
+    const writesByRelKey = new Map();
+    for (const [relKey, meta] of bucket.entries) {
+      writesByRelKey.set(relKey, meta.writes);
+    }
+    const inspected = inspectWorkspaceDiffTargets(bucket.repoRoot, relPaths, local, {
+      writesByKey: writesByRelKey,
+      turnStartedAt
+    });
+    isGitByRootKey.set(rk, Boolean(inspected.isGitRepo));
+    for (const [relKey, meta] of bucket.entries) {
+      const targetInfo = inspected.targets.get(relKey) || { mode: 'full_file', path: meta.relPath };
+      targetsByAbsKey.set(meta.absKey, targetInfo);
+      if (targetInfo.cleanCommitted && targetInfo.headSha && !committedHeadByRoot.has(bucket.repoRoot)) {
+        committedHeadByRoot.set(bucket.repoRoot, targetInfo.headSha);
+      }
+    }
+  }
+
+  for (const meta of filesByAbsKey.values()) {
+    if (meta.bucketRoot) continue;
+    targetsByAbsKey.set(meta.absKey, inspectExternalFileTarget(meta.absPath, meta.writes));
+  }
+
+  return {
+    primaryRoot,
+    primaryRootKey,
+    filesByAbsKey,
+    targetsByAbsKey,
+    isGitByRootKey,
+    extraRepoRoots,
+    committedHeadByRoot
+  };
+}
+
+/**
+ * 供日常审查门禁与 PreInvocation 前置预检提取精确待复核文件与行段清单（多仓/已提交统一口径）。
+ */
+export function inspectDailyReviewFileGaps({ writes, workspaceRoot = '', turnStartedAt = 0 }) {
+  if (!Array.isArray(writes) || writes.length === 0) return { gaps: [] };
   try {
-    // 与 read_file 和 git diff 共用同一个工作区相对键。只在 Windows 折叠大小写。
-    const writesByFile = new Map();
-    for (const write of writes) {
-      const path = local(workspaceRoot, write.rawPath);
-      if (!path) return null;
-      const key = normPathKey(path);
-      if (!writesByFile.has(key)) writesByFile.set(key, { path, writes: [] });
-      writesByFile.get(key).writes.push(write);
+    const { filesByAbsKey, targetsByAbsKey } = buildDailyReviewTargetMap(writes, workspaceRoot, turnStartedAt);
+    const gaps = [];
+    for (const [absKey, meta] of filesByAbsKey) {
+      const targetInfo = targetsByAbsKey.get(absKey);
+      gaps.push({
+        path: meta.displayPath,
+        ranges: Array.isArray(targetInfo?.hunks) ? targetInfo.hunks : [],
+        mode: targetInfo?.mode || 'full_file'
+      });
     }
-    const exemptByFile = new Map();
+    return { gaps };
+  } catch {
+    return { gaps: [] };
+  }
+}
+
+// 日常代理不是工程终审。核验本轮真实委托已被独立成员执行、取证并回报，不用角色名或启动回执代替交付。
+export function unverifiedReviewFiles({ entries, requests, conversationId, appDataDir, workspaceRoot, writes, exemptPostWrites = [], detailed = false, turnStartedAt = 0 }) {
+  if (!requests.length || !conversationId || !writes.length) return null;
+  try {
+    const targetMap = buildDailyReviewTargetMap(writes, workspaceRoot || '', turnStartedAt);
+    const {
+      primaryRoot,
+      primaryRootKey,
+      filesByAbsKey,
+      targetsByAbsKey,
+      isGitByRootKey,
+      extraRepoRoots,
+      committedHeadByRoot
+    } = targetMap;
+    if (filesByAbsKey.size === 0) return null;
+
+    const exemptByAbsKey = new Map();
     for (const write of exemptPostWrites || []) {
-      const path = local(workspaceRoot, write.rawPath);
-      if (!path) continue;
-      const key = normPathKey(path);
-      if (!exemptByFile.has(key)) exemptByFile.set(key, []);
-      exemptByFile.get(key).push(write);
+      const raw = String(write?.rawPath || '').trim();
+      if (!raw) continue;
+      const ak = absPathKey(raw, primaryRoot);
+      if (!ak) continue;
+      if (!exemptByAbsKey.has(ak)) exemptByAbsKey.set(ak, []);
+      exemptByAbsKey.get(ak).push(write);
     }
-    const receipts = collectBlueprintReceipts(entries, workspaceRoot);
+
+    const receipts = collectBlueprintReceipts(entries, primaryRoot);
     const family = readConversationFamilySummaries(conversationId, { appDataDir, maxAncestorHops: 0, maxDescendantDepth: 1 });
     const anchor = family.find(r => r.conversationId === conversationId);
     if (!anchor || anchor.parentConversationId) return null;
@@ -1190,6 +1422,15 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
     const members = new Map();
     const used = new Set();
     const reviewRecords = [];
+    const diagnostics = {
+      totalRequests: requests.length,
+      matchedCount: 0,
+      runningCount: 0,
+      unmatchedCount: 0,
+      missingReportCount: 0,
+      mutatingCount: 0,
+      validReviewCount: 0
+    };
 
     // 先配对每笔请求的实际子代理，以便为同一子代理的多轮复核划定互不串台的时间窗
     const matchedRequests = [];
@@ -1197,17 +1438,31 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
       const candidates = receipts.filter(r => r.at === request.at && r.passed && !used.has(r) && (request.recipient ?
         r.name === 'send_message' && r.recipient === digest(request.recipient) :
         r.created?.role === request.role && r.created.typeName === request.type));
-      if (candidates.length !== 1) continue;
+      if (candidates.length !== 1) {
+        diagnostics.unmatchedCount += 1;
+        continue;
+      }
       const receipt = candidates[0];
       used.add(receipt);
       const childKey = receipt.created?.id || receipt.recipient;
       const child = children.get(childKey);
-      if (!child || child.isRunning || child.status !== 'CASCADE_RUN_STATUS_IDLE') continue;
+      if (!child) {
+        diagnostics.unmatchedCount += 1;
+        continue;
+      }
+      if (child.isRunning || child.status !== 'CASCADE_RUN_STATUS_IDLE') {
+        diagnostics.runningCount += 1;
+        continue;
+      }
+      diagnostics.matchedCount += 1;
       matchedRequests.push({ request, receipt, child, childKey });
     }
 
-    const relPaths = [...writesByFile.values()].map(v => v.path);
-    const { isGitRepo, targets } = inspectWorkspaceDiffTargets(workspaceRoot, relPaths, local);
+    const primaryIsGitRepo = Boolean(isGitByRootKey.get(primaryRootKey));
+    const memberReceiptOpts = {
+      extraRepoRoots,
+      committedHeadByRoot
+    };
     // 同一子代理多轮请求按其自身回执数组下标顺序隔离，即使两轮请求与回报落在同一秒也绝不串台
     const childReceiptCursor = new Map();
 
@@ -1215,14 +1470,20 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
     for (let idx = 0; idx < matchedRequests.length; idx += 1) {
       const { request, receipt, child, childKey } = matchedRequests[idx];
       if (!members.has(child)) {
-        try { members.set(child, readMember(child, getAntigravityRoot(appDataDir), workspaceRoot)); }
+        try { members.set(child, readMember(child, getAntigravityRoot(appDataDir), primaryRoot, memberReceiptOpts)); }
         catch { members.set(child, null); }
       }
       const member = members.get(child);
       if (!member?.descriptor || !member.models.length || member.models.some(m => !m) ||
-          (receipt.created && (member.descriptor.role !== request.role || member.descriptor.typeName !== request.type)) ||
-          member.hasMutatingActivity ||
-          member.tools.some(name => isWriteToolName(name) || /(?:apply_edits|apply_patch|patch_file|write_to_file|invoke_subagent|run_workflow|^swarm$)/.test(name))) continue;
+          (receipt.created && (member.descriptor.role !== request.role || member.descriptor.typeName !== request.type))) {
+        diagnostics.unmatchedCount += 1;
+        continue;
+      }
+      if (member.hasMutatingActivity ||
+          member.tools.some(name => isWriteToolName(name) || /(?:apply_edits|apply_patch|patch_file|write_to_file|invoke_subagent|run_workflow|^swarm$)/.test(name))) {
+        diagnostics.mutatingCount += 1;
+        continue;
+      }
 
       let nextSameChildAt = Infinity;
       for (let j = idx + 1; j < matchedRequests.length; j += 1) {
@@ -1244,7 +1505,10 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
             break;
           }
         }
-        if (reportIdx < 0) continue;
+        if (reportIdx < 0) {
+          diagnostics.missingReportCount += 1;
+          continue;
+        }
         childReceiptCursor.set(childKey, reportIdx + 1);
       } else {
         for (let k = member.receipts.length - 1; k >= minCursor; k -= 1) {
@@ -1254,7 +1518,10 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
             break;
           }
         }
-        if (reportIdx < 0) continue;
+        if (reportIdx < 0) {
+          diagnostics.missingReportCount += 1;
+          continue;
+        }
         childReceiptCursor.set(childKey, reportIdx + 1);
       }
 
@@ -1265,55 +1532,78 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
         const r = member.receipts[k];
         if (r.at >= request.at && (r.passed || r.partialRange)) windowActions.push(r);
       }
-      const passedActions = windowActions.filter(r => r.passed);
 
-      const fullFiles = new Set(reviewedFiles(passedActions, report.at));
+      const fullFiles = new Set();
       const lineRangesByFile = new Map();
       const totalLinesByFile = new Map();
       const partialsByFile = new Map();
       const deletedFiles = new Set();
-      const addRanges = (fileKey, ranges) => {
+      const committedShowRangesByFile = new Map();
+      const committedShowDeletedFiles = new Set();
+      const addRanges = (targetMap, fileKey, ranges) => {
         if (!fileKey || !ranges?.length) return;
-        if (!lineRangesByFile.has(fileKey)) lineRangesByFile.set(fileKey, []);
-        lineRangesByFile.get(fileKey).push(...ranges);
+        if (!targetMap.has(fileKey)) targetMap.set(fileKey, []);
+        targetMap.get(fileKey).push(...ranges);
       };
 
       for (const r of windowActions) {
         const doneAt = r.completedAt ?? r.at;
         if (!(r.at <= report.at && doneAt <= report.at)) continue;
 
-        if (r.name === 'read_file' && r.path) {
-          const fk = normPathKey(r.path);
-          if (r.passed && Array.isArray(r.range)) {
-            addRanges(fk, [[r.range[0], r.range[1]]]);
-            if (r.range[2] > 0) totalLinesByFile.set(fk, r.range[2]);
-          } else if (r.partialRange) {
-            if (!partialsByFile.has(fk)) partialsByFile.set(fk, []);
-            partialsByFile.get(fk).push(r.partialRange);
+        if (r.name === 'read_file') {
+          const fk = r.rawAbsPath
+            ? absPathKey(r.rawAbsPath)
+            : (r.path && primaryRoot ? absPathKey(join(primaryRoot, r.path)) : '');
+          if (fk) {
+            if (r.passed && Array.isArray(r.range)) {
+              addRanges(lineRangesByFile, fk, [[r.range[0], r.range[1]]]);
+              if (r.range[2] > 0) totalLinesByFile.set(fk, r.range[2]);
+            } else if (r.partialRange) {
+              if (!partialsByFile.has(fk)) partialsByFile.set(fk, []);
+              partialsByFile.get(fk).push(r.partialRange);
+            }
           }
         }
 
         // 真实 git 仓一律按 diffHunks / diffDeleted 逐 hunk 核验（防半暂存无 HEAD diff 绕过）；仅非 git 兼容环境沿用 patches -> fullFiles
-        if (r.passed && r.patches?.length && !isGitRepo && (!r.cwd || !relative(workspaceRoot, resolve(workspaceRoot, r.cwd)))) {
-          for (const p of r.patches) fullFiles.add(normPathKey(p));
+        if (r.passed && r.patches?.length && primaryRoot && !primaryIsGitRepo && (!r.cwd || !relative(primaryRoot, resolve(primaryRoot, r.cwd)))) {
+          for (const p of r.patches) fullFiles.add(absPathKey(join(primaryRoot, p)));
         }
-        if (r.passed && r.diffHunks?.size && (!r.cwd || !relative(workspaceRoot, resolve(workspaceRoot, r.cwd)))) {
-          for (const [fk, ranges] of r.diffHunks) addRanges(fk, ranges);
+        if (r.passed && r.diffHunks?.size && primaryRoot && (!r.cwd || !relative(primaryRoot, resolve(primaryRoot, r.cwd)))) {
+          for (const [rk, ranges] of r.diffHunks) addRanges(lineRangesByFile, absPathKey(join(primaryRoot, rk)), ranges);
         }
-        if (r.passed && r.diffDeleted?.size && (!r.cwd || !relative(workspaceRoot, resolve(workspaceRoot, r.cwd)))) {
-          for (const fk of r.diffDeleted) deletedFiles.add(fk);
+        if (r.passed && r.diffDeleted?.size && primaryRoot && (!r.cwd || !relative(primaryRoot, resolve(primaryRoot, r.cwd)))) {
+          for (const rk of r.diffDeleted) deletedFiles.add(absPathKey(join(primaryRoot, rk)));
         }
-        if (r.passed && r.batchDiffHunks?.size) {
-          for (const [fk, ranges] of r.batchDiffHunks) addRanges(fk, ranges);
+        if (r.passed && r.batchDiffHunks?.size && primaryRoot) {
+          for (const [rk, ranges] of r.batchDiffHunks) addRanges(lineRangesByFile, absPathKey(join(primaryRoot, rk)), ranges);
         }
-        if (r.passed && r.batchDiffDeleted?.size) {
-          for (const fk of r.batchDiffDeleted) deletedFiles.add(fk);
+        if (r.passed && r.batchDiffDeleted?.size && primaryRoot) {
+          for (const rk of r.batchDiffDeleted) deletedFiles.add(absPathKey(join(primaryRoot, rk)));
+        }
+        if (r.passed && r.extraDiffHunks?.size) {
+          for (const [ak, ranges] of r.extraDiffHunks) addRanges(lineRangesByFile, ak, ranges);
+        }
+        if (r.passed && r.extraDiffDeleted?.size) {
+          for (const ak of r.extraDiffDeleted) deletedFiles.add(ak);
+        }
+        if (r.passed && r.extraBatchDiffHunks?.size) {
+          for (const [ak, ranges] of r.extraBatchDiffHunks) addRanges(lineRangesByFile, ak, ranges);
+        }
+        if (r.passed && r.extraBatchDiffDeleted?.size) {
+          for (const ak of r.extraBatchDiffDeleted) deletedFiles.add(ak);
+        }
+        if (r.passed && r.committedShowHunks?.size) {
+          for (const [ak, ranges] of r.committedShowHunks) addRanges(committedShowRangesByFile, ak, ranges);
+        }
+        if (r.passed && r.committedShowDeleted?.size) {
+          for (const ak of r.committedShowDeleted) committedShowDeletedFiles.add(ak);
         }
       }
 
       for (const [fk, partialList] of partialsByFile) {
         const resolved = resolvePartialReadCoverage(partialList);
-        if (resolved.ranges.length) addRanges(fk, resolved.ranges);
+        if (resolved.ranges.length) addRanges(lineRangesByFile, fk, resolved.ranges);
         if (resolved.totalLines > 0 && !totalLinesByFile.has(fk)) totalLinesByFile.set(fk, resolved.totalLines);
       }
 
@@ -1326,35 +1616,57 @@ export function unverifiedReviewFiles({ entries, requests, conversationId, appDa
         }
       }
 
+      for (const [fk, rawRanges] of committedShowRangesByFile) {
+        committedShowRangesByFile.set(fk, mergeLineRanges(rawRanges));
+      }
+
+      diagnostics.validReviewCount += 1;
       reviewRecords.push({
         turnIndex: request.turnIndex,
         fullFiles,
         lineRangesByFile,
         totalLinesByFile,
-        deletedFiles
+        deletedFiles,
+        committedShowRangesByFile,
+        committedShowDeletedFiles
       });
     }
 
     const missingFiles = [];
     const gaps = [];
 
-    for (const [key, { path, writes: fileWrites }] of writesByFile) {
-      const targetInfo = targets.get(key) || { mode: 'full_file', path };
+    for (const [absKey, meta] of filesByAbsKey) {
+      const targetInfo = targetsByAbsKey.get(absKey) || { mode: 'full_file', path: meta.relPath };
+      const effectiveReviews = targetInfo.cleanCommitted
+        ? reviewRecords.map((rec) => {
+            const extraRanges = rec.committedShowRangesByFile.get(absKey);
+            const extraDel = rec.committedShowDeletedFiles.has(absKey);
+            if (!extraRanges?.length && !extraDel) return rec;
+            const nextRanges = new Map(rec.lineRangesByFile);
+            if (extraRanges?.length) {
+              nextRanges.set(absKey, mergeLineRanges([...(nextRanges.get(absKey) || []), ...extraRanges]));
+            }
+            const nextDeleted = extraDel ? new Set([...rec.deletedFiles, absKey]) : rec.deletedFiles;
+            return { ...rec, lineRangesByFile: nextRanges, deletedFiles: nextDeleted };
+          })
+        : reviewRecords;
+
       const check = verifyFileReviewCoverage({
-        workspaceRoot,
-        relPath: path,
-        fileWrites,
-        exemptPostWrites: exemptByFile.get(key) || [],
+        workspaceRoot: meta.bucketRoot,
+        relPath: meta.relPath,
+        matchKey: absKey,
+        fileWrites: meta.writes,
+        exemptPostWrites: exemptByAbsKey.get(absKey) || [],
         targetInfo,
-        reviewRecords
+        reviewRecords: effectiveReviews
       });
       if (!check.verified) {
-        missingFiles.push(path);
-        gaps.push({ path, ranges: check.missingRanges || [], mode: check.mode });
+        missingFiles.push(meta.displayPath);
+        gaps.push({ path: meta.displayPath, ranges: check.missingRanges || [], mode: check.mode });
       }
     }
 
-    return detailed ? { missingFiles, gaps } : missingFiles;
+    return detailed ? { missingFiles, gaps, diagnostics } : missingFiles;
   } catch { return null; }
 }
 

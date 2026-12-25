@@ -1520,3 +1520,211 @@ test('Stop 实机验证门禁回归：Tooltip 仅构建+Temp部署拦截、send_
     env.cleanup();
   }
 });
+
+test('Stop 实机验证门禁回归：转后台执行的构建/实机验证任务经 transcript_full 补全终态回执后放行，失败退出码仍拦截', () => {
+  const env = createStopTestEnv();
+  try {
+    const settingsBase = cloneDefaults();
+    const convId = 'c-bg-task-live';
+    const logsDir = join(env.appDataDir, 'brain', convId, '.system_generated', 'logs');
+    const tasksDir = join(env.appDataDir, 'brain', convId, '.system_generated', 'tasks');
+    mkdirSync(logsDir, { recursive: true });
+    mkdirSync(tasksDir, { recursive: true });
+    const logFile = join(tasksDir, 'task-4.log');
+    writeFileSync(logFile, 'tg-done ok=true\n', 'utf8');
+    const logUri = `file:///${logFile.replace(/\\/g, '/')}`;
+
+    const fullSystemContent = [
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      `[Message] timestamp=2026-12-25T05:58:42Z sender=${convId}/task-4 priority=MESSAGE_PRIORITY_HIGH content=Task id "${convId}/task-4" finished with result:`,
+      'The tool\'s output was truncated due to being too long. You can find the full output in a file at file:///tmp/out.txt.',
+      '',
+      'Here is a preview with the middle of the output truncated:',
+      'Duration: 2m51s',
+      'Command exited with code 0.',
+      '',
+      'Command output:',
+      'tg-done cli=hygiene-audit ok=true exit=0',
+      '',
+      `Log: ${logUri}`,
+      '</SYSTEM_MESSAGE>'
+    ].join('\n');
+
+    const compactEntries = [
+      { step_index: 1, type: 'USER_INPUT', created_at: '2026-12-25T05:54:00Z', content: '全部发版' },
+      {
+        step_index: 2,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-25T05:55:00Z',
+        tool_calls: [{ name: 'edit_file', args: encodedArgs({ Path: 'd:\\proj\\src\\core\\updater.mjs' }) }]
+      },
+      { step_index: 3, type: 'GENERIC', status: 'DONE', created_at: '2026-12-25T05:55:01Z', content: 'Made 1 replacement' },
+      {
+        step_index: 4,
+        type: 'PLANNER_RESPONSE',
+        created_at: '2026-12-25T05:55:32Z',
+        tool_calls: [{ name: 'run_command', args: encodedArgs({ CommandLine: 'npm run build && npm test && node dist/hygiene-audit-cli.mjs --git-diff --text' }) }]
+      },
+      {
+        step_index: 4,
+        type: 'GENERIC',
+        status: 'RUNNING',
+        created_at: '2026-12-25T05:55:45Z',
+        content: `Created At: 2026-12-25T13:55:45+08:00\nTool is running as a background task with task id: ${convId}/task-4\nTask logs are available at: ${logUri}`
+      },
+      {
+        step_index: 6,
+        type: 'SYSTEM_MESSAGE',
+        source: 'SYSTEM',
+        status: 'DONE',
+        created_at: '2026-12-25T05:58:42Z',
+        truncated_fields: ['content'],
+        content: fullSystemContent.slice(0, 420)
+      }
+    ];
+    const fullEntries = compactEntries.map((e) => (e.step_index === 6 ? { ...e, truncated_fields: undefined, content: fullSystemContent } : e));
+    const transcriptPath = join(logsDir, 'transcript.jsonl');
+    writeFileSync(transcriptPath, compactEntries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    writeFileSync(join(logsDir, 'transcript_full.jsonl'), fullEntries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
+    const settingsNoReview = {
+      ...settingsBase,
+      modules: {
+        ...settingsBase.modules,
+        quotaGuard: {
+          ...settingsBase.modules.quotaGuard,
+          dailyReview: { ...settingsBase.modules.quotaGuard.dailyReview, enabled: false }
+        }
+      }
+    };
+    const passRes = dispatchHookEvent('Stop', {
+      conversationId: convId,
+      transcriptPath,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '全部发版'
+    }, { ...env, settings: settingsNoReview, now: Date.parse('2026-12-25T05:59:00Z') });
+    assert.deepEqual(passRes, {}, '后台任务成功完成且经 transcript_full 补全终态回执后应放行');
+
+    // 反例：后台任务以非零退出码结束时仍必须拦截
+    const failContent = fullSystemContent.replace('Command exited with code 0.', 'Command exited with code 1.');
+    const convFail = 'c-bg-task-fail';
+    const failLogsDir = join(env.appDataDir, 'brain', convFail, '.system_generated', 'logs');
+    const failTasksDir = join(env.appDataDir, 'brain', convFail, '.system_generated', 'tasks');
+    mkdirSync(failLogsDir, { recursive: true });
+    mkdirSync(failTasksDir, { recursive: true });
+    const failLogFile = join(failTasksDir, 'task-4.log');
+    writeFileSync(failLogFile, 'error\n', 'utf8');
+    const failLogUri = `file:///${failLogFile.replace(/\\/g, '/')}`;
+    const failEntries = fullEntries.map((e) => {
+      const s = JSON.stringify(e).replaceAll(convId, convFail).replaceAll(logUri, failLogUri).replace('Command exited with code 0.', 'Command exited with code 1.');
+      return JSON.parse(s);
+    });
+    const failTranscriptPath = join(failLogsDir, 'transcript.jsonl');
+    writeFileSync(failTranscriptPath, failEntries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+    const failRes = dispatchHookEvent('Stop', {
+      conversationId: convFail,
+      transcriptPath: failTranscriptPath,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '全部发版'
+    }, { ...env, settings: settingsNoReview, now: Date.parse('2026-12-25T05:59:00Z') });
+    assert.equal(failRes.decision, 'continue', '后台任务非零退出码绝不可放行');
+  } finally {
+    env.cleanup();
+  }
+});
+
+test('确证 0 修改的失败写调用不冲毁已有实测，且空 step_index 不被强转为 0', () => {
+  const liveAfterAbortedEdit = analyzeCurrentTurnVerification([
+    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, created_at: '2026-12-25T06:00:01Z', tool_calls: [write] },
+    { type: 'GENERIC', step_index: 3, status: 'DONE', created_at: '2026-12-25T06:00:02Z', content: 'Edited' },
+    { type: 'PLANNER_RESPONSE', step_index: 4, created_at: '2026-12-25T06:00:03Z', tool_calls: [command('node dist/cli.mjs --check-live')] },
+    { type: 'GENERIC', step_index: 5, status: 'DONE', created_at: '2026-12-25T06:00:04Z', content: 'Command exited with code 0.\nok' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 6,
+      created_at: '2026-12-25T06:00:05Z',
+      tool_calls: [{ name: 'mcp_agy-fast_fast_apply_edits', args: encodedArgs({ edits: [{ path: 'src/app.mjs', hunks: [{ target: 'a', replacement: 'b' }] }] }) }]
+    },
+    {
+      type: 'GENERIC',
+      step_index: 7,
+      status: 'ERROR',
+      error: 'Atomic edit aborted (0 files modified): target not found',
+      created_at: '2026-12-25T06:00:06Z',
+      content: 'Encountered error'
+    }
+  ]);
+  assert.equal(liveAfterAbortedEdit.hasSubstantiveWrite, true);
+  assert.equal(liveAfterAbortedEdit.hasLiveAfterWrite, true, '实测通过后的原子中止写调用不应冲毁已有实测放行');
+
+  // 安全反例：带 verify 的批量写已落盘但 verify 失败 -> 必须保留写入并判为未实测
+  const verifyFailBatch = analyzeCurrentTurnVerification([
+    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      created_at: '2026-12-25T06:00:01Z',
+      tool_calls: [{
+        name: 'mcp_agy-fast_fast_apply_edits',
+        args: encodedArgs({ edits: [{ path: 'src/app.mjs', hunks: [{ target: 'a', replacement: 'b' }] }], verify: 'node dist/cli.mjs' })
+      }]
+    },
+    {
+      type: 'GENERIC',
+      step_index: 3,
+      status: 'ERROR',
+      error: 'verify exited with code 1',
+      created_at: '2026-12-25T06:00:02Z',
+      content: 'Applied edits to 1 file(s)\nCommand exited with code 1'
+    }
+  ]);
+  assert.equal(verifyFailBatch.hasSubstantiveWrite, true);
+  assert.equal(verifyFailBatch.hasLiveAfterWrite, false, '带 verify 批量编辑落盘后验证失败绝不可免检');
+
+  // step_index 为 null/空字符串时不应被 Number(null) 强转为 0，应回退到 task-<N>
+  const env = createStopTestEnv();
+  try {
+    const convId = 'c-null-step-bg';
+    const brainConvDir = join(env.appDataDir, 'brain', convId);
+    const tasksDir = join(brainConvDir, '.system_generated', 'tasks');
+    mkdirSync(tasksDir, { recursive: true });
+    const logFile = join(tasksDir, 'task-9.log');
+    writeFileSync(logFile, 'ok\n', 'utf8');
+    const logUri = `file:///${logFile.replace(/\\/g, '/')}`;
+    for (const badStep of [null, '', '   ', false]) {
+      const bgRes = analyzeCurrentTurnVerification([
+        { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
+        { type: 'PLANNER_RESPONSE', step_index: 2, created_at: '2026-12-25T06:00:01Z', tool_calls: [write] },
+        { type: 'GENERIC', step_index: 3, status: 'DONE', created_at: '2026-12-25T06:00:02Z', content: 'Edited' },
+        { type: 'PLANNER_RESPONSE', step_index: 8, created_at: '2026-12-25T06:00:03Z', tool_calls: [command('node dist/cli.mjs --run')] },
+        {
+          type: 'GENERIC',
+          step_index: badStep,
+          status: 'DONE',
+          created_at: '2026-12-25T06:00:04Z',
+          content: `Tool is running as a background task with task id: ${convId}/task-9`
+        },
+        {
+          type: 'SYSTEM_MESSAGE',
+          source: 'SYSTEM',
+          status: 'DONE',
+          step_index: 10,
+          created_at: '2026-12-25T06:00:08Z',
+          content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-25T06:00:08Z sender=${convId}/task-9 priority=MESSAGE_PRIORITY_HIGH content=Task id "${convId}/task-9" finished with result:\nDuration: 4s\nCommand exited with code 0.\nok\nLog: ${logUri}\n</SYSTEM_MESSAGE>`
+        }
+      ], { brainConvDir });
+      assert.equal(bgRes.hasLiveAfterWrite, true, `step_index=${JSON.stringify(badStep)} 时应回退 task-9 与 hostTaskResult 正常配对`);
+    }
+  } finally {
+    env.cleanup();
+  }
+});

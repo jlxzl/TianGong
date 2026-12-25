@@ -75,6 +75,85 @@ export function classifyToolResult(entry, { command = false } = {}) {
   return body || data?.ok === true ? 'completed' : 'unknown';
 }
 
+const POSITIVE_WRITE_SIGNAL_RE = /(?:Applied edits to\b|successfully (?:wrote|edited|updated|created|modified)\b|\b[1-9]\d*\s+files? modified\b)/i;
+
+function hasPositiveWriteSignal(text) {
+  if (typeof text !== 'string' || !text) return false;
+  return POSITIVE_WRITE_SIGNAL_RE.test(text.replace(/\b0 files? modified\b/gi, ''));
+}
+
+function structuredHasWriteSignal(data) {
+  if (!data || typeof data !== 'object') return false;
+  if (Number(data.filesModified ?? data.modifiedCount ?? data.writtenCount ?? 0) > 0) return true;
+  for (const key of ['applied', 'modified', 'written', 'updated', 'created', 'files']) {
+    if (Array.isArray(data[key]) && data[key].length > 0) return true;
+  }
+  try {
+    return hasPositiveWriteSignal(JSON.stringify(data));
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * 严格解析显式非负整数 step_index，拒绝 null / 空白串 / 布尔值 / 小数隐式强转为 0 或 1。
+ */
+export function parseExplicitStepIndex(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? value : null;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return Number.isSafeInteger(n) ? n : null;
+    }
+  }
+  return null;
+}
+
+/**
+ * 判断写工具配对的 GENERIC 回执是否可确证“零文件被修改的失败”。
+ * 严格遵循 Fail-Closed：
+ * - 无回执、成功、取消、超时、结构化返回含已写信号，或错误/正文出现已写入信号时均返回 false；
+ * - 截断回执在 bestEffort/hasVerify 下直接返回 false，其余仅当外层 error 明确声明原子 0 修改且无正向写入信号时返回 true；
+ * - 批量编辑在启用 bestEffort 或配置 verify 时，绝不采信易被 verify 输出污染的 body，仅当外层 error 明确以 Atomic edit aborted (0 files modified) 开头时返回 true。
+ */
+export function isDefinitiveNoOpWriteFailure(entry, { isBatchEdit = false, bestEffort = false, hasVerify = false } = {}) {
+  if (!entry || typeof entry !== 'object') return false;
+  const status = String(entry.status || '').trim().toUpperCase();
+  if (/^(?:TIMEOUT|TIMED_OUT|CANCELED|CANCELLED|ABORTED)$/.test(status)) return false;
+  const cls = classifyToolResult(entry);
+  if (cls !== 'failed') return false;
+
+  const data = entry.structuredContent ?? entry.structured_content;
+  if (structuredHasWriteSignal(data)) return false;
+
+  const outerErr = typeof entry.error === 'string' ? entry.error : '';
+  if (hasPositiveWriteSignal(outerErr)) return false;
+
+  const explicitAtomicAbortErr = /^Atomic edit aborted\s*\(0 files? modified\)/i.test(outerErr.trim());
+  const explicitZeroModErr = explicitAtomicAbortErr || /\b0 files? modified\b/i.test(outerErr);
+  if (entry.truncated_fields?.includes?.('content')) {
+    if (bestEffort || hasVerify) return false;
+    return explicitZeroModErr;
+  }
+
+  const { body, truncated } = resultHeader(entry.content);
+  if (hasPositiveWriteSignal(body)) return false;
+  if (truncated) {
+    if (bestEffort || hasVerify) return false;
+    return explicitZeroModErr;
+  }
+
+  if (isBatchEdit) {
+    if (bestEffort || hasVerify) {
+      return explicitAtomicAbortErr;
+    }
+    return true;
+  }
+
+  return true;
+}
+
 export function toolCallKey(id) {
   return id == null || id === '' ? '' : createHash('sha256').update(String(id)).digest('hex');
 }

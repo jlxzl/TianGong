@@ -9,17 +9,21 @@ import { DatabaseSync } from 'node:sqlite';
 
 import {
   extractBatchSearchDiffEvidence,
+  extractBatchSearchHeadShowEvidence,
   findUncoveredRanges,
   formatUncoveredGapLabel,
+  inspectWorkspaceDiffTargets,
+  isSafeCommittedHeadShowPattern,
   locatePostReviewEditSpans,
   parsePartialReadDeliveredRange,
   parseUnifiedDiffHunks,
   resolvePartialReadCoverage,
+  validateCommittedHeadShowCommand,
   validateWorkingTreeGitDiffCommand,
   verifyFileReviewCoverage
 } from '../src/core/daily-review-evidence.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
-import { collectBlueprintReceipts, evaluateSliceEvidence } from '../src/core/blueprint-evidence.mjs';
+import { collectBlueprintReceipts, evaluateSliceEvidence, unverifiedReviewFiles } from '../src/core/blueprint-evidence.mjs';
 import { matchPathToScopes } from '../src/core/blueprint.mjs';
 
 function createGitDailyReviewEnv(t) {
@@ -1040,4 +1044,245 @@ test('P0/P1 回归：PreToolUse 改参头下的 R1 增量覆盖保留（含同 h
     makeGeneric(2, 6, "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/x.txt\n\nHere is a preview with the middle of the output truncated:\nShowing lines 1-1 of 1\n1: x")
   ], env.workspaceRoot);
   assert.equal(realTruncReceipts[0].passed, false, '真实宿主截断头仍必须判为 contentTruncated');
+});
+
+test('已提交干净工作树按 editSpans/HEAD hunk 精准核验（不逼通读大文件全文），且跨仓/仓外外部文件真实核验不死锁', (t) => {
+  const env = createGitDailyReviewEnv(t);
+  // 1) 主仓大文件（260 行）修改 L150 并已 git commit 清空 working-tree diff
+  mkdirSync(join(env.workspaceRoot, 'src'), { recursive: true });
+  const bigRel = 'src/BigApp.ts';
+  const bigAbs = join(env.workspaceRoot, bigRel);
+  const baseLines = Array.from({ length: 260 }, (_, i) => `export const line${i + 1} = ${i + 1};`);
+  writeFileSync(bigAbs, baseLines.join('\n') + '\n', 'utf8');
+  env.git('add', '--', bigRel);
+  env.git('commit', '-qm', 'base-big');
+
+  const oldChunk = baseLines.slice(148, 152).join('\n');
+  const newChunk = [
+    baseLines[148],
+    ...Array.from({ length: 65 }, (_, k) => `export const added${k} = '1.14.0';`),
+    baseLines[151]
+  ].join('\n');
+  const updatedText = baseLines.join('\n').replace(oldChunk, newChunk) + '\n';
+  writeFileSync(bigAbs, updatedText, 'utf8');
+  env.git('add', '--', bigRel);
+  env.git('commit', '-qm', 'release-v1.14.0');
+  const headSha = env.git('rev-parse', 'HEAD').trim();
+  const prevSha = env.git('rev-parse', 'HEAD~1').trim();
+
+  // 验证工作区确实已干净（git diff HEAD 为空）
+  assert.equal(env.git('diff', 'HEAD').trim(), '');
+
+  // 反伪造校验：git show 仅白名单当前 HEAD / exact headSha，跨仓须显式绑定仓根，严禁历史提交或无 cwd 串台
+  assert.equal(isSafeCommittedHeadShowPattern('show HEAD -- src/BigApp.ts', headSha), true);
+  assert.equal(isSafeCommittedHeadShowPattern(`show ${headSha.slice(0, 7)} -- src/BigApp.ts`, headSha), true);
+  assert.equal(isSafeCommittedHeadShowPattern(`show ${prevSha.slice(0, 7)} -- src/BigApp.ts`, headSha), false);
+  assert.equal(isSafeCommittedHeadShowPattern('show HEAD~1 -- src/BigApp.ts', headSha), false);
+  assert.equal(isSafeCommittedHeadShowPattern('show --stat HEAD -- src/BigApp.ts', headSha), false);
+  assert.equal(validateCommittedHeadShowCommand(`git show ${headSha} -- src/BigApp.ts`, env.workspaceRoot, env.workspaceRoot, headSha), true);
+  assert.equal(validateCommittedHeadShowCommand(`git show ${headSha} -- src/BigApp.ts`, '', env.workspaceRoot, headSha, { requireExplicitRoot: true }), false);
+  assert.equal(validateCommittedHeadShowCommand(`git -C "${env.workspaceRoot}" show ${headSha} -- src/BigApp.ts`, '', env.workspaceRoot, headSha, { requireExplicitRoot: true }), true);
+  assert.equal(validateCommittedHeadShowCommand(`git show ${prevSha} -- src/BigApp.ts`, env.workspaceRoot, env.workspaceRoot, headSha), false);
+  assert.equal(validateWorkingTreeGitDiffCommand('git diff HEAD -- src/BigApp.ts', '', env.workspaceRoot, { requireExplicitRoot: true }), false);
+  assert.equal(extractBatchSearchDiffEvidence(
+    { queries: [{ type: 'git', pattern: 'diff -- src/BigApp.ts' }] },
+    '## Query 1 [git] diff -- src/BigApp.ts\n--- a/src/BigApp.ts\n+++ b/src/BigApp.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n',
+    env.workspaceRoot,
+    (_r, p) => p,
+    { requireExplicitRoot: true }
+  ).hunksByFile.size, 0, '跨仓核验下缺 cwd/spec.path 的 batch_search diff 严禁串台放行');
+  assert.equal(extractBatchSearchHeadShowEvidence(
+    { cwd: env.workspaceRoot, queries: [{ type: 'git', pattern: 'show HEAD -- src/BigApp.ts' }] },
+    '## Query 1 [git] show HEAD -- src/BigApp.ts\n--- a/src/BigApp.ts\n+++ b/src/BigApp.ts\n@@ -1,1 +1,1 @@\n-a\n+b\n## Query 1 [git] show HEAD -- src/BigApp.ts\n--- a/src/Other.ts\n+++ b/src/Other.ts\n@@ -5,1 +5,1 @@\n-x\n+y\n',
+    env.workspaceRoot,
+    (_r, p) => p,
+    headSha
+  ).hunksByFile.has('src/other.ts'), false, '重复 Query 编号的伪造分节必须被忽略');
+
+  const convCommitted = 'c-clean-committed';
+  const subCommitted = 'sub-clean-committed';
+  env.addConv(convCommitted);
+  env.writeMainTranscript(convCommitted, [
+    { type: 'USER_INPUT', step_index: 1, created_at: ts(1) },
+    makeToolTurn(2, 2, [{ name: 'edit_file', args: { Path: bigRel, Target: oldChunk, Replacement: newChunk } }]),
+    makeToolTurn(3, 5, [{
+      name: 'invoke_subagent',
+      args: { TypeName: 'research', Role: 'Release Reviewer', Prompt: '请独立盲审本次发版改动行段、版本一致性与潜在回归风险', Model: 'flash' }
+    }]),
+    makeGeneric(4, 6, `Created the following subagent:\n${JSON.stringify({ conversationId: subCommitted }, null, 2)}`)
+  ]);
+  // 先只读文件头 L1-30（漏覆 L150-214）-> 精准报行段而不是整文件无行号
+  env.registerReviewer(convCommitted, subCommitted, {
+    role: 'Release Reviewer',
+    entries: [
+      makeToolTurn(1, 8, [{ name: 'read_file', args: { Path: bigAbs, StartLine: 1, EndLine: 30 } }]),
+      makeGeneric(2, 9, makeReadLinesOutput(updatedText, 1, 30)),
+      makeToolTurn(3, 12, [{ name: 'send_message', args: { Recipient: convCommitted, Message: '只看了文件头' } }]),
+      makeGeneric(4, 12, 'Sent message.')
+    ]
+  });
+  const stopCleanMiss = dispatchHookEvent('Stop', {
+    conversationId: convCommitted,
+    workspacePaths: [env.workspaceRoot],
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+    executionNum: 0,
+    lastUserInput: '#skip-verify'
+  }, { ...env, now: Date.parse('2026-12-19T06:11:30Z') });
+  assert.equal(stopCleanMiss.decision, 'continue');
+  assert.match(stopCleanMiss.reason, /BigApp\.ts \(L150-214\)/);
+
+  // 补读 L145-225（未读 1..144 或 226..323） -> 已提交干净工作树按 editSpans 精确 hunk 放行，不逼通读 323 行全文
+  env.registerReviewer(convCommitted, subCommitted, {
+    role: 'Release Reviewer',
+    entries: [
+      makeToolTurn(1, 8, [{ name: 'read_file', args: { Path: bigAbs, StartLine: 145, EndLine: 225 } }]),
+      makeGeneric(2, 9, makeReadLinesOutput(updatedText, 145, 225)),
+      makeToolTurn(3, 12, [{ name: 'send_message', args: { Recipient: convCommitted, Message: '发版改动行段核查 0/0/0' } }]),
+      makeGeneric(4, 12, 'Sent message.')
+    ]
+  });
+  const stopCleanPass = dispatchHookEvent('Stop', {
+    conversationId: convCommitted,
+    workspacePaths: [env.workspaceRoot],
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+    executionNum: 0,
+    lastUserInput: '#skip-verify'
+  }, { ...env, now: Date.parse('2026-12-19T06:12:00Z') });
+  assert.deepEqual(stopCleanPass, {}, '已提交干净工作树应按 editSpans 锚定精确 hunk 放行，不应退化为通读全文');
+
+  // 2) 跨仓外部 Git 仓库 + 仓外非 Git 文件：真实核验覆盖，绝不因不在当前 workspaceRoot 返回 null 死锁
+  const extRepoRoot = join(env.root, 'ext-repo');
+  mkdirSync(join(extRepoRoot, 'src'), { recursive: true });
+  execFileSync('git', ['-C', extRepoRoot, 'init', '-q']);
+  execFileSync('git', ['-C', extRepoRoot, 'config', 'user.name', 'Test']);
+  execFileSync('git', ['-C', extRepoRoot, 'config', 'user.email', 'test@example.invalid']);
+  const extGitFile = join(extRepoRoot, 'src', 'ext-worker.mjs');
+  const extGitV1 = Array.from({ length: 80 }, (_, i) => `export const e${i + 1} = ${i + 1};`).join('\n') + '\n';
+  writeFileSync(extGitFile, extGitV1, 'utf8');
+  execFileSync('git', ['-C', extRepoRoot, 'add', '.']);
+  execFileSync('git', ['-C', extRepoRoot, 'commit', '-qm', 'ext-init']);
+  const extGitRepl = Array.from({ length: 65 }, (_, k) => `export const extNew${k} = ${k};`).join('\n');
+  const extGitV2 = extGitV1.replace('export const e10 = 10;', extGitRepl);
+  writeFileSync(extGitFile, extGitV2, 'utf8');
+
+  const extNonGitDir = join(env.root, 'ext-plain');
+  mkdirSync(extNonGitDir, { recursive: true });
+  const extNonGitFile = join(extNonGitDir, 'custom-script.mjs');
+  const extPlainText = 'export const plain = 1;\nexport const plain2 = 2;\n';
+  writeFileSync(extNonGitFile, extPlainText, 'utf8');
+
+  const convExt = 'c-cross-repo-review';
+  const subExt = 'sub-cross-repo-review';
+  env.addConv(convExt);
+  const extEntries = [
+    { type: 'USER_INPUT', step_index: 1, created_at: ts(1) },
+    makeToolTurn(2, 2, [
+      { name: 'edit_file', args: { Path: extGitFile, Target: 'export const e10 = 10;', Replacement: extGitRepl } },
+      { name: 'write_file', args: { Path: extNonGitFile, Content: extPlainText } }
+    ]),
+    makeToolTurn(3, 5, [{
+      name: 'invoke_subagent',
+      args: { TypeName: 'research', Role: 'Cross Repo Reviewer', Prompt: '请独立盲审跨仓与仓外全部改动与边界风险', Model: 'flash' }
+    }]),
+    makeGeneric(4, 6, `Created the following subagent:\n${JSON.stringify({ conversationId: subExt }, null, 2)}`)
+  ];
+  const extWrites = [
+    { turnIndex: 1, seq: 1, rawPath: extGitFile, isCreate: false, opaque: false, editSpans: [{ target: 'export const e10 = 10;', replacement: extGitRepl }] },
+    { turnIndex: 1, seq: 2, rawPath: extNonGitFile, isCreate: true, opaque: false, editSpans: [] }
+  ];
+  const extRequests = [{ turnIndex: 2, seq: 3, stepIndex: 3, at: Date.parse(ts(5)), role: 'Cross Repo Reviewer', type: 'research', recipient: '' }];
+
+  // 先漏读 extNonGitFile -> 不得返回 null，应精准仅报 custom-script.mjs 缺口
+  env.registerReviewer(convExt, subExt, {
+    role: 'Cross Repo Reviewer',
+    entries: [
+      makeToolTurn(1, 8, [{ name: 'read_file', args: { Path: extGitFile, StartLine: 1, EndLine: 90 } }]),
+      makeGeneric(2, 9, makeReadLinesOutput(extGitV2, 1, 90)),
+      makeToolTurn(3, 12, [{ name: 'send_message', args: { Recipient: convExt, Message: '只看了 ext-worker.mjs' } }]),
+      makeGeneric(4, 12, 'Sent message.')
+    ]
+  });
+  const extMiss = unverifiedReviewFiles({
+    entries: extEntries,
+    requests: extRequests,
+    writes: extWrites,
+    conversationId: convExt,
+    appDataDir: env.appDataDir,
+    workspaceRoot: env.workspaceRoot,
+    detailed: true
+  });
+  assert.ok(extMiss && Array.isArray(extMiss.missingFiles), '跨仓改动绝不可返回 null 导致死锁');
+  assert.equal(extMiss.missingFiles.length, 1);
+  assert.match(extMiss.missingFiles[0], /custom-script\.mjs$/);
+
+  // 补读 extNonGitFile 后直接清空缺口
+  env.registerReviewer(convExt, subExt, {
+    role: 'Cross Repo Reviewer',
+    entries: [
+      makeToolTurn(1, 8, [
+        { name: 'read_file', args: { Path: extGitFile, StartLine: 1, EndLine: 90 } },
+        { name: 'read_file', args: { Path: extNonGitFile, StartLine: 1, EndLine: 10 } }
+      ]),
+      makeGeneric(2, 9, makeReadLinesOutput(extGitV2, 1, 90)),
+      makeGeneric(3, 9, makeReadLinesOutput(extPlainText, 1, 10)),
+      makeToolTurn(4, 12, [{ name: 'send_message', args: { Recipient: convExt, Message: '全部跨仓与仓外文件核验 0/0/0' } }]),
+      makeGeneric(5, 12, 'Sent message.')
+    ]
+  });
+  const extPass = unverifiedReviewFiles({
+    entries: extEntries,
+    requests: extRequests,
+    writes: extWrites,
+    conversationId: convExt,
+    appDataDir: env.appDataDir,
+    workspaceRoot: env.workspaceRoot,
+    detailed: true
+  });
+  assert.deepEqual(extPass.missingFiles, [], '跨仓与仓外改动经真实 read_file 覆盖后应 0 缺口通过');
+});
+
+test('已提交干净工作树按 --first-parent 跨多提交与合并提交精确恢复 hunk', (t) => {
+  const env = createGitDailyReviewEnv(t);
+  const rel = 'src/Spine.ts';
+  const abs = join(env.workspaceRoot, rel);
+  mkdirSync(join(env.workspaceRoot, 'src'), { recursive: true });
+  const v1 = Array.from({ length: 120 }, (_, i) => `export const s${i + 1} = ${i + 1};`).join('\n') + '\n';
+  writeFileSync(abs, v1, 'utf8');
+  execFileSync('git', ['-C', env.workspaceRoot, 'add', '.']);
+  execFileSync('git', ['-C', env.workspaceRoot, 'commit', '-qm', 'base-spine'], {
+    env: { ...process.env, GIT_AUTHOR_DATE: '2026-12-18T00:00:00Z', GIT_COMMITTER_DATE: '2026-12-18T00:00:00Z' }
+  });
+
+  // 本轮时间窗内先后提交 2 次，验证 --first-parent 仍精确回溯到 pre-turn 基准且不漏第一次提交
+  const turnStartMs = Date.parse('2026-12-19T06:00:00Z');
+  const v2 = v1.replace('export const s10 = 10;', 'export const s10 = 100;');
+  writeFileSync(abs, v2, 'utf8');
+  execFileSync('git', ['-C', env.workspaceRoot, 'add', '.']);
+  execFileSync('git', ['-C', env.workspaceRoot, 'commit', '-qm', 'turn-c1'], {
+    env: { ...process.env, GIT_AUTHOR_DATE: '2026-12-19T06:01:00Z', GIT_COMMITTER_DATE: '2026-12-19T06:01:00Z' }
+  });
+  const v3 = v2.replace('export const s95 = 95;', 'export const s95 = 950;');
+  writeFileSync(abs, v3, 'utf8');
+  execFileSync('git', ['-C', env.workspaceRoot, 'add', '.']);
+  execFileSync('git', ['-C', env.workspaceRoot, 'commit', '-qm', 'turn-c2'], {
+    env: { ...process.env, GIT_AUTHOR_DATE: '2026-12-19T06:02:00Z', GIT_COMMITTER_DATE: '2026-12-19T06:02:00Z' }
+  });
+
+  const info = inspectWorkspaceDiffTargets(env.workspaceRoot, [rel], (_r, p) => p, { turnStartedAt: turnStartMs });
+  const target = info.targets.get('src/spine.ts');
+  assert.equal(target?.mode, 'hunks', '多提交干净树应通过 baseSha..HEAD 精确恢复为 hunks');
+  assert.deepEqual(target?.hunks, [[10, 10], [95, 95]], '应完整包含本轮 2 次提交的改动行段，不漏第一次提交');
+
+  // 同文件同时有 editSpans(仅记录 L10) 与后续脚本/二次提交改动的 L95：必须合并并集，不得因 editSpans 掩盖 L95
+  const mergedInfo = inspectWorkspaceDiffTargets(env.workspaceRoot, [rel], (_r, p) => p, {
+    turnStartedAt: turnStartMs,
+    writesByKey: new Map([['src/spine.ts', [{
+      isCreate: false,
+      opaque: false,
+      editSpans: [{ target: 'export const s10 = 10;', replacement: 'export const s10 = 100;' }]
+    }]]])
+  });
+  assert.deepEqual(mergedInfo.targets.get('src/spine.ts')?.hunks, [[10, 10], [95, 95]], 'editSpans 与 baseSha..HEAD 提交区间必须取并集，不漏同文件额外提交行段');
 });

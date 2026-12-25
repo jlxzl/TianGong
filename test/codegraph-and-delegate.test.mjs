@@ -469,13 +469,14 @@ test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、�
   const env = createEnv(t, { withGit: true });
   const files = ['src/core.ts', 'src/glue1.ts', 'src/glue2.ts', 'src/glue3.ts'];
   mkdirSync(join(env.workspaceRoot, 'src'), { recursive: true });
+  const bigV2 = (rel) => Array.from({ length: 6 }, (_, i) => `export const v${i} = '${rel}-v2';`).join('\n') + '\n';
   for (const rel of files) {
     writeFileSync(join(env.workspaceRoot, rel), `export const v = '${rel}-v1';\n`, 'utf8');
   }
   execFileSync('git', ['-C', env.workspaceRoot, 'add', '.'], { stdio: 'ignore' });
   execFileSync('git', ['-C', env.workspaceRoot, 'commit', '-q', '-m', 'init'], { stdio: 'ignore' });
   for (const rel of files) {
-    writeFileSync(join(env.workspaceRoot, rel), `export const v = '${rel}-v2';\n`, 'utf8');
+    writeFileSync(join(env.workspaceRoot, rel), bigV2(rel), 'utf8');
   }
 
   // 场景 A：主会话改 1 文件 + [delegate] 改 3 文件 -> 合并 4 文件拦截；随后派盲审漏审 glue1-3 仍拦，补审全 4 文件放行
@@ -485,7 +486,7 @@ test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、�
   env.addConv(convA);
   env.writeTranscript(convA, [
     { type: 'USER_INPUT', step_index: 1, created_at: ts(1) },
-    makeToolTurn(2, 2, [{ name: 'edit_file', args: { Path: 'src/core.ts', Target: 'v1', Replacement: 'v2' } }]),
+    makeToolTurn(2, 2, [{ name: 'edit_file', args: { Path: 'src/core.ts', Target: "export const v = 'src/core.ts-v1';", Replacement: bigV2('src/core.ts').trimEnd() } }]),
     makeToolTurn(3, 5, [{ name: 'invoke_subagent', args: { TypeName: 'self', Role: 'Glue 核验', Prompt: '[delegate]\n写范围: src/glue*.ts\n修改并检查代码改动', Model: 'flash' } }]),
     makeGeneric(4, 6, `Created the following subagent:\n${JSON.stringify({ conversationId: subGlueA }, null, 2)}`),
     { type: 'SYSTEM_MESSAGE', step_index: 5, created_at: ts(15), content: `[Message] timestamp=${ts(15)} sender=${subGlueA} priority=MESSAGE_PRIORITY_HIGH content=完成` },
@@ -499,9 +500,9 @@ test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、�
     entries: [
       { type: 'SYSTEM_MESSAGE', step_index: 0, created_at: ts(6), content: `[Message] sender=${convA} content=[delegate]\n写范围: src/glue*.ts\n改名` },
       makeToolTurn(1, 10, [
-        { name: 'edit_file', args: { Path: 'src/glue1.ts', Target: 'v1', Replacement: 'v2' } },
-        { name: 'edit_file', args: { Path: 'src/glue2.ts', Target: 'v1', Replacement: 'v2' } },
-        { name: 'edit_file', args: { Path: 'src/glue3.ts', Target: 'v1', Replacement: 'v2' } }
+        { name: 'edit_file', args: { Path: 'src/glue1.ts', Target: "export const v = 'src/glue1.ts-v1';", Replacement: bigV2('src/glue1.ts').trimEnd() } },
+        { name: 'edit_file', args: { Path: 'src/glue2.ts', Target: "export const v = 'src/glue2.ts-v1';", Replacement: bigV2('src/glue2.ts').trimEnd() } },
+        { name: 'edit_file', args: { Path: 'src/glue3.ts', Target: "export const v = 'src/glue3.ts-v1';", Replacement: bigV2('src/glue3.ts').trimEnd() } }
       ])
     ]
   });
@@ -511,7 +512,7 @@ test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、�
     spawnStepIndex: 6,
     entries: [
       makeToolTurn(1, 22, [{ name: 'read_file', args: { Path: 'src/core.ts' } }]),
-      makeGeneric(2, 23, makeReadOutput("export const v = 'src/core.ts-v2';\n")),
+      makeGeneric(2, 23, makeReadOutput(bigV2('src/core.ts'))),
       makeToolTurn(3, 25, [{ name: 'send_message', args: { Recipient: convA, Message: 'core.ts 0/0/0' } }]),
       makeGeneric(4, 26, 'Sent message.')
     ]
@@ -520,7 +521,7 @@ test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、�
     conversationId: convA, workspacePaths: [env.workspaceRoot], terminationReason: 'NO_TOOL_CALL', fullyIdle: true, executionNum: 0, lastUserInput: '#skip-verify'
   }, { ...env, now: BASE_NOW });
   assert.equal(stopAMiss.decision, 'continue');
-  assert.match(stopAMiss.reason, /仅有委托不能证明完成/);
+  assert.match(stopAMiss.reason, /独立审查已回报但覆盖不完整/);
   assert.match(stopAMiss.reason, /glue1\.ts/);
 
   // 补审全部 4 文件后放行
@@ -530,7 +531,7 @@ test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、�
     spawnStepIndex: 6,
     entries: [
       makeToolTurn(1, 22, files.map((f) => ({ name: 'read_file', args: { Path: f } }))),
-      ...files.map((f, idx) => makeGeneric(2 + idx, 23, makeReadOutput(`export const v = '${f}-v2';\n`))),
+      ...files.map((f, idx) => makeGeneric(2 + idx, 23, makeReadOutput(bigV2(f)))),
       makeToolTurn(8, 25, [{ name: 'send_message', args: { Recipient: convA, Message: '全部 4 文件 0/0/0' } }]),
       makeGeneric(9, 26, 'Sent message.')
     ]
@@ -547,9 +548,9 @@ test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、�
       { name: 'read_file', args: { Path: 'src/glue1.ts' } },
       { name: 'read_file', args: { Path: 'src/glue2.ts' } }
     ]),
-    makeGeneric(2, 15, makeReadOutput("export const v = 'src/core.ts-v2';\n")),
-    makeGeneric(3, 15, makeReadOutput("export const v = 'src/glue1.ts-v2';\n")),
-    makeGeneric(4, 15, makeReadOutput("export const v = 'src/glue2.ts-v2';\n"))
+    makeGeneric(2, 15, makeReadOutput(bigV2('src/core.ts'))),
+    makeGeneric(3, 15, makeReadOutput(bigV2('src/glue1.ts'))),
+    makeGeneric(4, 15, makeReadOutput(bigV2('src/glue2.ts')))
   ];
   const mutatingCases = [
     {
@@ -577,9 +578,9 @@ test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、�
     env.writeTranscript(cid, [
       { type: 'USER_INPUT', step_index: 1, created_at: ts(1) },
       makeToolTurn(2, 2, [
-        { name: 'edit_file', args: { Path: 'src/core.ts', Target: 'v1', Replacement: 'v2' } },
-        { name: 'edit_file', args: { Path: 'src/glue1.ts', Target: 'v1', Replacement: 'v2' } },
-        { name: 'edit_file', args: { Path: 'src/glue2.ts', Target: 'v1', Replacement: 'v2' } }
+        { name: 'edit_file', args: { Path: 'src/core.ts', Target: 'v1', Replacement: bigV2('src/core.ts').trimEnd() } },
+        { name: 'edit_file', args: { Path: 'src/glue1.ts', Target: 'v1', Replacement: bigV2('src/glue1.ts').trimEnd() } },
+        { name: 'edit_file', args: { Path: 'src/glue2.ts', Target: 'v1', Replacement: bigV2('src/glue2.ts').trimEnd() } }
       ]),
       makeToolTurn(3, 10, [{ name: 'invoke_subagent', args: { TypeName: 'self', Role: 'Mut Reviewer', Prompt: '[readonly]\n请独立盲审本次全部代码改动、权限边界与安全风险', Model: 'flash' } }]),
       makeGeneric(4, 11, `Created the following subagent:\n${JSON.stringify({ conversationId: sid }, null, 2)}`)
@@ -622,9 +623,9 @@ test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、�
     entries: [
       { type: 'SYSTEM_MESSAGE', step_index: 0, created_at: ts(3), content: `[Message] sender=${convCross} content=[delegate]\n写范围: src/*.ts\n第 1 轮` },
       makeToolTurn(1, 110, [
-        { name: 'edit_file', args: { Path: 'src/glue1.ts', Target: 'v1', Replacement: 'v2' } },
-        { name: 'edit_file', args: { Path: 'src/glue2.ts', Target: 'v1', Replacement: 'v2' } },
-        { name: 'edit_file', args: { Path: 'src/glue3.ts', Target: 'v1', Replacement: 'v2' } }
+        { name: 'edit_file', args: { Path: 'src/glue1.ts', Target: 'v1', Replacement: bigV2('src/glue1.ts').trimEnd() } },
+        { name: 'edit_file', args: { Path: 'src/glue2.ts', Target: 'v1', Replacement: bigV2('src/glue2.ts').trimEnd() } },
+        { name: 'edit_file', args: { Path: 'src/glue3.ts', Target: 'v1', Replacement: bigV2('src/glue3.ts').trimEnd() } }
       ])
     ]
   });

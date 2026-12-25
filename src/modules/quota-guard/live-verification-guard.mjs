@@ -24,7 +24,19 @@ import { appendEvent } from '../../core/events.mjs';
 import { unwrapJsonString } from '../../core/insights-contract.mjs';
 import { hasStateKey, markStateKey } from '../../core/state.mjs';
 import { requirePlainPath } from '../../core/secret-scan.mjs';
-import { classifyToolResult, parseBatchCheckReceipts, pendingToolBatch, resultHeader, toolCallKey } from '../../core/tool-result.mjs';
+import {
+  classifyToolResult,
+  commandExitCode,
+  extractBackgroundTaskId,
+  isDefinitiveNoOpWriteFailure,
+  isTimerNotificationBody,
+  parseBatchCheckReceipts,
+  parseExplicitStepIndex,
+  pendingToolBatch,
+  resultHeader,
+  toolCallKey
+} from '../../core/tool-result.mjs';
+import { hostTaskResult, taskBody } from '../../core/verification-tasks.mjs';
 import { hasEscapeHatch } from './helpers.mjs';
 import { inspectSubagentPromptMode } from './blueprint-guard.mjs';
 import {
@@ -1192,11 +1204,14 @@ export function hydrateTruncatedTurnEntries(entries, transcriptPath) {
   const neededSteps = new Set();
   for (let i = startIdx; i < entries.length; i += 1) {
     const e = entries[i];
+    const typeUpper = String(e?.type || '').toUpperCase();
+    if (!Array.isArray(e?.truncated_fields) || !Number.isFinite(Number(e?.step_index))) continue;
     if (
-      String(e?.type || '').toUpperCase() === 'PLANNER_RESPONSE' &&
-      Array.isArray(e.truncated_fields) &&
-      e.truncated_fields.includes('tool_calls') &&
-      Number.isFinite(Number(e.step_index))
+      (typeUpper === 'PLANNER_RESPONSE' && e.truncated_fields.includes('tool_calls')) ||
+      (typeUpper === 'SYSTEM_MESSAGE' && e.truncated_fields.includes('content') && (
+        e.source === 'SYSTEM' ||
+        (typeof e.content === 'string' && (e.content.includes('finished with result:') || /\/task-\d+\b/.test(e.content)))
+      ))
     ) {
       neededSteps.add(Number(e.step_index));
     }
@@ -1664,11 +1679,11 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
 
   const turnEntries = lastUserIdx >= 0 ? list.slice(lastUserIdx + 1) : list;
   let seq = 0;
-  let lastDirectWrite = null;
-  const substantiveFiles = [];
-  const substantiveFileSet = new Set();
+  const directWrites = [];
   const verifications = [];
   const browsers = new Map();
+  const bgCommandsByTaskId = new Map();
+  const memberDir = options.brainConvDir ? join(options.brainConvDir, '.system_generated') : '';
   let batch = pendingToolBatch([]);
 
   const proposalPath = String(options?.proposalPath || '');
@@ -1678,14 +1693,16 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
     if (isProposalPathMatch(path, proposalPath, workspaceRoots)) return;
     if (!isSubstantiveCodePath(path)) return;
     // 写入仍保守地按原请求锚定；截断参数由对应回执补路径，不能因回执晚到改变先后关系。
-    if (!lastDirectWrite || actionSeq > lastDirectWrite.seq) {
-      lastDirectWrite = { stepIndex: call.stepIndex, tsMs: call.tsMs, seq: actionSeq, call };
-    }
-    const base = basename(redactCredentialText(path).replace(/\\/g, '/'));
-    if (base && !substantiveFileSet.has(base)) {
-      substantiveFileSet.add(base);
-      if (substantiveFiles.length < 5) substantiveFiles.push(base);
-    }
+    const rec = {
+      stepIndex: call.stepIndex,
+      tsMs: call.tsMs,
+      seq: actionSeq,
+      call,
+      base: basename(redactCredentialText(path).replace(/\\/g, '/')),
+      failed: false
+    };
+    directWrites.push(rec);
+    if (Array.isArray(call.writeRecords)) call.writeRecords.push(rec);
   }
 
   for (let i = 0; i < turnEntries.length; i += 1) {
@@ -1699,26 +1716,82 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
       batch.discardUnnumbered();
       browsers.clear();
     }
-    if (typeUpper === 'SYSTEM_MESSAGE' && browsers.size) {
-      const message = hostMessage(entry);
-      if (!message) continue;
-      if (message.sender === 'system') {
-        const id = /^\[BROWSER_HOST_FACTS subagent=([\w-]+)\]/.exec(message.body)?.[1];
-        const task = browsers.get(id);
-        if (task) {
-          task.facts = message;
-          task.completed = false;
+    if (typeUpper === 'SYSTEM_MESSAGE') {
+      if (bgCommandsByTaskId.size > 0 && memberDir) {
+        const doneTask = hostTaskResult(entry, memberDir, bgCommandsByTaskId);
+        if (doneTask) {
+          const tracked = bgCommandsByTaskId.get(doneTask.task_id);
+          if (tracked) {
+            const bodyText = taskBody(resultHeader(doneTask.content).body);
+            const passed = doneTask.exit_code === 0 &&
+              !(tracked.check?.kind === 'live' && /^HTTP\/\d(?:\.\d)?[ \t]+[45]\d\d\b/im.test(bodyText));
+            if (passed && tracked.check) {
+              verifications.push({
+                ...tracked.check,
+                stepIndex: tracked.call.stepIndex,
+                tsMs: tracked.call.tsMs,
+                call: tracked.call
+              });
+            }
+            bgCommandsByTaskId.delete(doneTask.task_id);
+          }
+          continue;
         }
-      } else {
-        const task = browsers.get(message.sender);
-        if (!task?.facts || message.at < task.facts.at) continue;
-        task.completed = /^COMPLETED \/ TASK_COMPLETED(?:\s|$)/.test(message.body);
+      }
+      if (browsers.size) {
+        const message = hostMessage(entry);
+        if (!message) continue;
+        if (message.sender === 'system') {
+          const id = /^\[BROWSER_HOST_FACTS subagent=([\w-]+)\]/.exec(message.body)?.[1];
+          const task = browsers.get(id);
+          if (task) {
+            task.facts = message;
+            task.completed = false;
+          }
+        } else {
+          const task = browsers.get(message.sender);
+          if (!task?.facts || message.at < task.facts.at) continue;
+          task.completed = /^COMPLETED \/ TASK_COMPLETED(?:\s|$)/.test(message.body);
+        }
+      }
+      continue;
+    }
+    if (typeUpper === 'SYSTEM_NOTIFICATION' || typeUpper === 'TASK_COMPLETION') {
+      if (bgCommandsByTaskId.size > 0) {
+        const rawBody = String(entry.content || '').trim();
+        const header = resultHeader(entry.content);
+        if (!isTimerNotificationBody(rawBody) && !isTimerNotificationBody(header.body)) {
+          const tid = String(entry.task_id ?? entry.taskId ?? (extractBackgroundTaskId(rawBody) || extractBackgroundTaskId(header.body))).trim();
+          const tracked = tid ? bgCommandsByTaskId.get(tid) : null;
+          if (tracked) {
+            const sourceOk = !entry.source || entry.source === 'SYSTEM';
+            const timeOk = !tsMs || !tracked.at || tsMs >= tracked.at;
+            const isTruncated = Boolean(entry.truncated_fields?.includes('content') || header.truncated);
+            const cls = classifyToolResult(entry, { command: true });
+            const explicitCode = entry.exit_code ?? entry.exitCode ?? commandExitCode(header.body);
+            const passed = sourceOk && timeOk && !isTruncated && cls === 'completed' && explicitCode === 0 &&
+              !(tracked.check?.kind === 'live' && /^HTTP\/\d(?:\.\d)?[ \t]+[45]\d\d\b/im.test(header.body));
+            if (passed && tracked.check) {
+              verifications.push({
+                ...tracked.check,
+                stepIndex: tracked.call.stepIndex,
+                tsMs: tracked.call.tsMs,
+                call: tracked.call
+              });
+            }
+            if (cls !== 'started' && cls !== 'request') bgCommandsByTaskId.delete(tid);
+          }
+        }
       }
       continue;
     }
     if (typeUpper === 'GENERIC') {
       const call = batch.take(entry);
       if (!call || (tsMs && tsMs < call.tsMs)) continue;
+      if (call.writeMeta && isDefinitiveNoOpWriteFailure(entry, call.writeMeta)) {
+        for (const w of call.writeRecords) w.failed = true;
+        continue;
+      }
       if (call.browser) {
         const id = dispatchedBrowserId(call, entry);
         if (id) browsers.set(id, { call });
@@ -1730,23 +1803,66 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
       if (call.truncatedSeq) {
         for (const path of extractAppliedEditPathsFromGeneric(entry.content)) recordWrite(path, call, call.truncatedSeq);
       }
-      if (!call.check || classifyToolResult(entry, { command: call.command }) !== 'completed') continue;
+      const resultCls = classifyToolResult(entry, { command: call.command });
+      if (call.command && resultCls === 'started' && call.check) {
+        const header = resultHeader(entry.content);
+        const tid = String(entry.task_id ?? entry.taskId ?? extractBackgroundTaskId(header.body)).trim();
+        if (tid) {
+          const explicitStep = parseExplicitStepIndex(entry.step_index);
+          const taskStepMatch = /\/task-(\d+)$/.exec(tid);
+          const taskStep = explicitStep !== null
+            ? explicitStep
+            : (taskStepMatch ? Number(taskStepMatch[1]) : call.stepIndex);
+          bgCommandsByTaskId.set(tid, {
+            check: call.check,
+            call,
+            step: taskStep,
+            at: call.tsMs
+          });
+        }
+        continue;
+      }
+      if (!call.check || resultCls !== 'completed') continue;
       if (!call.command && !hasObservationEvidence(entry)) continue;
       // curl 等客户端默认也会为 HTTP 错误响应返回零退出码。
       if (call.command && call.check.kind === 'live' && /^HTTP\/\d(?:\.\d)?[ \t]+[45]\d\d\b/im.test(entry.content)) continue;
       verifications.push({ ...call.check, stepIndex: call.stepIndex, tsMs: call.tsMs, call });
       continue;
     }
-    if (typeUpper !== 'PLANNER_RESPONSE' || !entry.tool_calls?.length || !Array.isArray(entry.tool_calls)) continue;
+    if (typeUpper !== 'PLANNER_RESPONSE') continue;
+    if (!entry.tool_calls?.length || !Array.isArray(entry.tool_calls)) {
+      batch = pendingToolBatch([]);
+      continue;
+    }
 
     // 每个工具占一个回执槽位，包括无关工具和无法解析的请求，避免无编号结果顺移。
+    const hasActiveDirectWrite = directWrites.some((w) => !w.failed);
     batch = pendingToolBatch(entry.tool_calls.map(tc => {
-      const call = { callKey: toolCallKey(tc?.id ?? tc?.tool_call_id ?? tc?.toolCallId), turnIndex: i, stepIndex, tsMs };
+      const call = { callKey: toolCallKey(tc?.id ?? tc?.tool_call_id ?? tc?.toolCallId), turnIndex: i, stepIndex, tsMs, writeMeta: null, writeRecords: [] };
       if (!tc?.name) return call;
-      if (options.brainConvDir && (lastDirectWrite || options.swarmWriteSummary)) {
+      if (options.brainConvDir && (hasActiveDirectWrite || options.swarmWriteSummary)) {
         browserDispatch(tc, call);
       }
-      const actions = extractActionsFromToolCall(tc.name, tc.args ?? tc.arguments ?? tc.input);
+      const rawArgs = tc.args ?? tc.arguments ?? tc.input;
+      let lowerTool = String(tc.name).trim().toLowerCase();
+      let parsedArgs = parseToolArgsObject(rawArgs);
+      if (lowerTool === 'call_mcp_tool') {
+        const innerTool = unwrapString(parsedArgs.ToolName ?? parsedArgs.toolName).trim().toLowerCase();
+        if (/^(?:fast_)?apply_edits$/i.test(innerTool)) {
+          parsedArgs = parseToolArgsObject(parsedArgs.Arguments ?? parsedArgs.arguments);
+          lowerTool = 'fast_apply_edits';
+        }
+      }
+      if (DIRECT_WRITE_TOOLS.has(lowerTool)) {
+        call.writeMeta = { isBatchEdit: false, bestEffort: false, hasVerify: false };
+      } else if (BATCH_EDIT_TOOLS.has(lowerTool) && !unwrapBool(parsedArgs.dryRun)) {
+        call.writeMeta = {
+          isBatchEdit: true,
+          bestEffort: unwrapBool(parsedArgs.bestEffort),
+          hasVerify: Boolean(unwrapString(parsedArgs.verify).trim())
+        };
+      }
+      const actions = extractActionsFromToolCall(tc.name, rawArgs);
       for (const act of actions) {
         seq += 1;
         if (act.type === 'truncated_batch_edit') call.truncatedSeq = seq;
@@ -1763,6 +1879,20 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
       }
       return call;
     }));
+  }
+
+  let lastDirectWrite = null;
+  const substantiveFiles = [];
+  const substantiveFileSet = new Set();
+  for (const w of directWrites) {
+    if (w.failed) continue;
+    if (!lastDirectWrite || w.seq > lastDirectWrite.seq) {
+      lastDirectWrite = w;
+    }
+    if (w.base && !substantiveFileSet.has(w.base)) {
+      substantiveFileSet.add(w.base);
+      if (substantiveFiles.length < 5) substantiveFiles.push(w.base);
+    }
   }
 
   const swarmSummary = options?.swarmWriteSummary?.hasSubstantiveWrite

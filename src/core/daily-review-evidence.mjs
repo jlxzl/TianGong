@@ -10,7 +10,7 @@
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { unwrapJsonString } from './insights-contract.mjs';
 
 const PARTIAL_READ_RE = /^Partial read \(lines (\d+)-(\d+) of (\d+)\)\. Showing bytes (\d+)-(\d+) of (\d+) in this line range(?:\.|, truncated at the \d+-byte limit\. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset=(\d+)\.)\r?\n/;
@@ -30,8 +30,66 @@ const GIT_TIMEOUT_MS = 5000;
 const GIT_MAX_BUFFER = 16 * 1024 * 1024;
 const GIT_BATCH_PATHS = 50;
 const MAX_DISK_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_REPO_ROOT_CACHE = 256;
+const REPO_ROOT_CACHE_TTL_MS = 30_000;
 
 const normKey = (p) => (process.platform === 'win32' ? String(p || '').toLowerCase() : String(p || ''));
+const repoRootCache = new Map(); // cacheKey -> { root, at }
+
+export function absPathKey(rawPath, fallbackRoot = '') {
+  const s = String(rawPath || '').trim().replace(/^['"]|['"]$/g, '');
+  if (!s) return '';
+  try {
+    const abs = isAbsolute(s) || /^[A-Za-z]:[\\/]/.test(s)
+      ? resolve(s)
+      : resolve(fallbackRoot || '.', s);
+    return normKey(abs.replace(/\\/g, '/'));
+  } catch {
+    return normKey(s.replace(/\\/g, '/'));
+  }
+}
+
+/**
+ * 查找任意文件路径所属的实际 Git 仓库根目录（带 30s TTL 轻量目录缓存，支持跨仓核验；非 Git 目录返回空字符串）
+ */
+export function resolveGitRepoRoot(rawPath) {
+  const s = String(rawPath || '').trim().replace(/^['"]|['"]$/g, '');
+  if (!s) return '';
+  let probeDir = '';
+  try {
+    const abs = resolve(s);
+    if (existsSync(abs)) {
+      probeDir = statSync(abs).isDirectory() ? abs : dirname(abs);
+    } else {
+      let cur = dirname(abs);
+      for (let i = 0; i < 16; i += 1) {
+        if (existsSync(cur)) {
+          probeDir = cur;
+          break;
+        }
+        const parent = dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+      }
+    }
+  } catch {
+    return '';
+  }
+  if (!probeDir) return '';
+
+  const cacheKey = normKey(probeDir.replace(/\\/g, '/'));
+  const now = Date.now();
+  const cached = repoRootCache.get(cacheKey);
+  if (cached && now - cached.at < REPO_ROOT_CACHE_TTL_MS) return cached.root;
+
+  const res = runGitSafe(probeDir, ['rev-parse', '--show-toplevel']);
+  const root = res.ok && res.stdout.trim() ? resolve(res.stdout.trim()) : '';
+  if (repoRootCache.size >= MAX_REPO_ROOT_CACHE) {
+    repoRootCache.clear();
+  }
+  repoRootCache.set(cacheKey, { root, at: now });
+  return root;
+}
 
 function splitLinesLf(text) {
   return String(text || '').replace(/\r\n/g, '\n').split('\n');
@@ -284,22 +342,64 @@ export function isSafeWorkingTreeDiffPattern(pattern) {
 }
 
 /**
- * 校验 run_command 中的 git diff 命令是否严格作用于当前 workspaceRoot（禁止经 cwd 或 -C 指向跨仓或子目录伪造 diff）。
+ * 严格白名单校验针对当前已提交 HEAD 的 `git show <HEAD|headSha> -- <path>` 查询模式：
+ * - 仅用于工作区已干净（改动已随 HEAD 提交）的补证场景，绝不采信任意历史提交或未提交脏树；
+ * - 拒绝 --stat/--name-only/-S/-G/-L/-R/--no-patch 等一切过滤/截断选项。
  */
-export function validateWorkingTreeGitDiffCommand(commandText, cwd, workspaceRoot) {
-  if (!workspaceRoot || typeof commandText !== 'string') return false;
+export function isSafeCommittedHeadShowPattern(pattern, expectedHeadSha) {
+  const text = String(pattern || '').trim();
+  const fullSha = String(expectedHeadSha || '').trim().toLowerCase();
+  if (!text || !/^[a-f0-9]{7,64}$/.test(fullSha) || SHELL_META_RE.test(text)) return false;
+  const tokens = tokenizeSimpleArgs(text);
+  if (!tokens || tokens[0] !== 'show') return false;
+
+  const refs = [];
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (tok === '--') break;
+    if (tok.startsWith('-')) {
+      if (SAFE_DIFF_BOOL_FLAGS.has(tok)) continue;
+      if (tok === '-U' || tok === '--unified') {
+        const next = tokens[i + 1];
+        if (!next || !/^\d+$/.test(next)) return false;
+        i += 1;
+        continue;
+      }
+      if (/^(?:-U\d+|--unified=\d+)$/.test(tok)) continue;
+      if (tok === '--format=' || tok === '--pretty=' || /^--(?:format|pretty)=(?:oneline|short|medium|full|fuller|raw|email)?$/i.test(tok)) {
+        continue;
+      }
+      return false;
+    }
+    refs.push(tok);
+  }
+  if (refs.length === 0) return true;
+  if (refs.length !== 1) return false;
+  const ref = refs[0];
+  if (ref === 'HEAD') return true;
+  const lowerRef = ref.toLowerCase();
+  return /^[a-f0-9]{7,64}$/.test(lowerRef) && fullSha.startsWith(lowerRef);
+}
+
+/**
+ * 校验 run_command 中的 `git show <HEAD|headSha> -- <path>` 命令是否严格作用于目标 repoRoot 的当前 HEAD。
+ */
+export function validateCommittedHeadShowCommand(commandText, cwd, repoRoot, expectedHeadSha, { requireExplicitRoot = false } = {}) {
+  if (!repoRoot || !expectedHeadSha || typeof commandText !== 'string') return false;
   const text = commandText.trim();
   if (!text || SHELL_META_RE.test(text)) return false;
   const tokens = tokenizeSimpleArgs(text);
   if (!tokens || tokens.length < 2 || tokens[0] !== 'git') return false;
 
-  const absRoot = resolve(workspaceRoot);
+  const absRoot = resolve(repoRoot);
   let effectiveDir = absRoot;
+  let explicitRootBound = false;
   if (cwd) {
     try {
       const absCwd = resolve(absRoot, cwd);
       if (relative(absRoot, absCwd)) return false;
       effectiveDir = absCwd;
+      explicitRootBound = true;
     } catch {
       return false;
     }
@@ -315,11 +415,63 @@ export function validateWorkingTreeGitDiffCommand(commandText, cwd, workspaceRoo
     try {
       const targetDir = resolve(effectiveDir, dirArg);
       if (relative(absRoot, targetDir)) return false;
+      explicitRootBound = true;
     } catch {
       return false;
     }
     idx += 2;
   }
+  if (requireExplicitRoot && !explicitRootBound) return false;
+
+  if (tokens[idx] !== 'show') return false;
+  const showPattern = tokens
+    .slice(idx)
+    .map((t) => (/\s/.test(t) ? `"${t}"` : t))
+    .join(' ');
+  return isSafeCommittedHeadShowPattern(showPattern, expectedHeadSha);
+}
+
+/**
+ * 校验 run_command 中的 git diff 命令是否严格作用于当前 workspaceRoot（禁止经 cwd 或 -C 指向跨仓或子目录伪造 diff）。
+ */
+export function validateWorkingTreeGitDiffCommand(commandText, cwd, workspaceRoot, { requireExplicitRoot = false } = {}) {
+  if (!workspaceRoot || typeof commandText !== 'string') return false;
+  const text = commandText.trim();
+  if (!text || SHELL_META_RE.test(text)) return false;
+  const tokens = tokenizeSimpleArgs(text);
+  if (!tokens || tokens.length < 2 || tokens[0] !== 'git') return false;
+
+  const absRoot = resolve(workspaceRoot);
+  let effectiveDir = absRoot;
+  let explicitRootBound = false;
+  if (cwd) {
+    try {
+      const absCwd = resolve(absRoot, cwd);
+      if (relative(absRoot, absCwd)) return false;
+      effectiveDir = absCwd;
+      explicitRootBound = true;
+    } catch {
+      return false;
+    }
+  }
+
+  let idx = 1;
+  let sawDashC = false;
+  while (idx < tokens.length && tokens[idx] === '-C') {
+    if (sawDashC) return false;
+    sawDashC = true;
+    const dirArg = tokens[idx + 1];
+    if (!dirArg) return false;
+    try {
+      const targetDir = resolve(effectiveDir, dirArg);
+      if (relative(absRoot, targetDir)) return false;
+      explicitRootBound = true;
+    } catch {
+      return false;
+    }
+    idx += 2;
+  }
+  if (requireExplicitRoot && !explicitRootBound) return false;
 
   if (tokens[idx] !== 'diff') return false;
   const diffPattern = tokens
@@ -424,7 +576,7 @@ export function parseUnifiedDiffHunks(diffText, workspaceRoot, localFn) {
  * 从 mcp_agy-fast_fast_batch_search 回执中提取受校验的 git diff 证据。
  * 仅采信 args.queries[idx-1] 确为合法工作树 git diff 查询的分节，且逐 hunk 核对完整性。
  */
-export function extractBatchSearchDiffEvidence(args, body, workspaceRoot, localFn) {
+export function extractBatchSearchDiffEvidence(args, body, workspaceRoot, localFn, { requireExplicitRoot = false } = {}) {
   const empty = { hunksByFile: new Map(), deletedFiles: new Set() };
   if (!workspaceRoot || typeof body !== 'string' || !body) return empty;
 
@@ -433,11 +585,13 @@ export function extractBatchSearchDiffEvidence(args, body, workspaceRoot, localF
 
   const absRoot = resolve(workspaceRoot);
   const rawCwd = String(unwrapJsonString(args?.cwd ?? '') || '').trim();
+  let explicitCwdMatch = false;
   if (rawCwd) {
     try {
       const absCwd = resolve(absRoot, rawCwd);
       // 严禁指向跨仓或子目录（防止嵌套 git 仓库或 diff.relative 错位归算）
       if (relative(absRoot, absCwd)) return empty;
+      explicitCwdMatch = true;
     } catch {
       return empty;
     }
@@ -448,6 +602,7 @@ export function extractBatchSearchDiffEvidence(args, body, workspaceRoot, localF
 
   const hunksByFile = new Map();
   const deletedFiles = new Set();
+  const seenQueryNums = new Set();
 
   for (let idx = 0; idx < sectionHeaders.length; idx += 1) {
     const match = sectionHeaders[idx];
@@ -455,6 +610,8 @@ export function extractBatchSearchDiffEvidence(args, body, workspaceRoot, localF
     const kind = String(match[2] || '').trim().toLowerCase();
     const headerPattern = String(match[3] || '').trim();
     if (kind !== 'git' || !Number.isInteger(queryNum) || queryNum < 1 || queryNum > queries.length) continue;
+    if (seenQueryNums.has(queryNum)) continue;
+    seenQueryNums.add(queryNum);
 
     const spec = queries[queryNum - 1];
     if (!spec || typeof spec !== 'object') continue;
@@ -463,10 +620,12 @@ export function extractBatchSearchDiffEvidence(args, body, workspaceRoot, localF
     const specPath = String(unwrapJsonString(spec.path ?? '') || '').trim();
     if (specType !== 'git' || !specPattern) continue;
     // 校验单条查询的 path：agy-fast 会把 path 作为 git -C 目标，必须严格等于当前工作区根
+    let explicitPathMatch = false;
     if (specPath) {
       try {
         const absSpecPath = resolve(absRoot, specPath);
         if (relative(absRoot, absSpecPath)) continue;
+        explicitPathMatch = true;
       } catch {
         continue;
       }
@@ -474,6 +633,7 @@ export function extractBatchSearchDiffEvidence(args, body, workspaceRoot, localF
     } else if (headerPattern !== specPattern) {
       continue;
     }
+    if (requireExplicitRoot && !explicitCwdMatch && !explicitPathMatch) continue;
     if (!isSafeWorkingTreeDiffPattern(specPattern)) continue;
 
     const startOffset = match.index + match[0].length;
@@ -486,6 +646,92 @@ export function extractBatchSearchDiffEvidence(args, body, workspaceRoot, localF
     }
 
     const parsed = parseUnifiedDiffHunks(sectionBody, workspaceRoot, localFn);
+    for (const [k, ranges] of parsed.hunksByFile) {
+      if (!hunksByFile.has(k)) hunksByFile.set(k, []);
+      hunksByFile.get(k).push(...ranges);
+    }
+    for (const del of parsed.deletedFiles) {
+      deletedFiles.add(del);
+    }
+  }
+
+  for (const [k, list] of hunksByFile) {
+    hunksByFile.set(k, mergeLineRanges(list));
+  }
+  return { hunksByFile, deletedFiles };
+}
+
+/**
+ * 从 fast_batch_search(type="git") 回执中提取针对当前 HEAD 提交的 `show <HEAD|headSha>` hunk 证据。
+ * 仅在目标文件工作区已干净（已提交）时由调用方按 expectedHeadSha 启用，绝不替代脏树 diff。
+ */
+export function extractBatchSearchHeadShowEvidence(args, body, repoRoot, localFn, expectedHeadSha, { requireExplicitRoot = false } = {}) {
+  const empty = { hunksByFile: new Map(), deletedFiles: new Set() };
+  if (!repoRoot || !expectedHeadSha || typeof body !== 'string' || !body) return empty;
+
+  const queries = unwrapJsonString(args?.queries);
+  if (!Array.isArray(queries) || queries.length === 0) return empty;
+
+  const absRoot = resolve(repoRoot);
+  const rawCwd = String(unwrapJsonString(args?.cwd ?? '') || '').trim();
+  let explicitCwdMatch = false;
+  if (rawCwd) {
+    try {
+      const absCwd = resolve(absRoot, rawCwd);
+      if (relative(absRoot, absCwd)) return empty;
+      explicitCwdMatch = true;
+    } catch {
+      return empty;
+    }
+  }
+
+  const sectionHeaders = [...body.matchAll(/^## Query (\d+) \[([^\]]+)\] ([^\r\n]+)$/gm)];
+  if (!sectionHeaders.length) return empty;
+
+  const hunksByFile = new Map();
+  const deletedFiles = new Set();
+  const seenQueryNums = new Set();
+
+  for (let idx = 0; idx < sectionHeaders.length; idx += 1) {
+    const match = sectionHeaders[idx];
+    const queryNum = Number(match[1]);
+    const kind = String(match[2] || '').trim().toLowerCase();
+    const headerPattern = String(match[3] || '').trim();
+    if (kind !== 'git' || !Number.isInteger(queryNum) || queryNum < 1 || queryNum > queries.length) continue;
+    if (seenQueryNums.has(queryNum)) continue;
+    seenQueryNums.add(queryNum);
+
+    const spec = queries[queryNum - 1];
+    if (!spec || typeof spec !== 'object') continue;
+    const specType = String(unwrapJsonString(spec.type ?? '') || '').trim().toLowerCase();
+    const specPattern = String(unwrapJsonString(spec.pattern ?? '') || '').trim();
+    const specPath = String(unwrapJsonString(spec.path ?? '') || '').trim();
+    if (specType !== 'git' || !specPattern) continue;
+    let explicitPathMatch = false;
+    if (specPath) {
+      try {
+        const absSpecPath = resolve(absRoot, specPath);
+        if (relative(absRoot, absSpecPath)) continue;
+        explicitPathMatch = true;
+      } catch {
+        continue;
+      }
+      if (headerPattern !== specPattern && !headerPattern.startsWith(`${specPattern} (`)) continue;
+    } else if (headerPattern !== specPattern) {
+      continue;
+    }
+    if (requireExplicitRoot && !explicitCwdMatch && !explicitPathMatch) continue;
+    if (!isSafeCommittedHeadShowPattern(specPattern, expectedHeadSha)) continue;
+
+    const startOffset = match.index + match[0].length;
+    const endOffset = idx + 1 < sectionHeaders.length ? sectionHeaders[idx + 1].index : body.length;
+    let sectionBody = body.slice(startOffset, endOffset);
+    const truncIdx = sectionBody.search(/\r?\n\.\.\. \[truncated\b|\r?\nFull output saved:/);
+    if (truncIdx >= 0) {
+      sectionBody = sectionBody.slice(0, truncIdx);
+    }
+
+    const parsed = parseUnifiedDiffHunks(sectionBody, repoRoot, localFn);
     for (const [k, ranges] of parsed.hunksByFile) {
       if (!hunksByFile.has(k)) hunksByFile.set(k, []);
       hunksByFile.get(k).push(...ranges);
@@ -519,8 +765,10 @@ function runGitSafe(workspaceRoot, gitArgs) {
 
 function readDiskFileSafe(workspaceRoot, relPath) {
   try {
-    const abs = join(workspaceRoot, relPath);
-    if (!existsSync(abs)) return null;
+    const abs = (isAbsolute(relPath) || /^[A-Za-z]:[\\/]/.test(relPath))
+      ? resolve(relPath)
+      : (workspaceRoot ? join(workspaceRoot, relPath) : '');
+    if (!abs || !existsSync(abs)) return null;
     const st = statSync(abs);
     if (!st.isFile() || st.size > MAX_DISK_FILE_BYTES) return null;
     return readFileSync(abs, 'utf8');
@@ -531,22 +779,45 @@ function readDiskFileSafe(workspaceRoot, relPath) {
 
 /**
  * 定向批量查询工作区 git status 与 git diff --unified=0 HEAD，绝不全局扫描 -uall。
- * 返回 Map<normKey, { mode: 'hunks'|'full_file'|'deleted', hunks?: [number, number][], diskTotalLines?: number }>
+ * 当文件工作区已干净（例如本轮刚提交）且存在可锚定 editSpans 或本轮新建 HEAD 提交时，
+ * 优先精准还原真实变更行段（hunks），不再无脑退回通读数千行整文件。
+ * 返回 Map<normKey, { mode: 'hunks'|'full_file'|'deleted', hunks?: [number, number][], diskTotalLines?: number, cleanCommitted?: boolean, headSha?: string }>
  */
-export function inspectWorkspaceDiffTargets(workspaceRoot, relPaths, localFn) {
+export function inspectWorkspaceDiffTargets(workspaceRoot, relPaths, localFn, options = {}) {
   const targets = new Map();
   if (!workspaceRoot || !Array.isArray(relPaths) || relPaths.length === 0) {
-    return { isGitRepo: false, targets };
+    return { isGitRepo: false, targets, headSha: '' };
   }
+
+  const writesByKey = options?.writesByKey instanceof Map ? options.writesByKey : null;
+  const turnStartedAt = Number(options?.turnStartedAt || 0);
+
+  const tryAnchorFromEditSpans = (k, diskText) => {
+    if (!writesByKey || typeof diskText !== 'string') return null;
+    const fw = writesByKey.get(k);
+    if (!Array.isArray(fw) || fw.length === 0) return null;
+    const located = locatePostReviewEditSpans(diskText, fw);
+    if (!located.ok || !located.requiredRanges.length) return null;
+    return located.requiredRanges;
+  };
 
   const headCheck = runGitSafe(workspaceRoot, ['rev-parse', '--verify', 'HEAD']);
   if (!headCheck.ok) {
     for (const p of relPaths) {
-      targets.set(normKey(p), { mode: 'full_file', path: p });
+      const k = normKey(p);
+      const diskText = readDiskFileSafe(workspaceRoot, p);
+      const diskTotalLines = diskText !== null ? countFileLines(diskText) : 0;
+      const anchored = tryAnchorFromEditSpans(k, diskText);
+      if (anchored && diskTotalLines > 0) {
+        targets.set(k, { mode: 'hunks', path: p, hunks: anchored, diskTotalLines, fromEditSpans: true });
+      } else {
+        targets.set(k, { mode: 'full_file', path: p, diskTotalLines });
+      }
     }
-    return { isGitRepo: false, targets };
+    return { isGitRepo: false, targets, headSha: '' };
   }
 
+  const headSha = headCheck.stdout.trim();
   const uniquePaths = [];
   const seen = new Set();
   for (const p of relPaths) {
@@ -556,16 +827,21 @@ export function inspectWorkspaceDiffTargets(workspaceRoot, relPaths, localFn) {
     uniquePaths.push(p);
   }
 
-  // 分批定向 status（禁止全局 -uall），精确区分未跟踪/新增/删除/已跟踪修改
+  // 分批定向 status（禁止全局 -uall），精确区分未跟踪/新增/删除/已跟踪修改；任一查询异常必须 Fail-Closed
   const untrackedOrAdded = new Set();
   const deletedSet = new Set();
   const hunksByFile = new Map();
+  const gitFailedKeys = new Set();
 
   for (let offset = 0; offset < uniquePaths.length; offset += GIT_BATCH_PATHS) {
     const chunk = uniquePaths.slice(offset, offset + GIT_BATCH_PATHS);
 
     const statusRes = runGitSafe(workspaceRoot, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--', ...chunk]);
-    if (statusRes.ok && statusRes.stdout) {
+    if (!statusRes.ok) {
+      for (const p of chunk) gitFailedKeys.add(normKey(p));
+      continue;
+    }
+    if (statusRes.stdout) {
       const records = statusRes.stdout.split('\0');
       for (let r = 0; r < records.length; r += 1) {
         const rec = records[r];
@@ -589,7 +865,11 @@ export function inspectWorkspaceDiffTargets(workspaceRoot, relPaths, localFn) {
     const diffRes = runGitSafe(workspaceRoot, [
       'diff', '--unified=0', '--no-ext-diff', '--no-textconv', '--no-renames', 'HEAD', '--', ...chunk
     ]);
-    if (diffRes.ok && diffRes.stdout) {
+    if (!diffRes.ok) {
+      for (const p of chunk) gitFailedKeys.add(normKey(p));
+      continue;
+    }
+    if (diffRes.stdout) {
       const parsed = parseUnifiedDiffHunks(diffRes.stdout, workspaceRoot, localFn);
       for (const [k, ranges] of parsed.hunksByFile) {
         if (!hunksByFile.has(k)) hunksByFile.set(k, []);
@@ -601,10 +881,78 @@ export function inspectWorkspaceDiffTargets(workspaceRoot, relPaths, localFn) {
     }
   }
 
+  // 对工作区已干净（无 git diff HEAD）但本轮确有写入的已跟踪文件，仅在有明确 turnStartedAt 时惰性探测本轮提交范围
+  const cleanCandidates = [];
+  for (const p of uniquePaths) {
+    const k = normKey(p);
+    if (gitFailedKeys.has(k) || untrackedOrAdded.has(k) || deletedSet.has(k)) continue;
+    const rawHunks = hunksByFile.get(k);
+    if (!rawHunks || rawHunks.length === 0) {
+      cleanCandidates.push(p);
+    }
+  }
+
+  let turnCommittedHunks = null;
+  let singleTurnCommitHeadSha = '';
+  let turnCommitsExceeded = false;
+  const MAX_TURN_COMMITS = 100;
+  if (cleanCandidates.length > 0 && headSha && turnStartedAt > 0) {
+    // 沿 --first-parent 主干扫描最多 101 条；全扫定位最老窗内提交以抵御局部时钟偏移；触达 101 条上限则标记超限并按 Fail-Closed 退化为 full_file
+    const logRes = runGitSafe(workspaceRoot, ['log', '--first-parent', '--format=%H\t%ct', '-n', String(MAX_TURN_COMMITS + 1), 'HEAD']);
+    if (logRes.ok && logRes.stdout.trim()) {
+      const cutoffMs = turnStartedAt - 10_000;
+      const parsedCommits = [];
+      let lastInWindowIdx = -1;
+      for (const line of logRes.stdout.trim().split(/\r?\n/)) {
+        const [sha, secStr] = line.split('\t');
+        const sec = Number(secStr);
+        if (!sha || !Number.isFinite(sec)) continue;
+        parsedCommits.push(sha.trim());
+        if (sec * 1000 >= cutoffMs) {
+          lastInWindowIdx = parsedCommits.length - 1;
+        }
+      }
+      if (lastInWindowIdx >= MAX_TURN_COMMITS) {
+        turnCommitsExceeded = true;
+      } else if (lastInWindowIdx >= 0) {
+        const turnCommits = parsedCommits.slice(0, lastInWindowIdx + 1);
+        const oldestSha = turnCommits[turnCommits.length - 1];
+        const parentRes = runGitSafe(workspaceRoot, ['rev-parse', '--verify', `${oldestSha}^`]);
+        if (parentRes.ok && parentRes.stdout.trim()) {
+          const baseSha = parentRes.stdout.trim();
+          turnCommittedHunks = new Map();
+          if (turnCommits.length === 1) {
+            singleTurnCommitHeadSha = headSha;
+          }
+          for (let offset = 0; offset < cleanCandidates.length; offset += GIT_BATCH_PATHS) {
+            const chunk = cleanCandidates.slice(offset, offset + GIT_BATCH_PATHS);
+            const rangeDiffRes = runGitSafe(workspaceRoot, [
+              'diff', '--unified=0', '--no-ext-diff', '--no-textconv', '--no-renames', baseSha, 'HEAD', '--', ...chunk
+            ]);
+            if (rangeDiffRes.ok && rangeDiffRes.stdout) {
+              const parsed = parseUnifiedDiffHunks(rangeDiffRes.stdout, workspaceRoot, localFn);
+              for (const [k, ranges] of parsed.hunksByFile) {
+                if (!turnCommittedHunks.has(k)) turnCommittedHunks.set(k, []);
+                turnCommittedHunks.get(k).push(...ranges);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   for (const p of uniquePaths) {
     const k = normKey(p);
     const abs = join(workspaceRoot, p);
     const onDisk = existsSync(abs);
+
+    if (gitFailedKeys.has(k)) {
+      const diskText = onDisk ? readDiskFileSafe(workspaceRoot, p) : null;
+      const diskTotalLines = diskText !== null ? countFileLines(diskText) : 0;
+      targets.set(k, { mode: 'full_file', path: p, isNewFile: false, diskTotalLines });
+      continue;
+    }
 
     if (!onDisk && deletedSet.has(k)) {
       targets.set(k, { mode: 'deleted', path: p });
@@ -626,13 +974,63 @@ export function inspectWorkspaceDiffTargets(workspaceRoot, relPaths, localFn) {
         Math.max(1, Math.min(diskTotalLines, e))
       ]);
       targets.set(k, { mode: 'hunks', path: p, hunks: mergeLineRanges(clamped), diskTotalLines });
-    } else {
-      // 无 git diff（例如已提前提交或非工作树差异）时 Fail-Closed 退回整文件覆盖
-      targets.set(k, { mode: 'full_file', path: p, isNewFile: false, diskTotalLines });
+      continue;
     }
+
+    // 工作区已干净（例如本轮改动刚被 commit）：若提交数触达上限直接 Fail-Closed 退化为 full_file；否则合并 baseSha..HEAD 与 editSpans 并集防止同文件混改漏行
+    if (!turnCommitsExceeded && diskTotalLines > 0) {
+      const committedRaw = turnCommittedHunks ? mergeLineRanges(turnCommittedHunks.get(k) || []) : [];
+      const clampedCommitted = committedRaw.map(([s, e]) => [
+        Math.max(1, Math.min(diskTotalLines, s)),
+        Math.max(1, Math.min(diskTotalLines, e))
+      ]);
+      const anchored = tryAnchorFromEditSpans(k, diskText) || [];
+      if (clampedCommitted.length > 0 || anchored.length > 0) {
+        targets.set(k, {
+          mode: 'hunks',
+          path: p,
+          hunks: mergeLineRanges([...clampedCommitted, ...anchored]),
+          diskTotalLines,
+          cleanCommitted: true,
+          ...(clampedCommitted.length > 0 ? { fromHeadCommit: true } : { fromEditSpans: true }),
+          ...(singleTurnCommitHeadSha ? { headSha: singleTurnCommitHeadSha } : {})
+        });
+        continue;
+      }
+    }
+
+    // 既无工作区 diff 又无法精准锚定（例如全文件 write_file 覆写、跨根提交或已删改不透明块），退回整文件覆盖
+    targets.set(k, { mode: 'full_file', path: p, isNewFile: false, diskTotalLines });
   }
 
-  return { isGitRepo: true, targets };
+  return { isGitRepo: true, targets, headSha };
+}
+
+/**
+ * 对不在任何 Git 仓库中的外部文件（如全局 plugins.json）生成精准覆盖目标：
+ * 有可锚定 editSpans 时按精确改动行段校验，新建或整文件覆盖时按整文件校验。
+ */
+export function inspectExternalFileTarget(absPath, fileWrites = []) {
+  try {
+    if (!absPath || !existsSync(absPath)) {
+      return { mode: 'full_file', path: absPath, diskTotalLines: 0 };
+    }
+    const st = statSync(absPath);
+    if (!st.isFile() || st.size > MAX_DISK_FILE_BYTES) {
+      return { mode: 'full_file', path: absPath, diskTotalLines: 0 };
+    }
+    const diskText = readFileSync(absPath, 'utf8');
+    const diskTotalLines = countFileLines(diskText);
+    if (Array.isArray(fileWrites) && fileWrites.length > 0) {
+      const located = locatePostReviewEditSpans(diskText, fileWrites);
+      if (located.ok && located.requiredRanges.length > 0 && diskTotalLines > 0) {
+        return { mode: 'hunks', path: absPath, hunks: located.requiredRanges, diskTotalLines, fromEditSpans: true };
+      }
+    }
+    return { mode: 'full_file', path: absPath, isNewFile: false, diskTotalLines };
+  } catch {
+    return { mode: 'full_file', path: absPath, diskTotalLines: 0 };
+  }
 }
 
 /**
@@ -761,6 +1159,7 @@ function rangesOverlap(a, b) {
 export function verifyFileReviewCoverage({
   workspaceRoot,
   relPath,
+  matchKey = '',
   fileWrites,
   exemptPostWrites = [],
   targetInfo,
@@ -771,7 +1170,7 @@ export function verifyFileReviewCoverage({
     return { verified: false, missingRanges: targetInfo?.hunks, mode };
   }
 
-  const key = normKey(relPath);
+  const key = matchKey || normKey(relPath);
   const lastWrite = fileWrites[fileWrites.length - 1];
 
   // 合并所有晚于该文件最后一次写入的合法审查证据
@@ -864,7 +1263,9 @@ function verifyWithExemptTargetedFix({
   postLastReviews,
   postLastRanges
 }) {
-  const diskText = workspaceRoot ? readDiskFileSafe(workspaceRoot, relPath) : null;
+  const diskText = (workspaceRoot || isAbsolute(relPath) || /^[A-Za-z]:[\\/]/.test(relPath))
+    ? readDiskFileSafe(workspaceRoot || '', relPath)
+    : null;
   if (diskText === null) return { verified: false };
 
   const located = locatePostReviewEditSpans(diskText, exemptPostWrites);
@@ -932,7 +1333,9 @@ function tryIncrementalVerification({
   const priorReviews = reviewRecords.filter((r) => r.turnIndex < lastWrite.turnIndex);
   if (priorReviews.length === 0) return { verified: false };
 
-  const diskText = workspaceRoot ? readDiskFileSafe(workspaceRoot, relPath) : null;
+  const diskText = (workspaceRoot || isAbsolute(relPath) || /^[A-Za-z]:[\\/]/.test(relPath))
+    ? readDiskFileSafe(workspaceRoot || '', relPath)
+    : null;
   if (diskText === null) return { verified: false };
 
   // 从最近的先序审查向早序尝试，任一较新切点未成立时不提前中断，继续回溯更早的全量审查切点

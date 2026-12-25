@@ -332,7 +332,7 @@ test('SA-08 日审和实机门禁核对实际改动后保护文件名与跨 42 �
     { type: 'USER_INPUT', step_index: 1 },
     ...[token, 'two', 'three'].map((name, i) => ({
       type: 'PLANNER_RESPONSE', step_index: 2 + i,
-      tool_calls: [{ name: 'edit_file', args: { Path: 'src/' + name + '.mjs', Target: 'a', Replacement: 'b' } }]
+      tool_calls: [{ name: 'edit_file', args: { Path: 'src/' + name + '.mjs', Target: 'a', Replacement: 'b1\nb2\nb3\nb4\nb5\nb6' } }]
     })),
     {
       type: 'PLANNER_RESPONSE', step_index: 5,

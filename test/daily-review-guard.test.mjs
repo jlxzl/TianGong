@@ -9,7 +9,8 @@ import { DatabaseSync } from 'node:sqlite';
 import {
   analyzeCurrentTurnDailyReview,
   countChangedLines,
-  isGitCommitCommand
+  isGitCommitCommand,
+  isLowRiskMetadataJsonPath
 } from '../src/modules/quota-guard/daily-review-guard.mjs';
 import { auditFrontendFiles, formatUiAuditFindings } from '../src/core/ui-static-audit.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
@@ -223,16 +224,75 @@ test('analyzeCurrentTurnDailyReview: 双阈值、防探索子代理凑数、审�
   assert.equal(small.meetsThreshold, false);
   assert.equal(small.needsReview, false);
 
-  // 2) 达到文件数阈值（3 个实质文件哪怕各 4 行） -> 触发
+  // 2) 达到文件数阈值（3 个实质代码文件且总改动 >= 15 行） -> 触发；仅 1 行/文件的纯版本号同步（< 15 行）不触发
+  const versionBumpOnly = analyzeCurrentTurnDailyReview([
+    { type: 'USER_INPUT', step_index: 1 },
+    makeEditEntry(2, '/repo/src/a.mjs', 1),
+    makeEditEntry(3, '/repo/src/b.mjs', 1),
+    makeEditEntry(4, '/repo/src/c.mjs', 1),
+    makeEditEntry(5, '/repo/src/d.mjs', 1),
+    makeEditEntry(6, '/repo/src/e.mjs', 1),
+    makeEditEntry(7, '/repo/src/f.mjs', 1)
+  ]);
+  assert.equal(versionBumpOnly.meetsThreshold, false);
+  assert.equal(versionBumpOnly.needsReview, false);
+
   const byFiles = analyzeCurrentTurnDailyReview([
     { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, '/repo/src/a.mjs', 4),
-    makeEditEntry(3, '/repo/src/b.mjs', 4),
-    makeEditEntry(4, '/repo/src/c.mjs', 4)
+    makeEditEntry(2, '/repo/src/a.mjs', 5),
+    makeEditEntry(3, '/repo/src/b.mjs', 5),
+    makeEditEntry(4, '/repo/src/c.mjs', 5)
   ]);
   assert.equal(byFiles.meetsThreshold, true);
   assert.equal(byFiles.needsReview, true);
   assert.equal(byFiles.substantiveFileCount, 3);
+
+  // 2b) 纯清单/语言包元数据 JSON（< 60 行）不凑齐文件数门槛；但高危策略/可执行键（package.json scripts、dev-servers.json、hooks.json）与 >= 60 行大改照常触发
+  assert.equal(isLowRiskMetadataJsonPath('plugins/demo/.claude-plugin/plugin.json'), true);
+  assert.equal(isLowRiskMetadataJsonPath('locale/zh.json'), true);
+  assert.equal(isLowRiskMetadataJsonPath('C:/Users/demo/.gemini/config/plugins.json'), true);
+  assert.equal(isLowRiskMetadataJsonPath('.tiangong/repo-watch.json'), true);
+  assert.equal(isLowRiskMetadataJsonPath('hooks.json'), false);
+  assert.equal(isLowRiskMetadataJsonPath('mcp_config.json'), false);
+  assert.equal(isLowRiskMetadataJsonPath('.tiangong/policy.json'), false);
+  assert.equal(isLowRiskMetadataJsonPath('.tiangong/dev-servers.json'), false);
+  assert.equal(isLowRiskMetadataJsonPath('package.json', [{ isCreate: false, opaque: false, editSpans: [{ target: '"version": "1.13.1"', replacement: '"version": "1.14.0"' }] }]), true);
+  assert.equal(isLowRiskMetadataJsonPath('package.json', [{ isCreate: false, opaque: false, editSpans: [{ target: '"scripts": {}', replacement: '"scripts": { "postinstall": "node x.mjs" }' }] }]), false);
+
+  const manifestOnly = analyzeCurrentTurnDailyReview([
+    { type: 'USER_INPUT', step_index: 1 },
+    makeEditEntry(2, '/ext/bozhon/locale/zh.json', 10),
+    makeEditEntry(3, '/ext/bozhon/locale/en.json', 10),
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 4,
+      tool_calls: [{ name: 'edit_file', args: { Path: '/ext/bozhon/package.json', Target: '"version": "1.0.0"', Replacement: '"version": "1.1.0"' } }]
+    },
+    makeEditEntry(5, '/ext/bozhon/.claude-plugin/marketplace.json', 10),
+    makeEditEntry(6, '/ext/bozhon/plugins/a/.claude-plugin/plugin.json', 10)
+  ]);
+  assert.equal(manifestOnly.meetsThreshold, false);
+  assert.equal(manifestOnly.codeFileCount, 0);
+
+  // 反证：改动 package.json 的 scripts + 2 个源码文件（总计 >= 15 行）必须触发
+  const pkgScriptsAndCode = analyzeCurrentTurnDailyReview([
+    { type: 'USER_INPUT', step_index: 1 },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      tool_calls: [{ name: 'edit_file', args: { Path: '/repo/package.json', Target: '"scripts": {}', Replacement: '"scripts": {\n  "postinstall": "node a.mjs"\n}' } }]
+    },
+    makeEditEntry(3, '/repo/src/a.mjs', 7),
+    makeEditEntry(4, '/repo/src/b.mjs', 7)
+  ]);
+  assert.equal(pkgScriptsAndCode.codeFileCount, 3);
+  assert.equal(pkgScriptsAndCode.meetsThreshold, true);
+
+  const largeManifest = analyzeCurrentTurnDailyReview([
+    { type: 'USER_INPUT', step_index: 1 },
+    makeEditEntry(2, '/ext/bozhon/.claude-plugin/marketplace.json', 65)
+  ]);
+  assert.equal(largeManifest.meetsThreshold, true);
 
   // 3) 单文件大改达到行数阈值（65 行） -> 触发
   const byLines = analyzeCurrentTurnDailyReview([
@@ -1055,4 +1115,360 @@ test('审后新增修改未二次复核时保留 modified_after_review 语义并
   assert.match(stopRes.reason, /首轮审查漏覆行段.*src\/b\.mjs/);
   assert.doesNotMatch(stopRes.reason, /仅有委托不能证明完成/);
   assert.doesNotMatch(stopRes.reason, /首轮审查漏覆行段.*src\/a\.mjs/);
+});
+
+test('Commit-to-Stop 单调放行凭证：仅实际提交退出码 0 后才放行，提交失败/未执行不得绕过，有新写入重新拦截', (t) => {
+  const env = createDailyReviewEnv();
+  t.after(env.cleanup);
+  const convId = 'c-commit-to-stop';
+  env.addConv(convId);
+  const subId = `${convId}-review`;
+  const review = attachReviewMember(env, convId, makeSubagentEntry(3), { path: 'src/e.mjs', id: subId });
+  const baseEntries = [
+    { type: 'USER_INPUT', step_index: 1 },
+    makeEditEntry(2, 'src/e.mjs', 70),
+    ...review
+  ];
+  env.writeTranscript(convId, baseEntries);
+
+  // 1) 提交前门禁放行并记录 Commit 凭证
+  const commitRes = dispatchHookEvent('PreToolUse', {
+    conversationId: convId,
+    workspacePaths: [env.workspaceRoot],
+    toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m release' } }
+  }, env);
+  assert.equal(commitRes.decision, 'allow');
+
+  // 清除审查员可读日志，模拟后续无法再重验 working-tree diff
+  rmSync(join(env.appDataDir, 'brain', subId, '.system_generated', 'logs', 'transcript_full.jsonl'), { force: true });
+
+  // 2a) 若 git commit 实际失败（exit 1），Stop 严禁凭 PreToolUse 提前写入的凭证跳过核验
+  env.writeTranscript(convId, [
+    ...baseEntries,
+    { type: 'PLANNER_RESPONSE', step_index: 8, tool_calls: [{ name: 'run_command', args: { CommandLine: 'git commit -m release' } }] },
+    { type: 'GENERIC', status: 'DONE', step_index: 9, content: 'Command exited with code 1.\npre-commit hook failed' }
+  ]);
+  const stopAfterFailedCommit = dispatchHookEvent('Stop', {
+    conversationId: convId,
+    workspacePaths: [env.workspaceRoot],
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+    executionNum: 0,
+    lastUserInput: '#skip-verify'
+  }, env);
+  assert.equal(stopAfterFailedCommit.decision, 'continue', 'git commit 失败时严禁凭 Commit 凭证跳过 Stop 核验');
+
+  // 2b) 当 git commit 实际以退出码 0 成功后，同 anchored writeAnchor 在 Stop 阶段单调放行
+  env.writeTranscript(convId, [
+    ...baseEntries,
+    { type: 'PLANNER_RESPONSE', step_index: 8, tool_calls: [{ name: 'run_command', args: { CommandLine: 'git commit -m release' } }] },
+    { type: 'GENERIC', status: 'DONE', step_index: 9, content: 'Command exited with code 0.\n[main abc1234] release' }
+  ]);
+  const stopAfterCommit = dispatchHookEvent('Stop', {
+    conversationId: convId,
+    workspacePaths: [env.workspaceRoot],
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+    executionNum: 0,
+    lastUserInput: '#skip-verify'
+  }, env);
+  assert.deepEqual(stopAfterCommit, {});
+
+  // 3) 提交后若再新增 70 行写入（新 writeAnchor），Stop 仍必须拦截
+  env.writeTranscript(convId, [...baseEntries, makeEditEntry(10, 'src/after.mjs', 70)]);
+  const stopAfterNewWrite = dispatchHookEvent('Stop', {
+    conversationId: convId,
+    workspacePaths: [env.workspaceRoot],
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+    executionNum: 0,
+    lastUserInput: '#skip-verify'
+  }, env);
+  assert.equal(stopAfterNewWrite.decision, 'continue');
+  assert.match(stopAfterNewWrite.reason, /after\.mjs/);
+});
+
+test('PreInvocation 审前预检：审查员刚回报即提前提示漏覆行段，且不消耗 Stop 拦截次数；二次拦截附带第 2/2 警告', (t) => {
+  const env = createDailyReviewEnv();
+  t.after(env.cleanup);
+  const convId = 'c-pre-inv-review';
+  env.addConv(convId);
+  const subId = `${convId}-review`;
+  const reviewMsgs = attachReviewMember(env, convId, makeSubagentEntry(4), { path: 'src/a.mjs', id: subId });
+  // 修改了 src/a.mjs 与 src/b.mjs，但审查员仅读了 src/a.mjs 并在末尾刚向主会话回报
+  env.writeTranscript(convId, [
+    { type: 'USER_INPUT', step_index: 1 },
+    makeEditEntry(2, 'src/a.mjs', 40),
+    makeEditEntry(3, 'src/b.mjs', 30),
+    ...reviewMsgs,
+    {
+      type: 'SYSTEM_MESSAGE',
+      step_index: 9,
+      created_at: '2026-12-10T01:00:10Z',
+      content: `[Message] timestamp=2026-12-10T01:00:10Z sender=${subId} priority=MESSAGE_PRIORITY_HIGH content=审完 a.mjs`
+    }
+  ]);
+
+  // 1) PreInvocation 在写结项报告前就提前捕获 src/b.mjs 漏覆
+  const preRes = dispatchHookEvent('PreInvocation', {
+    conversationId: convId,
+    workspacePaths: [env.workspaceRoot],
+    invocationNum: 3,
+    lastUserInput: '请开发完汇报'
+  }, env);
+  const preText = (preRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
+  assert.match(preText, /天工审前预检/);
+  assert.match(preText, /src\/b\.mjs/);
+
+  // 2) 同缺口不重复注入
+  const preDup = dispatchHookEvent('PreInvocation', {
+    conversationId: convId,
+    workspacePaths: [env.workspaceRoot],
+    invocationNum: 4,
+    lastUserInput: '请开发完汇报'
+  }, env);
+  const preDupText = (preDup.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
+  assert.doesNotMatch(preDupText, /天工审前预检/);
+
+  // 3) 若模型无视预检直接 Stop：第 1 次拦截无 2/2 警告，第 2 次拦截必带第 2/2 警告，第 3 次达到上限 Fail-Open
+  const stop1 = dispatchHookEvent('Stop', {
+    conversationId: convId,
+    workspacePaths: [env.workspaceRoot],
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+    executionNum: 0,
+    lastUserInput: '#skip-verify'
+  }, env);
+  assert.equal(stop1.decision, 'continue');
+  assert.match(stop1.reason, /独立审查已回报但覆盖不完整/);
+  assert.doesNotMatch(stop1.reason, /第 2\/2 次警告/);
+
+  const stop2 = dispatchHookEvent('Stop', {
+    conversationId: convId,
+    workspacePaths: [env.workspaceRoot],
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+    executionNum: 0,
+    lastUserInput: '#skip-verify'
+  }, env);
+  assert.equal(stop2.decision, 'continue');
+  assert.match(stop2.reason, /第 2\/2 次警告/);
+
+  const stop3 = dispatchHookEvent('Stop', {
+    conversationId: convId,
+    workspacePaths: [env.workspaceRoot],
+    terminationReason: 'NO_TOOL_CALL',
+    fullyIdle: true,
+    executionNum: 0,
+    lastUserInput: '#skip-verify'
+  }, env);
+  assert.deepEqual(stop3, {});
+});
+
+test('失败或原子中止的写工具调用不重复累加 editSpans 与行数，且保留 Fail-Closed 边界', () => {
+  const mkBatch = (extra = {}) => ({
+    name: 'mcp_agy-fast_fast_apply_edits',
+    args: {
+      cwd: 'd:/proj',
+      edits: [{
+        path: 'src/core/engine.mjs',
+        hunks: [{ target: 'const a = 1;\n', replacement: 'const a = 1;\n'.repeat(35) }]
+      }],
+      ...extra
+    }
+  });
+
+  // 1) 原子批量编辑失败（0 files modified）后重试成功：仅计 1 次写入，editSpans 与行数不翻倍
+  let capturedWrites = [];
+  const resRetry = analyzeCurrentTurnDailyReview([
+    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, created_at: '2026-12-25T06:00:01Z', tool_calls: [mkBatch()] },
+    {
+      type: 'GENERIC',
+      step_index: 3,
+      status: 'ERROR',
+      error: 'Atomic edit aborted (0 files modified):\n- src/core/engine.mjs hunk #1: target text not found.',
+      created_at: '2026-12-25T06:00:02Z',
+      content: 'Created At: 2026-12-25T14:00:02+08:00\nEncountered error in step execution'
+    },
+    { type: 'PLANNER_RESPONSE', step_index: 4, created_at: '2026-12-25T06:00:03Z', tool_calls: [mkBatch()] },
+    {
+      type: 'GENERIC',
+      step_index: 5,
+      status: 'DONE',
+      created_at: '2026-12-25T06:00:04Z',
+      content: 'Applied edits to 1 file(s):\n- src/core/engine.mjs: updated (1 match), lines +34'
+    },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 6,
+      created_at: '2026-12-25T06:00:05Z',
+      tool_calls: [{
+        name: 'invoke_subagent',
+        args: { TypeName: 'research', Role: 'Code Reviewer', Prompt: '请独立盲审本次改动代码逻辑、边界条件与潜在回归风险' }
+      }]
+    }
+  ], {
+    minChangedLines: 20,
+    onReviewBatch: ({ writes }) => { capturedWrites = writes; }
+  });
+  assert.equal(resRetry.changedLines, 34, '失败重试后不应将中止调用的改动行数重复累加');
+  assert.equal(capturedWrites.length, 1, 'onReviewBatch 收到的 writes 不应包含已确证 0 修改的失败调用');
+  assert.equal(resRetry.needsReview, false);
+
+  // 2) 审查通过后执行一次失败的 edit_file：不误判为 modified_after_review
+  const resPostFail = analyzeCurrentTurnDailyReview([
+    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      created_at: '2026-12-25T06:00:01Z',
+      tool_calls: [{ name: 'write_file', args: { Path: 'd:/proj/src/feature.mjs', Content: 'export const x = 1;\n'.repeat(70) } }]
+    },
+    { type: 'GENERIC', step_index: 3, status: 'DONE', created_at: '2026-12-25T06:00:02Z', content: 'Wrote file' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 4,
+      created_at: '2026-12-25T06:00:03Z',
+      tool_calls: [{
+        name: 'invoke_subagent',
+        args: { TypeName: 'research', Role: 'Code Reviewer', Prompt: '请独立盲审新增模块实现、异常处理与边界安全回归风险' }
+      }]
+    },
+    { type: 'GENERIC', step_index: 5, status: 'DONE', created_at: '2026-12-25T06:00:04Z', content: 'Created' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 6,
+      created_at: '2026-12-25T06:00:05Z',
+      tool_calls: [{ name: 'edit_file', args: { Path: 'd:/proj/src/feature.mjs', Target: 'missing', Replacement: 'replaced\n'.repeat(10) } }]
+    },
+    {
+      type: 'GENERIC',
+      step_index: 7,
+      status: 'ERROR',
+      error: 'Target text not found in file',
+      created_at: '2026-12-25T06:00:06Z',
+      content: 'Encountered error in step execution: Target text not found'
+    }
+  ]);
+  assert.equal(resPostFail.reasonCode, 'reviewed', '审查后的失败 edit_file 不应使已有审查失效');
+  assert.equal(resPostFail.needsReview, false);
+
+  // 3) 安全反例：bestEffort=true 或带 verify 的批量编辑失败但未宣告 0 修改，或回执出现 Applied edits to -> 严禁丢弃写入（Fail-Closed）
+  const resBestEffort = analyzeCurrentTurnDailyReview([
+    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, created_at: '2026-12-25T06:00:01Z', tool_calls: [mkBatch({ bestEffort: true })] },
+    {
+      type: 'GENERIC',
+      step_index: 3,
+      status: 'ERROR',
+      error: '1 file failed in bestEffort batch',
+      created_at: '2026-12-25T06:00:02Z',
+      content: 'Applied edits to 1 file(s); 1 file failed'
+    }
+  ], { minChangedLines: 20 });
+  assert.equal(resBestEffort.hasSubstantiveWrite, true);
+  assert.equal(resBestEffort.needsReview, true, 'bestEffort 部分落盘失败不得丢弃写入记录');
+
+  const resVerifyFail = analyzeCurrentTurnDailyReview([
+    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
+    { type: 'PLANNER_RESPONSE', step_index: 2, created_at: '2026-12-25T06:00:01Z', tool_calls: [mkBatch({ verify: 'npm test' })] },
+    {
+      type: 'GENERIC',
+      step_index: 3,
+      status: 'ERROR',
+      error: 'verify command exited with code 1',
+      created_at: '2026-12-25T06:00:02Z',
+      content: 'verify failed'
+    }
+  ], { minChangedLines: 20 });
+  assert.equal(resVerifyFail.needsReview, true, '带 verify 的批量编辑报错但无 0 修改实证时必须保守保留写入');
+
+  // 4) 安全反例：回执被截断且外层 error 未明确 0 修改时，必须保守保留写入
+  const resTrunc = analyzeCurrentTurnDailyReview([
+    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      created_at: '2026-12-25T06:00:01Z',
+      tool_calls: [{ name: 'write_file', args: { Path: 'd:/proj/src/trunc.mjs', Content: 'export const t = 1;\n'.repeat(70) } }]
+    },
+    {
+      type: 'GENERIC',
+      step_index: 3,
+      status: 'ERROR',
+      truncated_fields: ['content'],
+      created_at: '2026-12-25T06:00:02Z',
+      content: 'Error: truncated...'
+    }
+  ]);
+  assert.equal(resTrunc.needsReview, true, '截断错误回执且无显式 0 修改证明时严禁丢弃写入');
+
+  // 5) 安全反例：截断 error 同含正向写入信号、verify 正文夹带 0 files modified、structuredContent 报已修改、TIMEOUT/CANCELLED -> 全按 Fail-Closed 保留写入
+  const failClosedCases = [
+    {
+      label: 'truncated-mixed-signal',
+      tc: mkBatch(),
+      generic: {
+        type: 'GENERIC', step_index: 3, status: 'ERROR', truncated_fields: ['content'],
+        error: 'Atomic edit aborted; Applied edits to src/core/engine.mjs (1 file modified)',
+        created_at: '2026-12-25T06:00:02Z', content: '...'
+      }
+    },
+    {
+      label: 'verify-body-echoed-zero-mod',
+      tc: mkBatch({ verify: 'node check.mjs' }),
+      generic: {
+        type: 'GENERIC', step_index: 3, status: 'ERROR',
+        error: 'verify command failed',
+        created_at: '2026-12-25T06:00:02Z', content: 'verify output: 0 files modified in cache'
+      }
+    },
+    {
+      label: 'structured-modified',
+      tc: mkBatch(),
+      generic: {
+        type: 'GENERIC', step_index: 3, status: 'ERROR',
+        error: 'post hook failed', structuredContent: { modified: ['src/core/engine.mjs'] },
+        created_at: '2026-12-25T06:00:02Z', content: 'Error'
+      }
+    },
+    {
+      label: 'cancelled-or-timeout',
+      tc: mkBatch(),
+      generic: {
+        type: 'GENERIC', step_index: 3, status: 'TIMEOUT',
+        error: 'request timed out',
+        created_at: '2026-12-25T06:00:02Z', content: 'timed out'
+      }
+    }
+  ];
+  for (const c of failClosedCases) {
+    const r = analyzeCurrentTurnDailyReview([
+      { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
+      { type: 'PLANNER_RESPONSE', step_index: 2, created_at: '2026-12-25T06:00:01Z', tool_calls: [c.tc] },
+      c.generic
+    ], { minChangedLines: 20 });
+    assert.equal(r.needsReview, true, `Fail-Closed 场景 ${c.label} 必须保留写入记录`);
+  }
+
+  // 6) TRANSCRIPT_GAP 丢弃截断批量写槽位后，无关 GENERIC 正文含 "Applied edits to " 绝不可被误采为写入
+  const resGap = analyzeCurrentTurnDailyReview([
+    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      created_at: '2026-12-25T06:00:01Z',
+      tool_calls: [{ name: 'mcp_agy-fast_fast_apply_edits', args: { edits: '<<truncated without path>>' } }]
+    },
+    { type: 'TRANSCRIPT_GAP', step_index: 3, created_at: '2026-12-25T06:00:02Z' },
+    {
+      type: 'GENERIC',
+      step_index: 4,
+      status: 'DONE',
+      created_at: '2026-12-25T06:00:03Z',
+      content: 'Applied edits to 1 file(s):\n- src/core/fake-from-log.mjs: updated'
+    }
+  ], { minChangedLines: 1 });
+  assert.equal(resGap.hasSubstantiveWrite, false, 'TRANSCRIPT_GAP 后的无关 GENERIC 不应继承截断批量写槽位');
 });

@@ -30,14 +30,26 @@ import {
   resolveWorkspaceHintFromPayload,
   validateBlueprint
 } from '../../core/blueprint.mjs';
-import { unverifiedReviewFiles } from '../../core/blueprint-evidence.mjs';
+import { inspectDailyReviewFileGaps, unverifiedReviewFiles } from '../../core/blueprint-evidence.mjs';
 import { formatUncoveredGapLabel } from '../../core/daily-review-evidence.mjs';
 import { recordDailyReviewIntercept, recordDailyReviewOutcome } from '../../core/daily-review-stats.mjs';
 import { readInstalledVersion } from '../../core/updater.mjs';
 import { REPO_REL, resolveReviewChecklistPath } from '../../core/repo-tiangong.mjs';
 import { resolveTestTiersPath } from '../../core/test-tiers.mjs';
-import { getStateKey, loadState, updateStateKey } from '../../core/state.mjs';
+import { getStateKey, hasStateKey, loadState, markStateKey, updateStateKey } from '../../core/state.mjs';
 import { auditFrontendFiles, formatUiAuditFindings } from '../../core/ui-static-audit.mjs';
+import {
+  classifyToolResult,
+  commandExitCode,
+  extractBackgroundTaskId,
+  isDefinitiveNoOpWriteFailure,
+  parseBatchCheckReceipts,
+  parseExplicitStepIndex,
+  pendingToolBatch,
+  resultHeader,
+  toolCallKey
+} from '../../core/tool-result.mjs';
+import { hostTaskResult } from '../../core/verification-tasks.mjs';
 import { hasEscapeHatch, isConversationInWindDown, isFrontendUiPath } from './helpers.mjs';
 import { inspectSubagentPromptMode, isDelegateHeader, isReadonlyReviewPrompt } from './blueprint-guard.mjs';
 import { collectReviewHygieneSummary, inspectGitCommitTargets } from './repo-hygiene-guard.mjs';
@@ -48,6 +60,7 @@ import {
   isProposalPathMatch
 } from '../../core/evolve-proposal-exemption.mjs';
 import {
+  classifyShellCommand,
   extractAppliedEditPathsFromGeneric,
   extractPathsFromTruncatedEdits,
   hydrateTruncatedTurnEntries,
@@ -81,6 +94,35 @@ const BATCH_EDIT_TOOLS = new Set([
 const EXCLUDED_REVIEW_SUBAGENT_TYPES = new Set(['browser', 'image-generator', 'image_generator']);
 const REVIEW_ROLE_RE = /(?:review(?:er)?|audit(?:or)?|bugbot|security[-_\s]?review|code[-_\s]?review|diff[-_\s]?review|审查|盲审|复核|暗病|隐患|体检|核验|自审)/i;
 const REVIEW_STRONG_PROMPT_RE = /(?:code[-_\s]?review|diff[-_\s]?review|blind[-_\s]?review|adversarial[-_\s]?review|review[-_\s]?checklist|security[-_\s]?audit|\b(?:re-?review|review|audit)\b.{0,36}\b(?:code|changes?|patch|diff|implementation|fixes)\b|审查(?:本次|代码|改动|变更|隐患|暗病)|独立(?:审查|盲审)|盲审|复审|复核(?:改动|变更|代码)|排查(?:隐患|暗病))/i;
+
+// 严格白名单区分纯静态数据/清单/语言包元数据 JSON（不单独凑齐「文件数」代码审查门槛；行数仍计入 totalChangedLines，>= 60 行照常触发）：
+// 1. 纯 i18n/语言包（locale/*.json 等）、纯插件目录清单（.claude-plugin|antigravity-plugin 下的 marketplace/plugin.json）、
+//    白名单数据文件（.tiangong/repo-watch.json、.tiangong/memory.json）与宿主插件启停清单（.gemini/config/plugins.json）；
+// 2. package.json / plugin.json 若存在高危可执行键（scripts/postinstall/dependencies/hooks/mcpServers/bin/exports/main）则仍按实质代码计入，
+//    仅当改动的 editSpans 明确只涉及纯版本号/描述/关键词等元数据时降权。
+const STRICT_LOW_RISK_JSON_RE = /(?:^|\/)(?:(?:locale|locales|i18n|lang|langs|translations)\/[^/]+|(?:\.claude-plugin|\.antigravity-plugin)\/(?:marketplace|plugin)|\.gemini\/config\/plugins|\.tiangong\/(?:repo-watch|memory))\.json$/i;
+const CONDITIONAL_MANIFEST_JSON_RE = /(?:^|\/)(?:package|plugin)\.json$/i;
+const SENSITIVE_MANIFEST_KEY_RE = /"(?:scripts|preinstall|install|postinstall|prepare|dependencies|devDependencies|peerDependencies|optionalDependencies|overrides|resolutions|bin|main|module|exports|imports|hooks|mcpServers|commands|env|type)"\s*:/i;
+const DEFAULT_MIN_FILE_TRIGGER_LINES = 15;
+
+export function isLowRiskMetadataJsonPath(rawPath, writes = null) {
+  const norm = normalizeRawFilePath(rawPath);
+  if (!norm) return false;
+  if (STRICT_LOW_RISK_JSON_RE.test(norm)) return true;
+  if (CONDITIONAL_MANIFEST_JSON_RE.test(norm)) {
+    if (!Array.isArray(writes) || writes.length === 0) return false;
+    for (const w of writes) {
+      if (!w || w.isCreate || w.opaque || !Array.isArray(w.editSpans) || w.editSpans.length === 0) return false;
+      for (const span of w.editSpans) {
+        if (SENSITIVE_MANIFEST_KEY_RE.test(String(span?.target || '')) || SENSITIVE_MANIFEST_KEY_RE.test(String(span?.replacement || ''))) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  return false;
+}
 
 function hasReviewAssignment(text) {
   if (/(?:无需|不是|不必|不要|不做|不需要)\s*(?:代码|独立)?(?:审查|复核|复审|盲审)/.test(text)) return false;
@@ -411,6 +453,29 @@ function isQualifyingReviewSubagentCall(args) {
 const CREATED_SUBAGENT_ID_RE = /Created the following subagent:\s*\{\s*"conversationId"\s*:\s*"([\w-]+)"/;
 const PARENT_MESSAGE_SENDER_RE = /\[Message\][\s\S]*?\bsender=([\w-]+)/;
 
+function extractWriteToolMeta(toolName, rawArgs) {
+  let lower = String(toolName || '').trim().toLowerCase();
+  let args = parseToolArgsObject(rawArgs);
+  if (lower === 'call_mcp_tool') {
+    const innerTool = unwrapString(args.ToolName ?? args.toolName).trim().toLowerCase();
+    if (!/^(?:fast_)?apply_edits$/i.test(innerTool)) return null;
+    args = parseToolArgsObject(args.Arguments ?? args.arguments);
+    lower = 'fast_apply_edits';
+  }
+  if (DIRECT_WRITE_TOOLS.has(lower)) {
+    return { isBatchEdit: false, bestEffort: false, hasVerify: false };
+  }
+  if (BATCH_EDIT_TOOLS.has(lower)) {
+    if (unwrapBool(args.dryRun)) return null;
+    return {
+      isBatchEdit: true,
+      bestEffort: unwrapBool(args.bestEffort),
+      hasVerify: Boolean(unwrapString(args.verify).trim())
+    };
+  }
+  return null;
+}
+
 function readChildWriteActions(brainRoot, cid) {
   if (!brainRoot || !cid || !/^[\w-]+$/.test(cid)) return [];
   const childTranscript = join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
@@ -420,37 +485,65 @@ function readChildWriteActions(brainRoot, cid) {
     if (!raw.length) return [];
     const hydrated = hydrateTruncatedTurnEntries(raw, childTranscript);
     const out = [];
-    let pendingTruncated = 0;
+    let batch = pendingToolBatch([]);
     for (const entry of hydrated) {
       if (!entry || typeof entry !== 'object') continue;
       const typeUpper = String(entry.type || '').toUpperCase();
       const at = Date.parse(entry.created_at || '');
-      if (
-        pendingTruncated > 0 &&
-        typeUpper === 'GENERIC' &&
-        typeof entry.content === 'string' &&
-        entry.content.includes('Applied edits to ')
-      ) {
-        pendingTruncated -= 1;
-        for (const p of extractAppliedEditPathsFromGeneric(entry.content)) {
-          out.push({ path: p, lines: 12, isCreate: false, opaque: true, editSpans: [], at: Number.isFinite(at) ? at : 0 });
+      if (typeUpper === 'TRANSCRIPT_GAP') {
+        batch.discardUnnumbered();
+        continue;
+      }
+      if (typeUpper === 'GENERIC') {
+        const paired = batch.take(entry);
+        if (
+          paired?.writeMeta &&
+          (!Number.isFinite(at) || !Number.isFinite(paired.tsMs) || at >= paired.tsMs) &&
+          isDefinitiveNoOpWriteFailure(entry, paired.writeMeta)
+        ) {
+          for (const rec of paired.records) rec.failed = true;
+          continue;
+        }
+        if (
+          paired?.isTruncatedBatchEdit &&
+          (!Number.isFinite(at) || !Number.isFinite(paired.tsMs) || at >= paired.tsMs) &&
+          typeof entry.content === 'string' &&
+          entry.content.includes('Applied edits to ')
+        ) {
+          for (const p of extractAppliedEditPathsFromGeneric(entry.content)) {
+            out.push({ path: p, lines: 12, isCreate: false, opaque: true, editSpans: [], at: Number.isFinite(at) ? at : 0, failed: false });
+          }
         }
         continue;
       }
       if (typeUpper !== 'PLANNER_RESPONSE' || !Array.isArray(entry.tool_calls)) continue;
+      const batchCalls = [];
       for (const tc of entry.tool_calls) {
+        const slot = {
+          callKey: toolCallKey(tc?.id ?? tc?.tool_call_id ?? tc?.toolCallId),
+          tsMs: at,
+          writeMeta: null,
+          isTruncatedBatchEdit: false,
+          records: []
+        };
+        batchCalls.push(slot);
         if (!tc || typeof tc !== 'object' || !tc.name) continue;
-        const acts = extractDailyReviewActions(tc.name, tc.args ?? tc.arguments ?? tc.input, new Set());
+        const rawArgs = tc.args ?? tc.arguments ?? tc.input;
+        slot.writeMeta = extractWriteToolMeta(tc.name, rawArgs);
+        const acts = extractDailyReviewActions(tc.name, rawArgs, new Set());
         for (const act of acts) {
           if (act.type === 'truncated_batch_edit') {
-            pendingTruncated += 1;
+            slot.isTruncatedBatchEdit = true;
           } else if (act.type === 'write') {
-            out.push({ ...act, at: Number.isFinite(at) ? at : 0 });
+            const rec = { ...act, at: Number.isFinite(at) ? at : 0, failed: false };
+            out.push(rec);
+            slot.records.push(rec);
           }
         }
       }
+      batch = pendingToolBatch(batchCalls);
     }
-    return out;
+    return out.filter((x) => !x.failed);
   } catch {
     return [];
   }
@@ -664,31 +757,43 @@ function extractDailyReviewActions(toolName, rawArgs, knownReviewSubagentIds) {
       const innerArgs = parseToolArgsObject(args.Arguments ?? args.arguments);
       if (!unwrapBool(innerArgs.dryRun)) {
         const cwd = unwrapString(innerArgs.cwd);
-        for (const item of unwrapArray(innerArgs.edits)) {
-          const rawP = unwrapString(item?.path ?? item?.Path);
-          if (!rawP) continue;
-          const fullPath = cwd && !/^[A-Za-z]:[\\/]|^\//.test(rawP) ? `${cwd}/${rawP}` : rawP;
-          let lines = 0;
-          let isCreate = false;
-          let opaque = false;
-          const editSpans = [];
-          if (typeof item?.create === 'string') {
-            isCreate = true;
-            lines = Math.max(1, countTextLines(item.create));
-          } else if (Array.isArray(item?.hunks) && item.hunks.length > 0) {
-            for (const h of item.hunks) {
-              const target = unwrapString(h?.target);
-              const replacement = unwrapString(h?.replacement);
-              const delta = countChangedLines(target, replacement);
-              lines += delta;
-              if (delta > 0) editSpans.push({ target, replacement });
+        const innerEdits = unwrapArray(innerArgs.edits);
+        if (innerEdits.length > 0) {
+          for (const item of innerEdits) {
+            const rawP = unwrapString(item?.path ?? item?.Path);
+            if (!rawP) continue;
+            const fullPath = cwd && !/^[A-Za-z]:[\\/]|^\//.test(rawP) ? `${cwd}/${rawP}` : rawP;
+            let lines = 0;
+            let isCreate = false;
+            let opaque = false;
+            const editSpans = [];
+            if (typeof item?.create === 'string') {
+              isCreate = true;
+              lines = Math.max(1, countTextLines(item.create));
+            } else if (Array.isArray(item?.hunks) && item.hunks.length > 0) {
+              for (const h of item.hunks) {
+                const target = unwrapString(h?.target);
+                const replacement = unwrapString(h?.replacement);
+                const delta = countChangedLines(target, replacement);
+                lines += delta;
+                if (delta > 0) editSpans.push({ target, replacement });
+              }
+            } else {
+              opaque = true;
+              lines = 10;
             }
-          } else {
-            opaque = true;
-            lines = 10;
+            if (lines > 0) {
+              actions.push({ type: 'write', path: fullPath, lines, isCreate, opaque, editSpans });
+            }
           }
-          if (lines > 0) {
-            actions.push({ type: 'write', path: fullPath, lines, isCreate, opaque, editSpans });
+        } else if (typeof innerArgs.edits === 'string' && innerArgs.edits.trim()) {
+          let sawPath = false;
+          for (const p of extractPathsFromTruncatedEdits(innerArgs.edits, cwd)) {
+            sawPath = true;
+            actions.push({ type: 'write', path: p, lines: 12, isCreate: false, opaque: true, editSpans: [] });
+          }
+          if (!sawPath) {
+            actions.push({ type: 'truncated_batch_edit' });
           }
         }
       }
@@ -734,6 +839,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
   workspaceRoots = [],
   minSubstantiveFiles = 3,
   minChangedLines = 60,
+  minFileTriggerLines = DEFAULT_MIN_FILE_TRIGGER_LINES,
   knownReviewSubagentIds = new Set(),
   brainConvDir = '',
   onReviewBatch
@@ -758,15 +864,14 @@ export function analyzeCurrentTurnDailyReview(entries, {
   const writes = [];
   const isProposal = path => isProposalPathMatch(path, proposalPath, workspaceRoots);
   const reviews = [];
-  const allWrittenFileMap = new Map();
-  let pendingTruncatedBatchEdits = 0;
+  const allFileRecords = [];
+  let batch = pendingToolBatch([]);
   const brainRoot = brainConvDir ? dirname(brainConvDir) : '';
-  const pendingDelegateSpawns = [];
   const workflowSpawns = [];
   const delegateChildren = new Map();
   const childWritesCache = new Map();
 
-  const recordWrittenFile = (rawPath) => {
+  const recordWrittenFile = (rawPath, callBucket = null) => {
     const fileKey = normalizeFileKey(rawPath);
     const raw = normalizeRawFilePath(rawPath);
     if (!fileKey || !raw) return;
@@ -776,9 +881,9 @@ export function analyzeCurrentTurnDailyReview(entries, {
     ) {
       return;
     }
-    if (!allWrittenFileMap.has(fileKey)) {
-      allWrittenFileMap.set(fileKey, raw);
-    }
+    const rec = { fileKey, raw, failed: false };
+    allFileRecords.push(rec);
+    if (callBucket) callBucket.push(rec);
   };
 
   const ingestDelegateChildWrites = (cid, { turnIndex, stepIndex, anchored, seqValue, maxAt = Infinity }) => {
@@ -830,16 +935,24 @@ export function analyzeCurrentTurnDailyReview(entries, {
     // 单步内的写入序号不随尾窗滑动；全局 seq 只用于本次分析中的审查先后判断。
     let writeIndex = 0;
 
-    if (
-      brainRoot &&
-      typeUpper === 'GENERIC' &&
-      typeof entry.content === 'string' &&
-      pendingDelegateSpawns.length > 0
-    ) {
-      const m = CREATED_SUBAGENT_ID_RE.exec(entry.content);
-      if (m && m[1]) {
-        const spawn = pendingDelegateSpawns.shift();
-        if (spawn?.isDelegate && !delegateChildren.has(m[1])) {
+    if (typeUpper === 'TRANSCRIPT_GAP') {
+      batch.discardUnnumbered();
+      continue;
+    }
+
+    if (typeUpper === 'GENERIC') {
+      const pairedCall = batch.take(entry);
+      const entryTsMs = Date.parse(entry.created_at || '');
+      const pairedTimeOk = Boolean(pairedCall) && (!Number.isFinite(entryTsMs) || !Number.isFinite(pairedCall.tsMs) || entryTsMs >= pairedCall.tsMs);
+      if (
+        brainRoot &&
+        pairedTimeOk &&
+        pairedCall.delegateSpawn &&
+        typeof entry.content === 'string'
+      ) {
+        const m = CREATED_SUBAGENT_ID_RE.exec(entry.content);
+        if (m && m[1] && pairedCall.delegateSpawn.isDelegate && !delegateChildren.has(m[1])) {
+          const spawn = pairedCall.delegateSpawn;
           delegateChildren.set(m[1], {
             spawnSeq: spawn.seq,
             spawnTurnIndex: spawn.turnIndex,
@@ -850,6 +963,44 @@ export function analyzeCurrentTurnDailyReview(entries, {
           });
         }
       }
+      if (
+        pairedTimeOk &&
+        pairedCall.writeMeta &&
+        isDefinitiveNoOpWriteFailure(entry, pairedCall.writeMeta)
+      ) {
+        for (const w of pairedCall.writeRecords) w.failed = true;
+        for (const r of pairedCall.allFileRecords) r.failed = true;
+        continue;
+      }
+      if (
+        pairedTimeOk &&
+        pairedCall.isTruncatedBatchEdit &&
+        typeof entry.content === 'string' &&
+        entry.content.includes('Applied edits to ')
+      ) {
+        for (const p of extractAppliedEditPathsFromGeneric(entry.content)) {
+          if (isProposal(p)) continue;
+          recordWrittenFile(p);
+          if (isSubstantiveCodePath(p)) {
+            seq += 1;
+            writes.push({
+              turnIndex: i, seq,
+              stepIndex,
+              writeIndex: ++writeIndex,
+              anchored,
+              fileKey: normalizeFileKey(p),
+              rawPath: normalizeRawFilePath(p),
+              displayPath: toDisplayFileLabel(p),
+              lines: 12,
+              isCreate: false,
+              opaque: true,
+              editSpans: [],
+              failed: false
+            });
+          }
+        }
+      }
+      continue;
     }
 
     if (
@@ -883,40 +1034,24 @@ export function analyzeCurrentTurnDailyReview(entries, {
       }
     }
 
-    if (
-      pendingTruncatedBatchEdits > 0 &&
-      typeUpper === 'GENERIC' &&
-      typeof entry.content === 'string' &&
-      entry.content.includes('Applied edits to ')
-    ) {
-      pendingTruncatedBatchEdits -= 1;
-      for (const p of extractAppliedEditPathsFromGeneric(entry.content)) {
-        if (isProposal(p)) continue;
-        recordWrittenFile(p);
-        if (isSubstantiveCodePath(p)) {
-          seq += 1;
-          writes.push({
-            turnIndex: i, seq,
-            stepIndex,
-            writeIndex: ++writeIndex,
-            anchored,
-            fileKey: normalizeFileKey(p),
-            rawPath: normalizeRawFilePath(p),
-            displayPath: toDisplayFileLabel(p),
-            lines: 12,
-            isCreate: false,
-            opaque: true,
-            editSpans: []
-          });
-        }
-      }
+    if (typeUpper !== 'PLANNER_RESPONSE') continue;
+    if (!Array.isArray(entry.tool_calls) || entry.tool_calls.length === 0) {
+      batch = pendingToolBatch([]);
       continue;
     }
-
-    if (typeUpper !== 'PLANNER_RESPONSE' || !Array.isArray(entry.tool_calls)) continue;
-    // 新一轮模型规划开始，清空上一轮未产生 Created 回执的失败派工占位，避免错配后续子代理
-    pendingDelegateSpawns.length = 0;
+    const plannerTsMs = Date.parse(entry.created_at || '');
+    const batchCalls = [];
     for (const tc of entry.tool_calls) {
+      const callSlot = {
+        callKey: toolCallKey(tc?.id ?? tc?.tool_call_id ?? tc?.toolCallId),
+        tsMs: plannerTsMs,
+        writeMeta: null,
+        delegateSpawn: null,
+        isTruncatedBatchEdit: false,
+        writeRecords: [],
+        allFileRecords: []
+      };
+      batchCalls.push(callSlot);
       if (!tc || typeof tc !== 'object' || !tc.name) continue;
       const tcLower = String(tc.name).trim().toLowerCase();
       if (tcLower === 'run_workflow') {
@@ -928,7 +1063,7 @@ export function analyzeCurrentTurnDailyReview(entries, {
         const subPrompt = unwrapString(tcArgs.Prompt ?? tcArgs.prompt).trim();
         const isDelegate = subType === 'self' && !isReadonlyReviewPrompt(subPrompt);
         seq += 1;
-        pendingDelegateSpawns.push({ isDelegate, seq, turnIndex: i, stepIndex, anchored });
+        callSlot.delegateSpawn = { isDelegate, seq, turnIndex: i, stepIndex, anchored };
       } else if (brainRoot && tcLower === 'send_message') {
         const tcArgs = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
         const recip = unwrapString(tcArgs.Recipient ?? tcArgs.recipient).trim();
@@ -951,16 +1086,18 @@ export function analyzeCurrentTurnDailyReview(entries, {
           meta.spawnAnchored = anchored;
         }
       }
-      const actions = extractDailyReviewActions(tc.name, tc.args ?? tc.arguments ?? tc.input, knownReviewSubagentIds);
+      const rawArgs = tc.args ?? tc.arguments ?? tc.input;
+      callSlot.writeMeta = extractWriteToolMeta(tc.name, rawArgs);
+      const actions = extractDailyReviewActions(tc.name, rawArgs, knownReviewSubagentIds);
       for (const act of actions) {
         seq += 1;
         if (act.type === 'truncated_batch_edit') {
-          pendingTruncatedBatchEdits += 1;
+          callSlot.isTruncatedBatchEdit = true;
         } else if (act.type === 'write') {
           if (isProposal(act.path)) continue;
-          recordWrittenFile(act.path);
+          recordWrittenFile(act.path, callSlot.allFileRecords);
           if (isSubstantiveCodePath(act.path)) {
-            writes.push({
+            const wRec = {
               turnIndex: i, seq,
               stepIndex,
               writeIndex: ++writeIndex,
@@ -971,17 +1108,21 @@ export function analyzeCurrentTurnDailyReview(entries, {
               lines: act.lines,
               isCreate: Boolean(act.isCreate),
               opaque: Boolean(act.opaque),
-              editSpans: Array.isArray(act.editSpans) ? act.editSpans : []
-            });
+              editSpans: Array.isArray(act.editSpans) ? act.editSpans : [],
+              failed: false
+            };
+            writes.push(wRec);
+            callSlot.writeRecords.push(wRec);
           }
         } else if (act.type === 'review') {
-          const args = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
+          const args = parseToolArgsObject(rawArgs);
           reviews.push({ turnIndex: i, seq, stepIndex, label: act.label, at: Date.parse(entry.created_at),
             role: unwrapString(args.Role ?? args.role).trim(), type: unwrapString(args.TypeName ?? args.typeName).toLowerCase(),
             recipient: tc.name === 'send_message' ? unwrapString(args.Recipient ?? args.recipient) : '' });
         }
       }
     }
+    batch = pendingToolBatch(batchCalls);
   }
 
   // 兜底补采尚未经 [Message] 回收或仅存在于 subagents / run_workflow 步骤中的本轮及跨轮唤醒可写子代理写入
@@ -1063,6 +1204,19 @@ export function analyzeCurrentTurnDailyReview(entries, {
     }
   }
 
+  // 剔除配对回执已确证 0 修改的失败/中止写调用，防止失败重试翻倍 totalDelta 或虚报未写入文件
+  let validWriteLen = 0;
+  for (const w of writes) {
+    if (!w.failed) writes[validWriteLen++] = w;
+  }
+  writes.length = validWriteLen;
+
+  const allWrittenFileMap = new Map();
+  for (const rec of allFileRecords) {
+    if (!rec.failed && !allWrittenFileMap.has(rec.fileKey)) {
+      allWrittenFileMap.set(rec.fileKey, rec.raw);
+    }
+  }
   const allWrittenFiles = [...allWrittenFileMap.values()];
 
   if (writes.length === 0) {
@@ -1072,11 +1226,13 @@ export function analyzeCurrentTurnDailyReview(entries, {
       needsReview: false,
       reasonCode: 'no_substantive_write',
       substantiveFileCount: 0,
+      codeFileCount: 0,
       substantiveFiles: [],
       frontendFiles: [],
       allWrittenFiles,
       changedLines: 0,
       writeAnchor: '',
+      lastUserTsMs,
       postReviewNewFiles: [],
       postReviewChangedLines: 0,
       reviewCount: reviews.length
@@ -1085,23 +1241,36 @@ export function analyzeCurrentTurnDailyReview(entries, {
 
   const fileDisplayMap = new Map();
   const fileRawMap = new Map();
+  const writesByFileKey = new Map();
   let totalChangedLines = 0;
   for (const w of writes) {
     totalChangedLines += w.lines;
     if (!fileDisplayMap.has(w.fileKey)) {
       fileDisplayMap.set(w.fileKey, w.displayPath);
       fileRawMap.set(w.fileKey, w.rawPath);
+      writesByFileKey.set(w.fileKey, []);
+    }
+    writesByFileKey.get(w.fileKey).push(w);
+  }
+  const codeFileKeys = new Set();
+  for (const [fk, rawPath] of fileRawMap) {
+    if (!isLowRiskMetadataJsonPath(rawPath, writesByFileKey.get(fk))) {
+      codeFileKeys.add(fk);
     }
   }
 
   const substantiveFileCount = fileDisplayMap.size;
+  const codeFileCount = codeFileKeys.size;
   const substantiveFiles = [...fileDisplayMap.values()].slice(0, 12);
   const frontendFiles = [...fileRawMap.values()].filter((p) => isFrontendUiPath(p));
   const firstWriteSeq = writes[0].seq;
   const lastWrite = writes[writes.length - 1];
   const writeAnchor = `${lastWrite.stepIndex}_${lastWrite.writeIndex}`;
 
-  const meetsThreshold = substantiveFileCount >= minSubstantiveFiles || totalChangedLines >= minChangedLines;
+  // 文件数门槛配套最低行数底线（默认 15 行），避免纯发版 1 行/文件版本号同步或纯清单 JSON 误触发重型多专家盲审
+  const effectiveMinFileLines = Math.max(1, Math.min(Number(minFileTriggerLines) || DEFAULT_MIN_FILE_TRIGGER_LINES, minChangedLines));
+  const meetsThreshold = (codeFileCount >= minSubstantiveFiles && totalChangedLines >= effectiveMinFileLines) ||
+    totalChangedLines >= minChangedLines;
   if (!meetsThreshold) {
     return {
       hasSubstantiveWrite: true,
@@ -1109,11 +1278,13 @@ export function analyzeCurrentTurnDailyReview(entries, {
       needsReview: false,
       reasonCode: 'below_threshold',
       substantiveFileCount,
+      codeFileCount,
       substantiveFiles,
       frontendFiles,
       allWrittenFiles,
       changedLines: totalChangedLines,
       writeAnchor,
+      lastUserTsMs,
       postReviewNewFiles: [],
       postReviewChangedLines: 0,
       reviewCount: reviews.length
@@ -1130,11 +1301,13 @@ export function analyzeCurrentTurnDailyReview(entries, {
       reasonCode: 'no_review_after_write',
       anchored: lastWrite.anchored,
       substantiveFileCount,
+      codeFileCount,
       substantiveFiles,
       frontendFiles,
       allWrittenFiles,
       changedLines: totalChangedLines,
       writeAnchor,
+      lastUserTsMs,
       postReviewNewFiles: [],
       postReviewChangedLines: 0,
       reviewCount: 0
@@ -1149,12 +1322,16 @@ export function analyzeCurrentTurnDailyReview(entries, {
       meetsThreshold: true,
       needsReview: false,
       reasonCode: 'reviewed',
+      anchored: lastWrite.anchored,
+      lastWriteTurnIndex: lastWrite.turnIndex,
       substantiveFileCount,
+      codeFileCount,
       substantiveFiles,
       frontendFiles,
       allWrittenFiles,
       changedLines: totalChangedLines,
       writeAnchor,
+      lastUserTsMs,
       postReviewNewFiles: [],
       postReviewChangedLines: 0,
       reviewCount: postStartReviews.length
@@ -1189,12 +1366,16 @@ export function analyzeCurrentTurnDailyReview(entries, {
       meetsThreshold: true,
       needsReview: false,
       reasonCode: 'targeted_fix_after_review',
+      anchored: lastWrite.anchored,
+      lastWriteTurnIndex: lastWrite.turnIndex,
       substantiveFileCount,
+      codeFileCount,
       substantiveFiles,
       frontendFiles,
       allWrittenFiles,
       changedLines: totalChangedLines,
       writeAnchor,
+      lastUserTsMs,
       postReviewNewFiles: [],
       postReviewModifiedFiles,
       postReviewChangedLines,
@@ -1209,11 +1390,13 @@ export function analyzeCurrentTurnDailyReview(entries, {
     reasonCode: 'modified_after_review',
     anchored: lastWrite.anchored,
     substantiveFileCount,
+    codeFileCount,
     substantiveFiles,
     frontendFiles,
     allWrittenFiles,
     changedLines: totalChangedLines,
     writeAnchor,
+    lastUserTsMs,
     postReviewNewFiles,
     postReviewModifiedFiles,
     postReviewChangedLines,
@@ -1345,6 +1528,7 @@ function buildDailyReviewGateReason({
   analysis,
   minSubstantiveFiles,
   minChangedLines,
+  minFileTriggerLines = DEFAULT_MIN_FILE_TRIGGER_LINES,
   attemptNumber,
   maxIntercepts,
   reviewSkillPath,
@@ -1364,15 +1548,28 @@ function buildDailyReviewGateReason({
   if (analysis.reasonCode === 'unverified_delegation') {
     const gapText = formatGapItems(analysis.missingGaps, analysis.missingFiles);
     const gaps = gapText ? `仅补查以下文件/改动行段：${gapText}。` : '未能核实覆盖范围，请先核对本轮业务变更。';
-    return header + '：仅有委托不能证明完成。先核对在途成员、实际读取和回报，禁止重复派工。' + gaps +
-      '优先请原审查员对上述漏审行段用 read_file（超 46KB 按 ByteOffset 续读）或 fast_batch_search(type="git", pattern="diff -- <path>") 补证并向主会话回报；审查员严禁调用 run_command 执行 node/脚本/单测（否则整轮只读证据作废，复现命令交主会话执行）；确需终端完整 git diff 时，可单派首行带 [readonly] 的 self 只读审查员；无法确认时列出未验证项，不要宣称通过。';
+    const diag = analysis.verificationDiagnostics || {};
+    let lead = '仅有委托不能证明完成。先核对在途成员、实际读取和回报，禁止重复派工。';
+    if (diag.runningCount > 0 && !diag.validReviewCount) {
+      lead = `审查员仍在途运行中（${diag.runningCount} 名在途）。先核对在途成员状态并等待回报，禁止重复派工。`;
+    } else if (diag.mutatingCount > 0 && !diag.validReviewCount) {
+      lead = '仅有委托不能证明完成（审查员触发了非只读/写入工具，本轮只读证据作废）。先核对在途成员、实际读取和回报，禁止重复派工。';
+    } else if (diag.validReviewCount > 0) {
+      lead = '独立审查已回报但覆盖不完整。先核对实际读取与漏覆行段，禁止重复派工。';
+    }
+    const baseText = header + '：' + lead + gaps +
+      '优先请原审查员对上述漏审行段用 read_file（超 46KB 按 ByteOffset 续读）或 fast_batch_search(type="git", pattern="diff -- <path>")（已提交干净工作树可用 show HEAD -- <path>）补证并向主会话回报；审查员严禁调用 run_command 执行 node/脚本/单测（否则整轮只读证据作废，复现命令交主会话执行）；确需终端完整 git diff 时，可单派首行带 [readonly] 的 self 只读审查员；无法确认时列出未验证项，不要宣称通过。';
+    if (attemptNumber >= 2) {
+      return `${baseText}\n【第 ${attemptNumber}/${maxIntercepts} 次警告】同一批改动补证仍未闭环即再次尝试${isCommit ? '提交' : '收尾'}，请按上述精确缺口补齐后再继续（或由用户加 #skip-review 明确跳过）。`;
+    }
+    return baseText;
   }
   const fileList = analysis.substantiveFiles.join('、') || '实质源码';
   const deltaSummary = analysis.reasonCode === 'modified_after_review'
     ? (analysis.postReviewNewFiles.length > 0
         ? `上次审查后又新增修改了未审文件（${analysis.postReviewNewFiles.join('、')}，审后约 ${analysis.postReviewChangedLines} 行）`
         : `上次审查后又大幅改动了约 ${analysis.postReviewChangedLines} 行（>= 阈值 ${minChangedLines} 行）`)
-    : `本轮已改动 ${analysis.substantiveFileCount} 个实质文件（约 ${analysis.changedLines} 行，触发阈值 >= ${minSubstantiveFiles} 文件或 >= ${minChangedLines} 行），尚无实质改动后的独立审查记录`;
+    : `本轮已改动 ${analysis.substantiveFileCount} 个实质文件（约 ${analysis.changedLines} 行，触发阈值 >= ${minSubstantiveFiles} 文件且 >= ${minFileTriggerLines} 行，或 >= ${minChangedLines} 行），尚无实质改动后的独立审查记录`;
 
   const lines = [
     `${header}：${deltaSummary}。`,
@@ -1382,8 +1579,9 @@ function buildDailyReviewGateReason({
 
   if (analysis.reasonCode === 'modified_after_review') {
     const postMod = Array.isArray(analysis.postReviewModifiedFiles) ? analysis.postReviewModifiedFiles : [];
-    if (postMod.length > 0) {
-      lines.push(`- 审后变动待复核文件（共 ${postMod.length} 个）：${postMod.slice(0, 12).join('、')}${postMod.length > 12 ? ` 等` : ''}`);
+    const postModText = formatGapItems(analysis.postModifiedGaps, postMod);
+    if (postModText) {
+      lines.push(`- 审后变动待复核文件与行段（共 ${postMod.length || analysis.postModifiedGaps?.length || 0} 个）：${postModText}`);
     }
     const priorMissedText = formatGapItems(analysis.priorMissedGaps, []);
     if (priorMissedText) {
@@ -1440,6 +1638,50 @@ function buildDailyReviewGateReason({
   return lines.join('\n');
 }
 
+/**
+ * 校验本轮最后一次实质写入之后，转录中是否确有一条 `git commit` 命令以退出码 0 实际执行成功（防 PreToolUse 提前落盘却在下游被拒或 commit 失败时绕过 Stop）
+ */
+function hasCompletedGitCommitAfterWrite(turnEntries, lastWriteTurnIndex) {
+  if (!Array.isArray(turnEntries) || !Number.isInteger(lastWriteTurnIndex)) return false;
+  let batch = null;
+  for (let i = 0; i < turnEntries.length; i += 1) {
+    const entry = turnEntries[i];
+    const typeUpper = String(entry?.type || '').toUpperCase();
+    if (typeUpper === 'TRANSCRIPT_GAP') {
+      batch?.discardUnnumbered();
+      continue;
+    }
+    if (typeUpper === 'PLANNER_RESPONSE') {
+      const plannerTsMs = Date.parse(entry.created_at || '');
+      batch = Array.isArray(entry.tool_calls) && entry.tool_calls.length > 0
+        ? pendingToolBatch(entry.tool_calls.map((tc) => {
+            const lower = String(tc?.name || '').trim().toLowerCase();
+            const args = parseToolArgsObject(tc?.args ?? tc?.arguments ?? tc?.input);
+            const cmd = lower === 'run_command' ? unwrapString(args.CommandLine ?? args.command ?? args.cmd) : '';
+            return {
+              callKey: toolCallKey(tc?.id ?? tc?.tool_call_id ?? tc?.toolCallId),
+              turnIndex: i,
+              tsMs: plannerTsMs,
+              isGitCommit: Boolean(cmd && isGitCommitCommand(cmd))
+            };
+          }))
+        : null;
+      continue;
+    }
+    if (typeUpper === 'GENERIC' && batch) {
+      const call = batch.take(entry);
+      if (!call || !call.isGitCommit || call.turnIndex <= lastWriteTurnIndex) continue;
+      const entryTsMs = Date.parse(entry.created_at || '');
+      if (Number.isFinite(entryTsMs) && Number.isFinite(call.tsMs) && entryTsMs < call.tsMs) continue;
+      const header = resultHeader(entry.content);
+      if (classifyToolResult(entry, { command: true }) === 'completed' && commandExitCode(header.body) === 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) {
   const { settings, dataDir, appDataDir, now = Date.now() } = ctx;
   const qg = settings?.modules?.quotaGuard;
@@ -1475,6 +1717,7 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
 
   const minSubstantiveFiles = clampInt(dr.minSubstantiveFiles, 1, 50, 3);
   const minChangedLines = clampInt(dr.minChangedLines, 10, 5000, 60);
+  const minFileTriggerLines = clampInt(dr.minFileTriggerLines, 1, minChangedLines, DEFAULT_MIN_FILE_TRIGGER_LINES);
   const maxIntercepts = clampInt(dr.maxInterceptsPerBatch, 1, 5, 2);
 
   let batch;
@@ -1497,16 +1740,46 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
     workspaceRoots,
     minSubstantiveFiles,
     minChangedLines,
+    minFileTriggerLines,
     knownReviewSubagentIds,
     brainConvDir
   });
 
-  if (!skippedByTag && batch) {
+  const wsNormForReceipt = normalizeRawFilePath(resolveWorkspaceHintFromPayload(payload)).toLowerCase();
+  const filesDigestForReceipt = createHash('sha256')
+    .update(JSON.stringify([wsNormForReceipt, analysis.substantiveFiles, analysis.changedLines]))
+    .digest('hex')
+    .slice(0, 24);
+  const commitPassedKey = analysis.anchored && analysis.writeAnchor
+    ? `${conversationId}::dailyReviewCommitPassed::${analysis.writeAnchor}::${filesDigestForReceipt}`
+    : '';
+  const commitReceipt = exitKind === 'stop' && commitPassedKey &&
+    (analysis.reasonCode === 'reviewed' || analysis.reasonCode === 'targeted_fix_after_review')
+    ? getStateKey(commitPassedKey, { dataDir, now })
+    : null;
+  const hasCommitPassReceipt = Boolean(
+    commitReceipt &&
+    batch &&
+    hasCompletedGitCommitAfterWrite(batch.entries, analysis.lastWriteTurnIndex)
+  );
+
+  if (!skippedByTag && batch && !hasCommitPassReceipt) {
     const latest = batch.requests.at(-1);
     const wsRoot = resolveWorkspaceHintFromPayload(payload);
     if (analysis.reasonCode === 'modified_after_review') {
-      // 保留 modified_after_review 主因语义，仅补充检查“审前已改且审后未动文件”是否仍有首轮漏审行段
-      const postKeys = new Set(batch.writes.filter(w => w.seq > latest.seq).map(w => w.fileKey));
+      // 保留 modified_after_review 主因语义，附带精确审后变动行段与审前未动文件首轮漏审行段
+      const postWrites = batch.writes.filter(w => w.seq > latest.seq);
+      if (postWrites.length > 0) {
+        const postGapInfo = inspectDailyReviewFileGaps({
+          writes: postWrites,
+          workspaceRoot: wsRoot,
+          turnStartedAt: analysis.lastUserTsMs
+        });
+        if (postGapInfo?.gaps?.length) {
+          analysis.postModifiedGaps = postGapInfo.gaps;
+        }
+      }
+      const postKeys = new Set(postWrites.map(w => w.fileKey));
       const untouchedPriorWrites = batch.writes.filter(w => w.seq < latest.seq && !postKeys.has(w.fileKey));
       if (untouchedPriorWrites.length > 0) {
         const priorCheck = unverifiedReviewFiles({
@@ -1515,6 +1788,7 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
           conversationId,
           appDataDir,
           workspaceRoot: wsRoot,
+          turnStartedAt: analysis.lastUserTsMs,
           detailed: true
         });
         if (priorCheck?.gaps?.length) {
@@ -1535,6 +1809,7 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
         conversationId,
         appDataDir,
         workspaceRoot: wsRoot,
+        turnStartedAt: analysis.lastUserTsMs,
         detailed: true
       });
       if (!verified || verified.missingFiles.length) {
@@ -1542,6 +1817,7 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
         analysis.reasonCode = 'unverified_delegation';
         analysis.missingFiles = verified ? verified.missingFiles : null;
         analysis.missingGaps = verified ? verified.gaps : [];
+        analysis.verificationDiagnostics = verified ? verified.diagnostics : null;
       }
     }
   }
@@ -1566,8 +1842,14 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
   if (!analysis.needsReview) {
     if (analysis.reasonCode === 'reviewed') {
       recordOutcomeOnce('passedReviewed');
+      if (exitKind === 'commit' && commitPassedKey) {
+        markStateKey(commitPassedKey, { writeAnchor: analysis.writeAnchor, reasonCode: 'reviewed' }, { dataDir, now });
+      }
     } else if (analysis.reasonCode === 'targeted_fix_after_review') {
       recordOutcomeOnce('passedTargetedFix');
+      if (exitKind === 'commit' && commitPassedKey) {
+        markStateKey(commitPassedKey, { writeAnchor: analysis.writeAnchor, reasonCode: 'targeted_fix_after_review' }, { dataDir, now });
+      }
     }
     return null;
   }
@@ -1680,6 +1962,7 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
     analysis,
     minSubstantiveFiles,
     minChangedLines,
+    minFileTriggerLines,
     attemptNumber: nextCount,
     maxIntercepts,
     reviewSkillPath,
@@ -1730,4 +2013,282 @@ export function evaluateDailyReviewCommitGate(payload, args, ctx, { getHierarchy
  */
 export function evaluateDailyReviewStopGate(payload, ctx, { getHierarchy } = {}) {
   return evaluateDailyReviewCore('stop', payload, ctx, { getHierarchy });
+}
+
+/**
+ * 出口 C：PreInvocation 事件驱动前置审前预检（把缺口发现左移到模型动笔写结项汇报之前）
+ * - 仅在 invocationNum > 0 且紧邻上一批刚收到「独立审查员回报」或「审后大改后构测通过」时激活，常规改码步零干预；
+ * - 绝不消耗 Stop 门禁的 maxInterceptsPerBatch 配额，仅作单次精准前置提醒。
+ */
+export function evaluateDailyReviewPreInvocation(payload, ctx, { getHierarchy } = {}) {
+  try {
+    const { settings, dataDir, appDataDir, now = Date.now() } = ctx;
+    const qg = settings?.modules?.quotaGuard;
+    const dr = qg?.dailyReview;
+    if (!settings?.enabled || !qg?.enabled || !dr || dr.enabled === false || dr.stopGateEnabled === false) return null;
+    if (Number(payload?.invocationNum ?? 0) <= 0) return null;
+
+    const conversationId = String(payload?.conversationId || '').trim();
+    if (!conversationId) return null;
+
+    const lastUserInput = String(payload?.lastUserInput || '');
+    if (hasEscapeHatch(lastUserInput, '#skip-review')) return null;
+
+    const hierarchy = typeof getHierarchy === 'function' ? getHierarchy() : null;
+    if (hierarchy?.self?.isChild) return null;
+    if (hierarchy?.self?.isAutomation || isAutomationHookPayload(payload)) return null;
+    if (isSwarmManagedSession(payload, ctx)) return null;
+    if (isLowQuotaProtected(conversationId, ctx)) return null;
+
+    const transcriptPath = resolveTranscriptPath(payload, { appDataDir });
+    if (!transcriptPath) return null;
+
+    const rawEntries = readTranscriptTailEntries(transcriptPath);
+    if (rawEntries.length === 0) return null;
+
+    let lastUserIdx = -1;
+    for (let i = rawEntries.length - 1; i >= 0; i -= 1) {
+      if (String(rawEntries[i]?.type || '').toUpperCase() === 'USER_INPUT') {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const rawTurn = lastUserIdx >= 0 ? rawEntries.slice(lastUserIdx + 1) : rawEntries;
+    let lastPlannerIdx = -1;
+    for (let i = rawTurn.length - 1; i >= 0; i -= 1) {
+      if (String(rawTurn[i]?.type || '').toUpperCase() === 'PLANNER_RESPONSE') {
+        lastPlannerIdx = i;
+        break;
+      }
+    }
+    if (lastPlannerIdx < 0 || lastPlannerIdx >= rawTurn.length - 1) return null;
+
+    const knownReviewSubagentIds = loadKnownReviewSubagentIds(transcriptPath, conversationId, appDataDir);
+    const lastPlannerRaw = rawTurn[lastPlannerIdx];
+    const lastPlannerHasExecTool = Array.isArray(lastPlannerRaw?.tool_calls) && lastPlannerRaw.tool_calls.some((tc) => {
+      const lower = String(tc?.name || '').trim().toLowerCase();
+      if (lower === 'run_command' || /^(?:mcp_agy-fast_fast_run_checks|fast_run_checks|mcp__agy-fast__fast_run_checks)$/.test(lower)) return true;
+      if (lower === 'call_mcp_tool') {
+        const a = parseToolArgsObject(tc?.args ?? tc?.arguments ?? tc?.input);
+        return /^(?:fast_)?run_checks$/i.test(unwrapString(a.ToolName ?? a.toolName));
+      }
+      return false;
+    });
+    const tailEntries = rawTurn.slice(lastPlannerIdx + 1);
+
+    let justReceivedReviewReply = false;
+    let mayHaveBuildOrTestCompletion = false;
+    for (const e of tailEntries) {
+      const t = String(e?.type || '').toUpperCase();
+      if (t === 'SYSTEM_MESSAGE' && typeof e.content === 'string') {
+        const m = PARENT_MESSAGE_SENDER_RE.exec(e.content);
+        if (m && m[1] && knownReviewSubagentIds.has(m[1])) {
+          justReceivedReviewReply = true;
+        } else if (e.content.includes('finished with result:') || /\/task-\d+\b/.test(e.content)) {
+          mayHaveBuildOrTestCompletion = true;
+        }
+      } else if (t === 'GENERIC' && lastPlannerHasExecTool && typeof e.content === 'string') {
+        mayHaveBuildOrTestCompletion = true;
+      }
+    }
+    if (!justReceivedReviewReply && !mayHaveBuildOrTestCompletion) return null;
+
+    const entries = hydrateTruncatedTurnEntries(rawEntries, transcriptPath);
+    const brainConvDir = resolveBrainConversationDirForReview(transcriptPath, conversationId, appDataDir);
+    const minSubstantiveFiles = clampInt(dr.minSubstantiveFiles, 1, 50, 3);
+    const minChangedLines = clampInt(dr.minChangedLines, 10, 5000, 60);
+    const minFileTriggerLines = clampInt(dr.minFileTriggerLines, 1, minChangedLines, DEFAULT_MIN_FILE_TRIGGER_LINES);
+    const workspaceRoots = [
+      payload.cwd,
+      payload.workspaceRoot,
+      ...(Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [])
+    ];
+
+    let batch = null;
+    const analysis = analyzeCurrentTurnDailyReview(entries, {
+      onReviewBatch: (value) => { batch = value; },
+      workspaceRoots,
+      minSubstantiveFiles,
+      minChangedLines,
+      minFileTriggerLines,
+      knownReviewSubagentIds,
+      brainConvDir
+    });
+    if (!analysis.meetsThreshold || !batch) return null;
+
+    const wsRoot = resolveWorkspaceHintFromPayload(payload);
+
+    // 场景 A：刚回收审查员回报且本轮已满足审查顺序 -> 在写结项汇报前提前校验覆盖账
+    if (justReceivedReviewReply && (analysis.reasonCode === 'reviewed' || analysis.reasonCode === 'targeted_fix_after_review')) {
+      const latest = batch.requests.at(-1);
+      const isTargetedFix = analysis.reasonCode === 'targeted_fix_after_review';
+      const writes = isTargetedFix ? batch.writes.filter(w => w.seq < latest.seq) : batch.writes;
+      const exemptPostWrites = isTargetedFix ? batch.writes.filter(w => w.seq > latest.seq) : [];
+      const verified = unverifiedReviewFiles({
+        ...batch,
+        writes,
+        exemptPostWrites,
+        conversationId,
+        appDataDir,
+        workspaceRoot: wsRoot,
+        turnStartedAt: analysis.lastUserTsMs,
+        detailed: true
+      });
+      if (!verified || verified.diagnostics?.runningCount > 0 || verified.missingFiles.length === 0) {
+        return null;
+      }
+      const gapText = formatGapItems(verified.gaps, verified.missingFiles);
+      if (!gapText) return null;
+      const gapHash = createHash('sha256').update(gapText).digest('hex').slice(0, 16);
+      const dedupeKey = `${conversationId}::preReviewGap::${analysis.writeAnchor}::${gapHash}`;
+      if (hasStateKey(dedupeKey, { dataDir, now })) return null;
+      markStateKey(dedupeKey, { writeAnchor: analysis.writeAnchor, gaps: verified.missingFiles }, { dataDir, now });
+      return {
+        injectSteps: [{
+          systemMessage: {
+            systemMessage: `【天工审前预检】刚回收的独立审查回报尚有未覆盖改动行段：${gapText}。请在写结项汇报前，先通过 send_message 请原审查员定向 read_file 补读上述行段并回报（避免收尾时被 Stop 门禁打回重写）。`
+          }
+        }]
+      };
+    }
+
+    // 场景 B：审后又大改且刚跑完构测成功 -> 在写总结前提前给出精确复审行号清单（严格经 pendingToolBatch 与 parseBatchCheckReceipts 配对）
+    if (mayHaveBuildOrTestCompletion && analysis.reasonCode === 'modified_after_review') {
+      const turnEntries = batch.entries;
+      const memberDir = brainConvDir ? join(brainConvDir, '.system_generated') : '';
+      let verifiedBuildOrTest = false;
+      const bgTasks = new Map();
+      let hydLastPlannerIdx = -1;
+      for (let i = turnEntries.length - 1; i >= 0; i -= 1) {
+        if (String(turnEntries[i]?.type || '').toUpperCase() === 'PLANNER_RESPONSE') {
+          hydLastPlannerIdx = i;
+          break;
+        }
+      }
+
+      const buildCallSpec = (tc, stepIndex, atMs) => {
+        const lower = String(tc?.name || '').trim().toLowerCase();
+        const args = parseToolArgsObject(tc?.args ?? tc?.arguments ?? tc?.input);
+        const callKey = toolCallKey(tc?.id ?? tc?.tool_call_id ?? tc?.toolCallId);
+        if (lower === 'run_command') {
+          return { callKey, kind: 'run_command', command: unwrapString(args.CommandLine ?? args.command ?? args.cmd), stepIndex, atMs };
+        }
+        if (/^(?:mcp_agy-fast_fast_run_checks|fast_run_checks|mcp__agy-fast__fast_run_checks)$/.test(lower)) {
+          return { callKey, kind: 'fast_run_checks', args, stepIndex, atMs };
+        }
+        if (lower === 'call_mcp_tool' && /^(?:fast_)?run_checks$/i.test(unwrapString(args.ToolName ?? args.toolName))) {
+          return { callKey, kind: 'fast_run_checks', args: parseToolArgsObject(args.Arguments ?? args.arguments), stepIndex, atMs };
+        }
+        return { callKey, kind: 'other', stepIndex, atMs };
+      };
+
+      let callBatch = null;
+      for (let i = 0; i < turnEntries.length; i += 1) {
+        const e = turnEntries[i];
+        const t = String(e?.type || '').toUpperCase();
+        if (t === 'TRANSCRIPT_GAP') {
+          callBatch?.discardUnnumbered();
+          continue;
+        }
+        if (t === 'PLANNER_RESPONSE') {
+          const explicitStep = parseExplicitStepIndex(e.step_index);
+          const stepIndex = explicitStep !== null ? explicitStep : i;
+          const atMs = Date.parse(e.created_at || '') || 0;
+          callBatch = Array.isArray(e.tool_calls) && e.tool_calls.length > 0
+            ? pendingToolBatch(e.tool_calls.map((tc) => buildCallSpec(tc, stepIndex, atMs)))
+            : null;
+          continue;
+        }
+        if (t === 'GENERIC' && callBatch) {
+          const call = callBatch.take(e);
+          if (!call) continue;
+          const header = resultHeader(e.content);
+          if (call.kind === 'run_command') {
+            const cls = classifyToolResult(e, { command: true });
+            if (cls === 'started' && call.command) {
+              const tid = String(e.task_id ?? e.taskId ?? extractBackgroundTaskId(header.body)).trim();
+              if (tid) {
+                const explicitStep = parseExplicitStepIndex(e.step_index);
+                const taskStepMatch = /\/task-(\d+)$/.exec(tid);
+                const taskStep = explicitStep !== null
+                  ? explicitStep
+                  : (taskStepMatch ? Number(taskStepMatch[1]) : call.stepIndex);
+                bgTasks.set(tid, { command: call.command, step: taskStep, at: call.atMs });
+              }
+            } else if (i > hydLastPlannerIdx && cls === 'completed' && commandExitCode(header.body) === 0) {
+              const cmdKind = classifyShellCommand(call.command);
+              if (cmdKind === 'build_or_unit' || cmdKind === 'live') {
+                verifiedBuildOrTest = true;
+              }
+            }
+          } else if (i > hydLastPlannerIdx && call.kind === 'fast_run_checks') {
+            const checkReceipts = parseBatchCheckReceipts({ args: call.args, header, entry: e, at: call.atMs, completedAt: Date.parse(header.completed || e.created_at || '') || call.atMs });
+            if (
+              checkReceipts.length > 0 &&
+              checkReceipts.every((r) => r.passed) &&
+              checkReceipts.some((r) => {
+                const k = classifyShellCommand(r.command);
+                return k === 'build_or_unit' || k === 'live';
+              })
+            ) {
+              verifiedBuildOrTest = true;
+            }
+          }
+        } else if (i > hydLastPlannerIdx && t === 'SYSTEM_MESSAGE' && bgTasks.size > 0 && memberDir) {
+          const done = hostTaskResult(e, memberDir, bgTasks);
+          if (done && done.exit_code === 0) {
+            const info = bgTasks.get(done.task_id);
+            const cmdKind = info?.command ? classifyShellCommand(info.command) : 'ignored';
+            if (cmdKind === 'build_or_unit' || cmdKind === 'live') {
+              verifiedBuildOrTest = true;
+            }
+          }
+        }
+      }
+      if (!verifiedBuildOrTest) return null;
+
+      const dedupeKey = `${conversationId}::prePostReviewRemind::${analysis.writeAnchor}`;
+      if (hasStateKey(dedupeKey, { dataDir, now })) return null;
+
+      const latest = batch.requests.at(-1);
+      const postWrites = batch.writes.filter(w => w.seq > latest.seq);
+      const postGapInfo = inspectDailyReviewFileGaps({
+        writes: postWrites,
+        workspaceRoot: wsRoot,
+        turnStartedAt: analysis.lastUserTsMs
+      });
+      const postText = formatGapItems(postGapInfo?.gaps, analysis.postReviewModifiedFiles);
+
+      const postKeys = new Set(postWrites.map(w => w.fileKey));
+      const untouchedPriorWrites = batch.writes.filter(w => w.seq < latest.seq && !postKeys.has(w.fileKey));
+      let priorText = '';
+      if (untouchedPriorWrites.length > 0) {
+        const priorCheck = unverifiedReviewFiles({
+          ...batch,
+          writes: untouchedPriorWrites,
+          conversationId,
+          appDataDir,
+          workspaceRoot: wsRoot,
+          turnStartedAt: analysis.lastUserTsMs,
+          detailed: true
+        });
+        if (priorCheck?.gaps?.length) {
+          priorText = `；另请一并补查首轮漏覆：${formatGapItems(priorCheck.gaps, [])}`;
+        }
+      }
+
+      markStateKey(dedupeKey, { writeAnchor: analysis.writeAnchor }, { dataDir, now });
+      return {
+        injectSteps: [{
+          systemMessage: {
+            systemMessage: `【天工审前预检】上次审查后又改动了约 ${analysis.postReviewChangedLines} 行（${analysis.postReviewModifiedFiles.length} 个文件），尚未完成定向复审。建议在写结项汇报前，先通过 send_message 唤醒原审查员仅复核以下精确行段：${postText}${priorText}。`
+          }
+        }]
+      };
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
 }
