@@ -28,6 +28,8 @@ import { appendPendingSignal } from '../../core/friction-log.mjs';
 import { formatHostSubagentModelArg, isThirdPartyModel } from '../../core/models.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
 import { formatTaskBoardCompactionMessage, readWorkspaceTaskBoard } from '../../core/task-board.mjs';
+import { auditPersonalRules, formatPersonalRulesAuditText } from '../../core/personal-rules-audit.mjs';
+import { readPersonalDocsConfigForDelivery } from '../../core/tiangong-home.mjs';
 import { workspaceHash } from '../../core/workspace-key.mjs';
 import { extractUserRequestPlainText, hasUserDirective } from './escape-hatch.mjs';
 import {
@@ -58,6 +60,36 @@ import {
 } from './helpers.mjs';
 
 const NO_DELEGATION = /(?:单会话|单人完成|(?:禁(?:止)?|不要|不许|不得|不|别|勿|无需)\s*(?:派工|派人|分工|委派|开蜂群|(?:使用|用|开|启用|调用)?(?:子代理|子会话|蜂群|\s*\/swarm\b))|\b(?:no\s+(?:delegation|subagents?|swarm)|single[- ]session|do not delegate)\b)/i;
+const PERSONAL_RULES_TIDY_ACTION_RE = /(?:整理|瘦身|拆分|拆解|精简|压缩|体检|审计|梳理|归类|挂接|接入|建索引|清理)/;
+const PERSONAL_RULES_TIDY_TARGET_RE = /(?:个人规则|全局规则|环境规则|环境文档|环境笔记|本机环境|个人文档|个人笔记|全局约定|CLAUDE\.md|AGENTS\.md)/i;
+const PERSONAL_RULES_CODE_DEV_EXCLUDE_RE = /(?:天工(?:源码|仓库|代码|项目|模块)|在天工里(?:开发|实现|加入|写)|(?:新建|修改|调试)\s*(?:personal-docs|personal-rules-audit|on-demand-inject))/i;
+const PERSONAL_RULES_AUDIT_HINT_COOLDOWN_MS = 7 * 24 * 3600 * 1000;
+const PERSONAL_RULES_AUDIT_DISMISS_MS = 30 * 24 * 3600 * 1000;
+
+export function detectPersonalRulesTidyIntent(rawUserText = '') {
+  const plain = extractUserRequestPlainText(rawUserText);
+  if (!plain || plain.length < 4) return false;
+  if (PERSONAL_RULES_CODE_DEV_EXCLUDE_RE.test(plain)) return false;
+  if (!PERSONAL_RULES_TIDY_ACTION_RE.test(plain)) return false;
+  if (!PERSONAL_RULES_TIDY_TARGET_RE.test(plain)) return false;
+  // 排除明确否定（如“不用整理个人规则”）
+  if (/(?:不要|不用|别|无需|先不)\s*(?:整理|瘦身|拆分|精简|压缩|体检)/.test(plain)) return false;
+  return true;
+}
+
+function buildPersonalRulesTidyProtocolText(report) {
+  const summaryText = formatPersonalRulesAuditText(report);
+  return [
+    '【天工个人规则瘦身与节级索引托管规程（按需唤醒）】',
+    '用户正在请求整理/拆分个人规则或将个人环境文档接入天工节级索引，请严格按 4 步执行（严禁未经确认直接改写手写全局规则）：',
+    '1. 核对下方实时确定性体检账单（如需完整明细可运行 `node "<PLUGIN_ROOT>/dist/personal-rules-audit-cli.mjs" --text`）；',
+    '2. 先向用户展示「四栏拆分预览表」并等待拍板：① 保留在极简通用常驻核（<=50 行）；② 独立留给各宿主的薄适配层（消灭先加载再覆写）；③ 下沉到 `~/.tiangong/personal/rules/*.md` 的情景规则分片（可附轻量 `<!-- tg: keywords=...; paths=...; commands=... -->`）；④ 保留原位或拆主题、以 `pointer` 敏感指针模式登记进 `~/.tiangong/config.json` `personalDocs.sources` 的重型环境档案；',
+    '3. 用户确认后再动原文件：先在 `~/.tiangong/backups/` 落时间戳备份，再执行拆分落盘与登记，绝不丢失原条款；',
+    '4. 完成后重跑 `personal-rules-audit-cli.mjs --text` 核验常驻展开体积下降、0 跨宿主污染、目标文档全部纳入节级索引。',
+    '',
+    summaryText
+  ].join('\n');
+}
 const UI_CRAFT_SLASH_RE = /(?:^|[\s(（【\[])\/ui-craft(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
 const SCULTA_SLASH_RE = /(?:^|[\s(（【\[])\/sculta(?:-3d)?(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
 const UI_CRAFT_TRANSCRIPT_TAIL_BYTES = 512 * 1024;
@@ -1357,6 +1389,68 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
             }, { dataDir });
             emitInjectSignal('task_board', 'compaction');
           }
+        }
+      }
+    }
+  }
+
+  // 通道 I：个人规则与环境文档托管整理按需唤醒（I-1 意图唤醒 + I-2 首轮 7 天冷却膨胀轻提醒，零常驻前缀开销）
+  if (!isChild && !hasEscapeHatch(lastUserInput, '#skip-personal-audit')) {
+    const tiangongHomeOpt = ctx.tiangongHome || ctx.home;
+    const auditOpts = {
+      dataDir,
+      host: ctx.host || 'antigravity',
+      ...(tiangongHomeOpt ? { tiangongHome: tiangongHomeOpt } : {}),
+      ...(ctx.homeDir ? { homeDir: ctx.homeDir } : {}),
+      ...(ctx.agConfigRoot ? { agConfigRoot: ctx.agConfigRoot } : {}),
+      ...(ctx.claudeConfigDir ? { claudeConfigDir: ctx.claudeConfigDir } : {}),
+      ...(ctx.codexConfigDir ? { codexConfigDir: ctx.codexConfigDir } : {}),
+      ...(ctx.dryRun ? { noCache: true, noWrite: true } : {})
+    };
+    const isTidyIntent = detectPersonalRulesTidyIntent(lastUserInput);
+    if (isTidyIntent) {
+      const compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
+      const turnAnchor = `${Number(payload?.initialNumSteps || 0)}:${createHash('sha256').update(lastUserInput).digest('hex').slice(0, 12)}`;
+      const tidyKey = `${conversationId}::onDemandPersonalRulesTidy`;
+      const prevTidy = getStateKey(tidyKey, { dataDir, now });
+      if (!prevTidy || prevTidy.turnAnchor !== turnAnchor || Number(prevTidy.compactionCount || 0) !== compactionCount) {
+        const report = auditPersonalRules(auditOpts);
+        const protocolText = buildPersonalRulesTidyProtocolText(report);
+        if (!ctx.dryRun) {
+          markStateKey(tidyKey, { turnAnchor, compactionCount, injectedAt: now }, { dataDir, now });
+          emitInjectSignal('personal_rules_tidy', 'user_intent');
+        }
+        injectSteps.push({
+          systemMessage: { systemMessage: protocolText }
+        });
+      }
+    } else if (Number(payload?.invocationNum) === 0) {
+      const pdCfg = readPersonalDocsConfigForDelivery({
+        dataDir,
+        ...(tiangongHomeOpt ? { tiangongHome: tiangongHomeOpt } : {}),
+        homeDir: ctx.homeDir
+      });
+      const dismissedAt = Number(pdCfg.auditReminderDismissedAt || 0);
+      const globalHintKey = '__global__::personalRulesAuditHint';
+      const prevHint = getStateKey(globalHintKey, { dataDir, now });
+      const inCooldown = prevHint && (now - Number(prevHint.remindedAt || 0)) < PERSONAL_RULES_AUDIT_HINT_COOLDOWN_MS;
+      const inDismiss = dismissedAt > 0 && (now - dismissedAt) < PERSONAL_RULES_AUDIT_DISMISS_MS;
+      if (!inCooldown && !inDismiss && !pdCfg.unreadable) {
+        const report = auditPersonalRules(auditOpts);
+        if (report.shouldSuggestTidy) {
+          const kb = (report.summary.totalExpandedBytes / 1024).toFixed(1);
+          const reasons = [];
+          if (report.summary.totalExpandedBytes >= report.thresholds.highWarnBytes) reasons.push(`常驻展开 ${kb} KB`);
+          if (report.summary.crossHostIssueCount > 0) reasons.push(`含 ${report.summary.crossHostIssueCount} 处跨宿主无效条款`);
+          if (report.summary.unindexedLargeDocCount > 0) reasons.push(`${report.summary.unindexedLargeDocCount} 份超长参考文档未建节级索引`);
+          const hintLine = `【天工个人规则健康提示】检测到全局常驻规则存在膨胀/冗余（${reasons.join('，')}）；随时可对天工说「帮我整理瘦身个人规则」获取只读体检与拆分预览（7 天内不重复提示，单次跳过 #skip-personal-audit）。`;
+          if (!ctx.dryRun) {
+            markStateKey(globalHintKey, { remindedAt: now, status: report.status, bytes: report.summary.totalExpandedBytes }, { dataDir, now });
+            emitInjectSignal('personal_rules_tidy', 'bloat_hint');
+          }
+          injectSteps.push({
+            systemMessage: { systemMessage: hintLine }
+          });
         }
       }
     }

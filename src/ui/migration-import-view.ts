@@ -86,6 +86,43 @@ interface ClaudeMdHint {
   agentsRulePath: string;
 }
 
+interface PersonalDocSourceInfo {
+  path: string;
+  displayPath: string;
+  mode: string;
+  sensitive: boolean;
+  enabled: boolean;
+  exists: boolean;
+  label: string;
+  hosts: string[];
+}
+
+interface PersonalDocsStatus {
+  configOk: boolean;
+  configError?: { code: string; message: string } | null;
+  enabled: boolean;
+  audit: {
+    status: 'healthy' | 'warn' | 'critical';
+    summary: {
+      expandedFiles: number;
+      totalExpandedLines: number;
+      totalExpandedBytes: number;
+      crossHostIssueCount: number;
+      unindexedLargeDocCount: number;
+    };
+    personalDocs: {
+      enabled: boolean;
+      defaultDir: string;
+      fileCount: number;
+      sectionCount: number;
+      pointerCount: number;
+      contentCount: number;
+      configuredSources: PersonalDocSourceInfo[];
+    };
+    suggestions: string[];
+  };
+}
+
 const RELOCATION_DB_LABELS: Record<string, string> = {
   moved: '已移入天工目录备份',
   nothing: '插件数据目录里没有旧库',
@@ -152,8 +189,11 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
   let working = false;
   let migration: MigrationStatus | null = null;
   let sources: SourceStatus[] = [];
+  let personalDocs: PersonalDocsStatus | null = null;
   let rules: RulesStatus | null = null;
   let claudeMdHints: ClaudeMdHint[] = [];
+  let draftSourcePath = '';
+  let draftSourceMode = 'auto';
 
   function section(title: string, id: string): HTMLElement {
     const sec = createEl('section', 'card evo-mi-section');
@@ -169,6 +209,93 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
     if (attr) v.setAttribute('data-mi-field', attr);
     row.appendChild(v);
     parent.appendChild(row);
+  }
+
+  function renderPersonalDocs(): HTMLElement {
+    const sec = section('个人规则与环境索引', 'evo-mi-personal-docs');
+    sec.appendChild(createEl('p', 'hint', '只读节级索引：把低频个人规则和重型环境档案从常驻规则下沉到按需送达；敏感环境文档仅送行号指针，不向无关会话泄露正文。'));
+    if (!personalDocs) {
+      sec.appendChild(createEl('p', 'hint', '未读取到个人规则索引状态。'));
+      return sec;
+    }
+    const { audit } = personalDocs;
+    const head = createEl('div', 'evo-mi-source-head');
+    const swId = 'evo-mi-personal-docs-enabled';
+    const lbl = createEl('label', 'evo-mc-switch-label', '启用个人规则与环境节级索引');
+    lbl.setAttribute('for', swId);
+    const sw = createEl('input') as HTMLInputElement;
+    sw.type = 'checkbox';
+    sw.id = swId;
+    sw.setAttribute('switch', '');
+    sw.checked = personalDocs.enabled;
+    sw.disabled = working || !personalDocs.configOk;
+    sw.addEventListener('change', () => { void togglePersonalDocsEnabled(sw.checked); });
+    head.append(lbl, sw);
+
+    const statusTone = audit.status === 'critical' ? 'is-danger' : (audit.status === 'warn' ? 'is-warn' : 'is-ok');
+    const statusLabel = audit.status === 'critical'
+      ? '常驻规则逼近截断线'
+      : (audit.status === 'warn' ? '建议瘦身或建索引' : '常驻体积健康');
+    const pill = createEl('span', `status-pill ${statusTone}`, statusLabel);
+    pill.setAttribute('data-personal-audit-status', audit.status);
+    head.appendChild(pill);
+    sec.appendChild(head);
+
+    const kb = (audit.summary.totalExpandedBytes / 1024).toFixed(1);
+    kv(sec, '常驻展开体积', `${audit.summary.expandedFiles} 份 / ${audit.summary.totalExpandedLines} 行 / ${kb} KB（截断上限 24 KB）`, 'personal-expanded');
+    kv(sec, '已索引章节', `${audit.personalDocs.fileCount} 份文档 / ${audit.personalDocs.sectionCount} 节（正文 ${audit.personalDocs.contentCount}，指针 ${audit.personalDocs.pointerCount}）`, 'personal-indexed');
+    kv(sec, '默认目录', audit.personalDocs.defaultDir || '~/.tiangong/personal', 'personal-default-dir');
+
+    if (audit.suggestions.length > 0) {
+      const tipBox = createEl('div', 'evo-mi-warn');
+      for (const tip of audit.suggestions) {
+        tipBox.appendChild(createEl('p', 'hint', tip));
+      }
+      sec.appendChild(tipBox);
+    }
+
+    const list = audit.personalDocs.configuredSources || [];
+    if (list.length > 0) {
+      const ul = createEl('ul', 'evo-mi-list');
+      for (const item of list) {
+        const li = createEl('li', 'evo-mi-list-item');
+        const modeText = item.mode === 'pointer' || item.sensitive ? '指针/敏感' : (item.mode === 'content' ? '正文' : '自动');
+        const existsText = item.exists ? '' : '（路径不存在）';
+        li.appendChild(createEl('span', 'evo-mi-item-text', `${item.displayPath} [${modeText}]${existsText}`));
+        const delBtn = createButton('移除', 'btn btn-sm');
+        delBtn.disabled = working || !personalDocs.configOk;
+        delBtn.addEventListener('click', () => { void removePersonalSource(item.path); });
+        li.appendChild(delBtn);
+        ul.appendChild(li);
+      }
+      sec.appendChild(ul);
+    }
+
+    const form = createEl('div', 'evo-mi-inline-form');
+    const pathInput = createEl('input', 'evo-input') as HTMLInputElement;
+    pathInput.type = 'text';
+    pathInput.placeholder = '登记外部文档或目录路径，例如 ~/.claude/notes/本机环境.md';
+    pathInput.value = draftSourcePath;
+    pathInput.disabled = working || !personalDocs.configOk;
+    pathInput.addEventListener('input', () => { draftSourcePath = pathInput.value; });
+
+    const modeSelect = createEl('select', 'evo-select') as HTMLSelectElement;
+    for (const [val, text] of [['auto', '自动判定'], ['pointer', '指针/敏感'], ['content', '情景正文']]) {
+      const opt = createEl('option', '', text) as HTMLOptionElement;
+      opt.value = val;
+      if (val === draftSourceMode) opt.selected = true;
+      modeSelect.appendChild(opt);
+    }
+    modeSelect.disabled = working || !personalDocs.configOk;
+    modeSelect.addEventListener('change', () => { draftSourceMode = modeSelect.value; });
+
+    const addBtn = createButton('登记只读源', 'btn btn-sm');
+    addBtn.disabled = working || !personalDocs.configOk;
+    if (working) addBtn.setAttribute('aria-busy', 'true');
+    addBtn.addEventListener('click', () => { void addPersonalSource(); });
+    form.append(pathInput, modeSelect, addBtn);
+    sec.appendChild(form);
+    return sec;
   }
 
   function renderSources(): HTMLElement {
@@ -521,7 +648,7 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
     }
     const configSec = renderConfig();
     if (configSec) panel.appendChild(configSec);
-    panel.append(renderSources(), renderRules(), renderClaudeMd(), renderMigration());
+    panel.append(renderSources(), renderPersonalDocs(), renderRules(), renderClaudeMd(), renderMigration());
   }
 
   async function load() {
@@ -530,9 +657,10 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
     loadError = '';
     render();
     try {
-      const [mig, ext, rl, hints] = await Promise.all([
+      const [mig, ext, pd, rl, hints] = await Promise.all([
         deps.callHost('migration.getStatus', {}).catch(() => null),
         deps.callHost('external.getStatus', {}).catch(() => null),
+        deps.callHost('personalDocs.getStatus', {}).catch(() => null),
         deps.callHost('rules.getStatus', {}).catch(() => null),
         deps.callHost('external.listProjectRuleHints', {}).catch(() => null)
       ]) as Array<Record<string, unknown> | null>;
@@ -552,6 +680,7 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
         unlinked: Array.isArray(s.unlinked) ? s.unlinked : [],
         projects: Array.isArray(s.projects) ? s.projects : []
       })) : [];
+      personalDocs = pd && typeof pd.audit === 'object' ? pd as unknown as PersonalDocsStatus : null;
       rules = rl && typeof rl.rulesFilePath === 'string' ? rl as unknown as RulesStatus : null;
       claudeMdHints = Array.isArray(hints?.items) ? hints!.items as ClaudeMdHint[] : [];
       loadedOnce = true;
@@ -578,6 +707,40 @@ export function mountMigrationImport(panel: HTMLElement, deps: MigrationImportDe
       working = false;
       if (!disposed) await load();
     }
+  }
+
+  async function togglePersonalDocsEnabled(enabled: boolean) {
+    await runWork(async () => {
+      await deps.callHost('personalDocs.setEnabled', { enabled });
+      deps.onStatus?.(enabled ? '已启用个人规则与环境节级索引' : '已关闭个人规则与环境节级索引');
+      deps.onDataChanged?.();
+    });
+  }
+
+  async function addPersonalSource() {
+    const rawPath = draftSourcePath.trim();
+    if (!rawPath) {
+      deps.onStatus?.('请先输入要登记的本地 Markdown 文档或目录路径（支持 ~/ 开头）', true);
+      return;
+    }
+    await runWork(async () => {
+      const res = await deps.callHost('personalDocs.addSource', {
+        path: rawPath,
+        mode: draftSourceMode,
+        sensitive: draftSourceMode === 'pointer'
+      }) as { replaced?: boolean } | null;
+      draftSourcePath = '';
+      deps.onStatus?.(res?.replaced ? `已更新个人文档只读源：${rawPath}` : `已登记个人文档只读源：${rawPath}`);
+      deps.onDataChanged?.();
+    });
+  }
+
+  async function removePersonalSource(rawPath: string) {
+    await runWork(async () => {
+      await deps.callHost('personalDocs.removeSource', { path: rawPath });
+      deps.onStatus?.(`已移除个人文档只读源：${rawPath}`);
+      deps.onDataChanged?.();
+    });
   }
 
   async function setSourceEnabled(src: SourceStatus, enabled: boolean) {

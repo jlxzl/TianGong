@@ -53,6 +53,13 @@ import {
   setSkillHostEnabled,
   syncSkillLibrary
 } from '../core/skill-library.mjs';
+import {
+  addPersonalDocSource,
+  getPersonalDocsConfig,
+  removePersonalDocSource,
+  setPersonalDocsEnabled
+} from '../core/personal-docs.mjs';
+import { auditPersonalRules } from '../core/personal-rules-audit.mjs';
 
 /** 写入宿主技能列表或常驻规则后，运行中的会话下一轮会重建一次提示缓存 */
 export const CACHE_REBUILD_NOTE = '运行中的会话下一轮会重建一次提示缓存；默认等到没有运行中的会话且缓存过期后再写入。';
@@ -65,6 +72,10 @@ export const MEMORY_CONSOLE_RPC_METHODS = Object.freeze([
   'external.syncNow',
   'external.listProjectRuleHints',
   'external.addProjectRuleReference',
+  'personalDocs.getStatus',
+  'personalDocs.setEnabled',
+  'personalDocs.addSource',
+  'personalDocs.removeSource',
   'evolution.convertExternalMemory',
   'evolution.markExternalDuplicate',
   'skills.getStatus',
@@ -275,6 +286,43 @@ export function createMemoryConsoleRpc(ctx) {
           };
         }
         return failIfNotOk(addProjectClaudeMdReference(workspaceRoot, { appDataDir }));
+      }
+      case 'personalDocs.getStatus': {
+        const cfg = getPersonalDocsConfig({ dataDir });
+        const audit = auditPersonalRules({ dataDir, host: 'antigravity' });
+        return {
+          ok: true,
+          configOk: cfg.ok,
+          configError: cfg.ok ? null : { code: cfg.code, message: cfg.message },
+          enabled: cfg.config.enabled,
+          audit
+        };
+      }
+      case 'personalDocs.setEnabled': {
+        if (typeof params?.enabled !== 'boolean') throw createInvalidParamsError('参数 enabled 必须为布尔值。');
+        failIfNotOk(setPersonalDocsEnabled(params.enabled, { dataDir }));
+        if (typeof broadcastEvolutionUpdated === 'function') broadcastEvolutionUpdated({ action: 'personalDocs', enabled: params.enabled });
+        return { ok: true, enabled: params.enabled, audit: auditPersonalRules({ dataDir, host: 'antigravity' }) };
+      }
+      case 'personalDocs.addSource': {
+        const rawPath = typeof params?.path === 'string' ? params.path.trim() : '';
+        if (!rawPath) throw createInvalidParamsError('缺少文档或目录路径 path。');
+        const mode = typeof params?.mode === 'string' ? params.mode.trim().toLowerCase() : 'auto';
+        const res = failIfNotOk(addPersonalDocSource({
+          path: rawPath,
+          mode,
+          sensitive: params?.sensitive === true || mode === 'pointer',
+          label: typeof params?.label === 'string' ? params.label.trim() : ''
+        }, { dataDir }));
+        if (typeof broadcastEvolutionUpdated === 'function') broadcastEvolutionUpdated({ action: 'personalDocs', added: rawPath });
+        return { ok: true, replaced: Boolean(res.replaced), source: res.source, audit: auditPersonalRules({ dataDir, host: 'antigravity' }) };
+      }
+      case 'personalDocs.removeSource': {
+        const rawPath = typeof params?.path === 'string' ? params.path.trim() : '';
+        if (!rawPath) throw createInvalidParamsError('缺少要移除的路径 path。');
+        const res = failIfNotOk(removePersonalDocSource(rawPath, { dataDir }));
+        if (typeof broadcastEvolutionUpdated === 'function') broadcastEvolutionUpdated({ action: 'personalDocs', removed: rawPath });
+        return { ok: true, removed: Boolean(res.removed), audit: auditPersonalRules({ dataDir, host: 'antigravity' }) };
       }
       case 'evolution.convertExternalMemory': {
         const id = Number(params?.id);

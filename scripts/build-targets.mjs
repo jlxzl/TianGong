@@ -369,7 +369,8 @@ export async function buildAllTargets(options = {}) {
     ['src/cli/hygiene-audit-cli.mjs', 'hygiene-audit-cli.mjs'],
     ['src/cli/verification-cli.mjs', 'verification-cli.mjs'],
     ['src/cli/skill-audit-cli.mjs', 'skill-audit-cli.mjs'],
-    ['src/cli/repo-watch-cli.mjs', 'repo-watch-cli.mjs']
+    ['src/cli/repo-watch-cli.mjs', 'repo-watch-cli.mjs'],
+    ['src/cli/personal-rules-audit-cli.mjs', 'personal-rules-audit-cli.mjs']
   ];
   for (const [srcRel, outName] of sharedClis) {
     const claudeCliPath = join(targetClaudeOut, 'dist', outName);

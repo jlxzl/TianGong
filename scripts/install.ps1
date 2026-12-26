@@ -48,6 +48,7 @@ $files = @(
     @('dist\evolution-cli.mjs', 'dist\evolution-cli.mjs'),
     @('dist\skill-audit-cli.mjs', 'dist\skill-audit-cli.mjs'),
     @('dist\repo-watch-cli.mjs', 'dist\repo-watch-cli.mjs'),
+    @('dist\personal-rules-audit-cli.mjs', 'dist\personal-rules-audit-cli.mjs'),
     @('sidecars\native-bridge\main.mjs', 'sidecars\native-bridge\main.mjs'),
     @('sidecars\native-bridge\relaunch-antigravity.cmd', 'sidecars\native-bridge\relaunch-antigravity.cmd'),
     @('hooks.json', 'hooks.json'),

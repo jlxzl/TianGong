@@ -265,11 +265,16 @@ export function getTiangongBackupsDir(opts) {
   return join(resolveTiangongHome(opts), 'backups');
 }
 
+export function getPersonalDocsDir(opts) {
+  return join(resolveTiangongHomeForData(opts), 'personal');
+}
+
 /**
  * 默认配置：
  * - hosts.<宿主>.enabled：天工技能库生成到该宿主的用户级技能目录（AG 默认开；Claude 默认关，没有 Claude 配置目录时不可开）
  * - imports.<来源>：外部记忆导入（默认关闭）；links 为编码目录名到工作区的手动关联，hintDismissedAt 为一次性提示关闭时间，
  *   everEnabledAt 为第一次开启导入的时间（开启过又关闭的来源不再低频检测、不再提示）
+ * - personalDocs：用户个人情景规则与环境文档节级只读索引配置（默认开启；无文件/无登记源时零开销）
  */
 export function buildDefaultTiangongConfig(now = Date.now()) {
   return {
@@ -281,6 +286,11 @@ export function buildDefaultTiangongConfig(now = Date.now()) {
     },
     imports: {
       claude: { enabled: false, links: {}, hintDismissedAt: 0, everEnabledAt: 0 }
+    },
+    personalDocs: {
+      enabled: true,
+      sources: [],
+      auditReminderDismissedAt: 0
     }
   };
 }
@@ -350,6 +360,24 @@ export function readImportEnabledForDelivery(sourceId, opts = {}) {
   const home = resolveTiangongHomeForData(opts);
   const config = loadConfigFile(join(home, 'config.json'), { forDelivery: true });
   return config.ok ? config.raw?.imports?.[sourceId]?.enabled === true : null;
+}
+
+/**
+ * 送达前无锁快速读取个人规则与环境文档索引配置：配置不存在按默认开启（无源即零开销）；配置损坏时 Fail-Open 返回关闭。
+ */
+export function readPersonalDocsConfigForDelivery(opts = {}) {
+  const home = resolveTiangongHomeForData(opts);
+  const config = loadConfigFile(join(home, 'config.json'), { forDelivery: true });
+  if (!config.ok) {
+    return { enabled: false, sources: [], auditReminderDismissedAt: 0, unreadable: true };
+  }
+  const section = isPlainObject(config.raw?.personalDocs) ? config.raw.personalDocs : {};
+  return {
+    enabled: section.enabled !== false,
+    sources: Array.isArray(section.sources) ? section.sources : [],
+    auditReminderDismissedAt: Number(section.auditReminderDismissedAt) || 0,
+    unreadable: false
+  };
 }
 
 /**

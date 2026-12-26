@@ -80,6 +80,7 @@ DEPLOY_FILES=(
   "dist/evolution-cli.mjs"
   "dist/skill-audit-cli.mjs"
   "dist/repo-watch-cli.mjs"
+  "dist/personal-rules-audit-cli.mjs"
   "sidecars/native-bridge/sidecar.json"
   "sidecars/native-bridge/main.mjs"
   "sidecars/native-bridge/relaunch-antigravity.cmd"

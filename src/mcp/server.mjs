@@ -48,7 +48,7 @@ import {
   wrapUntrustedContent
 } from '../core/untrusted-fence.mjs';
 
-export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.0.1';
+export const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.1.0';
 const AGENT_TOOLS_DISABLED_MESSAGE = '天工服务器管理 Agent 协同工具当前未开启，请在左侧栏天工面板中启用。';
 const DEFAULT_LOG_BODY_MAX_CHARS = 6000;
 const DEFAULT_LOG_LINE_MAX_CHARS = 320;
@@ -421,10 +421,23 @@ export function formatMemorySearchResult(res, query) {
   res = redactCredentialsDeep(res).value;
   query = redactCredentialText(query);
   const items = res.items || [];
-  if (items.length === 0) return `未检索到与「${query}」相关的记忆`;
-  const lines = [`检索到 ${items.length} 条记忆${res.degradedLike ? '（短关键词按子串匹配）' : ''}，用 memory_get 取全文：`];
-  for (const m of items) {
-    lines.push(`- #${m.id} [${m.memoryType}] ${memoryReviewHint(m)}${m.title}（${SCOPE_LABELS[m.scope] || m.scope}${m.sourceType === 'external' ? '，外部' : ''}）— ${m.snippet || m.howToApply || ''}`);
+  const personalDocs = Array.isArray(res.personalDocs) ? res.personalDocs : [];
+  if (items.length === 0 && personalDocs.length === 0) return `未检索到与「${query}」相关的记忆`;
+  const lines = [];
+  if (items.length > 0) {
+    lines.push(`检索到 ${items.length} 条记忆${res.degradedLike ? '（短关键词按子串匹配）' : ''}，用 memory_get 取全文：`);
+    for (const m of items) {
+      lines.push(`- #${m.id} [${m.memoryType}] ${memoryReviewHint(m)}${m.title}（${SCOPE_LABELS[m.scope] || m.scope}${m.sourceType === 'external' ? '，外部' : ''}）— ${m.snippet || m.howToApply || ''}`);
+    }
+  }
+  if (personalDocs.length > 0) {
+    if (lines.length > 0) lines.push('');
+    lines.push(`【个人规则与环境文档】检索到 ${personalDocs.length} 个相关章节（勿传给 memory_get，按行段用 read_file 定点读取）：`);
+    for (const doc of personalDocs) {
+      const loc = `${String(doc.filePath || '').replace(/\\/g, '/')}#L${doc.startLine}-L${doc.endLine}`;
+      const tag = doc.mode === 'pointer' || doc.sensitive ? '指针/敏感' : '规则';
+      lines.push(`- [${tag}] ${doc.sectionPath}（${loc}）— ${doc.snippet || ''}`);
+    }
   }
   return lines.join('\n');
 }

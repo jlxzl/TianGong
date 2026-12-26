@@ -53,7 +53,13 @@ import {
 } from '../../core/memory-delivery-format.mjs';
 import { matchPathGlob, matchSegmentWildcard, normalizeGlobSegments, normalizeSlashes } from '../../core/path-glob.mjs';
 import { getEffectivePolicyMeta } from '../../core/project-policy.mjs';
-import { collectResidentCorpus, findResidentMemoryIds } from '../../core/resident-rules.mjs';
+import { collectResidentCorpus, findResidentMemoryIds, residentPathKey } from '../../core/resident-rules.mjs';
+import {
+  loadPersonalDocsIndex,
+  matchPersonalDocsForContext,
+  renderPersonalDocReminderBlock,
+  renderPersonalDocsSummaryLine
+} from '../../core/personal-docs.mjs';
 import { getStateKey, updateStateKey } from '../../core/state.mjs';
 import { normalizeWorkspaceRoot, resolveGitMainWorktreeRoot, workspaceHash } from '../../core/workspace-key.mjs';
 import { hasEscapeHatch } from './escape-hatch.mjs';
@@ -465,14 +471,31 @@ function loadDeliverableEntries(scope, ctx) {
   return entries.filter(e => (e.sourceType !== 'external' || ids?.has(e.id)) && e.tier !== 'T0' && hostAllows(e, DELIVERY_HOST_ID));
 }
 
-function computeResidency(entries, scope, ctx) {
-  if (entries.length === 0) return { resident: new Set(), indexResident: new Set() };
+function loadPersonalDocsForDelivery(ctx, extra = {}) {
+  const index = loadPersonalDocsIndex({
+    dataDir: ctx?.dataDir,
+    tiangongHome: ctx?.tiangongHome || ctx?.home,
+    homeDir: ctx?.homeDir,
+    host: ctx?.host || DELIVERY_HOST_ID,
+    ...extra
+  });
+  return index.enabled ? index.entries : [];
+}
+
+function collectResidencyInfo(entries, personalEntries, scope, ctx) {
+  if (entries.length === 0 && personalEntries.length === 0) {
+    return { resident: new Set(), indexResident: new Set(), residentPaths: new Set(), residentPersonalIds: [] };
+  }
   const corpus = collectResidentCorpus({
     appDataDir: ctx?.appDataDir,
     configRoot: ctx?.agConfigRoot,
     workspaceRoots: scope.workspaceRoots
   });
-  return findResidentMemoryIds(entries, corpus);
+  const res = findResidentMemoryIds(entries, corpus);
+  const residentPersonalIds = personalEntries
+    .filter((p) => p?.filePath && corpus.paths.has(residentPathKey(p.filePath)))
+    .map((p) => String(p.id));
+  return { ...res, residentPaths: corpus.paths, residentPersonalIds };
 }
 
 // =============================================================================
@@ -526,8 +549,9 @@ function evaluateSessionStart(payload, ctx, identity, scope) {
   const invNum = Number(payload?.invocationNum);
   if (!(invNum === 0)) return null;
   const entries = loadDeliverableEntries(scope, ctx);
+  const personalEntries = identity.isSubsession ? [] : loadPersonalDocsForDelivery(ctx);
   const initialSteps = Number(payload?.initialNumSteps);
-  if (!entries.length) {
+  if (!entries.length && !personalEntries.length) {
     // 冷索引只代表本次未取得条目，不证明没有约定。仅在用户明确要求沿用时说明查找边界。
     if (!scope.hasWorkspace || identity.isSubsession || initialSteps > NEW_SESSION_MAX_INITIAL_STEPS ||
         !/(?:按(?:照)?|沿用|遵循)(?:本|这个|该|当前)?(?:项目|工程|仓库)(?:平时|既有|现有|之前|已有|一贯)?的?(?:约定|口径|惯例|习惯|规范)/u.test(payload.lastUserInput)) return null;
@@ -546,34 +570,43 @@ function evaluateSessionStart(payload, ctx, identity, scope) {
     });
     return null;
   }
-  const residency = computeResidency(entries, scope, ctx);
+  const residency = collectResidencyInfo(entries, personalEntries, scope, ctx);
   let brief = null;
   if (identity.isSubsession) brief = popSubagentBrief(identity.rootConversationId, ctx);
-  const { rendered, residentIds } = computeSessionStartDelivery({
-    entries,
-    isSubsession: identity.isSubsession,
-    taskText: String((identity.isSubsession ? brief?.taskText : payload.lastUserInput) || ''),
-    typeName: String(brief?.typeName || ''),
-    residency
-  });
+  const { rendered, residentIds } = entries.length > 0
+    ? computeSessionStartDelivery({
+      entries,
+      isSubsession: identity.isSubsession,
+      taskText: String((identity.isSubsession ? brief?.taskText : payload.lastUserInput) || ''),
+      typeName: String(brief?.typeName || ''),
+      residency
+    })
+    : { rendered: null, residentIds: [] };
+  const personalSummary = !identity.isSubsession
+    ? renderPersonalDocsSummaryLine(personalEntries, { residentPaths: residency.residentPaths })
+    : '';
+  const allResidentIds = Array.from(new Set([...residentIds, ...residency.residentPersonalIds]));
+  const combinedText = [rendered?.text || '', personalSummary].filter(Boolean).join('\n\n');
   const saved = patchDeliveryState(identity.conversationId, ctx, (s) => {
     s.startAt = nowOf(ctx);
     s.root = identity.rootConversationId;
-    s.residentIds = residentIds;
+    s.residentIds = allResidentIds;
     s.startIds = rendered ? rendered.ids.map(String) : [];
   });
   // 记不住「已补注」时不补：否则每次调用都会重复注入开局索引
-  if (!rendered || !saved) return null;
-  recordDelivery({
-    channel: 'session_start',
-    ids: rendered.ids,
-    conversationId: identity.conversationId,
-    parentConversationId: identity.isSubsession ? String(brief?.callerId || identity.rootConversationId || '') : '',
-    isSubsession: identity.isSubsession,
-    workspaceHash: scope.wsHash,
-    extra: { tokens: rendered.tokens, ...(rendered.mode ? { mode: rendered.mode } : {}) }
-  }, ctx);
-  return rendered.text;
+  if (!combinedText || !saved) return null;
+  if (rendered) {
+    recordDelivery({
+      channel: 'session_start',
+      ids: rendered.ids,
+      conversationId: identity.conversationId,
+      parentConversationId: identity.isSubsession ? String(brief?.callerId || identity.rootConversationId || '') : '',
+      isSubsession: identity.isSubsession,
+      workspaceHash: scope.wsHash,
+      extra: { tokens: rendered.tokens, ...(rendered.mode ? { mode: rendered.mode } : {}) }
+    }, ctx);
+  }
+  return combinedText;
 }
 
 // =============================================================================
@@ -900,7 +933,10 @@ function fullTextSeen(entries, entry, block) {
 function evaluateContextReminders(payload, ctx, scope, state, overBudget, entries, turn) {
   const skip = new Set([...state.reminded, ...state.residentIds]);
   const candidates = entries.filter((e) => e.tier === 'T2' && !alreadyReminded(state, e, skip));
-  if (candidates.length === 0 || overBudget()) return null;
+  const personalCandidates = overBudget()
+    ? []
+    : loadPersonalDocsForDelivery(ctx, { overBudget, noWrite: true }).filter((p) => !skip.has(String(p.id)));
+  if ((candidates.length === 0 && personalCandidates.length === 0) || overBudget()) return null;
 
   const invNum = Number(payload?.invocationNum);
   const scores = new Map();
@@ -916,19 +952,24 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
     }
   };
 
+  let collectedErrorCats = [];
+  let collectedToolPaths = [];
+
   if (Number.isFinite(invNum) && invNum >= 1) {
-    const needTranscript = candidates.some((e) => e.errorCategories.length > 0 || e.errorHashes.length > 0 || e.pathGlobs.length > 0);
+    const needTranscript = candidates.some((e) => e.errorCategories.length > 0 || e.errorHashes.length > 0 || e.pathGlobs.length > 0)
+      || personalCandidates.some((p) => (p.paths?.length || 0) > 0 || (p.errorCategories?.length || 0) > 0);
     if (needTranscript) {
       const turnEntries = turn();
       if (overBudget()) return null;
       if (turnEntries.length > 0) {
         // 1. 报错类别（执行后提醒，100 分；精确指纹加 20 分；只有指纹的旧记忆按指纹命中 100 分）
         const needHashes = candidates.some((e) => e.errorHashes.length > 0);
-        const errors = needHashes || candidates.some((e) => e.errorCategories.length > 0)
-          ? collectLastStepCommandErrors(turnEntries, { needHashes }) : [];
+        const needErrors = needHashes || candidates.some((e) => e.errorCategories.length > 0) || personalCandidates.some((p) => (p.errorCategories?.length || 0) > 0);
+        const errors = needErrors ? collectLastStepCommandErrors(turnEntries, { needHashes }) : [];
         if (overBudget()) return null;
         for (const err of errors) {
           const usableCategory = err.category && err.category !== 'other' && !isNoiseErrorCategory(err.category) ? err.category : '';
+          if (usableCategory) collectedErrorCats.push(usableCategory);
           for (const entry of candidates) {
             if (overBudget()) return null;
             const categoryHit = usableCategory && entry.errorCategories.includes(usableCategory);
@@ -947,29 +988,50 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
             !/(?:更新|改造|编辑|修改|重构|编写)/.test(e.howToApply) || /阅读|查阅|分析|检查|查看|只读/.test(e.howToApply)) : candidates;
           if (!scorePathMatches(turnEntries, scope, applicable, overBudget, bump)) return null;
         }
+        if (personalCandidates.some((p) => (p.paths?.length || 0) > 0) && !overBudget()) {
+          collectedToolPaths = collectTurnToolRelativePaths(turnEntries, scope);
+        }
       }
     }
-  } else if (invNum === 0 && !scoreKeywordMatches(payload, candidates, overBudget, bump)) {
+  } else if (invNum === 0 && candidates.length > 0 && !scoreKeywordMatches(payload, candidates, overBudget, bump)) {
     return null;
   }
 
-  if (scores.size === 0 || overBudget()) return null;
-  const ranked = Array.from(scores.values()).sort((a, b) =>
+  const { maxChars, maxPerTurn } = reminderSettings(ctx);
+  const rankedMemories = Array.from(scores.values()).sort((a, b) =>
     (b.score - a.score) || ((b.entry.lastHitMs || 0) - (a.entry.lastHitMs || 0)) || (Number(b.entry.id) - Number(a.entry.id))
   );
-  const { maxChars, maxPerTurn } = reminderSettings(ctx);
-  const picked = ranked.slice(0, maxPerTurn);
+  const pickedMemories = rankedMemories.slice(0, maxPerTurn);
+  const remainingSlots = Math.max(0, maxPerTurn - pickedMemories.length);
+
+  let pickedPersonal = [];
+  if (remainingSlots > 0 && personalCandidates.length > 0 && !overBudget()) {
+    pickedPersonal = matchPersonalDocsForContext(personalCandidates, {
+      invocationNum: Number.isFinite(invNum) ? invNum : 0,
+      userText: String(payload?.lastUserInput || ''),
+      toolPaths: collectedToolPaths,
+      errorCategories: collectedErrorCats,
+      alreadyRemindedIds: skip,
+      maxResults: remainingSlots
+    });
+  }
+
+  if ((pickedMemories.length === 0 && pickedPersonal.length === 0) || overBudget()) return null;
   const blocks = [];
-  for (const p of picked) {
+  for (const p of pickedMemories) {
     if (overBudget()) return null;
     blocks.push(renderFullReminder(p.entry, p.trigger, maxChars));
+  }
+  for (const p of pickedPersonal) {
+    if (overBudget()) return null;
+    blocks.push(renderPersonalDocReminderBlock(p.entry, p.trigger, maxChars));
   }
   if (overBudget()) return null;
   return {
     text: [REMINDER_HEADER, ...blocks].join('\n\n'),
-    entries: picked.map((p) => p.entry),
-    ids: picked.map((p) => p.entry.id),
-    triggers: picked.map((p) => p.trigger)
+    entries: [...pickedMemories.map((p) => p.entry), ...pickedPersonal.map((p) => p.entry)],
+    ids: pickedMemories.map((p) => p.entry.id),
+    triggers: pickedMemories.map((p) => p.trigger)
   };
 }
 
@@ -977,6 +1039,10 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
 function preparePendingReminders(s, scope, ctx, overBudget, prepareStep, turn) {
   const entries = loadDeliverableEntries(scope, ctx);
   const available = new Map(entries.filter(e => e.tier === 'T2').map(e => [String(e.id), e]));
+  const hasPendingPersonal = !overBudget() && s.pending.some((p) => p.personalDoc === true);
+  const availablePersonal = hasPendingPersonal
+    ? new Map(loadPersonalDocsForDelivery(ctx, { overBudget, noWrite: true }).map((e) => [String(e.id), e]))
+    : new Map();
   const { maxChars } = reminderSettings(ctx);
   const reserved = new Set();
   const queued = new Set();
@@ -988,6 +1054,13 @@ function preparePendingReminders(s, scope, ctx, overBudget, prepareStep, turn) {
     if (ids.length !== 1) continue;
     const key = String(ids[0]);
     reserved.add(key);
+    if (p.personalDoc === true) {
+      const pEntry = availablePersonal.get(key);
+      if (!pEntry || queued.has(key)) continue;
+      texts.push(renderPersonalDocReminderBlock(pEntry, p.trigger || null, maxChars));
+      queued.add(key);
+      continue;
+    }
     const entry = available.get(key);
     if (!entry || queued.has(key) || (p.indexKey && p.indexKey !== scope.indexKey)) continue;
     if (Boolean(p.external) !== (entry.sourceType === 'external')) continue;
@@ -1006,7 +1079,7 @@ function preparePendingReminders(s, scope, ctx, overBudget, prepareStep, turn) {
     step = prepareStep([REMINDER_HEADER, ...texts].join('\n\n'));
     if (!step || overBudget()) return null;
   }
-  markReminded(s, [...queued].map(key => available.get(key)));
+  markReminded(s, [...queued].map(key => available.get(key) || availablePersonal.get(key)).filter(Boolean));
   s.reminded = s.reminded.filter(id => !reserved.has(id) || queued.has(id));
   s.pending = [];
   return { entries, step, deliveries };
@@ -1208,7 +1281,7 @@ function handleSwarmAddDelivery(payload, ctx, base, identity, scope) {
   const ids = new Set(guards.map(entry => entry.id));
   const entries = [...guards, ...loadDeliverableEntries(scope, ctx).filter(e => e.tier !== 'T3' && !ids.has(e.id))];
   if (entries.length === 0) return base;
-  const residency = computeResidency(entries, scope, ctx);
+  const residency = collectResidencyInfo(entries, [], scope, ctx);
   const visible = entries.filter((e) => !residency.resident.has(e.id) && !residency.indexResident.has(e.id));
   if (base?.overwrite && redactCredentialsDeep(base.overwrite).count) return base;
   const rewrite = computeDispatchBriefRewrite(toolArgsOf(payload), visible, { baseOverwrite: base?.overwrite || null });
@@ -1302,18 +1375,34 @@ function evaluateCommandReminder(payload, ctx, base, identity, scope, { silent =
     const pattern = entry.commands.find((p) => matchCommandPattern(p, command) && safeTrigger(entry, p));
     if (pattern) matched.push({ entry, pattern });
   }
-  if (matched.length > 0) {
+  const personalMatched = matchPersonalDocsForContext(loadPersonalDocsForDelivery(ctx, { noWrite: true }), {
+    invocationNum: 1,
+    command,
+    alreadyRemindedIds: skip,
+    maxResults: 2
+  });
+  if (matched.length > 0 || personalMatched.length > 0) {
     const { maxChars, maxPerTurn } = reminderSettings(ctx);
     const blocking = silent ? [] : matched.filter((m) => BLOCKING_TYPES.has(m.entry.memoryType)).slice(0, maxPerTurn);
     const nonBlocking = matched.filter((m) => !blocking.includes(m)).slice(0, maxPerTurn);
+    const personalNonBlocking = personalMatched.slice(0, Math.max(0, maxPerTurn - nonBlocking.length));
     const render = (m) => renderFullReminder(m.entry, { kind: 'command', value: m.pattern }, maxChars);
     const delivered = [...blocking, ...nonBlocking];
     const saved = patchDeliveryState(identity.conversationId, ctx, (s) => {
-      markReminded(s, delivered.map(m => m.entry));
+      markReminded(s, [...delivered.map(m => m.entry), ...personalNonBlocking.map(m => m.entry)]);
       for (const m of nonBlocking) {
         s.pending.push({
           text: render(m), ids: [m.entry.id], indexKey: scope.indexKey, trigger: { kind: 'command', value: m.pattern },
           ...(m.entry.sourceType === 'external' ? { external: true, externalVersion: externalReminderVersion(m.entry) } : {})
+        });
+      }
+      for (const pm of personalNonBlocking) {
+        s.pending.push({
+          text: renderPersonalDocReminderBlock(pm.entry, pm.trigger, maxChars),
+          ids: [pm.entry.id],
+          indexKey: scope.indexKey,
+          personalDoc: true,
+          trigger: pm.trigger
         });
       }
       s.pending = s.pending.slice(-MAX_PENDING_REMINDERS);

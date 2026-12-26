@@ -6287,11 +6287,42 @@ fieldset.card[hidden],
 .evo-mc-recent-item,
 .evo-mc-timeline-item,
 .evo-sk-adopt-item,
-.evo-mi-claudemd-row {
+.evo-mi-claudemd-row,
+.evo-mi-list-item {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
+  justify-content: space-between;
   gap: 0.4rem;
+  min-width: 0;
+}
+
+.evo-mi-item-text {
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.evo-mi-inline-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-block-start: 0.55rem;
+  min-width: 0;
+}
+
+.evo-mi-inline-form .evo-input {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.evo-mi-warn {
+  margin-block: 0.45rem;
+  padding: 0.5rem 0.7rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-secondary);
+  background: var(--bg-tertiary);
 }
 
 .evo-mc-group {

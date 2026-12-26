@@ -9,6 +9,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { rollbackTierChange } from './memory-tier-change.mjs';
+import { searchPersonalDocs } from './personal-docs.mjs';
 import { sharedEditVersion } from './repo-memory-key.mjs';
 import { approveReviewInTx, undoReviewInTx } from './memory-review-actions.mjs';
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -1432,6 +1433,15 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
       dataDir: ctx.dataDir, query, workspaceHash: wsHash, memoryType: type, limit,
       excludedImporter: readImportEnabledForDelivery('claude', ctx) === false ? 'claude' : ''
     });
+    const personalDocs = !type
+      ? redactCredentialsDeep(searchPersonalDocs(query, {
+        dataDir: ctx.dataDir,
+        tiangongHome: ctx.tiangongHome || ctx.home,
+        homeDir: ctx.homeDir,
+        host: ctx.host,
+        limit: Math.min(5, limit)
+      })).value
+      : [];
     return {
       ok: true,
       degradedLike: res.degradedLike,
@@ -1448,7 +1458,8 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
           snippet: m.snippet,
           howToApply: safe.howToApply
         };
-      })).value
+      })).value,
+      personalDocs
     };
   } catch (err) {
     return fail('INTERNAL_ERROR', `检索记忆失败：${String(err?.message || err)}`);
