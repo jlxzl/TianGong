@@ -939,3 +939,126 @@ test('隔离构建产物与 PS 5.1 安装脚本：含空格路径、无空行 AG
   assert.equal(marketJson.plugins.length, 1);
   assert.equal(marketJson.plugins[0].name, 'tiangong-guard');
 });
+
+test('跨宿主便携内核：接通 t3 实机入口、嵌套 verify/SKILL.md 与仓库原则文档挂接', (t) => {
+  const { dataDir, repoDir } = makeTempEnv(t, 'tg-portable-t3-');
+  initGitRepo(repoDir);
+  mkdirSync(join(repoDir, 'docs'), { recursive: true });
+  mkdirSync(join(repoDir, 'apps', 'cli', 'src'), { recursive: true });
+  mkdirSync(join(repoDir, 'apps', 'cli', '.claude', 'skills', 'verify'), { recursive: true });
+  writeFileSync(join(repoDir, 'docs', 'PRODUCT.md'), '# 产品原则\n', 'utf8');
+  writeFileSync(join(repoDir, 'docs', 'SECURITY.md'), '# 威胁模型\n', 'utf8');
+  writeFileSync(join(repoDir, 'docs', 'test-tiers.json'), JSON.stringify({
+    version: 1,
+    tiers: {
+      t3: {
+        entryPoints: ['dotnet test --filter Category=Live'],
+        note: '使用本地隔离容器验证'
+      }
+    }
+  }), 'utf8');
+  writeFileSync(join(repoDir, 'apps', 'cli', '.claude', 'skills', 'verify', 'SKILL.md'), '# verify\n', 'utf8');
+
+  let now = Date.now();
+  const sid = 'sess-portable-t3';
+  const targetFile = join(repoDir, 'apps', 'cli', 'src', 'worker.ts');
+
+  handlePortableHookEvent('claude', 'UserPromptSubmit', {
+    session_id: sid,
+    cwd: repoDir,
+    prompt: '重构 cli 工作器'
+  }, { dataDir, now: (now += 1000) });
+
+  // 写入 3 个实质文件（触发审查 + 实机验证）
+  for (const rel of ['apps/cli/src/worker.ts', 'apps/cli/src/parser.ts', 'apps/cli/src/runner.ts']) {
+    const abs = join(repoDir, rel);
+    writeFileSync(abs, Array.from({ length: 25 }, (_, i) => `export const x${i} = ${i};`).join('\n'), 'utf8');
+    handlePortableHookEvent('claude', 'PostToolUse', {
+      session_id: sid,
+      cwd: repoDir,
+      tool_name: 'Write',
+      tool_input: { file_path: abs, content: Array.from({ length: 25 }, (_, i) => `export const x${i} = ${i};`).join('\n') },
+      tool_response: 'ok'
+    }, { dataDir, now: (now += 1000) });
+  }
+
+  // Stop 拦截应同时透出原则文档、嵌套 verify/SKILL.md 与 t3 真实入口
+  const stopBlockedRaw = runClaudeHookAdapter('Stop', {
+    session_id: sid,
+    cwd: repoDir,
+    stop_hook_active: false,
+    last_assistant_message: '已完成改造。'
+  }, { dataDir, now: (now += 1000) });
+  const stopBlocked = JSON.parse(stopBlockedRaw.stdout);
+  assert.equal(stopBlocked.decision, 'block');
+  assert.match(stopBlocked.reason, /docs\/PRODUCT\.md/);
+  assert.match(stopBlocked.reason, /docs\/SECURITY\.md/);
+  assert.match(stopBlocked.reason, /apps\/cli\/\.claude\/skills\/verify\/SKILL\.md/);
+  assert.match(stopBlocked.reason, /dotnet test --filter Category=Live/);
+
+  // 通过 Bash 执行 t3 真实入口命令应记录为 live，再完成只读审查后 Stop 放行
+  handlePortableHookEvent('claude', 'PostToolUse', {
+    session_id: sid,
+    cwd: repoDir,
+    tool_name: 'Bash',
+    tool_input: { command: 'dotnet test --filter Category=Live' },
+    tool_response: 'Passed! - Failed: 0, Passed: 3'
+  }, { dataDir, now: (now += 1000) });
+  const ledgerAfterT3 = readSessionLedger('claude', sid, { dataDir });
+  assert.ok(ledgerAfterT3.lastLiveVerifyAt >= ledgerAfterT3.lastSubstantiveWriteAt, 't3 命令应记录为实机验证通过');
+
+  handlePortableHookEvent('claude', 'PostToolUse', {
+    session_id: sid,
+    cwd: repoDir,
+    tool_name: 'Agent',
+    tool_input: { subagent_type: 'tiangong-reviewer', description: 'blind code review' },
+    tool_response: '无阻断缺陷 / 通过'
+  }, { dataDir, now: (now += 1000) });
+
+  // 验证 detectVerificationSignal 直接接通 t3EntryPoints，且支持项目自举 t3 显式声明静态 CLI 入口同时守住外部项目降级防线
+  const sig = detectVerificationSignal('Bash', { command: 'dotnet test --filter Category=Live' }, 'ok', {
+    t3EntryPoints: ['dotnet test --filter Category=Live']
+  });
+  assert.equal(sig?.kind, 'live');
+  const selfBootstrapCmd = 'node dist/hygiene-audit-cli.mjs --git-diff --workspace . --text';
+  assert.equal(
+    detectVerificationSignal('Bash', { command: selfBootstrapCmd }, 'ok', { t3EntryPoints: [selfBootstrapCmd] })?.kind,
+    'live',
+    '项目在 t3.entryPoints 显式声明自举 CLI 入口时便携宿主应与 AG 保持一致判为 live'
+  );
+  assert.equal(
+    detectVerificationSignal('Bash', { command: selfBootstrapCmd }, 'ok', { t3EntryPoints: ['dotnet test --filter Category=Live'] })?.kind,
+    'build_or_unit',
+    '未在 t3.entryPoints 声明静态审计 CLI 时仍须归类为 build_or_unit'
+  );
+
+  // 新一轮仅改 1 文件并执行 t3 入口 -> Stop 直接放行
+  const sid2 = 'sess-portable-t3-pass';
+  handlePortableHookEvent('claude', 'UserPromptSubmit', {
+    session_id: sid2,
+    cwd: repoDir,
+    prompt: '微调 worker'
+  }, { dataDir, now: (now += 1000) });
+  handlePortableHookEvent('claude', 'PostToolUse', {
+    session_id: sid2,
+    cwd: repoDir,
+    tool_name: 'Edit',
+    tool_input: { file_path: targetFile, old_string: 'x0 = 0', new_string: 'x0 = 1' },
+    tool_response: 'ok'
+  }, { dataDir, now: (now += 1000) });
+  handlePortableHookEvent('claude', 'PostToolUse', {
+    session_id: sid2,
+    cwd: repoDir,
+    tool_name: 'Bash',
+    tool_input: { command: 'dotnet test --filter Category=Live' },
+    tool_response: 'ok'
+  }, { dataDir, now: (now += 1000) });
+  const stopPassed = runClaudeHookAdapter('Stop', {
+    session_id: sid2,
+    cwd: repoDir,
+    stop_hook_active: false,
+    last_assistant_message: '已微调并通过实机验证。'
+  }, { dataDir, now: (now += 1000) });
+  assert.equal(stopPassed.exitCode, 0);
+  assert.equal(stopPassed.stdout.trim(), '');
+});

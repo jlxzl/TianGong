@@ -11,7 +11,11 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from '../core/atomic-fs.mjs';
 import { redactCredentialText } from '../core/privacy-redact.mjs';
 import { isFrontendUiPath } from '../modules/quota-guard/helpers.mjs';
-import { classifyShellCommand, isSubstantiveCodePath } from '../modules/quota-guard/live-verification-guard.mjs';
+import {
+  classifyShellCommand,
+  isExplicitProjectT3Command,
+  isSubstantiveCodePath
+} from '../modules/quota-guard/live-verification-guard.mjs';
 import { resolveGuardDataDir } from './guard-settings.mjs';
 
 const LEDGER_VERSION = 1;
@@ -473,7 +477,7 @@ export function detectReadOnlyReviewSignal(toolName, toolInput, toolResponse) {
 /**
  * 判定工具调用的实机验证等级：'live' | 'secondary' | 'build_or_unit' | null
  */
-export function detectVerificationSignal(toolName, toolInput, toolResponse) {
+export function detectVerificationSignal(toolName, toolInput, toolResponse, options = null) {
   const lower = String(toolName || '').trim().toLowerCase();
   const input = toolInput && typeof toolInput === 'object' ? toolInput : {};
   const isShell = SHELL_TOOLS.has(lower);
@@ -489,12 +493,16 @@ export function detectVerificationSignal(toolName, toolInput, toolResponse) {
   if (SHELL_TOOLS.has(lower)) {
     const cmd = String(input.command ?? input.CommandLine ?? input.cmd ?? '').trim();
     if (!cmd) return null;
-    // 天工静态审计/选测 CLI 属于静态检查，绝不误计为真实业务入口实机验证
-    if (STATIC_AUDIT_CLI_RE.test(cmd)) {
+    // 天工静态审计/选测 CLI 默认属于静态检查，绝不误计为真实业务入口实机验证；
+    // 若当前项目自身在 test-tiers.json 的 t3.entryPoints 中显式声明其为实机入口（如本仓库自举开发），交由 classifyShellCommand 按 t3 契约判定。
+    const matchesProjectT3 = Boolean(
+      options?.t3EntryPoints?.length > 0 && isExplicitProjectT3Command(cmd, options.t3EntryPoints)
+    );
+    if (STATIC_AUDIT_CLI_RE.test(cmd) && !matchesProjectT3) {
       const compact = redactCredentialText(cmd.replace(/\s+/g, ' ').trim()).slice(0, 80);
       return { kind: 'build_or_unit', label: compact };
     }
-    const kind = classifyShellCommand(cmd);
+    const kind = classifyShellCommand(cmd, 0, false, options);
     if (kind === 'live' || kind === 'secondary' || kind === 'build_or_unit') {
       const compact = redactCredentialText(cmd.replace(/\s+/g, ' ').trim()).slice(0, 80);
       return { kind, label: compact };

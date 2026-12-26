@@ -255,7 +255,9 @@ export function loadTestTiers(workspaceRoot) {
     config.tiers.t0.domains.length ||
     config.tiers.t1.command ||
     config.tiers.t1.domains.length ||
-    Object.keys(config.tiers.t2).length
+    Object.keys(config.tiers.t2).length ||
+    config.tiers.t3.entryPoints.length ||
+    config.tiers.t3.note
   );
   if (!hasAnyCommand && !config.harness.sharedPool) {
     return { exists: true, path: loc.path, rel: loc.rel, source: loc.source, valid: false, error: 'test-tiers.json 至少需声明 tiers 命令或 harness 复用底座', config: null };

@@ -23,6 +23,8 @@ import {
   isRepoProcessFile,
   migrateRepoTiangongFiles,
   resolveDesignSystemPath,
+  resolveNearestVerifySkillPaths,
+  resolveRepoPrincipleDocPaths,
   resolveReviewChecklistPath
 } from '../src/core/repo-tiangong.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
@@ -189,4 +191,77 @@ test('开发服务器配置：新写入 .tiangong/launch.json；.claude/launch.j
   assert.equal(del.deleted, false);
   assert.equal(del.readOnly, true);
   assert.equal(del.source, 'external');
+});
+
+test('仓库设计系统、原则与威胁模型文档及嵌套 verify/SKILL.md 探测：优先级与越界防护', () => {
+  const root = makeTempDir('tg-repo-principles-');
+  const norm = (p) => String(p).replace(/\\/g, '/').toLowerCase();
+
+  assert.equal(resolveDesignSystemPath(root), '');
+  assert.deepEqual(resolveRepoPrincipleDocPaths(root), []);
+  assert.deepEqual(resolveNearestVerifySkillPaths(root, ['src/a.mjs']), []);
+
+  mkdirSync(join(root, 'docs'), { recursive: true });
+  writeFileSync(join(root, 'docs', 'DESIGN.md'), '# 设计原则\n', 'utf8');
+  writeFileSync(join(root, 'docs', 'PRODUCT.md'), '# 产品原则\n', 'utf8');
+  writeFileSync(join(root, 'docs', 'SECURITY.md'), '# 威胁模型\n', 'utf8');
+
+  assert.equal(norm(resolveDesignSystemPath(root)), norm(join(root, 'docs', 'DESIGN.md')));
+  assert.deepEqual(
+    resolveRepoPrincipleDocPaths(root).map((d) => `${d.kind}:${d.rel}`),
+    ['product:docs/PRODUCT.md', 'design:docs/DESIGN.md', 'security:docs/SECURITY.md']
+  );
+
+  // 根目录 DESIGN.md 优先于 docs/DESIGN.md；.tiangong/ 优先于 docs/
+  writeFileSync(join(root, 'DESIGN.md'), '# 根设计系统\n', 'utf8');
+  mkdirSync(join(root, '.tiangong'), { recursive: true });
+  writeFileSync(join(root, '.tiangong', 'SECURITY.md'), '# 私有威胁模型\n', 'utf8');
+  assert.equal(norm(resolveDesignSystemPath(root)), norm(join(root, 'DESIGN.md')));
+  assert.deepEqual(
+    resolveRepoPrincipleDocPaths(root).map((d) => `${d.kind}:${d.rel}`),
+    ['product:docs/PRODUCT.md', 'design:DESIGN.md', 'security:.tiangong/SECURITY.md']
+  );
+
+  // 嵌套子目录 verify/SKILL.md 优先于仓库根；同目录 .tiangong > .agents > .claude > skills
+  mkdirSync(join(root, 'apps', 'cli', 'src'), { recursive: true });
+  mkdirSync(join(root, 'apps', 'cli', '.claude', 'skills', 'verify'), { recursive: true });
+  mkdirSync(join(root, '.tiangong', 'skills', 'verify'), { recursive: true });
+  mkdirSync(join(root, '.claude', 'skills', 'verify'), { recursive: true });
+  writeFileSync(join(root, 'apps', 'cli', '.claude', 'skills', 'verify', 'SKILL.md'), '# cli verify\n', 'utf8');
+  writeFileSync(join(root, '.tiangong', 'skills', 'verify', 'SKILL.md'), '# root tiangong verify\n', 'utf8');
+  writeFileSync(join(root, '.claude', 'skills', 'verify', 'SKILL.md'), '# root claude verify\n', 'utf8');
+
+  const verifyFound = resolveNearestVerifySkillPaths(root, ['apps/cli/src/main.ts', '../outside/secret.ts']);
+  assert.deepEqual(
+    verifyFound.map((x) => x.rel),
+    ['apps/cli/.claude/skills/verify/SKILL.md', '.tiangong/skills/verify/SKILL.md'],
+    '应优先返回改动子目录的 verify/SKILL.md，同级去重按优先级取其一，且忽略仓外路径'
+  );
+
+  // 多包改动按 BFS 逐层上溯：两个受改子包均应排在共享父目录与仓库根之前，不被首个文件的根路径挤出上限
+  const multiRoot = makeTempDir('tg-repo-bfs-');
+  for (const rel of [
+    'packages/a/skills/verify/SKILL.md',
+    'packages/b/skills/verify/SKILL.md',
+    'packages/skills/verify/SKILL.md',
+    'skills/verify/SKILL.md'
+  ]) {
+    mkdirSync(join(multiRoot, rel, '..'), { recursive: true });
+    writeFileSync(join(multiRoot, rel), '# verify\n', 'utf8');
+  }
+  const bfsFound = resolveNearestVerifySkillPaths(multiRoot, ['packages/a/src/x.ts', 'packages/b/src/y.ts']);
+  assert.deepEqual(
+    bfsFound.map((x) => x.rel),
+    [
+      'packages/a/skills/verify/SKILL.md',
+      'packages/b/skills/verify/SKILL.md',
+      'packages/skills/verify/SKILL.md'
+    ],
+    'BFS 应优先返回 packages/a 与 packages/b 两个近端验证技能，而不是被 root 挤占'
+  );
+
+  // 同名目录 docs/DESIGN.md/ 不是普通文件，必须被拒绝
+  const dirOnlyRoot = makeTempDir('tg-repo-dir-design-');
+  mkdirSync(join(dirOnlyRoot, 'docs', 'DESIGN.md'), { recursive: true });
+  assert.equal(resolveDesignSystemPath(dirOnlyRoot), '');
 });

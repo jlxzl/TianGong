@@ -165,16 +165,197 @@ export function resolveReviewChecklistPath(workspaceRoot, { forWrite = false } =
   return { path: '', rel: '', exists: false, source: '' };
 }
 
+function resolveRealFileInside(rootReal, candidate) {
+  try {
+    if (!existsSync(candidate)) return '';
+    const st = statSync(candidate);
+    if (!st.isFile()) return '';
+    const real = realpathSync(candidate);
+    if (!isInside(rootReal, real)) return '';
+    return real;
+  } catch {
+    return '';
+  }
+}
+
 /**
- * 设计系统路径：.tiangong/design-system.md > 根目录 DESIGN.md（已存在才返回）
+ * 设计系统路径：.tiangong/design-system.md > 根目录 DESIGN.md > docs/DESIGN.md（已存在且在仓库内才返回）
  */
 export function resolveDesignSystemPath(workspaceRoot) {
   const root = String(workspaceRoot || '').trim();
   if (!root) return '';
-  const own = getRepoTiangongPath(root, 'designSystem');
-  if (existsSync(own)) return own;
-  const design = join(resolve(root), 'DESIGN.md');
-  return existsSync(design) ? design : '';
+  let rootReal = '';
+  try {
+    rootReal = realpathSync(resolve(root));
+  } catch {
+    return '';
+  }
+  const absRoot = resolve(root);
+  const candidates = [
+    getRepoTiangongPath(absRoot, 'designSystem'),
+    join(absRoot, 'DESIGN.md'),
+    join(absRoot, 'docs', 'DESIGN.md')
+  ];
+  for (const candidate of candidates) {
+    if (candidate && resolveRealFileInside(rootReal, candidate)) {
+      return candidate;
+    }
+  }
+  return '';
+}
+
+const PRINCIPLE_DOC_GROUPS = Object.freeze([
+  Object.freeze({
+    kind: 'product',
+    candidates: Object.freeze([
+      Object.freeze(['.tiangong', 'PRODUCT.md']),
+      Object.freeze(['docs', 'PRODUCT.md']),
+      Object.freeze(['PRODUCT.md'])
+    ])
+  }),
+  Object.freeze({
+    kind: 'design',
+    candidates: Object.freeze([
+      Object.freeze(['.tiangong', 'design-system.md']),
+      Object.freeze(['DESIGN.md']),
+      Object.freeze(['docs', 'DESIGN.md'])
+    ])
+  }),
+  Object.freeze({
+    kind: 'security',
+    candidates: Object.freeze([
+      Object.freeze(['.tiangong', 'SECURITY.md']),
+      Object.freeze(['docs', 'SECURITY.md']),
+      Object.freeze(['SECURITY.md'])
+    ])
+  })
+]);
+
+/**
+ * 探测仓库内自然存在的产品原则、设计原则与安全威胁模型文档（按需给审查与设计使用，绝不常驻灌入）
+ * 返回：Array<{ kind: 'product' | 'design' | 'security', path: string, rel: string }>
+ */
+export function resolveRepoPrincipleDocPaths(workspaceRoot) {
+  const root = String(workspaceRoot || '').trim();
+  if (!root) return [];
+  const absRoot = resolve(root);
+  let rootReal = '';
+  try {
+    rootReal = realpathSync(absRoot);
+  } catch {
+    return [];
+  }
+  const found = [];
+  const seenReal = new Set();
+  for (const group of PRINCIPLE_DOC_GROUPS) {
+    for (const parts of group.candidates) {
+      const candidate = join(absRoot, ...parts);
+      const real = resolveRealFileInside(rootReal, candidate);
+      if (!real) continue;
+      const realKey = pathKeyOf(real);
+      if (!seenReal.has(realKey)) {
+        seenReal.add(realKey);
+        found.push({
+          kind: group.kind,
+          path: candidate.replace(/\\/g, '/'),
+          rel: parts.join('/')
+        });
+      }
+      break;
+    }
+  }
+  return found;
+}
+
+const VERIFY_SKILL_REL_CANDIDATES = Object.freeze([
+  Object.freeze(['.tiangong', 'skills', 'verify', 'SKILL.md']),
+  Object.freeze(['.agents', 'skills', 'verify', 'SKILL.md']),
+  Object.freeze(['.claude', 'skills', 'verify', 'SKILL.md']),
+  Object.freeze(['skills', 'verify', 'SKILL.md'])
+]);
+const MAX_VERIFY_SKILL_DEPTH = 8;
+const MAX_VERIFY_SKILL_PATHS = 3;
+
+/**
+ * 沿改动文件所在目录向上回溯至仓库根，探测自然存在的项目级或子目录嵌套 verify/SKILL.md
+ * 仅返回真实路径落在仓库根内的普通文件，最多返回 3 条（离改动文件最近的优先）。
+ */
+export function resolveNearestVerifySkillPaths(workspaceRoot, writtenFiles = []) {
+  const root = String(workspaceRoot || '').trim();
+  if (!root) return [];
+  const absRoot = resolve(root);
+  let rootReal = '';
+  try {
+    rootReal = realpathSync(absRoot);
+  } catch {
+    return [];
+  }
+  const rootKey = pathKeyOf(absRoot);
+  const dirs = [];
+  const seenDirs = new Set();
+  const addDir = (dir) => {
+    const key = pathKeyOf(dir);
+    if (!key || seenDirs.has(key)) return;
+    seenDirs.add(key);
+    dirs.push(dir);
+  };
+
+  // 按层广度优先（BFS）从所有改动文件的父目录向上回溯，保证多包改动时近端目录全部排在共享祖先与仓库根之前
+  let frontier = [];
+  const seenFrontier = new Set();
+  const files = Array.isArray(writtenFiles) ? writtenFiles.slice(0, 24) : [];
+  for (const raw of files) {
+    const text = String(raw || '').trim();
+    if (!text) continue;
+    const absFile = isAbsolute(text) || /^[A-Za-z]:[\\/]/.test(text)
+      ? resolve(text)
+      : resolve(absRoot, text);
+    if (!isInside(absRoot, absFile)) continue;
+    const parent = dirname(absFile);
+    const parentKey = pathKeyOf(parent);
+    if (!parentKey || parentKey === rootKey || !isInside(absRoot, parent)) continue;
+    if (!seenFrontier.has(parentKey)) {
+      seenFrontier.add(parentKey);
+      frontier.push(parent);
+    }
+  }
+
+  for (let hops = 0; hops < MAX_VERIFY_SKILL_DEPTH && frontier.length > 0; hops += 1) {
+    const nextFrontier = [];
+    for (const cur of frontier) {
+      addDir(cur);
+      const parent = dirname(cur);
+      const parentKey = pathKeyOf(parent);
+      if (!parent || parent === cur || parentKey === rootKey || !isInside(absRoot, parent)) continue;
+      if (!seenFrontier.has(parentKey)) {
+        seenFrontier.add(parentKey);
+        nextFrontier.push(parent);
+      }
+    }
+    frontier = nextFrontier;
+  }
+  addDir(absRoot);
+
+  const found = [];
+  const seenFiles = new Set();
+  for (const dir of dirs) {
+    if (found.length >= MAX_VERIFY_SKILL_PATHS) break;
+    for (const parts of VERIFY_SKILL_REL_CANDIDATES) {
+      const candidate = join(dir, ...parts);
+      const real = resolveRealFileInside(rootReal, candidate);
+      if (!real) continue;
+      const realKey = pathKeyOf(real);
+      if (!seenFiles.has(realKey)) {
+        seenFiles.add(realKey);
+        found.push({
+          path: candidate.replace(/\\/g, '/'),
+          rel: relative(absRoot, candidate).replace(/\\/g, '/')
+        });
+      }
+      break;
+    }
+  }
+  return found;
 }
 
 /**

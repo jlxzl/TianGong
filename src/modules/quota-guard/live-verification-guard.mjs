@@ -12,6 +12,8 @@
  */
 
 import { redactCredentialText } from '../../core/privacy-redact.mjs';
+import { resolveNearestVerifySkillPaths } from '../../core/repo-tiangong.mjs';
+import { loadTestTiers } from '../../core/test-tiers.mjs';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { basename, dirname, extname, join, relative } from 'node:path';
 import {
@@ -807,7 +809,161 @@ function extractPkgManagerSubcommand(rest) {
   return { sub: '', subIndex: -1, tokens };
 }
 
-function classifySingleStage(stage, depth = 0, inScratchDir = false) {
+function isDisallowedT3Stage(stageText, depth = 0) {
+  if (depth > 2) return true;
+  const { program, rest, cleaned } = extractFirstProgram(stageText);
+  if (!program || !/[a-z0-9]/i.test(program)) return true;
+  if (IGNORED_SHELL_PROGRAMS.has(program) || IGNORED_PS_CMDLET_RE.test(program) || IGNORED_PS_TEST_CMDLET_RE.test(program)) {
+    return true;
+  }
+  if (/^(?:-v|-V|--version|--info|version)$/.test(rest)) return true;
+  if (/\s&$/.test(cleaned)) return true;
+
+  // 纯后台启服 / 进程拉起（不含真实探测）不得借 t3 升格为实机通过
+  if (/^(?:start-service|restart-service|start-process|saps|start|uvicorn|gunicorn|nginx|caddy)$/.test(program) ||
+      /^(?:docker|podman)(?:\s+compose)?\s+(?:up|start|restart|run\b.*\s(?:-d|--detach))\b/i.test(cleaned) ||
+      /^(?:python3?|py)\s+-m\s+(?:http\.server|uvicorn)\b/i.test(cleaned) ||
+      (/^(?:node|tsx|ts-node)$/.test(program) && /^["']?(?:\S*[\\/])?(?:dev[-_]?server|server)\.[cm]?[jt]s["']?(?:\s|$)/i.test(rest) && !/\s--(?:probe|smoke|test)\b/i.test(rest))) {
+    return true;
+  }
+
+  // 包管理器：复用 extractPkgManagerSubcommand 跳过 --prefix/-C/--dir/--filter/-w 等前置参数，
+  // 且 program 已由 extractFirstProgram 自动剥离 Windows .cmd/.exe/.bat 后缀
+  if (/^(?:npm|pnpm|yarn|bun)$/.test(program)) {
+    const { sub, subIndex, tokens } = extractPkgManagerSubcommand(rest);
+    if (!sub || /^(?:install|i|ci|add|remove|rm|uninstall|un|update|up|upgrade|outdated|audit|ls|list|view|info|pack|publish|whoami|config|cache|why|dedupe|prune|-v|--version)$/.test(sub)) {
+      return true;
+    }
+    if (sub === 'test' || sub === 't') {
+      const extra = tokens.slice(subIndex + 1).filter((t) => t !== '--');
+      return extra.length === 0;
+    }
+    if (sub === 'run') {
+      let scriptName = '';
+      for (let k = subIndex + 1; k < tokens.length; k += 1) {
+        if (tokens[k] === '--') break;
+        if (tokens[k].startsWith('-')) continue;
+        scriptName = tokens[k].toLowerCase();
+        break;
+      }
+      if (!scriptName || SERVER_SCRIPT_RE.test(scriptName)) return true;
+      if (/^(?:build|build:[a-z0-9:_-]+|compile|lint|lint:[a-z0-9:_-]+|typecheck|typecheck:[a-z0-9:_-]+|type-check|check|check:types|tsc|format|fmt|verify:types|clean|test|test:unit|unit)$/.test(scriptName)) {
+        return true;
+      }
+      return false;
+    }
+    if (SERVER_SCRIPT_RE.test(sub)) return true;
+    if (/^(?:build|compile|lint|typecheck|type-check|check|format|fmt)$/.test(sub)) return true;
+    if (sub === 'exec' || sub === 'dlx') {
+      const forwarded = tokens.slice(subIndex + 1).join(' ').trim();
+      return !forwarded || isDisallowedT3Stage(forwarded, depth + 1);
+    }
+    return false;
+  }
+
+  if (/^(?:npx|bunx)$/.test(program)) {
+    const forwarded = rest.replace(/^(?:-y|--yes|-p\s+\S+|--package(?:=\S+|\s+\S+))\s+/i, '').trim();
+    return !forwarded || isDisallowedT3Stage(forwarded, depth + 1);
+  }
+
+  if (/^(?:pip|pip3|uv|poetry)$/.test(program)) {
+    const sub = rest.split(/\s+/)[0]?.toLowerCase() || '';
+    if (!sub || /^(?:install|uninstall|list|show|freeze|sync|add|remove|lock|pip|--version|-v)$/.test(sub)) {
+      return true;
+    }
+    if (sub === 'run') {
+      return isDisallowedT3Stage(rest.slice(sub.length).trim(), depth + 1);
+    }
+    return false;
+  }
+
+  if (program === 'dotnet' || program === 'cargo' || program === 'go') {
+    const sub = rest.split(/\s+/)[0]?.toLowerCase() || '';
+    if (!sub || /^(?:restore|add|remove|list|nuget|fetch|update|tree|metadata|mod|get|version|env|--version|--info)$/.test(sub)) {
+      return true;
+    }
+    if (/^(?:build|compile|format|fmt|clean|pack|publish|check|clippy|doc|vet|generate)$/.test(sub)) {
+      return true;
+    }
+    if (sub === 'test') {
+      return !rest.slice(sub.length).trim();
+    }
+    return false;
+  }
+
+  if (program === 'node') {
+    if (/^["']?(?:\.[\\/])?scripts[\\/]build(?:[-_.a-z0-9]*)?\.[cm]?js["']?(?:\s|$)/i.test(rest)) return true;
+    if (/^(?:--test|--check|-c)$/.test(rest.trim())) return true;
+    return false;
+  }
+
+  if (/^(?:tsc|eslint|prettier|biome|pytest|vitest|jest)$/.test(program) && (!rest.trim() || /^(?:tsc|eslint|prettier|biome)$/.test(program))) {
+    return true;
+  }
+  if (/^(?:cd|pushd|popd|set-location|sl)$/.test(program)) return true;
+  return false;
+}
+
+function normalizeLiveEntryCommand(raw) {
+  const stripped = String(raw || '')
+    .trim()
+    .replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)|\$env:[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:"[^"]*"|'[^']*'|\S+)(?:\s*;)?)\s+)+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!stripped) return '';
+  const { program, rest } = extractFirstProgram(stripped);
+  if (!program) return stripped;
+  return rest ? `${program} ${rest}`.replace(/\s+/g, ' ').trim() : program;
+}
+
+function matchesConfiguredLiveEntry(cleanedStage, t3EntryPoints) {
+  if (!Array.isArray(t3EntryPoints) || t3EntryPoints.length === 0) return false;
+  if (isDisallowedT3Stage(cleanedStage)) return false;
+  const stageNorm = normalizeLiveEntryCommand(cleanedStage);
+  if (!stageNorm) return false;
+  const stageLower = stageNorm.toLowerCase();
+
+  for (const rawEntry of t3EntryPoints) {
+    const cfgSegments = splitShellSegments(String(rawEntry || ''));
+    for (const cfgSeg of cfgSegments) {
+      if (isDisallowedT3Stage(cfgSeg)) continue;
+      const cfgNorm = normalizeLiveEntryCommand(cfgSeg);
+      if (!cfgNorm) continue;
+      const cfgLower = cfgNorm.toLowerCase();
+      if (stageLower === cfgLower) return true;
+      const cfgTokens = cfgNorm.split(' ');
+      if (cfgTokens.length >= 2 && stageLower.startsWith(`${cfgLower} `)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 判定命令行是否显式命中项目 test-tiers.json 声明的有效 t3 实机入口（且排除临时替身、构建与纯启服段）
+ */
+export function isExplicitProjectT3Command(commandText, t3EntryPoints) {
+  if (!Array.isArray(t3EntryPoints) || t3EntryPoints.length === 0) return false;
+  const segments = splitShellSegments(commandText);
+  let inScratchDir = false;
+  for (const seg of segments) {
+    const dirChange = detectDirectoryChange(seg);
+    if (dirChange) {
+      inScratchDir = dirChange.isScratch;
+      continue;
+    }
+    for (const stage of splitPipelineStages(seg)) {
+      const { program, rawToken, rest, cleaned } = extractFirstProgram(stage);
+      if (!program) continue;
+      if (isSecondaryScratchExecution(program, rawToken, rest, inScratchDir)) continue;
+      if (matchesConfiguredLiveEntry(cleaned, t3EntryPoints)) return true;
+    }
+  }
+  return false;
+}
+
+function classifySingleStage(stage, depth = 0, inScratchDir = false, options = null) {
   const { program, rawToken, rest, cleaned, invokedWithCallOp } = extractFirstProgram(stage);
   if (!program || !/[a-z0-9]/i.test(program)) return 'ignored';
 
@@ -815,7 +971,7 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
   if (depth < 2) {
     const inner = unwrapWrappedShellCommand(program, rest);
     if (inner) {
-      return classifyShellCommand(inner, depth + 1, inScratchDir);
+      return classifyShellCommand(inner, depth + 1, inScratchDir, options);
     }
   }
 
@@ -826,7 +982,7 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
       if (bodies.length > 0) {
         let best = 'ignored';
         for (const body of bodies) {
-          const kind = classifyShellCommand(body, depth + 1, inScratchDir);
+          const kind = classifyShellCommand(body, depth + 1, inScratchDir, options);
           if (kind === 'live') return 'live';
           if (kind === 'secondary') best = 'secondary';
           else if (kind === 'build_or_unit' && best === 'ignored') best = 'build_or_unit';
@@ -859,7 +1015,7 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
         return /\b(?:invoke-restmethod|invoke-webrequest|irm|iwr|curl|wget)\b/i.test(rhs) ? 'live' : 'ignored';
       }
       if (depth < 2) {
-        return classifyShellCommand(rhs, depth + 1, inScratchDir);
+        return classifyShellCommand(rhs, depth + 1, inScratchDir, options);
       }
       return 'ignored';
     }
@@ -901,6 +1057,11 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
       /^(?:python3?|py)\s+-m\s+(?:http\.server|uvicorn)\b/i.test(cleaned) ||
       /^(?:node|tsx|ts-node)\s+["']?(?:\S*[\\/])?(?:dev[-_]?server|server)\.[cm]?[jt]s["']?(?:\s|$)/i.test(cleaned) && !/\s--(?:probe|smoke|test)\b/i.test(rest)) {
     return 'ignored';
+  }
+
+  // 3.8 项目 test-tiers.json 显式声明的 t3 实机入口（已过临时目录替身与后台启服防线）-> live
+  if (options?.t3EntryPoints?.length > 0 && matchesConfiguredLiveEntry(cleaned, options.t3EntryPoints)) {
+    return 'live';
   }
 
   // 4. 显式 E2E / 集成 / 冒烟 / 浏览器测试框架 -> 优先于单测规则升格为实机流程验证
@@ -948,14 +1109,14 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
     }
     if (sub === 'exec' || sub === 'dlx') {
       const forwarded = tokens.slice(subIndex + 1).join(' ').trim();
-      return forwarded ? classifySingleStage(forwarded, depth, inScratchDir) : 'ignored';
+      return forwarded ? classifySingleStage(forwarded, depth, inScratchDir, options) : 'ignored';
     }
     return 'live';
   }
 
   if (/^(?:npx|bunx)$/.test(program)) {
     const forwarded = rest.replace(/^(?:-y|--yes|-p\s+\S+|--package(?:=\S+|\s+\S+))\s+/i, '').trim();
-    return classifySingleStage(forwarded, depth, inScratchDir);
+    return classifySingleStage(forwarded, depth, inScratchDir, options);
   }
 
   if (/^(?:pip|pip3|uv|poetry)$/.test(program)) {
@@ -964,7 +1125,7 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
       return 'ignored';
     }
     if (sub === 'run') {
-      return classifySingleStage(rest.slice(sub.length).trim(), depth, inScratchDir);
+      return classifySingleStage(rest.slice(sub.length).trim(), depth, inScratchDir, options);
     }
   }
 
@@ -1061,7 +1222,7 @@ function classifySingleStage(stage, depth = 0, inScratchDir = false) {
  * - 'build_or_unit'：仅包含构建、静态检查、Lint 或单元测试
  * - 'ignored'：仅包含 git / 文件查询 / PowerShell 管道格式化 / 进程清理 / 装依赖等日常非验证命令
  */
-export function classifyShellCommand(commandText, depth = 0, initialInScratchDir = false) {
+export function classifyShellCommand(commandText, depth = 0, initialInScratchDir = false, options = null) {
   const segments = splitShellSegments(commandText);
   if (segments.length === 0) return 'ignored';
 
@@ -1079,7 +1240,7 @@ export function classifyShellCommand(commandText, depth = 0, initialInScratchDir
     const stages = splitPipelineStages(seg);
     let segKind = 'ignored';
     for (let i = 0; i < stages.length; i += 1) {
-      const kind = classifySingleStage(stages[i], depth, inScratchDir);
+      const kind = classifySingleStage(stages[i], depth, inScratchDir, options);
       if (kind === 'live') {
         segKind = 'live';
         break;
@@ -1581,11 +1742,11 @@ function extractActionsFromToolCall(toolName, rawArgs) {
 }
 
 // 从逐项回执提取验证档位。跨档不得借用整批退出码，也不接受失败、缺项或跳过的批次。
-function batchVerifications(call, entry) {
+function batchVerifications(call, entry, classifyOpts = null) {
   const header = resultHeader(entry.content);
   const rows = parseBatchCheckReceipts({ args: call.checks, entry, header });
   if (!rows.length || /^HTTP\/\d(?:\.\d)?[ \t]+[45]\d\d\b/im.test(header.body)) return [];
-  const checks = rows.map(row => ({ kind: classifyShellCommand(row.command), label: compactCommandLabel(row.command), seq: call.seq, call }));
+  const checks = rows.map(row => ({ kind: classifyShellCommand(row.command, 0, false, classifyOpts), label: compactCommandLabel(row.command), seq: call.seq, call }));
   if (rows.every(row => row.passed && !row.skipped)) return checks;
   // 旧式同档构建只有一份退出码，仅作降级提醒的描述，绝不由它判定实机通过。
   if (checks.every(c => c.kind === 'build_or_unit') && classifyToolResult(entry, { command: true }) === 'completed' &&
@@ -1704,6 +1865,44 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
 
   const proposalPath = String(options?.proposalPath || '');
   const workspaceRoots = Array.isArray(options?.workspaceRoots) ? options.workspaceRoots : [];
+  const uniqueRoots = [];
+  const seenRoots = new Set();
+  for (const rawRoot of workspaceRoots) {
+    const trimmed = String(rawRoot || '').trim();
+    if (!trimmed) continue;
+    const key = process.platform === 'win32' ? trimmed.replace(/\\/g, '/').toLowerCase() : trimmed.replace(/\\/g, '/');
+    if (seenRoots.has(key)) continue;
+    seenRoots.add(key);
+    try {
+      if (existsSync(trimmed)) uniqueRoots.push(trimmed);
+    } catch {
+      // Fail-Open
+    }
+  }
+
+  const t3EntryPoints = [];
+  const seenT3 = new Set();
+  let t3Note = '';
+  let testTiersRel = '';
+  for (const root of uniqueRoots) {
+    try {
+      const loaded = loadTestTiers(root);
+      const t3 = loaded?.valid ? loaded.config?.tiers?.t3 : null;
+      if (t3 && (t3.entryPoints?.length > 0 || t3.note)) {
+        if (!testTiersRel) testTiersRel = loaded.rel || '';
+        for (const ep of t3.entryPoints || []) {
+          const epKey = ep.toLowerCase();
+          if (seenT3.has(epKey) || t3EntryPoints.length >= 16) continue;
+          seenT3.add(epKey);
+          t3EntryPoints.push(ep);
+        }
+        if (!t3Note && t3.note) t3Note = t3.note;
+      }
+    } catch {
+      // Fail-Open
+    }
+  }
+  const classifyOpts = t3EntryPoints.length > 0 ? { t3EntryPoints } : null;
 
   function recordWrite(path, call, actionSeq) {
     if (isProposalPathMatch(path, proposalPath, workspaceRoots)) return;
@@ -1714,6 +1913,7 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
       tsMs: call.tsMs,
       seq: actionSeq,
       call,
+      rawPath: String(path || ''),
       base: basename(redactCredentialText(path).replace(/\\/g, '/')),
       uiOrAuth: isUiOrAuthCodePath(path),
       failed: false
@@ -1814,7 +2014,7 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
         if (id) browsers.set(id, { call });
       }
       if (call.checks) {
-        for (const check of batchVerifications(call, entry)) verifications.push({ ...check, stepIndex: call.stepIndex, tsMs: call.tsMs });
+        for (const check of batchVerifications(call, entry, classifyOpts)) verifications.push({ ...check, stepIndex: call.stepIndex, tsMs: call.tsMs });
         continue;
       }
       if (call.truncatedSeq) {
@@ -1889,7 +2089,7 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
           call.checks = act.args;
           call.seq = seq;
         } else if (act.type === 'command') {
-          const kind = classifyShellCommand(act.command);
+          const kind = classifyShellCommand(act.command, 0, false, classifyOpts);
           call.command = true;
           if (kind !== 'ignored' && !call.check) call.check = { kind, label: compactCommandLabel(act.command), seq };
         }
@@ -1902,12 +2102,14 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
   let hasUiOrAuthWrite = false;
   const substantiveFiles = [];
   const substantiveFileSet = new Set();
+  const writtenRawPaths = [];
   for (const w of directWrites) {
     if (w.failed) continue;
     if (w.uiOrAuth) hasUiOrAuthWrite = true;
     if (!lastDirectWrite || w.seq > lastDirectWrite.seq) {
       lastDirectWrite = w;
     }
+    if (w.rawPath) writtenRawPaths.push(w.rawPath);
     if (w.base && !substantiveFileSet.has(w.base)) {
       substantiveFileSet.add(w.base);
       if (substantiveFiles.length < 5) substantiveFiles.push(w.base);
@@ -2011,6 +2213,23 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
     hasLiveAfterWrite = true;
   }
 
+  const verifySkillPaths = [];
+  if (hasSubstantiveWrite && !hasLiveAfterWrite && uniqueRoots.length > 0) {
+    const seenVerify = new Set();
+    for (const root of uniqueRoots) {
+      try {
+        for (const item of resolveNearestVerifySkillPaths(root, writtenRawPaths)) {
+          const key = process.platform === 'win32' ? item.path.toLowerCase() : item.path;
+          if (seenVerify.has(key) || verifySkillPaths.length >= 3) continue;
+          seenVerify.add(key);
+          verifySkillPaths.push(item.path);
+        }
+      } catch {
+        // Fail-Open
+      }
+    }
+  }
+
   return {
     hasSubstantiveWrite,
     writeAnchor,
@@ -2022,9 +2241,35 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
     hasReadonlyBrowserOnlyAfterWrite,
     buildOrUnitSamples,
     secondarySamples,
-    liveSamples
+    liveSamples,
+    projectLiveGuide: {
+      t3EntryPoints,
+      t3Note,
+      testTiersRel,
+      verifySkillPaths
+    }
   };
 }
+
+function buildProjectLiveGuideLines(guide) {
+  if (!guide || typeof guide !== 'object') return [];
+  const lines = [];
+  if (Array.isArray(guide.verifySkillPaths) && guide.verifySkillPaths.length > 0) {
+    lines.push(`- 项目实机验证技能：${guide.verifySkillPaths.join('、')}（请优先按其中声明的真实入口与对抗边界清单实跑验证）。`);
+  }
+  const entries = Array.isArray(guide.t3EntryPoints) ? guide.t3EntryPoints.slice(0, 3) : [];
+  const note = String(guide.t3Note || '').trim();
+  if (entries.length > 0 || note) {
+    const srcLabel = guide.testTiersRel || 'test-tiers.json';
+    const entryPart = entries.length > 0 ? entries.join(' ； ') : '';
+    const notePart = note ? (entryPart ? `（${note}）` : note) : '';
+    lines.push(`- 项目声明的真实入口（${srcLabel} · t3）：${entryPart}${notePart}`);
+  }
+  return lines;
+}
+
+const ADVERSARIAL_EDGE_TIP =
+  '走通正常链路的同时，顺手对改动点做异常输入、中途取消/中断、重复触发或关闭开关等对抗边界试错，并如实报告执行的命令与实际输出。';
 
 const DEGRADED_RISK_DISCLOSURE_REQUIREMENT =
   '若确因环境或外部依赖受限只能保留降级/次级验证，允许保留，但严禁冠以「端到端实测通过 / 可直接上线」，必须向用户补充显眼的「降级验证与高危风险说明」，逐项写清：' +
@@ -2037,11 +2282,13 @@ function buildStopLiveVerifyReason(analysis) {
   const fileText = analysis.substantiveFiles.length > 0
     ? analysis.substantiveFiles.join('、')
     : '项目源码';
+  const guideLines = buildProjectLiveGuideLines(analysis.projectLiveGuide);
 
   if (analysis.hasReadonlyBrowserOnlyAfterWrite) {
     return [
       `【天工实机验证门禁】检测到本轮修改了前端交互或权限相关源码（${fileText}），但最后一次改动后仅向 browser 子代理下发了「全程只读 / 禁止提交」的界面巡检指令，尚未完成分层真实业务流 E2E 验证。`,
       '本地开发/隔离测试机应按分层 E2E 口径覆盖真实写入流（mutation + 刷新/重登 persistCheck 回显，测试数据统一打前缀如 UAT-E2E-* 并测后清理）、多角色清态重登显隐与后端越权拦截，以及核心反向防呆用例（negative）；严禁以单管理员只读（read）看布局冒充完整端到端实测通过。',
+      ...guideLines,
       DEGRADED_RISK_DISCLOSURE_REQUIREMENT
     ].join('\n');
   }
@@ -2053,6 +2300,8 @@ function buildStopLiveVerifyReason(analysis) {
     return [
       `【天工实机验证门禁】检测到本轮修改了实质源码（${fileText}），但最后一次改动后仅运行了临时/脑区目录的自写次级验证程序${sampleText}，尚未启动或命中项目真实运行入口、真实进程或真实外部依赖。`,
       '临时替身脚本/内存 Mock 往往绕过真实 ORM/SQL 翻译、事务、路由与依赖装配，无法等价于真实入口实机通过。请先核查项目配置与本机环境（连接串、本地端口、Docker 容器、发布产物等），能起真实入口就直接升级补跑实机流程验证。',
+      ...guideLines,
+      ADVERSARIAL_EDGE_TIP,
       DEGRADED_RISK_DISCLOSURE_REQUIREMENT
     ].join('\n');
   }
@@ -2064,6 +2313,8 @@ function buildStopLiveVerifyReason(analysis) {
     return [
       `【天工实机验证门禁】检测到本轮修改了实质源码（${fileText}），但最后一次改动后仅见构建/静态检查/单元测试成功回执${sampleText}，尚未见真实入口的实机流程验证成功记录。`,
       '单测与构建通过只能验证局部假设，无法保证真实链路已接通且产生预期效果。请先核查项目配置与本地环境，从真实入口用贴近真实的数据或真实运行环境跑通完整流程，核对接口响应、页面快照或实际输出。启动服务、派工或投递消息本身不能证明实测通过。',
+      ...guideLines,
+      ADVERSARIAL_EDGE_TIP,
       DEGRADED_RISK_DISCLOSURE_REQUIREMENT
     ].join('\n');
   }
@@ -2071,6 +2322,8 @@ function buildStopLiveVerifyReason(analysis) {
   return [
     `【天工实机验证门禁】检测到本轮修改了实质源码（${fileText}），但最后一次改动后尚未见构建测试或实机流程验证的成功回执。`,
     '请先运行必要构建/测试，并先核查本地环境后从真实入口用贴近真实的数据走通完整流程，核对实际输出、状态变化或日志确认生效。',
+    ...guideLines,
+    ADVERSARIAL_EDGE_TIP,
     DEGRADED_RISK_DISCLOSURE_REQUIREMENT
   ].join('\n');
 }

@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { redactCredentialText } from '../core/privacy-redact.mjs';
+import { loadTestTiers } from '../core/test-tiers.mjs';
 import {
   HYGIENE_SEVERITIES,
   auditWorkspaceHygiene,
@@ -434,8 +435,25 @@ export function handlePortableHookEvent(host, eventName, payload = {}, options =
       const writeTargets = extractWriteTargetsFromTool(toolName, toolInput, toolResponse, cwd);
       const frontendReadPaths = extractFrontendReadPathsFromTool(toolName, toolInput, cwd);
       const reviewSignal = detectReadOnlyReviewSignal(toolName, toolInput, toolResponse);
-      const verifySignal = detectVerificationSignal(toolName, toolInput, toolResponse);
       const ranShell = isShellToolName(toolName);
+      let t3EntryPoints = [];
+      if (cwd && ranShell) {
+        try {
+          const loaded = loadTestTiers(cwd);
+          const eps = loaded?.valid ? loaded.config?.tiers?.t3?.entryPoints : null;
+          if (Array.isArray(eps)) {
+            t3EntryPoints = eps;
+          }
+        } catch {
+          // Fail-Open
+        }
+      }
+      const verifySignal = detectVerificationSignal(
+        toolName,
+        toolInput,
+        toolResponse,
+        t3EntryPoints.length > 0 ? { t3EntryPoints } : null
+      );
       const shellCmd = ranShell ? extractShellCommandFromPayload(payload) : '';
       const succeededGitCommit = Boolean(
         ranShell &&
@@ -613,6 +631,7 @@ export function handlePortableHookEvent(host, eventName, payload = {}, options =
 
       const verifyRes = evaluatePortableLiveVerification({
         host,
+        cwd,
         lastUserPrompt,
         lastAssistantMessage,
         ledger,

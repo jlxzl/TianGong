@@ -29,6 +29,7 @@ import { formatHostSubagentModelArg, isThirdPartyModel } from '../../core/models
 import { getStateKey, markStateKey } from '../../core/state.mjs';
 import { formatTaskBoardCompactionMessage, readWorkspaceTaskBoard } from '../../core/task-board.mjs';
 import { auditPersonalRules, formatPersonalRulesAuditText } from '../../core/personal-rules-audit.mjs';
+import { resolveDesignSystemPath } from '../../core/repo-tiangong.mjs';
 import { readPersonalDocsConfigForDelivery } from '../../core/tiangong-home.mjs';
 import { workspaceHash } from '../../core/workspace-key.mjs';
 import { extractUserRequestPlainText, hasUserDirective } from './escape-hatch.mjs';
@@ -378,20 +379,12 @@ function collectWorkspaceRoots(payload) {
 }
 
 export function findProjectDesignSystemPath(workspaceRoots) {
-  const candidates = [
-    ['.tiangong', 'design-system.md'],
-    ['DESIGN.md']
-  ];
-  for (const relParts of candidates) {
-    for (const root of workspaceRoots || []) {
-      try {
-        const candidate = join(root, ...relParts);
-        if (existsSync(candidate)) {
-          return candidate.replace(/\\/g, '/');
-        }
-      } catch {
-        // Fail-Open
-      }
+  for (const root of workspaceRoots || []) {
+    try {
+      const found = resolveDesignSystemPath(root);
+      if (found) return found.replace(/\\/g, '/');
+    } catch {
+      // Fail-Open
     }
   }
   return '';

@@ -9,6 +9,7 @@ import { existsSync } from 'node:fs';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import { redactCredentialText } from '../core/privacy-redact.mjs';
 import { auditWorkspaceHygiene, formatHygieneFindings } from '../core/repo-hygiene-audit.mjs';
+import { resolveRepoPrincipleDocPaths } from '../core/repo-tiangong.mjs';
 import { auditFrontendFiles, formatUiAuditFindings } from '../core/ui-static-audit.mjs';
 import { hasEscapeHatch } from '../modules/quota-guard/escape-hatch.mjs';
 import { isFrontendUiPath } from '../modules/quota-guard/helpers.mjs';
@@ -264,6 +265,7 @@ export function evaluatePortableDailyReview(input) {
       : '';
 
     const checklists = resolveWorkspaceChecklists(workspaceRoot);
+    const principleDocs = workspaceRoot ? resolveRepoPrincipleDocPaths(workspaceRoot).map((d) => d.path) : [];
     const extraHints = summarizeUiAndHygieneHints({
       substantiveFiles,
       frontendFiles: Array.from(frontendSet.values()),
@@ -281,6 +283,7 @@ export function evaluatePortableDailyReview(input) {
       title,
       buildHostReviewInstruction(host, runtimePaths),
       checklists.length > 0 ? `- 审查必对工作区自检清单：${checklists.join('、')}` : '',
+      principleDocs.length > 0 ? `- 项目原则与威胁模型：${principleDocs.join('、')}（审规格取舍与安全边界时一并对照）` : '',
       ...extraHints,
       '- 反顺从偏置与两轮收敛：明确允许审查员在未发现真实缺陷时直接回复「无阻断缺陷 / 通过」（禁为凑数编造 Minor 或风格建议）；仅修复有客观证据（file:line + 可复现触发序列 + 运行时后果）的真实缺陷，最多 2 轮收敛（第 2 轮仅阻断 Critical / 真实回归 / 安全绕过）；主会话逐条核实修复并验证后再提交/收尾。如确需跳过，请在用户消息中附带 #skip-review。'
     ].filter(Boolean);

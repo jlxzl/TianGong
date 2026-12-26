@@ -519,3 +519,51 @@ test('PreToolUse 审查防凑数护栏: 自动补注 invoke_subagent 与 swarm.a
   assert.match(merged.overwrite.brief, /#27/, '应同时包含匹配原始 brief 的记忆补注');
   assert.doesNotMatch(merged.overwrite.brief, /#99/, '护栏尾注文本不得污染记忆关键词选条');
 });
+
+test('日常审查门禁自动按需挂接仓库 PRODUCT.md / DESIGN.md / SECURITY.md 路径，无文档时保持静默', (t) => {
+  const { workspaceRoot, dataDir, appDataDir, settings } = makeFixture(t);
+  const convNoDoc = 'conv-no-principle-doc';
+  writeTranscript(appDataDir, convNoDoc, [
+    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-26T10:00:00Z' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      created_at: '2026-12-26T10:00:01Z',
+      tool_calls: [makeBigEdit('src/a.mjs', 30), makeBigEdit('src/b.mjs', 30), makeBigEdit('src/c.mjs', 30)]
+    },
+    { type: 'GENERIC', step_index: 3, status: 'DONE', content: 'ok' },
+    { type: 'GENERIC', step_index: 4, status: 'DONE', content: 'ok' },
+    { type: 'GENERIC', step_index: 5, status: 'DONE', content: 'ok' }
+  ]);
+  const resNoDoc = evaluateDailyReviewStopGate(
+    { conversationId: convNoDoc, workspaceRoot, lastUserInput: '实现新逻辑' },
+    { settings, dataDir, appDataDir }
+  );
+  assert.equal(resNoDoc?.decision, 'continue');
+  assert.doesNotMatch(resNoDoc.reason, /项目原则与威胁模型/, '仓库无原则文档时不输出该行');
+
+  mkdirSync(join(workspaceRoot, 'docs'), { recursive: true });
+  writeFileSync(join(workspaceRoot, 'docs', 'PRODUCT.md'), '# 产品原则\n', 'utf8');
+  writeFileSync(join(workspaceRoot, 'docs', 'SECURITY.md'), '# 安全威胁模型\n', 'utf8');
+  const convWithDoc = 'conv-with-principle-doc';
+  writeTranscript(appDataDir, convWithDoc, [
+    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-26T10:05:00Z' },
+    {
+      type: 'PLANNER_RESPONSE',
+      step_index: 2,
+      created_at: '2026-12-26T10:05:01Z',
+      tool_calls: [makeBigEdit('src/a.mjs', 30), makeBigEdit('src/b.mjs', 30), makeBigEdit('src/c.mjs', 30)]
+    },
+    { type: 'GENERIC', step_index: 3, status: 'DONE', content: 'ok' },
+    { type: 'GENERIC', step_index: 4, status: 'DONE', content: 'ok' },
+    { type: 'GENERIC', step_index: 5, status: 'DONE', content: 'ok' }
+  ]);
+  const resWithDoc = evaluateDailyReviewStopGate(
+    { conversationId: convWithDoc, workspaceRoot, lastUserInput: '实现新逻辑' },
+    { settings, dataDir, appDataDir }
+  );
+  assert.equal(resWithDoc?.decision, 'continue');
+  assert.match(resWithDoc.reason, /项目原则与威胁模型/, '应按需附加原则与威胁模型文档行');
+  assert.match(resWithDoc.reason, /docs\/PRODUCT\.md/);
+  assert.match(resWithDoc.reason, /docs\/SECURITY\.md/);
+});

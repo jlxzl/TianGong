@@ -7,6 +7,8 @@
 
 import { basename } from 'node:path';
 import { redactCredentialText } from '../core/privacy-redact.mjs';
+import { resolveNearestVerifySkillPaths } from '../core/repo-tiangong.mjs';
+import { loadTestTiers } from '../core/test-tiers.mjs';
 import { hasEscapeHatch } from '../modules/quota-guard/escape-hatch.mjs';
 
 const DEGRADED_HEADING_RE = /(?:降级验证|高危风险说明|受限诚实降级|无法真测|未能实机验证)/i;
@@ -47,6 +49,7 @@ export function evaluatePortableLiveVerification(input) {
   try {
     const {
       host,
+      cwd,
       lastUserPrompt,
       lastAssistantMessage,
       ledger,
@@ -103,10 +106,38 @@ export function evaluatePortableLiveVerification(input) {
       ? '（前端改动优先用内置 @browser 打开本地服务实测，后端/CLI 用真实入口命令与真实数据核验输出）'
       : '（前端改动优先用 Playwright / 浏览器打开本地服务实测，后端/CLI 用真实入口命令与真实数据核验输出）';
 
+    const projectGuideLines = [];
+    if (cwd) {
+      try {
+        const writtenPaths = turnWrites.map((w) => String(w.path || '')).filter(Boolean);
+        const verifySkills = resolveNearestVerifySkillPaths(cwd, writtenPaths).map((x) => x.path);
+        if (verifySkills.length > 0) {
+          projectGuideLines.push(`- 项目实机验证技能：${verifySkills.join('、')}（请优先按其中声明的真实入口与对抗边界清单实跑验证）。`);
+        }
+      } catch {
+        // Fail-Open
+      }
+      try {
+        const loaded = loadTestTiers(cwd);
+        const t3 = loaded?.valid ? loaded.config?.tiers?.t3 : null;
+        const entries = Array.isArray(t3?.entryPoints) ? t3.entryPoints.slice(0, 3) : [];
+        const note = String(t3?.note || '').trim();
+        if (entries.length > 0 || note) {
+          const srcLabel = loaded.rel || 'test-tiers.json';
+          const entryPart = entries.length > 0 ? entries.join(' ； ') : '';
+          const notePart = note ? (entryPart ? `（${note}）` : note) : '';
+          projectGuideLines.push(`- 项目声明的真实入口（${srcLabel} · t3）：${entryPart}${notePart}`);
+        }
+      } catch {
+        // Fail-Open
+      }
+    }
+
     const reason = [
       `【天工实机流程验证门禁】${gapHeadline}`,
       fileLabel ? `- 本轮实质改动：${fileLabel}` : '',
-      `- 请优先从真实入口走通主链路并核验输出与日志${browserHint}。`,
+      `- 请优先从真实入口走通主链路并核验输出与日志${browserHint}；同时顺手对改动点做异常输入、中途中断、重复触发或关闭开关等对抗边界试错，并如实报告执行的命令与实际输出。`,
+      ...projectGuideLines,
       '- 若确因缺少外部依赖/凭据/硬件无法真测，严禁包装为「端到端实测通过」，须单列「降级验证与高危风险说明」写清 4 项：① 实际验证层级与替身范围；② 仅编译未执行路径；③ 编译通过但真跑高危点（ORM/SQL、事务锁、序列化/路由、DI/配置、并发/协议）；④ 解锁真测前置条件（单次跳过可附 #skip-verify）。'
     ].filter(Boolean).join('\n');
 

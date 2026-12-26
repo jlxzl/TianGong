@@ -1732,3 +1732,125 @@ test('确证 0 修改的失败写调用不冲毁已有实测，且空 step_index
     env.cleanup();
   }
 });
+
+test('实机验证门禁融合 test-tiers.json t3 真实入口与嵌套 verify/SKILL.md：放行、拦截指引与防绕过', () => {
+  // 1. classifyShellCommand 支持项目 t3.entryPoints，同时阻断构建前缀/裸单测/临时目录绕过
+  const t3Opts = {
+    t3EntryPoints: [
+      'dotnet test --filter Category=Live',
+      'npm run build && npm run check:live',
+      'npm run dev && curl http://127.0.0.1:3000/health',
+      'pnpm --filter web build && pnpm --filter web test:e2e',
+      'npm --prefix apps/api run build && npm --prefix apps/api run check:live',
+      'npm.cmd run build && node dist/smoke.mjs',
+      'npm run build',
+      'npm test'
+    ]
+  };
+  assert.equal(classifyShellCommand('dotnet test --filter Category=Live', 0, false, t3Opts), 'live');
+  assert.equal(classifyShellCommand('ASPNETCORE_ENVIRONMENT=Test dotnet test --filter Category=Live --no-restore', 0, false, t3Opts), 'live');
+  assert.equal(classifyShellCommand('npm run check:live', 0, false, t3Opts), 'live');
+  assert.equal(classifyShellCommand('npm.cmd run check:live', 0, false, t3Opts), 'live');
+  assert.equal(classifyShellCommand('npm run dev', 0, false, t3Opts), 'ignored', '仅启服脚本不可借 t3 复合项前半段升格为 live');
+  assert.equal(classifyShellCommand('pnpm --filter web build', 0, false, t3Opts), 'build_or_unit', '带 --filter 前置参数的 build 不可升格为 live');
+  assert.equal(classifyShellCommand('npm --prefix apps/api run build', 0, false, t3Opts), 'build_or_unit', '带 --prefix 前置参数的 build 不可升格为 live');
+  assert.equal(classifyShellCommand('npm.cmd run build', 0, false, t3Opts), 'build_or_unit', 'Windows .cmd 后缀纯 build 不可升格为 live');
+  assert.equal(classifyShellCommand('npm run build', 0, false, t3Opts), 'build_or_unit', '误配在 t3 中的纯 build 不可升格为 live');
+  assert.equal(classifyShellCommand('npm test', 0, false, t3Opts), 'build_or_unit', '误配在 t3 中的裸单测不可升格为 live');
+  assert.equal(
+    classifyShellCommand('node "C:/Users/demo/AppData/Local/Temp/check_live.mjs"', 0, false, {
+      t3EntryPoints: ['node "C:/Users/demo/AppData/Local/Temp/check_live.mjs"']
+    }),
+    'secondary',
+    '临时目录替身脚本仍按 secondary 拦截，不可借 t3 绕过'
+  );
+
+  // 2. Stop 门禁在拦截提示中透出嵌套 verify/SKILL.md 与 t3 真实入口，并在跑通 t3 后直接放行
+  const env = createStopTestEnv();
+  const repoRoot = mkdtempSync(join(tmpdir(), 'tg-live-t3-repo-'));
+  try {
+    mkdirSync(join(repoRoot, 'docs'), { recursive: true });
+    mkdirSync(join(repoRoot, 'apps', 'cli', 'src'), { recursive: true });
+    mkdirSync(join(repoRoot, 'apps', 'cli', '.claude', 'skills', 'verify'), { recursive: true });
+    writeFileSync(join(repoRoot, 'docs', 'test-tiers.json'), JSON.stringify({
+      version: 1,
+      tiers: {
+        t3: {
+          entryPoints: ['dotnet test --filter Category=Live'],
+          note: '须连本地测试容器验证写入与回显'
+        }
+      }
+    }), 'utf8');
+    writeFileSync(join(repoRoot, 'apps', 'cli', '.claude', 'skills', 'verify', 'SKILL.md'), '# verify cli\n', 'utf8');
+
+    const convBlock = 'conv-t3-block';
+    const cliFile = 'apps/cli/src/index.ts';
+    env.writeTranscript(convBlock, [
+      { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-26T10:00:00Z' },
+      {
+        type: 'PLANNER_RESPONSE',
+        step_index: 2,
+        created_at: '2026-12-26T10:00:01Z',
+        tool_calls: [{ name: 'edit_file', args: { Path: cliFile } }]
+      },
+      { type: 'GENERIC', step_index: 3, status: 'DONE', created_at: '2026-12-26T10:00:02Z', content: 'Edited' },
+      {
+        type: 'PLANNER_RESPONSE',
+        step_index: 4,
+        created_at: '2026-12-26T10:00:03Z',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'npm test' } }]
+      },
+      { type: 'GENERIC', step_index: 5, status: 'DONE', created_at: '2026-12-26T10:00:04Z', content: 'Command exited with code 0' }
+    ]);
+
+    const blocked = dispatchHookEvent('Stop', {
+      conversationId: convBlock,
+      workspaceRoot: repoRoot,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '修一下 cli 逻辑'
+    }, { dataDir: env.dataDir, appDataDir: env.appDataDir, settings: cloneDefaults() });
+
+    assert.equal(blocked?.decision, 'continue');
+    assert.match(blocked.reason, /apps\/cli\/\.claude\/skills\/verify\/SKILL\.md/, '拦截提示应带出嵌套 verify/SKILL.md');
+    assert.match(blocked.reason, /docs\/test-tiers\.json · t3/, '拦截提示应带出项目 t3 声明');
+    assert.match(blocked.reason, /dotnet test --filter Category=Live/, '拦截提示应带出 t3 入口命令');
+    assert.match(blocked.reason, /对抗边界试错/, '拦截提示应包含对抗边界试错指引');
+
+    // 跑完项目 t3 声明命令后，Stop 应直接放行
+    const convPass = 'conv-t3-pass';
+    env.writeTranscript(convPass, [
+      { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-26T10:05:00Z' },
+      {
+        type: 'PLANNER_RESPONSE',
+        step_index: 2,
+        created_at: '2026-12-26T10:05:01Z',
+        tool_calls: [{ name: 'edit_file', args: { Path: cliFile } }]
+      },
+      { type: 'GENERIC', step_index: 3, status: 'DONE', created_at: '2026-12-26T10:05:02Z', content: 'Edited' },
+      {
+        type: 'PLANNER_RESPONSE',
+        step_index: 4,
+        created_at: '2026-12-26T10:05:03Z',
+        tool_calls: [{ name: 'run_command', args: { CommandLine: 'dotnet test --filter Category=Live' } }]
+      },
+      { type: 'GENERIC', step_index: 5, status: 'DONE', created_at: '2026-12-26T10:05:04Z', content: 'Command exited with code 0' }
+    ]);
+
+    const passed = dispatchHookEvent('Stop', {
+      conversationId: convPass,
+      workspaceRoot: repoRoot,
+      terminationReason: 'NO_TOOL_CALL',
+      fullyIdle: true,
+      continuationActive: false,
+      executionNum: 0,
+      lastUserInput: '修一下 cli 逻辑'
+    }, { dataDir: env.dataDir, appDataDir: env.appDataDir, settings: cloneDefaults() });
+    assert.deepEqual(passed, {}, '成功执行项目 test-tiers.json 声明的 t3 入口后应放行');
+  } finally {
+    rmSync(repoRoot, { recursive: true, force: true });
+    env.cleanup();
+  }
+});

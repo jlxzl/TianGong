@@ -21,7 +21,7 @@ import {
 } from '../../core/antigravity-db.mjs';
 import { recordDailyReviewIntercept, recordDailyReviewOutcome } from '../../core/daily-review-stats.mjs';
 import { redactCredentialText } from '../../core/privacy-redact.mjs';
-import { resolveReviewChecklistPath } from '../../core/repo-tiangong.mjs';
+import { resolveRepoPrincipleDocPaths, resolveReviewChecklistPath } from '../../core/repo-tiangong.mjs';
 import { resolveTestTiersPath } from '../../core/test-tiers.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
 import { auditFrontendFiles, formatUiAuditFindings } from '../../core/ui-static-audit.mjs';
@@ -208,6 +208,32 @@ export function resolveProjectChecklistPaths(payload) {
     if (!seen.has(key)) {
       seen.add(key);
       found.push(norm);
+    }
+  }
+  return found;
+}
+
+export function resolveProjectPrincipleDocPaths(payload) {
+  const found = [];
+  const seen = new Set();
+  const wsCandidates = [];
+  if (Array.isArray(payload?.workspacePaths)) {
+    for (const p of payload.workspacePaths) {
+      if (typeof p === 'string' && p.trim()) wsCandidates.push(p.trim());
+    }
+  }
+  if (typeof payload?.workspaceRoot === 'string' && payload.workspaceRoot.trim()) wsCandidates.push(payload.workspaceRoot.trim());
+  if (typeof payload?.cwd === 'string' && payload.cwd.trim()) wsCandidates.push(payload.cwd.trim());
+
+  for (const ws of wsCandidates) {
+    for (const item of resolveRepoPrincipleDocPaths(ws)) {
+      const norm = String(item?.path || '').replace(/\\/g, '/');
+      if (!norm) continue;
+      const key = process.platform === 'win32' ? norm.toLowerCase() : norm;
+      if (!seen.has(key)) {
+        seen.add(key);
+        found.push(norm);
+      }
     }
   }
   return found;
@@ -922,6 +948,7 @@ function buildDailyReviewGateReason({
   analysis,
   reviewSkillPath,
   checklistPaths,
+  principleDocPaths = [],
   testTiersPath,
   uiAuditSummary,
   hygieneSummary,
@@ -947,6 +974,9 @@ function buildDailyReviewGateReason({
   ];
   if (checklistPaths.length > 0) {
     lines.push(`- 项目自检清单：${checklistPaths.join('、')}`);
+  }
+  if (principleDocPaths.length > 0) {
+    lines.push(`- 项目原则与威胁模型：${principleDocPaths.join('、')}（审规格取舍与安全边界时一并对照）`);
   }
   if (testTiersPath) {
     lines.push(`- 项目测试契约：${testTiersPath}`);
@@ -1002,8 +1032,8 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
 
     const projectId = String(payload?.projectId || hierarchy?.self?.projectId || '');
     const isBlockedStop = exitKind === 'stop' && hasBlockedFinalReply(entries);
-    const proposalPath = confirmedProposalPath(conversationId, projectId, { dataDir, appDataDir }) ||
-      (isBlockedStop ? blockedEvolveProposalPath(conversationId, projectId, { dataDir, appDataDir }) : '');
+    const proposalPath = confirmedProposalPath(conversationId, projectId, { dataDir, appDataDir, now }) ||
+      (isBlockedStop ? blockedEvolveProposalPath(conversationId, projectId, { dataDir, appDataDir, now }) : '');
 
     const minSubstantiveFiles = clampInt(dr?.minSubstantiveFiles, 1, 50, DEFAULT_MIN_SUBSTANTIVE_FILES);
     const minChangedLines = clampInt(dr?.minChangedLines, 10, 5000, DEFAULT_MIN_CHANGED_LINES);
@@ -1089,12 +1119,14 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
     }
 
     const checklistPaths = resolveProjectChecklistPaths(payload);
+    const principleDocPaths = resolveProjectPrincipleDocPaths(payload);
     const testTiersPath = wsRoot ? (resolveTestTiersPath(wsRoot)?.rel || '') : '';
     const reason = buildDailyReviewGateReason({
       exitKind,
       analysis,
       reviewSkillPath: resolveReviewSkillPath(),
       checklistPaths,
+      principleDocPaths,
       testTiersPath,
       uiAuditSummary,
       hygieneSummary,
