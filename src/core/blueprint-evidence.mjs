@@ -42,6 +42,7 @@ import { cleanId } from './gateway-catalog.mjs';
 import { gatewayForRoles, gatewayTiers } from './gateway-models.mjs';
 import { captureBlueprintSnapshot, captureReviewDiffAnchors, captureScopedBlueprintSnapshot } from './blueprint-snapshot.mjs';
 import {
+  analyzeShardCoupling,
   buildAcceptedReviewRecord,
   buildInReviewLedgerPlan,
   compareReview,
@@ -53,6 +54,7 @@ import {
   reviewCandidate,
   sliceNeedsFinal
 } from './engineering-review.mjs';
+import { parseReviewVerdict } from './repair-convergence.mjs';
 import { reviewReadbacks, trackReviewRead, verificationReceipts } from './blueprint-review-reads.mjs';
 import {
   absPathKey,
@@ -2441,6 +2443,56 @@ function failTouchedTargetFiles(receipts, reportAt, targetKeySet) {
   return [...touched];
 }
 
+function matchesReviewDigestHeader(reportText, digestId) {
+  if (typeof reportText !== 'string' || !digestId) return false;
+  const firstLine = reportText.split(/\r?\n/, 1)[0] || '';
+  const m = /^TG-REVIEW\s+([^\s]+)(?:$|\s)/.exec(firstLine);
+  return Boolean(m && m[1] === digestId);
+}
+
+/**
+ * 将独立审查员的 TG-REVIEW 汇报回执解析为对齐 repair-convergence-v1 的结构化审查观测（契约 evidence-signals-v1）。
+ */
+export function buildReviewObservationFromReceipt(
+  receipt,
+  { expectedDigestId = '', reviewerIdentity = '', reviewerName = '', touchedFiles = [] } = {}
+) {
+  const reportText = typeof receipt?.report === 'string' ? receipt.report : '';
+  const parsed = parseReviewVerdict(reportText, expectedDigestId);
+  const status = parsed.isCleanPass ? 'pass' : (parsed.status === 'fail' ? 'fail' : 'invalid');
+  const protocolViolation = status === 'invalid' || (status === 'fail' && !parsed.countsKnown && !parsed.hasBody);
+  const cleanTouched = Array.isArray(touchedFiles)
+    ? [...new Set(touchedFiles.map(f => String(f || '').trim().replace(/\\/g, '/')).filter(Boolean))].sort()
+    : [];
+  return {
+    status,
+    isCleanPass: parsed.isCleanPass,
+    critical: parsed.critical,
+    major: parsed.major,
+    minor: parsed.minor,
+    countsKnown: parsed.countsKnown,
+    protocolViolation,
+    summaryLine: parsed.summaryLine || '',
+    reviewerIdentity: String(reviewerIdentity || ''),
+    reviewerName: reviewerName ? displayName(reviewerName) : '',
+    digestId: parsed.digestId || String(expectedDigestId || ''),
+    touchedFilesDigest: cleanTouched.length ? digest(cleanTouched) : '',
+    at: Number.isFinite(receipt?.at) ? receipt.at : 0
+  };
+}
+
+/**
+ * 从审查观测列表中筛选代表性最新观测：存在非通过（fail/invalid）时优先取最新非通过项（避免并发正交双审中晚到的 PASS 覆盖触发返修的 FAIL）。
+ */
+export function selectLatestReviewObservation(observations = []) {
+  if (!Array.isArray(observations) || !observations.length) return null;
+  const ordered = [...observations].sort((a, b) => Number(a?.at || 0) - Number(b?.at || 0));
+  for (let i = ordered.length - 1; i >= 0; i -= 1) {
+    if (ordered[i] && ordered[i].status !== 'pass') return ordered[i];
+  }
+  return ordered[ordered.length - 1] || null;
+}
+
 function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRootHashes, checkpoint, digestId, changedSet, disallowedIds, disallowedNames, roles, snapshot, workspaceRoot, allowedReviewModels = null, allowPartialPass = false }) {
   const rootSet = allowedRoots || new Set([root]);
   const rootHashSet = allowedRootHashes || new Set([digest(root)]);
@@ -2451,7 +2503,7 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
   const allowedModelSet = allowedReviewModels instanceof Set && allowedReviewModels.size
     ? new Set([...allowedReviewModels].map(x => String(x || '').trim().toLowerCase()).filter(Boolean))
     : new Set(coreModel ? [coreModel] : []);
-  const reports = [], excluded = [], gaps = [];
+  const reports = [], excluded = [], gaps = [], reviewObservations = [];
   const failedFileKeys = new Set();
   let untargetedFail = false;
 
@@ -2463,10 +2515,9 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
       if (rootHashSet.has(m.id) || !rootSet.has(m.parent) || !m.idle) continue;
       if (disallowedIds.has(m.id) || disallowedNames.has(mRole.toLowerCase()) || disallowedNames.has(String(m.name || '').toLowerCase())) continue;
       const current = (m.receipts || []).filter(r => r.at >= checkpoint.at && r.passed);
-      const verdicts = current.filter(r => isVerdictReceipt(r, rootHashSet) && r.report.startsWith('TG-REVIEW ' + digestId + ' '));
+      const verdicts = current.filter(r => isVerdictReceipt(r, rootHashSet) && matchesReviewDigestHeader(r.report, digestId));
       if (!verdicts.length) continue;
-      const hasFail = verdicts.some(r => !r.report.startsWith('TG-REVIEW ' + digestId + ' PASS 0/0/0\n') ||
-        r.report.split('\n').slice(1).join('').trim().length < 10);
+      const hasFail = verdicts.some(r => !parseReviewVerdict(r.report, digestId).isCleanPass);
       if (!hasFail) continue;
       const failReport = verdicts.at(-1);
       const touched = failTouchedTargetFiles(current, failReport.at, changedKeySet);
@@ -2476,15 +2527,18 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
       }
       for (const p of touched) failedFileKeys.add(p);
     }
-    if (untargetedFail) return { reports: [], excluded, gaps, untargetedFail: true, failedFileKeys };
+    if (untargetedFail) {
+      return { reports: [], excluded, gaps, untargetedFail: true, failedFileKeys, reviewObservations: [], latestReviewObservation: null };
+    }
   }
 
+  let hasNonCleanVerdict = false;
   for (const m of members) {
     const mRole = resolveMemberRoleName(m);
     if (rootHashSet.has(m.id) || !rootSet.has(m.parent) || !m.idle) continue;
     if (disallowedIds.has(m.id) || disallowedNames.has(mRole.toLowerCase()) || disallowedNames.has(String(m.name || '').toLowerCase())) continue;
     const current = (m.receipts || []).filter(r => r.at >= checkpoint.at && r.passed);
-    const verdicts = current.filter(r => isVerdictReceipt(r, rootHashSet) && r.report.startsWith('TG-REVIEW ' + digestId + ' '));
+    const verdicts = current.filter(r => isVerdictReceipt(r, rootHashSet) && matchesReviewDigestHeader(r.report, digestId));
     // 仅对当前快照（digestId）实际发表过审查结论的成员执行只读与模型核验，避免跨切片受控转修过的旧 reviewer-N 污染无关切片
     if (!verdicts.length) continue;
     if (m.models.length !== 1) continue;
@@ -2495,11 +2549,27 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
     } else if (!allowedModelSet.has(memberModel)) {
       continue;
     }
-    if (verdicts.some(r => !r.report.startsWith('TG-REVIEW ' + digestId + ' PASS 0/0/0\n') ||
-        r.report.split('\n').slice(1).join('').trim().length < 10)) {
-      if (allowPartialPass) continue;
-      return { reports: [], excluded, gaps, error: '独立审查尚未清零，请修复缺陷并在新快照由全新独立成员复核' };
+
+    let memberHasNonClean = false;
+    for (const v of verdicts) {
+      const touched = failTouchedTargetFiles(current, v.at, changedKeySet);
+      const obs = buildReviewObservationFromReceipt(v, {
+        expectedDigestId: digestId,
+        reviewerIdentity: m.id,
+        reviewerName: mRole,
+        touchedFiles: touched
+      });
+      reviewObservations.push(obs);
+      if (!obs.isCleanPass) memberHasNonClean = true;
     }
+
+    if (memberHasNonClean) {
+      if (allowPartialPass) continue;
+      hasNonCleanVerdict = true;
+      continue;
+    }
+    if (hasNonCleanVerdict && !allowPartialPass) continue;
+
     const report = verdicts.at(-1);
     if (!report) continue;
     const paths = reviewedFiles(current, report.at).filter(path => !deleted.has(path));
@@ -2542,6 +2612,20 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
       independenceLevel: 'new_member_independent_review'
     });
   }
+
+  reviewObservations.sort((a, b) => Number(a.at || 0) - Number(b.at || 0));
+  const latestReviewObservation = selectLatestReviewObservation(reviewObservations);
+  if (hasNonCleanVerdict && !allowPartialPass) {
+    return {
+      reports: [],
+      excluded,
+      gaps,
+      error: '独立审查尚未清零，请修复缺陷并在新快照由全新独立成员复核',
+      reviewObservations,
+      latestReviewObservation
+    };
+  }
+
   // 仅当存在可能污染工作树的非只读/未核实工具违规时，才对早于该违规启动的同轮报告执行污染隔离；
   // 单纯的只读覆盖缺口不连坐抹杀同批并行已完成且完全合规的其他分片审查员。
   const lastUnsafeExcluded = Math.max(0, ...excluded.filter(x => x.hasUnsafeTool).map(x => x.at));
@@ -2549,6 +2633,8 @@ function collectVerifiedReviewReports({ members, root, allowedRoots, allowedRoot
     reports: lastUnsafeExcluded > 0 ? reports.filter(r => r.first > lastUnsafeExcluded) : reports,
     excluded,
     gaps,
+    reviewObservations,
+    latestReviewObservation,
     ...(allowPartialPass ? { untargetedFail, failedFileKeys } : {})
   };
 }
@@ -2704,12 +2790,10 @@ function verifiedInReviewLedger(plan, context, { allowedReviewModels = null, req
     const passedReceipts = (m.receipts || []).filter(r => r.passed);
     for (const r of passedReceipts) {
       if (!isVerdictReceipt(r, rootHashSet)) continue;
-      const vm = /^TG-REVIEW ([a-f0-9]{64}) (.+)/.exec(r.report);
+      const vm = /^TG-REVIEW\s+([a-f0-9]{64})(?:$|\s)/.exec(String(r.report || '').split(/\r?\n/, 1)[0] || '');
       if (!vm) continue;
       const vDigest = vm[1];
-      const isValidPass = r.report.startsWith('TG-REVIEW ' + vDigest + ' PASS 0/0/0\n') &&
-        r.report.split('\n').slice(1).join('').trim().length >= 10;
-      if (isValidPass) continue;
+      if (parseReviewVerdict(r.report, vDigest).isCleanPass) continue;
       const touched = failTouchedTargetFiles(passedReceipts, r.at, allSliceKeySet);
       laterFails.push({
         at: r.at,
@@ -2805,6 +2889,7 @@ export function evaluateSliceEvidence({
   requireFinal = false,
   reviewPlan = null,
   verification,
+  depGraph = null,
   now = Date.now()
 }) {
   const targetFiles = Array.isArray(snapshot?.scopedFiles) ? snapshot.scopedFiles : (snapshot?.files || []);
@@ -2949,6 +3034,8 @@ export function evaluateSliceEvidence({
   let reports = [];
   let excluded = [];
   let gaps = [];
+  let reviewObservations = [];
+  let latestReviewObservation = null;
   let initial = [];
   let finals = [];
   let fullInitialVerified = !needSliceReview;
@@ -2956,6 +3043,70 @@ export function evaluateSliceEvidence({
   let usedLedger = false;
   let ledgerReviewerIds = [];
   let finalMissing = false;
+
+  // 若调用方直接向 evaluateSliceEvidence 注入了 depGraph 且外部 reviewPlan 尚未经 depGraph 收紧，则原地执行规则 1 补漏校核
+  let effectiveReviewPlan = reviewPlan;
+  let couplingDiag = reviewPlan?.couplingSource
+    ? {
+        couplingSource: reviewPlan.couplingSource,
+        codegraphImpactedFiles: reviewPlan.codegraphImpactedFiles || []
+      }
+    : null;
+  if (
+    effectiveReviewPlan &&
+    !effectiveReviewPlan.couplingSource &&
+    depGraph && typeof depGraph === 'object' && depGraph.available === true &&
+    Array.isArray(effectiveReviewPlan.reusable) && effectiveReviewPlan.reusable.length &&
+    Array.isArray(effectiveReviewPlan.required) && effectiveReviewPlan.required.length
+  ) {
+    const candidateUnits = effectiveReviewPlan.reusable.map(f => ({ id: f, files: [f] }));
+    const analysis = analyzeShardCoupling(candidateUnits, effectiveReviewPlan.required, {
+      workspaceRoot,
+      depGraph,
+      onlyRegexHighFanout: true
+    });
+    couplingDiag = {
+      couplingSource: analysis.couplingSource,
+      codegraphImpactedFiles: analysis.codegraphImpactedFiles
+    };
+    if (analysis.coupledIds.size > 0) {
+      const moved = new Set(analysis.coupledIds);
+      const nextReusable = effectiveReviewPlan.reusable.filter(f => !moved.has(f));
+      const nextRequired = [...new Set([...effectiveReviewPlan.required, ...effectiveReviewPlan.reusable.filter(f => moved.has(f))])].sort();
+      if (!nextReusable.length) {
+        effectiveReviewPlan = null;
+      } else {
+        effectiveReviewPlan = {
+          ...effectiveReviewPlan,
+          reusable: nextReusable,
+          required: nextRequired,
+          ...(Array.isArray(effectiveReviewPlan.ledgerEntries) ? {
+            ledgerEntries: effectiveReviewPlan.ledgerEntries
+              .map(g => ({ ...g, files: (g.files || []).filter(f => !moved.has(f)) }))
+              .filter(g => g.files.length > 0)
+          } : {}),
+          ...(Array.isArray(effectiveReviewPlan.proofGroups) ? {
+            proofGroups: effectiveReviewPlan.proofGroups
+              .map(g => ({ ...g, files: (g.files || []).filter(f => !moved.has(f)) }))
+              .filter(g => g.files.length > 0)
+          } : {})
+        };
+      }
+    }
+  } else if (!couplingDiag && depGraph && typeof depGraph === 'object') {
+    const targetKeySet = new Set(targetFiles.map(normPathKey));
+    const staleArr = Array.isArray(depGraph.staleFiles) ? depGraph.staleFiles : [];
+    const hasRelevantStale = staleArr.some((f) => {
+      const k = normPathKey(f);
+      return Boolean(k && (targetKeySet.size === 0 || targetKeySet.has(k)));
+    });
+    couplingDiag = {
+      couplingSource: depGraph.available === true && depGraph.truncated !== true && !hasRelevantStale
+        ? 'codegraph'
+        : 'regex_fallback',
+      codegraphImpactedFiles: []
+    };
+  }
 
   if (needSliceReview) {
     const collected = collectVerifiedReviewReports({
@@ -2968,6 +3119,8 @@ export function evaluateSliceEvidence({
     reports = collected.reports;
     excluded = collected.excluded;
     gaps = collected.gaps;
+    reviewObservations = collected.reviewObservations || [];
+    latestReviewObservation = collected.latestReviewObservation || null;
     if (collected.error) issues.push(collected.error);
 
     initial = reports.filter(r => !r.final);
@@ -2976,12 +3129,12 @@ export function evaluateSliceEvidence({
     fullInitialVerified = initial.length >= count && coversFiles(initial, targetFiles) && coreCovers(initial, targetFiles);
     initialVerified = fullInitialVerified;
     if (!initialVerified) {
-      if (reviewPlan?.kind === 'in_review_ledger' && !requireFinal) {
+      if (effectiveReviewPlan?.kind === 'in_review_ledger' && !requireFinal) {
         const fresh = initial.filter(r => r.first >= checkpoint.at &&
-          reviewPlan.required.some(path => r.paths.includes(normPathKey(path))));
-        const freshMinCount = reviewPlan.shardedUnion ? 1 : count;
-        const ledgerCheck = fresh.length >= freshMinCount && coversFiles(fresh, reviewPlan.required) && coreCovers(fresh, reviewPlan.required)
-          ? verifiedInReviewLedger(reviewPlan, context, reviewPolicy)
+          effectiveReviewPlan.required.some(path => r.paths.includes(normPathKey(path))));
+        const freshMinCount = effectiveReviewPlan.shardedUnion ? 1 : count;
+        const ledgerCheck = fresh.length >= freshMinCount && coversFiles(fresh, effectiveReviewPlan.required) && coreCovers(fresh, effectiveReviewPlan.required)
+          ? verifiedInReviewLedger(effectiveReviewPlan, context, reviewPolicy)
           : { ok: false, reviewerIds: [] };
         const combinedDistinct = new Set([...fresh.map(r => r.id), ...(ledgerCheck.reviewerIds || [])]).size;
         if (ledgerCheck.ok && combinedDistinct >= count) {
@@ -2991,14 +3144,14 @@ export function evaluateSliceEvidence({
         }
       } else {
         const priorReviewerIds = new Set([
-          ...(reviewPlan?.previous?.reviewers || []),
-          ...((reviewPlan?.proofGroups || []).flatMap(g => g?.proof?.reviewers || []))
+          ...(effectiveReviewPlan?.previous?.reviewers || []),
+          ...((effectiveReviewPlan?.proofGroups || []).flatMap(g => g?.proof?.reviewers || []))
         ]);
-        const fresh = reviewPlan && !requireFinal && initial.filter(r => r.first >= checkpoint.at &&
-          !priorReviewerIds.has(r.id) && reviewPlan.required.some(path => r.paths.includes(normPathKey(path))));
-        initialVerified = Boolean(fresh && fresh.length >= count && coversFiles(fresh, reviewPlan.required) &&
-          coreCovers(fresh, reviewPlan.required) &&
-          verifiedPreviousReview(reviewPlan, context, count, reviewPolicy));
+        const fresh = effectiveReviewPlan && !requireFinal && initial.filter(r => r.first >= checkpoint.at &&
+          !priorReviewerIds.has(r.id) && effectiveReviewPlan.required.some(path => r.paths.includes(normPathKey(path))));
+        initialVerified = Boolean(fresh && fresh.length >= count && coversFiles(fresh, effectiveReviewPlan.required) &&
+          coreCovers(fresh, effectiveReviewPlan.required) &&
+          verifiedPreviousReview(effectiveReviewPlan, context, count, reviewPolicy));
       }
       if (!initialVerified) {
         issues.push(...excluded.map(x => x.message));
@@ -3046,7 +3199,10 @@ export function evaluateSliceEvidence({
       missingWrites: verifiedWriteAck ? [] : missingWrites.map(displayName),
       initialVerified,
       missingReview: initialVerified ? [] : uncovered(initial),
-      missingFinal: finalMissing ? uncovered(finals) : []
+      missingFinal: finalMissing ? uncovered(finals) : [],
+      reviewObservations,
+      latestReviewObservation,
+      ...(couplingDiag || {})
     };
   }
   return {
@@ -3063,6 +3219,9 @@ export function evaluateSliceEvidence({
     reviewers: [...new Set([...reports.map(r => r.id), ...ledgerReviewerIds])],
     usedIncremental: Boolean(!fullInitialVerified && initialVerified),
     usedLedger,
+    reviewObservations,
+    latestReviewObservation,
+    ...(couplingDiag || {}),
     ...(verifiedWriteAck ? { writeAcknowledged: { signature: ownershipSignature, at: verifiedWriteAck.at } } : {}),
     boardHistoryRead: reports.some(r => r.boardHistoryRead),
     independenceLevel: 'new_member_independent_review'
@@ -3091,6 +3250,7 @@ export function evaluateBlueprintEvidence({
   verifyCommandSlices = null,
   extraRegressionCommands = [],
   preReviewedFileKeys = null,
+  depGraph = null,
   now = Date.now()
 }) {
   const { build, review, verify, land } = phase.stages;
@@ -3286,9 +3446,30 @@ export function evaluateBlueprintEvidence({
   if (!checkpoint || checkpoint.digest !== id) return missing('需要在当前快照重新开始审查');
 
   let reports = [];
+  let reviewObservations = [];
+  let latestReviewObservation = null;
   let finalRequired = false;
+  let phaseCouplingDiag = null;
   if (!skipPhaseReview) {
-    const preReviewedSet = preReviewedFileKeys instanceof Set ? preReviewedFileKeys : new Set();
+    const preReviewedSet = preReviewedFileKeys instanceof Set ? new Set(preReviewedFileKeys) : new Set();
+    if (preReviewedSet.size > 0 && depGraph && typeof depGraph === 'object') {
+      const preReviewedFiles = snapshot.files.filter(f => preReviewedSet.has(normPathKey(f)));
+      const changedTriggerFiles = snapshot.files.filter(f => !preReviewedSet.has(normPathKey(f)));
+      if (preReviewedFiles.length > 0 && changedTriggerFiles.length > 0) {
+        const analysis = analyzeShardCoupling(
+          preReviewedFiles.map(f => ({ id: f, files: [f] })),
+          changedTriggerFiles,
+          { workspaceRoot, depGraph, onlyRegexHighFanout: true }
+        );
+        for (const impactedFile of analysis.coupledIds) {
+          preReviewedSet.delete(normPathKey(impactedFile));
+        }
+        phaseCouplingDiag = {
+          couplingSource: analysis.couplingSource,
+          codegraphImpactedFiles: analysis.codegraphImpactedFiles
+        };
+      }
+    }
     const requiredAuditFiles = snapshot.files.filter(f => !preReviewedSet.has(normPathKey(f)));
     const auditTargetFiles = requiredAuditFiles.length > 0 ? requiredAuditFiles : snapshot.files;
     const phaseReviewPolicy = resolvePhaseReviewPolicy(phase, roles);
@@ -3305,7 +3486,16 @@ export function evaluateBlueprintEvidence({
       roles,
       allowedReviewModels: phaseReviewPolicy.allowedReviewModels
     });
-    if (collected.error) return missing(collected.error);
+    reviewObservations = collected.reviewObservations || [];
+    latestReviewObservation = collected.latestReviewObservation || null;
+    if (collected.error) {
+      return {
+        ...missing(collected.error),
+        reviewObservations,
+        latestReviewObservation,
+        ...(phaseCouplingDiag || {})
+      };
+    }
     reports = collected.reports;
     const { excluded, gaps } = collected;
 
@@ -3318,11 +3508,23 @@ export function evaluateBlueprintEvidence({
       const shardTip = sharding.sharded
         ? [`阶段变更体量较大（约 ${Math.round(sharding.totalEstTokens / 1000)}K tokens / ${sharding.totalFiles} 文件），建议拆分为 ${sharding.shards.length} 个分片并行派审（并集覆盖 100% 且全覆盖核心审查模型即可签发）`]
         : [];
-      return missing([...excluded.map(x => x.message), ...gaps, ...shardTip, '独立审查覆盖或实际模型档位不足'].join('\n'));
+      return {
+        ...missing([...excluded.map(x => x.message), ...gaps, ...shardTip, '独立审查覆盖或实际模型档位不足'].join('\n')),
+        reviewObservations,
+        latestReviewObservation,
+        ...(phaseCouplingDiag || {})
+      };
     }
     finalRequired = review.requireCleanFinalAudit || checkpoint.repairs >= 2 || auditTargetFiles.length > 35 || snapshot.lineCount > 500;
     const finals = reports.filter(r => r.final && r.first > Math.max(...initial.map(i => i.at)));
-    if (finalRequired && !covers(finals)) return missing([...gaps, '需要清零后新建的独立终审（须为核心审查模型），且须覆盖本次变更'].join('\n'));
+    if (finalRequired && !covers(finals)) {
+      return {
+        ...missing([...gaps, '需要清零后新建的独立终审（须为核心审查模型），且须覆盖本次变更'].join('\n')),
+        reviewObservations,
+        latestReviewObservation,
+        ...(phaseCouplingDiag || {})
+      };
+    }
   }
   if (stage !== 'review') {
     let effectiveVerifyCheckpoint = checkpoint;
@@ -3425,6 +3627,9 @@ export function evaluateBlueprintEvidence({
     authors: [...authors],
     reviewers: reports.map(r => r.id),
     finalRequired,
+    reviewObservations,
+    latestReviewObservation,
+    ...(phaseCouplingDiag || {}),
     boardHistoryRead: reports.some(r => r.boardHistoryRead),
     independenceLevel: 'new_member_independent_review'
   };
@@ -3702,10 +3907,9 @@ export function inspectBuildRepairEligibility(bp, phase, slice, { dataDir, appDa
         }
         if (curDigest && !allowedRootHashes.has(m.id) && allowedRoots.has(m.parent) && !disallowedIds.has(m.id) &&
             r.at >= cpAt && isVerdictReceipt(r, allowedRootHashes) &&
-            r.report.startsWith('TG-REVIEW ' + curDigest + ' ')) {
-          const isPass = r.report.startsWith('TG-REVIEW ' + curDigest + ' PASS 0/0/0\n') &&
-            r.report.split('\n').slice(1).join('').trim().length >= 10;
-          if (!isPass && r.at > latestReviewFailAt) latestReviewFailAt = r.at;
+            matchesReviewDigestHeader(r.report, curDigest)) {
+          const parsedVerdict = parseReviewVerdict(r.report, curDigest);
+          if (!parsedVerdict.isCleanPass && r.at > latestReviewFailAt) latestReviewFailAt = r.at;
         }
       }
     }
@@ -3727,6 +3931,85 @@ export function inspectBuildRepairEligibility(bp, phase, slice, { dataDir, appDa
     return { ok: true, latestFailedCmdAt };
   } catch {
     return { ok: false, code: 'BUILD_CHECK_FAILED', message: '核验构建失败证据时发生异常，已按 Fail-Closed 拒绝使用 build 返修类型。' };
+  }
+}
+
+/**
+ * 读取切片当前待审检查点上全部独立审查员的结构化审查观测（契约 evidence-signals-v1，供 grantSliceRepair 写入返修收敛账本）。
+ * Fail-Open：无检查点、非 v3 或宿主转录不可用时返回 unavailable: true 与空列表。
+ */
+export function collectSliceReviewObservations(bp, phase, slice, { dataDir, appDataDir, now = Date.now() } = {}) {
+  const empty = {
+    ok: true,
+    unavailable: true,
+    digestId: '',
+    checkpointAt: 0,
+    reviewObservations: [],
+    latestReviewObservation: null
+  };
+  try {
+    if (!bp?.orchestration || bp.version !== 3 || !slice?.id) return empty;
+    const stored = getStateKey(sliceEvidenceKey(bp, slice), { dataDir, now }) || {};
+    const cp = stored.checkpoint;
+    if (!cp?.digest) return empty;
+    const family = collectBlueprintFamilyRows(bp, { appDataDir });
+    if (!family) return empty;
+    const dir = getAntigravityRoot(appDataDir);
+    const rootSet = new Set([family.root, ...family.previousRoots]);
+    const members = [];
+    for (const row of family.rows) {
+      try { members.push(readMember(row, dir, bp.workspaceRoot)); }
+      catch { if (rootSet.has(row.conversationId)) return empty; }
+    }
+    const roles = loadSettings({ dataDir }).modules.quotaGuard.modelRouting.roles;
+    const { allowedRoots, allowedRootHashes } = resolveMemberIdentityMatcher(members, family.root, family.previousRoots);
+    const sliceEv = bp.runtime?.sliceEvidence?.[slice.id] || {};
+    const disallowedIds = new Set([...(sliceEv.authors || []), ...(sliceEv.repairers || []), ...allowedRootHashes]);
+    const disallowedNames = new Set();
+    for (const item of (sliceEv.repairAuthorized || [])) {
+      if (typeof item === 'string' && item.trim()) {
+        if (/^[a-f0-9]{64}$/.test(item)) disallowedIds.add(item);
+        else disallowedNames.add(item.trim().toLowerCase());
+      }
+    }
+    for (const att of (bp.runtime?.attempts || [])) {
+      if (att?.sliceId === slice.id && ['implement', 'freeze', 'repair'].includes(att.mode)) {
+        if (att.memberIdentity) disallowedIds.add(att.memberIdentity);
+        if (att.mode === 'repair' && att.memberName) disallowedNames.add(att.memberName.toLowerCase());
+      }
+    }
+    const reviewPolicy = resolveSliceReviewPolicy(bp, phase, slice, roles);
+    const scopedFiles = Array.isArray(stored.checkpointScopedFiles) ? stored.checkpointScopedFiles : [];
+    const syntheticSnapshot = {
+      scopedFiles,
+      deletedFiles: stored.checkpointDeletedFiles || [],
+      baseHead: stored.checkpointBaseHead || ''
+    };
+    const collected = collectVerifiedReviewReports({
+      members,
+      root: family.root,
+      allowedRoots,
+      allowedRootHashes,
+      checkpoint: cp,
+      digestId: cp.digest,
+      changedSet: new Set(scopedFiles),
+      disallowedIds,
+      disallowedNames,
+      roles,
+      snapshot: syntheticSnapshot,
+      workspaceRoot: bp.workspaceRoot,
+      allowedReviewModels: reviewPolicy.allowedReviewModels
+    });
+    return {
+      ok: true,
+      unavailable: false,
+      digestId: cp.digest,
+      checkpointAt: Number(cp.at || 0),
+      reviewObservations: collected.reviewObservations || [],
+      latestReviewObservation: collected.latestReviewObservation || null
+    };
+  } catch {
+    return empty;
   }
 }
 
@@ -4078,7 +4361,10 @@ function incrementalPlan(bp, phase, slice, snapshot, checkpoint, previous, optio
       checkpoint.repairs !== previous.checkpoint.repairs + 1 || !snapshot.ok) return null;
   try {
     const candidate = reviewCandidate(bp, phase, slice, snapshot, checkpoint, previous);
-    const plan = compareReview(candidate, previous, checkpoint, snapshot, bp, slice);
+    const plan = compareReview(candidate, previous, checkpoint, snapshot, bp, slice, {
+      workspaceRoot: bp.workspaceRoot,
+      depGraph: options?.depGraph || null
+    });
     if (!plan) return null;
     const excluded = new Set(bp.runtime.sliceEvidence[slice.id]?.repairAuthorized || []);
     const usedReviewers = new Set([
@@ -4275,7 +4561,8 @@ function resolveSliceReviewPlan(bp, phase, slice, snapshot, checkpoint, stored, 
     disallowedIds,
     requireCoreCoverage: reviewPolicy.requireCoreCoverage,
     requiredCount: reviewPolicy.count,
-    workspaceRoot: bp.workspaceRoot
+    workspaceRoot: bp.workspaceRoot,
+    depGraph: options?.depGraph || null
   });
   if (!ledgerPlan) return null;
   if (ledgerPlan.upstream?.size && !verifyStoredDelivery(bp, { ...options, sliceIds: ledgerPlan.upstream, forContract: true }).ok) {
@@ -4291,10 +4578,10 @@ function resolveSliceReviewPlan(bp, phase, slice, snapshot, checkpoint, stored, 
 }
 
 // 只读待审切片，实际核验仍以 accept 重采的工作树和宿主回执为准。每片需同步读取 Git，不用于逐工具热路径。
-export function readIncrementalReview(bp, { dataDir, appDataDir, now = Date.now(), match } = {}) {
+export function readIncrementalReview(bp, { dataDir, appDataDir, now = Date.now(), match, depGraph = null } = {}) {
   const lines = [], items = [];
   if (bp?.version !== 3 || !bp.orchestration) return { lines, items };
-  const options = { dataDir, appDataDir, now, match };
+  const options = { dataDir, appDataDir, now, match, depGraph };
   let roles;
   for (const phase of bp.phases || []) {
     for (const slice of phase.stages.build.waves.flatMap(w => w.slices)) {
@@ -4377,7 +4664,7 @@ export function refreshSliceReviewContextBeforeRepair(bp, phase, slice, { dataDi
   }
 }
 
-export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDir, match, now, forceRefresh = false }) {
+export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDir, match, now, forceRefresh = false, depGraph = null }) {
   try {
     const root = bp.activeConversationId;
     const roles = loadSettings({ dataDir }).modules.quotaGuard.modelRouting.roles;
@@ -4406,7 +4693,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
         ? prevCp
         : { digest: snapshot.scopedDigest, at: now, repairs: prevCp ? prevCp.repairs + 1 : 0 };
       const previousReview = !forceRefresh && phaseStored?.baseline && bp.version === 3
-        ? checkpointReview(bp, phase, slice, snapshot, nextCp, stored, roles, { dataDir, appDataDir, now, match }) : null;
+        ? checkpointReview(bp, phase, slice, snapshot, nextCp, stored, roles, { dataDir, appDataDir, now, match, depGraph }) : null;
       // 独立保留最近一次已验收基线（含经分片账本验收的切片），供后续 post-accept 返修区分已验收态与未验收态。
       const lastAcceptedBaseline = !forceRefresh && phaseStored?.baseline && bp.version === 3
         ? (sameCp
@@ -4469,7 +4756,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
     const members = family.rows.map(row => readMember(row, getAntigravityRoot(appDataDir), bp.workspaceRoot));
     const sliceEv = bp.runtime?.sliceEvidence?.[slice.id];
     const reviewPlan = phaseStored?.baseline && !sliceEv?.invalidated && sliceEv?.outputDigest === checkpoint.digest
-      ? resolveSliceReviewPlan(bp, phase, slice, snapshot, checkpoint, stored, roles, { dataDir, now, match }) : null;
+      ? resolveSliceReviewPlan(bp, phase, slice, snapshot, checkpoint, stored, roles, { dataDir, now, match, depGraph }) : null;
     const acceptedBaseline = reviewPlan?.previous || (!sliceEv?.invalidated ? stored.lastAcceptedBaseline : null) || null;
     const verification = verificationContext(bp, members, roles, stored, { dataDir, now, match }, [slice.verifyCmd]);
     const proof = evaluateSliceEvidence({
@@ -4488,6 +4775,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
       match,
       workspaceRoot: bp.workspaceRoot,
       reviewPlan,
+      depGraph,
       requireFinal: sliceNeedsFinal(phase, snapshot, checkpoint, slice, acceptedBaseline, getBlueprintReviewScope(bp)),
       now
     });
@@ -4514,7 +4802,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
         ? `切片 ${item.sliceId} 在 reviewScope=final_only 下免逐片独立审查（汇总至最终阶段分片正交总审），核实写归属与主规划机检后即可 accepted。`
         : (initialVerified ? `切片 ${item.sliceId} 的独立复核已核实，无需重复派初审。` : line);
       return {
-        ...(proof.ok ? { ok: true } : proof),
+        ...(proof.ok ? { ok: true, reviewObservations: proof.reviewObservations || [], latestReviewObservation: proof.latestReviewObservation || null } : proof),
         review: { ...item, initialVerified },
         summary,
         verifyCmd: slice.verifyCmd,
@@ -4560,7 +4848,7 @@ export function checkSliceDelivery(bp, phase, slice, stage, { dataDir, appDataDi
   }
 }
 
-export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, match, now }) {
+export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, match, now, depGraph = null }) {
   try {
     const key = evidenceKey(bp, phase);
     const stored = getStateKey(key, { dataDir, now });
@@ -4807,6 +5095,7 @@ export function checkBlueprintDelivery(bp, phase, stage, { dataDir, appDataDir, 
       verifyCommandSlices,
       extraRegressionCommands,
       preReviewedFileKeys,
+      depGraph,
       now
     });
     if (!proof.ok || stage === 'review' || bp.version !== 3) return proof;

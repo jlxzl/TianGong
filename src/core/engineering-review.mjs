@@ -162,7 +162,7 @@ export function buildAcceptedReviewRecord({
   };
 }
 
-export function compareReview(candidate, previous, checkpoint, snapshot, bp, slice) {
+export function compareReview(candidate, previous, checkpoint, snapshot, bp, slice, { workspaceRoot = '', depGraph = null } = {}) {
   if (!candidate || !previous || !checkpoint || !Number.isSafeInteger(checkpoint.repairs) ||
       !Number.isSafeInteger(previous.checkpoint?.repairs) ||
       checkpoint.repairs !== previous.checkpoint.repairs + 1 ||
@@ -187,7 +187,8 @@ export function compareReview(candidate, previous, checkpoint, snapshot, bp, sli
     return null;
   }
 
-  const required = [], reusable = [], priorFiles = [];
+  let required = [], reusable = [];
+  const priorFiles = [];
   const reusableByProof = new Map(); // proofIdx -> string[]
   for (const name of snapshot.scopedFiles) {
     const key = digest(name);
@@ -206,11 +207,49 @@ export function compareReview(candidate, previous, checkpoint, snapshot, bp, sli
     }
   }
   if (!required.length || !reusable.length) return null;
+
+  // 可选 CodeGraph 符号级依赖注入：补齐已验收基线复核中的跨文件反向依赖漏报（不传 depGraph 时保持原行为 100% 一致）
+  let couplingDiag = null;
+  if (depGraph && typeof depGraph === 'object') {
+    const candidateUnits = reusable.map(name => ({ id: name, files: [name] }));
+    const analysis = analyzeShardCoupling(candidateUnits, required, {
+      workspaceRoot,
+      depGraph,
+      onlyRegexHighFanout: true
+    });
+    if (analysis.coupledIds.size > 0) {
+      const moved = new Set(analysis.coupledIds);
+      required = [...required, ...reusable.filter(name => moved.has(name))];
+      reusable = reusable.filter(name => !moved.has(name));
+      if (hasMultiProofs) {
+        for (const [idx, files] of reusableByProof.entries()) {
+          const kept = files.filter(f => !moved.has(f));
+          if (kept.length) reusableByProof.set(idx, kept);
+          else reusableByProof.delete(idx);
+        }
+      }
+      if (!reusable.length) return null;
+    }
+    couplingDiag = {
+      couplingSource: analysis.couplingSource,
+      codegraphImpactedFiles: analysis.codegraphImpactedFiles,
+      coupledByCodegraph: [...analysis.coupledIds].filter(id => analysis.coupledReasons[id]?.includes('codegraph')),
+      coupledReasons: analysis.coupledReasons
+    };
+  }
+
   const proofGroups = hasMultiProofs
     ? [...reusableByProof.entries()].map(([idx, files]) => ({ proof: proofs[idx], files }))
     : [{ proof: normalizeProofEntry(previous), files: priorFiles }];
   if (proofGroups.some(g => !g.proof)) return null;
-  return { previous, priorFiles, required, reusable, proofGroups };
+  return {
+    previous,
+    priorFiles,
+    required,
+    reusable,
+    proofGroups,
+    ...(couplingDiag || {})
+  };
 }
 
 /**
@@ -314,8 +353,17 @@ export function planReviewShards(
   };
 }
 
-const MANIFEST_HIGH_FANOUT_RE = /(?:^|\/)(?:package\.json|tsconfig[^/]*\.json|[^/]+\.(?:csproj|sln|props|targets)|Cargo\.toml|go\.mod|pyproject\.toml)$/i;
+const MANIFEST_HIGH_FANOUT_RE = /(?:^|\/)(?:package(?:-lock)?\.json|(?:pnpm-lock|pnpm-workspace)\.yaml|yarn\.lock|bun\.lockb?|tsconfig[^/]*\.json|jsconfig[^/]*\.json|[^/]+\.config\.[^/]+|[^/]+\.(?:csproj|fsproj|vbproj|slnx?|props|targets)|Cargo\.(?:toml|lock)|go\.(?:mod|sum)|pyproject\.toml|poetry\.lock|uv\.lock|requirements[^/]*\.txt|pom\.xml|build\.gradle(?:\.kts)?|settings\.gradle(?:\.kts)?|global\.json|nuget\.config|Dockerfile|Makefile|CMakeLists\.txt)$/i;
 const SHARED_HIGH_FANOUT_RE = /(?:^|\/)(?:I[A-Z][A-Za-z0-9_]*\.cs|[^/]*(?:AuthContext|Context|Contracts?|Interfaces?|Helpers?|SqlHelper|Constants?|Options?|Models?|Entities|Dtos?|Extensions?|Registration|Shared|Common)\.cs|(?:index|types?|contracts?|constants?|schema|context|store|helpers?|utils?|shared|common)\.(?:[cm]?[jt]sx?|d\.ts)|(?:__init__|types|models|schemas|constants|context|helpers|utils|mod|lib)\.(?:py|go|rs))$/i;
+
+/**
+ * 判定路径是否属于清单/配置/锁/全局构建文件（此类文件始终保守走全量联动，严禁经 CodeGraph 豁免）。
+ */
+export function isManifestOrGlobalConfigFile(filePath) {
+  const norm = String(filePath || '').trim().replace(/\\/g, '/');
+  if (!norm) return false;
+  return MANIFEST_HIGH_FANOUT_RE.test(norm);
+}
 
 /**
  * 判定切片内部某文件是否属于高扇出共享枢纽（接口、上下文、公共 helper、契约 DTO 或工程清单）。
@@ -328,6 +376,103 @@ export function isHighFanoutSharedFile(filePath) {
 }
 
 const BARREL_STEM_RE = /^(?:index|__init__|mod|lib)$/i;
+
+function normalizeGraphRelPath(rawPath) {
+  let p = String(rawPath || '').trim().replace(/\\/g, '/');
+  if (!p) return '';
+  while (p.startsWith('./')) p = p.slice(2);
+  while (p.includes('/./')) p = p.replace(/\/\.\//g, '/');
+  p = p.replace(/\/+$/, '');
+  return p === '.' ? '' : p;
+}
+
+function graphPathKey(rawPath) {
+  return normalizeGraphRelPath(rawPath).toLowerCase();
+}
+
+/**
+ * 纯内存规范化外部注入的 CodeGraph 依赖图（严格零 SQLite、零外部查询模块导入、全链路 Fail-Open）。
+ */
+function normalizeInjectedDepGraph(depGraph) {
+  try {
+    if (!depGraph || typeof depGraph !== 'object' || Array.isArray(depGraph) || depGraph.available !== true) {
+      return { usable: false };
+    }
+    if (!depGraph.reverseDepsByFile || typeof depGraph.reverseDepsByFile !== 'object' || Array.isArray(depGraph.reverseDepsByFile)) {
+      return { usable: false };
+    }
+    const reverseDepsByKey = new Map();
+    for (const [rawTarget, rawDeps] of Object.entries(depGraph.reverseDepsByFile)) {
+      const targetKey = graphPathKey(rawTarget);
+      if (!targetKey) continue;
+      if (!reverseDepsByKey.has(targetKey)) reverseDepsByKey.set(targetKey, new Set());
+      const depSet = reverseDepsByKey.get(targetKey);
+      if (Array.isArray(rawDeps)) {
+        for (const dep of rawDeps) {
+          const dk = graphPathKey(dep);
+          if (dk && dk !== targetKey) depSet.add(dk);
+        }
+      }
+    }
+    const toKeySet = (arr) => {
+      const set = new Set();
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          const k = graphPathKey(item);
+          if (k) set.add(k);
+        }
+      }
+      return set;
+    };
+    const freshKeys = toKeySet(depGraph.freshFiles);
+    const staleKeys = toKeySet(depGraph.staleFiles);
+    const indexedKeys = toKeySet(depGraph.indexedFiles);
+    const truncated = depGraph.truncated === true;
+
+    const hasReverseDepEntry = (key) => reverseDepsByKey.has(key);
+    const isFileFresh = (key) => Boolean(
+      key &&
+      freshKeys.has(key) &&
+      !staleKeys.has(key) &&
+      (indexedKeys.size === 0 || indexedKeys.has(key))
+    );
+    const getReverseDeps = (key, maxHops = 2) => {
+      const result = new Set();
+      if (!key || !reverseDepsByKey.has(key)) return result;
+      let frontier = [key];
+      const visited = new Set([key]);
+      const hops = Math.max(1, Math.min(3, Math.floor(Number(maxHops) || 2)));
+      for (let hop = 0; hop < hops && frontier.length > 0; hop += 1) {
+        const nextFrontier = [];
+        for (const node of frontier) {
+          const deps = reverseDepsByKey.get(node);
+          if (!deps) continue;
+          for (const depKey of deps) {
+            if (visited.has(depKey)) continue;
+            visited.add(depKey);
+            result.add(depKey);
+            nextFrontier.push(depKey);
+          }
+        }
+        frontier = nextFrontier;
+      }
+      return result;
+    };
+
+    return {
+      usable: true,
+      truncated,
+      freshKeys,
+      staleKeys,
+      indexedKeys,
+      hasReverseDepEntry,
+      isFileFresh,
+      getReverseDeps
+    };
+  } catch {
+    return { usable: false };
+  }
+}
 
 function rawFileStem(filePath) {
   const norm = String(filePath || '').trim().replace(/\\/g, '/');
@@ -359,96 +504,225 @@ function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/**
- * 检查未改动分片是否引用了本轮改动的高扇出共享文件。
- * - 清单/配置类高扇出改动保守联动全部候选分片；
- * - 短名（mod.rs/lib.rs）与桶入口文件（index.* / __init__.py）逐文件独立联动同目录子树并扫描父目录模块名；
- * - 其余源码类高扇出改动按标识符词边界快速扫描候选分片磁盘文本（单文件 <=4MB，无法读取时保守联动）。
- */
-export function findCoupledShards(candidateShards, highFanoutFiles, { workspaceRoot = '' } = {}) {
-  const coupledIds = new Set();
-  if (!Array.isArray(candidateShards) || !candidateShards.length || !Array.isArray(highFanoutFiles) || !highFanoutFiles.length) {
-    return coupledIds;
-  }
-  const normalizedHf = highFanoutFiles.map(f => String(f || '').trim().replace(/\\/g, '/')).filter(Boolean);
-  if (normalizedHf.some(f => MANIFEST_HIGH_FANOUT_RE.test(f))) {
-    for (const s of candidateShards) coupledIds.add(s.id);
-    return coupledIds;
-  }
-
-  const root = workspaceRoot ? resolve(workspaceRoot) : '';
-  const scanTokens = new Set();
-  const fallbackGroups = new Set();
-
-  for (const hf of normalizedHf) {
-    const stem = fileStemForCoupling(hf);
-    if (!stem) {
-      // 短 stem 或桶/入口文件（mod.rs / lib.rs / index.ts / __init__.py）：
-      // 先保守联动同目录及子目录分片，再补充父目录名供跨目录模块导入扫描，绝不被其他改动文件吞掉兜底。
-      const prefix = dirSubtreePrefix(hf);
-      for (const s of candidateShards) {
-        if (coupledIds.has(s.id)) continue;
-        const hitSubtree = s.files.some(f => {
-          const nf = String(f || '').trim().replace(/\\/g, '/');
-          return prefix ? nf.startsWith(prefix) : !nf.includes('/');
-        });
-        if (hitSubtree) coupledIds.add(s.id);
-      }
-      const pTok = parentDirToken(hf);
-      if (pTok) scanTokens.add(pTok);
-      fallbackGroups.add(shardGroupKey(hf));
+function readShardFileCached(root, rel, fileContentCache) {
+  const key = graphPathKey(rel);
+  if (fileContentCache.has(key)) return fileContentCache.get(key);
+  const abs = join(root, rel);
+  let res;
+  try {
+    if (!existsSync(abs)) {
+      res = { ok: false, content: '' };
     } else {
-      scanTokens.add(stem);
-      fallbackGroups.add(shardGroupKey(hf));
+      const st = statSync(abs);
+      if (st.size > 4 * 1024 * 1024) {
+        res = { ok: false, content: '' };
+      } else {
+        res = { ok: true, content: readFileSync(abs, 'utf8') };
+      }
     }
+  } catch {
+    res = { ok: false, content: '' };
+  }
+  fileContentCache.set(key, res);
+  return res;
+}
+
+function isShardCoupledByRegexFallback(shard, fileRel, { root = '', fileContentCache }) {
+  if (isManifestOrGlobalConfigFile(fileRel)) return true;
+  const stem = fileStemForCoupling(fileRel);
+  const scanTokens = [];
+  const fallbackGroup = shardGroupKey(fileRel);
+
+  if (!stem) {
+    const prefix = dirSubtreePrefix(fileRel).toLowerCase();
+    const hitSubtree = shard.files.some(f => {
+      const nf = normalizeGraphRelPath(f).toLowerCase();
+      return prefix ? nf.startsWith(prefix) : !nf.includes('/');
+    });
+    if (hitSubtree) return true;
+    const pTok = parentDirToken(fileRel);
+    if (pTok) scanTokens.push(pTok);
+  } else {
+    scanTokens.push(stem);
   }
 
   if (!root) {
-    for (const s of candidateShards) {
-      if (!coupledIds.has(s.id) && s.files.some(f => fallbackGroups.has(shardGroupKey(f)))) {
-        coupledIds.add(s.id);
-      }
-    }
-    return coupledIds;
+    return shard.files.some(f => shardGroupKey(f) === fallbackGroup);
   }
+  if (!scanTokens.length) return false;
 
-  const tokens = [...scanTokens];
-  if (!tokens.length) return coupledIds;
-  const stemRegex = new RegExp(`\\b(?:${tokens.map(escapeRegExp).join('|')})\\b`);
-  for (const shard of candidateShards) {
-    if (coupledIds.has(shard.id)) continue;
-    let matched = false;
-    for (const rel of shard.files) {
-      const abs = join(root, rel);
-      try {
-        if (!existsSync(abs)) {
-          matched = true;
-          break;
-        }
-        const st = statSync(abs);
-        if (st.size > 4 * 1024 * 1024) {
-          matched = true;
-          break;
-        }
-        const content = readFileSync(abs, 'utf8');
-        if (stemRegex.test(content)) {
-          matched = true;
-          break;
-        }
-      } catch {
-        matched = true;
-        break;
-      }
+  const stemRegex = new RegExp(`\\b(?:${scanTokens.map(escapeRegExp).join('|')})\\b`);
+  for (const rel of shard.files) {
+    const fileRes = readShardFileCached(root, rel, fileContentCache);
+    if (!fileRes.ok || stemRegex.test(fileRes.content)) {
+      return true;
     }
-    if (matched) coupledIds.add(shard.id);
   }
-  return coupledIds;
+  return false;
 }
 
 /**
- * 未验收态分片级审查账本复用规划（选项 A：按分片级复用 + 高扇出文件联动）：
+ * 分片耦合分析（支持纯数据依赖注入 CodeGraph 反向依赖图，契约 evidence-signals-v1）：
+ * - 规则 1（补齐漏报）：depGraph.available === true 时，任意变动文件的反向依赖命中目标分片即强制标为耦合；
+ * - 规则 2（消除误报）：高扇出正则命中文件仅在 depGraph 可用、未截断、非清单/配置/锁、改动与目标分片全量 fresh 且零反向依赖时豁免误废；
+ * - 规则 3（安全回退）：无 depGraph、不可用、truncated、存在 stale/未索引文件或清单改动一律 100% 回退原正则/目录子树策略。
+ */
+export function analyzeShardCoupling(
+  candidateShards,
+  changedFiles,
+  { workspaceRoot = '', depGraph = null, onlyRegexHighFanout = false } = {}
+) {
+  const coupledIds = new Set();
+  const coupledReasonsMap = new Map();
+  const codegraphImpactedSet = new Set();
+  const codegraphTriggerSet = new Set();
+  const codegraphExemptedSet = new Set();
+  const fallbackSet = new Set();
+
+  const addReason = (shardId, reason) => {
+    if (!coupledReasonsMap.has(shardId)) coupledReasonsMap.set(shardId, new Set());
+    coupledReasonsMap.get(shardId).add(reason);
+  };
+
+  if (!Array.isArray(candidateShards) || !candidateShards.length || !Array.isArray(changedFiles) || !changedFiles.length) {
+    return {
+      coupledIds,
+      couplingSource: 'regex_fallback',
+      coupledReasons: {},
+      codegraphImpactedFiles: [],
+      codegraphChangedTriggers: [],
+      codegraphExemptedFiles: [],
+      fallbackFiles: []
+    };
+  }
+
+  const normalizedChanged = [...new Set(changedFiles.map(normalizeGraphRelPath).filter(Boolean))];
+  if (!normalizedChanged.length) {
+    return {
+      coupledIds,
+      couplingSource: 'regex_fallback',
+      coupledReasons: {},
+      codegraphImpactedFiles: [],
+      codegraphChangedTriggers: [],
+      codegraphExemptedFiles: [],
+      fallbackFiles: []
+    };
+  }
+
+  const graph = normalizeInjectedDepGraph(depGraph);
+  const root = workspaceRoot ? resolve(workspaceRoot) : '';
+  const fileContentCache = new Map();
+
+  for (const f of normalizedChanged) {
+    const fk = graphPathKey(f);
+    const revDeps = graph.usable ? graph.getReverseDeps(fk, 2) : null;
+
+    // 规则 1：CodeGraph 反向依赖补齐漏报（即使文件名普通或处于高扇出正则之外，只要有真实反向依赖即联动失效）
+    if (graph.usable && revDeps && revDeps.size > 0) {
+      for (const shard of candidateShards) {
+        const hitFiles = [];
+        for (const sf of (Array.isArray(shard.files) ? shard.files : [])) {
+          const sfNorm = normalizeGraphRelPath(sf);
+          if (sfNorm && revDeps.has(graphPathKey(sfNorm))) {
+            hitFiles.push(sfNorm);
+          }
+        }
+        if (hitFiles.length > 0) {
+          coupledIds.add(shard.id);
+          addReason(shard.id, 'codegraph');
+          codegraphTriggerSet.add(f);
+          for (const hf of hitFiles) codegraphImpactedSet.add(hf);
+        }
+      }
+    }
+
+    // 清单/配置/锁/全局构建文件始终保守全量联动，绝不经 CodeGraph 豁免
+    if (isManifestOrGlobalConfigFile(f)) {
+      fallbackSet.add(f);
+      for (const shard of candidateShards) {
+        coupledIds.add(shard.id);
+        addReason(shard.id, 'manifest');
+      }
+      continue;
+    }
+
+    // 若仅对高扇出正则候选执行正则/子树判定，则普通文件在完成规则 1 后直接结束
+    const isRegexCandidate = onlyRegexHighFanout ? isHighFanoutSharedFile(f) : true;
+    if (!isRegexCandidate) continue;
+
+    // 规则 2 & 规则 3：对高扇出正则命中文件逐分片判断是否满足全部 4 条 CodeGraph 精准豁免条件
+    const fileCanExempt = Boolean(
+      graph.usable &&
+      !graph.truncated &&
+      graph.hasReverseDepEntry(fk) &&
+      graph.isFileFresh(fk)
+    );
+
+    for (const shard of candidateShards) {
+      const shardFiles = Array.isArray(shard.files) ? shard.files : [];
+      const alreadyCodegraphHit = coupledReasonsMap.get(shard.id)?.has('codegraph');
+      if (alreadyCodegraphHit) continue;
+
+      const shardAllFresh = fileCanExempt &&
+        shardFiles.length > 0 &&
+        shardFiles.every(sf => graph.isFileFresh(graphPathKey(sf)));
+      const zeroReverseOverlap = shardAllFresh &&
+        (!revDeps || !shardFiles.some(sf => revDeps.has(graphPathKey(sf))));
+
+      if (shardAllFresh && zeroReverseOverlap) {
+        codegraphExemptedSet.add(f);
+        continue;
+      }
+
+      // 任一安全条件不满足：100% 自动回退原正则/目录子树/文本扫描逻辑
+      fallbackSet.add(f);
+      if (isShardCoupledByRegexFallback(shard, f, { root, fileContentCache })) {
+        coupledIds.add(shard.id);
+        addReason(shard.id, 'regex_fallback');
+      }
+    }
+  }
+
+  const codegraphImpactedFiles = [...codegraphImpactedSet].sort();
+  const codegraphChangedTriggers = [...codegraphTriggerSet].sort();
+  const codegraphExemptedFiles = [...codegraphExemptedSet].sort();
+  const fallbackFiles = [...fallbackSet].sort();
+  const coupledReasons = Object.fromEntries(
+    [...coupledReasonsMap.entries()].map(([id, set]) => [id, [...set]])
+  );
+  const couplingSource = (
+    graph.usable &&
+    !graph.truncated &&
+    fallbackFiles.length === 0 &&
+    (codegraphImpactedFiles.length > 0 || codegraphExemptedFiles.length > 0)
+  ) ? 'codegraph' : 'regex_fallback';
+
+  return {
+    coupledIds,
+    couplingSource,
+    coupledReasons,
+    codegraphImpactedFiles,
+    codegraphChangedTriggers,
+    codegraphExemptedFiles,
+    fallbackFiles
+  };
+}
+
+/**
+ * 检查未改动分片是否引用了本轮改动的高扇出共享文件（兼容既有 Set 返回值，支持可选 depGraph 依赖注入）。
+ */
+export function findCoupledShards(candidateShards, highFanoutFiles, { workspaceRoot = '', depGraph = null } = {}) {
+  return analyzeShardCoupling(candidateShards, highFanoutFiles, {
+    workspaceRoot,
+    depGraph,
+    onlyRegexHighFanout: false
+  }).coupledIds;
+}
+
+/**
+ * 未验收态分片级审查账本复用规划（选项 A：按分片级复用 + 高扇出文件联动 + 可选 CodeGraph 符号依赖注入）：
  * - 上轮已有足够独立审查员（单审 ≥1、双审/正交 ≥2；L1 必含核心模型）完整读回并 PASS 0/0/0 的文件，
- *   若本轮未改动、所在分片 0 文件改动且未受高扇出共享文件变动（含回滚）联动波及，则整片自动复用；
+ *   若本轮未改动、所在分片 0 文件改动且未受高扇出共享文件变动（含回滚）或 CodeGraph 反向依赖波及，则整片自动复用；
  * - 上下文/契约/输入/锁文件任意变动时全量失效，绝不错误复用。
  */
 export function buildInReviewLedgerPlan({
@@ -461,7 +735,8 @@ export function buildInReviewLedgerPlan({
   disallowedIds = new Set(),
   requireCoreCoverage = false,
   requiredCount = 1,
-  workspaceRoot = ''
+  workspaceRoot = '',
+  depGraph = null
 } = {}) {
   if (!checkpoint || checkpoint.digest !== snapshot?.scopedDigest || !Array.isArray(ledger) || !ledger.length) return null;
   const ctx = computeReviewContext(bp, phase, slice, snapshot);
@@ -494,11 +769,17 @@ export function buildInReviewLedgerPlan({
     .sort((a, b) => (b.reportAt || 0) - (a.reportAt || 0));
   if (!eligibleEntries.length) return null;
 
-  // 逐账本条目核查高扇出共享文件相对该条目审查时的快照版本是否变化（防 v1 -> v2 -> v1 回滚漏联动）
+  const hasUsableDepGraph = Boolean(depGraph && typeof depGraph === 'object' && depGraph.available === true);
+
+  // 逐账本条目核查高扇出共享文件及（启用 CodeGraph 时）条目内已审普通文件相对该条目审查时的快照版本是否变化（防 v1 -> v2 -> v1 回滚漏联动）
   const currentHighFanoutFiles = snapshot.scopedFiles.filter(isHighFanoutSharedFile);
   const currentHfVersions = new Map(currentHighFanoutFiles.map(f => [f, ctx.files[digest(f)]]));
   const entryCoupledFiles = new Map();
+  const entryCodegraphCoupledFiles = new Set();
   const detectedHighFanoutChanges = new Set();
+  const allCodegraphImpactedFiles = new Set();
+  let anyFallbackOccurred = false;
+  let anyCodegraphDecision = false;
 
   for (const entry of eligibleEntries) {
     const prevHfSnap = entry.highFanoutSnapshot && typeof entry.highFanoutSnapshot === 'object' && !Array.isArray(entry.highFanoutSnapshot)
@@ -516,17 +797,37 @@ export function buildInReviewLedgerPlan({
         if (!currentHfVersions.has(prevHf)) changedForEntry.push(prevHf);
       }
     }
+    for (const f of changedForEntry) detectedHighFanoutChanges.add(f);
+
+    if (hasUsableDepGraph) {
+      for (const sf of snapshot.scopedFiles) {
+        const key = digest(sf);
+        if (Object.hasOwn(entry.files, key) && entry.files[key] !== ctx.files[key] && !changedForEntry.includes(sf)) {
+          changedForEntry.push(sf);
+        }
+      }
+    }
+
     if (changedForEntry.length) {
-      for (const f of changedForEntry) detectedHighFanoutChanges.add(f);
       const entryFileCandidates = snapshot.scopedFiles
         .filter(f => entry.files[digest(f)] === ctx.files[digest(f)] && !changedForEntry.includes(f))
         .map(f => ({ id: f, files: [f] }));
-      const coupled = findCoupledShards(entryFileCandidates, changedForEntry, { workspaceRoot });
-      entryCoupledFiles.set(entry, coupled);
+      const entryAnalysis = analyzeShardCoupling(entryFileCandidates, changedForEntry, {
+        workspaceRoot,
+        depGraph,
+        onlyRegexHighFanout: true
+      });
+      entryCoupledFiles.set(entry, entryAnalysis.coupledIds);
+      for (const impacted of entryAnalysis.codegraphImpactedFiles) allCodegraphImpactedFiles.add(impacted);
+      for (const [cid, reasons] of Object.entries(entryAnalysis.coupledReasons)) {
+        if (reasons.includes('codegraph')) entryCodegraphCoupledFiles.add(cid);
+      }
+      if (entryAnalysis.fallbackFiles.length > 0) anyFallbackOccurred = true;
+      if (entryAnalysis.couplingSource === 'codegraph') anyCodegraphDecision = true;
     }
   }
 
-  // 逐文件汇总经独立审查员 PASS 的有效记录（同一审查员取最新一条；且排除相对该条目受高扇出联动失效的文件）
+  // 逐文件汇总经独立审查员 PASS 的有效记录（同一审查员取最新一条；且排除相对该条目受高扇出/CodeGraph 联动失效的文件）
   const passesByFile = new Map();
   const coupledFilesByEntry = new Set();
   for (const name of snapshot.scopedFiles) {
@@ -568,7 +869,7 @@ export function buildInReviewLedgerPlan({
     ...detectedHighFanoutChanges
   ])];
 
-  // 分片级复用单元：多片场景沿用 planReviewShards 确定的分片；单大片内按审查员组合分片
+  // 分片级复用单元：多片场景沿用 planReviewShards 确定的分片；小切片内按「审查员组合 + 目录模块聚簇」分片，避免跨模块无辜连坐
   let units;
   if (shardedUnion) {
     units = fullSharding.shards;
@@ -581,7 +882,7 @@ export function buildInReviewLedgerPlan({
         unpassed.push(f);
         continue;
       }
-      const ek = selected.map(e => `${e.digest}:${e.reviewerId}`).sort().join('|');
+      const ek = `${selected.map(e => `${e.digest}:${e.reviewerId}`).sort().join('|')}::${shardGroupKey(f)}`;
       if (!byGroup.has(ek)) byGroup.set(ek, { id: `passed-${byGroup.size + 1}`, files: [] });
       byGroup.get(ek).files.push(f);
     }
@@ -592,25 +893,45 @@ export function buildInReviewLedgerPlan({
   const candidateReusableUnits = [];
   const baseRequiredFiles = [];
   const coupledByHighFanout = [];
+  const coupledByCodegraph = [];
   for (const unit of units) {
     if (unit.files.length > 0 && unit.files.every(f => passesByFile.has(f))) {
       candidateReusableUnits.push(unit);
     } else {
       baseRequiredFiles.push(...unit.files);
       if (unit.files.some(f => coupledFilesByEntry.has(f))) {
+        if (unit.files.some(f => entryCodegraphCoupledFiles.has(f))) {
+          coupledByCodegraph.push(unit.id);
+        }
         coupledByHighFanout.push(unit.id);
       }
     }
   }
   if (!candidateReusableUnits.length) return null;
 
-  // 高扇出共享文件变动时联动失效引用它的候选分片
-  const coupledIds = findCoupledShards(candidateReusableUnits, highFanoutChanged, { workspaceRoot });
+  // 高扇出共享文件 + （启用 CodeGraph 时）全部改动文件的符号反向依赖联动分析
+  const triggerFiles = hasUsableDepGraph
+    ? [...new Set([...modifiedOrUncovered, ...highFanoutChanged])]
+    : highFanoutChanged;
+  const unitAnalysis = analyzeShardCoupling(candidateReusableUnits, triggerFiles, {
+    workspaceRoot,
+    depGraph,
+    onlyRegexHighFanout: true
+  });
+  for (const impacted of unitAnalysis.codegraphImpactedFiles) allCodegraphImpactedFiles.add(impacted);
+  if (unitAnalysis.fallbackFiles.length > 0) anyFallbackOccurred = true;
+  if (unitAnalysis.couplingSource === 'codegraph') anyCodegraphDecision = true;
+
+  const coupledIds = unitAnalysis.coupledIds;
   const reusable = [];
   const required = [...baseRequiredFiles];
   for (const unit of candidateReusableUnits) {
     if (coupledIds.has(unit.id)) {
       required.push(...unit.files);
+      const reasons = unitAnalysis.coupledReasons[unit.id] || [];
+      if (reasons.includes('codegraph') && !coupledByCodegraph.includes(unit.id)) {
+        coupledByCodegraph.push(unit.id);
+      }
       if (!coupledByHighFanout.includes(unit.id)) coupledByHighFanout.push(unit.id);
     } else {
       reusable.push(...unit.files);
@@ -629,6 +950,13 @@ export function buildInReviewLedgerPlan({
   }
   const ledgerEntries = [...entryGroupsMap.values()];
   const evidence = digest(ledgerEntries.map(g => [g.entry.digest, g.entry.reviewerId, g.files.slice().sort()]));
+  const couplingSource = (
+    hasUsableDepGraph &&
+    depGraph.truncated !== true &&
+    !anyFallbackOccurred &&
+    anyCodegraphDecision
+  ) ? 'codegraph' : 'regex_fallback';
+
   return {
     kind: 'in_review_ledger',
     context: ctx.context,
@@ -638,7 +966,11 @@ export function buildInReviewLedgerPlan({
     required: required.sort(),
     reusable: reusable.sort(),
     coupledByHighFanout,
+    coupledByCodegraph,
     highFanoutChanged,
+    couplingSource,
+    codegraphImpactedFiles: [...allCodegraphImpactedFiles].sort(),
+    coupledReasons: unitAnalysis.coupledReasons,
     ledgerEntries,
     evidence
   };
@@ -704,6 +1036,9 @@ export function describeReview(phase, slice, snapshot, checkpoint, plan, accepte
     deleted: (snapshot.deletedFiles || []).filter(f => rawRequired.includes(f)).map(displayName),
     required: rawRequired.map(displayName), dependencies,
     reusable: (plan?.reusable || []).map(displayName),
+    ...(plan?.couplingSource ? { couplingSource: plan.couplingSource } : {}),
+    ...(plan?.codegraphImpactedFiles?.length ? { codegraphImpactedFiles: plan.codegraphImpactedFiles.map(displayName) } : {}),
+    ...(plan?.coupledByCodegraph?.length ? { coupledByCodegraph: plan.coupledByCodegraph } : {}),
     ...(isLedgerReuse && plan.highFanoutChanged?.length ? { highFanoutChanged: plan.highFanoutChanged.map(displayName) } : {}),
     ...(isLedgerReuse && plan.coupledByHighFanout?.length ? { coupledByHighFanout: plan.coupledByHighFanout } : {}),
     ...(Object.keys(sanitizedAnchors).length ? { diffAnchors: sanitizedAnchors } : {}),
@@ -733,6 +1068,9 @@ export function describeReview(phase, slice, snapshot, checkpoint, plan, accepte
   const highFanoutHint = isLedgerReuse && plan.coupledByHighFanout?.length
     ? `；高扇出共享文件改动（${preview(item.highFanoutChanged || [])}）已联动重审 ${plan.coupledByHighFanout.length} 个关联分片`
     : '';
+  const codegraphHint = plan?.coupledByCodegraph?.length
+    ? `；CodeGraph 符号依赖已联动重审 ${plan.coupledByCodegraph.length} 个关联分片`
+    : '';
   const convergeHint = convergeMode === 'critical_only'
     ? '；已启用用户拍板收敛口径（仅阻断 Critical 与明确越权/崩溃/数据损坏，其余记技术债）'
     : '';
@@ -740,6 +1078,7 @@ export function describeReview(phase, slice, snapshot, checkpoint, plan, accepte
     (dependencies.length ? `；核对依赖 ${preview(dependencies)}` : '') +
     (plan ? `；可复用已审 ${preview(item.reusable)}（${String(evidenceRef || '').slice(0, 12)}）；新成员读回，主规划重跑机检` : '') +
     highFanoutHint +
+    codegraphHint +
     convergeHint +
     shardHint +
     (item.deleted.length ? `；删除 ${item.deleted.length} 项须读完整差异` : '') +

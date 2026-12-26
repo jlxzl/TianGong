@@ -17,6 +17,7 @@ import { homedir } from 'node:os';
 import {
   completeBlueprintCycleSpawn,
   failBlueprintCycleSpawn,
+  getBlueprintRepairDigest,
   getBlueprintSchedule,
   pauseBlueprintForSupervisor,
   readBlueprint,
@@ -28,6 +29,7 @@ import { recoveryBrief } from './engineering-brief.mjs';
 import { appendEvent } from './events.mjs';
 import { createAntigravitySessionDriver } from './host-session-driver.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
+import { formatRepairDigestLines } from './repair-convergence.mjs';
 import { REPO_REL } from './repo-tiangong.mjs';
 import { checkQuotaBlockedForCycle, computeBlueprintWorkset } from './session-health.mjs';
 import { loadSettings } from './settings.mjs';
@@ -54,8 +56,9 @@ export function resolveBlueprintCliPath() {
 
 /**
  * 组装确定性冷启动引导词（完全基于蓝图客观事实与宪章路径，绝不依赖旧会话临时口述总结）
+ * 严格遵循 Prompt Cache 友好的 stable-first 顺序：固定锚点与执行要求在前，动态工作集与返修排障摘要在后。
  */
-export function buildFreshSessionPrompt(bp, { cliPath = '' } = {}) {
+export function buildFreshSessionPrompt(bp, { cliPath = '', dataDir, now, privateAuditsBySlice } = {}) {
   const ws = normalizeSlashPath(bp.workspaceRoot || '');
   const resolvedCli = normalizeSlashPath(cliPath || resolveBlueprintCliPath());
   const nextCycle = Number(bp.runtime?.cycle?.cycleCount || 0) + 1;
@@ -63,7 +66,11 @@ export function buildFreshSessionPrompt(bp, { cliPath = '' } = {}) {
   const bpRel = normalizeSlashPath(REPO_REL.blueprint);
 
   const schedule = getBlueprintSchedule(bp);
-  const workset = computeBlueprintWorkset(bp);
+  const workset = computeBlueprintWorkset(bp, { dataDir, now, privateAuditsBySlice });
+  const repairDigest = workset.repairDigest || getBlueprintRepairDigest(bp, { dataDir, now, privateAuditsBySlice });
+  const repairDigestLines = Array.isArray(workset.repairDigestLines)
+    ? workset.repairDigestLines
+    : formatRepairDigestLines(repairDigest);
   const nextPhase = (bp.phases || []).find((p) => !hasLandedPhase(bp, p));
   const nextPhaseLabel = nextPhase ? `${nextPhase.id}（${nextPhase.title}）` : '剩余未落地阶段';
   const projectTitle = bp.projectTitle || bp.goal || '未命名工程';
@@ -79,20 +86,28 @@ export function buildFreshSessionPrompt(bp, { cliPath = '' } = {}) {
     `- 工作区：${ws}`,
     `- 工程蓝图（唯一真相）：${bpRel}`,
     `- 交接看板：${boardRel}`,
-    `- 编排与评审：orchestration=${orchestration} | reviewScope=${reviewScope}${atFinalGate ? '（已全片验收，当前焦点：全工程聚合终审与分层实机 E2E）' : ''}`,
-    `- 下一焦点阶段：${nextPhaseLabel}`,
-    `- 换脑触发原因：${bp.runtime?.cycle?.lastYieldReason || 'watermark'}`,
-    ...(flowLines.length ? [`- 分层实机业务流（verify.flows）：${flowLines.join('；')}`] : []),
-    '',
-    '【必读与客观工作集】',
-    ...recoveryBrief(bp, schedule, workset, nextPhase?.id || ''),
+    `- 编排与评审：orchestration=${orchestration} | reviewScope=${reviewScope}`,
+    ...(bp.nonGoals?.length ? [`- 禁止越界：${bp.nonGoals.join('；')}`] : []),
     '',
     '【执行要求】',
     `1. 首轮先执行 \`node "${resolvedCli}" status --workspace "${ws}" --compact\` 核对客观待办、待复核、待修与就绪批次；`,
     `2. 主规划者严格遵守零业务代码写锁，所有编码与独立审查均按当前编排模式（${orchestration === 'subagent' ? 'invoke_subagent / send_message' : orchestration === 'swarm' ? 'swarm.add / post_message' : 'swarm / invoke_subagent'}）派给对应工程师/审查员完成；`,
     '3. 复用已核实且未失效的验收证据，严禁按旧对话印象或提交记录直接推断完工；',
     `4. 若后续再次触达上下文水位或压缩红线，收口当前波次后执行 \`node "${resolvedCli}" yield --workspace "${ws}"\` 释放租约并直接结束本轮，由天工 Sidecar 在确认空闲后自动拉起下一轮干净会话；`,
-    '5. 读完蓝图与必要宪章后直接按就绪批次推进，无需复述计划，无需等待人工确认。'
+    '5. 读完蓝图与必要宪章后直接按就绪批次推进，无需复述计划，无需等待人工确认。',
+    '',
+    '【必读与客观工作集】',
+    `- 下一焦点阶段：${nextPhaseLabel}${atFinalGate ? '（已全片验收，当前焦点：全工程聚合终审与分层实机 E2E）' : ''}`,
+    `- 换脑触发原因：${bp.runtime?.cycle?.lastYieldReason || 'watermark'}`,
+    ...(flowLines.length ? [`- 分层实机业务流（verify.flows）：${flowLines.join('；')}`] : []),
+    ...recoveryBrief(bp, schedule, workset, nextPhase?.id || '', undefined, {
+      dataDir,
+      now,
+      privateAuditsBySlice,
+      includeRepairDigest: false,
+      includeNonGoals: false
+    }),
+    ...(repairDigestLines.length ? ['', ...repairDigestLines] : [])
   ];
 
   return redactCredentialText(lines.join('\n'));
@@ -311,7 +326,7 @@ export async function runBlueprintSupervisorTick({
     const freshBp = reserve.blueprint;
     const freshTitle = freshBp.projectTitle || freshBp.goal || freshBp.id;
     const uniqueTag = reserve.uniqueTag || `tg-cycle-${freshBp.id.slice(0, 12)}-${reserve.nonce}`;
-    const prompt = buildFreshSessionPrompt(freshBp, { cliPath });
+    const prompt = buildFreshSessionPrompt(freshBp, { cliPath, dataDir, now });
     const nextNum = Number(freshBp.runtime?.cycle?.cycleCount || 0) + 1;
     const title = `${freshBp.projectTitle || freshBp.goal || '天工工程'} [续跑#${nextNum}]`;
 

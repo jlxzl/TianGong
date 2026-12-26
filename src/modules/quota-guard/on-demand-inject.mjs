@@ -1090,12 +1090,15 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
             markStateKey(uiKey, { preset, signal: 'swarm_blueprint', compactionCount, injectedAt: now }, { dataDir, now });
           }
         }
+        const engineeringGuardHint = !isChild && activeBp && activeBp.kind === 'engineering'
+          ? '\n- 工程护栏事前提醒：返修 `--repair-kind build` 须存在本轮真实构建/测试失败回执（独立审查 FAIL 后不得改传 build 绕过熔断）；`git commit` 默认运行前置仓库卫生硬拦截（误报单次附 `#skip-hygiene`）；`[delegate]` 在途期间同样禁并发 `run_workflow`。'
+          : '';
         const deltaOnly = schedule?.report && !compactedSinceLastInject && prev?.configKey === configKey;
         const combinedText = deltaOnly ? ['【工程调度变化】', ...schedule.report.lines,
           ...(schedule.reading?.selected.length ? ['当前资料：' + schedule.reading.selected.join('、')] : []),
           '按最新候选补齐允许的并行任务，待审先核证；占用、暂停和配额限制优先。'].join('\n') : isChild
           ? playbookAnchor
-          : [tableText, roleLine, '', playbookAnchor + uiHintLine,
+          : [tableText, roleLine, '', playbookAnchor + uiHintLine + engineeringGuardHint,
               ...(schedule?.experience?.length ? ['【同项目历史，非授权】', ...schedule.experience] : [])].join('\n');
         markStateKey(stateKey, { fingerprint, compactionCount, configKey }, { dataDir, now });
         const prefixNotice = compactedSinceLastInject

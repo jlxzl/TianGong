@@ -22,6 +22,7 @@ import {
   classifyTestCommand,
   DEFAULT_MAX_LOCAL_DELTA_FILES,
   DEFAULT_RECEIPT_TTL_MS,
+  detectRedToGreenEvidence,
   dropPendingTestRuns,
   findBestReceiptVerdict,
   hasPendingTestRunsFast,
@@ -30,6 +31,7 @@ import {
   peekLatestFullReceiptMeta,
   readWorkspaceTestLedger,
   recordPendingTestRun,
+  recordTestFailureObservation,
   sealTestReceipt
 } from '../../core/test-receipts.mjs';
 import { MAX_TEST_REPORT_BYTES, parseTestReport } from '../../core/test-results.mjs';
@@ -184,6 +186,69 @@ function normalizeCmdKey(cmd) {
   return String(cmd || '').trim().replace(/\s+/g, ' ');
 }
 
+/**
+ * 从 fast_run_checks 输出中提取逐项状态与子块正文，用于在整批出现失败项（parseBatchCheckReceipts Fail-Closed 短路）时
+ * 仍能精准识别究竟哪一条子命令失败，并提取其真实 exitCode 与 parseTestReport 失败统计。
+ */
+function extractBatchCheckOutcomesByCommand(body, entry, items = []) {
+  const byCmd = new Map();
+  const text = String(body || '');
+  const structured = (entry?.structuredContent ?? entry?.structured_content)?.results;
+  if (Array.isArray(structured)) {
+    for (const row of structured) {
+      if (!row || typeof row !== 'object') continue;
+      const cmd = String(row.command || '').trim();
+      if (!cmd) continue;
+      const out = typeof row.output === 'string' ? row.output : (typeof row.stdout === 'string' ? row.stdout : '');
+      const rowStatus = String(row.status || '').trim().toUpperCase();
+      if (row.skipped === true || rowStatus === 'SKIP' || rowStatus === 'SKIPPED') {
+        byCmd.set(normalizeCmdKey(cmd), {
+          status: 'SKIP',
+          exitCode: null,
+          output: out
+        });
+        continue;
+      }
+      const exitRaw = row.exitCode ?? row.exit_code;
+      const exitCode = exitRaw !== null && exitRaw !== undefined && Number.isFinite(Number(exitRaw))
+        ? Number(exitRaw)
+        : (row.ok === true ? 0 : 1);
+      byCmd.set(normalizeCmdKey(cmd), {
+        status: row.ok === true && exitCode === 0 && !row.timedOut ? 'PASS' : (row.timedOut ? 'TIMEOUT' : 'FAIL'),
+        exitCode,
+        output: out
+      });
+    }
+  }
+  const sections = [...text.matchAll(/^(?:##\s*)?\[(PASS|FAIL|SKIP|TIMEOUT)\][ \t]+([^\r\n]+)(?:\r?\n\$ ([^\r\n]+))?/gm)];
+  for (let i = 0; i < sections.length; i += 1) {
+    const match = sections[i];
+    const status = match[1].toUpperCase();
+    const rawTitle = String(match[2] || '').trim();
+    const cmdLine = String(match[3] || '').trim();
+    const sectionOutput = text.slice(match.index + match[0].length, sections[i + 1]?.index ?? text.length);
+    const titleName = rawTitle.replace(/\s+\([^)]*\)\s*$/, '').trim();
+    let matchedCmd = cmdLine;
+    if (!matchedCmd && Array.isArray(items)) {
+      const hitItem = items.find((it) => (it.name && it.name === titleName) || normalizeCmdKey(it.command) === normalizeCmdKey(titleName));
+      if (hitItem) matchedCmd = hitItem.command;
+    }
+    if (!matchedCmd) continue;
+    const key = normalizeCmdKey(matchedCmd);
+    if (byCmd.has(key)) continue;
+    const exitM = /\bexit(?: code)?\s*[:= ]+\s*(-?\d+)/i.exec(rawTitle);
+    const exitCode = exitM
+      ? Number(exitM[1])
+      : (status === 'SKIP' ? null : (commandExitCode(sectionOutput) ?? (status === 'PASS' ? 0 : 1)));
+    byCmd.set(key, {
+      status,
+      exitCode,
+      output: sectionOutput
+    });
+  }
+  return byCmd;
+}
+
 function entryTimestampMs(entry, fallback) {
   const parsed = Date.parse(entry?.created_at || entry?.timestamp || '');
   return Number.isFinite(parsed) ? parsed : fallback;
@@ -220,6 +285,7 @@ export function sealWorkspaceTestReceipts(payload, ctx) {
     entries = hydrateTruncatedTurnEntries(entries, transcriptPath);
 
     const now = ctx.now ?? Date.now();
+    const pendingById = new Map(pendingList.map((p) => [p.id, p]));
     const byCallId = new Map();
     const byCommand = new Map();
     for (const p of pendingList) {
@@ -282,6 +348,7 @@ export function sealWorkspaceTestReceipts(payload, ctx) {
               exitCode: doneTask.exit_code,
               skipped: !report || commandSkipped(outputText, report),
               report,
+              outputText: String(outputText || '').slice(0, 8000),
               completedAt: atMs
             });
           }
@@ -336,10 +403,12 @@ export function sealWorkspaceTestReceipts(payload, ctx) {
           if (!pending) continue;
 
           if (cls === 'failed' || cls === 'cancelled') {
+            const failReport = header.body ? parseTestReport(header.body) : null;
             completedOutcomes.set(pending.id, {
               exitCode: commandExitCode(header.body) ?? 1,
               skipped: false,
-              report: null,
+              report: failReport?.recognized ? failReport : null,
+              outputText: String(header.body || '').slice(0, 8000),
               completedAt: atMs
             });
             continue;
@@ -358,6 +427,7 @@ export function sealWorkspaceTestReceipts(payload, ctx) {
               exitCode: code,
               skipped: !report || commandSkipped(body, report),
               report,
+              outputText: String(body || header.body || '').slice(0, 8000),
               completedAt: atMs
             });
           }
@@ -366,6 +436,7 @@ export function sealWorkspaceTestReceipts(payload, ctx) {
 
         if (extracted.toolKind === 'batch_checks') {
           const header = resultHeader(entry.content);
+          const batchDetailsByCmd = extractBatchCheckOutcomesByCommand(header.body, entry, extracted.items);
           const receipts = parseBatchCheckReceipts({
             args: extracted.batchArgs,
             header,
@@ -376,17 +447,25 @@ export function sealWorkspaceTestReceipts(payload, ctx) {
               const parsed = parseTestReport(text);
               return {
                 skipped: commandSkipped(text, parsed),
-                tests: parsed.recognized ? parsed : undefined
+                tests: parsed.recognized ? parsed : undefined,
+                snippet: String(text || '').slice(0, 2000)
               };
             }
           });
           for (const rcpt of receipts) {
             const pending = matchPending(call.id ? `${call.id}:${normalizeCmdKey(rcpt.command)}` : '', rcpt.command, call.at, atMs);
             if (!pending) continue;
+            const detail = batchDetailsByCmd.get(normalizeCmdKey(rcpt.command));
+            const sectionOutput = detail?.output || rcpt.snippet || '';
+            const detailReport = !rcpt.tests && sectionOutput ? parseTestReport(sectionOutput) : null;
+            const effectiveReport = rcpt.tests || (detailReport?.recognized ? detailReport : null);
+            const itemActuallyFailed = !rcpt.passed && (!detail || (detail.status !== 'PASS' && detail.status !== 'SKIP'));
             completedOutcomes.set(pending.id, {
-              exitCode: rcpt.passed ? 0 : 1,
+              exitCode: rcpt.passed ? 0 : (detail ? detail.exitCode : 1),
               skipped: Boolean(rcpt.skipped),
-              report: rcpt.tests || null,
+              report: effectiveReport,
+              outputText: String(sectionOutput).slice(0, 8000),
+              suppressFailureObs: !itemActuallyFailed,
               completedAt: atMs
             });
           }
@@ -394,10 +473,13 @@ export function sealWorkspaceTestReceipts(payload, ctx) {
       }
     }
 
-    if (completedOutcomes.size === 0) return { sealedCount: 0, droppedCount: 0 };
+    if (completedOutcomes.size === 0) return { sealedCount: 0, droppedCount: 0, failedObservedCount: 0, redToGreen: null };
 
+    const loadedTiers = loadTestTiers(wsRoot);
+    const contract = loadedTiers.valid ? loadedTiers.config : null;
     const currentSnapshot = captureBlueprintSnapshot(wsRoot);
     let sealedCount = 0;
+    let failedObservedCount = 0;
     const toDrop = [];
 
     for (const [pendingId, outcome] of completedOutcomes.entries()) {
@@ -413,6 +495,29 @@ export function sealWorkspaceTestReceipts(payload, ctx) {
         outcome.report.pending === 0
       );
       if (!okCandidate) {
+        const pendingInfo = pendingById.get(pendingId);
+        const isRealFailure = Boolean(
+          !outcome.suppressFailureObs && (
+            (Number.isFinite(outcome.exitCode) && outcome.exitCode !== 0) ||
+            (outcome.report?.recognized && (outcome.report.failed > 0 || !outcome.report.ok))
+          )
+        );
+        if (pendingInfo && isRealFailure) {
+          const obs = recordTestFailureObservation(wsRoot, dataDir, {
+            at: outcome.completedAt || now,
+            conversationId: pendingInfo.conversationId || conversationId,
+            callId: pendingInfo.callId || pendingInfo.id,
+            command: pendingInfo.command,
+            normalizedCommand: pendingInfo.normalizedCommand,
+            tier: pendingInfo.tier,
+            scope: pendingInfo.scope,
+            exitCode: outcome.exitCode,
+            report: outcome.report,
+            outputText: outcome.outputText || '',
+            workspaceStamp: currentSnapshot?.ok ? (currentSnapshot.digest || currentSnapshot.head || '') : (pendingInfo.snapshot?.digest || '')
+          }, { now, testTiersConfig: contract });
+          if (obs) failedObservedCount += 1;
+        }
         toDrop.push(pendingId);
         continue;
       }
@@ -435,9 +540,12 @@ export function sealWorkspaceTestReceipts(payload, ctx) {
     if (toDrop.length > 0) {
       dropPendingTestRuns(wsRoot, dataDir, toDrop, { now });
     }
-    return { sealedCount, droppedCount: toDrop.length };
+    const redToGreen = sealedCount > 0
+      ? detectRedToGreenEvidence(wsRoot, dataDir, { now, conversationId })
+      : null;
+    return { sealedCount, droppedCount: toDrop.length, failedObservedCount, redToGreen };
   } catch {
-    return { sealedCount: 0, droppedCount: 0 };
+    return { sealedCount: 0, droppedCount: 0, failedObservedCount: 0, redToGreen: null };
   }
 }
 
@@ -817,11 +925,12 @@ export function evaluateTestCommandPreToolUse(payload, toolName, args, ctx, { ge
       }
     }
 
-    // 第四步：命令已获准放行 -> 为可复用的 full / t1 / t2 测试登记 pendingRun（含开始快照）
+    // 第四步：命令已获准放行 -> 为可复用的 full / t1 / t2 / t0 测试登记 pendingRun（含开始快照）
+    // t0 仅用于失败观测与 Red->Green 证据跟踪，绝不触发 full/t1/t2 的回执复用拦截
     if (tcCfg.receiptReuseEnabled && conversationId) {
       for (const item of classifiedItems) {
         const { cls } = item;
-        if (!cls.reusable || !['full', 't1', 't2'].includes(cls.tier)) continue;
+        if (!cls.reusable || !['full', 't1', 't2', 't0'].includes(cls.tier)) continue;
         const effectiveCallId = extracted.toolKind === 'batch_checks' && callId
           ? `${callId}:${normalizeCmdKey(item.command)}`
           : callId;
@@ -843,5 +952,227 @@ export function evaluateTestCommandPreToolUse(payload, toolName, args, ctx, { ge
     return null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * PostToolUse 非阻断测试结果观测入口（Fail-Open）：
+ * - 测试命令执行失败（非零退出或 test-results.mjs 解析出 failed > 0 / 未通过）时落盘失败观测记录；
+ * - 测试命令洁净通过时探测是否形成有效 Red->Green 证据供下游消费；
+ * - 绝不阻断工具调用，不产生未在 guard-rule-catalog 登记的阻断规则 ID。
+ */
+export function observeTestCommandPostToolUse(payload, toolName, args, toolResult, ctx) {
+  const empty = { observed: false, recordedObservations: [], redToGreen: null };
+  try {
+    const tcCfg = getTestCraftConfig(ctx);
+    if (!tcCfg.enabled) return empty;
+    if (!isCommandCheckTool(toolName, args)) return empty;
+
+    const extracted = extractCheckCommandsFromToolCall(toolName, args);
+    if (!extracted || !extracted.items.length) return empty;
+
+    const wsRoot = resolveWorkspaceRoot(payload, ctx);
+    const dataDir = ctx?.dataDir;
+    if (!wsRoot || !dataDir) return empty;
+
+    const loaded = loadTestTiers(wsRoot);
+    const contract = loaded.valid ? loaded.config : null;
+    const now = ctx?.now ?? Date.now();
+    const conversationId = String(payload?.conversationId || '').trim();
+    const callId = toolCallKey(
+      payload?.toolCall?.id ?? payload?.toolCall?.tool_call_id ?? payload?.toolCall?.toolCallId ?? payload?.toolCallId
+    );
+
+    const rawContent = typeof toolResult === 'string'
+      ? toolResult
+      : String(toolResult?.content ?? toolResult?.output ?? '');
+    const explicitExit = typeof toolResult === 'object' && toolResult !== null
+      ? (toolResult.exitCode ?? toolResult.exit_code ?? null)
+      : null;
+    const explicitError = Boolean(typeof toolResult === 'object' && toolResult !== null && (toolResult.is_error || toolResult.isError));
+
+    const recordedObservations = [];
+    let redToGreen = null;
+
+    if (extracted.toolKind === 'run_command') {
+      const cmd = extracted.items[0].command;
+      const cls = classifyTestCommand(cmd, contract);
+      if (!cls.isTest) return empty;
+      const header = resultHeader(rawContent);
+      const body = header.body || rawContent;
+      const exitCode = explicitExit !== null && Number.isFinite(Number(explicitExit))
+        ? Number(explicitExit)
+        : (commandExitCode(body) ?? (explicitError ? 1 : 0));
+      const report = body ? parseTestReport(body) : null;
+      const isFailure = Boolean(
+        exitCode !== 0 ||
+        (report?.recognized && (report.failed > 0 || !report.ok))
+      );
+      if (isFailure) {
+        const obs = recordTestFailureObservation(wsRoot, dataDir, {
+          at: now,
+          conversationId,
+          callId,
+          command: cmd,
+          normalizedCommand: cls.normalizedCommand,
+          tier: cls.tier,
+          scope: cls.scope,
+          exitCode,
+          report,
+          outputText: body.slice(0, 8000)
+        }, { now, testTiersConfig: contract });
+        if (obs) recordedObservations.push(obs);
+      } else if (
+        exitCode === 0 &&
+        !commandSkipped(body, report) &&
+        report?.recognized &&
+        report?.ok &&
+        report.total > 0 &&
+        report.failed === 0 &&
+        report.skipped === 0 &&
+        report.cancelled === 0 &&
+        report.pending === 0
+      ) {
+        const currentPass = {
+          at: now,
+          conversationId,
+          command: cmd,
+          normalizedCommand: cls.normalizedCommand,
+          tier: cls.tier,
+          scope: cls.scope,
+          hasFilterExclusion: cls.hasFilterExclusion,
+          tests: {
+            total: report.total,
+            passed: report.passed,
+            failed: report.failed,
+            skipped: report.skipped,
+            cancelled: report.cancelled,
+            pending: report.pending,
+            ok: true
+          }
+        };
+        if (callId && tcCfg.receiptReuseEnabled) {
+          sealTestReceipt(wsRoot, dataDir, callId, {
+            exitCode: 0,
+            skipped: false,
+            report,
+            completedAt: now
+          }, { now });
+        }
+        redToGreen = detectRedToGreenEvidence(wsRoot, dataDir, {
+          now,
+          conversationId,
+          currentPass
+        });
+      }
+      return {
+        observed: recordedObservations.length > 0 || Boolean(redToGreen?.detected),
+        recordedObservations,
+        redToGreen
+      };
+    }
+
+    if (extracted.toolKind === 'batch_checks') {
+      const header = resultHeader(rawContent);
+      const entryObj = typeof toolResult === 'object' && toolResult !== null
+        ? { status: explicitError ? 'ERROR' : 'DONE', ...toolResult, content: rawContent }
+        : { status: 'DONE', content: rawContent };
+      const batchDetailsByCmd = extractBatchCheckOutcomesByCommand(header.body || rawContent, entryObj, extracted.items);
+      const receipts = parseBatchCheckReceipts({
+        args: extracted.batchArgs,
+        header,
+        entry: entryObj,
+        at: now,
+        completedAt: now,
+        readFields: (text) => {
+          const parsed = parseTestReport(text);
+          return {
+            skipped: commandSkipped(text, parsed),
+            tests: parsed.recognized ? parsed : undefined,
+            snippet: String(text || '').slice(0, 2000)
+          };
+        }
+      });
+      for (const rcpt of receipts) {
+        const cls = classifyTestCommand(rcpt.command, contract);
+        if (!cls.isTest) continue;
+        const effectiveCallId = callId ? `${callId}:${normalizeCmdKey(rcpt.command)}` : '';
+        const detail = batchDetailsByCmd.get(normalizeCmdKey(rcpt.command));
+        const sectionOutput = detail?.output || rcpt.snippet || '';
+        const detailReport = !rcpt.tests && sectionOutput ? parseTestReport(sectionOutput) : null;
+        const report = rcpt.tests || (detailReport?.recognized ? detailReport : null);
+        const itemActuallyFailed = detail ? (detail.status !== 'PASS' && detail.status !== 'SKIP') : !rcpt.passed;
+        const isFailure = Boolean(
+          itemActuallyFailed ||
+          (report?.recognized && (report.failed > 0 || !report.ok))
+        );
+        if (isFailure) {
+          const obs = recordTestFailureObservation(wsRoot, dataDir, {
+            at: now,
+            conversationId,
+            callId: effectiveCallId,
+            command: rcpt.command,
+            normalizedCommand: cls.normalizedCommand,
+            tier: cls.tier,
+            scope: cls.scope,
+            exitCode: detail ? detail.exitCode : (rcpt.passed ? 0 : 1),
+            report,
+            outputText: String(sectionOutput).slice(0, 8000)
+          }, { now, testTiersConfig: contract });
+          if (obs) recordedObservations.push(obs);
+        } else if (
+          rcpt.passed &&
+          !rcpt.skipped &&
+          report?.recognized &&
+          report?.ok &&
+          report.total > 0 &&
+          report.failed === 0 &&
+          report.skipped === 0 &&
+          report.cancelled === 0 &&
+          report.pending === 0
+        ) {
+          if (effectiveCallId && tcCfg.receiptReuseEnabled) {
+            sealTestReceipt(wsRoot, dataDir, effectiveCallId, {
+              exitCode: 0,
+              skipped: false,
+              report,
+              completedAt: now
+            }, { now });
+          }
+          const candidateR2G = detectRedToGreenEvidence(wsRoot, dataDir, {
+            now,
+            conversationId,
+            currentPass: {
+              at: now,
+              conversationId,
+              command: rcpt.command,
+              normalizedCommand: cls.normalizedCommand,
+              tier: cls.tier,
+              scope: cls.scope,
+              hasFilterExclusion: cls.hasFilterExclusion,
+              tests: {
+                total: report.total,
+                passed: report.passed,
+                failed: report.failed,
+                skipped: report.skipped,
+                cancelled: report.cancelled,
+                pending: report.pending,
+                ok: true
+              }
+            }
+          });
+          if (!redToGreen || candidateR2G.detected) redToGreen = candidateR2G;
+        }
+      }
+      return {
+        observed: recordedObservations.length > 0 || Boolean(redToGreen?.detected),
+        recordedObservations,
+        redToGreen
+      };
+    }
+
+    return empty;
+  } catch {
+    return empty;
   }
 }

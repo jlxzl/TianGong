@@ -14,12 +14,12 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
-import { basename, extname, isAbsolute, join, resolve } from 'node:path';
+import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
 import { captureBlueprintSnapshot } from './blueprint-snapshot.mjs';
 import { matchGlob, normalizeSlashes } from './path-glob.mjs';
 import { requirePlainPath } from './plain-path.mjs';
-import { redactCredentialText } from './privacy-redact.mjs';
+import { redactCredentialText, redactSensitiveText } from './privacy-redact.mjs';
 import { parseTestReport } from './test-results.mjs';
 import { assertManagedFile } from './tiangong-home.mjs';
 import { workspaceHash } from './workspace-key.mjs';
@@ -28,6 +28,10 @@ export const DEFAULT_RECEIPT_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_MAX_LOCAL_DELTA_FILES = 3;
 export const MAX_PENDING_RUNS = 12;
 export const MAX_SEALED_RECEIPTS = 16;
+export const MAX_FAILURE_OBSERVATIONS = 20;
+const MAX_OBSERVATION_COMMAND_CHARS = 300;
+const MAX_OBSERVATION_SUMMARY_CHARS = 240;
+const MAX_OBSERVATION_TARGET_FILES = 20;
 const PENDING_STALE_MS = 60 * 60 * 1000;
 const RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_CONTENT_HASH_FILES = 200;
@@ -1080,7 +1084,7 @@ export function getTestReceiptsPath(workspaceRoot, dataDir) {
 }
 
 function emptyLedger(wsHash = '') {
-  return { version: 1, workspaceHash: wsHash, pendingRuns: [], receipts: [] };
+  return { version: 1, workspaceHash: wsHash, pendingRuns: [], receipts: [], failureObservations: [] };
 }
 
 export function readWorkspaceTestLedger(workspaceRoot, dataDir) {
@@ -1096,7 +1100,8 @@ export function readWorkspaceTestLedger(workspaceRoot, dataDir) {
       version: 1,
       workspaceHash: String(parsed.workspaceHash || ''),
       pendingRuns: Array.isArray(parsed.pendingRuns) ? parsed.pendingRuns : [],
-      receipts: Array.isArray(parsed.receipts) ? parsed.receipts : []
+      receipts: Array.isArray(parsed.receipts) ? parsed.receipts : [],
+      failureObservations: Array.isArray(parsed.failureObservations) ? parsed.failureObservations : []
     };
   } catch {
     return emptyLedger();
@@ -1183,10 +1188,14 @@ function updateWorkspaceTestLedger(workspaceRoot, dataDir, mutator, now = Date.n
       current.receipts = current.receipts
         .filter((r) => r && Number.isFinite(r.sealedAt) && now - r.sealedAt <= RECEIPT_RETENTION_MS)
         .slice(-MAX_SEALED_RECEIPTS);
+      current.failureObservations = (Array.isArray(current.failureObservations) ? current.failureObservations : [])
+        .filter((f) => f && Number.isFinite(f.at) && now - f.at <= RECEIPT_RETENTION_MS)
+        .slice(-MAX_FAILURE_OBSERVATIONS);
       const next = mutator(current);
       if (!next) return current;
       next.pendingRuns = (next.pendingRuns || []).slice(-MAX_PENDING_RUNS);
       next.receipts = (next.receipts || []).slice(-MAX_SEALED_RECEIPTS);
+      next.failureObservations = (Array.isArray(next.failureObservations) ? next.failureObservations : []).slice(-MAX_FAILURE_OBSERVATIONS);
       atomicWriteFileSync(filePath, JSON.stringify(next, null, 2) + '\n');
       syncPendingFlagFile(workspaceRoot, dataDir, next.pendingRuns);
       return next;
@@ -1287,6 +1296,8 @@ export function sealTestReceipt(workspaceRoot, dataDir, pendingId, outcome, opti
       conversationId: pending.conversationId,
       command: pending.command,
       normalizedCommand: pending.normalizedCommand,
+      cmdHash: computeTestCommandHash(pending.command),
+      targetFiles: extractCommandTargetFiles(pending.command, workspaceRoot),
       tier: pending.tier,
       scope: pending.scope,
       hasFilterExclusion: Boolean(pending.hasFilterExclusion),
@@ -1399,4 +1410,741 @@ export function inspectLatestFullReceipt(workspaceRoot, options = {}) {
     testTiersConfig,
     currentSnapshot: options.currentSnapshot
   });
+}
+
+// =========================================================================
+// 失败测试观测与 Red->Green 证据检测（契约 evidence-signals-v1）
+// =========================================================================
+
+const NARROW_SCREEN_FLAG_RE = /(?:^|\s)(?:--test-name-pattern|--test-skip-pattern|--test-shard|--test-only|--only|--grep|-g|--filter|--testcasefilter|--shard|--exclude|--ignore|--deselect|--testPathIgnorePatterns|--testPathPattern|--lib|--bins|--doc|-short|-k|-m|-t|-run)(?:=|\s|$)/i;
+const EXTRA_OBS_SECRET_PATTERNS = [
+  /(?<![A-Za-z0-9_-])sk-(?:proj-|ant-|svcacct-)?[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g,
+  /(?<![A-Za-z0-9_])gh[pousr]_[A-Za-z0-9_]{8,}(?![A-Za-z0-9_])/g,
+  /(?<![A-Za-z0-9_])github_pat_[A-Za-z0-9_]{8,}(?![A-Za-z0-9_])/g,
+  /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{12,}(?![A-Za-z0-9_-])/g,
+  /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|token|password|passwd|secret|密码|口令)\s*[:=：]\s*)([^\s,;，；"'`]+)/gi
+];
+const TARGET_FILE_EXT_RE = /\.(?:[cm]?[jt]sx?|py|cs|go|rs|java|kt|rb|php|csproj|fsproj|vbproj|slnx?)$/i;
+const SIMPLE_UNQUOTED_TOKEN_RE = /^[A-Za-z0-9_./:@=~+-]+$/;
+const FAILURE_LINE_RE = /(?:AssertionError|TypeError|ReferenceError|SyntaxError|RangeError|Error:|FAIL\b|FAILED\b|\u2716|\u2717|not ok\b|测试失败|失败\s*[1-9]\d*|expected\b|实际|预期)/i;
+
+function toObsNullableNonNegInt(raw) {
+  if (
+    raw === null ||
+    raw === undefined ||
+    typeof raw === 'boolean' ||
+    typeof raw === 'object' ||
+    (typeof raw === 'string' && !raw.trim())
+  ) {
+    return null;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.floor(n);
+}
+
+function toObsNullableInt(raw) {
+  if (
+    raw === null ||
+    raw === undefined ||
+    typeof raw === 'boolean' ||
+    typeof raw === 'object' ||
+    (typeof raw === 'string' && !raw.trim())
+  ) {
+    return null;
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.trunc(n);
+}
+
+function sanitizeObservationText(raw, maxChars = MAX_OBSERVATION_SUMMARY_CHARS) {
+  try {
+    if (raw === null || raw === undefined) return '';
+    let text = typeof raw === 'string' ? raw : String(raw);
+    if (!text.trim()) return '';
+    text = redactSensitiveText(text);
+    text = redactCredentialText(text);
+    for (let i = 0; i < EXTRA_OBS_SECRET_PATTERNS.length; i += 1) {
+      const re = EXTRA_OBS_SECRET_PATTERNS[i];
+      if (i === EXTRA_OBS_SECRET_PATTERNS.length - 1) {
+        text = text.replace(re, '$1[已脱敏]');
+      } else {
+        text = text.replace(re, '[已脱敏]');
+      }
+    }
+    text = text.replace(/[\r\n\t]+/g, ' ').replace(/\s{2,}/g, ' ').trim();
+    const limit = Math.max(1, Math.floor(Number(maxChars) || MAX_OBSERVATION_SUMMARY_CHARS));
+    const chars = Array.from(text);
+    if (chars.length <= limit) return text;
+    return chars.slice(0, Math.max(1, limit - 1)).join('').trimEnd() + '…';
+  } catch {
+    return '';
+  }
+}
+
+function tokenizeCommandLoose(command) {
+  const tokens = [];
+  const text = String(command || '');
+  let cur = '';
+  let quote = '';
+  let escaped = false;
+  let wasQuoted = false;
+  const pushCur = () => {
+    if (cur.length > 0 || wasQuoted) {
+      tokens.push({ value: cur, quoted: wasQuoted });
+    }
+    cur = '';
+    wasQuoted = false;
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (escaped) {
+      cur += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote === '"') {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = '';
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      wasQuoted = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pushCur();
+      continue;
+    }
+    cur += ch;
+  }
+  pushCur();
+  return tokens;
+}
+
+function canonicalizeCommandForHash(command) {
+  const raw = String(command || '').trim();
+  if (!raw) return '';
+  const cls = classifyTestCommand(raw);
+  const baseStage = cls.isTest && cls.stageCommand ? cls.stageCommand : stripLeadingEnvAndDir(raw);
+  const tokens = tokenizeCommandLoose(baseStage);
+  if (!tokens.length) return normalizeCommandSpaces(baseStage);
+  const normalized = tokens.map((tok) => {
+    const val = tok.value.trim();
+    if (!val) return '""';
+    if (SIMPLE_UNQUOTED_TOKEN_RE.test(val)) return val;
+    return `"${val.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  });
+  return normalized.join(' ');
+}
+
+/**
+ * 计算标准化测试命令哈希（去除无关空白与等价引号抖动，返回 64 位 SHA-256 hex）
+ */
+export function computeTestCommandHash(command) {
+  const canonical = canonicalizeCommandForHash(command);
+  return canonical ? sha256Text(canonical) : '';
+}
+
+function normalizeObservationTargetPath(rawPath, workspaceRoot = '') {
+  let token = String(rawPath || '').trim().replace(/^['"]+|['"]+$/g, '');
+  if (!token || token.startsWith('-')) return '';
+  // 剥离 pytest nodeid 后缀（如 tests/test_a.py::test_login）
+  const pySep = token.indexOf('::');
+  if (pySep > 0) token = token.slice(0, pySep);
+  token = token.replace(/\\/g, '/');
+  if (isAbsolute(token) || /^[A-Za-z]:\//.test(token)) {
+    if (!workspaceRoot) return '';
+    try {
+      const rel = relative(resolve(workspaceRoot), resolve(token)).replace(/\\/g, '/');
+      if (!rel || rel === '..' || rel.startsWith('../') || isAbsolute(rel) || /^[A-Za-z]:\//.test(rel)) {
+        return '';
+      }
+      token = rel;
+    } catch {
+      return '';
+    }
+  }
+  while (token.startsWith('./')) token = token.slice(2);
+  while (token.includes('/./')) token = token.replace(/\/\.\//g, '/');
+  token = token.replace(/\/+$/, '');
+  if (!token || token === '.' || token.split('/').includes('..')) return '';
+  if (redactCredentialText(token) !== token) return '';
+  return token;
+}
+
+function extractCommandTargetFiles(command, workspaceRoot = '') {
+  const raw = String(command || '').trim();
+  if (!raw) return [];
+  const cls = classifyTestCommand(raw);
+  const baseStage = cls.isTest && cls.stageCommand ? cls.stageCommand : stripLeadingEnvAndDir(raw);
+  const tokens = tokenizeCommandLoose(baseStage);
+  const out = [];
+  const seen = new Set();
+  let skipNextValue = false;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const val = tokens[i].value.trim();
+    if (!val) continue;
+    if (skipNextValue) {
+      skipNextValue = false;
+      continue;
+    }
+    if (i === 0) continue; // 跳过可执行文件名
+    if (val.startsWith('-')) {
+      const lower = val.toLowerCase();
+      if (['--import', '-r', '--require', '--filter', '--testcasefilter', '--test-name-pattern', '--test-skip-pattern', '--grep', '-g', '-t', '-k', '-m', '-run', '--dir', '-c', '--prefix', '--cwd', '--config', '--reporter', '--testpathpattern'].includes(lower)) {
+        skipNextValue = true;
+      }
+      continue;
+    }
+    const stripped = val.includes('::') ? val.slice(0, val.indexOf('::')) : val;
+    const looksLikeFile = TARGET_FILE_EXT_RE.test(stripped) ||
+      /(?:^|[\\/])(?:tests?|__tests__|spec|specs)[\\/]/i.test(stripped);
+    if (!looksLikeFile) continue;
+    const rel = normalizeObservationTargetPath(val, workspaceRoot);
+    if (!rel) continue;
+    const key = process.platform === 'win32' ? rel.toLowerCase() : rel;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(rel);
+    if (out.length >= MAX_OBSERVATION_TARGET_FILES) break;
+  }
+  return out.sort();
+}
+
+function hasNarrowScreenFlag(command) {
+  return NARROW_SCREEN_FLAG_RE.test(String(command || ''));
+}
+
+function extractFailureSummary(outputText, report, exitCode, explicitSummary = '') {
+  if (typeof explicitSummary === 'string' && explicitSummary.trim()) {
+    return sanitizeObservationText(explicitSummary, MAX_OBSERVATION_SUMMARY_CHARS);
+  }
+  if (typeof outputText === 'string' && outputText.trim()) {
+    const lines = outputText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const hit = lines.find((l) => FAILURE_LINE_RE.test(l) && !/^Command exited with code\b/i.test(l));
+    if (hit) {
+      return sanitizeObservationText(hit, MAX_OBSERVATION_SUMMARY_CHARS);
+    }
+  }
+  const parts = [];
+  if (report?.recognized) {
+    parts.push(`测试失败：failed=${report.failed}/total=${report.total}`);
+    if (report.skipped > 0) parts.push(`skipped=${report.skipped}`);
+  } else {
+    parts.push('测试命令执行失败');
+  }
+  if (exitCode !== null && exitCode !== undefined) {
+    parts.push(`exitCode=${exitCode}`);
+  }
+  return sanitizeObservationText(parts.join('，'), MAX_OBSERVATION_SUMMARY_CHARS);
+}
+
+function collectLedgerBaselineMetrics(ledger, currentTier = '') {
+  let maxFullTotal = 0;
+  let maxSameTierTotal = 0;
+  let hasHigherTierBaseline = false;
+  let maxTargetFiles = 0;
+  const curWeight = TIER_WEIGHT[currentTier] || 0;
+
+  for (const r of (Array.isArray(ledger?.receipts) ? ledger.receipts : [])) {
+    if (!r) continue;
+    const t = toObsNullableNonNegInt(r.tests?.total) || 0;
+    const w = TIER_WEIGHT[r.tier] || 0;
+    if (r.tier === 'full' && !r.hasFilterExclusion && t > maxFullTotal) maxFullTotal = t;
+    if (currentTier && r.tier === currentTier && t > maxSameTierTotal) maxSameTierTotal = t;
+    if (curWeight > 0 && w > curWeight) hasHigherTierBaseline = true;
+    const tfLen = Array.isArray(r.targetFiles) ? r.targetFiles.length : 0;
+    if (tfLen > maxTargetFiles) maxTargetFiles = tfLen;
+  }
+  for (const f of (Array.isArray(ledger?.failureObservations) ? ledger.failureObservations : [])) {
+    if (!f || f.narrowScreen) continue;
+    const t = toObsNullableNonNegInt(f.totalCount) || 0;
+    const w = TIER_WEIGHT[f.tier] || 0;
+    if (f.tier === 'full' && t > maxFullTotal) maxFullTotal = t;
+    if (currentTier && f.tier === currentTier && t > maxSameTierTotal) maxSameTierTotal = t;
+    if (curWeight > 0 && w > curWeight) hasHigherTierBaseline = true;
+    const tfLen = Array.isArray(f.targetFiles) ? f.targetFiles.length : 0;
+    if (tfLen > maxTargetFiles) maxTargetFiles = tfLen;
+  }
+  return {
+    baselineTotalCount: Math.max(maxFullTotal, maxSameTierTotal),
+    hasHigherTierBaseline,
+    maxTargetFiles
+  };
+}
+
+function inferNarrowScreen({ command, cls, totalCount, targetFiles, baselineMetrics }) {
+  if (hasNarrowScreenFlag(command) || cls?.hasFilterExclusion === true) return true;
+  const baseTotal = Number(baselineMetrics?.baselineTotalCount || 0);
+  if (baseTotal >= 4 && totalCount !== null && totalCount > 0 && totalCount <= Math.floor(baseTotal * 0.5)) {
+    return true;
+  }
+  if (cls?.tier === 't0' && targetFiles.length > 0) {
+    if (baselineMetrics?.hasHigherTierBaseline) return true;
+    if (Number(baselineMetrics?.maxTargetFiles || 0) > targetFiles.length) return true;
+  }
+  return false;
+}
+
+/**
+ * 记录一条测试失败观测（写入工作区测试回执账本的 failureObservations 有界槽位，最多保留 20 条，全链路脱敏且 Fail-Open）。
+ * 签名与同文件既有函数保持一致：(workspaceRoot, dataDir, observation, options)。
+ */
+export function recordTestFailureObservation(workspaceRoot, dataDir, observation = {}, options = {}) {
+  try {
+    const now = Number.isFinite(options.now) ? options.now : (Number.isFinite(observation?.at) ? observation.at : Date.now());
+    if (!workspaceRoot || !dataDir || !observation || typeof observation !== 'object') return null;
+    const rawCommand = String(observation.command || observation.normalizedCommand || '').trim();
+    if (!rawCommand) return null;
+
+    const report = observation.report ||
+      (typeof observation.outputText === 'string' && observation.outputText.trim()
+        ? parseTestReport(observation.outputText)
+        : null);
+
+    const exitCode = toObsNullableInt(observation.exitCode ?? observation.exit_code);
+    const failedCount = toObsNullableNonNegInt(
+      observation.failedCount !== undefined ? observation.failedCount : (report?.recognized ? report.failed : null)
+    );
+    const totalCount = toObsNullableNonNegInt(
+      observation.totalCount !== undefined ? observation.totalCount : (report?.recognized ? report.total : null)
+    );
+    const passedCount = toObsNullableNonNegInt(
+      observation.passedCount !== undefined ? observation.passedCount : (report?.recognized ? report.passed : null)
+    );
+    const skippedCount = toObsNullableNonNegInt(
+      observation.skippedCount !== undefined ? observation.skippedCount : (report?.recognized ? report.skipped : null)
+    );
+
+    const isActualFailure = Boolean(
+      options.force === true ||
+      (exitCode !== null && exitCode !== 0) ||
+      (failedCount !== null && failedCount > 0) ||
+      (report?.recognized && !report.ok)
+    );
+    if (!isActualFailure) return null;
+
+    const cls = classifyTestCommand(rawCommand, options.testTiersConfig || null);
+    const tier = String(observation.tier || cls.tier || '').trim();
+    const scope = String(observation.scope || cls.scope || '').trim();
+    const normalizedCommand = sanitizeObservationText(
+      observation.normalizedCommand || cls.normalizedCommand || normalizeCommandSpaces(rawCommand),
+      MAX_OBSERVATION_COMMAND_CHARS
+    );
+    const command = sanitizeObservationText(rawCommand, MAX_OBSERVATION_COMMAND_CHARS);
+    const cmdHash = String(observation.cmdHash || '').trim() || computeTestCommandHash(rawCommand);
+
+    const rawTargets = Array.isArray(observation.targetFiles)
+      ? observation.targetFiles
+      : extractCommandTargetFiles(rawCommand, workspaceRoot);
+    const targetFiles = [...new Set(
+      rawTargets
+        .map((p) => normalizeObservationTargetPath(p, workspaceRoot))
+        .filter(Boolean)
+    )].sort().slice(0, MAX_OBSERVATION_TARGET_FILES);
+
+    const summary = extractFailureSummary(observation.outputText, report, exitCode, observation.summary);
+    const workspaceStamp = sanitizeObservationText(
+      observation.workspaceStamp || observation.digest || observation.head || options.snapshot?.digest || options.snapshot?.head || '',
+      128
+    );
+
+    let recorded = null;
+    updateWorkspaceTestLedger(workspaceRoot, dataDir, (ledger) => {
+      const baselineMetrics = collectLedgerBaselineMetrics(ledger, tier);
+      const narrowScreen = typeof observation.narrowScreen === 'boolean'
+        ? observation.narrowScreen
+        : inferNarrowScreen({ command: rawCommand, cls, totalCount, targetFiles, baselineMetrics });
+
+      const entry = {
+        id: `fail-${randomBytes(6).toString('hex')}`,
+        at: Number.isFinite(observation.at) && observation.at > 0 ? Math.floor(observation.at) : Math.floor(now),
+        conversationId: String(observation.conversationId || '').trim().slice(0, 128),
+        callId: String(observation.callId || '').trim().slice(0, 160),
+        command,
+        normalizedCommand,
+        cmdHash,
+        tier,
+        scope,
+        failedCount,
+        totalCount,
+        passedCount,
+        skippedCount,
+        exitCode,
+        narrowScreen,
+        targetFiles,
+        summary,
+        workspaceStamp
+      };
+
+      const prevList = Array.isArray(ledger.failureObservations) ? ledger.failureObservations : [];
+      const deduped = prevList.filter((item) => {
+        if (!item) return false;
+        if (entry.callId && item.callId === entry.callId) return false;
+        if (
+          !entry.callId &&
+          item.cmdHash === entry.cmdHash &&
+          item.at === entry.at &&
+          item.exitCode === entry.exitCode &&
+          item.failedCount === entry.failedCount
+        ) {
+          return false;
+        }
+        return true;
+      });
+      recorded = entry;
+      const nextObs = [...deduped, entry]
+        .sort((a, b) => Number(a.at || 0) - Number(b.at || 0))
+        .slice(-MAX_FAILURE_OBSERVATIONS);
+      return {
+        ...ledger,
+        failureObservations: nextObs
+      };
+    }, now);
+
+    return recorded;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 读取工作区近期失败测试观测列表（默认按 at 升序返回最近 limit 条，设 newestFirst: true 可降序返回）。
+ */
+export function readTestFailureObservations(workspaceRoot, dataDir, options = {}) {
+  try {
+    if (!workspaceRoot || !dataDir) return [];
+    const now = Number.isFinite(options.now) ? options.now : Date.now();
+    const maxAgeMs = Number.isFinite(options.maxAgeMs) && options.maxAgeMs > 0 ? options.maxAgeMs : RECEIPT_RETENTION_MS;
+    const sinceAt = Number.isFinite(options.sinceAt) ? options.sinceAt : 0;
+    const untilAt = Number.isFinite(options.untilAt) ? options.untilAt : Infinity;
+    const conversationId = String(options.conversationId || '').trim();
+    const targetCmdHash = String(options.cmdHash || '').trim() || (options.command ? computeTestCommandHash(options.command) : '');
+    const limit = Number.isSafeInteger(options.limit) && options.limit > 0
+      ? Math.min(options.limit, MAX_FAILURE_OBSERVATIONS)
+      : MAX_FAILURE_OBSERVATIONS;
+
+    const ledger = readWorkspaceTestLedger(workspaceRoot, dataDir);
+    const filtered = (Array.isArray(ledger.failureObservations) ? ledger.failureObservations : [])
+      .filter((item) => {
+        if (!item || !Number.isFinite(item.at)) return false;
+        if (now - item.at > maxAgeMs) return false;
+        if (item.at < sinceAt || item.at > untilAt) return false;
+        if (conversationId && item.conversationId && item.conversationId !== conversationId) return false;
+        if (conversationId && !item.conversationId) return false;
+        if (targetCmdHash && item.cmdHash !== targetCmdHash) return false;
+        return true;
+      })
+      .sort((a, b) => Number(a.at || 0) - Number(b.at || 0));
+
+    const recent = filtered.slice(-limit);
+    return options.newestFirst ? recent.reverse() : recent;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 读取工作区最近一条失败测试观测记录。
+ */
+export function readLatestTestFailureObservation(workspaceRoot, dataDir, options = {}) {
+  const list = readTestFailureObservations(workspaceRoot, dataDir, { ...options, limit: 1, newestFirst: false });
+  return list.length > 0 ? list[list.length - 1] : null;
+}
+
+function isTargetSubset(subset, superset) {
+  if (!Array.isArray(subset) || subset.length === 0) return false;
+  if (!Array.isArray(superset) || superset.length === 0) return false;
+  const superKeys = new Set(superset.map((p) => (process.platform === 'win32' ? String(p).toLowerCase() : String(p))));
+  return subset.every((p) => superKeys.has(process.platform === 'win32' ? String(p).toLowerCase() : String(p)));
+}
+
+function normalizePassCandidate(raw, workspaceRoot = '') {
+  if (!raw || typeof raw !== 'object') return null;
+  const tests = raw.tests && typeof raw.tests === 'object' ? raw.tests : null;
+  const total = toObsNullableNonNegInt(tests ? tests.total : raw.totalCount);
+  const passed = toObsNullableNonNegInt(tests ? tests.passed : raw.passedCount);
+  const failed = toObsNullableNonNegInt(tests ? tests.failed : (raw.failedCount ?? 0));
+  const skipped = toObsNullableNonNegInt(tests ? tests.skipped : (raw.skippedCount ?? 0));
+  const cancelled = toObsNullableNonNegInt(tests ? tests.cancelled : (raw.cancelledCount ?? 0));
+  const pending = toObsNullableNonNegInt(tests ? tests.pending : (raw.pendingCount ?? 0));
+  const okFlag = tests ? tests.ok === true : (raw.ok !== false && (raw.exitCode === undefined || raw.exitCode === 0));
+  const isCleanPass = Boolean(
+    okFlag &&
+    total !== null && total > 0 &&
+    passed !== null && passed === total &&
+    failed === 0 &&
+    skipped === 0 &&
+    (cancelled === null || cancelled === 0) &&
+    (pending === null || pending === 0)
+  );
+  if (!isCleanPass) return null;
+
+  const command = String(raw.command || raw.normalizedCommand || '').trim();
+  if (!command) return null;
+  const cls = classifyTestCommand(command);
+  const at = Number.isFinite(raw.sealedAt) ? raw.sealedAt : (Number.isFinite(raw.at) ? raw.at : 0);
+  if (!(at > 0)) return null;
+  const startedAt = Number.isFinite(raw.startedAt) && raw.startedAt > 0 ? raw.startedAt : 0;
+  const targetFiles = Array.isArray(raw.targetFiles)
+    ? raw.targetFiles
+    : extractCommandTargetFiles(command, workspaceRoot);
+
+  return {
+    at,
+    startedAt,
+    conversationId: String(raw.conversationId || '').trim(),
+    command: sanitizeObservationText(command, MAX_OBSERVATION_COMMAND_CHARS),
+    rawCommand: command,
+    cmdHash: String(raw.cmdHash || '').trim() || computeTestCommandHash(command),
+    tier: String(raw.tier || cls.tier || '').trim(),
+    scope: String(raw.scope || cls.scope || '').trim(),
+    hasFilterExclusion: Boolean(raw.hasFilterExclusion || cls.hasFilterExclusion || hasNarrowScreenFlag(command)),
+    narrowScreen: Boolean(raw.narrowScreen || hasNarrowScreenFlag(command)),
+    totalCount: total,
+    passedCount: passed,
+    targetFiles
+  };
+}
+
+function evaluatePassCoverageAgainstFail(failObs, passCand) {
+  const failTotal = toObsNullableNonNegInt(failObs.totalCount);
+  const passTotal = toObsNullableNonNegInt(passCand.totalCount);
+  const severeCountDrop = Boolean(
+    failTotal !== null && failTotal >= 2 &&
+    passTotal !== null && passTotal < failTotal && passTotal <= Math.floor(failTotal * 0.5)
+  );
+
+  // 1) 同标准化命令
+  if (failObs.cmdHash && passCand.cmdHash && failObs.cmdHash === passCand.cmdHash) {
+    if (passCand.narrowScreen && !failObs.narrowScreen) {
+      return { covered: false, narrowScreen: true };
+    }
+    if (severeCountDrop) {
+      return { covered: false, narrowScreen: true };
+    }
+    return { covered: true, narrowScreen: false };
+  }
+
+  // 2) 不同命令：若通过命令新增了筛选/排除参数而原失败无筛选 -> 窄跑
+  const failHasNarrowFlag = hasNarrowScreenFlag(failObs.command);
+  if (passCand.hasFilterExclusion && !failHasNarrowFlag) {
+    return { covered: false, narrowScreen: true };
+  }
+  if (passCand.hasFilterExclusion && failHasNarrowFlag) {
+    // 均带筛选参数但命令不同，无法保证通过筛选覆盖原失败筛选
+    return { covered: false, narrowScreen: true };
+  }
+
+  const failRank = TIER_WEIGHT[failObs.tier] || 0;
+  const passRank = TIER_WEIGHT[passCand.tier] || 0;
+
+  // 3) 层级降级（如 full -> t0 / t1 -> t0）严格判窄跑
+  if (failRank > 0 && passRank > 0 && passRank < failRank) {
+    return { covered: false, narrowScreen: true };
+  }
+
+  if (severeCountDrop) {
+    return { covered: false, narrowScreen: true };
+  }
+
+  // 4) 全量无筛选通过覆盖 full / t1 / t0（t2 专项仅当用例数未下降或 scope 一致时覆盖）
+  if (passCand.tier === 'full' && !passCand.hasFilterExclusion) {
+    if (failObs.tier === 't2' && failObs.scope && failObs.scope !== 'full') {
+      if (failTotal !== null && passTotal !== null && passTotal >= failTotal) {
+        return { covered: true, narrowScreen: false };
+      }
+      return { covered: false, narrowScreen: false };
+    }
+    return { covered: true, narrowScreen: false };
+  }
+
+  // 5) t1 覆盖 t0 或同 scope t1
+  if (passCand.tier === 't1' && !passCand.hasFilterExclusion) {
+    if (failObs.tier === 't0') {
+      if (failTotal !== null && passTotal !== null && passTotal < failTotal) {
+        return { covered: false, narrowScreen: true };
+      }
+      return { covered: true, narrowScreen: false };
+    }
+    if (failObs.tier === 't1' && failObs.scope && passCand.scope === failObs.scope) {
+      return { covered: true, narrowScreen: false };
+    }
+    return { covered: false, narrowScreen: false };
+  }
+
+  // 6) 同为 t0（或未知 tier）但命令不同：仅当通过目标文件集合严格包含原失败的全部目标文件时视为覆盖
+  if (failObs.targetFiles?.length > 0 && passCand.targetFiles?.length > 0) {
+    if (isTargetSubset(failObs.targetFiles, passCand.targetFiles)) {
+      return { covered: true, narrowScreen: false };
+    }
+    if (isTargetSubset(passCand.targetFiles, failObs.targetFiles)) {
+      return { covered: false, narrowScreen: true };
+    }
+    return { covered: false, narrowScreen: false };
+  }
+
+  return { covered: false, narrowScreen: false };
+}
+
+/**
+ * 核查工作区是否存在「先观测到真实测试失败，随后在修复后于同命令或覆盖范围不窄于原失败的测试中取得洁净通过回执」的 Red->Green 证据。
+ */
+export function detectRedToGreenEvidence(workspaceRoot, dataDir, options = {}) {
+  const emptyResult = (reason = '', extra = {}) => ({
+    detected: false,
+    failedAt: 0,
+    passedAt: 0,
+    failedCount: null,
+    failedCommand: '',
+    passedCommand: '',
+    failedCmdHash: '',
+    passedCmdHash: '',
+    narrowScreen: false,
+    reason,
+    summary: '',
+    ...extra
+  });
+
+  try {
+    if (!workspaceRoot || !dataDir) return emptyResult('参数不完整');
+    const now = Number.isFinite(options.now) ? options.now : Date.now();
+    const maxAgeMs = Number.isFinite(options.maxAgeMs) && options.maxAgeMs > 0 ? options.maxAgeMs : DEFAULT_RECEIPT_TTL_MS;
+    const sinceAt = Number.isFinite(options.sinceAt) ? options.sinceAt : 0;
+    const untilAt = Number.isFinite(options.untilAt) ? options.untilAt : Infinity;
+    const conversationId = String(options.conversationId || '').trim();
+    const anonymousOnly = options.anonymousOnly === true;
+    const allowPassConversationId = String(options.allowPassConversationId || '').trim();
+    const targetCmdHash = String(options.cmdHash || '').trim() || (options.command ? computeTestCommandHash(options.command) : '');
+
+    const ledger = readWorkspaceTestLedger(workspaceRoot, dataDir);
+    const allRealFails = (Array.isArray(ledger.failureObservations) ? ledger.failureObservations : [])
+      .filter((item) => {
+        if (!item || !Number.isFinite(item.at)) return false;
+        if (now - item.at > maxAgeMs) return false;
+        if (item.at < sinceAt || item.at > untilAt) return false;
+        if (anonymousOnly) {
+          if (String(item.conversationId || '').trim() !== '') return false;
+        } else if (conversationId && item.conversationId !== conversationId) {
+          return false;
+        }
+        const isReal = (item.failedCount !== null && item.failedCount > 0) || (item.exitCode !== null && item.exitCode !== 0);
+        return isReal;
+      })
+      .sort((a, b) => Number(a.at || 0) - Number(b.at || 0));
+
+    const scopedFails = targetCmdHash
+      ? allRealFails.filter((f) => f.cmdHash === targetCmdHash)
+      : allRealFails;
+
+    if (!scopedFails.length) {
+      return emptyResult('未观察到近期真实测试失败记录');
+    }
+
+    const passCandidates = [];
+    for (const r of (Array.isArray(ledger.receipts) ? ledger.receipts : [])) {
+      const cand = normalizePassCandidate(r, workspaceRoot);
+      if (!cand) continue;
+      if (now - cand.at > maxAgeMs) continue;
+      if (cand.at < sinceAt || cand.at > untilAt) continue;
+      if (anonymousOnly) {
+        if (cand.conversationId && (!allowPassConversationId || cand.conversationId !== allowPassConversationId)) continue;
+      } else if (conversationId && cand.conversationId && cand.conversationId !== conversationId) {
+        continue;
+      }
+      passCandidates.push(cand);
+    }
+    if (options.currentPass) {
+      const extraCand = normalizePassCandidate(options.currentPass, workspaceRoot);
+      if (extraCand && now - extraCand.at <= maxAgeMs && extraCand.at >= sinceAt && extraCand.at <= untilAt) {
+        passCandidates.push(extraCand);
+      }
+    }
+    passCandidates.sort((a, b) => b.at - a.at); // 最新洁净通过优先
+
+    if (!passCandidates.length) {
+      const latestFail = scopedFails[scopedFails.length - 1];
+      return emptyResult('存在失败观测但尚无洁净通过回执', {
+        failedAt: latestFail.at,
+        failedCount: latestFail.failedCount,
+        failedCommand: latestFail.command,
+        failedCmdHash: latestFail.cmdHash
+      });
+    }
+
+    let narrowMatch = null;
+    for (const pass of passCandidates) {
+      // 从最新往旧匹配该通过之前的失败观测（要求启动时间不早于原失败结束时刻，防并发旧跑伪装修复后通过）
+      const priorFails = scopedFails.filter((f) => f.at < pass.at && (!pass.startedAt || pass.startedAt >= f.at));
+      if (!priorFails.length) continue;
+
+      // 若在本次通过之后又发生了更新的失败观测（Red -> Green -> Red），且新失败覆盖同命令或非窄跑失败，则不视为当前已绿
+      const newerFails = allRealFails.filter((f) => f.at > pass.at);
+      const invalidatedByNewerFail = newerFails.some((nf) => {
+        if (nf.cmdHash === pass.cmdHash) return true;
+        if (!nf.narrowScreen) return true;
+        return false;
+      });
+      if (invalidatedByNewerFail) continue;
+
+      for (let i = priorFails.length - 1; i >= 0; i -= 1) {
+        const fail = priorFails[i];
+        const cov = evaluatePassCoverageAgainstFail(fail, pass);
+        if (cov.covered) {
+          const failLabel = fail.failedCount !== null
+            ? `failed=${fail.failedCount}`
+            : `exitCode=${fail.exitCode ?? 1}`;
+          return {
+            detected: true,
+            failedAt: fail.at,
+            passedAt: pass.at,
+            failedCount: fail.failedCount,
+            failedCommand: fail.command,
+            passedCommand: pass.command,
+            failedCmdHash: fail.cmdHash,
+            passedCmdHash: pass.cmdHash,
+            narrowScreen: false,
+            reason: '检测到先失败后于同范围或不更窄范围洁净通过的 Red->Green 证据',
+            summary: `Red->Green 已确认：先失败（${failLabel}，${fail.command}），后洁净通过（${pass.passedCount}/${pass.totalCount}，${pass.command}）`
+          };
+        }
+        if (cov.narrowScreen && !narrowMatch) {
+          narrowMatch = { fail, pass };
+        }
+      }
+    }
+
+    if (narrowMatch) {
+      return emptyResult('后续通过测试覆盖范围窄于原失败命令，不视为有效 Red->Green', {
+        failedAt: narrowMatch.fail.at,
+        passedAt: narrowMatch.pass.at,
+        failedCount: narrowMatch.fail.failedCount,
+        failedCommand: narrowMatch.fail.command,
+        passedCommand: narrowMatch.pass.command,
+        failedCmdHash: narrowMatch.fail.cmdHash,
+        passedCmdHash: narrowMatch.pass.cmdHash,
+        narrowScreen: true
+      });
+    }
+
+    const latestFail = scopedFails[scopedFails.length - 1];
+    return emptyResult('未找到晚于失败观测且覆盖范围足够的洁净通过回执', {
+      failedAt: latestFail.at,
+      failedCount: latestFail.failedCount,
+      failedCommand: latestFail.command,
+      failedCmdHash: latestFail.cmdHash
+    });
+  } catch {
+    return emptyResult('Red->Green 检测异常，已 Fail-Open 降级');
+  }
 }

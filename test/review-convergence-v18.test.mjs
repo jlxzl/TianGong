@@ -157,14 +157,14 @@ function createConvergenceFixture(t, {
   const failCommand = (name, cmd = 'dotnet build', model = roles.l1Core) => {
     receipt(name, 'run_command', { CommandLine: cmd }, 'Command exited with code 1.\nerror CS0246', model, name, { exit_code: 1 });
   };
-  const review = (name, files, { pass = true, range = '1-2 of 2', model = roles.codeReviewer, final = false, digest = current().runtime.sliceEvidence.S1.outputDigest, partial = false } = {}) => {
+  const review = (name, files, { pass = true, range = '1-2 of 2', model = roles.codeReviewer, final = false, digest = current().runtime.sliceEvidence.S1.outputDigest, partial = false, failCounts = '0/1/0' } = {}) => {
     for (const f of files) {
       const body = partial
         ? `Partial read of ${f}: lines 1-1`
         : `Showing lines ${range}\n1: ok\n2: end`;
       receipt(name, 'read_file', { Path: join(workspaceRoot, f), ...(partial ? { StartLine: 1, EndLine: 1 } : {}) }, body, model, name);
     }
-    const header = pass ? `TG-REVIEW ${digest} PASS 0/0/0` : `TG-REVIEW ${digest} FAIL 0/1/0`;
+    const header = pass ? `TG-REVIEW ${digest} PASS 0/0/0` : `TG-REVIEW ${digest} FAIL ${failCounts}`;
     const body = `${header}\n${final ? 'TG-FINAL\n' : ''}审查依据：已核验目标文件与上下文调用。`;
     receipt(name, 'post_message', { text: body }, 'Posted message.', model, name);
   };
@@ -213,7 +213,7 @@ test('2) 未验收态分片账本：正交双审满额复用、单审拒复用�
 
   // 反向：orthogonal(count=2) 下 modB 仅 1 名审查员 PASS 时，严禁被账本复用绕过双审
   f.review('rev-pass-core', [modB], { pass: true, model: roles.codeReviewer });
-  f.review('rev-fail', [modA, sharedCtx], { pass: false, model: roles.codeReviewer });
+  f.review('rev-fail', [modA, sharedCtx], { pass: false, failCounts: '0/2/0', model: roles.codeReviewer });
   const g0 = grantSliceRepair({ ...f.opts(), sliceId: 'S1', memberName: 'fix-0', reason: '单审不应复用验证', model: roles.l1Core });
   assert.ok(g0.ok, g0.message);
   f.write('fix-0', modA, 'using OrderAuthContext;\nexport class OrderService { int step = 0; }\n', roles.l1Core);

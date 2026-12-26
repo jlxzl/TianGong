@@ -44,6 +44,7 @@ import {
   sanitizeNumberFormat,
   setNumberFormatMode
 } from '../core/number-format.mjs';
+import { RULE_LABELS } from '../core/guard-rule-catalog.mjs';
 import {
   createReleaseNotesModalController,
   type OpenReleaseNotesOptions,
@@ -492,60 +493,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.15.1';
-
-const RULE_LABELS: Record<string, string> = {
-  block_3p_model_switch: '禁切 3P 池',
-  block_3p_swarm_add: '禁建 3P Worker',
-  block_duplicate_same_model_switch: '防同模型二次清缓存',
-  block_large_ctx_model_switch: '禁大上下文原地切模型',
-  quota_swarm_block_add: 'Swarm 低配额禁新派工',
-  quota_subagent_block_invoke: '子代理低配额禁新派',
-  quota_workflow_block_run: '工作流低配额禁启动',
-  enforce_monitor_model: '锁定 monitor 模型',
-  autofill_swarm_model: '按角色名补填模型',
-  require_explicit_swarm_model: '强制显式声明模型',
-  enforce_research_subagent_model: '只读子代理自动降档',
-  override_subagent_flash: '接管子代理 flash 模型',
-  cold_start_breaker: '首轮冷启动熔断',
-  child_context_compaction_guard: '子会话防爆压缩预警',
-  quota_hard_wind_down: '主会话低配额强收尾',
-  quota_swarm_soft_freeze: '多代理低配额只收不发',
-  quota_child_brake: '子会话低配额紧急刹车',
-  quota_child_soft_brake: '子会话低配额预警刹车',
-  stop_require_review_loop: 'Swarm 未审查防偷懒门禁',
-  daily_review_before_commit: '提交前独立代码审查门禁',
-  repo_hygiene_before_commit: '提交前仓库卫生防泄露门禁',
-  stop_require_daily_review: '日常中大型改动审查兜底',
-  stop_require_live_verification: '实机验证防偷懒门禁',
-  require_swarm_blueprint: '工程蓝图前置与全图依赖门禁',
-  coordinator_write_lock: '主规划者代码写锁',
-  block_blueprint_wave0_unfrozen: '契约基线未冻结拦截',
-  block_blueprint_scope_conflict: '写范围与资源冲突拦截',
-  stop_blueprint_incomplete: '蓝图多阶段闭环兜底',
-  swarm_plan_drift_remind: 'Swarm 蜂巢计划漂移提醒',
-  cycle_should_yield: '自动换脑退场提醒',
-  cycle_block_next_phase_in_old_session: '老会话越线开下阶段拦截',
-  cycle_stop_require_yield: '自动换脑退场防忘兜底',
-  session_context_health_remind: '会话上下文健康提醒',
-  blueprint_session_cycled: 'Sidecar 自动换脑拉起新会话',
-  blueprint_cycle_hard_stopped: '自动换脑无进展硬停',
-  blueprint_cycle_paused_low_quota: '低配额暂停自动换脑',
-  blueprint_cycle_orphan_spawn: '自动换脑孤儿会话待核查',
-  blueprint_cycle_spawn_unconfirmed: '自动换脑建会结果未确认',
-  blueprint_cycle_spawn_failed: '自动换脑拉起新会话失败',
-  single_session_delegate_allow: '单会话胶水委派放行',
-  single_session_delegate_guard: '单会话胶水委派串行拦截',
-  route_delegate_subagent_model: '胶水子代理 L2 模型路由',
-  safety_fence_fs: '事中安全围栏 · 越界删除',
-  safety_fence_secret: '事中安全围栏 · 凭据保护',
-  safety_fence_sql: '事中安全围栏 · SQL 防毁',
-  safety_fence_git: '事中安全围栏 · Git 危险操作',
-  silent_mode: '全局静默期抑制',
-  quiet_hour: '全局静默期抑制',
-  cache_unexpected_drop: '同模型缓存突发掉 0',
-  auto_update: '后台自动更新'
-};
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.16.0';
 
 const ACTION_LABELS: Record<string, string> = {
   deny: '拦截',

@@ -36,6 +36,7 @@ import { recordDailyReviewIntercept, recordDailyReviewOutcome } from '../../core
 import { readInstalledVersion } from '../../core/updater.mjs';
 import { REPO_REL, resolveReviewChecklistPath } from '../../core/repo-tiangong.mjs';
 import { resolveTestTiersPath } from '../../core/test-tiers.mjs';
+import { detectRedToGreenEvidence } from '../../core/test-receipts.mjs';
 import { getStateKey, hasStateKey, loadState, markStateKey, updateStateKey } from '../../core/state.mjs';
 import { auditFrontendFiles, formatUiAuditFindings } from '../../core/ui-static-audit.mjs';
 import {
@@ -1538,7 +1539,8 @@ function buildDailyReviewGateReason({
   frontendFiles = [],
   uiCraftSkillPath = '',
   uiAuditText = '',
-  hygieneAuditText = ''
+  hygieneAuditText = '',
+  redToGreenHint = ''
 }) {
   const isCommit = exitKind === 'commit';
   const header = isCommit
@@ -1614,6 +1616,10 @@ function buildDailyReviewGateReason({
 
   if (hygieneAuditText) {
     lines.push(`- 仓库卫生静态线索（请审查员对照核实 file:line，确认属实一并纳入修复清单）：\n${hygieneAuditText}`);
+  }
+
+  if (redToGreenHint) {
+    lines.push(`- ${redToGreenHint}`);
   }
 
   if (analysis.reasonCode === 'modified_after_review') {
@@ -1957,6 +1963,45 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
     }
   }
 
+  let redToGreenHint = '';
+  if (wsHintForVerify && dataDir) {
+    try {
+      const convR2g = detectRedToGreenEvidence(wsHintForVerify, dataDir, {
+        now,
+        untilAt: now,
+        conversationId
+      });
+      let r2g = convR2g;
+      // 仅当当前会话自身无任何观测时，允许在短窗（15 分钟）内有限回退至外部 CLI 匿名记录（conversationId === ''），
+      // 严禁跨非空 conversationId 借用其他会话的 Red->Green 或失败记录。
+      const hasConvSignal = Boolean(convR2g?.detected || convR2g?.narrowScreen || Number(convR2g?.failedAt || 0) > 0);
+      if (!hasConvSignal) {
+        r2g = detectRedToGreenEvidence(wsHintForVerify, dataDir, {
+          now,
+          untilAt: now,
+          maxAgeMs: 15 * 60 * 1000,
+          anonymousOnly: true,
+          allowPassConversationId: conversationId
+        });
+      }
+      if (r2g?.detected) {
+        const failLabel = r2g.failedCount !== null && r2g.failedCount !== undefined
+          ? `原失败 ${r2g.failedCount} 项`
+          : '原失败观测';
+        redToGreenHint = `测试验证线索：已捕获 Red->Green 收敛证据（${failLabel} -> 洁净通过）`;
+      } else if (r2g?.narrowScreen) {
+        redToGreenHint = '测试验证线索：近期测试通过命令覆盖范围窄于原失败命令（narrowScreen），请审查员核对测试覆盖完整度';
+      } else if (Number(r2g?.failedAt || 0) > 0) {
+        const failLabel = r2g.failedCount !== null && r2g.failedCount !== undefined
+          ? `失败 ${r2g.failedCount} 项`
+          : '存在未转绿失败';
+        redToGreenHint = `测试验证线索：近期测试存在未转绿失败观测（${failLabel}），请审查员核对测试覆盖完整度`;
+      }
+    } catch {
+      // Fail-Open：Red->Green 观测探测异常绝不阻断日常代码审查流程
+    }
+  }
+
   const reason = buildDailyReviewGateReason({
     exitKind,
     analysis,
@@ -1972,7 +2017,8 @@ function evaluateDailyReviewCore(exitKind, payload, ctx, { getHierarchy } = {}) 
     frontendFiles,
     uiCraftSkillPath,
     uiAuditText,
-    hygieneAuditText
+    hygieneAuditText,
+    redToGreenHint
   });
 
   const isCommit = exitKind === 'commit';

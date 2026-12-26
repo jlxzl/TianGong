@@ -34,9 +34,11 @@ import {
   isFinalReviewPhase,
   sliceRequiresReview
 } from './blueprint-graph.mjs';
+import { getBlueprintRepairDigest } from './engineering-brief.mjs';
 import { safeSignalIdentifier } from './friction-log.mjs';
 import { isSafeConversationId } from './insights-contract.mjs';
 import { detectCredentialLabel, redactCredentialText } from './privacy-redact.mjs';
+import { formatRepairDigestLines } from './repair-convergence.mjs';
 import { REPO_PROCESS_FILE_REL_PATHS, REPO_TIANGONG_DIRNAME } from './repo-tiangong.mjs';
 import { loadSettings } from './settings.mjs';
 import { getStateKey, markStateKey } from './state.mjs';
@@ -447,9 +449,21 @@ export function checkQuotaBlockedForCycle(settings, { quotaSamplesPath, dataDir,
 
 /**
  * 客观计算蓝图可恢复成果指纹（只对已验收切片、已落地阶段、已冻结契约与客观待续项取摘要；
- * 不把时间戳、轮换次数或自报文字算作进展）
+ * 不把时间戳、轮换次数、纯返修次数/返修日志或自报文字算作进展）
  */
-export function computeBlueprintWorkset(bp, graph = collectBlueprintGraph(bp)) {
+export function computeBlueprintWorkset(bp, graphOrOpts = undefined, maybeOpts = undefined) {
+  const isGraph = Boolean(
+    graphOrOpts &&
+    typeof graphOrOpts === 'object' &&
+    Array.isArray(graphOrOpts.allSlices) &&
+    graphOrOpts.contractProducers instanceof Map
+  );
+  const opts = isGraph
+    ? (maybeOpts && typeof maybeOpts === 'object' ? maybeOpts : {})
+    : (graphOrOpts && typeof graphOrOpts === 'object' ? graphOrOpts : {});
+  const graph = isGraph
+    ? graphOrOpts
+    : (opts.graph && Array.isArray(opts.graph.allSlices) ? opts.graph : collectBlueprintGraph(bp));
   const progressFacts = [];
   const worksetFacts = [];
   const outstanding = [];
@@ -532,11 +546,24 @@ export function computeBlueprintWorkset(bp, graph = collectBlueprintGraph(bp)) {
     }
   }
 
+  const progressDigest = progressFacts.length ? digestJson(progressFacts) : '';
+  const repairDigest = getBlueprintRepairDigest(bp, {
+    dataDir: opts.dataDir,
+    now: opts.now,
+    privateAuditsBySlice: opts.privateAuditsBySlice,
+    maxSlices: opts.maxSlices,
+    maxEntriesPerSlice: opts.maxEntriesPerSlice
+  });
+  const repairDigestLines = formatRepairDigestLines(repairDigest);
+
   return {
-    progressDigest: progressFacts.length ? digestJson(progressFacts) : '',
+    progressDigest,
+    worksetHash: progressDigest,
     workset: worksetFacts.length ? digestJson(worksetFacts) : '',
     outstanding: [...new Set(outstanding)],
-    frozenContracts
+    frozenContracts,
+    repairDigest,
+    repairDigestLines
   };
 }
 

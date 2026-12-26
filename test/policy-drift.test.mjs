@@ -8,6 +8,11 @@ import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { auditSkillDistributionManifest } from '../scripts/build-targets.mjs';
 import { DEPLOY_FILES, REQUIRED_CORE_FILES } from '../src/core/release-package.mjs';
+import {
+  GUARD_RULE_CATALOG,
+  getGuardRuleMeta,
+  listBlockingGuardRules
+} from '../src/core/guard-rule-catalog.mjs';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const MAX_AGENTS_RULES_BYTES = 12288;
@@ -992,4 +997,353 @@ test('Hook 红线词法分析对抗自检：空白/注释切分关键字与点�
     true,
     '真正的 return /regex/ 仍应正确闭合正则字面量而不吞噬后续字符串'
   );
+});
+
+function findMatchingBraceEnd(text, openBraceIdx, nonCodeRanges) {
+  let depth = 0;
+  for (let i = openBraceIdx; i < text.length; i += 1) {
+    if (isOffsetInRanges(i, nonCodeRanges)) continue;
+    const ch = text[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function resolveIdentifierStringCandidates(stripped, nonCodeRanges, ident, nearIndex) {
+  const candidates = new Set();
+  const escaped = escapeRegExp(ident);
+  const declRe = new RegExp(`\\b(?:const|let|var)\\s+${escaped}\\s*=([^;\\n]+)`, 'g');
+  let m;
+  while ((m = declRe.exec(stripped)) !== null) {
+    if (isOffsetInRanges(m.index, nonCodeRanges)) continue;
+    if (Math.abs(m.index - nearIndex) > 3000) continue;
+    const litRe = /(['"])([A-Za-z0-9_:-]+)\1/g;
+    let lm;
+    while ((lm = litRe.exec(m[1])) !== null) {
+      candidates.add(lm[2]);
+    }
+  }
+  const paramRe = new RegExp(`\\b${escaped}\\s*=\\s*(['"])([A-Za-z0-9_:-]+)\\1`, 'g');
+  while ((m = paramRe.exec(stripped)) !== null) {
+    if (isOffsetInRanges(m.index, nonCodeRanges)) continue;
+    if (Math.abs(m.index - nearIndex) > 3000) continue;
+    candidates.add(m[2]);
+  }
+  return [...candidates];
+}
+
+function extractEmittedBlockingRules(relPath, rawSource) {
+  const { stripped, nonCodeRanges } = analyzeJsSource(rawSource);
+  const emitted = new Set();
+  const blockingActions = new Set(['deny', 'block', 'terminate', 'continue']);
+
+  // 1) appendEvent({ ... rule, action }) 对象字面量提取（覆盖直接字符串、三元变量与函数默认值简写）
+  const appendRe = /\bappendEvent\s*\(\s*\{/g;
+  let m;
+  while ((m = appendRe.exec(stripped)) !== null) {
+    if (isOffsetInRanges(m.index, nonCodeRanges)) continue;
+    const openIdx = stripped.indexOf('{', m.index);
+    const closeIdx = findMatchingBraceEnd(stripped, openIdx, nonCodeRanges);
+    if (closeIdx < 0) continue;
+    const objText = stripped.slice(openIdx, closeIdx + 1);
+    const actionMatch = objText.match(/\baction\s*:\s*(['"])([A-Za-z0-9_-]+)\1/);
+    if (!actionMatch || !blockingActions.has(actionMatch[2])) continue;
+
+    const ruleLitMatch = objText.match(/\brule\s*:\s*(['"])([A-Za-z0-9_:-]+)\1/);
+    if (ruleLitMatch) {
+      emitted.add(ruleLitMatch[2]);
+      continue;
+    }
+
+    const ruleTplMatch = objText.match(/\brule\s*:\s*`test_receipt_reuse_state_\$\{/);
+    if (ruleTplMatch) {
+      for (const state of ['A', 'B', 'C']) {
+        if (stripped.includes(`'${state}'`) || stripped.includes(`"${state}"`) || state === 'C') {
+          emitted.add(`test_receipt_reuse_state_${state.toLowerCase()}`);
+        }
+      }
+      continue;
+    }
+
+    const rulePropMatch = /\brule\s*:\s*/.exec(objText);
+    if (rulePropMatch) {
+      let end = objText.length - 1;
+      let depth = 0;
+      let quote = '';
+      for (let idx = rulePropMatch.index + rulePropMatch[0].length; idx < objText.length - 1; idx += 1) {
+        const ch = objText[idx];
+        if (quote) {
+          if (ch === '\\') { idx += 1; continue; }
+          if (ch === quote) quote = '';
+          continue;
+        }
+        if (ch === "'" || ch === '"' || ch === '`') { quote = ch; continue; }
+        if (ch === '(' || ch === '[' || ch === '{') { depth += 1; continue; }
+        if (ch === ')' || ch === ']' || ch === '}') { depth -= 1; continue; }
+        if (ch === ',' && depth === 0) { end = idx; break; }
+      }
+      const exprText = objText.slice(rulePropMatch.index + rulePropMatch[0].length, end).trim();
+      if (/[?:]|\|\||\?\?/.test(exprText)) {
+        const exprLitRe = /(['"])([A-Za-z0-9_:-]+)\1/g;
+        let em;
+        let foundInExpr = false;
+        while ((em = exprLitRe.exec(exprText)) !== null) {
+          emitted.add(em[2]);
+          foundInExpr = true;
+        }
+        if (foundInExpr) continue;
+      }
+    }
+
+    const ruleIdentMatch = objText.match(/\brule\s*:\s*([A-Za-z_$][A-Za-z0-9_$]*)\b/) ||
+      objText.match(/(?:^|[,{]\s*)rule(?=\s*[,}])/);
+    if (ruleIdentMatch) {
+      const ident = ruleIdentMatch[1] || 'rule';
+      if (ident.includes('.')) continue;
+      for (const cand of resolveIdentifierStringCandidates(stripped, nonCodeRanges, ident, m.index)) {
+        emitted.add(cand);
+      }
+    }
+  }
+
+  // 2) ruleName: '<id>' 配置传参（如低配额阻断函数）
+  const ruleNameRe = /\bruleName\s*:\s*(['"])([A-Za-z0-9_:-]+)\1/g;
+  while ((m = ruleNameRe.exec(stripped)) !== null) {
+    if (isOffsetInRanges(m.index, nonCodeRanges)) continue;
+    emitted.add(m[2]);
+  }
+
+  // 3) 蓝图前置 deny(detail, '<id>') 与 Stop qualityGates.push([fn, '<id>', label])
+  const denyCallRe = /\bdeny\s*\([^;]{0,400},\s*(['"])([A-Za-z0-9_:-]+)\1\s*\)/g;
+  while ((m = denyCallRe.exec(stripped)) !== null) {
+    if (isOffsetInRanges(m.index, nonCodeRanges)) continue;
+    emitted.add(m[2]);
+  }
+  const qgPushRe = /\bqualityGates\.push\s*\(\s*\[\s*[A-Za-z0-9_$]+\s*,\s*(['"])([A-Za-z0-9_:-]+)\1/g;
+  while ((m = qgPushRe.exec(stripped)) !== null) {
+    if (isOffsetInRanges(m.index, nonCodeRanges)) continue;
+    emitted.add(m[2]);
+  }
+
+  // 4) 安全围栏命中的 rule: 'safety_fence_*'（经 hit.rule 传入 appendEvent）
+  if (relPath === 'src/modules/quota-guard/safety-fence.mjs') {
+    const sfRe = /\brule\s*:\s*(['"])(safety_fence_[A-Za-z0-9_]+)\1/g;
+    while ((m = sfRe.exec(stripped)) !== null) {
+      if (isOffsetInRanges(m.index, nonCodeRanges)) continue;
+      emitted.add(m[2]);
+    }
+  }
+
+  return emitted;
+}
+
+test('规则目录契约 A：quota-guard/*.mjs 全部实际发出的阻断型规则均已登记且 blocking === true', () => {
+  const guardDir = join(REPO_ROOT, 'src', 'modules', 'quota-guard');
+  const guardFiles = readdirSync(guardDir).filter((name) => name.endsWith('.mjs')).sort();
+  assert.ok(guardFiles.length > 0, 'src/modules/quota-guard 目录不能为空');
+
+  const discovered = new Map();
+  for (const name of guardFiles) {
+    const relPath = `src/modules/quota-guard/${name}`;
+    const raw = readFileSync(join(guardDir, name), 'utf8');
+    for (const ruleId of extractEmittedBlockingRules(relPath, raw)) {
+      if (!discovered.has(ruleId)) discovered.set(ruleId, []);
+      discovered.get(ruleId).push(relPath);
+    }
+  }
+
+  assert.ok(
+    discovered.size >= 25,
+    `提取到的阻断型规则数量异常偏低（${discovered.size}），请核查扫描正则是否失效`
+  );
+  assert.ok(discovered.has('cold_start_model_switch'), '规则目录契约 A 必须识别 pre-invocation 三元表达式中的 cold_start_model_switch');
+  assert.ok(discovered.has('cold_start_idle_terminate'), '规则目录契约 A 必须识别 pre-invocation 三元表达式中的 cold_start_idle_terminate');
+
+  for (const [ruleId, sources] of discovered.entries()) {
+    const meta = getGuardRuleMeta(ruleId);
+    assert.ok(
+      meta,
+      `quota-guard 阻断规则未在 src/core/guard-rule-catalog.mjs 登记：${ruleId}（来源：${sources.join(', ')}）`
+    );
+    assert.equal(
+      meta.blocking,
+      true,
+      `quota-guard 阻断规则 ${ruleId} 在目录中必须标注 blocking: true（来源：${sources.join(', ')}）`
+    );
+  }
+});
+
+test('规则目录契约 B：阻断规则事前告知锚点真实存在，非 CLI 非 runtimeOnly 严禁裸奔，CLI 缺口必显式登记', () => {
+  const blockingRules = listBlockingGuardRules();
+  assert.ok(blockingRules.length >= 25, `GUARD_RULE_CATALOG 阻断规则数量异常：${blockingRules.length}`);
+  assert.ok(GUARD_RULE_CATALOG.length >= blockingRules.length);
+
+  const textCache = new Map();
+  const readRepoText = (relPath) => {
+    if (!textCache.has(relPath)) {
+      const absPath = join(REPO_ROOT, ...relPath.split('/'));
+      assert.equal(existsSync(absPath), true, `toldIn 文件不存在：${relPath}`);
+      textCache.set(relPath, readFileSync(absPath, 'utf8'));
+    }
+    return textCache.get(relPath);
+  };
+
+  for (const rule of blockingRules) {
+    const hasToldIn = Array.isArray(rule.toldIn) && rule.toldIn.length > 0;
+    const hasToldAnchors = Array.isArray(rule.toldAnchors) && rule.toldAnchors.length > 0;
+    const isRuntimeOnly = Boolean(rule.runtimeOnly?.reason);
+    const hasGap = Boolean(typeof rule.missingToldGap === 'string' && rule.missingToldGap.trim());
+
+    if (!isRuntimeOnly && (hasToldIn || hasToldAnchors)) {
+      assert.equal(
+        hasToldIn && hasToldAnchors,
+        true,
+        `阻断规则 ${rule.id} 的 toldIn 与 toldAnchors 必须成对非空`
+      );
+    }
+
+    if (hasToldIn || hasToldAnchors) {
+      assert.equal(
+        hasToldIn && hasToldAnchors,
+        true,
+        `阻断规则 ${rule.id} 的 toldIn 与 toldAnchors 必须同时提供`
+      );
+      const texts = rule.toldIn.map((rel) => ({ rel, text: readRepoText(rel) }));
+      for (const anchor of rule.toldAnchors) {
+        assert.equal(
+          texts.some(({ text }) => text.includes(anchor)),
+          true,
+          `阻断规则 ${rule.id} 的 toldAnchor 未在任何 toldIn（${rule.toldIn.join(', ')}）文件中命中：${anchor}`
+        );
+      }
+    }
+
+    if (rule.surface !== 'CLI' && !isRuntimeOnly) {
+      assert.equal(
+        hasToldIn && hasToldAnchors,
+        true,
+        `非 CLI 非 runtimeOnly 阻断规则 ${rule.id}（surface=${rule.surface}）必须提供非空 toldIn 与 toldAnchors`
+      );
+    }
+
+    if (rule.surface === 'CLI' && !(hasToldIn && hasToldAnchors)) {
+      assert.equal(
+        hasGap,
+        true,
+        `CLI 阻断规则 ${rule.id} 暂缺 toldIn/toldAnchors 时必须显式声明非空 missingToldGap`
+      );
+    }
+  }
+});
+
+test('规则目录契约 C：dispatch.mjs 闭包严禁 codegraph-query 与演进写库，node:sqlite 严格冻结在存量 5 模块白名单且融合模块零引用', () => {
+  const entryAbs = join(REPO_ROOT, 'src', 'hooks', 'dispatch.mjs');
+  assert.equal(existsSync(entryAbs), true, 'src/hooks/dispatch.mjs 必须存在');
+
+  // 冻结存量基线：仅为既有宿主库/额度/脱敏/工程统计只读底座，严禁任何新增模块导入 node:sqlite 进入 Hook 闭包
+  const FROZEN_HOOK_SQLITE_ALLOWLIST = new Set([
+    'src/core/antigravity-db.mjs',
+    'src/core/quota-store.mjs',
+    'src/core/secret-scan.mjs',
+    'src/core/backup-integrity.mjs',
+    'src/core/engineering-metrics.mjs'
+  ]);
+  const forbiddenModuleRe = /(?:^|\/)(?:codegraph-query|evolution-db|evolution-db-location|evolution-store|evolution-engine|friction-collector|repo-memory-sync|external-sources)(?:\.mjs|\/|$)/i;
+
+  const visited = new Set();
+  const sqliteImporters = new Set();
+  const queue = [entryAbs];
+
+  while (queue.length > 0) {
+    const currentAbs = queue.shift();
+    if (visited.has(currentAbs)) continue;
+    visited.add(currentAbs);
+
+    const relPath = relative(REPO_ROOT, currentAbs).replace(/\\/g, '/');
+    assert.equal(
+      forbiddenModuleRe.test(relPath),
+      false,
+      `${relPath} 违反 Hook 红线：严禁出现在 src/hooks/dispatch.mjs 静/动态导入闭包中`
+    );
+
+    const raw = readFileSync(currentAbs, 'utf8');
+    const { stripped, nonCodeRanges, stringLiterals } = analyzeJsSource(raw);
+    const refsSqlite = stripped.includes('node:sqlite') || stringLiterals.some((lit) => lit.includes('node:sqlite'));
+    if (refsSqlite) {
+      sqliteImporters.add(relPath);
+      assert.equal(
+        FROZEN_HOOK_SQLITE_ALLOWLIST.has(relPath),
+        true,
+        `${relPath} 违反 Hook 红线：新增模块引用 node:sqlite 进入 src/hooks/dispatch.mjs 闭包（不在存量 5 模块冻结白名单内）`
+      );
+    }
+
+    const specs = extractModuleSpecifiers(stripped, nonCodeRanges);
+    for (const spec of specs) {
+      const cleanSpec = spec.split(/[?#]/)[0].replace(/\\/g, '/');
+      assert.equal(
+        forbiddenModuleRe.test(cleanSpec),
+        false,
+        `${relPath} 违反 Hook 红线：严禁静/动态导入 ${spec}`
+      );
+      if (cleanSpec.includes('node:sqlite')) {
+        sqliteImporters.add(relPath);
+        assert.equal(
+          FROZEN_HOOK_SQLITE_ALLOWLIST.has(relPath),
+          true,
+          `${relPath} 违反 Hook 红线：新增模块导入 ${spec} 进入 src/hooks/dispatch.mjs 闭包`
+        );
+      }
+      if (cleanSpec.startsWith('.')) {
+        const targetAbs = resolveRelativeModulePath(currentAbs, cleanSpec);
+        if (targetAbs && !visited.has(targetAbs)) {
+          queue.push(targetAbs);
+        }
+      }
+    }
+  }
+
+  const visitedRels = new Set([...visited].map((abs) => relative(REPO_ROOT, abs).replace(/\\/g, '/')));
+  assert.ok(visitedRels.size > 5, `dispatch.mjs 导入闭包节点过少（${visitedRels.size}），请检查解析逻辑`);
+  assert.equal(visitedRels.has('src/core/codegraph-query.mjs'), false);
+  for (const rel of sqliteImporters) {
+    assert.equal(FROZEN_HOOK_SQLITE_ALLOWLIST.has(rel), true, `未登记的 node:sqlite 闭包模块：${rel}`);
+  }
+  assert.ok(sqliteImporters.size > 0, '预期命中存量冻结 node:sqlite 基线模块（若已全部剥离请同步清空 FROZEN_HOOK_SQLITE_ALLOWLIST）');
+
+  // 显式核查全部 quota-guard/*.mjs 与融合非查询核心模块自身零 node:sqlite、零 codegraph-query.mjs
+  const guardDir = join(REPO_ROOT, 'src', 'modules', 'quota-guard');
+  const guardRels = readdirSync(guardDir).filter((name) => name.endsWith('.mjs')).map((name) => `src/modules/quota-guard/${name}`);
+  const fusionNonQueryRels = [
+    'src/core/guard-rule-catalog.mjs',
+    'src/core/repair-convergence.mjs',
+    'src/core/test-receipts.mjs',
+    'src/core/engineering-review.mjs',
+    'src/core/blueprint-evidence.mjs'
+  ];
+  for (const relPath of [...guardRels, ...fusionNonQueryRels]) {
+    const absPath = join(REPO_ROOT, ...relPath.split('/'));
+    assert.equal(existsSync(absPath), true, `受检模块不存在：${relPath}`);
+    const raw = readFileSync(absPath, 'utf8');
+    const { stripped, nonCodeRanges, stringLiterals } = analyzeJsSource(raw);
+    assert.equal(
+      stripped.includes('node:sqlite') || stringLiterals.some((lit) => lit.includes('node:sqlite')),
+      false,
+      `${relPath} 严禁引用 node:sqlite`
+    );
+    assert.equal(
+      stripped.includes('codegraph-query.mjs') || stringLiterals.some((lit) => lit.includes('codegraph-query.mjs')),
+      false,
+      `${relPath} 严禁引用 codegraph-query.mjs`
+    );
+    const specs = extractModuleSpecifiers(stripped, nonCodeRanges);
+    for (const spec of specs) {
+      assert.equal(spec.includes('node:sqlite'), false, `${relPath} 严禁导入 ${spec}`);
+      assert.equal(/codegraph-query(?:\.mjs)?$/i.test(spec.split(/[?#]/)[0]), false, `${relPath} 严禁导入 ${spec}`);
+    }
+  }
 });

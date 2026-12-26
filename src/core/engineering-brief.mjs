@@ -7,12 +7,117 @@ import {
   requiresMigration,
   sliceRequiresReview
 } from './blueprint-graph.mjs';
+import {
+  buildRepairDigest,
+  formatRepairDigestLines,
+  normalizeRepairObservation,
+  REPAIR_CAUSATION_NOTICE
+} from './repair-convergence.mjs';
+import { getStateKey } from './state.mjs';
 
 export const DEFAULT_MAX_REPAIR_ROUNDS = 3;
 export const DEFAULT_HARD_REPAIR_ROUNDS = 5;
 export const DEFAULT_TOTAL_REPAIR_HARD_LIMIT = 8;
 export const DEFAULT_PHASE_REVIEW_EXTRA_REPAIR_ROUNDS = 3;
 export const DEFAULT_PHASE_REVIEW_HARD_REPAIR_ROUNDS = DEFAULT_PHASE_REVIEW_EXTRA_REPAIR_ROUNDS;
+export const MAX_REPAIR_AUDIT_ENTRIES_PER_SLICE = 30;
+
+export function blueprintRepairAuditKey(blueprintId, sliceId) {
+  const bpId = String(blueprintId || '').trim();
+  const sid = String(sliceId || '').trim();
+  if (!bpId || !sid) return '';
+  return `blueprintRepairAudit::${bpId}::${sid}`;
+}
+
+/**
+ * 读取蓝图各切片在私密 dataDir 中的防篡改返修审计账本（契约 stall-handoff-v1）。
+ * Fail-Open：输入缺失、蓝图无 ID 或存储不可读时返回 {}。
+ */
+export function readBlueprintRepairAudits(bp, { dataDir, now = Date.now() } = {}) {
+  try {
+    if (!bp || typeof bp !== 'object' || !bp.id) return {};
+    const sliceIds = new Set();
+    for (const phase of (Array.isArray(bp.phases) ? bp.phases : [])) {
+      for (const wave of (Array.isArray(phase?.stages?.build?.waves) ? phase.stages.build.waves : [])) {
+        for (const slice of (Array.isArray(wave?.slices) ? wave.slices : [])) {
+          if (slice && typeof slice.id === 'string' && slice.id.trim()) {
+            sliceIds.add(slice.id.trim());
+          }
+        }
+      }
+    }
+    for (const att of (Array.isArray(bp.runtime?.attempts) ? bp.runtime.attempts : [])) {
+      if (att && typeof att.sliceId === 'string' && att.sliceId.trim()) {
+        sliceIds.add(att.sliceId.trim());
+      }
+    }
+    if (bp.runtime?.sliceEvidence && typeof bp.runtime.sliceEvidence === 'object') {
+      for (const sid of Object.keys(bp.runtime.sliceEvidence)) {
+        if (sid && sid.trim()) sliceIds.add(sid.trim());
+      }
+    }
+
+    const auditsBySlice = {};
+    for (const sliceId of sliceIds) {
+      const key = blueprintRepairAuditKey(bp.id, sliceId);
+      if (!key) continue;
+      const stored = getStateKey(key, { dataDir, now });
+      const rawEntries = Array.isArray(stored?.entries) ? stored.entries : [];
+      if (rawEntries.length === 0) continue;
+      const cleanEntries = rawEntries
+        .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
+        .slice(-MAX_REPAIR_AUDIT_ENTRIES_PER_SLICE)
+        .map((entry) => {
+          const norm = normalizeRepairObservation(entry);
+          return {
+            attemptId: typeof entry.attemptId === 'string' ? entry.attemptId.trim() : '',
+            sliceId: typeof entry.sliceId === 'string' && entry.sliceId.trim() ? entry.sliceId.trim() : sliceId,
+            memberName: typeof entry.memberName === 'string' ? entry.memberName.trim().slice(0, 64) : '',
+            ...(typeof entry.status === 'string' && entry.status.trim() ? { status: entry.status.trim() } : {}),
+            ...norm
+          };
+        });
+      if (cleanEntries.length > 0) {
+        auditsBySlice[sliceId] = cleanEntries;
+      }
+    }
+    return auditsBySlice;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * 单源聚合蓝图返修排障摘要（契约 stall-handoff-v1：封装 readBlueprintRepairAudits + buildRepairDigest）。
+ * Fail-Open：异常时返回空切片列表并保留因果声明。
+ */
+export function getBlueprintRepairDigest(bp, {
+  dataDir,
+  now = Date.now(),
+  privateAuditsBySlice = null,
+  maxSlices,
+  maxEntriesPerSlice
+} = {}) {
+  try {
+    if (!bp || typeof bp !== 'object') {
+      return buildRepairDigest(null, { maxSlices, maxEntriesPerSlice });
+    }
+    const audits = privateAuditsBySlice && typeof privateAuditsBySlice === 'object' && !Array.isArray(privateAuditsBySlice)
+      ? privateAuditsBySlice
+      : readBlueprintRepairAudits(bp, { dataDir, now });
+    return buildRepairDigest(bp, {
+      privateAuditsBySlice: audits,
+      ...(maxSlices !== undefined ? { maxSlices } : {}),
+      ...(maxEntriesPerSlice !== undefined ? { maxEntriesPerSlice } : {})
+    });
+  } catch {
+    return {
+      slices: [],
+      truncatedCount: 0,
+      causationNotice: REPAIR_CAUSATION_NOTICE
+    };
+  }
+}
 
 /**
  * 统一计算切片软/硬返修上限（二维独立硬熔断）：
@@ -35,7 +140,9 @@ export function resolveSliceRepairLimits(phase, slice, sliceAttempts = [], {
     ? Math.max(softLimit + 1, phase.stages.review.hardRepairRounds)
     : Math.max(DEFAULT_HARD_REPAIR_ROUNDS, softLimit + 2);
   const baseTotalHardLimit = Math.max(DEFAULT_TOTAL_REPAIR_HARD_LIMIT, baseHardReviewLimit + 3);
-  const hasPrivatePhaseReview = Array.isArray(privateEntries) && privateEntries.some(e => e && e.repairStage === 'phase_review');
+  const hasPrivatePhaseReview = Array.isArray(privateEntries) && privateEntries.some(
+    e => e && e.repairStage === 'phase_review' && String(e.status || '').trim().toLowerCase() !== 'aborted'
+  );
   const hasAttemptPhaseReview = Array.isArray(sliceAttempts) && sliceAttempts.some(a => a && a.repairStage === 'phase_review' && a.status !== 'aborted');
   // 当调用方提供私密 dataDir 真源 verifiedPhaseReview（布尔值）时严格防篡改：不信任工作区 JSON 单方伪造的 review.status 或 attempts[].repairStage；
   // 仅纯只读展示层（verifiedPhaseReview === null）回落至 phase.checkpoint.digest + attempts[].repairStage。
@@ -131,11 +238,29 @@ export function formatReadingIndex(full, scoped) {
 }
 
 // 首屏只给可行动的差异，完整缺口、原始要求和命令仍由蓝图、执行板与 CLI 持有。
-export function recoveryBrief(bp, schedule, pack, phaseId, extraFiles) {
+export function recoveryBrief(bp, schedule, pack, phaseId, extraFiles, opts = {}) {
+  const options = opts && typeof opts === 'object' ? opts : {};
   const lines = [`【可恢复工作集】编排 ${bp.orchestration || 'subagent'} · 评审 ${getBlueprintReviewScope(bp)} · 审批 ${bp.approvalHash || '未确认'} · 换脑轮次 ${Number(bp.runtime?.cycle?.cycleCount || 0) + 1} · 主规划不得直写业务代码`];
-  if (bp.nonGoals?.length) lines.push(`禁止越界：${bp.nonGoals.join('；')}`);
-  return [...lines, ...formatRecovery(pack, schedule.report.lines, schedule.accepted.map(s => s.id)),
-    ...readingBrief(bp, schedule, phaseId, extraFiles)];
+  if (options.includeNonGoals !== false && bp.nonGoals?.length) {
+    lines.push(`禁止越界：${bp.nonGoals.join('；')}`);
+  }
+  const repairLines = options.includeRepairDigest === false
+    ? []
+    : (Array.isArray(pack?.repairDigestLines)
+        ? pack.repairDigestLines
+        : formatRepairDigestLines(
+            pack?.repairDigest || getBlueprintRepairDigest(bp, {
+              dataDir: options.dataDir,
+              now: options.now,
+              privateAuditsBySlice: options.privateAuditsBySlice
+            })
+          ));
+  return [
+    ...lines,
+    ...formatRecovery(pack, schedule.report.lines, schedule.accepted.map(s => s.id)),
+    ...readingBrief(bp, schedule, phaseId, extraFiles),
+    ...repairLines
+  ];
 }
 
 export function formatRecovery(pack, reportLines, accepted) {

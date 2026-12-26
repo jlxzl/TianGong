@@ -16,7 +16,7 @@
 
 import { liveSchedule } from '../core/engineering-runtime.mjs';
 import { readEngineeringMetrics } from '../core/engineering-metrics.mjs';
-import { getBlueprintReviewScope, sliceRequiresReview } from '../core/blueprint-graph.mjs';
+import { getBlueprintReviewScope, isFinalReviewPhase, sliceRequiresReview } from '../core/blueprint-graph.mjs';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -25,7 +25,18 @@ import { redactCredentialText, redactCredentialsDeep } from '../core/privacy-red
 import { decodeUtf8Text } from '../core/text-file-encoding.mjs';
 import { verificationDiagnostic } from '../core/verification-diagnostic.mjs';
 import { REVIEW_GUIDANCE } from '../core/engineering-review.mjs';
-import { checkBlueprintDelivery, checkSliceDelivery } from '../core/blueprint-evidence.mjs';
+import {
+  checkBlueprintDelivery,
+  checkSliceDelivery,
+  readIncrementalReview,
+  sliceEvidenceKey
+} from '../core/blueprint-evidence.mjs';
+import {
+  detectCrossSliceImplicitCoupling,
+  queryCodegraphDependencies
+} from '../core/codegraph-query.mjs';
+import { formatRepairDigestLines } from '../core/repair-convergence.mjs';
+import { getStateKey } from '../core/state.mjs';
 import {
   acknowledgeSliceWrites,
   advanceBlueprintStage, computeBlueprintHash, findBlueprintSlice, matchPathToScopes,
@@ -36,6 +47,7 @@ import {
   confirmBlueprintAttempt,
   getActiveBlueprintPhase,
   getActiveBlueprintPhases,
+  getBlueprintRepairDigest,
   getBlueprintSchedule,
   getIncompleteBlueprintGates,
   grantSliceRepair,
@@ -366,6 +378,236 @@ async function readBlueprintInputFromFlags(flags) {
   return parsed;
 }
 
+function collectScopeLiteralPaths(scopes) {
+  const out = [];
+  for (const raw of (Array.isArray(scopes) ? scopes : [])) {
+    const s = String(raw || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+    if (!s || s === '.' || /[*?[{]/.test(s)) continue;
+    const base = s.slice(s.lastIndexOf('/') + 1);
+    if (/\.[a-z0-9_-]+$/i.test(base) && !base.startsWith('.')) {
+      out.push(s);
+    }
+  }
+  return out;
+}
+
+function normalizeGraphFileKey(rawPath) {
+  const norm = String(rawPath || '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+function hasDirOrGlobScope(scopes) {
+  for (const raw of (Array.isArray(scopes) ? scopes : [])) {
+    const s = String(raw || '').trim().replace(/\\/g, '/');
+    if (!s) continue;
+    if (/[*?[{]/.test(s) || /\/+$/.test(s) || s === '.') return true;
+    const clean = s.replace(/^\.\//, '');
+    const base = clean.slice(clean.lastIndexOf('/') + 1);
+    const hasExt = /\.[a-z0-9_-]+$/i.test(base) && !base.startsWith('.');
+    if (!hasExt) return true;
+  }
+  return false;
+}
+
+function hasIndexedStaleFiles(depGraph, focusFiles = null) {
+  if (!depGraph || !Array.isArray(depGraph.staleFiles) || depGraph.staleFiles.length === 0) return false;
+  const indexedSet = new Set(
+    (Array.isArray(depGraph.indexedFiles) ? depGraph.indexedFiles : []).map(normalizeGraphFileKey).filter(Boolean)
+  );
+  if (indexedSet.size === 0) return false;
+  const rawFocusSet = Array.isArray(focusFiles) && focusFiles.length > 0
+    ? new Set(focusFiles.map(normalizeGraphFileKey).filter(Boolean))
+    : null;
+  const focusSet = rawFocusSet && rawFocusSet.size > 0 ? rawFocusSet : null;
+  return depGraph.staleFiles.some((f) => {
+    const key = normalizeGraphFileKey(f);
+    return indexedSet.has(key) && (!focusSet || focusSet.has(key));
+  });
+}
+
+function collectBlueprintTargetFiles(bp, { dataDir, slice = null, phase = null, slices = null } = {}) {
+  const files = new Set();
+  const inputFiles = new Set();
+  const fallbackScopesSet = new Set();
+  const addList = (arr, targetSet = files) => {
+    if (!Array.isArray(arr)) return 0;
+    let count = 0;
+    for (const item of arr) {
+      if (typeof item === 'string' && item.trim()) {
+        targetSet.add(item.trim().replace(/\\/g, '/'));
+        count += 1;
+      }
+    }
+    return count;
+  };
+  const targetPhases = slice || Array.isArray(slices)
+    ? []
+    : phase
+      ? [phase]
+      : (Array.isArray(bp?.phases) ? bp.phases : []);
+  const targetSlices = slice
+    ? [slice]
+    : Array.isArray(slices)
+      ? slices
+      : targetPhases.flatMap((p) => (p?.stages?.build?.waves || []).flatMap((w) => w.slices || []));
+
+  for (const s of targetSlices) {
+    if (!s) continue;
+    let slicePrivateFileCount = 0;
+    if (bp?.id && s.id) {
+      try {
+        const stored = getStateKey(sliceEvidenceKey(bp, s), { dataDir });
+        slicePrivateFileCount += addList(stored?.checkpointScopedFiles);
+        if (stored?.checkpointReviewVersions && typeof stored.checkpointReviewVersions === 'object') {
+          slicePrivateFileCount += addList(Object.keys(stored.checkpointReviewVersions));
+        }
+        if (stored?.scopedVersions && typeof stored.scopedVersions === 'object') {
+          slicePrivateFileCount += addList(Object.keys(stored.scopedVersions));
+        }
+        if (Array.isArray(stored?.inReviewLedger)) {
+          for (const entry of stored.inReviewLedger) {
+            slicePrivateFileCount += addList(entry?.fileNames);
+            slicePrivateFileCount += addList(entry?.prevScopedFiles);
+          }
+        }
+        if (Array.isArray(stored?.previousReview?.scopedFiles)) {
+          slicePrivateFileCount += addList(stored.previousReview.scopedFiles);
+        }
+      } catch {
+        // Fail-Open：单切片缓存不可读不影响其余文件收集
+      }
+    }
+    // 仅当切片尚未落盘任何私有快照文件时，才回退使用其声明的 writeScopes；
+    // 已拥有权威私有快照文件的切片严禁再展开宽目录/Glob writeScopes，避免挤爆 CodeGraph 扇出预算。
+    if (slicePrivateFileCount === 0) {
+      addList(s.writeScopes, fallbackScopesSet);
+    }
+    addList(collectScopeLiteralPaths(s.writeScopes), files);
+    addList(collectScopeLiteralPaths(s.inputs), inputFiles);
+  }
+
+  // 阶段级调用：仅将对应阶段 freeze.sharedFiles 中尚未出现在已收集文件里的声明项纳入 fallbackScopes
+  if (!slice && !Array.isArray(slices) && targetPhases.length > 0) {
+    const fileKeySet = new Set([...files].map(normalizeGraphFileKey).filter(Boolean));
+    for (const p of targetPhases) {
+      const shared = Array.isArray(p?.stages?.freeze?.sharedFiles) ? p.stages.freeze.sharedFiles : [];
+      for (const raw of shared) {
+        if (typeof raw !== 'string' || !raw.trim()) continue;
+        const clean = raw.trim().replace(/\\/g, '/');
+        if (!fileKeySet.has(normalizeGraphFileKey(clean))) {
+          fallbackScopesSet.add(clean);
+        }
+      }
+    }
+  }
+
+  return {
+    targetFiles: [...files],
+    inputFiles: [...inputFiles],
+    fallbackScopes: [...fallbackScopesSet]
+  };
+}
+
+export function buildCliDepGraph(
+  workspaceRoot,
+  bp,
+  targetFiles = [],
+  { maxHops = 2, scopesFallback = null, inputCandidates = null } = {}
+) {
+  try {
+    const wsRoot = String(workspaceRoot || bp?.workspaceRoot || '').trim();
+    if (!wsRoot) return null;
+    const probe = queryCodegraphDependencies(wsRoot, [], { maxHops: 1 });
+    if (!probe?.available) return null;
+
+    const indexedList = Array.isArray(probe.indexedFiles) ? probe.indexedFiles : [];
+    const indexedKeySet = new Set(indexedList.map(normalizeGraphFileKey).filter(Boolean));
+
+    const merged = new Set();
+    for (const f of (Array.isArray(targetFiles) ? targetFiles : [])) {
+      if (typeof f === 'string' && f.trim()) {
+        merged.add(f.trim().replace(/\\/g, '/'));
+      }
+    }
+    // 仅将已命中 CodeGraph 索引的输入文件纳入查询集，绝不混入未索引非代码文档
+    for (const inp of (Array.isArray(inputCandidates) ? inputCandidates : [])) {
+      if (typeof inp !== 'string' || !inp.trim()) continue;
+      const clean = inp.trim().replace(/\\/g, '/');
+      if (indexedKeySet.has(normalizeGraphFileKey(clean))) {
+        merged.add(clean);
+      }
+    }
+
+    const scopes = Array.isArray(scopesFallback) && scopesFallback.length > 0 ? scopesFallback : null;
+    if (scopes && indexedList.length > 0) {
+      for (const lit of collectScopeLiteralPaths(scopes)) {
+        if (indexedKeySet.has(normalizeGraphFileKey(lit))) {
+          merged.add(lit);
+        }
+      }
+      if (merged.size === 0 || hasDirOrGlobScope(scopes)) {
+        for (const idxFile of indexedList) {
+          if (merged.size >= 400) break;
+          if (matchPathToScopes(idxFile, scopes)) {
+            merged.add(idxFile);
+          }
+        }
+      }
+    }
+
+    if (merged.size === 0) return probe;
+    const depGraph = queryCodegraphDependencies(wsRoot, [...merged], { maxHops });
+    return depGraph?.available ? depGraph : null;
+  } catch {
+    return null;
+  }
+}
+
+function collectCrossSliceCouplingWarnings(workspaceRoot, bp) {
+  try {
+    const wsRoot = String(workspaceRoot || bp?.workspaceRoot || '').trim();
+    if (!wsRoot || !bp || typeof bp !== 'object' || !Array.isArray(bp.phases)) {
+      return { items: [], messages: [] };
+    }
+    const probe = queryCodegraphDependencies(wsRoot, [], { maxHops: 1 });
+    if (!probe?.available) {
+      return { items: [], messages: [] };
+    }
+
+    const allSlices = bp.phases.flatMap((p) => (p.stages?.build?.waves || []).flatMap((w) => w.slices || []));
+    if (allSlices.length < 2) {
+      return { items: [], messages: [] };
+    }
+
+    const allScopes = allSlices.flatMap((s) => (Array.isArray(s?.writeScopes) ? s.writeScopes : []));
+    if (allScopes.length === 0) {
+      return { items: [], messages: [] };
+    }
+
+    const targetFiles = new Set(collectScopeLiteralPaths(allScopes));
+    for (const idxFile of (Array.isArray(probe.indexedFiles) ? probe.indexedFiles : [])) {
+      if (matchPathToScopes(idxFile, allScopes)) {
+        targetFiles.add(idxFile);
+        if (targetFiles.size >= 500) break;
+      }
+    }
+    if (targetFiles.size === 0) {
+      return { items: [], messages: [] };
+    }
+
+    const depGraph = queryCodegraphDependencies(wsRoot, [...targetFiles], { maxHops: 2 });
+    if (!depGraph?.available) {
+      return { items: [], messages: [] };
+    }
+
+    const items = detectCrossSliceImplicitCoupling(bp, depGraph);
+    const messages = items.map((item) => `[CodeGraph 隐式耦合预警] ${item.message}（${item.suggestion}）`);
+    return { items, messages };
+  } catch {
+    return { items: [], messages: [] };
+  }
+}
+
 export async function runBlueprintCli(argv = process.argv.slice(2)) {
   const { command, flags, parseError } = parseCliArgs(argv);
   if (flags.help || !command || command === 'help') {
@@ -446,10 +688,17 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       const exitCode = res.ok
         ? CLI_EXIT_CODES.OK
         : (decisionCodes.has(res.code) ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.ERROR);
+      const stallLines = !res.ok && res.code === 'REPAIR_CIRCUIT_BREAKER' && res.stall
+        ? [
+            `  停滞原因码：${res.stall.reasonCode || 'unknown'}${res.stall.trend ? ` | 趋势：${res.stall.trend}` : ''}${Number.isFinite(res.stall.streak) ? `（连续 ${res.stall.streak} 轮）` : ''}`,
+            ...(res.stall.message ? [`  停滞诊断：${res.stall.message}`] : [])
+          ]
+        : [];
       const textLines = res.ok
         ? [`已向 ${flags.member || flags.owner} 授予切片 ${res.sliceId} 受控修复权（${res.attemptId}，类型=${res.repairKind || 'review'}）`]
         : [
             `! ${res.message || res.code}`,
+            ...stallLines,
             ...(res.extendPrompt ? [`  追加轮次口令（根会话用户输入）：${res.extendPrompt}`] : []),
             ...(res.convergePrompt ? [`  收敛放行口令（根会话用户输入）：${res.convergePrompt}`] : []),
             ...(res.acknowledgePrompt ? [`  归属签认口令（根会话用户输入）：${res.acknowledgePrompt}`] : [])
@@ -457,7 +706,12 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       return emitBlueprintOutput({ command, ...res }, exitCode, {
         compact,
         textLines,
-        doneFields: { attemptId: res.attemptId || '', sliceId: res.sliceId || '', code: res.code || '' }
+        doneFields: {
+          attemptId: res.attemptId || '',
+          sliceId: res.sliceId || '',
+          code: res.code || '',
+          ...(res.stall?.reasonCode ? { stallReason: res.stall.reasonCode } : {})
+        }
       });
     }
     if (command === 'acknowledge-writes') {
@@ -621,7 +875,16 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         dataDir,
         appDataDir
       });
+      const hasExplicitWorkspace = typeof flags.workspace === 'string' && Boolean(flags.workspace.trim());
       const criteria = res.blueprint?.acceptanceCriteria || [];
+      const couplingRoot = hasExplicitWorkspace ? workspaceRoot : (res.blueprint?.workspaceRoot || workspaceRoot);
+      const coupling = res.blueprint
+        ? collectCrossSliceCouplingWarnings(couplingRoot, res.blueprint)
+        : { items: [], messages: [] };
+      const mergedValidation = res.validation && coupling.messages.length > 0
+        ? { ...res.validation, warnings: [...(res.validation.warnings || []), ...coupling.messages] }
+        : res.validation;
+      const mergedWarnings = [...(mergedValidation?.warnings || [])];
       const exitCode = !res.ok
         ? CLI_EXIT_CODES.ERROR
         : (res.status === 'needs_confirmation' ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.OK);
@@ -635,23 +898,29 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         for (const r of (res.validation?.confirmationReasons || res.confirmationReasons || [])) {
           textLines.push(`- ${r}`);
         }
+        for (const w of coupling.messages) textLines.push(`[预警] ${w}`);
         appendAcceptanceCriteriaTextLines(textLines, criteria);
       } else {
         textLines.push(`蓝图初始化就绪：${res.blueprint?.projectTitle || ''}（${res.blueprint?.kind || 'engineering'}）`);
+        for (const w of coupling.messages) textLines.push(`[预警] ${w}`);
         appendAcceptanceCriteriaTextLines(textLines, criteria);
       }
       return emitBlueprintOutput({
         command: 'init',
         acceptanceCriteria: criteria,
         acceptanceCriteriaCount: criteria.length,
-        ...res
+        ...res,
+        ...(mergedValidation ? { validation: mergedValidation } : {}),
+        ...(mergedWarnings.length > 0 ? { warnings: mergedWarnings } : {}),
+        ...(coupling.items.length > 0 ? { implicitCouplingWarnings: coupling.items } : {})
       }, exitCode, {
         compact,
         textLines,
         doneFields: {
           status: res.status || '',
           code: res.code || '',
-          acceptanceCriteriaCount: criteria.length
+          acceptanceCriteriaCount: criteria.length,
+          ...(coupling.items.length > 0 ? { couplingWarnings: coupling.items.length } : {})
         }
       });
     }
@@ -664,9 +933,18 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         const resolved = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir });
         targetObj = readBlueprint(resolved);
       }
+      const hasExplicitWorkspace = typeof flags.workspace === 'string' && Boolean(flags.workspace.trim());
       const sanitized = sanitizeBlueprint(targetObj);
       const criteria = sanitized?.acceptanceCriteria || [];
       const validation = validateBlueprint(targetObj);
+      const couplingRoot = hasExplicitWorkspace ? workspaceRoot : (sanitized?.workspaceRoot || workspaceRoot);
+      const coupling = sanitized
+        ? collectCrossSliceCouplingWarnings(couplingRoot, sanitized)
+        : { items: [], messages: [] };
+      const mergedValidation = coupling.messages.length > 0
+        ? { ...validation, warnings: [...(validation.warnings || []), ...coupling.messages] }
+        : validation;
+      const mergedWarnings = [...(mergedValidation.warnings || [])];
       const exitCode = !validation.ok
         ? CLI_EXIT_CODES.ERROR
         : (validation.needsConfirmation ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.OK);
@@ -679,6 +957,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       } else {
         textLines.push('蓝图确定性体检通过（无错误、无需阻塞确认）。');
       }
+      for (const w of coupling.messages) textLines.push(`[预警] ${w}`);
       const planning = validation.ok && sanitized?.kind === 'engineering' && sanitized.version === 3
         ? getBlueprintSchedule({ ...sanitized, status: 'draft' }).suggestions : [];
       for (const s of planning) textLines.push('计划建议（未批准）：' + s.summary);
@@ -689,14 +968,17 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         command: 'validate',
         acceptanceCriteria: criteria,
         acceptanceCriteriaCount: criteria.length,
-        validation
+        validation: mergedValidation,
+        ...(mergedWarnings.length > 0 ? { warnings: mergedWarnings } : {}),
+        ...(coupling.items.length > 0 ? { implicitCouplingWarnings: coupling.items } : {})
       }, exitCode, {
         compact,
         textLines,
         doneFields: {
           errors: (validation.errors || []).length,
           needsConfirmation: Boolean(validation.needsConfirmation),
-          acceptanceCriteriaCount: criteria.length
+          acceptanceCriteriaCount: criteria.length,
+          ...(coupling.items.length > 0 ? { couplingWarnings: coupling.items.length } : {})
         }
       });
     }
@@ -734,22 +1016,65 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       const commitHash = typeof flags.commit === 'string' && flags.commit.trim()
         ? flags.commit.trim()
         : (stage.toLowerCase() === 'land' ? tryReadGitHead(workspaceRoot) : '');
+      const sliceIdFlag = typeof flags.slice === 'string' ? flags.slice : '';
+      const phaseIdFlag = typeof flags.phase === 'string' ? flags.phase : '';
+      const statusFlag = typeof flags.status === 'string' ? flags.status : 'completed';
+
+      // Fail-Open 构造 CodeGraph 依赖图，统一透传给 advanceBlueprintStage 单源裁决（含切片 in_review/accepted 与阶段推进）
+      let advanceDepGraph = null;
+      try {
+        const preBpPath = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir });
+        const preBp = preBpPath ? readBlueprint(preBpPath) : null;
+        if (preBp && preBp.version === 3 && preBp.orchestration) {
+          if (sliceIdFlag) {
+            const foundPre = findBlueprintSlice(preBp, sliceIdFlag);
+            if (foundPre?.slice) {
+              const { targetFiles, inputFiles, fallbackScopes } = collectBlueprintTargetFiles(preBp, { dataDir, slice: foundPre.slice });
+              advanceDepGraph = buildCliDepGraph(preBp.workspaceRoot || workspaceRoot, preBp, targetFiles, {
+                scopesFallback: fallbackScopes,
+                inputCandidates: inputFiles
+              });
+            }
+          } else if (['review', 'verify', 'land'].includes(stage.toLowerCase())) {
+            const targetPhase = phaseIdFlag
+              ? (preBp.phases || []).find((p) => p.id === phaseIdFlag)
+              : getActiveBlueprintPhase(preBp);
+            if (targetPhase) {
+              const isFinalAgg = getBlueprintReviewScope(preBp) === 'final_only' && isFinalReviewPhase(preBp, targetPhase) && (preBp.phases || []).length > 1;
+              const { targetFiles, inputFiles, fallbackScopes } = collectBlueprintTargetFiles(preBp, {
+                dataDir,
+                phase: isFinalAgg ? null : targetPhase
+              });
+              advanceDepGraph = buildCliDepGraph(preBp.workspaceRoot || workspaceRoot, preBp, targetFiles, {
+                scopesFallback: fallbackScopes,
+                inputCandidates: inputFiles
+              });
+            }
+          }
+        }
+      } catch {
+        advanceDepGraph = null;
+      }
+
       const res = advanceBlueprintStage({
         workspaceRoot,
         blueprintPath,
         conversationId,
-        phaseId: typeof flags.phase === 'string' ? flags.phase : '',
+        phaseId: phaseIdFlag,
         stage,
-        sliceId: typeof flags.slice === 'string' ? flags.slice : '',
-        status: typeof flags.status === 'string' ? flags.status : 'completed',
+        sliceId: sliceIdFlag,
+        status: statusFlag,
         summary: typeof flags.summary === 'string' ? flags.summary : '',
         evidence: typeof flags.evidence === 'string' ? flags.evidence : '',
         commitHash,
         rounds,
         cleanZero: flags['clean-zero'] === undefined ? undefined : Boolean(flags['clean-zero']),
         dataDir,
-        appDataDir
+        appDataDir,
+        ...(advanceDepGraph ? { depGraph: advanceDepGraph } : {})
       });
+      const resImpactedFiles = Array.isArray(res.codegraphImpactedFiles) ? res.codegraphImpactedFiles : [];
+      const resCouplingSource = typeof res.couplingSource === 'string' ? res.couplingSource : '';
       let exitCode = CLI_EXIT_CODES.OK;
       let outcome = '';
       if (!res.ok) {
@@ -764,13 +1089,20 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       if (!res.ok) {
         if (res.issues?.length) textLines.push(...res.issues.map(issue => `! ${issue}`));
         else textLines.push(`! ${res.message || res.code || '推进阶段失败'}`);
+        if (resCouplingSource && resImpactedFiles.length > 0) {
+          textLines.push(`耦合分析来源：${resCouplingSource}（CodeGraph 波及文件：${resImpactedFiles.join('、')}）`);
+        }
       } else {
         if (res.cycleCheck?.shouldYield) {
           textLines.push(`[自动换脑提醒 · 免截断] 阶段已落地且触达换脑红线：${(res.cycleCheck.reasons || []).join('；')}。请执行 blueprint-cli yield 释放租约并结束本轮，由 Sidecar 自动拉起干净新会话。`);
         }
         textLines.push(`已推进阶段 ${res.phase?.id || ''}（蓝图状态：${res.blueprintStatus || ''}）`);
       }
-      return emitBlueprintOutput({ command: 'advance', ...res }, exitCode, {
+      return emitBlueprintOutput({
+        command: 'advance',
+        ...res,
+        ...(resCouplingSource ? { couplingSource: resCouplingSource } : {})
+      }, exitCode, {
         compact,
         outcome,
         textLines,
@@ -778,7 +1110,9 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
           phase: res.phase?.id || '',
           blueprintStatus: res.blueprintStatus || '',
           shouldYield: res.cycleCheck?.shouldYield,
-          code: res.code || ''
+          code: res.code || '',
+          ...(resCouplingSource ? { couplingSource: resCouplingSource } : {}),
+          ...(resImpactedFiles.length > 0 ? { codegraphImpacted: resImpactedFiles.length } : {})
         }
       });
     }
@@ -825,9 +1159,28 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         if (!found || bp.version !== 3 || !bp.orchestration || bp.approvalHash !== computeBlueprintHash(bp) ||
             !validateBlueprint(bp, { preflight: true }).ok || found.slice.status !== 'in_review' || flags.scope ||
             (flags.phase && flags.phase !== found.phase.id)) throw new CliUsageError('请指定已批准工程中待复核的 --slice，不能与 --scope 混用');
+        const { targetFiles: sliceTargetFiles, inputFiles: sliceInputFiles, fallbackScopes: sliceFallbackScopes } = collectBlueprintTargetFiles(bp, { dataDir, slice: found.slice });
+        const depGraph = buildCliDepGraph(bp.workspaceRoot || workspaceRoot, bp, sliceTargetFiles, {
+          scopesFallback: sliceFallbackScopes,
+          inputCandidates: sliceInputFiles
+        });
         const result = checkSliceDelivery(bp, found.phase, found.slice, 'preflight',
-          { dataDir, appDataDir, now: Date.now(), match: matchPathToScopes });
+          { dataDir, appDataDir, now: Date.now(), match: matchPathToScopes, depGraph });
         const review = result.review;
+        const depGraphHasStale = hasIndexedStaleFiles(depGraph, sliceTargetFiles);
+        const couplingSource = review?.couplingSource ||
+          result.couplingSource ||
+          (depGraphHasStale
+            ? 'regex_fallback'
+            : (depGraph
+                ? (depGraph.available && depGraph.truncated !== true ? 'codegraph' : 'regex_fallback')
+                : ''));
+        const codegraphImpactedFiles = Array.isArray(result.codegraphImpactedFiles) && result.codegraphImpactedFiles.length > 0
+          ? result.codegraphImpactedFiles
+          : (Array.isArray(review?.codegraphImpactedFiles) ? review.codegraphImpactedFiles : []);
+        const couplingLines = couplingSource
+          ? [`耦合分析来源：${couplingSource}${codegraphImpactedFiles.length ? `（CodeGraph 波及文件：${codegraphImpactedFiles.join('、')}）` : ''}`]
+          : [];
         const shardLines = review?.sharded && Array.isArray(review.shards)
           ? [
             `建议分片派审（共 ${review.shards.length} 片，预估 ~${Math.round((review.totalEstTokens || 0) / 1000)}K tokens，并集覆盖 100% 即可签发）：`,
@@ -859,29 +1212,72 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
           ...structuralLines,
           result.summary,
           `当前快照：${review.digest}`,
+          ...couplingLines,
           REVIEW_GUIDANCE,
           ...shardLines,
           ...review.required.map(formatRequiredLine),
           ...(result.reusedFrom ? ['已重放主规划机检，原验收切片：' + result.reusedFrom] : result.verifyCmd ? [`${result.requiresCommandRevision ? '待修订的查询命令（不要重跑）' : '快照后主规划机检'}：${result.verifyCmd}`] : [])
-        ] : [...structuralLines];
+        ] : [...structuralLines, ...couplingLines];
         if (result.ok) lines.push('预检通过，尚未验收；实际放行时重新核实。');
         else lines.push(...(result.issues || [result.message]).map(issue => `! ${issue}`));
         const checkExitCode = result.ok
           ? CLI_EXIT_CODES.OK
           : (result.hasStructuralBlocker ? CLI_EXIT_CODES.NEEDS_DECISION : CLI_EXIT_CODES.ERROR);
-        return emitBlueprintOutput({ command, sliceId: found.slice.id, preflight: true, ...result },
-          checkExitCode, { compact, textLines: lines, doneFields: { code: result.code || '' } });
+        return emitBlueprintOutput({
+          command,
+          sliceId: found.slice.id,
+          preflight: true,
+          ...result,
+          ...(couplingSource ? { couplingSource, codegraphImpactedFiles } : {})
+        }, checkExitCode, {
+          compact,
+          textLines: lines,
+          doneFields: {
+            code: result.code || '',
+            ...(couplingSource ? { couplingSource } : {}),
+            ...(codegraphImpactedFiles.length ? { codegraphImpacted: codegraphImpactedFiles.length } : {})
+          }
+        });
       }
       const phase = bp?.phases.find(p => p.id === flags.phase);
       if (!phase || bp.version !== 3 || bp.approvalHash !== computeBlueprintHash(bp) || !validateBlueprint(bp).ok ||
           !['local','production'].includes(flags.scope || 'local')) throw new CliUsageError('请核实已批准的工程、--phase 与 --scope local|production');
-      const result = checkBlueprintDelivery(bp,phase,flags.scope === 'production' ? 'production' : 'verify',
-        {dataDir,appDataDir,now:Date.now(),match:matchPathToScopes});
+      const isFinalAgg = getBlueprintReviewScope(bp) === 'final_only' && isFinalReviewPhase(bp, phase) && (bp.phases || []).length > 1;
+      const { targetFiles: phaseTargetFiles, inputFiles: phaseInputFiles, fallbackScopes: phaseFallbackScopes } = collectBlueprintTargetFiles(bp, { dataDir, phase: isFinalAgg ? null : phase });
+      const depGraph = buildCliDepGraph(bp.workspaceRoot || workspaceRoot, bp, phaseTargetFiles, {
+        scopesFallback: phaseFallbackScopes,
+        inputCandidates: phaseInputFiles
+      });
+      const result = checkBlueprintDelivery(bp, phase, flags.scope === 'production' ? 'production' : 'verify',
+        { dataDir, appDataDir, now: Date.now(), match: matchPathToScopes, depGraph });
+      const phaseDepGraphHasStale = hasIndexedStaleFiles(depGraph, phaseTargetFiles);
+      const couplingSource = result.couplingSource ||
+        (phaseDepGraphHasStale
+          ? 'regex_fallback'
+          : (depGraph
+              ? (depGraph.available && depGraph.truncated !== true ? 'codegraph' : 'regex_fallback')
+              : ''));
+      const codegraphImpactedFiles = Array.isArray(result.codegraphImpactedFiles) ? result.codegraphImpactedFiles : [];
       const checks = result.checks || result.acceptance?.items || [];
       const lines = checks.map(x => x.id + '：' + x.status + '（原始 ' + x.rawStatus + '）' + (x.evidence ? ' ' + x.evidence.reportDigest : ''));
+      if (couplingSource) {
+        lines.push(`耦合分析来源：${couplingSource}${codegraphImpactedFiles.length ? `（CodeGraph 波及文件：${codegraphImpactedFiles.join('、')}）` : ''}`);
+      }
       if (result.reused?.length) lines.push('已重放主规划机检：' + result.reused.join('、'));
-      return emitBlueprintOutput({command,scope:flags.scope || 'local',candidateDigest:phase.checkpoint?.digest, ...result},
-        result.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, {compact,textLines:[result.message || '当前候选核实通过',...lines]});
+      return emitBlueprintOutput({
+        command,
+        scope: flags.scope || 'local',
+        candidateDigest: phase.checkpoint?.digest,
+        ...result,
+        ...(couplingSource ? { couplingSource, codegraphImpactedFiles } : {})
+      }, result.ok ? CLI_EXIT_CODES.OK : CLI_EXIT_CODES.ERROR, {
+        compact,
+        textLines: [result.message || '当前候选核实通过', ...lines],
+        doneFields: {
+          ...(couplingSource ? { couplingSource } : {}),
+          ...(codegraphImpactedFiles.length ? { codegraphImpacted: codegraphImpactedFiles.length } : {})
+        }
+      });
     }
     if (command === 'status') {
       const resolved = resolveBlueprintPath(conversationId, { workspaceRoot, blueprintPath, dataDir });
@@ -897,6 +1293,32 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
       const activePhase = getActiveBlueprintPhase(bp);
       const activePhases = getActiveBlueprintPhases(bp);
       const schedule = liveSchedule(bp, context, { review: true });
+      if (schedule.report && bp.version === 3 && bp.orchestration && bp.approvalHash && bp.approvalHash === computeBlueprintHash(bp)) {
+        const reviewSlices = (schedule.inReview || [])
+          .map((item) => item.slice)
+          .filter((s) => s && sliceRequiresReview(bp, s));
+        if (reviewSlices.length > 0) {
+          const { targetFiles: revFiles, inputFiles: revInputFiles, fallbackScopes: revFallbackScopes } = collectBlueprintTargetFiles(bp, { dataDir, slices: reviewSlices });
+          const revDepGraph = buildCliDepGraph(bp.workspaceRoot || workspaceRoot, bp, revFiles, {
+            scopesFallback: revFallbackScopes,
+            inputCandidates: revInputFiles
+          });
+          if (revDepGraph?.available) {
+            schedule.review = readIncrementalReview(bp, {
+              ...context,
+              dataDir,
+              appDataDir,
+              now: Date.now(),
+              match: matchPathToScopes,
+              depGraph: revDepGraph
+            });
+          }
+        }
+      }
+      const repairDigest = getBlueprintRepairDigest(bp, { dataDir });
+      const repairDigestLines = repairDigest?.slices?.length > 0
+        ? formatRepairDigestLines(repairDigest)
+        : [];
       const incompleteGates = getIncompleteBlueprintGates(bp);
       const criteria = bp.acceptanceCriteria || [];
       const activeIdsText = activePhases.length > 0 ? activePhases.map((p) => `${p.id}(${p.title})`).join('、') : '无';
@@ -933,6 +1355,9 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         const topBlocked = schedule.blocked.slice(0, 4).map((b) => `${b.id}(${(b.blockedBy || []).map((x) => x.reason).slice(0, 1).join('')})`).join('；');
         textLines.push(`阻塞（${schedule.blocked.length}）：${topBlocked}`);
       }
+      if (repairDigestLines.length > 0) {
+        textLines.push(...repairDigestLines);
+      }
       appendAcceptanceCriteriaTextLines(textLines, criteria);
       const publicSchedule = {
         ...(schedule.report ? { batch: schedule.batch.map(s => s.id), deferred: schedule.deferred,
@@ -963,6 +1388,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
         activePhase: activePhase ? { id: activePhase.id, title: activePhase.title, status: activePhase.status, stages: activePhase.stages } : null,
         activePhases: activePhases.map((p) => ({ id: p.id, title: p.title, status: p.status, stages: p.stages })),
         schedule: publicSchedule,
+        repairDigest,
         incompleteGates,
         validation,
         blueprint: bp
@@ -997,7 +1423,7 @@ export async function runBlueprintCli(argv = process.argv.slice(2)) {
           { compact, textLines: [`! 未找到蓝图文件：${resolved}`], doneFields: { code: 'BLUEPRINT_NOT_FOUND' } }
         );
       }
-      const boardPath = syncExecutionBoardFile(bp);
+      const boardPath = syncExecutionBoardFile(bp, { dataDir });
       return emitBlueprintOutput(
         { ok: true, command: 'render-board', blueprintPath: resolved, boardPath },
         CLI_EXIT_CODES.OK,

@@ -79,6 +79,8 @@ description: 天工统一代码审查技能（手动 /review、日常非 Swarm �
 node "<PLUGIN_ROOT>/dist/hygiene-audit-cli.mjs" --git-diff --text
 ```
 
+- **提交前置硬拦截**：执行 `git commit` 时，天工仓库卫生门禁（`repo_hygiene_before_commit`）默认自动扫描暂存区（无暂存差异时扫描工作区差异），命中上述高置信阻塞项会硬拦截提交并给出复测命令；确认为误报需单次放行时，在用户消息中附带 `#skip-hygiene`。
+
 ## 4. 高信噪比证据门槛与主会话交叉核实
 
 每条审查发现同时具备以下 4 项，不满足则丢弃：
