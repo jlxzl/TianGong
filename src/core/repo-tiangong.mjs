@@ -43,6 +43,7 @@ export const REPO_FILE_NAMES = Object.freeze({
   designSystem: 'design-system.md',
   testTiers: 'test-tiers.json',
   blueprint: 'swarm-blueprint.json',
+  taskBoard: 'task-board.md',
   board: 'execution-board.md',
   pauseCheckpoint: 'pause-checkpoint.md',
   launch: 'launch.json'
@@ -60,6 +61,7 @@ export const REPO_REL = Object.freeze(Object.fromEntries(
  */
 export const REPO_PROCESS_FILE_REL_PATHS = Object.freeze([
   REPO_REL.blueprint,
+  REPO_REL.taskBoard,
   REPO_REL.board,
   REPO_REL.pauseCheckpoint
 ]);

@@ -21,9 +21,9 @@ import { formatCapabilitiesInjectPreview, getSculta3dMode, getUiCraftMode } from
 const MAX_DOC_PREVIEW_CHARS = 48_000;
 
 const HOOK_DESCRIPTIONS = Object.freeze({
-  PreToolUse: '拦截误切 3P、低配额新派、未声明模型、工程蓝图前置与全图依赖/资源冲突、主规划者直写业务代码与老会话越线开下阶段，并在 git commit 前拦截仓库卫生硬伤与校验独立审查',
-  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、按需注入工程配表与施工手册（子成员仅注入精简边界、含压缩重注）、UI Craft 与 Sculta 3D 自触发、非默认开关覆写、计划漂移与跨根接力提醒',
-  Stop: '检查多活跃阶段蓝图闭环、独立审改与当前快照验证回执、源码改动实机流程验证以及接力防忘拉兜底'
+  PreToolUse: '拦截误切 3P、低配额新派、未声明模型与事中安全围栏，并在 git commit 前拦截仓库卫生硬伤与校验轻量增量独立审查',
+  PreInvocation: '模型调用前执行首轮冷启动熔断、低配额收尾、按需注入 Swarm 配表、原生压缩后自动重注 .tiangong/task-board.md 任务看板、UI Craft 与 Sculta 3D 自触发、CodeGraph 索引感知与记忆送达',
+  Stop: '检查 .tiangong/task-board.md 未勾选提醒、轻量增量代码审查与源码改动实机流程验证兜底'
 });
 
 const MCP_DEV_SERVER_TOOLS = Object.freeze([
@@ -474,9 +474,6 @@ export function buildCapabilitiesSnapshot({
     coldStartBreakerEnabled: Boolean(qgEnabled && qg.cacheProtection?.coldStartBreakerEnabled !== false),
     coldStartMinCtxK: Math.round(safeNum(qg.cacheProtection?.coldStartMinCtxTokens, 150000) / 1000),
     coldStartIdleMinutes: safeNum(qg.cacheProtection?.coldStartIdleMinutes, 60),
-    requireBlueprintGate: Boolean(qgEnabled && qg.swarmWorkflow?.requireBlueprintGate !== false),
-    autoReviewLoopEnabled: Boolean(qgEnabled && qg.swarmWorkflow?.autoReviewLoopEnabled !== false),
-    stopGateRequireReview: Boolean(qgEnabled && qg.swarmWorkflow?.stopGateRequireReview !== false),
     liveVerificationEnabled: Boolean(qgEnabled && qg.liveVerification?.enabled !== false),
     liveVerifyStopGateEnabled: Boolean(
       qgEnabled &&
@@ -533,8 +530,6 @@ export function buildCapabilitiesSnapshot({
       ),
       blockPersonalPaths: String(qg.repoHygiene?.blockPersonalPaths || 'remote_only')
     },
-    sessionCycleEnabled: Boolean(qgEnabled && qg.sessionCycle?.enabled !== false),
-    escalationRetryLimit: safeNum(qg.swarmWorkflow?.escalationRetryLimit, 2),
     singleSession5hPct: safeNum(qg.quota?.singleSession5hWindDownPct, 3),
     swarm5hSoftPct: safeNum(qg.quota?.swarm5hSoftFreezePct, 5),
     swarm5hHardPct: safeNum(qg.quota?.swarm5hHardWindDownPct, 3),
@@ -564,11 +559,8 @@ export function buildCapabilitiesSnapshot({
     const hookEffective = eventName === 'Stop'
       ? Boolean(
           qgEnabled && (
-            guardSummary.requireBlueprintGate ||
-            (guardSummary.autoReviewLoopEnabled && guardSummary.stopGateRequireReview) ||
             guardSummary.dailyReviewStopGateEnabled ||
-            guardSummary.liveVerifyStopGateEnabled ||
-            guardSummary.sessionCycleEnabled
+            guardSummary.liveVerifyStopGateEnabled
           )
         )
       : qgEnabled;

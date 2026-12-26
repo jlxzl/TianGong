@@ -62,7 +62,6 @@ DEPLOY_FILES=(
   "skills/resume/SKILL.md"
   "skills/review/SKILL.md"
   "skills/sculta-3d/SKILL.md"
-  "skills/swarm-playbook/SKILL.md"
   "skills/test-craft/SKILL.md"
   "skills/ui-craft/SKILL.md"
   "skills/ui-craft/references/lexicon.md"
@@ -75,8 +74,7 @@ DEPLOY_FILES=(
   "dist/sidecar.mjs"
   "dist/statistics-worker.mjs"
   "dist/relaunch-worker.mjs"
-  "dist/relay-cli.mjs"
-  "dist/blueprint-cli.mjs"
+  "dist/verification-cli.mjs"
   "dist/ui-audit-cli.mjs"
   "dist/hygiene-audit-cli.mjs"
   "dist/evolution-cli.mjs"
@@ -99,16 +97,18 @@ done
 echo "[天工] 正在部署至 ${TARGET_DIR} ..."
 mkdir -p "${TARGET_DIR}"
 
-# 清理遗留探针与已移除的旧版 MCP App HTML 产物（若存在）
-for legacy in "probe-hook.mjs" "probe-mcp.mjs" "dist/app.html" "skills/relay/SKILL.md"; do
+# 清理遗留探针与已移除的旧版产物（若存在）
+for legacy in "probe-hook.mjs" "probe-mcp.mjs" "dist/app.html" "skills/relay/SKILL.md" "skills/swarm-playbook/SKILL.md" "dist/relay-cli.mjs" "dist/blueprint-cli.mjs"; do
   legacy_path="${TARGET_DIR}/${legacy}"
   if [ -e "${legacy_path}" ] || [ -L "${legacy_path}" ]; then
     rm -f "${legacy_path}"
   fi
 done
-if [ -d "${TARGET_DIR}/skills/relay" ]; then
-  rmdir "${TARGET_DIR}/skills/relay" 2>/dev/null || true
-fi
+for legacy_dir in "skills/relay" "skills/swarm-playbook"; do
+  if [ -d "${TARGET_DIR}/${legacy_dir}" ]; then
+    rmdir "${TARGET_DIR}/${legacy_dir}" 2>/dev/null || true
+  fi
+done
 
 for rel in "${DEPLOY_FILES[@]}"; do
   src="${REPO_ROOT}/${rel}"

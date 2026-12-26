@@ -1,10 +1,10 @@
-// 日常选测和存量报告诊断核心逻辑（无顶层 CLI 入口副作用，供 blueprint-cli 与 verification-cli 共用）。
+// 日常选测和存量报告诊断核心逻辑（无顶层 CLI 入口副作用，供 verification-cli 使用）。
 import { readFileSync } from 'node:fs';
 import { isAbsolute, resolve, relative } from 'node:path';
 import { requirePlainPath } from './plain-path.mjs';
 import { planVerification } from './verification-plan.mjs';
 import { parseTestReport, MAX_TEST_REPORT_BYTES } from './test-results.mjs';
-import { captureBlueprintSnapshot } from './blueprint-snapshot.mjs';
+import { captureWorkspaceSnapshot } from './workspace-snapshot.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
 import { loadTestTiers, matchTestTiersForPaths } from './test-tiers.mjs';
 import { getPluginDataDir } from './settings.mjs';
@@ -98,7 +98,7 @@ export function verificationDiagnostic(command, root, flags, options = {}) {
     if (!Array.isArray(paths) || !paths.length || paths.some(f => typeof f !== 'string' || !f.trim())) throw Error('需要相对工作区的变更路径');
   } else {
     // 复用稳定 Git 清单，含删除、未跟踪及暂存差异，未知时不能宣称无需测试。
-    const snapshot = captureBlueprintSnapshot(root);
+    const snapshot = captureWorkspaceSnapshot(root);
     if (!snapshot.ok) throw Error('无法核实 Git 变更，请用 --paths 指定变更或运行完整回归');
     capturedSnapshot = snapshot;
     paths = snapshot.files;

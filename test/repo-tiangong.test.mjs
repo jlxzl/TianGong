@@ -153,8 +153,9 @@ test('审查清单路径：policy.json 指定 > .tiangong/review-checklist.md > 
   assert.equal(resolveReviewChecklistPath(root).source, 'tiangong', '越界路径必须忽略');
 
   assert.equal(isRepoProcessFile('.tiangong/execution-board.md'), true);
+  assert.equal(isRepoProcessFile('.tiangong/task-board.md'), true);
   assert.equal(isRepoProcessFile('.claude/execution-board.md'), false);
-  assert.equal(REPO_PROCESS_FILE_REL_PATHS.length, 3);
+  assert.equal(REPO_PROCESS_FILE_REL_PATHS.length, 4);
 });
 
 test('开发服务器配置：新写入 .tiangong/launch.json；.claude/launch.json 作为外部来源只读，同名按私密 > 天工 > 外部覆盖', () => {

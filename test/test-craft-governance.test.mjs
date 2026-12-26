@@ -5,22 +5,9 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createBlueprintProof } from './helpers/blueprint-proof.mjs';
 import { loadTestTiers, matchTestTiersForPaths, resolveTestTiersPath } from '../src/core/test-tiers.mjs';
 import { auditWorkspaceHygiene, HYGIENE_SEVERITIES } from '../src/core/repo-hygiene-audit.mjs';
 import { verificationDiagnostic } from '../src/cli/verification-cli.mjs';
-import {
-  approveBlueprint,
-  computeBlueprintHash,
-  initBlueprint,
-  matchPathToScopes,
-  readBlueprint,
-  reviseBlueprint,
-  setBlueprintPaused,
-  validateBlueprint
-} from '../src/core/blueprint.mjs';
-import { checkBlueprintDelivery } from '../src/core/blueprint-evidence.mjs';
-import { verificationRuleStamp } from '../src/core/verification-policy.mjs';
 import { compileTestCraftSkill } from '../scripts/build-targets.mjs';
 
 function makeTempDir(t, prefix = 'tg-test-craft-') {
@@ -349,288 +336,6 @@ test('verification-cli test-plan 读契约出分档，test-report 触发慢测�
   assert.ok(brokenReport.lines.some((l) => l.includes('项目测试契约解析失败')));
 });
 
-test('validateBlueprint 拦截同阶段命令分叉、无关域全量与切片越级挂重测；reviseBlueprint 允许暂停收紧未开工命令与阶段回归', (t) => {
-  const env = makeTempEnv(t);
-  const proof = createBlueprintProof(env);
-  mkdirSync(join(env.workspaceRoot, 'docs'), { recursive: true });
-  writeFileSync(join(env.workspaceRoot, 'docs', 'test-tiers.json'), JSON.stringify(SAMPLE_TIERS, null, 2), 'utf8');
-
-  const rawBp = {
-    version: 3,
-    kind: 'engineering',
-    acceptanceVersion: 1,
-    goal: '验证蓝图测试防呆',
-    workspaceRoot: env.workspaceRoot,
-    orchestration: 'swarm',
-    envCheck: { checked: true },
-    phases: [
-      {
-        id: 'P1',
-        title: '后端阶段',
-        stages: {
-          freeze: { contracts: [] },
-          build: {
-            waves: [{
-              id: 'W1',
-              slices: [
-                {
-                  id: 'S1',
-                  title: '模块1',
-                  owner: 'worker-a',
-                  tier: 'L1',
-                  writeScopes: ['backend/a.cs'],
-                  inputs: [],
-                  dependsOn: [],
-                  requires: [],
-                  verifyCmd: 'dotnet test app/App.sln -c Release --filter "Category!=RealStack&Category!=Benchmark"'
-                },
-                {
-                  id: 'S2',
-                  title: '模块2',
-                  owner: 'worker-b',
-                  tier: 'L2',
-                  writeScopes: ['backend/b.cs'],
-                  inputs: [],
-                  dependsOn: [],
-                  requires: [],
-                  verifyCmd: 'dotnet test app/App.sln --filter "Category=Benchmark"'
-                }
-              ]
-            }]
-          },
-          review: { strategy: 'orthogonal', invariants: ['无越权'] },
-          verify: { mode: 'live', entryPoints: ['dotnet test app/App.sln -c Release --filter "Category!=RealStack&Category!=Benchmark"'] },
-          land: { regressionCmd: 'dotnet test app/App.sln -c Release' }
-        }
-      },
-      {
-        id: 'P2',
-        title: '纯前端与文档阶段',
-        stages: {
-          freeze: { contracts: [] },
-          build: {
-            waves: [{
-              id: 'W1',
-              slices: [{
-                id: 'S3',
-                title: '前端改造',
-                owner: 'worker-fe',
-                tier: 'L2',
-                writeScopes: ['frontend/src/App.vue', 'docs/guide.md'],
-                inputs: [],
-                dependsOn: [],
-                requires: ['landed:P1'],
-                verifyCmd: 'pnpm --dir frontend test'
-              }]
-            }]
-          },
-          review: { strategy: 'single', invariants: ['前端正常'] },
-          verify: { mode: 'live', entryPoints: ['pnpm --dir frontend test'] },
-          land: { regressionCmd: 'dotnet test app/App.sln -c Release --filter "Category!=RealStack&Category!=Benchmark"' }
-        }
-      }
-    ]
-  };
-
-  const val = validateBlueprint(rawBp);
-  assert.equal(val.ok, true, JSON.stringify(val.errors));
-  assert.ok(val.warnings.some((w) => w.includes('字面不同') && w.includes('P1')), JSON.stringify(val.warnings));
-  assert.ok(val.warnings.some((w) => w.includes('T1 全量回归命令') && w.includes('S1')), JSON.stringify(val.warnings));
-  assert.ok(val.warnings.some((w) => w.includes('T2 重型专项命令') && w.includes('S2')), JSON.stringify(val.warnings));
-  assert.ok(val.warnings.some((w) => w.includes('未触及「backend」域') && w.includes('P2')), JSON.stringify(val.warnings));
-
-  // 测试 reviseBlueprint 在暂停态下收紧未开工切片 verifyCmd 与阶段 land.regressionCmd
-  const init = initBlueprint(rawBp, proof.opts());
-  assert.ok(init.ok, JSON.stringify(init.validation));
-  assert.ok(setBlueprintPaused({ ...proof.opts(), paused: true }).ok);
-  const current = readBlueprint(init.blueprintPath);
-
-  const revision = {
-    base: current.approvalHash,
-    reason: '收紧冗余全量回归并消除字面分叉',
-    changes: [
-      { sliceId: 'S1', verifyCmd: 'dotnet test app/App.Tests.csproj --filter FullyQualifiedName~ModuleA' },
-      { phaseId: 'P1', regressionCmd: 'dotnet test app/App.sln -c Release --filter "Category!=RealStack&Category!=Benchmark"' },
-      { phaseId: 'P2', regressionCmd: 'pnpm --dir frontend test' }
-    ]
-  };
-  const preview = reviseBlueprint({ ...proof.opts(), revision, dryRun: true });
-  assert.equal(preview.ok, true, preview.message);
-
-  const logDir = join(env.appDataDir, 'brain/root/.system_generated/logs');
-  mkdirSync(logDir, { recursive: true });
-  appendFileSync(
-    join(logDir, 'transcript_full.jsonl'),
-    JSON.stringify({
-      type: 'USER_INPUT',
-      status: 'DONE',
-      created_at: new Date().toISOString(),
-      content: `<USER_REQUEST>批准调度修订 ${preview.signature}</USER_REQUEST>`
-    }) + '\n'
-  );
-  const applied = reviseBlueprint({ ...proof.opts(), revision, dryRun: false });
-  assert.equal(applied.ok, true, applied.message);
-
-  const updated = readBlueprint(init.blueprintPath);
-  assert.equal(updated.phases[0].stages.land.regressionCmd, 'dotnet test app/App.sln -c Release --filter "Category!=RealStack&Category!=Benchmark"');
-  assert.equal(updated.phases[1].stages.land.regressionCmd, 'pnpm --dir frontend test');
-  assert.equal(updated.phases[0].stages.build.waves[0].slices[0].verifyCmd, 'dotnet test app/App.Tests.csproj --filter FullyQualifiedName~ModuleA');
-
-  // 修订后重跑 validateBlueprint：P1 字面分叉、S1 T1 越级、P2 无关域告警均应清零；含控制字符的 regressionCmd 被拒
-  const reVal = validateBlueprint(updated);
-  assert.equal(reVal.ok, true);
-  assert.equal(reVal.warnings.some((w) => w.includes('字面不同') || w.includes('未触及「backend」域') || w.includes('T1 全量回归命令')), false, JSON.stringify(reVal.warnings));
-  const badCtrlRev = reviseBlueprint({
-    ...proof.opts(),
-    revision: { base: updated.approvalHash, reason: '非法控制字符', changes: [{ phaseId: 'P2', regressionCmd: 'pnpm test\u0000' }] },
-    dryRun: true
-  });
-  assert.equal(badCtrlRev.ok, false);
-
-  // npm run test:quick 与 npm test 不误报同目标分叉；dotnet test -c Release 跳过选项正确识别 .sln；backend/appsettings.json 不误报未触及后端
-  const jsAndOptionVal = validateBlueprint({
-    version: 3,
-    kind: 'engineering',
-    acceptanceVersion: 1,
-    goal: '边界精确度核验',
-    workspaceRoot: env.workspaceRoot,
-    orchestration: 'swarm',
-    envCheck: { checked: true },
-    phases: [{
-      id: 'P1',
-      title: 'JS与配置阶段',
-      stages: {
-        freeze: { contracts: [] },
-        build: {
-          waves: [{
-            id: 'W1',
-            slices: [
-              { id: 'J1', title: 'JS切片', owner: 'js-a', tier: 'L2', writeScopes: ['backend/appsettings.json'], inputs: [], dependsOn: [], requires: [], verifyCmd: 'npm run test:quick' },
-              { id: 'J2', title: '选项前置sln', owner: 'js-b', tier: 'L2', writeScopes: ['backend/other.cs'], inputs: [], dependsOn: [], requires: [], verifyCmd: 'dotnet test -c Release app/App.sln' }
-            ]
-          }]
-        },
-        review: { strategy: 'single', invariants: ['无误报'] },
-        verify: { mode: 'live', entryPoints: ['npm test'] },
-        land: { regressionCmd: 'npm test' }
-      }
-    }]
-  });
-  assert.equal(jsAndOptionVal.warnings.some((w) => w.includes('字面不同')), false, JSON.stringify(jsAndOptionVal.warnings));
-  assert.ok(jsAndOptionVal.warnings.some((w) => w.includes('无过滤的解决方案全量测试') && w.includes('J2')), JSON.stringify(jsAndOptionVal.warnings));
-});
-
-test('verificationRuleStamp 按 reads 局部快照计算：改无关前端文件不误废后端回执，改后端或环境文件立即失效', (t) => {
-  const env = makeTempEnv(t);
-  const proof = createBlueprintProof(env);
-  mkdirSync(join(env.workspaceRoot, 'backend'), { recursive: true });
-  mkdirSync(join(env.workspaceRoot, 'frontend'), { recursive: true });
-  writeFileSync(join(env.workspaceRoot, 'backend', 'auth.cs'), 'public class Auth { public int V => 1; }\n');
-  writeFileSync(join(env.workspaceRoot, 'frontend', 'app.vue'), '<template>v1</template>\n');
-  writeFileSync(join(env.workspaceRoot, 'runtime.lock'), 'pg18-v1\n');
-
-  const backendCmd = 'dotnet test backend/Auth.sln -c Release';
-  const feCmd = 'pnpm --dir frontend test';
-  const backendOk = 'Command exited with code 0.\n\nCommand output:\n已通过! - 失败: 0，通过: 3，已跳过: 0，总计: 3，持续时间: 2 s - Auth.Tests.dll (net10.0)';
-  const feOk = 'Command exited with code 0.\n\nCommand output:\nℹ tests 2\nℹ pass 2\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0';
-
-  const ruleA = {
-    command: backendCmd,
-    level: 'L2',
-    isolated: true,
-    expectedTests: 3,
-    reads: ['backend/**'],
-    resources: ['dotnet:auth'],
-    environmentFiles: ['runtime.lock']
-  };
-  const sliceA = {
-    id: 'A',
-    title: '后端权限',
-    owner: 'be-dev',
-    tier: 'L2',
-    writeScopes: ['backend/auth.cs'],
-    dependsOn: [],
-    inputs: [],
-    resources: [],
-    verifyCmd: backendCmd
-  };
-  const sliceB = {
-    id: 'B',
-    title: '前端页面',
-    owner: 'fe-dev',
-    tier: 'L2',
-    writeScopes: ['frontend/app.vue'],
-    dependsOn: [],
-    inputs: [],
-    resources: [],
-    verifyCmd: feCmd
-  };
-  const bpDef = {
-    version: 3,
-    kind: 'engineering',
-    goal: '跨领域局部快照回执复用',
-    orchestration: 'swarm',
-    envCheck: { checked: true },
-    verification: [ruleA],
-    requirements: [],
-    createdAt: 1,
-    phases: [{
-      id: 'P1',
-      title: '并行阶段',
-      stages: {
-        freeze: { contracts: [] },
-        build: { waves: [{ id: 'W1', slices: [sliceA, sliceB] }] },
-        review: { strategy: 'single', invariants: ['无越权'] },
-        verify: { mode: 'live', entryPoints: [backendCmd] },
-        land: { regressionCmd: backendCmd }
-      }
-    }]
-  };
-
-  const init = initBlueprint(bpDef, proof.opts());
-  assert.equal(init.status, 'needs_confirmation', JSON.stringify(init.validation));
-  assert.ok(approveBlueprint(proof.opts()).ok);
-
-  const bp1 = readBlueprint(init.blueprintPath);
-  const stampBefore = verificationRuleStamp(bp1, ruleA, ['root'], { match: matchPathToScopes });
-  assert.ok(stampBefore);
-
-  // 改动无关的 frontend/app.vue 不应改变后端 ruleA 的局部快照指纹
-  writeFileSync(join(env.workspaceRoot, 'frontend', 'app.vue'), '<template>v2</template>\n');
-  const stampAfterFrontend = verificationRuleStamp(bp1, ruleA, ['root'], { match: matchPathToScopes });
-  assert.equal(stampAfterFrontend, stampBefore);
-
-  // 改动 environmentFiles（runtime.lock）也必须立即令后端局部快照指纹失效
-  writeFileSync(join(env.workspaceRoot, 'runtime.lock'), 'pg18-v2\n');
-  const stampAfterEnv = verificationRuleStamp(bp1, ruleA, ['root'], { match: matchPathToScopes });
-  assert.notEqual(stampAfterEnv, stampBefore);
-  writeFileSync(join(env.workspaceRoot, 'runtime.lock'), 'pg18-v1\n');
-
-  // 改动 backend/auth.cs 必须立即令后端局部快照指纹失效，随后清理临时手写文件再走标准蓝图端到端复用链
-  writeFileSync(join(env.workspaceRoot, 'backend', 'auth.cs'), 'public class Auth { public int V => 2; }\n');
-  const stampAfterBackend = verificationRuleStamp(bp1, ruleA, ['root'], { match: matchPathToScopes });
-  assert.notEqual(stampAfterBackend, stampBefore);
-  rmSync(join(env.workspaceRoot, 'backend', 'auth.cs'), { force: true });
-  rmSync(join(env.workspaceRoot, 'frontend', 'app.vue'), { force: true });
-
-  // 端到端链路验证：A 通过验收后，B 改前端并验收，阶段 verify 复用 A 的后端回执而不重跑
-  proof.advance({ phaseId: 'P1', stage: 'freeze' });
-  proof.accept('A', backendOk);
-  proof.accept('B', feOk);
-  proof.advance({ phaseId: 'P1', stage: 'review', status: 'in_progress' });
-  const bpNow = readBlueprint(init.blueprintPath);
-  proof.review(bpNow.phases[0].checkpoint.digest, [sliceA, sliceB]);
-  proof.advance({ phaseId: 'P1', stage: 'review' });
-  // B 未声明 verification 复用，按规则在阶段检查点后补跑一次轻前端命令；A 声明了局部快照复用，零重跑
-  proof.verify(feCmd, feOk);
-  const delivery = checkBlueprintDelivery(readBlueprint(init.blueprintPath), readBlueprint(init.blueprintPath).phases[0], 'verify', {
-    ...proof.opts(),
-    match: matchPathToScopes
-  });
-  assert.equal(delivery.ok, true, JSON.stringify(delivery));
-  assert.deepEqual(delivery.reused, ['A']);
-});
-
 test('compileTestCraftSkill 正确输出 Claude 与 Codex 宿主版本且零 AG 专有词', () => {
   const raw = readFileSync('skills/test-craft/SKILL.md', 'utf8');
   const claude = compileTestCraftSkill(raw, 'claude');
@@ -649,9 +354,9 @@ test('compileTestCraftSkill 正确输出 Claude 与 Codex 宿主版本且零 AG 
   assert.equal(codex.includes('<PLUGIN_ROOT>'), false);
 });
 
-test('打包产物 dist/blueprint-cli.mjs 不得副触发 verification-cli 顶层入口', (t) => {
-  if (!existsSync('dist/blueprint-cli.mjs')) return;
-  const dir = makeTempDir(t, 'tg-bp-bundle-');
+test('打包产物 dist/verification-cli.mjs 正常执行 test-plan 输出只读选测建议', (t) => {
+  if (!existsSync('dist/verification-cli.mjs')) return;
+  const dir = makeTempDir(t, 'tg-vc-bundle-');
   mkdirSync(join(dir, 'docs'), { recursive: true });
   writeFileSync(join(dir, 'docs', 'test-tiers.json'), JSON.stringify({
     version: 1,
@@ -661,7 +366,7 @@ test('打包产物 dist/blueprint-cli.mjs 不得副触发 verification-cli 顶�
     }
   }));
   writeFileSync(join(dir, 'a.js'), 'export const x = 1;\n');
-  const out = execFileSync(process.execPath, ['dist/blueprint-cli.mjs', 'test-plan', '--workspace', dir, '--paths', 'a.js', '--compact'], {
+  const out = execFileSync(process.execPath, ['dist/verification-cli.mjs', 'test-plan', '--workspace', dir, '--paths', 'a.js', '--compact'], {
     encoding: 'utf8',
     stdio: ['ignore', 'pipe', 'pipe']
   });

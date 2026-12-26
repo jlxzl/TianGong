@@ -23,7 +23,6 @@ import { runHygieneAuditCli } from '../src/cli/hygiene-audit-cli.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { loadSettings } from '../src/core/settings.mjs';
 import { enableSilentMode } from '../src/modules/quota-guard/helpers.mjs';
-import { initEmptyGitRepo } from './helpers/blueprint-proof.mjs';
 import { planTests, pools } from '../scripts/test-plan.mjs';
 
 function makeEnv(t, prefix = 'tg-tr-') {
@@ -46,7 +45,7 @@ function git(cwd, ...args) {
 }
 
 function initRepoWithBaseline(workspaceRoot) {
-  initEmptyGitRepo(workspaceRoot);
+  git(workspaceRoot, 'init');
   mkdirSync(join(workspaceRoot, 'src'), { recursive: true });
   mkdirSync(join(workspaceRoot, 'src', 'mig'), { recursive: true });
   mkdirSync(join(workspaceRoot, 'docs'), { recursive: true });

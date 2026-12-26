@@ -51,7 +51,7 @@
     "t3": {
       "entryPoints": [
         "node dist/hygiene-audit-cli.mjs --git-diff --workspace . --text",
-        "node dist/blueprint-cli.mjs test-plan --workspace . --compact"
+        "node dist/verification-cli.mjs test-plan --workspace . --compact"
       ],
       "note": "改动 Hook、CLI 或核心逻辑后须使用仓库 dist 编译入口配隔离临时 PLUGIN_DATA 走通真实主链路"
     }

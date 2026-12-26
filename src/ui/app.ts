@@ -351,8 +351,6 @@ interface CapabilitiesSnapshot {
     coldStartBreakerEnabled: boolean;
     coldStartMinCtxK: number;
     coldStartIdleMinutes: number;
-    autoReviewLoopEnabled: boolean;
-    stopGateRequireReview: boolean;
     liveVerificationEnabled?: boolean;
     liveVerifyStopGateEnabled?: boolean;
     dailyReviewEnabled?: boolean;
@@ -377,7 +375,6 @@ interface CapabilitiesSnapshot {
     };
     dailyReviewMinFiles?: number;
     dailyReviewMinLines?: number;
-    escalationRetryLimit: number;
     singleSession5hPct: number;
     swarm5hSoftPct: number;
     swarm5hHardPct: number;
@@ -493,7 +490,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.16.0';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.0.0';
 
 const ACTION_LABELS: Record<string, string> = {
   deny: '拦截',
@@ -2401,22 +2398,6 @@ function renderSettings(settings: any) {
       Boolean(settings.enabled && qg.enabled && !rhEnabled)
     );
 
-    const bpGateEl = shadowRoot.getElementById('require-blueprint-gate') as HTMLInputElement | null;
-    if (bpGateEl) bpGateEl.checked = qg.swarmWorkflow.requireBlueprintGate !== false;
-    ($('auto-review-loop') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.autoReviewLoopEnabled);
-    ($('stop-gate') as HTMLInputElement).checked = Boolean(qg.swarmWorkflow.stopGateRequireReview);
-    ($('plan-drift-remind') as HTMLInputElement).checked = qg.swarmWorkflow.planDriftReminderEnabled !== false;
-    ($('escalation-limit') as HTMLInputElement).value = String(qg.swarmWorkflow.escalationRetryLimit);
-    ($('plan-drift-min') as HTMLInputElement).value = String(qg.swarmWorkflow.planDriftMinMissingWorkers ?? 2);
-
-    const sc = qg.sessionCycle || {};
-    ($('cycle-enabled') as HTMLInputElement).checked = sc.enabled !== false;
-    ($('cycle-ctx-k') as HTMLInputElement).value = String(Math.round((sc.ctxThresholdTokens ?? 300000) / 1000));
-    ($('cycle-final-ctx-k') as HTMLInputElement).value = String(Math.round((sc.finalItemMaxCtxTokens ?? 380000) / 1000));
-    ($('cycle-max-compactions') as HTMLInputElement).value = String(sc.maxCompactions ?? 1);
-    ($('cycle-max-workers') as HTMLInputElement).value = String(sc.maxWorkers ?? 35);
-    ($('cycle-max-cycles') as HTMLInputElement).value = String(sc.maxCycles ?? 12);
-
     const au = settings.autoUpdate || {};
     ($('auto-check-start') as HTMLInputElement).checked = au.autoCheckOnStart !== false;
     ($('auto-install-idle') as HTMLInputElement).checked = au.autoInstallOnIdle !== false;
@@ -2637,17 +2618,10 @@ function syncNumericFieldsFromSettings(settings: any, forceAll = false) {
       ['cold-ctx-k', Math.round(qg.cacheProtection.coldStartMinCtxTokens / 1000)],
       ['cold-idle-min', qg.cacheProtection.coldStartIdleMinutes],
       ['large-ctx-k', Math.round(qg.cacheProtection.largeCtxSwitchThresholdTokens / 1000)],
-      ['escalation-limit', qg.swarmWorkflow.escalationRetryLimit],
-      ['plan-drift-min', qg.swarmWorkflow.planDriftMinMissingWorkers ?? 2],
       ['daily-review-min-files', qg.dailyReview?.minSubstantiveFiles ?? 3],
       ['daily-review-min-lines', qg.dailyReview?.minChangedLines ?? 60],
       ['daily-review-max-intercepts', qg.dailyReview?.maxInterceptsPerBatch ?? 2],
       ['repo-hygiene-max-intercepts', sanitizeRepoHygieneMaxIntercepts(qg.repoHygiene?.maxInterceptsPerBatch)],
-      ['cycle-ctx-k', Math.round((qg.sessionCycle?.ctxThresholdTokens ?? 300000) / 1000)],
-      ['cycle-final-ctx-k', Math.round((qg.sessionCycle?.finalItemMaxCtxTokens ?? 380000) / 1000)],
-      ['cycle-max-compactions', qg.sessionCycle?.maxCompactions ?? 1],
-      ['cycle-max-workers', qg.sessionCycle?.maxWorkers ?? 35],
-      ['cycle-max-cycles', qg.sessionCycle?.maxCycles ?? 12],
       ['safety-fence-max-ask', qg.safetyFence?.maxForceAskPerTurn ?? 1],
       ['evo-recall-max-chars', qg.evolution?.memoryRecallMaxChars ?? 1200],
       ['evo-recall-max-turn', qg.evolution?.memoryRecallMaxPerTurn ?? 2],
@@ -2775,14 +2749,6 @@ function collectPatchFromForm() {
           })(),
           roles
         },
-        swarmWorkflow: {
-          requireBlueprintGate: (shadowRoot.getElementById('require-blueprint-gate') as HTMLInputElement | null)?.checked ?? true,
-          autoReviewLoopEnabled: checked('auto-review-loop'),
-          stopGateRequireReview: checked('stop-gate'),
-          escalationRetryLimit: num('escalation-limit', curQg?.swarmWorkflow?.escalationRetryLimit ?? 2),
-          planDriftReminderEnabled: checked('plan-drift-remind'),
-          planDriftMinMissingWorkers: num('plan-drift-min', curQg?.swarmWorkflow?.planDriftMinMissingWorkers ?? 2)
-        },
         liveVerification: {
           enabled: checked('live-verify-enabled'),
           stopGateEnabled: checked('live-verify-stop-gate')
@@ -2819,20 +2785,6 @@ function collectPatchFromForm() {
             const raw = inputEl?.value?.trim() ?? '';
             return raw === '' ? fallback : sanitizeRepoHygieneMaxIntercepts(raw);
           })()
-        },
-        sessionCycle: {
-          enabled: checked('cycle-enabled'),
-          ctxThresholdTokens: Math.round(
-            num('cycle-ctx-k', Math.round((curQg?.sessionCycle?.ctxThresholdTokens ?? 300000) / 1000)) * 1000
-          ),
-          finalItemMaxCtxTokens: Math.round(
-            num('cycle-final-ctx-k', Math.round((curQg?.sessionCycle?.finalItemMaxCtxTokens ?? 380000) / 1000)) * 1000
-          ),
-          maxCompactions: num('cycle-max-compactions', curQg?.sessionCycle?.maxCompactions ?? 1),
-          maxWorkers: num('cycle-max-workers', curQg?.sessionCycle?.maxWorkers ?? 35),
-          maxCycles: num('cycle-max-cycles', curQg?.sessionCycle?.maxCycles ?? 12),
-          maxStagnantCycles: curQg?.sessionCycle?.maxStagnantCycles ?? 2,
-          spawnCooldownSec: curQg?.sessionCycle?.spawnCooldownSec ?? 30
         },
         evolution: {
           enabled: checkedOr('evo-enabled', curQg?.evolution?.enabled !== false),
@@ -4941,8 +4893,7 @@ function renderCapabilities(cap: CapabilitiesSnapshot, opts: { preserveDirty?: b
       const parts = [
         g.quotaEnabled ? `5h 强收尾 ${g.singleSession5hPct}% / 软冻结 ${g.swarm5hSoftPct}%` : '低配额收尾关闭',
         g.blockThirdPartyPool ? '禁切 3P' : '允许 3P',
-        g.coldStartBreakerEnabled ? `冷启动闸 ${g.coldStartMinCtxK}K/${g.coldStartIdleMinutes}m` : '冷启动闸关闭',
-        g.autoReviewLoopEnabled ? `审改 LOOP 开启（升级线 ${g.escalationRetryLimit} 轮）` : '审改 LOOP 关闭'
+        g.coldStartBreakerEnabled ? `冷启动闸 ${g.coldStartMinCtxK}K/${g.coldStartIdleMinutes}m` : '冷启动闸关闭'
       ];
       if (typeof g.liveVerificationEnabled === 'boolean') {
         parts.push(

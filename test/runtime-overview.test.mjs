@@ -204,38 +204,25 @@ test('runtime-overview: buildCapabilitiesSnapshot 读取真实插件规则、技
     mode: 'off'
   });
 
-  // Minor-4 回归：仅关 stopGateRequireReview 时 Stop 因实机验证与阶段接力仍生效；全关后仅 Stop Hook 为非生效态
+  // Minor-4 回归：仅关 dailyReview.stopGateEnabled 时 Stop 因实机验证仍生效；双关后仅 Stop Hook 为非生效态
   const reviewOnlyOff = cloneDefaults();
-  reviewOnlyOff.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
+  reviewOnlyOff.modules.quotaGuard.dailyReview.stopGateEnabled = false;
   assert.equal(
     buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: reviewOnlyOff }).hooks.find((h) => h.event === 'Stop').active,
     true
   );
 
-  const reviewAndCycleOff = cloneDefaults();
-  reviewAndCycleOff.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
-  reviewAndCycleOff.modules.quotaGuard.sessionCycle.enabled = false;
+  const liveVerifyOnlyOff = cloneDefaults();
+  liveVerifyOnlyOff.modules.quotaGuard.liveVerification.stopGateEnabled = false;
   assert.equal(
-    buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: reviewAndCycleOff }).hooks.find((h) => h.event === 'Stop').active,
-    true
-  );
-
-  const onlyLegacyThreeOff = cloneDefaults();
-  onlyLegacyThreeOff.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
-  onlyLegacyThreeOff.modules.quotaGuard.liveVerification.stopGateEnabled = false;
-  onlyLegacyThreeOff.modules.quotaGuard.sessionCycle.enabled = false;
-  assert.equal(
-    buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: onlyLegacyThreeOff }).hooks.find((h) => h.event === 'Stop').active,
+    buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: liveVerifyOnlyOff }).hooks.find((h) => h.event === 'Stop').active,
     true,
-    '保留 requireBlueprintGate 或 dailyReview.stopGateEnabled 时 Stop 仍须显示激活'
+    '保留 dailyReview.stopGateEnabled 时 Stop 仍须显示激活'
   );
 
   const stopOffSettings = cloneDefaults();
-  stopOffSettings.modules.quotaGuard.swarmWorkflow.requireBlueprintGate = false;
-  stopOffSettings.modules.quotaGuard.swarmWorkflow.stopGateRequireReview = false;
   stopOffSettings.modules.quotaGuard.dailyReview.stopGateEnabled = false;
   stopOffSettings.modules.quotaGuard.liveVerification.stopGateEnabled = false;
-  stopOffSettings.modules.quotaGuard.sessionCycle.enabled = false;
   const stopOffCap = buildCapabilitiesSnapshot({ pluginRoot: ROOT_DIR, settings: stopOffSettings });
   const stopHook = stopOffCap.hooks.find((h) => h.event === 'Stop');
   assert.equal(stopHook.active, false);

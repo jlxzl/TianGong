@@ -61,9 +61,6 @@ import {
   recordByokStateInStore
 } from '../src/core/quota-store.mjs';
 import {
-  checkQuotaBlockedForCycle
-} from '../src/core/session-health.mjs';
-import {
   readSessionDetail,
   readSessionStepDetail
 } from '../src/core/session-detail.mjs';
@@ -835,14 +832,6 @@ test('v2.39.0 BYOK 探测、时间轴校准隔离与 Hook 分层豁免（豁免�
     }, ctxByok);
     assert.equal(stopRes.decision, 'continue', 'BYOK 下即使额度为 0% 仍须执行 Stop 实机验证门禁');
     assert.match(stopRes.reason || '', /实机|验证|降级/);
-
-    // (e) session-health.mjs：BYOK 生效时豁免低配额换脑拦截
-    const cycleQuota = checkQuotaBlockedForCycle(settings, {
-      dataDir: env.dataDir,
-      appDataDir: env.appDataDir,
-      now: tNow + 1000
-    });
-    assert.equal(cycleQuota.blocked, false, 'BYOK 生效时自动换脑配额检查应豁免低配额拦截');
   } finally {
     env.cleanup();
   }

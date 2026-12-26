@@ -37,8 +37,7 @@ import {
   toolCallKey
 } from '../../core/tool-result.mjs';
 import { hostTaskResult, taskBody } from '../../core/verification-tasks.mjs';
-import { hasEscapeHatch } from './helpers.mjs';
-import { inspectSubagentPromptMode } from './blueprint-guard.mjs';
+import { hasEscapeHatch, inspectSubagentPromptMode } from './helpers.mjs';
 import {
   activeEvolveProposalPath,
   blockedEvolveProposalPath,
@@ -265,7 +264,7 @@ export function isSubstantiveCodePath(rawPath) {
   // 排除 Antigravity Artifact/Scratch 目录、系统临时目录、天工/Claude 交接与规划元数据
   if (/(?:^|\/)\.gemini\/antigravity\/brain\//.test(lower)) return false;
   if (/(?:^|\/)(?:appdata\/local\/temp|tmp|temp)\//.test(lower)) return false;
-  if (/(?:^|\/)(?:\.tiangong\/(?:execution-board\.md|swarm-blueprint\.json|pause-checkpoint\.md)|\.claude\/plans\/)/.test(lower)) return false;
+  if (/(?:^|\/)(?:\.tiangong\/(?:task-board\.md|execution-board\.md|pause-checkpoint\.md)|\.claude\/plans\/)/.test(lower)) return false;
   if (/(?:^|\/)release\/release-notes-[^/]+\.md$/.test(lower)) return false;
 
   const rawBase = basename(normalized);

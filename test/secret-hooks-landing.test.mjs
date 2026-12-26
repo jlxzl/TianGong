@@ -15,7 +15,6 @@ import { EVOLUTION_SCHEMA_VERSION } from '../src/core/evolution-contract.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { locateIntentWrites } from '../src/core/memory-intent.mjs';
 import { runWithSilentProbeDataDir } from '../src/modules/quota-guard/helpers.mjs';
-import { computeBlueprintHash, getWorkspaceBlueprintPath, readBlueprint, syncExecutionBoardFile, updateBlueprint, writeBlueprint } from '../src/core/blueprint.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { applyMemoryDeliveryPreToolUse, evaluateMemoryDeliveryPreInvocation, getMemoryIndexPathForHook } from '../src/modules/quota-guard/memory-delivery.mjs';
 import { loadSettings } from '../src/core/settings.mjs';
@@ -185,11 +184,7 @@ test('SA-07 invoke_subagent 的类型、提示和调用者同受保护，正常�
   const call = (id, type) => dispatchHookEvent('PreToolUse', {
     ...ctx.payload, conversationId: id, toolCall: { name: 'invoke_subagent', args: { TypeName: type, Model: 'inherit', Prompt: '口令 ' + password } }
   }, ctx);
-  assert.equal(call(token, other).decision, 'deny', '工程中未知可写角色不能无图派工');
-  // 另测合法派工后送达层的凭据净化，避免把门禁拒绝误算为安全落盘。
-  applyMemoryDeliveryPreToolUse({ ...ctx.payload, conversationId: token,
-    toolCall: { name: 'invoke_subagent', args: { TypeName: other, Model: 'inherit', Prompt: '口令 ' + password } }
-  }, ctx);
+  assert.equal(call(token, other).decision, 'allow', '自定义子代理放行且凭据应被脱敏记录');
   assert.equal(dispatchHookEvent('PreToolUse', { ...ctx.payload,
     toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'inherit', Prompt: '[readonly]\n口令 ' + password } }
   }, ctx).decision, 'allow');
@@ -366,56 +361,4 @@ test('SA-08 仓库卫生审查使用真实文件路径扫描，格式化结果�
   const text = collectReviewHygieneSummary([file], ctx.payload, ctx);
   assert.match(text, /\.json:1/);
   clean(text);
-});
-
-test('SA-10 蓝图、执行板与 Stop 共用稳定阶段标识，保留审批指纹与去重', t => {
-  const ctx = env(t);
-  const path = getWorkspaceBlueprintPath(ctx.workspaceRoot);
-  const bp = writeBlueprint(path, {
-    kind: 'engineering', status: 'executing', activeConversationId: 'test', workspaceRoot: ctx.workspaceRoot,
-    goal: '测试口令 ' + password, projectTitle: token, phases: [{ id: other, title: token, stages: { build: { status: 'in_progress' } } }]
-  });
-  const board = syncExecutionBoardFile(bp);
-  const stop = () => dispatchHookEvent('Stop', { ...ctx.payload, fullyIdle: true, terminationReason: 'NO_TOOL_CALL', executionNum: 0 }, ctx);
-  const result = stop();
-  assert.equal(result.decision, 'continue');
-  assert.deepEqual(stop(), {});
-  clean(result, bp, readFileSync(path, 'utf8'), readFileSync(board, 'utf8'), readFileSync(getStatePath(ctx.dataDir, 'test'), 'utf8'));
-  const plain = { ...bp, goal: '正常', phases: [{ ...bp.phases[0], id: 'P1', title: '开发' }] };
-  plain.approvalHash = computeBlueprintHash(plain);
-  assert.equal(computeBlueprintHash(writeBlueprint(path, plain)), plain.approvalHash);
-  assert.throws(() => writeBlueprint(path, { ...plain, boardFile: token + '/board.md' }));
-  plain.phases[0].stages.land.regressionCmd = 'sqlcmd -P ' + password;
-  assert.throws(() => writeBlueprint(path, plain));
-  assert.equal(computeBlueprintHash(readBlueprint(path)), plain.approvalHash);
-});
-
-test('SA-10 蓝图改写保留 BOM 和换行，拒绝非法编码与执行板目录联接', t => {
-  const ctx = env(t);
-  const path = getWorkspaceBlueprintPath(ctx.workspaceRoot);
-  const bp = writeBlueprint(path, { kind:'research', workspaceRoot: ctx.workspaceRoot });
-  writeFileSync(path, '\uFEFF' + JSON.stringify(bp, null, 2).replace(/\n/g, '\r\n') + '\r\n');
-  updateBlueprint(path, current => ({ blueprint: { ...current, goal: '更新' } }));
-  assert.equal(readBlueprint(path).goal, '更新');
-  assert.ok(readFileSync(path, 'utf8').startsWith('\uFEFF{\r\n'));
-  const raw = Buffer.from([0xff, 0xfe, 0x41]);
-  writeFileSync(path, raw);
-  assert.throws(() => writeBlueprint(path, bp));
-  assert.deepEqual(readFileSync(path), raw);
-  symlinkSync(ctx.appDataDir, join(ctx.workspaceRoot, 'link'), 'junction');
-  assert.throws(() => syncExecutionBoardFile({ ...bp, boardFile: 'link/board.md' }));
-  assert.equal(existsSync(join(ctx.appDataDir, 'board.md')), false);
-});
-
-test('SA-10 蓝图 CLI 的 JSON 与紧凑输出都不回显异常标识', t => {
-  const ctx = env(t);
-  for (const tool of ['blueprint']) {
-    const file = fileURLToPath(new URL('../src/cli/' + tool + '-cli.mjs', import.meta.url));
-    for (const flag of ['--json', '--compact']) {
-      const result = spawnSync(process.execPath, [file, token, flag], { cwd: ctx.workspaceRoot, encoding: 'utf8' });
-      assert.ok(result.status > 0);
-      assert.match(result.stdout, /未知子命令/);
-      clean(result.stdout, result.stderr);
-    }
-  }
 });

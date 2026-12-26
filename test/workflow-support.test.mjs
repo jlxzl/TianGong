@@ -590,38 +590,6 @@ test('workflow-guard & pre-tool-use: 接管 Args.model、内联脚本、校验�
     // 7. 扫描器校验
     const scanned = scanWorkflowScript(inlineCode);
     assert.equal(scanned.agentCalls.length, 3);
-
-    // 8. 活跃工程编排蓝图写锁禁止顶层主规划者借 run_workflow 绕过
-    mkdirSync(join(env.workspaceDir, '.tiangong'), { recursive: true });
-    writeFileSync(
-      join(env.workspaceDir, '.tiangong', 'swarm-blueprint.json'),
-      JSON.stringify({
-        version: 3,
-        acceptanceVersion: 1,
-        id: 'bp-wf-lock-test',
-        projectTitle: '测试工程',
-        workspaceRoot: env.workspaceDir,
-        kind: 'engineering',
-        status: 'executing',
-        activeConversationId: basePayload.conversationId,
-        orchestration: 'swarm',
-        runtime: { coordinatorWriteLocked: true, previousRoots: [] },
-        phases: []
-      }, null, 2),
-      'utf8'
-    );
-    const resLocked = handlePreToolUse(
-      {
-        ...basePayload,
-        toolCall: {
-          name: 'run_workflow',
-          args: { Description: 'Bypass write lock', Script: 'await agent("x", schema={"type":"string"}, model="Gemini Helium (XHigh)")' }
-        }
-      },
-      ctx
-    );
-    assert.equal(resLocked.decision, 'deny');
-    assert.match(resLocked.reason, /写锁/);
   } finally {
     env.cleanup();
   }

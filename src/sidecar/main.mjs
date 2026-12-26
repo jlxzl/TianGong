@@ -73,7 +73,6 @@ import { createStatistics, serveStatistics } from './statistics.mjs';
 import { refreshGatewayCatalog } from '../core/gateway-catalog.mjs';
 import { readModelSource } from '../core/gateway-models.mjs';
 import { startSessionSearchIndexer } from '../core/session-search-fts.mjs';
-import { startBlueprintSupervisor } from '../core/blueprint-supervisor.mjs';
 import {
   isEphemeralWorkspacePath,
   normalizeWorkspaceRoot,
@@ -84,7 +83,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.16.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.0.0';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 const DEFAULT_EVOLUTION_MERGE_INTERVAL_MS = 60 * 1000;
 const DEFAULT_EVOLUTION_COLLECT_INTERVAL_MS = 5 * 60 * 1000;
@@ -1662,7 +1661,6 @@ async function startOwnedSidecar(options, dataDir, release) {
   let evolutionMaintainer = null;
   let reminderEngine = null;
   let sessionSearchIndexer = null;
-  let blueprintSupervisor = null;
 
   const supervisor = createServerSupervisor({
     dataDir,
@@ -1711,8 +1709,7 @@ async function startOwnedSidecar(options, dataDir, release) {
       pricingSync,
       evolutionMaintainer,
       reminderEngine,
-      sessionSearchIndexer,
-      blueprintSupervisor
+      sessionSearchIndexer
     }),
     onSettingsUpdated: () => reloadSettings(),
     onRefreshQuota: (opts) => (quotaSampler ? quotaSampler.sampleNow(opts) : null),
@@ -1948,23 +1945,6 @@ async function startOwnedSidecar(options, dataDir, release) {
       });
     }
 
-    if (!options.disableBlueprintSupervisor && process.env.TIANGONG_DISABLE_BLUEPRINT_SUPERVISOR !== '1') {
-      const effectiveBlueprintAppDataDir = options.appDataDir || (options.dataDir ? join(dataDir, '.isolated-app') : undefined);
-      blueprintSupervisor = startBlueprintSupervisor({
-        dataDir,
-        appDataDir: effectiveBlueprintAppDataDir,
-        quotaSamplesPath: options.quotaSamplesPath,
-        getSettings: () => currentSettings,
-        env: options.env || process.env,
-        onStateChanged: (evt) => {
-          if (cdpBridge && evt) {
-            void cdpBridge.broadcastEvent('blueprint-cycle-changed', evt);
-          }
-        },
-        ...(options.blueprintSupervisorOptions || {})
-      });
-    }
-
     if (evolutionMaintainer) {
       evolutionMaintainer.start();
     }
@@ -2097,15 +2077,6 @@ async function startOwnedSidecar(options, dataDir, release) {
           // 忽略跨会话全文检索索引器停机异常
         }
         sessionSearchIndexer = null;
-      }
-
-      if (blueprintSupervisor) {
-        try {
-          blueprintSupervisor.stop();
-        } catch {
-          // 忽略蓝图换脑驱动器停机异常
-        }
-        blueprintSupervisor = null;
       }
 
       if (signalHandlers) {

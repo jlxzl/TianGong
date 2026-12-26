@@ -281,7 +281,7 @@ test('A2 注入结果回采: 触发 ui_craft / sculta_3d / swarm_playbook 注入
     }, { ...env, now: now + 100 });
     assert.equal(s3dRes.injectSteps?.length, 1);
 
-    // 3. Swarm 配表注入 -> swarm_playbook
+    // 3. Swarm 配表注入 -> swarm_role_table
     const swarmRes = dispatchHookEvent('PreInvocation', {
       conversationId: 'c-sig-swarm',
       workspacePaths: [virtualWs],
@@ -307,11 +307,11 @@ test('A2 注入结果回采: 触发 ui_craft / sculta_3d / swarm_playbook 注入
     assert.equal(s3dSig.fingerprint, 'sculta_3d:intent');
     assert.deepEqual(s3dSig.payload, { channel: 'sculta_3d', signal: 'intent' });
 
-    const swarmSig = records.find((r) => r.target === 'swarm_playbook');
+    const swarmSig = records.find((r) => r.target === 'swarm_role_table');
     assert.ok(swarmSig);
     assert.equal(swarmSig.conversationId, 'c-sig-swarm');
-    assert.equal(swarmSig.fingerprint, 'swarm_playbook:command');
-    assert.deepEqual(swarmSig.payload, { channel: 'swarm_playbook', signal: 'command' });
+    assert.equal(swarmSig.fingerprint, 'swarm_role_table:command');
+    assert.deepEqual(swarmSig.payload, { channel: 'swarm_role_table', signal: 'command' });
 
     // 4. 关闭 evolution.frictionCollectionEnabled 或 evolution.enabled 时不再追加信号
     saveSettings({

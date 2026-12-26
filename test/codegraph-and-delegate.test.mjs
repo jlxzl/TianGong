@@ -9,10 +9,9 @@ import { DatabaseSync } from 'node:sqlite';
 
 import { detectCodegraphWorkspace, formatCodegraphInjectMessage } from '../src/core/codegraph-detect.mjs';
 import { analyzeTurnResearchExploration } from '../src/modules/quota-guard/on-demand-inject.mjs';
-import { inspectSubagentPromptMode } from '../src/modules/quota-guard/blueprint-guard.mjs';
+import { inspectSubagentPromptMode } from '../src/modules/quota-guard/helpers.mjs';
 import { saveSettings } from '../src/core/settings.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
-import { bindBlueprintConversation, writeBlueprint } from '../src/core/blueprint.mjs';
 
 const BASE_NOW = Date.parse('2026-12-19T06:10:00Z');
 const ts = (sec) => new Date(Date.parse('2026-12-19T06:00:00Z') + sec * 1000).toISOString();
@@ -362,16 +361,7 @@ test('单会话 [delegate] 胶水委派：L2 路由、同轮 TOCTOU 防竞态、
   env.addConv(convId);
   const validPrompt = '[delegate]\n写范围: src/a.ts, src/b.ts\n目标: 将「具体机构」替换为「托盘归属」';
 
-  // 2) 缺「写范围:」被拒绝
-  const badRes = dispatchHookEvent('PreToolUse', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot],
-    toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Role: 'Rename Glue', Prompt: '[delegate]\n改文案', Model: 'flash' } }
-  }, { ...env, now: BASE_NOW });
-  assert.equal(badRes.decision, 'deny');
-  assert.match(badRes.reason, /写范围/);
-
-  // 3) 合规 [delegate] 放行 + 路由至 L2 + 尾注；同轮紧接着发第 2 个 [delegate] 或并行 edit_file 被 TOCTOU 预占租约拦截（[M4] 回归）
+  // 2) 合规 [delegate] 放行 + 自动路由至 L2 + 附加胶水约束尾注
   const okFlash = dispatchHookEvent('PreToolUse', {
     conversationId: convId,
     workspacePaths: [env.workspaceRoot, wsB],
@@ -381,41 +371,7 @@ test('单会话 [delegate] 胶水委派：L2 路由、同轮 TOCTOU 防竞态、
   assert.equal(okFlash.overwrite?.Model, 'Gemini Helium (XHigh)');
   assert.match(okFlash.overwrite?.Prompt || '', /【天工胶水委派】/);
 
-  const denyParallelGlue = dispatchHookEvent('PreToolUse', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot, wsB],
-    toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Role: 'Glue 2', Prompt: validPrompt, Model: 'flash' } }
-  }, { ...env, now: BASE_NOW + 600 });
-  assert.equal(denyParallelGlue.decision, 'deny');
-  assert.match(denyParallelGlue.reason, /串行单在途/);
-
-  const denyParallelEditWsB = dispatchHookEvent('PreToolUse', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot, wsB],
-    toolCall: { name: 'edit_file', args: { Path: join(wsB, 'src/other.ts'), Target: 'a', Replacement: 'b' } }
-  }, { ...env, now: BASE_NOW + 650 });
-  assert.equal(denyParallelEditWsB.decision, 'deny', '多工作区第二工作区 wsB 也必须受在途防冲突保护（[m4]）');
-  assert.match(denyParallelEditWsB.reason, /单会话胶水防冲突/);
-
-  // 4) 工作区外 scratch 文件与 .tiangong/ 文件不受临时防冲突锁影响
-  const allowOutside = dispatchHookEvent('PreToolUse', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot, wsB],
-    toolCall: { name: 'write_file', args: { Path: join(env.root, 'outside-scratch.txt'), Content: 'ok' } }
-  }, { ...env, now: BASE_NOW + 700 });
-  assert.notEqual(allowOutside?.decision, 'deny');
-
-  // 5) 新派出的 self 入库转为 IDLE 后，立即释放预占租约与防冲突锁；独立会话测试省略 Model 与显式具名模型
-  env.registerSubagent(convId, 'sub-glue-finished', {
-    role: 'Rename Glue', typeName: 'self', status: 'CASCADE_RUN_STATUS_IDLE'
-  });
-  const allowAfterIdle = dispatchHookEvent('PreToolUse', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot, wsB],
-    toolCall: { name: 'edit_file', args: { Path: join(wsB, 'src/other.ts'), Target: 'a', Replacement: 'b' } }
-  }, { ...env, now: BASE_NOW + 800 });
-  assert.notEqual(allowAfterIdle?.decision, 'deny');
-
+  // 3) 显式指定具名模型时不覆盖 Model，仍附加胶水尾注
   const convExplicit = 'conv-del-explicit';
   env.addConv(convExplicit);
   const okExplicit = dispatchHookEvent('PreToolUse', {
@@ -426,43 +382,6 @@ test('单会话 [delegate] 胶水委派：L2 路由、同轮 TOCTOU 防竞态、
   assert.equal(okExplicit.decision, 'allow');
   assert.equal(okExplicit.overwrite?.Model, undefined);
   assert.match(okExplicit.overwrite?.Prompt || '', /【天工胶水委派】/);
-
-  // 6) 未核实完成态工程蓝图（status=completed 但缺 landed 凭据）绝不可被 [delegate] 绕过（[M3] 回归）
-  const convBp = 'conv-del-unverified-bp';
-  env.addConv(convBp);
-  const bpPath = join(env.workspaceRoot, '.tiangong', 'swarm-blueprint.json');
-  writeBlueprint(bpPath, {
-    version: 2,
-    id: 'bp-unverified-done',
-    kind: 'engineering',
-    orchestration: 'swarm',
-    status: 'completed',
-    workspaceRoot: env.workspaceRoot,
-    activeConversationId: convBp,
-    phases: [{
-      id: 'p1',
-      title: 'Phase 1',
-      status: 'completed',
-      stages: {
-        build: {
-          status: 'completed',
-          waves: [{
-            id: 'w1',
-            slices: [{ id: 's1', owner: 'eng-1', tier: 'l2', writeScopes: ['src/a.ts'], dependsOn: [], verifyCmd: 'npm test', status: 'completed' }]
-          }]
-        }
-      }
-    }]
-  });
-  bindBlueprintConversation(convBp, env.workspaceRoot, { blueprintPath: bpPath, dataDir: env.dataDir, now: BASE_NOW + 2000 });
-
-  const denyUnverifiedBp = dispatchHookEvent('PreToolUse', {
-    conversationId: convBp,
-    workspacePaths: [env.workspaceRoot],
-    toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Role: 'Rename Glue', Prompt: validPrompt, Model: 'flash' } }
-  }, { ...env, now: BASE_NOW + 2100 });
-  assert.equal(denyUnverifiedBp.decision, 'deny');
-  assert.match(denyUnverifiedBp.reason, /蓝图/);
 });
 
 test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、跨轮唤醒及直连 MCP / Git 引号防绕过', (t) => {
@@ -479,7 +398,36 @@ test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、�
     writeFileSync(join(env.workspaceRoot, rel), bigV2(rel), 'utf8');
   }
 
-  // 场景 A：主会话改 1 文件 + [delegate] 改 3 文件 -> 合并 4 文件拦截；随后派盲审漏审 glue1-3 仍拦，补审全 4 文件放行
+  // 场景 A：主会话改 1 文件 + [delegate] 改 3 文件 -> 合并 4 文件未审拦截；补派独立只读审查员后放行
+  const convAUnrev = 'conv-merge-unrev';
+  const subGlueUnrev = 'sub-glue-unrev';
+  env.addConv(convAUnrev);
+  env.writeTranscript(convAUnrev, [
+    { type: 'USER_INPUT', step_index: 1, created_at: ts(1) },
+    makeToolTurn(2, 2, [{ name: 'edit_file', args: { Path: 'src/core.ts', Target: "export const v = 'src/core.ts-v1';", Replacement: bigV2('src/core.ts').trimEnd() } }]),
+    makeToolTurn(3, 5, [{ name: 'invoke_subagent', args: { TypeName: 'self', Role: 'Glue 核验', Prompt: '[delegate]\n写范围: src/glue*.ts\n修改并检查代码改动', Model: 'flash' } }]),
+    makeGeneric(4, 6, `Created the following subagent:\n${JSON.stringify({ conversationId: subGlueUnrev }, null, 2)}`),
+    { type: 'SYSTEM_MESSAGE', step_index: 5, created_at: ts(15), content: `[Message] timestamp=${ts(15)} sender=${subGlueUnrev} priority=MESSAGE_PRIORITY_HIGH content=完成` }
+  ]);
+  env.registerSubagent(convAUnrev, subGlueUnrev, {
+    role: 'Glue 核验',
+    typeName: 'self',
+    spawnStepIndex: 3,
+    entries: [
+      { type: 'SYSTEM_MESSAGE', step_index: 0, created_at: ts(6), content: `[Message] sender=${convAUnrev} content=[delegate]\n写范围: src/glue*.ts\n改名` },
+      makeToolTurn(1, 10, [
+        { name: 'edit_file', args: { Path: 'src/glue1.ts', Target: "export const v = 'src/glue1.ts-v1';", Replacement: bigV2('src/glue1.ts').trimEnd() } },
+        { name: 'edit_file', args: { Path: 'src/glue2.ts', Target: "export const v = 'src/glue2.ts-v1';", Replacement: bigV2('src/glue2.ts').trimEnd() } },
+        { name: 'edit_file', args: { Path: 'src/glue3.ts', Target: "export const v = 'src/glue3.ts-v1';", Replacement: bigV2('src/glue3.ts').trimEnd() } }
+      ])
+    ]
+  });
+  const stopAMiss = dispatchHookEvent('Stop', {
+    conversationId: convAUnrev, workspacePaths: [env.workspaceRoot], terminationReason: 'NO_TOOL_CALL', fullyIdle: true, executionNum: 0, lastUserInput: '#skip-verify'
+  }, { ...env, now: BASE_NOW });
+  assert.equal(stopAMiss.decision, 'continue');
+  assert.match(stopAMiss.reason, /代码审查门禁/);
+
   const convA = 'conv-merge-full';
   const subGlueA = 'sub-glue-a';
   const subRevA = 'sub-rev-a';
@@ -511,25 +459,6 @@ test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、�
     typeName: 'research',
     spawnStepIndex: 6,
     entries: [
-      makeToolTurn(1, 22, [{ name: 'read_file', args: { Path: 'src/core.ts' } }]),
-      makeGeneric(2, 23, makeReadOutput(bigV2('src/core.ts'))),
-      makeToolTurn(3, 25, [{ name: 'send_message', args: { Recipient: convA, Message: 'core.ts 0/0/0' } }]),
-      makeGeneric(4, 26, 'Sent message.')
-    ]
-  });
-  const stopAMiss = dispatchHookEvent('Stop', {
-    conversationId: convA, workspacePaths: [env.workspaceRoot], terminationReason: 'NO_TOOL_CALL', fullyIdle: true, executionNum: 0, lastUserInput: '#skip-verify'
-  }, { ...env, now: BASE_NOW });
-  assert.equal(stopAMiss.decision, 'continue');
-  assert.match(stopAMiss.reason, /独立审查已回报但覆盖不完整/);
-  assert.match(stopAMiss.reason, /glue1\.ts/);
-
-  // 补审全部 4 文件后放行
-  env.registerSubagent(convA, subRevA, {
-    role: 'Code Reviewer',
-    typeName: 'research',
-    spawnStepIndex: 6,
-    entries: [
       makeToolTurn(1, 22, files.map((f) => ({ name: 'read_file', args: { Path: f } }))),
       ...files.map((f, idx) => makeGeneric(2 + idx, 23, makeReadOutput(bigV2(f)))),
       makeToolTurn(8, 25, [{ name: 'send_message', args: { Recipient: convA, Message: '全部 4 文件 0/0/0' } }]),
@@ -539,7 +468,7 @@ test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、�
   const stopAPass = dispatchHookEvent('Stop', {
     conversationId: convA, workspacePaths: [env.workspaceRoot], terminationReason: 'NO_TOOL_CALL', fullyIdle: true, executionNum: 0, lastUserInput: '#skip-verify'
   }, { ...env, now: BASE_NOW + 500 });
-  assert.notEqual(stopAPass?.decision, 'continue', `补审覆盖全部 4 文件后应放行，实际拦截：${stopAPass?.reason}`);
+  assert.notEqual(stopAPass?.decision, 'continue', `完成独立只读审查后应放行，实际拦截：${stopAPass?.reason}`);
 
   // 场景 B（堵 [C1] / [M1] / 漏口 1）：分别独立验证直连 eager MCP、call_mcp_tool 写工具、引号包裹 git --output 均被拒认
   const fullReads3 = [
@@ -637,7 +566,7 @@ test('审查与实机门禁闭环：合并 [delegate] 写入、补审放行、�
     conversationId: convCross, workspacePaths: [env.workspaceRoot], terminationReason: 'NO_TOOL_CALL', fullyIdle: true, executionNum: 0, lastUserInput: '#skip-verify'
   }, { ...env, now: BASE_NOW + 4000 });
   assert.equal(stopCrossReview.decision, 'continue', '跨轮唤醒 [delegate] 写入 3 文件应触发日常审查门禁');
-  assert.match(stopCrossReview.reason, /日常代码审查门禁/);
+  assert.match(stopCrossReview.reason, /代码审查门禁/);
 
   const stopCrossLive = dispatchHookEvent('Stop', {
     conversationId: convCross, workspacePaths: [env.workspaceRoot], terminationReason: 'NO_TOOL_CALL', fullyIdle: true, executionNum: 0, lastUserInput: '#skip-review'

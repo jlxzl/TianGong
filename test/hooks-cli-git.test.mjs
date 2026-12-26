@@ -14,9 +14,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { isGitCommitCommand } from '../src/modules/quota-guard/daily-review-guard.mjs';
 import { readEvents } from '../src/core/events.mjs';
-import { initBlueprint } from '../src/core/blueprint.mjs';
 import { createFixtureEnv } from './helpers/hooks-fixture.mjs';
-import { createBlueprintProof } from './helpers/blueprint-proof.mjs';
 
 test('CLI dispatch & hooks.json 启动器 Fail-Open：无关 CWD 正确解析且坏 stdin 永不非零退出', () => {
   const resPreInv = spawnSync(process.execPath, ['dist/hook-dispatch.mjs', 'PreInvocation'], {
@@ -400,39 +398,6 @@ test('PreToolUse(run_command): Major-3 回归 — -am "--dry-run"/-am "-h" 防�
     }, { ...env, now: now + 50 });
     assert.equal(denyMultiUnstaged.decision, 'deny');
     assert.match(denyMultiUnstaged.reason, /unstaged-leak\.txt:1/);
-  } finally {
-    env.cleanup();
-  }
-});
-
-test('Stop 已核验工程：同一候选的末位 fixer 退役较晚也不触发普通成员名门禁', () => {
-  const env = createFixtureEnv();
-  const now = Date.now();
-  try {
-    const workspaceRoot = join(env.root, 'ws-bp-verified');
-    const conversationId = 'c-stop-bp-verified';
-    mkdirSync(workspaceRoot);
-    const proof = createBlueprintProof({ ...env, workspaceRoot, conversationId, now: now + 4000 });
-    const started = initBlueprint({
-      kind: 'engineering', goal: '核实收尾豁免', envCheck: { checked: true },
-      phases: [{ id: 'P1', stages: {
-        build: { waves: [{ id: 'W1', slices: [{ id: 'S1', owner: 'fixer-final', writeScopes: ['src/a.mjs'], verifyCmd: 'npm test' }] }] },
-        review: { invariants: ['导出值正确'] }, verify: { entryPoints: ['cli'] }, land: { regressionCmd: 'npm test' }
-      } }]
-    }, proof.opts());
-    assert.equal(started.ok, true, JSON.stringify(started.validation));
-    assert.equal(proof.land('P1').blueprintStatus, 'completed');
-    const db = new DatabaseSync(join(env.appDataDir, 'conversation_summaries.db'));
-    try {
-      const changed = db.prepare('UPDATE conversation_summaries SET last_modified_time=? WHERE parent_conversation_id=? AND agent_name=?')
-        .run(new Date(now + 5000).toISOString(), conversationId, 'fixer-final');
-      assert.equal(changed.changes, 1);
-    } finally { db.close(); }
-    const resVerified = dispatchHookEvent('Stop', {
-      conversationId, workspacePaths: [workspaceRoot], terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true, continuationActive: false, executionNum: 0, lastUserInput: '收尾'
-    }, { ...env, now: now + 6000 });
-    assert.deepEqual(resVerified, {}, '有真实凭据的 completed 工程不应重复唤起补审');
   } finally {
     env.cleanup();
   }

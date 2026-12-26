@@ -14,10 +14,10 @@ description: >-
 1. **零废话直奔下一步**：
    - **严禁**重新全仓盘点或复述暂停前的长段历史进度；
    - 直接定位上一轮 `/pause` 停手前写明的「下一步起点」立即开工；
-   - 仅当期间经历过自动压缩或客户端重启导致上下文缺失时，才快速点读 `.tiangong/pause-checkpoint.md`（或 `.tiangong/execution-board.md`）找回精确起点与分支状态；若绑定工程蓝图，先运行 `blueprint-cli resume` 与 `status` 核对在途租约、工作树、`final_only` 累积待审态与 `manage_subagents(Action: "list")`（`subagent` 模式）后再续派。
+   - 仅当期间经历过自动压缩或客户端重启导致上下文缺失时，才快速点读 `.tiangong/pause-checkpoint.md`、`.tiangong/task-board.md` 或 `.tiangong/execution-board.md` 找回精确起点与分支状态。
 2. **按需恢复休眠断开的本地服务**：
    - 若当前任务依赖本地开发服务器或后台进程，先用天工 `dev_server_list` 核查状态，休眠断开的通过 `dev_server_start` 按需拉起，不要盲目另起无托管野进程；
    - 若此前保留了 `share` / `branch` 工作区或待验证命令，先核对一次最小状态再续跑。
 3. **按原定完整方案连续推进**：
    - 继续遵循此前已经拍板的方案与验收标准推进，不反复请示已确定的设计细节，仅在遇到新的需拍板决策或硬停止条件时再停下来询问；
-   - 若回来时因长休眠 + 大上下文触发天工冷启动熔断闸，尊重用户选择：用户附带 `#force` 则直接原地继续；若绑定工程蓝图且希望省冷启动费，可执行 `blueprint-cli yield` 交由 Sidecar 停旧启新，普通会话则走 `/handoff` 换新会话。
+   - 若回来时因长休眠 + 大上下文触发天工冷启动熔断闸，尊重用户选择：用户附带 `#force` 则直接原地继续，若希望省冷启动费则走 `/handoff` 换新会话。

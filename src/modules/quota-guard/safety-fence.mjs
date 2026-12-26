@@ -91,8 +91,17 @@ const SQL_NON_EXEC_PROGRAMS = new Set([
 const SQL_PRINT_ONLY_PROGRAMS = new Set(['echo', 'write-host', 'write-output', 'printf']);
 
 const SQL_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+const SQL_MAINTENANCE_DBS = new Set(['postgres', 'template1', 'master', 'msdb', 'mysql', 'sys', 'defaultdb']);
 const SQL_EXACT_LOCAL_FILE_RE = /^(?:--?(?:file|db|database)=)?([^\s'"`;|&()<>]+\.(?:db|sqlite|sqlite3))$/i;
 const SQL_SAFE_ENV_NAME_RE = /(test|dev|local|scratch|fixture)/i;
+const DOCKER_GLOBAL_VALUE_FLAGS = new Set([
+  '-H', '--host', '--url', '--context', '-c', '--connection', '--identity', '--config', '-l', '--log-level', '--tlscacert', '--tlscert', '--tlskey'
+]);
+const DOCKER_REMOTE_ENV_RE = /(?:^|[\s;|&])(?:\$env:)?(?:DOCKER_HOST|DOCKER_CONTEXT|DOCKER_TLS_VERIFY|DOCKER_CERT_PATH|PODMAN_HOST|PODMAN_CONNECTION|CONTAINER_HOST)\s*=/i;
+const DOCKER_EXEC_VALUE_FLAGS = new Set([
+  '-e', '--env', '--env-file', '-u', '--user', '-w', '--workdir', '--detach-keys'
+]);
+const DOCKER_LOCAL_CONTEXTS = new Set(['default', 'desktop-linux', 'rancher-desktop', 'colima', 'orbstack', 'podman']);
 
 const SAFETY_FENCE_KNOWN_PROGRAMS = new Set([
   ...Object.keys(ALIAS_MAP),
@@ -827,7 +836,104 @@ function extractEmbeddedBlocks(stageText) {
   return blocks;
 }
 
-function expandCommandText(rawCmd, { depth, inPowershell, inCmd, commands, state }) {
+function isLocalDockerHostSpec(rawHost) {
+  const val = String(rawHost || '').trim().replace(/^['"]|['"]$/g, '').toLowerCase();
+  if (!val) return true;
+  if (/^(?:unix|npipe):\/\//.test(val)) return true;
+  const tcp = /^(?:tcp|http|https):\/\/(\[[^\]]+\]|[^:/?\s]+)/.exec(val);
+  if (tcp) return isLoopbackHostValue(tcp[1]);
+  return isLoopbackHostValue(val);
+}
+
+function quoteShellArgIfNeeded(tok) {
+  const s = String(tok ?? '');
+  if (!s) return '""';
+  if (!/[\s"'`|&;<>()]/.test(s)) return s;
+  return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+}
+
+function extractContainerExecInner(rest) {
+  const tokens = tokenizeArgsSafe(rest);
+  let i = 0;
+  let remoteDaemon = false;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (!tok) { i += 1; continue; }
+    if (!tok.startsWith('-')) break;
+    const eqIdx = tok.indexOf('=');
+    const flag = eqIdx > 0 ? tok.slice(0, eqIdx) : tok;
+    const eqVal = eqIdx > 0 ? tok.slice(eqIdx + 1) : '';
+    if (flag === '-r' || flag === '--remote') {
+      remoteDaemon = true;
+      i += 1;
+      continue;
+    }
+    if (DOCKER_GLOBAL_VALUE_FLAGS.has(flag)) {
+      const val = eqIdx > 0 ? eqVal : (i + 1 < tokens.length ? tokens[i + 1] : '');
+      if (flag === '-H' || flag === '--host' || flag === '--url') {
+        if (!isLocalDockerHostSpec(val)) remoteDaemon = true;
+      } else if (flag === '--context' || flag === '-c' || flag === '--connection') {
+        if (val && !DOCKER_LOCAL_CONTEXTS.has(val.toLowerCase())) remoteDaemon = true;
+      } else if (flag === '--identity') {
+        remoteDaemon = true;
+      }
+      i += eqIdx > 0 ? 1 : 2;
+      continue;
+    }
+    if (!tok.startsWith('--')) {
+      const attachedHost = /^-H(.+)$/.exec(tok);
+      if (attachedHost) {
+        if (!isLocalDockerHostSpec(attachedHost[1])) remoteDaemon = true;
+        i += 1;
+        continue;
+      }
+      const attachedCtx = /^-c(.+)$/.exec(tok);
+      if (attachedCtx) {
+        if (!DOCKER_LOCAL_CONTEXTS.has(attachedCtx[1].toLowerCase())) remoteDaemon = true;
+        i += 1;
+        continue;
+      }
+      if (/^-[A-Za-z]*r[A-Za-z]*$/.test(tok)) {
+        remoteDaemon = true;
+        i += 1;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  if (i >= tokens.length || tokens[i].toLowerCase() !== 'exec') return null;
+  i += 1;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if (!tok) { i += 1; continue; }
+    if (tok === '--') { i += 1; break; }
+    if (!tok.startsWith('-')) break;
+    const eqIdx = tok.indexOf('=');
+    const flag = eqIdx > 0 ? tok.slice(0, eqIdx) : tok;
+    if (DOCKER_EXEC_VALUE_FLAGS.has(flag)) {
+      i += eqIdx > 0 ? 1 : 2;
+      continue;
+    }
+    if (/^-[euw].+/.test(tok) && !tok.startsWith('--')) {
+      i += 1;
+      continue;
+    }
+    i += 1;
+  }
+  if (i >= tokens.length) return null;
+  const container = tokens[i];
+  const innerTokens = tokens.slice(i + 1);
+  if (innerTokens.length === 0) return null;
+  return {
+    container,
+    remoteDaemon,
+    innerProgram: innerTokens[0].toLowerCase(),
+    innerArgs: innerTokens.slice(1),
+    innerCommand: innerTokens.map(quoteShellArgIfNeeded).join(' ')
+  };
+}
+
+function expandCommandText(rawCmd, { depth, inPowershell, inCmd, localDockerContainer = '', commands, state }) {
   const cleaned = stripStopParsingToken(rawCmd);
   if (!cleaned) return;
 
@@ -867,6 +973,23 @@ function expandCommandText(rawCmd, { depth, inPowershell, inCmd, commands, state
             depth: depth + 1,
             inPowershell: true,
             inCmd,
+            commands,
+            state
+          });
+          continue;
+        }
+      }
+
+      if ((program === 'docker' || program === 'podman') && depth < MAX_RECURSION_DEPTH) {
+        const execInfo = extractContainerExecInner(rest);
+        if (execInfo) {
+          const hasRemoteContainerEnv = DOCKER_REMOTE_ENV_RE.test(rawCmd) || DOCKER_REMOTE_ENV_RE.test(stageRaw);
+          const nextContainer = (execInfo.remoteDaemon || hasRemoteContainerEnv) ? '' : execInfo.container;
+          expandCommandText(execInfo.innerCommand, {
+            depth: depth + 1,
+            inPowershell: false,
+            inCmd: false,
+            localDockerContainer: nextContainer,
             commands,
             state
           });
@@ -918,6 +1041,7 @@ function expandCommandText(rawCmd, { depth, inPowershell, inCmd, commands, state
             depth: depth + 1,
             inPowershell,
             inCmd: program === 'cmd' ? true : inCmd,
+            localDockerContainer,
             commands,
             state
           });
@@ -950,6 +1074,7 @@ function expandCommandText(rawCmd, { depth, inPowershell, inCmd, commands, state
         rawRest: rest,
         pipelinePrograms,
         pipelineSqlTargets,
+        localDockerContainer,
         inPowershell: Boolean(inPowershell),
         inCmd: Boolean(inCmd)
       });
@@ -1880,7 +2005,7 @@ function isLoopbackHostValue(rawHost) {
   return false;
 }
 
-function isSingleSqlTargetSafeLocalEnv(program, args, sqlChunks) {
+function isSingleSqlTargetSafeLocalEnv(program, args, sqlChunks, { localDockerContainer = '' } = {}) {
   const localDbFiles = [];
   const candidateDbNames = [];
   let hasLocalHost = false;
@@ -1957,19 +2082,45 @@ function isSingleSqlTargetSafeLocalEnv(program, args, sqlChunks) {
     }
   }
 
-  // 对已去外层 Shell 引号的 SQL chunk 剥注释后校验全部 DROP DATABASE 目标库名
-  const dropDbRe = /\bDROP\s+DATABASE\s+(?:IF\s+EXISTS\s+)?[`"\[]?([A-Za-z0-9_.-]+)[`"\]]?/gi;
+  // 对已去外层 Shell 引号的 SQL chunk 剥注释后校验全部 DROP DATABASE 目标库名与是否含其他破坏性语句
+  // 严格统计 DROP DATABASE 总数，任何未能解析为纯 ASCII 标识符的语句（如 $PROD_DB、中文引号库名等）一律 Fail-Closed
+  const dropDbRe = /\bDROP\s+DATABASE\s+(?:IF\s+EXISTS\s+)?(?:[`"\[]?([A-Za-z0-9_.-]+)[`"\]]?)(?=$|[\s;,])/gi;
   const dropDbNames = [];
+  let hasNonDropDbDestructiveStmt = false;
+  let hasUnparsedDropDbStmt = false;
   for (const chunk of sqlChunks) {
     const strippedChunk = stripSqlComments(chunk);
+    const totalDropDbStmts = (strippedChunk.match(/\bDROP\s+DATABASE\b/gi) || []).length;
     dropDbRe.lastIndex = 0;
+    let matchedInChunk = 0;
     let dropDbMatch;
     while ((dropDbMatch = dropDbRe.exec(strippedChunk)) !== null) {
       dropDbNames.push(dropDbMatch[1]);
+      matchedInChunk += 1;
+    }
+    if (matchedInChunk !== totalDropDbStmts) {
+      hasUnparsedDropDbStmt = true;
+    }
+    for (const stmt of splitSqlStatements(strippedChunk)) {
+      if (/\bDROP\s+(?:TEMPORARY\s+)?(?:TABLE|SCHEMA|USER|ROLE|VIEW)\b/i.test(stmt)) {
+        hasNonDropDbDestructiveStmt = true;
+      } else if (/\bTRUNCATE\s+TABLE\b/i.test(stmt) || (program !== 'truncate' && /\bTRUNCATE\s+(?!-)[A-Za-z_`"\[]/i.test(stmt))) {
+        hasNonDropDbDestructiveStmt = true;
+      } else {
+        const delMatch = /\bDELETE\s+(?:(?:LOW_PRIORITY|QUICK|IGNORE)\s+)*FROM\s+[`"\[\]A-Za-z0-9_.-]+([\s\S]*)$/i.exec(stmt);
+        if (delMatch && !/\bWHERE\b/i.test(delMatch[1] || '')) {
+          hasNonDropDbDestructiveStmt = true;
+        }
+      }
     }
   }
-  if (dropDbNames.some((name) => !SQL_SAFE_ENV_NAME_RE.test(name))) {
+  if (hasUnparsedDropDbStmt || dropDbNames.some((name) => !SQL_SAFE_ENV_NAME_RE.test(name))) {
     return false;
+  }
+
+  // 本地隔离测试容器内直连 unix socket（无显式远端 -h）视为本地主机
+  if (!hasRemoteHost && !hasLocalHost && localDockerContainer && SQL_SAFE_ENV_NAME_RE.test(localDockerContainer)) {
+    hasLocalHost = true;
   }
 
   // 1) 仅当未显式指定非环回远端主机且独立路径参数均为安全测试库文件时才按本地文件豁免
@@ -1979,7 +2130,15 @@ function isSingleSqlTargetSafeLocalEnv(program, args, sqlChunks) {
 
   if (hasRemoteHost || !hasLocalHost) return false;
 
-  // 2) 本地主机时，合并命令行库名与 DROP DATABASE 目标库名并逐一校验
+  // 2) 纯 DROP DATABASE 测试库时，允许经维护库（如 -d postgres / master）执行删除目标测试库
+  if (!hasNonDropDbDestructiveStmt && dropDbNames.length > 0) {
+    const nonMaintDbs = candidateDbNames.filter((name) => !SQL_MAINTENANCE_DBS.has(String(name || '').toLowerCase()));
+    if (nonMaintDbs.every((name) => SQL_SAFE_ENV_NAME_RE.test(name))) {
+      return true;
+    }
+  }
+
+  // 3) 其他本地主机破坏性语句，合并命令行库名与 DROP DATABASE 目标库名并逐一校验
   candidateDbNames.push(...dropDbNames);
   if (candidateDbNames.length > 0) {
     return candidateDbNames.every((name) => SQL_SAFE_ENV_NAME_RE.test(name));
@@ -1990,12 +2149,13 @@ function isSingleSqlTargetSafeLocalEnv(program, args, sqlChunks) {
 
 function isSqlSafeLocalEnvExempt(cmd) {
   const sqlChunks = collectSqlInspectChunks(cmd);
+  const opts = { localDockerContainer: cmd.localDockerContainer || '' };
   if (!SQL_CLIENT_PROGRAMS.has(cmd.program) && Array.isArray(cmd.pipelineSqlTargets) && cmd.pipelineSqlTargets.length > 0) {
     return cmd.pipelineSqlTargets.every((target) =>
-      isSingleSqlTargetSafeLocalEnv(target.program, target.args, sqlChunks)
+      isSingleSqlTargetSafeLocalEnv(target.program, target.args, sqlChunks, opts)
     );
   }
-  return isSingleSqlTargetSafeLocalEnv(cmd.program, cmd.args || [], sqlChunks);
+  return isSingleSqlTargetSafeLocalEnv(cmd.program, cmd.args || [], sqlChunks, opts);
 }
 
 function checkSqlRule(cmd) {

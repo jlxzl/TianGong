@@ -27,16 +27,14 @@ const t2DirectSources = [
 
 // 冷启动按近期日志分档，采到真实文件时间后由本机历史替代。重任务另限并发，避免同时拉起多棵进程树。
 const heavy = new Set([
-  'dev-servers-supervisor', 'dev-servers-topo', 'w2b-replay', 'engineering-dispatch-v2',
-  'blueprint-flow', 'blueprint-regressions', 'blueprint-wave', 'repo-hygiene-audit',
-  'review-convergence-v18', 'hooks-cli-git'
+  'dev-servers-supervisor', 'dev-servers-topo', 'w2b-replay',
+  'repo-hygiene-audit', 'hooks-cli-git'
 ].map(name => `test/${name}.test.mjs`));
 const DYNAMIC_HEAVY_MS = 25_000;
 const cold = new Map([...heavy].map((file, i) => [file, i < 3 ? 50_000 : 35_000]));
 cold.set(timing, 9_000);
 cold.set('test/hooks.test.mjs', 4_000);
 cold.set('test/hooks-cli-git.test.mjs', 15_000);
-cold.set('test/blueprint.test.mjs', 3_000);
 cold.set('test/settings-panel.test.mjs', 15_000);
 cold.set('test/sidecar-bridge.test.mjs', 18_000);
 const cpus = availableParallelism();
@@ -153,7 +151,7 @@ const indirect = [
   [/^src\/hooks\/|^src\/modules\/quota-guard\//, /^(hooks|hooks-cli-git|fresh-env-e2e)\./],
   [/^src\/mcp\//, /^mcp-and-bundle\./],
   [/^src\/sidecar\/.*\.mjs$/, /^(sidecar-bridge|w3a-build-sidecar)\./],
-  [/^src\/cli\//, /^(cli-contract-and-output|evolution-cli|blueprint|blueprint-flow|blueprint-regressions|blueprint-supervisor|fresh-env-e2e)\./],
+  [/^src\/cli\//, /^(cli-contract-and-output|evolution-cli|fresh-env-e2e)\./],
   [/^scripts\/replay-memory-evolution\.mjs$/, /^w2b-replay\./],
   [/^scripts\/replay-evolution-labels\.mjs$/, /^w2a-rules-replay\./],
   [/^scripts\/replay-command-guard\.mjs$/, /^w3a-replay\./],

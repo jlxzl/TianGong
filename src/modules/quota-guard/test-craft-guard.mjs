@@ -14,7 +14,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isAutomationHookPayload, isSwarmSystemRoleName } from '../../core/antigravity-db.mjs';
-import { captureBlueprintSnapshot } from '../../core/blueprint-snapshot.mjs';
+import { captureWorkspaceSnapshot } from '../../core/workspace-snapshot.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { requirePlainPath } from '../../core/plain-path.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
@@ -57,7 +57,7 @@ import {
   unwrapArray,
   unwrapString
 } from './live-verification-guard.mjs';
-import { countTranscriptCompactions } from '../../core/session-health.mjs';
+import { countTranscriptCompactions } from '../../core/compaction-tracker.mjs';
 
 const RETRY_WINDOW_MS = 10 * 60 * 1000;
 const HOST_TRUNCATED_FILE_RE = /^The tool's output was truncated due to being too long\. You can find the full output in a file at (file:\/\/\/[^\s\r\n]+?)\.?(?:\s|$)/;
@@ -477,7 +477,7 @@ export function sealWorkspaceTestReceipts(payload, ctx) {
 
     const loadedTiers = loadTestTiers(wsRoot);
     const contract = loadedTiers.valid ? loadedTiers.config : null;
-    const currentSnapshot = captureBlueprintSnapshot(wsRoot);
+    const currentSnapshot = captureWorkspaceSnapshot(wsRoot);
     let sealedCount = 0;
     let failedObservedCount = 0;
     const toDrop = [];
@@ -771,7 +771,7 @@ export function evaluateTestCommandPreToolUse(payload, toolName, args, ctx, { ge
     let cachedSnapshot = null;
     const getSnapshot = () => {
       if (cachedSnapshot === null) {
-        cachedSnapshot = captureBlueprintSnapshot(wsRoot);
+        cachedSnapshot = captureWorkspaceSnapshot(wsRoot);
       }
       return cachedSnapshot;
     };

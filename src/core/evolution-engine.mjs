@@ -67,7 +67,6 @@ import {
   readTranscriptIncrementalChunk
 } from './friction-collector.mjs';
 import { isDeepStrictEqual } from 'node:util';
-import { engineeringDrafts } from './engineering-experience.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { extractCommandProgram, isSafeConversationId } from './insights-contract.mjs';
 import { buildEvolveRoundPrompt, ensureEvolveProject, getEvolveRulesPath } from './evolve-workspace.mjs';
@@ -2789,24 +2788,8 @@ export function applyInboxProposalDecision({
   const rawDraft = proposal.draftPayload || {};
   const cleanStackTagOverride = typeof stackTag === 'string' ? stackTag.trim() : '';
   const fromReport = proposal.evidence?.source === 'evolve_report';
-  const engineering = proposal.evidence?.source === 'engineering_experience';
-  if (engineering) {
-    // 采样与审批之间可能已返修、过期或关闭学习。只重读原物理工作区，不允许覆盖落地范围。
-    try {
-      if (workspaceRoot) {
-        normalizedWsRoot = normalizeWorkspaceRoot(workspaceRoot, { collapseWorktree: false });
-        normalizedWsHash = computeWorkspaceHash(normalizedWsRoot, { collapseWorktree: false });
-      }
-      if (!proposal.workspaceHash || effectiveKind !== 'memory_private' || cleanStackTagOverride ||
-          (workspaceRoot && normalizedWsHash !== proposal.workspaceHash)) {
-        return { ok: false, reason: 'scope_mismatch', error: '工程经验仅能保存为原工作区的私有记忆。' };
-      }
-      const live = engineeringDrafts(resolvedDataDir, nowMs, new Set(), proposal.workspaceHash);
-      if (!live.some(p => p.dedupeKey === proposal.dedupeKey && p.title === proposal.title &&
-          p.evidence.sampleDigest === proposal.evidence.sampleDigest && JSON.stringify(p.draftPayload) === JSON.stringify(rawDraft))) throw Error();
-    } catch {
-      return { ok: false, reason: 'insufficient_evidence', error: '当前工程样本不能复核原提案，请等待下次采集。' };
-    }
+  if (proposal.evidence?.source === 'engineering_experience') {
+    return { ok: false, reason: 'obsolete_source', error: '旧版蓝图工程经验来源已随 v2.0.0 退役，请拒绝或归档该旧提案。' };
   }
   const allowReportGlobalHint =
     proposal.evidence?.sourceKind === 'semantic' &&
@@ -2881,7 +2864,7 @@ export function applyInboxProposalDecision({
 
     const upsertRes = materializeMemoryFile(null, {
       proposalId: proposal.id,
-      createOnly: fromReport || engineering, supersedes: vd.supersedes,
+      createOnly: fromReport, supersedes: vd.supersedes,
       workspaceRoot: scope === 'project_private' && normalizedWsHash === memWsHash ? normalizedWsRoot : '',
       upsert: {
         workspaceHash: memWsHash,

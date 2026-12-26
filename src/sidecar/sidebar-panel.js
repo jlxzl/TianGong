@@ -1478,7 +1478,7 @@ import { createReleaseNotesModalController } from '../ui/release-notes-modal.ts'
         }
         return;
       }
-      if (name === 'insights-updated' || name === 'blueprint-cycle-changed') {
+      if (name === 'insights-updated') {
         overviewSnapshotStore.markAllStale();
         if (mountedPanel && typeof mountedPanel.notifyInsightsUpdated === 'function') {
           mountedPanel.notifyInsightsUpdated();

@@ -16,7 +16,6 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isAutomationHookPayload } from '../../core/antigravity-db.mjs';
-import { resolveWorkspaceHintFromPayload } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import {
   HYGIENE_SEVERITIES,
@@ -25,7 +24,7 @@ import {
   formatHygieneFindings
 } from '../../core/repo-hygiene-audit.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
-import { hasEscapeHatch } from './helpers.mjs';
+import { hasEscapeHatch, resolveWorkspaceHintFromPayload } from './helpers.mjs';
 import {
   extractFirstProgram,
   isScratchOrTempPath,

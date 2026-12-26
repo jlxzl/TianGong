@@ -30,7 +30,6 @@ export const DEPLOY_FILES = Object.freeze([
   'skills/resume/SKILL.md',
   'skills/review/SKILL.md',
   'skills/sculta-3d/SKILL.md',
-  'skills/swarm-playbook/SKILL.md',
   'skills/test-craft/SKILL.md',
   'skills/ui-craft/SKILL.md',
   'skills/ui-craft/references/lexicon.md',
@@ -43,8 +42,7 @@ export const DEPLOY_FILES = Object.freeze([
   'dist/sidecar.mjs',
   'dist/statistics-worker.mjs',
   'dist/relaunch-worker.mjs',
-  'dist/relay-cli.mjs',
-  'dist/blueprint-cli.mjs',
+  'dist/verification-cli.mjs',
   'dist/ui-audit-cli.mjs',
   'dist/hygiene-audit-cli.mjs',
   'dist/evolution-cli.mjs',
@@ -104,10 +102,12 @@ export const REQUIRED_CORE_FILES = Object.freeze([
 
 /**
  * 热更新升级时自动安全清理的历史已废弃文件清单（带原子回滚）
- * 注：dist/relay-cli.mjs 为兼容 v1.12.0 及更早客户端热更新暂以退役桩随包保留，不列入此处以免触发旧版冲突校验。
  */
 export const OBSOLETE_DEPLOY_FILES = Object.freeze([
-  'skills/relay/SKILL.md'
+  'skills/relay/SKILL.md',
+  'skills/swarm-playbook/SKILL.md',
+  'dist/relay-cli.mjs',
+  'dist/blueprint-cli.mjs'
 ]);
 
 const SEMVER_REGEX = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/;

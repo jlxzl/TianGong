@@ -16,7 +16,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
-import { captureBlueprintSnapshot } from './blueprint-snapshot.mjs';
+import { captureWorkspaceSnapshot } from './workspace-snapshot.mjs';
 import { matchGlob, normalizeSlashes } from './path-glob.mjs';
 import { requirePlainPath } from './plain-path.mjs';
 import { redactCredentialText, redactSensitiveText } from './privacy-redact.mjs';
@@ -664,7 +664,7 @@ function gitDiffMetaBetween(workspaceRoot, fromHead, toHead) {
 export function captureTestReceiptSnapshot(workspaceRoot) {
   const root = String(workspaceRoot || '').trim();
   if (!root || !isAbsolute(root)) return { ok: false, reason: '无效的工作区绝对路径' };
-  const snap = captureBlueprintSnapshot(root);
+  const snap = captureWorkspaceSnapshot(root);
   if (!snap.ok) return { ok: false, reason: snap.reason || '无法采集工作树快照' };
 
   const deletedSet = new Set(snap.deletedFiles || []);
@@ -763,7 +763,7 @@ export function evaluateReceiptDelta(workspaceRoot, receipt, options = {}) {
   }
 
   const root = resolve(String(workspaceRoot || ''));
-  const current = options.currentSnapshot || captureBlueprintSnapshot(root);
+  const current = options.currentSnapshot || captureWorkspaceSnapshot(root);
   if (!current?.ok) {
     return failD('无法取得当前稳定工作树快照，按保守策略重跑');
   }
@@ -1253,7 +1253,7 @@ export function sealTestReceipt(workspaceRoot, dataDir, pendingId, outcome, opti
   const now = options.now ?? Date.now();
   if (!workspaceRoot || !dataDir || !pendingId) return { sealed: false, reason: '参数不完整' };
 
-  const currentSnap = options.currentSnapshot || captureBlueprintSnapshot(workspaceRoot);
+  const currentSnap = options.currentSnapshot || captureWorkspaceSnapshot(workspaceRoot);
   if (!currentSnap?.ok) return { sealed: false, reason: '无法复核当前工作树快照' };
 
   const report = outcome?.report || (typeof outcome?.outputText === 'string' ? parseTestReport(outcome.outputText) : null);
@@ -1379,7 +1379,7 @@ export function findBestReceiptVerdict(workspaceRoot, targetClass, options = {})
     .sort((a, b) => Number(b.sealedAt || 0) - Number(a.sealedAt || 0));
   if (!eligible.length) return null;
 
-  const currentSnapshot = options.currentSnapshot || captureBlueprintSnapshot(workspaceRoot);
+  const currentSnapshot = options.currentSnapshot || captureWorkspaceSnapshot(workspaceRoot);
   if (!currentSnapshot?.ok) return null;
 
   return evaluateReceiptDelta(workspaceRoot, eligible[0], {

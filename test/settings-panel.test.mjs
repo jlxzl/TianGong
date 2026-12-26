@@ -908,7 +908,7 @@ test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、
   const subQualitySafety = findAstNodeById(panelTemplateAst, 'settings-subpanel-guards-quality-safety');
   const subSkills = findAstNodeById(panelTemplateAst, 'settings-subpanel-guards-skills');
   assert.deepEqual(collectDirectFieldsetIds(subQuotaCache), ['fs-quota', 'fs-cache']);
-  assert.deepEqual(collectDirectFieldsetIds(subRoutingSwarm), ['fs-routing', 'fs-workflow', 'fs-session-cycle']);
+  assert.deepEqual(collectDirectFieldsetIds(subRoutingSwarm), ['fs-routing']);
   assert.deepEqual(collectDirectFieldsetIds(subQualitySafety), ['fs-daily-review', 'fs-live-verification', 'fs-safety-fence', 'fs-repo-hygiene']);
   assert.deepEqual(collectDirectFieldsetIds(subSkills), ['fs-ui-craft', 'fs-sculta-3d']);
   assert.equal(findAstNodeById(panelTemplateAst, 'fs-evolution')?.[1]?.['data-qg-controlled'], 'true');

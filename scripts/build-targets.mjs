@@ -57,8 +57,7 @@ export const SKILL_DISTRIBUTION_MANIFEST = Object.freeze({
   handoff: Object.freeze({ targets: Object.freeze(['ag']) }),
   pause: Object.freeze({ targets: Object.freeze(['ag']) }),
   resume: Object.freeze({ targets: Object.freeze(['ag']) }),
-  'sculta-3d': Object.freeze({ targets: Object.freeze(['ag']) }),
-  'swarm-playbook': Object.freeze({ targets: Object.freeze(['ag']) })
+  'sculta-3d': Object.freeze({ targets: Object.freeze(['ag']) })
 });
 
 const FORBIDDEN_AG_TOKENS = [

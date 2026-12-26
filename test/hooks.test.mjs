@@ -10,7 +10,6 @@ import { loadSettings, saveSettings } from '../src/core/settings.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import { readRoutingStats } from '../src/core/routing-stats.mjs';
 import { markStateKey } from '../src/core/state.mjs';
-import { initBlueprint } from '../src/core/blueprint.mjs';
 import { createFixtureEnv } from './helpers/hooks-fixture.mjs';
 
 test('PreInvocation 按需配置注入: 取消 SessionStart 全局广播、仅 /swarm 或活跃 Swarm 按指纹注入且严格无 metadata', () => {
@@ -565,110 +564,6 @@ test('PreInvocation: 规则 8 首轮冷启动熔断 + #force 与规则 9 双档�
   }
 });
 
-test('Stop: 未审查防偷懒兜底、三重防死循环、内置子代理/低配额/#skip-review 豁免', () => {
-  const env = createFixtureEnv();
-  const now = 1_795_800_000_000;
-  try {
-    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
-
-    // 仅有内置 research 与 monitor -> 不拦截
-    env.addChild('r1', 'research', 'c-stop-clean', 0);
-    env.addChild('m1', 'monitor', 'c-stop-clean', 0);
-    assert.deepEqual(dispatchHookEvent('Stop', {
-      conversationId: 'c-stop-clean',
-      terminationReason: 'NO_TOOL_CALL',
-      continuationActive: false,
-      executionNum: 0,
-      lastUserInput: '完成'
-    }, { ...env, now }), {});
-
-    // 派出过实施 worker 且无 review -> 首次提醒 continue
-    env.addChild('w1', 's4-impl', 'c-stop-miss', 1);
-    const first = dispatchHookEvent('Stop', {
-      conversationId: 'c-stop-miss',
-      terminationReason: 'NO_TOOL_CALL',
-      continuationActive: false,
-      executionNum: 0,
-      lastUserInput: '完成'
-    }, { ...env, now });
-    assert.equal(first.decision, 'continue');
-    assert.match(first.reason, /审改闭环门禁/);
-
-    // 模拟 Antigravity 2.31 实测行为：continuationActive 仍为 false 但 executionNum=1 -> 绝不二次拦截
-    const secondByExec = dispatchHookEvent('Stop', {
-      conversationId: 'c-stop-miss',
-      terminationReason: 'NO_TOOL_CALL',
-      continuationActive: false,
-      executionNum: 1,
-      lastUserInput: '完成'
-    }, { ...env, now });
-    assert.deepEqual(secondByExec, {});
-
-    // 即使 executionNum=0 再次触发，持久化去重键也绝不二次拦截
-    const secondByDedupe = dispatchHookEvent('Stop', {
-      conversationId: 'c-stop-miss',
-      terminationReason: 'NO_TOOL_CALL',
-      continuationActive: false,
-      executionNum: 0,
-      lastUserInput: '完成'
-    }, { ...env, now });
-    assert.deepEqual(secondByDedupe, {});
-
-    // continuationActive: true -> 不拦截
-    env.addChild('w2', 's4-impl', 'c-stop-cont', 1);
-    assert.deepEqual(dispatchHookEvent('Stop', {
-      conversationId: 'c-stop-cont',
-      terminationReason: 'NO_TOOL_CALL',
-      continuationActive: true,
-      executionNum: 0,
-      lastUserInput: '完成'
-    }, { ...env, now }), {});
-
-    // #skip-review -> 不拦截
-    assert.deepEqual(dispatchHookEvent('Stop', {
-      conversationId: 'c-stop-cont',
-      terminationReason: 'NO_TOOL_CALL',
-      continuationActive: false,
-      executionNum: 0,
-      lastUserInput: '纯调研 #skip-review'
-    }, { ...env, now }), {});
-
-    // 已有 review 成员 -> 不拦截
-    env.addChild('w3', 's4-impl', 'c-stop-reviewed', 1);
-    env.addChild('rv1', 'code-reviewer', 'c-stop-reviewed', 1);
-    assert.deepEqual(dispatchHookEvent('Stop', {
-      conversationId: 'c-stop-reviewed',
-      terminationReason: 'NO_TOOL_CALL',
-      continuationActive: false,
-      executionNum: 0,
-      lastUserInput: '完成'
-    }, { ...env, now }), {});
-
-    // 低配额强收尾态与 Swarm 5% 软冻结（只收不发）态下均应避让 Stop 门禁，避免与规则 5 矛盾
-    env.addChild('w4', 's4-impl', 'c-stop-lowq', 0);
-    env.setQuota({ fiveHourPct: 4.5, weeklyPct: 50, now });
-    assert.deepEqual(dispatchHookEvent('Stop', {
-      conversationId: 'c-stop-lowq',
-      terminationReason: 'NO_TOOL_CALL',
-      continuationActive: false,
-      executionNum: 0,
-      lastUserInput: '收尾'
-    }, { ...env, now }), {});
-
-    // executionNum 为非法 NaN 时 Fail-Open 绝不循环
-    env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
-    assert.deepEqual(dispatchHookEvent('Stop', {
-      conversationId: 'c-stop-lowq',
-      terminationReason: 'NO_TOOL_CALL',
-      continuationActive: false,
-      executionNum: 'not-a-number',
-      lastUserInput: '完成'
-    }, { ...env, now }), {});
-  } finally {
-    env.cleanup();
-  }
-});
-
 test('全链路低配额收尾：子代理与工作流禁新派、主会话汇总含新会话提醒、子会话分级刹车与自定义子代理 Stop 解耦', () => {
   const env = createFixtureEnv();
   const now = 1_795_800_000_000;
@@ -819,6 +714,20 @@ test('全面复审回归：C1 子会话冷启动免死锁、C2 Stop 等待/子�
     assert.equal(quotedForce.terminationBehavior, 'terminate');
 
     // C2-1：Stop 在 fullyIdle: false 或存在运行中实施 worker 时绝不误拦截且不烧毁去重键
+    const c2LogDir = join(env.appDataDir, 'brain', 'c-c2-wait', '.system_generated', 'logs');
+    mkdirSync(c2LogDir, { recursive: true });
+    writeFileSync(join(c2LogDir, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '实现模块' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'edit_file', args: { Path: 'src/a.mjs', Target: 'a', Replacement: 'a1\n'.repeat(25) } },
+          { name: 'edit_file', args: { Path: 'src/b.mjs', Target: 'b', Replacement: 'b1\n'.repeat(25) } },
+          { name: 'edit_file', args: { Path: 'src/c.mjs', Target: 'c', Replacement: 'c1\n'.repeat(25) } }
+        ]
+      })
+    ].join('\n') + '\n', 'utf8');
     env.addChild('w-run-1', 's1-impl', 'c-c2-wait', 0, 'CASCADE_RUN_STATUS_RUNNING', '2026-11-27 12:00:00');
     assert.deepEqual(dispatchHookEvent('Stop', {
       conversationId: 'c-c2-wait',
@@ -848,28 +757,6 @@ test('全面复审回归：C1 子会话冷启动免死锁、C2 Stop 等待/子�
       lastUserInput: '结束'
     }, { ...env, now });
     assert.equal(c2Fire1.decision, 'continue');
-
-    // C2-2：多阶段 Swarm：第 1 阶段补审（12:08）后，第 2 阶段新派实施 worker（12:15）漏审，Stop 门禁重新介入
-    env.addChild('rv-p1', 'code-reviewer', 'c-c2-wait', 1, 'CASCADE_RUN_STATUS_IDLE', '2026-11-27 12:08:00');
-    assert.deepEqual(dispatchHookEvent('Stop', {
-      conversationId: 'c-c2-wait',
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      continuationActive: false,
-      executionNum: 0,
-      lastUserInput: '阶段1完成'
-    }, { ...env, now }), {});
-
-    env.addChild('w-phase2', 's2-impl', 'c-c2-wait', 1, 'CASCADE_RUN_STATUS_IDLE', '2026-11-27 12:15:00');
-    const c2Phase2 = dispatchHookEvent('Stop', {
-      conversationId: 'c-c2-wait',
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      continuationActive: false,
-      executionNum: 0,
-      lastUserInput: '阶段2完成'
-    }, { ...env, now });
-    assert.equal(c2Phase2.decision, 'continue', '第 2 阶段新一波实施未审查时门禁应重新触发');
 
     // C2-3：L2 worker 自己派了 helper 后汇报结束（isChild），绝不触发审改门禁
     env.addChild('w-l2-parent', 's3-api', 'c-c2-root', 0, 'CASCADE_RUN_STATUS_IDLE', '2026-11-27 12:00:00');
@@ -975,6 +862,20 @@ test('全面复审回归：C1 子会话冷启动免死锁、C2 Stop 等待/子�
     assert.deepEqual(visualReviewerFill.overwrite, { model: 'gemini-4-neon-xhigh' });
 
     // m5：曾触发低配额标记但实时新鲜采样恢复到 80% 时，Stop 门禁恢复正常工作
+    const recLogDir = join(env.appDataDir, 'brain', 'c-recover-stop', '.system_generated', 'logs');
+    mkdirSync(recLogDir, { recursive: true });
+    writeFileSync(join(recLogDir, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '修改三个核心文件' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'edit_file', args: { Path: 'src/r1.mjs', Target: 'a', Replacement: 'a1\n'.repeat(25) } },
+          { name: 'edit_file', args: { Path: 'src/r2.mjs', Target: 'b', Replacement: 'b1\n'.repeat(25) } },
+          { name: 'edit_file', args: { Path: 'src/r3.mjs', Target: 'c', Replacement: 'c1\n'.repeat(25) } }
+        ]
+      })
+    ].join('\n') + '\n', 'utf8');
     env.addChild('w-recover', 's9-impl', 'c-recover-stop', 1, 'CASCADE_RUN_STATUS_IDLE');
     env.setQuota({ fiveHourPct: 2.0, weeklyPct: 50, fiveHourReset: now + 3600000, now });
     dispatchHookEvent('PreInvocation', { conversationId: 'c-recover-stop', invocationNum: 0, lastUserInput: '干活' }, { ...env, now });
@@ -1151,6 +1052,20 @@ test('周限额软冻结线 weeklySoftFreezePct 与 5h 窗口/周限额文案明
     }, { ...env, now: now + 1000 }), {});
 
     // Stop 门禁在周限额软冻结态下（weekly=5% <= 6%）自动避让
+    const wsoftLogDir = join(env.appDataDir, 'brain', 'c-wsoft-swarm', '.system_generated', 'logs');
+    mkdirSync(wsoftLogDir, { recursive: true });
+    writeFileSync(join(wsoftLogDir, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '修改核心代码' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'edit_file', args: { Path: 'src/w1.mjs', Target: 'a', Replacement: 'a1\n'.repeat(25) } },
+          { name: 'edit_file', args: { Path: 'src/w2.mjs', Target: 'b', Replacement: 'b1\n'.repeat(25) } },
+          { name: 'edit_file', args: { Path: 'src/w3.mjs', Target: 'c', Replacement: 'c1\n'.repeat(25) } }
+        ]
+      })
+    ].join('\n') + '\n', 'utf8');
     env.addChild('w-ws-1', 's1-impl', 'c-wsoft-swarm', 1, 'CASCADE_RUN_STATUS_IDLE');
     env.setQuota({ fiveHourPct: 80, weeklyPct: 5.0, fiveHourReset: now + 3600000, weeklyReset: now + 86400000, now: now + 2000 });
     assert.deepEqual(dispatchHookEvent('Stop', {
@@ -1249,6 +1164,20 @@ test('周限额软冻结线 weeklySoftFreezePct 与 5h 窗口/周限额文案明
     }, { ...env, now: tAfter5h + 1000 }), {}, '5h 重置后同一周限额周期内不应重复注入软冻结');
 
     // 周限额新鲜恢复 50% 后，Stop 门禁恢复正常介入
+    const bothLogDir = join(env.appDataDir, 'brain', 'c-wsoft-both', '.system_generated', 'logs');
+    mkdirSync(bothLogDir, { recursive: true });
+    writeFileSync(join(bothLogDir, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '修改核心代码' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'edit_file', args: { Path: 'src/b1.mjs', Target: 'a', Replacement: 'a1\n'.repeat(25) } },
+          { name: 'edit_file', args: { Path: 'src/b2.mjs', Target: 'b', Replacement: 'b1\n'.repeat(25) } },
+          { name: 'edit_file', args: { Path: 'src/b3.mjs', Target: 'c', Replacement: 'c1\n'.repeat(25) } }
+        ]
+      })
+    ].join('\n') + '\n', 'utf8');
     env.addChild('w-both-2', 's2', 'c-wsoft-both', 1, 'CASCADE_RUN_STATUS_IDLE');
     env.setQuota({
       fiveHourPct: 100,
@@ -1326,6 +1255,20 @@ test('周限额软冻结线 weeklySoftFreezePct 与 5h 窗口/周限额文案明
 
     // 8) 向后兼容：旧版磁盘遗留 windDownHard 记录（无 trigger5h/triggerWeekly）在仅单窗口新鲜健康时保持保守避让，双窗口均新鲜健康后正常释放
     const tLegacy = tRec1 + 5000;
+    const legLogDir = join(env.appDataDir, 'brain', 'c-legacy-hard', '.system_generated', 'logs');
+    mkdirSync(legLogDir, { recursive: true });
+    writeFileSync(join(legLogDir, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '修改核心代码' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        tool_calls: [
+          { name: 'edit_file', args: { Path: 'src/l1.mjs', Target: 'a', Replacement: 'a1\n'.repeat(25) } },
+          { name: 'edit_file', args: { Path: 'src/l2.mjs', Target: 'b', Replacement: 'b1\n'.repeat(25) } },
+          { name: 'edit_file', args: { Path: 'src/l3.mjs', Target: 'c', Replacement: 'c1\n'.repeat(25) } }
+        ]
+      })
+    ].join('\n') + '\n', 'utf8');
     env.addChild('w-legacy', 's1', 'c-legacy-hard', 1, 'CASCADE_RUN_STATUS_IDLE');
     markStateKey('c-legacy-hard::windDownHard', { mode: 'hard', resetTimeMs: tLegacy + 3600000 }, { dataDir: env.dataDir, now: tLegacy });
     env.setQuota({ fiveHourPct: 80, fiveHourAgeMin: 1, weeklyPct: 80, weeklyAgeMin: 30, fiveHourReset: tLegacy + 3600000, weeklyReset: tLegacy + 86400000, now: tLegacy });
@@ -1359,15 +1302,16 @@ test('审改配置表、PreToolUse overwrite 清晰化与合规轻量分流正�
   try {
     env.setQuota({ fiveHourPct: 80, weeklyPct: 80, now });
 
-    // 1) PreInvocation 按需注入的配置表体现不限轮数清零退出，不含旧版「最大审改轮次」
+    // 1) PreInvocation 按需注入的配置表包含多成员模型分层，不含旧版「最大审改轮次」
     const ss = dispatchHookEvent('PreInvocation', {
       conversationId: 'c-pos',
       invocationNum: 0,
       lastUserInput: '/swarm 执行多路改造'
     }, { ...env, now });
     const ssText = ss.injectSteps?.[0]?.systemMessage?.systemMessage || '';
-    assert.match(ssText, /清零退出·不限轮数/);
-    assert.match(ssText, /同根因升级L1上限: 2 轮/);
+    assert.match(ssText, /天工实时配置表/);
+    assert.match(ssText, /L1攻坚:/);
+    assert.match(ssText, /L2实施:/);
     assert.equal(ssText.includes('最大审改轮次'), false);
 
     // 2) 合规显式放行轻量模型（swarm.add Hydrogen/Flash 与 invoke_subagent flash/flash_lite）不污染 events.jsonl，准确累计 routing-stats.json
@@ -1973,18 +1917,6 @@ test('PreInvocation 规则 10: Swarm plan.json 漂移检测、宽限期、去重
       {}
     );
 
-    saveSettings({
-      modules: { quotaGuard: { swarmWorkflow: { planDriftReminderEnabled: false } } }
-    }, { dataDir: env.dataDir });
-    assert.deepEqual(
-      dispatchHookEvent('PreInvocation', {
-        conversationId: skipConvId,
-        invocationNum: 0,
-        lastUserInput: '继续'
-      }, { ...env, now: now + 1400 }),
-      {}
-    );
-
     const driftEvents = readEvents({ dataDir: env.dataDir }).filter((e) => e.rule === 'swarm_plan_drift_remind');
     assert.equal(driftEvents.length, 5);
   } finally {
@@ -2471,172 +2403,6 @@ test('PreInvocation 通道 D（UI Craft）: 双信号唤醒、Preset 预判、�
     }, { ...env, now: now + 800 });
     assert.equal(ucRestored.injectSteps?.length, 1);
     assert.match(ucRestored.injectSteps[0].systemMessage.systemMessage, /前端交互工艺护卫（UI Craft）: 已恢复开启/);
-
-    // 8) 通道 A（Swarm）小增强：活跃且绑定含前端切片 writeScopes 的蓝图时，附加 1 行 ui-craft 路径提示
-    const wsSwarmUi = join(env.root, 'ws-swarm-ui');
-    mkdirSync(wsSwarmUi, { recursive: true });
-    const convSwarmUi = 'c-uc-swarm-bp';
-    const uiPlan = {
-      kind: 'engineering',
-      projectTitle: '前端改造工程',
-      goal: '重构列表组件',
-      envCheck: { checked: true, available: ['node'] },
-      phases: [{
-        id: 'P1',
-        title: '界面切片',
-        stages: {
-          build: {
-            waves: [{
-              id: 'W1',
-              slices: [{ id: 'W1-S1', owner: 'ui-worker', writeScopes: ['src/components/Panel.vue'], verifyCmd: 'npm test' }]
-            }]
-          },
-          review: { invariants: ['无回归'] },
-          verify: { mode: 'live', entryPoints: ['web'], scenarios: ['打开面板'] },
-          land: { regressionCmd: 'npm test' }
-        }
-      }]
-    };
-    assert.ok(initBlueprint(uiPlan, { workspaceRoot: wsSwarmUi, conversationId: convSwarmUi, dataDir: env.dataDir, now: now + 900 }).ok);
-
-    const swarmUiOut = dispatchHookEvent('PreInvocation', {
-      conversationId: convSwarmUi,
-      workspacePaths: [wsSwarmUi],
-      invocationNum: 0,
-      lastUserInput: '/swarm 优化前端弹窗样式'
-    }, { ...env, now: now + 910 });
-    assert.equal(swarmUiOut.injectSteps?.length, 1);
-    const swarmUiMsg = swarmUiOut.injectSteps[0].systemMessage.systemMessage;
-    assert.match(swarmUiMsg, /天工实时配置表/);
-    assert.match(swarmUiMsg, /swarm-playbook\/SKILL\.md/);
-    assert.match(swarmUiMsg, /skills\/ui-craft\/SKILL\.md/);
-
-    // 8.1) M3：4% 低配额保护区下，通道 A 注入 Swarm 配表但不得附带 ui-craft 路径提示
-    const convSwarmUiLowQ = 'c-uc-swarm-bp-lowq4';
-    const wsSwarmUiLowQ = join(env.root, 'ws-swarm-ui-lowq');
-    mkdirSync(wsSwarmUiLowQ, { recursive: true });
-    assert.ok(initBlueprint(uiPlan, { workspaceRoot: wsSwarmUiLowQ, conversationId: convSwarmUiLowQ, dataDir: env.dataDir, now: now + 920 }).ok);
-    env.setQuota({ fiveHourPct: 4.0, weeklyPct: 80, fiveHourReset: now + 3600_000, now: now + 930 });
-    const swarmUiLowQOut = dispatchHookEvent('PreInvocation', {
-      conversationId: convSwarmUiLowQ,
-      workspacePaths: [wsSwarmUiLowQ],
-      invocationNum: 0,
-      lastUserInput: '/swarm 优化前端弹窗样式'
-    }, { ...env, now: now + 930 });
-    assert.equal(swarmUiLowQOut.injectSteps?.length, 1);
-    const swarmUiLowQMsg = swarmUiLowQOut.injectSteps[0].systemMessage.systemMessage;
-    assert.match(swarmUiLowQMsg, /天工实时配置表/);
-    assert.equal(/skills\/ui-craft\/SKILL\.md/.test(swarmUiLowQMsg), false);
-  } finally {
-    env.cleanup();
-  }
-});
-
-test('Stop 门禁 1 回归: final-auditor 识别、防业务 audit 词误放行与 completed 蓝图全阶段审完才豁免', () => {
-  const env = createFixtureEnv();
-  const now = 1_760_020_000_000;
-  try {
-    // 1) 晚于 fixer-final 完成的 final-auditor 必须被识别为本批次独立审查员并放行
-    const convAuditPass = 'c-stop-auditor-pass';
-    env.addChild('w-impl-1', 'fixer-final', convAuditPass, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:00:00Z');
-    env.addChild('w-audit-1', 'final-auditor', convAuditPass, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:05:00Z');
-    const resAuditPass = dispatchHookEvent('Stop', {
-      conversationId: convAuditPass,
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      continuationActive: false,
-      executionNum: 0,
-      lastUserInput: '收尾'
-    }, { ...env, now });
-    assert.deepEqual(resAuditPass, {}, 'final-auditor 晚于实施 worker 时应识别为已审查放行');
-
-    // 2) 反向对照：名字含 audit/review 子串或 fixer 组合的业务实施员绝不能误判为审查员
-    const convAuditBiz = 'c-stop-audit-biz-impl';
-    env.addChild('w-biz-audit', 'audit-log-writer', convAuditBiz, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:00:00Z');
-    env.addChild('w-biz-hyg', 'hygiene-audit-cli', convAuditBiz, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:01:00Z');
-    env.addChild('w-biz-prev', 'preview-panel', convAuditBiz, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:02:00Z');
-    env.addChild('w-biz-ui', 'review-ui-page', convAuditBiz, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:03:00Z');
-    env.addChild('w-biz-fix1', 'review-fixer', convAuditBiz, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:04:00Z');
-    env.addChild('w-biz-fix2', 'auditor-fixer', convAuditBiz, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:05:00Z');
-    const resAuditBiz = dispatchHookEvent('Stop', {
-      conversationId: convAuditBiz,
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      continuationActive: false,
-      executionNum: 0,
-      lastUserInput: '收尾'
-    }, { ...env, now: now + 1000 });
-    assert.equal(resAuditBiz.decision, 'continue', '含 audit/preview/review-ui/fixer 的业务实施员绝不能被误判为审查员跳过门禁');
-
-    // 3) 旧工程只手填全阶段 completed，不能替代本批末位 fixer 的独立复审。
-    const wsClosedOk = join(env.root, 'ws-bp-closed-ok');
-    mkdirSync(join(wsClosedOk, '.tiangong'), { recursive: true });
-    const convBpClosedOk = 'c-stop-bp-closed-ok';
-    writeFileSync(join(wsClosedOk, '.tiangong', 'swarm-blueprint.json'), JSON.stringify({
-      version: 1,
-      id: 'bp-closed-ok',
-      kind: 'engineering',
-      status: 'completed',
-      activeConversationId: convBpClosedOk,
-      phases: [{
-        id: 'P1',
-        title: '阶段一',
-        status: 'completed',
-        stages: {
-          freeze: { status: 'completed' },
-          build: { status: 'completed' },
-          review: { status: 'completed' },
-          verify: { status: 'completed' },
-          land: { status: 'completed' }
-        }
-      }]
-    }), 'utf8');
-    env.addChild('w-fixer-late', 'fixer-final', convBpClosedOk, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:10:00Z');
-    const resBpClosedOk = dispatchHookEvent('Stop', {
-      conversationId: convBpClosedOk,
-      workspacePaths: [wsClosedOk],
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      continuationActive: false,
-      executionNum: 0,
-      lastUserInput: '收尾'
-    }, { ...env, now: now + 2000 });
-    assert.equal(resBpClosedOk.decision, 'continue', '历史完成标记不能用作审查豁免');
-
-    // 4) 反向对照：蓝图 status=completed 但存在 review=pending（未审强关）严禁豁免，必须拦截提醒
-    const wsClosedSkip = join(env.root, 'ws-bp-closed-unreviewed');
-    mkdirSync(join(wsClosedSkip, '.tiangong'), { recursive: true });
-    const convBpClosedSkip = 'c-stop-bp-closed-unreviewed';
-    writeFileSync(join(wsClosedSkip, '.tiangong', 'swarm-blueprint.json'), JSON.stringify({
-      version: 1,
-      id: 'bp-closed-unreviewed',
-      kind: 'engineering',
-      status: 'completed',
-      activeConversationId: convBpClosedSkip,
-      phases: [{
-        id: 'P1',
-        title: '阶段一',
-        status: 'completed',
-        stages: {
-          freeze: { status: 'completed' },
-          build: { status: 'completed' },
-          review: { status: 'pending' },
-          verify: { status: 'completed' },
-          land: { status: 'completed' }
-        }
-      }]
-    }), 'utf8');
-    env.addChild('w-impl-unrev', 'l2-worker', convBpClosedSkip, 1, 'CASCADE_RUN_STATUS_IDLE', '2026-12-10T10:10:00Z');
-    const resBpClosedSkip = dispatchHookEvent('Stop', {
-      conversationId: convBpClosedSkip,
-      workspacePaths: [wsClosedSkip],
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      continuationActive: false,
-      executionNum: 0,
-      lastUserInput: '收尾'
-    }, { ...env, now: now + 3000 });
-    assert.equal(resBpClosedSkip.decision, 'continue', '未完成 review 即强制 close 的蓝图绝不可绕过 Gate 1');
   } finally {
     env.cleanup();
   }

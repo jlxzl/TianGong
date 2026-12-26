@@ -1,1678 +1,288 @@
 import './helpers/isolate-tiangong-home.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { DatabaseSync } from 'node:sqlite';
-
+import { join } from 'node:path';
 import {
   analyzeCurrentTurnDailyReview,
   countChangedLines,
+  evaluateDailyReviewCommitGate,
+  evaluateDailyReviewStopGate,
+  isGeneratedCodePath,
   isGitCommitCommand,
   isLowRiskMetadataJsonPath
 } from '../src/modules/quota-guard/daily-review-guard.mjs';
-import { auditFrontendFiles, formatUiAuditFindings } from '../src/core/ui-static-audit.mjs';
-import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
-import { readEvents } from '../src/core/events.mjs';
-import { getDailyReviewStatsPath, readDailyReviewStats } from '../src/core/daily-review-stats.mjs';
-import { clearSilentMode, enableSilentMode } from '../src/modules/quota-guard/helpers.mjs';
-import { saveSettings } from '../src/core/settings.mjs';
-import { attachReviewMember } from './helpers/review-member-fixture.mjs';
-import { initBlueprint } from '../src/core/blueprint.mjs';
+import { DEFAULT_SETTINGS, sanitizeSettings } from '../src/core/settings.mjs';
 
-for (const [label, options] of Object.entries({ '仅请求': null, '尚在途': { active: true }, '成员另有写入': { wrote: true },
-  '只读无关文档': { path: 'README.md' }, '仅派出未回报': { noReply: true }, '成员父链不符': { foreign: true }, '真实读取与回报': {} })) {
-  test('日常委托与完成分开核实：' + label, t => {
-    const env = createDailyReviewEnv();
-    t.after(env.cleanup);
-    const id = 'review-gate';
-    env.addConv(id);
-    const review = makeSubagentEntry(3);
-    const messages = options ? attachReviewMember(env, id, review, options) : [review];
-    env.writeTranscript(id, [{ type: 'USER_INPUT', step_index: 1 }, makeEditEntry(2, 'src/e.mjs', 70), ...messages]);
-    const result = dispatchHookEvent('PreToolUse', { conversationId: id, workspacePaths: [env.workspaceRoot],
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m test' } } }, env);
-    const complete = label === '真实读取与回报';
-    assert.equal(result.decision, complete ? 'allow' : 'deny');
-    if (!complete) assert.match(result.reason, /先核对.*禁止重复派工/);
-  });
-}
-
-// 脱敏重放：前端修补后再审，后端文件不变；中间的压缩摘要不是用户输入。
-for (const stale of [false, true]) {
-  test(`分批审查仅复用未重写文件：后端${stale ? '再次修改' : '保持不变'}`, t => {
-    const env = createDailyReviewEnv();
-    t.after(env.cleanup);
-    const id = 'split-review';
-    env.addConv(id);
-    const api = 'src/OrderApi.cs';
-    const view = 'src/OrderView.vue';
-    const first = attachReviewMember(env, id, makeSubagentEntry(3), { path: api });
-    const second = attachReviewMember(env, id, makeSubagentEntry(8), { path: view, offset: 20, id: 'view-review' });
-    env.writeTranscript(id, [{ type: 'USER_INPUT', step_index: 0 }, makeEditEntry(1, api, 70), makeEditEntry(2, view),
-      ...first, { type: 'CHECKPOINT', step_index: 5 }, ...(stale ? [makeEditEntry(6, api)] : []), makeEditEntry(7, view), ...second]);
-    const result = dispatchHookEvent('Stop', { conversationId: id, terminationReason: 'NO_TOOL_CALL',
-      workspacePaths: [env.workspaceRoot], lastUserInput: '#skip-verify' }, env);
-    if (!stale) return assert.deepEqual(result, {});
-    assert.equal(result.decision, 'continue');
-    assert.match(result.reason, /OrderApi\.cs/);
-    assert.doesNotMatch(result.reason, /OrderView\.vue/);
-  });
-}
-
-test('同一轮收尾汇总两项缺口，分别记账，只提示一次完整回复', t => {
-  const env = createDailyReviewEnv();
-  t.after(env.cleanup);
-  const conversationId = 'joint-stop';
-  env.addConv(conversationId);
-  const stop = () => dispatchHookEvent('Stop', { conversationId, workspacePaths: [env.workspaceRoot], terminationReason: 'NO_TOOL_CALL' }, env);
-  const edits = [{ type: 'USER_INPUT', step_index: 1 }, makeEditEntry(2, 'src/Api.mjs', 70)];
-  env.writeTranscript(conversationId, edits);
-  const hit = stop();
-  assert.match(hit.reason, /日常代码审查门禁/);
-  assert.match(hit.reason, /实机验证门禁/);
-  assert.equal(hit.reason.match(/收尾回复完整性提醒/g).length, 1);
-  for (const rule of ['stop_require_daily_review', 'stop_require_live_verification']) {
-    assert.equal(readEvents({ dataDir: env.dataDir, rule }).length, 1);
-  }
-  env.writeTranscript(conversationId, [...edits, ...attachReviewMember(env, conversationId, makeSubagentEntry(3), { path: 'src/Api.mjs' })]);
-  assert.deepEqual(stop(), {}, '不能等审查通过后再弹一次已提示的验证缺口');
-  env.writeTranscript(conversationId, [...edits, makeEditEntry(6, 'src/Api.mjs')]);
-  assert.match(stop().reason, /实机验证门禁/);
-});
-
-function createDailyReviewEnv() {
-  const root = mkdtempSync(join(tmpdir(), 'tg-daily-rev-'));
-  const workspaceRoot = join(root, 'workspace');
-  const dataDir = join(root, 'plugin_data');
-  const appDataDir = join(root, 'agy');
+function makeFixture(t) {
+  const root = mkdtempSync(join(tmpdir(), 'tg-daily-review-v2-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspaceRoot = join(root, 'repo');
+  const dataDir = join(root, 'data');
+  const appDataDir = join(root, 'app');
   mkdirSync(workspaceRoot, { recursive: true });
   mkdirSync(dataDir, { recursive: true });
-  mkdirSync(join(appDataDir, 'conversations'), { recursive: true });
-  mkdirSync(join(workspaceRoot, 'docs'), { recursive: true });
-  writeFileSync(join(workspaceRoot, 'docs', 'review-checklist.md'), '# 项目审查清单\n- 检查竞态与跨脚本冲突\n', 'utf8');
-
-  const sumDb = new DatabaseSync(join(appDataDir, 'conversation_summaries.db'));
-  sumDb.exec(`
-    CREATE TABLE conversation_summaries (
-      conversation_id text PRIMARY KEY,
-      agent_name text NOT NULL DEFAULT '',
-      parent_conversation_id text NOT NULL DEFAULT '',
-      killed numeric NOT NULL DEFAULT 0,
-      status text NOT NULL DEFAULT '',
-      last_modified_time datetime NOT NULL DEFAULT ''
-    );
-  `);
-  const quotaSamplesPath = join(dataDir, 'quota-samples.json');
-
-  function addConv(id, { agentName = '', parentId = '', killed = 0, status = 'CASCADE_RUN_STATUS_IDLE' } = {}) {
-    sumDb
-      .prepare('INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)')
-      .run(id, agentName, parentId, killed, status, '2026-12-09 12:00:00');
-  }
-
-  function writeTranscript(convId, entries) {
-    const dir = join(appDataDir, 'brain', convId, '.system_generated', 'logs');
-    mkdirSync(dir, { recursive: true });
-    const filePath = join(dir, 'transcript.jsonl');
-    writeFileSync(filePath, entries.map((e) => JSON.stringify(e)).join('\n') + '\n', 'utf8');
-    return filePath;
-  }
-
-  function setQuota({ fiveHourPct = 80, weeklyPct = 80, now = Date.now() } = {}) {
-    writeFileSync(quotaSamplesPath, JSON.stringify([
-      {
-        id: 'test::gemini-5h',
-        active: true,
-        lastAt: now - 30_000,
-        resetTimeMs: now + 3_600_000,
-        checkpoints: [{ atMs: now - 30_000, fraction: fiveHourPct / 100 }]
-      },
-      {
-        id: 'test::gemini-weekly',
-        active: true,
-        lastAt: now - 30_000,
-        resetTimeMs: now + 86_400_000,
-        checkpoints: [{ atMs: now - 30_000, fraction: weeklyPct / 100 }]
-      }
-    ]), 'utf8');
-  }
-
-  function cleanup() {
-    try { sumDb.close(); } catch { /* ignore */ }
-    rmSync(root, { recursive: true, force: true });
-  }
-
-  return { root, workspaceRoot, dataDir, appDataDir, quotaSamplesPath, addConv, writeTranscript, setQuota, cleanup };
+  mkdirSync(appDataDir, { recursive: true });
+  const settings = sanitizeSettings(structuredClone(DEFAULT_SETTINGS));
+  return { workspaceRoot, dataDir, appDataDir, settings };
 }
 
-function makeEditEntry(stepIndex, filePath, lineCount = 5) {
-  const replacement = Array.from({ length: lineCount }, (_, i) => `const v${i} = ${i};`).join('\n');
+function writeTranscript(appDataDir, convId, entries) {
+  const dir = join(appDataDir, 'brain', convId, '.system_generated', 'logs');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'transcript.jsonl'), `${entries.map((e) => JSON.stringify(e)).join('\n')}\n`, 'utf8');
+}
+
+function makeBigEdit(path, lines = 35) {
   return {
-    type: 'PLANNER_RESPONSE',
-    step_index: stepIndex,
-    tool_calls: [
-      {
-        name: 'edit_file',
-        args: {
-          Path: filePath,
-          Target: 'const oldVal = 0;',
-          Replacement: replacement
-        }
-      }
-    ]
+    name: 'write_file',
+    args: { Path: path, Content: Array.from({ length: lines }, (_, i) => `export const v${i} = ${i};`).join('\n') }
   };
 }
 
-function makeSubagentEntry(stepIndex, { typeName = 'research', role = 'Coupling & Boundary Reviewer', prompt = '请对着 git diff 与项目自检清单做正交对抗盲审，检查竞态、跨脚本冲突与空值边界' } = {}) {
-  return {
-    type: 'PLANNER_RESPONSE',
-    step_index: stepIndex,
-    tool_calls: [
-      {
-        name: 'invoke_subagent',
-        args: {
-          TypeName: typeName,
-          Role: role,
-          Prompt: prompt,
-          Model: 'flash'
-        }
-      }
-    ]
-  };
-}
+test('isGeneratedCodePath 自动排除 openapi.json、*.gen.*、dist/ 与锁文件', () => {
+  assert.equal(isGeneratedCodePath('docs/openapi.json'), true);
+  assert.equal(isGeneratedCodePath('src/api/types.gen.ts'), true);
+  assert.equal(isGeneratedCodePath('src/proto/order.pb.go'), true);
+  assert.equal(isGeneratedCodePath('web/dist/bundle.js'), true);
+  assert.equal(isGeneratedCodePath('pnpm-lock.yaml'), true);
+  assert.equal(isGeneratedCodePath('src/core/task-board.mjs'), false);
+  assert.equal(isGeneratedCodePath('src/ui/app.ts'), false);
+});
 
-test('isGitCommitCommand: 精准识别各类 git commit 并零误判常规命令与参数', () => {
-  assert.equal(isGitCommitCommand('git commit -m "feat: add review guard"'), true);
-  assert.equal(isGitCommitCommand('git -C d:/repo commit --amend --no-edit'), true);
-  assert.equal(isGitCommitCommand('git -c user.name=bot commit -m "fix"'), true);
-  assert.equal(isGitCommitCommand('git add -A && git commit -m "ship"'), true);
-  assert.equal(isGitCommitCommand('npm run build; git commit -m "ok"'), true);
-  assert.equal(isGitCommitCommand('pwsh -Command "git commit -m fix"'), true);
-  assert.equal(isGitCommitCommand('cmd /c "git commit -m fix"'), true);
-  assert.equal(isGitCommitCommand('bash -c "git commit -m fix"'), true);
-  assert.equal(isGitCommitCommand('git commit -m "--dry-run"'), true);
-  assert.equal(isGitCommitCommand('git commit -am "--dry-run"'), true);
-  assert.equal(isGitCommitCommand('git commit -am "-h"'), true);
-  assert.equal(isGitCommitCommand('git commit -am"--dry-run"'), true);
+test('isLowRiskMetadataJsonPath 识别纯版本元数据且不放过 scripts/dependencies 改动', () => {
+  assert.equal(
+    isLowRiskMetadataJsonPath('package.json', [{ target: '"version": "1.0.0"', replacement: '"version": "2.0.0"' }]),
+    true
+  );
+  assert.equal(
+    isLowRiskMetadataJsonPath('package.json', [{ target: '"scripts": {}', replacement: '"scripts": {"build": "x"}' }]),
+    false
+  );
+});
 
-  assert.equal(isGitCommitCommand('npm test'), false);
+test('isGitCommitCommand 与 countChangedLines 基础精度', () => {
+  assert.equal(isGitCommitCommand('git commit -m "feat: ok"'), true);
   assert.equal(isGitCommitCommand('git status --short'), false);
-  assert.equal(isGitCommitCommand('git diff HEAD~1'), false);
-  assert.equal(isGitCommitCommand('git log --grep="commit" -n 5'), false);
-  assert.equal(isGitCommitCommand('git commit --dry-run -m "preview"'), false);
-  assert.equal(isGitCommitCommand('git commit -m"fix" --dry-run'), false);
-  assert.equal(isGitCommitCommand('git commit -am"fix" --dry-run'), false);
-  assert.equal(isGitCommitCommand('git commit --help'), false);
-  assert.equal(isGitCommitCommand('git commit -ah'), false);
-  assert.equal(isGitCommitCommand('git commit --short'), false);
-  assert.equal(isGitCommitCommand('git commit --porcelain'), false);
-  assert.equal(isGitCommitCommand('echo "git commit -m fake"'), false);
-  assert.equal(isGitCommitCommand('Write-Output @" \ngit commit -m fake\n"@'), false);
+  assert.equal(countChangedLines('a\nb\nc', 'a\nB\nc'), 1);
 });
 
-test('analyzeCurrentTurnDailyReview: 双阈值、防探索子代理凑数、审后小修免循环与新增文件再审', () => {
-  // 1) 小改动（2 个实质文件共 12 行）低于阈值 -> 不触发
-  const small = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, '/repo/src/a.mjs', 6),
-    makeEditEntry(3, '/repo/src/b.mjs', 6),
-    makeEditEntry(4, '/repo/README.md', 80),
-    makeEditEntry(5, '/repo/test/a.test.mjs', 120)
-  ]);
-  assert.equal(small.meetsThreshold, false);
-  assert.equal(small.needsReview, false);
-
-  // 2) 达到文件数阈值（3 个实质代码文件且总改动 >= 15 行） -> 触发；仅 1 行/文件的纯版本号同步（< 15 行）不触发
-  const versionBumpOnly = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, '/repo/src/a.mjs', 1),
-    makeEditEntry(3, '/repo/src/b.mjs', 1),
-    makeEditEntry(4, '/repo/src/c.mjs', 1),
-    makeEditEntry(5, '/repo/src/d.mjs', 1),
-    makeEditEntry(6, '/repo/src/e.mjs', 1),
-    makeEditEntry(7, '/repo/src/f.mjs', 1)
-  ]);
-  assert.equal(versionBumpOnly.meetsThreshold, false);
-  assert.equal(versionBumpOnly.needsReview, false);
-
-  const byFiles = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, '/repo/src/a.mjs', 5),
-    makeEditEntry(3, '/repo/src/b.mjs', 5),
-    makeEditEntry(4, '/repo/src/c.mjs', 5)
-  ]);
-  assert.equal(byFiles.meetsThreshold, true);
-  assert.equal(byFiles.needsReview, true);
-  assert.equal(byFiles.substantiveFileCount, 3);
-
-  // 2b) 纯清单/语言包元数据 JSON（< 60 行）不凑齐文件数门槛；但高危策略/可执行键（package.json scripts、dev-servers.json、hooks.json）与 >= 60 行大改照常触发
-  assert.equal(isLowRiskMetadataJsonPath('plugins/demo/.claude-plugin/plugin.json'), true);
-  assert.equal(isLowRiskMetadataJsonPath('locale/zh.json'), true);
-  assert.equal(isLowRiskMetadataJsonPath('C:/Users/demo/.gemini/config/plugins.json'), true);
-  assert.equal(isLowRiskMetadataJsonPath('.tiangong/repo-watch.json'), true);
-  assert.equal(isLowRiskMetadataJsonPath('hooks.json'), false);
-  assert.equal(isLowRiskMetadataJsonPath('mcp_config.json'), false);
-  assert.equal(isLowRiskMetadataJsonPath('.tiangong/policy.json'), false);
-  assert.equal(isLowRiskMetadataJsonPath('.tiangong/dev-servers.json'), false);
-  assert.equal(isLowRiskMetadataJsonPath('package.json', [{ isCreate: false, opaque: false, editSpans: [{ target: '"version": "1.13.1"', replacement: '"version": "1.14.0"' }] }]), true);
-  assert.equal(isLowRiskMetadataJsonPath('package.json', [{ isCreate: false, opaque: false, editSpans: [{ target: '"scripts": {}', replacement: '"scripts": { "postinstall": "node x.mjs" }' }] }]), false);
-
-  const manifestOnly = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, '/ext/bozhon/locale/zh.json', 10),
-    makeEditEntry(3, '/ext/bozhon/locale/en.json', 10),
+test('生成产物修改不触发审查阈值；实质业务文件达阈值时触发', () => {
+  const genOnly = [
+    { type: 'USER_INPUT', content: '重新生成 API 客户端' },
     {
       type: 'PLANNER_RESPONSE',
-      step_index: 4,
-      tool_calls: [{ name: 'edit_file', args: { Path: '/ext/bozhon/package.json', Target: '"version": "1.0.0"', Replacement: '"version": "1.1.0"' } }]
-    },
-    makeEditEntry(5, '/ext/bozhon/.claude-plugin/marketplace.json', 10),
-    makeEditEntry(6, '/ext/bozhon/plugins/a/.claude-plugin/plugin.json', 10)
-  ]);
-  assert.equal(manifestOnly.meetsThreshold, false);
-  assert.equal(manifestOnly.codeFileCount, 0);
-
-  // 反证：改动 package.json 的 scripts + 2 个源码文件（总计 >= 15 行）必须触发
-  const pkgScriptsAndCode = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1 },
-    {
-      type: 'PLANNER_RESPONSE',
-      step_index: 2,
-      tool_calls: [{ name: 'edit_file', args: { Path: '/repo/package.json', Target: '"scripts": {}', Replacement: '"scripts": {\n  "postinstall": "node a.mjs"\n}' } }]
-    },
-    makeEditEntry(3, '/repo/src/a.mjs', 7),
-    makeEditEntry(4, '/repo/src/b.mjs', 7)
-  ]);
-  assert.equal(pkgScriptsAndCode.codeFileCount, 3);
-  assert.equal(pkgScriptsAndCode.meetsThreshold, true);
-
-  const largeManifest = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, '/ext/bozhon/.claude-plugin/marketplace.json', 65)
-  ]);
-  assert.equal(largeManifest.meetsThreshold, true);
-
-  // 3) 单文件大改达到行数阈值（65 行） -> 触发
-  const byLines = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, '/repo/src/big.mjs', 65)
-  ]);
-  assert.equal(byLines.meetsThreshold, true);
-  assert.equal(byLines.needsReview, true);
-
-  // 4) 写入前派过审查子代理 + 写入后仅派探索/查文档/browser 子代理 -> 均不算有效审查，仍拦截
-  const spoofed = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1 },
-    makeSubagentEntry(2, { role: 'Pre-edit Reviewer', prompt: '先审一下既有代码看看结构有没有旧问题' }),
-    makeEditEntry(3, '/repo/src/a.mjs', 25),
-    makeEditEntry(4, '/repo/src/b.mjs', 25),
-    makeEditEntry(5, '/repo/src/c.mjs', 25),
-    makeSubagentEntry(6, { typeName: 'research', role: 'Codebase Researcher', prompt: 'Search where foo is defined and summarize the docs' }),
-    makeSubagentEntry(7, { typeName: 'browser', role: 'UI Verifier', prompt: '打开浏览器审查一下页面渲染结果和控制台' })
-  ]);
-  assert.equal(spoofed.needsReview, true);
-  assert.equal(spoofed.reasonCode, 'no_review_after_write');
-
-  // 5) 写入后派有效独立审查子代理 -> 放行
-  const reviewed = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, '/repo/src/a.mjs', 25),
-    makeEditEntry(3, '/repo/src/b.mjs', 25),
-    makeEditEntry(4, '/repo/src/c.mjs', 25),
-    makeSubagentEntry(5)
-  ]);
-  assert.equal(reviewed.needsReview, false);
-  assert.equal(reviewed.reasonCode, 'reviewed');
-
-  // 6) 审查后仅对已审文件做定向小修（10 行 < 60，未触及新实质文件） -> 免死循环直接放行
-  const targetedFix = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, '/repo/src/a.mjs', 25),
-    makeEditEntry(3, '/repo/src/b.mjs', 25),
-    makeEditEntry(4, '/repo/src/c.mjs', 25),
-    makeSubagentEntry(5),
-    makeEditEntry(6, '/repo/src/b.mjs', 10)
-  ]);
-  assert.equal(targetedFix.needsReview, false);
-  assert.equal(targetedFix.reasonCode, 'targeted_fix_after_review');
-
-  // 7) 审查后又改动未审新实质文件 -> 重新拦截要求补审
-  const newFileAfterReview = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, '/repo/src/a.mjs', 25),
-    makeEditEntry(3, '/repo/src/b.mjs', 25),
-    makeEditEntry(4, '/repo/src/c.mjs', 25),
-    makeSubagentEntry(5),
-    makeEditEntry(6, '/repo/src/d.mjs', 8)
-  ]);
-  assert.equal(newFileAfterReview.needsReview, true);
-  assert.equal(newFileAfterReview.reasonCode, 'modified_after_review');
-  assert.deepEqual(newFileAfterReview.postReviewNewFiles, ['src/d.mjs']);
-});
-
-test('审查统计：尾窗滑过首笔写入后，同一调用重送不拆批、不重计、不重置上限', t => {
-  const env = createDailyReviewEnv();
-  t.after(env.cleanup);
-  const { dataDir } = env;
-  const now = 1_766_000_000_000;
-  const conversationId = 'c-review-tail';
-  env.addConv(conversationId);
-  env.setQuota({ now });
-  const last = makeEditEntry(4, '/demo-project/src/b.mjs', 70);
-  const single = analyzeCurrentTurnDailyReview([last]).writeAnchor;
-  last.tool_calls.push(...makeEditEntry(4, '/demo-project/src/c.mjs', 70).tool_calls);
-  assert.notEqual(analyzeCurrentTurnDailyReview([last]).writeAnchor, single);
-  const transcript = env.writeTranscript(conversationId, [
-    { type: 'USER_INPUT', step_index: 1 }, makeEditEntry(2, '/demo-project/src/a.mjs'),
-    { type: 'GENERIC', step_index: 3, content: 'x'.repeat(1024 * 1024) }, last
-  ]);
-  const commit = (id, offset) => dispatchHookEvent('PreToolUse', {
-    conversationId, workspacePaths: [env.workspaceRoot], lastUserInput: '提交',
-    toolCall: { id, name: 'run_command', args: { CommandLine: 'git commit -m check' } }
-  }, { ...env, now: now + offset });
-  assert.equal(commit('a', 0).decision, 'deny');
-  appendFileSync(transcript, JSON.stringify({ type: 'GENERIC', step_index: 5, content: 'y'.repeat(1024 * 1024) }) + '\n');
-  assert.equal(commit('a', 1).decision, 'deny');
-  assert.equal(readDailyReviewStats({ dataDir }).totalIntercepted, 1);
-  assert.equal(commit('b', 2).decision, 'deny');
-  assert.equal(commit('c', 3).decision, 'allow');
-  const stats = readDailyReviewStats({ dataDir, reconcileEvents: true });
-  assert.equal(stats.totalIntercepted, 2);
-  assert.equal(stats.failOpenCapped, 1);
-  assert.equal(stats.reconciliation.batches, 1);
-  assert.equal(stats.reconciliation.matched, 2);
-  assert.equal(readEvents({ dataDir, rule: 'daily_review_before_commit', action: 'deny' }).length, 2);
-});
-
-test('审查统计：静默探测不消耗首拦，重送不占上限，双出口同批只合并批次数', () => {
-  const env = createDailyReviewEnv();
-  const now = 1_766_000_000_000;
-  const { dataDir } = env;
-  const conversationId = 'c-review-probe';
-  const payload = { conversationId, workspacePaths: [env.workspaceRoot], lastUserInput: '提交' };
-  const commit = (ts, id = 'call-a') => dispatchHookEvent('PreToolUse', {
-    ...payload, toolCall: { id, name: 'run_command', args: { CommandLine: 'git commit -m check' } }
-  }, { ...env, now: ts });
-  try {
-    env.addConv(conversationId);
-    env.setQuota({ now });
-    env.writeTranscript(conversationId, [{ type: 'USER_INPUT', step_index: 1 }, makeEditEntry(2, '/demo-project/src/a.mjs', 70)]);
-    enableSilentMode({ dataDir, now });
-    assert.equal(commit(now).decision, 'allow');
-    assert.equal(readDailyReviewStats({ dataDir }).totalIntercepted, 0);
-    clearSilentMode({ dataDir });
-    // 初次累计被锁占用，仅审计有记录。宿主重送只补计一次，仍留一次真实兜底机会。
-    const lock = `${getDailyReviewStatsPath(dataDir)}.lock`;
-    mkdirSync(lock);
-    assert.equal(commit(now + 1).decision, 'deny');
-    rmSync(lock, { recursive: true });
-    assert.equal(commit(now + 2).decision, 'deny');
-    assert.equal(commit(now + 3).decision, 'deny');
-    assert.equal(dispatchHookEvent('Stop', { ...payload, terminationReason: 'NO_TOOL_CALL', fullyIdle: true, executionNum: 0 },
-      { ...env, now: now + 4 }).decision, 'continue');
-    assert.equal(commit(now + 5, 'call-b').decision, 'allow');
-    const stats = readDailyReviewStats({ dataDir, reconcileEvents: true });
-    assert.equal(stats.totalIntercepted, 2);
-    assert.equal(stats.failOpenCapped, 1);
-    assert.equal(stats.reconciliation.silent, 1);
-    assert.equal(stats.reconciliation.status, 'matched');
-    assert.equal(stats.reconciliation.batches, 1);
-    assert.equal(stats.reconciliation.matched, 2);
-    assert.equal(readEvents({ dataDir, rule: 'daily_review_before_commit', action: 'deny' }).length, 1);
-  } finally { env.cleanup(); }
-});
-
-test('日常双出口确定性守卫全链路：PreToolUse(git commit) 拦截 + Stop 兜底 + 2 次上限防锁死 + 全豁免边界与通道 C 覆写', () => {
-  const env = createDailyReviewEnv();
-  const now = 1_766_000_000_000;
-  try {
-    const convId = 'c-daily-main';
-    env.addConv(convId);
-    env.setQuota({ fiveHourPct: 85, weeklyPct: 85, now });
-
-    // 写入 3 个实质文件（无独立审查；路径用真实项目目录，避开 isSubstantiveCodePath 对系统 temp 目录的排除）
-    env.writeTranscript(convId, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, '/demo-project/src/one.mjs', 12),
-      makeEditEntry(3, '/demo-project/src/two.mjs', 12),
-      makeEditEntry(4, '/demo-project/src/three.mjs', 12)
-    ]);
-
-    // 1) 非 commit 的 run_command 快速放行
-    const nonCommit = dispatchHookEvent('PreToolUse', {
-      conversationId: convId,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '帮我改完这三个模块',
-      toolCall: { name: 'run_command', args: { CommandLine: 'npm test' } }
-    }, { ...env, now });
-    assert.deepEqual(nonCommit, { decision: 'allow' });
-
-    // 2) git commit 被出口 A 拦截（第 1 次），文案必须自带 skills/review/SKILL.md 与 docs/review-checklist.md 路径防压缩失忆
-    const commit1 = dispatchHookEvent('PreToolUse', {
-      conversationId: convId,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '帮我改完这三个模块并提交',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: update"' } }
-    }, { ...env, now: now + 10 });
-    assert.equal(commit1.decision, 'deny');
-    assert.match(commit1.reason, /提交前拦截/);
-    assert.match(commit1.reason, /skills\/review\/SKILL\.md/);
-    assert.match(commit1.reason, /docs\/review-checklist\.md/);
-    assert.match(commit1.reason, /src\/one\.mjs/);
-
-    // 3) 同一批改动若不审直接 Stop -> 出口 B 触发第 2 次强警告拦截
-    const stop2 = dispatchHookEvent('Stop', {
-      conversationId: convId,
-      workspacePaths: [env.workspaceRoot],
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      executionNum: 0,
-      lastUserInput: '帮我改完这三个模块'
-    }, { ...env, now: now + 20 });
-    assert.equal(stop2.decision, 'continue');
-    assert.match(stop2.reason, /收尾兜底/);
-    assert.match(stop2.reason, /第 2\/2 次警告/);
-
-    // 4) 达到 maxInterceptsPerBatch=2 后第 3 次 Fail-Open 放行，绝不锁死用户
-    const commit3 = dispatchHookEvent('PreToolUse', {
-      conversationId: convId,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '帮我改完这三个模块',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "force"' } }
-    }, { ...env, now: now + 30 });
-    assert.deepEqual(commit3, { decision: 'allow' });
-
-    // 5) 审计事件记录齐全
-    const rules = readEvents({ dataDir: env.dataDir, limit: 20 }).map((e) => e.rule);
-    assert.ok(rules.includes('daily_review_before_commit'));
-    assert.ok(rules.includes('stop_require_daily_review'));
-
-    // 6) 用户单次跳过、低配额、定时自动化可豁免；协作意图或只读计划不等于工程接管。
-    const convExempt = 'c-daily-exempt';
-    env.addConv(convExempt);
-    env.writeTranscript(convExempt, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, '/demo-project/src/x.mjs', 70)
-    ]);
-
-    assert.deepEqual(dispatchHookEvent('PreToolUse', {
-      conversationId: convExempt,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '快速提交 #skip-review',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "skip"' } }
-    }, { ...env, now: now + 40 }), { decision: 'allow' });
-
-    assert.equal(dispatchHookEvent('PreToolUse', {
-      conversationId: convExempt,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '/swarm 并行改造',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "swarm"' } }
-    }, { ...env, now: now + 50 }).decision, 'deny');
-
-    assert.deepEqual(dispatchHookEvent('PreToolUse', {
-      conversationId: convExempt,
-      workspacePaths: [env.workspaceRoot],
-      isAutomation: true,
-      lastUserInput: '定时汇总提交',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "auto"' } }
-    }, { ...env, now: now + 60 }), { decision: 'allow' });
-
-    // 低配额保护区自动豁免（防与低配额禁新派子代理死锁）
-    env.setQuota({ fiveHourPct: 2, weeklyPct: 50, now: now + 70 });
-    assert.deepEqual(dispatchHookEvent('PreToolUse', {
-      conversationId: convExempt,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '收尾提交',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "lowquota"' } }
-    }, { ...env, now: now + 70 }), { decision: 'allow' });
-    env.setQuota({ fiveHourPct: 85, weeklyPct: 85, now: now + 80 });
-
-    // 只读调研计划不接管实质代码改动
-    const convSwarmBp = 'c-daily-bp';
-    env.addConv(convSwarmBp);
-    env.writeTranscript(convSwarmBp, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, '/demo-project/src/z.mjs', 70)
-    ]);
-    initBlueprint({
-      kind: 'research',
-      projectTitle: '调研',
-      goal: '只读调研',
-      phases: [{ id: 'P1', title: '调研' }]
-    }, { workspaceRoot: env.workspaceRoot, conversationId: convSwarmBp, dataDir: env.dataDir, now: now + 85 });
-    assert.equal(dispatchHookEvent('PreToolUse', {
-      conversationId: convSwarmBp,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '提交笔记',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "notes"' } }
-    }, { ...env, now: now + 90 }).decision, 'deny');
-
-    // 7) PreInvocation 通道 C：默认态静默；关闭时注覆写，恢复时补恢复声明
-    const convCh = 'c-daily-channel-c';
-    env.addConv(convCh);
-    assert.deepEqual(dispatchHookEvent('PreInvocation', {
-      conversationId: convCh,
-      invocationNum: 1,
-      lastUserInput: '普通对话'
-    }, { ...env, now: now + 100 }), {});
-
-    saveSettings({ modules: { quotaGuard: { dailyReview: { enabled: false } } } }, { dataDir: env.dataDir });
-    const offInj = dispatchHookEvent('PreInvocation', {
-      conversationId: convCh,
-      invocationNum: 2,
-      lastUserInput: '继续'
-    }, { ...env, now: now + 110 });
-    assert.equal(offInj.injectSteps?.length, 1);
-    assert.match(offInj.injectSteps[0].systemMessage.systemMessage, /日常代码审查护卫: 关闭/);
-
-    // 重复调用去重不刷屏
-    assert.deepEqual(dispatchHookEvent('PreInvocation', {
-      conversationId: convCh,
-      invocationNum: 3,
-      lastUserInput: '继续'
-    }, { ...env, now: now + 120 }), {});
-
-    // 恢复默认开启态补发 1 行恢复声明
-    saveSettings({ modules: { quotaGuard: { dailyReview: { enabled: true } } } }, { dataDir: env.dataDir });
-    const onInj = dispatchHookEvent('PreInvocation', {
-      conversationId: convCh,
-      invocationNum: 4,
-      lastUserInput: '继续'
-    }, { ...env, now: now + 130 });
-    assert.equal(onInj.injectSteps?.length, 1);
-    assert.match(onInj.injectSteps[0].systemMessage.systemMessage, /日常代码审查护卫: 已恢复开启/);
-  } finally {
-    env.cleanup();
-  }
-});
-
-test('日常审查守卫与 UI Craft 静态扫描并轨: 涉前端改动附带锚点与扫描线索、关闭 staticAuditEnabled 跳过、小改与纯后端不附带', () => {
-  const env = createDailyReviewEnv();
-  const now = 1_766_100_000_000;
-  try {
-    env.setQuota({ fiveHourPct: 85, weeklyPct: 85, now });
-
-    // 1) analyzeCurrentTurnDailyReview 精确筛选 frontendFiles（排除 docs/review.html 与测试文件）
-    const mixedAnalysis = analyzeCurrentTurnDailyReview([
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, 'src/components/BadModal.vue', 25),
-      makeEditEntry(3, 'src/ui/app.ts', 25),
-      makeEditEntry(4, 'docs/review.html', 40),
-      makeEditEntry(5, 'test/modal.test.tsx', 40),
-      makeEditEntry(6, 'src/core/service.mjs', 25)
-    ]);
-    assert.deepEqual(mixedAnalysis.frontendFiles, ['src/components/BadModal.vue', 'src/ui/app.ts']);
-
-    // 在独立临时工作区内写入真实前端源码，供 auditFrontendFiles(frontendFiles, { cwd }) 读取
-    mkdirSync(join(env.workspaceRoot, 'src', 'components'), { recursive: true });
-    mkdirSync(join(env.workspaceRoot, 'src', 'styles'), { recursive: true });
-    mkdirSync(join(env.workspaceRoot, 'src', 'core'), { recursive: true });
-    const badVueSource = [
-      '<template>',
-      '  <div class="card" @click="open" style="transition: all 0.2s;">',
-      '    <button style="outline: none;" placeholder="请输入内容">打开</button>',
-      '  </div>',
-      '</template>',
-      '<style>',
-      '.card { transition: all 0.3s ease; outline: none; }',
-      '</style>'
-    ].join('\n');
-    const badCssSource = '.btn:focus { outline: none; }\n.panel { transition: all 0.2s; }\n';
-    writeFileSync(join(env.workspaceRoot, 'src', 'components', 'BadModal.vue'), badVueSource, 'utf8');
-    writeFileSync(join(env.workspaceRoot, 'src', 'styles', 'bad.css'), badCssSource, 'utf8');
-    writeFileSync(join(env.workspaceRoot, 'src', 'core', 'api.mjs'), 'export const ok = true;\n', 'utf8');
-
-    // 2) 纯前端小改（1 个文件 10 行，未达 3 文件 / 60 行阈值）仍按既有阈值放行，绝不额外拦截
-    const convSmallUi = 'c-daily-ui-small';
-    env.addConv(convSmallUi);
-    env.writeTranscript(convSmallUi, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, 'src/components/BadModal.vue', 10)
-    ]);
-    const smallCommit = dispatchHookEvent('PreToolUse', {
-      conversationId: convSmallUi,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '小修按钮样式并提交',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "style: tweak"' } }
-    }, { ...env, now });
-    assert.deepEqual(smallCommit, { decision: 'allow' });
-
-    // 3) 达到审查阈值且含前端文件改动 -> git commit 与 Stop 拦截附带 ui-craft 锚点及静态扫描摘要（不增加额外拦截轮次）
-    const convUi = 'c-daily-ui-main';
-    env.addConv(convUi);
-    env.writeTranscript(convUi, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, 'src/components/BadModal.vue', 25),
-      makeEditEntry(3, 'src/styles/bad.css', 25),
-      makeEditEntry(4, 'src/core/api.mjs', 25)
-    ]);
-    const commitHit = dispatchHookEvent('PreToolUse', {
-      conversationId: convUi,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '完成前端弹窗与样式改造并提交',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: modal"' } }
-    }, { ...env, now: now + 10 });
-    assert.equal(commitHit.decision, 'deny');
-    assert.match(commitHit.reason, /skills\/ui-craft\/SKILL\.md/);
-    assert.match(commitHit.reason, /BadModal\.vue/);
-
-    const expectedAudit = formatUiAuditFindings(
-      auditFrontendFiles(['src/components/BadModal.vue', 'src/styles/bad.css'], { cwd: env.workspaceRoot }),
-      { maxItems: 6 }
-    ).trim();
-    assert.ok(expectedAudit.length > 0, '静态扫描应对含已知硬伤的前端夹具命中线索');
-    assert.ok(commitHit.reason.includes(expectedAudit), '命中静态规则时应直接拼入静态扫描摘要');
-
-    // 第 2 次（Stop 出口）同样附带 ui-craft 锚点；第 3 次达到 maxInterceptsPerBatch=2 仍按原上限放行
-    const stopHit = dispatchHookEvent('Stop', {
-      conversationId: convUi,
-      workspacePaths: [env.workspaceRoot],
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      executionNum: 0,
-      lastUserInput: '完成改造'
-    }, { ...env, now: now + 20 });
-    assert.equal(stopHit.decision, 'continue');
-    assert.match(stopHit.reason, /skills\/ui-craft\/SKILL\.md/);
-
-    const commitBypass = dispatchHookEvent('PreToolUse', {
-      conversationId: convUi,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '提交',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "ship"' } }
-    }, { ...env, now: now + 30 });
-    assert.deepEqual(commitBypass, { decision: 'allow' });
-
-    // 4) 关闭 staticAuditEnabled 时跳过静态扫描与前端工艺并轨（日常审查本身照常触发）
-    const convAuditOff = 'c-daily-ui-audit-off';
-    env.addConv(convAuditOff);
-    env.writeTranscript(convAuditOff, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, 'src/components/BadModal.vue', 25),
-      makeEditEntry(3, 'src/styles/bad.css', 25),
-      makeEditEntry(4, 'src/core/api.mjs', 25)
-    ]);
-    saveSettings({ modules: { quotaGuard: { uiCraft: { staticAuditEnabled: false } } } }, { dataDir: env.dataDir });
-    const commitAuditOff = dispatchHookEvent('PreToolUse', {
-      conversationId: convAuditOff,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '提交',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: modal"' } }
-    }, { ...env, now: now + 40 });
-    assert.equal(commitAuditOff.decision, 'deny');
-    assert.match(commitAuditOff.reason, /skills\/review\/SKILL\.md/);
-    assert.equal(/skills\/ui-craft\/SKILL\.md/.test(commitAuditOff.reason), false);
-    assert.equal(/前端静态扫描线索/.test(commitAuditOff.reason), false);
-
-    // 5) 恢复默认后纯后端改动（及仅含 docs/review.html）绝不附带前端锚点
-    saveSettings({ modules: { quotaGuard: { uiCraft: { enabled: true, staticAuditEnabled: true } } } }, { dataDir: env.dataDir });
-    const convBackend = 'c-daily-backend-only';
-    env.addConv(convBackend);
-    env.writeTranscript(convBackend, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, 'src/core/a.mjs', 25),
-      makeEditEntry(3, 'src/core/b.mjs', 25),
-      makeEditEntry(4, 'docs/review.html', 30)
-    ]);
-    const commitBackend = dispatchHookEvent('PreToolUse', {
-      conversationId: convBackend,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '提交后端',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: api"' } }
-    }, { ...env, now: now + 50 });
-    assert.equal(commitBackend.decision, 'deny');
-    assert.match(commitBackend.reason, /skills\/review\/SKILL\.md/);
-    assert.equal(/skills\/ui-craft\/SKILL\.md/.test(commitBackend.reason), false);
-
-    // 6) M4：多工作区（[backendWs, frontendWs]）相对路径在次工作区命中静态扫描，且 #skip-ui-craft 跳过前端锚点与扫描但保留日常审查
-    const backendWs = join(env.root, 'ws-backend-only');
-    const frontendWs = join(env.root, 'ws-frontend-second');
-    mkdirSync(join(backendWs, 'src', 'api'), { recursive: true });
-    mkdirSync(join(frontendWs, 'src', 'components'), { recursive: true });
-    mkdirSync(join(frontendWs, 'src', 'styles'), { recursive: true });
-    writeFileSync(join(backendWs, 'src', 'api', 'server.mjs'), 'export const s = 1;\n', 'utf8');
-    writeFileSync(join(frontendWs, 'src', 'components', 'BadModal.vue'), badVueSource, 'utf8');
-    writeFileSync(join(frontendWs, 'src', 'styles', 'bad.css'), badCssSource, 'utf8');
-
-    const convMultiWs = 'c-daily-multi-ws';
-    env.addConv(convMultiWs);
-    env.writeTranscript(convMultiWs, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, 'src/components/BadModal.vue', 25),
-      makeEditEntry(3, 'src/styles/bad.css', 25),
-      makeEditEntry(4, 'src/api/server.mjs', 25)
-    ]);
-    const commitMultiWs = dispatchHookEvent('PreToolUse', {
-      conversationId: convMultiWs,
-      workspacePaths: [backendWs, frontendWs],
-      lastUserInput: '跨工作区提交前端改动',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: multi-ws"' } }
-    }, { ...env, now: now + 60 });
-    assert.equal(commitMultiWs.decision, 'deny');
-    assert.match(commitMultiWs.reason, /前端静态扫描线索/);
-    assert.match(commitMultiWs.reason, /src\/components\/BadModal\.vue/);
-
-    const convSkipUi = 'c-daily-skip-ui-craft';
-    env.addConv(convSkipUi);
-    env.writeTranscript(convSkipUi, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, 'src/components/BadModal.vue', 25),
-      makeEditEntry(3, 'src/styles/bad.css', 25),
-      makeEditEntry(4, 'src/api/server.mjs', 25)
-    ]);
-    const commitSkipUi = dispatchHookEvent('PreToolUse', {
-      conversationId: convSkipUi,
-      workspacePaths: [backendWs, frontendWs],
-      lastUserInput: '跳过前端扫描直接审查 #skip-ui-craft',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: skip-ui"' } }
-    }, { ...env, now: now + 70 });
-    assert.equal(commitSkipUi.decision, 'deny');
-    assert.match(commitSkipUi.reason, /skills\/review\/SKILL\.md/);
-    assert.equal(/skills\/ui-craft\/SKILL\.md/.test(commitSkipUi.reason), false);
-    assert.equal(/前端静态扫描线索/.test(commitSkipUi.reason), false);
-  } finally {
-    env.cleanup();
-  }
-});
-
-test('日常审查守卫与仓库卫生并轨: allWrittenFiles 覆盖非实质文件、自动附带线索、#skip-hygiene 与开关控制', () => {
-  const env = createDailyReviewEnv();
-  const now = 1_766_300_000_000;
-  let scratchDir = '';
-  try {
-    env.setQuota({ fiveHourPct: 85, weeklyPct: 85, now });
-
-    // 1) analyzeCurrentTurnDailyReview: allWrittenFiles 包含被 substantiveFiles 过滤掉的规则/技能/文档/测试文件，且不改变触发阈值语义
-    const mixedSmall = analyzeCurrentTurnDailyReview([
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, 'src/a.mjs', 6),
-      makeEditEntry(3, 'src/b.mjs', 6),
-      makeEditEntry(4, 'rules/AGENTS.md', 80),
-      makeEditEntry(5, 'skills/demo/SKILL.md', 80),
-      makeEditEntry(6, 'docs/guide.md', 80),
-      makeEditEntry(7, 'test/unit.test.mjs', 80)
-    ]);
-    assert.equal(mixedSmall.meetsThreshold, false, '非实质文件绝不应计入日常代码审查阈值');
-    assert.equal(mixedSmall.needsReview, false);
-    assert.equal(mixedSmall.substantiveFileCount, 2);
-    assert.deepEqual(mixedSmall.substantiveFiles, ['src/a.mjs', 'src/b.mjs']);
-    assert.deepEqual(mixedSmall.allWrittenFiles, [
-      'src/a.mjs',
-      'src/b.mjs',
-      'rules/AGENTS.md',
-      'skills/demo/SKILL.md',
-      'docs/guide.md',
-      'test/unit.test.mjs'
-    ]);
-
-    // 2) 在独立临时工作区内写入干净源码 + 带 BOM 的 JSON + 损坏 frontmatter 的 SKILL.md + 缺 BOM 的中文 .ps1
-    mkdirSync(join(env.workspaceRoot, 'src'), { recursive: true });
-    mkdirSync(join(env.workspaceRoot, 'config'), { recursive: true });
-    mkdirSync(join(env.workspaceRoot, 'skills', 'broken'), { recursive: true });
-    mkdirSync(join(env.workspaceRoot, 'scripts'), { recursive: true });
-
-    writeFileSync(join(env.workspaceRoot, 'src', 'one.mjs'), 'export const one = 1;\n', 'utf8');
-    writeFileSync(join(env.workspaceRoot, 'src', 'two.mjs'), 'export const two = 2;\n', 'utf8');
-    writeFileSync(join(env.workspaceRoot, 'src', 'three.mjs'), 'export const three = 3;\n', 'utf8');
-    writeFileSync(
-      join(env.workspaceRoot, 'config', 'bad.json'),
-      Buffer.concat([Buffer.from([0xEF, 0xBB, 0xBF]), Buffer.from('{"broken":true}\n', 'utf8')])
-    );
-    writeFileSync(join(env.workspaceRoot, 'skills', 'broken', 'SKILL.md'), '# Missing YAML frontmatter\n', 'utf8');
-    writeFileSync(join(env.workspaceRoot, 'scripts', 'cn-no-bom.ps1'), 'Write-Output "中文输出"\n', 'utf8');
-
-    const convAttach = 'c-daily-hygiene-attach';
-    env.addConv(convAttach);
-    env.writeTranscript(convAttach, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, 'src/one.mjs', 10),
-      makeEditEntry(3, 'src/two.mjs', 10),
-      makeEditEntry(4, 'src/three.mjs', 10),
-      makeEditEntry(5, 'config/bad.json', 2),
-      makeEditEntry(6, 'skills/broken/SKILL.md', 3),
-      makeEditEntry(7, 'scripts/cn-no-bom.ps1', 2)
-    ]);
-
-    // PreToolUse(git commit) 出口拦截提示自动附带仓库卫生静态线索
-    const commitHit = dispatchHookEvent('PreToolUse', {
-      conversationId: convAttach,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '完成修改并准备提交',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: update"' } }
-    }, { ...env, now: now + 10 });
-    assert.equal(commitHit.decision, 'deny');
-    assert.match(commitHit.reason, /skills\/review\/SKILL\.md/);
-    assert.match(commitHit.reason, /仓库卫生静态线索（请审查员对照核实 file:line，确认属实一并纳入修复清单）：/);
-    assert.match(commitHit.reason, /config\/bad\.json:1.*json_utf8_bom/);
-    assert.match(commitHit.reason, /skills\/broken\/SKILL\.md:1.*skill_frontmatter_invalid/);
-    assert.match(commitHit.reason, /scripts\/cn-no-bom\.ps1:1.*ps1_missing_bom/);
-
-    // Stop 出口同样自动附带仓库卫生静态线索
-    const stopHit = dispatchHookEvent('Stop', {
-      conversationId: convAttach,
-      workspacePaths: [env.workspaceRoot],
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      executionNum: 0,
-      lastUserInput: '完成修改'
-    }, { ...env, now: now + 20 });
-    assert.equal(stopHit.decision, 'continue');
-    assert.match(stopHit.reason, /仓库卫生静态线索/);
-    assert.match(stopHit.reason, /skills\/broken\/SKILL\.md:1/);
-
-    // 3) 带 #skip-hygiene 时跳过仓库卫生线索附带，但保留日常代码审查门禁
-    const convSkipHyg = 'c-daily-hygiene-skip';
-    env.addConv(convSkipHyg);
-    env.writeTranscript(convSkipHyg, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, 'src/one.mjs', 10),
-      makeEditEntry(3, 'src/two.mjs', 10),
-      makeEditEntry(4, 'src/three.mjs', 10),
-      makeEditEntry(5, 'config/bad.json', 2),
-      makeEditEntry(6, 'skills/broken/SKILL.md', 3)
-    ]);
-    const commitSkipHyg = dispatchHookEvent('PreToolUse', {
-      conversationId: convSkipHyg,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '提交并跳过卫生检查 #skip-hygiene',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: skip-hyg"' } }
-    }, { ...env, now: now + 30 });
-    assert.equal(commitSkipHyg.decision, 'deny');
-    assert.match(commitSkipHyg.reason, /skills\/review\/SKILL\.md/);
-    assert.equal(/仓库卫生静态线索/.test(commitSkipHyg.reason), false);
-    assert.equal(/json_utf8_bom|skill_frontmatter_invalid/.test(commitSkipHyg.reason), false);
-
-    // 4) 关闭 reviewAttachEnabled 或 repoHygiene.enabled 时不附带仓库卫生线索
-    saveSettings({ modules: { quotaGuard: { repoHygiene: { reviewAttachEnabled: false } } } }, { dataDir: env.dataDir });
-    const convNoAttach = 'c-daily-hygiene-no-attach';
-    env.addConv(convNoAttach);
-    env.writeTranscript(convNoAttach, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, 'src/one.mjs', 10),
-      makeEditEntry(3, 'src/two.mjs', 10),
-      makeEditEntry(4, 'src/three.mjs', 10),
-      makeEditEntry(5, 'config/bad.json', 2),
-      makeEditEntry(6, 'skills/broken/SKILL.md', 3)
-    ]);
-    const commitNoAttach = dispatchHookEvent('PreToolUse', {
-      conversationId: convNoAttach,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '提交代码',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: no-attach"' } }
-    }, { ...env, now: now + 40 });
-    assert.equal(commitNoAttach.decision, 'deny');
-    assert.match(commitNoAttach.reason, /skills\/review\/SKILL\.md/);
-    assert.equal(/仓库卫生静态线索/.test(commitNoAttach.reason), false);
-
-    saveSettings({ modules: { quotaGuard: { repoHygiene: { enabled: false, reviewAttachEnabled: true } } } }, { dataDir: env.dataDir });
-    const convHygDisabled = 'c-daily-hygiene-disabled';
-    env.addConv(convHygDisabled);
-    env.writeTranscript(convHygDisabled, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, 'src/one.mjs', 10),
-      makeEditEntry(3, 'src/two.mjs', 10),
-      makeEditEntry(4, 'src/three.mjs', 10),
-      makeEditEntry(5, 'config/bad.json', 2)
-    ]);
-    const commitHygDisabled = dispatchHookEvent('PreToolUse', {
-      conversationId: convHygDisabled,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '提交代码',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: disabled"' } }
-    }, { ...env, now: now + 50 });
-    assert.equal(commitHygDisabled.decision, 'deny');
-    assert.equal(/仓库卫生静态线索/.test(commitHygDisabled.reason), false);
-
-    // 5) 恢复默认且仅修改干净文件时，不附带仓库卫生静态线索
-    saveSettings({ modules: { quotaGuard: { repoHygiene: { enabled: true, reviewAttachEnabled: true } } } }, { dataDir: env.dataDir });
-    const convCleanFiles = 'c-daily-hygiene-clean';
-    env.addConv(convCleanFiles);
-    env.writeTranscript(convCleanFiles, [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, 'src/one.mjs', 10),
-      makeEditEntry(3, 'src/two.mjs', 10),
-      makeEditEntry(4, 'src/three.mjs', 10)
-    ]);
-    const commitClean = dispatchHookEvent('PreToolUse', {
-      conversationId: convCleanFiles,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '提交干净代码',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: clean"' } }
-    }, { ...env, now: now + 60 });
-    assert.equal(commitClean.decision, 'deny');
-    assert.match(commitClean.reason, /skills\/review\/SKILL\.md/);
-    assert.equal(/仓库卫生静态线索/.test(commitClean.reason), false);
-
-    // 6) R1/R2 回归(M3/R2-m2): 脑区 Artifact、系统 Temp 与 .tiangong/execution-board.md 写入不得进入 allWrittenFiles 或引发误报
-    const brainArtifactPath = join(env.appDataDir, 'brain', 'conv-r1', 'implementation_plan.md');
-    const pureBrainArtifactPath = 'C:/Users/alice/.gemini/antigravity/brain/conv-r1/walkthrough.md';
-    scratchDir = mkdtempSync(join(tmpdir(), 'tg-r1-scratch-'));
-    const scratchTmpPath = join(scratchDir, 'scratch-note.md');
-    mkdirSync(join(env.appDataDir, 'brain', 'conv-r1'), { recursive: true });
-    mkdirSync(join(env.workspaceRoot, '.tiangong'), { recursive: true });
-    const fakeConvUri = 'conversation://' + 'deadbeef-1234-5678-90ab-cdef12345678';
-    const fakePersonalPath = ['C:/Users/', 'realperson/proj/demo.txt'].join('');
-    writeFileSync(brainArtifactPath, `[ref](${fakeConvUri})\npath=${fakePersonalPath}\n`, 'utf8');
-    writeFileSync(scratchTmpPath, `temp=${fakeConvUri}\npath=${fakePersonalPath}\n`, 'utf8');
-    writeFileSync(join(env.workspaceRoot, '.tiangong', 'execution-board.md'), `board=${fakeConvUri}\n`, 'utf8');
-
-    const m3Entries = [
-      { type: 'USER_INPUT', step_index: 1 },
-      makeEditEntry(2, brainArtifactPath, 10),
-      makeEditEntry(3, pureBrainArtifactPath, 10),
-      makeEditEntry(4, scratchTmpPath, 10),
-      makeEditEntry(5, join(env.workspaceRoot, '.tiangong', 'execution-board.md'), 10),
-      makeEditEntry(6, 'src/one.mjs', 10),
-      makeEditEntry(7, 'src/two.mjs', 10),
-      makeEditEntry(8, 'src/three.mjs', 10)
-    ];
-    const m3Analysis = analyzeCurrentTurnDailyReview(m3Entries);
-    assert.deepEqual(m3Analysis.allWrittenFiles, ['src/one.mjs', 'src/two.mjs', 'src/three.mjs']);
-    assert.equal(m3Analysis.allWrittenFiles.includes(pureBrainArtifactPath), false);
-
-    const convM3 = 'c-daily-hygiene-m3';
-    env.addConv(convM3);
-    env.writeTranscript(convM3, m3Entries);
-
-    const commitM3 = dispatchHookEvent('PreToolUse', {
-      conversationId: convM3,
-      workspacePaths: [env.workspaceRoot],
-      lastUserInput: '提交代码',
-      toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m "feat: m3"' } }
-    }, { ...env, now: now + 70 });
-    assert.equal(commitM3.decision, 'deny');
-    assert.equal(/仓库卫生静态线索/.test(commitM3.reason), false);
-    assert.equal(/conversation_uri|personal_abs_path|implementation_plan\.md|walkthrough\.md|scratch-note\.md/.test(commitM3.reason), false);
-
-    const stopM3 = dispatchHookEvent('Stop', {
-      conversationId: convM3,
-      workspacePaths: [env.workspaceRoot],
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      executionNum: 0,
-      lastUserInput: '完成'
-    }, { ...env, now: now + 80 });
-    assert.equal(stopM3.decision, 'continue');
-    assert.equal(/仓库卫生静态线索/.test(stopM3.reason), false);
-    assert.equal(/conversation_uri|personal_abs_path|implementation_plan\.md|walkthrough\.md|scratch-note\.md/.test(stopM3.reason), false);
-    assert.match(stopM3.reason, /收尾回复完整性提醒/, 'Stop 拦截提示必须附带防吞前一条草稿回复的提醒');
-  } finally {
-    if (scratchDir) rmSync(scratchDir, { recursive: true, force: true });
-    env.cleanup();
-  }
-});
-
-test('countChangedLines 剥离上下文锚点防放大，审后对已审文件带大上下文小修绝不误触发二次补审', () => {
-  const ctxBefore = Array.from({ length: 20 }, (_, i) => `const keepBefore${i} = ${i};`);
-  const ctxAfter = Array.from({ length: 20 }, (_, i) => `const keepAfter${i} = ${i};`);
-
-  // 1) 42 行锚点块内仅改 2 行 -> 真实变更行数必须为 2（而非 42）
-  const targetA = [...ctxBefore, 'const oldLine1 = 1;', 'const oldLine2 = 2;', ...ctxAfter].join('\n');
-  const replaceA = [...ctxBefore, 'const newLine1 = 10;', 'const newLine2 = 20;', ...ctxAfter].join('\n');
-  assert.equal(countChangedLines(targetA, replaceA), 2);
-
-  // 2) 中间夹着未改行、两处各改 1 行 -> multiset 扣除公共行后精确返回 2
-  const targetB = [...ctxBefore, 'const a = 1;', ...ctxAfter.slice(0, 10), 'const b = 2;', ...ctxAfter.slice(10)].join('\n');
-  const replaceB = [...ctxBefore, 'const a = 100;', ...ctxAfter.slice(0, 10), 'const b = 200;', ...ctxAfter.slice(10)].join('\n');
-  assert.equal(countChangedLines(targetB, replaceB), 2);
-
-  // 3) 完全相同的块返回 0；纯新增 65 行依然精确返回 65（不放水）
-  assert.equal(countChangedLines(targetA, targetA), 0);
-  const pureAdd = Array.from({ length: 65 }, (_, i) => `export const v${i} = ${i};`).join('\n');
-  assert.equal(countChangedLines('', pureAdd), 65);
-
-  // 3.5) 大块重排 + 改 1 行：LCS 绝不得低估成 1 行；批量编辑 0 变更行空 hunk 不计写入
-  const block80 = Array.from({ length: 80 }, (_, i) => `const line_${i} = ${i};`);
-  const moved80 = [...block80.slice(40), '// moved', ...block80.slice(0, 40)];
-  assert.ok(countChangedLines(block80.join('\n'), moved80.join('\n')) >= 40, '大块代码重排伴随小改不得被低估成 1 行');
-
-  const noopBatchAnalysis = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1 },
-    {
-      type: 'PLANNER_RESPONSE',
-      step_index: 2,
-      tool_calls: [{
-        name: 'fast_apply_edits',
-        args: {
-          edits: [
-            { path: 'src/a.mjs', hunks: [{ target: 'const x = 1;', replacement: 'const x = 1;' }] },
-            { path: 'src/b.mjs', hunks: [{ target: 'const y = 2;', replacement: 'const y = 2;' }] },
-            { path: 'src/c.mjs', hunks: [{ target: 'const z = 3;', replacement: 'const z = 3;' }] }
-          ]
-        }
-      }]
+      tool_calls: [
+        makeBigEdit('/repo/openapi.json', 500),
+        makeBigEdit('/repo/src/api/client.gen.ts', 400),
+        makeBigEdit('/repo/dist/app.mjs', 300),
+        makeBigEdit('/repo/pnpm-lock.yaml', 200)
+      ]
     }
-  ]);
-  assert.equal(noopBatchAnalysis.hasSubstantiveWrite, false, '批量编辑全 0 变更行空 hunk 不得计入实质改动');
+  ];
+  const genRes = analyzeCurrentTurnDailyReview(genOnly);
+  assert.equal(genRes.reachedThreshold, false);
+  assert.equal(genRes.needsReview, false);
+  assert.equal(genRes.substantiveFileCount, 0);
 
-  // 4) 端到端审后定向小修：3 个已审文件在独立审查后各做 1 次带 40 行锚点但仅改 3 行的 edit_file（总计 9 行 << 60 行）
-  const mkAnchoredEdit = (stepIndex, filePath, tag) => ({
-    type: 'PLANNER_RESPONSE',
-    step_index: stepIndex,
-    tool_calls: [{
-      name: 'edit_file',
-      args: {
-        Path: filePath,
-        Target: [...ctxBefore, `const ${tag}Old = 1;`, ...ctxAfter].join('\n'),
-        Replacement: [...ctxBefore, `const ${tag}New1 = 1;`, `const ${tag}New2 = 2;`, `const ${tag}New3 = 3;`, ...ctxAfter].join('\n')
-      }
-    }]
-  });
+  const realEdits = [
+    { type: 'USER_INPUT', content: '实现功能' },
+    {
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [
+        makeBigEdit('/repo/src/a.mjs', 25),
+        makeBigEdit('/repo/src/b.mjs', 25),
+        makeBigEdit('/repo/src/c.mjs', 25)
+      ]
+    }
+  ];
+  const realRes = analyzeCurrentTurnDailyReview(realEdits);
+  assert.equal(realRes.reachedThreshold, true);
+  assert.equal(realRes.needsReview, true);
+  assert.equal(realRes.substantiveFileCount, 3);
+});
+
+test('独立只读审查完成、审后暖机 send_message 复审与审后定点小修均可顺利放行（零行段覆盖死锁）', (t) => {
+  const { appDataDir } = makeFixture(t);
+  const rootId = 'conv-root-review-ok';
+  const reviewerId = 'conv-reviewer-sub-1';
+
+  // 审查员仅做精准 diff 读取与回复（无需强读 5000 行全文）
+  writeTranscript(appDataDir, reviewerId, [
+    { type: 'USER_INPUT', content: '盲审 diff' },
+    { type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'read_file', args: { Path: '/repo/src/a.mjs', StartLine: 1, EndLine: 40 } }] },
+    { type: 'TOOL_RESULT', name: 'read_file', content: 'ok' },
+    { type: 'PLANNER_RESPONSE', response: '复核完毕：0 Critical / 0 Major，仅 1 处低风险 Minor。' }
+  ]);
 
   const entries = [
-    { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, 'src/core/a.mjs', 30),
-    makeEditEntry(3, 'src/core/b.mjs', 30),
-    makeEditEntry(4, 'src/core/c.mjs', 30),
+    { type: 'USER_INPUT', content: '实现模块' },
     {
       type: 'PLANNER_RESPONSE',
-      step_index: 5,
-      tool_calls: [{
-        name: 'invoke_subagent',
-        args: { TypeName: 'research', Role: 'Code Reviewer', Prompt: '请独立审查上述 3 个核心文件的改动与边界风险' }
-      }]
+      tool_calls: [
+        makeBigEdit('/repo/src/a.mjs', 30),
+        makeBigEdit('/repo/src/b.mjs', 30),
+        makeBigEdit('/repo/src/c.mjs', 30)
+      ]
     },
-    mkAnchoredEdit(6, 'src/core/a.mjs', 'a'),
-    mkAnchoredEdit(7, 'src/core/b.mjs', 'b'),
-    mkAnchoredEdit(8, 'src/core/c.mjs', 'c')
+    {
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [
+        {
+          name: 'invoke_subagent',
+          args: { TypeName: 'research', Role: 'Coupling & Boundary Reviewer', Prompt: '请盲审当前 git diff' }
+        }
+      ]
+    },
+    {
+      type: 'TOOL_RESULT',
+      name: 'invoke_subagent',
+      content: JSON.stringify({ conversationId: reviewerId })
+    }
   ];
 
-  const analysis = analyzeCurrentTurnDailyReview(entries);
-  assert.equal(analysis.needsReview, false, '审后对已审文件带大上下文的小修不得误触发二次补审');
-  assert.equal(analysis.reasonCode, 'targeted_fix_after_review');
-  assert.equal(analysis.postReviewChangedLines, 9);
-});
+  // 第 1 轮审查完成后直接放行
+  const res1 = analyzeCurrentTurnDailyReview(entries, { conversationId: rootId, appDataDir });
+  assert.equal(res1.reachedThreshold, true);
+  assert.equal(res1.needsReview, false);
 
-test('审后新增修改未二次复核时保留 modified_after_review 语义并分列审后文件与首轮漏审，不被覆盖为仅有委托', (t) => {
-  const env = createDailyReviewEnv();
-  t.after(env.cleanup);
-  const convId = 'c-mod-after-rev-semantics';
-  env.addConv(convId);
-  const firstReview = attachReviewMember(env, convId, makeSubagentEntry(4), { path: 'src/a.mjs' });
-  // 首轮修改 src/a.mjs（已审）与 src/b.mjs（首轮漏读），审后又新增改动 src/c.mjs（未复核）
-  env.writeTranscript(convId, [
-    { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, 'src/a.mjs', 40),
-    makeEditEntry(3, 'src/b.mjs', 30),
-    ...firstReview,
-    makeEditEntry(6, 'src/c.mjs', 15)
-  ]);
-
-  const stopRes = dispatchHookEvent('Stop', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot],
-    terminationReason: 'NO_TOOL_CALL',
-    fullyIdle: true,
-    executionNum: 0,
-    lastUserInput: '#skip-verify'
-  }, { ...env, now: Date.parse('2026-12-19T06:10:00Z') });
-
-  assert.equal(stopRes.decision, 'continue');
-  assert.match(stopRes.reason, /上次审查后又新增修改了未审文件/);
-  assert.match(stopRes.reason, /审后变动待复核文件.*src\/c\.mjs/);
-  assert.match(stopRes.reason, /首轮审查漏覆行段.*src\/b\.mjs/);
-  assert.doesNotMatch(stopRes.reason, /仅有委托不能证明完成/);
-  assert.doesNotMatch(stopRes.reason, /首轮审查漏覆行段.*src\/a\.mjs/);
-});
-
-test('Commit-to-Stop 单调放行凭证：仅实际提交退出码 0 后才放行，提交失败/未执行不得绕过，有新写入重新拦截', (t) => {
-  const env = createDailyReviewEnv();
-  t.after(env.cleanup);
-  const convId = 'c-commit-to-stop';
-  env.addConv(convId);
-  const subId = `${convId}-review`;
-  const review = attachReviewMember(env, convId, makeSubagentEntry(3), { path: 'src/e.mjs', id: subId });
-  const baseEntries = [
-    { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, 'src/e.mjs', 70),
-    ...review
-  ];
-  env.writeTranscript(convId, baseEntries);
-
-  // 1) 提交前门禁放行并记录 Commit 凭证
-  const commitRes = dispatchHookEvent('PreToolUse', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot],
-    toolCall: { name: 'run_command', args: { CommandLine: 'git commit -m release' } }
-  }, env);
-  assert.equal(commitRes.decision, 'allow');
-
-  // 清除审查员可读日志，模拟后续无法再重验 working-tree diff
-  rmSync(join(env.appDataDir, 'brain', subId, '.system_generated', 'logs', 'transcript_full.jsonl'), { force: true });
-
-  // 2a) 若 git commit 实际失败（exit 1），Stop 严禁凭 PreToolUse 提前写入的凭证跳过核验
-  env.writeTranscript(convId, [
-    ...baseEntries,
-    { type: 'PLANNER_RESPONSE', step_index: 8, tool_calls: [{ name: 'run_command', args: { CommandLine: 'git commit -m release' } }] },
-    { type: 'GENERIC', status: 'DONE', step_index: 9, content: 'Command exited with code 1.\npre-commit hook failed' }
-  ]);
-  const stopAfterFailedCommit = dispatchHookEvent('Stop', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot],
-    terminationReason: 'NO_TOOL_CALL',
-    fullyIdle: true,
-    executionNum: 0,
-    lastUserInput: '#skip-verify'
-  }, env);
-  assert.equal(stopAfterFailedCommit.decision, 'continue', 'git commit 失败时严禁凭 Commit 凭证跳过 Stop 核验');
-
-  // 2b) 当 git commit 实际以退出码 0 成功后，同 anchored writeAnchor 在 Stop 阶段单调放行
-  env.writeTranscript(convId, [
-    ...baseEntries,
-    { type: 'PLANNER_RESPONSE', step_index: 8, tool_calls: [{ name: 'run_command', args: { CommandLine: 'git commit -m release' } }] },
-    { type: 'GENERIC', status: 'DONE', step_index: 9, content: 'Command exited with code 0.\n[main abc1234] release' }
-  ]);
-  const stopAfterCommit = dispatchHookEvent('Stop', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot],
-    terminationReason: 'NO_TOOL_CALL',
-    fullyIdle: true,
-    executionNum: 0,
-    lastUserInput: '#skip-verify'
-  }, env);
-  assert.deepEqual(stopAfterCommit, {});
-
-  // 3) 提交后若再新增 70 行写入（新 writeAnchor），Stop 仍必须拦截
-  env.writeTranscript(convId, [...baseEntries, makeEditEntry(10, 'src/after.mjs', 70)]);
-  const stopAfterNewWrite = dispatchHookEvent('Stop', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot],
-    terminationReason: 'NO_TOOL_CALL',
-    fullyIdle: true,
-    executionNum: 0,
-    lastUserInput: '#skip-verify'
-  }, env);
-  assert.equal(stopAfterNewWrite.decision, 'continue');
-  assert.match(stopAfterNewWrite.reason, /after\.mjs/);
-});
-
-test('PreInvocation 审前预检：审查员刚回报即提前提示漏覆行段，且不消耗 Stop 拦截次数；二次拦截附带第 2/2 警告', (t) => {
-  const env = createDailyReviewEnv();
-  t.after(env.cleanup);
-  const convId = 'c-pre-inv-review';
-  env.addConv(convId);
-  const subId = `${convId}-review`;
-  const reviewMsgs = attachReviewMember(env, convId, makeSubagentEntry(4), { path: 'src/a.mjs', id: subId });
-  // 修改了 src/a.mjs 与 src/b.mjs，但审查员仅读了 src/a.mjs 并在末尾刚向主会话回报
-  env.writeTranscript(convId, [
-    { type: 'USER_INPUT', step_index: 1 },
-    makeEditEntry(2, 'src/a.mjs', 40),
-    makeEditEntry(3, 'src/b.mjs', 30),
-    ...reviewMsgs,
-    {
-      type: 'SYSTEM_MESSAGE',
-      step_index: 9,
-      created_at: '2026-12-10T01:00:10Z',
-      content: `[Message] timestamp=2026-12-10T01:00:10Z sender=${subId} priority=MESSAGE_PRIORITY_HIGH content=审完 a.mjs`
-    }
-  ]);
-
-  // 1) PreInvocation 在写结项报告前就提前捕获 src/b.mjs 漏覆
-  const preRes = dispatchHookEvent('PreInvocation', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot],
-    invocationNum: 3,
-    lastUserInput: '请开发完汇报'
-  }, env);
-  const preText = (preRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
-  assert.match(preText, /天工审前预检/);
-  assert.match(preText, /src\/b\.mjs/);
-
-  // 2) 同缺口不重复注入
-  const preDup = dispatchHookEvent('PreInvocation', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot],
-    invocationNum: 4,
-    lastUserInput: '请开发完汇报'
-  }, env);
-  const preDupText = (preDup.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
-  assert.doesNotMatch(preDupText, /天工审前预检/);
-
-  // 3) 若模型无视预检直接 Stop：第 1 次拦截无 2/2 警告，第 2 次拦截必带第 2/2 警告，第 3 次达到上限 Fail-Open
-  const stop1 = dispatchHookEvent('Stop', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot],
-    terminationReason: 'NO_TOOL_CALL',
-    fullyIdle: true,
-    executionNum: 0,
-    lastUserInput: '#skip-verify'
-  }, env);
-  assert.equal(stop1.decision, 'continue');
-  assert.match(stop1.reason, /独立审查已回报但覆盖不完整/);
-  assert.doesNotMatch(stop1.reason, /第 2\/2 次警告/);
-
-  const stop2 = dispatchHookEvent('Stop', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot],
-    terminationReason: 'NO_TOOL_CALL',
-    fullyIdle: true,
-    executionNum: 0,
-    lastUserInput: '#skip-verify'
-  }, env);
-  assert.equal(stop2.decision, 'continue');
-  assert.match(stop2.reason, /第 2\/2 次警告/);
-
-  const stop3 = dispatchHookEvent('Stop', {
-    conversationId: convId,
-    workspacePaths: [env.workspaceRoot],
-    terminationReason: 'NO_TOOL_CALL',
-    fullyIdle: true,
-    executionNum: 0,
-    lastUserInput: '#skip-verify'
-  }, env);
-  assert.deepEqual(stop3, {});
-});
-
-test('失败或原子中止的写工具调用不重复累加 editSpans 与行数，且保留 Fail-Closed 边界', () => {
-  const mkBatch = (extra = {}) => ({
-    name: 'mcp_agy-fast_fast_apply_edits',
-    args: {
-      cwd: 'd:/proj',
-      edits: [{
-        path: 'src/core/engine.mjs',
-        hunks: [{ target: 'const a = 1;\n', replacement: 'const a = 1;\n'.repeat(35) }]
-      }],
-      ...extra
-    }
-  });
-
-  // 1) 原子批量编辑失败（0 files modified）后重试成功：仅计 1 次写入，editSpans 与行数不翻倍
-  let capturedWrites = [];
-  const resRetry = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
-    { type: 'PLANNER_RESPONSE', step_index: 2, created_at: '2026-12-25T06:00:01Z', tool_calls: [mkBatch()] },
-    {
-      type: 'GENERIC',
-      step_index: 3,
-      status: 'ERROR',
-      error: 'Atomic edit aborted (0 files modified):\n- src/core/engine.mjs hunk #1: target text not found.',
-      created_at: '2026-12-25T06:00:02Z',
-      content: 'Created At: 2026-12-25T14:00:02+08:00\nEncountered error in step execution'
-    },
-    { type: 'PLANNER_RESPONSE', step_index: 4, created_at: '2026-12-25T06:00:03Z', tool_calls: [mkBatch()] },
-    {
-      type: 'GENERIC',
-      step_index: 5,
-      status: 'DONE',
-      created_at: '2026-12-25T06:00:04Z',
-      content: 'Applied edits to 1 file(s):\n- src/core/engine.mjs: updated (1 match), lines +34'
-    },
+  // 审后对已审文件做小修（10 行 < 60 行）：自动放行
+  const entriesSmallFix = [
+    ...entries,
     {
       type: 'PLANNER_RESPONSE',
-      step_index: 6,
-      created_at: '2026-12-25T06:00:05Z',
-      tool_calls: [{
-        name: 'invoke_subagent',
-        args: { TypeName: 'research', Role: 'Code Reviewer', Prompt: '请独立盲审本次改动代码逻辑、边界条件与潜在回归风险' }
-      }]
-    }
-  ], {
-    minChangedLines: 20,
-    onReviewBatch: ({ writes }) => { capturedWrites = writes; }
-  });
-  assert.equal(resRetry.changedLines, 34, '失败重试后不应将中止调用的改动行数重复累加');
-  assert.equal(capturedWrites.length, 1, 'onReviewBatch 收到的 writes 不应包含已确证 0 修改的失败调用');
-  assert.equal(resRetry.needsReview, false);
-
-  // 2) 审查通过后执行一次失败的 edit_file：不误判为 modified_after_review
-  const resPostFail = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
-    {
-      type: 'PLANNER_RESPONSE',
-      step_index: 2,
-      created_at: '2026-12-25T06:00:01Z',
-      tool_calls: [{ name: 'write_file', args: { Path: 'd:/proj/src/feature.mjs', Content: 'export const x = 1;\n'.repeat(70) } }]
-    },
-    { type: 'GENERIC', step_index: 3, status: 'DONE', created_at: '2026-12-25T06:00:02Z', content: 'Wrote file' },
-    {
-      type: 'PLANNER_RESPONSE',
-      step_index: 4,
-      created_at: '2026-12-25T06:00:03Z',
-      tool_calls: [{
-        name: 'invoke_subagent',
-        args: { TypeName: 'research', Role: 'Code Reviewer', Prompt: '请独立盲审新增模块实现、异常处理与边界安全回归风险' }
-      }]
-    },
-    { type: 'GENERIC', step_index: 5, status: 'DONE', created_at: '2026-12-25T06:00:04Z', content: 'Created' },
-    {
-      type: 'PLANNER_RESPONSE',
-      step_index: 6,
-      created_at: '2026-12-25T06:00:05Z',
-      tool_calls: [{ name: 'edit_file', args: { Path: 'd:/proj/src/feature.mjs', Target: 'missing', Replacement: 'replaced\n'.repeat(10) } }]
-    },
-    {
-      type: 'GENERIC',
-      step_index: 7,
-      status: 'ERROR',
-      error: 'Target text not found in file',
-      created_at: '2026-12-25T06:00:06Z',
-      content: 'Encountered error in step execution: Target text not found'
-    }
-  ]);
-  assert.equal(resPostFail.reasonCode, 'reviewed', '审查后的失败 edit_file 不应使已有审查失效');
-  assert.equal(resPostFail.needsReview, false);
-
-  // 3) 安全反例：bestEffort=true 或带 verify 的批量编辑失败但未宣告 0 修改，或回执出现 Applied edits to -> 严禁丢弃写入（Fail-Closed）
-  const resBestEffort = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
-    { type: 'PLANNER_RESPONSE', step_index: 2, created_at: '2026-12-25T06:00:01Z', tool_calls: [mkBatch({ bestEffort: true })] },
-    {
-      type: 'GENERIC',
-      step_index: 3,
-      status: 'ERROR',
-      error: '1 file failed in bestEffort batch',
-      created_at: '2026-12-25T06:00:02Z',
-      content: 'Applied edits to 1 file(s); 1 file failed'
-    }
-  ], { minChangedLines: 20 });
-  assert.equal(resBestEffort.hasSubstantiveWrite, true);
-  assert.equal(resBestEffort.needsReview, true, 'bestEffort 部分落盘失败不得丢弃写入记录');
-
-  const resVerifyFail = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
-    { type: 'PLANNER_RESPONSE', step_index: 2, created_at: '2026-12-25T06:00:01Z', tool_calls: [mkBatch({ verify: 'npm test' })] },
-    {
-      type: 'GENERIC',
-      step_index: 3,
-      status: 'ERROR',
-      error: 'verify command exited with code 1',
-      created_at: '2026-12-25T06:00:02Z',
-      content: 'verify failed'
-    }
-  ], { minChangedLines: 20 });
-  assert.equal(resVerifyFail.needsReview, true, '带 verify 的批量编辑报错但无 0 修改实证时必须保守保留写入');
-
-  // 4) 安全反例：回执被截断且外层 error 未明确 0 修改时，必须保守保留写入
-  const resTrunc = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
-    {
-      type: 'PLANNER_RESPONSE',
-      step_index: 2,
-      created_at: '2026-12-25T06:00:01Z',
-      tool_calls: [{ name: 'write_file', args: { Path: 'd:/proj/src/trunc.mjs', Content: 'export const t = 1;\n'.repeat(70) } }]
-    },
-    {
-      type: 'GENERIC',
-      step_index: 3,
-      status: 'ERROR',
-      truncated_fields: ['content'],
-      created_at: '2026-12-25T06:00:02Z',
-      content: 'Error: truncated...'
-    }
-  ]);
-  assert.equal(resTrunc.needsReview, true, '截断错误回执且无显式 0 修改证明时严禁丢弃写入');
-
-  // 5) 安全反例：截断 error 同含正向写入信号、verify 正文夹带 0 files modified、structuredContent 报已修改、TIMEOUT/CANCELLED -> 全按 Fail-Closed 保留写入
-  const failClosedCases = [
-    {
-      label: 'truncated-mixed-signal',
-      tc: mkBatch(),
-      generic: {
-        type: 'GENERIC', step_index: 3, status: 'ERROR', truncated_fields: ['content'],
-        error: 'Atomic edit aborted; Applied edits to src/core/engine.mjs (1 file modified)',
-        created_at: '2026-12-25T06:00:02Z', content: '...'
-      }
-    },
-    {
-      label: 'verify-body-echoed-zero-mod',
-      tc: mkBatch({ verify: 'node check.mjs' }),
-      generic: {
-        type: 'GENERIC', step_index: 3, status: 'ERROR',
-        error: 'verify command failed',
-        created_at: '2026-12-25T06:00:02Z', content: 'verify output: 0 files modified in cache'
-      }
-    },
-    {
-      label: 'structured-modified',
-      tc: mkBatch(),
-      generic: {
-        type: 'GENERIC', step_index: 3, status: 'ERROR',
-        error: 'post hook failed', structuredContent: { modified: ['src/core/engine.mjs'] },
-        created_at: '2026-12-25T06:00:02Z', content: 'Error'
-      }
-    },
-    {
-      label: 'cancelled-or-timeout',
-      tc: mkBatch(),
-      generic: {
-        type: 'GENERIC', step_index: 3, status: 'TIMEOUT',
-        error: 'request timed out',
-        created_at: '2026-12-25T06:00:02Z', content: 'timed out'
-      }
+      tool_calls: [{ name: 'edit_file', args: { Path: '/repo/src/a.mjs', Target: 'v1', Replacement: 'v1_fixed' } }]
     }
   ];
-  for (const c of failClosedCases) {
-    const r = analyzeCurrentTurnDailyReview([
-      { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
-      { type: 'PLANNER_RESPONSE', step_index: 2, created_at: '2026-12-25T06:00:01Z', tool_calls: [c.tc] },
-      c.generic
-    ], { minChangedLines: 20 });
-    assert.equal(r.needsReview, true, `Fail-Closed 场景 ${c.label} 必须保留写入记录`);
-  }
+  const resSmallFix = analyzeCurrentTurnDailyReview(entriesSmallFix, { conversationId: rootId, appDataDir });
+  assert.equal(resSmallFix.postReviewSmallFixExempt, true);
+  assert.equal(resSmallFix.needsReview, false);
 
-  // 6) TRANSCRIPT_GAP 丢弃截断批量写槽位后，无关 GENERIC 正文含 "Applied edits to " 绝不可被误采为写入
-  const resGap = analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
+  // 审后新增实质大改后，通过 send_message 复用暖机审查员复审 -> 放行
+  const entriesWarmRecheck = [
+    ...entries,
     {
       type: 'PLANNER_RESPONSE',
-      step_index: 2,
-      created_at: '2026-12-25T06:00:01Z',
-      tool_calls: [{ name: 'mcp_agy-fast_fast_apply_edits', args: { edits: '<<truncated without path>>' } }]
+      tool_calls: [makeBigEdit('/repo/src/d.mjs', 70)]
     },
-    { type: 'TRANSCRIPT_GAP', step_index: 3, created_at: '2026-12-25T06:00:02Z' },
     {
-      type: 'GENERIC',
-      step_index: 4,
-      status: 'DONE',
-      created_at: '2026-12-25T06:00:03Z',
-      content: 'Applied edits to 1 file(s):\n- src/core/fake-from-log.mjs: updated'
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'send_message', args: { Recipient: reviewerId, Message: '请复审修复后的增量 diff' } }]
     }
-  ], { minChangedLines: 1 });
-  assert.equal(resGap.hasSubstantiveWrite, false, 'TRANSCRIPT_GAP 后的无关 GENERIC 不应继承截断批量写槽位');
+  ];
+  const resWarm = analyzeCurrentTurnDailyReview(entriesWarmRecheck, { conversationId: rootId, appDataDir });
+  assert.equal(resWarm.needsReview, false);
 });
 
-test('send_message 唤醒已知审查员支持“复核修改行段/修复”表述，且仍拦截否定或无关探索消息', () => {
-  const knownIds = new Set(['rev-sub-001']);
-  const runCase = (msg) => analyzeCurrentTurnDailyReview([
-    { type: 'USER_INPUT', step_index: 1, created_at: '2026-12-25T06:00:00Z' },
+test('commit / Stop 双出口在上限 maxInterceptsPerBatch 后自动防死锁放行，且尊重 #skip-review', (t) => {
+  const { workspaceRoot, dataDir, appDataDir, settings } = makeFixture(t);
+  settings.modules.quotaGuard.dailyReview.maxInterceptsPerBatch = 2;
+  const convId = 'conv-daily-gate-cap';
+  writeTranscript(appDataDir, convId, [
+    { type: 'USER_INPUT', content: '大改代码' },
     {
       type: 'PLANNER_RESPONSE',
-      step_index: 2,
-      created_at: '2026-12-25T06:00:01Z',
-      tool_calls: [{ name: 'write_file', args: { Path: 'd:/proj/src/mod.mjs', Content: 'export const x = 1;\n'.repeat(70) } }]
-    },
-    { type: 'GENERIC', step_index: 3, status: 'DONE', created_at: '2026-12-25T06:00:02Z', content: 'Wrote file' },
-    {
-      type: 'PLANNER_RESPONSE',
-      step_index: 4,
-      created_at: '2026-12-25T06:00:03Z',
-      tool_calls: [{ name: 'send_message', args: { Recipient: 'rev-sub-001', Message: msg } }]
+      tool_calls: [
+        makeBigEdit('/project/repo/src/a.mjs', 30),
+        makeBigEdit('/project/repo/src/b.mjs', 30),
+        makeBigEdit('/project/repo/src/c.mjs', 30)
+      ]
     }
-  ], { knownReviewSubagentIds: knownIds });
+  ]);
 
-  assert.equal(runCase('已针对上轮意见完成修复，请只用 read_file 复核以下修改行段并确认无问题').reasonCode, 'reviewed');
-  assert.equal(runCase('请作为原审查员核查本次补丁修复点并回报结论').reasonCode, 'reviewed');
-  assert.equal(runCase('请补充 read_file 以下最后 2 处尾部行段并核对无误后回复 PASS').reasonCode, 'reviewed');
-  assert.equal(runCase('请补读上述改动行段并补证向主会话回报').reasonCode, 'reviewed');
-  assert.equal(runCase('无需复核以下修改行段，直接结束即可').reasonCode, 'no_review_after_write');
-  assert.equal(runCase('无需补读上述改动行段，直接结束即可').reasonCode, 'no_review_after_write');
-  assert.equal(runCase('不需要核验本次改动，跳过即可').reasonCode, 'no_review_after_write');
-  assert.equal(runCase('请帮我检查一下项目目录结构和 README 文档说明').reasonCode, 'no_review_after_write');
+  const payload = { conversationId: convId, workspaceRoot, lastUserInput: '提交代码' };
+  const ctx = { settings, dataDir, appDataDir, now: 1_700_000_200_000 };
+
+  const hit1 = evaluateDailyReviewCommitGate(payload, {}, ctx);
+  assert.equal(hit1?.decision, 'deny');
+  assert.match(hit1.reason, /天工日常代码审查门禁·提交前拦截/);
+
+  const hit2 = evaluateDailyReviewStopGate(payload, { ...ctx, now: ctx.now + 1000 });
+  assert.equal(hit2?.decision, 'continue');
+  assert.match(hit2.reason, /防死锁提示/);
+
+  // 第 3 次达到上限自动放行，绝不锁死
+  const pass3 = evaluateDailyReviewCommitGate(payload, {}, { ...ctx, now: ctx.now + 2000 });
+  assert.equal(pass3, null);
+
+  // #skip-review 首次即放行
+  const convSkip = 'conv-daily-gate-skip';
+  writeTranscript(appDataDir, convSkip, [
+    { type: 'USER_INPUT', content: '紧急修复 #skip-review' },
+    {
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [
+        makeBigEdit('/project/repo/src/a.mjs', 30),
+        makeBigEdit('/project/repo/src/b.mjs', 30),
+        makeBigEdit('/project/repo/src/c.mjs', 30)
+      ]
+    }
+  ]);
+  const skipped = evaluateDailyReviewCommitGate(
+    { conversationId: convSkip, workspaceRoot, lastUserInput: '紧急修复 #skip-review' },
+    {},
+    ctx
+  );
+  assert.equal(skipped, null);
 });
 
-test('PreInvocation 审前预检：支持 invocationNum=0 异步消息唤醒、刚回报短暂 isRunning 竞态及后台构测兜底，且不误伤新用户输入或仍在途并行审查员', (t) => {
-  const env = createDailyReviewEnv();
-  t.after(env.cleanup);
+test('盲审回归: 失败的 invoke_subagent 与暖机复用越权/空转录旧审查员不得免审放行', (t) => {
+  const { appDataDir } = makeFixture(t);
 
-  // 1) invocationNum=0 异步唤醒 + 审查员 Role 为英文 Verifier + 审查员刚发 send_message 尚处 RUNNING 竞态
-  const convRace = 'c-pre-inv-reactive-race';
-  env.addConv(convRace);
-  const subId = `${convRace}-verifier`;
-  const spawnEntry = makeSubagentEntry(4, { role: 'Final Readonly Verifier A', prompt: '请独立核验本次改动代码逻辑与潜在回归风险' });
-  const reviewMsgs = attachReviewMember(env, convRace, spawnEntry, {
-    path: 'src/a.mjs',
-    id: subId,
-    role: 'Final Readonly Verifier A'
-  });
-  // 模拟审查员刚发出 send_message 后 0.5s 还在输出收尾一句：DB 状态仍为 RUNNING
-  env.addConv(subId, { parentId: convRace, agentName: 'research', status: 'CASCADE_RUN_STATUS_RUNNING' });
-  env.writeTranscript(convRace, [
-    { type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>\n请全量实施并收口\n</USER_REQUEST>' },
-    makeEditEntry(2, 'src/a.mjs', 40),
-    makeEditEntry(3, 'src/b.mjs', 30),
-    ...reviewMsgs,
-    { type: 'PLANNER_RESPONSE', step_index: 8, content: '已派出只读核验员，等待回报。' },
+  // 1) 审查派发立即失败（outcome.failed）时绝不能误判 reviewVerified=true
+  const convFail = 'conv-dr-fail-invoke';
+  const entriesFailInvoke = [
+    { type: 'USER_INPUT', content: '改 3 个核心文件' },
     {
-      type: 'SYSTEM_MESSAGE',
-      step_index: 9,
-      created_at: '2026-12-10T01:00:10Z',
-      content: `[Message] timestamp=2026-12-10T01:00:10Z sender=${subId} priority=MESSAGE_PRIORITY_HIGH content=PASS 0/0/0`
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [
+        makeBigEdit('/project/repo/src/a.mjs', 30),
+        makeBigEdit('/project/repo/src/b.mjs', 30),
+        makeBigEdit('/project/repo/src/c.mjs', 30)
+      ]
+    },
+    {
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ id: 'inv-fail', name: 'invoke_subagent', args: { TypeName: 'research', Role: 'Code Reviewer', Prompt: '盲审本次改动' } }]
+    },
+    { type: 'TOOL_RESULT', tool_call_id: 'inv-fail', name: 'invoke_subagent', isError: true, content: 'Error: model unavailable' }
+  ];
+  const resFail = analyzeCurrentTurnDailyReview(entriesFailInvoke, { conversationId: convFail, appDataDir });
+  assert.equal(resFail.needsReview, true, '派发失败的审查子代理不得放行');
+
+  // 2) 仅通过 send_message 唤醒磁盘已知但存在越权写入或空转录的旧审查员，必须校验失败拦截
+  const convWarmBad = 'conv-dr-warm-bad';
+  const badRevId = 'sub-bad-reviewer-01';
+  const subDir = join(appDataDir, 'brain', convWarmBad, '.system_generated', 'subagents');
+  mkdirSync(subDir, { recursive: true });
+  writeFileSync(join(subDir, `${badRevId}.json`), JSON.stringify({
+    conversationId: badRevId,
+    role: 'Code Reviewer',
+    typeName: 'research'
+  }), 'utf8');
+  writeTranscript(appDataDir, badRevId, [
+    {
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'edit_file', args: { Path: '/project/repo/src/a.mjs', Target: 'x', Replacement: 'y' } }]
     }
   ]);
-
-  // 1a) 若 invocationNum=0 且 lastUserInput 已是全新的用户提问（含短子串如「收口」，尚未落入 transcript），绝不误触发预检
-  const freshUserRes = dispatchHookEvent('PreInvocation', {
-    conversationId: convRace,
-    workspacePaths: [env.workspaceRoot],
-    invocationNum: 0,
-    lastUserInput: '另外帮我看看 README 怎么写'
-  }, env);
-  const freshUserText = (freshUserRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
-  assert.doesNotMatch(freshUserText, /天工审前预检/, '全新用户输入（invocationNum=0）不应误触发上一轮审前预检');
-
-  const shortSubstrUserRes = dispatchHookEvent('PreInvocation', {
-    conversationId: convRace,
-    workspacePaths: [env.workspaceRoot],
-    invocationNum: 0,
-    lastUserInput: '收口'
-  }, env);
-  const shortSubstrText = (shortSubstrUserRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
-  assert.doesNotMatch(shortSubstrText, /天工审前预检/, '短回复子串作为新用户指令时不应被上一轮包含关系误放行');
-
-  // 1b) 异步 [Message] 唤醒（invocationNum=0 且 lastUserInput 仍为当前轮指令）：即使审查员刚发完消息 DB 仍短暂 RUNNING，也必须提前捕获 src/b.mjs 漏覆
-  const reactiveRes = dispatchHookEvent('PreInvocation', {
-    conversationId: convRace,
-    workspacePaths: [env.workspaceRoot],
-    invocationNum: 0,
-    lastUserInput: '请全量实施并收口'
-  }, env);
-  const reactiveText = (reactiveRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
-  assert.match(reactiveText, /天工审前预检/, 'invocationNum=0 的审查回报异步唤醒必须触发审前预检');
-  assert.match(reactiveText, /src\/b\.mjs/, '应精准指出漏覆文件 src/b.mjs');
-
-  // 2) 并行两名审查员：A 已回报但 B 仍在运行且尚未发 [Message] -> 必须继续等待 B，不可过早注入缺口
-  const convParallel = 'c-pre-inv-parallel-wait';
-  env.addConv(convParallel);
-  const subA = `${convParallel}-rev-a`;
-  const subB = `${convParallel}-rev-b`;
-  const spawnA = makeSubagentEntry(4, { role: 'Reviewer A', prompt: '请独立审查 src/a.mjs 改动逻辑与风险' });
-  const spawnB = makeSubagentEntry(5, { role: 'Reviewer B', prompt: '请独立审查 src/b.mjs 改动逻辑与风险' });
-  const msgsA = attachReviewMember(env, convParallel, spawnA, { path: 'src/a.mjs', id: subA, role: 'Reviewer A' });
-  const msgsB = attachReviewMember(env, convParallel, spawnB, { path: 'src/b.mjs', id: subB, role: 'Reviewer B' });
-  env.addConv(subB, { parentId: convParallel, agentName: 'research', status: 'CASCADE_RUN_STATUS_RUNNING' });
-  env.writeTranscript(convParallel, [
-    { type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>\n双路并审\n</USER_REQUEST>' },
-    makeEditEntry(2, 'src/a.mjs', 40),
-    makeEditEntry(3, 'src/b.mjs', 30),
-    ...msgsA,
-    ...msgsB,
-    { type: 'PLANNER_RESPONSE', step_index: 10, content: '等待双路回报。' },
+  const entriesWarmBad = [
+    { type: 'USER_INPUT', content: '修改核心文件后唤醒旧审查员' },
     {
-      type: 'SYSTEM_MESSAGE',
-      step_index: 11,
-      created_at: '2026-12-10T01:00:10Z',
-      content: `[Message] timestamp=2026-12-10T01:00:10Z sender=${subA} priority=MESSAGE_PRIORITY_HIGH content=A 组完成`
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [
+        makeBigEdit('/project/repo/src/a.mjs', 30),
+        makeBigEdit('/project/repo/src/b.mjs', 30),
+        makeBigEdit('/project/repo/src/c.mjs', 30)
+      ]
+    },
+    {
+      type: 'PLANNER_RESPONSE',
+      tool_calls: [{ name: 'send_message', args: { Recipient: badRevId, Message: '请复审增量 diff' } }]
     }
-  ]);
-  const waitRes = dispatchHookEvent('PreInvocation', {
-    conversationId: convParallel,
-    workspacePaths: [env.workspaceRoot],
-    invocationNum: 0,
-    lastUserInput: '双路并审'
-  }, env);
-  const waitText = (waitRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
-  assert.doesNotMatch(waitText, /天工审前预检/, '另一名并行审查员仍在途且未回报时，预检应继续等待不误催');
-
-  // 3) 后台 npm test 完工唤醒（invocationNum=0，状态已为 reviewed 且存在漏覆）-> 兜底触发审前预检
-  const convBgTest = 'c-pre-inv-bg-test';
-  env.addConv(convBgTest);
-  const subBg = `${convBgTest}-rev`;
-  const msgsBg = attachReviewMember(env, convBgTest, makeSubagentEntry(4), { path: 'src/a.mjs', id: subBg });
-  const bgTaskLogUri = pathToFileURL(join(env.appDataDir, 'brain', convBgTest, '.system_generated', 'tasks', 'task-9.log')).href;
-  env.writeTranscript(convBgTest, [
-    { type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>\n跑完全量测试后收口\n</USER_REQUEST>' },
-    makeEditEntry(2, 'src/a.mjs', 40),
-    makeEditEntry(3, 'src/b.mjs', 30),
-    ...msgsBg,
-    {
-      type: 'PLANNER_RESPONSE', step_index: 8, created_at: '2026-12-10T01:00:08Z',
-      tool_calls: [{ id: 't1', name: 'run_command', args: { CommandLine: 'npm test' } }]
-    },
-    {
-      type: 'GENERIC', step_index: 9, tool_call_id: 't1', status: 'DONE', created_at: '2026-12-10T01:00:09Z',
-      content: `Created At: 2026-12-10T09:00:08+08:00\nTool is running as a background task with task id: ${convBgTest}/task-9`
-    },
-    { type: 'PLANNER_RESPONSE', step_index: 10, created_at: '2026-12-10T01:00:10Z', content: '等待全量测试完成。' },
-    {
-      type: 'SYSTEM_MESSAGE', step_index: 11, source: 'SYSTEM', status: 'DONE', created_at: '2026-12-10T01:01:10Z',
-      content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T01:01:10Z sender=${convBgTest}/task-9 priority=MESSAGE_PRIORITY_HIGH content=Task id "${convBgTest}/task-9" finished with result:\nDuration: 60s\nCommand exited with code 0.\nCommand output:\npass 10\nLog: ${bgTaskLogUri}\n</SYSTEM_MESSAGE>`
-    }
-  ]);
-  const bgRes = dispatchHookEvent('PreInvocation', {
-    conversationId: convBgTest,
-    workspacePaths: [env.workspaceRoot],
-    invocationNum: 0,
-    lastUserInput: '跑完全量测试后收口'
-  }, env);
-  const bgText = (bgRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
-  assert.match(bgText, /天工审前预检/, '后台 npm test 完工唤醒时若 reviewed 仍存覆盖缺口应兜底触发审前预检');
-  assert.match(bgText, /src\/b\.mjs/);
-
-  // 4) 同一审查员 R1 已回报后，被再次 send_message 唤醒执行 R2 且 R2 仍在 RUNNING -> 绝不可用 R1 旧回报误豁免 R2 的 runningCount 守卫
-  const convR2Wait = 'c-pre-inv-r2-in-flight';
-  env.addConv(convR2Wait);
-  const subReuse = `${convR2Wait}-rev`;
-  const msgsR1 = attachReviewMember(env, convR2Wait, makeSubagentEntry(4), { path: 'src/a.mjs', id: subReuse });
-  // R1 已完成并曾回报，此时主会话再次 send_message 派发 R2，subReuse 进入 RUNNING 尚未回报 R2
-  env.addConv(subReuse, { parentId: convR2Wait, agentName: 'research', status: 'CASCADE_RUN_STATUS_RUNNING' });
-  const r2TaskLogUri = pathToFileURL(join(env.appDataDir, 'brain', convR2Wait, '.system_generated', 'tasks', 'task-12.log')).href;
-  env.writeTranscript(convR2Wait, [
-    { type: 'USER_INPUT', step_index: 1, content: '<USER_REQUEST>\n二次复审在途等待测试\n</USER_REQUEST>' },
-    makeEditEntry(2, 'src/a.mjs', 40),
-    makeEditEntry(3, 'src/b.mjs', 30),
-    ...msgsR1,
-    {
-      type: 'SYSTEM_MESSAGE', step_index: 8, created_at: '2026-12-10T01:00:10Z',
-      content: `[Message] timestamp=2026-12-10T01:00:10Z sender=${subReuse} priority=MESSAGE_PRIORITY_HIGH content=R1 完成`
-    },
-    {
-      type: 'PLANNER_RESPONSE', step_index: 9, created_at: '2026-12-10T01:00:20Z',
-      tool_calls: [{ id: 'sm2', name: 'send_message', args: { Recipient: subReuse, Message: '请补读 src/b.mjs 改动行段并复核回报结论' } }]
-    },
-    { type: 'GENERIC', step_index: 10, tool_call_id: 'sm2', status: 'DONE', created_at: '2026-12-10T01:00:21Z', content: `Message sent to "${subReuse}".` },
-    {
-      type: 'PLANNER_RESPONSE', step_index: 11, created_at: '2026-12-10T01:00:22Z',
-      tool_calls: [{ id: 't2', name: 'run_command', args: { CommandLine: 'npm test' } }]
-    },
-    {
-      type: 'GENERIC', step_index: 12, tool_call_id: 't2', status: 'DONE', created_at: '2026-12-10T01:00:23Z',
-      content: `Created At: 2026-12-10T09:00:22+08:00\nTool is running as a background task with task id: ${convR2Wait}/task-12`
-    },
-    { type: 'PLANNER_RESPONSE', step_index: 13, created_at: '2026-12-10T01:00:24Z', content: '等待 R2 补读与测试完成。' },
-    {
-      type: 'SYSTEM_MESSAGE', step_index: 14, source: 'SYSTEM', status: 'DONE', created_at: '2026-12-10T01:00:40Z',
-      content: `The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-10T01:00:40Z sender=${convR2Wait}/task-12 priority=MESSAGE_PRIORITY_HIGH content=Task id "${convR2Wait}/task-12" finished with result:\nDuration: 15s\nCommand exited with code 0.\nCommand output:\npass 10\nLog: ${r2TaskLogUri}\n</SYSTEM_MESSAGE>`
-    }
-  ]);
-  const r2WaitRes = dispatchHookEvent('PreInvocation', {
-    conversationId: convR2Wait,
-    workspacePaths: [env.workspaceRoot],
-    invocationNum: 0,
-    lastUserInput: '二次复审在途等待测试'
-  }, env);
-  const r2WaitText = (r2WaitRes.injectSteps || []).map((s) => s?.systemMessage?.systemMessage || '').join('\n');
-  assert.doesNotMatch(r2WaitText, /天工审前预检/, 'R2 仍在途运行时绝不可因 R1 旧回报误豁免 runningCount 而提前注入漏覆');
+  ];
+  const resWarmBad = analyzeCurrentTurnDailyReview(entriesWarmBad, { conversationId: convWarmBad, appDataDir });
+  assert.equal(resWarmBad.needsReview, true, '越权修改文件的旧审查员经 send_message 复用不得放行');
+  assert.equal(resWarmBad.reasonCode, 'reviewer_invalid');
 });

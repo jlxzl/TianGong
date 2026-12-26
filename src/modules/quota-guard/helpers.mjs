@@ -3,11 +3,16 @@
  */
 
 import { redactCredentialText } from '../../core/privacy-redact.mjs';
-import { existsSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, unlinkSync } from 'node:fs';
 import { withProbeDirectory } from '../../core/managed-temp.mjs';
 import { join } from 'node:path';
 import { formatModelLabel } from '../../core/models.mjs';
-import { BUILTIN_SUBAGENT_NAMES, isReviewWorkerName } from '../../core/antigravity-db.mjs';
+import {
+  BUILTIN_SUBAGENT_NAMES,
+  getAntigravityRoot,
+  isReviewWorkerName,
+  READ_ONLY_OR_SANDBOX_SUBAGENTS
+} from '../../core/antigravity-db.mjs';
 import { atomicWriteFileSync, withFileLockSync } from '../../core/atomic-fs.mjs';
 import { readEvents } from '../../core/events.mjs';
 import { resolveEffectiveSettings } from '../../core/project-policy.mjs';
@@ -215,14 +220,12 @@ export function getDailyReviewMode(settings) {
 export function formatSwarmRoleTableText(settings, { orchestration = '' } = {}) {
   const qg = settings.modules.quotaGuard;
   const r = qg.modelRouting.roles;
-  const sw = qg.swarmWorkflow;
   const monitorPart = orchestration === 'subagent' ? '' : ` | monitor: ${r.monitor}`;
   return [
-    '【天工实时配置表】工程编排模型分层（主规划者禁写业务代码，工程师按能力档位承接，勿硬编码）：',
+    '【天工实时配置表】多成员模型分层（按任务复杂度与角色档位派工，勿硬编码）：',
     ...(qg.modelRouting.gateway ? ['- 网关模式仅传 inherit、flash、flash_lite、pro，禁止拼接模型展示名和思考强度。'] : []),
     `- L1攻坚: ${r.l1Core} | 核心/终审复核: ${r.codeReviewer}${r.lightReviewer ? ` | 轻量初审(L2/异构): ${r.lightReviewer}` : ''} | 独立视觉审查: ${r.visualReviewer}`,
-    `- L2实施: ${r.l2Worker} | 替补接管(Fixer): ${r.fixer}${monitorPart}`,
-    `- 独立审改清零: ${sw.autoReviewLoopEnabled ? '开启（清零退出·不限轮数·不自证）' : '关闭'} | 同根因升级L1上限: ${sw.escalationRetryLimit} 轮`
+    `- L2实施: ${r.l2Worker} | 替补接管(Fixer): ${r.fixer}${monitorPart}`
   ].join('\n');
 }
 
@@ -339,7 +342,99 @@ export function formatCapabilitiesInjectPreview(settings) {
   } else {
     lines.push('（当前为默认开启态：非 3D 会话零注入；检测到硬表面/CAD 3D 建模意图或 .sculta 脚本轨迹时静默唤醒 sculta-3d，单次跳过 #skip-3d）');
   }
+  lines.push('', '# 通道 H：轻量任务看板压缩后自动重注（默认开启）');
+  lines.push('（正常轮次零开销；仅在长会话触发 Antigravity 原生上下文压缩后，自动重注工作区 .tiangong/task-board.md 进度与验收锚点）');
   return lines.join('\n');
+}
+
+const READONLY_HEADER_RE = /^\[readonly\][ \t]*\r?\n\S/;
+const READONLY_REVIEW_PREFIX_RE = /^只读(?:代码)?(?:审查|复核|盲审)[：:\s]/;
+const DELEGATE_HEADER_RE = /^\[delegate\][ \t]*\r?\n\S/;
+const ENVELOPE_MESSAGE_RE = /^(?:(?:The following is a <SYSTEM_MESSAGE>[\s\S]*?)?<SYSTEM_MESSAGE>\s*)?\[Message\][^\r\n]*?\bsender=[\w-]+[^\r\n]*?\bcontent=([\s\S]*)/;
+
+export function resolveWorkspaceHintFromPayload(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  if (Array.isArray(payload.workspacePaths)) {
+    for (const p of payload.workspacePaths) {
+      const clean = String(p || '').trim();
+      if (clean) return clean;
+    }
+  }
+  const ws = String(payload.workspaceRoot || '').trim();
+  if (ws) return ws;
+  return String(payload.cwd || '').trim();
+}
+
+export function isReadonlyReviewPrompt(text) {
+  if (typeof text !== 'string') return false;
+  const trimmed = text.trim();
+  if (!trimmed || DELEGATE_HEADER_RE.test(trimmed)) return false;
+  return READONLY_HEADER_RE.test(trimmed) || READONLY_REVIEW_PREFIX_RE.test(trimmed);
+}
+
+export function isDelegateHeader(text) {
+  return typeof text === 'string' && DELEGATE_HEADER_RE.test(text.trim());
+}
+
+function readTranscriptHeadText(filePath, maxBytes = 8192) {
+  if (!filePath || !existsSync(filePath)) return '';
+  let fd = null;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.alloc(maxBytes);
+    const bytesRead = readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, bytesRead).toString('utf8');
+  } catch {
+    return '';
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* 忽略关闭异常 */ }
+    }
+  }
+}
+
+export function inspectSubagentPromptMode(brainRoot, cid) {
+  if (!brainRoot || !cid || !/^[\w-]+$/.test(cid)) return 'unknown';
+  try {
+    const transcriptPath = join(brainRoot, cid, '.system_generated', 'logs', 'transcript.jsonl');
+    const head = readTranscriptHeadText(transcriptPath, 16384);
+    if (!head) return 'unknown';
+    for (const line of head.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      let row = null;
+      try { row = JSON.parse(line); } catch { continue; }
+      const content = String(row?.content || '').trim();
+      if (!content) continue;
+      const reqMatch = /^\s*<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(content);
+      if (reqMatch && reqMatch[1]) {
+        if (isDelegateHeader(reqMatch[1])) return 'delegate';
+        if (isReadonlyReviewPrompt(reqMatch[1])) return 'readonly';
+        return 'other';
+      }
+      const envMatch = ENVELOPE_MESSAGE_RE.exec(content);
+      if (envMatch && envMatch[1]) {
+        const body = envMatch[1].replace(/\s*<\/SYSTEM_MESSAGE>\s*$/, '').trim();
+        if (isDelegateHeader(body)) return 'delegate';
+        if (isReadonlyReviewPrompt(body)) return 'readonly';
+        return 'other';
+      }
+    }
+  } catch {
+    return 'unknown';
+  }
+  return 'unknown';
+}
+
+export function listActiveWritableSubagents(hierarchy, { appDataDir } = {}) {
+  const brainRoot = join(getAntigravityRoot(appDataDir), 'brain');
+  return (hierarchy?.activeSubagents || []).filter((s) => {
+    if (!s || !s.isRunning) return false;
+    const lower = String(s.agentName || '').trim().toLowerCase();
+    if (READ_ONLY_OR_SANDBOX_SUBAGENTS.has(lower)) return false;
+    const cid = String(s.conversationId || '').trim();
+    if (cid && inspectSubagentPromptMode(brainRoot, cid) === 'readonly') return false;
+    return true;
+  });
 }
 
 export function buildThirdPartyWindDownReason(targetModel) {

@@ -173,7 +173,7 @@ import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '1.16.0';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.0.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -252,12 +252,6 @@ const POLICY_KEY_LABELS = Object.freeze({
   'modelRouting.roles.l2Worker': 'L2 实施默认模型',
   'modelRouting.roles.fixer': '修复员默认模型',
   'modelRouting.roles.monitor': '看门狗默认模型',
-  'swarmWorkflow.requireBlueprintGate': '工程编排启用依赖驱动蓝图门禁',
-  'swarmWorkflow.autoReviewLoopEnabled': '工程编排启用独立审改闭环',
-  'swarmWorkflow.stopGateRequireReview': 'Stop 未审查兜底门禁',
-  'swarmWorkflow.escalationRetryLimit': '同根因升级 L1 轮次上限',
-  'swarmWorkflow.planDriftReminderEnabled': '启用 Swarm plan.json 漂移提醒',
-  'swarmWorkflow.planDriftMinMissingWorkers': 'plan.json 漏录提醒阈值',
   'liveVerification.enabled': '启用实机流程验证护卫',
   'liveVerification.stopGateEnabled': 'Stop 实机验证防偷懒门禁',
   'dailyReview.enabled': '启用日常代码审查护卫',
@@ -278,15 +272,6 @@ const POLICY_KEY_LABELS = Object.freeze({
   'repoHygiene.maxRuleWarnBytes': '常驻规则警告阈值（字节）',
   'repoHygiene.maxRuleBlockBytes': '常驻规则阻断阈值（字节）',
   'repoHygiene.maxInterceptsPerBatch': '提交卫生拦截防死锁上限',
-  'sessionCycle.enabled': '启用蓝图自动换脑与上下文健康提醒',
-  'sessionCycle.ctxThresholdTokens': '预防换脑上下文水位（tokens）',
-  'sessionCycle.finalItemMaxCtxTokens': '末阶段质量保护上限（tokens）',
-  'sessionCycle.preFinalGateCtxTokens': 'final_only 终审前建议换脑水位（tokens）',
-  'sessionCycle.maxCompactions': '被动压缩换脑阈值',
-  'sessionCycle.maxWorkers': '单会话业务成员上限',
-  'sessionCycle.maxCycles': '单工程最大自动换脑轮次',
-  'sessionCycle.maxStagnantCycles': '无进展硬停连续轮次上限',
-  'sessionCycle.spawnCooldownSec': '新会话拉起冷却间隔（秒）',
   'evolution.enabled': '启用主动演进与跨端记忆',
   'evolution.autoEvolveEnabled': '空闲且配额充足时自动提炼与复审',
   'evolution.frictionCollectionEnabled': '启用后台摩擦信号采集',
@@ -348,9 +333,6 @@ const POLICY_PRIORITY_KEYS = [
   'dailyReview.minChangedLines',
   'liveVerification.enabled',
   'liveVerification.stopGateEnabled',
-  'swarmWorkflow.requireBlueprintGate',
-  'swarmWorkflow.autoReviewLoopEnabled',
-  'swarmWorkflow.stopGateRequireReview',
   'uiCraft.autoInjectEnabled',
   'sculta3d.autoInjectEnabled',
   'repoHygiene.enabled',

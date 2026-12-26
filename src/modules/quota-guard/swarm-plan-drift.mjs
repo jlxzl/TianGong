@@ -209,8 +209,7 @@ export function buildSwarmPlanDriftMessage(snapshot) {
 export function evaluateSwarmPlanDriftReminder(payload, ctx, { getHierarchy } = {}) {
   const { settings, dataDir, appDataDir, now = Date.now() } = ctx;
   const qg = settings?.modules?.quotaGuard;
-  const sw = qg?.swarmWorkflow;
-  if (!sw?.planDriftReminderEnabled) return null;
+  if (!settings?.enabled || !qg?.enabled) return null;
 
   const conversationId = String(payload?.conversationId || '');
   if (!conversationId) return null;
@@ -221,7 +220,7 @@ export function evaluateSwarmPlanDriftReminder(payload, ctx, { getHierarchy } = 
   const snapshot = inspectSwarmPlanDrift(conversationId, { appDataDir });
   if (!snapshot) return null;
 
-  const minMissing = Math.max(1, Math.min(20, Number(sw.planDriftMinMissingWorkers) || 2));
+  const minMissing = 2;
   const reRemindDelta = Math.max(3, minMissing);
   const stateKey = `${conversationId}::swarmPlanDrift`;
   const prev = getStateKey(stateKey, { dataDir, now }) || null;

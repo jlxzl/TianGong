@@ -29,21 +29,6 @@ import {
   isSafeConversationId,
   parseWorkspaceUri
 } from './insights-contract.mjs';
-import {
-  BLUEPRINT_STAGES,
-  checkBlueprintWorkspaceScope,
-  checkBlueprintWorkspaceScopeAsync,
-  getActiveBlueprintPhase,
-  getActiveBlueprintPhases,
-  getBlueprintSchedule,
-  getIncompleteBlueprintGates,
-  readBlueprint,
-  resolveBlueprintPath
-} from './blueprint.mjs';
-import { getBlueprintReviewScope, hasAcceptedSlice, isFinalReviewPhase, isV2Blueprint, requiresMigration } from './blueprint-graph.mjs';
-import { readSubagentDescriptor } from './blueprint-evidence.mjs';
-import { liveSchedule } from './engineering-runtime.mjs';
-import { readEngineeringMetrics } from './engineering-metrics.mjs';
 import { redactSensitiveText } from './privacy-redact.mjs';
 import {
   estimateUsageCostUsd,
@@ -129,7 +114,6 @@ function createEmptyFleetResponse(anchorConversationId = '', rootConversationId 
     rootConversationId,
     hasSwarmPlan: false,
     swarmPlanPath: '',
-    blueprint: null,
     dataTruncated: false,
     summary: {
       totalMembers: 0,
@@ -1840,269 +1824,6 @@ function enforceFleetResponseBudget(payload, maxResponseBytes) {
   return payload;
 }
 
-const blueprintScopeMetaBySnapshot = new WeakMap();
-
-// 复用编队现有成员快照。静默等待、长命令和未确认的缺失均不是卡死证据（v2 覆盖全部活跃阶段）。
-export function observeBlueprintFleet(bp, members, schedule, activePhases = getActiveBlueprintPhases(bp), { appDataDir } = {}) {
-  const phasesToScan = activePhases.length > 0 ? activePhases : (getActiveBlueprintPhase(bp) ? [getActiveBlueprintPhase(bp)] : []);
-  const waiting = bp.paused || bp.status === 'needs_confirmation';
-  const observations = [];
-  const subRoleCache = new Map();
-  const agRoot = getAntigravityRoot(appDataDir);
-  const resolveMemberRole = (m) => {
-    const cid = String(m?.conversationId || '').trim();
-    if (!cid || !bp?.activeConversationId) return '';
-    if (!subRoleCache.has(cid)) {
-      const desc = readSubagentDescriptor(
-        { conversationId: cid, parentConversationId: m.parentConversationId || bp.activeConversationId },
-        agRoot
-      );
-      subRoleCache.set(cid, String(desc?.role || '').trim());
-    }
-    return subRoleCache.get(cid);
-  };
-  for (const phase of phasesToScan) {
-    for (const wave of phase?.stages?.build?.waves || []) {
-      for (const slice of wave.slices) {
-        if (slice.status !== 'in_progress') continue;
-        const ownerLower = String(slice.owner || '').trim().toLowerCase();
-        const matches = members.filter((m) => {
-          if (m.isRoot || m.depth !== 1 || m.isWorkflowAgent || m.kind === 'workflow') return false;
-          if (String(m.agentName || '').trim().toLowerCase() === ownerLower) return true;
-          const subRole = resolveMemberRole(m);
-          return Boolean(subRole && subRole.toLowerCase() === ownerLower);
-        });
-        const live = matches.filter(m => !m.killed);
-        const state = waiting ? 'paused' : live.length > 1 ? 'duplicate' : !matches.length ? 'unconfirmed'
-          : !live.length ? 'retired_before_merge' : live[0].isRunning ? 'running' : 'waiting';
-        observations.push({
-          slice: blueprintText(slice.id),
-          phaseId: blueprintText(phase.id),
-          owner: blueprintText(slice.owner),
-          state,
-          needsReconciliation: ['duplicate', 'retired_before_merge'].includes(state)
-        });
-      }
-    }
-  }
-  const primary = phasesToScan[0];
-  let verifiedAuthors = primary?.checkpoint?.authors?.length || 0;
-  let verifiedReviewers = primary?.checkpoint?.reviewers?.length || 0;
-  let repairs = primary?.checkpoint?.repairs || 0;
-  if (isV2Blueprint(bp) && bp.runtime?.sliceEvidence) {
-    const authorSet = new Set();
-    const reviewerSet = new Set();
-    let totalRepairs = 0;
-    for (const ev of Object.values(bp.runtime.sliceEvidence)) {
-      for (const a of (ev?.authors || [])) authorSet.add(a);
-      for (const r of (ev?.reviewers || [])) reviewerSet.add(r);
-      totalRepairs += Number(ev?.repairs || 0);
-    }
-    if (authorSet.size > verifiedAuthors) verifiedAuthors = authorSet.size;
-    if (reviewerSet.size > verifiedReviewers) verifiedReviewers = reviewerSet.size;
-    if (totalRepairs > repairs) repairs = totalRepairs;
-  }
-  const v2Meta = isV2Blueprint(bp)
-    ? (() => {
-        const sch = schedule ?? getBlueprintSchedule(bp);
-        return {
-          activePhaseIds: activePhases.map(p => blueprintText(p.id)),
-          coordinatorWriteLocked: Boolean(bp.runtime?.coordinatorWriteLocked),
-          generation: bp.runtime?.generation || 1,
-          readyCount: sch.ready.length,
-          inProgressCount: sch.inProgress.length,
-          inReviewCount: sch.inReview.length,
-          blockedCount: sch.blocked.length
-        };
-      })()
-    : {};
-  return {
-    mode: bp.orchestration,
-    paused: Boolean(bp.paused),
-    observations,
-    verifiedAuthors,
-    verifiedReviewers,
-    repairs,
-    ...v2Meta
-  };
-}
-
-// 只展示摘要；阻塞说明、拆分建议等自由文本可能夹带本机路径或凭据。
-function blueprintText(value, maxLen = 240) {
-  if (typeof value !== 'string') return '';
-  const text = value.replace(/(?:file:\/\/|[a-z]:[\\/]|\\\\|(?<![\p{L}\p{N}._/-])~?\/(?=\S))[^，；。\n|、]*/giu, '[本地路径]');
-  return truncateText(redactSensitiveText(text), maxLen);
-}
-
-function engineeringLines(bp, report, options) {
-  const lines = [...(report?.lines || [])];
-  try {
-    lines.push(...readEngineeringMetrics(bp, options).lines);
-  } catch {
-    lines.push('工程效率暂不可用');
-  }
-  return lines.map(line => blueprintText(line)).filter(Boolean);
-}
-
-function buildFleetBlueprintSnapshot(rootId, rootRow, { dataDir, appDataDir, now, members, skipSyncGitScope = false }) {
-  try {
-    let workspaceRoot = '';
-    const uris = Array.isArray(rootRow?.workspaceUris) ? rootRow.workspaceUris : [];
-    for (const uri of uris) {
-      const parsed = parseWorkspaceUri(uri);
-      if (parsed?.path) {
-        workspaceRoot = parsed.path;
-        break;
-      }
-    }
-    const bpPath = resolveBlueprintPath(rootId, { workspaceRoot, dataDir, now });
-    if (!bpPath || !existsSync(bpPath)) return null;
-    const bp = readBlueprint(bpPath);
-    if (!bp || (bp.orchestration && bp.activeConversationId !== rootId)) return null;
-
-    const isV2 = isV2Blueprint(bp);
-    const activePhase = getActiveBlueprintPhase(bp);
-    const activePhases = getActiveBlueprintPhases(bp);
-    const incompleteGates = getIncompleteBlueprintGates(bp).map((g) => (activePhases.length > 1 ? `${g.phaseId}.${g.stage}` : g.stage));
-    const shouldAuditScope = Boolean(
-      bp.kind === 'engineering' && activePhase && bp.status !== 'completed' && bp.status !== 'abandoned'
-    );
-    const scopePhaseId = isV2 ? '' : (activePhase?.id || '');
-
-    let scopeAudit = null;
-    if (shouldAuditScope && !skipSyncGitScope) {
-      try {
-        const res = checkBlueprintWorkspaceScope({
-          workspaceRoot: bp.workspaceRoot || workspaceRoot,
-          blueprintPath: bpPath,
-          conversationId: rootId,
-          phaseId: scopePhaseId,
-          baseCommit: activePhase.baselineCommit || '',
-          dataDir,
-          now
-        });
-        if (res?.ok) {
-          scopeAudit = {
-            phaseId: res.phaseId,
-            totalChanged: res.totalChanged,
-            inScopeCount: res.inScope.length,
-            outOfScopeCount: res.outOfScope.length,
-            outOfScope: res.outOfScope.slice(0, 8)
-          };
-        }
-      } catch {
-        // 范围核查失败 Fail-Open
-      }
-    }
-
-    const engineering = bp.kind === 'engineering';
-    const legacy = requiresMigration(bp);
-    const sch = engineering ? liveSchedule(bp, { dataDir, appDataDir, now, conversationId: rootId })
-      : isV2 ? getBlueprintSchedule(bp) : null;
-    const phaseStates = new Map(sch?.report?.phaseStates?.map(s => [s.id, s]));
-    const phases = bp.phases.map((p) => {
-      const allSlices = (p.stages?.build?.waves || []).flatMap((w) => w.slices || []);
-      const completedSlices = allSlices.filter((s) => engineering ? hasAcceptedSlice(bp, s)
-        : ['accepted', 'completed', 'skipped'].includes(s.status)).length;
-      const inReviewSlices = allSlices.filter((s) => s.status === 'in_review').length;
-      const proof = phaseStates.get(p.id);
-      const confirmed = { freeze: !legacy, build: !legacy && allSlices.length > 0 && completedSlices === allSlices.length,
-        review: proof?.reviewed, verify: proof?.verified, land: proof?.landed };
-      const stagesMap = {};
-      for (const key of BLUEPRINT_STAGES) {
-        const status = p.stages?.[key]?.status || 'pending';
-        stagesMap[key] = engineering && status === 'completed' && !confirmed[key] ? 'unverified' : status;
-      }
-      return {
-        id: blueprintText(p.id),
-        title: blueprintText(p.title),
-        status: engineering && p.status === 'completed' && !proof?.landed ? 'unverified' : p.status,
-        isFinalReview: isFinalReviewPhase(bp, p),
-        baselineCommit: blueprintText(p.baselineCommit || p.stages?.land?.commitHash || ''),
-        sliceCount: allSlices.length,
-        completedSliceCount: completedSlices,
-        inReviewSliceCount: inReviewSlices,
-        reviewRounds: Number(p.stages?.review?.rounds || 0),
-        reviewCleanZero: Boolean(p.stages?.review?.cleanZero && (!engineering || proof?.reviewed)),
-        verifyMode: p.stages?.verify?.mode || 'live',
-        verifyFlows: Array.isArray(p.stages?.verify?.flows)
-          ? p.stages.verify.flows.slice(0, 16).map((f) => ({
-              id: blueprintText(f?.id),
-              kind: blueprintText(f?.kind),
-              role: blueprintText(f?.role),
-              persistCheck: Boolean(f?.persistCheck),
-              note: blueprintText(f?.note || '', 120)
-            }))
-          : [],
-        stages: stagesMap
-      };
-    });
-
-    let scheduleSummary = null;
-    if (sch) {
-      const frozenContracts = Object.entries(bp.runtime?.contracts || {})
-        .filter(([, c]) => c?.status === 'frozen' && !c?.invalidated)
-        .map(([cid]) => blueprintText(cid));
-      const member = s => ({ id: blueprintText(s.id), phaseId: blueprintText(s.phaseId), owner: blueprintText(s.owner) });
-      scheduleSummary = {
-        ...(engineering ? { lines: engineeringLines(bp, { lines: [...sch.report.lines,
-          ...(sch.recovery?.lines || []), ...(sch.experience || [])] }, { dataDir, appDataDir, now }) } : {}),
-        ready: sch.ready.slice(0, 8).map(s => ({ ...member(s), kind: s.kind })),
-        inProgress: sch.inProgress.slice(0, 8).map(member),
-        inReview: sch.inReview.slice(0, 8).map(member),
-        blocked: sch.blocked.slice(0, 6).map(b => ({
-          id: blueprintText(b.id),
-          phaseId: blueprintText(b.phaseId),
-          reason: blueprintText(b.blockedBy?.[0]?.reason) || '等待前置依赖或资源'
-        })),
-        activeResources: Object.entries(sch.activeResources || {}).slice(0, 8).map(([res, h]) => ({
-          resource: blueprintText(res),
-          holderId: blueprintText(h?.holderId),
-          owner: blueprintText(h?.owner)
-        })),
-        frozenContracts: frozenContracts.slice(0, 8)
-      };
-    }
-
-    const snapshot = {
-      version: bp.version || 1,
-      id: blueprintText(bp.id),
-      kind: bp.kind,
-      orchestration: blueprintText(bp.orchestration || ''),
-      reviewScope: getBlueprintReviewScope(bp),
-      status: bp.status,
-      projectTitle: blueprintText(bp.projectTitle),
-      goal: blueprintText(bp.goal, 220),
-      workspaceMode: bp.workspaceMode,
-      cycleState: bp.runtime?.cycle?.state || (bp.paused ? 'paused' : 'running'),
-      cycleCount: Number(bp.runtime?.cycle?.cycleCount || 0),
-      coordinatorWriteLocked: Boolean(bp.runtime?.coordinatorWriteLocked),
-      generation: bp.runtime?.generation || 1,
-      confirmationReasons: (bp.confirmationReasons || []).slice(0, 5).map(s => blueprintText(s)),
-      envGaps: (bp.envCheck?.gaps || []).slice(0, 5).map(s => blueprintText(s)),
-      activePhaseId: blueprintText(activePhase?.id),
-      activePhaseIds: activePhases.map(p => blueprintText(p.id)),
-      incompleteGates: incompleteGates.map(s => blueprintText(s)),
-      ...(scheduleSummary ? { scheduleSummary } : {}),
-      ...(bp.orchestration ? { coordination: observeBlueprintFleet(bp, members, sch, activePhases, { appDataDir }) } : {}),
-      scopeAudit,
-      phases
-    };
-    if (shouldAuditScope && skipSyncGitScope) {
-      blueprintScopeMetaBySnapshot.set(snapshot, {
-        workspaceRoot: bp.workspaceRoot || workspaceRoot,
-        blueprintPath: bpPath,
-        conversationId: rootId,
-        phaseId: scopePhaseId,
-        baseCommit: activePhase.baselineCommit || ''
-      });
-    }
-    return snapshot;
-  } catch {
-    return null;
-  }
-}
-
 export function readSessionFleet(
   conversationId,
   {
@@ -2112,7 +1833,6 @@ export function readSessionFleet(
     now = Date.now(),
     maxMessages,
     maxResponseBytes,
-    skipSyncGitScope = false,
     skipCacheWrite = false
   } = {}
 ) {
@@ -2385,11 +2105,6 @@ export function readSessionFleet(
     const swimlanes = buildFleetSwimlanes(members, safeNow);
     const anyDataTruncated = Boolean(messagesTruncated || members.some((m) => m.dataTruncated));
     const summary = buildFleetSummary(members, memberMetaById, anyDataTruncated);
-    const blueprint = buildFleetBlueprintSnapshot(rootId, rootRow, {
-      dataDir, appDataDir, members,
-      now: safeNow,
-      skipSyncGitScope
-    });
 
     const payload = {
       schemaVersion: INSIGHTS_SCHEMA_VERSION,
@@ -2398,7 +2113,6 @@ export function readSessionFleet(
       rootConversationId: rootId,
       hasSwarmPlan,
       swarmPlanPath,
-      blueprint,
       dataTruncated: anyDataTruncated,
       summary,
       members,
@@ -2462,40 +2176,10 @@ export async function readSessionFleetAsync(
     now: safeNow,
     maxMessages: effectiveMaxMessages,
     maxResponseBytes: effectiveMaxBytes,
-    skipSyncGitScope: true,
     skipCacheWrite: true
   });
 
   if (payload?.found) {
-    if (payload.blueprint) {
-      const meta = blueprintScopeMetaBySnapshot.get(payload.blueprint);
-      if (meta) {
-        try {
-          const res = await checkBlueprintWorkspaceScopeAsync({
-            workspaceRoot: meta.workspaceRoot,
-            blueprintPath: meta.blueprintPath,
-            conversationId: meta.conversationId,
-            phaseId: meta.phaseId,
-            baseCommit: meta.baseCommit,
-            forceRefresh,
-            dataDir,
-            now: safeNow
-          });
-          if (res?.ok) {
-            payload.blueprint.scopeAudit = {
-              phaseId: res.phaseId,
-              totalChanged: res.totalChanged,
-              inScopeCount: res.inScope.length,
-              outOfScopeCount: res.outOfScope.length,
-              outOfScope: res.outOfScope.slice(0, 8)
-            };
-          }
-        } catch {
-          // 异步范围巡检 Fail-Open
-        }
-        blueprintScopeMetaBySnapshot.delete(payload.blueprint);
-      }
-    }
     enforceFleetResponseBudget(payload, effectiveMaxBytes);
     setFleetCacheEntry(cacheKey, payload, safeNow);
   }

@@ -312,11 +312,10 @@ test('settings: 深度合并、边界消毒、坏 JSON 回退与无 BOM 原子�
     assert.equal(emptyNumSanitized.modules.quotaGuard.quota.freshnessMinutes, 10);
     assert.equal(emptyNumSanitized.modules.quotaGuard.cacheProtection.coldStartMinCtxTokens, 150000);
 
-    // 验证 weeklySoftFreezePct 默认值、1..30 整数消毒、planDrift 配置消毒与旧版 maxReviewRounds 自动清洗
+    // 验证 weeklySoftFreezePct 默认值、1..30 整数消毒与旧版 swarmWorkflow / sessionCycle 退役清洗
     assert.equal(init.modules.quotaGuard.quota.weeklySoftFreezePct, 2);
-    assert.equal('maxReviewRounds' in init.modules.quotaGuard.swarmWorkflow, false);
-    assert.equal(init.modules.quotaGuard.swarmWorkflow.planDriftReminderEnabled, true);
-    assert.equal(init.modules.quotaGuard.swarmWorkflow.planDriftMinMissingWorkers, 2);
+    assert.equal('swarmWorkflow' in init.modules.quotaGuard, false);
+    assert.equal('sessionCycle' in init.modules.quotaGuard, false);
 
     const weeklyAndLegacy = sanitizeSettings({
       modules: {
@@ -327,61 +326,17 @@ test('settings: 深度合并、边界消毒、坏 JSON 回退与无 BOM 原子�
             escalationRetryLimit: 3,
             planDriftReminderEnabled: false,
             planDriftMinMissingWorkers: 0
+          },
+          sessionCycle: {
+            enabled: false,
+            ctxThresholdTokens: 320000
           }
         }
       }
     });
     assert.equal(weeklyAndLegacy.modules.quotaGuard.quota.weeklySoftFreezePct, 1);
-    assert.equal('maxReviewRounds' in weeklyAndLegacy.modules.quotaGuard.swarmWorkflow, false);
-    assert.equal(weeklyAndLegacy.modules.quotaGuard.swarmWorkflow.escalationRetryLimit, 3);
-    assert.equal(weeklyAndLegacy.modules.quotaGuard.swarmWorkflow.planDriftReminderEnabled, false);
-    assert.equal(weeklyAndLegacy.modules.quotaGuard.swarmWorkflow.planDriftMinMissingWorkers, 1);
-    assert.equal(
-      sanitizeSettings({ modules: { quotaGuard: { swarmWorkflow: { planDriftMinMissingWorkers: 99 } } } })
-        .modules.quotaGuard.swarmWorkflow.planDriftMinMissingWorkers,
-      20
-    );
-    assert.equal(
-      sanitizeSettings({ modules: { quotaGuard: { swarmWorkflow: { planDriftMinMissingWorkers: '' } } } })
-        .modules.quotaGuard.swarmWorkflow.planDriftMinMissingWorkers,
-      2
-    );
-
-    // 验证 swarmWorkflow 与 sessionCycle 质量优先默认值及上下界/联动消毒
-    assert.equal(init.modules.quotaGuard.swarmWorkflow.requireBlueprintGate, true);
-    assert.equal(init.modules.quotaGuard.sessionCycle.enabled, true);
-    assert.equal(init.modules.quotaGuard.sessionCycle.ctxThresholdTokens, 300000);
-    assert.equal(init.modules.quotaGuard.sessionCycle.finalItemMaxCtxTokens, 380000);
-    assert.equal(init.modules.quotaGuard.sessionCycle.maxCompactions, 1);
-    assert.equal(init.modules.quotaGuard.sessionCycle.maxWorkers, 35);
-    assert.equal(init.modules.quotaGuard.sessionCycle.maxCycles, 12);
-    assert.equal(init.modules.quotaGuard.sessionCycle.maxStagnantCycles, 2);
-    assert.equal(init.modules.quotaGuard.sessionCycle.spawnCooldownSec, 30);
-
-    const cycleSanitized = sanitizeSettings({
-      modules: {
-        quotaGuard: {
-          sessionCycle: {
-            enabled: false,
-            ctxThresholdTokens: 320000,
-            finalItemMaxCtxTokens: 200000,
-            maxCompactions: 99,
-            maxWorkers: -5,
-            maxCycles: 0,
-            maxStagnantCycles: 0,
-            spawnCooldownSec: 1
-          }
-        }
-      }
-    });
-    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.enabled, false);
-    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.ctxThresholdTokens, 320000);
-    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.finalItemMaxCtxTokens, 320000);
-    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.maxCompactions, 5);
-    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.maxWorkers, 0);
-    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.maxCycles, 1);
-    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.maxStagnantCycles, 1);
-    assert.equal(cycleSanitized.modules.quotaGuard.sessionCycle.spawnCooldownSec, 5);
+    assert.equal('swarmWorkflow' in weeklyAndLegacy.modules.quotaGuard, false);
+    assert.equal('sessionCycle' in weeklyAndLegacy.modules.quotaGuard, false);
 
     assert.equal(
       sanitizeSettings({ modules: { quotaGuard: { quota: { weeklySoftFreezePct: 45 } } } }).modules.quotaGuard.quota.weeklySoftFreezePct,
@@ -782,7 +737,7 @@ test('routing-stats: 原子累计、坏 JSON Fail-Open、重置与 6 路并发�
 });
 
 test('settings: devServers 默认值补齐与数值边界消毒', () => {
-  assert.equal(DEFAULT_SETTINGS.schemaVersion, 7);
+  assert.equal(DEFAULT_SETTINGS.schemaVersion, 8);
   assert.deepEqual(DEFAULT_SETTINGS.modules.quotaGuard.dailyReview, {
     enabled: true,
     commitGateEnabled: true,
@@ -1087,7 +1042,7 @@ test('monitor 清理与会话树口径: settings 不含 autoMonitorEnabled 且�
       }
     }
   });
-  assert.equal('autoMonitorEnabled' in sanitized.modules.quotaGuard.swarmWorkflow, false);
+  assert.equal('swarmWorkflow' in sanitized.modules.quotaGuard, false);
 
   const root = mkdtempSync(join(tmpdir(), 'tg-monitor-tree-'));
   try {
@@ -1451,15 +1406,15 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         modules: { insights: { defaultOverviewRange: '7d', defaultTimelineGranularity: 'step' } }
       }, null, 2));
       const migrated = loadSettings({ dataDir: legacyDir });
-      assert.equal(migrated.schemaVersion, 7);
+      assert.equal(migrated.schemaVersion, 8);
       assert.equal(migrated.modules.insights.defaultOverviewRange, 'cycle');
       assert.equal(migrated.modules.insights.defaultTimelineGranularity, 'step');
 
-      // 升级到 v6 后用户再次手动选回 7d，保存并重新读取须严格保留 7d
+      // 升级到 v8 后用户再次手动选回 7d，保存并重新读取须严格保留 7d
       const explicit7d = saveSettings({
         modules: { insights: { defaultOverviewRange: '7d' } }
       }, { dataDir: legacyDir });
-      assert.equal(explicit7d.schemaVersion, 7);
+      assert.equal(explicit7d.schemaVersion, 8);
       assert.equal(explicit7d.modules.insights.defaultOverviewRange, '7d');
       const reloaded = loadSettings({ dataDir: legacyDir });
       assert.equal(reloaded.modules.insights.defaultOverviewRange, '7d');
@@ -1470,43 +1425,23 @@ test('settings: modules.insights 默认配置、白名单消毒与增量保存',
         modules: { insights: { defaultOverviewRange: '30d' } }
       }, null, 2));
       const kept30d = loadSettings({ dataDir: legacyDir });
-      assert.equal(kept30d.schemaVersion, 7);
+      assert.equal(kept30d.schemaVersion, 8);
       assert.equal(kept30d.modules.insights.defaultOverviewRange, '30d');
 
-      // v2 旧默认值（200K / 280K / 20 worker）升至 v3 时平滑迁移至 300K / 380K / 35 worker；自定义值保持不动
+      // v7 遗留 sessionCycle / swarmWorkflow 字段在升至 v8 时自动安全剥离（Fail-Open）
       writeFileSync(legacyPath, JSON.stringify({
         schemaVersion: 7,
         modules: {
           quotaGuard: {
-            sessionCycle: {
-              ctxThresholdTokens: 240000,
-              finalItemMaxCtxTokens: 310000,
-              maxWorkers: 15
-            }
+            sessionCycle: { ctxThresholdTokens: 240000 },
+            swarmWorkflow: { requireBlueprintGate: true }
           }
         }
       }, null, 2));
-      const keptCustomCycle = loadSettings({ dataDir: legacyDir });
-      assert.equal(keptCustomCycle.schemaVersion, 7);
-      assert.equal(keptCustomCycle.modules.quotaGuard.sessionCycle.ctxThresholdTokens, 240000);
-      assert.equal(keptCustomCycle.modules.quotaGuard.sessionCycle.finalItemMaxCtxTokens, 310000);
-      assert.equal(keptCustomCycle.modules.quotaGuard.sessionCycle.maxWorkers, 15);
-
-      const savedCycle = saveSettings({
-        modules: {
-          quotaGuard: {
-            sessionCycle: {
-              ctxThresholdTokens: 200000,
-              finalItemMaxCtxTokens: 280000,
-              maxWorkers: 20
-            }
-          }
-        }
-      }, { dataDir: legacyDir });
-      assert.equal(savedCycle.schemaVersion, 7);
-      assert.equal(savedCycle.modules.quotaGuard.sessionCycle.ctxThresholdTokens, 200000);
-      assert.equal(savedCycle.modules.quotaGuard.sessionCycle.finalItemMaxCtxTokens, 280000);
-      assert.equal(savedCycle.modules.quotaGuard.sessionCycle.maxWorkers, 20);
+      const migratedV8 = loadSettings({ dataDir: legacyDir });
+      assert.equal(migratedV8.schemaVersion, 8);
+      assert.equal('sessionCycle' in migratedV8.modules.quotaGuard, false);
+      assert.equal('swarmWorkflow' in migratedV8.modules.quotaGuard, false);
     } finally {
       rmSync(legacyDir, { recursive: true, force: true });
     }

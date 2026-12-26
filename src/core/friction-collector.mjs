@@ -7,8 +7,7 @@
  * - 全链路 Fail-Open、零第三方依赖、UTF-8 无 BOM、遇 CLI 独占锁自动跳过
  */
 
-import { readVerificationScope, VERIFICATION_HASHES_SQL } from './verification-scope.mjs';
-import { engineeringDrafts, syncEngineeringExclusions } from './engineering-experience.mjs';
+import { readVerificationScope } from './verification-scope.mjs';
 import { createHash } from 'node:crypto';
 import {
   closeSync,
@@ -41,16 +40,12 @@ import {
   classifyErrorCategory,
   computeErrorFingerprint,
   extractErrorFocusText,
-  isBlueprintCheckAcceptancePreflight,
   normalizeErrorText
 } from './error-fingerprint.mjs';
 import { getEventsPath } from './events.mjs';
-import { BLUEPRINT_DEGRADE_RULE, blueprintDegradeEvent } from './blueprint-degrade.mjs';
 import { classifyDegradeReason, classifyDegradeText } from './evolution-feedback.mjs';
 import { failedTestFile } from './evolution-test-failure.mjs';
 import { correctedMemoryIds, readScanMemories, signalMemoryRelation, triggersAt } from './evolution-attribution.mjs';
-import { readPlanJson } from './plan-file.mjs';
-import { REPO_REL } from './repo-tiangong.mjs';
 import {
   backfillDispatchBriefConversations,
   backfillMemoryGetConversations,
@@ -1487,10 +1482,6 @@ export function extractTranscriptFrictionSignals(
         neutralOnlyIfTest = false
       }) => {
         if (!command || !rawText) return;
-        // blueprint-cli check-acceptance 常规预检缺证返回 exit=1 属于正常编排诊断，不计入命令失败或失败后修复配对
-        if (isBlueprintCheckAcceptancePreflight(command, rawText, { exitCode })) {
-          return;
-        }
         const cmdTarget = command.slice(0, 240);
         // 指纹沿用报错原文（不可逆哈希，与历史指纹保持一致）；入线索与采集状态的报错文本先脱敏，再截断与归一化，
         // 避免截断后的令牌残片、转小写后的前缀类密钥漏检
@@ -1677,10 +1668,9 @@ export function classifyEventRecord(ev, { convWorkspaceMap = null, fallbackTs = 
   const eventId = safeSignalIdentifier(String(ev.id ?? '').trim());
 
   const stop = action === 'continue' && (!eventName || eventName === 'Stop') && STOP_DEGRADE_RULES.has(rule);
-  const blueprint = eventName === 'Blueprint' && rule === BLUEPRINT_DEGRADE_RULE && action === 'info';
-  if (stop || blueprint) {
+  if (stop) {
     return degradationSignal({
-      ts, workspaceHash, conversationId, eventId, reasonCode: rule, source: stop ? 'stop' : 'blueprint',
+      ts, workspaceHash, conversationId, eventId, reasonCode: rule, source: 'stop',
       category: classifyDegradeReason(reason), quote: reason || target || rule, eventTarget: target.slice(0, 240)
     });
   }
@@ -1898,7 +1888,6 @@ function readCollectorState(statePath) {
     sessions: {},
     wsBackfillTried: {},
     deferredEvents: [],
-    blueprintVersions: {},
     evolvePendingOutside: {}
   };
   try {
@@ -1945,55 +1934,12 @@ function readCollectorState(statePath) {
       eventsHeadId: typeof parsed.eventsHeadId === 'string' ? safeSignalIdentifier(parsed.eventsHeadId) : '',
       sessions,
       wsBackfillTried,
-      blueprintVersions: Object.fromEntries(Object.entries(parsed.blueprintVersions || {})
-        .filter(([k, v]) => /^[a-f0-9]{24}$/.test(k) && typeof v === 'string' && /^[a-f0-9]{24}$/.test(v))),
       deferredEvents,
       evolvePendingOutside
     };
   } catch {
     return empty;
   }
-}
-
-/** 补采升级前或事件轮转期间已经写入的验证结果。只读正式路径，不调用会触发迁移的蓝图定位器。 */
-function collectBlueprintSignals({ state, workspaces, now }) {
-  const signals = [];
-  const versions = {};
-  const digest = (s) => createHash('sha256').update(s).digest('hex').slice(0, 24);
-  const seen = new Set();
-  for (const { workspaceRoot: root, workspaceHash } of workspaces) {
-    if (!root || !isAbsolute(root) || !workspaceHash || seen.has(root) || /^[/\\]{2}/.test(root)) continue;
-    seen.add(root);
-    try {
-      if (safeSignalIdentifier(root) !== root || lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
-      const path = join(root, REPO_REL.blueprint);
-      if (!isManagedHomePath(root, path)) continue;
-      const st = lstatSync(path, { throwIfNoEntry: false });
-      if (!st?.isFile() || st.size > 4 * 1024 * 1024) continue;
-      const key = digest(path);
-      const stamp = digest([st.size, st.ctimeMs, st.mtimeMs, st.ino].join('|'));
-      if (state.blueprintVersions[key] === stamp) {
-        versions[key] = stamp;
-        continue;
-      }
-      const bp = readPlanJson(path);
-      if (!Array.isArray(bp?.phases)) continue;
-      const ts = normalizeNowMs(bp.updatedAt || st.mtimeMs || now);
-      for (const phase of bp.phases) {
-        const event = blueprintDegradeEvent(bp, phase, { workspaceHash, ts });
-        if (!event) continue;
-        const sig = classifyEventRecord(event, { fallbackTs: now });
-        if (sig) signals.push(sig);
-      }
-      versions[key] = stamp;
-    } catch {
-      // 文件不可用、编码不确定或计划被占用时不推进该文件进度，下轮重试。
-    }
-  }
-  const changed = Object.keys(versions).length !== Object.keys(state.blueprintVersions).length ||
-    Object.keys(versions).some((k) => state.blueprintVersions[k] !== versions[k]);
-  state.blueprintVersions = versions;
-  return { changed, signals };
 }
 
 function pruneCollectorSessions(sessions, nowMs) {
@@ -2538,65 +2484,6 @@ function ensureHeldTable(db) {
   CREATE INDEX IF NOT EXISTS idx_evolve_pending_check ON evolve_pending_signals(checked_ms)`);
 }
 
-// 蓝图归属只证明验证发生在哪个仓库。对话须从独立摘要核实，不能借事件哈希、
-// 调用方的工作区映射或旧版 verifiedWorkspaceHash 给对话背书。
-function verifyBlueprintConversation(ctx, cid, workspace, payload) {
-  const valid = isSafeConversationId(cid) && safeSignalIdentifier(cid) === cid;
-  if (valid && !ctx.blueprintScopes.has(cid)) {
-    ctx.blueprintScopes.set(cid, resolveSummaryWorkspace(cid, ctx, '', true).workspaceHash);
-  }
-  const verified = Boolean(valid && workspace && ctx.blueprintScopes.get(cid) === workspace);
-  if (!verified) {
-    delete payload.contextSummary;
-    delete payload.isChild;
-    delete payload.parentConversationId;
-    delete payload.verifiedWorkspaceHash;
-    delete payload.blueprintConversationVerified;
-  } else {
-    payload.verifiedWorkspaceHash = workspace;
-    payload.blueprintConversationVerified = true;
-  }
-  return verified;
-}
-
-/** 只查蓝图降级记录。迟到的摘要可以补认证，换项目、变为项目外或失去依据则撤回上下文。
- * 更新限于派生字段，保留事件、原编号和审阅状态。旧版没有独立认证，不沿用其标记。
- */
-function recheckBlueprintContexts(ctx, { dataDir, appDataDir, skipIfLocked, now }) {
-  const db = openEvolutionDb({ dataDir, readOnly: true });
-  if (!db) return;
-  let rows;
-  try {
-    rows = db.prepare(`SELECT id,conversation_id,workspace_hash,payload_json FROM friction_signals
-      WHERE signal_type='degrade_event'
-        AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.source')='blueprint' END`).all();
-  } finally { db.close(); }
-  if (!rows.length) return;
-  prefetchSummaries(ctx.summaryById, rows.map(row => row.conversation_id), appDataDir);
-  const changes = [];
-  for (const row of rows) {
-    const old = JSON.parse(row.payload_json);
-    const next = { ...old };
-    verifyBlueprintConversation(ctx, row.conversation_id, row.workspace_hash, next);
-    const patch = {};
-    for (const k of Object.keys(old)) {
-      if (!Object.hasOwn(next, k)) patch[k] = null;
-    }
-    for (const k of ['verifiedWorkspaceHash', 'blueprintConversationVerified']) {
-      if (Object.hasOwn(next, k) && next[k] !== old[k]) patch[k] = next[k];
-    }
-    if (Object.keys(patch).length) changes.push([JSON.stringify(patch), row.id, row.conversation_id, row.workspace_hash, row.payload_json]);
-  }
-  if (!changes.length) return;
-  return withEvolutionWriteTransaction(writer => {
-    const update = writer.prepare(`UPDATE friction_signals SET payload_json=json_patch(payload_json,?)
-      WHERE id=? AND conversation_id=? AND workspace_hash=? AND payload_json=?`);
-    for (const args of changes) {
-      if (update.run(...args).changes !== 1) throw new Error('蓝图会话归属已变，等待下轮复核');
-    }
-  }, { dataDir, skipIfLocked, now });
-}
-
 /**
  * 早期采集器可能把临时工具目录当成会话工作区。仅复核有自动采集特征的语义证据。
  * 没有原始转录定位的 W1 记录遇摘要不可用时保留原归属，手工来源、蓝图和外部桥接不移动。
@@ -2973,40 +2860,6 @@ function recheckPendingFallbacks(ctx, { dataDir, appDataDir, skipIfLocked, now }
   }, { dataDir, skipIfLocked, now }).value;
 }
 
-// 旧安装首次采集时补齐验收隔离名单。文件扫描在写事务外做，提案在事务内再次核登记。
-function collectEngineeringDrafts({ dataDir, now, skipIfLocked }, enabled) {
-  const opts = { dataDir, now, skipIfLocked };
-  const scope = withEvolutionWriteTransaction(db => {
-    const hashes = new Set(db.prepare(VERIFICATION_HASHES_SQL).all().map(r => r.workspace_hash));
-    syncEngineeringExclusions(hashes, dataDir);
-    const pending = db.prepare(`SELECT 1 FROM evolution_inbox WHERE status='pending' AND target_kind='memory_private'
-      AND json_valid(evidence_json) AND json_extract(evidence_json,'$.source')='engineering_experience' LIMIT 1`).get();
-    return { hashes, pending };
-  }, opts).value;
-  if (!scope) return;
-  const drafts = engineeringDrafts(resolvePluginDataDir(dataDir), now, scope.hashes);
-  if (!scope.pending && (!enabled || !drafts.length)) return;
-  const byKey = new Map(drafts.map(p => [p.dedupeKey, p]));
-  const inboxSoftCap = loadSettings({ dataDir }).modules.quotaGuard.evolution.inboxSoftCap;
-  withEvolutionWriteTransaction(db => {
-    const rows = db.prepare(`SELECT id, dedupe_key, status, evidence_json FROM evolution_inbox WHERE target_kind='memory_private'
-      AND json_valid(evidence_json) AND json_extract(evidence_json,'$.source')='engineering_experience'`).all();
-    const withdraw = db.prepare(`DELETE FROM evolution_inbox WHERE id=? AND status='pending'
-      AND NOT EXISTS (SELECT 1 FROM schema_meta WHERE key='inbox_file_intent:' || evolution_inbox.id)`);
-    for (const row of rows) {
-      const draft = byKey.get(row.dedupe_key);
-      // 只撤回本来源待审草稿。已作决定的同类经验不再打扰；重复扫描不叠加计数。
-      const evidence = JSON.parse(row.evidence_json);
-      if (row.status === 'pending' && (!draft || Object.entries(draft.evidence).some(([k, v]) => evidence[k] !== v))) {
-        withdraw.run(row.id);
-      } else byKey.delete(row.dedupe_key);
-    }
-    if (enabled) for (const proposal of byKey.values()) {
-      if (createInboxProposalInTx(db, proposal, { now, inboxSoftCap }).reason === 'inbox_full') break;
-    }
-  }, opts);
-}
-
 /**
  * 执行一次确定性摩擦采集：
  * 1. 若存在 CLI 独占锁（skipIfLocked=true），直接跳过
@@ -3090,7 +2943,6 @@ export function collectFrictionSignalsOnce({
       ...workspaceCtx,
       ...evolveProjectContext(dataDir),
       state,
-      blueprintScopes: new Map(),
       outsideNoted: new Set(),
       expired: new Set(),
       dirty: false
@@ -3239,19 +3091,16 @@ export function collectFrictionSignalsOnce({
       convWorkspaceMap,
       now: nowMs
     });
-    const blueprints = collectBlueprintSignals({
-      state, now: nowMs, workspaces: [...convIds.map(scopeFor), ...listRecordedWorkspaceMetas({ dataDir })]
-    });
-    if (eventsRes.changed || blueprints.changed) stateDirty = true;
+    if (eventsRes.changed) stateDirty = true;
     // 先按 uid 合并滚动后重读的事件，保留第一次看到的顺序与内容，再限制状态文件中的队列长度。
     const pendingEvents = new Map();
-    for (const sig of [...state.deferredEvents, ...eventsRes.signals, ...blueprints.signals]) {
+    for (const sig of [...state.deferredEvents, ...eventsRes.signals]) {
       if (sig.uid && !pendingEvents.has(sig.uid)) pendingEvents.set(sig.uid, sig);
     }
     const hadDeferred = state.deferredEvents.length > 0;
     try {
       const review = { dataDir, appDataDir, skipIfLocked, now: nowMs };
-      if (recheckBlueprintContexts(evolveCtx, review)?.skipped || recheckHistoricalRoutes(evolveCtx, review)?.skipped) {
+      if (recheckHistoricalRoutes(evolveCtx, review)?.skipped) {
         return { ...baseResult, skipped: true, reason: 'exclusive_lock', mergedPending };
       }
     } catch {
@@ -3272,8 +3121,6 @@ export function collectFrictionSignalsOnce({
       return resolveOutsideEvolveVerdict(cid, evolveCtx, nowMs);
     };
     const routeEvent = (sig) => {
-      // 蓝图已绑定自己的工作区，Stop 和转录都必须等同一套会话归属。
-      if (sig.signalType === 'degrade_event' && sig.payload?.source === 'blueprint' && sig.workspaceHash) return true;
       const cid = sig.conversationId;
       const scope = scopeFor(cid);
       if (sig.signalType === 'gate_intercept' || sig.signalType === 'escape_hatch') {
@@ -3356,8 +3203,6 @@ export function collectFrictionSignalsOnce({
     if (collectedSignals.length > 0) {
       for (const sig of collectedSignals) {
         const cid = sig.conversationId;
-        if (sig.signalType === 'degrade_event' && sig.payload?.source === 'blueprint' &&
-          !verifyBlueprintConversation(evolveCtx, cid, sig.workspaceHash, sig.payload)) continue;
         if (!sig.payload || !isSafeConversationId(cid)) continue;
         if (sig.signalType === 'memory_intent' || sig.signalType === 'user_feedback' || sig.signalType === 'degrade_event') {
           sig.payload.verifiedWorkspaceHash = sig.workspaceHash;
@@ -3462,9 +3307,6 @@ export function collectFrictionSignalsOnce({
         baseResult.fallbackReview = { failed: true };
       }
     }
-
-    try { collectEngineeringDrafts({ dataDir, now: nowMs, skipIfLocked }, fallbackEnabled); }
-    catch { /* 工程经验未能核验时下一轮重试，不影响会话采集水位。 */ }
 
     const heldResult = updateHeldSignals({ held, reviewed, restore, dataDir, nowMs, skipIfLocked });
     if (heldResult.skipped) return { ...baseResult, skipped: true, reason: 'exclusive_lock', mergedPending };

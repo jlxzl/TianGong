@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { advanceBlueprintStage, BLUEPRINT_REL_PATH, writeBlueprint } from '../src/core/blueprint.mjs';
 import { appendEvent, getEventsPath } from '../src/core/events.mjs';
 import { EVOLVE_SIGNAL_TYPES, SIGNAL_TYPES } from '../src/core/evolution-contract.mjs';
 import {
@@ -74,50 +73,6 @@ test('Stop 三种 continue 全采，静默与无关 continue 不采，轮转和�
   writeFileSync(file, readFileSync(file, 'utf8').trim().split('\n').reverse().join('\n') + '\n');
   assert.equal(f.run().inserted, 0);
   assert.equal(f.rows().length, 4);
-});
-
-function blueprint(f, status = 'pending') {
-  const path = join(f.workspaceRoot, BLUEPRINT_REL_PATH);
-  writeBlueprint(path, {
-    // 只读调研的真实降级记录，不借旧工程的 completed 标记绕过核验。
-    kind: 'research', id: 'bp-sample', workspaceRoot: f.workspaceRoot, status: 'executing', createdAt: now - 1000, updatedAt: now,
-    activeConversationId: cid, envCheck: { degradationPlan: '缺少数据库 ' + secret },
-    phases: [
-      { id: 'A', stages: { verify: { mode: 'degraded', status, degradedReason: '缺少真机设备 ' + secret } } },
-      { id: 'B', stages: { verify: { mode: 'degraded', status } } },
-      { id: 'C', stages: { verify: { mode: 'live', status: 'completed' } } }
-    ]
-  });
-  return path;
-}
-
-test('蓝图推进真实写入独立于快照，后续阶段和重复推进不重复计数', (t) => {
-  const f = fixture(t);
-  const path = blueprint(f);
-  const advance = (phaseId, ts) => advanceBlueprintStage({
-    dataDir: f.dataDir, conversationId: cid, workspaceRoot: f.workspaceRoot,
-    stage: 'verify', phaseId, status: 'completed', now: ts
-  });
-  assert.equal(advance('A', now - 2).ok, true);
-  assert.equal(advance('A', now - 1).ok, true);
-  assert.equal(advance('B', now).ok, true);
-  rmSync(path);
-  assert.equal(f.run().inserted, 2);
-  const rows = f.rows();
-  assert.deepEqual(rows.map((r) => r.target), ['missing_device', 'missing_database']);
-  assert.ok(rows.every((r) => r.payload.source === 'blueprint' && r.workspace_hash === f.hash && r.conversation_id === cid));
-  assert.equal(JSON.stringify(rows).includes(secret), false);
-});
-
-test('已登记工作区的蓝图快照可补采既有阶段，同一份阶段事件和快照只保留一次', (t) => {
-  const f = fixture(t);
-  assert.ok(recordWorkspaceMeta(f.hash, f));
-  blueprint(f, 'completed');
-  assert.equal(f.run().inserted, 2);
-  assert.equal(f.run().signalsByType.degrade_event, 0);
-  assert.equal(advanceBlueprintStage({ ...f, stage: 'verify', phaseId: 'A', conversationId: cid, now: now + 1 }).ok, true);
-  assert.equal(f.run().inserted, 0);
-  assert.equal(f.rows().length, 2);
 });
 
 test('收尾、纠正及意图带脱敏原话、上文和可复核定位，同毫秒不同收尾保留各自证据', (t) => {

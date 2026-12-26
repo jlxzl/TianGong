@@ -44,7 +44,6 @@ export const PROFILE_DIFFS = Object.freeze({
     'dailyReview.stopGateEnabled': true,
     'liveVerification.enabled': true,
     'liveVerification.stopGateEnabled': true,
-    'swarmWorkflow.requireBlueprintGate': true,
     'uiCraft.autoInjectEnabled': true,
     'sculta3d.autoInjectEnabled': true
   }),
@@ -54,7 +53,6 @@ export const PROFILE_DIFFS = Object.freeze({
     'dailyReview.stopGateEnabled': false,
     'liveVerification.enabled': false,
     'liveVerification.stopGateEnabled': false,
-    'swarmWorkflow.requireBlueprintGate': false,
     'uiCraft.autoInjectEnabled': false,
     'sculta3d.autoInjectEnabled': false
   })
@@ -559,7 +557,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
           emitPolicyEvent('policy_ignored_key', {
             action: 'ignore',
             target: canonKey,
-            reason: `仓库共享配置键 ${canonKey} 不在 10 键白名单内，已忽略`,
+            reason: `仓库共享配置键 ${canonKey} 不在 ${REPO_POLICY_ALLOWED_KEYS.length} 键白名单内，已忽略`,
             dataDir,
             now,
             emitEvents
@@ -800,7 +798,7 @@ export function resolveEffectivePolicy(baseSettings, workspaceRoot, { dataDir, n
   const ignoredKeys = repoConfig ? [...repoConfig.ignoredKeys] : [];
   const relaxedKeys = [];
 
-  // 第 2 层：仓库共享层（.tiangong/policy.json 10 键白名单，整数只允许按最小值方向收紧）
+  // 第 2 层：仓库共享层（.tiangong/policy.json 9 键白名单，整数只允许按最小值方向收紧）
   if (repoConfig && allowRepoOverride) {
     for (const key of REPO_POLICY_ALLOWED_KEYS) {
       if (!Object.prototype.hasOwnProperty.call(repoConfig.overrides, key)) continue;

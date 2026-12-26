@@ -16,7 +16,6 @@ import { resolveEffectivePolicy, getRepoPolicyPath, savePrivatePolicyOverlay } f
 import { listHostCacheEntries } from '../src/core/secret-maintenance.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
-import { verifiedMemberModel } from '../src/core/blueprint-evidence.mjs';
 
 function fixture(t) {
   const env = createFixtureEnv();
@@ -336,39 +335,4 @@ test('按完整模型区分子代理、工作流、角色，绑定漂移后不�
   assert.equal(workflow().decision, 'deny');
   bind(['cloud/fast:low']);
   assert.equal(workflow().overwrite.Args.model, 'flash_lite');
-});
-
-test('派工回执必须对应同一个成员、父会话、角色和实际模型', t => {
-  const { env } = fixture(t);
-  const { roles } = loadSettings(env).modules.quotaGuard.modelRouting;
-  const descriptor = { role: '审查', typeName: 'research' };
-  const child = { id: 'child', name: 'research', descriptor, parent: 'parent', models: ['cloud/fast:max'] };
-  const created = { id: child.id, ...descriptor, tier: 'flash', parentModel: 'cloud/core' };
-  const receipt = { passed: true, created };
-  const id = createHash('sha256').update(JSON.stringify(child.parent)).digest('hex');
-  const verify = (patch, receipts = [receipt]) => verifiedMemberModel({ ...child, ...patch }, [{ id, receipts }], roles);
-  assert.equal(verify({}), 'flash');
-  assert.equal(verify({ models: ['cloud/fast:medium'] }), '');
-  assert.equal(verify({ models: ['cloud/fast'] }), '');
-  for (const patch of [{ parent: 'other' }, { id: 'other' }, { descriptor: {} }, { models: ['cloud/core'] }, { models: ['cloud/fast:max', 'cloud/core'] }]) assert.equal(verify(patch), '');
-  assert.equal(verify({}, [receipt, receipt]), '');
-  assert.equal(verify({}, [{ ...receipt, passed: false }]), '');
-  created.tier = 'inherit';
-  assert.equal(verify({}), '');
-  assert.equal(verify({ models: ['cloud/core'] }), '');
-  created.tier = 'pro';
-  assert.equal(verify({}), '');
-  assert.equal(verify({ models: ['cloud/core'] }), '');
-  created.parentModel = 'cloud/core:high';
-  assert.equal(verify({ models: ['cloud/core:medium'] }), '');
-  assert.equal(verify({ models: ['cloud/other'] }), '');
-  created.tier = 'flash_lite';
-  assert.equal(verify({ models: ['cloud/core:medium'] }), '');
-  assert.equal(verifiedMemberModel(child, [], {}), 'cloud/fast:max');
-  created.tier = 'flash';
-  writeFileSync(join(homedir(), '.antigravity', 'settings.json'), JSON.stringify({ gateway: { enabled: true }, models: { tiers: { flash: ['foo:high'] } } }));
-  const nextRoles = loadSettings(env).modules.quotaGuard.modelRouting.roles;
-  const actual = model => verifiedMemberModel({ ...child, models: [model] }, [{ id, receipts: [receipt] }], nextRoles);
-  assert.equal(actual('foo:high'), 'flash');
-  assert.equal(actual('foo:low'), '');
 });

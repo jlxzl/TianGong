@@ -137,7 +137,7 @@ test('isSubstantiveCodePath: 精准区分业务源码/工程配置与文档/测�
   assert.equal(isSubstantiveCodePath('C:\\Users\\demo\\.gemini\\antigravity\\brain\\abc\\scratch\\probe.mjs'), false);
   assert.equal(isSubstantiveCodePath('C:\\Users\\demo\\AppData\\Local\\Temp\\verify.mjs'), false);
   assert.equal(isSubstantiveCodePath('.tiangong/execution-board.md'), false);
-  assert.equal(isSubstantiveCodePath('.tiangong/swarm-blueprint.json'), false);
+  assert.equal(isSubstantiveCodePath('.tiangong/task-board.md'), false);
 });
 
 test('classifyShellCommand: 准确区分日常非验证、纯构建/单测与真实入口实机运行', () => {
@@ -874,7 +874,11 @@ test('PreInvocation 非默认覆写与 Stop 实机验证门禁集成：默认静
       {
         step_index: 1,
         type: 'PLANNER_RESPONSE',
-        tool_calls: [{ name: 'edit_file', args: encodedArgs({ Path: 'd:\\proj\\src\\contract.mjs' }) }]
+        tool_calls: [
+          { name: 'edit_file', args: encodedArgs({ Path: 'd:\\proj\\src\\contract.mjs' }) },
+          { name: 'edit_file', args: encodedArgs({ Path: 'd:\\proj\\src\\router.mjs' }) },
+          { name: 'edit_file', args: encodedArgs({ Path: 'd:\\proj\\src\\store.mjs' }) }
+        ]
       }
     ]);
     const swarmStop = dispatchHookEvent('Stop', {
@@ -887,7 +891,7 @@ test('PreInvocation 非默认覆写与 Stop 实机验证门禁集成：默认静
       lastUserInput: '/swarm 实现功能'
     }, { ...env, now });
     assert.equal(swarmStop.decision, 'continue');
-    assert.match(swarmStop.reason, /天工审改闭环门禁/, 'Swarm 审改门禁应先于实机验证门禁触发');
+    assert.match(swarmStop.reason, /天工日常代码审查门禁·收尾拦截/, '代码审查门禁应先于实机验证门禁触发');
 
     // 9. 低配额收尾态下直接放行不强拉续跑
     env.setQuota({ fiveHourPct: 2.0, weeklyPct: 80, now });
@@ -1405,10 +1409,10 @@ test('Stop 实机验证门禁回归：Tooltip 仅构建+Temp部署拦截、send_
     }, { ...env, now });
     assert.equal(stopReuseBrowser.decision, 'continue', 'send_message 复用已登记的 browser 子代理也只能证明投递成功');
 
-    // 3. Swarm 模式感知：关闭审改门禁以直测实机门禁，主协调者仅写 plan.json，业务 worker 写源码但未实机验证 -> 必须拦截；
+    // 3. Swarm 模式感知：关闭日常审查门禁以直测实机门禁，主协调者仅写 plan.json，业务 worker 写源码但未实机验证 -> 必须拦截；
     //    实机验证晚于 worker 最后写入时间戳（即使 worker 稍后才 kill）-> 直接放行；纯调研 Swarm -> 放行
     const settingsNoReview = cloneDefaults();
-    settingsNoReview.modules.quotaGuard.swarmWorkflow.autoReviewLoopEnabled = false;
+    settingsNoReview.modules.quotaGuard.dailyReview.stopGateEnabled = false;
 
     const convSwarmLeak = 'c-live-swarm-worker-writes';
     env.addChild('w-be-1', 'be-impl', convSwarmLeak, 1, 'CASCADE_RUN_STATUS_IDLE');

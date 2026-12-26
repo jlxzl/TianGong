@@ -166,7 +166,6 @@ const GUARD_SIGNAL_LABELS: Record<string, string> = {
   command: '显式指令',
   intent: '意图识别',
   file_trail: '文件轨迹',
-  swarm_blueprint: 'Swarm 蓝图',
   compaction: '压缩恢复'
 };
 

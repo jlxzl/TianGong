@@ -18,30 +18,18 @@ import { redactCredentialsDeep } from '../../core/privacy-redact.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, posix, relative, resolve } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isReviewWorkerName, READ_ONLY_OR_SANDBOX_SUBAGENTS, readQuotaSamples } from '../../core/antigravity-db.mjs';
+import { READ_ONLY_OR_SANDBOX_SUBAGENTS, readQuotaSamples } from '../../core/antigravity-db.mjs';
 import { detectCodegraphWorkspace, formatCodegraphInjectMessage } from '../../core/codegraph-detect.mjs';
+import { countTranscriptCompactions } from '../../core/compaction-tracker.mjs';
+import { appendEvent } from '../../core/events.mjs';
 import { appendPendingSignal } from '../../core/friction-log.mjs';
 import { formatHostSubagentModelArg, isThirdPartyModel } from '../../core/models.mjs';
-import { workspaceHash } from '../../core/workspace-key.mjs';
-import {
-  BLUEPRINT_STAGES,
-  computeBlueprintHash,
-  getActiveBlueprintPhase,
-  getActiveBlueprintPhases,
-  getBlueprintDispatchWindow,
-  getBlueprintBinding,
-  readBlueprint,
-  resolveWorkspaceHintFromPayload
-} from '../../core/blueprint.mjs';
-import { isV2Blueprint } from '../../core/blueprint-graph.mjs';
 import { getStateKey, markStateKey } from '../../core/state.mjs';
-import { countTranscriptCompactions } from '../../core/session-health.mjs';
+import { formatTaskBoardCompactionMessage, readWorkspaceTaskBoard } from '../../core/task-board.mjs';
+import { workspaceHash } from '../../core/workspace-key.mjs';
 import { extractUserRequestPlainText, hasUserDirective } from './escape-hatch.mjs';
-import { liveSchedule } from '../../core/engineering-runtime.mjs';
-import { observeEngineeringMetrics } from '../../core/engineering-metrics.mjs';
-import { buildSwarmPlaybookAnchor } from './blueprint-guard.mjs';
 import {
   extractAppliedEditPathsFromGeneric,
   extractPathsFromTruncatedEdits,
@@ -65,7 +53,8 @@ import {
   hasEscapeHatch,
   isConversationInWindDown,
   isFrontendUiPath,
-  isSculta3dPath
+  isSculta3dPath,
+  resolveWorkspaceHintFromPayload
 } from './helpers.mjs';
 
 const NO_DELEGATION = /(?:单会话|单人完成|(?:禁(?:止)?|不要|不许|不得|不|别|勿|无需)\s*(?:派工|派人|分工|委派|开蜂群|(?:使用|用|开|启用|调用)?(?:子代理|子会话|蜂群|\s*\/swarm\b))|\b(?:no\s+(?:delegation|subagents?|swarm)|single[- ]session|do not delegate)\b)/i;
@@ -797,55 +786,6 @@ function isLowQuotaProtectedForUiCraft(conversationId, ctx, lastUserInput, quota
   }
 }
 
-// 必须先有本地绑定，再定点读取计划。普通空闲会话不探测或迁移工作区文件。
-function matchesWorkspace(binding, payload) {
-  if (!binding?.workspaceRoot) return false;
-  const paths = Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [];
-  const roots = paths.filter(p => typeof p === 'string' && p.trim());
-  if (payload.workspaceRoot) roots.push(payload.workspaceRoot);
-  if (!roots.length && payload.cwd) roots.push(payload.cwd);
-  return !roots.length || roots.some(p => relative(binding.workspaceRoot, p) === '');
-}
-
-function ownsPlan(plan, binding, rootId) {
-  return plan && (!plan.activeConversationId || plan.activeConversationId === rootId) &&
-    (!plan.workspaceRoot || relative(binding.workspaceRoot, plan.workspaceRoot) === '');
-}
-
-/** 注入和日常审查共用同一份归属判定；待确认、暂停可提示，不代表接管。 */
-export function resolveBoundActiveBlueprint(rootId, payload, ctx) {
-  try {
-    const binding = getBlueprintBinding(rootId, ctx);
-    if (!matchesWorkspace(binding, payload)) return null;
-    const bp = readBlueprint(binding.blueprintPath);
-    if (!ownsPlan(bp, binding, rootId) || !['ready', 'executing', 'needs_confirmation'].includes(bp.status)) return null;
-    if (bp.orchestration && bp.activeConversationId !== rootId) return null;
-    return bp;
-  } catch {
-    return null;
-  }
-}
-
-function collectBlueprintFrontendScopes(bp) {
-  const scopes = [];
-  if (!bp || !Array.isArray(bp.phases)) return scopes;
-  for (const phase of bp.phases) {
-    const waves = phase?.stages?.build?.waves;
-    if (!Array.isArray(waves)) continue;
-    for (const wave of waves) {
-      const slices = wave?.slices;
-      if (!Array.isArray(slices)) continue;
-      for (const slice of slices) {
-        if (!Array.isArray(slice?.writeScopes)) continue;
-        for (const s of slice.writeScopes) {
-          if (isFrontendUiPath(s)) scopes.push(s);
-        }
-      }
-    }
-  }
-  return scopes;
-}
-
 function buildUiCraftInjectText({
   skillPath,
   preset,
@@ -983,138 +923,29 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
     }
     return cachedLowQuotaUiExempt;
   };
-  let uiInjectedByChannelA = false;
-
-  // 通道 A：只有主会话可以显式启动。成员（含 Swarm worker 与可写业务 subagent）按宿主给出的根会话找计划，不执行派工文本里的指令。
+  // 通道 A：显式触发 /swarm 或活跃 Swarm 顶层主会话时按需注入实时模型配置表（普通单会话与子成员零打扰）
   const selfAgentLower = String(hierarchy?.self?.agentName || '').trim().toLowerCase();
-  const isReadonlySubagentReview = Boolean(
-    isChild && selfKind === 'subagent' && (
-      /^\[readonly\]\s*\r?\nTG-TASK (?:review|final|visual|verify)\b/i.test(lastUserInput.trim()) ||
-      isReviewWorkerName(hierarchy?.self?.agentName || '') ||
-      /^(?:reviewer|final|visual|audit|recheck|verify|(?:light|l2)[-_]?review(?:er)?)(?:[-_]?\d+)?$/i.test(String(hierarchy?.self?.agentName || '').trim())
-    )
-  );
-  const isWritableBusinessSubagent = Boolean(
-    isChild && selfKind === 'subagent' && !READ_ONLY_OR_SANDBOX_SUBAGENTS.has(selfAgentLower) && !isReadonlySubagentReview
-  );
-  const eligibleForSwarmTable = !isMonitor && !isNarrator && (!isChild || selfKind === 'swarm_worker' || isWritableBusinessSubagent);
-  let activeEngineeringBpForRoot = null;
-  if (eligibleForSwarmTable) {
-    const rootId = isChild ? hierarchy.self.rootConversationId : conversationId;
-    const triggeredByCommand = !isChild && hasSwarmSlashCommand(lastUserInput);
-    const stateKey = `${conversationId}::onDemandSwarmRoleTable`;
-    const prev = getStateKey(stateKey, { dataDir, now });
-    let activeBp = resolveBoundActiveBlueprint(rootId, payload, ctx);
-    if (!isChild && activeBp && activeBp.kind === 'engineering' && ['ready', 'executing'].includes(activeBp.status)) {
-      activeEngineeringBpForRoot = activeBp;
-    }
-    const isSubagentOrchestrated = Boolean(activeBp && ['subagent', 'hybrid'].includes(activeBp.orchestration));
-    const shouldInject = isChild
-      ? Boolean(activeBp && (selfKind === 'swarm_worker' ? treeHasActiveSwarm : (isWritableBusinessSubagent && isSubagentOrchestrated)))
-      : Boolean(triggeredByCommand || treeHasActiveSwarm || activeBp);
+  if (!isChild) {
+    const triggeredByCommand = hasSwarmSlashCommand(lastUserInput);
+    const shouldInject = Boolean(triggeredByCommand || treeHasActiveSwarm);
     if (shouldInject) {
-      const tableText = formatSwarmRoleTableText(settings, { orchestration: activeBp?.orchestration || '' });
-      const isV2 = Boolean(activeBp && isV2Blueprint(activeBp));
-      const liveCtx = { ...ctx, conversationId, quotaSnapshot, parentConversationId: payload.parentConversationId,
-        safetyBlocked: /^\/(?:pause|handoff)(?:\s|$)/i.test(lastUserInput.trim()),
-        rootConversationId: payload.rootConversationId };
-      let schedule = !isChild && activeBp && isV2 ? liveSchedule(activeBp, liveCtx, { observe: true }) : null;
-      if (schedule?.refresh) {
-        activeBp = resolveBoundActiveBlueprint(rootId, payload, ctx);
-        if (!activeBp || !isV2Blueprint(activeBp)) return null;
-        schedule = liveSchedule(activeBp, liveCtx);
-      }
-      const phase = getActiveBlueprintPhase(activeBp);
-      const activePhases = activeBp ? getActiveBlueprintPhases(activeBp) : [];
-      if (schedule?.report && !ctx.dryRun) observeEngineeringMetrics(activeBp, schedule, ctx);
-      if (schedule?.recovery?.lines.length) {
-        injectSteps.push({ systemMessage: { systemMessage: ['【工程异常对账】', ...schedule.recovery.lines].join('\n') } });
-      }
-      const configKey = hashText(JSON.stringify([rootId, tableText, qg.swarmWorkflow, activeBp?.id,
-        activeBp?.approvalHash, activeBp?.runtime?.generation, activeBp?.status, activeBp?.paused]));
-      const role = isChild ? `工程成员 ${hierarchy.self.agentName || ''}（仅按分工执行，不接管主会话）` : '主规划者';
-      // 不使用 updatedAt、活跃人数等易变噪声。子成员仅按本会话归属与代际去重，不注入全图与完整角色表。
-      const fingerprint = isChild
-        ? hashText(JSON.stringify([
-            rootId,
-            role,
-            activeBp && [activeBp.workspaceRoot, activeBp.id, activeBp.paused, activeBp.status, activeBp.runtime?.generation || 1]
-          ]))
-        : hashText(JSON.stringify([
-            rootId, role, tableText, qg.swarmWorkflow,
-            activeBp && [
-              activeBp.workspaceRoot,
-              activeBp.id,
-              computeBlueprintHash(activeBp),
-              activeBp.paused,
-              activeBp.status,
-              activeBp.runtime?.cycle?.state || 'running',
-              isV2 ? (activeBp.runtime?.generation || 1) : 1,
-              isV2 ? Boolean(activeBp.runtime?.coordinatorWriteLocked) : false,
-              isV2
-                ? activePhases.map(p => [p.id, p.status, BLUEPRINT_STAGES.map(k => p.stages[k]?.status)])
-                : [phase?.id, phase?.status, BLUEPRINT_STAGES.map(key => phase?.stages[key]?.status)],
-              isV2
-                ? [schedule.ready.map(s => s.id), schedule.inProgress.map(s => s.id), schedule.inReview.map(s => [s.id, s.evidence?.outputDigest, s.evidence?.invalidated]), schedule.blocked.map(b => [b.id, b.blockedBy.map(x => [x.kind, x.nextTrigger])]),
-                  schedule.batch?.map(s => s.id), schedule.report?.lines, schedule.policy?.budget?.level,
-                  schedule.recovery?.items.map(item => [item.sliceId,item.kind])]
-                : getBlueprintDispatchWindow(activeBp).map(s => s.id)
-            ]
-          ]));
+      const stateKey = `${conversationId}::onDemandSwarmRoleTable`;
+      const prev = getStateKey(stateKey, { dataDir, now });
+      const tableText = formatSwarmRoleTableText(settings);
+      const fingerprint = hashText(tableText);
       const compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
       const compactedSinceLastInject = Boolean(prev) && compactionCount > Number(prev.compactionCount || 0);
       if (!prev || prev.fingerprint !== fingerprint || compactedSinceLastInject) {
-        const playbookAnchor = buildSwarmPlaybookAnchor(payload, ctx, activeBp, {
-          isChild,
-          agentName: hierarchy?.self?.agentName || '', schedule
-        });
-        const roleLine = `- 当前角色：${role}`;
-        let uiHintLine = '';
-        if (
-          !isChild &&
-          qg?.uiCraft?.enabled !== false &&
-          qg?.uiCraft?.autoInjectEnabled !== false &&
-          !hasEscapeHatch(lastUserInput, '#skip-ui-craft')
-        ) {
-          const uiScopes = collectBlueprintFrontendScopes(activeBp);
-          if (uiScopes.length > 0 && !isLowQuotaUiExempt()) {
-            const uiCraftPath = resolveUiCraftSkillPath();
-            const preset = detectUiCraftPreset({
-              workspaceRoots: collectWorkspaceRoots(payload),
-              lastUserInput,
-              matchedUiPaths: uiScopes
-            });
-            uiHintLine = `\n- 前端切片工艺规范（UI Craft，按需 read_file，推荐 Preset：${preset}）：${uiCraftPath}`;
-            uiInjectedByChannelA = true;
-            const uiKey = `${conversationId}::onDemandUiCraft`;
-            markStateKey(uiKey, { preset, signal: 'swarm_blueprint', compactionCount, injectedAt: now }, { dataDir, now });
-          }
-        }
-        const engineeringGuardHint = !isChild && activeBp && activeBp.kind === 'engineering'
-          ? '\n- 工程护栏事前提醒：返修 `--repair-kind build` 须存在本轮真实构建/测试失败回执（独立审查 FAIL 后不得改传 build 绕过熔断）；`git commit` 默认运行前置仓库卫生硬拦截（误报单次附 `#skip-hygiene`）；`[delegate]` 在途期间同样禁并发 `run_workflow`。'
-          : '';
-        const deltaOnly = schedule?.report && !compactedSinceLastInject && prev?.configKey === configKey;
-        const combinedText = deltaOnly ? ['【工程调度变化】', ...schedule.report.lines,
-          ...(schedule.reading?.selected.length ? ['当前资料：' + schedule.reading.selected.join('、')] : []),
-          '按最新候选补齐允许的并行任务，待审先核证；占用、暂停和配额限制优先。'].join('\n') : isChild
-          ? playbookAnchor
-          : [tableText, roleLine, '', playbookAnchor + uiHintLine + engineeringGuardHint,
-              ...(schedule?.experience?.length ? ['【同项目历史，非授权】', ...schedule.experience] : [])].join('\n');
-        markStateKey(stateKey, { fingerprint, compactionCount, configKey }, { dataDir, now });
+        markStateKey(stateKey, { fingerprint, compactionCount }, { dataDir, now });
         const prefixNotice = compactedSinceLastInject
-          ? `【天工压缩后锚点重注】检测到本会话已触发第 ${compactionCount} 次上下文压缩，重新注入${isChild ? '工程成员执行边界' : '编排配表、施工手册与蓝图路径'}：\n`
+          ? `【天工压缩后锚点重注】检测到本会话已触发第 ${compactionCount} 次上下文压缩，重新注入多成员模型分层配置表：\n`
           : '';
         injectSteps.push({
           systemMessage: {
-            systemMessage: `${prefixNotice}${combinedText}`
+            systemMessage: `${prefixNotice}${tableText}`
           }
         });
-        const swarmSignal = compactedSinceLastInject
-          ? 'compaction'
-          : (prev
-              ? 'config_update'
-              : (triggeredByCommand ? 'command' : (treeHasActiveSwarm ? 'active_swarm' : 'blueprint')));
-        emitInjectSignal('swarm_playbook', swarmSignal);
+        emitInjectSignal('swarm_role_table', compactedSinceLastInject ? 'compaction' : (triggeredByCommand ? 'command' : 'active_swarm'));
       }
     }
   }
@@ -1208,7 +1039,6 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
 
     const uc = qg?.uiCraft;
     if (
-      !uiInjectedByChannelA &&
       uc?.enabled !== false &&
       uc?.autoInjectEnabled !== false &&
       !hasEscapeHatch(lastUserInput, '#skip-ui-craft')
@@ -1446,7 +1276,6 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   if (
     !isChild &&
     !treeHasActiveSwarm &&
-    !activeEngineeringBpForRoot &&
     Number.isFinite(invNumForG) &&
     invNumForG >= 1 &&
     !hasEscapeHatch(lastUserInput, '#skip-research-remind') &&
@@ -1490,6 +1319,45 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
           }
         });
         emitInjectSignal('research_isolation', 'high_read_trail');
+      }
+    }
+  }
+
+  // 通道 H：轻量任务看板压缩后自动重注（正常轮次零开销；仅顶层主会话触发原生上下文压缩后自动恢复 .tiangong/task-board.md）
+  if (!isChild && !hasEscapeHatch(lastUserInput, '#skip-plan')) {
+    const compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
+    if (compactionCount > 0) {
+      const tbKey = `${conversationId}::onDemandTaskBoard`;
+      const prevTb = getStateKey(tbKey, { dataDir, now });
+      if (!prevTb || compactionCount > Number(prevTb.compactionCount || 0)) {
+        const wsHint = resolveWorkspaceHintFromPayload(payload);
+        const board = wsHint ? readWorkspaceTaskBoard(wsHint, { includeExecutionFallback: true }) : null;
+        if (board) {
+          const msg = formatTaskBoardCompactionMessage(board, compactionCount);
+          if (msg) {
+            markStateKey(tbKey, {
+              compactionCount,
+              contentHash: board.contentHash,
+              relPath: board.relPath,
+              injectedAt: now
+            }, { dataDir, now });
+            injectSteps.push({
+              systemMessage: {
+                systemMessage: msg
+              }
+            });
+            appendEvent({
+              ts: now,
+              event: 'PreInvocation',
+              rule: 'task_board_compaction_inject',
+              action: 'inject',
+              conversationId,
+              target: `${board.relPath} (compaction #${compactionCount})`,
+              reason: `第 ${compactionCount} 次原生压缩后已自动重注任务看板锚点`
+            }, { dataDir });
+            emitInjectSignal('task_board', 'compaction');
+          }
+        }
       }
     }
   }

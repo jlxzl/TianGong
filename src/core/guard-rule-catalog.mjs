@@ -4,7 +4,7 @@
  * 设计铁律：
  * - 100% 纯 JavaScript，零 `node:*` 导入（供 esbuild 以 browser 平台直接打包进 src/ui/app.ts）
  * - 零第三方依赖、零 emoji、严禁 DOM 危险写入原语
- * - 统一登记所有 Hook（PreToolUse / Stop / PreInvocation）、Sidecar 与蓝图 CLI 规则的中文标签、
+ * - 统一登记所有 Hook（PreToolUse / Stop / PreInvocation）与 Sidecar 规则的中文标签、
  *   阻断属性及事前模型可见载体核对锚点（绝不将事后打回文案本身充当 toldIn）
  */
 
@@ -46,7 +46,7 @@ const RAW_GUARD_RULES = [
     blocking: true,
     toldIn: ['rules/AGENTS.md'],
     toldAnchors: [
-      '严禁擅自将主规划者、任何工程师或 `run_workflow` 工作流切往 Claude / GPT 等第三方池（`#allow-3p` 除外）'
+      '严禁擅自将主会话、任何子代理/worker 或 `run_workflow` 工作流切往 Claude / GPT 等第三方池（`#allow-3p` 除外）'
     ]
   },
   {
@@ -56,7 +56,7 @@ const RAW_GUARD_RULES = [
     blocking: true,
     toldIn: ['rules/AGENTS.md'],
     toldAnchors: [
-      '严禁擅自将主规划者、任何工程师或 `run_workflow` 工作流切往 Claude / GPT 等第三方池（`#allow-3p` 除外）'
+      '严禁擅自将主会话、任何子代理/worker 或 `run_workflow` 工作流切往 Claude / GPT 等第三方池（`#allow-3p` 除外）'
     ]
   },
   {
@@ -66,7 +66,7 @@ const RAW_GUARD_RULES = [
     blocking: true,
     toldIn: ['rules/AGENTS.md'],
     toldAnchors: [
-      '严禁擅自将主规划者、任何工程师或 `run_workflow` 工作流切往 Claude / GPT 等第三方池（`#allow-3p` 除外）'
+      '严禁擅自将主会话、任何子代理/worker 或 `run_workflow` 工作流切往 Claude / GPT 等第三方池（`#allow-3p` 除外）'
     ]
   },
   {
@@ -76,7 +76,7 @@ const RAW_GUARD_RULES = [
     blocking: true,
     toldIn: ['rules/AGENTS.md'],
     toldAnchors: [
-      '严禁擅自将主规划者、任何工程师或 `run_workflow` 工作流切往 Claude / GPT 等第三方池（`#allow-3p` 除外）'
+      '严禁擅自将主会话、任何子代理/worker 或 `run_workflow` 工作流切往 Claude / GPT 等第三方池（`#allow-3p` 除外）'
     ]
   },
   {
@@ -101,9 +101,9 @@ const RAW_GUARD_RULES = [
     label: '锁定 monitor 模型',
     surface: 'PreToolUse',
     blocking: true,
-    toldIn: ['skills/swarm-playbook/SKILL.md', 'src/modules/quota-guard/helpers.mjs'],
+    toldIn: ['rules/AGENTS.md', 'src/modules/quota-guard/helpers.mjs'],
     toldAnchors: [
-      '仅在多路并行实施波次按需单派（`[readonly]` + 锁定轻量模型）',
+      '`monitor` / `narrator` 结项发 `[done]` 休眠（锁定轻量模型）',
       'monitor: ${r.monitor}'
     ]
   },
@@ -120,10 +120,9 @@ const RAW_GUARD_RULES = [
     label: '强制显式声明模型',
     surface: 'PreToolUse',
     blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
+    toldIn: ['rules/AGENTS.md'],
     toldAnchors: [
-      '按任务复杂度、契约确定性与客观验收入口匹配实时配置表中的 L1 / L2 模型档位',
-      '按批准结果和实时角色配表显式传模型；用户指定 L1/L2 则保留，绝不把 `auto` 当作模型名'
+      '`/swarm` 下显式声明 worker 模型'
     ]
   },
   {
@@ -148,7 +147,7 @@ const RAW_GUARD_RULES = [
     surface: 'PreToolUse',
     blocking: false,
     toldIn: ['rules/AGENTS.md'],
-    toldAnchors: ['串行单在途委派（免建图、自动路由 L2、在途期间主会话暂禁写）']
+    toldAnchors: ['自动路由 L2 承接']
   },
   {
     id: 'enforce_workflow_model',
@@ -313,19 +312,8 @@ const RAW_GUARD_RULES = [
   },
 
   // =========================================================================
-  // 3. 审查、仓库卫生与实机流程验证门禁（PreToolUse / Stop）
+  // 3. 审查、任务看板、仓库卫生与实机流程验证门禁（PreToolUse / Stop / PreInvocation）
   // =========================================================================
-  {
-    id: 'stop_require_review_loop',
-    label: 'Swarm 未审查防偷懒门禁',
-    surface: 'Stop',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/review/SKILL.md'],
-    toldAnchors: [
-      '写码或获 `grant-repair` 者**禁自签放行**，新独立成员清零 `0 Critical / 0 Major / 0 Minor`',
-      '原则上修复至 `0 Critical / 0 Major / 0 Minor`'
-    ]
-  },
   {
     id: 'daily_review_before_commit',
     label: '提交前独立代码审查门禁',
@@ -333,7 +321,7 @@ const RAW_GUARD_RULES = [
     blocking: true,
     toldIn: ['rules/AGENTS.md', 'skills/review/SKILL.md'],
     toldAnchors: [
-      '单轮实质业务源码达阈值（默认 ≥3 文件或 ≥60 行）时，提交或收尾前按 `skills/review/SKILL.md` 派 1–3 名正交对抗只读子代理（`invoke_subagent`，`research`/`flash`）盲审 diff 与 `docs/review-checklist.md` 或 `.tiangong/review-checklist.md`，逐项核实修复（`#skip-review`）'
+      '提交或收尾前按 `skills/review/SKILL.md` 派 1–3 名正交对抗只读子代理'
     ]
   },
   {
@@ -341,12 +329,12 @@ const RAW_GUARD_RULES = [
     label: '提交前仓库卫生防泄露门禁',
     surface: 'PreToolUse',
     blocking: true,
-    toldIn: ['rules/portable-core.md', 'skills/review/SKILL.md'],
+    toldIn: ['rules/AGENTS.md', 'rules/portable-core.md', 'skills/review/SKILL.md'],
     toldAnchors: [
+      '`git commit` 前默认校验凭据、隐私路径、Bidi 字符与编码规范（单次跳过 `#skip-hygiene`）',
       '事中安全围栏与仓库卫生（单次跳过 `#allow-danger` / `#skip-hygiene`）',
       '覆盖凭据与隐私路径泄露、Bidi 隐藏字符、JSON BOM、`.ps1` 中文缺 BOM、规则体积、过期模型 ID 与文档死链'
-    ],
-    missingToldGap: 'Antigravity 主常驻规则 rules/AGENTS.md 未事前说明 git commit 前置仓库卫生硬拦截门禁及 #skip-hygiene 逃生口（当前仅写在 rules/portable-core.md，skills/review/SKILL.md 仅列为可选扫描）'
+    ]
   },
   {
     id: 'stop_require_daily_review',
@@ -355,7 +343,7 @@ const RAW_GUARD_RULES = [
     blocking: true,
     toldIn: ['rules/AGENTS.md', 'skills/review/SKILL.md'],
     toldAnchors: [
-      '单轮实质业务源码达阈值（默认 ≥3 文件或 ≥60 行）时，提交或收尾前按 `skills/review/SKILL.md` 派 1–3 名正交对抗只读子代理（`invoke_subagent`，`research`/`flash`）盲审 diff 与 `docs/review-checklist.md` 或 `.tiangong/review-checklist.md`，逐项核实修复（`#skip-review`）'
+      '提交或收尾前按 `skills/review/SKILL.md` 派 1–3 名正交对抗只读子代理'
     ]
   },
   {
@@ -369,74 +357,21 @@ const RAW_GUARD_RULES = [
       '构测或只读巡检 ≠ 实机生效'
     ]
   },
-
-  // =========================================================================
-  // 4. 工程蓝图、主规划写锁、胶水委派与看门狗休眠（PreToolUse / Stop / PreInvocation）
-  // =========================================================================
   {
-    id: 'require_swarm_blueprint',
-    label: '工程蓝图前置与全图依赖门禁',
-    surface: 'PreToolUse',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: [
-      '工程蜂群或可写子代理首次派工前（含无斜杠任务，`#skip-plan` 除外）主动读 `skills/swarm-playbook/SKILL.md`',
-      '用 `dist/blueprint-cli.mjs` 体检并绑定 `.tiangong/swarm-blueprint.json`'
-    ]
+    id: 'task_board_compaction_inject',
+    label: '压缩后任务看板锚点重注',
+    surface: 'PreInvocation',
+    blocking: false,
+    toldIn: ['rules/AGENTS.md'],
+    toldAnchors: ['天工会在每次原生压缩后自动重注 `.tiangong/task-board.md` 锚点防止丢进度']
   },
   {
-    id: 'coordinator_write_lock',
-    label: '主规划者代码写锁',
-    surface: 'PreToolUse',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: [
-      '进入多人可写工程编排后，主规划者专司架构、依赖、调度、裁决、核验与交付，**严禁直改业务代码、测试、迁移脚本或补丁**'
-    ]
-  },
-  {
-    id: 'workflow_blueprint_write_lock',
-    label: '工作流蓝图主规划写锁拦截',
-    surface: 'PreToolUse',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: [
-      '含禁止借 `run_workflow` 绕过，仅剩 1 处缺陷、暂停或自动换脑后仍锁定，直至工程收口或放弃',
-      '亦严禁调用 `run_workflow` 绕过切片原子预占与写锁'
-    ]
-  },
-  {
-    id: 'block_blueprint_wave0_unfrozen',
-    label: '契约基线未冻结拦截',
-    surface: 'PreToolUse',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: [
-      '共享契约与多模块直引文件由 `freeze` 切片冻结并出版本摘要',
-      '只要前置依赖、共享契约、范围互斥与资源满足，允许跨阶段、跨波次并行派发，不等无关慢线；同时严禁绕过真实依赖抢跑'
-    ]
-  },
-  {
-    id: 'block_blueprint_scope_conflict',
-    label: '写范围与资源冲突拦截',
-    surface: 'PreToolUse',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: [
-      '就绪切片按依赖与资源锁原子预占',
-      '同阶段内每个文件由唯一切片独占'
-    ]
-  },
-  {
-    id: 'stop_blueprint_incomplete',
-    label: '蓝图多阶段闭环兜底',
+    id: 'stop_task_board_unchecked',
+    label: '任务看板未勾选温和提醒',
     surface: 'Stop',
     blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: [
-      '退场换脑不等于交付',
-      '多人工程须按批准定义取证，禁靠改模式、手填状态或跳提醒解写锁'
-    ]
+    toldIn: ['rules/AGENTS.md'],
+    toldAnchors: ['收尾时若看板仍有未勾选 `- [ ]` 项将温和提醒一次（单次跳过 `#skip-plan`）']
   },
   {
     id: 'swarm_plan_drift_remind',
@@ -454,237 +389,9 @@ const RAW_GUARD_RULES = [
     toldIn: ['rules/AGENTS.md'],
     toldAnchors: ['模型分层与开关状态以按需注入的「天工实时配置表」为准']
   },
-  {
-    id: 'single_session_delegate_allow',
-    label: '单会话胶水委派放行',
-    surface: 'PreToolUse',
-    blocking: false,
-    toldIn: ['rules/AGENTS.md'],
-    toldAnchors: ['串行单在途委派（免建图、自动路由 L2、在途期间主会话暂禁写）']
-  },
-  {
-    id: 'single_session_delegate_guard',
-    label: '单会话胶水委派串行拦截',
-    surface: 'PreToolUse',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md'],
-    toldAnchors: [
-      '串行单在途委派（免建图、自动路由 L2、在途期间主会话暂禁写）'
-    ]
-  },
-  {
-    id: 'delegate_inflight_write_guard',
-    label: '胶水子代理在途主会话写锁拦截',
-    surface: 'PreToolUse',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md'],
-    toldAnchors: ['在途期间主会话暂禁写']
-  },
-  {
-    id: 'workflow_delegate_inflight_guard',
-    label: '胶水子代理在途工作流冲突拦截',
-    surface: 'PreToolUse',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md'],
-    toldAnchors: ['在途期间主会话暂禁写'],
-    missingToldGap: 'rules/AGENTS.md 仅写明单会话 [delegate] 委派「在途期间主会话暂禁写」，未明确告知在途期间同样禁止并发调用 run_workflow'
-  },
-  {
-    id: 'monitor_paused_notice',
-    label: '看门狗暂停静默提示',
-    surface: 'PreInvocation',
-    blocking: false,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: ['临时暂停用 `/pause` + `/resume`（挂起换脑、保写锁、阻看门狗空转）']
-  },
-  {
-    id: 'monitor_inactive_notice',
-    label: '看门狗非活跃休眠提示',
-    surface: 'PreInvocation',
-    blocking: false,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: ['`monitor` / `narrator` 结项发 `[done]` 休眠，非要求不强杀']
-  },
-  {
-    id: 'monitor_paused_schedule_suppress',
-    label: '暂停态看门狗定时轮询拦截',
-    surface: 'PreToolUse',
-    blocking: true,
-    toldIn: [
-      'rules/AGENTS.md',
-      'skills/swarm-playbook/SKILL.md',
-      'src/modules/quota-guard/pre-invocation.mjs',
-      'src/modules/quota-guard/pre-tool-use.mjs'
-    ],
-    toldAnchors: [
-      '临时暂停用 `/pause` + `/resume`（挂起换脑、保写锁、阻看门狗空转）',
-      '暂停期间钩子自动阻断 `monitor` 发 `[stall]` 与调用 `schedule` 续定定时器',
-      '【天工暂停静默提示】',
-      '【天工看门狗暂停守卫】'
-    ]
-  },
-  {
-    id: 'monitor_inactive_schedule_suppress',
-    label: '收口态看门狗定时轮询拦截',
-    surface: 'PreToolUse',
-    blocking: true,
-    toldIn: [
-      'rules/AGENTS.md',
-      'skills/swarm-playbook/SKILL.md',
-      'src/modules/quota-guard/pre-invocation.mjs',
-      'src/modules/quota-guard/pre-tool-use.mjs'
-    ],
-    toldAnchors: [
-      '`monitor` / `narrator` 结项发 `[done]` 休眠，非要求不强杀',
-      '【天工暂停静默提示】',
-      '【天工看门狗暂停守卫】'
-    ]
-  },
-  {
-    id: 'monitor_paused_suppress',
-    label: '暂停态看门狗唤醒拦截',
-    surface: 'PreToolUse',
-    blocking: true,
-    toldIn: [
-      'rules/AGENTS.md',
-      'skills/swarm-playbook/SKILL.md',
-      'src/modules/quota-guard/pre-invocation.mjs',
-      'src/modules/quota-guard/pre-tool-use.mjs'
-    ],
-    toldAnchors: [
-      '临时暂停用 `/pause` + `/resume`（挂起换脑、保写锁、阻看门狗空转）',
-      '暂停期间钩子自动阻断 `monitor` 发 `[stall]` 与调用 `schedule` 续定定时器',
-      '【天工暂停静默提示】',
-      '【天工看门狗暂停守卫】'
-    ]
-  },
-  {
-    id: 'monitor_inactive_suppress',
-    label: '收口态看门狗唤醒拦截',
-    surface: 'PreToolUse',
-    blocking: true,
-    toldIn: [
-      'rules/AGENTS.md',
-      'skills/swarm-playbook/SKILL.md',
-      'src/modules/quota-guard/pre-invocation.mjs',
-      'src/modules/quota-guard/pre-tool-use.mjs'
-    ],
-    toldAnchors: [
-      '`monitor` / `narrator` 结项发 `[done]` 休眠，非要求不强杀',
-      '【天工暂停静默提示】',
-      '【天工看门狗暂停守卫】'
-    ]
-  },
 
   // =========================================================================
-  // 5. 自动换脑与上下文健康（PreInvocation / PreToolUse / Stop / Sidecar）
-  // =========================================================================
-  {
-    id: 'cycle_should_yield',
-    label: '自动换脑退场提醒',
-    surface: 'PreInvocation',
-    blocking: false,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: ['经 `blueprint-cli.mjs yield` 释租退场'],
-    runtimeOnly: {
-      reason: '依据运行态上下文水位、压缩次数或业务成员数触发自动换脑退场提示'
-    }
-  },
-  {
-    id: 'cycle_block_next_phase_in_old_session',
-    label: '老会话越线开下阶段拦截',
-    surface: 'PreToolUse',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: [
-      '经 `blueprint-cli.mjs yield` 释租退场',
-      '原会话释租后禁派工或改交接成果'
-    ],
-    runtimeOnly: {
-      reason: '依据运行态上下文水位与压缩红线，拦截旧会话在阶段切换边界继续开新实施波次'
-    }
-  },
-  {
-    id: 'cycle_stop_require_yield',
-    label: '自动换脑退场防忘兜底',
-    surface: 'Stop',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: ['经 `blueprint-cli.mjs yield` 释租退场'],
-    runtimeOnly: {
-      reason: '依据运行态换脑红线检测旧会话尚有后续阶段却未执行 yield 时触发一次兜底提醒'
-    }
-  },
-  {
-    id: 'session_context_health_remind',
-    label: '会话上下文健康提醒',
-    surface: 'PreInvocation',
-    blocking: false,
-    runtimeOnly: {
-      reason: '运行态监测无蓝图普通会话触达上下文建议线或被动压缩时注入轻提醒'
-    }
-  },
-  {
-    id: 'blueprint_session_cycled',
-    label: 'Sidecar 自动换脑拉起新会话',
-    surface: 'Sidecar',
-    blocking: false,
-    runtimeOnly: {
-      reason: 'Sidecar 核验旧会话彻底空闲后自动拉起全新干净会话并交接租约'
-    }
-  },
-  {
-    id: 'blueprint_cycle_hard_stopped',
-    label: '自动换脑无进展硬停',
-    surface: 'Sidecar',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: ['连续 2 轮零新验收触发硬停交用户拍板'],
-    runtimeOnly: {
-      reason: 'Sidecar 自动换脑连续无新增客观验收成果时触发硬停保护，须用户介入'
-    }
-  },
-  {
-    id: 'blueprint_cycle_paused_low_quota',
-    label: '低配额暂停自动换脑',
-    surface: 'Sidecar',
-    blocking: false,
-    toldIn: ['rules/AGENTS.md'],
-    toldAnchors: ['低配额/崩溃不拉起'],
-    runtimeOnly: {
-      reason: 'Sidecar 检测到低配额保护区时暂停自动换脑拉起新会话'
-    }
-  },
-  {
-    id: 'blueprint_cycle_orphan_spawn',
-    label: '自动换脑孤儿会话待核查',
-    surface: 'Sidecar',
-    blocking: false,
-    runtimeOnly: {
-      reason: 'Sidecar 换脑过程检测到孤儿或重复拉起会话的运行态告警事件'
-    }
-  },
-  {
-    id: 'blueprint_cycle_spawn_unconfirmed',
-    label: '自动换脑建会结果未确认',
-    surface: 'Sidecar',
-    blocking: false,
-    runtimeOnly: {
-      reason: 'Sidecar 调用建会接口后未回查到唯一确认会话的运行态保护事件'
-    }
-  },
-  {
-    id: 'blueprint_cycle_spawn_failed',
-    label: '自动换脑拉起新会话失败',
-    surface: 'Sidecar',
-    blocking: false,
-    runtimeOnly: {
-      reason: 'Sidecar 自动换脑调用宿主建会接口失败的运行态审计事件'
-    }
-  },
-
-  // =========================================================================
-  // 6. 分层测试与回执复用护栏（PreInvocation / PreToolUse）
+  // 4. 分层测试与回执复用护栏（PreInvocation / PreToolUse）
   // =========================================================================
   {
     id: 'test_receipt_sealed',
@@ -742,13 +449,13 @@ const RAW_GUARD_RULES = [
     blocking: true,
     toldIn: ['rules/AGENTS.md', 'skills/test-craft/SKILL.md', 'src/modules/quota-guard/test-craft-guard.mjs'],
     toldAnchors: [
-      '日常改码/返修只跑 T0（<=30 秒，不明用 `test-plan --compact`），阶段关门按受影响域跑 1 次 T1，大数据/压测/迁移等 T2 专项分开',
+      '日常改码/返修只跑 T0（<=30 秒），阶段关门按受影响域跑 1 次 T1，大数据/压测/迁移等 T2 专项分开',
       '【天工分层测试速查】'
     ]
   },
 
   // =========================================================================
-  // 7. 事中安全围栏、静默期与 Sidecar 基础事件
+  // 5. 事中安全围栏、静默期与 Sidecar 基础事件
   // =========================================================================
   {
     id: 'safety_fence_fs',
@@ -756,7 +463,7 @@ const RAW_GUARD_RULES = [
     surface: 'PreToolUse',
     blocking: true,
     toldIn: ['rules/AGENTS.md'],
-    toldAnchors: ['强删文件树、明文读凭据、破坏性 SQL 默认拦截，危险 Git 先确认；确需执行附 `#allow-danger`。'],
+    toldAnchors: ['强删文件树、明文读凭据、破坏性 SQL 默认拦截，危险 Git 先确认'],
     runtimeOnly: {
       reason: '被动事中安全围栏，命中强制删除目录/越界破坏文件树模式时实时阻断'
     }
@@ -767,7 +474,7 @@ const RAW_GUARD_RULES = [
     surface: 'PreToolUse',
     blocking: true,
     toldIn: ['rules/AGENTS.md'],
-    toldAnchors: ['强删文件树、明文读凭据、破坏性 SQL 默认拦截，危险 Git 先确认；确需执行附 `#allow-danger`。'],
+    toldAnchors: ['强删文件树、明文读凭据、破坏性 SQL 默认拦截，危险 Git 先确认'],
     runtimeOnly: {
       reason: '被动事中安全围栏，命中明文读取或外传凭据模式时实时阻断'
     }
@@ -778,7 +485,7 @@ const RAW_GUARD_RULES = [
     surface: 'PreToolUse',
     blocking: true,
     toldIn: ['rules/AGENTS.md'],
-    toldAnchors: ['强删文件树、明文读凭据、破坏性 SQL 默认拦截，危险 Git 先确认；确需执行附 `#allow-danger`。'],
+    toldAnchors: ['强删文件树、明文读凭据、破坏性 SQL 默认拦截，危险 Git 先确认'],
     runtimeOnly: {
       reason: '被动事中安全围栏，命中无条件删库/清表等破坏性 SQL 模式时实时阻断'
     }
@@ -789,7 +496,7 @@ const RAW_GUARD_RULES = [
     surface: 'PreToolUse',
     blocking: true,
     toldIn: ['rules/AGENTS.md'],
-    toldAnchors: ['强删文件树、明文读凭据、破坏性 SQL 默认拦截，危险 Git 先确认；确需执行附 `#allow-danger`。'],
+    toldAnchors: ['强删文件树、明文读凭据、破坏性 SQL 默认拦截，危险 Git 先确认'],
     runtimeOnly: {
       reason: '被动事中安全围栏，命中强推/硬回退/清工作区等危险 Git 命令时要求人工确认或阻断'
     }
@@ -828,127 +535,6 @@ const RAW_GUARD_RULES = [
     blocking: false,
     runtimeOnly: {
       reason: 'Sidecar 空闲静默热更新生命周期审计事件'
-    }
-  },
-
-  // =========================================================================
-  // 8. 蓝图 CLI 核心拒绝码（CLI）
-  // =========================================================================
-  {
-    id: 'REPAIR_CIRCUIT_BREAKER',
-    label: '返修软熔断（需设计收敛）',
-    surface: 'CLI',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: [
-      '遇归属阻塞或熔断（软 3 `--design-reviewed`/硬 5 总 8）交用户拍板',
-      'L1 软熔断（默认审查返修第 3 轮）'
-    ]
-  },
-  {
-    id: 'REPAIR_HARD_STOP',
-    label: '返修硬熔断（须用户拍板）',
-    surface: 'CLI',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: [
-      '遇归属阻塞或熔断（软 3 `--design-reviewed`/硬 5 总 8）交用户拍板',
-      'L2 硬熔断（默认审查返修第 5 轮或含编译累计达 8 轮，不可模型自解）'
-    ]
-  },
-  {
-    id: 'BUILD_FAILURE_EVIDENCE_REQUIRED',
-    label: '编译返修缺少失败回执证据',
-    surface: 'CLI',
-    blocking: true,
-    missingToldGap: 'skills/swarm-playbook/SKILL.md 仅说明可用 --repair-kind build 区分纯编译修复，未事前告知必须存在本轮真实构建/测试失败回执且不得在独立审查 FAIL 之后改传 build 绕过审查熔断'
-  },
-  {
-    id: 'SCOPE_CONFLICT',
-    label: '切片范围或资源互斥冲突',
-    surface: 'CLI',
-    blocking: true,
-    toldIn: ['skills/swarm-playbook/SKILL.md'],
-    toldAnchors: ['同阶段内每个文件由唯一切片独占'],
-    runtimeOnly: {
-      reason: 'CLI 运行态对账校验目标切片与当前在途切片的 writeScopes/inputs/resources 实时互斥冲突'
-    }
-  },
-  {
-    id: 'HANDOVER_UNPROVEN',
-    label: '原写作者交回未核实',
-    surface: 'CLI',
-    blocking: true,
-    toldIn: ['skills/swarm-playbook/SKILL.md'],
-    toldAnchors: ['先收回原写权并通过 `grant-repair` 授予限定在本切片 `writeScopes` 的修复权'],
-    runtimeOnly: {
-      reason: 'CLI 运行态对账核验原写作者空闲交回与局部快照基线失败时拒绝转授写权'
-    }
-  },
-  {
-    id: 'OUT_OF_SCOPE_DIRTY',
-    label: '工作树存在蓝图范围外脏改动',
-    surface: 'CLI',
-    blocking: true,
-    toldIn: ['skills/swarm-playbook/SKILL.md'],
-    toldAnchors: ['无蓝图写范围外未知脏改动'],
-    runtimeOnly: {
-      reason: 'CLI yield 运行态工作树脏改动对账，防止范围外未收口改动带入换脑'
-    }
-  },
-  {
-    id: 'ACTIVE_WORKERS_REMAIN',
-    label: '仍有在途业务成员未退役',
-    surface: 'CLI',
-    blocking: true,
-    toldIn: ['skills/swarm-playbook/SKILL.md'],
-    toldAnchors: ['当全图无 `in_progress` 切片、无在途可写委托/业务成员'],
-    runtimeOnly: {
-      reason: 'CLI yield 运行态宿主在途业务成员对账，防止旧会话仍有活跃成员时释租退场'
-    }
-  },
-  {
-    id: 'STRUCTURAL_BLOCKER',
-    label: '结构性写归属硬阻塞',
-    surface: 'CLI',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: [
-      '遇归属阻塞或熔断（软 3 `--design-reviewed`/硬 5 总 8）交用户拍板',
-      '结构性写归属硬阻塞前置拦截（退出码 `4` / `STRUCTURAL_BLOCKER`）'
-    ]
-  },
-  {
-    id: 'LOW_QUOTA_PAUSED',
-    label: '低配额暂停自动换脑交接',
-    surface: 'CLI',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: ['低配额/崩溃不拉起'],
-    runtimeOnly: {
-      reason: 'CLI yield 运行态检测到低配额保护区时阻止继续自动换脑'
-    }
-  },
-  {
-    id: 'CYCLE_HARD_STOPPED',
-    label: '自动换脑已触发无进展硬停',
-    surface: 'CLI',
-    blocking: true,
-    toldIn: ['rules/AGENTS.md', 'skills/swarm-playbook/SKILL.md'],
-    toldAnchors: ['连续 2 轮零新验收触发硬停交用户拍板'],
-    runtimeOnly: {
-      reason: 'CLI yield 运行态检测到蓝图已处于连续无进展硬停态，需用户拍板恢复'
-    }
-  },
-  {
-    id: 'BLUEPRINT_IN_PROGRESS',
-    label: '仍有在途切片或资源锁未收口',
-    surface: 'CLI',
-    blocking: true,
-    toldIn: ['skills/swarm-playbook/SKILL.md'],
-    toldAnchors: ['当全图无 `in_progress` 切片、无在途可写委托/业务成员'],
-    runtimeOnly: {
-      reason: 'CLI yield 运行态对账检测到仍有 in_progress 切片、未收口租约或活跃资源锁'
     }
   }
 ];

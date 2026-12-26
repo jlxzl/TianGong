@@ -42,7 +42,7 @@ test('GUARD_RULE_CATALOG 结构完备、无重复 ID 且与 RULE_LABELS 1:1 对�
   assert.equal(Object.isFrozen(GUARD_RULE_CATALOG), true);
   assert.equal(Object.isFrozen(RULE_LABELS), true);
   assert.equal(Object.isFrozen(listBlockingGuardRules()), true);
-  assert.ok(GUARD_RULE_CATALOG.length >= 50, `规则数量异常偏低：${GUARD_RULE_CATALOG.length}`);
+  assert.ok(GUARD_RULE_CATALOG.length >= 40, `规则数量异常偏低：${GUARD_RULE_CATALOG.length}`);
 
   const seenIds = new Set();
   const expectedLabels = {};

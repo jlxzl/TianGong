@@ -26,7 +26,7 @@ import { PROJECT_PROFILES } from './evolution-contract.mjs';
 import { requireCredentialFree } from './checked-json.mjs';
 import { assertManagedFile, readManagedRecord, unsafeMemoryPath } from './tiangong-home.mjs';
 
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 export const DEFAULT_SETTINGS = Object.freeze({
   schemaVersion: SCHEMA_VERSION,
@@ -81,14 +81,6 @@ export const DEFAULT_SETTINGS = Object.freeze({
           monitor: 'gemini-4-hydrogen-low'
         }
       },
-      swarmWorkflow: {
-        requireBlueprintGate: true,
-        autoReviewLoopEnabled: true,
-        stopGateRequireReview: true,
-        escalationRetryLimit: 2,
-        planDriftReminderEnabled: true,
-        planDriftMinMissingWorkers: 2
-      },
       liveVerification: {
         enabled: true,
         stopGateEnabled: true
@@ -118,17 +110,6 @@ export const DEFAULT_SETTINGS = Object.freeze({
         maxRuleWarnBytes: 16384,
         maxRuleBlockBytes: 24576,
         maxInterceptsPerBatch: 1
-      },
-      sessionCycle: {
-        enabled: true,
-        ctxThresholdTokens: 300000,
-        finalItemMaxCtxTokens: 380000,
-        preFinalGateCtxTokens: 240000,
-        maxCompactions: 1,
-        maxWorkers: 35,
-        maxCycles: 12,
-        maxStagnantCycles: 2,
-        spawnCooldownSec: 30
       },
       evolution: {
         enabled: true,
@@ -418,13 +399,11 @@ export function sanitizeSettings(raw, opts = {}) {
   if (projected) Object.assign(mr, pickSelection(dqg.modelRouting), qg.nativeRouting);
   if (active && (projected || !raw?.modules?.quotaGuard?.modelRouting?.roles)) Object.assign(mr, active);
   const roles = isPlainObject(mr.roles) ? mr.roles : dqg.modelRouting.roles;
-  const sw = isPlainObject(qg.swarmWorkflow) ? qg.swarmWorkflow : dqg.swarmWorkflow;
   const lv = isPlainObject(qg.liveVerification) ? qg.liveVerification : dqg.liveVerification;
   const dr = isPlainObject(qg.dailyReview) ? qg.dailyReview : dqg.dailyReview;
   const uc = isPlainObject(qg.uiCraft) ? qg.uiCraft : dqg.uiCraft;
   const s3d = isPlainObject(qg.sculta3d) ? qg.sculta3d : dqg.sculta3d;
   const rh = isPlainObject(qg.repoHygiene) ? qg.repoHygiene : dqg.repoHygiene;
-  const sc = isPlainObject(qg.sessionCycle) ? qg.sessionCycle : dqg.sessionCycle;
   const ev = isPlainObject(qg.evolution) ? qg.evolution : dqg.evolution;
   const sf = isPlainObject(qg.safetyFence) ? qg.safetyFence : dqg.safetyFence;
   const tc = isPlainObject(qg.testCraft) ? qg.testCraft : dqg.testCraft;
@@ -453,15 +432,6 @@ export function sanitizeSettings(raw, opts = {}) {
     ? dqg.evolution.memoryRecallMaxChars
     : ev.memoryRecallMaxChars;
 
-  const cycleCtxThreshold = clampNumber(sc.ctxThresholdTokens, dqg.sessionCycle.ctxThresholdTokens, 120000, 450000, true);
-  const cycleFinalCtx = Math.max(
-    cycleCtxThreshold,
-    clampNumber(sc.finalItemMaxCtxTokens, dqg.sessionCycle.finalItemMaxCtxTokens, 150000, 450000, true)
-  );
-  const cyclePreFinalGateCtx = Math.min(
-    cycleCtxThreshold,
-    clampNumber(sc.preFinalGateCtxTokens, dqg.sessionCycle.preFinalGateCtxTokens, 120000, cycleCtxThreshold, true)
-  );
   // v1 时代 defaultOverviewRange 默认为 '7d'，历史保存过的旧配置文件会携带该旧默认值；升至 v2 时自动一次性迁移至 'cycle'
   const rawDefaultOverviewRange = (
     rawSchemaVersion !== null &&
@@ -537,14 +507,6 @@ export function sanitizeSettings(raw, opts = {}) {
             monitor: sanitizeRoleModel(roles.monitor, dqg.modelRouting.roles.monitor, catalogOpts)
           }
         },
-        swarmWorkflow: {
-          requireBlueprintGate: toBool(sw.requireBlueprintGate, dqg.swarmWorkflow.requireBlueprintGate),
-          autoReviewLoopEnabled: toBool(sw.autoReviewLoopEnabled, dqg.swarmWorkflow.autoReviewLoopEnabled),
-          stopGateRequireReview: toBool(sw.stopGateRequireReview, dqg.swarmWorkflow.stopGateRequireReview),
-          escalationRetryLimit: clampNumber(sw.escalationRetryLimit, dqg.swarmWorkflow.escalationRetryLimit, 1, 10, true),
-          planDriftReminderEnabled: toBool(sw.planDriftReminderEnabled, dqg.swarmWorkflow.planDriftReminderEnabled),
-          planDriftMinMissingWorkers: clampNumber(sw.planDriftMinMissingWorkers, dqg.swarmWorkflow.planDriftMinMissingWorkers, 1, 20, true)
-        },
         liveVerification: {
           enabled: toBool(lv.enabled, dqg.liveVerification.enabled),
           stopGateEnabled: toBool(lv.stopGateEnabled, dqg.liveVerification.stopGateEnabled)
@@ -584,17 +546,6 @@ export function sanitizeSettings(raw, opts = {}) {
             maxInterceptsPerBatch: clampNumber(rh.maxInterceptsPerBatch, dqg.repoHygiene.maxInterceptsPerBatch, 1, 5, true)
           };
         })(),
-        sessionCycle: {
-          enabled: toBool(sc.enabled, dqg.sessionCycle.enabled),
-          ctxThresholdTokens: cycleCtxThreshold,
-          finalItemMaxCtxTokens: cycleFinalCtx,
-          preFinalGateCtxTokens: cyclePreFinalGateCtx,
-          maxCompactions: clampNumber(sc.maxCompactions, dqg.sessionCycle.maxCompactions, 1, 5, true),
-          maxWorkers: clampNumber(sc.maxWorkers, dqg.sessionCycle.maxWorkers, 0, 200, true),
-          maxCycles: clampNumber(sc.maxCycles, dqg.sessionCycle.maxCycles, 1, 50, true),
-          maxStagnantCycles: clampNumber(sc.maxStagnantCycles, dqg.sessionCycle.maxStagnantCycles, 1, 10, true),
-          spawnCooldownSec: clampNumber(sc.spawnCooldownSec, dqg.sessionCycle.spawnCooldownSec, 5, 300, true)
-        },
         evolution: {
           enabled: toBool(ev.enabled, dqg.evolution.enabled),
           autoEvolveEnabled: toBool(ev.autoEvolveEnabled, dqg.evolution.autoEvolveEnabled),

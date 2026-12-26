@@ -8,7 +8,6 @@ import { createInboxProposal } from '../src/core/evolution-store.mjs';
 import { applyInboxProposalDecision } from '../src/core/evolution-engine.mjs';
 import { scanDirectorySecrets, redactDirectorySecrets } from '../src/core/secret-scan.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
-import { updateBlueprint } from '../src/core/blueprint.mjs';
 import { createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
 import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
 
@@ -72,20 +71,6 @@ test('共享记忆有无法理解的条目时不在批准其他提案时静默�
   assert.equal(approve(ctx, 'memory_shared').ok, false);
   assert.equal(readFileSync(path, 'utf8'), original);
 });
-
-for (const [name, update, key] of [
-  ['swarm-blueprint.json', updateBlueprint, 'blueprint']
-]) {
-  test(name + ' 锁内拒绝有损 JSON，不能先改写再提示', (t) => {
-    const ctx = setup(t);
-    const file = join(ctx.repo, name);
-    for (const original of ['{"version":1,"serial":9007199254740993}', '{"version":1,"version":2}']) {
-      writeFileSync(file, original);
-      assert.throws(() => update(file, (state) => ({ [key]: state })));
-      assert.equal(readFileSync(file, 'utf8'), original);
-    }
-  });
-}
 
 test('面板导入拒绝有损或含凭据的原始配置，包括会被规范化移除的字段', async (t) => {
   const { dataDir } = setup(t);

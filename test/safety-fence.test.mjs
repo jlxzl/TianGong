@@ -759,3 +759,44 @@ test('终审回归(C1/C2/C3/M1/M2/M3): 盘符根通配符、bash -c选项、rd�
     env.cleanup();
   }
 });
+
+test('v2.0.0 回归: docker/podman exec 本地隔离测试容器与维护库 DROP DATABASE 测试库放行，远端/生产库严格拦截', () => {
+  const env = createTestEnv('tg-sf-docker-');
+  try {
+    const payload = makePayload(env);
+    const ctx = makeCtx(env);
+
+    const safeLocalDockerCmds = [
+      'docker exec PostgreSQL18Test psql -h 127.0.0.1 -p 5433 -U postgres -d fde_dt_test -c "DROP DATABASE IF EXISTS fde_dt_test"',
+      'docker exec -i -e PGPASSWORD=secret PostgreSQL18Test psql -U postgres -d postgres -c "DROP DATABASE IF EXISTS fde_dt_test"',
+      'docker exec PostgreSQL18Test psql -U postgres -d fde_dt_test -c "TRUNCATE TABLE orders"',
+      'podman exec local_pg_dev psql -U postgres -d postgres -c "DROP DATABASE app_dev"'
+    ];
+    for (const cmd of safeLocalDockerCmds) {
+      assert.equal(evaluateSafetyFence(payload, { CommandLine: cmd }, ctx), null, `本地测试容器预期放行: ${cmd}`);
+    }
+
+    const unsafeDockerCmds = [
+      'docker exec PostgreSQL18Test psql -U postgres -d postgres -c "DROP DATABASE prod_db"',
+      'docker exec PostgreSQL18Test psql -U postgres -d postgres -c "DROP TABLE users"',
+      'docker exec ProdPG psql -U postgres -d fde_dt_test -c "DROP DATABASE fde_dt_test"',
+      'docker -H tcp://10.0.0.5:2376 exec PostgreSQL18Test psql -U postgres -d fde_dt_test -c "DROP DATABASE fde_dt_test"',
+      'docker -Htcp://10.0.0.5:2376 exec PostgreSQL18Test psql -U postgres -d fde_dt_test -c "DROP DATABASE fde_dt_test"',
+      'docker --context prod-cluster exec PostgreSQL18Test psql -U postgres -d fde_dt_test -c "DROP DATABASE fde_dt_test"',
+      'DOCKER_HOST=ssh://prod docker exec PostgreSQL18Test psql -U postgres -d postgres -c "DROP DATABASE fde_dt_test"',
+      'DOCKER_CONTEXT=prod docker exec PostgreSQL18Test psql -U postgres -d postgres -c "DROP DATABASE fde_dt_test"',
+      'PODMAN_HOST=ssh://prod podman exec local_pg_dev psql -U postgres -d postgres -c "DROP DATABASE app_dev"',
+      'podman -r exec local_pg_dev psql -U postgres -d postgres -c "DROP DATABASE app_dev"',
+      'docker exec PostgreSQL18Test psql -h db.prod.internal -U postgres -d fde_dt_test -c "DROP DATABASE fde_dt_test"',
+      'psql -h localhost -d postgres -c "DROP DATABASE test_db; DROP DATABASE $PROD_DB"',
+      'psql -h localhost -d postgres -c "DROP DATABASE test_db; DROP DATABASE \\"生产库\\""',
+      'docker exec PostgreSQL18Test psql -U postgres -d postgres -c "DROP DATABASE fde_dt_test; DROP SCHEMA public CASCADE"'
+    ];
+    for (const cmd of unsafeDockerCmds) {
+      const res = evaluateSafetyFence(payload, { CommandLine: cmd }, ctx);
+      assert.equal(res?.decision, 'deny', `非本地或生产库预期严格 deny: ${cmd}`);
+    }
+  } finally {
+    env.cleanup();
+  }
+});

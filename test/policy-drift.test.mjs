@@ -27,7 +27,6 @@ const CORE_ESCAPE_HATCHES = Object.freeze([
   '#skip-ui-craft',
   '#skip-3d',
   '#skip-plan-drift',
-  '#skip-cycle',
   '#skip-hygiene',
   '#skip-codegraph',
   '#skip-research-remind',
@@ -1157,7 +1156,7 @@ test('规则目录契约 A：quota-guard/*.mjs 全部实际发出的阻断型规
   }
 
   assert.ok(
-    discovered.size >= 25,
+    discovered.size >= 18,
     `提取到的阻断型规则数量异常偏低（${discovered.size}），请核查扫描正则是否失效`
   );
   assert.ok(discovered.has('cold_start_model_switch'), '规则目录契约 A 必须识别 pre-invocation 三元表达式中的 cold_start_model_switch');
@@ -1179,7 +1178,7 @@ test('规则目录契约 A：quota-guard/*.mjs 全部实际发出的阻断型规
 
 test('规则目录契约 B：阻断规则事前告知锚点真实存在，非 CLI 非 runtimeOnly 严禁裸奔，CLI 缺口必显式登记', () => {
   const blockingRules = listBlockingGuardRules();
-  assert.ok(blockingRules.length >= 25, `GUARD_RULE_CATALOG 阻断规则数量异常：${blockingRules.length}`);
+  assert.ok(blockingRules.length >= 20, `GUARD_RULE_CATALOG 阻断规则数量异常：${blockingRules.length}`);
   assert.ok(GUARD_RULE_CATALOG.length >= blockingRules.length);
 
   const textCache = new Map();
@@ -1249,8 +1248,7 @@ test('规则目录契约 C：dispatch.mjs 闭包严禁 codegraph-query 与演进
     'src/core/antigravity-db.mjs',
     'src/core/quota-store.mjs',
     'src/core/secret-scan.mjs',
-    'src/core/backup-integrity.mjs',
-    'src/core/engineering-metrics.mjs'
+    'src/core/backup-integrity.mjs'
   ]);
   const forbiddenModuleRe = /(?:^|\/)(?:codegraph-query|evolution-db|evolution-db-location|evolution-store|evolution-engine|friction-collector|repo-memory-sync|external-sources)(?:\.mjs|\/|$)/i;
 
@@ -1320,10 +1318,9 @@ test('规则目录契约 C：dispatch.mjs 闭包严禁 codegraph-query 与演进
   const guardRels = readdirSync(guardDir).filter((name) => name.endsWith('.mjs')).map((name) => `src/modules/quota-guard/${name}`);
   const fusionNonQueryRels = [
     'src/core/guard-rule-catalog.mjs',
-    'src/core/repair-convergence.mjs',
     'src/core/test-receipts.mjs',
-    'src/core/engineering-review.mjs',
-    'src/core/blueprint-evidence.mjs'
+    'src/core/task-board.mjs',
+    'src/core/workspace-snapshot.mjs'
   ];
   for (const relPath of [...guardRels, ...fusionNonQueryRels]) {
     const absPath = join(REPO_ROOT, ...relPath.split('/'));

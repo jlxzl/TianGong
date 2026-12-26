@@ -107,8 +107,8 @@ test.after(() => {
 });
 
 test('settings v5: 默认值完整冻结且 v4 -> v5 平滑补齐新字段', () => {
-  assert.equal(SCHEMA_VERSION, 7);
-  assert.equal(DEFAULT_SETTINGS.schemaVersion, 7);
+  assert.equal(SCHEMA_VERSION, 8);
+  assert.equal(DEFAULT_SETTINGS.schemaVersion, 8);
 
   const cp = DEFAULT_SETTINGS.modules.quotaGuard.cacheProtection;
   assert.equal(cp.coldStartModelSwitchAction, 'terminate');
@@ -165,7 +165,7 @@ test('settings v5: 默认值完整冻结且 v4 -> v5 平滑补齐新字段', () 
   writeFileSync(join(dir, 'settings.json'), JSON.stringify(v4Doc, null, 2) + '\n', 'utf8');
 
   const loaded = loadSettings({ dataDir: dir });
-  assert.equal(loaded.schemaVersion, 7);
+  assert.equal(loaded.schemaVersion, 8);
   assert.equal(loaded.modules.quotaGuard.cacheProtection.coldStartIdleMinutes, 45);
   assert.equal(loaded.modules.quotaGuard.cacheProtection.largeCtxSwitchAction, 'force_ask');
   assert.equal(loaded.modules.quotaGuard.cacheProtection.coldStartModelSwitchAction, 'terminate');
@@ -189,7 +189,7 @@ test('settings v5: 默认值完整冻结且 v4 -> v5 平滑补齐新字段', () 
     }
   }, { dataDir: dir });
 
-  assert.equal(saved.schemaVersion, 7);
+  assert.equal(saved.schemaVersion, 8);
   assert.equal(saved.modules.quotaGuard.cacheProtection.coldStartModelSwitchAction, 'warn');
   assert.equal(saved.modules.quotaGuard.cacheProtection.coldStartIdleAction, 'off');
   assert.equal(saved.modules.quotaGuard.evolution.memoryRecallMaxChars, 420);
@@ -339,8 +339,8 @@ test('settings v5: 非法枚举回退默认、越界数值钳位、非数字回�
 });
 
 test('settings v6: 默认值、v5 -> v6 平滑迁移 insights.search、非法布尔回退与持久化保持', () => {
-  assert.equal(SCHEMA_VERSION, 7);
-  assert.equal(DEFAULT_SETTINGS.schemaVersion, 7);
+  assert.equal(SCHEMA_VERSION, 8);
+  assert.equal(DEFAULT_SETTINGS.schemaVersion, 8);
   assert.deepEqual(DEFAULT_SETTINGS.modules.insights.search, {
     enabled: true,
     indexClaudeHistory: false
@@ -364,7 +364,7 @@ test('settings v6: 默认值、v5 -> v6 平滑迁移 insights.search、非法布
   writeFileSync(join(dir, 'settings.json'), JSON.stringify(v5Doc, null, 2) + '\n', 'utf8');
 
   const loaded = loadSettings({ dataDir: dir });
-  assert.equal(loaded.schemaVersion, 7);
+  assert.equal(loaded.schemaVersion, 8);
   assert.equal(loaded.modules.insights.defaultOverviewRange, '30d');
   assert.equal(loaded.modules.insights.reminders.titleBadgeEnabled, false);
   assert.equal(loaded.modules.insights.reminders.cooldownSec, 90);
@@ -388,7 +388,7 @@ test('settings v6: 默认值、v5 -> v6 平滑迁移 insights.search、非法布
         }
       }
     });
-    assert.equal(sanitized.schemaVersion, 7);
+    assert.equal(sanitized.schemaVersion, 8);
     assert.deepEqual(sanitized.modules.insights.search, {
       enabled: true,
       indexClaudeHistory: false
@@ -415,7 +415,7 @@ test('settings v6: 默认值、v5 -> v6 平滑迁移 insights.search、非法布
       }
     }
   }, { dataDir: dir });
-  assert.equal(saved.schemaVersion, 7);
+  assert.equal(saved.schemaVersion, 8);
   assert.equal(saved.modules.insights.defaultOverviewRange, '30d');
   assert.deepEqual(saved.modules.insights.search, {
     enabled: false,
@@ -423,7 +423,7 @@ test('settings v6: 默认值、v5 -> v6 平滑迁移 insights.search、非法布
   });
 
   const reloaded = loadSettings({ dataDir: dir });
-  assert.equal(reloaded.schemaVersion, 7);
+  assert.equal(reloaded.schemaVersion, 8);
   assert.equal(reloaded.modules.insights.defaultOverviewRange, '30d');
   assert.deepEqual(reloaded.modules.insights.search, {
     enabled: false,
@@ -445,6 +445,25 @@ test('settings v7: 仍停留在旧默认 350 的 memoryRecallMaxChars 平滑迁�
     assert.equal(loadSettings({ dataDir: dir }).modules.quotaGuard.evolution.memoryRecallMaxChars, 420);
     writeFileSync(join(dir, 'settings.json'), JSON.stringify({ ...v6Doc(350), schemaVersion: 7 }), 'utf8');
     assert.equal(loadSettings({ dataDir: dir }).modules.quotaGuard.evolution.memoryRecallMaxChars, 350, 'v7 里显式设为 350 不再迁移');
+
+    // v7 -> v8 平滑迁移：旧版 swarmWorkflow 与 sessionCycle 静默剥离，不报错且保留其余自定义配置
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+      schemaVersion: 7,
+      enabled: true,
+      modules: {
+        quotaGuard: {
+          enabled: true,
+          swarmWorkflow: { requireBlueprintGate: true, escalationRetryLimit: 3 },
+          sessionCycle: { enabled: true, ctxThresholdTokens: 300000 },
+          dailyReview: { minSubstantiveFiles: 5 }
+        }
+      }
+    }), 'utf8');
+    const migratedV8 = loadSettings({ dataDir: dir });
+    assert.equal(migratedV8.schemaVersion, 8);
+    assert.equal('swarmWorkflow' in migratedV8.modules.quotaGuard, false);
+    assert.equal('sessionCycle' in migratedV8.modules.quotaGuard, false);
+    assert.equal(migratedV8.modules.quotaGuard.dailyReview.minSubstantiveFiles, 5);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -473,7 +492,7 @@ test('evolution-contract: 冻结契约常量完备且不可变', () => {
   ]);
   assert.deepEqual(INBOX_STATUSES, ['pending', 'approved', 'rejected']);
   assert.deepEqual(PROJECT_PROFILES, ['heavy_engineering', 'light_mode']);
-  assert.equal(REPO_POLICY_ALLOWED_KEYS.length, 10);
+  assert.equal(REPO_POLICY_ALLOWED_KEYS.length, 9);
   assert.deepEqual(REPO_POLICY_TIGHTEN_MIN_KEYS, [
     'dailyReview.minSubstantiveFiles',
     'dailyReview.minChangedLines'

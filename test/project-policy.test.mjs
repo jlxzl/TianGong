@@ -39,7 +39,6 @@ import {
 import { DEFAULT_SETTINGS, cloneDefaults, saveSettings } from '../src/core/settings.mjs';
 import { readEvents } from '../src/core/events.mjs';
 import { getPendingSignalsPath } from '../src/core/friction-log.mjs';
-import { advanceBlueprintStage, initBlueprint } from '../src/core/blueprint.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 import { dispatchHookEvent } from '../src/hooks/dispatch.mjs';
 import { handlePreInvocation } from '../src/modules/quota-guard/pre-invocation.mjs';
@@ -226,8 +225,6 @@ test('四层合并: 全局非默认保留、light_mode 画像差异、仓库白�
     assert.equal(repoMerged.sources['dailyReview.stopGateEnabled'], 'profile');
     assert.equal(repoMerged.settings.modules.quotaGuard.liveVerification.enabled, false);
     assert.equal(repoMerged.sources['liveVerification.enabled'], 'profile');
-    assert.equal(repoMerged.settings.modules.quotaGuard.swarmWorkflow.requireBlueprintGate, false);
-    assert.equal(repoMerged.sources['swarmWorkflow.requireBlueprintGate'], 'profile');
     assert.equal(repoMerged.settings.modules.quotaGuard.uiCraft.autoInjectEnabled, false);
     assert.equal(repoMerged.sources['uiCraft.autoInjectEnabled'], 'profile');
     assert.equal(repoMerged.settings.modules.quotaGuard.sculta3d.autoInjectEnabled, false);
@@ -527,16 +524,7 @@ test('临时静默 1h: 激活/过期/取消/损坏容错、放行质量门禁并
     }, { ...env, now });
     assert.deepEqual(silentPreInv, {});
 
-    // 6. PreToolUse 蓝图门禁（无蓝图）在静默期内放行并记 silent_skip（rule: require_swarm_blueprint）
-    const silentBpAdd = dispatchHookEvent('PreToolUse', {
-      conversationId: 'conv-s-bp-add',
-      workspaceRoot: env.workspaceRoot,
-      lastUserInput: '派工',
-      toolCall: { name: 'swarm', args: { action: 'add', name: 'feat-a', model: 'gemini-4-hydrogen-xhigh' } }
-    }, { ...env, now });
-    assert.equal(silentBpAdd.decision, 'allow');
-
-    // 7. PreToolUse git commit 仓库卫生 + 日常审查门禁在静默期内放行并记 silent_skip
+    // 6. PreToolUse git commit 仓库卫生 + 日常审查门禁在静默期内放行并记 silent_skip
     const secretTok = ['ghp', 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4'].join('_');
     mkdirSync(join(env.workspaceRoot, 'src'), { recursive: true });
     writeFileSync(join(env.workspaceRoot, 'src', 'a.mjs'), `export const k = "${secretTok}";\n`, 'utf8');
@@ -561,58 +549,8 @@ test('临时静默 1h: 激活/过期/取消/损坏容错、放行质量门禁并
     }, { ...env, now });
     assert.equal(silentCommit.decision, 'allow');
 
-    // 8. Stop 各质量门禁在静默期内均放行（Gate 0 蓝图 / Gate 1 Swarm 审改 / Gate 1.5 日常审查 / Gate 2 实机验证）
-    // 8a) Gate 0: 活跃蓝图缺 review/verify/land
-    const convBpStop = 'conv-s-bp-stop';
-    const bpWs = join(env.root, 'ws-bp-stop');
-    mkdirSync(bpWs, { recursive: true });
-    const bpInit = initBlueprint({
-      kind: 'engineering',
-      goal: '测试蓝图静默放行',
-      phases: [{
-        id: 'P1',
-        title: '阶段一',
-        stages: {
-          freeze: { sharedFiles: [], contracts: [] },
-          build: { waves: [{ id: 'W1', slices: [{ id: 'S1', owner: 'w1', writeScopes: ['src/a.mjs'], verifyCmd: 'npm test' }] }] },
-          review: { invariants: ['保持向后兼容'] },
-          verify: { mode: 'live', entryPoints: ['cli'], scenarios: ['实机跑通'] },
-          land: { regressionCmd: 'npm test' }
-        }
-      }]
-    }, { workspaceRoot: bpWs, conversationId: convBpStop, dataDir: env.dataDir, now });
-    assert.equal(bpInit.ok, true);
-    execFileSync('git', ['-C', bpWs, 'init', '-q'], {
-      env: Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)))
-    });
-    const bpCtx = { workspaceRoot: bpWs, conversationId: convBpStop, phaseId: 'P1', dataDir: env.dataDir, appDataDir: env.appDataDir, now };
-    assert.equal(advanceBlueprintStage({ ...bpCtx, stage: 'freeze' }).ok, true);
-    assert.equal(advanceBlueprintStage({ ...bpCtx, stage: 'build', status: 'in_progress' }).ok, true);
-    const silentStopBp = dispatchHookEvent('Stop', {
-      conversationId: convBpStop,
-      workspaceRoot: bpWs,
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      executionNum: 0,
-      lastUserInput: '完成'
-    }, { ...env, now });
-    assert.deepEqual(silentStopBp, {});
-
-    // 8b) Gate 1: Swarm 未审查
-    const convSwarmStop = 'conv-s-swarm-stop';
-    env.addConv(convSwarmStop, { agentName: '' });
-    env.addConv('w-done-1', { agentName: 'l2-worker', parentId: convSwarmStop, killed: 1, status: 'CASCADE_RUN_STATUS_IDLE' });
-    const silentStopSwarm = dispatchHookEvent('Stop', {
-      conversationId: convSwarmStop,
-      workspaceRoot: env.workspaceRoot,
-      terminationReason: 'NO_TOOL_CALL',
-      fullyIdle: true,
-      executionNum: 0,
-      lastUserInput: '收工'
-    }, { ...env, now });
-    assert.deepEqual(silentStopSwarm, {});
-
-    // 8c) Gate 1.5: 日常代码审查 Stop 兜底
+    // 8. Stop 各质量门禁在静默期内均放行（日常代码审查 / 实机验证）
+    // 8a) 日常代码审查 Stop 兜底
     const silentStopDaily = dispatchHookEvent('Stop', {
       conversationId: convCommit,
       workspaceRoot: env.workspaceRoot,
@@ -623,7 +561,7 @@ test('临时静默 1h: 激活/过期/取消/损坏容错、放行质量门禁并
     }, { ...env, now });
     assert.deepEqual(silentStopDaily, {});
 
-    // 8d) Gate 2: 实机验证 Stop 兜底（仅改 1 个小文件并跑 npm test）
+    // 8b) 实机验证 Stop 兜底（仅改 1 个小文件并跑 npm test）
     const convLiveStop = 'conv-s-live-stop';
     env.writeTranscript(convLiveStop, [
       { type: 'USER_INPUT', step_index: 0, content: '修改一个文件' },
@@ -644,11 +582,8 @@ test('临时静默 1h: 激活/过期/取消/损坏容错、放行质量门禁并
     const skipEvents = readEvents({ dataDir: env.dataDir, action: 'silent_skip', limit: 50 });
     const skipRules = new Set(skipEvents.map((e) => e.rule));
     assert.ok(skipRules.has('on_demand_inject'));
-    assert.ok(skipRules.has('require_swarm_blueprint'));
     assert.ok(skipRules.has('repo_hygiene_before_commit'));
     assert.ok(skipRules.has('daily_review_before_commit'));
-    assert.ok(skipRules.has('stop_blueprint_incomplete'));
-    assert.ok(skipRules.has('stop_require_review_loop'));
     assert.ok(skipRules.has('stop_require_daily_review'));
     assert.ok(skipRules.has('stop_require_live_verification'));
 
@@ -663,14 +598,6 @@ test('临时静默 1h: 激活/过期/取消/损坏容错、放行质量门禁并
       lastUserInput: '/swarm 并行实施'
     }, { ...env, now: now + 500 });
     assert.ok(restoredPreInv.injectSteps?.length >= 1);
-
-    const restoredBpAdd = dispatchHookEvent('PreToolUse', {
-      conversationId: 'conv-s-bp-add',
-      workspaceRoot: env.workspaceRoot,
-      lastUserInput: '派工',
-      toolCall: { name: 'swarm', args: { action: 'add', name: 'feat-a', model: 'gemini-4-hydrogen-xhigh' } }
-    }, { ...env, now: now + 500 });
-    assert.equal(restoredBpAdd.decision, 'deny');
 
     const restoredHygiene = dispatchHookEvent('PreToolUse', {
       conversationId: convCommit,

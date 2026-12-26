@@ -221,7 +221,7 @@ export const PROJECT_PROFILES = Object.freeze([
 ]);
 
 /**
- * 仓库共享层（.tiangong/policy.json）允许覆盖的 10 个白名单键
+ * 仓库共享层（.tiangong/policy.json）允许覆盖的 9 个白名单键
  */
 export const REPO_POLICY_ALLOWED_KEYS = Object.freeze([
   'dailyReview.commitGateEnabled',
@@ -230,7 +230,6 @@ export const REPO_POLICY_ALLOWED_KEYS = Object.freeze([
   'dailyReview.minChangedLines',
   'liveVerification.enabled',
   'liveVerification.stopGateEnabled',
-  'swarmWorkflow.requireBlueprintGate',
   'uiCraft.autoInjectEnabled',
   'sculta3d.autoInjectEnabled',
   'repoHygiene.reviewAttachEnabled'

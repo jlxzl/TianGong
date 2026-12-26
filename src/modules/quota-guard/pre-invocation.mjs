@@ -20,7 +20,6 @@ import {
   readLatestGeneration,
   readQuotaSamples
 } from '../../core/antigravity-db.mjs';
-import { resolveWorkspaceHintFromPayload } from '../../core/blueprint.mjs';
 import { appendEvent } from '../../core/events.mjs';
 import { appendPendingSignal } from '../../core/friction-log.mjs';
 import { getStateKey, hasStateKey, markStateKey } from '../../core/state.mjs';
@@ -38,12 +37,11 @@ import {
   isSilentActive,
   resolveEffectiveHookCtx,
   resolvePolicyWorkspaceRoot,
+  resolveWorkspaceHintFromPayload,
   runWithSilentProbeDataDir,
   shouldUseMultiAgentQuotaThresholds
 } from './helpers.mjs';
 import { evaluateSwarmPlanDriftReminder } from './swarm-plan-drift.mjs';
-import { evaluateSessionCyclePreInvocation } from './session-cycle-guard.mjs';
-import { findInactiveBlueprintForMonitor } from './blueprint-guard.mjs';
 import { evaluateOnDemandConfigInject } from './on-demand-inject.mjs';
 import { evaluateMemoryDeliveryPreInvocation } from './memory-delivery.mjs';
 import { evaluateTestCraftPreInvocation, sealWorkspaceTestReceipts } from './test-craft-guard.mjs';
@@ -109,37 +107,6 @@ export function handlePreInvocation(payload, ctx) {
   }
 
   const earlyInjectSteps = [];
-  if (conversationId) {
-    const monitorHierarchy = getHierarchy();
-    const inactive = findInactiveBlueprintForMonitor(payload, effectiveCtx, monitorHierarchy);
-    if (inactive) {
-      const { bp: targetBp, reasonKind } = inactive;
-      const isPaused = reasonKind === 'paused';
-      const noticeKey = `${conversationId}::monitorBpInactive::${reasonKind}::${targetBp.id}::${targetBp.updatedAt || 0}`;
-      if (!hasStateKey(noticeKey, { dataDir, now })) {
-        markStateKey(noticeKey, { blueprintId: targetBp.id, reasonKind, paused: isPaused }, { dataDir, now });
-        const stateText = isPaused
-          ? `已由主规划者合规暂停（paused），正在等待用户人工决策；暂停期间勿发送 @coordinator [stall] 提醒，勿调用 schedule 续定轮询定时器，并取消已有周期定时器后直接结束本轮静默休眠，等待复工或用户指令。`
-          : reasonKind === 'retired'
-            ? `已交棒至新会话（旧根已退役）；请取消已有周期定时器，勿发送 [stall] 或调用 schedule，直接结束本轮静默休眠。`
-            : `已收口（${reasonKind}）；请取消已有周期定时器，勿发送 [stall] 或调用 schedule，直接结束本轮静默休眠。`;
-        earlyInjectSteps.push({
-          systemMessage: {
-            systemMessage: `【天工暂停静默提示】当前工程蓝图（${targetBp.id}）${stateText}`
-          }
-        });
-        appendEvent({
-          ts: now,
-          event: 'PreInvocation',
-          rule: isPaused ? 'monitor_paused_notice' : 'monitor_inactive_notice',
-          action: 'inject',
-          conversationId,
-          target: `monitor ${isPaused ? '暂停' : '休眠'}静默提示 (${targetBp.id})`,
-          reason: `蓝图 ${targetBp.id} 处于 ${reasonKind} 态，已提示看门狗取消定时轮询并静默休眠`
-        }, { dataDir });
-      }
-    }
-  }
 
   // 非主会话（子代理 / Swarm 审查员 / 实施工程师）防爆 510K 自动压缩软预警：
   // 零额外 read_file 进程开销，按 320K / 380K / 440K 三档去重提醒收口，阻断 4 次连续压缩清缓存。
@@ -606,11 +573,6 @@ export function handlePreInvocation(payload, ctx) {
       if (Array.isArray(dailyReviewPreResult?.injectSteps)) {
         injectSteps.push(...dailyReviewPreResult.injectSteps);
       }
-    }
-
-    const cycleResult = evaluateSessionCyclePreInvocation(payload, effectiveCtx, { getHierarchy });
-    if (Array.isArray(cycleResult?.injectSteps)) {
-      injectSteps.push(...cycleResult.injectSteps);
     }
 
     const deliveryResult = evaluateMemoryDeliveryPreInvocation(payload, effectiveCtx, { getHierarchy });
