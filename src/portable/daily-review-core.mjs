@@ -282,7 +282,7 @@ export function evaluatePortableDailyReview(input) {
       buildHostReviewInstruction(host, runtimePaths),
       checklists.length > 0 ? `- 审查必对工作区自检清单：${checklists.join('、')}` : '',
       ...extraHints,
-      '- 审查仅修复有客观证据（file:line + 触发序列 + 运行时后果）的缺陷；主会话逐条核实修复并验证后再提交/收尾。如确需跳过，请在用户消息中附带 #skip-review。'
+      '- 反顺从偏置与两轮收敛：明确允许审查员在未发现真实缺陷时直接回复「无阻断缺陷 / 通过」（禁为凑数编造 Minor 或风格建议）；仅修复有客观证据（file:line + 可复现触发序列 + 运行时后果）的真实缺陷，最多 2 轮收敛（第 2 轮仅阻断 Critical / 真实回归 / 安全绕过）；主会话逐条核实修复并验证后再提交/收尾。如确需跳过，请在用户消息中附带 #skip-review。'
     ].filter(Boolean);
 
     return {

@@ -81,7 +81,13 @@ const BATCH_EDIT_TOOLS = new Set([
 
 const EXCLUDED_REVIEW_SUBAGENT_TYPES = new Set(['browser', 'image-generator', 'image_generator']);
 const REVIEW_ROLE_RE = /(?:review(?:er)?|audit(?:or)?|verif(?:ier|ication)|recheck|bugbot|security[-_\s]?review|code[-_\s]?review|diff[-_\s]?review|审查|盲审|复核|复审|暗病|隐患|体检|核验|自审)/i;
+const FIXER_ROLE_RE = /(?:^|[\s_-])fix(?:er)?(?:$|[\s_-\d])|修复(?:员|师|者)/i;
 const REVIEW_PROMPT_RE = /(?:代码审查|独立审查|盲审|正交(?:对抗)?审查|复核|复审|排查.*(?:竞态|暗病|耦合|隐患|漏洞|缺陷)|skills\/review\/SKILL\.md|review-checklist\.md|code\s*review|blind\s*review|security\s*audit|audit\s+(?:the\s+)?(?:diff|changes|code))/i;
+const EXPLICIT_REVIEW_DIRECTIVE_RE = /(?:代码审查|独立审查|盲审|正交(?:对抗)?审查|code\s*review|blind\s*review|security\s*audit|audit\s+(?:the\s+)?(?:diff|changes|code))/i;
+const READONLY_REVIEW_EXPLICIT_PREFIX_RE = /^只读(?:代码)?(?:审查|复核|盲审)[：:\s]/;
+export const REVIEW_ANTI_SYCOPHANCY_MARKER = '【天工审查防凑数护栏】';
+export const REVIEW_ANTI_SYCOPHANCY_FOOTER =
+  '\n【天工审查防凑数护栏】核查源码后若未发现同时满足四要素（级别与归属 + file:line + 可复现触发序列 + 真实运行时后果）的实质缺陷，直接回复「无阻断缺陷 / 通过」即为高质量审查；严禁为显得有用而硬凑 Minor、风格偏好或未经源码证实的假想隐患。';
 const LOW_RISK_METADATA_JSON_FILES = new Set(['package.json', 'plugin.json']);
 const LOW_RISK_METADATA_TOP_KEYS = new Set(['version', 'description', 'displayName', 'keywords', 'author', 'homepage', 'repository', 'bugs', 'license']);
 const GENERATED_FILE_BASENAME_RE = /^(?:openapi|swagger)(?:\.[a-z0-9_-]+)?\.(?:json|ya?ml)$|^(?:pnpm-lock\.yaml|package-lock\.json|yarn\.lock|bun\.lockb?|cargo\.lock|go\.sum|composer\.lock|poetry\.lock|uv\.lock)$/i;
@@ -333,7 +339,7 @@ function resolveBrainConversationDirForReview(conversationId, appDataDir) {
   return join(getAntigravityRoot(appDataDir), 'brain', conversationId);
 }
 
-function isQualifyingReviewSubagentCall(args) {
+export function isQualifyingReviewSubagentCall(args) {
   const typeName = unwrapString(args.TypeName ?? args.typeName).trim().toLowerCase();
   if (EXCLUDED_REVIEW_SUBAGENT_TYPES.has(typeName)) return false;
   const role = unwrapString(args.Role ?? args.role).trim();
@@ -343,6 +349,26 @@ function isQualifyingReviewSubagentCall(args) {
   if (REVIEW_PROMPT_RE.test(prompt)) return true;
   if (isReadonlyReviewPrompt(prompt)) return true;
   return false;
+}
+
+/**
+ * 判定 invoke_subagent 调用是否需要自动补注「反顺从偏置 / 允许零发现」护栏尾注：
+ * - 排除 browser / image-generator、[delegate] 胶水委派、空 Prompt 及已含护栏标记（幂等）
+ * - 命中明确审查角色（Role）、显式「只读审查/复核/盲审：」前缀，或只读子代理（research / [readonly]）携带明确审查指令时补注
+ * - 避免普通 [readonly] 查阅或提及 review-checklist.md 的非审查调研误追加
+ */
+export function shouldAttachReviewGuardrailFooter(args, { readOnly = false } = {}) {
+  if (!args || typeof args !== 'object') return false;
+  const typeName = unwrapString(args.TypeName ?? args.typeName).trim().toLowerCase();
+  if (EXCLUDED_REVIEW_SUBAGENT_TYPES.has(typeName)) return false;
+  const rawPrompt = unwrapString(args.Prompt ?? args.prompt);
+  const trimmedPrompt = rawPrompt.trim();
+  if (!trimmedPrompt || rawPrompt.includes(REVIEW_ANTI_SYCOPHANCY_MARKER)) return false;
+  if (isDelegateHeader(rawPrompt)) return false;
+  const role = unwrapString(args.Role ?? args.role).trim();
+  const isFixerRole = FIXER_ROLE_RE.test(role);
+  if ((!isFixerRole && REVIEW_ROLE_RE.test(role)) || READONLY_REVIEW_EXPLICIT_PREFIX_RE.test(trimmedPrompt)) return true;
+  return Boolean(!isFixerRole && (readOnly || isReadonlyReviewPrompt(rawPrompt)) && EXPLICIT_REVIEW_DIRECTIVE_RE.test(rawPrompt));
 }
 
 const MUTATING_REVIEWER_TOOLS = new Set([
@@ -916,6 +942,7 @@ function buildDailyReviewGateReason({
       ? ['- 审查无效提示：检测到审查子代理存在越权修改或未实质执行只读审查（仅有委托不能证明完成），请重新派发纯只读审查员。']
       : []),
     `- 审查方式：派 1–3 名正交对抗只读子代理（invoke_subagent(TypeName="research", Model="flash")，Role 含审查/复核标识）对照当前 git diff 与上下游调用链盲审（自动生成文件如 openapi.json / *.gen.* / dist/ 免审）；审后修完若需复审，可直接 send_message 复用暖机审查员只看修复 diff（最多 2 轮收敛，第 2 轮仅阻断 Critical / 真实回归 / 安全绕过）。`,
+    '- 反顺从偏置：派审时明示允许零发现直接回复「无阻断缺陷 / 通过」（禁为凑数硬挤 Minor 或风格建议），主会话仅修复有可复现触发序列与真实后果的实质缺陷。',
     `- 规范入口：${reviewSkillPath}`
   ];
   if (checklistPaths.length > 0) {

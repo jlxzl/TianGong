@@ -1145,15 +1145,20 @@ function batchWorkerNames(baseName, tasks, count) {
  * - 其余批量形态（tasks 为分片文本、任务对象不带 brief、n 个分片）共用顶层 brief：改写顶层 brief 一次，
  *   按分片文本一起选条，送达按每个 worker 记账
  */
-export function computeDispatchBriefRewrite(args, visible) {
+export function computeDispatchBriefRewrite(args, visible, { baseOverwrite = null } = {}) {
   const deliveries = [];
   const tasks = Array.isArray(args?.tasks) ? args.tasks : [];
   if (tasks.some((task) => task && typeof task === 'object' && typeof task.brief === 'string' && task.brief.trim())) {
     let changed = false;
     const names = batchWorkerNames(args?.name, tasks, tasks.length);
+    const baseTasks = Array.isArray(baseOverwrite?.tasks) ? baseOverwrite.tasks : null;
     const rewritten = tasks.map((task, i) => {
       if (!task || typeof task !== 'object') return task;
-      const res = rewriteBriefText(task.brief, visible);
+      const effectiveTaskBrief =
+        typeof baseTasks?.[i]?.brief === 'string' && baseTasks[i].brief.trim()
+          ? baseTasks[i].brief
+          : task.brief;
+      const res = rewriteBriefText(effectiveTaskBrief, visible, task.brief);
       if (!res) return task;
       changed = true;
       deliveries.push({ workerName: names[i] || '', ids: res.ids, tokens: res.tokens });
@@ -1180,15 +1185,21 @@ export function computeDispatchBriefRewrite(args, visible) {
     return { overwrite: { tasks: checked.value }, deliveries };
   }
   const shards = tasks.map((t) => (typeof t === 'string' ? t : '')).filter((t) => t.trim());
-  const brief = args?.brief;
-  const res = rewriteBriefText(brief, visible, shards.length > 0 ? `${brief}\n${shards.join('\n')}` : brief);
+  const briefKey = typeof baseOverwrite?.Brief === 'string' && baseOverwrite.Brief.trim() && !(typeof baseOverwrite?.brief === 'string' && baseOverwrite.brief.trim())
+    ? 'Brief'
+    : ('brief' in (args || {}) ? 'brief' : ('Brief' in (args || {}) ? 'Brief' : 'brief'));
+  const rawBrief = args?.[briefKey] ?? args?.brief;
+  const effectiveBrief = typeof baseOverwrite?.[briefKey] === 'string' && baseOverwrite[briefKey].trim()
+    ? baseOverwrite[briefKey]
+    : rawBrief;
+  const res = rewriteBriefText(effectiveBrief, visible, shards.length > 0 ? `${rawBrief}\n${shards.join('\n')}` : rawBrief);
   if (!res) return null;
   const n = Number(args?.n);
   const count = tasks.length > 0 ? tasks.length : (Number.isFinite(n) && n > 1 ? Math.floor(n) : 1);
   for (const workerName of batchWorkerNames(args?.name, tasks, count)) {
     deliveries.push({ workerName, ids: res.ids, tokens: res.tokens });
   }
-  return { overwrite: { brief: res.brief }, deliveries };
+  return { overwrite: { [briefKey]: res.brief }, deliveries };
 }
 
 function handleSwarmAddDelivery(payload, ctx, base, identity, scope) {
@@ -1199,9 +1210,9 @@ function handleSwarmAddDelivery(payload, ctx, base, identity, scope) {
   if (entries.length === 0) return base;
   const residency = computeResidency(entries, scope, ctx);
   const visible = entries.filter((e) => !residency.resident.has(e.id) && !residency.indexResident.has(e.id));
-  const rewrite = computeDispatchBriefRewrite(toolArgsOf(payload), visible);
-  if (!rewrite) return base;
   if (base?.overwrite && redactCredentialsDeep(base.overwrite).count) return base;
+  const rewrite = computeDispatchBriefRewrite(toolArgsOf(payload), visible, { baseOverwrite: base?.overwrite || null });
+  if (!rewrite) return base;
   for (const d of rewrite.deliveries) {
     recordDelivery({
       channel: 'dispatch_brief',

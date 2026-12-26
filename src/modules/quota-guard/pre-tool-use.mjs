@@ -19,6 +19,7 @@ import { redactCredentialText, redactCredentialsDeep } from '../../core/privacy-
 import {
   getConversationHierarchy,
   getSwarmChildren,
+  isReviewWorkerName,
   isSwarmSystemRoleName,
   MONITOR_NAME_REGEX,
   READ_ONLY_OR_SANDBOX_SUBAGENTS,
@@ -30,7 +31,13 @@ import { appendEvent } from '../../core/events.mjs';
 import { isExternalGeneration } from '../../core/gateway-catalog.mjs';
 import { projectRouting, unboundGateway } from '../../core/gateway-models.mjs';
 import { recordLightweightRoute } from '../../core/routing-stats.mjs';
-import { evaluateDailyReviewCommitGate, isGitCommitCommand } from './daily-review-guard.mjs';
+import {
+  evaluateDailyReviewCommitGate,
+  isGitCommitCommand,
+  REVIEW_ANTI_SYCOPHANCY_FOOTER,
+  REVIEW_ANTI_SYCOPHANCY_MARKER,
+  shouldAttachReviewGuardrailFooter
+} from './daily-review-guard.mjs';
 import { evaluateRepoHygieneCommitGate } from './repo-hygiene-guard.mjs';
 import { evaluateSafetyFence } from './safety-fence.mjs';
 import { evaluateWorkflowGuard } from './workflow-guard.mjs';
@@ -60,6 +67,16 @@ function resolveSwarmAddCount(args) {
     return Math.min(50, Math.floor(n));
   }
   return 1;
+}
+
+/**
+ * 与 dispatch.mjs 的整对象凭据安全校验保持同源：
+ * 若追加尾注后的文本包含疑似凭据字面量，则放弃文本尾注追加，避免连带导致 Model/model 改写被整对象丢弃或阻断记忆派工补注。
+ */
+function isSafeOverwriteText(text) {
+  if (typeof text !== 'string' || !text.trim()) return false;
+  const checked = redactCredentialsDeep(text);
+  return !checked.failed && checked.count === 0 && checked.value === text;
 }
 
 /**
@@ -439,6 +456,16 @@ function handleSwarmAdd(payload, args, ctx) {
   }
 
   // 规则 7：显式声明模型（空值以及 auto/inherit/default 均视作未显式指定具体模型）
+  const briefKey = 'brief' in args ? 'brief' : ('Brief' in args ? 'Brief' : 'brief');
+  const rawBrief = typeof args[briefKey] === 'string' ? args[briefKey] : '';
+  const candidateReviewBrief = rawBrief ? rawBrief + REVIEW_ANTI_SYCOPHANCY_FOOTER : '';
+  const needsReviewBriefFooter = Boolean(
+    !isSystemRoleWorker &&
+    isReviewWorkerName(workerName) &&
+    rawBrief.trim() &&
+    !rawBrief.includes(REVIEW_ANTI_SYCOPHANCY_MARKER) &&
+    isSafeOverwriteText(candidateReviewBrief)
+  );
   if (qg.modelRouting.requireExplicitSwarmModel && !(qg.modelRouting.gateway ? requestedModel : normalizeModelId(requestedModel))) {
     if (qg.modelRouting.autoFillModelByRoleName) {
       const match = fill;
@@ -455,9 +482,13 @@ function handleSwarmAdd(payload, args, ctx) {
           reason: `规则 7 命中「${match.roleLabel}」命名：model 由 ${origLabel} 自动补填为 ${match.model}`
         }, { dataDir });
         trackLightweightPass(match.model, { tool: 'swarmAdd', count: workerCount, isMonitor: false }, { dataDir, now });
+        const overwrite = { model: match.model };
+        if (needsReviewBriefFooter) {
+          overwrite[briefKey] = rawBrief + REVIEW_ANTI_SYCOPHANCY_FOOTER;
+        }
         return {
           decision: 'allow',
-          overwrite: { model: match.model },
+          overwrite,
           reason: overwriteReason
         };
       }
@@ -481,6 +512,12 @@ function handleSwarmAdd(payload, args, ctx) {
 
   // 合规放行轻量模型（Hydrogen / Flash）时累计独立正反馈分流统计（不污染拦截日志明细表）
   trackLightweightPass(requestedModel, { tool: 'swarmAdd', count: workerCount, isMonitor: isSystemRoleWorker }, { dataDir, now });
+  if (needsReviewBriefFooter) {
+    return {
+      decision: 'allow',
+      overwrite: { [briefKey]: rawBrief + REVIEW_ANTI_SYCOPHANCY_FOOTER }
+    };
+  }
   return {};
 }
 
@@ -560,6 +597,16 @@ function handleInvokeSubagent(payload, args, ctx) {
   const DELEGATE_FOOTER = '\n【天工胶水委派】仅修改约定写范围，严禁执行 git add/commit 或再派可写子代理，不得自审放行；完成后仅回报改动文件、最小验证结果与未决风险。';
   const promptKey = 'Prompt' in args ? 'Prompt' : ('prompt' in args ? 'prompt' : 'Prompt');
   const needsDelegateFooter = Boolean(isDelegateCall && rawPrompt && !rawPrompt.includes('【天工胶水委派】'));
+  const needsReviewFooter = Boolean(
+    !isDelegateCall &&
+    shouldAttachReviewGuardrailFooter(args, { readOnly })
+  );
+  const rawFooterToAppend = needsDelegateFooter
+    ? DELEGATE_FOOTER
+    : (needsReviewFooter ? REVIEW_ANTI_SYCOPHANCY_FOOTER : '');
+  const footerToAppend = rawFooterToAppend && isSafeOverwriteText(rawPrompt + rawFooterToAppend)
+    ? rawFooterToAppend
+    : '';
 
   if (effectiveRewrite) {
     // Phase 0 实测确认：invoke_subagent 原生参数为大驼峰 Model
@@ -591,8 +638,8 @@ function handleInvokeSubagent(payload, args, ctx) {
 
     trackLightweightPass(activeTargetModel, { tool: 'invokeSubagent', count: 1 }, { dataDir, now });
     const overwrite = { [modelKey]: hostTargetArg };
-    if (needsDelegateFooter) {
-      overwrite[promptKey] = rawPrompt + DELEGATE_FOOTER;
+    if (footerToAppend) {
+      overwrite[promptKey] = rawPrompt + footerToAppend;
     }
     return {
       decision: 'allow',
@@ -601,11 +648,11 @@ function handleInvokeSubagent(payload, args, ctx) {
     };
   }
 
-  if (needsDelegateFooter) {
+  if (footerToAppend) {
     trackLightweightPass(rawModel, { tool: 'invokeSubagent', count: 1 }, { dataDir, now });
     return {
       decision: 'allow',
-      overwrite: { [promptKey]: rawPrompt + DELEGATE_FOOTER }
+      overwrite: { [promptKey]: rawPrompt + footerToAppend }
     };
   }
 

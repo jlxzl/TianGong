@@ -70,6 +70,7 @@ const FORBIDDEN_AG_TOKENS = [
   /\.gemini\/config\/plugins\/tiangong/i,
   /memory_save/i,
   /CreateConversation/,
+  /\bsend_message\b/,
   /\brun_workflow\b/i,
   /\/swarm\b/i,
   /\bSwarm\b/
@@ -192,7 +193,7 @@ function buildClaudeReviewerAgentMd() {
   return [
     '---',
     'name: tiangong-reviewer',
-    'description: 天工正交对抗只读代码盲审专家。仅在只读取证后输出高信噪比缺陷清单（file:line + 触发序列 + 运行时后果），严禁修改任何文件或提交代码。',
+    'description: 天工正交对抗只读代码盲审专家。仅在只读取证后输出满足四要素的高信噪比真实缺陷（无真实缺陷直接回复通过，禁止凑数），严禁修改任何文件或提交代码。',
     'tools: Read, Grep, Glob, Bash',
     '---',
     '',
@@ -202,9 +203,10 @@ function buildClaudeReviewerAgentMd() {
     '',
     '## 严格约束',
     '- **严禁写操作**：绝对禁止修改文件、写临时脚本、执行 `git add` / `git commit` 或任何变更状态的命令；`Bash` 仅限只读 `git diff`、`git status`、`git show`、`git log` 与只读静态扫描 CLI。',
+    '- **允许零发现通过（反顺从偏置）**：完成 diff 与强耦合上下游核查后，若未发现同时满足四要素的真实缺陷，**直接回复「无阻断缺陷 / 通过」即为高质量审查**；严禁为显得有用而硬凑风格偏好、命名洁癖、未经证实的假想风险或拔高 Minor 级别。',
     '- **既有耦合必查**：不只看 diff 本身，同步读取同一调用链、事件总线、共享状态或配置上下游中「未修改但强耦合的既有文件」。',
-    '- **四要素证据门槛**：每条发现必须同时具备：① 级别（Critical / Major / Minor）；② 精确 `file:line`；③ 具体可复现触发序列；④ 真实运行时后果。未从源码证实的猜测直接丢弃。',
-    '- **覆盖账防假清零**：汇报末尾列出本次检查的改动文件及状态（`inspected / inapplicable / blocked`），并分栏写清「已验证」与「未验证边界」。',
+    '- **四要素证据门槛**：每条发现必须同时具备：① 级别（Critical / Major / Minor）与归属（`[INTRODUCED]` / `[PRE-EXISTING]`）；② 精确 `file:line`；③ 具体可复现触发序列；④ 真实运行时后果。未从源码证实的猜测直接丢弃。',
+    '- **覆盖账防假清零**：汇报末尾列出本次检查的改动文件及状态（`inspected / inapplicable / blocked`），并分栏写清「已验证」与「未验证边界」；覆盖账完整且无真实缺陷时直接判定通过。',
     ''
   ].join('\n');
 }

@@ -270,6 +270,8 @@ test('日常审查 + 实机验证双出口闭环：含前端扫描线索 -> 补�
   assert.match(commitBlocked.stderr, /天工日常代码审查门禁/);
   assert.match(commitBlocked.stderr, /review-checklist\.md/);
   assert.match(commitBlocked.stderr, /前端静态扫描命中/);
+  assert.match(commitBlocked.stderr, /无阻断缺陷 \/ 通过/);
+  assert.match(commitBlocked.stderr, /最多 2 轮收敛/);
 
   // Stop 同时拦截审查 + 实机验证
   const stopBlocked = runClaudeHookAdapter('Stop', {
@@ -625,6 +627,21 @@ test('隔离构建产物与 PS 5.1 安装脚本：含空格路径、无空行 AG
   assert.ok(existsSync(join(claudeOut, 'dist', 'repo-watch-cli.mjs')));
   assert.ok(existsSync(join(codexOut, 'dist', 'skill-audit-cli.mjs')));
   assert.ok(existsSync(join(codexOut, 'dist', 'repo-watch-cli.mjs')));
+
+  // 校验跨宿主审查技能与专用审查员已完整对齐反顺从偏置、无重复 ## 4. 且零 AG 词泄露
+  const claudeReviewSkill = readFileSync(join(claudeOut, 'skills', 'review', 'SKILL.md'), 'utf8');
+  const codexReviewSkill = readFileSync(join(codexOut, 'skills', 'tiangong-review', 'SKILL.md'), 'utf8');
+  const claudeReviewerAgent = readFileSync(join(claudeOut, 'agents', 'tiangong-reviewer.md'), 'utf8');
+  for (const [label, text] of [['claude review skill', claudeReviewSkill], ['codex review skill', codexReviewSkill]]) {
+    assert.equal((text.match(/^## 4\.\s/gm) || []).length, 1, `${label} 必须仅包含唯一一个 ## 4. 节`);
+    assert.match(text, /无阻断缺陷 \/ 通过/, `${label} 必须包含允许零发现通过条款`);
+    assert.match(text, /第 2 轮/, `${label} 必须包含两轮收敛上限`);
+    assert.doesNotMatch(text, />= 2\s*个反向边界用例/, `${label} 不得保留硬性 >= 2 凑数下限`);
+    assert.doesNotMatch(text, /\bsend_message\b/, `${label} 不得泄露 AG 专属工具 send_message`);
+    assert.doesNotMatch(text, /见第 6 节/, `${label} 不得存在错误章节引用`);
+  }
+  assert.match(claudeReviewerAgent, /无阻断缺陷 \/ 通过/, 'tiangong-reviewer.md 必须包含反顺从偏置与零发现许可');
+  assert.match(claudeReviewerAgent, /\[INTRODUCED\]/, 'tiangong-reviewer.md 四要素必须包含归属标签');
   // 校验两个 .ps1 脚本均含 UTF-8 BOM
   for (const psRel of ['scripts/install-claude.ps1', 'scripts/install-codex.ps1']) {
     const buf = readFileSync(join(REPO_ROOT, psRel));
