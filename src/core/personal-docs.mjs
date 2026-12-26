@@ -28,7 +28,7 @@ import {
   updateTiangongConfig
 } from './tiangong-home.mjs';
 
-export const PERSONAL_DOCS_INDEX_VERSION = 1;
+export const PERSONAL_DOCS_INDEX_VERSION = 2;
 const MAX_SCAN_DEPTH = 4;
 const MAX_PERSONAL_DOC_FILES = 80;
 const MAX_PERSONAL_DOC_BYTES = 256 * 1024;
@@ -76,7 +76,12 @@ const GENERIC_KEYWORD_STOPWORDS = new Set([
 ]);
 
 const GENERIC_COMMAND_STOPWORDS = new Set([
-  'cd', 'ls', 'dir', 'cat', 'echo', 'pwd', 'cls', 'clear', 'help', 'node', 'python', 'bash', 'pwsh', 'sh', 'cmd'
+  'cd', 'ls', 'dir', 'cat', 'echo', 'pwd', 'cls', 'clear', 'help', 'node', 'python', 'bash', 'pwsh', 'sh', 'cmd',
+  'filename', 'connection', 'error', 'failed', 'cannot', 'could', 'unable', 'invalid', 'missing', 'unknown', 'permission', 'access'
+]);
+
+const NON_COMMAND_SECOND_WORDS = new Set([
+  'too', 'is', 'are', 'was', 'were', 'not', 'no', 'the', 'a', 'an', 'for', 'and', 'or', 'with', 'from', 'to', 'in', 'of', 'on', 'by', 'at', 'as', 'be', 'has', 'have', 'error', 'failed', 'denied', 'found'
 ]);
 
 function normalizeSlashes(p) {
@@ -384,11 +389,14 @@ function parseLeadingFrontmatter(lines) {
   return { meta: normalizeMetaRecord(raw), startIdx: endIdx + 1 };
 }
 
-function extractTgCommentMeta(lines, startIdx, endIdx) {
+function extractTgCommentMeta(lines, startIdx, endIdx, { allowLeadingH1 = false } = {}) {
   const merged = {};
-  for (let i = startIdx; i < Math.min(endIdx, startIdx + 6); i += 1) {
+  const limit = Math.min(endIdx, startIdx + (allowLeadingH1 ? 10 : 6));
+  for (let i = startIdx; i < limit; i += 1) {
     const line = String(lines[i] || '').trim();
     if (!line) continue;
+    if (allowLeadingH1 && /^#\s+/.test(line)) continue;
+    if (/^#{2,6}\s+/.test(line)) break;
     const m = /^<!--\s*tg(?:-meta)?\s*:\s*([\s\S]*?)\s*-->$/i.exec(line);
     if (!m) {
       if (!line.startsWith('<!--')) break;
@@ -474,12 +482,12 @@ function extractBodyBacktickTriggers(bodyText, { sensitive = false } = {}) {
       paths.push(raw.includes('/') ? raw : `**/${raw}`);
       continue;
     }
-    // 常见两词命令模式
-    const cmdMatch = /^([a-z][a-z0-9_-]{1,20})\s+([a-z0-9:_-]{2,24})(?:\s|$)/i.exec(raw);
+    // 常见两词命令模式：首词须为小写 CLI 可执行名，过滤首字母大写英文报错句（如 "Filename too long"）与英文虚词
+    const cmdMatch = /^([a-z][a-z0-9_-]{1,20})\s+([a-z0-9:_-]{2,24})(?:\s|$)/.exec(raw);
     if (cmdMatch) {
-      const bin = cmdMatch[1].toLowerCase();
-      const sub = cmdMatch[2].toLowerCase();
-      if (!GENERIC_COMMAND_STOPWORDS.has(bin) && !sub.startsWith('-')) {
+      const bin = cmdMatch[1];
+      const sub = cmdMatch[2];
+      if (!GENERIC_COMMAND_STOPWORDS.has(bin) && !NON_COMMAND_SECOND_WORDS.has(sub) && !sub.startsWith('-')) {
         commands.push(`${bin} ${sub}`);
       }
       continue;
@@ -555,7 +563,7 @@ export function parseMarkdownSections(rawText, fileInfo = {}) {
   const filePath = String(fileInfo.filePath || '');
   const lines = text.split(/\r\n?|\n/);
   const { meta: fmMeta, startIdx: bodyStart } = parseLeadingFrontmatter(lines);
-  const topCommentMeta = extractTgCommentMeta(lines, bodyStart, Math.min(lines.length, bodyStart + 10));
+  const topCommentMeta = extractTgCommentMeta(lines, bodyStart, Math.min(lines.length, bodyStart + 12), { allowLeadingH1: true });
   const docMeta = {
     ...fmMeta,
     ...topCommentMeta,
@@ -661,6 +669,7 @@ export function parseMarkdownSections(rawText, fileInfo = {}) {
   }
 
   const entries = [];
+  const inheritDocTriggers = rawSections.length === 1;
   for (const sec of rawSections) {
     const contentStart = sec.headingLineIdx === sec.startIdx && headings.length > 0 ? sec.startIdx + 1 : sec.startIdx;
     const meaningful = countMeaningfulLines(lines, contentStart, sec.endIdx);
@@ -684,28 +693,28 @@ export function parseMarkdownSections(rawText, fileInfo = {}) {
     const headingKws = [
       ...extractHeadingKeywords(sec.title),
       ...extractHeadingKeywords(sec.parentTitle),
-      ...(headings.length === 0 ? extractHeadingKeywords(docTitle) : [])
+      ...(inheritDocTriggers ? extractHeadingKeywords(docTitle) : [])
     ];
     const auto = extractBodyBacktickTriggers(bodyForAnalysis, { sensitive: sensitive || mode === 'pointer' });
     const keywords = dedupeCap([
       ...(secMeta.keywords || []),
-      ...(headings.length === 0 ? (docMeta.keywords || []) : []),
+      ...(inheritDocTriggers ? (docMeta.keywords || []) : []),
       ...headingKws,
       ...auto.keywords
     ], MAX_KEYWORDS_PER_SECTION);
     const paths = dedupeCap([
       ...(secMeta.paths || []),
-      ...(headings.length === 0 ? (docMeta.paths || []) : []),
+      ...(inheritDocTriggers ? (docMeta.paths || []) : []),
       ...auto.paths
     ], MAX_PATHS_PER_SECTION, { lowerCaseKey: false });
     const commands = dedupeCap([
       ...(secMeta.commands || []),
-      ...(headings.length === 0 ? (docMeta.commands || []) : []),
+      ...(inheritDocTriggers ? (docMeta.commands || []) : []),
       ...auto.commands
     ], MAX_COMMANDS_PER_SECTION);
     const errorCategories = dedupeCap([
       ...(secMeta.errorCategories || []),
-      ...(headings.length === 0 ? (docMeta.errorCategories || []) : [])
+      ...(inheritDocTriggers ? (docMeta.errorCategories || []) : [])
     ], 6);
 
     const safeTitle = safeTruncateChars(redactCredentialText(sec.title), 80);
@@ -1106,14 +1115,16 @@ function scoreKeywordHitForPersonal(entry, userLow) {
   let hits = 0;
   let strongHit = false;
   for (const kw of kws) {
-    const low = String(kw || '').trim().toLowerCase();
+    const rawKw = String(kw || '').trim();
+    const low = rawKw.toLowerCase();
     if (!low) continue;
     if (/^[a-z0-9._-]+$/i.test(low)) {
       if (low.length < 3) continue;
       const rx = new RegExp(`(?<![a-z0-9_])${escapeRegex(low)}(?![a-z0-9_])`, 'i');
       if (rx.test(userLow)) {
         hits += 1;
-        if (low.length >= 5) strongHit = true;
+        const isAcronym = rawKw.length >= 3 && /^[A-Z0-9._-]+$/.test(rawKw);
+        if (low.length >= 4 || isAcronym) strongHit = true;
       }
     } else if (low.length >= 2 && userLow.includes(low)) {
       hits += 1;
@@ -1236,25 +1247,65 @@ export function renderPersonalDocReminderBlock(entry, trigger = null, maxChars =
   ].join('\n');
 }
 
+function formatShortSectionLabel(entry) {
+  const raw = String(entry?.title || entry?.docTitle || '').trim();
+  // 去掉括号中的日期、实测、初始化等冗长附注，保持目录紧凑高信噪比
+  const stripped = raw
+    .replace(/[（(][^（）()]{0,40}(?:20\d{2}|实测|初始化|过渡|备用)[^（）()]*[)）]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  let label = stripped || raw;
+  // 若节标题过于泛化（如“环境现状”），结合父节前缀提高可辨识度
+  if (/^(?:环境现状|概述|简介|说明|配置|备份|监控)$/.test(label)) {
+    const segs = String(entry?.sectionPath || '').split(' / ').map((s) => s.trim()).filter(Boolean);
+    const parent = segs.length >= 2 ? segs[segs.length - 2].split(/\s+/)[0] : '';
+    if (parent && !label.includes(parent)) label = `${parent} ${label}`;
+  }
+  return safeTruncateChars(label, 22);
+}
+
+function renderGroupedLabelLine(prefix, items, maxLabels, maxChars) {
+  const shown = [];
+  const seen = new Set();
+  let usedChars = prefix.length;
+  for (const item of items) {
+    const lbl = formatShortSectionLabel(item);
+    const key = lbl.toLowerCase();
+    if (!lbl || seen.has(key)) continue;
+    seen.add(key);
+    const sep = shown.length > 0 ? ' / ' : '';
+    if (shown.length >= maxLabels || (usedChars + sep.length + lbl.length) > maxChars) {
+      return `${prefix}${shown.join(' / ')} 等（共 ${items.length} 节）`;
+    }
+    shown.push(lbl);
+    usedChars += sep.length + lbl.length;
+  }
+  return `${prefix}${shown.join(' / ')}`;
+}
+
 /**
- * 开局 1 行极简摘要（不挤占开局 30 条记忆配额）
+ * 开局紧凑分组全量节名目录（不挤占开局 30 条记忆配额；总长硬上限约 350 token，兼顾语义联想与零正文开销）
  */
-export function renderPersonalDocsSummaryLine(entries, { residentPaths = null, maxTopics = 6 } = {}) {
+export function renderPersonalDocsSummaryLine(entries, { residentPaths = null, maxSections = 40, maxGroupChars = 340 } = {}) {
   const visible = (Array.isArray(entries) ? entries : []).filter(
     (e) => e && !(residentPaths && residentPaths.has(residentPathKey(e.filePath)))
   );
   if (visible.length === 0) return '';
-  const topics = [];
-  const seen = new Set();
-  for (const e of visible) {
-    const label = e.docTitle || e.title;
-    const key = label.toLowerCase();
-    if (!label || seen.has(key)) continue;
-    seen.add(key);
-    topics.push(label);
-    if (topics.length >= maxTopics) break;
+  const contentItems = visible.filter((e) => e.mode !== 'pointer' && !e.sensitive);
+  const pointerItems = visible.filter((e) => e.mode === 'pointer' || e.sensitive);
+
+  const lines = [
+    `【天工个人规则与环境索引】已挂载 ${visible.length} 节（相关情境自动送达；换说法或主动查阅时用 memory_search 定位后按行段 read_file）：`
+  ];
+  const halfBudget = Math.max(8, Math.floor(maxSections / 2));
+  const contentLimit = pointerItems.length === 0 ? maxSections : Math.max(halfBudget, maxSections - Math.min(pointerItems.length, halfBudget));
+  const pointerLimit = contentItems.length === 0 ? maxSections : Math.max(halfBudget, maxSections - Math.min(contentItems.length, contentLimit));
+
+  if (contentItems.length > 0) {
+    lines.push(renderGroupedLabelLine(`- 情景规则（${contentItems.length} 节，命中直出正文）：`, contentItems, contentLimit, maxGroupChars));
   }
-  const pointerCount = visible.filter((e) => e.mode === 'pointer').length;
-  const suffix = pointerCount > 0 ? `，其中 ${pointerCount} 节为敏感/环境行段指针` : '';
-  return `【天工个人规则与环境索引】已挂载 ${visible.length} 节（涵盖：${topics.join(' / ')}${visible.length > topics.length ? ' 等' : ''}${suffix}），相关情境将按需送达，也可用 memory_search 统一检索。`;
+  if (pointerItems.length > 0) {
+    lines.push(renderGroupedLabelLine(`- 环境档案（${pointerItems.length} 节，敏感指针按需定点读）：`, pointerItems, pointerLimit, maxGroupChars));
+  }
+  return lines.join('\n');
 }

@@ -131,6 +131,47 @@ describe('personal-docs 节级解析与安全隔离', () => {
     assert.ok(!sections[0].keywords.includes('secret-tool'));
   });
 
+  it('支持 # H1 下方文件级 tg 注释继承 hosts/单节关键词，并过滤报错英文句避免误收进 commands', () => {
+    const singleSecDoc = [
+      '# 服务器运维：node-x',
+      '<!-- tg: hosts=windows; mode=pointer; sensitive=true; keywords=aTrust,VictoriaMetrics,22822 -->',
+      '',
+      '## 云服务器',
+      '### node-x（2026-12-11 初始化）',
+      '内部维护信息。'
+    ].join('\n');
+    const singleRes = parseMarkdownSections(singleSecDoc, { filePath: '/tmp/notes/server-x.md' });
+    assert.equal(singleRes.length, 1);
+    assert.deepEqual(singleRes[0].hosts, ['windows']);
+    assert.ok(singleRes[0].keywords.includes('aTrust'));
+    assert.ok(singleRes[0].keywords.includes('VictoriaMetrics'));
+    assert.equal(singleRes[0].mode, 'pointer');
+
+    const cmdNoiseDoc = [
+      '# 开发避坑',
+      '## worktree 限制',
+      '删除若报 `Filename too long` 或 `Connection reset by peer`，先执行 `git worktree remove` 再清理，慎用 `git reset --hard`。'
+    ].join('\n');
+    const cmdRes = parseMarkdownSections(cmdNoiseDoc, { filePath: '/tmp/rules/dev.md' });
+    assert.equal(cmdRes.length, 1);
+    assert.ok(cmdRes[0].commands.includes('git worktree'));
+    assert.ok(cmdRes[0].commands.includes('git reset'));
+    assert.ok(!cmdRes[0].commands.includes('filename too'));
+    assert.ok(!cmdRes[0].commands.includes('connection reset'));
+
+    // 4 字母强技术词（如 Vite）与全大写缩写（如 HMR/BOM）单命中即触发
+    const hitVite = matchPersonalDocsForContext([
+      { id: 'pdoc_v', title: '前端页面排错', filePath: '/tmp/dev.md', keywords: ['Vite', 'HMR'], paths: [], commands: [], errorCategories: [] }
+    ], { invocationNum: 0, userText: '我用 Vite 改代码还是旧报错' });
+    assert.equal(hitVite.length, 1);
+
+    // 开局紧凑双分组节名目录：展示短节名（去除括号内日期/初始化附注）并区分正文与敏感指针
+    const summary = renderPersonalDocsSummaryLine([...cmdRes, ...singleRes]);
+    assert.ok(summary.includes('情景规则（1 节，命中直出正文）：worktree 限制'));
+    assert.ok(summary.includes('环境档案（1 节，敏感指针按需定点读）：node-x'));
+    assert.ok(!summary.includes('2026-12-11'));
+  });
+
   it('hosts 与 OS 标签分别独立过滤', () => {
     assert.equal(personalDocAllowsHost({ hosts: [] }, 'antigravity', 'win32'), true);
     assert.equal(personalDocAllowsHost({ hosts: ['claude'] }, 'antigravity', 'win32'), false);
