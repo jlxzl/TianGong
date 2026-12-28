@@ -3737,6 +3737,9 @@ function snapshotMemoryRow(row, triggers) {
     workspaceHash: String(row.workspace_hash || ''),
     stackTag: String(row.stack_tag || ''),
     sourceType: String(row.source_type || 'native'),
+    ...(String(row.source_type || 'native') === 'external'
+      ? { externalRef: String(row.external_ref || ''), externalState: String(row.external_state || '') }
+      : {}),
     memoryType: String(row.memory_type || 'lesson'),
     category: String(row.category || ''),
     title: String(row.title || ''),
@@ -4527,6 +4530,7 @@ const CONTENT_PATCH_FIELDS = Object.freeze({
   category: 'category',
   status: 'status',
   tier: 'tier',
+  health: 'health',
   filePath: 'file_path',
   contentHash: 'content_hash',
   reviewDueMs: 'review_due_ms',
@@ -4564,6 +4568,7 @@ export function applyMemoryPatchInTx(db, memoryId, patch = {}, { now = Date.now(
     if (key === 'memoryType' && !VALID_MEMORY_TYPES.has(String(value))) continue;
     if (key === 'status' && !VALID_MEMORY_STATUSES.has(String(value))) continue;
     if (key === 'tier' && !VALID_MEMORY_TIERS.has(String(value))) continue;
+    if (key === 'health' && !VALID_MEMORY_HEALTH.has(String(value))) continue;
     if (key === 'scope' && !VALID_MEMORY_SCOPES.has(String(value))) continue;
     if (key === 'sourceType' && !VALID_MEMORY_SOURCES.has(String(value))) continue;
     if (key === 'externalState' && value !== '' && !VALID_EXTERNAL_STATES.has(String(value))) continue;

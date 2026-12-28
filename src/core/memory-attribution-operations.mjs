@@ -22,6 +22,18 @@ import { commandOutcome, matchesOperation } from './memory-outcome.mjs';
 const IDLE_MS = 10 * 60_000;
 const cache = new Map();
 
+function normalizeMemoryFilePathKey(rawPath) {
+  const norm = String(rawPath || '').trim().replace(/\\/g, '/');
+  if (!norm) return '';
+  return (/^[A-Za-z]:\//.test(norm) || process.platform === 'win32') ? norm.toLowerCase() : norm;
+}
+
+function sameMemoryFilePath(readPath, targetPath) {
+  const left = normalizeMemoryFilePathKey(readPath);
+  const right = normalizeMemoryFilePathKey(targetPath);
+  return Boolean(left && right && left === right);
+}
+
 function relevantAction(call, memory, root, behavior) {
   if (matchesOperation(call, memory, root)) return 'command';
   if (behavior && memory.behaviors.has('answer_before_act')) return 'behavior';
@@ -270,7 +282,7 @@ function inspect(entries, participants, scope, nowMs, proof, evidence) {
         const at = triggersAt(memory, request.ts);
         if (at.unavailable) continue;
         let relation = call.readPath
-          ? (at.filePath && call.readPath === at.filePath.replace(/\\/g, '/') ? 'memory_file' : '')
+          ? (sameMemoryFilePath(call.readPath, at.filePath) ? 'memory_file' : '')
           : relevantAction(call, at, scope.workspaceRoot, behavior);
         if (!relation) continue;
         related.add(id);
@@ -302,7 +314,9 @@ export function inspectDeliveredConversation({ root, cid, scope, summary, partic
     // 缓存仅存匹配结果，无命令或对话。会话续写、替换、跨项目、触发器变化、补送都需重算。
     const stamp = createHash('sha256').update(JSON.stringify([file, String(st.ino), String(st.mtimeNs),
       String(st.ctimeNs), String(st.size), scope.workspaceHash,
-      participants.map(p => [p.id, p.first.ts, p.first.channel, p.memory.adoptedMs, p.memory.legacyAt, p.memory.triggers, p.memory.filePath, p.memory.versions?.map(v => v.id),
+      participants.map(p => [p.id, p.first.ts, p.first.channel, p.memory.adoptedMs, p.memory.legacyAt, p.memory.triggers, p.memory.filePath,
+        p.memory.versions?.map(v => [v.id, v.valid, v.filePath]),
+        p.memory.externalStateEvents,
         p.reminders?.filter(r => r.blocked).map(r => [r.ts, r.trigger])])])).digest('hex');
     let facts = cache.get(stamp);
     if (!facts || facts.last > nowMs) {

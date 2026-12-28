@@ -36,7 +36,13 @@ export function resolveClaudeRuntimePaths(pluginRootOverride = '') {
     reviewSkillPath: `${cleanRoot}/skills/review/SKILL.md`,
     uiAuditCliPath: `${cleanRoot}/dist/ui-audit-cli.mjs`,
     hygieneAuditCliPath: `${cleanRoot}/dist/hygiene-audit-cli.mjs`,
-    verificationCliPath: `${cleanRoot}/dist/verification-cli.mjs`
+    verificationCliPath: `${cleanRoot}/dist/verification-cli.mjs`,
+    contextOpsCliPath: `${cleanRoot}/dist/context-ops-cli.mjs`,
+    kbSkillPaths: {
+      audit: `${cleanRoot}/skills/kb-audit/SKILL.md`,
+      init: `${cleanRoot}/skills/kb-init/SKILL.md`,
+      sync: `${cleanRoot}/skills/kb-sync/SKILL.md`
+    }
   };
 }
 

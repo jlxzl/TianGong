@@ -79,7 +79,7 @@ function usageText() {
     '用法：node context-ops-cli.mjs <audit|init|sync|apply-memory-actions> [选项]',
     '',
     '子命令：',
-    '  audit                统一资产体检（默认 --scope all，支持 global / project）',
+    '  audit                资产体检与瘦身（带 --workspace 默认 --scope project 聚焦当前项目；不带或显式 --scope all 扫全库所有项目并输出项目分布与碎片簇；--scope global 仅扫全局规则/技能/全局记忆）',
     '  init                 新/旧项目统一建档（默认预览；--apply 落盘；--local-only 仅写私有目录；--link-agents 追加 AGENTS.md 引用）',
     '  sync                 按私有 Git 水位线算漂移与死链（--refresh-auto 刷自动区与 L2 缓存；--advance-watermark 推进水位线）',
     '  apply-memory-actions 按 JSON 动作清单批量执行记忆处置（--file <actions.json>，支持 --dry-run）',
@@ -143,14 +143,24 @@ export function runContextOpsCli(argv = process.argv.slice(2)) {
 
   try {
     if (subcommand === 'audit') {
+      const requestedScope = String(flags.scope || '').trim().toLowerCase();
+      const effectiveScope = requestedScope || (flags.workspace ? 'project' : 'all');
+      const effectiveWorkspace = flags.workspace || (effectiveScope === 'project' ? process.cwd() : '');
       const report = runUnifiedAssetAudit({
         ...common,
-        workspaceRoot: flags.workspace || '',
-        scope: flags.scope || (flags.workspace ? 'all' : 'global'),
+        workspaceRoot: effectiveWorkspace,
+        scope: effectiveScope,
         ...(flags['since-days'] ? { sinceDays: Number(flags['since-days']) } : {}),
         ...(flags['stale-days'] ? { staleDays: Number(flags['stale-days']) } : {}),
         ...(flags['zombie-days'] ? { zombieDays: Number(flags['zombie-days']) } : {})
       });
+      if (!report.ok) {
+        return {
+          exitCode: CLI_EXIT_CODES.ERROR,
+          stdout: asText ? '' : JSON.stringify(redactCredentialsDeep(report).value, null, 2),
+          stderr: asText ? `${report.message || report.code || '资产体检执行失败'}\n${formatDoneLine('context-ops-audit', { ok: false, exit: CLI_EXIT_CODES.ERROR, outcome: CLI_OUTCOMES.ERROR })}` : ''
+        };
+      }
       const exitCode = report.status === 'needs_attention'
         ? CLI_EXIT_CODES.NEEDS_DECISION
         : (report.status === 'warn' ? CLI_EXIT_CODES.OK_WITH_WARNINGS : CLI_EXIT_CODES.OK);

@@ -150,7 +150,7 @@ export function evaluatePortableCodegraphAwakening({ host, cwd, prompt, ledger, 
   }
 }
 
-const PORTABLE_KB_SLASH_RE = /(?:^|[\s(（【\[])\/kb(?:\s+(audit|init|sync))?(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
+const PORTABLE_KB_SLASH_RE = /(?:^|[\s(（【\[])\/kb(?:-(audit|init|sync)|\s+(audit|init|sync))(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
 const PORTABLE_KB_AUDIT_RE = /(?:评估|体检|盘点|清理|核验|复核).{0,16}(?:过时|冗余)?(?:记忆|外部记忆|项目规则|项目文档|知识资产)|(?:记忆|规则|项目文档).{0,12}(?:哪些过时|有没有过时|定期评估|整体评估)/i;
 const PORTABLE_KB_SINGLE_CORRECTION_RE = /(?:这|那|该|刚才这|刚才那)条.{0,8}记忆|#memory-stale\b/i;
 const PORTABLE_KB_INIT_RE = /(?:给|为)?(?:这个|当前|该)?(?:新|旧|老)?项目.{0,12}(?:初始化|建档|创建|建立).{0,16}(?:索引|项目地图|宏观地图|文档索引)/i;
@@ -159,7 +159,7 @@ const PORTABLE_KB_SYNC_RE = /(?:同步|刷新|更新).{0,14}(?:项目地图|宏�
 /**
  * 跨宿主便携版 /kb（audit | init | sync）自然语言与显式指令按需唤醒
  */
-export function evaluatePortableKbAwakening({ cwd, prompt, guardSettings }) {
+export function evaluatePortableKbAwakening({ host = '', cwd, prompt, guardSettings, runtimePaths }) {
   try {
     if (!guardSettings?.enabled) return null;
     const raw = String(prompt || '').trim();
@@ -167,9 +167,8 @@ export function evaluatePortableKbAwakening({ cwd, prompt, guardSettings }) {
     const slash = PORTABLE_KB_SLASH_RE.exec(raw);
     let mode = '';
     if (slash) {
-      mode = ['audit', 'init', 'sync'].includes(String(slash[1] || 'audit').toLowerCase())
-        ? String(slash[1] || 'audit').toLowerCase()
-        : 'audit';
+      const matched = String(slash[1] || slash[2] || '').toLowerCase();
+      mode = ['audit', 'init', 'sync'].includes(matched) ? matched : '';
     } else if (!PORTABLE_KB_SINGLE_CORRECTION_RE.test(raw) && !/(?:不要|不用|别|无需)\s*(?:评估|体检|盘点|清理|核验|复核|初始化|建档|同步|更新)/.test(raw)) {
       if (PORTABLE_KB_SYNC_RE.test(raw)) mode = 'sync';
       else if (PORTABLE_KB_INIT_RE.test(raw)) mode = 'init';
@@ -178,16 +177,20 @@ export function evaluatePortableKbAwakening({ cwd, prompt, guardSettings }) {
     if (!mode) return null;
     const cleanCwd = String(cwd || '').replace(/\\/g, '/').trim();
     const wsArg = cleanCwd ? ` --workspace "${cleanCwd}"` : '';
+    const cliPath = runtimePaths?.contextOpsCliPath
+      || (runtimePaths?.runtimeRoot ? `${String(runtimePaths.runtimeRoot).replace(/\\/g, '/').replace(/\/+$/, '')}/dist/context-ops-cli.mjs` : '<PLUGIN_ROOT>/dist/context-ops-cli.mjs');
+    const skillPath = runtimePaths?.kbSkillPaths?.[mode]
+      || (host === 'codex' ? `tiangong-kb-${mode}/SKILL.md` : `kb-${mode}/SKILL.md`);
     const cmd = mode === 'init'
-      ? `node "<PLUGIN_ROOT>/dist/context-ops-cli.mjs" init${wsArg} --json`
+      ? `node "${cliPath}" init${wsArg} --json`
       : mode === 'sync'
-        ? `node "<PLUGIN_ROOT>/dist/context-ops-cli.mjs" sync${wsArg} --refresh-auto --json`
-        : `node "<PLUGIN_ROOT>/dist/context-ops-cli.mjs" audit${wsArg} --scope all --json`;
+        ? `node "${cliPath}" sync${wsArg} --refresh-auto --json`
+        : `node "${cliPath}" audit${wsArg} --scope ${cleanCwd ? 'project' : 'all'} --json`;
     return {
       mode,
       text: [
-        `【天工知识资产与项目导航唤醒（/kb ${mode}）】`,
-        `请先运行确定性 CLI 获取账单：\`${cmd}\`，再对照真实代码核实并经用户确认后落盘（单次跳过 #skip-kb）。`
+        `【天工知识资产与项目导航唤醒（/kb-${mode}）】`,
+        `请先按 \`${skillPath}\` 运行确定性 CLI 获取账单：\`${cmd}\`，再对照真实代码核实并经用户确认后落盘（单次跳过 #skip-kb）。`
       ].join('\n')
     };
   } catch {

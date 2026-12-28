@@ -9,7 +9,7 @@ import { dispatchCandidateKey, readMemoryIndex, readMemorySnapshotInTx } from '.
 import { hostAllows, matchCommandPattern } from './memory-delivery-format.mjs';
 import { matchGlob } from './path-glob.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
-import { assertManagedFile, readImportEnabledForDelivery } from './tiangong-home.mjs';
+import { assertManagedFile, readImportEnabledForDelivery, unsafeMemoryPath } from './tiangong-home.mjs';
 import { scoreKeywordHit } from '../modules/quota-guard/memory-delivery.mjs';
 
 const DELIVERY_CHANNELS = new Set(['session_start', 'dispatch_brief', 'context_reminder', 'guard', 'memory_get']);
@@ -30,12 +30,26 @@ function memoryTopics(e) {
   return topics;
 }
 
+function safeExternalRef(ref) {
+  const s = String(ref || '').trim();
+  return s && !unsafeMemoryPath(s) ? s : '';
+}
+
+function resolveAttributionFilePath(snapshot, row) {
+  if (!snapshot) return '';
+  if (snapshot.sourceType === 'native') return String(snapshot.filePath || '');
+  if (snapshot.sourceType === 'external' && String(row?.external_state || '') === 'active') {
+    return safeExternalRef(row?.external_ref);
+  }
+  return '';
+}
+
 // 仅读取本项目有效记忆与可跨项目使用的记忆。技术栈以已发布到本项目的索引为准。
 // 快照沿用送达层的凭据检查，停用的外部记忆连标题也不展示。
 export function readScanMemories(db, { dataDir, wsHash, nowMs, snapshots }) {
   const memories = new Map();
   const rows = db.prepare(`
-    SELECT id, scope, source_type FROM project_memories
+    SELECT id, scope, source_type, external_ref, external_state FROM project_memories
     WHERE status = 'active' AND created_ms <= ?
       AND (source_type <> 'external' OR external_state = 'active')
       AND ((workspace_hash = ? AND workspace_hash <> '' AND scope IN ('project_private', 'project_shared'))
@@ -67,8 +81,9 @@ export function readScanMemories(db, { dataDir, wsHash, nowMs, snapshots }) {
     const topics = memoryTopics(m.sourceEvidence);
     memories.set(m.id, {
       memoryId: m.id, title: redactCredentialText(m.title), scope: m.scope, adoptedMs, topics,
-      memoryType: m.memoryType, category: m.category, topicTimes: new Map(),
-      filePath: m.sourceType === 'native' ? m.filePath : '',
+      sourceType: m.sourceType, memoryType: m.memoryType, category: m.category, topicTimes: new Map(),
+      filePath: resolveAttributionFilePath(m, row),
+      convertedFromRef: safeExternalRef(m.sourceEvidence?.convertedFrom?.externalRef),
       codeAnchors: m.workspaceHash === wsHash ? m.codeAnchors : [],
       proposalId: decision ? proposalId : null,
       legacyAt: upgrade.memories > 0 ? upgrade.at : null,
@@ -76,17 +91,46 @@ export function readScanMemories(db, { dataDir, wsHash, nowMs, snapshots }) {
     });
   }
   // 批量取版本边界。只保留判定所需字段，不把历史正文带进扫描输出。
-  const versions = db.prepare(`SELECT memory_id,id,ts,after_json FROM memory_revisions
+  const versions = db.prepare(`SELECT memory_id,id,ts,action,after_json FROM memory_revisions
     WHERE memory_id IN (SELECT value FROM json_each(?)) AND ts<=? ORDER BY ts,id`);
+  const externalHistoryIds = new Set();
+  for (const m of memories.values()) {
+    if (m.sourceType === 'external' || m.convertedFromRef) externalHistoryIds.add(m.memoryId);
+  }
   for (const r of versions.iterate(JSON.stringify([...memories.keys()]), nowMs)) {
     const entry = memories.get(r.memory_id);
     const snap = parseObject(r.after_json);
-    const valid = snap.id === r.memory_id && Array.isArray(snap.triggers) && snap.status === 'active' &&
+    if (snap.sourceType === 'external') externalHistoryIds.add(r.memory_id);
+    const extActive = snap.sourceType !== 'external' ||
+      (r.action !== 'dismiss' && (!snap.externalState || snap.externalState === 'active'));
+    const valid = snap.id === r.memory_id && Array.isArray(snap.triggers) && snap.status === 'active' && extActive &&
       (snap.scope === 'global' || (snap.scope === 'stack' ? entry.scope === 'stack' : snap.workspaceHash === wsHash));
+    const versionFilePath = !valid ? '' : (snap.sourceType === 'external'
+      ? safeExternalRef(snap.externalRef || (entry.sourceType === 'external' ? entry.filePath : entry.convertedFromRef))
+      : String(snap.filePath || ''));
     (entry.versions ??= []).push({ ts: r.ts, id: r.id, valid, scope: snap.scope, category: snap.category,
-      memoryType: snap.memoryType, topics: memoryTopics(snap.sourceEvidence), filePath: snap.filePath,
+      sourceType: String(snap.sourceType || entry.sourceType || 'native'),
+      memoryType: snap.memoryType, topics: memoryTopics(snap.sourceEvidence),
+      filePath: versionFilePath,
       output: valid && snap.triggers.some(t => t.kind === 'command') ? outputContract(snap.body) : '',
       triggers: valid ? snap.triggers : [] });
+  }
+  // 外部记忆的非 dismiss 状态变更（paused/deleted/unreachable/active）仅记于 memory_events，回放时须一并还原历史可用窗口
+  if (externalHistoryIds.size > 0) {
+    const extStates = db.prepare(`
+      SELECT memory_id, ts, event_type, detail_json FROM memory_events
+      WHERE memory_id IN (SELECT value FROM json_each(?))
+        AND event_type IN ('source_state', 'source_deleted') AND ts <= ?
+      ORDER BY ts, id
+    `);
+    for (const ev of extStates.iterate(JSON.stringify([...externalHistoryIds]), nowMs)) {
+      const entry = memories.get(ev.memory_id);
+      if (!entry) continue;
+      const d = parseObject(ev.detail_json);
+      const state = ev.event_type === 'source_deleted' ? 'deleted' : String(d.state || '');
+      if (!state) continue;
+      (entry.externalStateEvents ??= []).push({ ts: ev.ts, state });
+    }
   }
   // 明确的已采纳、已合并主题才建立关联。剔除、被改判的记录不产生关联。
   for (const d of db.prepare(`
@@ -127,7 +171,16 @@ export function triggersAt(memory, ts) {
     if (!version?.valid) return { ...memory, unavailable: true, triggers: [], topics: new Set(),
       topicTimes: new Map(), filePath: '', ...triggerFields([]) };
     memory = { ...memory, triggers: version.triggers, topics: version.topics, category: version.category,
+      sourceType: version.sourceType || memory.sourceType,
       memoryType: version.memoryType, filePath: version.filePath || '', ...triggerFields(version.triggers) };
+  }
+  // 外部记忆历史停用窗口（paused/deleted/unreachable -> active）不可参与归因
+  if (memory.sourceType === 'external' && memory.externalStateEvents?.length) {
+    const stateAt = memory.externalStateEvents.findLast((ev) => ev.ts <= ts);
+    if (stateAt && stateAt.state !== 'active') {
+      return { ...memory, unavailable: true, triggers: [], topics: new Set(),
+        topicTimes: new Map(), filePath: '', ...triggerFields([]) };
+    }
   }
   // 调用约定随修订变化，不能拿最新输出口径回判旧命令。
   if (version?.output) memory = { ...memory, output: version.output };

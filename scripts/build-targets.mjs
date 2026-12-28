@@ -52,9 +52,17 @@ export const SKILL_DISTRIBUTION_MANIFEST = Object.freeze({
     targets: Object.freeze(['ag', 'claude', 'codex']),
     codexName: 'tiangong-repo-watch'
   }),
-  kb: Object.freeze({
+  'kb-audit': Object.freeze({
     targets: Object.freeze(['ag', 'claude', 'codex']),
-    codexName: 'tiangong-kb'
+    codexName: 'tiangong-kb-audit'
+  }),
+  'kb-init': Object.freeze({
+    targets: Object.freeze(['ag', 'claude', 'codex']),
+    codexName: 'tiangong-kb-init'
+  }),
+  'kb-sync': Object.freeze({
+    targets: Object.freeze(['ag', 'claude', 'codex']),
+    codexName: 'tiangong-kb-sync'
   }),
   evolve: Object.freeze({ targets: Object.freeze(['ag']) }),
   'flow-image': Object.freeze({ targets: Object.freeze(['ag']) }),

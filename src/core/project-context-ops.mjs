@@ -12,6 +12,8 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSyn
 import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry } from './atomic-fs.mjs';
 import { detectCodegraphWorkspace } from './codegraph-detect.mjs';
+import { openEvolutionDb } from './evolution-store.mjs';
+import { resolvePluginDataDir } from './friction-log.mjs';
 import {
   DEFAULT_PROJECT_DOC_EXCLUDES,
   discoverProjectDocFiles,
@@ -19,6 +21,7 @@ import {
   readPrivateProjectDocsConfig,
   writePrivateProjectDocsConfig
 } from './personal-docs.mjs';
+import { redactCredentialText } from './privacy-redact.mjs';
 import { getRepoTiangongPath, REPO_PROCESS_FILE_REL_PATHS, REPO_REL, resolveRepoPrincipleDocPaths } from './repo-tiangong.mjs';
 import { resolveTiangongHomeForData } from './tiangong-home.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
@@ -100,7 +103,7 @@ export function getPrivateProjectMapPath(workspaceRoot, opts = {}) {
   return join(getProjectPrivateDir(ctx.wsHash, opts), 'project-map.md');
 }
 
-function runGitSafe(cwd, args) {
+function runGitSafe(cwd, args, { trim = true } = {}) {
   try {
     const out = execFileSync('git', args, {
       cwd,
@@ -110,10 +113,24 @@ function runGitSafe(cwd, args) {
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true
     });
-    return { ok: true, stdout: String(out || '').trim() };
+    const raw = String(out || '');
+    return { ok: true, stdout: trim ? raw.trim() : raw.replace(/(?:\r?\n)+$/, '') };
   } catch {
     return { ok: false, stdout: '' };
   }
+}
+
+function unquoteGitPath(raw) {
+  const s = String(raw || '').trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    return s.slice(1, -1).replace(/\\([\\"tnr])/g, (_, ch) => {
+      if (ch === 't') return '\t';
+      if (ch === 'n') return '\n';
+      if (ch === 'r') return '\r';
+      return ch;
+    });
+  }
+  return s;
 }
 
 function isInsideRoot(rootReal, absPath) {
@@ -318,6 +335,111 @@ function parseProjectCommandsAndStack(normRoot) {
   return { stacks: Array.from(stacks), commands: commands.slice(0, 16), manifestHashes };
 }
 
+const MODULE_CONTAINER_DIRS = new Set([
+  'src', 'packages', 'apps', 'skills', 'modules', 'services', 'lib', 'internal', 'cmd', 'components', 'plugins', 'sidecars'
+]);
+const NESTED_MODULE_GROUPS = new Set(['modules', 'adapters', 'services', 'features', 'domains', 'plugins']);
+
+function collectModuleDirs(normRoot) {
+  const found = [];
+  const pushChildren = (relBase, recurseNested) => {
+    const absBase = join(normRoot, relBase);
+    let ents;
+    try { ents = readdirSync(absBase, { withFileTypes: true }); } catch { return; }
+    ents.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of ents) {
+      if (found.length >= 120) break;
+      if (!ent.isDirectory() || ent.isSymbolicLink() || ent.name.startsWith('.')) continue;
+      if (IGNORED_TOP_DIRS.has(ent.name.toLowerCase())) continue;
+      const rel = `${relBase}/${ent.name}`;
+      found.push(rel);
+      if (recurseNested && NESTED_MODULE_GROUPS.has(ent.name.toLowerCase())) {
+        pushChildren(rel, false);
+      }
+    }
+  };
+  let rootEnts;
+  try { rootEnts = readdirSync(normRoot, { withFileTypes: true }); } catch { return []; }
+  rootEnts.sort((a, b) => a.name.localeCompare(b.name));
+  for (const ent of rootEnts) {
+    if (found.length >= 120) break;
+    if (!ent.isDirectory() || ent.isSymbolicLink() || ent.name.startsWith('.')) continue;
+    if (!MODULE_CONTAINER_DIRS.has(ent.name.toLowerCase())) continue;
+    pushChildren(ent.name, true);
+  }
+  return found;
+}
+
+function collectProjectMemoryStatsAndBrokenAnchors(wsCtx, opts = {}, { checkBroken = false } = {}) {
+  let activeCount = 0;
+  const brokenAnchors = [];
+  let db = null;
+  try {
+    db = openEvolutionDb({ dataDir: resolvePluginDataDir({ dataDir: opts.dataDir }), readOnly: true });
+    if (!db) return { activeCount, brokenAnchors };
+    const rows = db.prepare(`
+      SELECT id, title, guidance, description, why, how_to_apply
+      FROM project_memories
+      WHERE workspace_hash = ? AND status <> 'archived'
+        AND (source_type <> 'external' OR external_state <> 'dismissed')
+      ORDER BY id ASC
+    `).all(wsCtx.wsHash);
+    activeCount = rows.length;
+    if (!checkBroken || rows.length === 0) return { activeCount, brokenAnchors };
+
+    const ids = rows.map((r) => Number(r.id));
+    const pathTriggers = new Map();
+    const trRows = db.prepare(`
+      SELECT memory_id, value FROM memory_triggers
+      WHERE kind = 'path' AND memory_id IN (SELECT value FROM json_each(?))
+    `).all(JSON.stringify(ids));
+    for (const tr of trRows) {
+      const mid = Number(tr.memory_id);
+      if (!pathTriggers.has(mid)) pathTriggers.set(mid, []);
+      pathTriggers.get(mid).push(String(tr.value || ''));
+    }
+
+    for (const r of rows) {
+      const text = `${r.title || ''}\n${r.description || ''}\n${r.guidance || ''}\n${r.why || ''}\n${r.how_to_apply || ''}`;
+      const broken = findBrokenRepoPaths(wsCtx.normRoot, text);
+      for (const pt of pathTriggers.get(Number(r.id)) || []) {
+        if (!pt.includes('*') && !pt.includes('?') && pt.includes('/')) {
+          const abs = resolve(wsCtx.normRoot, pt);
+          if (isInsideRoot(wsCtx.normRoot, abs) && !existsSync(abs) && !broken.includes(pt)) broken.push(pt);
+        }
+      }
+      if (broken.length > 0) {
+        brokenAnchors.push({
+          id: Number(r.id),
+          title: redactCredentialText(String(r.title || '')),
+          brokenPaths: broken.slice(0, 6)
+        });
+      }
+    }
+  } catch { /* Fail-Open */ } finally {
+    try { db?.close(); } catch { /* noop */ }
+  }
+  return { activeCount, brokenAnchors };
+}
+
+function collectCandidateMdFiles(dirPath, rootDir, out, depth = 0) {
+  if (depth > 3 || out.length >= 40) return;
+  let ents;
+  try { ents = readdirSync(dirPath, { withFileTypes: true }); } catch { return; }
+  ents.sort((a, b) => a.name.localeCompare(b.name));
+  for (const ent of ents) {
+    if (out.length >= 40) break;
+    if (ent.isSymbolicLink() || ent.name.startsWith('.')) continue;
+    const abs = join(dirPath, ent.name);
+    if (ent.isDirectory()) {
+      if (ARCHIVE_DOC_SEGMENTS.has(ent.name.toLowerCase())) continue;
+      collectCandidateMdFiles(abs, rootDir, out, depth + 1);
+    } else if (ent.isFile() && extname(ent.name).toLowerCase() === '.md') {
+      out.push({ abs, rel: normalizeSlashes(relative(rootDir, abs)) });
+    }
+  }
+}
+
 function discoverCandidateDocDirectories(normRoot) {
   const candidates = [];
   const docRoots = ['docs', 'doc', 'architecture', 'design'];
@@ -326,23 +448,33 @@ function discoverCandidateDocDirectories(normRoot) {
     const st = lstatSync(abs, { throwIfNoEntry: false });
     if (!st || !st.isDirectory() || st.isSymbolicLink()) continue;
     const exclude = [];
-    let activeMdCount = 0;
     const subEnts = readdirSync(abs, { withFileTypes: true });
     for (const ent of subEnts) {
       if (ent.isSymbolicLink() || ent.name.startsWith('.')) continue;
-      if (ent.isDirectory()) {
-        if (ARCHIVE_DOC_SEGMENTS.has(ent.name.toLowerCase())) {
-          exclude.push(`${rootName}/${ent.name}/**`);
-        } else {
-          const stats = countDirSourceStats(join(abs, ent.name), 3);
-          activeMdCount += stats.exts['.md'] || 0;
-        }
-      } else if (ent.isFile() && extname(ent.name).toLowerCase() === '.md') {
-        activeMdCount += 1;
+      if (ent.isDirectory() && ARCHIVE_DOC_SEGMENTS.has(ent.name.toLowerCase())) {
+        exclude.push(`${rootName}/${ent.name}/**`);
       }
     }
-    if (activeMdCount > 0) {
-      candidates.push({ path: rootName, mode: 'auto', exclude, activeMdCount });
+    const activeFiles = [];
+    collectCandidateMdFiles(abs, normRoot, activeFiles, 0);
+    if (activeFiles.length > 0) {
+      const brokenSampleDocs = [];
+      for (const f of activeFiles.slice(0, 25)) {
+        try {
+          const fSt = statSync(f.abs);
+          if (!fSt.isFile() || fSt.size > 256 * 1024) continue;
+          const broken = findBrokenRepoPaths(normRoot, readFileSync(f.abs, 'utf8'));
+          if (broken.length > 0) brokenSampleDocs.push({ file: f.rel, brokenPaths: broken.slice(0, 5) });
+        } catch { /* ignore */ }
+      }
+      candidates.push({
+        path: rootName,
+        mode: 'auto',
+        exclude,
+        activeMdCount: activeFiles.length,
+        sampleFiles: activeFiles.slice(0, 15).map((f) => f.rel),
+        brokenSampleDocs
+      });
     }
   }
   return candidates;
@@ -431,11 +563,22 @@ export function inspectProjectStructure(workspaceRoot, opts = {}) {
     }
   }
 
-  // Git 现状
+  // Git 现状（含 .gitignore 对 .tiangong 共享文件的忽略检测）
   const headRes = runGitSafe(ctx.normRoot, ['rev-parse', 'HEAD']);
   const branchRes = runGitSafe(ctx.normRoot, ['rev-parse', '--abbrev-ref', 'HEAD']);
   const commitCountRes = runGitSafe(ctx.normRoot, ['rev-list', '--count', 'HEAD']);
   const gitCommitCount = commitCountRes.ok ? Math.trunc(Number(commitCountRes.stdout) || 0) : 0;
+  const isGitRepo = headRes.ok && Boolean(headRes.stdout);
+  const ignoredPaths = [];
+  if (isGitRepo) {
+    for (const rel of [REPO_REL.projectMap, REPO_REL.policy]) {
+      const igRes = runGitSafe(ctx.normRoot, ['check-ignore', rel]);
+      if (igRes.ok && igRes.stdout) ignoredPaths.push(rel);
+    }
+  }
+
+  const moduleDirs = collectModuleDirs(ctx.normRoot);
+  const memStats = collectProjectMemoryStatsAndBrokenAnchors(ctx, opts, { checkBroken: false });
 
   const sharedMapPath = getRepoTiangongPath(ctx.normRoot, 'projectMap');
   const privateMapPath = getPrivateProjectMapPath(ctx.normRoot, opts);
@@ -449,6 +592,8 @@ export function inspectProjectStructure(workspaceRoot, opts = {}) {
     projectKind: isNewProject ? 'new' : 'existing',
     stacks,
     topDirs,
+    moduleDirs,
+    existingProjectMemoriesCount: memStats.activeCount,
     totalSourceFiles,
     totalCodegraphFiles,
     commands,
@@ -473,10 +618,11 @@ export function inspectProjectStructure(workspaceRoot, opts = {}) {
       privateExists: Boolean(privateMapPath && existsSync(privateMapPath))
     },
     git: {
-      isRepo: headRes.ok && Boolean(headRes.stdout),
+      isRepo: isGitRepo,
       head: headRes.stdout || '',
       branch: branchRes.stdout || '',
-      commitCount: gitCommitCount
+      commitCount: gitCommitCount,
+      ignoredPaths
     }
   };
 }
@@ -602,7 +748,9 @@ export function writeProjectSyncWatermark(workspaceRoot, snapshot, opts = {}) {
     lastSyncedCommit: snapshot.git?.head || '',
     syncedAtMs: Number(opts.now || Date.now()),
     localOnly: Boolean(opts.localOnly),
+    semanticPending: hasUnfilledSemanticPlaceholder(mapText),
     topDirs: snapshot.topDirs.map((d) => d.name),
+    moduleDirs: Array.isArray(snapshot.moduleDirs) ? snapshot.moduleDirs : [],
     manifestHashes: snapshot.manifestHashes || {},
     referencedPaths: extractRepoReferencedPaths(mapText)
   };
@@ -704,6 +852,11 @@ export function runProjectInit(workspaceRoot, opts = {}) {
   const agentsPath = join(snapshot.workspaceRoot, 'AGENTS.md');
   const agentsHasLink = existsSync(agentsPath) && readFileSync(agentsPath, 'utf8').includes(REPO_REL.projectMap);
 
+  const ignoredByGit = localOnly ? [] : (snapshot.git?.ignoredPaths || []);
+  const brokenCandidateDocs = snapshot.projectDocs.recommendedSources
+    .flatMap((s) => s.brokenSampleDocs || [])
+    .slice(0, 15);
+
   const plan = {
     projectKind: snapshot.projectKind,
     localOnly,
@@ -711,7 +864,11 @@ export function runProjectInit(workspaceRoot, opts = {}) {
     mapAction: existingMap ? 'refresh_auto_preserve_semantic' : 'create_map',
     semanticNeedsFill: hasUnfilledSemanticPlaceholder(nextMapContent),
     newDocSourcesToMount: newSourcesToMount,
-    suggestAgentsLink: !localOnly && existsSync(agentsPath) && !agentsHasLink,
+    brokenCandidateDocs,
+    existingProjectMemoriesCount: snapshot.existingProjectMemoriesCount || 0,
+    ignoredByGit,
+    recommendLocalOnly: !localOnly && ignoredByGit.length > 0,
+    suggestAgentsLink: !localOnly && existsSync(agentsPath) && !agentsHasLink && !ignoredByGit.includes(REPO_REL.projectMap),
     suggestCodegraphInit: !snapshot.codegraph.indexed && snapshot.codegraph.recommended
   };
 
@@ -824,11 +981,36 @@ export function runProjectSync(workspaceRoot, opts = {}) {
     }
   }
 
-  // 2. 顶层目录与构建清单指纹对比
+  // 1b. 工作区未提交变更探测（保留前导状态空格、不传 -uall 防大仓阻塞，支持提交前即跑 /kb-sync 同步）
+  const uncommittedChanges = [];
+  if (snapshot.git.isRepo) {
+    const stRes = runGitSafe(snapshot.workspaceRoot, ['-c', 'core.quotepath=false', 'status', '--porcelain'], { trim: false });
+    if (stRes.ok && stRes.stdout) {
+      for (const line of stRes.stdout.split(/\r?\n/)) {
+        if (!line || line.length < 4) continue;
+        const rawCode = line.slice(0, 2);
+        const code = rawCode.trim();
+        let filePart = line.slice(3).trim();
+        if ((rawCode.includes('R') || rawCode.includes('C')) && filePart.includes(' -> ')) {
+          filePart = filePart.split(' -> ').pop().trim();
+        }
+        filePart = normalizeSlashes(unquoteGitPath(filePart));
+        if (filePart) uncommittedChanges.push({ status: code, path: filePart });
+      }
+    }
+  }
+
+  // 2. 顶层目录、二级业务模块目录与构建清单指纹对比
   const prevDirs = new Set(Array.isArray(watermark?.topDirs) ? watermark.topDirs : []);
   const curDirs = new Set(snapshot.topDirs.map((d) => d.name));
   const addedTopDirs = watermark ? snapshot.topDirs.map((d) => d.name).filter((d) => !prevDirs.has(d)) : [];
   const removedTopDirs = watermark ? Array.from(prevDirs).filter((d) => !curDirs.has(d)) : [];
+
+  const hasPrevModuleDirs = Array.isArray(watermark?.moduleDirs);
+  const prevModDirs = new Set(hasPrevModuleDirs ? watermark.moduleDirs : []);
+  const curModDirs = new Set(snapshot.moduleDirs || []);
+  const addedModuleDirs = hasPrevModuleDirs ? (snapshot.moduleDirs || []).filter((d) => !prevModDirs.has(d)) : [];
+  const removedModuleDirs = hasPrevModuleDirs ? Array.from(prevModDirs).filter((d) => !curModDirs.has(d)) : [];
 
   const prevManifests = watermark?.manifestHashes || {};
   const curManifests = snapshot.manifestHashes || {};
@@ -837,7 +1019,7 @@ export function runProjectSync(workspaceRoot, opts = {}) {
     if (watermark && prevManifests[key] !== curManifests[key]) changedManifests.push(key);
   }
 
-  // 3. 路径死链核查（项目地图 + 顶层规则文件 + 已挂载 L2 文档）
+  // 3. 四方路径死链核查（项目地图 + 顶层规则文件 + 已挂载 L2 文档 + 当前项目活跃记忆）与失效 L2 源
   const brokenPathsByFile = [];
   const checkFileBroken = (rel, abs) => {
     if (!existsSync(abs)) return;
@@ -854,13 +1036,21 @@ export function runProjectSync(workspaceRoot, opts = {}) {
   for (const f of l2Before.files.slice(0, 80)) {
     checkFileBroken(f.relPath, f.filePath);
   }
+  const missingDocSources = snapshot.projectDocs.configuredSources
+    .filter((s) => !s.exists)
+    .map((s) => ({ path: s.path, origin: s.origin }));
+  const wsCtxForMem = resolveWorkspaceCtx(snapshot.workspaceRoot);
+  const brokenMemoryAnchors = wsCtxForMem
+    ? collectProjectMemoryStatsAndBrokenAnchors(wsCtxForMem, opts, { checkBroken: true }).brokenAnchors
+    : [];
 
-  // 4. 变更文档汇总
+  // 4. 变更文档汇总（合并已提交与未提交 .md 变更）
   const changedDocs = [
     ...gitChanges.added,
     ...gitChanges.modified,
     ...gitChanges.deleted,
-    ...gitChanges.renamed.map((r) => r.to)
+    ...gitChanges.renamed.map((r) => r.to),
+    ...uncommittedChanges.map((u) => u.path)
   ].filter((p) => /\.md$/i.test(p));
 
   const semanticPlaceholder = mapExists && hasUnfilledSemanticPlaceholder(mapText);
@@ -870,11 +1060,15 @@ export function runProjectSync(workspaceRoot, opts = {}) {
     watermarkUnreachable ||
     addedTopDirs.length > 0 ||
     removedTopDirs.length > 0 ||
+    addedModuleDirs.length > 0 ||
+    removedModuleDirs.length > 0 ||
     changedManifests.length > 0 ||
-    brokenPathsByFile.length > 0
+    brokenPathsByFile.length > 0 ||
+    brokenMemoryAnchors.length > 0 ||
+    missingDocSources.length > 0
   );
 
-  // 5. 按需刷新自动事实区与 L2 缓存
+  // 5. 按需刷新自动事实区与 L2 缓存（未建档时拒绝空推进水位线）
   let autoRefreshed = false;
   if (opts.refreshAuto && mapExists) {
     const autoBlock = renderProjectMapAutoBlock(snapshot);
@@ -886,10 +1080,16 @@ export function runProjectSync(workspaceRoot, opts = {}) {
   }
   const l2Index = loadProjectDocsIndex(snapshot.workspaceRoot, { ...opts, noCache: Boolean(opts.refreshAuto) });
 
+  const initialized = Boolean(watermark || mapExists);
   let watermarkAdvanced = false;
+  let watermarkBlockedReason = '';
   if (opts.advanceWatermark) {
-    const wmRes = writeProjectSyncWatermark(snapshot.workspaceRoot, snapshot, { ...opts, localOnly });
-    watermarkAdvanced = wmRes.ok;
+    if (!initialized) {
+      watermarkBlockedReason = 'not_initialized';
+    } else {
+      const wmRes = writeProjectSyncWatermark(snapshot.workspaceRoot, snapshot, { ...opts, localOnly });
+      watermarkAdvanced = wmRes.ok;
+    }
   }
 
   return {
@@ -897,7 +1097,7 @@ export function runProjectSync(workspaceRoot, opts = {}) {
     workspaceRoot: snapshot.workspaceRoot,
     wsHash: snapshot.wsHash,
     localOnly,
-    initialized: Boolean(watermark || mapExists),
+    initialized,
     mapExists,
     lastSyncedCommit: watermark?.lastSyncedCommit || '',
     currentCommit: snapshot.git.head || '',
@@ -907,11 +1107,16 @@ export function runProjectSync(workspaceRoot, opts = {}) {
       watermarkUnreachable,
       addedTopDirs,
       removedTopDirs,
+      addedModuleDirs,
+      removedModuleDirs,
       changedManifests,
       changedDocs: Array.from(new Set(changedDocs)).slice(0, 40),
+      uncommittedChanges: uncommittedChanges.slice(0, 40),
       deletedFilesCount: gitChanges.deleted.length,
       renamedFilesCount: gitChanges.renamed.length,
       brokenPathsByFile,
+      brokenMemoryAnchors: brokenMemoryAnchors.slice(0, 20),
+      missingDocSources,
       semanticPlaceholder,
       needsSemanticUpdate
     },
@@ -923,7 +1128,8 @@ export function runProjectSync(workspaceRoot, opts = {}) {
     codegraph: snapshot.codegraph,
     actions: {
       autoRefreshed,
-      watermarkAdvanced
+      watermarkAdvanced,
+      ...(watermarkBlockedReason ? { watermarkBlockedReason } : {})
     }
   };
 }
@@ -938,12 +1144,25 @@ export function formatProjectOpsText(mode, res) {
       `【天工项目建档（${res.applied ? '已落盘' : '预览'}）】${res.snapshot.name}（${res.plan.projectKind === 'new' ? '新项目' : '旧项目接管'}）`,
       `- 存放模式：${res.plan.localOnly ? '纯本机私有（--local-only，零改动仓库）' : '共享与私有分离（地图与文档源入仓，水位线与缓存放本机）'}`,
       `- 项目地图：${res.plan.mapTarget}（${res.plan.mapAction === 'create_map' ? '新建' : '刷新自动区并保留语义区'}）`,
-      `- 推荐挂入 L2 文档源：${res.plan.newDocSourcesToMount.length > 0 ? res.plan.newDocSourcesToMount.map((s) => s.path).join(', ') : '无新增（已全部挂载或暂无 docs）'}`,
+      `- 推荐挂入 L2 文档源：${res.plan.newDocSourcesToMount.length > 0 ? res.plan.newDocSourcesToMount.map((s) => `${s.path}${s.exclude?.length ? `(排除 ${s.exclude.length} 归档目录)` : ''}`).join(', ') : '无新增（已全部挂载或暂无 docs）'}`,
+      `- 本项目存量活跃记忆：${res.plan.existingProjectMemoriesCount || 0} 条（填写语义区时建议核对防两张皮）`,
       `- CodeGraph（L3）：${res.snapshot.codegraph.indexed ? '已索引' : (res.plan.suggestCodegraphInit ? '未索引，建议按需执行 codegraph init' : '无需强制建立')}`
     ];
+    if (res.plan.ignoredByGit?.length > 0) {
+      lines.push(`- 警告：${res.plan.ignoredByGit.join(', ')} 当前被 .gitignore 忽略；如需团队共享请放行 .gitignore，否则改用 --local-only`);
+    }
+    if (res.plan.brokenCandidateDocs?.length > 0) {
+      lines.push(`- 候选现行文档含死链（${res.plan.brokenCandidateDocs.length} 篇，挂 L2 前建议先修复或排除）：`);
+      for (const bd of res.plan.brokenCandidateDocs.slice(0, 6)) {
+        lines.push(`  • ${bd.file}：${bd.brokenPaths.join(', ')}`);
+      }
+    }
     if (res.plan.suggestAgentsLink) lines.push(`- 建议在 AGENTS.md 末尾添加引用：@[项目宏观地图](${REPO_REL.projectMap})`);
     if (res.applied && res.appliedDetails) {
       lines.push(`- L2 已索引：${res.appliedDetails.l2IndexedFiles} 篇 / ${res.appliedDetails.l2IndexedSections} 节；私有水位线：${res.appliedDetails.watermarkSaved ? '已写入' : '未写入'}`);
+      if (res.plan.semanticNeedsFill) {
+        lines.push('- 待办：语义区仍含「待补充」占位符，请填实低漂移语义区后再运行 sync --advance-watermark 锁定正式水位线');
+      }
     }
     return lines.join('\n');
   }
@@ -951,16 +1170,22 @@ export function formatProjectOpsText(mode, res) {
   const d = res.drift;
   const lines = [
     `【天工项目增量同步】${res.workspaceRoot}`,
-    `- 水位线：${res.lastSyncedCommit ? res.lastSyncedCommit.slice(0, 8) : '（未建档）'} -> ${res.currentCommit ? res.currentCommit.slice(0, 8) : '（非 Git）'}（间隔 ${res.commitsSinceSync} 次提交）`,
-    `- 结构漂移：新增目录 ${d.addedTopDirs.length}、移除目录 ${d.removedTopDirs.length}、构建清单变动 ${d.changedManifests.length}、文档路径死链 ${d.brokenPathsByFile.length} 处`,
-    `- 语义修订需求：${d.needsSemanticUpdate ? '需要局部核对语义区/受影响文档' : '零架构漂移与零死链，仅刷新自动区与水位线即可'}`,
-    `- L2 文档索引：${res.l2Docs.fileCount} 篇 / ${res.l2Docs.sectionCount} 节；自动区已刷新：${res.actions.autoRefreshed ? '是' : '否'}；水位线已推进：${res.actions.watermarkAdvanced ? '是' : '否'}`
+    `- 状态：${res.initialized ? '已建档' : '未建档（请先运行 /kb-init）'}｜水位线：${res.lastSyncedCommit ? res.lastSyncedCommit.slice(0, 8) : '（无）'} -> ${res.currentCommit ? res.currentCommit.slice(0, 8) : '（非 Git）'}（间隔 ${res.commitsSinceSync} 次提交，工作区未提交 ${d.uncommittedChanges?.length || 0} 项）`,
+    `- 结构漂移：顶层目录 +${d.addedTopDirs.length}/-${d.removedTopDirs.length}、二级模块 +${d.addedModuleDirs?.length || 0}/-${d.removedModuleDirs?.length || 0}、清单变动 ${d.changedManifests.length}、文档死链 ${d.brokenPathsByFile.length} 处、记忆死链 ${d.brokenMemoryAnchors?.length || 0} 条、失效 L2 源 ${d.missingDocSources?.length || 0} 个`,
+    `- 语义修订需求：${d.needsSemanticUpdate ? '需要局部核对语义区/受影响文档与记忆' : '零架构漂移与零死链，仅刷新自动区与水位线即可'}`,
+    `- L2 文档索引：${res.l2Docs.fileCount} 篇 / ${res.l2Docs.sectionCount} 节；自动区已刷新：${res.actions.autoRefreshed ? '是' : '否'}；水位线已推进：${res.actions.watermarkAdvanced ? '是' : (res.actions.watermarkBlockedReason === 'not_initialized' ? '否（未建档已阻断）' : '否')}`
   ];
   if (d.addedTopDirs.length) lines.push(`  • 新增顶层目录：${d.addedTopDirs.join(', ')}`);
   if (d.removedTopDirs.length) lines.push(`  • 移除顶层目录：${d.removedTopDirs.join(', ')}`);
+  if (d.addedModuleDirs?.length) lines.push(`  • 新增业务模块目录：${d.addedModuleDirs.slice(0, 12).join(', ')}`);
+  if (d.removedModuleDirs?.length) lines.push(`  • 移除业务模块目录：${d.removedModuleDirs.slice(0, 12).join(', ')}`);
   if (d.changedManifests.length) lines.push(`  • 变更构建清单：${d.changedManifests.join(', ')}`);
+  if (d.missingDocSources?.length) lines.push(`  • 失效 L2 文档源：${d.missingDocSources.map((s) => `${s.path}(${s.origin})`).join(', ')}`);
   for (const item of d.brokenPathsByFile.slice(0, 10)) {
-    lines.push(`  • 死链 [${item.file}]：${item.brokenPaths.slice(0, 6).join(', ')}`);
+    lines.push(`  • 文档死链 [${item.file}]：${item.brokenPaths.slice(0, 6).join(', ')}`);
+  }
+  for (const mem of (d.brokenMemoryAnchors || []).slice(0, 10)) {
+    lines.push(`  • 记忆死链 [#${mem.id} ${mem.title}]：${mem.brokenPaths.join(', ')}`);
   }
   return lines.join('\n');
 }

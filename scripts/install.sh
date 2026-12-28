@@ -69,7 +69,9 @@ DEPLOY_FILES=(
   "skills/skill-craft/SKILL.md"
   "skills/skill-craft/references/eval-playbook.md"
   "skills/repo-watch/SKILL.md"
-  "skills/kb/SKILL.md"
+  "skills/kb-audit/SKILL.md"
+  "skills/kb-init/SKILL.md"
+  "skills/kb-sync/SKILL.md"
   "dist/hook-dispatch.mjs"
   "dist/mcp-server.mjs"
   "dist/sidecar.mjs"
@@ -101,13 +103,13 @@ echo "[天工] 正在部署至 ${TARGET_DIR} ..."
 mkdir -p "${TARGET_DIR}"
 
 # 清理遗留探针与已移除的旧版产物（若存在）
-for legacy in "probe-hook.mjs" "probe-mcp.mjs" "dist/app.html" "skills/relay/SKILL.md" "skills/swarm-playbook/SKILL.md" "dist/relay-cli.mjs" "dist/blueprint-cli.mjs"; do
+for legacy in "probe-hook.mjs" "probe-mcp.mjs" "dist/app.html" "skills/relay/SKILL.md" "skills/swarm-playbook/SKILL.md" "skills/kb/SKILL.md" "dist/relay-cli.mjs" "dist/blueprint-cli.mjs"; do
   legacy_path="${TARGET_DIR}/${legacy}"
   if [ -e "${legacy_path}" ] || [ -L "${legacy_path}" ]; then
     rm -f "${legacy_path}"
   fi
 done
-for legacy_dir in "skills/relay" "skills/swarm-playbook"; do
+for legacy_dir in "skills/relay" "skills/swarm-playbook" "skills/kb"; do
   if [ -d "${TARGET_DIR}/${legacy_dir}" ]; then
     rmdir "${TARGET_DIR}/${legacy_dir}" 2>/dev/null || true
   fi

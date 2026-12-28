@@ -9,9 +9,9 @@
 
 import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, extname, join, relative, resolve } from 'node:path';
+import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { detectCodegraphWorkspace } from './codegraph-detect.mjs';
-import { openEvolutionDb } from './evolution-store.mjs';
+import { EVOLVE_MEMORY_EVENT_SQL, listRecordedWorkspaceMetas, openEvolutionDb } from './evolution-store.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { discoverProjectDocFiles, loadPersonalDocsIndex } from './personal-docs.mjs';
 import { auditPersonalRules } from './personal-rules-audit.mjs';
@@ -79,6 +79,11 @@ function jaccard(a, b) {
   let inter = 0;
   for (const x of a) if (b.has(x)) inter += 1;
   return inter / (a.size + b.size - inter);
+}
+
+function isInsideRoot(rootDir, absPath) {
+  const rel = relative(rootDir, absPath);
+  return Boolean(rel) && !rel.startsWith('..') && !isAbsolute(rel);
 }
 
 function resolveWorkspaceCtx(workspaceRoot) {
@@ -229,8 +234,109 @@ export function collectCodegraphUsageStats(workspaceRoot, opts = {}) {
   return base;
 }
 
+const GENERIC_PREFIX_TOKENS = new Set([
+  'project', 'feedback', 'reference', 'memory', 'lesson', 'user', 'global', 'local',
+  'the', 'for', 'and', 'with', 'from', 'that', 'this', 'fix', 'use', 'add', 'new', 'old',
+  'dev', 'doc', 'docs', 'test', 'tests', 'src', 'app', 'web', 'api', 'run', 'set', 'get', 'all'
+]);
+const GENERIC_ZH_PREFIXES = new Set(['天工', '项目', '仓库', '本地', '本机', '当前', '关于', '使用', '测试']);
+
+function extractClusterCandidates(title) {
+  const raw = String(title || '').trim();
+  if (!raw) return { two: '', one: '' };
+  const low = raw.toLowerCase();
+  const latinMatch = low.match(/^[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+/);
+  if (latinMatch) {
+    const parts = latinMatch[0].split(/[-_]+/).filter(Boolean);
+    const trimmed = [];
+    for (const p of parts) {
+      if (trimmed.length === 0 && GENERIC_PREFIX_TOKENS.has(p)) continue;
+      trimmed.push(p);
+    }
+    const two = trimmed.length >= 2 && trimmed[0].length >= 2 && trimmed[1].length >= 2
+      ? `${trimmed[0]}-${trimmed[1]}`
+      : '';
+    const one = trimmed.length >= 1 && trimmed[0].length >= 3 && !GENERIC_PREFIX_TOKENS.has(trimmed[0])
+      ? trimmed[0]
+      : '';
+    return { two, one };
+  }
+  const zhMatch = raw.match(/^[\u4e00-\u9fff]{3,}/);
+  if (zhMatch) {
+    const head2 = zhMatch[0].slice(0, 2);
+    if (!GENERIC_ZH_PREFIXES.has(head2)) {
+      return { two: zhMatch[0].slice(0, 4), one: zhMatch[0].slice(0, 3) };
+    }
+  }
+  return { two: '', one: '' };
+}
+
+function buildTopicClusters(activeItems, wsRootByHash) {
+  const byWs = new Map();
+  for (const item of activeItems) {
+    const key = item.workspaceHash || '(global)';
+    if (!byWs.has(key)) byWs.set(key, []);
+    byWs.get(key).push(item);
+  }
+  const clusters = [];
+  for (const [wsKey, items] of byWs.entries()) {
+    if (items.length < 3) continue;
+    const assigned = new Set();
+    const label = wsKey === '(global)'
+      ? '全局 (global)'
+      : redactCredentialText(wsRootByHash.get(wsKey) || `project:${wsKey.slice(0, 8)}`);
+
+    // 1. 优先按 2 段语义前缀聚类（如 problem-export / agv-demo）
+    const twoGroups = new Map();
+    for (const it of items) {
+      const { two } = extractClusterCandidates(it.title);
+      if (!two) continue;
+      if (!twoGroups.has(two)) twoGroups.set(two, []);
+      twoGroups.get(two).push(it);
+    }
+    for (const [prefix, list] of twoGroups.entries()) {
+      if (list.length < 3) continue;
+      for (const it of list) assigned.add(it.id);
+      clusters.push({
+        clusterKey: prefix,
+        workspaceHash: wsKey === '(global)' ? '' : wsKey,
+        workspaceRoot: label,
+        count: list.length,
+        memoryIds: list.map((x) => x.id),
+        sampleTitles: list.slice(0, 6).map((x) => x.title),
+        suggestedAction: 'merge_or_distill_to_doc'
+      });
+    }
+
+    // 2. 剩余未入簇条目再按 1 段强业务前缀聚类（如 shuttle / miniload / ming）
+    const oneGroups = new Map();
+    for (const it of items) {
+      if (assigned.has(it.id)) continue;
+      const { one } = extractClusterCandidates(it.title);
+      if (!one) continue;
+      if (!oneGroups.has(one)) oneGroups.set(one, []);
+      oneGroups.get(one).push(it);
+    }
+    for (const [prefix, list] of oneGroups.entries()) {
+      if (list.length < 3) continue;
+      for (const it of list) assigned.add(it.id);
+      clusters.push({
+        clusterKey: prefix,
+        workspaceHash: wsKey === '(global)' ? '' : wsKey,
+        workspaceRoot: label,
+        count: list.length,
+        memoryIds: list.map((x) => x.id),
+        sampleTitles: list.slice(0, 6).map((x) => x.title),
+        suggestedAction: 'merge_or_distill_to_doc'
+      });
+    }
+  }
+  clusters.sort((a, b) => b.count - a.count || a.clusterKey.localeCompare(b.clusterKey));
+  return clusters.slice(0, 24);
+}
+
 /**
- * 记忆 6 桶确定性硬筛（原生 + 外部导入 + 仓库共享全纳入）
+ * 记忆 6 桶确定性硬筛（原生 + 外部导入 + 仓库共享全纳入，附按项目聚合与碎片聚类）
  */
 export function auditMemoriesSixBuckets({
   workspaceRoot = '',
@@ -247,6 +353,8 @@ export function auditMemoriesSixBuckets({
     totalInspected: 0,
     counts: { A_anomaly: 0, B_brokenAnchor: 0, C_zombie: 0, D_duplicate: 0, E_staleReview: 0, F_healthy: 0 },
     externalSummary: { total: 0, active: 0, deleted: 0, dismissed: 0, pausedOrUnreachable: 0, neverDelivered: 0, highMisdelivery: 0 },
+    byProject: [],
+    topicClusters: [],
     buckets: { A_anomaly: [], B_brokenAnchor: [], C_zombie: [], D_duplicate: [], E_staleReview: [], F_healthyCount: 0 }
   };
 
@@ -260,17 +368,14 @@ export function auditMemoriesSixBuckets({
     const clauses = ["status <> 'archived'"];
     const params = [];
     if (scope === 'global') {
-      // 全局视野覆盖全局记忆与全部外部导入记忆（避免遗漏其他项目的历史外部导入）
-      clauses.push("(scope IN ('global', 'stack') OR source_type = 'external')");
+      // 纯全局作用域仅检查全局/技术栈记忆（跨项目大扫除请使用 --scope all）
+      clauses.push("scope IN ('global', 'stack')");
     } else if (scope === 'project') {
       if (!wsCtx) return empty;
       clauses.push("workspace_hash = ?");
       params.push(wsCtx.wsHash);
-    } else if (wsCtx) {
-      // all + 指定工作区：全量全局 + 当前工作区 + 全库外部导入记忆
-      clauses.push("(scope IN ('global', 'stack') OR workspace_hash = ? OR source_type = 'external')");
-      params.push(wsCtx.wsHash);
     }
+    // scope === 'all' 时真正扫全库所有未归档记忆（含全部项目原生记忆 + 全部外部导入记忆 + 全局记忆），不再漏掉其他项目原生记忆
 
     const rows = db.prepare(`
       SELECT id, workspace_hash, scope, source_type, external_state, external_ref,
@@ -283,31 +388,95 @@ export function auditMemoriesSixBuckets({
 
     if (rows.length === 0) return empty;
 
-    // 聚合 memory_events 统计
+    // 聚合 memory_events 统计（单次扫描收敛提炼会话排除与 json_valid 保护，区分可归因送达/跨宿主渠道，并按送达时刻与水位校准误送与核验）
     const ids = rows.map((r) => Number(r.id));
+    const idsJson = JSON.stringify(ids);
+    const isAttributableChannel = "channel IN ('session_start', 'dispatch_brief', 'context_reminder', 'guard', '')";
+    const isConfirmedGet = "event_type = 'delivered' AND channel = 'memory_get' AND conversation_id <> '' AND detail_valid = 1 AND COALESCE(CASE WHEN detail_valid = 1 THEN json_extract(detail_json, '$.receiptConflict') END, 0) = 0";
+    const afterVerify = '(ts > last_verified_ms OR (ts = last_verified_ms AND id > last_verified_id))';
+    const afterAdjust = '(ts > last_adjusted_ms OR (ts = last_adjusted_ms AND id > last_adjusted_id))';
     const eventStats = new Map();
     const statRows = db.prepare(`
+      WITH scoped_events AS (
+        SELECT id, memory_id, ts, event_type, conversation_id, channel, detail_json,
+               CASE WHEN ${EVOLVE_MEMORY_EVENT_SQL} THEN 1 ELSE 0 END AS evolve_excluded,
+               CASE WHEN json_valid(detail_json) THEN 1 ELSE 0 END AS detail_valid
+        FROM memory_events
+        WHERE memory_id IN (SELECT value FROM json_each(?))
+      ),
+      base AS (
+        SELECT memory_id,
+               MAX(CASE WHEN event_type = 'health_adjusted' THEN ts ELSE 0 END) AS last_adjusted_ms,
+               MAX(CASE WHEN event_type = 'anchor_verified' THEN ts ELSE 0 END) AS last_verified_ms
+        FROM scoped_events
+        GROUP BY memory_id
+      ),
+      base_ids AS (
+        SELECT b.memory_id,
+               b.last_adjusted_ms,
+               b.last_verified_ms,
+               COALESCE(MAX(CASE WHEN se.event_type = 'health_adjusted' AND se.ts = b.last_adjusted_ms THEN se.id ELSE 0 END), 0) AS last_adjusted_id,
+               COALESCE(MAX(CASE WHEN se.event_type = 'anchor_verified' AND se.ts = b.last_verified_ms THEN se.id ELSE 0 END), 0) AS last_verified_id
+        FROM base b
+        LEFT JOIN scoped_events se ON se.memory_id = b.memory_id AND se.event_type IN ('health_adjusted', 'anchor_verified')
+        GROUP BY b.memory_id
+      ),
+      enriched AS (
+        SELECT se.*,
+               COALESCE(bi.last_adjusted_ms, 0) AS last_adjusted_ms,
+               COALESCE(bi.last_adjusted_id, 0) AS last_adjusted_id,
+               COALESCE(bi.last_verified_ms, 0) AS last_verified_ms,
+               COALESCE(bi.last_verified_id, 0) AS last_verified_id,
+               COALESCE(
+                 CASE WHEN se.event_type = 'misdelivered' AND se.detail_valid = 1
+                      THEN NULLIF(CAST(json_extract(se.detail_json, '$.deliveredMs') AS INTEGER), 0) END,
+                 CASE WHEN se.event_type = 'misdelivered' AND se.detail_valid = 1
+                      THEN (SELECT d.ts FROM scoped_events d WHERE d.id = CAST(json_extract(se.detail_json, '$.deliveryId') AS INTEGER) LIMIT 1) END,
+                 se.ts
+               ) AS misdelivery_ref_ts
+        FROM scoped_events se
+        LEFT JOIN base_ids bi ON bi.memory_id = se.memory_id
+      )
       SELECT memory_id,
-             SUM(CASE WHEN event_type = 'delivered' THEN 1 ELSE 0 END) AS delivered,
-             SUM(CASE WHEN event_type IN ('used', 'held') THEN 1 ELSE 0 END) AS used,
-             SUM(CASE WHEN event_type = 'misdelivered' THEN 1 ELSE 0 END) AS misdelivered,
-             SUM(CASE WHEN event_type = 'failed' THEN 1 ELSE 0 END) AS failed,
-             MAX(CASE WHEN event_type = 'delivered' THEN ts ELSE 0 END) AS last_delivered_ms,
-             MAX(CASE WHEN event_type IN ('used', 'held') THEN ts ELSE 0 END) AS last_used_ms,
-             MAX(CASE WHEN event_type = 'anchor_verified' THEN ts ELSE 0 END) AS last_verified_ms
-      FROM memory_events
-      WHERE memory_id IN (SELECT value FROM json_each(?))
+             MAX(last_adjusted_ms) AS last_adjusted_ms,
+             MAX(last_verified_ms) AS last_verified_ms,
+             SUM(CASE WHEN event_type = 'delivered' AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS delivered,
+             SUM(CASE WHEN event_type = 'delivered' AND ${isAttributableChannel} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS attributable_delivered,
+             SUM(CASE WHEN event_type = 'delivered' AND ${isAttributableChannel} AND ${afterVerify} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS attributable_delivered_since_verify,
+             SUM(CASE WHEN event_type = 'delivered' AND channel NOT IN ('session_start', 'dispatch_brief', 'context_reminder', 'guard', 'memory_get', '') AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS unattributable_delivered,
+             SUM(CASE WHEN event_type IN ('used', 'held') AND channel <> 'memory_get' AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS used_non_get,
+             SUM(CASE WHEN event_type IN ('used', 'held') AND channel = 'memory_get' AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS used_get,
+             SUM(CASE WHEN ${isConfirmedGet} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS confirmed_get_delivered,
+             SUM(CASE WHEN event_type IN ('used', 'held') AND channel <> 'memory_get' AND ${afterVerify} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS used_non_get_since_verify,
+             SUM(CASE WHEN event_type IN ('used', 'held') AND channel = 'memory_get' AND ${afterVerify} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS used_get_since_verify,
+             SUM(CASE WHEN ${isConfirmedGet} AND ${afterVerify} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS confirmed_get_delivered_since_verify,
+             SUM(CASE WHEN event_type = 'misdelivered' AND ${isAttributableChannel} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS misdelivered,
+             SUM(CASE WHEN event_type = 'misdelivered' AND ${isAttributableChannel} AND (misdelivery_ref_ts > last_adjusted_ms OR (misdelivery_ref_ts = last_adjusted_ms AND id > last_adjusted_id)) AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS misdelivered_since_adjust,
+             SUM(CASE WHEN event_type = 'delivered' AND ${isAttributableChannel} AND ${afterAdjust} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS attributable_delivered_since_adjust,
+             SUM(CASE WHEN event_type = 'failed' AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS failed,
+             MAX(CASE WHEN event_type = 'delivered' AND evolve_excluded = 0 THEN ts ELSE 0 END) AS last_delivered_ms,
+             MAX(CASE WHEN (event_type IN ('used', 'held') OR (${isConfirmedGet})) AND evolve_excluded = 0 THEN ts ELSE 0 END) AS last_used_ms
+      FROM enriched
       GROUP BY memory_id
-    `).all(JSON.stringify(ids));
+    `).all(idsJson);
     for (const s of statRows) {
+      const used = Number(s.used_non_get || 0) + Math.max(Number(s.used_get || 0), Number(s.confirmed_get_delivered || 0));
+      const usedSinceVerify = Number(s.used_non_get_since_verify || 0) + Math.max(Number(s.used_get_since_verify || 0), Number(s.confirmed_get_delivered_since_verify || 0));
       eventStats.set(Number(s.memory_id), {
         delivered: Number(s.delivered || 0),
-        used: Number(s.used || 0),
+        attributableDelivered: Number(s.attributable_delivered || 0),
+        attributableDeliveredSinceVerify: Number(s.attributable_delivered_since_verify || 0),
+        unattributableDelivered: Number(s.unattributable_delivered || 0),
+        used,
+        usedSinceVerify,
         misdelivered: Number(s.misdelivered || 0),
+        misdeliveredSinceAdjust: Number(s.misdelivered_since_adjust || 0),
+        attributableDeliveredSinceAdjust: Number(s.attributable_delivered_since_adjust || 0),
         failed: Number(s.failed || 0),
         lastDeliveredMs: Number(s.last_delivered_ms || 0),
         lastUsedMs: Number(s.last_used_ms || 0),
-        lastVerifiedMs: Number(s.last_verified_ms || 0)
+        lastVerifiedMs: Number(s.last_verified_ms || 0),
+        lastAdjustedMs: Number(s.last_adjusted_ms || 0)
       });
     }
 
@@ -347,16 +516,49 @@ export function auditMemoriesSixBuckets({
       }
     }
 
+    const wsRootByHash = new Map();
+    try {
+      for (const meta of listRecordedWorkspaceMetas({ dataDir: resolvedDataDir })) {
+        if (meta?.workspaceHash && meta?.workspaceRoot) wsRootByHash.set(meta.workspaceHash, meta.workspaceRoot);
+      }
+    } catch { /* ignore */ }
+    if (wsCtx) wsRootByHash.set(wsCtx.wsHash, wsCtx.normRoot);
+
+    const projectAgg = new Map();
+    const ensureProj = (wsHash) => {
+      const key = wsHash || '(global)';
+      if (!projectAgg.has(key)) {
+        projectAgg.set(key, {
+          workspaceHash: wsHash || '',
+          workspaceRoot: wsHash ? redactCredentialText(wsRootByHash.get(wsHash) || `project:${wsHash.slice(0, 8)}`) : '全局 (global)',
+          isCurrentWorkspace: Boolean(wsCtx && wsHash === wsCtx.wsHash),
+          nativeActive: 0,
+          externalActive: 0,
+          dismissed: 0,
+          actionableCount: 0,
+          activeIds: []
+        });
+      }
+      return projectAgg.get(key);
+    };
+
     const activeItems = [];
     const extSum = empty.externalSummary;
 
     for (const r of rows) {
       const isExt = r.source_type === 'external';
       const extState = String(r.external_state || '');
+      const rowWsHash = String(r.workspace_hash || '');
+      const proj = ensureProj(rowWsHash);
       const st = eventStats.get(Number(r.id)) || {
-        delivered: 0, used: 0, misdelivered: 0, failed: 0,
-        lastDeliveredMs: 0, lastUsedMs: 0, lastVerifiedMs: 0
+        delivered: 0, attributableDelivered: 0, attributableDeliveredSinceVerify: 0,
+        unattributableDelivered: 0, used: 0, usedSinceVerify: 0,
+        misdelivered: 0, misdeliveredSinceAdjust: 0, attributableDeliveredSinceAdjust: 0,
+        failed: 0, lastDeliveredMs: 0, lastUsedMs: 0, lastVerifiedMs: 0, lastAdjustedMs: 0
       };
+      const extMisCount = st.lastAdjustedMs > 0 ? st.misdeliveredSinceAdjust : st.misdelivered;
+      const extMisDenom = st.lastAdjustedMs > 0 ? st.attributableDeliveredSinceAdjust : st.attributableDelivered;
+      const extHighMis = extMisCount >= 3 && extMisDenom > 0 && (extMisCount / extMisDenom) >= 0.2;
       if (isExt) {
         extSum.total += 1;
         if (extState === 'active') extSum.active += 1;
@@ -364,12 +566,18 @@ export function auditMemoriesSixBuckets({
         else if (extState === 'dismissed') extSum.dismissed += 1;
         else extSum.pausedOrUnreachable += 1;
         if (extState === 'active' && st.delivered === 0) extSum.neverDelivered += 1;
-        if (extState === 'active' && st.misdelivered >= 3 && st.delivered > 0 && (st.misdelivered / st.delivered) >= 0.2) {
+        if (extState === 'active' && extHighMis) {
           extSum.highMisdelivery += 1;
         }
       }
-      // 已主动退役静音（dismissed）的外部记忆不进入待审活跃池
-      if (isExt && extState === 'dismissed') continue;
+      // 已主动退役静音（dismissed）的外部记忆不进入待审活跃池，但记入项目分布的 dismissed 计数
+      if (isExt && extState === 'dismissed') {
+        proj.dismissed += 1;
+        continue;
+      }
+      if (isExt) proj.externalActive += 1;
+      else proj.nativeActive += 1;
+      proj.activeIds.push(Number(r.id));
 
       const title = redactCredentialText(String(r.title || ''));
       const fullText = `${r.title || ''}\n${r.description || ''}\n${r.guidance || ''}\n${r.why || ''}\n${r.how_to_apply || ''}`;
@@ -434,9 +642,11 @@ export function auditMemoriesSixBuckets({
       let suggestedAction = 'keep';
 
       const isExt = item.sourceType === 'external';
-      const misRate = item.stats.delivered > 0 ? item.stats.misdelivered / item.stats.delivered : 0;
+      const misCount = item.stats.lastAdjustedMs > 0 ? item.stats.misdeliveredSinceAdjust : item.stats.misdelivered;
+      const misDenom = item.stats.lastAdjustedMs > 0 ? item.stats.attributableDeliveredSinceAdjust : item.stats.attributableDelivered;
+      const misRate = misDenom > 0 ? misCount / misDenom : 0;
 
-      // A 桶：硬异常（外部源已删 / 健康异常 / 外部高误送）
+      // A 桶：硬异常（外部源已删 / 健康异常 / 活跃外部高误送，降档后仅统计降档之后送达的新增误送）
       if (isExt && item.externalState === 'deleted') {
         bucket = 'A_anomaly';
         reasons.push('外部源文件已删除但记录仍处于 active');
@@ -445,19 +655,19 @@ export function auditMemoriesSixBuckets({
         bucket = 'A_anomaly';
         reasons.push(`健康状态异常：${item.health}`);
         suggestedAction = item.health === 'over_delivered' ? 'downgrade' : 'review';
-      } else if (isExt && item.stats.misdelivered >= 3 && misRate >= 0.2) {
+      } else if (isExt && item.externalState === 'active' && misCount >= 3 && misRate >= 0.2) {
         bucket = 'A_anomaly';
-        reasons.push(`外部记忆高频误送（送达 ${item.stats.delivered} 次、误送 ${item.stats.misdelivered} 次，误送率 ${(misRate * 100).toFixed(0)}%）`);
+        reasons.push(`外部记忆高频误送（可归因送达 ${misDenom} 次、误送 ${misCount} 次，误送率 ${(misRate * 100).toFixed(0)}%）`);
         suggestedAction = item.tier === 'T2' ? 'downgrade' : 'dismiss';
       }
 
-      // B 桶：路径锚点失效（仅在当前工作区有真实路径可验证时检测）
+      // B 桶：路径锚点失效（仅在当前工作区有真实路径可验证时检测，越界 path 触发器安全跳过）
       if (bucket === 'F_healthy' && wsCtx && (!item.workspaceHash || item.workspaceHash === wsCtx.wsHash)) {
         const broken = findBrokenRepoPaths(wsCtx.normRoot, item.fullText);
         for (const pt of item.pathTriggers) {
           if (!pt.includes('*') && !pt.includes('?') && pt.includes('/')) {
             const abs = resolve(wsCtx.normRoot, pt);
-            if (!existsSync(abs) && !broken.includes(pt)) broken.push(pt);
+            if (isInsideRoot(wsCtx.normRoot, abs) && !existsSync(abs) && !broken.includes(pt)) broken.push(pt);
           }
         }
         if (broken.length > 0) {
@@ -467,15 +677,22 @@ export function auditMemoriesSixBuckets({
         }
       }
 
-      // C 桶：长期僵尸（超期零送达，或高频送达零使用）
+      // C 桶：长期僵尸（超期零送达，或可归因被动送达高频零使用；排除跨宿主不可归因渠道并尊重人工核验有效期）
       if (bucket === 'F_healthy' && !item.pinned) {
-        if (item.createdMs > 0 && item.createdMs <= zombieCutoffMs && item.stats.delivered === 0) {
+        const verifiedValid = item.reviewDueMs > nowMs || item.stats.lastVerifiedMs > zombieCutoffMs;
+        const zombieDelivered = item.stats.lastVerifiedMs > 0
+          ? item.stats.attributableDeliveredSinceVerify
+          : item.stats.attributableDelivered;
+        const zombieUsed = item.stats.lastVerifiedMs > 0
+          ? item.stats.usedSinceVerify
+          : item.stats.used;
+        if (!verifiedValid && item.createdMs > 0 && item.createdMs <= zombieCutoffMs && item.stats.delivered === 0) {
           bucket = 'C_zombie';
           reasons.push(`创建超过 ${zombieDays} 天且从未被送达`);
           suggestedAction = isExt ? 'dismiss' : 'archive_or_verify';
-        } else if (item.stats.delivered >= 10 && item.stats.used === 0) {
+        } else if (zombieDelivered >= 10 && zombieUsed === 0) {
           bucket = 'C_zombie';
-          reasons.push(`已送达 ${item.stats.delivered} 次但 0 次被采纳使用`);
+          reasons.push(`可归因送达 ${zombieDelivered} 次但 0 次被采纳使用`);
           suggestedAction = isExt ? 'dismiss_or_downgrade' : 'downgrade_or_archive';
         }
       }
@@ -510,10 +727,14 @@ export function auditMemoriesSixBuckets({
       if (bucket === 'F_healthy') {
         empty.buckets.F_healthyCount += 1;
       } else {
+        const proj = ensureProj(item.workspaceHash);
+        proj.actionableCount += 1;
         empty.buckets[bucket].push({
           id: item.id,
           title: item.title,
           scope: item.scope,
+          workspaceHash: item.workspaceHash,
+          workspaceRoot: proj.workspaceRoot,
           sourceType: item.sourceType,
           externalState: item.externalState,
           memoryType: item.memoryType,
@@ -523,12 +744,19 @@ export function auditMemoriesSixBuckets({
           suggestedAction,
           stats: {
             delivered: item.stats.delivered,
+            attributableDelivered: item.stats.attributableDelivered,
+            unattributableDelivered: item.stats.unattributableDelivered,
             used: item.stats.used,
             misdelivered: item.stats.misdelivered
           }
         });
       }
     }
+
+    empty.byProject = Array.from(projectAgg.values())
+      .map((p) => ({ ...p, activeTotal: p.nativeActive + p.externalActive }))
+      .sort((a, b) => b.activeTotal - a.activeTotal || b.dismissed - a.dismissed || a.workspaceRoot.localeCompare(b.workspaceRoot));
+    empty.topicClusters = buildTopicClusters(activeItems, wsRootByHash);
 
     return empty;
   } catch {
@@ -661,7 +889,31 @@ export function runUnifiedAssetAudit(opts = {}) {
     : 'all';
   const nowMs = Number(opts.now || Date.now());
   const includeGlobal = scope === 'all' || scope === 'global';
-  const includeProject = Boolean(opts.workspaceRoot) && (scope === 'all' || scope === 'project');
+  const hasWorkspaceArg = Boolean(String(opts.workspaceRoot || '').trim());
+  const includeProject = hasWorkspaceArg && (scope === 'all' || scope === 'project');
+
+  if (scope === 'project' && !hasWorkspaceArg) {
+    return {
+      ok: false,
+      code: 'INVALID_WORKSPACE',
+      message: 'scope=project 须提供有效工作区路径 --workspace',
+      scope,
+      auditedAtMs: nowMs,
+      actionableCount: 0,
+      status: 'error'
+    };
+  }
+  if (includeProject && !resolveWorkspaceCtx(opts.workspaceRoot)) {
+    return {
+      ok: false,
+      code: 'INVALID_WORKSPACE',
+      message: '目标工作区目录不存在或无法访问',
+      scope,
+      auditedAtMs: nowMs,
+      actionableCount: 0,
+      status: 'error'
+    };
+  }
 
   const memories = auditMemoriesSixBuckets({
     workspaceRoot: includeProject ? opts.workspaceRoot : '',
@@ -686,7 +938,7 @@ export function runUnifiedAssetAudit(opts = {}) {
       claudeConfigDir: opts.claudeConfigDir,
       codexConfigDir: opts.codexConfigDir
     });
-    let skillsSummary = { scanned: 0, errors: 0, warnings: 0 };
+    let skillsSummary = { scanned: 0, errors: 0, warnings: 0, high: 0, medium: 0, low: 0 };
     try {
       const skillDir = getSkillLibraryDir({
         dataDir: opts.dataDir,
@@ -695,10 +947,17 @@ export function runUnifiedAssetAudit(opts = {}) {
       });
       if (skillDir && existsSync(skillDir)) {
         const skRes = auditSkillPaths([skillDir]);
+        const scanned = Array.isArray(skRes?.scannedSkills) ? skRes.scannedSkills.length : 0;
+        const high = Number(skRes?.summary?.high || 0);
+        const medium = Number(skRes?.summary?.medium || 0);
+        const low = Number(skRes?.summary?.low || 0);
         skillsSummary = {
-          scanned: skRes?.summary?.filesScanned ?? skRes?.files?.length ?? 0,
-          errors: skRes?.summary?.errors ?? 0,
-          warnings: skRes?.summary?.warnings ?? 0
+          scanned,
+          errors: high,
+          warnings: medium + low,
+          high,
+          medium,
+          low
         };
       }
     } catch { /* ignore */ }
@@ -725,6 +984,7 @@ export function runUnifiedAssetAudit(opts = {}) {
   const actionableCount = memories.counts.A_anomaly + memories.counts.B_brokenAnchor +
     memories.counts.C_zombie + memories.counts.D_duplicate + memories.counts.E_staleReview +
     (projectAssets?.docsSummary?.brokenDocsCount || 0) +
+    (globalAssets?.skillsSummary?.errors || 0) +
     (globalAssets?.personalRules?.status && globalAssets.personalRules.status !== 'healthy' ? 1 : 0);
 
   return redactCredentialsDeep({
@@ -732,7 +992,7 @@ export function runUnifiedAssetAudit(opts = {}) {
     scope,
     auditedAtMs: nowMs,
     actionableCount,
-    status: (memories.counts.A_anomaly > 0 || (projectAssets?.docsSummary?.brokenDocsCount || 0) > 0 || globalAssets?.personalRules?.status === 'critical')
+    status: (memories.counts.A_anomaly > 0 || (projectAssets?.docsSummary?.brokenDocsCount || 0) > 0 || (globalAssets?.skillsSummary?.errors || 0) > 0 || globalAssets?.personalRules?.status === 'critical')
       ? 'needs_attention'
       : (actionableCount > 0 ? 'warn' : 'healthy'),
     memories,
@@ -775,6 +1035,23 @@ export function formatUnifiedAssetAuditText(report) {
   appendBucket('D 桶疑似重复', m.buckets.D_duplicate);
   appendBucket('E 桶高龄待验', m.buckets.E_staleReview);
 
+  if (Array.isArray(m.byProject) && m.byProject.length > 1) {
+    lines.push('', '### 按项目记忆分布（支持按已停更项目整批退役/归档）');
+    for (const p of m.byProject.slice(0, 15)) {
+      const curTag = p.isCurrentWorkspace ? ' [当前项目]' : '';
+      lines.push(`- ${p.workspaceRoot}${curTag}：活跃 ${p.activeTotal}（原生 ${p.nativeActive} / 外部 ${p.externalActive}）｜已退役 ${p.dismissed}｜待处置 ${p.actionableCount}`);
+    }
+    if (m.byProject.length > 15) lines.push(`- ……其余 ${m.byProject.length - 15} 个项目见 JSON 输出`);
+  }
+
+  if (Array.isArray(m.topicClusters) && m.topicClusters.length > 0) {
+    lines.push('', '### 可合并/可沉淀回文档的碎片簇（>=3 条同主题）');
+    for (const cl of m.topicClusters.slice(0, 12)) {
+      lines.push(`- [${cl.workspaceRoot}] 前缀「${cl.clusterKey}」共 ${cl.count} 条（#${cl.memoryIds.slice(0, 8).join(', #')}${cl.memoryIds.length > 8 ? '…' : ''}）：${cl.sampleTitles.slice(0, 3).join(' / ')}`);
+    }
+    if (m.topicClusters.length > 12) lines.push(`- ……其余 ${m.topicClusters.length - 12} 个碎片簇见 JSON 输出`);
+  }
+
   if (report.globalAssets) {
     const pr = report.globalAssets.personalRules;
     const sk = report.globalAssets.skillsSummary;
@@ -791,7 +1068,7 @@ export function formatUnifiedAssetAuditText(report) {
     lines.push(
       '',
       '## 3. 当前项目规则、文档与同步水位',
-      `- 宏观地图：${p.mapInitialized ? '已建档' : '未建档（建议运行 /kb init）'}｜距上次同步提交数：${p.commitsSinceSync}｜需语义同步：${p.needsSemanticSync ? '是' : '否'}`,
+      `- 宏观地图：${p.mapInitialized ? '已建档' : '未建档（建议运行 /kb-init）'}｜距上次同步提交数：${p.commitsSinceSync}｜需语义同步：${p.needsSemanticSync ? '是' : '否'}`,
       `- 项目规则：${p.projectRules.map((r) => `${r.rel}(${(r.bytes / 1024).toFixed(1)}KB/${r.status}${r.brokenPaths.length ? `/死链${r.brokenPaths.length}` : ''})`).join(', ') || '无'}`,
       `- 项目文档：共扫 ${p.docsSummary.totalDocsScanned} 篇｜L2 已索引 ${p.docsSummary.l2IndexedFiles} 篇｜现行死链 ${p.docsSummary.brokenDocsCount} 篇｜历史计划/归档含旧路径 ${p.docsSummary.brokenArchiveDocsCount || 0} 篇｜未索引大文档 ${p.docsSummary.unindexedLargeDocsCount} 篇｜超 90 天未改 ${p.docsSummary.agedDocsCount} 篇`
     );

@@ -341,7 +341,7 @@ export function handlePortableHookEvent(host, eventName, payload = {}, options =
         }, ledgerOpts);
       }
 
-      const kbHit = evaluatePortableKbAwakening({ cwd, prompt, guardSettings });
+      const kbHit = evaluatePortableKbAwakening({ host, cwd, prompt, guardSettings, runtimePaths });
       if (kbHit) {
         contextParts.push(kbHit.text);
       }

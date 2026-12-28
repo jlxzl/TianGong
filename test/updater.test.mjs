@@ -994,7 +994,7 @@ test('跨版本热更新兼容回归：当前安装包兼容 v1.12.0 硬校验�
     assert.ok(pathSet.has(req), `当前安装包缺少最小宿主核心文件：${req}`);
   }
   assert.ok(pathSet.has('dist/verification-cli.mjs'), '当前安装包应包含 dist/verification-cli.mjs');
-  for (const retired of ['skills/relay/SKILL.md', 'skills/swarm-playbook/SKILL.md', 'dist/relay-cli.mjs', 'dist/blueprint-cli.mjs']) {
+  for (const retired of ['skills/relay/SKILL.md', 'skills/swarm-playbook/SKILL.md', 'skills/kb/SKILL.md', 'dist/relay-cli.mjs', 'dist/blueprint-cli.mjs']) {
     assert.ok(Array.isArray(decoded.obsoleteFiles) && decoded.obsoleteFiles.includes(retired), `obsoleteFiles 应声明退役文件 ${retired}`);
     assert.equal(coreReqSet.has(retired), false, `obsoleteFiles 不得与最小宿主核心冲突：${retired}`);
     assert.equal(lowerPathSet.has(retired.toLowerCase()), false, `obsoleteFiles 不得与本次写入文件冲突：${retired}`);
@@ -1002,28 +1002,37 @@ test('跨版本热更新兼容回归：当前安装包兼容 v1.12.0 硬校验�
   assert.deepEqual([...OBSOLETE_DEPLOY_FILES], [
     'skills/relay/SKILL.md',
     'skills/swarm-playbook/SKILL.md',
+    'skills/kb/SKILL.md',
     'dist/relay-cli.mjs',
     'dist/blueprint-cli.mjs'
   ]);
 
-  // 2) 在隔离目录模拟 v1.16 安装目录热更升级至 v2.0.0：自动清理所有已退役的蓝图/接力文件并写入新 verification-cli
+  // 2) 在隔离目录模拟旧版安装目录热更升级：自动清理所有已退役的蓝图/接力/旧合并 kb 技能文件并写入新产物
   const root = mkdtempSync(join(tmpdir(), 'tiangong-upgrade-v200-'));
   try {
     const pluginDir = join(root, 'plugin');
     mkdirSync(join(pluginDir, 'skills', 'relay'), { recursive: true });
     mkdirSync(join(pluginDir, 'skills', 'swarm-playbook'), { recursive: true });
+    mkdirSync(join(pluginDir, 'skills', 'kb'), { recursive: true });
     mkdirSync(join(pluginDir, 'dist'), { recursive: true });
     writeFileSync(join(pluginDir, 'plugin.json'), JSON.stringify({ name: 'tiangong', version: '1.16.0' }), 'utf8');
     writeFileSync(join(pluginDir, 'skills', 'relay', 'SKILL.md'), '# legacy relay skill\n', 'utf8');
     writeFileSync(join(pluginDir, 'skills', 'swarm-playbook', 'SKILL.md'), '# legacy swarm-playbook\n', 'utf8');
+    writeFileSync(join(pluginDir, 'skills', 'kb', 'SKILL.md'), '# legacy unified kb skill\n', 'utf8');
     writeFileSync(join(pluginDir, 'dist', 'relay-cli.mjs'), '// legacy relay-cli\n', 'utf8');
     writeFileSync(join(pluginDir, 'dist', 'blueprint-cli.mjs'), '// legacy blueprint-cli\n', 'utf8');
 
     const applyRes = applyBundleToPluginDir(decoded, pluginDir);
     assert.equal(applyRes.version, realBundle.version);
-    assert.equal(applyRes.filesRemoved, 4);
+    assert.equal(applyRes.filesRemoved, 5);
     assert.equal(existsSync(join(pluginDir, 'skills', 'relay', 'SKILL.md')), false, '升级后应自动清理旧 skills/relay/SKILL.md');
     assert.equal(existsSync(join(pluginDir, 'skills', 'swarm-playbook', 'SKILL.md')), false, '升级后应自动清理旧 skills/swarm-playbook/SKILL.md');
+    assert.equal(existsSync(join(pluginDir, 'skills', 'kb', 'SKILL.md')), false, '升级后应自动清理旧 skills/kb/SKILL.md');
+    assert.equal(existsSync(join(pluginDir, 'skills', 'kb')), false, '升级后应同步清理空目录 skills/kb');
+    assert.equal(existsSync(join(pluginDir, 'skills', 'relay')), false, '升级后应同步清理空目录 skills/relay');
+    assert.equal(existsSync(join(pluginDir, 'skills', 'kb-audit', 'SKILL.md')), true, '升级后应落盘新 skills/kb-audit/SKILL.md');
+    assert.equal(existsSync(join(pluginDir, 'skills', 'kb-init', 'SKILL.md')), true, '升级后应落盘新 skills/kb-init/SKILL.md');
+    assert.equal(existsSync(join(pluginDir, 'skills', 'kb-sync', 'SKILL.md')), true, '升级后应落盘新 skills/kb-sync/SKILL.md');
     assert.equal(existsSync(join(pluginDir, 'dist', 'relay-cli.mjs')), false, '升级后应自动清理旧 dist/relay-cli.mjs');
     assert.equal(existsSync(join(pluginDir, 'dist', 'blueprint-cli.mjs')), false, '升级后应自动清理旧 dist/blueprint-cli.mjs');
     assert.equal(existsSync(join(pluginDir, 'dist', 'verification-cli.mjs')), true, '升级后应落盘 dist/verification-cli.mjs');

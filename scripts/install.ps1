@@ -37,7 +37,9 @@ $files = @(
     @('skills\skill-craft\SKILL.md', 'skills\skill-craft\SKILL.md'),
     @('skills\skill-craft\references\eval-playbook.md', 'skills\skill-craft\references\eval-playbook.md'),
     @('skills\repo-watch\SKILL.md', 'skills\repo-watch\SKILL.md'),
-    @('skills\kb\SKILL.md', 'skills\kb\SKILL.md'),
+    @('skills\kb-audit\SKILL.md', 'skills\kb-audit\SKILL.md'),
+    @('skills\kb-init\SKILL.md', 'skills\kb-init\SKILL.md'),
+    @('skills\kb-sync\SKILL.md', 'skills\kb-sync\SKILL.md'),
     @('dist\hook-dispatch.mjs', 'dist\hook-dispatch.mjs'),
     @('dist\mcp-server.mjs', 'dist\mcp-server.mjs'),
     @('dist\sidecar.mjs', 'dist\sidecar.mjs'),
@@ -85,17 +87,19 @@ New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\evolve')
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\skill-craft') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\skill-craft\references') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\repo-watch') | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\kb') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\kb-audit') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\kb-init') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\kb-sync') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'sidecars\native-bridge') | Out-Null
 
 # 清理遗留探针与已移除的旧版产物（若存在）
-foreach ($legacy in @('probe-hook.mjs', 'probe-mcp.mjs', 'dist\app.html', 'skills\relay\SKILL.md', 'skills\swarm-playbook\SKILL.md', 'dist\relay-cli.mjs', 'dist\blueprint-cli.mjs')) {
+foreach ($legacy in @('probe-hook.mjs', 'probe-mcp.mjs', 'dist\app.html', 'skills\relay\SKILL.md', 'skills\swarm-playbook\SKILL.md', 'skills\kb\SKILL.md', 'dist\relay-cli.mjs', 'dist\blueprint-cli.mjs')) {
     $legacyPath = Join-Path $TargetDir $legacy
     if (Test-Path -LiteralPath $legacyPath) {
         Remove-Item -Force -LiteralPath $legacyPath
     }
 }
-foreach ($legacyDirRel in @('skills\relay', 'skills\swarm-playbook')) {
+foreach ($legacyDirRel in @('skills\relay', 'skills\swarm-playbook', 'skills\kb')) {
     $legacySkillDir = Join-Path $TargetDir $legacyDirRel
     if ((Test-Path -LiteralPath $legacySkillDir) -and ((Get-ChildItem -Force -LiteralPath $legacySkillDir | Measure-Object).Count -eq 0)) {
         Remove-Item -Force -LiteralPath $legacySkillDir

@@ -66,7 +66,7 @@ const PERSONAL_RULES_TIDY_TARGET_RE = /(?:个人规则|全局规则|环境规则
 const PERSONAL_RULES_CODE_DEV_EXCLUDE_RE = /(?:天工(?:源码|仓库|代码|项目|模块)|在天工里(?:开发|实现|加入|写)|(?:新建|修改|调试)\s*(?:personal-docs|personal-rules-audit|on-demand-inject|asset-audit|project-context-ops|context-ops-cli))/i;
 const PERSONAL_RULES_AUDIT_HINT_COOLDOWN_MS = 7 * 24 * 3600 * 1000;
 const PERSONAL_RULES_AUDIT_DISMISS_MS = 30 * 24 * 3600 * 1000;
-const KB_SLASH_RE = /(?:^|[\s(（【\[])\/kb(?:\s+(audit|init|sync))?(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
+const KB_SLASH_RE = /(?:^|[\s(（【\[])\/kb(?:-(audit|init|sync)|\s+(audit|init|sync))(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
 const KB_AUDIT_RE = /(?:评估|体检|盘点|清理|排查|审查|核验|复核).{0,16}(?:过时|冗余|废旧)?(?:记忆|外部记忆|外部导入|项目规则|项目文档|知识资产)|(?:记忆|规则|项目文档).{0,12}(?:哪些过时|有没有过时|做一次整体评估|整体评估|定期评估)/i;
 const KB_SINGLE_CORRECTION_RE = /(?:这|那|该|刚才这|刚才那)条.{0,8}记忆|#memory-stale\b/i;
 const KB_INIT_RE = /(?:给|为)?(?:这个|当前|该)?(?:新|旧|老)?项目.{0,12}(?:初始化|建档|创建|建立|生成).{0,16}(?:索引|项目地图|宏观地图|说明文档|文档索引|知识导航)|(?:旧|老|新)项目.{0,8}(?:接管|建档|建索引|建地图)/i;
@@ -86,7 +86,7 @@ export function detectKbIntent(rawUserText = '') {
   if (!plain || plain.length < 3) return null;
   const slash = KB_SLASH_RE.exec(plain);
   if (slash) {
-    const mode = String(slash[1] || 'audit').toLowerCase();
+    const mode = String(slash[1] || slash[2] || 'audit').toLowerCase();
     return { mode: ['audit', 'init', 'sync'].includes(mode) ? mode : 'audit', explicit: true };
   }
   if (PERSONAL_RULES_CODE_DEV_EXCLUDE_RE.test(plain)) return null;
@@ -104,12 +104,17 @@ function buildKbAwakeningProtocolText(mode, workspaceHint = '') {
     ? `node "<PLUGIN_ROOT>/dist/context-ops-cli.mjs" init${wsArg} --json`
     : mode === 'sync'
       ? `node "<PLUGIN_ROOT>/dist/context-ops-cli.mjs" sync${wsArg} --refresh-auto --json`
-      : `node "<PLUGIN_ROOT>/dist/context-ops-cli.mjs" audit${wsArg} --scope all --json`;
+      : `node "<PLUGIN_ROOT>/dist/context-ops-cli.mjs" audit${wsArg} --scope ${ws ? 'project' : 'all'} --json`;
+  const extraHint = mode === 'audit'
+    ? '- 聚焦当前项目用 `--scope project`；若要做跨项目全库大扫除（含按项目分布与碎片合并簇），改传 `--scope all`。严禁以批量 `verify` 充当瘦身清理，批复后经 `apply-memory-actions` 事务落盘（单次跳过 `#skip-kb`）。'
+    : mode === 'init'
+      ? '- 预览阶段先核对 `.gitignore` 忽略冲突、候选文档死链与存量项目记忆；落盘后须填实低漂移语义区（清零「待补充」占位符）再运行 `sync --advance-watermark`（单次跳过 `#skip-kb`）。'
+      : '- 若尚未建档须先转 `/kb-init`；存在二级模块漂移、文档/记忆死链或失效 L2 源时，须先出精确局部 diff 确认后再推进水位线（单次跳过 `#skip-kb`）。';
   return [
-    `【天工知识资产与项目导航唤醒（/kb ${mode}）】`,
-    '请先按 `skills/kb/SKILL.md` 规程执行确定性 CLI 拿到真实账单，再对照代码语义核实，绝不未经用户确认擅自删改手写规则、文档或记忆库：',
+    `【天工知识资产与项目导航唤醒（/kb-${mode}）】`,
+    `请先按 \`skills/kb-${mode}/SKILL.md\` 规程执行确定性 CLI 拿到真实账单，再对照代码语义核实，绝不未经用户确认擅自删改手写规则、文档或记忆库：`,
     `- 首步命令：\`${cliLine}\`（将 \`<PLUGIN_ROOT>\` 替换为当前天工插件目录）`,
-    '- 若用户要清理记忆（含外部导入记忆防复活退役 `dismiss` / 降档 `downgrade` / 转原生 `convert` / 核验 `verify` / 归档 `archive`），分组呈报批复后再经 `apply-memory-actions` 事务批量落盘（单次跳过 `#skip-kb`）。'
+    extraHint
   ].join('\n');
 }
 

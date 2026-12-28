@@ -45,6 +45,10 @@ export function resolveCodexRuntimePaths(runtimeRootOverride = '') {
 
   const uiCraftInstalled = `${codexHome}/skills/tiangong-ui-craft/SKILL.md`;
   const reviewInstalled = `${codexHome}/skills/tiangong-review/SKILL.md`;
+  const resolveCodexSkill = (dirName) => {
+    const installed = `${codexHome}/skills/${dirName}/SKILL.md`;
+    return existsSync(installed) ? installed : `${cleanRoot}/skills/${dirName}/SKILL.md`;
+  };
 
   return {
     codexHome,
@@ -54,7 +58,13 @@ export function resolveCodexRuntimePaths(runtimeRootOverride = '') {
     reviewSkillPath: existsSync(reviewInstalled) ? reviewInstalled : `${cleanRoot}/skills/tiangong-review/SKILL.md`,
     uiAuditCliPath: `${cleanRoot}/dist/ui-audit-cli.mjs`,
     hygieneAuditCliPath: `${cleanRoot}/dist/hygiene-audit-cli.mjs`,
-    verificationCliPath: `${cleanRoot}/dist/verification-cli.mjs`
+    verificationCliPath: `${cleanRoot}/dist/verification-cli.mjs`,
+    contextOpsCliPath: `${cleanRoot}/dist/context-ops-cli.mjs`,
+    kbSkillPaths: {
+      audit: resolveCodexSkill('tiangong-kb-audit'),
+      init: resolveCodexSkill('tiangong-kb-init'),
+      sync: resolveCodexSkill('tiangong-kb-sync')
+    }
   };
 }
 

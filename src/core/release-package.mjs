@@ -5,7 +5,7 @@
  * - 覆盖安装失败自动回滚，绝不触碰 ${PLUGIN_DATA} 用户数据目录
  */
 
-import { existsSync, lstatSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { gunzipSync, gzipSync } from 'node:zlib';
@@ -37,7 +37,9 @@ export const DEPLOY_FILES = Object.freeze([
   'skills/skill-craft/SKILL.md',
   'skills/skill-craft/references/eval-playbook.md',
   'skills/repo-watch/SKILL.md',
-  'skills/kb/SKILL.md',
+  'skills/kb-audit/SKILL.md',
+  'skills/kb-init/SKILL.md',
+  'skills/kb-sync/SKILL.md',
   'dist/hook-dispatch.mjs',
   'dist/mcp-server.mjs',
   'dist/sidecar.mjs',
@@ -109,6 +111,7 @@ export const REQUIRED_CORE_FILES = Object.freeze([
 export const OBSOLETE_DEPLOY_FILES = Object.freeze([
   'skills/relay/SKILL.md',
   'skills/swarm-playbook/SKILL.md',
+  'skills/kb/SKILL.md',
   'dist/relay-cli.mjs',
   'dist/blueprint-cli.mjs'
 ]);
@@ -470,6 +473,19 @@ export function applyBundleToPluginDir(bundle, pluginDir, { writeFileFn = atomic
     wrapped.rolledBack = rolledBack;
     wrapped.cause = err;
     throw wrapped;
+  }
+
+  // 事务成功后按需清理已退役技能遗留的空目录（与 install.ps1 / install.sh 保持一致，不触发主事务失败）
+  const skillsRoot = resolve(resolvedRoot, 'skills');
+  for (const obs of removed) {
+    if (!obs.relPath.startsWith('skills/')) continue;
+    try {
+      const parentDir = dirname(obs.destPath);
+      const relParent = relative(skillsRoot, parentDir);
+      if (relParent && !relParent.startsWith('..') && !isAbsolute(relParent) && existsSync(parentDir)) {
+        if (readdirSync(parentDir).length === 0) rmdirSync(parentDir);
+      }
+    } catch { /* ignore */ }
   }
 
   return {
