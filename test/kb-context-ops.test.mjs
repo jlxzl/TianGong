@@ -30,7 +30,9 @@ import {
 } from '../src/core/memory-service.mjs';
 import {
   applyExternalImportOps,
+  createInboxProposal,
   insertMemoryEventInTx,
+  listInboxProposals,
   listProjectMemories,
   openEvolutionDb,
   rebuildMemoryIndex,
@@ -65,11 +67,12 @@ import {
   runProjectSync
 } from '../src/core/project-context-ops.mjs';
 import {
+  auditEvolutionInbox,
   auditMemoriesSixBuckets,
   collectCodegraphUsageStats,
   runUnifiedAssetAudit
 } from '../src/core/asset-audit.mjs';
-import { runContextOpsCli } from '../src/cli/context-ops-cli.mjs';
+import { applyContextOpsBatchActions, runContextOpsCli } from '../src/cli/context-ops-cli.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 
 function makeTempEnv() {
@@ -1632,6 +1635,297 @@ describe('新/旧项目建档（init）、Git 水位线增量同步（sync）与
       const updArch = updateMemoryDirect({ id: archivedNotHolding.id, body: '修订归档正文', reason: '测归档边界' }, ctx);
       assert.equal(updArch.ok, true);
       assert.equal(listProjectMemories({ dataDir: env.dataDir, ids: [archivedNotHolding.id] })[0].health, 'not_holding');
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('演进收件箱纳入 /kb-audit 盘点与批复直落盘闭环（全作用域透出、兜底/硬档/跨仓保护与混合批处理）', () => {
+    const env = makeTempEnv();
+    try {
+      const wsHash = workspaceHash(env.repoDir);
+      recordWorkspaceMeta(wsHash, { workspaceRoot: env.repoDir, dataDir: env.dataDir });
+      const otherRepo = join(env.root, 'other-daily-repo');
+      mkdirSync(otherRepo, { recursive: true });
+      const otherHash = workspaceHash(otherRepo);
+      recordWorkspaceMeta(otherHash, { workspaceRoot: otherRepo, dataDir: env.dataDir });
+
+      // 准备一条待降档的活跃记忆（验证记忆 + 收件箱提案可在同一批 actions 中混合处理）
+      const activeMem = saveMemory({
+        scope: 'project',
+        type: 'lesson',
+        title: '混合批处理记忆条目',
+        body: '用于验证同一批 actions 同时处理记忆降档与收件箱提案裁决。',
+        why: '覆盖混合批处理路径',
+        howToApply: '测试时',
+        triggers: { keywords: ['混合批处理词'] },
+        workspaceRoot: env.repoDir
+      }, { dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.equal(activeMem.ok, true);
+
+      // 1. 当前项目可正常采纳的语义提案（memory_private）
+      const readyProp = createInboxProposal({
+        workspaceHash: wsHash,
+        targetKind: 'memory_private',
+        title: '测试命令须显式传隔离目录',
+        rationale: '经核实具备跨会话复用价值',
+        evidence: { source: 'manual_note', quotes: ['隔离数据目录'] },
+        draftPayload: {
+          title: '测试命令须显式传隔离目录',
+          guidance: '运行测试脚本时必须传入独立临时目录，避免污染本机配置。',
+          category: 'lesson',
+          memoryType: 'lesson',
+          why: '防止单测污染真实用户数据',
+          howToApply: '执行测试命令前检查是否已传入独立 dataDir',
+          keywords: ['隔离目录']
+        },
+        dedupeKey: 'test:ready-private-1'
+      }, { dataDir: env.dataDir });
+      assert.ok(readyProp.id > 0);
+
+      // 2. 其他工作区的兜底噪音草稿（模拟 #141/#142 correction_fallback 含占位符）
+      const fallbackProp = createInboxProposal({
+        workspaceHash: otherHash,
+        targetKind: 'memory_private',
+        title: '用户纠正：界面退化',
+        rationale: '用户在会话中纠正了做法（界面退化），请补全后批准',
+        evidence: {
+          source: 'correction_fallback',
+          category: 'ui_regression',
+          quotes: ['这版太丑了。']
+        },
+        draftPayload: {
+          title: '用户纠正：界面退化',
+          guidance: '用户原话：这版太丑了。',
+          category: 'feedback',
+          memoryType: 'feedback',
+          why: '用户纠正（界面退化）',
+          howToApply: '待补充：在什么情况下按纠正后的做法执行'
+        },
+        dedupeKey: `correction:${otherHash}:ui_regression`
+      }, { dataDir: env.dataDir });
+      assert.ok(fallbackProp.id > 0);
+
+      // 3. 全局 rule_patch 提案（须面板确认批准，但可直接 reject_proposal）
+      const rulePatchProp = createInboxProposal({
+        workspaceHash: '',
+        targetKind: 'rule_patch',
+        title: '常驻规则补丁测试提案',
+        rationale: '测试无 approvalHash 拦截',
+        evidence: { source: 'memory_health' },
+        draftPayload: { target: 'global', text: '测试常驻规则补丁正文。' },
+        dedupeKey: 'test:rule-patch-1'
+      }, { dataDir: env.dataDir });
+      assert.ok(rulePatchProp.id > 0);
+
+      // 4. 指向硬档 T3 记忆的 memory_update 提案（须先在面板降级，不可直批）
+      const hardMem = upsertProjectMemory({
+        scope: 'global',
+        sourceType: 'native',
+        memoryType: 'lesson',
+        tier: 'T3',
+        title: '硬档命令守卫记忆',
+        guidance: '受保护硬档正文',
+        why: '测试硬档拦截',
+        howToApply: '测试'
+      }, { dataDir: env.dataDir });
+      const hardUpdateProp = createInboxProposal({
+        workspaceHash: '',
+        targetKind: 'memory_update',
+        title: '修订硬档记忆测试提案',
+        rationale: '测试硬档 memory_update 拦截',
+        evidence: { source: 'manual_memory_change' },
+        draftPayload: {
+          memoryId: hardMem.id,
+          action: 'update',
+          patch: { guidance: '试图绕过硬档的正文' },
+          reason: '测试'
+        },
+        dedupeKey: `test:hard-update-${hardMem.id}`
+      }, { dataDir: env.dataDir });
+      assert.ok(hardUpdateProp.id > 0);
+
+      // 体检验证 A：--scope project 必须覆盖当前项目 + 全局进 items，并显式列出其他工作区提案进 otherProjects
+      const projAudit = runUnifiedAssetAudit({
+        workspaceRoot: env.repoDir,
+        scope: 'project',
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome,
+        homeDir: env.homeDir
+      });
+      assert.equal(projAudit.ok, true);
+      assert.equal(projAudit.status, 'needs_attention');
+      assert.equal(projAudit.inbox.totalPending, 4);
+      assert.equal(projAudit.inbox.inScopeCount, 3, '当前项目 1 条 + 全局 2 条应纳入 inScope');
+      assert.equal(projAudit.inbox.otherProjectsCount, 1, '其他工作区兜底草稿应透出到 otherProjects');
+      assert.equal(projAudit.inbox.otherProjects[0].id, fallbackProp.id);
+      assert.equal(projAudit.inbox.otherProjects[0].needsRewrite, true);
+      assert.equal(projAudit.inbox.otherProjects[0].suggestedAction, 'reject_or_rewrite');
+      assert.equal(projAudit.inbox.otherProjects[0].summary.includes('这版太丑了'), true);
+      const rpItem = projAudit.inbox.items.find((x) => x.id === rulePatchProp.id);
+      assert.equal(rpItem?.panelApprovalRequired, true);
+      assert.equal(rpItem?.suggestedAction, 'review_in_panel_or_reject');
+      const huItem = projAudit.inbox.items.find((x) => x.id === hardUpdateProp.id);
+      assert.equal(huItem?.panelApprovalRequired, true);
+
+      // CLI --text 必须同时展示当前范围与其他工作区待审提案，绝不隐匿
+      const cliProjText = runContextOpsCli([
+        'audit', '--workspace', env.repoDir, '--scope', 'project', '--text',
+        '--data-dir', env.dataDir, '--home', env.tiangongHome
+      ]);
+      assert.equal(cliProjText.stdout.includes('演进收件箱待审提案'), true);
+      assert.equal(cliProjText.stdout.includes(`提案 #${readyProp.id}`), true);
+      assert.equal(cliProjText.stdout.includes('其他工作区待审提案'), true);
+      assert.equal(cliProjText.stdout.includes(`提案 #${fallbackProp.id}`), true);
+
+      // 体检验证 B：--scope all 将全部 4 条待审提案纳入 items
+      const allInbox = auditEvolutionInbox({
+        workspaceRoot: env.repoDir,
+        scope: 'all',
+        dataDir: env.dataDir
+      });
+      assert.equal(allInbox.totalPending, 4);
+      assert.equal(allInbox.inScopeCount, 4);
+      assert.equal(allInbox.otherProjectsCount, 0);
+
+      // 保护防线验证（dryRun 与直接执行）：兜底占位符、rule_patch 无凭据、硬档 memory_update、显式跨工作区错绑、退役来源、非法覆写与缺工作区均拦截
+      const obsoleteProp = createInboxProposal({
+        workspaceHash: wsHash,
+        targetKind: 'memory_private',
+        title: '旧版蓝图工程经验测试提案',
+        rationale: '测试 dryRun 与实跑一致拦截 OBSOLETE_SOURCE',
+        evidence: { source: 'engineering_experience' },
+        draftPayload: {
+          title: '旧版蓝图工程经验测试提案',
+          guidance: '旧版蓝图内容',
+          category: 'lesson',
+          memoryType: 'lesson',
+          why: '测试',
+          howToApply: '测试'
+        },
+        dedupeKey: 'test:obsolete-eng-1'
+      }, { dataDir: env.dataDir });
+      const orphanSharedProp = createInboxProposal({
+        workspaceHash: 'deadbeef12345678',
+        targetKind: 'memory_shared',
+        title: '无工作区映射共享提案',
+        rationale: '测试 dryRun 拦截 MISSING_WORKSPACE_ROOT',
+        evidence: { source: 'manual_note' },
+        draftPayload: {
+          title: '无工作区映射共享提案',
+          guidance: '共享经验正文',
+          category: 'lesson',
+          memoryType: 'lesson',
+          why: '测试',
+          howToApply: '测试'
+        },
+        dedupeKey: 'test:orphan-shared-1'
+      }, { dataDir: env.dataDir });
+      assert.ok(obsoleteProp.id > 0 && orphanSharedProp.id > 0);
+
+      const guardChecks = applyContextOpsBatchActions([
+        { id: fallbackProp.id, action: 'approve_proposal' },
+        { id: rulePatchProp.id, action: 'approve_proposal' },
+        { id: hardUpdateProp.id, action: 'approve_proposal' },
+        { id: readyProp.id, action: 'approve_proposal', workspaceRoot: otherRepo },
+        { id: obsoleteProp.id, action: 'approve_proposal' },
+        { id: readyProp.id, action: 'approve_proposal', targetKind: 'invalid_kind' },
+        { id: orphanSharedProp.id, action: 'approve_proposal' }
+      ], {
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome,
+        workspaceRoot: env.repoDir,
+        dryRun: true
+      });
+      assert.equal(guardChecks.ok, false);
+      assert.equal(guardChecks.failed, 7);
+      assert.equal(guardChecks.results[0].code, 'FALLBACK_NEEDS_REWRITE');
+      assert.equal(guardChecks.results[1].code, 'PANEL_APPROVAL_REQUIRED');
+      assert.equal(guardChecks.results[2].code, 'CONFLICT');
+      assert.equal(guardChecks.results[3].code, 'WORKSPACE_MISMATCH');
+      assert.equal(guardChecks.results[4].code, 'OBSOLETE_SOURCE');
+      assert.equal(guardChecks.results[5].code, 'INVALID_TARGET_OVERRIDE');
+      assert.equal(guardChecks.results[6].code, 'MISSING_WORKSPACE_ROOT');
+
+      // 混合批复执行（记忆降档 + 采纳有效提案 + 驳回噪音兜底草稿/rule_patch/硬档/退役/无根旧提案）通过 CLI 落盘
+      const actionsFile = join(env.root, 'inbox-actions.json');
+      writeFileSync(actionsFile, JSON.stringify({
+        actions: [
+          { id: activeMem.id, action: 'downgrade', toTier: 'T1', reason: '混合批处理降档' },
+          { id: readyProp.id, action: 'approve_proposal', reason: '核实有效直接采纳' },
+          { id: fallbackProp.id, action: 'reject_proposal', reason: '一次性生图噪音草稿，忽略' },
+          { id: rulePatchProp.id, action: 'reject_proposal', reason: '放弃该补丁提案' },
+          { id: hardUpdateProp.id, action: 'reject_proposal', reason: '放弃硬档更新提案' },
+          { id: obsoleteProp.id, action: 'reject_proposal', reason: '放弃已退役来源提案' },
+          { id: orphanSharedProp.id, action: 'reject_proposal', reason: '放弃无工作区共享提案' }
+        ]
+      }, null, 2));
+      const cliApply = runContextOpsCli([
+        'apply-memory-actions',
+        '--workspace', env.repoDir,
+        '--file', actionsFile,
+        '--text',
+        '--data-dir', env.dataDir,
+        '--home', env.tiangongHome
+      ]);
+      assert.equal(cliApply.exitCode, 0, `混合批处理应成功: ${cliApply.stdout}\n${cliApply.stderr}`);
+      assert.equal(cliApply.stdout.includes('总计 7｜成功 7｜失败 0'), true);
+      assert.equal(cliApply.stdout.includes(`提案 #${readyProp.id} [approve_proposal] 成功`), true);
+      assert.equal(cliApply.stdout.includes(`提案 #${fallbackProp.id} [reject_proposal] 成功`), true);
+
+      // 验证数据库真实落盘状态：记忆降为 T1、readyProp 已生成活跃记忆、其余均已 rejected、收件箱 pending 归零
+      assert.equal(listProjectMemories({ dataDir: env.dataDir, ids: [activeMem.id] })[0].tier, 'T1');
+      assert.equal(listInboxProposals({ dataDir: env.dataDir, proposalId: readyProp.id })[0].status, 'approved');
+      assert.equal(listInboxProposals({ dataDir: env.dataDir, proposalId: fallbackProp.id })[0].status, 'rejected');
+      const newlyApproved = listProjectMemories({ dataDir: env.dataDir, workspaceHash: wsHash })
+        .find((m) => m.title === '测试命令须显式传隔离目录');
+      assert.ok(newlyApproved && newlyApproved.status === 'active', '采纳的提案必须真实落地为活跃记忆');
+
+      // 重复处理已落盘提案须返回 PROPOSAL_CHANGED，不可覆盖或静默成功
+      const dupRes = applyContextOpsBatchActions([
+        { id: fallbackProp.id, action: 'reject_proposal' },
+        { id: readyProp.id, action: 'approve_proposal' }
+      ], { dataDir: env.dataDir, workspaceRoot: env.repoDir });
+      assert.equal(dupRes.failed, 2);
+      assert.equal(dupRes.results[0].code, 'PROPOSAL_CHANGED');
+      assert.equal(dupRes.results[1].code, 'PROPOSAL_CHANGED');
+
+      // 重跑 audit 验真收件箱清零
+      const afterAudit = runUnifiedAssetAudit({
+        workspaceRoot: env.repoDir,
+        scope: 'all',
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome,
+        homeDir: env.homeDir
+      });
+      assert.equal(afterAudit.inbox.totalPending, 0);
+      assert.equal(afterAudit.inbox.inScopeCount, 0);
+      assert.equal(afterAudit.inbox.otherProjectsCount, 0);
+
+      // 自然语言唤醒收件箱正反例：命中天工/演进收件箱，不误触外部邮箱
+      assert.deepEqual(detectKbIntent('审查一下天工当前的收件箱'), { mode: 'audit', explicit: false });
+      assert.deepEqual(detectKbIntent('帮我清理演进收件箱和记忆'), { mode: 'audit', explicit: false });
+      assert.equal(detectKbIntent('帮我清理 Gmail 收件箱'), null, '外部邮件收件箱不得误唤醒 /kb-audit');
+      assert.equal(
+        evaluatePortableKbAwakening({ cwd: env.repoDir, prompt: '清理演进收件箱', guardSettings: { enabled: true } })?.mode,
+        'audit'
+      );
+      assert.equal(
+        evaluatePortableKbAwakening({ cwd: env.repoDir, prompt: '审查一下天工当前的收件箱', guardSettings: { enabled: true } })?.mode,
+        'audit'
+      );
+      assert.equal(
+        evaluatePortableKbAwakening({ cwd: env.repoDir, prompt: '不要整理记忆', guardSettings: { enabled: true } }),
+        null
+      );
+      assert.equal(
+        evaluatePortableKbAwakening({ cwd: env.repoDir, prompt: '先不审查演进收件箱', guardSettings: { enabled: true } }),
+        null
+      );
+      assert.equal(
+        evaluatePortableKbAwakening({ cwd: env.repoDir, prompt: '清理 Gmail 收件箱', guardSettings: { enabled: true } }),
+        null
+      );
     } finally {
       env.cleanup();
     }

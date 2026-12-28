@@ -151,7 +151,7 @@ export function evaluatePortableCodegraphAwakening({ host, cwd, prompt, ledger, 
 }
 
 const PORTABLE_KB_SLASH_RE = /(?:^|[\s(（【\[])\/kb(?:-(audit|init|sync)|\s+(audit|init|sync))(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
-const PORTABLE_KB_AUDIT_RE = /(?:评估|体检|盘点|清理|核验|复核).{0,16}(?:过时|冗余)?(?:记忆|外部记忆|项目规则|项目文档|知识资产)|(?:记忆|规则|项目文档).{0,12}(?:哪些过时|有没有过时|定期评估|整体评估)/i;
+const PORTABLE_KB_AUDIT_RE = /(?:评估|体检|盘点|清理|排查|审查|核验|复核|整理).{0,16}(?:过时|冗余)?(?:记忆|外部记忆|项目规则|项目文档|知识资产|演进收件箱|待审提案|天工.{0,6}收件箱)|(?:记忆|规则|项目文档|演进收件箱).{0,12}(?:哪些过时|有没有过时|定期评估|整体评估)/i;
 const PORTABLE_KB_SINGLE_CORRECTION_RE = /(?:这|那|该|刚才这|刚才那)条.{0,8}记忆|#memory-stale\b/i;
 const PORTABLE_KB_INIT_RE = /(?:给|为)?(?:这个|当前|该)?(?:新|旧|老)?项目.{0,12}(?:初始化|建档|创建|建立).{0,16}(?:索引|项目地图|宏观地图|文档索引)/i;
 const PORTABLE_KB_SYNC_RE = /(?:同步|刷新|更新).{0,14}(?:项目地图|宏观地图|项目文档索引|项目索引|文档水位)/i;
@@ -169,7 +169,7 @@ export function evaluatePortableKbAwakening({ host = '', cwd, prompt, guardSetti
     if (slash) {
       const matched = String(slash[1] || slash[2] || '').toLowerCase();
       mode = ['audit', 'init', 'sync'].includes(matched) ? matched : '';
-    } else if (!PORTABLE_KB_SINGLE_CORRECTION_RE.test(raw) && !/(?:不要|不用|别|无需)\s*(?:评估|体检|盘点|清理|核验|复核|初始化|建档|同步|更新)/.test(raw)) {
+    } else if (!PORTABLE_KB_SINGLE_CORRECTION_RE.test(raw) && !/(?:不要|不用|别|无需|先不|暂不)\s*(?:评估|体检|盘点|清理|排查|审查|核验|复核|整理|初始化|建档|同步|更新)/.test(raw)) {
       if (PORTABLE_KB_SYNC_RE.test(raw)) mode = 'sync';
       else if (PORTABLE_KB_INIT_RE.test(raw)) mode = 'init';
       else if (PORTABLE_KB_AUDIT_RE.test(raw)) mode = 'audit';

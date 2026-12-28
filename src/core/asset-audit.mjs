@@ -11,7 +11,8 @@ import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, 
 import { homedir } from 'node:os';
 import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { detectCodegraphWorkspace } from './codegraph-detect.mjs';
-import { EVOLVE_MEMORY_EVENT_SQL, listRecordedWorkspaceMetas, openEvolutionDb } from './evolution-store.mjs';
+import { preflightInbox } from './evolution-engine.mjs';
+import { EVOLVE_MEMORY_EVENT_SQL, listInboxProposals, listProjectMemories, listRecordedWorkspaceMetas, openEvolutionDb } from './evolution-store.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
 import { discoverProjectDocFiles, loadPersonalDocsIndex } from './personal-docs.mjs';
 import { auditPersonalRules } from './personal-rules-audit.mjs';
@@ -96,6 +97,181 @@ function resolveWorkspaceCtx(workspaceRoot) {
   } catch {
     return null;
   }
+}
+
+function buildWorkspaceRootMap(resolvedDataDir, wsCtx = null) {
+  const wsRootByHash = new Map();
+  try {
+    for (const meta of listRecordedWorkspaceMetas({ dataDir: resolvedDataDir })) {
+      if (meta?.workspaceHash && meta?.workspaceRoot) wsRootByHash.set(meta.workspaceHash, meta.workspaceRoot);
+    }
+  } catch { /* ignore */ }
+  if (wsCtx) wsRootByHash.set(wsCtx.wsHash, wsCtx.normRoot);
+  return wsRootByHash;
+}
+
+function classifyInboxSource(proposal) {
+  const ev = proposal?.evidence || {};
+  const src = String(ev.source || '').trim();
+  if (src === 'correction_fallback') return 'correction_fallback';
+  if (src === 'evolve_report') {
+    const kind = String(ev.sourceKind || '').trim();
+    return kind ? `evolve_${kind}` : 'evolve_semantic';
+  }
+  if (src === 'memory_health') return 'memory_health';
+  if (src === 'engineering_experience') return 'engineering_experience';
+  if (src === 'manual_memory_change' || src === 'memory_mcp') return 'manual_memory';
+  if (proposal?.targetKind === 'tiangong_calibration') return 'calibration';
+  return src || 'other';
+}
+
+function extractInboxSummary(proposal) {
+  const ev = proposal?.evidence || {};
+  const draft = proposal?.draftPayload || {};
+  let raw = '';
+  if (Array.isArray(ev.quotes) && ev.quotes.length > 0) {
+    raw = ev.quotes.map((q) => String(q || '').trim()).filter(Boolean).join('；');
+  }
+  if (!raw) {
+    if (typeof draft.guidance === 'string' && draft.guidance.trim()) raw = draft.guidance;
+    else if (typeof draft.body === 'string' && draft.body.trim()) raw = draft.body;
+    else if (typeof draft.text === 'string' && draft.text.trim()) raw = draft.text;
+    else if (typeof draft.item === 'string' && draft.item.trim()) raw = draft.item;
+    else if (typeof draft.settingPath === 'string' && draft.settingPath.trim()) {
+      raw = `${draft.settingPath}: ${JSON.stringify(draft.currentValue)} -> ${JSON.stringify(draft.suggestedValue)}`;
+    } else if (typeof draft.reason === 'string' && draft.reason.trim()) raw = draft.reason;
+    else if (typeof proposal?.rationale === 'string' && proposal.rationale.trim()) raw = proposal.rationale;
+  }
+  const compact = redactCredentialText(String(raw || '').replace(/\s+/g, ' ').trim());
+  return compact.length > 200 ? `${compact.slice(0, 200)}…` : compact;
+}
+
+function isFallbackDraftNeedsRewrite(proposal) {
+  if (proposal?.evidence?.source !== 'correction_fallback') return false;
+  const draft = proposal?.draftPayload || {};
+  const how = String(draft.howToApply || '').trim();
+  const guidance = String(draft.guidance || '').trim();
+  return !how || how.includes('待补充') || guidance.startsWith('用户原话：');
+}
+
+/**
+ * 盘点演进收件箱全部 pending 提案（含只读证据预检与跨工作区视野提示）
+ */
+export function auditEvolutionInbox({
+  workspaceRoot = '',
+  scope = 'all',
+  dataDir,
+  pluginRoot = '',
+  currentPluginVersion = '',
+  now = Date.now()
+} = {}) {
+  const empty = {
+    totalPending: 0,
+    inScopeCount: 0,
+    otherProjectsCount: 0,
+    bySource: {},
+    byTargetKind: {},
+    items: [],
+    otherProjects: []
+  };
+  const resolvedDataDir = resolvePluginDataDir({ dataDir });
+  const wsCtx = workspaceRoot ? resolveWorkspaceCtx(workspaceRoot) : null;
+  const nowMs = Number(now || Date.now());
+  const allPending = listInboxProposals({ dataDir: resolvedDataDir, status: 'pending' });
+  if (!allPending.length) return empty;
+
+  const wsRootByHash = buildWorkspaceRootMap(resolvedDataDir, wsCtx);
+  const preflightMap = preflightInbox(allPending, {
+    dataDir: resolvedDataDir,
+    pluginRoot,
+    currentPluginVersion,
+    now: nowMs
+  });
+
+  // 预加载 memory_update 指向的记忆，避免硬档 T3/T4 提案被误标为可直接采纳
+  const targetMemIds = [];
+  for (const p of allPending) {
+    if (p.targetKind === 'memory_update') {
+      const mid = Math.trunc(Number(p.draftPayload?.memoryId));
+      if (Number.isInteger(mid) && mid > 0) targetMemIds.push(mid);
+    }
+  }
+  const targetMemById = new Map();
+  if (targetMemIds.length > 0) {
+    for (const m of listProjectMemories({ dataDir: resolvedDataDir, ids: [...new Set(targetMemIds)] })) {
+      targetMemById.set(Number(m.id), m);
+    }
+  }
+
+  for (const p of allPending) {
+    const wsHash = String(p.workspaceHash || '');
+    const targetKind = String(p.targetKind || '');
+    const source = classifyInboxSource(p);
+    empty.bySource[source] = (empty.bySource[source] || 0) + 1;
+    empty.byTargetKind[targetKind] = (empty.byTargetKind[targetKind] || 0) + 1;
+
+    const pf = preflightMap.get(p.id) || { state: 'unavailable', message: '暂时无法核验' };
+    const needsRewrite = isFallbackDraftNeedsRewrite(p);
+    let hitsHardTierUpdate = false;
+    if (targetKind === 'memory_update') {
+      const mid = Math.trunc(Number(p.draftPayload?.memoryId));
+      const targetMem = targetMemById.get(mid);
+      const patchKeys = Object.keys(p.draftPayload?.patch || {});
+      const isForget = p.draftPayload?.action === 'forget';
+      const metadataOnly = !isForget && patchKeys.length > 0 && patchKeys.every((k) => k === 'pinned' || k === 'duplicateOf');
+      if (targetMem && (targetMem.tier === 'T3' || targetMem.tier === 'T4') && !metadataOnly) {
+        hitsHardTierUpdate = true;
+      }
+    }
+    const panelApprovalRequired = targetKind === 'rule_patch' || targetKind === 'tier_change' || hitsHardTierUpdate;
+
+    let suggestedAction = 'review_to_approve_or_reject';
+    if (source === 'engineering_experience' || pf.state === 'stale' || pf.state === 'superseded') {
+      suggestedAction = 'reject_stale';
+    } else if (panelApprovalRequired) {
+      suggestedAction = 'review_in_panel_or_reject';
+    } else if (needsRewrite) {
+      suggestedAction = 'reject_or_rewrite';
+    }
+
+    const isCurrentWorkspace = Boolean(wsCtx && wsHash === wsCtx.wsHash);
+    const isGlobal = !wsHash || ['memory_global', 'memory_stack', 'tiangong_calibration'].includes(targetKind);
+    const entry = {
+      id: Number(p.id),
+      workspaceHash: wsHash,
+      workspaceRoot: wsHash
+        ? redactCredentialText(wsRootByHash.get(wsHash) || `project:${wsHash.slice(0, 8)}`)
+        : '全局 (global)',
+      isCurrentWorkspace,
+      isGlobal,
+      targetKind,
+      source,
+      title: redactCredentialText(String(p.title || '')),
+      rationale: redactCredentialText(String(p.rationale || '')).slice(0, 200),
+      summary: extractInboxSummary(p),
+      needsRewrite,
+      panelApprovalRequired,
+      createdMs: Number(p.createdMs || 0),
+      ageDays: p.createdMs > 0 ? Math.max(0, Math.floor((nowMs - Number(p.createdMs)) / DAY_MS)) : 0,
+      preflight: {
+        state: String(pf.state || 'unavailable'),
+        message: redactCredentialText(String(pf.message || '')),
+        ...(pf.route ? { route: pf.route } : {})
+      },
+      suggestedAction
+    };
+
+    const inScope = scope === 'all'
+      ? true
+      : (scope === 'global' ? isGlobal : (isCurrentWorkspace || isGlobal));
+    if (inScope) empty.items.push(entry);
+    else empty.otherProjects.push(entry);
+  }
+
+  empty.totalPending = allPending.length;
+  empty.inScopeCount = empty.items.length;
+  empty.otherProjectsCount = empty.otherProjects.length;
+  return empty;
 }
 
 /**
@@ -516,13 +692,7 @@ export function auditMemoriesSixBuckets({
       }
     }
 
-    const wsRootByHash = new Map();
-    try {
-      for (const meta of listRecordedWorkspaceMetas({ dataDir: resolvedDataDir })) {
-        if (meta?.workspaceHash && meta?.workspaceRoot) wsRootByHash.set(meta.workspaceHash, meta.workspaceRoot);
-      }
-    } catch { /* ignore */ }
-    if (wsCtx) wsRootByHash.set(wsCtx.wsHash, wsCtx.normRoot);
+    const wsRootByHash = buildWorkspaceRootMap(resolvedDataDir, wsCtx);
 
     const projectAgg = new Map();
     const ensureProj = (wsHash) => {
@@ -934,6 +1104,15 @@ export function runUnifiedAssetAudit(opts = {}) {
     zombieDays: opts.zombieDays || 30
   });
 
+  const inbox = auditEvolutionInbox({
+    workspaceRoot: includeProject ? opts.workspaceRoot : '',
+    scope,
+    dataDir: opts.dataDir,
+    pluginRoot: opts.pluginRoot || '',
+    currentPluginVersion: opts.currentPluginVersion || '',
+    now: nowMs
+  });
+
   let globalAssets = null;
   if (includeGlobal) {
     const personalRules = auditPersonalRules({
@@ -990,6 +1169,7 @@ export function runUnifiedAssetAudit(opts = {}) {
 
   const actionableCount = memories.counts.A_anomaly + memories.counts.B_brokenAnchor +
     memories.counts.C_zombie + memories.counts.D_duplicate + memories.counts.E_staleReview +
+    inbox.inScopeCount +
     (projectAssets?.docsSummary?.brokenDocsCount || 0) +
     (globalAssets?.skillsSummary?.errors || 0) +
     (globalAssets?.personalRules?.status && globalAssets.personalRules.status !== 'healthy' ? 1 : 0);
@@ -999,10 +1179,11 @@ export function runUnifiedAssetAudit(opts = {}) {
     scope,
     auditedAtMs: nowMs,
     actionableCount,
-    status: (memories.counts.A_anomaly > 0 || (projectAssets?.docsSummary?.brokenDocsCount || 0) > 0 || (globalAssets?.skillsSummary?.errors || 0) > 0 || globalAssets?.personalRules?.status === 'critical')
+    status: (memories.counts.A_anomaly > 0 || inbox.inScopeCount > 0 || (projectAssets?.docsSummary?.brokenDocsCount || 0) > 0 || (globalAssets?.skillsSummary?.errors || 0) > 0 || globalAssets?.personalRules?.status === 'critical')
       ? 'needs_attention'
-      : (actionableCount > 0 ? 'warn' : 'healthy'),
+      : ((actionableCount > 0 || inbox.otherProjectsCount > 0) ? 'warn' : 'healthy'),
     memories,
+    inbox,
     globalAssets,
     projectAssets,
     codegraphStats
@@ -1059,12 +1240,31 @@ export function formatUnifiedAssetAuditText(report) {
     if (m.topicClusters.length > 12) lines.push(`- ……其余 ${m.topicClusters.length - 12} 个碎片簇见 JSON 输出`);
   }
 
+  if (report.inbox) {
+    const ib = report.inbox;
+    lines.push(
+      '',
+      `## 2. 演进收件箱待审提案（全库 pending ${ib.totalPending} 条｜当前范围 ${ib.inScopeCount} 条｜其他工作区 ${ib.otherProjectsCount} 条）`
+    );
+    const appendInboxList = (label, arr, limit) => {
+      if (!arr || arr.length === 0) return;
+      if (label) lines.push(`  [${label}]`);
+      for (const item of arr.slice(0, limit)) {
+        const flagNote = item.needsRewrite ? '｜含占位符需改写或驳回' : (item.panelApprovalRequired ? '｜硬档/规则补丁须面板确认或驳回' : '');
+        lines.push(`  - 提案 #${item.id} [${item.source}/${item.targetKind}] (${item.workspaceRoot})「${item.title}」｜预检：${item.preflight.state}｜建议：${item.suggestedAction}${flagNote}${item.summary ? `｜摘要：${item.summary}` : ''}`);
+      }
+      if (arr.length > limit) lines.push(`  - ……其余 ${arr.length - limit} 条见 JSON 输出`);
+    };
+    appendInboxList('', ib.items, 15);
+    appendInboxList('其他工作区待审提案（跨项目收件箱共见，批复后可一并处理）', ib.otherProjects, 10);
+  }
+
   if (report.globalAssets) {
     const pr = report.globalAssets.personalRules;
     const sk = report.globalAssets.skillsSummary;
     lines.push(
       '',
-      '## 2. 全局规则、个人文档与技能库',
+      '## 3. 全局规则、个人文档与技能库',
       `- 宿主全局常驻规则：${pr.status}（展开 ${(pr.expandedBytes / 1024).toFixed(1)} KB｜跨宿主问题 ${pr.crossHostIssues}｜未索引大文档 ${pr.unindexedLargeDocs}｜已索引个人文档 ${pr.indexedSections} 节）`,
       `- 天工技能库静态健康：已检 ${sk.scanned} 项（错误 ${sk.errors} / 警告 ${sk.warnings}）`
     );
@@ -1074,7 +1274,7 @@ export function formatUnifiedAssetAuditText(report) {
     const p = report.projectAssets;
     lines.push(
       '',
-      '## 3. 当前项目规则、文档与同步水位',
+      '## 4. 当前项目规则、文档与同步水位',
       `- 宏观地图：${p.mapInitialized ? '已建档' : '未建档（建议运行 /kb-init）'}｜距上次同步提交数：${p.commitsSinceSync}｜需语义同步：${p.needsSemanticSync ? '是' : '否'}`,
       `- 项目规则：${p.projectRules.map((r) => `${r.rel}(${(r.bytes / 1024).toFixed(1)}KB/${r.status}${r.brokenPaths.length ? `/死链${r.brokenPaths.length}` : ''})`).join(', ') || '无'}`,
       `- 项目文档：共扫 ${p.docsSummary.totalDocsScanned} 篇｜L2 已索引 ${p.docsSummary.l2IndexedFiles} 篇｜现行死链 ${p.docsSummary.brokenDocsCount} 篇｜历史计划/归档含旧路径 ${p.docsSummary.brokenArchiveDocsCount || 0} 篇｜未索引大文档 ${p.docsSummary.unindexedLargeDocsCount} 篇｜超 90 天未改 ${p.docsSummary.agedDocsCount} 篇`
@@ -1088,7 +1288,7 @@ export function formatUnifiedAssetAuditText(report) {
     const cg = report.codegraphStats;
     lines.push(
       '',
-      '## 4. CodeGraph（L3）真实触发实况',
+      '## 5. CodeGraph（L3）真实触发实况',
       `- 索引状态：${cg.indexed ? `已索引（${(cg.dbSizeBytes / 1024).toFixed(0)} KB，距今 ${cg.dbAgeHours ?? '?'} 小时）` : '未建索引'}`
     );
     if (cg.sampled) {
