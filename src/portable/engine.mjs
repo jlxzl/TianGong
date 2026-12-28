@@ -39,6 +39,7 @@ import { evaluatePortableLiveVerification } from './live-verification-core.mjs';
 import {
   evaluateFileTrailUiCraftAwakening,
   evaluatePortableCodegraphAwakening,
+  evaluatePortableKbAwakening,
   evaluatePromptUiCraftAwakening
 } from './on-demand-core.mjs';
 
@@ -338,6 +339,11 @@ export function handlePortableHookEvent(host, eventName, payload = {}, options =
         updateSessionLedger(host, sessionId, (l) => {
           l.notified[cgHit.dedupeKey] = { count: 1, ts: now };
         }, ledgerOpts);
+      }
+
+      const kbHit = evaluatePortableKbAwakening({ cwd, prompt, guardSettings });
+      if (kbHit) {
+        contextParts.push(kbHit.text);
       }
 
       return contextParts.length > 0

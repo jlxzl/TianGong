@@ -87,7 +87,8 @@ export const EXTERNAL_STATE_LABELS: Record<string, { label: string; tone: string
   active: { label: '跟随来源', tone: 'is-info' },
   deleted: { label: '来源已删除', tone: 'is-danger' },
   paused: { label: '已停止送达', tone: 'is-muted' },
-  unreachable: { label: '来源读不到', tone: 'is-warn' }
+  unreachable: { label: '来源读不到', tone: 'is-warn' },
+  dismissed: { label: '已退役静音', tone: 'is-muted' }
 };
 
 export const REVISION_ACTION_LABELS: Record<string, string> = {

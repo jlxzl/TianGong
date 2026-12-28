@@ -12,7 +12,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync } from 'node:fs';
+import { lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { atomicWriteFileSync, readFileSyncWithRetry } from './atomic-fs.mjs';
@@ -27,10 +27,14 @@ import {
   unsafeMemoryPath,
   updateTiangongConfig
 } from './tiangong-home.mjs';
+import { getRepoTiangongPath } from './repo-tiangong.mjs';
+import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 
 export const PERSONAL_DOCS_INDEX_VERSION = 2;
+export const PROJECT_DOCS_INDEX_VERSION = 1;
 const MAX_SCAN_DEPTH = 4;
 const MAX_PERSONAL_DOC_FILES = 80;
+const MAX_PROJECT_DOC_FILES = 160;
 const MAX_PERSONAL_DOC_BYTES = 256 * 1024;
 const MAX_KEYWORDS_PER_SECTION = 12;
 const MAX_PATHS_PER_SECTION = 8;
@@ -38,6 +42,19 @@ const MAX_COMMANDS_PER_SECTION = 6;
 const MAX_SECTION_SNIPPET_CHARS = 180;
 const MAX_SECTION_BODY_CHARS = 1800;
 const MAX_SOURCES_CONFIG = 24;
+export const DEFAULT_PROJECT_DOC_EXCLUDES = Object.freeze([
+  'node_modules/**',
+  '.git/**',
+  '.codegraph/**',
+  'dist/**',
+  'build/**',
+  'bin/**',
+  'obj/**',
+  'out/**',
+  'release/**',
+  'coverage/**',
+  'vendor/**'
+]);
 
 const IGNORED_FILENAMES = new Set(['readme.md', 'index.md', 'core-rules.md']);
 const VALID_MODES = new Set(['auto', 'content', 'pointer']);
@@ -1038,9 +1055,59 @@ function matchesGlobPath(filePath, glob) {
 function tokenizeQuery(query) {
   const raw = String(query || '').trim().toLowerCase();
   if (!raw) return [];
-  const tokens = raw.split(/[\s,，;；/\\|]+/).filter((t) => t.length >= 2);
-  if (tokens.length === 0 && raw.length >= 1) return [raw];
-  return Array.from(new Set(tokens)).slice(0, 8);
+  const parts = raw.split(/[\s,，、;；:：/\\|()（）[\]【】]+/).filter(Boolean);
+  const out = [];
+  for (const part of parts) {
+    if (part.length >= 2) {
+      out.push(part);
+      // 拆解中英混排紧连词，如 "codegraph触发率" -> "codegraph" + "触发率"
+      const subMatches = part.match(/[a-z0-9_.-]{2,}|[\u4e00-\u9fff]{2,}/g);
+      if (subMatches && subMatches.length > 1) {
+        for (const sub of subMatches) out.push(sub);
+      }
+    }
+  }
+  if (out.length === 0 && raw.length >= 1) return [raw];
+  return Array.from(new Set(out)).slice(0, 10);
+}
+
+function scoreDocEntryForQuery(e, qLow, tokens) {
+  const titleLow = String(e.title || '').toLowerCase();
+  const pathLow = String(e.sectionPath || '').toLowerCase();
+  const relLow = String(e.relPath || '').toLowerCase();
+  const kwLows = (Array.isArray(e.keywords) ? e.keywords : []).map((k) => String(k || '').toLowerCase());
+  const bodyLow = e.mode === 'pointer' ? '' : String(e.body || '').toLowerCase();
+  let score = 0;
+
+  if (titleLow.includes(qLow)) score += 60;
+  else if (pathLow.includes(qLow)) score += 45;
+  else if (relLow && relLow.includes(qLow)) score += 30;
+  if (kwLows.some((k) => k === qLow || k.includes(qLow) || (qLow.length >= 4 && qLow.includes(k) && k.length >= 3))) {
+    score += 35;
+  }
+  if (bodyLow && bodyLow.includes(qLow)) score += 20;
+
+  if (tokens.length > 1) {
+    let matched = 0;
+    let titleMatched = 0;
+    for (const tok of tokens) {
+      const inTitle = titleLow.includes(tok) || pathLow.includes(tok) || (relLow && relLow.includes(tok));
+      const inKw = kwLows.some((k) => k.includes(tok));
+      const inBody = Boolean(bodyLow && bodyLow.includes(tok));
+      if (inTitle || inKw || inBody) {
+        matched += 1;
+        if (inTitle) titleMatched += 1;
+      }
+    }
+    if (matched === tokens.length) {
+      score += 38 + matched * 6 + titleMatched * 8;
+    } else if (matched >= 2) {
+      score += matched * 12 + titleMatched * 6;
+    } else if (matched === 1 && titleMatched === 1 && score === 0) {
+      score += 14;
+    }
+  }
+  return score;
 }
 
 /**
@@ -1061,30 +1128,7 @@ export function searchPersonalDocs(query, opts = {}) {
   const scored = [];
 
   for (const e of index.entries) {
-    const titleLow = e.title.toLowerCase();
-    const pathLow = e.sectionPath.toLowerCase();
-    const kwLows = e.keywords.map((k) => k.toLowerCase());
-    const bodyLow = e.mode === 'pointer' ? '' : e.body.toLowerCase();
-    let score = 0;
-
-    if (titleLow.includes(qLow)) score += 60;
-    else if (pathLow.includes(qLow)) score += 45;
-    if (kwLows.some((k) => k === qLow || k.includes(qLow) || (qLow.length >= 4 && qLow.includes(k) && k.length >= 3))) {
-      score += 35;
-    }
-    if (bodyLow && bodyLow.includes(qLow)) score += 20;
-
-    if (tokens.length > 1) {
-      let matched = 0;
-      for (const tok of tokens) {
-        if (pathLow.includes(tok) || kwLows.some((k) => k.includes(tok)) || (bodyLow && bodyLow.includes(tok))) {
-          matched += 1;
-        }
-      }
-      if (matched === tokens.length) score += 30 + matched * 5;
-      else if (matched >= 2) score += matched * 10;
-    }
-
+    const score = scoreDocEntryForQuery(e, qLow, tokens);
     if (score > 0) scored.push({ entry: e, score });
   }
 
@@ -1307,5 +1351,566 @@ export function renderPersonalDocsSummaryLine(entries, { residentPaths = null, m
   if (pointerItems.length > 0) {
     lines.push(renderGroupedLabelLine(`- 环境档案（${pointerItems.length} 节，敏感指针按需定点读）：`, pointerItems, pointerLimit, maxGroupChars));
   }
+  return lines.join('\n');
+}
+
+// =============================================================================
+// 项目级 L2 文档节级只读索引（共享 .tiangong/policy.json + 私有 state/projects/<wsHash>/project-docs.json）
+// =============================================================================
+
+function safeProjectRealpath(p) {
+  try {
+    if (typeof realpathSync.native === 'function') return realpathSync.native(p);
+  } catch {
+    // 回退标准 realpath
+  }
+  try {
+    return realpathSync(p);
+  } catch {
+    return '';
+  }
+}
+
+function isInsideProjectRoot(rootReal, targetReal) {
+  if (!rootReal || !targetReal) return false;
+  const rel = relative(rootReal, targetReal);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function resolveProjectRootAndHash(workspaceRoot) {
+  const raw = String(workspaceRoot || '').trim();
+  if (!raw) return null;
+  try {
+    const normRoot = normalizeWorkspaceRoot(raw, { collapseWorktree: true, requireExists: true });
+    if (!normRoot) return null;
+    const realRoot = safeProjectRealpath(normRoot);
+    if (!realRoot) return null;
+    return { normRoot, realRoot, wsHash: computeWorkspaceHash(normRoot) };
+  } catch {
+    return null;
+  }
+}
+
+function getProjectStateDir(wsHash, opts = {}) {
+  const normOpts = normalizeHomeOpts(opts);
+  const home = resolveTiangongHomeForData(normOpts);
+  return join(home, 'state', 'projects', wsHash);
+}
+
+export function getPrivateProjectDocsConfigPath(workspaceRoot, opts = {}) {
+  const ctx = resolveProjectRootAndHash(workspaceRoot);
+  if (!ctx) return '';
+  return join(getProjectStateDir(ctx.wsHash, opts), 'project-docs.json');
+}
+
+export function getProjectDocsCachePath(workspaceRoot, opts = {}) {
+  const ctx = resolveProjectRootAndHash(workspaceRoot);
+  if (!ctx) return '';
+  return join(getProjectStateDir(ctx.wsHash, opts), 'project-docs-index.json');
+}
+
+export function normalizeProjectDocSource(raw, workspaceRoot) {
+  const ctx = resolveProjectRootAndHash(workspaceRoot);
+  if (!ctx) return { ok: false, reason: 'INVALID_WORKSPACE' };
+  const input = typeof raw === 'string' ? { path: raw } : (raw && typeof raw === 'object' ? raw : null);
+  if (!input) return { ok: false, reason: 'INVALID_SOURCE' };
+  const rawRel = normalizeSlashes(String(input.path || '').trim()).replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!rawRel || rawRel === '.' || isAbsolute(rawRel) || rawRel.split('/').includes('..') || unsafeMemoryPath(rawRel)) {
+    return { ok: false, reason: 'INVALID_PATH' };
+  }
+  const abs = resolve(ctx.normRoot, rawRel);
+  const st = lstatSync(abs, { throwIfNoEntry: false });
+  if (st && st.isSymbolicLink()) return { ok: false, reason: 'SYMLINK_FORBIDDEN' };
+  if (st) {
+    const targetReal = safeProjectRealpath(abs);
+    if (!isInsideProjectRoot(ctx.realRoot, targetReal)) return { ok: false, reason: 'OUTSIDE_WORKSPACE' };
+  } else {
+    const relCheck = relative(ctx.normRoot, abs);
+    if (!relCheck || relCheck.startsWith('..') || isAbsolute(relCheck)) return { ok: false, reason: 'OUTSIDE_WORKSPACE' };
+  }
+  const mode = VALID_MODES.has(String(input.mode || '').toLowerCase()) ? String(input.mode).toLowerCase() : 'auto';
+  const exclude = Array.isArray(input.exclude)
+    ? input.exclude.map((x) => normalizeSlashes(String(x || '').trim())).filter(Boolean).slice(0, 24)
+    : [];
+  const label = safeTruncateChars(String(input.label || '').trim(), 60);
+  const hosts = normalizeHostList(input.hosts);
+  const enabled = input.enabled !== false;
+  const sensitive = Boolean(input.sensitive);
+  return {
+    ok: true,
+    resolvedPath: abs,
+    exists: Boolean(st),
+    source: { path: rawRel, mode, sensitive, hosts, label, exclude, enabled }
+  };
+}
+
+function readSharedProjectDocsConfig(normRoot) {
+  try {
+    const policyPath = getRepoTiangongPath(normRoot, 'policy');
+    if (!policyPath) return { enabled: true, sources: [] };
+    const st = lstatSync(policyPath, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > 128 * 1024) {
+      return { enabled: true, sources: [] };
+    }
+    const raw = readFileSyncWithRetry(policyPath, { maxRetries: 0 });
+    if (!raw) return { enabled: true, sources: [] };
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    const section = parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.projectDocs && typeof parsed.projectDocs === 'object'
+      ? parsed.projectDocs
+      : null;
+    if (!section) return { enabled: true, sources: [] };
+    return {
+      enabled: section.enabled !== false,
+      sources: Array.isArray(section.sources) ? section.sources.slice(0, MAX_SOURCES_CONFIG) : []
+    };
+  } catch {
+    return { enabled: true, sources: [] };
+  }
+}
+
+function readPrivateProjectDocsConfigByHash(wsHash, opts = {}) {
+  try {
+    if (!wsHash) return { enabled: true, sources: [] };
+    const cfgPath = join(getProjectStateDir(wsHash, opts), 'project-docs.json');
+    const st = lstatSync(cfgPath, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > 128 * 1024) {
+      return { enabled: true, sources: [] };
+    }
+    const raw = readFileSyncWithRetry(cfgPath, { maxRetries: 0 });
+    if (!raw) return { enabled: true, sources: [] };
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { enabled: true, sources: [] };
+    return {
+      enabled: parsed.enabled !== false,
+      sources: Array.isArray(parsed.sources) ? parsed.sources.slice(0, MAX_SOURCES_CONFIG) : []
+    };
+  } catch {
+    return { enabled: true, sources: [] };
+  }
+}
+
+export function readPrivateProjectDocsConfig(workspaceRoot, opts = {}) {
+  try {
+    const cfgPath = getPrivateProjectDocsConfigPath(workspaceRoot, opts);
+    if (!cfgPath) return { enabled: true, sources: [] };
+    const st = lstatSync(cfgPath, { throwIfNoEntry: false });
+    if (!st || !st.isFile() || st.isSymbolicLink() || st.size <= 0 || st.size > 128 * 1024) {
+      return { enabled: true, sources: [] };
+    }
+    const raw = readFileSyncWithRetry(cfgPath, { maxRetries: 0 });
+    if (!raw) return { enabled: true, sources: [] };
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return { enabled: true, sources: [] };
+    return {
+      enabled: parsed.enabled !== false,
+      sources: Array.isArray(parsed.sources) ? parsed.sources.slice(0, MAX_SOURCES_CONFIG) : []
+    };
+  } catch {
+    return { enabled: true, sources: [] };
+  }
+}
+
+export function writePrivateProjectDocsConfig(workspaceRoot, config, opts = {}) {
+  const cfgPath = getPrivateProjectDocsConfigPath(workspaceRoot, opts);
+  if (!cfgPath) return { ok: false, code: 'INVALID_WORKSPACE', message: '无效的工作区路径' };
+  const payload = {
+    version: 1,
+    enabled: config?.enabled !== false,
+    sources: Array.isArray(config?.sources) ? config.sources.slice(0, MAX_SOURCES_CONFIG) : []
+  };
+  atomicWriteFileSync(cfgPath, `${JSON.stringify(payload, null, 2)}\n`);
+  return { ok: true, path: cfgPath, config: payload };
+}
+
+function collectProjectMarkdownFiles(rootPath, ctx, sourceMeta, out, seen, depth = 0, overBudget = null) {
+  if (out.length >= MAX_PROJECT_DOC_FILES || depth > MAX_SCAN_DEPTH + 2) return;
+  if (overBudget && overBudget()) return;
+  const st = lstatSync(rootPath, { throwIfNoEntry: false });
+  if (!st || st.isSymbolicLink()) return;
+  const realTarget = safeProjectRealpath(rootPath);
+  if (!isInsideProjectRoot(ctx.realRoot, realTarget)) return;
+  const relPath = normalizeSlashes(relative(ctx.realRoot, realTarget));
+  if (relPath) {
+    const excludes = [...DEFAULT_PROJECT_DOC_EXCLUDES, ...(sourceMeta.exclude || [])];
+    if (excludes.some((g) => matchesGlobPath(relPath, g))) return;
+  }
+
+  if (st.isFile()) {
+    if (extname(rootPath).toLowerCase() !== '.md') return;
+    if (st.size <= 0 || st.size > MAX_PERSONAL_DOC_BYTES) return;
+    const key = residentPathKey(rootPath);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      filePath: rootPath,
+      relPath: relPath || basename(rootPath),
+      key,
+      mtimeMs: Math.round(st.mtimeMs),
+      size: st.size,
+      mode: sourceMeta.mode || 'auto',
+      sensitive: Boolean(sourceMeta.sensitive),
+      hosts: sourceMeta.hosts || [],
+      sourceLabel: sourceMeta.label || ''
+    });
+    return;
+  }
+  if (!st.isDirectory()) return;
+  let dirEntries;
+  try {
+    dirEntries = readdirSync(rootPath, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  dirEntries.sort((a, b) => a.name.localeCompare(b.name));
+  for (const ent of dirEntries) {
+    if (out.length >= MAX_PROJECT_DOC_FILES || (overBudget && overBudget())) break;
+    if (!ent.name || ent.name.startsWith('.')) continue;
+    if (ent.isSymbolicLink()) continue;
+    const child = join(rootPath, ent.name);
+    if (ent.isDirectory()) {
+      collectProjectMarkdownFiles(child, ctx, sourceMeta, out, seen, depth + 1, overBudget);
+    } else if (ent.isFile() && extname(ent.name).toLowerCase() === '.md') {
+      collectProjectMarkdownFiles(child, ctx, sourceMeta, out, seen, depth + 1, overBudget);
+    }
+  }
+}
+
+const MEM_PROJECT_DISCOVER_CACHE = new Map();
+
+export function discoverProjectDocFiles(workspaceRoot, opts = {}) {
+  const overBudget = typeof opts.overBudget === 'function' ? opts.overBudget : null;
+  if (overBudget && overBudget()) {
+    return { enabled: false, workspaceRoot: '', wsHash: '', files: [], configuredSources: [], budgetAborted: true };
+  }
+  const rawRoot = String(workspaceRoot || '').trim();
+  if (!rawRoot) return { enabled: false, workspaceRoot: '', wsHash: '', files: [], configuredSources: [] };
+
+  // 零 realpathSync 快路径：未挂载共享/私有项目文档源的工作区 O(1) 立即返回，严守 Hook 热路径零冗余路径解析约束
+  const preWsHash = typeof opts.wsHash === 'string' && /^[a-f0-9]{16}$/.test(opts.wsHash) ? opts.wsHash : '';
+  const fastRoot = resolve(rawRoot);
+  const sharedFast = opts.sharedConfigOverride || readSharedProjectDocsConfig(fastRoot);
+  const privFast = opts.privateConfigOverride || (preWsHash ? readPrivateProjectDocsConfigByHash(preWsHash, opts) : null);
+  if (privFast !== null) {
+    const enabledFast = sharedFast.enabled !== false && privFast.enabled !== false;
+    if (!enabledFast) return { enabled: false, workspaceRoot: fastRoot, wsHash: preWsHash, files: [], configuredSources: [] };
+    if ((!sharedFast.sources || sharedFast.sources.length === 0) && (!privFast.sources || privFast.sources.length === 0)) {
+      return { enabled: true, workspaceRoot: fastRoot, wsHash: preWsHash, files: [], configuredSources: [] };
+    }
+  }
+
+  const ctx = resolveProjectRootAndHash(rawRoot);
+  if (!ctx) return { enabled: false, workspaceRoot: '', wsHash: '', files: [], configuredSources: [] };
+  const shared = opts.sharedConfigOverride || (fastRoot === ctx.normRoot ? sharedFast : readSharedProjectDocsConfig(ctx.normRoot));
+  const priv = opts.privateConfigOverride || (privFast !== null && preWsHash === ctx.wsHash ? privFast : readPrivateProjectDocsConfigByHash(ctx.wsHash, opts));
+  const enabled = shared.enabled !== false && priv.enabled !== false;
+  if (!enabled) return { enabled: false, workspaceRoot: ctx.normRoot, wsHash: ctx.wsHash, files: [], configuredSources: [] };
+
+  const rawSources = [
+    ...(Array.isArray(shared.sources) ? shared.sources.map((s) => ({ raw: s, origin: 'shared' })) : []),
+    ...(Array.isArray(priv.sources) ? priv.sources.map((s) => ({ raw: s, origin: 'private' })) : [])
+  ];
+  if (rawSources.length === 0) {
+    return { enabled: true, workspaceRoot: ctx.normRoot, wsHash: ctx.wsHash, files: [], configuredSources: [] };
+  }
+
+  // Hook 热路径短 TTL 目录发现快照缓存，避免每次 PreInvocation 重复全树 lstat + realpath
+  const canUseDiscoverCache = !opts.noCache && !opts.sharedConfigOverride && !opts.privateConfigOverride && Boolean(overBudget);
+  const discoverKey = `${ctx.wsHash}::${JSON.stringify(rawSources)}`;
+  const nowMs = Date.now();
+  if (canUseDiscoverCache) {
+    const hit = MEM_PROJECT_DISCOVER_CACHE.get(discoverKey);
+    if (hit && (nowMs - hit.ts) < MEM_INDEX_CACHE_TTL_MS) {
+      return hit.value;
+    }
+  }
+
+  const configuredSources = [];
+  const seenSources = new Set();
+  const files = [];
+  const seenFiles = new Set();
+
+  for (const item of rawSources) {
+    if (overBudget && overBudget()) break;
+    const norm = normalizeProjectDocSource(item.raw, ctx.normRoot);
+    if (!norm.ok) continue;
+    const srcKey = norm.source.path.toLowerCase();
+    if (seenSources.has(srcKey)) continue;
+    seenSources.add(srcKey);
+    configuredSources.push({ ...norm.source, origin: item.origin, resolvedPath: norm.resolvedPath, exists: norm.exists });
+    if (!norm.source.enabled || !norm.exists) continue;
+    collectProjectMarkdownFiles(norm.resolvedPath, ctx, norm.source, files, seenFiles, 0, overBudget);
+  }
+
+  const budgetAborted = Boolean(overBudget && overBudget());
+  const result = { enabled: true, workspaceRoot: ctx.normRoot, wsHash: ctx.wsHash, files, configuredSources, budgetAborted };
+  if (canUseDiscoverCache && !budgetAborted) {
+    if (MEM_PROJECT_DISCOVER_CACHE.size > 32) MEM_PROJECT_DISCOVER_CACHE.clear();
+    MEM_PROJECT_DISCOVER_CACHE.set(discoverKey, { ts: nowMs, value: result });
+  }
+  return result;
+}
+
+const MEM_PROJECT_INDEX_CACHE = new Map();
+
+function readProjectDocsCache(cachePath) {
+  try {
+    const raw = readFileSyncWithRetry(cachePath, { maxRetries: 0 });
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed?.version !== PROJECT_DOCS_INDEX_VERSION || !parsed.files || typeof parsed.files !== 'object') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 加载项目级 L2 文档节级只读索引（按 mtime + size 增量缓存，文档改动自动保鲜；无挂载源时零写盘）
+ */
+export function loadProjectDocsIndex(workspaceRoot, opts = {}) {
+  try {
+    const normOpts = normalizeHomeOpts(opts);
+    const overBudget = typeof normOpts.overBudget === 'function' ? normOpts.overBudget : null;
+    if (overBudget && overBudget()) {
+      return {
+        enabled: false, workspaceRoot: '', wsHash: '', configuredSources: [], files: [], entries: [],
+        fromCache: true, stats: { fileCount: 0, sectionCount: 0, pointerCount: 0, contentCount: 0 }
+      };
+    }
+    const discovered = discoverProjectDocFiles(workspaceRoot, normOpts);
+    if (!discovered.enabled || discovered.files.length === 0) {
+      return {
+        enabled: discovered.enabled,
+        workspaceRoot: discovered.workspaceRoot,
+        wsHash: discovered.wsHash,
+        configuredSources: discovered.configuredSources,
+        files: [],
+        entries: [],
+        fromCache: true,
+        stats: { fileCount: 0, sectionCount: 0, pointerCount: 0, contentCount: 0 }
+      };
+    }
+
+    const cachePath = normOpts.noCache ? '' : getProjectDocsCachePath(discovered.workspaceRoot, normOpts);
+    const filesSig = discovered.files.map((f) => `${f.key}=${fileCacheSignature(f)}`).join('|');
+    const memKey = `${discovered.wsHash}::${filesSig}`;
+    const nowMs = Date.now();
+    const memHit = !normOpts.noCache && MEM_PROJECT_INDEX_CACHE.get(memKey);
+    let allEntries;
+    let dirty = false;
+
+    if (memHit && (nowMs - memHit.ts) < MEM_INDEX_CACHE_TTL_MS) {
+      allEntries = memHit.entries;
+    } else {
+      const cached = cachePath ? readProjectDocsCache(cachePath) : null;
+      const nextCacheFiles = {};
+      allEntries = [];
+      dirty = !cached || Object.keys(cached.files).length !== discovered.files.length;
+
+      for (const f of discovered.files) {
+        if (overBudget && overBudget()) break;
+        const sig = fileCacheSignature(f);
+        const hit = cached?.files?.[f.key];
+        if (hit && hit.sig === sig && Array.isArray(hit.entries)) {
+          nextCacheFiles[f.key] = hit;
+          allEntries.push(...hit.entries);
+          continue;
+        }
+        dirty = true;
+        const read = readRuleFile(f.filePath, MAX_PERSONAL_DOC_BYTES);
+        if (!read.exists || read.text === null) continue;
+        const sections = parseMarkdownSections(read.text, f).map((sec) => ({
+          ...sec,
+          id: `projdoc:${sec.id.replace(/^pdoc:/, '')}`,
+          relPath: f.relPath,
+          docScope: 'project'
+        }));
+        nextCacheFiles[f.key] = { sig, filePath: f.filePath, relPath: f.relPath, entries: sections };
+        allEntries.push(...sections);
+      }
+
+      const budgetExceeded = Boolean(overBudget && overBudget());
+      if (!budgetExceeded && !normOpts.noCache) {
+        if (MEM_PROJECT_INDEX_CACHE.size > 32) MEM_PROJECT_INDEX_CACHE.clear();
+        MEM_PROJECT_INDEX_CACHE.set(memKey, { ts: nowMs, entries: allEntries });
+      }
+      if (dirty && !budgetExceeded && !normOpts.noWrite && cachePath && discovered.files.length > 0) {
+        try {
+          atomicWriteFileSync(cachePath, JSON.stringify({
+            version: PROJECT_DOCS_INDEX_VERSION,
+            builtAtMs: nowMs,
+            files: nextCacheFiles
+          }));
+        } catch {
+          // 缓存写入失败不影响内存返回
+        }
+      }
+    }
+
+    const host = opts.host ? resolveCurrentRuntimeHost(opts) : '';
+    const platform = opts.platform || process.platform;
+    const filtered = host ? allEntries.filter((e) => personalDocAllowsHost(e, host, platform)) : allEntries;
+    let pointerCount = 0;
+    let contentCount = 0;
+    for (const e of filtered) {
+      if (e.mode === 'pointer' || e.sensitive) pointerCount += 1;
+      else contentCount += 1;
+    }
+
+    return {
+      enabled: true,
+      workspaceRoot: discovered.workspaceRoot,
+      wsHash: discovered.wsHash,
+      configuredSources: discovered.configuredSources,
+      files: discovered.files,
+      entries: filtered,
+      fromCache: !dirty,
+      stats: {
+        fileCount: discovered.files.length,
+        sectionCount: filtered.length,
+        pointerCount,
+        contentCount
+      }
+    };
+  } catch {
+    return {
+      enabled: false, workspaceRoot: '', wsHash: '', configuredSources: [], files: [], entries: [],
+      fromCache: false, stats: { fileCount: 0, sectionCount: 0, pointerCount: 0, contentCount: 0 }
+    };
+  }
+}
+
+/**
+ * 面向 memory_search 的项目级 L2 文档多词加权检索
+ */
+export function searchProjectDocs(query, workspaceRoot, opts = {}) {
+  const q = String(query || '').trim();
+  if (!q || !workspaceRoot) return [];
+  const limit = Math.max(1, Math.min(10, Math.trunc(Number(opts.limit) || 5)));
+  const index = loadProjectDocsIndex(workspaceRoot, {
+    ...opts,
+    host: opts.host || resolveCurrentRuntimeHost(opts)
+  });
+  if (!index.enabled || index.entries.length === 0) return [];
+
+  const qLow = q.toLowerCase();
+  const tokens = tokenizeQuery(q);
+  const scored = [];
+  for (const e of index.entries) {
+    const score = scoreDocEntryForQuery(e, qLow, tokens);
+    if (score > 0) scored.push({ entry: e, score });
+  }
+  scored.sort((a, b) => (b.score - a.score) || String(a.entry.relPath || '').localeCompare(String(b.entry.relPath || '')) || a.entry.startLine - b.entry.startLine);
+  return scored.slice(0, limit).map(({ entry }) => ({
+    id: entry.id,
+    title: entry.title,
+    sectionPath: entry.sectionPath,
+    relPath: entry.relPath || '',
+    filePath: entry.filePath,
+    startLine: entry.startLine,
+    endLine: entry.endLine,
+    mode: entry.mode,
+    sensitive: entry.sensitive,
+    snippet: entry.snippet,
+    sourceLabel: entry.sourceLabel
+  }));
+}
+
+/**
+ * 渲染单条项目 L2 文档情境提醒（pointer 模式绝不暴露正文）
+ */
+export function renderProjectDocReminderBlock(entry, trigger = null, maxChars = 1200) {
+  const locPath = entry.relPath || normalizeSlashes(entry.filePath);
+  const location = `${locPath}#L${entry.startLine}-L${entry.endLine}`;
+  const reason = trigger?.kind === 'command'
+    ? `命令命中「${trigger.value}」`
+    : trigger?.kind === 'path'
+      ? `路径命中「${trigger.value}」`
+      : trigger?.kind === 'error_category'
+        ? `报错命中「${trigger.value}」`
+        : '主题命中';
+
+  if (entry.mode === 'pointer' || entry.sensitive) {
+    return [
+      `[项目文档指针] ${entry.sectionPath}（${reason}）`,
+      `位置：${location}`,
+      '说明：该节为项目按需参考指针，仅在确需该节具体规则或参数时按上述行段定点 read_file。'
+    ].join('\n');
+  }
+
+  const body = safeTruncateChars(redactCredentialText(entry.body || entry.snippet || ''), maxChars);
+  return [
+    `[项目文档] ${entry.sectionPath}（${reason}，来源：${location}）`,
+    body
+  ].join('\n');
+}
+
+/**
+ * 开局紧凑项目文档目录：
+ * - <= 40 节：直接展示紧凑节名目录；
+ * - > 40 节：自动上卷为「篇级摘要目录」（每篇 1 行，列前若干节名），适配 300–500+ 节大项目而不爆开局上下文
+ */
+export function renderProjectDocsSummaryLine(entries, {
+  residentPaths = null,
+  maxFlatSections = 40,
+  maxDocs = 24,
+  maxChars = 900
+} = {}) {
+  const visible = (Array.isArray(entries) ? entries : []).filter(
+    (e) => e && !(residentPaths && residentPaths.has(residentPathKey(e.filePath)))
+  );
+  if (visible.length === 0) return '';
+
+  const byDoc = new Map();
+  for (const e of visible) {
+    const key = e.relPath || normalizeSlashes(e.filePath);
+    if (!byDoc.has(key)) byDoc.set(key, []);
+    byDoc.get(key).push(e);
+  }
+
+  if (visible.length <= maxFlatSections) {
+    const contentItems = visible.filter((e) => e.mode !== 'pointer' && !e.sensitive);
+    const pointerItems = visible.filter((e) => e.mode === 'pointer' || e.sensitive);
+    const lines = [
+      `【天工项目文档索引】已挂载 ${byDoc.size} 篇 / ${visible.length} 节（按硬盘变更自动保鲜；用 memory_search 定位后按行段 read_file）：`
+    ];
+    if (contentItems.length > 0) {
+      lines.push(renderGroupedLabelLine(`- 项目文档（${contentItems.length} 节）：`, contentItems, maxFlatSections, Math.floor(maxChars * 0.6)));
+    }
+    if (pointerItems.length > 0) {
+      lines.push(renderGroupedLabelLine(`- 参考指针（${pointerItems.length} 节，按需定点读）：`, pointerItems, maxFlatSections, Math.floor(maxChars * 0.4)));
+    }
+    return lines.join('\n');
+  }
+
+  // 超阈值自动按篇级折叠
+  const header = `【天工项目文档索引】已挂载 ${byDoc.size} 篇 / ${visible.length} 节（超 ${maxFlatSections} 节自动按篇折叠；用 memory_search 多词定位精确行段）：`;
+  const lines = [header];
+  let usedChars = header.length;
+  let renderedDocs = 0;
+  const docEntries = Array.from(byDoc.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+
+  for (const [docRel, secs] of docEntries) {
+    const sampleLabels = [];
+    const seenLbl = new Set();
+    for (const s of secs) {
+      const lbl = formatShortSectionLabel(s);
+      const k = lbl.toLowerCase();
+      if (!lbl || seenLbl.has(k)) continue;
+      seenLbl.add(k);
+      sampleLabels.push(lbl);
+      if (sampleLabels.length >= 4) break;
+    }
+    const suffix = secs.length > sampleLabels.length ? '…' : '';
+    const line = `- ${docRel}（${secs.length} 节：${sampleLabels.join(' / ')}${suffix}）`;
+    if (renderedDocs >= maxDocs || (usedChars + line.length + 1) > maxChars) {
+      lines.push(`- ……其余 ${docEntries.length - renderedDocs} 篇文档请直接通过 memory_search 检索定位`);
+      break;
+    }
+    lines.push(line);
+    usedChars += line.length + 1;
+    renderedDocs += 1;
+  }
+
   return lines.join('\n');
 }

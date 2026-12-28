@@ -37,6 +37,7 @@ export const DEPLOY_FILES = Object.freeze([
   'skills/skill-craft/SKILL.md',
   'skills/skill-craft/references/eval-playbook.md',
   'skills/repo-watch/SKILL.md',
+  'skills/kb/SKILL.md',
   'dist/hook-dispatch.mjs',
   'dist/mcp-server.mjs',
   'dist/sidecar.mjs',
@@ -49,6 +50,7 @@ export const DEPLOY_FILES = Object.freeze([
   'dist/skill-audit-cli.mjs',
   'dist/repo-watch-cli.mjs',
   'dist/personal-rules-audit-cli.mjs',
+  'dist/context-ops-cli.mjs',
   'sidecars/native-bridge/sidecar.json',
   'sidecars/native-bridge/main.mjs',
   'sidecars/native-bridge/relaunch-antigravity.cmd'

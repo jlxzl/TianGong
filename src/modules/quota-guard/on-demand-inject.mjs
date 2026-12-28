@@ -63,9 +63,55 @@ import {
 const NO_DELEGATION = /(?:单会话|单人完成|(?:禁(?:止)?|不要|不许|不得|不|别|勿|无需)\s*(?:派工|派人|分工|委派|开蜂群|(?:使用|用|开|启用|调用)?(?:子代理|子会话|蜂群|\s*\/swarm\b))|\b(?:no\s+(?:delegation|subagents?|swarm)|single[- ]session|do not delegate)\b)/i;
 const PERSONAL_RULES_TIDY_ACTION_RE = /(?:整理|瘦身|拆分|拆解|精简|压缩|体检|审计|梳理|归类|挂接|接入|建索引|清理)/;
 const PERSONAL_RULES_TIDY_TARGET_RE = /(?:个人规则|全局规则|环境规则|环境文档|环境笔记|本机环境|个人文档|个人笔记|全局约定|CLAUDE\.md|AGENTS\.md)/i;
-const PERSONAL_RULES_CODE_DEV_EXCLUDE_RE = /(?:天工(?:源码|仓库|代码|项目|模块)|在天工里(?:开发|实现|加入|写)|(?:新建|修改|调试)\s*(?:personal-docs|personal-rules-audit|on-demand-inject))/i;
+const PERSONAL_RULES_CODE_DEV_EXCLUDE_RE = /(?:天工(?:源码|仓库|代码|项目|模块)|在天工里(?:开发|实现|加入|写)|(?:新建|修改|调试)\s*(?:personal-docs|personal-rules-audit|on-demand-inject|asset-audit|project-context-ops|context-ops-cli))/i;
 const PERSONAL_RULES_AUDIT_HINT_COOLDOWN_MS = 7 * 24 * 3600 * 1000;
 const PERSONAL_RULES_AUDIT_DISMISS_MS = 30 * 24 * 3600 * 1000;
+const KB_SLASH_RE = /(?:^|[\s(（【\[])\/kb(?:\s+(audit|init|sync))?(?=$|[\s.,;:!?，。；：！？)）】\]])/i;
+const KB_AUDIT_RE = /(?:评估|体检|盘点|清理|排查|审查|核验|复核).{0,16}(?:过时|冗余|废旧)?(?:记忆|外部记忆|外部导入|项目规则|项目文档|知识资产)|(?:记忆|规则|项目文档).{0,12}(?:哪些过时|有没有过时|做一次整体评估|整体评估|定期评估)/i;
+const KB_SINGLE_CORRECTION_RE = /(?:这|那|该|刚才这|刚才那)条.{0,8}记忆|#memory-stale\b/i;
+const KB_INIT_RE = /(?:给|为)?(?:这个|当前|该)?(?:新|旧|老)?项目.{0,12}(?:初始化|建档|创建|建立|生成).{0,16}(?:索引|项目地图|宏观地图|说明文档|文档索引|知识导航)|(?:旧|老|新)项目.{0,8}(?:接管|建档|建索引|建地图)/i;
+const KB_SYNC_RE = /(?:同步|刷新|更新).{0,14}(?:项目地图|宏观地图|项目文档索引|项目索引|文档水位|项目说明文档)|(?:项目地图|项目索引|文档索引).{0,10}(?:同步|增量更新|漂移检查|查死链)/i;
+
+const KB_NEGATE_PREFIX_RE = /(?:不要|不用|别|无需|先不|暂不)\s*$/;
+
+function hasPositiveMatch(plain, regex) {
+  const m = regex.exec(plain);
+  if (!m) return false;
+  const before = plain.slice(Math.max(0, m.index - 8), m.index);
+  return !KB_NEGATE_PREFIX_RE.test(before);
+}
+
+export function detectKbIntent(rawUserText = '') {
+  const plain = extractUserRequestPlainText(rawUserText);
+  if (!plain || plain.length < 3) return null;
+  const slash = KB_SLASH_RE.exec(plain);
+  if (slash) {
+    const mode = String(slash[1] || 'audit').toLowerCase();
+    return { mode: ['audit', 'init', 'sync'].includes(mode) ? mode : 'audit', explicit: true };
+  }
+  if (PERSONAL_RULES_CODE_DEV_EXCLUDE_RE.test(plain)) return null;
+  if (KB_SINGLE_CORRECTION_RE.test(plain)) return null;
+  if (hasPositiveMatch(plain, KB_SYNC_RE)) return { mode: 'sync', explicit: false };
+  if (hasPositiveMatch(plain, KB_INIT_RE)) return { mode: 'init', explicit: false };
+  if (hasPositiveMatch(plain, KB_AUDIT_RE)) return { mode: 'audit', explicit: false };
+  return null;
+}
+
+function buildKbAwakeningProtocolText(mode, workspaceHint = '') {
+  const ws = String(workspaceHint || '').trim();
+  const wsArg = ws ? ` --workspace "${ws.replace(/\\/g, '/')}"` : '';
+  const cliLine = mode === 'init'
+    ? `node "<PLUGIN_ROOT>/dist/context-ops-cli.mjs" init${wsArg} --json`
+    : mode === 'sync'
+      ? `node "<PLUGIN_ROOT>/dist/context-ops-cli.mjs" sync${wsArg} --refresh-auto --json`
+      : `node "<PLUGIN_ROOT>/dist/context-ops-cli.mjs" audit${wsArg} --scope all --json`;
+  return [
+    `【天工知识资产与项目导航唤醒（/kb ${mode}）】`,
+    '请先按 `skills/kb/SKILL.md` 规程执行确定性 CLI 拿到真实账单，再对照代码语义核实，绝不未经用户确认擅自删改手写规则、文档或记忆库：',
+    `- 首步命令：\`${cliLine}\`（将 \`<PLUGIN_ROOT>\` 替换为当前天工插件目录）`,
+    '- 若用户要清理记忆（含外部导入记忆防复活退役 `dismiss` / 降档 `downgrade` / 转原生 `convert` / 核验 `verify` / 归档 `archive`），分组呈报批复后再经 `apply-memory-actions` 事务批量落盘（单次跳过 `#skip-kb`）。'
+  ].join('\n');
+}
 
 export function detectPersonalRulesTidyIntent(rawUserText = '') {
   const plain = extractUserRequestPlainText(rawUserText);
@@ -1387,8 +1433,29 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
     }
   }
 
-  // 通道 I：个人规则与环境文档托管整理按需唤醒（I-1 意图唤醒 + I-2 首轮 7 天冷却膨胀轻提醒，零常驻前缀开销）
-  if (!isChild && !hasEscapeHatch(lastUserInput, '#skip-personal-audit')) {
+  // 通道 I：个人规则托管整理 & 统一知识资产治理（/kb audit | init | sync）按需唤醒（零常驻前缀开销）
+  const kbIntent = (!isChild && !hasEscapeHatch(lastUserInput, '#skip-kb')) ? detectKbIntent(lastUserInput) : null;
+  const isTidyIntent = (!isChild && !hasEscapeHatch(lastUserInput, '#skip-personal-audit'))
+    ? detectPersonalRulesTidyIntent(lastUserInput)
+    : false;
+  const kbMentionsMemoryOrProject = /(?:记忆|外部导入|项目文档|项目地图|索引)/.test(extractUserRequestPlainText(lastUserInput));
+  if (kbIntent && (kbIntent.explicit || !isTidyIntent || kbMentionsMemoryOrProject)) {
+    const compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
+    const turnAnchor = `${Number(payload?.initialNumSteps || 0)}:${createHash('sha256').update(lastUserInput).digest('hex').slice(0, 12)}`;
+    const kbKey = `${conversationId}::onDemandKb:${kbIntent.mode}`;
+    const prevKb = getStateKey(kbKey, { dataDir, now });
+    if (!prevKb || prevKb.turnAnchor !== turnAnchor || Number(prevKb.compactionCount || 0) !== compactionCount) {
+      const wsHint = resolveWorkspaceHintFromPayload(payload, ctx);
+      const protocolText = buildKbAwakeningProtocolText(kbIntent.mode, wsHint);
+      if (!ctx.dryRun) {
+        markStateKey(kbKey, { turnAnchor, compactionCount, injectedAt: now }, { dataDir, now });
+        emitInjectSignal('kb_ops', kbIntent.explicit ? `slash_${kbIntent.mode}` : `intent_${kbIntent.mode}`);
+      }
+      injectSteps.push({
+        systemMessage: { systemMessage: protocolText }
+      });
+    }
+  } else if (!isChild && !hasEscapeHatch(lastUserInput, '#skip-personal-audit')) {
     const tiangongHomeOpt = ctx.tiangongHome || ctx.home;
     const auditOpts = {
       dataDir,
@@ -1400,7 +1467,6 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
       ...(ctx.codexConfigDir ? { codexConfigDir: ctx.codexConfigDir } : {}),
       ...(ctx.dryRun ? { noCache: true, noWrite: true } : {})
     };
-    const isTidyIntent = detectPersonalRulesTidyIntent(lastUserInput);
     if (isTidyIntent) {
       const compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
       const turnAnchor = `${Number(payload?.initialNumSteps || 0)}:${createHash('sha256').update(lastUserInput).digest('hex').slice(0, 12)}`;

@@ -52,6 +52,10 @@ export const SKILL_DISTRIBUTION_MANIFEST = Object.freeze({
     targets: Object.freeze(['ag', 'claude', 'codex']),
     codexName: 'tiangong-repo-watch'
   }),
+  kb: Object.freeze({
+    targets: Object.freeze(['ag', 'claude', 'codex']),
+    codexName: 'tiangong-kb'
+  }),
   evolve: Object.freeze({ targets: Object.freeze(['ag']) }),
   'flow-image': Object.freeze({ targets: Object.freeze(['ag']) }),
   handoff: Object.freeze({ targets: Object.freeze(['ag']) }),
@@ -370,7 +374,8 @@ export async function buildAllTargets(options = {}) {
     ['src/cli/verification-cli.mjs', 'verification-cli.mjs'],
     ['src/cli/skill-audit-cli.mjs', 'skill-audit-cli.mjs'],
     ['src/cli/repo-watch-cli.mjs', 'repo-watch-cli.mjs'],
-    ['src/cli/personal-rules-audit-cli.mjs', 'personal-rules-audit-cli.mjs']
+    ['src/cli/personal-rules-audit-cli.mjs', 'personal-rules-audit-cli.mjs'],
+    ['src/cli/context-ops-cli.mjs', 'context-ops-cli.mjs']
   ];
   for (const [srcRel, outName] of sharedClis) {
     const claudeCliPath = join(targetClaudeOut, 'dist', outName);

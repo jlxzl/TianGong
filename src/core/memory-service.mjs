@@ -9,7 +9,9 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { rollbackTierChange } from './memory-tier-change.mjs';
-import { searchPersonalDocs } from './personal-docs.mjs';
+import { revokeExternalDeliveryIds } from './external-delivery-state.mjs';
+import { getMemoryIndexPath } from './evolution-store.mjs';
+import { searchPersonalDocs, searchProjectDocs } from './personal-docs.mjs';
 import { sharedEditVersion } from './repo-memory-key.mjs';
 import { approveReviewInTx, undoReviewInTx } from './memory-review-actions.mjs';
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
@@ -1422,9 +1424,13 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
     const secretLabel = detectCredentialLabel(query);
     if (secretLabel) return fail('SECRET_DETECTED', `检测到疑似${secretLabel}（字段 query），记忆相关入参不得包含任何密钥与凭据`, { field: 'query' });
     let wsHash = '';
+    let wsNormRoot = '';
     if (input.workspaceRoot) {
       const ws = resolveWorkspace(input.workspaceRoot);
-      if (ws) wsHash = ws.wsHash;
+      if (ws) {
+        wsHash = ws.wsHash;
+        wsNormRoot = ws.normRoot;
+      }
     }
     const type = String(input.type || '').trim();
     if (type && !MEMORY_TYPES.includes(type)) return fail('INVALID_TYPE', `type 必须为 ${MEMORY_TYPES.join(' / ')} 之一`);
@@ -1435,6 +1441,15 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
     });
     const personalDocs = !type
       ? redactCredentialsDeep(searchPersonalDocs(query, {
+        dataDir: ctx.dataDir,
+        tiangongHome: ctx.tiangongHome || ctx.home,
+        homeDir: ctx.homeDir,
+        host: ctx.host,
+        limit: Math.min(5, limit)
+      })).value
+      : [];
+    const projectDocs = !type && wsNormRoot
+      ? redactCredentialsDeep(searchProjectDocs(query, wsNormRoot, {
         dataDir: ctx.dataDir,
         tiangongHome: ctx.tiangongHome || ctx.home,
         homeDir: ctx.homeDir,
@@ -1459,7 +1474,8 @@ export function searchMemoryEntries(input = {}, ctx = {}) {
           howToApply: safe.howToApply
         };
       })).value,
-      personalDocs
+      personalDocs,
+      projectDocs
     };
   } catch (err) {
     return fail('INTERNAL_ERROR', `检索记忆失败：${String(err?.message || err)}`);
@@ -2049,6 +2065,414 @@ export function convertExternalMemory(input = {}, ctx = {}) {
   } catch (err) {
     return fail('INTERNAL_ERROR', `转为天工记忆失败：${String(err?.message || err)}`);
   }
+}
+
+/**
+ * 外部导入记忆天工侧退役静音（external_state = 'dismissed'）：
+ * - 立即退出开局索引、情境提醒与 memory_search；
+ * - 防后续外部同步因源文件仍在磁盘而重新复活；
+ * - 绝不改动磁盘上的原始外部文件，且随时可通过 restoreExternalMemory 恢复。
+ */
+export function dismissExternalMemory(input = {}, ctx = {}) {
+  try {
+    const id = Math.trunc(Number(input.id));
+    if (!Number.isInteger(id) || id <= 0) return fail('INVALID_PARAMS', 'id 必须为正整数');
+    const mem = listProjectMemories({ dataDir: ctx.dataDir, ids: [id] })[0];
+    if (!mem) return fail('NOT_FOUND', `未找到记忆 #${id}`);
+    if (mem.sourceType !== 'external') return fail('NOT_EXTERNAL', `#${id} 不是外部导入记忆`);
+    if (mem.externalState === 'dismissed') {
+      return { ok: true, id, unchanged: true, externalState: 'dismissed', message: `外部记忆 #${id} 已处于退役静音状态` };
+    }
+    const reason = String(input.reason || '定期资产体检确认退役静音').trim().slice(0, 300);
+    const nowMs = nowOf(ctx.now);
+    const actor = String(ctx.actor || 'kb_audit');
+    const outcome = withMemoryTransaction((db) => {
+      const before = readMemorySnapshotInTx(db, id);
+      if (!before || before.sourceType !== 'external') return { ok: false, code: 'NOT_FOUND' };
+      const applied = applyMemoryPatchInTx(db, id, { externalState: 'dismissed' }, { now: nowMs });
+      if (!applied) return { ok: false, code: 'NOT_FOUND' };
+      const metaStmt = db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)');
+      metaStmt.run('external_revision', randomBytes(12).toString('hex'));
+      if (before.workspaceHash) metaStmt.run(`external_pending:${before.workspaceHash}`, '1');
+      const revisionId = insertMemoryRevisionInTx(db, {
+        memoryId: id,
+        action: 'dismiss',
+        actor,
+        reason,
+        before: applied.before,
+        after: applied.after,
+        evidence: { previousExternalState: before.externalState, sourceFile: String(before.sourceEvidence?.sourceFile || '') },
+        now: nowMs
+      });
+      insertMemoryEventInTx(db, {
+        memoryId: id,
+        eventType: 'source_state',
+        workspaceHash: String(before.workspaceHash || ''),
+        channel: actor,
+        detail: { state: 'dismissed', previous: String(before.externalState || ''), reason, revisionId }
+      }, { now: nowMs });
+      if (ctx.dataDir && before.workspaceHash) {
+        try {
+          revokeExternalDeliveryIds(getMemoryIndexPath(before.workspaceHash, { dataDir: ctx.dataDir }), ctx.dataDir, new Set([id]));
+        } catch {
+          // 撤销失败不影响库提交，refreshAfterWrite 会重建索引与许可
+        }
+      }
+      return { ok: true, revisionId, workspaceHash: before.workspaceHash, scope: before.scope };
+    }, { dataDir: ctx.dataDir, now: nowMs });
+    if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+    if (!outcome.value?.ok) return fail(outcome.value?.code || 'DISMISS_FAILED', '退役外部记忆失败');
+    refreshAfterWrite({ scope: outcome.value.scope, workspaceHash: outcome.value.workspaceHash }, ctx);
+    return {
+      ok: true,
+      id,
+      externalState: 'dismissed',
+      revisionId: outcome.value.revisionId,
+      message: `已在天工侧退役静音外部记忆 #${id}（原始外部文件未改动，后续同步不会复活）`
+    };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `退役外部记忆失败：${String(err?.message || err)}`);
+  }
+}
+
+/**
+ * 恢复已退役静音（dismissed）的外部导入记忆为 active
+ */
+export function restoreExternalMemory(input = {}, ctx = {}) {
+  try {
+    const id = Math.trunc(Number(input.id));
+    if (!Number.isInteger(id) || id <= 0) return fail('INVALID_PARAMS', 'id 必须为正整数');
+    const mem = listProjectMemories({ dataDir: ctx.dataDir, ids: [id] })[0];
+    if (!mem) return fail('NOT_FOUND', `未找到记忆 #${id}`);
+    if (mem.sourceType !== 'external') return fail('NOT_EXTERNAL', `#${id} 不是外部导入记忆`);
+    if (mem.externalState === 'active') {
+      return { ok: true, id, unchanged: true, externalState: 'active', message: `外部记忆 #${id} 已处于生效状态` };
+    }
+    const reason = String(input.reason || '恢复外部记忆生效').trim().slice(0, 300);
+    const nowMs = nowOf(ctx.now);
+    const actor = String(ctx.actor || 'kb_audit');
+    const outcome = withMemoryTransaction((db) => {
+      const before = readMemorySnapshotInTx(db, id);
+      if (!before || before.sourceType !== 'external') return { ok: false, code: 'NOT_FOUND' };
+      const applied = applyMemoryPatchInTx(db, id, { externalState: 'active' }, { now: nowMs });
+      if (!applied) return { ok: false, code: 'NOT_FOUND' };
+      const metaStmt = db.prepare('INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)');
+      metaStmt.run('external_revision', randomBytes(12).toString('hex'));
+      if (before.workspaceHash) metaStmt.run(`external_pending:${before.workspaceHash}`, '1');
+      const revisionId = insertMemoryRevisionInTx(db, {
+        memoryId: id,
+        action: 'restore',
+        actor,
+        reason,
+        before: applied.before,
+        after: applied.after,
+        evidence: { previousExternalState: before.externalState },
+        now: nowMs
+      });
+      insertMemoryEventInTx(db, {
+        memoryId: id,
+        eventType: 'source_state',
+        workspaceHash: String(before.workspaceHash || ''),
+        channel: actor,
+        detail: { state: 'active', previous: String(before.externalState || ''), reason, revisionId }
+      }, { now: nowMs });
+      return { ok: true, revisionId, workspaceHash: before.workspaceHash, scope: before.scope };
+    }, { dataDir: ctx.dataDir, now: nowMs });
+    if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+    if (!outcome.value?.ok) return fail(outcome.value?.code || 'RESTORE_FAILED', '恢复外部记忆失败');
+    refreshAfterWrite({ scope: outcome.value.scope, workspaceHash: outcome.value.workspaceHash }, ctx);
+    return {
+      ok: true,
+      id,
+      externalState: 'active',
+      revisionId: outcome.value.revisionId,
+      message: `已恢复外部记忆 #${id} 送达与检索`
+    };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `恢复外部记忆失败：${String(err?.message || err)}`);
+  }
+}
+
+/**
+ * 核验记忆并刷新复核到期时间（原生与外部导入记忆通用）
+ */
+export function verifyMemoryEntry(input = {}, ctx = {}) {
+  try {
+    const id = Math.trunc(Number(input.id));
+    if (!Number.isInteger(id) || id <= 0) return fail('INVALID_PARAMS', 'id 必须为正整数');
+    const daysRaw = Number(input.reviewDueDays);
+    const reviewDueDays = Number.isFinite(daysRaw) ? Math.max(7, Math.min(365, Math.trunc(daysRaw))) : 60;
+    const reason = String(input.reason || '定期资产体检核验有效').trim().slice(0, 300);
+    const nowMs = nowOf(ctx.now);
+    const reviewDueMs = nowMs + reviewDueDays * 86_400_000;
+    const actor = String(ctx.actor || 'kb_audit');
+    const tiangongHome = homeOf(ctx);
+
+    const outcome = withMemoryTransaction((db, defer) => {
+      const before = readMemorySnapshotInTx(db, id);
+      if (!before) return { ok: false, code: 'NOT_FOUND' };
+      const needsFileWrite = before.sourceType === 'native' && before.scope !== 'project_shared' && before.status === 'active';
+      const original = needsFileWrite ? guardMemoryEditInTx(db, id, tiangongHome, nowMs) : null;
+      const patch = {
+        reviewDueMs,
+        ...(before.health === 'outdated' ? { health: 'effective' } : {})
+      };
+      const applied = applyMemoryPatchInTx(db, id, patch, { now: nowMs });
+      if (!applied) return { ok: false, code: 'NOT_FOUND' };
+      let after = applied.after;
+      if (needsFileWrite) {
+        const meta = before.workspaceHash ? readWorkspaceMeta(before.workspaceHash, { dataDir: ctx.dataDir }) : null;
+        after = persistMemoryFileInTx(db, id, { tiangongHome, workspaceRoot: meta?.workspaceRoot || '', original, defer });
+      }
+      const revisionId = insertMemoryRevisionInTx(db, {
+        memoryId: id,
+        action: 'verify',
+        actor,
+        reason,
+        before: applied.before,
+        after,
+        evidence: { reviewDueDays, reviewDueMs },
+        now: nowMs
+      });
+      insertMemoryEventInTx(db, {
+        memoryId: id,
+        eventType: 'anchor_verified',
+        workspaceHash: String(before.workspaceHash || ''),
+        channel: actor,
+        detail: { reason, reviewDueMs, revisionId }
+      }, { now: nowMs });
+      return { ok: true, revisionId, scope: before.scope, workspaceHash: before.workspaceHash };
+    }, { dataDir: ctx.dataDir, now: nowMs });
+    if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+    if (!outcome.value?.ok) return fail(outcome.value?.code || 'VERIFY_FAILED', '核验记忆失败');
+    refreshAfterWrite({ scope: outcome.value.scope, workspaceHash: outcome.value.workspaceHash }, ctx);
+    return {
+      ok: true,
+      id,
+      reviewDueMs,
+      reviewDueDays,
+      revisionId: outcome.value.revisionId,
+      message: `已核验记忆 #${id}，下次复核期顺延 ${reviewDueDays} 天`
+    };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `核验记忆失败：${String(err?.message || err)}`);
+  }
+}
+
+/**
+ * 降低记忆送达档位（例如将高误送的 T2 降至 T1 留在开局索引按需拉取，原生与外部记忆通用）
+ */
+export function downgradeMemoryTier(input = {}, ctx = {}) {
+  try {
+    const id = Math.trunc(Number(input.id));
+    if (!Number.isInteger(id) || id <= 0) return fail('INVALID_PARAMS', 'id 必须为正整数');
+    const toTier = ['T0', 'T1'].includes(String(input.toTier || 'T1')) ? String(input.toTier || 'T1') : 'T1';
+    const reason = String(input.reason || `定期资产体检降档至 ${toTier}`).trim().slice(0, 300);
+    const nowMs = nowOf(ctx.now);
+    const actor = String(ctx.actor || 'kb_audit');
+    const tiangongHome = homeOf(ctx);
+
+    const outcome = withMemoryTransaction((db, defer) => {
+      const before = readMemorySnapshotInTx(db, id);
+      if (!before) return { ok: false, code: 'NOT_FOUND' };
+      if (before.tier === toTier) return { ok: true, unchanged: true, scope: before.scope, workspaceHash: before.workspaceHash };
+      if (!['T1', 'T2'].includes(before.tier) && !(before.tier === 'T0' && toTier === 'T0')) {
+        return { ok: false, code: 'INVALID_TIER', message: `#${id} 当前档位为 ${before.tier}，不支持直接降档` };
+      }
+      const needsFileWrite = before.sourceType === 'native' && before.scope !== 'project_shared' && before.status === 'active';
+      const original = needsFileWrite ? guardMemoryEditInTx(db, id, tiangongHome, nowMs) : null;
+      const applied = applyMemoryPatchInTx(db, id, {
+        tier: toTier,
+        ...(before.health === 'over_delivered' ? { health: 'observing' } : {})
+      }, { now: nowMs });
+      if (!applied) return { ok: false, code: 'NOT_FOUND' };
+      let after = applied.after;
+      if (needsFileWrite) {
+        const meta = before.workspaceHash ? readWorkspaceMeta(before.workspaceHash, { dataDir: ctx.dataDir }) : null;
+        after = persistMemoryFileInTx(db, id, { tiangongHome, workspaceRoot: meta?.workspaceRoot || '', original, defer });
+      }
+      const revisionId = insertMemoryRevisionInTx(db, {
+        memoryId: id,
+        action: 'tier_downgrade',
+        actor,
+        reason,
+        before: applied.before,
+        after,
+        evidence: { fromTier: before.tier, toTier },
+        now: nowMs
+      });
+      insertMemoryEventInTx(db, {
+        memoryId: id,
+        eventType: 'health_adjusted',
+        workspaceHash: String(before.workspaceHash || ''),
+        channel: actor,
+        detail: { fromTier: before.tier, toTier, reason, revisionId }
+      }, { now: nowMs });
+      return { ok: true, revisionId, fromTier: before.tier, scope: before.scope, workspaceHash: before.workspaceHash };
+    }, { dataDir: ctx.dataDir, now: nowMs });
+    if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+    if (!outcome.value?.ok) return fail(outcome.value?.code || 'DOWNGRADE_FAILED', outcome.value?.message || '降档失败');
+    if (outcome.value.unchanged) {
+      return { ok: true, id, tier: toTier, unchanged: true, message: `记忆 #${id} 已处于 ${toTier}` };
+    }
+    refreshAfterWrite({ scope: outcome.value.scope, workspaceHash: outcome.value.workspaceHash }, ctx);
+    return {
+      ok: true,
+      id,
+      fromTier: outcome.value.fromTier,
+      tier: toTier,
+      revisionId: outcome.value.revisionId,
+      message: `已将记忆 #${id} 从 ${outcome.value.fromTier} 降档至 ${toTier}`
+    };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `降档失败：${String(err?.message || err)}`);
+  }
+}
+
+/**
+ * 归档原生记忆（用于定期资产评估确认后批量清理，写完整修订历史，绝不静默删原表记录）
+ */
+export function archiveNativeMemory(input = {}, ctx = {}) {
+  try {
+    const id = Math.trunc(Number(input.id));
+    if (!Number.isInteger(id) || id <= 0) return fail('INVALID_PARAMS', 'id 必须为正整数');
+    const mem = listProjectMemories({ dataDir: ctx.dataDir, ids: [id] })[0];
+    if (!mem) return fail('NOT_FOUND', `未找到记忆 #${id}`);
+    if (mem.sourceType === 'external') {
+      return dismissExternalMemory(input, ctx);
+    }
+    if (mem.scope === 'project_shared') {
+      return fail('SHARED_READ_ONLY', `#${id} 为仓库共享经验（.tiangong/memory.json），请直接编辑仓库文件后同步`);
+    }
+    if (mem.status === 'archived') {
+      return { ok: true, id, unchanged: true, status: 'archived', message: `记忆 #${id} 已处于归档状态` };
+    }
+    const reason = String(input.reason || '定期资产体检确认归档').trim().slice(0, 300);
+    const nowMs = nowOf(ctx.now);
+    const actor = String(ctx.actor || 'kb_audit');
+    const tiangongHome = homeOf(ctx);
+    const outcome = withMemoryTransaction((db) => {
+      const before = readMemorySnapshotInTx(db, id);
+      if (!before) return { ok: false, code: 'NOT_FOUND' };
+      guardMemoryEditInTx(db, id, tiangongHome, nowMs);
+      const applied = applyMemoryPatchInTx(db, id, {
+        status: 'archived',
+        tier: 'T0',
+        health: 'archived',
+        filePath: '',
+        contentHash: ''
+      }, { now: nowMs });
+      if (!applied) return { ok: false, code: 'NOT_FOUND' };
+      const revisionId = insertMemoryRevisionInTx(db, {
+        memoryId: id,
+        action: 'archive',
+        actor,
+        reason,
+        before: applied.before,
+        after: applied.after,
+        evidence: { source: actor },
+        now: nowMs
+      });
+      insertMemoryEventInTx(db, {
+        memoryId: id,
+        eventType: 'archived',
+        workspaceHash: String(before.workspaceHash || ''),
+        channel: actor,
+        detail: { reason, revisionId }
+      }, { now: nowMs });
+      return { ok: true, revisionId, before: applied.before, scope: before.scope, workspaceHash: before.workspaceHash };
+    }, { dataDir: ctx.dataDir, now: nowMs });
+    if (outcome.skipped) return fail('LOCKED', 'evolution.db 正被 CLI 独占写入，请稍后重试');
+    if (!outcome.value?.ok) return fail(outcome.value?.code || 'ARCHIVE_FAILED', '归档记忆失败');
+    finishMemoryHealthArchive(outcome.value.before, ctx);
+    refreshAfterWrite({ scope: outcome.value.scope, workspaceHash: outcome.value.workspaceHash }, ctx);
+    return {
+      ok: true,
+      id,
+      status: 'archived',
+      revisionId: outcome.value.revisionId,
+      message: `已归档原生记忆 #${id}`
+    };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `归档记忆失败：${String(err?.message || err)}`);
+  }
+}
+
+const VALID_BATCH_ACTIONS = new Set(['verify', 'dismiss', 'restore', 'convert', 'archive', 'downgrade']);
+
+/**
+ * 批量执行审阅批复后的记忆处置动作（逐条独立事务，支持 dryRun 预览）
+ */
+export function applyBatchMemoryActions(actions = [], ctx = {}) {
+  const list = Array.isArray(actions) ? actions : [];
+  const dryRun = Boolean(ctx.dryRun);
+  const results = [];
+  let succeeded = 0;
+  let failed = 0;
+
+  for (const item of list) {
+    const id = Math.trunc(Number(item?.id));
+    const action = String(item?.action || '').trim().toLowerCase();
+    if (!Number.isInteger(id) || id <= 0 || !VALID_BATCH_ACTIONS.has(action)) {
+      failed += 1;
+      results.push({ id: item?.id ?? null, action, ok: false, code: 'INVALID_ACTION', message: '无效的记忆编号或动作类型' });
+      continue;
+    }
+    if (dryRun) {
+      const mem = listProjectMemories({ dataDir: ctx.dataDir, ids: [id] })[0];
+      if (!mem) {
+        failed += 1;
+        results.push({ id, action, ok: false, code: 'NOT_FOUND', message: `未找到记忆 #${id}` });
+      } else {
+        succeeded += 1;
+        results.push({
+          id,
+          action,
+          ok: true,
+          dryRun: true,
+          title: mem.title,
+          sourceType: mem.sourceType,
+          currentState: mem.sourceType === 'external' ? mem.externalState : mem.status,
+          currentTier: mem.tier
+        });
+      }
+      continue;
+    }
+
+    let res;
+    if (action === 'verify') {
+      res = verifyMemoryEntry({ id, reviewDueDays: item.reviewDueDays, reason: item.reason }, ctx);
+    } else if (action === 'dismiss') {
+      res = dismissExternalMemory({ id, reason: item.reason }, ctx);
+    } else if (action === 'restore') {
+      res = restoreExternalMemory({ id, reason: item.reason }, ctx);
+    } else if (action === 'downgrade') {
+      res = downgradeMemoryTier({ id, toTier: item.toTier || 'T1', reason: item.reason }, ctx);
+    } else if (action === 'archive') {
+      res = archiveNativeMemory({ id, reason: item.reason }, ctx);
+    } else if (action === 'convert') {
+      res = convertExternalMemory({ id, scope: item.scope, workspaceRoot: item.workspaceRoot }, ctx);
+      if (res.ok && (item.toTier === 'T1' || item.toTier === 'T0')) {
+        const dg = downgradeMemoryTier({ id, toTier: item.toTier, reason: item.reason || '转原生后降档' }, ctx);
+        if (!dg.ok) {
+          res = {
+            ...res,
+            ok: false,
+            converted: true,
+            code: dg.code || 'DOWNGRADE_AFTER_CONVERT_FAILED',
+            message: `${res.message}；但后续降档至 ${item.toTier} 失败：${dg.message || dg.code}`
+          };
+        } else {
+          res = { ...res, tier: dg.tier, downgradeRevisionId: dg.revisionId };
+        }
+      }
+    }
+    if (res?.ok) succeeded += 1;
+    else failed += 1;
+    results.push({ id, action, ...res });
+  }
+
+  return { ok: failed === 0, total: list.length, succeeded, failed, dryRun, results };
 }
 
 // =============================================================================

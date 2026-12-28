@@ -56,9 +56,12 @@ import { getEffectivePolicyMeta } from '../../core/project-policy.mjs';
 import { collectResidentCorpus, findResidentMemoryIds, residentPathKey } from '../../core/resident-rules.mjs';
 import {
   loadPersonalDocsIndex,
+  loadProjectDocsIndex,
   matchPersonalDocsForContext,
   renderPersonalDocReminderBlock,
-  renderPersonalDocsSummaryLine
+  renderPersonalDocsSummaryLine,
+  renderProjectDocReminderBlock,
+  renderProjectDocsSummaryLine
 } from '../../core/personal-docs.mjs';
 import { getStateKey, updateStateKey } from '../../core/state.mjs';
 import { normalizeWorkspaceRoot, resolveGitMainWorktreeRoot, workspaceHash } from '../../core/workspace-key.mjs';
@@ -482,6 +485,20 @@ function loadPersonalDocsForDelivery(ctx, extra = {}) {
   return index.enabled ? index.entries : [];
 }
 
+function loadProjectDocsForDelivery(scope, ctx, extra = {}) {
+  const primaryRoot = Array.isArray(scope?.workspaceRoots) ? scope.workspaceRoots[0] : '';
+  if (!primaryRoot) return [];
+  const index = loadProjectDocsIndex(primaryRoot, {
+    dataDir: ctx?.dataDir,
+    tiangongHome: ctx?.tiangongHome || ctx?.home,
+    homeDir: ctx?.homeDir,
+    host: ctx?.host || DELIVERY_HOST_ID,
+    ...(scope?.wsHash ? { wsHash: scope.wsHash } : {}),
+    ...extra
+  });
+  return index.enabled ? index.entries : [];
+}
+
 function collectResidencyInfo(entries, personalEntries, scope, ctx) {
   if (entries.length === 0 && personalEntries.length === 0) {
     return { resident: new Set(), indexResident: new Set(), residentPaths: new Set(), residentPersonalIds: [] };
@@ -550,8 +567,9 @@ function evaluateSessionStart(payload, ctx, identity, scope) {
   if (!(invNum === 0)) return null;
   const entries = loadDeliverableEntries(scope, ctx);
   const personalEntries = identity.isSubsession ? [] : loadPersonalDocsForDelivery(ctx);
+  const projectDocEntries = identity.isSubsession ? [] : loadProjectDocsForDelivery(scope, ctx);
   const initialSteps = Number(payload?.initialNumSteps);
-  if (!entries.length && !personalEntries.length) {
+  if (!entries.length && !personalEntries.length && !projectDocEntries.length) {
     // 冷索引只代表本次未取得条目，不证明没有约定。仅在用户明确要求沿用时说明查找边界。
     if (!scope.hasWorkspace || identity.isSubsession || initialSteps > NEW_SESSION_MAX_INITIAL_STEPS ||
         !/(?:按(?:照)?|沿用|遵循)(?:本|这个|该|当前)?(?:项目|工程|仓库)(?:平时|既有|现有|之前|已有|一贯)?的?(?:约定|口径|惯例|习惯|规范)/u.test(payload.lastUserInput)) return null;
@@ -570,7 +588,7 @@ function evaluateSessionStart(payload, ctx, identity, scope) {
     });
     return null;
   }
-  const residency = collectResidencyInfo(entries, personalEntries, scope, ctx);
+  const residency = collectResidencyInfo(entries, [...personalEntries, ...projectDocEntries], scope, ctx);
   let brief = null;
   if (identity.isSubsession) brief = popSubagentBrief(identity.rootConversationId, ctx);
   const { rendered, residentIds } = entries.length > 0
@@ -585,8 +603,11 @@ function evaluateSessionStart(payload, ctx, identity, scope) {
   const personalSummary = !identity.isSubsession
     ? renderPersonalDocsSummaryLine(personalEntries, { residentPaths: residency.residentPaths })
     : '';
+  const projectDocsSummary = !identity.isSubsession
+    ? renderProjectDocsSummaryLine(projectDocEntries, { residentPaths: residency.residentPaths })
+    : '';
   const allResidentIds = Array.from(new Set([...residentIds, ...residency.residentPersonalIds]));
-  const combinedText = [rendered?.text || '', personalSummary].filter(Boolean).join('\n\n');
+  const combinedText = [rendered?.text || '', personalSummary, projectDocsSummary].filter(Boolean).join('\n\n');
   const saved = patchDeliveryState(identity.conversationId, ctx, (s) => {
     s.startAt = nowOf(ctx);
     s.root = identity.rootConversationId;
@@ -935,7 +956,10 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
   const candidates = entries.filter((e) => e.tier === 'T2' && !alreadyReminded(state, e, skip));
   const personalCandidates = overBudget()
     ? []
-    : loadPersonalDocsForDelivery(ctx, { overBudget, noWrite: true }).filter((p) => !skip.has(String(p.id)));
+    : [
+      ...loadPersonalDocsForDelivery(ctx, { overBudget, noWrite: true }),
+      ...loadProjectDocsForDelivery(scope, ctx, { overBudget, noWrite: true })
+    ].filter((p) => !skip.has(String(p.id)));
   if ((candidates.length === 0 && personalCandidates.length === 0) || overBudget()) return null;
 
   const invNum = Number(payload?.invocationNum);
@@ -1024,7 +1048,9 @@ function evaluateContextReminders(payload, ctx, scope, state, overBudget, entrie
   }
   for (const p of pickedPersonal) {
     if (overBudget()) return null;
-    blocks.push(renderPersonalDocReminderBlock(p.entry, p.trigger, maxChars));
+    blocks.push(p.entry?.docScope === 'project'
+      ? renderProjectDocReminderBlock(p.entry, p.trigger, maxChars)
+      : renderPersonalDocReminderBlock(p.entry, p.trigger, maxChars));
   }
   if (overBudget()) return null;
   return {
@@ -1040,8 +1066,12 @@ function preparePendingReminders(s, scope, ctx, overBudget, prepareStep, turn) {
   const entries = loadDeliverableEntries(scope, ctx);
   const available = new Map(entries.filter(e => e.tier === 'T2').map(e => [String(e.id), e]));
   const hasPendingPersonal = !overBudget() && s.pending.some((p) => p.personalDoc === true);
+  const hasPendingProjectDoc = !overBudget() && s.pending.some((p) => p.projectDoc === true);
   const availablePersonal = hasPendingPersonal
     ? new Map(loadPersonalDocsForDelivery(ctx, { overBudget, noWrite: true }).map((e) => [String(e.id), e]))
+    : new Map();
+  const availableProjectDocs = hasPendingProjectDoc
+    ? new Map(loadProjectDocsForDelivery(scope, ctx, { overBudget, noWrite: true }).map((e) => [String(e.id), e]))
     : new Map();
   const { maxChars } = reminderSettings(ctx);
   const reserved = new Set();
@@ -1058,6 +1088,13 @@ function preparePendingReminders(s, scope, ctx, overBudget, prepareStep, turn) {
       const pEntry = availablePersonal.get(key);
       if (!pEntry || queued.has(key)) continue;
       texts.push(renderPersonalDocReminderBlock(pEntry, p.trigger || null, maxChars));
+      queued.add(key);
+      continue;
+    }
+    if (p.projectDoc === true) {
+      const pjEntry = availableProjectDocs.get(key);
+      if (!pjEntry || queued.has(key)) continue;
+      texts.push(renderProjectDocReminderBlock(pjEntry, p.trigger || null, maxChars));
       queued.add(key);
       continue;
     }
@@ -1079,7 +1116,7 @@ function preparePendingReminders(s, scope, ctx, overBudget, prepareStep, turn) {
     step = prepareStep([REMINDER_HEADER, ...texts].join('\n\n'));
     if (!step || overBudget()) return null;
   }
-  markReminded(s, [...queued].map(key => available.get(key) || availablePersonal.get(key)).filter(Boolean));
+  markReminded(s, [...queued].map(key => available.get(key) || availablePersonal.get(key) || availableProjectDocs.get(key)).filter(Boolean));
   s.reminded = s.reminded.filter(id => !reserved.has(id) || queued.has(id));
   s.pending = [];
   return { entries, step, deliveries };
@@ -1375,7 +1412,11 @@ function evaluateCommandReminder(payload, ctx, base, identity, scope, { silent =
     const pattern = entry.commands.find((p) => matchCommandPattern(p, command) && safeTrigger(entry, p));
     if (pattern) matched.push({ entry, pattern });
   }
-  const personalMatched = matchPersonalDocsForContext(loadPersonalDocsForDelivery(ctx, { noWrite: true }), {
+  const docCandidates = [
+    ...loadPersonalDocsForDelivery(ctx, { noWrite: true }),
+    ...loadProjectDocsForDelivery(scope, ctx, { noWrite: true })
+  ];
+  const personalMatched = matchPersonalDocsForContext(docCandidates, {
     invocationNum: 1,
     command,
     alreadyRemindedIds: skip,
@@ -1397,11 +1438,14 @@ function evaluateCommandReminder(payload, ctx, base, identity, scope, { silent =
         });
       }
       for (const pm of personalNonBlocking) {
+        const isProjectDoc = pm.entry?.docScope === 'project';
         s.pending.push({
-          text: renderPersonalDocReminderBlock(pm.entry, pm.trigger, maxChars),
+          text: isProjectDoc
+            ? renderProjectDocReminderBlock(pm.entry, pm.trigger, maxChars)
+            : renderPersonalDocReminderBlock(pm.entry, pm.trigger, maxChars),
           ids: [pm.entry.id],
           indexKey: scope.indexKey,
-          personalDoc: true,
+          ...(isProjectDoc ? { projectDoc: true } : { personalDoc: true }),
           trigger: pm.trigger
         });
       }

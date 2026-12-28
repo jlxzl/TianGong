@@ -711,6 +711,11 @@ export function syncExternalSource(sourceId, opts = {}) {
         continue;
       }
       const row = rows.get(refKey) || null;
+      if (row && row.externalState === 'dismissed') {
+        counts.dismissed = (counts.dismissed || 0) + 1;
+        nextFiles[stateKey] = { ...base, status: 'dismissed', at: prev?.at || nowMs, memoryId: row.id };
+        continue;
+      }
       const mtimeMs = Math.trunc(Number(st.mtimeMs || 0));
       const size = Number(st.size || 0);
       if (size > adapter.maxFileBytes) {
@@ -803,7 +808,7 @@ export function syncExternalSource(sourceId, opts = {}) {
       if (row.externalState === 'active' && (rows.get(refKey)?.id !== row.id || converted.has(refKey))) redundant.push(row);
       continue;
     }
-    if (row.externalState === 'deleted') continue;
+    if (row.externalState === 'deleted' || row.externalState === 'dismissed') continue;
     deletedRows.push(row);
   }
   ops.push(...stateOpsForRows(redundant, 'paused', 'duplicate_source'));
@@ -843,6 +848,11 @@ export function syncExternalSource(sourceId, opts = {}) {
       if (!res.ok) {
         if (entry) nextFiles[res.key] = { ...entry, status: 'skipped', reason: 'format', pending: false };
         counts.skipped += 1;
+        continue;
+      }
+      if (res.skipped && res.reason === 'dismissed') {
+        if (entry) nextFiles[res.key] = { ...entry, status: 'dismissed', memoryId: res.id, pending: false };
+        counts.dismissed = (counts.dismissed || 0) + 1;
         continue;
       }
       if (entry) nextFiles[res.key] = { ...entry, memoryId: res.id, pending: false };

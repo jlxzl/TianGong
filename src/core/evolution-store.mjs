@@ -4874,6 +4874,10 @@ function upsertExternalMemoryInTx(db, rec, { nowMs, importer, reason, rows }) {
   if (rec.refreshTriggers) invalidateLegacyClaudeTriggers(db, { memoryId: id });
   const before = readSnapshotInTx(db, id);
   const prevRow = db.prepare('SELECT external_state, content_hash, workspace_hash, external_ref FROM project_memories WHERE id = ?').get(id);
+  // 已在天工侧退役静音（dismissed）的外部记忆绝不允许外部同步覆写复活
+  if (String(prevRow?.external_state || '') === 'dismissed') {
+    return { ok: true, id, skipped: true, reason: 'dismissed', workspaceHash: String(prevRow.workspace_hash || '') };
+  }
   const contentChanged = String(prevRow?.content_hash || '') !== String(rec.contentHash || '');
   const workspaceHash = safeIdentifier(rec.workspaceHash);
   const baseTitle = safeTruncateChars(redactCredentials(String(rec.title || '').trim()).text.trim(), 200) || before.title;
@@ -4979,7 +4983,8 @@ export function applyExternalImportOps(ops, {
           const id = Math.trunc(Number(rawId));
           if (!Number.isInteger(id) || id <= 0) continue;
           const row = db.prepare("SELECT external_state, workspace_hash FROM project_memories WHERE id = ? AND source_type = 'external'").get(id);
-          if (!row || String(row.external_state || '') === op.state) continue;
+          // 已在天工侧退役静音（dismissed）的外部记忆绝不允许同步状态操作复活或洗掉静音标记
+          if (!row || String(row.external_state || '') === 'dismissed' || String(row.external_state || '') === op.state) continue;
           db.prepare('UPDATE project_memories SET external_state = ?, updated_ms = ? WHERE id = ?').run(op.state, nowMs, id);
           insertMemoryEventInTx(db, {
             memoryId: id,
@@ -5035,23 +5040,61 @@ function escapeLikePattern(text) {
   return String(text).replace(/[\\%_]/g, (m) => `\\${m}`);
 }
 
-function buildSearchSnippet(row, query) {
+function buildSearchSnippet(row, query, fallbackTokens = []) {
   // 先脱敏再定位、截取片段：旧库行里留下的原文不会以残片形式出现在检索结果里
   const fields = [row.description, row.guidance, row.why, row.how_to_apply].map((f) => redactCredentials(String(f || '')).text);
-  const lowerQ = String(query || '').toLowerCase();
-  for (const f of fields) {
-    const idx = lowerQ ? f.toLowerCase().indexOf(lowerQ) : -1;
-    if (idx >= 0) {
-      const start = Math.max(0, idx - 40);
-      return `${start > 0 ? '…' : ''}${f.slice(start, start + SEARCH_SNIPPET_CHARS).replace(/\s+/g, ' ')}`;
+  const probes = [String(query || '').toLowerCase(), ...fallbackTokens.map((t) => String(t || '').toLowerCase())].filter(Boolean);
+  for (const probe of probes) {
+    for (const f of fields) {
+      const idx = f.toLowerCase().indexOf(probe);
+      if (idx >= 0) {
+        const start = Math.max(0, idx - 40);
+        return `${start > 0 ? '…' : ''}${f.slice(start, start + SEARCH_SNIPPET_CHARS).replace(/\s+/g, ' ')}`;
+      }
     }
   }
   const first = fields.find((f) => f.trim()) || '';
   return first.slice(0, SEARCH_SNIPPET_CHARS).replace(/\s+/g, ' ');
 }
 
+function splitSearchTokens(q) {
+  const raw = String(q || '').trim().toLowerCase();
+  if (!raw) return [];
+  const parts = raw.split(/[\s,，、;；:：/\\|()（）[\]【】]+/).filter(Boolean);
+  const tokens = [];
+  for (const part of parts) {
+    if (part.length >= 2) {
+      tokens.push(part);
+      const subs = part.match(/[a-z0-9_.-]{2,}|[\u4e00-\u9fff]{2,}/g);
+      if (subs && subs.length > 1) {
+        for (const s of subs) tokens.push(s);
+      }
+    }
+  }
+  return Array.from(new Set(tokens)).slice(0, 8);
+}
+
+function scoreMemoryRowByTokens(row, tokens, triggerValues = []) {
+  const titleLow = String(row.title || '').toLowerCase();
+  const bodyLow = `${String(row.description || '')}\n${String(row.guidance || '')}\n${String(row.why || '')}\n${String(row.how_to_apply || '')}`.toLowerCase();
+  const trigLow = triggerValues.map((v) => String(v || '').toLowerCase()).join('\n');
+  let matched = 0;
+  let titleHits = 0;
+  for (const tok of tokens) {
+    const inTitle = titleLow.includes(tok);
+    const inOther = bodyLow.includes(tok) || trigLow.includes(tok);
+    if (inTitle || inOther) {
+      matched += 1;
+      if (inTitle) titleHits += 1;
+    }
+  }
+  if (matched === 0) return 0;
+  const coverage = matched / tokens.length;
+  return (coverage * 100) + (matched * 10) + (titleHits * 18) + (row.pinned ? 8 : 0);
+}
+
 /**
- * 全文检索记忆（FTS5 trigram 子串检索；关键词不足 3 字或 FTS5 不可用时参数化 LIKE 降级）
+ * 全文检索记忆（FTS5 trigram 子串检索；关键词不足 3 字或 FTS5 不可用时参数化 LIKE 降级；多词自动分词加权补充）
  * 可见范围：指定工作区的项目记忆与仓库共享经验 + 全局 + 技术栈 + 已导入的外部记忆；默认排除已归档
  */
 export function searchMemories({
@@ -5135,10 +5178,51 @@ export function searchMemories({
         LIMIT ?
       `).all(like, like, like, like, like, like, ...params, safeLimit);
     }
+
+    // 多词分词加权补充：解决空格分隔、换语序或中英混排时整串精确短语漏召回的问题
+    const tokens = splitSearchTokens(q);
+    if (rows.length < safeLimit && tokens.length >= 2) {
+      const seenIds = new Set(rows.map((r) => Number(r.id)));
+      const orClauses = [];
+      const tokParams = [];
+      for (const tok of tokens) {
+        const likeTok = `%${escapeLikePattern(tok)}%`;
+        orClauses.push(`(
+          LOWER(m.title) LIKE ? ESCAPE '\\' OR LOWER(m.guidance) LIKE ? ESCAPE '\\'
+          OR LOWER(m.description) LIKE ? ESCAPE '\\' OR LOWER(m.why) LIKE ? ESCAPE '\\'
+          OR LOWER(m.how_to_apply) LIKE ? ESCAPE '\\'
+          OR m.id IN (SELECT memory_id FROM memory_triggers WHERE LOWER(value) LIKE ? ESCAPE '\\')
+        )`);
+        tokParams.push(likeTok, likeTok, likeTok, likeTok, likeTok, likeTok);
+      }
+      const candidates = db.prepare(`
+        SELECT m.* FROM project_memories m
+        WHERE (${orClauses.join(' OR ')}) AND ${where}
+        ORDER BY m.pinned DESC, m.updated_ms DESC
+        LIMIT ?
+      `).all(...tokParams, ...params, Math.min(80, safeLimit * 6));
+      const extraCandidates = candidates.filter((r) => !seenIds.has(Number(r.id)));
+      if (extraCandidates.length > 0) {
+        const extraTrigMap = loadTriggersForIds(db, extraCandidates.map((r) => r.id));
+        const ranked = extraCandidates
+          .map((r) => ({
+            row: r,
+            score: scoreMemoryRowByTokens(r, tokens, (extraTrigMap.get(Number(r.id)) || []).map((t) => t.value))
+          }))
+          .filter((x) => x.score > 0)
+          .sort((a, b) => (b.score - a.score) || (Number(b.row.updated_ms || 0) - Number(a.row.updated_ms || 0)));
+        for (const item of ranked) {
+          if (rows.length >= safeLimit) break;
+          rows.push(item.row);
+        }
+      }
+    }
+
     const triggerMap = loadTriggersForIds(db, rows.map((r) => r.id));
     const items = rows.map((r) => {
       const mapped = mapMemoryRow(r, triggerMap.get(Number(r.id)) || []);
-      return { ...mapped, snippet: buildSearchSnippet(r, q) };
+      const snippet = buildSearchSnippet(r, q, tokens);
+      return { ...mapped, snippet };
     });
     return { total: items.length, items, degradedLike: !useFts };
   } catch {

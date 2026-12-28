@@ -82,13 +82,15 @@ export const MEMORY_SOURCE_TYPES = Object.freeze([
 
 /**
  * 外部记忆的来源状态（§2.7）：active 正常送达；deleted 来源文件已删除；paused 导入已关闭或来源目录已不存在；
- * unreachable 来源目录连续 7 天读不到。只有 active 的外部记忆进送达索引与检索
+ * unreachable 来源目录连续 7 天读不到；dismissed 天工侧已退役静音（防外部同步复活，不修改原始外部文件）。
+ * 只有 active 的外部记忆进送达索引与检索
  */
 export const EXTERNAL_MEMORY_STATES = Object.freeze([
   'active',
   'deleted',
   'paused',
-  'unreachable'
+  'unreachable',
+  'dismissed'
 ]);
 
 export const MEMORY_STATUSES = Object.freeze([
