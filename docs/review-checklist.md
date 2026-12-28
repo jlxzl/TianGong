@@ -10,6 +10,7 @@
 - **异步聚合路径不漏写 LRU 缓存**：凡拆分为同步/异步双入口的视图聚合器（如 `readSessionFleetAsync`），在 `skipCacheWrite: true` 跳过内层写缓存后，外层必须在全部合法分支（含无附加元数据分支）统一回写 LRU 缓存，且局部子缓存键须纳入状态 `updatedAt` 防改后读脏。
 - **大文件读取上限**：离线更新日志（`CHANGELOG.md`）读取须按头部前缀定长读取（如 256KB），绝不因整文件超过单次字节上限直接返回空字符串。
 - **隔离测试 Sidecar 的 CDP 环境变量**：本机实机自测隔离 Sidecar 必须设置 `ANTIGRAVITY_CDP_PORT_FILE` 指向临时不存在路径，严禁误连宿主真实 Antigravity 窗口。
+- **隔离 Sidecar 测试禁用非被测后台模块**：编写或维护隔离 Sidecar（`src/sidecar/main.mjs` / `cdp-bridge`）单测或实机脚本时，对非被测后台模块应显式传入 `disableSessionSearch: true`、`disableQuotaSampler: true`、`disableCacheMonitor: true`、`disableContextLedger: true`，避免后台增量索引抢占事件循环引发 12s 启动超时或 CDP 挂载竞态（更新监听测试须等待 `settings-changed` 就绪后再触发变更）。
 
 ## 2. 客户端多脚本共存、键盘与焦点边界
 
@@ -37,6 +38,7 @@
 - **新增 SQLite 模块声明单写者、预算与降级测试**：凡新增 SQLite 存储模块，必须明确声明单写者边界、分片/容量预算与自动裁剪策略，并为特性降级路径（如 FTS5 不可用降级）提供确定性自动化测试。
 - **`run_workflow` 代理溯源、模型接管与防碰撞边界**：Antigravity 工作流子代理在 `conversation_summaries.db` 中 `parent_conversation_id=""`、`nesting_depth=0`、`agent_name="self"`，溯源必须严格限定 `raw_summary.f17.f12.f1`（排除 `f17.f12.f2` 定时自动化）与父步骤 `step_type=132` 且工具名严格等于 `run_workflow` 的 `f140`（排除空工具名与 `manage_subagents`）；账本与缓存裁剪至少保护 75% 非工作流主会话；Python 脚本扫描与尾随逗号判断必须先等长掩码 `#` 注释防 3P/围栏/语法改写绕过；前端 `notifyLiveUpdate` 按全量成员 ID 拓扑指纹而非 `cardRefs.size` 判变，且持久化网络搜索框防打断中文 IME。
 - **轻量任务看板压缩重注**：`countTranscriptCompactions` 缓存命中必须含无换行尾行 `tailCount`；`.tiangong/task-board.md` 压缩重注严格控制 <= 2.2KB 且仅在原生压缩计数递增时触发，正常轮次零磁盘 IO；`Stop` 未勾选提醒遇 `BLOCKED`/`PARTIAL` 回复或 `#skip-plan` 直接放行。
+- **时间敏感单测避开过旧时间戳与午夜边界**：涉及保留期裁剪（7/60/180 天）、按日统计或时间窗过滤的单测，严禁使用 `ts: 1000` 等过旧固定时间戳，也不得直接用 `Date.now() - 900_000` 验证当日增量（本地凌晨 00:00–00:15 运行会跨日界）；须显式注入可控基准 `now` 参数，或以安全锚点避开保留期与午夜边界。
 
 ## 4. Schema 演进、分发白名单与编码规范
 

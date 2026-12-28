@@ -13,9 +13,12 @@ import { revokeExternalDeliveryIds } from './external-delivery-state.mjs';
 import { getMemoryIndexPath } from './evolution-store.mjs';
 import { searchPersonalDocs, searchProjectDocs } from './personal-docs.mjs';
 import { sharedEditVersion } from './repo-memory-key.mjs';
+import { MAX_REPO_MEMORY_FILE_BYTES, parseRepoMemoryFile } from './repo-memory-sync.mjs';
+import { getRepoTiangongPath } from './repo-tiangong.mjs';
+import { hasInboxFileIntent } from './inbox-file-intent.mjs';
 import { approveReviewInTx, undoReviewInTx } from './memory-review-actions.mjs';
 import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { atomicWriteFileSync, withFileLockSync } from './atomic-fs.mjs';
+import { atomicWriteFileSync, readFileSyncWithRetry, withFileLockSync } from './atomic-fs.mjs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -956,7 +959,7 @@ function rollbackMatches(db, id, revisionId, ctx) {
 const reviewConflict = () => fail('CONFLICT', '该记忆已参与后续复审，不能单独撤销旧版本');
 
 export function applyMemoryPatch(memoryId, patch, {
-  reason = '', actor = 'model', source = '', conversationId = '', rollbackOf = 0, reactivation = null, approvalId = 0
+  reason = '', actor = 'model', source = '', conversationId = '', rollbackOf = 0, reactivation = null, approvalId = 0, resetAbnormalHealth = false
 } = {}, ctx = {}) {
   const nowMs = nowOf(ctx.now);
   const tiangongHome = homeOf(ctx);
@@ -1008,7 +1011,20 @@ export function applyMemoryPatch(memoryId, patch, {
       if (!readMemorySnapshotInTx(db, memoryId)) return { ok: false, code: 'NOT_FOUND' };
       if (!markRevisionRolledBackInTx(db, rollbackOf, nowMs)) return { ok: false, code: 'ALREADY_ROLLED_BACK' };
     }
-    const applied = applyMemoryPatchInTx(db, memoryId, withReviewDue(db, memoryId, effectivePatch, nowMs), { now: nowMs });
+    const curRow = db.prepare('SELECT status, health FROM project_memories WHERE id=?').get(memoryId);
+    const patchWithReview = withReviewDue(db, memoryId, effectivePatch, nowMs);
+    const finalPatch = (
+      resetAbnormalHealth &&
+      !rollbackOf &&
+      !reactivation &&
+      String(curRow?.status || '') !== 'archived' &&
+      patchWithReview?.health === undefined &&
+      patchWithReview?.status !== 'archived' &&
+      ['not_holding', 'conflicted', 'over_delivered', 'outdated'].includes(String(curRow?.health || ''))
+    )
+      ? { ...patchWithReview, health: 'observing' }
+      : patchWithReview;
+    const applied = applyMemoryPatchInTx(db, memoryId, finalPatch, { now: nowMs });
     if (!applied) return { ok: false, code: 'NOT_FOUND' };
     const reactivated = rollbackOf ? null :
       reactivateIdleInTx(db, applied.before, applied.after, nowMs, Array.isArray(patch.triggers));
@@ -1075,7 +1091,7 @@ export function applyMemoryPatch(memoryId, patch, {
  * 删除一条记忆（事务内：快照 -> 删行 -> 修订记录；提交后删文件并刷新索引），供即时删除与审批落地共用
  */
 export function applyMemoryForget(memoryId, {
-  reason = '', actor = 'model', source = '', conversationId = '', action = 'forget', rollbackOf = 0, approvalId = 0
+  reason = '', actor = 'model', source = '', conversationId = '', action = 'forget', rollbackOf = 0, approvalId = 0, verifySharedRemoved = null
 } = {}, ctx = {}) {
   const nowMs = nowOf(ctx.now);
   const tiangongHome = homeOf(ctx);
@@ -1089,6 +1105,14 @@ export function applyMemoryForget(memoryId, {
     if (isHardTier(before.tier)) return hardTierConflict();
     if (ctx.sharedVersion && sharedEditVersion(before) !== ctx.sharedVersion) {
       return fail('CONFLICT', '共享原件已发生变化，请先同步再核对');
+    }
+    if (before.scope === 'project_shared' && !approvalId) {
+      if (hasInboxFileIntent(db, 'memory_shared', before.workspaceHash)) {
+        return fail('CONFLICT', '正在核对共享提案，已暂停清理');
+      }
+      if (typeof verifySharedRemoved === 'function' && !verifySharedRemoved()) {
+        return fail('CONFLICT', '共享原件在清理期间已变化，请重新核对后再试');
+      }
     }
     if (rollbackOf && !markRevisionRolledBackInTx(db, rollbackOf, nowMs)) return { ok: false, code: 'ALREADY_ROLLED_BACK' };
     deleteMemoryRowInTx(db, memoryId);
@@ -1256,6 +1280,10 @@ export function updateMemory(input = {}, ctx = {}) {
     const { patch, reason } = checked.value;
     const issue = reminderPatchIssue(mem, patch);
     if (issue) return fail(issue.code, issue.message);
+    const metadataOnly = Object.keys(patch).every((k) => ['pinned', 'duplicateOf'].includes(k));
+    if (isHardTier(patch.tier) || (isHardTier(mem.tier) && !metadataOnly)) {
+      return hardTierConflict();
+    }
     if (mem.scope !== 'project_private') {
       return proposeMemoryChange(mem, { action: 'update', patch, reason }, ctx);
     }
@@ -1292,6 +1320,9 @@ export function forgetMemory(input = {}, ctx = {}) {
     if (Array.from(reason).length < 2) return fail('MISSING_REASON', '删除必须写明原因 reason');
     const secretLabel = detectCredentialLabel(reason);
     if (secretLabel) return fail('SECRET_DETECTED', `检测到疑似${secretLabel}（字段 reason），记忆相关入参不得包含任何密钥与凭据`, { field: 'reason' });
+    if (isHardTier(mem.tier)) {
+      return hardTierConflict();
+    }
     if (mem.scope !== 'project_private') {
       return proposeMemoryChange(mem, { action: 'forget', reason }, ctx);
     }
@@ -2398,10 +2429,180 @@ export function archiveNativeMemory(input = {}, ctx = {}) {
   }
 }
 
-const VALID_BATCH_ACTIONS = new Set(['verify', 'dismiss', 'restore', 'convert', 'archive', 'downgrade']);
+/**
+ * 受用户显式批复后的直接修订通道（面向 /kb-audit 等批复落盘，支持 project_private 与 global 软档记忆，不产生演进收件箱提案）
+ */
+export function updateMemoryDirect(input = {}, ctx = {}) {
+  try {
+    const loaded = loadMemoryOrFail(input.id, ctx);
+    if (loaded.error) return loaded.error;
+    const mem = loaded.mem;
+    if (mem.scope === 'project_shared') {
+      return fail('SHARED_READ_ONLY', `#${mem.id} 为仓库共享经验（.tiangong/memory.json），请直接编辑仓库文件后同步`);
+    }
+    const checked = validateMemoryPatch(input, { currentType: mem.memoryType, currentTitle: mem.title, currentBody: mem.guidance });
+    if (!checked.ok) return checked;
+    const { patch, reason } = checked.value;
+    const issue = reminderPatchIssue(mem, patch);
+    if (issue) return fail(issue.code, issue.message);
+    const metadataOnly = Object.keys(patch).every((k) => ['pinned', 'duplicateOf'].includes(k));
+    if (isHardTier(patch.tier) || (isHardTier(mem.tier) && !metadataOnly)) {
+      return hardTierConflict();
+    }
+    const actor = String(ctx.actor || 'kb_audit');
+    const res = applyMemoryPatch(mem.id, patch, {
+      reason,
+      actor,
+      source: String(ctx.source || actor),
+      conversationId: String(ctx.conversationId || ''),
+      resetAbnormalHealth: true
+    }, ctx);
+    if (!res.ok) return res;
+    return {
+      ok: true,
+      governance: 'immediate',
+      id: mem.id,
+      scope: mem.scope,
+      revisionId: res.revisionId,
+      filePath: res.filePath,
+      message: `已直接修订${scopeLabel(mem.scope)} #${mem.id}（无提案，可在天工面板撤销）`
+    };
+  } catch (err) {
+    if (isUniqueTitleError(err)) return fail('CONFLICT', UNIQUE_TITLE_FALLBACK_MESSAGE);
+    return fail('INTERNAL_ERROR', `直接修订记忆失败：${String(err?.message || err)}`);
+  }
+}
 
 /**
- * 批量执行审阅批复后的记忆处置动作（逐条独立事务，支持 dryRun 预览）
+ * 校验仓库共享经验在所属工作区的 .tiangong/memory.json 中已确认移除（Fail-Closed：跨仓哈希核验、防软链/超限、解析失败拒删、事务内字节复验）
+ */
+function verifySharedEntryRemoved(mem, input, ctx) {
+  const expectedHash = String(mem.workspaceHash || '').trim();
+  const tryMatchRoot = (raw) => {
+    const text = String(raw || '').trim();
+    if (!text) return '';
+    try {
+      const norm = normalizeWorkspaceRoot(text, { collapseWorktree: true, requireExists: true });
+      if (!expectedHash || computeWorkspaceHash(norm) === expectedHash) return norm;
+      return '';
+    } catch {
+      return '';
+    }
+  };
+
+  let normRoot = '';
+  if (input?.workspaceRoot) {
+    normRoot = tryMatchRoot(input.workspaceRoot);
+    if (!normRoot) {
+      return fail('WORKSPACE_MISMATCH', `#${mem.id} 所属工作区与传入 workspaceRoot 不匹配，拒绝清理`);
+    }
+  } else {
+    normRoot = tryMatchRoot(ctx?.workspaceRoot);
+    if (!normRoot && expectedHash) {
+      const metaRoot = readWorkspaceMeta(expectedHash, { dataDir: ctx.dataDir })?.workspaceRoot || '';
+      normRoot = tryMatchRoot(metaRoot);
+    }
+  }
+  if (!normRoot) {
+    return fail('WORKSPACE_UNRESOLVED', `#${mem.id} 为仓库共享经验，无法定位所属工作区根目录，拒绝清理以防同步复活`);
+  }
+
+  const sharedFile = getRepoTiangongPath(normRoot, 'memory');
+  if (!isManagedHomePath(normRoot, sharedFile)) {
+    return fail('SHARED_FILE_UNSAFE', `#${mem.id} 对应的共享文件路径越界或为符号链接，拒绝清理`);
+  }
+
+  let st;
+  try {
+    st = statSync(sharedFile);
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return {
+        ok: true,
+        verifyInTx: () => isManagedHomePath(normRoot, sharedFile) && !existsSync(sharedFile)
+      };
+    }
+    return fail('SHARED_FILE_INVALID', `无法读取共享文件状态（${err?.code || err?.message || 'unknown'}），拒绝清理以防同步复活`);
+  }
+  if (!st.isFile() || st.size <= 0 || st.size > MAX_REPO_MEMORY_FILE_BYTES) {
+    return fail('SHARED_FILE_INVALID', `.tiangong/memory.json 非普通文件或大小异常，拒绝清理以防同步复活`);
+  }
+  let rawBuf;
+  try {
+    rawBuf = readFileSyncWithRetry(sharedFile, { encoding: null });
+  } catch (err) {
+    return fail('SHARED_FILE_INVALID', `读取 .tiangong/memory.json 失败（${err?.message || 'unknown'}），拒绝清理以防同步复活`);
+  }
+  const parsed = parseRepoMemoryFile(rawBuf);
+  if (!parsed.ok) {
+    return fail('SHARED_FILE_INVALID', `.tiangong/memory.json 解析失败（${parsed.reason}），拒绝清理以防修复后同步复活`);
+  }
+  if (parsed.entries.some((e) => e.title === mem.title)) {
+    return fail('SHARED_STILL_IN_FILE', `#${mem.id} 仍在 .tiangong/memory.json 中，请先从仓库文件移除该条目后再清理，防止同步复活`);
+  }
+  return {
+    ok: true,
+    verifyInTx: () => {
+      try {
+        return isManagedHomePath(normRoot, sharedFile) && Boolean(readFileSyncWithRetry(sharedFile, { encoding: null })?.equals(rawBuf));
+      } catch {
+        return false;
+      }
+    }
+  };
+}
+
+/**
+ * 受用户显式批复后的直接删除清理通道（面向 /kb-audit 等批复落盘，不产生演进收件箱提案；仓库共享经验须先从 .tiangong/memory.json 移除）
+ */
+export function forgetMemoryDirect(input = {}, ctx = {}) {
+  try {
+    const id = Math.trunc(Number(input.id));
+    if (!Number.isInteger(id) || id <= 0) return fail('INVALID_PARAMS', 'id 必须为正整数');
+    const mem = listProjectMemories({ dataDir: ctx.dataDir, ids: [id] })[0];
+    if (!mem) return fail('NOT_FOUND', `未找到记忆 #${id}`);
+    if (mem.sourceType === 'external') {
+      return dismissExternalMemory(input, ctx);
+    }
+    if (isHardTier(mem.tier)) {
+      return hardTierConflict();
+    }
+    const reason = String(input.reason ?? '定期资产体检确认删除').trim().slice(0, 300);
+    if (Array.from(reason).length < 2) return fail('MISSING_REASON', '删除必须写明原因 reason');
+    const secretLabel = detectCredentialLabel(reason);
+    if (secretLabel) return fail('SECRET_DETECTED', `检测到疑似${secretLabel}（字段 reason），记忆相关入参不得包含任何密钥与凭据`, { field: 'reason' });
+    let verifySharedRemoved = null;
+    if (mem.scope === 'project_shared') {
+      const checked = verifySharedEntryRemoved(mem, input, ctx);
+      if (!checked.ok) return checked;
+      verifySharedRemoved = checked.verifyInTx;
+    }
+    const actor = String(ctx.actor || 'kb_audit');
+    const res = applyMemoryForget(mem.id, {
+      reason,
+      actor,
+      source: String(ctx.source || actor),
+      conversationId: String(ctx.conversationId || ''),
+      verifySharedRemoved
+    }, ctx);
+    if (!res.ok) return res;
+    return {
+      ok: true,
+      governance: 'immediate',
+      id: mem.id,
+      scope: mem.scope,
+      revisionId: res.revisionId,
+      message: `已直接清理${scopeLabel(mem.scope)} #${mem.id}（无提案，修订历史保留快照可撤销）`
+    };
+  } catch (err) {
+    return fail('INTERNAL_ERROR', `直接清理记忆失败：${String(err?.message || err)}`);
+  }
+}
+
+const VALID_BATCH_ACTIONS = new Set(['verify', 'dismiss', 'restore', 'convert', 'archive', 'downgrade', 'update', 'forget']);
+
+/**
+ * 批量执行审阅批复后的记忆处置动作（逐条独立事务，全程直接落盘不生成提案，支持 dryRun 预览）
  */
 export function applyBatchMemoryActions(actions = [], ctx = {}) {
   const list = Array.isArray(actions) ? actions : [];
@@ -2423,6 +2624,18 @@ export function applyBatchMemoryActions(actions = [], ctx = {}) {
       if (!mem) {
         failed += 1;
         results.push({ id, action, ok: false, code: 'NOT_FOUND', message: `未找到记忆 #${id}` });
+      } else if ((action === 'update' || action === 'forget') && isHardTier(mem.tier)) {
+        failed += 1;
+        results.push({
+          id,
+          action,
+          ok: false,
+          dryRun: true,
+          code: 'CONFLICT',
+          title: mem.title,
+          currentTier: mem.tier,
+          message: '请先在演进与记忆中撤销或降级硬约束，再修改或删除这条记忆'
+        });
       } else {
         succeeded += 1;
         results.push({
@@ -2431,6 +2644,7 @@ export function applyBatchMemoryActions(actions = [], ctx = {}) {
           ok: true,
           dryRun: true,
           title: mem.title,
+          scope: mem.scope,
           sourceType: mem.sourceType,
           currentState: mem.sourceType === 'external' ? mem.externalState : mem.status,
           currentTier: mem.tier
@@ -2450,6 +2664,24 @@ export function applyBatchMemoryActions(actions = [], ctx = {}) {
       res = downgradeMemoryTier({ id, toTier: item.toTier || 'T1', reason: item.reason }, ctx);
     } else if (action === 'archive') {
       res = archiveNativeMemory({ id, reason: item.reason }, ctx);
+    } else if (action === 'update') {
+      res = updateMemoryDirect(item, ctx);
+      if (res.ok && (item.toTier === 'T1' || item.toTier === 'T0')) {
+        const dg = downgradeMemoryTier({ id, toTier: item.toTier, reason: item.reason || '修订后降档' }, ctx);
+        if (!dg.ok) {
+          res = {
+            ...res,
+            ok: false,
+            updated: true,
+            code: dg.code || 'DOWNGRADE_AFTER_UPDATE_FAILED',
+            message: `${res.message}；但后续降档至 ${item.toTier} 失败：${dg.message || dg.code}`
+          };
+        } else {
+          res = { ...res, tier: dg.tier, downgradeRevisionId: dg.revisionId };
+        }
+      }
+    } else if (action === 'forget') {
+      res = forgetMemoryDirect(item, ctx);
     } else if (action === 'convert') {
       res = convertExternalMemory({ id, scope: item.scope, workspaceRoot: item.workspaceRoot }, ctx);
       if (res.ok && (item.toTier === 'T1' || item.toTier === 'T0')) {

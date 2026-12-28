@@ -5,7 +5,7 @@
  * - audit                ：全局 + 当前项目资产体检（6 桶记忆硬筛含外部导入、个人/项目规则、docs 死链、CodeGraph 实况）
  * - init                 ：新/旧项目统一建档（默认预览；加 --apply 落盘地图、L2 文档源与本机私有水位线；支持 --local-only）
  * - sync                 ：按本机私有 Git 水位线算漂移与死链（可附 --refresh-auto 与 --advance-watermark）
- * - apply-memory-actions ：按用户批复的 JSON 动作清单批量执行 verify / dismiss / restore / convert / archive / downgrade
+ * - apply-memory-actions ：按用户批复的 JSON 动作清单批量直接落盘 verify / dismiss / restore / convert / archive / downgrade / update / forget（不产生收件箱提案）
  */
 
 import { existsSync, readFileSync } from 'node:fs';
@@ -140,6 +140,9 @@ export function runContextOpsCli(argv = process.argv.slice(2)) {
 
   const common = baseOptsFromFlags(flags);
   const asText = Boolean(flags.text && !flags.json);
+  const prevTiangongHome = process.env.TIANGONG_HOME;
+  const overrideHome = Boolean(flags.home && process.env.TIANGONG_HOME_PER_DATA_DIR !== '1');
+  if (overrideHome) process.env.TIANGONG_HOME = flags.home;
 
   try {
     if (subcommand === 'audit') {
@@ -252,6 +255,7 @@ export function runContextOpsCli(argv = process.argv.slice(2)) {
       }
       const res = applyBatchMemoryActions(actions, {
         ...common,
+        ...(flags.workspace ? { workspaceRoot: flags.workspace } : {}),
         actor: 'kb_audit',
         dryRun: Boolean(flags['dry-run'])
       });
@@ -277,6 +281,11 @@ export function runContextOpsCli(argv = process.argv.slice(2)) {
       stdout: '',
       stderr: `执行失败：${msg}\n${formatDoneLine('context-ops', { ok: false, exit: CLI_EXIT_CODES.ERROR, outcome: CLI_OUTCOMES.ERROR })}`
     };
+  } finally {
+    if (overrideHome) {
+      if (prevTiangongHome === undefined) delete process.env.TIANGONG_HOME;
+      else process.env.TIANGONG_HOME = prevTiangongHome;
+    }
   }
   return { exitCode: CLI_EXIT_CODES.ERROR, stdout: '', stderr: '' };
 }

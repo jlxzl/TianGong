@@ -2101,7 +2101,7 @@ export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now 
         // 旧版本已经同步且内容未变时只补来源证明，不制造修订和最近变更。
         const updated = db.prepare(`UPDATE project_memories SET content_hash=?
           WHERE id=? AND workspace_hash=? AND scope='project_shared' AND source_type='native'
-            AND title=? AND guidance=? AND category=? AND COALESCE(content_hash, '')=''`)
+            AND status='active' AND title=? AND guidance=? AND category=? AND COALESCE(content_hash, '')=''`)
           .run(n.contentHash, backfillHashFor, n.workspaceHash, n.title, n.guidance, n.category);
         if (updated.changes !== 1) return { ok: false, reason: 'source_changed', error: '共享记录已变化，稍后重新同步' };
         return { ok: true, id: backfillHashFor, hashOnly: true };
@@ -2111,6 +2111,80 @@ export function upsertProjectMemory(memory, { dataDir, skipIfLocked = true, now 
     return { skipped: false, ...outcome };
   } catch {
     return { skipped: false, id: null, created: false, updated: false };
+  }
+}
+
+/**
+ * 归档已被 .tiangong/memory.json 移除的仓库共享经验（受独占锁、共享提案锁与原件字节复验保护）
+ */
+export function archiveMissingRepoSharedMemories(wsHash, activeTitles, {
+  dataDir,
+  skipIfLocked = true,
+  now = Date.now(),
+  verifySource
+} = {}) {
+  try {
+    if (shouldSkipForExclusiveLock(dataDir, { skipIfLocked, now })) {
+      return { skipped: true, reason: 'exclusive_lock', archivedCount: 0, archivedIds: [] };
+    }
+    const normHash = String(wsHash || '').trim();
+    if (!normHash) {
+      return { skipped: false, ok: false, reason: 'missing_workspace_hash', archivedCount: 0, archivedIds: [] };
+    }
+    const keepSet = new Set(Array.isArray(activeTitles) ? activeTitles.map((t) => String(t || '')) : []);
+    const nowMs = normalizeNowMs(now);
+
+    const outcome = runWriteTransaction(dataDir, (db) => {
+      if (hasInboxFileIntent(db, 'memory_shared', normHash)) {
+        return { ok: false, reason: 'recovery_required', error: '正在核对共享提案，已暂停同步', archivedCount: 0, archivedIds: [] };
+      }
+      if (verifySource && !verifySource()) {
+        return { ok: false, reason: 'source_changed', error: '共享文件已经变化，下次同步时重新读取', archivedCount: 0, archivedIds: [] };
+      }
+      const rows = db.prepare(`
+        SELECT id, title, tier FROM project_memories
+        WHERE workspace_hash = ? AND scope = 'project_shared' AND source_type = 'native'
+          AND COALESCE(external_ref, '') = '' AND status = 'active'
+      `).all(normHash);
+      const archivedIds = [];
+      for (const row of rows) {
+        if (keepSet.has(String(row.title || ''))) continue;
+        // 保护硬档 T3/T4 绑定，避免同步静默拆除硬守卫
+        if (row.tier === 'T3' || row.tier === 'T4') continue;
+        const memId = Number(row.id);
+        const applied = applyMemoryPatchInTx(db, memId, {
+          status: 'archived',
+          tier: 'T0',
+          health: 'archived',
+          contentHash: ''
+        }, { now: nowMs });
+        if (!applied) continue;
+        replaceTriggersInTx(db, memId, [], nowMs);
+        const afterSnap = readMemorySnapshotInTx(db, memId) || applied.after;
+        const revisionId = insertMemoryRevisionInTx(db, {
+          memoryId: memId,
+          action: 'archive',
+          actor: 'repo_sync',
+          reason: '.tiangong/memory.json 已移除该共享条目，同步归档',
+          before: applied.before,
+          after: afterSnap,
+          evidence: { source: 'repo_memory_sync' },
+          now: nowMs
+        });
+        insertMemoryEventInTx(db, {
+          memoryId: memId,
+          eventType: 'archived',
+          workspaceHash: normHash,
+          channel: 'repo_memory_sync',
+          detail: { reason: '.tiangong/memory.json 已移除该共享条目', revisionId }
+        }, { now: nowMs });
+        archivedIds.push(memId);
+      }
+      return { ok: true, archivedCount: archivedIds.length, archivedIds };
+    });
+    return { skipped: false, ...outcome };
+  } catch (err) {
+    return { skipped: false, ok: false, error: err?.message || '归档移除条目失败', archivedCount: 0, archivedIds: [] };
   }
 }
 
@@ -2174,9 +2248,21 @@ export function upsertNormalizedMemoryInTx(db, n, replaceTriggers, nowMs) {
     pick(n.has.filePath, n.filePath, String(existing.file_path || '')),
     pick(n.has.contentHash, n.contentHash, String(existing.content_hash || '')),
     pick(n.has.externalRef, n.externalRef, String(existing.external_ref || '')),
-    pick(n.has.tier, n.tier, String(existing.tier || DEFAULT_MEMORY_TIER)),
+    pick(
+      n.has.tier,
+      n.tier,
+      existing.status === 'archived' && nextStatus === 'active' && String(existing.tier || '') === 'T0'
+        ? DEFAULT_MEMORY_TIER
+        : String(existing.tier || DEFAULT_MEMORY_TIER)
+    ),
     pick(n.has.pinned, n.pinned, Number(existing.pinned || 0)),
-    pick(n.has.health, n.health, String(existing.health || 'observing')),
+    pick(
+      n.has.health,
+      n.health,
+      existing.status === 'archived' && nextStatus === 'active' && String(existing.health || '') === 'archived'
+        ? 'observing'
+        : String(existing.health || 'observing')
+    ),
     n.confidence.has ? n.confidence.value : Number(existing.confidence ?? 0.5),
     n.reviewDueMs.has ? Math.trunc(n.reviewDueMs.value) : (existing.review_due_ms ?? null),
     pick(n.has.governance, n.governance, String(existing.governance || 'approved')),

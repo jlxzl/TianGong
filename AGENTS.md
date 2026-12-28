@@ -42,6 +42,7 @@
   - 单个文件可用 `npm run test:related -- test/core.test.mjs`。快速、关联与专项验证均会刷新 AG 产物。
 - **专项验证（T2）**用 `npm run test:t2`，集中执行离线回放与 v0.22.3 历史迁移回归专项。
 - **阶段验收与发版**：实质代码、构建脚本或依赖变更须先 `npm run build` 再 `npm test`。全量自动纳入所有 `test/*.test.mjs`（含全部 T2 专项），全新环境计时单独运行，两批均须通过；Windows 默认采用低抖动并发甜点（可通过 `TIANGONG_TEST_WORKERS` 覆写）。若同快照下近期已通过全量 `npm test`（零代码改动），或仅修改 `CHANGELOG.md` / `package.json` / `plugin.json` / `FALLBACK_VERSION` 等纯发版版本号元数据（依赖与业务零变动），发版时可直接复用该全量回执，仅补跑 `npm run build && npm run build:targets && npm run test:quick && npm run build:release` 及受影响版本一致性校验（如 `test/policy-drift.test.mjs`），不必机械重跑全量。所有入口均预载测试目录隔离脚本。
+- **实机入口验证**：修改实质业务代码、Hook、CLI 或 UI 适配并完成构建与单测后，开发阶段不执行 `npm run install:plugin` 覆盖本机运行目录，亦不得只停留在单测或临时次级脚手架；收尾前须直接调用仓库对应编译产物入口（如 `dist/hook-dispatch.mjs`、`dist/context-ops-cli.mjs`、`dist/verification-cli.mjs` 等），传入独立临时 `PLUGIN_DATA` 目录（需核对真实状态时只读访问本地数据目录）走通完整主链路后再清理临时目录；仅改文档或确无本机可运行入口时按降级验证规范披露风险。
 - **发版打包**：`npm run build:release`
 - **本地测试部署**：`npm run install:plugin`（仅限明确测试性质验证、且不涉及缓存敏感项差异时使用；正式更新统一走发版与天工正常更新渠道）
 - **实现约束**：

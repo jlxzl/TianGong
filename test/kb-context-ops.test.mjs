@@ -19,9 +19,13 @@ import {
   convertExternalMemory,
   dismissExternalMemory,
   downgradeMemoryTier,
+  forgetMemory,
+  forgetMemoryDirect,
   restoreExternalMemory,
   saveMemory,
   searchMemoryEntries,
+  updateMemory,
+  updateMemoryDirect,
   verifyMemoryEntry
 } from '../src/core/memory-service.mjs';
 import {
@@ -30,7 +34,9 @@ import {
   listProjectMemories,
   openEvolutionDb,
   rebuildMemoryIndex,
+  recordWorkspaceMeta,
   searchMemories,
+  upsertProjectMemory,
   withEvolutionWriteTransaction
 } from '../src/core/evolution-store.mjs';
 import { readScanMemories, triggersAt } from '../src/core/evolution-attribution.mjs';
@@ -1380,6 +1386,252 @@ describe('新/旧项目建档（init）、Git 水位线增量同步（sync）与
       writeFileSync(wmPath, JSON.stringify(oldWm, null, 2));
       const legacySync = runProjectSync(env.repoDir, { localOnly: true, dataDir: env.dataDir, tiangongHome: env.tiangongHome });
       assert.deepEqual(legacySync.drift.addedModuleDirs, [], '旧水位缺 moduleDirs 时不应误报存量模块新增');
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('apply-memory-actions 直接落盘全局修订与共享清理不产生收件箱提案，且硬档 T3 提前阻断死提案', () => {
+    const env = makeTempEnv();
+    try {
+      const ctx = { dataDir: env.dataDir, tiangongHome: env.tiangongHome, homeDir: env.homeDir };
+      const countPendingInbox = () => {
+        const db = openEvolutionDb({ dataDir: env.dataDir, readOnly: true });
+        if (!db) return 0;
+        try {
+          return Number(db.prepare("SELECT COUNT(*) AS cnt FROM evolution_inbox WHERE status = 'pending'").get().cnt || 0);
+        } finally {
+          db.close();
+        }
+      };
+
+      // 1. 准备全局软档异常记忆（not_holding）+ 全局硬档 T3 异常记忆 + 仓库共享记忆
+      const globalSoft = upsertProjectMemory({
+        scope: 'global',
+        sourceType: 'native',
+        memoryType: 'lesson',
+        tier: 'T2',
+        health: 'not_holding',
+        title: '全局软档异常规范',
+        guidance: '旧版冗长正文，含过宽触发器。',
+        why: '测试零提案直接修订',
+        howToApply: '执行命令前',
+        triggers: [
+          { kind: 'error_category', value: 'test_failure' },
+          { kind: 'error_category', value: 'module_not_found' }
+        ]
+      }, { dataDir: env.dataDir });
+      const globalHard = upsertProjectMemory({
+        scope: 'global',
+        sourceType: 'native',
+        memoryType: 'lesson',
+        tier: 'T3',
+        health: 'not_holding',
+        title: '全局硬档 T3 规范',
+        guidance: '绑定硬守卫不可直接覆盖正文。',
+        why: '硬档安全保护',
+        howToApply: '运行命令前'
+      }, { dataDir: env.dataDir });
+
+      mkdirSync(join(env.repoDir, '.tiangong'), { recursive: true });
+      const sharedFile = join(env.repoDir, '.tiangong', 'memory.json');
+      writeFileSync(sharedFile, JSON.stringify({
+        version: 1,
+        entries: [
+          { title: '待迁移共享经验', guidance: '后续将沉淀进 AGENTS.md', category: 'lesson' },
+          { title: '保留共享经验', guidance: '继续留在 memory.json', category: 'lesson' }
+        ]
+      }, null, 2));
+      const wsHash = workspaceHash(env.repoDir);
+      const sharedMem = upsertProjectMemory({
+        scope: 'project_shared',
+        workspaceHash: wsHash,
+        sourceType: 'native',
+        memoryType: 'lesson',
+        tier: 'T2',
+        title: '待迁移共享经验',
+        guidance: '后续将沉淀进 AGENTS.md'
+      }, { dataDir: env.dataDir });
+
+      // 2. 体检账单对硬档 T3 显式标注 isHardTier 与 review_hard_tier
+      const preAudit = auditMemoriesSixBuckets({
+        workspaceRoot: env.repoDir,
+        scope: 'all',
+        ...ctx
+      });
+      const hardItem = preAudit.buckets.A_anomaly.find((x) => x.id === globalHard.id);
+      assert.equal(Boolean(hardItem), true);
+      assert.equal(hardItem.isHardTier, true);
+      assert.equal(hardItem.suggestedAction, 'review_hard_tier');
+
+      // 3. 硬档 T3 在日常 MCP 与批处理通道均提前返回 CONFLICT，绝不制造死提案
+      assert.equal(updateMemory({ id: globalHard.id, body: '强行改写', reason: '测试硬档拦截' }, ctx).code, 'CONFLICT');
+      assert.equal(forgetMemory({ id: globalHard.id, reason: '测试硬档删除拦截' }, ctx).code, 'CONFLICT');
+      assert.equal(updateMemoryDirect({ id: globalHard.id, body: '强行改写', reason: '测试硬档拦截' }, ctx).code, 'CONFLICT');
+      assert.equal(forgetMemoryDirect({ id: globalHard.id, reason: '测试硬档删除拦截' }, ctx).code, 'CONFLICT');
+      assert.equal(countPendingInbox(), 0, '硬档拦截后收件箱不得产生死提案');
+
+      // dryRun 同样提前拦下硬档 T3 update/forget
+      const dryHard = applyBatchMemoryActions([
+        { id: globalHard.id, action: 'update', body: '改写', reason: '预览拦截' }
+      ], { ...ctx, dryRun: true });
+      assert.equal(dryHard.ok, false);
+      assert.equal(dryHard.results[0].code, 'CONFLICT');
+
+      // 4. 仓库共享经验仍在 .tiangong/memory.json 中时，forget 拒绝防止同步复活
+      const stillInFile = forgetMemoryDirect({
+        id: sharedMem.id,
+        workspaceRoot: env.repoDir,
+        reason: '未先删文件直接清库'
+      }, ctx);
+      assert.equal(stillInFile.ok, false);
+      assert.equal(stillInFile.code, 'SHARED_STILL_IN_FILE');
+      assert.equal(countPendingInbox(), 0);
+
+      // 从 .tiangong/memory.json 移除目标条目后再通过 CLI apply-memory-actions 一次性执行全局 update + 降档 + 共享 forget
+      writeFileSync(sharedFile, JSON.stringify({
+        version: 1,
+        entries: [{ title: '保留共享经验', guidance: '继续留在 memory.json', category: 'lesson' }]
+      }, null, 2));
+
+      const actFile = join(env.root, 'kb-direct-actions.json');
+      writeFileSync(actFile, JSON.stringify({
+        actions: [
+          {
+            id: globalSoft.id,
+            action: 'update',
+            toTier: 'T1',
+            body: '精炼后的全局正文。',
+            triggers: { errorCategories: ['module_not_found'] },
+            reason: '移除过宽 test_failure 并精炼正文'
+          },
+          {
+            id: sharedMem.id,
+            action: 'forget',
+            reason: '已沉淀进 AGENTS.md 并从 .tiangong/memory.json 移除'
+          }
+        ]
+      }));
+
+      const cliRes = runContextOpsCli([
+        'apply-memory-actions',
+        '--workspace', env.repoDir,
+        '--file', actFile,
+        '--data-dir', env.dataDir,
+        '--home', env.tiangongHome,
+        '--json'
+      ]);
+      assert.equal(cliRes.exitCode, 0);
+      const parsedCli = JSON.parse(cliRes.stdout);
+      assert.equal(parsedCli.ok, true);
+      assert.equal(parsedCli.succeeded, 2);
+
+      // 核心断言：零提案产生！
+      assert.equal(countPendingInbox(), 0, 'kb-audit 批复通道落盘全局修订与共享清理绝不能产生收件箱提案');
+
+      // 核验全局软档已直接生效：正文更新、触发器替换、健康状态复位 observing、档位降至 T1
+      const updatedGlobal = listProjectMemories({ dataDir: env.dataDir, ids: [globalSoft.id] })[0];
+      assert.equal(updatedGlobal.guidance, '精炼后的全局正文。');
+      assert.equal(updatedGlobal.tier, 'T1');
+      assert.equal(updatedGlobal.health, 'observing', '批复修订后异常健康态须自动复位为 observing');
+      assert.deepEqual(
+        updatedGlobal.triggers.filter((t) => t.kind === 'error_category').map((t) => t.value),
+        ['module_not_found']
+      );
+
+      // 核验仓库共享经验已直接清理
+      assert.equal(listProjectMemories({ dataDir: env.dataDir, ids: [sharedMem.id] }).length, 0);
+
+      // 5. 非假阳性自检：日常 MCP updateMemory 对软档全局记忆仍走提案箱，countPendingInbox 能真测出 +1
+      const probeGlobal = upsertProjectMemory({
+        scope: 'global',
+        sourceType: 'native',
+        memoryType: 'lesson',
+        tier: 'T1',
+        title: '日常提案探针记忆',
+        guidance: '旧版正文',
+        why: '验证收件箱计数探针',
+        howToApply: '测试'
+      }, { dataDir: env.dataDir });
+      const probeProp = updateMemory({ id: probeGlobal.id, body: '经日常 MCP 提交的修订', reason: '验证日常通道仍走提案' }, ctx);
+      assert.equal(probeProp.ok, true);
+      assert.equal(probeProp.governance, 'inbox');
+      assert.equal(countPendingInbox(), 1, 'countPendingInbox 必须真正读取到 env.dataDir 库中新增的待批提案');
+
+      // 6. 跨仓库 --workspace 错配与坏共享文件/无工作区均 Fail-Closed，严禁绕过 SHARED_STILL_IN_FILE
+      const repoB = join(env.root, 'repo-b');
+      mkdirSync(join(repoB, '.tiangong'), { recursive: true });
+      const repoBSharedFile = join(repoB, '.tiangong', 'memory.json');
+      writeFileSync(repoBSharedFile, JSON.stringify({
+        version: 1,
+        entries: [{ title: 'RepoB 现役共享经验', guidance: '仍在 RepoB 文件中', category: 'lesson' }]
+      }, null, 2));
+      const wsHashB = workspaceHash(repoB);
+      recordWorkspaceMeta(wsHashB, { workspaceRoot: repoB, dataDir: env.dataDir });
+      const sharedB = upsertProjectMemory({
+        scope: 'project_shared',
+        workspaceHash: wsHashB,
+        sourceType: 'native',
+        memoryType: 'lesson',
+        tier: 'T2',
+        title: 'RepoB 现役共享经验',
+        guidance: '仍在 RepoB 文件中'
+      }, { dataDir: env.dataDir });
+
+      // 传入 RepoA 作为 ctx.workspaceRoot 时必须回退核查 RepoB，不可因 RepoA 文件无此条目而放行
+      const crossRepoForget = forgetMemoryDirect({
+        id: sharedB.id,
+        reason: '跨仓误传 RepoA'
+      }, { ...ctx, workspaceRoot: env.repoDir });
+      assert.equal(crossRepoForget.ok, false);
+      assert.equal(crossRepoForget.code, 'SHARED_STILL_IN_FILE');
+
+      // 显式在单条 action 传错 workspaceRoot 返回 WORKSPACE_MISMATCH
+      const explicitMismatch = forgetMemoryDirect({
+        id: sharedB.id,
+        workspaceRoot: env.repoDir,
+        reason: '显式传错工作区'
+      }, ctx);
+      assert.equal(explicitMismatch.ok, false);
+      assert.equal(explicitMismatch.code, 'WORKSPACE_MISMATCH');
+
+      // RepoB 的 .tiangong/memory.json 损坏（带 BOM）时必须 Fail-Closed 拒删
+      writeFileSync(repoBSharedFile, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from('{"version":1,"entries":[]}')]));
+      const badFileForget = forgetMemoryDirect({ id: sharedB.id, reason: '坏文件测试' }, ctx);
+      assert.equal(badFileForget.ok, false);
+      assert.equal(badFileForget.code, 'SHARED_FILE_INVALID');
+
+      // 无法定位所属工作区根时必须 Fail-Closed 拒删
+      const orphanShared = upsertProjectMemory({
+        scope: 'project_shared',
+        workspaceHash: 'deadbeef12345678',
+        sourceType: 'native',
+        memoryType: 'lesson',
+        tier: 'T1',
+        title: '无工作区元数据共享经验',
+        guidance: '测试无根拒删'
+      }, { dataDir: env.dataDir });
+      const noRootForget = forgetMemoryDirect({ id: orphanShared.id, reason: '无工作区测试' }, ctx);
+      assert.equal(noRootForget.ok, false);
+      assert.equal(noRootForget.code, 'WORKSPACE_UNRESOLVED');
+
+      // 7. 已归档记忆（status='archived' 但旧 health='not_holding'）不得被 updateMemoryDirect 误复位 health
+      const archivedNotHolding = upsertProjectMemory({
+        scope: 'project_private',
+        workspaceHash: wsHash,
+        sourceType: 'native',
+        memoryType: 'lesson',
+        tier: 'T0',
+        status: 'archived',
+        health: 'not_holding',
+        title: '历史已归档带旧健康态记忆',
+        guidance: '旧正文',
+        why: '测试归档不误复位',
+        howToApply: '测试'
+      }, { dataDir: env.dataDir });
+      const updArch = updateMemoryDirect({ id: archivedNotHolding.id, body: '修订归档正文', reason: '测归档边界' }, ctx);
+      assert.equal(updArch.ok, true);
+      assert.equal(listProjectMemories({ dataDir: env.dataDir, ids: [archivedNotHolding.id] })[0].health, 'not_holding');
     } finally {
       env.cleanup();
     }

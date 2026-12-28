@@ -22,9 +22,11 @@ import { dirname, join, resolve } from 'node:path';
 import {
   acquireExclusiveLock,
   listProjectMemories,
+  openEvolutionDb,
   readMemoryIndex,
   releaseExclusiveLock
 } from '../src/core/evolution-store.mjs';
+import { rollbackMemoryRevision } from '../src/core/memory-service.mjs';
 import {
   MAX_REPO_MEMORY_FILE_BYTES,
   computeRepoMemoryContentHash,
@@ -321,4 +323,130 @@ test('syncRepoSharedMemories 与 evolution-store 默认联动及真实独占锁�
   assert.equal(stored[0].scope, 'project_shared');
   const idx = readMemoryIndex(okRes.workspaceHash, { dataDir });
   assert.equal(idx.entries.length, 1);
+});
+
+test('syncRepoSharedMemories 双向同步：替换被删旧触发器、归档被移除条目及重加后重新激活', async () => {
+  const base = makeTempDir('tg-sync-bidir-');
+  const dataDir = join(base, 'plugin-data');
+  const ws = join(base, 'bidir-ws');
+  mkdirSync(join(ws, '.tiangong'), { recursive: true });
+  const memFile = join(ws, '.tiangong', 'memory.json');
+
+  // 1) 初始两条共享经验，其中一条带旧路径触发器
+  writeFileSync(memFile, JSON.stringify({
+    version: 1,
+    entries: [
+      {
+        title: '条目甲',
+        guidance: '初始正文甲',
+        category: 'testing',
+        triggers: [
+          { kind: 'path', value: 'test/old-removed.test.mjs' },
+          { kind: 'keyword', value: 'old_kw' },
+          { kind: 'keyword', value: 'keep_kw' }
+        ]
+      },
+      {
+        title: '条目乙',
+        guidance: '将被移除的条目乙',
+        category: 'lesson',
+        triggers: [{ kind: 'keyword', value: 'drop_me' }]
+      }
+    ]
+  }), 'utf8');
+
+  const r1 = await syncRepoSharedMemories(ws, { dataDir, now: 1700000100000 });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.upsertedCount, 2);
+  assert.equal(r1.removedCount, 0);
+
+  // 2) 编辑条目甲去掉旧 path 与 old_kw，同时从文件删除条目乙
+  writeFileSync(memFile, JSON.stringify({
+    version: 1,
+    entries: [
+      {
+        title: '条目甲',
+        guidance: '更新后正文甲',
+        category: 'testing',
+        triggers: [{ kind: 'keyword', value: 'keep_kw' }]
+      }
+    ]
+  }), 'utf8');
+
+  const r2 = await syncRepoSharedMemories(ws, { dataDir, now: 1700000200000 });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.upsertedCount, 1);
+  assert.equal(r2.removedCount, 1);
+
+  const allAfterRemove = listProjectMemories({ dataDir, workspaceHash: r1.workspaceHash });
+  const rowA = allAfterRemove.find((m) => m.title === '条目甲');
+  const rowB = allAfterRemove.find((m) => m.title === '条目乙');
+  assert.equal(rowA.status, 'active');
+  assert.deepEqual(
+    rowA.triggers.map((t) => `${t.kind}:${t.value}`),
+    ['keyword:keep_kw'],
+    '旧 path 与关键词触发器须随 .tiangong/memory.json 同步全量替换清理'
+  );
+  assert.equal(rowB.status, 'archived', '从 .tiangong/memory.json 移除的条目须自动归档');
+  assert.equal(rowB.triggers.length, 0, '归档的共享条目须清空残留触发器');
+
+  // 修订快照 after_json.triggers 须与库状态一致（[]），确保面板可正常撤销该归档
+  const dbCheck = openEvolutionDb({ dataDir, readOnly: true });
+  let archRev;
+  try {
+    archRev = dbCheck.prepare('SELECT id, after_json FROM memory_revisions WHERE memory_id = ? AND action = ? ORDER BY id DESC LIMIT 1')
+      .get(rowB.id, 'archive');
+  } finally {
+    dbCheck.close();
+  }
+  assert.ok(archRev);
+  assert.deepEqual(JSON.parse(archRev.after_json).triggers, [], '归档修订快照 after_json.triggers 须为 []');
+  const rb = rollbackMemoryRevision(archRev.id, { dataDir, reason: '验证归档快照可回滚' });
+  assert.equal(rb.ok, true, `归档共享条目应可撤销，实际返回：${JSON.stringify(rb)}`);
+  assert.equal(listProjectMemories({ dataDir, ids: [rowB.id] })[0].status, 'active');
+
+  const idxAfterRemove = readMemoryIndex(r1.workspaceHash, { dataDir });
+  assert.equal(idxAfterRemove.entries.length, 2, '撤销归档后索引应恢复两条');
+
+  // 3) 清空 entries: [] 首次重建索引失败时不得推进水位；重试时即使 removedCount=0 仍须补跑索引重建
+  writeFileSync(memFile, JSON.stringify({ version: 1, entries: [] }), 'utf8');
+  let failOnce = true;
+  let retryRebuilds = 0;
+  const r3Fail = await syncRepoSharedMemories(ws, {
+    dataDir,
+    now: 1700000300000,
+    rebuildIndex: () => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('simulated rebuild error on empty entries');
+      }
+    }
+  });
+  assert.equal(r3Fail.removedCount, 2);
+  assert.ok(r3Fail.errors.some((e) => e.includes('重建记忆索引失败')));
+
+  const r3Retry = await syncRepoSharedMemories(ws, {
+    dataDir,
+    now: 1700000305000,
+    rebuildIndex: (wsHashArg, opts) => {
+      retryRebuilds += 1;
+      // 使用真实索引重建同步刷新
+      return import('../src/core/evolution-store.mjs').then((m) => m.rebuildMemoryIndex(wsHashArg, opts));
+    }
+  });
+  assert.equal(r3Retry.ok, true);
+  assert.equal(r3Retry.removedCount, 0);
+  assert.equal(retryRebuilds, 1, '重建失败后重试必须补跑一次 rebuildIndex');
+  assert.equal(readMemoryIndex(r1.workspaceHash, { dataDir }).entries.length, 0);
+
+  writeFileSync(memFile, JSON.stringify({
+    version: 1,
+    entries: [{ title: '条目乙', guidance: '重新启用条目乙', category: 'lesson' }]
+  }), 'utf8');
+  const r4 = await syncRepoSharedMemories(ws, { dataDir, now: 1700000400000 });
+  assert.equal(r4.ok, true);
+  assert.equal(r4.upsertedCount, 1);
+  const reactivatedB = listProjectMemories({ dataDir, workspaceHash: r1.workspaceHash }).find((m) => m.title === '条目乙');
+  assert.equal(reactivatedB.status, 'active');
+  assert.equal(reactivatedB.health, 'observing');
 });

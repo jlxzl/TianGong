@@ -47,9 +47,11 @@ description: 天工知识资产瘦身、记忆与文档体检清理技能（/kb-
 2. **碎片合并 / 沉淀文档 / 修订降档**：`topicClusters` 中建议合并或写入项目文档的碎片簇、过时细节修订、高频误送的 `T2` 降为 `T1`/`T0`、长期高价值外部记忆 `convert` 转为天工原生；
 3. **保留续期 / 待拍板**：仅对确认仍在活跃维护且确有价值的条目建议 `verify` 续期 60–90 天，以及存在口径分歧需用户拍板的条目。
 
-## 4. 批复后批量事务落盘
+## 4. 批复后批量事务落盘（零提案铁律）
 
-待用户明确批复（如指定退役项目、合并簇或批准清单），将批准动作写成 UTF-8 无 BOM 临时 JSON 文件：
+**零提案落盘铁律**：用户已在 `/kb-audit` 审阅并批复后的全部记忆处置（包括**全局记忆的正文/触发器修订 `update`**、以及**已从 `.tiangong/memory.json` 移除的共享记录清理 `forget`**），必须全部写入临时 JSON 文件经 `apply-memory-actions` 直接事务落盘（全程写入可追溯可撤销的 `memory_revisions` 账本）。**严禁在 `/kb-audit` 落盘阶段回退调用 MCP `memory_update` / `memory_forget`**（二者面向日常未确认会话，会对全局与仓库共享记忆二次生成演进收件箱提案）。硬档 `T3`/`T4` 记忆绑定活跃守卫或常驻规则，不可经 `update`/`forget` 直接覆写正文，须提示用户先在面板降级或撤销硬约束后再调整。
+
+待用户明确批复（如指定退役项目、合并簇或批准清单），将批准动作写成 UTF-8 无 BOM 临时 JSON 文件（支持 `dismiss` / `restore` / `downgrade` / `archive` / `verify` / `convert` / `update` / `forget`）：
 
 ```json
 {
@@ -57,15 +59,17 @@ description: 天工知识资产瘦身、记忆与文档体检清理技能（/kb-
     { "id": 65, "action": "dismiss", "reason": "外部源文件已删除，天工侧退役静音" },
     { "id": 50, "action": "downgrade", "toTier": "T1", "reason": "高频误送，降至 T1 按需取阅" },
     { "id": 185, "action": "archive", "reason": "长期零使用，归档清理" },
+    { "id": 26, "action": "update", "toTier": "T1", "body": "修订后的精炼正文", "triggers": { "errorCategories": ["module_not_found"] }, "reason": "移除宽泛触发词并精炼正文" },
+    { "id": 28, "action": "forget", "reason": "已沉淀入仓库文档并从 .tiangong/memory.json 移除" },
     { "id": 204, "action": "verify", "reviewDueDays": 90, "reason": "确认仍活跃有效" }
   ]
 }
 ```
 
-先预览或直接事务落盘（全程写入可追溯修订账本，外部 `dismiss` 绝不改动原始外部文件且支持 `restore` 恢复；仓库共享 `.tiangong/memory.json` 须直接修订该文件后同步）：
+先预览或直接事务落盘（全程写入可追溯修订账本且绝不产生提案；外部 `dismiss` 绝不改动原始外部文件且支持 `restore` 恢复；清理仓库共享记忆前须先从 `.tiangong/memory.json` 移除对应条目，再附 `--workspace "<WORKSPACE>"` 执行 `forget` 同步清理库记录）：
 
 ```bash
-node "<PLUGIN_ROOT>/dist/context-ops-cli.mjs" apply-memory-actions --file "<ACTIONS_JSON>" --text
+node "<PLUGIN_ROOT>/dist/context-ops-cli.mjs" apply-memory-actions --workspace "<WORKSPACE>" --file "<ACTIONS_JSON>" --text
 ```
 
 落盘完成后重跑对应范围的 `audit --text`，向用户汇报**真实活跃条数变化**（而不仅是告警数变化）。

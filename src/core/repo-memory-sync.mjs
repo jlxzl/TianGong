@@ -221,7 +221,7 @@ function sameVisibleFields(row, incoming) {
  */
 export async function syncRepoSharedMemories(
   workspaceRoot,
-  { dataDir, upsertMemory, rebuildIndex, listMemories, stackTags = [], now = Date.now(), skipIfLocked = true } = {}
+  { dataDir, upsertMemory, archiveMissing, rebuildIndex, listMemories, stackTags = [], now = Date.now(), skipIfLocked = true } = {}
 ) {
   const result = {
     ok: true,
@@ -229,6 +229,7 @@ export async function syncRepoSharedMemories(
     scannedFiles: 0,
     changedFiles: 0,
     upsertedCount: 0,
+    removedCount: 0,
     skippedLocked: false,
     errors: []
   };
@@ -287,6 +288,8 @@ export async function syncRepoSharedMemories(
   const allMemories = parsed.entries.map((entry) => ({
     workspaceHash: wsHash,
     ...entry,
+    status: 'active',
+    replaceTriggers: true,
     governance: 'approved',
     sourceEvidence: { sourceFile: REPO_REL.memory, bridge: 'repo_memory_json' }
   }));
@@ -298,8 +301,8 @@ export async function syncRepoSharedMemories(
       result.errors.push(`写入同步状态失败：${err?.message || String(err)}`);
     }
   };
-  if (allMemories.length === 0) {
-    if (prevState?.verifyIndex && stateRecord) writeState();
+  if (prevState && !prevState.verifyIndex && prevState.hash === fileHash) {
+    if (stateRecord) writeState();
     return result;
   }
   let memories = allMemories;
@@ -313,7 +316,7 @@ export async function syncRepoSharedMemories(
     }
     memories = allMemories.filter((m) => {
       const row = indexed.get(m.title);
-      if (!row || !sameVisibleFields(row, m)) return true;
+      if (!row || row.status !== 'active' || !sameVisibleFields(row, m)) return true;
       if (row.contentHash === m.contentHash) return false;
       if (!row.contentHash && row.id && !m.triggers?.length && !row.triggers?.length &&
           !m.pathGlobs.length && !m.errorSignatures.length && !m.keywords.length && !m.codeAnchors.length) {
@@ -321,22 +324,18 @@ export async function syncRepoSharedMemories(
       }
       return true;
     });
-    if (memories.length === 0) {
-      if (stateRecord) writeState();
-      return result;
-    }
-  } else if (prevState && prevState.hash === fileHash) {
-    if (stateRecord) writeState();
-    return result;
   }
 
-  let resolvedUpsert = typeof upsertMemory === 'function' ? upsertMemory : null;
+  const hasCustomUpsert = typeof upsertMemory === 'function';
+  let resolvedUpsert = hasCustomUpsert ? upsertMemory : null;
+  let resolvedArchiveMissing = typeof archiveMissing === 'function' ? archiveMissing : null;
   let resolvedRebuild = typeof rebuildIndex === 'function' ? rebuildIndex : null;
-  if (!resolvedUpsert || (!resolvedRebuild && typeof upsertMemory !== 'function')) {
+  if (!resolvedUpsert || (!resolvedArchiveMissing && !hasCustomUpsert) || (!resolvedRebuild && !hasCustomUpsert)) {
     try {
       const store = await import('./evolution-store.mjs');
       if (!resolvedUpsert) resolvedUpsert = store.upsertProjectMemory;
-      if (!resolvedRebuild && typeof upsertMemory !== 'function') resolvedRebuild = store.rebuildMemoryIndex;
+      if (!resolvedArchiveMissing && !hasCustomUpsert) resolvedArchiveMissing = store.archiveMissingRepoSharedMemories;
+      if (!resolvedRebuild && !hasCustomUpsert) resolvedRebuild = store.rebuildMemoryIndex;
     } catch (err) {
       result.errors.push(`加载 evolution-store 失败：${err?.message || String(err)}`);
       return result;
@@ -367,10 +366,33 @@ export async function syncRepoSharedMemories(
       result.errors.push(`写入记忆异常 (${mem.title})：${err?.message || String(err)}`);
     }
   }
-  if (result.upsertedCount > 0) result.changedFiles = 1;
+
+  // 双向同步：归档已被 .tiangong/memory.json 移除的共享经验条目
+  if (allSucceeded && !result.skippedLocked && typeof resolvedArchiveMissing === 'function') {
+    try {
+      const activeTitles = allMemories.map((m) => m.title);
+      const archRes = await resolvedArchiveMissing(wsHash, activeTitles, { dataDir, skipIfLocked, now, verifySource });
+      if (archRes && archRes.skipped === true) {
+        result.skippedLocked = true;
+        allSucceeded = false;
+      } else if (archRes && archRes.ok === false) {
+        allSucceeded = false;
+        result.errors.push(archRes.error || '归档已移除共享经验失败');
+      } else if (Number(archRes?.archivedCount || 0) > 0) {
+        result.removedCount += Number(archRes.archivedCount);
+      }
+    } catch (err) {
+      allSucceeded = false;
+      result.errors.push(`归档已移除共享经验异常：${err?.message || String(err)}`);
+    }
+  }
+
+  if (result.upsertedCount > 0 || result.removedCount > 0) result.changedFiles = 1;
 
   let rebuildFailed = false;
-  if (result.upsertedCount > 0 && !result.skippedLocked && typeof resolvedRebuild === 'function') {
+  const needsRebuild = result.upsertedCount > 0 || result.removedCount > 0 ||
+    (Boolean(prevState) && prevState.hash !== fileHash);
+  if (needsRebuild && !result.skippedLocked && typeof resolvedRebuild === 'function') {
     try {
       await resolvedRebuild(wsHash, { dataDir, stackTags, now });
     } catch (err) {

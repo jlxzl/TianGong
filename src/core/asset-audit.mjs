@@ -642,6 +642,7 @@ export function auditMemoriesSixBuckets({
       let suggestedAction = 'keep';
 
       const isExt = item.sourceType === 'external';
+      const isHardTier = item.tier === 'T3' || item.tier === 'T4';
       const misCount = item.stats.lastAdjustedMs > 0 ? item.stats.misdeliveredSinceAdjust : item.stats.misdelivered;
       const misDenom = item.stats.lastAdjustedMs > 0 ? item.stats.attributableDeliveredSinceAdjust : item.stats.attributableDelivered;
       const misRate = misDenom > 0 ? misCount / misDenom : 0;
@@ -654,7 +655,12 @@ export function auditMemoriesSixBuckets({
       } else if (['conflicted', 'not_holding', 'over_delivered', 'outdated'].includes(item.health)) {
         bucket = 'A_anomaly';
         reasons.push(`健康状态异常：${item.health}`);
-        suggestedAction = item.health === 'over_delivered' ? 'downgrade' : 'review';
+        if (isHardTier) {
+          reasons.push(`硬档 ${item.tier} 绑定守卫/常驻规则，不可直接修订正文，需先在面板降级或撤销硬约束`);
+          suggestedAction = 'review_hard_tier';
+        } else {
+          suggestedAction = item.health === 'over_delivered' ? 'downgrade' : 'review';
+        }
       } else if (isExt && item.externalState === 'active' && misCount >= 3 && misRate >= 0.2) {
         bucket = 'A_anomaly';
         reasons.push(`外部记忆高频误送（可归因送达 ${misDenom} 次、误送 ${misCount} 次，误送率 ${(misRate * 100).toFixed(0)}%）`);
@@ -739,6 +745,7 @@ export function auditMemoriesSixBuckets({
           externalState: item.externalState,
           memoryType: item.memoryType,
           tier: item.tier,
+          isHardTier,
           health: item.health,
           reasons,
           suggestedAction,
