@@ -27,7 +27,7 @@ import {
   unsafeMemoryPath,
   updateTiangongConfig
 } from './tiangong-home.mjs';
-import { getRepoTiangongPath } from './repo-tiangong.mjs';
+import { getRepoTiangongPath, REPO_REL } from './repo-tiangong.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from './workspace-key.mjs';
 
 export const PERSONAL_DOCS_INDEX_VERSION = 2;
@@ -53,7 +53,9 @@ export const DEFAULT_PROJECT_DOC_EXCLUDES = Object.freeze([
   'out/**',
   'release/**',
   'coverage/**',
-  'vendor/**'
+  'vendor/**',
+  '**/_template.md',
+  '**/template.md'
 ]);
 
 const IGNORED_FILENAMES = new Set(['readme.md', 'index.md', 'core-rules.md']);
@@ -1913,4 +1915,140 @@ export function renderProjectDocsSummaryLine(entries, {
   }
 
   return lines.join('\n');
+}
+
+const MAX_PROJECT_MAP_ANCHOR_BYTES = 32 * 1024;
+const PROJECT_MAP_SEMANTIC_START_MARK = '<!-- tg:semantic-start -->';
+const PROJECT_MAP_SEMANTIC_END_MARK = '<!-- tg:semantic-end -->';
+
+function extractProjectMapSummary(rawText) {
+  const src = String(rawText || '').replace(/^\uFEFF/, '');
+  if (!src.trim()) return { summary: '', hasUnfilledPlaceholder: false };
+  const sIdx = src.indexOf(PROJECT_MAP_SEMANTIC_START_MARK);
+  const eIdx = src.indexOf(PROJECT_MAP_SEMANTIC_END_MARK);
+  const body = (sIdx >= 0 && eIdx > sIdx)
+    ? src.slice(sIdx + PROJECT_MAP_SEMANTIC_START_MARK.length, eIdx)
+    : src;
+  const hasUnfilledPlaceholder = /（待补充/.test(body);
+  let summary = '';
+  for (const rawLine of body.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('<!--') || trimmed.startsWith('|')) continue;
+    if (/（待补充/.test(trimmed)) continue;
+    const cleaned = trimmed
+      .replace(/^[-*+]\s+/, '')
+      .replace(/^\*\*[^*]{1,24}\*\*\s*[：:]\s*/, '')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (cleaned.length >= 6) {
+      summary = cleaned;
+      break;
+    }
+  }
+  return { summary, hasUnfilledPlaceholder };
+}
+
+/**
+ * 轻量只读加载当前工作区 L1 项目宏观地图锚点（零 SQLite、零 Git 子进程、全链路 Fail-Open）
+ * 同时支持共享地图（.tiangong/project-map.md）与本机私有地图（~/.tiangong/state/projects/<wsHash>/project-map.md）
+ */
+export function loadProjectMapAnchor(workspaceRoot, opts = {}) {
+  try {
+    const rawRoot = String(workspaceRoot || '').trim();
+    if (!rawRoot) return null;
+    const normRoot = normalizeWorkspaceRoot(rawRoot, { collapseWorktree: true, requireExists: true });
+    if (!normRoot) return null;
+    const realRoot = safeProjectRealpath(normRoot);
+    if (!realRoot) return null;
+    const wsHash = String(opts.wsHash || '').trim() || computeWorkspaceHash(normRoot);
+    const stateDir = getProjectStateDir(wsHash, opts);
+
+    let hasLocalOnlyFlag = false;
+    let localOnlyHint = false;
+    let lastSyncedCommit = '';
+    const wmPath = join(stateDir, 'project-sync.json');
+    const wmRaw = readFileSyncWithRetry(wmPath, { maxRetries: 0 });
+    if (wmRaw) {
+      try {
+        const wm = JSON.parse(wmRaw.replace(/^\uFEFF/, ''));
+        if (wm && typeof wm === 'object') {
+          if (typeof wm.localOnly === 'boolean') {
+            hasLocalOnlyFlag = true;
+            localOnlyHint = wm.localOnly;
+          }
+          lastSyncedCommit = typeof wm.lastSyncedCommit === 'string' ? wm.lastSyncedCommit.trim() : '';
+        }
+      } catch { /* ignore */ }
+    }
+
+    const sharedPath = getRepoTiangongPath(normRoot, 'projectMap');
+    const privatePath = join(stateDir, 'project-map.md');
+    const rawLogicalSharedPath = resolve(rawRoot, REPO_REL.projectMap);
+    // 若 project-sync.json 已明确声明 localOnly，则仅查对应作用域，避免新模式尚未填实时静默回退旧模式并错配 lastSyncedCommit
+    const candidates = hasLocalOnlyFlag
+      ? (localOnlyHint
+        ? [{ origin: 'private', path: privatePath, displayPath: normalizeSlashes(privatePath) }]
+        : [{ origin: 'shared', path: sharedPath, displayPath: REPO_REL.projectMap }])
+      : [
+        { origin: 'shared', path: sharedPath, displayPath: REPO_REL.projectMap },
+        { origin: 'private', path: privatePath, displayPath: normalizeSlashes(privatePath) }
+      ];
+
+    for (const cand of candidates) {
+      if (!cand.path) continue;
+      const st = lstatSync(cand.path, { throwIfNoEntry: false });
+      if (!st || !st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || st.size <= 0 || st.size > MAX_PROJECT_MAP_ANCHOR_BYTES) continue;
+      const realCand = safeProjectRealpath(cand.path);
+      if (!realCand) continue;
+      if (cand.origin === 'shared' && !isInsideProjectRoot(realRoot, realCand)) continue;
+      if (cand.origin === 'private' && unsafeMemoryPath(realCand)) continue;
+      // 复用与 L2 同等级的 readRuleFile（含 O_NOFOLLOW、fstat 一致性与严格 UTF-8 解码）
+      const read = readRuleFile(realCand, MAX_PROJECT_MAP_ANCHOR_BYTES);
+      if (!read.exists || read.text === null) continue;
+      const rawText = read.text;
+      const { summary, hasUnfilledPlaceholder } = extractProjectMapSummary(rawText);
+      // 尚未填实语义区的纯空壳地图不送达，避免污染开局上下文
+      if (hasUnfilledPlaceholder && !summary) continue;
+      const safeSummary = summary
+        ? redactCredentialText(summary).slice(0, 110)
+        : '';
+      const matchPaths = [realCand];
+      if (cand.origin === 'shared' && rawLogicalSharedPath && rawLogicalSharedPath !== realCand) {
+        matchPaths.push(rawLogicalSharedPath);
+      }
+      return {
+        filePath: realCand,
+        matchPaths,
+        displayPath: cand.displayPath,
+        origin: cand.origin,
+        summary: safeSummary,
+        lastSyncedCommit: lastSyncedCommit.slice(0, 8),
+        semanticPending: hasUnfilledPlaceholder
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 渲染开局 L1 项目地图极薄索引行（1 行按需 read_file 指针；已常驻进 AGENTS.md 时自动去重跳过）
+ */
+export function renderProjectMapAnchorLine(anchor, { residentPaths = null } = {}) {
+  if (!anchor || !anchor.filePath) return '';
+  if (residentPaths) {
+    const checkList = Array.isArray(anchor.matchPaths) && anchor.matchPaths.length > 0
+      ? anchor.matchPaths
+      : [anchor.filePath];
+    if (checkList.some((p) => p && residentPaths.has(residentPathKey(p)))) return '';
+  }
+  const originTag = anchor.origin === 'private' ? '（本机私有）' : '';
+  const commitTag = anchor.lastSyncedCommit ? `，基线 ${anchor.lastSyncedCommit}` : '';
+  if (anchor.summary) {
+    return `【天工项目地图 L1】${anchor.summary}｜架构骨架与模块边界按需 read_file：${anchor.displayPath}${originTag}${commitTag}`;
+  }
+  return `【天工项目地图 L1】已建档（按需 read_file：${anchor.displayPath}${originTag}${commitTag}）`;
 }

@@ -490,7 +490,7 @@ const ROLE_DEFS: RoleDef[] = [
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.2.4';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.2.5';
 
 const ACTION_LABELS: Record<string, string> = {
   deny: '拦截',

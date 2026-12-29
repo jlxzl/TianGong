@@ -20,8 +20,10 @@ import { discoverProjectDocFiles, loadPersonalDocsIndex } from './personal-docs.
 import { auditPersonalRules } from './personal-rules-audit.mjs';
 import { redactCredentialsDeep, redactCredentialText } from './privacy-redact.mjs';
 import {
+  TEMPLATE_DOC_BASENAMES,
   findBrokenRepoPaths,
   inspectProjectStructure,
+  readPolicyDeadLinkIgnore,
   readProjectSyncWatermark,
   runProjectSync
 } from './project-context-ops.mjs';
@@ -1004,8 +1006,9 @@ export function auditMemoriesSixBuckets({
     const zombieCutoffMs = nowMs - zombieDays * DAY_MS;
     empty.totalInspected = activeItems.length;
 
-    // 跨项目 B 桶根目录缓存：--scope all 下按每条记忆所属真实项目目录核验路径锚点，避免漏检其他项目
+    // 跨项目 B 桶根目录与 deadLinkIgnore 缓存：--scope all 下按每条记忆所属真实项目目录核验路径锚点，避免漏检与重复读盘
     const resolvedWsByHash = new Map();
+    const deadLinkIgnoreByRoot = new Map();
     if (wsCtx) resolvedWsByHash.set(wsCtx.wsHash, wsCtx.normRoot);
     const resolveTargetRootForItem = (wsHash) => {
       if (!wsHash) return wsCtx ? wsCtx.normRoot : '';
@@ -1051,7 +1054,12 @@ export function auditMemoriesSixBuckets({
       // B 桶：路径锚点失效（跨项目按各自所属真实根目录核验，全局记忆按当前工作区核验，越界 path 触发器安全跳过）
       const targetRoot = resolveTargetRootForItem(item.workspaceHash);
       if (bucket === 'F_healthy' && targetRoot) {
-        const broken = findBrokenRepoPaths(targetRoot, item.fullText);
+        if (!deadLinkIgnoreByRoot.has(targetRoot)) {
+          deadLinkIgnoreByRoot.set(targetRoot, readPolicyDeadLinkIgnore(targetRoot));
+        }
+        const broken = findBrokenRepoPaths(targetRoot, item.fullText, {
+          ignorePatterns: deadLinkIgnoreByRoot.get(targetRoot)
+        });
         for (const pt of item.pathTriggers) {
           if (!pt.includes('*') && !pt.includes('?') && pt.includes('/') && isValidAuditTriggerPath(pt)) {
             const abs = resolve(targetRoot, pt);
@@ -1171,6 +1179,7 @@ function collectMarkdownUnderDir(dirPath, rootDir, out, depth = 0) {
     if (ent.isDirectory()) {
       collectMarkdownUnderDir(abs, rootDir, out, depth + 1);
     } else if (ent.isFile() && extname(ent.name).toLowerCase() === '.md') {
+      if (TEMPLATE_DOC_BASENAMES.has(ent.name.toLowerCase())) continue;
       const st = statSync(abs);
       if (st.size <= 0 || st.size > 512 * 1024) continue;
       out.push({ abs, rel: normalizeSlashes(relative(rootDir, abs)), size: st.size, mtimeMs: Math.round(st.mtimeMs) });
@@ -1203,6 +1212,7 @@ export function auditProjectDocsAndRules(workspaceRoot, opts = {}) {
       }
     } catch { /* ignore */ }
   }
+  const deadLinkIgnore = readPolicyDeadLinkIgnore(ctx.normRoot);
   const projectRules = [];
   for (const rel of ruleCandidates) {
     const abs = join(ctx.normRoot, rel);
@@ -1210,7 +1220,7 @@ export function auditProjectDocsAndRules(workspaceRoot, opts = {}) {
     if (!st || !st.isFile() || st.isSymbolicLink()) continue;
     const text = readFileSync(abs, 'utf8');
     const lines = text.split(/\r?\n/).length;
-    const brokenPaths = findBrokenRepoPaths(ctx.normRoot, text);
+    const brokenPaths = findBrokenRepoPaths(ctx.normRoot, text, { ignorePatterns: deadLinkIgnore });
     const status = st.size >= PROJECT_RULE_CRITICAL_BYTES ? 'critical' : (st.size >= PROJECT_RULE_WARN_BYTES ? 'warn' : 'healthy');
     projectRules.push({ rel, bytes: st.size, lines, status, brokenPaths });
   }
@@ -1234,7 +1244,7 @@ export function auditProjectDocsAndRules(workspaceRoot, opts = {}) {
     let text = '';
     try { text = readFileSync(doc.abs, 'utf8'); } catch { continue; }
     const lineCount = text.split(/\r?\n/).length;
-    const brokenPaths = findBrokenRepoPaths(ctx.normRoot, text);
+    const brokenPaths = findBrokenRepoPaths(ctx.normRoot, text, { ignorePatterns: deadLinkIgnore });
     const indexed = indexedSet.has(doc.rel.toLowerCase());
     const isArchiveDoc = ARCHIVE_DOC_PATH_RE.test(doc.rel);
     if (brokenPaths.length > 0) {

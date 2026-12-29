@@ -2,14 +2,16 @@ import './helpers/isolate-tiangong-home.mjs';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   loadProjectDocsIndex,
+  loadProjectMapAnchor,
   normalizeProjectDocSource,
   renderProjectDocReminderBlock,
   renderProjectDocsSummaryLine,
+  renderProjectMapAnchorLine,
   searchProjectDocs,
   writePrivateProjectDocsConfig
 } from '../src/core/personal-docs.mjs';
@@ -80,6 +82,7 @@ import {
 import { getRepoMemorySyncStatePath, syncRepoSharedMemoriesSync } from '../src/core/repo-memory-sync.mjs';
 import { auditSkillPaths } from '../src/core/skill-static-audit.mjs';
 import { applyContextOpsBatchActions, runContextOpsCli } from '../src/cli/context-ops-cli.mjs';
+import { residentPathKey } from '../src/core/rule-file.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 
 function makeTempEnv() {
@@ -2287,6 +2290,340 @@ describe('新/旧项目建档（init）、Git 水位线增量同步（sync）与
       });
       assert.equal(extSkipRes.errors.length, 0);
       assert.equal(seenUpserts, 1, 'verifyIndex 核对须跳过带 externalRef 的外部行');
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('v2.2.5 精准建档与导航防线：.gitignore 隔离、子工程栈与二级模块、L2 回刷、模板排除与 README 示例路径免误报', () => {
+    const env = makeTempEnv();
+    try {
+      initGitRepo(env.repoDir);
+      writeFileSync(join(env.repoDir, '.gitignore'), [
+        '.agents/',
+        'references/',
+        'local-raw/',
+        'data-dev/',
+        'CLAUDE.md'
+      ].join('\n') + '\n', 'utf8');
+
+      // 被忽略的脏目录与私密文件（绝不可计入 topDirs / 源码统计 / 共享地图）
+      mkdirSync(join(env.repoDir, '.agents'), { recursive: true });
+      writeFileSync(join(env.repoDir, '.agents', 'AGENTS.md'), '@[项目规则](../CLAUDE.md)\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'CLAUDE.md'), '# Private Rules\n' + '规则说明\n'.repeat(600), 'utf8');
+      mkdirSync(join(env.repoDir, 'references', 'ext-repo'), { recursive: true });
+      writeFileSync(join(env.repoDir, 'references', 'ext-repo', 'index.ts'), 'export const x = 1;\n', 'utf8');
+      mkdirSync(join(env.repoDir, 'local-raw'), { recursive: true });
+      writeFileSync(join(env.repoDir, 'local-raw', 'dump.json'), '{"secret":true}\n', 'utf8');
+      mkdirSync(join(env.repoDir, 'data-dev'), { recursive: true });
+      mkdirSync(join(env.repoDir, 'packages', 'empty-shell'), { recursive: true });
+
+      // 真实未忽略内容：Monorepo 子工程（tools/ + libs/）、assets/.svg、docs 与 _template.md、docs/test-tiers.json
+      mkdirSync(join(env.repoDir, 'assets'), { recursive: true });
+      writeFileSync(join(env.repoDir, 'assets', 'logo.svg'), '<svg></svg>\n', 'utf8');
+      mkdirSync(join(env.repoDir, 'libs', 'Bozhon.Auth'), { recursive: true });
+      writeFileSync(join(env.repoDir, 'libs', 'Bozhon.Auth', 'Bozhon.Auth.csproj'), '<Project Sdk="Microsoft.NET.Sdk"></Project>\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'libs', 'Bozhon.Auth', 'Engine.cs'), 'public class Engine {}\n', 'utf8');
+      mkdirSync(join(env.repoDir, 'tools', 'aftersales-dt'), { recursive: true });
+      writeFileSync(join(env.repoDir, 'tools', 'aftersales-dt', 'package.json'), JSON.stringify({
+        name: 'aftersales-dt',
+        dependencies: { vue: '^3.5.0' },
+        devDependencies: { typescript: '^5.6.0', vite: '^6.0.0' },
+        scripts: { build: 'vite build', test: 'vitest run' }
+      }, null, 2), 'utf8');
+      writeFileSync(join(env.repoDir, 'tools', 'aftersales-dt', 'main.ts'), 'export const app = 1;\n', 'utf8');
+      mkdirSync(join(env.repoDir, 'docs', 'items'), { recursive: true });
+      writeFileSync(join(env.repoDir, 'docs', 'guide.md'), '# 使用指南\n\n## 总览\n核心见 `libs/Bozhon.Auth/Engine.cs`。\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'docs', 'items', '_template.md'), '# 空白模板\n\n## 占位\n待填写。\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'docs', 'test-tiers.json'), JSON.stringify({
+        version: 1,
+        tiers: {
+          t0: { command: 'dotnet test libs/Bozhon.Auth/Bozhon.Auth.csproj' },
+          t1: { command: 'npm --prefix tools/aftersales-dt run test' }
+        }
+      }, null, 2), 'utf8');
+      // README 含面向用户的示例配置反引号（不应误报死链），但不含损坏的 Markdown 相对链接
+      mkdirSync(join(env.repoDir, 'services', 'My App'), { recursive: true });
+      writeFileSync(join(env.repoDir, 'services', 'My App', 'My App.sln'), 'Microsoft Visual Studio Solution File\n', 'utf8');
+      mkdirSync(join(env.repoDir, 'api', 'gateway'), { recursive: true });
+      writeFileSync(join(env.repoDir, 'api', 'gateway', 'go.mod'), 'module example.com/gw\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'docs', 'test-tiers.json'), JSON.stringify({
+        version: 1,
+        tiers: {
+          t0: { command: 'dotnet test libs/Bozhon.Auth/Bozhon.Auth.csproj' },
+          t1: { command: 'npm --prefix tools/aftersales-dt run test' },
+          t2: {
+            fullSuite: { note: '仅说明不含 command 时不得短路后续专项' },
+            replay: { command: 'npm run test:t2' }
+          }
+        }
+      }, null, 2), 'utf8');
+      writeFileSync(join(env.repoDir, 'docs', 'items', '_template.md'), '# 空白模板\n\n## 占位\n示例坏路径 `src/does-not-exist/demo.mjs`。\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'README.md'), [
+        '# Demo Mono',
+        '用户可在自己项目放置 `.tiangong/hygiene.json`、`.agents/AGENTS.md` 或 `docs/DESIGN.md`。',
+        '现行指南见 [指南](docs/guide.md)。'
+      ].join('\n') + '\n', 'utf8');
+      gitCommitAll(env.repoDir, 'init monorepo with gitignore and template');
+
+      const preview = runProjectInit(env.repoDir, {
+        apply: false,
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(preview.ok, true);
+      const topNames = preview.snapshot.topDirs.map((d) => d.name);
+      assert.equal(topNames.includes('.agents'), false, '.gitignore 忽略的 .agents 不得进入 topDirs');
+      assert.equal(topNames.includes('references'), false, '.gitignore 忽略的 references 不得进入 topDirs');
+      assert.equal(topNames.includes('local-raw'), false, '.gitignore 忽略的 local-raw 不得进入 topDirs');
+      assert.equal(topNames.includes('data-dev'), false, '被忽略且为空的 data-dev 不得进入 topDirs');
+      assert.equal(topNames.includes('packages'), false, '空壳目录 packages 不得进入 topDirs');
+      assert.equal(topNames.includes('assets'), true, '含 .svg 的 assets 目录应正常识别');
+      assert.equal(preview.snapshot.stacks.includes('.NET / C#'), true, '应从 libs 子工程识别 .NET / C#');
+      assert.equal(preview.snapshot.stacks.includes('Vue'), true, '应从 tools 子工程识别 Vue');
+      assert.equal(preview.snapshot.stacks.includes('TypeScript'), true, '应从 tools 子工程识别 TypeScript');
+      assert.equal(preview.snapshot.stacks.includes('Go'), true, '应从 api 子工程识别 Go');
+      assert.equal(preview.snapshot.moduleDirs.includes('libs/Bozhon.Auth'), true, '二级模块应覆盖 libs/*');
+      assert.equal(preview.snapshot.moduleDirs.includes('tools/aftersales-dt'), true, '二级模块应覆盖 tools/*');
+      assert.equal(preview.snapshot.commands.some((c) => c.label === 'tier:t0'), true, '应解析 tiers.t0 分层测试命令');
+      assert.equal(preview.snapshot.commands.some((c) => c.label === 'tier:t2' && c.cmd === 'npm run test:t2'), true, 't2.fullSuite 无 command 时应回退同级专项');
+      assert.equal(
+        preview.snapshot.commands.some((c) => c.cmd === 'dotnet build "services/My App/My App.sln"'),
+        true,
+        '.NET 子工程应优先选 .sln 并对含空格路径加双引号'
+      );
+      assert.equal(
+        preview.snapshot.commands.some((c) => c.cmd === 'go test -C api/gateway ./...'),
+        true,
+        '子工程 go.mod 应补充缺省 go test 命令'
+      );
+      assert.equal(preview.plan.suggestAgentsLink, false, 'L1 已改走 SessionStart 送达，默认不再推荐 --link-agents');
+      assert.equal(preview.plan.existingRuleOverlap.hasSubstantialRules, true, '应探测到存量规则文件重叠');
+      assert.equal(
+        preview.snapshot.projectDocs.recommendedSources[0].sampleFiles.some((f) => f.endsWith('_template.md')),
+        false,
+        '空白模板 _template.md 不应进入 L2 候选样本'
+      );
+
+      // 落盘后：地图自动区应立即回刷刚挂载的 L2 入口，且不含被忽略的 CLAUDE.md 与易变文件数/KB
+      const applied = runProjectInit(env.repoDir, {
+        apply: true,
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(applied.ok, true);
+      const mapPath = join(env.repoDir, '.tiangong', 'project-map.md');
+      const mapText = readFileSync(mapPath, 'utf8');
+      assert.equal(mapText.includes('`docs`（L2 节级索引，仓库共享）'), true, 'init --apply 写完 policy 后应回刷新 L2 入口');
+      assert.equal(mapText.includes('`CLAUDE.md`'), false, '共享地图不应暴露被 .gitignore 忽略的本机规则文件');
+      assert.equal(mapText.includes('源码规模'), false, '自动区不应写易变文件总数防刷新抖动');
+      assert.equal(mapText.includes('| 文件数 |'), false, '自动区目录表不应写易变文件数列');
+      assert.equal(applied.appliedDetails.l2IndexedFiles, 1, 'L2 应仅索引 guide.md 并自动排除 _template.md');
+      const appliedText = formatProjectOpsText('init', applied);
+      assert.equal(appliedText.includes('建议在 AGENTS.md 末尾添加引用'), false, '落盘输出不应再自相矛盾提示加 AGENTS.md 引用');
+
+      // 填实语义区后 sync 应达到干净基线（README 反引号示例路径不误报）；且 asset-audit 同步跳过 _template.md
+      writeFileSync(mapPath, mapText.replace(
+        new RegExp(`${PROJECT_MAP_SEMANTIC_START}[\\s\\S]*?${PROJECT_MAP_SEMANTIC_END}`),
+        `${PROJECT_MAP_SEMANTIC_START}\n## 架构语义区\n\n### 项目定位与核心数据流\n- **项目定位**：双端多子工程示范仓库，统一承载权限类库与售后工具。\n${PROJECT_MAP_SEMANTIC_END}`
+      ), 'utf8');
+      const syncClean = runProjectSync(env.repoDir, {
+        advanceWatermark: true,
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(syncClean.ok, true);
+      assert.equal(syncClean.drift.brokenPathsByFile.length, 0, 'README 反引号示例路径不应误报死链');
+      assert.equal(syncClean.drift.needsSemanticUpdate, false, '建档填实后应一次达到干净基线');
+
+      const auditAfter = runUnifiedAssetAudit({
+        workspaceRoot: env.repoDir,
+        scope: 'project',
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(auditAfter.ok, true);
+      assert.equal(auditAfter.projectAssets.docsSummary.brokenDocsCount, 0, 'asset-audit 应与 L2 口径一致跳过 _template.md');
+
+      // 未暂存删除已提交模块目录后，提交前跑 sync 须立即检出 removedModuleDirs
+      rmSync(join(env.repoDir, 'tools', 'aftersales-dt'), { recursive: true, force: true });
+      const syncUnstagedDelete = runProjectSync(env.repoDir, {
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(
+        syncUnstagedDelete.drift.removedModuleDirs.includes('tools/aftersales-dt'),
+        true,
+        '未 stage 删除的子模块在提交前跑 sync 须立即检出 removedModuleDirs'
+      );
+
+      // README 中的真实 Markdown 断链仍应检出；配置 policy.deadLinkIgnore 后可显式豁免
+      writeFileSync(join(env.repoDir, 'README.md'), '坏链接见 [缺失](docs/deleted-doc.md)。\n', 'utf8');
+      const syncBroken = runProjectSync(env.repoDir, { dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.equal(
+        syncBroken.drift.brokenPathsByFile.some((b) => b.file === 'README.md' && b.brokenPaths.includes('docs/deleted-doc.md')),
+        true,
+        'README 显式 Markdown 断链必须仍能检出'
+      );
+      const policyObj = JSON.parse(readFileSync(join(env.repoDir, '.tiangong', 'policy.json'), 'utf8'));
+      policyObj.deadLinkIgnore = ['docs/deleted-doc.md'];
+      writeFileSync(join(env.repoDir, '.tiangong', 'policy.json'), JSON.stringify(policyObj, null, 2), 'utf8');
+      assert.deepEqual(findBrokenRepoPaths(env.repoDir, '引用 `docs/deleted-doc.md`'), [], 'deadLinkIgnore 应精准豁免显式声明路径');
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('v2.2.5 L1 地图开局极薄送达：共享与 --local-only 均自动生效、模式切换不错配、子会话/老会话跳过、真实 AGENTS.md 端到端去重与硬链接拒绝', () => {
+    const env = makeTempEnv();
+    try {
+      initGitRepo(env.repoDir);
+      mkdirSync(join(env.repoDir, 'src'), { recursive: true });
+      writeFileSync(join(env.repoDir, 'src', 'index.mjs'), 'export const ok = true;\n', 'utf8');
+      gitCommitAll(env.repoDir, 'init minimal repo');
+
+      // 1. --local-only 建档：未填语义区（全是待补充）时开局不送达空壳
+      const privInit = runProjectInit(env.repoDir, {
+        apply: true,
+        localOnly: true,
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(privInit.ok, true);
+      assert.equal(loadProjectMapAnchor(env.repoDir, { dataDir: env.dataDir, tiangongHome: env.tiangongHome }), null, '纯占位空壳地图不应送达');
+
+      // 2. 填实私有地图语义区后，即使 0 条记忆、0 篇 L2 文档，开局依然自动送达 1 行 L1 私有地图锚点
+      const privMapPath = join(env.tiangongHome, 'state', 'projects', workspaceHash(env.repoDir), 'project-map.md');
+      const privRaw = readFileSync(privMapPath, 'utf8');
+      writeFileSync(privMapPath, privRaw.replace(
+        new RegExp(`${PROJECT_MAP_SEMANTIC_START}[\\s\\S]*?${PROJECT_MAP_SEMANTIC_END}`),
+        `${PROJECT_MAP_SEMANTIC_START}\n## 架构语义区\n\n### 项目定位与核心数据流\n- **项目定位**：纯本机私有模式验证仓库，核心入口在 src。\n${PROJECT_MAP_SEMANTIC_END}`
+      ), 'utf8');
+
+      const startPriv = evaluateMemoryDeliveryPreInvocation({
+        conversationId: 'conv-l1-priv-1',
+        invocationNum: 0,
+        initialNumSteps: 1,
+        workspaceRoot: env.repoDir,
+        lastUserInput: '帮我看看这个项目结构'
+      }, {
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome,
+        homeDir: env.homeDir,
+        appDataDir: join(env.root, 'ag-app'),
+        settings: DEFAULT_SETTINGS
+      });
+      const privInjected = (startPriv.injectSteps || []).map((s) => s.systemMessage?.systemMessage || '').join('\n');
+      assert.equal(privInjected.includes('【天工项目地图 L1】'), true, '--local-only 私有地图应经 SessionStart 自动送达');
+      assert.equal(privInjected.includes('纯本机私有模式验证仓库'), true);
+      assert.equal(privInjected.includes('本机私有'), true);
+
+      // 子会话与已运行老会话均不注入 L1 地图锚点
+      const startSub = evaluateMemoryDeliveryPreInvocation({
+        conversationId: 'conv-l1-sub-1',
+        rootConversationId: 'conv-l1-priv-1',
+        invocationNum: 0,
+        initialNumSteps: 1,
+        workspaceRoot: env.repoDir,
+        lastUserInput: '只读调研'
+      }, {
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome,
+        homeDir: env.homeDir,
+        appDataDir: join(env.root, 'ag-app'),
+        settings: DEFAULT_SETTINGS
+      });
+      assert.equal((startSub.injectSteps || []).length, 0, '子会话不应注入 L1 项目地图');
+
+      const startOld = evaluateMemoryDeliveryPreInvocation({
+        conversationId: 'conv-l1-old-1',
+        invocationNum: 0,
+        initialNumSteps: 12,
+        workspaceRoot: env.repoDir,
+        lastUserInput: '老会话继续'
+      }, {
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome,
+        homeDir: env.homeDir,
+        appDataDir: join(env.root, 'ag-app'),
+        settings: DEFAULT_SETTINGS
+      });
+      assert.equal((startOld.injectSteps || []).length, 0, '已运行多步的老会话不应注入 L1 项目地图');
+
+      // 3. 切换共享模式但在新共享地图填实前，不得静默回退旧私有地图并错配基线
+      const sharedInit = runProjectInit(env.repoDir, {
+        apply: true,
+        localOnly: false,
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(sharedInit.ok, true);
+      assert.equal(
+        loadProjectMapAnchor(env.repoDir, { dataDir: env.dataDir, tiangongHome: env.tiangongHome }),
+        null,
+        '切换为共享模式后，共享地图未填实前不得回退私有旧地图'
+      );
+
+      // 填实共享地图后正常送达
+      const sharedMapPath = join(env.repoDir, '.tiangong', 'project-map.md');
+      const sharedRaw = readFileSync(sharedMapPath, 'utf8');
+      writeFileSync(sharedMapPath, sharedRaw.replace(
+        new RegExp(`${PROJECT_MAP_SEMANTIC_START}[\\s\\S]*?${PROJECT_MAP_SEMANTIC_END}`),
+        `${PROJECT_MAP_SEMANTIC_START}\n## 架构语义区\n\n### 项目定位与核心数据流\n- **项目定位**：共享地图示范仓库，零复读常驻。\n${PROJECT_MAP_SEMANTIC_END}`
+      ), 'utf8');
+
+      const startShared = evaluateMemoryDeliveryPreInvocation({
+        conversationId: 'conv-l1-shared-1',
+        invocationNum: 0,
+        initialNumSteps: 1,
+        workspaceRoot: env.repoDir,
+        lastUserInput: '查看架构'
+      }, {
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome,
+        homeDir: env.homeDir,
+        appDataDir: join(env.root, 'ag-app'),
+        settings: DEFAULT_SETTINGS
+      });
+      const sharedInjected = (startShared.injectSteps || []).map((s) => s.systemMessage?.systemMessage || '').join('\n');
+      assert.equal(sharedInjected.includes('【天工项目地图 L1】共享地图示范仓库'), true);
+      assert.equal(sharedInjected.includes('.tiangong/project-map.md'), true);
+
+      // 端到端常驻去重：真实在 AGENTS.md 挂载 @[项目宏观地图](.tiangong/project-map.md) 后，evaluateMemoryDeliveryPreInvocation 自动跳过不重复注入
+      writeFileSync(join(env.repoDir, 'AGENTS.md'), '# Demo Rules\n\n@[项目宏观地图](.tiangong/project-map.md)\n', 'utf8');
+      const startDedup = evaluateMemoryDeliveryPreInvocation({
+        conversationId: 'conv-l1-dedup-e2e',
+        invocationNum: 0,
+        initialNumSteps: 1,
+        workspaceRoot: env.repoDir,
+        lastUserInput: '查看架构'
+      }, {
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome,
+        homeDir: env.homeDir,
+        appDataDir: join(env.root, 'ag-app'),
+        settings: DEFAULT_SETTINGS
+      });
+      const dedupInjected = (startDedup.injectSteps || []).map((s) => s.systemMessage?.systemMessage || '').join('\n');
+      assert.equal(dedupInjected.includes('【天工项目地图 L1】'), false, 'AGENTS.md 已通过 @[...] 常驻展开地图时，开局不得重复注入 L1 锚点');
+
+      const anchor = loadProjectMapAnchor(env.repoDir, { dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.ok(anchor && anchor.origin === 'shared');
+      assert.equal(renderProjectMapAnchorLine(anchor, { residentPaths: new Set([residentPathKey(anchor.filePath)]) }), '');
+
+      // 硬链接安全拒绝：将 project-map.md 替换为外部敏感文件硬链接后，loadProjectMapAnchor 必须拒绝读取
+      const outsideSecret = join(env.root, 'outside-secret.md');
+      writeFileSync(outsideSecret, `${PROJECT_MAP_SEMANTIC_START}\n- 外部敏感正文内容\n${PROJECT_MAP_SEMANTIC_END}\n`, 'utf8');
+      rmSync(sharedMapPath, { force: true });
+      let linked = false;
+      try { linkSync(outsideSecret, sharedMapPath); linked = true; } catch { /* 部分文件系统不支持硬链接时跳过 */ }
+      if (linked) {
+        assert.equal(
+          loadProjectMapAnchor(env.repoDir, { dataDir: env.dataDir, tiangongHome: env.tiangongHome }),
+          null,
+          'nlink > 1 的硬链接地图文件必须被拒绝'
+        );
+      }
     } finally {
       env.cleanup();
     }

@@ -21,6 +21,7 @@ import {
   readPrivateProjectDocsConfig,
   writePrivateProjectDocsConfig
 } from './personal-docs.mjs';
+import { matchGlob } from './path-glob.mjs';
 import { redactCredentialText } from './privacy-redact.mjs';
 import { getRepoTiangongPath, REPO_PROCESS_FILE_REL_PATHS, REPO_REL, resolveRepoPrincipleDocPaths } from './repo-tiangong.mjs';
 import { resolveTiangongHomeForData } from './tiangong-home.mjs';
@@ -47,13 +48,21 @@ const ARCHIVE_DOC_SEGMENTS = new Set([
 const CODEGRAPH_FRIENDLY_EXTS = new Set([
   '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.cs', '.py', '.go', '.rs', '.java', '.kt', '.cpp', '.cc', '.h', '.hpp', '.vue', '.svelte'
 ]);
+const ASSET_EXTS = new Set([
+  '.svg', '.png', '.jpg', '.jpeg', '.webp', '.ico'
+]);
 const SOURCE_EXTS = new Set([
   ...CODEGRAPH_FRIENDLY_EXTS, '.sql', '.ps1', '.sh', '.html', '.css', '.scss', '.gd', '.lua', '.rb', '.php'
 ]);
+export const TEMPLATE_DOC_BASENAMES = Object.freeze(new Set(['_template.md', 'template.md']));
 const MANIFEST_FILENAMES = [
   'package.json', 'pyproject.toml', 'Cargo.toml', 'go.mod', 'Makefile',
   'docs/test-tiers.json', '.tiangong/test-tiers.json', '.tiangong/policy.json'
 ];
+const MAX_GIT_LISTED_FILES = 40000;
+const SUBPROJECT_MANIFEST_CONTAINERS = new Set([
+  'src', 'tools', 'libs', 'apps', 'packages', 'services', 'backend', 'frontend', 'server', 'client', 'api', 'src-tauri'
+]);
 const PLACEHOLDER_PATH_RE = /^(?:path\/to\/|your\/|example\/|foo\/|bar\/|xxx\/|<|\$\{|~\/|https?:)/i;
 const REPO_PATH_PREFIX_RE = /^(?:\.tiangong|\.agents|src|lib|app|apps|packages|pkg|cmd|internal|server|client|web|frontend|backend|api|core|modules|services|scripts|docs|doc|test|tests|spec|config|configs|tools|assets|public|wwwroot|rules|skills|sidecars)\//i;
 
@@ -141,8 +150,9 @@ function isInsideRoot(rootReal, absPath) {
 
 /**
  * 从 Markdown / 记忆文本中提取明确指向仓库相对路径的引用（避开 URL、占位符与通配符）
+ * 当 markdownLinksOnly=true 时仅校验显式 Markdown 相对链接 [text](path)，避免把 README 用户示例反引号误报成死链
  */
-export function extractRepoReferencedPaths(text) {
+export function extractRepoReferencedPaths(text, { markdownLinksOnly = false } = {}) {
   const src = String(text || '');
   if (!src) return [];
   const found = new Set();
@@ -172,10 +182,12 @@ export function extractRepoReferencedPaths(text) {
     found.add(trimmedDir);
   };
 
-  for (const m of stripped.matchAll(/`([^`\r\n]{4,180})`/g)) {
-    const inner = m[1].trim();
-    if (inner.includes(' ')) continue;
-    pushCandidate(inner);
+  if (!markdownLinksOnly) {
+    for (const m of stripped.matchAll(/`([^`\r\n]{4,180})`/g)) {
+      const inner = m[1].trim();
+      if (inner.includes(' ')) continue;
+      pushCandidate(inner);
+    }
   }
   for (const m of stripped.matchAll(/\[[^\]]{1,80}\]\(([^)\s]{4,180})\)/g)) {
     const link = m[1].trim();
@@ -229,17 +241,52 @@ function discoverSubprojectRoots(normRoot) {
   return roots;
 }
 
+export function readPolicyDeadLinkIgnore(normRoot) {
+  try {
+    const policyPath = getRepoTiangongPath(normRoot, 'policy');
+    if (!policyPath || !existsSync(policyPath)) return [];
+    const raw = readFileSync(policyPath, 'utf8').replace(/^\uFEFF/, '');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.deadLinkIgnore)) return [];
+    return parsed.deadLinkIgnore
+      .map((item) => normalizeSlashes(String(item || '').trim()))
+      .filter((item) => item && item.length <= 180)
+      .slice(0, 64);
+  } catch {
+    return [];
+  }
+}
+
+function isIgnoredDeadLinkPath(rel, ignorePatterns) {
+  if (!Array.isArray(ignorePatterns) || ignorePatterns.length === 0) return false;
+  const low = normalizeSlashes(rel).toLowerCase();
+  for (const pat of ignorePatterns) {
+    const normPat = normalizeSlashes(pat);
+    if (!normPat) continue;
+    const lowPat = normPat.toLowerCase().replace(/\/+$/, '');
+    if (low === lowPat || low.startsWith(`${lowPat}/`)) return true;
+    if (matchGlob(normPat, rel)) return true;
+  }
+  return false;
+}
+
 /**
- * 检查文本里引用的仓库路径中哪些在硬盘上已不存在（自动豁免运行态过程文件，兼容 Monorepo/子工程相对路径）
+ * 检查文本里引用的仓库路径中哪些在硬盘上已不存在（自动豁免运行态过程文件与 policy.deadLinkIgnore，兼容 Monorepo/子工程相对路径）
  */
-export function findBrokenRepoPaths(workspaceRoot, text) {
+export function findBrokenRepoPaths(workspaceRoot, text, opts = {}) {
   const ctx = resolveWorkspaceCtx(workspaceRoot);
   if (!ctx) return [];
-  const refs = extractRepoReferencedPaths(text);
+  const refs = extractRepoReferencedPaths(text, {
+    markdownLinksOnly: Boolean(opts.markdownLinksOnly)
+  });
+  const ignorePatterns = Array.isArray(opts.ignorePatterns)
+    ? opts.ignorePatterns
+    : readPolicyDeadLinkIgnore(ctx.normRoot);
   const broken = [];
   let subRoots = null;
   for (const rel of refs) {
     if (PROCESS_FILE_EXEMPT_SET.has(rel.toLowerCase())) continue;
+    if (isIgnoredDeadLinkPath(rel, ignorePatterns)) continue;
     const abs = resolve(ctx.normRoot, rel);
     if (!isInsideRoot(ctx.normRoot, abs)) continue;
     if (existsSync(abs)) continue;
@@ -255,6 +302,44 @@ export function findBrokenRepoPaths(workspaceRoot, text) {
     if (!foundInSub) broken.push(rel);
   }
   return broken;
+}
+
+function isCountableProjectExt(ext) {
+  return SOURCE_EXTS.has(ext) || ASSET_EXTS.has(ext) || ext === '.md' || ext === '.json' || ext === '.yaml' || ext === '.yml';
+}
+
+function collectGitVisibleFiles(normRoot) {
+  const wtRes = runGitSafe(normRoot, ['rev-parse', '--is-inside-work-tree']);
+  if (!wtRes.ok || wtRes.stdout !== 'true') return { ok: false, files: [], truncated: false };
+  const lsRes = runGitSafe(normRoot, ['-c', 'core.quotepath=false', 'ls-files', '--cached', '--others', '--exclude-standard'], { trim: false });
+  if (!lsRes.ok) return { ok: false, files: [], truncated: false };
+
+  // 排除工作区已删除但尚未 git rm/stage 的文件，确保提交前 /kb-init 与 /kb-sync 能立即反映真实目录删除
+  const delRes = runGitSafe(normRoot, ['-c', 'core.quotepath=false', 'ls-files', '--deleted'], { trim: false });
+  const deletedSet = new Set();
+  if (delRes.ok && delRes.stdout) {
+    for (const line of delRes.stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      deletedSet.add(normalizeSlashes(unquoteGitPath(line)));
+    }
+  }
+
+  const files = [];
+  let truncated = false;
+  if (lsRes.stdout) {
+    for (const line of lsRes.stdout.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const rel = normalizeSlashes(unquoteGitPath(line));
+      if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue;
+      if (deletedSet.has(rel)) continue;
+      if (files.length >= MAX_GIT_LISTED_FILES) {
+        truncated = true;
+        break;
+      }
+      files.push(rel);
+    }
+  }
+  return { ok: true, files, truncated };
 }
 
 function countDirSourceStats(dirPath, maxDepth = 4, depth = 0, stats = { files: 0, codegraphFiles: 0, exts: {} }) {
@@ -274,7 +359,7 @@ function countDirSourceStats(dirPath, maxDepth = 4, depth = 0, stats = { files: 
       countDirSourceStats(join(dirPath, ent.name), maxDepth, depth + 1, stats);
     } else if (ent.isFile()) {
       const ext = extname(ent.name).toLowerCase();
-      if (!SOURCE_EXTS.has(ext) && ext !== '.md' && ext !== '.json' && ext !== '.yaml' && ext !== '.yml') continue;
+      if (!isCountableProjectExt(ext)) continue;
       stats.files += 1;
       if (CODEGRAPH_FRIENDLY_EXTS.has(ext)) stats.codegraphFiles += 1;
       if (ext) stats.exts[ext] = (stats.exts[ext] || 0) + 1;
@@ -283,47 +368,173 @@ function countDirSourceStats(dirPath, maxDepth = 4, depth = 0, stats = { files: 
   return stats;
 }
 
-function parseProjectCommandsAndStack(normRoot) {
+function quoteCmdArg(value) {
+  const s = String(value || '');
+  if (!s) return '""';
+  if (/[\s"'`$&|;<>()[\]{}*?!]/.test(s)) {
+    return `"${s.replace(/(["\\])/g, '\\$1')}"`;
+  }
+  return s;
+}
+
+function extractTierCommandsFromJson(parsed) {
+  const out = [];
+  const tierRoot = (parsed?.tiers && typeof parsed.tiers === 'object' && !Array.isArray(parsed.tiers))
+    ? parsed.tiers
+    : parsed;
+  if (!tierRoot || typeof tierRoot !== 'object') return out;
+  const pickCmd = (obj) => {
+    if (!obj || typeof obj !== 'object') return '';
+    if (typeof obj.command === 'string' && obj.command.trim()) return obj.command.trim();
+    if (typeof obj.cmd === 'string' && obj.cmd.trim()) return obj.cmd.trim();
+    return '';
+  };
+  for (const tier of ['t0', 't1', 't2', 't3']) {
+    const entry = tierRoot[tier];
+    if (!entry) continue;
+    const directCmd = typeof entry === 'string' ? entry.trim() : pickCmd(entry);
+    if (directCmd) {
+      out.push({ label: `tier:${tier}`, cmd: directCmd });
+      continue;
+    }
+    if (typeof entry === 'object' && !Array.isArray(entry)) {
+      if (Array.isArray(entry.entryPoints) && typeof entry.entryPoints[0] === 'string' && entry.entryPoints[0].trim()) {
+        out.push({ label: `tier:${tier}`, cmd: entry.entryPoints[0].trim() });
+        continue;
+      }
+      // 兼容 t2.fullSuite.command 等嵌套专项对象：仅当 fullSuite 含有效命令时优先，否则继续遍历同级项
+      let subCmd = pickCmd(entry.fullSuite);
+      if (!subCmd) {
+        for (const v of Object.values(entry)) {
+          subCmd = pickCmd(v);
+          if (subCmd) break;
+        }
+      }
+      if (subCmd) out.push({ label: `tier:${tier}`, cmd: subCmd });
+    }
+  }
+  return out;
+}
+
+function discoverSubprojectManifests(normRoot, gitVisible) {
+  const found = [];
+  const seen = new Set();
+  const isManifestBase = (base) => {
+    const low = base.toLowerCase();
+    return low === 'package.json'
+      || low === 'pyproject.toml'
+      || low === 'cargo.toml'
+      || low === 'go.mod'
+      || low.endsWith('.sln')
+      || low.endsWith('.csproj');
+  };
+  const pushRel = (rel) => {
+    if (found.length >= 16) return;
+    const norm = normalizeSlashes(rel);
+    const key = norm.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push(norm);
+  };
+
+  if (gitVisible?.ok) {
+    for (const rel of gitVisible.files) {
+      if (found.length >= 16) break;
+      const parts = rel.split('/');
+      if (parts.length < 2 || parts.length > 4) continue;
+      if (!SUBPROJECT_MANIFEST_CONTAINERS.has(parts[0].toLowerCase())) continue;
+      if (parts.slice(0, -1).some((seg) => IGNORED_TOP_DIRS.has(seg.toLowerCase()) || seg.startsWith('.'))) continue;
+      if (isManifestBase(parts[parts.length - 1])) pushRel(rel);
+    }
+    return found;
+  }
+
+  const scanShallow = (relDir, depth) => {
+    if (depth > 2 || found.length >= 16) return;
+    const absDir = join(normRoot, relDir);
+    let ents;
+    try { ents = readdirSync(absDir, { withFileTypes: true }); } catch { return; }
+    ents.sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of ents) {
+      if (found.length >= 16) break;
+      if (ent.isSymbolicLink() || ent.name.startsWith('.')) continue;
+      const rel = `${relDir}/${ent.name}`;
+      if (ent.isFile() && isManifestBase(ent.name)) {
+        pushRel(rel);
+      } else if (ent.isDirectory() && !IGNORED_TOP_DIRS.has(ent.name.toLowerCase())) {
+        scanShallow(rel, depth + 1);
+      }
+    }
+  };
+  for (const container of SUBPROJECT_MANIFEST_CONTAINERS) {
+    const abs = join(normRoot, container);
+    const st = lstatSync(abs, { throwIfNoEntry: false });
+    if (st && st.isDirectory() && !st.isSymbolicLink()) scanShallow(container, 0);
+  }
+  return found;
+}
+
+function parseProjectCommandsAndStack(normRoot, gitVisible = { ok: false, files: [] }) {
   const stacks = new Set();
-  const commands = [];
+  const rootCommands = [];
+  const tierCommands = [];
+  const subCommands = [];
   const manifestHashes = {};
 
   const recordManifest = (rel, content) => {
     manifestHashes[rel] = sha256Short(content);
   };
 
-  // 1. package.json
+  const inspectPackageJson = (pkgRel, raw, { isRoot = true } = {}) => {
+    try {
+      const pkg = JSON.parse(raw.replace(/^\uFEFF/, ''));
+      stacks.add('Node.js');
+      const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
+      const subDir = pkgRel.includes('/') ? pkgRel.slice(0, pkgRel.lastIndexOf('/')) : '';
+      if (deps.typescript || existsSync(join(normRoot, subDir, 'tsconfig.json'))) stacks.add('TypeScript');
+      if (deps.vue) stacks.add('Vue');
+      if (deps.react) stacks.add('React');
+      if (deps.vite) stacks.add('Vite');
+      if (deps.svelte) stacks.add('Svelte');
+      if (pkg.scripts && typeof pkg.scripts === 'object') {
+        if (isRoot) {
+          const preferred = ['dev', 'start', 'build', 'build:targets', 'build:release', 'test', 'test:first', 'test:quick', 'test:related', 'lint', 'typecheck'];
+          const seen = new Set();
+          for (const k of preferred) {
+            if (rootCommands.length >= 10) break;
+            if (typeof pkg.scripts[k] === 'string' && pkg.scripts[k].trim()) {
+              rootCommands.push({ label: k, cmd: `npm run ${k}` });
+              seen.add(k);
+            }
+          }
+          for (const [k, v] of Object.entries(pkg.scripts)) {
+            if (rootCommands.length >= 10) break;
+            if (seen.has(k) || typeof v !== 'string' || !v.trim()) continue;
+            rootCommands.push({ label: k, cmd: `npm run ${k}` });
+          }
+        } else if (subDir) {
+          for (const k of ['build', 'test', 'dev']) {
+            if (subCommands.length >= 6) break;
+            if (typeof pkg.scripts[k] === 'string' && pkg.scripts[k].trim()) {
+              subCommands.push({ label: `${k} (${subDir})`, cmd: `npm --prefix ${quoteCmdArg(subDir)} run ${k}` });
+            }
+          }
+        }
+      }
+    } catch { /* ignore */ }
+  };
+
+  // 1. 根目录 package.json
   const pkgPath = join(normRoot, 'package.json');
   if (existsSync(pkgPath)) {
     try {
       const raw = readFileSync(pkgPath, 'utf8');
       recordManifest('package.json', raw);
-      const pkg = JSON.parse(raw.replace(/^\uFEFF/, ''));
-      stacks.add('Node.js');
-      const deps = { ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) };
-      if (deps.typescript || existsSync(join(normRoot, 'tsconfig.json'))) stacks.add('TypeScript');
-      if (deps.vue) stacks.add('Vue');
-      if (deps.react) stacks.add('React');
-      if (deps.vite) stacks.add('Vite');
-      if (pkg.scripts && typeof pkg.scripts === 'object') {
-        const preferred = ['dev', 'start', 'build', 'build:targets', 'build:release', 'test', 'test:first', 'test:quick', 'test:related', 'lint', 'typecheck'];
-        const seen = new Set();
-        for (const k of preferred) {
-          if (typeof pkg.scripts[k] === 'string' && pkg.scripts[k].trim()) {
-            commands.push({ label: k, cmd: `npm run ${k}` });
-            seen.add(k);
-          }
-        }
-        for (const [k, v] of Object.entries(pkg.scripts)) {
-          if (commands.length >= 14) break;
-          if (seen.has(k) || typeof v !== 'string' || !v.trim()) continue;
-          commands.push({ label: k, cmd: `npm run ${k}` });
-        }
-      }
+      inspectPackageJson('package.json', raw, { isRoot: true });
     } catch { /* ignore */ }
   }
 
-  // 2. .NET (*.sln / *.csproj)
+  // 2. 根目录 .NET (*.sln / *.csproj)
   try {
     const rootEnts = readdirSync(normRoot, { withFileTypes: true });
     const sln = rootEnts.find((e) => e.isFile() && /\.sln$/i.test(e.name));
@@ -332,34 +543,32 @@ function parseProjectCommandsAndStack(normRoot) {
       stacks.add('.NET / C#');
       const target = sln ? sln.name : csproj.name;
       try { recordManifest(target, readFileSync(join(normRoot, target), 'utf8')); } catch { /* ignore */ }
-      commands.push({ label: 'build', cmd: `dotnet build ${target}` });
-      commands.push({ label: 'test', cmd: `dotnet test ${target}` });
+      rootCommands.push({ label: 'build', cmd: `dotnet build ${target}` });
+      rootCommands.push({ label: 'test', cmd: `dotnet test ${target}` });
     }
   } catch { /* ignore */ }
 
-  // 3. Python
+  // 3. 根目录 Python / Rust / Go
   const pyPath = join(normRoot, 'pyproject.toml');
   if (existsSync(pyPath)) {
     stacks.add('Python');
     try { recordManifest('pyproject.toml', readFileSync(pyPath, 'utf8')); } catch { /* ignore */ }
-    commands.push({ label: 'test', cmd: 'pytest' });
+    rootCommands.push({ label: 'test', cmd: 'pytest' });
   } else if (existsSync(join(normRoot, 'requirements.txt'))) {
     stacks.add('Python');
   }
-
-  // 4. Rust / Go
   if (existsSync(join(normRoot, 'Cargo.toml'))) {
     stacks.add('Rust');
     try { recordManifest('Cargo.toml', readFileSync(join(normRoot, 'Cargo.toml'), 'utf8')); } catch { /* ignore */ }
-    commands.push({ label: 'build', cmd: 'cargo build' }, { label: 'test', cmd: 'cargo test' });
+    rootCommands.push({ label: 'build', cmd: 'cargo build' }, { label: 'test', cmd: 'cargo test' });
   }
   if (existsSync(join(normRoot, 'go.mod'))) {
     stacks.add('Go');
     try { recordManifest('go.mod', readFileSync(join(normRoot, 'go.mod'), 'utf8')); } catch { /* ignore */ }
-    commands.push({ label: 'test', cmd: 'go test ./...' });
+    rootCommands.push({ label: 'test', cmd: 'go test ./...' });
   }
 
-  // 5. test-tiers.json
+  // 4. 分层测试契约（docs/test-tiers.json | .tiangong/test-tiers.json）
   for (const rel of ['docs/test-tiers.json', '.tiangong/test-tiers.json']) {
     const abs = join(normRoot, rel);
     if (!existsSync(abs)) continue;
@@ -367,17 +576,68 @@ function parseProjectCommandsAndStack(normRoot) {
       const raw = readFileSync(abs, 'utf8');
       recordManifest(rel, raw);
       const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
-      for (const tier of ['t0', 't1', 't2', 't3']) {
-        const entry = parsed?.[tier];
-        const cmd = typeof entry === 'string' ? entry : (typeof entry?.command === 'string' ? entry.command : '');
-        if (cmd && !commands.some((c) => c.cmd === cmd)) {
-          commands.push({ label: `tier:${tier}`, cmd });
-        }
+      for (const item of extractTierCommandsFromJson(parsed)) {
+        if (!tierCommands.some((c) => c.cmd === item.cmd)) tierCommands.push(item);
       }
     } catch { /* ignore */ }
   }
 
-  // 其余清单指纹
+  // 5. Monorepo / 1–2 层子工程清单探测（聚合技术栈、补充子清单指纹与缺省命令）
+  const subManifests = discoverSubprojectManifests(normRoot, gitVisible);
+  let recordedSubManifests = 0;
+  let firstDotnetSln = '';
+  let firstDotnetCsproj = '';
+  let addedGoSubCmd = false;
+  for (const rel of subManifests) {
+    const abs = join(normRoot, rel);
+    let raw = '';
+    try {
+      const st = statSync(abs);
+      if (!st.isFile() || st.size > 256 * 1024) continue;
+      raw = readFileSync(abs, 'utf8');
+    } catch { continue; }
+    if (recordedSubManifests < 8) {
+      recordManifest(rel, raw);
+      recordedSubManifests += 1;
+    }
+    const lowBase = basename(rel).toLowerCase();
+    if (lowBase === 'package.json') {
+      inspectPackageJson(rel, raw, { isRoot: false });
+    } else if (lowBase.endsWith('.sln') || lowBase.endsWith('.csproj')) {
+      stacks.add('.NET / C#');
+      if (lowBase.endsWith('.sln') && !firstDotnetSln) firstDotnetSln = rel;
+      if (lowBase.endsWith('.csproj') && !firstDotnetCsproj) firstDotnetCsproj = rel;
+    } else if (lowBase === 'pyproject.toml') {
+      stacks.add('Python');
+      if (rootCommands.length === 0 && subCommands.length < 6) {
+        const subDir = rel.slice(0, rel.lastIndexOf('/'));
+        subCommands.push({ label: `test (${subDir})`, cmd: `pytest ${quoteCmdArg(subDir)}` });
+      }
+    } else if (lowBase === 'cargo.toml') {
+      stacks.add('Rust');
+      if (rootCommands.length === 0 && subCommands.length < 6) {
+        subCommands.push({ label: 'test (Rust)', cmd: `cargo test --manifest-path ${quoteCmdArg(rel)}` });
+      }
+    } else if (lowBase === 'go.mod') {
+      stacks.add('Go');
+      if (!addedGoSubCmd && rootCommands.length === 0 && subCommands.length < 6) {
+        const subDir = rel.slice(0, rel.lastIndexOf('/'));
+        subCommands.push({ label: `test (${subDir})`, cmd: `go test -C ${quoteCmdArg(subDir)} ./...` });
+        addedGoSubCmd = true;
+      }
+    }
+  }
+  // .NET 子清单优先选 .sln，再 fallback .csproj
+  const preferredDotnetTarget = firstDotnetSln || firstDotnetCsproj;
+  if (preferredDotnetTarget && rootCommands.length === 0) {
+    const quoted = quoteCmdArg(preferredDotnetTarget);
+    subCommands.unshift(
+      { label: 'build (.NET)', cmd: `dotnet build ${quoted}` },
+      { label: 'test (.NET)', cmd: `dotnet test ${quoted}` }
+    );
+  }
+
+  // 其余根目录清单指纹
   for (const rel of MANIFEST_FILENAMES) {
     if (manifestHashes[rel]) continue;
     const abs = join(normRoot, rel);
@@ -388,15 +648,49 @@ function parseProjectCommandsAndStack(normRoot) {
     } catch { /* ignore */ }
   }
 
-  return { stacks: Array.from(stacks), commands: commands.slice(0, 16), manifestHashes };
+  // 合并顺序：根目录核心命令 -> 分层测试契约 -> 子工程命令（当根命令为空时补全），去重且控总量
+  const mergedCommands = [];
+  const pushUniqueCmd = (item) => {
+    if (mergedCommands.length >= 16) return;
+    if (mergedCommands.some((c) => c.cmd === item.cmd)) return;
+    mergedCommands.push(item);
+  };
+  for (const c of rootCommands) pushUniqueCmd(c);
+  for (const c of tierCommands) pushUniqueCmd(c);
+  if (rootCommands.length === 0) {
+    for (const c of subCommands) pushUniqueCmd(c);
+  }
+
+  return { stacks: Array.from(stacks), commands: mergedCommands, manifestHashes };
 }
 
 const MODULE_CONTAINER_DIRS = new Set([
-  'src', 'packages', 'apps', 'skills', 'modules', 'services', 'lib', 'internal', 'cmd', 'components', 'plugins', 'sidecars'
+  'src', 'packages', 'apps', 'skills', 'modules', 'services', 'lib', 'libs', 'tools', 'agents', 'internal', 'cmd', 'components', 'plugins', 'sidecars'
 ]);
 const NESTED_MODULE_GROUPS = new Set(['modules', 'adapters', 'services', 'features', 'domains', 'plugins']);
 
-function collectModuleDirs(normRoot) {
+function collectModuleDirs(normRoot, gitVisible = { ok: false, files: [] }) {
+  if (gitVisible?.ok) {
+    const foundSet = new Set();
+    for (const rel of gitVisible.files) {
+      const parts = rel.split('/');
+      if (parts.length < 3) continue;
+      const top = parts[0];
+      const second = parts[1];
+      if (!MODULE_CONTAINER_DIRS.has(top.toLowerCase())) continue;
+      if (second.startsWith('.') || IGNORED_TOP_DIRS.has(second.toLowerCase())) continue;
+      foundSet.add(`${top}/${second}`);
+      if (parts.length >= 4 && NESTED_MODULE_GROUPS.has(second.toLowerCase())) {
+        const third = parts[2];
+        if (!third.startsWith('.') && !IGNORED_TOP_DIRS.has(third.toLowerCase())) {
+          foundSet.add(`${top}/${second}/${third}`);
+        }
+      }
+      if (foundSet.size >= 120) break;
+    }
+    return Array.from(foundSet).sort((a, b) => a.localeCompare(b));
+  }
+
   const found = [];
   const pushChildren = (relBase, recurseNested) => {
     const absBase = join(normRoot, relBase);
@@ -455,9 +749,10 @@ function collectProjectMemoryStatsAndBrokenAnchors(wsCtx, opts = {}, { checkBrok
       pathTriggers.get(mid).push(String(tr.value || ''));
     }
 
+    const deadLinkIgnore = readPolicyDeadLinkIgnore(wsCtx.normRoot);
     for (const r of rows) {
       const text = `${r.title || ''}\n${r.description || ''}\n${r.guidance || ''}\n${r.why || ''}\n${r.how_to_apply || ''}`;
-      const broken = findBrokenRepoPaths(wsCtx.normRoot, text);
+      const broken = findBrokenRepoPaths(wsCtx.normRoot, text, { ignorePatterns: deadLinkIgnore });
       for (const pt of pathTriggers.get(Number(r.id)) || []) {
         if (!pt.includes('*') && !pt.includes('?') && pt.includes('/')) {
           const abs = resolve(wsCtx.normRoot, pt);
@@ -491,6 +786,7 @@ function collectCandidateMdFiles(dirPath, rootDir, out, depth = 0) {
       if (ARCHIVE_DOC_SEGMENTS.has(ent.name.toLowerCase())) continue;
       collectCandidateMdFiles(abs, rootDir, out, depth + 1);
     } else if (ent.isFile() && extname(ent.name).toLowerCase() === '.md') {
+      if (TEMPLATE_DOC_BASENAMES.has(ent.name.toLowerCase())) continue;
       out.push({ abs, rel: normalizeSlashes(relative(rootDir, abs)) });
     }
   }
@@ -515,11 +811,12 @@ function discoverCandidateDocDirectories(normRoot) {
     collectCandidateMdFiles(abs, normRoot, activeFiles, 0);
     if (activeFiles.length > 0) {
       const brokenSampleDocs = [];
+      const deadLinkIgnore = readPolicyDeadLinkIgnore(normRoot);
       for (const f of activeFiles.slice(0, 25)) {
         try {
           const fSt = statSync(f.abs);
           if (!fSt.isFile() || fSt.size > 256 * 1024) continue;
-          const broken = findBrokenRepoPaths(normRoot, readFileSync(f.abs, 'utf8'));
+          const broken = findBrokenRepoPaths(normRoot, readFileSync(f.abs, 'utf8'), { ignorePatterns: deadLinkIgnore });
           if (broken.length > 0) brokenSampleDocs.push({ file: f.rel, brokenPaths: broken.slice(0, 5) });
         } catch { /* ignore */ }
       }
@@ -537,55 +834,110 @@ function discoverCandidateDocDirectories(normRoot) {
 }
 
 /**
- * 确定性扫描仓库客观事实骨架（零 Token，只读）
+ * 确定性扫描仓库客观事实骨架（零 Token，只读；在 Git 仓库内严格尊重 .gitignore）
  */
 export function inspectProjectStructure(workspaceRoot, opts = {}) {
   const ctx = resolveWorkspaceCtx(workspaceRoot);
   if (!ctx) return { ok: false, code: 'INVALID_WORKSPACE', message: '工作区目录不存在或无法访问' };
 
-  const rootEntries = readdirSync(ctx.normRoot, { withFileTypes: true })
-    .sort((a, b) => a.name.localeCompare(b.name));
-
+  const gitVisible = collectGitVisibleFiles(ctx.normRoot);
   const topDirs = [];
   let totalSourceFiles = 0;
   let totalCodegraphFiles = 0;
 
-  for (const ent of rootEntries) {
-    if (ent.isSymbolicLink()) continue;
-    if (ent.isDirectory()) {
-      if (ent.name.startsWith('.') && ent.name !== '.tiangong' && ent.name !== '.agents') continue;
-      if (IGNORED_TOP_DIRS.has(ent.name.toLowerCase())) continue;
-      const stats = countDirSourceStats(join(ctx.normRoot, ent.name), 4);
-      const topExts = Object.entries(stats.exts)
+  if (gitVisible.ok) {
+    const topStatsMap = new Map();
+    for (const rel of gitVisible.files) {
+      const parts = rel.split('/');
+      const ext = extname(rel).toLowerCase();
+      if (parts.length === 1) {
+        if (SOURCE_EXTS.has(ext) || ASSET_EXTS.has(ext)) totalSourceFiles += 1;
+        if (CODEGRAPH_FRIENDLY_EXTS.has(ext)) totalCodegraphFiles += 1;
+        continue;
+      }
+      const top = parts[0];
+      if (!top) continue;
+      if (top.startsWith('.') && top !== '.tiangong' && top !== '.agents') continue;
+      if (parts.slice(0, -1).some((seg) => IGNORED_TOP_DIRS.has(seg.toLowerCase()))) continue;
+      if (!isCountableProjectExt(ext)) continue;
+      if (!topStatsMap.has(top)) {
+        topStatsMap.set(top, { name: top, files: 0, codegraphFiles: 0, exts: {} });
+      }
+      const st = topStatsMap.get(top);
+      st.files += 1;
+      if (CODEGRAPH_FRIENDLY_EXTS.has(ext)) st.codegraphFiles += 1;
+      if (ext) st.exts[ext] = (st.exts[ext] || 0) + 1;
+      totalSourceFiles += 1;
+      if (CODEGRAPH_FRIENDLY_EXTS.has(ext)) totalCodegraphFiles += 1;
+    }
+    for (const st of Array.from(topStatsMap.values()).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (st.files <= 0) continue;
+      const topExts = Object.entries(st.exts)
         .sort((a, b) => b[1] - a[1])
         .slice(0, 3)
         .map(([ext]) => ext);
       topDirs.push({
-        name: ent.name,
-        files: stats.files,
-        codegraphFiles: stats.codegraphFiles,
+        name: st.name,
+        files: st.files,
+        codegraphFiles: st.codegraphFiles,
         topExts
       });
-      totalSourceFiles += stats.files;
-      totalCodegraphFiles += stats.codegraphFiles;
-    } else if (ent.isFile()) {
-      const ext = extname(ent.name).toLowerCase();
-      if (SOURCE_EXTS.has(ext)) totalSourceFiles += 1;
-      if (CODEGRAPH_FRIENDLY_EXTS.has(ext)) totalCodegraphFiles += 1;
+    }
+  } else {
+    const rootEntries = readdirSync(ctx.normRoot, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of rootEntries) {
+      if (ent.isSymbolicLink()) continue;
+      if (ent.isDirectory()) {
+        if (ent.name.startsWith('.') && ent.name !== '.tiangong' && ent.name !== '.agents') continue;
+        if (IGNORED_TOP_DIRS.has(ent.name.toLowerCase())) continue;
+        const stats = countDirSourceStats(join(ctx.normRoot, ent.name), 4);
+        if (stats.files <= 0) continue;
+        const topExts = Object.entries(stats.exts)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 3)
+          .map(([ext]) => ext);
+        topDirs.push({
+          name: ent.name,
+          files: stats.files,
+          codegraphFiles: stats.codegraphFiles,
+          topExts
+        });
+        totalSourceFiles += stats.files;
+        totalCodegraphFiles += stats.codegraphFiles;
+      } else if (ent.isFile()) {
+        const ext = extname(ent.name).toLowerCase();
+        if (SOURCE_EXTS.has(ext) || ASSET_EXTS.has(ext)) totalSourceFiles += 1;
+        if (CODEGRAPH_FRIENDLY_EXTS.has(ext)) totalCodegraphFiles += 1;
+      }
     }
   }
 
-  const { stacks, commands, manifestHashes } = parseProjectCommandsAndStack(ctx.normRoot);
+  const { stacks, commands, manifestHashes } = parseProjectCommandsAndStack(ctx.normRoot, gitVisible);
 
-  // 规则与原则文档探测
+  // 规则与原则文档探测（标注是否被 .gitignore 忽略，避免将本机私密规则带入共享地图）
   const ruleFiles = [];
   for (const rel of ['AGENTS.md', 'CLAUDE.md', 'README.md', '.agents/AGENTS.md']) {
     const abs = join(ctx.normRoot, rel);
     const st = lstatSync(abs, { throwIfNoEntry: false });
     if (st && st.isFile() && !st.isSymbolicLink()) {
-      ruleFiles.push({ rel, bytes: st.size });
+      let gitIgnored = false;
+      if (gitVisible.ok) {
+        const ig = runGitSafe(ctx.normRoot, ['check-ignore', rel]);
+        gitIgnored = Boolean(ig.ok && ig.stdout);
+      }
+      ruleFiles.push({ rel, bytes: st.size, gitIgnored });
     }
   }
+  const existingRuleFiles = ruleFiles.filter((r) => r.rel !== 'README.md');
+  const existingRuleBytes = existingRuleFiles.reduce((sum, r) => sum + (Number(r.bytes) || 0), 0);
+  const existingRuleOverlap = {
+    files: existingRuleFiles.map((r) => ({ rel: r.rel, bytes: r.bytes, gitIgnored: Boolean(r.gitIgnored) })),
+    totalBytes: existingRuleBytes,
+    hasSubstantialRules: existingRuleBytes >= 4096,
+    suggestThinMode: existingRuleBytes >= 4096,
+    suggestOptionalSlimming: existingRuleBytes >= 8192
+  };
   const principles = resolveRepoPrincipleDocPaths(ctx.normRoot);
   const principleDocs = (Array.isArray(principles) ? principles : [])
     .filter((item) => Boolean(item && (item.rel || item.path)))
@@ -629,14 +981,14 @@ export function inspectProjectStructure(workspaceRoot, opts = {}) {
   const gitCommitCount = commitCountRes.ok ? Math.trunc(Number(commitCountRes.stdout) || 0) : 0;
   const isGitRepo = headRes.ok && Boolean(headRes.stdout);
   const ignoredPaths = [];
-  if (isGitRepo) {
+  if (gitVisible.ok) {
     for (const rel of [REPO_REL.projectMap, REPO_REL.policy]) {
       const igRes = runGitSafe(ctx.normRoot, ['check-ignore', rel]);
       if (igRes.ok && igRes.stdout) ignoredPaths.push(rel);
     }
   }
 
-  const moduleDirs = collectModuleDirs(ctx.normRoot);
+  const moduleDirs = collectModuleDirs(ctx.normRoot, gitVisible);
   const memStats = collectProjectMemoryStatsAndBrokenAnchors(ctx, opts, { checkBroken: false });
 
   const sharedMapPath = getRepoTiangongPath(ctx.normRoot, 'projectMap');
@@ -653,6 +1005,7 @@ export function inspectProjectStructure(workspaceRoot, opts = {}) {
     topDirs,
     moduleDirs,
     existingProjectMemoriesCount: memStats.activeCount,
+    existingRuleOverlap,
     totalSourceFiles,
     totalCodegraphFiles,
     commands,
@@ -678,6 +1031,8 @@ export function inspectProjectStructure(workspaceRoot, opts = {}) {
     },
     git: {
       isRepo: isGitRepo,
+      isWorkTree: gitVisible.ok,
+      fileListTruncated: Boolean(gitVisible.truncated),
       head: headRes.stdout || '',
       branch: branchRes.stdout || '',
       commitCount: gitCommitCount,
@@ -687,38 +1042,42 @@ export function inspectProjectStructure(workspaceRoot, opts = {}) {
 }
 
 /**
- * 渲染 .tiangong/project-map.md 的机器自动事实区（确定性脚本随时可覆盖刷新，零漂移）
+ * 渲染 .tiangong/project-map.md 的机器自动事实区（确定性脚本随时可覆盖刷新，不写易变文件数与字节体积防抖动）
  */
-export function renderProjectMapAutoBlock(snapshot) {
+export function renderProjectMapAutoBlock(snapshot, { localOnly = false } = {}) {
   const lines = [
     PROJECT_MAP_AUTO_START,
     '## 自动事实区（由天工确定性脚本实时生成，勿手工维护易变清单）',
     '',
     `- **项目**：${snapshot.name}${snapshot.stacks.length ? `（${snapshot.stacks.join(' / ')}）` : ''}`,
-    `- **源码规模**：约 ${snapshot.totalSourceFiles} 个文件`,
     `- **CodeGraph（L3）**：${snapshot.codegraph.indexed
-      ? `已索引（\`${snapshot.codegraph.dbPath}\`，${(snapshot.codegraph.sizeBytes / 1024).toFixed(0)} KB）`
-      : (snapshot.codegraph.recommended ? '未索引（建议执行 `codegraph init` 建立符号调用图）' : '未索引（当前项目偏轻/文档向，可按需开启）')}`
+      ? `已索引（\`${snapshot.codegraph.dbPath}\`）`
+      : (snapshot.codegraph.recommended ? '未索引（建议按需执行 `codegraph init` 建立符号调用图）' : '未索引（当前项目偏轻/文档向，可按需开启）')}`
   ];
 
   if (snapshot.topDirs.length > 0) {
-    lines.push('', '### 顶层目录拓扑', '', '| 目录 | 文件数 | 主要类型 |', '| :--- | :---: | :--- |');
+    lines.push('', '### 顶层目录拓扑', '', '| 目录 | 主要类型 |', '| :--- | :--- |');
     for (const d of snapshot.topDirs.slice(0, 24)) {
-      lines.push(`| \`${d.name}/\` | ${d.files} | ${d.topExts.join(', ') || '-'} |`);
+      lines.push(`| \`${d.name}/\` | ${d.topExts.join(', ') || '-'} |`);
     }
   }
 
   if (snapshot.commands.length > 0) {
-    lines.push('', '### 常用命令（从构建清单直接解析）', '');
+    lines.push('', '### 常用命令（从构建与测试清单直接解析）', '');
     for (const c of snapshot.commands) {
       lines.push(`- **${c.label}**：\`${c.cmd}\``);
     }
   }
 
   const navItems = [];
-  for (const r of snapshot.ruleFiles) navItems.push(`\`${r.rel}\`（规则/说明，${(r.bytes / 1024).toFixed(1)} KB）`);
+  for (const r of snapshot.ruleFiles) {
+    // 共享地图不暴露被 .gitignore 明确忽略的本机规则文件
+    if (!localOnly && r.gitIgnored) continue;
+    navItems.push(`\`${r.rel}\`（规则/说明）`);
+  }
   for (const p of snapshot.principleDocs) navItems.push(`\`${p.rel}\`（${p.kind} 原则文档）`);
   for (const s of snapshot.projectDocs.configuredSources) {
+    if (!localOnly && s.origin === 'private') continue;
     navItems.push(`\`${s.path}\`（L2 节级索引，${s.origin === 'private' ? '本机私有' : '仓库共享'}）`);
   }
   if (navItems.length > 0) {
@@ -870,18 +1229,28 @@ function mergeSharedPolicyProjectDocs(normRoot, sourcesToAdd) {
 }
 
 function ensureAgentsMapLink(normRoot) {
-  const agentsPath = join(normRoot, 'AGENTS.md');
-  if (!existsSync(agentsPath)) return { updated: false, reason: 'no_agents_md' };
+  const rootAgents = join(normRoot, 'AGENTS.md');
+  const dotAgents = join(normRoot, '.agents', 'AGENTS.md');
+  let agentsPath = '';
+  let linkTarget = REPO_REL.projectMap;
+  if (existsSync(rootAgents)) {
+    agentsPath = rootAgents;
+  } else if (existsSync(dotAgents)) {
+    agentsPath = dotAgents;
+    linkTarget = `../${REPO_REL.projectMap}`;
+  } else {
+    return { updated: false, reason: 'no_agents_md' };
+  }
   const raw = readFileSync(agentsPath, 'utf8');
   if (raw.includes(REPO_REL.projectMap)) return { updated: false, reason: 'already_linked' };
   const eol = raw.includes('\r\n') ? '\r\n' : '\n';
-  const suffix = `${raw.endsWith('\n') ? '' : eol}${eol}@[项目宏观地图](${REPO_REL.projectMap})${eol}`;
+  const suffix = `${raw.endsWith('\n') ? '' : eol}${eol}@[项目宏观地图](${linkTarget})${eol}`;
   atomicWriteFileSync(agentsPath, `${raw}${suffix}`);
   return { updated: true, path: agentsPath };
 }
 
 /**
- * 新 / 旧项目统一建档（init）：默认预览，传入 apply: true 时写入地图、L2 文档源配置与私有初始水位线
+ * 新 / 旧项目统一建档（init）：默认预览，传入 apply: true 时写入 L2 配置、回刷新快照后的地图与私有初始水位线
  */
 export function runProjectInit(workspaceRoot, opts = {}) {
   const snapshot = inspectProjectStructure(workspaceRoot, opts);
@@ -894,8 +1263,8 @@ export function runProjectInit(workspaceRoot, opts = {}) {
     ? getPrivateProjectMapPath(snapshot.workspaceRoot, opts)
     : getRepoTiangongPath(snapshot.workspaceRoot, 'projectMap');
   const existingMap = targetMapPath && existsSync(targetMapPath) ? readFileSync(targetMapPath, 'utf8') : '';
-  const autoBlock = renderProjectMapAutoBlock(snapshot);
-  const nextMapContent = mergeProjectMapContent(existingMap, autoBlock, snapshot);
+  const previewAutoBlock = renderProjectMapAutoBlock(snapshot, { localOnly });
+  const previewMapContent = mergeProjectMapContent(existingMap, previewAutoBlock, snapshot);
 
   // 尚未在当前落盘作用域（共享或私有）挂载但扫描发现的高价值现行文档源
   const targetOrigin = localOnly ? 'private' : 'shared';
@@ -908,9 +1277,6 @@ export function runProjectInit(workspaceRoot, opts = {}) {
     .filter((s) => !configuredKeys.has(s.path.toLowerCase()))
     .map(({ path: p, mode, exclude }) => ({ path: p, mode, exclude }));
 
-  const agentsPath = join(snapshot.workspaceRoot, 'AGENTS.md');
-  const agentsHasLink = existsSync(agentsPath) && readFileSync(agentsPath, 'utf8').includes(REPO_REL.projectMap);
-
   const ignoredByGit = localOnly ? [] : (snapshot.git?.ignoredPaths || []);
   const brokenCandidateDocs = snapshot.projectDocs.recommendedSources
     .flatMap((s) => s.brokenSampleDocs || [])
@@ -919,15 +1285,18 @@ export function runProjectInit(workspaceRoot, opts = {}) {
   const plan = {
     projectKind: snapshot.projectKind,
     localOnly,
+    l1DeliveryMode: 'session_start_anchor',
     mapTarget: localOnly ? 'private:project-map.md' : REPO_REL.projectMap,
     mapAction: existingMap ? 'refresh_auto_preserve_semantic' : 'create_map',
-    semanticNeedsFill: hasUnfilledSemanticPlaceholder(nextMapContent),
+    semanticNeedsFill: hasUnfilledSemanticPlaceholder(previewMapContent),
     newDocSourcesToMount: newSourcesToMount,
     brokenCandidateDocs,
     existingProjectMemoriesCount: snapshot.existingProjectMemoriesCount || 0,
+    existingRuleOverlap: snapshot.existingRuleOverlap,
     ignoredByGit,
     recommendLocalOnly: !localOnly && ignoredByGit.length > 0,
-    suggestAgentsLink: !localOnly && existsSync(agentsPath) && !agentsHasLink && !ignoredByGit.includes(REPO_REL.projectMap),
+    // L1 地图已由天工 SessionStart 自动按需索引送达，默认不再推荐用 @[...] 硬展开进 AGENTS.md（防复读与缓存抖动）
+    suggestAgentsLink: false,
     suggestCodegraphInit: !snapshot.codegraph.indexed && snapshot.codegraph.recommended
   };
 
@@ -940,8 +1309,6 @@ export function runProjectInit(workspaceRoot, opts = {}) {
     const precheck = readValidatedSharedPolicyObject(snapshot.workspaceRoot);
     if (!precheck.ok) return precheck;
   }
-
-  atomicWriteFileSync(targetMapPath, nextMapContent);
 
   let docsConfigResult = { ok: true, addedCount: 0 };
   if (newSourcesToMount.length > 0) {
@@ -960,15 +1327,21 @@ export function runProjectInit(workspaceRoot, opts = {}) {
     } else {
       docsConfigResult = mergeSharedPolicyProjectDocs(snapshot.workspaceRoot, newSourcesToMount);
     }
+    if (!docsConfigResult.ok) return docsConfigResult;
   }
+
+  // 先落盘 L2 配置后再刷新快照渲染自动区并写入地图，最后再按需追加 AGENTS.md 链接，避免写地图失败留下半写规则链接
+  const refreshedSnapshot = inspectProjectStructure(snapshot.workspaceRoot, opts);
+  const finalSnapshot = refreshedSnapshot.ok ? refreshedSnapshot : snapshot;
+  const finalAutoBlock = renderProjectMapAutoBlock(finalSnapshot, { localOnly });
+  const finalMapContent = mergeProjectMapContent(existingMap, finalAutoBlock, finalSnapshot);
+  atomicWriteFileSync(targetMapPath, finalMapContent);
 
   const agentsLinkResult = (!localOnly && linkAgents)
     ? ensureAgentsMapLink(snapshot.workspaceRoot)
     : { updated: false, reason: linkAgents ? 'local_only' : 'not_requested' };
 
-  // 刷新快照以捕获最新挂载状态后写私有水位线并预热 L2 缓存
-  const refreshedSnapshot = inspectProjectStructure(snapshot.workspaceRoot, opts);
-  const wmRes = writeProjectSyncWatermark(snapshot.workspaceRoot, refreshedSnapshot.ok ? refreshedSnapshot : snapshot, {
+  const wmRes = writeProjectSyncWatermark(snapshot.workspaceRoot, finalSnapshot, {
     ...opts,
     localOnly
   });
@@ -977,8 +1350,11 @@ export function runProjectInit(workspaceRoot, opts = {}) {
   return {
     ok: true,
     applied: true,
-    snapshot: refreshedSnapshot.ok ? refreshedSnapshot : snapshot,
-    plan,
+    snapshot: finalSnapshot,
+    plan: {
+      ...plan,
+      semanticNeedsFill: hasUnfilledSemanticPlaceholder(finalMapContent)
+    },
     appliedDetails: {
       mapWritten: true,
       localOnly,
@@ -1059,17 +1435,18 @@ export function runProjectSync(workspaceRoot, opts = {}) {
     }
   }
 
-  // 2. 顶层目录、二级业务模块目录与构建清单指纹对比
+  // 2. 顶层目录、二级业务模块目录与构建清单指纹对比（超大仓文件列表截断时不误判未出现目录为已移除）
+  const fileListTruncated = Boolean(snapshot.git?.fileListTruncated);
   const prevDirs = new Set(Array.isArray(watermark?.topDirs) ? watermark.topDirs : []);
   const curDirs = new Set(snapshot.topDirs.map((d) => d.name));
   const addedTopDirs = watermark ? snapshot.topDirs.map((d) => d.name).filter((d) => !prevDirs.has(d)) : [];
-  const removedTopDirs = watermark ? Array.from(prevDirs).filter((d) => !curDirs.has(d)) : [];
+  const removedTopDirs = (watermark && !fileListTruncated) ? Array.from(prevDirs).filter((d) => !curDirs.has(d)) : [];
 
   const hasPrevModuleDirs = Array.isArray(watermark?.moduleDirs);
   const prevModDirs = new Set(hasPrevModuleDirs ? watermark.moduleDirs : []);
   const curModDirs = new Set(snapshot.moduleDirs || []);
   const addedModuleDirs = hasPrevModuleDirs ? (snapshot.moduleDirs || []).filter((d) => !prevModDirs.has(d)) : [];
-  const removedModuleDirs = hasPrevModuleDirs ? Array.from(prevModDirs).filter((d) => !curModDirs.has(d)) : [];
+  const removedModuleDirs = (hasPrevModuleDirs && !fileListTruncated) ? Array.from(prevModDirs).filter((d) => !curModDirs.has(d)) : [];
 
   const prevManifests = watermark?.manifestHashes || {};
   const curManifests = snapshot.manifestHashes || {};
@@ -1079,18 +1456,27 @@ export function runProjectSync(workspaceRoot, opts = {}) {
   }
 
   // 3. 四方路径死链核查（项目地图 + 顶层规则文件 + 已挂载 L2 文档 + 当前项目活跃记忆）与失效 L2 源
+  const deadLinkIgnore = readPolicyDeadLinkIgnore(snapshot.workspaceRoot);
   const brokenPathsByFile = [];
-  const checkFileBroken = (rel, abs) => {
+  const checkFileBroken = (rel, abs, { markdownLinksOnly = false } = {}) => {
     if (!existsSync(abs)) return;
     try {
       const st = statSync(abs);
       if (!st.isFile() || st.size > 256 * 1024) return;
-      const broken = findBrokenRepoPaths(snapshot.workspaceRoot, readFileSync(abs, 'utf8'));
+      const broken = findBrokenRepoPaths(snapshot.workspaceRoot, readFileSync(abs, 'utf8'), {
+        markdownLinksOnly,
+        ignorePatterns: deadLinkIgnore
+      });
       if (broken.length > 0) brokenPathsByFile.push({ file: rel, brokenPaths: broken });
     } catch { /* ignore */ }
   };
   if (mapExists) checkFileBroken(localOnly ? 'private:project-map.md' : REPO_REL.projectMap, mapPath);
-  for (const r of snapshot.ruleFiles) checkFileBroken(r.rel, join(snapshot.workspaceRoot, r.rel));
+  for (const r of snapshot.ruleFiles) {
+    // README.md 面向外部使用者，常含目标项目示例路径反引号，仅校验显式 Markdown 相对链接避免误报
+    checkFileBroken(r.rel, join(snapshot.workspaceRoot, r.rel), {
+      markdownLinksOnly: r.rel.toLowerCase() === 'readme.md'
+    });
+  }
   const l2Before = discoverProjectDocFiles(snapshot.workspaceRoot, opts);
   for (const f of l2Before.files.slice(0, 80)) {
     checkFileBroken(f.relPath, f.filePath);
@@ -1132,7 +1518,7 @@ export function runProjectSync(workspaceRoot, opts = {}) {
   // 5. 按需刷新自动事实区与 L2 缓存（未建档时拒绝空推进水位线）
   let autoRefreshed = false;
   if (opts.refreshAuto && mapExists) {
-    const autoBlock = renderProjectMapAutoBlock(snapshot);
+    const autoBlock = renderProjectMapAutoBlock(snapshot, { localOnly });
     const updated = mergeProjectMapContent(mapText, autoBlock, snapshot);
     if (updated !== mapText) {
       atomicWriteFileSync(mapPath, updated);
@@ -1166,6 +1552,7 @@ export function runProjectSync(workspaceRoot, opts = {}) {
     gitDiffUsed,
     drift: {
       watermarkUnreachable,
+      fileListTruncated,
       addedTopDirs,
       removedTopDirs,
       addedModuleDirs,
@@ -1206,12 +1593,19 @@ export function formatProjectOpsText(mode, res) {
       `【天工项目建档（${res.applied ? '已落盘' : '预览'}）】${res.snapshot.name}（${res.plan.projectKind === 'new' ? '新项目' : '旧项目接管'}）`,
       `- 存放模式：${res.plan.localOnly ? '纯本机私有（--local-only，零改动仓库）' : '共享与私有分离（地图与文档源入仓，水位线与缓存放本机）'}`,
       `- 项目地图：${res.plan.mapTarget}（${res.plan.mapAction === 'create_map' ? '新建' : '刷新自动区并保留语义区'}）`,
+      `- L1 生效通道：天工 SessionStart 自动投递极薄索引（零改 AGENTS.md、零缓存抖动，共享与 --local-only 均生效）`,
       `- 推荐挂入 L2 文档源：${res.plan.newDocSourcesToMount.length > 0 ? res.plan.newDocSourcesToMount.map((s) => `${s.path}${s.exclude?.length ? `(排除 ${s.exclude.length} 归档目录)` : ''}`).join(', ') : '无新增（已全部挂载或暂无 docs）'}`,
-      `- 本项目存量活跃记忆：${res.plan.existingProjectMemoriesCount || 0} 条（填写语义区时建议核对防两张皮）`,
+      `- 本项目存量活跃记忆：${res.plan.existingProjectMemoriesCount || 0} 条（填写语义区时严禁复述已有记忆）`,
       `- CodeGraph（L3）：${res.snapshot.codegraph.indexed ? '已索引' : (res.plan.suggestCodegraphInit ? '未索引，建议按需执行 codegraph init' : '无需强制建立')}`
     ];
+    if (res.plan.existingRuleOverlap?.hasSubstantialRules) {
+      const ruleList = res.plan.existingRuleOverlap.files
+        .map((r) => `${r.rel} (${(r.bytes / 1024).toFixed(1)} KB)`)
+        .join('、');
+      lines.push(`- 存量规则重叠提醒：已存在 ${ruleList}；默认走轻薄导航模式（地图不复述原规则）${res.plan.existingRuleOverlap.suggestOptionalSlimming ? '，可选由用户批复拆分瘦身' : ''}`);
+    }
     if (res.plan.ignoredByGit?.length > 0) {
-      lines.push(`- 警告：${res.plan.ignoredByGit.join(', ')} 当前被 .gitignore 忽略；如需团队共享请放行 .gitignore，否则改用 --local-only`);
+      lines.push(`- 提示：${res.plan.ignoredByGit.join(', ')} 当前被 .gitignore 忽略；建议直接使用 --local-only 纯本机私有模式（尊重原仓忽略纪律且 L1/L2 同样生效）`);
     }
     if (res.plan.brokenCandidateDocs?.length > 0) {
       lines.push(`- 候选现行文档含死链（${res.plan.brokenCandidateDocs.length} 篇，挂 L2 前建议先修复或排除）：`);
@@ -1219,11 +1613,16 @@ export function formatProjectOpsText(mode, res) {
         lines.push(`  • ${bd.file}：${bd.brokenPaths.join(', ')}`);
       }
     }
-    if (res.plan.suggestAgentsLink) lines.push(`- 建议在 AGENTS.md 末尾添加引用：@[项目宏观地图](${REPO_REL.projectMap})`);
+    if (!res.applied && res.plan.suggestAgentsLink) {
+      lines.push(`- 可选在 AGENTS.md 末尾添加引用：@[项目宏观地图](${REPO_REL.projectMap})`);
+    }
     if (res.applied && res.appliedDetails) {
+      if (res.appliedDetails.agentsLink?.updated) {
+        lines.push(`- AGENTS 引用：已按显式参数挂载至 ${normalizeSlashes(res.appliedDetails.agentsLink.path || 'AGENTS.md')}`);
+      }
       lines.push(`- L2 已索引：${res.appliedDetails.l2IndexedFiles} 篇 / ${res.appliedDetails.l2IndexedSections} 节；私有水位线：${res.appliedDetails.watermarkSaved ? '已写入' : '未写入'}`);
       if (res.plan.semanticNeedsFill) {
-        lines.push('- 待办：语义区仍含「待补充」占位符，请填实低漂移语义区后再运行 sync --advance-watermark 锁定正式水位线');
+        lines.push('- 待办：语义区仍含「待补充」占位符，请填实精简低漂移语义区后再运行 sync --advance-watermark 锁定正式水位线');
       }
     }
     return lines.join('\n');
@@ -1240,6 +1639,7 @@ export function formatProjectOpsText(mode, res) {
     `- 语义修订需求：${d.needsSemanticUpdate ? `需要局部核对${reasonSummary}` : '零架构漂移与零死链，仅刷新自动区与水位线即可'}`,
     `- L2 文档索引：${res.l2Docs.fileCount} 篇 / ${res.l2Docs.sectionCount} 节；自动区已刷新：${res.actions.autoRefreshed ? '是' : '否'}；水位线已推进：${res.actions.watermarkAdvanced ? '是' : (res.actions.watermarkBlockedReason === 'not_initialized' ? '否（未建档已阻断）' : '否')}`
   ];
+  if (d.fileListTruncated) lines.push(`  • 注意：仓库可见文件超过 ${MAX_GIT_LISTED_FILES} 上限已截断，已跳过目录移除判定以防误报`);
   if (d.addedTopDirs.length) lines.push(`  • 新增顶层目录：${d.addedTopDirs.join(', ')}`);
   if (d.removedTopDirs.length) lines.push(`  • 移除顶层目录：${d.removedTopDirs.join(', ')}`);
   if (d.addedModuleDirs?.length) lines.push(`  • 新增业务模块目录：${d.addedModuleDirs.slice(0, 12).join(', ')}`);
