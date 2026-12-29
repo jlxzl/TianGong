@@ -66,6 +66,7 @@ import {
   PROJECT_MAP_SEMANTIC_START,
   findBrokenRepoPaths,
   formatProjectOpsText,
+  getPrivateProjectMapPath,
   inspectProjectStructure,
   mergeProjectMapContent,
   runProjectInit,
@@ -2821,6 +2822,317 @@ describe('新/旧项目建档（init）、Git 水位线增量同步（sync）与
       assert.equal(brokenPreview.plan.autoApplySafe, false, '候选文档存在死链时必须暂停确认');
       assert.equal(brokenPreview.plan.confirmReasons.includes('candidate_docs_broken_links'), true);
       assert.equal(brokenPreview.plan.capabilityDiscovery.strategy, 'subagent_domain_dive');
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('v2.2.7 收口回归：/kb 唤醒同轮不刷屏与迟到 transcript 升级、已建档重跑分流、L1 120 字符主题词不截断及项目地图翻阅率实况', () => {
+    const env = makeTempEnv();
+    try {
+      // 1. /kb-init 唤醒：同轮 initialNumSteps 递增 + 首步迟到 transcript 不重复注入，新一轮相同命令正常再唤醒
+      const appDataDir = join(env.root, 'app-data');
+      const convId = 'conv-kb-dedup-1';
+      const txDir = join(appDataDir, 'brain', convId, '.system_generated', 'logs');
+      const txPath = join(txDir, 'transcript.jsonl');
+      const baseCtx = {
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome,
+        homeDir: env.homeDir,
+        appDataDir,
+        settings: DEFAULT_SETTINGS,
+        now: 1767000000000
+      };
+
+      const step1 = evaluateOnDemandConfigInject({
+        conversationId: convId,
+        invocationNum: 0,
+        initialNumSteps: 1,
+        workspaceRoot: env.repoDir,
+        lastUserInput: '/kb-init'
+      }, baseCtx);
+      assert.equal(
+        (step1?.injectSteps || []).some((s) => (s.systemMessage?.systemMessage || '').includes('天工知识资产与项目导航唤醒（/kb-init）')),
+        true,
+        '首步应正常唤醒 /kb-init'
+      );
+
+      // 无 transcript 时同轮第 2 步（initialNumSteps 递增）不得重复注入
+      const step2NoTx = evaluateOnDemandConfigInject({
+        conversationId: convId,
+        invocationNum: 1,
+        initialNumSteps: 5,
+        workspaceRoot: env.repoDir,
+        lastUserInput: '/kb-init'
+      }, baseCtx);
+      assert.equal(
+        (step2NoTx?.injectSteps || []).some((s) => (s.systemMessage?.systemMessage || '').includes('天工知识资产与项目导航唤醒（/kb-init）')),
+        false,
+        '同轮工具步骤推进时不得因 initialNumSteps 变化重复刷屏'
+      );
+
+      // 首步 USER_INPUT 迟到落盘（step_index=0 <= 首步 initialNumSteps=1）时应静默升级锚点，不重复注入
+      mkdirSync(txDir, { recursive: true });
+      writeFileSync(txPath, [
+        JSON.stringify({ type: 'USER_INPUT', step_index: 0, created_at: '2026-12-29T10:00:00Z', content: '/kb-init' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', step_index: 1, tool_calls: [{ name: 'read_file', arguments: '{}' }] })
+      ].join('\n') + '\n', 'utf8');
+      const step3LateTx = evaluateOnDemandConfigInject({
+        conversationId: convId,
+        invocationNum: 2,
+        initialNumSteps: 6,
+        workspaceRoot: env.repoDir,
+        lastUserInput: '/kb-init'
+      }, baseCtx);
+      assert.equal(
+        (step3LateTx?.injectSteps || []).some((s) => (s.systemMessage?.systemMessage || '').includes('天工知识资产与项目导航唤醒（/kb-init）')),
+        false,
+        '首步 USER_INPUT 迟到落盘应就地升级锚点而非重复注入'
+      );
+
+      // 同轮继续推进第 4 步仍不重复
+      const step4SameTurn = evaluateOnDemandConfigInject({
+        conversationId: convId,
+        invocationNum: 3,
+        initialNumSteps: 9,
+        workspaceRoot: env.repoDir,
+        lastUserInput: '/kb-init'
+      }, baseCtx);
+      assert.equal(
+        (step4SameTurn?.injectSteps || []).some((s) => (s.systemMessage?.systemMessage || '').includes('天工知识资产与项目导航唤醒（/kb-init）')),
+        false
+      );
+
+      // 新一轮用户再次发送相同的 /kb-init（新 USER_INPUT step_index=10）应重新唤醒 1 次，且该新轮第 2 步不重复
+      writeFileSync(txPath, [
+        JSON.stringify({ type: 'USER_INPUT', step_index: 0, created_at: '2026-12-29T10:00:00Z', content: '/kb-init' }),
+        JSON.stringify({ type: 'USER_INPUT', step_index: 10, created_at: '2026-12-29T10:05:00Z', content: '/kb-init' })
+      ].join('\n') + '\n', 'utf8');
+      const nextTurn1 = evaluateOnDemandConfigInject({
+        conversationId: convId,
+        invocationNum: 4,
+        initialNumSteps: 11,
+        workspaceRoot: env.repoDir,
+        lastUserInput: '/kb-init'
+      }, baseCtx);
+      assert.equal(
+        (nextTurn1?.injectSteps || []).some((s) => (s.systemMessage?.systemMessage || '').includes('天工知识资产与项目导航唤醒（/kb-init）')),
+        true,
+        '新一轮再次输入 /kb-init 应正常重新唤醒'
+      );
+      const nextTurn2 = evaluateOnDemandConfigInject({
+        conversationId: convId,
+        invocationNum: 5,
+        initialNumSteps: 15,
+        workspaceRoot: env.repoDir,
+        lastUserInput: '/kb-init'
+      }, baseCtx);
+      assert.equal(
+        (nextTurn2?.injectSteps || []).some((s) => (s.systemMessage?.systemMessage || '').includes('天工知识资产与项目导航唤醒（/kb-init）')),
+        false,
+        '新一轮后续步骤仍应去重'
+      );
+
+      // 2. 已建档重跑 /kb-init 分流（alreadyInitialized + recommendedAction: prefer_kb_sync）
+      initGitRepo(env.repoDir);
+      mkdirSync(join(env.repoDir, 'src', 'core'), { recursive: true });
+      writeFileSync(join(env.repoDir, 'src', 'core', 'app.mjs'), 'export const ok = 1;\n', 'utf8');
+      gitCommitAll(env.repoDir, 'init core');
+
+      const firstPreview = runProjectInit(env.repoDir, { dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.equal(firstPreview.plan.alreadyInitialized, false);
+      assert.equal(firstPreview.plan.capabilityDiscovery.recommendedAction, firstPreview.plan.capabilityDiscovery.strategy);
+
+      runProjectInit(env.repoDir, { apply: true, dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      const mapPath = join(env.repoDir, '.tiangong', 'project-map.md');
+      const rawMap = readFileSync(mapPath, 'utf8');
+      writeFileSync(mapPath, rawMap.replace(
+        new RegExp(`${PROJECT_MAP_SEMANTIC_START}[\\s\\S]*?${PROJECT_MAP_SEMANTIC_END}`),
+        [
+          PROJECT_MAP_SEMANTIC_START,
+          '## 架构语义区',
+          '',
+          '### 项目定位与主链路',
+          '- **DemoRepo** 是回归验证示例仓库。',
+          '',
+          '### 业务能力路由',
+          '- **核心运行**：主入口 `src/core/app.mjs`（运行主链路）。',
+          PROJECT_MAP_SEMANTIC_END
+        ].join('\n')
+      ), 'utf8');
+
+      const reinitPreview = runProjectInit(env.repoDir, { dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.equal(reinitPreview.plan.alreadyInitialized, true, '语义区已填实后重跑 init 应标记 alreadyInitialized');
+      assert.equal(reinitPreview.plan.capabilityDiscovery.recommendedAction, 'prefer_kb_sync');
+      assert.equal(formatProjectOpsText('init', reinitPreview).includes('优先使用 /kb-sync'), true);
+
+      // 2b. --local-only 已建档私有仓库：重跑默认 init（不传 --local-only）亦须精准识别已建档并引导 /kb-sync
+      const privEnv = makeTempEnv();
+      try {
+        initGitRepo(privEnv.repoDir);
+        mkdirSync(join(privEnv.repoDir, 'src', 'core'), { recursive: true });
+        writeFileSync(join(privEnv.repoDir, '.gitignore'), '.tiangong/\n', 'utf8');
+        writeFileSync(join(privEnv.repoDir, 'src', 'core', 'app.mjs'), 'export const ok = 1;\n', 'utf8');
+        gitCommitAll(privEnv.repoDir, 'init private ignored repo');
+
+        const privApply = runProjectInit(privEnv.repoDir, {
+          apply: true,
+          localOnly: true,
+          dataDir: privEnv.dataDir,
+          tiangongHome: privEnv.tiangongHome
+        });
+        assert.equal(privApply.ok, true);
+        const privMapPath = getPrivateProjectMapPath(privEnv.repoDir, {
+          dataDir: privEnv.dataDir,
+          tiangongHome: privEnv.tiangongHome
+        });
+        const privRaw = readFileSync(privMapPath, 'utf8');
+        writeFileSync(privMapPath, privRaw.replace(
+          new RegExp(`${PROJECT_MAP_SEMANTIC_START}[\\s\\S]*?${PROJECT_MAP_SEMANTIC_END}`),
+          [
+            PROJECT_MAP_SEMANTIC_START,
+            '## 架构语义区',
+            '',
+            '### 项目定位与主链路',
+            '- **PrivRepo** 是纯本机私有建档示例仓库。',
+            '',
+            '### 业务能力路由',
+            '- **核心运行**：主入口 `src/core/app.mjs`（运行主链路）。',
+            PROJECT_MAP_SEMANTIC_END
+          ].join('\n')
+        ), 'utf8');
+
+        const privReinit = runProjectInit(privEnv.repoDir, { dataDir: privEnv.dataDir, tiangongHome: privEnv.tiangongHome });
+        assert.equal(privReinit.plan.localOnly, true, '已建私有地图未显式传参时应沿用私有作用域');
+        assert.equal(privReinit.plan.alreadyInitialized, true, '私有已建档项目重跑 init 须识别 alreadyInitialized');
+        assert.equal(privReinit.plan.capabilityDiscovery.recommendedAction, 'prefer_kb_sync');
+        assert.equal(privReinit.plan.mapTarget, 'private:project-map.md');
+
+        const privCli = runContextOpsCli([
+          'init', '--workspace', privEnv.repoDir,
+          '--data-dir', privEnv.dataDir, '--home', privEnv.tiangongHome, '--json'
+        ]);
+        assert.equal(privCli.exitCode, 0);
+        const privCliJson = JSON.parse(privCli.stdout);
+        assert.equal(privCliJson.plan.alreadyInitialized, true, 'CLI 默认预览不传 --local-only 也应识别私有已建档');
+        assert.equal(privCliJson.plan.capabilityDiscovery.recommendedAction, 'prefer_kb_sync');
+      } finally {
+        privEnv.cleanup();
+      }
+
+      // 3. L1 主题词放宽至 120 字符：12 条简洁业务主题（97 字符）完整透出不折断，超 120 字符才折叠
+      const twelveTopics = [
+        '记忆演进与送达', '配额缓存与目录', '防中断与安全围栏', '知识建档与体检',
+        '会话洞察与编队', '开发服务器托管', '质量与工艺门禁', '侧栏控台与注入',
+        '跨宿主轻量适配', '热更新与发版打包', '对标仓库追踪', 'MCP与运维工具'
+      ];
+      const line12 = renderProjectMapAnchorLine({
+        filePath: mapPath,
+        displayPath: '.tiangong/project-map.md',
+        origin: 'shared',
+        summary: 'DemoRepo 摘要',
+        capabilityTopics: twelveTopics,
+        lastSyncedCommit: 'abc12345'
+      });
+      assert.equal(line12.includes('MCP与运维工具'), true, '97 字符内 12 条主题词应完整呈现不截断');
+      assert.equal(line12.includes('等12项'), false);
+
+      const lineLong = renderProjectMapAnchorLine({
+        filePath: mapPath,
+        displayPath: '.tiangong/project-map.md',
+        origin: 'shared',
+        summary: 'DemoRepo 摘要',
+        capabilityTopics: [...twelveTopics, '扩展能力甲', '扩展能力乙', '扩展能力丙', '扩展能力丁'],
+        lastSyncedCommit: 'abc12345'
+      });
+      assert.equal(lineLong.includes('等16项'), true, '超过 120 字符预算时仍应折叠并标总项数');
+
+      // 4. 项目地图（L1）翻阅率观测搭便车（共享路径 + Windows 反斜杠 + 私有路径 + 防跨项目误计）
+      const brainDir = join(env.root, 'brain-map-stats');
+      const wsPosix = env.repoDir.replace(/\\/g, '/');
+      const wsWin = env.repoDir.replace(/\//g, '\\');
+      const wsHash = workspaceHash(env.repoDir);
+      const mkTx = (id, lines) => {
+        const dir = join(brainDir, id, '.system_generated', 'logs');
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, 'transcript.jsonl'), lines.join('\n') + '\n', 'utf8');
+      };
+      // m1: 注入 L1 + Windows 反斜杠读取共享地图
+      mkTx('m1', [
+        JSON.stringify({ type: 'SYSTEM_MESSAGE', content: `【天工项目地图 L1】DemoRepo（${wsPosix}）${'x'.repeat(1300)}` }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [
+            { name: 'read_file', arguments: JSON.stringify({ Path: `${wsWin}\\.tiangong\\project-map.md` }) },
+            { name: 'read_file', arguments: JSON.stringify({ Path: `${wsWin}\\src\\core\\app.mjs` }) }
+          ]
+        })
+      ]);
+      // m2: 注入 L1 + 未读取地图
+      mkTx('m2', [
+        JSON.stringify({ type: 'SYSTEM_MESSAGE', content: `【天工项目地图 L1】DemoRepo（${wsPosix}）${'x'.repeat(1300)}` }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [
+            { name: 'read_file', arguments: JSON.stringify({ Path: `${wsPosix}/src/core/app.mjs` }) },
+            { name: 'mcp_agy-fast_fast_batch_search', arguments: '{}' }
+          ]
+        })
+      ]);
+      // m3: 注入 L1 + 读取私有地图路径
+      mkTx('m3', [
+        JSON.stringify({ type: 'SYSTEM_MESSAGE', content: `【天工项目地图 L1】DemoRepo（${wsPosix}）${'x'.repeat(1300)}` }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [
+            { name: 'read_file', arguments: JSON.stringify({ Path: `C:/Users/example/.tiangong/projects/${wsHash}/project-map.md` }) },
+            { name: 'read_file', arguments: JSON.stringify({ Path: `${wsPosix}/src/core/app.mjs` }) }
+          ]
+        })
+      ]);
+      // m4: 注入 L1 + 读取其他项目的 project-map.md（不得误计为本仓库翻阅）
+      mkTx('m4', [
+        JSON.stringify({ type: 'SYSTEM_MESSAGE', content: `【天工项目地图 L1】DemoRepo（${wsPosix}）${'x'.repeat(1300)}` }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [
+            { name: 'read_file', arguments: JSON.stringify({ Path: 'd:/other-repo/.tiangong/project-map.md' }) },
+            { name: 'mcp_agy-fast_fast_read_slices', arguments: JSON.stringify({ cwd: 'd:/other-repo', lineRanges: ['.tiangong/project-map.md:1-30'] }) },
+            { name: 'read_file', arguments: JSON.stringify({ Path: `${wsPosix}/src/core/app.mjs` }) }
+          ]
+        })
+      ]);
+      // m5: 未收到 SYSTEM_MESSAGE 注入，仅工具输出中读取了源码字面量「【天工项目地图 L1】」（不得虚高 injected 分母）
+      mkTx('m5', [
+        JSON.stringify({ type: 'USER_INPUT', content: `帮我查看 ${wsPosix} 的源码` }),
+        JSON.stringify({ type: 'GENERIC', content: `const marker = '【天工项目地图 L1】'; ${'x'.repeat(1300)}` }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [
+            { name: 'read_file', arguments: JSON.stringify({ Path: `${wsPosix}/src/core/app.mjs` }) },
+            { name: 'mcp_agy-fast_fast_batch_search', arguments: '{}' }
+          ]
+        })
+      ]);
+
+      const stats = collectCodegraphUsageStats(env.repoDir, { dataDir: env.dataDir, brainDir });
+      assert.equal(stats.projectMap.main.total, 5);
+      assert.equal(stats.projectMap.main.injected, 4, '工具返回中的源码字面量不得误计为 L1 注入样本');
+      assert.equal(stats.projectMap.main.readMap, 2, '仅命中本仓库共享与私有地图，不误计其他项目绝对路径或异仓 cwd 相对路径');
+      assert.equal(stats.projectMap.main.readAfterInject, 2);
+      assert.equal(stats.projectMap.main.readRate, 50);
+      assert.equal(stats.projectMap.main.readCalls, 2);
+
+      const auditReport = runUnifiedAssetAudit({
+        workspaceRoot: env.repoDir,
+        scope: 'project',
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome,
+        homeDir: env.homeDir,
+        brainDir
+      });
+      const auditText = formatUnifiedAssetAuditText(auditReport);
+      assert.equal(auditText.includes('项目地图（L1）主会话翻阅率：50%'), true);
     } finally {
       env.cleanup();
     }

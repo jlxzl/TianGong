@@ -390,7 +390,7 @@ describe('personal-rules-audit 膨胀体检、通道 I 与侧栏 RPC', () => {
         now: 1766700000000
       };
 
-      // I-1：明确意图唤醒托管规程 + 实时账单
+      // I-1：明确意图唤醒托管规程 + 实时账单；同轮后续工具步骤 initialNumSteps 递增时严禁重复刷屏
       const tidyRes = evaluateOnDemandConfigInject({
         conversationId: 'conv-tidy-1',
         invocationNum: 0,
@@ -398,6 +398,17 @@ describe('personal-rules-audit 膨胀体检、通道 I 与侧栏 RPC', () => {
         lastUserInput: '帮我整理一下个人规则，把太长的全局规则拆分建索引'
       }, baseCtx, {});
       assert.ok(tidyRes?.injectSteps?.some((s) => s.systemMessage.systemMessage.includes('【天工个人规则瘦身与节级索引托管规程')));
+      const tidyResStep2 = evaluateOnDemandConfigInject({
+        conversationId: 'conv-tidy-1',
+        invocationNum: 2,
+        initialNumSteps: 6,
+        lastUserInput: '帮我整理一下个人规则，把太长的全局规则拆分建索引'
+      }, baseCtx, {});
+      assert.equal(
+        Boolean(tidyResStep2?.injectSteps?.some((s) => s.systemMessage.systemMessage.includes('【天工个人规则瘦身与节级索引托管规程'))),
+        false,
+        '同一用户轮次 initialNumSteps 递增时不得重复注入个人规则整理规程'
+      );
 
       // I-2：普通新会话首轮触发 1 次轻提醒，随后 7 天冷却内不再重复
       const hint1 = evaluateOnDemandConfigInject({

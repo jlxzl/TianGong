@@ -2083,7 +2083,7 @@ export function renderProjectMapAnchorLine(anchor, { residentPaths = null } = {}
   let topicsLen = 0;
   for (const clean of allTopics) {
     const nextLen = topicsLen + (topics.length > 0 ? 1 : 0) + clean.length;
-    if (nextLen > 96 && topics.length > 0) break;
+    if (nextLen > 120 && topics.length > 0) break;
     topics.push(clean);
     topicsLen = nextLen;
   }

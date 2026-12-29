@@ -637,9 +637,9 @@ export function extractMatchedPathsFromToolCall(toolName, rawArgs, pathPredicate
 function readCurrentTurnContext(payload, ctx) {
   try {
     const transcriptPath = resolveTranscriptPath(payload, { appDataDir: ctx?.appDataDir });
-    if (!transcriptPath) return { entries: [], turnAnchor: '' };
+    if (!transcriptPath) return { entries: [], turnAnchor: '', userStepIndex: -1 };
     const entries = readTranscriptTailEntries(transcriptPath, UI_CRAFT_TRANSCRIPT_TAIL_BYTES);
-    if (entries.length === 0) return { entries: [], turnAnchor: '' };
+    if (entries.length === 0) return { entries: [], turnAnchor: '', userStepIndex: -1 };
     let lastUserIdx = -1;
     for (let i = entries.length - 1; i >= 0; i -= 1) {
       if (String(entries[i]?.type || '').toUpperCase() === 'USER_INPUT') {
@@ -647,16 +647,21 @@ function readCurrentTurnContext(payload, ctx) {
         break;
       }
     }
+    const userStepRaw = lastUserIdx >= 0 ? Number(entries[lastUserIdx]?.step_index) : NaN;
+    const userStepIndex = lastUserIdx >= 0
+      ? (Number.isFinite(userStepRaw) ? userStepRaw : lastUserIdx)
+      : -1;
     // 仅当 USER_INPUT 仍在尾窗内时用其步骤+时间锚定；超出 512KB 尾窗时改为基于 lastUserInput 的稳定指纹，防 entries[0] 随滑窗漂移导致每步重复提醒
     const turnAnchor = lastUserIdx >= 0
       ? `${entries[lastUserIdx].step_index ?? lastUserIdx}:${entries[lastUserIdx].created_at || ''}`
       : `tail:${hashText(String(payload?.lastUserInput || '').trim())}`;
     return {
       entries: lastUserIdx >= 0 ? entries.slice(lastUserIdx + 1) : entries,
-      turnAnchor
+      turnAnchor,
+      userStepIndex
     };
   } catch {
-    return { entries: [], turnAnchor: '' };
+    return { entries: [], turnAnchor: '', userStepIndex: -1 };
   }
 }
 
@@ -1442,6 +1447,39 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   }
 
   // 通道 I：个人规则托管整理 & 统一知识资产治理（/kb audit | init | sync）按需唤醒（零常驻前缀开销）
+  const evaluateUserTurnOnce = (stateKey, compactionCount) => {
+    const turnCtx = getTurnContext();
+    const ctxAnchor = turnCtx.turnAnchor || '';
+    const inputHash = createHash('sha256').update(lastUserInput).digest('hex').slice(0, 12);
+    const turnAnchor = ctxAnchor ? `${ctxAnchor}:${inputHash}` : `input:${inputHash}`;
+    const prev = getStateKey(stateKey, { dataDir, now });
+    const stepNow = Number(payload?.initialNumSteps || 0);
+    const sameCompaction = Boolean(prev && Number(prev.compactionCount || 0) === compactionCount);
+    if (sameCompaction && prev.turnAnchor === turnAnchor) {
+      return { shouldInject: false, record: null };
+    }
+    // 首步时 transcript 若尚未写入 USER_INPUT，后续步补齐稳定锚点且仍属同一轮发言时就地升级状态、不再重复注入
+    const isLateTranscriptSameTurn = Boolean(
+      sameCompaction &&
+      !prev.ctxAnchor &&
+      ctxAnchor &&
+      prev.inputHash === inputHash &&
+      (turnCtx.userStepIndex < 0 || turnCtx.userStepIndex <= Number(prev.initialNumSteps || 0))
+    );
+    const record = {
+      turnAnchor,
+      ctxAnchor,
+      inputHash,
+      initialNumSteps: stepNow,
+      compactionCount,
+      injectedAt: now
+    };
+    if (isLateTranscriptSameTurn) {
+      if (!ctx.dryRun) markStateKey(stateKey, record, { dataDir, now });
+      return { shouldInject: false, record: null };
+    }
+    return { shouldInject: true, record };
+  };
   const kbIntent = (!isChild && !hasEscapeHatch(lastUserInput, '#skip-kb')) ? detectKbIntent(lastUserInput) : null;
   const isTidyIntent = (!isChild && !hasEscapeHatch(lastUserInput, '#skip-personal-audit'))
     ? detectPersonalRulesTidyIntent(lastUserInput)
@@ -1449,14 +1487,13 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
   const kbMentionsMemoryOrProject = /(?:记忆|外部导入|项目文档|项目地图|索引)/.test(extractUserRequestPlainText(lastUserInput));
   if (kbIntent && (kbIntent.explicit || !isTidyIntent || kbMentionsMemoryOrProject)) {
     const compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
-    const turnAnchor = `${Number(payload?.initialNumSteps || 0)}:${createHash('sha256').update(lastUserInput).digest('hex').slice(0, 12)}`;
     const kbKey = `${conversationId}::onDemandKb:${kbIntent.mode}`;
-    const prevKb = getStateKey(kbKey, { dataDir, now });
-    if (!prevKb || prevKb.turnAnchor !== turnAnchor || Number(prevKb.compactionCount || 0) !== compactionCount) {
+    const turnCheck = evaluateUserTurnOnce(kbKey, compactionCount);
+    if (turnCheck.shouldInject) {
       const wsHint = resolveWorkspaceHintFromPayload(payload, ctx);
       const protocolText = buildKbAwakeningProtocolText(kbIntent.mode, wsHint);
       if (!ctx.dryRun) {
-        markStateKey(kbKey, { turnAnchor, compactionCount, injectedAt: now }, { dataDir, now });
+        markStateKey(kbKey, turnCheck.record, { dataDir, now });
         emitInjectSignal('kb_ops', kbIntent.explicit ? `slash_${kbIntent.mode}` : `intent_${kbIntent.mode}`);
       }
       injectSteps.push({
@@ -1477,14 +1514,13 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
     };
     if (isTidyIntent) {
       const compactionCount = countTranscriptCompactions(conversationId, { appDataDir: ctx.appDataDir, dataDir, now });
-      const turnAnchor = `${Number(payload?.initialNumSteps || 0)}:${createHash('sha256').update(lastUserInput).digest('hex').slice(0, 12)}`;
       const tidyKey = `${conversationId}::onDemandPersonalRulesTidy`;
-      const prevTidy = getStateKey(tidyKey, { dataDir, now });
-      if (!prevTidy || prevTidy.turnAnchor !== turnAnchor || Number(prevTidy.compactionCount || 0) !== compactionCount) {
+      const turnCheck = evaluateUserTurnOnce(tidyKey, compactionCount);
+      if (turnCheck.shouldInject) {
         const report = auditPersonalRules(auditOpts);
         const protocolText = buildPersonalRulesTidyProtocolText(report);
         if (!ctx.dryRun) {
-          markStateKey(tidyKey, { turnAnchor, compactionCount, injectedAt: now }, { dataDir, now });
+          markStateKey(tidyKey, turnCheck.record, { dataDir, now });
           emitInjectSignal('personal_rules_tidy', 'user_intent');
         }
         injectSteps.push({

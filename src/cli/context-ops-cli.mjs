@@ -640,7 +640,7 @@ export function runContextOpsCli(argv = process.argv.slice(2)) {
       const res = runProjectInit(ws, {
         ...common,
         apply: Boolean(flags.apply),
-        localOnly: Boolean(flags['local-only']),
+        ...(flags['local-only'] !== undefined ? { localOnly: Boolean(flags['local-only']) } : {}),
         linkAgents: Boolean(flags['link-agents'])
       });
       if (!res.ok) {

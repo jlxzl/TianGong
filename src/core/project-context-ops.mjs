@@ -1522,11 +1522,19 @@ export function runProjectInit(workspaceRoot, opts = {}) {
   if (!snapshot.ok) return snapshot;
 
   const apply = Boolean(opts.apply);
-  const localOnly = Boolean(opts.localOnly);
+  const watermark = readProjectSyncWatermark(snapshot.workspaceRoot, opts);
+  const sharedMapPath = getRepoTiangongPath(snapshot.workspaceRoot, 'projectMap');
+  const privateMapPath = getPrivateProjectMapPath(snapshot.workspaceRoot, opts);
+  const sharedMapExists = Boolean(sharedMapPath && existsSync(sharedMapPath));
+  const privateMapExists = Boolean(privateMapPath && existsSync(privateMapPath));
+  // 未显式指定 localOnly 时，若仅存在私有地图（例如已按 --local-only 建档）则在预览及已锁定私有水位/忽略仓下沿用私有作用域
+  const autoPrivateExisting = opts.localOnly === undefined
+    && !sharedMapExists
+    && privateMapExists
+    && (Boolean(watermark?.localOnly) || (snapshot.git?.ignoredPaths || []).length > 0 || !apply);
+  const localOnly = opts.localOnly !== undefined ? Boolean(opts.localOnly) : autoPrivateExisting;
   const linkAgents = Boolean(opts.linkAgents);
-  const targetMapPath = localOnly
-    ? getPrivateProjectMapPath(snapshot.workspaceRoot, opts)
-    : getRepoTiangongPath(snapshot.workspaceRoot, 'projectMap');
+  const targetMapPath = localOnly ? privateMapPath : sharedMapPath;
   const existingMap = targetMapPath && existsSync(targetMapPath) ? readFileSync(targetMapPath, 'utf8') : '';
   const previewAutoBlock = renderProjectMapAutoBlock(snapshot, { localOnly });
   const previewMapContent = mergeProjectMapContent(existingMap, previewAutoBlock, snapshot);
@@ -1552,7 +1560,13 @@ export function runProjectInit(workspaceRoot, opts = {}) {
   const confirmReasons = [];
   if (brokenCandidateDocs.length > 0) confirmReasons.push('candidate_docs_broken_links');
   if (linkAgents) confirmReasons.push('explicit_agents_link');
-  const capabilityDiscovery = buildCapabilityDiscoveryHints(snapshot);
+  const semanticNeedsFill = hasUnfilledSemanticPlaceholder(previewMapContent);
+  const alreadyInitialized = Boolean(existingMap && !semanticNeedsFill);
+  const baseDiscovery = buildCapabilityDiscoveryHints(snapshot);
+  const capabilityDiscovery = {
+    ...baseDiscovery,
+    recommendedAction: alreadyInitialized ? 'prefer_kb_sync' : baseDiscovery.strategy
+  };
 
   const plan = {
     projectKind: snapshot.projectKind,
@@ -1563,7 +1577,8 @@ export function runProjectInit(workspaceRoot, opts = {}) {
     l1DeliveryMode: 'session_start_anchor',
     mapTarget: localOnly ? 'private:project-map.md' : REPO_REL.projectMap,
     mapAction: existingMap ? 'refresh_auto_preserve_semantic' : 'create_map',
-    semanticNeedsFill: hasUnfilledSemanticPlaceholder(previewMapContent),
+    alreadyInitialized,
+    semanticNeedsFill,
     capabilityDiscovery,
     newDocSourcesToMount: newSourcesToMount,
     brokenCandidateDocs,
@@ -1889,7 +1904,9 @@ export function formatProjectOpsText(mode, res) {
       `- L1 生效通道：天工 SessionStart 自动投递极薄索引（零改 AGENTS.md、零缓存抖动，共享与 --local-only 均生效）`,
       `- 推荐挂入 L2 文档源：${res.plan.newDocSourcesToMount.length > 0 ? res.plan.newDocSourcesToMount.map((s) => `${s.path}${s.exclude?.length ? `(排除 ${s.exclude.length} 归档目录)` : ''}`).join(', ') : '无新增（已全部挂载或暂无 docs）'}`,
       `- 本项目存量活跃记忆：${res.plan.existingProjectMemoriesCount || 0} 条（填写语义区时严禁复述已有记忆）`,
-      `- 业务域实证建议：${res.plan.capabilityDiscovery?.strategy === 'subagent_domain_dive' ? `建议按模块域派 1–2 个只读 research 子代理下钻摸底（命中 ${res.plan.capabilityDiscovery.nonTestModuleCount} 个业务模块）` : '直接核实关键入口与 CodeGraph'}`,
+      `- 业务域实证建议：${res.plan.alreadyInitialized
+        ? `本项目已完成建档（语义区已填实），日常增量更新请优先使用 /kb-sync；仅当明确需要全量重审业务路由时再${res.plan.capabilityDiscovery?.strategy === 'subagent_domain_dive' ? `按模块域派 1–2 个只读 research 子代理下钻（命中 ${res.plan.capabilityDiscovery.nonTestModuleCount} 个业务模块）` : '直接核实关键入口与 CodeGraph'}`
+        : (res.plan.capabilityDiscovery?.strategy === 'subagent_domain_dive' ? `建议按模块域派 1–2 个只读 research 子代理下钻摸底（命中 ${res.plan.capabilityDiscovery.nonTestModuleCount} 个业务模块）` : '直接核实关键入口与 CodeGraph')}`,
       `- 默认直通状态：${res.plan.autoApplySafe ? `可直接免确认落盘（推荐模式：${res.plan.recommendedMode === 'local_only' ? '--local-only' : '共享模式'}）` : `存在需确认项（${res.plan.confirmReasons.join(', ')}）`}`,
       `- CodeGraph（L3）：${res.snapshot.codegraph.indexed ? '已索引' : (res.plan.suggestCodegraphInit ? '未索引，建议按需执行 codegraph init' : '无需强制建立')}`
     ];

@@ -316,7 +316,11 @@ export function collectCodegraphUsageStats(workspaceRoot, opts = {}) {
     sinceDays,
     skippedFiles: 0,
     main: { total: 0, injected: 0, usedCg: 0, triggerRate: null, cgCalls: 0, batchSearchCalls: 0, cgSearchShare: null },
-    subagent: { total: 0, injected: 0, usedCg: 0, triggerRate: null, cgCalls: 0, batchSearchCalls: 0, cgSearchShare: null }
+    subagent: { total: 0, injected: 0, usedCg: 0, triggerRate: null, cgCalls: 0, batchSearchCalls: 0, cgSearchShare: null },
+    projectMap: {
+      main: { total: 0, injected: 0, readMap: 0, readAfterInject: 0, readRate: null, readCalls: 0 },
+      subagent: { total: 0, injected: 0, readMap: 0, readAfterInject: 0, readRate: null, readCalls: 0 }
+    }
   };
 
   if (!existsSync(brainDir)) return base;
@@ -353,8 +357,12 @@ export function collectCodegraphUsageStats(workspaceRoot, opts = {}) {
   }
 
   const wsNormLow = normalizeSlashes(ctx.normRoot).replace(/\/+$/, '').toLowerCase();
+  const wsHashLow = computeWorkspaceHash(ctx.normRoot).toLowerCase();
   const wsWinEscapedLow = wsNormLow.replace(/\//g, '\\\\');
   const wsWinDoubleEscapedLow = wsNormLow.replace(/\//g, '\\\\\\\\');
+  const sharedMapAbsLow = `${wsNormLow}/.tiangong/project-map.md`;
+  const privateMapSuffixLow = `/${wsHashLow}/project-map.md`;
+  const relMapRe = /(?:^|["'\s])(?:\.\/)?\.tiangong\/project-map\.md(?:$|["'\s:#])/;
   base.sampled = true;
 
   for (const c of convFiles) {
@@ -372,16 +380,23 @@ export function collectCodegraphUsageStats(workspaceRoot, opts = {}) {
 
     let isSub = subIds.has(c.id);
     const hasInject = raw.includes('天工 CodeGraph 已索引') || raw.includes('压缩后锚点重注·CodeGraph');
+    let hasMapInject = false;
     let cgCalls = 0;
     let batchCalls = 0;
     let readOrEdit = 0;
+    let mapReadCalls = 0;
     let checkedFirstUser = false;
 
     for (const line of raw.split('\n')) {
       if (!line) continue;
       let step;
       try { step = JSON.parse(line); } catch { continue; }
-      if (!checkedFirstUser && step.type === 'USER_INPUT') {
+      const stepType = String(step.type || '').toUpperCase();
+      if (stepType === 'SYSTEM_MESSAGE') {
+        const sysText = String(step.content || step.text || '');
+        if (sysText.includes('【天工项目地图 L1】')) hasMapInject = true;
+      }
+      if (!checkedFirstUser && stepType === 'USER_INPUT') {
         checkedFirstUser = true;
         const txt = String(step.content || step.text || '');
         if (/^(?:\[delegate\]|只读调研|独立只读代码审查|【审查)/.test(txt.trim())) isSub = true;
@@ -397,6 +412,34 @@ export function collectCodegraphUsageStats(workspaceRoot, opts = {}) {
           } else if (name === 'read_file' || name === 'edit_file' || name === 'write_file' || name.includes('fast_apply_edits')) {
             readOrEdit += 1;
           }
+          if (
+            name === 'read_file' ||
+            name === 'view_file' ||
+            name === 'read_files' ||
+            name === 'read_multiple_files' ||
+            name.includes('fast_read_slices') ||
+            name.includes('fast_read_files')
+          ) {
+            const argNorm = argStr.replace(/\\+/g, '/').toLowerCase();
+            if (argNorm.includes(sharedMapAbsLow) || argNorm.includes(privateMapSuffixLow)) {
+              mapReadCalls += 1;
+            } else if (relMapRe.test(argNorm)) {
+              let parsedArgs = null;
+              if (tc.arguments && typeof tc.arguments === 'object') {
+                parsedArgs = tc.arguments;
+              } else if (tc.args && typeof tc.args === 'object') {
+                parsedArgs = tc.args;
+              } else if (typeof tc.arguments === 'string') {
+                try { parsedArgs = JSON.parse(tc.arguments); } catch { /* ignore */ }
+              }
+              const rawCwd = typeof parsedArgs?.cwd === 'string'
+                ? parsedArgs.cwd.replace(/^"+|"+$/g, '').trim()
+                : '';
+              const normToolCwd = rawCwd ? rawCwd.replace(/\\+/g, '/').replace(/\/+$/, '').toLowerCase() : '';
+              const cwdMatchesWs = !normToolCwd || normToolCwd === wsNormLow || normToolCwd.startsWith(`${wsNormLow}/`);
+              if (cwdMatchesWs) mapReadCalls += 1;
+            }
+          }
         }
       }
     }
@@ -408,6 +451,13 @@ export function collectCodegraphUsageStats(workspaceRoot, opts = {}) {
     if (cgCalls > 0) bucket.usedCg += 1;
     bucket.cgCalls += cgCalls;
     bucket.batchSearchCalls += batchCalls;
+
+    const pmBucket = isSub ? base.projectMap.subagent : base.projectMap.main;
+    pmBucket.total += 1;
+    if (hasMapInject) pmBucket.injected += 1;
+    if (mapReadCalls > 0) pmBucket.readMap += 1;
+    if (hasMapInject && mapReadCalls > 0) pmBucket.readAfterInject += 1;
+    pmBucket.readCalls += mapReadCalls;
   }
 
   for (const b of [base.main, base.subagent]) {
@@ -415,6 +465,16 @@ export function collectCodegraphUsageStats(workspaceRoot, opts = {}) {
     b.triggerRate = denom > 0 ? Number(((b.usedCg / denom) * 100).toFixed(1)) : null;
     const searchTotal = b.cgCalls + b.batchSearchCalls;
     b.cgSearchShare = searchTotal > 0 ? Number(((b.cgCalls / searchTotal) * 100).toFixed(1)) : null;
+  }
+
+  for (const pm of [base.projectMap.main, base.projectMap.subagent]) {
+    if (pm.injected > 0) {
+      pm.readRate = Number(((pm.readAfterInject / pm.injected) * 100).toFixed(1));
+    } else if (pm.total > 0 && pm.readMap > 0) {
+      pm.readRate = Number(((pm.readMap / pm.total) * 100).toFixed(1));
+    } else {
+      pm.readRate = null;
+    }
   }
 
   return base;
@@ -1548,6 +1608,16 @@ export function formatUnifiedAssetAuditText(report) {
         `- 近 ${cg.sinceDays} 天主会话：触发率 ${cg.main.triggerRate !== null ? `${cg.main.triggerRate}%` : '无样本'}（${cg.main.usedCg}/${cg.main.injected || cg.main.total} 会话，调用 ${cg.main.cgCalls} 次，占搜索 ${cg.main.cgSearchShare !== null ? `${cg.main.cgSearchShare}%` : '-'}）`,
         `- 近 ${cg.sinceDays} 天子代理：触发率 ${cg.subagent.triggerRate !== null ? `${cg.subagent.triggerRate}%` : '无样本'}（${cg.subagent.usedCg}/${cg.subagent.injected || cg.subagent.total} 会话，调用 ${cg.subagent.cgCalls} 次，占搜索 ${cg.subagent.cgSearchShare !== null ? `${cg.subagent.cgSearchShare}%` : '-'}）`
       );
+      const pm = cg.projectMap?.main;
+      if (pm) {
+        if (pm.injected > 0) {
+          lines.push(`- 近 ${cg.sinceDays} 天项目地图（L1）主会话翻阅率：${pm.readRate}%（L1 注入 ${pm.injected} 会话中翻阅 ${pm.readAfterInject} 会话，累计翻阅 ${pm.readMap} 会话 / ${pm.readCalls} 次）`);
+        } else if (pm.readMap > 0) {
+          lines.push(`- 近 ${cg.sinceDays} 天项目地图（L1）主会话翻阅：${pm.readMap}/${pm.total} 会话（读取 ${pm.readCalls} 次，暂未检测到 L1 注入样本）`);
+        } else {
+          lines.push(`- 近 ${cg.sinceDays} 天项目地图（L1）主会话翻阅率：无样本（暂未检测到 L1 注入或翻阅记录）`);
+        }
+      }
     }
   }
 
