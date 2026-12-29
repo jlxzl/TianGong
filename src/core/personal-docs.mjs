@@ -1921,9 +1921,11 @@ const MAX_PROJECT_MAP_ANCHOR_BYTES = 32 * 1024;
 const PROJECT_MAP_SEMANTIC_START_MARK = '<!-- tg:semantic-start -->';
 const PROJECT_MAP_SEMANTIC_END_MARK = '<!-- tg:semantic-end -->';
 
+const CAPABILITY_SECTION_HEADING_RE = /^###\s*(?:业务能力路由|业务路由|业务主线|核心能力路由|Capability\s+Map)/i;
+
 function extractProjectMapSummary(rawText) {
   const src = String(rawText || '').replace(/^\uFEFF/, '');
-  if (!src.trim()) return { summary: '', hasUnfilledPlaceholder: false };
+  if (!src.trim()) return { summary: '', hasUnfilledPlaceholder: false, capabilityTopics: [] };
   const sIdx = src.indexOf(PROJECT_MAP_SEMANTIC_START_MARK);
   const eIdx = src.indexOf(PROJECT_MAP_SEMANTIC_END_MARK);
   const body = (sIdx >= 0 && eIdx > sIdx)
@@ -1931,23 +1933,44 @@ function extractProjectMapSummary(rawText) {
     : src;
   const hasUnfilledPlaceholder = /（待补充/.test(body);
   let summary = '';
+  const capabilityTopics = [];
+  let inCapabilitySection = false;
   for (const rawLine of body.split(/\r?\n/)) {
     const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('<!--') || trimmed.startsWith('|')) continue;
+    if (!trimmed || trimmed.startsWith('<!--')) continue;
+    if (trimmed.startsWith('#')) {
+      inCapabilitySection = CAPABILITY_SECTION_HEADING_RE.test(trimmed);
+      continue;
+    }
+    if (trimmed.startsWith('|')) continue;
     if (/（待补充/.test(trimmed)) continue;
-    const cleaned = trimmed
-      .replace(/^[-*+]\s+/, '')
-      .replace(/^\*\*[^*]{1,24}\*\*\s*[：:]\s*/, '')
-      .replace(/\*\*([^*]+)\*\*/g, '$1')
-      .replace(/`([^`]+)`/g, '$1')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (cleaned.length >= 6) {
-      summary = cleaned;
-      break;
+    if (inCapabilitySection) {
+      const topicMatch = trimmed.match(/^[-*+]\s+\*\*([^*]{2,28})\*\*/);
+      if (topicMatch) {
+        const cleanTopic = topicMatch[1]
+          .replace(/^\d+[.、)\]]\s*/, '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 18);
+        if (cleanTopic.length >= 2 && !capabilityTopics.includes(cleanTopic)) {
+          capabilityTopics.push(cleanTopic);
+        }
+      }
+    }
+    if (!summary) {
+      const cleaned = trimmed
+        .replace(/^[-*+]\s+/, '')
+        .replace(/^\*\*[^*]{1,24}\*\*\s*[：:]\s*/, '')
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleaned.length >= 6) {
+        summary = cleaned;
+      }
     }
   }
-  return { summary, hasUnfilledPlaceholder };
+  return { summary, hasUnfilledPlaceholder, capabilityTopics };
 }
 
 /**
@@ -2008,12 +2031,17 @@ export function loadProjectMapAnchor(workspaceRoot, opts = {}) {
       const read = readRuleFile(realCand, MAX_PROJECT_MAP_ANCHOR_BYTES);
       if (!read.exists || read.text === null) continue;
       const rawText = read.text;
-      const { summary, hasUnfilledPlaceholder } = extractProjectMapSummary(rawText);
+      const { summary, hasUnfilledPlaceholder, capabilityTopics } = extractProjectMapSummary(rawText);
       // 尚未填实语义区的纯空壳地图不送达，避免污染开局上下文
       if (hasUnfilledPlaceholder && !summary) continue;
-      const safeSummary = summary
-        ? redactCredentialText(summary).slice(0, 110)
-        : '';
+      const rawSummary = summary ? redactCredentialText(summary) : '';
+      const safeSummary = rawSummary.length > 110
+        ? `${rawSummary.slice(0, 109).replace(/[，、；：,\s]+$/, '')}…`
+        : rawSummary;
+      const safeTopics = (capabilityTopics || [])
+        .map((t) => redactCredentialText(t).trim().slice(0, 18))
+        .filter((t) => t.length >= 2)
+        .slice(0, 20);
       const matchPaths = [realCand];
       if (cand.origin === 'shared' && rawLogicalSharedPath && rawLogicalSharedPath !== realCand) {
         matchPaths.push(rawLogicalSharedPath);
@@ -2024,6 +2052,7 @@ export function loadProjectMapAnchor(workspaceRoot, opts = {}) {
         displayPath: cand.displayPath,
         origin: cand.origin,
         summary: safeSummary,
+        capabilityTopics: safeTopics,
         lastSyncedCommit: lastSyncedCommit.slice(0, 8),
         semanticPending: hasUnfilledPlaceholder
       };
@@ -2047,8 +2076,23 @@ export function renderProjectMapAnchorLine(anchor, { residentPaths = null } = {}
   }
   const originTag = anchor.origin === 'private' ? '（本机私有）' : '';
   const commitTag = anchor.lastSyncedCommit ? `，基线 ${anchor.lastSyncedCommit}` : '';
-  if (anchor.summary) {
-    return `【天工项目地图 L1】${anchor.summary}｜架构骨架与模块边界按需 read_file：${anchor.displayPath}${originTag}${commitTag}`;
+  const allTopics = (Array.isArray(anchor.capabilityTopics) ? anchor.capabilityTopics : [])
+    .map((t) => String(t || '').trim())
+    .filter(Boolean);
+  const topics = [];
+  let topicsLen = 0;
+  for (const clean of allTopics) {
+    const nextLen = topicsLen + (topics.length > 0 ? 1 : 0) + clean.length;
+    if (nextLen > 96 && topics.length > 0) break;
+    topics.push(clean);
+    topicsLen = nextLen;
   }
-  return `【天工项目地图 L1】已建档（按需 read_file：${anchor.displayPath}${originTag}${commitTag}）`;
+  const moreSuffix = allTopics.length > topics.length ? ` 等${allTopics.length}项` : '';
+  const routeLabel = topics.length > 0
+    ? `业务路由（${topics.join('/')}${moreSuffix}）按需 read_file`
+    : '架构骨架与模块边界按需 read_file';
+  if (anchor.summary) {
+    return `【天工项目地图 L1】${anchor.summary}｜${routeLabel}：${anchor.displayPath}${originTag}${commitTag}`;
+  }
+  return `【天工项目地图 L1】已建档（${routeLabel}：${anchor.displayPath}${originTag}${commitTag}）`;
 }

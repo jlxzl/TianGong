@@ -2628,4 +2628,201 @@ describe('新/旧项目建档（init）、Git 水位线增量同步（sync）与
       env.cleanup();
     }
   });
+
+  it('业务能力路由建档直通判别、L1 主题词透出与 sync 软语义漂移（锚点/高热模块/L2 单边过期）闭环', () => {
+    const env = makeTempEnv();
+    try {
+      // 准备包含多业务模块（含 .NET 风格带点目录名）、L2 文档与单测目录的 Git 仓库
+      initGitRepo(env.repoDir);
+      mkdirSync(join(env.repoDir, 'src', 'voice'), { recursive: true });
+      mkdirSync(join(env.repoDir, 'src', 'billing'), { recursive: true });
+      mkdirSync(join(env.repoDir, 'src', 'App.Wcs.Core'), { recursive: true });
+      mkdirSync(join(env.repoDir, 'docs'), { recursive: true });
+      mkdirSync(join(env.repoDir, 'test'), { recursive: true });
+      writeFileSync(join(env.repoDir, 'package.json'), JSON.stringify({ name: 'voice-app', scripts: { test: 'node --test' } }), 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'voice', 'bar.mjs'), 'export const bar = 1;\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'voice', 'vad.mjs'), 'export const vad = 1;\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'voice', 'gateway.mjs'), 'export const gw = 1;\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'billing', 'ledger.mjs'), 'export const ledger = 1;\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'billing', 'invoice.mjs'), 'export const inv = 1;\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'billing', 'refund.mjs'), 'export const ref = 1;\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'App.Wcs.Core', 'Task.cs'), 'class Task {}\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'App.Wcs.Core', 'Crane.cs'), 'class Crane {}\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'App.Wcs.Core', 'Bin.cs'), 'class Bin {}\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'test', 'voice.test.mjs'), 'export const t = 1;\n', 'utf8');
+      writeFileSync(
+        join(env.repoDir, 'docs', 'voice-guide.md'),
+        '# 语音设计指南\n\n语音网关位于 `src/voice/gateway.mjs`，设备调度核心见 `src/App.Wcs.Core/`。\n',
+        'utf8'
+      );
+      gitCommitAll(env.repoDir, 'init voice app');
+
+      // 1. init 预览：无死链时 autoApplySafe 为 true，默认模板包含「业务能力路由」且空壳不被 L1 投递
+      const preview = runProjectInit(env.repoDir, { dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.equal(preview.ok, true);
+      assert.equal(preview.plan.autoApplySafe, true);
+      assert.equal(preview.plan.recommendedMode, 'shared');
+      assert.deepEqual(preview.plan.confirmReasons, []);
+      assert.equal(preview.plan.capabilityDiscovery.strategy, 'direct_inspect');
+      assert.equal(preview.plan.capabilityDiscovery.candidateModules.includes('src/voice'), true);
+
+      const applied = runProjectInit(env.repoDir, { apply: true, dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.equal(applied.ok, true);
+      const mapPath = join(env.repoDir, '.tiangong', 'project-map.md');
+      const skeleton = readFileSync(mapPath, 'utf8');
+      assert.equal(skeleton.includes('### 业务能力路由'), true);
+      assert.equal(
+        loadProjectMapAnchor(env.repoDir, { dataDir: env.dataDir, tiangongHome: env.tiangongHome }),
+        null,
+        '新版业务能力路由模板未填实前不得送达开局 L1'
+      );
+
+      // 2. 填实「业务能力路由」语义区并锁定基线，验证 L1 开局 1 行索引自动透出业务主题词
+      writeFileSync(mapPath, skeleton.replace(
+        new RegExp(`${PROJECT_MAP_SEMANTIC_START}[\\s\\S]*?${PROJECT_MAP_SEMANTIC_END}`),
+        [
+          PROJECT_MAP_SEMANTIC_START,
+          '## 架构语义区',
+          '',
+          '### 项目定位与主链路',
+          '- **VoiceApp** 是语音交互与计费示范应用。',
+          '',
+          '### 业务能力路由',
+          '- **语音体验**：交互 `src/voice/bar.mjs` -> 端点检测 `src/voice/vad.mjs` -> 网关 `src/voice/gateway.mjs`；L2 `docs/voice-guide.md`。',
+          '- **计费结算**：账本 `src/billing/ledger.mjs` -> 开票 `src/billing/invoice.mjs`。',
+          '- **设备调度**：核心目录 `src/App.Wcs.Core/`。',
+          '',
+          '### 规则未覆盖的工程边界与已实证红线',
+          '- 语音链路与计费链路按目录物理隔离。',
+          PROJECT_MAP_SEMANTIC_END
+        ].join('\n')
+      ), 'utf8');
+
+      // 先提交地图与 policy，再推进水位线建立干净基线
+      execFileSync('git', ['add', '.'], { cwd: env.repoDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'add map'], { cwd: env.repoDir, stdio: 'ignore' });
+      const baseSync = runProjectSync(env.repoDir, {
+        refreshAuto: true,
+        advanceWatermark: true,
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(baseSync.ok, true);
+      assert.equal(baseSync.drift.needsSemanticUpdate, false);
+      assert.equal(baseSync.drift.needsSemanticReview, false);
+
+      const anchor = loadProjectMapAnchor(env.repoDir, { dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.ok(anchor);
+      assert.deepEqual(anchor.capabilityTopics, ['语音体验', '计费结算', '设备调度']);
+      const anchorLine = renderProjectMapAnchorLine(anchor);
+      assert.equal(anchorLine.includes('业务路由（语音体验/计费结算/设备调度）按需 read_file'), true);
+
+      // 3. 仅改纯单测文件（不改业务源码、不触及锚点）不应误触发高热业务模块或锚点触达
+      writeFileSync(join(env.repoDir, 'test', 'voice.test.mjs'), 'export const t = 2;\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'test', 'voice2.test.mjs'), 'export const t2 = 1;\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'test', 'voice3.test.mjs'), 'export const t3 = 1;\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: env.repoDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'add unit tests only'], { cwd: env.repoDir, stdio: 'ignore' });
+      const testOnlySync = runProjectSync(env.repoDir, {
+        refreshAuto: false,
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(testOnlySync.drift.needsSemanticUpdate, false);
+      assert.equal(testOnlySync.drift.needsSemanticReview, false, '纯单测目录变更不得误触发业务语义复核线索');
+
+      // 4. 在原目录内大改业务源码：修改地图与 L2 锚点 src/voice/gateway.mjs + 批量改 src/billing 3 个非测试文件 + .NET 带点目录 src/App.Wcs.Core/ 3 个 .cs 文件
+      writeFileSync(join(env.repoDir, 'src', 'voice', 'gateway.mjs'), 'export const gw = 2;\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'billing', 'ledger.mjs'), 'export const ledger = 2;\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'billing', 'invoice.mjs'), 'export const inv = 2;\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'billing', 'refund.mjs'), 'export const ref = 2;\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'App.Wcs.Core', 'Task.cs'), 'class Task { int v = 2; }\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'App.Wcs.Core', 'Crane.cs'), 'class Crane { int v = 2; }\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'src', 'App.Wcs.Core', 'Bin.cs'), 'class Bin { int v = 2; }\n', 'utf8');
+      execFileSync('git', ['add', '.'], { cwd: env.repoDir, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'refactor voice gateway, billing and wcs core'], { cwd: env.repoDir, stdio: 'ignore' });
+
+      const softSync = runProjectSync(env.repoDir, {
+        refreshAuto: true,
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(softSync.drift.needsSemanticUpdate, false, '原目录内无增删与死链时硬漂移仍为 false');
+      assert.equal(softSync.drift.needsSemanticReview, true, '锚点改动+高热模块+L2单边过期应触发软语义复核线索');
+      assert.equal(
+        softSync.drift.touchedAnchoredPaths.some((t) => t.path === 'src/voice/gateway.mjs'),
+        true,
+        '应命中地图语义区锚点 src/voice/gateway.mjs'
+      );
+      assert.equal(
+        softSync.drift.touchedAnchoredPaths.some((t) => t.path === 'src/App.Wcs.Core' && t.kind === 'dir' && t.changedCount === 3),
+        true,
+        '带点 .NET 目录名 src/App.Wcs.Core/ 不得误判为文件扩展名，应命中目录锚点'
+      );
+      assert.equal(
+        softSync.drift.touchedAnchoredPaths.some((t) => t.path === 'src'),
+        false,
+        '不得把自动事实区的顶层目录表误当成语义区锚点'
+      );
+      const billingMod = softSync.drift.changedModulesSummary.find((m) => m.module === 'src/billing');
+      assert.ok(billingMod && billingMod.changedFiles === 3, '应聚合 src/billing 3 个非测试源码变动');
+      assert.equal(
+        softSync.drift.staleDocsHints.some(
+          (s) => s.doc === 'docs/voice-guide.md'
+            && s.touchedPaths.includes('src/voice/gateway.mjs')
+            && s.touchedPaths.includes('src/App.Wcs.Core')
+        ),
+        true,
+        'docs/voice-guide.md 未同步更新时应报文件与带点目录双重单边过期线索'
+      );
+      assert.equal(
+        softSync.drift.recentCommits.some((c) => c.subject.includes('refactor voice gateway')),
+        true,
+        '应携带区间最近提交摘要'
+      );
+      const formattedText = formatProjectOpsText('sync', softSync);
+      assert.equal(formattedText.includes('业务语义复核线索'), true);
+      assert.equal(formattedText.includes('语义锚点触达'), true);
+      assert.equal(formattedText.includes('高热业务模块'), true);
+      assert.equal(formattedText.includes('L2 单边过期线索'), true);
+
+      // 5. 同步更新 L2 文档后，单边过期提示消失
+      writeFileSync(
+        join(env.repoDir, 'docs', 'voice-guide.md'),
+        '# 语音设计指南\n\n语音网关位于 `src/voice/gateway.mjs`（已更新至 v2）。\n',
+        'utf8'
+      );
+      const afterDocUpdate = runProjectSync(env.repoDir, {
+        refreshAuto: false,
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(
+        afterDocUpdate.drift.staleDocsHints.some((s) => s.doc === 'docs/voice-guide.md'),
+        false,
+        'L2 文档已同步更新后不应再提示单边过期'
+      );
+
+      // 6. .gitignore 忽略 .tiangong/（未入库）且无死链时，autoApplySafe 仍为 true 且 recommendedMode 为 local_only
+      execFileSync('git', ['rm', '-r', '--cached', '.tiangong'], { cwd: env.repoDir, stdio: 'ignore', windowsHide: true });
+      writeFileSync(join(env.repoDir, '.gitignore'), '.tiangong/\n', 'utf8');
+      const ignoredPreview = runProjectInit(env.repoDir, { dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.equal(ignoredPreview.plan.recommendLocalOnly, true);
+      assert.equal(ignoredPreview.plan.recommendedMode, 'local_only');
+      assert.equal(ignoredPreview.plan.autoApplySafe, true, '被 .gitignore 忽略时可自动切 --local-only 安全直通');
+
+      // 7. 候选现行文档含死链时，autoApplySafe 必须降为 false 并给出确认理由；模块数 >= 6 时切换 subagent_domain_dive
+      writeFileSync(join(env.repoDir, 'docs', 'broken-doc.md'), '# 断链文档\n\n参见 `src/missing/not-exist.mjs`。\n', 'utf8');
+      for (const name of ['auth', 'orders', 'notify', 'search']) {
+        mkdirSync(join(env.repoDir, 'src', name), { recursive: true });
+        writeFileSync(join(env.repoDir, 'src', name, 'index.mjs'), 'export const ok = 1;\n', 'utf8');
+      }
+      const brokenPreview = runProjectInit(env.repoDir, { dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.equal(brokenPreview.plan.autoApplySafe, false, '候选文档存在死链时必须暂停确认');
+      assert.equal(brokenPreview.plan.confirmReasons.includes('candidate_docs_broken_links'), true);
+      assert.equal(brokenPreview.plan.capabilityDiscovery.strategy, 'subagent_domain_dive');
+    } finally {
+      env.cleanup();
+    }
+  });
 });

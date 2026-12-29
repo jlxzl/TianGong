@@ -186,11 +186,16 @@ export function evaluatePortableKbAwakening({ host = '', cwd, prompt, guardSetti
       : mode === 'sync'
         ? `node "${cliPath}" sync${wsArg} --refresh-auto --json`
         : `node "${cliPath}" audit${wsArg} --scope ${cleanCwd ? 'project' : 'all'} --json`;
+    const modeHint = mode === 'audit'
+      ? '再对照真实代码核实并经用户确认后落盘'
+      : mode === 'init'
+        ? '无死链或改规则冲突时默认直通落盘、按业务域源码实证填实业务能力路由并锁定水位线（收尾呈报供用户事后纠偏）'
+        : '按硬漂移与语义复核线索定向核查 diff，纯地图微调直接更新并展示 diff 后推进水位线（删改用户文档/记忆须先确认）';
     return {
       mode,
       text: [
         `【天工知识资产与项目导航唤醒（/kb-${mode}）】`,
-        `请先按 \`${skillPath}\` 运行确定性 CLI 获取账单：\`${cmd}\`，再对照真实代码核实并经用户确认后落盘（单次跳过 #skip-kb）。`
+        `请先按 \`${skillPath}\` 运行确定性 CLI 获取账单：\`${cmd}\`，${modeHint}（单次跳过 #skip-kb）。`
       ].join('\n')
     };
   } catch {

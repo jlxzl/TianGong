@@ -108,11 +108,14 @@ function buildKbAwakeningProtocolText(mode, workspaceHint = '') {
   const extraHint = mode === 'audit'
     ? '- 聚焦当前项目用 `--scope project`；若要做跨项目全库大扫除（含按项目分布与碎片合并簇），改传 `--scope all`。演进收件箱全部待审提案（含跨工作区共见项）均须一并审阅呈报；严禁以批量 `verify` 充当瘦身清理，批复后经 `apply-memory-actions` 事务落盘（含 `approve_proposal`/`reject_proposal`，单次跳过 `#skip-kb`）。'
     : mode === 'init'
-      ? '- 预览阶段先核对 `.gitignore` 忽略冲突、候选文档死链与存量项目记忆；落盘后须填实低漂移语义区（清零「待补充」占位符）再运行 `sync --advance-watermark`（单次跳过 `#skip-kb`）。'
-      : '- 若尚未建档须先转 `/kb-init`；存在二级模块漂移、文档/记忆死链或失效 L2 源时，须先出精确局部 diff 确认后再推进水位线（单次跳过 `#skip-kb`）。';
+      ? '- 无候选文档死链且不动手写规则时默认直通执行（遇 `.gitignore` 忽略自动切 `--local-only`）：落盘骨架后按业务域下钻源码实证，填实「业务能力路由」语义区并锁定水位线，收尾呈报路由表供用户事后纠偏（单次跳过 `#skip-kb`）。'
+      : '- 若尚未建档须先转 `/kb-init`；除目录/死链硬漂移外，命中 `needsSemanticReview`（锚点改动/高热模块/L2 单边过期）须按受影响模块 diff 定向复核，纯地图局部微调直接更新并展示 diff 后推进水位线，删改用户文档/记忆须先确认（单次跳过 `#skip-kb`）。';
+  const headerLine = mode === 'audit'
+    ? `请先按 \`skills/kb-${mode}/SKILL.md\` 规程执行确定性 CLI 拿到真实账单，再对照代码语义核实，绝不未经用户确认擅自删改手写规则、文档或记忆库：`
+    : `请先按 \`skills/kb-${mode}/SKILL.md\` 规程执行确定性 CLI 拿到真实账单，按源码实证更新业务能力路由地图（严禁擅改手写规则、文档或记忆库）：`;
   return [
     `【天工知识资产与项目导航唤醒（/kb-${mode}）】`,
-    `请先按 \`skills/kb-${mode}/SKILL.md\` 规程执行确定性 CLI 拿到真实账单，再对照代码语义核实，绝不未经用户确认擅自删改手写规则、文档或记忆库：`,
+    headerLine,
     `- 首步命令：\`${cliLine}\`（将 \`<PLUGIN_ROOT>\` 替换为当前天工插件目录）`,
     extraHint
   ].join('\n');

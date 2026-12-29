@@ -152,7 +152,7 @@ function isInsideRoot(rootReal, absPath) {
  * 从 Markdown / 记忆文本中提取明确指向仓库相对路径的引用（避开 URL、占位符与通配符）
  * 当 markdownLinksOnly=true 时仅校验显式 Markdown 相对链接 [text](path)，避免把 README 用户示例反引号误报成死链
  */
-export function extractRepoReferencedPaths(text, { markdownLinksOnly = false } = {}) {
+export function extractRepoReferencedPaths(text, { markdownLinksOnly = false, preserveDirSlash = false } = {}) {
   const src = String(text || '');
   if (!src) return [];
   const found = new Set();
@@ -172,14 +172,15 @@ export function extractRepoReferencedPaths(text, { markdownLinksOnly = false } =
     if (!cleaned.includes('/')) return;
     // 必须具备明确仓库目录前缀且以常见扩展名或目录斜杠结尾
     if (!REPO_PATH_PREFIX_RE.test(cleaned)) return;
+    const isExplicitDir = cleaned.endsWith('/');
     const trimmedDir = cleaned.replace(/\/+$/, '');
     if (!trimmedDir) return;
     const base = basename(trimmedDir);
     const hasExt = /\.[a-z0-9]{1,8}$/i.test(base);
-    if (!hasExt && !cleaned.endsWith('/')) return;
+    if (!hasExt && !isExplicitDir) return;
     // 单段泛型目录名（如 `config/`、`skills/`）在自然说明中常作概念提及而非根路径，仅保留多级目录或隐藏配置目录
     if (!hasExt && !trimmedDir.includes('/') && !trimmedDir.startsWith('.')) return;
-    found.add(trimmedDir);
+    found.add(preserveDirSlash && isExplicitDir ? `${trimmedDir}/` : trimmedDir);
   };
 
   if (!markdownLinksOnly) {
@@ -1089,23 +1090,287 @@ export function renderProjectMapAutoBlock(snapshot, { localOnly = false } = {}) 
   return lines.join('\n');
 }
 
+const TEST_OR_NON_RUNTIME_PATH_RE = /(?:^|\/)(?:test|tests|__tests__|spec|specs|docs|doc|assets|public|wwwroot|release|releases|dist|build|coverage|\.tiangong|\.agents|\.github)(?:\/|$)/i;
+const TEST_FILENAME_RE = /\.(?:test|spec)\.[^./]+$/i;
+const HOT_MODULE_MIN_CHANGED_FILES = 3;
+const HOT_MODULE_MIN_ADDED_FILES = 2;
+const DIR_ANCHOR_MIN_CHANGED_FILES = 3;
+const MAX_TOUCHED_ANCHORS = 20;
+const MAX_CHANGED_MODULES = 12;
+const MAX_STALE_DOCS = 10;
+const MAX_RECENT_COMMITS = 12;
+
+function toPathCompareKey(rel) {
+  const norm = normalizeSlashes(rel).replace(/\/+$/, '');
+  return process.platform === 'win32' ? norm.toLowerCase() : norm;
+}
+
+function isNonTestSubstantiveSourceFile(relPath) {
+  const norm = normalizeSlashes(relPath).replace(/^\/+/, '');
+  if (!norm) return false;
+  if (TEST_OR_NON_RUNTIME_PATH_RE.test(norm)) return false;
+  if (TEST_FILENAME_RE.test(basename(norm))) return false;
+  return SOURCE_EXTS.has(extname(norm).toLowerCase());
+}
+
+function extractSemanticBody(mapText) {
+  const raw = String(mapText || '').replace(/^\uFEFF/, '');
+  if (!raw.trim()) return '';
+  const sIdx = raw.indexOf(PROJECT_MAP_SEMANTIC_START);
+  const eIdx = raw.indexOf(PROJECT_MAP_SEMANTIC_END);
+  if (sIdx >= 0 && eIdx > sIdx) {
+    return raw.slice(sIdx + PROJECT_MAP_SEMANTIC_START.length, eIdx);
+  }
+  return raw;
+}
+
+function buildCapabilityDiscoveryHints(snapshot) {
+  const nonTestModules = (snapshot.moduleDirs || []).filter((m) => !TEST_OR_NON_RUNTIME_PATH_RE.test(`${m}/`));
+  const clusterMap = new Map();
+  for (const mod of nonTestModules) {
+    const parts = mod.split('/');
+    const container = parts.length >= 3 ? `${parts[0]}/${parts[1]}` : parts[0];
+    if (!clusterMap.has(container)) clusterMap.set(container, []);
+    clusterMap.get(container).push(mod);
+  }
+  const moduleClusters = Array.from(clusterMap.entries())
+    .map(([container, modules]) => ({ container, modules: modules.slice(0, 16) }))
+    .slice(0, 12);
+  const strategy = (snapshot.totalSourceFiles >= 80 || nonTestModules.length >= 6)
+    ? 'subagent_domain_dive'
+    : 'direct_inspect';
+  return {
+    strategy,
+    nonTestModuleCount: nonTestModules.length,
+    moduleClusters,
+    candidateModules: nonTestModules.slice(0, 32)
+  };
+}
+
+function collectRecentCommitsSummary(workspaceRoot, lastSyncedCommit, currentCommit, gitDiffUsed) {
+  if (!gitDiffUsed || !lastSyncedCommit || !currentCommit || lastSyncedCommit === currentCommit) return [];
+  const logRes = runGitSafe(workspaceRoot, [
+    'log',
+    '--format=%h\t%s',
+    '-n',
+    String(MAX_RECENT_COMMITS),
+    `${lastSyncedCommit}..HEAD`
+  ]);
+  if (!logRes.ok || !logRes.stdout) return [];
+  const commits = [];
+  for (const line of logRes.stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const tabIdx = line.indexOf('\t');
+    const hash = (tabIdx > 0 ? line.slice(0, tabIdx) : line).trim().slice(0, 12);
+    const subject = tabIdx > 0
+      ? redactCredentialText(line.slice(tabIdx + 1).trim()).replace(/\s+/g, ' ').slice(0, 120)
+      : '';
+    if (hash && subject) commits.push({ hash, subject });
+  }
+  return commits;
+}
+
+function collectSyncSemanticReviewSignals(snapshot, {
+  mapText = '',
+  l2Files = [],
+  gitChanges = { added: [], modified: [], deleted: [], renamed: [] },
+  uncommittedChanges = [],
+  changedDocs = [],
+  lastSyncedCommit = '',
+  gitDiffUsed = false
+} = {}) {
+  const allChangedMap = new Map();
+  const addedFileKeys = new Set();
+  const pushChanged = (rawPath, { isAdded = false } = {}) => {
+    const norm = normalizeSlashes(rawPath).replace(/^\/+/, '').replace(/\/+$/, '');
+    if (!norm) return;
+    const key = toPathCompareKey(norm);
+    if (!allChangedMap.has(key)) allChangedMap.set(key, norm);
+    if (isAdded) addedFileKeys.add(key);
+  };
+
+  for (const p of gitChanges.added || []) pushChanged(p, { isAdded: true });
+  for (const p of gitChanges.modified || []) pushChanged(p);
+  for (const p of gitChanges.deleted || []) pushChanged(p);
+  for (const r of gitChanges.renamed || []) {
+    if (r?.from) pushChanged(r.from);
+    if (r?.to) pushChanged(r.to, { isAdded: true });
+  }
+  for (const u of uncommittedChanges || []) {
+    if (!u?.path) continue;
+    const st = String(u.status || '');
+    pushChanged(u.path, { isAdded: st.includes('?') || st.includes('A') });
+  }
+
+  const allChangedList = Array.from(allChangedMap.values());
+  const nonTestChangedFiles = allChangedList.filter((p) => isNonTestSubstantiveSourceFile(p));
+  const nonTestChangedKeys = nonTestChangedFiles.map((p) => ({ rel: p, key: toPathCompareKey(p) }));
+
+  const isDirectoryAnchor = (rawRef, cleanRef) => {
+    if (String(rawRef || '').endsWith('/')) return true;
+    try {
+      const abs = join(snapshot.workspaceRoot, cleanRef);
+      const st = lstatSync(abs, { throwIfNoEntry: false });
+      return Boolean(st && st.isDirectory() && !st.isSymbolicLink());
+    } catch {
+      return false;
+    }
+  };
+
+  const matchAnchorPath = (refPath) => {
+    const rawRef = normalizeSlashes(refPath).replace(/^\/+/, '');
+    const cleanRef = rawRef.replace(/\/+$/, '');
+    if (!cleanRef) return null;
+    const refKey = toPathCompareKey(cleanRef);
+    const treatAsDir = isDirectoryAnchor(rawRef, cleanRef);
+    if (!treatAsDir) {
+      if (allChangedMap.has(refKey)) {
+        return { path: cleanRef, kind: 'file', changedCount: 1 };
+      }
+      return null;
+    }
+    const prefix = `${refKey}/`;
+    let count = 0;
+    for (const item of nonTestChangedKeys) {
+      if (item.key.startsWith(prefix)) count += 1;
+    }
+    if (count >= DIR_ANCHOR_MIN_CHANGED_FILES) {
+      return { path: cleanRef, kind: 'dir', changedCount: count };
+    }
+    return null;
+  };
+
+  // 1. 地图语义区锚点触达检测（仅扫语义区，避开自动事实区顶层目录表）
+  const touchedAnchoredPaths = [];
+  const seenAnchorKeys = new Set();
+  const semanticBody = extractSemanticBody(mapText);
+  if (semanticBody) {
+    for (const ref of extractRepoReferencedPaths(semanticBody, { preserveDirSlash: true })) {
+      const hit = matchAnchorPath(ref);
+      if (!hit) continue;
+      const key = toPathCompareKey(hit.path);
+      if (seenAnchorKeys.has(key)) continue;
+      seenAnchorKeys.add(key);
+      touchedAnchoredPaths.push({ ...hit, source: 'project_map' });
+      if (touchedAnchoredPaths.length >= MAX_TOUCHED_ANCHORS) break;
+    }
+  }
+
+  // 2. 按最具体业务模块聚合非测试源码变动热度
+  const sortedModulePrefixes = (snapshot.moduleDirs || [])
+    .filter((m) => !TEST_OR_NON_RUNTIME_PATH_RE.test(`${m}/`))
+    .map((m) => ({ mod: m, prefix: `${toPathCompareKey(m)}/` }))
+    .sort((a, b) => b.prefix.length - a.prefix.length || a.mod.localeCompare(b.mod));
+
+  const moduleAgg = new Map();
+  for (const item of nonTestChangedKeys) {
+    let bucket = '';
+    for (const mp of sortedModulePrefixes) {
+      if (item.key.startsWith(mp.prefix)) {
+        bucket = mp.mod;
+        break;
+      }
+    }
+    if (!bucket) {
+      const firstSeg = item.rel.split('/')[0];
+      bucket = firstSeg && item.rel.includes('/') ? firstSeg : '(root)';
+    }
+    if (!moduleAgg.has(bucket)) {
+      moduleAgg.set(bucket, { module: bucket, changedFiles: 0, addedFiles: [], sampleFiles: [] });
+    }
+    const rec = moduleAgg.get(bucket);
+    rec.changedFiles += 1;
+    if (addedFileKeys.has(item.key) && rec.addedFiles.length < 6) rec.addedFiles.push(item.rel);
+    if (rec.sampleFiles.length < 6) rec.sampleFiles.push(item.rel);
+  }
+  const changedModulesSummary = Array.from(moduleAgg.values())
+    .sort((a, b) => b.changedFiles - a.changedFiles || a.module.localeCompare(b.module))
+    .slice(0, MAX_CHANGED_MODULES);
+  const hotModules = changedModulesSummary.filter(
+    (m) => m.changedFiles >= HOT_MODULE_MIN_CHANGED_FILES || m.addedFiles.length >= HOT_MODULE_MIN_ADDED_FILES
+  );
+
+  // 3. L2 现行文档单边漂移提示（文档未动，但其引用的源码文件或模块发生实质变动）
+  const changedDocKeys = new Set((changedDocs || []).map((p) => toPathCompareKey(p)));
+  const staleDocsHints = [];
+  for (const f of (l2Files || []).slice(0, 80)) {
+    if (staleDocsHints.length >= MAX_STALE_DOCS) break;
+    if (!f?.relPath || !f?.filePath || changedDocKeys.has(toPathCompareKey(f.relPath))) continue;
+    if (!existsSync(f.filePath)) continue;
+    try {
+      const st = statSync(f.filePath);
+      if (!st.isFile() || st.size > 256 * 1024) continue;
+      const refs = extractRepoReferencedPaths(readFileSync(f.filePath, 'utf8'), { preserveDirSlash: true });
+      const hits = [];
+      const seenDocHitKeys = new Set();
+      for (const ref of refs) {
+        const cleanRef = normalizeSlashes(ref).replace(/^\/+/, '').replace(/\/+$/, '');
+        if (!cleanRef) continue;
+        const treatAsDir = isDirectoryAnchor(ref, cleanRef);
+        if (!treatAsDir && !isNonTestSubstantiveSourceFile(cleanRef)) continue;
+        const hit = matchAnchorPath(ref);
+        if (hit) {
+          const hitKey = toPathCompareKey(hit.path);
+          if (!seenDocHitKeys.has(hitKey)) {
+            seenDocHitKeys.add(hitKey);
+            hits.push(hit.path);
+          }
+        }
+        if (hits.length >= 6) break;
+      }
+      if (hits.length > 0) {
+        staleDocsHints.push({ doc: f.relPath, touchedPaths: hits });
+      }
+    } catch { /* ignore */ }
+  }
+
+  // 4. 最近提交摘要（脱敏后提供给复核阶段快速判别业务变化）
+  const recentCommits = collectRecentCommitsSummary(
+    snapshot.workspaceRoot,
+    lastSyncedCommit,
+    snapshot.git?.head || '',
+    gitDiffUsed
+  );
+
+  const semanticReviewHints = [];
+  if (touchedAnchoredPaths.length > 0) {
+    semanticReviewHints.push(`地图语义锚点已变动 ${touchedAnchoredPaths.length} 处`);
+  }
+  if (hotModules.length > 0) {
+    const topStr = hotModules.slice(0, 3).map((m) => `${m.module}:${m.changedFiles}文件`).join('、');
+    semanticReviewHints.push(`高热业务模块非测试源码变动 ${hotModules.length} 个（${topStr}）`);
+  }
+  if (staleDocsHints.length > 0) {
+    semanticReviewHints.push(`L2 文档疑似单边过期 ${staleDocsHints.length} 篇`);
+  }
+
+  return {
+    touchedAnchoredPaths,
+    changedModulesSummary,
+    staleDocsHints,
+    recentCommits,
+    semanticReviewHints,
+    needsSemanticReview: semanticReviewHints.length > 0
+  };
+}
+
 function renderDefaultSemanticBlock(snapshot) {
-  const dirHints = snapshot.topDirs
-    .filter((d) => !d.name.startsWith('.'))
-    .slice(0, 8)
-    .map((d) => `- \`${d.name}/\`：（待补充一句话模块职责）`);
+  const discovery = buildCapabilityDiscoveryHints(snapshot);
+  const moduleHint = discovery.candidateModules.length > 0
+    ? `候选业务模块：${discovery.candidateModules.slice(0, 6).join('、')}`
+    : '按真实业务域归纳 3–5 个核心锚点文件与职责';
   return [
     PROJECT_MAP_SEMANTIC_START,
-    '## 架构语义区（仅写低漂移高价值结论；严禁抄录具体函数名、行号或临时进度）',
+    '## 架构语义区（仅写低漂移业务路由与已实证约束；严禁抄录具体函数名、行号或临时进度）',
     '',
-    '### 项目定位与核心数据流',
-    `- （待补充：用 2–4 句话说明 ${snapshot.name} 的业务定位、核心入口与主数据流）`,
+    '### 项目定位与主链路',
+    `- （待补充：用 1–2 句话说明 ${snapshot.name} 的核心业务定位；首条将作为开局 L1 极薄索引摘要）`,
     '',
-    '### 核心模块职责边界',
-    ...(dirHints.length > 0 ? dirHints : ['- （待补充核心模块边界）']),
+    '### 业务能力路由',
+    `- **（待补充核心业务主题，${moduleHint}）**：（待补充：入口/界面 \`路径\`（职责） -> 核心逻辑 \`路径\`（职责） -> 存储/外部边界 \`路径\`（职责）；关联 L2 文档）`,
     '',
-    '### 架构约束与高频禁区',
-    '- （待补充：跨模块契约、禁止引入的耦合、数据/编码/并发红线）',
+    '### 规则未覆盖的工程边界与已实证红线',
+    '- （待补充：仅补足已有规则未覆盖的关键目录边界与经源码核实的跨模块/数据/并发硬约束，无源码证据的推断不写）',
     PROJECT_MAP_SEMANTIC_END
   ].join('\n');
 }
@@ -1281,14 +1546,25 @@ export function runProjectInit(workspaceRoot, opts = {}) {
   const brokenCandidateDocs = snapshot.projectDocs.recommendedSources
     .flatMap((s) => s.brokenSampleDocs || [])
     .slice(0, 15);
+  const recommendedMode = (!localOnly && ignoredByGit.length > 0)
+    ? 'local_only'
+    : (localOnly ? 'local_only' : 'shared');
+  const confirmReasons = [];
+  if (brokenCandidateDocs.length > 0) confirmReasons.push('candidate_docs_broken_links');
+  if (linkAgents) confirmReasons.push('explicit_agents_link');
+  const capabilityDiscovery = buildCapabilityDiscoveryHints(snapshot);
 
   const plan = {
     projectKind: snapshot.projectKind,
     localOnly,
+    recommendedMode,
+    autoApplySafe: confirmReasons.length === 0,
+    confirmReasons,
     l1DeliveryMode: 'session_start_anchor',
     mapTarget: localOnly ? 'private:project-map.md' : REPO_REL.projectMap,
     mapAction: existingMap ? 'refresh_auto_preserve_semantic' : 'create_map',
     semanticNeedsFill: hasUnfilledSemanticPlaceholder(previewMapContent),
+    capabilityDiscovery,
     newDocSourcesToMount: newSourcesToMount,
     brokenCandidateDocs,
     existingProjectMemoriesCount: snapshot.existingProjectMemoriesCount || 0,
@@ -1515,6 +1791,17 @@ export function runProjectSync(workspaceRoot, opts = {}) {
   if (missingDocSources.length > 0) semanticUpdateReasons.push(`失效 L2 文档源 ${missingDocSources.length} 个`);
   const needsSemanticUpdate = semanticUpdateReasons.length > 0;
 
+  // 4b. 业务语义复核软线索（不改变硬漂移 needsSemanticUpdate，精准捕捉原目录内的大改、锚点变动与 L2 单边过期）
+  const reviewSignals = collectSyncSemanticReviewSignals(snapshot, {
+    mapText,
+    l2Files: l2Before.files || [],
+    gitChanges,
+    uncommittedChanges,
+    changedDocs,
+    lastSyncedCommit: watermark?.lastSyncedCommit || '',
+    gitDiffUsed
+  });
+
   // 5. 按需刷新自动事实区与 L2 缓存（未建档时拒绝空推进水位线）
   let autoRefreshed = false;
   if (opts.refreshAuto && mapExists) {
@@ -1567,7 +1854,13 @@ export function runProjectSync(workspaceRoot, opts = {}) {
       missingDocSources,
       semanticPlaceholder,
       semanticUpdateReasons,
-      needsSemanticUpdate
+      needsSemanticUpdate,
+      touchedAnchoredPaths: reviewSignals.touchedAnchoredPaths,
+      changedModulesSummary: reviewSignals.changedModulesSummary,
+      staleDocsHints: reviewSignals.staleDocsHints,
+      recentCommits: reviewSignals.recentCommits,
+      semanticReviewHints: reviewSignals.semanticReviewHints,
+      needsSemanticReview: reviewSignals.needsSemanticReview
     },
     l2Docs: {
       fileCount: l2Index.stats?.fileCount || 0,
@@ -1596,6 +1889,8 @@ export function formatProjectOpsText(mode, res) {
       `- L1 生效通道：天工 SessionStart 自动投递极薄索引（零改 AGENTS.md、零缓存抖动，共享与 --local-only 均生效）`,
       `- 推荐挂入 L2 文档源：${res.plan.newDocSourcesToMount.length > 0 ? res.plan.newDocSourcesToMount.map((s) => `${s.path}${s.exclude?.length ? `(排除 ${s.exclude.length} 归档目录)` : ''}`).join(', ') : '无新增（已全部挂载或暂无 docs）'}`,
       `- 本项目存量活跃记忆：${res.plan.existingProjectMemoriesCount || 0} 条（填写语义区时严禁复述已有记忆）`,
+      `- 业务域实证建议：${res.plan.capabilityDiscovery?.strategy === 'subagent_domain_dive' ? `建议按模块域派 1–2 个只读 research 子代理下钻摸底（命中 ${res.plan.capabilityDiscovery.nonTestModuleCount} 个业务模块）` : '直接核实关键入口与 CodeGraph'}`,
+      `- 默认直通状态：${res.plan.autoApplySafe ? `可直接免确认落盘（推荐模式：${res.plan.recommendedMode === 'local_only' ? '--local-only' : '共享模式'}）` : `存在需确认项（${res.plan.confirmReasons.join(', ')}）`}`,
       `- CodeGraph（L3）：${res.snapshot.codegraph.indexed ? '已索引' : (res.plan.suggestCodegraphInit ? '未索引，建议按需执行 codegraph init' : '无需强制建立')}`
     ];
     if (res.plan.existingRuleOverlap?.hasSubstantialRules) {
@@ -1632,11 +1927,14 @@ export function formatProjectOpsText(mode, res) {
   const reasonSummary = Array.isArray(d.semanticUpdateReasons) && d.semanticUpdateReasons.length > 0
     ? `（原因：${d.semanticUpdateReasons.join('、')}）`
     : '';
+  const reviewHintSummary = Array.isArray(d.semanticReviewHints) && d.semanticReviewHints.length > 0
+    ? `（${d.semanticReviewHints.join('、')}）`
+    : '';
   const lines = [
     `【天工项目增量同步】${res.workspaceRoot}`,
     `- 状态：${res.initialized ? '已建档' : '未建档（请先运行 /kb-init）'}｜水位线：${res.lastSyncedCommit ? res.lastSyncedCommit.slice(0, 8) : '（无）'} -> ${res.currentCommit ? res.currentCommit.slice(0, 8) : '（非 Git）'}（间隔 ${res.commitsSinceSync} 次提交，工作区未提交 ${d.uncommittedChanges?.length || 0} 项）`,
     `- 结构漂移：顶层目录 +${d.addedTopDirs.length}/-${d.removedTopDirs.length}、二级模块 +${d.addedModuleDirs?.length || 0}/-${d.removedModuleDirs?.length || 0}、清单变动 ${d.changedManifests.length}、文档死链 ${d.brokenPathsByFile.length} 处、记忆死链 ${d.brokenMemoryAnchors?.length || 0} 条、失效 L2 源 ${d.missingDocSources?.length || 0} 个`,
-    `- 语义修订需求：${d.needsSemanticUpdate ? `需要局部核对${reasonSummary}` : '零架构漂移与零死链，仅刷新自动区与水位线即可'}`,
+    `- 语义修订需求：${d.needsSemanticUpdate ? `需要局部核对${reasonSummary}` : (d.needsSemanticReview ? `无硬结构漂移，但命中业务语义复核线索${reviewHintSummary}` : '零架构漂移与零死链，仅刷新自动区与水位线即可')}`,
     `- L2 文档索引：${res.l2Docs.fileCount} 篇 / ${res.l2Docs.sectionCount} 节；自动区已刷新：${res.actions.autoRefreshed ? '是' : '否'}；水位线已推进：${res.actions.watermarkAdvanced ? '是' : (res.actions.watermarkBlockedReason === 'not_initialized' ? '否（未建档已阻断）' : '否')}`
   ];
   if (d.fileListTruncated) lines.push(`  • 注意：仓库可见文件超过 ${MAX_GIT_LISTED_FILES} 上限已截断，已跳过目录移除判定以防误报`);
@@ -1651,6 +1949,19 @@ export function formatProjectOpsText(mode, res) {
   }
   for (const mem of (d.brokenMemoryAnchors || []).slice(0, 10)) {
     lines.push(`  • 记忆死链 [#${mem.id} ${mem.title}]：${mem.brokenPaths.join(', ')}`);
+  }
+  if (d.touchedAnchoredPaths?.length) {
+    lines.push(`  • 语义锚点触达：${d.touchedAnchoredPaths.slice(0, 8).map((t) => `${t.path}${t.kind === 'dir' ? `(${t.changedCount}文件)` : ''}`).join(', ')}`);
+  }
+  const hotMods = (d.changedModulesSummary || []).filter((m) => m.changedFiles >= HOT_MODULE_MIN_CHANGED_FILES || m.addedFiles.length >= HOT_MODULE_MIN_ADDED_FILES);
+  if (hotMods.length) {
+    lines.push(`  • 高热业务模块：${hotMods.slice(0, 6).map((m) => `${m.module}(改${m.changedFiles}${m.addedFiles.length ? `/新${m.addedFiles.length}` : ''})`).join(', ')}`);
+  }
+  for (const stale of (d.staleDocsHints || []).slice(0, 6)) {
+    lines.push(`  • L2 单边过期线索 [${stale.doc}]：关联源码变动 ${stale.touchedPaths.slice(0, 4).join(', ')}`);
+  }
+  if (d.recentCommits?.length && (d.needsSemanticUpdate || d.needsSemanticReview)) {
+    lines.push(`  • 区间提交摘要（近 ${Math.min(d.recentCommits.length, 6)} 条）：${d.recentCommits.slice(0, 6).map((c) => `${c.hash} ${c.subject}`).join('；')}`);
   }
   return lines.join('\n');
 }

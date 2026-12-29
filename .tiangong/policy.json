@@ -1,0 +1,15 @@
+{
+  "projectDocs": {
+    "enabled": true,
+    "sources": [
+      {
+        "path": "docs",
+        "mode": "auto",
+        "exclude": [
+          "docs/plans/**",
+          "docs/superpowers/**"
+        ]
+      }
+    ]
+  }
+}
