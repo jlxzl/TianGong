@@ -7458,3 +7458,80 @@ test('演进收件箱：来源分层筛选与分组、semantic scopeHint:"global
     'evolution.decideProposal': () => ({ ok: true, decision: 'approved', targetKind: 'memory_global' })
   });
 });
+
+test('记忆台界面：默认隐藏外部静音墓碑，切到已归档/已退役展示并支持退役静音与恢复生效操作', async () => {
+  const now = Date.now();
+  const baseMem = {
+    scope: 'project_private',
+    workspaceHash: 'ws-a',
+    workspaceName: 'demo',
+    memoryType: 'project',
+    tier: 'T1',
+    health: 'effective',
+    hitCount: 0,
+    createdMs: now - 10000,
+    updatedMs: now - 5000
+  };
+  const memories = [
+    { ...baseMem, id: 101, sourceType: 'native', title: '原生生效记忆', guidance: '正文1', status: 'active' },
+    { ...baseMem, id: 102, sourceType: 'native', title: '原生归档记忆', guidance: '正文2', status: 'archived' },
+    { ...baseMem, id: 103, sourceType: 'external', externalState: 'active', title: '外部生效记忆', guidance: '正文3', status: 'active' },
+    { ...baseMem, id: 104, sourceType: 'external', externalState: 'dismissed', title: '外部静音墓碑', guidance: '正文4', status: 'active' }
+  ];
+  const session = await mountPanelInMockSandbox({
+    callHostImpl: async (method, params) => {
+      if (method === 'evolution.getSummary') {
+        return {
+          inboxCounts: { pending: 0, approved: 0, rejected: 0 },
+          memoriesByStatus: { active: 2, archived: 1, dismissed: 1, stale: 0 },
+          recentRuns: []
+        };
+      }
+      if (method === 'evolution.getDashboard') return { recentRuns: [], totalSignals: 0, pendingSignals: 0 };
+      if (method === 'evolution.listInbox') return { items: [] };
+      if (method === 'evolution.getConsoleState') return { instantMemoryEnabled: true, recentSaved: [], recentAuto: [], externalHints: [], fileIssues: [] };
+      if (method === 'evolution.listMemories') return { items: memories };
+      if (method === 'evolution.getMemoryDetail') {
+        return { memory: memories.find((m) => m.id === params.id), revisions: [], events: [], file: { exists: false } };
+      }
+      if (method === 'evolution.updateMemoryStatus') return { ok: true, id: params.id, status: params.status };
+      return {};
+    }
+  });
+  try {
+    const sr = session.shadowRoot;
+    session.panel.selectTab('evolution');
+    await waitFor(() => sr.getElementById('evo-subtab-memories'));
+    sr.getElementById('evo-subtab-memories').click();
+    await waitFor(() => sr.querySelector('[data-memory-id="101"]'));
+
+    // 1) 默认 not_archived 隐藏原生归档(#102)与外部静音墓碑(#104)，仅显示 #101 与 #103
+    const rowIds = () => sr.querySelectorAll('[data-memory-id]').map((el) => Number(el.getAttribute('data-memory-id'))).sort((a, b) => a - b);
+    assert.deepEqual(rowIds(), [101, 103]);
+
+    // 展开活跃外部记忆 #103 -> 按钮文案为「退役静音」，点击后传 status:'archived'
+    sr.querySelector('[data-memory-toggle="103"]').click();
+    await waitFor(() => sr.getElementById('evo-mc-detail-103')?.querySelector('[data-mem-action="archive"]'));
+    const dismissBtn = sr.getElementById('evo-mc-detail-103').querySelector('[data-mem-action="archive"]');
+    assert.equal(dismissBtn.textContent, '退役静音');
+    dismissBtn.click();
+    await waitFor(() => session.rpcCalls.some((c) => c.method === 'evolution.updateMemoryStatus' && c.params.id === 103 && c.params.status === 'archived'));
+
+    // 2) 切换到 archived（「已归档 / 已退役」）-> 同时呈现原生归档(#102)与外部静音墓碑(#104)
+    const statusSel = sr.getElementById('evo-mem-status');
+    statusSel.value = 'archived';
+    statusSel.dispatch('change');
+    await waitFor(() => sr.querySelector('[data-memory-id="104"]'));
+    assert.deepEqual(rowIds(), [102, 104]);
+
+    // 展开外部静音墓碑 #104 -> 按钮文案为「恢复生效」，点击后传 status:'active'
+    sr.querySelector('[data-memory-toggle="104"]').click();
+    await waitFor(() => sr.getElementById('evo-mc-detail-104')?.querySelector('[data-mem-action="restore"]'));
+    const restoreBtn = sr.getElementById('evo-mc-detail-104').querySelector('[data-mem-action="restore"]');
+    assert.equal(restoreBtn.textContent, '恢复生效');
+    restoreBtn.click();
+    await waitFor(() => session.rpcCalls.some((c) => c.method === 'evolution.updateMemoryStatus' && c.params.id === 104 && c.params.status === 'active'));
+  } finally {
+    session.panel.unmount();
+  }
+});

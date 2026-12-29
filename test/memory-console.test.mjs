@@ -12,8 +12,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { createCdpBridge } from '../src/sidecar/cdp-bridge.mjs';
 import { createServerSupervisor } from '../src/modules/dev-servers/supervisor.mjs';
 import {
-  consumeMemoryFeedbackSignals, createInboxProposal, insertFrictionSignals, listProjectMemories, recordWorkspaceMeta,
-  recordMemoryEvents, upsertProjectMemory, updateMemoryContent
+  applyExternalImportOps,
+  consumeMemoryFeedbackSignals, createInboxProposal, insertFrictionSignals, listMemoryRevisions, listProjectMemories, recordWorkspaceMeta,
+  recordMemoryEvents, updateMemoryStatus, upsertProjectMemory, updateMemoryContent
 } from '../src/core/evolution-store.mjs';
 import { reconcileMemoryFiles, saveMemory, updateMemory } from '../src/core/memory-service.mjs';
 import { syncRepoSharedMemories } from '../src/core/repo-memory-sync.mjs';
@@ -337,5 +338,105 @@ test('技能草案提案在收件箱以「加入技能库」落地；外部来�
     assert.equal(res.ok, true);
     const skills = await bridge.dispatchRpc('skills.getStatus', {});
     assert.ok(skills.skills.some((s) => s.name === 'weekly-sum'));
+  });
+});
+
+test('记忆台 RPC：外部静音墓碑隐藏于默认/active、归入 archived（含 query 检索），面板状态操作真切 dismiss/restore 外部记忆', async () => {
+  await withBridge(async ({ base, dataDir, ws, wsHash, bridge }) => {
+    const activeNative = saveMemory({
+      type: 'project',
+      title: '外部墓碑联调原生生效条目',
+      body: '普通原生生效正文',
+      why: '联调测试',
+      howToApply: '测试时',
+      workspaceRoot: ws
+    }, { dataDir });
+    const archivedNative = saveMemory({
+      type: 'project',
+      title: '外部墓碑联调原生归档条目',
+      body: '普通原生归档正文',
+      why: '联调测试',
+      howToApply: '测试时',
+      workspaceRoot: ws
+    }, { dataDir });
+    assert.equal((await bridge.dispatchRpc('evolution.updateMemoryStatus', { id: archivedNative.id, status: 'archived' })).ok, true);
+
+    const extRes = applyExternalImportOps([
+      {
+        op: 'upsert',
+        key: 'ws/ext-active.md',
+        reason: '导入活跃外部记忆',
+        record: {
+          title: '外部墓碑联调外部生效条目',
+          body: '外部生效正文内容',
+          memoryType: 'project',
+          externalRef: join(base, 'ext-active.md'),
+          contentHash: 'h-ext-active',
+          workspaceHash: wsHash,
+          projectKey: 'ws',
+          fileName: 'ext-active.md',
+          displayPath: 'ws/memory/ext-active.md'
+        }
+      },
+      {
+        op: 'upsert',
+        key: 'ws/ext-dismissed.md',
+        reason: '导入静音外部记忆',
+        record: {
+          title: '外部墓碑联调外部静音条目',
+          body: '外部静音正文内容',
+          memoryType: 'project',
+          externalRef: join(base, 'ext-dismissed.md'),
+          contentHash: 'h-ext-dismissed',
+          workspaceHash: wsHash,
+          projectKey: 'ws',
+          fileName: 'ext-dismissed.md',
+          displayPath: 'ws/memory/ext-dismissed.md'
+        }
+      }
+    ], { dataDir, importer: 'claude' });
+    const extActiveId = extRes.results[0].id;
+    const extDismissedId = extRes.results[1].id;
+
+    // 1) 通过面板 RPC 将外部记忆退役静音 -> 必须写 externalState='dismissed' 并记 dismiss 修订，而非仅改 status
+    const dismissRpc = await bridge.dispatchRpc('evolution.updateMemoryStatus', { id: extDismissedId, status: 'archived' });
+    assert.equal(dismissRpc.ok, true);
+    assert.equal(dismissRpc.externalState, 'dismissed');
+    const dismissedRow = listProjectMemories({ dataDir, ids: [extDismissedId] })[0];
+    assert.equal(dismissedRow.externalState, 'dismissed');
+    assert.equal(dismissedRow.status, 'active');
+    assert.ok(listMemoryRevisions(extDismissedId, { dataDir }).some((r) => r.action === 'dismiss'));
+
+    // 2) getSummary：外部静音墓碑单列至 dismissed，不计入 active
+    const summary = await bridge.dispatchRpc('evolution.getSummary', {});
+    assert.equal(summary.memoriesByStatus.active, 2);
+    assert.equal(summary.memoriesByStatus.archived, 1);
+    assert.equal(summary.memoriesByStatus.dismissed, 1);
+
+    // 3) listMemories 非 query 与 query 两条分支在默认/active/archived/全部 下口径一致
+    const idsOf = (res) => res.items.map((m) => m.id).sort((a, b) => a - b);
+    for (const q of [undefined, '外部墓碑联调']) {
+      const defList = await bridge.dispatchRpc('evolution.listMemories', { excludeArchived: true, ...(q ? { query: q } : {}) });
+      assert.deepEqual(idsOf(defList), [activeNative.id, extActiveId].sort((a, b) => a - b), `默认视图 query=${q}`);
+
+      const activeOnly = await bridge.dispatchRpc('evolution.listMemories', { status: 'active', ...(q ? { query: q } : {}) });
+      assert.deepEqual(idsOf(activeOnly), [activeNative.id, extActiveId].sort((a, b) => a - b), `仅生效中 query=${q}`);
+
+      const archivedList = await bridge.dispatchRpc('evolution.listMemories', { status: 'archived', excludeArchived: true, ...(q ? { query: q } : {}) });
+      assert.deepEqual(idsOf(archivedList), [archivedNative.id, extDismissedId].sort((a, b) => a - b), `已归档/已退役 query=${q}`);
+
+      const allList = await bridge.dispatchRpc('evolution.listMemories', { ...(q ? { query: q } : {}) });
+      assert.deepEqual(idsOf(allList), [activeNative.id, archivedNative.id, extActiveId, extDismissedId].sort((a, b) => a - b), `全部 query=${q}`);
+    }
+
+    // 4) 模拟遗留旧面板同时把外部记忆 status 设为 archived 且 externalState='dismissed'，点恢复生效须双字段归位 active
+    updateMemoryStatus(extDismissedId, 'archived', { dataDir });
+    const restoreRpc = await bridge.dispatchRpc('evolution.updateMemoryStatus', { id: extDismissedId, status: 'active' });
+    assert.equal(restoreRpc.ok, true);
+    assert.equal(restoreRpc.externalState, 'active');
+    const restoredRow = listProjectMemories({ dataDir, ids: [extDismissedId] })[0];
+    assert.equal(restoredRow.externalState, 'active');
+    assert.equal(restoredRow.status, 'active');
+    assert.ok(listMemoryRevisions(extDismissedId, { dataDir }).some((r) => r.action === 'restore'));
   });
 });

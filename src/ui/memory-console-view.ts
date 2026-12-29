@@ -499,8 +499,8 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
         ['not_archived', '生效中与待复核（默认）'],
         ['active', '仅生效中'],
         ['stale', '仅待复核'],
-        ['archived', '已归档'],
-        ['', '全部状态（含已归档）']
+        ['archived', '已归档 / 已退役'],
+        ['', '全部状态（含已归档与已退役）']
       ], filters.status, (v) => { filters.status = v; void loadMemories(); })
     );
     const queryItem = createEl('div', 'filter-item');
@@ -794,12 +794,22 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
     return Number(b.updatedMs || 0) - Number(a.updatedMs || 0) || a.id - b.id;
   }
 
+  function isRetiredExternal(m: EvolutionMemoryItem): boolean {
+    return m.sourceType === 'external' && m.externalState === 'dismissed';
+  }
+
+  function isRetiredMemory(m: EvolutionMemoryItem): boolean {
+    return m.status === 'archived' || isRetiredExternal(m);
+  }
+
   function visibleItems(): EvolutionMemoryItem[] {
     return items.filter((m) => {
       if (filters.status === 'not_archived') {
-        if (m.status === 'archived') return false;
-      } else if (filters.status && m.status !== filters.status) {
-        return false;
+        if (isRetiredMemory(m)) return false;
+      } else if (filters.status === 'archived') {
+        if (!isRetiredMemory(m)) return false;
+      } else if (filters.status) {
+        if (m.status !== filters.status || isRetiredExternal(m)) return false;
       }
       if (filters.scope && m.scope !== filters.scope) return false;
       return true;
@@ -843,7 +853,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
         hasFilters
           ? '当前筛选或检索条件下没有匹配的记忆。'
           : (archivedCount > 0
-            ? `当前没有生效中或待复核的记忆，另有 ${archivedCount} 条已归档记忆默认隐藏。`
+            ? `当前没有生效中或待复核的记忆，另有 ${archivedCount} 条已归档/已退役记忆默认隐藏。`
             : '当前工作区还没有记忆。模型会在会话中当场记下，也可以点击右上角「新增记忆」。'),
         { id: 'evo-mem-empty-hint' }
       );
@@ -861,7 +871,7 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
         });
         box.appendChild(clearBtn);
       } else {
-        const showArchived = createButton(`查看已归档（${archivedCount}）`, 'btn btn-sm btn-ghost', 'btn-evo-show-archived-memories');
+        const showArchived = createButton(`查看已归档/已退役（${archivedCount}）`, 'btn btn-sm btn-ghost', 'btn-evo-show-archived-memories');
         if (archivedCount <= 0) showArchived.setAttribute('hidden', '');
         showArchived.addEventListener('click', () => {
           filters.status = 'archived';
@@ -1228,12 +1238,17 @@ export function mountMemoryConsole(panel: HTMLElement, deps: MemoryConsoleDeps):
       void runMemoryAction(m.id, 'evolution.setMemoryPinned', { id: m.id, pinned: !m.pinned }, m.pinned ? `已取消置顶 #${m.id}` : `已置顶 #${m.id}`);
     });
     actions.appendChild(pinBtn);
-    const nextStatus = m.status === 'archived' ? 'active' : 'archived';
-    const statusBtn = createButton(nextStatus === 'active' ? '恢复生效' : '归档', 'btn btn-sm btn-ghost');
-    statusBtn.setAttribute('data-mem-action', nextStatus === 'active' ? 'restore' : 'archive');
+    const retired = isRetiredMemory(m);
+    const nextStatus = retired ? 'active' : 'archived';
+    const statusLabel = retired ? '恢复生效' : (isExternal ? '退役静音' : '归档');
+    const statusToast = retired
+      ? `已恢复 #${m.id}`
+      : (isExternal ? `已退役静音 #${m.id}` : `已归档 #${m.id}`);
+    const statusBtn = createButton(statusLabel, 'btn btn-sm btn-ghost');
+    statusBtn.setAttribute('data-mem-action', retired ? 'restore' : 'archive');
     statusBtn.disabled = isBusy || hard;
     statusBtn.addEventListener('click', () => {
-      void runMemoryAction(m.id, 'evolution.updateMemoryStatus', { id: m.id, status: nextStatus }, nextStatus === 'archived' ? `已归档 #${m.id}` : `已恢复 #${m.id}`);
+      void runMemoryAction(m.id, 'evolution.updateMemoryStatus', { id: m.id, status: nextStatus }, statusToast);
     });
     actions.appendChild(statusBtn);
     if (!isExternal) {

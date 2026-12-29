@@ -85,7 +85,12 @@ import { getByokStateJsonPath, recordByokStateJsonFile } from '../core/host-byok
 import { detectHostHideAccountEmail } from '../core/host-privacy.mjs';
 import { syncRepoSharedMemories } from '../core/repo-memory-sync.mjs';
 import { resolveReviewChecklistPath } from '../core/repo-tiangong.mjs';
-import { applyMemoryPatch, materializeMemoryFile } from '../core/memory-service.mjs';
+import {
+  applyMemoryPatch,
+  dismissExternalMemory,
+  materializeMemoryFile,
+  restoreExternalMemory
+} from '../core/memory-service.mjs';
 import {
   EFFORT_LABELS,
   MODEL_CATALOG,
@@ -173,7 +178,7 @@ import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.2.3';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.2.4';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -2969,6 +2974,14 @@ export function createCdpBridge(options = {}) {
         const { lookup: wsLookup, knownWorkspaces } = buildWorkspaceMetaContext();
         // 关键词检索走 FTS5 trigram（短词或不可用时 LIKE 降级），跨全部工作区并包含未送达的外部记忆；
         // 另按项目名匹配（项目名是元信息，不在全文索引里）
+        const effectiveExcludeArchived = rawStatus === 'archived' ? false : excludeArchived;
+        const isDismissedExt = (m) => m.sourceType === 'external' && m.externalState === 'dismissed';
+        const matchesPanelStatus = (m) => {
+          if (rawStatus === 'archived') return m.status === 'archived' || isDismissedExt(m);
+          if (rawStatus === 'active' || rawStatus === 'stale') return m.status === rawStatus && !isDismissedExt(m);
+          if (effectiveExcludeArchived) return m.status !== 'archived' && !isDismissedExt(m);
+          return true;
+        };
         let baseItems;
         if (query) {
           const hits = searchMemories({
@@ -2977,7 +2990,7 @@ export function createCdpBridge(options = {}) {
             workspaceHash: wsHashFilter,
             allWorkspaces: true,
             includeInactiveExternal: true,
-            includeArchived: !excludeArchived,
+            includeArchived: !effectiveExcludeArchived,
             ...(rawScope ? { scopes: [rawScope] } : {}),
             limit: 50
           }).items;
@@ -2986,20 +2999,21 @@ export function createCdpBridge(options = {}) {
             .filter(([, meta]) => String(meta?.name || '').toLowerCase().includes(qLower))
             .map(([hash]) => hash);
           const byName = nameHashes.length > 0
-            ? listProjectMemories({ dataDir, ...(rawScope ? { scope: rawScope } : {}), excludeArchived })
+            ? listProjectMemories({ dataDir, ...(rawScope ? { scope: rawScope } : {}), excludeArchived: effectiveExcludeArchived })
                 .filter((m) => nameHashes.includes(m.workspaceHash))
             : [];
           const seenIds = new Set();
           baseItems = [...hits, ...byName]
             .filter((m) => (seenIds.has(m.id) ? false : (seenIds.add(m.id), true)))
-            .filter((m) => !rawStatus || m.status === rawStatus);
+            .filter(matchesPanelStatus);
         } else {
+          // archived 筛选需同时呈现外部防复活静音墓碑，因此不在底层仅按 status='archived' 截断
           baseItems = listProjectMemories({
             dataDir,
             ...(rawScope ? { scope: rawScope } : {}),
-            ...(rawStatus ? { status: rawStatus } : {}),
-            excludeArchived
-          });
+            ...(rawStatus && rawStatus !== 'archived' ? { status: rawStatus } : {}),
+            excludeArchived: effectiveExcludeArchived
+          }).filter(matchesPanelStatus);
         }
         const changedIds = changedSinceMs ? recentlyChangedMemoryIds(dataDir, changedSinceMs) : null;
         let items = baseItems
@@ -3196,10 +3210,24 @@ export function createCdpBridge(options = {}) {
         }
 
         const now = Date.now();
-        // 归档时记忆文件移出内容层、恢复时重新写出，修订历史保留原文且可撤销
+        // 归档时原生记忆文件移出内容层、恢复时重新写出；外部导入记忆通过 dismiss/restore 切换防复活静音墓碑
         const updRes = existing.sourceType === 'native'
           ? applyMemoryPatch(memId, { status }, { reason: `面板将状态改为 ${status}`, actor: 'panel', source: 'panel' }, { dataDir, now })
           : (() => {
+              if (status === 'archived') {
+                return dismissExternalMemory({ id: memId, reason: '面板退役静音外部记忆' }, { dataDir, now, actor: 'panel' });
+              }
+              if (status === 'active') {
+                if (existing.externalState === 'dismissed') {
+                  const restored = restoreExternalMemory({ id: memId, reason: '面板恢复外部记忆生效' }, { dataDir, now, actor: 'panel' });
+                  if (!restored?.ok) return restored;
+                }
+                if (existing.status !== 'active') {
+                  const r = updateMemoryStatus(memId, 'active', { dataDir, now, skipIfLocked: true });
+                  return r?.skipped ? { ok: false, code: 'LOCKED' } : { ok: Number(r?.updated || 0) > 0 };
+                }
+                return { ok: true };
+              }
               const r = updateMemoryStatus(memId, status, { dataDir, now, skipIfLocked: true });
               return r?.skipped ? { ok: false, code: 'LOCKED' } : { ok: Number(r?.updated || 0) > 0 };
             })();
@@ -3227,6 +3255,13 @@ export function createCdpBridge(options = {}) {
           ok: true,
           id: memId,
           status,
+          ...(existing.sourceType === 'external'
+            ? {
+                externalState: status === 'archived'
+                  ? 'dismissed'
+                  : (status === 'active' && existing.externalState === 'dismissed' ? 'active' : existing.externalState)
+              }
+            : {}),
           updated: 1,
           rebuiltWorkspaces
         };

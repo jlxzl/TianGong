@@ -14,6 +14,7 @@ description: 天工已建档项目手动增量同步技能（/kb-sync）：按�
 ```bash
 node "<PLUGIN_ROOT>/dist/context-ops-cli.mjs" sync --workspace "<WORKSPACE>" --refresh-auto --json
 ```
+（若仓库维护了 `.tiangong/memory.json` 共享经验且刚做过编辑，可追加 `--sync-shared` 一并双向同步。）
 
 该命令先刷新地图的 `<!-- tg:auto-start -->` 机器自动事实区（严格原样保留语义区）并重刷 L2 文档索引缓存，同时结合本机私有 `lastSyncedCommit` 与工作区未提交变更输出精确漂移账单：
 - **未建档前置检查**：若 `initialized === false`（既无项目地图也无水位线），立即停止并引导用户先运行 `/kb-init` 完成建档（CLI 会自动阻断空推水位线）；

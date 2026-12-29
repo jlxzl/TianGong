@@ -7,13 +7,15 @@
  * 3. 记忆 6 桶硬筛（A 硬异常 / B 路径锚点失效 / C 长期僵尸 / D 跨层重复 / E 到期高龄 / F 健康活跃）
  */
 
-import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path';
 import { detectCodegraphWorkspace } from './codegraph-detect.mjs';
 import { preflightInbox } from './evolution-engine.mjs';
 import { EVOLVE_MEMORY_EVENT_SQL, listInboxProposals, listProjectMemories, listRecordedWorkspaceMetas, openEvolutionDb } from './evolution-store.mjs';
 import { resolvePluginDataDir } from './friction-log.mjs';
+import { isRelativeTriggerPath } from './memory-routing.mjs';
 import { discoverProjectDocFiles, loadPersonalDocsIndex } from './personal-docs.mjs';
 import { auditPersonalRules } from './personal-rules-audit.mjs';
 import { redactCredentialsDeep, redactCredentialText } from './privacy-redact.mjs';
@@ -39,7 +41,13 @@ const MAX_TRANSCRIPT_SAMPLE = 120;
 const MAX_FULL_TRANSCRIPT_BYTES = 2 * 1024 * 1024;
 const TRANSCRIPT_HEAD_BYTES = 256 * 1024;
 const TRANSCRIPT_TAIL_BYTES = 1024 * 1024;
-const ARCHIVE_DOC_PATH_RE = /(?:^|\/)(?:archive|archives|archived|old|legacy|deprecated|plans|superpowers|draft|drafts|tmp|temp|history|backup|backups)(?:\/|$)/i;
+const ARCHIVE_DOC_PATH_RE = /(?:^|\/)(?:archive|archives|archived|old|legacy|deprecated|plans|superpowers|draft|drafts|tmp|temp|history|backup|backups|release-notes|release_notes|changelogs)(?:\/|$)/i;
+const BROAD_KEYWORD_TRIGGERS = new Set([
+  'main', 'master', 'release', 'origin', 'upstream', 'version',
+  'cd', 'off', 'on', 'enabled', 'disabled', 'model', 'base_url', 'api_key', 'esbuild'
+]);
+const SLUG_TITLE_RE = /^[a-z0-9]+(?:[-_][a-z0-9]+)+$/i;
+const WIKI_LINK_RE = /\[\[([^\]\r\n]{2,120})\]\]/g;
 
 function readBoundedTranscriptSample(filePath, fileSize) {
   if (fileSize <= MAX_FULL_TRANSCRIPT_BYTES) {
@@ -447,6 +455,97 @@ function extractClusterCandidates(title) {
   return { two: '', one: '' };
 }
 
+function extractWikiLinks(text) {
+  const out = [];
+  const seen = new Set();
+  for (const m of String(text || '').matchAll(WIKI_LINK_RE)) {
+    const raw = String(m[1] || '').split('|')[0].trim();
+    const key = raw.toLowerCase();
+    if (!raw || seen.has(key)) continue;
+    seen.add(key);
+    out.push(raw);
+  }
+  return out;
+}
+
+function hasTriggerOverlap(list) {
+  const seen = new Map();
+  for (const it of list) {
+    const tokens = new Set([
+      ...(it.keywordTriggers || []).map((k) => `k:${k.toLowerCase()}`),
+      ...(it.pathTriggers || []).map((p) => `p:${p.toLowerCase()}`)
+    ]);
+    for (const tk of tokens) {
+      if (seen.has(tk)) return true;
+      seen.set(tk, it.id);
+    }
+  }
+  return false;
+}
+
+function isValidAuditTriggerPath(raw) {
+  const s = String(raw || '').trim().replace(/\\/g, '/');
+  if (!s) return false;
+  if (/^(?:~\/|\.\.\.\/|-)/.test(s)) return false;
+  return isRelativeTriggerPath(s);
+}
+
+function collectMemoryHygieneHints(activeItems, wsRootByHash) {
+  const titlesByWs = new Map();
+  for (const it of activeItems) {
+    const wsKey = it.workspaceHash || '(global)';
+    if (!titlesByWs.has(wsKey)) titlesByWs.set(wsKey, new Set());
+    const set = titlesByWs.get(wsKey);
+    if (it.title) set.add(it.title.trim().toLowerCase());
+    if (it.externalSlug) set.add(it.externalSlug.toLowerCase());
+  }
+
+  const hints = [];
+  for (const it of activeItems) {
+    const wsKey = it.workspaceHash || '(global)';
+    const wsTitles = titlesByWs.get(wsKey) || new Set();
+    const globalTitles = titlesByWs.get('(global)') || new Set();
+    const issues = [];
+
+    if (SLUG_TITLE_RE.test(it.title)) {
+      issues.push({ kind: 'slug_title', detail: '标题为英文 slug，建议改为清晰的中文语义标题' });
+    }
+    if ((it.tier === 'T1' || it.tier === 'T2') && it.triggerCount === 0 && it.memoryType !== 'user') {
+      issues.push({ kind: 'empty_triggers', detail: `${it.tier} 记忆无触发器，易长期零命中` });
+    }
+    const invalidPaths = (it.pathTriggers || []).filter((p) => !isValidAuditTriggerPath(p));
+    if (invalidPaths.length > 0) {
+      issues.push({ kind: 'invalid_path_trigger', detail: `含非法/非相对 path 触发器：${invalidPaths.slice(0, 3).join(', ')}` });
+    }
+    const broadKws = (it.keywordTriggers || []).filter((k) => BROAD_KEYWORD_TRIGGERS.has(k.trim().toLowerCase()));
+    if (broadKws.length > 0) {
+      issues.push({ kind: 'broad_keyword_trigger', detail: `含高噪音泛词触发器：${broadKws.slice(0, 4).join(', ')}` });
+    }
+    const deadLinks = (it.wikiLinks || []).filter((lk) => {
+      const low = lk.toLowerCase();
+      return !wsTitles.has(low) && !globalTitles.has(low);
+    });
+    if (deadLinks.length > 0) {
+      issues.push({ kind: 'dead_wiki_link', detail: `含失效双链：${deadLinks.slice(0, 3).map((x) => `[[${x}]]`).join(', ')}` });
+    }
+
+    if (issues.length > 0) {
+      hints.push({
+        id: it.id,
+        title: it.title,
+        workspaceHash: it.workspaceHash,
+        workspaceRoot: it.workspaceHash
+          ? redactCredentialText(wsRootByHash.get(it.workspaceHash) || `project:${it.workspaceHash.slice(0, 8)}`)
+          : '全局 (global)',
+        sourceType: it.sourceType,
+        tier: it.tier,
+        issues
+      });
+    }
+  }
+  return hints;
+}
+
 function buildTopicClusters(activeItems, wsRootByHash) {
   const byWs = new Map();
   for (const item of activeItems) {
@@ -456,55 +555,128 @@ function buildTopicClusters(activeItems, wsRootByHash) {
   }
   const clusters = [];
   for (const [wsKey, items] of byWs.entries()) {
-    if (items.length < 3) continue;
+    if (items.length < 2) continue;
     const assigned = new Set();
     const label = wsKey === '(global)'
       ? '全局 (global)'
       : redactCredentialText(wsRootByHash.get(wsKey) || `project:${wsKey.slice(0, 8)}`);
 
-    // 1. 优先按 2 段语义前缀聚类（如 problem-export / agv-demo）
-    const twoGroups = new Map();
-    for (const it of items) {
-      const { two } = extractClusterCandidates(it.title);
-      if (!two) continue;
-      if (!twoGroups.has(two)) twoGroups.set(two, []);
-      twoGroups.get(two).push(it);
-    }
-    for (const [prefix, list] of twoGroups.entries()) {
-      if (list.length < 3) continue;
+    const pushPrefixCluster = (prefix, list) => {
       for (const it of list) assigned.add(it.id);
+      const multiSubdomain = list.length >= 4 && !hasTriggerOverlap(list);
       clusters.push({
         clusterKey: prefix,
+        clusterKind: 'prefix',
+        cohesion: multiSubdomain ? 'prefix_only_multi_subdomain' : 'high',
         workspaceHash: wsKey === '(global)' ? '' : wsKey,
         workspaceRoot: label,
         count: list.length,
         memoryIds: list.map((x) => x.id),
         sampleTitles: list.slice(0, 6).map((x) => x.title),
-        suggestedAction: 'merge_or_distill_to_doc'
+        suggestedAction: multiSubdomain ? 'review_by_subdomain' : 'merge_or_distill_to_doc'
       });
+    };
+
+    // 1. 优先按 2 段语义前缀聚类（如 problem-export / agv-demo）
+    if (items.length >= 3) {
+      const twoGroups = new Map();
+      for (const it of items) {
+        const { two } = extractClusterCandidates(it.title);
+        if (!two) continue;
+        if (!twoGroups.has(two)) twoGroups.set(two, []);
+        twoGroups.get(two).push(it);
+      }
+      for (const [prefix, list] of twoGroups.entries()) {
+        if (list.length < 3) continue;
+        pushPrefixCluster(prefix, list);
+      }
+
+      // 2. 剩余未入簇条目再按 1 段强业务前缀聚类（如 shuttle / miniload / ming）
+      const oneGroups = new Map();
+      for (const it of items) {
+        if (assigned.has(it.id)) continue;
+        const { one } = extractClusterCandidates(it.title);
+        if (!one) continue;
+        if (!oneGroups.has(one)) oneGroups.set(one, []);
+        oneGroups.get(one).push(it);
+      }
+      for (const [prefix, list] of oneGroups.entries()) {
+        if (list.length < 3) continue;
+        pushPrefixCluster(prefix, list);
+      }
     }
 
-    // 2. 剩余未入簇条目再按 1 段强业务前缀聚类（如 shuttle / miniload / ming）
-    const oneGroups = new Map();
-    for (const it of items) {
-      if (assigned.has(it.id)) continue;
-      const { one } = extractClusterCandidates(it.title);
-      if (!one) continue;
-      if (!oneGroups.has(one)) oneGroups.set(one, []);
-      oneGroups.get(one).push(it);
-    }
-    for (const [prefix, list] of oneGroups.entries()) {
-      if (list.length < 3) continue;
-      for (const it of list) assigned.add(it.id);
-      clusters.push({
-        clusterKey: prefix,
-        workspaceHash: wsKey === '(global)' ? '' : wsKey,
-        workspaceRoot: label,
-        count: list.length,
-        memoryIds: list.map((x) => x.id),
-        sampleTitles: list.slice(0, 6).map((x) => x.title),
-        suggestedAction: 'merge_or_distill_to_doc'
-      });
+    // 3. 关联聚类：对未入前缀簇的条目，按 splitFrom 血缘、[[wiki-link]] 互引、或共享非泛化 pathGlobs 成簇（>=2 条）
+    const remaining = items.filter((it) => !assigned.has(it.id));
+    if (remaining.length >= 2) {
+      const parent = new Map(remaining.map((it) => [it.id, it.id]));
+      const edgeReason = new Map();
+      const find = (x) => {
+        let r = x;
+        while (parent.get(r) !== r) r = parent.get(r);
+        let cur = x;
+        while (parent.get(cur) !== r) {
+          const nxt = parent.get(cur);
+          parent.set(cur, r);
+          cur = nxt;
+        }
+        return r;
+      };
+      const union = (a, b, reasonTag) => {
+        const ra = find(a);
+        const rb = find(b);
+        if (ra === rb) return;
+        const root = Math.min(ra, rb);
+        const child = Math.max(ra, rb);
+        parent.set(child, root);
+        if (!edgeReason.has(root)) edgeReason.set(root, reasonTag);
+      };
+
+      const idSet = new Set(remaining.map((it) => it.id));
+      const titleToId = new Map();
+      for (const it of remaining) {
+        if (it.title) titleToId.set(it.title.trim().toLowerCase(), it.id);
+        if (it.externalSlug) titleToId.set(it.externalSlug.toLowerCase(), it.id);
+      }
+      const pathOwner = new Map();
+      for (const it of remaining) {
+        if (it.splitFromId && idSet.has(it.splitFromId)) {
+          union(it.id, it.splitFromId, `splitFrom:#${it.splitFromId}`);
+        }
+        for (const lk of it.wikiLinks || []) {
+          const targetId = titleToId.get(lk.toLowerCase());
+          if (targetId && targetId !== it.id) {
+            union(it.id, targetId, `互引:${lk}`);
+          }
+        }
+        for (const pt of it.pathTriggers || []) {
+          const norm = normalizeSlashes(pt).toLowerCase();
+          if (!norm.includes('/') || norm.includes('*') || norm.includes('?')) continue;
+          if (pathOwner.has(norm)) union(it.id, pathOwner.get(norm), `共路径:${pt}`);
+          else pathOwner.set(norm, it.id);
+        }
+      }
+
+      const relGroups = new Map();
+      for (const it of remaining) {
+        const r = find(it.id);
+        if (!relGroups.has(r)) relGroups.set(r, []);
+        relGroups.get(r).push(it);
+      }
+      for (const [root, list] of relGroups.entries()) {
+        if (list.length < 2) continue;
+        clusters.push({
+          clusterKey: edgeReason.get(root) || `关联簇#${root}`,
+          clusterKind: 'relation',
+          cohesion: 'high',
+          workspaceHash: wsKey === '(global)' ? '' : wsKey,
+          workspaceRoot: label,
+          count: list.length,
+          memoryIds: list.map((x) => x.id),
+          sampleTitles: list.slice(0, 6).map((x) => x.title),
+          suggestedAction: 'merge_or_dedup'
+        });
+      }
     }
   }
   clusters.sort((a, b) => b.count - a.count || a.clusterKey.localeCompare(b.clusterKey));
@@ -531,6 +703,8 @@ export function auditMemoriesSixBuckets({
     externalSummary: { total: 0, active: 0, deleted: 0, dismissed: 0, pausedOrUnreachable: 0, neverDelivered: 0, highMisdelivery: 0 },
     byProject: [],
     topicClusters: [],
+    hygieneHints: [],
+    hygieneHintsTotal: 0,
     buckets: { A_anomaly: [], B_brokenAnchor: [], C_zombie: [], D_duplicate: [], E_staleReview: [], F_healthyCount: 0 }
   };
 
@@ -564,12 +738,12 @@ export function auditMemoriesSixBuckets({
 
     if (rows.length === 0) return empty;
 
-    // 聚合 memory_events 统计（单次扫描收敛提炼会话排除与 json_valid 保护，区分可归因送达/跨宿主渠道，并按送达时刻与水位校准误送与核验）
+    // 聚合 memory_events 统计（单次扫描收敛提炼会话排除与 json_valid 保护，区分可归因送达/跨宿主渠道，并按核验/修订/降档水位校准）
     const ids = rows.map((r) => Number(r.id));
     const idsJson = JSON.stringify(ids);
     const isAttributableChannel = "channel IN ('session_start', 'dispatch_brief', 'context_reminder', 'guard', '')";
     const isConfirmedGet = "event_type = 'delivered' AND channel = 'memory_get' AND conversation_id <> '' AND detail_valid = 1 AND COALESCE(CASE WHEN detail_valid = 1 THEN json_extract(detail_json, '$.receiptConflict') END, 0) = 0";
-    const afterVerify = '(ts > last_verified_ms OR (ts = last_verified_ms AND id > last_verified_id))';
+    const afterReset = '(ts > last_reset_ms OR (ts = last_reset_ms AND id > last_reset_id))';
     const afterAdjust = '(ts > last_adjusted_ms OR (ts = last_adjusted_ms AND id > last_adjusted_id))';
     const eventStats = new Map();
     const statRows = db.prepare(`
@@ -583,7 +757,9 @@ export function auditMemoriesSixBuckets({
       base AS (
         SELECT memory_id,
                MAX(CASE WHEN event_type = 'health_adjusted' THEN ts ELSE 0 END) AS last_adjusted_ms,
-               MAX(CASE WHEN event_type = 'anchor_verified' THEN ts ELSE 0 END) AS last_verified_ms
+               MAX(CASE WHEN event_type = 'anchor_verified' THEN ts ELSE 0 END) AS last_verified_ms,
+               MAX(CASE WHEN event_type = 'updated' THEN ts ELSE 0 END) AS last_updated_ms,
+               MAX(CASE WHEN event_type IN ('anchor_verified', 'updated') THEN ts ELSE 0 END) AS last_reset_ms
         FROM scoped_events
         GROUP BY memory_id
       ),
@@ -591,10 +767,12 @@ export function auditMemoriesSixBuckets({
         SELECT b.memory_id,
                b.last_adjusted_ms,
                b.last_verified_ms,
+               b.last_updated_ms,
+               b.last_reset_ms,
                COALESCE(MAX(CASE WHEN se.event_type = 'health_adjusted' AND se.ts = b.last_adjusted_ms THEN se.id ELSE 0 END), 0) AS last_adjusted_id,
-               COALESCE(MAX(CASE WHEN se.event_type = 'anchor_verified' AND se.ts = b.last_verified_ms THEN se.id ELSE 0 END), 0) AS last_verified_id
+               COALESCE(MAX(CASE WHEN se.event_type IN ('anchor_verified', 'updated') AND se.ts = b.last_reset_ms THEN se.id ELSE 0 END), 0) AS last_reset_id
         FROM base b
-        LEFT JOIN scoped_events se ON se.memory_id = b.memory_id AND se.event_type IN ('health_adjusted', 'anchor_verified')
+        LEFT JOIN scoped_events se ON se.memory_id = b.memory_id AND se.event_type IN ('health_adjusted', 'anchor_verified', 'updated')
         GROUP BY b.memory_id
       ),
       enriched AS (
@@ -602,7 +780,9 @@ export function auditMemoriesSixBuckets({
                COALESCE(bi.last_adjusted_ms, 0) AS last_adjusted_ms,
                COALESCE(bi.last_adjusted_id, 0) AS last_adjusted_id,
                COALESCE(bi.last_verified_ms, 0) AS last_verified_ms,
-               COALESCE(bi.last_verified_id, 0) AS last_verified_id,
+               COALESCE(bi.last_updated_ms, 0) AS last_updated_ms,
+               COALESCE(bi.last_reset_ms, 0) AS last_reset_ms,
+               COALESCE(bi.last_reset_id, 0) AS last_reset_id,
                COALESCE(
                  CASE WHEN se.event_type = 'misdelivered' AND se.detail_valid = 1
                       THEN NULLIF(CAST(json_extract(se.detail_json, '$.deliveredMs') AS INTEGER), 0) END,
@@ -616,16 +796,18 @@ export function auditMemoriesSixBuckets({
       SELECT memory_id,
              MAX(last_adjusted_ms) AS last_adjusted_ms,
              MAX(last_verified_ms) AS last_verified_ms,
+             MAX(last_updated_ms) AS last_updated_ms,
+             MAX(last_reset_ms) AS last_reset_ms,
              SUM(CASE WHEN event_type = 'delivered' AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS delivered,
              SUM(CASE WHEN event_type = 'delivered' AND ${isAttributableChannel} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS attributable_delivered,
-             SUM(CASE WHEN event_type = 'delivered' AND ${isAttributableChannel} AND ${afterVerify} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS attributable_delivered_since_verify,
+             SUM(CASE WHEN event_type = 'delivered' AND ${isAttributableChannel} AND ${afterReset} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS attributable_delivered_since_reset,
              SUM(CASE WHEN event_type = 'delivered' AND channel NOT IN ('session_start', 'dispatch_brief', 'context_reminder', 'guard', 'memory_get', '') AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS unattributable_delivered,
              SUM(CASE WHEN event_type IN ('used', 'held') AND channel <> 'memory_get' AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS used_non_get,
              SUM(CASE WHEN event_type IN ('used', 'held') AND channel = 'memory_get' AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS used_get,
              SUM(CASE WHEN ${isConfirmedGet} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS confirmed_get_delivered,
-             SUM(CASE WHEN event_type IN ('used', 'held') AND channel <> 'memory_get' AND ${afterVerify} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS used_non_get_since_verify,
-             SUM(CASE WHEN event_type IN ('used', 'held') AND channel = 'memory_get' AND ${afterVerify} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS used_get_since_verify,
-             SUM(CASE WHEN ${isConfirmedGet} AND ${afterVerify} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS confirmed_get_delivered_since_verify,
+             SUM(CASE WHEN event_type IN ('used', 'held') AND channel <> 'memory_get' AND ${afterReset} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS used_non_get_since_reset,
+             SUM(CASE WHEN event_type IN ('used', 'held') AND channel = 'memory_get' AND ${afterReset} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS used_get_since_reset,
+             SUM(CASE WHEN ${isConfirmedGet} AND ${afterReset} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS confirmed_get_delivered_since_reset,
              SUM(CASE WHEN event_type = 'misdelivered' AND ${isAttributableChannel} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS misdelivered,
              SUM(CASE WHEN event_type = 'misdelivered' AND ${isAttributableChannel} AND (misdelivery_ref_ts > last_adjusted_ms OR (misdelivery_ref_ts = last_adjusted_ms AND id > last_adjusted_id)) AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS misdelivered_since_adjust,
              SUM(CASE WHEN event_type = 'delivered' AND ${isAttributableChannel} AND ${afterAdjust} AND evolve_excluded = 0 THEN 1 ELSE 0 END) AS attributable_delivered_since_adjust,
@@ -637,14 +819,14 @@ export function auditMemoriesSixBuckets({
     `).all(idsJson);
     for (const s of statRows) {
       const used = Number(s.used_non_get || 0) + Math.max(Number(s.used_get || 0), Number(s.confirmed_get_delivered || 0));
-      const usedSinceVerify = Number(s.used_non_get_since_verify || 0) + Math.max(Number(s.used_get_since_verify || 0), Number(s.confirmed_get_delivered_since_verify || 0));
+      const usedSinceReset = Number(s.used_non_get_since_reset || 0) + Math.max(Number(s.used_get_since_reset || 0), Number(s.confirmed_get_delivered_since_reset || 0));
       eventStats.set(Number(s.memory_id), {
         delivered: Number(s.delivered || 0),
         attributableDelivered: Number(s.attributable_delivered || 0),
-        attributableDeliveredSinceVerify: Number(s.attributable_delivered_since_verify || 0),
+        attributableDeliveredSinceVerify: Number(s.attributable_delivered_since_reset || 0),
         unattributableDelivered: Number(s.unattributable_delivered || 0),
         used,
-        usedSinceVerify,
+        usedSinceVerify: usedSinceReset,
         misdelivered: Number(s.misdelivered || 0),
         misdeliveredSinceAdjust: Number(s.misdelivered_since_adjust || 0),
         attributableDeliveredSinceAdjust: Number(s.attributable_delivered_since_adjust || 0),
@@ -652,20 +834,27 @@ export function auditMemoriesSixBuckets({
         lastDeliveredMs: Number(s.last_delivered_ms || 0),
         lastUsedMs: Number(s.last_used_ms || 0),
         lastVerifiedMs: Number(s.last_verified_ms || 0),
+        lastUpdatedEventMs: Number(s.last_updated_ms || 0),
+        lastResetMs: Number(s.last_reset_ms || 0),
         lastAdjustedMs: Number(s.last_adjusted_ms || 0)
       });
     }
 
-    // 加载触发器路径（用于 B 桶路径锚点核验）
-    const pathTriggersById = new Map();
+    // 单次加载全部可编辑触发器（用于 B 桶路径锚点核验、结构噪音检测与语义关联聚类）
+    const triggersById = new Map();
     const trigRows = db.prepare(`
-      SELECT memory_id, value FROM memory_triggers
-      WHERE kind = 'path' AND memory_id IN (SELECT value FROM json_each(?))
+      SELECT memory_id, kind, value FROM memory_triggers
+      WHERE kind IN ('path', 'keyword', 'command', 'error_category', 'behavior')
+        AND memory_id IN (SELECT value FROM json_each(?))
     `).all(JSON.stringify(ids));
     for (const tr of trigRows) {
       const mid = Number(tr.memory_id);
-      if (!pathTriggersById.has(mid)) pathTriggersById.set(mid, []);
-      pathTriggersById.get(mid).push(String(tr.value || ''));
+      if (!triggersById.has(mid)) triggersById.set(mid, { paths: [], keywords: [], count: 0 });
+      const bucket = triggersById.get(mid);
+      const val = String(tr.value || '');
+      bucket.count += 1;
+      if (tr.kind === 'path') bucket.paths.push(val);
+      else if (tr.kind === 'keyword') bucket.keywords.push(val);
     }
 
     // 收集跨层重复比对语料（个人文档节标题 + 项目规则标题）
@@ -751,6 +940,10 @@ export function auditMemoriesSixBuckets({
 
       const title = redactCredentialText(String(r.title || ''));
       const fullText = `${r.title || ''}\n${r.description || ''}\n${r.guidance || ''}\n${r.why || ''}\n${r.how_to_apply || ''}`;
+      let parsedEv = null;
+      try { parsedEv = r.source_evidence_json ? JSON.parse(r.source_evidence_json) : null; } catch { parsedEv = null; }
+      const trigInfo = triggersById.get(Number(r.id)) || { paths: [], keywords: [], count: 0 };
+      const externalFileName = String(parsedEv?.fileName || '').replace(/\.md$/i, '').trim();
       activeItems.push({
         id: Number(r.id),
         title,
@@ -758,6 +951,8 @@ export function auditMemoriesSixBuckets({
         workspaceHash: String(r.workspace_hash || ''),
         sourceType: String(r.source_type || 'native'),
         externalState: extState,
+        externalSlug: externalFileName,
+        splitFromId: Math.trunc(Number(parsedEv?.splitFrom || 0)) || 0,
         memoryType: String(r.memory_type || ''),
         tier: String(r.tier || 'T1'),
         health: String(r.health || 'observing'),
@@ -767,8 +962,11 @@ export function auditMemoriesSixBuckets({
         updatedMs: Number(r.updated_ms || 0),
         stats: st,
         fullText,
+        wikiLinks: extractWikiLinks(fullText),
         titleGrams: bigramSet(title),
-        pathTriggers: pathTriggersById.get(Number(r.id)) || []
+        pathTriggers: trigInfo.paths,
+        keywordTriggers: trigInfo.keywords,
+        triggerCount: trigInfo.count
       });
     }
 
@@ -806,6 +1004,19 @@ export function auditMemoriesSixBuckets({
     const zombieCutoffMs = nowMs - zombieDays * DAY_MS;
     empty.totalInspected = activeItems.length;
 
+    // 跨项目 B 桶根目录缓存：--scope all 下按每条记忆所属真实项目目录核验路径锚点，避免漏检其他项目
+    const resolvedWsByHash = new Map();
+    if (wsCtx) resolvedWsByHash.set(wsCtx.wsHash, wsCtx.normRoot);
+    const resolveTargetRootForItem = (wsHash) => {
+      if (!wsHash) return wsCtx ? wsCtx.normRoot : '';
+      if (resolvedWsByHash.has(wsHash)) return resolvedWsByHash.get(wsHash);
+      const rawRoot = wsRootByHash.get(wsHash);
+      const targetCtx = rawRoot ? resolveWorkspaceCtx(rawRoot) : null;
+      const norm = targetCtx ? targetCtx.normRoot : '';
+      resolvedWsByHash.set(wsHash, norm);
+      return norm;
+    };
+
     for (const item of activeItems) {
       const reasons = [];
       let bucket = 'F_healthy';
@@ -837,13 +1048,14 @@ export function auditMemoriesSixBuckets({
         suggestedAction = item.tier === 'T2' ? 'downgrade' : 'dismiss';
       }
 
-      // B 桶：路径锚点失效（仅在当前工作区有真实路径可验证时检测，越界 path 触发器安全跳过）
-      if (bucket === 'F_healthy' && wsCtx && (!item.workspaceHash || item.workspaceHash === wsCtx.wsHash)) {
-        const broken = findBrokenRepoPaths(wsCtx.normRoot, item.fullText);
+      // B 桶：路径锚点失效（跨项目按各自所属真实根目录核验，全局记忆按当前工作区核验，越界 path 触发器安全跳过）
+      const targetRoot = resolveTargetRootForItem(item.workspaceHash);
+      if (bucket === 'F_healthy' && targetRoot) {
+        const broken = findBrokenRepoPaths(targetRoot, item.fullText);
         for (const pt of item.pathTriggers) {
-          if (!pt.includes('*') && !pt.includes('?') && pt.includes('/')) {
-            const abs = resolve(wsCtx.normRoot, pt);
-            if (isInsideRoot(wsCtx.normRoot, abs) && !existsSync(abs) && !broken.includes(pt)) broken.push(pt);
+          if (!pt.includes('*') && !pt.includes('?') && pt.includes('/') && isValidAuditTriggerPath(pt)) {
+            const abs = resolve(targetRoot, pt);
+            if (isInsideRoot(targetRoot, abs) && !existsSync(abs) && !broken.includes(pt)) broken.push(pt);
           }
         }
         if (broken.length > 0) {
@@ -853,23 +1065,24 @@ export function auditMemoriesSixBuckets({
         }
       }
 
-      // C 桶：长期僵尸（超期零送达，或可归因被动送达高频零使用；排除跨宿主不可归因渠道并尊重人工核验有效期）
+      // C 桶：长期僵尸（超期零送达，或可归因被动送达高频零使用；排除跨宿主不可归因渠道，并尊重人工核验与最近修订后的新观测窗）
       if (bucket === 'F_healthy' && !item.pinned) {
-        const verifiedValid = item.reviewDueMs > nowMs || item.stats.lastVerifiedMs > zombieCutoffMs;
-        const zombieDelivered = item.stats.lastVerifiedMs > 0
+        const resetMs = Number(item.stats.lastResetMs || item.stats.lastVerifiedMs || 0);
+        const verifiedValid = item.reviewDueMs > nowMs || resetMs > zombieCutoffMs;
+        const zombieDelivered = resetMs > 0
           ? item.stats.attributableDeliveredSinceVerify
           : item.stats.attributableDelivered;
-        const zombieUsed = item.stats.lastVerifiedMs > 0
+        const zombieUsed = resetMs > 0
           ? item.stats.usedSinceVerify
           : item.stats.used;
         if (!verifiedValid && item.createdMs > 0 && item.createdMs <= zombieCutoffMs && item.stats.delivered === 0) {
           bucket = 'C_zombie';
           reasons.push(`创建超过 ${zombieDays} 天且从未被送达`);
-          suggestedAction = isExt ? 'dismiss' : 'archive_or_verify';
+          suggestedAction = isExt ? 'dismiss' : 'archive_or_forget';
         } else if (zombieDelivered >= 10 && zombieUsed === 0) {
           bucket = 'C_zombie';
           reasons.push(`可归因送达 ${zombieDelivered} 次但 0 次被采纳使用`);
-          suggestedAction = isExt ? 'dismiss_or_downgrade' : 'downgrade_or_archive';
+          suggestedAction = isExt ? 'dismiss_or_downgrade' : 'downgrade_or_forget';
         }
       }
 
@@ -934,6 +1147,9 @@ export function auditMemoriesSixBuckets({
       .map((p) => ({ ...p, activeTotal: p.nativeActive + p.externalActive }))
       .sort((a, b) => b.activeTotal - a.activeTotal || b.dismissed - a.dismissed || a.workspaceRoot.localeCompare(b.workspaceRoot));
     empty.topicClusters = buildTopicClusters(activeItems, wsRootByHash);
+    const allHints = collectMemoryHygieneHints(activeItems, wsRootByHash);
+    empty.hygieneHintsTotal = allHints.length;
+    empty.hygieneHints = allHints.slice(0, 30);
 
     return empty;
   } catch {
@@ -1196,6 +1412,9 @@ export function runUnifiedAssetAudit(opts = {}) {
 export function formatUnifiedAssetAuditText(report) {
   if (!report?.ok) return '资产体检执行失败';
   const m = report.memories;
+  const extLine = m.externalSummary.active === 0 && m.externalSummary.deleted === 0 && m.externalSummary.pausedOrUnreachable === 0
+    ? `- 外部导入概况：当前生效 0 条${m.externalSummary.dismissed > 0 ? `（防复活忽略墓碑 ${m.externalSummary.dismissed} 条，不进索引、零消耗）` : ''}`
+    : `- 外部导入概况：当前生效 ${m.externalSummary.active} 条（源已删 ${m.externalSummary.deleted} / 零送达 ${m.externalSummary.neverDelivered} / 高误送 ${m.externalSummary.highMisdelivery}${m.externalSummary.dismissed > 0 ? `；另有防复活忽略墓碑 ${m.externalSummary.dismissed} 条，不进索引` : ''}）`;
   const lines = [
     `【天工统一资产体检账单】（范围：${report.scope}｜综合状态：${report.status}｜待处理项：${report.actionableCount}）`,
     '',
@@ -1206,7 +1425,7 @@ export function formatUnifiedAssetAuditText(report) {
     `- D 桶跨层重复聚类：${m.counts.D_duplicate} 条`,
     `- E 桶到期/高龄待核验：${m.counts.E_staleReview} 条`,
     `- F 桶健康活跃直通：${m.counts.F_healthy} 条`,
-    `- 外部导入概况：总计 ${m.externalSummary.total}（生效 ${m.externalSummary.active} / 源已删 ${m.externalSummary.deleted} / 已退役静音 ${m.externalSummary.dismissed} / 零送达 ${m.externalSummary.neverDelivered} / 高误送 ${m.externalSummary.highMisdelivery}）`
+    extLine
   ];
 
   const appendBucket = (label, arr) => {
@@ -1224,20 +1443,43 @@ export function formatUnifiedAssetAuditText(report) {
   appendBucket('E 桶高龄待验', m.buckets.E_staleReview);
 
   if (Array.isArray(m.byProject) && m.byProject.length > 1) {
+    const activeProjects = m.byProject.filter((p) => p.activeTotal > 0 || p.actionableCount > 0);
+    const retiredProjects = m.byProject.filter((p) => p.activeTotal === 0 && p.actionableCount === 0);
     lines.push('', '### 按项目记忆分布（支持按已停更项目整批退役/归档）');
-    for (const p of m.byProject.slice(0, 15)) {
+    for (const p of activeProjects.slice(0, 15)) {
       const curTag = p.isCurrentWorkspace ? ' [当前项目]' : '';
-      lines.push(`- ${p.workspaceRoot}${curTag}：活跃 ${p.activeTotal}（原生 ${p.nativeActive} / 外部 ${p.externalActive}）｜已退役 ${p.dismissed}｜待处置 ${p.actionableCount}`);
+      const retiredNote = p.dismissed > 0 ? `｜静音墓碑 ${p.dismissed}` : '';
+      lines.push(`- ${p.workspaceRoot}${curTag}：活跃 ${p.activeTotal}（原生 ${p.nativeActive} / 外部 ${p.externalActive}）${retiredNote}｜待处置 ${p.actionableCount}`);
     }
-    if (m.byProject.length > 15) lines.push(`- ……其余 ${m.byProject.length - 15} 个项目见 JSON 输出`);
+    if (activeProjects.length > 15) lines.push(`- ……其余 ${activeProjects.length - 15} 个活跃项目见 JSON 输出`);
+    if (retiredProjects.length > 0) {
+      const retiredTotal = retiredProjects.reduce((sum, p) => sum + Number(p.dismissed || 0), 0);
+      lines.push(`- 另有 ${retiredProjects.length} 个历史项目已全部清零（共 ${retiredTotal} 条外部防复活墓碑，不占索引，明细见 JSON）`);
+    }
   }
 
   if (Array.isArray(m.topicClusters) && m.topicClusters.length > 0) {
-    lines.push('', '### 可合并/可沉淀回文档的碎片簇（>=3 条同主题）');
+    lines.push('', '### 可合并/可沉淀回文档的碎片簇');
     for (const cl of m.topicClusters.slice(0, 12)) {
-      lines.push(`- [${cl.workspaceRoot}] 前缀「${cl.clusterKey}」共 ${cl.count} 条（#${cl.memoryIds.slice(0, 8).join(', #')}${cl.memoryIds.length > 8 ? '…' : ''}）：${cl.sampleTitles.slice(0, 3).join(' / ')}`);
+      const tag = cl.clusterKind === 'relation'
+        ? `关联「${cl.clusterKey}」`
+        : `前缀「${cl.clusterKey}」`;
+      const cohesionNote = cl.cohesion === 'prefix_only_multi_subdomain'
+        ? '｜多子域共用前缀，按子域拆核勿强揉'
+        : '';
+      lines.push(`- [${cl.workspaceRoot}] ${tag}共 ${cl.count} 条（#${cl.memoryIds.slice(0, 8).join(', #')}${cl.memoryIds.length > 8 ? '…' : ''}）${cohesionNote}：${cl.sampleTitles.slice(0, 3).join(' / ')}`);
     }
     if (m.topicClusters.length > 12) lines.push(`- ……其余 ${m.topicClusters.length - 12} 个碎片簇见 JSON 输出`);
+  }
+
+  if (Array.isArray(m.hygieneHints) && m.hygieneHints.length > 0) {
+    lines.push('', `### 结构噪音提示（共 ${m.hygieneHintsTotal || m.hygieneHints.length} 条，不计入阻塞，可供深度瘦身参考）`);
+    for (const h of m.hygieneHints.slice(0, 10)) {
+      lines.push(`- #${h.id} (${h.workspaceRoot}/${h.tier})「${h.title}」：${h.issues.map((x) => x.detail).join('；')}`);
+    }
+    if ((m.hygieneHintsTotal || m.hygieneHints.length) > 10) {
+      lines.push(`- ……其余 ${(m.hygieneHintsTotal || m.hygieneHints.length) - 10} 条见 JSON 输出`);
+    }
   }
 
   if (report.inbox) {
@@ -1300,4 +1542,112 @@ export function formatUnifiedAssetAuditText(report) {
   }
 
   return lines.join('\n');
+}
+
+function inspectProjectDirQuick(dirPath) {
+  if (!dirPath || dirPath.startsWith('全局')) return { exists: true, isGlobal: true };
+  if (!existsSync(dirPath)) return { exists: false };
+  let lastCommit = null;
+  try {
+    const out = execFileSync('git', ['-C', dirPath, 'log', '-1', '--format=%ci | %h | %s'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+      windowsHide: true
+    }).trim();
+    if (out) lastCommit = redactCredentialText(out);
+  } catch { /* 非 git 仓或无提交 */ }
+  return {
+    exists: true,
+    hasAgentsMd: existsSync(join(dirPath, 'AGENTS.md')),
+    hasClaudeMd: existsSync(join(dirPath, 'CLAUDE.md')),
+    hasDocsDir: existsSync(join(dirPath, 'docs')),
+    hasSharedMemory: existsSync(join(dirPath, '.tiangong', 'memory.json')),
+    lastCommit
+  };
+}
+
+function safeProjectExportSlug(workspaceRoot, wsHash) {
+  if (!wsHash) return 'global';
+  const base = basename(String(workspaceRoot || '')).replace(/[^a-zA-Z0-9\u4e00-\u9fff_-]+/g, '-').replace(/^-+|-+$/g, '') || 'project';
+  return `${base.slice(0, 32)}-${String(wsHash).slice(0, 8)}`;
+}
+
+/**
+ * 只读按项目脱敏导出活跃记忆分片，供 /kb-audit 深度跨项目大扫除直接派并行子代理核查
+ */
+export function exportActiveMemoriesByProject({
+  outDir,
+  auditReport,
+  dataDir
+} = {}) {
+  const rawOutDir = typeof outDir === 'string' ? outDir.trim() : '';
+  if (!rawOutDir) return { ok: false, code: 'INVALID_OUT_DIR', message: '缺少有效的导出目录 --export-active' };
+  const targetDir = resolve(rawOutDir);
+  const resolvedDataDir = resolvePluginDataDir({ dataDir });
+  const byProject = Array.isArray(auditReport?.memories?.byProject) ? auditReport.memories.byProject : [];
+  const activeProjects = byProject.filter((p) => Number(p.activeTotal || 0) > 0);
+  const allIds = activeProjects.flatMap((p) => (Array.isArray(p.activeIds) ? p.activeIds.map(Number) : []));
+  const rows = allIds.length > 0 ? listProjectMemories({ dataDir: resolvedDataDir, ids: allIds }) : [];
+  const rowById = new Map(rows.map((r) => [Number(r.id), r]));
+
+  try {
+    const groupsDir = join(targetDir, 'groups');
+    mkdirSync(groupsDir, { recursive: true });
+    const files = [];
+    for (const proj of activeProjects) {
+      const slug = safeProjectExportSlug(proj.workspaceRoot, proj.workspaceHash);
+      const filePath = join(groupsDir, `${slug}.json`);
+      const dirInfo = inspectProjectDirQuick(proj.workspaceRoot);
+      const memories = (proj.activeIds || [])
+        .map((id) => rowById.get(Number(id)))
+        .filter(Boolean)
+        .sort((a, b) => Number(a.id) - Number(b.id))
+        .map((m) => ({ workspaceRoot: proj.workspaceRoot, ...m }));
+      const payload = redactCredentialsDeep({
+        workspaceHash: proj.workspaceHash || '',
+        workspaceRoot: proj.workspaceRoot,
+        nativeActive: proj.nativeActive,
+        externalActive: proj.externalActive,
+        activeTotal: memories.length,
+        dirInfo,
+        memories
+      }).value;
+      writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf8');
+      files.push({
+        slug,
+        filePath: normalizeSlashes(filePath),
+        workspaceRoot: proj.workspaceRoot,
+        activeTotal: memories.length,
+        nativeActive: proj.nativeActive,
+        externalActive: proj.externalActive,
+        lastCommit: dirInfo.lastCommit || null
+      });
+    }
+
+    const indexPath = join(targetDir, 'index.json');
+    const indexPayload = redactCredentialsDeep({
+      scope: auditReport?.scope || 'all',
+      totalActive: allIds.length,
+      projectCount: files.length,
+      topicClusters: auditReport?.memories?.topicClusters || [],
+      hygieneHintsTotal: auditReport?.memories?.hygieneHintsTotal || 0,
+      files
+    }).value;
+    writeFileSync(indexPath, JSON.stringify(indexPayload, null, 2), 'utf8');
+    return {
+      ok: true,
+      outDir: normalizeSlashes(targetDir),
+      indexPath: normalizeSlashes(indexPath),
+      totalActive: allIds.length,
+      projectCount: files.length,
+      files
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'EXPORT_WRITE_FAILED',
+      message: `写入活跃记忆导出目录失败：${err?.message || String(err)}`
+    };
+  }
 }

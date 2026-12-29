@@ -31,6 +31,7 @@ import {
 import {
   applyExternalImportOps,
   createInboxProposal,
+  getEvolutionSummary,
   insertMemoryEventInTx,
   listInboxProposals,
   listProjectMemories,
@@ -62,6 +63,8 @@ import {
   PROJECT_MAP_SEMANTIC_END,
   PROJECT_MAP_SEMANTIC_START,
   findBrokenRepoPaths,
+  formatProjectOpsText,
+  inspectProjectStructure,
   mergeProjectMapContent,
   runProjectInit,
   runProjectSync
@@ -70,8 +73,12 @@ import {
   auditEvolutionInbox,
   auditMemoriesSixBuckets,
   collectCodegraphUsageStats,
+  exportActiveMemoriesByProject,
+  formatUnifiedAssetAuditText,
   runUnifiedAssetAudit
 } from '../src/core/asset-audit.mjs';
+import { getRepoMemorySyncStatePath, syncRepoSharedMemoriesSync } from '../src/core/repo-memory-sync.mjs';
+import { auditSkillPaths } from '../src/core/skill-static-audit.mjs';
 import { applyContextOpsBatchActions, runContextOpsCli } from '../src/cli/context-ops-cli.mjs';
 import { workspaceHash } from '../src/core/workspace-key.mjs';
 
@@ -1926,6 +1933,360 @@ describe('新/旧项目建档（init）、Git 水位线增量同步（sync）与
         evaluatePortableKbAwakening({ cwd: env.repoDir, prompt: '清理 Gmail 收件箱', guardSettings: { enabled: true } }),
         null
       );
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('仓库存在 SECURITY.md / docs/DESIGN.md 等原则文档时 inspectProjectStructure 与 audit 正常解析不报 relative 类型错', () => {
+    const env = makeTempEnv();
+    try {
+      initGitRepo(env.repoDir);
+      mkdirSync(join(env.repoDir, 'docs'), { recursive: true });
+      writeFileSync(join(env.repoDir, 'SECURITY.md'), '# Security Policy\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'docs', 'DESIGN.md'), '# Design Principles\n', 'utf8');
+      writeFileSync(join(env.repoDir, 'README.md'), '# Demo\n', 'utf8');
+      gitCommitAll(env.repoDir, 'init with principle docs');
+
+      const structure = inspectProjectStructure(env.repoDir, { dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.equal(structure.ok, true);
+      assert.deepEqual(
+        structure.principleDocs.map((p) => ({ kind: p.kind, rel: p.rel })).sort((a, b) => a.kind.localeCompare(b.kind)),
+        [
+          { kind: 'design', rel: 'docs/DESIGN.md' },
+          { kind: 'security', rel: 'SECURITY.md' }
+        ]
+      );
+
+      const initApplied = runProjectInit(env.repoDir, {
+        apply: true,
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(initApplied.ok, true);
+      const mapText = readFileSync(join(env.repoDir, '.tiangong', 'project-map.md'), 'utf8');
+      assert.equal(mapText.includes('`SECURITY.md`（security 原则文档）'), true);
+      assert.equal(mapText.includes('`docs/DESIGN.md`（design 原则文档）'), true);
+
+      const syncRes = runProjectSync(env.repoDir, {
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(syncRes.ok, true);
+
+      const auditCli = runContextOpsCli([
+        'audit',
+        '--workspace', env.repoDir,
+        '--scope', 'project',
+        '--text',
+        '--data-dir', env.dataDir,
+        '--home', env.tiangongHome
+      ]);
+      assert.equal(auditCli.exitCode, 0, `audit 不应因原则文档报 relative 类型错: ${auditCli.stdout}\n${auditCli.stderr}`);
+      assert.equal(auditCli.stdout.includes('【天工统一资产体检账单】'), true);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('回归防线：跨项目 B 桶全覆盖、Monorepo/release-notes 死链防误报、C 桶修订重置、结构噪音与关联聚类、导出与共享同步及静音墓碑清爽化', () => {
+    const env = makeTempEnv();
+    try {
+      // 仓库 A（主工作区，含 Monorepo 子工程路径与历史 release-notes）
+      const repoA = env.repoDir;
+      initGitRepo(repoA);
+      mkdirSync(join(repoA, 'src-tauri', 'src', 'services'), { recursive: true });
+      mkdirSync(join(repoA, 'tools', 'demo-app', 'backend'), { recursive: true });
+      mkdirSync(join(repoA, 'docs', 'release-notes'), { recursive: true });
+      mkdirSync(join(repoA, 'docs', 'guides'), { recursive: true });
+      mkdirSync(join(repoA, '.tiangong'), { recursive: true });
+      writeFileSync(join(repoA, 'src-tauri', 'src', 'services', 'agy.rs'), '// ok\n', 'utf8');
+      writeFileSync(join(repoA, 'tools', 'demo-app', 'backend', 'Server.cs'), '// ok\n', 'utf8');
+      writeFileSync(join(repoA, 'docs', 'release-notes', 'v1.0.0.md'), '已删旧测试 `tests/obsolete.rs`\n', 'utf8');
+      writeFileSync(
+        join(repoA, 'docs', 'guides', 'arch.md'),
+        '子工程路径 `services/agy.rs` 与 `backend/Server.cs` 均真实存在；泛词 `config/` 不应误报。\n',
+        'utf8'
+      );
+      writeFileSync(
+        join(repoA, 'docs', 'guides', 'broken.md'),
+        '这条才是真死链 `src/nonexistent/missing.mjs`。\n',
+        'utf8'
+      );
+      writeFileSync(join(repoA, '.tiangong', 'memory.json'), JSON.stringify({
+        version: 1,
+        entries: [
+          {
+            category: 'convention',
+            title: '共享经验 A',
+            guidance: '共享经验 A 正文',
+            keywords: ['shared-a'],
+            triggers: [{ kind: 'keyword', value: 'shared-a' }]
+          }
+        ]
+      }, null, 2), 'utf8');
+      gitCommitAll(repoA, 'init repo A');
+
+      // 仓库 B（跨项目工作区，含 1 条路径失效记忆）
+      const repoB = join(env.root, 'repo-b');
+      mkdirSync(join(repoB, 'src'), { recursive: true });
+      writeFileSync(join(repoB, 'src', 'ok.mjs'), 'export const x = 1;\n', 'utf8');
+      const wsHashA = workspaceHash(repoA);
+      const wsHashB = workspaceHash(repoB);
+      recordWorkspaceMeta(wsHashA, { workspaceRoot: repoA, name: 'repo-a', dataDir: env.dataDir });
+      recordWorkspaceMeta(wsHashB, { workspaceRoot: repoB, name: 'repo-b', dataDir: env.dataDir });
+
+      const nowMs = Date.now();
+      // 1) 仓库 B 的 B 桶失效记忆：在 --workspace repoA --scope all 时也必须被检出
+      const brokenInB = upsertProjectMemory({
+        workspaceHash: wsHashB,
+        scope: 'project_private',
+        sourceType: 'native',
+        memoryType: 'project',
+        title: 'broken-in-b',
+        guidance: '引用已删文件 `src/deleted-file.mjs` 与死链 [[missing-target]]',
+        tier: 'T2',
+        triggers: [
+          { kind: 'path', value: '~/.claude/abs-invalid.md' },
+          { kind: 'keyword', value: 'main' }
+        ]
+      }, { dataDir: env.dataDir, now: nowMs - 5 * 86_400_000 });
+
+      // 2) 仓库 A 的 C 桶修订重置验证：12 次历史送达 0 使用，但之后有 updated 事件 -> 不应误入 C 桶
+      const updatedMem = upsertProjectMemory({
+        workspaceHash: wsHashA,
+        scope: 'project_private',
+        sourceType: 'native',
+        memoryType: 'lesson',
+        title: '刚修订过的高频经验',
+        guidance: '关联 [[关联兄弟记忆]]',
+        tier: 'T2',
+        triggers: [{ kind: 'keyword', value: 'updated-kw' }]
+      }, { dataDir: env.dataDir, now: nowMs - 10 * 86_400_000 });
+
+      const siblingMem = upsertProjectMemory({
+        workspaceHash: wsHashA,
+        scope: 'project_private',
+        sourceType: 'native',
+        memoryType: 'lesson',
+        title: '关联兄弟记忆',
+        guidance: '与刚修订过的高频经验配套使用',
+        tier: 'T1',
+        triggers: []
+      }, { dataDir: env.dataDir, now: nowMs - 10 * 86_400_000 });
+
+      withEvolutionWriteTransaction((db) => {
+        for (let i = 0; i < 12; i += 1) {
+          insertMemoryEventInTx(db, {
+            memoryId: updatedMem.id,
+            eventType: 'delivered',
+            channel: 'context_reminder',
+            conversationId: `conv-${i}`,
+            workspaceHash: wsHashA
+          }, { now: nowMs - (20 - i) * 3600_000 });
+        }
+        insertMemoryEventInTx(db, {
+          memoryId: updatedMem.id,
+          eventType: 'updated',
+          channel: 'kb_audit',
+          workspaceHash: wsHashA
+        }, { now: nowMs - 1000 });
+      }, { dataDir: env.dataDir });
+
+      // 3) 静音外部墓碑：不应计入 getEvolutionSummary().memoriesByStatus.active
+      const extImport = applyExternalImportOps([{
+        op: 'upsert',
+        key: 'repo-b/old-external-tombstone.md',
+        reason: '导入外部墓碑测试',
+        record: {
+          title: 'old-external-tombstone',
+          body: '旧外部记忆',
+          memoryType: 'project',
+          externalRef: join(env.root, 'ext-old.md'),
+          contentHash: 'ext-old-hash',
+          workspaceHash: wsHashB,
+          projectKey: 'repo-b',
+          fileName: 'old-external-tombstone.md',
+          displayPath: 'repo-b/memory/old-external-tombstone.md'
+        }
+      }], { dataDir: env.dataDir, importer: 'claude' });
+      const dismissedExtId = extImport.results[0].id;
+      assert.equal(dismissExternalMemory({ id: dismissedExtId, reason: '静音墓碑' }, { dataDir: env.dataDir, tiangongHome: env.tiangongHome }).ok, true);
+
+      const summary = getEvolutionSummary({ dataDir: env.dataDir });
+      assert.equal(summary.memoriesByStatus.dismissed, 1, '静音外部墓碑应单列至 dismissed');
+      assert.equal(summary.memoriesByStatus.active, 3, '静音外部墓碑不得计入 active 计数');
+
+      // 4) 全库 audit + 导出分片 + 文档死链防误报
+      const exportDir = join(env.root, 'exported-active');
+      const auditCli = runContextOpsCli([
+        'audit',
+        '--workspace', repoA,
+        '--scope', 'all',
+        '--export-active', exportDir,
+        '--json',
+        '--data-dir', env.dataDir,
+        '--home', env.tiangongHome
+      ]);
+      const auditJson = JSON.parse(auditCli.stdout);
+      assert.equal(auditJson.ok, true);
+      // 跨项目 B 桶命中 repoB 的 brokenInB
+      assert.equal(
+        auditJson.memories.buckets.B_brokenAnchor.some((x) => x.id === brokenInB.id),
+        true,
+        '--scope all 必须按各自所属项目目录检出跨项目 B 桶路径失效'
+      );
+      // 修订重置后 updatedMem 不误入 C 桶
+      assert.equal(
+        auditJson.memories.buckets.C_zombie.some((x) => x.id === updatedMem.id),
+        false,
+        '存在 updated 修订事件后应重置 C 桶送达观测窗'
+      );
+      // 文档死链防误报：arch.md 与 release-notes 不计现行死链，仅 broken.md 计入
+      assert.equal(auditJson.projectAssets.docsSummary.brokenDocsCount, 1);
+      assert.equal(auditJson.projectAssets.brokenDocs[0].rel, 'docs/guides/broken.md');
+      assert.equal(auditJson.projectAssets.docsSummary.brokenArchiveDocsCount, 1);
+      // 结构噪音提示覆盖 slug_title / invalid_path_trigger / broad_keyword_trigger / dead_wiki_link / empty_triggers
+      const hintB = auditJson.memories.hygieneHints.find((h) => h.id === brokenInB.id);
+      assert.ok(hintB, '应检出 brokenInB 的结构噪音提示');
+      const hintKindsB = new Set(hintB.issues.map((i) => i.kind));
+      assert.equal(hintKindsB.has('slug_title'), true);
+      assert.equal(hintKindsB.has('invalid_path_trigger'), true);
+      assert.equal(hintKindsB.has('broad_keyword_trigger'), true);
+      assert.equal(hintKindsB.has('dead_wiki_link'), true);
+      const hintSibling = auditJson.memories.hygieneHints.find((h) => h.id === siblingMem.id);
+      assert.ok(hintSibling && hintSibling.issues.some((i) => i.kind === 'empty_triggers'));
+      // 关联聚类命中 updatedMem + siblingMem（wiki-link 互引）
+      assert.equal(
+        auditJson.memories.topicClusters.some((c) => c.clusterKind === 'relation' && c.memoryIds.includes(updatedMem.id) && c.memoryIds.includes(siblingMem.id)),
+        true,
+        '应基于 [[wiki-link]] 互引聚出关联簇'
+      );
+      // 文本渲染清爽化：静音墓碑提示清晰
+      const renderedText = formatUnifiedAssetAuditText(auditJson);
+      assert.equal(renderedText.includes('当前生效 0 条（防复活忽略墓碑 1 条，不进索引、零消耗）'), true);
+      assert.equal(renderedText.includes('结构噪音提示'), true);
+      // 导出分片验证
+      assert.equal(auditJson.activeExport.ok, true);
+      assert.equal(auditJson.activeExport.totalActive, 3);
+      assert.equal(existsSync(join(exportDir, 'index.json')), true);
+
+      // 5) --sync-shared 与 sync --text 具体原因直出
+      const syncSharedCli = runContextOpsCli([
+        'apply-memory-actions',
+        '--workspace', repoA,
+        '--sync-shared',
+        '--text',
+        '--data-dir', env.dataDir,
+        '--home', env.tiangongHome
+      ]);
+      assert.equal(syncSharedCli.exitCode, 0, syncSharedCli.stderr);
+      assert.equal(syncSharedCli.stdout.includes('更新 1 条'), true);
+      const sharedRows = listProjectMemories({ dataDir: env.dataDir, workspaceHash: wsHashA, scope: 'project_shared' });
+      assert.equal(sharedRows.length, 1);
+      assert.equal(sharedRows[0].title, '共享经验 A');
+
+      const initRes = runProjectInit(repoA, { apply: true, dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.equal(initRes.ok, true);
+      const syncRes = runProjectSync(repoA, { dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.equal(syncRes.drift.semanticUpdateReasons.includes('地图语义区仍含「待补充」占位符'), true);
+      assert.equal(formatProjectOpsText('sync', syncRes).includes('原因：'), true);
+
+      // 6) 技能静态体检：正文声明“用户手动调用本技能时执行…不走本流程”豁免 skill-missing-boundary，
+      //    但正向“支持自动与手动调用”不得误豁免
+      const skillDir = join(env.root, 'skills', 'manual-flow');
+      const posSkillDir = join(env.root, 'skills', 'positive-manual');
+      mkdirSync(skillDir, { recursive: true });
+      mkdirSync(posSkillDir, { recursive: true });
+      writeFileSync(
+        join(skillDir, 'SKILL.md'),
+        '---\nname: manual-flow\ndescription: 按计划划分并行任务并调度验收。\n---\n\n# 手动流程\n\n用户手动调用本技能时执行。单点小改不走本流程。\n',
+        'utf8'
+      );
+      writeFileSync(
+        join(posSkillDir, 'SKILL.md'),
+        '---\nname: positive-manual\ndescription: 支持自动与手动调用的数据同步助手。\n---\n\n# 同步助手\n\n支持自动与手动调用，执行同步步骤。\n',
+        'utf8'
+      );
+      const skRes = auditSkillPaths([join(env.root, 'skills')]);
+      assert.equal(
+        skRes.findings.some((f) => f.ruleId === 'skill-missing-boundary' && String(f.file || '').includes('manual-flow')),
+        false,
+        '显式声明仅手动调用边界应豁免 skill-missing-boundary'
+      );
+      assert.equal(
+        skRes.findings.some((f) => f.ruleId === 'skill-missing-boundary' && String(f.file || '').includes('positive-manual')),
+        true,
+        '仅正向提及“手动调用”而无排除边界时不得误豁免'
+      );
+
+      // 7) 审查收敛边界回归：空白 --export-active 拒绝且不污染工作区；通配符路径触发器不误合并关联簇；
+      //    sync --sync-shared 坏 JSON 透传非 0 退出码；syncRepoSharedMemoriesSync verifyIndex 缺/抛错 listMemories 早退且跳过 externalRef
+      assert.equal(exportActiveMemoriesByProject({ outDir: '   ', auditReport: auditJson, dataDir: env.dataDir }).ok, false);
+      const badExportCli = runContextOpsCli([
+        'audit', '--workspace', repoA, '--export-active', '   ',
+        '--data-dir', env.dataDir, '--home', env.tiangongHome, '--text'
+      ]);
+      assert.equal(badExportCli.exitCode, 2, '空白 --export-active 必须返回 USAGE(2)');
+      assert.equal(existsSync(join(process.cwd(), 'groups')), false, '空白 --export-active 绝不得写入当前工作目录');
+      const emptyInlineExport = runContextOpsCli([
+        'audit', '--workspace', repoA, '--export-active=',
+        '--data-dir', env.dataDir, '--home', env.tiangongHome, '--text'
+      ]);
+      assert.equal(emptyInlineExport.exitCode, 2, '空值 --export-active= 必须返回 USAGE(2)');
+
+      // 通配符 pathTrigger 不应把毫无关联的两条记忆硬合并进同一 relation 簇
+      const wildA = upsertProjectMemory({
+        workspaceHash: wsHashB, scope: 'project_private', sourceType: 'native', memoryType: 'lesson',
+        title: '通配符隔离甲', guidance: '模块甲独立约束', tier: 'T1',
+        triggers: [{ kind: 'path', value: 'src/**/*.mjs' }]
+      }, { dataDir: env.dataDir, now: nowMs });
+      const wildB = upsertProjectMemory({
+        workspaceHash: wsHashB, scope: 'project_private', sourceType: 'native', memoryType: 'lesson',
+        title: '通配符隔离乙', guidance: '模块乙独立约束', tier: 'T1',
+        triggers: [{ kind: 'path', value: 'src/**/*.mjs' }]
+      }, { dataDir: env.dataDir, now: nowMs });
+      const wildAudit = auditMemoriesSixBuckets({ scope: 'all', dataDir: env.dataDir, tiangongHome: env.tiangongHome });
+      assert.equal(
+        wildAudit.topicClusters.some((c) => c.clusterKind === 'relation' && c.memoryIds.includes(wildA.id) && c.memoryIds.includes(wildB.id)),
+        false,
+        '共享通配符路径触发器 src/**/*.mjs 不应误聚为同主题关联簇'
+      );
+
+      // sync --sync-shared 遇损坏 .tiangong/memory.json 必须返回非 0 退出码并标记 ok=false
+      writeFileSync(join(repoA, '.tiangong', 'memory.json'), '{ broken json', 'utf8');
+      const badSyncCli = runContextOpsCli([
+        'sync', '--workspace', repoA, '--sync-shared',
+        '--data-dir', env.dataDir, '--home', env.tiangongHome, '--text'
+      ]);
+      assert.notEqual(badSyncCli.exitCode, 0, 'sync --sync-shared 失败时不得返回退出码 0');
+      assert.equal(badSyncCli.stdout.includes('ok=false'), true, 'sync --sync-shared 失败时 tg-done 须为 ok=false');
+
+      // syncRepoSharedMemoriesSync verifyIndex 分支：listMemories 缺失/异常须早退不重写；存在 externalRef 行须跳过
+      const validMemJson = JSON.stringify({ version: 1, entries: [{ title: '共享经验 A', guidance: '仓库共享规则内容', category: 'lesson' }] });
+      writeFileSync(join(repoA, '.tiangong', 'memory.json'), validMemJson, 'utf8');
+      const statePath = getRepoMemorySyncStatePath(wsHashA, env.dataDir);
+      mkdirSync(join(env.dataDir, 'projects', wsHashA), { recursive: true });
+      writeFileSync(statePath, JSON.stringify({ mtimeMs: 1, size: 1, hash: 'legacy-hash', verifyIndex: true }), 'utf8');
+      let upsertCalls = 0;
+      const errVerifyRes = syncRepoSharedMemoriesSync(repoA, {
+        dataDir: env.dataDir,
+        listMemories: () => { throw new Error('db busy'); },
+        upsertMemory: () => { upsertCalls += 1; return { ok: true, id: 1 }; }
+      });
+      assert.equal(errVerifyRes.errors.some((e) => e.includes('读取已有仓库共享经验失败')), true);
+      assert.equal(upsertCalls, 0, 'verifyIndex 读取已有列表失败时不得降级全量重写');
+
+      let seenUpserts = 0;
+      const extSkipRes = syncRepoSharedMemoriesSync(repoA, {
+        dataDir: env.dataDir,
+        listMemories: () => [{ id: 99, title: '共享经验 A', guidance: '仓库共享规则内容', category: 'lesson', status: 'active', externalRef: '/ext/a.md', contentHash: 'any' }],
+        upsertMemory: () => { seenUpserts += 1; return { ok: true, id: 100 }; },
+        archiveMissing: () => ({ archived: 0 }),
+        rebuildIndex: () => {}
+      });
+      assert.equal(extSkipRes.errors.length, 0);
+      assert.equal(seenUpserts, 1, 'verifyIndex 核对须跳过带 externalRef 的外部行');
     } finally {
       env.cleanup();
     }

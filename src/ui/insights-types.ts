@@ -1363,6 +1363,7 @@ export interface EvolutionSummaryPayload {
     active: number;
     stale: number;
     archived: number;
+    dismissed?: number;
   };
   inboxByStatus: {
     pending: number;

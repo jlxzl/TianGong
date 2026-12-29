@@ -11,14 +11,22 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { auditDisplayText } from '../core/audit-display.mjs';
-import { formatUnifiedAssetAuditText, runUnifiedAssetAudit } from '../core/asset-audit.mjs';
+import { exportActiveMemoriesByProject, formatUnifiedAssetAuditText, runUnifiedAssetAudit } from '../core/asset-audit.mjs';
 import { CLI_EXIT_CODES, CLI_OUTCOMES, formatDoneLine } from '../core/cli-contract.mjs';
 import { applyInboxProposalDecision, preflightInbox } from '../core/evolution-engine.mjs';
-import { listInboxProposals, listProjectMemories, readWorkspaceMeta } from '../core/evolution-store.mjs';
+import {
+  archiveMissingRepoSharedMemories,
+  listInboxProposals,
+  listProjectMemories,
+  readWorkspaceMeta,
+  rebuildMemoryIndex,
+  upsertProjectMemory
+} from '../core/evolution-store.mjs';
 import { resolvePluginDataDir } from '../core/friction-log.mjs';
 import { applyBatchMemoryActions } from '../core/memory-service.mjs';
 import { redactCredentialsDeep } from '../core/privacy-redact.mjs';
 import { formatProjectOpsText, runProjectInit, runProjectSync } from '../core/project-context-ops.mjs';
+import { syncRepoSharedMemoriesSync } from '../core/repo-memory-sync.mjs';
 import { loadSettings } from '../core/settings.mjs';
 import { normalizeWorkspaceRoot, workspaceHash as computeWorkspaceHash } from '../core/workspace-key.mjs';
 
@@ -26,11 +34,11 @@ const SUBCOMMANDS = new Set(['audit', 'init', 'sync', 'apply-memory-actions']);
 const PROPOSAL_BATCH_ACTIONS = new Set(['approve_proposal', 'reject_proposal']);
 const VALUE_FLAGS = new Set([
   'workspace', 'scope', 'since-days', 'stale-days', 'zombie-days', 'host',
-  'file', 'home', 'data-dir', 'app-data-dir', 'brain-dir', 'ag-config-root', 'claude-dir', 'codex-dir'
+  'file', 'export-active', 'home', 'data-dir', 'app-data-dir', 'brain-dir', 'ag-config-root', 'claude-dir', 'codex-dir'
 ]);
 const BOOL_FLAGS = new Set([
   'json', 'text', 'help', 'apply', 'local-only', 'link-agents',
-  'refresh-auto', 'advance-watermark', 'dry-run'
+  'refresh-auto', 'advance-watermark', 'dry-run', 'sync-shared'
 ]);
 
 function parseArgs(argv) {
@@ -85,10 +93,10 @@ function usageText() {
     '用法：node context-ops-cli.mjs <audit|init|sync|apply-memory-actions> [选项]',
     '',
     '子命令：',
-    '  audit                资产体检与瘦身（带 --workspace 默认 --scope project 聚焦当前项目；不带或显式 --scope all 扫全库所有项目并输出项目分布与碎片簇；--scope global 仅扫全局规则/技能/全局记忆）',
+    '  audit                资产体检与瘦身（--scope project|all|global；--export-active <dir> 按项目分片脱敏导出活跃记忆）',
     '  init                 新/旧项目统一建档（默认预览；--apply 落盘；--local-only 仅写私有目录；--link-agents 追加 AGENTS.md 引用）',
-    '  sync                 按私有 Git 水位线算漂移与死链（--refresh-auto 刷自动区与 L2 缓存；--advance-watermark 推进水位线）',
-    '  apply-memory-actions 按 JSON 动作清单批量执行记忆处置与收件箱提案裁决（--file <actions.json>，支持 --dry-run）',
+    '  sync                 按私有 Git 水位线算漂移与死链（--refresh-auto 刷自动区与 L2 缓存；--advance-watermark 推进水位线；--sync-shared 双向同步 .tiangong/memory.json）',
+    '  apply-memory-actions 按 JSON 动作清单批量执行记忆处置与收件箱提案裁决（--file <actions.json>，支持 --dry-run 与 --sync-shared）',
     '',
     '通用选项：',
     '  --workspace <目录>   目标项目根目录',
@@ -565,6 +573,15 @@ export function runContextOpsCli(argv = process.argv.slice(2)) {
 
   try {
     if (subcommand === 'audit') {
+      const hasExportActive = Object.prototype.hasOwnProperty.call(flags, 'export-active');
+      const exportActiveDir = hasExportActive ? String(flags['export-active'] ?? '').trim() : '';
+      if (hasExportActive && !exportActiveDir) {
+        return {
+          exitCode: CLI_EXIT_CODES.USAGE,
+          stdout: '',
+          stderr: `参数 --export-active 不能为空白目录\n${formatDoneLine('context-ops-audit', { ok: false, exit: CLI_EXIT_CODES.USAGE, outcome: CLI_OUTCOMES.USAGE })}`
+        };
+      }
       const requestedScope = String(flags.scope || '').trim().toLowerCase();
       const effectiveScope = requestedScope || (flags.workspace ? 'project' : 'all');
       const effectiveWorkspace = flags.workspace || (effectiveScope === 'project' ? process.cwd() : '');
@@ -583,14 +600,32 @@ export function runContextOpsCli(argv = process.argv.slice(2)) {
           stderr: asText ? `${report.message || report.code || '资产体检执行失败'}\n${formatDoneLine('context-ops-audit', { ok: false, exit: CLI_EXIT_CODES.ERROR, outcome: CLI_OUTCOMES.ERROR })}` : ''
         };
       }
-      const exitCode = report.status === 'needs_attention'
-        ? CLI_EXIT_CODES.NEEDS_DECISION
-        : (report.status === 'warn' ? CLI_EXIT_CODES.OK_WITH_WARNINGS : CLI_EXIT_CODES.OK);
-      const outcome = report.status === 'needs_attention'
-        ? CLI_OUTCOMES.NEEDS_DECISION
-        : (report.status === 'warn' ? CLI_OUTCOMES.WARNINGS : CLI_OUTCOMES.OK);
+      let activeExport = null;
+      if (hasExportActive) {
+        activeExport = exportActiveMemoriesByProject({
+          outDir: exportActiveDir,
+          auditReport: report,
+          dataDir: common.dataDir
+        });
+        report.activeExport = activeExport;
+      }
+      const exportFailed = Boolean(activeExport && !activeExport.ok);
+      if (exportFailed) report.ok = false;
+      const exitCode = exportFailed
+        ? CLI_EXIT_CODES.ERROR
+        : (report.status === 'needs_attention'
+          ? CLI_EXIT_CODES.NEEDS_DECISION
+          : (report.status === 'warn' ? CLI_EXIT_CODES.OK_WITH_WARNINGS : CLI_EXIT_CODES.OK));
+      const outcome = exportFailed
+        ? CLI_OUTCOMES.ERROR
+        : (report.status === 'needs_attention'
+          ? CLI_OUTCOMES.NEEDS_DECISION
+          : (report.status === 'warn' ? CLI_OUTCOMES.WARNINGS : CLI_OUTCOMES.OK));
       if (asText) {
-        const rendered = auditDisplayText(formatUnifiedAssetAuditText(report), { singleLine: false });
+        const exportLine = activeExport?.ok
+          ? `\n- 活跃记忆分片导出：${activeExport.totalActive} 条 / ${activeExport.projectCount} 个项目 -> ${activeExport.indexPath}`
+          : (activeExport ? `\n- 活跃记忆分片导出失败：${activeExport.message || activeExport.code}` : '');
+        const rendered = auditDisplayText(`${formatUnifiedAssetAuditText(report)}${exportLine}`, { singleLine: false });
         return {
           exitCode,
           stdout: `${rendered}\n${formatDoneLine('context-ops-audit', { ok: exitCode === CLI_EXIT_CODES.OK, exit: exitCode, outcome, actionable: report.actionableCount })}`,
@@ -628,12 +663,24 @@ export function runContextOpsCli(argv = process.argv.slice(2)) {
 
     if (subcommand === 'sync') {
       const ws = flags.workspace || process.cwd();
+      let sharedMemorySync = null;
+      if (flags['sync-shared']) {
+        sharedMemorySync = syncRepoSharedMemoriesSync(ws, {
+          dataDir: common.dataDir,
+          upsertMemory: upsertProjectMemory,
+          archiveMissing: archiveMissingRepoSharedMemories,
+          rebuildIndex: rebuildMemoryIndex,
+          listMemories: listProjectMemories,
+          skipIfLocked: false
+        });
+      }
       const res = runProjectSync(ws, {
         ...common,
         refreshAuto: Boolean(flags['refresh-auto']),
         advanceWatermark: Boolean(flags['advance-watermark']),
         ...(flags['local-only'] !== undefined ? { localOnly: Boolean(flags['local-only']) } : {})
       });
+      if (sharedMemorySync) res.sharedMemorySync = sharedMemorySync;
       if (!res.ok) {
         return {
           exitCode: CLI_EXIT_CODES.ERROR,
@@ -641,10 +688,19 @@ export function runContextOpsCli(argv = process.argv.slice(2)) {
           stderr: asText ? `${res.message || res.code}\n${formatDoneLine('context-ops-sync', { ok: false, exit: CLI_EXIT_CODES.ERROR, outcome: CLI_OUTCOMES.ERROR })}` : ''
         };
       }
-      const exitCode = res.drift?.needsSemanticUpdate ? CLI_EXIT_CODES.OK_WITH_WARNINGS : CLI_EXIT_CODES.OK;
-      const outcome = res.drift?.needsSemanticUpdate ? CLI_OUTCOMES.WARNINGS : CLI_OUTCOMES.OK;
+      const hasSharedErr = Boolean(sharedMemorySync && (!sharedMemorySync.ok || (sharedMemorySync.errors && sharedMemorySync.errors.length > 0)));
+      if (hasSharedErr) res.ok = false;
+      const exitCode = (sharedMemorySync && !sharedMemorySync.ok)
+        ? CLI_EXIT_CODES.ERROR
+        : ((res.drift?.needsSemanticUpdate || hasSharedErr) ? CLI_EXIT_CODES.OK_WITH_WARNINGS : CLI_EXIT_CODES.OK);
+      const outcome = (sharedMemorySync && !sharedMemorySync.ok)
+        ? CLI_OUTCOMES.ERROR
+        : ((res.drift?.needsSemanticUpdate || hasSharedErr) ? CLI_OUTCOMES.WARNINGS : CLI_OUTCOMES.OK);
       if (asText) {
-        const rendered = auditDisplayText(formatProjectOpsText('sync', res), { singleLine: false });
+        const sharedLine = sharedMemorySync
+          ? `\n- 仓库共享经验同步（.tiangong/memory.json）：更新 ${sharedMemorySync.upsertedCount} 条｜自动归档已移除 ${sharedMemorySync.removedCount} 条${sharedMemorySync.errors?.length ? `｜错误：${sharedMemorySync.errors.join('；')}` : ''}`
+          : '';
+        const rendered = auditDisplayText(`${formatProjectOpsText('sync', res)}${sharedLine}`, { singleLine: false });
         return {
           exitCode,
           stdout: `${rendered}\n${formatDoneLine('context-ops-sync', { ok: exitCode === CLI_EXIT_CODES.OK, exit: exitCode, outcome, commits: res.commitsSinceSync })}`,
@@ -655,39 +711,73 @@ export function runContextOpsCli(argv = process.argv.slice(2)) {
     }
 
     if (subcommand === 'apply-memory-actions') {
-      if (!flags.file || !existsSync(flags.file)) {
+      const wantSyncShared = Boolean(flags['sync-shared']);
+      if (!flags.file && !wantSyncShared) {
         return {
           exitCode: CLI_EXIT_CODES.USAGE,
           stdout: '',
-          stderr: `缺少或找不到动作文件 --file\n${formatDoneLine('context-ops-apply', { ok: false, exit: CLI_EXIT_CODES.USAGE, outcome: CLI_OUTCOMES.USAGE })}`
+          stderr: `缺少动作文件 --file（或显式传入 --sync-shared）\n${formatDoneLine('context-ops-apply', { ok: false, exit: CLI_EXIT_CODES.USAGE, outcome: CLI_OUTCOMES.USAGE })}`
         };
       }
-      const raw = readFileSync(flags.file, 'utf8').replace(/^\uFEFF/, '');
-      const parsed = JSON.parse(raw);
-      const actions = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.actions) ? parsed.actions : null);
-      if (!actions) {
-        return {
-          exitCode: CLI_EXIT_CODES.USAGE,
-          stdout: '',
-          stderr: `动作文件须为数组或 { actions: [...] } JSON\n${formatDoneLine('context-ops-apply', { ok: false, exit: CLI_EXIT_CODES.USAGE, outcome: CLI_OUTCOMES.USAGE })}`
-        };
+      let actions = [];
+      if (flags.file) {
+        if (!existsSync(flags.file)) {
+          return {
+            exitCode: CLI_EXIT_CODES.USAGE,
+            stdout: '',
+            stderr: `缺少或找不到动作文件 --file\n${formatDoneLine('context-ops-apply', { ok: false, exit: CLI_EXIT_CODES.USAGE, outcome: CLI_OUTCOMES.USAGE })}`
+          };
+        }
+        const raw = readFileSync(flags.file, 'utf8').replace(/^\uFEFF/, '');
+        const parsed = JSON.parse(raw);
+        actions = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.actions) ? parsed.actions : null);
+        if (!actions) {
+          return {
+            exitCode: CLI_EXIT_CODES.USAGE,
+            stdout: '',
+            stderr: `动作文件须为数组或 { actions: [...] } JSON\n${formatDoneLine('context-ops-apply', { ok: false, exit: CLI_EXIT_CODES.USAGE, outcome: CLI_OUTCOMES.USAGE })}`
+          };
+        }
       }
-      const res = applyContextOpsBatchActions(actions, {
-        ...common,
-        ...(flags.workspace ? { workspaceRoot: flags.workspace } : {}),
-        actor: 'kb_audit',
-        dryRun: Boolean(flags['dry-run'])
-      });
-      const exitCode = res.failed > 0 ? CLI_EXIT_CODES.OK_WITH_WARNINGS : CLI_EXIT_CODES.OK;
-      const outcome = res.failed > 0 ? CLI_OUTCOMES.WARNINGS : CLI_OUTCOMES.OK;
+      const dryRun = Boolean(flags['dry-run']);
+      const res = actions.length > 0
+        ? applyContextOpsBatchActions(actions, {
+            ...common,
+            ...(flags.workspace ? { workspaceRoot: flags.workspace } : {}),
+            actor: 'kb_audit',
+            dryRun
+          })
+        : { ok: true, total: 0, succeeded: 0, failed: 0, dryRun, results: [] };
+      let sharedMemorySync = null;
+      if (wantSyncShared && !dryRun) {
+        const ws = flags.workspace || process.cwd();
+        sharedMemorySync = syncRepoSharedMemoriesSync(ws, {
+          dataDir: common.dataDir,
+          upsertMemory: upsertProjectMemory,
+          archiveMissing: archiveMissingRepoSharedMemories,
+          rebuildIndex: rebuildMemoryIndex,
+          listMemories: listProjectMemories,
+          skipIfLocked: false
+        });
+        res.sharedMemorySync = sharedMemorySync;
+        if (!sharedMemorySync.ok || (sharedMemorySync.errors && sharedMemorySync.errors.length > 0)) {
+          res.ok = false;
+        }
+      }
+      const hasSharedErr = Boolean(sharedMemorySync && (!sharedMemorySync.ok || sharedMemorySync.errors?.length > 0));
+      const exitCode = (res.failed > 0 || hasSharedErr) ? CLI_EXIT_CODES.OK_WITH_WARNINGS : CLI_EXIT_CODES.OK;
+      const outcome = (res.failed > 0 || hasSharedErr) ? CLI_OUTCOMES.WARNINGS : CLI_OUTCOMES.OK;
       if (asText) {
         const lines = [
           `【天工批量资产处置（${res.dryRun ? '预览' : '已执行'}）】总计 ${res.total}｜成功 ${res.succeeded}｜失败 ${res.failed}`,
           ...res.results.map((r) => `- ${r.entityType === 'proposal' ? `提案 #${r.id}` : `#${r.id}`} [${r.action}] ${r.ok ? '成功' : '失败'}：${r.message || r.title || r.code || ''}`)
         ];
+        if (sharedMemorySync) {
+          lines.push(`- 仓库共享经验同步（.tiangong/memory.json）：更新 ${sharedMemorySync.upsertedCount} 条｜自动归档已移除 ${sharedMemorySync.removedCount} 条${sharedMemorySync.errors?.length ? `｜错误：${sharedMemorySync.errors.join('；')}` : ''}`);
+        }
         return {
           exitCode,
-          stdout: `${auditDisplayText(lines.join('\n'), { singleLine: false })}\n${formatDoneLine('context-ops-apply', { ok: res.failed === 0, exit: exitCode, outcome, succeeded: res.succeeded, failed: res.failed })}`,
+          stdout: `${auditDisplayText(lines.join('\n'), { singleLine: false })}\n${formatDoneLine('context-ops-apply', { ok: res.failed === 0 && !hasSharedErr, exit: exitCode, outcome, succeeded: res.succeeded, failed: res.failed })}`,
           stderr: ''
         };
       }

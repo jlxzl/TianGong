@@ -3224,7 +3224,7 @@ export function getEvolutionSummary({ dataDir, workspaceHash = '' } = {}) {
     signalsTotal: 0,
     signalsUnprocessed: 0,
     signalsBreakdown: createEmptySignalsBreakdown(),
-    memoriesByStatus: { active: 0, stale: 0, archived: 0 },
+    memoriesByStatus: { active: 0, stale: 0, archived: 0, dismissed: 0 },
     inboxByStatus: { pending: 0, approved: 0, rejected: 0 }
   };
   let db = null;
@@ -3264,12 +3264,19 @@ export function getEvolutionSummary({ dataDir, workspaceHash = '' } = {}) {
       }
     }
 
+    const memStatusSql = `
+      SELECT CASE WHEN source_type = 'external' AND external_state = 'dismissed' THEN 'dismissed' ELSE status END AS effective_status,
+             COUNT(*) AS c
+      FROM project_memories
+      ${wsFilter ? 'WHERE workspace_hash = ?' : ''}
+      GROUP BY effective_status
+    `;
     const memGroups = wsFilter
-      ? db.prepare('SELECT status, COUNT(*) AS c FROM project_memories WHERE workspace_hash = ? GROUP BY status').all(wsFilter)
-      : db.prepare('SELECT status, COUNT(*) AS c FROM project_memories GROUP BY status').all();
-    const memoriesByStatus = { active: 0, stale: 0, archived: 0 };
+      ? db.prepare(memStatusSql).all(wsFilter)
+      : db.prepare(memStatusSql).all();
+    const memoriesByStatus = { active: 0, stale: 0, archived: 0, dismissed: 0 };
     for (const r of memGroups) {
-      const s = String(r.status || '');
+      const s = String(r.effective_status || '');
       if (Object.prototype.hasOwnProperty.call(memoriesByStatus, s)) {
         memoriesByStatus[s] = Number(r.c || 0);
       }

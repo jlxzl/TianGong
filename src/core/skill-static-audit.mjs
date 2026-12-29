@@ -51,7 +51,7 @@ const SKIP_DIRS = new Set([
   '__pycache__'
 ]);
 
-const BOUNDARY_RE = /(?:不用于|不要用于|不适用|不触发|仅手动|仅在用户|交由|除外|排除|避免用于|跳过|do\s+not\s+trigger|don['’]t\s+trigger|do\s+not\s+use|don['’]t\s+use|not\s+for\b|avoid\s+using|skip\s+for|manual\s+only|only\s+when\s+explicitly)/i;
+const BOUNDARY_RE = /(?:不用于|不要用于|不适用|不触发|仅手动|仅在手动|仅(?:由)?用户手动调用|用户手动调用本技能时执行|不走本流程|不走此流程|仅在用户|交由|除外|排除|避免用于|跳过|do\s+not\s+trigger|don['’]t\s+trigger|do\s+not\s+use|don['’]t\s+use|not\s+for\b|avoid\s+using|skip\s+for|manual\s+only|only\s+when\s+explicitly)/i;
 const IMPERATIVE_RE = /(?:严禁|绝对禁止|必须|务必|严防|\bMANDATORY\b|\bMUST\b|\bNEVER\b|\bDO\s+NOT\b)/g;
 const EMOJI_RE = /\p{Extended_Pictographic}/u;
 const MD_LINK_RE = /!?\[[^\]]*\]\(([^)\r\n]+)\)/g;

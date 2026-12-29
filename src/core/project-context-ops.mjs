@@ -41,7 +41,8 @@ const IGNORED_TOP_DIRS = new Set([
 ]);
 const ARCHIVE_DOC_SEGMENTS = new Set([
   'archive', 'archives', 'archived', 'old', 'legacy', 'deprecated',
-  'plans', 'superpowers', 'draft', 'drafts', 'tmp', 'temp', 'scratch', 'history', 'backup', 'backups'
+  'plans', 'superpowers', 'draft', 'drafts', 'tmp', 'temp', 'scratch', 'history', 'backup', 'backups',
+  'release-notes', 'release_notes', 'changelogs'
 ]);
 const CODEGRAPH_FRIENDLY_EXTS = new Set([
   '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.cs', '.py', '.go', '.rs', '.java', '.kt', '.cpp', '.cc', '.h', '.hpp', '.vue', '.svelte'
@@ -166,6 +167,8 @@ export function extractRepoReferencedPaths(text) {
     const base = basename(trimmedDir);
     const hasExt = /\.[a-z0-9]{1,8}$/i.test(base);
     if (!hasExt && !cleaned.endsWith('/')) return;
+    // 单段泛型目录名（如 `config/`、`skills/`）在自然说明中常作概念提及而非根路径，仅保留多级目录或隐藏配置目录
+    if (!hasExt && !trimmedDir.includes('/') && !trimmedDir.startsWith('.')) return;
     found.add(trimmedDir);
   };
 
@@ -183,20 +186,73 @@ export function extractRepoReferencedPaths(text) {
 }
 
 const PROCESS_FILE_EXEMPT_SET = new Set(REPO_PROCESS_FILE_REL_PATHS.map((p) => normalizeSlashes(p).toLowerCase()));
+const SUBPROJECT_SCAN_CONTAINERS = ['tools', 'packages', 'apps', 'services', 'projects'];
+const SUBPROJECT_NESTED_ROOTS = ['src', 'backend', 'frontend', 'server', 'client'];
+const MAX_SUBPROJECT_ROOTS = 24;
+
+function discoverSubprojectRoots(normRoot) {
+  const roots = [];
+  const seen = new Set();
+  const pushRoot = (absDir) => {
+    if (roots.length >= MAX_SUBPROJECT_ROOTS) return;
+    const key = process.platform === 'win32' ? absDir.toLowerCase() : absDir;
+    if (seen.has(key)) return;
+    try {
+      const st = lstatSync(absDir, { throwIfNoEntry: false });
+      if (st && st.isDirectory() && !st.isSymbolicLink() && isInsideRoot(normRoot, absDir)) {
+        seen.add(key);
+        roots.push(absDir);
+      }
+    } catch { /* ignore */ }
+  };
+
+  for (const rel of ['src-tauri/src', 'src-tauri', 'backend', 'frontend']) {
+    pushRoot(join(normRoot, rel));
+  }
+  for (const container of SUBPROJECT_SCAN_CONTAINERS) {
+    if (roots.length >= MAX_SUBPROJECT_ROOTS) break;
+    const containerAbs = join(normRoot, container);
+    if (!existsSync(containerAbs)) continue;
+    let ents = [];
+    try { ents = readdirSync(containerAbs, { withFileTypes: true }); } catch { continue; }
+    for (const ent of ents) {
+      if (roots.length >= MAX_SUBPROJECT_ROOTS) break;
+      if (!ent.isDirectory() || ent.isSymbolicLink() || ent.name.startsWith('.')) continue;
+      if (IGNORED_TOP_DIRS.has(ent.name.toLowerCase())) continue;
+      const subAbs = join(containerAbs, ent.name);
+      pushRoot(subAbs);
+      for (const nested of SUBPROJECT_NESTED_ROOTS) {
+        pushRoot(join(subAbs, nested));
+      }
+    }
+  }
+  return roots;
+}
 
 /**
- * 检查文本里引用的仓库路径中哪些在硬盘上已不存在（自动豁免运行态过程文件）
+ * 检查文本里引用的仓库路径中哪些在硬盘上已不存在（自动豁免运行态过程文件，兼容 Monorepo/子工程相对路径）
  */
 export function findBrokenRepoPaths(workspaceRoot, text) {
   const ctx = resolveWorkspaceCtx(workspaceRoot);
   if (!ctx) return [];
   const refs = extractRepoReferencedPaths(text);
   const broken = [];
+  let subRoots = null;
   for (const rel of refs) {
     if (PROCESS_FILE_EXEMPT_SET.has(rel.toLowerCase())) continue;
     const abs = resolve(ctx.normRoot, rel);
     if (!isInsideRoot(ctx.normRoot, abs)) continue;
-    if (!existsSync(abs)) broken.push(rel);
+    if (existsSync(abs)) continue;
+    if (subRoots === null) subRoots = discoverSubprojectRoots(ctx.normRoot);
+    let foundInSub = false;
+    for (const subRoot of subRoots) {
+      const subAbs = resolve(subRoot, rel);
+      if (isInsideRoot(ctx.normRoot, subAbs) && existsSync(subAbs)) {
+        foundInSub = true;
+        break;
+      }
+    }
+    if (!foundInSub) broken.push(rel);
   }
   return broken;
 }
@@ -531,9 +587,12 @@ export function inspectProjectStructure(workspaceRoot, opts = {}) {
     }
   }
   const principles = resolveRepoPrincipleDocPaths(ctx.normRoot);
-  const principleDocs = Object.entries(principles)
-    .filter(([, p]) => Boolean(p))
-    .map(([kind, abs]) => ({ kind, rel: normalizeSlashes(relative(ctx.normRoot, abs)) }));
+  const principleDocs = (Array.isArray(principles) ? principles : [])
+    .filter((item) => Boolean(item && (item.rel || item.path)))
+    .map((item) => ({
+      kind: String(item.kind || '').trim() || 'principle',
+      rel: normalizeSlashes(item.rel || relative(ctx.normRoot, item.path))
+    }));
 
   // L2 文档挂载现状与候选推荐
   const currentDocs = discoverProjectDocFiles(ctx.normRoot, opts);
@@ -1054,19 +1113,21 @@ export function runProjectSync(workspaceRoot, opts = {}) {
   ].filter((p) => /\.md$/i.test(p));
 
   const semanticPlaceholder = mapExists && hasUnfilledSemanticPlaceholder(mapText);
-  const needsSemanticUpdate = Boolean(
-    !mapExists ||
-    semanticPlaceholder ||
-    watermarkUnreachable ||
-    addedTopDirs.length > 0 ||
-    removedTopDirs.length > 0 ||
-    addedModuleDirs.length > 0 ||
-    removedModuleDirs.length > 0 ||
-    changedManifests.length > 0 ||
-    brokenPathsByFile.length > 0 ||
-    brokenMemoryAnchors.length > 0 ||
-    missingDocSources.length > 0
-  );
+  const semanticUpdateReasons = [];
+  if (!mapExists) semanticUpdateReasons.push('尚未建档（缺少项目地图）');
+  if (semanticPlaceholder) semanticUpdateReasons.push('地图语义区仍含「待补充」占位符');
+  if (watermarkUnreachable) semanticUpdateReasons.push('旧 Git 水位提交已不可达');
+  if (addedTopDirs.length > 0 || removedTopDirs.length > 0) {
+    semanticUpdateReasons.push(`顶层目录变动（+${addedTopDirs.length}/-${removedTopDirs.length}）`);
+  }
+  if (addedModuleDirs.length > 0 || removedModuleDirs.length > 0) {
+    semanticUpdateReasons.push(`业务模块目录变动（+${addedModuleDirs.length}/-${removedModuleDirs.length}）`);
+  }
+  if (changedManifests.length > 0) semanticUpdateReasons.push(`构建清单变动 ${changedManifests.length} 处`);
+  if (brokenPathsByFile.length > 0) semanticUpdateReasons.push(`文档路径死链 ${brokenPathsByFile.length} 处`);
+  if (brokenMemoryAnchors.length > 0) semanticUpdateReasons.push(`项目记忆路径死链 ${brokenMemoryAnchors.length} 条`);
+  if (missingDocSources.length > 0) semanticUpdateReasons.push(`失效 L2 文档源 ${missingDocSources.length} 个`);
+  const needsSemanticUpdate = semanticUpdateReasons.length > 0;
 
   // 5. 按需刷新自动事实区与 L2 缓存（未建档时拒绝空推进水位线）
   let autoRefreshed = false;
@@ -1118,6 +1179,7 @@ export function runProjectSync(workspaceRoot, opts = {}) {
       brokenMemoryAnchors: brokenMemoryAnchors.slice(0, 20),
       missingDocSources,
       semanticPlaceholder,
+      semanticUpdateReasons,
       needsSemanticUpdate
     },
     l2Docs: {
@@ -1168,11 +1230,14 @@ export function formatProjectOpsText(mode, res) {
   }
 
   const d = res.drift;
+  const reasonSummary = Array.isArray(d.semanticUpdateReasons) && d.semanticUpdateReasons.length > 0
+    ? `（原因：${d.semanticUpdateReasons.join('、')}）`
+    : '';
   const lines = [
     `【天工项目增量同步】${res.workspaceRoot}`,
     `- 状态：${res.initialized ? '已建档' : '未建档（请先运行 /kb-init）'}｜水位线：${res.lastSyncedCommit ? res.lastSyncedCommit.slice(0, 8) : '（无）'} -> ${res.currentCommit ? res.currentCommit.slice(0, 8) : '（非 Git）'}（间隔 ${res.commitsSinceSync} 次提交，工作区未提交 ${d.uncommittedChanges?.length || 0} 项）`,
     `- 结构漂移：顶层目录 +${d.addedTopDirs.length}/-${d.removedTopDirs.length}、二级模块 +${d.addedModuleDirs?.length || 0}/-${d.removedModuleDirs?.length || 0}、清单变动 ${d.changedManifests.length}、文档死链 ${d.brokenPathsByFile.length} 处、记忆死链 ${d.brokenMemoryAnchors?.length || 0} 条、失效 L2 源 ${d.missingDocSources?.length || 0} 个`,
-    `- 语义修订需求：${d.needsSemanticUpdate ? '需要局部核对语义区/受影响文档与记忆' : '零架构漂移与零死链，仅刷新自动区与水位线即可'}`,
+    `- 语义修订需求：${d.needsSemanticUpdate ? `需要局部核对${reasonSummary}` : '零架构漂移与零死链，仅刷新自动区与水位线即可'}`,
     `- L2 文档索引：${res.l2Docs.fileCount} 篇 / ${res.l2Docs.sectionCount} 节；自动区已刷新：${res.actions.autoRefreshed ? '是' : '否'}；水位线已推进：${res.actions.watermarkAdvanced ? '是' : (res.actions.watermarkBlockedReason === 'not_initialized' ? '否（未建档已阻断）' : '否')}`
   ];
   if (d.addedTopDirs.length) lines.push(`  • 新增顶层目录：${d.addedTopDirs.join(', ')}`);

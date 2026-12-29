@@ -2004,7 +2004,7 @@ export function mountEvolutionView(
     callHost: options.callHost,
     getWorkspaces: () => observedWorkspaces,
     getSelectedWorkspace: () => ({ root: selectedWorkspaceRoot, hash: getSelectedWorkspaceHash() }),
-    getArchivedCount: () => Number(summaryData?.memoriesByStatus?.archived ?? 0),
+    getArchivedCount: () => Number(summaryData?.memoriesByStatus?.archived ?? 0) + Number(summaryData?.memoriesByStatus?.dismissed ?? 0),
     resolveWorkspaceDisplay: (hash, name, rootPath) => resolveWorkspaceDisplay(hash, name, rootPath),
     dialog: choiceDialog,
     onStatus: (text, isError) => options.onStatus?.(text, isError),
