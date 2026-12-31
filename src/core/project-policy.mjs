@@ -9,7 +9,7 @@ import {
   readFileSyncWithRetry,
   withFileLockSync
 } from './atomic-fs.mjs';
-import { appendEvent } from './events.mjs';
+import { appendEvent, readEvents } from './events.mjs';
 import {
   MAX_REPO_POLICY_BYTES,
   MAX_STACK_TAG_LEN,
@@ -298,16 +298,39 @@ function sanitizeStackTags(rawTags) {
   return tags;
 }
 
-function emitPolicyEvent(rule, { action = 'deny', target = '', reason = '', dataDir, now = Date.now(), emitEvents = true } = {}) {
+const REPO_POLICY_AUX_ONLY_KEYS = new Set([
+  'projectDocs',
+  'deadLinkIgnore',
+  'reviewChecklist',
+  'testTiers'
+]);
+const POLICY_INVALID_DEDUP_WINDOW_MS = 10 * 60 * 1000;
+
+function emitPolicyEvent(rule, { action = 'deny', target = '', reason = '', workspaceHash: wsHash = '', dataDir, now = Date.now(), emitEvents = true } = {}) {
   if (!emitEvents || !dataDir) return;
+  const cleanTarget = String(target || '').slice(0, 120);
+  const cleanReason = String(reason || '').slice(0, 400);
+  const cleanWsHash = typeof wsHash === 'string' && /^[a-f0-9]{16}$/.test(wsHash) ? wsHash : '';
+  if (rule === 'policy_repo_invalid') {
+    const recent = readEvents({ dataDir, rule: 'policy_repo_invalid', limit: 24 });
+    const duplicated = recent.some((e) => (
+      e &&
+      (e.workspaceHash || '') === cleanWsHash &&
+      e.target === cleanTarget &&
+      e.reason === cleanReason &&
+      Math.abs(now - Number(e.ts || 0)) < POLICY_INVALID_DEDUP_WINDOW_MS
+    ));
+    if (duplicated) return;
+  }
   appendEvent({
     ts: now,
     event: 'ProjectPolicy',
     rule,
     action,
     conversationId: '',
-    target: String(target || '').slice(0, 120),
-    reason: String(reason || '').slice(0, 400)
+    ...(cleanWsHash ? { workspaceHash: cleanWsHash } : {}),
+    target: cleanTarget,
+    reason: cleanReason
   }, { dataDir });
 }
 
@@ -354,6 +377,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
     if (typeof workspaceRoot !== 'string' || !workspaceRoot.trim()) return null;
     const absRoot = resolve(workspaceRoot.trim());
     if (!existsSync(absRoot)) return null;
+    const repoWsHash = safeWorkspaceHash(absRoot);
 
     ensureRepoTiangongMigrated(absRoot);
     const cfgPath = getRepoTiangongPath(absRoot, 'policy');
@@ -378,6 +402,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
               action: 'ignore',
               target: '.tiangong/policy.json',
               reason: '工作区 .tiangong 目录存在越界符号链接，已忽略共享配置',
+              workspaceHash: repoWsHash,
               dataDir,
               now,
               emitEvents
@@ -396,6 +421,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
         action: 'ignore',
         target: '.tiangong/policy.json',
         reason: '共享配置文件路径越出工作区根目录，已整文件忽略',
+        workspaceHash: repoWsHash,
         dataDir,
         now,
         emitEvents
@@ -416,6 +442,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
         action: 'ignore',
         target: '.tiangong/policy.json',
         reason: '共享配置文件存在悬空或越界符号链接，已整文件忽略',
+        workspaceHash: repoWsHash,
         dataDir,
         now,
         emitEvents
@@ -429,6 +456,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
         action: 'ignore',
         target: '.tiangong/policy.json',
         reason: '共享配置目标不是常规文件，已整文件忽略',
+        workspaceHash: repoWsHash,
         dataDir,
         now,
         emitEvents
@@ -440,6 +468,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
         action: 'ignore',
         target: '.tiangong/policy.json',
         reason: `共享配置文件体积（${st.size} 字节）超过 ${MAX_REPO_POLICY_BYTES} 字节上限，已整文件忽略`,
+        workspaceHash: repoWsHash,
         dataDir,
         now,
         emitEvents
@@ -454,6 +483,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
         action: 'ignore',
         target: '.tiangong/policy.json',
         reason: `共享配置文件超过 ${MAX_REPO_POLICY_BYTES} 字节上限，已整文件忽略`,
+        workspaceHash: repoWsHash,
         dataDir,
         now,
         emitEvents
@@ -465,6 +495,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
         action: 'ignore',
         target: '.tiangong/policy.json',
         reason: '共享配置文件包含 UTF-8 BOM，已整文件忽略',
+        workspaceHash: repoWsHash,
         dataDir,
         now,
         emitEvents
@@ -480,6 +511,7 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
         action: 'ignore',
         target: '.tiangong/policy.json',
         reason: '共享配置含疑似凭据、编码错误或无效 JSON，已整文件忽略',
+        workspaceHash: repoWsHash,
         dataDir,
         now,
         emitEvents
@@ -487,11 +519,33 @@ export function loadRepoPolicyConfig(workspaceRoot, { dataDir, now = Date.now(),
       return null;
     }
 
-    if (!isPlainObject(parsed) || parsed.version !== 1) {
+    if (!isPlainObject(parsed)) {
       emitPolicyEvent('policy_repo_invalid', {
         action: 'ignore',
         target: '.tiangong/policy.json',
-        reason: `共享配置文件缺少有效 version === 1（实际：${isPlainObject(parsed) ? String(parsed.version) : typeof parsed}），已整文件忽略`,
+        reason: `共享配置文件缺少有效 version === 1（实际：${typeof parsed}），已整文件忽略`,
+        workspaceHash: repoWsHash,
+        dataDir,
+        now,
+        emitEvents
+      });
+      return null;
+    }
+
+    if (parsed.version === undefined) {
+      const topKeys = Object.keys(parsed);
+      if (topKeys.length > 0 && topKeys.every((k) => REPO_POLICY_AUX_ONLY_KEYS.has(k))) {
+        // 仅含辅助模块配置（projectDocs / deadLinkIgnore / reviewChecklist / testTiers）的存量文件，无策略覆盖项，静默跳过
+        return null;
+      }
+    }
+
+    if (parsed.version !== 1) {
+      emitPolicyEvent('policy_repo_invalid', {
+        action: 'ignore',
+        target: '.tiangong/policy.json',
+        reason: `共享配置文件缺少有效 version === 1（实际：${String(parsed.version)}），已整文件忽略`,
+        workspaceHash: repoWsHash,
         dataDir,
         now,
         emitEvents

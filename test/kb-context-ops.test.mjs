@@ -3137,4 +3137,44 @@ describe('新/旧项目建档（init）、Git 水位线增量同步（sync）与
       env.cleanup();
     }
   });
+
+  it('回归防线：runProjectInit 写入/合并共享 .tiangong/policy.json 时自动补 version: 1 且不覆写既有非空版本', () => {
+    const env = makeTempEnv();
+    try {
+      mkdirSync(join(env.repoDir, 'docs'), { recursive: true });
+      writeFileSync(join(env.repoDir, 'docs', 'guide.md'), '# 开发指南\n\n## 架构\n说明正文。\n');
+
+      // 1. 存量缺 version 且含 deadLinkIgnore 的文件合并后自动补 version: 1 并保留原键
+      mkdirSync(join(env.repoDir, '.tiangong'), { recursive: true });
+      const policyPath = join(env.repoDir, '.tiangong', 'policy.json');
+      writeFileSync(policyPath, JSON.stringify({ deadLinkIgnore: ['wwwroot/admin'] }, null, 2));
+
+      const res = runProjectInit(env.repoDir, {
+        apply: true,
+        docSources: [{ path: 'docs', mode: 'auto' }],
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(res.ok, true);
+      const parsed = JSON.parse(readFileSync(policyPath, 'utf8'));
+      assert.equal(parsed.version, 1, '合并存量无 version 文件后必须自动补齐 version: 1');
+      assert.deepEqual(parsed.deadLinkIgnore, ['wwwroot/admin'], '必须保留存量 deadLinkIgnore 字段');
+      assert.equal(parsed.projectDocs?.enabled, true);
+      assert.equal(parsed.projectDocs?.sources?.some((s) => s.path === 'docs'), true);
+
+      // 2. 存量已有 version: 2 时合并不得擅自改写原版本号
+      writeFileSync(policyPath, JSON.stringify({ version: 2, deadLinkIgnore: ['keep'] }, null, 2));
+      const res2 = runProjectInit(env.repoDir, {
+        apply: true,
+        docSources: [{ path: 'docs', mode: 'auto' }],
+        dataDir: env.dataDir,
+        tiangongHome: env.tiangongHome
+      });
+      assert.equal(res2.ok, true);
+      const parsed2 = JSON.parse(readFileSync(policyPath, 'utf8'));
+      assert.equal(parsed2.version, 2, '存量显式 version 不得被覆写');
+    } finally {
+      env.cleanup();
+    }
+  });
 });

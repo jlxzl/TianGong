@@ -5433,3 +5433,108 @@ test('v0.21.0 P4 三端 Escape 捕获协同: 普通 ShadowRoot <dialog open> 让
   }
   assert.equal(trackedWinKeydown.length, 0, 'dispose() 必须按匹配 capture 标志对称反注册全部 window keydown 监听器');
 });
+
+test('v2.2.8 多语言输入框探测: agent-input-box 包裹简体中文输入区时优先命中内层输入框 Fiber 且不误跳过 combobox 工具按钮行', async () => {
+  const stBundle = await buildSessionTabsBundleInMemory();
+  const dom = createSessionTabsMockDom({ pathname: '/c/conv-zh-main', title: 'Antigravity' });
+
+  // 替换为真实简体中文 Antigravity 结构：外层 agent-input-box（无 conversationId）包裹内层 contenteditable combobox（带内层 Fiber conversationId）
+  dom.composer.remove();
+  const composerCard = dom.documentObj.createElement('div');
+  composerCard.className = 'surface-composer-card';
+  const inputBox = dom.documentObj.createElement('div');
+  inputBox.setAttribute('data-testid', 'agent-input-box');
+  // 外层故意不挂 conversationId，确保若误命中外层容器会回归失败
+  inputBox.__reactFiber$test = { tag: 5, memoizedProps: {}, return: null };
+  const zhInput = dom.documentObj.createElement('div');
+  zhInput.setAttribute('role', 'combobox');
+  zhInput.setAttribute('contenteditable', 'true');
+  zhInput.setAttribute('aria-label', '消息输入框');
+  zhInput.__reactFiber$test = {
+    tag: 5,
+    memoizedProps: { conversationId: 'conv-zh-inner' },
+    return: dom.rootEl.__reactFiber$test
+  };
+  inputBox.appendChild(zhInput);
+  composerCard.appendChild(inputBox);
+
+  // 底栏横向工具行无 model-selector-trigger，且含一个原生下拉按钮 <button role="combobox">
+  const toolbarRow = dom.documentObj.createElement('div');
+  toolbarRow.setAttribute('data-testid', 'composer-toolbar-row');
+  const leftGroup = dom.documentObj.createElement('div');
+  leftGroup.setAttribute('data-testid', 'composer-toolbar-left');
+  const dropdownBtn = dom.documentObj.createElement('button');
+  dropdownBtn.setAttribute('role', 'combobox');
+  dropdownBtn.setAttribute('aria-haspopup', 'listbox');
+  dropdownBtn.textContent = '模式';
+  leftGroup.appendChild(dropdownBtn);
+  toolbarRow.appendChild(leftGroup);
+  composerCard.appendChild(toolbarRow);
+  dom.chatPane.appendChild(composerCard);
+
+  // 再放一个无 conversationId 的分屏面板（两个 overview-panel-host 触发分屏探测路径）
+  const secondHost = dom.documentObj.createElement('div');
+  secondHost.setAttribute('data-testid', 'overview-panel-host');
+  secondHost._rect = { left: 700, top: 40, right: 1280, bottom: 800, width: 580, height: 760 };
+  const secondOv = dom.documentObj.createElement('div');
+  secondOv.setAttribute('data-testid', 'overview-panel');
+  secondHost.appendChild(secondOv);
+  dom.rootEl.appendChild(secondHost);
+
+  // 注册两个会话到 Redux summaries，并将焦点放在无 conversationId 的外层 inputBox 上，
+  // 确保唯一能解析出 conv-zh-inner 的路径就是 findMessageInputNode 越过外层容器命中内层中文输入框
+  dom.setSummaries({
+    'conv-zh-main': {
+      title: '主会话',
+      status: 1,
+      stepCount: 4,
+      trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/Demo%20Workspace' }] }
+    },
+    'conv-zh-inner': {
+      title: '分屏中文输入框会话',
+      status: 1,
+      stepCount: 6,
+      trajectoryMetadata: { workspaces: [{ workspaceFolderAbsoluteUri: 'file:///D:/Demo%20Workspace' }] }
+    }
+  });
+  dom.documentObj.activeElement = inputBox;
+
+  const requestedConvIds = [];
+  const { sandbox } = runSandbox(
+    dom,
+    stBundle,
+    async (msg) => {
+      if (msg.method === 'servers.ping') return { ok: true, settings: { enabled: true } };
+      if (msg.method === 'servers.list') return { servers: [], detected: [], otherRunning: [], groups: {} };
+      if (msg.method === 'insights.getSettings') {
+        return { enabled: true, sessionTabsEnabled: true, contextPlacement: 'all', contextModalShortcut: 'Ctrl+Alt+K' };
+      }
+      if (msg.method === 'insights.sessionOverviewCard') {
+        requestedConvIds.push(msg.params?.conversationId || '');
+        return createPhase4OverviewCardResponse(msg.params?.conversationId || 'conv-zh-inner');
+      }
+      if (msg.method === 'insights.session') {
+        return createPhase4RichSessionResponse(msg.params?.conversationId || 'conv-zh-inner');
+      }
+      return {};
+    },
+    { autoPing: true }
+  );
+
+  try {
+    await waitFor(() => requestedConvIds.includes('conv-zh-inner'), 3000);
+    assert.equal(
+      requestedConvIds.includes('conv-zh-inner'),
+      true,
+      '分屏简体中文输入框必须优先命中内层 [role="combobox"][contenteditable="true"] 提取 conversationId'
+    );
+    const modalTrigger = await waitFor(() => composerCard.querySelector('[data-tiangong-root="session-ctx-modal-trigger"]'), 3000);
+    assert.equal(
+      modalTrigger.parentElement,
+      leftGroup,
+      '底栏工具行包含 <button role="combobox"> 时不得被误跳过，上下文入口应挂载进工具行'
+    );
+  } finally {
+    sandbox.__tiangongNative.dispose();
+  }
+});

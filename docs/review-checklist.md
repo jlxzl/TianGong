@@ -11,6 +11,7 @@
 - **大文件读取上限**：离线更新日志（`CHANGELOG.md`）读取须按头部前缀定长读取（如 256KB），绝不因整文件超过单次字节上限直接返回空字符串。
 - **隔离测试 Sidecar 的 CDP 环境变量**：本机实机自测隔离 Sidecar 必须设置 `ANTIGRAVITY_CDP_PORT_FILE` 指向临时不存在路径，严禁误连宿主真实 Antigravity 窗口。
 - **隔离 Sidecar 测试禁用非被测后台模块**：编写或维护隔离 Sidecar（`src/sidecar/main.mjs` / `cdp-bridge`）单测或实机脚本时，对非被测后台模块应显式传入 `disableSessionSearch: true`、`disableQuotaSampler: true`、`disableCacheMonitor: true`、`disableContextLedger: true`，避免后台增量索引抢占事件循环引发 12s 启动超时或 CDP 挂载竞态（更新监听测试须等待 `settings-changed` 就绪后再触发变更）。
+- **Sidecar 单实例锁与运行记录严禁仅凭 `isPidAlive` 永久判活**：Windows 重启后低位 PID 极易被无关进程复用；Sidecar 锁与 `runtime/*.json` 冲突时须走「`/health` 验明正身 -> 跨平台 OS 进程诞生时刻与映像校验（兼容旧版无 `procCreatedAt` 因果倒置、Linux `(deleted)` 后缀、macOS 路径含空格与 Windows PowerShell UTF-8 输出）-> 旁锁二次核验原子回收」，查询异常时保守判活绝不误夺真实例。
 
 ## 2. 客户端多脚本共存、键盘与焦点边界
 

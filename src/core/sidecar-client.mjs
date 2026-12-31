@@ -137,6 +137,9 @@ export function listLiveRuntimeRecords(dataDir, options = {}) {
       port: parsed.port,
       token: parsed.token,
       startedAt: parsed.startedAt,
+      procCreatedAt: Number.isFinite(Number(parsed.procCreatedAt)) && Number(parsed.procCreatedAt) > 0
+        ? Math.trunc(Number(parsed.procCreatedAt))
+        : 0,
       file: filePath
     });
   }
@@ -147,6 +150,32 @@ export function listLiveRuntimeRecords(dataDir, options = {}) {
     a.file.localeCompare(b.file)
   ));
   return records;
+}
+
+/**
+ * 对单条 Sidecar 运行记录发起 /health 轻量身份核验
+ * - 仅当返回 200 且响应体 id === 'tiangong-bridge' 且 pid 一致时返回 true
+ * - 连接失败、超时、非 2xx 或身份不匹配一律返回 false（Fail-Open 不抛异常）
+ */
+export async function probeSidecarHealth(record, options = {}) {
+  if (!isValidRuntimeRecord(record)) return false;
+  const { timeoutMs = 600, fetcher = fetch } = options || {};
+  const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.round(timeoutMs) : 600;
+  try {
+    const res = await fetcher(`http://127.0.0.1:${record.port}/health`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${record.token}`,
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(effectiveTimeout)
+    });
+    if (!res?.ok) return false;
+    const data = await safeParseResponseJson(res);
+    return Boolean(data?.ok === true && data?.id === SIDECAR_ID && data?.pid === record.pid);
+  } catch {
+    return false;
+  }
 }
 
 /**

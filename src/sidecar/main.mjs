@@ -7,10 +7,15 @@
  */
 
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { acquireFileLockSync, atomicWriteFileSync } from '../core/atomic-fs.mjs';
+import { acquireFileLockSync, atomicWriteFileSync, isPidAlive, withFileLockSync } from '../core/atomic-fs.mjs';
+import {
+  evaluateSidecarProcessStaleness,
+  getSelfProcessCreatedAtMs,
+  inspectProcessIdentity
+} from '../core/process-identity.mjs';
 import { readConversationSummaries, readQuotaHistory } from '../core/antigravity-db.mjs';
 import {
   DEFAULT_ANCHOR_THROTTLE_MS,
@@ -65,7 +70,7 @@ import { hydrateRuntimePricing, refreshPricingCache, startPricingSync } from '..
 import { createReminderEngine } from '../core/reminder-engine.mjs';
 import { getPluginDataDir, getSettingsPath, loadSettings } from '../core/settings.mjs';
 import { getUpdateStatePath, readInstalledVersion, reconcileReleaseNotesState } from '../core/updater.mjs';
-import { getRuntimeDir, listLiveRuntimeRecords, pruneStaleRuntimeRecords } from '../core/sidecar-client.mjs';
+import { getRuntimeDir, listLiveRuntimeRecords, probeSidecarHealth, pruneStaleRuntimeRecords } from '../core/sidecar-client.mjs';
 import { startQuotaSampler } from '../core/quota-sampler.mjs';
 import { startCacheMonitor } from '../core/cache-monitor.mjs';
 import { startContextLedgerMonitor } from '../core/context-ledger.mjs';
@@ -83,7 +88,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.2.7';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.2.8';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 const DEFAULT_EVOLUTION_MERGE_INTERVAL_MS = 60 * 1000;
 const DEFAULT_EVOLUTION_COLLECT_INTERVAL_MS = 5 * 60 * 1000;
@@ -1598,23 +1603,208 @@ function resolveDefaultPluginRoot() {
   return candidates[0];
 }
 
+const SIDECAR_HOLDER_CACHE_TTL_MS = 15_000;
+const SIDECAR_HOLDER_CACHE_MAX = 64;
+const verifiedSidecarHolderCache = new Map();
+
+function readVerifiedHolderCache(cacheKey, now = Date.now()) {
+  const expiresAt = verifiedSidecarHolderCache.get(cacheKey);
+  if (!expiresAt) return false;
+  if (now >= expiresAt) {
+    verifiedSidecarHolderCache.delete(cacheKey);
+    return false;
+  }
+  return true;
+}
+
+function writeVerifiedHolderCache(cacheKey, now = Date.now()) {
+  verifiedSidecarHolderCache.delete(cacheKey);
+  verifiedSidecarHolderCache.set(cacheKey, now + SIDECAR_HOLDER_CACHE_TTL_MS);
+  while (verifiedSidecarHolderCache.size > SIDECAR_HOLDER_CACHE_MAX) {
+    const oldest = verifiedSidecarHolderCache.keys().next().value;
+    if (oldest === undefined) break;
+    verifiedSidecarHolderCache.delete(oldest);
+  }
+}
+
+function sameLockFileStat(a, b) {
+  return Boolean(a && b && a.dev === b.dev && a.ino === b.ino && a.mtimeMs === b.mtimeMs);
+}
+
+/**
+ * 核验并回收因 OS PID 复用滞留的 Sidecar 单实例锁：
+ * - 优先通过对应运行记录的 /health 验明正身（零子进程开销）
+ * - 仅当 OS 进程身份或诞生时刻明确证明该 PID 已不再是原 Sidecar 时，才在旁锁内复核原文件后删除
+ */
+async function tryReapStaleSidecarLock(lockPath, dataDir, options = {}) {
+  const inspectFn = typeof options.inspectProcessIdentity === 'function'
+    ? options.inspectProcessIdentity
+    : inspectProcessIdentity;
+  const probeFn = typeof options.probeHealth === 'function'
+    ? options.probeHealth
+    : probeSidecarHealth;
+  const useCache = !options.disableHolderCache &&
+    typeof options.inspectProcessIdentity !== 'function' &&
+    typeof options.probeHealth !== 'function';
+
+  let st;
+  let raw;
+  try {
+    st = lstatSync(lockPath);
+    if (!st.isFile() || st.nlink > 1) return false;
+    raw = readFileSync(lockPath, 'utf8');
+  } catch {
+    return false;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return false;
+  }
+
+  const pid = Number(parsed?.pid);
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  if (!isPidAlive(pid)) return false;
+
+  const nonce = typeof parsed?.nonce === 'string' ? parsed.nonce : '';
+  const cacheKey = `${lockPath}|${pid}|${nonce}`;
+  if (useCache && readVerifiedHolderCache(cacheKey)) return false;
+
+  // 第 1 层：若存在同 PID 运行记录且 /health 验明正身，直接确认活实例（零子进程）
+  const matchingRecords = listLiveRuntimeRecords(dataDir).filter((rec) => rec.pid === pid);
+  for (const rec of matchingRecords) {
+    if (await probeFn(rec)) {
+      if (useCache) writeVerifiedHolderCache(cacheKey);
+      return false;
+    }
+  }
+
+  // 第 2 层：OS 进程身份与诞生时刻核验
+  let procInfo = null;
+  try {
+    procInfo = await inspectFn(pid);
+  } catch {
+    procInfo = null;
+  }
+  const verdict = evaluateSidecarProcessStaleness(procInfo, {
+    recordedAt: Number(parsed?.at) || 0,
+    procCreatedAt: Number(parsed?.procCreatedAt) || 0
+  });
+  if (!verdict.stale) {
+    if (useCache) writeVerifiedHolderCache(cacheKey);
+    return false;
+  }
+
+  verifiedSidecarHolderCache.delete(cacheKey);
+  try {
+    return withFileLockSync(lockPath + '.reap', () => {
+      let current;
+      try {
+        current = lstatSync(lockPath);
+      } catch {
+        return false;
+      }
+      if (!current.isFile() || current.nlink > 1 || !sameLockFileStat(st, current)) return false;
+      if (readFileSync(lockPath, 'utf8') !== raw) return false;
+      unlinkSync(lockPath);
+      return true;
+    }, { timeoutMs: 0 });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 清理已退出或因 PID 复用滞留的 runtime/*.json 记录，返回仍确认存活的记录数量
+ */
+async function pruneAndCountLiveRuntimeRecords(runtimeDir, dataDir, options = {}) {
+  pruneStaleRuntimeRecords(runtimeDir, { currentPid: process.pid });
+  const candidates = listLiveRuntimeRecords(dataDir);
+  if (candidates.length === 0) return 0;
+
+  const inspectFn = typeof options.inspectProcessIdentity === 'function'
+    ? options.inspectProcessIdentity
+    : inspectProcessIdentity;
+  const probeFn = typeof options.probeHealth === 'function'
+    ? options.probeHealth
+    : probeSidecarHealth;
+
+  let aliveCount = 0;
+  for (const rec of candidates) {
+    if (rec.pid === process.pid) {
+      aliveCount += 1;
+      continue;
+    }
+    if (await probeFn(rec)) {
+      aliveCount += 1;
+      continue;
+    }
+    let procInfo = null;
+    try {
+      procInfo = await inspectFn(rec.pid);
+    } catch {
+      procInfo = null;
+    }
+    const verdict = evaluateSidecarProcessStaleness(procInfo, {
+      recordedAt: rec.startedAt,
+      procCreatedAt: rec.procCreatedAt
+    });
+    if (!verdict.stale) {
+      aliveCount += 1;
+      continue;
+    }
+    try {
+      const currentRaw = readFileSync(rec.file, 'utf8').replace(/^\uFEFF/, '');
+      const currentParsed = JSON.parse(currentRaw);
+      if (
+        currentParsed?.pid === rec.pid &&
+        currentParsed?.startedAt === rec.startedAt &&
+        currentParsed?.token === rec.token
+      ) {
+        unlinkSync(rec.file);
+      }
+    } catch {
+      // 文件已变更或已被清理时忽略
+    }
+  }
+  return aliveCount;
+}
+
 /**
  * 启动天工 Native Bridge Sidecar（可供测试直接导入编程式启停）
  */
 export async function startSidecar(options = {}) {
   const dataDir = getPluginDataDir(options.dataDir);
   const runtimeDir = getRuntimeDir(dataDir);
+  const lockPath = join(runtimeDir, 'sidecar.lock');
+  const selfProcCreatedAt = getSelfProcessCreatedAtMs();
+  const acquireLock = () => acquireFileLockSync(lockPath, {
+    timeoutMs: 0,
+    extraMeta: { procCreatedAt: selfProcCreatedAt }
+  });
+
   let release;
   try {
-    release = acquireFileLockSync(join(runtimeDir, 'sidecar.lock'), { timeoutMs: 0 });
+    release = acquireLock();
   } catch (err) {
     if (err.code !== 'ELOCKTIMEOUT') throw err;
+    if (await tryReapStaleSidecarLock(lockPath, dataDir, options)) {
+      try {
+        release = acquireLock();
+      } catch (retryErr) {
+        if (retryErr.code !== 'ELOCKTIMEOUT') throw retryErr;
+      }
+    }
   }
   if (release) {
     try {
-      pruneStaleRuntimeRecords(runtimeDir, { currentPid: process.pid });
-      // 更新前的旧版没有寿命锁。已有存活登记时不抢服务，不依据健康探测超时接管。
-      if (!listLiveRuntimeRecords(dataDir).length) return await startOwnedSidecar(options, dataDir, release);
+      // 既保护无寿命锁的旧版存活实例，也能安全清理因 OS PID 复用滞留的假活运行记录。
+      const liveCount = await pruneAndCountLiveRuntimeRecords(runtimeDir, dataDir, options);
+      if (liveCount === 0) {
+        return await startOwnedSidecar(options, dataDir, release, selfProcCreatedAt);
+      }
     } catch (err) {
       release();
       throw err;
@@ -1624,7 +1814,7 @@ export async function startSidecar(options = {}) {
   return { standby: true, shutdown: async () => ({ stopped: true, reason: 'standby' }) };
 }
 
-async function startOwnedSidecar(options, dataDir, release) {
+async function startOwnedSidecar(options, dataDir, release, selfProcCreatedAt = getSelfProcessCreatedAtMs()) {
   const pluginRoot = options.pluginRoot || resolveDefaultPluginRoot();
   const version = typeof options.version === 'string' && options.version
     ? options.version
@@ -1794,7 +1984,8 @@ async function startOwnedSidecar(options, dataDir, release) {
       version,
       port: startedControl.port,
       token: startedControl.token,
-      startedAt: Date.now()
+      startedAt: Date.now(),
+      procCreatedAt: selfProcCreatedAt
     });
 
     cdpBridge.start();

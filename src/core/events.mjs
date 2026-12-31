@@ -109,7 +109,7 @@ export function appendEvent(entry, { dataDir, reviewRetry = false } = {}) {
       action: safeSignalIdentifier(entry?.action || 'info'),
       conversationId: safeSignalIdentifier(entry?.conversationId || ''),
       ...(review ? { reviewBatchId: entry.reviewBatchId, reviewVersion: version } : {}),
-      ...(entry?.event === 'Blueprint' && /^[a-f0-9]{16}$/.test(entry?.workspaceHash)
+      ...((entry?.event === 'Blueprint' || entry?.event === 'ProjectPolicy') && /^[a-f0-9]{16}$/.test(entry?.workspaceHash)
         ? { workspaceHash: entry.workspaceHash } : {}),
       target: redactCredentialText(String(entry?.target || '')),
       reason: redactCredentialText(String(entry?.reason || '')).slice(0, 600),

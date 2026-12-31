@@ -971,3 +971,66 @@ test('私有 overlay 类型与枚举消毒回归 (Major-2): 非法类型/枚举�
     env.cleanup();
   }
 });
+
+test('存量辅助 .tiangong/policy.json 省略 version 静默兼容，重复非法配置事件 10 分钟内去重防刷屏', () => {
+  const env = createTestEnv('tg-policy-aux-dedup-');
+  const now = 1_798_500_000_000;
+  try {
+    mkdirSync(join(env.workspaceRoot, '.tiangong'), { recursive: true });
+    const repoPath = getRepoPolicyPath(env.workspaceRoot);
+
+    // 1. 仅含 projectDocs / deadLinkIgnore / reviewChecklist / testTiers 等辅助键且未写 version 时，静默返回 null，不记 policy_repo_invalid
+    writeFileSync(repoPath, JSON.stringify({
+      projectDocs: { enabled: true, sources: [{ path: 'docs', mode: 'auto' }] },
+      reviewChecklist: 'docs/review-checklist.md',
+      testTiers: 'docs/test-tiers.json'
+    }, null, 2), 'utf8');
+    assert.equal(loadRepoPolicyConfig(env.workspaceRoot, { dataDir: env.dataDir, now }), null);
+    assert.equal(readEvents({ dataDir: env.dataDir, rule: 'policy_repo_invalid', limit: 20 }).length, 0);
+
+    writeFileSync(repoPath, JSON.stringify({
+      deadLinkIgnore: ['wwwroot/admin', 'Modules/Auth/*']
+    }, null, 2), 'utf8');
+    assert.equal(loadRepoPolicyConfig(env.workspaceRoot, { dataDir: env.dataDir, now: now + 100 }), null);
+    assert.equal(readEvents({ dataDir: env.dataDir, rule: 'policy_repo_invalid', limit: 20 }).length, 0);
+
+    // 2. 负例：空对象 {}、混合 { projectDocs, profile }、显式错误 version(2/null) 均严格拦截并记事件
+    writeFileSync(repoPath, JSON.stringify({}), 'utf8');
+    assert.equal(loadRepoPolicyConfig(env.workspaceRoot, { dataDir: env.dataDir, now: now + 150 }), null);
+    assert.equal(readEvents({ dataDir: env.dataDir, rule: 'policy_repo_invalid', limit: 20 }).length, 1);
+
+    writeFileSync(repoPath, JSON.stringify({ version: 2, projectDocs: {} }), 'utf8');
+    assert.equal(loadRepoPolicyConfig(env.workspaceRoot, { dataDir: env.dataDir, now: now + 160 }), null);
+    assert.equal(readEvents({ dataDir: env.dataDir, rule: 'policy_repo_invalid', limit: 20 }).length, 2);
+
+    writeFileSync(repoPath, JSON.stringify({ version: null, projectDocs: {} }), 'utf8');
+    assert.equal(loadRepoPolicyConfig(env.workspaceRoot, { dataDir: env.dataDir, now: now + 170 }), null);
+    assert.equal(readEvents({ dataDir: env.dataDir, rule: 'policy_repo_invalid', limit: 20 }).length, 3);
+
+    writeFileSync(repoPath, JSON.stringify({ projectDocs: {}, profile: 'light_mode' }, null, 2), 'utf8');
+    assert.equal(loadRepoPolicyConfig(env.workspaceRoot, { dataDir: env.dataDir, now: now + 200 }), null);
+    // 与前面空对象 {} 同为「实际：undefined」且同工作区，10 分钟内自动去重仍为 3 条
+    assert.equal(readEvents({ dataDir: env.dataDir, rule: 'policy_repo_invalid', limit: 20 }).length, 3);
+
+    // 3. 同一工作区、同一无效原因在 10 分钟内连续多次触发只记录 1 条，避免冲爆 events.jsonl
+    for (let i = 1; i <= 5; i += 1) {
+      assert.equal(loadRepoPolicyConfig(env.workspaceRoot, { dataDir: env.dataDir, now: now + 200 + i * 1000 }), null);
+    }
+    assert.equal(readEvents({ dataDir: env.dataDir, rule: 'policy_repo_invalid', limit: 20 }).length, 3);
+
+    // 4. 不同工作区在 10 分钟内触发同类错误互不抑制，各自记录独立 workspaceHash
+    const wsB = join(env.root, 'workspace-b');
+    mkdirSync(join(wsB, '.tiangong'), { recursive: true });
+    writeFileSync(getRepoPolicyPath(wsB), JSON.stringify({ profile: 'light_mode' }), 'utf8');
+    assert.equal(loadRepoPolicyConfig(wsB, { dataDir: env.dataDir, now: now + 210 }), null);
+    const eventsAfterB = readEvents({ dataDir: env.dataDir, rule: 'policy_repo_invalid', limit: 20 });
+    assert.equal(eventsAfterB.length, 4, '不同工作区同类错误不得互相抑制');
+    assert.equal(eventsAfterB.some((e) => e.workspaceHash === workspaceHash(wsB, { requireExists: false })), true);
+
+    // 5. 超过 10 分钟冷却窗口后允许原工作区再次记录 1 条提醒
+    assert.equal(loadRepoPolicyConfig(env.workspaceRoot, { dataDir: env.dataDir, now: now + 200 + 11 * 60 * 1000 }), null);
+    assert.equal(readEvents({ dataDir: env.dataDir, rule: 'policy_repo_invalid', limit: 20 }).length, 5);
+  } finally {
+    env.cleanup();
+  }
+});

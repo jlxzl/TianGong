@@ -1482,6 +1482,7 @@ function mergeSharedPolicyProjectDocs(normRoot, sourcesToAdd) {
     addedCount += 1;
   }
   const nextObj = {
+    ...(obj.version === undefined ? { version: 1 } : {}),
     ...obj,
     projectDocs: {
       ...existingSection,

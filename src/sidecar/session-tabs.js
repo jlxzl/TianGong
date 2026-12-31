@@ -98,6 +98,20 @@ import {
     '[data-testid="toggle-aux-sidebar"]'
   ];
 
+  function findMessageInputNode(root) {
+    if (!root || typeof root.querySelector !== 'function') return null;
+    const box = root.querySelector('[data-testid="agent-input-box"]');
+    if (box && typeof box.querySelector === 'function') {
+      const inner =
+        box.querySelector('[aria-label="Message input"]') ||
+        box.querySelector('[role="combobox"][contenteditable="true"]') ||
+        box.querySelector('[contenteditable="true"]') ||
+        box.querySelector('textarea');
+      if (inner) return inner;
+    }
+    return root.querySelector('[aria-label="Message input"]') || box || null;
+  }
+
   // 宿主轻 DOM 样式：全部类名严格以 .tg-ctx- 开头
   const TABBAR_STYLE_CSS = `
 .tg-ctx-tabbar {
@@ -1541,8 +1555,9 @@ import {
     const rootEl = typeof doc.querySelector === 'function' ? doc.querySelector('#root') : null;
     const seeds = [];
     if (typeof doc.querySelector === 'function') {
+      const msgInput = findMessageInputNode(doc);
+      if (msgInput) seeds.push(msgInput);
       for (const sel of [
-        '[aria-label="Message input"]',
         '[data-testid="overview-panel-host"]',
         '[data-testid="titlebar-more-actions"]',
         '[data-testid="overview-panel"]',
@@ -2743,7 +2758,7 @@ import {
       const ov = cand.querySelector('[data-testid="overview-panel"]');
       const ovId = extractConversationIdFromNodeFiber(ov);
       if (ovId) return ovId;
-      const inp = cand.querySelector('[aria-label="Message input"]');
+      const inp = findMessageInputNode(cand);
       const inpId = extractConversationIdFromNodeFiber(inp);
       if (inpId) return inpId;
     }
@@ -5733,7 +5748,7 @@ import {
       const row = cardChildren[i];
       if (!row || row.nodeType !== 1) continue;
       if (typeof row.getAttribute === 'function' && row.getAttribute(ROOT_ATTR)) continue;
-      if (typeof row.querySelector === 'function' && row.querySelector('[contenteditable="true"],textarea,[aria-label="Message input"]')) {
+      if (typeof row.querySelector === 'function' && row.querySelector('[contenteditable="true"],textarea,[role="combobox"][contenteditable="true"],[aria-label="Message input"]')) {
         continue;
       }
       if (typeof row.querySelector === 'function' && row.querySelector('button,[role="button"]')) {
@@ -6141,9 +6156,7 @@ import {
         activeOverviewPanelEl
       );
       activeOverviewPanelEl = focusedOverview || null;
-      const hostInput = focusedHost && typeof focusedHost.querySelector === 'function'
-        ? focusedHost.querySelector('[aria-label="Message input"]')
-        : null;
+      const hostInput = findMessageInputNode(focusedHost);
       const probes = [focusedHost, hostOverview || focusedOverview, hostInput];
       if (
         isRefScopedToCandidate(hostCandidates, focusedHost, paneRef) ||

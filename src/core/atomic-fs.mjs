@@ -227,7 +227,7 @@ export function withFileLockSync(lockPath, fn, options) {
 }
 
 // 跨异步生命周期的持有者须在启动失败和正常关闭两条路径释放。旧释放器只认本代 nonce。
-export function acquireFileLockSync(lockPath, { timeoutMs = 1500, staleMs = 15000 } = {}) {
+export function acquireFileLockSync(lockPath, { timeoutMs = 1500, staleMs = 15000, extraMeta = null } = {}) {
   // 限时送达通常已有状态目录且锁不存在。省去重复建目录与正常缺锁的异常构造。
   const parent = dirname(lockPath);
   const owner = tempOwner(lockPath);
@@ -255,7 +255,14 @@ export function acquireFileLockSync(lockPath, { timeoutMs = 1500, staleMs = 1500
     let record;
     try {
       // 锁记录只含 ASCII 数字、十六进制和固定键名。直接写入已排他打开的描述符，短写视为失败。
-      record = JSON.stringify({ pid: process.pid, nonce, at: Date.now() });
+      const payload = { pid: process.pid, nonce, at: Date.now() };
+      if (extraMeta && typeof extraMeta === 'object' && !Array.isArray(extraMeta)) {
+        const procCreatedAt = Number(extraMeta.procCreatedAt);
+        if (Number.isFinite(procCreatedAt) && procCreatedAt > 0) {
+          payload.procCreatedAt = Math.trunc(procCreatedAt);
+        }
+      }
+      record = JSON.stringify(payload);
       if (writeSync(fd, record) !== record.length) throw new Error('文件锁写入不完整');
       owner?.record(lockPath, fstatSync(fd, { bigint: true }));
       // 创建后若长暂停，空锁可能已被回收，或有回收者已做完删除前最后一次检查。

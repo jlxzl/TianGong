@@ -15,6 +15,20 @@
   const STYLE_ATTR = 'data-tiangong-style';
   const PANEL_TESTID = 'tg-dev-servers-panel';
   const OVERVIEW_SELECTOR = '[data-testid="overview-panel"]';
+
+  function findMessageInputNode(root) {
+    if (!root || typeof root.querySelector !== 'function') return null;
+    const box = root.querySelector('[data-testid="agent-input-box"]');
+    if (box && typeof box.querySelector === 'function') {
+      const inner =
+        box.querySelector('[aria-label="Message input"]') ||
+        box.querySelector('[role="combobox"][contenteditable="true"]') ||
+        box.querySelector('[contenteditable="true"]') ||
+        box.querySelector('textarea');
+      if (inner) return inner;
+    }
+    return root.querySelector('[aria-label="Message input"]') || box || null;
+  }
   const LS_OPEN_KEY = 'tiangong:ov:servers-open';
   const LS_OTHER_OPEN_KEY = 'tiangong:ov:other-open';
 
@@ -975,9 +989,7 @@
     const host = typeof activeOv.closest === 'function'
       ? activeOv.closest('[data-testid="overview-panel-host"]')
       : null;
-    const input = host && typeof host.querySelector === 'function'
-      ? host.querySelector('[aria-label="Message input"]')
-      : null;
+    const input = findMessageInputNode(host);
     for (const node of [activeOv, host, input]) {
       const cid = extractConversationIdFromNodeFiber(node);
       if (cid) return cid;
