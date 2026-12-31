@@ -75,21 +75,30 @@ function collectFallbackSearchDirs({ platform = process.platform, env = process.
     const clean = String(p || '').trim();
     if (clean) dirs.push(clean);
   };
+  const safeHome = typeof homeDir === 'string' ? homeDir.trim() : '';
   if (platform === 'win32') {
-    const localAppData = env?.LOCALAPPDATA || (homeDir ? join(homeDir, 'AppData', 'Local') : '');
-    push(join(homeDir, '.local', 'bin'));
+    const localAppData = String(env?.LOCALAPPDATA || '').trim() || (safeHome ? join(safeHome, 'AppData', 'Local') : '');
+    if (safeHome) push(join(safeHome, '.local', 'bin'));
     if (localAppData) {
+      push(join(localAppData, 'Programs', 'Cua', 'cua-driver', 'bin'));
+      push(join(localAppData, 'Programs', 'Cua', 'cua-driver'));
       push(join(localAppData, 'cua-driver'));
       push(join(localAppData, 'cua-driver', 'bin'));
       push(join(localAppData, 'Programs', 'cua-driver'));
       push(join(localAppData, 'Programs', 'cua-driver', 'bin'));
     }
-    push(join(homeDir, '.cargo', 'bin'));
+    if (safeHome) {
+      push(join(safeHome, '.cua-driver', 'bin'));
+      push(join(safeHome, '.cargo', 'bin'));
+    }
   } else {
-    push(join(homeDir, '.local', 'bin'));
+    if (safeHome) {
+      push(join(safeHome, '.local', 'bin'));
+      push(join(safeHome, '.cua-driver', 'bin'));
+    }
     push('/usr/local/bin');
     if (platform === 'darwin') push('/opt/homebrew/bin');
-    push(join(homeDir, '.cargo', 'bin'));
+    if (safeHome) push(join(safeHome, '.cargo', 'bin'));
   }
   return dirs;
 }

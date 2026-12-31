@@ -51,6 +51,47 @@ test('desktop-driver 探测：未安装与已安装（PATH / fallback 目录 / d
     assert.match(buildDesktopDriverInstallHint({ platform: 'win32' }), /irm https:\/\/cua\.ai\/driver\/install\.ps1 \| iex/);
     assert.match(buildDesktopDriverInstallHint({ platform: 'darwin' }), /curl -fsSL https:\/\/cua\.ai\/driver\/install\.sh/);
 
+    // 模拟 Windows 官方默认安装目录（Programs\Cua\cua-driver\bin）在未刷新 PATH 时的兜底探测
+    const fallbackCuaDir = join(env.root, 'local', 'Programs', 'Cua', 'cua-driver', 'bin');
+    mkdirSync(fallbackCuaDir, { recursive: true });
+    const fallbackExe = join(fallbackCuaDir, 'cua-driver.exe');
+    writeFileSync(fallbackExe, 'stub', 'utf8');
+    const locatedFallback = findCuaDriverBinary({
+      platform: 'win32',
+      env: { PATH: '', LOCALAPPDATA: join(env.root, 'local') },
+      homeDir: env.root
+    });
+    assert.equal(locatedFallback.installed, true);
+    assert.equal(locatedFallback.inPath, false);
+    assert.equal(locatedFallback.source, 'fallback_dir');
+    assert.equal(locatedFallback.binaryPath, fallbackExe);
+
+    // homeDir 为空或 null 时保持 Fail-Open，不抛错且不误扫相对 cwd 路径
+    const probedPaths = [];
+    const emptyHomeWin = findCuaDriverBinary({
+      platform: 'win32',
+      env: { PATH: '', LOCALAPPDATA: '' },
+      homeDir: '',
+      existsSyncImpl: (p) => {
+        probedPaths.push(String(p));
+        return false;
+      }
+    });
+    assert.equal(emptyHomeWin.installed, false);
+    assert.deepEqual(probedPaths, []);
+
+    const nullHomeLinux = findCuaDriverBinary({
+      platform: 'linux',
+      env: { PATH: '' },
+      homeDir: null,
+      existsSyncImpl: (p) => {
+        probedPaths.push(String(p));
+        return false;
+      }
+    });
+    assert.equal(nullHomeLinux.installed, false);
+    assert.ok(probedPaths.length > 0 && probedPaths.every((p) => /^[\\/]/.test(p)));
+
     // 模拟在 PATH 放入 cua-driver.exe
     const fakeExe = join(env.fakeBinDir, 'cua-driver.exe');
     writeFileSync(fakeExe, 'stub', 'utf8');
