@@ -79,7 +79,7 @@ const BATCH_EDIT_TOOLS = new Set([
   'mcp__agy-fast__fast_apply_edits'
 ]);
 
-const EXCLUDED_REVIEW_SUBAGENT_TYPES = new Set(['browser', 'image-generator', 'image_generator']);
+const EXCLUDED_REVIEW_SUBAGENT_TYPES = new Set(['browser', 'desktop', 'tiangong:desktop', 'tiangong-desktop:desktop', 'image-generator', 'image_generator']);
 const REVIEW_ROLE_RE = /(?:review(?:er)?|audit(?:or)?|verif(?:ier|ication)|recheck|bugbot|security[-_\s]?review|code[-_\s]?review|diff[-_\s]?review|审查|盲审|复核|复审|暗病|隐患|体检|核验|自审)/i;
 const FIXER_ROLE_RE = /(?:^|[\s_-])fix(?:er)?(?:$|[\s_-\d])|修复(?:员|师|者)/i;
 const REVIEW_PROMPT_RE = /(?:代码审查|独立审查|盲审|正交(?:对抗)?审查|复核|复审|排查.*(?:竞态|暗病|耦合|隐患|漏洞|缺陷)|skills\/review\/SKILL\.md|review-checklist\.md|code\s*review|blind\s*review|security\s*audit|audit\s+(?:the\s+)?(?:diff|changes|code))/i;

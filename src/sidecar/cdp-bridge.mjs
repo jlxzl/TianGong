@@ -22,6 +22,7 @@ import {
 import { atomicWriteFileSync } from '../core/atomic-fs.mjs';
 import { readQuotaCycleDetail, readQuotaHistory, readQuotaSamples } from '../core/antigravity-db.mjs';
 import { readCacheStats, scanCacheTelemetryOnce } from '../core/cache-monitor.mjs';
+import { getCuaDriverInstallCommand, probeAndSyncDesktopDriverAsync, readCachedDesktopDriverState } from '../core/desktop-driver.mjs';
 import { gatewayCatalog, previewSourceLabel, previewGatewayModels, refreshGatewayCatalog } from '../core/gateway-catalog.mjs';
 import { readModelSource } from '../core/gateway-models.mjs';
 import { queryInsightsOverview, scanContextLedgerOnce } from '../core/context-ledger.mjs';
@@ -178,7 +179,7 @@ import { createMemoryConsoleRpc } from './memory-console-rpc.mjs';
 import { devToolsPortFile, isWslEnvironment } from './paths.mjs';
 
 const BINDING_NAME = '__tiangongHost';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.2.8';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.3.0';
 const ALLOWED_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 const NON_HUB_CACHE_TTL_MS = 30_000;
 const PLUGIN_TAX_CACHE_TTL_MS = 15_000;
@@ -257,6 +258,7 @@ const POLICY_KEY_LABELS = Object.freeze({
   'modelRouting.roles.l2Worker': 'L2 实施默认模型',
   'modelRouting.roles.fixer': '修复员默认模型',
   'modelRouting.roles.monitor': '看门狗默认模型',
+  'modelRouting.roles.desktopGui': '本地桌面 GUI 操控子代理模型',
   'liveVerification.enabled': '启用实机流程验证护卫',
   'liveVerification.stopGateEnabled': 'Stop 实机验证防偷懒门禁',
   'dailyReview.enabled': '启用日常代码审查护卫',
@@ -270,6 +272,8 @@ const POLICY_KEY_LABELS = Object.freeze({
   'uiCraft.staticAuditEnabled': '审查出口前端静态扫描并轨',
   'sculta3d.enabled': '启用 Sculta 3D 建模自触发',
   'sculta3d.autoInjectEnabled': 'Sculta 3D 双信号自动唤醒',
+  'desktopGui.enabled': '启用本地桌面 GUI 自动兼容（cua-driver）',
+  'desktopGui.safetyGuardEnabled': '启用桌面 GUI 事中安全围栏',
   'repoHygiene.enabled': '启用通用仓库卫生审计',
   'repoHygiene.commitGateEnabled': '提交前拦截高置信卫生硬伤',
   'repoHygiene.reviewAttachEnabled': '日常审查附带仓库卫生线索',
@@ -772,6 +776,12 @@ export function createCdpBridge(options = {}) {
   const onRefreshPricing = typeof options.onRefreshPricing === 'function'
     ? options.onRefreshPricing
     : null;
+  const onCheckDesktopDriver = typeof options.onCheckDesktopDriver === 'function'
+    ? options.onCheckDesktopDriver
+    : null;
+  const geminiConfigDir = typeof options.geminiConfigDir === 'string' && options.geminiConfigDir.trim()
+    ? options.geminiConfigDir.trim()
+    : undefined;
   const getServiceWorkers = typeof options.getServiceWorkers === 'function'
     ? options.getServiceWorkers
     : () => ({});
@@ -1318,6 +1328,25 @@ export function createCdpBridge(options = {}) {
     const reminders = typeof workers.reminderEngine?.getUnreadState === 'function'
       ? workers.reminderEngine.getUnreadState()
       : { unreadCount: 0, items: [] };
+    const cachedDesktop = readCachedDesktopDriverState({ dataDir });
+    const desktopDriver = {
+      installed: Boolean(cachedDesktop?.installed),
+      version: String(cachedDesktop?.version || ''),
+      binaryPath: String(cachedDesktop?.binaryPath || ''),
+      inPath: Boolean(cachedDesktop?.inPath),
+      doctorChecked: Boolean(cachedDesktop?.doctorChecked),
+      doctorOk: Boolean(cachedDesktop?.doctorOk),
+      doctorSummary: String(cachedDesktop?.doctorSummary || ''),
+      registered: Boolean(cachedDesktop?.registered),
+      enabled: Boolean(
+        settings?.enabled !== false &&
+        settings?.modules?.quotaGuard?.enabled !== false &&
+        settings?.modules?.quotaGuard?.desktopGui?.enabled !== false
+      ),
+      installCommand: String(cachedDesktop?.installCommand || getCuaDriverInstallCommand()),
+      verifyCommand: 'cua-driver doctor',
+      detectedAt: Number(cachedDesktop?.detectedAt || 0)
+    };
 
     return {
       version: installedVersion,
@@ -1340,7 +1369,8 @@ export function createCdpBridge(options = {}) {
       catalog: buildCatalogPayload(source),
       silentMode,
       evolutionSummary,
-      reminders
+      reminders,
+      desktopDriver
     };
   }
 
@@ -1801,7 +1831,8 @@ export function createCdpBridge(options = {}) {
           savedAt: Date.now(),
           settings: saved,
           quota: state.quota,
-          updateState: state.updateState
+          updateState: state.updateState,
+          desktopDriver: state.desktopDriver
         };
       }
 
@@ -1813,7 +1844,8 @@ export function createCdpBridge(options = {}) {
           savedAt: Date.now(),
           settings,
           quota: state.quota,
-          updateState: state.updateState
+          updateState: state.updateState,
+          desktopDriver: state.desktopDriver
         };
       }
 
@@ -2174,9 +2206,30 @@ export function createCdpBridge(options = {}) {
           settings,
           dataDir,
           appDataDir,
+          configRoot: geminiConfigDir,
           workspaceRoot,
           pluginContextTaxOverride: pluginContextTax
         });
+      }
+
+      case 'panel.checkDesktopDriver': {
+        const runDoctor = Boolean(params?.doctor);
+        const settings = loadSettings({ dataDir });
+        const enabled = Boolean(
+          settings?.enabled !== false &&
+          settings?.modules?.quotaGuard?.enabled !== false &&
+          settings?.modules?.quotaGuard?.desktopGui?.enabled !== false
+        );
+        const desktopDriver = onCheckDesktopDriver
+          ? await Promise.resolve(onCheckDesktopDriver({ runDoctor }))
+          : await probeAndSyncDesktopDriverAsync({
+              enabled,
+              pluginRoot,
+              geminiConfigDir: geminiConfigDir || join(getPluginDataDir(dataDir), '_isolated_gemini_config'),
+              dataDir,
+              runDoctor
+            });
+        return { desktopDriver };
       }
 
       case 'panel.runServiceTask': {

@@ -32,6 +32,7 @@ import { auditPersonalRules, formatPersonalRulesAuditText } from '../../core/per
 import { resolveDesignSystemPath } from '../../core/repo-tiangong.mjs';
 import { readPersonalDocsConfigForDelivery } from '../../core/tiangong-home.mjs';
 import { workspaceHash } from '../../core/workspace-key.mjs';
+import { buildDesktopDriverInstallHint, probeDesktopDriverFast } from '../../core/desktop-driver.mjs';
 import { extractUserRequestPlainText, hasUserDirective } from './escape-hatch.mjs';
 import {
   extractAppliedEditPathsFromGeneric,
@@ -208,7 +209,28 @@ const RESEARCH_EXPLORE_TOOLS = new Set([
 
 const RESEARCH_EXPLORE_CALL_THRESHOLD = 8;
 const RESEARCH_UNIQUE_FILE_THRESHOLD = 6;
-const CODEGRAPH_EXCLUDED_SUBAGENTS = new Set(['browser', 'image-generator', 'image_generator']);
+const CODEGRAPH_EXCLUDED_SUBAGENTS = new Set(['browser', 'desktop', 'tiangong:desktop', 'tiangong-desktop:desktop', 'image-generator', 'image_generator']);
+const DESKTOP_GUI_ACTION_RE = /(?:帮我|给我|请帮|请直接|自动|模拟|点击|点一下|操作|操控|驱动|控制|打开|启动|切换|截屏|抓取|填入|输入|验收|实测|\b(?:click|operate|automate|drive|control|launch|inspect)\b)/i;
+const DESKTOP_GUI_EXPLICIT_RE = /(?:\bcua[-_]driver\b|desktop\s*子代理|桌面\s*GUI\s*(?:操控|操作|自动化|子代理))/i;
+const DESKTOP_GUI_TARGET_RE = /(?:桌面软件|桌面应用|本地软件|本地客户端|原生(?:桌面)?(?:软件|应用|窗口|客户端)|客户端窗口|Windows\s*(?:软件|应用|桌面程序|客户端)|上位机(?:软件|界面|窗口)|游戏(?:窗口|画面|客户端)|(?:WPF|WinForms|UWP|WinUI|Qt|Electron)\s*(?:窗口|界面|客户端|桌面程序)|(?:Unity|Unreal|Blender|Photoshop|Figma\s*桌面|微信客户端|企微客户端|钉钉客户端)\s*(?:窗口|界面|编辑器|菜单|按钮))/i;
+const DESKTOP_GUI_WEB_ONLY_RE = /(?:网页|浏览器|\b(?:localhost|127\.0\.0\.1|https?:\/\/|chrome|edge|firefox|browser|webpage|playwright|puppeteer|web\s*app)\b)/i;
+const DESKTOP_GUI_CODE_ONLY_RE = /(?:写代码|改代码|重构|新增接口|写单测|单元测试|建表|写\s*SQL|设计方案|停在方案|讨论一下)/i;
+
+function hasDesktopGuiIntent(lastUserInput) {
+  const raw = String(lastUserInput || '').trim();
+  if (!raw) return false;
+  if (isReadOnlyDiscussionOrQuestion(raw)) return false;
+  const stripped = stripCodeBlocksAndInlineCode(raw).trim();
+  if (!stripped) return false;
+  if (DESKTOP_GUI_EXPLICIT_RE.test(stripped) && DESKTOP_GUI_ACTION_RE.test(stripped)) {
+    return !DESKTOP_GUI_CODE_ONLY_RE.test(stripped);
+  }
+  if (!DESKTOP_GUI_ACTION_RE.test(stripped)) return false;
+  if (!DESKTOP_GUI_TARGET_RE.test(stripped)) return false;
+  if (DESKTOP_GUI_WEB_ONLY_RE.test(stripped) && !DESKTOP_GUI_EXPLICIT_RE.test(stripped)) return false;
+  if (DESKTOP_GUI_CODE_ONLY_RE.test(stripped)) return false;
+  return true;
+}
 const RESEARCH_NO_DELEGATION_RE = /(?:(?:仅|只|用|按|走|坚持)\s*单会话|单会话(?:完成|实现|推进|直接做|自己做|搞定|处理)|单人完成|(?:禁(?:止)?|不要|不许|不得|不|别|勿|无需)\s*(?:派工|派人|分工|委派|开蜂群|(?:使用|用|开|启用|调用)?(?:子代理|子会话|蜂群|\s*\/swarm\b))|\b(?:no\s+(?:delegation|subagents?|swarm)|single[- ]session\s+only|do not delegate)\b)/i;
 
 const UI_INTENT_ACTION_RE = /(?:做|改|修改|改造|重构|重写|加|新增|添加|写|编写|开发|实现|搭建|打造|优化|重做|修|修复|完善|打磨|升级|调整|美化|排版|设计|体检|精修|补齐|补全|换肤|适配|对齐|落地|\b(?:build|create|make|add|edit|update|fix|refactor|redesign|polish|optimize|style|implement|design|adjust|improve)\b)/i;
@@ -1301,6 +1323,43 @@ export function evaluateOnDemandConfigInject(payload, ctx, { getHierarchy, quota
           }
         });
         emitInjectSignal('sculta_3d', signal);
+      }
+    }
+
+    // 通道 G：本地原生桌面 GUI（cua-driver）按需感知提示（仅首轮明确操控原生桌面软件意图触发，0 常驻开销）
+    const desktopCfg = qg?.desktopGui;
+    if (
+      desktopCfg?.enabled !== false &&
+      Number(payload?.invocationNum) === 0 &&
+      hasDesktopGuiIntent(lastUserInput)
+    ) {
+      const dgKey = `${conversationId}::onDemandDesktopGui`;
+      const prevDg = getStateKey(dgKey, { dataDir, now });
+      const driverState = probeDesktopDriverFast({
+        dataDir,
+        env: ctx.env,
+        homeDir: ctx.homeDir,
+        existsSyncImpl: ctx.existsSyncImpl,
+        now
+      });
+      const stateTag = driverState.installed ? 'ready' : 'missing';
+      if (!prevDg || prevDg.stateTag !== stateTag) {
+        markStateKey(dgKey, { stateTag, injectedAt: now }, { dataDir, now });
+        const dgMessage = driverState.installed
+          ? [
+              '【天工本地桌面 GUI 路由提示】已检测到本机 `cua-driver` 就绪。',
+              '- 原生桌面软件/游戏/图形编辑器 GUI 操控请委派 `invoke_subagent(TypeName="desktop", Model="flash")`（网页与 localhost 页面继续走官方 `browser`）；',
+              '- 默认后台 UIA 优先，DirectX/游戏/自绘窗口如需前台可见请先征得用户授权；任务结束后保留 `desktop` 为 `Idle` 以便 `send_message` 续操同一窗口。'
+            ].join('\n')
+          : buildDesktopDriverInstallHint({
+              platform: driverState.platform,
+              reason: '【天工本地桌面 GUI 能力提示】检测到原生桌面软件 GUI 操控请求，但本机尚未安装 MIT 独立组件 `cua-driver`（天工不自动安装第三方二进制）：'
+            });
+        injectSteps.push({
+          systemMessage: {
+            systemMessage: dgMessage
+          }
+        });
       }
     }
   }

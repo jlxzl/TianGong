@@ -1355,6 +1355,40 @@
                           </div>
                         </div>
                       </fieldset>
+
+                      <!-- 本地桌面 GUI 操控（cua-driver 兼容） -->
+                      <fieldset class="card card-wide" id="fs-desktop-gui" data-qg-controlled="true">
+                        <legend>本地桌面 GUI 操控（cua-driver 兼容）</legend>
+
+                        <div class="workflow-grid">
+                          <div class="field-row switch-row">
+                            <div class="field-meta">
+                              <label for="desktop-gui-enabled">启用本地桌面 GUI 自动兼容（总开关）</label>
+                              <span id="desktop-gui-enabled-hint" class="hint">默认开启；天工不自动安装第三方组件，探测到本机已安装 MIT 版 <code>cua-driver</code> 后自动登记隔离的 <code>desktop</code> 子代理与轻量视觉路由，未安装仅给官方安装提示（0 常驻 MCP Token）</span>
+                            </div>
+                            <input id="desktop-gui-enabled" name="desktopGui.enabled" type="checkbox" switch aria-describedby="desktop-gui-enabled-hint">
+                          </div>
+
+                          <div id="desktop-gui-fields-area" class="workflow-grid">
+                            <div class="field-row switch-row">
+                              <div class="field-meta">
+                                <label for="desktop-gui-safety-guard">启用 <code>PreToolUse</code> 桌面安全护栏</label>
+                                <span id="desktop-gui-safety-guard-hint" class="hint">拦截终端窗口输入与 <code>Win+R</code> 防沙箱逃逸、禁止跨界调浏览器、拦截敏感凭据/系统管理窗口与破坏性快捷键，DirectX/自绘前台接管需人工确认（支持 <code>#allow-danger</code> 单次放行）</span>
+                              </div>
+                              <input id="desktop-gui-safety-guard" name="desktopGui.safetyGuardEnabled" type="checkbox" switch aria-describedby="desktop-gui-safety-guard-hint">
+                            </div>
+
+                            <div class="field-row" id="desktop-gui-status-row">
+                              <div class="field-meta">
+                                <label>本机 <code>cua-driver</code> 探测状态</label>
+                                <span id="desktop-gui-status-text" class="hint" aria-live="polite">尚未检测</span>
+                                <span id="desktop-gui-install-hint" class="hint" hidden></span>
+                              </div>
+                              <button type="button" id="desktop-gui-detect-btn" class="btn btn-sm">检测并同步</button>
+                            </div>
+                          </div>
+                        </div>
+                      </fieldset>
                     </div>
                   </div>
 

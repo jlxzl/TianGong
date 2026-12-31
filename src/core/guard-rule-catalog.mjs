@@ -150,6 +150,23 @@ const RAW_GUARD_RULES = [
     toldAnchors: ['自动路由 L2 承接']
   },
   {
+    id: 'route_desktop_subagent_model',
+    label: '桌面 GUI 子代理轻量视觉路由',
+    surface: 'PreToolUse',
+    blocking: false,
+    toldIn: ['assets/desktop-agent/desktop.md'],
+    toldAnchors: ['默认由天工路由至轻量视觉模型']
+  },
+  {
+    id: 'desktop_driver_missing',
+    label: '桌面驱动未安装引导拦截',
+    surface: 'PreToolUse',
+    blocking: true,
+    runtimeOnly: {
+      reason: '本机未检测到 cua-driver 时前置拦截 desktop 子代理派发并输出官方安装指引，避免空跑报错'
+    }
+  },
+  {
     id: 'enforce_workflow_model',
     label: '强制工作流显式模型',
     surface: 'PreToolUse',
@@ -499,6 +516,52 @@ const RAW_GUARD_RULES = [
     toldAnchors: ['强删文件树、明文读凭据、破坏性 SQL 默认拦截，危险 Git 先确认'],
     runtimeOnly: {
       reason: '被动事中安全围栏，命中强推/硬回退/清工作区等危险 Git 命令时要求人工确认或阻断'
+    }
+  },
+  {
+    id: 'desktop_fence_browser',
+    label: '桌面安全围栏 · 禁跨界调浏览器',
+    surface: 'PreToolUse',
+    blocking: true,
+    toldIn: ['assets/desktop-agent/desktop.md'],
+    toldAnchors: ['严禁处理网页/Web 页面任务']
+  },
+  {
+    id: 'desktop_fence_terminal',
+    label: '桌面安全围栏 · 禁终端窗口防逃逸',
+    surface: 'PreToolUse',
+    blocking: true,
+    toldIn: ['assets/desktop-agent/desktop.md'],
+    toldAnchors: ['严禁试图通过操控终端窗口']
+  },
+  {
+    id: 'desktop_fence_sensitive_app',
+    label: '桌面安全围栏 · 敏感安全/支付窗口',
+    surface: 'PreToolUse',
+    blocking: true,
+    toldIn: ['assets/desktop-agent/desktop.md'],
+    toldAnchors: ['严禁操控密码管理器、系统安全中心、注册表/磁盘/组策略管理工具']
+  },
+  {
+    id: 'desktop_fence_hotkey',
+    label: '桌面安全围栏 · 高危快捷键',
+    surface: 'PreToolUse',
+    blocking: true,
+    toldIn: ['assets/desktop-agent/desktop.md'],
+    toldAnchors: ['`Win+R` 运行对话框'],
+    runtimeOnly: {
+      reason: '被动桌面安全围栏，拦截 Win+R、Ctrl+Alt+Delete、Shift+Delete、Win+L、Alt+F4 等高危快捷键'
+    }
+  },
+  {
+    id: 'desktop_fence_foreground',
+    label: '桌面安全围栏 · 前台可见接管确认',
+    surface: 'PreToolUse',
+    blocking: true,
+    toldIn: ['assets/desktop-agent/desktop.md'],
+    toldAnchors: ['禁止私自升级前台抢焦'],
+    runtimeOnly: {
+      reason: '被动桌面安全围栏，DirectX/游戏/自绘等窗口请求前台抢焦或全屏输入时需用户显式授权'
     }
   },
   {

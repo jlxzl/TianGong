@@ -900,6 +900,8 @@ test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、
   assert.ok(fsRepoHygiene, '模板缺少 #fs-repo-hygiene 设置卡片');
   const fsSculta3d = findAstNodeById(panelTemplateAst, 'fs-sculta-3d');
   assert.ok(fsSculta3d, '模板缺少 #fs-sculta-3d 设置卡片');
+  const fsDesktopGui = findAstNodeById(panelTemplateAst, 'fs-desktop-gui');
+  assert.ok(fsDesktopGui, '模板缺少 #fs-desktop-gui 设置卡片');
 
   const collectDirectFieldsetIds = (containerNode) =>
     (containerNode?.[2] || []).filter((n) => Array.isArray(n) && n[0]?.toLowerCase() === 'fieldset' && n[1]?.id).map((n) => n[1].id);
@@ -910,7 +912,7 @@ test('settings-panel: 静态模板 AST 闭合门禁、7 项新控件存在性、
   assert.deepEqual(collectDirectFieldsetIds(subQuotaCache), ['fs-quota', 'fs-cache']);
   assert.deepEqual(collectDirectFieldsetIds(subRoutingSwarm), ['fs-routing']);
   assert.deepEqual(collectDirectFieldsetIds(subQualitySafety), ['fs-daily-review', 'fs-live-verification', 'fs-safety-fence', 'fs-repo-hygiene']);
-  assert.deepEqual(collectDirectFieldsetIds(subSkills), ['fs-ui-craft', 'fs-sculta-3d']);
+  assert.deepEqual(collectDirectFieldsetIds(subSkills), ['fs-ui-craft', 'fs-sculta-3d', 'fs-desktop-gui']);
   assert.equal(findAstNodeById(panelTemplateAst, 'fs-evolution')?.[1]?.['data-qg-controlled'], 'true');
   assert.equal(findAstNodeById(panelTemplateAst, 'fs-project-policy')?.[1]?.['data-qg-controlled'], undefined);
   assert.equal(findAstNodeById(panelTemplateAst, 'fs-agent-mcp')?.[1]?.['data-qg-controlled'], undefined);

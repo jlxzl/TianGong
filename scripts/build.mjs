@@ -557,8 +557,29 @@ await esbuild.build({
   minify: false
 });
 
+// 6.13 打包本地桌面 GUI 驱动（cua-driver）探测与注册同步 CLI（零外部依赖）
+await esbuild.build({
+  entryPoints: [join(rootDir, 'src/cli/desktop-driver-cli.mjs')],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  target: 'node22',
+  packages: 'bundle',
+  external: ['node:*'],
+  define: versionDefine,
+  outfile: join(distDir, 'desktop-driver-cli.mjs'),
+  minify: false
+});
+
 // 7. 校验关键 JSON 文件无 UTF-8 BOM 且语法合法
-for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/native-bridge/sidecar.json']) {
+for (const rel of [
+  'plugin.json',
+  'hooks.json',
+  'mcp_config.json',
+  'sidecars/native-bridge/sidecar.json',
+  'assets/desktop-agent/mcp-plugin/plugin.json',
+  'assets/desktop-agent/mcp-plugin/mcp_config.json'
+]) {
   const full = join(rootDir, rel);
   const buf = readFileSync(full);
   if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
@@ -567,4 +588,4 @@ for (const rel of ['plugin.json', 'hooks.json', 'mcp_config.json', 'sidecars/nat
   JSON.parse(buf.toString('utf8'));
 }
 
-console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidebar-panel.js, dist/session-tabs.js, dist/sidecar.mjs, dist/statistics-worker.mjs, dist/relaunch-worker.mjs, dist/verification-cli.mjs, dist/ui-audit-cli.mjs, dist/hygiene-audit-cli.mjs, dist/evolution-cli.mjs, dist/skill-audit-cli.mjs, dist/repo-watch-cli.mjs, dist/personal-rules-audit-cli.mjs, dist/context-ops-cli.mjs）`);
+console.log(`[TianGong build] 完成 v${pkgVersion}（dist/hook-dispatch.mjs, dist/mcp-server.mjs, dist/sidebar-panel.js, dist/session-tabs.js, dist/sidecar.mjs, dist/statistics-worker.mjs, dist/relaunch-worker.mjs, dist/verification-cli.mjs, dist/ui-audit-cli.mjs, dist/hygiene-audit-cli.mjs, dist/evolution-cli.mjs, dist/skill-audit-cli.mjs, dist/repo-watch-cli.mjs, dist/personal-rules-audit-cli.mjs, dist/context-ops-cli.mjs, dist/desktop-driver-cli.mjs）`);

@@ -17,6 +17,7 @@ import { loadTestTiers } from '../../core/test-tiers.mjs';
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
 import { basename, dirname, extname, join, relative } from 'node:path';
 import {
+  DESKTOP_SUBAGENT_NAMES,
   getAntigravityRoot,
   isAutomationHookPayload,
   isSwarmSystemRoleName,
@@ -82,8 +83,20 @@ const BATCH_CHECKS_TOOLS = new Set([
 // 只认实际观察页面/应用的工具。启动服务、查历史日志、派工、投递消息均不是本轮实测。
 const OBSERVATION_TOOL_RE = /^(?:webview_browser|(?:browser_|playwright_|puppeteer_|chrome_devtools_)?(?:navigate(?:_page)?|(?:take_)?(?:screenshot|snapshot)|evaluate(?:_script)?|scrape|click|type|wait_for|waitfor|network_requests|list_network_requests))$/i;
 const BROWSER_SERVER_RE = /^(?:playwright|chrome[-_]devtools|puppeteer|browser|windows[-_]mcp)$/i;
+const CUA_DRIVER_SERVER_RE = /(?:^|[_-])(?:cua[-_]driver|tiangong[-_]desktop[-_]driver)(?:$|[_-])/i;
+const CUA_OBSERVATION_TOOL_RE = /^(?:apps|computer|get_window_state|get_desktop_state|list_windows|list_apps|run_steps)$/i;
+
+function isCuaObservationTool(tool, server = '') {
+  if (CUA_DRIVER_SERVER_RE.test(server)) {
+    const cuaName = String(tool || '').replace(/^mcp_.*(?:cua[-_]driver|tiangong[-_]desktop[-_]driver)[_-]+/i, '');
+    return CUA_OBSERVATION_TOOL_RE.test(cuaName);
+  }
+  const directCua = /^mcp_.*(?:cua[-_]driver|tiangong[-_]desktop[-_]driver)[_-]+(.+)$/i.exec(String(tool || ''));
+  return Boolean(directCua && CUA_OBSERVATION_TOOL_RE.test(String(directCua[1] || '')));
+}
 
 function isObservationTool(tool, server = '') {
+  if (isCuaObservationTool(tool, server)) return true;
   const name = tool.replace(/^mcp_+(?:playwright|chrome[-_]devtools|puppeteer|browser|windows[-_]mcp)_+/i, '');
   return OBSERVATION_TOOL_RE.test(name) && (name !== tool || BROWSER_SERVER_RE.test(server) ||
     /^(?:webview_browser|browser_|playwright_|puppeteer_|chrome_devtools_)/i.test(name));
@@ -95,6 +108,35 @@ const OBSERVATION_EVIDENCE = [
   /^(?:[ \t]*- [^\r\n]*\[ref=\w+\]|uid=\S+ RootWebArea\b)/im,
   /^\[?(?:GET|POST|PUT|PATCH|DELETE)\]? https?:\/\/\S+\s+=>\s+\[?2\d\d\b/im
 ];
+
+function hasCuaObservationEvidence(entry) {
+  const { body } = resultHeader(entry.content);
+  const data = entry.structuredContent ?? entry.structured_content;
+  if (/^(?:Command exited with code|[-# ]*(?:Error|Failed|Timeout)\b)/im.test(body)) return false;
+  let obj = data && typeof data === 'object' ? data : null;
+  if (!obj && typeof body === 'string') {
+    const trimmed = body.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object') obj = parsed;
+      } catch {
+        obj = null;
+      }
+    }
+  }
+  if (!obj) return false;
+  if (obj.ok === false || obj.error || obj.status === 'refused' || obj.status === 'error') return false;
+  if (typeof obj.snapshot_id === 'string' && obj.snapshot_id.trim()) return true;
+  if (obj.window_id != null && String(obj.window_id).trim() && (
+    (Array.isArray(obj.elements) && obj.elements.length > 0) ||
+    obj.view != null ||
+    Boolean(obj.screenshot || obj.has_screenshot || obj.image)
+  )) return true;
+  if (Array.isArray(obj.elements) && obj.elements.length > 0) return true;
+  if (Array.isArray(obj.windows) && obj.windows.length > 0 && obj.view != null) return true;
+  return false;
+}
 
 function hasObservationEvidence(entry) {
   const { body } = resultHeader(entry.content);
@@ -1840,6 +1882,79 @@ function browserObservation(dir, id, call, facts) {
   return false;
 }
 
+function desktopDispatch(tc, call) {
+  if (tc.name !== 'invoke_subagent' && tc.name !== 'send_message') return;
+  const args = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
+  const spawn = tc.name === 'invoke_subagent';
+  const typeLower = unwrapString(args.TypeName ?? args.typeName).trim().toLowerCase();
+  if (spawn && !DESKTOP_SUBAGENT_NAMES.has(typeLower)) return;
+  const text = unwrapString(spawn ? args.Prompt ?? args.prompt : args.Message ?? args.message);
+  if (!text || !call.tsMs) return;
+  call.desktop = { spawn, id: unwrapString(args.Recipient ?? args.recipient) };
+}
+
+function dispatchedDesktopId(call, entry) {
+  if (classifyToolResult(entry) !== 'completed') return '';
+  const { body } = resultHeader(entry.content);
+  const cleanBody = String(body || '').replace(
+    /^A pre-tool hook changed the arguments of this tool call before it ran\.[^\r\n]*[\r\n \t]+/,
+    ''
+  );
+  if (call.desktop.spawn) return /^Created the following subagent:\r?\n\{\s*"conversationId":\s*"([\w-]+)"/.exec(cleanBody)?.[1] || '';
+  const id = /^Message sent to "([\w-]+)"\.?$/.exec(cleanBody)?.[1];
+  return id === call.desktop.id ? id : '';
+}
+
+const DESKTOP_NOT_DONE_RE = /(?:^|[\r\n])\s*(?:状态\s*[：:]\s*)?(?:BLOCKED|PARTIAL|FAILED)\b/i;
+
+// 核验 desktop 子代理身份与真实轨迹中的 cua-driver 有效窗口观察回执，拒绝跨类型子代理冒充、空列表与纯文本自述
+function desktopObservation(dir, id, call) {
+  try {
+    if (!dir || !id || !call?.tsMs) return false;
+    const descFile = join(dir, '.system_generated', 'subagents', id + '.json');
+    if (existsSync(descFile)) {
+      if (requirePlainPath(descFile).size > 128 * 1024) return false;
+      const desc = JSON.parse(readFileSync(descFile, 'utf8'));
+      const descType = String(desc?.subagentDescriptor?.typeName || '').trim().toLowerCase();
+      if (desc?.conversationId !== id || !DESKTOP_SUBAGENT_NAMES.has(descType)) return false;
+    } else if (!call.desktop?.spawn) {
+      // send_message 续操路径缺失宿主子代理描述符时不得放行，防止向任意子代理发消息绕过门禁
+      return false;
+    }
+    const log = join(dirname(dir), id, '.system_generated', 'logs', 'transcript_full.jsonl');
+    requirePlainPath(log);
+    let batch;
+    for (const e of readTranscriptTailEntries(log, MAX_TRANSCRIPT_TAIL_BYTES)) {
+      if (e.type === 'PLANNER_RESPONSE') {
+        batch = pendingToolBatch((e.tool_calls || []).map((tc) => {
+          const parsed = parseToolArgsObject(tc.args ?? tc.arguments ?? tc.input);
+          const lower = String(tc.name || '').trim().toLowerCase();
+          const server = lower === 'call_mcp_tool'
+            ? unwrapString(parsed.ServerName ?? parsed.serverName ?? parsed.server)
+            : '';
+          const innerTool = lower === 'call_mcp_tool'
+            ? unwrapString(parsed.ToolName ?? parsed.toolName ?? parsed.tool)
+            : String(tc.name || '');
+          return {
+            name: innerTool,
+            server,
+            at: parseEntryTimestampMs(e.created_at),
+            callKey: toolCallKey(tc.id ?? tc.tool_call_id ?? tc.toolCallId)
+          };
+        }));
+      } else if (e.type === 'GENERIC' && batch) {
+        const tool = batch.take(e);
+        if (!tool || !isCuaObservationTool(tool.name, tool.server)) continue;
+        const at = parseEntryTimestampMs(e.created_at);
+        if (tool.at < call.tsMs || (at && at < tool.at)) continue;
+        if (e.status !== 'DONE' || classifyToolResult(e) !== 'completed') continue;
+        if (hasCuaObservationEvidence(e)) return true;
+      }
+    }
+  } catch { /* 证据缺损或目录不可信，不作为放行依据 */ }
+  return false;
+}
+
 /**
  * 分析当前轮 transcript 轨迹，判断是否修改了实质性业务源码以及之后是否完成实机流程验证
  */
@@ -1859,6 +1974,7 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
   const directWrites = [];
   const verifications = [];
   const browsers = new Map();
+  const desktops = new Map();
   const bgCommandsByTaskId = new Map();
   const memberDir = options.brainConvDir ? join(options.brainConvDir, '.system_generated') : '';
   let batch = pendingToolBatch([]);
@@ -1932,6 +2048,7 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
     if (typeUpper === 'TRANSCRIPT_GAP') {
       batch.discardUnnumbered();
       browsers.clear();
+      desktops.clear();
     }
     if (typeUpper === 'SYSTEM_MESSAGE') {
       if (bgCommandsByTaskId.size > 0 && memberDir) {
@@ -1957,18 +2074,35 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
       }
       if (browsers.size) {
         const message = hostMessage(entry);
-        if (!message) continue;
-        if (message.sender === 'system') {
-          const id = /^\[BROWSER_HOST_FACTS subagent=([\w-]+)\]/.exec(message.body)?.[1];
-          const task = browsers.get(id);
-          if (task) {
-            task.facts = message;
-            task.completed = false;
+        if (message) {
+          if (message.sender === 'system') {
+            const id = /^\[BROWSER_HOST_FACTS subagent=([\w-]+)\]/.exec(message.body)?.[1];
+            const task = browsers.get(id);
+            if (task) {
+              task.facts = message;
+              task.completed = false;
+            }
+          } else {
+            const task = browsers.get(message.sender);
+            if (task?.facts && message.at >= task.facts.at) {
+              task.completed = /^COMPLETED \/ TASK_COMPLETED(?:\s|$)/.test(message.body);
+            }
           }
-        } else {
-          const task = browsers.get(message.sender);
-          if (!task?.facts || message.at < task.facts.at) continue;
-          task.completed = /^COMPLETED \/ TASK_COMPLETED(?:\s|$)/.test(message.body);
+        }
+      }
+      if (desktops.size) {
+        const message = hostMessage(entry);
+        if (message) {
+          let desktopSenderId = '';
+          if (message.sender && message.sender !== 'system') {
+            desktopSenderId = message.sender;
+          } else if (message.sender === 'system') {
+            desktopSenderId = /^Subagent ([\w-]+) has gone idle\b/.exec(message.body)?.[1] || '';
+          }
+          const task = desktopSenderId ? desktops.get(desktopSenderId) : null;
+          if (task && (!message.at || message.at >= task.call.tsMs)) {
+            task.completed = !DESKTOP_NOT_DONE_RE.test(message.body || '');
+          }
         }
       }
       continue;
@@ -2012,6 +2146,10 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
       if (call.browser) {
         const id = dispatchedBrowserId(call, entry);
         if (id) browsers.set(id, { call });
+      }
+      if (call.desktop) {
+        const id = dispatchedDesktopId(call, entry);
+        if (id) desktops.set(id, { call, completed: false });
       }
       if (call.checks) {
         for (const check of batchVerifications(call, entry, classifyOpts)) verifications.push({ ...check, stepIndex: call.stepIndex, tsMs: call.tsMs });
@@ -2059,6 +2197,7 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
       if (!tc?.name) return call;
       if (options.brainConvDir && (hasActiveDirectWrite || options.swarmWriteSummary)) {
         browserDispatch(tc, call);
+        desktopDispatch(tc, call);
       }
       const rawArgs = tc.args ?? tc.arguments ?? tc.input;
       let lowerTool = String(tc.name).trim().toLowerCase();
@@ -2167,6 +2306,11 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
       if (facts && completed) verifications.push({ kind: 'live', label: '浏览器宿主实测', browserId: id, facts,
         call, stepIndex: call.stepIndex, tsMs: call.tsMs });
     }
+    for (const [id, task] of desktops) {
+      const { call, completed } = task;
+      if (completed) verifications.push({ kind: 'live', label: '桌面 GUI 子代理实测', desktopId: id,
+        call, stepIndex: call.stepIndex, tsMs: call.tsMs });
+    }
     for (const v of verifications) {
       // 以发起验证的时点为准，不用较晚的回执时间跨越写入。并行同批只信写入工具自带的 verify。
       if (lastDirectWrite && (v.call.turnIndex < lastDirectWrite.call.turnIndex ||
@@ -2190,6 +2334,13 @@ export function analyzeCurrentTurnVerification(entries, options = {}) {
             hasLiveAfterWrite = true;
             if (liveSamples.length < 3 && !liveSamples.includes(v.label)) liveSamples.push(v.label);
           }
+          continue;
+        }
+        if (v.desktopId) {
+          if (hasNonReadonlyLiveAfterWrite || !desktopObservation(options.brainConvDir, v.desktopId, v.call)) continue;
+          hasNonReadonlyLiveAfterWrite = true;
+          hasLiveAfterWrite = true;
+          if (liveSamples.length < 3 && !liveSamples.includes(v.label)) liveSamples.push(v.label);
           continue;
         }
         hasNonReadonlyLiveAfterWrite = true;

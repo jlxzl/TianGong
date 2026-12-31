@@ -53,7 +53,7 @@ export function gatewaySelection(raw, state) {
     return cleanId(id);
   };
   const roles = {};
-  for (const role of ['l1Core', 'codeReviewer', 'lightReviewer', 'visualReviewer', 'l2Worker', 'fixer', 'monitor']) {
+  for (const role of ['l1Core', 'codeReviewer', 'lightReviewer', 'visualReviewer', 'l2Worker', 'fixer', 'monitor', 'desktopGui']) {
     roles[role] = choice(raw?.roles?.[role], ['l1Core', 'codeReviewer', 'fixer'].includes(role) ? 'pro' : 'flash');
   }
   const researchSubagentModel = choice(raw?.researchSubagentModel, 'flash');

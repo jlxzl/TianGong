@@ -1,0 +1,8 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "tiangong-desktop-driver",
+  "displayName": "天工桌面驱动桥接",
+  "version": "1.0.0",
+  "description": "仅供天工 desktop 自定义子代理私有挂载的 cua-driver stdio MCP 桥接清单，主会话不自动发现、不占用主会话 Token。",
+  "license": "GPL-3.0"
+}

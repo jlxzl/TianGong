@@ -179,8 +179,9 @@ test('release-package: 打包/解包校验、安全路径演进白名单、末�
         writeFileSync(dest, content);
       }
     });
-    assert.ok(writtenOrder[writtenOrder.length - 1].endsWith('/plugin.json'), 'plugin.json 必须作为最后一个文件落盘');
-    const idxOf = (rel) => writtenOrder.findIndex((p) => p.endsWith(`/${rel}`));
+    const normTempPluginDir = tempPluginDir.replace(/\\/g, '/').replace(/\/+$/, '');
+    assert.equal(writtenOrder[writtenOrder.length - 1], `${normTempPluginDir}/plugin.json`, 'plugin.json 必须作为最后一个文件落盘');
+    const idxOf = (rel) => writtenOrder.findIndex((p) => p === `${normTempPluginDir}/${rel}`);
     const sidecarJsonIdx = idxOf('sidecars/native-bridge/sidecar.json');
     const pluginJsonIdx = idxOf('plugin.json');
     assert.ok(sidecarJsonIdx >= 0, 'sidecars/native-bridge/sidecar.json 必须被写入');

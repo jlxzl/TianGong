@@ -23,6 +23,9 @@ export const DEPLOY_FILES = Object.freeze([
   'README.md',
   'CHANGELOG.md',
   'assets/logo.svg',
+  'assets/desktop-agent/desktop.md',
+  'assets/desktop-agent/mcp-plugin/plugin.json',
+  'assets/desktop-agent/mcp-plugin/mcp_config.json',
   'rules/AGENTS.md',
   'skills/handoff/SKILL.md',
   'skills/flow-image/SKILL.md',
@@ -53,6 +56,7 @@ export const DEPLOY_FILES = Object.freeze([
   'dist/repo-watch-cli.mjs',
   'dist/personal-rules-audit-cli.mjs',
   'dist/context-ops-cli.mjs',
+  'dist/desktop-driver-cli.mjs',
   'sidecars/native-bridge/sidecar.json',
   'sidecars/native-bridge/main.mjs',
   'sidecars/native-bridge/relaunch-antigravity.cmd'

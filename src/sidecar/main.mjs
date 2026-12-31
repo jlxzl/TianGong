@@ -78,6 +78,7 @@ import { createStatistics, serveStatistics } from './statistics.mjs';
 import { refreshGatewayCatalog } from '../core/gateway-catalog.mjs';
 import { readModelSource } from '../core/gateway-models.mjs';
 import { startSessionSearchIndexer } from '../core/session-search-fts.mjs';
+import { probeAndSyncDesktopDriverAsync } from '../core/desktop-driver.mjs';
 import {
   isEphemeralWorkspacePath,
   normalizeWorkspaceRoot,
@@ -88,7 +89,7 @@ import { createCdpBridge } from './cdp-bridge.mjs';
 import { createControlServer } from './control-server.mjs';
 
 const SIDECAR_ID = 'tiangong-bridge';
-const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.2.8';
+const FALLBACK_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.3.0';
 const DEFAULT_SETTINGS_POLL_MS = 2000;
 const DEFAULT_EVOLUTION_MERGE_INTERVAL_MS = 60 * 1000;
 const DEFAULT_EVOLUTION_COLLECT_INTERVAL_MS = 5 * 60 * 1000;
@@ -1877,12 +1878,48 @@ async function startOwnedSidecar(options, dataDir, release, selfProcCreatedAt = 
     return currentSettings;
   }
 
+  const enableDesktopDriverSync = (
+    options.disableDesktopDriverSync !== true &&
+    process.env.TIANGONG_DISABLE_DESKTOP_DRIVER !== '1'
+  ) && (options.enableDesktopDriverSync ?? Boolean(!options.dataDir || options.geminiConfigDir));
+  const effectiveGeminiConfigDir = options.geminiConfigDir || (options.dataDir ? join(dataDir, '_isolated_gemini_config') : undefined);
+  let desktopDriverSyncInFlight = null;
+  function syncDesktopDriverNow({ runDoctor = false } = {}) {
+    if (desktopDriverSyncInFlight && !runDoctor) return desktopDriverSyncInFlight;
+    const run = (async () => {
+      try {
+        const enabled = Boolean(
+          currentSettings?.enabled !== false &&
+          currentSettings?.modules?.quotaGuard?.enabled !== false &&
+          currentSettings?.modules?.quotaGuard?.desktopGui?.enabled !== false
+        );
+        return await probeAndSyncDesktopDriverAsync({
+          enabled,
+          pluginRoot,
+          geminiConfigDir: effectiveGeminiConfigDir,
+          dataDir,
+          runDoctor
+        });
+      } catch {
+        return null;
+      }
+    })();
+    if (!runDoctor) {
+      desktopDriverSyncInFlight = run.finally(() => {
+        if (desktopDriverSyncInFlight === run) desktopDriverSyncInFlight = null;
+      });
+      return desktopDriverSyncInFlight;
+    }
+    return run;
+  }
+
   const statistics = createStatistics({ entry: import.meta.url, dataDir, appDataDir: options.appDataDir });
   void refreshGatewayCatalog(readModelSource({ dataDir }), () => readModelSource({ dataDir }));
   cdpBridge = createCdpBridge({
     queryOverview: params => statistics.run('overview', { params }),
     dataDir,
     appDataDir: options.appDataDir,
+    geminiConfigDir: effectiveGeminiConfigDir,
     searchAppDataDir: effectiveSearchAppDataDir,
     claudeConfigDir: options.claudeConfigDir,
     pluginRoot,
@@ -1910,6 +1947,7 @@ async function startOwnedSidecar(options, dataDir, release, selfProcCreatedAt = 
         ? pricingSync.syncNow({ force: true, ...(opts || {}) })
         : refreshPricingCache({ dataDir, force: true })
     ),
+    onCheckDesktopDriver: (opts) => syncDesktopDriverNow(opts),
     onUpdateStateWritten: () => {
       lastUpdateStateFingerprint = readFileFingerprint(updateStatePath);
     },
@@ -1936,6 +1974,17 @@ async function startOwnedSidecar(options, dataDir, release, selfProcCreatedAt = 
           void sessionSearchIndexer.triggerNow().catch(() => {});
         }
       }
+      if (enableDesktopDriverSync) {
+        const prevDg = prevSettings?.enabled !== false &&
+          prevSettings?.modules?.quotaGuard?.enabled !== false &&
+          prevSettings?.modules?.quotaGuard?.desktopGui?.enabled !== false;
+        const nextDg = currentSettings?.enabled !== false &&
+          currentSettings?.modules?.quotaGuard?.enabled !== false &&
+          currentSettings?.modules?.quotaGuard?.desktopGui?.enabled !== false;
+        if (prevDg !== nextDg) {
+          await syncDesktopDriverNow({ runDoctor: false });
+        }
+      }
       return cdpBridge.syncSettings();
     });
     reloadChain = run.catch(() => {});
@@ -1945,6 +1994,8 @@ async function startOwnedSidecar(options, dataDir, release, selfProcCreatedAt = 
   let shutdownPromise = null;
   let settingsTimer = null;
   let overviewWarmupTimer = null;
+  let desktopDriverStartupTimer = null;
+  let desktopDriverTimer = null;
   let runtimeFile = '';
   let signalHandlers = null;
 
@@ -2143,6 +2194,28 @@ async function startOwnedSidecar(options, dataDir, release, selfProcCreatedAt = 
       reminderEngine.start();
     }
 
+    if (enableDesktopDriverSync) {
+      const desktopPollMs = Number.isFinite(Number(options.desktopDriverPollMs))
+        ? Math.max(5000, Number(options.desktopDriverPollMs))
+        : 10 * 60 * 1000;
+      const desktopStartupDelayMs = Number.isFinite(Number(options.desktopDriverStartupDelayMs))
+        ? Math.max(0, Number(options.desktopDriverStartupDelayMs))
+        : 2000;
+      desktopDriverStartupTimer = setTimeout(() => {
+        desktopDriverStartupTimer = null;
+        void syncDesktopDriverNow({ runDoctor: false });
+      }, desktopStartupDelayMs);
+      if (typeof desktopDriverStartupTimer.unref === 'function') {
+        desktopDriverStartupTimer.unref();
+      }
+      desktopDriverTimer = setInterval(() => {
+        void syncDesktopDriverNow({ runDoctor: false });
+      }, desktopPollMs);
+      if (typeof desktopDriverTimer.unref === 'function') {
+        desktopDriverTimer.unref();
+      }
+    }
+
     // 启动空闲期（默认 8s，位于首次账本扫描之后）轻量预热默认洞察视图，首开面板接近零等待，15 分钟无查询自动休眠释放内存
     const warmupDelayMs = Number.isFinite(Number(options.overviewWarmupDelayMs))
       ? Math.max(0, Number(options.overviewWarmupDelayMs))
@@ -2205,6 +2278,14 @@ async function startOwnedSidecar(options, dataDir, release, selfProcCreatedAt = 
       if (overviewWarmupTimer) {
         clearTimeout(overviewWarmupTimer);
         overviewWarmupTimer = null;
+      }
+      if (desktopDriverStartupTimer) {
+        clearTimeout(desktopDriverStartupTimer);
+        desktopDriverStartupTimer = null;
+      }
+      if (desktopDriverTimer) {
+        clearInterval(desktopDriverTimer);
+        desktopDriverTimer = null;
       }
 
       if (pricingSync) {

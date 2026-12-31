@@ -78,7 +78,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
           visualReviewer: 'gemini-4-neon-xhigh',
           l2Worker: 'gemini-4-hydrogen-xhigh',
           fixer: 'gemini-4-hydrogen-xhigh',
-          monitor: 'gemini-4-hydrogen-low'
+          monitor: 'gemini-4-hydrogen-low',
+          desktopGui: 'gemini-helium-high'
         }
       },
       liveVerification: {
@@ -101,6 +102,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
       sculta3d: {
         enabled: true,
         autoInjectEnabled: true
+      },
+      desktopGui: {
+        enabled: true,
+        safetyGuardEnabled: true
       },
       repoHygiene: {
         enabled: true,
@@ -403,6 +408,7 @@ export function sanitizeSettings(raw, opts = {}) {
   const dr = isPlainObject(qg.dailyReview) ? qg.dailyReview : dqg.dailyReview;
   const uc = isPlainObject(qg.uiCraft) ? qg.uiCraft : dqg.uiCraft;
   const s3d = isPlainObject(qg.sculta3d) ? qg.sculta3d : dqg.sculta3d;
+  const dg = isPlainObject(qg.desktopGui) ? qg.desktopGui : dqg.desktopGui;
   const rh = isPlainObject(qg.repoHygiene) ? qg.repoHygiene : dqg.repoHygiene;
   const ev = isPlainObject(qg.evolution) ? qg.evolution : dqg.evolution;
   const sf = isPlainObject(qg.safetyFence) ? qg.safetyFence : dqg.safetyFence;
@@ -504,7 +510,8 @@ export function sanitizeSettings(raw, opts = {}) {
             visualReviewer: sanitizeRoleModel(roles.visualReviewer, dqg.modelRouting.roles.visualReviewer, catalogOpts),
             l2Worker: sanitizeRoleModel(roles.l2Worker, dqg.modelRouting.roles.l2Worker, catalogOpts),
             fixer: sanitizeRoleModel(roles.fixer, dqg.modelRouting.roles.fixer, catalogOpts),
-            monitor: sanitizeRoleModel(roles.monitor, dqg.modelRouting.roles.monitor, catalogOpts)
+            monitor: sanitizeRoleModel(roles.monitor, dqg.modelRouting.roles.monitor, catalogOpts),
+            desktopGui: sanitizeRoleModel(roles.desktopGui, dqg.modelRouting.roles.desktopGui, catalogOpts)
           }
         },
         liveVerification: {
@@ -527,6 +534,10 @@ export function sanitizeSettings(raw, opts = {}) {
         sculta3d: {
           enabled: toBool(s3d.enabled, dqg.sculta3d.enabled),
           autoInjectEnabled: toBool(s3d.autoInjectEnabled, dqg.sculta3d.autoInjectEnabled)
+        },
+        desktopGui: {
+          enabled: toBool(dg.enabled, dqg.desktopGui.enabled),
+          safetyGuardEnabled: toBool(dg.safetyGuardEnabled, dqg.desktopGui.safetyGuardEnabled)
         },
         repoHygiene: (() => {
           const warnBytes = clampNumber(rh.maxRuleWarnBytes, dqg.repoHygiene.maxRuleWarnBytes, 4096, 65536, true);

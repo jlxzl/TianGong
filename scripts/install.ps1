@@ -23,6 +23,9 @@ $files = @(
     @('README.md', 'README.md'),
     @('CHANGELOG.md', 'CHANGELOG.md'),
     @('assets\logo.svg', 'assets\logo.svg'),
+    @('assets\desktop-agent\desktop.md', 'assets\desktop-agent\desktop.md'),
+    @('assets\desktop-agent\mcp-plugin\plugin.json', 'assets\desktop-agent\mcp-plugin\plugin.json'),
+    @('assets\desktop-agent\mcp-plugin\mcp_config.json', 'assets\desktop-agent\mcp-plugin\mcp_config.json'),
     @('rules\AGENTS.md', 'rules\AGENTS.md'),
     @('skills\handoff\SKILL.md', 'skills\handoff\SKILL.md'),
     @('skills\flow-image\SKILL.md', 'skills\flow-image\SKILL.md'),
@@ -53,6 +56,7 @@ $files = @(
     @('dist\repo-watch-cli.mjs', 'dist\repo-watch-cli.mjs'),
     @('dist\personal-rules-audit-cli.mjs', 'dist\personal-rules-audit-cli.mjs'),
     @('dist\context-ops-cli.mjs', 'dist\context-ops-cli.mjs'),
+    @('dist\desktop-driver-cli.mjs', 'dist\desktop-driver-cli.mjs'),
     @('sidecars\native-bridge\main.mjs', 'sidecars\native-bridge\main.mjs'),
     @('sidecars\native-bridge\relaunch-antigravity.cmd', 'sidecars\native-bridge\relaunch-antigravity.cmd'),
     @('hooks.json', 'hooks.json'),
@@ -72,6 +76,8 @@ foreach ($pair in $files) {
 Write-Host "[天工] 正在部署至 $TargetDir ..."
 New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'assets') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'assets\desktop-agent') | Out-Null
+New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'assets\desktop-agent\mcp-plugin') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'dist') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'rules') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $TargetDir 'skills\handoff') | Out-Null

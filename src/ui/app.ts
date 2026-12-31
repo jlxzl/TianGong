@@ -367,6 +367,10 @@ interface CapabilitiesSnapshot {
       autoInjectEnabled: boolean;
       mode: 'default' | 'manual_only' | 'off';
     };
+    desktopGui?: {
+      enabled: boolean;
+      safetyGuardEnabled: boolean;
+    };
     repoHygiene?: {
       enabled: boolean;
       commitGateEnabled: boolean;
@@ -473,8 +477,23 @@ interface CapabilitiesSnapshot {
   skills: CapabilityDocItem[];
 }
 
+interface DesktopDriverStatus {
+  installed: boolean;
+  version?: string;
+  binaryPath?: string;
+  inPath?: boolean;
+  doctorChecked?: boolean;
+  doctorOk?: boolean;
+  doctorSummary?: string;
+  registered?: boolean;
+  enabled?: boolean;
+  installCommand?: string;
+  verifyCommand?: string;
+  detectedAt?: number;
+}
+
 interface RoleDef {
-  key: 'l1Core' | 'codeReviewer' | 'lightReviewer' | 'visualReviewer' | 'l2Worker' | 'fixer' | 'monitor';
+  key: 'l1Core' | 'codeReviewer' | 'lightReviewer' | 'visualReviewer' | 'l2Worker' | 'fixer' | 'monitor' | 'desktopGui';
   title: string;
   hint: string;
 }
@@ -486,11 +505,12 @@ const ROLE_DEFS: RoleDef[] = [
   { key: 'visualReviewer', title: '独立视觉审查', hint: '多断点截图与控制台审查' },
   { key: 'l2Worker', title: 'L2 实施工程师', hint: '契约冻结后的独立切片实施' },
   { key: 'fixer', title: '替补接管（Fixer）', hint: '失联或反复不收敛时接替修复（实验验证前保留）' },
-  { key: 'monitor', title: '看门狗（monitor）', hint: '按需防死锁巡检（硬锁定轻量模型）' }
+  { key: 'monitor', title: '看门狗（monitor）', hint: '按需防死锁巡检（硬锁定轻量模型）' },
+  { key: 'desktopGui', title: '本地桌面 GUI 操控', hint: 'cua-driver 隔离 desktop 子代理轻量视觉模型' }
 ];
 
 declare const __TIANGONG_VERSION__: string | undefined;
-const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.2.8';
+const APP_VERSION = typeof __TIANGONG_VERSION__ !== 'undefined' ? __TIANGONG_VERSION__ : '2.3.0';
 
 const ACTION_LABELS: Record<string, string> = {
   deny: '拦截',
@@ -528,6 +548,7 @@ const TOOL_TO_RPC: Record<string, string> = {
   tg_get_runtime_health: 'panel.getRuntimeHealth',
   tg_run_service_task: 'panel.runServiceTask',
   tg_get_capabilities: 'panel.getCapabilities',
+  tg_check_desktop_driver: 'panel.checkDesktopDriver',
   tg_get_quota_history: 'panel.getQuotaHistory',
   tg_get_quota_cycle_detail: 'panel.getQuotaCycleDetail'
 };
@@ -2380,6 +2401,17 @@ function renderSettings(settings: any) {
       Boolean(settings.enabled && qg.enabled && !s3dEnabled)
     );
 
+    const dg = qg.desktopGui || {};
+    const dgEnabled = typeof dg.enabled === 'boolean' ? dg.enabled : true;
+    const dgEnabledEl = shadowRoot.getElementById('desktop-gui-enabled') as HTMLInputElement | null;
+    if (dgEnabledEl) dgEnabledEl.checked = dgEnabled;
+    const dgFenceEl = shadowRoot.getElementById('desktop-gui-safety-guard') as HTMLInputElement | null;
+    if (dgFenceEl) dgFenceEl.checked = typeof dg.safetyGuardEnabled === 'boolean' ? dg.safetyGuardEnabled : true;
+    shadowRoot.getElementById('desktop-gui-fields-area')?.classList.toggle(
+      'is-disabled-area',
+      Boolean(settings.enabled && qg.enabled && !dgEnabled)
+    );
+
     const rhRaw = qg.repoHygiene;
     const rh: Partial<RepoHygieneSettings> = rhRaw && typeof rhRaw === 'object' ? rhRaw : {};
     const rhEnabled = typeof rh.enabled === 'boolean' ? rh.enabled : true;
@@ -2770,6 +2802,10 @@ function collectPatchFromForm() {
           enabled: (shadowRoot.getElementById('sculta-3d-enabled') as HTMLInputElement | null)?.checked ?? true,
           autoInjectEnabled: (shadowRoot.getElementById('sculta-3d-auto-inject') as HTMLInputElement | null)?.checked ?? true
         },
+        desktopGui: {
+          enabled: (shadowRoot.getElementById('desktop-gui-enabled') as HTMLInputElement | null)?.checked ?? true,
+          safetyGuardEnabled: (shadowRoot.getElementById('desktop-gui-safety-guard') as HTMLInputElement | null)?.checked ?? true
+        },
         repoHygiene: {
           enabled: (shadowRoot.getElementById('repo-hygiene-enabled') as HTMLInputElement | null)?.checked ?? true,
           commitGateEnabled: (shadowRoot.getElementById('repo-hygiene-commit-gate') as HTMLInputElement | null)?.checked ?? true,
@@ -2977,6 +3013,17 @@ function scheduleSave(delayMs = 250, forceSyncAfterSave = false) {
             sc.settings.modules?.quotaGuard?.sculta3d?.enabled === false
           )
         );
+        shadowRoot.getElementById('desktop-gui-fields-area')?.classList.toggle(
+          'is-disabled-area',
+          Boolean(
+            sc.settings.enabled &&
+            sc.settings.modules?.quotaGuard?.enabled &&
+            sc.settings.modules?.quotaGuard?.desktopGui?.enabled === false
+          )
+        );
+        if (sc.desktopDriver && typeof sc.desktopDriver === 'object') {
+          renderDesktopDriverStatus(sc.desktopDriver as DesktopDriverStatus);
+        }
         shadowRoot.getElementById('repo-hygiene-fields-area')?.classList.toggle(
           'is-disabled-area',
           Boolean(
@@ -3278,6 +3325,9 @@ function hydrateState(sc: any, opts: { expectedEventsSeq?: number } = {}) {
     }
   }
   if (sc.settings) renderSettings(sc.settings);
+  if (sc.desktopDriver && typeof sc.desktopDriver === 'object') {
+    renderDesktopDriverStatus(sc.desktopDriver as DesktopDriverStatus);
+  }
   if (sc.silentMode && typeof sc.silentMode === 'object') {
     renderSilentMode(sc.silentMode as SilentModeState);
   }
@@ -3943,16 +3993,44 @@ function syncQuotaGuardDisabledVisual(globalOn: boolean, qgOn: boolean) {
   }
 }
 
+function renderDesktopDriverStatus(info: DesktopDriverStatus | null | undefined) {
+  const statusEl = shadowRoot.getElementById('desktop-gui-status-text');
+  const hintEl = shadowRoot.getElementById('desktop-gui-install-hint');
+  if (!statusEl || !hintEl) return;
+  if (!info) {
+    statusEl.textContent = '尚未检测（点击右侧按钮检测本机 cua-driver）';
+    hintEl.hidden = true;
+    hintEl.textContent = '';
+    return;
+  }
+  if (info.installed) {
+    const ver = info.version ? ` v${info.version}` : '';
+    const regText = info.registered ? 'desktop 子代理已自动注册' : (info.enabled === false ? '总开关已关闭，未注册' : '待同步注册');
+    const pathTip = info.inPath === false ? ' · 未在当前进程 PATH，如连接异常请重启 Antigravity' : '';
+    const doctorTip = info.doctorChecked ? (info.doctorOk ? ' · doctor 通过' : ` · doctor 异常${info.doctorSummary ? `（${info.doctorSummary}）` : ''}`) : '';
+    statusEl.textContent = `已安装 cua-driver${ver}（${regText}${pathTip}${doctorTip}）`;
+    hintEl.hidden = true;
+    hintEl.textContent = '';
+  } else {
+    statusEl.textContent = '未检测到 cua-driver（未安装状态下 0 固定 Token、0 进程；天工不自动安装第三方组件）';
+    const cmd = info.installCommand || 'irm https://cua.ai/driver/install.ps1 | iex';
+    hintEl.textContent = `官方 MIT 安装命令：${cmd} ，装好后执行 cua-driver doctor 并点击「检测并同步」即可自动启用。`;
+    hintEl.hidden = false;
+  }
+}
+
 function syncDisabledAreasFromForm() {
   const globalOn = Boolean((shadowRoot.getElementById('global-enabled') as HTMLInputElement | null)?.checked ?? true);
   const qgOn = Boolean((shadowRoot.getElementById('qg-enabled') as HTMLInputElement | null)?.checked ?? true);
   const ucOn = Boolean((shadowRoot.getElementById('ui-craft-enabled') as HTMLInputElement | null)?.checked ?? true);
   const s3dOn = Boolean((shadowRoot.getElementById('sculta-3d-enabled') as HTMLInputElement | null)?.checked ?? true);
+  const dgOn = Boolean((shadowRoot.getElementById('desktop-gui-enabled') as HTMLInputElement | null)?.checked ?? true);
   const rhOn = Boolean((shadowRoot.getElementById('repo-hygiene-enabled') as HTMLInputElement | null)?.checked ?? true);
   const dsOn = Boolean((shadowRoot.getElementById('ds-enabled') as HTMLInputElement | null)?.checked ?? true);
   syncQuotaGuardDisabledVisual(globalOn, qgOn);
   shadowRoot.getElementById('ui-craft-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !ucOn);
   shadowRoot.getElementById('sculta-3d-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !s3dOn);
+  shadowRoot.getElementById('desktop-gui-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !dgOn);
   shadowRoot.getElementById('repo-hygiene-fields-area')?.classList.toggle('is-disabled-area', globalOn && qgOn && !rhOn);
   shadowRoot.getElementById('dev-servers-policy-area')?.classList.toggle('is-disabled-area', !globalOn || !dsOn);
 }
@@ -3983,12 +4061,37 @@ $('settings-form').addEventListener('change', (e) => {
     (target.id === 'qg-enabled' ||
       target.id === 'ui-craft-enabled' ||
       target.id === 'sculta-3d-enabled' ||
+      target.id === 'desktop-gui-enabled' ||
       target.id === 'repo-hygiene-enabled' ||
       target.id === 'ds-enabled')
   ) {
     syncDisabledAreasFromForm();
   }
 });
+
+const desktopDetectBtn = shadowRoot.getElementById('desktop-gui-detect-btn') as HTMLButtonElement | null;
+if (desktopDetectBtn) {
+  desktopDetectBtn.addEventListener('click', async () => {
+    if (disposed || !isAppConnected) return;
+    desktopDetectBtn.disabled = true;
+    setStatus('正在检测本机 cua-driver 并同步注册状态…');
+    try {
+      const res = await callAppTool('tg_check_desktop_driver', { doctor: true });
+      const info = (res?.structuredContent as any)?.desktopDriver as DesktopDriverStatus | undefined;
+      if (info) {
+        renderDesktopDriverStatus(info);
+        capabilitiesDirty = true;
+        setStatus(info.installed ? '已检测到 cua-driver 并完成同步' : '未检测到 cua-driver，请按下方官方命令安装');
+      } else {
+        setStatus('检测完成，未返回有效状态', true);
+      }
+    } catch (err: any) {
+      setStatus(`检测 cua-driver 失败：${err?.message || '未知错误'}`, true);
+    } finally {
+      desktopDetectBtn.disabled = false;
+    }
+  });
+}
 
 const SERVER_STATUS_META: Record<string, { label: string; tone: string }> = {
   running: { label: '运行中', tone: 'is-ok' },
@@ -4917,6 +5020,16 @@ function renderCapabilities(cap: CapabilitiesSnapshot, opts: { preserveDirty?: b
           ? 'Sculta 3D 自触发开启'
           : (g.sculta3d.mode === 'manual_only' ? 'Sculta 3D 仅手动' : 'Sculta 3D 关闭');
         parts.push(s3dLabel);
+      }
+      if (g.desktopGui && typeof g.desktopGui === 'object') {
+        const dgInfo = (cap as any).desktopDriver as DesktopDriverStatus | undefined;
+        if (dgInfo) renderDesktopDriverStatus(dgInfo);
+        const dgLabel = !g.desktopGui.enabled
+          ? '桌面 GUI 兼容关闭'
+          : (dgInfo?.installed
+            ? (dgInfo.registered ? '桌面 GUI 就绪（cua-driver）' : '桌面 GUI 已装待同步')
+            : '桌面 GUI 待装 cua-driver');
+        parts.push(dgLabel);
       }
       if (g.repoHygiene && typeof g.repoHygiene === 'object') {
         const rhLabel = !g.repoHygiene.enabled
@@ -6341,6 +6454,9 @@ $('btn-reset-defaults').addEventListener('click', async () => {
       const sc = res?.structuredContent as any;
       if (!sc?.settings) throw new Error('服务端未返回重置后的配置');
       renderSettings(sc.settings);
+      if (sc.desktopDriver && typeof sc.desktopDriver === 'object') {
+        renderDesktopDriverStatus(sc.desktopDriver as DesktopDriverStatus);
+      }
       capabilitiesDirty = true;
       markSessionSearchDirty();
       if (sc.quota) renderQuota(sc.quota);

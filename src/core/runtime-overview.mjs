@@ -16,6 +16,7 @@ import { createDefaultDailyReviewStats, readDailyReviewStats } from './daily-rev
 import { getContextLedgerPath } from './context-ledger.mjs';
 import { CONTEXT_LEDGER_VERSION, formatLocalDateKey } from './insights-contract.mjs';
 import { getScultaInjectStats } from './evolution-store.mjs';
+import { getCuaDriverInstallCommand, readCachedDesktopDriverState, readGlobalDesktopAgentRegistration } from './desktop-driver.mjs';
 import { formatCapabilitiesInjectPreview, getSculta3dMode, getUiCraftMode } from '../modules/quota-guard/helpers.mjs';
 
 const MAX_DOC_PREVIEW_CHARS = 48_000;
@@ -41,7 +42,8 @@ const ROLE_META = Object.freeze([
   { key: 'visualReviewer', label: '独立视觉审查' },
   { key: 'l2Worker', label: 'L2 实施工程师' },
   { key: 'fixer', label: '替补接管（Fixer）' },
-  { key: 'monitor', label: '看门狗（monitor）' }
+  { key: 'monitor', label: '看门狗（monitor）' },
+  { key: 'desktopGui', label: '本地桌面 GUI 操控' }
 ]);
 
 // 仅针对对账成功的批次点取已有账本日切片，不触发首屏会话扫描，也不向面板传出身份。
@@ -516,6 +518,14 @@ export function buildCapabilitiesSnapshot({
       ),
       mode: qgEnabled ? getSculta3dMode(safeSettings) : 'off'
     },
+    desktopGui: {
+      enabled: Boolean(qgEnabled && qg.desktopGui?.enabled !== false),
+      safetyGuardEnabled: Boolean(
+        qgEnabled &&
+        qg.desktopGui?.enabled !== false &&
+        qg.desktopGui?.safetyGuardEnabled !== false
+      )
+    },
     repoHygiene: {
       enabled: Boolean(qgEnabled && qg.repoHygiene?.enabled !== false),
       commitGateEnabled: Boolean(
@@ -661,6 +671,33 @@ export function buildCapabilitiesSnapshot({
     scultaInjectStats = createDefaultScultaInjectStats();
   }
 
+  // 6c. 本地桌面 GUI 驱动（cua-driver）只读缓存状态（不触发子进程阻塞，也不在无显式目录时读取本机真实 ~/.gemini/config）
+  let desktopDriver = null;
+  if (hasDataDir) {
+    try {
+      const cached = readCachedDesktopDriverState({ dataDir });
+      const reg = configRoot
+        ? readGlobalDesktopAgentRegistration({ pluginRoot, geminiConfigDir: configRoot })
+        : { registered: Boolean(cached?.registered) };
+      desktopDriver = {
+        installed: Boolean(cached?.installed),
+        version: String(cached?.version || ''),
+        binaryPath: String(cached?.binaryPath || ''),
+        inPath: Boolean(cached?.inPath),
+        doctorChecked: Boolean(cached?.doctorChecked),
+        doctorOk: Boolean(cached?.doctorOk),
+        doctorSummary: String(cached?.doctorSummary || ''),
+        registered: Boolean(reg.registered),
+        enabled: guardSummary.desktopGui.enabled,
+        installCommand: String(cached?.installCommand || getCuaDriverInstallCommand()),
+        verifyCommand: 'cua-driver doctor',
+        detectedAt: Number(cached?.detectedAt || 0)
+      };
+    } catch {
+      desktopDriver = null;
+    }
+  }
+
   // 7. 已启用插件上下文税与冲突体检（支持 Sidecar 传入 TTL 缓存结果；单测默认隔离不读本机真实目录）
   let pluginContextTax = null;
   if (pluginContextTaxOverride !== undefined) {
@@ -680,6 +717,7 @@ export function buildCapabilitiesSnapshot({
     guardSummary,
     dailyReviewStats,
     scultaInjectStats,
+    desktopDriver,
     pluginContextTax,
     hooks,
     mcp,

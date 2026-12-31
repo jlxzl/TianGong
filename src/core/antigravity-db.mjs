@@ -60,9 +60,16 @@ export const BUILTIN_SUBAGENT_NAMES = Object.freeze(new Set([
   'image-generator'
 ]));
 
+export const DESKTOP_SUBAGENT_NAMES = Object.freeze(new Set([
+  'desktop',
+  'tiangong:desktop',
+  'tiangong-desktop:desktop'
+]));
+
 export const READ_ONLY_OR_SANDBOX_SUBAGENTS = Object.freeze(new Set([
   'research',
   'browser',
+  ...DESKTOP_SUBAGENT_NAMES,
   'image-generator'
 ]));
 

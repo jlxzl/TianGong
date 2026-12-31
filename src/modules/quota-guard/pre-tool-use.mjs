@@ -39,7 +39,9 @@ import {
   shouldAttachReviewGuardrailFooter
 } from './daily-review-guard.mjs';
 import { evaluateRepoHygieneCommitGate } from './repo-hygiene-guard.mjs';
+import { evaluateDesktopSafetyFence, resolveCuaDriverMcpCall } from './desktop-safety-fence.mjs';
 import { evaluateSafetyFence } from './safety-fence.mjs';
+import { buildDesktopDriverInstallHint, probeDesktopDriverFast } from '../../core/desktop-driver.mjs';
 import { evaluateWorkflowGuard } from './workflow-guard.mjs';
 import {
   buildThirdPartyWindDownReason,
@@ -521,10 +523,16 @@ function handleSwarmAdd(payload, args, ctx) {
   return {};
 }
 
+function isDesktopSubagentType(typeName) {
+  const lower = String(typeName || '').trim().toLowerCase();
+  return lower === 'desktop' || lower === 'tiangong:desktop' || lower === 'tiangong-desktop:desktop';
+}
+
 function handleInvokeSubagent(payload, args, ctx) {
   const { settings, dataDir, now } = ctx;
   const qg = settings.modules.quotaGuard;
   const typeName = redactCredentialText(args.TypeName ?? args.typeName).trim().toLowerCase();
+  const isDesktopCall = isDesktopSubagentType(typeName);
 
   // 低配额保护区内禁止派生新子代理（内置与自定义子智能体统一拦截）
   const lowQuotaDeny = checkLowQuotaSpawnBlock(payload, ctx, {
@@ -533,6 +541,30 @@ function handleInvokeSubagent(payload, args, ctx) {
     targetLabel: `invoke_subagent(${typeName || 'unnamed'})`
   });
   if (lowQuotaDeny) return lowQuotaDeny;
+
+  // 本地桌面 GUI 子代理未安装 cua-driver 时前置拦截并给官方安装指引，避免白派一轮子代理报错
+  if (isDesktopCall && qg.desktopGui?.enabled !== false) {
+    const driverState = probeDesktopDriverFast({
+      dataDir,
+      env: ctx.env,
+      homeDir: ctx.homeDir,
+      existsSyncImpl: ctx.existsSyncImpl,
+      now
+    });
+    if (!driverState.installed) {
+      const reason = buildDesktopDriverInstallHint({ platform: driverState.platform });
+      appendEvent({
+        ts: now,
+        event: 'PreToolUse',
+        rule: 'desktop_driver_missing',
+        action: 'deny',
+        conversationId: payload.conversationId,
+        target: `invoke_subagent(${typeName})`,
+        reason: '本机未检测到 cua-driver，已阻断派生并输出安装提示'
+      }, { dataDir });
+      return { decision: 'deny', reason };
+    }
+  }
 
   const rawModel = String(args.Model ?? args.model ?? '').trim();
   const invalid = invalidTier(qg.modelRouting, rawModel);
@@ -548,11 +580,22 @@ function handleInvokeSubagent(payload, args, ctx) {
   const delegateTargetModel = qg.modelRouting.gateway ? rawDelegateTarget : isValidSubagentTargetModel(rawDelegateTarget, { dataDir })
     ? normalizeModelId(rawDelegateTarget)
     : targetModel;
+  const rawDesktopTarget = qg.modelRouting.roles?.desktopGui || rawTargetModel;
+  const desktopTargetModel = qg.modelRouting.gateway ? rawDesktopTarget : isValidSubagentTargetModel(rawDesktopTarget, { dataDir })
+    ? normalizeModelId(rawDesktopTarget)
+    : targetModel;
   const allowedTypes = new Set(
     (qg.modelRouting.readOnlySubagentTypes || ['research']).map((t) => String(t).trim().toLowerCase())
   );
-  const readOnly = READ_ONLY_OR_SANDBOX_SUBAGENTS.has(typeName);
+  const readOnly = READ_ONLY_OR_SANDBOX_SUBAGENTS.has(typeName) || isDesktopCall;
+  const shouldRouteDesktop = Boolean(
+    isDesktopCall &&
+    qg.desktopGui?.enabled !== false &&
+    desktopTargetModel &&
+    (!currentModel || currentModel === 'inherit' || (qg.modelRouting.overrideSubagentFlash && currentModel === 'flash'))
+  );
   const shouldDowngradeReadonly = Boolean(
+    !shouldRouteDesktop &&
     typeName !== 'self' && qg.modelRouting.enforceResearchSubagentFlash &&
     targetModel && typeName && allowedTypes.has(typeName) &&
     (!currentModel || currentModel === 'inherit')
@@ -563,16 +606,21 @@ function handleInvokeSubagent(payload, args, ctx) {
     (!currentModel || currentModel === 'inherit' || (qg.modelRouting.overrideSubagentFlash && currentModel === 'flash'))
   );
   const shouldOverrideFlash = Boolean(
+    !shouldRouteDesktop &&
     !shouldDowngradeReadonly &&
     !shouldRouteDelegate &&
     qg.modelRouting.overrideSubagentFlash &&
     targetModel &&
     currentModel === 'flash'
   );
-  const activeTargetModel = shouldRouteDelegate ? delegateTargetModel : targetModel;
-  const shouldRewrite = shouldDowngradeReadonly || shouldRouteDelegate || shouldOverrideFlash;
+  const activeTargetModel = shouldRouteDesktop
+    ? desktopTargetModel
+    : (shouldRouteDelegate ? delegateTargetModel : targetModel);
+  const shouldRewrite = shouldRouteDesktop || shouldDowngradeReadonly || shouldRouteDelegate || shouldOverrideFlash;
   if (qg.modelRouting.gateway && shouldRewrite && activeTargetModel === unboundGateway) {
-    const id = shouldRouteDelegate ? qg.routingSelection.roles.l2Worker : qg.routingSelection.researchSubagentModel;
+    const id = shouldRouteDesktop
+      ? qg.routingSelection?.roles?.desktopGui
+      : (shouldRouteDelegate ? qg.routingSelection.roles.l2Worker : qg.routingSelection.researchSubagentModel);
     const reason = `子代理模型 ${id || '未选择'} 未绑定，请在宿主网关配置相同模型和思考强度后刷新。`;
     appendEvent({ ts: now, event: 'PreToolUse', rule: 'gateway_model_unbound', action: 'deny', conversationId: payload.conversationId, target: 'invoke_subagent', reason }, { dataDir });
     return { decision: 'deny', reason };
@@ -612,20 +660,26 @@ function handleInvokeSubagent(payload, args, ctx) {
     // Phase 0 实测确认：invoke_subagent 原生参数为大驼峰 Model
     const modelKey = 'Model' in args ? 'Model' : ('model' in args ? 'model' : 'Model');
     const origLabel = rawModel || '未指定(默认 inherit)';
-    const rule = shouldRouteDelegate
-      ? 'route_delegate_subagent_model'
-      : (shouldOverrideFlash ? 'override_subagent_flash' : 'enforce_research_subagent_model');
+    const rule = shouldRouteDesktop
+      ? 'route_desktop_subagent_model'
+      : (shouldRouteDelegate
+        ? 'route_delegate_subagent_model'
+        : (shouldOverrideFlash ? 'override_subagent_flash' : 'enforce_research_subagent_model'));
     const targetName = typeName || 'unnamed';
-    const overwriteReason = shouldRouteDelegate
-      ? `【天工模型改写·胶水子代理路由】单会话轻量胶水委派 "${targetName}"（原值：${origLabel}）已自动路由至 L2 固定模型 ${hostTargetArg}（显式指定 pro/flash_lite 或具名模型时不会被覆盖）。`
-      : (shouldOverrideFlash
-        ? `【天工模型改写·接管 flash 子代理】子代理 "${targetName}" 传入抽象档位 flash，已按天工设置接管改写为固定模型 ${hostTargetArg}（显式指定 pro/flash_lite 或具体模型时不会被覆盖）。`
-        : `【天工模型改写·只读子代理降档】只读子代理 "${targetName}" 命中白名单且未指定具体模型（原值：${origLabel}），已自动降档为 ${hostTargetArg}（显式指定 pro/flash_lite 或具体模型时不会被覆盖）。`);
-    const eventReason = shouldRouteDelegate
-      ? `单会话胶水委派 "${targetName}"：Model 由 ${origLabel} 自动路由为 ${hostTargetArg}`
-      : (shouldOverrideFlash
-        ? `接管子代理 "${targetName}" 的 flash 档位：Model 由 flash 改写为 ${hostTargetArg}`
-        : `命中只读子代理白名单 "${targetName}"：Model 由 ${origLabel} 自动降档为 ${hostTargetArg}`);
+    const overwriteReason = shouldRouteDesktop
+      ? `【天工模型改写·桌面 GUI 子代理路由】原生桌面子代理 "${targetName}"（原值：${origLabel}）已自动路由至轻量视觉模型 ${hostTargetArg}（显式指定 pro/flash_lite 或具名模型时不会被覆盖）。`
+      : (shouldRouteDelegate
+        ? `【天工模型改写·胶水子代理路由】单会话轻量胶水委派 "${targetName}"（原值：${origLabel}）已自动路由至 L2 固定模型 ${hostTargetArg}（显式指定 pro/flash_lite 或具名模型时不会被覆盖）。`
+        : (shouldOverrideFlash
+          ? `【天工模型改写·接管 flash 子代理】子代理 "${targetName}" 传入抽象档位 flash，已按天工设置接管改写为固定模型 ${hostTargetArg}（显式指定 pro/flash_lite 或具体模型时不会被覆盖）。`
+          : `【天工模型改写·只读子代理降档】只读子代理 "${targetName}" 命中白名单且未指定具体模型（原值：${origLabel}），已自动降档为 ${hostTargetArg}（显式指定 pro/flash_lite 或具体模型时不会被覆盖）。`));
+    const eventReason = shouldRouteDesktop
+      ? `桌面 GUI 子代理 "${targetName}"：Model 由 ${origLabel} 自动路由为 ${hostTargetArg}`
+      : (shouldRouteDelegate
+        ? `单会话胶水委派 "${targetName}"：Model 由 ${origLabel} 自动路由为 ${hostTargetArg}`
+        : (shouldOverrideFlash
+          ? `接管子代理 "${targetName}" 的 flash 档位：Model 由 flash 改写为 ${hostTargetArg}`
+          : `命中只读子代理白名单 "${targetName}"：Model 由 ${origLabel} 自动降档为 ${hostTargetArg}`));
     appendEvent({
       ts: now,
       event: 'PreToolUse',
@@ -769,6 +823,11 @@ function handlePreToolUseGates(payload, effectiveCtx) {
 
   if (toolName === 'run_workflow') {
     return handleRunWorkflow(payload, args, effectiveCtx);
+  }
+
+  if (resolveCuaDriverMcpCall(toolName, args)) {
+    const desktopFence = evaluateDesktopSafetyFence(payload, toolName, args, effectiveCtx);
+    return desktopFence || {};
   }
 
   if (WORKSPACE_WRITE_TOOLS.has(toolName)) {

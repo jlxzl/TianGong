@@ -105,6 +105,7 @@ function setupEnv(mode, { withClaude = false } = {}) {
     TIANGONG_DISABLE_PRICING_SYNC: '1',
     TIANGONG_DISABLE_CACHE_MONITOR: '1',
     TIANGONG_DISABLE_CONTEXT_LEDGER: '1',
+    TIANGONG_DISABLE_DESKTOP_DRIVER: '1',
     NODE_OPTIONS: `--import=${PRELOAD_URL}`,
     TG_SPY_OUT: join(spyDir, 'spy'),
     // 另外监视临时天工目录的 db/：确认 node:sqlite 打开库文件在真实入口进程里同样经过拦截

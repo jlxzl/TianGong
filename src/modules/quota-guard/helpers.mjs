@@ -89,6 +89,9 @@ export function inferRoleMatchByName(workerName, roles) {
   if (/^fix(?:er)?(?:$|[-_\d])|[-_]fix(?:er)?(?:$|[-_\d])/i.test(name)) {
     return roles.fixer ? { roleKey: 'fixer', roleLabel: '修复员（Fixer）', model: roles.fixer } : null;
   }
+  if (/^desktop(?:[-_]?gui)?(?:$|[-_\d])/i.test(name)) {
+    return roles.desktopGui ? { roleKey: 'desktopGui', roleLabel: '桌面 GUI 操控', model: roles.desktopGui } : null;
+  }
   if (/^visual(?:$|[-_\d])|(?:^|[-_])visual[-_]?review(?:er)?(?:$|[-_\d])/i.test(name)) {
     return roles.visualReviewer ? { roleKey: 'visualReviewer', roleLabel: '视觉审查员', model: roles.visualReviewer } : null;
   }
@@ -443,7 +446,7 @@ export function buildThirdPartyWindDownReason(targetModel) {
     '严禁擅自切往 Claude / GPT 池救急；若当前 Gemini 配额见底，请由顶层主会话统一按安全自动收尾硬顺序执行：',
     '1. 停止新派任何任务（禁止 swarm add / invoke_subagent / run_workflow）；',
     '2. 向全部在途 Swarm worker（公告板）与在途子代理（send_message）分发收口通知，促其立刻落盘/整理已有成果并回报，同时核对后台工作流或非必要定时任务（manage_task）；',
-    '3. 逐个核对有写权限的工作区 git status，确认无未保存改动后再安全退役/清理（未合并或卡死分支保留并在交接板标注，闲置 browser 保持 idle）；',
+    '3. 逐个核对有写权限的工作区 git status，确认无未保存改动后再安全退役/清理（未合并或卡死分支保留并在交接板标注，闲置 browser/desktop 保持 idle）；',
     '4. 仅由主会话统一汇总写入 .tiangong/execution-board.md，向用户输出一份可直接复制给新会话的纯文本接力提示词，并在结尾附上提醒：',
     `「${NEW_SESSION_HANDOFF_REMINDER}」随后立即停止。`,
     '（如确需临时放行 3P 模型，请在用户消息中加入 #allow-3p。）'
@@ -485,7 +488,7 @@ export function buildHardWindDownMessage({ isSwarm = false, hasActiveSubagents =
     ? [
         '1) 立即停止新派任何任务（禁止 swarm add / invoke_subagent / run_workflow）；',
         '2) 由主会话向全部在途 Swarm worker（公告板）与在途子代理（send_message）分发收口通知，要求立即停新活、落盘/整理已有成果并回报，同时核对后台工作流与定时任务（manage_task）；',
-        '3) 收回回报后逐个核对各工作区 git status，确认无未保存改动后再安全退役/清理（未合并或卡死的保留分支并在交接板标注，严禁盲杀丢代码；闲置 browser 保持 idle）；',
+        '3) 收回回报后逐个核对各工作区 git status，确认无未保存改动后再安全退役/清理（未合并或卡死的保留分支并在交接板标注，严禁盲杀丢代码；闲置 browser/desktop 保持 idle）；',
         '4) 仅由主会话统一汇总，将进展、基线 commit、保留分支、剩余清单与验收命令写入 .tiangong/execution-board.md，向用户输出一份可直接复制给新会话的纯文本提示词；',
         `5) 在回复结尾向用户附上如下提醒后立即停止：「${NEW_SESSION_HANDOFF_REMINDER}」`
       ].join(' ')
